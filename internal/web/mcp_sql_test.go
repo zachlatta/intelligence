@@ -2,6 +2,7 @@ package web
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -61,6 +62,28 @@ func TestMCPProposalGuidance(t *testing.T) {
 	}
 	if strings.Contains(mcpReadme, "MCP credentials cannot write") {
 		t.Fatal("guide denies supported proposal writes")
+	}
+}
+
+// propose_mutation decodes into workflow.ProposalRequest, so its schema lists every field the
+// request takes: a field missing from the schema is one a schema-following client cannot send.
+func TestProposalSchemaListsEveryRequestField(t *testing.T) {
+	t.Parallel()
+	var schema struct {
+		Properties map[string]json.RawMessage `json:"properties"`
+	}
+	if err := json.Unmarshal(proposalSchema, &schema); err != nil {
+		t.Fatal(err)
+	}
+	typ := reflect.TypeFor[workflow.ProposalRequest]()
+	for i := range typ.NumField() {
+		name, _, _ := strings.Cut(typ.Field(i).Tag.Get("json"), ",")
+		if name == "" || name == "-" {
+			continue
+		}
+		if _, ok := schema.Properties[name]; !ok {
+			t.Errorf("proposalSchema has no %q property", name)
+		}
 	}
 }
 
