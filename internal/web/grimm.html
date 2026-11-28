@@ -13,7 +13,7 @@
 <script src="/grimm.js" defer></script>
 <script src="/grimm_host.js" defer></script>
 </head>
-<body class="grimm-body">
+<body class="grimm-body{{if not .Session}} g-new-body{{end}}">
 {{template "top" "/"}}
 {{if .Session}}
 <div id="grimm" class="grimm" data-session="{{.Session}}" data-status="{{.CurrentStatus}}" data-tab="chat" data-cap-limit="{{.CapLimit}}" data-older-sql="{{.OlderSQL}}">
@@ -251,7 +251,7 @@
         <label>Base branch <span class="muted">(optional)</span><input id="g-new-base" placeholder="Paseo's default" spellcheck="false"></label>
         <label>Live-worker cap<input id="g-new-cap" type="number" min="1" max="{{.CapLimit}}" value="{{.DefaultCap}}" required></label>
         <p class="warn" id="g-new-error" role="alert"></p>
-        <div class="form-actions"><button class="btn primary" id="g-new-start">Start session</button>{{if .ActiveSessions}}<a class="btn" href="/grimm/{{(index .ActiveSessions 0).ID}}">Back</a>{{end}}</div>
+        <div class="form-actions"><button type="submit" class="btn primary" id="g-new-start">Start session</button>{{if .ActiveSessions}}<a class="btn" href="/grimm/{{(index .ActiveSessions 0).ID}}">Back</a>{{end}}</div>
       </form>
       {{if not .Hosts}}<p class="muted">No hosts yet: add one on <a href="/account">Account</a>.</p>{{end}}
     </div>

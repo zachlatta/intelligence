@@ -1727,19 +1727,35 @@ function bindNew() {
   // leaves it blank to fill in.
   let auto = "";
   let currentModels = [];
+  const DEFAULT_THINKING = ["low", "medium", "high", "xhigh", "max"];
   const fillThinking = () => {
     if (!modelSel || !thinkWrap || !thinkSel) return;
     const val = modelSel.value;
-    const picked = currentModels.find((m) => `${m.provider}/${m.model}` === val);
-    const levels = picked && picked.provider !== "antigravity" && Array.isArray(picked.thinking) ? picked.thinking : [];
+    const prev = thinkSel.value;
+    const picked = val
+      ? currentModels.find((m) => `${m.provider}/${m.model}` === val)
+      : currentModels.find((m) => m.provider === "claude" && m.model === "claude-opus-5-5");
+    let levels = [];
+    let defThinking = "";
+    if (!val) {
+      levels = picked && Array.isArray(picked.thinking) && picked.thinking.length ? picked.thinking : DEFAULT_THINKING;
+      defThinking = picked?.defaultThinking || "";
+    } else if (picked && picked.provider !== "antigravity" && Array.isArray(picked.thinking) && picked.thinking.length) {
+      levels = picked.thinking;
+      defThinking = picked.defaultThinking || "";
+    }
     thinkSel.innerHTML = "";
     if (!levels.length) { thinkWrap.hidden = true; return; }
+    const defOpt = document.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent = defThinking ? `Default (${defThinking})` : "Default";
+    thinkSel.append(defOpt);
     for (const lv of levels) {
       const o = document.createElement("option");
       o.value = lv; o.textContent = lv;
-      if (lv === picked.defaultThinking) o.selected = true;
       thinkSel.append(o);
     }
+    thinkSel.value = levels.includes(prev) ? prev : "";
     thinkWrap.hidden = false;
   };
   const fill = () => {
@@ -1780,8 +1796,8 @@ function bindNew() {
           managerProvider = modelSel.value.slice(0, slash);
           managerModel = modelSel.value.slice(slash + 1);
         }
-        if (thinkWrap && !thinkWrap.hidden && thinkSel) managerThinking = thinkSel.value;
       }
+      if (thinkWrap && !thinkWrap.hidden && thinkSel) managerThinking = thinkSel.value;
       const sandbox = !!(sbxCheck && sbxCheck.checked);
       const sandboxImage = sandbox && sbxImg ? sbxImg.value.trim() : "";
       const r = await api("POST", "/api/grimm/sessions", {

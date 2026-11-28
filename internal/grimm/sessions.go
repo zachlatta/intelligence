@@ -80,14 +80,14 @@ func (s *Service) CreateSession(ctx context.Context, account int64, n NewSession
 	if (n.ManagerProvider == "") != (n.ManagerModel == "") {
 		return "", badRequest("managerProvider and managerModel must be set together")
 	}
+	if len(n.ManagerProvider) > 64 || len(n.ManagerModel) > 128 || len(n.ManagerThinking) > 64 {
+		return "", badRequest("manager model selection is too long")
+	}
 	if n.ManagerProvider != "" {
 		for _, p := range disabledProviders {
 			if n.ManagerProvider == p {
 				return "", badRequest("provider %s is disabled", n.ManagerProvider)
 			}
-		}
-		if len(n.ManagerProvider) > 64 || len(n.ManagerModel) > 128 || len(n.ManagerThinking) > 64 {
-			return "", badRequest("manager model selection is too long")
 		}
 	}
 	if n.ManagerProvider == "antigravity" {
@@ -136,6 +136,22 @@ func (s *Service) CreateSession(ctx context.Context, account int64, n NewSession
 		}
 		if n.Sandbox && n.ManagerProvider != "" && !slices.Contains(containerProviders, n.ManagerProvider) {
 			return badRequest("provider %s is not configured for Docker sandbox on %s (configured: %s)", n.ManagerProvider, n.Host, strings.Join(containerProviders, ", "))
+		}
+		if n.ManagerThinking != "" {
+			targetProv, targetModel := n.ManagerProvider, n.ManagerModel
+			if targetProv == "" {
+				targetProv, targetModel = ManagerProvider, ManagerModel
+			}
+			var allowedThinking []string
+			err := tx.QueryRow(ctx, `SELECT coalesce(thinking, '{}') FROM provider_models WHERE host = $1 AND provider = $2 AND id = $3`,
+				n.Host, targetProv, targetModel).Scan(&allowedThinking)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+			if len(allowedThinking) > 0 && !slices.Contains(allowedThinking, n.ManagerThinking) {
+				return badRequest("thinking level %q is not supported by %s/%s on %s (available: %s)",
+					n.ManagerThinking, targetProv, targetModel, n.Host, strings.Join(allowedThinking, ", "))
+			}
 		}
 		if n.Sandbox && n.SandboxImage == "" {
 			n.SandboxImage = defaultImage

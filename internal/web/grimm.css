@@ -386,13 +386,15 @@
 .g-focus-actions .small { margin-left: auto; font-family: var(--mono); }
 
 /* new session */
+.grimm-body.g-new-body { height: auto; min-height: 100dvh; display: block; overflow: visible; }
+.g-new { padding-bottom: calc(2rem + env(safe-area-inset-bottom)); }
 .g-new .card { margin-bottom: 1rem; }
 .g-new-form { display: grid; gap: .7rem; max-width: 34rem; margin-top: .8rem; }
 .g-new-form label { display: flex; flex-direction: column; gap: .25rem; font-size: 13px; font-weight: 500; color: var(--fg-2); }
+.g-new-form label[hidden] { display: none; }
 .g-new-form input, .g-new-form select { height: 2.2rem; border: 1px solid var(--line-strong); border-radius: var(--control-radius); padding: 0 .55rem;
   font: inherit; background: var(--panel); color: var(--fg); min-width: 0; }
 .g-session-list { list-style: none; margin: 0; padding: .6rem 1.1rem; display: grid; gap: .35rem; font-size: 13px; }
-.g-new-body { overflow-y: auto; }
 
 .g-toast { position: fixed; left: 50%; bottom: calc(5.5rem + env(safe-area-inset-bottom)); transform: translateX(-50%); z-index: 60;
   padding: .45rem .85rem; border-radius: 9px; font-size: 13px; box-shadow: var(--shadow-md); max-width: 90vw;
@@ -506,6 +508,8 @@
   .grimm-body.g-kbd .g-bar { padding: .2rem .45rem; }
   .grimm-body.g-kbd .g-composer { padding: .3rem .45rem calc(.3rem + env(safe-area-inset-bottom)); }
   .grimm-body.g-kbd .g-box textarea { max-height: 5.5rem; }
+  .g-new-form input, .g-new-form select { font-size: 16px; min-height: 2.4rem; }
+  .g-new-form .form-actions .btn { min-height: 2.4rem; }
 }
 
 
@@ -551,5 +555,5 @@
 .g-new-check {
   display: flex; flex-direction: row !important; align-items: center; gap: 8px; cursor: pointer;
 }
-.g-new-check input[type="checkbox"] { width: auto; margin: 0; }
+.g-new-check input[type="checkbox"] { width: auto; height: auto; min-height: 0; margin: 0; }
 .g-new-sandbox-hint { margin: 0; }
