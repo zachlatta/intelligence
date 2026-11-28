@@ -9,7 +9,7 @@ hosts and everything they report.
 
 ## How it fits together
 
-One binary, nine commands:
+One binary, ten commands:
 
 - `intelligence` (or `intelligence server`): the web app. It runs in Coolify with a Postgres
   database, reachable only on the tailnet.
@@ -31,6 +31,9 @@ One binary, nine commands:
 - `intelligence hosts intermittent <host> on|off`: marks one of the account's hosts as one that
   comes and goes, or not (Hosts that come and go, below). It reaches the server with the host's
   key, so an agent on any enrolled host runs it unattended.
+- `intelligence sandbox exec|probe|list|setup-paseo`: manages per-session Docker sandbox containers
+  on a host and provides the Paseo provider-command wrapper (`exec`) that routes provider CLIs into
+  a session's container when their working directory belongs to an active sandbox.
 - `intelligence secret`: what agents on a workflow run's host run to fetch a secret Zach
   stored for the run (Temporary secrets, below). It reaches the server with the host's key.
 - `intelligence vapid-keys`: generates a P-256 VAPID key pair and prints `VAPID_PUBLIC_KEY`,
@@ -1724,6 +1727,43 @@ The page's commands, run without a manager turn: `@name <message>`, `/quota`, `/
 [name] [--role R] [--provider P] <task>`, `/fanout N [--review] <task>`, `/remember <rule>`,
 `/forget <n>`, `/directives`, `/bus [N]`, `/stop [name]`, `/archive [name|all]`, `/cap N`, `/new`
 and `/help`. On a phone the three columns are the Chat, Team and Quota tabs.
+
+#### Sandboxed sessions (Docker)
+
+A Grimm session can run its provider CLI inside an isolated, per-session Docker container on any
+host that has Docker available:
+
+- **Host setup:** build the base image on the host (`docker build -f Dockerfile.sandbox -t
+  intelligence-sandbox:latest .`) and point Paseo's provider override at the wrapper
+  (`intelligence sandbox setup-paseo --provider claude`, which writes
+  `agents.providers.claude.command = ["intelligence", "sandbox", "exec", "--", "claude"]` in
+  `~/.paseo/config.json`). Keep the built-in provider id (`claude`) so unattended modes, usage
+  meters, model groups and Grimm policies keep working unchanged.
+- **Capability reporting:** `intelligence host` probes Docker (`docker info`) and inspects
+  `~/.paseo/config.json` for providers wired to `intelligence sandbox exec`, reporting
+  `container_available`, `container_runtime`, `container_default_image`, `container_providers` and
+  `container_error` on `hosts` (readable via `/api/sql`). `container_available` is true only when
+  Docker is reachable and at least one Paseo provider is configured via `intelligence sandbox
+  setup-paseo`; sandboxed Grimm sessions constrain both the manager and hired workers to
+  `container_providers` so unwrapped providers never silently run unsandboxed on the host. Override
+  the default image with `HOST_SANDBOX_IMAGE`, state directory with `HOST_SANDBOX_STATE_DIR`, or an
+  optional host credential proxy URL with `HOST_SANDBOX_ANTHROPIC_BASE_URL` (otherwise personal
+  host logins under `~/.claude` / `~/.codex` are bind-mounted at runtime—never baked into images).
+- **Lifecycle:** pass `{"sandbox": true, "sandboxImage": "..."}` to `POST /api/grimm/sessions` (or
+  check **Run in Docker sandbox** on the new-session form). Once the session worktree is created,
+  the supervisor enqueues `sandbox_create` before starting the manager; the host starts a hardened
+  container (`--restart unless-stopped --init --network host --cap-drop ALL --security-opt
+  no-new-privileges --pids-limit 512`) with a writable per-session `$HOME` tmpfs, the host
+  `intelligence` binary (`/usr/local/bin/intelligence:ro`) and `~/.config/intelligence:ro` so
+  `intelligence grimm` commands work inside the sandbox, and the worktree (plus its git common dir)
+  bind-mounted at the identical path so diffs, attachments and file links keep working.
+  `intelligence sandbox exec` checks the working directory: sandboxed worktrees restart the
+  container if it was stopped and `docker exec` into it (forwarding `PASEO_AGENT_ID`,
+  `INTELLIGENCE_*` and safe terminal vars), while all other directories `execve` directly into the
+  host binary with zero overhead. Ending the session (`POST /api/grimm/sessions/{id}/archive`)
+  enqueues `sandbox_remove`, stopping and removing the container and its host metadata; the
+  supervisor tracks `container_status` (`pending`, `creating`, `running`, `failed`, `removing`,
+  `removed`, `remove_failed`) in `grimm_sessions` and `grimm_session_status`.
 
 ### Attachments
 

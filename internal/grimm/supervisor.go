@@ -172,6 +172,9 @@ func (s *Service) passWithNextWake(ctx context.Context) ([]string, time.Duration
 			nextWake = nw
 		}
 	}
+	if err := s.reconcileRemovingSandboxes(ctx); err != nil && first == nil {
+		first = fmt.Errorf("removing sandboxes: %w", err)
+	}
 	return hosts, nextWake, first
 }
 
@@ -221,6 +224,9 @@ func (s *Service) reconcileWithNextWake(ctx context.Context, id string) (time.Du
 			return err
 		}
 		if err := mark(s.reconcileWorkspace(ctx, tx, &sess)); err != nil {
+			return err
+		}
+		if err := mark(s.reconcileSandbox(ctx, tx, &sess)); err != nil {
 			return err
 		}
 		if err := mark(s.reconcileManagers(ctx, tx, sess)); err != nil {
@@ -289,6 +295,126 @@ func (s *Service) reconcileWorkspace(ctx context.Context, tx pgx.Tx, sess *Sessi
 		return true, event(ctx, tx, *sess, "intelligence", "workspace_failed", "warn", "Could not make the worktree: "+why, nil)
 	}
 	return false, nil
+}
+
+// reconcileSandbox starts the per-session Docker container once the session worktree is ready,
+// and tracks its creation command until it is running or failed.
+func (s *Service) reconcileSandbox(ctx context.Context, tx pgx.Tx, sess *Session) (bool, error) {
+	if !sess.Sandbox || sess.WorkspaceID == "" || sess.SandboxStatus == "running" || sess.SandboxStatus == "failed" {
+		return false, nil
+	}
+	var cmd *string
+	if err := tx.QueryRow(ctx, `SELECT container_command_id::text FROM grimm_sessions WHERE id = $1`, sess.ID).Scan(&cmd); err != nil {
+		return false, err
+	}
+	if sess.SandboxStatus == "pending" && cmd == nil {
+		c, err := enqueue(ctx, tx, sess.Host, hostclient.SandboxCreateKind, hostclient.SandboxCreateArgs{
+			SessionID:   sess.ID,
+			WorkspaceID: sess.WorkspaceID,
+			Image:       sess.SandboxImage,
+		}, commandTTL, s.now())
+		if err != nil {
+			return false, err
+		}
+		sess.SandboxStatus = "creating"
+		if _, err := tx.Exec(ctx, `UPDATE grimm_sessions SET container_status = 'creating', container_command_id = $2 WHERE id = $1`, sess.ID, c.ID); err != nil {
+			return false, err
+		}
+		return true, event(ctx, tx, *sess, "intelligence", "sandbox_create", "info", "Starting the sandbox container on "+sess.Host, nil)
+	}
+	if sess.SandboxStatus != "creating" || cmd == nil {
+		return false, nil
+	}
+	c, err := commandState(ctx, tx, cmd)
+	if err != nil {
+		return false, err
+	}
+	switch {
+	case c.status == hostclient.CommandSucceeded:
+		sess.SandboxStatus = "running"
+		sess.SandboxContainerID = c.result.ContainerID
+		if c.result.SandboxImage != "" {
+			sess.SandboxImage = c.result.SandboxImage
+		}
+		if _, err := tx.Exec(ctx, `UPDATE grimm_sessions SET container_status = 'running', container_id = $2, container_image = $3 WHERE id = $1`,
+			sess.ID, sess.SandboxContainerID, sess.SandboxImage); err != nil {
+			return false, err
+		}
+		return true, event(ctx, tx, *sess, "intelligence", "sandbox_ready", "info", "Sandbox container is running on "+sess.Host, map[string]string{
+			"containerId": sess.SandboxContainerID, "image": sess.SandboxImage,
+		})
+	case c.failed():
+		why := c.err
+		if why == "" {
+			why = "the host did not answer in time"
+		}
+		sess.SandboxStatus = "failed"
+		sess.SandboxError = why
+		if _, err := tx.Exec(ctx, `UPDATE grimm_sessions SET container_status = 'failed', container_error = $2 WHERE id = $1`, sess.ID, why); err != nil {
+			return false, err
+		}
+		if _, err := threadRow(ctx, tx, *sess, "notice", "intelligence", "Could not start the sandbox container on "+sess.Host+": "+why, map[string]string{"level": "error"}); err != nil {
+			return false, err
+		}
+		return true, event(ctx, tx, *sess, "intelligence", "sandbox_failed", "warn", "Could not start the sandbox container: "+why, nil)
+	}
+	return false, nil
+}
+
+// reconcileRemovingSandboxes tracks sandbox_remove commands for archived sessions so container_status
+// transitions cleanly from 'removing' to 'removed' (or 'remove_failed').
+func (s *Service) reconcileRemovingSandboxes(ctx context.Context) error {
+	rows, err := s.DB.Query(ctx, `SELECT id::text FROM grimm_sessions WHERE container_status = 'removing' ORDER BY archived_at NULLS LAST LIMIT 50`)
+	if err != nil {
+		return err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil || len(ids) == 0 {
+		return err
+	}
+	for _, id := range ids {
+		err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+			sess, err := session(ctx, tx, 0, id)
+			if err != nil || sess.SandboxStatus != "removing" {
+				return err
+			}
+			var cmd *string
+			if err := tx.QueryRow(ctx, `SELECT container_remove_command_id::text FROM grimm_sessions WHERE id = $1`, id).Scan(&cmd); err != nil {
+				return err
+			}
+			c, err := commandState(ctx, tx, cmd)
+			if err != nil {
+				return err
+			}
+			switch {
+			case c.status == hostclient.CommandSucceeded:
+				if _, err := tx.Exec(ctx, `UPDATE grimm_sessions SET container_status = 'removed' WHERE id = $1`, id); err != nil {
+					return err
+				}
+				if err := event(ctx, tx, sess, "intelligence", "sandbox_removed", "info", "Sandbox container removed on "+sess.Host, nil); err != nil {
+					return err
+				}
+				return notify(ctx, tx, id)
+			case c.failed():
+				why := c.err
+				if why == "" {
+					why = "the host did not answer in time"
+				}
+				if _, err := tx.Exec(ctx, `UPDATE grimm_sessions SET container_status = 'remove_failed', container_error = $2 WHERE id = $1`, id, why); err != nil {
+					return err
+				}
+				if err := event(ctx, tx, sess, "intelligence", "sandbox_remove_failed", "warn", "Could not remove the sandbox container: "+why, nil); err != nil {
+					return err
+				}
+				return notify(ctx, tx, id)
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Service) reconcileManagers(ctx context.Context, tx pgx.Tx, sess Session) (bool, error) {

@@ -84,6 +84,9 @@ func (s *Service) hire(ctx context.Context, tx pgx.Tx, sess Session, h Hire, act
 	if sess.WorkspaceID == "" {
 		return Worker{}, Candidate{}, conflict("the session's worktree is not ready yet")
 	}
+	if !sess.sandboxReady() {
+		return Worker{}, Candidate{}, conflict("the session's sandbox container is not running yet")
+	}
 	var live int
 	taken := map[string]bool{}
 	rows, err := tx.Query(ctx, `SELECT name, status FROM grimm_workers WHERE session_id = $1`, sess.ID)

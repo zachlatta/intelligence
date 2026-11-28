@@ -28,7 +28,7 @@
         {{if .ActiveSessions}}
         <div class="g-picker-group-label">Active</div>
         <ul class="g-picker-list" id="g-picker-active">
-          {{range .ActiveSessions}}<li><a href="/grimm/{{.ID}}"{{if eq .ID $.Session}} aria-current="page" class="is-current"{{end}}><span class="g-picker-name">{{.Title}}</span><span class="g-picker-meta">{{.Host}}</span></a></li>{{end}}
+          {{range .ActiveSessions}}<li><a href="/grimm/{{.ID}}"{{if eq .ID $.Session}} aria-current="page" class="is-current"{{end}}><span class="g-picker-name">{{.Title}}{{if .Sandbox}} <span class="g-sandbox-tag">Sandbox</span>{{end}}</span><span class="g-picker-meta">{{.Host}}</span></a></li>{{end}}
         </ul>
         {{else}}
         <p class="muted small g-picker-empty">No active sessions.</p>
@@ -37,7 +37,7 @@
         <details class="g-ended-group"{{if eq .CurrentStatus "archived"}} open{{end}}>
           <summary>Ended ({{len .EndedSessions}})</summary>
           <ul class="g-picker-list" id="g-picker-ended">
-            {{range .EndedSessions}}<li><a href="/grimm/{{.ID}}"{{if eq .ID $.Session}} aria-current="page" class="is-current"{{end}}><span class="g-picker-name">{{.Title}}</span><span class="g-picker-meta">{{.Host}}</span></a></li>{{end}}
+            {{range .EndedSessions}}<li><a href="/grimm/{{.ID}}"{{if eq .ID $.Session}} aria-current="page" class="is-current"{{end}}><span class="g-picker-name">{{.Title}}{{if .Sandbox}} <span class="g-sandbox-tag">Sandbox</span>{{end}}</span><span class="g-picker-meta">{{.Host}}</span></a></li>{{end}}
           </ul>
         </details>
         {{end}}
@@ -48,6 +48,7 @@
     </div>
     <a class="btn sm ghost" href="/?new=1" title="Start another session">＋ New</a>
     <span class="g-chip" id="g-chip" title=""><span class="g-repo" id="g-repo">…</span><code class="g-branch" id="g-branch"></code></span>
+    <span class="g-sandbox" id="g-sandbox" data-status="{{.CurrentSandboxStatus}}"{{if not .CurrentSandbox}} hidden{{end}} title="{{.CurrentSandboxImage}}"><span class="g-sandbox-icon" aria-hidden="true">⬡</span><span id="g-sandbox-label">{{if eq .CurrentSandboxStatus "running"}}Sandboxed{{else if eq .CurrentSandboxStatus "removed"}}Sandbox removed{{else if eq .CurrentSandboxStatus "removing"}}Removing sandbox…{{else if eq .CurrentSandboxStatus "failed"}}Sandbox failed{{else}}Starting sandbox…{{end}}</span></span>
     <div class="g-cap-wrap" id="g-cap-wrap">
       <button type="button" class="g-cap" id="g-cap" aria-expanded="false" aria-controls="g-cap-pop" title="Live workers / this session's cap. Click to change the cap."{{if ne .CurrentStatus "active"}} disabled{{end}}>Workers <b id="g-cap-live">0</b>/<b id="g-cap-max">–</b></button>
       <div class="g-cap-pop" id="g-cap-pop" role="dialog" aria-label="Live-worker cap" hidden>
@@ -191,6 +192,7 @@
       <ul class="g-modal-list">
         <li><strong>Thread, transcripts &amp; roster:</strong> kept read-only in the <em>Ended</em> group and through <code>/api/sql</code>.</li>
         <li><strong>Workflows &amp; proposals:</strong> pending workflow proposals stay open on the <a href="/workflow-proposals">Proposals</a> page; running workflows keep running.</li>
+        <li id="g-end-sandbox-note"{{if not .CurrentSandbox}} hidden{{end}}><strong>Docker sandbox:</strong> stops and removes the session's container on <code>{{.CurrentHost}}</code>.</li>
       </ul>
       <div class="g-end-wt" id="g-end-wt">
         <div class="g-end-wt-status" id="g-end-wt-status" data-state="checking">Checking worktree for uncommitted changes…</div>
@@ -222,9 +224,19 @@
         <label>Host
           <select id="g-new-host" required>
             {{range .Hosts}}<option value="{{.Name}}" data-desk="{{.Desk}}" data-repos="{{range $i, $r := .Repos}}{{if $i}}
-{{end}}{{$r}}{{end}}" data-models="{{.ModelsJSON}}"{{if eq .Name $.DefaultHost}} selected{{end}}{{if not .Online}} disabled{{end}}>{{.Name}}{{if not .Online}} ({{.Status}}){{end}}</option>{{end}}
+{{end}}{{$r}}{{end}}" data-models="{{.ModelsJSON}}" data-sandbox="{{if .SandboxAvailable}}1{{end}}" data-sandbox-image="{{.SandboxDefaultImage}}" data-sandbox-error="{{.SandboxError}}"{{if eq .Name $.DefaultHost}} selected{{end}}{{if not .Online}} disabled{{end}}>{{.Name}}{{if not .Online}} ({{.Status}}){{else if .SandboxAvailable}} (Docker){{end}}</option>{{end}}
           </select>
         </label>
+        <div class="g-new-sandbox-box" id="g-new-sandbox-wrap">
+          <label class="g-new-check">
+            <input type="checkbox" id="g-new-sandbox">
+            <span>Run in Docker sandbox <small class="muted">(isolated per-session container)</small></span>
+          </label>
+          <p class="muted small g-new-sandbox-hint" id="g-new-sandbox-hint" hidden></p>
+          <label id="g-new-sandbox-image-wrap" hidden>Sandbox image <span class="muted">(optional)</span>
+            <input id="g-new-sandbox-image" placeholder="intelligence-sandbox:latest" spellcheck="false">
+          </label>
+        </div>
         <label>Repository on the host
           <input id="g-new-repo" list="g-new-repos" placeholder="/path/to/repo" spellcheck="false">
           <datalist id="g-new-repos"></datalist>
@@ -245,10 +257,10 @@
     </div>
   </div>
   {{if .ActiveSessions}}<div class="card"><div class="card-head"><h2>Active sessions</h2></div><ul class="g-session-list">
-    {{range .ActiveSessions}}<li><a href="/grimm/{{.ID}}">{{.Title}}</a> <span class="muted">{{.Host}} · {{.Repo}}</span></li>{{end}}
+    {{range .ActiveSessions}}<li><a href="/grimm/{{.ID}}">{{.Title}}</a>{{if .Sandbox}} <span class="g-sandbox-tag">Sandbox</span>{{end}} <span class="muted">{{.Host}} · {{.Repo}}</span></li>{{end}}
   </ul></div>{{end}}
   {{if .EndedSessions}}<div class="card"><details class="g-ended-group g-new-ended"><summary>Ended sessions ({{len .EndedSessions}})</summary><ul class="g-session-list">
-    {{range .EndedSessions}}<li><a href="/grimm/{{.ID}}">{{.Title}}</a> <span class="muted">{{.Host}} · {{.Repo}} · ended</span></li>{{end}}
+    {{range .EndedSessions}}<li><a href="/grimm/{{.ID}}">{{.Title}}</a>{{if .Sandbox}} <span class="g-sandbox-tag">Sandbox</span>{{end}} <span class="muted">{{.Host}} · {{.Repo}} · ended</span></li>{{end}}
   </ul></details></div>{{end}}
 </main>
 {{end}}

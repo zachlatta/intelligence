@@ -507,3 +507,49 @@
   .grimm-body.g-kbd .g-composer { padding: .3rem .45rem calc(.3rem + env(safe-area-inset-bottom)); }
   .grimm-body.g-kbd .g-box textarea { max-height: 5.5rem; }
 }
+
+
+/* Docker sandbox badge & new-session controls */
+.g-sandbox {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 500;
+  border: 1px solid rgba(14, 165, 233, .38); background: rgba(14, 165, 233, .1); color: #0369a1;
+  white-space: nowrap; flex-shrink: 0;
+}
+@media (prefers-color-scheme: dark) {
+  .g-sandbox { color: #7dd3fc; border-color: rgba(56, 189, 248, .38); background: rgba(56, 189, 248, .12); }
+}
+.g-sandbox[data-status="pending"], .g-sandbox[data-status="creating"], .g-sandbox[data-status="removing"] {
+  border-color: rgba(245, 158, 11, .4); background: rgba(245, 158, 11, .1); color: #b45309;
+}
+@media (prefers-color-scheme: dark) {
+  .g-sandbox[data-status="pending"], .g-sandbox[data-status="creating"], .g-sandbox[data-status="removing"] { color: #fcd34d; }
+}
+.g-sandbox[data-status="failed"], .g-sandbox[data-status="remove_failed"] {
+  border-color: rgba(239, 68, 68, .45); background: rgba(239, 68, 68, .12); color: #b91c1c;
+}
+@media (prefers-color-scheme: dark) {
+  .g-sandbox[data-status="failed"], .g-sandbox[data-status="remove_failed"] { color: #fca5a5; }
+}
+.g-sandbox[data-status="removed"] {
+  border-color: var(--line); background: transparent; color: var(--muted);
+}
+.g-sandbox-icon { font-size: 13px; line-height: 1; }
+.g-sandbox-tag {
+  display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 999px;
+  font-size: 10px; font-weight: 600; letter-spacing: .02em; text-transform: uppercase;
+  border: 1px solid rgba(14, 165, 233, .38); background: rgba(14, 165, 233, .1); color: #0369a1;
+  vertical-align: middle;
+}
+@media (prefers-color-scheme: dark) {
+  .g-sandbox-tag { color: #7dd3fc; border-color: rgba(56, 189, 248, .38); background: rgba(56, 189, 248, .12); }
+}
+.g-new-sandbox-box {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel);
+}
+.g-new-check {
+  display: flex; flex-direction: row !important; align-items: center; gap: 8px; cursor: pointer;
+}
+.g-new-check input[type="checkbox"] { width: auto; margin: 0; }
+.g-new-sandbox-hint { margin: 0; }

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/paseo"
+	"github.com/zachlatta/intelligence/internal/sandbox"
 )
 
 // Watcher keeps one connection to the host's Paseo daemon and its workspaces and agents current:
@@ -23,6 +24,8 @@ type Watcher struct {
 	// Tags, when set, gives a workspace's tags (tags.go). It is asked once per workspace, and again
 	// only after it fails.
 	Tags func(workspaceID string) ([]string, error)
+	// Sandbox, when set, runs sandbox_create and sandbox_remove commands on this host.
+	Sandbox *sandbox.Manager
 
 	mu          sync.Mutex
 	client      *paseo.Client

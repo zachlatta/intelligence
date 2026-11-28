@@ -58,93 +58,54 @@ FROM (
 ) c
 LEFT JOIN host_status s ON s.name = c.host;
 
--- Grimm reads the same: a session's host is available, returning, away or offline.
+-- Grimm reads the same: a session's host is available, returning, away or offline. This is
+-- 20261128T2055_sandbox_sessions's view with host_available and host_availability added.
 CREATE OR REPLACE VIEW grimm_session_status WITH (security_invoker = true) AS
- SELECT s.id,
-    s.account_id,
-    s.host,
-    s.repo,
-    s.title,
-    s.branch,
-    s.base,
-    s.workspace_id,
-    s.workspace_command_id,
-    s.workspace_error,
-    s.max_workers,
-    s.status,
-    s.created_at,
-    s.archived_at,
-    s.requested_manager_provider,
-    s.requested_manager_model,
-    s.requested_manager_thinking,
-    COALESCE(m.epoch, 0) AS manager_epoch,
-    COALESCE(m.agent_id, ''::text) AS manager_agent_id,
-    COALESCE(m.status, ''::text) AS manager_status,
-    COALESCE(m.error, ''::text) AS manager_error,
-    COALESCE(NULLIF(m.provider, ''::text), s.requested_manager_provider) AS manager_provider,
-    COALESCE(NULLIF(m.model, ''::text), s.requested_manager_model) AS manager_model,
-    COALESCE(NULLIF(m.thinking, ''::text), s.requested_manager_thinking) AS manager_thinking,
-    COALESCE(m.login, ''::text) AS manager_login,
-        CASE
-            WHEN (s.workspace_error <> ''::text) THEN 'offline'::text
-            WHEN ((EXISTS ( SELECT 1
-               FROM grimm_messages gm
-              WHERE ((gm.session_id = s.id) AND (gm.kind = 'human'::text) AND (gm.delivered_at IS NULL)))) AND ((m.status IS NULL) OR (m.status <> 'failed'::text))) THEN 'working'::text
-            WHEN ((m.status IS NULL) OR (m.status = ANY (ARRAY['ended'::text, 'failed'::text]))) THEN 'offline'::text
-            WHEN (m.status = ANY (ARRAY['pending'::text, 'starting'::text])) THEN 'starting'::text
-            WHEN (EXISTS ( SELECT 1
-               FROM commands c
-              WHERE ((c.host = s.host) AND (c.status = ANY (ARRAY['queued'::text, 'sent'::text, 'running'::text])) AND (c.kind = 'create_agent'::text) AND (c.id = m.command_id)))) THEN 'starting'::text
-            WHEN (EXISTS ( SELECT 1
-               FROM commands c
-              WHERE ((c.host = s.host) AND (c.status = ANY (ARRAY['queued'::text, 'sent'::text, 'running'::text])) AND (c.kind = 'send_message'::text) AND (m.agent_id <> ''::text) AND ((c.args ->> 'agentId'::text) = m.agent_id)))) THEN 'working'::text
-            WHEN (a.status IS NULL) THEN 'offline'::text
-            WHEN ((a.status = ANY (ARRAY['running'::text, 'initializing'::text])) AND m.prestarted AND (NOT (EXISTS ( SELECT 1
-               FROM grimm_messages gm
-              WHERE ((gm.session_id = s.id) AND (gm.kind = 'human'::text)))))) THEN 'starting'::text
-            WHEN (a.status = ANY (ARRAY['running'::text, 'initializing'::text])) THEN 'working'::text
-            ELSE 'idle'::text
-        END AS manager_state,
-        CASE
-            WHEN (a.status = 'running'::text) THEN a.updated_at
-            ELSE NULL::timestamp with time zone
-        END AS manager_turn_at,
-    (( SELECT count(*) AS count
-           FROM grimm_workers w
-          WHERE ((w.session_id = s.id) AND (w.status = ANY (ARRAY['starting'::text, 'running'::text, 'idle'::text])))))::integer AS live_workers,
-    (( SELECT count(*) AS count
-           FROM grimm_workers w
-          WHERE ((w.session_id = s.id) AND (w.status = ANY (ARRAY['starting'::text, 'running'::text])))))::integer AS working_workers,
-    (( SELECT count(*) AS count
-           FROM grimm_wakeups u
-          WHERE ((u.session_id = s.id) AND (u.delivered_at IS NULL))))::integer AS pending_updates,
-    h.online AS host_online,
-    COALESCE(h.available, false) AS host_available,
-    COALESCE(h.availability, 'offline'::text) AS host_availability
-   FROM (((grimm_sessions s
-     LEFT JOIN LATERAL ( SELECT m_1.session_id,
-            m_1.account_id,
-            m_1.epoch,
-            m_1.host,
-            m_1.agent_id,
-            m_1.command_id,
-            m_1.provider,
-            m_1.model,
-            m_1.thinking,
-            m_1.login,
-            m_1.long_window,
-            m_1.score,
-            m_1.status,
-            m_1.error,
-            m_1.created_at,
-            m_1.ended_at,
-            m_1.prestarted
-           FROM grimm_managers m_1
-          WHERE (m_1.session_id = s.id)
-          ORDER BY m_1.epoch DESC
-         LIMIT 1) m ON (true))
-     LEFT JOIN agents a ON (((a.host = m.host) AND (a.id = m.agent_id) AND (m.agent_id <> ''::text))))
-     LEFT JOIN host_status h ON ((h.name = s.host)));
+SELECT s.*,
+       coalesce(m.epoch, 0) AS manager_epoch, coalesce(m.agent_id, '') AS manager_agent_id,
+       coalesce(m.status, '') AS manager_status, coalesce(m.error, '') AS manager_error,
+       coalesce(nullif(m.provider, ''), s.requested_manager_provider) AS manager_provider,
+       coalesce(nullif(m.model, ''), s.requested_manager_model) AS manager_model,
+       coalesce(nullif(m.thinking, ''), s.requested_manager_thinking) AS manager_thinking,
+       coalesce(m.login, '') AS manager_login,
+       CASE
+         WHEN s.workspace_error <> '' OR s.container_error <> '' THEN 'offline'
+         WHEN s.container AND s.container_status IN ('pending', 'creating') THEN 'starting'
+         WHEN EXISTS (
+           SELECT 1 FROM grimm_messages gm
+           WHERE gm.session_id = s.id AND gm.kind = 'human' AND gm.delivered_at IS NULL
+         ) AND (m.status IS NULL OR m.status <> 'failed') THEN 'working'
+         WHEN m.status IS NULL OR m.status IN ('ended', 'failed') THEN 'offline'
+         WHEN m.status IN ('pending', 'starting') THEN 'starting'
+         WHEN EXISTS (
+           SELECT 1 FROM commands c
+           WHERE c.host = s.host AND c.status IN ('queued', 'sent', 'running')
+             AND c.kind = 'create_agent' AND c.id = m.command_id
+         ) THEN 'starting'
+         WHEN EXISTS (
+           SELECT 1 FROM commands c
+           WHERE c.host = s.host AND c.status IN ('queued', 'sent', 'running')
+             AND c.kind = 'send_message' AND m.agent_id <> '' AND c.args->>'agentId' = m.agent_id
+         ) THEN 'working'
+         WHEN a.status IS NULL THEN 'offline'
+         WHEN a.status IN ('running', 'initializing')
+              AND m.prestarted
+              AND NOT EXISTS (SELECT 1 FROM grimm_messages gm WHERE gm.session_id = s.id AND gm.kind = 'human')
+           THEN 'starting'
+         WHEN a.status IN ('running', 'initializing') THEN 'working'
+         ELSE 'idle'
+       END AS manager_state,
+       CASE WHEN a.status = 'running' THEN a.updated_at END AS manager_turn_at,
+       (SELECT count(*) FROM grimm_workers w WHERE w.session_id = s.id AND w.status IN ('starting', 'running', 'idle'))::int AS live_workers,
+       (SELECT count(*) FROM grimm_workers w WHERE w.session_id = s.id AND w.status IN ('starting', 'running'))::int AS working_workers,
+       (SELECT count(*) FROM grimm_wakeups u WHERE u.session_id = s.id AND u.delivered_at IS NULL)::int AS pending_updates,
+       h.online AS host_online,
+       coalesce(h.available, false) AS host_available,
+       coalesce(h.availability, 'offline') AS host_availability
+FROM grimm_sessions s
+LEFT JOIN LATERAL (SELECT * FROM grimm_managers m WHERE m.session_id = s.id ORDER BY m.epoch DESC LIMIT 1) m ON true
+LEFT JOIN agents a ON a.host = m.host AND a.id = m.agent_id AND m.agent_id <> ''
+LEFT JOIN host_status h ON h.name = s.host;
 
 CREATE OR REPLACE VIEW grimm_host_resources WITH (security_invoker = true) AS
  SELECT s.id AS session_id,

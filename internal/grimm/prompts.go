@@ -79,6 +79,9 @@ Research & prototype workers (never for real production changes):
 ## Standing directives (at session start; `+"`%[1]s directive list`"+` has the current ones)
 %[7]s
 `, ctlCmd, s.Repo, s.Branch, s.Host, busCmd, s.MaxWorkers, bullets(directives))
+	if s.Sandbox {
+		fmt.Fprintf(&b, "\n## Sandbox\n- This session runs inside an isolated Docker sandbox container on %s (image `%s`), with the session worktree bind-mounted at the same path.\n", s.Host, s.SandboxImage)
+	}
 	if len(first) > 0 {
 		b.WriteString("\n## The human's first message\n\n")
 		b.WriteString(strings.Join(first, "\n\n"))

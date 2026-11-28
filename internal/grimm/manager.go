@@ -123,8 +123,8 @@ func (s *Service) deliverHuman(ctx context.Context, tx pgx.Tx, sess Session, imm
 		}
 		return nil
 	}
-	if sess.WorkspaceID == "" {
-		return nil // the worktree is not ready: the supervisor starts the manager when it is
+	if sess.WorkspaceID == "" || !sess.sandboxReady() {
+		return nil // wait for the worktree (and sandbox container, if enabled) to be ready
 	}
 	if !immediate && ok && m.Status == "failed" {
 		var failCount int
@@ -236,7 +236,7 @@ func (s *Service) startManager(ctx context.Context, tx pgx.Tx, sess Session, fir
 // prestartManager starts the session's first manager as soon as the worktree is ready, so agent
 // spawn and turn-1 bootstrap complete before the human's first message.
 func (s *Service) prestartManager(ctx context.Context, tx pgx.Tx, sess Session) (bool, error) {
-	if sess.WorkspaceID == "" || sess.WorkspaceError != "" {
+	if sess.WorkspaceID == "" || sess.WorkspaceError != "" || !sess.sandboxReady() || sess.SandboxError != "" {
 		return false, nil
 	}
 	_, ok, err := currentManager(ctx, tx, sess.ID)
