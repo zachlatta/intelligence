@@ -1699,12 +1699,16 @@ host that has Docker available:
   `agents.providers.claude.command = ["intelligence", "sandbox", "exec", "--", "claude"]` in
   `~/.paseo/config.json`). Keep the built-in provider id (`claude`) so unattended modes, usage
   meters, model groups and Grimm policies keep working unchanged.
-- **Capability reporting:** `intelligence host` probes Docker (`docker info`) and reports
-  `container_available`, `container_runtime`, `container_default_image` and `container_error` on
-  `hosts` (readable via `/api/sql`). Override the default image with `HOST_SANDBOX_IMAGE`, state
-  directory with `HOST_SANDBOX_STATE_DIR`, or an optional host credential proxy URL with
-  `HOST_SANDBOX_ANTHROPIC_BASE_URL` (otherwise personal host logins under `~/.claude` / `~/.codex`
-  are bind-mounted at runtime—never baked into images).
+- **Capability reporting:** `intelligence host` probes Docker (`docker info`) and inspects
+  `~/.paseo/config.json` for providers wired to `intelligence sandbox exec`, reporting
+  `container_available`, `container_runtime`, `container_default_image`, `container_providers` and
+  `container_error` on `hosts` (readable via `/api/sql`). `container_available` is true only when
+  Docker is reachable and at least one Paseo provider is configured via `intelligence sandbox
+  setup-paseo`; sandboxed Grimm sessions constrain both the manager and hired workers to
+  `container_providers` so unwrapped providers never silently run unsandboxed on the host. Override
+  the default image with `HOST_SANDBOX_IMAGE`, state directory with `HOST_SANDBOX_STATE_DIR`, or an
+  optional host credential proxy URL with `HOST_SANDBOX_ANTHROPIC_BASE_URL` (otherwise personal
+  host logins under `~/.claude` / `~/.codex` are bind-mounted at runtime—never baked into images).
 - **Lifecycle:** pass `{"sandbox": true, "sandboxImage": "..."}` to `POST /api/grimm/sessions` (or
   check **Run in Docker sandbox** on the new-session form). Once the session worktree is created,
   the supervisor enqueues `sandbox_create` before starting the manager; the host starts a hardened

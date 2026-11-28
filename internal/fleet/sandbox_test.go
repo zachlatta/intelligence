@@ -1,6 +1,7 @@
 package fleet
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -24,6 +25,7 @@ func TestRecordPersistsSandboxCapability(t *testing.T) {
 			Available:    true,
 			Runtime:      "docker",
 			DefaultImage: "intelligence-sandbox:latest",
+			Providers:    []string{"claude", "codex"},
 		},
 	}, now)
 	if err != nil {
@@ -32,11 +34,12 @@ func TestRecordPersistsSandboxCapability(t *testing.T) {
 
 	var avail bool
 	var runtime, img, sErr string
-	if err := d.Owner.QueryRow(ctx, `SELECT container_available, container_runtime, container_default_image, container_error FROM hosts WHERE name = 'docker-host'`).
-		Scan(&avail, &runtime, &img, &sErr); err != nil {
+	var providers []string
+	if err := d.Owner.QueryRow(ctx, `SELECT container_available, container_runtime, container_default_image, container_providers, container_error FROM hosts WHERE name = 'docker-host'`).
+		Scan(&avail, &runtime, &img, &providers, &sErr); err != nil {
 		t.Fatalf("query hosts: %v", err)
 	}
-	if !avail || runtime != "docker" || img != "intelligence-sandbox:latest" || sErr != "" {
-		t.Fatalf("got (%v, %q, %q, %q)", avail, runtime, img, sErr)
+	if !avail || runtime != "docker" || img != "intelligence-sandbox:latest" || !slices.Equal(providers, []string{"claude", "codex"}) || sErr != "" {
+		t.Fatalf("got (%v, %q, %q, %v, %q)", avail, runtime, img, providers, sErr)
 	}
 }

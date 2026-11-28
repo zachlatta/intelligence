@@ -94,8 +94,8 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
 			return err
 		}
 		if rep.Sandbox != nil {
-			if _, err := tx.Exec(ctx, `UPDATE hosts SET container_available = $2, container_runtime = $3, container_default_image = $4, container_error = $5 WHERE name = $1`,
-				rep.Name, rep.Sandbox.Available, rep.Sandbox.Runtime, rep.Sandbox.DefaultImage, rep.Sandbox.Error); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE hosts SET container_available = $2, container_runtime = $3, container_default_image = $4, container_providers = $5, container_error = $6 WHERE name = $1`,
+				rep.Name, rep.Sandbox.Available, rep.Sandbox.Runtime, rep.Sandbox.DefaultImage, nonNil(rep.Sandbox.Providers), rep.Sandbox.Error); err != nil {
 				return err
 			}
 		}

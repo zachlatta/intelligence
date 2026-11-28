@@ -24,10 +24,15 @@ commands:
   setup-paseo [--provider P]    configure ~/.paseo/config.json to use intelligence sandbox exec`)
 		return 0
 	}
+	var paseoCfg string
+	if ph := getenv("HOST_PASEO_HOME"); ph != "" {
+		paseoCfg = filepath.Join(ph, "config.json")
+	}
 	mgr := &Manager{
-		StateDir:     getenv("HOST_SANDBOX_STATE_DIR"),
-		DefaultImage: getenv("HOST_SANDBOX_IMAGE"),
-		AuthProxyURL: getenv("HOST_SANDBOX_ANTHROPIC_BASE_URL"),
+		StateDir:        getenv("HOST_SANDBOX_STATE_DIR"),
+		PaseoConfigPath: paseoCfg,
+		DefaultImage:    getenv("HOST_SANDBOX_IMAGE"),
+		AuthProxyURL:    getenv("HOST_SANDBOX_ANTHROPIC_BASE_URL"),
 	}
 	switch args[0] {
 	case "exec":

@@ -28,6 +28,7 @@ func TestGrimmSandboxUIAndAPI(t *testing.T) {
 		Available:    true,
 		Runtime:      "docker",
 		DefaultImage: "intelligence-sandbox:latest",
+		Providers:    []string{"claude"},
 	}
 	if ack := stream.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 		t.Fatal(ack.Error)

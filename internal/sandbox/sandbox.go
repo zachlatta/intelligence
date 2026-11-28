@@ -37,10 +37,11 @@ const (
 
 // Capability describes whether this host can run sandboxed sessions.
 type Capability struct {
-	Available    bool   `json:"available"`
-	Runtime      string `json:"runtime,omitempty"`
-	DefaultImage string `json:"defaultImage,omitempty"`
-	Error        string `json:"error,omitempty"`
+	Available    bool     `json:"available"`
+	Runtime      string   `json:"runtime,omitempty"`
+	DefaultImage string   `json:"defaultImage,omitempty"`
+	Providers    []string `json:"providers,omitempty"`
+	Error        string   `json:"error,omitempty"`
 }
 
 // Meta is the on-disk record for an active sandbox on the host.
@@ -108,6 +109,7 @@ func (osRunner) ExecInteractive(ctx context.Context, stdin io.Reader, stdout, st
 type Manager struct {
 	StateDir        string // default ~/.intelligence/sandboxes
 	HomeDir         string // default os.UserHomeDir()
+	PaseoConfigPath string // default ~/.paseo/config.json
 	DefaultImage    string // default DefaultImage
 	AuthProxyURL    string // optional host credential proxy URL (ANTHROPIC_BASE_URL)
 	IntelligenceBin string // optional path to host intelligence binary to bind-mount at /usr/local/bin/intelligence
@@ -142,6 +144,13 @@ func (m *Manager) stateDir() string {
 		return m.StateDir
 	}
 	return filepath.Join(m.homeDir(), ".intelligence", "sandboxes")
+}
+
+func (m *Manager) paseoConfigPath() string {
+	if strings.TrimSpace(m.PaseoConfigPath) != "" {
+		return strings.TrimSpace(m.PaseoConfigPath)
+	}
+	return filepath.Join(m.homeDir(), ".paseo", "config.json")
 }
 
 func (m *Manager) defaultImage() string {
@@ -235,7 +244,54 @@ func FindGitCommonDir(workDir string) string {
 	return gitDir
 }
 
-// Probe checks whether Docker is reachable on this host.
+// ConfiguredPaseoProviders inspects Paseo's config.json and returns the sorted list of
+// provider IDs whose command override routes through `intelligence sandbox exec`.
+func ConfiguredPaseoProviders(configPath string) ([]string, error) {
+	raw, err := os.ReadFile(configPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil, nil
+	}
+	var doc struct {
+		Agents struct {
+			Providers map[string]struct {
+				Enabled *bool    `json:"enabled"`
+				Command []string `json:"command"`
+			} `json:"providers"`
+		} `json:"agents"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", configPath, err)
+	}
+	var out []string
+	for id, cfg := range doc.Agents.Providers {
+		if cfg.Enabled != nil && !*cfg.Enabled {
+			continue
+		}
+		if isSandboxExecCommand(cfg.Command) {
+			out = append(out, strings.ToLower(strings.TrimSpace(id)))
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func isSandboxExecCommand(cmd []string) bool {
+	if len(cmd) < 3 {
+		return false
+	}
+	base := filepath.Base(strings.TrimSpace(cmd[0]))
+	return (base == "intelligence" || strings.HasPrefix(base, "intelligence-")) &&
+		cmd[1] == "sandbox" && cmd[2] == "exec"
+}
+
+// Probe checks whether Docker is reachable on this host and at least one Paseo provider
+// is configured to route through `intelligence sandbox exec`.
 func (m *Manager) Probe(ctx context.Context) Capability {
 	out, err := m.runner().Run(ctx, "docker", "info", "--format", "{{.ServerVersion}}")
 	if err != nil {
@@ -252,10 +308,28 @@ func (m *Manager) Probe(ctx context.Context) Capability {
 			Error:        msg,
 		}
 	}
+	providers, perr := ConfiguredPaseoProviders(m.paseoConfigPath())
+	if perr != nil {
+		return Capability{
+			Available:    false,
+			Runtime:      "docker",
+			DefaultImage: m.defaultImage(),
+			Error:        perr.Error(),
+		}
+	}
+	if len(providers) == 0 {
+		return Capability{
+			Available:    false,
+			Runtime:      "docker",
+			DefaultImage: m.defaultImage(),
+			Error:        "no Paseo providers configured for sandbox; run intelligence sandbox setup-paseo --provider claude",
+		}
+	}
 	return Capability{
 		Available:    true,
 		Runtime:      "docker",
 		DefaultImage: m.defaultImage(),
+		Providers:    providers,
 	}
 }
 

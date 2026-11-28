@@ -4,6 +4,7 @@ ALTER TABLE hosts
     ADD COLUMN container_available     boolean NOT NULL DEFAULT false,
     ADD COLUMN container_runtime       text    NOT NULL DEFAULT '',
     ADD COLUMN container_default_image text    NOT NULL DEFAULT '',
+    ADD COLUMN container_providers     text[]  NOT NULL DEFAULT '{}',
     ADD COLUMN container_error         text    NOT NULL DEFAULT '';
 
 ALTER TABLE grimm_sessions

@@ -172,6 +172,16 @@ func score(p *float64) float64 {
 	return *p
 }
 
+// sandboxProviders returns the provider IDs configured to route through `intelligence sandbox exec`
+// on host, as reported in hosts.container_providers.
+func sandboxProviders(ctx context.Context, tx pgx.Tx, host string) ([]string, error) {
+	var providers []string
+	if err := tx.QueryRow(ctx, `SELECT coalesce(container_providers, '{}') FROM hosts WHERE name = $1`, host).Scan(&providers); err != nil {
+		return nil, err
+	}
+	return providers, nil
+}
+
 // pick chooses the plan a role's hire runs on in session s, under s's lock: prefer, if set, is a
 // provider or provider/model the hire asked for.
 func pick(ctx context.Context, tx pgx.Tx, s Session, role, prefer string) (Candidate, error) {
@@ -181,6 +191,22 @@ func pick(ctx context.Context, tx pgx.Tx, s Session, role, prefer string) (Candi
 	}
 	if len(cands) == 0 {
 		return Candidate{}, conflict("no plan to hire on: %s has no model group entries (add models to a model group on Plans)", s.Host)
+	}
+	var allowedSandbox []string
+	if s.Sandbox {
+		allowedSandbox, err = sandboxProviders(ctx, tx, s.Host)
+		if err != nil {
+			return Candidate{}, err
+		}
+		if len(allowedSandbox) == 0 {
+			return Candidate{}, conflict("no Paseo providers are configured for Docker sandbox on %s (run intelligence sandbox setup-paseo)", s.Host)
+		}
+		for i := range cands {
+			if cands[i].Eligible && !slices.Contains(allowedSandbox, cands[i].Provider) {
+				cands[i].Eligible = false
+				cands[i].Reason = "not configured for Docker sandbox on " + s.Host
+			}
+		}
 	}
 	p := PolicyFor(role)
 	var avoid []string
@@ -211,6 +237,9 @@ func pick(ctx context.Context, tx pgx.Tx, s Session, role, prefer string) (Candi
 		prov, model, _ := strings.Cut(prefer, "/")
 		if slices.Contains(disabledProviders, prov) {
 			return Candidate{}, badRequest("provider %s is disabled", prov)
+		}
+		if s.Sandbox && !slices.Contains(allowedSandbox, prov) {
+			return Candidate{}, badRequest("provider %s is not configured for Docker sandbox on %s (configured: %s)", prov, s.Host, strings.Join(allowedSandbox, ", "))
 		}
 		if p.Providers != nil && !slices.Contains(p.Providers, prov) {
 			return Candidate{}, badRequest("role %s refused provider %s: %s", role, prefer, p.Reason)
@@ -278,6 +307,18 @@ func pickManager(ctx context.Context, tx pgx.Tx, s Session) (Candidate, error) {
 	}
 	if slices.Contains(disabledProviders, prov) {
 		return Candidate{}, badRequest("provider %s is disabled", prov)
+	}
+	if s.Sandbox {
+		allowed, err := sandboxProviders(ctx, tx, s.Host)
+		if err != nil {
+			return Candidate{}, err
+		}
+		if !slices.Contains(allowed, prov) {
+			if len(allowed) == 0 {
+				return Candidate{}, conflict("no Paseo providers are configured for Docker sandbox on %s (run intelligence sandbox setup-paseo)", s.Host)
+			}
+			return Candidate{}, conflict("provider %s is not configured for Docker sandbox on %s (configured: %s)", prov, s.Host, strings.Join(allowed, ", "))
+		}
 	}
 	cands, err := quota(ctx, tx, s.ID)
 	if err != nil {

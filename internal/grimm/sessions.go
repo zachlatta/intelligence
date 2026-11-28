@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -114,11 +115,13 @@ func (s *Service) CreateSession(ctx context.Context, account int64, n NewSession
 	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		var online, containerAvail bool
 		var defaultImage string
-		err := tx.QueryRow(ctx, `SELECT coalesce(h.online, false), coalesce(hs.container_available, false), coalesce(hs.container_default_image, '')
+		var containerProviders []string
+		err := tx.QueryRow(ctx, `SELECT coalesce(h.online, false), coalesce(hs.container_available, false),
+			coalesce(hs.container_default_image, ''), coalesce(hs.container_providers, '{}')
 			FROM host_keys k
 			LEFT JOIN host_status h ON h.name = k.host
 			LEFT JOIN hosts hs ON hs.name = k.host
-			WHERE k.account_id = $1 AND k.host = $2`, account, n.Host).Scan(&online, &containerAvail, &defaultImage)
+			WHERE k.account_id = $1 AND k.host = $2`, account, n.Host).Scan(&online, &containerAvail, &defaultImage, &containerProviders)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return badRequest("%s is not one of your hosts", n.Host)
 		}
@@ -128,8 +131,11 @@ func (s *Service) CreateSession(ctx context.Context, account int64, n NewSession
 		if !online {
 			return conflict("%s is not connected", n.Host)
 		}
-		if n.Sandbox && !containerAvail {
+		if n.Sandbox && (!containerAvail || len(containerProviders) == 0) {
 			return conflict("%s does not have Docker sandbox support available", n.Host)
+		}
+		if n.Sandbox && n.ManagerProvider != "" && !slices.Contains(containerProviders, n.ManagerProvider) {
+			return badRequest("provider %s is not configured for Docker sandbox on %s (configured: %s)", n.ManagerProvider, n.Host, strings.Join(containerProviders, ", "))
 		}
 		if n.Sandbox && n.SandboxImage == "" {
 			n.SandboxImage = defaultImage

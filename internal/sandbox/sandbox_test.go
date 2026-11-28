@@ -114,12 +114,25 @@ func TestProbe(t *testing.T) {
 			return []byte("29.10.1\n"), nil
 		},
 	}
-	m := &Manager{Runner: r, DefaultImage: "custom:1"}
+	paseoCfg := filepath.Join(t.TempDir(), "config.json")
+	m := &Manager{Runner: r, DefaultImage: "custom:1", PaseoConfigPath: paseoCfg}
+
+	// Docker OK, but no Paseo providers configured -> Available=false with actionable Error.
 	cap := m.Probe(context.Background())
-	if !cap.Available || cap.Runtime != "docker" || cap.DefaultImage != "custom:1" || cap.Error != "" {
-		t.Fatalf("unexpected capability: %+v", cap)
+	if cap.Available || cap.Runtime != "docker" || len(cap.Providers) != 0 || !strings.Contains(cap.Error, "setup-paseo") {
+		t.Fatalf("expected unavailable capability without setup-paseo, got %+v", cap)
 	}
 
+	// Configure claude via SetupPaseoConfig -> Available=true with Providers=["claude"].
+	if err := SetupPaseoConfig(paseoCfg, "intelligence", "claude"); err != nil {
+		t.Fatalf("SetupPaseoConfig: %v", err)
+	}
+	cap = m.Probe(context.Background())
+	if !cap.Available || cap.Runtime != "docker" || cap.DefaultImage != "custom:1" || cap.Error != "" || !slices.Equal(cap.Providers, []string{"claude"}) {
+		t.Fatalf("unexpected capability with claude wrapped: %+v", cap)
+	}
+
+	// Docker unreachable -> Available=false with docker error.
 	r.runFunc = func(_ context.Context, _ string, _ ...string) ([]byte, error) {
 		return []byte("Cannot connect to the Docker daemon"), errors.New("exit status 1")
 	}

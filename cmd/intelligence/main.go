@@ -462,10 +462,11 @@ func runHost(ctx context.Context) error {
 		ProbeUnsupported: probeUnsupported,
 	}
 	b.Sandbox = &sandbox.Manager{
-		StateDir:     os.Getenv("HOST_SANDBOX_STATE_DIR"),
-		HomeDir:      home,
-		DefaultImage: os.Getenv("HOST_SANDBOX_IMAGE"),
-		AuthProxyURL: os.Getenv("HOST_SANDBOX_ANTHROPIC_BASE_URL"),
+		StateDir:        os.Getenv("HOST_SANDBOX_STATE_DIR"),
+		HomeDir:         home,
+		PaseoConfigPath: filepath.Join(c.PaseoHome, "config.json"),
+		DefaultImage:    os.Getenv("HOST_SANDBOX_IMAGE"),
+		AuthProxyURL:    os.Getenv("HOST_SANDBOX_ANTHROPIC_BASE_URL"),
 	}
 	log.Printf("intelligence host %s streaming as %s to %s (self-update %v)", v, c.Name, c.Server, b.Update != nil)
 	return b.Run(ctx)
