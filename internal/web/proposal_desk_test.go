@@ -21,6 +21,7 @@ func TestProposalAnswerUsesDeskCatalog(t *testing.T) {
 		wantHost, wantCwd string
 		workspace         bool
 		firstOffline      bool
+		firstAway         bool // host-1 comes and goes and has only just come back: online, not available
 	}{
 		{name: "catalog identifier", first: []hostclient.Project{project("Desk", "/catalog/private-notes")}, wantHost: "host-1", wantCwd: "/catalog/private-notes"},
 		{name: "desk host beats saved host", first: []hostclient.Project{project("other", "/catalog/desk-copy")}, second: []hostclient.Project{project("Notes", "/catalog/second/desk")}, wantHost: "host-2", wantCwd: "/catalog/second/desk"},
@@ -28,6 +29,7 @@ func TestProposalAnswerUsesDeskCatalog(t *testing.T) {
 		{name: "online desk beats offline saved desk", first: []hostclient.Project{project("desk", "/catalog/preferred/desk")}, second: []hostclient.Project{project("desk", "/catalog/online/desk")}, firstOffline: true, wantHost: "host-2", wantCwd: "/catalog/online/desk"},
 		{name: "offline desk beats online non-desk", first: []hostclient.Project{project("desk", "/catalog/preferred/desk")}, second: []hostclient.Project{project("other", "/catalog/online/other")}, firstOffline: true, wantHost: "host-1", wantCwd: "/catalog/preferred/desk"},
 		{name: "online fallback beats offline saved host", first: []hostclient.Project{project("other", "/catalog/other")}, second: []hostclient.Project{project("other", "/catalog/another")}, firstOffline: true, wantHost: "host-2", wantCwd: "~"},
+		{name: "available desk beats a just-returned intermittent saved desk", first: []hostclient.Project{project("desk", "/catalog/preferred/desk")}, second: []hostclient.Project{project("desk", "/catalog/online/desk")}, firstAway: true, wantHost: "host-2", wantCwd: "/catalog/online/desk"},
 		{name: "workspace catalog fallback", workspace: true, wantHost: "host-1", wantCwd: "/catalog/legacy/desk"},
 		{name: "no desk falls back visibly", first: []hostclient.Project{project("other", "/catalog/desk-copy"), {ID: "plain-dir", Name: "desk", Kind: "directory", Directory: "/catalog/not-a-repository"}}, wantHost: "host-1", wantCwd: "~"},
 	} {
@@ -50,6 +52,11 @@ func TestProposalAnswerUsesDeskCatalog(t *testing.T) {
 			}
 			if tc.firstOffline {
 				if _, err := d.Owner.Exec(t.Context(), "UPDATE hosts SET stream_id=NULL,last_seen=now()-interval '2 minutes' WHERE name='host-1'"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.firstAway {
+				if _, err := d.Owner.Exec(t.Context(), "UPDATE hosts SET intermittent=true,online_since=now() WHERE name='host-1'"); err != nil {
 					t.Fatal(err)
 				}
 			}

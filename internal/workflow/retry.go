@@ -51,12 +51,26 @@ func (e *Engine) retryStart(ctx context.Context, tx pgx.Tx, r run, c fleet.Comma
 		return true, msg, nil
 	}
 	overdue := !at.Before(due.Add(RetryWaitLimit))
-	ready, err := retryHostReady(ctx, tx, r.Host)
+	ready, err := retryHostReady(ctx, tx, r.Host, at)
 	if overdue && errors.Is(err, pgx.ErrNoRows) {
 		ready, err = false, nil // a host that is gone cannot take it: fail the run below
 	}
 	if err != nil {
 		return true, msg, err
+	}
+	if overdue && !ready {
+		// A host that comes and goes (a laptop) and is away has not failed the run: it sleeps. The
+		// retry waits, unspent, however long: it is due again now, so once the host is back and
+		// reporting it has the whole RetryWaitLimit for room, as a fresh retry has.
+		away, err := e.hostAway(ctx, tx, r.Host)
+		if err != nil {
+			return true, msg, err
+		}
+		if away != "" {
+			_, err := tx.Exec(ctx, `UPDATE workflow_runs SET start_retry_queued=false, queue_reason='', start_retry_at=$2
+				WHERE id=$1`, r.ID, at)
+			return true, msg, err
+		}
 	}
 	if ready && r.skipsQueue() {
 		// Started by hand or immediate, ahead of the queue and whatever the load: its retry is too.
@@ -93,10 +107,13 @@ func (e *Engine) retryStart(ctx context.Context, tx pgx.Tx, r run, c fleet.Comma
 	return true, msg, err
 }
 
-func retryHostReady(ctx context.Context, tx pgx.Tx, host string) (bool, error) {
+// An intermittent host is ready only while available at at (host_availability), so a retry does
+// not go to a laptop on a dark wake.
+func retryHostReady(ctx context.Context, tx pgx.Tx, host string, at time.Time) (bool, error) {
 	var ready bool
-	err := tx.QueryRow(ctx, `SELECT s.online AND s.connected AND h.start_retry_keys
-		FROM host_status s JOIN hosts h USING (name) WHERE name=$1`, host).Scan(&ready)
+	err := tx.QueryRow(ctx, `SELECT CASE WHEN h.intermittent THEN host_availability(h, $2) = 'available' ELSE s.online END
+			AND s.connected AND h.start_retry_keys
+		FROM host_status s JOIN hosts h USING (name) WHERE name=$1`, host, at).Scan(&ready)
 	return ready, err
 }
 

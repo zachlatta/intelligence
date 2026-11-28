@@ -801,9 +801,11 @@ func (e *Engine) startRunTx(ctx context.Context, tx pgx.Tx, account int64, workf
 		var why string
 		if priority != PriorityImmediate { // immediate skips the queue and the host's capacity
 			why, err = e.room(ctx, tx, host, "", repo, estimate)
-			if err != nil {
-				return err
-			}
+		} else { // but not a host that is away (an intermittent one, asleep)
+			why, err = e.hostAway(ctx, tx, host)
+		}
+		if err != nil {
+			return err
 		}
 		status := FindingProject
 		if why != "" {

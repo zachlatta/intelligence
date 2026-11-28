@@ -352,8 +352,11 @@ type grimmModelOption struct {
 
 // grimmHost is a host the new-session form offers.
 type grimmHost struct {
-	Name       string
+	Name string
+	// Online: it can take a session now (host_status.available: an intermittent host only while
+	// it is up and reporting); Status is why not (offline, away or returning).
 	Online     bool
+	Status     string
 	Repos      []string
 	Desk       string // its desk checkout, the form's repository by default; "" when it has none
 	ModelsJSON string // JSON-encoded []grimmModelOption available on this host
@@ -431,17 +434,17 @@ func (a *app) grimmPage(v viewer) http.HandlerFunc {
 	}
 }
 
-// grimmHosts are the account's hosts, online first, with the repositories each has registered.
+// grimmHosts are the account's hosts, available first, with the repositories each has registered.
 func grimmHosts(ctx context.Context, p *pgxpool.Pool) ([]grimmHost, error) {
-	rows, err := p.Query(ctx, `SELECT h.name, coalesce(h.online, false),
+	rows, err := p.Query(ctx, `SELECT h.name, coalesce(h.available, false), coalesce(h.availability, 'offline'),
 		coalesce((SELECT array_agg(DISTINCT r.directory ORDER BY r.directory) FROM host_repositories r WHERE r.host = h.name), '{}')
-		FROM host_status h ORDER BY coalesce(h.online, false) DESC, h.name`)
+		FROM host_status h ORDER BY coalesce(h.available, false) DESC, h.name`)
 	if err != nil {
 		return nil, err
 	}
 	hosts, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (grimmHost, error) {
 		var h grimmHost
-		return h, r.Scan(&h.Name, &h.Online, &h.Repos)
+		return h, r.Scan(&h.Name, &h.Online, &h.Status, &h.Repos)
 	})
 	if err != nil {
 		return nil, err

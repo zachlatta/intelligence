@@ -16,10 +16,14 @@ import (
 // Host is a host as the server last heard from it, with its workspaces and their agents.
 // Report.Paseo carries the daemon's status; its Workspaces and Agents are empty here.
 type Host struct {
-	Report     hostclient.Report `json:"report"`
-	LastSeen   time.Time         `json:"lastSeen"` // when the server last heard from it
-	Online     bool              `json:"online"`   // it holds a stream to the server
-	Workspaces []WorkspaceAgents `json:"workspaces"`
+	Report   hostclient.Report `json:"report"`
+	LastSeen time.Time         `json:"lastSeen"` // when the server last heard from it
+	Online   bool              `json:"online"`   // it holds a stream to the server
+	// Intermittent: it comes and goes (a laptop). Availability is host_status.availability:
+	// available, returning, away (an intermittent host with no stream) or offline.
+	Intermittent bool              `json:"intermittent"`
+	Availability string            `json:"availability"`
+	Workspaces   []WorkspaceAgents `json:"workspaces"`
 }
 
 type WorkspaceAgents struct {
@@ -193,7 +197,8 @@ func (r *Registry) list(ctx context.Context, history bool) ([]Host, error) {
 	rows, err := r.p.Query(ctx, `SELECT name, client_version, collected_at, last_seen, online, connected, paseo_error,
 		status_error, paseo_version, hostname, listen, pid, started_at, providers, providers_at,
 		(SELECT projects FROM hosts WHERE hosts.name = host_status.name),
-		(SELECT start_retry_keys FROM hosts WHERE hosts.name = host_status.name)
+		(SELECT start_retry_keys FROM hosts WHERE hosts.name = host_status.name),
+		intermittent, availability
 		FROM host_status ORDER BY name`)
 	if err != nil {
 		return nil, err
@@ -204,7 +209,8 @@ func (r *Registry) list(ctx context.Context, history bool) ([]Host, error) {
 		var providers, projects []byte
 		p := &b.Report.Paseo
 		if err := row.Scan(&b.Report.Name, &b.Report.Version, &collected, &b.LastSeen, &b.Online, &p.Connected, &p.Error,
-			&p.StatusError, &p.Version, &p.Hostname, &p.Listen, &p.PID, &started, &providers, &providersAt, &projects, &b.Report.StartRetryKeys); err != nil {
+			&p.StatusError, &p.Version, &p.Hostname, &p.Listen, &p.PID, &started, &providers, &providersAt, &projects, &b.Report.StartRetryKeys,
+			&b.Intermittent, &b.Availability); err != nil {
 			return b, err
 		}
 		b.Report.CollectedAt, p.StartedAt, p.ProvidersAt = deref(collected), deref(started), deref(providersAt)

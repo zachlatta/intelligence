@@ -161,6 +161,37 @@ so nothing stale reads as current. The `host_status` view adds `online` (the hos
 to the server, `stream_id`, which was seen within the last minute) and counts; `workspace_status`
 adds each workspace's agent counts.
 
+### Hosts that come and go
+
+A laptop sleeps, closes its lid and leaves the network. Mark such a host as one that comes and
+goes (`hosts.intermittent`) with **Comes and goes** on the account page, or
+`POST /api/hosts/{host}/intermittent` with `{"intermittent": true}` (or `false`) from a signed-in
+browser session (204; 404 for a host outside the account). `host_status` adds `intermittent`,
+`online_since` (when the host's current run of being online began: a stream that takes over a host
+still online keeps it), `available` and `availability`, computed by the SQL function
+`host_availability(host, at)`:
+
+- `available`: an ordinary host while it is `online`, as before; an intermittent host once it has
+  been online for a minute and has sent a resource minute (`host_minutes`) in the last three.
+- `returning`: an intermittent host that is online but has only just come back (a dark wake lasts
+  seconds) or has stopped measuring itself.
+- `away`: an intermittent host with no live stream (asleep or offline); `offline` for any other.
+
+`host_current`, `grimm_session_status` and `grimm_host_resources` carry the same (`available`,
+`availability`, `intermittent`; `host_available`, `host_availability`, `host_intermittent`), so
+Grimm and workflows read whether a host can take work now through `/api/sql`. The machines page,
+the account page, the task composer and Grimm's new-session host picker show an intermittent host
+as available, returning or away, and offer it only while available. Nothing is done by hand when
+it comes back: it is available again once it has been up a minute and reports.
+
+While an intermittent host is not available, no new work goes to it: its queued runs wait, saying
+why (`queue_reason`), and so do immediate-priority runs; **Start now** answers 409; Grimm refuses
+a new session on it; proposal answers prefer any available host. Work already on it is paused, not
+failed: running runs keep their status and their page says they carry on when the host is back; a
+start retry waits, unspent, however long the host is away (an ordinary host offline past
+`RetryWaitLimit` still fails the run), and is due afresh when the host returns; the queue starts
+in order once the host is available; and the host raises no silent-host alert.
+
 Orchestrators continue in the same turn after `next`, `skip` and `back`, and wait for workers
 in the foreground. They end the turn after a successful `ask` or when the run is over.
 This lifecycle rule wraps every definition, including saved workflows.
@@ -1985,7 +2016,7 @@ that was down itself does not alert on every host. A silent host with active run
 `host_silence_alerts`: when it was last heard from, the runs it holds up by kind, and the OOM kills
 its probe last recorded (`oom_kills`: those in the hour up to its latest, however old, since a
 wedged host's probe often cannot upload until it is back). A host with no active
-runs never alerts. There is one open row per host (a unique index), so the alert never repeats while
+runs never alerts, nor does one that comes and goes (`hosts.intermittent`, above): its sleep is expected. There is one open row per host (a unique index), so the alert never repeats while
 the host stays down, on any instance or after a restart. When the host is heard from again the row
 gets `recovered_at`.
 
@@ -2189,6 +2220,8 @@ the account and enrollment routes, the host binaries and the streams (with a hos
 - `POST /api/host-enrollments/claim` with `{"code"}`: adds the host showing that code to the
   account (200 `{"host"}`); 404 for no such code, 409 for a host name another account holds.
 - `DELETE /api/hosts/{host}`: removes the host from the account, with everything it reported (204).
+- `POST /api/hosts/{host}/intermittent` `{"intermittent": true|false}`: marks the host as one that
+  comes and goes, or not (204; Hosts that come and go, above).
 
 Writes from a browser (everything but the host's own enrollment calls) must come from this
 origin (another site's request is refused with 403), and those with a body must send JSON (else

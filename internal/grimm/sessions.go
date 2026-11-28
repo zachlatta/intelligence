@@ -100,16 +100,23 @@ func (s *Service) CreateSession(ctx context.Context, account int64, n NewSession
 	}
 	var id string
 	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
-		var online bool
-		err := tx.QueryRow(ctx, `SELECT coalesce(h.online, false) FROM host_keys k LEFT JOIN host_status h ON h.name = k.host
-			WHERE k.account_id = $1 AND k.host = $2`, account, n.Host).Scan(&online)
+		// available: online, and for a host that comes and goes (a laptop), up a minute and reporting
+		var available bool
+		var availability string
+		err := tx.QueryRow(ctx, `SELECT coalesce(h.available, false), coalesce(h.availability, 'offline') FROM host_keys k LEFT JOIN host_status h ON h.name = k.host
+			WHERE k.account_id = $1 AND k.host = $2`, account, n.Host).Scan(&available, &availability)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return badRequest("%s is not one of your hosts", n.Host)
 		}
 		if err != nil {
 			return err
 		}
-		if !online {
+		switch {
+		case availability == "away":
+			return conflict("%s comes and goes and is away: start the session once it is back", n.Host)
+		case availability == "returning":
+			return conflict("%s comes and goes and has just come back: try again in a minute", n.Host)
+		case !available:
 			return conflict("%s is not connected", n.Host)
 		}
 		if n.Repo == "" {
