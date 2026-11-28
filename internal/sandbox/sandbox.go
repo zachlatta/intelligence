@@ -106,12 +106,13 @@ func (osRunner) ExecInteractive(ctx context.Context, stdin io.Reader, stdout, st
 
 // Manager creates, inspects, executes in, and removes sandbox containers on the local host.
 type Manager struct {
-	StateDir     string // default ~/.intelligence/sandboxes
-	HomeDir      string // default os.UserHomeDir()
-	DefaultImage string // default DefaultImage
-	AuthProxyURL string // optional host credential proxy URL (ANTHROPIC_BASE_URL)
-	Runner       Runner // default osRunner{}
-	Now          func() time.Time
+	StateDir        string // default ~/.intelligence/sandboxes
+	HomeDir         string // default os.UserHomeDir()
+	DefaultImage    string // default DefaultImage
+	AuthProxyURL    string // optional host credential proxy URL (ANTHROPIC_BASE_URL)
+	IntelligenceBin string // optional path to host intelligence binary to bind-mount at /usr/local/bin/intelligence
+	Runner          Runner // default osRunner{}
+	Now             func() time.Time
 }
 
 func (m *Manager) runner() Runner {
@@ -148,6 +149,25 @@ func (m *Manager) defaultImage() string {
 		return strings.TrimSpace(m.DefaultImage)
 	}
 	return DefaultImage
+}
+
+func (m *Manager) resolveIntelligenceBin() string {
+	if p := strings.TrimSpace(m.IntelligenceBin); p != "" {
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			return p
+		}
+		return ""
+	}
+	if p, err := exec.LookPath("intelligence"); err == nil {
+		if abs, aerr := filepath.Abs(p); aerr == nil {
+			return abs
+		}
+		return p
+	}
+	if exe, err := os.Executable(); err == nil && filepath.Base(exe) == "intelligence" {
+		return exe
+	}
+	return ""
 }
 
 var (
@@ -284,16 +304,19 @@ func (m *Manager) Create(ctx context.Context, opts CreateOpts) (Meta, error) {
 
 	if containerID == "" {
 		home := m.homeDir()
+		uid, gid := os.Getuid(), os.Getgid()
 		args := []string{
 			"run", "-d",
 			"--name", name,
+			"--restart", "unless-stopped",
 			"--init",
+			"--network", "host",
 			"--cap-drop", "ALL",
 			"--security-opt", "no-new-privileges",
 			"--pids-limit", strconv.Itoa(DefaultPIDsLimit),
 			"--memory", fmt.Sprintf("%dm", memMB),
 			"--cpus", strconv.FormatFloat(cpus, 'f', -1, 64),
-			"--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
+			"--user", fmt.Sprintf("%d:%d", uid, gid),
 			"--label", LabelManaged + "=true",
 			"--label", LabelSandbox + "=" + opts.SessionID,
 			"-v", workDir + ":" + workDir + ":rw",
@@ -301,10 +324,22 @@ func (m *Manager) Create(ctx context.Context, opts CreateOpts) (Meta, error) {
 			"-e", "DISABLE_AUTOUPDATER=1",
 		}
 		if home != "" {
-			args = append(args, "-e", "HOME="+home)
+			args = append(args,
+				"-e", "HOME="+home,
+				"--tmpfs", fmt.Sprintf("%s:rw,nosuid,uid=%d,gid=%d,mode=0700", home, uid, gid),
+			)
 		}
 		if gitCommon != "" && !isSubpath(workDir, gitCommon) {
 			args = append(args, "-v", gitCommon+":"+gitCommon+":rw")
+		}
+		if bin := m.resolveIntelligenceBin(); bin != "" {
+			args = append(args, "-v", bin+":/usr/local/bin/intelligence:ro")
+		}
+		if home != "" {
+			intelCfg := filepath.Join(home, ".config", "intelligence")
+			if _, err := os.Stat(intelCfg); err == nil {
+				args = append(args, "-v", intelCfg+":"+intelCfg+":ro")
+			}
 		}
 		if strings.TrimSpace(m.AuthProxyURL) != "" {
 			args = append(args,
@@ -470,11 +505,12 @@ func shouldForwardEnv(key string) bool {
 	if forwardEnvExact[key] {
 		return true
 	}
-	return strings.HasPrefix(key, "CLAUDE_CODE_")
+	return strings.HasPrefix(key, "CLAUDE_CODE_") || strings.HasPrefix(key, "INTELLIGENCE_")
 }
 
 // Exec runs binary with args inside the matching sandbox container when cwd is under an active
-// sandbox's WorkDir, or directly on the host otherwise.
+// sandbox's WorkDir, or directly on the host otherwise. If the sandbox container has stopped,
+// Exec starts it automatically before running docker exec.
 func (m *Manager) Exec(ctx context.Context, cwd, binary string, args, env []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
 	meta, ok, err := m.LookupByCwd(cwd)
 	if err != nil {
@@ -482,6 +518,13 @@ func (m *Manager) Exec(ctx context.Context, cwd, binary string, args, env []stri
 	}
 	if !ok {
 		return m.runner().ExecInteractive(ctx, stdin, stdout, stderr, binary, args...)
+	}
+	if out, ierr := m.runner().Run(ctx, "docker", "inspect", "--format", "{{.State.Running}}", meta.ContainerName); ierr == nil {
+		if strings.TrimSpace(string(out)) == "false" {
+			if sout, serr := m.runner().Run(ctx, "docker", "start", meta.ContainerName); serr != nil {
+				return 1, fmt.Errorf("restart stopped sandbox %s: %s: %w", meta.ContainerName, strings.TrimSpace(string(sout)), serr)
+			}
+		}
 	}
 	dockerArgs := []string{"exec", "-i", "-w", filepath.Clean(cwd)}
 	for _, kv := range env {

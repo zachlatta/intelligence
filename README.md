@@ -1708,15 +1708,18 @@ host that has Docker available:
 - **Lifecycle:** pass `{"sandbox": true, "sandboxImage": "..."}` to `POST /api/grimm/sessions` (or
   check **Run in Docker sandbox** on the new-session form). Once the session worktree is created,
   the supervisor enqueues `sandbox_create` before starting the manager; the host starts a hardened
-  container (`--init --cap-drop ALL --security-opt no-new-privileges --pids-limit 512`) with the
-  worktree (and its git common dir) bind-mounted at the identical path so diffs, attachments and
-  file links keep working. `intelligence sandbox exec` checks the working directory: sandboxed
-  worktrees `docker exec` into the session container (forwarding `PASEO_AGENT_ID` and safe terminal
-  vars), while all other directories `execve` directly into the host binary with zero overhead.
-  Ending the session (`POST /api/grimm/sessions/{id}/archive`) enqueues `sandbox_remove`, stopping
-  and removing the container and its host metadata; the supervisor tracks `container_status`
-  (`pending`, `creating`, `running`, `failed`, `removing`, `removed`, `remove_failed`) in
-  `grimm_sessions` and `grimm_session_status`.
+  container (`--restart unless-stopped --init --network host --cap-drop ALL --security-opt
+  no-new-privileges --pids-limit 512`) with a writable per-session `$HOME` tmpfs, the host
+  `intelligence` binary (`/usr/local/bin/intelligence:ro`) and `~/.config/intelligence:ro` so
+  `intelligence grimm` commands work inside the sandbox, and the worktree (plus its git common dir)
+  bind-mounted at the identical path so diffs, attachments and file links keep working.
+  `intelligence sandbox exec` checks the working directory: sandboxed worktrees restart the
+  container if it was stopped and `docker exec` into it (forwarding `PASEO_AGENT_ID`,
+  `INTELLIGENCE_*` and safe terminal vars), while all other directories `execve` directly into the
+  host binary with zero overhead. Ending the session (`POST /api/grimm/sessions/{id}/archive`)
+  enqueues `sandbox_remove`, stopping and removing the container and its host metadata; the
+  supervisor tracks `container_status` (`pending`, `creating`, `running`, `failed`, `removing`,
+  `removed`, `remove_failed`) in `grimm_sessions` and `grimm_session_status`.
 
 ### Attachments
 

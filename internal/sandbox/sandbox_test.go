@@ -391,3 +391,122 @@ func TestSetupPaseoConfig(t *testing.T) {
 		t.Fatalf("claude.command = %v, want %v", got, want)
 	}
 }
+
+func TestCreateMountsIntelligenceWritableHomeAndRestartPolicy(t *testing.T) {
+	stateDir := t.TempDir()
+	homeDir := t.TempDir()
+	workDir := t.TempDir()
+	fakeBin := filepath.Join(t.TempDir(), "intelligence")
+	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(homeDir, ".config", "intelligence"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(homeDir, ".claude"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	var runArgs []string
+	r := &fakeRunner{
+		runFunc: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			if len(args) > 0 && args[0] == "inspect" {
+				return nil, errors.New("not found")
+			}
+			if len(args) > 0 && args[0] == "run" {
+				runArgs = append([]string(nil), args...)
+				return []byte("cid-m123\n"), nil
+			}
+			return nil, nil
+		},
+	}
+	m := &Manager{
+		StateDir:        stateDir,
+		HomeDir:         homeDir,
+		IntelligenceBin: fakeBin,
+		Runner:          r,
+	}
+	if _, err := m.Create(context.Background(), CreateOpts{
+		SessionID: "44444444-5555-6666-7777-888888888888",
+		WorkDir:   workDir,
+	}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	joined := strings.Join(runArgs, " ")
+	wantTmpfs := "--tmpfs " + homeDir + ":rw,nosuid,uid="
+	for _, want := range []string{
+		"--restart unless-stopped",
+		"--network host",
+		wantTmpfs,
+		"-v " + fakeBin + ":/usr/local/bin/intelligence:ro",
+		"-v " + filepath.Join(homeDir, ".config", "intelligence") + ":" + filepath.Join(homeDir, ".config", "intelligence") + ":ro",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("docker run args missing %q:\n%s", want, joined)
+		}
+	}
+	// tmpfs at $HOME must precede bind mounts under $HOME so Docker overlays them cleanly.
+	tmpfsIdx := strings.Index(joined, wantTmpfs)
+	claudeIdx := strings.Index(joined, filepath.Join(homeDir, ".claude"))
+	if tmpfsIdx < 0 || claudeIdx < 0 || tmpfsIdx > claudeIdx {
+		t.Errorf("expected --tmpfs $HOME before ~/.claude bind mount:\n%s", joined)
+	}
+}
+
+func TestExecRecoversStoppedContainerAndForwardsIntelligenceEnv(t *testing.T) {
+	stateDir := t.TempDir()
+	workDir := t.TempDir()
+	running := false
+	started := false
+	r := &fakeRunner{
+		runFunc: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			switch args[0] {
+			case "inspect":
+				if len(args) >= 3 && strings.Contains(args[2], ".Id") {
+					return nil, errors.New("not found")
+				}
+				if running {
+					return []byte("true\n"), nil
+				}
+				return []byte("false\n"), nil
+			case "run":
+				return []byte("cid-recov\n"), nil
+			case "start":
+				started = true
+				running = true
+				return nil, nil
+			}
+			return nil, nil
+		},
+	}
+	m := &Manager{StateDir: stateDir, HomeDir: t.TempDir(), Runner: r}
+	sid := "55555555-6666-7777-8888-999999999999"
+	if _, err := m.Create(context.Background(), CreateOpts{SessionID: sid, WorkDir: workDir}); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	env := []string{
+		"PASEO_AGENT_ID=ag_recov",
+		"INTELLIGENCE_URL=https://intelligence.example.com",
+		"UNRELATED_SECRET=nope",
+	}
+	code, err := m.Exec(context.Background(), workDir, "claude", []string{"--version"}, env, nil, &out, &errBuf)
+	if err != nil || code != 0 {
+		t.Fatalf("Exec: code=%d err=%v", code, err)
+	}
+	if !started {
+		t.Fatal("expected Exec to docker start stopped container before docker exec")
+	}
+	if len(r.execCalls) != 1 {
+		t.Fatalf("expected 1 docker exec call, got %d", len(r.execCalls))
+	}
+	joined := strings.Join(r.execCalls[0].args, " ")
+	if !strings.Contains(joined, "-e INTELLIGENCE_URL=https://intelligence.example.com") {
+		t.Fatalf("expected INTELLIGENCE_URL forwarded in %s", joined)
+	}
+	if strings.Contains(joined, "UNRELATED_SECRET") {
+		t.Fatalf("unexpected secret leaked in %s", joined)
+	}
+}
