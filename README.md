@@ -9,7 +9,7 @@ hosts and everything they report.
 
 ## How it fits together
 
-One binary, seven commands:
+One binary, nine commands:
 
 - `intelligence` (or `intelligence server`): the web app. It runs in Coolify with a Postgres
   database, reachable only on the tailnet.
@@ -172,10 +172,10 @@ goes (`hosts.intermittent`) with **Comes and goes** on the account page, with
 `POST /api/hosts/{host}/intermittent` and `{"intermittent": true}` (or `false`). The route takes a
 signed-in browser session or, for unattended agents, any of the account's host keys as
 `Authorization: Bearer <key>` (what the CLI sends); a key reaches only its own account's hosts. It
-answers 204; 404 for a host outside the account; 401 with no session and no valid host key. `host_status` adds `intermittent`,
-`online_since` (when the host's current run of being online began: a stream that takes over a host
-still online keeps it), `available` and `availability`, computed by the SQL function
-`host_availability(host, at)`:
+answers 204; 404 for a host outside the account; 401 with no session and no valid host key.
+`host_status` adds `intermittent`, `online_since` (when the host's current run of being online
+began: a stream that takes over a host still online keeps it), `available` and `availability`,
+computed by the SQL function `host_availability(host, at)`:
 
 - `available`: an ordinary host while it is `online`, as before; an intermittent host once it has
   been online for a minute and has sent a resource minute (`host_minutes`) in the last three.
@@ -2021,9 +2021,10 @@ that was down itself does not alert on every host. A silent host with active run
 `finding_project`, `starting`, `running`, `waiting` or `stalled`) gets one row in
 `host_silence_alerts`: when it was last heard from, the runs it holds up by kind, and the OOM kills
 its probe last recorded (`oom_kills`: those in the hour up to its latest, however old, since a
-wedged host's probe often cannot upload until it is back). A host with no active
-runs never alerts, nor does one that comes and goes (`hosts.intermittent`, above): its sleep is expected. There is one open row per host (a unique index), so the alert never repeats while
-the host stays down, on any instance or after a restart. When the host is heard from again the row
+wedged host's probe often cannot upload until it is back). A host with no active runs never
+alerts, nor does one that comes and goes (`hosts.intermittent`, above): its sleep is expected.
+There is one open row per host (a unique index), so the alert never repeats while the host stays
+down, on any instance or after a restart. When the host is heard from again the row
 gets `recovered_at`.
 
 - **On the phone.** With `PDW_NOTIFY_KEY` set, each alert on a host of `PDW_INTELLIGENCE_ACCOUNT`'s

@@ -488,7 +488,7 @@ const runRowSelect = `SELECT r.id::text, coalesce(nullif(r.task_summary, ''), r.
  coalesce((SELECT r2.id::text FROM workflow_runs r2 WHERE r2.retried_from_run_id = r.id ORDER BY r2.created_at DESC LIMIT 1), ''),
  coalesce(r.api_key_id::text, ''),
  coalesce(ak.name, ''), r.task_summary,
- COALESCE((SELECT availability FROM host_status WHERE name=r.host),'offline')
+ coalesce((SELECT availability FROM host_status WHERE name=r.host),'offline')
 	FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
  JOIN workflow_run_activity activity ON activity.run_id=r.id
 	LEFT JOIN workflow_run_queue q ON q.run_id = r.id LEFT JOIN workflow_run_answer_status st ON st.id = r.id

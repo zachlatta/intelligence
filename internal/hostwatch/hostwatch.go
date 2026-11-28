@@ -1,8 +1,9 @@
 // Package hostwatch notices a host that stopped reporting while workflow runs depend on it, and
 // tells the account holder: one phone notification when it has been silent for After (10 minutes),
 // one when it reports again, never a repeat while it stays down, and nothing for a host with no
-// active runs or one that comes and goes (hosts.intermittent: a laptop that sleeps). Its state is in Postgres (host_silence_alerts), so every server instance and a
-// restarted server agree on what was sent, and the red banner reads it through the SQL API.
+// active runs or one that comes and goes (hosts.intermittent: a laptop that sleeps). Its state is
+// in Postgres (host_silence_alerts), so every server instance and a restarted server agree on what
+// was sent, and the red banner reads it through the SQL API.
 package hostwatch
 
 import (
