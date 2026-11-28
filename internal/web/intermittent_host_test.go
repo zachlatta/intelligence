@@ -278,7 +278,10 @@ func TestAStartRetryWaitsForAnIntermittentHostToComeBack(t *testing.T) {
 	for _, intermittent := range []bool{true, false} {
 		t.Run(map[bool]string{true: "intermittent", false: "ordinary"}[intermittent], func(t *testing.T) {
 			t.Parallel()
-			h, d := dbServer(t)
+			// one clock for the server's own retry reconciliation and queue, and this test's engine
+			d := dbtest.New(t)
+			clock := &fakeClock{t: time.Now().UTC()}
+			h := newServer(t, d, d.Owner, "v", func(c *Config) { c.Now = clock.Now; c.QueueInterval = time.Hour })
 			b := sendReport(t, h, wfReport())
 			if intermittent {
 				markIntermittent(t, h, "host-1", true)
@@ -297,7 +300,8 @@ func TestAStartRetryWaitsForAnIntermittentHostToComeBack(t *testing.T) {
 			}
 			// hours after the retry was due, the host still asleep
 			at := due.Add(3 * time.Hour)
-			e := workflow.NewEngine(d.Owner, func() time.Time { return at })
+			clock.Add(at.Sub(clock.Now()))
+			e := workflow.NewEngine(d.Owner, clock.Now)
 			if err := e.RetryStarts(t.Context()); err != nil {
 				t.Fatal(err)
 			}
