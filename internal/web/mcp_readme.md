@@ -168,7 +168,9 @@ Comments accept safe Markdown up to 20000 bytes and record this token as author.
 questions automatically dispatch answer agents through the host command stream. Agent comments
 do not dispatch more agents or approve changes. The review page shows new replies automatically.
 Answer agents run directly in a cataloged desk checkout, read-only, without creating worktrees.
-An enrolled host with desk takes priority; among those, online hosts win, then the workflow's saved host.
+An enrolled host with desk takes priority; among those, available hosts win
+(`host_status.available`: a host that comes and goes counts only while it is up and reporting),
+then online ones, then the workflow's saved host.
 If no enrolled, reported host has desk, the agent runs at `~` and the review thread explains the
 fallback. Read the selected host, `cwd`, and `answer_location` (`desk` or `home_fallback`) from
 `workflow_proposal_question_status` (also retained on `commands.args->>'cwd'` and
