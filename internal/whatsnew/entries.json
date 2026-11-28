@@ -1,5 +1,13 @@
 [
   {
+    "id": "grimm-workflow-host-choice",
+    "released": "2026-11-28",
+    "title": "Grimm can run a workflow on another host",
+    "summary": "When Grimm requests a workflow run, it can now pick the host the run starts on instead of always using the workflow's own host, for example when that host is short of memory. The Grimm approval card shows the chosen host, and once you approve, the run starts there. Grimm is refused for a host that is not one of the account's, or a repository the host has not reported. Without a choice, the workflow's host is used as before.",
+    "media": "grimm-workflow-host-choice.png",
+    "mediaAlt": "A local demo of a Grimm session on build-server: the human asks to run the work on spare-box, and Grimm's Factory Task approval card shows the host spare-box with Approve & start, Edit input and Reject."
+  },
+  {
     "id": "intermittent-hosts",
     "released": "2026-11-28",
     "title": "Hosts that come and go, such as a laptop",
