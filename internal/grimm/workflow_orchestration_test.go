@@ -60,6 +60,40 @@ func TestPromptsWriteAndAutonomyContract(t *testing.T) {
 	}
 }
 
+// The manager is a control plane: it delegates investigation to workers (or workflows for real
+// changes) and keeps only trivial lookups on the main thread.
+func TestManagerPromptIsControlPlane(t *testing.T) {
+	t.Parallel()
+	sess := Session{ID: "11111111-1111-4111-8111-111111111111", Host: "host-1", Repo: "/w/desk", Branch: "grimm/11111111", MaxWorkers: 10}
+	mp := managerPrompt(sess, []string{SeedDirective}, []string{"Why is the build slow?"})
+	for _, want := range []string{
+		"control plane",
+		"## Delegate by default",
+		"planning, briefing, routing, monitoring, and relaying results",
+		"investigation, research, code reading, or multi-step work",
+		"Trivial lookups stay inline",
+		"one quick command",
+		"hire a worker for the pre-flight",
+	} {
+		if !strings.Contains(mp, want) {
+			t.Errorf("managerPrompt missing %q", want)
+		}
+	}
+	for _, gone := range []string{
+		"You research, explore, prototype, plan",
+		"Answer simple repo, quota, or status questions yourself",
+		"Reading repos, querying databases/PDW/Intelligence SQL, web search, parallel research fan-outs",
+	} {
+		if strings.Contains(mp, gone) {
+			t.Errorf("managerPrompt still tells the manager to work inline: %q", gone)
+		}
+	}
+	// The delegation section comes before the tools, so it frames everything after it.
+	if d, tools := strings.Index(mp, "## Delegate by default"), strings.Index(mp, "## Tools:"); d < 0 || tools < 0 || d > tools {
+		t.Errorf("delegation section at %d, tools at %d: want delegation first", d, tools)
+	}
+}
+
 func TestParseCLILargeWorkflowInputAndNewVerbs(t *testing.T) {
 	t.Parallel()
 	// Regression: stdin > MaxText (20 KB) and > 64 KiB must NOT be truncated for workflow verbs.

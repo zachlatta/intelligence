@@ -1577,7 +1577,10 @@ All activity fields are readable through `/api/sql`; status writes use the exist
 
 Grimm is the home page (`/`): a multi-agent coding session. One **manager** agent (Claude Opus
 5.5) is the main thread. Zach talks to it; it plans, hires named **workers** on the account's
-plans, routes work and questions to them, reviews what they did and reports back. The workers
+plans, routes work and questions to them, reviews what they did and reports back. It is a control
+plane: its instructions send any investigation, research, code reading or multi-step work to
+workers (and real changes to workflows), and keep only trivial lookups (a status, roster or quota
+check, or one quick command) on the main thread. The workers
 talk to each other and to the manager on the session's **bus**. Every agent is a Paseo agent on
 the session's host, started and steered through the host command queue, so no login or process
 lives on the server, and every bit of a session's state is in the `grimm_*` tables, so a
