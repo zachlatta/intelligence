@@ -1469,7 +1469,8 @@ across repositories; `workflow_id IS NULL`: the repository across workflows).
 `workflow_runs.estimated_memory_bytes` expose the evidence and charged estimate through SQL.
 Queued selected runs refresh `estimated_memory_bytes` when `StartQueued` evaluates the queue so
 already-queued runs pick up improved estimates; running and completed runs keep their charged
-estimate.
+estimate. Migration `20261128T2249_recency_capped_memory_estimates` refreshed
+every unfinished selected run, running ones included, once on upgrade.
 
 Each starting or running run may still grow by `max(estimate - resident memory, 0)`, its
 headroom. Resident memory is the sum for that run's known agents in the exact newest host minute;
@@ -2120,7 +2121,7 @@ make run    # http://localhost:8080 (needs DATABASE_URL and READONLY_DATABASE_UR
 Tests talk to a fake Paseo daemon (`internal/paseo/paseotest`). Database tests get their own
 database and read-only role (`internal/dbtest`) on the server in `TEST_DATABASE_URL`, which
 `make test` sets when it is empty. If you set it to your own Postgres, give that server
-`max_connections=500` as `scripts/with-test-postgres` does: the tests run in parallel, and
+`max_connections=150` as `scripts/with-test-postgres` does: the tests run in parallel, and
 Postgres's default of 100 runs out ("too many clients").
 
 Every package whose tests use `dbtest` has a `TestMain` that calls `dbtest.RunWithTemplate` (a

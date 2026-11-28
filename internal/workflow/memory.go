@@ -15,7 +15,8 @@ const finderMemory = int64(1 << 30)
 // Prefer its workflow/repository's last fourteen days, then ninety-day history.
 // A new project takes its workflow's cross-repository estimate before the repository's
 // cross-workflow estimate (each recent then older), and only then the 4 GiB fallback.
-// Queued selected runs refresh their estimate in StartQueued so a RAM fix unblocks them.
+// Persist the estimate with the run so retries and reservations use exactly what admission charged;
+// only queued selected runs refresh it, in StartQueued, so a RAM fix unblocks them.
 func repositoryMemory(ctx context.Context, tx pgx.Tx, account int64, host, workflowID, repo string, selected bool) (int64, error) {
 	const fallback = int64(4 << 30)
 	if !selected {
