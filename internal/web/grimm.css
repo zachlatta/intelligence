@@ -492,8 +492,10 @@
   .g-msg-body { max-width: 92%; }
   .g-directive-form input, .g-focus-compose input { font-size: 16px; height: 2.25rem; }
   .g-composer { padding: .38rem .5rem calc(.38rem + env(safe-area-inset-bottom)); }
-  .g-box { padding: .3rem .35rem .3rem .6rem; gap: .35rem; }
+  .g-box { grid-template-columns: minmax(0, 1fr); align-items: stretch; padding: .35rem .5rem; gap: .3rem; }
   .g-box textarea { font-size: 16px; max-height: 8.5rem; } /* no zoom on focus in iOS Safari */
+  .g-actions { width: 100%; flex-wrap: wrap; }
+  .g-actions #g-stop:not([hidden]), .g-actions #g-stop[hidden] + #g-send { margin-left: auto; }
   .g-actions .g-attach-btn, .g-actions .g-mic-btn { width: 2.35rem; min-width: 2.35rem; height: 2.35rem; }
   .g-actions #g-send, .g-actions #g-stop { height: 2.35rem; padding: 0 .85rem; font-size: 14px; }
   .g-box .dictation .btn { min-height: 2.15rem; }

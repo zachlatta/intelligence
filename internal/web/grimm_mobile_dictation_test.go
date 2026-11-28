@@ -134,6 +134,49 @@ func TestGrimmMobileLayoutAndKeyboardHandling(t *testing.T) {
 	}
 }
 
+// TestGrimmMobileComposerFullWidth verifies that on narrow mobile viewports (<=780px, including
+// ~412px phone screens), the Grimm composer stacks #g-input across the full box width with
+// #g-actions on its own row below (keeping attach, mic, Stop, and Send reachable and aligned),
+// while preserving the two-column desktop composer layout.
+func TestGrimmMobileComposerFullWidth(t *testing.T) {
+	t.Parallel()
+	html := readWebFile(t, "grimm.html")
+	css := readWebFile(t, "grimm.css")
+
+	const mobileMarker = "@media (max-width: 780px) {"
+	idx := strings.Index(css, mobileMarker)
+	if idx < 0 {
+		t.Fatalf("grimm.css misses %q", mobileMarker)
+	}
+	desktopCSS := css[:idx]
+	mobileCSS := css[idx:]
+
+	if !strings.Contains(desktopCSS, `.g-box { display: grid; grid-template-columns: minmax(0, 1fr) auto;`) {
+		t.Error("desktop grimm.css should preserve the two-column .g-box layout")
+	}
+
+	for _, want := range []string{
+		`.g-box { grid-template-columns: minmax(0, 1fr); align-items: stretch;`,
+		`.g-actions { width: 100%; flex-wrap: wrap; }`,
+		`.g-actions #g-stop:not([hidden]), .g-actions #g-stop[hidden] + #g-send { margin-left: auto; }`,
+	} {
+		if !strings.Contains(mobileCSS, want) {
+			t.Errorf("mobile @media (max-width: 780px) block misses %q", want)
+		}
+	}
+
+	// Ensure #g-stop immediately precedes #g-send inside #g-actions so #g-stop[hidden] + #g-send matches.
+	stopIdx := strings.Index(html, `id="g-stop"`)
+	sendIdx := strings.Index(html, `id="g-send"`)
+	if stopIdx < 0 || sendIdx < 0 || stopIdx >= sendIdx {
+		t.Fatalf("grimm.html must place #g-stop before #g-send inside #g-actions (stop=%d send=%d)", stopIdx, sendIdx)
+	}
+	between := html[stopIdx:sendIdx]
+	if strings.Count(between, "<button") != 1 {
+		t.Errorf("expected #g-send to immediately follow #g-stop inside #g-actions, found between: %q", between)
+	}
+}
+
 const dictationWithoutMicHarness = `
 const assert = require("assert"), fs = require("fs");
 // Verify that grimm.js parses cleanly with Node and that dictation.js guards missing mediaDevices.
