@@ -203,3 +203,23 @@ func TestMain(m *testing.M) {}
 		}
 	}
 }
+
+func TestPoolCapsMaxConns(t *testing.T) {
+	t.Parallel()
+	if os.Getenv("TEST_DATABASE_URL") == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	d := New(t)
+	if got := d.Owner.Config().MaxConns; got != 4 {
+		t.Errorf("Owner MaxConns = %d, want 4", got)
+	}
+	if got := d.Owner.Config().MinConns; got != 0 {
+		t.Errorf("Owner MinConns = %d, want 0", got)
+	}
+	if got := d.Readonly.Config().MaxConns; got != 4 {
+		t.Errorf("Readonly MaxConns = %d, want 4", got)
+	}
+	if got := d.Readonly.Config().MinConns; got != 0 {
+		t.Errorf("Readonly MinConns = %d, want 0", got)
+	}
+}

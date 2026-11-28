@@ -58,7 +58,14 @@ func (tmpl *databaseTemplate) prepare(ctx context.Context, admin *pgx.Conn, name
 		return
 	}
 	tmpl.name = name
-	p, err := pgxpool.New(ctx, dsn)
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		tmpl.err = err
+		return
+	}
+	cfg.MaxConns = 2
+	cfg.MinConns = 0
+	p, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		tmpl.err = err
 		return
@@ -164,7 +171,13 @@ func ReconnectAs(t testing.TB, d DB, role, password string) DB {
 
 func pool(t testing.TB, dsn string) *pgxpool.Pool {
 	t.Helper()
-	p, err := pgxpool.New(context.Background(), dsn)
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.MaxConns = 4
+	cfg.MinConns = 0
+	p, err := pgxpool.NewWithConfig(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

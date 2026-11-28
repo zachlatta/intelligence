@@ -12,6 +12,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/timing"
 )
 
 // testServer is a server on a test database, with that database's account signed in: get and
@@ -150,6 +151,11 @@ func newServer(t *testing.T, d dbtest.DB, p *pgxpool.Pool, v string, mod ...func
 	cfg := Config{Context: t.Context(), Version: v, DB: p, Readonly: d.Readonly}
 	for _, m := range mod {
 		m(&cfg)
+	}
+	if cfg.Timing == nil {
+		// Avoid allocating a 10,000-slot (~800 KiB) request-timing channel and background
+		// flush/prune loop on every test server that does not inspect http_requests.
+		cfg.Timing = timing.New(p, 64)
 	}
 	return &testServer{Handler: New(cfg), d: d, fixture: fixtureFor(t, d)}
 }
