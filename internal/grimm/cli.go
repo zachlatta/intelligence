@@ -40,6 +40,7 @@ A message, task or rule is the rest of the line, - for stdin, or --file PATH.
   ctl directive list | add <rule>|- | remove <n>
   ctl workflow catalog                   list saved workflows (name, trigger, host, steps)
   ctl workflow request --workflow <id|name> [--summary S] [--host H] [--replaces <proposal-id>] [--repo <path>] <input>|-
+                                         --host runs it on host H instead of the workflow's (--repo: its path on H)
   ctl workflow withdraw <proposal-id> --reason <why>
   ctl workflow list | status <proposal-or-run-id>
   ctl workflow events <run> [--since <event-id>] [--limit N]

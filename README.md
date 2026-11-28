@@ -825,7 +825,11 @@ A task can run elsewhere: the New task box on `/workflows` has a Host menu (the 
 hosts; offline ones are listed but disabled), and `POST /api/workflow-runs` takes an optional
 `"host"`, one of the account's. Empty, or the workflow's own host, keeps the workflow's. A run on
 another host records `workflow_runs.host_chosen`, and its Retry stays on that host. A fixed-project
-workflow runs on another host only when that host reports the directory (`host_repositories`). Each save is a new version (`workflow_versions.definition`); a run keeps the
+workflow runs on another host only when that host reports the directory (`host_repositories`). A run
+proposal can choose a host the same way (`"host"` on `POST /api/workflow-proposals`, kept in
+`workflow_proposals.host`; empty is the workflow's); approval starts the run there. Grimm's manager
+uses it with `intelligence grimm ctl workflow request --host H`, which refuses a host that is not
+the account's and, with `--repo`, a repository H has not reported; the Grimm card shows the host. Each save is a new version (`workflow_versions.definition`); a run keeps the
 version it started with. A run:
 
 0. **Waits for room on its host.** A run started while its host is near capacity is `queued`

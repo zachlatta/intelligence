@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
 type ProposalRequest struct {
@@ -21,6 +23,8 @@ type ProposalRequest struct {
 	ReplacesID  string         `json:"replacesId,omitempty"`
 	ProposedBy  string         `json:"proposedBy,omitempty"`
 	RunID       string         `json:"runId,omitempty"`
+	// Host is the host a run proposal's run starts on, one of the account's ("": the workflow's).
+	Host string `json:"host,omitempty"`
 }
 
 // Withdraw only removes the caller's pending proposal; it never edits workflows.
@@ -92,6 +96,15 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 	}
 	if r.Operation != "run" && r.Input != "" {
 		return "", bad("input is only supported for run proposals")
+	}
+	r.Host = strings.TrimSpace(r.Host)
+	if r.Host != "" {
+		if r.Operation != "run" {
+			return "", bad("host is only supported for run proposals")
+		}
+		if !hostclient.ValidName(r.Host) {
+			return "", bad("%q is not a host's name", r.Host)
+		}
 	}
 	if r.Operation == "delete" || r.Operation == "run" {
 		if r.Workflow != nil {
@@ -165,6 +178,17 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 			if err := ownsHost(ctx, tx, account, before.Definition.Host); err != nil {
 				return err
 			}
+			if r.Host == before.Definition.Host {
+				r.Host = "" // the workflow's own host is the default, not a choice
+			}
+			if r.Host != "" {
+				if err := ownsHost(ctx, tx, account, r.Host); err != nil {
+					return err
+				}
+				if err := hasFixedDirectory(ctx, tx, before.Definition.normalized(), r.Host); err != nil {
+					return err
+				}
+			}
 			copy := *before
 			r.Workflow = &copy
 		}
@@ -175,8 +199,8 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 				return err
 			}
 		}
-		return tx.QueryRow(ctx, `INSERT INTO workflow_proposals(account_id,proposer,operation,workflow_id,summary,before_state,proposed_state,created_at,expires_at,proposed_by,run_id,replaces_id,input)
-   VALUES($1,$2,$3,NULLIF($4,'')::uuid,$5,$6,$7,$8::timestamptz,$8::timestamptz+interval '7 days',$9,$10,NULLIF($11,'')::uuid,$12) RETURNING id::text`, account, proposer, r.Operation, r.WorkflowID, r.Summary, b, p, e.Now(), r.ProposedBy, r.RunID, r.ReplacesID, r.Input).Scan(&id)
+		return tx.QueryRow(ctx, `INSERT INTO workflow_proposals(account_id,proposer,operation,workflow_id,summary,before_state,proposed_state,created_at,expires_at,proposed_by,run_id,replaces_id,input,host)
+   VALUES($1,$2,$3,NULLIF($4,'')::uuid,$5,$6,$7,$8::timestamptz,$8::timestamptz+interval '7 days',$9,$10,NULLIF($11,'')::uuid,$12,$13) RETURNING id::text`, account, proposer, r.Operation, r.WorkflowID, r.Summary, b, p, e.Now(), r.ProposedBy, r.RunID, r.ReplacesID, r.Input, r.Host).Scan(&id)
 	})
 	return id, err
 }
@@ -193,15 +217,15 @@ func (e *Engine) Decide(ctx context.Context, account int64, id, action string) e
 	// the transaction has ruled out an expired or stale proposal, which keep their own outcome.
 	var verifyErr error
 	if action == "approve" {
-		var operation, input string
+		var operation, input, host string
 		var wid *string
-		err := e.p.QueryRow(ctx, "SELECT operation,workflow_id::text,input FROM workflow_proposals WHERE id=$1 AND account_id=$2 AND status='pending'",
-			id, account).Scan(&operation, &wid, &input)
+		err := e.p.QueryRow(ctx, "SELECT operation,workflow_id::text,input,host FROM workflow_proposals WHERE id=$1 AND account_id=$2 AND status='pending'",
+			id, account).Scan(&operation, &wid, &input, &host)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
 		if err == nil && operation == "run" && wid != nil {
-			ctx, verifyErr = e.prepareVerifiedTree(ctx, account, *wid, input, "")
+			ctx, verifyErr = e.prepareVerifiedTree(ctx, account, *wid, input, host)
 		}
 	}
 	ctx, flushPushes := e.CollectPushes(ctx)
@@ -211,12 +235,12 @@ func (e *Engine) Decide(ctx context.Context, account int64, id, action string) e
 		if err := lockWorkflowAccount(ctx, tx, account); err != nil {
 			return err
 		}
-		var status, operation, input string
+		var status, operation, input, host string
 		var wid *string
 		var before, proposed, after []byte
 		var expired bool
-		err := tx.QueryRow(ctx, `SELECT status,workflow_id::text,before_state,proposed_state,after_state,expires_at <= $3,operation,input
-   FROM workflow_proposals WHERE id=$1 AND account_id=$2 FOR UPDATE`, id, account, e.Now()).Scan(&status, &wid, &before, &proposed, &after, &expired, &operation, &input)
+		err := tx.QueryRow(ctx, `SELECT status,workflow_id::text,before_state,proposed_state,after_state,expires_at <= $3,operation,input,host
+   FROM workflow_proposals WHERE id=$1 AND account_id=$2 FOR UPDATE`, id, account, e.Now()).Scan(&status, &wid, &before, &proposed, &after, &expired, &operation, &input, &host)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -282,7 +306,7 @@ func (e *Engine) Decide(ctx context.Context, account int64, id, action string) e
 			if verifyErr != nil {
 				return verifyErr
 			}
-			run, err := e.StartRunTx(ctx, tx, account, *wid, input, time.Time{})
+			run, err := e.startRunTx(ctx, tx, account, *wid, input, host, time.Time{})
 			if err != nil {
 				return err
 			}

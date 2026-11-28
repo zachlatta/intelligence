@@ -448,6 +448,22 @@ func ownsHost(ctx context.Context, tx pgx.Tx, account int64, host string) error 
 	return nil
 }
 
+// hasFixedDirectory refuses host, another than d's, when d always works in a directory host has
+// not reported: a fixed project's directory is the workflow host's, and another host must have it too.
+func hasFixedDirectory(ctx context.Context, tx pgx.Tx, d Definition, host string) error {
+	if d.Project.Mode != ProjectFixed {
+		return nil
+	}
+	var has bool
+	if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM host_repositories WHERE host = $1 AND directory = $2)", host, d.Project.Directory).Scan(&has); err != nil {
+		return err
+	}
+	if !has {
+		return bad("this workflow always works in %s, which host %s has not reported: run it on %s, or pick a host with that repository", d.Project.Directory, host, d.Host)
+	}
+	return nil
+}
+
 type run struct {
 	ContinuedRun                                 string
 	ID, Host, Title, Input, Status, Repo, Branch string
@@ -743,14 +759,9 @@ func (e *Engine) startRunTx(ctx context.Context, tx pgx.Tx, account int64, workf
 		if err := ownsHost(ctx, tx, account, host); err != nil {
 			return err
 		}
-		if hostChosen && d.Project.Mode == ProjectFixed {
-			// a fixed project's directory is the workflow host's: another host must have it too
-			var has bool
-			if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM host_repositories WHERE host = $1 AND directory = $2)", host, d.Project.Directory).Scan(&has); err != nil {
+		if hostChosen {
+			if err := hasFixedDirectory(ctx, tx, d, host); err != nil {
 				return err
-			}
-			if !has {
-				return bad("this workflow always works in %s, which host %s has not reported: run it on %s, or pick a host with that repository", d.Project.Directory, host, d.Host)
 			}
 		}
 		repo := ""

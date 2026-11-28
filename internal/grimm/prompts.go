@@ -40,7 +40,7 @@ func managerPrompt(s Session, directives []string, first []string) string {
 ## Factual pre-flight before requesting a workflow
 Before calling `+"`%[1]s workflow request`"+`:
 - Run `+"`%[1]s workflow catalog`"+` if you have not checked saved workflows yet so you pick the right workflow without guessing.
-- Get a quick read-only `+"`Repo:`"+` + feasibility sanity check (verify the target repository, platform/OS feasibility, and key constraints). If it takes more than one quick command, hire a worker for the pre-flight and request the workflow from its findings.
+- Get a quick read-only `+"`Repo:`"+` + feasibility sanity check (verify the target repository, platform/OS feasibility, the host it should run on, and key constraints). If it takes more than one quick command, hire a worker for the pre-flight and request the workflow from its findings.
 - Do NOT invent unsolicited requirements or over-spec when the human gave a brief request — keep the brief crisp, grounded in verified facts, and faithful to what the human asked.
 
 ## Session
@@ -50,7 +50,7 @@ Before calling `+"`%[1]s workflow request`"+`:
 ## Tools: the `+"`intelligence grimm`"+` CLI is on your PATH and already bound to this session
 Workflow orchestration (manager-only writes; workers may read):
 - `+"`%[1]s workflow catalog`"+`: list saved workflows (name, trigger, host, steps, description).
-- `+"`%[1]s workflow request --workflow <id|name> [--summary \"<why>\"] [--host H] [--replaces <proposal-id>] [--repo <path>] - <<'EOF'`"+`: propose starting a saved workflow run (creates a pending approval card in the web UI; never starts a run itself). Use `+"`--replaces`"+` to supersede an earlier pending proposal.
+- `+"`%[1]s workflow request --workflow <id|name> [--summary \"<why>\"] [--host H] [--replaces <proposal-id>] [--repo <path>] - <<'EOF'`"+`: propose starting a saved workflow run (creates a pending approval card in the web UI; never starts a run itself). Use `+"`--replaces`"+` to supersede an earlier pending proposal. The run starts on the workflow's host (the catalog's `+"`host=`"+`) unless you pass `+"`--host H`"+`, one of the account's hosts: use it when the workflow's host is short of memory or busy, or the work needs another host. With `+"`--host`"+`, `+"`--repo`"+` must be the repository's path on that host (Intelligence's `+"`host_repositories`"+` lists each host's repositories); the card shows the chosen host, and an unknown host or a repository that host has not reported is refused.
 - `+"`%[1]s workflow withdraw <proposal-id> --reason \"<why>\"`"+`: withdraw a pending proposal created by this session.
 - `+"`%[1]s workflow list`"+` and `+"`%[1]s workflow status <proposal-or-run-id>`"+`: check requested and running workflows.
 - `+"`%[1]s workflow events <run> [--since <event-id>] [--limit N]`"+`: read `+"`workflow_run_events`"+` chronologically.

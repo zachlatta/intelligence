@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -25,8 +27,8 @@ func shortID(id string) string {
 }
 
 // resolveWorkflow finds an active (non-deleted) workflow for account by UUID or exact
-// case-insensitive name, and checks optional hostFlag against its configured host.
-func resolveWorkflow(ctx context.Context, tx pgx.Tx, account int64, ref, hostFlag string) (id, name, host string, err error) {
+// case-insensitive name, and returns its configured host.
+func resolveWorkflow(ctx context.Context, tx pgx.Tx, account int64, ref string) (id, name, host string, err error) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
 		return "", "", "", badRequest("workflow request needs --workflow <id|name>")
@@ -68,11 +70,41 @@ func resolveWorkflow(ctx context.Context, tx pgx.Tx, account int64, ref, hostFla
 			return "", "", "", conflict("multiple workflows are named %q; pass the workflow UUID instead", ref)
 		}
 	}
-	hostFlag = strings.TrimSpace(hostFlag)
-	if hostFlag != "" && host != "" && hostFlag != host {
-		return "", "", "", badRequest("workflow %q runs on host %s, not %s", name, host, hostFlag)
-	}
 	return id, name, host, nil
+}
+
+// chooseRunHost is the host a requested run starts on: hostFlag, one of account's hosts, or
+// (empty) defHost, the workflow's. A repo named for the run must be one the chosen host reports.
+func chooseRunHost(ctx context.Context, tx pgx.Tx, account int64, wfName, defHost, hostFlag, repo string) (string, error) {
+	hostFlag = strings.TrimSpace(hostFlag)
+	if hostFlag == "" || hostFlag == defHost {
+		return defHost, nil
+	}
+	if !hostclient.ValidName(hostFlag) {
+		return "", badRequest("--host %q is not a host's name", hostFlag)
+	}
+	var known []string
+	rows, err := tx.Query(ctx, `SELECT host FROM host_keys WHERE account_id = $1 ORDER BY host`, account)
+	if err != nil {
+		return "", err
+	}
+	known, err = pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return "", err
+	}
+	if !slices.Contains(known, hostFlag) {
+		return "", badRequest("unknown host %s: workflow %q can run on one of this account's hosts (%s)", hostFlag, wfName, strings.Join(known, ", "))
+	}
+	if repo = strings.TrimSpace(repo); repo != "" {
+		var has bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM host_repositories WHERE host = $1 AND directory = $2)`, hostFlag, repo).Scan(&has); err != nil {
+			return "", err
+		}
+		if !has {
+			return "", badRequest("host %s has not reported the repository %s: pass --repo with that repository's path on %s (host_repositories lists them)", hostFlag, repo, hostFlag)
+		}
+	}
+	return hostFlag, nil
 }
 
 // resolveLinkedProposal finds a workflow proposal linked to sessionID by full UUID or prefix.
@@ -124,6 +156,14 @@ func defaultWorkflowSummary(wfName, input string) string {
 	return cut("Run "+wfName+": "+first, 180)
 }
 
+// chosenHost is host when it is not the workflow's own host, defHost; otherwise empty.
+func chosenHost(host, defHost string) string {
+	if host == defHost {
+		return ""
+	}
+	return host
+}
+
 // requestWorkflow creates a pending workflow run proposal for the session (never starting a run),
 // records the grimm_workflow_runs link and thread card item, and notifies the session stream.
 func (s *Service) requestWorkflow(ctx context.Context, account int64, host, agent string, c Call) (string, error) {
@@ -144,7 +184,7 @@ func (s *Service) requestWorkflow(ctx context.Context, account int64, host, agen
 	}
 	var who Caller
 	var sess Session
-	var wfID, wfName, wfHost, replacesID string
+	var wfID, wfName, wfHost, defHost, replacesID string
 	if err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		var err error
 		who, err = whoIs(ctx, tx, account, host, agent)
@@ -158,7 +198,11 @@ func (s *Service) requestWorkflow(ctx context.Context, account int64, host, agen
 		if err != nil {
 			return err
 		}
-		wfID, wfName, wfHost, err = resolveWorkflow(ctx, tx, sess.Account, c.Workflow, c.Host)
+		wfID, wfName, defHost, err = resolveWorkflow(ctx, tx, sess.Account, c.Workflow)
+		if err != nil {
+			return err
+		}
+		wfHost, err = chooseRunHost(ctx, tx, sess.Account, wfName, defHost, c.Host, c.Repo)
 		if err != nil {
 			return err
 		}
@@ -184,6 +228,7 @@ func (s *Service) requestWorkflow(ctx context.Context, account int64, host, agen
 		Summary:    summary,
 		ReplacesID: replacesID,
 		ProposedBy: "grimm:" + sess.ID + ":" + agent,
+		Host:       chosenHost(wfHost, defHost),
 	})
 	if err != nil {
 		return "", mapWorkflowError(err)
