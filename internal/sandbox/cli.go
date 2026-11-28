@@ -33,10 +33,10 @@ commands:
 	case "exec":
 		return cliExec(ctx, mgr, args[1:], stdin, stdout, stderr)
 	case "probe":
-		cap := mgr.Probe(ctx)
-		b, _ := json.MarshalIndent(cap, "", "  ")
+		capability := mgr.Probe(ctx)
+		b, _ := json.MarshalIndent(capability, "", "  ")
 		fmt.Fprintln(stdout, string(b))
-		if !cap.Available {
+		if !capability.Available {
 			return 1
 		}
 		return 0

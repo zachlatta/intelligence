@@ -197,9 +197,9 @@ func (b *Client) report(ctx context.Context, reported ...*latest) {
 		var sbxCap *sandbox.Capability
 		if b.Sandbox != nil {
 			pctx, pcancel := context.WithTimeout(ctx, 5*time.Second)
-			cap := b.Sandbox.Probe(pctx)
+			capability := b.Sandbox.Probe(pctx)
 			pcancel()
-			sbxCap = &cap
+			sbxCap = &capability
 		}
 		sendCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		err := b.Link.Report(sendCtx, Report{Name: b.Name, Version: b.Version, Paseo: snap, CollectedAt: time.Now(), StartRetryKeys: true, Sandbox: sbxCap})

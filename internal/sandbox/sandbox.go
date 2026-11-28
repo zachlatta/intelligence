@@ -489,7 +489,7 @@ func (m *Manager) readMeta(sessionID string) (Meta, error) {
 	return meta, json.Unmarshal(b, &meta)
 }
 
-// forwardEnvAllowlist are environment variables safe to forward into a sandboxed provider CLI.
+// forwardEnvExact are environment variables safe to forward into a sandboxed provider CLI.
 var forwardEnvExact = map[string]bool{
 	"PASEO_AGENT_ID":  true,
 	"TERM":            true,
