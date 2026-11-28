@@ -315,10 +315,15 @@ func TestAStartRetryWaitsForAnIntermittentHostToComeBack(t *testing.T) {
 			if retries := runField(t, h, run, "start_retries"); r["status"] == "failed" || retries != float64(0) {
 				t.Fatalf("a run on a sleeping intermittent host should keep waiting, unspent: %v %v (%v)", r["status"], retries, r["error"])
 			}
-			// it wakes, settles and reports, at the engine's clock: the retry goes
-			ownerExec(t, d, "UPDATE hosts SET stream_id = gen_random_uuid(), last_seen = $1, online_since = $2 WHERE name = 'host-1'", at, at.Add(-2*time.Minute))
-			ownerExec(t, d, `INSERT INTO host_minutes (host, minute, samples, cpus, cpu_avg_pct, load1, mem_total, mem_available_min)
-				VALUES ('host-1', $1, 12, 8, 10, 1, 100 * 1024 * 1024 * 1024::bigint, 80 * 1024 * 1024 * 1024::bigint)`, at.Truncate(time.Minute).Add(-time.Minute))
+			// it wakes (a new stream, at the shared clock), reports (with retry keys), settles and
+			// sends a minute: the retry goes
+			back := openStream(t, h, "host-1")
+			rep := wfReport()
+			if ack := back.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
+				t.Fatal(ack.Error)
+			}
+			ownerExec(t, d, "UPDATE hosts SET online_since = $1 WHERE name = 'host-1'", at.Add(-2*time.Minute))
+			hostMinute(t, back, at.Truncate(time.Minute).Add(-time.Minute), 10, 0.2)
 			if err := e.RetryStarts(t.Context()); err != nil {
 				t.Fatal(err)
 			}
