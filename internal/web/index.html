@@ -93,7 +93,8 @@
   <summary>
     <span class="chev"></span>
     <span class="name">{{$host}}</span>
-    <span class="badge {{if .Online}}green{{end}}"><span class="dot {{if .Online}}online{{else}}offline{{end}}"></span>{{if .Online}}online{{else}}offline{{end}}</span>
+    {{if .Intermittent}}<span class="badge {{if eq .Availability "available"}}green{{end}}" title="This host comes and goes (a laptop): it gets new work only while it is available"><span class="dot {{if eq .Availability "available"}}online{{else}}offline{{end}}"></span>{{.Availability}}</span><span class="meta">comes and goes</span>
+    {{else}}<span class="badge {{if .Online}}green{{end}}"><span class="dot {{if .Online}}online{{else}}offline{{end}}"></span>{{if .Online}}online{{else}}offline{{end}}</span>{{end}}
     <span class="meta grow">{{agents (allAgents .)}}</span>
     <span class="meta when" title="Paseo {{$p.Version}}{{if $p.Listen}} at {{$p.Listen}}{{end}}; client {{.Report.Version}}">reported {{ago $.Now .LastSeen}}</span>
     <a class="new btn sm" href="/hosts/{{$host}}/workspaces/new" title="Make a workspace with an agent in it">+ workspace</a>

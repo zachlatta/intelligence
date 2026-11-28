@@ -113,22 +113,28 @@ func (s *Service) CreateSession(ctx context.Context, account int64, n NewSession
 	}
 	var id string
 	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
-		var online, containerAvail bool
-		var defaultImage string
+		// available: online, and for a host that comes and goes (a laptop), up a minute and reporting
+		var available, containerAvail bool
+		var availability, defaultImage string
 		var containerProviders []string
-		err := tx.QueryRow(ctx, `SELECT coalesce(h.online, false), coalesce(hs.container_available, false),
+		err := tx.QueryRow(ctx, `SELECT coalesce(h.available, false), coalesce(h.availability, 'offline'), coalesce(hs.container_available, false),
 			coalesce(hs.container_default_image, ''), coalesce(hs.container_providers, '{}')
 			FROM host_keys k
 			LEFT JOIN host_status h ON h.name = k.host
 			LEFT JOIN hosts hs ON hs.name = k.host
-			WHERE k.account_id = $1 AND k.host = $2`, account, n.Host).Scan(&online, &containerAvail, &defaultImage, &containerProviders)
+			WHERE k.account_id = $1 AND k.host = $2`, account, n.Host).Scan(&available, &availability, &containerAvail, &defaultImage, &containerProviders)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return badRequest("%s is not one of your hosts", n.Host)
 		}
 		if err != nil {
 			return err
 		}
-		if !online {
+		switch {
+		case availability == "away":
+			return conflict("%s comes and goes and is away: start the session once it is back", n.Host)
+		case availability == "returning":
+			return conflict("%s comes and goes and has just come back: try again in a minute", n.Host)
+		case !available:
 			return conflict("%s is not connected", n.Host)
 		}
 		if n.Sandbox && (!containerAvail || len(containerProviders) == 0) {

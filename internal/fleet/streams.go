@@ -12,8 +12,12 @@ import (
 // its row here.
 func (r *Registry) Attach(ctx context.Context, host, stream string, at time.Time) error {
 	return pgx.BeginFunc(ctx, r.p, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `INSERT INTO hosts (name, last_seen, stream_id) VALUES ($1, $2, $3)
-			ON CONFLICT (name) DO UPDATE SET last_seen = EXCLUDED.last_seen, stream_id = EXCLUDED.stream_id, start_retry_keys = false`,
+		// online_since: kept across a stream that takes over a host still online (it redialed),
+		// begun anew when the host had no live stream (as host_status.online).
+		if _, err := tx.Exec(ctx, `INSERT INTO hosts (name, last_seen, stream_id, online_since) VALUES ($1, $2, $3, $2)
+			ON CONFLICT (name) DO UPDATE SET last_seen = EXCLUDED.last_seen, stream_id = EXCLUDED.stream_id, start_retry_keys = false,
+				online_since = CASE WHEN hosts.stream_id IS NOT NULL AND hosts.last_seen > EXCLUDED.last_seen - interval '1 minute'
+					THEN coalesce(hosts.online_since, EXCLUDED.last_seen) ELSE EXCLUDED.last_seen END`,
 			host, at, stream); err != nil {
 			return err
 		}
@@ -27,6 +31,16 @@ func (r *Registry) Attach(ctx context.Context, host, stream string, at time.Time
 func (r *Registry) Seen(ctx context.Context, host, stream string, at time.Time) (bool, error) {
 	tag, err := r.p.Exec(ctx, "UPDATE hosts SET last_seen = $3 WHERE name = $1 AND stream_id = $2", host, stream, at)
 	return tag.RowsAffected() > 0, err
+}
+
+// SetIntermittent marks host as one that comes and goes (a laptop), or not: an intermittent host
+// takes new work only while host_status.available (see migration 20261128T2124).
+func (r *Registry) SetIntermittent(ctx context.Context, host string, intermittent bool) error {
+	tag, err := r.p.Exec(ctx, "UPDATE hosts SET intermittent = $2 WHERE name = $1", host, intermittent)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrUnknownHost
+	}
+	return err
 }
 
 // Detach records that stream ended: if it was still host's stream, the host is offline.

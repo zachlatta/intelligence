@@ -42,8 +42,9 @@ for (const [id, path] of [["login", "/api/session"], ["signup", "/api/accounts"]
 
 <h2 class="section-title" id="hosts">Hosts</h2>
 {{if .Hosts}}<div class="card"><div class="table-wrap"><table class="table">
-  <thead><tr><th>Host</th><th>Status</th><th>Joined</th><th>Key last used</th><th></th></tr></thead>
-  <tbody>{{range .Hosts}}<tr><td><b>{{.Host}}</b></td><td><span class="dot-label"><span class="dot {{if .Online}}online{{else}}offline{{end}}"></span>{{if .Online}}online{{else}}<span class="meta">offline</span>{{end}}</span></td>
+  <thead><tr><th>Host</th><th>Status</th><th title="A host that comes and goes, such as a laptop: it gets new work only while it is up and reporting">Comes and goes</th><th>Joined</th><th>Key last used</th><th></th></tr></thead>
+  <tbody>{{range .Hosts}}<tr><td><b>{{.Host}}</b></td><td>{{if .Intermittent}}<span class="dot-label"><span class="dot {{if eq .Availability "available"}}online{{else}}offline{{end}}"></span>{{if eq .Availability "available"}}available{{else}}<span class="meta">{{.Availability}}</span>{{end}}</span>{{else}}<span class="dot-label"><span class="dot {{if .Online}}online{{else}}offline{{end}}"></span>{{if .Online}}online{{else}}<span class="meta">offline</span>{{end}}</span>{{end}}</td>
+    <td><input type="checkbox" class="intermittent" data-intermittent-host="{{.Host}}"{{if .Intermittent}} checked{{end}} aria-label="{{.Host}} comes and goes" title="Comes and goes (a laptop): new work only while it is up and reporting"></td>
     <td class="meta">{{ago $.Now .Joined}}</td><td class="meta">{{with .Used}}{{ago $.Now .}}{{else}}never{{end}}</td>
     <td><button class="btn ghost sm remove" data-host="{{.Host}}">Remove</button></td></tr>{{end}}</tbody>
 </table></div></div>
@@ -207,6 +208,13 @@ for (const b of document.querySelectorAll("button.remove")) {
   b.addEventListener("click", () => {
     if (!confirm("Remove " + b.dataset.host + "? Its key stops working, and what it reported is deleted. It asks to join again with a new code.")) return;
     send("DELETE", "/api/hosts/" + encodeURIComponent(b.dataset.host), null, null, () => location.reload());
+  });
+}
+for (const c of document.querySelectorAll("input.intermittent")) {
+  c.addEventListener("change", () => {
+    c.disabled = true;
+    send("POST", "/api/hosts/" + encodeURIComponent(c.dataset.intermittentHost) + "/intermittent", { intermittent: c.checked }, null, () => location.reload())
+      .finally(() => { c.disabled = false; });
   });
 }
 document.getElementById("claim").addEventListener("submit", (e) => {

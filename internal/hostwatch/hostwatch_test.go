@@ -410,3 +410,24 @@ func TestPDWSendsThroughNotifyTool(t *testing.T) {
 		}
 	}
 }
+
+// TestAnIntermittentHostThatSleepsDoesNotAlert: a host marked as one that comes and goes (a
+// laptop) going quiet is expected: its runs wait for it (the queue and start retries hold), so
+// it opens no alert, sends nothing and shows no banner, however long it sleeps.
+func TestAnIntermittentHostThatSleepsDoesNotAlert(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	f.exec(`UPDATE hosts SET intermittent = true WHERE name = 'box-busy'`)
+	rec := &recorder{}
+	now := t0.Add(3 * time.Hour)
+	if err := f.watcher(rec, &now).Check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := rec.notices(); len(got) != 0 {
+		t.Fatalf("an intermittent host's sleep alerted: %+v", got)
+	}
+	var open int
+	if err := f.d.Owner.QueryRow(context.Background(), `SELECT count(*) FROM host_silence_alerts`).Scan(&open); err != nil || open != 0 {
+		t.Fatalf("alerts opened: %d %v", open, err)
+	}
+}

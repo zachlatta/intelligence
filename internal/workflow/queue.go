@@ -81,8 +81,11 @@ type capacity struct {
 	// hold is why every run waits whatever its size (no fresh measurement); open says there is no
 	// measurement to judge by (a host that never sent one, or connected but no longer sending),
 	// so every run has room.
-	hold            string
-	open            bool
+	hold string
+	open bool
+	// away is why the host takes no new work at all, whatever its load or a run's priority: it
+	// comes and goes (intermittent) and is not available now (hostAway).
+	away            string
 	m               minute
 	cpuRun, loadRun float64
 	runs            []hostRun
@@ -92,7 +95,15 @@ type capacity struct {
 func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host string) (*capacity, error) {
 	c := &capacity{host: host, limits: e.Limits}
 	l, now := e.Limits, e.Now()
-	err := tx.QueryRow(ctx, `SELECT minute, cpus, cpu_avg_pct, load1, mem_total, mem_available_min FROM host_minutes
+	away, err := e.hostAway(ctx, tx, host)
+	if err != nil {
+		return nil, err
+	}
+	if away != "" {
+		c.away = away
+		return c, nil
+	}
+	err = tx.QueryRow(ctx, `SELECT minute, cpus, cpu_avg_pct, load1, mem_total, mem_available_min FROM host_minutes
 		WHERE host = $1 ORDER BY minute DESC LIMIT 1`, host).Scan(&c.m.At, &c.m.CPUs, &c.m.CPU, &c.m.Load1, &c.m.MemTotal, &c.m.MemMin)
 	if errors.Is(err, pgx.ErrNoRows) {
 		c.open = true
@@ -196,6 +207,9 @@ type candidate struct {
 // and its entire unconsumed peak below the peak ceiling. An oversized head still
 // permits backfill; it cannot claim the unbounded solo exception.
 func (c *capacity) fits(k candidate, alone bool) string {
+	if c.away != "" {
+		return c.away
+	}
 	if c.open {
 		return ""
 	}
@@ -479,6 +493,19 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 	if err != nil {
 		return false, err
 	}
+	if c.away != "" {
+		// Nothing starts on a host that is away, not even a run started by hand or at immediate
+		// priority, nor a start retry: it all waits, in its order, for the host to come back.
+		for _, r := range queue {
+			if r.Status != Queued {
+				continue
+			}
+			if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET queue_reason = $2 WHERE id = $1 AND queue_reason <> $2", r.ID, c.away); err != nil {
+				return false, err
+			}
+		}
+		return false, nil
+	}
 	reasons := map[string]string{}
 	var pick *run
 	var why string
@@ -664,11 +691,19 @@ func (e *Engine) StartNow(ctx context.Context, account int64, runID string) erro
 		if err != nil {
 			return err
 		}
+		if r.Status != Queued && r.StartRetryAt == nil {
+			return conflict("this run is not queued (%s)", strings.ReplaceAll(r.Status, "_", " "))
+		}
+		// Start now overrides the host's load, not its absence: a command for a host that is
+		// away would only wait for it, or expire.
+		if away, err := e.hostAway(ctx, tx, host); err != nil || away != "" {
+			if err != nil {
+				return err
+			}
+			return conflict("%s", away)
+		}
 		if r.StartRetryAt != nil {
 			return e.startRetryNow(ctx, tx, r)
-		}
-		if r.Status != Queued {
-			return conflict("this run is not queued (%s)", strings.ReplaceAll(r.Status, "_", " "))
 		}
 		// Remembered, so that its project selection and any start retry skip the queue too.
 		if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET started_by_hand = true WHERE id = $1", r.ID); err != nil {
@@ -700,7 +735,7 @@ func (e *Engine) retryHeld(ctx context.Context, tx pgx.Tx, r run) (string, error
 	if now.Before(*r.StartRetryAt) {
 		return "this retry is not due until " + r.StartRetryAt.UTC().Format(time.RFC3339), nil
 	}
-	ready, err := retryHostReady(ctx, tx, r.Host)
+	ready, err := retryHostReady(ctx, tx, r.Host, now)
 	if err != nil || ready {
 		return "", err
 	}
@@ -731,6 +766,30 @@ func (e *Engine) startRetryNow(ctx context.Context, tx pgx.Tx, r run) error {
 		return conflict("the previous start attempt has just finished; reload the run")
 	}
 	return nil
+}
+
+// hostAway says why host takes no new work now ("" when it can): it comes and goes
+// (hosts.intermittent) and is not available at the engine's clock (host_availability, the
+// function host_status.available reads): away while it holds no stream, returning while it has
+// been back under a minute or has not measured itself in the last three. It comes back by itself
+// once it is up and reporting. An ordinary host is never away here: its capacity says when it waits.
+func (e *Engine) hostAway(ctx context.Context, tx pgx.Tx, host string) (string, error) {
+	var intermittent bool
+	var availability string
+	var lastSeen time.Time
+	err := tx.QueryRow(ctx, "SELECT h.intermittent, host_availability(h, $2), h.last_seen FROM hosts h WHERE h.name = $1",
+		host, e.Now()).Scan(&intermittent, &availability, &lastSeen)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && (!intermittent || availability == "available") {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if availability == "away" {
+		return fmt.Sprintf("%s comes and goes and is away (last seen %s): waiting for it to come back",
+			host, lastSeen.UTC().Format(time.RFC3339)), nil
+	}
+	return fmt.Sprintf("%s comes and goes and has just come back: waiting until it has been up a minute and measured itself", host), nil
 }
 
 // startedByHand is the dequeued event's text for Start now. Migration 0043 matches it to mark

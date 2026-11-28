@@ -1,5 +1,13 @@
 [
   {
+    "id": "intermittent-hosts",
+    "released": "2026-11-28",
+    "title": "Hosts that come and go, such as a laptop",
+    "summary": "Mark a host that sleeps or leaves the network with Comes and goes on the Account page. While it is asleep it shows as away on the Account and Hosts pages, the task composer and Grimm's host picker do not offer it, and no new work goes to it: its queued runs and start retries wait, and runs already on it are paused, not failed. It comes back by itself once it has been up a minute and is reporting. Grimm and workflows read the same through SQL (host_status.available and availability).",
+    "media": "intermittent-hosts.png",
+    "mediaAlt": "The Account page's Hosts table in a local demo: build-server online and not marked, desk-mini marked Comes and goes and available, and laptop marked Comes and goes and away."
+  },
+  {
     "id": "grimm-docker-sandbox-sessions",
     "released": "2026-11-28",
     "title": "Run Grimm sessions in per-session Docker sandboxes",

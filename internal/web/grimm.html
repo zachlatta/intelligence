@@ -224,7 +224,7 @@
         <label>Host
           <select id="g-new-host" required>
             {{range .Hosts}}<option value="{{.Name}}" data-desk="{{.Desk}}" data-repos="{{range $i, $r := .Repos}}{{if $i}}
-{{end}}{{$r}}{{end}}" data-models="{{.ModelsJSON}}" data-sandbox="{{if .SandboxAvailable}}1{{end}}" data-sandbox-image="{{.SandboxDefaultImage}}" data-sandbox-error="{{.SandboxError}}"{{if eq .Name $.DefaultHost}} selected{{end}}{{if not .Online}} disabled{{end}}>{{.Name}}{{if not .Online}} (offline){{else if .SandboxAvailable}} (Docker){{end}}</option>{{end}}
+{{end}}{{$r}}{{end}}" data-models="{{.ModelsJSON}}" data-sandbox="{{if .SandboxAvailable}}1{{end}}" data-sandbox-image="{{.SandboxDefaultImage}}" data-sandbox-error="{{.SandboxError}}"{{if eq .Name $.DefaultHost}} selected{{end}}{{if not .Online}} disabled{{end}}>{{.Name}}{{if not .Online}} ({{.Status}}){{else if .SandboxAvailable}} (Docker){{end}}</option>{{end}}
           </select>
         </label>
         <div class="g-new-sandbox-box" id="g-new-sandbox-wrap">

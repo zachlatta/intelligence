@@ -76,6 +76,8 @@ func main() {
 		os.Exit(workflow.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
 	case "grimm":
 		os.Exit(grimm.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
+	case "hosts":
+		os.Exit(workflow.HostsCLI(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr, http.DefaultClient))
 	case "sandbox":
 		os.Exit(sandbox.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr))
 	case "secret":
@@ -85,7 +87,7 @@ func main() {
 	case "version":
 		fmt.Println(version(os.Getenv))
 	default:
-		err = fmt.Errorf("unknown command %q: want server, host, probe, workflow, grimm, sandbox, secret, vapid-keys or version", cmd)
+		err = fmt.Errorf("unknown command %q: want server, host, probe, workflow, grimm, hosts, sandbox, secret, vapid-keys or version", cmd)
 	}
 	if err != nil {
 		log.Fatal(err)
