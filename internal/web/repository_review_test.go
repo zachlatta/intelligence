@@ -32,7 +32,7 @@ func TestQueueCreationUpgradeDoesNotRelabelLegacyFinder(t *testing.T) {
 	}
 	if _, err := d.Owner.Exec(t.Context(), `DROP VIEW workflow_memory_estimate_history, workflow_memory_estimate, workflow_repository_memory, workflow_run_memory;
 		ALTER TABLE workflow_runs DROP COLUMN queued_at_creation, DROP COLUMN project_selected, DROP COLUMN estimated_memory_bytes;
-		DELETE FROM schema_migrations WHERE version IN ('0040_workflow_repository_memory', '0048_workflow_memory_estimate', '20261117T0539_recent_memory_estimates')`); err != nil {
+		DELETE FROM schema_migrations WHERE version IN ('0040_workflow_repository_memory', '0048_workflow_memory_estimate', '20261117T0539_recent_memory_estimates', '20261128T2249_recency_capped_memory_estimates')`); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Migrate(t.Context(), d.Owner); err != nil {

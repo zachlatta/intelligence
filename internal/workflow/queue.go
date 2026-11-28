@@ -489,6 +489,24 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 	if err != nil || len(queue) == 0 {
 		return false, err
 	}
+	// Refresh estimates on queued selected runs so a drop in recent memory usage unblocks them
+	// without waiting for them to be recreated.
+	for i := range queue {
+		r := &queue[i]
+		if r.Status != Queued || !r.ProjectSelected {
+			continue
+		}
+		est, err := repositoryMemory(ctx, tx, r.Account, r.Host, r.WorkflowID, r.Repo, true)
+		if err != nil {
+			return false, err
+		}
+		if est != r.EstimatedMemory {
+			if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET estimated_memory_bytes = $2 WHERE id = $1 AND status = $3", r.ID, est, Queued); err != nil {
+				return false, err
+			}
+			r.EstimatedMemory = est
+		}
+	}
 	c, err := e.loadCapacity(ctx, tx, host)
 	if err != nil {
 		return false, err

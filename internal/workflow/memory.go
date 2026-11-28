@@ -10,11 +10,12 @@ import (
 const finderMemory = int64(1 << 30)
 
 // Unknown projects reserve finderMemory until their finder selects a repository. A selected
-// project's estimate is continuous p85, floored at 1 GiB, without a multiplier.
+// project's estimate is continuous p85 over fourteen days capped by the max of the five most
+// recent succeeded runs in that group, floored at 1 GiB, without a multiplier.
 // Prefer its workflow/repository's last fourteen days, then ninety-day history.
 // A new project takes its workflow's cross-repository estimate before the repository's
 // cross-workflow estimate (each recent then older), and only then the 4 GiB fallback.
-// Persist the estimate with the run so retries and reservations use exactly what admission charged.
+// Queued selected runs refresh their estimate in StartQueued so a RAM fix unblocks them.
 func repositoryMemory(ctx context.Context, tx pgx.Tx, account int64, host, workflowID, repo string, selected bool) (int64, error) {
 	const fallback = int64(4 << 30)
 	if !selected {
