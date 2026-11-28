@@ -1,7 +1,11 @@
 package web
 
 import (
+	"bytes"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -347,5 +351,98 @@ func TestARunningRunSaysItIsPausedWhileItsIntermittentHostIsAway(t *testing.T) {
 	}
 	if s := runField(t, h, run, "status"); s != "running" {
 		t.Errorf("a sleeping host should not end its runs: %v", s)
+	}
+}
+
+// TestMarkingAHostIntermittentWithAHostKey: an unattended agent marks a host with any of the
+// account's host keys (as `intelligence hosts intermittent` does), no browser session needed.
+// A key reaches only its own account's hosts; no key, a bad key or another kind of bearer is 401.
+func TestMarkingAHostIntermittentWithAHostKey(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	sendReport(t, h, hostReport("host-2", "/w/app"))
+	key := keyOf(t, h, "host-2")
+	post := func(host, body string, hdr map[string]string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/hosts/"+host+"/intermittent", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		anon(h).ServeHTTP(rec, req)
+		return rec
+	}
+	bearer := map[string]string{"Authorization": "Bearer " + key}
+	// host-2's key marks host-1, another host of its account
+	if rec := post("host-1", `{"intermittent":true}`, bearer); rec.Code != http.StatusNoContent {
+		t.Fatalf("host key = %d %s", rec.Code, rec.Body)
+	}
+	if code, r := sqlPost(t, h, q("SELECT intermittent FROM hosts WHERE name = 'host-1'")); code != http.StatusOK || r.Rows[0][0] != true {
+		t.Fatalf("intermittent = %d %+v", code, r)
+	}
+	if rec := post("host-1", `{"intermittent":false}`, bearer); rec.Code != http.StatusNoContent {
+		t.Fatalf("host key unmark = %d %s", rec.Code, rec.Body)
+	}
+	if code, r := sqlPost(t, h, q("SELECT intermittent FROM hosts WHERE name = 'host-1'")); code != http.StatusOK || r.Rows[0][0] != false {
+		t.Fatalf("unmarked = %d %+v", code, r)
+	}
+	ownerExec(t, d, "INSERT INTO hosts (name, last_seen) VALUES ('elsewhere', now())")
+	if rec := post("elsewhere", `{"intermittent":true}`, bearer); rec.Code != http.StatusNotFound {
+		t.Errorf("a host outside the key's account = %d", rec.Code)
+	}
+	if rec := post("host-1", `{"intermittent":true}`, nil); rec.Code != http.StatusUnauthorized {
+		t.Errorf("no credentials = %d", rec.Code)
+	}
+	for _, bad := range []string{"not-a-key", "wfk_0123456789abcdef"} {
+		if rec := post("host-1", `{"intermittent":true}`, map[string]string{"Authorization": "Bearer " + bad}); rec.Code != http.StatusUnauthorized {
+			t.Errorf("bearer %q = %d", bad, rec.Code)
+		}
+	}
+	if rec := post("host-1", `{"intermittent":"yes"}`, bearer); rec.Code != http.StatusBadRequest {
+		t.Errorf("bad body with a host key = %d", rec.Code)
+	}
+	if code, r := sqlPost(t, h, q("SELECT count(*) FROM hosts WHERE intermittent")); code != http.StatusOK || r.Rows[0][0] != float64(0) {
+		t.Errorf("a refused call marked a host: %+v", r)
+	}
+}
+
+// TestTheHostsCLIMarksAHostIntermittent: `intelligence hosts intermittent <host> on|off` on any
+// enrolled host reaches the server with that host's key and marks the named host.
+func TestTheHostsCLIMarksAHostIntermittent(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	sendReport(t, h, wfReport())
+	sendReport(t, h, hostReport("host-2", "/w/app"))
+	keyFile := filepath.Join(t.TempDir(), "host.key")
+	if err := os.WriteFile(keyFile, []byte(keyOf(t, h, "host-2")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(anon(h))
+	t.Cleanup(srv.Close)
+	env := map[string]string{"HOST_SERVER": srv.URL, "HOST_KEY_FILE": keyFile, "HOME": t.TempDir()}
+	run := func(args ...string) (int, string) {
+		var out, errOut bytes.Buffer
+		code := workflow.HostsCLI(t.Context(), args, func(k string) string { return env[k] }, &out, &errOut, srv.Client())
+		return code, out.String() + errOut.String()
+	}
+	if code, out := run("intermittent", "host-1", "on"); code != 0 || !strings.Contains(out, "host-1 comes and goes") {
+		t.Fatalf("on = %d %q", code, out)
+	}
+	if code, r := sqlPost(t, h, q("SELECT intermittent FROM hosts WHERE name = 'host-1'")); code != http.StatusOK || r.Rows[0][0] != true {
+		t.Fatalf("intermittent = %d %+v", code, r)
+	}
+	if code, out := run("intermittent", "host-1", "off"); code != 0 || !strings.Contains(out, "host-1 is an ordinary host") {
+		t.Fatalf("off = %d %q", code, out)
+	}
+	if code, out := run("intermittent", "nobody", "on"); code == 0 || !strings.Contains(out, "no such host") {
+		t.Errorf("unknown host = %d %q", code, out)
+	}
+	if code, _ := run("intermittent", "host-1", "maybe"); code != 2 {
+		t.Errorf("bad state = %d, want usage", code)
+	}
+	if code, _ := run("bogus"); code != 2 {
+		t.Errorf("bad subcommand = %d, want usage", code)
 	}
 }

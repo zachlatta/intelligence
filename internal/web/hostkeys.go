@@ -100,13 +100,30 @@ func (a *app) removeHost(v viewer) http.HandlerFunc {
 	}
 }
 
-// setIntermittent is POST /api/hosts/{host}/intermittent {"intermittent": true|false}: whether
-// the host comes and goes (a laptop). An intermittent host is shown, offered and given new work
-// only while it is available (host_status.available); it comes back by itself when it reports.
-func (a *app) setIntermittent(v viewer) http.HandlerFunc {
+// setIntermittentRoute is POST /api/hosts/{host}/intermittent {"intermittent": true|false}:
+// whether the host comes and goes (a laptop). An intermittent host is shown, offered and given new
+// work only while it is available (host_status.available); it comes back by itself when it
+// reports. A signed-in browser session sets it (the account page), and so does any of the
+// account's host keys as a bearer (`intelligence hosts intermittent`, for unattended agents): a
+// key reaches only its own account's hosts.
+func (a *app) setIntermittentRoute(w http.ResponseWriter, r *http.Request) {
+	if _, ok := bearerOf(r); ok {
+		a.hostWrite(func(acct accounts.Account, _ string) http.HandlerFunc { return a.setIntermittent(acct.ID) })(w, r)
+		return
+	}
+	a.write(func(v viewer) http.HandlerFunc { return a.setIntermittent(v.acct.ID) })(w, r)
+}
+
+func (a *app) setIntermittent(account int64) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		host := r.PathValue("host")
-		if !a.owned(v, w, r, host) {
+		owns, err := a.store.Owns(r.Context(), account, host)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if !owns {
+			http.Error(w, "no such host in this account", http.StatusNotFound)
 			return
 		}
 		var req struct {
@@ -119,7 +136,7 @@ func (a *app) setIntermittent(v viewer) http.HandlerFunc {
 			http.Error(w, `bad request: want {"intermittent": true} or {"intermittent": false}`, http.StatusBadRequest)
 			return
 		}
-		err := a.reg.SetIntermittent(r.Context(), host, *req.Intermittent)
+		err = a.reg.SetIntermittent(r.Context(), host, *req.Intermittent)
 		if errors.Is(err, fleet.ErrUnknownHost) {
 			http.Error(w, host+" has not reported yet", http.StatusNotFound)
 			return

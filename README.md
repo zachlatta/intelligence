@@ -28,6 +28,9 @@ One binary, seven commands:
 - `intelligence grimm ctl|bus`: what a Grimm session's manager and workers run on their host to hire,
   message, watch and archive workers and to use the session's bus (Grimm, below). It reaches the
   server with the host's key, as the agent that runs it.
+- `intelligence hosts intermittent <host> on|off`: marks one of the account's hosts as one that
+  comes and goes, or not (Hosts that come and go, below). It reaches the server with the host's
+  key, so an agent on any enrolled host runs it unattended.
 - `intelligence secret`: what agents on a workflow run's host run to fetch a secret Zach
   stored for the run (Temporary secrets, below). It reaches the server with the host's key.
 - `intelligence vapid-keys`: generates a P-256 VAPID key pair and prints `VAPID_PUBLIC_KEY`,
@@ -164,9 +167,12 @@ adds each workspace's agent counts.
 ### Hosts that come and go
 
 A laptop sleeps, closes its lid and leaves the network. Mark such a host as one that comes and
-goes (`hosts.intermittent`) with **Comes and goes** on the account page, or
-`POST /api/hosts/{host}/intermittent` with `{"intermittent": true}` (or `false`) from a signed-in
-browser session (204; 404 for a host outside the account). `host_status` adds `intermittent`,
+goes (`hosts.intermittent`) with **Comes and goes** on the account page, with
+`intelligence hosts intermittent <host> on` (or `off`) on any enrolled host, or with
+`POST /api/hosts/{host}/intermittent` and `{"intermittent": true}` (or `false`). The route takes a
+signed-in browser session or, for unattended agents, any of the account's host keys as
+`Authorization: Bearer <key>` (what the CLI sends); a key reaches only its own account's hosts. It
+answers 204; 404 for a host outside the account; 401 with no session and no valid host key. `host_status` adds `intermittent`,
 `online_since` (when the host's current run of being online began: a stream that takes over a host
 still online keeps it), `available` and `availability`, computed by the SQL function
 `host_availability(host, at)`:
@@ -2221,7 +2227,8 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   account (200 `{"host"}`); 404 for no such code, 409 for a host name another account holds.
 - `DELETE /api/hosts/{host}`: removes the host from the account, with everything it reported (204).
 - `POST /api/hosts/{host}/intermittent` `{"intermittent": true|false}`: marks the host as one that
-  comes and goes, or not (204; Hosts that come and go, above).
+  comes and goes, or not (204; Hosts that come and go, above). A browser session or a host key of
+  the same account.
 
 Writes from a browser (everything but the host's own enrollment calls) must come from this
 origin (another site's request is refused with 403), and those with a body must send JSON (else

@@ -252,7 +252,7 @@ func newHandler(cfg Config, workers bool) http.Handler {
 	mux.HandleFunc("POST /api/host-enrollments/{id}/key", a.collectKey)
 	mux.HandleFunc("POST /api/host-enrollments/claim", a.write(a.claimHost))
 	mux.HandleFunc("DELETE /api/hosts/{host}", a.write(a.removeHost))
-	mux.HandleFunc("POST /api/hosts/{host}/intermittent", a.write(a.setIntermittent))
+	mux.HandleFunc("POST /api/hosts/{host}/intermittent", a.setIntermittentRoute)
 	mux.HandleFunc("GET "+hostclient.StreamPath("{host}"), stream(a))
 	mux.Handle("GET /api/host/binary/{os}/{arch}", binaries(cfg.BinDir))
 	mux.HandleFunc("GET /install-host", installHostHandler(cfg))
