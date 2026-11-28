@@ -8,14 +8,17 @@ package hostclient
 import (
 	"regexp"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/sandbox"
 )
 
 type Report struct {
-	Name           string      `json:"name"`        // the host's name, unique in the fleet (ValidName)
-	CollectedAt    time.Time   `json:"collectedAt"` // when the host read it
-	Version        string      `json:"version"`     // the client binary's commit
-	Paseo          PaseoStatus `json:"paseo"`
-	StartRetryKeys bool        `json:"startRetryKeys"` // understands stable creation keys on retry deliveries
+	Name           string              `json:"name"`        // the host's name, unique in the fleet (ValidName)
+	CollectedAt    time.Time           `json:"collectedAt"` // when the host read it
+	Version        string              `json:"version"`     // the client binary's commit
+	Paseo          PaseoStatus         `json:"paseo"`
+	StartRetryKeys bool                `json:"startRetryKeys"` // understands stable creation keys on retry deliveries
+	Sandbox        *sandbox.Capability `json:"sandbox,omitempty"`
 }
 
 // PaseoStatus is the host's Paseo daemon: its status, workspaces and agents.

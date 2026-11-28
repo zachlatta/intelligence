@@ -18,6 +18,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/agenttext"
 	"github.com/zachlatta/intelligence/internal/attachment"
 	"github.com/zachlatta/intelligence/internal/paseo"
+	"github.com/zachlatta/intelligence/internal/sandbox"
 )
 
 // A Command is something the server asks a host to do to its Paseo daemon. The server queues it
@@ -70,7 +71,26 @@ const (
 	SwitchLoginKind      = "switch_login"
 	ReadGitFileKind      = "read_git_file"
 	ReadFileKind         = "read_file"
+	SandboxCreateKind    = "sandbox_create"
+	SandboxRemoveKind    = "sandbox_remove"
 )
+
+// SandboxCreateArgs starts a per-session Docker container bind-mounted at WorkspaceID's directory
+// (or WorkDir when explicit).
+type SandboxCreateArgs struct {
+	SessionID   string  `json:"sessionId"`
+	WorkspaceID string  `json:"workspaceId,omitempty"`
+	WorkDir     string  `json:"workDir,omitempty"`
+	Image       string  `json:"image,omitempty"`
+	MemoryMB    int     `json:"memoryMb,omitempty"`
+	CPUs        float64 `json:"cpus,omitempty"`
+}
+
+// SandboxRemoveArgs stops and removes a session's Docker container and host metadata.
+type SandboxRemoveArgs struct {
+	SessionID   string `json:"sessionId,omitempty"`
+	ContainerID string `json:"containerId,omitempty"`
+}
 
 // ReadGitFileArgs reads a single UTF-8 file from a verified commit on origin's default branch
 // (whose file blob matches the current origin default tip) in an enrolled Git repository on the
@@ -181,12 +201,15 @@ type CommandResult struct {
 	ArchivedAgents       int                 `json:"archivedAgents,omitempty"` // archive_workspace: how many agents went with it
 	WorktreeDiff         *WorktreeDiffResult `json:"worktreeDiff,omitempty"`   // worktree_diff: uncommitted changes snapshot
 	WorktreeBaseFallback bool                `json:"worktreeBaseFallback,omitempty"`
-	Login                string              `json:"login,omitempty"`     // switch_login: the login now active
-	Slot                 int                 `json:"slot,omitempty"`      // switch_login: its cswap slot when switched
-	Content              string              `json:"content,omitempty"`   // read_git_file / read_file: UTF-8 or base64 contents
-	MediaType            string              `json:"mediaType,omitempty"` // read_file: detected MIME type
-	Encoding             string              `json:"encoding,omitempty"`  // read_file: "utf-8" or "base64"
-	Size                 int64               `json:"size,omitempty"`      // read_file: file size in bytes
+	Login                string              `json:"login,omitempty"`        // switch_login: the login now active
+	Slot                 int                 `json:"slot,omitempty"`         // switch_login: its cswap slot when switched
+	Content              string              `json:"content,omitempty"`      // read_git_file / read_file: UTF-8 or base64 contents
+	MediaType            string              `json:"mediaType,omitempty"`    // read_file: detected MIME type
+	Encoding             string              `json:"encoding,omitempty"`     // read_file: "utf-8" or "base64"
+	Size                 int64               `json:"size,omitempty"`         // read_file: file size in bytes
+	SandboxID            string              `json:"sandboxId,omitempty"`    // sandbox_create/remove: container name
+	ContainerID          string              `json:"containerId,omitempty"`  // sandbox_create: full container ID
+	SandboxImage         string              `json:"sandboxImage,omitempty"` // sandbox_create: resolved image
 }
 
 // ParseCommand decodes args for kind strictly (no unknown fields) and checks what it needs. The
@@ -330,6 +353,47 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 			return nil, err
 		}
 		return validateReadFileArgs(a)
+	case SandboxCreateKind:
+		var a SandboxCreateArgs
+		if err := decode(&a); err != nil {
+			return nil, err
+		}
+		a.SessionID = strings.TrimSpace(a.SessionID)
+		a.WorkspaceID = strings.TrimSpace(a.WorkspaceID)
+		a.WorkDir = strings.TrimSpace(a.WorkDir)
+		a.Image = strings.TrimSpace(a.Image)
+		if a.SessionID == "" {
+			return nil, errors.New("sandbox_create needs sessionId")
+		}
+		if a.WorkspaceID == "" && a.WorkDir == "" {
+			return nil, errors.New("sandbox_create needs workspaceId or workDir")
+		}
+		if a.WorkDir != "" && (!path.IsAbs(a.WorkDir) || path.Clean(a.WorkDir) != a.WorkDir || a.WorkDir == "/") {
+			return nil, errors.New("sandbox_create workDir must be a clean absolute path")
+		}
+		if a.Image != "" {
+			if err := sandbox.ValidateImage(a.Image); err != nil {
+				return nil, err
+			}
+		}
+		if a.MemoryMB < 0 || a.MemoryMB > 65536 {
+			return nil, errors.New("sandbox_create memoryMb out of range")
+		}
+		if a.CPUs < 0 || a.CPUs > 64 {
+			return nil, errors.New("sandbox_create cpus out of range")
+		}
+		return a, nil
+	case SandboxRemoveKind:
+		var a SandboxRemoveArgs
+		if err := decode(&a); err != nil {
+			return nil, err
+		}
+		a.SessionID = strings.TrimSpace(a.SessionID)
+		a.ContainerID = strings.TrimSpace(a.ContainerID)
+		if a.SessionID == "" && a.ContainerID == "" {
+			return nil, errors.New("sandbox_remove needs sessionId or containerId")
+		}
+		return a, nil
 	case CreateScheduleKind, UpdateScheduleKind, PauseScheduleKind, ResumeScheduleKind, DeleteScheduleKind, RunScheduleKind:
 		return parseSchedule(kind, decode) // schedules.go
 	}
@@ -370,6 +434,51 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 	}
 	if a, ok := parsed.(ReadFileArgs); ok {
 		return ReadFile(ctx, a)
+	}
+	if a, ok := parsed.(SandboxCreateArgs); ok {
+		if w.Sandbox == nil {
+			return CommandResult{}, errors.New("sandbox manager is not configured on this host")
+		}
+		workDir := a.WorkDir
+		if workDir == "" {
+			w.mu.Lock()
+			workDir = w.workspaces[a.WorkspaceID].Directory
+			w.mu.Unlock()
+			if workDir == "" {
+				return CommandResult{}, fmt.Errorf("no workspace %s on this host", a.WorkspaceID)
+			}
+		}
+		meta, err := w.Sandbox.Create(ctx, sandbox.CreateOpts{
+			SessionID: a.SessionID,
+			WorkDir:   workDir,
+			Image:     a.Image,
+			MemoryMB:  a.MemoryMB,
+			CPUs:      a.CPUs,
+		})
+		if err != nil {
+			return CommandResult{}, err
+		}
+		return CommandResult{
+			SandboxID:    meta.ContainerName,
+			ContainerID:  meta.ContainerID,
+			SandboxImage: meta.Image,
+		}, nil
+	}
+	if a, ok := parsed.(SandboxRemoveArgs); ok {
+		if w.Sandbox == nil {
+			return CommandResult{}, errors.New("sandbox manager is not configured on this host")
+		}
+		if err := w.Sandbox.Remove(ctx, sandbox.RemoveOpts{
+			SessionID:   a.SessionID,
+			ContainerID: a.ContainerID,
+		}); err != nil {
+			return CommandResult{}, err
+		}
+		name := a.ContainerID
+		if a.SessionID != "" {
+			name = sandbox.ContainerName(a.SessionID)
+		}
+		return CommandResult{SandboxID: name}, nil
 	}
 	if a, ok := parsed.(WorkspaceArgs); ok && cmd.Kind == ArchiveWorkspaceKind && a.WaitForAgent != "" {
 		return w.archiveAfterTurn(ctx, a)

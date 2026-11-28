@@ -619,6 +619,32 @@ function renderSession() {
   $("#g-directive-form").hidden = archived;
   const branchNote = $("#g-ended-branch-note");
   if (branchNote) branchNote.innerHTML = s.branch ? ` Branch <code>${esc(s.branch)}</code> was kept.` : "";
+  const sbxEl = $("#g-sandbox");
+  if (sbxEl) {
+    const isSbx = !!s.container;
+    sbxEl.hidden = !isSbx;
+    if (isSbx) {
+      const cs = s.container_status || "pending";
+      sbxEl.dataset.status = cs;
+      const labels = {
+        pending: "Starting sandbox…",
+        creating: "Starting sandbox…",
+        running: "Sandboxed",
+        failed: "Sandbox failed",
+        removing: "Removing sandbox…",
+        removed: "Sandbox removed",
+        remove_failed: "Sandbox cleanup failed",
+      };
+      $("#g-sandbox-label").textContent = labels[cs] || "Sandboxed";
+      const parts = ["Docker sandbox"];
+      if (s.container_image) parts.push(`image: ${s.container_image}`);
+      if (s.container_id) parts.push(`container: ${String(s.container_id).slice(0, 12)}`);
+      if (s.container_error) parts.push(`error: ${s.container_error}`);
+      sbxEl.title = parts.join(" · ");
+    }
+  }
+  const endSbxNote = $("#g-end-sandbox-note");
+  if (endSbxNote) endSbxNote.hidden = !s.container;
   if (archived) {
     closeCapPopover(false);
     document.title = `Grimm · ${s.title || s.repo} (ended)`;
@@ -647,8 +673,10 @@ function renderSession() {
   }
   let label = { idle: "Grimm is idle", working: "Grimm is working", starting: s.workspace_id ? "Warming up Grimm…" : "Making the worktree…",
     offline: s.manager_error ? "Grimm could not start" : "Grimm is ready" }[st] || st;
+  if (s.container && (s.container_status === "pending" || s.container_status === "creating")) label = "Starting sandbox…";
   if (st === "offline" && !s.workspace_id && !s.workspace_error) label = "Making the worktree…";
   if (s.workspace_error) label = "Worktree failed";
+  if (s.container && s.container_status === "failed") label = "Sandbox failed";
   if (st === "working" && s.manager_turn_at) label += " · " + since(s.manager_turn_at);
   if (s.pending_updates && !working) label += ` · ${s.pending_updates} update${s.pending_updates === 1 ? "" : "s"} queued`;
   if (s.host_online === false) label += ` · ${s.host} offline`;
@@ -1672,6 +1700,29 @@ function bindNew() {
   const form = $("#g-new"); if (!form) return;
   const host = $("#g-new-host"), list = $("#g-new-repos"), repo = $("#g-new-repo");
   const modelSel = $("#g-new-model"), thinkWrap = $("#g-new-thinking-wrap"), thinkSel = $("#g-new-thinking");
+  const sbxCheck = $("#g-new-sandbox"), sbxHint = $("#g-new-sandbox-hint");
+  const sbxImgWrap = $("#g-new-sandbox-image-wrap"), sbxImg = $("#g-new-sandbox-image");
+  const syncSandbox = () => {
+    if (!sbxCheck) return;
+    const opt = host.selectedOptions[0];
+    const avail = opt?.dataset.sandbox === "1";
+    const defImg = opt?.dataset.sandboxImage || "intelligence-sandbox:latest";
+    const errMsg = opt?.dataset.sandboxError || "";
+    sbxCheck.disabled = !avail;
+    if (!avail) sbxCheck.checked = false;
+    if (sbxImg) sbxImg.placeholder = defImg;
+    if (sbxImgWrap) sbxImgWrap.hidden = !sbxCheck.checked;
+    if (sbxHint) {
+      if (avail) {
+        sbxHint.hidden = true;
+        sbxHint.textContent = "";
+      } else {
+        sbxHint.hidden = false;
+        sbxHint.textContent = errMsg ? `Docker sandbox unavailable on this host (${errMsg}).` : "Docker sandbox unavailable on this host.";
+      }
+    }
+  };
+  if (sbxCheck) sbxCheck.addEventListener("change", () => { if (sbxImgWrap) sbxImgWrap.hidden = !sbxCheck.checked; });
   // The repository is the host's desk checkout unless the user typed another; a host without desk
   // leaves it blank to fill in.
   let auto = "";
@@ -1713,6 +1764,7 @@ function bindNew() {
       }
       fillThinking();
     }
+    syncSandbox();
   };
   host.addEventListener("change", fill);
   if (modelSel) modelSel.addEventListener("change", fillThinking);
@@ -1730,10 +1782,12 @@ function bindNew() {
         }
         if (thinkWrap && !thinkWrap.hidden && thinkSel) managerThinking = thinkSel.value;
       }
+      const sandbox = !!(sbxCheck && sbxCheck.checked);
+      const sandboxImage = sandbox && sbxImg ? sbxImg.value.trim() : "";
       const r = await api("POST", "/api/grimm/sessions", {
         host: host.value, repo: repo.value.trim(), title: $("#g-new-title").value.trim(),
         base: $("#g-new-base").value.trim(), maxWorkers: parseInt($("#g-new-cap").value, 10) || 0,
-        managerProvider, managerModel, managerThinking,
+        managerProvider, managerModel, managerThinking, sandbox, sandboxImage,
       });
       location.href = r.url;
     } catch (err) {

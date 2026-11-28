@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/sandbox"
 )
 
 // SeedDirective is every new session's first standing rule.
@@ -29,6 +30,8 @@ type NewSession struct {
 	ManagerProvider string `json:"managerProvider"`
 	ManagerModel    string `json:"managerModel"`
 	ManagerThinking string `json:"managerThinking"`
+	Sandbox         bool   `json:"sandbox"`
+	SandboxImage    string `json:"sandboxImage"`
 }
 
 var branchRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$`)
@@ -64,6 +67,15 @@ func (s *Service) CreateSession(ctx context.Context, account int64, n NewSession
 	n.ManagerProvider = strings.ToLower(strings.TrimSpace(n.ManagerProvider))
 	n.ManagerModel = strings.TrimSpace(n.ManagerModel)
 	n.ManagerThinking = strings.TrimSpace(n.ManagerThinking)
+	n.SandboxImage = strings.TrimSpace(n.SandboxImage)
+	if !n.Sandbox {
+		n.SandboxImage = ""
+	}
+	if n.Sandbox && n.SandboxImage != "" {
+		if err := sandbox.ValidateImage(n.SandboxImage); err != nil {
+			return "", badRequest("%v", err)
+		}
+	}
 	if (n.ManagerProvider == "") != (n.ManagerModel == "") {
 		return "", badRequest("managerProvider and managerModel must be set together")
 	}
@@ -100,9 +112,13 @@ func (s *Service) CreateSession(ctx context.Context, account int64, n NewSession
 	}
 	var id string
 	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
-		var online bool
-		err := tx.QueryRow(ctx, `SELECT coalesce(h.online, false) FROM host_keys k LEFT JOIN host_status h ON h.name = k.host
-			WHERE k.account_id = $1 AND k.host = $2`, account, n.Host).Scan(&online)
+		var online, containerAvail bool
+		var defaultImage string
+		err := tx.QueryRow(ctx, `SELECT coalesce(h.online, false), coalesce(hs.container_available, false), coalesce(hs.container_default_image, '')
+			FROM host_keys k
+			LEFT JOIN host_status h ON h.name = k.host
+			LEFT JOIN hosts hs ON hs.name = k.host
+			WHERE k.account_id = $1 AND k.host = $2`, account, n.Host).Scan(&online, &containerAvail, &defaultImage)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return badRequest("%s is not one of your hosts", n.Host)
 		}
@@ -111,6 +127,12 @@ func (s *Service) CreateSession(ctx context.Context, account int64, n NewSession
 		}
 		if !online {
 			return conflict("%s is not connected", n.Host)
+		}
+		if n.Sandbox && !containerAvail {
+			return conflict("%s does not have Docker sandbox support available", n.Host)
+		}
+		if n.Sandbox && n.SandboxImage == "" {
+			n.SandboxImage = defaultImage
 		}
 		if n.Repo == "" {
 			if n.Repo, err = DeskRepo(ctx, tx, n.Host); err != nil {
@@ -123,8 +145,13 @@ func (s *Service) CreateSession(ctx context.Context, account int64, n NewSession
 		if err := tx.QueryRow(ctx, `SELECT gen_random_uuid()::text`).Scan(&id); err != nil {
 			return err
 		}
+		sandboxStatus := ""
+		if n.Sandbox {
+			sandboxStatus = "pending"
+		}
 		sess := Session{ID: id, Account: account, Host: n.Host, Repo: n.Repo, Title: n.Title, Branch: "grimm/" + id[:8], MaxWorkers: n.MaxWorkers, Status: "active",
-			ManagerProvider: n.ManagerProvider, ManagerModel: n.ManagerModel, ManagerThinking: n.ManagerThinking}
+			ManagerProvider: n.ManagerProvider, ManagerModel: n.ManagerModel, ManagerThinking: n.ManagerThinking,
+			Sandbox: n.Sandbox, SandboxImage: n.SandboxImage, SandboxStatus: sandboxStatus}
 		if sess.Title == "" {
 			sess.Title = path.Base(n.Repo)
 		}
@@ -135,16 +162,20 @@ func (s *Service) CreateSession(ctx context.Context, account int64, n NewSession
 			return err
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO grimm_sessions (id, account_id, host, repo, title, branch, base, max_workers, workspace_command_id, created_at,
-			requested_manager_provider, requested_manager_model, requested_manager_thinking)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`, id, account, n.Host, n.Repo, sess.Title, sess.Branch, n.Base, n.MaxWorkers, c.ID, s.now(),
-			n.ManagerProvider, n.ManagerModel, n.ManagerThinking); err != nil {
+			requested_manager_provider, requested_manager_model, requested_manager_thinking, container, container_image, container_status)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`, id, account, n.Host, n.Repo, sess.Title, sess.Branch, n.Base, n.MaxWorkers, c.ID, s.now(),
+			n.ManagerProvider, n.ManagerModel, n.ManagerThinking, n.Sandbox, n.SandboxImage, sandboxStatus); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO grimm_directives (session_id, account_id, seq, text, added_by) VALUES ($1, $2, 1, $3, $4)`,
 			id, account, SeedDirective, seedAuthor); err != nil {
 			return err
 		}
-		if err := event(ctx, tx, sess, "human", "session", "info", "Started a session on "+n.Host+" in "+n.Repo+" (branch "+sess.Branch+")", n); err != nil {
+		startMsg := "Started a session on " + n.Host + " in " + n.Repo + " (branch " + sess.Branch + ")"
+		if n.Sandbox {
+			startMsg = "Started a sandboxed session on " + n.Host + " in " + n.Repo + " (branch " + sess.Branch + ")"
+		}
+		if err := event(ctx, tx, sess, "human", "session", "info", startMsg, n); err != nil {
 			return err
 		}
 		return notify(ctx, tx, id)
@@ -262,6 +293,18 @@ func (s *Service) ArchiveSession(ctx context.Context, account int64, id string, 
 		}
 		if _, err := tx.Exec(ctx, `UPDATE grimm_wakeups SET dropped = true, delivered_at = $2 WHERE session_id = $1 AND delivered_at IS NULL`, id, s.now()); err != nil {
 			return err
+		}
+		if sess.Sandbox && sess.SandboxStatus != "removed" && sess.SandboxStatus != "removing" {
+			rmCmd, err := enqueue(ctx, tx, sess.Host, hostclient.SandboxRemoveKind, hostclient.SandboxRemoveArgs{
+				SessionID:   sess.ID,
+				ContainerID: sess.SandboxContainerID,
+			}, commandTTL, s.now())
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `UPDATE grimm_sessions SET container_status = 'removing', container_remove_command_id = $2 WHERE id = $1`, id, rmCmd.ID); err != nil {
+				return err
+			}
 		}
 		if deleteWorktree && sess.WorkspaceID != "" {
 			if _, err := enqueue(ctx, tx, sess.Host, hostclient.ArchiveWorkspaceKind, hostclient.WorkspaceArgs{

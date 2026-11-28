@@ -41,6 +41,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/paseo"
 	"github.com/zachlatta/intelligence/internal/probe"
 	"github.com/zachlatta/intelligence/internal/resources"
+	"github.com/zachlatta/intelligence/internal/sandbox"
 	"github.com/zachlatta/intelligence/internal/secretbox"
 	"github.com/zachlatta/intelligence/internal/timing"
 	"github.com/zachlatta/intelligence/internal/usage"
@@ -75,6 +76,8 @@ func main() {
 		os.Exit(workflow.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
 	case "grimm":
 		os.Exit(grimm.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
+	case "sandbox":
+		os.Exit(sandbox.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr))
 	case "secret":
 		os.Exit(workflow.SecretCLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient, workflow.StdoutIsTerminal))
 	case "vapid-keys":
@@ -82,7 +85,7 @@ func main() {
 	case "version":
 		fmt.Println(version(os.Getenv))
 	default:
-		err = fmt.Errorf("unknown command %q: want server, host, probe, workflow, grimm, secret, vapid-keys or version", cmd)
+		err = fmt.Errorf("unknown command %q: want server, host, probe, workflow, grimm, sandbox, secret, vapid-keys or version", cmd)
 	}
 	if err != nil {
 		log.Fatal(err)
@@ -457,6 +460,12 @@ func runHost(ctx context.Context) error {
 		Walker:           &resources.AgentWalker{},
 		ProbeSocket:      probeSocket,
 		ProbeUnsupported: probeUnsupported,
+	}
+	b.Sandbox = &sandbox.Manager{
+		StateDir:     os.Getenv("HOST_SANDBOX_STATE_DIR"),
+		HomeDir:      home,
+		DefaultImage: os.Getenv("HOST_SANDBOX_IMAGE"),
+		AuthProxyURL: os.Getenv("HOST_SANDBOX_ANTHROPIC_BASE_URL"),
 	}
 	log.Printf("intelligence host %s streaming as %s to %s (self-update %v)", v, c.Name, c.Server, b.Update != nil)
 	return b.Run(ctx)

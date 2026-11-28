@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/resources"
+	"github.com/zachlatta/intelligence/internal/sandbox"
 )
 
 // Client is the host client: it follows the host's Paseo daemon (Watcher), holds its stream to the
@@ -30,6 +31,8 @@ type Client struct {
 	// SwitchLogin makes login the one the host's provider tool uses (switch_login) and returns its
 	// slot; nil refuses the command.
 	SwitchLogin func(ctx context.Context, provider, login string) (int, error)
+	// Sandbox probes Docker capability for host reports and executes sandbox commands.
+	Sandbox *sandbox.Manager
 
 	ReportEvery time.Duration // periodic full snapshot; default 30s
 	StatusEvery time.Duration // re-read the daemon's status (a change is reported); default 15s
@@ -95,6 +98,9 @@ func (b *Client) Run(ctx context.Context) error {
 	reported := &latest{wake: make(chan struct{}, 1)}
 	diffed := &latest{wake: make(chan struct{}, 1)}
 	diffDirty := make(chan struct{}, 1)
+	if b.Sandbox != nil && b.Watcher != nil && b.Watcher.Sandbox == nil {
+		b.Watcher.Sandbox = b.Sandbox
+	}
 	b.schedules = &ScheduleSync{List: b.Watcher.Schedules, Inspect: b.Watcher.InspectSchedule, Send: b.Link.Schedules}
 	runs := []func(context.Context){
 		b.Watcher.Run,
@@ -188,8 +194,15 @@ func (b *Client) report(ctx context.Context, reported ...*latest) {
 		if !due {
 			continue
 		}
+		var sbxCap *sandbox.Capability
+		if b.Sandbox != nil {
+			pctx, pcancel := context.WithTimeout(ctx, 5*time.Second)
+			cap := b.Sandbox.Probe(pctx)
+			pcancel()
+			sbxCap = &cap
+		}
 		sendCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		err := b.Link.Report(sendCtx, Report{Name: b.Name, Version: b.Version, Paseo: snap, CollectedAt: time.Now(), StartRetryKeys: true})
+		err := b.Link.Report(sendCtx, Report{Name: b.Name, Version: b.Version, Paseo: snap, CollectedAt: time.Now(), StartRetryKeys: true, Sandbox: sbxCap})
 		cancel()
 		if err != nil {
 			if msg := err.Error(); msg != lastErr && ctx.Err() == nil {

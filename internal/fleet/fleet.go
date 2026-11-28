@@ -93,6 +93,12 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
 		if _, err := tx.Exec(ctx, "UPDATE hosts SET projects = $2, report_received_at = $3 WHERE name = $1", rep.Name, projects, at); err != nil {
 			return err
 		}
+		if rep.Sandbox != nil {
+			if _, err := tx.Exec(ctx, `UPDATE hosts SET container_available = $2, container_runtime = $3, container_default_image = $4, container_error = $5 WHERE name = $1`,
+				rep.Name, rep.Sandbox.Available, rep.Sandbox.Runtime, rep.Sandbox.DefaultImage, rep.Sandbox.Error); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.Exec(ctx, "DELETE FROM workspaces WHERE host = $1", rep.Name); err != nil { // and their agents
 			return err
 		}

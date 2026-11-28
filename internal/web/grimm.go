@@ -352,11 +352,15 @@ type grimmModelOption struct {
 
 // grimmHost is a host the new-session form offers.
 type grimmHost struct {
-	Name       string
-	Online     bool
-	Repos      []string
-	Desk       string // its desk checkout, the form's repository by default; "" when it has none
-	ModelsJSON string // JSON-encoded []grimmModelOption available on this host
+	Name                string
+	Online              bool
+	Repos               []string
+	Desk                string // its desk checkout, the form's repository by default; "" when it has none
+	ModelsJSON          string // JSON-encoded []grimmModelOption available on this host
+	SandboxAvailable    bool
+	SandboxRuntime      string
+	SandboxDefaultImage string
+	SandboxError        string
 }
 
 // grimmPage is the Grimm page: session id's, or with none (the home page) the newest active one,
@@ -370,9 +374,13 @@ func (a *app) grimmPage(v viewer) http.HandlerFunc {
 			return
 		}
 		type sessionItem struct {
-			ID, Title, Host, Repo, Status, Branch string
+			ID, Title, Host, Repo, Status, Branch         string
+			Sandbox                                       bool
+			SandboxStatus, SandboxImage, SandboxContainer string
 		}
-		rows, err := v.pool.Query(ctx, `SELECT id::text, title, host, repo, status, branch FROM grimm_sessions
+		rows, err := v.pool.Query(ctx, `SELECT id::text, title, host, repo, status, branch,
+			container, container_status, container_image, container_id
+			FROM grimm_sessions
 			ORDER BY status = 'active' DESC, created_at DESC LIMIT 50`)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -380,7 +388,8 @@ func (a *app) grimmPage(v viewer) http.HandlerFunc {
 		}
 		sessions, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (sessionItem, error) {
 			var s sessionItem
-			return s, r.Scan(&s.ID, &s.Title, &s.Host, &s.Repo, &s.Status, &s.Branch)
+			return s, r.Scan(&s.ID, &s.Title, &s.Host, &s.Repo, &s.Status, &s.Branch,
+				&s.Sandbox, &s.SandboxStatus, &s.SandboxImage, &s.SandboxContainer)
 		})
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -403,8 +412,11 @@ func (a *app) grimmPage(v viewer) http.HandlerFunc {
 				}
 			}
 			if cur.ID == "" {
-				if err := v.pool.QueryRow(ctx, `SELECT id::text, title, host, repo, status, branch FROM grimm_sessions WHERE id = $1`, id).
-					Scan(&cur.ID, &cur.Title, &cur.Host, &cur.Repo, &cur.Status, &cur.Branch); err != nil {
+				if err := v.pool.QueryRow(ctx, `SELECT id::text, title, host, repo, status, branch,
+					container, container_status, container_image, container_id
+					FROM grimm_sessions WHERE id = $1`, id).
+					Scan(&cur.ID, &cur.Title, &cur.Host, &cur.Repo, &cur.Status, &cur.Branch,
+						&cur.Sandbox, &cur.SandboxStatus, &cur.SandboxImage, &cur.SandboxContainer); err != nil {
 					http.NotFound(w, r)
 					return
 				}
@@ -422,6 +434,7 @@ func (a *app) grimmPage(v viewer) http.HandlerFunc {
 		if err := grimmTmpl.ExecuteTemplate(w, "grimm", map[string]any{
 			"Version": a.cfg.Version, "Session": cur.ID, "CurrentStatus": cur.Status, "CurrentTitle": cur.Title,
 			"CurrentHost": cur.Host, "CurrentBranch": cur.Branch,
+			"CurrentSandbox": cur.Sandbox, "CurrentSandboxStatus": cur.SandboxStatus, "CurrentSandboxImage": cur.SandboxImage,
 			"ActiveSessions": activeSessions, "EndedSessions": endedSessions, "Hosts": hosts,
 			"DefaultHost": defaultGrimmHost(hosts, a.cfg.GrimmDefaultHost), "OlderSQL": grimmOlderSQL, "DefaultCap": grimm.DefaultMaxWorkers, "CapLimit": grimm.MaxWorkersLimit,
 			"Dictation": dictationPath(a.cfg),
@@ -434,14 +447,18 @@ func (a *app) grimmPage(v viewer) http.HandlerFunc {
 // grimmHosts are the account's hosts, online first, with the repositories each has registered.
 func grimmHosts(ctx context.Context, p *pgxpool.Pool) ([]grimmHost, error) {
 	rows, err := p.Query(ctx, `SELECT h.name, coalesce(h.online, false),
-		coalesce((SELECT array_agg(DISTINCT r.directory ORDER BY r.directory) FROM host_repositories r WHERE r.host = h.name), '{}')
-		FROM host_status h ORDER BY coalesce(h.online, false) DESC, h.name`)
+		coalesce((SELECT array_agg(DISTINCT r.directory ORDER BY r.directory) FROM host_repositories r WHERE r.host = h.name), '{}'),
+		coalesce(hs.container_available, false), coalesce(hs.container_runtime, ''),
+		coalesce(hs.container_default_image, ''), coalesce(hs.container_error, '')
+		FROM host_status h
+		LEFT JOIN hosts hs ON hs.name = h.name
+		ORDER BY coalesce(h.online, false) DESC, h.name`)
 	if err != nil {
 		return nil, err
 	}
 	hosts, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (grimmHost, error) {
 		var h grimmHost
-		return h, r.Scan(&h.Name, &h.Online, &h.Repos)
+		return h, r.Scan(&h.Name, &h.Online, &h.Repos, &h.SandboxAvailable, &h.SandboxRuntime, &h.SandboxDefaultImage, &h.SandboxError)
 	})
 	if err != nil {
 		return nil, err
