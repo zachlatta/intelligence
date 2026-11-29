@@ -20,24 +20,25 @@ import (
 type Call struct {
 	Verb      string   `json:"verb"`
 	Args      []string `json:"args"`
-	Text      string   `json:"text"`      // a message, task or directive (from stdin or --file)
-	Role      string   `json:"role"`      // hire
-	Name      string   `json:"name"`      // hire
-	Provider  string   `json:"provider"`  // hire
-	To        string   `json:"to"`        // bus post
-	Kind      string   `json:"kind"`      // bus post
-	Lines     int      `json:"lines"`     // peek, bus read
-	Timeout   int      `json:"timeout"`   // wait, in seconds
-	Workflow  string   `json:"workflow"`  // workflow request
-	Summary   string   `json:"summary"`   // workflow request
-	Host      string   `json:"host"`      // workflow request
-	Replaces  string   `json:"replaces"`  // workflow request --replaces
-	Repo      string   `json:"repo"`      // workflow request --repo
-	Reason    string   `json:"reason"`    // workflow withdraw --reason / cancel --why
-	Since     int64    `json:"since"`     // workflow events --since
-	Agent     string   `json:"agent"`     // workflow peek --agent
-	Note      string   `json:"note"`      // workflow prefill --note
-	Recommend string   `json:"recommend"` // workflow prefill --recommend
+	Text      string   `json:"text"`          // a message, task or directive (from stdin or --file)
+	Role      string   `json:"role"`          // hire
+	Name      string   `json:"name"`          // hire
+	Provider  string   `json:"provider"`      // hire
+	To        string   `json:"to"`            // bus post
+	Kind      string   `json:"kind"`          // bus post
+	Lines     int      `json:"lines"`         // peek, bus read
+	Timeout   int      `json:"timeout"`       // wait, in seconds
+	Workflow  string   `json:"workflow"`      // workflow request
+	Summary   string   `json:"summary"`       // workflow request
+	Host      string   `json:"host"`          // workflow request
+	Replaces  string   `json:"replaces"`      // workflow request --replaces
+	Repo      string   `json:"repo"`          // workflow request --repo
+	Reason    string   `json:"reason"`        // workflow withdraw --reason / cancel --why
+	Since     int64    `json:"since"`         // workflow events --since
+	Agent     string   `json:"agent"`         // workflow peek --agent
+	Note      string   `json:"note"`          // workflow prefill --note
+	Recommend string   `json:"recommend"`     // workflow prefill --recommend
+	All       bool     `json:"all,omitempty"` // workflow list --all
 }
 
 // Caller is who an agent call is from.
@@ -202,7 +203,13 @@ func (s *Service) AgentCall(ctx context.Context, changes *fleet.Changes, account
 			case "catalog":
 				out, err = workflowCatalogText(ctx, tx, sess.Account)
 			case "", "list":
-				out, err = workflowListText(ctx, tx, sess.ID)
+				if c.All {
+					out, err = workflowNeedsYouText(ctx, tx, sess.Account, sess.ID)
+				} else {
+					out, err = workflowListText(ctx, tx, sess.ID)
+				}
+			case "needs-you":
+				out, err = workflowNeedsYouText(ctx, tx, sess.Account, sess.ID)
 			case "status":
 				out, err = workflowStatusText(ctx, tx, sess.ID, arg(1))
 			case "events":
@@ -210,7 +217,7 @@ func (s *Service) AgentCall(ctx context.Context, changes *fleet.Changes, account
 			case "peek":
 				out, err = workflowPeekText(ctx, tx, sess.ID, arg(1), c.Agent, c.Lines)
 			default:
-				return badRequest("workflow catalog | request | withdraw | list | status | events | peek | input | reply | cancel")
+				return badRequest("workflow catalog | request | withdraw | prefill | attach | list [--all] | needs-you | status | events | peek | input | cancel")
 			}
 			return err
 		case "bus-read":
