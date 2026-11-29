@@ -74,6 +74,33 @@ type Service struct {
 	Now       func() time.Time
 	Workflows *workflow.Engine
 	Push      PushSender
+
+	// Optional overrides for manager prompt versioning (defaults to CurrentPromptVersion,
+	// ManagerPromptFingerprint and PromptUpdateSummary).
+	PromptVersion    func() int
+	PromptHash       func() string
+	PromptUpdateNote func(fromVersion int) string
+}
+
+func (s *Service) promptVersion() int {
+	if s.PromptVersion != nil {
+		return s.PromptVersion()
+	}
+	return CurrentPromptVersion()
+}
+
+func (s *Service) promptHash() string {
+	if s.PromptHash != nil {
+		return s.PromptHash()
+	}
+	return ManagerPromptFingerprint()
+}
+
+func (s *Service) promptUpdateNote(fromVersion int) string {
+	if s.PromptUpdateNote != nil {
+		return s.PromptUpdateNote(fromVersion)
+	}
+	return PromptUpdateSummary(fromVersion)
 }
 
 func (s *Service) now() time.Time {

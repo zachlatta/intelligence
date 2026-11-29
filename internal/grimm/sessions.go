@@ -214,10 +214,13 @@ func (s *Service) CreateSession(ctx context.Context, account int64, n NewSession
 	return id, err
 }
 
-// SessionUpdate changes a session: its worker cap and title.
+// SessionUpdate changes a session: its worker cap, title, or manager model/provider.
 type SessionUpdate struct {
-	MaxWorkers *int    `json:"maxWorkers"`
-	Title      *string `json:"title"`
+	MaxWorkers      *int    `json:"maxWorkers"`
+	Title           *string `json:"title"`
+	ManagerProvider *string `json:"managerProvider"`
+	ManagerModel    *string `json:"managerModel"`
+	ManagerThinking *string `json:"managerThinking"`
 }
 
 func (s *Service) UpdateSession(ctx context.Context, account int64, id string, u SessionUpdate) error {
@@ -237,6 +240,41 @@ func (s *Service) UpdateSession(ctx context.Context, account int64, id string, u
 				return badRequest("a title is 1 to 200 bytes")
 			}
 			if _, err := tx.Exec(ctx, `UPDATE grimm_sessions SET title = $2 WHERE id = $1`, id, t); err != nil {
+				return err
+			}
+		}
+		if u.ManagerProvider != nil || u.ManagerModel != nil || u.ManagerThinking != nil {
+			prov, model, think := sess.ManagerProvider, sess.ManagerModel, sess.ManagerThinking
+			if u.ManagerProvider != nil {
+				prov = strings.ToLower(strings.TrimSpace(*u.ManagerProvider))
+			}
+			if u.ManagerModel != nil {
+				model = strings.TrimSpace(*u.ManagerModel)
+			}
+			if u.ManagerThinking != nil {
+				think = strings.TrimSpace(*u.ManagerThinking)
+			}
+			if (prov == "") != (model == "") {
+				return badRequest("managerProvider and managerModel must be set together")
+			}
+			if len(prov) > 64 || len(model) > 128 || len(think) > 64 {
+				return badRequest("manager model selection is too long")
+			}
+			if prov == "antigravity" {
+				think = ""
+			}
+			if prov != "" {
+				disabled, err := plans.GrimmDisabledProviders(ctx, tx)
+				if err != nil {
+					return err
+				}
+				if plans.IsDisabled(disabled, prov) {
+					return badRequest("provider %s is disabled", prov)
+				}
+			}
+			if _, err := tx.Exec(ctx, `UPDATE grimm_sessions
+				SET requested_manager_provider = $2, requested_manager_model = $3, requested_manager_thinking = $4
+				WHERE id = $1`, id, prov, model, think); err != nil {
 				return err
 			}
 		}

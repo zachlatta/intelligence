@@ -126,7 +126,7 @@ func (a *app) grimmFollowWorkflowRuns(ctx context.Context, p *pgxpool.Pool, sess
 
 // grimmSendWorkflowRuns reads the session's grimm_workflow_run_status rows through the viewer's
 // read-only pool and pushes a `workflow_runs` SSE event when anything changed.
-func grimmSendWorkflowRuns(ctx context.Context, p *pgxpool.Pool, w http.ResponseWriter, flusher http.Flusher, sessionID string, last *string) error {
+func grimmSendWorkflowRuns(ctx context.Context, p *pgxpool.Pool, w http.ResponseWriter, flusher http.Flusher, sessionID, eventID string, last *string) error {
 	items, err := grimmJSON(ctx, p, `SELECT to_jsonb(r) FROM grimm_workflow_run_status r WHERE r.session_id = $1 ORDER BY r.created_at`, sessionID)
 	if err != nil {
 		return err
@@ -136,5 +136,5 @@ func grimmSendWorkflowRuns(ctx context.Context, p *pgxpool.Pool, w http.Response
 		return nil
 	}
 	*last = string(b)
-	return writeSSE(w, flusher, "workflow_runs", "", json.RawMessage(b))
+	return writeSSE(w, flusher, "workflow_runs", eventID, json.RawMessage(b))
 }

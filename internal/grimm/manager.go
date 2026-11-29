@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -54,18 +56,29 @@ func (s *Service) postStartFailureNotice(ctx context.Context, tx pgx.Tx, sess Se
 
 // manager is the newest grimm_managers row: an ended or failed one means the next message starts another.
 type manager struct {
-	Epoch    int
-	Host     string
-	AgentID  string
-	Command  *string
-	Provider string
-	Status   string
+	Epoch          int
+	Host           string
+	AgentID        string
+	Command        *string
+	Provider       string
+	Model          string
+	Thinking       string
+	Status         string
+	PromptHash     string
+	PromptVersion  int
+	ResumeCommand  *string
+	ResumeAttempts int
+	CreatedAt      time.Time
 }
 
 func currentManager(ctx context.Context, tx pgx.Tx, id string) (manager, bool, error) {
 	var m manager
-	err := tx.QueryRow(ctx, `SELECT epoch, host, agent_id, command_id::text, provider, status FROM grimm_managers WHERE session_id = $1
-		ORDER BY epoch DESC LIMIT 1`, id).Scan(&m.Epoch, &m.Host, &m.AgentID, &m.Command, &m.Provider, &m.Status)
+	err := tx.QueryRow(ctx, `SELECT epoch, host, agent_id, command_id::text, provider, model, thinking, status,
+		prompt_hash, prompt_version, resume_command_id::text, resume_attempts, created_at
+		FROM grimm_managers WHERE session_id = $1
+		ORDER BY epoch DESC LIMIT 1`, id).Scan(
+		&m.Epoch, &m.Host, &m.AgentID, &m.Command, &m.Provider, &m.Model, &m.Thinking, &m.Status,
+		&m.PromptHash, &m.PromptVersion, &m.ResumeCommand, &m.ResumeAttempts, &m.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return m, false, nil
 	}
@@ -210,6 +223,140 @@ func (s *Service) undeliverable(ctx context.Context, tx pgx.Tx, sess Session, id
 // command, or "" when no plan could take it (for a human message the thread says why, and the next
 // message tries again).
 func (s *Service) startManager(ctx context.Context, tx pgx.Tx, sess Session, first []string) (string, error) {
+	return s.startManagerWithContext(ctx, tx, sess, first, nil)
+}
+
+// loadRebuiltContext collects stored thread history, worker roster, recent bus messages, and
+// linked workflow runs/pending cards so a replacement manager can continue without losing context.
+func loadRebuiltContext(ctx context.Context, tx pgx.Tx, sess Session, reason string) (*RebuiltContext, error) {
+	rc := &RebuiltContext{Reason: reason}
+
+	// Recent thread turns (newest 30, then reversed to chronological order, capped to ~8 KiB).
+	tRows, err := tx.Query(ctx, `SELECT kind, sender, body FROM grimm_thread
+		WHERE session_id = $1 AND kind IN ('human', 'assistant_message', 'update', 'notice') AND trim(body) <> ''
+		ORDER BY at DESC, item_id DESC LIMIT 30`, sess.ID)
+	if err != nil {
+		return nil, err
+	}
+	type tEntry struct{ kind, sender, body string }
+	tList, err := pgx.CollectRows(tRows, func(r pgx.CollectableRow) (tEntry, error) {
+		var x tEntry
+		return x, r.Scan(&x.kind, &x.sender, &x.body)
+	})
+	if err != nil {
+		return nil, err
+	}
+	slices.Reverse(tList)
+	totalBytes := 0
+	const maxThreadBytes = 8000
+	for _, x := range tList {
+		label := x.sender
+		switch x.kind {
+		case "human":
+			label = "Human"
+		case "assistant_message":
+			label = "Grimm"
+		case "update":
+			label = "System update"
+		case "notice":
+			label = "Notice"
+		}
+		line := fmt.Sprintf("[%s] %s", label, cut(strings.TrimSpace(x.body), 600))
+		if totalBytes+len(line) > maxThreadBytes && len(rc.Thread) > 0 {
+			break
+		}
+		rc.Thread = append(rc.Thread, line)
+		totalBytes += len(line)
+	}
+
+	// Worker roster (all non-archived, plus up to 10 most recent archived/failed).
+	wRows, err := tx.Query(ctx, `SELECT name, role, provider, model, status, task, last_response
+		FROM grimm_workers WHERE session_id = $1
+		ORDER BY status IN ('starting', 'running', 'idle') DESC, created_at DESC LIMIT 25`, sess.ID)
+	if err != nil {
+		return nil, err
+	}
+	type wEntry struct{ name, role, provider, model, status, task, resp string }
+	wList, err := pgx.CollectRows(wRows, func(r pgx.CollectableRow) (wEntry, error) {
+		var x wEntry
+		return x, r.Scan(&x.name, &x.role, &x.provider, &x.model, &x.status, &x.task, &x.resp)
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, w := range wList {
+		line := fmt.Sprintf("%s (%s, %s/%s, status: %s) — task: %s", w.name, w.role, w.provider, w.model, w.status, cut(strings.TrimSpace(w.task), 200))
+		if strings.TrimSpace(w.resp) != "" {
+			line += " | last reply: " + cut(strings.TrimSpace(w.resp), 250)
+		}
+		rc.Workers = append(rc.Workers, line)
+	}
+
+	// Recent bus messages.
+	bRows, err := tx.Query(ctx, `SELECT id, sender, recipient, kind, body
+		FROM grimm_messages WHERE session_id = $1 AND channel = 'bus'
+		ORDER BY id DESC LIMIT 15`, sess.ID)
+	if err != nil {
+		return nil, err
+	}
+	type bEntry struct {
+		id                         int64
+		sender, recipient, kind, b string
+	}
+	bList, err := pgx.CollectRows(bRows, func(r pgx.CollectableRow) (bEntry, error) {
+		var x bEntry
+		return x, r.Scan(&x.id, &x.sender, &x.recipient, &x.kind, &x.b)
+	})
+	if err != nil {
+		return nil, err
+	}
+	slices.Reverse(bList)
+	for _, m := range bList {
+		rc.Bus = append(rc.Bus, fmt.Sprintf("#%d %s -> %s (%s): %s", m.id, m.sender, m.recipient, m.kind, cut(strings.TrimSpace(m.b), 250)))
+	}
+
+	// Linked workflow runs and pending proposals/cards.
+	wfRows, err := tx.Query(ctx, `SELECT proposal_id::text, coalesce(workflow_name, ''), coalesce(proposal_status, ''),
+		coalesce(run_id::text, ''), coalesce(run_status, ''), coalesce(run_title, ''), coalesce(summary, '')
+		FROM grimm_workflow_run_status WHERE session_id = $1 ORDER BY created_at DESC LIMIT 20`, sess.ID)
+	if err != nil {
+		return nil, err
+	}
+	type wfEntry struct{ pid, wfName, pStatus, rid, rStatus, title, summary string }
+	wfList, err := pgx.CollectRows(wfRows, func(r pgx.CollectableRow) (wfEntry, error) {
+		var x wfEntry
+		return x, r.Scan(&x.pid, &x.wfName, &x.pStatus, &x.rid, &x.rStatus, &x.title, &x.summary)
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, wf := range wfList {
+		shortPID := wf.pid
+		if len(shortPID) > 8 {
+			shortPID = shortPID[:8]
+		}
+		line := fmt.Sprintf("proposal %s (%s, status: %s)", shortPID, wf.wfName, wf.pStatus)
+		if wf.rid != "" {
+			shortRID := wf.rid
+			if len(shortRID) > 8 {
+				shortRID = shortRID[:8]
+			}
+			line += fmt.Sprintf(" -> run %s (%s", shortRID, wf.rStatus)
+			if wf.title != "" {
+				line += ", " + cut(wf.title, 80)
+			}
+			line += ")"
+		}
+		if strings.TrimSpace(wf.summary) != "" {
+			line += " — " + cut(strings.TrimSpace(wf.summary), 200)
+		}
+		rc.WorkflowRuns = append(rc.WorkflowRuns, line)
+	}
+
+	return rc, nil
+}
+
+func (s *Service) startManagerWithContext(ctx context.Context, tx pgx.Tx, sess Session, first []string, rebuilt *RebuiltContext) (string, error) {
 	m, _, err := currentManager(ctx, tx, sess.ID)
 	if err != nil {
 		return "", err
@@ -240,31 +387,38 @@ func (s *Service) startManager(ctx context.Context, tx pgx.Tx, sess Session, fir
 	for i, d := range directives {
 		texts[i] = d.Text
 	}
+	pHash := s.promptHash()
+	pVer := s.promptVersion()
 	cmd, err := enqueue(ctx, tx, sess.Host, hostclient.CreateAgentKind, hostclient.CreateAgentArgs{
 		WorkspaceID: sess.WorkspaceID, Provider: c.Provider, Model: c.Model, Thinking: c.Thinking, Mode: c.Mode(),
-		Title: "Grimm manager", Prompt: managerPrompt(sess, texts, first),
+		Title: "Grimm manager", Prompt: managerPromptWithContext(sess, texts, first, rebuilt),
 		Labels: map[string]string{SessionLabel: sess.ID, RoleLabel: "manager", NameLabel: ManagerName, LiveLabel: hostclient.LiveFast},
 	}, commandTTL, s.now())
 	if err != nil {
 		return "", err
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO grimm_managers (session_id, account_id, epoch, host, command_id, provider, model, thinking, login, long_window, score, status, prestarted, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'starting', $12, $13)`, sess.ID, sess.Account, epoch, sess.Host, cmd.ID,
-		c.Provider, c.Model, c.Thinking, c.Login, c.LongWindow, c.Score, len(first) == 0, s.now()); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO grimm_managers (session_id, account_id, epoch, host, command_id, provider, model, thinking, login, long_window, score, status, prestarted, prompt_hash, prompt_version, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'starting', $12, $13, $14, $15)`, sess.ID, sess.Account, epoch, sess.Host, cmd.ID,
+		c.Provider, c.Model, c.Thinking, c.Login, c.LongWindow, c.Score, len(first) == 0 && rebuilt == nil, pHash, pVer, s.now()); err != nil {
 		return "", err
 	}
 	msg := "Starting Grimm on " + c.Spec()
 	if c.Login != "" {
 		msg += " (" + c.Login + ")"
 	}
-	if len(first) == 0 {
+	if rebuilt != nil {
+		msg = "Rebuilding Grimm on " + c.Spec()
+		if c.Login != "" {
+			msg += " (" + c.Login + ")"
+		}
+	} else if len(first) == 0 {
 		msg = "Warming up Grimm on " + c.Spec()
 		if c.Login != "" {
 			msg += " (" + c.Login + ")"
 		}
 	}
 	return cmd.ID, event(ctx, tx, sess, "intelligence", "manager_start", "info",
-		msg, map[string]any{"epoch": epoch, "candidate": c, "prestart": len(first) == 0})
+		msg, map[string]any{"epoch": epoch, "candidate": c, "prestart": len(first) == 0 && rebuilt == nil, "rebuilt": rebuilt != nil})
 }
 
 // prestartManager starts the session's first manager as soon as the worktree is ready, so agent

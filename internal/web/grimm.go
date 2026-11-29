@@ -789,7 +789,16 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 		}
 		sent := map[string]string{}     // item_id -> what was sent, for items that can still grow
 		sentBody := map[string]string{} // item_id -> last body sent, for incremental append deltas
+		resumeOverlap := resuming
 		sendThread := func(first bool) error {
+			seqFrom := lastSeq
+			if resumeOverlap && !first && lastEpoch > 0 && lastSeq > 0 {
+				// On reconnect, include a small overlap window of the current epoch's transcript
+				// so any in-place tool_call or assistant_message updates during downtime are
+				// refreshed cleanly (the client upserts by item_id with no duplicates).
+				seqFrom = max(0, lastSeq-20)
+				resumeOverlap = false
+			}
 			q := `SELECT to_jsonb(t), t.item_id, coalesce(t.message_id, 0), coalesce(t.epoch, 0), coalesce(t.seq, 0), t.kind, t.body FROM grimm_thread t
 				WHERE t.session_id = $1 AND (t.message_id > $2 OR (t.epoch IS NOT NULL AND (t.epoch > $3 OR (t.epoch = $3 AND t.seq >= $4))))
 				ORDER BY t.at, t.item_id`
@@ -798,7 +807,7 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 					FROM grimm_thread t WHERE t.session_id = $1 AND $2::bigint >= 0 AND $3::int >= 0 AND $4::int >= 0
 					ORDER BY t.at DESC, t.item_id DESC LIMIT ` + strconv.Itoa(grimmThreadPage+1) + `) x ORDER BY x.at, x.item_id`
 			}
-			rows, err := v.pool.Query(ctx, q, id, lastMsg, lastEpoch, lastSeq)
+			rows, err := v.pool.Query(ctx, q, id, lastMsg, lastEpoch, seqFrom)
 			if err != nil {
 				return err
 			}
@@ -940,7 +949,7 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 			if err := sendRows("bus", busQ, &lastBus, 150); err != nil {
 				return err
 			}
-			if err := grimmSendWorkflowRuns(ctx, v.pool, w, flusher, id, &lastWFRuns); err != nil {
+			if err := grimmSendWorkflowRuns(ctx, v.pool, w, flusher, id, cursorID(), &lastWFRuns); err != nil {
 				return err
 			}
 			return sendRows("activity", actQ, &lastEvent, 100)
@@ -960,14 +969,14 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 			case <-agentsWake:
 				what = readState
 			case <-hostResWake:
-				if err := writeSSE(w, flusher, "host_resources", "", map[string]any{"host": host}); err != nil {
+				if err := writeSSE(w, flusher, "host_resources", cursorID(), map[string]any{"host": host}); err != nil {
 					return
 				}
 				continue
 			case <-transcripts:
 				what = readThread
 			case <-wfRuns:
-				if err := grimmSendWorkflowRuns(ctx, v.pool, w, flusher, id, &lastWFRuns); err != nil {
+				if err := grimmSendWorkflowRuns(ctx, v.pool, w, flusher, id, cursorID(), &lastWFRuns); err != nil {
 					return
 				}
 				continue

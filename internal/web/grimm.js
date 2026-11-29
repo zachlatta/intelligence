@@ -282,8 +282,8 @@ const S = {
   id: root ? root.dataset.session : "",
   session: {}, workers: [], directives: [], quota: [],
   items: new Map(), nodes: new Map(), order: [], bus: [], feed: [],
-  focus: null, focusTab: "log", focusES: null, focusEntries: new Map(), focusWorker: null,
-  es: null, lastEventId: "", hiddenAt: 0,
+  focus: null, focusTab: "log", focusES: null, focusReconnectTimer: null, focusReconnectDelay: 1000, focusEntries: new Map(), focusWorker: null,
+  es: null, lastEventId: "", hiddenAt: 0, reconnectTimer: null, reconnectDelay: 1000,
   optimistic: new Map(), optimisticWorking: false,
   mdTimers: new Map(), mdParsedText: new Map(), mdLastAt: new Map(),
 };
@@ -1186,9 +1186,23 @@ function openFocus(name) {
   if (matchMedia("(max-width: 780px)").matches) setTab("team");
   setFocusTab("log");
   renderFocusHead();
+  if (S.focusReconnectTimer) { clearTimeout(S.focusReconnectTimer); S.focusReconnectTimer = null; }
   if (S.focusES) S.focusES.close();
   const es = new EventSource(`/api/grimm/sessions/${S.id}/workers/${encodeURIComponent(name)}/stream`);
   S.focusES = es;
+  es.onopen = () => { S.focusReconnectDelay = 1000; };
+  es.onerror = () => {
+    if (S.focusES !== es || S.focus !== name) return;
+    if (es.readyState === 2) {
+      const delay = S.focusReconnectDelay;
+      S.focusReconnectDelay = Math.min(S.focusReconnectDelay * 2, 15000);
+      if (S.focusReconnectTimer) clearTimeout(S.focusReconnectTimer);
+      S.focusReconnectTimer = setTimeout(() => {
+        S.focusReconnectTimer = null;
+        if (S.focus === name) openFocus(name);
+      }, delay);
+    }
+  };
   es.addEventListener("worker", (e) => { S.focusWorker = JSON.parse(e.data); if (S.focusTab !== "log") renderFocusBody(); });
   es.addEventListener("entries", (e) => {
     const d = JSON.parse(e.data);
@@ -1202,6 +1216,7 @@ function openFocus(name) {
 }
 function closeFocus() {
   S.focus = null; $("#g-focus").hidden = true;
+  if (S.focusReconnectTimer) { clearTimeout(S.focusReconnectTimer); S.focusReconnectTimer = null; }
   if (S.focusES) { S.focusES.close(); S.focusES = null; }
 }
 function renderFocusHead() {
@@ -1273,7 +1288,17 @@ function tickTimes() {
 }
 
 // ---------- the stream ----------
+function scheduleReconnect() {
+  if (S.reconnectTimer) return;
+  const delay = S.reconnectDelay;
+  S.reconnectDelay = Math.min(S.reconnectDelay * 2, 15000);
+  S.reconnectTimer = setTimeout(() => {
+    S.reconnectTimer = null;
+    connect(S.lastEventId);
+  }, delay);
+}
 function connect(resumeId) {
+  if (S.reconnectTimer) { clearTimeout(S.reconnectTimer); S.reconnectTimer = null; }
   if (S.es) { S.es.close(); S.es = null; }
   const qs = resumeId ? `?lastEventId=${encodeURIComponent(resumeId)}` : "";
   const es = new EventSource(`/api/grimm/sessions/${S.id}/stream${qs}`);
@@ -1281,10 +1306,17 @@ function connect(resumeId) {
   const hdrBar = $(".g-bar");
   const track = (e) => { if (e && e.lastEventId) S.lastEventId = e.lastEventId; };
   es.onopen = () => {
+    S.reconnectDelay = 1000;
     if (hdrBar) hdrBar.classList.remove("is-disconnected");
   };
   es.onerror = () => {
+    if (S.es !== es) return;
     if (hdrBar) hdrBar.classList.add("is-disconnected");
+    // EventSource permanently closes (readyState === 2) on 502/503/504 during a deploy;
+    // reconnect automatically with backoff, preserving S.lastEventId so nothing is duplicated or lost.
+    if (es.readyState === 2) {
+      scheduleReconnect();
+    }
   };
   es.addEventListener("state", (e) => {
     track(e);
@@ -1839,6 +1871,12 @@ function bindSession() {
     const stale = S.hiddenAt && Date.now() - S.hiddenAt > 10000;
     S.hiddenAt = 0;
     if (!S.es || S.es.readyState === 2 || stale) {
+      connect(S.lastEventId);
+    }
+  });
+  window.addEventListener("online", () => {
+    if (!S.es || S.es.readyState === 2) {
+      S.reconnectDelay = 1000;
       connect(S.lastEventId);
     }
   });

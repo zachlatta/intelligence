@@ -880,3 +880,32 @@ func TestSendMessageUnparksSubAgentsAlongsideOrchestrator(t *testing.T) {
 		t.Fatalf("refreshed = %v, want both a1 and a2 unparked", got)
 	}
 }
+
+func TestRefreshAgentCommand(t *testing.T) {
+	d := daemon(t)
+	w := watcher(t, d)
+	eventually(t, w, "agents", func(s PaseoStatus) bool { return len(s.Agents) == 2 })
+
+	// Archive a1, then refresh it: it should come back with the same agentId.
+	if _, err := execute(t, w, ArchiveAgentKind, `{"agentId":"a1"}`); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, w, "a1 archived", func(s PaseoStatus) bool { return len(s.Agents) == 1 })
+	res, err := execute(t, w, RefreshAgentKind, `{"agentId":"a1"}`)
+	if err != nil {
+		t.Fatalf("refresh_agent failed: %v", err)
+	}
+	if res.AgentID != "a1" {
+		t.Fatalf("AgentID = %q, want a1", res.AgentID)
+	}
+	if n := len(d.Requests("refresh_agent_request")); n != 1 {
+		t.Fatalf("refresh_agent_request count = %d, want 1", n)
+	}
+	eventually(t, w, "a1 restored", func(s PaseoStatus) bool { return len(s.Agents) == 2 })
+
+	// Refreshing a nonexistent agent reports AgentGone = true.
+	res, err = execute(t, w, RefreshAgentKind, `{"agentId":"does-not-exist"}`)
+	if err == nil || !res.AgentGone {
+		t.Fatalf("missing agent: res=%+v err=%v, want AgentGone=true and error", res, err)
+	}
+}

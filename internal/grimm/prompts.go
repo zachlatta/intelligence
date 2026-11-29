@@ -1,9 +1,76 @@
 package grimm
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 )
+
+// PromptChange records one user/manager-visible revision of Grimm's manager prompt or CLI tools.
+// Append a new entry whenever Grimm's instructions or CLI flags change so live sessions receive
+// a concise "[Grimm update]" note after deploy without needing /new.
+type PromptChange struct {
+	Version int
+	Summary string
+}
+
+var promptChanges = []PromptChange{
+	{
+		Version: 1,
+		Summary: "Non-destructive updates enabled: sessions survive Intelligence redeploys, wakeups and worker bus messages retry on transient failures, and future Grimm prompt/CLI updates arrive as [Grimm update] notes.",
+	},
+}
+
+// CurrentPromptVersion returns the latest Grimm manager prompt/CLI revision number.
+func CurrentPromptVersion() int {
+	if len(promptChanges) == 0 {
+		return 0
+	}
+	return promptChanges[len(promptChanges)-1].Version
+}
+
+// ManagerPromptFingerprint returns a deterministic short hash of the static manager prompt
+// instructions, CLI usage, and current prompt version. Any edit to manager instructions or CLI
+// usage changes the fingerprint so existing live sessions receive an update note once.
+func ManagerPromptFingerprint() string {
+	sample := managerPrompt(Session{Repo: "<repo>", Branch: "<branch>", Host: "<host>", MaxWorkers: DefaultMaxWorkers}, nil, nil)
+	h := sha256.New()
+	fmt.Fprintf(h, "v%d\n", CurrentPromptVersion())
+	h.Write([]byte(sample))
+	h.Write([]byte("\n---\n"))
+	h.Write([]byte(CLIUsage))
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+// PromptUpdateSummary builds a concise changelog string describing Grimm updates newer than
+// fromVersion, falling back to a generic CLI/instructions update note when only prompt text changed.
+func PromptUpdateSummary(fromVersion int) string {
+	var parts []string
+	if fromVersion <= 0 && len(promptChanges) > 0 {
+		parts = append(parts, promptChanges[len(promptChanges)-1].Summary)
+	} else {
+		for _, ch := range promptChanges {
+			if ch.Version > fromVersion && strings.TrimSpace(ch.Summary) != "" {
+				parts = append(parts, ch.Summary)
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return "Grimm instructions and/or CLI tools were updated. Run `" + ctlCmd + " --help` if you need the latest commands or flags."
+	}
+	return strings.Join(parts, " ")
+}
+
+// RebuiltContext holds stored session state used to rebuild a manager's context when resuming the
+// previous Paseo agent is impossible (e.g., model/provider change or the agent is gone from Paseo).
+type RebuiltContext struct {
+	Reason       string
+	Thread       []string // chronological recent thread turns
+	Workers      []string // current roster lines
+	Bus          []string // recent bus messages
+	WorkflowRuns []string // linked proposals / workflow runs / pending cards
+}
 
 // The CLI the agents run, on their host: it reaches the server with the host's key and says
 // which agent is calling (PASEO_AGENT_ID), so the server knows the session and the caller.
@@ -22,6 +89,10 @@ func bullets(directives []string) string {
 // managerPrompt is the manager's first message: its standing instructions, then what the human
 // has said so far.
 func managerPrompt(s Session, directives []string, first []string) string {
+	return managerPromptWithContext(s, directives, first, nil)
+}
+
+func managerPromptWithContext(s Session, directives []string, first []string, rebuilt *RebuiltContext) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, `You are **Grimm**, the multi-agent orchestration front end in Intelligence. The human drives you from the Grimm chat page. You are the session's **control plane**: a worker manager, not a worker. Hired workers do the research, exploration, code reading, and prototypes; for any real change to software or systems you request, monitor, and guide Intelligence workflows (primarily Factory Task) under the hood, with human approval before spawning and before changes go live.
 
@@ -84,10 +155,40 @@ Research & prototype workers (never for real production changes):
 	if s.Sandbox {
 		fmt.Fprintf(&b, "\n## Sandbox\n- This session runs inside an isolated Docker sandbox container on %s (image `%s`), with the session worktree bind-mounted at the same path.\n", s.Host, s.SandboxImage)
 	}
+	if rebuilt != nil {
+		b.WriteString("\n## Session Context (Rebuilt after manager restart)\n")
+		if rebuilt.Reason != "" {
+			fmt.Fprintf(&b, "Reason: %s. Your previous manager conversation could not be resumed directly, so Intelligence rebuilt your context from the stored session state below. Continue seamlessly without asking the human to repeat themselves.\n", rebuilt.Reason)
+		} else {
+			b.WriteString("Your previous manager conversation could not be resumed directly, so Intelligence rebuilt your context from the stored session state below. Continue seamlessly without asking the human to repeat themselves.\n")
+		}
+		if len(rebuilt.Workers) > 0 {
+			b.WriteString("\n### Current worker roster\n- ")
+			b.WriteString(strings.Join(rebuilt.Workers, "\n- "))
+			b.WriteString("\n")
+		}
+		if len(rebuilt.WorkflowRuns) > 0 {
+			b.WriteString("\n### Linked workflow runs & pending cards\n- ")
+			b.WriteString(strings.Join(rebuilt.WorkflowRuns, "\n- "))
+			b.WriteString("\n")
+		}
+		if len(rebuilt.Bus) > 0 {
+			b.WriteString("\n### Recent bus messages\n- ")
+			b.WriteString(strings.Join(rebuilt.Bus, "\n- "))
+			b.WriteString("\n")
+		}
+		if len(rebuilt.Thread) > 0 {
+			b.WriteString("\n### Recent thread history\n")
+			b.WriteString(strings.Join(rebuilt.Thread, "\n\n"))
+			b.WriteString("\n")
+		}
+	}
 	if len(first) > 0 {
 		b.WriteString("\n## The human's first message\n\n")
 		b.WriteString(strings.Join(first, "\n\n"))
 		b.WriteString("\n")
+	} else if rebuilt != nil {
+		b.WriteString("\n## Resuming session\n\nYou have resumed an active session with rebuilt context above. Acknowledge briefly (`Ready.`) unless there is an urgent pending update or human message to act on.\n")
 	} else {
 		b.WriteString("\n## Warm-up\n\nThe session worktree is ready. Finish your startup setup and reply with a single word `Ready.` so you are warm when the human writes. Do not hire workers or inspect the repository yet.\n")
 	}

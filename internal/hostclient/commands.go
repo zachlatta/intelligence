@@ -68,6 +68,7 @@ const (
 	WatchAgentKind       = "watch_agent" // set the agent's LiveLabel: how fast the host copies its transcript
 	SendMessageKind      = "send_message"
 	CancelAgentKind      = "cancel_agent"
+	RefreshAgentKind     = "refresh_agent"
 	ContinueEmailKind    = "continue_email"
 	SwitchLoginKind      = "switch_login"
 	ReadGitFileKind      = "read_git_file"
@@ -314,7 +315,7 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 			return nil, errors.New("park_agents needs workspaceId, agentId or agentIds")
 		}
 		return a, nil
-	case ArchiveAgentKind, CancelAgentKind, RenameAgentKind, SendMessageKind, WatchAgentKind:
+	case ArchiveAgentKind, CancelAgentKind, RefreshAgentKind, RenameAgentKind, SendMessageKind, WatchAgentKind:
 		var a AgentArgs
 		if err := decode(&a); err != nil {
 			return nil, err
@@ -652,6 +653,28 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 			return r, c.ArchiveAgent(ctx, a.AgentID)
 		case CancelAgentKind:
 			return r, c.CancelAgent(ctx, a.AgentID)
+		case RefreshAgentKind:
+			ag, err := c.InspectAgent(ctx, a.AgentID)
+			if err != nil {
+				r.AgentGone = strings.Contains(err.Error(), "Agent not found:")
+				return r, err
+			}
+			if ag == nil {
+				r.AgentGone = true
+				return r, fmt.Errorf("Agent not found: %s", a.AgentID)
+			}
+			r.WorkspaceID = ag.WorkspaceID
+			if err := c.RefreshAgent(ctx, a.AgentID); err != nil {
+				r.AgentGone = strings.Contains(err.Error(), "Agent not found:")
+				return r, err
+			}
+			w.mu.Lock()
+			if w.agents != nil {
+				ag.ArchivedAt = time.Time{}
+				w.agents[a.AgentID] = *ag
+			}
+			w.mu.Unlock()
+			return r, nil
 		case RenameAgentKind:
 			return r, c.RenameAgent(ctx, a.AgentID, a.Title)
 		case WatchAgentKind:
