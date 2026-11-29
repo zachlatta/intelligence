@@ -103,17 +103,81 @@ func TestRecentSuccessesLowerStaleMemoryEstimate(t *testing.T) {
 	// Failed and canceled tiny runs must not lower the estimate.
 	insertCompletedRun(t, d, wf, "failed", base.Add(20*time.Minute), 1*gib, "fail-1")
 	insertCompletedRun(t, d, wf, "canceled", base.Add(21*time.Minute), 1*gib, "cancel-1")
-	// 1..4 tiny succeeded runs must not drop the estimate prematurely either.
-	for i := range 4 {
+	// 1..2 tiny succeeded runs must not drop the estimate prematurely either.
+	for i := range 2 {
 		insertCompletedRun(t, d, wf, "succeeded", base.Add(time.Duration(30+i)*time.Minute), 2*gib, fmt.Sprintf("new-%d", i))
 	}
-	if got := runField(t, h, startRun(t, h, wf, "after 4 low runs"), "estimated_memory_bytes"); got != float64(10*gib) {
-		t.Fatalf("after 4 low runs estimate = %v, want %v", got, float64(10*gib))
+	if got := runField(t, h, startRun(t, h, wf, "after 2 low runs"), "estimated_memory_bytes"); got != float64(10*gib) {
+		t.Fatalf("after 2 low runs estimate = %v, want %v", got, float64(10*gib))
 	}
-	// Once 5 consecutive succeeded runs are low, the estimate drops to match them.
-	insertCompletedRun(t, d, wf, "succeeded", base.Add(34*time.Minute), 2*gib, "new-4")
-	if got := runField(t, h, startRun(t, h, wf, "after 5 low runs"), "estimated_memory_bytes"); got != float64(2*gib) {
-		t.Fatalf("after 5 low runs estimate = %v, want %v", got, float64(2*gib))
+	// Once 3 of the last 5 succeeded runs are low (a majority), the median cap drops the estimate.
+	insertCompletedRun(t, d, wf, "succeeded", base.Add(32*time.Minute), 2*gib, "new-2")
+	if got := runField(t, h, startRun(t, h, wf, "after 3 low runs"), "estimated_memory_bytes"); got != float64(2*gib) {
+		t.Fatalf("after 3 low runs estimate = %v, want %v", got, float64(2*gib))
+	}
+}
+
+func TestHighFixRunSampleDoesNotHoldEstimateHigh(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	wf := namedWorkflow(t, h, "fixrun", "/w/fixrun")
+	base := time.Now().UTC().Add(-6 * time.Hour).Truncate(time.Minute)
+	for i := range 10 {
+		insertCompletedRun(t, d, wf, "succeeded", base.Add(time.Duration(i)*time.Minute), 10*gib, fmt.Sprintf("old-%d", i))
+	}
+	// The fix run itself benchmarks the old code and peaks at 12 GiB.
+	insertCompletedRun(t, d, wf, "succeeded", base.Add(20*time.Minute), 12*gib, "fix-run")
+	// Two post-fix runs are low (3.1 GiB, 3.3 GiB), but 2 of 5 is not yet a majority.
+	insertCompletedRun(t, d, wf, "succeeded", base.Add(30*time.Minute), 3100<<20, "post-1")
+	insertCompletedRun(t, d, wf, "succeeded", base.Add(31*time.Minute), 3300<<20, "post-2")
+	if got := runField(t, h, startRun(t, h, wf, "after 2 post-fix runs"), "estimated_memory_bytes"); got != float64(10*gib) {
+		t.Fatalf("after 2 post-fix runs estimate = %v, want %v", got, float64(10*gib))
+	}
+	// A third post-fix run (3.5 GiB) makes low runs the majority of the last 5:
+	// [3.1, 3.3, 3.5, 10, 12] -> median 3.5 GiB, not held at 10 GiB by the 12 GiB fix run.
+	insertCompletedRun(t, d, wf, "succeeded", base.Add(32*time.Minute), 3500<<20, "post-3")
+	if got := runField(t, h, startRun(t, h, wf, "after 3 post-fix runs"), "estimated_memory_bytes"); got != float64(3500<<20) {
+		t.Fatalf("after 3 post-fix runs estimate = %v, want %v", got, float64(3500<<20))
+	}
+}
+
+func TestHeavyRepoProtectionWithOccasionalLightRuns(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	wf := namedWorkflow(t, h, "heavy", "/w/heavy")
+	base := time.Now().UTC().Add(-6 * time.Hour).Truncate(time.Minute)
+	peaks := []int64{9 * gib, 10 * gib, 11 * gib, 10 * gib, 9500 << 20}
+	for i, p := range peaks {
+		insertCompletedRun(t, d, wf, "succeeded", base.Add(time.Duration(i)*time.Minute), p, fmt.Sprintf("heavy-%d", i))
+	}
+	// Consistently heavy repo keeps its high median (10 GiB).
+	if got := runField(t, h, startRun(t, h, wf, "steady heavy"), "estimated_memory_bytes"); got != float64(10*gib) {
+		t.Fatalf("steady heavy estimate = %v, want %v", got, float64(10*gib))
+	}
+	// Two occasional light runs (2 GiB each) leave [2, 2, 9.5, 10, 11] -> median 9.5 GiB.
+	insertCompletedRun(t, d, wf, "succeeded", base.Add(10*time.Minute), 2*gib, "light-1")
+	insertCompletedRun(t, d, wf, "succeeded", base.Add(11*time.Minute), 2*gib, "light-2")
+	if got := runField(t, h, startRun(t, h, wf, "heavy with 2 light runs"), "estimated_memory_bytes"); got != float64(9500<<20) {
+		t.Fatalf("heavy with 2 light runs estimate = %v, want %v", got, float64(9500<<20))
+	}
+}
+
+func TestSmallSampleHistoryUsesP85WithoutMedianCap(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	wf := namedWorkflow(t, h, "sparse-bimodal", "/w/sparse-bimodal")
+	base := time.Now().UTC().Add(-6 * time.Hour).Truncate(time.Minute)
+	// Four runs: two light (1 GiB) and two heavy (4 GiB). With fewer than 5 runs,
+	// p85 (4 GiB) stands instead of dropping to the median (2.5 GiB).
+	insertCompletedRun(t, d, wf, "succeeded", base.Add(1*time.Minute), 4*gib, "r1")
+	insertCompletedRun(t, d, wf, "succeeded", base.Add(2*time.Minute), 1*gib, "r2")
+	insertCompletedRun(t, d, wf, "succeeded", base.Add(3*time.Minute), 4*gib, "r3")
+	insertCompletedRun(t, d, wf, "succeeded", base.Add(4*time.Minute), 1*gib, "r4")
+	if got := runField(t, h, startRun(t, h, wf, "4 bimodal runs"), "estimated_memory_bytes"); got != float64(4*gib) {
+		t.Fatalf("4 bimodal runs estimate = %v, want %v", got, float64(4*gib))
 	}
 }
 
@@ -152,8 +216,9 @@ func TestQueuedRunRefreshesEstimateWhenHistoryDrops(t *testing.T) {
 	if got := runField(t, h, queued, "estimated_memory_bytes"); got != float64(10*gib) {
 		t.Fatalf("initial estimate = %v, want %v", got, float64(10*gib))
 	}
-	// Five low succeeded runs land, dropping the workflow's estimate to 2 GiB.
-	for i := range 5 {
+	// A high fix run (12 GiB) followed by three low succeeded runs drops the estimate to 2 GiB.
+	insertCompletedRun(t, d, wf, "succeeded", base.Add(25*time.Minute), 12*gib, "fix-run")
+	for i := range 3 {
 		insertCompletedRun(t, d, wf, "succeeded", base.Add(time.Duration(30+i)*time.Minute), 2*gib, fmt.Sprintf("new-%d", i))
 	}
 	// Fresh host minute triggers StartQueued: the queued run refreshes its estimate and starts.

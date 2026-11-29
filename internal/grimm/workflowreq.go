@@ -339,8 +339,13 @@ func (s *Service) requestWorkflow(ctx context.Context, account int64, host, agen
 			map[string]string{"proposalId": propID, "workflowId": wfID}); err != nil {
 			return err
 		}
+		pushTitle := s.sessionPushTitle(locked)
 		pushBody := StripMarkdownForPush(fmt.Sprintf("Approve %s: %s", wfName, summary), maxPushBodyRunes)
-		if err := s.queuePhonePush(ctx, tx, locked, "proposal", s.sessionPushTitle(locked), pushBody, fmt.Sprintf("/grimm/%s#item-m%d", locked.ID, msgID)); err != nil {
+		pushURL := fmt.Sprintf("/grimm/%s#item-m%d", locked.ID, msgID)
+		if err := s.emitNotificationEvent(ctx, tx, locked, "proposal", pushTitle, pushBody, pushURL); err != nil {
+			return err
+		}
+		if err := s.queuePhonePush(ctx, tx, locked, "proposal", pushTitle, pushBody, pushURL); err != nil {
 			return err
 		}
 		return notify(ctx, tx, locked.ID)
@@ -1780,7 +1785,13 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 			if note := strings.TrimSpace(x.runNote); note != "" {
 				askText += ": " + note
 			}
-			if err := s.queuePhonePush(ctx, tx, sess, "ask", s.sessionPushTitle(sess), StripMarkdownForPush(askText, maxPushBodyRunes), fmt.Sprintf("/grimm/%s#item-m%d", sess.ID, askMsgID)); err != nil {
+			askTitle := s.sessionPushTitle(sess)
+			askBody := StripMarkdownForPush(askText, maxPushBodyRunes)
+			askURL := fmt.Sprintf("/grimm/%s#item-m%d", sess.ID, askMsgID)
+			if err := s.emitNotificationEvent(ctx, tx, sess, "ask", askTitle, askBody, askURL); err != nil {
+				return false, err
+			}
+			if err := s.queuePhonePush(ctx, tx, sess, "ask", askTitle, askBody, askURL); err != nil {
 				return false, err
 			}
 		}
@@ -1933,7 +1944,13 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 				if errStr := strings.TrimSpace(x.runError); errStr != "" {
 					failText += ": " + errStr
 				}
-				if err := s.queuePhonePush(ctx, tx, sess, "run_failed", s.sessionPushTitle(sess), StripMarkdownForPush(failText, maxPushBodyRunes), "/grimm/"+sess.ID); err != nil {
+				failTitle := s.sessionPushTitle(sess)
+				failBody := StripMarkdownForPush(failText, maxPushBodyRunes)
+				failURL := "/grimm/" + sess.ID
+				if err := s.emitNotificationEvent(ctx, tx, sess, "run_failed", failTitle, failBody, failURL); err != nil {
+					return false, err
+				}
+				if err := s.queuePhonePush(ctx, tx, sess, "run_failed", failTitle, failBody, failURL); err != nil {
 					return false, err
 				}
 			}

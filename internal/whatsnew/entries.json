@@ -8,6 +8,22 @@
     "mediaAlt": "A local demo of a Grimm session attaching a pending Factory Task proposal from another session and a direct Release Checklist sign-off run inline under Grimm's message with prefilled recommendations, Approve & start / Edit / Deny and Approve sign-off / Send back buttons, and a live pinned Needs you (2) tray above the composer."
   },
   {
+    "id": "android-bubbles-and-notification-stream",
+    "released": "2026-11-29",
+    "title": "Android chat bubbles for Grimm chats and workflow asks",
+    "summary": "Intelligence now includes a minimal native Android app (android/) that opens each Grimm chat and standalone workflow ask as a floating Android Bubble over an authenticated Server-Sent Events stream (GET /api/notifications/stream), with full WebView microphone dictation. Connected Android devices appear on Account under App & notifications with a Send test bubble button, and automatically suppress duplicate Android browser Web Push notifications while connected.",
+    "media": "android-bubbles.png",
+    "mediaAlt": "The Account page App & notifications section in a local demo showing the Send test bubble button and a connected Google Pixel 11 Pro native Android SSE client with Android browser push marked suppressed (no duplicates)."
+  },
+  {
+    "id": "grimm-simplified-mobile-and-rich-updates",
+    "released": "2026-11-29",
+    "title": "Simplified Grimm interface and rich markdown team updates",
+    "summary": "Grimm's mobile layout now uses a 3-target header with the status dot folded into the session picker, two tabs (Chat and Team), a single-row composer, and a 2-tab worker focus view (Updates and Log). Plans/Quota and Standing directives move into the ⋯ menu, consecutive manager reasoning and tool steps collapse into Worked (N steps), duplicate inline action cards defer to Needs you, and worker bus updates, live logs, update drawers, and workflow summaries render as rich markdown with clickable worktree file links.",
+    "media": "grimm-simplified-rich-updates.png",
+    "mediaAlt": "A local Grimm session on host-1 showing consecutive manager steps folded into Worked (3 steps), a clickable work/notes/audit.md file pill in Grimm's reply, a single deduplicated Needs you proposal dock, and rich markdown Updates cards in the Team panel with a Show system toggle."
+  },
+  {
     "id": "subscription-broker",
     "released": "2026-11-29",
     "title": "Subscription broker: devboxes lease Claude, Codex and Antigravity logins",

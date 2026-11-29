@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Intelligence</string>
+    <string name="settings_title">Intelligence Settings</string>
+    <string name="server_url_label">Intelligence Server URL</string>
+    <string name="server_url_hint">https://intelligence.example.com</string>
+    <string name="suppress_web_push_label">Suppress Android browser Web Push while connected (avoids duplicate notifications)</string>
+    <string name="save_and_open">Save &amp; Open</string>
+    <string name="reconnect_stream">Reconnect Stream</string>
+    <string name="test_bubble">Send Test Bubble</string>
+    <string name="grant_permissions">Grant Notification &amp; Mic Permissions</string>
+    <string name="channel_service_name">Background Connection</string>
+    <string name="channel_service_desc">Keeps Intelligence chat bubbles connected in the background</string>
+    <string name="channel_conversations_name">Grimm Chats &amp; Workflow Asks</string>
+    <string name="channel_conversations_desc">Chat bubbles and notifications for Grimm sessions and workflow asks</string>
+</resources>

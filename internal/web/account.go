@@ -97,6 +97,18 @@ type accountPushSub struct {
 const accountPushSubsSQL = `SELECT id::text, endpoint_host, user_agent, created_at, last_sent_at, last_error
 	FROM push_subscriptions ORDER BY created_at DESC, id`
 
+type accountStreamClient struct {
+	ClientID             string
+	DeviceName           string
+	Platform             string
+	SuppressPhoneWebPush bool
+	Connected            bool
+	LastSeen             time.Time
+}
+
+const accountStreamClientsSQL = `SELECT client_id, device_name, platform, suppress_phone_web_push, connected, last_seen_at
+	FROM notification_stream_clients ORDER BY connected DESC, last_seen_at DESC, client_id`
+
 // accountPage shows the account's hosts, how to add one, notifications, MCP connections and password form.
 func accountPage(cfg Config, v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -133,6 +145,16 @@ func accountPage(cfg Config, v viewer) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		rows, err = v.pool.Query(r.Context(), accountStreamClientsSQL)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		streamClients, err := pgx.CollectRows(rows, pgx.RowToStructByPos[accountStreamClient])
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		var grimmPhoneNotify bool
 		if err := v.pool.QueryRow(r.Context(), `SELECT grimm_phone_notifications FROM accounts`).Scan(&grimmPhoneNotify); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -147,6 +169,7 @@ func accountPage(cfg Config, v viewer) http.HandlerFunc {
 			"Version": cfg.Version, "Username": v.acct.Username, "Hosts": hosts,
 			"MCPTokens": tokens, "MCPTokensSQL": accountMCPTokensSQL,
 			"PushSubs": pushSubs, "PushSubsSQL": accountPushSubsSQL, "VAPIDPublicKey": vapidPub,
+			"StreamClients":           streamClients,
 			"GrimmPhoneNotifications": grimmPhoneNotify,
 			"Now":                     cfg.Now(), "Server": requestOrigin(cfg, r),
 		})

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Intelligence" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="colorPrimary">#111827</item>
+        <item name="colorPrimaryDark">#0B0F17</item>
+        <item name="colorAccent">#3B82F6</item>
+    </style>
+
+    <style name="Theme.Intelligence.Bubble" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="colorPrimary">#111827</item>
+        <item name="colorPrimaryDark">#0B0F17</item>
+        <item name="colorAccent">#3B82F6</item>
+    </style>
+</resources>
