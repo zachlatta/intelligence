@@ -91,7 +91,7 @@ func TestRefreshClaudeRotates(t *testing.T) {
 	now := time.Date(2026, 11, 29, 20, 0, 0, 0, time.UTC)
 	f := newFakeOAuth(t, "claude-refresh-0", true, false, 8*time.Hour)
 	e := Endpoints{ClaudeTokenURL: f.srv.URL, ClaudeClientID: "claude-client"}
-	c := Credential{AccessToken: "a0", RefreshToken: "claude-refresh-0", ExpiresAt: now.Add(time.Hour)}
+	c := Credential{AccessToken: "a0", RefreshToken: "claude-refresh-0", ExpiresAt: now.Add(time.Hour), Scopes: []string{"user:inference", "user:profile"}}
 	got, err := e.Refresh(t.Context(), f.srv.Client(), Claude, c, now)
 	if err != nil {
 		t.Fatal(err)
@@ -99,7 +99,8 @@ func TestRefreshClaudeRotates(t *testing.T) {
 	if got.AccessToken != "access-1" || got.RefreshToken != "refresh-1" || !got.ExpiresAt.Equal(now.Add(8*time.Hour)) || !got.LastRefresh.Equal(now) {
 		t.Fatalf("refreshed %+v", got)
 	}
-	if f.reqs[0]["client_id"] != "claude-client" {
+	// as the CLI does: its client and the login's own scopes, space-separated
+	if f.reqs[0]["client_id"] != "claude-client" || f.reqs[0]["scope"] != "user:inference user:profile" {
 		t.Fatalf("request %v", f.reqs[0])
 	}
 	// the rotated-away token is refused: a second refresher with the old token would kill the login
@@ -148,6 +149,18 @@ func TestRefreshGoogleKeepsRefreshToken(t *testing.T) {
 	}
 }
 
+// A login enrolled with no scopes in its file still asks for the CLI's.
+func TestRefreshClaudeDefaultScopes(t *testing.T) {
+	t.Parallel()
+	f := newFakeOAuth(t, "r0", true, false, 8*time.Hour)
+	if _, err := (Endpoints{ClaudeTokenURL: f.srv.URL}).Refresh(t.Context(), f.srv.Client(), Claude, Credential{RefreshToken: "r0"}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if f.reqs[0]["scope"] != strings.Join(claudeDefaultScopes, " ") {
+		t.Fatalf("scope %q", f.reqs[0]["scope"])
+	}
+}
+
 func TestRefreshTransientErrorIsNotReenroll(t *testing.T) {
 	t.Parallel()
 	now := time.Now()
@@ -168,6 +181,10 @@ func TestRefreshTransientErrorIsNotReenroll(t *testing.T) {
 func TestDefaultEndpoints(t *testing.T) {
 	t.Parallel()
 	e := DefaultEndpoints(func(string) string { return "" })
+	// Claude Code 2.1.332 refreshes at platform.claude.com
+	if e.ClaudeTokenURL != "https://platform.claude.com/v1/oauth/token" {
+		t.Errorf("claude endpoint %q", e.ClaudeTokenURL)
+	}
 	for _, u := range []string{e.ClaudeTokenURL, e.CodexTokenURL, e.GoogleTokenURL} {
 		if !strings.HasPrefix(u, "https://") {
 			t.Errorf("endpoint %q", u)

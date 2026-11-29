@@ -35,7 +35,7 @@ func DefaultEndpoints(getenv func(string) string) Endpoints {
 		return def
 	}
 	return Endpoints{
-		ClaudeTokenURL: or("BROKER_CLAUDE_TOKEN_URL", "https://console.anthropic.com/v1/oauth/token"),
+		ClaudeTokenURL: or("BROKER_CLAUDE_TOKEN_URL", "https://platform.claude.com/v1/oauth/token"),
 		ClaudeClientID: or("BROKER_CLAUDE_CLIENT_ID", "9d1c250a-e61b-44d9-88ed-5944d1962f5e"),
 		CodexTokenURL:  or("BROKER_CODEX_TOKEN_URL", "https://auth.openai.com/oauth/token"),
 		CodexClientID:  or("BROKER_CODEX_CLIENT_ID", "app_EMoamEEZ73f0CkXaXp7hrann"),
@@ -43,6 +43,10 @@ func DefaultEndpoints(getenv func(string) string) Endpoints {
 		GoogleClientID: or("BROKER_ANTIGRAVITY_CLIENT_ID", ""), GoogleClientSecret: or("BROKER_ANTIGRAVITY_CLIENT_SECRET", ""),
 	}
 }
+
+// claudeDefaultScopes are asked for when an enrolled Claude file names none: a claude.ai
+// sign-in's (Claude Code's own credential files list them).
+var claudeDefaultScopes = []string{"user:inference", "user:profile", "user:sessions:claude_code"}
 
 // ErrReenroll: the provider refused the grant (revoked, past its hard limit, or a refresh token
 // already used). Refreshing again cannot help; Zach enrolls the login again.
@@ -62,7 +66,13 @@ func (e Endpoints) Refresh(ctx context.Context, client *http.Client, provider st
 	switch provider {
 	case Claude:
 		u, ct = e.ClaudeTokenURL, "application/json"
-		body = jsonBody(map[string]string{"grant_type": "refresh_token", "refresh_token": c.RefreshToken, "client_id": e.ClaudeClientID})
+		// as Claude Code does: JSON, its client, and the login's scopes space-separated
+		scopes := c.Scopes
+		if len(scopes) == 0 {
+			scopes = claudeDefaultScopes
+		}
+		body = jsonBody(map[string]string{"grant_type": "refresh_token", "refresh_token": c.RefreshToken, "client_id": e.ClaudeClientID,
+			"scope": strings.Join(scopes, " ")})
 	case Codex:
 		u, ct = e.CodexTokenURL, "application/json"
 		body = jsonBody(map[string]string{"grant_type": "refresh_token", "refresh_token": c.RefreshToken, "client_id": e.CodexClientID,
