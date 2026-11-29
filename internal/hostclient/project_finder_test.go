@@ -206,4 +206,33 @@ func TestProjectFinderCreateAgentRefreshesOriginAndEnrichesPrompt(t *testing.T) 
 			t.Errorf("finder prompt sent to Paseo misses %q:\n%s", want, sentPrompt)
 		}
 	}
+	// The snapshots sit with the repository list, so the answer instructions stay last.
+	if snap, end := strings.Index(sentPrompt, "Fresh origin snapshots"), strings.Index(sentPrompt, "Change nothing."); snap < 0 || end < snap {
+		t.Errorf("snapshots (at %d) should come before the closing instructions (at %d):\n%s", snap, end, sentPrompt)
+	}
+	if !strings.Contains(sentPrompt, "recent: add grimm and plans") {
+		t.Errorf("finder prompt lacks origin's recent commits:\n%s", sentPrompt)
+	}
+}
+
+func TestProjectFinderPromptMarksSnapshotsThatCouldNotBeRefreshed(t *testing.T) {
+	root, err := os.MkdirTemp(filepath.Join("..", "..", ".factory-scratch"), "project-finder-noorigin-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(root) })
+	if root, err = filepath.Abs(root); err != nil {
+		t.Fatal(err)
+	}
+	worktreeGit(t, root, "init", "--initial-branch=main", root)
+	if err := os.WriteFile(filepath.Join(root, "README.md"), []byte("# Local only\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	worktreeGit(t, root, "add", ".")
+	worktreeGit(t, root, "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgSign=false", "commit", "-m", "local")
+
+	got := prepareProjectFinderPrompt(t.Context(), "The task:\n\nFix it\n\nThe repositories on this host (their main checkouts):\n\n- "+root+"\n\nChange nothing.")
+	if !strings.Contains(got, "@ HEAD (not refreshed from origin)") {
+		t.Errorf("prompt does not mark the unrefreshed snapshot:\n%s", got)
+	}
 }

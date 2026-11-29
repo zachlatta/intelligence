@@ -156,8 +156,8 @@ func FindProject(ctx context.Context, task string, repoDirs []string) (string, s
 	return dir, reason, snaps
 }
 
-// MatchProjectSnapshot scores candidate snapshots against task using fresh origin paths, README,
-// and known component/dictation aliases, while respecting the deliverable work-product rule.
+// MatchProjectSnapshot scores candidate snapshots against task using the repo slug, fresh origin
+// internal/ package paths and known component/dictation aliases, while respecting the deliverable work-product rule.
 func MatchProjectSnapshot(task string, snaps []ProjectCandidateSnapshot) (string, string) {
 	if len(snaps) == 0 || strings.TrimSpace(task) == "" {
 		return "", ""
@@ -233,8 +233,16 @@ func MatchProjectSnapshot(task string, snaps []ProjectCandidateSnapshot) (string
 	return snaps[bestIdx].Directory, bestReason
 }
 
+// ProjectTaskHeader and ProjectReposHeader frame the task and the repository list in the project
+// finder's prompt. workflow.ProjectPrompt writes them and the host reads them back to inspect the
+// candidates, so both sides share these constants.
+const (
+	ProjectTaskHeader  = "The task:\n\n"
+	ProjectReposHeader = "The repositories on this host (their main checkouts):\n\n"
+)
+
 func prepareProjectFinderPrompt(ctx context.Context, prompt string) string {
-	task, repos := parseProjectPrompt(prompt)
+	task, repos, listEnd := parseProjectPrompt(prompt)
 	if len(repos) == 0 {
 		return prompt
 	}
@@ -251,6 +259,9 @@ func prepareProjectFinderPrompt(ctx context.Context, prompt string) string {
 			label += " (" + s.RepoSlug + ")"
 		}
 		fmt.Fprintf(&b, "\n- %s @ %s", label, s.Ref)
+		if !s.Refreshed {
+			b.WriteString(" (not refreshed from origin)")
+		}
 		if len(s.Paths) > 0 {
 			limit := min(len(s.Paths), 25)
 			fmt.Fprintf(&b, "\n  paths: %s", strings.Join(s.Paths[:limit], ", "))
@@ -258,42 +269,53 @@ func prepareProjectFinderPrompt(ctx context.Context, prompt string) string {
 		if s.ReadmeSummary != "" {
 			fmt.Fprintf(&b, "\n  README: %s", s.ReadmeSummary)
 		}
+		if len(s.RecentCommits) > 0 {
+			limit := min(len(s.RecentCommits), 5)
+			fmt.Fprintf(&b, "\n  recent: %s", strings.Join(s.RecentCommits[:limit], "; "))
+		}
 	}
 	if matchDir != "" {
-		fmt.Fprintf(&b, "\n\nSuggested match from fresh origin default branch: %s (%s). Still verify work-product and visibility rules above before running intelligence workflow project.", matchDir, reason)
+		fmt.Fprintf(&b, "\n\nSuggested match from fresh origin default branch: %s (%s). Still verify the work-product and visibility rules below before running intelligence workflow project.", matchDir, reason)
 	}
 
 	addition := b.String()
 	if err := agenttext.Validate(addition); err != nil {
 		return prompt
 	}
-	return prompt + addition
+	// Right after the repository list, so the closing answer instructions stay last.
+	return prompt[:listEnd] + addition + prompt[listEnd:]
 }
 
-func parseProjectPrompt(prompt string) (task string, repos []string) {
-	const taskHeader = "The task:\n\n"
-	const repoHeader = "The repositories on this host (their main checkouts):\n\n"
-
-	repoIdx := strings.Index(prompt, repoHeader)
+// parseProjectPrompt reads the task and the repository list from a project finder prompt, and
+// returns the offset where the list ends.
+func parseProjectPrompt(prompt string) (task string, repos []string, listEnd int) {
+	repoIdx := strings.Index(prompt, ProjectReposHeader)
 	if repoIdx < 0 {
-		return "", nil
+		return "", nil, 0
 	}
-	if taskIdx := strings.Index(prompt, taskHeader); taskIdx >= 0 && taskIdx < repoIdx {
-		task = strings.TrimSpace(prompt[taskIdx+len(taskHeader) : repoIdx])
+	if taskIdx := strings.Index(prompt, ProjectTaskHeader); taskIdx >= 0 && taskIdx < repoIdx {
+		task = strings.TrimSpace(prompt[taskIdx+len(ProjectTaskHeader) : repoIdx])
 	}
-	rest := prompt[repoIdx+len(repoHeader):]
-	for line := range strings.SplitSeq(rest, "\n") {
+	listEnd = repoIdx + len(ProjectReposHeader)
+	for rest := prompt[listEnd:]; ; {
+		line, after, more := strings.Cut(rest, "\n")
 		if strings.TrimSpace(line) == "" {
 			break
 		}
 		if dir, ok := strings.CutPrefix(line, "- "); ok {
-			dir = strings.TrimSpace(dir)
-			if dir != "" {
+			if dir = strings.TrimSpace(dir); dir != "" {
 				repos = append(repos, dir)
 			}
 		}
+		listEnd += len(line) // at the newline ending this entry
+		if !more {
+			break
+		}
+		listEnd++
+		rest = after
 	}
-	return task, repos
+	listEnd = len(strings.TrimRight(prompt[:listEnd], "\n"))
+	return task, repos, listEnd
 }
 
 func parseRepoSlug(remoteURL string) string {

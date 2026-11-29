@@ -302,11 +302,12 @@ func (v Vars) fill(s string) string {
 // repositories, routing guidance (including for saved definitions), and how to answer.
 func ProjectPrompt(run string, d Definition, input string, repos []string) (string, error) {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s\n\nThe task:\n\n%s\n\n", strings.TrimSpace(d.Project.Instructions), strings.TrimSpace(input))
+	// The host reads the task and the list back by these headers to add fresh origin snapshots.
+	fmt.Fprintf(&b, "%s\n\n%s%s\n\n", strings.TrimSpace(d.Project.Instructions), hostclient.ProjectTaskHeader, strings.TrimSpace(input))
 	if len(repos) == 0 {
 		b.WriteString("This host has no repositories in Paseo yet.\n\n")
 	} else {
-		fmt.Fprintf(&b, "The repositories on this host (their main checkouts):\n\n- %s\n\n", strings.Join(repos, "\n- "))
+		fmt.Fprintf(&b, "%s- %s\n\n", hostclient.ProjectReposHeader, strings.Join(repos, "\n- "))
 	}
 	b.WriteString(projectRoutingGuidance + "\n\n" + ProjectRule + "\n\n")
 	fmt.Fprintf(&b, "Change nothing. When you have decided, run one of these, then stop:\n\n"+
