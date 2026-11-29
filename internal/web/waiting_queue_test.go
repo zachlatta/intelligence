@@ -407,8 +407,8 @@ func TestSignoffAskReleasesAndResumesAtFrontOfQueue(t *testing.T) {
 	}
 }
 
-// Answering while park_agents is still in-flight serializes send_message via afterCommand so
-// parking finishes before unparking and sending the reply.
+// Answering while park_agents is still running serializes send_message via afterCommand AND
+// propagates any sub-agents archived by park_agents into send_message's unparkAgents.
 func TestAnswerWhileParkInFlightSerializesResume(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
@@ -421,17 +421,22 @@ func TestAnswerWhileParkInFlightSerializesResume(t *testing.T) {
 	if code, msg := move(t, h, keyOf(t, h, "host-1"), runA, map[string]string{"move": "ask", "note": "Quick?"}); code != http.StatusOK {
 		t.Fatalf("ask: %d %s", code, msg)
 	}
-	// Host receives park_agents (status is now 'sent', not yet finished).
+	// Host receives park_agents and starts running it (waiting for a busy sub-agent).
 	parkCmd := b.command()
 	if parkCmd.Kind != hostclient.ParkAgentsKind {
 		t.Fatalf("expected park_agents, got %q", parkCmd.Kind)
+	}
+	if ack := b.call(hostclient.Frame{Type: hostclient.CommandUpdateFrame, Update: &hostclient.CommandUpdate{
+		ID: parkCmd.ID, Status: hostclient.CommandRunning,
+	}}); ack.Error != "" {
+		t.Fatal(ack.Error)
 	}
 	// Zach answers BEFORE park_agents finishes!
 	if rec := call(t, h, http.MethodPost, "/api/workflow-runs/"+runA+"/reply", `{"text":"Instant reply"}`, sameOriginFetch); rec.Code != http.StatusNoContent {
 		t.Fatalf("reply = %d %s", rec.Code, rec.Body)
 	}
-	// Now park_agents finishes; send_message should then be delivered with afterCommand = parkCmd.ID.
-	succeed(t, b, parkCmd, `{"workspaceId":"w-a","agentId":"orch-a","archivedAgents":1}`)
+	// Now park_agents finishes, having archived both orch-a and sub-1.
+	succeed(t, b, parkCmd, `{"workspaceId":"w-a","agentId":"orch-a","archivedAgents":2,"parkedAgents":["orch-a","sub-1"]}`)
 	resumeCmd := b.command()
 	if resumeCmd.Kind != hostclient.SendMessageKind {
 		t.Fatalf("expected send_message, got %q", resumeCmd.Kind)
@@ -442,6 +447,9 @@ func TestAnswerWhileParkInFlightSerializesResume(t *testing.T) {
 	}
 	if args.AfterCommand == nil || *args.AfterCommand != parkCmd.ID {
 		t.Fatalf("AfterCommand = %v, want %q", args.AfterCommand, parkCmd.ID)
+	}
+	if len(args.UnparkAgents) != 1 || args.UnparkAgents[0] != "sub-1" {
+		t.Fatalf("UnparkAgents = %v, want [sub-1] from in-flight park_agents result", args.UnparkAgents)
 	}
 }
 

@@ -250,6 +250,33 @@ func (r *Registry) UpdateCommand(ctx context.Context, host string, u hostclient.
 			return err
 		}
 		changed = true
+		// When park_agents succeeds, propagate any sub-agents it archived into queued send_message
+		// commands waiting on it via afterCommand so replies landing mid-park unpark them too.
+		if u.Status == hostclient.CommandSucceeded && len(u.Result) > 0 {
+			var res hostclient.CommandResult
+			if json.Unmarshal(u.Result, &res) == nil && res.ParkedAgents != nil && len(*res.ParkedAgents) > 0 {
+				if _, err := tx.Exec(ctx, `UPDATE commands
+					SET args = jsonb_set(args, '{unparkAgents}', merged.ids)
+					FROM (
+						SELECT c.id AS cmd_id, jsonb_agg(DISTINCT a.agent_id ORDER BY a.agent_id) AS ids
+						FROM commands c
+						CROSS JOIN LATERAL (
+							SELECT jsonb_array_elements_text(coalesce(c.args->'unparkAgents', '[]'::jsonb)) AS agent_id
+							UNION
+							SELECT unnest($3::text[]) AS agent_id
+						) a
+						WHERE c.host = $1 AND c.kind = 'send_message' AND c.status = 'queued'
+						  AND c.args->>'afterCommand' = $2
+						  AND a.agent_id <> '' AND a.agent_id <> coalesce(c.args->>'agentId', '')
+						GROUP BY c.id
+					) merged
+					WHERE commands.id = merged.cmd_id
+					  AND EXISTS (SELECT 1 FROM commands p WHERE p.id = $2::uuid AND p.kind = 'park_agents')`,
+					host, u.ID, *res.ParkedAgents); err != nil {
+					return err
+				}
+			}
+		}
 		// A finished cleanup may release a waiting email continuation, and Grimm's supervisor
 		// follows command completions (worktree, manager, workers) without waiting for its ticker.
 		if u.Status == hostclient.CommandSucceeded || u.Status == hostclient.CommandFailed {
