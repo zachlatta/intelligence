@@ -619,8 +619,12 @@ func parseAntigravity(raw []byte, now time.Time) Source {
 			case "5h":
 				seconds = FiveHours
 			}
-			used := (1 - *b.Remaining) * 100
-			acct.Windows = append(acct.Windows, Window{ID: pool + "/" + id, Seconds: seconds, UsedPct: roundTo(used, 2), ResetsAt: resetTime(b.ResetTime)})
+			used := roundTo((1-*b.Remaining)*100, 2)
+			reset := resetTime(b.ResetTime)
+			if reset.IsZero() && used == 0 && seconds > 0 {
+				reset = now.UTC().Add(time.Duration(seconds) * time.Second).Round(time.Minute)
+			}
+			acct.Windows = append(acct.Windows, Window{ID: pool + "/" + id, Seconds: seconds, UsedPct: used, ResetsAt: reset})
 		}
 	}
 	if len(acct.Windows) == 0 {
@@ -654,7 +658,10 @@ func parseTime(s string) (time.Time, bool) {
 }
 
 func resetTime(s string) time.Time {
-	t, _ := parseTime(s)
+	t, ok := parseTime(s)
+	if !ok || t.Unix() <= 0 {
+		return time.Time{}
+	}
 	return t.Round(time.Minute)
 }
 

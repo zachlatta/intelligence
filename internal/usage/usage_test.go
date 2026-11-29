@@ -235,6 +235,42 @@ func TestParseAntigravityKeepsEachPool(t *testing.T) {
 	}
 }
 
+func TestResetTimeTreatsEpochOrEarlierAsUnset(t *testing.T) {
+	for _, s := range []string{"", "not-a-time", "1970-01-01T00:00:00Z", "1970-01-01T00:00:00.5Z", "1969-12-31T23:59:59Z"} {
+		if got := resetTime(s); !got.IsZero() {
+			t.Errorf("resetTime(%q) = %v, want zero", s, got)
+		}
+	}
+	if got, want := resetTime("2026-11-15T19:36:37Z"), at("2026-11-15T19:37:00Z"); !got.Equal(want) {
+		t.Errorf("resetTime future = %v, want %v", got, want)
+	}
+}
+
+func TestParseAntigravityEpochResetSentinel(t *testing.T) {
+	atNow := time.Date(2026, 11, 8, 19, 30, 35, 0, time.UTC)
+	s := parseAntigravity([]byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+		{"name":"Claude and GPT models","buckets":[
+			{"id":"x-weekly","window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"},
+			{"id":"x-5h","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"},
+			{"id":"x-custom","window":"custom","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]},
+		{"name":"Gemini Models","buckets":[
+			{"id":"g-weekly","window":"weekly","remaining_fraction":0.75,"reset_time":"1970-01-01T00:00:00Z"},
+			{"id":"g-5h","window":"5h","remaining_fraction":1,"reset_time":"2026-11-08T21:09:58Z"}]}]}}}`), atNow)
+	if s.Error != "" || len(s.Accounts) != 1 {
+		t.Fatalf("source = %+v", s)
+	}
+	want := []Window{
+		{ID: "claude-gpt/7d", Seconds: Week, UsedPct: 0, ResetsAt: at("2026-11-15T19:31:00Z")},
+		{ID: "claude-gpt/5h", Seconds: FiveHours, UsedPct: 0, ResetsAt: at("2026-11-09T00:31:00Z")},
+		{ID: "claude-gpt/custom", Seconds: 0, UsedPct: 0},
+		{ID: "gemini/7d", Seconds: Week, UsedPct: 25},
+		{ID: "gemini/5h", Seconds: FiveHours, UsedPct: 0, ResetsAt: at("2026-11-08T21:10:00Z")},
+	}
+	if !reflect.DeepEqual(s.Accounts[0].Windows, want) {
+		t.Errorf("windows =\n%+v\nwant\n%+v", s.Accounts[0].Windows, want)
+	}
+}
+
 func TestReadRunsEveryProviderAndMarksMissingTools(t *testing.T) {
 	r := &Reader{Home: t.TempDir(), Now: func() time.Time { return now },
 		Run: func(ctx context.Context, name string, args ...string) ([]byte, error) {

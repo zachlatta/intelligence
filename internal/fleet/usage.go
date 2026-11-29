@@ -3,11 +3,11 @@ package fleet
 import (
 	"context"
 	"errors"
-	"sort"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/plans"
 	"github.com/zachlatta/intelligence/internal/usage"
 )
 
@@ -167,188 +167,17 @@ func sameTime(a, b *time.Time) bool {
 	return a.Equal(*b)
 }
 
-// PlanHost is one host's auth and read state for a login (plan_host_auth).
-type PlanHost struct {
-	Host            string    `json:"host"`
-	Online          bool      `json:"online"`
-	Active          bool      `json:"active"`
-	Slot            int       `json:"slot,omitempty"`
-	AuthSource      string    `json:"authSource,omitempty"`
-	Status          string    `json:"status"` // active, standby, broken, expiring, error, stale
-	Error           string    `json:"error,omitempty"`
-	Note            string    `json:"note,omitempty"`
-	ObservedAt      time.Time `json:"observedAt,omitzero"`
-	ReceivedAt      time.Time `json:"receivedAt,omitzero"`
-	LoginExpiresAt  time.Time `json:"loginExpiresAt,omitzero"`
-	IncidentReason  string    `json:"incidentReason,omitempty"`
-	IncidentMessage string    `json:"incidentMessage,omitempty"`
-}
+// PlanHost, Plan, PlanWindow, and PlansView are aliases of the shared internal/plans types.
+type (
+	PlanHost   = plans.PlanHost
+	Plan       = plans.Plan
+	PlanWindow = plans.PlanWindow
+	PlansView  = plans.View
+)
 
-// Plan is one login's plan as last read: each window, which hosts use it now, and what is wrong.
-type Plan struct {
-	Provider string       `json:"provider"`
-	Account  string       `json:"account"`
-	Label    string       `json:"label"`
-	Plan     string       `json:"plan,omitempty"`
-	Slot     int          `json:"slot,omitempty"`
-	LastSeen time.Time    `json:"lastSeen"`
-	ActiveOn []string     `json:"activeOn,omitempty"` // hosts whose tool uses this login now
-	Hosts    []PlanHost   `json:"hosts,omitempty"`    // each host's auth state for this login
-	Error    string       `json:"error,omitempty"`    // the newest read of it failed
-	Note     string       `json:"note,omitempty"`
-	Windows  []PlanWindow `json:"windows,omitempty"`
-}
-
-// PlanWindow is a window's latest value (usage_current, usage_pace).
-type PlanWindow struct {
-	ID           string    `json:"id"`
-	Seconds      int       `json:"seconds,omitempty"`
-	UsedPct      float64   `json:"usedPct"`
-	RemainingPct *float64  `json:"remainingPct"` // nil once the window has reset
-	ResetsAt     time.Time `json:"resetsAt,omitzero"`
-	Elapsed      bool      `json:"elapsed"`
-	Stale        bool      `json:"stale"`
-	LastObserved time.Time `json:"lastObserved"`
-	Pace         *float64  `json:"pace,omitempty"` // % left minus % of the window to run
-}
-
-// PlansView is every login's plan, and the hosts whose read of a provider failed lately.
-type PlansView struct {
-	Plans    []Plan   `json:"plans"`
-	Problems []string `json:"problems,omitempty"` // "host: provider: error"
-}
-
-// recent is how long a host's view of a login (active, failed) stands without a new read.
-const recent = "15 minutes"
-
-var providerOrder = map[string]int{usage.Claude: 0, usage.Codex: 1, usage.Muse: 2, usage.Antigravity: 3}
-
-// Plans is every login, in provider order, then cswap slot.
+// Plans is every enabled login's plan, in provider order, then cswap slot.
 func (r *Registry) Plans(ctx context.Context) (PlansView, error) {
-	var v PlansView
-	rows, err := r.p.Query(ctx, `SELECT a.provider, a.account, a.label, a.plan, coalesce(a.slot, 0), a.last_seen,
-		coalesce((SELECT array_agg(x.host ORDER BY x.host) FROM (
-			SELECT DISTINCT ON (u.host) u.host, u.account, u.until FROM usage_active u
-			WHERE u.provider = a.provider ORDER BY u.host, u.since DESC) x
-			WHERE x.account = a.account AND x.until > now() - interval '`+recent+`'), '{}'),
-		coalesce((SELECT s.error FROM usage_sources s WHERE s.provider = a.provider AND s.account = a.account AND NOT s.ok
-			AND s.received_at > now() - interval '`+recent+`' ORDER BY s.received_at DESC LIMIT 1), ''),
-		coalesce((SELECT s.note FROM usage_sources s WHERE s.provider = a.provider AND s.account = a.account AND s.ok
-			ORDER BY s.received_at DESC LIMIT 1), '')
-		FROM usage_accounts a WHERE NOT EXISTS (SELECT 1 FROM provider_plan_settings ps WHERE ps.provider=a.provider AND NOT ps.enabled)`)
-	if err != nil {
-		return v, err
-	}
-	idx := map[[2]string]int{}
-	for rows.Next() {
-		var p Plan
-		if err := rows.Scan(&p.Provider, &p.Account, &p.Label, &p.Plan, &p.Slot, &p.LastSeen, &p.ActiveOn, &p.Error, &p.Note); err != nil {
-			rows.Close()
-			return v, err
-		}
-		v.Plans = append(v.Plans, p)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return v, err
-	}
-	sortPlans(v.Plans)
-	for i, p := range v.Plans {
-		idx[[2]string{p.Provider, p.Account}] = i
-	}
-	rows, err = r.p.Query(ctx, `SELECT c.provider, c.account, c.window_id, coalesce(c.window_seconds, 0), c.used_pct, c.remaining_pct,
-		c.resets_at, c.elapsed, c.stale, c.last_observed, p.pace
-		FROM usage_current c LEFT JOIN usage_pace p USING (provider, account, window_id)`)
-	if err != nil {
-		return v, err
-	}
-	for rows.Next() {
-		var prov, acct string
-		var w PlanWindow
-		var reset *time.Time
-		if err := rows.Scan(&prov, &acct, &w.ID, &w.Seconds, &w.UsedPct, &w.RemainingPct, &reset, &w.Elapsed, &w.Stale, &w.LastObserved, &w.Pace); err != nil {
-			rows.Close()
-			return v, err
-		}
-		w.ResetsAt = deref(reset)
-		if i, ok := idx[[2]string{prov, acct}]; ok {
-			v.Plans[i].Windows = append(v.Plans[i].Windows, w)
-		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return v, err
-	}
-	for i := range v.Plans {
-		ws := v.Plans[i].Windows
-		sort.SliceStable(ws, func(a, b int) bool { return windowRank(ws[a].ID) < windowRank(ws[b].ID) })
-	}
-	rows, err = r.p.Query(ctx, `SELECT provider, account, host, host_online, active, coalesce(slot, 0), auth_source,
-		status, error, note, observed_at, received_at, login_expires_at, incident_reason, incident_message
-		FROM plan_host_auth
-		WHERE NOT EXISTS (SELECT 1 FROM provider_plan_settings ps WHERE ps.provider = plan_host_auth.provider AND NOT ps.enabled)
-		ORDER BY provider, account, active DESC, host`)
-	if err != nil {
-		return v, err
-	}
-	for rows.Next() {
-		var prov, acct string
-		var h PlanHost
-		var obs, exp *time.Time
-		if err := rows.Scan(&prov, &acct, &h.Host, &h.Online, &h.Active, &h.Slot, &h.AuthSource,
-			&h.Status, &h.Error, &h.Note, &obs, &h.ReceivedAt, &exp, &h.IncidentReason, &h.IncidentMessage); err != nil {
-			rows.Close()
-			return v, err
-		}
-		h.ObservedAt = deref(obs)
-		h.LoginExpiresAt = deref(exp)
-		if i, ok := idx[[2]string{prov, acct}]; ok {
-			v.Plans[i].Hosts = append(v.Plans[i].Hosts, h)
-		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return v, err
-	}
-	rows, err = r.p.Query(ctx, `SELECT host || ': ' || provider || ': ' || error FROM usage_sources
-		WHERE account = '' AND NOT ok AND received_at > now() - interval '`+recent+`'
-		AND NOT EXISTS (SELECT 1 FROM provider_plan_settings ps WHERE ps.provider=usage_sources.provider AND NOT ps.enabled) ORDER BY host, provider`)
-	if err != nil {
-		return v, err
-	}
-	v.Problems, err = pgx.CollectRows(rows, pgx.RowTo[string])
-	return v, err
-}
-
-func sortPlans(ps []Plan) {
-	sort.SliceStable(ps, func(i, j int) bool {
-		a, b := ps[i], ps[j]
-		if oa, ob := order(a.Provider), order(b.Provider); oa != ob {
-			return oa < ob
-		}
-		if a.Slot != b.Slot {
-			return a.Slot < b.Slot
-		}
-		return a.Label < b.Label
-	})
-}
-
-func order(provider string) int {
-	if o, ok := providerOrder[provider]; ok {
-		return o
-	}
-	return len(providerOrder)
-}
-
-// windowRank puts a login's own windows first, the week before the short one, then pools by name.
-func windowRank(id string) string {
-	switch id {
-	case "7d":
-		return "0"
-	case "5h":
-		return "1"
-	}
-	return "2" + id
+	return plans.List(ctx, r.p)
 }
 
 type Point struct {

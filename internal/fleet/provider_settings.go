@@ -2,47 +2,28 @@ package fleet
 
 import (
 	"context"
-	"fmt"
-	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/plans"
 )
 
 // DisabledProviderError is a terminal launch refusal, not a transient host failure.
-type DisabledProviderError struct{ Provider string }
-
-func (e *DisabledProviderError) Error() string {
-	return fmt.Sprintf("provider %s is disabled", e.Provider)
-}
+type DisabledProviderError = plans.DisabledProviderError
 
 // DisabledProviders reads deployment plan policy; installed CLIs do not imply paid subscriptions.
-func DisabledProviders(ctx context.Context, q interface {
-	Query(context.Context, string, ...any) (pgx.Rows, error)
-}) ([]string, error) {
-	rows, err := q.Query(ctx, `SELECT provider FROM provider_plan_settings WHERE NOT enabled ORDER BY provider`)
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectRows(rows, pgx.RowTo[string])
+func DisabledProviders(ctx context.Context, q plans.Querier) ([]string, error) {
+	return plans.DisabledProviders(ctx, q)
 }
 
 // ProviderRule overrides legacy model lists in saved instructions without rewriting history.
 func ProviderRule(providers []string) string {
-	if len(providers) == 0 {
-		return ""
-	}
-	return "Subscription policy: these providers are disabled: " + strings.Join(providers, ", ") + ". Do not select, suggest or launch them, including through paseo or sub-agents. This overrides any model lists in saved workflow instructions. Pass this policy to every worker."
+	return plans.ProviderRule(providers)
 }
 
 // CheckProvider refuses provider if it is one of disabled (from DisabledProviders).
 func CheckProvider(disabled []string, provider string) error {
-	for _, p := range disabled {
-		if strings.EqualFold(strings.TrimSpace(provider), p) {
-			return &DisabledProviderError{Provider: p}
-		}
-	}
-	return nil
+	return plans.CheckProvider(disabled, provider)
 }
 
 // checkCommandProvider refuses a command that would start or resume work on a disabled provider.
