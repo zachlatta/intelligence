@@ -1651,6 +1651,11 @@ host keys as a bearer token):
   telemetry is open), `cpuPct`, `memPct`, `memPeakPct`, `loadPerCpu`, `reservedMemoryBytes` (a hard
   free-memory floor that blocks steady, peak, and solo admission whenever projected free RAM would
   drop below it), `reservedCpus` (minimum free logical CPUs kept for non-workflow work), and `note`.
+- **Hard guardrails vs. priority bypass**: on hosts with `maxConcurrentRuns`, `reservedMemoryBytes`,
+  or `reservedCpus` overrides configured, those hard guardrails are enforced even for
+  immediate-priority and started-by-hand runs (**Start now** answers 409 while they would be
+  breached), guaranteeing headroom for co-located workloads. Hosts without those overrides keep
+  their existing immediate and started-by-hand bypass behavior unchanged.
 - **Visibility and logging**: active overrides appear on each host card on `/hosts` and in
   `workflow_runs.queue_reason` when an override holds a run (for example `host override reserves
   4.0 GiB` or `concurrency 2 of 2 active runs (host override)`). Every admission decision (`admit`,

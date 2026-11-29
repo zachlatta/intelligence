@@ -875,10 +875,10 @@ func (e *Engine) startRunWithDepsTx(ctx context.Context, tx pgx.Tx, account int6
 			return err
 		}
 		var why string
-		if priority != PriorityImmediate { // immediate skips the queue and the host's capacity
+		if priority != PriorityImmediate { // immediate skips normal queue thresholds
 			why, err = e.room(ctx, tx, host, "", repo, estimate)
-		} else { // but not a host that is away (an intermittent one, asleep)
-			why, err = e.hostAway(ctx, tx, host)
+		} else { // but not an away host or hard per-host headroom/concurrency overrides
+			why, err = e.roomImmediate(ctx, tx, host, "", repo, estimate)
 		}
 		if err != nil {
 			return err
@@ -1397,9 +1397,11 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 		why := ""
 		if !r.skipsQueue() {
 			why, err = e.room(ctx, tx, r.Host, r.ID, repo, estimate)
-			if err != nil {
-				return "", err
-			}
+		} else {
+			why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, repo, estimate)
+		}
+		if err != nil {
+			return "", err
 		}
 		if why != "" {
 			if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status='queued', queue_reason=$2, pending_command=NULL,
@@ -1832,7 +1834,7 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 		}
 		var why string
 		if r.skipsQueue() {
-			why, err = e.hostAway(ctx, tx, r.Host)
+			why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory)
 		} else {
 			why, err = e.roomFor(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory, true)
 		}

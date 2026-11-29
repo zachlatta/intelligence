@@ -334,7 +334,7 @@ func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 			}
 			var why string
 			if r.skipsQueue() {
-				why, err = e.hostAway(ctx, tx, r.Host)
+				why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory)
 			} else {
 				why, err = e.roomFor(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory, true)
 			}

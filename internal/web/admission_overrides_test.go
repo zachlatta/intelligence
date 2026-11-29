@@ -2,11 +2,13 @@ package web
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -182,6 +184,163 @@ func TestHostAdmissionOverridePrecedenceAndReservedFloorEndToEnd(t *testing.T) {
 	reason1b := runField(t, h, run1b, "queue_reason").(string)
 	if !strings.Contains(reason1b, "concurrency 1 of 1") || !strings.Contains(reason1b, "host override") {
 		t.Fatalf("2nd run queue_reason = %q, want concurrency override", reason1b)
+	}
+}
+
+func TestImmediateAndStartedByHandRespectHardOverrides(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Minute)}
+	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.Now = clock.Now; c.QueueInterval = time.Hour })
+
+	sendReport(t, h, wfReport())
+	rep2 := wfReport()
+	rep2.Name = "host-2"
+	sendReport(t, h, rep2)
+	b1 := openStream(t, h, "host-1")
+	b2 := openStream(t, h, "host-2")
+
+	// Immediate workflows on host-1 (hard overrides) and host-2 (no overrides).
+	immDef1 := workflow.Starting
+	immDef1.Priority = workflow.PriorityImmediate
+	immDef1.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	wfImm1 := createWorkflow(t, h, immDef1)
+
+	immDef2 := immDef1
+	immDef2.Host = "host-2"
+	wfImm2 := createWorkflow(t, h, immDef2)
+
+	// Set hard overrides on host-1: 4 GiB reserved RAM, 2 reserved CPUs, max 1 concurrent run.
+	ovBody := `{"maxConcurrentRuns":1,"reservedMemoryBytes":4294967296,"reservedCpus":2}`
+	if rec := call(t, h, http.MethodPut, "/api/hosts/host-1/admission", ovBody, sameOriginFetch); rec.Code != http.StatusNoContent {
+		t.Fatalf("PUT admission override = %d %s", rec.Code, rec.Body)
+	}
+
+	// Both hosts report 16 GiB RAM, 6 GiB free (4 GiB peak leaves 2 GiB < 4 GiB floor) and 92% CPU.
+	const g = uint64(1 << 30)
+	now := clock.Now()
+	hostMinuteWithSize(t, b1, now.Add(-time.Minute), 8, 92, 16*g, 6*g)
+	hostMinuteWithSize(t, b2, now.Add(-time.Minute), 8, 92, 16*g, 6*g)
+
+	// host-1 immediate run MUST queue on hard overrides (reserved RAM + reserved CPUs).
+	imm1 := startRun(t, h, wfImm1, "Immediate on guarded host")
+	if s := runField(t, h, imm1, "status"); s != "queued" {
+		t.Fatalf("immediate run on guarded host status = %v, want queued", s)
+	}
+	reason := runField(t, h, imm1, "queue_reason").(string)
+	if !strings.Contains(reason, "4.0 GiB") || !strings.Contains(reason, "2.0 CPUs") || !strings.Contains(reason, "host override") {
+		t.Fatalf("immediate run queue_reason = %q, want reserved RAM + CPU host override", reason)
+	}
+
+	// StartNow (started-by-hand) on host-1 MUST also be refused (409) while hard overrides hold.
+	if rec := call(t, h, http.MethodPost, "/api/workflow-runs/"+imm1+"/start", `{}`, sameOriginFetch); rec.Code != http.StatusConflict {
+		t.Fatalf("StartNow breaching hard overrides = %d %s, want 409", rec.Code, rec.Body)
+	}
+
+	// Even if a queued run is already marked started_by_hand, startNext must hold it while
+	// hard overrides are violated (sending a fresh busy minute triggers startNext).
+	ownerExec(t, d, "UPDATE workflow_runs SET started_by_hand = true WHERE id = $1", imm1)
+	hostMinuteWithSize(t, b1, now, 8, 92, 16*g, 6*g)
+	if s := runField(t, h, imm1, "status"); s != "queued" {
+		t.Fatalf("started_by_hand run should remain queued while hard overrides hold, got %v", s)
+	}
+
+	// host-2 has NO overrides: immediate run bypasses the 92% CPU / memory load immediately!
+	imm2 := startRun(t, h, wfImm2, "Immediate on default host")
+	if s := runField(t, h, imm2, "status"); s == "queued" {
+		t.Fatalf("immediate run on default host should bypass load, but queued: %v", runField(t, h, imm2, "queue_reason"))
+	}
+
+	// Once host-1 has headroom (20% CPU, 12 GiB free), imm1 dequeues and starts; a 2nd immediate
+	// run then queues on max_concurrent_runs=1!
+	clock.Add(time.Minute)
+	hostMinuteWithSize(t, b1, clock.Now(), 8, 20, 16*g, 12*g)
+	if s := runField(t, h, imm1, "status"); s == "queued" {
+		t.Fatalf("imm1 should dequeue once headroom returns, still queued: %v", runField(t, h, imm1, "queue_reason"))
+	}
+	imm1b := startRun(t, h, wfImm1, "Second immediate hits maxConcurrentRuns")
+	if s := runField(t, h, imm1b, "status"); s != "queued" {
+		t.Fatalf("2nd immediate run with maxConcurrentRuns=1 status = %v, want queued", s)
+	}
+	if r := runField(t, h, imm1b, "queue_reason").(string); !strings.Contains(r, "concurrency 1 of 1") || !strings.Contains(r, "host override") {
+		t.Fatalf("2nd immediate run queue_reason = %q, want concurrency host override", r)
+	}
+}
+
+func TestRealAdmissionDecisionsEmitLogs(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Minute)}
+	var mu sync.Mutex
+	var logs []string
+	h := newServer(t, d, d.Owner, "v", func(c *Config) {
+		c.Now = clock.Now
+		c.QueueInterval = time.Hour
+		c.AdmissionLogf = func(format string, args ...any) {
+			mu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			mu.Unlock()
+		}
+	})
+
+	sendReport(t, h, wfReport())
+	b := openStream(t, h, "host-1")
+	wfNorm := fixedWorkflow(t, h)
+	immDef := workflow.Starting
+	immDef.Priority = workflow.PriorityImmediate
+	immDef.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	wfImm := createWorkflow(t, h, immDef)
+
+	// 1) Immediate creation admitted on default host -> logs decision=admit overrides=none.
+	const g = uint64(1 << 30)
+	now := clock.Now()
+	hostMinuteWithSize(t, b, now.Add(-time.Minute), 8, 20, 32*g, 24*g)
+	_ = startRun(t, h, wfImm, "Immediate admit")
+
+	// 2) Set override (reserved 4 GiB) and tight memory -> normal run queues (decision=queue),
+	//    another busy minute holds it in startNext (decision=hold), and clearing the override
+	//    dequeues it in startNext (decision=dequeue).
+	if rec := call(t, h, http.MethodPut, "/api/hosts/host-1/admission", `{"reservedMemoryBytes":4294967296}`, sameOriginFetch); rec.Code != http.StatusNoContent {
+		t.Fatalf("PUT override = %d %s", rec.Code, rec.Body)
+	}
+	hostMinuteWithSize(t, b, now, 8, 20, 32*g, 10*g)
+	queued := startRun(t, h, wfNorm, "Queued by reserved floor")
+	clock.Add(time.Minute)
+	hostMinuteWithSize(t, b, clock.Now(), 8, 20, 32*g, 10*g) // triggers startNext -> decision=hold
+	if rec := call(t, h, http.MethodDelete, "/api/hosts/host-1/admission", "", sameOriginFetch); rec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE override = %d %s", rec.Code, rec.Body)
+	} // triggers startNext -> decision=dequeue
+
+	mu.Lock()
+	snapshot := append([]string(nil), logs...)
+	mu.Unlock()
+
+	has := func(subs ...string) bool {
+		for _, line := range snapshot {
+			ok := true
+			for _, s := range subs {
+				if !strings.Contains(line, s) {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				return true
+			}
+		}
+		return false
+	}
+	if !has("workflow admission:", "host=host-1", "decision=admit", "overrides=none", "immediate priority") {
+		t.Errorf("missing immediate admit log in:\n%s", strings.Join(snapshot, "\n"))
+	}
+	if !has("workflow admission:", "host=host-1", "decision=queue", "overrides=reserve_mem=4.0GiB", "4.0 GiB") {
+		t.Errorf("missing queue log with override summary in:\n%s", strings.Join(snapshot, "\n"))
+	}
+	if !has("workflow admission:", "host=host-1", "run="+queued, "decision=hold", "overrides=reserve_mem=4.0GiB") {
+		t.Errorf("missing hold log for queued run in:\n%s", strings.Join(snapshot, "\n"))
+	}
+	if !has("workflow admission:", "host=host-1", "run="+queued, "decision=dequeue", "overrides=none") {
+		t.Errorf("missing dequeue log for queued run in:\n%s", strings.Join(snapshot, "\n"))
 	}
 }
 

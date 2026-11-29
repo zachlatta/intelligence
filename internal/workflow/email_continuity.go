@@ -57,9 +57,11 @@ func (e *Engine) ContinueEmailTx(ctx context.Context, tx pgx.Tx, account int64, 
 	var why string
 	if priority != PriorityImmediate {
 		why, err = e.room(ctx, tx, r.Host, "", r.Repo, estimate)
-		if err != nil {
-			return "", false, err
-		}
+	} else {
+		why, err = e.roomImmediate(ctx, tx, r.Host, "", r.Repo, estimate)
+	}
+	if err != nil {
+		return "", false, err
 	}
 	status := FindingProject
 	if why != "" {
@@ -156,6 +158,8 @@ func (e *Engine) emailContinued(ctx context.Context, tx pgx.Tx, r run, c fleet.C
 		var err error
 		if !r.skipsQueue() {
 			why, err = e.room(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory)
+		} else {
+			why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory)
 		}
 		if err != nil {
 			return err

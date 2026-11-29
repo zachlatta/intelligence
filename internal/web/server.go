@@ -76,6 +76,8 @@ type Config struct {
 	// workflow.QueueEvery), on every host minute and whenever a run ends.
 	QueueLimits   *workflow.Limits
 	QueueInterval time.Duration
+	// AdmissionLogf overrides the workflow engine's admission decision logger (tests).
+	AdmissionLogf func(format string, args ...any)
 	// VAPID enables Web Push notifications (VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, VAPID_SUBJECT).
 	// Unset turns Web Push off cleanly. PushHTTP overrides the HTTP client used to post pushes (tests).
 	VAPID    *webpush.VAPID
@@ -188,6 +190,7 @@ func newHandler(cfg Config, workers bool) http.Handler {
 	a.wf.Notify = cfg.HostAlerts
 	a.wf.NotifyAccount = cfg.PDWAccount
 	a.wf.SecretBox = cfg.SecretBox
+	a.wf.Logf = cfg.AdmissionLogf
 	if cfg.QueueLimits != nil {
 		a.wf.Limits = *cfg.QueueLimits
 	}

@@ -205,3 +205,64 @@ func TestAdmissionDecisionLoggingFormat(t *testing.T) {
 		t.Fatalf("unexpected admission log: %q", logs[0])
 	}
 }
+
+func TestFitsHardEnforcesGuardrailsOnlyWhenOverridden(t *testing.T) {
+	const g = int64(1 << 30)
+	base := DefaultLimits()
+
+	// Without per-host hard guardrails, fitsHard allows immediate/by-hand runs even when normal
+	// CPU/memory/load limits are exceeded.
+	cpuHigh := 95.0
+	noOverride := capacity{
+		host:      "default-1",
+		limits:    base,
+		overrides: overrideFlags{summary: "none"},
+		cpuRun:    10,
+		m:         minute{MemTotal: 16 * g, MemMin: g, CPUs: 8, CPU: &cpuHigh},
+	}
+	if got := noOverride.fitsHard(candidate{Memory: 4 * g, Repo: "/w/app"}); got != "" {
+		t.Fatalf("host without hard overrides should keep immediate bypass, got: %q", got)
+	}
+
+	// With hard overrides (reserved_memory_bytes, reserved_cpus, max_concurrent_runs), fitsHard
+	// blocks immediate/by-hand runs that would breach any of them.
+	limits, ov := applyHostOverride(base, &HostAdmissionOverride{
+		MaxConcurrentRuns:   ptrInt(1),
+		ReservedMemoryBytes: ptrInt64(4 * g),
+		ReservedCPUs:        ptrFloat(2),
+	})
+	cpuBusy := 66.0
+	guarded := capacity{
+		host:      "overflow-1",
+		limits:    limits,
+		overrides: ov,
+		cpuRun:    10,
+		m:         minute{MemTotal: 16 * g, MemMin: 6 * g, CPUs: 8, CPU: &cpuBusy},
+		runs:      []hostRun{{ID: "r1", Active: true, Estimate: g, Resident: g}},
+	}
+	got := guarded.fitsHard(candidate{ID: "r2", Memory: 4 * g, Repo: "/w/app"})
+	for _, want := range []string{"concurrency 1 of 1", "2.0 CPUs", "4.0 GiB", "host override"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("fitsHard missing %q in %q", want, got)
+		}
+	}
+
+	// Once headroom and concurrency are within guardrails, fitsHard allows immediate/by-hand even
+	// if soft percentage thresholds (e.g. cpu_pct=50) would have queued a normal run.
+	softAndHard, ovSoft := applyHostOverride(base, &HostAdmissionOverride{
+		CPUPct:              ptrFloat(50),
+		ReservedMemoryBytes: ptrInt64(4 * g),
+		ReservedCPUs:        ptrFloat(2),
+	})
+	cpuMid := 55.0 // above 50% cpu_pct, but 8*(1-0.65)=2.8 >= 2.0 reserved CPUs
+	guardedOK := capacity{
+		host:      "overflow-1",
+		limits:    softAndHard,
+		overrides: ovSoft,
+		cpuRun:    10,
+		m:         minute{MemTotal: 16 * g, MemMin: 9 * g, CPUs: 8, CPU: &cpuMid},
+	}
+	if got := guardedOK.fitsHard(candidate{Memory: 4 * g, Repo: "/w/app"}); got != "" {
+		t.Fatalf("fitsHard should admit when hard guardrails are satisfied, got: %q", got)
+	}
+}

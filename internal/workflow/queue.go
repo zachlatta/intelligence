@@ -63,6 +63,14 @@ func (f overrideFlags) any() bool {
 	return f.maxConcurrentRuns || f.cpuPct || f.memPct || f.memPeakPct || f.loadPerCPU || f.reservedMemory || f.reservedCPUs
 }
 
+// hasHardGuardrails reports whether this host has any non-bypassable headroom or concurrency
+// overrides (max_concurrent_runs, reserved_memory_bytes, or reserved_cpus > 0).
+func (f overrideFlags) hasHardGuardrails(l Limits) bool {
+	return (f.maxConcurrentRuns && l.MaxConcurrentRuns > 0) ||
+		(f.reservedMemory && l.ReservedMemoryBytes > 0) ||
+		(f.reservedCPUs && l.ReservedCPUs > 0)
+}
+
 func (f overrideFlags) logSummary() string {
 	if f.summary == "" {
 		return "none"
@@ -270,11 +278,23 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host string) (*cap
 		}
 		c.hold = fmt.Sprintf("%s has no room yet: waiting for %s to report again (last measured %s)",
 			host, host, c.m.At.UTC().Format(time.RFC3339))
+		if l.MaxConcurrentRuns > 0 {
+			c.runs, err = loadActiveRuns(ctx, tx, host)
+			if err != nil {
+				return nil, err
+			}
+		}
 		return c, nil
 	}
 	if c.m.At.Before(now.Add(-l.Fresh)) {
 		c.hold = fmt.Sprintf("%s has no room yet: waiting for a fresh measurement from %s (its newest is from %s)",
 			host, host, c.m.At.UTC().Format(time.RFC3339))
+		if l.MaxConcurrentRuns > 0 {
+			c.runs, err = loadActiveRuns(ctx, tx, host)
+			if err != nil {
+				return nil, err
+			}
+		}
 		return c, nil
 	}
 	if err := tx.QueryRow(ctx, `SELECT cpu_pct_per_run, load_per_cpu_per_run FROM host_run_footprint WHERE host = $1`,
@@ -525,6 +545,109 @@ func (c *capacity) fits(k candidate, alone bool) string {
 	return c.host + " is near capacity: " + strings.Join(why, "; ")
 }
 
+// fitsHard checks only the non-bypassable per-host guardrails (host away, plus per-host
+// max_concurrent_runs, reserved_memory_bytes, and reserved_cpus overrides) for immediate-priority
+// and started-by-hand runs. Hosts without hard overrides keep their existing bypass behavior.
+func (c *capacity) fitsHard(k candidate) string {
+	if c.away != "" {
+		return c.away
+	}
+	l, m := c.limits, c.m
+	if !c.overrides.hasHardGuardrails(l) {
+		return ""
+	}
+	var started, active int
+	var usedBytes, starts, ownResident float64
+	var peaks []float64
+	usedBytes = float64(m.MemTotal - m.MemMin)
+	for _, r := range c.runs {
+		if r.ID == k.ID {
+			ownResident = float64(r.Resident)
+			continue
+		}
+		if r.Waiting {
+			usedBytes -= float64(r.ParkedResident)
+			continue
+		}
+		if !r.Active {
+			continue
+		}
+		active++
+		if r.Starting {
+			started++
+		}
+		headroom := float64(max(r.Estimate-r.Resident, 0))
+		if r.Reserving {
+			start := min(headroom, float64(finderMemory))
+			starts += start
+			headroom -= start
+		}
+		peaks = append(peaks, headroom)
+	}
+	var why []string
+	if c.overrides.maxConcurrentRuns && l.MaxConcurrentRuns > 0 && active >= l.MaxConcurrentRuns {
+		why = append(why, fmt.Sprintf("concurrency %d of %d active runs (host override)", active, l.MaxConcurrentRuns))
+	}
+	needsTelemetry := (c.overrides.reservedMemory && l.ReservedMemoryBytes > 0) || (c.overrides.reservedCPUs && l.ReservedCPUs > 0)
+	if needsTelemetry && c.hold != "" {
+		return c.hold
+	}
+	if !c.open && needsTelemetry {
+		kHeadroom := max(float64(k.Memory)-ownResident, 0)
+		kStart := min(kHeadroom, float64(finderMemory))
+		starts += kStart
+		with := "this one"
+		if started > 0 {
+			with = runsWord(started) + " starting and this one"
+		}
+		runs := float64(started + 1)
+		if c.overrides.reservedCPUs && l.ReservedCPUs > 0 && m.CPUs > 0 && m.CPU != nil {
+			p := *m.CPU + runs*c.cpuRun
+			freeCPUs := float64(m.CPUs) * max(0, 100-p) / 100
+			if freeCPUs < l.ReservedCPUs {
+				why = append(why, fmt.Sprintf("CPU %.0f%% now, %s with %s (leaves %.1f of %d CPUs free; host override reserves %.1f CPUs)",
+					*m.CPU, about(p), with, freeCPUs, m.CPUs, l.ReservedCPUs))
+			}
+		}
+		if c.overrides.reservedMemory && l.ReservedMemoryBytes > 0 && m.MemTotal > 0 {
+			usedClamped := max(usedBytes, 0)
+			freeNow := float64(m.MemTotal) - usedClamped
+			slices.SortFunc(peaks, func(a, b float64) int { return cmp.Compare(b, a) })
+			counted := peaks[:min(max(l.MemPeaks, 0), len(peaks))]
+			var othersPeak float64
+			for _, p := range counted {
+				othersPeak += p
+			}
+			peak := kHeadroom - kStart + othersPeak
+			steadyFree := freeNow - starts
+			peakFree := freeNow - starts - peak
+			floor := float64(l.ReservedMemoryBytes)
+			var reason string
+			switch {
+			case steadyFree < floor:
+				reason = fmt.Sprintf("memory %.1f GiB free now, about %.1f GiB free with %s (host override reserves %.1f GiB)",
+					max(freeNow, 0)/(1<<30), max(steadyFree, 0)/(1<<30), with, floor/(1<<30))
+			case peakFree < floor:
+				reason = fmt.Sprintf("memory %.1f GiB free now, about %.1f GiB free %s (host override reserves %.1f GiB)",
+					max(freeNow, 0)/(1<<30), max(peakFree, 0)/(1<<30), peaksWords(len(counted)), floor/(1<<30))
+			}
+			if reason != "" {
+				project := k.Repo
+				if project == "" {
+					project = "this run"
+				}
+				reason += fmt.Sprintf("; needs ~%.1f GiB for %s; %.1f GiB free (%.1f GiB held for active runs' starts and peaks)",
+					float64(k.Memory)/(1<<30), project, float64(m.MemMin)/(1<<30), (starts-kStart+othersPeak)/(1<<30))
+				why = append(why, reason)
+			}
+		}
+	}
+	if len(why) == 0 {
+		return ""
+	}
+	return c.host + " is near capacity: " + strings.Join(why, "; ")
+}
+
 // peaksWords says which peaks the projection counts: the new run's, and n of the runs going.
 func peaksWords(n int) string {
 	switch n {
@@ -601,6 +724,24 @@ func (e *Engine) room(ctx context.Context, tx pgx.Tx, host, candidateID, repo st
 	return e.roomFor(ctx, tx, host, candidateID, repo, memory, false)
 }
 
+// roomImmediate checks only the host's non-bypassable guardrails (away/draining, plus any per-host
+// max_concurrent_runs, reserved_memory_bytes, or reserved_cpus overrides) for immediate-priority
+// and started-by-hand runs, and logs the admission decision.
+func (e *Engine) roomImmediate(ctx context.Context, tx pgx.Tx, host, candidateID, repo string, memory int64) (string, error) {
+	c, err := e.loadCapacity(ctx, tx, host)
+	if err != nil {
+		return "", err
+	}
+	k := candidate{ID: candidateID, Created: e.Now(), Memory: memory, Repo: repo}
+	reason := c.fitsHard(k)
+	if reason == "" {
+		e.logAdmission(host, candidateID, "admit", "immediate priority", c.overrides.logSummary())
+	} else {
+		e.logAdmission(host, candidateID, "queue", reason, c.overrides.logSummary())
+	}
+	return reason, nil
+}
+
 // roomFor is room, with resumeQueued=true when an answered waiting run is re-entering at the front
 // of the queue (ahead of all normal queued runs).
 func (e *Engine) roomFor(ctx context.Context, tx pgx.Tx, host, candidateID, repo string, memory int64, resumeQueued bool) (string, error) {
@@ -652,7 +793,11 @@ func (e *Engine) roomFor(ctx context.Context, tx pgx.Tx, host, candidateID, repo
 	for _, i := range ahead {
 		q := queue[i]
 		if q.skipsQueue() {
-			return logDecision(fmt.Sprintf("%s queued on %s ahead of it", runsWord(len(ahead)), host))
+			qk := candidate{ID: q.ID, Created: created[i], Memory: q.EstimatedMemory, Repo: q.Repo}
+			if c.fitsHard(qk) == "" {
+				return logDecision(fmt.Sprintf("%s queued on %s ahead of it", runsWord(len(ahead)), host))
+			}
+			continue
 		}
 		if q.StartRetryAt != nil {
 			if held, err := e.retryHeld(ctx, tx, q); err != nil || held != "" {
@@ -766,10 +911,15 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 	passed := 0
 	for i := range queue {
 		r := queue[i]
+		k := candidate{ID: r.ID, Created: created[i], Memory: r.EstimatedMemory, Repo: r.Repo}
 		// A queued run started by hand comes first: Start now put it ahead of the queue (it may have
 		// gone back in when it chose its project, before started_by_hand kept it out). Immediate runs
-		// come next, ahead of normal ones.
+		// come next, ahead of normal ones. Both still respect per-host hard headroom/concurrency overrides.
 		if r.Status == Queued && r.StartedByHand {
+			if reason := c.fitsHard(k); reason != "" {
+				reasons[r.ID] = reason
+				continue
+			}
 			pick, why = &r, startedByHand
 			break
 		}
@@ -784,6 +934,10 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 			}
 		}
 		if r.Priority == PriorityImmediate {
+			if reason := c.fitsHard(k); reason != "" {
+				reasons[r.ID] = reason
+				continue
+			}
 			pick, why = &r, "immediate priority, ahead of the queue"
 			break
 		}
@@ -791,7 +945,6 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 			reasons[r.ID] = heldFor(i, host, *holding)
 			continue
 		}
-		k := candidate{ID: r.ID, Created: created[i], Memory: r.EstimatedMemory, Repo: r.Repo}
 		if reason := c.fits(k, false); reason != "" {
 			reasons[r.ID] = reason
 			passed++
@@ -952,13 +1105,15 @@ func (e *Engine) StartNow(ctx context.Context, account int64, runID string) erro
 		if r.Status != Queued && r.StartRetryAt == nil {
 			return conflict("this run is not queued (%s)", strings.ReplaceAll(r.Status, "_", " "))
 		}
-		// Start now overrides the host's load, not its absence: a command for a host that is
-		// away would only wait for it, or expire.
-		if away, err := e.hostAway(ctx, tx, host); err != nil || away != "" {
-			if err != nil {
-				return err
-			}
-			return conflict("%s", away)
+		// Start now overrides normal queue load, not a host's absence or hard per-host
+		// headroom/concurrency guardrails.
+		c, err := e.loadCapacity(ctx, tx, host)
+		if err != nil {
+			return err
+		}
+		if reason := c.fitsHard(candidate{ID: r.ID, Created: e.Now(), Memory: r.EstimatedMemory, Repo: r.Repo}); reason != "" {
+			e.logAdmission(host, r.ID, "hold", reason, c.overrides.logSummary())
+			return conflict("%s", reason)
 		}
 		if r.StartRetryAt != nil {
 			return e.startRetryNow(ctx, tx, r)
@@ -972,6 +1127,7 @@ func (e *Engine) StartNow(ctx context.Context, account int64, runID string) erro
 		if actor := apiActorFrom(ctx); actor.KeyID != "" {
 			why = fmt.Sprintf("started by API key %q, ahead of the queue", actor.KeyName)
 		}
+		e.logAdmission(host, r.ID, "dequeue", why, c.overrides.logSummary())
 		return e.dequeue(ctx, tx, r, why)
 	})
 	if err == nil {

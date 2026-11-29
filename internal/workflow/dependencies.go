@@ -593,7 +593,7 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 	if r.Priority != PriorityImmediate {
 		why, err = e.room(ctx, tx, r.Host, r.ID, repo, estimate)
 	} else {
-		why, err = e.hostAway(ctx, tx, r.Host)
+		why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, repo, estimate)
 	}
 	if err != nil {
 		return err
