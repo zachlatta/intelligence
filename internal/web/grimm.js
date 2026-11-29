@@ -522,6 +522,50 @@ function applyDeltas(deltas) {
   markSupersededReasoning();
   if (stick) scrollBottom(true);
 }
+function reconcileWorkflowAttachments() {
+  const mergedAttachIds = new Set();
+  const byMsg = new Map(); // msgItemId -> [{ proposalId, note }]
+  // Partition S.order into manager turns separated by human messages or dividers.
+  let turnStart = 0;
+  const flushTurn = (from, to) => {
+    const msgs = [];
+    const attaches = [];
+    for (let i = from; i < to; i++) {
+      const it = S.items.get(S.order[i]);
+      if (!it) continue;
+      if (it.kind === "assistant_message") msgs.push({ idx: i, it });
+      else if (it.kind === "workflow_attach") attaches.push({ idx: i, it });
+    }
+    if (!msgs.length || !attaches.length) return;
+    for (const a of attaches) {
+      const pid = (a.it.data && a.it.data.proposalId) || "";
+      if (!pid) continue;
+      // Attach to the next manager message in this turn, or else the last one before it.
+      const nextMsg = msgs.find((m) => m.idx > a.idx) || msgs[msgs.length - 1];
+      if (!nextMsg) continue;
+      mergedAttachIds.add(a.it.item_id);
+      if (!byMsg.has(nextMsg.it.item_id)) byMsg.set(nextMsg.it.item_id, []);
+      byMsg.get(nextMsg.it.item_id).push({ proposalId: pid, note: a.it.body || "" });
+    }
+  };
+  for (let i = 0; i < S.order.length; i++) {
+    const it = S.items.get(S.order[i]);
+    if (it && (it.kind === "human" || it.kind === "divider")) {
+      flushTurn(turnStart, i);
+      turnStart = i + 1;
+    }
+  }
+  flushTurn(turnStart, S.order.length);
+  if (window.grimmRuns && typeof window.grimmRuns.setMessageAttachments === "function") {
+    for (const id of S.order) {
+      const it = S.items.get(id);
+      if (it && it.kind === "assistant_message") {
+        window.grimmRuns.setMessageAttachments(id, byMsg.get(id) || []);
+      }
+    }
+  }
+  return { mergedAttachIds, byMsg };
+}
 function upsertItems(items, reset) {
   items = items || [];
   const stick = reset || (nearBottom() && !loadingOlder);
@@ -548,16 +592,24 @@ function upsertItems(items, reset) {
       return x.at < y.at ? -1 : x.at > y.at ? 1 : a < b ? -1 : a > b ? 1 : 0;
     });
   }
+  const { mergedAttachIds, byMsg } = reconcileWorkflowAttachments();
   const last = lastAssistantID();
   const touched = new Set(items.map((i) => i.item_id));
   if (reset) for (const cid of S.optimistic.keys()) touched.add(cid);
   for (const id of S.order) {
     const it = S.items.get(id);
     let node = S.nodes.get(id);
+    if (mergedAttachIds.has(id)) {
+      if (node) { node.remove(); S.nodes.delete(id); }
+      continue;
+    }
     if (node && !touched.has(id) && it.kind !== "assistant_message") continue;
     if (node && it.kind === "assistant_message" && !touched.has(id)) {
       if (!managerWorking() && S.mdTimers.has(id)) flushMarkdown(id);
       $(".g-md", node)?.classList.toggle("cursor", id === last && managerWorking());
+      if (byMsg.has(id) && window.grimmRuns && typeof window.grimmRuns.syncMessageActions === "function") {
+        window.grimmRuns.syncMessageActions(node, it.body || "", id);
+      }
       continue;
     }
     if (node && it.kind === "assistant_message") {

@@ -485,12 +485,14 @@
   border-left: 3px solid var(--orange);
   border-radius: var(--radius);
   background: var(--panel);
-  padding: .5rem .65rem;
+  padding: .42rem .58rem;
   display: flex;
   flex-direction: column;
-  gap: .4rem;
+  gap: .3rem;
   min-width: 0;
 }
+.gw-inline-card.gw-inline-proposal { border-left-color: var(--link); }
+.gw-attach-note { font-size: 12px; color: var(--fg-2); font-style: italic; }
 .gw-inline-head {
   display: flex;
   align-items: center;
@@ -522,13 +524,15 @@
 .gw-inline-body {
   display: flex;
   flex-direction: column;
-  gap: .35rem;
+  gap: .28rem;
   min-width: 0;
 }
-.gw-inline-card .gw-callout,
-.gw-tray-item .gw-callout {
-  padding: .42rem .52rem;
+.gw-inline-card .gw-callout {
+  padding: .34rem .46rem;
+  gap: .24rem;
 }
+.gw-inline-card .gw-reply-form { gap: .24rem; }
+.gw-inline-card .gw-reply-area { min-height: 1.9rem; padding: .26rem .42rem; font-size: 12.5px; }
 
 .gw-kind-pill {
   display: inline-flex;
@@ -615,9 +619,9 @@
 .gw-tray-body {
   display: flex;
   flex-direction: column;
-  gap: .4rem;
-  padding: .45rem .85rem .5rem;
-  max-height: min(40vh, 320px);
+  gap: .34rem;
+  padding: .38rem .8rem .42rem;
+  max-height: min(36vh, 290px);
   overflow-y: auto;
 }
 .gw-tray-body[hidden] { display: none; }
@@ -627,29 +631,37 @@
   border-left: 3px solid var(--orange);
   border-radius: var(--control-radius);
   background: var(--bg);
-  padding: .34rem .52rem;
+  padding: .3rem .48rem;
   display: flex;
   flex-direction: column;
-  gap: .24rem;
+  gap: .22rem;
   min-width: 0;
 }
 .gw-tray-item.gw-inline-proposal { border-left-color: var(--link); }
-.gw-tray-item .gw-callout { border: 0; background: transparent; padding: 0; gap: .22rem; }
+.gw-tray-item .gw-inline-head { flex-wrap: nowrap; gap: .3rem; }
+.gw-tray-item .gw-inline-title-wrap { flex-wrap: nowrap; overflow: hidden; min-width: 0; flex: 1; }
+.gw-tray-item .gw-inline-title { font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.gw-tray-item .gw-tag-browser { white-space: nowrap; flex: none; }
+.gw-tray-item .gw-link { flex: none; white-space: nowrap; font-size: 11.5px; }
+.gw-tray-item .gw-callout { border: 0; background: transparent; padding: 0; gap: .2rem; }
 .gw-tray-item .gw-callout-head { gap: .3rem; }
-.gw-tray-item .gw-reply-form { gap: .25rem; }
-.gw-tray-item .gw-reply-area { min-height: 1.85rem; padding: .24rem .42rem; font-size: 12px; }
-.gw-tray-note { font-size: 12px; color: var(--fg-2); line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.gw-tray-prefill { display: flex; align-items: center; gap: .35rem; flex-wrap: wrap; font-size: 11.5px; }
-.gw-callout-compact { padding: .42rem .52rem; }
+.gw-tray-item .gw-reply-form { gap: .22rem; }
+.gw-tray-item .gw-reply-area { min-height: 1.75rem; padding: .22rem .4rem; font-size: 12px; }
+.gw-tray-note { font-size: 12px; color: var(--fg-2); line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gw-tray-prefill { display: flex; align-items: center; gap: .32rem; flex-wrap: wrap; font-size: 11.5px; }
+.gw-callout-compact { padding: .34rem .46rem; }
 
 @media (max-width: 720px) {
-  .gw-tray-toggle { padding: .3rem .6rem; font-size: 12px; gap: .35rem; }
-  .gw-tray-body { padding: .3rem .5rem .35rem; gap: .28rem; max-height: 36vh; }
-  .gw-tray-item { padding: .3rem .44rem; gap: .2rem; }
-  .gw-tray-item .gw-inline-head { gap: .22rem; }
-  .gw-tray-item .gw-inline-title { font-size: 12px; }
-  .gw-tray-item .gw-summary { font-size: 11.5px; }
-  .gw-tray-item .gw-reply-area { min-height: 1.75rem; font-size: 12px; }
-  .gw-inline-card { padding: .42rem .52rem; }
+  .gw-tray-toggle { padding: .28rem .55rem; font-size: 12px; gap: .35rem; }
+  .gw-tray-body { padding: .28rem .48rem .32rem; gap: .26rem; max-height: 28vh; }
+  .gw-tray-item { padding: .26rem .42rem; gap: .18rem; }
+  .gw-tray-item .gw-inline-title { font-size: 11.5px; }
+  .gw-tray-item .gw-inline-id { display: none; }
+  .gw-tray-item .gw-summary { font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .gw-tray-item .gw-reply-area { min-height: 1.65rem; font-size: 11.5px; }
+  .gw-inline-card { padding: .36rem .46rem; gap: .24rem; }
+  .gw-inline-card .gw-inline-title { font-size: 12px; }
+  .gw-inline-card .gw-callout { padding: .28rem .38rem; font-size: 12px; }
+  .gw-inline-card .gw-reply-area { min-height: 1.75rem; font-size: 12px; }
   .gw-edit-grid { grid-template-columns: 1fr; }
 }

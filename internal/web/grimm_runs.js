@@ -236,7 +236,7 @@ function renderAskBlock(r, key, opts) {
   if (pf && pf.id) {
     const recText = recommendationLabel(pf.recommendation);
     const matchesDraft = !pf.reply_text || rp.draft === pf.reply_text;
-    if (isTray) {
+    if (isTray || compact) {
       html += `<div class="gw-tray-prefill" data-prefill-id="${esc(pf.id)}">
         <span class="gw-prefill-tag">Grimm</span>
         ${recText ? `<span class="gw-prefill-rec gw-prefill-rec-${esc(pf.recommendation)}">${esc(recText)}</span>` : ""}
@@ -287,8 +287,8 @@ function renderAskBlock(r, key, opts) {
       : "Reply directly to this run…");
 
   html += `<div class="gw-reply-form">
-    ${!isTray && pf && pf.reply_text && !rp.touched ? `<div class="gw-prefill-hint">Prefilled by Grimm — edit before sending.</div>` : ""}
-    <textarea class="gw-reply-area" rows="${isTray ? 1 : 2}" placeholder="${esc(placeholder)}" ${rp.sending ? "disabled" : ""}>${esc(rp.draft)}</textarea>
+    ${!isTray && !compact && pf && pf.reply_text && !rp.touched ? `<div class="gw-prefill-hint">Prefilled by Grimm — edit before sending.</div>` : ""}
+    <textarea class="gw-reply-area" rows="${isTray || compact ? 1 : 2}" placeholder="${esc(placeholder)}" ${rp.sending ? "disabled" : ""}>${esc(rp.draft)}</textarea>
     ${rp.error ? `<div class="gw-err" role="alert">${esc(rp.error)}</div>` : ""}
     <div class="gw-actions">`;
 
@@ -835,7 +835,20 @@ const threadItemsByProposal = new Map();
 const askItemsByKey = new Map();
 const attachItemsByKey = new Map();
 const msgTextById = new Map();
+const msgAttachmentsById = new Map(); // itemId -> [{ proposalId, note }]
 let trayCollapsed = false;
+let trayUserToggled = false;
+
+function isPhoneViewport() {
+  return typeof window.matchMedia === "function" && window.matchMedia("(max-width: 720px)").matches;
+}
+
+function setMessageAttachments(itemId, list) {
+  if (!itemId) return;
+  const cleaned = Array.isArray(list) ? list.filter((x) => x && x.proposalId) : [];
+  if (cleaned.length) msgAttachmentsById.set(itemId, cleaned);
+  else msgAttachmentsById.delete(itemId);
+}
 
 function isSessionArchived() {
   const root = document.getElementById("grimm");
@@ -1207,8 +1220,10 @@ function renderInlineItemHTML(r, scopeKey, opts) {
   const href = r.run_id ? `/workflow-runs/${esc(r.run_id)}` : `/workflow-proposals/${esc(r.proposal_id)}`;
   const repo = r.repo || extractRepoPrefix(r.input || "");
   const isTray = !!(opts && opts.tray);
+  const attachNote = (opts && opts.note) ? String(opts.note).trim() : "";
   const needsBrowserTag = km.cls === "signoff" || km.cls === "secret";
 
+  const noteHTML = attachNote ? `<div class="gw-attach-note">${esc(attachNote)}</div>` : "";
   const inner = !r.run_id
     ? renderProposalInlineBlock(r, scopeKey)
     : renderAskBlock(r, scopeKey, { compact: true, tray: isTray });
@@ -1217,15 +1232,15 @@ function renderInlineItemHTML(r, scopeKey, opts) {
     <div class="gw-inline-head">
       <div class="gw-inline-title-wrap">
         <span class="gw-kind-pill gw-kind-${esc(km.cls)}">${esc(km.label)}</span>
-        <span class="gw-inline-title">${esc(wfName)}${esc(stepSuffix)}</span>
+        <span class="gw-inline-title" title="${esc(wfName + stepSuffix)}">${esc(wfName)}${esc(stepSuffix)}</span>
         ${needsBrowserTag ? `<span class="gw-tag-browser">Zach only</span>` : ""}
         ${km.id ? `<code class="gw-inline-id">${esc(km.id)}</code>` : ""}
-        ${!r.run_id && r.host ? `<code class="gw-host">${esc(r.host)}</code>` : ""}
-        ${!r.run_id && repo ? `<code class="gw-repo" title="${esc(repo)}">${esc(shortRepo(repo))}</code>` : ""}
+        ${!isTray && !r.run_id && r.host ? `<code class="gw-host">${esc(r.host)}</code>` : ""}
+        ${!isTray && !r.run_id && repo ? `<code class="gw-repo" title="${esc(repo)}">${esc(shortRepo(repo))}</code>` : ""}
       </div>
       <a class="gw-link" href="${href}">${r.run_id ? "Run ↗" : "Review ↗"}</a>
     </div>
-    <div class="gw-inline-body">${inner}</div>
+    <div class="gw-inline-body">${noteHTML}${inner}</div>
   </div>`;
 }
 
@@ -1238,25 +1253,43 @@ function wireInlineItem(container, r, scopeKey, rerender) {
   }
 }
 
+function resolveMessagePendingEntries(text, itemId) {
+  const entries = [];
+  const seen = new Set();
+  const attached = itemId ? (msgAttachmentsById.get(itemId) || []) : [];
+  for (const a of attached) {
+    const r = runsByProposal.get(a.proposalId);
+    if (!r || !isNeedsYou(r) || seen.has(r.proposal_id)) continue;
+    seen.add(r.proposal_id);
+    entries.push({ r, note: a.note || "" });
+  }
+  for (const r of findMentionedPending(text || "")) {
+    if (seen.has(r.proposal_id)) continue;
+    seen.add(r.proposal_id);
+    entries.push({ r, note: "" });
+  }
+  return entries;
+}
+
 function syncMessageActions(msgNode, text, itemId) {
   if (!msgNode) return;
   if (itemId) msgTextById.set(itemId, text || "");
   const slot = msgNode.querySelector(".gw-msg-actions");
   if (!slot) return;
-  const mentioned = findMentionedPending(text || "");
-  if (!mentioned.length || isSessionArchived()) {
+  const idPart = itemId || msgNode.dataset.id || "msg";
+  const entries = resolveMessagePendingEntries(text || "", idPart);
+  if (!entries.length || isSessionArchived()) {
     slot.innerHTML = "";
     slot.hidden = true;
     return;
   }
   if (isEditingInside(slot)) return;
-  const idPart = itemId || msgNode.dataset.id || "msg";
-  slot.innerHTML = mentioned.map((r) => renderInlineItemHTML(r, `msg:${idPart}:${r.proposal_id}`, { compact: true })).join("");
+  slot.innerHTML = entries.map((e) => renderInlineItemHTML(e.r, `msg:${idPart}:${e.r.proposal_id}`, { compact: true, note: e.note })).join("");
   slot.hidden = false;
-  for (const r of mentioned) {
-    const scopeKey = `msg:${idPart}:${r.proposal_id}`;
+  for (const e of entries) {
+    const scopeKey = `msg:${idPart}:${e.r.proposal_id}`;
     const card = slot.querySelector(`[data-scope-key="${CSS.escape(scopeKey)}"]`);
-    wireInlineItem(card, r, scopeKey, () => syncMessageActions(msgNode, msgTextById.get(idPart) || text || "", idPart));
+    wireInlineItem(card, e.r, scopeKey, () => syncMessageActions(msgNode, msgTextById.get(idPart) || text || "", idPart));
   }
 }
 
@@ -1353,28 +1386,30 @@ function renderTray() {
     return;
   }
 
+  const collapsed = trayUserToggled ? trayCollapsed : isPhoneViewport();
   trayEl.hidden = false;
-  trayEl.classList.toggle("is-collapsed", trayCollapsed);
+  trayEl.classList.toggle("is-collapsed", collapsed);
   trayEl.innerHTML = `<div class="gw-tray-head">
-      <button type="button" class="gw-tray-toggle" aria-expanded="${trayCollapsed ? "false" : "true"}">
+      <button type="button" class="gw-tray-toggle" aria-expanded="${collapsed ? "false" : "true"}">
         <span class="gw-tray-dot" aria-hidden="true"></span>
         <strong class="gw-tray-title">Needs you (${items.length})</strong>
         <span class="gw-tray-summary">${esc(parts.join(" · "))}</span>
-        <span class="gw-tray-caret" aria-hidden="true">${trayCollapsed ? "▸" : "▾"}</span>
+        <span class="gw-tray-caret" aria-hidden="true">${collapsed ? "▸" : "▾"}</span>
       </button>
     </div>
-    <div class="gw-tray-body"${trayCollapsed ? " hidden" : ""}>
+    <div class="gw-tray-body"${collapsed ? " hidden" : ""}>
       ${items.map((r) => renderInlineItemHTML(r, `tray:${r.proposal_id}`, { compact: true, tray: true })).join("")}
     </div>`;
 
   const toggleBtn = trayEl.querySelector(".gw-tray-toggle");
   if (toggleBtn) {
     toggleBtn.addEventListener("click", () => {
-      trayCollapsed = !trayCollapsed;
+      trayUserToggled = true;
+      trayCollapsed = !collapsed;
       renderTray();
     });
   }
-  if (!trayCollapsed) {
+  if (!collapsed) {
     for (const r of items) {
       const scopeKey = `tray:${r.proposal_id}`;
       const itemNode = trayEl.querySelector(`[data-scope-key="${CSS.escape(scopeKey)}"]`);
@@ -1677,6 +1712,7 @@ window.grimmRuns = {
   renderCard,
   renderAskCard,
   renderAttachCard,
+  setMessageAttachments,
   syncMessageActions,
   findMentionedPending,
   renderTray,

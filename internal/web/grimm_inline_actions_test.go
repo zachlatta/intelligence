@@ -90,9 +90,11 @@ trayEl.hidden = true;
 const msgNodes = [];
 const attachNodes = [];
 
+let phoneViewport = false;
 const sandbox = {
   window: {
     grimmMd: (t) => "<p>" + t + "</p>",
+    matchMedia: (q) => ({ matches: q.includes("720px") ? phoneViewport : false }),
   },
   CSS: { escape: (s) => s },
   document: {
@@ -106,7 +108,11 @@ const sandbox = {
     querySelector() { return null; },
     querySelectorAll(sel) {
       if (sel === ".g-msg.grimm[data-id]") return msgNodes;
-      if (sel.startsWith(".gw-attach-card")) return attachNodes;
+      if (sel.startsWith(".gw-attach-card")) {
+        const m = sel.match(/data-proposal-id="([^"]+)"/);
+        if (m) return attachNodes.filter((n) => n.dataset.proposalId === m[1]);
+        return attachNodes;
+      }
       return [];
     },
   },
@@ -130,6 +136,9 @@ if (typeof api.syncMessageActions !== "function") {
 }
 if (typeof api.renderAttachCard !== "function") {
   throw new Error("missing grimmRuns.renderAttachCard");
+}
+if (typeof api.setMessageAttachments !== "function") {
+  throw new Error("missing grimmRuns.setMessageAttachments");
 }
 
 const propPending = {
@@ -202,7 +211,7 @@ if (mExplicit[0].proposal_id !== propPending.proposal_id || mExplicit[1].proposa
   throw new Error("wrong match order: " + JSON.stringify(mExplicit.map((x) => x.proposal_id)));
 }
 
-// 2. Inline actions rendered under manager message.
+// 2. Inline actions rendered under manager message, including merged workflow_attach items without duplicates.
 const msgNode = makeNode("div", "g-msg grimm");
 msgNode.dataset.id = "t1.5";
 const actionsSlot = makeNode("div", "gw-msg-actions");
@@ -210,20 +219,56 @@ actionsSlot.hidden = true;
 msgNode.append(actionsSlot);
 msgNodes.push(msgNode);
 
-api.syncMessageActions(msgNode, "Proposal f115fabe needs Approve, run c0ffee12 asks a question, and run 27b3ef20 is at sign-off.", "t1.5");
+// Merge structured workflow_attach items (proposal + sign-off) into t1.5; message text mentions proposal + ask (not sign-off).
+api.setMessageAttachments("t1.5", [
+  { proposalId: propPending.proposal_id, note: "Ready for your approval" },
+  { proposalId: signoffWaiting.proposal_id, note: "" },
+]);
+api.syncMessageActions(msgNode, "Proposal f115fabe needs Approve, and run c0ffee12 asks a question.", "t1.5");
 if (actionsSlot.hidden) throw new Error("actionsSlot stayed hidden");
 if (!actionsSlot.innerHTML.includes("Approve &amp; start") || !actionsSlot.innerHTML.includes("Edit") || !actionsSlot.innerHTML.includes("Deny")) {
   throw new Error("missing proposal buttons in message actions: " + actionsSlot.innerHTML);
+}
+if (!actionsSlot.innerHTML.includes("Ready for your approval")) {
+  throw new Error("missing merged attach note in message actions: " + actionsSlot.innerHTML);
 }
 if (!actionsSlot.innerHTML.includes("Send answer") || !actionsSlot.innerHTML.includes("us-east-1")) {
   throw new Error("missing ask reply/prefill in message actions: " + actionsSlot.innerHTML);
 }
 if (!actionsSlot.innerHTML.includes("Approve sign-off") || !actionsSlot.innerHTML.includes("Zach only")) {
-  throw new Error("missing sign-off controls in message actions: " + actionsSlot.innerHTML);
+  throw new Error("missing attached sign-off controls in message actions: " + actionsSlot.innerHTML);
+}
+// Verify proposal was deduplicated (appears once even though both attached AND mentioned in text).
+const propMatches = actionsSlot.innerHTML.match(new RegExp(propPending.proposal_id, "g")) || [];
+const scopeMatches = actionsSlot.innerHTML.match(/data-scope-key="msg:t1\.5:/g) || [];
+if (scopeMatches.length !== 3) {
+  throw new Error("expected exactly 3 deduped inline cards (proposal, signoff, ask), got " + scopeMatches.length);
 }
 
-// 3. Pinned "Needs you (3)" tray populated with all 3 items and buttons inline.
+// 2b. Standalone workflow_attach fallback rendering (when there is no manager message in that turn).
+const attPropNode = api.renderAttachCard({
+  item_id: "m901",
+  kind: "workflow_attach",
+  body: "Standalone proposal attach",
+  data: { proposalId: propPending.proposal_id, workflowName: "Factory Task", targetKind: "proposal" },
+});
+const attSignNode = api.renderAttachCard({
+  item_id: "m902",
+  kind: "workflow_attach",
+  body: "Standalone sign-off attach",
+  data: { proposalId: signoffWaiting.proposal_id, runId: signoffWaiting.run_id, workflowName: "Factory Task", targetKind: "ask", askKind: "signoff" },
+});
+attachNodes.push(attPropNode, attSignNode);
+if (!attPropNode.innerHTML.includes("Approve &amp; start") || !attPropNode.innerHTML.includes("Standalone proposal attach")) {
+  throw new Error("standalone attach proposal card missing controls: " + attPropNode.innerHTML);
+}
+if (!attSignNode.innerHTML.includes("Approve sign-off") || !attSignNode.innerHTML.includes("Zach only")) {
+  throw new Error("standalone attach sign-off card missing controls: " + attSignNode.innerHTML);
+}
+
+// 3. Pinned "Needs you (3)" tray populated with all 3 items and buttons inline on desktop.
 if (trayEl.hidden) throw new Error("trayEl stayed hidden with 3 pending items");
+if (trayEl.classList.contains("is-collapsed")) throw new Error("desktop tray should start expanded");
 if (!trayEl.innerHTML.includes("Needs you (3)")) {
   throw new Error("tray missing Needs you (3): " + trayEl.innerHTML);
 }
@@ -231,7 +276,19 @@ if (!trayEl.innerHTML.includes("Approve &amp; start") || !trayEl.innerHTML.inclu
   throw new Error("tray missing inline buttons: " + trayEl.innerHTML);
 }
 
-// 4. Resolving items updates counts live and clears when all resolved.
+// 3b. On phone viewports (<=720px), tray defaults to compact collapsed bar.
+phoneViewport = true;
+api.renderTray();
+if (!trayEl.classList.contains("is-collapsed") || !trayEl.innerHTML.includes('aria-expanded="false"')) {
+  throw new Error("phone tray should default to collapsed: " + trayEl.className + " " + trayEl.innerHTML);
+}
+if (!trayEl.innerHTML.includes("Needs you (3)")) {
+  throw new Error("collapsed phone tray missing count: " + trayEl.innerHTML);
+}
+phoneViewport = false;
+api.renderTray();
+
+// 4. Resolving items updates counts live, clears message actions, and mutes standalone attach cards.
 api.update([
   { ...propPending, proposal_status: "applied", run_id: "newrun11-1111-4111-8111-111111111111", run_status: "queued" },
   askWaiting,
@@ -243,6 +300,9 @@ if (!trayEl.innerHTML.includes("Needs you (2)")) {
 if (actionsSlot.innerHTML.includes("Approve &amp; start")) {
   throw new Error("resolved proposal button still in message actions");
 }
+if (!attPropNode.className.includes("gw-st-muted") || attPropNode.innerHTML.includes("Approve &amp; start")) {
+  throw new Error("resolved standalone attach card did not mute/clear: " + attPropNode.className + " " + attPropNode.innerHTML);
+}
 
 api.update([
   { ...propPending, proposal_status: "applied", run_id: "newrun11-1111-4111-8111-111111111111", run_status: "running" },
@@ -251,6 +311,9 @@ api.update([
 ]);
 if (!trayEl.hidden) throw new Error("tray did not hide when all items resolved");
 if (!actionsSlot.hidden) throw new Error("message actions slot did not hide when all items resolved");
+if (!attSignNode.className.includes("gw-st-muted") || attSignNode.innerHTML.includes("Approve sign-off")) {
+  throw new Error("resolved standalone sign-off attach card did not mute/clear: " + attSignNode.className + " " + attSignNode.innerHTML);
+}
 
 console.log("OK");
 `
@@ -365,7 +428,7 @@ func TestVerifyGrimmInlineActionsBrowser(t *testing.T) {
 	for _, vp := range []struct {
 		name          string
 		width, height int
-	}{{"desktop", 1280, 860}, {"phone", 390, 844}} {
+	}{{"desktop", 1280, 1280}, {"phone", 390, 844}} {
 		t.Run(vp.name, func(t *testing.T) {
 			h, d := dbServerWithSecrets(t, testSecretBox(t))
 			stream := grimmRig(t, h)
@@ -478,6 +541,15 @@ func TestVerifyGrimmInlineActionsBrowser(t *testing.T) {
 			})
 			if r := call(t, anon(h), "POST", grimm.AgentPath, string(pf3), agentHeaders); r.Code != 200 {
 				t.Fatalf("pf3: %d %s", r.Code, r.Body)
+			}
+
+			// 4. Manager calls `ctl attach` for prop1 and run3 (sign-off) before writing its reply.
+			// These workflow_attach rows must merge into the manager message below without duplicating controls.
+			attCall, _ := json.Marshal(grimm.Call{
+				Verb: "attach", Args: []string{prop1[:8], run3[:8]},
+			})
+			if r := call(t, anon(h), "POST", grimm.AgentPath, string(attCall), agentHeaders); r.Code != 200 {
+				t.Fatalf("ctl attach: %d %s", r.Code, r.Body)
 			}
 
 			// Insert a manager assistant_message into transcript_entries explicitly referencing all 3 items.
