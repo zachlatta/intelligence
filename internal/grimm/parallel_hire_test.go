@@ -61,40 +61,35 @@ func TestParallelAntigravityHiresReturnImmediatelyWithoutHostExecution(t *testin
 
 	const n = 5
 	type result struct {
-		name     string
-		code     int
-		stdout   string
-		stderr   string
-		duration time.Duration
+		name   string
+		code   int
+		stdout string
+		stderr string
 	}
 	results := make([]result, n)
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	for i := range n {
 		name := fmt.Sprintf("worker-%d", i+1)
-		wg.Add(1)
-		go func(idx int, workerName string) {
-			defer wg.Done()
+		wg.Go(func() {
 			<-start
-			t0 := time.Now()
 			var out, errb bytes.Buffer
 			code := CLI(
 				t.Context(),
-				[]string{"ctl", "hire", "--role", "researcher", "--name", workerName, "--provider", "antigravity", "-"},
+				[]string{"ctl", "hire", "--role", "researcher", "--name", name, "--provider", "antigravity", "-"},
 				func(k string) string { return env[k] },
-				strings.NewReader(fmt.Sprintf("Inspect synthetic fixture %d.\n", idx+1)),
+				strings.NewReader(fmt.Sprintf("Inspect synthetic fixture %d.\n", i+1)),
 				&out,
 				&errb,
 				srv.Client(),
 			)
-			results[idx] = result{
-				name:     workerName,
-				code:     code,
-				stdout:   strings.TrimSpace(out.String()),
-				stderr:   strings.TrimSpace(errb.String()),
-				duration: time.Since(t0),
+			results[i] = result{
+				name:   name,
+				code:   code,
+				stdout: strings.TrimSpace(out.String()),
+				stderr: strings.TrimSpace(errb.String()),
 			}
-		}(i, name)
+		})
 	}
 
 	wallStart := time.Now()
@@ -160,18 +155,16 @@ func TestParallelUnnamedAntigravityHiresAssignUniqueNamesAndEnforceCap(t *testin
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	for i := range attempts {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
+		wg.Go(func() {
 			<-start
 			out, err := r.s.AgentCall(t.Context(), nil, r.acct, "host-1", "mgr", Call{
 				Verb:     "hire",
 				Role:     "researcher",
 				Provider: "antigravity",
-				Text:     fmt.Sprintf("Parallel synthetic task %d", idx+1),
+				Text:     fmt.Sprintf("Parallel synthetic task %d", i+1),
 			})
-			results[idx] = result{out: out, err: err}
-		}(i)
+			results[i] = result{out: out, err: err}
+		})
 	}
 
 	wallStart := time.Now()
