@@ -27,7 +27,7 @@ func (e *Engine) recordFailureAlert(ctx context.Context, tx pgx.Tx, r run, errMs
 	_ = tx.QueryRow(ctx, "SELECT task_summary FROM workflow_runs WHERE id = $1", r.ID).Scan(&summary)
 	label := runPushLabel(summary, r.Title)
 	p := failPush(r.Account, r.ID, label, errMsg)
-	e.recordRunNotification(ctx, tx, r.Account, r.ID, "workflow_failed", label, p.msg)
+	p.msg.SuppressAndroidBrowserIfSSE = e.recordRunNotification(ctx, tx, r.Account, r.ID, "workflow_failed", label, p.msg)
 	if e.Push != nil {
 		p.excludeSubs = grimmPhonePushSubs(ctx, tx, r.ID)
 		addPush(ctx, p)

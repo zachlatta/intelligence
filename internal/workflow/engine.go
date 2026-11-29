@@ -1197,7 +1197,7 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 			if err := tx.QueryRow(ctx, "SELECT status, task_summary FROM workflow_runs WHERE id = $1", r.ID).Scan(&newStatus, &summary); err == nil && newStatus == Waiting {
 				label := runPushLabel(summary, r.Title)
 				p := askPush(r.Account, r.ID, label, m.Note)
-				e.recordRunNotification(ctx, tx, r.Account, r.ID, "workflow_ask", label, p.msg)
+				p.msg.SuppressAndroidBrowserIfSSE = e.recordRunNotification(ctx, tx, r.Account, r.ID, "workflow_ask", label, p.msg)
 				if e.Push != nil {
 					p.excludeSubs = grimmPhonePushSubs(ctx, tx, r.ID)
 					addPush(ctx, p)

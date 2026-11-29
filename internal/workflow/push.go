@@ -109,25 +109,41 @@ func grimmPhonePushSubs(ctx context.Context, tx pgx.Tx, runID string) []string {
 	return subs
 }
 
-// hasActiveGrimmSession reports whether runID is linked to an active Grimm session, in which case
-// Grimm itself emits the conversation notification event for that session's bubble.
-func hasActiveGrimmSession(ctx context.Context, tx pgx.Tx, runID string) bool {
-	var exists bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (
-		SELECT 1
-		FROM workflow_proposals p
-		JOIN grimm_workflow_runs g ON g.proposal_id = p.id
-		JOIN grimm_sessions s ON s.id = g.session_id AND s.status = 'active'
-		WHERE p.started_run_id = $1::uuid
-	)`, runID).Scan(&exists); err != nil {
-		return false
+// activeGrimmSessionStatus reports whether runID is linked to an active Grimm session, and
+// whether that session's account has grimm_phone_notifications enabled (in which case Grimm itself
+// emits the conversation bubble event).
+func activeGrimmSessionStatus(ctx context.Context, tx pgx.Tx, runID string) (linked, grimmBubbleEnabled bool) {
+	if err := tx.QueryRow(ctx, `SELECT
+		EXISTS (
+			SELECT 1
+			FROM workflow_proposals p
+			JOIN grimm_workflow_runs g ON g.proposal_id = p.id
+			JOIN grimm_sessions s ON s.id = g.session_id AND s.status = 'active'
+			WHERE p.started_run_id = $1::uuid
+		),
+		EXISTS (
+			SELECT 1
+			FROM workflow_proposals p
+			JOIN grimm_workflow_runs g ON g.proposal_id = p.id
+			JOIN grimm_sessions s ON s.id = g.session_id AND s.status = 'active'
+			JOIN accounts a ON a.id = s.account_id AND a.grimm_phone_notifications = true
+			WHERE p.started_run_id = $1::uuid
+		)`, runID).Scan(&linked, &grimmBubbleEnabled); err != nil {
+		return false, false
 	}
-	return exists
+	return linked, grimmBubbleEnabled
 }
 
-func (e *Engine) recordRunNotification(ctx context.Context, tx pgx.Tx, accountID int64, runID, kind, label string, msg webpush.Message) {
-	if accountID == 0 || hasActiveGrimmSession(ctx, tx, runID) {
-		return
+// recordRunNotification records a standalone workflow bubble event unless the run is linked to an
+// active Grimm session. It returns true ONLY when a bubble event will be emitted (either recorded
+// here cleanly, or delegated to Grimm with grimm_phone_notifications enabled), so callers know
+// whether it is safe to suppress duplicate Android Chrome Web Push.
+func (e *Engine) recordRunNotification(ctx context.Context, tx pgx.Tx, accountID int64, runID, kind, label string, msg webpush.Message) bool {
+	if accountID == 0 {
+		return false
+	}
+	if linked, grimmBubbleEnabled := activeGrimmSessionStatus(ctx, tx, runID); linked {
+		return grimmBubbleEnabled
 	}
 	convTitle := strings.TrimSpace(label)
 	if convTitle == "" {
@@ -144,7 +160,9 @@ func (e *Engine) recordRunNotification(ctx context.Context, tx pgx.Tx, accountID
 		CreatedAt:         e.Now(),
 	}); err != nil {
 		log.Printf("workflow notification event (%s): %v", kind, err)
+		return false
 	}
+	return true
 }
 
 func runPushLabel(summary, title string) string {
@@ -167,11 +185,10 @@ func askPush(accountID int64, runID, label, note string) pendingPush {
 	return pendingPush{
 		accountID: accountID,
 		msg: webpush.Message{
-			Title:                       clipRunes(title, 60),
-			Body:                        clipRunes(cleanPushNote(note), 200),
-			URL:                         "/workflow-runs/" + runID,
-			Tag:                         "run-ask-" + runID,
-			SuppressAndroidBrowserIfSSE: true,
+			Title: clipRunes(title, 60),
+			Body:  clipRunes(cleanPushNote(note), 200),
+			URL:   "/workflow-runs/" + runID,
+			Tag:   "run-ask-" + runID,
 		},
 	}
 }
@@ -184,11 +201,10 @@ func failPush(accountID int64, runID, label, errMsg string) pendingPush {
 	return pendingPush{
 		accountID: accountID,
 		msg: webpush.Message{
-			Title:                       clipRunes(title, 60),
-			Body:                        clipRunes(plainFailureError(errMsg), 200),
-			URL:                         "/workflow-runs/" + runID,
-			Tag:                         "run-failed-" + runID,
-			SuppressAndroidBrowserIfSSE: true,
+			Title: clipRunes(title, 60),
+			Body:  clipRunes(plainFailureError(errMsg), 200),
+			URL:   "/workflow-runs/" + runID,
+			Tag:   "run-failed-" + runID,
 		},
 	}
 }

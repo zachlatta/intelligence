@@ -1,10 +1,19 @@
 package grimm
 
 import (
+	"bytes"
+	"crypto/ecdh"
+	"encoding/base64"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/webpush"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 func TestGrimmReplyEmitsNotificationEventWithoutWebPushSub(t *testing.T) {
@@ -135,5 +144,144 @@ func TestGrimmNotificationEventRespectsAccountSetting(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("notification_events count=%d after re-enabling grimm_phone_notifications, want 1", count)
+	}
+}
+
+func TestGrimmLinkedWorkflowAskAndFailDeliverAndroidWebPushWhenGrimmMuted(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	ctx := t.Context()
+
+	pubB64, privB64, err := webpush.GenerateVAPIDKeys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vapid, err := webpush.ParseVAPID(pubB64, privB64, "mailto:alerts@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var androidHits int
+	pushSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		mu.Lock()
+		androidHits++
+		mu.Unlock()
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer pushSrv.Close()
+
+	store := &webpush.Store{
+		DB:     r.d.Owner,
+		Client: &webpush.Client{VAPID: vapid, HTTP: pushSrv.Client(), Now: r.s.now},
+		Now:    r.s.now,
+	}
+	uaPriv, err := ecdh.P256().GenerateKey(bytes.NewReader(bytes.Repeat([]byte{9}, 64)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	androidSub := webpush.Subscription{
+		Endpoint: pushSrv.URL + "/android-chrome",
+		P256dh:   base64.RawURLEncoding.EncodeToString(uaPriv.PublicKey().Bytes()),
+		Auth:     base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{7}, 16)),
+	}
+	if _, err := store.Upsert(ctx, r.acct, androidSub, "Mozilla/5.0 (Linux; Android 17; Pixel 11 Pro) Chrome/135.0 Mobile Safari/537.36"); err != nil {
+		t.Fatal(err)
+	}
+	// Connect an active Android SSE client with suppress_phone_web_push=true.
+	if err := webpush.UpsertStreamClient(ctx, r.d.Owner, r.acct, "pixel-1", "Pixel 11 Pro", "android", true, r.s.now()); err != nil {
+		t.Fatal(err)
+	}
+
+	wf := workflow.NewEngine(r.d.Owner, r.s.now)
+	wf.Push = store
+	r.s.Workflows = wf
+	r.s.Push = store
+
+	def := workflow.Starting
+	def.Host = "host-1"
+	def.Orchestrator.Provider = "claude"
+	def.Orchestrator.Model = "claude-opus-5-5"
+	def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	def.Steps = []workflow.Step{
+		{ID: "s1", Kind: workflow.KindStep, Title: "Build", Instructions: "build it"},
+	}
+	if _, err := wf.CreateWorkflow(ctx, r.acct, "Deploy App", "Deploy", def); err != nil {
+		t.Fatal(err)
+	}
+	sid, _ := r.startLiveSession("Muted Grimm linked run")
+
+	// Mute Grimm phone notifications BEFORE requesting/running the linked workflow.
+	r.exec(`UPDATE accounts SET grimm_phone_notifications = false WHERE id = $1`, r.acct)
+
+	if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr-1", Call{
+		Verb: "workflow", Args: []string{"request"}, Workflow: "Deploy App", Summary: "Deploy v3", Text: "Deploy v3",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var propID string
+	if err := r.d.Owner.QueryRow(ctx, `SELECT proposal_id::text FROM grimm_workflow_runs WHERE session_id = $1`, sid).Scan(&propID); err != nil {
+		t.Fatal(err)
+	}
+	if err := wf.Decide(ctx, r.acct, propID, "approve"); err != nil {
+		t.Fatal(err)
+	}
+	var runID string
+	if err := r.d.Owner.QueryRow(ctx, `SELECT started_run_id::text FROM workflow_proposals WHERE id = $1`, propID).Scan(&runID); err != nil {
+		t.Fatal(err)
+	}
+	r.exec(`UPDATE workflow_runs SET status = 'running', step = 0 WHERE id = $1`, runID)
+	if err := r.s.Reconcile(ctx, sid); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Linked workflow asks while grimm_phone_notifications=false:
+	// Neither workflow nor Grimm emits a bubble event, so Android Chrome Web Push MUST NOT be suppressed.
+	if _, err := wf.MoveRun(ctx, "host-1", runID, workflow.Move{Move: "ask", Note: "Confirm prod deploy?"}); err != nil {
+		t.Fatalf("wf.MoveRun ask: %v", err)
+	}
+	mu.Lock()
+	askHits := androidHits
+	androidHits = 0
+	mu.Unlock()
+	if askHits != 1 {
+		t.Fatalf("linked workflow ask with grimm_phone_notifications=false: android Web Push hits=%d, want 1", askHits)
+	}
+
+	// 2. Linked workflow fails while grimm_phone_notifications=false:
+	// Neither workflow nor Grimm emits a bubble event, so Android Chrome Web Push MUST NOT be suppressed.
+	r.exec(`UPDATE workflow_runs SET status = 'running' WHERE id = $1`, runID)
+	if _, err := wf.MoveRun(ctx, "host-1", runID, workflow.Move{Move: "fail", Why: "deploy failed"}); err != nil {
+		t.Fatalf("wf.MoveRun fail: %v", err)
+	}
+	mu.Lock()
+	failHits := androidHits
+	androidHits = 0
+	mu.Unlock()
+	if failHits != 1 {
+		t.Fatalf("linked workflow fail with grimm_phone_notifications=false: android Web Push hits=%d, want 1", failHits)
+	}
+
+	var evCount int
+	if err := r.d.Owner.QueryRow(ctx, `SELECT count(*) FROM notification_events WHERE account_id = $1`, r.acct).Scan(&evCount); err != nil {
+		t.Fatal(err)
+	}
+	if evCount != 0 {
+		t.Fatalf("notification_events count=%d while grimm_phone_notifications=false, want 0", evCount)
+	}
+
+	// 3. Re-enable grimm_phone_notifications=true and verify linked workflow ask DOES suppress Android Chrome Web Push
+	// (because Grimm now emits the bubble event).
+	r.exec(`UPDATE accounts SET grimm_phone_notifications = true WHERE id = $1`, r.acct)
+	r.exec(`UPDATE workflow_runs SET status = 'running' WHERE id = $1`, runID)
+	r.later(time.Second)
+	if _, err := wf.MoveRun(ctx, "host-1", runID, workflow.Move{Move: "ask", Note: "Confirm retry?"}); err != nil {
+		t.Fatalf("wf.MoveRun ask (grimm enabled): %v", err)
+	}
+	mu.Lock()
+	suppressedHits := androidHits
+	mu.Unlock()
+	if suppressedHits != 0 {
+		t.Fatalf("linked workflow ask with grimm_phone_notifications=true: android Web Push hits=%d, want 0 (suppressed)", suppressedHits)
 	}
 }
