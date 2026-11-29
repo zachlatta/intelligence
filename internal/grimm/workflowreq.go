@@ -287,6 +287,7 @@ func (s *Service) requestWorkflow(ctx context.Context, account int64, host, agen
 		ReplacesID:          replacesID,
 		ProposedBy:          "grimm:" + sess.ID + ":" + agent,
 		Host:                chosenHost(wfHost, defHost),
+		Repo:                strings.TrimSpace(c.Repo),
 		DependsOn:           afterIDs,
 		DependencyCondition: strings.TrimSpace(c.AfterCondition),
 	})
@@ -1066,7 +1067,7 @@ func (s *Service) UpdateWorkflowRequest(ctx context.Context, account int64, sess
 		var status, op, curSummary, curHost, curRepo, wfName, defHost string
 		var expired bool
 		err = tx.QueryRow(ctx, `SELECT p.status, p.operation, p.expires_at <= $3,
-			p.summary, p.host, coalesce(g.repo, ''),
+			p.summary, p.host, coalesce(nullif(g.repo, ''), p.repo, ''),
 			coalesce(p.before_state->>'name', ''),
 			coalesce(p.before_state->'definition'->>'host', '')
 			FROM workflow_proposals p
@@ -1124,8 +1125,8 @@ func (s *Service) UpdateWorkflowRequest(ctx context.Context, account int64, sess
 			nextHost = chosenHost(wfHost, defHost)
 		}
 
-		if _, err := tx.Exec(ctx, `UPDATE workflow_proposals SET input = $2, summary = $3, host = $4 WHERE id = $1`,
-			proposalID, finalInput, nextSummary, nextHost); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE workflow_proposals SET input = $2, summary = $3, host = $4, repo = $5 WHERE id = $1`,
+			proposalID, finalInput, nextSummary, nextHost, nextRepo); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE grimm_workflow_runs SET repo = $2 WHERE proposal_id = $1`, proposalID, nextRepo); err != nil {

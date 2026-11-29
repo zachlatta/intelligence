@@ -111,7 +111,17 @@ func (e *Engine) retryRunLocked(ctx context.Context, tx pgx.Tx, account int64, f
 	if failed.HostChosen {
 		host = failed.Host
 	}
-	newID, err := e.startRunTx(ctx, tx, account, failed.WorkflowID, failed.Input, host, time.Time{})
+	explicitRepo := strings.TrimSpace(failed.RequestedRepo)
+	if explicitRepo == "" {
+		if err := tx.QueryRow(ctx, `SELECT coalesce(nullif(p.repo, ''), coalesce(g.repo, ''))
+			FROM workflow_proposals p
+			LEFT JOIN grimm_workflow_runs g ON g.proposal_id = p.id
+			WHERE p.started_run_id = $1
+			LIMIT 1`, failed.ID).Scan(&explicitRepo); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return "", err
+		}
+	}
+	newID, err := e.startRunWithDepsTx(ctx, tx, account, failed.WorkflowID, failed.Input, host, explicitRepo, time.Time{}, nil)
 	if err != nil {
 		return "", err
 	}

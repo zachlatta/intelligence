@@ -179,7 +179,7 @@ func (e *Engine) launchRetry(ctx context.Context, tx pgx.Tx, r run, stage, why, 
 	if err != nil {
 		return false, err
 	}
-	if err := checkWorkflowProviders(ctx, tx, r.Def); err != nil {
+	if err := checkWorkflowProviders(ctx, tx, r.Def, r.Status == FindingProject); err != nil {
 		return false, err
 	}
 	// If git worktree add itself failed (no workspace created), give the retry a fresh branch,
