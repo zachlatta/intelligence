@@ -1027,7 +1027,7 @@ function isEditingActiveItemInside(node, activeKeys) {
   const activeEl = document.activeElement;
   const itemNode = activeEl && typeof activeEl.closest === "function" ? activeEl.closest("[data-item-key]") : null;
   if (!itemNode) return true;
-  const k = itemNode.dataset.itemKey || "";
+  const k = itemNode.getAttribute("data-item-key") || "";
   return !!k && activeKeys.has(k);
 }
 
