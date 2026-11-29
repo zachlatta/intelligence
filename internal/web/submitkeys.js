@@ -7,16 +7,16 @@
 // Shift, ⌥ or a held key, and a box with its own ⌘ Enter (the agent chat) that prevents the default.
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Enter" || !(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey || e.isComposing || e.repeat || e.defaultPrevented) return;
-  const box = e.target && e.target.closest && e.target.closest("textarea, input, select, [contenteditable]");
-  const host = box && box.closest("form, [data-submit]");
+  const box = e.target && /** @type {Element} */ (e.target).closest && /** @type {Element} */ (e.target).closest("textarea, input, select, [contenteditable]");
+  const host = /** @type {HTMLElement | null} */ (box && box.closest("form, [data-submit]"));
   if (!host) return;
   e.preventDefault();
   if (host.tagName !== "FORM") {
-    const b = document.querySelector(host.dataset.submit);
+    const b = /** @type {HTMLButtonElement | null} */ (document.querySelector(/** @type {string} */ (host.dataset.submit)));
     if (b && !b.disabled) b.click();
     return;
   }
-  const b = [...host.elements].find((el) => el.type === "submit");
+  const b = /** @type {HTMLButtonElement | undefined} */ ([.../** @type {HTMLFormElement} */ (host).elements].find((el) => /** @type {HTMLButtonElement} */ (el).type === "submit"));
   if (b && b.disabled) return;
-  host.requestSubmit(b);
+  /** @type {HTMLFormElement} */ (host).requestSubmit(b);
 });

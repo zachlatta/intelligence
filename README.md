@@ -2264,7 +2264,7 @@ test.
 ### Type-checking the browser scripts
 
 ```sh
-make typecheck            # TypeScript 7 checks internal/web/*.js (about 0.2 s)
+make typecheck            # TypeScript 7 checks internal/web/*.js, the leaf scripts strictly (about 0.3 s)
 make typecheck-baseline   # shrink the baseline after fixing baselined errors
 ```
 
@@ -2280,6 +2280,13 @@ and message without line numbers. `make typecheck` (`scripts/typecheck.mjs`) fai
 that is not in the baseline. It also fails when a baselined error is gone, until
 `make typecheck-baseline` removes it, so the count only shrinks; `--update` refuses to add
 errors. Fix new errors with JSDoc types, not by growing the baseline.
+
+Files that are clean under `strict` stay so: `tsconfig.strict.json` lists them and checks them
+again with `strict`, `noUncheckedIndexedAccess` and `noImplicitOverride`. No baseline covers that
+project, so any error in a listed file fails `make typecheck`. It lists the leaf scripts
+(`attachments`, `hostalerts`, `localtime`, `logins`, `nav`, `pageload`, `pwa`, `submitkeys`,
+`whatsnew`). Add a file to it once it checks clean, and never take one out. The types are JSDoc
+comments and casts (`/** @type {HTMLElement} */ (x)`), so the served code does not change.
 
 `make typecheck` needs [Bun](https://bun.sh) to install the toolchain (`bun install
 --frozen-lockfile --ignore-scripts` into the git-ignored `node_modules/`); after that Node also
