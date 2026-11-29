@@ -1901,7 +1901,27 @@ redeploy or a restart loses nothing.
   avoid a live verifier's vendor when they can; gemini and muse are never picked.
 - **Only the manager** may hire, message, stop, archive, peek at or wait on workers, or add and
   remove directives; a worker may read the directives and read and post on the bus. The seed
-  directive can be removed only by Zach, on the page.
+  directive can be removed only by Zach, on the page. The one exception is a worker tree (below).
+- **Worker trees**: `ctl hire --budget N` (or `budget` on `POST /api/grimm/sessions/{id}/workers`)
+  gives the new worker a hire budget (`grimm_workers.hire_budget`; 0, the default, keeps it flat).
+  Such a worker may hire sub-workers (`parent` = it, `depth` = its depth + 1); each hire costs 1
+  plus the budget it hands down. A worker may say, peek, result, wait (no names: its live
+  children), stop and archive only its own descendants (`authorize`, a recursive walk of
+  `parent`); directives and workflow requests and changes stay the manager's. Limits: a tree at
+  most `grimm_sessions.max_depth` levels deep (2 by default, at most 3; `maxDepth` on `PUT
+  /api/grimm/sessions/{id}`), 5 live children per worker, 3 hires a minute per worker, and the
+  session cap counts the whole tree, with its last 2 slots kept for the manager. A sub-worker's
+  turn end, and a `result` or `question` it posts to an ancestor, are queued for its parent
+  (`grimm_wakeups.recipient`; `''` is the manager) and sent as one "[Grimm update from your
+  sub-workers]" message once that parent is idle, as for the manager. The manager gets one folded
+  line for each sub-hire, sub-worker question and parent waiting on its children, not a wakeup. A
+  parent with a live descendant, or news addressed to it, is never auto-archived. Archiving a
+  worker archives its subtree, deepest first, and sends their undelivered `result`, `question` and
+  `blocker` news to the nearest live ancestor; `ctl stop <name>` stops only that worker, `--tree`
+  its working descendants too. A worker that is gone or failed hands its live children to its
+  nearest live ancestor (the manager if none is), which is told once. The page shows the team as a
+  tree, each worker's sub-workers indented under it and collapsible. As for the bus, this keeps
+  agents that follow their prompt in their lane; it is not a security boundary.
 - **Live streaming**: the page's stream (`GET /api/grimm/sessions/{id}/stream`) is server-sent
   events woken by the change hub (Postgres `NOTIFY`: `grimm:<id>`, the host's reports
   `agents:<host>`, and each manager's transcript topic), never polled; a transcript update reads

@@ -1,5 +1,13 @@
 [
   {
+    "id": "grimm-worker-trees",
+    "released": "2026-11-29",
+    "title": "Grimm worker trees: workers that hire their own sub-workers",
+    "summary": "Grimm can now give a worker a hire budget (ctl hire --budget N) so it can split a broad task across its own sub-workers. Their results wake that worker instead of the manager, and it reports one combined result. A waiting parent is not auto-archived while its sub-workers run, and archiving it archives them too. The Team tab shows the team as a tree: each worker's sub-workers are indented under it in a section you can collapse.",
+    "media": "grimm-worker-trees.gif",
+    "mediaAlt": "A local demo of the Grimm Team tab showing auth-lead (idle) with 3 sub-workers indented under it, api-review, and docs-lead with 1 sub-worker; the auth-lead subtree collapses to a 3 sub-workers · 2 working line and expands again."
+  },
+  {
     "id": "grimm-track-and-steer-runs",
     "released": "2026-11-29",
     "title": "Grimm can follow, and with your approval steer, runs it did not start",

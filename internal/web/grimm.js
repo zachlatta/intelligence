@@ -1301,18 +1301,67 @@ function workerCard(w) {
   node.setAttribute("aria-label", `${w.name}, ${w.role}, ${status}`);
   return node;
 }
+// Worker trees: a worker with a hire budget can hire sub-workers (parent names who hired it; null
+// is the manager). The live team renders as a tree, each worker's sub-workers indented under it in
+// a collapsible .g-subtree.
+const collapsedTrees = new Set();
+function liveChildrenOf(live) {
+  const names = new Set(live.map((w) => w.name));
+  const kids = new Map();
+  for (const w of live) {
+    const p = w.parent && names.has(w.parent) ? w.parent : "";
+    if (!kids.has(p)) kids.set(p, []);
+    kids.get(p).push(w);
+  }
+  return kids;
+}
+function subtreeOf(kids, name) {
+  const out = [];
+  const walk = (n) => { for (const c of kids.get(n) || []) { out.push(c); walk(c.name); } };
+  walk(name);
+  return out;
+}
+function liveDescendants(name) {
+  return subtreeOf(liveChildrenOf(S.workers.filter((w) => w.status !== "archived")), name);
+}
+function workerNode(w, kids) {
+  const node = el("div", "g-node");
+  node.append(workerCard(w));
+  const children = kids.get(w.name) || [];
+  if (!children.length) return node;
+  const all = subtreeOf(kids, w.name);
+  const working = all.filter((c) => c.status === "running" || c.status === "starting").length;
+  const open = !collapsedTrees.has(w.name);
+  const btn = el("button", "g-subtree-toggle", `${open ? "▾" : "▸"} ${all.length} sub-worker${all.length === 1 ? "" : "s"} · ${working} working`);
+  btn.type = "button";
+  btn.setAttribute("aria-expanded", String(open));
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (collapsedTrees.has(w.name)) collapsedTrees.delete(w.name); else collapsedTrees.add(w.name);
+    renderTeam();
+  });
+  node.append(btn);
+  const sub = el("div", "g-subtree");
+  sub.dataset.parent = w.name;
+  sub.hidden = !open;
+  for (const c of children) sub.append(workerNode(c, kids));
+  node.append(sub);
+  return node;
+}
 function renderTeam() {
   const live = S.workers.filter((w) => w.status !== "archived");
   const arch = S.workers.filter((w) => w.status === "archived");
   const r = $("#g-roster"); r.innerHTML = "";
   if (!live.length) r.append(el("p", "muted small", arch.length ? "No active workers. Archived ones are below." : "No workers yet. Grimm hires them when it needs them."));
-  live.forEach((w) => r.append(workerCard(w)));
+  const kids = liveChildrenOf(live);
+  for (const w of kids.get("") || []) r.append(workerNode(w, kids));
   $("#g-archived").hidden = !arch.length;
   $("#g-archived-count").textContent = `(${arch.length})`;
   const ra = $("#g-roster-archived"); ra.innerHTML = "";
   arch.forEach((w) => ra.append(workerCard(w)));
   const working = live.filter((w) => w.status === "running" || w.status === "starting").length;
-  $("#g-team-summary").textContent = live.length ? `${working} working · ${live.length - working} idle` : "";
+  const nested = live.filter((w) => w.parent && live.some((p) => p.name === w.parent)).length;
+  $("#g-team-summary").textContent = live.length ? `${working} working · ${live.length - working} idle${nested ? ` · ${nested} sub-worker${nested === 1 ? "" : "s"}` : ""}` : "";
   $("#g-team-count").textContent = live.length ? String(live.length) : "";
   if (S.focus) renderFocusHead();
 }
@@ -2154,7 +2203,8 @@ function bindSession() {
   $("#g-focus-stop").addEventListener("click", async () => { closeFocusMenu(); try { const r = await api("POST", `/api/grimm/sessions/${S.id}/workers/${encodeURIComponent(S.focus)}/stop`, {}); toast(r.message); } catch (e) { toast(e.message, true); } });
   $("#g-focus-archive").addEventListener("click", async () => {
     closeFocusMenu();
-    const name = S.focus; if (!name || !confirm(`Archive ${name}? Its files stay.`)) return;
+    const below = S.focus ? liveDescendants(S.focus).length : 0;
+    const name = S.focus; if (!name || !confirm(below ? `Archive ${name}? This also archives its ${below} sub-worker${below === 1 ? "" : "s"}. Files stay.` : `Archive ${name}? Its files stay.`)) return;
     toast(`Archiving ${name}…`);
     try { await api("POST", `/api/grimm/sessions/${S.id}/workers/${encodeURIComponent(name)}/archive`, {}); toast(`Archived ${name}.`); } catch (e) { toast(e.message, true); }
   });
@@ -2835,5 +2885,5 @@ async function initGrimmPush() {
 
 if (root) { bindSession(); initGrimmPush(); } else bindNew();
 // for tests and the console
-window.grimmLabels = { describeTool, grimmCalls, md, statusHTML, parseFileURL, resolveRelativePath, cleanUpdateBody, safeRawBlobType, isPhoneClient, isIOSPhone, isStandalonePWA, openFocus, setFocusTab };
+window.grimmLabels = { describeTool, grimmCalls, md, statusHTML, parseFileURL, resolveRelativePath, cleanUpdateBody, safeRawBlobType, isPhoneClient, isIOSPhone, isStandalonePWA, openFocus, setFocusTab, liveChildrenOf, subtreeOf, workerNode };
 })();

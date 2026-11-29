@@ -966,6 +966,9 @@ func (s *Service) reconcileWorker(ctx context.Context, tx pgx.Tx, sess Session, 
 			if err := s.wake(ctx, tx, sess, w.name, w.name+" failed to start", fmt.Sprintf("%s (%s) failed to start: %s", w.name, w.role, cut(why, 500))); err != nil {
 				return false, err
 			}
+			if err := s.reparentChildren(ctx, tx, sess, w.name); err != nil {
+				return false, err
+			}
 			return true, event(ctx, tx, sess, "intelligence", "worker_failed", "warn", w.name+" failed to start: "+cut(why, 200), map[string]string{"worker": w.name})
 		}
 		return false, nil
@@ -1025,6 +1028,15 @@ func (s *Service) reconcileWorker(ctx context.Context, tx pgx.Tx, sess Session, 
 		if w.resultPosted {
 			return true, set(`result_posted = false`) // it already reported to the manager on the bus
 		}
+		// a parent that ends its turn to wait for its sub-workers is not news: they will wake it
+		waiting, err := s.waitingOnChildren(ctx, tx, sess, w.name)
+		if err != nil {
+			return false, err
+		}
+		if waiting {
+			return true, s.foldUpdate(ctx, tx, sess, "tree:"+w.name, w.name+" is waiting on its sub-workers",
+				fmt.Sprintf("%s ended its turn to wait on its sub-workers: %s", w.name, cut(oneLine(reply), 200)))
+		}
 		shown := strings.TrimSpace(reply)
 		if shown == "" {
 			shown = "(no text reply)"
@@ -1053,11 +1065,15 @@ func (s *Service) reconcileWorker(ctx context.Context, tx pgx.Tx, sess Session, 
 		return true, event(ctx, tx, sess, "intelligence", "worker_resuming", "info", "Resuming "+w.name+"'s session on "+sess.Host, map[string]string{"worker": w.name, "agentId": w.agentID})
 	case w.status == "idle" && w.finishedAt != nil && IdleWorkerArchiveAfter > 0 && s.now().Sub(*w.finishedAt) >= IdleWorkerArchiveAfter:
 		var hasPending bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM grimm_wakeups WHERE session_id = $1 AND worker = $2 AND delivered_at IS NULL)`, sess.ID, w.name).Scan(&hasPending); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM grimm_wakeups WHERE session_id = $1 AND (worker = $2 OR recipient = $2) AND delivered_at IS NULL)`, sess.ID, w.name).Scan(&hasPending); err != nil {
 			return false, err
 		}
 		if hasPending {
 			return false, nil
+		}
+		// a parent waiting on its sub-workers stays, so their results have somewhere to go
+		if parent, err := hasLiveDescendant(ctx, tx, sess.ID, w.name, false); err != nil || parent {
+			return false, err
 		}
 		if w.agentID != "" {
 			if _, err := enqueue(ctx, tx, sess.Host, hostclient.ArchiveAgentKind, hostclient.AgentArgs{AgentID: w.agentID}, commandTTL, s.now()); err != nil {
@@ -1079,8 +1095,22 @@ func (s *Service) markWorkerGone(ctx context.Context, tx pgx.Tx, sess Session, w
 	if err != nil {
 		return err
 	}
-	return set(`status = 'archived', archived_at = $3, gone_at = $3, archive_reason = 'gone', resume_command_id = NULL,
-		last_response = CASE WHEN $4 <> '' THEN $4 ELSE last_response END`, s.now(), reply)
+	if err := set(`status = 'archived', archived_at = $3, gone_at = $3, archive_reason = 'gone', resume_command_id = NULL,
+		last_response = CASE WHEN $4 <> '' THEN $4 ELSE last_response END`, s.now(), reply); err != nil {
+		return err
+	}
+	return s.reparentChildren(ctx, tx, sess, w.name)
+}
+
+// waitingOnChildren reports whether a worker that ended its turn will be woken by its sub-workers:
+// one is still working, or news for it is waiting.
+func (s *Service) waitingOnChildren(ctx context.Context, tx pgx.Tx, sess Session, name string) (bool, error) {
+	var pending bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM grimm_wakeups WHERE session_id = $1 AND recipient = $2 AND delivered_at IS NULL AND wakes_manager)`,
+		sess.ID, name).Scan(&pending); err != nil || pending {
+		return pending, err
+	}
+	return hasLiveDescendant(ctx, tx, sess.ID, name, true)
 }
 
 // aliveSince is when the worker was last known alive: its turn began, its agent started or it
@@ -1104,13 +1134,142 @@ func lastReply(ctx context.Context, tx pgx.Tx, host, agent string) (string, erro
 	return text, err
 }
 
-// flushUpdates wakes an idle manager with the session's pending news, once it has settled for
-// updateDebounceFor(manager.Provider), in one "[Grimm update]" message. When news is still
-// settling it returns the remaining wait so Run can arm a timer instead of waiting for RunEvery.
+// flushUpdates delivers the session's pending news to each recipient: the manager, and every
+// parent worker whose sub-workers have news for it. When news is still settling it returns the
+// shortest remaining wait so Run can arm a timer instead of waiting for RunEvery.
 func (s *Service) flushUpdates(ctx context.Context, tx pgx.Tx, sess Session) (bool, time.Duration, error) {
+	rows, err := tx.Query(ctx, `SELECT DISTINCT u.recipient, coalesce(w.status, '') FROM grimm_wakeups u
+		LEFT JOIN grimm_workers w ON w.session_id = u.session_id AND w.name = u.recipient
+		WHERE u.session_id = $1 AND u.delivered_at IS NULL AND u.recipient <> '' ORDER BY 1`, sess.ID)
+	if err != nil {
+		return false, 0, err
+	}
+	type rc struct{ name, status string }
+	recips, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (rc, error) {
+		var x rc
+		return x, r.Scan(&x.name, &x.status)
+	})
+	if err != nil {
+		return false, 0, err
+	}
+	changed := false
+	var wait time.Duration
+	soonest := func(d time.Duration) {
+		if d > 0 && (wait == 0 || d < wait) {
+			wait = d
+		}
+	}
+	for _, r := range recips {
+		if !liveStatus(r.status) { // gone or failed since: its news goes up the tree
+			moved, err := s.readdressWakeups(ctx, tx, sess, r.name)
+			if err != nil {
+				return false, 0, err
+			}
+			changed = changed || moved
+			continue
+		}
+		ok, d, err := s.flushWorkerUpdates(ctx, tx, sess, r.name)
+		if err != nil {
+			return false, 0, err
+		}
+		changed = changed || ok
+		soonest(d)
+	}
+	ok, d, err := s.flushManagerUpdates(ctx, tx, sess)
+	if err != nil {
+		return false, 0, err
+	}
+	soonest(d)
+	return changed || ok, wait, nil
+}
+
+// flushWorkerUpdates wakes an idle parent worker with its sub-workers' pending news, once it has
+// settled, in one "[Grimm update from your sub-workers]" message.
+func (s *Service) flushWorkerUpdates(ctx context.Context, tx pgx.Tx, sess Session, name string) (bool, time.Duration, error) {
+	w, err := worker(ctx, tx, sess.ID, name)
+	if err != nil || w.AgentID == "" {
+		return false, 0, err
+	}
 	var pending int
 	var newest *time.Time
-	if err := tx.QueryRow(ctx, `SELECT count(*), max(created_at) FROM grimm_wakeups WHERE session_id = $1 AND delivered_at IS NULL AND wakes_manager`, sess.ID).Scan(&pending, &newest); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT count(*), max(created_at) FROM grimm_wakeups WHERE session_id = $1 AND recipient = $2 AND delivered_at IS NULL AND wakes_manager`,
+		sess.ID, name).Scan(&pending, &newest); err != nil {
+		return false, 0, err
+	}
+	if pending == 0 || newest == nil {
+		return false, 0, nil
+	}
+	debounce := updateDebounceFor(w.Provider)
+	if elapsed := s.now().Sub(*newest); elapsed < debounce {
+		return false, debounce - elapsed, nil
+	}
+	var agentStatus string
+	var busy bool
+	if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT status FROM agents WHERE host = $1 AND id = $2), ''),
+		EXISTS (SELECT 1 FROM commands WHERE host = $1 AND kind = 'send_message' AND args->>'agentId' = $2 AND status IN ('queued', 'sent', 'running'))`,
+		sess.Host, w.AgentID).Scan(&agentStatus, &busy); err != nil {
+		return false, 0, err
+	}
+	if agentStatus != "idle" || busy {
+		return false, 0, nil
+	}
+	// as for the manager: news of a sub-worker the parent archived since is dropped, except a
+	// result, question or blocker
+	rows, err := tx.Query(ctx, `SELECT u.id, u.summary, u.detail,
+			coalesce(x.status = 'archived' AND x.gone_at IS NULL AND x.archive_reason <> 'gone' AND u.kind <> ALL($3), false)
+		FROM grimm_wakeups u LEFT JOIN grimm_workers x ON x.session_id = u.session_id AND x.name = u.worker
+		WHERE u.session_id = $1 AND u.recipient = $2 AND u.delivered_at IS NULL ORDER BY u.id`, sess.ID, name, keptKinds)
+	if err != nil {
+		return false, 0, err
+	}
+	type wk struct {
+		id              int64
+		summary, detail string
+		archived        bool
+	}
+	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (wk, error) {
+		var x wk
+		return x, r.Scan(&x.id, &x.summary, &x.detail, &x.archived)
+	})
+	if err != nil {
+		return false, 0, err
+	}
+	var ids, dropped []int64
+	var summaries, details []string
+	for _, u := range list {
+		if u.archived {
+			dropped = append(dropped, u.id)
+			continue
+		}
+		ids = append(ids, u.id)
+		summaries = append(summaries, u.summary)
+		details = append(details, u.detail)
+	}
+	if len(dropped) > 0 {
+		if _, err := tx.Exec(ctx, `UPDATE grimm_wakeups SET dropped = true, delivered_at = $2 WHERE id = ANY($1)`, dropped, s.now()); err != nil {
+			return false, 0, err
+		}
+	}
+	if len(details) == 0 {
+		return len(dropped) > 0, 0, nil
+	}
+	cmdID, err := s.tell(ctx, tx, sess, w, subUpdateText(details))
+	if err != nil {
+		return false, 0, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE grimm_wakeups SET delivered_at = $2, command_id = $3 WHERE id = ANY($1)`, ids, s.now(), cmdID); err != nil {
+		return false, 0, err
+	}
+	return true, 0, event(ctx, tx, sess, "intelligence", "subtree_update", "info", "Woke "+name+": "+cut(strings.Join(summaries, "; "), 200),
+		map[string]any{"worker": name, "summaries": summaries})
+}
+
+// flushManagerUpdates wakes an idle manager with its pending news, once it has settled for
+// updateDebounceFor(manager.Provider), in one "[Grimm update]" message.
+func (s *Service) flushManagerUpdates(ctx context.Context, tx pgx.Tx, sess Session) (bool, time.Duration, error) {
+	var pending int
+	var newest *time.Time
+	if err := tx.QueryRow(ctx, `SELECT count(*), max(created_at) FROM grimm_wakeups WHERE session_id = $1 AND recipient = '' AND delivered_at IS NULL AND wakes_manager`, sess.ID).Scan(&pending, &newest); err != nil {
 		return false, 0, err
 	}
 	if pending == 0 || newest == nil {
@@ -1140,7 +1299,7 @@ func (s *Service) flushUpdates(ctx context.Context, tx pgx.Tx, sess Session) (bo
 			coalesce(w.status = 'archived' AND w.gone_at IS NULL AND w.archive_reason <> 'gone' AND u.kind <> ALL($2), false),
 			u.message_id
 		FROM grimm_wakeups u LEFT JOIN grimm_workers w ON w.session_id = u.session_id AND w.name = u.worker
-		WHERE u.session_id = $1 AND u.delivered_at IS NULL ORDER BY u.id`, sess.ID, keptKinds)
+		WHERE u.session_id = $1 AND u.recipient = '' AND u.delivered_at IS NULL ORDER BY u.id`, sess.ID, keptKinds)
 	if err != nil {
 		return false, 0, err
 	}
