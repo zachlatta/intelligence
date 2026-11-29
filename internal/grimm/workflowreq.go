@@ -1325,6 +1325,10 @@ func queueReasonCategory(reason string) string {
 				if !slices.Contains(dims, "load") {
 					dims = append(dims, "load")
 				}
+			case strings.HasPrefix(p, "concurrency "):
+				if !slices.Contains(dims, "concurrency") {
+					dims = append(dims, "concurrency")
+				}
 			}
 		}
 	} else {

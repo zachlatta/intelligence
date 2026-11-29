@@ -9,6 +9,7 @@ import (
 	"html/template"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -119,6 +120,24 @@ var indexTmpl = template.Must(template.Must(template.New("index").Funcs(localFun
 	"running":        runningAgents,
 	"working":        working,
 	"losesChanges":   losesChanges,
+	"optInt": func(v *int) string {
+		if v == nil {
+			return ""
+		}
+		return strconv.Itoa(*v)
+	},
+	"optFloat": func(v *float64) string {
+		if v == nil {
+			return ""
+		}
+		return strconv.FormatFloat(*v, 'f', -1, 64)
+	},
+	"optGiB": func(v *int64) string {
+		if v == nil {
+			return ""
+		}
+		return strconv.FormatFloat(float64(*v)/(1<<30), 'f', -1, 64)
+	},
 }).Funcs(usageFuncs).Funcs(hostFuncs).Parse(indexHTML)).Parse(planHTML + layoutHTML))
 
 // New returns the app's HTTP handler.
@@ -260,6 +279,8 @@ func newHandler(cfg Config, workers bool) http.Handler {
 	mux.HandleFunc("POST /api/host-enrollments/claim", a.write(a.claimHost))
 	mux.HandleFunc("DELETE /api/hosts/{host}", a.write(a.removeHost))
 	mux.HandleFunc("POST /api/hosts/{host}/intermittent", a.setIntermittentRoute)
+	mux.HandleFunc("PUT /api/hosts/{host}/admission", a.setAdmissionOverrideRoute)
+	mux.HandleFunc("DELETE /api/hosts/{host}/admission", a.clearAdmissionOverrideRoute)
 	mux.HandleFunc("GET "+hostclient.StreamPath("{host}"), stream(a))
 	mux.Handle("GET /api/host/binary/{os}/{arch}", binaries(cfg.BinDir))
 	mux.HandleFunc("GET /install-host", installHostHandler(cfg))
@@ -418,6 +439,10 @@ func homePage(cfg Config, v viewer) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		limits := workflow.DefaultLimits()
+		if cfg.QueueLimits != nil {
+			limits = *cfg.QueueLimits
+		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_ = indexTmpl.Execute(w, map[string]any{
 			"Version":   cfg.Version,
@@ -425,6 +450,7 @@ func homePage(cfg Config, v viewer) http.HandlerFunc {
 			"Hosts":     list,
 			"Plans":     plans,
 			"Resources": res,
+			"Limits":    limits,
 			"Now":       cfg.Now(),
 			"Username":  v.acct.Username,
 		})

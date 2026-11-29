@@ -107,9 +107,11 @@ The hierarchy is hosts > workspaces > agents:
 - `schedules` and `schedule_runs`: each host's Paseo schedules and their runs (below), with the view
   `schedule_status` (each schedule's run counts and newest run). `hosts.schedules_at` and
   `schedules_error` say when the host last listed them, and why it could not.
-- `host_minutes`, `agent_minutes`, `oom_kills`, `host_probes` and `host_filesystems`: each host's
-  resources over time and its filesystems now (below), with the views `host_current`, `host_days`
-  and `agent_days`.
+- `host_minutes`, `agent_minutes`, `oom_kills`, `host_probes`, `host_filesystems` and
+  `host_admission_overrides` (optional per-host workflow queue admission limits and reserved memory/CPU
+  floors, readable by the host's account via RLS): each host's resources over time, its filesystems
+  now (below), and any per-host admission overrides, with the views `host_current`, `host_days` and
+  `agent_days`.
 - `usage_accounts`, `usage_readings`, `usage_active` and `usage_sources`: subscription plans' usage
   over time (below), with the views `usage_current`, `usage_pace`, `usage_cycles` and `usage_totals`.
 - `accounts` (username, argon2id password hash, its role), `sessions` (signed-in browsers; a hash
@@ -1635,6 +1637,29 @@ its `dequeued` event says when it went ahead of runs that needed more room): eve
 seconds, on each minute of resources the host sends, and when a run ends or fails to start. Runs
 already going are never stopped or paused. The queue is rows in Postgres, so it survives restarts.
 
+#### Per-host admission overrides
+
+Hosts can override the global admission defaults without a redeploy via `host_admission_overrides`
+(editable on **Hosts** (`/hosts`) or through `PUT /api/hosts/{host}/admission` and
+`DELETE /api/hosts/{host}/admission`, accepting a signed-in browser session or any of the account's
+host keys as a bearer token):
+
+- **Override precedence**: any `NULL` column inherits the server's global limit (`DefaultLimits` /
+  `WORKFLOW_QUEUE_*`). Any non-`NULL` value overrides the global limit for that host (`0` turns that
+  limit off).
+- **Available fields**: `maxConcurrentRuns` (cap on active workflow runs, enforced even when host
+  telemetry is open), `cpuPct`, `memPct`, `memPeakPct`, `loadPerCpu`, `reservedMemoryBytes` (a hard
+  free-memory floor that blocks steady, peak, and solo admission whenever projected free RAM would
+  drop below it), `reservedCpus` (minimum free logical CPUs kept for non-workflow work), and `note`.
+- **Visibility and logging**: active overrides appear on each host card on `/hosts` and in
+  `workflow_runs.queue_reason` when an override holds a run (for example `host override reserves
+  4.0 GiB` or `concurrency 2 of 2 active runs (host override)`). Every admission decision (`admit`,
+  `queue`, `dequeue`, `hold`) is logged with the host, run ID, active override summary, and reason.
+- **Overflow seed**: migration `20261129T2040_host_admission_overrides` seeds `porygon` (when
+  enrolled) with conservative defaults (`max_concurrent_runs = 2`, `cpu_pct = 70`, `mem_pct = 75`,
+  `mem_peak_pct = 90`, `load_per_cpu = 1.0`, `reserved_memory_bytes = 4 GiB`, `reserved_cpus = 2`)
+  to keep headroom free for computer use, leaving all other hosts unchanged.
+
 ### Activity estimates
 
 The workflow status command records the activity timestamp. Activity lines contain no clock
@@ -2370,7 +2395,12 @@ the account and enrollment routes, the host binaries and the streams (with a hos
 - `GET /api/hosts/{host}/commands/{id}`, optionally `?wait=30s` (at most 1m): the command, after
   waiting until it finishes or the wait is up (woken by its update, not polling). 404 for another
   account's host.
-- `GET /api/hosts`: the same, as JSON.
+- `GET /api/hosts`: the same, as JSON (including any per-host `admissionOverride`).
+- `PUT /api/hosts/{host}/admission` with optional `{"maxConcurrentRuns", "cpuPct", "memPct",
+  "memPeakPct", "loadPerCpu", "reservedMemoryBytes", "reservedCpus", "note"}`: sets per-host workflow
+  queue admission overrides without a redeploy (204; 400 on invalid bounds; 404 outside the
+  account; accepts browser session or host key bearer). `DELETE /api/hosts/{host}/admission` clears
+  the overrides so the host inherits global defaults again (204). Both re-check the queue immediately.
 - `POST /api/accounts` with `{"username", "password"}`: makes an account and signs the browser in
   (201); 409 for a taken username, 400 for one that cannot be used or a password under 12 characters.
 - `POST /api/session` with `{"username", "password"}`: signs a browser in (204, with the session

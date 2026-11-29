@@ -33,6 +33,8 @@ type Engine struct {
 	Changes *fleet.Changes
 	// Limits are when a host is too busy to start another run: a new run queues (queue.go).
 	Limits Limits
+	// Logf records admission decisions and background events; defaults to log.Printf when nil.
+	Logf func(format string, args ...any)
 	// Notify, when set, sends phone notifications through PDW for runs belonging to NotifyAccount:
 	// when an answer-expected run fails, and at most one host-level notice when runs on a host
 	// wait on model quota past ModelQuotaAlertAfter (default 30 minutes).

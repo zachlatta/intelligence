@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
@@ -146,6 +148,130 @@ func (a *app) setIntermittent(account int64) http.HandlerFunc {
 			return
 		}
 		a.startQueued(r.Context()) // unmarked, an ordinary host may start what waited for it
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+// setAdmissionOverrideRoute is PUT /api/hosts/{host}/admission: sets optional per-host workflow
+// queue admission overrides without a redeploy. Accepts a signed-in browser session or any of the
+// account's host keys as a bearer token.
+func (a *app) setAdmissionOverrideRoute(w http.ResponseWriter, r *http.Request) {
+	if _, ok := bearerOf(r); ok {
+		a.hostWrite(func(acct accounts.Account, _ string) http.HandlerFunc { return a.setAdmissionOverride(acct.ID) })(w, r)
+		return
+	}
+	a.write(func(v viewer) http.HandlerFunc { return a.setAdmissionOverride(v.acct.ID) })(w, r)
+}
+
+// clearAdmissionOverrideRoute is DELETE /api/hosts/{host}/admission: removes any per-host admission
+// overrides so the host inherits global defaults again.
+func (a *app) clearAdmissionOverrideRoute(w http.ResponseWriter, r *http.Request) {
+	if _, ok := bearerOf(r); ok {
+		a.hostWrite(func(acct accounts.Account, _ string) http.HandlerFunc { return a.clearAdmissionOverride(acct.ID) })(w, r)
+		return
+	}
+	a.write(func(v viewer) http.HandlerFunc { return a.clearAdmissionOverride(v.acct.ID) })(w, r)
+}
+
+func (a *app) setAdmissionOverride(account int64) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		host := r.PathValue("host")
+		owns, err := a.store.Owns(r.Context(), account, host)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if !owns {
+			http.Error(w, "no such host in this account", http.StatusNotFound)
+			return
+		}
+		var req struct {
+			MaxConcurrentRuns   *int     `json:"maxConcurrentRuns"`
+			CPUPct              *float64 `json:"cpuPct"`
+			MemPct              *float64 `json:"memPct"`
+			MemPeakPct          *float64 `json:"memPeakPct"`
+			LoadPerCPU          *float64 `json:"loadPerCpu"`
+			ReservedMemoryBytes *int64   `json:"reservedMemoryBytes"`
+			ReservedCPUs        *float64 `json:"reservedCpus"`
+			Note                string   `json:"note"`
+		}
+		if !decode(w, r, &req) {
+			return
+		}
+		if req.MaxConcurrentRuns != nil && *req.MaxConcurrentRuns < 0 {
+			http.Error(w, "bad request: maxConcurrentRuns must be 0 or greater", http.StatusBadRequest)
+			return
+		}
+		for _, pct := range []struct {
+			name string
+			v    *float64
+		}{
+			{"cpuPct", req.CPUPct},
+			{"memPct", req.MemPct},
+			{"memPeakPct", req.MemPeakPct},
+		} {
+			if pct.v != nil && (math.IsNaN(*pct.v) || math.IsInf(*pct.v, 0) || *pct.v < 0 || *pct.v > 100) {
+				http.Error(w, fmt.Sprintf("bad request: %s must be between 0 and 100", pct.name), http.StatusBadRequest)
+				return
+			}
+		}
+		for _, nonNeg := range []struct {
+			name string
+			v    *float64
+		}{
+			{"loadPerCpu", req.LoadPerCPU},
+			{"reservedCpus", req.ReservedCPUs},
+		} {
+			if nonNeg.v != nil && (math.IsNaN(*nonNeg.v) || math.IsInf(*nonNeg.v, 0) || *nonNeg.v < 0) {
+				http.Error(w, fmt.Sprintf("bad request: %s must be 0 or greater", nonNeg.name), http.StatusBadRequest)
+				return
+			}
+		}
+		if req.ReservedMemoryBytes != nil && *req.ReservedMemoryBytes < 0 {
+			http.Error(w, "bad request: reservedMemoryBytes must be 0 or greater", http.StatusBadRequest)
+			return
+		}
+		note := strings.TrimSpace(req.Note)
+		if len(note) > 200 {
+			http.Error(w, "bad request: note must be at most 200 bytes", http.StatusBadRequest)
+			return
+		}
+		ov := fleet.AdmissionOverride{
+			MaxConcurrentRuns:   req.MaxConcurrentRuns,
+			CPUPct:              req.CPUPct,
+			MemPct:              req.MemPct,
+			MemPeakPct:          req.MemPeakPct,
+			LoadPerCPU:          req.LoadPerCPU,
+			ReservedMemoryBytes: req.ReservedMemoryBytes,
+			ReservedCPUs:        req.ReservedCPUs,
+			Note:                note,
+		}
+		if err := a.reg.SetAdmissionOverride(r.Context(), host, ov); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		a.startQueued(r.Context())
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func (a *app) clearAdmissionOverride(account int64) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		host := r.PathValue("host")
+		owns, err := a.store.Owns(r.Context(), account, host)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if !owns {
+			http.Error(w, "no such host in this account", http.StatusNotFound)
+			return
+		}
+		if err := a.reg.ClearAdmissionOverride(r.Context(), host); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		a.startQueued(r.Context())
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
