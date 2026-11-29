@@ -339,6 +339,7 @@ const S = {
   items: new Map(), nodes: new Map(), order: [], bus: [], feed: [],
   workedOpen: new Map(), workedNodes: new Map(),
   focus: null, focusTab: "updates", focusES: null, focusEntries: new Map(), focusWorker: null,
+  focusTaskOpen: new Map(), focusBusOpen: new Set(), focusLogOpen: new Set(),
   es: null, lastEventId: "", hiddenAt: 0,
   optimistic: new Map(), optimisticWorking: false,
   mdTimers: new Map(), mdParsedText: new Map(), mdLastAt: new Map(),
@@ -1304,15 +1305,16 @@ function renderDirectives() {
     ol.append(li);
   }
 }
-function busLi(m) {
+function busLi(m, openSet) {
   const raw = String(m.body || "");
   const isLong = raw.length > 320 || raw.split("\n").length > 6;
+  const isOpen = !!(isLong && openSet && openSet.has(m.id));
   const senderHTML = workerByName(m.sender) ? chipHTML(m.sender) : `<b>${esc(m.sender)}</b>`;
   const recipHTML = workerByName(m.recipient) ? chipHTML(m.recipient) : `<b>${esc(m.recipient)}</b>`;
-  const li = el("li", `k-${esc(m.kind)}${isLong ? " is-clamped" : ""}`,
+  const li = el("li", `k-${esc(m.kind)}${isLong ? " is-clamped" : ""}${isOpen ? " open" : ""}`,
     `<div class="route">${senderHTML} <span class="g-bus-arrow" aria-hidden="true">→</span> ${recipHTML}<span class="kind">${esc(m.kind)}</span><time class="g-bus-time">${shortTime(m.created_at)}</time></div>` +
     `<div class="body g-md g-md-compact">${md(raw, knownNames())}</div>` +
-    (isLong ? `<button type="button" class="g-bus-more">Show more</button>` : ""));
+    (isLong ? `<button type="button" class="g-bus-more">${isOpen ? "Show less" : "Show more"}</button>` : ""));
   const syncMore = () => {
     const btn = $(".g-bus-more", li);
     if (btn) btn.textContent = li.classList.contains("open") ? "Show less" : "Show more";
@@ -1321,7 +1323,8 @@ function busLi(m) {
     if (e.target.closest("a, pre, code, .g-wchip")) return;
     if (e.target.closest("button") && !e.target.closest(".g-bus-more")) return;
     if (!isLong) return;
-    li.classList.toggle("open");
+    const nowOpen = li.classList.toggle("open");
+    if (openSet) { if (nowOpen) openSet.add(m.id); else openSet.delete(m.id); }
     syncMore();
   });
   return li;
@@ -1413,9 +1416,10 @@ function setFocusTab(tab) {
   $$("#g-focus-tabs button").forEach((b) => b.classList.toggle("active", b.dataset.ftab === tab));
   renderFocusBody(true);
 }
-function logEntryNode(e) {
+function logEntryNode(e, focusName) {
   const it = e.item || {};
   const names = knownNames();
+  const logKey = `${focusName || ""}:${e.seq_start}`;
   if (e.kind === "assistant_message") {
     return el("div", "g-log-entry g-log-msg g-md g-md-compact", md(e.text || "", names));
   }
@@ -1430,12 +1434,17 @@ function logEntryNode(e) {
     const det = el("details", `g-log-entry g-log-tool${failed ? " is-err" : ""}`,
       `<summary><span class="g-log-tool-name">${esc(summary)}</span></summary>` +
       `<div class="g-log-tool-body">${what ? `<pre class="cmd">${esc(what)}</pre>` : ""}${d.info.output ? `<pre>${esc(d.info.output)}</pre>` : ""}</div>`);
+    if (S.focusLogOpen.has(logKey)) det.open = true;
+    det.addEventListener("toggle", () => { if (det.open) S.focusLogOpen.add(logKey); else S.focusLogOpen.delete(logKey); });
     return det;
   }
   if (e.kind === "reasoning") {
     const full = String(e.text || "").trim();
     const first = full.split("\n")[0].slice(0, 120) || "…";
-    return el("details", "g-log-entry g-log-think", `<summary>Thinking: ${esc(first)}</summary><pre>${esc(full)}</pre>`);
+    const det = el("details", "g-log-entry g-log-think", `<summary>Thinking: ${esc(first)}</summary><pre>${esc(full)}</pre>`);
+    if (S.focusLogOpen.has(logKey)) det.open = true;
+    det.addEventListener("toggle", () => { if (det.open) S.focusLogOpen.add(logKey); else S.focusLogOpen.delete(logKey); });
+    return det;
   }
   return el("div", "g-log-entry g-log-think", `[${esc(e.kind)}]`);
 }
@@ -1450,7 +1459,7 @@ function renderFocusBody(jump) {
       body.append(el("p", "muted", w.agent_id ? "No activity yet." : "Starting…"));
     } else {
       const list = el("div", "g-log-list");
-      entries.forEach((e) => list.append(logEntryNode(e)));
+      entries.forEach((e) => list.append(logEntryNode(e, S.focus)));
       body.append(list);
     }
     if (stick) body.scrollTop = body.scrollHeight;
@@ -1461,6 +1470,8 @@ function renderFocusBody(jump) {
   const taskDet = el("details", "g-focus-task",
     `<summary>Task &amp; plan</summary><div class="g-focus-task-body"><div class="g-md g-md-compact">${md(w.task || "No task recorded.", knownNames())}</div>` +
     `<p class="muted small">Hired ${esc(shortTime(w.created_at))} · ${esc(w.provider || "")}/${esc(w.model || "")} · plan ${esc(w.login || "")} (${esc(w.long_window || "")})${w.score == null ? "" : ` · score ${(+w.score).toFixed(1)}`}</p></div>`);
+  if (S.focusTaskOpen.get(w.name)) taskDet.open = true;
+  taskDet.addEventListener("toggle", () => S.focusTaskOpen.set(w.name, taskDet.open));
   body.append(taskDet);
   if (w.last_response) {
     const replyBox = el("div", "g-focus-reply", `<div class="g-focus-sec-label">Latest reply</div><div class="g-md g-md-compact">${md(w.last_response, knownNames())}</div>`);
@@ -1470,7 +1481,7 @@ function renderFocusBody(jump) {
   if (mine.length) {
     const sec = el("div", "g-focus-bus-sec", `<div class="g-focus-sec-label">Updates (${mine.length})</div>`);
     const ul = el("ul", "g-bus");
-    mine.forEach((m) => ul.append(busLi(m)));
+    mine.forEach((m) => ul.append(busLi(m, S.focusBusOpen)));
     sec.append(ul);
     body.append(sec);
   } else if (!w.last_response) {
@@ -1531,20 +1542,29 @@ function connect(resumeId) {
     const d = JSON.parse(e.data);
     const was = S.session.manager_state;
     const before = knownNames().join(",");
+    const beforeBase = S.session.worktree || S.session.repo || "";
     S.session = d.session; S.workers = d.workers; S.directives = d.directives; S.quota = d.quota;
+    const afterBase = S.session.worktree || S.session.repo || "";
     if (S.optimisticWorking) {
       if (S.session.manager_state === "working" || S.session.manager_state === "starting" || (!sending && S.optimistic.size === 0)) {
         S.optimisticWorking = false;
       }
     }
-    if (knownNames().join(",") !== before) {
+    if (knownNames().join(",") !== before || afterBase !== beforeBase) {
       for (const it of S.items.values()) {
-        if (it.kind !== "assistant_message" && it.kind !== "tool_call") continue;
+        if (it.kind !== "assistant_message" && it.kind !== "tool_call" && it.kind !== "update" && it.kind !== "notice") continue;
         const node = S.nodes.get(it.item_id);
         if (node) {
           const fresh = renderItem(it, it.item_id === lastAssistantID());
           node.replaceWith(fresh);
           S.nodes.set(it.item_id, fresh);
+        }
+      }
+      if (afterBase !== beforeBase && S.bus.length) {
+        const ul = $("#g-bus");
+        if (ul) {
+          ul.innerHTML = "";
+          S.bus.forEach((m) => ul.append(busLi(m)));
         }
       }
     }
@@ -2617,5 +2637,5 @@ async function initGrimmPush() {
 
 if (root) { bindSession(); initGrimmPush(); } else bindNew();
 // for tests and the console
-window.grimmLabels = { describeTool, grimmCalls, md, statusHTML, parseFileURL, resolveRelativePath, cleanUpdateBody, safeRawBlobType, isPhoneClient, isIOSPhone, isStandalonePWA };
+window.grimmLabels = { describeTool, grimmCalls, md, statusHTML, parseFileURL, resolveRelativePath, cleanUpdateBody, safeRawBlobType, isPhoneClient, isIOSPhone, isStandalonePWA, openFocus, setFocusTab };
 })();

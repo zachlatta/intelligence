@@ -251,6 +251,316 @@ console.log("ok");
 	}
 }
 
+// TestGrimmSessionStatusExposesWorktreeDirectory verifies M1:
+// grimm_session_status exposes a `worktree` column from workspaces.directory (distinct from `repo`),
+// and grimm.js resolves relative file links against `worktree` rather than `repo`.
+func TestGrimmSessionStatusExposesWorktreeDirectory(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	id, stream := readySession(t, h)
+	ctx := t.Context()
+
+	// Report workspace w-app with a distinct worktree directory (different from session repo /w/app).
+	rep := wfReport()
+	rep.Paseo.Workspaces = []hostclient.Workspace{{
+		ID:          "w-app",
+		Name:        "app-wt",
+		Kind:        "worktree",
+		Status:      "ready",
+		Directory:   "/w/worktrees/grimm-wt-1",
+		ProjectRoot: "/w/app",
+	}}
+	if ack := stream.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
+		t.Fatal(ack.Error)
+	}
+
+	var repo, worktree string
+	if err := d.Owner.QueryRow(ctx, `SELECT repo, worktree FROM grimm_session_status WHERE id = $1`, id).Scan(&repo, &worktree); err != nil {
+		t.Fatalf("query grimm_session_status.worktree: %v", err)
+	}
+	if repo != "/w/app" {
+		t.Fatalf("repo = %q, want /w/app", repo)
+	}
+	if worktree != "/w/worktrees/grimm-wt-1" {
+		t.Fatalf("worktree = %q, want /w/worktrees/grimm-wt-1", worktree)
+	}
+
+	// Verify via grimm.js that when session has both repo and worktree, relative links resolve to worktree.
+	node := requireNode(t)
+	jsScript := `
+const assert = require("assert"), fs = require("fs"), vm = require("vm");
+const src = fs.readFileSync("grimm.js", "utf8");
+const sandbox = {
+  window: { addEventListener() {}, matchMedia: () => ({ matches: false }) },
+  document: {
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener() {},
+    createElement: (t) => ({ tagName: t.toUpperCase(), className: "", innerHTML: "", dataset: {}, style: {}, append() {}, addEventListener() {} }),
+  },
+  navigator: { userAgent: "" },
+  location: { pathname: "/", hash: "" },
+  matchMedia: () => ({ matches: false }),
+  localStorage: { getItem: () => "", setItem() {} },
+  sessionStorage: { getItem: () => "", setItem() {}, removeItem() {} },
+  setInterval() {}, clearInterval() {}, setTimeout, clearTimeout,
+  console, Date, Map, Set, RegExp, URL, CSS: { escape: (s) => s },
+};
+sandbox.window.window = sandbox.window;
+vm.runInNewContext(src, sandbox);
+const L = sandbox.window.grimmLabels;
+const html = L.md("Check ` + "`work/notes/audit.md`" + `", [], "/w/worktrees/grimm-wt-1");
+assert.ok(html.includes('data-file-path="/w/worktrees/grimm-wt-1/work/notes/audit.md"'), "expected worktree path: " + html);
+assert.ok(!html.includes('data-file-path="/w/app/'), "must not fall back to repo path: " + html);
+console.log("ok");
+`
+	out, err := exec.Command(node, "-e", jsScript).CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) != "ok" {
+		t.Fatalf("grimm.js worktree link check failed: %v\n%s", err, out)
+	}
+}
+
+// TestGrimmWorkerFocusPreservesOpenDisclosuresJS verifies M2:
+// Open disclosures in Worker Focus (Task & plan, expanded bus card "Show more", and expanded
+// tool/reasoning rows in Log) remain open when new worker, bus, or log events trigger re-renders.
+func TestGrimmWorkerFocusPreservesOpenDisclosuresJS(t *testing.T) {
+	t.Parallel()
+	node := requireNode(t)
+	script := `
+const assert = require("assert"), fs = require("fs"), vm = require("vm");
+const src = fs.readFileSync("grimm.js", "utf8");
+
+function makeEl(tag, cls) {
+  const listeners = new Map();
+  const children = [];
+  const node = {
+    tagName: (tag || "DIV").toUpperCase(),
+    className: cls || "",
+    id: "",
+    dataset: {},
+    hidden: false,
+    open: false,
+    disabled: false,
+    value: "",
+    textContent: "",
+    _innerHTML: "",
+    style: { removeProperty() {}, setProperty() {} },
+    scrollTop: 0,
+    scrollHeight: 0,
+    clientHeight: 100,
+    children,
+    classList: {
+      add(...cs) {
+        const set = new Set((node.className || "").split(/\s+/).filter(Boolean));
+        for (const c of cs) set.add(c);
+        node.className = [...set].join(" ");
+      },
+      remove(...cs) {
+        const set = new Set((node.className || "").split(/\s+/).filter(Boolean));
+        for (const c of cs) set.delete(c);
+        node.className = [...set].join(" ");
+      },
+      toggle(c, force) {
+        const set = new Set((node.className || "").split(/\s+/).filter(Boolean));
+        const has = set.has(c);
+        const next = force === undefined ? !has : !!force;
+        if (next) set.add(c); else set.delete(c);
+        node.className = [...set].join(" ");
+        return next;
+      },
+      contains(c) { return (node.className || "").split(/\s+/).includes(c); },
+    },
+    get innerHTML() { return this._innerHTML; },
+    set innerHTML(v) { this._innerHTML = String(v); children.length = 0; },
+    append(...els) { for (const c of els) { if (c && typeof c === "object") { c.parentNode = node; children.push(c); } } },
+    prepend(...els) { for (const c of els.reverse()) { if (c && typeof c === "object") { c.parentNode = node; children.unshift(c); } } },
+    replaceChildren(...els) { children.length = 0; this.append(...els); },
+    remove() {},
+    focus() {},
+    setAttribute(k, v) { this[k] = v; },
+    getAttribute(k) { return this[k] ?? null; },
+    contains(t) { return t === node || children.some((c) => c.contains && c.contains(t)); },
+    closest() { return null; },
+    addEventListener(ev, fn) {
+      if (!listeners.has(ev)) listeners.set(ev, []);
+      listeners.get(ev).push(fn);
+    },
+    fire(ev, payload) {
+      for (const fn of listeners.get(ev) || []) fn(payload || { target: node, preventDefault() {}, stopPropagation() {} });
+    },
+    querySelector(sel) {
+      const all = node.querySelectorAll(sel);
+      return all[0] || null;
+    },
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (n) => {
+        for (const c of n.children || []) {
+          if (sel.startsWith(".") && c.classList && c.classList.contains(sel.slice(1))) out.push(c);
+          else if (sel.startsWith("#") && c.id === sel.slice(1)) out.push(c);
+          else if (sel === "button" && c.tagName === "BUTTON") out.push(c);
+          walk(c);
+        }
+      };
+      walk(node);
+      return out;
+    },
+  };
+  return node;
+}
+
+const byId = new Map();
+const ids = [
+  "grimm", "g-composer", "g-input", "g-attach-picker", "g-attach-btn", "g-attach-drafts", "g-attach-status",
+  "g-send", "g-stop", "g-suggest", "g-quota-refresh", "g-quota", "g-quota-meta", "g-directives", "g-directive-form",
+  "g-directive-input", "g-archive-all", "g-cap", "g-cap-pop", "g-cap-wrap", "g-cap-dec", "g-cap-inc", "g-cap-save",
+  "g-cap-input", "g-cap-error", "g-cap-live", "g-cap-max", "g-picker-btn", "g-picker-pop", "g-picker-wrap",
+  "g-picker-label", "g-picker-dot", "g-end-session", "g-end-cancel", "g-end-confirm", "g-end-delete-wt",
+  "g-end-dialog", "g-end-error", "g-older", "g-thread", "g-items", "g-empty", "g-typing", "g-typing-label",
+  "g-ended-banner", "g-pill", "g-pill-label", "g-model", "g-repo", "g-branch", "g-chip",
+  "g-roster", "g-archived", "g-archived-count", "g-roster-archived", "g-team-summary", "g-team-count",
+  "g-bus", "g-bus-sys-toggle", "g-tabs", "g-bar-toggle", "g-more-pop", "g-more-wrap",
+  "g-focus", "g-focus-close", "g-focus-name", "g-focus-sub", "g-focus-status", "g-focus-id",
+  "g-focus-tabs", "g-focus-body", "g-focus-form", "g-focus-input", "g-focus-stop", "g-focus-archive",
+  "g-focus-more-btn", "g-focus-more-pop", "g-focus-more-wrap", "g-sheet-close", "g-sheet-backdrop", "g-sheet-title",
+];
+for (const id of ids) {
+  const el = makeEl("div");
+  el.id = id;
+  byId.set(id, el);
+}
+byId.get("grimm").dataset = { session: "sess-1", status: "active", tab: "chat", capLimit: "20" };
+byId.get("g-cap-pop").hidden = true;
+byId.get("g-picker-pop").hidden = true;
+byId.get("g-end-dialog").hidden = true;
+byId.get("g-more-pop").hidden = true;
+byId.get("g-focus").hidden = true;
+byId.get("g-focus-more-pop").hidden = true;
+const tabUpd = makeEl("button"); tabUpd.dataset.ftab = "updates";
+const tabLog = makeEl("button"); tabLog.dataset.ftab = "log";
+byId.get("g-focus-tabs").append(tabUpd, tabLog);
+
+const sources = [];
+class FakeEventSource {
+  constructor(url) {
+    this.url = url;
+    this.listeners = new Map();
+    sources.push(this);
+  }
+  addEventListener(ev, fn) {
+    if (!this.listeners.has(ev)) this.listeners.set(ev, []);
+    this.listeners.get(ev).push(fn);
+  }
+  emit(ev, data) {
+    for (const fn of this.listeners.get(ev) || []) fn({ data: JSON.stringify(data), lastEventId: "" });
+  }
+  close() {}
+}
+
+const sandbox = {
+  window: { addEventListener() {}, matchMedia: () => ({ matches: false }) },
+  document: {
+    body: makeEl("body"),
+    activeElement: null,
+    visibilityState: "visible",
+    querySelector(sel) {
+      if (sel.startsWith("#")) return byId.get(sel.slice(1)) || null;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === "#g-focus-tabs button") return [tabUpd, tabLog];
+      return [];
+    },
+    addEventListener() {},
+    createElement: (t) => makeEl(t),
+    dispatchEvent() {},
+  },
+  EventSource: FakeEventSource,
+  navigator: { userAgent: "" },
+  location: { pathname: "/grimm/sess-1", hash: "" },
+  matchMedia: () => ({ matches: false }),
+  localStorage: { getItem: () => "", setItem() {} },
+  sessionStorage: { getItem: () => "", setItem() {}, removeItem() {} },
+  requestAnimationFrame: (fn) => fn(),
+  setInterval() {}, clearInterval() {}, setTimeout, clearTimeout,
+  console, Date, Map, Set, RegExp, URL, CSS: { escape: (s) => s },
+};
+sandbox.window.window = sandbox.window;
+vm.runInNewContext(src, sandbox);
+
+// Seed session state with worker "athena" and a long bus message.
+const mainES = sources[0];
+mainES.emit("state", {
+  session: { id: "sess-1", status: "active", repo: "/w/app", worktree: "/w/wt-1", host: "host-1", max_workers: 20, live_workers: 1, manager_state: "idle" },
+  workers: [{ name: "athena", role: "builder", status: "running", provider: "claude", model: "claude-opus-5-5", login: "one", task: "Build the thing", agent_id: "w-1" }],
+  directives: [],
+  quota: [],
+});
+// Verify md() with no override resolves relative worktree paths against S.session.worktree, not repo.
+const wtLink = sandbox.window.grimmLabels.md("See ` + "`work/notes/audit.md`" + `");
+assert.ok(wtLink.includes('data-file-path="/w/wt-1/work/notes/audit.md"'), "expected S.session.worktree link: " + wtLink);
+assert.ok(!wtLink.includes('data-file-path="/w/app/'), "must not resolve to S.session.repo when worktree is set: " + wtLink);
+const longBody = "Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6\nLine 7\nLine 8\n" + "x".repeat(350);
+mainES.emit("bus", { items: [{ id: 101, sender: "athena", recipient: "grimm", kind: "result", body: longBody, created_at: "2026-11-29T12:00:00Z" }] });
+
+// Open worker focus on "athena" (defaults to Updates tab).
+assert.strictEqual(typeof sandbox.window.grimmLabels.openFocus, "function", "missing grimmLabels.openFocus for test");
+sandbox.window.grimmLabels.openFocus("athena");
+const focusES = sources[1];
+const body = byId.get("g-focus-body");
+
+// 1. Open "Task & plan" and expand the long bus card ("Show more").
+const taskDet = body.querySelector(".g-focus-task");
+assert.ok(taskDet, "missing .g-focus-task");
+taskDet.open = true;
+taskDet.fire("toggle");
+
+const busCard = body.querySelector(".k-result");
+assert.ok(busCard, "missing bus card in Updates");
+busCard.fire("click", { target: { closest: (s) => s === ".g-bus-more" ? {} : null } });
+assert.ok(busCard.classList.contains("open"), "bus card should be open after click");
+
+// 2. Trigger new worker and bus events -> both Task & plan and bus card MUST remain open.
+focusES.emit("worker", { name: "athena", role: "builder", status: "running", provider: "claude", model: "claude-opus-5-5", login: "one", task: "Build the thing", agent_id: "w-1", last_response: "Working..." });
+mainES.emit("bus", { items: [{ id: 102, sender: "athena", recipient: "all", kind: "handoff", body: "Second update", created_at: "2026-11-29T12:01:00Z" }] });
+
+const taskDetAfter = body.querySelector(".g-focus-task");
+assert.strictEqual(taskDetAfter.open, true, "Task & plan collapsed after worker/bus update");
+const busCardAfter = body.querySelector(".k-result");
+assert.strictEqual(busCardAfter.classList.contains("open"), true, "Bus card Show more collapsed after worker/bus update");
+
+// 3. Switch to Log tab, emit tool_call + reasoning entries, open both, then emit another entry -> both MUST remain open.
+sandbox.window.grimmLabels.setFocusTab("log");
+focusES.emit("entries", {
+  reset: true,
+  items: [
+    { seq_start: 1, kind: "reasoning", text: "Thinking deeply about layout" },
+    { seq_start: 2, kind: "tool_call", item: { name: "Bash", status: "completed", detail: { type: "shell", command: "go test ./...", output: "ok" } } },
+  ],
+});
+const thinkDet = body.querySelector(".g-log-think");
+const toolDet = body.querySelector(".g-log-tool");
+assert.ok(thinkDet && toolDet, "missing reasoning/tool rows in Log");
+thinkDet.open = true; thinkDet.fire("toggle");
+toolDet.open = true; toolDet.fire("toggle");
+
+focusES.emit("entries", {
+  reset: false,
+  items: [
+    { seq_start: 3, kind: "assistant_message", text: "All tests pass." },
+  ],
+});
+assert.strictEqual(body.querySelector(".g-log-think").open, true, "Log reasoning row collapsed after new log entry");
+assert.strictEqual(body.querySelector(".g-log-tool").open, true, "Log tool row collapsed after new log entry");
+
+console.log("ok");
+`
+	out, err := exec.Command(node, "-e", script).CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) != "ok" {
+		t.Fatalf("grimm.js worker focus preservation check failed: %v\n%s", err, out)
+	}
+}
+
 // TestGrimmSimplifyCaptureBrowser seeds a realistic throwaway Grimm session and runs the Playwright
 // script at GRIMM_CAPTURE_SCRIPT against it for before/after screenshot verification. Skipped unless set.
 func TestGrimmSimplifyCaptureBrowser(t *testing.T) {

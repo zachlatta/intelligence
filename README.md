@@ -1726,8 +1726,10 @@ redeploy or a restart loses nothing.
 - **Attachments** use the shared picker and limits (below): images and files go to the manager as
   references, delivered to its working directory; a message with attachments always goes to the
   manager, whatever its first word. The thread shows the images, read through `/api/sql`.
-- **File links**: a Markdown `[name](file:///path)` link (or a bare `file:///path`, optionally
-  `#L10-L25`) in the thread is a file pill. Clicking it calls `POST
+- **File links**: a Markdown `[name](file:///path)` link, a bare `file:///path` (optionally
+  `#L10-L25`), or a relative worktree path (such as `` `work/notes/audit.md` `` or
+  `internal/web/grimm.js`, resolved against `grimm_session_status.worktree`) in the thread, team
+  updates, or worker focus renders as a clickable file pill. Clicking it calls `POST
   /api/grimm/sessions/{id}/read-file` `{"path"}`, which refuses a path outside the session's
   worktree, repository or its agents' working directories and queues `read_file` on the session's
   host (returning 202 `{"commandId","path","name"}`); the page reads the command's result from
@@ -1751,7 +1753,13 @@ redeploy or a restart loses nothing.
 The page's commands, run without a manager turn: `@name <message>`, `/quota`, `/roster`, `/spawn
 [name] [--role R] [--provider P] <task>`, `/fanout N [--review] <task>`, `/remember <rule>`,
 `/forget <n>`, `/directives`, `/bus [N]`, `/stop [name]`, `/archive [name|all]`, `/cap N`, `/new`
-and `/help`. On a phone the three columns are the Chat, Team and Quota tabs.
+and `/help`. On a phone the header folds the status dot into the session picker (`[Nav]`
+`[● Session ▾]` `[⋯]`), the main view uses two tabs (**Chat** and **Team**, with **Plans & Quota**
+and **Standing directives** in the `⋯` sheet), consecutive manager reasoning and tool steps fold
+into a collapsible **Worked (N steps)** pill, pending inline actions de-duplicate against the
+**Needs you** dock, the composer uses a single-row `[📎]` `[Message Grimm…]` `[🎤/↑]` bar, worker
+bus updates render as rich Markdown cards (with `system` rows hidden behind a toggle), and Worker
+Focus uses two tabs (**Updates** and **Log**).
 
 #### Sandboxed sessions (Docker)
 
