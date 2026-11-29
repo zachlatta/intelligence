@@ -29,6 +29,11 @@ function dataKey(data) {
 function isSteerPending(r) {
   return !!(r && r.mode === "steer" && r.link_status === "pending");
 }
+
+// isReleased: the session untracked the run (a run it requested keeps its row, read-only).
+function isReleased(r) {
+  return !!(r && r.link_status === "released");
+}
 const editState = new Map();   // proposal_id -> { open, summary, input, repo, host, saving, error, actionError }
 const denyState = new Map();   // proposal_id -> { open, reason, sending, error }
 const replyState = new Map();  // key -> { draft, touched, prefillId, sending, error } (NEVER holds secret values)
@@ -608,7 +613,7 @@ function isSessionArchived() {
 }
 
 function isNeedsYou(r) {
-  if (!r || !rowKey(r)) return false;
+  if (!r || !rowKey(r) || isReleased(r)) return false;
   if (isSteerPending(r)) return true;
   if (r.run_id) return r.run_status === "waiting";
   return r.proposal_status === "pending";
@@ -1301,7 +1306,7 @@ function populateAskCard(node, it, r) {
   const wfName = (r && r.workflow_name) || data.workflowName || "Workflow";
   const stepTitle = data.stepTitle || (r && r.step_title) || "";
   const key = `ask:${pid}:${askEventId}`;
-  const isActive = !!(r && r.run_status === "waiting" && (!askEventId || Number(r.ask_event_id) === askEventId));
+  const isActive = !!(r && !isReleased(r) && r.run_status === "waiting" && (!askEventId || Number(r.ask_event_id) === askEventId));
 
   node.className = `gw-card gw-ask-card ${isActive ? "gw-st-waiting" : "gw-st-muted"}`;
   node.dataset.proposalId = pid;
@@ -1457,7 +1462,8 @@ function renderPanelItem(r) {
     : "";
   const detail = panelDetail(r);
   const depsHTML = renderDepsSummaryHTML(r);
-  const linkTag = r.mode === "steer" && r.link_status === "active" ? "steering"
+  const linkTag = isReleased(r) ? "untracked"
+    : r.mode === "steer" && r.link_status === "active" ? "steering"
     : r.mode === "steer" && r.link_status === "pending" ? "steer pending"
     : r.mode === "watch" ? "tracked" : "";
   const proposalTag = !r.run_id ? `<span class="g-wf-tag">proposal</span>` : (linkTag ? `<span class="g-wf-tag">${esc(linkTag)}</span>` : "");
@@ -1568,6 +1574,8 @@ function isEditingInside(node) {
 
 function update(items) {
   const list = items || [];
+  // Each update is the session's whole list: a run it no longer shows (untracked) drops out.
+  runsByProposal.clear();
   for (const r of list) {
     const rk = rowKey(r);
     if (!rk) continue;

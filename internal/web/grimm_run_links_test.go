@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"strconv"
@@ -138,6 +139,30 @@ func TestGrimmSteerRequestIsApprovedOnlyInTheBrowser(t *testing.T) {
 	if mode != "watch" || status != "denied" {
 		t.Fatalf("after deny = %s/%s", mode, status)
 	}
+
+	// The page streams and follows the tracked run until the session untracks it.
+	shown := func() (followed []string, rows string) {
+		t.Helper()
+		followed, err := grimmFollowedRunIDs(ctx, d.Owner, created.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		last := ""
+		if err := grimmSendWorkflowRuns(ctx, d.Owner, w, w, created.ID, &last); err != nil {
+			t.Fatal(err)
+		}
+		return followed, w.Body.String()
+	}
+	if followed, rows := shown(); len(followed) != 1 || !strings.Contains(rows, runID) {
+		t.Fatalf("before untrack: followed %v, rows %s", followed, rows)
+	}
+	if code, body := agent(grimm.Call{Verb: "workflow", Args: []string{"untrack", runID}}); code != 200 {
+		t.Fatalf("untrack: %d %s", code, body)
+	}
+	if followed, rows := shown(); len(followed) != 0 || strings.Contains(rows, runID) {
+		t.Fatalf("after untrack: followed %v, rows %s", followed, rows)
+	}
 }
 
 // The steer card renders Approve/Deny for a pending link (with the current steerer named), joins
@@ -165,6 +190,10 @@ function makeNode(tag) {
   return node;
 }
 const tray = makeNode("section"); tray.id = "g-needs-tray"; tray.hidden = true;
+const panelNodes = {};
+for (const id of ["g-workflows-panel", "g-right", "g-workflows-active", "g-workflows-finished", "g-workflows-finished-count", "g-workflows-finished-list", "g-workflows-summary", "g-wf-count"]) {
+  panelNodes[id] = makeNode("div");
+}
 const sandbox = {
   window: { grimmMd: (t) => t, matchMedia: () => ({ matches: false }) },
   CSS: { escape: (s) => s },
@@ -173,7 +202,7 @@ const sandbox = {
     getElementById(id) {
       if (id === "grimm") return { dataset: { session: "sess-1" } };
       if (id === "g-needs-tray") return tray;
-      return null;
+      return panelNodes[id] || null;
     },
     createElement: makeNode, querySelector() { return null; }, querySelectorAll() { return []; },
   },
@@ -215,6 +244,29 @@ const denied = Object.assign({}, pending, { mode: "watch", link_status: "denied"
 api.update([denied]);
 const card3 = api.renderSteerCard({ item_id: "m9", kind: "workflow_steer", body: "", data: { linkId: 42, runId: pending.run_id } });
 if (!card3.innerHTML.includes("Denied")) throw new Error("denied card: " + card3.innerHTML);
+
+// A tracked run waiting at an ask is in Needs you and tagged tracked; once released it is neither.
+const tracked = { proposal_id: null, link_id: 7, mode: "watch", link_status: "active", run_id: "d00dfeed-1111-4111-8111-111111111111",
+  run_status: "waiting", ask_kind: "clarification", ask_event_id: 5, run_note: "Which provider?", proposal_status: "applied",
+  workflow_name: "Factory Task", created_at: "2026-11-29T02:00:00Z" };
+api.update([tracked]);
+if (tray.hidden || !tray.innerHTML.includes("d00dfeed")) throw new Error("tracked ask missing from Needs you: " + tray.innerHTML);
+if (!panelNodes["g-workflows-active"].innerHTML.includes(">tracked<")) throw new Error("tracked run not tagged: " + panelNodes["g-workflows-active"].innerHTML);
+const ask = api.renderAskCard({ item_id: "m11", kind: "workflow_ask", body: "Which provider?",
+  data: { linkId: 7, runId: tracked.run_id, askEventId: 5, workflowName: "Factory Task" } });
+if (!ask.innerHTML.includes("Waiting on")) throw new Error("tracked ask card not active: " + ask.innerHTML);
+// The session untracked a run it requested itself: its row stays, but nothing asks the human here.
+const releasedOwn = Object.assign({}, tracked, { proposal_id: "eeee1111-2222-4222-8222-222222222222", mode: "requested", link_status: "released" });
+api.update([releasedOwn]);
+if (!tray.hidden) throw new Error("released run still in Needs you: " + tray.innerHTML);
+const panelHTML = panelNodes["g-workflows-active"].innerHTML;
+if (panelHTML.includes(">tracked<") || !panelHTML.includes(">untracked<")) throw new Error("released run tag: " + panelHTML);
+const ask2 = api.renderAskCard({ item_id: "m12", kind: "workflow_ask", body: "Which provider?",
+  data: { proposalId: releasedOwn.proposal_id, runId: tracked.run_id, askEventId: 5, workflowName: "Factory Task" } });
+if (ask2.innerHTML.includes("Waiting on") || ask2.innerHTML.includes("gw-reply")) throw new Error("released ask card still active: " + ask2.innerHTML);
+const releasedWatch = Object.assign({}, tracked, { link_status: "released" });
+api.update([releasedWatch]);
+if (!tray.hidden) throw new Error("released tracked run still in Needs you: " + tray.innerHTML);
 console.log("OK");
 `
 	cmd := exec.CommandContext(t.Context(), node, "-e", script)

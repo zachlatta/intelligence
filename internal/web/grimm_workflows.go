@@ -132,11 +132,7 @@ func (a *app) notifyGrimmProposal(ctx context.Context, proposalID string) {
 // grimmFollowWorkflowRuns subscribes to fleet.WorkflowRunTopic for each started run linked to
 // session id so the Grimm SSE stream updates live as the workflow run progresses.
 func (a *app) grimmFollowWorkflowRuns(ctx context.Context, p *pgxpool.Pool, sessionID string, subs map[string]func(), out chan struct{}) error {
-	rows, err := p.Query(ctx, `SELECT run_id::text FROM grimm_workflow_run_status WHERE session_id = $1 AND run_id IS NOT NULL`, sessionID)
-	if err != nil {
-		return err
-	}
-	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	ids, err := grimmFollowedRunIDs(ctx, p, sessionID)
 	if err != nil {
 		return err
 	}
@@ -152,10 +148,25 @@ func (a *app) grimmFollowWorkflowRuns(ctx context.Context, p *pgxpool.Pool, sess
 	return nil
 }
 
+// grimmShownLinks is which of a session's grimm_workflow_run_status rows its page shows: every run
+// it requested (released or not, so its proposal cards stay), and the runs it tracks or asked to
+// steer until it releases them.
+const grimmShownLinks = `(mode = 'requested' OR link_status <> 'released')`
+
+// grimmFollowedRunIDs are the started runs the session's page follows live.
+func grimmFollowedRunIDs(ctx context.Context, p *pgxpool.Pool, sessionID string) ([]string, error) {
+	rows, err := p.Query(ctx, `SELECT run_id::text FROM grimm_workflow_run_status
+		WHERE session_id = $1 AND run_id IS NOT NULL AND `+grimmShownLinks, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
 // grimmSendWorkflowRuns reads the session's grimm_workflow_run_status rows through the viewer's
 // read-only pool and pushes a `workflow_runs` SSE event when anything changed.
 func grimmSendWorkflowRuns(ctx context.Context, p *pgxpool.Pool, w http.ResponseWriter, flusher http.Flusher, sessionID string, last *string) error {
-	items, err := grimmJSON(ctx, p, `SELECT to_jsonb(r) FROM grimm_workflow_run_status r WHERE r.session_id = $1 ORDER BY r.created_at`, sessionID)
+	items, err := grimmJSON(ctx, p, `SELECT to_jsonb(r) FROM grimm_workflow_run_status r WHERE r.session_id = $1 AND `+grimmShownLinks+` ORDER BY r.created_at`, sessionID)
 	if err != nil {
 		return err
 	}

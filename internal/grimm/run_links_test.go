@@ -1,12 +1,16 @@
 package grimm
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/zachlatta/intelligence/internal/webpush"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -461,4 +465,79 @@ func TestRunLinkSchema(t *testing.T) {
 	bad("a second active steerer", `UPDATE grimm_workflow_runs SET mode = 'steer' WHERE session_id = $1 AND run_id = $2`, b, runID)
 	r.exec(`UPDATE grimm_workflow_runs SET mode = 'steer', link_status = 'pending' WHERE session_id = $1 AND run_id = $2`, b, runID)
 	bad("a prefill without a link", `INSERT INTO grimm_workflow_prefills (session_id, account_id, target_kind) VALUES ($1, $2, 'ask')`, b, r.acct)
+}
+
+// boardPushSpy records the workflow engine's own pushes and which subscriptions each one skipped.
+type boardPushSpy struct {
+	mu       sync.Mutex
+	excluded [][]string
+}
+
+func (p *boardPushSpy) SendAccount(_ context.Context, _ int64, _ webpush.Message) (int, int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.excluded = append(p.excluded, nil)
+	return 1, 0, nil
+}
+
+func (p *boardPushSpy) SendAccountExcept(_ context.Context, _ int64, ex []string, _ webpush.Message) (int, int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.excluded = append(p.excluded, ex)
+	return 1, 0, nil
+}
+
+func (p *boardPushSpy) last() ([]string, int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.excluded) == 0 {
+		return nil, 0
+	}
+	return p.excluded[len(p.excluded)-1], len(p.excluded)
+}
+
+// A tracked run's ask reaches the session's phone once, through Grimm: the board's own ask push
+// leaves that phone out, until the session untracks the run.
+func TestTrackedRunAskSkipsTheGrimmPhoneInTheBoardPush(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	ctx := t.Context()
+	wf := workflow.NewEngine(r.d.Owner, r.s.now)
+	spy := &boardPushSpy{}
+	wf.Push = spy
+	r.s.Workflows = wf
+	wfID := r.linkWorkflow(wf)
+	sid := r.readyAs("mgr-a")
+	sub := r.addTestSub("phone")
+	r.exec(`UPDATE accounts SET grimm_phone_notifications = true WHERE id = $1`, r.acct)
+	r.exec(`UPDATE grimm_messages SET origin_is_phone = true, origin_subscription_id = $2 WHERE session_id = $1 AND kind = 'human'`, sid, sub)
+
+	runID, err := wf.StartRun(ctx, r.acct, wfID, "Fix the login page", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.exec(`UPDATE workflow_runs SET status = 'running', step = 0, orchestrator_id = 'orch-1' WHERE id = $1`, runID)
+	if _, err := r.call("mgr-a", Call{Verb: "workflow", Args: []string{"track", runID}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wf.MoveRun(ctx, "host-1", runID, workflow.Move{Move: "ask", Note: "Which provider?"}); err != nil {
+		t.Fatal(err)
+	}
+	ex, n := spy.last()
+	if n != 1 || !slices.Contains(ex, sub) {
+		t.Fatalf("board ask push excluded %v (%d pushes), want the tracking session's phone %s", ex, n, sub)
+	}
+
+	if _, err := r.call("mgr-a", Call{Verb: "workflow", Args: []string{"untrack", runID}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := wf.ReplyFromBrowser(ctx, r.acct, runID, "OAuth", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wf.MoveRun(ctx, "host-1", runID, workflow.Move{Move: "ask", Note: "And the scopes?"}); err != nil {
+		t.Fatal(err)
+	}
+	if ex, n := spy.last(); n != 2 || slices.Contains(ex, sub) {
+		t.Fatalf("after untrack the board ask push excluded %v (%d pushes), want the phone included", ex, n)
+	}
 }
