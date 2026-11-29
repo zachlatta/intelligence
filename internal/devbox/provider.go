@@ -1,0 +1,79 @@
+// Package devbox manages the lifecycle, budget rails, wipe verification, and orphan sweeps
+// for on-demand ephemeral burst devboxes.
+package devbox
+
+import (
+	"context"
+	"time"
+)
+
+// Wipe method values persisted in devbox_instances.wipe_method before server deletion.
+const (
+	WipeNVMeCrypto      = "nvme_crypto"
+	WipeNVMeUser        = "nvme_user"
+	WipeBlkdiscard      = "blkdiscard"
+	WipeCryptoEraseOnly = "crypto_erase_only"
+)
+
+// Spec describes a quoted or provisioned devbox configuration and its pricing.
+type Spec struct {
+	Provider   string  `json:"provider"`
+	ProductID  string  `json:"productId"`
+	Location   string  `json:"location"`
+	CPUs       int     `json:"cpus"`
+	RAMGiB     int     `json:"ramGiB"`
+	DiskGB     int     `json:"diskGB"`
+	HourlyUSD  float64 `json:"hourlyUsd"`
+	MonthlyUSD float64 `json:"monthlyUsd"`
+	BootEstMin int     `json:"bootEstMin"`
+}
+
+// CreateReq carries the parameters needed to order a new server from a Provider.
+type CreateReq struct {
+	DevboxID      string
+	HostName      string
+	Spec          Spec
+	HardExpiresAt time.Time
+}
+
+// InstanceRef identifies a newly created server at its provider.
+type InstanceRef struct {
+	ProviderInstanceID string
+	IP                 string
+}
+
+// ProviderStatus reports the provider-side status of a server.
+type ProviderStatus struct {
+	State string // provisioning, running, deleted, not_found
+	IP    string
+}
+
+// WipeResult records the verified disk-erasure method and completion timestamp
+// obtained before cancelling a server at the provider.
+type WipeResult struct {
+	Method     string
+	VerifiedAt time.Time
+}
+
+// ProviderInstance is one server returned by Provider.ListActive for orphan sweeps.
+type ProviderInstance struct {
+	ProviderInstanceID string
+	HostName           string
+	IP                 string
+	CreatedAt          time.Time
+	Managed            bool // true if tagged/prefixed as an Intelligence-managed devbox
+}
+
+// Provider abstracts a cloud or bare-metal provider for on-demand devboxes.
+type Provider interface {
+	Name() string
+	Quote(ctx context.Context, minRAMGiB, minCPUs int, preferFast bool) (Spec, error)
+	Create(ctx context.Context, req CreateReq) (InstanceRef, error)
+	Status(ctx context.Context, providerID string) (ProviderStatus, error)
+	// Wipe performs disk erasure and verification before cancellation. Must be idempotent.
+	Wipe(ctx context.Context, providerID string) (WipeResult, error)
+	// Delete cancels or destroys the server at the provider. Must be idempotent (not-found == nil).
+	Delete(ctx context.Context, providerID string) error
+	// ListActive lists active servers at the provider so the orphan sweep can detect leaks.
+	ListActive(ctx context.Context) ([]ProviderInstance, error)
+}

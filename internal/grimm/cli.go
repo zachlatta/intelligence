@@ -33,7 +33,7 @@ A message, task or rule is the rest of the line, - for stdin, or --file PATH.
   ctl hire --role <role> [--name <name>] [--provider claude|codex|antigravity] <task>|-
   ctl say <name> <message>|-             a follow-up to a worker (the manager only)
   ctl peek <name> [--lines N]            the tail of a worker's activity
-  ctl result <name>                      a worker's latest full reply
+  ctl result <name>                      a worker's newest bus result (summary, artifacts, body), else its last reply
   ctl wait <name...> [--timeout S]       block until they finish (at most 10 minutes)
   ctl stop <name>                        interrupt a worker's turn
   ctl archive <name|all>                 archive finished workers (files stay)
@@ -52,7 +52,9 @@ A message, task or rule is the rest of the line, - for stdin, or --file PATH.
                                          attach inline action controls in chat for pending proposals, waiting asks, or sign-offs (alias: ctl workflow attach)
   ctl workflow cancel <run> --why <reason>
   bus read [--limit N] [--mine]          the shared message board
-  bus post --to <name|grimm|all> [--kind chat|handoff|question|result] <message>|-
+  bus show <id>                          one bus message in full (#N from a wakeup)
+  bus post --to <name|grimm|all> [--kind chat|handoff|question|result] [--summary S] [--artifact PATH[@commit]]... <message>|-
+                                         to grimm: over 1500 characters needs --summary (at most 400); the full body is kept
 
 It reaches the server with this host's key (HOST_SERVER and the key, as the host client has them).`
 
@@ -145,6 +147,7 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 	var since int64
 	var attachIDs []string
 	var afterIDs []string
+	var artifacts []string
 	mine := false
 	rest := args[2:]
 	if group == "ctl" && verb == "--state-dir" && len(args) > 3 {
@@ -162,6 +165,17 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 				val = rest[i]
 			}
 			attachIDs = append(attachIDs, val)
+			continue
+		}
+		if name == "--artifact" && strings.HasPrefix(a, "--") {
+			if !hasVal {
+				if i+1 >= len(rest) {
+					return c, fmt.Errorf("%s needs a value", name)
+				}
+				i++
+				val = rest[i]
+			}
+			artifacts = append(artifacts, val)
 			continue
 		}
 		if name == "--after" && strings.HasPrefix(a, "--") {
@@ -388,8 +402,15 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 		if mine {
 			c.Args = []string{"mine"}
 		}
+	case "bus show":
+		c.Verb = "bus-show"
+		if len(pos) != 1 {
+			return c, errors.New("show needs one bus message id, such as #12")
+		}
+		c.Args = []string{strings.TrimPrefix(pos[0], "#")}
 	case "bus post":
 		c.Verb = "bus-post"
+		c.Artifacts = artifacts
 		if c.To == "" {
 			return c, errors.New("post needs --to")
 		}

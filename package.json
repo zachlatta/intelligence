@@ -1,0 +1,11 @@
+{
+  "name": "intelligence-web",
+  "private": true,
+  "description": "Type-check tooling for internal/web browser scripts. No runtime dependencies.",
+  "scripts": {
+    "typecheck": "bun scripts/typecheck.mjs"
+  },
+  "devDependencies": {
+    "typescript": "7.0.2"
+  }
+}

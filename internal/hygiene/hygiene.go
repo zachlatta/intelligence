@@ -144,8 +144,9 @@ func outputPaths(paths []string) []string {
 }
 
 // skipped holds directories that are not part of the repository's contents: git's own, the
-// git-ignored scratch and work directories (TrackedOutput checks nothing in them is tracked).
-var skipped = map[string]bool{".git": true, ".factory-scratch": true, "work": true}
+// git-ignored scratch and work directories (TrackedOutput checks nothing in them is tracked), and
+// the git-ignored node_modules that `make typecheck` installs (third-party files, not ours).
+var skipped = map[string]bool{".git": true, ".factory-scratch": true, "work": true, "node_modules": true}
 
 // ScanTree scans every text file under root, except skipped directories and the built binary.
 func ScanTree(root string) ([]Finding, error) {
