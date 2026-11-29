@@ -13,6 +13,17 @@ RUN set -eu; ldflags="-s -w -X main.buildCommit=${SOURCE_COMMIT}"; \
         -o /out/host/intelligence-${p%/*}-${p#*/} ./cmd/intelligence; \
     done
 
+# The browser scripts type-check (make typecheck) before the tests run. Bun is pinned by image
+# digest; bun.lock pins TypeScript and its platform binaries by hash; no install scripts run.
+FROM oven/bun:1.4.5-alpine@sha256:da816670775f4c2b4e990b6b1847cf5540dcdc721a42033dd331ce7a88ba6a3b AS typecheck
+WORKDIR /src
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile --ignore-scripts
+COPY tsconfig.json tsconfig.sw.json tsconfig.strict.json ./
+COPY scripts/typecheck.mjs scripts/
+COPY internal/web internal/web
+RUN bun scripts/typecheck.mjs && touch /typecheck-passed
+
 # Every test passes, the read-only SQL contract with them, against a throwaway Postgres 18,
 # before an image exists: a failure fails the build, so Coolify never deploys it.
 FROM postgres:18-alpine AS test
@@ -22,6 +33,8 @@ COPY --from=build /usr/local/go /usr/local/go
 COPY --from=build /go/pkg/mod /go/pkg/mod
 ENV PATH=/usr/local/go/bin:$PATH GOPATH=/go GOTOOLCHAIN=local GOFLAGS=-mod=mod CGO_ENABLED=0 INTELLIGENCE_REQUIRE_NODE=1
 COPY --from=build /src /src
+# the test stage, and so the image, needs the type check to have passed
+COPY --from=typecheck /typecheck-passed /typecheck-passed
 WORKDIR /src
 RUN set -eu; \
     mkdir -p /run/pgtest && chown postgres /run/pgtest; \

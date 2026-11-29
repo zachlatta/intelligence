@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"sync"
 	"time"
@@ -166,3 +167,6 @@ func AgentsTopic(host string) string { return "agents:" + host }
 
 // HostResourcesTopic: host's resource report (minutes, filesystems, agents, OOMs) was stored.
 func HostResourcesTopic(host string) string { return "hostres:" + host }
+
+// NotificationsTopic: a new notification event was recorded for accountID.
+func NotificationsTopic(accountID int64) string { return fmt.Sprintf("notif:%d", accountID) }

@@ -1,5 +1,53 @@
 [
   {
+    "id": "android-bubbles-and-notification-stream",
+    "released": "2026-11-29",
+    "title": "Android chat bubbles for Grimm chats and workflow asks",
+    "summary": "Intelligence now includes a minimal native Android app (android/) that opens each Grimm chat and standalone workflow ask as a floating Android Bubble over an authenticated Server-Sent Events stream (GET /api/notifications/stream), with full WebView microphone dictation. Connected Android devices appear on Account under App & notifications with a Send test bubble button, and automatically suppress duplicate Android browser Web Push notifications while connected.",
+    "media": "android-bubbles.png",
+    "mediaAlt": "The Account page App & notifications section in a local demo showing the Send test bubble button and a connected Google Pixel 11 Pro native Android SSE client with Android browser push marked suppressed (no duplicates)."
+  },
+  {
+    "id": "grimm-simplified-mobile-and-rich-updates",
+    "released": "2026-11-29",
+    "title": "Simplified Grimm interface and rich markdown team updates",
+    "summary": "Grimm's mobile layout now uses a 3-target header with the status dot folded into the session picker, two tabs (Chat and Team), a single-row composer, and a 2-tab worker focus view (Updates and Log). Plans/Quota and Standing directives move into the ⋯ menu, consecutive manager reasoning and tool steps collapse into Worked (N steps), duplicate inline action cards defer to Needs you, and worker bus updates, live logs, update drawers, and workflow summaries render as rich markdown with clickable worktree file links.",
+    "media": "grimm-simplified-rich-updates.png",
+    "mediaAlt": "A local Grimm session on host-1 showing consecutive manager steps folded into Worked (3 steps), a clickable work/notes/audit.md file pill in Grimm's reply, a single deduplicated Needs you proposal dock, and rich markdown Updates cards in the Team panel with a Show system toggle."
+  },
+  {
+    "id": "subscription-broker",
+    "released": "2026-11-29",
+    "title": "Subscription broker: devboxes lease Claude, Codex and Antigravity logins",
+    "summary": "Intelligence can now hold its own dedicated Claude, Codex and Antigravity logins and lend devboxes short-lived access, so burst devboxes share your subscriptions and plan balancing without ever holding a refresh token. Enroll each login once with intelligence broker enroll <provider> --login <email> on an enrolled host; Intelligence alone refreshes it (Claude every 6 hours, Codex every 7 days, Antigravity every 40 minutes). A broker login that stops refreshing, or whose sign-in ends within 5 days, shows in the login banner on every page with the enroll command to renew it.",
+    "media": "subscription-broker.png",
+    "mediaAlt": "A local demo of the Hosts page with the login banner saying Claude login first@example.com held by the subscription broker ends Dec 2, with How to fix open and the intelligence broker enroll command beside Copy command."
+  },
+  {
+    "id": "grimm-bottom-pin-and-new-messages-pill",
+    "released": "2026-11-29",
+    "title": "Grimm opens at the newest message with a ↓ N new jump button",
+    "summary": "Grimm sessions now open pinned to the newest message with no visible jump and stay pinned as workflow cards and images finish loading. Scrolling up unpins the thread and loads older messages in place without shifting what you are reading. When new messages arrive while you are scrolled up, a ↓ N new button appears at the bottom of the chat so you can jump straight back to the latest messages.",
+    "media": "grimm-new-messages-pill.gif",
+    "mediaAlt": "A mobile demo of a long Grimm session on host-1 opening at the newest message, scrolling up to load older messages in place, showing a ↓ 2 new button as live messages arrive, and jumping back to the latest message when clicked."
+  },
+  {
+    "id": "grimm-result-summaries",
+    "released": "2026-11-29",
+    "title": "Grimm worker results arrive as a summary with artifacts, never cut off",
+    "summary": "Grimm workers now post their result once, with a one-line summary and links to the files they wrote. The Update in a Grimm chat shows that summary, the artifacts and a pointer to the full text, instead of a long body cut off mid-sentence. The full result stays on the message bus, and Grimm reads it whole when it needs to. A long post with no summary is refused with a hint.",
+    "media": "grimm-result-summaries.png",
+    "mediaAlt": "A local Grimm session on build-box with an expanded Update for athena's result: a one-line summary of why the CSV importer drops rows, two artifact paths with a commit, and the line Full (2460 characters): intelligence grimm bus show #3, beside the message bus with the full result."
+  },
+  {
+    "id": "workflow-dependencies",
+    "released": "2026-11-29",
+    "title": "Queue dependent workflows with --after and dependency graphs",
+    "summary": "Workflow runs and proposals can now depend on other runs or proposals (chains and fan-in, cycles rejected). Pass repeatable --after <id> (and optional --after-condition on_success|on_any_finish) to intelligence grimm ctl workflow request, or dependsOn to the APIs. Approved dependents wait in Waiting on dependency without holding host capacity, then re-validate and start automatically with upstream outcomes, SHAs, and host/repo context. Failed or canceled dependencies block the run, notify you, and offer human-only Start anyway or Cancel beside the Dependency graph.",
+    "media": "workflow-dependencies.png",
+    "mediaAlt": "A local demo of a Factory Task run page on build-box in blocked on dependency status showing the red alert banner for its failed upstream dependency, human-only Start anyway and Cancel run buttons, and the Dependency graph card linking to the failed upstream run."
+  },
+  {
     "id": "grimm-actionable-wakeups-and-folded-status",
     "released": "2026-11-29",
     "title": "Grimm wakes only for actionable updates and folds background noise",

@@ -138,6 +138,8 @@ function statusMeta(r, compact) {
       return { cls: "waiting", label: "Waiting on Zach" };
     }
     const map = {
+      waiting_dependency: ["queued", "Waiting on dep"],
+      dependency_blocked: ["error", "Blocked on dep"],
       queued: ["queued", "Queued"],
       finding_project: ["running", "Finding project"],
       starting: ["running", "Starting"],
@@ -505,14 +507,14 @@ function populateCard(node, it, r) {
           <div class="gw-guidance-head">Grimm mid-run guidance (${grimmEvents.length})</div>
           <ul class="gw-guidance-list">${grimmEvents.map((ev) => `<li class="gw-guidance-item gw-guidance-${esc(ev.kind || "input")}">
             <div class="gw-guidance-meta"><span class="gw-guidance-kind">${esc(guidanceKindLabel(ev.kind))}</span>${ev.at ? `<span class="gw-time">${esc(shortTime(ev.at))}</span>` : ""}</div>
-            <div class="gw-guidance-text">${esc(ev.text || "")}</div>
+            <div class="gw-guidance-text">${renderMarkdown(ev.text || "")}</div>
           </li>`).join("")}</ul>
         </div>`;
       }
       if (r.run_status === "succeeded" && (r.done_summary || (Array.isArray(r.deliverables) && r.deliverables.length))) {
         const delivs = Array.isArray(r.deliverables) ? r.deliverables : [];
         bodyHTML += `<div class="gw-callout gw-callout-done">
-          ${r.done_summary ? `<div class="gw-callout-note">${esc(r.done_summary)}</div>` : ""}
+          ${r.done_summary ? `<div class="gw-callout-note">${renderMarkdown(r.done_summary)}</div>` : ""}
           ${delivs.length ? `<div class="gw-delivs"><b>Deliverables:</b> ${delivs.map((d) => `<code>${esc(d)}</code>`).join(" ")}</div>` : ""}
         </div>`;
       }
@@ -1010,13 +1012,22 @@ function resolveMessagePendingEntries(text, itemId) {
   return entries;
 }
 
+function trayShowsProposal(proposalId) {
+  if (!proposalId || isSessionArchived()) return false;
+  const trayEl = document.getElementById("g-needs-tray");
+  if (!trayEl) return false;
+  const r = runsByProposal.get(proposalId);
+  return !!(r && isNeedsYou(r));
+}
+
 function syncMessageActions(msgNode, text, itemId) {
   if (!msgNode) return;
   if (itemId) msgTextById.set(itemId, text || "");
   const slot = msgNode.querySelector(".gw-msg-actions");
   if (!slot) return;
   const idPart = itemId || msgNode.dataset.id || "msg";
-  const entries = resolveMessagePendingEntries(text || "", idPart);
+  // De-duplicate against #g-needs-tray: each pending action shows once in the always-reachable dock.
+  const entries = resolveMessagePendingEntries(text || "", idPart).filter((e) => !trayShowsProposal(e.r.proposal_id));
   if (!entries.length || isSessionArchived()) {
     slot.innerHTML = "";
     slot.hidden = true;
@@ -1284,6 +1295,30 @@ function panelDetail(r) {
   return null;
 }
 
+function renderDepsSummaryHTML(r) {
+  const deps = Array.isArray(r && r.dependencies) ? r.dependencies : [];
+  const downs = Array.isArray(r && r.dependents) ? r.dependents : [];
+  if (!deps.length && !downs.length) return "";
+  const parts = [];
+  if (deps.length) {
+    const items = deps.map((d) => {
+      const href = d.kind === "proposal" ? `/workflow-proposals/${esc(d.id)}` : `/workflow-runs/${esc(d.id)}`;
+      const label = d.title || (d.id || "").slice(0, 8);
+      return `<a href="${href}">${esc(label)}</a> (${esc(d.status || d.state || "waiting")})`;
+    }).join(", ");
+    parts.push(`Waits on: ${items}`);
+  }
+  if (downs.length) {
+    const items = downs.map((d) => {
+      const href = d.kind === "proposal" ? `/workflow-proposals/${esc(d.id)}` : `/workflow-runs/${esc(d.id)}`;
+      const label = d.title || (d.id || "").slice(0, 8);
+      return `<a href="${href}">${esc(label)}</a> (${esc(d.status || "waiting")})`;
+    }).join(", ");
+    parts.push(`Blocks: ${items}`);
+  }
+  return `<div class="g-wf-detail g-wf-detail-muted">${parts.join(" · ")}</div>`;
+}
+
 function renderPanelItem(r) {
   const st = statusMeta(r, true);
   const title = displayTitle(r);
@@ -1296,6 +1331,7 @@ function renderPanelItem(r) {
     ? `${Math.min(r.run_step + 1, r.step_count)}/${r.step_count}${r.step_title || r.step_id ? " · " + (r.step_title || r.step_id) : ""}`
     : "";
   const detail = panelDetail(r);
+  const depsHTML = renderDepsSummaryHTML(r);
   const proposalTag = !r.run_id ? `<span class="g-wf-tag">proposal</span>` : "";
   const key = r.run_id || r.proposal_id || "";
 
@@ -1311,6 +1347,7 @@ function renderPanelItem(r) {
       ${proposalTag}
       <a class="g-wf-open" href="${href}" aria-label="${r.run_id ? "Open run" : "Review proposal"}">${r.run_id ? "Run ↗" : "Proposal ↗"}</a>
     </div>
+    ${depsHTML}
     ${detail ? `<div class="g-wf-detail g-wf-detail-${esc(detail.cls)}" title="${esc(detail.text)}">${esc(detail.text)}</div>` : ""}
   </article>`;
 }

@@ -5,17 +5,22 @@
 // sent when the What's New page shows them (it marks each with data-unseen) or when the note is
 // dismissed.
 (() => {
+  /** @typedef {{ id: string, title: string }} Entry */
+
+  /** @param {string[]} ids @returns {Promise<void>} */
   const seen = (ids) => fetch("/api/whats-new/seen", { method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ ids }) }).then((r) => { if (!r.ok) throw new Error("mark seen: " + r.status); });
 
+  /** @returns {Promise<Entry[]>} */
   async function unseen() {
     const r = await fetch("/api/sql", { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ query: "SELECT id, title FROM whats_new_unseen ORDER BY released_on DESC, position" }) });
     if (!r.ok) return []; // signed out (the sign-in page) or the database is away: show nothing
-    return (await r.json()).rows.map(([id, title]) => ({ id, title }));
+    return (await r.json()).rows.map((/** @type {[string, string]} */ [id, title]) => ({ id, title }));
   }
 
   // the tab shows the count, and says it in its accessible name: "What's New, 3 unseen"
+  /** @param {number} n */
   function setCount(n) {
     const dot = document.getElementById("nav-sw-whatsnew");
     if (dot) {
@@ -24,14 +29,16 @@
       else dot.removeAttribute("title");
     }
     const link = document.getElementById("nav-whats-new");
-    const count = link?.querySelector(".unseen-count");
+    const count = /** @type {HTMLElement | null | undefined} */ (link?.querySelector(".unseen-count"));
     if (!count) return;
     count.hidden = n === 0;
     count.textContent = n === 0 ? "" : String(n);
-    if (n === 0) link.removeAttribute("aria-label");
-    else link.setAttribute("aria-label", "What's New, " + n + " unseen");
+    // count is inside link, so link is there
+    if (n === 0) /** @type {HTMLElement} */ (link).removeAttribute("aria-label");
+    else /** @type {HTMLElement} */ (link).setAttribute("aria-label", "What's New, " + n + " unseen");
   }
 
+  /** @param {Entry[]} entries at least one */
   function note(entries) {
     const top = document.querySelector("header.topbar");
     if (!top || document.querySelector(".whatsnew-note")) return;
@@ -43,7 +50,7 @@
     const what = document.createElement("span");
     what.className = "what";
     const b = document.createElement("b");
-    b.textContent = "New: " + entries[0].title;
+    b.textContent = "New: " + /** @type {Entry} */ (entries[0]).title;
     what.append(b);
     if (entries.length > 1) what.append(" and " + (entries.length - 1) + " more");
     const open = document.createElement("a");
@@ -72,7 +79,7 @@
 
   async function run() {
     // the What's New page: what it shows unseen is seen now; its "New" marks stay until the next load
-    const shown = [...document.querySelectorAll("[data-unseen]")].map((el) => el.dataset.unseen);
+    const shown = [.../** @type {NodeListOf<HTMLElement>} */ (document.querySelectorAll("[data-unseen]"))].map((el) => /** @type {string} */ (el.dataset.unseen));
     if (shown.length) {
       try { await seen(shown); } catch (err) { console.warn(err); }
     }

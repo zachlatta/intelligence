@@ -3,3 +3,14 @@
 # Public repo: agent work items (reports, audits, scratch) belong in the private desk repo, not here.
 /work/
 /scratch/
+# Android / Gradle build outputs and local secrets
+/android/.gradle/
+/android/.kotlin/
+/android/build/
+/android/app/build/
+/android/local.properties
+*.apk
+*.aab
+*.keystore
+*.jks
+/node_modules/

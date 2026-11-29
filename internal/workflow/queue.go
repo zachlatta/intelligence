@@ -182,7 +182,7 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host string) (*cap
 	// Resident: its agents' memory in this exact minute. Runs that ended since the minute began
 	// are read too: the minute still shows their memory.
 	rows, err := tx.Query(ctx, `SELECT r.id::text, r.created_at,
-			r.status NOT IN ($3, $4, $5, $6, $7) AND (r.start_retry_at IS NOT NULL OR coalesce(c.status NOT IN ('failed','expired'), true)),
+			r.status NOT IN ($3, $4, $5, $6, $7, $9, $10) AND (r.start_retry_at IS NOT NULL OR coalesce(c.status NOT IN ('failed','expired'), true)),
 			r.status = $6,
 			r.start_retry_at IS NULL AND r.launched_at IS NOT NULL AND
 				(r.launched_at >= $2 OR (r.dequeued_at IS NOT NULL AND r.dequeued_at >= $2) OR r.status = $8 OR c.id IS NOT NULL AND (c.finished_at IS NULL OR c.finished_at > $2)),
@@ -204,9 +204,9 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host string) (*cap
 			JOIN agent_minutes m ON m.host = r.host AND m.agent_id = parked_ids.agent_id AND m.minute = $2
 			WHERE r.status = $6 AND pc.status = 'succeeded'
 		) parked ON true
-		WHERE r.host = $1 AND (r.status NOT IN ($3, $4, $5) OR r.finished_at >= $2)
+		WHERE r.host = $1 AND (r.status NOT IN ($3, $4, $5, $9, $10) OR r.finished_at >= $2)
 		ORDER BY r.created_at, r.id`,
-		host, c.m.At, Failed, Canceled, Succeeded, Waiting, Queued, FindingProject)
+		host, c.m.At, Failed, Canceled, Succeeded, Waiting, Queued, FindingProject, WaitingDependency, DependencyBlocked)
 	if err != nil {
 		return nil, err
 	}
@@ -572,15 +572,18 @@ func (e *Engine) recordAdmission(ctx context.Context, tx pgx.Tx, runID, host, st
 // StartQueued starts, on each host with a queue, its queued runs in order while the host has room
 // (room). Runs started by hand go first, then immediate runs, which start whatever the load.
 func (e *Engine) StartQueued(ctx context.Context) error {
+	var errs []error
+	if err := e.ReconcileDependencies(ctx); err != nil {
+		errs = append(errs, err)
+	}
 	rows, err := e.p.Query(ctx, "SELECT DISTINCT host FROM workflow_run_queue")
 	if err != nil {
-		return err
+		return errors.Join(append(errs, err)...)
 	}
 	hosts, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	if err != nil {
-		return err
+		return errors.Join(append(errs, err)...)
 	}
-	var errs []error
 	for _, host := range hosts {
 		for {
 			txCtx, flushPushes := e.CollectPushes(ctx)
@@ -934,22 +937,28 @@ func (e *Engine) startRetryNow(ctx context.Context, tx pgx.Tx, r run) error {
 	return nil
 }
 
-// hostAway says why host takes no new work now ("" when it can): it comes and goes
-// (hosts.intermittent) and is not available at the engine's clock (host_availability, the
-// function host_status.available reads): away while it holds no stream, returning while it has
-// been back under a minute or has not measured itself in the last three. It comes back by itself
-// once it is up and reporting. An ordinary host is never away here: its capacity says when it waits.
+// hostAway says why host takes no new work now ("" when it can): it is draining ahead of teardown
+// (hosts.draining), or it comes and goes (hosts.intermittent) and is not available at the engine's
+// clock (host_availability, the function host_status.available reads): away while it holds no
+// stream, returning while it has been back under a minute or has not measured itself in the last
+// three. An ordinary non-draining host is never away here: its capacity says when it waits.
 func (e *Engine) hostAway(ctx context.Context, tx pgx.Tx, host string) (string, error) {
-	var intermittent bool
+	var intermittent, draining bool
 	var availability string
 	var lastSeen time.Time
-	err := tx.QueryRow(ctx, "SELECT h.intermittent, host_availability(h, $2), h.last_seen FROM hosts h WHERE h.name = $1",
-		host, e.Now()).Scan(&intermittent, &availability, &lastSeen)
-	if errors.Is(err, pgx.ErrNoRows) || err == nil && (!intermittent || availability == "available") {
+	err := tx.QueryRow(ctx, "SELECT h.intermittent, h.draining, host_availability(h, $2), h.last_seen FROM hosts h WHERE h.name = $1",
+		host, e.Now()).Scan(&intermittent, &draining, &availability, &lastSeen)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil
 	}
 	if err != nil {
 		return "", err
+	}
+	if draining {
+		return fmt.Sprintf("%s is draining ahead of teardown and takes no new work", host), nil
+	}
+	if !intermittent || availability == "available" {
+		return "", nil
 	}
 	if availability == "away" {
 		return fmt.Sprintf("%s comes and goes and is away (last seen %s): waiting for it to come back",

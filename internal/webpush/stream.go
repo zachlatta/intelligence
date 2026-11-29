@@ -1,0 +1,145 @@
+package webpush
+
+import (
+	"context"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/zachlatta/intelligence/internal/fleet"
+)
+
+// StreamClientFreshTTL is how recent a connected SSE client's last_seen_at must be for it to
+// count as actively suppressing duplicate Android browser Web Push notifications.
+const StreamClientFreshTTL = 2 * time.Minute
+
+// NotificationEvent is a single event written to notification_events and streamed over SSE to
+// native clients such as the Intelligence Android app (for Android Bubbles).
+type NotificationEvent struct {
+	ID                int64     `json:"id"`
+	Kind              string    `json:"kind"`
+	ConversationID    string    `json:"conversationId"`
+	ConversationTitle string    `json:"conversationTitle"`
+	Title             string    `json:"title"`
+	Body              string    `json:"body"`
+	URL               string    `json:"url"`
+	Tag               string    `json:"tag,omitempty"`
+	CreatedAt         time.Time `json:"createdAt"`
+}
+
+// RowQuerier is satisfied by both *pgxpool.Pool and pgx.Tx.
+type RowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// RecordEvent inserts a notification event for accountID and announces it on Postgres NOTIFY
+// in the same statement/transaction so SSE clients wake up only after commit.
+func RecordEvent(ctx context.Context, q RowQuerier, accountID int64, ev NotificationEvent) (int64, error) {
+	if accountID == 0 || q == nil {
+		return 0, nil
+	}
+	createdAt := ev.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+	var id int64
+	var ignored string
+	err := q.QueryRow(ctx, `WITH ins AS (
+		INSERT INTO notification_events
+			(account_id, kind, conversation_id, conversation_title, title, body, url, tag, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		RETURNING id
+	)
+	SELECT ins.id, pg_notify('fleet', $10)::text FROM ins`,
+		accountID,
+		strings.TrimSpace(ev.Kind),
+		strings.TrimSpace(ev.ConversationID),
+		strings.TrimSpace(ev.ConversationTitle),
+		strings.TrimSpace(ev.Title),
+		strings.TrimSpace(ev.Body),
+		strings.TrimSpace(ev.URL),
+		strings.TrimSpace(ev.Tag),
+		createdAt,
+		fleet.NotificationsTopic(accountID),
+	).Scan(&id, &ignored)
+	return id, err
+}
+
+// UpsertStreamClient records a connected SSE notification client in notification_stream_clients.
+func UpsertStreamClient(ctx context.Context, db *pgxpool.Pool, accountID int64, clientID, deviceName, platform string, suppressPhoneWebPush bool, now time.Time) error {
+	if db == nil || accountID == 0 || strings.TrimSpace(clientID) == "" {
+		return nil
+	}
+	clientID = clipRunesSimple(strings.TrimSpace(clientID), 128)
+	deviceName = clipRunesSimple(strings.TrimSpace(deviceName), 128)
+	platform = normalizePlatform(platform)
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	_, err := db.Exec(ctx, `INSERT INTO notification_stream_clients
+		(account_id, client_id, device_name, platform, suppress_phone_web_push, connected, connected_at, last_seen_at)
+		VALUES ($1, $2, $3, $4, $5, true, $6, $6)
+		ON CONFLICT (account_id, client_id) DO UPDATE
+		SET device_name = EXCLUDED.device_name,
+		    platform = EXCLUDED.platform,
+		    suppress_phone_web_push = EXCLUDED.suppress_phone_web_push,
+		    connected = true,
+		    connected_at = EXCLUDED.connected_at,
+		    last_seen_at = EXCLUDED.last_seen_at`,
+		accountID, clientID, deviceName, platform, suppressPhoneWebPush, now)
+	return err
+}
+
+// HeartbeatStreamClient refreshes last_seen_at for a connected SSE notification client.
+func HeartbeatStreamClient(ctx context.Context, db *pgxpool.Pool, accountID int64, clientID string, now time.Time) error {
+	if db == nil || accountID == 0 || strings.TrimSpace(clientID) == "" {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	_, err := db.Exec(ctx, `UPDATE notification_stream_clients
+		SET last_seen_at = $3, connected = true
+		WHERE account_id = $1 AND client_id = $2`,
+		accountID, clipRunesSimple(strings.TrimSpace(clientID), 128), now)
+	return err
+}
+
+// DisconnectStreamClient marks an SSE notification client as disconnected.
+func DisconnectStreamClient(ctx context.Context, db *pgxpool.Pool, accountID int64, clientID string, now time.Time) error {
+	if db == nil || accountID == 0 || strings.TrimSpace(clientID) == "" {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	_, err := db.Exec(ctx, `UPDATE notification_stream_clients
+		SET connected = false, last_seen_at = $3
+		WHERE account_id = $1 AND client_id = $2`,
+		accountID, clipRunesSimple(strings.TrimSpace(clientID), 128), now)
+	return err
+}
+
+// IsAndroidBrowserUserAgent reports whether a Web Push subscription's User-Agent is an Android browser.
+func IsAndroidBrowserUserAgent(ua string) bool {
+	return strings.Contains(strings.ToLower(ua), "android")
+}
+
+func normalizePlatform(p string) string {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "android", "ios", "web", "desktop":
+		return strings.ToLower(strings.TrimSpace(p))
+	default:
+		return "android"
+	}
+}
+
+func clipRunesSimple(s string, maxRunes int) string {
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes])
+}

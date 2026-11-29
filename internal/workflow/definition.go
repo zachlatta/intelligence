@@ -289,9 +289,11 @@ func (d Definition) Index(id string) int {
 
 // Vars fill a step's instructions: {{run}}, {{input}}, {{repo}} and {{branch}}. Live, when set,
 // is the account's other live runs, which an email or voice-memo run checks before building.
+// Dependencies, when set, summarizes the upstream runs/proposals this run waited on.
 type Vars struct {
 	Run, Input, Repo, Branch string
 	Live                     *LiveRuns
+	Dependencies             string
 }
 
 func (v Vars) fill(s string) string {
@@ -302,11 +304,12 @@ func (v Vars) fill(s string) string {
 // repositories, routing guidance (including for saved definitions), and how to answer.
 func ProjectPrompt(run string, d Definition, input string, repos []string) (string, error) {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s\n\nThe task:\n\n%s\n\n", strings.TrimSpace(d.Project.Instructions), strings.TrimSpace(input))
+	// The host reads the task and the list back by these headers to add fresh origin snapshots.
+	fmt.Fprintf(&b, "%s\n\n%s%s\n\n", strings.TrimSpace(d.Project.Instructions), hostclient.ProjectTaskHeader, strings.TrimSpace(input))
 	if len(repos) == 0 {
 		b.WriteString("This host has no repositories in Paseo yet.\n\n")
 	} else {
-		fmt.Fprintf(&b, "The repositories on this host (their main checkouts):\n\n- %s\n\n", strings.Join(repos, "\n- "))
+		fmt.Fprintf(&b, "%s- %s\n\n", hostclient.ProjectReposHeader, strings.Join(repos, "\n- "))
 	}
 	b.WriteString(projectRoutingGuidance + "\n\n" + ProjectRule + "\n\n")
 	fmt.Fprintf(&b, "Change nothing. When you have decided, run one of these, then stop:\n\n"+
@@ -321,6 +324,8 @@ const projectRoutingGuidance = `Choose by the requested work product, not by top
 - For one-off reports, analyses, decks, emails, research and similar deliverables, choose desk when it is among the candidates. desk is the general workspace for this work, even when it uses data or tools from another repository. Read desk's README before ruling it out.
 - Reading or querying a warehouse does not make its code repository the task's workspace. For example, a deck about program growth using warehouse data belongs in desk; a fix to the warehouse's pipeline or data models belongs in the warehouse repository.
 - Choose a code repository when the task calls for changes to a repository's code, tests, configuration or maintained documentation, or investigation of that repository's behavior. Do not turn a one-off deliverable into a code change merely because its subject appears in a README or recent commits.
+- Local main checkouts can lag behind origin's default branch (run worktrees branch from fresh origin/main, not the local checkout). Always inspect each candidate's fresh remote default branch: fetch origin first (git -C <dir> fetch --no-tags origin) or use the refreshed origin/<default> ref, and read it with git ls-tree, git show origin/main:README.md, git log -n 10 --oneline origin/main and git grep <term> origin/main (using the repo's default branch if not main). Never rule out a repository or answer none just because a feature is missing from a stale local checkout.
+- Dictated requests may misspell or shorten component names (for example, "Grim" for "Grimm"). When zachlatta/intelligence is among the candidates, Grimm (or "Grim"), Plans, Hosts and Workflows are parts of zachlatta/intelligence. Still apply the work-product and visibility rules above: code, UI or behavior fixes for those parts belong in zachlatta/intelligence, while one-off reports, analyses, decks or metrics about them belong in desk.
 - If desk is absent, use another candidate only if the requested work belongs there; otherwise answer none. Do not invent a checkout path.`
 
 // ProjectRule is appended to every finder's prompt after the routing guidance, so saved workflows
@@ -380,6 +385,9 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 	}
 	b.WriteString(".\n\nBefore starting workers, find this agent's workspace ID with Paseo's workspace listing. Pass --workspace <id> explicitly to every worker so it uses this workspace's working directory; --cwd alone can inherit the parent's workspace. Verify each worker with paseo inspect before it edits files. Stop a misplaced worker and relaunch it in the correct workspace. Do not create a replacement worktree in another repository or fall back to a main checkout; if the task names a repository that differs from this run's project, ask Zach before proceeding")
 	fmt.Fprintf(&b, ".\n\nWhat started it:\n\n%s\n\n", strings.TrimSpace(v.Input))
+	if strings.TrimSpace(v.Dependencies) != "" {
+		b.WriteString(strings.TrimSpace(v.Dependencies) + "\n\n")
+	}
 	if v.Live != nil {
 		b.WriteString(liveRunsSection(v.Run, *v.Live) + "\n\n")
 	}
@@ -481,7 +489,7 @@ Use frontier models, and spread the work across the plans: claude/claude-opus-5-
 var Starting = Definition{
 	Trigger: TriggerTask,
 	Project: Project{Mode: ProjectMatch, Provider: "claude", Model: "claude-opus-5-5", Thinking: "medium",
-		Instructions: "Pick the repository this task belongs in. Read each candidate's README and recent commits."},
+		Instructions: "Pick the repository this task belongs in. Inspect each candidate's fresh origin default branch (README, tree, and recent commits), not a stale local checkout."},
 	Orchestrator: Orchestrator{Provider: "antigravity", Model: "gemini-4-neon-medium", Instructions: OrchestratorInstructions},
 	Steps: []Step{
 		{ID: "build", Kind: KindStep, Title: "Do the work", Instructions: "Have sub-agents do this:\n\n{{input}}\n\n" +

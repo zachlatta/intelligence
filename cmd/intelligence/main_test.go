@@ -331,9 +331,13 @@ func TestServerConfigReadsTheWorkflowQueueLimits(t *testing.T) {
 
 func TestServerConfigReadsTheAssemblyAIKey(t *testing.T) {
 	c, err := serverConfig(env(map[string]string{"DATABASE_URL": "postgres://app:p@db/app",
-		"READONLY_DATABASE_URL": "postgres://ro:p@db/app", "ASSEMBLYAI_API_KEY": "k"}))
+		"READONLY_DATABASE_URL": "postgres://ro:p@db/app", "ASSEMBLYAI_API_KEY": "k",
+		"DICTATION_KEYTERMS": " Grimm , CustomTerm , , "}))
 	if err != nil || c.AssemblyAIKey != "k" {
 		t.Errorf("AssemblyAIKey = %q, %v; want k", c.AssemblyAIKey, err)
+	}
+	if len(c.DictationKeyterms) != 2 || c.DictationKeyterms[0] != "Grimm" || c.DictationKeyterms[1] != "CustomTerm" {
+		t.Errorf("DictationKeyterms = %q, want [Grimm CustomTerm]", c.DictationKeyterms)
 	}
 }
 
@@ -449,5 +453,22 @@ func TestSecretsKeyConfig(t *testing.T) {
 	base["INTELLIGENCE_SECRETS_KEY"] = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
 	if c, err = serverConfig(env(base)); err != nil || c.SecretBox == nil {
 		t.Fatalf("a 32-byte key: %v %v", c.SecretBox, err)
+	}
+}
+
+// A devbox's leased credentials live in /run/devbox-secrets unless HOST_BROKER_SECRETS_DIR says
+// otherwise ("off": none). runHost syncs leases only when the directory exists.
+func TestHostConfigBrokerDir(t *testing.T) {
+	h := func() (string, error) { return "h", nil }
+	c, _ := hostConfig(env(map[string]string{"HOST_SERVER": "https://x"}), h)
+	if c.BrokerDir != "/run/devbox-secrets" {
+		t.Errorf("default %q", c.BrokerDir)
+	}
+	c, _ = hostConfig(env(map[string]string{"HOST_SERVER": "https://x", "HOST_BROKER_SECRETS_DIR": "off"}), h)
+	if c.BrokerDir != "" {
+		t.Errorf("off: %q", c.BrokerDir)
+	}
+	if _, err := hostConfig(env(map[string]string{"HOST_SERVER": "https://x", "HOST_BROKER_SECRETS_DIR": "relative"}), h); err == nil {
+		t.Error("a relative HOST_BROKER_SECRETS_DIR was taken")
 	}
 }
