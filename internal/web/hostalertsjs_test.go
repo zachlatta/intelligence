@@ -48,7 +48,7 @@ func TestHostAlertsScriptShowsARedBannerPerSilentHost(t *testing.T) {
 	node := requireNode(t)
 	run := func(rows string) string {
 		t.Helper()
-		out, err := exec.Command(node, "-e", hostAlertsHarness, "hostalerts.js", rows).CombinedOutput()
+		out, err := exec.Command(node, "-e", hostAlertsHarness, "dist/hostalerts.js", rows).CombinedOutput()
 		if err != nil {
 			t.Fatalf("%v\n%s", err, out)
 		}

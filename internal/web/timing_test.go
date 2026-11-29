@@ -224,7 +224,7 @@ func TestPageLoadScript(t *testing.T) {
 		{"loading", `[]`},
 		{"signedout", `[]`},
 	} {
-		out, err := exec.Command(node, "-e", pageLoadHarness, "pageload.js", tc.mode).CombinedOutput()
+		out, err := exec.Command(node, "-e", pageLoadHarness, "dist/pageload.js", tc.mode).CombinedOutput()
 		if err != nil || strings.TrimSpace(string(out)) != tc.want {
 			t.Errorf("%s: %v\n got %s\nwant %s", tc.mode, err, strings.TrimSpace(string(out)), tc.want)
 		}

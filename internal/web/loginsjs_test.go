@@ -69,7 +69,7 @@ func TestLoginsScriptWarnsAndFixes(t *testing.T) {
 
 	run := func(alerts, act string) string {
 		t.Helper()
-		out, err := exec.Command(node, "-e", loginsHarness, "logins.js", alerts, act).CombinedOutput()
+		out, err := exec.Command(node, "-e", loginsHarness, "dist/logins.js", alerts, act).CombinedOutput()
 		if err != nil {
 			t.Fatalf("%v\n%s", err, out)
 		}
