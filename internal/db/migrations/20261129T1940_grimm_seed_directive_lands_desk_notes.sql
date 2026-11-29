@@ -2,7 +2,11 @@
 -- with desk's bin/land (Zach, 2026-11-29). Each active session whose seed rule is still
 -- Intelligence's untouched old text gets the new rule as a fresh directive, and the old one is
 -- removed: a fresh seq is pushed to running workers with their next message, as any new directive
--- is. A seed rule the human removed, a rule anyone else wrote, and archived sessions are left alone.
+-- is. A manager already running only had the old rule in its prompt, so each migrated session also
+-- gets one manager wakeup quoting the new rule: it wakes the manager (wakes_manager), because the
+-- rule changes what it must do before archiving workers or ending, and an idle session may see no
+-- other update first. A seed rule the human removed, a rule anyone else wrote, and archived
+-- sessions are left alone.
 -- The new text must match grimm.SeedDirective.
 WITH old AS (
     UPDATE grimm_directives d SET removed_at = now()
@@ -19,8 +23,15 @@ WITH old AS (
            'intelligence'
     FROM old o
     RETURNING session_id, account_id, seq, text
+), logged AS (
+    INSERT INTO grimm_events (session_id, account_id, actor, event, level, text, data)
+    SELECT session_id, account_id, 'intelligence', 'directive_add', 'info',
+           'Added directive #' || seq || ': ' || left(text, 200), jsonb_build_object('seq', seq, 'pushedTo', '[]'::jsonb)
+    FROM added
 )
-INSERT INTO grimm_events (session_id, account_id, actor, event, level, text, data)
-SELECT session_id, account_id, 'intelligence', 'directive_add', 'info',
-       'Added directive #' || seq || ': ' || left(text, 200), jsonb_build_object('seq', seq, 'pushedTo', '[]'::jsonb)
+INSERT INTO grimm_wakeups (session_id, account_id, worker, summary, detail, wakes_manager)
+SELECT session_id, account_id, '', 'seed directive updated: landing desk notes allowed',
+       'The session''s seed directive changed. Directive #' || seq || ' replaces #1 and updates your Limits: ' || text ||
+       ' So in desk, land your own and your workers'' work/YYYY-MM-DD-* notes with bin/land before archiving workers or ending the session. Running workers get the new rule with their next message.',
+       true
 FROM added;

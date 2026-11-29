@@ -1679,7 +1679,8 @@ redeploy or a restart loses nothing.
   When the seed text changes, a migration gives each active session whose seed is still the old,
   untouched text the new rule as a fresh directive (pushed to running workers with their next
   message) and removes the old one; removed or human-written rules and archived sessions are left
-  alone.
+  alone. Live managers, whose prompt still has the old rule, receive the new one in their next
+  `[Grimm update]`.
 - **The manager** pre-starts as soon as the worktree is ready, with Grimm's instructions (warm-up
   or the human's first message if already sent). By default it runs on the best eligible Claude
   Opus 5.5 (`claude/claude-opus-5-5`) entry of the account's model groups on the host (the

@@ -1,6 +1,7 @@
 package db_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/db"
@@ -85,6 +86,22 @@ func TestLandNotesMigrationReplacesOnlyUntouchedSeedRules(t *testing.T) {
 					t.Fatalf("%s: session %s directives %+v, want %+v", round, id, got[id], w)
 				}
 			}
+		}
+		// The live manager is woken once with the new rule; no one else is.
+		for id, want := range map[string]int{live: 1, removed: 0, custom: 0, archived: 0} {
+			var n int
+			if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM grimm_wakeups WHERE session_id = $1`, id).Scan(&n); err != nil || n != want {
+				t.Fatalf("%s: session %s has %d wakeups, want %d (%v)", round, id, n, want, err)
+			}
+		}
+		var summary, detail string
+		var wakes bool
+		if err := d.Owner.QueryRow(ctx, `SELECT summary, detail, wakes_manager FROM grimm_wakeups WHERE session_id = $1`, live).Scan(&summary, &detail, &wakes); err != nil {
+			t.Fatal(err)
+		}
+		if summary != "seed directive updated: landing desk notes allowed" || !wakes ||
+			!strings.Contains(detail, grimm.SeedDirective) || !strings.Contains(detail, "#3") || !strings.Contains(detail, "Limits") {
+			t.Fatalf("%s: wakeup %q / %q (wakes %v)", round, summary, detail, wakes)
 		}
 	}
 	replayMigration(t, d, landNotesMigration)
