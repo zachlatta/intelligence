@@ -246,6 +246,43 @@ func TestGrimmSingleRowHeaderAndComposerMicOrder(t *testing.T) {
 	}
 }
 
+func TestGrimmPhoneOverflowPopoversNotHiddenByWrapper(t *testing.T) {
+	t.Parallel()
+	css := readWebFile(t, "grimm.css")
+	js := readWebFile(t, "grimm.js")
+
+	const mobileMarker = "@media (max-width: 780px) {"
+	idx := strings.Index(css, mobileMarker)
+	if idx < 0 {
+		t.Fatalf("grimm.css misses %q", mobileMarker)
+	}
+	mobileCSS := css[idx:]
+
+	// Wrapper containers holding #g-cap-pop and .g-host-card must NOT be display:none on phones.
+	for _, bad := range []string{".g-cap-wrap, .g-bar > .g-host, .g-pill-model { display: none", ".g-cap-wrap { display: none", ".g-host { display: none"} {
+		if strings.Contains(mobileCSS, bad) {
+			t.Errorf("phone CSS must not hide popover wrapper with %q", bad)
+		}
+	}
+	for _, want := range []string{
+		".g-bar .g-cap, .g-bar .g-host-btn { display: none; }",
+		".g-bar > .g-cap-wrap, .g-bar > .g-host:not([hidden]) { position: absolute; width: 0; height: 0; }",
+	} {
+		if !strings.Contains(mobileCSS, want) {
+			t.Errorf("phone CSS misses %q", want)
+		}
+	}
+
+	if !strings.Contains(css, "backdrop-filter: none") {
+		t.Errorf("grimm.css .g-bar must disable backdrop-filter so position:fixed mobile popovers anchor to the viewport")
+	}
+	// openCapPopover must fall back to .g-bar's bottom when #g-cap is hidden, and overflow menu
+	// clicks must stopPropagation so document click handlers don't immediately close the popover.
+	if !strings.Contains(js, `r.height > 0 ? r.bottom`) {
+		t.Errorf("grimm.js openCapPopover should fall back to .g-bar bottom when #g-cap is hidden")
+	}
+}
+
 func TestGrimmHostMeterTextOnlyAtWarnOrCrit(t *testing.T) {
 	t.Parallel()
 	node := requireNode(t)

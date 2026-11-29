@@ -736,7 +736,8 @@ function openPicker() {
   btn.setAttribute("aria-expanded", "true");
   if (matchMedia("(max-width: 780px)").matches) {
     const r = btn.getBoundingClientRect();
-    pop.style.top = Math.round(r.bottom + 6) + "px";
+    const anchor = r.height > 0 ? r.bottom : ($(".g-bar")?.getBoundingClientRect().bottom || 40);
+    pop.style.top = Math.round(anchor + 6) + "px";
   } else {
     pop.style.top = "";
   }
@@ -948,7 +949,8 @@ function openCapPopover() {
   btn.setAttribute("aria-expanded", "true");
   if (matchMedia("(max-width: 780px)").matches) {
     const r = btn.getBoundingClientRect();
-    pop.style.top = Math.round(r.bottom + 6) + "px";
+    const anchor = r.height > 0 ? r.bottom : ($(".g-bar")?.getBoundingClientRect().bottom || 40);
+    pop.style.top = Math.round(anchor + 6) + "px";
   } else {
     pop.style.top = "";
   }
@@ -1656,14 +1658,16 @@ function bindSession() {
     });
     const moreCapBtn = $("#g-more-cap");
     if (moreCapBtn) {
-      moreCapBtn.addEventListener("click", () => {
+      moreCapBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
         setBarExpanded(false);
         openCapPopover();
       });
     }
     const moreHostBtn = $("#g-more-host");
     if (moreHostBtn) {
-      moreHostBtn.addEventListener("click", () => {
+      moreHostBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
         setBarExpanded(false);
         const hb = $("#g-host .g-host-btn");
         if (hb) hb.click();

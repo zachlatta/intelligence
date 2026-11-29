@@ -11,7 +11,7 @@
 .grimm { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(15rem, 19rem) minmax(0, 1fr) minmax(17rem, 22rem);
   grid-template-rows: minmax(0, 1fr); grid-template-areas: "left center right"; position: relative; }
 .g-bar { flex: none; display: flex; flex-wrap: nowrap; align-items: center; gap: .4rem; height: var(--topbar-h); min-height: var(--topbar-h);
-  padding: 0 .6rem; border-bottom: 1px solid var(--line); background: var(--panel); min-width: 0; position: relative; z-index: 30; }
+  padding: 0 .6rem; border-bottom: 1px solid var(--line); background: var(--panel); backdrop-filter: none; min-width: 0; position: relative; z-index: 30; }
 @media (display-mode: window-controls-overlay) {
   .g-bar.topbar {
     height: env(titlebar-area-height, var(--topbar-h));
@@ -492,7 +492,9 @@
   .g-picker-wrap { flex: 1 1 6rem; min-width: 0; }
   .g-picker-btn { width: 100%; max-width: none; height: 1.85rem; font-size: 12.5px; padding: 0 .4rem; }
   .g-picker-pop { position: fixed; left: .5rem; right: .5rem; top: auto; width: auto; max-width: none; }
-  .g-vsep, .g-spacer, .g-chip, .g-cap-wrap, .g-bar > .g-host, .g-pill-model { display: none; }
+  .g-vsep, .g-spacer, .g-chip, .g-pill-model { display: none; }
+  .g-bar > .g-cap-wrap, .g-bar > .g-host:not([hidden]) { position: absolute; width: 0; height: 0; }
+  .g-bar .g-cap, .g-bar .g-host-btn { display: none; }
   .g-bar.is-expanded .g-more-mobile-only { display: flex; }
   .g-pill { max-width: 38%; overflow: hidden; padding: 0 .45rem; font-size: 11.5px; height: 1.75rem; }
   #g-pill-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
