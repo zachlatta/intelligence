@@ -331,7 +331,7 @@ func (s *Service) withdrawWorkflow(ctx context.Context, account int64, host, age
 	return fmt.Sprintf("withdrew proposal %s (%s): %s", shortID(propID), wfName, reason), nil
 }
 
-// inputWorkflow sends mid-run guidance from the Grimm manager to a linked running or stalled run,
+// inputWorkflow sends guidance from the Grimm manager to a linked queued, starting, running or stalled run,
 // subject to a per-run rate limit that resets whenever the human posts in the Grimm thread.
 func (s *Service) inputWorkflow(ctx context.Context, account int64, host, agent string, c Call) (string, error) {
 	if s.Workflows == nil {

@@ -1103,7 +1103,11 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 		}
 		_, err = tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, step = 0, workspace_id = $3, orchestrator_id = $4,
 			pending_command = NULL, error='', start_retry_at=NULL, start_retry_queued=false, updated_at = $5 WHERE id = $1`, r.ID, Running, res.WorkspaceID, res.AgentID, at)
-		return err
+		if err != nil {
+			return err
+		}
+		r.Status, r.Step, r.WorkspaceID, r.Orchestrator = Running, 0, res.WorkspaceID, res.AgentID
+		return e.deliverQueuedInputs(ctx, tx, r, nil)
 	})
 	if err == nil {
 		e.sendFailureAlertsBestEffort(ctx)
@@ -1916,6 +1920,9 @@ func (e *Engine) resumeAnswered(ctx context.Context, tx pgx.Tx, r run) error {
 			return err
 		}
 	}
+	if err := e.deliverQueuedInputs(ctx, tx, r, &c.ID); err != nil {
+		return err
+	}
 	now := e.Now()
 	if _, err := tx.Exec(ctx, `UPDATE workflow_runs
 		SET status = $2, park_command = NULL, resume_queued_at = NULL, resume_prompt = '', resume_event_id = NULL,
@@ -2018,8 +2025,12 @@ func (e *Engine) addInputLocked(ctx context.Context, tx pgx.Tx, account int64, r
 	if r.Status == Waiting {
 		return conflict("the orchestrator is asking you a question; use the reply box")
 	}
-	if (r.Status != Running && r.Status != Stalled) || r.Orchestrator == "" {
-		return conflict("additional input needs a running or stalled run with an orchestrator (%s)", r.Status)
+	switch r.Status {
+	case Succeeded, Failed, Canceled:
+		return conflict("additional input cannot be sent to a finished run (%s)", r.Status)
+	case Queued, FindingProject, StartingOrchestrator, Running, Stalled:
+	default:
+		return conflict("additional input cannot be sent in status %s", r.Status)
 	}
 	// Enrolled host names can be reused. Hold ownership until the message commits.
 	var host string
@@ -2037,14 +2048,10 @@ func (e *Engine) addInputLocked(ctx context.Context, tx pgx.Tx, account int64, r
 	if grimmActor.SessionID != "" && stepRequiresHumanSignoff(r) {
 		return forbidden("Grimm steering input is refused during human sign-off; the human must respond in Intelligence")
 	}
-	heading := "Additional input for this run:"
-	if grimmActor.SessionID != "" {
-		heading = fmt.Sprintf("Additional input from Grimm (session %s — automated manager, not the human directly) for this run:", shortGrimmSession(grimmActor.SessionID))
-	} else if actor.KeyID != "" {
-		heading = fmt.Sprintf("Additional input from API key %q for this run:", actor.KeyName)
+	if (r.Status != Running && r.Status != Stalled) || r.Orchestrator == "" {
+		return e.recordQueuedInput(ctx, tx, r, text)
 	}
-	prompt := heading + "\n\n" + text +
-		"\n\nTake this into account as you continue the run. If the run is waiting on an answer, keep waiting for the reply."
+	prompt := formatInputPrompt(grimmActor.SessionID, actor.KeyName, text)
 	return e.sendInput(ctx, tx, r, "input", text, prompt, nil)
 }
 

@@ -1115,7 +1115,9 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 		run := runs[0]
 		// A model suggestion reads as its saved choice; its full text stays in SQL.
 		rows, err = v.pool.Query(ctx, `SELECT e.kind,e.step,e.to_step,e.text,e.at,s.snapshot->'selected',s.token,
-            CASE WHEN i.delivered THEN 'delivered' WHEN i.pending THEN 'pending'
+            CASE WHEN i.delivered THEN 'delivered'
+                 WHEN i.pending AND i.command_id IS NULL THEN 'queued'
+                 WHEN i.pending THEN 'pending'
                  WHEN i.event_id IS NOT NULL THEN 'failed' ELSE '' END, COALESCE(c.error, ''),
             COALESCE(e.api_key_id::text, ''), COALESCE(ek.name, ''), COALESCE(e.grimm_session_id::text, '')
             FROM workflow_run_events e

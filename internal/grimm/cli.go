@@ -45,7 +45,7 @@ A message, task or rule is the rest of the line, - for stdin, or --file PATH.
   ctl workflow list | status <proposal-or-run-id>
   ctl workflow events <run> [--since <event-id>] [--limit N]
   ctl workflow peek <run> [--agent orchestrator|<id>] [--lines N]
-  ctl workflow input <run> <text>|-      send guidance to a running or stalled linked run
+  ctl workflow input <run> <text>|-      send guidance to a queued, starting, running or stalled linked run
   ctl workflow reply <run> <text>|-      answer a waiting clarification ask (refused for sign-off/secrets)
   ctl workflow cancel <run> --why <reason>
   bus read [--limit N] [--mine]          the shared message board

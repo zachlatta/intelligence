@@ -541,3 +541,101 @@ func TestManagerStartRetryBackoffAndDeduplicatedNotices(t *testing.T) {
 		t.Fatalf("after human retry message: epochs=%d, want 5", ep)
 	}
 }
+
+func TestGrimmWorkflowInputOnQueuedRunAndRateLimit(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	r := newRig(t)
+	wf := workflow.NewEngine(r.d.Owner, r.s.now)
+	r.s.Workflows = wf
+
+	// Create a workflow with fixed repo.
+	def := workflow.Starting
+	def.Host = "host-1"
+	def.Orchestrator.Provider = "antigravity"
+	def.Orchestrator.Model = "gemini-4-neon-medium"
+	def.Orchestrator.Thinking = ""
+	def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	def.Steps = []workflow.Step{
+		{ID: "build", Kind: workflow.KindStep, Title: "Build", Instructions: "Build it"},
+	}
+	if _, err := wf.CreateWorkflow(ctx, r.acct, "Factory Task", "Ship", def); err != nil {
+		t.Fatalf("CreateWorkflow: %v", err)
+	}
+	sid := r.ready()
+	r.setAgent("mgr", "idle")
+
+	// Request and approve a workflow run.
+	out, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{
+		Verb: "workflow", Args: []string{"request"}, Workflow: "Factory Task",
+		Summary: "Queued run", Text: "Implement queued input",
+	})
+	if err != nil {
+		t.Fatalf("workflow request: %v", err)
+	}
+	var propID string
+	_ = r.d.Owner.QueryRow(ctx, `SELECT proposal_id::text FROM grimm_workflow_runs WHERE session_id = $1`, sid).Scan(&propID)
+	if propID == "" {
+		t.Fatalf("no linked proposal found (%s)", out)
+	}
+	if err := wf.Decide(ctx, r.acct, propID, "approve"); err != nil {
+		t.Fatalf("Decide approve: %v", err)
+	}
+	var runID string
+	_ = r.d.Owner.QueryRow(ctx, `SELECT run_id::text FROM grimm_workflow_run_status WHERE proposal_id = $1`, propID).Scan(&runID)
+
+	// Put the run in queued status with no orchestrator yet.
+	if _, err := r.d.Owner.Exec(ctx, `UPDATE workflow_runs SET status = 'queued', orchestrator_id = '', pending_command = NULL WHERE id = $1`, runID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Manager sends MaxGrimmInputsPerRun inputs while queued -> all succeed (not 409!), next hits 429!
+	for i := range MaxGrimmInputsPerRun {
+		r.later(time.Second)
+		if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{
+			Verb: "workflow", Args: []string{"input", runID}, Text: "Queued guidance " + string(rune('1'+i)),
+		}); err != nil {
+			t.Fatalf("queued input %d: %v", i, err)
+		}
+	}
+	if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{
+		Verb: "workflow", Args: []string{"input", runID}, Text: "Over limit while queued",
+	}); err == nil || !strings.Contains(err.Error(), "rate limit") {
+		t.Fatalf("expected 429 rate limit on queued run, got %v", err)
+	}
+
+	// Dequeue the run and succeed its create_workspace command: queued inputs arrive in order with Grimm attribution.
+	if err := wf.StartQueued(ctx); err != nil {
+		t.Fatalf("StartQueued: %v", err)
+	}
+	var createCmdID string
+	if err := r.d.Owner.QueryRow(ctx, `SELECT pending_command::text FROM workflow_runs WHERE id = $1`, runID).Scan(&createCmdID); err != nil || createCmdID == "" {
+		t.Fatalf("pending create_workspace = %q (%v)", createCmdID, err)
+	}
+	if _, err := r.d.Owner.Exec(ctx, `UPDATE commands SET status = 'succeeded', result = '{"workspaceId":"w-q","agentId":"orch-q"}', finished_at = $2 WHERE id = $1`, createCmdID, r.s.now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := wf.CommandUpdated(ctx, createCmdID); err != nil {
+		t.Fatalf("CommandUpdated: %v", err)
+	}
+
+	var cmdText string
+	if err := r.d.Owner.QueryRow(ctx, `SELECT args->>'text' FROM commands WHERE host = 'host-1' AND kind = 'send_message' AND args->>'agentId' = 'orch-q' ORDER BY created_at DESC LIMIT 1`).Scan(&cmdText); err != nil {
+		t.Fatalf("missing send_message to orch-q: %v", err)
+	}
+	if !strings.Contains(cmdText, "Additional input from Grimm") {
+		t.Fatalf("delivered queued input missing Grimm attribution:\n%s", cmdText)
+	}
+	prevIdx := -1
+	for i := range MaxGrimmInputsPerRun {
+		want := "Queued guidance " + string(rune('1'+i))
+		if strings.Count(cmdText, want) != 1 {
+			t.Fatalf("want %q once, got %d:\n%s", want, strings.Count(cmdText, want), cmdText)
+		}
+		idx := strings.Index(cmdText, want)
+		if idx <= prevIdx {
+			t.Fatalf("queued guidance out of order at %d (%s):\n%s", i, want, cmdText)
+		}
+		prevIdx = idx
+	}
+}

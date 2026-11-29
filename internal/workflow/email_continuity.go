@@ -128,7 +128,10 @@ func (e *Engine) emailContinued(ctx context.Context, tx pgx.Tx, r run, c fleet.C
 		if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET pending_command=NULL WHERE id=$1", r.ID); err != nil {
 			return err
 		}
-		return e.continuityEvent(ctx, tx, r.Account, r.ID, "email_continued", fmt.Sprintf("Resumed orchestrator %s of run %s", r.Orchestrator, r.ContinuedRun), r.ContinuedRun)
+		if err := e.continuityEvent(ctx, tx, r.Account, r.ID, "email_continued", fmt.Sprintf("Resumed orchestrator %s of run %s", r.Orchestrator, r.ContinuedRun), r.ContinuedRun); err != nil {
+			return err
+		}
+		return e.deliverQueuedInputs(ctx, tx, r, nil)
 	}
 	// A late delivery result cannot undo a lifecycle decision already made by the agent.
 	if r.Status == Succeeded || r.Status == Failed || r.Status == Canceled {

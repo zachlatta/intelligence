@@ -93,6 +93,19 @@ func TestGrimmAgentLargePayloadMoveRunGuardAndRunPageAttribution(t *testing.T) {
 	}
 	var runID string
 	_ = d.Owner.QueryRow(ctx, `SELECT started_run_id::text FROM workflow_proposals WHERE id = $1`, propID).Scan(&runID)
+
+	// While the run is queued (no orchestrator yet), Grimm workflow input MUST succeed (200, not 409)
+	// and show as Queued for orchestrator on the run page.
+	_, _ = d.Owner.Exec(ctx, `UPDATE workflow_runs SET status = 'queued', orchestrator_id = '', pending_command = NULL WHERE id = $1`, runID)
+	queuedInBody, _ := json.Marshal(grimm.Call{Verb: "workflow", Args: []string{"input", runID}, Text: "Keep the API backwards compatible"})
+	if qir := call(t, anon(h), "POST", grimm.AgentPath, string(queuedInBody), agentHeaders); qir.Code != 200 {
+		t.Fatalf("agent workflow input while queued: %d %s, want 200", qir.Code, qir.Body)
+	}
+	queuedPage := get(t, h, "/workflow-runs/"+runID, nil)
+	if queuedPage.Code != 200 || !strings.Contains(queuedPage.Body.String(), "Queued for orchestrator") || !strings.Contains(queuedPage.Body.String(), "Keep the API backwards compatible") {
+		t.Fatalf("queued run page missing queued Grimm input status")
+	}
+
 	_, _ = d.Owner.Exec(ctx, `UPDATE workflow_runs SET status = 'running', step = 0, orchestrator_id = 'orch-web-1' WHERE id = $1`, runID)
 
 	// POST /api/workflow-runs/{id}/moves MUST refuse Grimm agent via X-Paseo-Agent-Id with 403.

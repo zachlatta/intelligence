@@ -55,7 +55,7 @@ Workflow orchestration (manager-only writes; workers may read):
 - `+"`%[1]s workflow list`"+` and `+"`%[1]s workflow status <proposal-or-run-id>`"+`: check requested and running workflows.
 - `+"`%[1]s workflow events <run> [--since <event-id>] [--limit N]`"+`: read `+"`workflow_run_events`"+` chronologically.
 - `+"`%[1]s workflow peek <run> [--agent orchestrator|<id>] [--lines N]`"+`: tail recent transcript entries of a linked run's orchestrator or worker.
-- `+"`%[1]s workflow input <run> - <<'EOF'`"+`: send guidance, newly researched context, or relayed human chat direction to a running or stalled linked run (rate-limited per run; resets when the human posts).
+- `+"`%[1]s workflow input <run> - <<'EOF'`"+`: send guidance, newly researched context, or relayed human chat direction to a queued, starting, running or stalled linked run (rate-limited per run; resets when the human posts).
 - `+"`%[1]s workflow reply <run> - <<'EOF'`"+`: answer a waiting **clarification** ask (`+"`ask_kind=clarification`"+`) on a linked run when you have verified context or the human's answer from chat. Refused by the server on sign-off steps and secret asks.
 - `+"`%[1]s workflow cancel <run> --why \"<reason>\"`"+`: cancel a linked run ONLY when the human explicitly instructed cancellation in this thread.
 
