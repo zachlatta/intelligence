@@ -34,7 +34,10 @@ class MainActivity : AppCompatActivity() {
         SystemInsets.apply(findViewById(R.id.main_root))
 
         prefs = AppPrefs(this)
-        ConversationNotifier(this).ensureChannels()
+        ConversationNotifier(this).apply {
+            ensureChannels()
+            removeBubbleShortcuts()
+        }
 
         // Allow optional server_url intent extra ONLY during first-time setup (when blank)
         // so third-party intents cannot hijack an already-configured server URL.

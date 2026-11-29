@@ -12,6 +12,7 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.pm.ShortcutManagerCompat
 
 /**
  * Notification channels, the foreground service's status notification, and standard
@@ -56,6 +57,19 @@ class ConversationNotifier(private val context: Context) {
             description = context.getString(R.string.channel_conversations_desc)
         }
         nm.createNotificationChannel(convChannel)
+    }
+
+    /**
+     * Android Bubbles needed a long-lived conversation shortcut per chat. Installs upgraded from
+     * that version still hold them (launcher long-press, system Conversations settings), so remove
+     * them. The manifest's static Settings shortcut is not dynamic or cached and stays.
+     */
+    fun removeBubbleShortcuts() {
+        val cached = ShortcutManagerCompat.getShortcuts(context, ShortcutManagerCompat.FLAG_MATCH_CACHED)
+        if (cached.isNotEmpty()) {
+            ShortcutManagerCompat.removeLongLivedShortcuts(context, cached.map { it.id })
+        }
+        ShortcutManagerCompat.removeAllDynamicShortcuts(context)
     }
 
     fun buildServiceNotification(statusText: String): Notification {
