@@ -8,6 +8,22 @@
     "mediaAlt": "A local demo of a Grimm session attaching a pending Factory Task proposal from another session and a direct Release Checklist sign-off run inline under Grimm's message with prefilled recommendations, Approve & start / Edit / Deny and Approve sign-off / Send back buttons, and a live pinned Needs you (2) tray above the composer."
   },
   {
+    "id": "grimm-bottom-pin-and-new-messages-pill",
+    "released": "2026-11-29",
+    "title": "Grimm opens at the newest message with a ↓ N new jump button",
+    "summary": "Grimm sessions now open pinned to the newest message with no visible jump and stay pinned as workflow cards and images finish loading. Scrolling up unpins the thread and loads older messages in place without shifting what you are reading. When new messages arrive while you are scrolled up, a ↓ N new button appears at the bottom of the chat so you can jump straight back to the latest messages.",
+    "media": "grimm-new-messages-pill.gif",
+    "mediaAlt": "A mobile demo of a long Grimm session on host-1 opening at the newest message, scrolling up to load older messages in place, showing a ↓ 2 new button as live messages arrive, and jumping back to the latest message when clicked."
+  },
+  {
+    "id": "grimm-result-summaries",
+    "released": "2026-11-29",
+    "title": "Grimm worker results arrive as a summary with artifacts, never cut off",
+    "summary": "Grimm workers now post their result once, with a one-line summary and links to the files they wrote. The Update in a Grimm chat shows that summary, the artifacts and a pointer to the full text, instead of a long body cut off mid-sentence. The full result stays on the message bus, and Grimm reads it whole when it needs to. A long post with no summary is refused with a hint.",
+    "media": "grimm-result-summaries.png",
+    "mediaAlt": "A local Grimm session on build-box with an expanded Update for athena's result: a one-line summary of why the CSV importer drops rows, two artifact paths with a commit, and the line Full (2460 characters): intelligence grimm bus show #3, beside the message bus with the full result."
+  },
+  {
     "id": "workflow-dependencies",
     "released": "2026-11-29",
     "title": "Queue dependent workflows with --after and dependency graphs",

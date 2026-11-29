@@ -286,6 +286,7 @@ const S = {
   es: null, lastEventId: "", hiddenAt: 0,
   optimistic: new Map(), optimisticWorking: false,
   mdTimers: new Map(), mdParsedText: new Map(), mdLastAt: new Map(),
+  pinned: true, ready: false, gotThread: false, gotState: false, unseen: 0,
 };
 let nextClientId = 0;
 function workerByName(name) { return S.workers.find((w) => w.name === name); }
@@ -411,8 +412,32 @@ function renderItem(it, isLast) {
   node.dataset.id = it.item_id;
   return node;
 }
-function nearBottom() { const t = $("#g-thread"); return t.scrollHeight - t.scrollTop - t.clientHeight < 160; }
-function scrollBottom(force) { const t = $("#g-thread"); if (force || nearBottom()) requestAnimationFrame(() => { t.scrollTop = t.scrollHeight; }); }
+let lastScrollTop = 0;
+let newPillEl = null;
+function syncNewPill() {
+  const p = newPillEl || $("#g-new-pill");
+  if (!p) return;
+  p.hidden = S.pinned || S.unseen <= 0;
+  if (!p.hidden) p.textContent = `↓ ${S.unseen} new`;
+}
+function pinToBottom() {
+  const t = $("#g-thread");
+  if (!t) return;
+  S.pinned = true;
+  S.unseen = 0;
+  syncNewPill();
+  t.scrollTop = t.scrollHeight;
+  lastScrollTop = t.scrollTop;
+}
+function finishInitialPin() {
+  if (S.ready || !S.gotThread || !S.gotState) return;
+  S.ready = true;
+  if (scrollToHashTarget()) S.pinned = false;
+  else pinToBottom();
+  $("#g-thread")?.classList.remove("g-loading");
+}
+function nearBottom() { return S.pinned; }
+function scrollBottom(force) { if (force || S.pinned) pinToBottom(); }
 function lastAssistantID() {
   for (let i = S.order.length - 1; i >= 0; i--) {
     const it = S.items.get(S.order[i]);
@@ -595,10 +620,11 @@ function upsertItems(items, reset) {
     items.forEach((it) => { if (open.has(it.item_id)) it._open = true; });
   }
   reconcileOptimistic(items);
+  const addedIds = [];
   for (const it of items) {
     const prev = S.items.get(it.item_id);
     if (prev && prev._open) it._open = true;
-    if (!prev) S.order.push(it.item_id);
+    if (!prev) { S.order.push(it.item_id); addedIds.push(it.item_id); }
     S.items.set(it.item_id, it);
   }
   if (items.length || reset) {
@@ -608,6 +634,10 @@ function upsertItems(items, reset) {
     });
   }
   const { mergedAttachIds, byMsg } = reconcileWorkflowAttachments();
+  if (!reset && !loadingOlder && S.ready && !S.pinned && addedIds.length) {
+    const freshCount = addedIds.filter((id) => !mergedAttachIds.has(id)).length;
+    if (freshCount > 0) { S.unseen += freshCount; syncNewPill(); }
+  }
   const last = lastAssistantID();
   const touched = new Set(items.map((i) => i.item_id));
   if (reset) for (const cid of S.optimistic.keys()) touched.add(cid);
@@ -652,7 +682,7 @@ function upsertItems(items, reset) {
   }
   markSupersededReasoning();
   $("#g-empty").hidden = S.items.size > 0;
-  if (!scrollToHashTarget() && stick) scrollBottom(true);
+  if (S.ready && !scrollToHashTarget() && stick) scrollBottom(true);
 }
 
 // ---------- older thread items, read through /api/sql a page at a time ----------
@@ -668,10 +698,27 @@ async function loadOlder() {
     const q = root.dataset.olderSql.replace(":session", sqlText(S.id)).replace(":at", sqlText(oldest.at)).replace(":item", sqlText(oldest.item_id));
     const rows = await sql(q);
     const t = $("#g-thread");
+    const box = $("#g-items");
+    const hasRect = typeof t.getBoundingClientRect === "function";
+    const tTop = hasRect ? t.getBoundingClientRect().top : 0;
+    let anchor = null;
+    if (hasRect) {
+      for (const ch of box.children) {
+        if (ch.getBoundingClientRect().bottom > tTop) { anchor = ch; break; }
+      }
+      if (!anchor) anchor = box.firstElementChild;
+    }
+    const anchorOffset = anchor ? anchor.getBoundingClientRect().top - tTop : 0;
     const fromBottom = t.scrollHeight - t.scrollTop;
-    upsertItems(rows.map((r) => r[0]), false);
-    t.scrollTop = t.scrollHeight - fromBottom; // keep what was in view where it was
     S.older = rows.length >= 200;
+    btn.hidden = !S.older;
+    if (rows.length) upsertItems(rows.map((r) => r[0]), false);
+    if (anchor && anchor.isConnected) {
+      t.scrollTop += (anchor.getBoundingClientRect().top - tTop) - anchorOffset;
+    } else if (rows.length) {
+      t.scrollTop = t.scrollHeight - fromBottom;
+    }
+    lastScrollTop = t.scrollTop;
   } catch (e) {
     toast("Could not load older messages: " + e.message, true);
   } finally {
@@ -1371,6 +1418,8 @@ function connect(resumeId) {
       flushAllMarkdown();
       reconcileThread();
     }
+    S.gotState = true;
+    finishInitialPin();
   });
   es.addEventListener("thread", (e) => {
     track(e);
@@ -1382,6 +1431,8 @@ function connect(resumeId) {
     if (d.deltas && d.deltas.length) {
       applyDeltas(d.deltas);
     }
+    S.gotThread = true;
+    finishInitialPin();
   });
   es.addEventListener("bus", (e) => { track(e); addBus(JSON.parse(e.data).items || []); });
   es.addEventListener("activity", (e) => { track(e); addFeed(JSON.parse(e.data).items || []); });
@@ -1736,8 +1787,49 @@ function bindSession() {
     if (e.target === $("#g-end-dialog")) closeEndDialog(true);
   });
 
-  $("#g-older").addEventListener("click", loadOlder);
-  $("#g-thread").addEventListener("scroll", () => { if ($("#g-thread").scrollTop < 80) loadOlder(); }, { passive: true });
+  const thread = $("#g-thread");
+  thread.classList.add("g-loading");
+  const olderBtn = $("#g-older");
+  const sentinel = el("div", "g-older-sentinel");
+  sentinel.setAttribute("aria-hidden", "true");
+  if (typeof thread.insertBefore === "function") {
+    thread.insertBefore(sentinel, olderBtn && olderBtn.parentNode === thread ? olderBtn : thread.firstChild);
+  }
+  newPillEl = el("button", "g-new-pill");
+  newPillEl.id = "g-new-pill"; newPillEl.type = "button"; newPillEl.hidden = true;
+  newPillEl.setAttribute("aria-live", "polite");
+  newPillEl.addEventListener("click", pinToBottom);
+  if (typeof thread.append === "function") thread.append(newPillEl);
+  olderBtn.addEventListener("click", loadOlder);
+  thread.addEventListener("scroll", () => {
+    if (!S.ready || loadingOlder) { lastScrollTop = thread.scrollTop; return; }
+    const cur = thread.scrollTop;
+    const dist = thread.scrollHeight - cur - thread.clientHeight;
+    if (cur < lastScrollTop && dist > 40) {
+      S.pinned = false;
+    } else if (!S.pinned && dist <= 40) {
+      S.pinned = true;
+      S.unseen = 0;
+      syncNewPill();
+    }
+    lastScrollTop = cur;
+  }, { passive: true });
+  if (typeof ResizeObserver === "function") {
+    const ro = new ResizeObserver(() => {
+      if (S.ready && S.pinned && !loadingOlder) pinToBottom();
+    });
+    ro.observe($("#g-items"));
+    ro.observe($("#g-typing"));
+    ro.observe(thread);
+  }
+  if (typeof IntersectionObserver === "function") {
+    const io = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting) && S.ready && !S.pinned && S.older && !loadingOlder) {
+        loadOlder();
+      }
+    }, { root: thread, rootMargin: "120px 0px 0px 0px" });
+    io.observe(sentinel);
+  }
   $("#g-directive-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const box = $("#g-directive-input"); const v = box.value.trim(); if (!v) return;

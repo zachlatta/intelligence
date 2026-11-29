@@ -1,0 +1,1035 @@
+package devbox
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log"
+	"math"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/zachlatta/intelligence/internal/webpush"
+)
+
+const (
+	// Every is the reconciler tick interval (30 s).
+	Every = 30 * time.Second
+	// OrphanEvery is the provider orphan-sweep interval (10 min).
+	OrphanEvery = 10 * time.Minute
+	// LockKey serializes reconciliation across server instances via pg_try_advisory_xact_lock ("devbox").
+	LockKey int64 = 0x646576626f78
+
+	// DefaultIdleTimeout is the default idle teardown threshold (1 h).
+	DefaultIdleTimeout = time.Hour
+	// DefaultDrainLead is how long before idle teardown the host begins draining (5 min).
+	DefaultDrainLead = 5 * time.Minute
+	// DefaultHardLifetime is the default unconditional hard cap (8 h).
+	DefaultHardLifetime = 8 * time.Hour
+	// DefaultHardCapWarnLead is when the hard-cap warning push is sent before expiry (15 min).
+	DefaultHardCapWarnLead = 15 * time.Minute
+	// DefaultBoxSpendCapUSD is the default per-box spend cap ($2.50).
+	DefaultBoxSpendCapUSD = 2.50
+	// DefaultMonthlyBudgetUSD is the default monthly spend ceiling ($50.00).
+	DefaultMonthlyBudgetUSD = 50.00
+	// DefaultWipeTimeout is the Rescue hardware-wipe budget before falling back to crypto_erase_only (120 s).
+	DefaultWipeTimeout = 120 * time.Second
+
+	// Provisioning timeouts before an unready box is auto-canceled.
+	AuctionProvisionTimeout = 25 * time.Minute
+	CloudProvisionTimeout   = 10 * time.Minute
+	// OrphanHardGrace is how far past hard_expires_at a provider instance is swept as an orphan.
+	OrphanHardGrace = 10 * time.Minute
+)
+
+var (
+	// ErrMonthlyBudgetExceeded is returned when an account has reached its monthly devbox spend ceiling.
+	ErrMonthlyBudgetExceeded = errors.New("monthly devbox budget ceiling reached")
+	// ErrBoxSpendCapExceeded is returned when a box's minimum hourly cost already exceeds its per-box spend cap.
+	ErrBoxSpendCapExceeded = errors.New("devbox hourly cost exceeds per-box spend cap")
+)
+
+const (
+	activeRunStatuses  = `('queued','finding_project','starting','running','waiting','stalled')`
+	startedRunStatuses = `('finding_project','starting','running','waiting','stalled')`
+)
+
+// RunCanceler ends an active workflow run through the workflow engine (satisfied by *workflow.Engine).
+type RunCanceler interface {
+	CancelWithReason(ctx context.Context, account int64, runID, reason string) error
+}
+
+// ProvisionOpts overrides default per-box guardrails when provisioning an instance.
+type ProvisionOpts struct {
+	ProposalID   string
+	IdleTimeout  time.Duration // default DefaultIdleTimeout (1 h)
+	HardLifetime time.Duration // default DefaultHardLifetime (8 h)
+	SpendCapUSD  float64       // default DefaultBoxSpendCapUSD ($2.50)
+}
+
+// Instance is a provisioned devbox row returned by Provision.
+type Instance struct {
+	ID                 string
+	AccountID          int64
+	HostName           string
+	Provider           string
+	ProviderInstanceID string
+	ProviderIP         string
+	HourlyUSD          float64
+	MonthlyUSD         float64
+	State              string
+	CreatedAt          time.Time
+	HardExpiresAt      time.Time
+	SpendCapUSD        float64
+}
+
+// Reconciler enforces idle teardown, unconditional hard caps, per-box and monthly spend ceilings,
+// Web Push budget/warning alerts, restart-safe wipe-before-delete teardown, and 10 min orphan sweeps.
+type Reconciler struct {
+	DB               *pgxpool.Pool
+	Providers        map[string]Provider
+	Runs             RunCanceler
+	Push             webpush.Sender
+	AlertAccountID   int64         // fallback account for Web Push alerts on orphans with no DB row
+	MonthlyBudgetUSD float64       // default DefaultMonthlyBudgetUSD ($50.00)
+	BoxSpendCapUSD   float64       // default DefaultBoxSpendCapUSD ($2.50)
+	IdleTimeout      time.Duration // default DefaultIdleTimeout (1 h)
+	HardLifetime     time.Duration // default DefaultHardLifetime (8 h)
+	WipeTimeout      time.Duration // default DefaultWipeTimeout (120 s)
+	OrphanEvery      time.Duration // default OrphanEvery (10 min)
+	Now              func() time.Time
+
+	mu              sync.Mutex
+	lastOrphanSweep time.Time
+}
+
+func (r *Reconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (r *Reconciler) monthlyBudget() float64 {
+	if r.MonthlyBudgetUSD > 0 {
+		return r.MonthlyBudgetUSD
+	}
+	return DefaultMonthlyBudgetUSD
+}
+
+func (r *Reconciler) boxSpendCap() float64 {
+	if r.BoxSpendCapUSD > 0 {
+		return r.BoxSpendCapUSD
+	}
+	return DefaultBoxSpendCapUSD
+}
+
+func (r *Reconciler) idleTimeout() time.Duration {
+	if r.IdleTimeout > 0 {
+		return r.IdleTimeout
+	}
+	return DefaultIdleTimeout
+}
+
+func (r *Reconciler) hardLifetime() time.Duration {
+	if r.HardLifetime > 0 {
+		return r.HardLifetime
+	}
+	return DefaultHardLifetime
+}
+
+func (r *Reconciler) wipeTimeout() time.Duration {
+	if r.WipeTimeout > 0 {
+		return r.WipeTimeout
+	}
+	return DefaultWipeTimeout
+}
+
+func (r *Reconciler) orphanEvery() time.Duration {
+	if r.OrphanEvery > 0 {
+		return r.OrphanEvery
+	}
+	return OrphanEvery
+}
+
+// Run ticks every 30 s until ctx is canceled.
+func (r *Reconciler) Run(ctx context.Context) {
+	tick := time.NewTicker(Every)
+	defer tick.Stop()
+	for {
+		bounded, cancel := context.WithTimeout(ctx, 25*time.Second)
+		err := r.Reconcile(bounded)
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			log.Printf("devbox reconciler: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+// AccruedCost computes Hetzner-style hourly billing (1 h minimum, partial hours rounded up,
+// capped at monthlyUSD when monthlyUSD > 0).
+func AccruedCost(createdAt, endAt time.Time, hourlyUSD, monthlyUSD float64) float64 {
+	if hourlyUSD <= 0 {
+		return 0
+	}
+	elapsed := endAt.Sub(createdAt)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	hours := math.Ceil(elapsed.Hours())
+	if hours < 1 {
+		hours = 1
+	}
+	cost := hours * hourlyUSD
+	if monthlyUSD > 0 && cost > monthlyUSD {
+		cost = monthlyUSD
+	}
+	return math.Round(cost*10000) / 10000
+}
+
+// ComputeHardExpiresAt returns min(createdAt + hardLifetime, createdAt + floor(spendCapUSD / hourlyUSD)).
+func ComputeHardExpiresAt(createdAt time.Time, hardLifetime time.Duration, spendCapUSD, hourlyUSD float64) time.Time {
+	byLifetime := createdAt.Add(hardLifetime)
+	if hourlyUSD > 0 && spendCapUSD > 0 {
+		maxHours := int(math.Floor(spendCapUSD / hourlyUSD))
+		bySpend := createdAt.Add(time.Duration(maxHours) * time.Hour)
+		if bySpend.Before(byLifetime) {
+			return bySpend
+		}
+	}
+	return byLifetime
+}
+
+func utcMonthStart(t time.Time) time.Time {
+	u := t.UTC()
+	return time.Date(u.Year(), u.Month(), 1, 0, 0, 0, 0, time.UTC)
+}
+
+func utcMonthKey(t time.Time) string {
+	return t.UTC().Format("2006-01")
+}
+
+// MonthlySpend returns the account's total accrued devbox spend in the current UTC month.
+func (r *Reconciler) MonthlySpend(ctx context.Context, accountID int64, at time.Time) (float64, error) {
+	monthStart := utcMonthStart(at)
+	monthEnd := monthStart.AddDate(0, 1, 0)
+	var spent float64
+	err := r.DB.QueryRow(ctx, `SELECT coalesce(sum(accrued_usd), 0)
+		FROM devbox_instances
+		WHERE account_id = $1 AND created_at >= $2 AND created_at < $3`,
+		accountID, monthStart, monthEnd).Scan(&spent)
+	return spent, err
+}
+
+// CheckBudget returns ErrMonthlyBudgetExceeded if the account has reached or exceeded
+// the configured monthly budget ceiling.
+func (r *Reconciler) CheckBudget(ctx context.Context, accountID int64, at time.Time) error {
+	spent, err := r.MonthlySpend(ctx, accountID, at)
+	if err != nil {
+		return err
+	}
+	if spent >= r.monthlyBudget() {
+		return fmt.Errorf("%w ($%.2f / $%.2f)", ErrMonthlyBudgetExceeded, spent, r.monthlyBudget())
+	}
+	return nil
+}
+
+// Provision enforces the monthly budget ceiling and per-box spend cap, orders the server
+// from the configured Provider, and records the host and devbox_instances rows in Postgres.
+func (r *Reconciler) Provision(ctx context.Context, accountID int64, hostName string, spec Spec, opts ProvisionOpts) (Instance, error) {
+	now := r.now()
+	if err := r.CheckBudget(ctx, accountID, now); err != nil {
+		return Instance{}, err
+	}
+	spendCap := opts.SpendCapUSD
+	if spendCap <= 0 {
+		spendCap = r.boxSpendCap()
+	}
+	if spec.HourlyUSD > spendCap {
+		return Instance{}, fmt.Errorf("%w ($%.2f/h > $%.2f cap)", ErrBoxSpendCapExceeded, spec.HourlyUSD, spendCap)
+	}
+	idle := opts.IdleTimeout
+	if idle <= 0 {
+		idle = r.idleTimeout()
+	}
+	hardLife := opts.HardLifetime
+	if hardLife <= 0 {
+		hardLife = r.hardLifetime()
+	}
+	prov, ok := r.Providers[spec.Provider]
+	if !ok {
+		return Instance{}, fmt.Errorf("unknown devbox provider %q", spec.Provider)
+	}
+	hardExpires := ComputeHardExpiresAt(now, hardLife, spendCap, spec.HourlyUSD)
+	initialAccrued := AccruedCost(now, now, spec.HourlyUSD, spec.MonthlyUSD)
+
+	// Mint a unique key hash for the ephemeral host so teardown can revoke host_keys cleanly.
+	var keyBytes [32]byte
+	if _, err := rand.Read(keyBytes[:]); err != nil {
+		return Instance{}, err
+	}
+	keyHash := sha256.Sum256(keyBytes[:])
+
+	var inst Instance
+	err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
+		// Re-check monthly budget under advisory lock to serialize concurrent provisions.
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, LockKey); err != nil {
+			return err
+		}
+		monthStart := utcMonthStart(now)
+		monthEnd := monthStart.AddDate(0, 1, 0)
+		var spent float64
+		if err := tx.QueryRow(ctx, `SELECT coalesce(sum(accrued_usd), 0) FROM devbox_instances
+			WHERE account_id = $1 AND created_at >= $2 AND created_at < $3`,
+			accountID, monthStart, monthEnd).Scan(&spent); err != nil {
+			return err
+		}
+		if spent >= r.monthlyBudget() {
+			return fmt.Errorf("%w ($%.2f / $%.2f)", ErrMonthlyBudgetExceeded, spent, r.monthlyBudget())
+		}
+
+		if _, err := tx.Exec(ctx, `INSERT INTO hosts (name, last_seen, ephemeral, draining)
+			VALUES ($1, $2, true, false)
+			ON CONFLICT (name) DO UPDATE SET ephemeral = true, draining = false`,
+			hostName, now); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO host_keys (host, account_id, key_hash, created_at)
+			VALUES ($1, $2, $3, $4)
+			ON CONFLICT (host) DO UPDATE SET account_id = EXCLUDED.account_id, key_hash = EXCLUDED.key_hash`,
+			hostName, accountID, hex.EncodeToString(keyHash[:]), now); err != nil {
+			return err
+		}
+		var propID any
+		if opts.ProposalID != "" {
+			propID = opts.ProposalID
+		}
+		return tx.QueryRow(ctx, `INSERT INTO devbox_instances
+			(account_id, proposal_id, host_name, provider, hourly_usd, monthly_usd, state, created_at,
+			 idle_timeout_min, hard_expires_at, spend_cap_usd, accrued_usd)
+			VALUES ($1, $2, $3, $4, $5, $6, 'provisioning', $7, $8, $9, $10, $11)
+			RETURNING id, account_id, host_name, provider, hourly_usd, monthly_usd, state, created_at, hard_expires_at, spend_cap_usd`,
+			accountID, propID, hostName, spec.Provider, spec.HourlyUSD, spec.MonthlyUSD, now,
+			int(idle/time.Minute), hardExpires, spendCap, initialAccrued).
+			Scan(&inst.ID, &inst.AccountID, &inst.HostName, &inst.Provider, &inst.HourlyUSD, &inst.MonthlyUSD,
+				&inst.State, &inst.CreatedAt, &inst.HardExpiresAt, &inst.SpendCapUSD)
+	})
+	if err != nil {
+		return Instance{}, err
+	}
+
+	ref, err := prov.Create(ctx, CreateReq{
+		DevboxID:      inst.ID,
+		HostName:      hostName,
+		Spec:          spec,
+		HardExpiresAt: hardExpires,
+	})
+	if err != nil {
+		_, _ = r.DB.Exec(ctx, `UPDATE devbox_instances SET state = 'failed', delete_reason = 'provision_failed', last_error = $2 WHERE id = $1`,
+			inst.ID, err.Error())
+		return Instance{}, err
+	}
+	if _, err := r.DB.Exec(ctx, `UPDATE devbox_instances SET provider_instance_id = $2, provider_ip = $3 WHERE id = $1`,
+		inst.ID, ref.ProviderInstanceID, ref.IP); err != nil {
+		return Instance{}, err
+	}
+	inst.ProviderInstanceID = ref.ProviderInstanceID
+	inst.ProviderIP = ref.IP
+	return inst, nil
+}
+
+type pushItem struct {
+	accountID int64
+	msg       webpush.Message
+}
+
+type runToEnd struct {
+	accountID int64
+	runID     string
+	reason    string
+}
+
+type teardownRow struct {
+	id                 string
+	accountID          int64
+	hostName           string
+	provider           string
+	providerInstanceID string
+	state              string
+	hardExpiresAt      time.Time
+	wipingStartedAt    *time.Time
+	wipeMethod         string
+	wipeVerifiedAt     *time.Time
+}
+
+// Reconcile runs one restart-safe reconciliation pass:
+//  1. Under pg_try_advisory_xact_lock(LockKey): accrues cost, expires proposals, enforces
+//     provisioning timeouts, per-box spend cap, unconditional hard lifetime cap, 1 h idle timer,
+//     and 50/80/100% monthly budget alerts.
+//  2. Executes restart-safe teardown transitions (wiping -> deleting -> deleted), committing
+//     wipe_method and wipe_verified_at before calling Provider.Delete.
+//  3. Every 10 minutes, runs the orphan sweep across all registered providers.
+func (r *Reconciler) Reconcile(ctx context.Context) error {
+	now := r.now()
+	var pushes []pushItem
+	var runsToEnd []runToEnd
+	var locked bool
+
+	err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, LockKey).Scan(&locked); err != nil || !locked {
+			return err
+		}
+		var phasePushes []pushItem
+		var phaseRuns []runToEnd
+		var err error
+		if phasePushes, phaseRuns, err = r.reconcileStateTx(ctx, tx, now); err != nil {
+			return err
+		}
+		pushes = append(pushes, phasePushes...)
+		runsToEnd = append(runsToEnd, phaseRuns...)
+
+		budgetPushes, err := r.checkMonthlyBudgetAlertsTx(ctx, tx, now)
+		if err != nil {
+			return err
+		}
+		pushes = append(pushes, budgetPushes...)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if !locked {
+		return nil
+	}
+
+	// End started runs on cap-terminated devboxes through the workflow engine (after commit).
+	if r.Runs != nil {
+		for _, item := range runsToEnd {
+			if cerr := r.Runs.CancelWithReason(ctx, item.accountID, item.runID, item.reason); cerr != nil && ctx.Err() == nil {
+				log.Printf("devbox reconciler cancel run %s: %v", item.runID, cerr)
+			}
+		}
+	}
+
+	// Phase 2: restart-safe teardown (wiping -> deleting -> deleted).
+	if err := r.processTeardowns(ctx, now); err != nil {
+		return err
+	}
+
+	// Phase 3: 10-minute orphan sweep.
+	if r.shouldSweepOrphans(now) {
+		orphanPushes, err := r.sweepOrphans(ctx, now)
+		if err != nil {
+			return err
+		}
+		pushes = append(pushes, orphanPushes...)
+		r.markOrphanSwept(now)
+	}
+
+	r.sendPushes(ctx, pushes)
+	return nil
+}
+
+func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.Time) ([]pushItem, []runToEnd, error) {
+	var pushes []pushItem
+	var runsToEnd []runToEnd
+
+	// Expire stale pending proposals.
+	if _, err := tx.Exec(ctx, `UPDATE devbox_proposals SET status = 'expired'
+		WHERE status = 'pending' AND expires_at <= $1`, now); err != nil {
+		return nil, nil, err
+	}
+
+	// Load all non-terminal instances.
+	rows, err := tx.Query(ctx, `SELECT id, account_id, host_name, provider, provider_instance_id,
+		hourly_usd, monthly_usd, state, created_at, idle_since, idle_timeout_min,
+		hard_expires_at, spend_cap_usd, hard_cap_warned_at
+		FROM devbox_instances
+		WHERE state NOT IN ('deleted', 'failed')
+		ORDER BY created_at`)
+	if err != nil {
+		return nil, nil, err
+	}
+	type instRow struct {
+		id                 string
+		accountID          int64
+		hostName           string
+		provider           string
+		providerInstanceID string
+		hourlyUSD          float64
+		monthlyUSD         float64
+		state              string
+		createdAt          time.Time
+		idleSince          *time.Time
+		idleTimeoutMin     int
+		hardExpiresAt      time.Time
+		spendCapUSD        float64
+		hardCapWarnedAt    *time.Time
+	}
+	instances, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (instRow, error) {
+		var v instRow
+		err := row.Scan(&v.id, &v.accountID, &v.hostName, &v.provider, &v.providerInstanceID,
+			&v.hourlyUSD, &v.monthlyUSD, &v.state, &v.createdAt, &v.idleSince, &v.idleTimeoutMin,
+			&v.hardExpiresAt, &v.spendCapUSD, &v.hardCapWarnedAt)
+		return v, err
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	for _, inst := range instances {
+		// Accrue hourly cost.
+		accrued := AccruedCost(inst.createdAt, now, inst.hourlyUSD, inst.monthlyUSD)
+		if _, err := tx.Exec(ctx, `UPDATE devbox_instances SET accrued_usd = $2 WHERE id = $1`, inst.id, accrued); err != nil {
+			return nil, nil, err
+		}
+
+		// Already tearing down: handled by Phase 2.
+		if inst.state == "wiping" || inst.state == "deleting" {
+			continue
+		}
+
+		// Provisioning / bootstrapping timeout.
+		if inst.state == "provisioning" || inst.state == "bootstrapping" {
+			timeout := AuctionProvisionTimeout
+			if inst.provider == "hetzner_cloud" {
+				timeout = CloudProvisionTimeout
+			}
+			if now.Sub(inst.createdAt) >= timeout {
+				if _, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "provision_failed", false, now); err != nil {
+					return nil, nil, err
+				}
+			}
+			continue
+		}
+
+		// Active check for ready/draining instances.
+		activeRuns, hasActivity, err := hostActivityTx(ctx, tx, inst.hostName)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		// Unconditional per-box spend cap & hard lifetime cap.
+		if accrued >= inst.spendCapUSD {
+			ended, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "spend_cap", true, now)
+			if err != nil {
+				return nil, nil, err
+			}
+			runsToEnd = append(runsToEnd, ended...)
+			continue
+		}
+		if !now.Before(inst.hardExpiresAt) {
+			ended, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "hard_lifetime", true, now)
+			if err != nil {
+				return nil, nil, err
+			}
+			runsToEnd = append(runsToEnd, ended...)
+			continue
+		}
+
+		// 15-minute warning before hard cap when work is still active.
+		if inst.hardCapWarnedAt == nil && hasActivity && !now.Before(inst.hardExpiresAt.Add(-DefaultHardCapWarnLead)) {
+			if _, err := tx.Exec(ctx, `UPDATE devbox_instances SET hard_cap_warned_at = $2 WHERE id = $1`, inst.id, now); err != nil {
+				return nil, nil, err
+			}
+			rem := inst.hardExpiresAt.Sub(now)
+			remMin := max(int(math.Ceil(rem.Minutes())), 1)
+			pushes = append(pushes, pushItem{
+				accountID: inst.accountID,
+				msg: webpush.Message{
+					Title: fmt.Sprintf("Devbox %s hits hard cap soon", inst.hostName),
+					Body:  fmt.Sprintf("%s hits hard cap in %d min (%d active runs).", inst.hostName, remMin, activeRuns),
+					URL:   "/resources",
+					Tag:   "devbox-hardcap-" + inst.id,
+				},
+			})
+		}
+
+		// Idle timer enforcement.
+		if hasActivity {
+			if _, err := tx.Exec(ctx, `UPDATE devbox_instances SET last_active_at = $2, idle_since = NULL, state = 'ready' WHERE id = $1`, inst.id, now); err != nil {
+				return nil, nil, err
+			}
+			if _, err := tx.Exec(ctx, `UPDATE hosts SET draining = false WHERE name = $1`, inst.hostName); err != nil {
+				return nil, nil, err
+			}
+			continue
+		}
+
+		idleSince := now
+		if inst.idleSince != nil {
+			idleSince = *inst.idleSince
+		} else {
+			if _, err := tx.Exec(ctx, `UPDATE devbox_instances SET idle_since = $2 WHERE id = $1`, inst.id, now); err != nil {
+				return nil, nil, err
+			}
+		}
+
+		idleTimeout := time.Duration(inst.idleTimeoutMin) * time.Minute
+		if idleTimeout <= 0 {
+			idleTimeout = r.idleTimeout()
+		}
+		drainLead := DefaultDrainLead
+		if idleTimeout <= drainLead {
+			drainLead = 0
+		}
+
+		if !now.Before(idleSince.Add(idleTimeout)) {
+			if _, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "idle", false, now); err != nil {
+				return nil, nil, err
+			}
+		} else if !now.Before(idleSince.Add(idleTimeout-drainLead)) && inst.state != "draining" {
+			if _, err := tx.Exec(ctx, `UPDATE devbox_instances SET state = 'draining' WHERE id = $1`, inst.id); err != nil {
+				return nil, nil, err
+			}
+			if _, err := tx.Exec(ctx, `UPDATE hosts SET draining = true WHERE name = $1`, inst.hostName); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	return pushes, runsToEnd, nil
+}
+
+func hostActivityTx(ctx context.Context, tx pgx.Tx, hostName string) (activeRuns int, active bool, err error) {
+	if err = tx.QueryRow(ctx, `SELECT count(*)::int FROM workflow_runs
+		WHERE host = $1 AND status IN `+activeRunStatuses, hostName).Scan(&activeRuns); err != nil {
+		return 0, false, err
+	}
+	if activeRuns > 0 {
+		return activeRuns, true, nil
+	}
+	var activeGrimm int
+	if err = tx.QueryRow(ctx, `SELECT count(*)::int FROM grimm_sessions
+		WHERE host = $1 AND status = 'active'`, hostName).Scan(&activeGrimm); err != nil {
+		return 0, false, err
+	}
+	if activeGrimm > 0 {
+		return 0, true, nil
+	}
+	var busyAgents int
+	if err = tx.QueryRow(ctx, `SELECT count(*)::int FROM agents
+		WHERE host = $1 AND status IN ('running', 'initializing')`, hostName).Scan(&busyAgents); err != nil {
+		return 0, false, err
+	}
+	return 0, busyAgents > 0, nil
+}
+
+func startTeardownTx(ctx context.Context, tx pgx.Tx, id, hostName, reason string, endStartedRuns bool, now time.Time) ([]runToEnd, error) {
+	if _, err := tx.Exec(ctx, `UPDATE hosts SET draining = true WHERE name = $1`, hostName); err != nil {
+		return nil, err
+	}
+	var ended []runToEnd
+	if endStartedRuns {
+		rows, err := tx.Query(ctx, `SELECT id, account_id FROM workflow_runs
+			WHERE host = $1 AND status IN `+startedRunStatuses+` ORDER BY created_at`, hostName)
+		if err != nil {
+			return nil, err
+		}
+		ended, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (runToEnd, error) {
+			var v runToEnd
+			v.reason = "devbox hit hard lifetime/spend cap"
+			return v, row.Scan(&v.runID, &v.accountID)
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	_, err := tx.Exec(ctx, `UPDATE devbox_instances
+		SET state = 'wiping',
+		    wiping_started_at = coalesce(wiping_started_at, $3),
+		    delete_reason = CASE WHEN delete_reason = '' THEN $2 ELSE delete_reason END
+		WHERE id = $1`, id, reason, now)
+	return ended, err
+}
+
+func (r *Reconciler) checkMonthlyBudgetAlertsTx(ctx context.Context, tx pgx.Tx, now time.Time) ([]pushItem, error) {
+	ceiling := r.monthlyBudget()
+	if ceiling <= 0 {
+		return nil, nil
+	}
+	monthStart := utcMonthStart(now)
+	monthEnd := monthStart.AddDate(0, 1, 0)
+	monthKey := utcMonthKey(now)
+
+	rows, err := tx.Query(ctx, `SELECT account_id, coalesce(sum(accrued_usd), 0)
+		FROM devbox_instances
+		WHERE created_at >= $1 AND created_at < $2
+		GROUP BY account_id
+		ORDER BY account_id`, monthStart, monthEnd)
+	if err != nil {
+		return nil, err
+	}
+	type acctSpend struct {
+		accountID int64
+		spent     float64
+	}
+	spends, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (acctSpend, error) {
+		var s acctSpend
+		return s, row.Scan(&s.accountID, &s.spent)
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var pushes []pushItem
+	for _, s := range spends {
+		for _, pct := range []int{50, 80, 100} {
+			threshold := ceiling * float64(pct) / 100.0
+			if s.spent < threshold {
+				continue
+			}
+			var inserted int
+			err := tx.QueryRow(ctx, `INSERT INTO devbox_budget_alerts (account_id, month, threshold_pct, spent_usd, ceiling_usd, sent_at)
+				VALUES ($1, $2, $3, $4, $5, $6)
+				ON CONFLICT (account_id, month, threshold_pct) DO NOTHING
+				RETURNING threshold_pct`,
+				s.accountID, monthKey, pct, s.spent, ceiling, now).Scan(&inserted)
+			if errors.Is(err, pgx.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			body := fmt.Sprintf("Monthly devbox spend reached $%.2f of $%.2f (%d%%).", s.spent, ceiling, pct)
+			if pct == 100 {
+				body += " New devboxes are refused until the ceiling is raised."
+			}
+			pushes = append(pushes, pushItem{
+				accountID: s.accountID,
+				msg: webpush.Message{
+					Title: fmt.Sprintf("Devbox budget %d%% reached", pct),
+					Body:  body,
+					URL:   "/resources",
+					Tag:   fmt.Sprintf("devbox-budget-%s-%d", monthKey, pct),
+				},
+			})
+		}
+	}
+	return pushes, nil
+}
+
+func (r *Reconciler) processTeardowns(ctx context.Context, now time.Time) error {
+	rows, err := r.DB.Query(ctx, `SELECT id, account_id, host_name, provider, provider_instance_id, state,
+		hard_expires_at, wiping_started_at, wipe_method, wipe_verified_at
+		FROM devbox_instances
+		WHERE state IN ('wiping', 'deleting')
+		ORDER BY created_at`)
+	if err != nil {
+		return err
+	}
+	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (teardownRow, error) {
+		var v teardownRow
+		return v, row.Scan(&v.id, &v.accountID, &v.hostName, &v.provider, &v.providerInstanceID, &v.state,
+			&v.hardExpiresAt, &v.wipingStartedAt, &v.wipeMethod, &v.wipeVerifiedAt)
+	})
+	if err != nil {
+		return err
+	}
+
+	wipeBudget := r.wipeTimeout()
+	for _, item := range items {
+		prov := r.Providers[item.provider]
+		if item.providerInstanceID == "" {
+			if _, err := r.markDeleted(ctx, item.id, item.hostName, now); err != nil {
+				return err
+			}
+			continue
+		}
+		if prov == nil {
+			_, _ = r.DB.Exec(ctx, `UPDATE devbox_instances SET last_error = $2 WHERE id = $1`,
+				item.id, fmt.Sprintf("unknown provider %q", item.provider))
+			continue
+		}
+
+		// Step 1: Wipe and durably record wipe_method + wipe_verified_at BEFORE Delete.
+		if item.state == "wiping" {
+			var method string
+			var verifiedAt time.Time
+			res, werr := prov.Wipe(ctx, item.providerInstanceID)
+			if werr != nil {
+				budgetExhausted := item.wipingStartedAt != nil && !now.Before(item.wipingStartedAt.Add(wipeBudget))
+				atHardCap := !now.Before(item.hardExpiresAt)
+				if !budgetExhausted && !atHardCap {
+					_, _ = r.DB.Exec(ctx, `UPDATE devbox_instances SET last_error = $2 WHERE id = $1`,
+						item.id, werr.Error())
+					continue
+				}
+				// Wipe budget (120 s) exhausted or hard cap reached: fall back to crypto_erase_only
+				// so billing never leaks past the spend or lifetime cap (design §4.8).
+				method = WipeCryptoEraseOnly
+				verifiedAt = now
+			} else {
+				verifiedAt = res.VerifiedAt
+				if verifiedAt.IsZero() {
+					verifiedAt = now
+				}
+				method = res.Method
+				if method == "" {
+					method = WipeCryptoEraseOnly
+				}
+			}
+			recorded, err := r.recordWipe(ctx, item.id, method, verifiedAt)
+			if err != nil {
+				return err
+			}
+			if !recorded {
+				// Lock was held by another transaction or row already transitioned: never call Delete
+				// without a committed wipe record.
+				continue
+			}
+			item.state = "deleting"
+			item.wipeMethod = method
+			item.wipeVerifiedAt = &verifiedAt
+		}
+
+		// Step 2: Delete at provider (only with a committed wipe record), then revoke host_keys and mark deleted.
+		if item.state == "deleting" {
+			if item.wipeMethod == "" || item.wipeVerifiedAt == nil {
+				continue
+			}
+			if derr := prov.Delete(ctx, item.providerInstanceID); derr != nil {
+				_, _ = r.DB.Exec(ctx, `UPDATE devbox_instances SET last_error = $2 WHERE id = $1`,
+					item.id, derr.Error())
+				continue
+			}
+			if _, err := r.markDeleted(ctx, item.id, item.hostName, now); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (r *Reconciler) recordWipe(ctx context.Context, id, method string, verifiedAt time.Time) (bool, error) {
+	var recorded bool
+	err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
+		var locked bool
+		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, LockKey).Scan(&locked); err != nil || !locked {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `UPDATE devbox_instances
+			SET state = 'deleting', wipe_method = $2, wipe_verified_at = $3, last_error = ''
+			WHERE id = $1 AND state = 'wiping'`, id, method, verifiedAt)
+		if err != nil {
+			return err
+		}
+		recorded = tag.RowsAffected() == 1
+		return nil
+	})
+	return recorded, err
+}
+
+func (r *Reconciler) recordOrphanWipe(ctx context.Context, id, method string, verifiedAt time.Time) (bool, error) {
+	var recorded bool
+	err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
+		var locked bool
+		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, LockKey).Scan(&locked); err != nil || !locked {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `UPDATE devbox_instances
+			SET wipe_method = $2, wipe_verified_at = $3
+			WHERE id = $1 AND wipe_verified_at IS NULL`, id, method, verifiedAt)
+		if err != nil {
+			return err
+		}
+		recorded = tag.RowsAffected() == 1
+		return nil
+	})
+	return recorded, err
+}
+
+func (r *Reconciler) markDeleted(ctx context.Context, id, hostName string, now time.Time) (bool, error) {
+	var updated bool
+	err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
+		var locked bool
+		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, LockKey).Scan(&locked); err != nil || !locked {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM host_keys WHERE host = $1`, hostName); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE hosts SET draining = true WHERE name = $1`, hostName); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `UPDATE devbox_instances
+			SET state = 'deleted', deleted_at = $2, last_error = ''
+			WHERE id = $1 AND state <> 'deleted'`, id, now)
+		if err != nil {
+			return err
+		}
+		updated = tag.RowsAffected() == 1
+		return nil
+	})
+	return updated, err
+}
+
+func (r *Reconciler) shouldSweepOrphans(now time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.lastOrphanSweep.IsZero() {
+		return true
+	}
+	return !now.Before(r.lastOrphanSweep.Add(r.orphanEvery()))
+}
+
+func (r *Reconciler) markOrphanSwept(now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.lastOrphanSweep = now
+}
+
+func (r *Reconciler) sweepOrphans(ctx context.Context, now time.Time) ([]pushItem, error) {
+	names := make([]string, 0, len(r.Providers))
+	for name := range r.Providers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	var pushes []pushItem
+	for _, provName := range names {
+		prov := r.Providers[provName]
+		active, err := prov.ListActive(ctx)
+		if err != nil {
+			log.Printf("devbox orphan sweep %s: %v", provName, err)
+			continue
+		}
+		for _, pi := range active {
+			if !pi.Managed {
+				continue
+			}
+			var (
+				rowID         string
+				accountID     int64
+				hostName      string
+				state         string
+				hardExpiresAt time.Time
+				wipeAt        *time.Time
+			)
+			err := r.DB.QueryRow(ctx, `SELECT id, account_id, host_name, state, hard_expires_at, wipe_verified_at
+				FROM devbox_instances
+				WHERE provider = $1 AND provider_instance_id = $2`,
+				provName, pi.ProviderInstanceID).
+				Scan(&rowID, &accountID, &hostName, &state, &hardExpiresAt, &wipeAt)
+
+			isOrphan := false
+			hasRow := true
+			orphanKind := ""
+			switch {
+			case errors.Is(err, pgx.ErrNoRows):
+				hasRow = false
+				isOrphan = true
+				orphanKind = "untracked at database"
+			case err != nil:
+				return nil, err
+			case state == "deleted" || state == "failed":
+				isOrphan = true
+				orphanKind = "still active after " + state
+			case !now.Before(hardExpiresAt.Add(OrphanHardGrace)):
+				isOrphan = true
+				orphanKind = "past hard cap grace window"
+			}
+			if !isOrphan {
+				continue
+			}
+
+			// Best-effort wipe before deleting; for tracked rows, durably record wipe (or crypto_erase_only fallback) before Delete.
+			if !hasRow || wipeAt == nil {
+				res, werr := prov.Wipe(ctx, pi.ProviderInstanceID)
+				if hasRow {
+					method := WipeCryptoEraseOnly
+					vAt := now
+					if werr == nil {
+						if res.Method != "" {
+							method = res.Method
+						}
+						if !res.VerifiedAt.IsZero() {
+							vAt = res.VerifiedAt
+						}
+					}
+					recorded, rerr := r.recordOrphanWipe(ctx, rowID, method, vAt)
+					if rerr != nil {
+						return nil, rerr
+					}
+					if !recorded {
+						continue
+					}
+				}
+			}
+
+			if derr := prov.Delete(ctx, pi.ProviderInstanceID); derr != nil {
+				log.Printf("devbox orphan delete %s/%s: %v", provName, pi.ProviderInstanceID, derr)
+				continue
+			}
+			if hasRow && state != "deleted" {
+				if err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
+					var locked bool
+					if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, LockKey).Scan(&locked); err != nil || !locked {
+						return err
+					}
+					if _, err := tx.Exec(ctx, `DELETE FROM host_keys WHERE host = $1`, hostName); err != nil {
+						return err
+					}
+					if _, err := tx.Exec(ctx, `UPDATE hosts SET draining = true WHERE name = $1`, hostName); err != nil {
+						return err
+					}
+					_, err := tx.Exec(ctx, `UPDATE devbox_instances
+						SET state = 'deleted', deleted_at = $2,
+						    delete_reason = CASE WHEN delete_reason = '' THEN 'orphan' ELSE delete_reason END
+						WHERE id = $1`, rowID, now)
+					return err
+				}); err != nil {
+					return nil, err
+				}
+			}
+
+			alertAcct := accountID
+			if alertAcct == 0 {
+				alertAcct = r.AlertAccountID
+			}
+			if alertAcct > 0 {
+				label := pi.HostName
+				if label == "" {
+					label = pi.ProviderInstanceID
+				}
+				pushes = append(pushes, pushItem{
+					accountID: alertAcct,
+					msg: webpush.Message{
+						Title: fmt.Sprintf("Orphan devbox %s swept", label),
+						Body:  fmt.Sprintf("Deleted %s/%s (%s).", provName, pi.ProviderInstanceID, orphanKind),
+						URL:   "/resources",
+						Tag:   "devbox-orphan-" + pi.ProviderInstanceID,
+					},
+				})
+			}
+		}
+	}
+	return pushes, nil
+}
+
+func (r *Reconciler) sendPushes(ctx context.Context, pushes []pushItem) {
+	if r.Push == nil || len(pushes) == 0 {
+		return
+	}
+	bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	for _, p := range pushes {
+		if p.accountID <= 0 {
+			continue
+		}
+		if _, _, err := r.Push.SendAccount(bounded, p.accountID, p.msg); err != nil && ctx.Err() == nil {
+			log.Printf("devbox push: %v", err)
+		}
+	}
+}
