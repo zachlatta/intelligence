@@ -13,6 +13,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/webpush"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 type pushRecord struct {
@@ -275,6 +276,7 @@ func TestHardLifetimeCapUnconditional(t *testing.T) {
 	rec := &devbox.Reconciler{
 		DB:        f.d.Owner,
 		Providers: map[string]devbox.Provider{"hetzner_auction": fp},
+		Runs:      workflow.NewEngine(f.d.Owner, func() time.Time { return now }),
 		Push:      push,
 		Now:       func() time.Time { return now },
 	}
@@ -295,6 +297,8 @@ func TestHardLifetimeCapUnconditional(t *testing.T) {
 	}
 	f.markReady(inst.HostName, now)
 	runID := f.insertRun(inst.HostName, "running", now)
+	f.exec(`UPDATE workflow_runs SET orchestrator_id = 'orch-hard-1', pending_command = gen_random_uuid(), queue_reason = 'stale' WHERE id = $1`, runID)
+	queuedRunID := f.insertRun(inst.HostName, "queued", now)
 
 	// At 7h 45m (hard_expires_at - 15m), send exactly one Web Push warning.
 	now = t0.Add(7*time.Hour + 45*time.Minute)
@@ -323,13 +327,42 @@ func TestHardLifetimeCapUnconditional(t *testing.T) {
 		t.Fatalf("want deleted/hard_lifetime with wipe; got state=%q reason=%q wipe=%q/%v", state, reason, wipeMethod, wipeAt)
 	}
 
-	// Active run was failed with hard cap reason.
-	var runStatus, runErr string
-	if err := f.d.Owner.QueryRow(ctx, `SELECT status, error FROM workflow_runs WHERE id = $1`, runID).Scan(&runStatus, &runErr); err != nil {
+	// Active run was cleanly ended through workflow.Engine (status=canceled, pending_command cleared,
+	// cancel event recorded, cancel_agent command queued).
+	var runStatus, queueReason string
+	var pendingCmd *string
+	var finishedAt *time.Time
+	if err := f.d.Owner.QueryRow(ctx, `SELECT status, pending_command, queue_reason, finished_at FROM workflow_runs WHERE id = $1`, runID).
+		Scan(&runStatus, &pendingCmd, &queueReason, &finishedAt); err != nil {
 		t.Fatal(err)
 	}
-	if runStatus != "failed" || !strings.Contains(runErr, "hard lifetime/spend cap") {
-		t.Fatalf("want active run failed with cap reason, got status=%q err=%q", runStatus, runErr)
+	if runStatus != "canceled" || pendingCmd != nil || queueReason != "" || finishedAt == nil {
+		t.Fatalf("want active run cleanly canceled via engine; got status=%q pendingCmd=%v queueReason=%q finishedAt=%v",
+			runStatus, pendingCmd, queueReason, finishedAt)
+	}
+	var eventKind, eventText string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT kind, text FROM workflow_run_events WHERE run_id = $1 ORDER BY id DESC LIMIT 1`, runID).
+		Scan(&eventKind, &eventText); err != nil {
+		t.Fatalf("expected cancel event on workflow_run_events: %v", err)
+	}
+	if eventKind != "cancel" || !strings.Contains(eventText, "hard lifetime/spend cap") {
+		t.Fatalf("want cancel event with cap reason, got kind=%q text=%q", eventKind, eventText)
+	}
+	var cancelCmds int
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM commands WHERE host = $1 AND kind = 'cancel_agent'`, inst.HostName).Scan(&cancelCmds); err != nil {
+		t.Fatal(err)
+	}
+	if cancelCmds != 1 {
+		t.Fatalf("want 1 cancel_agent command queued for orchestrator, got %d", cancelCmds)
+	}
+
+	// A queued run that never started on this host must NOT be wrongly ended.
+	var queuedStatus string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT status FROM workflow_runs WHERE id = $1`, queuedRunID).Scan(&queuedStatus); err != nil {
+		t.Fatal(err)
+	}
+	if queuedStatus != "queued" {
+		t.Fatalf("queued run should stay queued, got %q", queuedStatus)
 	}
 }
 
@@ -344,6 +377,7 @@ func TestPerBoxSpendCap(t *testing.T) {
 	rec := &devbox.Reconciler{
 		DB:        f.d.Owner,
 		Providers: map[string]devbox.Provider{"hetzner_auction": fp},
+		Runs:      workflow.NewEngine(f.d.Owner, func() time.Time { return now }),
 		Now:       func() time.Time { return now },
 	}
 
@@ -363,7 +397,9 @@ func TestPerBoxSpendCap(t *testing.T) {
 		t.Fatalf("HardExpiresAt = %v, want %v", inst.HardExpiresAt, t0.Add(5*time.Hour))
 	}
 	f.markReady(inst.HostName, now)
-	f.insertRun(inst.HostName, "running", now)
+	runID := f.insertRun(inst.HostName, "running", now)
+	f.exec(`UPDATE workflow_runs SET pending_command = gen_random_uuid() WHERE id = $1`, runID)
+	queuedRunID := f.insertRun(inst.HostName, "queued", now)
 
 	// At 4h 30m (5 billed hours = $2.50), spend cap is hit -> unconditional teardown with delete_reason='spend_cap'.
 	now = t0.Add(4*time.Hour + 30*time.Minute)
@@ -376,6 +412,30 @@ func TestPerBoxSpendCap(t *testing.T) {
 	}
 	if accrued != 2.50 {
 		t.Fatalf("accrued = %.2f, want 2.50", accrued)
+	}
+
+	// Started run ended cleanly through workflow.Engine; queued run stayed queued.
+	var runStatus string
+	var pendingCmd *string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT status, pending_command FROM workflow_runs WHERE id = $1`, runID).Scan(&runStatus, &pendingCmd); err != nil {
+		t.Fatal(err)
+	}
+	if runStatus != "canceled" || pendingCmd != nil {
+		t.Fatalf("want started run canceled with nil pending_command; got status=%q pendingCmd=%v", runStatus, pendingCmd)
+	}
+	var events int
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind = 'cancel'`, runID).Scan(&events); err != nil {
+		t.Fatal(err)
+	}
+	if events != 1 {
+		t.Fatalf("want 1 cancel event for spend-cap run, got %d", events)
+	}
+	var queuedStatus string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT status FROM workflow_runs WHERE id = $1`, queuedRunID).Scan(&queuedStatus); err != nil {
+		t.Fatal(err)
+	}
+	if queuedStatus != "queued" {
+		t.Fatalf("queued run should stay queued, got %q", queuedStatus)
 	}
 }
 
