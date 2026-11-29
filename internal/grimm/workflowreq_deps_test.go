@@ -213,7 +213,7 @@ func TestGrimmMatchModeAfterWithRepoRevalidatesAtStart(t *testing.T) {
 		t.Fatalf("expected failure push notification when requested --repo is missing at start")
 	}
 
-	// Case 2: Repo exists on host-2 by the time upstream finishes -> starts cleanly (finding_project)!
+	// Case 2: Repo exists on host-2 by the time upstream finishes -> skips finder and starts orchestrator in /w/new-repo!
 	propA2, _, _, err := requestCard(t, r, sid, Call{Text: "Set up /w/new-repo on host-2 (attempt 2)"})
 	if err != nil {
 		t.Fatalf("request A2: %v", err)
@@ -244,9 +244,10 @@ func TestGrimmMatchModeAfterWithRepoRevalidatesAtStart(t *testing.T) {
 
 	completeUpstream(runA2)
 
-	var statusB2, errB2 string
-	_ = r.d.Owner.QueryRow(ctx, `SELECT status, error FROM workflow_runs WHERE id=$1`, runB2).Scan(&statusB2, &errB2)
-	if statusB2 != workflow.FindingProject {
-		t.Fatalf("runB2 status when --repo exists at start = %q (error=%q), want %q", statusB2, errB2, workflow.FindingProject)
+	var statusB2, errB2, repoB2 string
+	var selectedB2 bool
+	_ = r.d.Owner.QueryRow(ctx, `SELECT status, error, repo, project_selected FROM workflow_runs WHERE id=$1`, runB2).Scan(&statusB2, &errB2, &repoB2, &selectedB2)
+	if statusB2 != workflow.StartingOrchestrator || !selectedB2 || repoB2 != "/w/new-repo" {
+		t.Fatalf("runB2 when --repo exists at start: status=%q selected=%v repo=%q (error=%q), want %q true /w/new-repo", statusB2, selectedB2, repoB2, errB2, workflow.StartingOrchestrator)
 	}
 }

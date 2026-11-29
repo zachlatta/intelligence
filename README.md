@@ -916,6 +916,15 @@ proposal can choose a host the same way (`"host"` on `POST /api/workflow-proposa
 uses it with `intelligence grimm ctl workflow request --host H`, which refuses a host that is not
 the account's and, with `--repo`, a repository H has not reported; the Grimm card shows the host.
 
+**Explicit repository.** A run or run proposal of a match-project workflow can name its repository:
+`"repo"` (a directory the run's host reports in `host_repositories`) on `POST /api/workflow-runs`
+or `POST /api/workflow-proposals`, or `--repo` on `intelligence grimm ctl workflow request`. The run
+then skips the project finder and starts its orchestrator in that repository, whatever the task text
+mentions; the finder runs only when no repo is given. A task whose first line is `Repo: <directory>`
+for a reported directory is treated the same way. The choice is kept in `workflow_proposals.repo` and
+`workflow_runs.requested_repo`, so approval, dependent starts and Retry keep it. An unreported
+directory is refused (400), or fails a dependent run at start; mapped-project workflows refuse a repo.
+
 **Dependencies.** A run or run proposal can wait on other runs or run proposals of the account:
 `"dependsOn"` (UUIDs) and `"dependencyCondition"` (`on_success`, the default, or `on_any_finish`)
 on `POST /api/workflow-runs` or `POST /api/workflow-proposals`, or repeatable `--after <id or
@@ -2688,7 +2697,8 @@ origin (another site's request is refused with 403), and those with a body must 
 - `POST /api/workflow-runs` with `{"workflowId", "input"}`: starts a run on the workflow's host
   (201, with its `Location`), or queues it while the host is near capacity; 400 for a workflow
   saved without one. Optional `"dependsOn"` (run or run-proposal UUIDs) and
-  `"dependencyCondition"` make it a dependent run (Dependencies, above).
+  `"dependencyCondition"` make it a dependent run (Dependencies, above); optional `"repo"` skips the
+  project finder (Explicit repository, above).
 - `POST /api/workflow-runs/{id}/start-anyway` with `{}`: a human browser session's override for a
   `dependency_blocked` run: marks its dependencies overridden and releases it (204; refused for any
   key or Grimm; 409 for a run that is not blocked).

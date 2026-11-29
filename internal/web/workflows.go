@@ -183,7 +183,7 @@ func (a *app) deleteWorkflow(v viewer) http.HandlerFunc {
 	}
 }
 
-// startRun: POST /api/workflow-runs {"workflowId", "input", "host", "dependsOn", "dependencyCondition"}:
+// startRun: POST /api/workflow-runs {"workflowId", "input", "host", "repo", "dependsOn", "dependencyCondition"}:
 // on host, one of the account's, or with none, on the host the workflow names.
 func (a *app) startRun(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -191,13 +191,14 @@ func (a *app) startRun(v viewer) http.HandlerFunc {
 			WorkflowID          string   `json:"workflowId"`
 			Input               string   `json:"input"`
 			Host                string   `json:"host"`
+			Repo                string   `json:"repo,omitempty"`
 			DependsOn           []string `json:"dependsOn,omitempty"`
 			DependencyCondition string   `json:"dependencyCondition,omitempty"`
 		}
 		if !decodeJSON(w, r, &req) {
 			return
 		}
-		id, err := a.wf.StartRunWithDependencies(r.Context(), v.acct.ID, req.WorkflowID, req.Input, strings.TrimSpace(req.Host), req.DependsOn, strings.TrimSpace(req.DependencyCondition))
+		id, err := a.wf.StartRunWithRepoAndDependencies(r.Context(), v.acct.ID, req.WorkflowID, req.Input, strings.TrimSpace(req.Host), strings.TrimSpace(req.Repo), req.DependsOn, strings.TrimSpace(req.DependencyCondition))
 		if err != nil {
 			workflowError(w, err)
 			return
