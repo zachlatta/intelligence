@@ -128,19 +128,29 @@ func parse(provider string, raw []byte) (Credential, error) {
 			c.LastRefresh = t.UTC()
 		}
 	case Antigravity:
-		var f struct {
+		// agy keeps its OAuth token under "token" beside auth_method and id_token_email; a flat
+		// token (no "token" key) is read too.
+		type tok struct {
 			AccessToken  string `json:"access_token"`
 			TokenType    string `json:"token_type"`
 			RefreshToken string `json:"refresh_token"`
 			Expiry       string `json:"expiry"`
-			Email        string `json:"id_token_email"`
+		}
+		var f struct {
+			tok
+			Token *tok   `json:"token"`
+			Email string `json:"id_token_email"`
 		}
 		if err := json.Unmarshal(raw, &f); err != nil {
 			return c, errors.New("antigravity credential file is unreadable")
 		}
-		c.AccessToken, c.TokenType, c.RefreshToken, c.Email = f.AccessToken, f.TokenType, f.RefreshToken, strings.ToLower(f.Email)
-		if t, err := time.Parse(time.RFC3339Nano, f.Expiry); err == nil {
-			c.ExpiresAt = t.UTC()
+		t := f.tok
+		if f.Token != nil {
+			t = *f.Token
+		}
+		c.AccessToken, c.TokenType, c.RefreshToken, c.Email = t.AccessToken, t.TokenType, t.RefreshToken, strings.ToLower(f.Email)
+		if e, err := time.Parse(time.RFC3339Nano, t.Expiry); err == nil {
+			c.ExpiresAt = e.UTC()
 		}
 	default:
 		return c, fmt.Errorf("the broker holds no %q logins: want claude, codex or antigravity", provider)
@@ -189,8 +199,15 @@ func LeaseFile(provider string, c Credential) ([]byte, error) {
 			obj["last_refresh"] = c.LastRefresh.UTC().Format(time.RFC3339Nano)
 		}
 	case Antigravity:
-		obj["access_token"], obj["refresh_token"], obj["expiry"] = c.AccessToken, "", c.ExpiresAt.UTC().Format(time.RFC3339Nano)
-		setIf(obj, "token_type", c.TokenType)
+		t := obj
+		if _, nested := obj["token"].(map[string]any); nested {
+			t = sub(obj, "token")
+		}
+		t["access_token"], t["refresh_token"], t["expiry"] = c.AccessToken, "", c.ExpiresAt.UTC().Format(time.RFC3339Nano)
+		setIf(t, "token_type", c.TokenType)
+		if _, ok := t["expires_in"]; ok && !c.LastRefresh.IsZero() {
+			t["expires_in"] = int64(c.ExpiresAt.Sub(c.LastRefresh).Seconds())
+		}
 	default:
 		return nil, fmt.Errorf("the broker holds no %q logins", provider)
 	}

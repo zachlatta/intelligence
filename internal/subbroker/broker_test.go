@@ -86,8 +86,9 @@ func newFixture(t *testing.T) *fixture {
 	f.enroll(t, Claude, claudeA, claudeFile("claude-a-refresh-0", now.Add(8*time.Hour), now.Add(29*24*time.Hour)))
 	f.enroll(t, Codex, codexL, `{"auth_mode":"chatgpt","tokens":{"id_token":"id-0","access_token":"`+
 		fakeJWT(t, map[string]any{"exp": now.Add(10 * 24 * time.Hour).Unix()})+`","refresh_token":"codex-refresh-0","account_id":"acct-1"}}`)
-	f.enroll(t, Antigravity, agyL, `{"access_token":"agy-access-0","token_type":"Bearer","refresh_token":"agy-refresh-0","expiry":"`+
-		now.Add(time.Hour).Format(time.RFC3339)+`","auth_method":"consumer"}`)
+	// agy's own nested shape
+	f.enroll(t, Antigravity, agyL, `{"token":{"access_token":"agy-access-0","token_type":"Bearer","refresh_token":"agy-refresh-0","expiry":"`+
+		now.Add(time.Hour).Format(time.RFC3339)+`","expires_in":3599},"auth_method":"consumer"}`)
 	return f
 }
 

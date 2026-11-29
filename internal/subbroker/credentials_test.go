@@ -83,6 +83,44 @@ func TestParseAntigravityFile(t *testing.T) {
 	}
 }
 
+// agy writes its token nested: {"token": {...}, "auth_method", "id_token_email"} (agy on Linux,
+// checked 2026-11-29). A lease keeps that shape, with the nested refresh token empty.
+func TestAntigravityNestedFile(t *testing.T) {
+	t.Parallel()
+	file := `{"token":{"access_token":"agy-access-1","token_type":"Bearer","refresh_token":"agy-refresh-1","expiry":"2026-11-29T21:00:00Z","expires_in":3599},` +
+		`"auth_method":"consumer","id_token_email":"Someone@Example.com"}`
+	c, err := ParseFile(Antigravity, []byte(file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.AccessToken != "agy-access-1" || c.RefreshToken != "agy-refresh-1" || c.TokenType != "Bearer" || c.Email != "someone@example.com" ||
+		!c.ExpiresAt.Equal(time.Date(2026, 11, 29, 21, 0, 0, 0, time.UTC)) {
+		t.Fatalf("parsed %+v", c)
+	}
+	now := time.Date(2026, 11, 29, 22, 0, 0, 0, time.UTC)
+	c.AccessToken, c.ExpiresAt, c.LastRefresh = "fresh-access", now.Add(time.Hour), now
+	out, err := LeaseFile(Antigravity, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Token        map[string]any `json:"token"`
+		AccessToken  any            `json:"access_token"`
+		RefreshToken any            `json:"refresh_token"`
+		AuthMethod   string         `json:"auth_method"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Token["access_token"] != "fresh-access" || got.Token["refresh_token"] != "" || got.Token["expiry"] != "2026-11-29T23:00:00Z" ||
+		got.Token["expires_in"] != float64(3600) || got.AccessToken != nil || got.RefreshToken != nil || got.AuthMethod != "consumer" {
+		t.Fatalf("lease file %s", out)
+	}
+	if strings.Contains(string(out), "agy-refresh-1") {
+		t.Fatalf("lease has the refresh token: %s", out)
+	}
+}
+
 // A lease file is the provider's own file with the current access token and no refresh token, so
 // a devbox can use the login and never refresh it.
 func TestLeaseFilesCarryNoRefreshToken(t *testing.T) {
