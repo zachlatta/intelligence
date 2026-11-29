@@ -87,6 +87,7 @@ func (r *Registry) TranscriptCursors(ctx context.Context, host string) (map[stri
 			SELECT agent_id
 			FROM (
 				SELECT e.agent_id, e.kind, e.seq_start, e.seq_end,
+				       max(e.seq_end) OVER (PARTITION BY e.agent_id ORDER BY e.seq_start ROWS UNBOUNDED PRECEDING) AS max_end,
 				       lead(e.seq_start) OVER (PARTITION BY e.agent_id ORDER BY e.seq_start) AS next_seq
 				FROM transcript_entries e
 				JOIN agents a ON a.host = e.host AND a.id = e.agent_id
@@ -94,7 +95,7 @@ func (r *Registry) TranscriptCursors(ctx context.Context, host string) (map[stri
 			) o
 			WHERE o.kind IN ('assistant_message', 'reasoning')
 			  AND o.seq_start = o.seq_end
-			  AND o.next_seq > o.seq_end + 1
+			  AND o.next_seq > o.max_end + 1
 			GROUP BY agent_id
 		)
 		SELECT t.agent_id, t.epoch,
