@@ -15,6 +15,10 @@ import (
 	"github.com/zachlatta/intelligence/internal/fleet"
 )
 
+// HostAdmissionOverride is an alias for fleet.AdmissionOverride so queue admission and host
+// management share one representation.
+type HostAdmissionOverride = fleet.AdmissionOverride
+
 // Limits are when a host is near capacity: a run queues when the host's projected load would reach
 // one of them (room). Zero turns a limit off.
 type Limits struct {
@@ -29,6 +33,14 @@ type Limits struct {
 	MemPeakPct float64
 	MemPeaks   int
 	LoadPerCPU float64 // the 1-minute load average per CPU
+	// MaxConcurrentRuns caps the number of active workflow runs on the host (0 = unlimited).
+	MaxConcurrentRuns int
+	// ReservedMemoryBytes is a hard floor of free memory (in bytes) kept unallocated for
+	// non-workflow workloads such as computer use (0 = off).
+	ReservedMemoryBytes int64
+	// ReservedCPUs is a hard floor of free logical CPUs kept unallocated for non-workflow
+	// workloads (0 = off).
+	ReservedCPUs float64
 	// Fresh is how old the newest minute may be and still say how busy the host is. With an older
 	// one, runs wait for a fresh one. Once the newest is Unmonitored old, a host that is connected
 	// is treated as one that never sent its resources (its monitoring stopped), whose runs start;
@@ -46,6 +58,106 @@ type Limits struct {
 	LightRunMaxBytes     int64
 	LightRunMinFreeBytes int64
 	LightRunMaxUsedPct   float64
+}
+
+type overrideFlags struct {
+	maxConcurrentRuns bool
+	cpuPct            bool
+	memPct            bool
+	memPeakPct        bool
+	loadPerCPU        bool
+	reservedMemory    bool
+	reservedCPUs      bool
+	summary           string
+}
+
+func (f overrideFlags) any() bool {
+	return f.maxConcurrentRuns || f.cpuPct || f.memPct || f.memPeakPct || f.loadPerCPU || f.reservedMemory || f.reservedCPUs
+}
+
+// hasHardGuardrails reports whether this host has any non-bypassable headroom or concurrency
+// overrides (max_concurrent_runs, reserved_memory_bytes, or reserved_cpus > 0).
+func (f overrideFlags) hasHardGuardrails(l Limits) bool {
+	return (f.maxConcurrentRuns && l.MaxConcurrentRuns > 0) ||
+		(f.reservedMemory && l.ReservedMemoryBytes > 0) ||
+		(f.reservedCPUs && l.ReservedCPUs > 0)
+}
+
+func (f overrideFlags) logSummary() string {
+	if f.summary == "" {
+		return "none"
+	}
+	return f.summary
+}
+
+// applyHostOverride merges an optional per-host override onto base limits. Non-nil override fields
+// take precedence over base (including explicit 0, which disables that limit for the host); nil
+// fields inherit base.
+func applyHostOverride(base Limits, ov *HostAdmissionOverride) (Limits, overrideFlags) {
+	if ov == nil {
+		return base, overrideFlags{summary: "none"}
+	}
+	l := base
+	f := overrideFlags{summary: ov.LogSummary()}
+	if ov.MaxConcurrentRuns != nil {
+		l.MaxConcurrentRuns = *ov.MaxConcurrentRuns
+		f.maxConcurrentRuns = true
+	}
+	if ov.CPUPct != nil {
+		l.CPUPct = *ov.CPUPct
+		f.cpuPct = true
+	}
+	if ov.MemPct != nil {
+		l.MemPct = *ov.MemPct
+		f.memPct = true
+	}
+	if ov.MemPeakPct != nil {
+		l.MemPeakPct = *ov.MemPeakPct
+		f.memPeakPct = true
+	}
+	if ov.LoadPerCPU != nil {
+		l.LoadPerCPU = *ov.LoadPerCPU
+		f.loadPerCPU = true
+	}
+	if ov.ReservedMemoryBytes != nil {
+		l.ReservedMemoryBytes = *ov.ReservedMemoryBytes
+		f.reservedMemory = true
+	}
+	if ov.ReservedCPUs != nil {
+		l.ReservedCPUs = *ov.ReservedCPUs
+		f.reservedCPUs = true
+	}
+	return l, f
+}
+
+func loadHostOverride(ctx context.Context, tx pgx.Tx, host string) (*HostAdmissionOverride, error) {
+	var ov HostAdmissionOverride
+	err := tx.QueryRow(ctx, `SELECT max_concurrent_runs, cpu_pct, mem_pct, mem_peak_pct, load_per_cpu,
+		reserved_memory_bytes, reserved_cpus, note
+		FROM host_admission_overrides WHERE host = $1`, host).Scan(
+		&ov.MaxConcurrentRuns, &ov.CPUPct, &ov.MemPct, &ov.MemPeakPct, &ov.LoadPerCPU,
+		&ov.ReservedMemoryBytes, &ov.ReservedCPUs, &ov.Note)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &ov, nil
+}
+
+func (e *Engine) logAdmission(host, runID, decision, reason, overrides string) {
+	if runID == "" {
+		runID = "(new)"
+	}
+	if overrides == "" {
+		overrides = "none"
+	}
+	logf := e.Logf
+	if logf == nil {
+		logf = log.Printf
+	}
+	logf("workflow admission: host=%s run=%s decision=%s overrides=%s reason=%q", host, runID, decision, overrides, reason)
 }
 
 // DefaultLimits queue runs at 85% CPU, a load of 1.5 per CPU, 80% memory with the runs still
@@ -105,11 +217,12 @@ type hostRun struct {
 // capacity is what a host holds, read once per decision while holding its queue lock: its newest
 // minute and its runs.
 type capacity struct {
-	host   string
-	limits Limits
+	host      string
+	limits    Limits
+	overrides overrideFlags
 	// hold is why every run waits whatever its size (no fresh measurement); open says there is no
 	// measurement to judge by (a host that never sent one, or connected but no longer sending),
-	// so every run has room.
+	// so every run has room (subject to MaxConcurrentRuns if configured).
 	hold string
 	open bool
 	// away is why the host takes no new work at all, whatever its load or a run's priority: it
@@ -120,10 +233,49 @@ type capacity struct {
 	runs            []hostRun
 }
 
+// loadActiveRuns loads active workflow runs on host when telemetry is open so MaxConcurrentRuns
+// can still be enforced.
+func loadActiveRuns(ctx context.Context, tx pgx.Tx, host string) ([]hostRun, error) {
+	rows, err := tx.Query(ctx, `SELECT r.id::text, r.created_at
+		FROM workflow_runs r LEFT JOIN commands c ON c.id = r.launch_command
+		WHERE r.host = $1
+		  AND r.status NOT IN ($2, $3, $4, $5, $6, $7, $8)
+		  AND (r.start_retry_at IS NOT NULL OR coalesce(c.status NOT IN ('failed','expired'), true))
+		ORDER BY r.created_at, r.id`,
+		host, Failed, Canceled, Succeeded, Waiting, Queued, WaitingDependency, DependencyBlocked)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (hostRun, error) {
+		var r hostRun
+		r.Active = true
+		return r, row.Scan(&r.ID, &r.Created)
+	})
+}
+
+// unmeasured finishes a capacity with no fresh minute to judge by (open or hold): it reads only
+// the host's active runs, and only when MaxConcurrentRuns still has to count them.
+func (c *capacity) unmeasured(ctx context.Context, tx pgx.Tx) (*capacity, error) {
+	if c.limits.MaxConcurrentRuns <= 0 {
+		return c, nil
+	}
+	runs, err := loadActiveRuns(ctx, tx, c.host)
+	if err != nil {
+		return nil, err
+	}
+	c.runs = runs
+	return c, nil
+}
+
 // loadCapacity reads host's capacity (see room).
 func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host string) (*capacity, error) {
-	c := &capacity{host: host, limits: e.Limits}
-	l, now := e.Limits, e.Now()
+	ov, err := loadHostOverride(ctx, tx, host)
+	if err != nil {
+		return nil, err
+	}
+	l, flags := applyHostOverride(e.Limits, ov)
+	c := &capacity{host: host, limits: l, overrides: flags}
+	now := e.Now()
 	away, err := e.hostAway(ctx, tx, host)
 	if err != nil {
 		return nil, err
@@ -144,7 +296,7 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host string) (*cap
 		host, l.MemCeilingWindow > 0, now.Add(-l.MemCeilingWindow)).Scan(&c.m.At, &c.m.CPUs, &c.m.CPU, &c.m.Load1, &c.m.MemTotal, &c.m.MemMin, &c.m.MemCeiling)
 	if errors.Is(err, pgx.ErrNoRows) {
 		c.open = true
-		return c, nil
+		return c.unmeasured(ctx, tx)
 	}
 	if err != nil {
 		return nil, err
@@ -158,16 +310,16 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host string) (*cap
 		}
 		if connected {
 			c.open = true
-			return c, nil
+			return c.unmeasured(ctx, tx)
 		}
 		c.hold = fmt.Sprintf("%s has no room yet: waiting for %s to report again (last measured %s)",
 			host, host, c.m.At.UTC().Format(time.RFC3339))
-		return c, nil
+		return c.unmeasured(ctx, tx)
 	}
 	if c.m.At.Before(now.Add(-l.Fresh)) {
 		c.hold = fmt.Sprintf("%s has no room yet: waiting for a fresh measurement from %s (its newest is from %s)",
 			host, host, c.m.At.UTC().Format(time.RFC3339))
-		return c, nil
+		return c.unmeasured(ctx, tx)
 	}
 	if err := tx.QueryRow(ctx, `SELECT cpu_pct_per_run, load_per_cpu_per_run FROM host_run_footprint WHERE host = $1`,
 		host).Scan(&c.cpuRun, &c.loadRun); err != nil {
@@ -271,146 +423,287 @@ func (c *capacity) fitsDecision(k candidate, alone bool) (blockReason, admitReas
 	if c.away != "" {
 		return c.away, ""
 	}
-	if c.open {
-		return "", "unmonitored"
-	}
 	if c.hold != "" {
 		return c.hold, ""
 	}
 	l, m := c.limits, c.m
-	before := func(r hostRun) bool {
-		return r.Created.Before(k.Created) || r.Created.Equal(k.Created) && r.ID < k.ID
-	}
-	var started, active int
-	var usedBytes, starts, ownResident float64
-	var peaks []float64 // of the runs going
-	usedBytes = float64(m.MemTotal - m.MemMin)
-	for _, r := range c.runs {
-		if r.ID == k.ID {
-			ownResident = float64(r.Resident)
-			continue
-		}
-		if alone && k.ID != "" && !before(r) {
-			usedBytes -= float64(r.Resident) // the minute's memory of a run after k
-			continue
-		}
-		if r.Waiting {
-			// Only release resident memory for agents actually parked by a succeeded park_agents
-			// command; unparked agents (busy, in-flight, or failed/expired park) still hold RAM.
-			usedBytes -= float64(r.ParkedResident)
-			continue
-		}
-		if !r.Active {
-			continue
-		}
-		active++
-		if r.Starting {
-			started++
-		}
-		headroom := float64(max(r.Estimate-r.Resident, 0))
-		if r.Reserving {
-			start := min(headroom, float64(finderMemory))
-			starts += start
-			headroom -= start
-		}
-		peaks = append(peaks, headroom)
-	}
-	kHeadroom := max(float64(k.Memory)-ownResident, 0)
-	kStart := min(kHeadroom, float64(finderMemory))
-	otherStarts := starts
-	starts += kStart
-	with := "this one"
-	if started > 0 {
-		with = runsWord(started) + " starting and this one"
-	}
-	runs := float64(started + 1)
+	p := c.project(k, alone)
 	var why []string
-	if l.CPUPct > 0 && m.CPU != nil {
-		if p := *m.CPU + runs*c.cpuRun; p >= l.CPUPct {
-			why = append(why, fmt.Sprintf("CPU %.0f%% now, %s with %s (queues at %.0f%%)", *m.CPU, about(p), with, l.CPUPct))
+	if l.MaxConcurrentRuns > 0 && p.active >= l.MaxConcurrentRuns {
+		why = append(why, c.concurrencyReason(p.active))
+	}
+	if c.open {
+		if len(why) == 0 {
+			return "", "unmonitored"
+		}
+		return c.host + " is near capacity: " + strings.Join(why, "; "), ""
+	}
+	if m.CPU != nil {
+		cpu := *m.CPU + p.runs*c.cpuRun
+		if reserved := c.reservedCPUsReason(p); reserved != "" {
+			why = append(why, reserved)
+		} else if l.CPUPct > 0 && cpu >= l.CPUPct {
+			suffix := fmt.Sprintf("queues at %.0f%%", l.CPUPct)
+			if c.overrides.cpuPct {
+				suffix += ", host override"
+			}
+			why = append(why, fmt.Sprintf("CPU %.0f%% now, %s with %s (%s)", *m.CPU, about(cpu), p.with, suffix))
 		}
 	}
 	memAdmit := "normal"
 	if m.MemTotal > 0 {
 		ceiling := max(m.MemCeiling, m.MemTotal)
 		ballooned := ceiling > m.MemTotal
-		curUsedBytes := max(usedBytes, 0)
+		curUsedBytes := max(p.used, 0)
+		otherStarts := p.starts - p.kStart
 		pctCur := func(b float64) float64 { return 100 * b / float64(m.MemTotal) }
 		pctCeil := func(b float64) float64 { return 100 * b / float64(ceiling) }
 		curUsed := pctCur(curUsedBytes)
-		curSteady := curUsed + pctCur(starts)
+		curSteady := curUsed + pctCur(p.starts)
 		ceilUsed := pctCeil(curUsedBytes)
-		ceilSteady := ceilUsed + pctCeil(starts)
-		realFreeBytes := max(float64(m.MemTotal)-curUsedBytes-otherStarts, 0)
+		ceilSteady := ceilUsed + pctCeil(p.starts)
+		freeNow := float64(m.MemTotal) - curUsedBytes
+		realFreeBytes := max(freeNow-otherStarts, 0)
 		realUsedWithOtherStarts := pctCur(curUsedBytes + otherStarts)
 
-		solo := active == 0 && k.Memory <= ceiling/2 &&
+		solo := p.active == 0 && k.Memory <= ceiling/2 &&
 			(l.MemPct <= 0 || curUsed < l.MemPct) &&
-			(l.MemPeakPct <= 0 || ceilUsed+pctCeil(kHeadroom) < l.MemPeakPct)
+			(l.MemPeakPct <= 0 || ceilUsed+pctCeil(p.kHeadroom) < l.MemPeakPct) &&
+			(l.ReservedMemoryBytes <= 0 || freeNow-p.kHeadroom >= float64(l.ReservedMemoryBytes))
 		lightRun := l.LightRunMaxBytes > 0 && k.Memory <= l.LightRunMaxBytes &&
 			realFreeBytes >= float64(l.LightRunMinFreeBytes) &&
 			realUsedWithOtherStarts < l.LightRunMaxUsedPct &&
 			(l.MemPct <= 0 || curSteady < l.MemPct)
 
-		slices.SortFunc(peaks, func(a, b float64) int { return cmp.Compare(b, a) })
-		counted := peaks[:min(max(l.MemPeaks, 0), len(peaks))]
-		var othersPeak float64
-		for _, p := range counted {
-			othersPeak += p
-		}
-		peak := kHeadroom - kStart + othersPeak
+		peak := p.peak()
 		ceilPeak := ceilSteady + pctCeil(peak)
 		curPeak := curSteady + pctCur(peak)
-		var reason string
+		normal := func() string {
+			if ballooned && l.MemPeakPct > 0 && curPeak >= l.MemPeakPct {
+				return fmt.Sprintf("balloon ceiling (%.0f%% of %.1f GiB ceiling, %.0f%% peak, %.1f GiB free)",
+					ceilUsed, float64(ceiling)/(1<<30), ceilPeak, float64(m.MemMin)/(1<<30))
+			}
+			return fmt.Sprintf("normal (%.0f%% used, %.0f%% peak, %.1f GiB free)", curUsed, ceilPeak, float64(m.MemMin)/(1<<30))
+		}
+		reason := c.reservedMemoryReason(p)
 		switch {
+		case reason != "":
 		case solo:
-			if ballooned && (k.Memory > m.MemTotal/2 || (l.MemPeakPct > 0 && curUsed+pctCur(kHeadroom) >= l.MemPeakPct)) {
+			if ballooned && (k.Memory > m.MemTotal/2 || (l.MemPeakPct > 0 && curUsed+pctCur(p.kHeadroom) >= l.MemPeakPct)) {
 				memAdmit = fmt.Sprintf("solo balloon ceiling (%.0f%% of %.1f GiB ceiling, %.1f GiB free)", ceilUsed, float64(ceiling)/(1<<30), float64(m.MemMin)/(1<<30))
 			} else {
 				memAdmit = fmt.Sprintf("solo (%.0f%% used, %.1f GiB free)", curUsed, float64(m.MemMin)/(1<<30))
 			}
 		case l.MemPct > 0 && curSteady >= l.MemPct:
-			reason = fmt.Sprintf("memory %.0f%% used now, %s with %s (queues at %.0f%%)", curUsed, about(curSteady), with, l.MemPct)
+			suffix := fmt.Sprintf("queues at %.0f%%", l.MemPct)
+			if c.overrides.memPct {
+				suffix += ", host override"
+			}
+			reason = fmt.Sprintf("memory %.0f%% used now, %s with %s (%s)", curUsed, about(curSteady), p.with, suffix)
 		case lightRun:
 			if l.MemPeakPct > 0 && ceilPeak >= l.MemPeakPct {
 				memAdmit = fmt.Sprintf("light run (%.1f GiB <= %.1f GiB, %.0f%% used, %.1f GiB free)",
 					float64(k.Memory)/(1<<30), float64(l.LightRunMaxBytes)/(1<<30), realUsedWithOtherStarts, realFreeBytes/(1<<30))
-			} else if ballooned && l.MemPeakPct > 0 && curPeak >= l.MemPeakPct {
-				memAdmit = fmt.Sprintf("balloon ceiling (%.0f%% of %.1f GiB ceiling, %.0f%% peak, %.1f GiB free)",
-					ceilUsed, float64(ceiling)/(1<<30), ceilPeak, float64(m.MemMin)/(1<<30))
 			} else {
-				memAdmit = fmt.Sprintf("normal (%.0f%% used, %.0f%% peak, %.1f GiB free)", curUsed, ceilPeak, float64(m.MemMin)/(1<<30))
+				memAdmit = normal()
 			}
 		case l.MemPeakPct > 0 && ceilPeak >= l.MemPeakPct:
-			reason = fmt.Sprintf("memory %.0f%% used now, %s %s (queues at %.0f%%)", ceilUsed, about(ceilPeak), peaksWords(len(counted)), l.MemPeakPct)
-		default:
-			if ballooned && l.MemPeakPct > 0 && curPeak >= l.MemPeakPct {
-				memAdmit = fmt.Sprintf("balloon ceiling (%.0f%% of %.1f GiB ceiling, %.0f%% peak, %.1f GiB free)",
-					ceilUsed, float64(ceiling)/(1<<30), ceilPeak, float64(m.MemMin)/(1<<30))
-			} else {
-				memAdmit = fmt.Sprintf("normal (%.0f%% used, %.0f%% peak, %.1f GiB free)", curUsed, ceilPeak, float64(m.MemMin)/(1<<30))
+			suffix := fmt.Sprintf("queues at %.0f%%", l.MemPeakPct)
+			if c.overrides.memPeakPct {
+				suffix += ", host override"
 			}
+			reason = fmt.Sprintf("memory %.0f%% used now, %s %s (%s)", ceilUsed, about(ceilPeak), peaksWords(p.counted), suffix)
+		default:
+			memAdmit = normal()
 		}
 		if reason != "" {
-			project := k.Repo
-			if project == "" {
-				project = "this run"
-			}
-			reason += fmt.Sprintf("; needs ~%.1f GiB for %s; %.1f GiB free (%.1f GiB held for active runs' starts and peaks)",
-				float64(k.Memory)/(1<<30), project, float64(m.MemMin)/(1<<30), (starts-kStart+othersPeak)/(1<<30))
-			why = append(why, reason)
+			why = append(why, reason+c.memoryNeeds(k, p))
 		}
 	}
 	if l.LoadPerCPU > 0 && m.CPUs > 0 {
 		per := m.Load1 / float64(m.CPUs)
-		if p := per + runs*c.loadRun; p >= l.LoadPerCPU {
-			why = append(why, fmt.Sprintf("load %.2f per CPU now, about %.2f with %s (queues at %.2f)", per, p, with, l.LoadPerCPU))
+		if load := per + p.runs*c.loadRun; load >= l.LoadPerCPU {
+			suffix := fmt.Sprintf("queues at %.2f", l.LoadPerCPU)
+			if c.overrides.loadPerCPU {
+				suffix += ", host override"
+			}
+			why = append(why, fmt.Sprintf("load %.2f per CPU now, about %.2f with %s (%s)", per, load, p.with, suffix))
 		}
 	}
 	if len(why) == 0 {
 		return "", memAdmit
 	}
 	return c.host + " is near capacity: " + strings.Join(why, "; "), ""
+}
+
+// projection is the host as k would find it, from the runs other than k (see fits): shared by fits
+// and fitsHard so both judge the same numbers.
+type projection struct {
+	active, started int
+	used            float64   // bytes in use in the minute, less what runs after k (alone) and parked agents hold
+	starts          float64   // what the runs still starting, and k, take as they start
+	kHeadroom       float64   // k's estimate less what it already uses
+	kStart          float64   // the part of kHeadroom its start takes
+	othersPeak      float64   // the MemPeaks largest peaks to come of the runs going
+	counted         int       // how many peaks othersPeak sums
+	runs            float64   // the runs still starting, and k, whose CPU and load the minute cannot show
+	with            string    // those runs, in words
+	peaks           []float64 // every going run's peak to come, largest first
+}
+
+// peak is the memory k's own peak and the counted peaks of the runs going may yet take.
+func (p projection) peak() float64 { return p.kHeadroom - p.kStart + p.othersPeak }
+
+func (c *capacity) project(k candidate, alone bool) projection {
+	before := func(r hostRun) bool {
+		return r.Created.Before(k.Created) || r.Created.Equal(k.Created) && r.ID < k.ID
+	}
+	p := projection{used: float64(c.m.MemTotal - c.m.MemMin)}
+	var ownResident float64
+	for _, r := range c.runs {
+		if r.ID == k.ID {
+			ownResident = float64(r.Resident)
+			continue
+		}
+		if alone && k.ID != "" && !before(r) {
+			p.used -= float64(r.Resident) // the minute's memory of a run after k
+			continue
+		}
+		if r.Waiting {
+			// Only release resident memory for agents actually parked by a succeeded park_agents
+			// command; unparked agents (busy, in-flight, or failed/expired park) still hold RAM.
+			p.used -= float64(r.ParkedResident)
+			continue
+		}
+		if !r.Active {
+			continue
+		}
+		p.active++
+		if r.Starting {
+			p.started++
+		}
+		headroom := float64(max(r.Estimate-r.Resident, 0))
+		if r.Reserving {
+			start := min(headroom, float64(finderMemory))
+			p.starts += start
+			headroom -= start
+		}
+		p.peaks = append(p.peaks, headroom)
+	}
+	p.kHeadroom = max(float64(k.Memory)-ownResident, 0)
+	p.kStart = min(p.kHeadroom, float64(finderMemory))
+	p.starts += p.kStart
+	p.with = "this one"
+	if p.started > 0 {
+		p.with = runsWord(p.started) + " starting and this one"
+	}
+	p.runs = float64(p.started + 1)
+	slices.SortFunc(p.peaks, func(a, b float64) int { return cmp.Compare(b, a) })
+	p.counted = min(max(c.limits.MemPeaks, 0), len(p.peaks))
+	for _, peak := range p.peaks[:p.counted] {
+		p.othersPeak += peak
+	}
+	return p
+}
+
+func (c *capacity) concurrencyReason(active int) string {
+	msg := fmt.Sprintf("concurrency %d of %d active runs", active, c.limits.MaxConcurrentRuns)
+	if c.overrides.maxConcurrentRuns {
+		msg += " (host override)"
+	}
+	return msg
+}
+
+// reservedCPUsReason says why starting k would leave fewer than ReservedCPUs free, or "".
+func (c *capacity) reservedCPUsReason(p projection) string {
+	l, m := c.limits, c.m
+	if l.ReservedCPUs <= 0 || m.CPUs <= 0 || m.CPU == nil {
+		return ""
+	}
+	cpu := *m.CPU + p.runs*c.cpuRun
+	free := float64(m.CPUs) * max(0, 100-cpu) / 100
+	if free >= l.ReservedCPUs {
+		return ""
+	}
+	reserves := "reserves"
+	if c.overrides.reservedCPUs {
+		reserves = "host override reserves"
+	}
+	return fmt.Sprintf("CPU %.0f%% now, %s with %s (leaves %.1f of %d CPUs free; %s %.1f CPUs)",
+		*m.CPU, about(cpu), p.with, free, m.CPUs, reserves, l.ReservedCPUs)
+}
+
+// reservedMemoryReason says why starting k would take free memory below ReservedMemoryBytes, as it
+// starts or at the peaks to come, or "".
+func (c *capacity) reservedMemoryReason(p projection) string {
+	l, m := c.limits, c.m
+	if l.ReservedMemoryBytes <= 0 || m.MemTotal <= 0 {
+		return ""
+	}
+	free := float64(m.MemTotal) - max(p.used, 0)
+	floor := float64(l.ReservedMemoryBytes)
+	reserves := fmt.Sprintf("reserves %.1f GiB", floor/(1<<30))
+	if c.overrides.reservedMemory {
+		reserves = "host override " + reserves
+	}
+	if steady := free - p.starts; steady < floor {
+		return fmt.Sprintf("memory %.1f GiB free now, about %.1f GiB free with %s (%s)",
+			max(free, 0)/(1<<30), max(steady, 0)/(1<<30), p.with, reserves)
+	}
+	if peak := free - p.starts - p.peak(); peak < floor {
+		return fmt.Sprintf("memory %.1f GiB free now, about %.1f GiB free %s (%s)",
+			max(free, 0)/(1<<30), max(peak, 0)/(1<<30), peaksWords(p.counted), reserves)
+	}
+	return ""
+}
+
+// memoryNeeds is the tail of a memory reason: what k needs and what the host holds for others.
+func (c *capacity) memoryNeeds(k candidate, p projection) string {
+	project := k.Repo
+	if project == "" {
+		project = "this run"
+	}
+	return fmt.Sprintf("; needs ~%.1f GiB for %s; %.1f GiB free (%.1f GiB held for active runs' starts and peaks)",
+		float64(k.Memory)/(1<<30), project, float64(c.m.MemMin)/(1<<30), (p.starts-p.kStart+p.othersPeak)/(1<<30))
+}
+
+// fitsHard checks only the non-bypassable per-host guardrails (host away, plus per-host
+// max_concurrent_runs, reserved_memory_bytes, and reserved_cpus overrides) for immediate-priority
+// and started-by-hand runs. Hosts without hard overrides keep their existing bypass behavior.
+func (c *capacity) fitsHard(k candidate) string {
+	if c.away != "" {
+		return c.away
+	}
+	l, f := c.limits, c.overrides
+	if !f.hasHardGuardrails(l) {
+		return ""
+	}
+	p := c.project(k, false)
+	var why []string
+	if f.maxConcurrentRuns && l.MaxConcurrentRuns > 0 && p.active >= l.MaxConcurrentRuns {
+		why = append(why, c.concurrencyReason(p.active))
+	}
+	cpuFloor := f.reservedCPUs && l.ReservedCPUs > 0
+	memFloor := f.reservedMemory && l.ReservedMemoryBytes > 0
+	if (cpuFloor || memFloor) && c.hold != "" {
+		return c.hold
+	}
+	if !c.open {
+		if cpuFloor {
+			if reason := c.reservedCPUsReason(p); reason != "" {
+				why = append(why, reason)
+			}
+		}
+		if memFloor {
+			if reason := c.reservedMemoryReason(p); reason != "" {
+				why = append(why, reason+c.memoryNeeds(k, p))
+			}
+		}
+	}
+	if len(why) == 0 {
+		return ""
+	}
+	return c.host + " is near capacity: " + strings.Join(why, "; ")
 }
 
 // peaksWords says which peaks the projection counts: the new run's, and n of the runs going.
@@ -479,10 +772,39 @@ func heldFor(ahead int, host string, q run) string {
 		runsWord(ahead), host, q.Title)
 }
 
-// roomDecision says why a run (candidate's id, "" for a new one; its repository and memory estimate)
-// has to wait on host (blockReason), or why it can start now (admitReason). With resumeQueued=true,
-// an answered waiting run re-enters at the front of the queue (ahead of all normal queued runs).
-// Call it holding the host's queue lock (lockQueue).
+// room says why a run (candidate's id, "" for a new one; its repository and memory estimate) has
+// to wait on host, or "" if it can start now (fits). A run waits for the runs queued before it
+// that can start now, and for one the runs after it are keeping waiting (heldFor). Runs ahead that
+// older runs are holding (they need more room than the host has beside those) do not hold it: a
+// run that fits starts ahead of them, so a heavy run at the head no longer keeps every light run
+// behind it waiting. Call it holding the host's queue lock (lockQueue).
+func (e *Engine) room(ctx context.Context, tx pgx.Tx, host, candidateID, repo string, memory int64) (string, error) {
+	why, _, err := e.roomDecision(ctx, tx, host, candidateID, repo, memory, false)
+	return why, err
+}
+
+// roomImmediate checks only the host's non-bypassable guardrails (away/draining, plus any per-host
+// max_concurrent_runs, reserved_memory_bytes, or reserved_cpus overrides) for immediate-priority
+// and started-by-hand runs, and logs the admission decision.
+func (e *Engine) roomImmediate(ctx context.Context, tx pgx.Tx, host, candidateID, repo string, memory int64) (string, error) {
+	c, err := e.loadCapacity(ctx, tx, host)
+	if err != nil {
+		return "", err
+	}
+	k := candidate{ID: candidateID, Created: e.Now(), Memory: memory, Repo: repo}
+	reason := c.fitsHard(k)
+	if reason == "" {
+		e.logAdmission(host, candidateID, "admit", "immediate priority", c.overrides.logSummary())
+	} else {
+		e.logAdmission(host, candidateID, "queue", reason, c.overrides.logSummary())
+	}
+	return reason, nil
+}
+
+// roomDecision is room that also says why a run can start now (admitReason: normal, balloon
+// ceiling, light run, solo, unmonitored), with resumeQueued=true when an answered waiting run is
+// re-entering at the front of the queue (ahead of all normal queued runs). Exactly one of
+// blockReason and admitReason is non-empty. Call it holding the host's queue lock (lockQueue).
 func (e *Engine) roomDecision(ctx context.Context, tx pgx.Tx, host, candidateID, repo string, memory int64, resumeQueued bool) (blockReason, admitReason string, err error) {
 	c, err := e.loadCapacity(ctx, tx, host)
 	if err != nil {
@@ -517,10 +839,22 @@ func (e *Engine) roomDecision(ctx context.Context, tx pgx.Tx, host, candidateID,
 			ahead = append(ahead, i)
 		}
 	}
+	logDecision := func(reason, admit string) (string, string, error) {
+		if reason == "" {
+			e.logAdmission(host, candidateID, "admit", "host has room ("+admit+")", c.overrides.logSummary())
+		} else {
+			e.logAdmission(host, candidateID, "queue", reason, c.overrides.logSummary())
+		}
+		return reason, admit, nil
+	}
 	for _, i := range ahead {
 		q := queue[i]
 		if q.skipsQueue() {
-			return fmt.Sprintf("%s queued on %s ahead of it", runsWord(len(ahead)), host), "", nil
+			qk := candidate{ID: q.ID, Created: created[i], Memory: q.EstimatedMemory, Repo: q.Repo}
+			if c.fitsHard(qk) == "" {
+				return logDecision(fmt.Sprintf("%s queued on %s ahead of it", runsWord(len(ahead)), host), "")
+			}
+			continue
 		}
 		if q.StartRetryAt != nil {
 			if held, err := e.retryHeld(ctx, tx, q); err != nil || held != "" {
@@ -532,29 +866,25 @@ func (e *Engine) roomDecision(ctx context.Context, tx pgx.Tx, host, candidateID,
 		}
 		qk := candidate{ID: q.ID, Created: created[i], Memory: q.EstimatedMemory, Repo: q.Repo}
 		if c.fits(qk, false) == "" {
-			return fmt.Sprintf("%s queued on %s ahead of it", runsWord(len(ahead)), host), "", nil
+			return logDecision(fmt.Sprintf("%s queued on %s ahead of it", runsWord(len(ahead)), host), "")
 		}
 		if c.fits(qk, true) == "" {
-			return heldFor(len(ahead), host, q), "", nil
+			return logDecision(heldFor(len(ahead), host, q), "")
 		}
 	}
-	block, admit := c.fitsDecision(k, false)
-	return block, admit, nil
+	return logDecision(c.fitsDecision(k, false))
 }
 
-func (e *Engine) logf(format string, args ...any) {
-	if e.Logf != nil {
-		e.Logf(format, args...)
-		return
-	}
-	log.Printf(format, args...)
-}
-
-func (e *Engine) logAdmission(runID, host, stage, reason string) {
+// logAdmissionStage logs why a run was admitted at stage (start, resume, retry...).
+func (e *Engine) logAdmissionStage(runID, host, stage, reason string) {
 	if reason == "" {
 		reason = "normal"
 	}
-	e.logf("workflow admission: run=%s host=%s stage=%s reason=%s", runID, host, stage, reason)
+	logf := e.Logf
+	if logf == nil {
+		logf = log.Printf
+	}
+	logf("workflow admission: run=%s host=%s stage=%s reason=%s", runID, host, stage, reason)
 }
 
 // recordAdmission persists the admission reason on the run and emits a structured log line.
@@ -565,7 +895,7 @@ func (e *Engine) recordAdmission(ctx context.Context, tx pgx.Tx, runID, host, st
 	if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET admission_reason = $2 WHERE id = $1", runID, reason); err != nil {
 		return err
 	}
-	e.logAdmission(runID, host, stage, reason)
+	e.logAdmissionStage(runID, host, stage, reason)
 	return nil
 }
 
@@ -648,6 +978,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 			if r.Status != Queued {
 				continue
 			}
+			e.logAdmission(host, r.ID, "hold", c.away, c.overrides.logSummary())
 			if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET queue_reason = $2 WHERE id = $1 AND queue_reason <> $2", r.ID, c.away); err != nil {
 				return false, err
 			}
@@ -661,10 +992,15 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 	passed := 0
 	for i := range queue {
 		r := queue[i]
+		k := candidate{ID: r.ID, Created: created[i], Memory: r.EstimatedMemory, Repo: r.Repo}
 		// A queued run started by hand comes first: Start now put it ahead of the queue (it may have
 		// gone back in when it chose its project, before started_by_hand kept it out). Immediate runs
-		// come next, ahead of normal ones.
+		// come next, ahead of normal ones. Both still respect per-host hard headroom/concurrency overrides.
 		if r.Status == Queued && r.StartedByHand {
+			if reason := c.fitsHard(k); reason != "" {
+				reasons[r.ID] = reason
+				continue
+			}
 			pick, why, admitReason = &r, startedByHand, "started by hand"
 			break
 		}
@@ -679,6 +1015,10 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 			}
 		}
 		if r.Priority == PriorityImmediate {
+			if reason := c.fitsHard(k); reason != "" {
+				reasons[r.ID] = reason
+				continue
+			}
 			pick, why, admitReason = &r, "immediate priority, ahead of the queue", "immediate priority"
 			break
 		}
@@ -686,7 +1026,6 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 			reasons[r.ID] = heldFor(i, host, *holding)
 			continue
 		}
-		k := candidate{ID: r.ID, Created: created[i], Memory: r.EstimatedMemory, Repo: r.Repo}
 		reason, admit := c.fitsDecision(k, false)
 		if reason != "" {
 			reasons[r.ID] = reason
@@ -704,6 +1043,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 		break
 	}
 	for id, reason := range reasons {
+		e.logAdmission(host, id, "hold", reason, c.overrides.logSummary())
 		if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET queue_reason = $2 WHERE id = $1 AND queue_reason <> $2", id, reason); err != nil {
 			return false, err
 		}
@@ -711,6 +1051,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 	if pick == nil {
 		return false, nil
 	}
+	e.logAdmission(host, pick.ID, "dequeue", why, c.overrides.logSummary())
 	// The queue was read without locking its runs, so a cancel may have ended the one picked since.
 	// After the row lock, Postgres returns the row as that cancel left it: start it only if
 	// stillInQueue. One that left the queue is progress: the next pass reads the queue again.
@@ -825,7 +1166,7 @@ func (e *Engine) recordDequeue(ctx context.Context, tx pgx.Tx, r run, stage, why
 	if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET queue_reason = '', dequeued_at = $2, admission_reason = $3, updated_at = $2 WHERE id = $1", r.ID, e.Now(), admitReason); err != nil {
 		return err
 	}
-	e.logAdmission(r.ID, r.Host, stage, admitReason)
+	e.logAdmissionStage(r.ID, r.Host, stage, admitReason)
 	return nil
 }
 
@@ -857,13 +1198,15 @@ func (e *Engine) StartNow(ctx context.Context, account int64, runID string) erro
 		if r.Status != Queued && r.StartRetryAt == nil {
 			return conflict("this run is not queued (%s)", strings.ReplaceAll(r.Status, "_", " "))
 		}
-		// Start now overrides the host's load, not its absence: a command for a host that is
-		// away would only wait for it, or expire.
-		if away, err := e.hostAway(ctx, tx, host); err != nil || away != "" {
-			if err != nil {
-				return err
-			}
-			return conflict("%s", away)
+		// Start now overrides normal queue load, not a host's absence or hard per-host
+		// headroom/concurrency guardrails.
+		c, err := e.loadCapacity(ctx, tx, host)
+		if err != nil {
+			return err
+		}
+		if reason := c.fitsHard(candidate{ID: r.ID, Created: e.Now(), Memory: r.EstimatedMemory, Repo: r.Repo}); reason != "" {
+			e.logAdmission(host, r.ID, "hold", reason, c.overrides.logSummary())
+			return conflict("%s", reason)
 		}
 		if r.StartRetryAt != nil {
 			return e.startRetryNow(ctx, tx, r)
@@ -879,6 +1222,7 @@ func (e *Engine) StartNow(ctx context.Context, account int64, runID string) erro
 			why = fmt.Sprintf("started by API key %q, ahead of the queue", actor.KeyName)
 			admitReason = fmt.Sprintf("started by API key %q", actor.KeyName)
 		}
+		e.logAdmission(host, r.ID, "dequeue", why, c.overrides.logSummary())
 		return e.dequeue(ctx, tx, r, "start_now", why, admitReason)
 	})
 	if err == nil {

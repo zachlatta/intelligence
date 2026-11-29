@@ -33,6 +33,8 @@ type Engine struct {
 	Changes *fleet.Changes
 	// Limits are when a host is too busy to start another run: a new run queues (queue.go).
 	Limits Limits
+	// Logf records admission decisions and background events; defaults to log.Printf when nil.
+	Logf func(format string, args ...any)
 	// Notify, when set, sends phone notifications through PDW for runs belonging to NotifyAccount:
 	// when an answer-expected run fails, and at most one host-level notice when runs on a host
 	// wait on model quota past ModelQuotaAlertAfter (default 30 minutes).
@@ -41,8 +43,6 @@ type Engine struct {
 	Push                 webpush.Sender
 	SecretBox            *secretbox.Box // INTELLIGENCE_SECRETS_KEY; nil: asks cannot take secrets
 	ModelQuotaAlertAfter time.Duration
-	// Logf, when set, receives admission logs instead of log.Printf.
-	Logf func(format string, args ...any)
 }
 
 func NewEngine(p *pgxpool.Pool, now func() time.Time) *Engine {
@@ -883,10 +883,10 @@ func (e *Engine) startRunWithDepsTx(ctx context.Context, tx pgx.Tx, account int6
 			return err
 		}
 		var why, admitReason string
-		if priority != PriorityImmediate { // immediate skips the queue and the host's capacity
+		if priority != PriorityImmediate { // immediate skips normal queue thresholds
 			why, admitReason, err = e.roomDecision(ctx, tx, host, "", repo, estimate, false)
-		} else { // but not a host that is away (an intermittent one, asleep)
-			why, err = e.hostAway(ctx, tx, host)
+		} else { // but not an away host or hard per-host headroom/concurrency overrides
+			why, err = e.roomImmediate(ctx, tx, host, "", repo, estimate)
 			if why == "" {
 				admitReason = "immediate priority"
 			}
@@ -922,7 +922,7 @@ func (e *Engine) startRunWithDepsTx(ctx context.Context, tx pgx.Tx, account int6
 		if why != "" {
 			return e.event(ctx, tx, r, "queued", nil, nil, why)
 		}
-		e.logAdmission(r.ID, r.Host, "start", admitReason)
+		e.logAdmissionStage(r.ID, r.Host, "start", admitReason)
 		return e.launch(ctx, tx, r)
 	}()
 	if errors.Is(err, fleet.ErrUnknownHost) {
@@ -1416,11 +1416,14 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 		why, admitReason := "", ""
 		if !r.skipsQueue() {
 			why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, repo, estimate, false)
-			if err != nil {
-				return "", err
-			}
 		} else {
-			admitReason = r.skipReason()
+			why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, repo, estimate)
+			if why == "" {
+				admitReason = r.skipReason()
+			}
+		}
+		if err != nil {
+			return "", err
 		}
 		if why != "" {
 			if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status='queued', queue_reason=$2, pending_command=NULL,
@@ -1856,7 +1859,7 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 		}
 		var why, admitReason string
 		if r.skipsQueue() {
-			why, err = e.hostAway(ctx, tx, r.Host)
+			why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory)
 			if why == "" {
 				admitReason = r.skipReason()
 			}

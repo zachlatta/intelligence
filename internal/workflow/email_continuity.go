@@ -57,11 +57,14 @@ func (e *Engine) ContinueEmailTx(ctx context.Context, tx pgx.Tx, account int64, 
 	var why, admitReason string
 	if priority != PriorityImmediate {
 		why, admitReason, err = e.roomDecision(ctx, tx, r.Host, "", r.Repo, estimate, false)
-		if err != nil {
-			return "", false, err
-		}
 	} else {
-		admitReason = "immediate priority"
+		why, err = e.roomImmediate(ctx, tx, r.Host, "", r.Repo, estimate)
+		if why == "" {
+			admitReason = "immediate priority"
+		}
+	}
+	if err != nil {
+		return "", false, err
 	}
 	status := FindingProject
 	if why != "" {
@@ -93,7 +96,7 @@ func (e *Engine) ContinueEmailTx(ctx context.Context, tx pgx.Tx, account int64, 
 	if why != "" {
 		err = e.event(ctx, tx, next, "queued", nil, nil, why)
 	} else {
-		e.logAdmission(next.ID, next.Host, "email_continuation", admitReason)
+		e.logAdmissionStage(next.ID, next.Host, "email_continuation", admitReason)
 		err = e.launch(ctx, tx, next)
 	}
 	return id, true, err
@@ -163,7 +166,10 @@ func (e *Engine) emailContinued(ctx context.Context, tx pgx.Tx, r run, c fleet.C
 		if !r.skipsQueue() {
 			why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory, false)
 		} else {
-			admitReason = r.skipReason()
+			why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory)
+			if why == "" {
+				admitReason = r.skipReason()
+			}
 		}
 		if err != nil {
 			return err

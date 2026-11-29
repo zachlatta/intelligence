@@ -23,6 +23,20 @@
   .host .res a::after { content: "Monitoring →"; font-family: var(--font); font-size: 12px; color: var(--muted); white-space: nowrap; }
   .host .res a:hover { color: var(--accent); text-decoration: none; }
   .host .res a:hover::after { color: var(--accent); }
+  .host .admission { padding: .48rem 1rem; font-size: 12.5px; border-bottom: 1px solid var(--line); background: var(--bg); }
+  .host .admission-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .4rem .8rem; }
+  .host .admission-text { color: var(--fg-2); min-width: 0; }
+  .host .admission-text .note { color: var(--muted); }
+  .host .admission-form { margin-top: .6rem; padding-top: .6rem; border-top: 1px solid var(--line); display: grid; gap: .55rem; }
+  .host .admission-form[hidden] { display: none; }
+  .host .admission-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(9.5rem, 1fr)); gap: .5rem .7rem; }
+  .host .admission-grid label { display: flex; flex-direction: column; gap: .2rem; font-size: 12px; color: var(--muted); margin: 0; }
+  .host .admission-grid input { font-size: 12.5px; padding: .3rem .45rem; }
+  .host .admission-note { display: flex; flex-direction: column; gap: .2rem; font-size: 12px; color: var(--muted); margin: 0; }
+  .host .admission-note input { font-size: 12.5px; padding: .3rem .45rem; }
+  .host .admission-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; }
+  .host .admission-status { font-size: 12px; color: var(--muted); margin: 0; }
+  .host .admission-status.err { color: var(--red); }
   .host .warn { margin: .6rem 1rem; }
   .ws { border-top: 1px solid var(--line); }
   .children > .ws:first-of-type { border-top: 0; }
@@ -95,12 +109,41 @@
     <span class="name">{{$host}}</span>
     {{if .Intermittent}}<span class="badge {{if eq .Availability "available"}}green{{end}}" title="This host comes and goes (a laptop): it gets new work only while it is available"><span class="dot {{if eq .Availability "available"}}online{{else}}offline{{end}}"></span>{{.Availability}}</span><span class="meta">comes and goes</span>
     {{else}}<span class="badge {{if .Online}}green{{end}}"><span class="dot {{if .Online}}online{{else}}offline{{end}}"></span>{{if .Online}}online{{else}}offline{{end}}</span>{{end}}
+    {{with .AdmissionOverride}}<span class="badge orange" title="{{.Summary}}{{if .Note}} — {{.Note}}{{end}}">admission override</span>{{end}}
     <span class="meta grow">{{agents (allAgents .)}}</span>
     <span class="meta when" title="Paseo {{$p.Version}}{{if $p.Listen}} at {{$p.Listen}}{{end}}; client {{.Report.Version}}">reported {{ago $.Now .LastSeen}}</span>
     <a class="new btn sm" href="/hosts/{{$host}}/workspaces/new" title="Make a workspace with an agent in it">+ workspace</a>
   </summary>
   <div class="children">
   {{with index $.Resources $host}}{{with hostLine .}}<p class="res"><a href="/resources#{{$host}}">{{.}}</a></p>{{end}}{{end}}
+  <div class="admission" data-admission-host="{{$host}}">
+    <div class="admission-row">
+      <span class="admission-text">
+        {{with .AdmissionOverride}}<strong>Admission override:</strong> {{.Summary}}{{if .Note}} <span class="note">— {{.Note}}</span>{{end}}
+        {{else}}<span class="meta">Admission limits: global defaults (CPU {{printf "%.0f" $.Limits.CPUPct}}%, mem {{printf "%.0f" $.Limits.MemPct}}%/{{printf "%.0f" $.Limits.MemPeakPct}}%, load {{printf "%.2f" $.Limits.LoadPerCPU}}/CPU)</span>{{end}}
+      </span>
+      <button class="btn ghost sm admission-toggle" type="button" data-admission-toggle="{{$host}}">{{if .AdmissionOverride}}Edit limits{{else}}Override limits{{end}}</button>
+    </div>
+    <form class="admission-form" data-admission-form="{{$host}}" hidden>
+      <div class="admission-grid">
+        <label>Max concurrent runs<input type="number" name="maxConcurrentRuns" min="0" step="1" placeholder="unlimited" value="{{with .AdmissionOverride}}{{optInt .MaxConcurrentRuns}}{{end}}"></label>
+        <label>CPU %<input type="number" name="cpuPct" min="0" max="100" step="1" placeholder="{{printf "%.0f" $.Limits.CPUPct}}" value="{{with .AdmissionOverride}}{{optFloat .CPUPct}}{{end}}"></label>
+        <label>Steady mem %<input type="number" name="memPct" min="0" max="100" step="1" placeholder="{{printf "%.0f" $.Limits.MemPct}}" value="{{with .AdmissionOverride}}{{optFloat .MemPct}}{{end}}"></label>
+        <label>Peak mem %<input type="number" name="memPeakPct" min="0" max="100" step="1" placeholder="{{printf "%.0f" $.Limits.MemPeakPct}}" value="{{with .AdmissionOverride}}{{optFloat .MemPeakPct}}{{end}}"></label>
+        <label>Load / CPU<input type="number" name="loadPerCpu" min="0" step="0.1" placeholder="{{printf "%.2f" $.Limits.LoadPerCPU}}" value="{{with .AdmissionOverride}}{{optFloat .LoadPerCPU}}{{end}}"></label>
+        <label>Reserve RAM (GiB)<input type="number" name="reservedMemoryGiB" min="0" step="0.5" placeholder="0" value="{{with .AdmissionOverride}}{{optGiB .ReservedMemoryBytes}}{{end}}"></label>
+        <label>Reserve CPUs<input type="number" name="reservedCpus" min="0" step="0.5" placeholder="0" value="{{with .AdmissionOverride}}{{optFloat .ReservedCPUs}}{{end}}"></label>
+      </div>
+      <label class="admission-note">Note<input type="text" name="note" maxlength="200" placeholder="e.g. Reserve headroom for computer use" value="{{with .AdmissionOverride}}{{.Note}}{{end}}"></label>
+      <div class="admission-actions">
+        <button class="btn primary sm" type="submit">Save overrides</button>
+        {{if .AdmissionOverride}}<button class="btn ghost sm admission-reset" type="button" data-admission-reset="{{$host}}">Reset to defaults</button>{{end}}
+        <button class="btn ghost sm admission-cancel" type="button">Cancel</button>
+        <span class="meta">Blank inherits global default; 0 turns a limit off.</span>
+      </div>
+      <p class="admission-status" role="status"></p>
+    </form>
+  </div>
   {{if not $p.Connected}}<p class="banner warn">Paseo not connected{{if $p.Error}}: {{$p.Error}}{{end}}</p>{{end}}
   {{if ne .Report.Version $.Version}}<p class="banner warn" title="{{.Report.Version}}">client {{short .Report.Version}} is not on the server's version</p>{{end}}
   {{range .Workspaces}}{{if .Agents}}
@@ -151,9 +194,72 @@ document.getElementById("sign-out")?.addEventListener("click", async () => {
   await fetch("/api/session", { method: "DELETE" });
   location.href = "/login";
 });
+// Per-host admission override controls (calls PUT/DELETE /api/hosts/{host}/admission).
+document.addEventListener("click", async (e) => {
+  const toggle = e.target.closest("button.admission-toggle");
+  if (toggle) {
+    const form = toggle.closest(".admission")?.querySelector("form.admission-form");
+    if (form) form.hidden = !form.hidden;
+    return;
+  }
+  const cancel = e.target.closest("button.admission-cancel");
+  if (cancel) {
+    const form = cancel.closest("form.admission-form");
+    if (form) form.hidden = true;
+    return;
+  }
+  const reset = e.target.closest("button.admission-reset");
+  if (reset) {
+    const host = reset.dataset.admissionReset;
+    const status = reset.closest("form")?.querySelector(".admission-status");
+    reset.disabled = true;
+    try {
+      const res = await fetch("/api/hosts/" + encodeURIComponent(host) + "/admission", { method: "DELETE" });
+      if (!res.ok) throw new Error(await res.text());
+      location.reload();
+    } catch (err) {
+      if (status) { status.className = "admission-status err"; status.textContent = err.message; }
+      reset.disabled = false;
+    }
+  }
+});
+document.addEventListener("submit", async (e) => {
+  const form = e.target.closest("form.admission-form");
+  if (!form) return;
+  e.preventDefault();
+  const host = form.dataset.admissionForm;
+  const status = form.querySelector(".admission-status");
+  const optNum = (name) => {
+    const raw = form.elements[name]?.value?.trim();
+    return raw === "" || raw == null ? null : Number(raw);
+  };
+  const gib = optNum("reservedMemoryGiB");
+  const body = {
+    maxConcurrentRuns: optNum("maxConcurrentRuns"),
+    cpuPct: optNum("cpuPct"),
+    memPct: optNum("memPct"),
+    memPeakPct: optNum("memPeakPct"),
+    loadPerCpu: optNum("loadPerCpu"),
+    reservedMemoryBytes: gib === null ? null : Math.round(gib * 1073741824),
+    reservedCpus: optNum("reservedCpus"),
+    note: form.elements.note?.value?.trim() || "",
+  };
+  if (status) { status.className = "admission-status"; status.textContent = "Saving…"; }
+  try {
+    const res = await fetch("/api/hosts/" + encodeURIComponent(host) + "/admission", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) throw new Error(await res.text());
+    location.reload();
+  } catch (err) {
+    if (status) { status.className = "admission-status err"; status.textContent = err.message; }
+  }
+});
 // Refresh the tree in place every 15 seconds, keeping whatever the reader opened or closed.
 setInterval(async () => {
-  if (document.querySelector("button[data-archive][data-armed], button[data-archive]:disabled")) return; // an archive in hand
+  if (document.querySelector("button[data-archive][data-armed], button[data-archive]:disabled, form.admission-form:not([hidden])")) return; // an archive or admission edit in hand
   try {
     const res = await fetch(location.href, { cache: "no-store" });
     if (!res.ok) return;
