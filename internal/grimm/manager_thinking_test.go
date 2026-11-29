@@ -117,3 +117,36 @@ func TestManagerThinkingValidation(t *testing.T) {
 		t.Error("expected unsupported managerThinking 'low' to be refused for codex/gpt-6.2-sol")
 	}
 }
+
+// Changing a live session's manager model is checked like choosing it at creation: a thinking
+// level the model lacks, or a provider the sandbox does not wrap, is refused before the running
+// manager is ended for it.
+func TestUpdateSessionManagerChoiceValidation(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	r.withOpusThinkingCatalog()
+	ctx := t.Context()
+	id, err := r.s.CreateSession(ctx, r.acct, NewSession{Host: "host-1", Repo: "/w/app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prov, model, low, bogus := "codex", "gpt-6.2-sol", "low", "bogus"
+	if err := r.s.UpdateSession(ctx, r.acct, id, SessionUpdate{ManagerProvider: &prov, ManagerModel: &model, ManagerThinking: &low}); err == nil {
+		t.Error("expected unsupported managerThinking 'low' to be refused for codex/gpt-6.2-sol")
+	}
+	if err := r.s.UpdateSession(ctx, r.acct, id, SessionUpdate{ManagerThinking: &bogus}); err == nil {
+		t.Error("expected unsupported managerThinking 'bogus' to be refused for the default model")
+	}
+
+	r.exec(`UPDATE hosts SET container_available = true, container_runtime = 'docker', container_default_image = 'intelligence-sandbox:latest', container_providers = ARRAY['claude'] WHERE name = 'host-1'`)
+	sid, err := r.s.CreateSession(ctx, r.acct, NewSession{Host: "host-1", Repo: "/w/app", Sandbox: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.s.UpdateSession(ctx, r.acct, sid, SessionUpdate{ManagerProvider: &prov, ManagerModel: &model}); err == nil {
+		t.Error("expected codex to be refused for a sandbox session whose host wraps only claude")
+	}
+	if got := r.one(`SELECT requested_manager_provider FROM grimm_sessions WHERE id = $1`, sid); got != "" {
+		t.Fatalf("requested_manager_provider after refused update = %q, want empty", got)
+	}
+}

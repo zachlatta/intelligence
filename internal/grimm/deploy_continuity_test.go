@@ -526,3 +526,89 @@ func TestRebuildContextPersistsAcrossFailedStartAndNextHumanMessage(t *testing.T
 		t.Fatalf("needs_context_rebuild after epoch 3 live = %v, want false", got)
 	}
 }
+
+// A refresh_agent that succeeds while the agent still never shows up in the host's report must
+// not loop forever: attempts count up until the manager is rebuilt and the worker is archived.
+func TestRefreshSucceedingWithoutAgentReappearingDoesNotLoop(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	ctx := t.Context()
+	id, err := r.s.CreateSession(ctx, r.acct, NewSession{Host: "host-1", Repo: "/repo/app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.succeed(r.take(hostclient.CreateWorkspaceKind), `{"workspaceId":"ws-1"}`)
+	r.reconcile(id)
+	r.succeed(r.take(hostclient.CreateAgentKind), `{"agentId":"mgr-1"}`)
+	r.reconcile(id)
+	r.setAgent("mgr-1", "idle")
+	if _, err := r.s.HireWorker(ctx, r.acct, id, Hire{Role: "researcher", Name: "athena", Task: "Inspect config"}); err != nil {
+		t.Fatal(err)
+	}
+	r.succeed(r.take(hostclient.CreateAgentKind), `{"agentId":"wk-1"}`)
+	r.reconcile(id)
+	r.setAgent("wk-1", "running")
+	r.reconcile(id)
+
+	// Worker: every refresh "succeeds" but wk-1 never reappears.
+	r.removeAgent("wk-1")
+	r.later(3*startGrace + 5*time.Second)
+	for i := 0; i < maxWorkerResumeAttempts; i++ {
+		r.reconcile(id)
+		r.succeed(r.take(hostclient.RefreshAgentKind), `{"agentId":"wk-1"}`)
+		r.reconcile(id)
+	}
+	r.reconcile(id)
+	if got := r.one(`SELECT status || ':' || archive_reason FROM grimm_workers WHERE session_id = $1 AND name = 'athena'`, id); got != "archived:gone" {
+		t.Fatalf("athena after %d fruitless refreshes = %v, want archived:gone", maxWorkerResumeAttempts, got)
+	}
+
+	// Manager: the same, then it is rebuilt on a new epoch instead of refreshed again.
+	r.removeAgent("mgr-1")
+	r.later(startGrace + 5*time.Second)
+	for i := 0; i < maxManagerResumeAttempts; i++ {
+		r.reconcile(id)
+		r.succeed(r.take(hostclient.RefreshAgentKind), `{"agentId":"mgr-1"}`)
+		r.reconcile(id)
+	}
+	r.reconcile(id)
+	for _, c := range r.commands() {
+		if c.Kind == hostclient.RefreshAgentKind {
+			t.Fatalf("refresh_agent queued again after %d fruitless attempts", maxManagerResumeAttempts)
+		}
+	}
+	r.take(hostclient.CreateAgentKind)
+	if got := r.one(`SELECT max(epoch) FROM grimm_managers WHERE session_id = $1`, id); got != int32(2) {
+		t.Fatalf("max epoch = %v, want 2 (rebuilt)", got)
+	}
+}
+
+// Resume attempts reset once the agent is seen again, so a later park gets fresh attempts.
+func TestResumeAttemptsResetWhenAgentSeenAgain(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	ctx := t.Context()
+	id, err := r.s.CreateSession(ctx, r.acct, NewSession{Host: "host-1", Repo: "/repo/app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.succeed(r.take(hostclient.CreateWorkspaceKind), `{"workspaceId":"ws-1"}`)
+	r.reconcile(id)
+	r.succeed(r.take(hostclient.CreateAgentKind), `{"agentId":"mgr-1"}`)
+	r.reconcile(id)
+	r.setAgent("mgr-1", "idle")
+
+	r.removeAgent("mgr-1")
+	r.later(startGrace + 5*time.Second)
+	r.reconcile(id)
+	r.succeed(r.take(hostclient.RefreshAgentKind), `{"agentId":"mgr-1"}`)
+	r.reconcile(id)
+	if got := r.one(`SELECT resume_attempts FROM grimm_managers WHERE session_id = $1`, id); got != int32(1) {
+		t.Fatalf("resume_attempts before mgr-1 reappears = %v, want 1", got)
+	}
+	r.setAgent("mgr-1", "idle")
+	r.reconcile(id)
+	if got := r.one(`SELECT resume_attempts FROM grimm_managers WHERE session_id = $1`, id); got != int32(0) {
+		t.Fatalf("resume_attempts after mgr-1 reappears = %v, want 0", got)
+	}
+}

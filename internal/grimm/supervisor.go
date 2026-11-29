@@ -568,40 +568,15 @@ func (s *Service) reconcileLiveManager(ctx context.Context, tx pgx.Tx, sess *Ses
 		}
 		switch {
 		case c.status == hostclient.CommandSucceeded:
-			if _, err := tx.Exec(ctx, `UPDATE grimm_managers SET resume_command_id = NULL, resume_attempts = 0 WHERE session_id = $1 AND epoch = $2`, sess.ID, m.Epoch); err != nil {
+			// resume_attempts resets only once the agent is reported again (below), so a refresh that
+			// succeeds without the agent ever reappearing cannot loop.
+			if _, err := tx.Exec(ctx, `UPDATE grimm_managers SET resume_command_id = NULL WHERE session_id = $1 AND epoch = $2`, sess.ID, m.Epoch); err != nil {
 				return false, err
 			}
 			return true, event(ctx, tx, *sess, "intelligence", "manager_resumed", "info", "Resumed Grimm's manager session", map[string]string{"agentId": m.AgentID})
 		case c.failed():
 			if c.result.AgentGone || m.ResumeAttempts >= maxManagerResumeAttempts {
-				why := c.err
-				if why == "" {
-					why = "previous manager agent is no longer available"
-				}
-				reason := "previous manager agent could not be resumed (" + cut(why, 160) + ")"
-				if _, err := tx.Exec(ctx, `UPDATE grimm_managers SET status = 'ended', ended_at = $3, resume_command_id = NULL, error = $4 WHERE session_id = $1 AND epoch = $2`,
-					sess.ID, m.Epoch, s.now(), why); err != nil {
-					return false, err
-				}
-				if _, err := tx.Exec(ctx, `UPDATE grimm_sessions SET needs_context_rebuild = true, context_rebuild_reason = $2 WHERE id = $1`, sess.ID, reason); err != nil {
-					return false, err
-				}
-				sess.NeedsContextRebuild = true
-				sess.ContextRebuildReason = reason
-				if sess.WorkspaceID != "" && sess.sandboxReady() {
-					rc, err := loadRebuiltContext(ctx, tx, *sess, reason)
-					if err != nil {
-						return false, err
-					}
-					if _, err := s.startManagerWithContext(ctx, tx, *sess, nil, rc); err != nil {
-						return false, err
-					}
-				}
-				if _, err := s.threadRow(ctx, tx, *sess, "notice", "intelligence",
-					"Previous manager session could not be resumed; continuing with rebuilt session context.", nil); err != nil {
-					return false, err
-				}
-				return true, event(ctx, tx, *sess, "intelligence", "manager_rebuild", "warn", "Rebuilt manager context: "+cut(why, 200), nil)
+				return true, s.rebuildGoneManager(ctx, tx, sess, m, c.err)
 			}
 			// Transient failure: clear resume_command_id so the next connected pass retries.
 			if _, err := tx.Exec(ctx, `UPDATE grimm_managers SET resume_command_id = NULL WHERE session_id = $1 AND epoch = $2`, sess.ID, m.Epoch); err != nil {
@@ -623,6 +598,9 @@ func (s *Service) reconcileLiveManager(ctx context.Context, tx pgx.Tx, sess *Ses
 		if !hostConnected || s.now().Sub(m.CreatedAt) <= startGrace {
 			return false, nil
 		}
+		if m.ResumeAttempts >= maxManagerResumeAttempts {
+			return true, s.rebuildGoneManager(ctx, tx, sess, m, "refresh_agent succeeded but the agent never reappeared")
+		}
 		// Manager is missing from a connected host's live agents (e.g., parked or closed in Paseo):
 		// try refresh_agent to resume the same Paseo agent and provider session before rebuilding.
 		cmd, err := enqueue(ctx, tx, sess.Host, hostclient.RefreshAgentKind, hostclient.AgentArgs{AgentID: m.AgentID}, commandTTL, s.now())
@@ -634,6 +612,12 @@ func (s *Service) reconcileLiveManager(ctx context.Context, tx pgx.Tx, sess *Ses
 			return false, err
 		}
 		return true, event(ctx, tx, *sess, "intelligence", "manager_resuming", "info", "Resuming Grimm's manager session on "+sess.Host, map[string]string{"agentId": m.AgentID})
+	}
+
+	if m.ResumeAttempts > 0 {
+		if _, err := tx.Exec(ctx, `UPDATE grimm_managers SET resume_attempts = 0 WHERE session_id = $1 AND epoch = $2`, sess.ID, m.Epoch); err != nil {
+			return false, err
+		}
 	}
 
 	// 4. Manager is live and reported: inject a one-time "[Grimm update]" note if Grimm's prompt
@@ -663,6 +647,38 @@ func (s *Service) reconcileLiveManager(ctx context.Context, tx pgx.Tx, sess *Ses
 		return true, nil
 	}
 	return false, nil
+}
+
+// rebuildGoneManager ends a live manager whose Paseo agent cannot be resumed and starts a new one
+// with context rebuilt from stored session state (or defers that until the worktree is ready).
+func (s *Service) rebuildGoneManager(ctx context.Context, tx pgx.Tx, sess *Session, m manager, why string) error {
+	if why == "" {
+		why = "previous manager agent is no longer available"
+	}
+	reason := "previous manager agent could not be resumed (" + cut(why, 160) + ")"
+	if _, err := tx.Exec(ctx, `UPDATE grimm_managers SET status = 'ended', ended_at = $3, resume_command_id = NULL, error = $4 WHERE session_id = $1 AND epoch = $2`,
+		sess.ID, m.Epoch, s.now(), why); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE grimm_sessions SET needs_context_rebuild = true, context_rebuild_reason = $2 WHERE id = $1`, sess.ID, reason); err != nil {
+		return err
+	}
+	sess.NeedsContextRebuild = true
+	sess.ContextRebuildReason = reason
+	if sess.WorkspaceID != "" && sess.sandboxReady() {
+		rc, err := loadRebuiltContext(ctx, tx, *sess, reason)
+		if err != nil {
+			return err
+		}
+		if _, err := s.startManagerWithContext(ctx, tx, *sess, nil, rc); err != nil {
+			return err
+		}
+	}
+	if _, err := s.threadRow(ctx, tx, *sess, "notice", "intelligence",
+		"Previous manager session could not be resumed; continuing with rebuilt session context.", nil); err != nil {
+		return err
+	}
+	return event(ctx, tx, *sess, "intelligence", "manager_rebuild", "warn", "Rebuilt manager context: "+cut(why, 200), nil)
 }
 
 const maxHumanDeliveryRetries = 3
@@ -956,7 +972,8 @@ func (s *Service) reconcileWorker(ctx context.Context, tx pgx.Tx, sess Session, 
 		}
 		switch {
 		case c.status == hostclient.CommandSucceeded:
-			if err := set(`resume_command_id = NULL, resume_attempts = 0`); err != nil {
+			// resume_attempts resets only once the agent is reported again (below).
+			if err := set(`resume_command_id = NULL`); err != nil {
 				return false, err
 			}
 			return true, event(ctx, tx, sess, "intelligence", "worker_resumed", "info", "Resumed "+w.name+"'s session on "+sess.Host, map[string]string{"worker": w.name, "agentId": w.agentID})
@@ -975,10 +992,17 @@ func (s *Service) reconcileWorker(ctx context.Context, tx pgx.Tx, sess Session, 
 			return false, nil
 		}
 	}
+	changed := false
+	if w.reported && w.resumeAttempts > 0 {
+		if err := set(`resume_attempts = 0`); err != nil {
+			return false, err
+		}
+		w.resumeAttempts, changed = 0, true
+	}
 	switch {
 	case w.agentStatus == "running" || w.agentStatus == "initializing":
-		if w.status != "running" || !w.seenRunning || w.resumeAttempts > 0 {
-			return true, set(`status = 'running', seen_running = true, resume_attempts = 0`)
+		if w.status != "running" || !w.seenRunning {
+			return true, set(`status = 'running', seen_running = true`)
 		}
 	case (w.agentStatus == "idle" || w.agentStatus == "error") && w.status == "running" &&
 		(w.seenRunning || s.now().Sub(w.turnAt) > startGrace):
@@ -986,7 +1010,7 @@ func (s *Service) reconcileWorker(ctx context.Context, tx pgx.Tx, sess Session, 
 		if err != nil {
 			return false, err
 		}
-		if err := set(`status = 'idle', finished_at = $3, last_response = $4, seen_running = false, resume_attempts = 0`, s.now(), reply); err != nil {
+		if err := set(`status = 'idle', finished_at = $3, last_response = $4, seen_running = false`, s.now(), reply); err != nil {
 			return false, err
 		}
 		if err := event(ctx, tx, sess, "intelligence", "worker_finished", "info", fmt.Sprintf("%s (%s/%s) finished: %s", w.name, w.provider, w.model, w.agentStatus),
@@ -1006,6 +1030,12 @@ func (s *Service) reconcileWorker(ctx context.Context, tx pgx.Tx, sess Session, 
 		return true, s.wake(ctx, tx, sess, w.name, w.name+" finished",
 			fmt.Sprintf("Worker **%s** (%s, %s/%s) finished its turn (status: %s). Its final reply:\n\n%s", w.name, w.role, w.provider, w.model, w.agentStatus, shown))
 	case !w.reported && w.connected && w.status != "archived" && s.now().Sub(w.turnAt) > 3*startGrace:
+		if w.resumeAttempts >= maxWorkerResumeAttempts {
+			if err := set(`status = 'archived', archived_at = $3, archive_reason = 'gone'`, s.now()); err != nil {
+				return false, err
+			}
+			return true, event(ctx, tx, sess, "intelligence", "worker_gone", "warn", w.name+"'s agent is gone from "+sess.Host+"; marked archived", map[string]string{"worker": w.name})
+		}
 		// Missing from a connected host (e.g., parked/closed in Paseo after restart): try
 		// refresh_agent first to resume the same Paseo agent before marking it gone.
 		cmd, err := enqueue(ctx, tx, sess.Host, hostclient.RefreshAgentKind, hostclient.AgentArgs{AgentID: w.agentID}, commandTTL, s.now())
@@ -1034,7 +1064,7 @@ func (s *Service) reconcileWorker(ctx context.Context, tx pgx.Tx, sess Session, 
 		}
 		return true, event(ctx, tx, sess, "intelligence", "worker_auto_archived", "info", "Auto-archived idle worker "+w.name, map[string]string{"worker": w.name})
 	}
-	return false, nil
+	return changed, nil
 }
 
 // lastReply is an agent's newest assistant message, from the server's copy of its transcript (the

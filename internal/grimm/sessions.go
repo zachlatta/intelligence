@@ -143,24 +143,8 @@ func (s *Service) CreateSession(ctx context.Context, account int64, n NewSession
 		if n.Sandbox && (!containerAvail || len(containerProviders) == 0) {
 			return conflict("%s does not have Docker sandbox support available", n.Host)
 		}
-		if n.Sandbox && n.ManagerProvider != "" && !slices.Contains(containerProviders, n.ManagerProvider) {
-			return badRequest("provider %s is not configured for Docker sandbox on %s (configured: %s)", n.ManagerProvider, n.Host, strings.Join(containerProviders, ", "))
-		}
-		if n.ManagerThinking != "" {
-			targetProv, targetModel := n.ManagerProvider, n.ManagerModel
-			if targetProv == "" {
-				targetProv, targetModel = ManagerProvider, ManagerModel
-			}
-			var allowedThinking []string
-			err := tx.QueryRow(ctx, `SELECT coalesce(thinking, '{}') FROM provider_models WHERE host = $1 AND provider = $2 AND id = $3`,
-				n.Host, targetProv, targetModel).Scan(&allowedThinking)
-			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-				return err
-			}
-			if len(allowedThinking) > 0 && !slices.Contains(allowedThinking, n.ManagerThinking) {
-				return badRequest("thinking level %q is not supported by %s/%s on %s (available: %s)",
-					n.ManagerThinking, targetProv, targetModel, n.Host, strings.Join(allowedThinking, ", "))
-			}
+		if err := checkManagerChoice(ctx, tx, n.Host, n.Sandbox, containerProviders, n.ManagerProvider, n.ManagerModel, n.ManagerThinking); err != nil {
+			return err
 		}
 		if n.Sandbox && n.SandboxImage == "" {
 			n.SandboxImage = defaultImage
@@ -212,6 +196,31 @@ func (s *Service) CreateSession(ctx context.Context, account int64, n NewSession
 		return notify(ctx, tx, id)
 	})
 	return id, err
+}
+
+// checkManagerChoice refuses a manager provider a sandbox session's host does not wrap
+// (containerProviders) and a thinking level the chosen (or default) model lacks on host.
+func checkManagerChoice(ctx context.Context, tx pgx.Tx, host string, sandbox bool, containerProviders []string, prov, model, thinking string) error {
+	if sandbox && prov != "" && !slices.Contains(containerProviders, prov) {
+		return badRequest("provider %s is not configured for Docker sandbox on %s (configured: %s)", prov, host, strings.Join(containerProviders, ", "))
+	}
+	if thinking == "" {
+		return nil
+	}
+	if prov == "" {
+		prov, model = ManagerProvider, ManagerModel
+	}
+	var allowed []string
+	err := tx.QueryRow(ctx, `SELECT coalesce(thinking, '{}') FROM provider_models WHERE host = $1 AND provider = $2 AND id = $3`,
+		host, prov, model).Scan(&allowed)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if len(allowed) > 0 && !slices.Contains(allowed, thinking) {
+		return badRequest("thinking level %q is not supported by %s/%s on %s (available: %s)",
+			thinking, prov, model, host, strings.Join(allowed, ", "))
+	}
+	return nil
 }
 
 // SessionUpdate changes a session: its worker cap, title, or manager model/provider.
@@ -271,6 +280,15 @@ func (s *Service) UpdateSession(ctx context.Context, account int64, id string, u
 				if plans.IsDisabled(disabled, prov) {
 					return badRequest("provider %s is disabled", prov)
 				}
+			}
+			var containerProviders []string
+			if sess.Sandbox {
+				if containerProviders, err = sandboxProviders(ctx, tx, sess.Host); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+					return err
+				}
+			}
+			if err := checkManagerChoice(ctx, tx, sess.Host, sess.Sandbox, containerProviders, prov, model, think); err != nil {
+				return err
 			}
 			if _, err := tx.Exec(ctx, `UPDATE grimm_sessions
 				SET requested_manager_provider = $2, requested_manager_model = $3, requested_manager_thinking = $4
