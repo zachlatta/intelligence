@@ -8,26 +8,44 @@
 // (POST /api/login-incidents/{id}/resolve) for when the host's meter cannot tell that it works again. On the Plans page it also fills the
 // history of interrupted agents (#login-history) from agent_interruptions.
 (() => {
+  /**
+   * A row of login_alerts.
+   * @typedef {{ kind: string, incident_id: string | number | null, host: string, provider: string, login: string,
+   *   label: string, reason: string, message: string | null, fix: string, command: string | null, first_step: boolean,
+   *   source: string, since: string, expires_at: string, interrupted: number, waiting: number, recovered: number,
+   *   stuck: number }} LoginAlert
+   */
+
+  /** @param {string} query @returns {Promise<any[][] | null>} */
   const sql = async (query) => {
     const r = await fetch("/api/sql", { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ query }) });
     if (!r.ok) return null; // signed out, or the database is away: show nothing
     return (await r.json()).rows;
   };
+  /**
+   * @template {keyof HTMLElementTagNameMap} K
+   * @param {K} tag @param {string} [cls] @param {string} [text]
+   * @returns {HTMLElementTagNameMap[K]}
+   */
   const el = (tag, cls, text) => {
     const e = document.createElement(tag);
     if (cls) e.className = cls;
     if (text !== undefined) e.textContent = text;
     return e;
   };
+  /** @param {string} iso */
   const when = (iso) => {
     const d = new Date(iso);
     return isNaN(d) ? "" : d.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
   };
+  /** @param {number} n @param {string} one @param {string} many */
   const plural = (n, one, many) => n + " " + (n === 1 ? one : many);
-  const providerName = (p) => ({ claude: "Claude", codex: "Codex", muse: "Muse", antigravity: "Antigravity" })[p] || p;
+  /** @param {string} p */
+  const providerName = (p) => /** @type {Record<string, string>} */ ({ claude: "Claude", codex: "Codex", muse: "Muse", antigravity: "Antigravity" })[p] || p;
 
   // What the agents went through, in a sentence.
+  /** @param {LoginAlert} a */
   function story(a) {
     if (!a.interrupted) return a.source === "meter" ? "The host's meter says it has no working sign-in; no agent has hit it yet." : "";
     const parts = [];
@@ -37,6 +55,7 @@
     return plural(a.interrupted, "agent turn", "agent turns") + " failed on it" + (parts.length ? ": " + parts.join(", ") + "." : ".");
   }
 
+  /** @param {LoginAlert} a */
   function note(a) {
     const broken = a.kind === "broken";
     const box = el("div", "login-alert " + (broken ? "broken" : "expiring"));
@@ -77,7 +96,7 @@
       fixed.title = "You signed it in again: resume what waited for it";
       fixed.addEventListener("click", async () => {
         fixed.disabled = true;
-        const r = await fetch("/api/login-incidents/" + encodeURIComponent(a.incident_id) + "/resolve", { method: "POST",
+        const r = await fetch("/api/login-incidents/" + encodeURIComponent(/** @type {string | number} */ (a.incident_id)) + "/resolve", { method: "POST",
           headers: { "Content-Type": "application/json" }, body: JSON.stringify({ note: "marked fixed from " + location.pathname }) });
         if (r.ok) { box.remove(); return; }
         fixed.disabled = false;
@@ -99,7 +118,7 @@
       "source", "since", "expires_at", "interrupted", "waiting", "recovered", "stuck"];
     let broken = 0;
     for (const row of rows) {
-      const a = Object.fromEntries(keys.map((k, i) => [k, row[i]]));
+      const a = /** @type {LoginAlert} */ (Object.fromEntries(keys.map((k, i) => [k, row[i]])));
       if (a.kind === "broken") broken++;
       wrap.append(note(a));
     }
@@ -107,6 +126,7 @@
     if (broken && !document.title.startsWith("⚠")) document.title = "⚠ Login broken · " + document.title;
   }
 
+  /** @type {Record<string, string>} */
   const statusWords = { waiting: "Waiting for a working login", resumed: "Resumed", parent_notified: "Handed to its parent",
     superseded: "Carried on by itself", gone: "Agent gone", gave_up: "Gave up: resume it by hand", expired: "Gave up after a day" };
 
@@ -117,7 +137,7 @@
       x.model, x.status, x.outcome, x.run_id::text, x.agent_id, i.resolved_at
       FROM agent_interruptions x LEFT JOIN login_incidents i ON i.id = x.incident_id ORDER BY x.at DESC LIMIT 50`);
     if (!rows || !rows.length) return;
-    const body = table.querySelector("tbody");
+    const body = /** @type {HTMLTableSectionElement} */ (table.querySelector("tbody"));
     for (const [at, host, provider, login, who, model, status, outcome, run, agent, fixed] of rows) {
       const tr = el("tr");
       const agentCell = el("td");
@@ -131,7 +151,7 @@
       tr.append(el("td", "", when(at)), el("td", "", host), el("td", "mono", login + (fixed ? "" : " (broken)")), agentCell, st);
       body.append(tr);
     }
-    table.closest("section").hidden = false;
+    /** @type {HTMLElement} */ (table.closest("section")).hidden = false;
   }
 
   async function run() {
