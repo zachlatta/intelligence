@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -404,4 +406,171 @@ func TestGrimmCrossSessionAttachApproveAndLiveTraySync(t *testing.T) {
 		t.Fatalf("reply directRun: %d %s", rec.Code, rec.Body)
 	}
 	waitSSE("sessB-directRun-replied", sseB, directRun.ID, `"run_status":"running"`)
+}
+
+// TestVerifyGrimmCrossSessionAttachBrowser exercises cross-session attach, inline buttons,
+// Needs-you tray, and clicking Approve & start in a real headless browser against a real
+// local Intelligence instance with throwaway Postgres data. Skipped unless
+// GRIMM_CROSS_SESSION_BROWSER_SCRIPT is set.
+func TestVerifyGrimmCrossSessionAttachBrowser(t *testing.T) {
+	t.Parallel()
+	script := os.Getenv("GRIMM_CROSS_SESSION_BROWSER_SCRIPT")
+	if script == "" {
+		t.Skip("GRIMM_CROSS_SESSION_BROWSER_SCRIPT not set")
+	}
+	h, d := dbServerWithSecrets(t, testSecretBox(t))
+	stream := grimmRig(t, h)
+	ctx := t.Context()
+
+	def := workflow.Starting
+	def.Host = "host-1"
+	def.Orchestrator.Provider = "antigravity"
+	def.Orchestrator.Model = "gemini-4-neon-medium"
+	def.Orchestrator.Thinking = ""
+	def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	def.Steps = []workflow.Step{
+		{ID: "implement", Kind: workflow.KindStep, Title: "Implement", Instructions: "Do the work"},
+		{ID: "signoff", Kind: workflow.KindSignoff, Title: "Human sign-off", Instructions: "Wait for human", RequireHumanSignoff: true},
+	}
+	wfBody1, _ := json.Marshal(map[string]any{"name": "Factory Task", "description": "Build and verify changes", "definition": def})
+	wfRec1 := call(t, h, "POST", "/api/workflows", string(wfBody1), sameOriginFetch)
+	if wfRec1.Code != 201 {
+		t.Fatalf("create Factory Task: %d %s", wfRec1.Code, wfRec1.Body)
+	}
+	wfBody2, _ := json.Marshal(map[string]any{"name": "Release Checklist", "description": "Staging verification and sign-off", "definition": def})
+	wfRec2 := call(t, h, "POST", "/api/workflows", string(wfBody2), sameOriginFetch)
+	if wfRec2.Code != 201 {
+		t.Fatalf("create Release Checklist: %d %s", wfRec2.Code, wfRec2.Body)
+	}
+	var wf2 struct{ ID string }
+	_ = json.Unmarshal(wfRec2.Body.Bytes(), &wf2)
+
+	startSession := func(mgrID string) string {
+		rec := call(t, h, "POST", "/api/grimm/sessions", `{"host":"host-1","repo":"/w/app","maxWorkers":5}`, sameOriginFetch)
+		if rec.Code != 201 {
+			t.Fatalf("create session: %d %s", rec.Code, rec.Body)
+		}
+		var created struct{ ID string }
+		_ = json.Unmarshal(rec.Body.Bytes(), &created)
+		succeed(t, stream, stream.command(), `{"workspaceId":"ws-`+mgrID+`"}`)
+		for {
+			c := stream.command()
+			if c.Kind == "create_agent" {
+				succeed(t, stream, c, `{"agentId":"`+mgrID+`"}`)
+				break
+			}
+			succeed(t, stream, c, `{}`)
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			var aid string
+			_ = d.Owner.QueryRow(ctx, `SELECT agent_id FROM grimm_managers WHERE session_id = $1`, created.ID).Scan(&aid)
+			if aid == mgrID {
+				return created.ID
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("manager %s not recorded", mgrID)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+
+	sessA := startSession("mgr-shot-a")
+	sessB := startSession("mgr-shot-b")
+
+	hostKey := keyOf(t, h, "host-1")
+	hdrA := map[string]string{"Authorization": "Bearer " + hostKey, grimm.AgentHeader: "mgr-shot-a"}
+	hdrB := map[string]string{"Authorization": "Bearer " + hostKey, grimm.AgentHeader: "mgr-shot-b"}
+	moveHdr := map[string]string{"Authorization": "Bearer " + hostKey}
+
+	// 1. Session A proposes a Factory Task run.
+	reqBody, _ := json.Marshal(grimm.Call{
+		Verb: "workflow", Args: []string{"request"}, Workflow: "Factory Task",
+		Summary: "Add retry backoff for webhook deliveries", Repo: "/w/app",
+		Text: "Add exponential backoff with jitter to webhook delivery retries and cover with race tests.",
+	})
+	if rec := call(t, anon(h), "POST", grimm.AgentPath, string(reqBody), hdrA); rec.Code != 200 {
+		t.Fatalf("sessA request: %d %s", rec.Code, rec.Body)
+	}
+	var propA string
+	if err := d.Owner.QueryRow(ctx, `SELECT proposal_id::text FROM grimm_workflow_runs WHERE session_id = $1`, sessA).Scan(&propA); err != nil {
+		t.Fatalf("propA: %v", err)
+	}
+
+	// 2. Direct workflow run (NO proposal) waiting on human sign-off.
+	runReq, _ := json.Marshal(map[string]any{"workflowId": wf2.ID, "input": "Promote v2.4 release after staging checks"})
+	runRec := call(t, h, "POST", "/api/workflow-runs", string(runReq), sameOriginFetch)
+	if runRec.Code != 201 {
+		t.Fatalf("start direct run: %d %s", runRec.Code, runRec.Body)
+	}
+	var directRun struct{ ID string }
+	_ = json.Unmarshal(runRec.Body.Bytes(), &directRun)
+	if _, err := d.Owner.Exec(ctx, `UPDATE workflow_runs SET status = 'running', step = 1, orchestrator_id = 'orch-shot-direct' WHERE id = $1`, directRun.ID); err != nil {
+		t.Fatalf("update directRun: %v", err)
+	}
+	if rec := call(t, anon(h), "POST", "/api/workflow-runs/"+directRun.ID+"/moves",
+		`{"move":"ask","note":"All staging smoke checks passed. Ready to promote v2.4 to production?"}`, moveHdr); rec.Code != 200 {
+		t.Fatalf("move directRun signoff ask: %d %s", rec.Code, rec.Body)
+	}
+
+	// 3. Human asks Session B to pull up everything waiting across sessions.
+	if rec := call(t, h, "POST", "/api/grimm/sessions/"+sessB+"/messages",
+		`{"text":"Pull up everything waiting on me across sessions so I can act on it right here."}`, sameOriginFetch); rec.Code != 202 {
+		t.Fatalf("post human msg to sessB: %d %s", rec.Code, rec.Body)
+	}
+
+	// 4. Session B's manager prefills and attaches BOTH items (from Session A and the direct run).
+	pfProp, _ := json.Marshal(grimm.Call{
+		Verb: "workflow", Args: []string{"prefill", propA[:8]},
+		Recommend: "approve", Note: "From another Grimm session; scope is clean and race tests are specified.",
+	})
+	if rec := call(t, anon(h), "POST", grimm.AgentPath, string(pfProp), hdrB); rec.Code != 200 {
+		t.Fatalf("prefill propA: %d %s", rec.Code, rec.Body)
+	}
+	pfRun, _ := json.Marshal(grimm.Call{
+		Verb: "workflow", Args: []string{"prefill", directRun.ID[:8]},
+		Recommend: "approve", Note: "Staging metrics and migration dry-run are clean.", Text: "Approved for production rollout.",
+	})
+	if rec := call(t, anon(h), "POST", grimm.AgentPath, string(pfRun), hdrB); rec.Code != 200 {
+		t.Fatalf("prefill directRun: %d %s", rec.Code, rec.Body)
+	}
+	attCall, _ := json.Marshal(grimm.Call{
+		Verb: "attach", Args: []string{propA[:8], directRun.ID[:8]},
+	})
+	if rec := call(t, anon(h), "POST", grimm.AgentPath, string(attCall), hdrB); rec.Code != 200 {
+		t.Fatalf("attach in sessB: %d %s", rec.Code, rec.Body)
+	}
+
+	// 5. Record Session B manager's reply in transcript_entries referencing both IDs.
+	msgText := fmt.Sprintf("Found 2 items waiting on you across your account and attached them inline:\n- Proposal `%s` (Factory Task, created in another session) — ready for Approve & start.\n- Run `%s` (Release Checklist, direct run) — waiting on your sign-off.", propA[:8], directRun.ID[:8])
+	itemJSON, _ := json.Marshal(map[string]any{"type": "assistant_message", "text": msgText})
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO transcripts (host, agent_id, epoch, synced_at)
+		VALUES ('host-1', 'mgr-shot-b', 'ep-1', now())
+		ON CONFLICT (host, agent_id) DO UPDATE SET synced_at = now()`); err != nil {
+		t.Fatalf("insert transcript: %v", err)
+	}
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO transcript_entries (host, agent_id, seq_start, seq_end, item, at)
+		VALUES ('host-1', 'mgr-shot-b', 1, 1, $1::jsonb, now() + interval '5 seconds')`, string(itemJSON)); err != nil {
+		t.Fatalf("insert transcript_entry: %v", err)
+	}
+
+	srv := serve(t, h)
+	c := h.(*testServer).cookie
+	shotPath := os.Getenv("GRIMM_WHATSNEW_SHOT")
+	cmd := exec.CommandContext(ctx, "python3", script, srv.URL+"/grimm/"+sessB, c.Name, c.Value, shotPath, propA, directRun.ID)
+	cmd.Env = os.Environ()
+	out, err := cmd.CombinedOutput()
+	t.Log(string(out))
+	if err != nil {
+		t.Fatalf("browser verification failed: %v\n%s", err, string(out))
+	}
+
+	// 6. Verify clicking Approve & start in the real browser actually started the workflow run!
+	var status, startedRun string
+	if err := d.Owner.QueryRow(ctx, `SELECT status, coalesce(started_run_id::text, '') FROM workflow_proposals WHERE id = $1`, propA).Scan(&status, &startedRun); err != nil {
+		t.Fatalf("query propA after browser approve: %v", err)
+	}
+	if status != "applied" || startedRun == "" {
+		t.Fatalf("after browser Approve & start: status=%q started_run_id=%q, want applied + non-empty run", status, startedRun)
+	}
 }
