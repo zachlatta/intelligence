@@ -1,5 +1,13 @@
 [
   {
+    "id": "grimm-simplified-mobile-and-rich-updates",
+    "released": "2026-11-29",
+    "title": "Simplified Grimm interface and rich markdown team updates",
+    "summary": "Grimm's mobile layout now uses a 3-target header with the status dot folded into the session picker, two tabs (Chat and Team), a single-row composer, and a 2-tab worker focus view (Updates and Log). Plans/Quota and Standing directives move into the ⋯ menu, consecutive manager reasoning and tool steps collapse into Worked (N steps), duplicate inline action cards defer to Needs you, and worker bus updates, live logs, update drawers, and workflow summaries render as rich markdown with clickable worktree file links.",
+    "media": "grimm-simplified-rich-updates.png",
+    "mediaAlt": "A local Grimm session on host-1 showing consecutive manager steps folded into Worked (3 steps), a clickable work/notes/audit.md file pill in Grimm's reply, a single deduplicated Needs you proposal dock, and rich markdown Updates cards in the Team panel with a Show system toggle."
+  },
+  {
     "id": "grimm-actionable-wakeups-and-folded-status",
     "released": "2026-11-29",
     "title": "Grimm wakes only for actionable updates and folds background noise",
