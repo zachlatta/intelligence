@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -492,7 +493,7 @@ var RevokeReasons = []string{"teardown", "manual"}
 // Revoke ends every live lease of host: at teardown, or by hand. The host's next sync gets
 // nothing and wipes its credential files. It returns how many it ended.
 func (b *Broker) Revoke(ctx context.Context, account int64, host, reason string) (int, error) {
-	if reason != "teardown" && reason != "manual" {
+	if !slices.Contains(RevokeReasons, reason) {
 		return 0, invalid(fmt.Errorf("revoke reason %q: want teardown or manual", reason))
 	}
 	tag, err := b.DB.Exec(ctx, `UPDATE devbox_credential_leases SET revoked_at = $4, revoke_reason = $3
