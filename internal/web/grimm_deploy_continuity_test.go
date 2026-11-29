@@ -11,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/grimm"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // TestGrimmEndToEndServerRestartContinuity proves that restarting Intelligence (a brand-new web
@@ -68,6 +70,63 @@ func TestGrimmEndToEndServerRestartContinuity(t *testing.T) {
 	}
 	wkCmd := stream1.command()
 	succeed(t, stream1, wkCmd, `{"agentId":"wk-1"}`)
+
+	// Wait for supervisor to record wk-1 so agent API calls from athena authenticate.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var aid string
+		_ = d.Owner.QueryRow(t.Context(), `SELECT agent_id FROM grimm_workers WHERE session_id = $1 AND name = 'athena'`, sid).Scan(&aid)
+		if aid == "wk-1" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for worker wk-1 to be reconciled")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Seed a saved workflow and create a pending Grimm workflow proposal card via the agent API,
+	// plus a bus message from athena before the restart.
+	def := workflow.Starting
+	def.Host = "host-1"
+	def.Orchestrator.Provider = "antigravity"
+	def.Orchestrator.Model = "gemini-4-neon-medium"
+	def.Orchestrator.Thinking = ""
+	def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	def.Steps = []workflow.Step{
+		{ID: "implement", Kind: workflow.KindStep, Title: "Implement", Instructions: "Do the work"},
+	}
+	wfBody, _ := json.Marshal(map[string]any{"name": "Deploy Check", "description": "Verify deploy", "definition": def})
+	if rec := call(t, h1, "POST", "/api/workflows", string(wfBody), sameOriginFetch); rec.Code != http.StatusCreated {
+		t.Fatalf("create workflow: %d %s", rec.Code, rec.Body)
+	}
+	hostKey := keyOf(t, h1, "host-1")
+	agentCall := func(h http.Handler, agentID string, c grimm.Call) {
+		t.Helper()
+		b, _ := json.Marshal(c)
+		req := httptest.NewRequest(http.MethodPost, grimm.AgentPath, strings.NewReader(string(b)))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+hostKey)
+		req.Header.Set(grimm.AgentHeader, agentID)
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("agent call %s (%s): %d %s", c.Verb, agentID, rr.Code, rr.Body)
+		}
+	}
+	agentCall(h1, "mgr-1", grimm.Call{
+		Verb:     "workflow",
+		Args:     []string{"request"},
+		Workflow: "Deploy Check",
+		Summary:  "Pending deploy verification card",
+		Text:     "Repo: /w/app\nVerify deploy continuity.",
+	})
+	agentCall(h1, "wk-1", grimm.Call{
+		Verb: "bus-post",
+		To:   "all",
+		Kind: "chat",
+		Text: "Pre-restart bus note from athena",
+	})
 
 	// Seed manager transcript (after prestart warm-up) with a running tool_call (seq=4) and assistant_message (seq=5).
 	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO transcripts (host, agent_id, epoch, synced_at) VALUES ('host-1', 'mgr-1', 'e1', now()) ON CONFLICT DO NOTHING`); err != nil {
@@ -130,12 +189,23 @@ func TestGrimmEndToEndServerRestartContinuity(t *testing.T) {
 	ch1, cancel1 := openSSE(h1, "")
 	firstThread := <-ch1
 	firstState := <-ch1
+	firstBus := <-ch1
+	firstWF := <-ch1
 	cancel1()
-	if firstThread.event != "thread" || firstState.event != "state" || firstState.id == "" {
-		t.Fatalf("initial SSE = %q (%q), %q (%q)", firstThread.event, firstThread.id, firstState.event, firstState.id)
+	if firstThread.event != "thread" || firstState.event != "state" || firstBus.event != "bus" || firstWF.event != "workflow_runs" {
+		t.Fatalf("initial SSE = %q, %q, %q, %q; want thread, state, bus, workflow_runs", firstThread.event, firstState.event, firstBus.event, firstWF.event)
+	}
+	if firstWF.id == "" {
+		t.Fatalf("workflow_runs event missing SSE cursor id")
 	}
 	if !strings.Contains(firstThread.data, "Remember secret DELTA-7") || !strings.Contains(firstThread.data, "Noted DELTA-7.") {
 		t.Fatalf("initial thread missing expected items: %s", firstThread.data)
+	}
+	if !strings.Contains(firstBus.data, "Pre-restart bus note from athena") {
+		t.Fatalf("initial bus missing pre-restart message: %s", firstBus.data)
+	}
+	if !strings.Contains(firstWF.data, "Pending deploy verification card") || !strings.Contains(firstWF.data, `"proposal_status":"pending"`) {
+		t.Fatalf("initial workflow_runs missing pending approval card: %s", firstWF.data)
 	}
 
 	// 2. Simulate Intelligence server restart: spin up a brand-new web.New(...) against the SAME DB!
@@ -146,6 +216,7 @@ func TestGrimmEndToEndServerRestartContinuity(t *testing.T) {
 	// While browser is disconnected during deploy:
 	// - seq=4 tool_call finishes (running -> completed)
 	// - a new notice arrives
+	// - a new post-restart bus message is posted via server 2
 	if _, err := d.Owner.Exec(t.Context(), `UPDATE transcript_entries
 		SET item = '{"type":"tool_call","name":"Bash","status":"completed","detail":{"type":"shell","command":"ls"}}'::jsonb
 		WHERE host = 'host-1' AND agent_id = 'mgr-1' AND seq_start = 4`); err != nil {
@@ -155,14 +226,22 @@ func TestGrimmEndToEndServerRestartContinuity(t *testing.T) {
 		SELECT s.id, s.account_id, 'thread', 'intelligence', 'notice', 'Post-deploy notice' FROM grimm_sessions s WHERE s.id = $1`, sid); err != nil {
 		t.Fatal(err)
 	}
+	agentCall(h2, "wk-1", grimm.Call{
+		Verb: "bus-post",
+		To:   "all",
+		Kind: "chat",
+		Text: "Post-restart bus note from athena",
+	})
 
 	// 3. Browser reconnects to server 2 with Last-Event-ID from server 1.
-	ch2, cancel2 := openSSE(h2, firstState.id)
+	ch2, cancel2 := openSSE(h2, firstWF.id)
 	defer cancel2()
 	resumedThread := <-ch2
 	resumedState := <-ch2
-	if resumedThread.event != "thread" || resumedState.event != "state" {
-		t.Fatalf("resumed SSE = %q, %q; want thread, state", resumedThread.event, resumedState.event)
+	resumedBus := <-ch2
+	resumedWF := <-ch2
+	if resumedThread.event != "thread" || resumedState.event != "state" || resumedBus.event != "bus" || resumedWF.event != "workflow_runs" {
+		t.Fatalf("resumed SSE = %q, %q, %q, %q; want thread, state, bus, workflow_runs", resumedThread.event, resumedState.event, resumedBus.event, resumedWF.event)
 	}
 	if strings.Contains(resumedThread.data, `"reset":true`) {
 		t.Fatalf("resumed thread should not reset: %s", resumedThread.data)
@@ -175,6 +254,17 @@ func TestGrimmEndToEndServerRestartContinuity(t *testing.T) {
 	}
 	if !strings.Contains(resumedThread.data, `"completed"`) {
 		t.Fatalf("resumed thread missed in-place tool_call completion update from downtime: %s", resumedThread.data)
+	}
+	// Resumed bus contains the new post-restart message and does NOT duplicate the pre-restart one.
+	if !strings.Contains(resumedBus.data, "Post-restart bus note from athena") {
+		t.Fatalf("resumed bus missing post-restart message: %s", resumedBus.data)
+	}
+	if strings.Contains(resumedBus.data, "Pre-restart bus note from athena") {
+		t.Fatalf("resumed bus duplicated pre-restart message: %s", resumedBus.data)
+	}
+	// Pending workflow card remains intact on server 2 after restart.
+	if !strings.Contains(resumedWF.data, "Pending deploy verification card") || !strings.Contains(resumedWF.data, `"proposal_status":"pending"`) {
+		t.Fatalf("resumed workflow_runs missing pending card after restart: %s", resumedWF.data)
 	}
 	// State on server 2 still has same manager (mgr-1, epoch 1), worker athena, and directive.
 	for _, want := range []string{`"manager_agent_id":"mgr-1"`, `"manager_epoch":1`, `"athena"`, `"Always verify tests"`} {

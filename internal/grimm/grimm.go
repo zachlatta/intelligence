@@ -137,24 +137,26 @@ var nameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 
 // Session is a session row with what the code needs of it.
 type Session struct {
-	ID                 string
-	Account            int64
-	Host               string
-	Repo               string
-	Title              string
-	Branch             string
-	WorkspaceID        string
-	WorkspaceError     string
-	MaxWorkers         int
-	Status             string
-	ManagerProvider    string
-	ManagerModel       string
-	ManagerThinking    string
-	Sandbox            bool
-	SandboxImage       string
-	SandboxStatus      string
-	SandboxContainerID string
-	SandboxError       string
+	ID                   string
+	Account              int64
+	Host                 string
+	Repo                 string
+	Title                string
+	Branch               string
+	WorkspaceID          string
+	WorkspaceError       string
+	MaxWorkers           int
+	Status               string
+	ManagerProvider      string
+	ManagerModel         string
+	ManagerThinking      string
+	Sandbox              bool
+	SandboxImage         string
+	SandboxStatus        string
+	SandboxContainerID   string
+	SandboxError         string
+	NeedsContextRebuild  bool
+	ContextRebuildReason string
 }
 
 func (s Session) sandboxReady() bool {
@@ -177,11 +179,13 @@ func session(ctx context.Context, tx pgx.Tx, account int64, id string) (Session,
 	var s Session
 	err := tx.QueryRow(ctx, `SELECT id::text, account_id, host, repo, title, branch, workspace_id, workspace_error, max_workers, status,
 		requested_manager_provider, requested_manager_model, requested_manager_thinking,
-		container, container_image, container_status, container_id, container_error
+		container, container_image, container_status, container_id, container_error,
+		needs_context_rebuild, context_rebuild_reason
 		FROM grimm_sessions WHERE id = $1 AND ($2 = 0 OR account_id = $2)`, id, account).
 		Scan(&s.ID, &s.Account, &s.Host, &s.Repo, &s.Title, &s.Branch, &s.WorkspaceID, &s.WorkspaceError, &s.MaxWorkers, &s.Status,
 			&s.ManagerProvider, &s.ManagerModel, &s.ManagerThinking,
-			&s.Sandbox, &s.SandboxImage, &s.SandboxStatus, &s.SandboxContainerID, &s.SandboxError)
+			&s.Sandbox, &s.SandboxImage, &s.SandboxStatus, &s.SandboxContainerID, &s.SandboxError,
+			&s.NeedsContextRebuild, &s.ContextRebuildReason)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return s, ErrNotFound
 	}

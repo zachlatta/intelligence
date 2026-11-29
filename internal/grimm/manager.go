@@ -192,7 +192,14 @@ func (s *Service) deliverHuman(ctx context.Context, tx pgx.Tx, sess Session, imm
 	for i, p := range pending {
 		texts[i] = p.body
 	}
-	command, err := s.startManager(ctx, tx, sess, texts)
+	var rebuilt *RebuiltContext
+	if sess.NeedsContextRebuild {
+		rebuilt, err = loadRebuiltContext(ctx, tx, sess, sess.ContextRebuildReason)
+		if err != nil {
+			return err
+		}
+	}
+	command, err := s.startManagerWithContext(ctx, tx, sess, texts, rebuilt)
 	if err != nil || command == "" {
 		return err
 	}
@@ -422,14 +429,26 @@ func (s *Service) startManagerWithContext(ctx context.Context, tx pgx.Tx, sess S
 }
 
 // prestartManager starts the session's first manager as soon as the worktree is ready, so agent
-// spawn and turn-1 bootstrap complete before the human's first message.
+// spawn and turn-1 bootstrap complete before the human's first message. It also resumes a deferred
+// context rebuild once the worktree and sandbox become ready.
 func (s *Service) prestartManager(ctx context.Context, tx pgx.Tx, sess Session) (bool, error) {
 	if sess.WorkspaceID == "" || sess.WorkspaceError != "" || !sess.sandboxReady() || sess.SandboxError != "" {
 		return false, nil
 	}
-	_, ok, err := currentManager(ctx, tx, sess.ID)
-	if err != nil || ok {
+	m, ok, err := currentManager(ctx, tx, sess.ID)
+	if err != nil {
 		return false, err
+	}
+	if ok {
+		if !sess.NeedsContextRebuild || m.Status != "ended" {
+			return false, nil
+		}
+		rc, err := loadRebuiltContext(ctx, tx, sess, sess.ContextRebuildReason)
+		if err != nil {
+			return false, err
+		}
+		_, err = s.startManagerWithContext(ctx, tx, sess, nil, rc)
+		return err == nil, err
 	}
 	// With no plan, startManager records a failed manager (a change too); the first message retries.
 	_, err = s.startManager(ctx, tx, sess, nil)
@@ -480,6 +499,9 @@ func (s *Service) NewManager(ctx context.Context, account int64, id string) erro
 
 func (s *Service) newManager(ctx context.Context, tx pgx.Tx, sess Session) error {
 	if err := s.endManager(ctx, tx, sess, false); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE grimm_sessions SET needs_context_rebuild = false, context_rebuild_reason = '' WHERE id = $1`, sess.ID); err != nil {
 		return err
 	}
 	if _, err := threadRow(ctx, tx, sess, "divider", "intelligence", "Fresh manager conversation", nil); err != nil {

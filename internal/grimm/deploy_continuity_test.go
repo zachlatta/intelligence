@@ -328,6 +328,13 @@ func TestWakeupAndWorkerBusDeliveryRetryOnRestart(t *testing.T) {
 	if cmds := r.commands(); len(cmds) != 0 {
 		t.Fatalf("wakeup delivered more than once: %+v", cmds)
 	}
+	// M3: Retried wakeup must appear only ONCE in the thread (no duplicate update row).
+	if got := r.one(`SELECT count(*) FROM grimm_thread WHERE session_id = $1 AND kind = 'update'`, id); got != int64(1) {
+		t.Fatalf("visible update rows in grimm_thread = %v, want 1", got)
+	}
+	if got := r.one(`SELECT count(*) FROM grimm_messages WHERE session_id = $1 AND kind = 'update'`, id); got != int64(1) {
+		t.Fatalf("update rows in grimm_messages = %v, want 1", got)
+	}
 
 	// 2. Bus message to worker whose send_message fails during deploy is retried once host is connected.
 	if _, err := r.s.SayToWorker(ctx, r.acct, id, "athena", "Please double check line 12."); err != nil {
@@ -351,5 +358,171 @@ func TestWakeupAndWorkerBusDeliveryRetryOnRestart(t *testing.T) {
 	r.reconcile(id)
 	if cmds := r.commands(); len(cmds) != 0 {
 		t.Fatalf("bus message delivered more than once: %+v", cmds)
+	}
+}
+
+func TestWorkerRefreshOnMissingAndPendingResultNotDropped(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	ctx := t.Context()
+	id, err := r.s.CreateSession(ctx, r.acct, NewSession{Host: "host-1", Repo: "/repo/app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.succeed(r.take(hostclient.CreateWorkspaceKind), `{"workspaceId":"ws-1"}`)
+	r.reconcile(id)
+	r.succeed(r.take(hostclient.CreateAgentKind), `{"agentId":"mgr-1"}`)
+	r.reconcile(id)
+	r.setAgent("mgr-1", "idle")
+
+	// Part 1: Worker disappears from connected host -> supervisor sends refresh_agent instead of
+	// immediately archiving -> worker resumes and delivers its result to the manager.
+	if _, err := r.s.HireWorker(ctx, r.acct, id, Hire{Role: "researcher", Name: "athena", Task: "Audit security"}); err != nil {
+		t.Fatal(err)
+	}
+	r.succeed(r.take(hostclient.CreateAgentKind), `{"agentId":"wk-1"}`)
+	r.reconcile(id)
+	r.setAgent("wk-1", "running")
+	r.reconcile(id)
+
+	r.removeAgent("wk-1")
+	r.later(3*startGrace + 5*time.Second)
+	r.reconcile(id)
+
+	ref := r.take(hostclient.RefreshAgentKind)
+	if ref.Args["agentId"] != "wk-1" {
+		t.Fatalf("refresh_agent target = %v, want wk-1", ref.Args["agentId"])
+	}
+	if got := r.one(`SELECT status FROM grimm_workers WHERE session_id = $1 AND name = 'athena'`, id); got != "running" {
+		t.Fatalf("worker status while refreshing = %v, want running", got)
+	}
+	r.succeed(ref, `{"agentId":"wk-1"}`)
+	r.exec(`INSERT INTO transcripts (host, agent_id, epoch, synced_at) VALUES ('host-1', 'wk-1', 'e1', now()) ON CONFLICT DO NOTHING`)
+	r.exec(`INSERT INTO transcript_entries (host, agent_id, seq_start, seq_end, item)
+		VALUES ('host-1', 'wk-1', 1, 1, '{"type":"assistant_message","text":"Audit finished: 0 issues."}'::jsonb)`)
+	r.setAgent("wk-1", "idle")
+	r.reconcile(id) // clears resume_command_id
+	r.reconcile(id) // observes idle + queues result wakeup
+	r.later(2 * time.Second)
+	r.reconcile(id) // flushes wakeup to mgr-1
+
+	wake1 := r.take(hostclient.SendMessageKind)
+	if !strings.Contains(wake1.Args["text"].(string), "Audit finished: 0 issues.") {
+		t.Fatalf("wakeup missing resumed worker reply: %v", wake1.Args["text"])
+	}
+	r.succeed(wake1, `{}`)
+
+	// Part 2: Worker posts a result on the bus, then disappears permanently (agentGone=true)
+	// before the wakeup flushes -> worker is marked archived (archive_reason='gone'), and its
+	// pending wakeup MUST still be delivered to mgr-1 (not dropped).
+	if _, err := r.s.HireWorker(ctx, r.acct, id, Hire{Role: "researcher", Name: "hermes", Task: "Check metrics"}); err != nil {
+		t.Fatal(err)
+	}
+	r.succeed(r.take(hostclient.CreateAgentKind), `{"agentId":"wk-2"}`)
+	r.reconcile(id)
+	r.setAgent("wk-2", "running")
+	r.reconcile(id)
+
+	// Worker posts its result to grimm on the bus (queues a grimm_wakeups row for hermes).
+	if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "wk-2", Call{Verb: "bus-post", To: "grimm", Kind: "result", Text: "Metrics nominal: p99=12ms."}); err != nil {
+		t.Fatal(err)
+	}
+	// Make mgr-1 momentarily busy so wakeup doesn't flush yet while wk-2 goes gone.
+	r.setAgent("mgr-1", "running")
+	r.removeAgent("wk-2")
+	r.later(3*startGrace + 5*time.Second)
+	r.reconcile(id)
+
+	ref2 := r.take(hostclient.RefreshAgentKind)
+	if ref2.Args["agentId"] != "wk-2" {
+		t.Fatalf("refresh_agent target = %v, want wk-2", ref2.Args["agentId"])
+	}
+	r.exec(`UPDATE commands SET status = 'failed', result = '{"agentGone":true}', error = 'Agent not found: wk-2', finished_at = now() WHERE id = $1`, ref2.ID)
+	r.reconcile(id)
+
+	if got := r.one(`SELECT status || ':' || archive_reason FROM grimm_workers WHERE session_id = $1 AND name = 'hermes'`, id); got != "archived:gone" {
+		t.Fatalf("hermes status:reason = %v, want archived:gone", got)
+	}
+
+	// Now mgr-1 becomes idle: hermes's pending result wakeup must still be delivered (not dropped).
+	r.setAgent("mgr-1", "idle")
+	r.later(2 * time.Second)
+	r.reconcile(id)
+	wake2 := r.take(hostclient.SendMessageKind)
+	if !strings.Contains(wake2.Args["text"].(string), "Metrics nominal: p99=12ms.") {
+		t.Fatalf("pending wakeup for gone worker was dropped or missing text: %v", wake2.Args["text"])
+	}
+}
+
+func TestRebuildContextPersistsAcrossFailedStartAndNextHumanMessage(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	ctx := t.Context()
+	id, err := r.s.CreateSession(ctx, r.acct, NewSession{Host: "host-1", Repo: "/repo/app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.succeed(r.take(hostclient.CreateWorkspaceKind), `{"workspaceId":"ws-1"}`)
+	r.reconcile(id)
+	r.succeed(r.take(hostclient.CreateAgentKind), `{"agentId":"mgr-1"}`)
+	r.reconcile(id)
+	r.setAgent("mgr-1", "idle")
+
+	if _, err := r.s.Post(ctx, r.acct, id, "Keep track of project VEGA."); err != nil {
+		t.Fatal(err)
+	}
+	r.succeed(r.take(hostclient.SendMessageKind), `{}`)
+	if _, _, err := r.s.AddDirective(ctx, r.acct, id, "Use concise bullets."); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.HireWorker(ctx, r.acct, id, Hire{Role: "researcher", Name: "athena", Task: "Inspect VEGA"}); err != nil {
+		t.Fatal(err)
+	}
+	r.succeed(r.take(hostclient.CreateAgentKind), `{"agentId":"wk-1"}`)
+	r.reconcile(id)
+	r.setAgent("wk-1", "idle")
+
+	// Trigger rebuild: mgr-1 permanently gone -> epoch 2 create_agent enqueued.
+	r.removeAgent("mgr-1")
+	r.later(startGrace + 5*time.Second)
+	r.reconcile(id)
+	ref := r.take(hostclient.RefreshAgentKind)
+	r.exec(`UPDATE commands SET status = 'failed', result = '{"agentGone":true}', error = 'Agent not found: mgr-1', finished_at = now() WHERE id = $1`, ref.ID)
+	r.reconcile(id)
+
+	// Fail epoch 2's create_agent!
+	create2 := r.take(hostclient.CreateAgentKind)
+	r.exec(`UPDATE commands SET status = 'failed', error = 'provider temporarily overloaded', finished_at = now() WHERE id = $1`, create2.ID)
+	r.reconcile(id)
+
+	// needs_context_rebuild must still be true because epoch 2 never became live.
+	if got := r.one(`SELECT needs_context_rebuild FROM grimm_sessions WHERE id = $1`, id); got != true {
+		t.Fatalf("needs_context_rebuild after failed rebuild start = %v, want true", got)
+	}
+
+	// Next human message triggers deliverHuman -> epoch 3 MUST still include rebuilt context!
+	if _, err := r.s.Post(ctx, r.acct, id, "Status on VEGA?"); err != nil {
+		t.Fatal(err)
+	}
+	create3 := r.take(hostclient.CreateAgentKind)
+	prompt, _ := create3.Args["prompt"].(string)
+	for _, want := range []string{
+		"Rebuilt",
+		"Keep track of project VEGA.",
+		"Use concise bullets.",
+		"athena",
+		"Inspect VEGA",
+		"Status on VEGA?",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("epoch 3 prompt after failed rebuild missing %q\nprompt:\n%s", want, prompt)
+		}
+	}
+
+	// Once epoch 3 actually succeeds and becomes live, needs_context_rebuild clears.
+	r.succeed(create3, `{"agentId":"mgr-3"}`)
+	r.reconcile(id)
+	if got := r.one(`SELECT needs_context_rebuild FROM grimm_sessions WHERE id = $1`, id); got != false {
+		t.Fatalf("needs_context_rebuild after epoch 3 live = %v, want false", got)
 	}
 }

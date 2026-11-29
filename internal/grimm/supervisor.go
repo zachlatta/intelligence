@@ -230,7 +230,7 @@ func (s *Service) reconcileWithNextWake(ctx context.Context, id string) (time.Du
 		if err := mark(s.reconcileSandbox(ctx, tx, &sess)); err != nil {
 			return err
 		}
-		if err := mark(s.reconcileManagers(ctx, tx, sess)); err != nil {
+		if err := mark(s.reconcileManagers(ctx, tx, &sess)); err != nil {
 			return err
 		}
 		if err := mark(s.reconcileWorkers(ctx, tx, sess)); err != nil {
@@ -441,9 +441,12 @@ func (s *Service) reconcileRemovingSandboxes(ctx context.Context) error {
 	return nil
 }
 
-const maxManagerResumeAttempts = 2
+const (
+	maxManagerResumeAttempts = 2
+	maxWorkerResumeAttempts  = 2
+)
 
-func (s *Service) reconcileManagers(ctx context.Context, tx pgx.Tx, sess Session) (bool, error) {
+func (s *Service) reconcileManagers(ctx context.Context, tx pgx.Tx, sess *Session) (bool, error) {
 	rows, err := tx.Query(ctx, `SELECT epoch, command_id::text, status FROM grimm_managers WHERE session_id = $1 AND agent_id = ''
 		AND command_id IS NOT NULL AND status IN ('starting', 'ended')`, sess.ID)
 	if err != nil {
@@ -482,7 +485,14 @@ func (s *Service) reconcileManagers(ctx context.Context, tx pgx.Tx, sess Session
 			if _, err := tx.Exec(ctx, `UPDATE grimm_managers SET agent_id = $3, status = 'live' WHERE session_id = $1 AND epoch = $2`, sess.ID, m.epoch, c.result.AgentID); err != nil {
 				return false, err
 			}
-			if err := event(ctx, tx, sess, "intelligence", "manager_live", "info", "Grimm is running", map[string]string{"agentId": c.result.AgentID}); err != nil {
+			if sess.NeedsContextRebuild {
+				if _, err := tx.Exec(ctx, `UPDATE grimm_sessions SET needs_context_rebuild = false, context_rebuild_reason = '' WHERE id = $1`, sess.ID); err != nil {
+					return false, err
+				}
+				sess.NeedsContextRebuild = false
+				sess.ContextRebuildReason = ""
+			}
+			if err := event(ctx, tx, *sess, "intelligence", "manager_live", "info", "Grimm is running", map[string]string{"agentId": c.result.AgentID}); err != nil {
 				return false, err
 			}
 		case c.failed() && m.status == "starting":
@@ -495,10 +505,10 @@ func (s *Service) reconcileManagers(ctx context.Context, tx pgx.Tx, sess Session
 				sess.ID, m.epoch, why, s.now()); err != nil {
 				return false, err
 			}
-			if err := s.postStartFailureNotice(ctx, tx, sess, "Grimm could not start: "+why+". Your next message tries again."); err != nil {
+			if err := s.postStartFailureNotice(ctx, tx, *sess, "Grimm could not start: "+why+". Your next message tries again."); err != nil {
 				return false, err
 			}
-			if err := event(ctx, tx, sess, "intelligence", "manager_failed", "warn", "The manager failed to start: "+why, nil); err != nil {
+			if err := event(ctx, tx, *sess, "intelligence", "manager_failed", "warn", "The manager failed to start: "+why, nil); err != nil {
 				return false, err
 			}
 		}
@@ -513,33 +523,41 @@ func (s *Service) reconcileManagers(ctx context.Context, tx pgx.Tx, sess Session
 	return changed || liveOK, nil
 }
 
-func (s *Service) reconcileLiveManager(ctx context.Context, tx pgx.Tx, sess Session) (bool, error) {
+func (s *Service) reconcileLiveManager(ctx context.Context, tx pgx.Tx, sess *Session) (bool, error) {
 	m, ok, err := currentManager(ctx, tx, sess.ID)
 	if err != nil || !ok || m.Status != "live" || m.AgentID == "" {
 		return false, err
 	}
 
 	// 1. If the session's requested manager provider/model/thinking changed, provider session resume
-	// is impossible: archive the old manager and start a new one with rebuilt context.
+	// is impossible: persist the rebuild flag, archive the old manager, and start a new one with
+	// rebuilt context (or defer until worktree/sandbox is ready or the next human message).
 	modelChanged := sess.ManagerProvider != "" &&
 		(sess.ManagerProvider != m.Provider || sess.ManagerModel != m.Model || (sess.ManagerThinking != "" && sess.ManagerThinking != m.Thinking))
-	if modelChanged && sess.WorkspaceID != "" && sess.sandboxReady() {
+	if modelChanged {
 		reason := fmt.Sprintf("manager model changed from %s/%s to %s/%s", m.Provider, m.Model, sess.ManagerProvider, sess.ManagerModel)
-		if err := s.endManager(ctx, tx, sess, true); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE grimm_sessions SET needs_context_rebuild = true, context_rebuild_reason = $2 WHERE id = $1`, sess.ID, reason); err != nil {
 			return false, err
 		}
-		rc, err := loadRebuiltContext(ctx, tx, sess, reason)
-		if err != nil {
+		sess.NeedsContextRebuild = true
+		sess.ContextRebuildReason = reason
+		if err := s.endManager(ctx, tx, *sess, true); err != nil {
 			return false, err
 		}
-		if _, err := s.startManagerWithContext(ctx, tx, sess, nil, rc); err != nil {
-			return false, err
+		if sess.WorkspaceID != "" && sess.sandboxReady() {
+			rc, err := loadRebuiltContext(ctx, tx, *sess, reason)
+			if err != nil {
+				return false, err
+			}
+			if _, err := s.startManagerWithContext(ctx, tx, *sess, nil, rc); err != nil {
+				return false, err
+			}
 		}
-		if _, err := s.threadRow(ctx, tx, sess, "notice", "intelligence",
+		if _, err := s.threadRow(ctx, tx, *sess, "notice", "intelligence",
 			fmt.Sprintf("Switched Grimm to %s/%s with rebuilt session context.", sess.ManagerProvider, sess.ManagerModel), nil); err != nil {
 			return false, err
 		}
-		return true, event(ctx, tx, sess, "intelligence", "manager_rebuild", "info", "Rebuilt manager after "+reason, nil)
+		return true, event(ctx, tx, *sess, "intelligence", "manager_rebuild", "info", "Rebuilt manager after "+reason, nil)
 	}
 
 	// 2. If a refresh_agent resume command is in flight, track its outcome.
@@ -553,31 +571,37 @@ func (s *Service) reconcileLiveManager(ctx context.Context, tx pgx.Tx, sess Sess
 			if _, err := tx.Exec(ctx, `UPDATE grimm_managers SET resume_command_id = NULL, resume_attempts = 0 WHERE session_id = $1 AND epoch = $2`, sess.ID, m.Epoch); err != nil {
 				return false, err
 			}
-			return true, event(ctx, tx, sess, "intelligence", "manager_resumed", "info", "Resumed Grimm's manager session", map[string]string{"agentId": m.AgentID})
+			return true, event(ctx, tx, *sess, "intelligence", "manager_resumed", "info", "Resumed Grimm's manager session", map[string]string{"agentId": m.AgentID})
 		case c.failed():
 			if c.result.AgentGone || m.ResumeAttempts >= maxManagerResumeAttempts {
 				why := c.err
 				if why == "" {
 					why = "previous manager agent is no longer available"
 				}
+				reason := "previous manager agent could not be resumed (" + cut(why, 160) + ")"
 				if _, err := tx.Exec(ctx, `UPDATE grimm_managers SET status = 'ended', ended_at = $3, resume_command_id = NULL, error = $4 WHERE session_id = $1 AND epoch = $2`,
 					sess.ID, m.Epoch, s.now(), why); err != nil {
 					return false, err
 				}
+				if _, err := tx.Exec(ctx, `UPDATE grimm_sessions SET needs_context_rebuild = true, context_rebuild_reason = $2 WHERE id = $1`, sess.ID, reason); err != nil {
+					return false, err
+				}
+				sess.NeedsContextRebuild = true
+				sess.ContextRebuildReason = reason
 				if sess.WorkspaceID != "" && sess.sandboxReady() {
-					rc, err := loadRebuiltContext(ctx, tx, sess, "previous manager agent could not be resumed ("+cut(why, 160)+")")
+					rc, err := loadRebuiltContext(ctx, tx, *sess, reason)
 					if err != nil {
 						return false, err
 					}
-					if _, err := s.startManagerWithContext(ctx, tx, sess, nil, rc); err != nil {
+					if _, err := s.startManagerWithContext(ctx, tx, *sess, nil, rc); err != nil {
 						return false, err
 					}
 				}
-				if _, err := s.threadRow(ctx, tx, sess, "notice", "intelligence",
+				if _, err := s.threadRow(ctx, tx, *sess, "notice", "intelligence",
 					"Previous manager session could not be resumed; continuing with rebuilt session context.", nil); err != nil {
 					return false, err
 				}
-				return true, event(ctx, tx, sess, "intelligence", "manager_rebuild", "warn", "Rebuilt manager context: "+cut(why, 200), nil)
+				return true, event(ctx, tx, *sess, "intelligence", "manager_rebuild", "warn", "Rebuilt manager context: "+cut(why, 200), nil)
 			}
 			// Transient failure: clear resume_command_id so the next connected pass retries.
 			if _, err := tx.Exec(ctx, `UPDATE grimm_managers SET resume_command_id = NULL WHERE session_id = $1 AND epoch = $2`, sess.ID, m.Epoch); err != nil {
@@ -609,7 +633,7 @@ func (s *Service) reconcileLiveManager(ctx context.Context, tx pgx.Tx, sess Sess
 			sess.ID, m.Epoch, cmd.ID); err != nil {
 			return false, err
 		}
-		return true, event(ctx, tx, sess, "intelligence", "manager_resuming", "info", "Resuming Grimm's manager session on "+sess.Host, map[string]string{"agentId": m.AgentID})
+		return true, event(ctx, tx, *sess, "intelligence", "manager_resuming", "info", "Resuming Grimm's manager session on "+sess.Host, map[string]string{"agentId": m.AgentID})
 	}
 
 	// 4. Manager is live and reported: inject a one-time "[Grimm update]" note if Grimm's prompt
@@ -744,22 +768,17 @@ func (s *Service) reconcileWakeupDeliveries(ctx context.Context, tx pgx.Tx, sess
 	var hostConnected bool
 	_ = tx.QueryRow(ctx, `SELECT coalesce(connected, false) FROM hosts WHERE name = $1`, sess.Host).Scan(&hostConnected)
 	changed := false
-	retriedMsgs := map[int64]bool{}
 	for _, w := range list {
 		if w.attempts < maxWakeupDeliveryRetries {
 			if !hostConnected {
 				continue
 			}
+			// Keep message_id so flushUpdates updates the existing thread row in place on retry
+			// rather than inserting a duplicate "[Grimm update]" row.
 			if _, err := tx.Exec(ctx, `UPDATE grimm_wakeups
-				SET delivered_at = NULL, command_id = NULL, message_id = NULL, delivery_attempts = $2
+				SET delivered_at = NULL, command_id = NULL, delivery_attempts = $2
 				WHERE id = $1`, w.id, w.attempts+1); err != nil {
 				return false, err
-			}
-			if w.msgID != nil && !retriedMsgs[*w.msgID] {
-				retriedMsgs[*w.msgID] = true
-				if _, err := tx.Exec(ctx, `UPDATE grimm_messages SET data = data || '{"retried": true}' WHERE id = $1`, *w.msgID); err != nil {
-					return false, err
-				}
 			}
 			changed = true
 			continue
@@ -856,14 +875,16 @@ func (s *Service) reconcileWorkerDeliveries(ctx context.Context, tx pgx.Tx, sess
 
 type liveWorker struct {
 	name, role, provider, model, status, agentID, agentStatus string
-	cmd                                                       *string
+	cmd, resumeCmd                                            *string
+	resumeAttempts                                            int
 	seenRunning, resultPosted, reported, connected            bool
 	turnAt                                                    time.Time
 	finishedAt                                                *time.Time
 }
 
 func (s *Service) reconcileWorkers(ctx context.Context, tx pgx.Tx, sess Session) (bool, error) {
-	rows, err := tx.Query(ctx, `SELECT w.name, w.role, w.provider, w.model, w.status, w.agent_id, w.command_id::text, w.seen_running, w.result_posted, w.turn_at, w.finished_at,
+	rows, err := tx.Query(ctx, `SELECT w.name, w.role, w.provider, w.model, w.status, w.agent_id, w.command_id::text,
+		w.resume_command_id::text, w.resume_attempts, w.seen_running, w.result_posted, w.turn_at, w.finished_at,
 		coalesce(a.status, ''), a.id IS NOT NULL, coalesce(h.connected, false)
 		FROM grimm_workers w LEFT JOIN agents a ON a.host = w.host AND a.id = w.agent_id AND w.agent_id <> ''
 		LEFT JOIN hosts h ON h.name = w.host
@@ -873,7 +894,8 @@ func (s *Service) reconcileWorkers(ctx context.Context, tx pgx.Tx, sess Session)
 	}
 	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (liveWorker, error) {
 		var x liveWorker
-		return x, r.Scan(&x.name, &x.role, &x.provider, &x.model, &x.status, &x.agentID, &x.cmd, &x.seenRunning, &x.resultPosted, &x.turnAt, &x.finishedAt,
+		return x, r.Scan(&x.name, &x.role, &x.provider, &x.model, &x.status, &x.agentID, &x.cmd,
+			&x.resumeCmd, &x.resumeAttempts, &x.seenRunning, &x.resultPosted, &x.turnAt, &x.finishedAt,
 			&x.agentStatus, &x.reported, &x.connected)
 	})
 	if err != nil {
@@ -927,10 +949,36 @@ func (s *Service) reconcileWorker(ctx context.Context, tx pgx.Tx, sess Session, 
 		}
 		return false, nil
 	}
+	if w.resumeCmd != nil {
+		c, err := commandState(ctx, tx, w.resumeCmd)
+		if err != nil {
+			return false, err
+		}
+		switch {
+		case c.status == hostclient.CommandSucceeded:
+			if err := set(`resume_command_id = NULL, resume_attempts = 0`); err != nil {
+				return false, err
+			}
+			return true, event(ctx, tx, sess, "intelligence", "worker_resumed", "info", "Resumed "+w.name+"'s session on "+sess.Host, map[string]string{"worker": w.name, "agentId": w.agentID})
+		case c.failed():
+			if c.result.AgentGone || w.resumeAttempts >= maxWorkerResumeAttempts {
+				if err := set(`status = 'archived', archived_at = $3, archive_reason = 'gone', resume_command_id = NULL`, s.now()); err != nil {
+					return false, err
+				}
+				return true, event(ctx, tx, sess, "intelligence", "worker_gone", "warn", w.name+"'s agent is gone from "+sess.Host+"; marked archived", map[string]string{"worker": w.name})
+			}
+			if err := set(`resume_command_id = NULL`); err != nil {
+				return false, err
+			}
+			return true, nil
+		default:
+			return false, nil
+		}
+	}
 	switch {
 	case w.agentStatus == "running" || w.agentStatus == "initializing":
-		if w.status != "running" || !w.seenRunning {
-			return true, set(`status = 'running', seen_running = true`)
+		if w.status != "running" || !w.seenRunning || w.resumeAttempts > 0 {
+			return true, set(`status = 'running', seen_running = true, resume_attempts = 0`)
 		}
 	case (w.agentStatus == "idle" || w.agentStatus == "error") && w.status == "running" &&
 		(w.seenRunning || s.now().Sub(w.turnAt) > startGrace):
@@ -938,7 +986,7 @@ func (s *Service) reconcileWorker(ctx context.Context, tx pgx.Tx, sess Session, 
 		if err != nil {
 			return false, err
 		}
-		if err := set(`status = 'idle', finished_at = $3, last_response = $4, seen_running = false`, s.now(), reply); err != nil {
+		if err := set(`status = 'idle', finished_at = $3, last_response = $4, seen_running = false, resume_attempts = 0`, s.now(), reply); err != nil {
 			return false, err
 		}
 		if err := event(ctx, tx, sess, "intelligence", "worker_finished", "info", fmt.Sprintf("%s (%s/%s) finished: %s", w.name, w.provider, w.model, w.agentStatus),
@@ -958,11 +1006,16 @@ func (s *Service) reconcileWorker(ctx context.Context, tx pgx.Tx, sess Session, 
 		return true, s.wake(ctx, tx, sess, w.name, w.name+" finished",
 			fmt.Sprintf("Worker **%s** (%s, %s/%s) finished its turn (status: %s). Its final reply:\n\n%s", w.name, w.role, w.provider, w.model, w.agentStatus, shown))
 	case !w.reported && w.connected && w.status != "archived" && s.now().Sub(w.turnAt) > 3*startGrace:
-		// gone from a connected host: archived outside Grimm
-		if err := set(`status = 'archived', archived_at = $3`, s.now()); err != nil {
+		// Missing from a connected host (e.g., parked/closed in Paseo after restart): try
+		// refresh_agent first to resume the same Paseo agent before marking it gone.
+		cmd, err := enqueue(ctx, tx, sess.Host, hostclient.RefreshAgentKind, hostclient.AgentArgs{AgentID: w.agentID}, commandTTL, s.now())
+		if err != nil {
 			return false, err
 		}
-		return true, event(ctx, tx, sess, "intelligence", "worker_gone", "warn", w.name+"'s agent is gone from "+sess.Host+"; marked archived", map[string]string{"worker": w.name})
+		if err := set(`resume_command_id = $3, resume_attempts = resume_attempts + 1`, cmd.ID); err != nil {
+			return false, err
+		}
+		return true, event(ctx, tx, sess, "intelligence", "worker_resuming", "info", "Resuming "+w.name+"'s session on "+sess.Host, map[string]string{"worker": w.name, "agentId": w.agentID})
 	case w.status == "idle" && w.finishedAt != nil && IdleWorkerArchiveAfter > 0 && s.now().Sub(*w.finishedAt) >= IdleWorkerArchiveAfter:
 		var hasPending bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM grimm_wakeups WHERE session_id = $1 AND worker = $2 AND delivered_at IS NULL)`, sess.ID, w.name).Scan(&hasPending); err != nil {
@@ -1026,7 +1079,8 @@ func (s *Service) flushUpdates(ctx context.Context, tx pgx.Tx, sess Session) (bo
 	if agentStatus != "idle" || busy {
 		return false, 0, nil
 	}
-	rows, err := tx.Query(ctx, `SELECT u.id, u.summary, u.detail, u.wakes_manager, u.fold_key, coalesce(w.status = 'archived', false)
+	rows, err := tx.Query(ctx, `SELECT u.id, u.summary, u.detail, u.wakes_manager, u.fold_key,
+		coalesce(w.status = 'archived' AND w.archive_reason <> 'gone', false), u.message_id
 		FROM grimm_wakeups u LEFT JOIN grimm_workers w ON w.session_id = u.session_id AND w.name = u.worker
 		WHERE u.session_id = $1 AND u.delivered_at IS NULL ORDER BY u.id`, sess.ID)
 	if err != nil {
@@ -1038,16 +1092,29 @@ func (s *Service) flushUpdates(ctx context.Context, tx pgx.Tx, sess Session) (bo
 		wakes           bool
 		foldKey         string
 		archived        bool
+		msgID           *int64
 	}
 	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (wk, error) {
 		var x wk
-		return x, r.Scan(&x.id, &x.summary, &x.detail, &x.wakes, &x.foldKey, &x.archived)
+		return x, r.Scan(&x.id, &x.summary, &x.detail, &x.wakes, &x.foldKey, &x.archived, &x.msgID)
 	})
 	if err != nil {
 		return false, 0, err
 	}
 	var ids, dropped []int64
 	var summaries, details, folded []string
+	var reuseMsgID int64
+	extraMsgIDs := map[int64]bool{}
+	trackMsgID := func(id *int64) {
+		if id == nil || *id == 0 {
+			return
+		}
+		if reuseMsgID == 0 {
+			reuseMsgID = *id
+		} else if *id != reuseMsgID {
+			extraMsgIDs[*id] = true
+		}
+	}
 	actionableKeys := map[string]bool{}
 	for _, u := range list {
 		if u.archived { // the manager archived it since: it already wrapped it up
@@ -1058,6 +1125,7 @@ func (s *Service) flushUpdates(ctx context.Context, tx pgx.Tx, sess Session) (bo
 			ids = append(ids, u.id)
 			summaries = append(summaries, u.summary)
 			details = append(details, u.detail)
+			trackMsgID(u.msgID)
 			if u.foldKey != "" {
 				actionableKeys[u.foldKey] = true
 			}
@@ -1073,6 +1141,7 @@ func (s *Service) flushUpdates(ctx context.Context, tx pgx.Tx, sess Session) (bo
 		}
 		ids = append(ids, u.id)
 		folded = append(folded, u.detail)
+		trackMsgID(u.msgID)
 	}
 	if len(dropped) > 0 {
 		if _, err := tx.Exec(ctx, `UPDATE grimm_wakeups SET dropped = true, delivered_at = $2 WHERE id = ANY($1)`, dropped, s.now()); err != nil {
@@ -1087,9 +1156,24 @@ func (s *Service) flushUpdates(ctx context.Context, tx pgx.Tx, sess Session) (bo
 	if err != nil {
 		return false, 0, err
 	}
-	row, err := threadRow(ctx, tx, sess, "update", "intelligence", text, map[string]any{"summaries": summaries, "commandId": c.ID})
-	if err != nil {
-		return false, 0, err
+	var row int64
+	if reuseMsgID != 0 {
+		dataBytes, _ := json.Marshal(map[string]any{"summaries": summaries, "commandId": c.ID})
+		if _, err := tx.Exec(ctx, `UPDATE grimm_messages SET body = $2, data = $3, created_at = $4 WHERE id = $1`,
+			reuseMsgID, text, dataBytes, s.now()); err != nil {
+			return false, 0, err
+		}
+		for extraID := range extraMsgIDs {
+			if _, err := tx.Exec(ctx, `DELETE FROM grimm_messages WHERE id = $1 AND kind = 'update'`, extraID); err != nil {
+				return false, 0, err
+			}
+		}
+		row = reuseMsgID
+	} else {
+		row, err = threadRow(ctx, tx, sess, "update", "intelligence", text, map[string]any{"summaries": summaries, "commandId": c.ID})
+		if err != nil {
+			return false, 0, err
+		}
 	}
 	if _, err := tx.Exec(ctx, `UPDATE grimm_wakeups SET delivered_at = $2, message_id = $3, command_id = $4 WHERE id = ANY($1)`, ids, s.now(), row, c.ID); err != nil {
 		return false, 0, err
