@@ -90,21 +90,31 @@ func (a *app) grimmWorkflowPrefillDismiss(v viewer) http.HandlerFunc {
 	}
 }
 
-// notifyGrimmProposal wakes the Grimm session's SSE stream and supervisor if proposalID belongs
-// to a Grimm session. Best-effort after a proposal decision commits.
+// notifyGrimmProposal wakes every Grimm session's SSE stream and supervisor that requested
+// or attached proposalID. Best-effort after a proposal decision or withdrawal commits.
 func (a *app) notifyGrimmProposal(ctx context.Context, proposalID string) {
-	var sessionID string
-	if err := a.cfg.DB.QueryRow(ctx, `SELECT session_id::text FROM grimm_workflow_runs WHERE proposal_id = $1`, proposalID).Scan(&sessionID); err != nil {
+	rows, err := a.cfg.DB.Query(ctx, `SELECT DISTINCT session_id::text FROM (
+		SELECT session_id FROM grimm_workflow_runs WHERE proposal_id = $1
+		UNION
+		SELECT session_id FROM grimm_workflow_attachments WHERE proposal_id = $1
+	) s`, proposalID)
+	if err != nil {
 		return
 	}
-	_, _ = a.cfg.DB.Exec(ctx, fleet.NotifySQL, fleet.GrimmTopic(sessionID))
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil || len(ids) == 0 {
+		return
+	}
+	for _, sid := range ids {
+		_, _ = a.cfg.DB.Exec(ctx, fleet.NotifySQL, fleet.GrimmTopic(sid))
+	}
 	_, _ = a.cfg.DB.Exec(ctx, fleet.NotifySQL, fleet.GrimmTopic(""))
 }
 
-// grimmFollowWorkflowRuns subscribes to fleet.WorkflowRunTopic for each started run linked to
-// session id so the Grimm SSE stream updates live as the workflow run progresses.
+// grimmFollowWorkflowRuns subscribes to fleet.WorkflowRunTopic for each started run linked or
+// attached to session id so the Grimm SSE stream updates live as the workflow run progresses.
 func (a *app) grimmFollowWorkflowRuns(ctx context.Context, p *pgxpool.Pool, sessionID string, subs map[string]func(), out chan struct{}) error {
-	rows, err := p.Query(ctx, `SELECT run_id::text FROM grimm_workflow_run_status WHERE session_id = $1 AND run_id IS NOT NULL`, sessionID)
+	rows, err := p.Query(ctx, `SELECT DISTINCT run_id::text FROM grimm_session_workflow_items WHERE session_id = $1 AND run_id IS NOT NULL`, sessionID)
 	if err != nil {
 		return err
 	}
@@ -124,10 +134,11 @@ func (a *app) grimmFollowWorkflowRuns(ctx context.Context, p *pgxpool.Pool, sess
 	return nil
 }
 
-// grimmSendWorkflowRuns reads the session's grimm_workflow_run_status rows through the viewer's
-// read-only pool and pushes a `workflow_runs` SSE event when anything changed.
+// grimmSendWorkflowRuns reads the session's grimm_session_workflow_items rows (both session
+// requests and attached external account items) through the viewer's read-only pool and pushes
+// a `workflow_runs` SSE event when anything changed.
 func grimmSendWorkflowRuns(ctx context.Context, p *pgxpool.Pool, w http.ResponseWriter, flusher http.Flusher, sessionID string, last *string) error {
-	items, err := grimmJSON(ctx, p, `SELECT to_jsonb(r) FROM grimm_workflow_run_status r WHERE r.session_id = $1 ORDER BY r.created_at`, sessionID)
+	items, err := grimmJSON(ctx, p, `SELECT to_jsonb(r) FROM grimm_session_workflow_items r WHERE r.session_id = $1 ORDER BY r.created_at`, sessionID)
 	if err != nil {
 		return err
 	}
