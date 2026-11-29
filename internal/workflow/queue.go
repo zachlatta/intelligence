@@ -684,16 +684,16 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 			continue
 		}
 		k := candidate{ID: r.ID, Created: created[i], Memory: r.EstimatedMemory, Repo: r.Repo}
-		if reason, admit := c.fitsDecision(k, false); reason != "" {
+		reason, admit := c.fitsDecision(k, false)
+		if reason != "" {
 			reasons[r.ID] = reason
 			passed++
 			if c.fits(k, true) == "" {
 				holding = &queue[i]
 			}
 			continue
-		} else {
-			admitReason = admit
 		}
+		admitReason = admit
 		pick, why = &r, host+" has room ("+admitReason+")"
 		if passed > 0 {
 			why += fmt.Sprintf(", ahead of %s queued before it that need more room", runsWord(passed))

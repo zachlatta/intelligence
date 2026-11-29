@@ -494,6 +494,14 @@ type run struct {
 // selection and start retries: it was started by hand (Start now), or its priority is immediate.
 func (r run) skipsQueue() bool { return r.StartedByHand || r.Priority == PriorityImmediate }
 
+// skipReason is the admission reason of a run that skips the queue (skipsQueue).
+func (r run) skipReason() string {
+	if r.StartedByHand {
+		return "started by hand"
+	}
+	return "immediate priority"
+}
+
 func (r run) vars() Vars { return Vars{Run: r.ID, Input: r.Input, Repo: r.Repo, Branch: r.Branch} }
 
 const runSelect = `SELECT r.id::text, r.host, r.title, r.input, r.status, r.repo, r.branch, r.account_id, r.step, r.workspace_id,
@@ -1344,10 +1352,8 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 			if err != nil {
 				return "", err
 			}
-		} else if r.StartedByHand {
-			admitReason = "started by hand"
 		} else {
-			admitReason = "immediate priority"
+			admitReason = r.skipReason()
 		}
 		if why != "" {
 			if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status='queued', queue_reason=$2, pending_command=NULL,
@@ -1785,11 +1791,7 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 		if r.skipsQueue() {
 			why, err = e.hostAway(ctx, tx, r.Host)
 			if why == "" {
-				if r.StartedByHand {
-					admitReason = "started by hand"
-				} else {
-					admitReason = "immediate priority"
-				}
+				admitReason = r.skipReason()
 			}
 		} else {
 			why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory, true)

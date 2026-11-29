@@ -162,10 +162,8 @@ func (e *Engine) emailContinued(ctx context.Context, tx pgx.Tx, r run, c fleet.C
 		var err error
 		if !r.skipsQueue() {
 			why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory, false)
-		} else if r.StartedByHand {
-			admitReason = "started by hand"
 		} else {
-			admitReason = "immediate priority"
+			admitReason = r.skipReason()
 		}
 		if err != nil {
 			return err

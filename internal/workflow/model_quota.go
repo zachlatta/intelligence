@@ -336,11 +336,7 @@ func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 			if r.skipsQueue() {
 				why, err = e.hostAway(ctx, tx, r.Host)
 				if why == "" {
-					if r.StartedByHand {
-						admitReason = "started by hand"
-					} else {
-						admitReason = "immediate priority"
-					}
+					admitReason = r.skipReason()
 				}
 			} else {
 				why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory, true)

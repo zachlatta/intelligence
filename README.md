@@ -1611,8 +1611,9 @@ A new queued run has no agents or commands yet; a run queued after repository se
 its archived finder history. A ready retry keeps its startup phase and joins
 the queue through `workflow_runs.start_retry_queued`. `workflow_runs.queue_reason` says why it waits
 (every queued run's is kept current while it waits, and cleared on dequeue), `workflow_runs.admission_reason`
-records why it was last admitted (`normal`, `balloon ceiling`, `light run`, `solo`, `solo balloon ceiling`,
-`unmonitored`, `immediate priority`, `started by hand`, or `started by API key "..."`, also logged
+records why it was last admitted (it starts with `normal`, `balloon ceiling`, `light run`, `solo`,
+`solo balloon ceiling`, `unmonitored`, `immediate priority`, `started by hand`, or
+`started by API key "..."`; memory reasons add the used share and free memory in brackets, also logged
 per run and included in `dequeued` event text), its events say when it was `queued` and
 `dequeued`, and `workflow_run_queue` lists each host's queue in order (`position` 1 is first in line; immediate runs, then answered runs re-entering at the front by `resume_queued_at`, then the rest by `created_at`; a later run that fits may start before runs that need more room). The
 runs list and the run page show it queued, where in line (“2nd in line for host-1”) and why, and
