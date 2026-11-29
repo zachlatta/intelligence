@@ -53,6 +53,9 @@ type Config struct {
 	// GrimmDefaultHost is the host Grimm's new-session form picks first when it is online
 	// (GRIMM_DEFAULT_HOST); "" picks the first online host.
 	GrimmDefaultHost string
+	// HostMonitoringOrder is the hosts Host monitoring (/resources) lists first, in order
+	// (HOST_MONITORING_ORDER); remaining hosts follow in their existing order.
+	HostMonitoringOrder []string
 	// AssemblyAIKey mints the chat box's dictation tokens; "" turns dictation off.
 	AssemblyAIKey      string
 	AssemblyAITokenURL string // default AssemblyAI's own

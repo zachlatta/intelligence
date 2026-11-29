@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -106,6 +107,42 @@ func TestServerConfigReadsTheReadonlyRoleFromItsURL(t *testing.T) {
 	}
 	if c.VAPID != nil {
 		t.Errorf("VAPID should be nil when unset")
+	}
+	if len(c.HostMonitoringOrder) != 0 {
+		t.Errorf("HostMonitoringOrder = %v, want empty when unset", c.HostMonitoringOrder)
+	}
+}
+
+func TestServerConfigParsesHostMonitoringOrder(t *testing.T) {
+	base := func(order string) map[string]string {
+		m := map[string]string{
+			"DATABASE_URL":          "postgres://app:p@db/app",
+			"READONLY_DATABASE_URL": "postgres://ro:p@db/app",
+		}
+		if order != "" {
+			m["HOST_MONITORING_ORDER"] = order
+		}
+		return m
+	}
+	cases := []struct {
+		name string
+		raw  string
+		want []string
+	}{
+		{"unset", "", nil},
+		{"whitespace and empty entries", " ,  , ", nil},
+		{"trimmed and deduplicated", " host-a , , host-b , host-a , host-c , host-b ", []string{"host-a", "host-b", "host-c"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := serverConfig(env(base(tc.raw)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(c.HostMonitoringOrder, tc.want) {
+				t.Errorf("HostMonitoringOrder = %v, want %v", c.HostMonitoringOrder, tc.want)
+			}
+		})
 	}
 }
 

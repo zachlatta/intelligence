@@ -1,10 +1,12 @@
 package web
 
 import (
+	"cmp"
 	_ "embed"
 	"fmt"
 	"html/template"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -97,6 +99,34 @@ type hostCard struct {
 	OOMs                       []fleet.OOMKill
 }
 
+// orderHostMonitoring returns a copy of hosts with any preferred hosts first, in their configured
+// order (keeping the first occurrence of duplicates), and the rest after them in the order given.
+func orderHostMonitoring(hosts, preferred []string) []string {
+	out := slices.Clone(hosts)
+	if len(preferred) == 0 {
+		return out
+	}
+	priority := make(map[string]int, len(preferred))
+	for _, name := range preferred {
+		if name == "" {
+			continue
+		}
+		if _, exists := priority[name]; !exists {
+			priority[name] = len(priority)
+		}
+	}
+	rank := func(name string) int {
+		if r, ok := priority[name]; ok {
+			return r
+		}
+		return len(priority)
+	}
+	slices.SortStableFunc(out, func(a, b string) int {
+		return cmp.Compare(rank(a), rank(b))
+	})
+	return out
+}
+
 // hostResourcesPage charts each host over the last ?hours= (default 1) and ranks its agents.
 func hostResourcesPage(cfg Config, reg *fleet.Registry) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -132,11 +162,14 @@ func hostResourcesPage(cfg Config, reg *fleet.Registry) http.HandlerFunc {
 			names[b.Report.Name] = true
 			order = append(order, b.Report.Name)
 		}
+		var extra []string
 		for name := range res {
 			if !names[name] {
-				order = append(order, name)
+				extra = append(extra, name)
 			}
 		}
+		slices.Sort(extra)
+		order = orderHostMonitoring(append(order, extra...), cfg.HostMonitoringOrder)
 		var cards []hostCard
 		for _, host := range order {
 			h := res[host]

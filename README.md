@@ -2213,7 +2213,9 @@ the account and enrollment routes, the host binaries and the streams (with a hos
 - `GET /resources?hours=1` (1 to 2160; it was `/hosts`, which still sends a link with `hours` here), the Host monitoring tab: each host's CPU, memory,
   load, disk busy time and disk throughput charts, its load averages, disk I/O now and filesystems
   (used, free, total), its OOM kills and its agents ranked by CPU, with their most memory and
-  commands started. The home page shows each host's CPU, load, memory, disk (and how much is free),
+  commands started. It lists hosts named in `HOST_MONITORING_ORDER` first in that order, then the
+  remaining hosts by name (hosts with resource data but no status report after those, also by name).
+  The home page shows each host's CPU, load, memory, disk (and how much is free),
   a busy disk and pressure under its name, and each agent's memory beside it.
 - `GET /api/hosts/resources`: each host's newest minute, probe and agents' memory, as JSON.
 - `GET /hosts/{host}/workspaces/{ws}/agents/new`: the form that starts an agent in a workspace.
@@ -2717,6 +2719,9 @@ Server:
 - `HOST_BINARIES`: where the host binaries are; default `/usr/local/share/intelligence/host`.
 - `GRIMM_DEFAULT_HOST`: optional; the host Grimm's new-session form picks first when it is online
   (where the manager and its workers run). Unset, the first online host.
+- `HOST_MONITORING_ORDER`: optional; comma-separated host names to list first on Host monitoring
+  (`/resources`), in that order (for example `host-a,host-b,host-c`). Remaining hosts follow by
+  name. Unset, all hosts are listed by name.
 - `ASSEMBLYAI_API_KEY`: optional; turns on dictation everywhere a task or agent work starts (the
   pages `/dictation.js` lists). Unset, there is none.
 - `GOOGLE_OAUTH_CLIENT_JSON` and `CONNECTIONS_KEY`: optional, together; turn on email triggers. The

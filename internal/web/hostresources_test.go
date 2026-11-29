@@ -2,6 +2,7 @@ package web
 
 import (
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -200,5 +201,108 @@ func TestResourcesPageHidesEBPFBannerWhenProbeUnsupported(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("resources page missing sampled agent detail %q", want)
 		}
+	}
+}
+
+func TestResourcesPageOrdersPreferredHostsFirst(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	now := time.Now().UTC().Truncate(time.Minute)
+	f := func(v float64) *float64 { return &v }
+	reg := fleet.New(d.Owner)
+
+	// Seed hosts out of preferred order, including other hosts alphabetically before and after them.
+	h := newServer(t, d, d.Owner, "v", func(c *Config) {
+		c.HostMonitoringOrder = []string{"host-a", "host-b", "host-c"}
+	})
+	hosts := []string{"alpha", "host-c", "host-a", "host-b", "zeta"}
+	for _, name := range hosts {
+		rep := sampleReport
+		rep.Name = name
+		sendReport(t, h, rep)
+		res := resources.Report{
+			Minutes: []resources.Minute{{Minute: now, Samples: 12, CPUs: 8, CPUAvgPct: f(15), MemTotal: 16 << 30, MemAvailableMin: 8 << 30}},
+		}
+		if err := reg.RecordHost(t.Context(), name, res, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	assertOrder := func(srv http.Handler, wantOrder []string) {
+		t.Helper()
+		for _, path := range []string{"/resources", "/resources?hours=1", "/resources?hours=24"} {
+			rec := get(t, srv, path, nil)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s: status %d", path, rec.Code)
+			}
+			body := rec.Body.String()
+			prev := -1
+			for _, host := range wantOrder {
+				marker := `<section class="card" id="` + host + `">`
+				idx := strings.Index(body, marker)
+				if idx < 0 {
+					t.Fatalf("%s: missing card for %q", path, host)
+				}
+				if idx <= prev {
+					t.Errorf("%s: host %q at %d appeared out of order (prev %d); want %v", path, host, idx, prev, wantOrder)
+				}
+				prev = idx
+			}
+		}
+	}
+
+	assertOrder(h, []string{"host-a", "host-b", "host-c", "alpha", "zeta"})
+
+	// Without HostMonitoringOrder, hosts keep their default alphabetical order.
+	hDefault := newServer(t, d, d.Owner, "v")
+	assertOrder(hDefault, []string{"alpha", "host-a", "host-b", "host-c", "zeta"})
+}
+
+func TestOrderHostMonitoring(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name      string
+		in        []string
+		preferred []string
+		want      []string
+	}{
+		{
+			name:      "all preferred plus others",
+			in:        []string{"alpha", "host-c", "host-a", "host-b", "zeta"},
+			preferred: []string{"host-a", "host-b", "host-c"},
+			want:      []string{"host-a", "host-b", "host-c", "alpha", "zeta"},
+		},
+		{
+			name:      "preserves non-preferred order",
+			in:        []string{"zeta", "host-c", "beta", "host-a", "alpha"},
+			preferred: []string{"host-a", "host-b", "host-c"},
+			want:      []string{"host-a", "host-c", "zeta", "beta", "alpha"},
+		},
+		{
+			name:      "duplicate preferred keeps first occurrence",
+			in:        []string{"host-c", "host-b", "host-a"},
+			preferred: []string{"host-a", "host-b", "host-a", "host-c"},
+			want:      []string{"host-a", "host-b", "host-c"},
+		},
+		{
+			name:      "unset preferred preserves input order",
+			in:        []string{"host-b", "host-a"},
+			preferred: nil,
+			want:      []string{"host-b", "host-a"},
+		},
+		{
+			name:      "empty",
+			in:        nil,
+			preferred: []string{"host-a"},
+			want:      nil,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := orderHostMonitoring(tc.in, tc.preferred)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("orderHostMonitoring(%v, %v) = %v, want %v", tc.in, tc.preferred, got, tc.want)
+			}
+		})
 	}
 }

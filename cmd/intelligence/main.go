@@ -119,13 +119,14 @@ func withDevboxNames(getenv func(string) string) func(string) string {
 
 // serverSettings configure `intelligence server`, from the environment.
 type serverSettings struct {
-	DatabaseURL      string // DATABASE_URL: the app's database, as a role that owns its tables and can create roles
-	ReadonlyURL      string // READONLY_DATABASE_URL: the same database as the read-only role the SQL API uses
-	ReadonlyRole     string // the user in ReadonlyURL; the server creates or updates it
-	ReadonlyPassword string
-	BinDir           string // HOST_BINARIES: host binaries to serve; default /usr/local/share/intelligence/host
-	AssemblyAIKey    string // ASSEMBLYAI_API_KEY: for the chat box's dictation; unset turns it off
-	GrimmHost        string // GRIMM_DEFAULT_HOST: the host a new Grimm session starts on unless another is picked
+	DatabaseURL         string // DATABASE_URL: the app's database, as a role that owns its tables and can create roles
+	ReadonlyURL         string // READONLY_DATABASE_URL: the same database as the read-only role the SQL API uses
+	ReadonlyRole        string // the user in ReadonlyURL; the server creates or updates it
+	ReadonlyPassword    string
+	BinDir              string   // HOST_BINARIES: host binaries to serve; default /usr/local/share/intelligence/host
+	AssemblyAIKey       string   // ASSEMBLYAI_API_KEY: for the chat box's dictation; unset turns it off
+	GrimmHost           string   // GRIMM_DEFAULT_HOST: the host a new Grimm session starts on unless another is picked
+	HostMonitoringOrder []string // HOST_MONITORING_ORDER: comma-separated hosts to list first on /resources
 	// PDW_URL (an HTTPS origin), PDW_API_KEY (a feed:voice-memos key) and PDW_INTELLIGENCE_ACCOUNT
 	// (the username whose workflows its voice memos start) turn voice memo triggers on; unset, they are off.
 	PDWURL, PDWKey, PDWAccount string
@@ -159,7 +160,8 @@ type serverSettings struct {
 func serverConfig(getenv func(string) string) (serverSettings, error) {
 	getenv = withDevboxNames(getenv)
 	c := serverSettings{DatabaseURL: getenv("DATABASE_URL"), ReadonlyURL: getenv("READONLY_DATABASE_URL"), BinDir: getenv("HOST_BINARIES"),
-		AssemblyAIKey: getenv("ASSEMBLYAI_API_KEY"), GrimmHost: getenv("GRIMM_DEFAULT_HOST")}
+		AssemblyAIKey: getenv("ASSEMBLYAI_API_KEY"), GrimmHost: getenv("GRIMM_DEFAULT_HOST"),
+		HostMonitoringOrder: parseHostOrder(getenv("HOST_MONITORING_ORDER"))}
 	if c.BinDir == "" {
 		c.BinDir = "/usr/local/share/intelligence/host"
 	}
@@ -239,6 +241,22 @@ func serverConfig(getenv func(string) string) (serverSettings, error) {
 		}
 	}
 	return c, nil
+}
+
+// parseHostOrder splits a comma-separated host list, trimming whitespace, skipping empty entries,
+// and keeping only the first occurrence of any duplicate name.
+func parseHostOrder(raw string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, part := range strings.Split(raw, ",") {
+		name := strings.TrimSpace(part)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out
 }
 
 // hostAlerts is the phone channel for silent-host alerts: PDW's notify tool, when configured.
@@ -330,7 +348,7 @@ func serve(ctx context.Context) error {
 			AssemblyAIKey: c.AssemblyAIKey, Google: c.Google, EmailKey: c.EmailKey, PublicURL: c.PublicURL, EmailInterval: c.EmailInterval, QueueLimits: &c.QueueLimits,
 			PDWURL: c.PDWURL, PDWKey: c.PDWKey, PDWAccount: c.PDWAccount, VoiceMemoInterval: c.VoiceMemoInterval,
 			HostAlerts: hostAlerts(c), NotifyLocation: c.NotifyLocation, VAPID: c.VAPID, SecretBox: c.SecretBox, Timing: timed,
-			GrimmDefaultHost: c.GrimmHost}),
+			GrimmDefaultHost: c.GrimmHost, HostMonitoringOrder: c.HostMonitoringOrder}),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go pruneHosts(ctx, fleet.New(owner))
