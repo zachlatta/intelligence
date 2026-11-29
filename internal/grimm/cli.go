@@ -39,8 +39,8 @@ A message, task or rule is the rest of the line, - for stdin, or --file PATH.
   ctl archive <name|all>                 archive finished workers (files stay)
   ctl directive list | add <rule>|- | remove <n>
   ctl workflow catalog                   list saved workflows (name, trigger, host, steps)
-  ctl workflow request --workflow <id|name> [--summary S] [--host H] [--replaces <proposal-id>] [--repo <path>] <input>|-
-                                         --host runs it on host H instead of the workflow's (--repo: its path on H)
+  ctl workflow request --workflow <id|name> [--summary S] [--host H] [--replaces <proposal-id>] [--repo <path>] [--after <run-or-proposal-id>]... [--after-condition on_success|on_any_finish] <input>|-
+                                         --host runs it on host H instead of the workflow's (--repo: its path on H); --after waits for upstream run/proposal(s)
   ctl workflow withdraw <proposal-id> --reason <why>
   ctl workflow list | status <proposal-or-run-id>
   ctl workflow events <run> [--since <event-id>] [--limit N]
@@ -119,22 +119,23 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 	var pos []string
 	file, dash := "", false
 	flags := map[string]*string{
-		"--role":      &c.Role,
-		"--name":      &c.Name,
-		"--provider":  &c.Provider,
-		"--to":        &c.To,
-		"--kind":      &c.Kind,
-		"--file":      &file,
-		"--workflow":  &c.Workflow,
-		"--summary":   &c.Summary,
-		"--host":      &c.Host,
-		"--replaces":  &c.Replaces,
-		"--repo":      &c.Repo,
-		"--reason":    &c.Reason,
-		"--why":       &c.Reason,
-		"--agent":     &c.Agent,
-		"--note":      &c.Note,
-		"--recommend": &c.Recommend,
+		"--role":            &c.Role,
+		"--name":            &c.Name,
+		"--provider":        &c.Provider,
+		"--to":              &c.To,
+		"--kind":            &c.Kind,
+		"--file":            &file,
+		"--workflow":        &c.Workflow,
+		"--summary":         &c.Summary,
+		"--host":            &c.Host,
+		"--replaces":        &c.Replaces,
+		"--repo":            &c.Repo,
+		"--reason":          &c.Reason,
+		"--why":             &c.Reason,
+		"--agent":           &c.Agent,
+		"--note":            &c.Note,
+		"--recommend":       &c.Recommend,
+		"--after-condition": &c.AfterCondition,
 	}
 	var ignored string
 	for _, f := range []string{"--from", "--state-dir"} {
@@ -143,6 +144,7 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 	ints := map[string]*int{"--lines": &c.Lines, "--limit": &c.Lines, "--timeout": &c.Timeout}
 	var since int64
 	var attachIDs []string
+	var afterIDs []string
 	mine := false
 	rest := args[2:]
 	if group == "ctl" && verb == "--state-dir" && len(args) > 3 {
@@ -160,6 +162,17 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 				val = rest[i]
 			}
 			attachIDs = append(attachIDs, val)
+			continue
+		}
+		if name == "--after" && strings.HasPrefix(a, "--") {
+			if !hasVal {
+				if i+1 >= len(rest) {
+					return c, fmt.Errorf("%s needs a value", name)
+				}
+				i++
+				val = rest[i]
+			}
+			afterIDs = append(afterIDs, val)
 			continue
 		}
 		if name == "--since" && strings.HasPrefix(a, "--") {
@@ -215,6 +228,7 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 		}
 	}
 	c.Since = since
+	c.After = afterIDs
 	readText := func(from int, maxBytes int64) (string, error) {
 		switch {
 		case file != "":

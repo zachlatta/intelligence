@@ -289,9 +289,11 @@ func (d Definition) Index(id string) int {
 
 // Vars fill a step's instructions: {{run}}, {{input}}, {{repo}} and {{branch}}. Live, when set,
 // is the account's other live runs, which an email or voice-memo run checks before building.
+// Dependencies, when set, summarizes the upstream runs/proposals this run waited on.
 type Vars struct {
 	Run, Input, Repo, Branch string
 	Live                     *LiveRuns
+	Dependencies             string
 }
 
 func (v Vars) fill(s string) string {
@@ -383,6 +385,9 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 	}
 	b.WriteString(".\n\nBefore starting workers, find this agent's workspace ID with Paseo's workspace listing. Pass --workspace <id> explicitly to every worker so it uses this workspace's working directory; --cwd alone can inherit the parent's workspace. Verify each worker with paseo inspect before it edits files. Stop a misplaced worker and relaunch it in the correct workspace. Do not create a replacement worktree in another repository or fall back to a main checkout; if the task names a repository that differs from this run's project, ask Zach before proceeding")
 	fmt.Fprintf(&b, ".\n\nWhat started it:\n\n%s\n\n", strings.TrimSpace(v.Input))
+	if strings.TrimSpace(v.Dependencies) != "" {
+		b.WriteString(strings.TrimSpace(v.Dependencies) + "\n\n")
+	}
 	if v.Live != nil {
 		b.WriteString(liveRunsSection(v.Run, *v.Live) + "\n\n")
 	}

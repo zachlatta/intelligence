@@ -351,6 +351,8 @@ func newHandler(cfg Config, workers bool) http.Handler {
 	mux.HandleFunc("POST /api/workflow-runs/{id}/input", a.write(a.addRunInput))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/cancel", a.write(a.cancelRun))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/start", a.write(a.startQueuedRun))
+	mux.HandleFunc("POST /api/workflow-runs/{id}/start-anyway", a.write(a.startAnywayRun))
+	mux.HandleFunc("POST /api/workflow-runs/{id}/dependencies", a.write(a.addRunDependencies))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/resume", a.write(a.resumeRun))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/retry", a.write(a.retryRun))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/moves", a.moveRun)
