@@ -75,6 +75,32 @@ class FileTransfersTest {
     }
 
     @Test
+    fun blobFetchScriptReportsAMissingListenerInsteadOfFailingSilently() {
+        val js = FileTransfers.blobFetchScript("blob:https://x/1", "IntelligenceDownloads")
+        assertTrue(js.contains("typeof IntelligenceDownloads"))
+        assertTrue(js.contains(FileTransfers.SCRIPT_NO_LISTENER))
+        assertTrue(js.contains(FileTransfers.SCRIPT_STARTED))
+        assertTrue(FileTransfers.scriptFoundNoListener("\"${FileTransfers.SCRIPT_NO_LISTENER}\""))
+        assertFalse(FileTransfers.scriptFoundNoListener("\"${FileTransfers.SCRIPT_STARTED}\""))
+        assertFalse(FileTransfers.scriptFoundNoListener(null))
+    }
+
+    @Test
+    fun downloadListenerFollowsTheServerOrigin() {
+        val a = "https://a.example.com"
+        val b = "https://b.example.com:8443"
+        // First launch: no server yet, nothing to register.
+        assertEquals(FileTransfers.ListenerChange.NONE, FileTransfers.listenerChange(registered = null, wanted = null))
+        // Server set later in Settings: register before the page loads.
+        assertEquals(FileTransfers.ListenerChange.ADD, FileTransfers.listenerChange(registered = null, wanted = a))
+        assertEquals(FileTransfers.ListenerChange.NONE, FileTransfers.listenerChange(registered = a, wanted = a))
+        // Server changed: swap the origin rule.
+        assertEquals(FileTransfers.ListenerChange.REPLACE, FileTransfers.listenerChange(registered = a, wanted = b))
+        // Server cleared: stop accepting the old origin.
+        assertEquals(FileTransfers.ListenerChange.REMOVE, FileTransfers.listenerChange(registered = a, wanted = null))
+    }
+
+    @Test
     fun testNotificationsStayOutOfTheLauncher() {
         assertTrue(BubbleNotificationManager.excludeFromLauncher("test"))
         assertFalse(BubbleNotificationManager.excludeFromLauncher("grimm_reply"))

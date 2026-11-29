@@ -107,10 +107,10 @@ class MainActivity : AppCompatActivity() {
         if (server.isBlank()) return
         val safeTarget = UrlNormalizer.validatedTargetUrl(server, intent.getStringExtra(EXTRA_TARGET_URL))
         if (safeTarget != null) {
-            webView.loadUrl(safeTarget)
+            configurator.loadUrl(safeTarget)
         } else if (server != loadedServerUrl) {
             loadedServerUrl = server
-            webView.loadUrl(loadedServerUrl)
+            configurator.loadUrl(loadedServerUrl)
         }
     }
 
@@ -124,7 +124,7 @@ class MainActivity : AppCompatActivity() {
         }
         if (loadedServerUrl != server) {
             loadedServerUrl = server
-            webView.loadUrl(server)
+            configurator.loadUrl(server)
         }
         NotificationStreamService.start(this)
     }
@@ -160,7 +160,7 @@ class MainActivity : AppCompatActivity() {
         }
         loadedServerUrl = server
         val safeTarget = UrlNormalizer.validatedTargetUrl(server, intent?.getStringExtra(EXTRA_TARGET_URL))
-        webView.loadUrl(safeTarget ?: server)
+        configurator.loadUrl(safeTarget ?: server)
         NotificationStreamService.start(this)
     }
 

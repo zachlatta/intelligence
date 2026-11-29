@@ -107,6 +107,6 @@ class BubbleActivity : AppCompatActivity() {
             conversationId = UrlNormalizer.conversationIdFromUrl(urlToLoad)
         }
         ActiveConversationTracker.setVisible(activityKey, conversationId)
-        webView.loadUrl(urlToLoad)
+        configurator.loadUrl(urlToLoad)
     }
 }

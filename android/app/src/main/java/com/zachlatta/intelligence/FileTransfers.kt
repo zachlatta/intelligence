@@ -13,6 +13,27 @@ object FileTransfers {
     const val DEFAULT_MIME_TYPE = "application/octet-stream"
     private const val MAX_FILE_NAME = 120
 
+    /** What [blobFetchScript] returns synchronously to evaluateJavascript's callback. */
+    const val SCRIPT_STARTED = "started"
+    const val SCRIPT_NO_LISTENER = "no-listener"
+
+    enum class ListenerChange { NONE, ADD, REPLACE, REMOVE }
+
+    /**
+     * How to bring the download listener, now allowed for origin [registered], in line with the
+     * server origin [wanted]. The listener is injected only into pages loaded after it is added,
+     * so apply this before every load.
+     */
+    fun listenerChange(registered: String?, wanted: String?): ListenerChange = when {
+        registered == wanted -> ListenerChange.NONE
+        registered == null -> ListenerChange.ADD
+        wanted == null -> ListenerChange.REMOVE
+        else -> ListenerChange.REPLACE
+    }
+
+    /** True when evaluateJavascript's [result] (a JSON value) says the page had no listener. */
+    fun scriptFoundNoListener(result: String?): Boolean = result == JSONObject.quote(SCRIPT_NO_LISTENER)
+
     data class BlobDownload(val name: String, val mimeType: String, val bytes: ByteArray)
 
     /**
@@ -74,27 +95,38 @@ object FileTransfers {
     /**
      * JavaScript that reads blob [url] in the page and posts it to the [listener] object. The
      * file name comes from the <a download> link that points at the blob, as WebView does not
-     * pass the download attribute to the DownloadListener.
+     * pass the download attribute to the DownloadListener. Returns [SCRIPT_NO_LISTENER] at once
+     * when the page has no listener (it was loaded before one was added for its origin), else
+     * [SCRIPT_STARTED]; errors after that are posted as {error}.
      */
     fun blobFetchScript(url: String, listener: String): String {
         val quoted = JSONObject.quote(url)
         return """
-            (async () => {
-              const url = $quoted;
-              try {
-                const link = Array.from(document.querySelectorAll('a[download]')).find((a) => a.href === url);
-                const name = (link && link.getAttribute('download')) || '';
-                const blob = await (await fetch(url)).blob();
-                const data = await new Promise((resolve, reject) => {
-                  const r = new FileReader();
-                  r.onload = () => resolve(String(r.result).split(',')[1] || '');
-                  r.onerror = () => reject(r.error);
-                  r.readAsDataURL(blob);
-                });
-                $listener.postMessage(JSON.stringify({ name, type: blob.type || '', data }));
-              } catch (e) {
-                $listener.postMessage(JSON.stringify({ error: String(e) }));
+            (() => {
+              if (typeof $listener === 'undefined' || typeof $listener.postMessage !== 'function') {
+                return '$SCRIPT_NO_LISTENER';
               }
+              const post = (msg) => {
+                try { $listener.postMessage(JSON.stringify(msg)); } catch (_) {}
+              };
+              const url = $quoted;
+              (async () => {
+                try {
+                  const link = Array.from(document.querySelectorAll('a[download]')).find((a) => a.href === url);
+                  const name = (link && link.getAttribute('download')) || '';
+                  const blob = await (await fetch(url)).blob();
+                  const data = await new Promise((resolve, reject) => {
+                    const r = new FileReader();
+                    r.onload = () => resolve(String(r.result).split(',')[1] || '');
+                    r.onerror = () => reject(r.error);
+                    r.readAsDataURL(blob);
+                  });
+                  post({ name, type: blob.type || '', data });
+                } catch (e) {
+                  post({ error: String(e) });
+                }
+              })();
+              return '$SCRIPT_STARTED';
             })();
         """.trimIndent()
     }

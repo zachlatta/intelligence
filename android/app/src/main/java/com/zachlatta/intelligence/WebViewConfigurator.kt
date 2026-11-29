@@ -49,6 +49,10 @@ class WebViewConfigurator(
 ) {
     private var pendingAudioRequest: PermissionRequest? = null
     private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
+    private var webView: WebView? = null
+
+    /** The origin the blob download listener accepts, or null when none is registered. */
+    private var downloadListenerOrigin: String? = null
 
     private val fileChooserLauncher = activity.registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -58,11 +62,13 @@ class WebViewConfigurator(
         const val REQ_RECORD_AUDIO = 4102
         const val USER_AGENT_SUFFIX = " IntelligenceAndroid/1.0"
         private const val DOWNLOAD_LISTENER = "IntelligenceDownloads"
+        private const val CANT_SAVE_RELOAD = "Couldn't save the file. Reload the page and try again."
         private val saveExecutor = Executors.newSingleThreadExecutor()
     }
 
     @SuppressLint("SetJavaScriptEnabled")
     fun configure(webView: WebView) {
+        this.webView = webView
         val cm = CookieManager.getInstance()
         cm.setAcceptCookie(true)
         cm.setAcceptThirdPartyCookies(webView, false)
@@ -146,7 +152,7 @@ class WebViewConfigurator(
         webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
             startDownload(webView, url, userAgent, contentDisposition, mimeType)
         }
-        registerBlobDownloadListener(webView)
+        syncDownloadListener()
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
@@ -217,10 +223,14 @@ class WebViewConfigurator(
         val server = serverUrlProvider()
         when {
             url.startsWith("blob:") -> {
-                if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
-                    webView.evaluateJavascript(FileTransfers.blobFetchScript(url, DOWNLOAD_LISTENER), null)
-                } else {
+                if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
                     toast("This WebView can't save the file. Update Android System WebView.")
+                } else if (downloadListenerOrigin == null || downloadListenerOrigin != UrlNormalizer.originOf(server)) {
+                    toast(CANT_SAVE_RELOAD)
+                } else {
+                    webView.evaluateJavascript(FileTransfers.blobFetchScript(url, DOWNLOAD_LISTENER)) { result ->
+                        if (FileTransfers.scriptFoundNoListener(result)) toast(CANT_SAVE_RELOAD)
+                    }
                 }
             }
             UrlNormalizer.isSameOrigin(server, url) -> {
@@ -251,13 +261,32 @@ class WebViewConfigurator(
     }
 
     /**
+     * Loads [url] in the configured WebView, first bringing the blob download listener in line
+     * with the current server origin. Use it for every load: the listener only reaches pages
+     * loaded after it is added, and the server can be set or changed in Settings at any time.
+     */
+    fun loadUrl(url: String) {
+        syncDownloadListener()
+        webView?.loadUrl(url)
+    }
+
+    /**
      * Receives blob: downloads that [FileTransfers.blobFetchScript] reads in the page. Only the
      * server's own origin, in the main frame, can post to it.
      */
-    private fun registerBlobDownloadListener(webView: WebView) {
+    private fun syncDownloadListener() {
+        val view = webView ?: return
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) return
-        val origin = UrlNormalizer.originOf(serverUrlProvider()) ?: return
-        WebViewCompat.addWebMessageListener(webView, DOWNLOAD_LISTENER, setOf(origin)) { _, message, sourceOrigin, isMainFrame, _ ->
+        val wanted = UrlNormalizer.originOf(serverUrlProvider())
+        val change = FileTransfers.listenerChange(downloadListenerOrigin, wanted)
+        if (change == FileTransfers.ListenerChange.REMOVE || change == FileTransfers.ListenerChange.REPLACE) {
+            WebViewCompat.removeWebMessageListener(view, DOWNLOAD_LISTENER)
+            downloadListenerOrigin = null
+        }
+        if (wanted == null || (change != FileTransfers.ListenerChange.ADD && change != FileTransfers.ListenerChange.REPLACE)) {
+            return
+        }
+        WebViewCompat.addWebMessageListener(view, DOWNLOAD_LISTENER, setOf(wanted)) { _, message, sourceOrigin, isMainFrame, _ ->
             if (!isMainFrame || !UrlNormalizer.isSameOrigin(serverUrlProvider(), sourceOrigin.toString())) {
                 return@addWebMessageListener
             }
@@ -268,6 +297,7 @@ class WebViewConfigurator(
             }
             saveExecutor.execute { saveToDownloads(download) }
         }
+        downloadListenerOrigin = wanted
     }
 
     private fun saveToDownloads(download: FileTransfers.BlobDownload) {
@@ -308,5 +338,6 @@ class WebViewConfigurator(
         pendingAudioRequest = null
         pendingFileCallback?.onReceiveValue(null)
         pendingFileCallback = null
+        webView = null
     }
 }
