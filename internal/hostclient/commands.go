@@ -159,20 +159,22 @@ type WorkspaceArgs struct {
 	WaitForAgent string `json:"waitForAgent,omitempty"` // archive: let this agent finish its turn first
 }
 
-// ParkAgentsArgs archives a waiting run's agents (after WaitForAgent ends its turn) to free host
-// memory without archiving its workspace or removing its worktree.
+// ParkAgentsArgs archives a waiting run's agents (after WaitForAgent and any busy run agents end
+// their turns) to free host memory without archiving its workspace or removing its worktree.
 type ParkAgentsArgs struct {
-	WorkspaceID  string `json:"workspaceId,omitempty"`
-	AgentID      string `json:"agentId,omitempty"`
-	WaitForAgent string `json:"waitForAgent,omitempty"`
+	WorkspaceID  string   `json:"workspaceId,omitempty"`
+	AgentID      string   `json:"agentId,omitempty"`
+	AgentIDs     []string `json:"agentIds,omitempty"`
+	WaitForAgent string   `json:"waitForAgent,omitempty"`
 }
 
 // AgentArgs name an agent: archive_agent, cancel_agent, rename_agent with Title, send_message with
-// Text and, optionally, Behavior.
+// Text and, optionally, Behavior and UnparkAgents.
 type AgentArgs struct {
 	AfterCommand *string            `json:"afterCommand,omitempty"` // send after this command succeeds
 	Attachments  []attachment.Image `json:"attachments,omitempty"`
 	AgentID      string             `json:"agentId"`
+	UnparkAgents []string           `json:"unparkAgents,omitempty"` // send_message: parked sub-agents to unpark alongside AgentID
 	Title        string             `json:"title,omitempty"`
 	Text         string             `json:"text,omitempty"`
 	Behavior     string             `json:"behavior,omitempty"` // send_message: steer (""), interrupt or queue
@@ -211,7 +213,8 @@ type CommandResult struct {
 	AgentID              string              `json:"agentId,omitempty"`
 	ScheduleID           string              `json:"scheduleId,omitempty"`
 	RunID                string              `json:"runId,omitempty"`          // run_schedule: the run it started
-	ArchivedAgents       int                 `json:"archivedAgents,omitempty"` // archive_workspace: how many agents went with it
+	ArchivedAgents       int                 `json:"archivedAgents,omitempty"` // archive_workspace / park_agents: how many agents went with it
+	ParkedAgents         *[]string           `json:"parkedAgents,omitempty"`   // park_agents: IDs of agents actually archived
 	WorktreeDiff         *WorktreeDiffResult `json:"worktreeDiff,omitempty"`   // worktree_diff: uncommitted changes snapshot
 	WorktreeBaseFallback bool                `json:"worktreeBaseFallback,omitempty"`
 	Login                string              `json:"login,omitempty"`        // switch_login: the login now active
@@ -307,8 +310,8 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 		if err := decode(&a); err != nil {
 			return nil, err
 		}
-		if a.WorkspaceID == "" && a.AgentID == "" {
-			return nil, errors.New("park_agents needs workspaceId or agentId")
+		if a.WorkspaceID == "" && a.AgentID == "" && len(a.AgentIDs) == 0 {
+			return nil, errors.New("park_agents needs workspaceId, agentId or agentIds")
 		}
 		return a, nil
 	case ArchiveAgentKind, CancelAgentKind, RenameAgentKind, SendMessageKind, WatchAgentKind:
@@ -321,6 +324,8 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 			return nil, fmt.Errorf("%s needs agentId", kind)
 		case kind != SendMessageKind && a.AfterCommand != nil:
 			return nil, fmt.Errorf("%s takes no afterCommand", kind)
+		case kind != SendMessageKind && len(a.UnparkAgents) > 0:
+			return nil, fmt.Errorf("%s takes no unparkAgents", kind)
 		case kind == RenameAgentKind && a.Title == "":
 			return nil, errors.New("rename_agent needs title")
 		case kind == WatchAgentKind && a.Live != LiveFast && a.Live != LiveSteady:
@@ -651,6 +656,19 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 			if err := w.unparkIfArchived(ctx, c, a.AgentID); err != nil {
 				return r, err
 			}
+			var failedUnparks []string
+			for _, subID := range a.UnparkAgents {
+				if subID == "" || subID == a.AgentID {
+					continue
+				}
+				if err := w.unparkIfArchived(ctx, c, subID); err != nil {
+					failedUnparks = append(failedUnparks, fmt.Sprintf("%s (%v)", subID, err))
+				}
+			}
+			if len(failedUnparks) > 0 {
+				a.Text += "\n\nNote: Intelligence could not unpark the following previously parked sub-agent(s): " +
+					strings.Join(failedUnparks, ", ") + ". Start a replacement if you still need them."
+			}
 			if a.Behavior != Queue {
 				if err := w.prepareMessageImages(a); err != nil {
 					return r, err
@@ -735,8 +753,55 @@ func (w *Watcher) archiveWorkspace(ctx context.Context, c *paseo.Client, id stri
 	return r, c.ArchiveWorkspace(ctx, id)
 }
 
-// parkAfterTurn waits until WaitForAgent ends its turn, then archives the run's agents without
-// archiving the workspace so its worktree stays intact while the run waits on Zach.
+// collectParkTargets returns all live agents belonging to the run: those in WorkspaceID,
+// AgentID, AgentIDs, and any live descendants of those agents (even in other workspaces).
+func collectParkTargets(agents []paseo.Agent, a ParkAgentsArgs) map[string]paseo.Agent {
+	byID := make(map[string]paseo.Agent, len(agents))
+	for _, ag := range agents {
+		byID[ag.ID] = ag
+	}
+	targets := map[string]paseo.Agent{}
+	add := func(id string) {
+		if ag, ok := byID[id]; ok {
+			targets[id] = ag
+		}
+	}
+	for _, ag := range agents {
+		if a.WorkspaceID != "" && ag.WorkspaceID == a.WorkspaceID {
+			targets[ag.ID] = ag
+		}
+	}
+	if a.AgentID != "" {
+		add(a.AgentID)
+	}
+	if a.WaitForAgent != "" {
+		add(a.WaitForAgent)
+	}
+	for _, id := range a.AgentIDs {
+		if id != "" {
+			add(id)
+		}
+	}
+	// Expand recursively to any live child/descendant agents (including those in other workspaces).
+	for changed := true; changed; {
+		changed = false
+		for _, ag := range agents {
+			if _, ok := targets[ag.ID]; ok {
+				continue
+			}
+			if parent := ag.ParentAgentID(); parent != "" {
+				if _, ok := targets[parent]; ok {
+					targets[ag.ID] = ag
+					changed = true
+				}
+			}
+		}
+	}
+	return targets
+}
+
+// parkAfterTurn waits until WaitForAgent and every other live agent of the run ends its turn,
+// then archives them without archiving the workspace so its worktree stays intact while waiting.
 func (w *Watcher) parkAfterTurn(ctx context.Context, a ParkAgentsArgs) (CommandResult, error) {
 	for {
 		w.mu.Lock()
@@ -745,10 +810,11 @@ func (w *Watcher) parkAfterTurn(ctx context.Context, a ParkAgentsArgs) (CommandR
 		if c != nil {
 			agents, err := c.Agents(ctx)
 			if err == nil {
+				targets := collectParkTargets(agents, a)
 				running := false
-				for _, ag := range agents {
-					if ag.ID == a.WaitForAgent {
-						running = busy(ag.Status)
+				for _, ag := range targets {
+					if busy(ag.Status) {
+						running = true
 						break
 					}
 				}
@@ -770,37 +836,45 @@ func (w *Watcher) parkAfterTurn(ctx context.Context, a ParkAgentsArgs) (CommandR
 		}
 		select {
 		case <-ctx.Done():
-			return CommandResult{WorkspaceID: a.WorkspaceID, AgentID: a.AgentID}, fmt.Errorf("waiting for orchestrator's turn to end: %w", ctx.Err())
+			return CommandResult{WorkspaceID: a.WorkspaceID, AgentID: a.AgentID}, fmt.Errorf("waiting for run agents' turns to end: %w", ctx.Err())
 		case <-time.After(time.Second):
 		}
 	}
 }
 
-// parkAgents archives each live agent in WorkspaceID (and AgentID if given) without archiving the workspace.
+// parkAgents archives each idle live agent of the run (in WorkspaceID, AgentID, AgentIDs, and
+// their descendants in any workspace) without archiving any workspace. Busy agents are skipped.
 func (w *Watcher) parkAgents(ctx context.Context, c *paseo.Client, a ParkAgentsArgs) (CommandResult, error) {
-	w.mu.Lock()
-	seen := map[string]bool{}
-	var agents []string
-	for _, ag := range w.agents {
-		if a.WorkspaceID != "" && ag.WorkspaceID == a.WorkspaceID {
-			seen[ag.ID] = true
-			agents = append(agents, ag.ID)
+	live, err := c.Agents(ctx)
+	if err != nil {
+		return CommandResult{WorkspaceID: a.WorkspaceID, AgentID: a.AgentID}, fmt.Errorf("list agents: %w", err)
+	}
+	targets := collectParkTargets(live, a)
+	var ids []string
+	for id, ag := range targets {
+		if busy(ag.Status) {
+			continue // never archive a busy agent mid-turn
 		}
+		ids = append(ids, id)
 	}
-	if a.AgentID != "" && !seen[a.AgentID] {
-		agents = append(agents, a.AgentID)
-	}
-	w.mu.Unlock()
-	slices.Sort(agents)
+	slices.Sort(ids)
 	r := CommandResult{WorkspaceID: a.WorkspaceID, AgentID: a.AgentID}
-	for _, ag := range agents {
-		if err := c.ArchiveAgent(ctx, ag); err != nil {
+	var parked []string
+	for _, id := range ids {
+		if err := c.ArchiveAgent(ctx, id); err != nil {
 			if strings.Contains(err.Error(), "not found") {
 				continue
 			}
-			return r, fmt.Errorf("park agent %s: %w", ag, err)
+			if len(parked) > 0 {
+				r.ParkedAgents = &parked
+			}
+			return r, fmt.Errorf("park agent %s: %w", id, err)
 		}
+		parked = append(parked, id)
 		r.ArchivedAgents++
+	}
+	if len(parked) > 0 {
+		r.ParkedAgents = &parked
 	}
 	return r, nil
 }

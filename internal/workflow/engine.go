@@ -1539,15 +1539,30 @@ func (e *Engine) archiveRun(ctx context.Context, tx pgx.Tx, r run) error {
 	return err
 }
 
-// parkRun queues parking a waiting run's agents once its orchestrator ends its turn, freeing host
-// memory while keeping the workspace and worktree intact until Zach answers.
+// parkRun queues parking all of a waiting run's agents (including known sub-agents in other
+// workspaces) once they end their turns, freeing host memory while keeping workspaces intact.
 func (e *Engine) parkRun(ctx context.Context, tx pgx.Tx, r run) error {
 	if r.WorkspaceID == "" && r.Orchestrator == "" {
 		return nil
 	}
+	if err := fleet.CaptureWorkflowAgents(ctx, tx, r.Host, r.ID, e.Now()); err != nil {
+		return err
+	}
+	rows, err := tx.Query(ctx, `SELECT DISTINCT agent_id FROM (
+		SELECT agent_id FROM workflow_run_agents WHERE run_id = $1
+		UNION SELECT $2 WHERE $2 <> ''
+	) a ORDER BY agent_id`, r.ID, r.Orchestrator)
+	if err != nil {
+		return err
+	}
+	agentIDs, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
 	args, _ := json.Marshal(hostclient.ParkAgentsArgs{
 		WorkspaceID:  r.WorkspaceID,
 		AgentID:      r.Orchestrator,
+		AgentIDs:     agentIDs,
 		WaitForAgent: r.Orchestrator,
 	})
 	c, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.ParkAgentsKind, args, replyTTL, e.Now())
@@ -1556,6 +1571,33 @@ func (e *Engine) parkRun(ctx context.Context, tx pgx.Tx, r run) error {
 	}
 	_, err = tx.Exec(ctx, "UPDATE workflow_runs SET park_command = $2 WHERE id = $1", r.ID, c.ID)
 	return err
+}
+
+// parkedSubAgents returns any sub-agent IDs (excluding the orchestrator) that parkCmd actually
+// archived, so send_message unparks them alongside the orchestrator on resume.
+func (e *Engine) parkedSubAgents(ctx context.Context, tx pgx.Tx, parkCmd *string, orchestrator string) ([]string, error) {
+	if parkCmd == nil || *parkCmd == "" {
+		return nil, nil
+	}
+	var raw []byte
+	err := tx.QueryRow(ctx, "SELECT result FROM commands WHERE id = $1 AND status = 'succeeded'", *parkCmd).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) || len(raw) == 0 {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var res hostclient.CommandResult
+	if err := json.Unmarshal(raw, &res); err != nil || res.ParkedAgents == nil {
+		return nil, nil
+	}
+	var subs []string
+	for _, id := range *res.ParkedAgents {
+		if id != "" && id != orchestrator {
+			subs = append(subs, id)
+		}
+	}
+	return subs, nil
 }
 
 // cancelOrAwaitPark cancels a still-queued park_agents command so the host never parks the agent,
@@ -1735,6 +1777,9 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 	prompt := fmt.Sprintf("%s\n\n%s%s\n\n"+
 		"Decide what it means for the run, then move it with intelligence workflow (next, back, skip, ask or fail) --run %s.", heading, text, signoffNote, r.ID)
 	if r.Status == Waiting {
+		if r.ResumePrompt != "" {
+			prompt += "\n\nWhile you were waiting, the following additional message(s) arrived for this run:" + r.ResumePrompt
+		}
 		var why string
 		if r.skipsQueue() {
 			why, err = e.hostAway(ctx, tx, r.Host)
@@ -1776,11 +1821,15 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 		if err != nil {
 			return err
 		}
+		unparkSubs, err := e.parkedSubAgents(ctx, tx, r.ParkCommand, r.Orchestrator)
+		if err != nil {
+			return err
+		}
 		lost, err := undeliveredInputs(ctx, tx, r.ID, e.Now())
 		if err != nil {
 			return err
 		}
-		args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, AfterCommand: afterCmd, Text: withRedelivery(lost, prompt)})
+		args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, AfterCommand: afterCmd, UnparkAgents: unparkSubs, Text: withRedelivery(lost, prompt)})
 		c, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.SendMessageKind, args, replyTTL, e.Now())
 		if err != nil {
 			return err
@@ -1801,7 +1850,7 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 		}
 		now := e.Now()
 		if _, err = tx.Exec(ctx, `UPDATE workflow_runs
-			SET status = $2, note = '', park_command = NULL, dequeued_at = $3,
+			SET status = $2, note = '', park_command = NULL, resume_prompt = '', dequeued_at = $3,
 			    idle_since = NULL, idle_observation = '', updated_at = $3
 			WHERE id = $1`, r.ID, Running, now); err != nil {
 			return err
@@ -1839,10 +1888,14 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 	return e.refreshActivity(ctx, tx, r)
 }
 
-// resumeAnswered dequeues a previously answered waiting run, unparking its orchestrator if needed
-// and delivering the saved reply prompt.
+// resumeAnswered dequeues a previously answered waiting run, unparking its orchestrator and any
+// parked sub-agents, and delivering the saved reply prompt.
 func (e *Engine) resumeAnswered(ctx context.Context, tx pgx.Tx, r run) error {
 	afterCmd, err := e.cancelOrAwaitPark(ctx, tx, r.ParkCommand)
+	if err != nil {
+		return err
+	}
+	unparkSubs, err := e.parkedSubAgents(ctx, tx, r.ParkCommand, r.Orchestrator)
 	if err != nil {
 		return err
 	}
@@ -1850,7 +1903,7 @@ func (e *Engine) resumeAnswered(ctx context.Context, tx pgx.Tx, r run) error {
 	if err != nil {
 		return err
 	}
-	args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, AfterCommand: afterCmd, Text: withRedelivery(lost, r.ResumePrompt)})
+	args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, AfterCommand: afterCmd, UnparkAgents: unparkSubs, Text: withRedelivery(lost, r.ResumePrompt)})
 	c, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.SendMessageKind, args, replyTTL, e.Now())
 	if err != nil {
 		return err
@@ -1892,6 +1945,15 @@ func (e *Engine) MessageTx(ctx context.Context, tx pgx.Tx, account int64, runID,
 		return conflict("the run is over (%s)", r.Status)
 	case StartingOrchestrator:
 		return conflict("the run's orchestrator was still starting")
+	case Waiting:
+		// Keep a waiting run parked so it does not unpark and consume host memory before Zach
+		// answers; buffer the follow-up message and deliver it alongside the reply on resume.
+		addition := "\n\n" + what + ":\n\n" + text
+		if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET resume_prompt = resume_prompt || $2, updated_at = $3 WHERE id = $1",
+			r.ID, addition, e.Now()); err != nil {
+			return err
+		}
+		return e.event(ctx, tx, r, "message", nil, nil, what)
 	case FindingProject, Queued:
 		if r.ResumeQueuedAt != nil {
 			addition := "\n\n" + what + ":\n\n" + text

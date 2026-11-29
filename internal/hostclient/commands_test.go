@@ -810,3 +810,73 @@ func TestSendMessageUnparksArchivedAgent(t *testing.T) {
 		t.Fatalf("sends = %v", sends)
 	}
 }
+
+// M1: park_agents waits for busy sub-agents too, and parks sub-agents in other workspaces
+// (passed via agentIds or discovered as descendants), reporting only actually parked IDs.
+func TestParkAgentsWaitsForBusySubAgentAndParksOtherWorkspaceAgent(t *testing.T) {
+	d := daemon(t)
+	// a1 (orchestrator) in w1, a2 (busy sub-agent) in w1, a3 (sub-agent in another workspace w2).
+	a1 := paseotest.Agent("a1", "w1", "idle")
+	a2 := paseotest.Agent("a2", "w1", "running")
+	a3 := paseotest.Agent("a3", "w2", "idle")
+	a3["labels"] = map[string]any{"paseo.parent-agent-id": "a1"}
+	d.SetAgents(a1, a2, a3)
+	w := watcher(t, d)
+	eventually(t, w, "3 agents", func(s PaseoStatus) bool { return len(s.Agents) == 3 })
+
+	done := make(chan CommandResult, 1)
+	errs := make(chan error, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	go func() {
+		res, err := w.Execute(ctx, Command{ID: "park-m1", Kind: ParkAgentsKind,
+			Args: json.RawMessage(`{"workspaceId":"w1","agentId":"a1","agentIds":["a1","a3"],"waitForAgent":"a1"}`)})
+		done <- res
+		errs <- err
+	}()
+	// Even though a1 is idle, a2 is still busy so park_agents must wait and not cut off a2 mid-turn.
+	select {
+	case err := <-errs:
+		t.Fatalf("park returned while sub-agent a2 was still busy: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if len(d.Requests("archive_agent_request")) != 0 {
+		t.Fatal("archived agents while sub-agent a2 was still busy")
+	}
+	// Once a2 becomes idle, all 3 agents (including a3 in w2) are parked.
+	d.SetAgents(paseotest.Agent("a1", "w1", "idle"), paseotest.Agent("a2", "w1", "idle"), a3)
+	res, err := <-done, <-errs
+	if err != nil {
+		t.Fatalf("park failed: %v", err)
+	}
+	if res.ParkedAgents == nil || len(*res.ParkedAgents) != 3 {
+		t.Fatalf("ParkedAgents = %v, want [a1 a2 a3]", res.ParkedAgents)
+	}
+	if len(d.Requests("archive_workspace_request")) != 0 {
+		t.Fatal("park_agents must not archive workspaces")
+	}
+}
+
+// M2: send_message unparks parked sub-agents listed in unparkAgents alongside the orchestrator.
+func TestSendMessageUnparksSubAgentsAlongsideOrchestrator(t *testing.T) {
+	d := daemon(t)
+	w := watcher(t, d)
+	eventually(t, w, "agents", func(s PaseoStatus) bool { return len(s.Agents) == 2 })
+	for _, id := range []string{"a1", "a2"} {
+		if _, err := execute(t, w, ArchiveAgentKind, `{"agentId":"`+id+`"}`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eventually(t, w, "both archived", func(s PaseoStatus) bool { return len(s.Agents) == 0 })
+	if _, err := execute(t, w, SendMessageKind, `{"agentId":"a1","unparkAgents":["a2"],"text":"Resume now"}`); err != nil {
+		t.Fatalf("send_message failed: %v", err)
+	}
+	refreshes := d.Requests("refresh_agent_request")
+	got := map[string]bool{}
+	for _, r := range refreshes {
+		got[r["agentId"].(string)] = true
+	}
+	if !got["a1"] || !got["a2"] {
+		t.Fatalf("refreshed = %v, want both a1 and a2 unparked", got)
+	}
+}

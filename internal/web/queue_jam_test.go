@@ -83,7 +83,7 @@ func askingRun(t *testing.T, h http.Handler, b *rawHost, wf, agent string) strin
 	if park.Kind != hostclient.ParkAgentsKind {
 		t.Fatalf("expected park_agents after ask, got %q", park.Kind)
 	}
-	succeed(t, b, park, `{"workspaceId":"w-`+agent+`","agentId":"`+agent+`","archivedAgents":1}`)
+	succeed(t, b, park, `{"workspaceId":"w-`+agent+`","agentId":"`+agent+`","archivedAgents":1,"parkedAgents":["`+agent+`"]}`)
 	return id
 }
 

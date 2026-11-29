@@ -71,6 +71,9 @@ type hostRun struct {
 	// is pending, so its start still takes memory.
 	Starting, Reserving bool
 	Estimate, Resident  int64 // its memory estimate, and what its agents used in the newest minute
+	// ParkedResident is the newest-minute memory of agents actually parked by a succeeded
+	// park_agents command while this run is waiting. Only this portion is released from usedBytes.
+	ParkedResident int64
 }
 
 // capacity is what a host holds, read once per decision while holding its queue lock: its newest
@@ -150,8 +153,9 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host string) (*cap
 			r.start_retry_at IS NULL AND r.launched_at IS NOT NULL AND
 				(r.launched_at >= $2 OR (r.dequeued_at IS NOT NULL AND r.dequeued_at >= $2) OR r.status = $8 OR c.id IS NOT NULL AND (c.finished_at IS NULL OR c.finished_at > $2)),
 			r.start_retry_at IS NOT NULL,
-			r.estimated_memory_bytes, resident.bytes
+			r.estimated_memory_bytes, resident.bytes, parked.bytes
 		FROM workflow_runs r LEFT JOIN commands c ON c.id = r.launch_command
+		LEFT JOIN commands pc ON pc.id = r.park_command
 		LEFT JOIN LATERAL (
 			SELECT coalesce(sum(m.mem_max), 0)::bigint AS bytes
 			FROM (SELECT agent_id FROM workflow_run_agents WHERE run_id = r.id
@@ -159,6 +163,13 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host string) (*cap
 				UNION SELECT r.project_agent_id WHERE r.project_agent_id <> '') members
 			JOIN agent_minutes m ON m.host = r.host AND m.agent_id = members.agent_id AND m.minute = $2
 		) resident ON true
+		LEFT JOIN LATERAL (
+			SELECT coalesce(sum(m.mem_max), 0)::bigint AS bytes
+			FROM (SELECT DISTINCT pa.agent_id
+				FROM jsonb_array_elements_text(coalesce(pc.result->'parkedAgents', '[]'::jsonb)) AS pa(agent_id)) parked_ids
+			JOIN agent_minutes m ON m.host = r.host AND m.agent_id = parked_ids.agent_id AND m.minute = $2
+			WHERE r.status = $6 AND pc.status = 'succeeded'
+		) parked ON true
 		WHERE r.host = $1 AND (r.status NOT IN ($3, $4, $5) OR r.finished_at >= $2)
 		ORDER BY r.created_at, r.id`,
 		host, c.m.At, Failed, Canceled, Succeeded, Waiting, Queued, FindingProject)
@@ -168,7 +179,7 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host string) (*cap
 	for rows.Next() {
 		var r hostRun
 		var retry bool
-		if err := rows.Scan(&r.ID, &r.Created, &r.Active, &r.Waiting, &r.Starting, &retry, &r.Estimate, &r.Resident); err != nil {
+		if err := rows.Scan(&r.ID, &r.Created, &r.Active, &r.Waiting, &r.Starting, &retry, &r.Estimate, &r.Resident, &r.ParkedResident); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -234,9 +245,9 @@ func (c *capacity) fits(k candidate, alone bool) string {
 			continue
 		}
 		if r.Waiting {
-			// A run waiting on Zach parks its agents and releases its host hold. Subtract any
-			// resident memory still reported in the last minute before parking completed.
-			usedBytes -= float64(r.Resident)
+			// Only release resident memory for agents actually parked by a succeeded park_agents
+			// command; unparked agents (busy, in-flight, or failed/expired park) still hold RAM.
+			usedBytes -= float64(r.ParkedResident)
 			continue
 		}
 		if !r.Active {

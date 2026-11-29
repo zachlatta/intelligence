@@ -266,7 +266,7 @@ func (e *Engine) resumeModelWaits(ctx context.Context) error {
 }
 
 func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
-	rows, err := e.p.Query(ctx, `SELECT r.id::text
+	rows, err := e.p.Query(ctx, `SELECT r.id::text, r.host
 		FROM workflow_runs r
 		WHERE r.status = 'waiting'
 		  AND r.orchestrator_id <> ''
@@ -280,14 +280,24 @@ func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	type target struct {
+		id, host string
+	}
+	targets, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (target, error) {
+		var t target
+		return t, row.Scan(&t.id, &t.host)
+	})
 	if err != nil {
 		return err
 	}
 	var failures []error
-	for _, id := range ids {
+	for _, tgt := range targets {
 		err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
-			r, err := scanRun(tx.QueryRow(ctx, runSelect+`WHERE r.id = $1 AND r.status = 'waiting' AND r.orchestrator_id <> '' FOR UPDATE OF r SKIP LOCKED`, id))
+			// Same lock order as startNext, StartNow, and replyTxRecording: queue lock before run row.
+			if err := lockQueue(ctx, tx, tgt.host); err != nil {
+				return err
+			}
+			r, err := scanRun(tx.QueryRow(ctx, runSelect+`WHERE r.id = $1 AND r.status = 'waiting' AND r.orchestrator_id <> '' FOR UPDATE OF r SKIP LOCKED`, tgt.id))
 			if errors.Is(err, ErrNotFound) {
 				return nil
 			}
@@ -319,15 +329,60 @@ func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 			stepTitle := r.Def.Steps[r.Step].Title
 			text := fmt.Sprintf("Intelligence: your model-availability ask for %s was automatically resolved because an eligible model is available again. Continue step %d (%s) in this turn.\n\nModel suggestion:\n- %s: %s%s",
 				token, r.Step+1, stepTitle, token, sug.Note, sameTurnReminder)
-			args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, Text: text, Behavior: hostclient.Queue})
-			c, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.SendMessageKind, args, replyTTL, e.Now())
+			if r.ResumePrompt != "" {
+				text += "\n\nWhile you were waiting, the following additional message(s) arrived for this run:" + r.ResumePrompt
+			}
+			var why string
+			if r.skipsQueue() {
+				why, err = e.hostAway(ctx, tx, r.Host)
+			} else {
+				why, err = e.roomFor(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory, true)
+			}
+			if err != nil {
+				return err
+			}
+			now := e.Now()
+			if why != "" {
+				if _, err := e.resolveModelWait(ctx, tx, r.ID, "ask_resolved", nil); err != nil {
+					return err
+				}
+				if err := e.event(ctx, tx, r, "resume", ptr(r.Step), nil, fmt.Sprintf("Resolved model-availability ask for %s: an eligible model returned; queued at the front to resume.", token)); err != nil {
+					return err
+				}
+				if err := e.event(ctx, tx, r, "queued", nil, nil, why); err != nil {
+					return err
+				}
+				if _, err := tx.Exec(ctx, `UPDATE workflow_runs
+					SET status = $2, note = '', queue_reason = $3,
+					    resume_queued_at = $4, resume_prompt = $5, resume_event_id = NULL,
+					    updated_at = $4
+					WHERE id = $1`, r.ID, Queued, why, now, text); err != nil {
+					return err
+				}
+				r.Status = Queued
+				r.ResumeQueuedAt = &now
+				return e.refreshActivity(ctx, tx, r)
+			}
+			afterCmd, err := e.cancelOrAwaitPark(ctx, tx, r.ParkCommand)
+			if err != nil {
+				return err
+			}
+			unparkSubs, err := e.parkedSubAgents(ctx, tx, r.ParkCommand, r.Orchestrator)
+			if err != nil {
+				return err
+			}
+			args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, AfterCommand: afterCmd, UnparkAgents: unparkSubs, Text: text, Behavior: hostclient.Queue})
+			c, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.SendMessageKind, args, replyTTL, now)
 			if err != nil {
 				return err
 			}
 			if _, err := e.resolveModelWait(ctx, tx, r.ID, "ask_resolved", &c.ID); err != nil {
 				return err
 			}
-			if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, note = '', idle_since = NULL, idle_observation = '', updated_at = $3 WHERE id = $1`, r.ID, Running, e.Now()); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE workflow_runs
+				SET status = $2, note = '', park_command = NULL, resume_prompt = '', dequeued_at = $3,
+				    idle_since = NULL, idle_observation = '', updated_at = $3
+				WHERE id = $1`, r.ID, Running, now); err != nil {
 				return err
 			}
 			if err := e.event(ctx, tx, r, "resume", ptr(r.Step), nil, fmt.Sprintf("Resolved model-availability ask for %s: an eligible model returned; resumed the orchestrator.", token)); err != nil {
@@ -337,7 +392,7 @@ func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 			return e.refreshActivity(ctx, tx, r)
 		})
 		if err != nil {
-			failures = append(failures, fmt.Errorf("resume parked ask %s: %w", id, err))
+			failures = append(failures, fmt.Errorf("resume parked ask %s: %w", tgt.id, err))
 		}
 	}
 	return errors.Join(failures...)

@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/workflow"
@@ -61,28 +63,23 @@ func TestWaitingRunReleasesCapacityAndResumesAtFrontOfQueue(t *testing.T) {
 		t.Fatalf("run A status = %v, want waiting", got)
 	}
 
-	// Asking should enqueue park_agents for A and release A's hold so B starts immediately!
+	// While park_agents is still in-flight, A's memory is NOT falsely subtracted, so B stays queued.
+	if got := runField(t, h, runB, "status"); got != "queued" {
+		t.Fatalf("run B status = %v, want queued until park_agents succeeds", got)
+	}
+	parkCmd := b.command()
+	if parkCmd.Kind != hostclient.ParkAgentsKind {
+		t.Fatalf("expected park_agents, got %q", parkCmd.Kind)
+	}
+	// Once park_agents succeeds and reports parkedAgents, A's hold is released and B starts immediately!
+	succeed(t, b, parkCmd, `{"workspaceId":"w-a","agentId":"orch-a","archivedAgents":1,"parkedAgents":["orch-a"]}`)
 	if got := runField(t, h, runB, "status"); got != "starting" {
-		t.Fatalf("run B status = %v, want starting after A entered waiting (queue_reason=%v)", got, runField(t, h, runB, "queue_reason"))
+		t.Fatalf("run B status = %v, want starting after A parked (queue_reason=%v)", got, runField(t, h, runB, "queue_reason"))
 	}
-
-	// Drain commands sent to host: one park_agents for A and one create_workspace for B.
-	var parkCmd, startBCmd hostclient.Command
-	for range 2 {
-		c := b.command()
-		switch c.Kind {
-		case hostclient.ParkAgentsKind:
-			parkCmd = c
-		case hostclient.CreateWorkspaceKind:
-			startBCmd = c
-		default:
-			t.Fatalf("unexpected command kind %q", c.Kind)
-		}
+	startBCmd := b.command()
+	if startBCmd.Kind != hostclient.CreateWorkspaceKind {
+		t.Fatalf("expected create_workspace for B, got %q", startBCmd.Kind)
 	}
-	if parkCmd.ID == "" || startBCmd.ID == "" {
-		t.Fatalf("expected park_agents and create_workspace, got park=%q startB=%q", parkCmd.ID, startBCmd.ID)
-	}
-	succeed(t, b, parkCmd, `{"workspaceId":"w-a","agentId":"orch-a","archivedAgents":1}`)
 	succeed(t, b, startBCmd, `{"workspaceId":"w-b","agentId":"orch-b"}`)
 
 	// Check UI while A is waiting: run page and workflows page say not holding the queue.
@@ -253,24 +250,22 @@ func TestSecretAskReleasesAndResumesAtFrontOfQueue(t *testing.T) {
 		t.Fatalf("runB = %v, want queued", got)
 	}
 
-	// Secret ask releases hold -> runB starts.
+	// Secret ask parks A -> once parked, runB starts.
 	if code, msg := moveAny(t, h, keyOf(t, h, "host-1"), runA, map[string]any{
 		"move": "ask", "note": "Need deploy token",
 		"secrets": []map[string]string{{"name": "Deploy token", "purpose": "Deploy"}},
 	}); code != http.StatusOK {
 		t.Fatalf("secret ask: %d %s", code, msg)
 	}
+	parkA := b.command()
+	if parkA.Kind != hostclient.ParkAgentsKind {
+		t.Fatalf("expected park_agents, got %q", parkA.Kind)
+	}
+	succeed(t, b, parkA, `{"workspaceId":"w-a","agentId":"orch-a","archivedAgents":1,"parkedAgents":["orch-a"]}`)
 	if got := runField(t, h, runB, "status"); got != "starting" {
-		t.Fatalf("runB = %v, want starting after secret ask", got)
+		t.Fatalf("runB = %v, want starting after secret ask parked", got)
 	}
-	for range 2 {
-		c := b.command()
-		if c.Kind == hostclient.ParkAgentsKind {
-			succeed(t, b, c, `{"workspaceId":"w-a","agentId":"orch-a","archivedAgents":1}`)
-		} else {
-			succeed(t, b, c, `{"workspaceId":"w-b","agentId":"orch-b"}`)
-		}
-	}
+	succeed(t, b, b.command(), `{"workspaceId":"w-b","agentId":"orch-b"}`)
 
 	// Host full with B running; queue C behind B.
 	clock.Add(time.Minute)
@@ -366,14 +361,12 @@ func TestSignoffAskReleasesAndResumesAtFrontOfQueue(t *testing.T) {
 	if code, msg := move(t, h, keyOf(t, h, "host-1"), runA, map[string]string{"move": "ask", "note": "Approve?"}); code != http.StatusOK {
 		t.Fatalf("ask: %d %s", code, msg)
 	}
-	for range 2 {
-		c := b.command()
-		if c.Kind == hostclient.ParkAgentsKind {
-			succeed(t, b, c, `{"workspaceId":"w-a","agentId":"orch-a","archivedAgents":1}`)
-		} else {
-			succeed(t, b, c, `{"workspaceId":"w-b","agentId":"orch-b"}`)
-		}
+	parkA := b.command()
+	if parkA.Kind != hostclient.ParkAgentsKind {
+		t.Fatalf("expected park_agents, got %q", parkA.Kind)
 	}
+	succeed(t, b, parkA, `{"workspaceId":"w-a","agentId":"orch-a","archivedAgents":1,"parkedAgents":["orch-a"]}`)
+	succeed(t, b, b.command(), `{"workspaceId":"w-b","agentId":"orch-b"}`)
 	clock.Add(time.Minute)
 	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO agent_minutes (host, agent_id, minute, mem_max) VALUES ('host-1', 'orch-b', $1, $2)`,
 		clock.Now(), 4*gib); err != nil {
@@ -449,6 +442,207 @@ func TestAnswerWhileParkInFlightSerializesResume(t *testing.T) {
 	}
 	if args.AfterCommand == nil || *args.AfterCommand != parkCmd.ID {
 		t.Fatalf("AfterCommand = %v, want %q", args.AfterCommand, parkCmd.ID)
+	}
+}
+
+// M1 + M2: Failed park_agents does NOT release memory; when park_agents succeeds with sub-agents
+// (including one in another workspace), only parked agents' memory is released, and on resume
+// send_message carries unparkAgents for the parked sub-agents.
+func TestFailedParkDoesNotReleaseMemoryAndParkedSubAgentsUnparkOnResume(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Minute)}
+	h := newServer(t, d, d.Owner, "v", func(c *Config) {
+		c.QueueInterval = time.Hour
+		c.Now = clock.Now
+	})
+	b := sendReport(t, h, wfReport())
+	wf := fixedWorkflow(t, h)
+	memMinute(t, b, clock.Now(), 16*gib, 8*gib)
+
+	// Run 1: park_agents fails -> must NOT release memory for queued Run 2.
+	run1 := startRun(t, h, wf, "run 1")
+	succeed(t, b, b.command(), `{"workspaceId":"w-1","agentId":"orch-1"}`)
+	clock.Add(time.Minute)
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO agent_minutes (host, agent_id, minute, mem_max) VALUES ('host-1', 'orch-1', $1, $2)`,
+		clock.Now(), 4*gib); err != nil {
+		t.Fatal(err)
+	}
+	memMinute(t, b, clock.Now(), 16*gib, 4*gib)
+	clock.Add(time.Second)
+	run2 := startRun(t, h, wf, "run 2")
+	if got := runField(t, h, run2, "status"); got != "queued" {
+		t.Fatalf("run2 = %v, want queued", got)
+	}
+	if code, msg := move(t, h, keyOf(t, h, "host-1"), run1, map[string]string{"move": "ask", "note": "Need help?"}); code != http.StatusOK {
+		t.Fatalf("ask: %d %s", code, msg)
+	}
+	park1 := b.command()
+	if park1.Kind != hostclient.ParkAgentsKind {
+		t.Fatalf("expected park_agents, got %q", park1.Kind)
+	}
+	if ack := b.call(hostclient.Frame{Type: hostclient.CommandUpdateFrame, Update: &hostclient.CommandUpdate{
+		ID: park1.ID, Status: hostclient.CommandFailed, Error: "unknown command kind",
+	}}); ack.Error != "" {
+		t.Fatal(ack.Error)
+	}
+	if got := runField(t, h, run2, "status"); got != "queued" {
+		t.Fatalf("run2 = %v, want still queued after failed park_agents (no over-commit)", got)
+	}
+
+	// Now test M2: a run with a known sub-agent in another workspace parks both and unparks sub-1 on resume.
+	memMinute(t, b, clock.Now(), 16*gib, 12*gib) // free room to start run2 and run3
+	succeed(t, b, b.command(), `{"workspaceId":"w-2","agentId":"orch-2"}`)
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO workflow_run_agents (run_id, host, agent_id, agent, workspace, captured_at)
+		VALUES ($1, 'host-1', 'sub-other-ws', '{}', '{}', $2)`, run2, clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if code, msg := move(t, h, keyOf(t, h, "host-1"), run2, map[string]string{"move": "ask", "note": "Check worker?"}); code != http.StatusOK {
+		t.Fatalf("ask 2: %d %s", code, msg)
+	}
+	park2 := b.command()
+	var parkArgs hostclient.ParkAgentsArgs
+	if err := json.Unmarshal(park2.Args, &parkArgs); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(parkArgs.AgentIDs, ","), "sub-other-ws") {
+		t.Fatalf("park_agents AgentIDs = %v, want sub-other-ws included", parkArgs.AgentIDs)
+	}
+	succeed(t, b, park2, `{"workspaceId":"w-2","agentId":"orch-2","archivedAgents":2,"parkedAgents":["orch-2","sub-other-ws"]}`)
+
+	if rec := call(t, h, http.MethodPost, "/api/workflow-runs/"+run2+"/reply", `{"text":"Carry on"}`, sameOriginFetch); rec.Code != http.StatusNoContent {
+		t.Fatalf("reply 2: %d %s", rec.Code, rec.Body)
+	}
+	resume2 := b.command()
+	var resumeArgs hostclient.AgentArgs
+	if err := json.Unmarshal(resume2.Args, &resumeArgs); err != nil {
+		t.Fatal(err)
+	}
+	if resume2.Kind != hostclient.SendMessageKind || len(resumeArgs.UnparkAgents) != 1 || resumeArgs.UnparkAgents[0] != "sub-other-ws" {
+		t.Fatalf("resume2 = %s %+v, want unparkAgents=[sub-other-ws]", resume2.Kind, resumeArgs)
+	}
+}
+
+// M3: resumeParkedModelAsks respects host capacity (queues at front when full) and serializes
+// behind an in-flight park_agents command when room is available.
+func TestModelQuotaAskResumeRespectsAdmissionAndParkHandshake(t *testing.T) {
+	t.Parallel()
+	h, d, clock, e, b, wfID, token := setupModelQuotaFixture(t)
+
+	// Host with 16 GiB RAM, 8 GiB free (fits 1 run of 4 GiB, not 2).
+	memMinute(t, b, clock.Now(), 16*gib, 8*gib)
+
+	// Start run A and put it in waiting state with a model-only ask + succeeded park_agents.
+	runA := startRun(t, h, wfID, "Model ask run")
+	succeed(t, b, b.command(), `{"workspaceId":"w-a","agentId":"orch-a"}`)
+	if _, err := d.Owner.Exec(t.Context(), `DELETE FROM workflow_model_waits WHERE run_id=$1`, runA); err != nil {
+		t.Fatal(err)
+	}
+	askNote := "No eligible model in " + token + ". May I launch the checker on claude/claude-opus-5-5 directly?"
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET status='waiting', note=$2, activity_waiting_on='Zach' WHERE id=$1`, runA, askNote); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start run B (fills the host) and normal queued run C behind B.
+	clock.Add(time.Minute)
+	memMinute(t, b, clock.Now(), 16*gib, 8*gib)
+	runB := startRun(t, h, wfID, "Busy run B")
+	succeed(t, b, b.command(), `{"workspaceId":"w-b","agentId":"orch-b"}`)
+	clock.Add(time.Minute)
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO agent_minutes (host, agent_id, minute, mem_max) VALUES ('host-1', 'orch-b', $1, $2)`,
+		clock.Now(), 4*gib); err != nil {
+		t.Fatal(err)
+	}
+	memMinute(t, b, clock.Now(), 16*gib, 4*gib)
+	clock.Add(time.Second)
+	runC := startRun(t, h, wfID, "Normal queued C")
+	if got := runField(t, h, runC, "status"); got != "queued" {
+		t.Fatalf("runC = %v, want queued", got)
+	}
+
+	// Quota returns while host is FULL: ReconcileModelWaits must NOT bypass admission!
+	// It must queue runA at position 1 (front of queue, ahead of runC).
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE usage_readings SET used_pct=10, last_observed=now() WHERE provider='claude' AND account='one'`); err != nil {
+		t.Fatal(err)
+	}
+	clock.Add(time.Second)
+	if err := e.ReconcileModelWaits(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := runField(t, h, runA, "status"); got != "queued" {
+		t.Fatalf("runA after model quota return on full host = %v, want queued", got)
+	}
+	code, qres := sqlPost(t, h, q(`SELECT run_id::text, position FROM workflow_run_queue WHERE host='host-1' ORDER BY position`))
+	if code != http.StatusOK || len(qres.Rows) != 2 || qres.Rows[0][0] != runA || qres.Rows[1][0] != runC {
+		t.Fatalf("queue = %d %+v, want [runA, runC]", code, qres)
+	}
+
+	// Once runB finishes and room returns, runA resumes ahead of runC!
+	if code, msg := move(t, h, keyOf(t, h, "host-1"), runB, map[string]string{"move": "fail", "why": "done"}); code != http.StatusOK {
+		t.Fatalf("fail B: %d %s", code, msg)
+	}
+	clock.Add(time.Minute)
+	memMinute(t, b, clock.Now(), 16*gib, 8*gib)
+	if got := runField(t, h, runA, "status"); got != "running" {
+		t.Fatalf("runA = %v, want running", got)
+	}
+	if got := runField(t, h, runC, "status"); got != "queued" {
+		t.Fatalf("runC = %v, want queued", got)
+	}
+	cmd := b.command()
+	if cmd.Kind != hostclient.SendMessageKind {
+		t.Fatalf("cmd = %q, want send_message", cmd.Kind)
+	}
+}
+
+// M4: Follow-up MessageTx arriving while a run is waiting does NOT unpark the orchestrator;
+// it is buffered and delivered alongside Zach's reply when the run resumes.
+func TestWaitingRunBuffersMessageTxUntilAnswered(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Minute)}
+	h := newServer(t, d, d.Owner, "v", func(c *Config) {
+		c.QueueInterval = time.Hour
+		c.Now = clock.Now
+	})
+	b := sendReport(t, h, wfReport())
+	wf := fixedWorkflow(t, h)
+
+	runA := startRun(t, h, wf, "waiting with follow-up")
+	succeed(t, b, b.command(), `{"workspaceId":"w-a","agentId":"orch-a"}`)
+	if code, msg := move(t, h, keyOf(t, h, "host-1"), runA, map[string]string{"move": "ask", "note": "Need input?"}); code != http.StatusOK {
+		t.Fatalf("ask: %d %s", code, msg)
+	}
+	parkCmd := b.command()
+	succeed(t, b, parkCmd, `{"workspaceId":"w-a","agentId":"orch-a","archivedAgents":1,"parkedAgents":["orch-a"]}`)
+
+	// A follow-up message arrives while runA is waiting.
+	e := workflow.NewEngine(d.Owner, clock.Now)
+	if err := pgx.BeginFunc(t.Context(), d.Owner, func(tx pgx.Tx) error {
+		return e.MessageTx(t.Context(), tx, h.acct.ID, runA, "Follow-up email", "Also include Q3 totals")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// No send_message command should have been enqueued yet (run stays parked!).
+	var sendCount int
+	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM commands WHERE kind = 'send_message'`).Scan(&sendCount); err != nil || sendCount != 0 {
+		t.Fatalf("send_message count while waiting = %d (%v), want 0", sendCount, err)
+	}
+	if got := runField(t, h, runA, "status"); got != "waiting" {
+		t.Fatalf("status = %v, want still waiting", got)
+	}
+
+	// Zach answers -> send_message delivers BOTH Zach's reply and the buffered follow-up message!
+	if rec := call(t, h, http.MethodPost, "/api/workflow-runs/"+runA+"/reply", `{"text":"Yes, proceed"}`, sameOriginFetch); rec.Code != http.StatusNoContent {
+		t.Fatalf("reply = %d %s", rec.Code, rec.Body)
+	}
+	cmd := b.command()
+	var args hostclient.AgentArgs
+	if err := json.Unmarshal(cmd.Args, &args); err != nil {
+		t.Fatal(err)
+	}
+	if cmd.Kind != hostclient.SendMessageKind || !strings.Contains(args.Text, "Yes, proceed") || !strings.Contains(args.Text, "Also include Q3 totals") {
+		t.Fatalf("resume message missing reply or buffered follow-up: %s %+v", cmd.Kind, args)
 	}
 }
 

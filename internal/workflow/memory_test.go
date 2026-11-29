@@ -45,17 +45,31 @@ func TestAdmissionPreservesMainOverlappingPeakRule(t *testing.T) {
 func TestWaitingRunReleasesItsMeasuredMemory(t *testing.T) {
 	const g = int64(1 << 30)
 	// 19 GiB host with 1.5 GiB free, where two waiting runs hold 10.5 GiB resident memory.
-	// Waiting runs release their host hold (their agents are parked), so a 4 GiB run must fit.
-	c := capacity{
+	// Only memory of actually parked agents (ParkedResident) is released; unparked waiting runs
+	// (ParkedResident == 0, e.g. park_agents failed/expired or still in-flight) must NOT be subtracted.
+	unparked := capacity{
 		host:   "host-1",
 		limits: DefaultLimits(),
 		m:      minute{MemTotal: 19 * g, MemMin: g + g/2},
 		runs: []hostRun{
-			{ID: "w1", Waiting: true, Estimate: 7 * g, Resident: 7 * g},
-			{ID: "w2", Waiting: true, Estimate: 4 * g, Resident: 3*g + g/2},
+			{ID: "w1", Waiting: true, Estimate: 7 * g, Resident: 7 * g, ParkedResident: 0},
+			{ID: "w2", Waiting: true, Estimate: 4 * g, Resident: 3*g + g/2, ParkedResident: 0},
 		},
 	}
-	if got := c.fits(candidate{Memory: 4 * g, Repo: "/w/desk"}, false); got != "" {
-		t.Fatalf("waiting runs still blocked admission: %s", got)
+	if got := unparked.fits(candidate{Memory: 4 * g, Repo: "/w/desk"}, false); got == "" {
+		t.Fatal("unparked waiting runs falsely released their measured memory")
+	}
+
+	parked := capacity{
+		host:   "host-1",
+		limits: DefaultLimits(),
+		m:      minute{MemTotal: 19 * g, MemMin: g + g/2},
+		runs: []hostRun{
+			{ID: "w1", Waiting: true, Estimate: 7 * g, Resident: 7 * g, ParkedResident: 7 * g},
+			{ID: "w2", Waiting: true, Estimate: 4 * g, Resident: 3*g + g/2, ParkedResident: 3*g + g/2},
+		},
+	}
+	if got := parked.fits(candidate{Memory: 4 * g, Repo: "/w/desk"}, false); got != "" {
+		t.Fatalf("parked waiting runs still blocked admission: %s", got)
 	}
 }
