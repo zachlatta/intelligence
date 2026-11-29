@@ -3,9 +3,33 @@
     "id": "grimm-track-and-steer-runs",
     "released": "2026-11-29",
     "title": "Grimm can follow, and with your approval steer, runs it did not start",
-    "summary": "A Grimm session can now track any workflow run, even one started from the board, a trigger or another session: it gets the run's updates and can draft answers for its asks, read-only. To send a run input or cancel it, Grimm asks first: a Steer card in the chat (and in Needs you) has Approve steering and Deny. Approving hands the run over from whichever session steered it; that session keeps tracking it read-only.",
+    "summary": "A Grimm session can now track any workflow run, even one started from the board, a trigger or another session: it gets the run's updates and can draft answers for its asks, read-only (attaching still only puts an item's buttons in the chat). To send a run input or cancel it, Grimm asks first: a Steer card in the chat (and in Needs you) has Approve steering and Deny. Approving hands the run over from whichever session steered it; that session keeps tracking it read-only.",
     "media": "grimm-steer-runs.gif",
     "mediaAlt": "A local Grimm session on host-1 showing a Steer card for a Factory Task run with the reason, a note that the Login fix session steers it now, and Approve steering and Deny buttons; clicking Approve steering turns the card to Approved and the Workflows panel tag from Steer pending to Steering."
+  },
+  {
+    "id": "host-admission-overrides",
+    "released": "2026-11-29",
+    "title": "Per-host queue admission overrides and reserved headroom floors",
+    "summary": "Hosts can now override global workflow queue limits without a redeploy. On Hosts (/hosts) or via PUT/DELETE /api/hosts/{host}/admission, set optional max concurrent runs, CPU/memory/load ceilings, and hard reserved RAM and CPU floors to protect co-located workloads like browser automation. Unset fields inherit global defaults; active overrides appear on each host card and in queue reason text, and every admission decision is logged.",
+    "media": "host-admission-overrides.png",
+    "mediaAlt": "The Hosts page in a local demo showing build-box using global admission defaults (CPU 85%, mem 80%/95%, load 1.50/CPU) beside overflow-box with an orange admission override badge displaying max 2 runs, CPU 70%, mem 75%, peak mem 90%, load 1.00/CPU, reserve 4.0 GiB RAM, reserve 2.0 CPUs, and the note Reserve headroom for browser automation."
+  },
+  {
+    "id": "grimm-cross-session-attach-and-needs-you",
+    "released": "2026-11-29",
+    "title": "Attach and act on any account proposal or ask inline in Grimm",
+    "summary": "Grimm can now attach and prefill any pending workflow proposal or waiting clarification, sign-off, or secret ask belonging to your account, whatever session or workflow created it. Run intelligence grimm ctl needs-you (or ctl workflow list --all) to list everything waiting on you across sessions, and act on attached items from Grimm's message or the Needs you tray with Approve & start / Edit / Deny, reply, sign-off, or secret fields. Decisions made anywhere update every inline card and Needs you tray live, while all approvals, sign-offs, replies, and secrets remain human-only.",
+    "media": "grimm-cross-session-attach.png",
+    "mediaAlt": "A local demo of a Grimm session attaching a pending Factory Task proposal from another session and a direct Release Checklist sign-off run inline under Grimm's message with prefilled recommendations, Approve & start / Edit / Deny and Approve sign-off / Send back buttons, and a live pinned Needs you (2) tray above the composer."
+  },
+  {
+    "id": "android-bubbles-and-notification-stream",
+    "released": "2026-11-29",
+    "title": "Android chat bubbles for Grimm chats and workflow asks",
+    "summary": "Intelligence now includes a minimal native Android app (android/) that opens each Grimm chat and standalone workflow ask as a floating Android Bubble over an authenticated Server-Sent Events stream (GET /api/notifications/stream), with full WebView microphone dictation. Connected Android devices appear on Account under App & notifications with a Send test bubble button, and automatically suppress duplicate Android browser Web Push notifications while connected.",
+    "media": "android-bubbles.png",
+    "mediaAlt": "The Account page App & notifications section in a local demo showing the Send test bubble button and a connected Google Pixel 11 Pro native Android SSE client with Android browser push marked suppressed (no duplicates)."
   },
   {
     "id": "grimm-simplified-mobile-and-rich-updates",

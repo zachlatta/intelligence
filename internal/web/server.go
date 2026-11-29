@@ -9,6 +9,7 @@ import (
 	"html/template"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -76,6 +77,8 @@ type Config struct {
 	// workflow.QueueEvery), on every host minute and whenever a run ends.
 	QueueLimits   *workflow.Limits
 	QueueInterval time.Duration
+	// AdmissionLogf overrides the workflow engine's admission decision logger (tests).
+	AdmissionLogf func(format string, args ...any)
 	// VAPID enables Web Push notifications (VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, VAPID_SUBJECT).
 	// Unset turns Web Push off cleanly. PushHTTP overrides the HTTP client used to post pushes (tests).
 	VAPID    *webpush.VAPID
@@ -124,6 +127,24 @@ var indexTmpl = template.Must(template.Must(template.New("index").Funcs(localFun
 	"running":        runningAgents,
 	"working":        working,
 	"losesChanges":   losesChanges,
+	"optInt": func(v *int) string {
+		if v == nil {
+			return ""
+		}
+		return strconv.Itoa(*v)
+	},
+	"optFloat": func(v *float64) string {
+		if v == nil {
+			return ""
+		}
+		return strconv.FormatFloat(*v, 'f', -1, 64)
+	},
+	"optGiB": func(v *int64) string {
+		if v == nil {
+			return ""
+		}
+		return strconv.FormatFloat(float64(*v)/(1<<30), 'f', -1, 64)
+	},
 }).Funcs(usageFuncs).Funcs(hostFuncs).Parse(indexHTML)).Parse(planHTML + layoutHTML))
 
 // New returns the app's HTTP handler.
@@ -174,6 +195,7 @@ func newHandler(cfg Config, workers bool) http.Handler {
 	a.wf.Notify = cfg.HostAlerts
 	a.wf.NotifyAccount = cfg.PDWAccount
 	a.wf.SecretBox = cfg.SecretBox
+	a.wf.Logf = cfg.AdmissionLogf
 	a.broker = &subbroker.Broker{DB: cfg.DB, Box: cfg.SecretBox, Endpoints: cfg.BrokerEndpoints, Now: cfg.Now}
 	if cfg.QueueLimits != nil {
 		a.wf.Limits = *cfg.QueueLimits
@@ -248,6 +270,8 @@ func newHandler(cfg Config, workers bool) http.Handler {
 	mux.HandleFunc("DELETE /api/push-subscriptions", a.write(a.deletePushSubscriptionByEndpoint))
 	mux.HandleFunc("DELETE /api/push-subscriptions/{id}", a.write(a.deletePushSubscriptionByID))
 	mux.HandleFunc("POST /api/push-subscriptions/test", a.write(a.testPushNotification))
+	mux.HandleFunc("GET /api/notifications/stream", a.read(a.notificationStream))
+	mux.HandleFunc("POST /api/notifications/test", a.write(a.testNotificationStream))
 	mux.HandleFunc("GET /ui.css", stylesheet)
 	mux.HandleFunc("GET /dictation.js", dictationScript)
 	mux.HandleFunc("GET /attachments.js", attachmentsScript)
@@ -269,6 +293,8 @@ func newHandler(cfg Config, workers bool) http.Handler {
 	mux.HandleFunc("POST /api/host-enrollments/claim", a.write(a.claimHost))
 	mux.HandleFunc("DELETE /api/hosts/{host}", a.write(a.removeHost))
 	mux.HandleFunc("POST /api/hosts/{host}/intermittent", a.setIntermittentRoute)
+	mux.HandleFunc("PUT /api/hosts/{host}/admission", a.setAdmissionOverrideRoute)
+	mux.HandleFunc("DELETE /api/hosts/{host}/admission", a.clearAdmissionOverrideRoute)
 	mux.HandleFunc("GET "+hostclient.StreamPath("{host}"), stream(a))
 	mux.Handle("GET /api/host/binary/{os}/{arch}", binaries(cfg.BinDir))
 	mux.HandleFunc("GET /install-host", installHostHandler(cfg))
@@ -431,6 +457,10 @@ func homePage(cfg Config, v viewer) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		limits := workflow.DefaultLimits()
+		if cfg.QueueLimits != nil {
+			limits = *cfg.QueueLimits
+		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_ = indexTmpl.Execute(w, map[string]any{
 			"Version":   cfg.Version,
@@ -438,6 +468,7 @@ func homePage(cfg Config, v viewer) http.HandlerFunc {
 			"Hosts":     list,
 			"Plans":     plans,
 			"Resources": res,
+			"Limits":    limits,
 			"Now":       cfg.Now(),
 			"Username":  v.acct.Username,
 		})

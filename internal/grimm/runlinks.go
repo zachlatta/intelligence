@@ -95,6 +95,26 @@ func sessionRunLink(ctx context.Context, tx pgx.Tx, sessionID, runID string) (ru
 	return l, err == nil, err
 }
 
+// pendingSteerLink is sessionID's pending steer request matching ref (its link id, or its run's
+// id or id prefix), with the manager's reason.
+func pendingSteerLink(ctx context.Context, tx pgx.Tx, sessionID, ref string) (runLink, string, bool, error) {
+	var l runLink
+	var reason string
+	err := tx.QueryRow(ctx, `SELECT link_id, coalesce(proposal_id::text, ''), coalesce(run_id::text, ''), workflow_name, host,
+		mode, link_status, can_steer, run_status,
+		coalesce(steer_holder_session_id::text, ''), steer_holder_title, coalesce(steer_holder_mode, ''), link_reason
+		FROM grimm_workflow_run_status
+		WHERE session_id = $1 AND mode = 'steer' AND link_status = 'pending'
+		  AND (link_id::text = $2 OR run_id::text = $2 OR run_id::text LIKE $2 || '%')
+		ORDER BY link_id::text = $2 DESC, created_at DESC LIMIT 1`, sessionID, strings.ToLower(strings.TrimSpace(ref))).Scan(
+		&l.ID, &l.ProposalID, &l.RunID, &l.WfName, &l.Host, &l.Mode, &l.Status, &l.CanSteer, &l.RunStatus,
+		&l.HolderID, &l.HolderName, &l.HolderMode, &reason)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return l, "", false, nil
+	}
+	return l, reason, err == nil, err
+}
+
 func linkByID(ctx context.Context, tx pgx.Tx, linkID int64) (runLink, error) {
 	var l runLink
 	err := tx.QueryRow(ctx, `SELECT link_id, coalesce(proposal_id::text, ''), coalesce(run_id::text, ''), workflow_name, host,
@@ -329,7 +349,12 @@ func (s *Service) steerWorkflow(ctx context.Context, account int64, host, agent 
 		if err != nil {
 			return err
 		}
+		itemKey := l.ProposalID
+		if itemKey == "" {
+			itemKey = runID
+		}
 		data := map[string]any{
+			"itemKey":      itemKey,
 			"linkId":       id,
 			"runId":        runID,
 			"workflowName": l.WfName,

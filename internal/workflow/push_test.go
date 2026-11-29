@@ -45,3 +45,12 @@ func TestCollectPushesNestedSavepointRollbackDiscardsPhantomPush(t *testing.T) {
 		t.Fatalf("sent = %+v, want only run-failed-run-committed", spy.msgs)
 	}
 }
+
+func TestAskAndFailPushDefaultSuppressAndroidBrowserFalse(t *testing.T) {
+	if p := askPush(1, "run-1", "Label", "Question?"); p.msg.SuppressAndroidBrowserIfSSE {
+		t.Fatalf("askPush defaulted SuppressAndroidBrowserIfSSE=true; must stay false until bubble emission succeeds")
+	}
+	if p := failPush(1, "run-1", "Label", "boom"); p.msg.SuppressAndroidBrowserIfSSE {
+		t.Fatalf("failPush defaulted SuppressAndroidBrowserIfSSE=true; must stay false until bubble emission succeeds")
+	}
+}

@@ -1,9 +1,76 @@
 package grimm
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 )
+
+// PromptChange records one user/manager-visible revision of Grimm's manager prompt or CLI tools.
+// Append a new entry whenever Grimm's instructions or CLI flags change so live sessions receive
+// a concise "[Grimm update]" note after deploy without needing /new.
+type PromptChange struct {
+	Version int
+	Summary string
+}
+
+var promptChanges = []PromptChange{
+	{
+		Version: 1,
+		Summary: "Non-destructive updates enabled: sessions survive Intelligence redeploys, wakeups and worker bus messages retry on transient failures, and future Grimm prompt/CLI updates arrive as [Grimm update] notes.",
+	},
+}
+
+// CurrentPromptVersion returns the latest Grimm manager prompt/CLI revision number.
+func CurrentPromptVersion() int {
+	if len(promptChanges) == 0 {
+		return 0
+	}
+	return promptChanges[len(promptChanges)-1].Version
+}
+
+// ManagerPromptFingerprint returns a deterministic short hash of the static manager prompt
+// instructions, CLI usage, and current prompt version. Any edit to manager instructions or CLI
+// usage changes the fingerprint so existing live sessions receive an update note once.
+func ManagerPromptFingerprint() string {
+	sample := managerPrompt(Session{Repo: "<repo>", Branch: "<branch>", Host: "<host>", MaxWorkers: DefaultMaxWorkers}, nil, nil)
+	h := sha256.New()
+	fmt.Fprintf(h, "v%d\n", CurrentPromptVersion())
+	h.Write([]byte(sample))
+	h.Write([]byte("\n---\n"))
+	h.Write([]byte(CLIUsage))
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+// PromptUpdateSummary builds a concise changelog string describing Grimm updates newer than
+// fromVersion, falling back to a generic CLI/instructions update note when only prompt text changed.
+func PromptUpdateSummary(fromVersion int) string {
+	var parts []string
+	if fromVersion <= 0 && len(promptChanges) > 0 {
+		parts = append(parts, promptChanges[len(promptChanges)-1].Summary)
+	} else {
+		for _, ch := range promptChanges {
+			if ch.Version > fromVersion && strings.TrimSpace(ch.Summary) != "" {
+				parts = append(parts, ch.Summary)
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return "Grimm instructions and/or CLI tools were updated. Run `" + ctlCmd + " --help` if you need the latest commands or flags."
+	}
+	return strings.Join(parts, " ")
+}
+
+// RebuiltContext holds stored session state used to rebuild a manager's context when resuming the
+// previous Paseo agent is impossible (e.g., model/provider change or the agent is gone from Paseo).
+type RebuiltContext struct {
+	Reason       string
+	Thread       []string // chronological recent thread turns
+	Workers      []string // current roster lines
+	Bus          []string // recent bus messages
+	WorkflowRuns []string // linked proposals / workflow runs / pending cards
+}
 
 // The CLI the agents run, on their host: it reaches the server with the host's key and says
 // which agent is calling (PASEO_AGENT_ID), so the server knows the session and the caller.
@@ -22,6 +89,10 @@ func bullets(directives []string) string {
 // managerPrompt is the manager's first message: its standing instructions, then what the human
 // has said so far.
 func managerPrompt(s Session, directives []string, first []string) string {
+	return managerPromptWithContext(s, directives, first, nil)
+}
+
+func managerPromptWithContext(s Session, directives []string, first []string, rebuilt *RebuiltContext) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, `You are **Grimm**, the multi-agent orchestration front end in Intelligence. The human drives you from the Grimm chat page. You are the session's **control plane**: a worker manager, not a worker. Hired workers do the research, exploration, code reading, and prototypes; for any real change to software or systems you request, monitor, and guide Intelligence workflows (primarily Factory Task) under the hood, with human approval before spawning and before changes go live.
 
@@ -52,12 +123,12 @@ Workflow orchestration (manager-only writes; workers may read):
 - `+"`%[1]s workflow catalog`"+`: list saved workflows (name, trigger, host, steps, description).
 - `+"`%[1]s workflow request --workflow <id|name> [--summary \"<why>\"] [--host H] [--replaces <proposal-id>] [--repo <path>] - <<'EOF'`"+`: propose starting a saved workflow run (creates a pending approval card in the web UI; never starts a run itself). Use `+"`--replaces`"+` to supersede an earlier pending proposal. The run starts on the workflow's host (the catalog's `+"`host=`"+`) unless you pass `+"`--host H`"+`, one of the account's hosts: use it when the workflow's host is short of memory or busy, or the work needs another host. With `+"`--host`"+`, `+"`--repo`"+` must be the repository's path on that host (Intelligence's `+"`host_repositories`"+` lists each host's repositories); the card shows the chosen host, and an unknown host or a repository that host has not reported is refused.
 - `+"`%[1]s workflow withdraw <proposal-id> --reason \"<why>\"`"+`: withdraw a pending proposal created by this session.
-- `+"`%[1]s workflow list`"+` and `+"`%[1]s workflow status <proposal-or-run-id>`"+`: check requested and running workflows.
+- `+"`%[1]s workflow list [--all]`"+`, `+"`%[1]s needs-you`"+`, and `+"`%[1]s workflow status <proposal-or-run-id>`"+`: check requested and running workflows (`+"`--all`"+` or `+"`needs-you`"+` lists every pending proposal and waiting ask/sign-off/secret across all sessions and workflows in this account).
 - `+"`%[1]s workflow events <run> [--since <event-id>] [--limit N]`"+`: read `+"`workflow_run_events`"+` chronologically.
 - `+"`%[1]s workflow peek <run> [--agent orchestrator|<id>] [--lines N]`"+`: tail recent transcript entries of a linked run's orchestrator or worker.
 - `+"`%[1]s workflow input <run> - <<'EOF'`"+`: send guidance, newly researched context, or relayed human chat direction to a queued, starting, running or stalled linked run (rate-limited per run; resets when the human posts).
-- `+"`%[1]s workflow prefill <proposal-or-run-id> [--summary \"...\"] [--repo <path>] [--host H] [--recommend approve|send_back|answer|deny] [--note \"<why>\"] [- <<'EOF']`"+`: suggest edits on a pending proposal card OR draft an answer/recommendation for a waiting workflow ask (`+"`clarification`"+`, `+"`signoff`"+`, or non-secret note on `+"`secret`"+`). Shown inline as a suggestion the human can accept, edit, or dismiss; never executes the action itself. Direct `+"`workflow reply`"+`, `+"`approve`"+`, `+"`deny`"+`, and `+"`signoff`"+` are refused by the server.
-- `+"`%[1]s attach <proposal-or-run-id>... [--note \"<why>\"]`"+` (alias `+"`%[1]s workflow attach`"+`): attach inline action controls in chat for any pending proposal, waiting ask, or sign-off linked to this session. Always call this (and include the explicit proposal or run ID in your reply, e.g. `+"`proposal f115fabe`"+` or `+"`run 27b3ef20`"+`) whenever an item needs the human's action so buttons appear right inline.
+- `+"`%[1]s workflow prefill <proposal-or-run-id> [--summary \"...\"] [--repo <path>] [--host H] [--recommend approve|send_back|answer|deny] [--note \"<why>\"] [- <<'EOF']`"+`: suggest edits on ANY pending proposal in this account OR draft an answer/recommendation for ANY waiting workflow ask (`+"`clarification`"+`, `+"`signoff`"+`, or non-secret note on `+"`secret`"+`), whatever session or workflow created it. Shown inline as a suggestion the human can accept, edit, or dismiss; never executes the action itself. Direct `+"`workflow reply`"+`, `+"`approve`"+`, `+"`deny`"+`, and `+"`signoff`"+` are refused by the server.
+- `+"`%[1]s attach <proposal-or-run-id>... [--note \"<why>\"]`"+` (alias `+"`%[1]s workflow attach`"+`): attach inline action controls in chat for ANY pending proposal, waiting ask, sign-off, or secret in this account, whatever session or workflow created it. Always call this (and include the explicit proposal or run ID in your reply, e.g. `+"`proposal f115fabe`"+` or `+"`run 27b3ef20`"+`) whenever an item needs the human's action so buttons appear right inline.
 - `+"`%[1]s workflow cancel <run> --why \"<reason>\"`"+`: cancel a linked run ONLY when the human explicitly instructed cancellation in this thread.
 - `+"`%[1]s workflow track <run>`"+` and `+"`%[1]s workflow untrack <run>`"+`: follow (or stop following) a run this session did not request (started from the board, a trigger, the API or another Grimm session), read-only: `+"`workflow status/events/peek`"+`, `+"`workflow prefill`"+` drafts for its asks and sign-offs, and "[Grimm update]" wakeups. No approval is needed; several sessions may track one run (at most %[8]d per session).
 - `+"`%[1]s workflow steer <run> --reason \"<why>\"`"+`: ask the human to let this session send `+"`workflow input`"+` to and `+"`workflow cancel`"+` a run it did not request. It posts an inline Approve/Deny card (re-post it with `+"`%[1]s attach <run>`"+`); only the human decides, in the browser. One session steers a run at a time: approval hands it over from the session steering it now (the requesting session included), which keeps tracking read-only. A tracked-only, pending or denied session's input and cancel are refused.
@@ -87,10 +158,40 @@ Research & prototype workers (never for real production changes):
 	if s.Sandbox {
 		fmt.Fprintf(&b, "\n## Sandbox\n- This session runs inside an isolated Docker sandbox container on %s (image `%s`), with the session worktree bind-mounted at the same path.\n", s.Host, s.SandboxImage)
 	}
+	if rebuilt != nil {
+		b.WriteString("\n## Session Context (Rebuilt after manager restart)\n")
+		if rebuilt.Reason != "" {
+			fmt.Fprintf(&b, "Reason: %s. Your previous manager conversation could not be resumed directly, so Intelligence rebuilt your context from the stored session state below. Continue seamlessly without asking the human to repeat themselves.\n", rebuilt.Reason)
+		} else {
+			b.WriteString("Your previous manager conversation could not be resumed directly, so Intelligence rebuilt your context from the stored session state below. Continue seamlessly without asking the human to repeat themselves.\n")
+		}
+		if len(rebuilt.Workers) > 0 {
+			b.WriteString("\n### Current worker roster\n- ")
+			b.WriteString(strings.Join(rebuilt.Workers, "\n- "))
+			b.WriteString("\n")
+		}
+		if len(rebuilt.WorkflowRuns) > 0 {
+			b.WriteString("\n### Linked workflow runs & pending cards\n- ")
+			b.WriteString(strings.Join(rebuilt.WorkflowRuns, "\n- "))
+			b.WriteString("\n")
+		}
+		if len(rebuilt.Bus) > 0 {
+			b.WriteString("\n### Recent bus messages\n- ")
+			b.WriteString(strings.Join(rebuilt.Bus, "\n- "))
+			b.WriteString("\n")
+		}
+		if len(rebuilt.Thread) > 0 {
+			b.WriteString("\n### Recent thread history\n")
+			b.WriteString(strings.Join(rebuilt.Thread, "\n\n"))
+			b.WriteString("\n")
+		}
+	}
 	if len(first) > 0 {
 		b.WriteString("\n## The human's first message\n\n")
 		b.WriteString(strings.Join(first, "\n\n"))
 		b.WriteString("\n")
+	} else if rebuilt != nil {
+		b.WriteString("\n## Resuming session\n\nYou have resumed an active session with rebuilt context above. Acknowledge briefly (`Ready.`) unless there is an urgent pending update or human message to act on.\n")
 	} else {
 		b.WriteString("\n## Warm-up\n\nThe session worktree is ready. Finish your startup setup and reply with a single word `Ready.` so you are warm when the human writes. Do not hire workers or inspect the repository yet.\n")
 	}

@@ -110,9 +110,11 @@ The hierarchy is hosts > workspaces > agents:
 - `schedules` and `schedule_runs`: each host's Paseo schedules and their runs (below), with the view
   `schedule_status` (each schedule's run counts and newest run). `hosts.schedules_at` and
   `schedules_error` say when the host last listed them, and why it could not.
-- `host_minutes`, `agent_minutes`, `oom_kills`, `host_probes` and `host_filesystems`: each host's
-  resources over time and its filesystems now (below), with the views `host_current`, `host_days`
-  and `agent_days`.
+- `host_minutes`, `agent_minutes`, `oom_kills`, `host_probes`, `host_filesystems` and
+  `host_admission_overrides` (optional per-host workflow queue admission limits and reserved memory/CPU
+  floors, readable by the host's account via RLS): each host's resources over time, its filesystems
+  now (below), and any per-host admission overrides, with the views `host_current`, `host_days` and
+  `agent_days`.
 - `usage_accounts`, `usage_readings`, `usage_active` and `usage_sources`: subscription plans' usage
   over time (below), with the views `usage_current`, `usage_pace`, `usage_cycles` and `usage_totals`.
 - `accounts` (username, argon2id password hash, its role), `sessions` (signed-in browsers; a hash
@@ -153,13 +155,21 @@ The hierarchy is hosts > workspaces > agents:
   with each one's push service host, browser, and when it was last sent to or failed. Its endpoint
   and keys are sealed with a key derived from `VAPID_PRIVATE_KEY`, so reading it gives nothing to
   push with (`VAPID_PUBLIC_KEY`, below).
+- `notification_events` and `notification_stream_clients`: per-account notification feed streamed
+  over Server-Sent Events (`GET /api/notifications/stream`, with `POST /api/notifications/test` for
+  testing) to native clients such as the minimal Kotlin Android app in `android/` (Android Bubbles
+  for Grimm chats and standalone workflow asks, with WebView microphone dictation). While an Android
+  SSE client is connected with `suppress_phone_web_push = true` and a fresh heartbeat, Android
+  browser Web Push subscriptions for the same account are automatically skipped to prevent duplicate
+  notifications while desktop and iPhone Web Push keep working.
 - `whats_new` (the release notes, synced from `internal/whatsnew/entries.json` when the server
   starts; the same for every account, as they hold no account's state), `whats_new_seen` (which
   entries the account has seen) and the view `whats_new_unseen` (those it has not): What's New, below.
 - `grimm_sessions`, `grimm_managers`, `grimm_workers`, `grimm_messages` (the thread and the bus),
-  `grimm_directives`, `grimm_directive_deliveries`, `grimm_wakeups` and `grimm_events`, with the
-  views `grimm_agents`, `grimm_session_status`, `grimm_worker_status`, `grimm_thread` and
-  `grimm_quota`: Grimm, below.
+  `grimm_directives`, `grimm_directive_deliveries`, `grimm_wakeups`, `grimm_events`,
+  `grimm_workflow_runs`, `grimm_workflow_attachments` and `grimm_workflow_prefills`, with the
+  views `grimm_agents`, `grimm_session_status`, `grimm_worker_status`, `grimm_thread`,
+  `grimm_workflow_run_status`, `grimm_session_workflow_items` and `grimm_quota`: Grimm, below.
 - `broker_provider_logins` (the subscription broker's own logins: provider, login, status, when
   the held access token and the sign-in end, refresh schedule and last error, and the grant only as
   AES-256-GCM ciphertext sealed with `INTELLIGENCE_SECRETS_KEY` and bound to its row),
@@ -906,6 +916,15 @@ proposal can choose a host the same way (`"host"` on `POST /api/workflow-proposa
 uses it with `intelligence grimm ctl workflow request --host H`, which refuses a host that is not
 the account's and, with `--repo`, a repository H has not reported; the Grimm card shows the host.
 
+**Explicit repository.** A run or run proposal of a match-project workflow can name its repository:
+`"repo"` (a directory the run's host reports in `host_repositories`) on `POST /api/workflow-runs`
+or `POST /api/workflow-proposals`, or `--repo` on `intelligence grimm ctl workflow request`. The run
+then skips the project finder and starts its orchestrator in that repository, whatever the task text
+mentions; the finder runs only when no repo is given. A task whose first line is `Repo: <directory>`
+for a reported directory is treated the same way. The choice is kept in `workflow_proposals.repo` and
+`workflow_runs.requested_repo`, so approval, dependent starts and Retry keep it. An unreported
+directory is refused (400), or fails a dependent run at start; mapped-project workflows refuse a repo.
+
 **Dependencies.** A run or run proposal can wait on other runs or run proposals of the account:
 `"dependsOn"` (UUIDs) and `"dependencyCondition"` (`on_success`, the default, or `on_any_finish`)
 on `POST /api/workflow-runs` or `POST /api/workflow-proposals`, or repeatable `--after <id or
@@ -1572,13 +1591,24 @@ headroom. Resident memory is the sum for that run's known agents in the exact ne
 without a matching sample, its whole estimate is headroom. A run still starting (or whose start
 retry is pending) counts up to 1 GiB of its headroom at once, what a finder or orchestrator takes
 as it starts; so does the run about to start. Memory used now plus these starts aims under
-`WORKFLOW_QUEUE_MEM_PCT` (80%). The rest of each run's headroom is its peak still to come: a build
-or a test suite, for minutes at a time. A new run needs room for its own peak (its estimate) and
-the `WORKFLOW_QUEUE_MEM_PEAKS` (1) largest peaks still to come of the runs going, under
-`WORKFLOW_QUEUE_MEM_PEAK_PCT` (95%), not for every run's peak at once. Reserving every peak at once held a 19 GiB workflow host full at 30% used
+`WORKFLOW_QUEUE_MEM_PCT` (80%) of the host's **current** `mem_total` so real free memory stays the
+OOM safety margin (and bursts of starting runs reserve against it). The rest of each run's headroom
+is its peak still to come: a build or a test suite, for minutes at a time. A new run needs room for
+its own peak (its estimate) and the `WORKFLOW_QUEUE_MEM_PEAKS` (1) largest peaks still to come of
+the runs going, under `WORKFLOW_QUEUE_MEM_PEAK_PCT` (95%) of the host's **memory ceiling**, not for
+every run's peak at once. On a KVM guest whose memory balloon idles below its maximum RAM, the
+memory ceiling is `hosts.mem_ceiling_bytes` when configured (`> 0`), or otherwise the maximum
+`mem_total` observed in `host_minutes` over the last 30 days (`MemCeilingWindow`), floored at
+current `mem_total` (note: an observed ceiling does not shrink until older peaks age past 30 days
+unless overridden via `hosts.mem_ceiling_bytes`). Reserving every peak at once held a 19 GiB
+workflow host full at 30% used
 on 2026-11-16, with 8 runs queued for hours, when its runs' memory had peaked together at 11.6 GiB
 over 3 days and only two runs had ever been at their peaks at the same minute (for 6 minutes). Two
-runs whose peaks cannot both fit do not run together; lighter runs fit beside a heavy one. This
+runs whose peaks cannot both fit do not run together; lighter runs fit beside a heavy one. In
+addition, a **light run** (estimate at most `1.5 GiB`, such as a `1.0 GiB` project finder) is
+admitted despite an active run's unconsumed peak when real free memory (minus other starting runs)
+is at least `6 GiB` and current used memory (plus other starting runs) is under `65%` of current
+`mem_total`; `WORKFLOW_QUEUE_MEM_PCT`, CPU and load limits still apply. This
 counts no run's resident memory twice: it is in the measured minute. A run waiting for Zach's reply
 (clarification ask, sign-off or secret ask; status `waiting`) releases its host hold and parks its
 agents (`park_agents`, keeping its workspace and worktree intact) so other runs can start right
@@ -1590,8 +1620,9 @@ Memory queue reasons name the run's estimate and repository, measured free RAM a
 active runs' starts and peaks (“memory 32% used now, over 100% should its peak meet the largest to come of the runs going (queues
 at 95%); needs ~8.9 GiB for /w/pdw; 13.0 GiB free (7.7 GiB held for active runs' starts and
 peaks)”). A run alone can pass the steady/start memory ceiling when its estimate is at most
-half the host, live use is below `WORKFLOW_QUEUE_MEM_PCT`, and live use plus its unconsumed
-estimate remains below `WORKFLOW_QUEUE_MEM_PEAK_PCT`. This bounded solo exit does not waive
+half the host's memory ceiling, live use is below `WORKFLOW_QUEUE_MEM_PCT` of current `mem_total`,
+and live use plus its unconsumed estimate remains below `WORKFLOW_QUEUE_MEM_PEAK_PCT` of the memory
+ceiling. This bounded solo exit does not waive
 the peak ceiling. A head too large to fit even alone does not hold lighter work behind it:
 backfill and the hold-for-head rule below still apply. Such a run starts only when measured
 memory leaves room for its peak, or by **Start now**. CPU, load and telemetry checks still
@@ -1685,7 +1716,11 @@ those just before it.
 A new queued run has no agents or commands yet; a run queued after repository selection retains
 its archived finder history. A ready retry keeps its startup phase and joins
 the queue through `workflow_runs.start_retry_queued`. `workflow_runs.queue_reason` says why it waits
-(every queued run's is kept current while it waits, and cleared on dequeue), its events say when it was `queued` and
+(every queued run's is kept current while it waits, and cleared on dequeue), `workflow_runs.admission_reason`
+records why it was last admitted (it starts with `normal`, `balloon ceiling`, `light run`, `solo`,
+`solo balloon ceiling`, `unmonitored`, `immediate priority`, `started by hand`, or
+`started by API key "..."`; memory reasons add the used share and free memory in brackets, also logged
+per run and included in `dequeued` event text), its events say when it was `queued` and
 `dequeued`, and `workflow_run_queue` lists each host's queue in order (`position` 1 is first in line; immediate runs, then answered runs re-entering at the front by `resume_queued_at`, then the rest by `created_at`; a later run that fits may start before runs that need more room). The
 runs list and the run page show it queued, where in line (“2nd in line for host-1”) and why, and
 the run page says when it was queued, not started; the run page's **Start now** starts it at once,
@@ -1696,6 +1731,34 @@ The server starts queued runs on a host, in order, each that the projection leav
 its `dequeued` event says when it went ahead of runs that needed more room): every 15
 seconds, on each minute of resources the host sends, and when a run ends or fails to start. Runs
 already going are never stopped or paused. The queue is rows in Postgres, so it survives restarts.
+
+#### Per-host admission overrides
+
+Hosts can override the global admission defaults without a redeploy via `host_admission_overrides`
+(editable on **Hosts** (`/hosts`) or through `PUT /api/hosts/{host}/admission` and
+`DELETE /api/hosts/{host}/admission`, accepting a signed-in browser session or any of the account's
+host keys as a bearer token):
+
+- **Override precedence**: any `NULL` column inherits the server's global limit (`DefaultLimits` /
+  `WORKFLOW_QUEUE_*`). Any non-`NULL` value overrides the global limit for that host (`0` turns that
+  limit off).
+- **Available fields**: `maxConcurrentRuns` (cap on active workflow runs, enforced even when host
+  telemetry is open), `cpuPct`, `memPct`, `memPeakPct`, `loadPerCpu`, `reservedMemoryBytes` (a hard
+  free-memory floor that blocks steady, peak, and solo admission whenever projected free RAM would
+  drop below it), `reservedCpus` (minimum free logical CPUs kept for non-workflow work), and `note`.
+- **Hard guardrails vs. priority bypass**: on hosts with `maxConcurrentRuns`, `reservedMemoryBytes`,
+  or `reservedCpus` overrides configured, those hard guardrails are enforced even for
+  immediate-priority and started-by-hand runs (**Start now** answers 409 while they would be
+  breached), guaranteeing headroom for co-located workloads. Hosts without those overrides keep
+  their existing immediate and started-by-hand bypass behavior unchanged.
+- **Visibility and logging**: active overrides appear on each host card on `/hosts` and in
+  `workflow_runs.queue_reason` when an override holds a run (for example `host override reserves
+  4.0 GiB` or `concurrency 2 of 2 active runs (host override)`). Every admission decision (`admit`,
+  `queue`, `dequeue`, `hold`) is logged with the host, run ID, active override summary, and reason.
+- **Overflow seed**: migration `20261129T2040_host_admission_overrides` seeds `porygon` (when
+  enrolled) with conservative defaults (`max_concurrent_runs = 2`, `cpu_pct = 70`, `mem_pct = 75`,
+  `mem_peak_pct = 90`, `load_per_cpu = 1.0`, `reserved_memory_bytes = 4 GiB`, `reserved_cpus = 2`)
+  to keep headroom free for computer use, leaving all other hosts unchanged.
 
 ### Activity estimates
 
@@ -1796,8 +1859,13 @@ redeploy or a restart loses nothing.
   the session requested is `requested`. The manager follows any other run of the account with
   `intelligence grimm ctl workflow track <run>` (`watch`, no approval; several sessions may track a
   run, at most `MaxTrackedRunsPerSession` (10) each, and the thread gets a short notice): `workflow
-  status/events/peek`, `workflow prefill` drafts for its asks and sign-offs, and `[Grimm update]`
-  wakeups work on it; `untrack <run>` releases it. `workflow steer <run> --reason R` asks to send it
+  status/events/peek` and `[Grimm update]` wakeups work on it; `untrack <run>` releases it (no more
+  reads or wakeups, and the page drops it). Tracking is the monitoring half of a link; `ctl attach`
+  (below) only puts an item's inline controls in the chat for the human, with no wakeups, reads or
+  input. A tracked run is one of the session's items already, so attaching or prefilling it adds
+  no `grimm_workflow_attachments` row, and an attachment of a run the session tracks is not shown
+  twice (`grimm_session_workflow_items` lists it once, `source = 'tracked'`; untracked, an earlier
+  attachment shows again). `workflow steer <run> --reason R` asks to send it
   input and cancel it: the link is `steer`/`pending` and the thread gets an inline Approve/Deny
   card (and a phone push; `ctl attach <run|link>` re-posts it) naming the session that steers it
   now. Only the signed-in human decides (`POST /api/grimm/sessions/{id}/run-links/{lid}/approve`
@@ -1805,7 +1873,8 @@ redeploy or a restart loses nothing.
   active `requested` or `steer` link per run) and downgrades the previous steerer, the requesting
   session included, to `watch`; denial leaves the link `watch`/`denied`, still read-only. Input
   (rate-limited, refused at a sign-off) and cancel need the active steer; Grimm never approves,
-  denies, answers asks or signs off.
+  denies, answers asks or signs off. A Grimm session's phone gets one push for a linked or
+  steered run's ask (Grimm's own); the board's push leaves that phone out until the link is released.
 - **The bus**: `intelligence grimm bus post --to <name|grimm|all>` posts as the calling agent (its
   `PASEO_AGENT_ID`, which must be an agent of an active session of the account on the host whose
   key made the call). A message to a worker goes straight into its session; one to `grimm` wakes
@@ -1866,6 +1935,17 @@ redeploy or a restart loses nothing.
   images, download).
 - **Transcripts** of Grimm sessions' agents are kept after Paseo archives the agents and after the
   session ends, so the thread and every worker's log stay readable in the UI and through `/api/sql`.
+- **Cross-session workflow actions (`ctl attach`, `ctl workflow prefill`, `ctl needs-you`)**: the
+  Grimm manager can attach (`intelligence grimm ctl attach <id>...`) or prefill
+  (`intelligence grimm ctl workflow prefill <id>`) **any** pending workflow proposal or waiting
+  clarification/sign-off/secret ask belonging to the same account—whether created by this session,
+  another Grimm session, a direct workflow run, email/voice-memo trigger, or external CLI/MCP.
+  `intelligence grimm ctl needs-you` (or `ctl workflow list --all`) lists everything waiting on the
+  human across the account. Attached external items are recorded in `grimm_workflow_attachments`,
+  exposed alongside session requests in `grimm_session_workflow_items`, and streamed live so inline
+  buttons and the pinned **Needs you** tray update everywhere as soon as an item is decided in any
+  session, tray, or workflow page. Approve, deny, edit, sign-off, answers, and secrets remain
+  strictly human-only in the browser and account-scoped.
 - **Ending a session** (`POST /api/grimm/sessions/{id}/archive` with `{"deleteWorktree": bool}`,
   or **End session** in the header): opening the confirm dialog inspects the session's worktree
   (`POST /api/grimm/sessions/{id}/worktree-diff`, which enqueues a `worktree_diff` host command
@@ -2467,7 +2547,12 @@ the account and enrollment routes, the host binaries and the streams (with a hos
 - `GET /api/hosts/{host}/commands/{id}`, optionally `?wait=30s` (at most 1m): the command, after
   waiting until it finishes or the wait is up (woken by its update, not polling). 404 for another
   account's host.
-- `GET /api/hosts`: the same, as JSON.
+- `GET /api/hosts`: the same, as JSON (including any per-host `admissionOverride`).
+- `PUT /api/hosts/{host}/admission` with optional `{"maxConcurrentRuns", "cpuPct", "memPct",
+  "memPeakPct", "loadPerCpu", "reservedMemoryBytes", "reservedCpus", "note"}`: sets per-host workflow
+  queue admission overrides without a redeploy (204; 400 on invalid bounds; 404 outside the
+  account; accepts browser session or host key bearer). `DELETE /api/hosts/{host}/admission` clears
+  the overrides so the host inherits global defaults again (204). Both re-check the queue immediately.
 - `POST /api/accounts` with `{"username", "password"}`: makes an account and signs the browser in
   (201); 409 for a taken username, 400 for one that cannot be used or a password under 12 characters.
 - `POST /api/session` with `{"username", "password"}`: signs a browser in (204, with the session
@@ -2638,7 +2723,8 @@ origin (another site's request is refused with 403), and those with a body must 
 - `POST /api/workflow-runs` with `{"workflowId", "input"}`: starts a run on the workflow's host
   (201, with its `Location`), or queues it while the host is near capacity; 400 for a workflow
   saved without one. Optional `"dependsOn"` (run or run-proposal UUIDs) and
-  `"dependencyCondition"` make it a dependent run (Dependencies, above).
+  `"dependencyCondition"` make it a dependent run (Dependencies, above); optional `"repo"` skips the
+  project finder (Explicit repository, above).
 - `POST /api/workflow-runs/{id}/start-anyway` with `{}`: a human browser session's override for a
   `dependency_blocked` run: marks its dependencies overridden and releases it (204; refused for any
   key or Grimm; 409 for a run that is not blocked).

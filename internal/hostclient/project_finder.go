@@ -156,11 +156,34 @@ func FindProject(ctx context.Context, task string, repoDirs []string) (string, s
 	return dir, reason, snaps
 }
 
+// extractTaskRepoPrefix extracts a leading "Repo: <path>" line from a task prompt, if present.
+func extractTaskRepoPrefix(task string) string {
+	for _, line := range strings.Split(task, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if len(trimmed) >= 5 && strings.EqualFold(trimmed[:5], "repo:") {
+			return strings.TrimSpace(trimmed[5:])
+		}
+		return ""
+	}
+	return ""
+}
+
 // MatchProjectSnapshot scores candidate snapshots against task using the repo slug, fresh origin
 // internal/ package paths and known component/dictation aliases, while respecting the deliverable work-product rule.
+// An explicit leading "Repo: <directory>" line that matches a candidate directory always wins.
 func MatchProjectSnapshot(task string, snaps []ProjectCandidateSnapshot) (string, string) {
 	if len(snaps) == 0 || strings.TrimSpace(task) == "" {
 		return "", ""
+	}
+	if explicit := extractTaskRepoPrefix(task); explicit != "" {
+		for _, s := range snaps {
+			if s.Directory == explicit {
+				return s.Directory, "explicit Repo: " + explicit
+			}
+		}
 	}
 	if looksLikeDeliverable(task) {
 		return "", ""

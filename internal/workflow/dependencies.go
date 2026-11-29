@@ -286,8 +286,14 @@ func loadProposalDependenciesTx(ctx context.Context, tx pgx.Tx, account int64, p
 
 // StartRunWithDependencies starts a run of workflowID with optional upstream run/proposal dependencies.
 func (e *Engine) StartRunWithDependencies(ctx context.Context, account int64, workflowID, input, host string, dependsOn []string, condition string) (string, error) {
+	return e.StartRunWithRepoAndDependencies(ctx, account, workflowID, input, host, "", dependsOn, condition)
+}
+
+// StartRunWithRepoAndDependencies starts a run of workflowID with an optional explicit repository
+// and optional upstream run/proposal dependencies.
+func (e *Engine) StartRunWithRepoAndDependencies(ctx context.Context, account int64, workflowID, input, host, repo string, dependsOn []string, condition string) (string, error) {
 	if len(dependsOn) == 0 {
-		return e.StartRun(ctx, account, workflowID, input, host)
+		return e.startRunWithRepo(ctx, account, workflowID, input, host, repo)
 	}
 	ctx, flushPushes := e.CollectPushes(ctx)
 	var id string
@@ -299,7 +305,7 @@ func (e *Engine) StartRunWithDependencies(ctx context.Context, account int64, wo
 		if err != nil {
 			return err
 		}
-		id, err = e.startRunWithDepsTx(ctx, tx, account, workflowID, input, host, time.Time{}, deps)
+		id, err = e.startRunWithDepsTx(ctx, tx, account, workflowID, input, host, repo, time.Time{}, deps)
 		return err
 	})
 	if err == nil {
@@ -478,19 +484,26 @@ func extractRequestedRepoPrefix(input string) string {
 	return ""
 }
 
-// requestedRepoForRunTx returns the explicit repository requested for a run (via Grimm's
-// grimm_workflow_runs.repo or a leading "Repo: <path>" line in input), or "".
+// requestedRepoForRunTx returns the explicit repository requested for a run (via r.RequestedRepo,
+// r.Repo, workflow_proposals.repo, Grimm's grimm_workflow_runs.repo, or a leading "Repo: <path>"
+// line in input), or "".
 func requestedRepoForRunTx(ctx context.Context, tx pgx.Tx, r run) (string, error) {
-	var grimmRepo string
-	err := tx.QueryRow(ctx, `SELECT coalesce(g.repo, '')
+	if repo := strings.TrimSpace(r.RequestedRepo); repo != "" {
+		return repo, nil
+	}
+	if repo := strings.TrimSpace(r.Repo); repo != "" {
+		return repo, nil
+	}
+	var propRepo string
+	err := tx.QueryRow(ctx, `SELECT coalesce(nullif(p.repo, ''), coalesce(g.repo, ''))
 		FROM workflow_proposals p
-		JOIN grimm_workflow_runs g ON g.proposal_id = p.id
+		LEFT JOIN grimm_workflow_runs g ON g.proposal_id = p.id
 		WHERE p.started_run_id = $1
-		LIMIT 1`, r.ID).Scan(&grimmRepo)
+		LIMIT 1`, r.ID).Scan(&propRepo)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return "", err
 	}
-	if repo := strings.TrimSpace(grimmRepo); repo != "" {
+	if repo := strings.TrimSpace(propRepo); repo != "" {
 		return repo, nil
 	}
 	return extractRequestedRepoPrefix(r.Input), nil
@@ -538,6 +551,8 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 			if !has {
 				return failStart(fmt.Sprintf("start-time validation failed: requested repository %s is not reported on host %s", requestedRepo, r.Host))
 			}
+			selected = true
+			repo = requestedRepo
 		}
 	case ProjectFixed:
 		selected = true
@@ -589,14 +604,22 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 		return err
 	}
 
-	var why string
+	var why, admitReason string
 	if r.Priority != PriorityImmediate {
-		why, err = e.room(ctx, tx, r.Host, r.ID, repo, estimate)
+		why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, repo, estimate, false)
 	} else {
-		why, err = e.hostAway(ctx, tx, r.Host)
+		why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, repo, estimate)
+		if why == "" {
+			admitReason = "immediate priority"
+		}
 	}
 	if err != nil {
 		return err
+	}
+	if why != "" {
+		admitReason = ""
+	} else if admitReason == "" {
+		admitReason = "normal"
 	}
 
 	r.Repo = repo
@@ -609,11 +632,14 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 		status = Queued
 	}
 	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, error = '', queue_reason = $3,
-		repo = $4, project_selected = $5, estimated_memory_bytes = $6, updated_at = $7 WHERE id = $1`,
-		r.ID, status, why, repo, selected, estimate, now); err != nil {
+		repo = $4, project_selected = $5, estimated_memory_bytes = $6, updated_at = $7, admission_reason = $8 WHERE id = $1`,
+		r.ID, status, why, repo, selected, estimate, now, admitReason); err != nil {
 		return err
 	}
 	r.Status = status
+	if why == "" {
+		e.logAdmissionStage(r.ID, r.Host, "dependencies_satisfied", admitReason)
+	}
 
 	if !overridden {
 		if err := e.event(ctx, tx, r, "dependencies_satisfied", nil, nil, "All upstream dependencies are satisfied."); err != nil {

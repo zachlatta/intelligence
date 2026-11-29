@@ -236,3 +236,15 @@ func TestProjectFinderPromptMarksSnapshotsThatCouldNotBeRefreshed(t *testing.T) 
 		t.Errorf("prompt does not mark the unrefreshed snapshot:\n%s", got)
 	}
 }
+
+func TestProjectFinderRespectsExplicitRepoPrefixOverBriefText(t *testing.T) {
+	_, intelCheckout, deskCheckout, _, _ := setupStaleIntelligenceRepo(t)
+	repos := []string{deskCheckout, intelCheckout}
+
+	// Brief mentions desk and deliverable words ("report"), but starts with explicit Repo: pointing to intelCheckout.
+	task := "Repo: " + intelCheckout + "\n\nWrite a report about the desk notes and fix desk notes in " + deskCheckout
+	got, reason, _ := FindProject(t.Context(), task, repos)
+	if got != intelCheckout {
+		t.Fatalf("FindProject(%q) = %q (reason %q), want %q", task, got, reason, intelCheckout)
+	}
+}

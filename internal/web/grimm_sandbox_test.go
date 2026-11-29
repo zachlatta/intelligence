@@ -45,10 +45,15 @@ func TestGrimmSandboxUIAndAPI(t *testing.T) {
 		`id="g-new-sandbox-image"`,
 		`data-sandbox="1"`,
 		`data-sandbox-image="intelligence-sandbox:latest"`,
+		// The host label says the sandbox is an option, not that every session runs in Docker.
+		`>host-1 (Docker sandbox available)</option>`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("GET /?new=1 missing %q", want)
 		}
+	}
+	if strings.Contains(body, " (Docker)</option>") {
+		t.Errorf("GET /?new=1 still labels a host %q", "(Docker)")
 	}
 
 	// Create a sandboxed session via API.

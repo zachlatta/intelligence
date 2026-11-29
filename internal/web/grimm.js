@@ -337,9 +337,9 @@ const S = {
   session: {}, workers: [], directives: [], quota: [],
   items: new Map(), nodes: new Map(), order: [], bus: [],
   workedOpen: new Map(), workedNodes: new Map(),
-  focus: null, focusTab: "updates", focusES: null, focusEntries: new Map(), focusWorker: null,
+  focus: null, focusTab: "updates", focusES: null, focusReconnectTimer: null, focusReconnectDelay: 1000, focusEntries: new Map(), focusWorker: null,
   focusTaskOpen: new Map(), focusBusOpen: new Set(), focusLogOpen: new Set(),
-  es: null, lastEventId: "", hiddenAt: 0,
+  es: null, lastEventId: "", hiddenAt: 0, reconnectTimer: null, reconnectDelay: 1000,
   optimistic: new Map(), optimisticWorking: false,
   mdTimers: new Map(), mdParsedText: new Map(), mdLastAt: new Map(),
   pinned: true, ready: false, gotThread: false, gotState: false, unseen: 0,
@@ -640,16 +640,14 @@ function reconcileWorkflowAttachments() {
     if (!msgs.length || !attaches.length) return;
     for (const a of attaches) {
       const d = a.it.data || {};
-      const pid = window.grimmRuns && typeof window.grimmRuns.itemKey === "function"
-        ? window.grimmRuns.itemKey(d)
-        : (d.proposalId || "");
-      if (!pid) continue;
+      const key = d.itemKey || d.proposalId || d.runId || "";
+      if (!key) continue;
       // Attach to the next manager message in this turn, or else the last one before it.
       const nextMsg = msgs.find((m) => m.idx > a.idx) || msgs[msgs.length - 1];
       if (!nextMsg) continue;
       mergedAttachIds.add(a.it.item_id);
       if (!byMsg.has(nextMsg.it.item_id)) byMsg.set(nextMsg.it.item_id, []);
-      byMsg.get(nextMsg.it.item_id).push({ proposalId: pid, note: a.it.body || "" });
+      byMsg.get(nextMsg.it.item_id).push({ itemKey: key, proposalId: d.proposalId || "", runId: d.runId || "", note: a.it.body || "" });
     }
   };
   for (let i = 0; i < S.order.length; i++) {
@@ -1435,9 +1433,23 @@ function openFocus(name) {
   if (matchMedia("(max-width: 780px)").matches) setTab("team");
   setFocusTab("updates");
   renderFocusHead();
+  if (S.focusReconnectTimer) { clearTimeout(S.focusReconnectTimer); S.focusReconnectTimer = null; }
   if (S.focusES) S.focusES.close();
   const es = new EventSource(`/api/grimm/sessions/${S.id}/workers/${encodeURIComponent(name)}/stream`);
   S.focusES = es;
+  es.onopen = () => { S.focusReconnectDelay = 1000; };
+  es.onerror = () => {
+    if (S.focusES !== es || S.focus !== name) return;
+    if (es.readyState === 2) {
+      const delay = S.focusReconnectDelay;
+      S.focusReconnectDelay = Math.min(S.focusReconnectDelay * 2, 15000);
+      if (S.focusReconnectTimer) clearTimeout(S.focusReconnectTimer);
+      S.focusReconnectTimer = setTimeout(() => {
+        S.focusReconnectTimer = null;
+        if (S.focus === name) openFocus(name);
+      }, delay);
+    }
+  };
   es.addEventListener("worker", (e) => { S.focusWorker = JSON.parse(e.data); if (S.focusTab !== "log") renderFocusBody(); });
   es.addEventListener("entries", (e) => {
     const d = JSON.parse(e.data);
@@ -1451,6 +1463,7 @@ function openFocus(name) {
 }
 function closeFocus() {
   S.focus = null; $("#g-focus").hidden = true;
+  if (S.focusReconnectTimer) { clearTimeout(S.focusReconnectTimer); S.focusReconnectTimer = null; }
   closeFocusMenu();
   if (S.focusES) { S.focusES.close(); S.focusES = null; }
 }
@@ -1581,6 +1594,15 @@ function tickTimes() {
 }
 
 // ---------- the stream ----------
+function scheduleReconnect() {
+  if (S.reconnectTimer) return;
+  const delay = S.reconnectDelay;
+  S.reconnectDelay = Math.min(S.reconnectDelay * 2, 15000);
+  S.reconnectTimer = setTimeout(() => {
+    S.reconnectTimer = null;
+    connect(S.lastEventId);
+  }, delay);
+}
 let reconcileInFlight = false;
 let reconcileQueued = false;
 async function reconcileThread() {
@@ -1618,6 +1640,7 @@ async function reconcileThread() {
 }
 
 function connect(resumeId) {
+  if (S.reconnectTimer) { clearTimeout(S.reconnectTimer); S.reconnectTimer = null; }
   if (S.es) { S.es.close(); S.es = null; }
   const qs = resumeId ? `?lastEventId=${encodeURIComponent(resumeId)}` : "";
   const es = new EventSource(`/api/grimm/sessions/${S.id}/stream${qs}`);
@@ -1626,6 +1649,7 @@ function connect(resumeId) {
   const track = (e) => { if (e && e.lastEventId) S.lastEventId = e.lastEventId; };
   let openedOnce = false;
   es.onopen = () => {
+    S.reconnectDelay = 1000;
     if (hdrBar) hdrBar.classList.remove("is-disconnected");
     if (openedOnce || (resumeId && S.items.size > 0)) {
       reconcileThread();
@@ -1633,7 +1657,13 @@ function connect(resumeId) {
     openedOnce = true;
   };
   es.onerror = () => {
+    if (S.es !== es) return;
     if (hdrBar) hdrBar.classList.add("is-disconnected");
+    // EventSource permanently closes (readyState === 2) on 502/503/504 during a deploy;
+    // reconnect automatically with backoff, preserving S.lastEventId so nothing is duplicated or lost.
+    if (es.readyState === 2) {
+      scheduleReconnect();
+    }
   };
   es.addEventListener("state", (e) => {
     track(e);
@@ -2304,6 +2334,12 @@ function bindSession() {
     }
     reconcileThread();
   });
+  window.addEventListener("online", () => {
+    if (!S.es || S.es.readyState === 2) {
+      S.reconnectDelay = 1000;
+      connect(S.lastEventId);
+    }
+  });
   window.addEventListener("pageshow", (e) => {
     if (e && e.persisted) {
       connect(S.lastEventId);
@@ -2763,8 +2799,14 @@ function renderPhonePushPrompt(mode, vapidKey) {
   }
 }
 
+function isAndroidNativeApp() {
+  const ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
+  return /IntelligenceAndroid\//i.test(ua);
+}
+
 async function initGrimmPush() {
   if (!root || !S.id || typeof navigator === "undefined" || typeof window === "undefined") return;
+  if (isAndroidNativeApp()) return;
   const vapidKey = root.dataset?.vapid || "";
   const phoneNotifyOn = root.dataset?.phoneNotify !== "false";
   const dismissed = (() => { try { return sessionStorage.getItem("intelligence.pushPromptDismissed") === "1"; } catch { return false; } })();

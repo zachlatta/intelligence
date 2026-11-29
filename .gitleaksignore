@@ -1,0 +1,2 @@
+# False positive: fake bad-bearer test fixture in TestMarkingAHostIntermittentWithAHostKey.
+69bc56d1463b18c9da58a8fdc3327f2fae1b3a7f:internal/web/intermittent_host_test.go:generic-api-key:398

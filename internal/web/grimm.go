@@ -1009,7 +1009,7 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 			if err := sendRows("bus", busQ, &lastBus, 150); err != nil {
 				return err
 			}
-			if err := grimmSendWorkflowRuns(ctx, v.pool, w, flusher, id, &lastWFRuns); err != nil {
+			if err := grimmSendWorkflowRuns(ctx, v.pool, w, flusher, id, cursorID(), &lastWFRuns); err != nil {
 				return err
 			}
 			if withHosts {
@@ -1037,7 +1037,7 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 			case <-agentsWake:
 				what = readState
 			case <-hostResWake:
-				if err := writeSSE(w, flusher, "host_resources", "", map[string]any{"host": host}); err != nil {
+				if err := writeSSE(w, flusher, "host_resources", cursorID(), map[string]any{"host": host}); err != nil {
 					return
 				}
 				continue
@@ -1049,7 +1049,7 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 			case <-transcripts:
 				what = readThread
 			case <-wfRuns:
-				if err := grimmSendWorkflowRuns(ctx, v.pool, w, flusher, id, &lastWFRuns); err != nil {
+				if err := grimmSendWorkflowRuns(ctx, v.pool, w, flusher, id, cursorID(), &lastWFRuns); err != nil {
 					return
 				}
 				if err := follow(); err != nil {

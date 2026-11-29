@@ -118,19 +118,29 @@ func (a *app) grimmWorkflowPrefillDismiss(v viewer) http.HandlerFunc {
 	}
 }
 
-// notifyGrimmProposal wakes the Grimm session's SSE stream and supervisor if proposalID belongs
-// to a Grimm session. Best-effort after a proposal decision commits.
+// notifyGrimmProposal wakes every Grimm session's SSE stream and supervisor that requested
+// or attached proposalID. Best-effort after a proposal decision or withdrawal commits.
 func (a *app) notifyGrimmProposal(ctx context.Context, proposalID string) {
-	var sessionID string
-	if err := a.cfg.DB.QueryRow(ctx, `SELECT session_id::text FROM grimm_workflow_runs WHERE proposal_id = $1`, proposalID).Scan(&sessionID); err != nil {
+	rows, err := a.cfg.DB.Query(ctx, `SELECT DISTINCT session_id::text FROM (
+		SELECT session_id FROM grimm_workflow_runs WHERE proposal_id = $1
+		UNION
+		SELECT session_id FROM grimm_workflow_attachments WHERE proposal_id = $1
+	) s`, proposalID)
+	if err != nil {
 		return
 	}
-	_, _ = a.cfg.DB.Exec(ctx, fleet.NotifySQL, fleet.GrimmTopic(sessionID))
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil || len(ids) == 0 {
+		return
+	}
+	for _, sid := range ids {
+		_, _ = a.cfg.DB.Exec(ctx, fleet.NotifySQL, fleet.GrimmTopic(sid))
+	}
 	_, _ = a.cfg.DB.Exec(ctx, fleet.NotifySQL, fleet.GrimmTopic(""))
 }
 
-// grimmFollowWorkflowRuns subscribes to fleet.WorkflowRunTopic for each started run linked to
-// session id so the Grimm SSE stream updates live as the workflow run progresses.
+// grimmFollowWorkflowRuns subscribes to fleet.WorkflowRunTopic for each started run linked or
+// attached to session id so the Grimm SSE stream updates live as the workflow run progresses.
 func (a *app) grimmFollowWorkflowRuns(ctx context.Context, p *pgxpool.Pool, sessionID string, subs map[string]func(), out chan struct{}) error {
 	ids, err := grimmFollowedRunIDs(ctx, p, sessionID)
 	if err != nil {
@@ -148,25 +158,21 @@ func (a *app) grimmFollowWorkflowRuns(ctx context.Context, p *pgxpool.Pool, sess
 	return nil
 }
 
-// grimmShownLinks is which of a session's grimm_workflow_run_status rows its page shows: every run
-// it requested (released or not, so its proposal cards stay), and the runs it tracks or asked to
-// steer until it releases them.
-const grimmShownLinks = `(mode = 'requested' OR link_status <> 'released')`
-
-// grimmFollowedRunIDs are the started runs the session's page follows live.
+// grimmFollowedRunIDs are the started runs the session's page follows live: those of
+// grimm_session_workflow_items, which leaves out runs the session tracked and then released.
 func grimmFollowedRunIDs(ctx context.Context, p *pgxpool.Pool, sessionID string) ([]string, error) {
-	rows, err := p.Query(ctx, `SELECT run_id::text FROM grimm_workflow_run_status
-		WHERE session_id = $1 AND run_id IS NOT NULL AND `+grimmShownLinks, sessionID)
+	rows, err := p.Query(ctx, `SELECT DISTINCT run_id::text FROM grimm_session_workflow_items WHERE session_id = $1 AND run_id IS NOT NULL`, sessionID)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
-// grimmSendWorkflowRuns reads the session's grimm_workflow_run_status rows through the viewer's
+// grimmSendWorkflowRuns reads the session's grimm_session_workflow_items rows (its own requests,
+// the runs it tracks or steers, and attached external account items) through the viewer's
 // read-only pool and pushes a `workflow_runs` SSE event when anything changed.
-func grimmSendWorkflowRuns(ctx context.Context, p *pgxpool.Pool, w http.ResponseWriter, flusher http.Flusher, sessionID string, last *string) error {
-	items, err := grimmJSON(ctx, p, `SELECT to_jsonb(r) FROM grimm_workflow_run_status r WHERE r.session_id = $1 AND `+grimmShownLinks+` ORDER BY r.created_at`, sessionID)
+func grimmSendWorkflowRuns(ctx context.Context, p *pgxpool.Pool, w http.ResponseWriter, flusher http.Flusher, sessionID, eventID string, last *string) error {
+	items, err := grimmJSON(ctx, p, `SELECT to_jsonb(r) FROM grimm_session_workflow_items r WHERE r.session_id = $1 ORDER BY r.created_at`, sessionID)
 	if err != nil {
 		return err
 	}
@@ -175,5 +181,5 @@ func grimmSendWorkflowRuns(ctx context.Context, p *pgxpool.Pool, w http.Response
 		return nil
 	}
 	*last = string(b)
-	return writeSSE(w, flusher, "workflow_runs", "", json.RawMessage(b))
+	return writeSSE(w, flusher, "workflow_runs", eventID, json.RawMessage(b))
 }

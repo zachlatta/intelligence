@@ -179,7 +179,7 @@ func TestTrackRunTheSessionDidNotPropose(t *testing.T) {
 	if err := r.d.Owner.QueryRow(ctx, `SELECT ask_prefill->>'reply_text' FROM grimm_workflow_run_status WHERE session_id = $1 AND run_id = $2`, sid, runID).Scan(&reply); err != nil || reply != "Use the existing OAuth provider" {
 		t.Fatalf("ask_prefill = %q, %v", reply, err)
 	}
-	if got := r.one(`SELECT count(*) FROM grimm_workflow_prefills WHERE session_id = $1 AND proposal_id IS NULL AND link_id IS NOT NULL`, sid); got != int64(1) {
+	if got := r.one(`SELECT count(*) FROM grimm_workflow_prefills WHERE session_id = $1 AND proposal_id IS NULL AND run_id = $2`, sid, runID); got != int64(1) {
 		t.Fatalf("link prefills = %v", got)
 	}
 	_, err = r.call("mgr-a", Call{Verb: "workflow", Args: []string{"reply", runID}, Text: "Use OAuth"})
@@ -464,7 +464,9 @@ func TestRunLinkSchema(t *testing.T) {
 	r.exec(`INSERT INTO grimm_workflow_runs (session_id, account_id, run_id, mode, link_status) VALUES ($1, $2, $3, 'steer', 'active')`, a, r.acct, runID)
 	bad("a second active steerer", `UPDATE grimm_workflow_runs SET mode = 'steer' WHERE session_id = $1 AND run_id = $2`, b, runID)
 	r.exec(`UPDATE grimm_workflow_runs SET mode = 'steer', link_status = 'pending' WHERE session_id = $1 AND run_id = $2`, b, runID)
-	bad("a prefill without a link", `INSERT INTO grimm_workflow_prefills (session_id, account_id, target_kind) VALUES ($1, $2, 'ask')`, b, r.acct)
+	bad("an ask prefill without a run or proposal", `INSERT INTO grimm_workflow_prefills (session_id, account_id, target_kind) VALUES ($1, $2, 'ask')`, b, r.acct)
+	// A tracked run's ask prefill is keyed by session and run, with no proposal.
+	r.exec(`INSERT INTO grimm_workflow_prefills (session_id, account_id, run_id, target_kind, ask_event_id) VALUES ($1, $2, $3, 'ask', 1)`, b, r.acct, runID)
 }
 
 // boardPushSpy records the workflow engine's own pushes and which subscriptions each one skipped.
@@ -527,6 +529,10 @@ func TestTrackedRunAskSkipsTheGrimmPhoneInTheBoardPush(t *testing.T) {
 	if n != 1 || !slices.Contains(ex, sub) {
 		t.Fatalf("board ask push excluded %v (%d pushes), want the tracking session's phone %s", ex, n, sub)
 	}
+	// Nor does the board record its own chat bubble for the tracked run: Grimm's covers it.
+	if got := r.one(`SELECT count(*) FROM notification_events WHERE conversation_id = $1`, "workflow-"+runID); got != int64(0) {
+		t.Fatalf("standalone bubble events for a tracked run = %v", got)
+	}
 
 	if _, err := r.call("mgr-a", Call{Verb: "workflow", Args: []string{"untrack", runID}}); err != nil {
 		t.Fatal(err)
@@ -539,5 +545,8 @@ func TestTrackedRunAskSkipsTheGrimmPhoneInTheBoardPush(t *testing.T) {
 	}
 	if ex, n := spy.last(); n != 2 || slices.Contains(ex, sub) {
 		t.Fatalf("after untrack the board ask push excluded %v (%d pushes), want the phone included", ex, n)
+	}
+	if got := r.one(`SELECT count(*) FROM notification_events WHERE conversation_id = $1`, "workflow-"+runID); got != int64(1) {
+		t.Fatalf("standalone bubble events after untrack = %v, want 1", got)
 	}
 }

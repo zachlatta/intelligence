@@ -111,6 +111,83 @@ func grimmPhonePushSubs(ctx context.Context, tx pgx.Tx, runID string) []string {
 	return subs
 }
 
+// activeGrimmSessionStatus reports whether runID is linked to an active Grimm session (requested,
+// tracked or steered, until released), and
+// whether that session's account has grimm_phone_notifications enabled (in which case Grimm itself
+// emits the conversation bubble event).
+func activeGrimmSessionStatus(ctx context.Context, tx pgx.Tx, runID string) (linked, grimmBubbleEnabled bool, err error) {
+	err = tx.QueryRow(ctx, `SELECT
+		EXISTS (
+			SELECT 1
+			FROM grimm_workflow_runs g
+			LEFT JOIN workflow_proposals p ON p.id = g.proposal_id
+			JOIN grimm_sessions s ON s.id = g.session_id AND s.status = 'active'
+			WHERE coalesce(g.run_id, p.started_run_id) = $1::uuid AND g.link_status <> 'released'
+		),
+		EXISTS (
+			SELECT 1
+			FROM grimm_workflow_runs g
+			LEFT JOIN workflow_proposals p ON p.id = g.proposal_id
+			JOIN grimm_sessions s ON s.id = g.session_id AND s.status = 'active'
+			JOIN accounts a ON a.id = s.account_id AND a.grimm_phone_notifications = true
+			WHERE coalesce(g.run_id, p.started_run_id) = $1::uuid AND g.link_status <> 'released'
+		)`, runID).Scan(&linked, &grimmBubbleEnabled)
+	return linked, grimmBubbleEnabled, err
+}
+
+// recordRunNotification records a standalone workflow bubble event unless the run is linked to an
+// active Grimm session. It returns true ONLY when a bubble event will be emitted (either recorded
+// here cleanly, or delegated to Grimm with grimm_phone_notifications enabled), so callers know
+// whether it is safe to suppress duplicate Android Chrome Web Push. It works in a savepoint, so a
+// failed lookup or insert is logged and rolled back without aborting the caller's transaction.
+func (e *Engine) recordRunNotification(ctx context.Context, tx pgx.Tx, accountID int64, runID, kind, label string, msg webpush.Message) bool {
+	if accountID == 0 {
+		return false
+	}
+	sp, err := tx.Begin(ctx)
+	if err != nil {
+		log.Printf("workflow notification event (%s): savepoint: %v", kind, err)
+		return false
+	}
+	emitted, err := e.recordRunNotificationIn(ctx, sp, accountID, runID, kind, label, msg)
+	if err == nil {
+		err = sp.Commit(ctx)
+	}
+	if err != nil {
+		_ = sp.Rollback(ctx)
+		log.Printf("workflow notification event (%s): %v", kind, err)
+		return false
+	}
+	return emitted
+}
+
+func (e *Engine) recordRunNotificationIn(ctx context.Context, tx pgx.Tx, accountID int64, runID, kind, label string, msg webpush.Message) (bool, error) {
+	linked, grimmBubbleEnabled, err := activeGrimmSessionStatus(ctx, tx, runID)
+	if err != nil {
+		return false, err
+	}
+	if linked {
+		return grimmBubbleEnabled, nil
+	}
+	convTitle := strings.TrimSpace(label)
+	if convTitle == "" {
+		convTitle = "Workflow run"
+	}
+	if _, err := webpush.RecordEvent(ctx, tx, accountID, webpush.NotificationEvent{
+		Kind:              kind,
+		ConversationID:    "workflow-" + runID,
+		ConversationTitle: clipRunes(convTitle, 60),
+		Title:             msg.Title,
+		Body:              msg.Body,
+		URL:               msg.URL,
+		Tag:               msg.Tag,
+		CreatedAt:         e.Now(),
+	}); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func runPushLabel(summary, title string) string {
 	if s := strings.TrimSpace(summary); s != "" {
 		return s

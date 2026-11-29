@@ -332,11 +332,14 @@ func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 			if r.ResumePrompt != "" {
 				text += "\n\nWhile you were waiting, the following additional message(s) arrived for this run:" + r.ResumePrompt
 			}
-			var why string
+			var why, admitReason string
 			if r.skipsQueue() {
-				why, err = e.hostAway(ctx, tx, r.Host)
+				why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory)
+				if why == "" {
+					admitReason = r.skipReason()
+				}
 			} else {
-				why, err = e.roomFor(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory, true)
+				why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory, true)
 			}
 			if err != nil {
 				return err
@@ -362,6 +365,9 @@ func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 				r.Status = Queued
 				r.ResumeQueuedAt = &now
 				return e.refreshActivity(ctx, tx, r)
+			}
+			if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "model_quota_resume", admitReason); err != nil {
+				return err
 			}
 			afterCmd, err := e.cancelOrAwaitPark(ctx, tx, r.ParkCommand)
 			if err != nil {

@@ -42,19 +42,22 @@ A message, task or rule is the rest of the line, - for stdin, or --file PATH.
   ctl workflow request --workflow <id|name> [--summary S] [--host H] [--replaces <proposal-id>] [--repo <path>] [--after <run-or-proposal-id>]... [--after-condition on_success|on_any_finish] <input>|-
                                          --host runs it on host H instead of the workflow's (--repo: its path on H); --after waits for upstream run/proposal(s)
   ctl workflow withdraw <proposal-id> --reason <why>
-  ctl workflow list | status <proposal-or-run-id>
+  ctl workflow list [--all] | status <proposal-or-run-id>
+                                         --all lists everything waiting on the human across all sessions & workflows
+  ctl needs-you                          list every pending proposal and waiting ask/sign-off/secret in this account (alias: ctl workflow needs-you)
   ctl workflow events <run> [--since <event-id>] [--limit N]
   ctl workflow peek <run> [--agent orchestrator|<id>] [--lines N]
   ctl workflow input <run> <text>|-      send guidance to a queued, starting, running or stalled linked run
   ctl workflow prefill <proposal|run> [--summary S] [--repo R] [--host H] [--recommend approve|send_back|answer|deny] [--note why] [<text>|-]
-                                         suggest edits on a pending proposal or draft an answer/recommendation for a waiting ask (human reviews & acts)
+                                         suggest edits on any account pending proposal or draft an answer/recommendation for any waiting ask (human reviews & acts)
   ctl workflow track <run>               follow a run this session did not request, read-only: status, events, peek,
                                          prefill and [Grimm update]s (no approval needed; several sessions may track a run)
   ctl workflow untrack <run>             stop following a run (and steering it, if this session did)
   ctl workflow steer <run> [--reason R]  ask the human to let this session send input to and cancel a run (inline
                                          Approve/Deny card; approval hands the run over from any session steering it)
   ctl attach <proposal|run|link>... [--attach <id>] [--note why]
-                                         attach inline action controls in chat for pending proposals, waiting asks, sign-offs, or steer requests (alias: ctl workflow attach)
+                                         attach inline action controls in chat for any account pending proposal, waiting ask, sign-off,
+                                         secret, or this session's pending steer request (alias: ctl workflow attach)
   ctl workflow cancel <run> --why <reason>
   bus read [--limit N] [--mine]          the shared message board
   bus show <id>                          one bus message in full (#N from a wakeup)
@@ -154,6 +157,7 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 	var afterIDs []string
 	var artifacts []string
 	mine := false
+	allFlag := false
 	rest := args[2:]
 	if group == "ctl" && verb == "--state-dir" && len(args) > 3 {
 		verb, rest = args[3], args[4:]
@@ -238,6 +242,8 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 		switch {
 		case a == "--mine":
 			mine = true
+		case a == "--all":
+			allFlag = true
 		case a == "-":
 			dash = true
 		case strings.HasPrefix(a, "--"):
@@ -247,6 +253,7 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 		}
 	}
 	c.Since = since
+	c.All = allFlag
 	c.After = afterIDs
 	readText := func(from int, maxBytes int64) (string, error) {
 		switch {
@@ -313,6 +320,9 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 		default:
 			return c, errors.New("directive list | add <rule> | remove <n>")
 		}
+	case "ctl needs-you":
+		c.Verb = "workflow"
+		c.Args = []string{"needs-you"}
 	case "ctl attach":
 		c.Verb = "attach"
 		ids := make([]string, 0, len(attachIDs)+len(pos))
@@ -329,7 +339,7 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 		}
 		c.Args = pos[:1]
 		switch pos[0] {
-		case "catalog", "list":
+		case "catalog", "list", "needs-you":
 		case "request":
 			if strings.TrimSpace(c.Workflow) == "" {
 				return c, errors.New("workflow request needs --workflow <id|name>")

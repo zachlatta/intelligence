@@ -149,7 +149,7 @@ func TestGrimmSteerRequestIsApprovedOnlyInTheBrowser(t *testing.T) {
 		}
 		w := httptest.NewRecorder()
 		last := ""
-		if err := grimmSendWorkflowRuns(ctx, d.Owner, w, w, created.ID, &last); err != nil {
+		if err := grimmSendWorkflowRuns(ctx, d.Owner, w, w, created.ID, "", &last); err != nil {
 			t.Fatal(err)
 		}
 		return followed, w.Body.String()

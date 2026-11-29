@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
 // hireSlow hires name and lets its agent take startedAfter to come up, as devbox-subscriptions
@@ -18,6 +20,18 @@ func (r *rig) hireSlow(id, name, agent string, startedAfter time.Duration) {
 	r.later(startedAfter)
 	r.succeed(c, `{"agentId":"`+agent+`"}`)
 	r.reconcile(id) // worker_started
+}
+
+// refreshFindsItGone answers the supervisor's refresh_agent, sent before it marks a missing worker
+// gone, as a host that has no such agent does.
+func (r *rig) refreshFindsItGone(id, agent string) {
+	r.t.Helper()
+	ref := r.take(hostclient.RefreshAgentKind)
+	if ref.Args["agentId"] != agent {
+		r.t.Fatalf("refresh_agent args = %+v, want agentId %s", ref.Args, agent)
+	}
+	r.exec(`UPDATE commands SET status = 'failed', result = '{"agentGone":true}', error = 'Agent not found: `+agent+`', finished_at = now() WHERE id = $1`, ref.ID)
+	r.reconcile(id)
 }
 
 func (r *rig) events(kind string) int64 {
@@ -44,9 +58,14 @@ func TestASlowStartingWorkerIsNotMarkedGone(t *testing.T) {
 	if got := r.one(`SELECT status FROM grimm_workers WHERE name = 'devbox'`); got != "running" {
 		t.Fatalf("50 s after it started, devbox is %v, want running", got)
 	}
-	// a worker the host never lists is still found gone, once the grace from its start ends
+	if n := r.events("worker_resuming"); n != 0 {
+		t.Fatalf("worker_resuming fired %d times within the grace from its start", n)
+	}
+	// a worker the host never lists is still found gone, once the grace from its start ends and
+	// a refresh finds no such agent
 	r.later(15 * time.Second)
 	r.reconcile(id)
+	r.refreshFindsItGone(id, "w1")
 	if got := r.one(`SELECT status FROM grimm_workers WHERE name = 'devbox'`); got != "archived" {
 		t.Fatalf("65 s after it started and never listed, devbox is %v, want archived", got)
 	}
@@ -61,6 +80,7 @@ func (r *rig) gone(id, name, agent string) {
 	r.hireSlow(id, name, agent, time.Second)
 	r.later(61 * time.Second)
 	r.reconcile(id)
+	r.refreshFindsItGone(id, agent)
 	if got := r.one(`SELECT status FROM grimm_workers WHERE name = $1`, name); got != "archived" {
 		r.t.Fatalf("%s is %v, want archived (gone)", name, got)
 	}

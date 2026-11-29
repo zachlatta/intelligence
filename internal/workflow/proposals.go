@@ -25,6 +25,9 @@ type ProposalRequest struct {
 	RunID       string         `json:"runId,omitempty"`
 	// Host is the host a run proposal's run starts on, one of the account's ("": the workflow's).
 	Host string `json:"host,omitempty"`
+	// Repo is an optional explicit repository directory on the target host for a run proposal.
+	// When set, match-mode workflows skip the project finder and start directly in this repository.
+	Repo string `json:"repo,omitempty"`
 	// DependsOn lists upstream run or proposal UUIDs this run proposal waits on after approval.
 	DependsOn []string `json:"dependsOn,omitempty"`
 	// DependencyCondition is "on_success" (default) or "on_any_finish".
@@ -122,6 +125,15 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 			return "", bad("%q is not a host's name", r.Host)
 		}
 	}
+	r.Repo = strings.TrimSpace(r.Repo)
+	if r.Repo != "" {
+		if r.Operation != "run" {
+			return "", bad("repo is only supported for run proposals")
+		}
+		if strings.ContainsRune(r.Repo, 0) {
+			return "", bad("repo cannot contain a NUL character")
+		}
+	}
 	if r.Operation == "delete" || r.Operation == "run" {
 		if r.Workflow != nil {
 			return "", bad("%s takes no workflow", r.Operation)
@@ -207,6 +219,25 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 					}
 				}
 			}
+			if r.Repo != "" {
+				norm := before.Definition.normalized()
+				if norm.Project.Mode == ProjectMap {
+					return bad("mapped project workflows do not accept an explicit repo")
+				}
+				if norm.Project.Mode == ProjectMatch && len(r.DependsOn) == 0 {
+					targetHost := before.Definition.Host
+					if r.Host != "" {
+						targetHost = r.Host
+					}
+					var has bool
+					if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM host_repositories WHERE host = $1 AND directory = $2)", targetHost, r.Repo).Scan(&has); err != nil {
+						return err
+					}
+					if !has {
+						return bad("host %s has not reported the repository %s", targetHost, r.Repo)
+					}
+				}
+			}
 			copy := *before
 			r.Workflow = &copy
 		}
@@ -225,8 +256,8 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 				return err
 			}
 		}
-		if err := tx.QueryRow(ctx, `INSERT INTO workflow_proposals(account_id,proposer,operation,workflow_id,summary,before_state,proposed_state,created_at,expires_at,proposed_by,run_id,replaces_id,input,host)
-   VALUES($1,$2,$3,NULLIF($4,'')::uuid,$5,$6,$7,$8::timestamptz,$8::timestamptz+interval '7 days',$9,$10,NULLIF($11,'')::uuid,$12,$13) RETURNING id::text`, account, proposer, r.Operation, r.WorkflowID, r.Summary, b, p, e.Now(), r.ProposedBy, r.RunID, r.ReplacesID, r.Input, r.Host).Scan(&id); err != nil {
+		if err := tx.QueryRow(ctx, `INSERT INTO workflow_proposals(account_id,proposer,operation,workflow_id,summary,before_state,proposed_state,created_at,expires_at,proposed_by,run_id,replaces_id,input,host,repo)
+   VALUES($1,$2,$3,NULLIF($4,'')::uuid,$5,$6,$7,$8::timestamptz,$8::timestamptz+interval '7 days',$9,$10,NULLIF($11,'')::uuid,$12,$13,$14) RETURNING id::text`, account, proposer, r.Operation, r.WorkflowID, r.Summary, b, p, e.Now(), r.ProposedBy, r.RunID, r.ReplacesID, r.Input, r.Host, r.Repo).Scan(&id); err != nil {
 			return err
 		}
 		if len(deps) > 0 {
@@ -292,12 +323,12 @@ func (e *Engine) DecideWithReason(ctx context.Context, account int64, id, action
 		if err := lockWorkflowAccount(ctx, tx, account); err != nil {
 			return err
 		}
-		var status, operation, input, host string
+		var status, operation, input, host, repo string
 		var wid *string
 		var before, proposed, after []byte
 		var expired bool
-		err := tx.QueryRow(ctx, `SELECT status,workflow_id::text,before_state,proposed_state,after_state,expires_at <= $3,operation,input,host
-   FROM workflow_proposals WHERE id=$1 AND account_id=$2 FOR UPDATE`, id, account, e.Now()).Scan(&status, &wid, &before, &proposed, &after, &expired, &operation, &input, &host)
+		err := tx.QueryRow(ctx, `SELECT status,workflow_id::text,before_state,proposed_state,after_state,expires_at <= $3,operation,input,host,repo
+   FROM workflow_proposals WHERE id=$1 AND account_id=$2 FOR UPDATE`, id, account, e.Now()).Scan(&status, &wid, &before, &proposed, &after, &expired, &operation, &input, &host, &repo)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -368,7 +399,14 @@ func (e *Engine) DecideWithReason(ctx context.Context, account int64, id, action
 			if len(deps) == 0 && verifyErr != nil {
 				return verifyErr
 			}
-			run, err := e.startRunWithDepsTx(ctx, tx, account, *wid, input, host, time.Time{}, deps)
+			if strings.TrimSpace(repo) == "" {
+				var grimmRepo string
+				if err := tx.QueryRow(ctx, `SELECT coalesce(repo, '') FROM grimm_workflow_runs WHERE proposal_id = $1`, id).Scan(&grimmRepo); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+					return err
+				}
+				repo = strings.TrimSpace(grimmRepo)
+			}
+			run, err := e.startRunWithDepsTx(ctx, tx, account, *wid, input, host, repo, time.Time{}, deps)
 			if err != nil {
 				return err
 			}

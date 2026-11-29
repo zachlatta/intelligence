@@ -33,6 +33,8 @@ type Engine struct {
 	Changes *fleet.Changes
 	// Limits are when a host is too busy to start another run: a new run queues (queue.go).
 	Limits Limits
+	// Logf records admission decisions and background events; defaults to log.Printf when nil.
+	Logf func(format string, args ...any)
 	// Notify, when set, sends phone notifications through PDW for runs belonging to NotifyAccount:
 	// when an answer-expected run fails, and at most one host-level notice when runs on a host
 	// wait on model quota past ModelQuotaAlertAfter (default 30 minutes).
@@ -469,6 +471,7 @@ func hasFixedDirectory(ctx context.Context, tx pgx.Tx, d Definition, host string
 type run struct {
 	ContinuedRun                                 string
 	ID, Host, Title, Input, Status, Repo, Branch string
+	RequestedRepo                                string // explicit repo requested for the run; preserved across retries
 	WorkflowID                                   string
 	Account                                      int64
 	Step                                         int
@@ -494,9 +497,17 @@ type run struct {
 // selection and start retries: it was started by hand (Start now), or its priority is immediate.
 func (r run) skipsQueue() bool { return r.StartedByHand || r.Priority == PriorityImmediate }
 
+// skipReason is the admission reason of a run that skips the queue (skipsQueue).
+func (r run) skipReason() string {
+	if r.StartedByHand {
+		return "started by hand"
+	}
+	return "immediate priority"
+}
+
 func (r run) vars() Vars { return Vars{Run: r.ID, Input: r.Input, Repo: r.Repo, Branch: r.Branch} }
 
-const runSelect = `SELECT r.id::text, r.host, r.title, r.input, r.status, r.repo, r.branch, r.account_id, r.step, r.workspace_id,
+const runSelect = `SELECT r.id::text, r.host, r.title, r.input, r.status, r.repo, r.branch, r.requested_repo, r.account_id, r.step, r.workspace_id,
 	r.project_agent_id, r.orchestrator_id, r.project_command::text, w.name, v.definition, r.start_retry_at, r.start_retries,
 	r.estimated_memory_bytes, r.project_selected, r.started_by_hand, r.answer_expected, r.priority, r.workflow_id::text, coalesce(r.continued_run_id::text,''), r.host_chosen,
 	r.park_command::text, r.resume_queued_at, r.resume_prompt, r.resume_event_id
@@ -505,7 +516,7 @@ const runSelect = `SELECT r.id::text, r.host, r.title, r.input, r.status, r.repo
 func scanRun(row pgx.Row) (run, error) {
 	var r run
 	var def []byte
-	err := row.Scan(&r.ID, &r.Host, &r.Title, &r.Input, &r.Status, &r.Repo, &r.Branch, &r.Account, &r.Step, &r.WorkspaceID,
+	err := row.Scan(&r.ID, &r.Host, &r.Title, &r.Input, &r.Status, &r.Repo, &r.Branch, &r.RequestedRepo, &r.Account, &r.Step, &r.WorkspaceID,
 		&r.ProjectAgent, &r.Orchestrator, &r.ProjectCommand, &r.Name, &def, &r.StartRetryAt, &r.StartRetries, &r.EstimatedMemory, &r.ProjectSelected, &r.StartedByHand, &r.AnswerExpected, &r.Priority, &r.WorkflowID, &r.ContinuedRun, &r.HostChosen,
 		&r.ParkCommand, &r.ResumeQueuedAt, &r.ResumePrompt, &r.ResumeEventID)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -693,9 +704,13 @@ func (e *Engine) fetchGitFileFromHost(ctx context.Context, host, dir, commit, fi
 }
 
 // StartRun starts account's workflow with input on host, one of the account's ("": the host its
-// definition names), and returns the run's id. A matched project starts its finder agent; a fixed
-// or mapped one, the orchestrator.
+// definition names), and returns the run's id. A matched project starts its finder agent unless
+// an explicit repository is given; a fixed or mapped one starts the orchestrator directly.
 func (e *Engine) StartRun(ctx context.Context, account int64, workflowID, input, host string) (string, error) {
+	return e.startRunWithRepo(ctx, account, workflowID, input, host, "")
+}
+
+func (e *Engine) startRunWithRepo(ctx context.Context, account int64, workflowID, input, host, repo string) (string, error) {
 	ctx, err := e.prepareVerifiedTree(ctx, account, workflowID, input, host)
 	if err != nil {
 		return "", err
@@ -704,7 +719,7 @@ func (e *Engine) StartRun(ctx context.Context, account int64, workflowID, input,
 	var id string
 	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		var err error
-		id, err = e.startRunTx(ctx, tx, account, workflowID, input, host, time.Time{})
+		id, err = e.startRunWithDepsTx(ctx, tx, account, workflowID, input, host, repo, time.Time{}, nil)
 		return err
 	})
 	if err == nil {
@@ -721,12 +736,16 @@ func (e *Engine) StartRunTx(ctx context.Context, tx pgx.Tx, account int64, workf
 
 // startRunTx is StartRunTx on chosen, a host of the account's ("": the workflow's).
 func (e *Engine) startRunTx(ctx context.Context, tx pgx.Tx, account int64, workflowID, input, chosen string, requestedAt time.Time) (string, error) {
-	return e.startRunWithDepsTx(ctx, tx, account, workflowID, input, chosen, requestedAt, nil)
+	return e.startRunWithDepsTx(ctx, tx, account, workflowID, input, chosen, "", requestedAt, nil)
 }
 
-func (e *Engine) startRunWithDepsTx(ctx context.Context, tx pgx.Tx, account int64, workflowID, input, chosen string, requestedAt time.Time, deps []resolvedDep) (string, error) {
+func (e *Engine) startRunWithDepsTx(ctx context.Context, tx pgx.Tx, account int64, workflowID, input, chosen, explicitRepo string, requestedAt time.Time, deps []resolvedDep) (string, error) {
 	if chosen != "" && !hostclient.ValidName(chosen) {
 		return "", bad("%q is not a host's name", chosen)
+	}
+	explicitRepo = strings.TrimSpace(explicitRepo)
+	if strings.ContainsRune(explicitRepo, 0) {
+		return "", bad("repo cannot contain a NUL character")
 	}
 	if err := agenttext.Validate(input); err != nil {
 		return "", credentialRefusal(err)
@@ -778,14 +797,22 @@ func (e *Engine) startRunWithDepsTx(ctx context.Context, tx pgx.Tx, account int6
 		priority := d.EffectivePriority()
 		answerExpected := apiActorFrom(ctx).KeyID == "" && (d.Trigger == TriggerEmail || d.Trigger == TriggerVoiceMemo)
 
+		if explicitRepo != "" && d.Project.Mode == ProjectMap {
+			return bad("mapped project workflows do not accept an explicit repo")
+		}
 		if len(deps) > 0 {
 			// Dependent runs defer host repository/tree validation and capacity admission until
 			// dependencies are satisfied, so they never fail prematurely or hold capacity slots.
 			repo := ""
 			selected := false
-			if d.Project.Mode == ProjectFixed {
+			switch d.Project.Mode {
+			case ProjectFixed:
 				repo = d.Project.Directory
 				selected = true
+			case ProjectMatch:
+				if explicitRepo != "" {
+					repo = explicitRepo
+				}
 			}
 			estimate, err := repositoryMemory(ctx, tx, account, host, workflowID, repo, selected)
 			if err != nil {
@@ -793,9 +820,9 @@ func (e *Engine) startRunWithDepsTx(ctx context.Context, tx pgx.Tx, account int6
 			}
 			now := e.Now()
 			if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, queue_reason, created_at, updated_at,
-				repo, project_selected, estimated_memory_bytes, queued_at_creation, requested_at, answer_expected, priority, host_chosen)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, '', $8, $8, $9, $10, $11, false, $12, $13, $14, $15) RETURNING id::text`,
-				account, workflowID, version, host, title, input, WaitingDependency, now, repo, selected, estimate, requestedAt, answerExpected, priority, hostChosen).Scan(&id); err != nil {
+				repo, requested_repo, project_selected, estimated_memory_bytes, queued_at_creation, requested_at, answer_expected, priority, host_chosen)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, '', $8, $8, $9, $10, $11, $12, false, $13, $14, $15, $16) RETURNING id::text`,
+				account, workflowID, version, host, title, input, WaitingDependency, now, repo, explicitRepo, selected, estimate, requestedAt, answerExpected, priority, hostChosen).Scan(&id); err != nil {
 				return err
 			}
 			if err := insertRunDependenciesTx(ctx, tx, account, id, deps, now); err != nil {
@@ -831,6 +858,27 @@ func (e *Engine) startRunWithDepsTx(ctx context.Context, tx pgx.Tx, account int6
 		repo := ""
 		selected := false
 		switch d.Project.Mode {
+		case ProjectMatch:
+			if explicitRepo != "" {
+				var has bool
+				if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM host_repositories WHERE host = $1 AND directory = $2)", host, explicitRepo).Scan(&has); err != nil {
+					return err
+				}
+				if !has {
+					return bad("requested repository %s is not reported on host %s", explicitRepo, host)
+				}
+				selected = true
+				repo = explicitRepo
+			} else if prefixRepo := extractRequestedRepoPrefix(input); prefixRepo != "" {
+				var has bool
+				if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM host_repositories WHERE host = $1 AND directory = $2)", host, prefixRepo).Scan(&has); err != nil {
+					return err
+				}
+				if has {
+					selected = true
+					repo = prefixRepo
+				}
+			}
 		case ProjectFixed:
 			selected = true
 			repo = d.Project.Directory
@@ -872,11 +920,14 @@ func (e *Engine) startRunWithDepsTx(ctx context.Context, tx pgx.Tx, account int6
 		if err != nil {
 			return err
 		}
-		var why string
-		if priority != PriorityImmediate { // immediate skips the queue and the host's capacity
-			why, err = e.room(ctx, tx, host, "", repo, estimate)
-		} else { // but not a host that is away (an intermittent one, asleep)
-			why, err = e.hostAway(ctx, tx, host)
+		var why, admitReason string
+		if priority != PriorityImmediate { // immediate skips normal queue thresholds
+			why, admitReason, err = e.roomDecision(ctx, tx, host, "", repo, estimate, false)
+		} else { // but not an away host or hard per-host headroom/concurrency overrides
+			why, err = e.roomImmediate(ctx, tx, host, "", repo, estimate)
+			if why == "" {
+				admitReason = "immediate priority"
+			}
 		}
 		if err != nil {
 			return err
@@ -884,11 +935,14 @@ func (e *Engine) startRunWithDepsTx(ctx context.Context, tx pgx.Tx, account int6
 		status := FindingProject
 		if why != "" {
 			status = Queued
+			admitReason = ""
+		} else if admitReason == "" {
+			admitReason = "normal"
 		}
-		if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, queue_reason, created_at, updated_at,
-			repo, project_selected, estimated_memory_bytes, queued_at_creation, requested_at, answer_expected, priority, host_chosen)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $10, $11, $12, $13, $14, $15, $16, $17) RETURNING id::text`, account, workflowID, version, host, title, input,
-			status, why, e.Now(), repo, selected, estimate, why != "", requestedAt, answerExpected, priority, hostChosen).Scan(&id); err != nil { // now, holding the lock: the queue's order is the order decided
+		if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, queue_reason, admission_reason, created_at, updated_at,
+			repo, requested_repo, project_selected, estimated_memory_bytes, queued_at_creation, requested_at, answer_expected, priority, host_chosen)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19) RETURNING id::text`, account, workflowID, version, host, title, input,
+			status, why, admitReason, e.Now(), repo, explicitRepo, selected, estimate, why != "", requestedAt, answerExpected, priority, hostChosen).Scan(&id); err != nil { // now, holding the lock: the queue's order is the order decided
 			return err
 		}
 		r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", id))
@@ -906,6 +960,7 @@ func (e *Engine) startRunWithDepsTx(ctx context.Context, tx pgx.Tx, account int6
 		if why != "" {
 			return e.event(ctx, tx, r, "queued", nil, nil, why)
 		}
+		e.logAdmissionStage(r.ID, r.Host, "start", admitReason)
 		return e.launch(ctx, tx, r)
 	}()
 	if errors.Is(err, fleet.ErrUnknownHost) {
@@ -919,7 +974,7 @@ func (e *Engine) startRunWithDepsTx(ctx context.Context, tx pgx.Tx, account int6
 // run's footprint in its host's projected load until the host has carried it out (queue.go).
 func (e *Engine) launch(ctx context.Context, tx pgx.Tx, r run) error {
 	_, err := e.startAttempt(ctx, tx, r, func(start pgx.Tx) error {
-		if err := checkWorkflowProviders(ctx, start, r.Def); err != nil {
+		if err := checkWorkflowProviders(ctx, start, r.Def, !r.ProjectSelected); err != nil {
 			return err
 		}
 		if err := e.startFirst(ctx, start, r); err != nil {
@@ -931,14 +986,15 @@ func (e *Engine) launch(ctx context.Context, tx pgx.Tx, r run) error {
 	return err
 }
 
-// Check both startup roles before starting either. Fixed projects have no finder.
-func checkWorkflowProviders(ctx context.Context, tx pgx.Tx, d Definition) error {
+// Check both startup roles before starting either. Fixed projects and runs with an explicit
+// repository already selected have no finder.
+func checkWorkflowProviders(ctx context.Context, tx pgx.Tx, d Definition, needFinder bool) error {
 	disabled, err := fleet.DisabledProviders(ctx, tx)
 	if err != nil {
 		return err
 	}
 	providers := []string{d.Orchestrator.Provider}
-	if d.Project.Mode == ProjectMatch {
+	if d.Project.Mode == ProjectMatch && needFinder {
 		providers = append(providers, d.Project.Provider)
 	}
 	for _, provider := range providers {
@@ -1252,12 +1308,16 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 		if err := agenttext.Validate(msg); err != nil {
 			return bad("%s", err)
 		}
-		if e.Push != nil && m.Move == "ask" {
+		if m.Move == "ask" {
 			var newStatus, summary string
 			if err := tx.QueryRow(ctx, "SELECT status, task_summary FROM workflow_runs WHERE id = $1", r.ID).Scan(&newStatus, &summary); err == nil && newStatus == Waiting {
-				p := askPush(r.Account, r.ID, runPushLabel(summary, r.Title), m.Note)
-				p.excludeSubs = grimmPhonePushSubs(ctx, tx, r.ID)
-				addPush(ctx, p)
+				label := runPushLabel(summary, r.Title)
+				p := askPush(r.Account, r.ID, label, m.Note)
+				p.msg.SuppressAndroidBrowserIfSSE = e.recordRunNotification(ctx, tx, r.Account, r.ID, "workflow_ask", label, p.msg)
+				if e.Push != nil {
+					p.excludeSubs = grimmPhonePushSubs(ctx, tx, r.ID)
+					addPush(ctx, p)
+				}
 			}
 		}
 		return nil
@@ -1368,7 +1428,7 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 		// A disabled orchestrator subscription fails the run now, rather than queueing it.
 		var startErr error
 		terminal, err := e.startAttempt(ctx, tx, r, func(start pgx.Tx) error {
-			startErr = checkWorkflowProviders(ctx, start, r.Def)
+			startErr = checkWorkflowProviders(ctx, start, r.Def, false)
 			return startErr
 		})
 		if err != nil {
@@ -1392,12 +1452,17 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 		// project's estimate; do not count the finder twice or lose its place in the queue.
 		// A run started by hand or with immediate priority went ahead of the queue and whatever
 		// the load: its orchestrator starts too, rather than waiting behind the queue it skipped.
-		why := ""
+		why, admitReason := "", ""
 		if !r.skipsQueue() {
-			why, err = e.room(ctx, tx, r.Host, r.ID, repo, estimate)
-			if err != nil {
-				return "", err
+			why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, repo, estimate, false)
+		} else {
+			why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, repo, estimate)
+			if why == "" {
+				admitReason = r.skipReason()
 			}
+		}
+		if err != nil {
+			return "", err
 		}
 		if why != "" {
 			if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status='queued', queue_reason=$2, pending_command=NULL,
@@ -1405,6 +1470,9 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 				return "", err
 			}
 			return "Project selected. The orchestrator is queued for host capacity. Stop now.", e.event(ctx, tx, r, "queued", nil, nil, why)
+		}
+		if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "project_selected", admitReason); err != nil {
+			return "", err
 		}
 		terminal, err = e.startAttempt(ctx, tx, r, func(start pgx.Tx) error {
 			startErr = e.startOrchestrator(ctx, start, r, repo)
@@ -1828,11 +1896,14 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 		if r.ResumePrompt != "" {
 			prompt += "\n\nWhile you were waiting, the following additional message(s) arrived for this run:" + r.ResumePrompt
 		}
-		var why string
+		var why, admitReason string
 		if r.skipsQueue() {
-			why, err = e.hostAway(ctx, tx, r.Host)
+			why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory)
+			if why == "" {
+				admitReason = r.skipReason()
+			}
 		} else {
-			why, err = e.roomFor(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory, true)
+			why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory, true)
 		}
 		if err != nil {
 			return err
@@ -1864,6 +1935,9 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 			r.Status = Queued
 			r.ResumeQueuedAt = &now
 			return e.refreshActivity(ctx, tx, r)
+		}
+		if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "resume", admitReason); err != nil {
+			return err
 		}
 		afterCmd, err := e.cancelOrAwaitPark(ctx, tx, r.ParkCommand)
 		if err != nil {

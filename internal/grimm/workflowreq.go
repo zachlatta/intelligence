@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -313,6 +312,7 @@ func (s *Service) requestWorkflow(ctx context.Context, account int64, host, agen
 		ReplacesID:          replacesID,
 		ProposedBy:          "grimm:" + sess.ID + ":" + agent,
 		Host:                chosenHost(wfHost, defHost),
+		Repo:                strings.TrimSpace(c.Repo),
 		DependsOn:           afterIDs,
 		DependencyCondition: strings.TrimSpace(c.AfterCondition),
 	})
@@ -365,8 +365,13 @@ func (s *Service) requestWorkflow(ctx context.Context, account int64, host, agen
 			map[string]string{"proposalId": propID, "workflowId": wfID}); err != nil {
 			return err
 		}
+		pushTitle := s.sessionPushTitle(locked)
 		pushBody := StripMarkdownForPush(fmt.Sprintf("Approve %s: %s", wfName, summary), maxPushBodyRunes)
-		if err := s.queuePhonePush(ctx, tx, locked, "proposal", s.sessionPushTitle(locked), pushBody, fmt.Sprintf("/grimm/%s#item-m%d", locked.ID, msgID)); err != nil {
+		pushURL := fmt.Sprintf("/grimm/%s#item-m%d", locked.ID, msgID)
+		if err := s.emitNotificationEvent(ctx, tx, locked, "proposal", pushTitle, pushBody, pushURL); err != nil {
+			return err
+		}
+		if err := s.queuePhonePush(ctx, tx, locked, "proposal", pushTitle, pushBody, pushURL); err != nil {
 			return err
 		}
 		return notify(ctx, tx, locked.ID)
@@ -438,7 +443,7 @@ func (s *Service) withdrawWorkflow(ctx context.Context, account int64, host, age
 			map[string]string{"proposalId": propID}); err != nil {
 			return err
 		}
-		return notify(ctx, tx, locked.ID)
+		return notifyProposalSessions(ctx, tx, propID, locked.ID)
 	}); err != nil {
 		return "", err
 	}
@@ -530,8 +535,204 @@ func (s *Service) refuseGrimmWorkflowAction(ctx context.Context, account int64, 
 	return "", refuse(403, "Grimm cannot %s workflow proposals, asks or steer requests directly; only the human can act in the browser (use `%s workflow prefill` to suggest edits or draft an answer)", action, ctlCmd)
 }
 
-// prefillWorkflow records a Grimm-suggested edit on a pending proposal OR a drafted answer /
-// recommendation on a waiting workflow ask. It never mutates the proposal or answers/approves the ask.
+// accountWorkflowItem describes a workflow proposal or workflow run belonging to an account,
+// regardless of whether it was created by a Grimm session, another session, or directly.
+type accountWorkflowItem struct {
+	propID     string
+	propOp     string
+	wfName     string
+	defHost    string
+	pStatus    string
+	runID      string
+	rStatus    string
+	stepTitle  string
+	askKind    string
+	askEventID int64
+}
+
+func (m accountWorkflowItem) itemKey() string {
+	if m.propID != "" {
+		return m.propID
+	}
+	return m.runID
+}
+
+// resolveAccountWorkflowItem finds a workflow proposal or workflow run belonging to account
+// by full UUID or prefix. Account-scoped only; never returns items from another account.
+func resolveAccountWorkflowItem(ctx context.Context, tx pgx.Tx, account int64, ref string) (accountWorkflowItem, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return accountWorkflowItem{}, badRequest("proposal or run id is required")
+	}
+	rows, err := tx.Query(ctx, `
+		WITH candidates AS (
+			SELECT p.id::text AS proposal_id,
+			       p.operation AS proposal_operation,
+			       coalesce(w.name, p.before_state->>'name', p.proposed_state->>'name', '') AS workflow_name,
+			       coalesce(r.host, nullif(p.host, ''), p.before_state->'definition'->>'host', p.proposed_state->'definition'->>'host', '') AS def_host,
+			       p.effective_status AS proposal_status,
+			       coalesce(r.id::text, '') AS run_id,
+			       coalesce(r.status, '') AS run_status,
+			       coalesce(v.definition->'steps'->r.step->>'title', '') AS step_title,
+			       CASE
+			           WHEN r.id IS NULL OR r.status <> 'waiting' THEN ''
+			           WHEN coalesce(v.definition->'steps'->r.step->>'kind', '') = 'signoff'
+			                OR coalesce((v.definition->'steps'->r.step->>'requireHumanSignoff')::boolean, false) THEN 'signoff'
+			           WHEN EXISTS (
+			               SELECT 1 FROM workflow_run_secrets sec
+			               WHERE sec.run_id = r.id AND sec.status = 'pending'
+			                 AND sec.ask_event_id = (SELECT coalesce(max(e.id), 0) FROM workflow_run_events e WHERE e.run_id = r.id AND e.kind = 'ask')
+			           ) THEN 'secret'
+			           ELSE 'clarification'
+			       END AS ask_kind,
+			       CASE
+			           WHEN r.id IS NULL THEN 0::bigint
+			           ELSE coalesce((SELECT max(e.id) FROM workflow_run_events e WHERE e.run_id = r.id AND e.kind = 'ask'), 0::bigint)
+			       END AS ask_event_id,
+			       coalesce(r.created_at, p.created_at) AS sort_at
+			FROM workflow_proposal_status p
+			LEFT JOIN workflow_runs r ON r.id = p.started_run_id
+			LEFT JOIN workflows w ON w.id = coalesce(r.workflow_id, p.workflow_id)
+			LEFT JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
+			WHERE p.account_id = $1
+			  AND (p.id::text = $2 OR p.id::text LIKE $2 || '%')
+
+			UNION
+
+			SELECT coalesce(p.id::text, '') AS proposal_id,
+			       coalesce(p.operation, '') AS proposal_operation,
+			       coalesce(w.name, '') AS workflow_name,
+			       r.host AS def_host,
+			       coalesce(p.effective_status, '') AS proposal_status,
+			       r.id::text AS run_id,
+			       r.status AS run_status,
+			       coalesce(v.definition->'steps'->r.step->>'title', '') AS step_title,
+			       CASE
+			           WHEN r.status <> 'waiting' THEN ''
+			           WHEN coalesce(v.definition->'steps'->r.step->>'kind', '') = 'signoff'
+			                OR coalesce((v.definition->'steps'->r.step->>'requireHumanSignoff')::boolean, false) THEN 'signoff'
+			           WHEN EXISTS (
+			               SELECT 1 FROM workflow_run_secrets sec
+			               WHERE sec.run_id = r.id AND sec.status = 'pending'
+			                 AND sec.ask_event_id = (SELECT coalesce(max(e.id), 0) FROM workflow_run_events e WHERE e.run_id = r.id AND e.kind = 'ask')
+			           ) THEN 'secret'
+			           ELSE 'clarification'
+			       END AS ask_kind,
+			       coalesce((SELECT max(e.id) FROM workflow_run_events e WHERE e.run_id = r.id AND e.kind = 'ask'), 0::bigint) AS ask_event_id,
+			       r.created_at AS sort_at
+			FROM workflow_runs r
+			LEFT JOIN workflow_proposal_status p ON p.started_run_id = r.id AND p.account_id = r.account_id
+			LEFT JOIN workflows w ON w.id = r.workflow_id
+			LEFT JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
+			WHERE r.account_id = $1
+			  AND (r.id::text = $2 OR r.id::text LIKE $2 || '%')
+		)
+		SELECT proposal_id, proposal_operation, workflow_name, def_host, proposal_status,
+		       run_id, run_status, step_title, ask_kind, ask_event_id
+		FROM candidates
+		ORDER BY (proposal_id = $2 OR run_id = $2) DESC, sort_at DESC
+		LIMIT 2`, account, ref)
+	if err != nil {
+		return accountWorkflowItem{}, err
+	}
+	var matches []accountWorkflowItem
+	for rows.Next() {
+		var m accountWorkflowItem
+		if err := rows.Scan(&m.propID, &m.propOp, &m.wfName, &m.defHost, &m.pStatus,
+			&m.runID, &m.rStatus, &m.stepTitle, &m.askKind, &m.askEventID); err != nil {
+			rows.Close()
+			return accountWorkflowItem{}, err
+		}
+		matches = append(matches, m)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return accountWorkflowItem{}, err
+	}
+	if len(matches) == 0 {
+		return accountWorkflowItem{}, refuse(404, "no workflow proposal or run matching %q in this account", ref)
+	}
+	if len(matches) > 1 && matches[0].propID != ref && matches[0].runID != ref {
+		return accountWorkflowItem{}, conflict("id %q matches multiple workflow items; use a longer prefix", ref)
+	}
+	return matches[0], nil
+}
+
+// ensureSessionAttachment records a grimm_workflow_attachments row when an external item
+// (not already in grimm_workflow_runs for sess.ID) is attached or prefilled in sess. A run the
+// session requested, tracks or steers is its own item already, so it gets no attachment.
+func ensureSessionAttachment(ctx context.Context, tx pgx.Tx, sess Session, agent, propID, runID string) error {
+	if runID != "" {
+		var linked bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM grimm_workflow_runs g
+			LEFT JOIN workflow_proposals p ON p.id = g.proposal_id
+			WHERE g.session_id = $1 AND coalesce(g.run_id, p.started_run_id) = $2
+			  AND (g.mode = 'requested' OR g.link_status <> 'released'))`, sess.ID, runID).Scan(&linked); err != nil {
+			return err
+		}
+		if linked {
+			return nil
+		}
+	}
+	if propID != "" {
+		var owned bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM grimm_workflow_runs WHERE session_id = $1 AND proposal_id = $2)`, sess.ID, propID).Scan(&owned); err != nil {
+			return err
+		}
+		if owned {
+			return nil
+		}
+		var runArg any
+		if runID != "" {
+			runArg = runID
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO grimm_workflow_attachments (session_id, account_id, proposal_id, run_id, attached_by)
+			VALUES ($1, $2, $3, $4, $5)
+			ON CONFLICT (session_id, proposal_id) WHERE proposal_id IS NOT NULL DO NOTHING`,
+			sess.ID, sess.Account, propID, runArg, agent)
+		return err
+	}
+	if runID == "" {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO grimm_workflow_attachments (session_id, account_id, proposal_id, run_id, attached_by)
+		VALUES ($1, $2, NULL, $3, $4)
+		ON CONFLICT (session_id, run_id) WHERE run_id IS NOT NULL DO NOTHING`,
+		sess.ID, sess.Account, runID, agent)
+	return err
+}
+
+// notifyProposalSessions notifies every Grimm session that requested or attached proposalID,
+// plus extraSessionID if non-empty.
+func notifyProposalSessions(ctx context.Context, tx pgx.Tx, proposalID, extraSessionID string) error {
+	rows, err := tx.Query(ctx, `SELECT DISTINCT session_id::text FROM (
+		SELECT session_id FROM grimm_workflow_runs WHERE proposal_id = $1
+		UNION
+		SELECT session_id FROM grimm_workflow_attachments WHERE proposal_id = $1
+	) s`, proposalID)
+	if err != nil {
+		return err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	for _, sid := range ids {
+		seen[sid] = true
+		if err := notify(ctx, tx, sid); err != nil {
+			return err
+		}
+	}
+	if extraSessionID != "" && !seen[extraSessionID] {
+		return notify(ctx, tx, extraSessionID)
+	}
+	return nil
+}
+
+// prefillWorkflow records a Grimm-suggested edit on any account pending proposal OR a drafted
+// answer / recommendation on any account waiting workflow ask. It never mutates the proposal
+// or answers/approves the ask.
 func (s *Service) prefillWorkflow(ctx context.Context, account int64, host, agent string, c Call) (string, error) {
 	if len(c.Args) < 2 {
 		return "", badRequest("workflow prefill <proposal-or-run-id> [--summary S] [--repo R] [--host H] [--recommend R] [--note why] [<text>|-]")
@@ -573,85 +774,86 @@ func (s *Service) prefillWorkflow(ctx context.Context, account int64, host, agen
 		if err != nil {
 			return err
 		}
-		var propID, wfName, defHost, pStatus, runID, rStatus, askKind string
-		var askEventID, linkID int64
-		err = tx.QueryRow(ctx, `SELECT s.link_id, coalesce(s.proposal_id::text, ''), s.workflow_name,
-			coalesce(p.before_state->'definition'->>'host', s.host),
-			s.proposal_status, coalesce(s.run_id::text, ''), s.run_status, s.ask_kind, s.ask_event_id
-			FROM grimm_workflow_run_status s
-			LEFT JOIN workflow_proposals p ON p.id = s.proposal_id
-			WHERE s.session_id = $1 AND (s.mode = 'requested' OR s.link_status IN ('active', 'pending', 'denied')) AND (
-				s.proposal_id::text = $2 OR s.proposal_id::text LIKE $2 || '%'
-				OR s.run_id::text = $2 OR s.run_id::text LIKE $2 || '%'
-			)
-			ORDER BY s.created_at DESC LIMIT 1`, sess.ID, target).Scan(
-			&linkID, &propID, &wfName, &defHost, &pStatus, &runID, &rStatus, &askKind, &askEventID,
-		)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return refuse(404, "no workflow proposal or run matching %q linked to this session", target)
-		}
+		m, err := resolveAccountWorkflowItem(ctx, tx, sess.Account, target)
 		if err != nil {
 			return err
 		}
 
 		// Case 1: pending proposal prefill
-		if runID == "" && propID != "" && pStatus == "pending" {
+		if m.runID == "" && m.pStatus == "pending" {
 			if summary == "" && text == "" && repo == "" && hostFlag == "" && note == "" && recommend == "" {
 				return badRequest("prefill needs at least one of --summary, --repo, --host, --note, --recommend, or brief text")
+			}
+			if m.propOp != "run" && (summary != "" || text != "" || repo != "" || hostFlag != "") {
+				return badRequest("can only prefill summary/repo/host/brief edits on a pending workflow run proposal (use --recommend and --note for workflow definition proposals)")
 			}
 			if recommend != "" && recommend != "approve" && recommend != "deny" {
 				return badRequest("for a pending proposal, --recommend must be approve or deny")
 			}
 			if hostFlag != "" {
-				if _, err := chooseRunHost(ctx, tx, sess.Account, wfName, defHost, hostFlag, repo); err != nil {
+				if _, err := chooseRunHost(ctx, tx, sess.Account, m.wfName, m.defHost, hostFlag, repo); err != nil {
 					return err
 				}
 			}
+			if err := ensureSessionAttachment(ctx, tx, sess, agent, m.propID, ""); err != nil {
+				return err
+			}
 			if _, err := tx.Exec(ctx, `UPDATE grimm_workflow_prefills
-				SET status = 'superseded', updated_at = $2
-				WHERE link_id = $1 AND target_kind = 'proposal' AND status = 'pending'`, linkID, s.now()); err != nil {
+				SET status = 'superseded', updated_at = $3
+				WHERE session_id = $1 AND proposal_id = $2 AND target_kind = 'proposal' AND status = 'pending'`, sess.ID, m.propID, s.now()); err != nil {
 				return err
 			}
 			if _, err := tx.Exec(ctx, `INSERT INTO grimm_workflow_prefills
-				(session_id, account_id, link_id, proposal_id, target_kind, ask_event_id, summary, input, repo, host, recommendation, note, created_by)
-				VALUES ($1, $2, $3, $4, 'proposal', 0, $5, $6, $7, $8, $9, $10, $11)`,
-				sess.ID, sess.Account, linkID, propID, summary, text, repo, hostFlag, recommend, note, agent); err != nil {
+				(session_id, account_id, proposal_id, run_id, target_kind, ask_event_id, summary, input, repo, host, recommendation, note, created_by)
+				VALUES ($1, $2, $3, NULL, 'proposal', 0, $4, $5, $6, $7, $8, $9, $10)`,
+				sess.ID, sess.Account, m.propID, summary, text, repo, hostFlag, recommend, note, agent); err != nil {
 				return err
 			}
 			if err := event(ctx, tx, sess, ManagerName, "workflow_prefilled", "info",
-				fmt.Sprintf("Prefilled suggestion for proposal %s (%s)", shortID(propID), wfName),
-				map[string]string{"proposalId": propID, "target": "proposal"}); err != nil {
+				fmt.Sprintf("Prefilled suggestion for proposal %s (%s)", shortID(m.propID), m.wfName),
+				map[string]string{"proposalId": m.propID, "target": "proposal"}); err != nil {
 				return err
 			}
-			out = fmt.Sprintf("prefilled suggestion for proposal %s (%s); the human can review, edit, and approve or deny it in the chat", shortID(propID), wfName)
+			out = fmt.Sprintf("prefilled suggestion for proposal %s (%s); the human can review, edit, and approve or deny it in the chat", shortID(m.propID), m.wfName)
 			return notify(ctx, tx, sess.ID)
 		}
 
 		// Case 2: waiting ask prefill
-		if runID != "" && rStatus == "waiting" {
+		if m.runID != "" && m.rStatus == "waiting" {
 			if text == "" && recommend == "" && note == "" {
 				return badRequest("prefill for a waiting ask needs drafted text, --recommend, or --note")
 			}
 			if recommend != "" && recommend != "approve" && recommend != "send_back" && recommend != "answer" {
 				return badRequest("for a waiting ask, --recommend must be approve, send_back, or answer")
 			}
-			if _, err := tx.Exec(ctx, `UPDATE grimm_workflow_prefills
-				SET status = 'superseded', updated_at = $3
-				WHERE link_id = $1 AND target_kind = 'ask' AND ask_event_id = $2 AND status = 'pending'`, linkID, askEventID, s.now()); err != nil {
+			if err := ensureSessionAttachment(ctx, tx, sess, agent, m.propID, m.runID); err != nil {
 				return err
+			}
+			if _, err := tx.Exec(ctx, `UPDATE grimm_workflow_prefills
+				SET status = 'superseded', updated_at = $4
+				WHERE session_id = $1 AND run_id = $2 AND target_kind = 'ask' AND ask_event_id = $3 AND status = 'pending'`, sess.ID, m.runID, m.askEventID, s.now()); err != nil {
+				return err
+			}
+			var propArg any
+			if m.propID != "" {
+				propArg = m.propID
 			}
 			if _, err := tx.Exec(ctx, `INSERT INTO grimm_workflow_prefills
-				(session_id, account_id, link_id, proposal_id, target_kind, ask_event_id, reply_text, recommendation, note, created_by)
-				VALUES ($1, $2, $3, nullif($4, '')::uuid, 'ask', $5, $6, $7, $8, $9)`,
-				sess.ID, sess.Account, linkID, propID, askEventID, text, recommend, note, agent); err != nil {
+				(session_id, account_id, proposal_id, run_id, target_kind, ask_event_id, reply_text, recommendation, note, created_by)
+				VALUES ($1, $2, $3, $4, 'ask', $5, $6, $7, $8, $9)`,
+				sess.ID, sess.Account, propArg, m.runID, m.askEventID, text, recommend, note, agent); err != nil {
 				return err
+			}
+			evData := map[string]string{"runId": m.runID, "target": "ask"}
+			if m.propID != "" {
+				evData["proposalId"] = m.propID
 			}
 			if err := event(ctx, tx, sess, ManagerName, "workflow_prefilled", "info",
-				fmt.Sprintf("Drafted suggestion for %s ask on %s (%s)", askKind, wfName, shortID(runID)),
-				map[string]any{"proposalId": propID, "runId": runID, "linkId": linkID, "target": "ask"}); err != nil {
+				fmt.Sprintf("Drafted suggestion for %s ask on %s (%s)", m.askKind, m.wfName, shortID(m.runID)),
+				evData); err != nil {
 				return err
 			}
-			out = fmt.Sprintf("prefilled suggestion for %s (run %s); the human can review, edit, and send it in the chat", wfName, shortID(runID))
+			out = fmt.Sprintf("prefilled suggestion for %s (run %s); the human can review, edit, and send it in the chat", m.wfName, shortID(m.runID))
 			return notify(ctx, tx, sess.ID)
 		}
 
@@ -661,8 +863,9 @@ func (s *Service) prefillWorkflow(ctx context.Context, account int64, host, agen
 }
 
 // attachWorkflow posts structured inline action cards in the Grimm thread for one or more
-// pending proposals or waiting workflow asks linked to this session. Strictly manager-only;
-// never mutates proposals or runs (all approvals/replies/sign-offs/secrets stay human-only).
+// pending proposals or waiting workflow asks belonging to the same account (whatever session
+// or workflow created them). Strictly manager-only; never mutates proposals or runs (all
+// approvals/replies/sign-offs/secrets stay human-only).
 func (s *Service) attachWorkflow(ctx context.Context, account int64, host, agent string, c Call) (string, error) {
 	if len(c.Args) == 0 {
 		return "", badRequest("attach needs at least one proposal, run or steer link id")
@@ -692,66 +895,59 @@ func (s *Service) attachWorkflow(ctx context.Context, account int64, host, agent
 			return err
 		}
 
-		seenLink := map[int64]bool{}
+		seenKey := map[string]bool{}
 		for _, rawRef := range c.Args {
 			ref := strings.TrimSpace(rawRef)
 			if ref == "" {
 				continue
 			}
-			rows, err := tx.Query(ctx, `SELECT link_id, coalesce(proposal_id::text, ''), workflow_name, proposal_status,
-				coalesce(run_id::text, ''), run_status, step_title, ask_kind, ask_event_id, mode, link_status, link_reason,
-				coalesce(steer_holder_session_id::text, ''), steer_holder_title
-				FROM grimm_workflow_run_status
-				WHERE session_id = $1 AND `+linkReadable+` AND (
-					proposal_id::text = $2 OR proposal_id::text LIKE $2 || '%'
-					OR run_id::text = $2 OR run_id::text LIKE $2 || '%'
-					OR link_id::text = $2
-				)
-				ORDER BY link_id::text = $2 DESC, created_at DESC LIMIT 2`, sess.ID, ref)
+			// This session's pending steer request (by link id or run id) re-posts its Approve/Deny card.
+			l, reason, ok, err := pendingSteerLink(ctx, tx, sess.ID, ref)
 			if err != nil {
 				return err
 			}
-			type match struct {
-				linkID                                                      int64
-				propID, wfName, pStatus, runID, rStatus, stepTitle, askKind string
-				askEventID                                                  int64
-				mode, linkStatus, reason, holderID, holderTitle             string
-			}
-			var matches []match
-			for rows.Next() {
-				var m match
-				if err := rows.Scan(&m.linkID, &m.propID, &m.wfName, &m.pStatus, &m.runID, &m.rStatus, &m.stepTitle, &m.askKind, &m.askEventID,
-					&m.mode, &m.linkStatus, &m.reason, &m.holderID, &m.holderTitle); err != nil {
-					rows.Close()
+			if ok {
+				key := l.ProposalID
+				if key == "" {
+					key = l.RunID
+				}
+				if seenKey["steer:"+key] {
+					continue
+				}
+				seenKey["steer:"+key] = true
+				payload := map[string]any{
+					"itemKey":      key,
+					"linkId":       l.ID,
+					"runId":        l.RunID,
+					"workflowName": l.WfName,
+					"targetKind":   "steer",
+					"reason":       reason,
+				}
+				if l.ProposalID != "" {
+					payload["proposalId"] = l.ProposalID
+				}
+				if l.HolderID != "" {
+					payload["holderSessionId"] = l.HolderID
+					payload["holderTitle"] = l.HolderName
+				}
+				if _, err := threadRow(ctx, tx, sess, "workflow_attach", ManagerName, note, payload); err != nil {
 					return err
 				}
-				matches = append(matches, m)
-			}
-			rows.Close()
-			if err := rows.Err(); err != nil {
-				return err
-			}
-			if len(matches) == 0 {
-				return refuse(404, "no workflow proposal, run or steer request matching %q linked to this session", ref)
-			}
-			if len(matches) > 1 && matches[0].propID != ref && matches[0].runID != ref && strconv.FormatInt(matches[0].linkID, 10) != ref {
-				return conflict("id %q matches multiple workflow items in this session; use a longer prefix", ref)
-			}
-			m := matches[0]
-			if seenLink[m.linkID] {
+				lines = append(lines, fmt.Sprintf("attached inline action for pending steer request %d for run %s (%s)", l.ID, shortID(l.RunID), l.WfName))
 				continue
 			}
-			seenLink[m.linkID] = true
-			display := m.propID
-			if display == "" {
-				display = m.runID
+			m, err := resolveAccountWorkflowItem(ctx, tx, sess.Account, ref)
+			if err != nil {
+				return err
 			}
+			key := m.itemKey()
+			if seenKey[key] {
+				continue
+			}
+			seenKey[key] = true
 
 			var targetKind, desc string
 			switch {
-			case m.mode == "steer" && m.linkStatus == "pending":
-				targetKind = "steer"
-				desc = fmt.Sprintf("pending steer request %d for run %s (%s)", m.linkID, shortID(m.runID), m.wfName)
 			case m.runID == "" && m.pStatus == "pending":
 				targetKind = "proposal"
 				desc = fmt.Sprintf("pending proposal %s (%s)", shortID(m.propID), m.wfName)
@@ -763,14 +959,20 @@ func (s *Service) attachWorkflow(ctx context.Context, account int64, host, agent
 				}
 				desc = fmt.Sprintf("waiting %s on run %s (%s)", kindLabel, shortID(m.runID), m.wfName)
 			default:
-				return conflict("workflow %s (%s) does not currently need human action (proposal=%s, run=%s)", shortID(display), m.wfName, m.pStatus, m.rStatus)
+				return conflict("workflow %s (%s) does not currently need human action (proposal=%s, run=%s)", shortID(key), m.wfName, m.pStatus, m.rStatus)
+			}
+
+			if err := ensureSessionAttachment(ctx, tx, sess, agent, m.propID, m.runID); err != nil {
+				return err
 			}
 
 			payload := map[string]any{
-				"proposalId":   m.propID,
-				"linkId":       m.linkID,
+				"itemKey":      key,
 				"workflowName": m.wfName,
 				"targetKind":   targetKind,
+			}
+			if m.propID != "" {
+				payload["proposalId"] = m.propID
 			}
 			if m.runID != "" {
 				payload["runId"] = m.runID
@@ -783,13 +985,6 @@ func (s *Service) attachWorkflow(ctx context.Context, account int64, host, agent
 			}
 			if m.askEventID > 0 {
 				payload["askEventId"] = m.askEventID
-			}
-			if targetKind == "steer" {
-				payload["reason"] = m.reason
-				if m.holderID != "" {
-					payload["holderSessionId"] = m.holderID
-					payload["holderTitle"] = m.holderTitle
-				}
 			}
 			if _, err := threadRow(ctx, tx, sess, "workflow_attach", ManagerName, note, payload); err != nil {
 				return err
@@ -956,14 +1151,18 @@ func (s *Service) UpdateWorkflowRequest(ctx context.Context, account int64, sess
 		}
 		var status, op, curSummary, curHost, curRepo, wfName, defHost string
 		var expired bool
-		err = tx.QueryRow(ctx, `SELECT p.status, p.operation, p.expires_at <= $4,
-			p.summary, p.host, g.repo,
+		err = tx.QueryRow(ctx, `SELECT p.status, p.operation, p.expires_at <= $3,
+			p.summary, p.host, coalesce(nullif(g.repo, ''), p.repo, ''),
 			coalesce(p.before_state->>'name', ''),
 			coalesce(p.before_state->'definition'->>'host', '')
-			FROM grimm_workflow_runs g
-			JOIN workflow_proposals p ON p.id = g.proposal_id
-			WHERE g.session_id = $1 AND g.proposal_id = $2 AND p.account_id = $3
-			FOR UPDATE OF p`, sess.ID, proposalID, account, s.now()).Scan(
+			FROM workflow_proposals p
+			LEFT JOIN grimm_workflow_runs g ON g.proposal_id = p.id
+			WHERE p.id = $1 AND p.account_id = $2
+			  AND (
+			      EXISTS (SELECT 1 FROM grimm_workflow_runs gr WHERE gr.session_id = $4 AND gr.proposal_id = p.id)
+			      OR EXISTS (SELECT 1 FROM grimm_workflow_attachments ga WHERE ga.session_id = $4 AND ga.proposal_id = p.id)
+			  )
+			FOR UPDATE OF p`, proposalID, account, s.now(), sess.ID).Scan(
 			&status, &op, &expired, &curSummary, &curHost, &curRepo, &wfName, &defHost,
 		)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1011,8 +1210,8 @@ func (s *Service) UpdateWorkflowRequest(ctx context.Context, account int64, sess
 			nextHost = chosenHost(wfHost, defHost)
 		}
 
-		if _, err := tx.Exec(ctx, `UPDATE workflow_proposals SET input = $2, summary = $3, host = $4 WHERE id = $1`,
-			proposalID, finalInput, nextSummary, nextHost); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE workflow_proposals SET input = $2, summary = $3, host = $4, repo = $5 WHERE id = $1`,
+			proposalID, finalInput, nextSummary, nextHost, nextRepo); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE grimm_workflow_runs SET repo = $2 WHERE proposal_id = $1`, proposalID, nextRepo); err != nil {
@@ -1027,7 +1226,7 @@ func (s *Service) UpdateWorkflowRequest(ctx context.Context, account int64, sess
 			map[string]string{"proposalId": proposalID}); err != nil {
 			return err
 		}
-		return notify(ctx, tx, sess.ID)
+		return notifyProposalSessions(ctx, tx, proposalID, sess.ID)
 	})
 }
 
@@ -1155,6 +1354,100 @@ func workflowListText(ctx context.Context, tx pgx.Tx, sessionID string) (string,
 	}
 	if len(lines) == 0 {
 		return "(no workflow requests in this session)", nil
+	}
+	return strings.Join(lines, "\n"), nil
+}
+
+// workflowNeedsYouText lists every pending proposal and waiting workflow run (clarification,
+// sign-off, or secret) belonging to account across all sessions and workflows.
+func workflowNeedsYouText(ctx context.Context, tx pgx.Tx, account int64, sessionID string) (string, error) {
+	rows, err := tx.Query(ctx, `
+		WITH items AS (
+			SELECT p.id::text AS id,
+			       'proposal'::text AS kind,
+			       p.operation AS detail_kind,
+			       coalesce(w.name, p.before_state->>'name', p.proposed_state->>'name', '') AS workflow_name,
+			       coalesce(nullif(p.host, ''), p.before_state->'definition'->>'host', p.proposed_state->'definition'->>'host', '') AS host,
+			       p.summary AS note,
+			       CASE
+			           WHEN g.session_id = $2 THEN 'this session'
+			           WHEN g.session_id IS NOT NULL THEN 'session ' || left(g.session_id::text, 8)
+			           ELSE 'external'
+			       END AS origin,
+			       p.created_at AS sort_at
+			FROM workflow_proposal_status p
+			LEFT JOIN workflows w ON w.id = p.workflow_id
+			LEFT JOIN grimm_workflow_runs g ON g.proposal_id = p.id
+			WHERE p.account_id = $1
+			  AND p.effective_status = 'pending'
+
+			UNION ALL
+
+			SELECT r.id::text AS id,
+			       CASE
+			           WHEN coalesce(v.definition->'steps'->r.step->>'kind', '') = 'signoff'
+			                OR coalesce((v.definition->'steps'->r.step->>'requireHumanSignoff')::boolean, false) THEN 'signoff'
+			           WHEN EXISTS (
+			               SELECT 1 FROM workflow_run_secrets sec
+			               WHERE sec.run_id = r.id AND sec.status = 'pending'
+			                 AND sec.ask_event_id = (SELECT coalesce(max(e.id), 0) FROM workflow_run_events e WHERE e.run_id = r.id AND e.kind = 'ask')
+			           ) THEN 'secret'
+			           ELSE 'clarification'
+			       END AS kind,
+			       coalesce(v.definition->'steps'->r.step->>'title', '') AS detail_kind,
+			       coalesce(w.name, '') AS workflow_name,
+			       r.host AS host,
+			       coalesce(nullif(r.note, ''), r.title, '') AS note,
+			       CASE
+			           WHEN g.session_id = $2 THEN 'this session'
+			           WHEN g.session_id IS NOT NULL THEN 'session ' || left(g.session_id::text, 8)
+			           ELSE 'external'
+			       END AS origin,
+			       r.updated_at AS sort_at
+			FROM workflow_runs r
+			LEFT JOIN workflows w ON w.id = r.workflow_id
+			LEFT JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
+			LEFT JOIN workflow_proposals p ON p.started_run_id = r.id AND p.account_id = r.account_id
+			LEFT JOIN grimm_workflow_runs g ON g.proposal_id = p.id
+			WHERE r.account_id = $1
+			  AND r.status = 'waiting'
+		)
+		SELECT id, kind, detail_kind, workflow_name, host, note, origin
+		FROM items
+		ORDER BY CASE kind WHEN 'signoff' THEN 0 WHEN 'secret' THEN 1 WHEN 'clarification' THEN 2 ELSE 3 END, sort_at DESC
+		LIMIT 100`, account, sessionID)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var lines []string
+	for rows.Next() {
+		var id, kind, detailKind, wfName, host, note, origin string
+		if err := rows.Scan(&id, &kind, &detailKind, &wfName, &host, &note, &origin); err != nil {
+			return "", err
+		}
+		tag := kind
+		if kind == "proposal" && detailKind != "" && detailKind != "run" {
+			tag = "proposal:" + detailKind
+		}
+		line := fmt.Sprintf("%s  [%s]  %s", shortID(id), tag, wfName)
+		if host != "" {
+			line += " (" + host + ")"
+		}
+		if kind != "proposal" && detailKind != "" {
+			line += "  step=" + detailKind
+		}
+		line += "  [" + origin + "]"
+		if n := cut(oneLine(note), 120); n != "" {
+			line += "  " + n
+		}
+		lines = append(lines, line)
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	if len(lines) == 0 {
+		return "(nothing waiting on the human in this account)", nil
 	}
 	return strings.Join(lines, "\n"), nil
 }
@@ -1401,6 +1694,10 @@ func queueReasonCategory(reason string) string {
 				if !slices.Contains(dims, "load") {
 					dims = append(dims, "load")
 				}
+			case strings.HasPrefix(p, "concurrency "):
+				if !slices.Contains(dims, "concurrency") {
+					dims = append(dims, "concurrency")
+				}
 			}
 		}
 	} else {
@@ -1587,7 +1884,12 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 			if ak == "" {
 				ak = "clarification"
 			}
+			itemKey := x.propID
+			if itemKey == "" {
+				itemKey = x.runID
+			}
 			askData := map[string]any{
+				"itemKey":      itemKey,
 				"proposalId":   x.propID,
 				"linkId":       x.linkID,
 				"runId":        x.runID,
@@ -1611,7 +1913,13 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 			if note := strings.TrimSpace(x.runNote); note != "" {
 				askText += ": " + note
 			}
-			if err := s.queuePhonePush(ctx, tx, sess, "ask", s.sessionPushTitle(sess), StripMarkdownForPush(askText, maxPushBodyRunes), fmt.Sprintf("/grimm/%s#item-m%d", sess.ID, askMsgID)); err != nil {
+			askTitle := s.sessionPushTitle(sess)
+			askBody := StripMarkdownForPush(askText, maxPushBodyRunes)
+			askURL := fmt.Sprintf("/grimm/%s#item-m%d", sess.ID, askMsgID)
+			if err := s.emitNotificationEvent(ctx, tx, sess, "ask", askTitle, askBody, askURL); err != nil {
+				return false, err
+			}
+			if err := s.queuePhonePush(ctx, tx, sess, "ask", askTitle, askBody, askURL); err != nil {
 				return false, err
 			}
 		}
@@ -1764,7 +2072,13 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 				if errStr := strings.TrimSpace(x.runError); errStr != "" {
 					failText += ": " + errStr
 				}
-				if err := s.queuePhonePush(ctx, tx, sess, "run_failed", s.sessionPushTitle(sess), StripMarkdownForPush(failText, maxPushBodyRunes), "/grimm/"+sess.ID); err != nil {
+				failTitle := s.sessionPushTitle(sess)
+				failBody := StripMarkdownForPush(failText, maxPushBodyRunes)
+				failURL := "/grimm/" + sess.ID
+				if err := s.emitNotificationEvent(ctx, tx, sess, "run_failed", failTitle, failBody, failURL); err != nil {
+					return false, err
+				}
+				if err := s.queuePhonePush(ctx, tx, sess, "run_failed", failTitle, failBody, failURL); err != nil {
 					return false, err
 				}
 			}

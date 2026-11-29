@@ -43,6 +43,7 @@ func (a *app) withdrawProposal(acct accounts.Account, host string) http.HandlerF
 			workflowError(w, err)
 			return
 		}
+		a.notifyGrimmProposal(r.Context(), r.PathValue("id"))
 		writeJSON(w, map[string]string{"status": "withdrawn"})
 	}
 }

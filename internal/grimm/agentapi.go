@@ -41,6 +41,7 @@ type Call struct {
 	Recommend      string   `json:"recommend"`           // workflow prefill --recommend
 	After          []string `json:"after"`               // workflow request --after (repeatable)
 	AfterCondition string   `json:"afterCondition"`      // workflow request --after-condition
+	All            bool     `json:"all,omitempty"`       // workflow list --all
 }
 
 // Caller is who an agent call is from.
@@ -208,7 +209,13 @@ func (s *Service) AgentCall(ctx context.Context, changes *fleet.Changes, account
 			case "catalog":
 				out, err = workflowCatalogText(ctx, tx, sess.Account)
 			case "", "list":
-				out, err = workflowListText(ctx, tx, sess.ID)
+				if c.All {
+					out, err = workflowNeedsYouText(ctx, tx, sess.Account, sess.ID)
+				} else {
+					out, err = workflowListText(ctx, tx, sess.ID)
+				}
+			case "needs-you":
+				out, err = workflowNeedsYouText(ctx, tx, sess.Account, sess.ID)
 			case "status":
 				out, err = workflowStatusText(ctx, tx, sess.ID, arg(1))
 			case "events":
@@ -216,7 +223,7 @@ func (s *Service) AgentCall(ctx context.Context, changes *fleet.Changes, account
 			case "peek":
 				out, err = workflowPeekText(ctx, tx, sess.ID, arg(1), c.Agent, c.Lines)
 			default:
-				return badRequest("workflow catalog | request | withdraw | list | status | events | peek | input | prefill | track | untrack | steer | cancel")
+				return badRequest("workflow catalog | request | withdraw | prefill | attach | list [--all] | needs-you | status | events | peek | input | track | untrack | steer | cancel")
 			}
 			return err
 		case "bus-read":

@@ -181,20 +181,21 @@ func worker(ctx context.Context, tx pgx.Tx, session, name string) (Worker, error
 }
 
 // tell sends text into a worker's session (a message from the manager, the human or a peer),
-// with any directive it has not had yet, and marks it working on a new turn.
-func (s *Service) tell(ctx context.Context, tx pgx.Tx, sess Session, w Worker, text string) error {
+// with any directive it has not had yet, and marks it working on a new turn. It returns the
+// enqueued send_message command ID so failed/expired deliveries can be retried.
+func (s *Service) tell(ctx context.Context, tx pgx.Tx, sess Session, w Worker, text string) (string, error) {
 	switch w.Status {
 	case "archived":
-		return conflict("%s is archived", w.Name)
+		return "", conflict("%s is archived", w.Name)
 	case "failed":
-		return conflict("%s failed to start", w.Name)
+		return "", conflict("%s failed to start", w.Name)
 	}
 	if w.AgentID == "" {
-		return conflict("%s is still starting", w.Name)
+		return "", conflict("%s is still starting", w.Name)
 	}
 	pending, err := pendingDirectives(ctx, tx, sess.ID, w)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if len(pending) > 0 {
 		var b strings.Builder
@@ -203,18 +204,19 @@ func (s *Service) tell(ctx context.Context, tx pgx.Tx, sess Session, w Worker, t
 		}
 		text = b.String() + "\n" + text
 	}
-	if _, err := enqueue(ctx, tx, sess.Host, hostclient.SendMessageKind, hostclient.AgentArgs{AgentID: w.AgentID, Text: text, Behavior: hostclient.Steer}, commandTTL, s.now()); err != nil {
-		return err
+	c, err := enqueue(ctx, tx, sess.Host, hostclient.SendMessageKind, hostclient.AgentArgs{AgentID: w.AgentID, Text: text, Behavior: hostclient.Steer}, commandTTL, s.now())
+	if err != nil {
+		return "", err
 	}
 	for _, d := range pending {
 		if _, err := tx.Exec(ctx, `INSERT INTO grimm_directive_deliveries (session_id, account_id, worker, seq) VALUES ($1, $2, $3, $4)
 			ON CONFLICT DO NOTHING`, sess.ID, sess.Account, w.Name, d.Seq); err != nil {
-			return err
+			return "", err
 		}
 	}
 	_, err = tx.Exec(ctx, `UPDATE grimm_workers SET status = 'running', seen_running = false, result_posted = false, turn_at = $3, finished_at = NULL
 		WHERE session_id = $1 AND name = $2`, sess.ID, w.Name, s.now())
-	return err
+	return c.ID, err
 }
 
 // say is a message to a worker from the manager or the human, also posted on the bus.
@@ -231,10 +233,15 @@ func (s *Service) say(ctx context.Context, tx pgx.Tx, sess Session, from, name, 
 	if from == "human" {
 		header = "[Message from the human, through the Grimm page]"
 	}
-	if err := s.tell(ctx, tx, sess, w, header+"\n\n"+text); err != nil {
+	cmdID, err := s.tell(ctx, tx, sess, w, header+"\n\n"+text)
+	if err != nil {
 		return "", err
 	}
-	if _, err := busRow(ctx, tx, sess, from, w.Name, "chat", text); err != nil {
+	msgID, err := busRow(ctx, tx, sess, from, w.Name, "chat", text)
+	if err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE grimm_messages SET delivered_at = $2, command_id = $3 WHERE id = $1`, msgID, s.now(), cmdID); err != nil {
 		return "", err
 	}
 	if err := event(ctx, tx, sess, from, "say", "info", "Messaged "+w.Name, map[string]string{"worker": w.Name}); err != nil {
@@ -496,7 +503,11 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 		}
 		body = withData(body, d)
 		text := fmt.Sprintf("[Grimm bus #%d: %s from %s]\n\n%s\n\n(Reply with `%s post --to %s --kind handoff - <<'EOF'`.)", seq, kind, sender, body, busCmd, sender)
-		if err := s.tell(ctx, tx, sess, w, text); err != nil {
+		cmdID, err := s.tell(ctx, tx, sess, w, text)
+		if err != nil {
+			return "", err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE grimm_messages SET delivered_at = $2, command_id = $3 WHERE id = $1`, seq, s.now(), cmdID); err != nil {
 			return "", err
 		}
 		out += " (delivered into its session)"
@@ -524,7 +535,7 @@ func (s *Service) senderAlive(ctx context.Context, tx pgx.Tx, sess Session, send
 	var status string
 	var gone bool
 	err := tx.QueryRow(ctx, `UPDATE grimm_workers SET seen_at = $3 WHERE session_id = $1 AND name = $2
-		RETURNING status, gone_at IS NOT NULL`, sess.ID, sender, s.now()).Scan(&status, &gone)
+		RETURNING status, gone_at IS NOT NULL OR archive_reason = 'gone'`, sess.ID, sender, s.now()).Scan(&status, &gone)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -533,7 +544,7 @@ func (s *Service) senderAlive(ctx context.Context, tx pgx.Tx, sess Session, send
 	}
 	data := map[string]any{"worker": sender, "bus": seq, "kind": kind}
 	if gone {
-		if _, err := tx.Exec(ctx, `UPDATE grimm_workers SET status = 'running', archived_at = NULL, gone_at = NULL, finished_at = NULL, seen_running = false
+		if _, err := tx.Exec(ctx, `UPDATE grimm_workers SET status = 'running', archived_at = NULL, gone_at = NULL, archive_reason = '', resume_attempts = 0, finished_at = NULL, seen_running = false
 			WHERE session_id = $1 AND name = $2`, sess.ID, sender); err != nil {
 			return err
 		}
