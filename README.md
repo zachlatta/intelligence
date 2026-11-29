@@ -617,6 +617,13 @@ against its daemon and reports `running`, then `succeeded` with a result (`{"wor
   workspace it no longer listed), skipping one already gone. The result counts them
   (`archivedAgents`). A Paseo-made worktree is removed with it. Optional `waitForAgent` waits for
   that agent to end its turn first, up to the command expiry.
+- `park_agents`: `workspaceId`, `agentId` or `agentIds` (at least one), and optionally
+  `waitForAgent`. The host archives the run's idle agents (those named, those in the workspace and
+  their descendants in any workspace) without archiving the workspace, so its worktree stays. With
+  `waitForAgent`, it first waits for every one of them to end its turn, up to the command expiry.
+  The result lists the agents it archived (`parkedAgents`) and counts them (`archivedAgents`). A
+  run waiting on Zach sends it; a `send_message` to a parked agent refreshes it first, along with
+  the sub-agents named in its optional `unparkAgents`.
 - `worktree_diff`: `workspaceId`. The host reads the workspace directory's uncommitted changes with
   `git status` and `git diff` against `HEAD` (staged, unstaged and untracked files), without
   changing the checkout or index. The result is `{"workspaceId","worktreeDiff"}`, where
@@ -1591,7 +1598,7 @@ A new queued run has no agents or commands yet; a run queued after repository se
 its archived finder history. A ready retry keeps its startup phase and joins
 the queue through `workflow_runs.start_retry_queued`. `workflow_runs.queue_reason` says why it waits
 (every queued run's is kept current while it waits, and cleared on dequeue), its events say when it was `queued` and
-`dequeued`, and `workflow_run_queue` lists each host's queue in order (`position` 1 is first in line; a later run that fits may start before runs that need more room). The
+`dequeued`, and `workflow_run_queue` lists each host's queue in order (`position` 1 is first in line; immediate runs, then answered runs re-entering at the front by `resume_queued_at`, then the rest by `created_at`; a later run that fits may start before runs that need more room). The
 runs list and the run page show it queued, where in line (“2nd in line for host-1”) and why, and
 the run page says when it was queued, not started; the run page's **Start now** starts it at once,
 whatever the host's load (`POST /api/workflow-runs/{id}/start`; for a queued retry the button reads
