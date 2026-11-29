@@ -626,6 +626,9 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 				return CommandResult{}, fmt.Errorf("no workspace %s on this host", a.WorkspaceID)
 			}
 		}
+		if a.Labels["intelligence.run"] != "" && a.Labels["intelligence.role"] == "project" {
+			a.Prompt = prepareProjectFinderPrompt(ctx, a.Prompt)
+		}
 		if err := w.ensureProviderReady(ctx, a.Provider); err != nil {
 			return CommandResult{}, err
 		}

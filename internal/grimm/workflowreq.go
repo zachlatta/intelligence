@@ -76,6 +76,12 @@ func resolveWorkflow(ctx context.Context, tx pgx.Tx, account int64, ref string) 
 // chooseRunHost is the host a requested run starts on: hostFlag, one of account's hosts, or
 // (empty) defHost, the workflow's. A repo named for the run must be one the chosen host reports.
 func chooseRunHost(ctx context.Context, tx pgx.Tx, account int64, wfName, defHost, hostFlag, repo string) (string, error) {
+	return chooseRunHostFor(ctx, tx, account, wfName, defHost, hostFlag, repo, false)
+}
+
+// chooseRunHostFor is chooseRunHost, skipping the premature host_repositories check when hasDeps
+// is true (the upstream dependency may be what sets up the repository on the host).
+func chooseRunHostFor(ctx context.Context, tx pgx.Tx, account int64, wfName, defHost, hostFlag, repo string, hasDeps bool) (string, error) {
 	hostFlag = strings.TrimSpace(hostFlag)
 	if hostFlag == "" || hostFlag == defHost {
 		return defHost, nil
@@ -95,7 +101,7 @@ func chooseRunHost(ctx context.Context, tx pgx.Tx, account int64, wfName, defHos
 	if !slices.Contains(known, hostFlag) {
 		return "", badRequest("unknown host %s: workflow %q can run on one of this account's hosts (%s)", hostFlag, wfName, strings.Join(known, ", "))
 	}
-	if repo = strings.TrimSpace(repo); repo != "" {
+	if repo = strings.TrimSpace(repo); repo != "" && !hasDeps {
 		var has bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM host_repositories WHERE host = $1 AND directory = $2)`, hostFlag, repo).Scan(&has); err != nil {
 			return "", err
@@ -105,6 +111,48 @@ func chooseRunHost(ctx context.Context, tx pgx.Tx, account int64, wfName, defHos
 		}
 	}
 	return hostFlag, nil
+}
+
+// resolveDependencyRef resolves a full UUID or unique prefix to an account's run or run-proposal UUID.
+func resolveDependencyRef(ctx context.Context, tx pgx.Tx, account int64, ref string) (string, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return "", badRequest("--after needs a run or proposal id")
+	}
+	if ValidID(ref) {
+		var ok bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM workflow_runs WHERE account_id = $1 AND id = $2
+			UNION ALL
+			SELECT 1 FROM workflow_proposals WHERE account_id = $1 AND id = $2 AND operation = 'run'
+		)`, account, ref).Scan(&ok); err != nil {
+			return "", err
+		}
+		if !ok {
+			return "", refuse(404, "no workflow run or run proposal matching %q", ref)
+		}
+		return ref, nil
+	}
+	rows, err := tx.Query(ctx, `SELECT id::text FROM (
+			SELECT id, created_at FROM workflow_runs WHERE account_id = $1 AND id::text LIKE $2 || '%'
+			UNION ALL
+			SELECT id, created_at FROM workflow_proposals WHERE account_id = $1 AND operation = 'run' AND id::text LIKE $2 || '%'
+		) matches ORDER BY created_at DESC LIMIT 2`, account, ref)
+	if err != nil {
+		return "", err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return "", err
+	}
+	switch len(ids) {
+	case 0:
+		return "", refuse(404, "no workflow run or run proposal matching %q", ref)
+	case 1:
+		return ids[0], nil
+	default:
+		return "", conflict("multiple runs or proposals match prefix %q; pass a longer id or full UUID", ref)
+	}
 }
 
 // resolveLinkedProposal finds a workflow proposal linked to sessionID by full UUID or prefix.
@@ -185,6 +233,7 @@ func (s *Service) requestWorkflow(ctx context.Context, account int64, host, agen
 	var who Caller
 	var sess Session
 	var wfID, wfName, wfHost, defHost, replacesID string
+	var afterIDs []string
 	if err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		var err error
 		who, err = whoIs(ctx, tx, account, host, agent)
@@ -202,7 +251,7 @@ func (s *Service) requestWorkflow(ctx context.Context, account int64, host, agen
 		if err != nil {
 			return err
 		}
-		wfHost, err = chooseRunHost(ctx, tx, sess.Account, wfName, defHost, c.Host, c.Repo)
+		wfHost, err = chooseRunHostFor(ctx, tx, sess.Account, wfName, defHost, c.Host, c.Repo, len(c.After) > 0)
 		if err != nil {
 			return err
 		}
@@ -210,6 +259,15 @@ func (s *Service) requestWorkflow(ctx context.Context, account int64, host, agen
 			replacesID, _, err = resolveLinkedProposal(ctx, tx, sess.ID, c.Replaces)
 			if err != nil {
 				return err
+			}
+		}
+		for _, ref := range c.After {
+			resolved, rerr := resolveDependencyRef(ctx, tx, sess.Account, ref)
+			if rerr != nil {
+				return rerr
+			}
+			if !slices.Contains(afterIDs, resolved) {
+				afterIDs = append(afterIDs, resolved)
 			}
 		}
 		return nil
@@ -222,13 +280,15 @@ func (s *Service) requestWorkflow(ctx context.Context, account int64, host, agen
 		summary = defaultWorkflowSummary(wfName, input)
 	}
 	propID, err := s.Workflows.Propose(ctx, sess.Account, "host:"+sess.Host, workflow.ProposalRequest{
-		Operation:  "run",
-		WorkflowID: wfID,
-		Input:      input,
-		Summary:    summary,
-		ReplacesID: replacesID,
-		ProposedBy: "grimm:" + sess.ID + ":" + agent,
-		Host:       chosenHost(wfHost, defHost),
+		Operation:           "run",
+		WorkflowID:          wfID,
+		Input:               input,
+		Summary:             summary,
+		ReplacesID:          replacesID,
+		ProposedBy:          "grimm:" + sess.ID + ":" + agent,
+		Host:                chosenHost(wfHost, defHost),
+		DependsOn:           afterIDs,
+		DependencyCondition: strings.TrimSpace(c.AfterCondition),
 	})
 	if err != nil {
 		return "", mapWorkflowError(err)
@@ -258,6 +318,14 @@ func (s *Service) requestWorkflow(ctx context.Context, account int64, host, agen
 				return err
 			}
 		}
+		if len(afterIDs) > 0 {
+			cardData["dependsOn"] = afterIDs
+			if cond := strings.TrimSpace(c.AfterCondition); cond != "" {
+				cardData["dependencyCondition"] = cond
+			} else {
+				cardData["dependencyCondition"] = workflow.DependencyOnSuccess
+			}
+		}
 		msgID, err := threadRow(ctx, tx, locked, "workflow_request", ManagerName, summary, cardData)
 		if err != nil {
 			return err
@@ -279,10 +347,22 @@ func (s *Service) requestWorkflow(ctx context.Context, account int64, host, agen
 	}); err != nil {
 		return "", err
 	}
-	if replacesID != "" {
-		return fmt.Sprintf("requested workflow %s (%s): proposal %s is pending approval in the web UI (replaced %s; no run started yet)", wfName, wfHost, propID, shortID(replacesID)), nil
+	afterNote := ""
+	if len(afterIDs) > 0 {
+		shorts := make([]string, len(afterIDs))
+		for i, id := range afterIDs {
+			shorts[i] = shortID(id)
+		}
+		cond := strings.TrimSpace(c.AfterCondition)
+		if cond == "" {
+			cond = workflow.DependencyOnSuccess
+		}
+		afterNote = fmt.Sprintf("; waits on %s (%s) after approval", strings.Join(shorts, ", "), cond)
 	}
-	return fmt.Sprintf("requested workflow %s (%s): proposal %s is pending approval in the web UI (no run started yet)", wfName, wfHost, propID), nil
+	if replacesID != "" {
+		return fmt.Sprintf("requested workflow %s (%s): proposal %s is pending approval in the web UI (replaced %s%s; no run started yet)", wfName, wfHost, propID, shortID(replacesID), afterNote), nil
+	}
+	return fmt.Sprintf("requested workflow %s (%s): proposal %s is pending approval in the web UI (no run started yet%s)", wfName, wfHost, propID, afterNote), nil
 }
 
 // withdrawWorkflow withdraws a pending workflow proposal created by this session.

@@ -84,7 +84,9 @@ func conflict(format string, a ...any) error {
 
 // Run statuses.
 const (
-	Queued               = "queued" // waits for its host to have room (queue_reason says why; queue.go)
+	WaitingDependency    = "waiting_dependency" // approved, waiting on upstream run/proposal dependencies (does not consume host capacity)
+	DependencyBlocked    = "dependency_blocked" // an upstream dependency failed/canceled/rejected; awaits human start-anyway or cancel
+	Queued               = "queued"             // waits for its host to have room (queue_reason says why; queue.go)
 	FindingProject       = "finding_project"
 	StartingOrchestrator = "starting"
 	Running              = "running"
@@ -719,6 +721,10 @@ func (e *Engine) StartRunTx(ctx context.Context, tx pgx.Tx, account int64, workf
 
 // startRunTx is StartRunTx on chosen, a host of the account's ("": the workflow's).
 func (e *Engine) startRunTx(ctx context.Context, tx pgx.Tx, account int64, workflowID, input, chosen string, requestedAt time.Time) (string, error) {
+	return e.startRunWithDepsTx(ctx, tx, account, workflowID, input, chosen, requestedAt, nil)
+}
+
+func (e *Engine) startRunWithDepsTx(ctx context.Context, tx pgx.Tx, account int64, workflowID, input, chosen string, requestedAt time.Time, deps []resolvedDep) (string, error) {
 	if chosen != "" && !hostclient.ValidName(chosen) {
 		return "", bad("%q is not a host's name", chosen)
 	}
@@ -765,6 +771,58 @@ func (e *Engine) startRunTx(ctx context.Context, tx pgx.Tx, account int64, workf
 		if err := ownsHost(ctx, tx, account, host); err != nil {
 			return err
 		}
+		title := explicitTitleFrom(ctx)
+		if title == "" {
+			title = taskName(input)
+		}
+		priority := d.EffectivePriority()
+		answerExpected := apiActorFrom(ctx).KeyID == "" && (d.Trigger == TriggerEmail || d.Trigger == TriggerVoiceMemo)
+
+		if len(deps) > 0 {
+			// Dependent runs defer host repository/tree validation and capacity admission until
+			// dependencies are satisfied, so they never fail prematurely or hold capacity slots.
+			repo := ""
+			selected := false
+			if d.Project.Mode == ProjectFixed {
+				repo = d.Project.Directory
+				selected = true
+			}
+			estimate, err := repositoryMemory(ctx, tx, account, host, workflowID, repo, selected)
+			if err != nil {
+				return err
+			}
+			now := e.Now()
+			if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, queue_reason, created_at, updated_at,
+				repo, project_selected, estimated_memory_bytes, queued_at_creation, requested_at, answer_expected, priority, host_chosen)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, '', $8, $8, $9, $10, $11, false, $12, $13, $14, $15) RETURNING id::text`,
+				account, workflowID, version, host, title, input, WaitingDependency, now, repo, selected, estimate, requestedAt, answerExpected, priority, hostChosen).Scan(&id); err != nil {
+				return err
+			}
+			if err := insertRunDependenciesTx(ctx, tx, account, id, deps, now); err != nil {
+				return err
+			}
+			r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", id))
+			if err != nil {
+				return err
+			}
+			if err := e.event(ctx, tx, r, "started", nil, nil, input); err != nil {
+				return err
+			}
+			ev, err := evaluateRunDependenciesTx(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+			if len(ev.blocked) > 0 {
+				return e.markRunDependencyBlockedTx(ctx, tx, r, formatBlockedDepsReason(ev.blocked))
+			}
+			if ev.allSatisfied {
+				// Leave in waiting_dependency so post-commit ReconcileDependencies can perform
+				// any out-of-transaction host validation (e.g. map-mode treeSource) before release.
+				return nil
+			}
+			return e.event(ctx, tx, r, "waiting_dependency", nil, nil, formatWaitingDepsSummary(ev.waiting))
+		}
+
 		if hostChosen {
 			if err := hasFixedDirectory(ctx, tx, d, host); err != nil {
 				return err
@@ -814,7 +872,6 @@ func (e *Engine) startRunTx(ctx context.Context, tx pgx.Tx, account int64, workf
 		if err != nil {
 			return err
 		}
-		priority := d.EffectivePriority()
 		var why string
 		if priority != PriorityImmediate { // immediate skips the queue and the host's capacity
 			why, err = e.room(ctx, tx, host, "", repo, estimate)
@@ -828,11 +885,6 @@ func (e *Engine) startRunTx(ctx context.Context, tx pgx.Tx, account int64, workf
 		if why != "" {
 			status = Queued
 		}
-		title := explicitTitleFrom(ctx)
-		if title == "" {
-			title = taskName(input)
-		}
-		answerExpected := apiActorFrom(ctx).KeyID == "" && (d.Trigger == TriggerEmail || d.Trigger == TriggerVoiceMemo)
 		if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, queue_reason, created_at, updated_at,
 			repo, project_selected, estimated_memory_bytes, queued_at_creation, requested_at, answer_expected, priority, host_chosen)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $10, $11, $12, $13, $14, $15, $16, $17) RETURNING id::text`, account, workflowID, version, host, title, input,
@@ -933,7 +985,11 @@ func projectStartArgs(ctx context.Context, tx pgx.Tx, r run) (json.RawMessage, e
 	if err != nil {
 		return nil, err
 	}
-	prompt, err := ProjectPrompt(r.ID, r.Def, r.Input, repos)
+	input := r.Input
+	if outcomes, oerr := loadDependencyOutcomes(ctx, tx, r.ID); oerr == nil && len(outcomes) > 0 {
+		input = strings.TrimSpace(input) + "\n\n" + formatDependencyContext(outcomes)
+	}
+	prompt, err := ProjectPrompt(r.ID, r.Def, input, repos)
 	if err != nil {
 		return nil, credentialRefusal(err)
 	}
@@ -950,6 +1006,9 @@ func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (j
 	}
 	wsTitle, _ := runNames(r.ID, r.Name, r.Title)
 	v := r.vars()
+	if outcomes, oerr := loadDependencyOutcomes(ctx, tx, r.ID); oerr == nil && len(outcomes) > 0 {
+		v.Dependencies = formatDependencyContext(outcomes)
+	}
 	if d.Trigger == TriggerEmail || d.Trigger == TriggerVoiceMemo {
 		live, err := liveRuns(ctx, tx, r.Account, r.ID)
 		if err != nil {
@@ -1111,6 +1170,7 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 	})
 	if err == nil {
 		e.sendFailureAlertsBestEffort(ctx)
+		e.reconcileDependenciesBestEffort(ctx)
 		flushPushes()
 	}
 	return err
@@ -1206,6 +1266,7 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 		return "", err
 	}
 	e.sendFailureAlertsBestEffort(ctx)
+	e.reconcileDependenciesBestEffort(ctx)
 	flushPushes()
 	return msg, nil
 }
@@ -1239,6 +1300,8 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 		return "", conflict("This run is over (%s). Do nothing more for it.", r.Status)
 	case Queued:
 		return "", conflict("This run is queued for room on its host. Do nothing for it.")
+	case WaitingDependency, DependencyBlocked:
+		return "", conflict("This run is waiting on its upstream dependencies. Do nothing for it.")
 	}
 	if m.Move == "status" {
 		line, eta, err := activityValues(m)
@@ -1942,7 +2005,7 @@ func (e *Engine) MessageTx(ctx context.Context, tx pgx.Tx, account int64, runID,
 			return err
 		}
 		return e.event(ctx, tx, r, "message", nil, nil, what)
-	case FindingProject, Queued:
+	case FindingProject, Queued, WaitingDependency, DependencyBlocked:
 		if r.ResumeQueuedAt != nil {
 			addition := "\n\n" + what + ":\n\n" + text
 			if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET resume_prompt = resume_prompt || $2, updated_at = $3 WHERE id = $1",
@@ -2009,7 +2072,7 @@ func (e *Engine) addInputLocked(ctx context.Context, tx pgx.Tx, account int64, r
 	switch r.Status {
 	case Succeeded, Failed, Canceled:
 		return conflict("additional input cannot be sent to a finished run (%s)", r.Status)
-	case Queued, FindingProject, StartingOrchestrator, Running, Stalled:
+	case WaitingDependency, DependencyBlocked, Queued, FindingProject, StartingOrchestrator, Running, Stalled:
 	default:
 		return conflict("additional input cannot be sent in status %s", r.Status)
 	}
@@ -2125,7 +2188,7 @@ func (e *Engine) CancelWithReason(ctx context.Context, account int64, runID, rea
 			return bad("%s", err)
 		}
 	}
-	return e.forAccount(ctx, account, runID, func(tx pgx.Tx, r run) error {
+	err := e.forAccount(ctx, account, runID, func(tx pgx.Tx, r run) error {
 		switch r.Status {
 		case Succeeded, Failed, Canceled:
 			return conflict("this run is already over (%s)", r.Status)
@@ -2167,6 +2230,10 @@ func (e *Engine) CancelWithReason(ctx context.Context, account int64, runID, rea
 			r.ID, Canceled, e.Now())
 		return err
 	})
+	if err == nil {
+		e.reconcileDependenciesBestEffort(ctx)
+	}
+	return err
 }
 
 func (e *Engine) forAccount(ctx context.Context, account int64, runID string, f func(pgx.Tx, run) error) error {

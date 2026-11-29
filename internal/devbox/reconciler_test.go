@@ -1,0 +1,1000 @@
+package devbox_test
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/devbox"
+	"github.com/zachlatta/intelligence/internal/webpush"
+	"github.com/zachlatta/intelligence/internal/workflow"
+)
+
+type pushRecord struct {
+	AccountID int64
+	Msg       webpush.Message
+}
+
+type fakePush struct {
+	mu   sync.Mutex
+	sent []pushRecord
+}
+
+func (f *fakePush) SendAccount(_ context.Context, accountID int64, msg webpush.Message) (int, int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sent = append(f.sent, pushRecord{AccountID: accountID, Msg: msg})
+	return 1, 0, nil
+}
+
+func (f *fakePush) records() []pushRecord {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]pushRecord(nil), f.sent...)
+}
+
+var t0 = time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+
+type fixture struct {
+	t         *testing.T
+	d         dbtest.DB
+	accountID int64
+	workflow  string
+}
+
+func setup(t *testing.T) *fixture {
+	t.Helper()
+	d := dbtest.New(t)
+	ctx := context.Background()
+	f := &fixture{t: t, d: d}
+	f.exec(`INSERT INTO hosts (name, last_seen) VALUES ('seed-host', $1)`, t0)
+	dbtest.Reader(t, d, "seed-host")
+	if err := d.Owner.QueryRow(ctx, `SELECT account_id FROM host_keys WHERE host = 'seed-host'`).Scan(&f.accountID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Owner.QueryRow(ctx, `INSERT INTO workflows (account_id, name, version, created_at, updated_at)
+		VALUES ($1, 'Task', 1, $2, $2) RETURNING id`, f.accountID, t0).Scan(&f.workflow); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`INSERT INTO workflow_versions (workflow_id, version, account_id, definition, created_at)
+		VALUES ($1, 1, $2, '{"trigger":"task"}', $3)`, f.workflow, f.accountID, t0)
+	return f
+}
+
+func (f *fixture) exec(sql string, args ...any) {
+	f.t.Helper()
+	if _, err := f.d.Owner.Exec(context.Background(), sql, args...); err != nil {
+		f.t.Fatalf("exec %q: %v", sql, err)
+	}
+}
+
+func (f *fixture) markReady(hostName string, at time.Time) {
+	f.t.Helper()
+	f.exec(`UPDATE devbox_instances SET state = 'ready', ready_at = $2, last_active_at = $2 WHERE host_name = $1`, hostName, at)
+	f.exec(`UPDATE hosts SET stream_id = gen_random_uuid(), last_seen = $2, connected = true WHERE name = $1`, hostName, at)
+}
+
+func (f *fixture) insertRun(hostName, status string, at time.Time) string {
+	f.t.Helper()
+	var id string
+	err := f.d.Owner.QueryRow(context.Background(), `INSERT INTO workflow_runs
+		(account_id, workflow_id, version, host, title, input, status, created_at, updated_at)
+		VALUES ($1, $2, 1, $3, 'Run', 'do work', $4, $5, $5) RETURNING id`,
+		f.accountID, f.workflow, hostName, status, at).Scan(&id)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return id
+}
+
+func (f *fixture) instanceRow(id string) (state, deleteReason, wipeMethod string, wipeVerifiedAt, deletedAt, idleSince *time.Time, accrued float64) {
+	f.t.Helper()
+	err := f.d.Owner.QueryRow(context.Background(), `SELECT state, delete_reason, wipe_method, wipe_verified_at, deleted_at, idle_since, accrued_usd
+		FROM devbox_instances WHERE id = $1`, id).
+		Scan(&state, &deleteReason, &wipeMethod, &wipeVerifiedAt, &deletedAt, &idleSince, &accrued)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return
+}
+
+func TestFakeProviderLifecycle(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := t0
+	fp := devbox.NewFakeProvider("hetzner_auction")
+	fp.Now = func() time.Time { return now }
+
+	spec, err := fp.Quote(ctx, 64, 6, false)
+	if err != nil {
+		t.Fatalf("Quote: %v", err)
+	}
+	if spec.Provider != "hetzner_auction" || spec.RAMGiB < 64 || spec.HourlyUSD <= 0 {
+		t.Fatalf("unexpected spec: %+v", spec)
+	}
+
+	ref, err := fp.Create(ctx, devbox.CreateReq{
+		DevboxID:      "devbox-1",
+		HostName:      "devbox-20261129-a1b2",
+		Spec:          spec,
+		HardExpiresAt: now.Add(8 * time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if ref.ProviderInstanceID == "" || ref.IP == "" {
+		t.Fatalf("empty ref: %+v", ref)
+	}
+
+	st, err := fp.Status(ctx, ref.ProviderInstanceID)
+	if err != nil || st.State != "running" {
+		t.Fatalf("Status = %+v, err = %v", st, err)
+	}
+
+	active, err := fp.ListActive(ctx)
+	if err != nil || len(active) != 1 || active[0].ProviderInstanceID != ref.ProviderInstanceID {
+		t.Fatalf("ListActive = %+v, err = %v", active, err)
+	}
+
+	wipe, err := fp.Wipe(ctx, ref.ProviderInstanceID)
+	if err != nil || wipe.Method != devbox.WipeNVMeCrypto || wipe.VerifiedAt.IsZero() {
+		t.Fatalf("Wipe = %+v, err = %v", wipe, err)
+	}
+
+	if err := fp.Delete(ctx, ref.ProviderInstanceID); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	// Delete must be idempotent.
+	if err := fp.Delete(ctx, ref.ProviderInstanceID); err != nil {
+		t.Fatalf("second Delete should be idempotent: %v", err)
+	}
+	active, err = fp.ListActive(ctx)
+	if err != nil || len(active) != 0 {
+		t.Fatalf("ListActive after Delete = %+v, err = %v", active, err)
+	}
+}
+
+func TestIdleTeardownAndDraining(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := context.Background()
+	now := t0
+	fp := devbox.NewFakeProvider("hetzner_auction")
+	fp.Now = func() time.Time { return now }
+	push := &fakePush{}
+
+	rec := &devbox.Reconciler{
+		DB:        f.d.Owner,
+		Providers: map[string]devbox.Provider{"hetzner_auction": fp},
+		Push:      push,
+		Now:       func() time.Time { return now },
+	}
+
+	spec, err := fp.Quote(ctx, 64, 6, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, err := rec.Provision(ctx, f.accountID, "devbox-idle-1", spec, devbox.ProvisionOpts{})
+	if err != nil {
+		t.Fatalf("Provision: %v", err)
+	}
+	f.markReady(inst.HostName, now)
+
+	// Insert an active workflow run -> box stays ready and idle_since stays NULL.
+	runID := f.insertRun(inst.HostName, "running", now)
+	now = now.Add(30 * time.Minute)
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	state, _, _, _, _, idleSince, _ := f.instanceRow(inst.ID)
+	if state != "ready" || idleSince != nil {
+		t.Fatalf("active box should stay ready with nil idle_since; got state=%q idle_since=%v", state, idleSince)
+	}
+
+	// Finish the run -> idle clock begins on next tick.
+	f.exec(`UPDATE workflow_runs SET status = 'succeeded', finished_at = $2 WHERE id = $1`, runID, now)
+	now = now.Add(30 * time.Second)
+	idleStart := now
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	state, _, _, _, _, idleSince, _ = f.instanceRow(inst.ID)
+	if state != "ready" || idleSince == nil || !idleSince.Equal(idleStart) {
+		t.Fatalf("want ready with idle_since=%v; got state=%q idle_since=%v", idleStart, state, idleSince)
+	}
+
+	// At idle_since + 55 min (idle_timeout_min - 5 min), box enters draining and hosts.draining = true.
+	now = idleStart.Add(55 * time.Minute)
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	state, _, _, _, _, _, _ = f.instanceRow(inst.ID)
+	if state != "draining" {
+		t.Fatalf("at 55m idle want state=draining, got %q", state)
+	}
+	var hostDraining, hostAvailable bool
+	var hostAvail string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT draining, available, availability FROM host_status WHERE name = $1`, inst.HostName).
+		Scan(&hostDraining, &hostAvailable, &hostAvail); err != nil {
+		t.Fatal(err)
+	}
+	if !hostDraining || hostAvailable || hostAvail != "draining" {
+		t.Fatalf("host_status want draining=true available=false availability=draining; got %v %v %q", hostDraining, hostAvailable, hostAvail)
+	}
+
+	// At idle_since + 60 min (1 h idle), box is wiped, wipe recorded, then deleted.
+	now = idleStart.Add(60 * time.Minute)
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	state, reason, wipeMethod, wipeAt, deletedAt, _, _ := f.instanceRow(inst.ID)
+	if state != "deleted" || reason != "idle" {
+		t.Fatalf("want deleted/idle, got %q/%q", state, reason)
+	}
+	if wipeMethod != devbox.WipeNVMeCrypto || wipeAt == nil || deletedAt == nil {
+		t.Fatalf("want wipe recorded before delete; method=%q wipeAt=%v deletedAt=%v", wipeMethod, wipeAt, deletedAt)
+	}
+	// Verify Wipe happened strictly before Delete at the provider.
+	events := fp.Events()
+	wipeIdx, delIdx := -1, -1
+	for i, ev := range events {
+		if ev.ProviderID == inst.ProviderInstanceID && ev.Op == "wipe" && wipeIdx == -1 {
+			wipeIdx = i
+		}
+		if ev.ProviderID == inst.ProviderInstanceID && ev.Op == "delete" && delIdx == -1 {
+			delIdx = i
+		}
+	}
+	if wipeIdx == -1 || delIdx == -1 || wipeIdx >= delIdx {
+		t.Fatalf("want wipe before delete, got events: %+v", events)
+	}
+	// Host key revoked on teardown.
+	var keyCount int
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM host_keys WHERE host = $1`, inst.HostName).Scan(&keyCount); err != nil {
+		t.Fatal(err)
+	}
+	if keyCount != 0 {
+		t.Fatalf("expected host_keys revoked on teardown, found %d", keyCount)
+	}
+}
+
+func TestHardLifetimeCapUnconditional(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := context.Background()
+	now := t0
+	fp := devbox.NewFakeProvider("hetzner_auction")
+	fp.Now = func() time.Time { return now }
+	push := &fakePush{}
+
+	rec := &devbox.Reconciler{
+		DB:        f.d.Owner,
+		Providers: map[string]devbox.Provider{"hetzner_auction": fp},
+		Runs:      workflow.NewEngine(f.d.Owner, func() time.Time { return now }),
+		Push:      push,
+		Now:       func() time.Time { return now },
+	}
+
+	spec := devbox.Spec{
+		Provider:   "hetzner_auction",
+		ProductID:  "auc-64",
+		Location:   "fsn1",
+		CPUs:       6,
+		RAMGiB:     64,
+		DiskGB:     1024,
+		HourlyUSD:  0.18, // 8h = $1.44 < $2.50 spend cap, so 8h hard lifetime governs
+		MonthlyUSD: 111.0,
+	}
+	inst, err := rec.Provision(ctx, f.accountID, "devbox-hard-1", spec, devbox.ProvisionOpts{})
+	if err != nil {
+		t.Fatalf("Provision: %v", err)
+	}
+	f.markReady(inst.HostName, now)
+	runID := f.insertRun(inst.HostName, "running", now)
+	f.exec(`UPDATE workflow_runs SET orchestrator_id = 'orch-hard-1', pending_command = gen_random_uuid(), queue_reason = 'stale' WHERE id = $1`, runID)
+	queuedRunID := f.insertRun(inst.HostName, "queued", now)
+
+	// At 7h 45m (hard_expires_at - 15m), send exactly one Web Push warning.
+	now = t0.Add(7*time.Hour + 45*time.Minute)
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := push.records(); len(got) != 1 || !strings.Contains(strings.ToLower(got[0].Msg.Body), "hard cap") {
+		t.Fatalf("want 1 hard cap warning push, got %+v", got)
+	}
+	// Next 30s tick must not duplicate the warning.
+	now = now.Add(30 * time.Second)
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := push.records(); len(got) != 1 {
+		t.Fatalf("warning should not repeat; got %d pushes", len(got))
+	}
+
+	// At 8h, unconditionally tear down even though the workflow run is still running.
+	now = t0.Add(8 * time.Hour)
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	state, reason, wipeMethod, wipeAt, _, _, _ := f.instanceRow(inst.ID)
+	if state != "deleted" || reason != "hard_lifetime" || wipeMethod == "" || wipeAt == nil {
+		t.Fatalf("want deleted/hard_lifetime with wipe; got state=%q reason=%q wipe=%q/%v", state, reason, wipeMethod, wipeAt)
+	}
+
+	// Active run was cleanly ended through workflow.Engine (status=canceled, pending_command cleared,
+	// cancel event recorded, cancel_agent command queued).
+	var runStatus, queueReason string
+	var pendingCmd *string
+	var finishedAt *time.Time
+	if err := f.d.Owner.QueryRow(ctx, `SELECT status, pending_command, queue_reason, finished_at FROM workflow_runs WHERE id = $1`, runID).
+		Scan(&runStatus, &pendingCmd, &queueReason, &finishedAt); err != nil {
+		t.Fatal(err)
+	}
+	if runStatus != "canceled" || pendingCmd != nil || queueReason != "" || finishedAt == nil {
+		t.Fatalf("want active run cleanly canceled via engine; got status=%q pendingCmd=%v queueReason=%q finishedAt=%v",
+			runStatus, pendingCmd, queueReason, finishedAt)
+	}
+	var eventKind, eventText string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT kind, text FROM workflow_run_events WHERE run_id = $1 ORDER BY id DESC LIMIT 1`, runID).
+		Scan(&eventKind, &eventText); err != nil {
+		t.Fatalf("expected cancel event on workflow_run_events: %v", err)
+	}
+	if eventKind != "cancel" || !strings.Contains(eventText, "hard lifetime/spend cap") {
+		t.Fatalf("want cancel event with cap reason, got kind=%q text=%q", eventKind, eventText)
+	}
+	var cancelCmds int
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM commands WHERE host = $1 AND kind = 'cancel_agent'`, inst.HostName).Scan(&cancelCmds); err != nil {
+		t.Fatal(err)
+	}
+	if cancelCmds != 1 {
+		t.Fatalf("want 1 cancel_agent command queued for orchestrator, got %d", cancelCmds)
+	}
+
+	// A queued run that never started on this host must NOT be wrongly ended.
+	var queuedStatus string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT status FROM workflow_runs WHERE id = $1`, queuedRunID).Scan(&queuedStatus); err != nil {
+		t.Fatal(err)
+	}
+	if queuedStatus != "queued" {
+		t.Fatalf("queued run should stay queued, got %q", queuedStatus)
+	}
+}
+
+func TestPerBoxSpendCap(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := context.Background()
+	now := t0
+	fp := devbox.NewFakeProvider("hetzner_auction")
+	fp.Now = func() time.Time { return now }
+
+	rec := &devbox.Reconciler{
+		DB:        f.d.Owner,
+		Providers: map[string]devbox.Provider{"hetzner_auction": fp},
+		Runs:      workflow.NewEngine(f.d.Owner, func() time.Time { return now }),
+		Now:       func() time.Time { return now },
+	}
+
+	// Refuses a box whose single-hour price exceeds the $2.50/box spend cap.
+	tooExpensive := devbox.Spec{Provider: "hetzner_auction", ProductID: "gpu-huge", HourlyUSD: 3.00}
+	if _, err := rec.Provision(ctx, f.accountID, "devbox-too-expensive", tooExpensive, devbox.ProvisionOpts{}); !errors.Is(err, devbox.ErrBoxSpendCapExceeded) {
+		t.Fatalf("want ErrBoxSpendCapExceeded, got %v", err)
+	}
+
+	// $0.50/h with $2.50 cap -> hard_expires_at = created_at + 5h (shorter than 8h lifetime).
+	spec := devbox.Spec{Provider: "hetzner_auction", ProductID: "auc-128", HourlyUSD: 0.50, MonthlyUSD: 300}
+	inst, err := rec.Provision(ctx, f.accountID, "devbox-spend-1", spec, devbox.ProvisionOpts{})
+	if err != nil {
+		t.Fatalf("Provision: %v", err)
+	}
+	if !inst.HardExpiresAt.Equal(t0.Add(5 * time.Hour)) {
+		t.Fatalf("HardExpiresAt = %v, want %v", inst.HardExpiresAt, t0.Add(5*time.Hour))
+	}
+	f.markReady(inst.HostName, now)
+	runID := f.insertRun(inst.HostName, "running", now)
+	f.exec(`UPDATE workflow_runs SET pending_command = gen_random_uuid() WHERE id = $1`, runID)
+	queuedRunID := f.insertRun(inst.HostName, "queued", now)
+
+	// At 4h 30m (5 billed hours = $2.50), spend cap is hit -> unconditional teardown with delete_reason='spend_cap'.
+	now = t0.Add(4*time.Hour + 30*time.Minute)
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	state, reason, wipeMethod, wipeAt, _, _, accrued := f.instanceRow(inst.ID)
+	if state != "deleted" || reason != "spend_cap" || wipeMethod == "" || wipeAt == nil {
+		t.Fatalf("want deleted/spend_cap with wipe; got state=%q reason=%q wipe=%q/%v accrued=%.2f", state, reason, wipeMethod, wipeAt, accrued)
+	}
+	if accrued != 2.50 {
+		t.Fatalf("accrued = %.2f, want 2.50", accrued)
+	}
+
+	// Started run ended cleanly through workflow.Engine; queued run stayed queued.
+	var runStatus string
+	var pendingCmd *string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT status, pending_command FROM workflow_runs WHERE id = $1`, runID).Scan(&runStatus, &pendingCmd); err != nil {
+		t.Fatal(err)
+	}
+	if runStatus != "canceled" || pendingCmd != nil {
+		t.Fatalf("want started run canceled with nil pending_command; got status=%q pendingCmd=%v", runStatus, pendingCmd)
+	}
+	var events int
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind = 'cancel'`, runID).Scan(&events); err != nil {
+		t.Fatal(err)
+	}
+	if events != 1 {
+		t.Fatalf("want 1 cancel event for spend-cap run, got %d", events)
+	}
+	var queuedStatus string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT status FROM workflow_runs WHERE id = $1`, queuedRunID).Scan(&queuedStatus); err != nil {
+		t.Fatal(err)
+	}
+	if queuedStatus != "queued" {
+		t.Fatalf("queued run should stay queued, got %q", queuedStatus)
+	}
+}
+
+func TestMonthlyBudgetCeilingAndWebPushAlerts(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := context.Background()
+	now := t0
+	fp := devbox.NewFakeProvider("hetzner_auction")
+	fp.Now = func() time.Time { return now }
+	push := &fakePush{}
+
+	rec := &devbox.Reconciler{
+		DB:               f.d.Owner,
+		Providers:        map[string]devbox.Provider{"hetzner_auction": fp},
+		Push:             push,
+		MonthlyBudgetUSD: 50.0,
+		Now:              func() time.Time { return now },
+	}
+
+	// Historical spend from previous month ($45) must not count toward this month.
+	prevMonth := t0.AddDate(0, -1, 0)
+	f.exec(`INSERT INTO devbox_instances (account_id, host_name, provider, provider_instance_id, hourly_usd, state, created_at, hard_expires_at, accrued_usd, deleted_at, delete_reason)
+		VALUES ($1, 'devbox-last-month', 'hetzner_auction', 'old-1', 1.0, 'deleted', $2, $3, 45.0, $3, 'idle')`,
+		f.accountID, prevMonth, prevMonth.Add(8*time.Hour))
+
+	// Seed $25.00 spend this month -> 50% threshold.
+	f.exec(`INSERT INTO devbox_instances (account_id, host_name, provider, provider_instance_id, hourly_usd, state, created_at, hard_expires_at, accrued_usd, deleted_at, delete_reason)
+		VALUES ($1, 'devbox-m-50', 'hetzner_auction', 'm-50', 1.0, 'deleted', $2, $3, 25.0, $3, 'idle')`,
+		f.accountID, t0.Add(-2*time.Hour), t0.Add(-time.Hour))
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	recs := push.records()
+	if len(recs) != 1 || !strings.Contains(recs[0].Msg.Title, "50%") {
+		t.Fatalf("want 50%% budget alert, got %+v", recs)
+	}
+
+	// Restart reconciler and tick again -> 50% alert must NOT duplicate.
+	rec2 := &devbox.Reconciler{
+		DB:               f.d.Owner,
+		Providers:        map[string]devbox.Provider{"hetzner_auction": fp},
+		Push:             push,
+		MonthlyBudgetUSD: 50.0,
+		Now:              func() time.Time { return now },
+	}
+	if err := rec2.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(push.records()) != 1 {
+		t.Fatalf("50%% alert duplicated across restart: %+v", push.records())
+	}
+
+	// Add $15.00 more (total $40.00 = 80%) -> 80% alert fires.
+	f.exec(`INSERT INTO devbox_instances (account_id, host_name, provider, provider_instance_id, hourly_usd, state, created_at, hard_expires_at, accrued_usd, deleted_at, delete_reason)
+		VALUES ($1, 'devbox-m-80', 'hetzner_auction', 'm-80', 1.0, 'deleted', $2, $3, 15.0, $3, 'idle')`,
+		f.accountID, t0.Add(-2*time.Hour), t0.Add(-time.Hour))
+	if err := rec2.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	recs = push.records()
+	if len(recs) != 2 || !strings.Contains(recs[1].Msg.Title, "80%") {
+		t.Fatalf("want 80%% budget alert, got %+v", recs)
+	}
+
+	// Still under ceiling: Provision is allowed.
+	spec := devbox.Spec{Provider: "hetzner_auction", ProductID: "auc-64", HourlyUSD: 0.20}
+	if err := rec2.CheckBudget(ctx, f.accountID, now); err != nil {
+		t.Fatalf("expected budget headroom at $40/$50, got %v", err)
+	}
+
+	// Add $10.00 more (total $50.00 = 100%) -> 100% alert fires and new boxes are refused.
+	f.exec(`INSERT INTO devbox_instances (account_id, host_name, provider, provider_instance_id, hourly_usd, state, created_at, hard_expires_at, accrued_usd, deleted_at, delete_reason)
+		VALUES ($1, 'devbox-m-100', 'hetzner_auction', 'm-100', 1.0, 'deleted', $2, $3, 10.0, $3, 'idle')`,
+		f.accountID, t0.Add(-2*time.Hour), t0.Add(-time.Hour))
+	if err := rec2.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	recs = push.records()
+	if len(recs) != 3 || !strings.Contains(recs[2].Msg.Title, "100%") {
+		t.Fatalf("want 100%% budget alert, got %+v", recs)
+	}
+
+	// Refuses new box at ceiling and never calls Provider.Create.
+	beforeEvents := len(fp.Events())
+	if _, err := rec2.Provision(ctx, f.accountID, "devbox-over-budget", spec, devbox.ProvisionOpts{}); !errors.Is(err, devbox.ErrMonthlyBudgetExceeded) {
+		t.Fatalf("want ErrMonthlyBudgetExceeded at $50/$50, got %v", err)
+	}
+	if len(fp.Events()) != beforeEvents {
+		t.Fatalf("Provider.Create should not be called when monthly budget is exceeded")
+	}
+}
+
+func TestRestartMidTeardown(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := context.Background()
+	now := t0
+	fp := devbox.NewFakeProvider("hetzner_auction")
+	fp.Now = func() time.Time { return now }
+
+	rec := &devbox.Reconciler{
+		DB:        f.d.Owner,
+		Providers: map[string]devbox.Provider{"hetzner_auction": fp},
+		Now:       func() time.Time { return now },
+	}
+
+	spec := devbox.Spec{Provider: "hetzner_auction", ProductID: "auc-64", HourlyUSD: 0.18}
+	inst, err := rec.Provision(ctx, f.accountID, "devbox-restart-1", spec, devbox.ProvisionOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.markReady(inst.HostName, now)
+
+	// Make Wipe fail first during an idle teardown (before hard cap and within 120s wipe budget) -> Delete must NOT be called.
+	fp.SetWipeHook(func(id string) (devbox.WipeResult, error) {
+		return devbox.WipeResult{}, errors.New("rescue ssh unreachable")
+	})
+	now = t0.Add(time.Minute)
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now = t0.Add(61 * time.Minute)
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	state, _, wipeMethod, wipeAt, _, _, _ := f.instanceRow(inst.ID)
+	if state != "wiping" || wipeMethod != "" || wipeAt != nil {
+		t.Fatalf("while wipe fails, want state=wiping and no wipe recorded; got state=%q wipe=%q/%v", state, wipeMethod, wipeAt)
+	}
+	if fp.DeleteCount(inst.ProviderInstanceID) != 0 {
+		t.Fatalf("Delete must not be called before Wipe succeeds")
+	}
+
+	// Simulate server restart: Wipe now succeeds, but Delete fails (crash mid-teardown!).
+	fp.SetWipeHook(nil)
+	fp.SetDeleteHook(func(id string) error {
+		return errors.New("provider 503 during cancel")
+	})
+	recAfterRestart1 := &devbox.Reconciler{
+		DB:        f.d.Owner,
+		Providers: map[string]devbox.Provider{"hetzner_auction": fp},
+		Now:       func() time.Time { return now },
+	}
+	now = now.Add(30 * time.Second)
+	if err := recAfterRestart1.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	state, _, wipeMethod, wipeAt, deletedAt, _, _ := f.instanceRow(inst.ID)
+	if state != "deleting" || wipeMethod != devbox.WipeNVMeCrypto || wipeAt == nil || deletedAt != nil {
+		t.Fatalf("after wipe succeeded and delete failed, want state=deleting with wipe persisted; got state=%q wipe=%q/%v deletedAt=%v",
+			state, wipeMethod, wipeAt, deletedAt)
+	}
+	wipesBefore := fp.WipeCount(inst.ProviderInstanceID)
+	if wipesBefore != 1 {
+		t.Fatalf("want 1 successful wipe, got %d", wipesBefore)
+	}
+
+	// Simulate second server restart: Delete now succeeds; Wipe must NOT be called again.
+	fp.SetDeleteHook(nil)
+	recAfterRestart2 := &devbox.Reconciler{
+		DB:        f.d.Owner,
+		Providers: map[string]devbox.Provider{"hetzner_auction": fp},
+		Now:       func() time.Time { return now },
+	}
+	now = now.Add(30 * time.Second)
+	if err := recAfterRestart2.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	state, _, wipeMethod2, wipeAt2, deletedAt2, _, _ := f.instanceRow(inst.ID)
+	if state != "deleted" || deletedAt2 == nil || wipeMethod2 != wipeMethod || !wipeAt2.Equal(*wipeAt) {
+		t.Fatalf("want deleted with preserved wipe; got state=%q wipe=%q/%v deletedAt=%v", state, wipeMethod2, wipeAt2, deletedAt2)
+	}
+	if got := fp.WipeCount(inst.ProviderInstanceID); got != wipesBefore {
+		t.Fatalf("Wipe should not re-run after restart in state=deleting; got %d wipes, want %d", got, wipesBefore)
+	}
+	active, _ := fp.ListActive(ctx)
+	if len(active) != 0 {
+		t.Fatalf("provider should have 0 active instances, got %+v", active)
+	}
+}
+
+func TestOrphanSweep(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := context.Background()
+	now := t0
+	fp := devbox.NewFakeProvider("hetzner_auction")
+	fp.Now = func() time.Time { return now }
+	push := &fakePush{}
+
+	rec := &devbox.Reconciler{
+		DB:             f.d.Owner,
+		Providers:      map[string]devbox.Provider{"hetzner_auction": fp},
+		Push:           push,
+		AlertAccountID: f.accountID,
+		Now:            func() time.Time { return now },
+	}
+
+	// 1) Managed orphan with NO DB row.
+	fp.InjectOrphan(devbox.ProviderInstance{
+		ProviderInstanceID: "orphan-no-row",
+		HostName:           "devbox-ghost-1",
+		IP:                 "192.0.2.10",
+		CreatedAt:          t0.Add(-20 * time.Minute),
+		Managed:            true,
+	})
+	// 2) Managed orphan whose DB row is already deleted.
+	f.exec(`INSERT INTO devbox_instances (account_id, host_name, provider, provider_instance_id, hourly_usd, state, created_at, hard_expires_at, deleted_at, delete_reason)
+		VALUES ($1, 'devbox-already-deleted', 'hetzner_auction', 'orphan-deleted-row', 0.18, 'deleted', $2, $3, $4, 'idle')`,
+		f.accountID, t0.Add(-2*time.Hour), t0.Add(6*time.Hour), t0.Add(-1*time.Hour))
+	fp.InjectOrphan(devbox.ProviderInstance{
+		ProviderInstanceID: "orphan-deleted-row",
+		HostName:           "devbox-already-deleted",
+		IP:                 "192.0.2.11",
+		CreatedAt:          t0.Add(-2 * time.Hour),
+		Managed:            true,
+	})
+	// 3) Managed instance stuck in bootstrapping past hard_expires_at + 10 min (not yet past
+	// the 25m provisioning timeout, so only the orphan sweep catches it) when Wipe fails:
+	// orphan sweep must still cancel it with crypto_erase_only so billing never leaks.
+	f.exec(`INSERT INTO devbox_instances (account_id, host_name, provider, provider_instance_id, hourly_usd, state, created_at, hard_expires_at)
+		VALUES ($1, 'devbox-past-hard', 'hetzner_auction', 'orphan-past-hard', 0.18, 'bootstrapping', $2, $3)`,
+		f.accountID, t0.Add(-5*time.Minute), t0.Add(-15*time.Minute))
+	fp.InjectOrphan(devbox.ProviderInstance{
+		ProviderInstanceID: "orphan-past-hard",
+		HostName:           "devbox-past-hard",
+		IP:                 "192.0.2.12",
+		CreatedAt:          t0.Add(-9 * time.Hour),
+		Managed:            true,
+	})
+	fp.SetWipeHook(func(id string) (devbox.WipeResult, error) {
+		if id == "orphan-past-hard" {
+			return devbox.WipeResult{}, errors.New("rescue unreachable")
+		}
+		return devbox.WipeResult{Method: devbox.WipeNVMeCrypto, VerifiedAt: now}, nil
+	})
+	// 4) Unmanaged server (e.g. gpubox) -> MUST NOT be touched!
+	fp.InjectOrphan(devbox.ProviderInstance{
+		ProviderInstanceID: "unmanaged-gpubox",
+		HostName:           "gpubox",
+		IP:                 "192.0.2.99",
+		CreatedAt:          t0.Add(-24 * time.Hour),
+		Managed:            false,
+	})
+	// 5) Provisioning timeout (>25 min for auction) -> auto-canceled and deleted.
+	f.exec(`INSERT INTO devbox_instances (account_id, host_name, provider, provider_instance_id, hourly_usd, state, created_at, hard_expires_at)
+		VALUES ($1, 'devbox-stuck-prov', 'hetzner_auction', 'stuck-prov-1', 0.18, 'provisioning', $2, $3)`,
+		f.accountID, t0.Add(-30*time.Minute), t0.Add(8*time.Hour))
+	fp.InjectOrphan(devbox.ProviderInstance{
+		ProviderInstanceID: "stuck-prov-1",
+		HostName:           "devbox-stuck-prov",
+		IP:                 "192.0.2.13",
+		CreatedAt:          t0.Add(-30 * time.Minute),
+		Managed:            true,
+	})
+
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	active, err := fp.ListActive(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(active) != 1 || active[0].ProviderInstanceID != "unmanaged-gpubox" {
+		t.Fatalf("only unmanaged server should remain active; got %+v", active)
+	}
+
+	// Verify orphan-past-hard was force-deleted with delete_reason='orphan' and crypto_erase_only fallback.
+	var pastState, pastReason, pastWipe string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT state, delete_reason, wipe_method FROM devbox_instances WHERE host_name = 'devbox-past-hard'`).
+		Scan(&pastState, &pastReason, &pastWipe); err != nil {
+		t.Fatal(err)
+	}
+	if pastState != "deleted" || pastReason != "orphan" || pastWipe != devbox.WipeCryptoEraseOnly {
+		t.Fatalf("want orphan-past-hard deleted/orphan/crypto_erase_only, got %q/%q/%q", pastState, pastReason, pastWipe)
+	}
+
+	// Verify stuck-prov-1 was marked deleted with delete_reason='provision_failed'.
+	var stuckState, stuckReason string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT state, delete_reason FROM devbox_instances WHERE host_name = 'devbox-stuck-prov'`).
+		Scan(&stuckState, &stuckReason); err != nil {
+		t.Fatal(err)
+	}
+	if stuckState != "deleted" || stuckReason != "provision_failed" {
+		t.Fatalf("want stuck-prov deleted/provision_failed, got %q/%q", stuckState, stuckReason)
+	}
+
+	// Verify Web Push alerts were sent for swept orphans.
+	if got := push.records(); len(got) == 0 {
+		t.Fatalf("expected Web Push alerts for orphan sweep, got none")
+	}
+
+	// Verify 10 min cadence: injecting a new orphan 1 min later does NOT sweep until 10 min pass.
+	fp.InjectOrphan(devbox.ProviderInstance{
+		ProviderInstanceID: "orphan-later",
+		HostName:           "devbox-ghost-2",
+		IP:                 "192.0.2.14",
+		CreatedAt:          now,
+		Managed:            true,
+	})
+	now = now.Add(5 * time.Minute)
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	active, _ = fp.ListActive(ctx)
+	if len(active) != 2 {
+		t.Fatalf("orphan should wait for 10m sweep interval; active=%+v", active)
+	}
+	now = now.Add(5 * time.Minute)
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	active, _ = fp.ListActive(ctx)
+	if len(active) != 1 || active[0].ProviderInstanceID != "unmanaged-gpubox" {
+		t.Fatalf("after 10m interval orphan should be swept; active=%+v", active)
+	}
+}
+
+func TestAdvisoryLockPreventsConcurrentReconcile(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := context.Background()
+	now := t0
+	fp := devbox.NewFakeProvider("hetzner_auction")
+	fp.Now = func() time.Time { return now }
+
+	rec := &devbox.Reconciler{
+		DB:        f.d.Owner,
+		Providers: map[string]devbox.Provider{"hetzner_auction": fp},
+		Now:       func() time.Time { return now },
+	}
+
+	// Hold the advisory lock in another transaction.
+	tx, err := f.d.Owner.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	var locked bool
+	if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, devbox.LockKey).Scan(&locked); err != nil || !locked {
+		t.Fatalf("failed to acquire lock in test: locked=%v err=%v", locked, err)
+	}
+
+	fp.InjectOrphan(devbox.ProviderInstance{
+		ProviderInstanceID: "orphan-locked",
+		HostName:           "devbox-locked",
+		IP:                 "192.0.2.20",
+		CreatedAt:          t0,
+		Managed:            true,
+	})
+
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile under held lock should return nil, got %v", err)
+	}
+	active, _ := fp.ListActive(ctx)
+	if len(active) != 1 {
+		t.Fatalf("Reconcile should have skipped work while lock was held; active=%+v", active)
+	}
+}
+
+func TestAccountIsolationRLS(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	ctx := context.Background()
+
+	for _, h := range []string{"ann-box", "bob-box"} {
+		if _, err := d.Owner.Exec(ctx, `INSERT INTO hosts (name, last_seen) VALUES ($1, $2)`, h, t0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	annRO := dbtest.Reader(t, d, "ann-box")
+	bobRO := dbtest.Reader(t, d, "bob-box")
+
+	var annID, bobID int64
+	if err := d.Owner.QueryRow(ctx, `SELECT account_id FROM host_keys WHERE host = 'ann-box'`).Scan(&annID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Owner.QueryRow(ctx, `SELECT account_id FROM host_keys WHERE host = 'bob-box'`).Scan(&bobID); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, pair := range []struct {
+		id   int64
+		host string
+	}{{annID, "devbox-ann"}, {bobID, "devbox-bob"}} {
+		if _, err := d.Owner.Exec(ctx, `INSERT INTO devbox_proposals (account_id, provider, hourly_usd, expires_at)
+			VALUES ($1, 'hetzner_auction', 0.18, $2)`, pair.id, t0.Add(30*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.Owner.Exec(ctx, `INSERT INTO devbox_instances (account_id, host_name, provider, hourly_usd, hard_expires_at)
+			VALUES ($1, $2, 'hetzner_auction', 0.18, $3)`, pair.id, pair.host, t0.Add(8*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.Owner.Exec(ctx, `INSERT INTO devbox_budget_alerts (account_id, month, threshold_pct, spent_usd, ceiling_usd)
+			VALUES ($1, '2026-11', 50, 25.0, 50.0)`, pair.id); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, table := range []string{"devbox_proposals", "devbox_instances", "devbox_budget_alerts"} {
+		var annCount, bobCount int
+		if err := annRO.QueryRow(ctx, "SELECT count(*) FROM "+table).Scan(&annCount); err != nil {
+			t.Fatalf("ann read %s: %v", table, err)
+		}
+		if err := bobRO.QueryRow(ctx, "SELECT count(*) FROM "+table).Scan(&bobCount); err != nil {
+			t.Fatalf("bob read %s: %v", table, err)
+		}
+		if annCount != 1 || bobCount != 1 {
+			t.Fatalf("%s RLS failed: ann=%d bob=%d, want 1 each", table, annCount, bobCount)
+		}
+	}
+}
+
+func TestFailingWipeRespectsSpendCapAndHardCap(t *testing.T) {
+	t.Parallel()
+	t.Run("spend_cap", func(t *testing.T) {
+		t.Parallel()
+		f := setup(t)
+		ctx := context.Background()
+		now := t0
+		fp := devbox.NewFakeProvider("hetzner_auction")
+		fp.Now = func() time.Time { return now }
+		rec := &devbox.Reconciler{
+			DB:        f.d.Owner,
+			Providers: map[string]devbox.Provider{"hetzner_auction": fp},
+			Now:       func() time.Time { return now },
+		}
+		inst, err := rec.Provision(ctx, f.accountID, "devbox-wipefail-spend", devbox.Spec{Provider: "hetzner_auction", HourlyUSD: 0.50}, devbox.ProvisionOpts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.markReady(inst.HostName, now)
+		f.insertRun(inst.HostName, "running", now)
+		fp.SetWipeHook(func(string) (devbox.WipeResult, error) {
+			return devbox.WipeResult{}, context.DeadlineExceeded
+		})
+
+		var deletedAt time.Time
+		for now = t0.Add(4*time.Hour + time.Minute); now.Before(t0.Add(6 * time.Hour)); now = now.Add(30 * time.Second) {
+			if err := rec.Reconcile(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if fp.DeleteCount(inst.ProviderInstanceID) > 0 && deletedAt.IsZero() {
+				deletedAt = now
+			}
+		}
+		state, reason, wipeMethod, wipeAt, _, _, accrued := f.instanceRow(inst.ID)
+		if state != "deleted" || reason != "spend_cap" || wipeMethod != devbox.WipeCryptoEraseOnly || wipeAt == nil {
+			t.Fatalf("want deleted/spend_cap/crypto_erase_only; got state=%q reason=%q wipe=%q/%v", state, reason, wipeMethod, wipeAt)
+		}
+		if accrued > 2.50 {
+			t.Fatalf("accrued $%.2f exceeded $2.50 cap (deleted at +%v)", accrued, deletedAt.Sub(t0))
+		}
+		if deletedAt.Sub(t0) > 4*time.Hour+4*time.Minute {
+			t.Fatalf("expected crypto_erase_only fallback within 120s wipe budget, deleted at +%v", deletedAt.Sub(t0))
+		}
+	})
+
+	t.Run("hard_cap", func(t *testing.T) {
+		t.Parallel()
+		f := setup(t)
+		ctx := context.Background()
+		now := t0
+		fp := devbox.NewFakeProvider("hetzner_auction")
+		fp.Now = func() time.Time { return now }
+		rec := &devbox.Reconciler{
+			DB:        f.d.Owner,
+			Providers: map[string]devbox.Provider{"hetzner_auction": fp},
+			Now:       func() time.Time { return now },
+		}
+		inst, err := rec.Provision(ctx, f.accountID, "devbox-wipefail-hard", devbox.Spec{Provider: "hetzner_auction", HourlyUSD: 0.18}, devbox.ProvisionOpts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.markReady(inst.HostName, now)
+		f.insertRun(inst.HostName, "running", now)
+		fp.SetWipeHook(func(string) (devbox.WipeResult, error) {
+			return devbox.WipeResult{}, context.DeadlineExceeded
+		})
+
+		now = t0.Add(8 * time.Hour)
+		if err := rec.Reconcile(ctx); err != nil {
+			t.Fatal(err)
+		}
+		state, reason, wipeMethod, wipeAt, deletedAt, _, _ := f.instanceRow(inst.ID)
+		if state != "deleted" || reason != "hard_lifetime" || wipeMethod != devbox.WipeCryptoEraseOnly || wipeAt == nil || deletedAt == nil {
+			t.Fatalf("at 8h hard cap with failing wipe, want immediate crypto_erase_only delete; got state=%q reason=%q wipe=%q/%v deletedAt=%v",
+				state, reason, wipeMethod, wipeAt, deletedAt)
+		}
+		if !deletedAt.Equal(t0.Add(8 * time.Hour)) {
+			t.Fatalf("deletedAt = %v, want exact hard_expires_at %v", deletedAt, t0.Add(8*time.Hour))
+		}
+	})
+}
+
+func TestDeleteNeverRunsWithoutCommittedWipeRecord(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := context.Background()
+	now := t0
+	fp := devbox.NewFakeProvider("hetzner_auction")
+	fp.Now = func() time.Time { return now }
+	rec := &devbox.Reconciler{
+		DB:        f.d.Owner,
+		Providers: map[string]devbox.Provider{"hetzner_auction": fp},
+		Now:       func() time.Time { return now },
+	}
+	inst, err := rec.Provision(ctx, f.accountID, "devbox-race-1", devbox.Spec{Provider: "hetzner_auction", HourlyUSD: 0.18}, devbox.ProvisionOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.markReady(inst.HostName, now)
+
+	var holder pgx.Tx
+	fp.SetWipeHook(func(id string) (devbox.WipeResult, error) {
+		tx, err := f.d.Owner.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, devbox.LockKey); err != nil {
+			t.Fatal(err)
+		}
+		holder = tx
+		return devbox.WipeResult{Method: devbox.WipeNVMeCrypto, VerifiedAt: now}, nil
+	})
+	var wipeMethodAtDelete string
+	var wipeAtDelete *time.Time
+	fp.SetDeleteHook(func(id string) error {
+		_ = f.d.Owner.QueryRow(ctx, `SELECT wipe_method, wipe_verified_at FROM devbox_instances WHERE id = $1`, inst.ID).
+			Scan(&wipeMethodAtDelete, &wipeAtDelete)
+		return nil
+	})
+
+	now = t0.Add(8 * time.Hour)
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if holder != nil {
+		_ = holder.Rollback(ctx)
+	}
+	if fp.DeleteCount(inst.ProviderInstanceID) != 0 {
+		t.Fatalf("Provider.Delete ran while lock was held and wipe record was not committed (at Delete: wipe_method=%q wipe_verified_at=%v)",
+			wipeMethodAtDelete, wipeAtDelete)
+	}
+
+	// Next tick after lock is released: wipe commits first, then Delete sees committed wipe record.
+	fp.SetWipeHook(nil)
+	now = now.Add(30 * time.Second)
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if fp.DeleteCount(inst.ProviderInstanceID) != 1 || wipeMethodAtDelete != devbox.WipeNVMeCrypto || wipeAtDelete == nil {
+		t.Fatalf("want Delete to run after wipe committed; deletes=%d wipeAtDelete=%q/%v",
+			fp.DeleteCount(inst.ProviderInstanceID), wipeMethodAtDelete, wipeAtDelete)
+	}
+	state, _, wm, wa, _, _, _ := f.instanceRow(inst.ID)
+	if state != "deleted" || wm != devbox.WipeNVMeCrypto || wa == nil {
+		t.Fatalf("want deleted with wipe recorded; got state=%q wipe=%q/%v", state, wm, wa)
+	}
+}

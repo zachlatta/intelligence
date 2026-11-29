@@ -107,29 +107,32 @@ func (e *Engine) retryStart(ctx context.Context, tx pgx.Tx, r run, c fleet.Comma
 	return true, msg, err
 }
 
-// An intermittent host is ready only while available at at (host_availability), so a retry does
-// not go to a laptop on a dark wake.
+// A draining host takes no retries, and an intermittent host is ready only while available at at
+// (host_availability), so a retry does not go to a draining devbox or a laptop on a dark wake.
 func retryHostReady(ctx context.Context, tx pgx.Tx, host string, at time.Time) (bool, error) {
 	var ready bool
-	err := tx.QueryRow(ctx, `SELECT CASE WHEN h.intermittent THEN host_availability(h, $2) = 'available' ELSE s.online END
+	err := tx.QueryRow(ctx, `SELECT NOT h.draining
+			AND CASE WHEN h.intermittent THEN host_availability(h, $2) = 'available' ELSE s.online END
 			AND s.connected AND h.start_retry_keys
 		FROM host_status s JOIN hosts h USING (name) WHERE name=$1`, host, at).Scan(&ready)
 	return ready, err
 }
 
-// retryHostNotReady says why host cannot take a retry now, for an error: "host-1 was still
-// offline", "host-1's Paseo daemon was still not connected", or "host-1 still did not support
-// retry keys".
+// retryHostNotReady says why host cannot take a retry now, for an error: "host-1 was draining",
+// "host-1 was still offline", "host-1's Paseo daemon was still not connected", or "host-1 still
+// did not support retry keys".
 func retryHostNotReady(ctx context.Context, tx pgx.Tx, host string) (string, error) {
-	var online, connected, keys bool
-	err := tx.QueryRow(ctx, `SELECT coalesce(s.online, false), coalesce(s.connected, false), coalesce(h.start_retry_keys, false)
-		FROM hosts h LEFT JOIN host_status s USING (name) WHERE h.name=$1`, host).Scan(&online, &connected, &keys)
+	var draining, online, connected, keys bool
+	err := tx.QueryRow(ctx, `SELECT coalesce(h.draining, false), coalesce(s.online, false), coalesce(s.connected, false), coalesce(h.start_retry_keys, false)
+		FROM hosts h LEFT JOIN host_status s USING (name) WHERE h.name=$1`, host).Scan(&draining, &online, &connected, &keys)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return host + " was still unknown", nil
 	}
 	switch {
 	case err != nil:
 		return "", err
+	case draining:
+		return host + " was draining", nil
 	case !online:
 		return host + " was still offline", nil
 	case !connected:

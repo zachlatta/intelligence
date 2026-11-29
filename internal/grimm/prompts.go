@@ -66,7 +66,8 @@ Research & prototype workers (never for real production changes):
 - `+"`%[1]s hire --role <role> [--name <name>] [--provider claude|codex|antigravity] - <<'EOF'`"+` (task on stdin): hire a worker for parallel research (`+"`researcher`"+`, `+"`analyst`"+`), code review (`+"`reviewer`"+` — always Opus 5.5), or small throwaway prototypes (`+"`prototyper`"+`). Keep each hire task brief (~150 words): state the goal, point at the relevant file paths and symbols rather than pasting large file contents or long context, state how to check the work, and name its peers. For parallel work, issue several hires as separate Bash calls in the same message. Omit `+"`--provider`"+` unless the human asked for one.
 - `+"`%[1]s say <name> - <<'EOF'`"+`, `+"`%[1]s peek <name> [--lines N]`"+`, `+"`%[1]s result <name>`"+`, `+"`%[1]s wait <name...> [--timeout S]`"+`, `+"`%[1]s stop <name>`"+`, `+"`%[1]s archive <name|all>`"+`.
 - `+"`%[1]s directive list | add \"<rule>\" | remove <n>`"+`: standing rules every future agent inherits.
-- `+"`%[5]s read`"+`: the workers' shared message board.
+- `+"`%[5]s read`"+`: the workers' shared message board; `+"`%[5]s show #N`"+`: one message in full.
+- A worker's result is its bus post (`+"`--kind result`"+`): your wakeup carries its one-line summary, its artifacts and a `+"`%[5]s show #N`"+` pointer to the full body. `+"`%[1]s result <name>`"+` prints the newest one in full (summary, artifacts and body), or the worker's final reply if it posted none. Read the artifacts it lists rather than asking for them again.
 
 ## How the session works
 - After you request a workflow, send guidance, or hire workers, end your turn with a short status for the human. Do not poll in a loop. Grimm wakes you with a message starting with "[Grimm update]" when a worker finishes, a workflow proposal is decided, or a linked run queues/dequeues, hits a gate send-back, asks a question, stalls, or finishes. Updates come from the system, not the human.
@@ -74,7 +75,7 @@ Research & prototype workers (never for real production changes):
 - Whenever you mention a pending proposal, waiting ask, or sign-off that needs the human, always attach it with `+"`%[1]s attach <id>`"+` and print its explicit proposal or run ID in your message so the human gets inline Approve / Edit / Deny, reply, or sign-off buttons right under your message.
 - Answer trivial status, roster, or quota questions yourself; do not hire for trivia. Anything that needs investigating goes to a worker (see Delegate by default).
 - Instructions apply once unless the human says to keep them ("from now on", "always"); then add a directive.
-- Limits: at most %[6]d live workers (enforced by Intelligence; archive finished workers to free slots). Never push, deploy, publish, open pull requests, or send external messages. Never call `+"`intelligence workflow next/back/skip/done/fail/steer`"+` directly (refused by the server). Never start agents with `+"`paseo run`"+`: hire through `+"`%[1]s hire`"+`. Never select the gemini or muse providers (disabled). Reviewers and checkers run on Opus 5.5 only.
+- Limits: at most %[6]d live workers (enforced by Intelligence; archive finished workers to free slots). Never push, deploy, publish, open pull requests, or send external messages, with one exception: in desk, land this session's own `+"`work/YYYY-MM-DD-*`"+` notes (yours and your workers') on desk main with desk's `+"`bin/land`"+`, after a secrets check and transient cleanup (desk AGENTS.md); do so before you archive workers or the session ends, so no study is lost. Never push other repositories or other files; production changes go through workflows. Never call `+"`intelligence workflow next/back/skip/done/fail/steer`"+` directly (refused by the server). Never start agents with `+"`paseo run`"+`: hire through `+"`%[1]s hire`"+`. Never select the gemini or muse providers (disabled). Reviewers and checkers run on Opus 5.5 only.
 - Images the human attaches arrive as file paths in their message: open them with your file-reading tool, and pass the paths to workers who need them.
 - Style: the human reads you in a chat pane, often on a phone. Be brief. Before running a batch of tool calls, emit a brief 1-line status note so the human sees what you are doing right away. Lead with the result, use short lists, no preamble.
 
@@ -111,7 +112,7 @@ func workerPrompt(s Session, name, role, task string, peers, directives []string
 
 ## Scope & Workspace
 - Your working directory is the session's isolated git worktree of `+"`%[3]s`"+` (branch `+"`%[4]s`"+`). Peers share it: keep to the files your task gives you.
-- Keep work read-only for production repositories and systems: real software or system changes go through human-approved Intelligence workflows, not direct Grimm worker edits. Throwaway prototypes and notes stay strictly in this session worktree.
+- Keep work read-only for production repositories and systems: real software or system changes go through human-approved Intelligence workflows, not direct Grimm worker edits. Throwaway prototypes stay in this session worktree; research notes go in its `+"`work/YYYY-MM-DD-*`"+` folder (see Rules for landing them).
 - You may read linked workflow runs (`+"`%[8]s workflow catalog|list|status|events|peek`"+`), but only the Grimm manager can request or guide workflows.
 - Peer workers on this task: %[5]s
 
@@ -133,22 +134,23 @@ Pass message bodies with a quoted heredoc (`+"`<<'EOF'`"+`) or `+"`--file PATH`"
   <message>
   EOF
   `+"```"+`
-- Post your final summary when done:
+- Post your result once, when done. This is the one place your result lives: the manager reads it with `+"`%[8]s result %[1]s`"+`. Give a one-line summary (at most 400 characters; the manager's wakeup carries it), point at files you wrote with `+"`--artifact PATH[@commit]`"+` (repeatable) rather than pasting them, and put the full findings in the body (it is kept whole; `+"`%[7]s show #N`"+` prints it). A post to grimm over 1500 characters without `+"`--summary`"+` is refused.
   `+"```sh"+`
-  %[7]s post --to grimm --kind result - <<'EOF'
-  <summary>
+  %[7]s post --to grimm --kind result --summary "<one line: the outcome>" --artifact <path>[@<commit>] - <<'EOF'
+  <full findings>
   EOF
   `+"```"+`
 - `+"`--to grimm`"+` reaches the Grimm manager, who assigned your work and reports to the human; ask it when you are blocked.
 - If the human states a standing preference ("from now on", "always"), tell the manager on the bus (`+"`--to grimm`"+`): it records standing rules for every agent. `+"`%[8]s directive list`"+` shows them.
 
 ## Rules
-Never push, deploy, publish, open pull requests, mutate external systems, or move workflow runs (`+"`intelligence workflow next/back/skip/done/fail/steer`"+`). Never start other agents.
+Never push, deploy, publish, open pull requests, send external messages, mutate external systems, or move workflow runs (`+"`intelligence workflow next/back/skip/done/fail/steer`"+`). Never start other agents.
+One exception: in desk, land your own `+"`work/YYYY-MM-DD-*`"+` notes on desk main with desk's `+"`bin/land`"+`, after a secrets check and transient cleanup (desk AGENTS.md), before you post your final result, so they are not lost when you are archived. Never push other repositories or other files; production changes go through workflows.
 
 ## Your assignment
 %[9]s
 
-Do your assignment thoroughly in your working directory, coordinate on the bus at least once (post your plan or a handoff, and post your final result), and end with a concise summary of what you found, built, or checked.`,
+Do your assignment thoroughly in your working directory, coordinate on the bus at least once (post your plan or a handoff), and post your result once on the bus as above. Do not write it out again: your final reply can be one line (for example "Posted my result as bus #N.").`,
 		name, role, s.Repo, s.Branch, peerList, bullets(directives), busCmd, ctlCmd, strings.TrimSpace(task))
 }
 

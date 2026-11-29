@@ -125,6 +125,7 @@ type serverSettings struct {
 	ReadonlyPassword    string
 	BinDir              string   // HOST_BINARIES: host binaries to serve; default /usr/local/share/intelligence/host
 	AssemblyAIKey       string   // ASSEMBLYAI_API_KEY: for the chat box's dictation; unset turns it off
+	DictationKeyterms   []string // DICTATION_KEYTERMS: extra comma-separated keyterms appended to defaults
 	GrimmHost           string   // GRIMM_DEFAULT_HOST: the host a new Grimm session starts on unless another is picked
 	HostMonitoringOrder []string // HOST_MONITORING_ORDER: comma-separated hosts to list first on /resources
 	// PDW_URL (an HTTPS origin), PDW_API_KEY (a feed:voice-memos key) and PDW_INTELLIGENCE_ACCOUNT
@@ -160,7 +161,8 @@ type serverSettings struct {
 func serverConfig(getenv func(string) string) (serverSettings, error) {
 	getenv = withDevboxNames(getenv)
 	c := serverSettings{DatabaseURL: getenv("DATABASE_URL"), ReadonlyURL: getenv("READONLY_DATABASE_URL"), BinDir: getenv("HOST_BINARIES"),
-		AssemblyAIKey: getenv("ASSEMBLYAI_API_KEY"), GrimmHost: getenv("GRIMM_DEFAULT_HOST"),
+		AssemblyAIKey: getenv("ASSEMBLYAI_API_KEY"), DictationKeyterms: parseHostOrder(getenv("DICTATION_KEYTERMS")),
+		GrimmHost:           getenv("GRIMM_DEFAULT_HOST"),
 		HostMonitoringOrder: parseHostOrder(getenv("HOST_MONITORING_ORDER"))}
 	if c.BinDir == "" {
 		c.BinDir = "/usr/local/share/intelligence/host"
@@ -345,7 +347,7 @@ func serve(ctx context.Context) error {
 	srv := &http.Server{
 		Addr: addr(os.Getenv),
 		Handler: web.New(web.Config{Context: ctx, Version: v, DB: owner, Readonly: ro, BinDir: c.BinDir,
-			AssemblyAIKey: c.AssemblyAIKey, Google: c.Google, EmailKey: c.EmailKey, PublicURL: c.PublicURL, EmailInterval: c.EmailInterval, QueueLimits: &c.QueueLimits,
+			AssemblyAIKey: c.AssemblyAIKey, DictationKeyterms: c.DictationKeyterms, Google: c.Google, EmailKey: c.EmailKey, PublicURL: c.PublicURL, EmailInterval: c.EmailInterval, QueueLimits: &c.QueueLimits,
 			PDWURL: c.PDWURL, PDWKey: c.PDWKey, PDWAccount: c.PDWAccount, VoiceMemoInterval: c.VoiceMemoInterval,
 			HostAlerts: hostAlerts(c), NotifyLocation: c.NotifyLocation, VAPID: c.VAPID, SecretBox: c.SecretBox, Timing: timed,
 			GrimmDefaultHost: c.GrimmHost, HostMonitoringOrder: c.HostMonitoringOrder}),

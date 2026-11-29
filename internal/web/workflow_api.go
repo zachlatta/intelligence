@@ -515,6 +515,8 @@ func parseAPIStatusFilter(raw string) ([]string, error) {
 		return nil, nil
 	}
 	valid := map[string][]string{
+		workflow.WaitingDependency:    {workflow.WaitingDependency},
+		workflow.DependencyBlocked:    {workflow.DependencyBlocked},
 		workflow.Queued:               {workflow.Queued},
 		workflow.FindingProject:       {workflow.FindingProject},
 		workflow.StartingOrchestrator: {workflow.StartingOrchestrator},
@@ -524,7 +526,7 @@ func parseAPIStatusFilter(raw string) ([]string, error) {
 		workflow.Succeeded:            {workflow.Succeeded},
 		workflow.Failed:               {workflow.Failed},
 		workflow.Canceled:             {workflow.Canceled},
-		"active":                      {workflow.Queued, workflow.FindingProject, workflow.StartingOrchestrator, workflow.Running, workflow.Waiting, workflow.Stalled},
+		"active":                      {workflow.WaitingDependency, workflow.DependencyBlocked, workflow.Queued, workflow.FindingProject, workflow.StartingOrchestrator, workflow.Running, workflow.Waiting, workflow.Stalled},
 		"completed":                   {workflow.Succeeded},
 	}
 	seen := map[string]bool{}

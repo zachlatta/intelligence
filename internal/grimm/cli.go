@@ -33,14 +33,14 @@ A message, task or rule is the rest of the line, - for stdin, or --file PATH.
   ctl hire --role <role> [--name <name>] [--provider claude|codex|antigravity] <task>|-
   ctl say <name> <message>|-             a follow-up to a worker (the manager only)
   ctl peek <name> [--lines N]            the tail of a worker's activity
-  ctl result <name>                      a worker's latest full reply
+  ctl result <name>                      a worker's newest bus result (summary, artifacts, body), else its last reply
   ctl wait <name...> [--timeout S]       block until they finish (at most 10 minutes)
   ctl stop <name>                        interrupt a worker's turn
   ctl archive <name|all>                 archive finished workers (files stay)
   ctl directive list | add <rule>|- | remove <n>
   ctl workflow catalog                   list saved workflows (name, trigger, host, steps)
-  ctl workflow request --workflow <id|name> [--summary S] [--host H] [--replaces <proposal-id>] [--repo <path>] <input>|-
-                                         --host runs it on host H instead of the workflow's (--repo: its path on H)
+  ctl workflow request --workflow <id|name> [--summary S] [--host H] [--replaces <proposal-id>] [--repo <path>] [--after <run-or-proposal-id>]... [--after-condition on_success|on_any_finish] <input>|-
+                                         --host runs it on host H instead of the workflow's (--repo: its path on H); --after waits for upstream run/proposal(s)
   ctl workflow withdraw <proposal-id> --reason <why>
   ctl workflow list | status <proposal-or-run-id>
   ctl workflow events <run> [--since <event-id>] [--limit N]
@@ -52,7 +52,9 @@ A message, task or rule is the rest of the line, - for stdin, or --file PATH.
                                          attach inline action controls in chat for pending proposals, waiting asks, or sign-offs (alias: ctl workflow attach)
   ctl workflow cancel <run> --why <reason>
   bus read [--limit N] [--mine]          the shared message board
-  bus post --to <name|grimm|all> [--kind chat|handoff|question|result] <message>|-
+  bus show <id>                          one bus message in full (#N from a wakeup)
+  bus post --to <name|grimm|all> [--kind chat|handoff|question|result] [--summary S] [--artifact PATH[@commit]]... <message>|-
+                                         to grimm: over 1500 characters needs --summary (at most 400); the full body is kept
 
 It reaches the server with this host's key (HOST_SERVER and the key, as the host client has them).`
 
@@ -119,22 +121,23 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 	var pos []string
 	file, dash := "", false
 	flags := map[string]*string{
-		"--role":      &c.Role,
-		"--name":      &c.Name,
-		"--provider":  &c.Provider,
-		"--to":        &c.To,
-		"--kind":      &c.Kind,
-		"--file":      &file,
-		"--workflow":  &c.Workflow,
-		"--summary":   &c.Summary,
-		"--host":      &c.Host,
-		"--replaces":  &c.Replaces,
-		"--repo":      &c.Repo,
-		"--reason":    &c.Reason,
-		"--why":       &c.Reason,
-		"--agent":     &c.Agent,
-		"--note":      &c.Note,
-		"--recommend": &c.Recommend,
+		"--role":            &c.Role,
+		"--name":            &c.Name,
+		"--provider":        &c.Provider,
+		"--to":              &c.To,
+		"--kind":            &c.Kind,
+		"--file":            &file,
+		"--workflow":        &c.Workflow,
+		"--summary":         &c.Summary,
+		"--host":            &c.Host,
+		"--replaces":        &c.Replaces,
+		"--repo":            &c.Repo,
+		"--reason":          &c.Reason,
+		"--why":             &c.Reason,
+		"--agent":           &c.Agent,
+		"--note":            &c.Note,
+		"--recommend":       &c.Recommend,
+		"--after-condition": &c.AfterCondition,
 	}
 	var ignored string
 	for _, f := range []string{"--from", "--state-dir"} {
@@ -143,6 +146,8 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 	ints := map[string]*int{"--lines": &c.Lines, "--limit": &c.Lines, "--timeout": &c.Timeout}
 	var since int64
 	var attachIDs []string
+	var afterIDs []string
+	var artifacts []string
 	mine := false
 	rest := args[2:]
 	if group == "ctl" && verb == "--state-dir" && len(args) > 3 {
@@ -160,6 +165,28 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 				val = rest[i]
 			}
 			attachIDs = append(attachIDs, val)
+			continue
+		}
+		if name == "--artifact" && strings.HasPrefix(a, "--") {
+			if !hasVal {
+				if i+1 >= len(rest) {
+					return c, fmt.Errorf("%s needs a value", name)
+				}
+				i++
+				val = rest[i]
+			}
+			artifacts = append(artifacts, val)
+			continue
+		}
+		if name == "--after" && strings.HasPrefix(a, "--") {
+			if !hasVal {
+				if i+1 >= len(rest) {
+					return c, fmt.Errorf("%s needs a value", name)
+				}
+				i++
+				val = rest[i]
+			}
+			afterIDs = append(afterIDs, val)
 			continue
 		}
 		if name == "--since" && strings.HasPrefix(a, "--") {
@@ -215,6 +242,7 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 		}
 	}
 	c.Since = since
+	c.After = afterIDs
 	readText := func(from int, maxBytes int64) (string, error) {
 		switch {
 		case file != "":
@@ -374,8 +402,15 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 		if mine {
 			c.Args = []string{"mine"}
 		}
+	case "bus show":
+		c.Verb = "bus-show"
+		if len(pos) != 1 {
+			return c, errors.New("show needs one bus message id, such as #12")
+		}
+		c.Args = []string{strings.TrimPrefix(pos[0], "#")}
 	case "bus post":
 		c.Verb = "bus-post"
+		c.Artifacts = artifacts
 		if c.To == "" {
 			return c, errors.New("post needs --to")
 		}

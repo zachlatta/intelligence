@@ -157,6 +157,11 @@ The hierarchy is hosts > workspaces > agents:
   `grimm_directives`, `grimm_directive_deliveries`, `grimm_wakeups` and `grimm_events`, with the
   views `grimm_agents`, `grimm_session_status`, `grimm_worker_status`, `grimm_thread` and
   `grimm_quota`: Grimm, below.
+- `devbox_proposals`, `devbox_instances` (each ephemeral burst devbox's lifecycle state, timers,
+  accrued spend, `wiping_started_at`, `wipe_method` and `wipe_verified_at` recorded before deletion)
+  and `devbox_budget_alerts` (one-shot 50%/80%/100% monthly Web Push budget alerts): account-isolated
+  by RLS (`internal/devbox`). `hosts.ephemeral` marks an ephemeral burst host and `hosts.draining`
+  stops new runs and start retries from being admitted while active work finishes.
 - `schema_migrations`.
 - `hosts.projects`: Paseo's registered project catalog, including projects with no workspaces.
   `host_repositories` combines its git projects with workspaces' repository roots for older hosts.
@@ -177,9 +182,12 @@ signed-in browser session or, for unattended agents, any of the account's host k
 `Authorization: Bearer <key>` (what the CLI sends); a key reaches only its own account's hosts. It
 answers 204; 404 for a host outside the account; 401 with no session and no valid host key.
 `host_status` adds `intermittent`, `online_since` (when the host's current run of being online
-began: a stream that takes over a host still online keeps it), `available` and `availability`,
-computed by the SQL function `host_availability(host, at)`:
+began: a stream that takes over a host still online keeps it), `available`, `availability`,
+`ephemeral` and `draining`, computed by the SQL function `host_availability(host, at)`:
 
+- `draining`: a host with `hosts.draining = true` (overrides `available`, `returning`, `away` and
+  `offline`; `available` is `false` and the workflow queue and start retries refuse new work while
+  existing runs finish).
 - `available`: an ordinary host while it is `online`, as before; an intermittent host once it has
   been online for a minute and has sent a resource minute (`host_minutes`) in the last three.
 - `returning`: an intermittent host that is online but has only just come back (a dark wake lasts
@@ -837,7 +845,24 @@ workflow runs on another host only when that host reports the directory (`host_r
 proposal can choose a host the same way (`"host"` on `POST /api/workflow-proposals`, kept in
 `workflow_proposals.host`; empty is the workflow's); approval starts the run there. Grimm's manager
 uses it with `intelligence grimm ctl workflow request --host H`, which refuses a host that is not
-the account's and, with `--repo`, a repository H has not reported; the Grimm card shows the host. Each save is a new version (`workflow_versions.definition`); a run keeps the
+the account's and, with `--repo`, a repository H has not reported; the Grimm card shows the host.
+
+**Dependencies.** A run or run proposal can wait on other runs or run proposals of the account:
+`"dependsOn"` (UUIDs) and `"dependencyCondition"` (`on_success`, the default, or `on_any_finish`)
+on `POST /api/workflow-runs` or `POST /api/workflow-proposals`, or repeatable `--after <id or
+prefix>` with `--after-condition` on `intelligence grimm ctl workflow request`. Chains and fan-in
+are allowed; a cycle is refused (400). The edges are `workflow_run_dependencies` and
+`workflow_proposal_dependencies`; `workflow_run_dependency_status` and
+`workflow_proposal_dependency_status` read each one's target and its `state` (`waiting`,
+`satisfied`, `blocked` or `overridden`), and `grimm_workflow_run_status` carries `dependencies` and
+`dependents`. An approved dependent run is `waiting_dependency`: it holds no host capacity, and its
+host, repository and tree checks wait until it is released. When every dependency is satisfied the
+engine re-checks them and admits the run like any other (queued or starting), with the upstream
+runs' outcomes, branches and referenced commits added to its prompt. A dependency that fails, is
+canceled or whose proposal is rejected, withdrawn, expired or stale (under `on_success`) makes the
+run `dependency_blocked`, with a push and a phone alert (`workflow_run_dependency_alerts`); its
+page offers **Start anyway** (human browser session only) or **Cancel run**. Run and proposal pages
+show the dependency graph. Each save is a new version (`workflow_versions.definition`); a run keeps the
 version it started with. A run:
 
 0. **Waits for room on its host.** A run started while its host is near capacity is `queued`
@@ -1653,8 +1678,17 @@ redeploy or a restart loses nothing.
   because Grimm's agents write files: answer agents may run in desk's checkout itself only because
   they write nothing there. Its **live-worker cap** is 20 unless set otherwise
   (1 to 100, `PUT /api/grimm/sessions/{id}` or `/cap N`), shown in the page's header as Workers
-  live/cap. A new session starts with the directive "Never push, deploy, publish, open pull
-  requests or send external messages."
+  live/cap. A new session starts with the seed directive `grimm.SeedDirective`: never push,
+  deploy, publish, open pull requests or send external messages, with one exception (Zach,
+  2026-11-29): in desk, the manager and its workers land the session's own `work/YYYY-MM-DD-*`
+  notes on desk `main` with desk's `bin/land`, after a secrets check and transient cleanup (desk's
+  `AGENTS.md`), before archiving or ending the session. Other repositories and files are never
+  pushed; production changes go through workflows. Only the human removes the seed directive.
+  When the seed text changes, a migration gives each active session whose seed is still the old,
+  untouched text the new rule as a fresh directive (pushed to running workers with their next
+  message) and removes the old one; removed or human-written rules and archived sessions are left
+  alone. Live managers, whose prompt still has the old rule, receive the new one in their next
+  `[Grimm update]`.
 - **The manager** pre-starts as soon as the worktree is ready, with Grimm's instructions (warm-up
   or the human's first message if already sent). By default it runs on the best eligible Claude
   Opus 5.5 (`claude/claude-opus-5-5`) entry of the account's model groups on the host (the
@@ -1673,10 +1707,17 @@ redeploy or a restart loses nothing.
   the tables alone) follows each worker's agent in the host's reports: when one finishes a turn
   its last reply is kept (`last_response`) and the manager is woken with it. A worker idle for 10
   minutes after its turn ended, with no undelivered news, is archived (`worker_auto_archived`).
+  A worker whose agent is missing from its connected host for 60 seconds (three `startGrace`) is
+  marked archived (`worker_gone`, `gone_at`); the 60 seconds run from the later of its turn's
+  start and when it was last known alive (`seen_at`: its agent started, or it posted on the bus),
+  never from the hire, since an agent can take over a minute to start. A gone worker that posts on
+  the bus is un-archived (`worker_unarchived`, warn); one the manager archived stays archived and
+  is flagged (`archived_worker_posted`, warn). Archiving a worker drops its undelivered news
+  except a `result`, `question` or `blocker`.
 - **Waking the manager**: news (a worker finished or failed, a bus message to `grimm`) is queued in
   `grimm_wakeups` and sent as one "[Grimm update]" message once the manager is idle and the news
   has settled for 750 ms (2 seconds for an Antigravity manager, which cannot be steered); the
-  supervisor arms a timer for the rest of the wait rather than waiting for its next pass. News about a worker archived since is dropped, and a worker that
+  supervisor arms a timer for the rest of the wait rather than waiting for its next pass. News about a worker the manager archived since is dropped, except a `result`, `question` or `blocker` (`grimm_wakeups.kind`), which always goes, and a worker that
   posted its result to `grimm` is not news again when its turn ends. A linked workflow run wakes
   the manager only for actionable news: a proposal decided or started, first queueing or
   dequeueing, a queue reason that changes category (memory, CPU, load, runs ahead, host away) or
@@ -1692,6 +1733,15 @@ redeploy or a restart loses nothing.
   the manager. This keeps each agent to its own name and role; it is not a wall between the agents
   of one host, as each of them can read the host's key and name another agent (the trust
   `intelligence workflow` gives a run's agents). The host's key is the boundary.
+- **Results**: a worker posts its result once, `bus post --to grimm --kind result --summary "<one
+  line>" --artifact PATH[@commit]...`. The row keeps the full body; `grimm_messages.data` keeps
+  `summary` and `artifacts` (`[{path, commit}]`). The manager's wakeup carries the summary, the
+  artifacts and `bus show #N`, never a cut body: a post to `grimm` over 1500 characters
+  (`MaxUnsummarizedPost`) with no summary, or a summary over 400 characters (`MaxResultSummary`)
+  or on two lines, is refused with a hint, and a shorter post without a summary arrives whole.
+  `bus show <id>` prints one bus message in full. `ctl result <name>` prints the worker's newest
+  bus result (summary, artifacts, body), noting one from before its current task, and falls back
+  to its final reply (`grimm_workers.last_response`) when it has posted none.
 - **Directives**: standing rules every agent inherits. A new one is pushed at once to each worker on
   a turn and held for an idle one until its next message, at most once each
   (`grimm_directive_deliveries`).
@@ -2139,7 +2189,7 @@ follows the server both forward and back, so a rollback rolls the hosts back too
 ## Develop
 
 ```sh
-make test   # gofmt, go vet, go test -race against a throwaway Postgres in Docker
+make test   # typecheck, gofmt, go vet, go test -race against a throwaway Postgres in Docker
 make run    # http://localhost:8080 (needs DATABASE_URL and READONLY_DATABASE_URL)
 ```
 
@@ -2159,6 +2209,45 @@ unless a line of its doc comment starts with "Not parallel:" and says why. Paral
 not write into shared fixtures such as `sampleReport` or `workflow.Starting`: copy them, and
 decode JSON into a new value, not a copy that shares their slices. The race detector fails such a
 test.
+
+### Type-checking the browser scripts
+
+```sh
+make typecheck            # TypeScript 7 checks internal/web/*.js (about 0.2 s)
+make typecheck-baseline   # shrink the baseline after fixing baselined errors
+```
+
+The browser scripts in `internal/web` are still plain JavaScript, served as written: there is no
+bundle or build step, and type-checking changes nothing at runtime. TypeScript 7 (`tsc`, the
+native Go compiler) checks them with `checkJs` in loose mode. `tsconfig.json` covers the page
+scripts with the DOM library; `tsconfig.sw.json` covers the service worker (`sw.js`) with the
+web worker library. `internal/web/types/globals.d.ts` declares the globals the scripts share
+through `window` (`grimmRuns`, `grimmMd`, `grimmLabels`, `dictation`, `modelGroups`).
+
+The errors that remain are listed in `internal/web/typecheck-baseline.json`, keyed by file, code
+and message without line numbers. `make typecheck` (`scripts/typecheck.mjs`) fails on an error
+that is not in the baseline. It also fails when a baselined error is gone, until
+`make typecheck-baseline` removes it, so the count only shrinks; `--update` refuses to add
+errors. Fix new errors with JSDoc types, not by growing the baseline.
+
+`make typecheck` needs [Bun](https://bun.sh) to install the toolchain (`bun install
+--frozen-lockfile --ignore-scripts` into the git-ignored `node_modules/`); after that Node also
+runs it. `make test` runs it first wherever Bun or the installed toolchain is present and skips
+it otherwise. CI and the image build always run it: CI before `make test`, and the image build
+in a `typecheck` stage that the test stage needs, so a type error fails the build and nothing
+deploys.
+
+**Supply chain.** The repository is public, so the toolchain is pinned end to end:
+
+- `package.json` has one exact dev dependency, `typescript` `7.0.2`, and no runtime
+  dependencies; nothing from npm is served to browsers or built into the Go binary.
+- `bun.lock` pins TypeScript and each platform binary package by version and sha512 integrity
+  hash. `--frozen-lockfile` fails instead of resolving anything new, and `--ignore-scripts` runs
+  no package install scripts.
+- The image build uses `oven/bun:1.4.5-alpine` pinned by digest. CI installs Bun `1.4.5` with
+  `oven-sh/setup-bun`, a third-party action pinned by commit SHA (v2.2.0), not by tag.
+- To upgrade, change the exact version, run `bun install`, and review the `bun.lock` diff (new
+  packages and hashes); bump a digest or SHA only to a release you have looked up.
 
 ### Public repository
 
@@ -2263,7 +2352,9 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   (Cmd/Ctrl+Enter) stops it; Shift+Enter is a new line. Messages not yet delivered are listed
   above it, read through `/api/sql`; one that fails says why and comes back into the chat box.
   With `ASSEMBLYAI_API_KEY` set, ⌘D (or Ctrl+D, or the mic button) dictates: the browser streams the
-  microphone to AssemblyAI's streaming speech-to-text (Universal-3.6 Pro) and the words appear in the box
+  microphone to AssemblyAI's streaming speech-to-text (`assemblyai-stt-3-7-realtime-agent`, falling back
+  to `universal-3-6-pro` if rejected) in English with manual turn mode and domain keyterms (`DICTATION_KEYTERMS`
+  appends extra comma-separated terms), and the words appear in the box
   as they are said. With text already in the box they go in at the cursor and stay there. In an empty
   box, ⌘D or Enter again stops and sends them, Edit stops and leaves them to change, Esc drops them.
   On the left, a sidebar of every agent in the workspace (this one marked, sub-agents indented, with
@@ -2311,7 +2402,7 @@ origin (another site's request is refused with 403), and those with a body must 
 415), which another site cannot send without the server's leave.
 - `POST /api/dictation/token` with `{}`: a token for one AssemblyAI streaming session (60 seconds to
   open it, 30 minutes long), minted with the server's key, which the browser never sees: 200
-  `{"token", "url", "expiresIn"}`; 503 with no `ASSEMBLYAI_API_KEY`, 502 with AssemblyAI's reason
+  `{"token", "url", "fallbackUrl", "expiresIn"}`; 503 with no `ASSEMBLYAI_API_KEY`, 502 with AssemblyAI's reason
   when it refuses. Nothing is stored.
 - `POST /api/sql` with `{"query": "...", "limit": 1000}`, or `GET /api/sql?q=...&limit=`: one
   read-only query, as the account's own role, so it reads only the account's rows. Returns `{"columns": [{"name", "type"}], "rows": [[...]], "rowCount",
@@ -2377,9 +2468,11 @@ origin (another site's request is refused with 403), and those with a body must 
   project and activity line, and above them how many runs are at each place (queued, finding the
   project, starting, each step title across workflows, stalled). The history table shows the host
   and the project's last directory under each run's What.
-  Tabs above Runs filter by All, Running, Queued, Needs you, Stalled, Completed, Failed or Canceled,
-  with counts across the account's full run history. The linkable `?status=` filter accepts
-  `all`, `running`, `queued`, `waiting`, `stalled`, `completed`, `failed` or `canceled` (default: `all`).
+  Tabs above Runs filter by All, Running, Waiting on dep, Blocked, Queued, Needs you, Stalled,
+  Completed, Failed or Canceled, with counts across the account's full run history. The linkable
+  `?status=` filter accepts `all`, `running`, `waiting_dependency`, `dependency_blocked`, `queued`,
+  `waiting`, `stalled`, `completed`, `failed` or `canceled` (default: `all`). In progress also lists
+  runs waiting on or blocked on a dependency.
   Waiting-run banners stay visible on every filter.
   Runs are listed newest first, 50 a page (`?page=2`, with Newer and Older links), so all of
   history is reachable. The search box above them (`?q=`) finds runs, across all pages, that
@@ -2455,7 +2548,14 @@ origin (another site's request is refused with 403), and those with a body must 
   Either takes an optional `"variantOf"` (a source workflow's id, or `""` for none): Model variants, above.
 - `POST /api/workflow-runs` with `{"workflowId", "input"}`: starts a run on the workflow's host
   (201, with its `Location`), or queues it while the host is near capacity; 400 for a workflow
-  saved without one.
+  saved without one. Optional `"dependsOn"` (run or run-proposal UUIDs) and
+  `"dependencyCondition"` make it a dependent run (Dependencies, above).
+- `POST /api/workflow-runs/{id}/start-anyway` with `{}`: a human browser session's override for a
+  `dependency_blocked` run: marks its dependencies overridden and releases it (204; refused for any
+  key or Grimm; 409 for a run that is not blocked).
+- `POST /api/workflow-runs/{id}/dependencies` with `{"dependsOn", "dependencyCondition"?}`: adds
+  upstream dependencies to a `waiting_dependency` run (204; 400 for a cycle or an unknown id, 409
+  for any other status).
 - `POST /api/workflow-runs/{id}/start` with `{}`: starts a queued run now, ahead of its queue and
   whatever its host's load, or sends a run's queued start retry the same way (it still counts as
   a retry) (204; 409 for a run that is not queued, or a retry still in its backoff, past its
@@ -2741,6 +2841,9 @@ Server:
   name. Unset, all hosts are listed by name.
 - `ASSEMBLYAI_API_KEY`: optional; turns on dictation everywhere a task or agent work starts (the
   pages `/dictation.js` lists). Unset, there is none.
+- `DICTATION_KEYTERMS`: optional; comma-separated extra words (host names, people, products) for
+  dictation to recognise, added after the built-in list (at most 100 terms, each up to 50
+  characters). Unset, the built-in list only.
 - `GOOGLE_OAUTH_CLIENT_JSON` and `CONNECTIONS_KEY`: optional, together; turn on email triggers. The
   first is a Google OAuth client's JSON (raw or base64), Desktop ("installed") or web (with
   `<PUBLIC_URL>/gmail/callback` as a redirect URI), with the Gmail API enabled. The second is 32

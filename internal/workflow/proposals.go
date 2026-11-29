@@ -25,6 +25,10 @@ type ProposalRequest struct {
 	RunID       string         `json:"runId,omitempty"`
 	// Host is the host a run proposal's run starts on, one of the account's ("": the workflow's).
 	Host string `json:"host,omitempty"`
+	// DependsOn lists upstream run or proposal UUIDs this run proposal waits on after approval.
+	DependsOn []string `json:"dependsOn,omitempty"`
+	// DependencyCondition is "on_success" (default) or "on_any_finish".
+	DependencyCondition string `json:"dependencyCondition,omitempty"`
 }
 
 // Withdraw only removes the caller's pending proposal; it never edits workflows.
@@ -36,12 +40,16 @@ func (e *Engine) Withdraw(ctx context.Context, account int64, proposer, id, reas
 	if reason == "" || len(reason) > 2000 {
 		return bad("withdraw requires a reason (up to 2000 characters)")
 	}
-	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		if err := lockWorkflowAccount(ctx, tx, account); err != nil {
 			return err
 		}
 		return e.withdrawTx(ctx, tx, account, proposer, id, reason)
 	})
+	if err == nil {
+		e.reconcileDependenciesBestEffort(ctx)
+	}
+	return err
 }
 
 func (e *Engine) withdrawTx(ctx context.Context, tx pgx.Tx, account int64, proposer, id, reason string) error {
@@ -96,6 +104,14 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 	}
 	if r.Operation != "run" && r.Input != "" {
 		return "", bad("input is only supported for run proposals")
+	}
+	if r.Operation != "run" && (len(r.DependsOn) > 0 || strings.TrimSpace(r.DependencyCondition) != "") {
+		return "", bad("dependsOn and dependencyCondition are only supported for run proposals")
+	}
+	if len(r.DependsOn) > 0 || strings.TrimSpace(r.DependencyCondition) != "" {
+		if _, err := normalizeDependencyCondition(r.DependencyCondition); err != nil {
+			return "", err
+		}
 	}
 	r.Host = strings.TrimSpace(r.Host)
 	if r.Host != "" {
@@ -185,12 +201,22 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 				if err := ownsHost(ctx, tx, account, r.Host); err != nil {
 					return err
 				}
-				if err := hasFixedDirectory(ctx, tx, before.Definition.normalized(), r.Host); err != nil {
-					return err
+				if len(r.DependsOn) == 0 {
+					if err := hasFixedDirectory(ctx, tx, before.Definition.normalized(), r.Host); err != nil {
+						return err
+					}
 				}
 			}
 			copy := *before
 			r.Workflow = &copy
+		}
+		var deps []resolvedDep
+		if len(r.DependsOn) > 0 {
+			var err error
+			deps, err = resolveDependencies(ctx, tx, account, r.DependsOn, r.DependencyCondition)
+			if err != nil {
+				return err
+			}
 		}
 		b, _ := json.Marshal(before)
 		p, _ := json.Marshal(r.Workflow)
@@ -199,8 +225,19 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 				return err
 			}
 		}
-		return tx.QueryRow(ctx, `INSERT INTO workflow_proposals(account_id,proposer,operation,workflow_id,summary,before_state,proposed_state,created_at,expires_at,proposed_by,run_id,replaces_id,input,host)
-   VALUES($1,$2,$3,NULLIF($4,'')::uuid,$5,$6,$7,$8::timestamptz,$8::timestamptz+interval '7 days',$9,$10,NULLIF($11,'')::uuid,$12,$13) RETURNING id::text`, account, proposer, r.Operation, r.WorkflowID, r.Summary, b, p, e.Now(), r.ProposedBy, r.RunID, r.ReplacesID, r.Input, r.Host).Scan(&id)
+		if err := tx.QueryRow(ctx, `INSERT INTO workflow_proposals(account_id,proposer,operation,workflow_id,summary,before_state,proposed_state,created_at,expires_at,proposed_by,run_id,replaces_id,input,host)
+   VALUES($1,$2,$3,NULLIF($4,'')::uuid,$5,$6,$7,$8::timestamptz,$8::timestamptz+interval '7 days',$9,$10,NULLIF($11,'')::uuid,$12,$13) RETURNING id::text`, account, proposer, r.Operation, r.WorkflowID, r.Summary, b, p, e.Now(), r.ProposedBy, r.RunID, r.ReplacesID, r.Input, r.Host).Scan(&id); err != nil {
+			return err
+		}
+		if len(deps) > 0 {
+			if err := checkNoDependencyCycle(ctx, tx, account, "proposal", id, deps); err != nil {
+				return err
+			}
+			if err := insertProposalDependenciesTx(ctx, tx, account, id, deps, e.Now()); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	return id, err
 }
@@ -241,7 +278,11 @@ func (e *Engine) DecideWithReason(ctx context.Context, account int64, id, action
 			return err
 		}
 		if err == nil && operation == "run" && wid != nil {
-			ctx, verifyErr = e.prepareVerifiedTree(ctx, account, *wid, input, host)
+			var hasDeps bool
+			_ = e.p.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM workflow_proposal_dependencies WHERE proposal_id=$1)", id).Scan(&hasDeps)
+			if !hasDeps {
+				ctx, verifyErr = e.prepareVerifiedTree(ctx, account, *wid, input, host)
+			}
 		}
 	}
 	ctx, flushPushes := e.CollectPushes(ctx)
@@ -320,15 +361,24 @@ func (e *Engine) DecideWithReason(ctx context.Context, account int64, id, action
 			return set("stale")
 		}
 		if operation == "run" {
-			if verifyErr != nil {
+			deps, err := loadProposalDependenciesTx(ctx, tx, account, id)
+			if err != nil {
+				return err
+			}
+			if len(deps) == 0 && verifyErr != nil {
 				return verifyErr
 			}
-			run, err := e.startRunTx(ctx, tx, account, *wid, input, host, time.Time{})
+			run, err := e.startRunWithDepsTx(ctx, tx, account, *wid, input, host, time.Time{}, deps)
 			if err != nil {
 				return err
 			}
 			state, _ := json.Marshal(current)
-			_, err = tx.Exec(ctx, "UPDATE workflow_proposals SET status='applied',after_state=$2,decided_at=$3,started_run_id=$4 WHERE id=$1", id, state, e.Now(), run)
+			if _, err := tx.Exec(ctx, "UPDATE workflow_proposals SET status='applied',after_state=$2,decided_at=$3,started_run_id=$4 WHERE id=$1", id, state, e.Now(), run); err != nil {
+				return err
+			}
+			// Link any runs that were already waiting on this proposal to the newly created run.
+			_, err = tx.Exec(ctx, `UPDATE workflow_run_dependencies SET depends_on_run_id = $2
+				WHERE depends_on_proposal_id = $1 AND depends_on_run_id IS NULL`, id, run)
 			return err
 		}
 		if target == nil { // Undo a create: retain history and definition.
@@ -358,6 +408,8 @@ func (e *Engine) DecideWithReason(ctx context.Context, account int64, id, action
 		return err
 	}
 	e.sendFailureAlertsBestEffort(ctx)
+	e.sendDependencyAlertsBestEffort(ctx)
+	e.reconcileDependenciesBestEffort(ctx)
 	flushPushes()
 	return refusal
 }

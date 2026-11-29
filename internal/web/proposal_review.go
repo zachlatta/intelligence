@@ -121,6 +121,8 @@ type proposalView struct {
 	Reopens                                                                                     []proposalReopen
 	Changes                                                                                     []proposalChange
 	Comments                                                                                    []proposalComment
+	Dependencies                                                                                []dependencyItem
+	Dependents                                                                                  []dependencyItem
 }
 
 func (p proposalView) Headline() string {
@@ -300,6 +302,11 @@ func proposalPage(cfg Config, v viewer) http.HandlerFunc {
 			http.Error(w, err.Error(), 500)
 			return
 		}
+		ps[0].Dependencies, ps[0].Dependents, err = readProposalDependencies(r.Context(), v.pool, id)
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
 		ps[0].Dictation = dictationPath(cfg)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_ = proposalTmpl.ExecuteTemplate(w, "proposal", ps[0])
@@ -317,6 +324,19 @@ func proposalsPage(v viewer) http.HandlerFunc {
 		if err != nil {
 			http.Error(w, err.Error(), 500)
 			return
+		}
+		if len(ps) > 0 {
+			ids := make([]string, len(ps))
+			for i := range ps {
+				ids[i] = ps[i].ID
+			}
+			up, down, derr := readProposalDependencyCounts(r.Context(), v.pool, ids)
+			if derr == nil {
+				for i := range ps {
+					ps[i].Dependencies = up[ps[i].ID]
+					ps[i].Dependents = down[ps[i].ID]
+				}
+			}
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_ = proposalTmpl.ExecuteTemplate(w, "proposals", ps)
