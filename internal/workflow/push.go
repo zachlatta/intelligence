@@ -109,6 +109,44 @@ func grimmPhonePushSubs(ctx context.Context, tx pgx.Tx, runID string) []string {
 	return subs
 }
 
+// hasActiveGrimmSession reports whether runID is linked to an active Grimm session, in which case
+// Grimm itself emits the conversation notification event for that session's bubble.
+func hasActiveGrimmSession(ctx context.Context, tx pgx.Tx, runID string) bool {
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1
+		FROM workflow_proposals p
+		JOIN grimm_workflow_runs g ON g.proposal_id = p.id
+		JOIN grimm_sessions s ON s.id = g.session_id AND s.status = 'active'
+		WHERE p.started_run_id = $1::uuid
+	)`, runID).Scan(&exists); err != nil {
+		return false
+	}
+	return exists
+}
+
+func (e *Engine) recordRunNotification(ctx context.Context, tx pgx.Tx, accountID int64, runID, kind, label string, msg webpush.Message) {
+	if accountID == 0 || hasActiveGrimmSession(ctx, tx, runID) {
+		return
+	}
+	convTitle := strings.TrimSpace(label)
+	if convTitle == "" {
+		convTitle = "Workflow run"
+	}
+	if _, err := webpush.RecordEvent(ctx, tx, accountID, webpush.NotificationEvent{
+		Kind:              kind,
+		ConversationID:    "workflow-" + runID,
+		ConversationTitle: clipRunes(convTitle, 60),
+		Title:             msg.Title,
+		Body:              msg.Body,
+		URL:               msg.URL,
+		Tag:               msg.Tag,
+		CreatedAt:         e.Now(),
+	}); err != nil {
+		log.Printf("workflow notification event (%s): %v", kind, err)
+	}
+}
+
 func runPushLabel(summary, title string) string {
 	if s := strings.TrimSpace(summary); s != "" {
 		return s

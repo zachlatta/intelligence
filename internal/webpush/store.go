@@ -79,8 +79,25 @@ func (s *Store) DeleteByID(ctx context.Context, accountID int64, id string) (boo
 }
 
 type storedSub struct {
-	id     string
-	sealed []byte
+	id        string
+	userAgent string
+	sealed    []byte
+}
+
+func (s *Store) suppressAndroidBrowserPush(ctx context.Context, accountID int64) (bool, error) {
+	if s.DB == nil {
+		return false, nil
+	}
+	var active bool
+	err := s.DB.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM notification_stream_clients
+		WHERE account_id = $1
+		  AND platform = 'android'
+		  AND connected = true
+		  AND suppress_phone_web_push = true
+		  AND last_seen_at >= $2
+	)`, accountID, s.now().Add(-StreamClientFreshTTL)).Scan(&active)
+	return active, err
 }
 
 // SendAccount delivers msg to every push subscription owned by accountID.
@@ -91,22 +108,28 @@ func (s *Store) SendAccount(ctx context.Context, accountID int64, msg Message) (
 
 // SendAccountExcept delivers msg to every push subscription owned by accountID whose UUID is not
 // in excludeIDs. Subscriptions rejected with 404 or 410 are deleted automatically.
+// When an Android native notification stream client is actively connected with suppression enabled,
+// Android browser Web Push subscriptions are skipped to prevent duplicate notifications.
 func (s *Store) SendAccountExcept(ctx context.Context, accountID int64, excludeIDs []string, msg Message) (sent, expired int, err error) {
 	if s.Client == nil || s.Client.VAPID == nil {
 		return 0, 0, nil
 	}
+	suppressAndroid, err := s.suppressAndroidBrowserPush(ctx, accountID)
+	if err != nil {
+		return 0, 0, err
+	}
 	var rows pgx.Rows
 	if len(excludeIDs) == 0 {
-		rows, err = s.DB.Query(ctx, `SELECT id::text, subscription_sealed FROM push_subscriptions WHERE account_id = $1 ORDER BY created_at, id`, accountID)
+		rows, err = s.DB.Query(ctx, `SELECT id::text, user_agent, subscription_sealed FROM push_subscriptions WHERE account_id = $1 ORDER BY created_at, id`, accountID)
 	} else {
-		rows, err = s.DB.Query(ctx, `SELECT id::text, subscription_sealed FROM push_subscriptions WHERE account_id = $1 AND NOT (id::text = ANY($2::text[])) ORDER BY created_at, id`, accountID, excludeIDs)
+		rows, err = s.DB.Query(ctx, `SELECT id::text, user_agent, subscription_sealed FROM push_subscriptions WHERE account_id = $1 AND NOT (id::text = ANY($2::text[])) ORDER BY created_at, id`, accountID, excludeIDs)
 	}
 	if err != nil {
 		return 0, 0, err
 	}
 	subs, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (storedSub, error) {
 		var row storedSub
-		return row, r.Scan(&row.id, &row.sealed)
+		return row, r.Scan(&row.id, &row.userAgent, &row.sealed)
 	})
 	if err != nil {
 		return 0, 0, err
@@ -114,6 +137,9 @@ func (s *Store) SendAccountExcept(ctx context.Context, accountID int64, excludeI
 	var errs []error
 	now := s.now()
 	for _, row := range subs {
+		if suppressAndroid && IsAndroidBrowserUserAgent(row.userAgent) {
+			continue
+		}
 		sub, uerr := s.Client.VAPID.UnsealSubscription(row.sealed)
 		if uerr != nil {
 			errs = append(errs, fmt.Errorf("subscription %s: unseal: %w", row.id, uerr))
@@ -146,14 +172,24 @@ func (s *Store) SendSubscription(ctx context.Context, accountID int64, subscript
 	if s.Client == nil || s.Client.VAPID == nil || strings.TrimSpace(subscriptionID) == "" {
 		return false, false, nil
 	}
+	var userAgent string
 	var sealed []byte
-	err = s.DB.QueryRow(ctx, `SELECT subscription_sealed FROM push_subscriptions WHERE account_id = $1 AND id = $2::uuid`,
-		accountID, subscriptionID).Scan(&sealed)
+	err = s.DB.QueryRow(ctx, `SELECT user_agent, subscription_sealed FROM push_subscriptions WHERE account_id = $1 AND id = $2::uuid`,
+		accountID, subscriptionID).Scan(&userAgent, &sealed)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, false, nil
 	}
 	if err != nil {
 		return false, false, err
+	}
+	if IsAndroidBrowserUserAgent(userAgent) {
+		suppressAndroid, serr := s.suppressAndroidBrowserPush(ctx, accountID)
+		if serr != nil {
+			return false, false, serr
+		}
+		if suppressAndroid {
+			return false, false, nil
+		}
 	}
 	now := s.now()
 	sub, uerr := s.Client.VAPID.UnsealSubscription(sealed)

@@ -2294,8 +2294,14 @@ function renderPhonePushPrompt(mode, vapidKey) {
   }
 }
 
+function isAndroidNativeApp() {
+  const ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
+  return /IntelligenceAndroid\//i.test(ua);
+}
+
 async function initGrimmPush() {
   if (!root || !S.id || typeof navigator === "undefined" || typeof window === "undefined") return;
+  if (isAndroidNativeApp()) return;
   const vapidKey = root.dataset?.vapid || "";
   const phoneNotifyOn = root.dataset?.phoneNotify !== "false";
   const dismissed = (() => { try { return sessionStorage.getItem("intelligence.pushPromptDismissed") === "1"; } catch { return false; } })();

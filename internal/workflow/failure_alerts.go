@@ -23,10 +23,12 @@ const maxFailureAlertAttempts = 10
 // recordFailureAlert records one pending phone alert for a failed answer-expected run
 // and queues a Web Push notification for the owning account when Web Push is enabled.
 func (e *Engine) recordFailureAlert(ctx context.Context, tx pgx.Tx, r run, errMsg string) error {
+	var summary string
+	_ = tx.QueryRow(ctx, "SELECT task_summary FROM workflow_runs WHERE id = $1", r.ID).Scan(&summary)
+	label := runPushLabel(summary, r.Title)
+	p := failPush(r.Account, r.ID, label, errMsg)
+	e.recordRunNotification(ctx, tx, r.Account, r.ID, "workflow_failed", label, p.msg)
 	if e.Push != nil {
-		var summary string
-		_ = tx.QueryRow(ctx, "SELECT task_summary FROM workflow_runs WHERE id = $1", r.ID).Scan(&summary)
-		p := failPush(r.Account, r.ID, runPushLabel(summary, r.Title), errMsg)
 		p.excludeSubs = grimmPhonePushSubs(ctx, tx, r.ID)
 		addPush(ctx, p)
 	}

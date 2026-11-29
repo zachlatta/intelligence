@@ -74,15 +74,29 @@ for (const [id, path] of [["login", "/api/session"], ["signup", "/api/accounts"]
   <div class="form-actions">
     <button type="button" class="btn primary" id="push-toggle" disabled>Checking device…</button>
     <button type="button" class="btn" id="push-test" hidden>Send test notification</button>
+    <button type="button" class="btn" id="stream-test">Send test bubble</button>
   </div>
   <p id="push-progress" class="progress meta" role="status"></p>
   {{else}}
   <div class="form-actions">
     <button type="button" class="btn" disabled>Enable notifications</button>
+    <button type="button" class="btn" id="stream-test">Send test bubble</button>
   </div>
-  <p class="progress meta">Push notifications are not configured on this server (set <code>VAPID_PUBLIC_KEY</code>, <code>VAPID_PRIVATE_KEY</code> and <code>VAPID_SUBJECT</code>).</p>
+  <p id="push-progress" class="progress meta" role="status">Push notifications are not configured on this server (set <code>VAPID_PUBLIC_KEY</code>, <code>VAPID_PRIVATE_KEY</code> and <code>VAPID_SUBJECT</code>). Native Android bubble streams still work without VAPID.</p>
   {{end}}
 </div>
+{{if .StreamClients}}
+<div class="card"><div class="table-wrap"><table class="table">
+  <thead><tr><th>Native app / SSE client</th><th>Platform</th><th>Status</th><th>Android browser push</th><th>Last seen</th></tr></thead>
+  <tbody>{{range .StreamClients}}<tr>
+    <td>{{if .DeviceName}}{{.DeviceName}}{{else}}<code>{{.ClientID}}</code>{{end}}</td>
+    <td class="meta">{{.Platform}}</td>
+    <td>{{if .Connected}}<span class="pill ok">connected</span>{{else}}<span class="meta">disconnected</span>{{end}}</td>
+    <td class="meta">{{if and .Connected .SuppressPhoneWebPush}}suppressed (no duplicates){{else}}normal{{end}}</td>
+    <td class="meta">{{at .LastSeen "minute"}}</td>
+  </tr>{{end}}</tbody>
+</table></div></div>
+{{end}}
 {{if .VAPIDPublicKey}}
 <div class="card"><div class="table-wrap"><table class="table">
   <thead><tr><th>Device</th><th>Push service</th><th>Added</th><th>Last sent</th><th></th></tr></thead>
@@ -259,6 +273,25 @@ if (grimmNotifyToggle) {
   });
 }
 
+// Test native notification stream (Android Bubbles).
+const streamTestBtn = document.getElementById("stream-test");
+if (streamTestBtn) {
+  const pushOut = document.getElementById("push-progress");
+  streamTestBtn.addEventListener("click", async () => {
+    streamTestBtn.disabled = true;
+    if (pushOut) { pushOut.className = "progress meta"; pushOut.textContent = "Sending test bubble notification…"; }
+    try {
+      const res = await fetch("/api/notifications/test", { method: "POST", headers: json, body: "{}" });
+      if (!res.ok) throw new Error(await res.text());
+      if (pushOut) { pushOut.className = "progress meta"; pushOut.textContent = "Sent test bubble event to connected native clients."; }
+    } catch (err) {
+      if (pushOut) { pushOut.className = "progress warn"; pushOut.textContent = "Test bubble failed: " + err.message; }
+    } finally {
+      streamTestBtn.disabled = false;
+    }
+  });
+}
+
 // Web Push notifications on this device (when VAPID is configured on the server).
 (() => {
   const panel = document.getElementById("push-panel");
@@ -267,6 +300,11 @@ if (grimmNotifyToggle) {
   const toggle = document.getElementById("push-toggle"), testBtn = document.getElementById("push-test"),
     out = document.getElementById("push-progress"), list = document.getElementById("push-subs");
   function setMsg(text, warn) { out.className = warn ? "progress warn" : "progress meta"; out.textContent = text; }
+  if (/IntelligenceAndroid\//i.test(navigator.userAgent || "")) {
+    toggle.disabled = true; toggle.textContent = "Handled by Android app"; testBtn.hidden = true;
+    setMsg("Notifications and chat bubbles are handled natively by the Intelligence Android app.", false);
+    return;
+  }
   function b64ToBytes(str) {
     const pad = "=".repeat((4 - (str.length % 4)) % 4);
     const bin = atob((str + pad).replace(/-/g, "+").replace(/_/g, "/"));

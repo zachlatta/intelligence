@@ -1,5 +1,13 @@
 [
   {
+    "id": "android-bubbles-and-notification-stream",
+    "released": "2026-11-29",
+    "title": "Android chat bubbles for Grimm chats and workflow asks",
+    "summary": "Intelligence now includes a minimal native Android app (android/) that opens each Grimm chat and standalone workflow ask as a floating Android Bubble over an authenticated Server-Sent Events stream (GET /api/notifications/stream), with full WebView microphone dictation. Connected Android devices appear on Account under App & notifications with a Send test bubble button, and automatically suppress duplicate Android browser Web Push notifications while connected.",
+    "media": "android-bubbles.png",
+    "mediaAlt": "The Account page App & notifications section in a local demo showing the Send test bubble button and a connected Google Pixel 11 Pro native Android SSE client with Android browser push marked suppressed (no duplicates)."
+  },
+  {
     "id": "grimm-actionable-wakeups-and-folded-status",
     "released": "2026-11-29",
     "title": "Grimm wakes only for actionable updates and folds background noise",

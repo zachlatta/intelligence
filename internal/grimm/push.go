@@ -92,6 +92,17 @@ func (s *Service) UpdatePresence(ctx context.Context, account int64, sessionID, 
 	})
 }
 
+func (s *Service) sessionConversationTitle(sess Session) string {
+	name := strings.TrimSpace(sess.Title)
+	if name == "" {
+		name = path.Base(strings.TrimSpace(sess.Repo))
+	}
+	if name == "" || name == "." || name == "/" {
+		return "Grimm"
+	}
+	return clipRunes(name, 60)
+}
+
 func (s *Service) sessionPushTitle(sess Session) string {
 	name := strings.TrimSpace(sess.Title)
 	if name == "" {
@@ -101,6 +112,20 @@ func (s *Service) sessionPushTitle(sess Session) string {
 		return "Grimm"
 	}
 	return clipRunes("Grimm · "+name, 80)
+}
+
+func (s *Service) emitNotificationEvent(ctx context.Context, tx pgx.Tx, sess Session, kind, title, body, url string) error {
+	_, err := webpush.RecordEvent(ctx, tx, sess.Account, webpush.NotificationEvent{
+		Kind:              "grimm_" + kind,
+		ConversationID:    "grimm-" + sess.ID,
+		ConversationTitle: s.sessionConversationTitle(sess),
+		Title:             title,
+		Body:              body,
+		URL:               url,
+		Tag:               "grimm-" + sess.ID,
+		CreatedAt:         s.now(),
+	})
+	return err
 }
 
 var (
@@ -272,17 +297,26 @@ func (s *Service) reconcileReplyPush(ctx context.Context, tx pgx.Tx, sess Sessio
 		sess.ID, sess.Account, m.Epoch, seq, nextHumanID); err != nil {
 		return false, err
 	}
-	// Only push when this finished turn answers a new delivered human message from a phone,
+	// Only notify when this finished turn answers a new delivered human message,
 	// never for turns triggered solely by a "[Grimm update]" worker wakeup.
-	if latestHumanID <= lastHumanID || !originIsPhone || originSubID == "" {
+	if latestHumanID <= lastHumanID {
 		return true, nil
 	}
 	plain := StripMarkdownForPush(body, maxPushBodyRunes)
 	if plain == "" {
 		plain = "Grimm replied."
 	}
+	title := s.sessionPushTitle(sess)
 	targetURL := fmt.Sprintf("/grimm/%s#item-t%d.%d", sess.ID, m.Epoch, seq)
-	if err := s.queuePhonePush(ctx, tx, sess, "reply", s.sessionPushTitle(sess), plain, targetURL); err != nil {
+	// Always emit to the SSE notification stream (e.g. Android Bubbles), regardless of origin Web Push subscription.
+	if err := s.emitNotificationEvent(ctx, tx, sess, "reply", title, plain, targetURL); err != nil {
+		return false, err
+	}
+	// Web Push still targets only phone-started chats with a Web Push subscription.
+	if !originIsPhone || originSubID == "" {
+		return true, nil
+	}
+	if err := s.queuePhonePush(ctx, tx, sess, "reply", title, plain, targetURL); err != nil {
 		return false, err
 	}
 	return true, nil

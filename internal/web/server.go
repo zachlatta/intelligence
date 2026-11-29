@@ -238,6 +238,8 @@ func newHandler(cfg Config, workers bool) http.Handler {
 	mux.HandleFunc("DELETE /api/push-subscriptions", a.write(a.deletePushSubscriptionByEndpoint))
 	mux.HandleFunc("DELETE /api/push-subscriptions/{id}", a.write(a.deletePushSubscriptionByID))
 	mux.HandleFunc("POST /api/push-subscriptions/test", a.write(a.testPushNotification))
+	mux.HandleFunc("GET /api/notifications/stream", a.read(a.notificationStream))
+	mux.HandleFunc("POST /api/notifications/test", a.write(a.testNotificationStream))
 	mux.HandleFunc("GET /ui.css", stylesheet)
 	mux.HandleFunc("GET /dictation.js", dictationScript)
 	mux.HandleFunc("GET /attachments.js", attachmentsScript)

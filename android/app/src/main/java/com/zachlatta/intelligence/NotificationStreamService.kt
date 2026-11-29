@@ -1,0 +1,202 @@
+package com.zachlatta.intelligence
+
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.IBinder
+import android.webkit.CookieManager
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import okhttp3.Call
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+
+/**
+ * Foreground service maintaining a persistent authenticated SSE connection to
+ * GET /api/notifications/stream on the configured Intelligence server.
+ *
+ * Uses the session cookie from Android WebView's CookieManager so signing in once in the app
+ * authenticates both the WebView and the background bubble stream with no extra token setup.
+ */
+class NotificationStreamService : Service() {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var streamJob: Job? = null
+    @Volatile
+    private var activeCall: Call? = null
+
+    private lateinit var prefs: AppPrefs
+    private lateinit var bubbles: BubbleNotificationManager
+
+    private val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.MILLISECONDS) // SSE streams stay open indefinitely
+            .pingInterval(30, TimeUnit.SECONDS)
+            .build()
+    }
+
+    companion object {
+        const val ACTION_RECONNECT = "com.zachlatta.intelligence.ACTION_RECONNECT"
+
+        fun start(context: Context, forceReconnect: Boolean = false) {
+            val prefs = AppPrefs(context)
+            if (prefs.serverUrl.isBlank()) return
+            val intent = Intent(context, NotificationStreamService::class.java).apply {
+                if (forceReconnect) action = ACTION_RECONNECT
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun stop(context: Context) {
+            context.stopService(Intent(context, NotificationStreamService::class.java))
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        prefs = AppPrefs(this)
+        bubbles = BubbleNotificationManager(this)
+        bubbles.ensureChannels()
+        startForeground(
+            BubbleNotificationManager.SERVICE_NOTIFICATION_ID,
+            bubbles.buildServiceNotification("Connecting to Intelligence…"),
+        )
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_RECONNECT || streamJob == null || streamJob?.isActive != true) {
+            restartStream()
+        }
+        return START_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        activeCall?.cancel()
+        streamJob?.cancel()
+        scope.cancel()
+        ActiveConversationTracker.updateStreamStatus("Disconnected")
+        super.onDestroy()
+    }
+
+    private fun restartStream() {
+        activeCall?.cancel()
+        streamJob?.cancel()
+        streamJob = scope.launch { runLoop() }
+    }
+
+    private suspend fun runLoop() {
+        var backoffMs = 2_000L
+        while (scope.isActive) {
+            val serverUrl = prefs.serverUrl.trimEnd('/')
+            if (serverUrl.isBlank()) {
+                updateStatus("Set server URL in Settings")
+                delay(10_000L)
+                continue
+            }
+
+            val cookieHeader = CookieManager.getInstance().getCookie(serverUrl).orEmpty()
+            if (!cookieHeader.contains("intelligence_session=")) {
+                updateStatus("Sign in to enable bubbles")
+                delay(5_000L)
+                continue
+            }
+
+            val clientId = prefs.getOrCreateClientId()
+            val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+            val suppress = prefs.suppressPhoneWebPush
+            val streamUrl = buildString {
+                append(serverUrl)
+                append("/api/notifications/stream?clientId=")
+                append(URLEncoder.encode(clientId, "UTF-8"))
+                append("&deviceName=")
+                append(URLEncoder.encode(deviceName, "UTF-8"))
+                append("&platform=android&suppressPhoneWebPush=")
+                append(suppress)
+            }
+
+            val reqBuilder = Request.Builder()
+                .url(streamUrl)
+                .header("Accept", "text/event-stream")
+                .header("Cache-Control", "no-cache")
+                .header("Cookie", cookieHeader)
+
+            val lastId = prefs.lastEventId
+            if (lastId.isNotBlank()) {
+                reqBuilder.header("Last-Event-ID", lastId)
+            }
+
+            updateStatus("Connecting…")
+            var unauthorized = false
+            try {
+                val call = httpClient.newCall(reqBuilder.build())
+                activeCall = call
+                call.execute().use { resp ->
+                    when {
+                        resp.code == 401 -> {
+                            unauthorized = true
+                            updateStatus("Signed out — open app to sign in")
+                        }
+                        !resp.isSuccessful -> {
+                            updateStatus("Stream error (HTTP ${resp.code}), retrying…")
+                        }
+                        else -> {
+                            backoffMs = 2_000L
+                            updateStatus("Connected (bubbles active)")
+                            val body = resp.body ?: return@use
+                            val source = body.source()
+                            val parser = SseParser()
+                            while (scope.isActive && !source.exhausted()) {
+                                val line = source.readUtf8Line() ?: break
+                                val frame = parser.feedLine(line) ?: continue
+                                if (frame.id.isNotBlank()) {
+                                    prefs.lastEventId = frame.id
+                                }
+                                if (frame.event == "notification") {
+                                    val ev = SseParser.parseNotificationEvent(frame.data)
+                                    if (ev != null) {
+                                        bubbles.showConversationBubble(serverUrl, ev)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                if (!scope.isActive) return
+                updateStatus("Reconnecting (${e.javaClass.simpleName})…")
+            } finally {
+                activeCall = null
+            }
+
+            if (unauthorized) {
+                delay(30_000L)
+            } else {
+                delay(backoffMs)
+                backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
+            }
+        }
+    }
+
+    private fun updateStatus(status: String) {
+        ActiveConversationTracker.updateStreamStatus(status)
+        val nm = getSystemService(NotificationManager::class.java)
+        nm?.notify(
+            BubbleNotificationManager.SERVICE_NOTIFICATION_ID,
+            bubbles.buildServiceNotification(status),
+        )
+    }
+}
