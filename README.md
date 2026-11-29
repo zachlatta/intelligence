@@ -1696,8 +1696,8 @@ redeploy or a restart loses nothing.
   never from the hire, since an agent can take over a minute to start. A gone worker that posts on
   the bus is un-archived (`worker_unarchived`, warn); one the manager archived stays archived and
   is flagged (`archived_worker_posted`, warn). An archived worker's bus result becomes its
-  `last_response`. `ctl result <name>` prints `last_response`, or else the worker's newest bus
-  result.
+  `last_response`. Archiving a worker drops its undelivered news except a `result`, `question` or
+  `blocker`. `ctl result <name>` prints `last_response`, or else the worker's newest bus result.
 - **Waking the manager**: news (a worker finished or failed, a bus message to `grimm`) is queued in
   `grimm_wakeups` and sent as one "[Grimm update]" message once the manager is idle and the news
   has settled for 750 ms (2 seconds for an Antigravity manager, which cannot be steered); the

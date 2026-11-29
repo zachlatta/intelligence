@@ -300,8 +300,9 @@ func (s *Service) archiveWorkersOpts(ctx context.Context, tx pgx.Tx, sess Sessio
 		if _, err := tx.Exec(ctx, `UPDATE grimm_workers SET status = 'archived', archived_at = $3 WHERE session_id = $1 AND name = $2`, sess.ID, x.name, s.now()); err != nil {
 			return nil, err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE grimm_wakeups SET dropped = true, delivered_at = $3 WHERE session_id = $1 AND worker = $2 AND delivered_at IS NULL`,
-			sess.ID, x.name, s.now()); err != nil {
+		// its result, question or blocker still reaches the manager
+		if _, err := tx.Exec(ctx, `UPDATE grimm_wakeups SET dropped = true, delivered_at = $3 WHERE session_id = $1 AND worker = $2 AND delivered_at IS NULL
+			AND kind <> ALL($4)`, sess.ID, x.name, s.now(), keptKinds); err != nil {
 			return nil, err
 		}
 		names = append(names, x.name)

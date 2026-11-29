@@ -167,3 +167,41 @@ func TestResultFallsBackToTheNewestBusResult(t *testing.T) {
 		t.Fatalf("result = %q, %v", out, err)
 	}
 }
+
+func TestArchivingAWorkerKeepsItsPendingResultQuestionAndBlocker(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	ctx := t.Context()
+	id := r.ready() // the manager is mid-turn: news waits
+	r.started(id, "athena", "w1")
+	for _, p := range []struct{ kind, text string }{
+		{"chat", "Wrapping up now."},
+		{"question", "Should the CSV keep its header?"},
+		{"result", "csv2md done, 12 tests pass."},
+	} {
+		if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "w1", Call{Verb: "bus-post", To: "grimm", Kind: p.kind, Text: p.text}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.exec(`INSERT INTO grimm_wakeups (session_id, account_id, worker, summary, detail, kind) VALUES ($1, $2, 'athena', 's', 'Blocked: no DB access.', 'blocker')`, id, r.acct)
+	// the manager archives athena before flushUpdates runs
+	if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{Verb: "archive", Args: []string{"athena"}}); err != nil {
+		t.Fatal(err)
+	}
+	r.exec(`DELETE FROM commands`)
+	r.setAgent("mgr", "idle")
+	r.later(10 * time.Second)
+	r.reconcile(id)
+	text, _ := r.take("send_message").Args["text"].(string)
+	for _, want := range []string{"keep its header", "csv2md done", "no DB access"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("update lacks %q: %s", want, text)
+		}
+	}
+	if strings.Contains(text, "Wrapping up") {
+		t.Errorf("an archived worker's chat still reached the manager: %s", text)
+	}
+	if n := r.one(`SELECT count(*) FROM grimm_wakeups WHERE dropped`); n != int64(1) {
+		t.Errorf("dropped wakeups = %v, want only the chat", n)
+	}
+}
