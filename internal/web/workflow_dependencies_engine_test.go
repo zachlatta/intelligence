@@ -355,7 +355,12 @@ func TestWorkflowDependencyCycleRejected(t *testing.T) {
 	acctID := acct.ID
 	ctx := t.Context()
 
-	runA, err := eng.StartRun(ctx, acctID, wfID, "A", "")
+	runZ, err := eng.StartRun(ctx, acctID, wfID, "Z", "")
+	if err != nil {
+		t.Fatalf("start Z: %v", err)
+	}
+	// A waits on Z, so it is still waiting_dependency and may take more dependencies.
+	runA, err := eng.StartRunWithDependencies(ctx, acctID, wfID, "A", "", []string{runZ}, workflow.DependencyOnSuccess)
 	if err != nil {
 		t.Fatalf("start A: %v", err)
 	}
@@ -376,6 +381,36 @@ func TestWorkflowDependencyCycleRejected(t *testing.T) {
 		t.Fatalf("expected cycle A -> C -> B -> A to be rejected")
 	} else if !strings.Contains(strings.ToLower(err.Error()), "cycle") {
 		t.Fatalf("expected cycle error message, got: %v", err)
+	}
+}
+
+// A run already released into admission (queued, starting, running...) never re-checks its
+// dependencies, so adding one would record an edge that cannot hold it back. It is refused.
+func TestWorkflowDependencyAddRefusedOnReleasedRun(t *testing.T) {
+	t.Parallel()
+	eng, d, _, acct, wfID, _, _ := depEngineFixture(t)
+	acctID := acct.ID
+	ctx := t.Context()
+
+	runA, err := eng.StartRun(ctx, acctID, wfID, "A", "")
+	if err != nil {
+		t.Fatalf("start A: %v", err)
+	}
+	runB, err := eng.StartRun(ctx, acctID, wfID, "B", "")
+	if err != nil {
+		t.Fatalf("start B: %v", err)
+	}
+	err = eng.AddRunDependencies(ctx, acctID, runB, []string{runA}, workflow.DependencyOnSuccess)
+	var ref *workflow.Refusal
+	if !errors.As(err, &ref) || !ref.Conflict {
+		t.Fatalf("add dependency to released run B: err = %v, want a conflict refusal", err)
+	}
+	var n int
+	if err := d.Owner.QueryRow(ctx, "SELECT count(*) FROM workflow_run_dependencies WHERE run_id = $1", runB).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("released run B has %d dependency rows, want 0", n)
 	}
 }
 

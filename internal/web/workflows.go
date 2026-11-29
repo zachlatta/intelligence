@@ -226,7 +226,7 @@ func (a *app) startAnywayRun(v viewer) http.HandlerFunc {
 }
 
 // addRunDependencies: POST /api/workflow-runs/{id}/dependencies {"dependsOn", "dependencyCondition"}:
-// adds upstream dependencies to a non-terminal run, rejecting cycles.
+// adds upstream dependencies to a run still waiting on dependencies (409 otherwise), rejecting cycles.
 func (a *app) addRunDependencies(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req struct {

@@ -311,7 +311,7 @@ func (e *Engine) StartRunWithDependencies(ctx context.Context, account int64, wo
 	return id, err
 }
 
-// AddRunDependencies adds upstream dependencies to an existing non-terminal run, rejecting cycles.
+// AddRunDependencies adds upstream dependencies to a run in waiting_dependency, rejecting cycles.
 func (e *Engine) AddRunDependencies(ctx context.Context, account int64, runID string, dependsOn []string, condition string) error {
 	if !uuidRe.MatchString(runID) {
 		return ErrNotFound
@@ -332,8 +332,10 @@ func (e *Engine) AddRunDependencies(ctx context.Context, account int64, runID st
 		if err != nil {
 			return err
 		}
-		if status == Succeeded || status == Failed || status == Canceled {
-			return conflict("cannot add dependencies to a finished run (%s)", status)
+		// Only a run still waiting on dependencies re-checks them; any other run has been released
+		// (or is over), so a new edge could never hold it back.
+		if status != WaitingDependency {
+			return conflict("dependencies can only be added to a run waiting on dependencies (this one is %s)", strings.ReplaceAll(status, "_", " "))
 		}
 		deps, err := resolveDependencies(ctx, tx, account, dependsOn, condition)
 		if err != nil {
@@ -920,8 +922,8 @@ func extractCommitSHAs(texts ...string) []string {
 				}
 			}
 			if !hasAlpha || len(m) == 8 || len(m) == 12 {
-				// Allow 8/12-char SHAs if they look like hex with digits+letters, wait: UUID first/last parts are 8 and 12 chars.
-				// Only skip if it's purely digits or purely letters.
+				// 8- and 12-character tokens may be UUID segments: keep them only when they mix
+				// digits and letters, as an abbreviated SHA usually does.
 				hasDigit := false
 				for i := 0; i < len(m); i++ {
 					if m[i] >= '0' && m[i] <= '9' {

@@ -837,7 +837,24 @@ workflow runs on another host only when that host reports the directory (`host_r
 proposal can choose a host the same way (`"host"` on `POST /api/workflow-proposals`, kept in
 `workflow_proposals.host`; empty is the workflow's); approval starts the run there. Grimm's manager
 uses it with `intelligence grimm ctl workflow request --host H`, which refuses a host that is not
-the account's and, with `--repo`, a repository H has not reported; the Grimm card shows the host. Each save is a new version (`workflow_versions.definition`); a run keeps the
+the account's and, with `--repo`, a repository H has not reported; the Grimm card shows the host.
+
+**Dependencies.** A run or run proposal can wait on other runs or run proposals of the account:
+`"dependsOn"` (UUIDs) and `"dependencyCondition"` (`on_success`, the default, or `on_any_finish`)
+on `POST /api/workflow-runs` or `POST /api/workflow-proposals`, or repeatable `--after <id or
+prefix>` with `--after-condition` on `intelligence grimm ctl workflow request`. Chains and fan-in
+are allowed; a cycle is refused (400). The edges are `workflow_run_dependencies` and
+`workflow_proposal_dependencies`; `workflow_run_dependency_status` and
+`workflow_proposal_dependency_status` read each one's target and its `state` (`waiting`,
+`satisfied`, `blocked` or `overridden`), and `grimm_workflow_run_status` carries `dependencies` and
+`dependents`. An approved dependent run is `waiting_dependency`: it holds no host capacity, and its
+host, repository and tree checks wait until it is released. When every dependency is satisfied the
+engine re-checks them and admits the run like any other (queued or starting), with the upstream
+runs' outcomes, branches and referenced commits added to its prompt. A dependency that fails, is
+canceled or whose proposal is rejected, withdrawn, expired or stale (under `on_success`) makes the
+run `dependency_blocked`, with a push and a phone alert (`workflow_run_dependency_alerts`); its
+page offers **Start anyway** (human browser session only) or **Cancel run**. Run and proposal pages
+show the dependency graph. Each save is a new version (`workflow_versions.definition`); a run keeps the
 version it started with. A run:
 
 0. **Waits for room on its host.** A run started while its host is near capacity is `queued`
@@ -2371,9 +2388,11 @@ origin (another site's request is refused with 403), and those with a body must 
   project and activity line, and above them how many runs are at each place (queued, finding the
   project, starting, each step title across workflows, stalled). The history table shows the host
   and the project's last directory under each run's What.
-  Tabs above Runs filter by All, Running, Queued, Needs you, Stalled, Completed, Failed or Canceled,
-  with counts across the account's full run history. The linkable `?status=` filter accepts
-  `all`, `running`, `queued`, `waiting`, `stalled`, `completed`, `failed` or `canceled` (default: `all`).
+  Tabs above Runs filter by All, Running, Waiting on dep, Blocked, Queued, Needs you, Stalled,
+  Completed, Failed or Canceled, with counts across the account's full run history. The linkable
+  `?status=` filter accepts `all`, `running`, `waiting_dependency`, `dependency_blocked`, `queued`,
+  `waiting`, `stalled`, `completed`, `failed` or `canceled` (default: `all`). In progress also lists
+  runs waiting on or blocked on a dependency.
   Waiting-run banners stay visible on every filter.
   Runs are listed newest first, 50 a page (`?page=2`, with Newer and Older links), so all of
   history is reachable. The search box above them (`?q=`) finds runs, across all pages, that
@@ -2449,7 +2468,14 @@ origin (another site's request is refused with 403), and those with a body must 
   Either takes an optional `"variantOf"` (a source workflow's id, or `""` for none): Model variants, above.
 - `POST /api/workflow-runs` with `{"workflowId", "input"}`: starts a run on the workflow's host
   (201, with its `Location`), or queues it while the host is near capacity; 400 for a workflow
-  saved without one.
+  saved without one. Optional `"dependsOn"` (run or run-proposal UUIDs) and
+  `"dependencyCondition"` make it a dependent run (Dependencies, above).
+- `POST /api/workflow-runs/{id}/start-anyway` with `{}`: a human browser session's override for a
+  `dependency_blocked` run: marks its dependencies overridden and releases it (204; refused for any
+  key or Grimm; 409 for a run that is not blocked).
+- `POST /api/workflow-runs/{id}/dependencies` with `{"dependsOn", "dependencyCondition"?}`: adds
+  upstream dependencies to a `waiting_dependency` run (204; 400 for a cycle or an unknown id, 409
+  for any other status).
 - `POST /api/workflow-runs/{id}/start` with `{}`: starts a queued run now, ahead of its queue and
   whatever its host's load, or sends a run's queued start retry the same way (it still counts as
   a retry) (204; 409 for a run that is not queued, or a retry still in its backoff, past its

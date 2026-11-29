@@ -88,10 +88,11 @@ func TestWorkflowDependenciesWebAPIPagesAndSQL(t *testing.T) {
 		t.Fatalf("run B page missing waiting_dependency UI: %d", w.Code)
 	}
 
-	// Cycle rejection via POST /api/workflow-runs/{runA}/dependencies.
+	// POST /api/workflow-runs/{runA}/dependencies: run A has already started, so it refuses (409)
+	// rather than record an edge (here also a cycle) that could not hold A back.
 	cycBody, _ := json.Marshal(map[string]any{"dependsOn": []string{runB}})
-	if w := call(t, h, "POST", "/api/workflow-runs/"+runA+"/dependencies", string(cycBody), nil); w.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 on cycle, got %d %s", w.Code, w.Body.String())
+	if w := call(t, h, "POST", "/api/workflow-runs/"+runA+"/dependencies", string(cycBody), nil); w.Code != http.StatusConflict {
+		t.Fatalf("expected 409 adding a dependency to started run A, got %d %s", w.Code, w.Body.String())
 	}
 
 	// Query read-only SQL view workflow_run_dependency_status via /api/sql.
