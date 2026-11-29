@@ -156,8 +156,21 @@ func (s *Service) AgentCall(ctx context.Context, changes *fleet.Changes, account
 				return err
 			}
 			out = w.LastResponse
-			if out == "" {
+			if out != "" {
+				return nil
+			}
+			// no final reply captured: its newest bus result, if it posted one
+			var id int64
+			var body string
+			err = tx.QueryRow(ctx, `SELECT id, body FROM grimm_messages WHERE session_id = $1 AND channel = 'bus' AND kind = 'result' AND sender = $2
+				ORDER BY id DESC LIMIT 1`, sess.ID, w.Name).Scan(&id, &body)
+			switch {
+			case errors.Is(err, pgx.ErrNoRows):
 				out = "(" + w.Name + " has no reply yet; it is " + w.Status + ")"
+			case err != nil:
+				return err
+			default:
+				out = fmt.Sprintf("(%s has no final reply yet; it is %s. Its newest result, bus #%d:)\n\n%s", w.Name, w.Status, id, body)
 			}
 			return nil
 		case "stop":

@@ -461,6 +461,11 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 	if err != nil {
 		return "", err
 	}
+	if sender != ManagerName {
+		if err := s.senderAlive(ctx, tx, sess, sender, kind, body, seq); err != nil {
+			return "", err
+		}
+	}
 	out := fmt.Sprintf("posted #%d to %s", seq, to)
 	switch to {
 	case "all":
@@ -470,7 +475,7 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 				return "", err
 			}
 		}
-		if err := s.wake(ctx, tx, sess, sender, sender+" → grimm ("+kind+")",
+		if err := s.wakeKind(ctx, tx, sess, sender, kind, sender+" → grimm ("+kind+")",
 			fmt.Sprintf("Bus #%d from **%s** to you (%s): %s", seq, sender, kind, cut(body, 2000))); err != nil {
 			return "", err
 		}
@@ -493,9 +498,48 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 
 // wake queues news for the manager; flushUpdates batches it into one message once the manager is idle.
 func (s *Service) wake(ctx context.Context, tx pgx.Tx, sess Session, worker, summary, detail string) error {
-	_, err := tx.Exec(ctx, `INSERT INTO grimm_wakeups (session_id, account_id, worker, summary, detail, created_at, wakes_manager) VALUES ($1, $2, $3, $4, $5, $6, true)`,
-		sess.ID, sess.Account, worker, summary, detail, s.now())
+	return s.wakeKind(ctx, tx, sess, worker, "", summary, detail)
+}
+
+// wakeKind is wake for news from a bus post of kind; a result, question or blocker is never dropped.
+func (s *Service) wakeKind(ctx context.Context, tx pgx.Tx, sess Session, worker, kind, summary, detail string) error {
+	_, err := tx.Exec(ctx, `INSERT INTO grimm_wakeups (session_id, account_id, worker, summary, detail, created_at, wakes_manager, kind)
+		VALUES ($1, $2, $3, $4, $5, $6, true, $7)`,
+		sess.ID, sess.Account, worker, summary, detail, s.now(), kind)
 	return err
+}
+
+// senderAlive records that a worker that posted on the bus is alive. One the supervisor marked
+// gone (its agent was missing from the host) is un-archived; one the manager archived stays
+// archived and is flagged. Either way an archived worker's result becomes its last_response,
+// since its end of turn will not be seen.
+func (s *Service) senderAlive(ctx context.Context, tx pgx.Tx, sess Session, sender, kind, body string, seq int64) error {
+	var status string
+	var gone bool
+	err := tx.QueryRow(ctx, `UPDATE grimm_workers SET seen_at = $3 WHERE session_id = $1 AND name = $2
+		RETURNING status, gone_at IS NOT NULL`, sess.ID, sender, s.now()).Scan(&status, &gone)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil || status != "archived" {
+		return err
+	}
+	if kind == "result" {
+		if _, err := tx.Exec(ctx, `UPDATE grimm_workers SET last_response = $3 WHERE session_id = $1 AND name = $2`, sess.ID, sender, body); err != nil {
+			return err
+		}
+	}
+	data := map[string]any{"worker": sender, "bus": seq, "kind": kind}
+	if gone {
+		if _, err := tx.Exec(ctx, `UPDATE grimm_workers SET status = 'running', archived_at = NULL, gone_at = NULL, finished_at = NULL, seen_running = false
+			WHERE session_id = $1 AND name = $2`, sess.ID, sender); err != nil {
+			return err
+		}
+		return event(ctx, tx, sess, "intelligence", "worker_unarchived", "warn",
+			fmt.Sprintf("%s posted bus #%d (%s) after it was marked gone; un-archived", sender, seq, kind), data)
+	}
+	return event(ctx, tx, sess, "intelligence", "archived_worker_posted", "warn",
+		fmt.Sprintf("%s posted bus #%d (%s) after it was archived", sender, seq, kind), data)
 }
 
 // wakeForRun queues an actionable manager wakeup for a linked workflow run and drops any stale

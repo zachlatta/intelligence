@@ -1690,10 +1690,18 @@ redeploy or a restart loses nothing.
   the tables alone) follows each worker's agent in the host's reports: when one finishes a turn
   its last reply is kept (`last_response`) and the manager is woken with it. A worker idle for 10
   minutes after its turn ended, with no undelivered news, is archived (`worker_auto_archived`).
+  A worker whose agent is missing from its connected host for 60 seconds (three `startGrace`) is
+  marked archived (`worker_gone`, `gone_at`); the 60 seconds run from the later of its turn's
+  start and when it was last known alive (`seen_at`: its agent started, or it posted on the bus),
+  never from the hire, since an agent can take over a minute to start. A gone worker that posts on
+  the bus is un-archived (`worker_unarchived`, warn); one the manager archived stays archived and
+  is flagged (`archived_worker_posted`, warn). An archived worker's bus result becomes its
+  `last_response`. `ctl result <name>` prints `last_response`, or else the worker's newest bus
+  result.
 - **Waking the manager**: news (a worker finished or failed, a bus message to `grimm`) is queued in
   `grimm_wakeups` and sent as one "[Grimm update]" message once the manager is idle and the news
   has settled for 750 ms (2 seconds for an Antigravity manager, which cannot be steered); the
-  supervisor arms a timer for the rest of the wait rather than waiting for its next pass. News about a worker archived since is dropped, and a worker that
+  supervisor arms a timer for the rest of the wait rather than waiting for its next pass. News about a worker the manager archived since is dropped, except a `result`, `question` or `blocker` (`grimm_wakeups.kind`), which always goes, and a worker that
   posted its result to `grimm` is not news again when its turn ends. A linked workflow run wakes
   the manager only for actionable news: a proposal decided or started, first queueing or
   dequeueing, a queue reason that changes category (memory, CPU, load, runs ahead, host away) or
