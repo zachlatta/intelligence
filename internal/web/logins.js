@@ -42,9 +42,11 @@
     const box = el("div", "login-alert " + (broken ? "broken" : "expiring"));
     box.setAttribute("role", broken ? "alert" : "status");
     const what = el("div", "what");
+    // the subscription broker's own logins (devboxes lease them) are on no host
+    const where = a.host === "broker" && a.source === "broker" ? " held by the subscription broker" : " on " + a.host;
     const head = el("b", "", broken
-      ? providerName(a.provider) + " login " + a.label + " on " + a.host + " stopped working"
-      : providerName(a.provider) + " login " + a.label + " on " + a.host + " ends " + when(a.expires_at));
+      ? providerName(a.provider) + " login " + a.label + where + " stopped working"
+      : providerName(a.provider) + " login " + a.label + where + " ends " + when(a.expires_at));
     what.append(head);
     if (broken) what.append(" since " + when(a.since) + ": " + (a.reason === "login_expired" ? "its sign-in expired." : a.reason === "logged_out" ? "the host is signed out of it." : "the provider refused it."));
     else what.append(". Renew it before then, or every agent using it stops.");
