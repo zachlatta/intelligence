@@ -432,16 +432,15 @@ function populateCard(node, it, r) {
   const repo = r ? (r.repo || extractRepoPrefix(input)) : (data.repo || extractRepoPrefix(input));
   const summary = (r && r.summary) || (it && it.body) || "";
   const st = statusMeta(r);
-  const busy = busyState.get(pid) || "";
   const ed = editState.get(pid);
-  const dn = denyState.get(pid);
   const isPending = !r || r.proposal_status === "pending";
   const pf = isPending && r && r.proposal_prefill && r.proposal_prefill.id ? r.proposal_prefill : null;
+  const propModel = { proposal_id: pid, host, repo, summary, input, proposal_prefill: pf };
 
   node.className = `gw-card gw-st-${st.cls}`;
   node.dataset.proposalId = pid;
 
-  let headRight = `<span class="gw-badge gw-badge-${st.cls}"><i></i>${esc(st.label)}</span>`;
+  const headRight = `<span class="gw-badge gw-badge-${st.cls}"><i></i>${esc(st.label)}</span>`;
   let links = "";
   if (r && r.run_id) {
     links = `<a class="gw-link" href="/workflow-runs/${esc(r.run_id)}">Open run →</a><a class="gw-link muted" href="/workflows">Workflows</a>`;
@@ -449,157 +448,83 @@ function populateCard(node, it, r) {
     links = `<a class="gw-link muted" href="/workflow-proposals/${esc(pid)}">Review proposal →</a>`;
   }
 
-  let bodyHTML = "";
-  if (summary && !(ed && ed.open)) {
-    bodyHTML += `<div class="gw-summary">${esc(summary)}</div>`;
-  }
-
-  // Grimm prefill suggestion on pending proposal
-  if (pf && !(ed && ed.open)) {
-    const recText = recommendationLabel(pf.recommendation);
-    const changes = [];
-    if (pf.summary) changes.push(`<div><b>Summary:</b> ${esc(pf.summary)}</div>`);
-    if (pf.host) changes.push(`<div><b>Host:</b> <code>${esc(pf.host)}</code></div>`);
-    if (pf.repo) changes.push(`<div><b>Repo:</b> <code>${esc(pf.repo)}</code></div>`);
-    if (pf.input) changes.push(`<div><b>Brief:</b><pre class="gw-prefill-preview">${esc(pf.input)}</pre></div>`);
-    bodyHTML += `<div class="gw-prefill" data-prefill-id="${esc(pf.id)}">
-      <div class="gw-prefill-head">
-        <span class="gw-prefill-tag">Grimm suggestion</span>
-        ${recText ? `<span class="gw-prefill-rec gw-prefill-rec-${esc(pf.recommendation)}">${esc(recText)}</span>` : ""}
-      </div>
-      ${pf.note ? `<div class="gw-prefill-note">${esc(pf.note)}</div>` : ""}
-      ${changes.length ? `<div class="gw-prefill-changes">${changes.join("")}</div>` : ""}
-      <div class="gw-actions">
-        ${pf.summary || pf.host || pf.repo || pf.input ? `<button type="button" class="btn sm primary gw-apply-prefill" ${busy ? "disabled" : ""}>Apply suggestion</button>` : ""}
-        ${pf.summary || pf.host || pf.repo || pf.input ? `<button type="button" class="btn sm ghost gw-edit-prefill" ${busy ? "disabled" : ""}>Edit with suggestion</button>` : ""}
-        <button type="button" class="btn sm ghost gw-dismiss-prop-prefill" data-prefill-id="${esc(pf.id)}" ${busy ? "disabled" : ""}>Dismiss</button>
-      </div>
-    </div>`;
-  }
-
-  // Input preview or inline editor (summary, host, repo, brief)
-  if (ed && ed.open && isPending) {
-    const hosts = [...new Set([...(hostCatalog ? hostCatalog.hosts : []), host, ed.host].filter(Boolean))];
-    const curHost = ed.host || host;
-    const repos = (hostCatalog && hostCatalog.reposByHost.get(curHost)) || [];
-    const listId = `gw-repos-${esc(pid)}`;
-    bodyHTML += `<div class="gw-edit">
-      <div class="gw-edit-field">
-        <label class="gw-edit-label">Summary</label>
-        <input type="text" class="gw-edit-input gw-edit-summary" value="${esc(ed.summary)}" placeholder="Short summary" ${ed.saving ? "disabled" : ""}>
-      </div>
-      <div class="gw-edit-grid">
-        <div class="gw-edit-field">
-          <label class="gw-edit-label">Host</label>
-          <select class="gw-edit-input gw-edit-host" ${ed.saving ? "disabled" : ""}>
-            ${hosts.map((h) => `<option value="${esc(h)}"${h === curHost ? " selected" : ""}>${esc(h)}</option>`).join("")}
-          </select>
-        </div>
-        <div class="gw-edit-field">
-          <label class="gw-edit-label">Repository</label>
-          <input type="text" class="gw-edit-input gw-edit-repo" list="${listId}" value="${esc(ed.repo)}" placeholder="/path/to/repo (optional)" ${ed.saving ? "disabled" : ""}>
-          <datalist id="${listId}">${repos.map((rp) => `<option value="${esc(rp)}"></option>`).join("")}</datalist>
-        </div>
-      </div>
-      <div class="gw-edit-field">
-        <label class="gw-edit-label">Brief / task input</label>
-        <textarea class="gw-edit-area" rows="5" ${ed.saving ? "disabled" : ""}>${esc(ed.input)}</textarea>
-      </div>
-      ${ed.error ? `<div class="gw-err" role="alert">${esc(ed.error)}</div>` : ""}
-      <div class="gw-actions">
-        <button type="button" class="btn sm primary gw-save-edit" ${ed.saving ? "disabled" : ""}>${ed.saving ? "Saving…" : "Save changes"}</button>
-        <button type="button" class="btn sm ghost gw-cancel-edit" ${ed.saving ? "disabled" : ""}>Cancel</button>
-      </div>
-    </div>`;
-  } else if (input) {
+  let inputPreviewHTML = "";
+  if (input) {
     const long = input.length > 260 || input.split("\n").length > 4;
     const open = expandedInputs.has(pid);
     const shown = long && !open ? input.slice(0, 260) + "…" : input;
-    bodyHTML += `<div class="gw-input-wrap"><pre class="gw-input">${esc(shown)}</pre>${long ? `<button type="button" class="gw-more">${open ? "Show less" : "Show full input"}</button>` : ""}</div>`;
+    inputPreviewHTML = `<div class="gw-input-wrap"><pre class="gw-input">${esc(shown)}</pre>${long ? `<button type="button" class="gw-more">${open ? "Show less" : "Show full input"}</button>` : ""}</div>`;
   }
 
-  // Rejected reason callout
-  if (r && r.proposal_status === "rejected" && r.reject_reason) {
-    bodyHTML += `<div class="gw-callout gw-callout-info"><b>Denied:</b> ${esc(r.reject_reason)}</div>`;
-  }
-
-  // Live run progress: current step, gates, queue reason, waiting/sign-off/secret callout, Grimm guidance log, deliverables, error
-  if (r && r.run_id) {
-    if (r.step_count > 0 && r.run_step >= 0) {
-      const idx = Math.min(r.run_step + 1, r.step_count);
-      const kindSuffix = r.step_kind && r.step_kind !== "step" ? ` · ${r.step_kind === "signoff" ? "sign-off" : r.step_kind}` : "";
-      bodyHTML += `<div class="gw-progress">
-        <span class="gw-step-now">Step ${idx}/${r.step_count}: <b>${esc(r.step_title || r.step_id)}</b>${esc(kindSuffix)}</span>
-        ${r.run_updated_at ? `<span class="gw-time">${esc(shortTime(r.run_updated_at))}</span>` : ""}
-      </div>`;
+  let bodyHTML = "";
+  if (isPending) {
+    bodyHTML += renderProposalInlineBlock(propModel, pid, { inputPreviewHTML, editRows: 5 });
+  } else {
+    if (summary) {
+      bodyHTML += `<div class="gw-summary">${esc(summary)}</div>`;
     }
-    const steps = Array.isArray(r.steps) ? r.steps : [];
-    if (steps.length) {
-      bodyHTML += `<div class="gw-steps">${steps.map(stepBadge).join("")}</div>`;
+    if (inputPreviewHTML) {
+      bodyHTML += inputPreviewHTML;
     }
-    if (r.run_status === "queued" && r.queue_reason) {
-      bodyHTML += `<div class="gw-callout gw-callout-info"><b>Queued:</b> ${esc(r.queue_reason)}</div>`;
+    if (r && r.proposal_status === "rejected" && r.reject_reason) {
+      bodyHTML += `<div class="gw-callout gw-callout-info"><b>Denied:</b> ${esc(r.reject_reason)}</div>`;
     }
-    if (r.run_status === "waiting") {
-      const hasAskCard = askItemsByKey.has(`ask:${pid}:${Number(r.ask_event_id || 0)}`);
-      if (hasAskCard) {
-        bodyHTML += `<div class="gw-callout gw-callout-wait">
-          <div class="gw-callout-head">
-            <b>Waiting on you in chat below</b>
-            <a class="btn sm ghost" href="/workflow-runs/${esc(r.run_id)}">Open run</a>
-          </div>
-          ${r.run_note ? `<div class="gw-callout-note">${esc(firstLine(r.run_note))}</div>` : ""}
+    if (r && r.run_id) {
+      if (r.step_count > 0 && r.run_step >= 0) {
+        const idx = Math.min(r.run_step + 1, r.step_count);
+        const kindSuffix = r.step_kind && r.step_kind !== "step" ? ` · ${r.step_kind === "signoff" ? "sign-off" : r.step_kind}` : "";
+        bodyHTML += `<div class="gw-progress">
+          <span class="gw-step-now">Step ${idx}/${r.step_count}: <b>${esc(r.step_title || r.step_id)}</b>${esc(kindSuffix)}</span>
+          ${r.run_updated_at ? `<span class="gw-time">${esc(shortTime(r.run_updated_at))}</span>` : ""}
         </div>`;
-      } else {
-        bodyHTML += renderAskBlock(r, `card:${pid}`);
       }
+      const steps = Array.isArray(r.steps) ? r.steps : [];
+      if (steps.length) {
+        bodyHTML += `<div class="gw-steps">${steps.map(stepBadge).join("")}</div>`;
+      }
+      if (r.run_status === "queued" && r.queue_reason) {
+        bodyHTML += `<div class="gw-callout gw-callout-info"><b>Queued:</b> ${esc(r.queue_reason)}</div>`;
+      }
+      if (r.run_status === "waiting") {
+        const hasAskCard = askItemsByKey.has(`ask:${pid}:${Number(r.ask_event_id || 0)}`);
+        if (hasAskCard) {
+          bodyHTML += `<div class="gw-callout gw-callout-wait">
+            <div class="gw-callout-head">
+              <b>Waiting on you in chat below</b>
+              <a class="btn sm ghost" href="/workflow-runs/${esc(r.run_id)}">Open run</a>
+            </div>
+            ${r.run_note ? `<div class="gw-callout-note">${esc(firstLine(r.run_note))}</div>` : ""}
+          </div>`;
+        } else {
+          bodyHTML += renderAskBlock(r, `card:${pid}`);
+        }
+      }
+      const grimmEvents = Array.isArray(r.grimm_events) ? r.grimm_events : [];
+      if (grimmEvents.length) {
+        bodyHTML += `<div class="gw-guidance">
+          <div class="gw-guidance-head">Grimm mid-run guidance (${grimmEvents.length})</div>
+          <ul class="gw-guidance-list">${grimmEvents.map((ev) => `<li class="gw-guidance-item gw-guidance-${esc(ev.kind || "input")}">
+            <div class="gw-guidance-meta"><span class="gw-guidance-kind">${esc(guidanceKindLabel(ev.kind))}</span>${ev.at ? `<span class="gw-time">${esc(shortTime(ev.at))}</span>` : ""}</div>
+            <div class="gw-guidance-text">${esc(ev.text || "")}</div>
+          </li>`).join("")}</ul>
+        </div>`;
+      }
+      if (r.run_status === "succeeded" && (r.done_summary || (Array.isArray(r.deliverables) && r.deliverables.length))) {
+        const delivs = Array.isArray(r.deliverables) ? r.deliverables : [];
+        bodyHTML += `<div class="gw-callout gw-callout-done">
+          ${r.done_summary ? `<div class="gw-callout-note">${esc(r.done_summary)}</div>` : ""}
+          ${delivs.length ? `<div class="gw-delivs"><b>Deliverables:</b> ${delivs.map((d) => `<code>${esc(d)}</code>`).join(" ")}</div>` : ""}
+        </div>`;
+      }
+      if (r.run_error) {
+        bodyHTML += `<div class="gw-callout gw-callout-err"><b>${r.run_status === "stalled" ? "Stalled" : "Error"}:</b> ${esc(r.run_error)}</div>`;
+      }
+    } else if (r && r.proposal_status === "stale") {
+      bodyHTML += `<div class="gw-callout gw-callout-err">The workflow definition changed after this request. Ask Grimm to request it again.</div>`;
     }
-    const grimmEvents = Array.isArray(r.grimm_events) ? r.grimm_events : [];
-    if (grimmEvents.length) {
-      bodyHTML += `<div class="gw-guidance">
-        <div class="gw-guidance-head">Grimm mid-run guidance (${grimmEvents.length})</div>
-        <ul class="gw-guidance-list">${grimmEvents.map((ev) => `<li class="gw-guidance-item gw-guidance-${esc(ev.kind || "input")}">
-          <div class="gw-guidance-meta"><span class="gw-guidance-kind">${esc(guidanceKindLabel(ev.kind))}</span>${ev.at ? `<span class="gw-time">${esc(shortTime(ev.at))}</span>` : ""}</div>
-          <div class="gw-guidance-text">${esc(ev.text || "")}</div>
-        </li>`).join("")}</ul>
-      </div>`;
+    if (ed && ed.actionError) {
+      bodyHTML += `<div class="gw-err" role="alert">${esc(ed.actionError)}</div>`;
     }
-    if (r.run_status === "succeeded" && (r.done_summary || (Array.isArray(r.deliverables) && r.deliverables.length))) {
-      const delivs = Array.isArray(r.deliverables) ? r.deliverables : [];
-      bodyHTML += `<div class="gw-callout gw-callout-done">
-        ${r.done_summary ? `<div class="gw-callout-note">${esc(r.done_summary)}</div>` : ""}
-        ${delivs.length ? `<div class="gw-delivs"><b>Deliverables:</b> ${delivs.map((d) => `<code>${esc(d)}</code>`).join(" ")}</div>` : ""}
-      </div>`;
-    }
-    if (r.run_error) {
-      bodyHTML += `<div class="gw-callout gw-callout-err"><b>${r.run_status === "stalled" ? "Stalled" : "Error"}:</b> ${esc(r.run_error)}</div>`;
-    }
-  } else if (r && r.proposal_status === "stale") {
-    bodyHTML += `<div class="gw-callout gw-callout-err">The workflow definition changed after this request. Ask Grimm to request it again.</div>`;
-  }
-
-  // Pending actions + inline Deny reason box
-  if (isPending && !(ed && ed.open) && pid) {
-    if (dn && dn.open) {
-      bodyHTML += `<div class="gw-deny-box">
-        <label class="gw-edit-label">Reason for denying (optional)</label>
-        <input type="text" class="gw-edit-input gw-deny-reason" value="${esc(dn.reason)}" placeholder="Tell Grimm why so it can adjust…" ${dn.sending ? "disabled" : ""}>
-        ${dn.error ? `<div class="gw-err" role="alert">${esc(dn.error)}</div>` : ""}
-        <div class="gw-actions">
-          <button type="button" class="btn sm danger gw-confirm-deny" ${dn.sending ? "disabled" : ""}>${dn.sending ? "Denying…" : "Confirm deny"}</button>
-          <button type="button" class="btn sm ghost gw-cancel-deny" ${dn.sending ? "disabled" : ""}>Cancel</button>
-        </div>
-      </div>`;
-    } else {
-      bodyHTML += `<div class="gw-actions">
-        <button type="button" class="btn sm primary gw-approve" ${busy ? "disabled" : ""}>${busy === "Approving…" ? "Approving…" : "Approve & start"}</button>
-        <button type="button" class="btn sm ghost gw-edit-btn" ${busy ? "disabled" : ""}>Edit</button>
-        <button type="button" class="btn sm danger gw-reject" ${busy ? "disabled" : ""}>${busy === "Denying…" ? "Denying…" : "Deny"}</button>
-      </div>`;
-    }
-  }
-  if (ed && ed.actionError) {
-    bodyHTML += `<div class="gw-err" role="alert">${esc(ed.actionError)}</div>`;
   }
 
   node.innerHTML = `<div class="gw-head">
@@ -619,7 +544,6 @@ function populateCard(node, it, r) {
 
   const rerender = () => populateCard(node, it, runsByProposal.get(pid) || r);
 
-  // Wire buttons
   const moreBtn = node.querySelector(".gw-more");
   if (moreBtn) {
     moreBtn.addEventListener("click", () => {
@@ -628,202 +552,8 @@ function populateCard(node, it, r) {
     });
   }
 
-  const appBtn = node.querySelector(".gw-approve");
-  if (appBtn) {
-    appBtn.addEventListener("click", async () => {
-      busyState.set(pid, "Approving…");
-      editState.delete(pid);
-      denyState.delete(pid);
-      rerender();
-      try {
-        await postJSON(`/api/workflow-proposals/${encodeURIComponent(pid)}/approve`, {});
-      } catch (e) {
-        editState.set(pid, { open: false, actionError: e.message });
-      } finally {
-        busyState.delete(pid);
-        rerender();
-      }
-    });
-  }
-
-  const rejBtn = node.querySelector(".gw-reject");
-  if (rejBtn) {
-    rejBtn.addEventListener("click", () => {
-      denyState.set(pid, { open: true, reason: "", sending: false, error: "" });
-      rerender();
-      const inp = node.querySelector(".gw-deny-reason");
-      if (inp) inp.focus();
-    });
-  }
-
-  const denyInput = node.querySelector(".gw-deny-reason");
-  if (denyInput) {
-    denyInput.addEventListener("input", () => {
-      const cur = denyState.get(pid) || { open: true, reason: "", sending: false, error: "" };
-      denyState.set(pid, { ...cur, reason: denyInput.value, error: "" });
-    });
-  }
-
-  const cancelDeny = node.querySelector(".gw-cancel-deny");
-  if (cancelDeny) {
-    cancelDeny.addEventListener("click", () => {
-      denyState.delete(pid);
-      rerender();
-    });
-  }
-
-  const confirmDeny = node.querySelector(".gw-confirm-deny");
-  if (confirmDeny) {
-    confirmDeny.addEventListener("click", async () => {
-      const reason = denyInput ? denyInput.value.trim() : "";
-      denyState.set(pid, { open: true, reason, sending: true, error: "" });
-      rerender();
-      try {
-        await postJSON(`/api/workflow-proposals/${encodeURIComponent(pid)}/reject`, reason ? { reason } : {});
-        denyState.delete(pid);
-      } catch (e) {
-        denyState.set(pid, { open: true, reason, sending: false, error: e.message });
-      }
-      rerender();
-    });
-  }
-
-  const openEditor = (seed) => {
-    denyState.delete(pid);
-    editState.set(pid, {
-      open: true,
-      summary: seed && seed.summary ? seed.summary : summary,
-      input: seed && seed.input ? stripRepoPrefix(seed.input) : stripRepoPrefix(input),
-      repo: seed && seed.repo ? seed.repo : repo,
-      host: seed && seed.host ? seed.host : host,
-      saving: false,
-      error: "",
-    });
-    rerender();
-    loadHostCatalog().then(() => {
-      if (editState.get(pid)?.open) rerender();
-    });
-    const ta = node.querySelector(".gw-edit-area");
-    if (ta) ta.focus();
-  };
-
-  const editBtn = node.querySelector(".gw-edit-btn");
-  if (editBtn) {
-    editBtn.addEventListener("click", () => openEditor(null));
-  }
-
-  const editPrefillBtn = node.querySelector(".gw-edit-prefill");
-  if (editPrefillBtn && pf) {
-    editPrefillBtn.addEventListener("click", () => openEditor(pf));
-  }
-
-  const applyPrefillBtn = node.querySelector(".gw-apply-prefill");
-  if (applyPrefillBtn && pf) {
-    applyPrefillBtn.addEventListener("click", async () => {
-      busyState.set(pid, "Applying…");
-      rerender();
-      const payload = {
-        summary: pf.summary || summary,
-        input: pf.input ? stripRepoPrefix(pf.input) : stripRepoPrefix(input),
-        repo: pf.repo || repo,
-        host: pf.host || host,
-      };
-      try {
-        await requestJSON("PUT", `/api/grimm/sessions/${encodeURIComponent(sessionID())}/workflow-requests/${encodeURIComponent(pid)}`, payload);
-        const cur = runsByProposal.get(pid);
-        if (cur) {
-          cur.summary = payload.summary;
-          cur.repo = payload.repo;
-          cur.host = payload.host;
-          cur.input = payload.repo ? `Repo: ${payload.repo}\n\n${payload.input}` : payload.input;
-          cur.proposal_prefill = null;
-        }
-      } catch (e) {
-        editState.set(pid, { open: false, actionError: e.message });
-      } finally {
-        busyState.delete(pid);
-        rerender();
-      }
-    });
-  }
-
-  const dismissPropPrefill = node.querySelector(".gw-dismiss-prop-prefill");
-  if (dismissPropPrefill) {
-    dismissPropPrefill.addEventListener("click", async () => {
-      const pfid = dismissPropPrefill.dataset.prefillId || "";
-      if (!pfid) return;
-      try {
-        await postJSON(`/api/grimm/sessions/${encodeURIComponent(sessionID())}/workflow-prefills/${encodeURIComponent(pfid)}/dismiss`, {});
-        const cur = runsByProposal.get(pid);
-        if (cur && cur.proposal_prefill && cur.proposal_prefill.id === pfid) cur.proposal_prefill = null;
-      } catch (e) {
-        editState.set(pid, { open: false, actionError: e.message });
-      }
-      rerender();
-    });
-  }
-
-  const hostSelect = node.querySelector(".gw-edit-host");
-  if (hostSelect) {
-    hostSelect.addEventListener("change", () => {
-      const cur = editState.get(pid);
-      if (!cur) return;
-      cur.host = hostSelect.value;
-      const dl = node.querySelector(`#gw-repos-${CSS.escape(pid)}`);
-      if (dl && hostCatalog) {
-        const repos = hostCatalog.reposByHost.get(cur.host) || [];
-        dl.innerHTML = repos.map((rp) => `<option value="${esc(rp)}"></option>`).join("");
-      }
-    });
-  }
-
-  const cancelBtn = node.querySelector(".gw-cancel-edit");
-  if (cancelBtn) {
-    cancelBtn.addEventListener("click", () => {
-      editState.delete(pid);
-      rerender();
-    });
-  }
-
-  const saveBtn = node.querySelector(".gw-save-edit");
-  if (saveBtn) {
-    saveBtn.addEventListener("click", async () => {
-      const sumEl = node.querySelector(".gw-edit-summary");
-      const hostEl = node.querySelector(".gw-edit-host");
-      const repoEl = node.querySelector(".gw-edit-repo");
-      const ta = node.querySelector(".gw-edit-area");
-      const nextSummary = sumEl ? sumEl.value.trim() : summary;
-      const nextHost = hostEl ? hostEl.value.trim() : host;
-      const nextRepo = repoEl ? repoEl.value.trim() : "";
-      const nextInput = ta ? ta.value.trim() : "";
-      if (!nextInput) {
-        editState.set(pid, { open: true, summary: nextSummary, input: "", repo: nextRepo, host: nextHost, saving: false, error: "Brief cannot be empty." });
-        rerender();
-        return;
-      }
-      editState.set(pid, { open: true, summary: nextSummary, input: nextInput, repo: nextRepo, host: nextHost, saving: true, error: "" });
-      rerender();
-      try {
-        await requestJSON("PUT", `/api/grimm/sessions/${encodeURIComponent(sessionID())}/workflow-requests/${encodeURIComponent(pid)}`, {
-          summary: nextSummary,
-          input: nextInput,
-          repo: nextRepo,
-          host: nextHost,
-        });
-        editState.delete(pid);
-        const cur = runsByProposal.get(pid);
-        if (cur) {
-          cur.summary = nextSummary || cur.summary;
-          cur.host = nextHost || cur.host;
-          cur.repo = nextRepo;
-          cur.input = nextRepo ? `Repo: ${nextRepo}\n\n${nextInput}` : nextInput;
-          cur.proposal_prefill = null;
-        }
-      } catch (e) {
-        editState.set(pid, { open: true, summary: nextSummary, input: nextInput, repo: nextRepo, host: nextHost, saving: false, error: e.message });
-      }
-      rerender();
-    });
+  if (isPending && pid) {
+    wireProposalInlineBlock(node, propModel, pid, rerender);
   }
 
   if (r && r.run_id && r.run_status === "waiting") {
@@ -909,7 +639,7 @@ function findMentionedPending(text) {
   return matched;
 }
 
-function renderProposalInlineBlock(r, scopeKey) {
+function renderProposalInlineBlock(r, scopeKey, opts) {
   const pid = r.proposal_id;
   const host = r.host || "";
   const input = r.input || "";
@@ -919,6 +649,8 @@ function renderProposalInlineBlock(r, scopeKey) {
   const ed = editState.get(scopeKey);
   const dn = denyState.get(scopeKey);
   const pf = r.proposal_prefill && r.proposal_prefill.id ? r.proposal_prefill : null;
+  const inputPreviewHTML = (opts && opts.inputPreviewHTML) || "";
+  const editRows = (opts && opts.editRows) || 4;
 
   let html = "";
   if (summary && !(ed && ed.open)) {
@@ -970,7 +702,7 @@ function renderProposalInlineBlock(r, scopeKey) {
       </div>
       <div class="gw-edit-field">
         <label class="gw-edit-label">Brief / task input</label>
-        <textarea class="gw-edit-area" rows="4" ${ed.saving ? "disabled" : ""}>${esc(ed.input)}</textarea>
+        <textarea class="gw-edit-area" rows="${editRows}" ${ed.saving ? "disabled" : ""}>${esc(ed.input)}</textarea>
       </div>
       ${ed.error ? `<div class="gw-err" role="alert">${esc(ed.error)}</div>` : ""}
       <div class="gw-actions">
@@ -978,22 +710,29 @@ function renderProposalInlineBlock(r, scopeKey) {
         <button type="button" class="btn sm ghost gw-cancel-edit" ${ed.saving ? "disabled" : ""}>Cancel</button>
       </div>
     </div>`;
-  } else if (dn && dn.open) {
-    html += `<div class="gw-deny-box">
-      <label class="gw-edit-label">Reason for denying (optional)</label>
-      <input type="text" class="gw-edit-input gw-deny-reason" value="${esc(dn.reason)}" placeholder="Tell Grimm why so it can adjust…" ${dn.sending ? "disabled" : ""}>
-      ${dn.error ? `<div class="gw-err" role="alert">${esc(dn.error)}</div>` : ""}
-      <div class="gw-actions">
-        <button type="button" class="btn sm danger gw-confirm-deny" ${dn.sending ? "disabled" : ""}>${dn.sending ? "Denying…" : "Confirm deny"}</button>
-        <button type="button" class="btn sm ghost gw-cancel-deny" ${dn.sending ? "disabled" : ""}>Cancel</button>
-      </div>
-    </div>`;
   } else {
-    html += `<div class="gw-actions">
-      <button type="button" class="btn sm primary gw-approve" ${busy ? "disabled" : ""}>${busy === "Approving…" ? "Approving…" : "Approve &amp; start"}</button>
-      <button type="button" class="btn sm ghost gw-edit-btn" ${busy ? "disabled" : ""}>Edit</button>
-      <button type="button" class="btn sm danger gw-reject" ${busy ? "disabled" : ""}>${busy === "Denying…" ? "Denying…" : "Deny"}</button>
-    </div>`;
+    if (inputPreviewHTML) {
+      html += inputPreviewHTML;
+    }
+    if (pid) {
+      if (dn && dn.open) {
+        html += `<div class="gw-deny-box">
+          <label class="gw-edit-label">Reason for denying (optional)</label>
+          <input type="text" class="gw-edit-input gw-deny-reason" value="${esc(dn.reason)}" placeholder="Tell Grimm why so it can adjust…" ${dn.sending ? "disabled" : ""}>
+          ${dn.error ? `<div class="gw-err" role="alert">${esc(dn.error)}</div>` : ""}
+          <div class="gw-actions">
+            <button type="button" class="btn sm danger gw-confirm-deny" ${dn.sending ? "disabled" : ""}>${dn.sending ? "Denying…" : "Confirm deny"}</button>
+            <button type="button" class="btn sm ghost gw-cancel-deny" ${dn.sending ? "disabled" : ""}>Cancel</button>
+          </div>
+        </div>`;
+      } else {
+        html += `<div class="gw-actions">
+          <button type="button" class="btn sm primary gw-approve" ${busy ? "disabled" : ""}>${busy === "Approving…" ? "Approving…" : "Approve &amp; start"}</button>
+          <button type="button" class="btn sm ghost gw-edit-btn" ${busy ? "disabled" : ""}>Edit</button>
+          <button type="button" class="btn sm danger gw-reject" ${busy ? "disabled" : ""}>${busy === "Denying…" ? "Denying…" : "Deny"}</button>
+        </div>`;
+      }
+    }
   }
   if (ed && ed.actionError) {
     html += `<div class="gw-err" role="alert">${esc(ed.actionError)}</div>`;
