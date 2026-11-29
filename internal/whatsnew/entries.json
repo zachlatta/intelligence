@@ -1,5 +1,13 @@
 [
   {
+    "id": "grimm-inline-message-actions-and-needs-tray",
+    "released": "2026-11-29",
+    "title": "Inline action buttons in Grimm messages and pinned Needs you tray",
+    "summary": "When Grimm mentions a pending proposal, waiting ask, or sign-off by ID (or attaches it with intelligence grimm ctl attach), the matching Approve & start / Edit / Deny, reply, or Zach-only sign-off controls now appear right under that message. A pinned Needs you (N) tray above the chat composer also gathers every pending item for the session with inline buttons, updates live, stays compact on phones, and clears automatically once resolved.",
+    "media": "grimm-inline-message-actions.png",
+    "mediaAlt": "A local demo of a Grimm session showing a manager message referencing a pending proposal, a waiting clarification ask, and a sign-off with inline action cards rendered right under the message and a pinned Needs you (3) tray above the composer."
+  },
+  {
     "id": "grimm-inline-proposals-asks-prefills",
     "released": "2026-11-28",
     "title": "Edit proposals, answer workflow asks, and use Grimm prefills inline",

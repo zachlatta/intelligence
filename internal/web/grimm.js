@@ -345,9 +345,12 @@ function renderItem(it, isLast) {
       break;
     }
     case "assistant_message":
-      node = el("div", "g-msg grimm", `<span class="g-avatar g">G</span><div class="g-msg-body"><div class="g-name">Grimm</div><div class="g-md${isLast && managerWorking() ? " cursor" : ""}">${md(it.body, names)}</div></div>`);
+      node = el("div", "g-msg grimm", `<span class="g-avatar g">G</span><div class="g-msg-body"><div class="g-name">Grimm</div><div class="g-md${isLast && managerWorking() ? " cursor" : ""}">${md(it.body, names)}</div><div class="gw-msg-actions" hidden></div></div>`);
       S.mdParsedText.set(it.item_id, it.body || "");
       S.mdLastAt.set(it.item_id, Date.now());
+      if (window.grimmRuns && typeof window.grimmRuns.syncMessageActions === "function") {
+        window.grimmRuns.syncMessageActions(node, it.body || "", it.item_id);
+      }
       break;
     case "reasoning": {
       const full = String(it.body || "").trim();
@@ -397,6 +400,11 @@ function renderItem(it, isLast) {
     case "workflow_ask":
       node = window.grimmRuns ? window.grimmRuns.renderAskCard(it) : el("div", "g-notice", esc(it.body));
       break;
+    case "workflow_attach":
+      node = window.grimmRuns && typeof window.grimmRuns.renderAttachCard === "function"
+        ? window.grimmRuns.renderAttachCard(it)
+        : el("div", "g-notice", esc(it.body));
+      break;
     default:
       node = el("div", "g-notice" + (data.level === "error" ? " error" : ""), md(it.body));
   }
@@ -426,6 +434,9 @@ function flushMarkdown(id) {
   m.classList.toggle("cursor", id === lastAssistantID() && managerWorking());
   S.mdParsedText.set(id, it.body || "");
   S.mdLastAt.set(id, Date.now());
+  if (window.grimmRuns && typeof window.grimmRuns.syncMessageActions === "function") {
+    window.grimmRuns.syncMessageActions(node, it.body || "", id);
+  }
 }
 function flushAllMarkdown() {
   for (const id of [...S.mdTimers.keys()]) flushMarkdown(id);
@@ -453,6 +464,9 @@ function updateAssistantNode(node, it, isLast) {
   m.classList.toggle("cursor", isLast && working);
   S.mdParsedText.set(it.item_id, body);
   S.mdLastAt.set(it.item_id, Date.now());
+  if (window.grimmRuns && typeof window.grimmRuns.syncMessageActions === "function") {
+    window.grimmRuns.syncMessageActions(node, body, it.item_id);
+  }
 }
 function reconcileOptimistic(incoming) {
   if (!S.optimistic.size || !incoming.length) return;

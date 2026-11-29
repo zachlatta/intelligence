@@ -546,6 +546,133 @@ func (s *Service) prefillWorkflow(ctx context.Context, account int64, host, agen
 	return out, err
 }
 
+// attachWorkflow posts structured inline action cards in the Grimm thread for one or more
+// pending proposals or waiting workflow asks linked to this session. Strictly manager-only;
+// never mutates proposals or runs (all approvals/replies/sign-offs/secrets stay human-only).
+func (s *Service) attachWorkflow(ctx context.Context, account int64, host, agent string, c Call) (string, error) {
+	if len(c.Args) == 0 {
+		return "", badRequest("attach needs at least one proposal or run id")
+	}
+	if len(c.Args) > 10 {
+		return "", badRequest("attach accepts at most 10 ids at once")
+	}
+	note := strings.TrimSpace(c.Note)
+	if len(note) > 2000 {
+		return "", badRequest("note must be at most 2000 bytes")
+	}
+	if strings.ContainsRune(note, 0) {
+		return "", badRequest("note cannot contain NUL characters")
+	}
+
+	var lines []string
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		who, err := whoIs(ctx, tx, account, host, agent)
+		if err != nil {
+			return err
+		}
+		if who.Role != "manager" {
+			return refuse(403, "only the Grimm manager can attach workflow items; post to grimm on the bus instead")
+		}
+		sess, err := activeSession(ctx, tx, 0, who.Session)
+		if err != nil {
+			return err
+		}
+
+		seenProp := map[string]bool{}
+		for _, rawRef := range c.Args {
+			ref := strings.TrimSpace(rawRef)
+			if ref == "" {
+				continue
+			}
+			rows, err := tx.Query(ctx, `SELECT proposal_id::text, workflow_name, proposal_status,
+				coalesce(run_id::text, ''), run_status, step_title, ask_kind, ask_event_id
+				FROM grimm_workflow_run_status
+				WHERE session_id = $1 AND (
+					proposal_id::text = $2 OR proposal_id::text LIKE $2 || '%'
+					OR run_id::text = $2 OR run_id::text LIKE $2 || '%'
+				)
+				ORDER BY created_at DESC LIMIT 2`, sess.ID, ref)
+			if err != nil {
+				return err
+			}
+			type match struct {
+				propID, wfName, pStatus, runID, rStatus, stepTitle, askKind string
+				askEventID                                                  int64
+			}
+			var matches []match
+			for rows.Next() {
+				var m match
+				if err := rows.Scan(&m.propID, &m.wfName, &m.pStatus, &m.runID, &m.rStatus, &m.stepTitle, &m.askKind, &m.askEventID); err != nil {
+					rows.Close()
+					return err
+				}
+				matches = append(matches, m)
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			if len(matches) == 0 {
+				return refuse(404, "no workflow proposal or run matching %q linked to this session", ref)
+			}
+			if len(matches) > 1 && matches[0].propID != ref && matches[0].runID != ref {
+				return conflict("id %q matches multiple workflow items in this session; use a longer prefix", ref)
+			}
+			m := matches[0]
+			if seenProp[m.propID] {
+				continue
+			}
+			seenProp[m.propID] = true
+
+			var targetKind, desc string
+			switch {
+			case m.runID == "" && m.pStatus == "pending":
+				targetKind = "proposal"
+				desc = fmt.Sprintf("pending proposal %s (%s)", shortID(m.propID), m.wfName)
+			case m.runID != "" && m.rStatus == "waiting":
+				targetKind = "ask"
+				kindLabel := m.askKind
+				if kindLabel == "" {
+					kindLabel = "clarification"
+				}
+				desc = fmt.Sprintf("waiting %s on run %s (%s)", kindLabel, shortID(m.runID), m.wfName)
+			default:
+				return conflict("workflow %s (%s) does not currently need human action (proposal=%s, run=%s)", shortID(m.propID), m.wfName, m.pStatus, m.rStatus)
+			}
+
+			payload := map[string]any{
+				"proposalId":   m.propID,
+				"workflowName": m.wfName,
+				"targetKind":   targetKind,
+			}
+			if m.runID != "" {
+				payload["runId"] = m.runID
+			}
+			if m.stepTitle != "" {
+				payload["stepTitle"] = m.stepTitle
+			}
+			if m.askKind != "" {
+				payload["askKind"] = m.askKind
+			}
+			if m.askEventID > 0 {
+				payload["askEventId"] = m.askEventID
+			}
+			if _, err := threadRow(ctx, tx, sess, "workflow_attach", ManagerName, note, payload); err != nil {
+				return err
+			}
+			lines = append(lines, fmt.Sprintf("attached inline action for %s", desc))
+		}
+		if len(lines) == 0 {
+			return badRequest("attach needs at least one proposal or run id")
+		}
+		return notify(ctx, tx, sess.ID)
+	})
+	if err != nil {
+		return "", err
+	}
+	return strings.Join(lines, "\n"), nil
+}
+
 // cancelWorkflow cancels a linked workflow run with a required reason (only when the human instructed cancellation).
 func (s *Service) cancelWorkflow(ctx context.Context, account int64, host, agent string, c Call) (string, error) {
 	if s.Workflows == nil {

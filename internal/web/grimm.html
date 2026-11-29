@@ -131,6 +131,7 @@
       </div>
       <a class="btn sm primary" href="/?new=1">Start new session</a>
     </div>
+    <section class="gw-tray" id="g-needs-tray" aria-label="Items needing your action" hidden></section>
     <form class="g-composer" id="g-composer" autocomplete="off"{{if .Dictation}} data-dictation="{{.Dictation}}"{{end}}{{if ne .CurrentStatus "active"}} hidden{{end}}>
       <div class="g-box" id="g-box">
         <ul class="g-attach-drafts" id="g-attach-drafts" aria-label="Attachments ready to send" hidden></ul>
