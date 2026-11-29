@@ -481,6 +481,10 @@ type run struct {
 	AnswerExpected                               bool
 	Name                                         string
 	Priority                                     string // the effective priority snapshotted at creation: normal or immediate
+	ParkCommand                                  *string
+	ResumeQueuedAt                               *time.Time
+	ResumePrompt                                 string
+	ResumeEventID                                *int64
 	Def                                          Definition
 }
 
@@ -492,14 +496,16 @@ func (r run) vars() Vars { return Vars{Run: r.ID, Input: r.Input, Repo: r.Repo, 
 
 const runSelect = `SELECT r.id::text, r.host, r.title, r.input, r.status, r.repo, r.branch, r.account_id, r.step, r.workspace_id,
 	r.project_agent_id, r.orchestrator_id, r.project_command::text, w.name, v.definition, r.start_retry_at, r.start_retries,
-	r.estimated_memory_bytes, r.project_selected, r.started_by_hand, r.answer_expected, r.priority, r.workflow_id::text, coalesce(r.continued_run_id::text,''), r.host_chosen
+	r.estimated_memory_bytes, r.project_selected, r.started_by_hand, r.answer_expected, r.priority, r.workflow_id::text, coalesce(r.continued_run_id::text,''), r.host_chosen,
+	r.park_command::text, r.resume_queued_at, r.resume_prompt, r.resume_event_id
 	FROM workflow_runs r JOIN workflow_versions v USING (workflow_id, version) JOIN workflows w ON w.id = r.workflow_id `
 
 func scanRun(row pgx.Row) (run, error) {
 	var r run
 	var def []byte
 	err := row.Scan(&r.ID, &r.Host, &r.Title, &r.Input, &r.Status, &r.Repo, &r.Branch, &r.Account, &r.Step, &r.WorkspaceID,
-		&r.ProjectAgent, &r.Orchestrator, &r.ProjectCommand, &r.Name, &def, &r.StartRetryAt, &r.StartRetries, &r.EstimatedMemory, &r.ProjectSelected, &r.StartedByHand, &r.AnswerExpected, &r.Priority, &r.WorkflowID, &r.ContinuedRun, &r.HostChosen)
+		&r.ProjectAgent, &r.Orchestrator, &r.ProjectCommand, &r.Name, &def, &r.StartRetryAt, &r.StartRetries, &r.EstimatedMemory, &r.ProjectSelected, &r.StartedByHand, &r.AnswerExpected, &r.Priority, &r.WorkflowID, &r.ContinuedRun, &r.HostChosen,
+		&r.ParkCommand, &r.ResumeQueuedAt, &r.ResumePrompt, &r.ResumeEventID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrNotFound
 	}
@@ -1500,7 +1506,10 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 		if len(m.Secrets) > 0 && e.SecretBox == nil {
 			asked = "Asked Zach, but secret storage is not configured on this server (INTELLIGENCE_SECRETS_KEY), so he cannot give the secrets on the page; he can still reply. End your turn now: his reply comes as your next message."
 		}
-		return asked, set(Waiting, r.Step, m.Note)
+		if err := set(Waiting, r.Step, m.Note); err != nil {
+			return "", err
+		}
+		return asked, e.parkRun(ctx, tx, r)
 	case "fail":
 		if strings.TrimSpace(m.Why) == "" {
 			return "", bad("say why with --why.")
@@ -1528,6 +1537,50 @@ func (e *Engine) archiveRun(ctx context.Context, tx pgx.Tx, r run) error {
 	}
 	_, err = tx.Exec(ctx, "UPDATE workflow_runs SET archive_command = $2 WHERE id = $1", r.ID, c.ID)
 	return err
+}
+
+// parkRun queues parking a waiting run's agents once its orchestrator ends its turn, freeing host
+// memory while keeping the workspace and worktree intact until Zach answers.
+func (e *Engine) parkRun(ctx context.Context, tx pgx.Tx, r run) error {
+	if r.WorkspaceID == "" && r.Orchestrator == "" {
+		return nil
+	}
+	args, _ := json.Marshal(hostclient.ParkAgentsArgs{
+		WorkspaceID:  r.WorkspaceID,
+		AgentID:      r.Orchestrator,
+		WaitForAgent: r.Orchestrator,
+	})
+	c, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.ParkAgentsKind, args, replyTTL, e.Now())
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, "UPDATE workflow_runs SET park_command = $2 WHERE id = $1", r.ID, c.ID)
+	return err
+}
+
+// cancelOrAwaitPark cancels a still-queued park_agents command so the host never parks the agent,
+// or returns its ID when it is already sent/running so the resume message waits for it to finish.
+func (e *Engine) cancelOrAwaitPark(ctx context.Context, tx pgx.Tx, parkCmd *string) (*string, error) {
+	if parkCmd == nil || *parkCmd == "" {
+		return nil, nil
+	}
+	tag, err := tx.Exec(ctx, `UPDATE commands SET status = 'failed', error = 'Canceled: run resumed before parking', finished_at = $2
+		WHERE id = $1 AND status = 'queued'`, *parkCmd, e.Now())
+	if err != nil {
+		return nil, err
+	}
+	if tag.RowsAffected() > 0 {
+		return nil, nil
+	}
+	var status string
+	err = tx.QueryRow(ctx, "SELECT status FROM commands WHERE id = $1", *parkCmd).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && status != hostclient.CommandSent && status != hostclient.CommandRunning {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return parkCmd, nil
 }
 
 // archiveFinder queues archiving r's project finder, once its agent is known.
@@ -1582,6 +1635,17 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 	grimmActor := grimmActorFrom(ctx)
 	if approve && (!fromBrowser || actor.KeyID != "" || grimmActor.SessionID != "") {
 		return forbidden("explicit sign-off approval requires an authenticated human browser session in Intelligence")
+	}
+	// Take the host's queue lock before the run row, in the same order as startNext and StartNow.
+	var host string
+	if err := tx.QueryRow(ctx, "SELECT host FROM workflow_runs WHERE id = $1 AND account_id = $2", runID, account).Scan(&host); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if err := lockQueue(ctx, tx, host); err != nil {
+		return err
 	}
 	r, err := e.lockRun(ctx, tx, account, runID)
 	if err != nil {
@@ -1668,12 +1732,88 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 			}
 		}
 	}
+	prompt := fmt.Sprintf("%s\n\n%s%s\n\n"+
+		"Decide what it means for the run, then move it with intelligence workflow (next, back, skip, ask or fail) --run %s.", heading, text, signoffNote, r.ID)
+	if r.Status == Waiting {
+		var why string
+		if r.skipsQueue() {
+			why, err = e.hostAway(ctx, tx, r.Host)
+		} else {
+			why, err = e.roomFor(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory, true)
+		}
+		if err != nil {
+			return err
+		}
+		if why != "" {
+			replyEventID, err := e.eventID(ctx, tx, r, "reply", ptr(r.Step), nil, recorded)
+			if err != nil {
+				return err
+			}
+			if approve {
+				if err := e.event(ctx, tx, r, "signoff_approved", ptr(r.Step), nil, recorded); err != nil {
+					return err
+				}
+			}
+			if err := e.dismissPendingSecrets(ctx, tx, r.ID); err != nil {
+				return err
+			}
+			if err := e.event(ctx, tx, r, "queued", nil, nil, why); err != nil {
+				return err
+			}
+			now := e.Now()
+			if _, err := tx.Exec(ctx, `UPDATE workflow_runs
+				SET status = $2, note = '', queue_reason = $3,
+				    resume_queued_at = $4, resume_prompt = $5, resume_event_id = $6,
+				    updated_at = $4
+				WHERE id = $1`, r.ID, Queued, why, now, prompt, replyEventID); err != nil {
+				return err
+			}
+			r.Status = Queued
+			r.ResumeQueuedAt = &now
+			return e.refreshActivity(ctx, tx, r)
+		}
+		afterCmd, err := e.cancelOrAwaitPark(ctx, tx, r.ParkCommand)
+		if err != nil {
+			return err
+		}
+		lost, err := undeliveredInputs(ctx, tx, r.ID, e.Now())
+		if err != nil {
+			return err
+		}
+		args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, AfterCommand: afterCmd, Text: withRedelivery(lost, prompt)})
+		c, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.SendMessageKind, args, replyTTL, e.Now())
+		if err != nil {
+			return err
+		}
+		if err := e.carried(ctx, tx, r, lost, "redelivery", &c.ID); err != nil {
+			return err
+		}
+		if err := e.recordInput(ctx, tx, r, "reply", ptr(r.Step), recorded, c.ID); err != nil {
+			return err
+		}
+		if approve {
+			if err := e.event(ctx, tx, r, "signoff_approved", ptr(r.Step), nil, recorded); err != nil {
+				return err
+			}
+		}
+		if err := e.dismissPendingSecrets(ctx, tx, r.ID); err != nil {
+			return err
+		}
+		now := e.Now()
+		if _, err = tx.Exec(ctx, `UPDATE workflow_runs
+			SET status = $2, note = '', park_command = NULL, dequeued_at = $3,
+			    idle_since = NULL, idle_observation = '', updated_at = $3
+			WHERE id = $1`, r.ID, Running, now); err != nil {
+			return err
+		}
+		r.Status = Running
+		return e.refreshActivity(ctx, tx, r)
+	}
 	lost, err := undeliveredInputs(ctx, tx, r.ID, e.Now())
 	if err != nil {
 		return err
 	}
-	args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, Text: withRedelivery(lost, fmt.Sprintf("%s\n\n%s%s\n\n"+
-		"Decide what it means for the run, then move it with intelligence workflow (next, back, skip, ask or fail) --run %s.", heading, text, signoffNote, r.ID))})
+	args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, Text: withRedelivery(lost, prompt)})
 	c, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.SendMessageKind, args, replyTTL, e.Now())
 	if err != nil {
 		return err
@@ -1699,6 +1839,42 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 	return e.refreshActivity(ctx, tx, r)
 }
 
+// resumeAnswered dequeues a previously answered waiting run, unparking its orchestrator if needed
+// and delivering the saved reply prompt.
+func (e *Engine) resumeAnswered(ctx context.Context, tx pgx.Tx, r run) error {
+	afterCmd, err := e.cancelOrAwaitPark(ctx, tx, r.ParkCommand)
+	if err != nil {
+		return err
+	}
+	lost, err := undeliveredInputs(ctx, tx, r.ID, e.Now())
+	if err != nil {
+		return err
+	}
+	args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, AfterCommand: afterCmd, Text: withRedelivery(lost, r.ResumePrompt)})
+	c, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.SendMessageKind, args, replyTTL, e.Now())
+	if err != nil {
+		return err
+	}
+	if err := e.carried(ctx, tx, r, lost, "redelivery", &c.ID); err != nil {
+		return err
+	}
+	if r.ResumeEventID != nil {
+		if err := e.carried(ctx, tx, r, []input{{Event: *r.ResumeEventID}}, "original", &c.ID); err != nil {
+			return err
+		}
+	}
+	now := e.Now()
+	if _, err := tx.Exec(ctx, `UPDATE workflow_runs
+		SET status = $2, park_command = NULL, resume_queued_at = NULL, resume_prompt = '', resume_event_id = NULL,
+		    queue_reason = '', idle_since = NULL, idle_observation = '', updated_at = $3
+		WHERE id = $1`, r.ID, Running, now); err != nil {
+		return err
+	}
+	r.Status = Running
+	r.ResumeQueuedAt = nil
+	return e.refreshActivity(ctx, tx, r)
+}
+
 // MessageTx gives account's live run more to go on: what arrived later in the thread that started
 // it (an email). While it is queued or its project is being found, it joins the run's input, which the orchestrator
 // starts with; once the orchestrator runs, it goes to it as a message. It cannot reach an
@@ -1717,6 +1893,14 @@ func (e *Engine) MessageTx(ctx context.Context, tx pgx.Tx, account int64, runID,
 	case StartingOrchestrator:
 		return conflict("the run's orchestrator was still starting")
 	case FindingProject, Queued:
+		if r.ResumeQueuedAt != nil {
+			addition := "\n\n" + what + ":\n\n" + text
+			if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET resume_prompt = resume_prompt || $2, updated_at = $3 WHERE id = $1",
+				r.ID, addition, e.Now()); err != nil {
+				return err
+			}
+			return e.event(ctx, tx, r, "message", nil, nil, what)
+		}
 		if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET input = input || $2, updated_at = $3 WHERE id = $1",
 			r.ID, "\n\n"+what+":\n\n"+text, e.Now()); err != nil {
 			return err
@@ -1927,7 +2111,9 @@ func (e *Engine) CancelWithReason(ctx context.Context, account int64, runID, rea
 		if err := e.noteUnansweredSteers(ctx, tx, r, Canceled); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, pending_command = NULL, start_retry_at=NULL, start_retry_queued=false, updated_at = $3, finished_at = $3 WHERE id = $1`,
+		_, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, pending_command = NULL, start_retry_at=NULL, start_retry_queued=false,
+			park_command = NULL, resume_queued_at = NULL, resume_prompt = '', resume_event_id = NULL, queue_reason = '',
+			updated_at = $3, finished_at = $3 WHERE id = $1`,
 			r.ID, Canceled, e.Now())
 		return err
 	})

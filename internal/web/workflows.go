@@ -472,7 +472,10 @@ type runRow struct {
 	HostAvailability                                                     string // host_status.availability: available, returning, away or offline
 	RetriedFrom, RetriedTo                                               string
 	APIKeyID, APIKeyName, TaskSummary                                    string
+	ResumeQueuedAt                                                       *time.Time
 }
+
+func (r runRow) ResumeQueued() bool { return r.ResumeQueuedAt != nil }
 
 const runRowSelect = `SELECT r.id::text, coalesce(nullif(r.task_summary, ''), r.title), r.input, r.status, r.host, r.repo, r.branch, w.name, r.workflow_id::text, r.workspace_id, r.workspace_title,
 	r.orchestrator_id, r.project_agent_id, r.note, r.error, r.step, r.version, v.definition -> 'steps', r.created_at, r.updated_at, r.finished_at,
@@ -488,7 +491,8 @@ const runRowSelect = `SELECT r.id::text, coalesce(nullif(r.task_summary, ''), r.
  coalesce((SELECT r2.id::text FROM workflow_runs r2 WHERE r2.retried_from_run_id = r.id ORDER BY r2.created_at DESC LIMIT 1), ''),
  coalesce(r.api_key_id::text, ''),
  coalesce(ak.name, ''), r.task_summary,
- coalesce((SELECT availability FROM host_status WHERE name=r.host),'offline')
+ coalesce((SELECT availability FROM host_status WHERE name=r.host),'offline'),
+ r.resume_queued_at
 	FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
  JOIN workflow_run_activity activity ON activity.run_id=r.id
 	LEFT JOIN workflow_run_queue q ON q.run_id = r.id LEFT JOIN workflow_run_answer_status st ON st.id = r.id
@@ -499,7 +503,7 @@ func scanRunRow(row pgx.CollectableRow) (runRow, error) {
 	var steps, answers []byte
 	err := row.Scan(&r.ID, &r.Title, &r.Input, &r.Status, &r.Host, &r.Repo, &r.Branch, &r.Workflow, &r.WorkflowID, &r.WorkspaceID, &r.WorkspaceTitle,
 		&r.Orchestrator, &r.ProjectAgent, &r.Note, &r.Error, &r.Step, &r.Version, &steps, &r.CreatedAt, &r.UpdatedAt, &r.FinishedAt, &r.WorkflowDeleted,
-		&r.StartRetries, &r.StartRetryAt, &r.HostOnline, &r.DaemonConnected, &r.RetryKeys, &r.QueueReason, &r.Position, &r.EstimatedMemory, &r.ProjectSelected, &r.QueuedAtCreation, &r.RequestedAt, &r.AnswerExpected, &r.AnsweredAt, &r.AnsweredVia, &r.Resolution, &r.SteeredTo, &r.ResolutionReason, &r.SteerLive, &r.FirstUncheckedAt, &answers, &r.CurrentActivity, &r.ActivityUpdatedAt, &r.ActivityETA, &r.ActivityETAEstimated, &r.ActivityWaitingOn, &r.RetriedFrom, &r.RetriedTo, &r.APIKeyID, &r.APIKeyName, &r.TaskSummary, &r.HostAvailability)
+		&r.StartRetries, &r.StartRetryAt, &r.HostOnline, &r.DaemonConnected, &r.RetryKeys, &r.QueueReason, &r.Position, &r.EstimatedMemory, &r.ProjectSelected, &r.QueuedAtCreation, &r.RequestedAt, &r.AnswerExpected, &r.AnsweredAt, &r.AnsweredVia, &r.Resolution, &r.SteeredTo, &r.ResolutionReason, &r.SteerLive, &r.FirstUncheckedAt, &answers, &r.CurrentActivity, &r.ActivityUpdatedAt, &r.ActivityETA, &r.ActivityETAEstimated, &r.ActivityWaitingOn, &r.RetriedFrom, &r.RetriedTo, &r.APIKeyID, &r.APIKeyName, &r.TaskSummary, &r.HostAvailability, &r.ResumeQueuedAt)
 	if err == nil {
 		r.CurrentActivity = workflow.CleanActivity(r.CurrentActivity)
 		err = json.Unmarshal(steps, &r.Steps)
@@ -545,8 +549,18 @@ func (r runRow) Where() string {
 	return ""
 }
 
-// InLine says where a queued run is in its host's queue: "2nd in line for host-1".
+// InLine says where a queued run is in its host's queue: "2nd in line for host-1",
+// or "answered — first in queue for host-1" for an answered run re-entering at the front.
 func (r runRow) InLine() string {
+	if r.ResumeQueued() {
+		if r.Position == 1 {
+			return "answered — first in queue for " + r.Host
+		}
+		if r.Position > 1 {
+			return "answered — " + ordinal(r.Position) + " in line for " + r.Host
+		}
+		return "answered — queued for room on " + r.Host
+	}
 	if r.Position < 1 {
 		return "queued for room on " + r.Host
 	}
@@ -885,20 +899,23 @@ func runStatusTabs(selected string) []runStatusTab {
 // queueHead is the run next in a host's queue (workflow_run_queue) and why it waits.
 type queueHead struct {
 	Host, RunID, Title, Reason string
-	Queued                     int // runs in the host's queue, the head included
+	Queued                     int  // runs in the host's queue, the head included
+	ResumeQueued               bool // answered waiting run re-entering at the front of the queue
 }
 
 // readQueueHeads reads each host's queue head, so the Workflows page can say what holds the queue.
 func readQueueHeads(ctx context.Context, p *pgxpool.Pool) ([]queueHead, error) {
 	rows, err := p.Query(ctx, `SELECT q.host, q.run_id::text, q.title, q.queue_reason,
-		(SELECT count(*) FROM workflow_run_queue a WHERE a.host = q.host)::int
-		FROM workflow_run_queue q WHERE q.position = 1 ORDER BY q.host`)
+		(SELECT count(*) FROM workflow_run_queue a WHERE a.host = q.host)::int,
+		r.resume_queued_at IS NOT NULL
+		FROM workflow_run_queue q JOIN workflow_runs r ON r.id = q.run_id
+		WHERE q.position = 1 ORDER BY q.host`)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (queueHead, error) {
 		var h queueHead
-		err := row.Scan(&h.Host, &h.RunID, &h.Title, &h.Reason, &h.Queued)
+		err := row.Scan(&h.Host, &h.RunID, &h.Title, &h.Reason, &h.Queued, &h.ResumeQueued)
 		return h, err
 	})
 }

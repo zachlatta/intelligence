@@ -148,7 +148,7 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host string) (*cap
 			r.status NOT IN ($3, $4, $5, $6, $7) AND (r.start_retry_at IS NOT NULL OR coalesce(c.status NOT IN ('failed','expired'), true)),
 			r.status = $6,
 			r.start_retry_at IS NULL AND r.launched_at IS NOT NULL AND
-				(r.launched_at >= $2 OR r.status = $8 OR c.id IS NOT NULL AND (c.finished_at IS NULL OR c.finished_at > $2)),
+				(r.launched_at >= $2 OR (r.dequeued_at IS NOT NULL AND r.dequeued_at >= $2) OR r.status = $8 OR c.id IS NOT NULL AND (c.finished_at IS NULL OR c.finished_at > $2)),
 			r.start_retry_at IS NOT NULL,
 			r.estimated_memory_bytes, resident.bytes
 		FROM workflow_runs r LEFT JOIN commands c ON c.id = r.launch_command
@@ -220,8 +220,8 @@ func (c *capacity) fits(k candidate, alone bool) string {
 	before := func(r hostRun) bool {
 		return r.Created.Before(k.Created) || r.Created.Equal(k.Created) && r.ID < k.ID
 	}
-	var started, active, waiting int
-	var usedBytes, waitingBytes, starts, ownResident float64
+	var started, active int
+	var usedBytes, starts, ownResident float64
 	var peaks []float64 // of the runs going
 	usedBytes = float64(m.MemTotal - m.MemMin)
 	for _, r := range c.runs {
@@ -234,8 +234,10 @@ func (c *capacity) fits(k candidate, alone bool) string {
 			continue
 		}
 		if r.Waiting {
-			waiting++
-			waitingBytes += float64(r.Resident)
+			// A run waiting on Zach parks its agents and releases its host hold. Subtract any
+			// resident memory still reported in the last minute before parking completed.
+			usedBytes -= float64(r.Resident)
+			continue
 		}
 		if !r.Active {
 			continue
@@ -281,14 +283,12 @@ func (c *capacity) fits(k candidate, alone bool) string {
 		peak := kHeadroom - kStart + othersPeak
 		steady := used + pct(starts)
 		var reason string
-		var over, limit float64
 		switch {
 		case solo:
 		case l.MemPct > 0 && steady >= l.MemPct:
-			over, limit = steady, l.MemPct
 			reason = fmt.Sprintf("memory %.0f%% used now, %s with %s (queues at %.0f%%)", used, about(steady), with, l.MemPct)
 		case l.MemPeakPct > 0 && steady+pct(peak) >= l.MemPeakPct:
-			over, limit = steady+pct(peak), l.MemPeakPct
+			over := steady + pct(peak)
 			reason = fmt.Sprintf("memory %.0f%% used now, %s %s (queues at %.0f%%)", used, about(over), peaksWords(len(counted)), l.MemPeakPct)
 		}
 		if reason != "" {
@@ -298,14 +298,6 @@ func (c *capacity) fits(k candidate, alone bool) string {
 			}
 			reason += fmt.Sprintf("; needs ~%.1f GiB for %s; %.1f GiB free (%.1f GiB held for active runs' starts and peaks)",
 				float64(k.Memory)/(1<<30), project, float64(m.MemMin)/(1<<30), (starts-kStart+othersPeak)/(1<<30))
-			// Runs waiting for Zach hold their agents' memory until he signs off, which can take hours.
-			// When they hold enough that the run would fit without it, say that plainly.
-			if waiting > 0 && waitingBytes > 0 {
-				reason += fmt.Sprintf("; %s waiting for sign-off hold %.1f GiB", runsWord(waiting), waitingBytes/(1<<30))
-				if over-pct(waitingBytes) < limit {
-					reason += fmt.Sprintf(": waiting for %s to free memory", signOffsWord(waiting))
-				}
-			}
 			why = append(why, reason)
 		}
 	}
@@ -340,13 +332,6 @@ func about(pct float64) string {
 	return fmt.Sprintf("about %.0f%%", pct)
 }
 
-func signOffsWord(n int) string {
-	if n == 1 {
-		return "a sign-off"
-	}
-	return fmt.Sprintf("%d sign-offs", n)
-}
-
 func runsWord(n int) string {
 	if n == 1 {
 		return "1 run"
@@ -355,10 +340,13 @@ func runsWord(n int) string {
 }
 
 // queuedRuns are host's queued runs and ready retries, in the order the queue starts them: runs
-// started by hand, then immediate ones, then by when they were made.
+// started by hand, then immediate ones, then answered waiting runs (front of queue), then by when
+// they were made.
 func queuedRuns(ctx context.Context, tx pgx.Tx, host string) ([]run, []time.Time, error) {
-	rows, err := tx.Query(ctx, `SELECT id::text, created_at FROM workflow_runs r WHERE r.host = $1 AND (r.status = $2 OR r.start_retry_queued)
-		ORDER BY (r.status = $2 AND r.started_by_hand) DESC, (r.priority = $3) DESC, r.created_at, r.id`, host, Queued, PriorityImmediate)
+	rows, err := tx.Query(ctx, `SELECT id::text, coalesce(r.resume_queued_at, r.created_at) FROM workflow_runs r
+		WHERE r.host = $1 AND (r.status = $2 OR r.start_retry_queued)
+		ORDER BY (r.status = $2 AND r.started_by_hand) DESC, (r.priority = $3) DESC,
+			(r.resume_queued_at IS NOT NULL) DESC, coalesce(r.resume_queued_at, r.created_at), r.id`, host, Queued, PriorityImmediate)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -398,13 +386,19 @@ func heldFor(ahead int, host string, q run) string {
 // run that fits starts ahead of them, so a heavy run at the head no longer keeps every light run
 // behind it waiting. Call it holding the host's queue lock (lockQueue).
 func (e *Engine) room(ctx context.Context, tx pgx.Tx, host, candidateID, repo string, memory int64) (string, error) {
+	return e.roomFor(ctx, tx, host, candidateID, repo, memory, false)
+}
+
+// roomFor is room, with resumeQueued=true when an answered waiting run is re-entering at the front
+// of the queue (ahead of all normal queued runs).
+func (e *Engine) roomFor(ctx context.Context, tx pgx.Tx, host, candidateID, repo string, memory int64, resumeQueued bool) (string, error) {
 	c, err := e.loadCapacity(ctx, tx, host)
 	if err != nil {
 		return "", err
 	}
 	k := candidate{ID: candidateID, Created: e.Now(), Memory: memory, Repo: repo}
-	if candidateID != "" {
-		if err := tx.QueryRow(ctx, "SELECT created_at FROM workflow_runs WHERE id::text = $1", candidateID).Scan(&k.Created); err != nil {
+	if candidateID != "" && !resumeQueued {
+		if err := tx.QueryRow(ctx, "SELECT coalesce(resume_queued_at, created_at) FROM workflow_runs WHERE id::text = $1", candidateID).Scan(&k.Created); err != nil {
 			return "", err
 		}
 	}
@@ -414,7 +408,20 @@ func (e *Engine) room(ctx context.Context, tx pgx.Tx, host, candidateID, repo st
 	}
 	var ahead []int
 	for i, q := range queue {
-		if q.ID != candidateID && (q.skipsQueue() || created[i].Before(k.Created) || created[i].Equal(k.Created) && q.ID < k.ID) {
+		if q.ID == candidateID {
+			continue
+		}
+		var isAhead bool
+		switch {
+		case q.skipsQueue():
+			isAhead = true
+		case resumeQueued:
+			// An answered run sits ahead of normal queued runs; only earlier-answered runs come before it.
+			isAhead = q.ResumeQueuedAt != nil && (created[i].Before(k.Created) || created[i].Equal(k.Created) && q.ID < k.ID)
+		default:
+			isAhead = q.ResumeQueuedAt != nil || created[i].Before(k.Created) || created[i].Equal(k.Created) && q.ID < k.ID
+		}
+		if isAhead {
 			ahead = append(ahead, i)
 		}
 	}
@@ -636,7 +643,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 		return false, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status=$2,error=$3,pending_command=NULL,
-		start_retry_at=NULL,start_retry_queued=false,queue_reason='',updated_at=$4,finished_at=$4 WHERE id=$1`,
+		start_retry_at=NULL,start_retry_queued=false,park_command=NULL,resume_queued_at=NULL,resume_prompt='',resume_event_id=NULL,queue_reason='',updated_at=$4,finished_at=$4 WHERE id=$1`,
 		r.ID, Failed, reason, e.Now()); err != nil {
 		return false, err
 	}
@@ -649,6 +656,9 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 func (e *Engine) dequeue(ctx context.Context, tx pgx.Tx, r run, why string) error {
 	if err := e.recordDequeue(ctx, tx, r, why); err != nil {
 		return err
+	}
+	if r.ResumeQueuedAt != nil {
+		return e.resumeAnswered(ctx, tx, r)
 	}
 	return e.launch(ctx, tx, r)
 }

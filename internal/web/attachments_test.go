@@ -200,6 +200,7 @@ func TestWorkflowRunReplyAndInputAttachments(t *testing.T) {
 	if code, msg := move(t, h, key, run, map[string]string{"move": "ask", "note": "Paste a screenshot or attach the file."}); code != 200 {
 		t.Fatalf("ask: %d %s", code, msg)
 	}
+	succeed(t, b, b.command(), `{"workspaceId":"ws-1","agentId":"orch-1","archivedAgents":1}`)
 
 	// Waiting run page renders the reply attachment container and binds imageAttachments.
 	page := get(t, h, "/workflow-runs/"+run, nil)

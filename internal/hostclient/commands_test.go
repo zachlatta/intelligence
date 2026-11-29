@@ -745,3 +745,68 @@ func TestWorkflowArchiveSurvivesDaemonRestart(t *testing.T) {
 		t.Fatal("workspace not archived")
 	}
 }
+
+func TestParkAgentsWaitsForTurnArchivesAgentsAndKeepsWorkspace(t *testing.T) {
+	d := daemon(t)
+	w := watcher(t, d)
+	eventually(t, w, "agents", func(s PaseoStatus) bool { return len(s.Agents) == 2 })
+	done := make(chan CommandResult, 1)
+	errs := make(chan error, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	go func() {
+		res, err := w.Execute(ctx, Command{ID: "park-1", Kind: ParkAgentsKind,
+			Args: json.RawMessage(`{"workspaceId":"w1","agentId":"a1","waitForAgent":"a1"}`)})
+		done <- res
+		errs <- err
+	}()
+	select {
+	case err := <-errs:
+		t.Fatalf("park returned during orchestrator turn: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if len(d.Requests("archive_agent_request")) != 0 {
+		t.Fatal("parked before orchestrator turn ended")
+	}
+	d.SetAgents(paseotest.Agent("a1", "w1", "idle"), paseotest.Agent("a2", "w1", "idle"))
+	res, err := <-done, <-errs
+	if err != nil {
+		t.Fatalf("park failed: %v", err)
+	}
+	if res.ArchivedAgents != 2 {
+		t.Fatalf("ArchivedAgents = %d, want 2", res.ArchivedAgents)
+	}
+	if len(d.Requests("archive_agent_request")) != 2 {
+		t.Fatalf("archive_agent_request = %d, want 2", len(d.Requests("archive_agent_request")))
+	}
+	if len(d.Requests("archive_workspace_request")) != 0 {
+		t.Fatal("park_agents must NOT archive the workspace")
+	}
+}
+
+func TestSendMessageUnparksArchivedAgent(t *testing.T) {
+	d := daemon(t)
+	w := watcher(t, d)
+	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
+	if _, err := execute(t, w, ArchiveAgentKind, `{"agentId":"a1"}`); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, w, "a1 removed from live agents", func(s PaseoStatus) bool {
+		for _, a := range s.Agents {
+			if a.ID == "a1" {
+				return false
+			}
+		}
+		return true
+	})
+	if _, err := execute(t, w, SendMessageKind, `{"agentId":"a1","text":"Zach replied"}`); err != nil {
+		t.Fatalf("send_message to parked agent failed: %v", err)
+	}
+	if n := len(d.Requests("refresh_agent_request")); n != 1 {
+		t.Fatalf("refresh_agent_request = %d, want 1", n)
+	}
+	sends := d.Requests("send_agent_message_request")
+	if len(sends) != 1 || sends[0]["agentId"] != "a1" || sends[0]["text"] != "Zach replied" {
+		t.Fatalf("sends = %v", sends)
+	}
+}

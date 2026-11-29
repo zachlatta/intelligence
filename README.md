@@ -1484,12 +1484,13 @@ the `WORKFLOW_QUEUE_MEM_PEAKS` (1) largest peaks still to come of the runs going
 on 2026-11-16, with 8 runs queued for hours, when its runs' memory had peaked together at 11.6 GiB
 over 3 days and only two runs had ever been at their peaks at the same minute (for 6 minutes). Two
 runs whose peaks cannot both fit do not run together; lighter runs fit beside a heavy one. This
-counts no run's resident memory twice: it is in the measured minute. A run waiting for Zach's reply reserves nothing
-beyond what it uses: its agents are idle, perhaps for days, and their memory is already in the
-measured minute. When the queue waits on memory and waiting runs hold some of it, the reason says
-so: “2 runs waiting for sign-off hold 10.5 GiB”, and “: waiting for 2 sign-offs to free memory”
-when the run would fit without them. The Workflows page shows each host's queue head, how many
-runs are queued there and its reason.
+counts no run's resident memory twice: it is in the measured minute. A run waiting for Zach's reply
+(clarification ask, sign-off or secret ask; status `waiting`) releases its host hold and parks its
+agents (`park_agents`, keeping its workspace and worktree intact) so other runs can start right
+away without waiting on unanswered asks. When Zach answers, the run resumes immediately if the host
+has room, or re-enters the host's queue at the front (`workflow_runs.resume_queued_at`, ahead of
+normal queued runs) and unparks its orchestrator once room returns. The Workflows page shows each
+host's queue head, how many runs are queued there and its reason.
 Memory queue reasons name the run's estimate and repository, measured free RAM and what is held for
 active runs' starts and peaks (“memory 32% used now, over 100% should its peak meet the largest to come of the runs going (queues
 at 95%); needs ~8.9 GiB for /w/pdw; 13.0 GiB free (7.7 GiB held for active runs' starts and

@@ -255,7 +255,7 @@
 {{end}}
 {{end}}
 <section id="waiting-runs" aria-label="Needs you"{{if not .Waiting}} hidden{{end}}>
-{{if .Waiting}}<div class="sec-head"><h2 class="section-title">Needs you</h2><span class="badge">{{len .Waiting}}</span><span class="meta">Runs waiting on your reply, oldest first</span></div>
+{{if .Waiting}}<div class="sec-head"><h2 class="section-title">Needs you</h2><span class="badge">{{len .Waiting}}</span><span class="meta">Runs waiting on your reply, oldest first — not holding the queue</span></div>
 <div class="ask-list">{{range .Waiting}}
 <article class="ask-card">
   <p class="ask-who"><b>{{.Workflow}}</b> is asking you: “{{.Title}}”</p>
@@ -267,7 +267,7 @@
 <section id="active-runs" aria-label="In progress">
 <div class="sec-head"><h2 class="section-title">In progress</h2><span class="badge">{{with .Active}}{{len .}}{{else}}0{{end}}</span>
   {{if .StepCounts}}<div class="step-counts" aria-label="Runs at each step">{{range .StepCounts}}<span class="chip" data-step-count="{{.Label}}">{{.Label}} <b>{{.Count}}</b></span>{{end}}</div>{{end}}</div>
-{{range .QueueHeads}}<p class="banner note queue-head" data-host="{{.Host}}"><b>{{plural .Queued "run"}} queued on <span class="mono">{{.Host}}</span>.</b> Next: <a href="/workflow-runs/{{.RunID}}">{{.Title}}</a>. {{or .Reason "Checking its host for room"}}.</p>{{end}}
+{{range .QueueHeads}}<p class="banner note queue-head" data-host="{{.Host}}"><b>{{plural .Queued "run"}} queued on <span class="mono">{{.Host}}</span>.</b> Next: <a href="/workflow-runs/{{.RunID}}">{{.Title}}</a>{{if .ResumeQueued}} (answered — first in queue){{end}}. {{or .Reason "Checking its host for room"}}.</p>{{end}}
 {{if .Active}}<ul class="live-list">{{range .Active}}
   <li class="live">
     <span class="status {{.StatusClass}}">{{.StatusLabel}}</span>
@@ -1089,7 +1089,7 @@ render();
       {{if .Run.WorkspaceTitle}}<span>workspace <b>{{.Run.WorkspaceTitle}}</b></span>{{end}}
       {{if .Run.RetriedFrom}}<span>retry of <a href="/workflow-runs/{{.Run.RetriedFrom}}">run {{runPrefix .Run.RetriedFrom}}</a></span>{{end}}
       {{if .Run.APIKeyID}}<span>triggered via <b>API</b>{{with .Run.APIKeyName}} (<span class="mono">{{.}}</span>){{end}}</span>{{end}}
-      <span>{{plural (len .Agents) "agent"}}</span><span>{{if eq .Run.Status "queued"}}queued{{else}}started{{end}} {{ago .Now .Run.CreatedAt}}</span></div></div>
+      <span>{{plural (len .Agents) "agent"}}</span><span>{{if .Run.ResumeQueued}}answered {{ago .Now .Run.ResumeQueuedAt}}{{else if eq .Run.Status "queued"}}queued {{ago .Now .Run.CreatedAt}}{{else}}started {{ago .Now .Run.CreatedAt}}{{end}}</span></div></div>
   <div class="actions">{{if eq .Run.Status "stalled"}}<button class="btn sm" id="resume">Resume</button>{{end}}{{if and (eq .Run.Status "failed") (not .Run.WorkflowDeleted) (not .Run.RetriedTo)}}<button class="btn sm primary" id="retry">Retry</button>{{end}}{{if eq .Run.Status "queued"}}<button class="btn sm primary" id="start-now">Start now</button>{{else if .Run.RetryInQueue}}<button class="btn sm primary" id="start-now" title="Send this retry now, ahead of the queue, whatever the host's load">Start retry now</button>{{end}}{{if .Run.Live}}<button class="btn sm" id="cancel">Cancel run</button>{{end}}</div>
 </div>
 {{if .Run.RetriedTo}}<p class="banner note">Retried as <a href="/workflow-runs/{{.Run.RetriedTo}}">run {{runPrefix .Run.RetriedTo}}</a>.</p>{{end}}
@@ -1100,7 +1100,8 @@ render();
 {{if .VoiceMemos}}<section class="card"><div class="card-head"><h2>Voice memo that started this run</h2><span class="grow"></span><a class="btn sm ghost" href="/workflows/voice-memos">All voice memos</a></div><div class="card-body">{{template "voice-memo-rows" .VoiceMemos}}</div></section>{{end}}
 {{if .Emails}}<section class="card"><div class="card-head"><h2>Email thread</h2><span class="meta grow">what each email in it did</span><a class="btn sm ghost" href="/workflows/email">All email</a></div>
   <div class="card-body"><ul class="events">{{range .Emails}}<li><span class="t">{{at .ReceivedAt "short"}}</span><b>{{.Who}}</b> · {{or .Subject "(no subject)"}} · <span class="badge {{.Badge}}">{{.Label}}</span>{{with .Reason}} <span class="meta">{{.}}</span>{{end}}</li>{{end}}</ul></div></section>{{end}}
-{{if eq .Run.Status "queued"}}<p class="banner note">Queued, {{.Run.InLine}}: {{localText .Run.QueueReason}}. It starts by itself once the host has room, immediate-priority runs first, then oldest first, though a lighter run that fits may go ahead of a heavier one; <b>Start now</b> starts it anyway.</p>{{end}}
+{{if eq .Run.Status "queued"}}{{if .Run.ResumeQueued}}<p class="banner note" id="resume-queued-note">{{if eq .Run.Position 1}}Answered — first in queue{{else}}Answered — queued at the front{{end}} ({{.Run.InLine}}): {{localText .Run.QueueReason}}. It resumes ahead of normal queued runs once the host has room; <b>Start now</b> resumes it anyway.</p>{{else}}<p class="banner note">Queued, {{.Run.InLine}}: {{localText .Run.QueueReason}}. It starts by itself once the host has room, immediate-priority runs and answered runs first, then oldest first, though a lighter run that fits may go ahead of a heavier one; <b>Start now</b> starts it anyway.</p>{{end}}{{end}}
+{{if eq .Run.Status "waiting"}}<p class="banner note" id="waiting-queue-note">Waiting on you — not holding the queue on <span class="mono">{{.Run.Host}}</span>. Its agents are parked so other runs can use the host; once you answer, it goes to the front of the queue and resumes when there is room.</p>{{end}}
 {{if and (eq .Run.HostAvailability "away") (or (eq .Run.Status "finding_project") (eq .Run.Status "starting") (eq .Run.Status "running") (eq .Run.Status "waiting") (eq .Run.Status "stalled"))}}<p class="banner note" id="host-away">{{.Run.Host}} comes and goes and is away (asleep or offline). This run's agents are paused there; it carries on by itself when {{.Run.Host}} is back, and no new work starts there meanwhile.</p>{{end}}
 <p class="meta">Estimated run memory: {{memoryGiB .Run.EstimatedMemory}} GiB{{if .Run.Repo}} for <span class="mono">{{.Run.Repo}}</span>{{end}}.</p>
 {{if eq .Run.Status "stalled"}}<p class="banner">{{.Run.Error}}</p>{{end}}

@@ -63,6 +63,7 @@ const (
 	WorktreeDiffKind     = "worktree_diff"
 	CreateAgentKind      = "create_agent"
 	ArchiveAgentKind     = "archive_agent"
+	ParkAgentsKind       = "park_agents"
 	RenameAgentKind      = "rename_agent"
 	WatchAgentKind       = "watch_agent" // set the agent's LiveLabel: how fast the host copies its transcript
 	SendMessageKind      = "send_message"
@@ -158,6 +159,14 @@ type WorkspaceArgs struct {
 	WaitForAgent string `json:"waitForAgent,omitempty"` // archive: let this agent finish its turn first
 }
 
+// ParkAgentsArgs archives a waiting run's agents (after WaitForAgent ends its turn) to free host
+// memory without archiving its workspace or removing its worktree.
+type ParkAgentsArgs struct {
+	WorkspaceID  string `json:"workspaceId,omitempty"`
+	AgentID      string `json:"agentId,omitempty"`
+	WaitForAgent string `json:"waitForAgent,omitempty"`
+}
+
 // AgentArgs name an agent: archive_agent, cancel_agent, rename_agent with Title, send_message with
 // Text and, optionally, Behavior.
 type AgentArgs struct {
@@ -177,10 +186,14 @@ const (
 	Queue     = "queue"     // waits for the running turn, and the messages queued before it, to end
 )
 
-// waitsForTurn: a queued message or deferred archive may wait as long as the command lives.
+// waitsForTurn: a queued message, deferred archive or deferred park may wait as long as the command lives.
 func (c Command) waitsForTurn() bool {
 	if c.Kind == ArchiveWorkspaceKind {
 		var a WorkspaceArgs
+		return json.Unmarshal(c.Args, &a) == nil && a.WaitForAgent != ""
+	}
+	if c.Kind == ParkAgentsKind {
+		var a ParkAgentsArgs
 		return json.Unmarshal(c.Args, &a) == nil && a.WaitForAgent != ""
 	}
 	if c.Kind != SendMessageKind {
@@ -287,6 +300,15 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 		}
 		if kind != RenameWorkspaceKind && a.Title != "" {
 			return nil, fmt.Errorf("%s takes no title", kind)
+		}
+		return a, nil
+	case ParkAgentsKind:
+		var a ParkAgentsArgs
+		if err := decode(&a); err != nil {
+			return nil, err
+		}
+		if a.WorkspaceID == "" && a.AgentID == "" {
+			return nil, errors.New("park_agents needs workspaceId or agentId")
 		}
 		return a, nil
 	case ArchiveAgentKind, CancelAgentKind, RenameAgentKind, SendMessageKind, WatchAgentKind:
@@ -483,6 +505,9 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 	if a, ok := parsed.(WorkspaceArgs); ok && cmd.Kind == ArchiveWorkspaceKind && a.WaitForAgent != "" {
 		return w.archiveAfterTurn(ctx, a)
 	}
+	if a, ok := parsed.(ParkAgentsArgs); ok && a.WaitForAgent != "" {
+		return w.parkAfterTurn(ctx, a)
+	}
 	w.mu.Lock()
 	c := w.client
 	w.mu.Unlock()
@@ -597,6 +622,8 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 		}
 		a.Model, a.Thinking = w.startModel(a.Provider, a.Model, a.Thinking)
 		return createAgent(ctx, c, a, key, key, key+":retry:"+cmd.ID)
+	case ParkAgentsArgs:
+		return w.parkAgents(ctx, c, a)
 	case WorkspaceArgs:
 		if cmd.Kind == WorktreeDiffKind {
 			w.mu.Lock()
@@ -621,6 +648,9 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 		case WatchAgentKind:
 			return r, c.SetAgentLabels(ctx, a.AgentID, map[string]string{LiveLabel: a.Live})
 		case SendMessageKind:
+			if err := w.unparkIfArchived(ctx, c, a.AgentID); err != nil {
+				return r, err
+			}
 			if a.Behavior != Queue {
 				if err := w.prepareMessageImages(a); err != nil {
 					return r, err
@@ -703,6 +733,101 @@ func (w *Watcher) archiveWorkspace(ctx context.Context, c *paseo.Client, id stri
 		r.ArchivedAgents++
 	}
 	return r, c.ArchiveWorkspace(ctx, id)
+}
+
+// parkAfterTurn waits until WaitForAgent ends its turn, then archives the run's agents without
+// archiving the workspace so its worktree stays intact while the run waits on Zach.
+func (w *Watcher) parkAfterTurn(ctx context.Context, a ParkAgentsArgs) (CommandResult, error) {
+	for {
+		w.mu.Lock()
+		c := w.client
+		w.mu.Unlock()
+		if c != nil {
+			agents, err := c.Agents(ctx)
+			if err == nil {
+				running := false
+				for _, ag := range agents {
+					if ag.ID == a.WaitForAgent {
+						running = busy(ag.Status)
+						break
+					}
+				}
+				w.mu.Lock()
+				current := w.client
+				w.mu.Unlock()
+				if !running && current != nil && current == c {
+					result, err := w.parkAgents(ctx, current, a)
+					if err == nil {
+						return result, nil
+					}
+					select {
+					case <-current.Done():
+					default:
+						return result, err
+					}
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return CommandResult{WorkspaceID: a.WorkspaceID, AgentID: a.AgentID}, fmt.Errorf("waiting for orchestrator's turn to end: %w", ctx.Err())
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+// parkAgents archives each live agent in WorkspaceID (and AgentID if given) without archiving the workspace.
+func (w *Watcher) parkAgents(ctx context.Context, c *paseo.Client, a ParkAgentsArgs) (CommandResult, error) {
+	w.mu.Lock()
+	seen := map[string]bool{}
+	var agents []string
+	for _, ag := range w.agents {
+		if a.WorkspaceID != "" && ag.WorkspaceID == a.WorkspaceID {
+			seen[ag.ID] = true
+			agents = append(agents, ag.ID)
+		}
+	}
+	if a.AgentID != "" && !seen[a.AgentID] {
+		agents = append(agents, a.AgentID)
+	}
+	w.mu.Unlock()
+	slices.Sort(agents)
+	r := CommandResult{WorkspaceID: a.WorkspaceID, AgentID: a.AgentID}
+	for _, ag := range agents {
+		if err := c.ArchiveAgent(ctx, ag); err != nil {
+			if strings.Contains(err.Error(), "not found") {
+				continue
+			}
+			return r, fmt.Errorf("park agent %s: %w", ag, err)
+		}
+		r.ArchivedAgents++
+	}
+	return r, nil
+}
+
+// unparkIfArchived refreshes a parked (archived) agent before sending a message so a resumed
+// waiting run picks up its existing orchestrator cleanly. Live agents skip the inspect RPC.
+func (w *Watcher) unparkIfArchived(ctx context.Context, c *paseo.Client, agentID string) error {
+	w.mu.Lock()
+	_, live := w.agents[agentID]
+	w.mu.Unlock()
+	if live {
+		return nil
+	}
+	ag, err := c.InspectAgent(ctx, agentID)
+	if err != nil || ag == nil || ag.ArchivedAt.IsZero() {
+		return nil
+	}
+	if err := c.RefreshAgent(ctx, agentID); err != nil {
+		return fmt.Errorf("refresh parked agent %s: %w", agentID, err)
+	}
+	w.mu.Lock()
+	if w.agents != nil {
+		ag.ArchivedAt = time.Time{}
+		w.agents[agentID] = *ag
+	}
+	w.mu.Unlock()
+	return nil
 }
 
 // expandHome reads a leading "~" in path as the home directory: the server does not know it.

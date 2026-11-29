@@ -202,6 +202,7 @@ func TestEmailStartsTheWorkflowThatMatchesItAndRepliesGoToItsRun(t *testing.T) {
 	if code, m := move(t, h, key, run, map[string]string{"move": "ask", "note": "Send the draft?"}); code != http.StatusOK {
 		t.Fatalf("ask = %d %s", code, m)
 	}
+	succeed(t, b, b.command(), `{"workspaceId":"w-run","agentId":"orch-1","archivedAgents":1}`)
 	fake.Add(mailMsg("m3", "t1", "zach@example.com", "Re: Q4 board deck", "Yes, send it."))
 	if r := decided(t, h, "m3"); r["decision"] != "answered" {
 		t.Fatalf("m3 = %v", r)

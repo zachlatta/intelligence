@@ -177,6 +177,16 @@ func (e *Engine) SubmitSecretsFromBrowser(ctx context.Context, account int64, ac
 		byID[s.ID] = s.Value
 	}
 	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		var host string
+		if err := tx.QueryRow(ctx, "SELECT host FROM workflow_runs WHERE id = $1 AND account_id = $2", runID, account).Scan(&host); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if err := lockQueue(ctx, tx, host); err != nil {
+			return err
+		}
 		r, err := e.lockRun(ctx, tx, account, runID)
 		if err != nil {
 			return err

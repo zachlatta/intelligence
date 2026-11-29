@@ -1,5 +1,13 @@
 [
   {
+    "id": "waiting-runs-release-queue",
+    "released": "2026-11-28",
+    "title": "Runs waiting on you no longer hold the queue",
+    "summary": "When a workflow run asks you a question, requests a secret, or waits for sign-off, it now releases its host capacity hold and parks its agents (keeping its workspace and worktree intact) so other runs can start right away. Once you answer, the run resumes immediately if there is room, or re-enters its host's queue at the front ahead of normal queued runs and unparks cleanly when room returns. The Workflows page and run page show when a run is waiting without holding the queue and when an answered run is first in queue.",
+    "media": "waiting-runs-release-queue.png",
+    "mediaAlt": "The Workflows page in a local demo showing Needs you marked not holding the queue for Add CSV export to invoices, and In progress showing 2 runs queued on host-1 with Next: Update billing copy (answered — first in queue) ahead of Refactor worker pool (2nd in line for host-1)."
+  },
+  {
     "id": "grimm-workflow-host-choice",
     "released": "2026-11-28",
     "title": "Grimm can run a workflow on another host",

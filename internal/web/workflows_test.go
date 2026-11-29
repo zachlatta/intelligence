@@ -299,6 +299,7 @@ func TestAWorkflowRunFindsItsProjectThenTheOrchestratorMovesItThroughTheSteps(t 
 	if code, msg := move(t, h, key, run, map[string]string{"move": "ask", "note": note}); code != http.StatusOK || !strings.Contains(msg, "End your turn") {
 		t.Fatalf("ask: %d %s", code, msg)
 	}
+	succeed(t, b, b.command(), `{"workspaceId":"w-run","agentId":"orch-1","archivedAgents":1}`)
 	if r := readRun(t, h, run); r["status"] != "waiting" || r["note"] != note {
 		t.Fatalf("run = %v", r)
 	}

@@ -70,7 +70,8 @@ func memMinute(t *testing.T, b *rawHost, m time.Time, total, available int64) {
 	}
 }
 
-// askingRun starts a run of wf, starts its orchestrator (agent) and has it ask Zach.
+// askingRun starts a run of wf, starts its orchestrator (agent), has it ask Zach, and finishes
+// parking its agents.
 func askingRun(t *testing.T, h http.Handler, b *rawHost, wf, agent string) string {
 	t.Helper()
 	id := startRun(t, h, wf, "asks Zach")
@@ -78,6 +79,11 @@ func askingRun(t *testing.T, h http.Handler, b *rawHost, wf, agent string) strin
 	if code, msg := move(t, h, keyOf(t, h, "host-1"), id, map[string]string{"move": "ask", "note": "Sign off?"}); code != http.StatusOK {
 		t.Fatalf("ask: %d %s", code, msg)
 	}
+	park := b.command()
+	if park.Kind != hostclient.ParkAgentsKind {
+		t.Fatalf("expected park_agents after ask, got %q", park.Kind)
+	}
+	succeed(t, b, park, `{"workspaceId":"w-`+agent+`","agentId":"`+agent+`","archivedAgents":1}`)
 	return id
 }
 
@@ -156,9 +162,9 @@ func TestTheNovember11QueueStarts(t *testing.T) {
 	}
 }
 
-// When runs waiting for Zach's sign-off are what fills the host, the queue says so plainly, and
-// the Workflows page shows the queue head's reason.
-func TestTheQueueSaysWhenSignOffsHoldItsMemory(t *testing.T) {
+// Runs waiting on Zach release their host memory hold (their agents are parked), so they do not
+// block queued runs behind them even before the next resource minute drops their resident bytes.
+func TestWaitingRunsDoNotHoldQueueMemory(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
 	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.QueueInterval = time.Hour })
@@ -176,19 +182,8 @@ func TestTheQueueSaysWhenSignOffsHoldItsMemory(t *testing.T) {
 	}
 	memMinute(t, b, minute, 19*gib, gib+gib/2)
 	head := startRun(t, h, factory, "next build")
-	startRun(t, h, factory, "the build after")
-	reason, _ := runField(t, h, head, "queue_reason").(string)
-	for _, want := range []string{"2 runs waiting for sign-off hold 10.5 GiB", "waiting for 2 sign-offs to free memory"} {
-		if !strings.Contains(reason, want) {
-			t.Fatalf("queue_reason %q lacks %q", reason, want)
-		}
-	}
-	page := get(t, h, "/workflows", nil).Body.String()
-	for _, want := range []string{`class="banner note queue-head" data-host="host-1"`, `2 runs queued on <span class="mono">host-1</span>`, ">Next build</a>. host-1 is near capacity", "waiting for 2 sign-offs to free memory"} {
-		if !strings.Contains(page, want) {
-			i := strings.Index(page, `queue-head`)
-			t.Fatalf("Workflows page lacks %q: %s", want, page[max(i, 0):min(max(i, 0)+600, len(page))])
-		}
+	if got := runField(t, h, head, "status"); got != "starting" {
+		t.Fatalf("head = %v, want starting (waiting runs must not hold queue memory): %v", got, runField(t, h, head, "queue_reason"))
 	}
 }
 

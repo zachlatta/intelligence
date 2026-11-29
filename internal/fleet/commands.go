@@ -194,7 +194,7 @@ func (r *Registry) Claim(ctx context.Context, host string, options ClaimOptions,
 				SELECT 1 FROM hosts WHERE name = $1 AND stream_id = NULLIF($4, '')::uuid AND start_retry_keys)))
 			AND (args->>'afterCommand' IS NULL OR EXISTS (
 				SELECT 1 FROM commands prior WHERE prior.id::text = commands.args->>'afterCommand' AND prior.host=commands.host
-				AND (prior.status='succeeded' OR (commands.kind='continue_email' AND prior.status='failed'))))
+				AND (prior.status='succeeded' OR ((commands.kind='continue_email' OR prior.kind='park_agents') AND prior.status IN ('failed','expired')))))
 			AND (kind<>'continue_email' OR args->>'runId' IS NULL OR EXISTS (
 				SELECT 1 FROM workflow_runs r WHERE r.id::text=commands.args->>'runId' AND r.pending_command=commands.id
 				AND r.status IN ('running','waiting','stalled')))
