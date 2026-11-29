@@ -44,8 +44,9 @@ class NotificationStreamService : Service() {
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(0, TimeUnit.MILLISECONDS) // SSE streams stay open indefinitely
-            .pingInterval(30, TimeUnit.SECONDS)
+            // The server sends an SSE keepalive every 15 seconds; a silent minute means a dead
+            // (half-open) connection, so time out and reconnect instead of waiting forever.
+            .readTimeout(60, TimeUnit.SECONDS)
             .build()
     }
 

@@ -285,3 +285,35 @@ func TestGrimmLinkedWorkflowAskAndFailDeliverAndroidWebPushWhenGrimmMuted(t *tes
 		t.Fatalf("linked workflow ask with grimm_phone_notifications=true: android Web Push hits=%d, want 0 (suppressed)", suppressedHits)
 	}
 }
+
+func TestStandaloneWorkflowAskSurvivesNotificationEventFailure(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	ctx := t.Context()
+
+	wf := workflow.NewEngine(r.d.Owner, r.s.now)
+	def := workflow.Starting
+	def.Host = "host-1"
+	def.Orchestrator.Provider = "claude"
+	def.Orchestrator.Model = "claude-opus-5-5"
+	def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	def.Steps = []workflow.Step{{ID: "s1", Kind: workflow.KindStep, Title: "Build", Instructions: "build it"}}
+	wfID, err := wf.CreateWorkflow(ctx, r.acct, "Deploy App", "Deploy", def)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, err := wf.StartRun(ctx, r.acct, wfID, "standalone task", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.exec(`UPDATE workflow_runs SET status = 'running', step = 0 WHERE id = $1`, runID)
+	// Make every notification_events insert fail: a failed bubble event must not abort the move.
+	r.exec(`ALTER TABLE notification_events ADD CONSTRAINT refuse_all CHECK (false) NOT VALID`)
+
+	if _, err := wf.MoveRun(ctx, "host-1", runID, workflow.Move{Move: "ask", Note: "Ship it?"}); err != nil {
+		t.Fatalf("ask with failing notification event: %v", err)
+	}
+	if got := r.one(`SELECT status FROM workflow_runs WHERE id = $1`, runID); got != workflow.Waiting {
+		t.Fatalf("run status = %v, want %s", got, workflow.Waiting)
+	}
+}
