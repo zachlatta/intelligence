@@ -384,17 +384,45 @@ func (b *Broker) Issue(ctx context.Context, account int64, host string, until ti
 				best = i
 			}
 		}
-		slot := 0
+		// A login already leased to the host keeps its slot; a new one takes the lowest free slot,
+		// so a login that joins later never shares one. Only a host with no live Claude lease yet
+		// gets a starting pick: after that the devbox keeps its own active login.
+		rows, err = tx.Query(ctx, `SELECT login_id::text, slot FROM devbox_credential_leases
+			WHERE host = $1 AND provider = 'claude' AND revoked_at IS NULL AND slot IS NOT NULL`, host)
+		if err != nil {
+			return err
+		}
+		held := map[string]int{}
+		used := map[int]bool{}
+		for rows.Next() {
+			var id string
+			var slot int
+			if err := rows.Scan(&id, &slot); err != nil {
+				rows.Close()
+				return err
+			}
+			held[id], used[slot] = slot, true
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		firstPick := len(held) == 0
 		for i, c := range cands {
 			var s *int
 			if c.provider == Claude {
-				slot++
+				slot, ok := held[c.id]
+				if !ok {
+					for slot = 1; used[slot]; slot++ {
+					}
+					used[slot] = true
+				}
 				s = &slot
 			}
 			if _, err := tx.Exec(ctx, `INSERT INTO devbox_credential_leases (account_id, host, login_id, provider, login, slot, initially_active, issued_at, expires_at)
 				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 				ON CONFLICT (host, login_id) WHERE revoked_at IS NULL DO UPDATE SET expires_at = EXCLUDED.expires_at`,
-				account, host, c.id, c.provider, c.login, s, i == best, now, until); err != nil {
+				account, host, c.id, c.provider, c.login, s, firstPick && i == best, now, until); err != nil {
 				return err
 			}
 		}

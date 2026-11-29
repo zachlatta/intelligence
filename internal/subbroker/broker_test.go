@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/devboxsecrets"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/secretbox"
 	"github.com/zachlatta/intelligence/internal/usage"
@@ -471,5 +472,48 @@ func TestBrokerHostIsSwitchable(t *testing.T) {
 	want := []string{claudeA + " active broker switchable", claudeB + " standby broker switchable"}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("plan_host_auth %q", got)
+	}
+}
+
+// A Claude login that joins a devbox's leases later (re-enrolled, or enrolled after the leases
+// were issued) gets the next free slot: two leases on one slot would make every sync fail.
+func TestLeaseSlotsStayDistinct(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	ctx := t.Context()
+	f.enroll(t, Claude, claudeB, claudeFile("claude-b-refresh-0", f.clock.Now().Add(8*time.Hour), f.clock.Now().Add(29*24*time.Hour)))
+	// the first Claude login (which sorts first) is refused, so only the second is leased
+	if _, err := f.d.Owner.Exec(ctx, `UPDATE broker_provider_logins SET status = 'needs_enroll' WHERE login = $1 AND provider = 'claude'`, claudeA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.broker.Issue(ctx, f.acct, "devbox-1", f.clock.Now().Add(8*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	now := f.clock.Now()
+	f.enroll(t, Claude, claudeA, claudeFile("claude-a-refresh-0", now.Add(8*time.Hour), now.Add(29*24*time.Hour)))
+	if _, err := f.broker.Issue(ctx, f.acct, "devbox-1", f.clock.Now().Add(9*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	files, err := f.broker.Sync(ctx, f.acct, "devbox-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	slots := map[string]int{}
+	active := 0
+	var leases []devboxsecrets.Lease
+	for _, l := range files {
+		if l.Provider == Claude {
+			slots[l.Login] = l.Slot
+			if l.Active {
+				active++
+			}
+		}
+		leases = append(leases, devboxsecrets.Lease{Provider: l.Provider, Login: l.Login, Slot: l.Slot, Active: l.Active, File: l.File})
+	}
+	if slots[claudeB] != 1 || slots[claudeA] != 2 || active != 1 {
+		t.Fatalf("slots %v, %d active", slots, active)
+	}
+	if _, err := (devboxsecrets.Dir{Path: t.TempDir()}).Apply(leases, time.Now()); err != nil {
+		t.Fatalf("devbox cannot apply its leases: %v", err)
 	}
 }

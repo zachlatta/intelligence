@@ -72,6 +72,8 @@ CREATE TABLE devbox_credential_leases (
 );
 
 CREATE UNIQUE INDEX devbox_credential_leases_live ON devbox_credential_leases (host, login_id) WHERE revoked_at IS NULL;
+-- One live lease per Claude slot on a host: the devbox keeps each slot's login in its own file.
+CREATE UNIQUE INDEX devbox_credential_leases_slot ON devbox_credential_leases (host, slot) WHERE revoked_at IS NULL AND slot IS NOT NULL;
 CREATE INDEX devbox_credential_leases_account ON devbox_credential_leases (account_id, issued_at DESC);
 
 ALTER TABLE devbox_credential_leases ENABLE ROW LEVEL SECURITY;
