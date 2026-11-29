@@ -58,7 +58,8 @@ type Config struct {
 	HostMonitoringOrder []string
 	// AssemblyAIKey mints the chat box's dictation tokens; "" turns dictation off.
 	AssemblyAIKey      string
-	AssemblyAITokenURL string // default AssemblyAI's own
+	AssemblyAITokenURL string   // default AssemblyAI's own
+	DictationKeyterms  []string // DICTATION_KEYTERMS: extra comma-separated terms appended to defaults
 	Now                func() time.Time
 	// Google (GOOGLE_OAUTH_CLIENT_JSON) and EmailKey (CONNECTIONS_KEY) turn email triggers on: an
 	// account connects a Gmail mailbox, read every EmailInterval (default email.Interval).

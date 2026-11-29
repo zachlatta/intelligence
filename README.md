@@ -2255,7 +2255,9 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   (Cmd/Ctrl+Enter) stops it; Shift+Enter is a new line. Messages not yet delivered are listed
   above it, read through `/api/sql`; one that fails says why and comes back into the chat box.
   With `ASSEMBLYAI_API_KEY` set, ⌘D (or Ctrl+D, or the mic button) dictates: the browser streams the
-  microphone to AssemblyAI's streaming speech-to-text (Universal-3.6 Pro) and the words appear in the box
+  microphone to AssemblyAI's streaming speech-to-text (`assemblyai-stt-3-7-realtime-agent`, falling back
+  to `universal-3-6-pro` if rejected) in English with manual turn mode and domain keyterms (`DICTATION_KEYTERMS`
+  appends extra comma-separated terms), and the words appear in the box
   as they are said. With text already in the box they go in at the cursor and stay there. In an empty
   box, ⌘D or Enter again stops and sends them, Edit stops and leaves them to change, Esc drops them.
   On the left, a sidebar of every agent in the workspace (this one marked, sub-agents indented, with
@@ -2303,7 +2305,7 @@ origin (another site's request is refused with 403), and those with a body must 
 415), which another site cannot send without the server's leave.
 - `POST /api/dictation/token` with `{}`: a token for one AssemblyAI streaming session (60 seconds to
   open it, 30 minutes long), minted with the server's key, which the browser never sees: 200
-  `{"token", "url", "expiresIn"}`; 503 with no `ASSEMBLYAI_API_KEY`, 502 with AssemblyAI's reason
+  `{"token", "url", "fallbackUrl", "expiresIn"}`; 503 with no `ASSEMBLYAI_API_KEY`, 502 with AssemblyAI's reason
   when it refuses. Nothing is stored.
 - `POST /api/sql` with `{"query": "...", "limit": 1000}`, or `GET /api/sql?q=...&limit=`: one
   read-only query, as the account's own role, so it reads only the account's rows. Returns `{"columns": [{"name", "type"}], "rows": [[...]], "rowCount",
@@ -2733,6 +2735,9 @@ Server:
   name. Unset, all hosts are listed by name.
 - `ASSEMBLYAI_API_KEY`: optional; turns on dictation everywhere a task or agent work starts (the
   pages `/dictation.js` lists). Unset, there is none.
+- `DICTATION_KEYTERMS`: optional; comma-separated extra words (host names, people, products) for
+  dictation to recognise, added after the built-in list (at most 100 terms, each up to 50
+  characters). Unset, the built-in list only.
 - `GOOGLE_OAUTH_CLIENT_JSON` and `CONNECTIONS_KEY`: optional, together; turn on email triggers. The
   first is a Google OAuth client's JSON (raw or base64), Desktop ("installed") or web (with
   `<PUBLIC_URL>/gmail/callback` as a redirect URI), with the Gmail API enabled. The second is 32
