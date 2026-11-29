@@ -16,6 +16,12 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      # Third-party action pinned by commit (v2.2.0); Bun and TypeScript by exact version and hash.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - name: type-check internal/web
+        run: make typecheck
       - name: formal state-machine models
         run: go test -race -v -run TestFormalModel ./internal/workflow
       - run: make test
