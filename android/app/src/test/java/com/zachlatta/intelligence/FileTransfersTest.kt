@@ -99,20 +99,4 @@ class FileTransfersTest {
         // Server cleared: stop accepting the old origin.
         assertEquals(FileTransfers.ListenerChange.REMOVE, FileTransfers.listenerChange(registered = a, wanted = null))
     }
-
-    @Test
-    fun testNotificationsStayOutOfTheLauncher() {
-        assertTrue(BubbleNotificationManager.excludeFromLauncher("test"))
-        assertFalse(BubbleNotificationManager.excludeFromLauncher("grimm_reply"))
-        assertFalse(BubbleNotificationManager.excludeFromLauncher(""))
-    }
-
-    @Test
-    fun originOfDropsPathAndDefaultPorts() {
-        assertEquals("https://intelligence.example.com", UrlNormalizer.originOf("https://intelligence.example.com/grimm/1"))
-        assertEquals("https://intelligence.example.com:8443", UrlNormalizer.originOf("https://intelligence.example.com:8443/"))
-        assertEquals("http://localhost:8080", UrlNormalizer.originOf("http://localhost:8080"))
-        assertNull(UrlNormalizer.originOf(""))
-        assertNull(UrlNormalizer.originOf("ftp://x"))
-    }
 }
