@@ -9,7 +9,7 @@ hosts and everything they report.
 
 ## How it fits together
 
-One binary, ten commands:
+One binary, eleven commands:
 
 - `intelligence` (or `intelligence server`): the web app. It runs in Coolify with a Postgres
   database, reachable only on the tailnet.
@@ -36,6 +36,9 @@ One binary, ten commands:
   a session's container when their working directory belongs to an active sandbox.
 - `intelligence secret`: what agents on a workflow run's host run to fetch a secret Zach
   stored for the run (Temporary secrets, below). It reaches the server with the host's key.
+- `intelligence broker enroll|wipe`: enrolls a dedicated subscription login with the server's
+  subscription broker, for devboxes to lease, and wipes a devbox's leased credentials at teardown
+  (Subscription broker, below). It reaches the server with the host's key.
 - `intelligence vapid-keys`: generates a P-256 VAPID key pair and prints `VAPID_PUBLIC_KEY`,
   `VAPID_PRIVATE_KEY` and `VAPID_SUBJECT` for Web Push notifications (`-subject mailto:you@example.com`).
 - `intelligence version`: prints the commit the binary was built from.
@@ -157,6 +160,12 @@ The hierarchy is hosts > workspaces > agents:
   `grimm_directives`, `grimm_directive_deliveries`, `grimm_wakeups` and `grimm_events`, with the
   views `grimm_agents`, `grimm_session_status`, `grimm_worker_status`, `grimm_thread` and
   `grimm_quota`: Grimm, below.
+- `broker_provider_logins` (the subscription broker's own logins: provider, login, status, when
+  the held access token and the sign-in end, refresh schedule and last error, and the grant only as
+  AES-256-GCM ciphertext sealed with `INTELLIGENCE_SECRETS_KEY` and bound to its row),
+  `broker_refreshes` (each refresh it made, never a token) and `devbox_credential_leases` (each
+  host's lease of a broker login: slot, the Claude login it starts on, end, syncs, revocation):
+  Subscription broker, below.
 - `schema_migrations`.
 - `hosts.projects`: Paseo's registered project catalog, including projects with no workspaces.
   `host_repositories` combines its git projects with workspaces' repository roots for older hosts.
@@ -166,6 +175,56 @@ Each report replaces its host's workspaces and agents. A host that cannot reach 
 so nothing stale reads as current. The `host_status` view adds `online` (the host holds a stream
 to the server, `stream_id`, which was seen within the last minute) and counts; `workspace_status`
 adds each workspace's agent counts.
+
+### Subscription broker
+
+Ephemeral devboxes use the same subscriptions as the long-lived hosts (both Claude logins, Codex,
+Antigravity) without holding a refresh token. Claude's and Codex's refresh tokens rotate and are
+single-use, so two holders of one race and kill it; Google caps a login at 100 refresh tokens.
+Intelligence therefore holds **one dedicated grant per login**, signed in apart from every host's
+own, and is the only thing that ever refreshes it (`internal/subbroker`).
+
+- **Enroll** on an enrolled host (never a devbox): `intelligence broker enroll claude --login
+  <email>` (also `codex`, `antigravity`). It runs the provider's own sign-in inside a throwaway
+  directory (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, or `HOME` for `agy`; in `XDG_RUNTIME_DIR` where
+  the host has one), so no login a host's tools use is touched, posts the credential file it wrote
+  to `POST /api/broker/logins` with the host's key, and zeroes and removes the directory. The
+  server seals it in `broker_provider_logins`. `--from-file <path>` sends a file made another way
+  and refuses the host's live credential files. A Codex or Antigravity file that names another
+  email is refused. Enrolling a login again replaces its grant in place. macOS keeps Claude and
+  Antigravity logins in the Keychain, so enroll those from a Linux host.
+- **Refresh.** Every minute the server refreshes each login that is due, one at a time under one
+  advisory lock, so two server instances never spend a refresh token twice: Claude every 6 hours
+  (its access token lasts 8), Codex every 7 days (10), Antigravity every 40 minutes (1 hour), and
+  never later than 15 minutes before the held token ends. A failed refresh is retried after 5
+  minutes, doubling to an hour (`status = 'refresh_failing'`); a refused grant (revoked, past its
+  limit, or replayed) stops refreshing (`needs_enroll`). The token endpoints are the CLIs' own
+  (Configuration, below); Antigravity's needs its CLI's Google OAuth client, which the
+  credential file does not hold.
+- **Alerts.** `login_alerts` shows a broker login (host `broker`) as broken when it needs enrolling
+  again, or is failing with its access token gone, and as expiring when its sign-in ends within 5
+  days (Claude's refresh token lasts about 30 days: `refreshTokenExpiresAt`, else 30 days from
+  enrollment). The fix is the enroll command. Devboxes report the same end for their leased logins,
+  so they add no alert of their own.
+- **Leases.** `POST /api/broker/leases` (signed in; a host cannot lease itself anything) leases
+  every usable broker login to one of the account's hosts for up to 24 hours. Claude logins get
+  slots 1, 2, …, and the one with the most headroom (`usage_pace`) is the one the devbox starts
+  on. The devbox (one where `/run/devbox-secrets` exists, `HOST_BROKER_SECRETS_DIR`) pulls
+  `POST /api/broker/leases/sync` every minute with its key and writes exactly what it gets: the
+  provider's own credential file with the current access token and an empty refresh token
+  (`claude-credentials.json`, `claude-<slot>.json`, `codex-auth.json`, `agy-oauth-token`), each
+  replaced atomically, into that directory only when it is RAM-backed (tmpfs), never through a
+  symlink. Its image symlinks the CLIs' credential paths there. A refresh reaches it within a
+  minute; the devbox never refreshes.
+- **Plan balancing.** The devbox reports its leased logins with `auth_source = 'broker'`, the
+  Claude ones with their slots, so `plan_host_auth` counts a standby one as switchable and model
+  groups rank it Needs login switch, unchanged. `switch_login` swaps the active Claude file in RAM
+  (no cswap). Quota is per login, so the devbox shares the meters the other hosts read.
+- **Teardown.** `POST /api/broker/leases/revoke` `{"host","reason":"teardown"}` ends the host's
+  leases at once; its next sync gets none and zeroes and unlinks every file, as does
+  `intelligence broker wipe` on the devbox. A lease past its end expires (`revoke_reason =
+  'expired'`) and wipes the same way. A devbox lost at teardown holds no refresh token: at most
+  access tokens that end within an hour (Antigravity), 8 hours (Claude) or 10 days (Codex).
 
 ### Hosts that come and go
 
@@ -2502,6 +2561,21 @@ origin (another site's request is refused with 403), and those with a body must 
   no-store`) and records the fetch; 404 for a run not of that host and account, 409 when the
   secret is not given yet, wiped, expired or the run has ended, 503 without
   `INTELLIGENCE_SECRETS_KEY`.
+- `POST /api/broker/logins` with `{"provider", "login", "file"}` and `Authorization: Bearer <a host
+  key>`: `intelligence broker enroll`. Seals `file`, the provider's credential file, as the
+  account's broker login (Subscription broker, above). 201 with the login (`id`, `provider`,
+  `login`, `status`, `accessExpiresAt`, `loginExpiresAt`, `nextRefreshAt`), never its tokens; 400
+  for a bad provider, login or file; 503 without `INTELLIGENCE_SECRETS_KEY`.
+- `POST /api/broker/leases` with `{"host", "hours"}` (default 8, at most 24): signed-in session
+  only. Leases every usable broker login to one of the account's hosts, or extends its live
+  leases; `{"leases": [...]}` without files. 404 for a host not in the account.
+- `POST /api/broker/leases/revoke` with `{"host", "reason"}` (`teardown` or `manual`, the
+  default): signed-in session only. Ends every live lease of the host; `{"revoked": n}`.
+- `POST /api/broker/leases/sync` with `{}` and `Authorization: Bearer <the host's key>`: the
+  devbox's lease sync. `{"leases": [{"provider", "login", "plan", "slot", "active", "expiresAt",
+  "accessExpiresAt", "loginExpiresAt", "file"}]}` (`file` is base64 of the access-token-only
+  credential file; `Cache-Control: no-store`); an empty list for a host with no live lease. 503
+  without `INTELLIGENCE_SECRETS_KEY`.
 - `POST /api/workflow-runs/{id}/cancel` with `{}`: ends the run and
   stops its orchestrator (204).
 - `POST /api/workflow-runs/{id}/moves` with `{"move", "directory", "step", "summary", "why",
@@ -2792,7 +2866,13 @@ Server:
 - `INTELLIGENCE_SECRETS_KEY`: optional; 32 random bytes in base64 (`openssl rand -base64 32`).
   Seals the temporary secrets Zach gives workflow runs on their asks (Temporary secrets, above).
   Unset, asks say secret storage is not configured and storing returns 503. Changing it makes
-  stored secrets unreadable; they expire within 7 days anyway.
+  stored secrets unreadable; they expire within 7 days anyway. It also seals the subscription
+  broker's logins (unset, the broker is off); changing it means enrolling them again.
+- `BROKER_ANTIGRAVITY_CLIENT_ID`, `BROKER_ANTIGRAVITY_CLIENT_SECRET`: the `agy` CLI's Google OAuth
+  client, which the subscription broker refreshes its Antigravity login with; unset, that login
+  shows as failing. `BROKER_CLAUDE_TOKEN_URL`, `BROKER_CLAUDE_CLIENT_ID`,
+  `BROKER_CODEX_TOKEN_URL`, `BROKER_CODEX_CLIENT_ID` and `BROKER_GOOGLE_TOKEN_URL` override the
+  CLIs' own token endpoints and client IDs, which are the defaults.
 - `WORKFLOW_QUEUE_CPU_PCT`, `WORKFLOW_QUEUE_MEM_PCT`, `WORKFLOW_QUEUE_MEM_PEAK_PCT`,
   `WORKFLOW_QUEUE_LOAD_PER_CPU`: optional; when a host is near capacity, so a new workflow run
   queues (The run queue, above). Defaults 85, 80, 95 and 1.5; `0` or `off` turns one off.
@@ -2814,6 +2894,9 @@ Host (in `~/.config/intelligence/host.env`):
 - `HOST_PASEO_HOME`: optional Paseo home; default `~/.paseo`.
 - `HOST_AUTOUPDATE`: `off` keeps the installed binary; default on.
 - `HOST_PROBE_SOCKET`: the eBPF probe's socket; default `/run/intelligence/probe.sock`; `off` for none.
+- `HOST_BROKER_SECRETS_DIR`: a devbox's RAM-only directory for leased credentials; default
+  `/run/devbox-secrets`; `off` for none. The host syncs leases only when it exists (Subscription
+  broker, above).
 
 Hosts were called dev boxes until migration `0011`. A host installed then runs the new binary when
 it updates itself, from its old unit, and keeps working: `intelligence devbox` is `intelligence host`,

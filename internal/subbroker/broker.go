@@ -35,6 +35,14 @@ var ErrNotConfigured = errors.New("the subscription broker needs INTELLIGENCE_SE
 // ErrNotYours: the host is not one of the account's.
 var ErrNotYours = errors.New("no such host in this account")
 
+// InvalidError is a request the broker refuses as given (a bad credential file, login or reason).
+type InvalidError struct{ Err error }
+
+func (e *InvalidError) Error() string { return e.Err.Error() }
+func (e *InvalidError) Unwrap() error { return e.Err }
+
+func invalid(err error) error { return &InvalidError{Err: err} }
+
 // Login is a broker login as stored, without its grant.
 type Login struct {
 	ID              string    `json:"id"`
@@ -91,11 +99,11 @@ func (b *Broker) Enroll(ctx context.Context, account int64, host, provider, logi
 	}
 	login = NormalizeLogin(login)
 	if login == "" {
-		return Login{}, errors.New("name the login (its email)")
+		return Login{}, invalid(errors.New("name the login (its email)"))
 	}
 	c, err := ParseFile(provider, file)
 	if err != nil {
-		return Login{}, err
+		return Login{}, invalid(err)
 	}
 	now := b.now().UTC()
 	if c.ExpiresAt.IsZero() {
@@ -346,7 +354,7 @@ func (b *Broker) Issue(ctx context.Context, account int64, host string, until ti
 		}
 		now := b.now().UTC()
 		if !until.After(now) {
-			return errors.New("a lease must end in the future")
+			return invalid(errors.New("a lease must end in the future"))
 		}
 		rows, err := tx.Query(ctx, `SELECT l.id::text, l.provider, l.login,
 				(SELECT min(p.pace) FROM usage_pace p WHERE p.provider = l.provider AND p.account = l.login AND p.window_id IN ('7d', '5h')) AS pace
@@ -457,7 +465,7 @@ var RevokeReasons = []string{"teardown", "manual"}
 // nothing and wipes its credential files. It returns how many it ended.
 func (b *Broker) Revoke(ctx context.Context, account int64, host, reason string) (int, error) {
 	if reason != "teardown" && reason != "manual" {
-		return 0, fmt.Errorf("revoke reason %q: want teardown or manual", reason)
+		return 0, invalid(fmt.Errorf("revoke reason %q: want teardown or manual", reason))
 	}
 	tag, err := b.DB.Exec(ctx, `UPDATE devbox_credential_leases SET revoked_at = $4, revoke_reason = $3
 		WHERE account_id = $1 AND host = $2 AND revoked_at IS NULL`, account, host, reason, b.now().UTC())
