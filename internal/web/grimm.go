@@ -711,6 +711,9 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 		subs := map[string]func(){}
 		runSubs := map[string]func(){}
 		hostResSubs := map[string]func(){}
+		// The session's active hosts, re-derived by every follow() and reused by every hosts push.
+		var managerHost string
+		var hostCounts map[string]*sessionHostCounts
 		defer func() {
 			for _, s := range subs {
 				s()
@@ -743,7 +746,13 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 			if err := a.grimmFollowWorkflowRuns(ctx, v.pool, id, runSubs, wfRuns); err != nil {
 				return err
 			}
-			return a.grimmFollowHostResources(ctx, v.pool, id, hostResSubs, hostResAny)
+			mh, hc, err := deriveSessionHosts(ctx, v.pool, id)
+			if err != nil {
+				return err
+			}
+			managerHost, hostCounts = mh, hc
+			a.grimmFollowHostResources(ctx, hostCounts, hostResSubs, hostResAny)
+			return nil
 		}
 		if err := follow(); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -1004,7 +1013,7 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 				return err
 			}
 			if withHosts {
-				if err := grimmSendHosts(ctx, v.pool, w, flusher, id, a.workflowLimits(), &lastHosts); err != nil {
+				if err := grimmSendHosts(ctx, v.pool, w, flusher, managerHost, hostCounts, a.workflowLimits(), &lastHosts); err != nil {
 					return err
 				}
 			}
@@ -1033,7 +1042,7 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 				}
 				continue
 			case <-hostResAny:
-				if err := grimmSendHosts(ctx, v.pool, w, flusher, id, a.workflowLimits(), &lastHosts); err != nil {
+				if err := grimmSendHosts(ctx, v.pool, w, flusher, managerHost, hostCounts, a.workflowLimits(), &lastHosts); err != nil {
 					return
 				}
 				continue
@@ -1046,7 +1055,7 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 				if err := follow(); err != nil {
 					return
 				}
-				if err := grimmSendHosts(ctx, v.pool, w, flusher, id, a.workflowLimits(), &lastHosts); err != nil {
+				if err := grimmSendHosts(ctx, v.pool, w, flusher, managerHost, hostCounts, a.workflowLimits(), &lastHosts); err != nil {
 					return
 				}
 				continue

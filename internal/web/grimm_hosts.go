@@ -454,6 +454,11 @@ func loadGrimmSessionHosts(ctx context.Context, p *pgxpool.Pool, sessionID strin
 	if err != nil {
 		return nil, err
 	}
+	return grimmHostsPayloadFor(ctx, p, managerHost, counts, limits)
+}
+
+// grimmHostsPayloadFor builds the hosts payload from an already derived set of session hosts.
+func grimmHostsPayloadFor(ctx context.Context, p *pgxpool.Pool, managerHost string, counts map[string]*sessionHostCounts, limits workflow.Limits) (*grimmHostsPayload, error) {
 	hostNames := make([]string, 0, len(counts))
 	for h := range counts {
 		hostNames = append(hostNames, h)
@@ -673,13 +678,9 @@ func (a *app) grimmHostDetailHandler(v viewer) http.HandlerFunc {
 	}
 }
 
-// grimmFollowHostResources keeps subs synchronized with fleet.HostResourcesTopic for every active
-// host in sessionID, unsubscribing hosts that leave the session's active set.
-func (a *app) grimmFollowHostResources(ctx context.Context, p *pgxpool.Pool, sessionID string, subs map[string]func(), out chan struct{}) error {
-	_, counts, err := deriveSessionHosts(ctx, p, sessionID)
-	if err != nil {
-		return err
-	}
+// grimmFollowHostResources keeps subs synchronized with fleet.HostResourcesTopic for every host
+// in counts (the session's derived active set), unsubscribing hosts that have left it.
+func (a *app) grimmFollowHostResources(ctx context.Context, counts map[string]*sessionHostCounts, subs map[string]func(), out chan struct{}) {
 	for h := range counts {
 		if subs[h] != nil {
 			continue
@@ -695,13 +696,12 @@ func (a *app) grimmFollowHostResources(ctx context.Context, p *pgxpool.Pool, ses
 			delete(subs, h)
 		}
 	}
-	return nil
 }
 
-// grimmSendHosts reads the session's active hosts payload through the viewer's RLS-enforced pool
-// and pushes a deduplicated `hosts` SSE event whenever anything changed.
-func grimmSendHosts(ctx context.Context, p *pgxpool.Pool, w http.ResponseWriter, flusher http.Flusher, sessionID string, limits workflow.Limits, last *string) error {
-	payload, err := loadGrimmSessionHosts(ctx, p, sessionID, limits)
+// grimmSendHosts reads the resources of the session's derived active hosts through the viewer's
+// RLS-enforced pool and pushes a deduplicated `hosts` SSE event whenever anything changed.
+func grimmSendHosts(ctx context.Context, p *pgxpool.Pool, w http.ResponseWriter, flusher http.Flusher, managerHost string, counts map[string]*sessionHostCounts, limits workflow.Limits, last *string) error {
+	payload, err := grimmHostsPayloadFor(ctx, p, managerHost, counts, limits)
 	if err != nil {
 		return err
 	}
