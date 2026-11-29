@@ -8,6 +8,14 @@
     "mediaAlt": "A local demo of a Grimm session attaching a pending Factory Task proposal from another session and a direct Release Checklist sign-off run inline under Grimm's message with prefilled recommendations, Approve & start / Edit / Deny and Approve sign-off / Send back buttons, and a live pinned Needs you (2) tray above the composer."
   },
   {
+    "id": "subscription-broker",
+    "released": "2026-11-29",
+    "title": "Subscription broker: devboxes lease Claude, Codex and Antigravity logins",
+    "summary": "Intelligence can now hold its own dedicated Claude, Codex and Antigravity logins and lend devboxes short-lived access, so burst devboxes share your subscriptions and plan balancing without ever holding a refresh token. Enroll each login once with intelligence broker enroll <provider> --login <email> on an enrolled host; Intelligence alone refreshes it (Claude every 6 hours, Codex every 7 days, Antigravity every 40 minutes). A broker login that stops refreshing, or whose sign-in ends within 5 days, shows in the login banner on every page with the enroll command to renew it.",
+    "media": "subscription-broker.png",
+    "mediaAlt": "A local demo of the Hosts page with the login banner saying Claude login first@example.com held by the subscription broker ends Dec 2, with How to fix open and the intelligence broker enroll command beside Copy command."
+  },
+  {
     "id": "grimm-bottom-pin-and-new-messages-pill",
     "released": "2026-11-29",
     "title": "Grimm opens at the newest message with a ↓ N new jump button",
