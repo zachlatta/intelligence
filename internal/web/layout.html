@@ -1,6 +1,6 @@
 {{define "css"}}<link rel="manifest" href="/manifest.webmanifest">
 <meta name="theme-color" content="#faf9f8" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#181717" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#1f1e1e" media="(prefers-color-scheme: dark)">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Intelligence">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
@@ -8,31 +8,43 @@
 <link rel="stylesheet" href="/ui.css">
 <script src="/pwa.js" defer></script>
 <script src="/submitkeys.js" defer></script>
+<script src="/nav.js" defer></script>
 <script src="/whatsnew.js" defer></script>
 <script src="/logins.js" defer></script>
 <script src="/hostalerts.js" defer></script>
 <script src="/localtime.js" defer></script>
 <script src="/pageload.js" defer></script>{{end}}
-{{define "top"}}{{/* the top bar, with the tab whose path is . marked; with no path (signed out), no tabs */}}
-<header class="topbar"><div class="container topbar-inner">
-  <a class="brand" href="/"><svg viewBox="0 0 20 20" aria-hidden="true"><rect width="20" height="20" rx="5" fill="currentColor"/><path d="M6 13.5 10 6l4 7.5" fill="none" stroke="var(--panel)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Intelligence</a>
-  {{if .}}<nav class="topnav" aria-label="Primary">
-    <a href="/"{{if eq . "/"}} aria-current="page"{{end}}>Grimm</a>
-    <a href="/hosts"{{if eq . "/hosts"}} aria-current="page"{{end}}>Hosts</a>
-    <a href="/workflows"{{if eq . "/workflows"}} aria-current="page"{{end}}>Workflows</a>
-    <a href="/workflow-proposals" id="proposals-nav"{{if eq . "/workflow-proposals"}} aria-current="page"{{end}}>Proposals<span id="proposals-count"></span></a>
-    <a href="/schedules"{{if eq . "/schedules"}} aria-current="page"{{end}}>Schedules</a>
-    <a href="/usage"{{if eq . "/usage"}} aria-current="page"{{end}}>Plans</a>
-    <a href="/resources"{{if eq . "/resources"}} aria-current="page"{{end}}>Host monitoring</a>
-    <a href="/whats-new" id="nav-whats-new"{{if eq . "/whats-new"}} aria-current="page"{{end}}>What's New<span class="unseen-count" aria-hidden="true" hidden></span></a>
+{{define "navswitcher"}}<div class="nav-sw" id="nav-sw">
+  <button type="button" class="nav-sw-btn" id="nav-sw-btn" aria-expanded="false" aria-controls="nav-menu" aria-haspopup="true" aria-label="Switch page ({{if eq . "/"}}Grimm{{else if eq . "/hosts"}}Hosts{{else if eq . "/workflows"}}Workflows{{else if eq . "/workflow-proposals"}}Proposals{{else if eq . "/schedules"}}Schedules{{else if eq . "/usage"}}Plans{{else if eq . "/resources"}}Host monitoring{{else if eq . "/whats-new"}}What's New{{else if eq . "/account"}}Account{{else}}Intelligence{{end}})">
+    <svg class="brand-mark" viewBox="0 0 20 20" aria-hidden="true"><rect width="20" height="20" rx="5" fill="currentColor"/><path d="M6 13.5 10 6l4 7.5" fill="none" stroke="var(--panel)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <span class="nav-sw-label">{{if eq . "/"}}Grimm{{else if eq . "/hosts"}}Hosts{{else if eq . "/workflows"}}Workflows{{else if eq . "/workflow-proposals"}}Proposals{{else if eq . "/schedules"}}Schedules{{else if eq . "/usage"}}Plans{{else if eq . "/resources"}}Host monitoring{{else if eq . "/whats-new"}}What's New{{else if eq . "/account"}}Account{{else}}Intelligence{{end}}</span>
+    <span class="nav-sw-badge" id="nav-sw-proposals" hidden></span>
+    <span class="nav-sw-dot" id="nav-sw-whatsnew" hidden aria-hidden="true"></span>
+    <span class="nav-sw-caret" aria-hidden="true">▾</span>
+  </button>
+  <nav class="topnav" id="nav-menu" aria-label="Primary" hidden>
+    <a data-shortcut="1" data-kbd="⌘1" href="/"{{if eq . "/"}} aria-current="page"{{end}}>Grimm</a>
+    <a data-shortcut="2" data-kbd="⌘2" href="/hosts"{{if eq . "/hosts"}} aria-current="page"{{end}}>Hosts</a>
+    <a data-shortcut="3" data-kbd="⌘3" href="/workflows"{{if eq . "/workflows"}} aria-current="page"{{end}}>Workflows</a>
+    <a data-shortcut="4" data-kbd="⌘4" href="/workflow-proposals" id="proposals-nav"{{if eq . "/workflow-proposals"}} aria-current="page"{{end}}>Proposals<span id="proposals-count"></span></a>
+    <a data-shortcut="5" data-kbd="⌘5" href="/schedules"{{if eq . "/schedules"}} aria-current="page"{{end}}>Schedules</a>
+    <a data-shortcut="6" data-kbd="⌘6" href="/usage"{{if eq . "/usage"}} aria-current="page"{{end}}>Plans</a>
+    <a data-shortcut="7" data-kbd="⌘7" href="/resources"{{if eq . "/resources"}} aria-current="page"{{end}}>Host monitoring</a>
+    <a data-shortcut="8" data-kbd="⌘8" href="/whats-new" id="nav-whats-new"{{if eq . "/whats-new"}} aria-current="page"{{end}}>What's New<span class="unseen-count" aria-hidden="true" hidden></span></a>
+    <hr class="nav-sep">
     <a href="/account"{{if eq . "/account"}} aria-current="page"{{end}}>Account</a>
-  </nav>{{end}}
-</div></header>
-{{if .}}<script>
+  </nav>
+</div>{{end}}
+{{define "proposalsbadgejs"}}<script>
 // Every page reads its pending count through the same account-scoped SQL API.
 fetch('/api/sql?q='+encodeURIComponent("SELECT count(*) FROM workflow_proposal_status WHERE effective_status='pending'"))
-.then(r=>r.ok?r.json():null).then(data=>{if(!data)return;const count=Number(data.rows?.[0]?.[0]||0);const badge=document.getElementById('proposals-count');if(badge){badge.textContent=count?' ('+count+')':'';badge.parentElement.setAttribute('aria-label','Proposals, '+count+' pending');}}).catch(()=>{});
+.then(r=>r.ok?r.json():null).then(data=>{if(!data)return;const count=Number(data.rows?.[0]?.[0]||0);const badge=document.getElementById('proposals-count');if(badge){badge.textContent=count?' ('+count+')':'';badge.parentElement.setAttribute('aria-label','Proposals, '+count+' pending');}const sw=document.getElementById('nav-sw-proposals');if(sw){sw.textContent=count?String(count):'';sw.hidden=!count;}}).catch(()=>{});
 </script>{{end}}
+{{define "top"}}{{/* the top bar, with the page switcher whose path is . marked; with no path (signed out), no switcher */}}
+<header class="topbar"><div class="container topbar-inner">
+  {{if .}}{{template "navswitcher" .}}{{else}}<a class="brand" href="/"><svg viewBox="0 0 20 20" aria-hidden="true"><rect width="20" height="20" rx="5" fill="currentColor"/><path d="M6 13.5 10 6l4 7.5" fill="none" stroke="var(--panel)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Intelligence</a>{{end}}
+</div></header>
+{{if .}}{{template "proposalsbadgejs"}}{{end}}
 {{end}}
 {{define "archivejs"}}
 <script>

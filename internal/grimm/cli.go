@@ -48,6 +48,8 @@ A message, task or rule is the rest of the line, - for stdin, or --file PATH.
   ctl workflow input <run> <text>|-      send guidance to a queued, starting, running or stalled linked run
   ctl workflow prefill <proposal|run> [--summary S] [--repo R] [--host H] [--recommend approve|send_back|answer|deny] [--note why] [<text>|-]
                                          suggest edits on a pending proposal or draft an answer/recommendation for a waiting ask (human reviews & acts)
+  ctl attach <proposal|run>... [--attach <id>] [--note why]
+                                         attach inline action controls in chat for pending proposals, waiting asks, or sign-offs (alias: ctl workflow attach)
   ctl workflow cancel <run> --why <reason>
   bus read [--limit N] [--mine]          the shared message board
   bus post --to <name|grimm|all> [--kind chat|handoff|question|result] <message>|-
@@ -140,6 +142,7 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 	}
 	ints := map[string]*int{"--lines": &c.Lines, "--limit": &c.Lines, "--timeout": &c.Timeout}
 	var since int64
+	var attachIDs []string
 	mine := false
 	rest := args[2:]
 	if group == "ctl" && verb == "--state-dir" && len(args) > 3 {
@@ -148,6 +151,17 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 	for i := 0; i < len(rest); i++ {
 		a := rest[i]
 		name, val, hasVal := strings.Cut(a, "=")
+		if name == "--attach" && strings.HasPrefix(a, "--") {
+			if !hasVal {
+				if i+1 >= len(rest) {
+					return c, fmt.Errorf("%s needs a value", name)
+				}
+				i++
+				val = rest[i]
+			}
+			attachIDs = append(attachIDs, val)
+			continue
+		}
 		if name == "--since" && strings.HasPrefix(a, "--") {
 			if !hasVal {
 				if i+1 >= len(rest) {
@@ -266,6 +280,15 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 		default:
 			return c, errors.New("directive list | add <rule> | remove <n>")
 		}
+	case "ctl attach":
+		c.Verb = "attach"
+		ids := make([]string, 0, len(attachIDs)+len(pos))
+		ids = append(ids, attachIDs...)
+		ids = append(ids, pos...)
+		if len(ids) == 0 {
+			return c, errors.New("attach needs at least one proposal or run id")
+		}
+		c.Args = ids
 	case "ctl workflow":
 		c.Verb = verb
 		if len(pos) == 0 {
@@ -326,6 +349,15 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 			if c.Text, err = workflowText(2); err == nil && c.Text == "" {
 				err = errors.New("workflow reply needs text")
 			}
+		case "attach":
+			c.Verb = "attach"
+			ids := make([]string, 0, len(attachIDs)+len(pos)-1)
+			ids = append(ids, attachIDs...)
+			ids = append(ids, pos[1:]...)
+			if len(ids) == 0 {
+				return c, errors.New("workflow attach needs at least one proposal or run id")
+			}
+			c.Args = ids
 		case "cancel":
 			if len(pos) != 2 {
 				return c, errors.New("workflow cancel <run> --why <reason>")
@@ -335,7 +367,7 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 			}
 			c.Args = pos
 		default:
-			return c, errors.New("workflow catalog | request | withdraw | prefill | list | status | events | peek | input | cancel")
+			return c, errors.New("workflow catalog | request | withdraw | prefill | attach | list | status | events | peek | input | cancel")
 		}
 	case "bus read":
 		c.Verb = "bus-read"

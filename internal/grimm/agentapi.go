@@ -73,6 +73,9 @@ func (s *Service) AgentCall(ctx context.Context, changes *fleet.Changes, account
 	if c.Verb == "wait" {
 		return s.wait(ctx, changes, account, host, agent, c)
 	}
+	if c.Verb == "attach" {
+		return s.attachWorkflow(ctx, account, host, agent, c)
+	}
 	if c.Verb == "workflow" && len(c.Args) > 0 {
 		switch c.Args[0] {
 		case "request":
@@ -83,6 +86,11 @@ func (s *Service) AgentCall(ctx context.Context, changes *fleet.Changes, account
 			return s.inputWorkflow(ctx, account, host, agent, c)
 		case "prefill":
 			return s.prefillWorkflow(ctx, account, host, agent, c)
+		case "attach":
+			c2 := c
+			c2.Verb = "attach"
+			c2.Args = c.Args[1:]
+			return s.attachWorkflow(ctx, account, host, agent, c2)
 		case "reply", "approve", "reject", "deny", "signoff":
 			return s.refuseGrimmWorkflowAction(ctx, account, host, agent, c.Args[0])
 		case "cancel":

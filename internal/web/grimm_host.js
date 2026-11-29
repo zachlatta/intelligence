@@ -76,7 +76,9 @@ function worstLevel(levels) {
 
 function miniMeter(label, valueText, fillPct, lv) {
   const w = Math.max(0, Math.min(100, fillPct ?? 0));
-  return `<span class="g-hm ${lv}"><span class="g-hm-k">${label}</span><span class="g-hm-bar"><i style="width:${w.toFixed(0)}%"></i></span><span class="g-hm-v">${esc(valueText)}</span></span>`;
+  const alert = lv === "lv-warn" || lv === "lv-crit";
+  const text = alert ? `<span class="g-hm-k">${label}</span><span class="g-hm-v">${esc(valueText)}</span>` : "";
+  return `<span class="g-hm ${lv}" title="${esc(label)} ${esc(valueText)}"><span class="g-hm-bar"><i style="width:${w.toFixed(0)}%"></i></span>${text}</span>`;
 }
 
 function renderCardBody(d, stale, ageText) {
@@ -267,8 +269,8 @@ function render() {
     overallLv = d.host_online === false ? "lv-crit" : worstLevel([cpuLv, memLv, diskLv, loadLv, psiLv, oomLv, stale ? "lv-warn" : "lv-ok"]);
 
     const fourth = psiMax >= 5
-      ? miniMeter("PSI", `${Math.round(psiMax)}%`, psiMax, psiLv)
-      : miniMeter("LD", loadPer !== null ? `${loadPer.toFixed(1)}` : "–", loadPer !== null ? Math.min(100, loadPer * 65) : 0, loadLv);
+      ? (psiLv === "lv-warn" || psiLv === "lv-crit" ? miniMeter("PSI", `${Math.round(psiMax)}%`, psiMax, psiLv) : "")
+      : (loadLv === "lv-warn" || loadLv === "lv-crit" ? miniMeter("LD", loadPer !== null ? `${loadPer.toFixed(1)}` : "–", loadPer !== null ? Math.min(100, loadPer * 65) : 0, loadLv) : "");
 
     triggerInner = `<span class="g-hdot ${overallLv}"></span>` +
       `<span class="g-host-name">${esc(d.host)}</span>` +

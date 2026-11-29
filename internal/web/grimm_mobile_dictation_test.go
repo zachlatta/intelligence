@@ -109,7 +109,6 @@ func TestGrimmMobileLayoutAndKeyboardHandling(t *testing.T) {
 	}
 	for _, want := range []string{
 		`var(--g-vh, 100dvh)`,
-		`#g-hint { display: none; }`,
 		`.g-bar-toggle`,
 		`.g-bar.is-expanded`,
 		`.grimm-body.g-kbd`,
