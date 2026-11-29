@@ -59,11 +59,6 @@ func (e *Engine) recordInput(ctx context.Context, tx pgx.Tx, r run, kind string,
 	if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(r.ID)); err != nil {
 		return err
 	}
-	if grimmActor.SessionID != "" {
-		if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.GrimmTopic(grimmActor.SessionID)); err != nil {
-			return err
-		}
-	}
 	return e.carried(ctx, tx, r, []input{{Event: event}}, "original", &commandID)
 }
 

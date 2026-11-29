@@ -1,84 +1,22 @@
--- Grimm session workflows view: combines workflow runs and proposals requested by a Grimm session
--- (grimm_workflow_run_status) with workflow runs the session interacted with via workflow_run_events
--- (grimm_session_id), deduplicated per session and run, and adds sent_back status.
-
-CREATE INDEX workflow_run_events_by_grimm_session
-    ON workflow_run_events (grimm_session_id, run_id)
-    WHERE grimm_session_id IS NOT NULL;
-
-CREATE VIEW grimm_session_workflows WITH (security_invoker = true) AS
-SELECT 'requested'::text AS link_kind,
-       s.proposal_id,
-       s.session_id,
-       s.account_id,
-       s.requested_by,
-       s.message_id,
-       s.created_at,
-       s.workflow_id,
-       s.workflow_name,
-       s.host,
-       s.summary,
-       s.input,
-       s.proposal_status,
-       s.decided_at,
-       s.expires_at,
-       s.withdraw_reason,
-       s.run_id,
-       s.run_status,
-       s.run_step,
-       s.run_title,
-       s.run_note,
-       s.run_error,
-       s.waiting_on,
-       s.run_created_at,
-       s.run_updated_at,
-       s.run_finished_at,
-       s.step_count,
-       s.step_id,
-       s.step_title,
-       s.step_kind,
-       s.require_human_signoff,
-       s.steps,
-       s.queue_reason,
-       s.ask_kind,
-       s.last_back_event_id,
-       s.last_back_reason,
-       s.last_back_step,
-       s.last_back_to_step,
-       s.done_summary,
-       s.deliverables,
-       s.grimm_events,
-       (s.run_id IS NOT NULL
-        AND s.run_status = 'running'
-        AND coalesce(
-            (SELECT e.kind
-             FROM workflow_run_events e
-             WHERE e.run_id = s.run_id
-               AND e.kind IN ('start', 'next', 'skip', 'back', 'ask', 'reply', 'done', 'fail', 'cancel')
-             ORDER BY e.id DESC LIMIT 1),
-            ''
-        ) = 'back') AS sent_back
-FROM grimm_workflow_run_status s
-
-UNION ALL
-
-SELECT 'interacted'::text AS link_kind,
-       NULL::uuid AS proposal_id,
-       gr.session_id,
-       r.account_id,
-       ''::text AS requested_by,
-       NULL::bigint AS message_id,
-       gr.first_interacted_at AS created_at,
-       r.workflow_id,
-       coalesce(w.name, '') AS workflow_name,
-       coalesce(r.host, '') AS host,
-       coalesce(r.title, '') AS summary,
-       coalesce(r.input, '') AS input,
-       ''::text AS proposal_status,
-       NULL::timestamptz AS decided_at,
-       NULL::timestamptz AS expires_at,
-       ''::text AS withdraw_reason,
-       r.id AS run_id,
+-- Expose sent_back on grimm_workflow_run_status (appended last to keep existing column order):
+-- true while a running run's latest lifecycle move event is 'back'.
+CREATE OR REPLACE VIEW grimm_workflow_run_status WITH (security_invoker = true) AS
+SELECT g.proposal_id,
+       g.session_id,
+       g.account_id,
+       g.requested_by,
+       g.message_id,
+       g.created_at,
+       p.workflow_id,
+       coalesce(w.name, p.before_state->>'name', '') AS workflow_name,
+       coalesce(r.host, nullif(p.host, ''), p.before_state->'definition'->>'host', '') AS host,
+       p.summary,
+       p.input,
+       p.effective_status AS proposal_status,
+       p.decided_at,
+       p.expires_at,
+       p.withdraw_reason,
+       p.started_run_id AS run_id,
        coalesce(r.status, '') AS run_status,
        coalesce(r.step, -1) AS run_step,
        coalesce(r.title, '') AS run_title,
@@ -101,6 +39,7 @@ SELECT 'interacted'::text AS link_kind,
                    'title', coalesce(s.elem->>'title', ''),
                    'kind', coalesce(s.elem->>'kind', 'step'),
                    'outcome', CASE
+                       WHEN r.id IS NULL THEN 'pending'
                        WHEN r.status = 'succeeded' THEN 'passed'
                        WHEN (s.ord - 1) < r.step THEN
                            coalesce((SELECT CASE e.kind WHEN 'skip' THEN 'skipped' ELSE 'passed' END
@@ -124,7 +63,7 @@ SELECT 'interacted'::text AS link_kind,
        ) AS steps,
        coalesce(r.queue_reason, '') AS queue_reason,
        CASE
-           WHEN r.status <> 'waiting' THEN ''
+           WHEN r.id IS NULL OR r.status <> 'waiting' THEN ''
            WHEN coalesce(v.definition->'steps'->r.step->>'kind', '') = 'signoff'
                 OR coalesce((v.definition->'steps'->r.step->>'requireHumanSignoff')::boolean, false) THEN 'signoff'
            WHEN EXISTS (
@@ -179,11 +118,12 @@ SELECT 'interacted'::text AS link_kind,
            )
            FROM workflow_run_events e
            WHERE e.run_id = r.id
-             AND e.grimm_session_id = gr.session_id
+             AND e.grimm_session_id = g.session_id
              AND e.kind IN ('input', 'reply', 'cancel')),
            '[]'::jsonb
        ) AS grimm_events,
-       (r.status = 'running'
+       (r.id IS NOT NULL
+        AND r.status = 'running'
         AND coalesce(
             (SELECT e.kind
              FROM workflow_run_events e
@@ -192,23 +132,8 @@ SELECT 'interacted'::text AS link_kind,
              ORDER BY e.id DESC LIMIT 1),
             ''
         ) = 'back') AS sent_back
-FROM (
-    SELECT e.grimm_session_id AS session_id,
-           e.run_id,
-           min(e.at) AS first_interacted_at
-    FROM workflow_run_events e
-    WHERE e.grimm_session_id IS NOT NULL
-    GROUP BY e.grimm_session_id, e.run_id
-) gr
-JOIN workflow_runs r ON r.id = gr.run_id
-LEFT JOIN workflows w ON w.id = r.workflow_id
-LEFT JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
-WHERE NOT EXISTS (
-    SELECT 1
-    FROM grimm_workflow_runs g
-    JOIN workflow_proposals p ON p.id = g.proposal_id
-    WHERE g.session_id = gr.session_id
-      AND p.started_run_id = gr.run_id
-);
-
-COMMENT ON VIEW grimm_session_workflows IS 'All workflow runs and proposals linked to a Grimm session: ones requested by the session and ones the session interacted with via workflow_run_events';
+FROM grimm_workflow_runs g
+JOIN workflow_proposal_status p ON p.id = g.proposal_id
+LEFT JOIN workflows w ON w.id = p.workflow_id
+LEFT JOIN workflow_runs r ON r.id = p.started_run_id
+LEFT JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version;

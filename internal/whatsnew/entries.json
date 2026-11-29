@@ -3,9 +3,9 @@
     "id": "grimm-workflows-panel",
     "released": "2026-11-28",
     "title": "See Grimm's linked workflow runs alongside the team",
-    "summary": "The Grimm session page now shows a live Workflows panel right below the Team roster (and under the Team tab on phones). It lists every workflow run and pending proposal requested by the session as well as runs Grimm sent input or replies to, with each item's title, workflow, host, live status (queued with reason, running, waiting on Zach, sent back, or finished), current step (x/N), and a direct link to the run or proposal page. Finished runs collapse into a Finished section so active work stays front and center, and the same data is readable via /api/sql in grimm_session_workflows.",
+    "summary": "The Grimm session page now shows a live Workflows panel right below the Team roster (and under the Team tab on phones). It lists every workflow run and pending proposal linked to the session with its title, workflow, host, live status (queued with reason, running, waiting on Zach, sent back, or finished), current step (x/N), and a direct link to the run or proposal page. Finished runs collapse into a Finished section so active work stays front and center, and the same data is readable via /api/sql in grimm_workflow_run_status.",
     "media": "grimm-workflows-panel.png",
-    "mediaAlt": "A local demo of a Grimm session on build-box showing the new Workflows panel directly below the Team roster with active runs Waiting on Zach for sign-off (6/7), Sent back (1/7), and Running via interaction on spare-box (3/7), each with host chips and direct Run links."
+    "mediaAlt": "A local demo of a Grimm session on build-box showing the new Workflows panel directly below the Team roster with active runs Waiting on Zach for sign-off (6/7), Sent back (1/7), and Running on spare-box (3/7), each with host chips and direct Run links."
   },
   {
     "id": "waiting-runs-release-queue",

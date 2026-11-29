@@ -14,7 +14,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
-func TestGrimmSessionWorkflowsViewAndSSE(t *testing.T) {
+func TestGrimmWorkflowsPanelStatusAndSSE(t *testing.T) {
 	t.Parallel()
 	h, _ := dbServer(t)
 	stream := grimmRig(t, h)
@@ -38,12 +38,9 @@ func TestGrimmSessionWorkflowsViewAndSSE(t *testing.T) {
 		{ID: "land", Kind: workflow.KindStep, Title: "Land", Instructions: "Merge it"},
 	}
 	wfBodyJSON, _ := json.Marshal(map[string]any{"name": "Factory Task", "description": "7-step pipeline", "definition": def})
-	wfRec := call(t, h, "POST", "/api/workflows", string(wfBodyJSON), sameOriginFetch)
-	if wfRec.Code != 201 {
+	if wfRec := call(t, h, "POST", "/api/workflows", string(wfBodyJSON), sameOriginFetch); wfRec.Code != 201 {
 		t.Fatalf("create workflow: %d %s", wfRec.Code, wfRec.Body)
 	}
-	var wfCreated struct{ ID string }
-	_ = json.Unmarshal(wfRec.Body.Bytes(), &wfCreated)
 
 	// Create a Grimm session and start the manager.
 	rec := call(t, h, "POST", "/api/grimm/sessions", `{"host":"host-1","repo":"/w/app","maxWorkers":5}`, sameOriginFetch)
@@ -84,7 +81,7 @@ func TestGrimmSessionWorkflowsViewAndSSE(t *testing.T) {
 		}
 	}
 
-	// 1) Request a workflow run and approve it -> requested run.
+	// 1) Request and approve first run -> will be sent back, then advance and finish.
 	agentPost(grimm.Call{
 		Verb:     "workflow",
 		Args:     []string{"request"},
@@ -104,7 +101,30 @@ func TestGrimmSessionWorkflowsViewAndSSE(t *testing.T) {
 		t.Fatalf("started_run_id: %v", err)
 	}
 
-	// 2) Request a second workflow and leave it pending -> pending proposal.
+	// 2) Request and approve second run -> queued with queue_reason.
+	agentPost(grimm.Call{
+		Verb:     "workflow",
+		Args:     []string{"request"},
+		Workflow: "Factory Task",
+		Summary:  "Queued refactor task",
+		Text:     "Refactor queue metrics",
+	})
+	var prop2 string
+	if err := d.Owner.QueryRow(ctx, `SELECT proposal_id::text FROM grimm_workflow_runs WHERE session_id = $1 AND proposal_id <> $2`, created.ID, prop1).Scan(&prop2); err != nil {
+		t.Fatalf("find proposal 2: %v", err)
+	}
+	if app := call(t, h, "POST", "/api/workflow-proposals/"+prop2+"/approve", `{}`, sameOriginFetch); app.Code != http.StatusOK {
+		t.Fatalf("approve prop2: %d %s", app.Code, app.Body)
+	}
+	var queuedRunID string
+	if err := d.Owner.QueryRow(ctx, `SELECT started_run_id::text FROM workflow_proposals WHERE id = $1`, prop2).Scan(&queuedRunID); err != nil {
+		t.Fatalf("queued started_run_id: %v", err)
+	}
+	if _, err := d.Owner.Exec(ctx, `UPDATE workflow_runs SET status = 'queued', queue_reason = 'Waiting for RAM headroom on host-1', title = 'Queued refactor run' WHERE id = $1`, queuedRunID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3) Request a third workflow and leave it pending -> pending proposal.
 	agentPost(grimm.Call{
 		Verb:     "workflow",
 		Args:     []string{"request"},
@@ -113,32 +133,11 @@ func TestGrimmSessionWorkflowsViewAndSSE(t *testing.T) {
 		Text:     "Follow-up task awaiting approval",
 	})
 
-	// 3) Start an independent run directly (NOT requested by Grimm), then record a Grimm interaction on it.
-	directBody, _ := json.Marshal(map[string]any{"workflowId": wfCreated.ID, "input": "External run Grimm replies to"})
-	directRec := call(t, h, "POST", "/api/workflow-runs", string(directBody), sameOriginFetch)
-	if directRec.Code != 201 {
-		t.Fatalf("start direct run: %d %s", directRec.Code, directRec.Body)
-	}
-	var directRun struct{ ID string }
-	_ = json.Unmarshal(directRec.Body.Bytes(), &directRun)
-	if _, err := d.Owner.Exec(ctx, `UPDATE workflow_runs SET status = 'running', step = 2, title = 'Direct interacted run' WHERE id = $1`, directRun.ID); err != nil {
-		t.Fatal(err)
-	}
+	// Simulate a gate send-back on reqRunID (latest lifecycle event is 'back' while status is 'running').
 	var acctID int64
 	if err := d.Owner.QueryRow(ctx, `SELECT account_id FROM grimm_sessions WHERE id = $1`, created.ID).Scan(&acctID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Owner.Exec(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text, grimm_session_id)
-		VALUES ($1, $2, now(), 'input', 2, 'Check the race detector output', $3)`, directRun.ID, acctID, created.ID); err != nil {
-		t.Fatal(err)
-	}
-	// Also record a Grimm interaction on the ALREADY-requested run to verify no duplication.
-	if _, err := d.Owner.Exec(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text, grimm_session_id)
-		VALUES ($1, $2, now(), 'input', 0, 'Keep it compact', $3)`, reqRunID, acctID, created.ID); err != nil {
-		t.Fatal(err)
-	}
-
-	// Simulate a gate send-back on reqRunID (latest lifecycle event is 'back' while status is 'running').
 	if _, err := d.Owner.Exec(ctx, `UPDATE workflow_runs SET status = 'running', step = 0, title = 'Sidebar panel run' WHERE id = $1`, reqRunID); err != nil {
 		t.Fatal(err)
 	}
@@ -147,10 +146,10 @@ func TestGrimmSessionWorkflowsViewAndSSE(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Query grimm_session_workflows via read-only /api/sql.
-	sqlRec := call(t, h, "POST", "/api/sql", `{"query":"SELECT link_kind, coalesce(proposal_id::text, ''), coalesce(run_id::text, ''), proposal_status, run_status, run_step, step_count, sent_back, last_back_reason, run_title, summary, workflow_name, host FROM grimm_session_workflows WHERE session_id = '`+created.ID+`' ORDER BY created_at"}`, sameOriginFetch)
+	// Query grimm_workflow_run_status via read-only /api/sql.
+	sqlRec := call(t, h, "POST", "/api/sql", `{"query":"SELECT proposal_id::text, coalesce(run_id::text, ''), proposal_status, run_status, run_step, step_count, sent_back, last_back_reason, queue_reason, run_title, summary, workflow_name, host FROM grimm_workflow_run_status WHERE session_id = '`+created.ID+`' ORDER BY created_at"}`, sameOriginFetch)
 	if sqlRec.Code != 200 {
-		t.Fatalf("/api/sql grimm_session_workflows: %d %s", sqlRec.Code, sqlRec.Body)
+		t.Fatalf("/api/sql grimm_workflow_run_status: %d %s", sqlRec.Code, sqlRec.Body)
 	}
 	var sqlOut struct {
 		Rows [][]any `json:"rows"`
@@ -159,43 +158,43 @@ func TestGrimmSessionWorkflowsViewAndSSE(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(sqlOut.Rows) != 3 {
-		t.Fatalf("got %d rows in grimm_session_workflows, want 3: %s", len(sqlOut.Rows), sqlRec.Body)
+		t.Fatalf("got %d rows in grimm_workflow_run_status, want 3: %s", len(sqlOut.Rows), sqlRec.Body)
 	}
 
-	var sawRequestedRun, sawPendingProp, sawInteractedRun bool
+	var sawSentBackRun, sawQueuedRun, sawPendingProp bool
 	for _, row := range sqlOut.Rows {
-		linkKind, _ := row[0].(string)
-		pid, _ := row[1].(string)
-		rid, _ := row[2].(string)
-		pStatus, _ := row[3].(string)
-		rStatus, _ := row[4].(string)
-		stepCount, _ := row[6].(float64)
-		sentBack, _ := row[7].(bool)
-		backReason, _ := row[8].(string)
-		if linkKind == "requested" && rid == reqRunID {
-			sawRequestedRun = true
+		pid, _ := row[0].(string)
+		rid, _ := row[1].(string)
+		pStatus, _ := row[2].(string)
+		rStatus, _ := row[3].(string)
+		stepCount, _ := row[5].(float64)
+		sentBack, _ := row[6].(bool)
+		backReason, _ := row[7].(string)
+		queueReason, _ := row[8].(string)
+		switch {
+		case rid == reqRunID:
+			sawSentBackRun = true
 			if !sentBack || backReason != "Needs phone layout test" {
 				t.Errorf("requested run sent_back=%v reason=%q, want true / Needs phone layout test", sentBack, backReason)
 			}
 			if stepCount != 7 {
 				t.Errorf("requested run step_count=%v, want 7", stepCount)
 			}
-		} else if linkKind == "requested" && rid == "" && pStatus == "pending" && pid != "" {
-			sawPendingProp = true
-		} else if linkKind == "interacted" && rid == directRun.ID && pid == "" {
-			sawInteractedRun = true
-			if rStatus != "running" || stepCount != 7 {
-				t.Errorf("interacted run status=%q step_count=%v, want running / 7", rStatus, stepCount)
+		case rid == queuedRunID:
+			sawQueuedRun = true
+			if rStatus != "queued" || queueReason != "Waiting for RAM headroom on host-1" || sentBack {
+				t.Errorf("queued run status=%q queue_reason=%q sent_back=%v", rStatus, queueReason, sentBack)
 			}
+		case rid == "" && pStatus == "pending" && pid != "":
+			sawPendingProp = true
 		}
 	}
-	if !sawRequestedRun || !sawPendingProp || !sawInteractedRun {
-		t.Fatalf("missing expected rows: requested=%v pending=%v interacted=%v; body=%s",
-			sawRequestedRun, sawPendingProp, sawInteractedRun, sqlRec.Body)
+	if !sawSentBackRun || !sawQueuedRun || !sawPendingProp {
+		t.Fatalf("missing expected rows: sentBack=%v queued=%v pending=%v; body=%s",
+			sawSentBackRun, sawQueuedRun, sawPendingProp, sqlRec.Body)
 	}
 
-	// Open the SSE stream and verify workflow_runs includes both requested and interacted runs,
-	// and updates live when the interacted run changes.
+	// Open the SSE stream and verify live workflow_runs updates for sent_back -> next -> succeeded.
 	srv := serve(t, h)
 	sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -244,8 +243,8 @@ func TestGrimmSessionWorkflowsViewAndSSE(t *testing.T) {
 		}
 	}
 
-	// Initial SSE snapshot has requested run (sent_back:true), pending proposal, and interacted run.
-	waitFor(reqRunID, directRun.ID, `"sent_back":true`, `"link_kind":"interacted"`, `"Pending follow-up task"`)
+	// Initial SSE snapshot has sent_back run, queued run with reason, and pending proposal.
+	waitFor(reqRunID, queuedRunID, `"sent_back":true`, `"Waiting for RAM headroom on host-1"`, `"Pending follow-up task"`)
 
 	// Advance reqRunID past the send-back ('next' event) -> sent_back becomes false.
 	if _, err := d.Owner.Exec(ctx, `UPDATE workflow_runs SET step = 1 WHERE id = $1`, reqRunID); err != nil {
@@ -260,14 +259,14 @@ func TestGrimmSessionWorkflowsViewAndSSE(t *testing.T) {
 	}
 	waitFor(`"sent_back":false`, `"run_step":1`)
 
-	// Update the interacted-only run to succeeded and notify wfrun:<directRun.ID> -> SSE updates live!
-	if _, err := d.Owner.Exec(ctx, `UPDATE workflow_runs SET status = 'succeeded', finished_at = now() WHERE id = $1`, directRun.ID); err != nil {
+	// Mark reqRunID succeeded -> SSE updates live so panel collapses it into Finished.
+	if _, err := d.Owner.Exec(ctx, `UPDATE workflow_runs SET status = 'succeeded', finished_at = now() WHERE id = $1`, reqRunID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Owner.Exec(ctx, `SELECT pg_notify('fleet', 'wfrun:' || $1)`, directRun.ID); err != nil {
+	if _, err := d.Owner.Exec(ctx, `SELECT pg_notify('fleet', 'wfrun:' || $1)`, reqRunID); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(directRun.ID, `"run_status":"succeeded"`)
+	waitFor(reqRunID, `"run_status":"succeeded"`)
 
 	// Verify the Grimm session page renders the Workflows panel alongside the Team.
 	page := get(t, h, created.URL, nil).Body.String()
@@ -277,14 +276,14 @@ func TestGrimmSessionWorkflowsViewAndSSE(t *testing.T) {
 		}
 	}
 
-	// Account isolation: a second account reading grimm_session_workflows sees 0 rows.
+	// Account isolation: a second account reading grimm_workflow_run_status sees 0 rows.
 	ts := h.(*testServer)
 	otherAcct, err := ts.store.Create(ctx, "panelother", testPassword)
 	if err != nil {
 		t.Fatal(err)
 	}
 	otherCookie := sessionFor(t, ts.store, otherAcct)
-	otherSQL := call(t, h, "POST", "/api/sql", `{"query":"SELECT count(*) FROM grimm_session_workflows"}`, sameOriginFetch, otherCookie)
+	otherSQL := call(t, h, "POST", "/api/sql", `{"query":"SELECT count(*) FROM grimm_workflow_run_status"}`, sameOriginFetch, otherCookie)
 	if otherSQL.Code != 200 {
 		t.Fatalf("other account /api/sql: %d %s", otherSQL.Code, otherSQL.Body)
 	}
@@ -293,7 +292,7 @@ func TestGrimmSessionWorkflowsViewAndSSE(t *testing.T) {
 	}
 	_ = json.Unmarshal(otherSQL.Body.Bytes(), &otherOut)
 	if len(otherOut.Rows) != 1 || otherOut.Rows[0][0] != float64(0) {
-		t.Fatalf("other account saw rows in grimm_session_workflows: %s", otherSQL.Body)
+		t.Fatalf("other account saw rows in grimm_workflow_run_status: %s", otherSQL.Body)
 	}
 }
 
@@ -308,6 +307,7 @@ function makeEl(id) {
     hidden: false,
     innerHTML: "",
     textContent: "",
+    className: "",
     dataset: {},
     classList: {
       add(c) { classes.add(c); },
@@ -315,6 +315,7 @@ function makeEl(id) {
       toggle(c, on) { if (on) classes.add(c); else classes.delete(c); },
       contains(c) { return classes.has(c); },
     },
+    querySelector() { return null; },
     _classes: classes,
   };
 }
@@ -354,7 +355,12 @@ const emptyState = {
 };
 
 // 2) Populated list renders active + collapsed finished items.
-window.grimmRuns.update(JSON.parse(itemsJSON));
+const items = JSON.parse(itemsJSON);
+window.grimmRuns.update(items);
+
+// 3) In-thread card preserves full "Stale (workflow changed)" status text.
+const staleCard = window.grimmRuns.renderCard({ data: { proposalId: "p-stale" }, body: "Outdated task" });
+
 console.log(JSON.stringify({
   emptyState,
   panelHidden: els["g-workflows-panel"].hidden,
@@ -367,6 +373,7 @@ console.log(JSON.stringify({
   finishedHidden: els["g-workflows-finished"].hidden,
   finishedCount: els["g-workflows-finished-count"].textContent,
   finishedHTML: els["g-workflows-finished-list"].innerHTML,
+  staleCardHTML: staleCard.innerHTML,
 }));
 `
 
@@ -375,7 +382,6 @@ func TestGrimmWorkflowsPanelRendering(t *testing.T) {
 	node := requireNode(t)
 	items := []map[string]any{
 		{
-			"link_kind":       "requested",
 			"proposal_id":     "p-wait",
 			"run_id":          "r-wait",
 			"workflow_name":   "Factory Task",
@@ -391,7 +397,6 @@ func TestGrimmWorkflowsPanelRendering(t *testing.T) {
 			"run_updated_at":  "2026-11-28T20:00:00Z",
 		},
 		{
-			"link_kind":        "requested",
 			"proposal_id":      "p-back",
 			"run_id":           "r-back",
 			"workflow_name":    "Factory Task",
@@ -407,21 +412,20 @@ func TestGrimmWorkflowsPanelRendering(t *testing.T) {
 			"run_updated_at":   "2026-11-28T20:01:00Z",
 		},
 		{
-			"link_kind":      "interacted",
-			"proposal_id":    nil,
-			"run_id":         "r-interacted",
-			"workflow_name":  "Factory Task",
-			"host":           "spare-2",
-			"run_title":      "External billing migration",
-			"run_status":     "running",
-			"sent_back":      false,
-			"run_step":       2,
-			"step_count":     7,
-			"step_title":     "Verify",
-			"run_updated_at": "2026-11-28T20:02:00Z",
+			"proposal_id":     "p-run",
+			"run_id":          "r-run",
+			"workflow_name":   "Factory Task",
+			"host":            "spare-2",
+			"run_title":       "Migrate billing webhooks",
+			"proposal_status": "applied",
+			"run_status":      "running",
+			"sent_back":       false,
+			"run_step":        2,
+			"step_count":      7,
+			"step_title":      "Verify",
+			"run_updated_at":  "2026-11-28T20:02:00Z",
 		},
 		{
-			"link_kind":       "requested",
 			"proposal_id":     "p-queued",
 			"run_id":          "r-queued",
 			"workflow_name":   "Factory Task",
@@ -436,7 +440,6 @@ func TestGrimmWorkflowsPanelRendering(t *testing.T) {
 			"run_updated_at":  "2026-11-28T20:03:00Z",
 		},
 		{
-			"link_kind":       "requested",
 			"proposal_id":     "p-pending",
 			"run_id":          nil,
 			"workflow_name":   "Factory Task",
@@ -446,7 +449,6 @@ func TestGrimmWorkflowsPanelRendering(t *testing.T) {
 			"created_at":      "2026-11-28T20:04:00Z",
 		},
 		{
-			"link_kind":       "requested",
 			"proposal_id":     "p-done",
 			"run_id":          "r-done",
 			"workflow_name":   "Factory Task",
@@ -460,7 +462,6 @@ func TestGrimmWorkflowsPanelRendering(t *testing.T) {
 			"run_finished_at": "2026-11-28T19:30:00Z",
 		},
 		{
-			"link_kind":       "requested",
 			"proposal_id":     "p-fail",
 			"run_id":          "r-fail",
 			"workflow_name":   "Factory Task",
@@ -473,6 +474,15 @@ func TestGrimmWorkflowsPanelRendering(t *testing.T) {
 			"step_count":      7,
 			"step_title":      "Review",
 			"run_finished_at": "2026-11-28T19:20:00Z",
+		},
+		{
+			"proposal_id":     "p-stale",
+			"run_id":          nil,
+			"workflow_name":   "Factory Task",
+			"host":            "build-1",
+			"summary":         "Outdated task",
+			"proposal_status": "stale",
+			"created_at":      "2026-11-28T19:10:00Z",
 		},
 	}
 	raw, _ := json.Marshal(items)
@@ -496,6 +506,7 @@ func TestGrimmWorkflowsPanelRendering(t *testing.T) {
 		FinishedHidden bool   `json:"finishedHidden"`
 		FinishedCount  string `json:"finishedCount"`
 		FinishedHTML   string `json:"finishedHTML"`
+		StaleCardHTML  string `json:"staleCardHTML"`
 	}
 	if err := json.Unmarshal(out, &res); err != nil {
 		t.Fatalf("unmarshal %s: %v", out, err)
@@ -515,7 +526,7 @@ func TestGrimmWorkflowsPanelRendering(t *testing.T) {
 	for _, want := range []string{
 		"Ship mobile navbar", "Waiting on Zach · sign-off", "6/7 · Sign off", "/workflow-runs/r-wait",
 		"Fix race in queue", "Sent back", "Add regression test", "1/7 · Do the work", "/workflow-runs/r-back",
-		"External billing migration", "interacted", "spare-2", "3/7 · Verify", "/workflow-runs/r-interacted",
+		"Migrate billing webhooks", "spare-2", "3/7 · Verify", "/workflow-runs/r-run",
 		"Refactor parser", "Queued", "Waiting for RAM headroom on build-1", "/workflow-runs/r-queued",
 		"Add CSV export", "Pending approval", "/workflow-proposals/p-pending",
 	} {
@@ -523,12 +534,18 @@ func TestGrimmWorkflowsPanelRendering(t *testing.T) {
 			t.Errorf("activeHTML missing %q", want)
 		}
 	}
-	if res.FinishedHidden || res.FinishedCount != "(2)" {
-		t.Errorf("finishedHidden=%v count=%q, want false / (2)", res.FinishedHidden, res.FinishedCount)
+	if strings.Contains(res.ActiveHTML, "interacted") {
+		t.Errorf("activeHTML should not contain dead interacted tag")
 	}
-	for _, want := range []string{"Completed cleanup", "Succeeded", "/workflow-runs/r-done", "Broken deploy script", "Failed", "exit status 1"} {
+	if res.FinishedHidden || res.FinishedCount != "(3)" {
+		t.Errorf("finishedHidden=%v count=%q, want false / (3)", res.FinishedHidden, res.FinishedCount)
+	}
+	for _, want := range []string{"Completed cleanup", "Succeeded", "/workflow-runs/r-done", "Broken deploy script", "Failed", "exit status 1", "Outdated task", "Stale"} {
 		if !strings.Contains(res.FinishedHTML, want) {
 			t.Errorf("finishedHTML missing %q", want)
 		}
+	}
+	if !strings.Contains(res.StaleCardHTML, "Stale (workflow changed)") {
+		t.Errorf("in-thread stale card lost detail: %s", res.StaleCardHTML)
 	}
 }

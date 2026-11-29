@@ -1,4 +1,4 @@
-// Live workflow run approval & monitoring cards in the Grimm thread.
+// Live workflow run approval & monitoring cards in the Grimm thread and Workflows panel.
 // State comes from the Grimm SSE stream's `workflow_runs` event (rows of grimm_workflow_run_status).
 // Approve and Reject call the existing browser-only proposal routes (/api/workflow-proposals/{id}/approve|reject);
 // Edit input calls /api/grimm/sessions/{id}/workflow-requests/{pid}/input (also browser-only);
@@ -41,7 +41,7 @@ async function postJSON(path, body) {
   return data;
 }
 
-function statusMeta(r) {
+function statusMeta(r, compact) {
   if (!r) return { cls: "pending", label: "Pending approval" };
   if (r.run_id && r.run_status) {
     if (r.run_status === "running" && r.sent_back) {
@@ -72,7 +72,7 @@ function statusMeta(r) {
     rejected: ["muted", "Rejected"],
     withdrawn: ["muted", "Withdrawn"],
     expired: ["muted", "Expired"],
-    stale: ["warn", "Stale"],
+    stale: ["warn", compact ? "Stale" : "Stale (workflow changed)"],
   };
   const m = pmap[r.proposal_status] || ["muted", r.proposal_status || "Pending"];
   return { cls: m[0], label: m[1] };
@@ -423,7 +423,7 @@ function panelDetail(r) {
 }
 
 function renderPanelItem(r) {
-  const st = statusMeta(r);
+  const st = statusMeta(r, true);
   const title = displayTitle(r);
   const href = r.run_id
     ? `/workflow-runs/${esc(r.run_id)}`
@@ -434,12 +434,10 @@ function renderPanelItem(r) {
     ? `${Math.min(r.run_step + 1, r.step_count)}/${r.step_count}${r.step_title || r.step_id ? " · " + (r.step_title || r.step_id) : ""}`
     : "";
   const detail = panelDetail(r);
-  const linkTag = r.link_kind === "interacted"
-    ? `<span class="g-wf-tag" title="Grimm sent input or reply to this run">interacted</span>`
-    : (!r.run_id ? `<span class="g-wf-tag">proposal</span>` : "");
+  const proposalTag = !r.run_id ? `<span class="g-wf-tag">proposal</span>` : "";
   const key = r.run_id || r.proposal_id || "";
 
-  return `<article class="g-wf-item g-wf-st-${esc(st.cls)}" data-wf-key="${esc(key)}" data-link-kind="${esc(r.link_kind || "requested")}">
+  return `<article class="g-wf-item g-wf-st-${esc(st.cls)}" data-wf-key="${esc(key)}">
     <div class="g-wf-top">
       <a class="g-wf-title" href="${href}" title="${esc(title)}">${esc(title)}</a>
       <span class="g-wf-badge g-wf-badge-${esc(st.cls)}"><i></i>${esc(st.label)}</span>
@@ -448,7 +446,7 @@ function renderPanelItem(r) {
       <span class="g-wf-name">${esc(wfName)}</span>
       ${host ? `<code class="g-wf-host">${esc(host)}</code>` : ""}
       ${stepText ? `<span class="g-wf-step" title="Step ${esc(stepText)}">${esc(stepText)}</span>` : ""}
-      ${linkTag}
+      ${proposalTag}
       <a class="g-wf-open" href="${href}" aria-label="${r.run_id ? "Open run" : "Review proposal"}">${r.run_id ? "Run ↗" : "Proposal ↗"}</a>
     </div>
     ${detail ? `<div class="g-wf-detail g-wf-detail-${esc(detail.cls)}" title="${esc(detail.text)}">${esc(detail.text)}</div>` : ""}
