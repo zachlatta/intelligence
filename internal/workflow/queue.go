@@ -827,7 +827,7 @@ func (e *Engine) hostAway(ctx context.Context, tx pgx.Tx, host string) (string, 
 	if err != nil {
 		return "", err
 	}
-	if draining || availability == "draining" {
+	if draining {
 		return fmt.Sprintf("%s is draining ahead of teardown and takes no new work", host), nil
 	}
 	if !intermittent || availability == "available" {
