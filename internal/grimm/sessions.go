@@ -16,8 +16,10 @@ import (
 	"github.com/zachlatta/intelligence/internal/sandbox"
 )
 
-// SeedDirective is every new session's first standing rule.
-const SeedDirective = "Never push, deploy, publish, open pull requests or send external messages."
+// SeedDirective is every new session's first standing rule. Landing the session's own desk notes
+// is the one push it allows (Zach, 2026-11-29); migration
+// 20261129T1940_grimm_seed_directive_lands_desk_notes moves active sessions from the old text.
+const SeedDirective = "Never push, deploy, publish, open pull requests or send external messages. One exception: in desk, land this session's own work/YYYY-MM-DD-* notes on desk main with desk's bin/land, after a secrets check and transient cleanup (desk AGENTS.md), and do so before archiving or ending the session. Never push other repositories or other files; production changes go through workflows."
 
 // seedAuthor is who the seed directive is added by; only the human can remove such a rule.
 const seedAuthor = "intelligence"

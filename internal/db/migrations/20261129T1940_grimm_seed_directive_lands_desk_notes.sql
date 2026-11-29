@@ -1,0 +1,26 @@
+-- Grimm's seed directive now lets a session land its own desk work/YYYY-MM-DD-* notes on desk main
+-- with desk's bin/land (Zach, 2026-11-29). Each active session whose seed rule is still
+-- Intelligence's untouched old text gets the new rule as a fresh directive, and the old one is
+-- removed: a fresh seq is pushed to running workers with their next message, as any new directive
+-- is. A seed rule the human removed, a rule anyone else wrote, and archived sessions are left alone.
+-- The new text must match grimm.SeedDirective.
+WITH old AS (
+    UPDATE grimm_directives d SET removed_at = now()
+    FROM grimm_sessions s
+    WHERE s.id = d.session_id AND s.status = 'active'
+      AND d.added_by = 'intelligence' AND d.removed_at IS NULL
+      AND d.text = 'Never push, deploy, publish, open pull requests or send external messages.'
+    RETURNING d.session_id, d.account_id
+), added AS (
+    INSERT INTO grimm_directives (session_id, account_id, seq, text, added_by)
+    SELECT o.session_id, o.account_id,
+           (SELECT coalesce(max(x.seq), 0) + 1 FROM grimm_directives x WHERE x.session_id = o.session_id),
+           'Never push, deploy, publish, open pull requests or send external messages. One exception: in desk, land this session''s own work/YYYY-MM-DD-* notes on desk main with desk''s bin/land, after a secrets check and transient cleanup (desk AGENTS.md), and do so before archiving or ending the session. Never push other repositories or other files; production changes go through workflows.',
+           'intelligence'
+    FROM old o
+    RETURNING session_id, account_id, seq, text
+)
+INSERT INTO grimm_events (session_id, account_id, actor, event, level, text, data)
+SELECT session_id, account_id, 'intelligence', 'directive_add', 'info',
+       'Added directive #' || seq || ': ' || left(text, 200), jsonb_build_object('seq', seq, 'pushedTo', '[]'::jsonb)
+FROM added;

@@ -1670,8 +1670,16 @@ redeploy or a restart loses nothing.
   because Grimm's agents write files: answer agents may run in desk's checkout itself only because
   they write nothing there. Its **live-worker cap** is 20 unless set otherwise
   (1 to 100, `PUT /api/grimm/sessions/{id}` or `/cap N`), shown in the page's header as Workers
-  live/cap. A new session starts with the directive "Never push, deploy, publish, open pull
-  requests or send external messages."
+  live/cap. A new session starts with the seed directive `grimm.SeedDirective`: never push,
+  deploy, publish, open pull requests or send external messages, with one exception (Zach,
+  2026-11-29): in desk, the manager and its workers land the session's own `work/YYYY-MM-DD-*`
+  notes on desk `main` with desk's `bin/land`, after a secrets check and transient cleanup (desk's
+  `AGENTS.md`), before archiving or ending the session. Other repositories and files are never
+  pushed; production changes go through workflows. Only the human removes the seed directive.
+  When the seed text changes, a migration gives each active session whose seed is still the old,
+  untouched text the new rule as a fresh directive (pushed to running workers with their next
+  message) and removes the old one; removed or human-written rules and archived sessions are left
+  alone.
 - **The manager** pre-starts as soon as the worktree is ready, with Grimm's instructions (warm-up
   or the human's first message if already sent). By default it runs on the best eligible Claude
   Opus 5.5 (`claude/claude-opus-5-5`) entry of the account's model groups on the host (the
