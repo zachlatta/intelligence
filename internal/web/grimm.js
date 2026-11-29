@@ -156,6 +156,7 @@ function md(src, names) {
   }
   return out.join("").replace(/\u0000(\d+)\u0000/g, (_, n) => blocks[+n]);
 }
+window.grimmMd = md;
 function renderList(lines, inline) {
   const indent = (l) => l.match(/^\s*/)[0].length;
   const base = indent(lines[0]);
@@ -392,6 +393,9 @@ function renderItem(it, isLast) {
       break;
     case "workflow_request":
       node = window.grimmRuns ? window.grimmRuns.renderCard(it) : el("div", "g-notice", esc(it.body));
+      break;
+    case "workflow_ask":
+      node = window.grimmRuns ? window.grimmRuns.renderAskCard(it) : el("div", "g-notice", esc(it.body));
       break;
     default:
       node = el("div", "g-notice" + (data.level === "error" ? " error" : ""), md(it.body));

@@ -50,7 +50,9 @@ func (a *app) withdrawProposal(acct accounts.Account, host string) http.HandlerF
 func (a *app) decideProposal(action string) func(viewer) http.HandlerFunc {
 	return func(v viewer) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
-			var body struct{}
+			var body struct {
+				Reason string `json:"reason,omitempty"`
+			}
 			if !decodeJSON(w, r, &body) {
 				return
 			}
@@ -58,7 +60,7 @@ func (a *app) decideProposal(action string) func(viewer) http.HandlerFunc {
 			if action == "reopen" {
 				err = a.wf.Reopen(r.Context(), v.acct.ID, r.PathValue("id"))
 			} else {
-				err = a.wf.Decide(r.Context(), v.acct.ID, r.PathValue("id"), action)
+				err = a.wf.DecideWithReason(r.Context(), v.acct.ID, r.PathValue("id"), action, body.Reason)
 			}
 			if err != nil {
 				workflowError(w, err)

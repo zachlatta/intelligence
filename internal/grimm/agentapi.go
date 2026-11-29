@@ -18,24 +18,26 @@ import (
 // the manager. It is not a wall between one host's agents: each can read the host's key and name
 // another agent, as with `intelligence workflow`. The host's key is the boundary.
 type Call struct {
-	Verb     string   `json:"verb"`
-	Args     []string `json:"args"`
-	Text     string   `json:"text"`     // a message, task or directive (from stdin or --file)
-	Role     string   `json:"role"`     // hire
-	Name     string   `json:"name"`     // hire
-	Provider string   `json:"provider"` // hire
-	To       string   `json:"to"`       // bus post
-	Kind     string   `json:"kind"`     // bus post
-	Lines    int      `json:"lines"`    // peek, bus read
-	Timeout  int      `json:"timeout"`  // wait, in seconds
-	Workflow string   `json:"workflow"` // workflow request
-	Summary  string   `json:"summary"`  // workflow request
-	Host     string   `json:"host"`     // workflow request
-	Replaces string   `json:"replaces"` // workflow request --replaces
-	Repo     string   `json:"repo"`     // workflow request --repo
-	Reason   string   `json:"reason"`   // workflow withdraw --reason / cancel --why
-	Since    int64    `json:"since"`    // workflow events --since
-	Agent    string   `json:"agent"`    // workflow peek --agent
+	Verb      string   `json:"verb"`
+	Args      []string `json:"args"`
+	Text      string   `json:"text"`      // a message, task or directive (from stdin or --file)
+	Role      string   `json:"role"`      // hire
+	Name      string   `json:"name"`      // hire
+	Provider  string   `json:"provider"`  // hire
+	To        string   `json:"to"`        // bus post
+	Kind      string   `json:"kind"`      // bus post
+	Lines     int      `json:"lines"`     // peek, bus read
+	Timeout   int      `json:"timeout"`   // wait, in seconds
+	Workflow  string   `json:"workflow"`  // workflow request
+	Summary   string   `json:"summary"`   // workflow request
+	Host      string   `json:"host"`      // workflow request
+	Replaces  string   `json:"replaces"`  // workflow request --replaces
+	Repo      string   `json:"repo"`      // workflow request --repo
+	Reason    string   `json:"reason"`    // workflow withdraw --reason / cancel --why
+	Since     int64    `json:"since"`     // workflow events --since
+	Agent     string   `json:"agent"`     // workflow peek --agent
+	Note      string   `json:"note"`      // workflow prefill --note
+	Recommend string   `json:"recommend"` // workflow prefill --recommend
 }
 
 // Caller is who an agent call is from.
@@ -79,8 +81,10 @@ func (s *Service) AgentCall(ctx context.Context, changes *fleet.Changes, account
 			return s.withdrawWorkflow(ctx, account, host, agent, c)
 		case "input":
 			return s.inputWorkflow(ctx, account, host, agent, c)
-		case "reply":
-			return s.replyWorkflow(ctx, account, host, agent, c)
+		case "prefill":
+			return s.prefillWorkflow(ctx, account, host, agent, c)
+		case "reply", "approve", "reject", "deny", "signoff":
+			return s.refuseGrimmWorkflowAction(ctx, account, host, agent, c.Args[0])
 		case "cancel":
 			return s.cancelWorkflow(ctx, account, host, agent, c)
 		}

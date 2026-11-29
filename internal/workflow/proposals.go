@@ -208,8 +208,24 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 // Decide serializes on the proposal and workflow. The before/after comparison includes
 // metadata and default state as well as the definition, so undo cannot overwrite later work.
 func (e *Engine) Decide(ctx context.Context, account int64, id, action string) error {
+	return e.DecideWithReason(ctx, account, id, action, "")
+}
+
+// DecideWithReason is Decide with an optional reason recorded when action is "reject".
+func (e *Engine) DecideWithReason(ctx context.Context, account int64, id, action, reason string) error {
 	if !uuidRe.MatchString(id) {
 		return ErrNotFound
+	}
+	reason = strings.TrimSpace(reason)
+	if action == "reject" {
+		if strings.ContainsRune(reason, 0) {
+			return bad("reject reason cannot contain a NUL character")
+		}
+		if len(reason) > 2000 {
+			return bad("reject reason is longer than 2000 bytes")
+		}
+	} else if reason != "" {
+		return bad("reason is only valid when rejecting a proposal")
 	}
 	// Approving a run proposal starts the run exactly as a direct start does, so a workflow whose
 	// project map uses treeSource needs its outline verified against Git first. That waits on the
@@ -267,7 +283,8 @@ func (e *Engine) Decide(ctx context.Context, account int64, id, action string) e
 				return set("expired")
 			}
 			if action == "reject" {
-				return set("rejected")
+				_, err := tx.Exec(ctx, "UPDATE workflow_proposals SET status='rejected', decided_at=$2, reject_reason=$3 WHERE id=$1", id, e.Now(), reason)
+				return err
 			}
 			if action != "approve" {
 				return bad("unknown decision")

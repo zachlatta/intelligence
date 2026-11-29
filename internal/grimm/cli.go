@@ -46,7 +46,8 @@ A message, task or rule is the rest of the line, - for stdin, or --file PATH.
   ctl workflow events <run> [--since <event-id>] [--limit N]
   ctl workflow peek <run> [--agent orchestrator|<id>] [--lines N]
   ctl workflow input <run> <text>|-      send guidance to a running or stalled linked run
-  ctl workflow reply <run> <text>|-      answer a waiting clarification ask (refused for sign-off/secrets)
+  ctl workflow prefill <proposal|run> [--summary S] [--repo R] [--host H] [--recommend approve|send_back|answer|deny] [--note why] [<text>|-]
+                                         suggest edits on a pending proposal or draft an answer/recommendation for a waiting ask (human reviews & acts)
   ctl workflow cancel <run> --why <reason>
   bus read [--limit N] [--mine]          the shared message board
   bus post --to <name|grimm|all> [--kind chat|handoff|question|result] <message>|-
@@ -116,20 +117,22 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 	var pos []string
 	file, dash := "", false
 	flags := map[string]*string{
-		"--role":     &c.Role,
-		"--name":     &c.Name,
-		"--provider": &c.Provider,
-		"--to":       &c.To,
-		"--kind":     &c.Kind,
-		"--file":     &file,
-		"--workflow": &c.Workflow,
-		"--summary":  &c.Summary,
-		"--host":     &c.Host,
-		"--replaces": &c.Replaces,
-		"--repo":     &c.Repo,
-		"--reason":   &c.Reason,
-		"--why":      &c.Reason,
-		"--agent":    &c.Agent,
+		"--role":      &c.Role,
+		"--name":      &c.Name,
+		"--provider":  &c.Provider,
+		"--to":        &c.To,
+		"--kind":      &c.Kind,
+		"--file":      &file,
+		"--workflow":  &c.Workflow,
+		"--summary":   &c.Summary,
+		"--host":      &c.Host,
+		"--replaces":  &c.Replaces,
+		"--repo":      &c.Repo,
+		"--reason":    &c.Reason,
+		"--why":       &c.Reason,
+		"--agent":     &c.Agent,
+		"--note":      &c.Note,
+		"--recommend": &c.Recommend,
 	}
 	var ignored string
 	for _, f := range []string{"--from", "--state-dir"} {
@@ -309,6 +312,12 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 			if c.Text, err = workflowText(2); err == nil && c.Text == "" {
 				err = errors.New("workflow input needs text")
 			}
+		case "prefill":
+			if len(pos) < 2 {
+				return c, errors.New("workflow prefill <proposal-or-run-id> [--summary S] [--repo R] [--host H] [--recommend R] [--note why] [<text>|-]")
+			}
+			c.Args = pos[:2]
+			c.Text, err = workflowText(2)
 		case "reply":
 			if len(pos) < 2 {
 				return c, errors.New("workflow reply <run> <text>|-")
@@ -326,7 +335,7 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 			}
 			c.Args = pos
 		default:
-			return c, errors.New("workflow catalog | request | withdraw | list | status | events | peek | input | reply | cancel")
+			return c, errors.New("workflow catalog | request | withdraw | prefill | list | status | events | peek | input | cancel")
 		}
 	case "bus read":
 		c.Verb = "bus-read"

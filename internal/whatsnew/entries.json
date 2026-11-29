@@ -1,5 +1,13 @@
 [
   {
+    "id": "grimm-inline-proposals-asks-prefills",
+    "released": "2026-11-28",
+    "title": "Edit proposals, answer workflow asks, and use Grimm prefills inline",
+    "summary": "Grimm chat now lets you edit pending workflow proposals (summary, host, repository, brief) and Approve & start or Deny with a reason right in the thread. Linked workflow asks for clarification, sign-off, or secrets also appear inline with password-only secret fields that never enter the transcript. Grimm can prefill proposed edits and drafted answers or recommendations for you to accept or edit, while the server refuses Grimm-initiated approve, deny, sign-off, or direct ask replies.",
+    "media": "grimm-inline-proposals-asks.png",
+    "mediaAlt": "A local demo of a Grimm session showing an inline workflow sign-off ask card with a Grimm suggestion recommending Approve, a prefilled editable note, and Zach-only Approve sign-off and Send back buttons alongside the live Workflows panel."
+  },
+  {
     "id": "grimm-workflows-panel",
     "released": "2026-11-28",
     "title": "See Grimm's linked workflow runs alongside the team",

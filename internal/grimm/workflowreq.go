@@ -258,8 +258,8 @@ func (s *Service) requestWorkflow(ctx context.Context, account int64, host, agen
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO grimm_workflow_runs (proposal_id, session_id, account_id, requested_by, message_id)
-			VALUES ($1, $2, $3, $4, $5)`, propID, locked.ID, locked.Account, agent, msgID); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO grimm_workflow_runs (proposal_id, session_id, account_id, requested_by, message_id, repo)
+			VALUES ($1, $2, $3, $4, $5, $6)`, propID, locked.ID, locked.Account, agent, msgID, strings.TrimSpace(c.Repo)); err != nil {
 			return err
 		}
 		if err := event(ctx, tx, locked, ManagerName, "workflow_requested", "info",
@@ -400,60 +400,146 @@ func (s *Service) inputWorkflow(ctx context.Context, account int64, host, agent 
 	return fmt.Sprintf("sent input to %s (run %s)", wfName, shortID(runID)), nil
 }
 
-// replyWorkflow answers a waiting clarification ask on a linked run.
-// The workflow engine hard-refuses sign-off steps and secret asks with 403.
-func (s *Service) replyWorkflow(ctx context.Context, account int64, host, agent string, c Call) (string, error) {
-	if s.Workflows == nil {
-		return "", refuse(503, "workflow engine is not configured")
+// refuseGrimmWorkflowAction enforces that Grimm agents can never approve, reject/deny,
+// sign off, or directly answer workflow asks. Those actions are strictly human-only in the browser.
+func (s *Service) refuseGrimmWorkflowAction(ctx context.Context, account int64, host, agent, action string) (string, error) {
+	if err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		_, err := whoIs(ctx, tx, account, host, agent)
+		return err
+	}); err != nil {
+		return "", err
 	}
+	return "", refuse(403, "Grimm cannot %s workflow proposals or asks directly; only the human can act in the browser (use `%s workflow prefill` to suggest edits or draft an answer)", action, ctlCmd)
+}
+
+// prefillWorkflow records a Grimm-suggested edit on a pending proposal OR a drafted answer /
+// recommendation on a waiting workflow ask. It never mutates the proposal or answers/approves the ask.
+func (s *Service) prefillWorkflow(ctx context.Context, account int64, host, agent string, c Call) (string, error) {
 	if len(c.Args) < 2 {
-		return "", badRequest("workflow reply <run> <text>|-")
+		return "", badRequest("workflow prefill <proposal-or-run-id> [--summary S] [--repo R] [--host H] [--recommend R] [--note why] [<text>|-]")
 	}
+	target := strings.TrimSpace(c.Args[1])
+	if target == "" {
+		return "", badRequest("workflow prefill needs a proposal or run id")
+	}
+	summary := strings.TrimSpace(c.Summary)
+	repo := strings.TrimSpace(c.Repo)
+	hostFlag := strings.TrimSpace(c.Host)
+	note := strings.TrimSpace(c.Note)
+	recommend := strings.ToLower(strings.TrimSpace(c.Recommend))
 	text := strings.TrimSpace(c.Text)
-	if text == "" {
-		return "", badRequest("workflow reply needs text")
+
+	if len(summary) > 2000 {
+		return "", badRequest("prefill summary is longer than 2000 bytes")
+	}
+	if len(note) > 2000 {
+		return "", badRequest("prefill note is longer than 2000 bytes")
 	}
 	if len(text) > workflow.MaxAPITextBytes {
-		return "", badRequest("workflow reply is longer than 1 MiB")
+		return "", badRequest("prefill text is longer than 1 MiB")
 	}
-	var sess Session
-	var runID, propID, wfName string
-	if err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+	if strings.ContainsRune(summary+repo+hostFlag+note+recommend+text, 0) {
+		return "", badRequest("prefill cannot contain NUL characters")
+	}
+
+	var out string
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		who, err := whoIs(ctx, tx, account, host, agent)
 		if err != nil {
 			return err
 		}
 		if who.Role != "manager" {
-			return refuse(403, "only the Grimm manager can reply to workflow asks; post to grimm on the bus instead")
+			return refuse(403, "only the Grimm manager can prefill workflow proposals or asks; post to grimm on the bus instead")
 		}
-		sess, err = activeSession(ctx, tx, 0, who.Session)
+		sess, err := activeSession(ctx, tx, 0, who.Session)
 		if err != nil {
 			return err
 		}
-		runID, propID, wfName, _, err = resolveLinkedRun(ctx, tx, sess.ID, c.Args[1])
-		return err
-	}); err != nil {
-		return "", err
-	}
-	actCtx := workflow.WithGrimmActor(ctx, workflow.GrimmActor{SessionID: sess.ID, AgentID: agent})
-	if err := s.Workflows.Reply(actCtx, sess.Account, runID, text); err != nil {
-		return "", mapWorkflowError(err)
-	}
-	if err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
-		locked, err := activeSession(ctx, tx, 0, sess.ID)
+		var propID, wfName, defHost, pStatus, runID, rStatus, askKind string
+		var askEventID int64
+		err = tx.QueryRow(ctx, `SELECT s.proposal_id::text, s.workflow_name,
+			coalesce(p.before_state->'definition'->>'host', s.host),
+			s.proposal_status, coalesce(s.run_id::text, ''), s.run_status, s.ask_kind, s.ask_event_id
+			FROM grimm_workflow_run_status s
+			JOIN workflow_proposals p ON p.id = s.proposal_id
+			WHERE s.session_id = $1 AND (
+				s.proposal_id::text = $2 OR s.proposal_id::text LIKE $2 || '%'
+				OR s.run_id::text = $2 OR s.run_id::text LIKE $2 || '%'
+			)
+			ORDER BY s.created_at DESC LIMIT 1`, sess.ID, target).Scan(
+			&propID, &wfName, &defHost, &pStatus, &runID, &rStatus, &askKind, &askEventID,
+		)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return refuse(404, "no workflow proposal or run matching %q linked to this session", target)
+		}
 		if err != nil {
 			return err
 		}
-		if err := event(ctx, tx, locked, ManagerName, "workflow_reply", "info",
-			fmt.Sprintf("Replied to %s (%s): %s", wfName, shortID(runID), cut(oneLine(text), 200)),
-			map[string]string{"proposalId": propID, "runId": runID}); err != nil {
-			return err
+
+		// Case 1: pending proposal prefill
+		if runID == "" && pStatus == "pending" {
+			if summary == "" && text == "" && repo == "" && hostFlag == "" && note == "" && recommend == "" {
+				return badRequest("prefill needs at least one of --summary, --repo, --host, --note, --recommend, or brief text")
+			}
+			if recommend != "" && recommend != "approve" && recommend != "deny" {
+				return badRequest("for a pending proposal, --recommend must be approve or deny")
+			}
+			if hostFlag != "" {
+				if _, err := chooseRunHost(ctx, tx, sess.Account, wfName, defHost, hostFlag, repo); err != nil {
+					return err
+				}
+			}
+			if _, err := tx.Exec(ctx, `UPDATE grimm_workflow_prefills
+				SET status = 'superseded', updated_at = $2
+				WHERE proposal_id = $1 AND target_kind = 'proposal' AND status = 'pending'`, propID, s.now()); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO grimm_workflow_prefills
+				(session_id, account_id, proposal_id, target_kind, ask_event_id, summary, input, repo, host, recommendation, note, created_by)
+				VALUES ($1, $2, $3, 'proposal', 0, $4, $5, $6, $7, $8, $9, $10)`,
+				sess.ID, sess.Account, propID, summary, text, repo, hostFlag, recommend, note, agent); err != nil {
+				return err
+			}
+			if err := event(ctx, tx, sess, ManagerName, "workflow_prefilled", "info",
+				fmt.Sprintf("Prefilled suggestion for proposal %s (%s)", shortID(propID), wfName),
+				map[string]string{"proposalId": propID, "target": "proposal"}); err != nil {
+				return err
+			}
+			out = fmt.Sprintf("prefilled suggestion for proposal %s (%s); the human can review, edit, and approve or deny it in the chat", shortID(propID), wfName)
+			return notify(ctx, tx, sess.ID)
 		}
-		return notify(ctx, tx, locked.ID)
-	}); err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("replied to %s (run %s)", wfName, shortID(runID)), nil
+
+		// Case 2: waiting ask prefill
+		if runID != "" && rStatus == "waiting" {
+			if text == "" && recommend == "" && note == "" {
+				return badRequest("prefill for a waiting ask needs drafted text, --recommend, or --note")
+			}
+			if recommend != "" && recommend != "approve" && recommend != "send_back" && recommend != "answer" {
+				return badRequest("for a waiting ask, --recommend must be approve, send_back, or answer")
+			}
+			if _, err := tx.Exec(ctx, `UPDATE grimm_workflow_prefills
+				SET status = 'superseded', updated_at = $3
+				WHERE proposal_id = $1 AND target_kind = 'ask' AND ask_event_id = $2 AND status = 'pending'`, propID, askEventID, s.now()); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO grimm_workflow_prefills
+				(session_id, account_id, proposal_id, target_kind, ask_event_id, reply_text, recommendation, note, created_by)
+				VALUES ($1, $2, $3, 'ask', $4, $5, $6, $7, $8)`,
+				sess.ID, sess.Account, propID, askEventID, text, recommend, note, agent); err != nil {
+				return err
+			}
+			if err := event(ctx, tx, sess, ManagerName, "workflow_prefilled", "info",
+				fmt.Sprintf("Drafted suggestion for %s ask on %s (%s)", askKind, wfName, shortID(runID)),
+				map[string]string{"proposalId": propID, "runId": runID, "target": "ask"}); err != nil {
+				return err
+			}
+			out = fmt.Sprintf("prefilled suggestion for %s (run %s); the human can review, edit, and send it in the chat", wfName, shortID(runID))
+			return notify(ctx, tx, sess.ID)
+		}
+
+		return conflict("can only prefill a pending proposal or a waiting workflow ask")
+	})
+	return out, err
 }
 
 // cancelWorkflow cancels a linked workflow run with a required reason (only when the human instructed cancellation).
@@ -528,28 +614,67 @@ func mapWorkflowError(err error) error {
 	return err
 }
 
+// WorkflowRequestEdit holds the fields Zach can edit inline on a pending Grimm workflow proposal.
+type WorkflowRequestEdit struct {
+	Input   string `json:"input"`
+	Summary string `json:"summary"`
+	Repo    string `json:"repo"`
+	Host    string `json:"host"`
+}
+
+// stripRepoPrefix removes a leading "Repo: <path>" line from input so re-applying a repo
+// doesn't duplicate the prefix.
+func stripRepoPrefix(input string) string {
+	lines := strings.Split(strings.TrimSpace(input), "\n")
+	if len(lines) > 0 && strings.HasPrefix(strings.ToLower(strings.TrimSpace(lines[0])), "repo:") {
+		rest := strings.TrimSpace(strings.Join(lines[1:], "\n"))
+		return rest
+	}
+	return strings.TrimSpace(input)
+}
+
 // UpdateWorkflowRequestInput lets the signed-in human edit a pending, unexpired Grimm workflow
 // run proposal's input before approving it.
 func (s *Service) UpdateWorkflowRequestInput(ctx context.Context, account int64, sessionID, proposalID, input string) error {
+	return s.UpdateWorkflowRequest(ctx, account, sessionID, proposalID, WorkflowRequestEdit{Input: input})
+}
+
+// UpdateWorkflowRequest lets the signed-in human edit a pending, unexpired Grimm workflow run
+// proposal's brief/input, summary, repo, and host before approving it.
+func (s *Service) UpdateWorkflowRequest(ctx context.Context, account int64, sessionID, proposalID string, edit WorkflowRequestEdit) error {
 	if !ValidID(sessionID) || !ValidID(proposalID) {
 		return ErrNotFound
 	}
-	input = strings.TrimSpace(input)
+	input := strings.TrimSpace(edit.Input)
+	summary := strings.TrimSpace(edit.Summary)
+	repo := strings.TrimSpace(edit.Repo)
+	hostFlag := strings.TrimSpace(edit.Host)
 	if input == "" || len(input) > workflow.MaxAPITextBytes {
 		return badRequest("run input must contain 1 to 1048576 bytes")
+	}
+	if len(summary) > 2000 {
+		return badRequest("summary is longer than 2000 bytes")
+	}
+	if strings.ContainsRune(input+summary+repo+hostFlag, 0) {
+		return badRequest("request fields cannot contain NUL characters")
 	}
 	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		sess, err := activeSession(ctx, tx, account, sessionID)
 		if err != nil {
 			return err
 		}
-		var status, op string
+		var status, op, curSummary, curHost, curRepo, wfName, defHost string
 		var expired bool
-		err = tx.QueryRow(ctx, `SELECT p.status, p.operation, p.expires_at <= $4
+		err = tx.QueryRow(ctx, `SELECT p.status, p.operation, p.expires_at <= $4,
+			p.summary, p.host, g.repo,
+			coalesce(p.before_state->>'name', ''),
+			coalesce(p.before_state->'definition'->>'host', '')
 			FROM grimm_workflow_runs g
 			JOIN workflow_proposals p ON p.id = g.proposal_id
 			WHERE g.session_id = $1 AND g.proposal_id = $2 AND p.account_id = $3
-			FOR UPDATE OF p`, sess.ID, proposalID, account, s.now()).Scan(&status, &op, &expired)
+			FOR UPDATE OF p`, sess.ID, proposalID, account, s.now()).Scan(
+			&status, &op, &expired, &curSummary, &curHost, &curRepo, &wfName, &defHost,
+		)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return refuse(404, "no such workflow request in this session")
 		}
@@ -562,13 +687,72 @@ func (s *Service) UpdateWorkflowRequestInput(ctx context.Context, account int64,
 		if status != "pending" || expired {
 			return conflict("cannot edit input: request is no longer pending")
 		}
-		if _, err := tx.Exec(ctx, `UPDATE workflow_proposals SET input = $2 WHERE id = $1`, proposalID, input); err != nil {
+
+		nextSummary := curSummary
+		if summary != "" {
+			nextSummary = summary
+		}
+		nextHost := curHost
+		if hostFlag != "" {
+			wfHost, err := chooseRunHost(ctx, tx, sess.Account, wfName, defHost, hostFlag, repo)
+			if err != nil {
+				return err
+			}
+			nextHost = chosenHost(wfHost, defHost)
+		}
+		nextRepo := curRepo
+		finalInput := input
+		if repo != "" {
+			nextRepo = repo
+			body := stripRepoPrefix(input)
+			if body == "" {
+				return badRequest("run input must contain 1 to 1048576 bytes")
+			}
+			finalInput = "Repo: " + repo + "\n\n" + body
+		}
+		if len(finalInput) > workflow.MaxAPITextBytes {
+			return badRequest("run input must contain 1 to 1048576 bytes")
+		}
+
+		if _, err := tx.Exec(ctx, `UPDATE workflow_proposals SET input = $2, summary = $3, host = $4 WHERE id = $1`,
+			proposalID, finalInput, nextSummary, nextHost); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE grimm_workflow_runs SET repo = $2 WHERE proposal_id = $1`, proposalID, nextRepo); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE grimm_workflow_prefills SET status = 'accepted', updated_at = $2
+			WHERE proposal_id = $1 AND target_kind = 'proposal' AND status = 'pending'`, proposalID, s.now()); err != nil {
 			return err
 		}
 		if err := event(ctx, tx, sess, "human", "workflow_input_edited", "info",
-			"Edited task input for pending workflow request "+shortID(proposalID),
+			"Edited pending workflow request "+shortID(proposalID),
 			map[string]string{"proposalId": proposalID}); err != nil {
 			return err
+		}
+		return notify(ctx, tx, sess.ID)
+	})
+}
+
+// DismissWorkflowPrefill lets the signed-in human dismiss a pending Grimm prefill suggestion.
+func (s *Service) DismissWorkflowPrefill(ctx context.Context, account int64, sessionID, prefillID string) error {
+	if !ValidID(sessionID) || !ValidID(prefillID) {
+		return ErrNotFound
+	}
+	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		sess, err := activeSession(ctx, tx, account, sessionID)
+		if err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `UPDATE grimm_workflow_prefills
+			SET status = 'dismissed', updated_at = $4
+			WHERE id = $1 AND session_id = $2 AND account_id = $3 AND status = 'pending'`,
+			prefillID, sess.ID, account, s.now())
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return refuse(404, "no pending prefill with id %s", prefillID)
 		}
 		return notify(ctx, tx, sess.ID)
 	})
@@ -865,10 +1049,10 @@ func workflowPeekText(ctx context.Context, tx pgx.Tx, sessionID, ref, agentFlag 
 // milestones, updating grimm_workflow_runs and queueing debounced "[Grimm update]" wakeups.
 func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Session) (bool, error) {
 	rows, err := tx.Query(ctx, `SELECT g.proposal_id::text, g.last_proposal_status, g.last_run_status, g.last_run_step, g.last_run_note,
-		g.last_queue_reason, g.last_back_event_id,
-		s.workflow_name, s.proposal_status, coalesce(s.run_id::text, ''), s.run_status, s.run_step, s.step_count, s.step_title, s.step_kind,
+		g.last_queue_reason, g.last_back_event_id, g.last_ask_event_id,
+		s.workflow_name, s.proposal_status, s.reject_reason, coalesce(s.run_id::text, ''), s.run_status, s.run_step, s.step_count, s.step_title, s.step_kind,
 		s.run_note, s.run_error, s.waiting_on,
-		s.queue_reason, s.ask_kind, s.last_back_event_id, s.last_back_reason, s.last_back_step, s.last_back_to_step,
+		s.queue_reason, s.ask_kind, s.ask_event_id, s.last_back_event_id, s.last_back_reason, s.last_back_step, s.last_back_to_step,
 		s.done_summary, s.deliverables
 		FROM grimm_workflow_runs g
 		JOIN grimm_workflow_run_status s ON s.proposal_id = g.proposal_id
@@ -882,12 +1066,15 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 		lastStep                            int
 		lastQueueReason                     string
 		lastBackEventID                     int64
-		wfName, propStatus, runID           string
+		lastAskEventID                      int64
+		wfName, propStatus, rejectReason    string
+		runID                               string
 		runStatus                           string
 		runStep, stepCount                  int
 		stepTitle, stepKind                 string
 		runNote, runError, waitingOn        string
 		queueReason, askKind                string
+		askEventID                          int64
 		backEventID                         int64
 		backReason                          string
 		backStep, backToStep                int
@@ -897,10 +1084,10 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (row, error) {
 		var x row
 		return x, r.Scan(&x.propID, &x.lastProp, &x.lastRun, &x.lastStep, &x.lastNote,
-			&x.lastQueueReason, &x.lastBackEventID,
-			&x.wfName, &x.propStatus, &x.runID, &x.runStatus, &x.runStep, &x.stepCount, &x.stepTitle, &x.stepKind,
+			&x.lastQueueReason, &x.lastBackEventID, &x.lastAskEventID,
+			&x.wfName, &x.propStatus, &x.rejectReason, &x.runID, &x.runStatus, &x.runStep, &x.stepCount, &x.stepTitle, &x.stepKind,
 			&x.runNote, &x.runError, &x.waitingOn,
-			&x.queueReason, &x.askKind, &x.backEventID, &x.backReason, &x.backStep, &x.backToStep,
+			&x.queueReason, &x.askKind, &x.askEventID, &x.backEventID, &x.backReason, &x.backStep, &x.backToStep,
 			&x.doneSummary, &x.deliverablesRaw)
 	})
 	if err != nil {
@@ -912,22 +1099,49 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 		backChanged := x.runID != "" && x.backEventID > x.lastBackEventID
 		queueReasonChanged := x.runID != "" && x.runStatus == "queued" && x.queueReason != x.lastQueueReason
 		dequeued := x.runID != "" && x.lastRun == "queued" && x.runStatus != "queued" && x.runStatus != ""
-		runChanged := x.runID != "" && (x.runStatus != x.lastRun || x.runStep != x.lastStep || (x.runStatus == "waiting" && x.runNote != x.lastNote) || backChanged || queueReasonChanged)
+		newAsk := x.runID != "" && x.runStatus == "waiting" && x.askEventID > 0 && x.askEventID > x.lastAskEventID
+		runChanged := x.runID != "" && (x.runStatus != x.lastRun || x.runStep != x.lastStep || (x.runStatus == "waiting" && (x.runNote != x.lastNote || newAsk)) || backChanged || queueReasonChanged)
 		if !propChanged && !runChanged {
 			continue
 		}
 		changed = true
+		nextAskID := x.lastAskEventID
+		if newAsk {
+			nextAskID = x.askEventID
+		}
 		if _, err := tx.Exec(ctx, `UPDATE grimm_workflow_runs
 			SET last_proposal_status = $2, last_run_status = $3, last_run_step = $4, last_run_note = $5,
-			    last_queue_reason = $6, last_back_event_id = $7
-			WHERE proposal_id = $1`, x.propID, x.propStatus, x.runStatus, x.runStep, x.runNote, x.queueReason, x.backEventID); err != nil {
+			    last_queue_reason = $6, last_back_event_id = $7, last_ask_event_id = $8
+			WHERE proposal_id = $1`, x.propID, x.propStatus, x.runStatus, x.runStep, x.runNote, x.queueReason, x.backEventID, nextAskID); err != nil {
 			return false, err
+		}
+
+		// Post an inline workflow_ask card in the Grimm thread whenever a linked run hits a new ask.
+		if newAsk {
+			ak := x.askKind
+			if ak == "" {
+				ak = "clarification"
+			}
+			askData := map[string]any{
+				"proposalId":   x.propID,
+				"runId":        x.runID,
+				"askEventId":   x.askEventID,
+				"askKind":      ak,
+				"workflowName": x.wfName,
+				"stepTitle":    x.stepTitle,
+			}
+			if _, err := threadRow(ctx, tx, sess, "workflow_ask", "intelligence", x.runNote, askData); err != nil {
+				return false, err
+			}
 		}
 
 		// Proposal decision wakeup (when rejected/expired/stale/withdrawn, or approved without run update below).
 		if propChanged && x.propStatus != "pending" && x.runID == "" {
 			sum := fmt.Sprintf("workflow %s %s", x.wfName, x.propStatus)
 			detail := fmt.Sprintf("Workflow request **%s** (proposal `%s`) was **%s**.", x.wfName, shortID(x.propID), x.propStatus)
+			if x.propStatus == "rejected" && strings.TrimSpace(x.rejectReason) != "" {
+				detail += " Reason: " + strings.TrimSpace(x.rejectReason)
+			}
 			if err := s.wake(ctx, tx, sess, "", sum, detail); err != nil {
 				return false, err
 			}
@@ -1020,11 +1234,11 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 			}
 			switch askKind {
 			case "signoff":
-				detail += "\n\n(The human must review and sign off in the browser; Grimm cannot approve sign-off.)"
+				detail += fmt.Sprintf("\n\n(The human must review and sign off in the browser; Grimm cannot approve sign-off. You may prefill a recommendation/note with `%s workflow prefill %s --recommend approve|send_back --note \"<why>\"`.)", ctlCmd, shortRun)
 			case "secret":
-				detail += "\n\n(The human must provide the secret in the browser; Grimm cannot supply secrets.)"
+				detail += fmt.Sprintf("\n\n(The human must provide the secret in the browser; Grimm cannot supply secrets. You may prefill an optional non-secret note with `%s workflow prefill %s --note \"<why>\"`.)", ctlCmd, shortRun)
 			default:
-				detail += fmt.Sprintf("\n\n(If you already have the answer or context from the human, reply with `%s workflow reply %s - <<'EOF'`; otherwise ask the human in this chat.)", ctlCmd, shortRun)
+				detail += fmt.Sprintf("\n\n(Grimm cannot answer workflow asks directly. Draft a suggested answer for the human with `%s workflow prefill %s --recommend answer - <<'EOF'` so they can review, edit, and send it inline.)", ctlCmd, shortRun)
 			}
 		case x.runStatus == "succeeded":
 			evKind = "workflow_succeeded"

@@ -28,6 +28,8 @@ func (a *app) grimmWorkflowRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /grimm_runs.js", grimmRunsScript)
 	mux.HandleFunc("GET /grimm_runs.css", grimmRunsStyle)
 	mux.HandleFunc("POST /api/grimm/sessions/{id}/workflow-requests/{pid}/input", a.write(a.grimmWorkflowInput))
+	mux.HandleFunc("PUT /api/grimm/sessions/{id}/workflow-requests/{pid}", a.write(a.grimmWorkflowEdit))
+	mux.HandleFunc("POST /api/grimm/sessions/{id}/workflow-prefills/{prefillId}/dismiss", a.write(a.grimmWorkflowPrefillDismiss))
 }
 
 // grimmWorkflowInput is POST /api/grimm/sessions/{id}/workflow-requests/{pid}/input {"input": "..."}.
@@ -45,6 +47,42 @@ func (a *app) grimmWorkflowInput(v viewer) http.HandlerFunc {
 			return
 		}
 		if err := a.grimm.UpdateWorkflowRequestInput(r.Context(), v.acct.ID, r.PathValue("id"), r.PathValue("pid"), req.Input); err != nil {
+			grimmError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+// grimmWorkflowEdit is PUT /api/grimm/sessions/{id}/workflow-requests/{pid} {"input", "summary", "repo", "host"}.
+// Browser-session only (a.write): lets the human edit the brief, summary, repo, and host of a
+// pending Grimm workflow run proposal inline before approving it.
+func (a *app) grimmWorkflowEdit(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req grimm.WorkflowRequestEdit
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, (1<<20)+8192))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			grimmError(w, &grimm.Error{Status: http.StatusBadRequest, Msg: "bad request: " + err.Error()})
+			return
+		}
+		if err := a.grimm.UpdateWorkflowRequest(r.Context(), v.acct.ID, r.PathValue("id"), r.PathValue("pid"), req); err != nil {
+			grimmError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+// grimmWorkflowPrefillDismiss is POST /api/grimm/sessions/{id}/workflow-prefills/{prefillId}/dismiss {}.
+// Browser-session only (a.write): lets the human dismiss a pending Grimm prefill suggestion.
+func (a *app) grimmWorkflowPrefillDismiss(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct{}
+		if !decodeGrimm(w, r, &req) {
+			return
+		}
+		if err := a.grimm.DismissWorkflowPrefill(r.Context(), v.acct.ID, r.PathValue("id"), r.PathValue("prefillId")); err != nil {
 			grimmError(w, err)
 			return
 		}

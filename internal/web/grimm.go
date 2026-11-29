@@ -440,7 +440,7 @@ func (a *app) grimmPage(v viewer) http.HandlerFunc {
 			"CurrentSandbox": cur.Sandbox, "CurrentSandboxStatus": cur.SandboxStatus, "CurrentSandboxImage": cur.SandboxImage,
 			"ActiveSessions": activeSessions, "EndedSessions": endedSessions, "Hosts": hosts,
 			"DefaultHost": defaultGrimmHost(hosts, a.cfg.GrimmDefaultHost), "OlderSQL": grimmOlderSQL, "DefaultCap": grimm.DefaultMaxWorkers, "CapLimit": grimm.MaxWorkersLimit,
-			"Dictation": dictationPath(a.cfg),
+			"Dictation": dictationPath(a.cfg), "SecretsConfigured": a.wf != nil && a.wf.SecretBox != nil,
 		}); err != nil {
 			log.Printf("grimm page: %v", err)
 		}

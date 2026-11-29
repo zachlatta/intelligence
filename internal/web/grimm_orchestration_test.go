@@ -115,9 +115,9 @@ func TestGrimmAgentLargePayloadMoveRunGuardAndRunPageAttribution(t *testing.T) {
 		t.Fatalf("run page missing Grimm input attribution")
 	}
 
-	// Verify grimm_runs.js includes inline reply UI and browser-only sign-off distinction.
+	// Verify grimm_runs.js includes inline reply, sign-off, secret, and prefill UI.
 	jsBody := get(t, h, "/grimm_runs.js", nil).Body.String()
-	for _, want := range []string{"gw-reply-area", "gw-guidance", "browser sign-off only", "/api/workflow-runs/"} {
+	for _, want := range []string{"gw-reply-area", "gw-guidance", "Approve sign-off", "gw-secret-input", "gw-prefill", "/api/workflow-runs/"} {
 		if !strings.Contains(jsBody, want) {
 			t.Errorf("grimm_runs.js missing %q", want)
 		}

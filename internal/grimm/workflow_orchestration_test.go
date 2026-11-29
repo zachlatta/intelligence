@@ -24,7 +24,7 @@ func TestPromptsWriteAndAutonomyContract(t *testing.T) {
 		"workflow events",
 		"workflow peek",
 		"workflow input",
-		"workflow reply",
+		"workflow prefill",
 		"workflow cancel",
 		"Repo:",
 	} {
@@ -260,15 +260,18 @@ func TestWorkflowOrchestrationVerbsGuardsAndRateLimit(t *testing.T) {
 		}
 	}
 
-	// Worker gets 403 on input, reply, cancel.
+	// Worker gets 403 on input, prefill, cancel (and reply is refused for all Grimm agents).
 	for _, sub := range []Call{
 		{Verb: "workflow", Args: []string{"input", runID}, Text: "hi"},
-		{Verb: "workflow", Args: []string{"reply", runID}, Text: "hi"},
+		{Verb: "workflow", Args: []string{"prefill", runID}, Text: "hi"},
 		{Verb: "workflow", Args: []string{"cancel", runID}, Reason: "stop"},
 	} {
 		if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "wrk-1", sub); err == nil || !strings.Contains(err.Error(), "only the Grimm manager") {
 			t.Fatalf("worker %v err = %v, want 403", sub.Args, err)
 		}
+	}
+	if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "wrk-1", Call{Verb: "workflow", Args: []string{"reply", runID}, Text: "hi"}); err == nil || !strings.Contains(err.Error(), "cannot reply") {
+		t.Fatalf("worker reply err = %v, want 403 refusal", err)
 	}
 
 	// Manager sends MaxGrimmInputsPerRun inputs -> all succeed; next hits 429 rate limit.
@@ -309,14 +312,24 @@ func TestWorkflowOrchestrationVerbsGuardsAndRateLimit(t *testing.T) {
 		t.Fatalf("input after human reset failed: %v", err)
 	}
 
-	// Clarification ask: manager can reply.
+	// Clarification ask: manager MUST be hard-refused on direct reply (human-only action),
+	// and can instead prefill a drafted suggestion for the human to review and send.
 	if _, err := wf.MoveRun(ctx, "host-1", runID, workflow.Move{Move: "ask", Note: "Which config file should I read?"}); err != nil {
 		t.Fatalf("ask clarification: %v", err)
 	}
 	if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{
 		Verb: "workflow", Args: []string{"reply", runID}, Text: "Use config/prod.yaml",
+	}); err == nil || !strings.Contains(err.Error(), "cannot reply") {
+		t.Fatalf("reply to clarification = %v, want 403 refusal", err)
+	}
+	if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{
+		Verb: "workflow", Args: []string{"prefill", runID}, Recommend: "answer", Text: "Use config/prod.yaml",
 	}); err != nil {
-		t.Fatalf("reply to clarification: %v", err)
+		t.Fatalf("prefill clarification: %v", err)
+	}
+	// Human replies from browser to advance the run to the next test case.
+	if err := wf.ReplyFromBrowser(ctx, r.acct, runID, "Use config/prod.yaml", false); err != nil {
+		t.Fatalf("human ReplyFromBrowser: %v", err)
 	}
 
 	// Secret ask: manager MUST be hard-refused with 403.
@@ -329,7 +342,7 @@ func TestWorkflowOrchestrationVerbsGuardsAndRateLimit(t *testing.T) {
 	}
 	if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{
 		Verb: "workflow", Args: []string{"reply", runID}, Text: "fake-secret",
-	}); err == nil || !strings.Contains(err.Error(), "secrets") {
+	}); err == nil || !strings.Contains(err.Error(), "cannot reply") {
 		t.Fatalf("reply to secret ask = %v, want 403 refusal", err)
 	}
 
@@ -337,7 +350,7 @@ func TestWorkflowOrchestrationVerbsGuardsAndRateLimit(t *testing.T) {
 	r.exec(`UPDATE workflow_runs SET status = 'waiting', step = 1, note = 'Approve release?' WHERE id = $1`, runID)
 	if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{
 		Verb: "workflow", Args: []string{"reply", runID}, Text: "Approved!",
-	}); err == nil || !strings.Contains(err.Error(), "sign-off") {
+	}); err == nil || !strings.Contains(err.Error(), "cannot reply") {
 		t.Fatalf("reply on sign-off = %v, want 403 refusal", err)
 	}
 	r.exec(`UPDATE workflow_runs SET status = 'running', step = 1 WHERE id = $1`, runID)

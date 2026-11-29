@@ -1730,6 +1730,7 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 		if hasPendingSecrets {
 			return forbidden("Grimm cannot reply to an ask requesting secrets; the human must store secrets in the browser")
 		}
+		return forbidden("Grimm cannot send answers to workflow asks directly; use prefill to draft a suggestion for the human to review and send in the browser")
 	}
 	if stepRequiresHumanSignoff(r) {
 		if actor.KeyID != "" {
