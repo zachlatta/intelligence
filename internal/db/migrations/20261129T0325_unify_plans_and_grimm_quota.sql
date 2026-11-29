@@ -1,12 +1,23 @@
--- Unify plan auth, headroom, and eligibility across the Plans page, model groups, and Grimm.
+-- Unify plan auth, headroom/pace, disabled providers, and eligibility across the Plans page,
+-- model groups, workflows, and Grimm.
 --
 -- 1. plan_host_auth exposes per-host `switchable` (Claude cswap slot on that host, never
---    `claude_cli` and never borrowing another host's slot from usage_accounts).
--- 2. model_group_candidates joins plan_host_auth instead of re-deriving active/switchable/broken
---    state inline, and computes expected_remaining_pct once alongside score.
--- 3. grimm_quota reads expected_remaining_pct and host_auth_status directly from
---    model_group_candidates (without re-joining usage_current) and filters out providers disabled
---    in provider_plan_settings, matching the Plans page.
+--    `claude_cli` and never borrowing another host's slot from usage_accounts). On a cswap host a
+--    standby Claude login reports status='standby', switchable=true -> 'Needs login switch'; on a
+--    claude_cli host it reports switchable=false -> 'Inactive login'.
+-- 2. usage_pace is the single SQL formula for expected remaining % (window_left_pct) and headroom
+--    (pace), including rolling-window forward-reset detection and greatest(..., 0) clamping. Both
+--    the Plans page (plans.List) and model_group_candidates/grimm_quota read from usage_pace.
+-- 3. model_group_candidates joins plan_host_auth and usage_pace instead of re-deriving
+--    active/switchable/broken state or rolling-window pace inline. Windows without a fresh
+--    usage_pace row (stale > 15m, elapsed, missing resets_at, or unknown window_seconds <= 0 such
+--    as non-weekly/non-5h Antigravity buckets) remain ineligible ('Meter unknown or stale') so
+--    automated hiring never dispatches work on an unpaced or stale meter.
+-- 4. grimm_quota reads expected_remaining_pct, needs_switch, and host_auth_status directly from
+--    model_group_candidates (without re-joining usage_current) and filters out both providers
+--    disabled in provider_plan_settings and non-subscription providers Grimm never hires
+--    (copilot, opencode, pi, omp). Grimm intentionally skips needs_switch logins rather than
+--    switching the host's shared cswap slot during a hire.
 
 CREATE OR REPLACE VIEW plan_host_auth WITH (security_invoker = true) AS
 WITH latest_active AS (
@@ -60,6 +71,34 @@ LEFT JOIN LATERAL (
 ) li ON true
 WHERE s.account <> '';
 
+CREATE OR REPLACE VIEW usage_pace WITH (security_invoker = true) AS
+SELECT c.*,
+       expected.window_left_pct,
+       c.remaining_pct - expected.window_left_pct AS pace
+FROM usage_current c
+LEFT JOIN LATERAL (
+    SELECT r.resets_at, r.last_observed, r.used_pct
+    FROM usage_readings r
+    WHERE r.provider = c.provider AND r.account = c.account AND r.window_id = c.window_id
+      AND r.last_observed < c.last_observed
+    ORDER BY r.first_observed DESC LIMIT 1
+) prior ON true
+CROSS JOIN LATERAL (
+    SELECT CASE
+        -- When an in-progress window's reset moves forward between readings, its deadline is
+        -- rolling rather than fixed: compare remaining headroom directly (expected = 0).
+        WHEN c.used_pct > 0 AND prior.used_pct > 0
+          AND extract(epoch FROM c.resets_at - c.last_observed) < c.window_seconds - 60
+          AND extract(epoch FROM prior.resets_at - prior.last_observed) < c.window_seconds - 60
+          AND prior.last_observed >= c.last_observed - interval '15 minutes'
+          AND prior.resets_at > c.last_observed
+          AND c.resets_at > prior.resets_at + interval '1 minute'
+        THEN 0::numeric
+        ELSE 100 * extract(epoch FROM greatest(c.resets_at - now(), interval '0')) / c.window_seconds
+    END AS window_left_pct
+) expected
+WHERE c.window_seconds > 0 AND c.resets_at IS NOT NULL AND NOT c.elapsed;
+
 DROP VIEW grimm_quota;
 DROP VIEW model_group_candidates;
 
@@ -102,7 +141,7 @@ WITH pooled AS (
                            AND p.id=m.model AND ((cardinality(p.thinking)=0 AND m.thinking='') OR m.thinking=ANY(p.thinking))) THEN 'Model or thinking unavailable'
           WHEN standing.broken THEN 'Login broken'
           WHEN NOT standing.active AND NOT standing.switchable THEN 'Inactive login'
-          WHEN c.remaining_pct IS NULL OR c.stale OR c.window_seconds IS NULL OR c.window_seconds<=0 OR c.resets_at IS NULL THEN 'Meter unknown or stale'
+          WHEN c.remaining_pct IS NULL OR c.stale OR up.window_left_pct IS NULL THEN 'Meter unknown or stale'
           WHEN limits.fable AND (shared.remaining_pct IS NULL OR shared.stale OR shared.resets_at IS NULL
                                OR scoped.remaining_pct IS NULL OR scoped.stale OR scoped.resets_at IS NULL) THEN 'Fable or shared weekly meter unknown or stale'
           WHEN headroom.remaining_pct <= 5 THEN 'Quota reserve'
@@ -120,29 +159,19 @@ WITH pooled AS (
  JOIN host_keys k ON k.account_id=m.account_id JOIN hosts h ON h.name=k.host
  LEFT JOIN plan_host_auth pha ON pha.host=h.name AND pha.provider=m.provider AND pha.account=m.login
  LEFT JOIN usage_current c ON c.provider=m.provider AND c.account=m.login AND c.window_id=m.long_window
- LEFT JOIN LATERAL (
-   SELECT r.resets_at, r.last_observed, r.used_pct
-   FROM usage_readings r
-   WHERE r.provider=c.provider AND r.account=c.account AND r.window_id=c.window_id
-     AND r.last_observed < c.last_observed
-   ORDER BY r.first_observed DESC LIMIT 1
- ) prior ON true
+ LEFT JOIN usage_pace up ON up.provider=m.provider AND up.account=m.login AND up.window_id=m.long_window
  CROSS JOIN LATERAL (SELECT m.provider='claude' AND m.model LIKE 'claude-fable-%' AS fable) limits
  LEFT JOIN usage_current shared ON limits.fable AND shared.provider=m.provider AND shared.account=m.login AND shared.window_id='7d'
  LEFT JOIN usage_current scoped ON limits.fable AND scoped.provider=m.provider AND scoped.account=m.login AND scoped.window_id='fable/7d'
  CROSS JOIN LATERAL (SELECT least(c.remaining_pct, shared.remaining_pct, scoped.remaining_pct) AS remaining_pct) headroom
  CROSS JOIN LATERAL (
    SELECT CASE
-     WHEN c.resets_at IS NULL THEN NULL
-     WHEN (m.eligible_until IS NULL OR m.eligible_until >= c.resets_at)
-       AND c.used_pct > 0 AND prior.used_pct > 0
-       AND extract(epoch FROM c.resets_at - c.last_observed) < c.window_seconds - 60
-       AND extract(epoch FROM prior.resets_at - prior.last_observed) < c.window_seconds - 60
-       AND prior.last_observed >= c.last_observed - interval '15 minutes'
-       AND prior.resets_at > c.last_observed
-       AND c.resets_at > prior.resets_at + interval '1 minute'
-     THEN 0::double precision
-     ELSE 100 * extract(epoch FROM greatest(least(c.resets_at, m.eligible_until) - now(), interval '0')) / nullif(c.window_seconds, 0)
+     WHEN up.window_left_pct IS NULL THEN NULL
+     -- When the plan's eligible_until expires before the window resets, cap the remaining
+     -- horizon at eligible_until so expiring quota is spent before the plan ends.
+     WHEN m.eligible_until IS NOT NULL AND m.eligible_until < c.resets_at
+       THEN 100 * extract(epoch FROM greatest(m.eligible_until - now(), interval '0')) / nullif(c.window_seconds, 0)
+     ELSE up.window_left_pct
    END AS pct
  ) expected
  CROSS JOIN LATERAL (SELECT
@@ -171,6 +200,7 @@ CROSS JOIN LATERAL (
     FROM model_group_candidates c
     WHERE c.account_id = s.account_id AND c.host = s.host
       AND NOT EXISTS (SELECT 1 FROM provider_plan_settings ps WHERE ps.provider = c.provider AND NOT ps.enabled)
+      AND c.provider NOT IN ('copilot', 'opencode', 'pi', 'omp')
     ORDER BY c.provider, c.model, c.thinking, c.login, c.long_window, c.eligible DESC, c.score DESC NULLS LAST
 ) c
 CROSS JOIN LATERAL (

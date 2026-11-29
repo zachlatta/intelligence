@@ -108,7 +108,7 @@ func (s *Service) CreateSession(ctx context.Context, account int64, n NewSession
 	var id string
 	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		if n.ManagerProvider != "" {
-			disabled, err := plans.DisabledProviders(ctx, tx)
+			disabled, err := plans.GrimmDisabledProviders(ctx, tx)
 			if err != nil {
 				return err
 			}

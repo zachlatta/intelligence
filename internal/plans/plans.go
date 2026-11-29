@@ -1,13 +1,27 @@
-// Package plans is the single source of truth for reading subscription plans, per-host login
-// authentication status, disabled providers, and host/session quota candidates from Postgres.
-// The Plans page (internal/fleet, internal/web), Grimm (internal/grimm), and workflow model
-// suggestions (internal/workflow) all read through these queries and views.
+// Package plans is the shared query layer for reading subscription plans, per-host login
+// authentication status, disabled providers, and Grimm session quota candidates from Postgres.
+//
+// The Plans page (internal/fleet, internal/web) and Grimm (internal/grimm, internal/web) both
+// read from the same underlying SQL views: usage_current, usage_pace (single headroom/pace
+// formula including rolling-window detection), plan_host_auth (per-host active/switchable/broken
+// status), model_group_candidates, and grimm_quota.
+//
+// Chosen behavior where surfaces previously disagreed:
+//   - Unpaced or stale meters (stale > 15m, elapsed, missing resets_at, or unknown
+//     window_seconds <= 0 such as non-weekly/non-5h Antigravity buckets) have no usage_pace row
+//     (Pace == nil on the Plans page) and are ineligible ("Meter unknown or stale") in
+//     model_group_candidates and grimm_quota.
+//   - A Claude login in a cswap standby slot reports status="standby", switchable=true
+//     ("Needs login switch"); a non-cswap claude_cli host reports switchable=false
+//     ("Inactive login"). Grimm intentionally skips needs_switch logins on hire rather than
+//     switching the host's shared cswap slot.
 package plans
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -16,6 +30,32 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/usage"
 )
+
+// unsupportedGrimmProviders are non-subscription Paseo providers that Grimm never picks or offers,
+// kept separate from provider_plan_settings (which governs subscription plans such as gemini/muse).
+var unsupportedGrimmProviders = []string{"copilot", "opencode", "pi", "omp"}
+
+// IsUnsupportedGrimmProvider reports whether provider is a non-subscription provider Grimm never uses.
+func IsUnsupportedGrimmProvider(provider string) bool {
+	return IsDisabled(unsupportedGrimmProviders, provider)
+}
+
+// GrimmDisabledProviders returns the union of provider_plan_settings disabled providers and
+// non-subscription providers that Grimm never picks or offers.
+func GrimmDisabledProviders(ctx context.Context, q Querier) ([]string, error) {
+	disabled, err := DisabledProviders(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	out := slices.Clone(disabled)
+	for _, p := range unsupportedGrimmProviders {
+		if !IsDisabled(out, p) {
+			out = append(out, p)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
 
 // Querier is the pgx query interface implemented by *pgxpool.Pool and pgx.Tx.
 type Querier interface {
@@ -104,15 +144,16 @@ type Plan struct {
 
 // PlanWindow is a window's latest value (usage_current, usage_pace).
 type PlanWindow struct {
-	ID           string    `json:"id"`
-	Seconds      int       `json:"seconds,omitempty"`
-	UsedPct      float64   `json:"usedPct"`
-	RemainingPct *float64  `json:"remainingPct"` // nil once the window has reset
-	ResetsAt     time.Time `json:"resetsAt,omitzero"`
-	Elapsed      bool      `json:"elapsed"`
-	Stale        bool      `json:"stale"`
-	LastObserved time.Time `json:"lastObserved"`
-	Pace         *float64  `json:"pace,omitempty"` // % left minus % of the window to run
+	ID            string    `json:"id"`
+	Seconds       int       `json:"seconds,omitempty"`
+	UsedPct       float64   `json:"usedPct"`
+	RemainingPct  *float64  `json:"remainingPct"` // nil once the window has reset
+	ResetsAt      time.Time `json:"resetsAt,omitzero"`
+	Elapsed       bool      `json:"elapsed"`
+	Stale         bool      `json:"stale"`
+	LastObserved  time.Time `json:"lastObserved"`
+	WindowLeftPct *float64  `json:"windowLeftPct,omitempty"` // expected % remaining (usage_pace.window_left_pct)
+	Pace          *float64  `json:"pace,omitempty"`          // % left minus expected % remaining (usage_pace.pace)
 }
 
 // View is every enabled login's plan, and the hosts whose read of a provider failed lately.
@@ -155,7 +196,7 @@ func List(ctx context.Context, q Querier) (View, error) {
 	}
 
 	rows, err = q.Query(ctx, `SELECT c.provider, c.account, c.window_id, coalesce(c.window_seconds, 0), c.used_pct, c.remaining_pct,
-		c.resets_at, c.elapsed, c.stale, c.last_observed, p.pace
+		c.resets_at, c.elapsed, c.stale, c.last_observed, p.window_left_pct, p.pace
 		FROM usage_current c LEFT JOIN usage_pace p USING (provider, account, window_id)`)
 	if err != nil {
 		return v, err
@@ -164,7 +205,7 @@ func List(ctx context.Context, q Querier) (View, error) {
 		var prov, acct string
 		var w PlanWindow
 		var reset *time.Time
-		if err := rows.Scan(&prov, &acct, &w.ID, &w.Seconds, &w.UsedPct, &w.RemainingPct, &reset, &w.Elapsed, &w.Stale, &w.LastObserved, &w.Pace); err != nil {
+		if err := rows.Scan(&prov, &acct, &w.ID, &w.Seconds, &w.UsedPct, &w.RemainingPct, &reset, &w.Elapsed, &w.Stale, &w.LastObserved, &w.WindowLeftPct, &w.Pace); err != nil {
 			rows.Close()
 			return v, err
 		}

@@ -14,10 +14,12 @@ import (
 )
 
 // The balancer picks a plan for each hire from Intelligence's own: the account's model groups,
-// scored on the session's host by model_group_candidates (headroom against time to reset, with
-// the same eligibility gates and plan_host_auth status that Plans and workflows get). grimm_quota
-// adds Grimm's spread penalty for the session's live workers on the same login and window, and
-// Grimm's role policy below decides which entries a role may use.
+// scored on the session's host by model_group_candidates (using usage_pace for headroom against
+// time to reset and plan_host_auth for per-host login status, matching the Plans page and
+// workflows). grimm_quota adds Grimm's spread penalty for the session's live workers on the same
+// login and window, and Grimm's role policy below decides which entries a role may use.
+// Grimm intentionally skips needs_switch (cswap standby) entries rather than switching the host's
+// shared Claude login during a hire.
 
 // Candidate is one plan entry the balancer can hire on: a grimm_quota row (via internal/plans),
 // judged for a role.
@@ -109,6 +111,8 @@ func Judge(role string, cands []Candidate, avoidVendors []string) []Candidate {
 		vendor := Vendor(c.Provider, c.Model)
 		why := ""
 		switch {
+		case plans.IsUnsupportedGrimmProvider(c.Provider):
+			why = "Provider disabled"
 		case p.Providers != nil && !slices.Contains(p.Providers, c.Provider):
 			why = p.Reason
 		case p.Pinned[c.Provider] != "" && p.Pinned[c.Provider] != c.Model:
@@ -209,7 +213,7 @@ func pick(ctx context.Context, tx pgx.Tx, s Session, role, prefer string) (Candi
 	}
 	if prefer = strings.ToLower(strings.TrimSpace(prefer)); prefer != "" {
 		prov, model, _ := strings.Cut(prefer, "/")
-		disabled, err := plans.DisabledProviders(ctx, tx)
+		disabled, err := plans.GrimmDisabledProviders(ctx, tx)
 		if err != nil {
 			return Candidate{}, err
 		}
@@ -283,7 +287,7 @@ func pickManager(ctx context.Context, tx pgx.Tx, s Session) (Candidate, error) {
 		}
 		return c, nil
 	}
-	disabled, err := plans.DisabledProviders(ctx, tx)
+	disabled, err := plans.GrimmDisabledProviders(ctx, tx)
 	if err != nil {
 		return Candidate{}, err
 	}
