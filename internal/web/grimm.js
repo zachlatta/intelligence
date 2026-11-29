@@ -1212,15 +1212,12 @@ function connect(resumeId) {
   const qs = resumeId ? `?lastEventId=${encodeURIComponent(resumeId)}` : "";
   const es = new EventSource(`/api/grimm/sessions/${S.id}/stream${qs}`);
   S.es = es;
-  const conn = $("#g-conn");
   const hdrBar = $(".g-bar");
   const track = (e) => { if (e && e.lastEventId) S.lastEventId = e.lastEventId; };
   es.onopen = () => {
-    if (conn) { conn.classList.add("on"); conn.title = "Live connection"; conn.setAttribute("aria-label", "Live"); }
     if (hdrBar) hdrBar.classList.remove("is-disconnected");
   };
   es.onerror = () => {
-    if (conn) { conn.classList.remove("on"); conn.title = "Reconnecting…"; conn.setAttribute("aria-label", "Reconnecting"); }
     if (hdrBar) hdrBar.classList.add("is-disconnected");
   };
   es.addEventListener("state", (e) => {

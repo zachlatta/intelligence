@@ -222,6 +222,17 @@ func TestGrimmSingleRowHeaderAndComposerMicOrder(t *testing.T) {
 		t.Errorf("Grimm page should fold #g-hint into the textarea placeholder")
 	}
 
+	// The connection state shows on the header (.g-bar.is-disconnected), so there is no
+	// always-hidden #g-conn dot left behind, and no rule for the old plan footer.
+	if strings.Contains(page, `id="g-conn"`) {
+		t.Errorf("Grimm header still carries the always-hidden #g-conn dot")
+	}
+	for _, f := range []string{"grimm.css", "grimm.js"} {
+		if src := readWebFile(t, f); strings.Contains(src, "g-conn") || strings.Contains(src, "g-q-foot") {
+			t.Errorf("%s still references the removed g-conn dot or g-q-foot plan footer", f)
+		}
+	}
+
 	// Composer action order: attach -> stop -> send -> mic (right-most).
 	actionsStart := strings.Index(page, `id="g-actions"`)
 	if actionsStart < 0 {
