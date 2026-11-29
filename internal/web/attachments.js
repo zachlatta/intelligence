@@ -1,6 +1,16 @@
 // Shared file and image picker for workflow tasks, replies, and agent-session prompts.
 // Upload only on submit; previews stay local until then. Keep IDs after failed submits.
-function imageAttachments(text, zone = text.closest('form') || text.parentElement, options = {}) {
+/**
+ * A picked file, and its attachment reference once uploaded.
+ * @typedef {{ file: File, name: string, url: string, isImage: boolean, reference?: string }} PickedFile
+ */
+/**
+ * @param {HTMLElement} text the box the files go with (pasting into it attaches)
+ * @param {HTMLElement} [zone] where files can be dropped
+ * @param {{ panel?: HTMLElement, action?: HTMLElement | null }} [options] panel: where the previews go;
+ *   action: where the Attach button goes
+ */
+function imageAttachments(text, zone = /** @type {HTMLElement} */ (text.closest('form') || text.parentElement), options = {}) {
   const imageTypes = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
   const panel = options.panel || document.createElement('div');
   panel.className = 'attachments';
@@ -19,19 +29,20 @@ function imageAttachments(text, zone = text.closest('form') || text.parentElemen
   const actions = document.createElement('span'); actions.className = 'attachment-actions'; actions.append(pick, input, hint);
   panel.append(previews, error);
   if (options.action) options.action.append(actions); else { panel.prepend(actions); if (!options.panel) text.after(panel); }
-  let files = [], busy = false, disabled = false;
-  const warn = msg => { error.textContent = msg; };
-  const fileBadge = name => {
+  let files = /** @type {PickedFile[]} */ ([]), busy = false, disabled = false;
+  const warn = (/** @type {string} */ msg) => { error.textContent = msg; };
+  const fileBadge = (/** @type {string} */ name) => {
     const dot = name.lastIndexOf('.');
     const ext = dot > 0 ? name.slice(dot + 1).replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 4) : '';
     return ext || 'FILE';
   };
-  const fileName = file => {
+  const fileName = (/** @type {File} */ file) => {
     const raw = (file.name || '').trim();
     if (raw) return raw;
-    const ext = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' }[file.type];
+    const ext = /** @type {Record<string, string>} */ ({ 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' })[file.type];
     return ext ? 'pasted-image.' + ext : 'pasted-file';
   };
+  /** @param {FileList | File[]} incoming */
   function add(incoming) {
     if (busy || disabled) return;
     warn('');
@@ -58,27 +69,31 @@ function imageAttachments(text, zone = text.closest('form') || text.parentElemen
       preview.append(thumb, name, remove); previews.append(preview); files.push(item);
     }
   }
-  const clipboardFiles = cd => {
+  /** @returns {FileList | File[]} */
+  const clipboardFiles = (/** @type {DataTransfer | null} */ cd) => {
     if (!cd) return [];
     if (cd.files && cd.files.length) return cd.files;
-    if (cd.items) return Array.from(cd.items).filter(i => i.kind === 'file').map(i => i.getAsFile()).filter(Boolean);
+    if (cd.items) return /** @type {File[]} */ (Array.from(cd.items).filter(i => i.kind === 'file').map(i => i.getAsFile()).filter(Boolean));
     return [];
   };
   pick.onclick = () => input.click();
-  input.onchange = () => { add(input.files); input.value = ''; };
-  zone.addEventListener('dragover', e => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); zone.classList.add('dropping'); } });
-  zone.addEventListener('dragleave', e => { if (!zone.contains(e.relatedTarget)) zone.classList.remove('dropping'); });
-  zone.addEventListener('drop', e => { zone.classList.remove('dropping'); if (e.dataTransfer.files.length) { e.preventDefault(); add(e.dataTransfer.files); } });
+  // a file input always has a file list; drag events always carry their data
+  input.onchange = () => { add(/** @type {FileList} */ (input.files)); input.value = ''; };
+  zone.addEventListener('dragover', e => { if (/** @type {DataTransfer} */ (e.dataTransfer).types.includes('Files')) { e.preventDefault(); zone.classList.add('dropping'); } });
+  zone.addEventListener('dragleave', e => { if (!zone.contains(/** @type {Node | null} */ (e.relatedTarget))) zone.classList.remove('dropping'); });
+  zone.addEventListener('drop', e => { zone.classList.remove('dropping'); if (/** @type {DataTransfer} */ (e.dataTransfer).files.length) { e.preventDefault(); add(/** @type {DataTransfer} */ (e.dataTransfer).files); } });
   text.addEventListener('paste', e => { const pasted = clipboardFiles(e.clipboardData); if (pasted.length) { e.preventDefault(); add(pasted); } });
   window.addEventListener('pagehide', () => files.forEach(f => { if (f.url) URL.revokeObjectURL(f.url); }));
   return {
     hasImages: () => files.length > 0,
     hasFiles: () => files.length > 0,
+    /** @param {boolean} value */
     setDisabled(value) { disabled = value; pick.disabled = value; previews.querySelectorAll('button').forEach(b => b.disabled = value); },
     clear() {
       files.forEach(f => { if (f.url) URL.revokeObjectURL(f.url); }); files = [];
       previews.replaceChildren(); input.value = ''; warn('');
     },
+    /** @param {string} value the text to send; returns it with the uploaded files' references appended */
     async prompt(value) {
       if (busy) throw new Error('Files are still uploading.');
       busy = true; pick.disabled = true; warn('');
@@ -87,7 +102,7 @@ function imageAttachments(text, zone = text.closest('form') || text.parentElemen
           if (item.reference) continue;
           const data = await new Promise((resolve, reject) => {
             const reader = new FileReader(); reader.onerror = () => reject(new Error('Could not read file.'));
-            reader.onload = () => resolve(reader.result.split(',')[1]); reader.readAsDataURL(item.file);
+            reader.onload = () => resolve(/** @type {string} */ (reader.result).split(',')[1]); reader.readAsDataURL(item.file);
           });
           const res = await fetch('/api/attachments', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: item.name, data }) });
           if (!res.ok) throw new Error(await res.text());

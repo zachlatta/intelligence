@@ -1,5 +1,6 @@
-// Type-checks the browser scripts in internal/web with TypeScript 7 (checkJs, loose mode) and
-// holds the remaining errors to a shrinking baseline.
+// Type-checks the browser scripts in internal/web with TypeScript 7 (checkJs) and holds the
+// remaining loose-mode errors to a shrinking baseline. The files tsconfig.strict.json lists are
+// also checked in strict mode, where any error fails: they have no baseline.
 //
 //   bun scripts/typecheck.mjs            check: fail on any error not in the baseline, and on a
 //                                        baselined error that is gone (shrink the baseline)
@@ -16,8 +17,10 @@ import { fileURLToPath } from "node:url";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const tsc = join(root, "node_modules", "typescript", "bin", "tsc");
 const baselinePath = join(root, "internal", "web", "typecheck-baseline.json");
-// One project per global environment: pages get the DOM, the service worker gets webworker.
+// One loose project per global environment: pages get the DOM, the service worker gets webworker.
 const projects = ["tsconfig.json", "tsconfig.sw.json"];
+// Strict projects: files that are clean under `strict` and must stay so. No baseline covers them.
+const strictProjects = ["tsconfig.strict.json"];
 const update = process.argv.includes("--update");
 
 const errorLine = /^(.+?)\((\d+),(\d+)\): error (TS\d+): (.*)$/;
@@ -36,24 +39,32 @@ function run(project) {
   }
 }
 
-const errors = []; // { key, text }
-for (const project of projects) {
+// check runs one project and returns its errors; a failure without file errors is a broken
+// config or install, never a pass.
+function check(project) {
   const { output, failed } = run(project);
-  const lines = output.split("\n");
-  let parsed = 0;
-  for (const line of lines) {
+  const found = []; // { key, text }
+  for (const line of output.split("\n")) {
     const m = errorLine.exec(line);
     if (!m) continue;
-    parsed++;
     const [, file, , , code, message] = m;
-    errors.push({ key: `${file.replaceAll("\\", "/")}: ${code}: ${message}`, text: line });
+    found.push({ key: `${file.replaceAll("\\", "/")}: ${code}: ${message}`, text: line });
   }
-  // A failure without file errors is a broken config or install, never a pass.
-  if (failed && parsed === 0) {
+  if (failed && found.length === 0) {
     console.error(`typecheck: tsc -p ${project} failed:\n${output}`);
     process.exit(2);
   }
+  return found;
 }
+
+const strictErrors = strictProjects.flatMap(check);
+if (strictErrors.length > 0) {
+  console.error("typecheck: strict-mode errors in files tsconfig.strict.json lists (no baseline covers them; fix them):");
+  for (const { text } of strictErrors) console.error("  " + text);
+  process.exit(1);
+}
+
+const errors = projects.flatMap(check); // { key, text }
 
 const current = {};
 for (const { key } of errors) current[key] = (current[key] ?? 0) + 1;
@@ -104,4 +115,4 @@ if (fixed.length > 0) {
   process.exit(1);
 }
 
-console.log(`typecheck: ok (${total(current)} baselined errors left)`);
+console.log(`typecheck: ok (strict files clean; ${total(current)} baselined errors left)`);

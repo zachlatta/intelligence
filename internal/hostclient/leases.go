@@ -1,0 +1,121 @@
+package hostclient
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/zachlatta/intelligence/internal/devboxsecrets"
+)
+
+// LeaseSync keeps a devbox's leased subscription credentials (internal/subbroker) current in its
+// RAM-only directory: every interval it asks the server what it may hold and writes exactly that,
+// so a refreshed token arrives within a minute and a revoked lease is wiped. It never refreshes.
+type LeaseSync struct {
+	Dir   devboxsecrets.Dir
+	Fetch func(context.Context) ([]devboxsecrets.Lease, error)
+	// Changed runs after the files change (a new token, a lease added or ended), to send a fresh
+	// usage read so the server knows the devbox's logins.
+	Changed func(context.Context)
+	Every   time.Duration // default 1m
+	Logf    func(format string, args ...any)
+}
+
+// SyncOnce fetches the leases and applies them. A failed fetch changes nothing: the files the
+// devbox holds stay good until their tokens end.
+func (s *LeaseSync) SyncOnce(ctx context.Context) error {
+	ls, err := s.Fetch(ctx)
+	if err != nil {
+		return err
+	}
+	changed, err := s.Dir.Apply(ls, time.Now())
+	if err != nil {
+		return err
+	}
+	if changed && s.Changed != nil {
+		s.Changed(ctx)
+	}
+	return nil
+}
+
+// Run syncs until ctx ends.
+func (s *LeaseSync) Run(ctx context.Context) {
+	every := s.Every
+	if every == 0 {
+		every = time.Minute
+	}
+	logf := s.Logf
+	if logf == nil {
+		logf = log.Printf
+	}
+	lastErr := ""
+	for ctx.Err() == nil {
+		err := s.SyncOnce(ctx)
+		if msg := fmt.Sprint(err); err != nil && msg != lastErr && ctx.Err() == nil {
+			logf("credential leases: %v", err)
+			lastErr = msg
+		} else if err == nil {
+			lastErr = ""
+		}
+		sleep(ctx, every)
+	}
+}
+
+// FetchLeases asks the server for this host's leases (POST /api/broker/leases/sync) with its key.
+func FetchLeases(client *http.Client, server string, keys *Keys) func(context.Context) ([]devboxsecrets.Lease, error) {
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	}
+	return func(ctx context.Context) ([]devboxsecrets.Lease, error) {
+		key, err := keys.Key(ctx)
+		if err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(server, "/")+"/api/broker/leases/sync", bytes.NewReader([]byte("{}")))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+key)
+		res, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer res.Body.Close()
+		body, _ := io.ReadAll(io.LimitReader(res.Body, 4<<20))
+		if res.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("lease sync: %s", res.Status)
+		}
+		var out struct {
+			Leases *[]devboxsecrets.Lease `json:"leases"`
+		}
+		if err := json.Unmarshal(body, &out); err != nil || out.Leases == nil {
+			return nil, fmt.Errorf("lease sync: unreadable answer")
+		}
+		return *out.Leases, nil
+	}
+}
+
+// SwitchWithLeases is switch_login for a host that may hold leases: a leased Claude login is
+// switched in its RAM directory; anything else goes to fallback (cswap).
+func SwitchWithLeases(dir devboxsecrets.Dir, fallback func(ctx context.Context, provider, login string) (int, error)) func(ctx context.Context, provider, login string) (int, error) {
+	return func(ctx context.Context, provider, login string) (int, error) {
+		if provider == "claude" {
+			if st, ok, err := dir.State(); err == nil && ok {
+				for _, l := range st.Leases {
+					if l.Provider == "claude" {
+						return dir.SwitchClaude(login)
+					}
+				}
+			}
+		}
+		return fallback(ctx, provider, login)
+	}
+}

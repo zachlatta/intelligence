@@ -455,3 +455,20 @@ func TestSecretsKeyConfig(t *testing.T) {
 		t.Fatalf("a 32-byte key: %v %v", c.SecretBox, err)
 	}
 }
+
+// A devbox's leased credentials live in /run/devbox-secrets unless HOST_BROKER_SECRETS_DIR says
+// otherwise ("off": none). runHost syncs leases only when the directory exists.
+func TestHostConfigBrokerDir(t *testing.T) {
+	h := func() (string, error) { return "h", nil }
+	c, _ := hostConfig(env(map[string]string{"HOST_SERVER": "https://x"}), h)
+	if c.BrokerDir != "/run/devbox-secrets" {
+		t.Errorf("default %q", c.BrokerDir)
+	}
+	c, _ = hostConfig(env(map[string]string{"HOST_SERVER": "https://x", "HOST_BROKER_SECRETS_DIR": "off"}), h)
+	if c.BrokerDir != "" {
+		t.Errorf("off: %q", c.BrokerDir)
+	}
+	if _, err := hostConfig(env(map[string]string{"HOST_SERVER": "https://x", "HOST_BROKER_SECRETS_DIR": "relative"}), h); err == nil {
+		t.Error("a relative HOST_BROKER_SECRETS_DIR was taken")
+	}
+}

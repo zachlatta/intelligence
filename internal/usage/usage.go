@@ -25,6 +25,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/devboxsecrets"
 )
 
 // Providers.
@@ -42,6 +44,10 @@ const (
 	AuthCodex       = "codex_auth"
 	AuthMuse        = "muse_cli"
 	AuthAntigravity = "agy_cli"
+	// AuthBroker: a devbox's login leased from Intelligence's subscription broker
+	// (internal/subbroker): an access token only, refreshed by the broker alone. Claude's leased
+	// logins have slots, so plan_host_auth counts a standby one as switchable.
+	AuthBroker = "broker"
 )
 
 // Window lengths, in seconds.
@@ -100,6 +106,10 @@ type Reader struct {
 	Run func(ctx context.Context, name string, args ...string) ([]byte, error)
 	// Timeout bounds each provider's read; default 25s.
 	Timeout time.Duration
+	// BrokerDir is a devbox's leased-credentials directory (devboxsecrets): its Claude logins are
+	// the leased ones, and every leased login reads as auth_source 'broker'. "" or no leases:
+	// the host's own logins.
+	BrokerDir string
 }
 
 const codexMeter = "https://chatgpt.com/backend-api/wham/usage"
@@ -131,7 +141,58 @@ func (r *Reader) Read(ctx context.Context) Report {
 		}()
 	}
 	wg.Wait()
+	if st, ok := r.brokerState(); ok {
+		leased := map[string]bool{}
+		for _, l := range st.Leases {
+			leased[l.Provider] = true
+		}
+		for i := range rep.Sources {
+			if s := &rep.Sources[i]; leased[s.Provider] {
+				for j := range s.Accounts {
+					s.Accounts[j].AuthSource = AuthBroker
+				}
+			}
+		}
+	}
 	return rep
+}
+
+// brokerState is the devbox's leases, if it has any.
+func (r *Reader) brokerState() (devboxsecrets.State, bool) {
+	if r.BrokerDir == "" {
+		return devboxsecrets.State{}, false
+	}
+	st, ok, err := (devboxsecrets.Dir{Path: r.BrokerDir}).State()
+	if err != nil || !ok || len(st.Leases) == 0 {
+		return devboxsecrets.State{}, false
+	}
+	return st, true
+}
+
+// brokerNote says where a leased Claude login's usage comes from: a lease holds no refresh token
+// and the devbox has no cswap, so the hosts with their own sign-in read the shared meter.
+const brokerNote = "leased from the subscription broker; usage is read on the hosts that hold their own sign-in"
+
+// readBrokerClaude is the devbox's leased Claude logins, if it has any.
+func (r *Reader) readBrokerClaude() (Source, bool) {
+	st, ok := r.brokerState()
+	if !ok {
+		return Source{}, false
+	}
+	s := Source{Provider: Claude}
+	for _, l := range st.Leases {
+		if l.Provider != Claude {
+			continue
+		}
+		id := strings.ToLower(l.Login)
+		s.Accounts = append(s.Accounts, Account{ID: id, Label: id, Plan: l.Plan, Slot: l.Slot, Active: l.Login == st.ActiveClaude,
+			AuthSource: AuthBroker, ObservedAt: r.now(), Note: brokerNote, LoginExpiresAt: l.LoginExpiresAt})
+	}
+	if len(s.Accounts) == 0 {
+		return Source{}, false
+	}
+	sort.SliceStable(s.Accounts, func(i, j int) bool { return s.Accounts[i].Slot < s.Accounts[j].Slot })
+	return s, true
 }
 
 func (r *Reader) run(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -172,6 +233,9 @@ func (r *Reader) readTool(ctx context.Context, provider string, parse func([]byt
 }
 
 func (r *Reader) readClaude(ctx context.Context) Source {
+	if s, ok := r.readBrokerClaude(); ok {
+		return s
+	}
 	s := r.readTool(ctx, Claude, parseClaude, "cswap", "list", "--json")
 	if !s.Missing {
 		return s

@@ -4,9 +4,10 @@
 (() => {
   // signed out (the sign-in page) there is no one to report as
   if (!document.querySelector("nav.topnav")) return;
+  /** @param {number | undefined} v */
   const ms = (v) => Math.max(0, Math.round((v || 0) * 100) / 100);
   function report() {
-    const nav = performance.getEntriesByType && performance.getEntriesByType("navigation")[0];
+    const nav = /** @type {PerformanceNavigationTiming | undefined} */ (performance.getEntriesByType && performance.getEntriesByType("navigation")[0]);
     if (!nav || !nav.loadEventEnd) return;
     fetch("/api/page-loads", {
       method: "POST",
