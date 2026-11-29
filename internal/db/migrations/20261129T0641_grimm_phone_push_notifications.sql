@@ -37,11 +37,12 @@ CREATE POLICY own_rows ON grimm_session_presence FOR SELECT
     USING (account_id = current_account_id());
 
 CREATE TABLE grimm_push_state (
-    session_id              uuid PRIMARY KEY REFERENCES grimm_sessions(id) ON DELETE CASCADE,
-    account_id              bigint NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-    last_reply_epoch        integer NOT NULL DEFAULT 0,
-    last_reply_seq          integer NOT NULL DEFAULT 0,
-    last_pushed_at          timestamptz,
+    session_id                     uuid PRIMARY KEY REFERENCES grimm_sessions(id) ON DELETE CASCADE,
+    account_id                     bigint NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    last_reply_epoch               integer NOT NULL DEFAULT 0,
+    last_reply_seq                 integer NOT NULL DEFAULT 0,
+    last_notified_human_message_id bigint NOT NULL DEFAULT 0,
+    last_pushed_at                 timestamptz,
     pending_subscription_id uuid REFERENCES push_subscriptions(id) ON DELETE SET NULL,
     pending_kind            text NOT NULL DEFAULT '',
     pending_title           text NOT NULL DEFAULT '',

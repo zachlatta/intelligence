@@ -258,10 +258,16 @@ func TestPushSuppressedWhileVisibleOnPhone(t *testing.T) {
 		t.Fatalf("expected push suppressed while visible, got %+v", spy.all())
 	}
 
-	// Now phone goes hidden and a new reply arrives -> SHOULD push.
+	// Now phone goes hidden and a new phone message + reply arrives -> SHOULD push.
 	if err := r.s.UpdatePresence(ctx, r.acct, sid, phone, false, false); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := r.s.PostWithOrigin(ctx, r.acct, sid, "still there?", MessageOrigin{
+		DeviceID: "dev-1", SubscriptionID: phone, IsPhone: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r.succeedCmd(hostclient.SendMessageKind, hostclient.CommandResult{})
 	r.addManagerReply(mgr, 2, "Second reply while hidden")
 	if err := r.s.Reconcile(ctx, sid); err != nil {
 		t.Fatal(err)
@@ -299,8 +305,14 @@ func TestPushDebounceCollapsesBurst(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 5 seconds later, second reply finishes -> collapses into the same debounce window
+	// 5 seconds later, second phone message and reply finish -> collapses into the same debounce window
 	r.later(5 * time.Second)
+	if _, err := r.s.PostWithOrigin(ctx, r.acct, sid, "and summarize", MessageOrigin{
+		DeviceID: "dev-1", SubscriptionID: phone, IsPhone: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r.succeedCmd(hostclient.SendMessageKind, hostclient.CommandResult{})
 	r.addManagerReply(mgr, 2, "Second reply with final summary")
 	if err := r.s.Reconcile(ctx, sid); err != nil {
 		t.Fatal(err)
@@ -486,6 +498,103 @@ func TestPushAccountToggleDisablesNotifications(t *testing.T) {
 	}
 	if len(spy.all()) != 0 {
 		t.Fatalf("expected 0 pushes when account toggle is off, got %+v", spy.all())
+	}
+}
+
+// TestPushDoesNotFireOnWorkerWakeupManagerReply verifies that in a phone-originated session,
+// a manager turn triggered by a worker bus post -> grimm_wakeups -> flushUpdates ("[Grimm update]")
+// does NOT trigger a push notification, while a subsequent reply to a new human phone message does.
+func TestPushDoesNotFireOnWorkerWakeupManagerReply(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	spy := &spyPush{}
+	r.s.Push = spy
+	ctx := t.Context()
+
+	phone := r.addTestSub("iPhone")
+	sid, mgr := r.startLiveSession("Worker wakeup test")
+
+	// 1. Human sends a phone message -> manager finishes its reply -> pushed once.
+	if _, err := r.s.PostWithOrigin(ctx, r.acct, sid, "kick off atlas", MessageOrigin{
+		DeviceID: "dev-1", SubscriptionID: phone, IsPhone: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r.succeedCmd(hostclient.SendMessageKind, hostclient.CommandResult{})
+	r.addManagerReply(mgr, 1, "Hired atlas to investigate.")
+	r.agents = []hostclient.Agent{{ID: mgr, WorkspaceID: "ws-1", Status: "idle"}}
+	r.report()
+	if err := r.s.Reconcile(ctx, sid); err != nil {
+		t.Fatal(err)
+	}
+	r.later(PushDebounce + time.Second)
+	if err := r.s.Reconcile(ctx, sid); err != nil {
+		t.Fatal(err)
+	}
+	if got := spy.all(); len(got) != 1 {
+		t.Fatalf("initial phone reply: got %d pushes, want 1: %+v", len(got), got)
+	}
+	spy.reset()
+
+	// 2. Hire a worker and have it post on the bus to grimm -> queues a grimm_wakeups row.
+	w, err := r.s.HireWorker(ctx, r.acct, sid, Hire{Role: "builder", Name: "atlas", Task: "check logs"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.succeedCmd(hostclient.CreateAgentKind, hostclient.CommandResult{AgentID: "wrk-atlas"})
+	if err := r.s.Reconcile(ctx, sid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "wrk-atlas", Call{
+		Verb: "bus-post", To: ManagerName, Kind: "chat", Text: "Still scanning logs, halfway done.",
+	}); err != nil {
+		t.Fatalf("worker bus post (%s): %v", w.Name, err)
+	}
+
+	// Let updateDebounce elapse so flushUpdates sends "[Grimm update]" to the manager.
+	r.later(2 * time.Second)
+	if err := r.s.Reconcile(ctx, sid); err != nil {
+		t.Fatal(err)
+	}
+	// Manager receives the "[Grimm update]" send_message and produces a new assistant_message.
+	r.succeedCmd(hostclient.SendMessageKind, hostclient.CommandResult{})
+	r.agents = []hostclient.Agent{{ID: mgr, WorkspaceID: "ws-1", Status: "running"}}
+	r.report()
+	r.addManagerReply(mgr, 2, "Got atlas's status update, waiting for it to finish.")
+	r.agents = []hostclient.Agent{{ID: mgr, WorkspaceID: "ws-1", Status: "idle"}}
+	r.report()
+	if err := r.s.Reconcile(ctx, sid); err != nil {
+		t.Fatal(err)
+	}
+	r.later(PushDebounce + time.Second)
+	if err := r.s.Reconcile(ctx, sid); err != nil {
+		t.Fatal(err)
+	}
+	if got := spy.all(); len(got) != 0 {
+		t.Fatalf("worker wakeup -> flushUpdates -> manager reply triggered %d pushes, want 0: %+v", len(got), got)
+	}
+
+	// 3. A subsequent phone human message -> manager finishes its reply -> SHOULD push once.
+	if _, err := r.s.PostWithOrigin(ctx, r.acct, sid, "any update?", MessageOrigin{
+		DeviceID: "dev-1", SubscriptionID: phone, IsPhone: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r.succeedCmd(hostclient.SendMessageKind, hostclient.CommandResult{})
+	r.addManagerReply(mgr, 3, "Atlas found the root cause and is wrapping up.")
+	if err := r.s.Reconcile(ctx, sid); err != nil {
+		t.Fatal(err)
+	}
+	r.later(PushDebounce + time.Second)
+	if err := r.s.Reconcile(ctx, sid); err != nil {
+		t.Fatal(err)
+	}
+	got := spy.all()
+	if len(got) != 1 {
+		t.Fatalf("follow-up phone reply: got %d pushes, want 1: %+v", len(got), got)
+	}
+	if !strings.Contains(got[0].msg.Body, "root cause") {
+		t.Fatalf("unexpected follow-up body: %q", got[0].msg.Body)
 	}
 }
 

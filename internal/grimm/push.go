@@ -242,21 +242,40 @@ func (s *Service) reconcileReplyPush(ctx context.Context, tx pgx.Tx, sess Sessio
 		return false, err
 	}
 	var lastEpoch, lastSeq int
-	err = tx.QueryRow(ctx, `SELECT last_reply_epoch, last_reply_seq FROM grimm_push_state WHERE session_id = $1`, sess.ID).Scan(&lastEpoch, &lastSeq)
+	var lastHumanID int64
+	err = tx.QueryRow(ctx, `SELECT last_reply_epoch, last_reply_seq, last_notified_human_message_id FROM grimm_push_state WHERE session_id = $1`, sess.ID).Scan(&lastEpoch, &lastSeq, &lastHumanID)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return false, err
 	}
 	if m.Epoch < lastEpoch || (m.Epoch == lastEpoch && seq <= lastSeq) {
 		return false, nil
 	}
-	// Advance cursor regardless of origin so a desktop-origin reply is never pushed later.
-	if _, err := tx.Exec(ctx, `INSERT INTO grimm_push_state (session_id, account_id, last_reply_epoch, last_reply_seq)
-		VALUES ($1, $2, $3, $4)
+	var latestHumanID int64
+	var originIsPhone bool
+	var originSubID string
+	err = tx.QueryRow(ctx, `SELECT id, origin_is_phone, coalesce(origin_subscription_id::text, '')
+		FROM grimm_messages
+		WHERE session_id = $1 AND channel = 'thread' AND kind = 'human' AND delivered_at IS NOT NULL
+		ORDER BY id DESC LIMIT 1`, sess.ID).Scan(&latestHumanID, &originIsPhone, &originSubID)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return false, err
+	}
+	nextHumanID := max(lastHumanID, latestHumanID)
+	// Always advance cursors (including for non-human update turns and desktop turns)
+	// so old assistant messages never re-trigger later.
+	if _, err := tx.Exec(ctx, `INSERT INTO grimm_push_state (session_id, account_id, last_reply_epoch, last_reply_seq, last_notified_human_message_id)
+		VALUES ($1, $2, $3, $4, $5)
 		ON CONFLICT (session_id) DO UPDATE
 		SET last_reply_epoch = EXCLUDED.last_reply_epoch,
-		    last_reply_seq = EXCLUDED.last_reply_seq`,
-		sess.ID, sess.Account, m.Epoch, seq); err != nil {
+		    last_reply_seq = EXCLUDED.last_reply_seq,
+		    last_notified_human_message_id = GREATEST(grimm_push_state.last_notified_human_message_id, EXCLUDED.last_notified_human_message_id)`,
+		sess.ID, sess.Account, m.Epoch, seq, nextHumanID); err != nil {
 		return false, err
+	}
+	// Only push when this finished turn answers a new delivered human message from a phone,
+	// never for turns triggered solely by a "[Grimm update]" worker wakeup.
+	if latestHumanID <= lastHumanID || !originIsPhone || originSubID == "" {
+		return true, nil
 	}
 	plain := StripMarkdownForPush(body, maxPushBodyRunes)
 	if plain == "" {
