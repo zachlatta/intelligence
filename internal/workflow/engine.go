@@ -1674,8 +1674,10 @@ func (e *Engine) replyTx(ctx context.Context, tx pgx.Tx, account int64, runID, t
 // (a secret reply keeps its summary, not the orchestrator's fetch instructions).
 func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64, runID, text, recorded string, fromBrowser, approve bool) error {
 	actor := apiActorFrom(ctx)
-	grimmActor := grimmActorFrom(ctx)
-	if approve && (!fromBrowser || actor.KeyID != "" || grimmActor.SessionID != "") {
+	if grimmActorFrom(ctx).SessionID != "" {
+		return forbidden("Grimm cannot send answers to workflow asks directly; use prefill to draft a suggestion for the human to review and send in the browser")
+	}
+	if approve && (!fromBrowser || actor.KeyID != "") {
 		return forbidden("explicit sign-off approval requires an authenticated human browser session in Intelligence")
 	}
 	// Take the host's queue lock before the run row, in the same order as startNext and StartNow.
@@ -1715,23 +1717,6 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 	if recorded == "" {
 		recorded = text
 	}
-	if grimmActor.SessionID != "" {
-		if onSignoff || stepRequiresHumanSignoff(r) {
-			return forbidden("Grimm cannot reply on a sign-off step; the human must review and sign off in the browser")
-		}
-		var hasPendingSecrets bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (
-			SELECT 1 FROM workflow_run_secrets s
-			WHERE s.run_id = $1 AND s.status = 'pending'
-			  AND s.ask_event_id = (SELECT coalesce(max(id), 0) FROM workflow_run_events WHERE run_id = $1 AND kind = 'ask')
-		)`, r.ID).Scan(&hasPendingSecrets); err != nil {
-			return err
-		}
-		if hasPendingSecrets {
-			return forbidden("Grimm cannot reply to an ask requesting secrets; the human must store secrets in the browser")
-		}
-		return forbidden("Grimm cannot send answers to workflow asks directly; use prefill to draft a suggestion for the human to review and send in the browser")
-	}
 	if stepRequiresHumanSignoff(r) {
 		if actor.KeyID != "" {
 			return forbidden("this sign-off step requires an authenticated human browser action in Intelligence; API-key replies are refused")
@@ -1742,9 +1727,7 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 	}
 	heading := "Zach replied to your note:"
 	signoffNote := ""
-	if grimmActor.SessionID != "" {
-		heading = fmt.Sprintf("Grimm (session %s — automated manager, not the human directly) replied to your note:", shortGrimmSession(grimmActor.SessionID))
-	} else if actor.KeyID != "" {
+	if actor.KeyID != "" {
 		heading = fmt.Sprintf("API key %q replied to your note (this is an automated API caller, not Zach):", actor.KeyName)
 		if onSignoff {
 			signoffNote = fmt.Sprintf("\n\nNote: This reply came from API key %q, not from Zach. It is not Zach's approval unless this workflow's instructions explicitly authorize this API key to approve sign-off.", actor.KeyName)
@@ -1756,12 +1739,7 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 		signoffNote = "\n\nNote: Zach sent a plain reply without clicking Approve sign-off. Do NOT advance past this sign-off step; apply requested changes (back), re-ask, or fail/cancel as instructed."
 	}
 	if r.Status == Stalled {
-		if grimmActor.SessionID != "" {
-			heading = fmt.Sprintf("Grimm (session %s — automated manager, not the human directly) replied for this workflow:", shortGrimmSession(grimmActor.SessionID))
-			if err := e.unstall(ctx, tx, r, fmt.Sprintf("Resumed: Grimm (session %s) replied for the existing orchestrator.", shortGrimmSession(grimmActor.SessionID))); err != nil {
-				return err
-			}
-		} else if actor.KeyID != "" {
+		if actor.KeyID != "" {
 			heading = fmt.Sprintf("API key %q replied for this workflow (this is an automated API caller, not Zach):", actor.KeyName)
 			if err := e.unstall(ctx, tx, r, fmt.Sprintf("Resumed: API key %q replied for the existing orchestrator.", actor.KeyName)); err != nil {
 				return err

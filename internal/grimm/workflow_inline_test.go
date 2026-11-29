@@ -210,8 +210,9 @@ func TestInlineProposalEditDenyReasonPrefillAndRefusals(t *testing.T) {
 		t.Fatalf("ctl workflow reply on clarification = %v, want 403", err)
 	}
 	// Even direct Engine.Reply with GrimmActor must be 403!
-	if err := wf.Reply(workflow.WithGrimmActor(ctx, workflow.GrimmActor{SessionID: sid, AgentID: "mgr"}), r.acct, runID, "Sneaky reply"); err == nil {
-		t.Fatal("wf.Reply with GrimmActor succeeded, want 403")
+	var wr *workflow.Refusal
+	if err := wf.Reply(workflow.WithGrimmActor(ctx, workflow.GrimmActor{SessionID: sid, AgentID: "mgr"}), r.acct, runID, "Sneaky reply"); !errors.As(err, &wr) || !wr.Forbidden {
+		t.Fatalf("wf.Reply with GrimmActor = %v, want forbidden refusal", err)
 	}
 
 	// Grimm CAN prefill a drafted answer & recommendation for the ask!
