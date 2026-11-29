@@ -1,11 +1,24 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Status bar icon: the "^." mark from internal/web/icon.svg, alpha only (as notification-badge.png). -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
     android:height="24dp"
-    android:viewportWidth="24"
-    android:viewportHeight="24"
-    android:tint="#FFFFFF">
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M20,2H4C2.9,2 2,2.9 2,4v18l4,-4h14c1.1,0 2,-0.9 2,-2V4C22,2.9 21.1,2 20,2zM13,14h-2v-2h2V14zM13,10h-2V6h2V10z" />
+    android:viewportWidth="512"
+    android:viewportHeight="512">
+    <group
+        android:pivotX="256"
+        android:pivotY="256"
+        android:scaleX="1.45"
+        android:scaleY="1.45"
+        android:translateY="16">
+        <path
+            android:pathData="M150,342 L256,146 L362,342"
+            android:strokeWidth="44"
+            android:strokeColor="#FFFFFF"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M232,342 a24,24 0 1,0 48,0 a24,24 0 1,0 -48,0z" />
+    </group>
 </vector>

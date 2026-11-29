@@ -174,7 +174,7 @@ func (a *app) testNotificationStream(v viewer) http.HandlerFunc {
 		}
 		convID := "intelligence-test"
 		convTitle := "Intelligence"
-		targetURL := "/grimm"
+		targetURL := "/" // the Grimm home; there is no bare /grimm page
 		if sid := strings.TrimSpace(req.SessionID); sid != "" && pushSubIDRe.MatchString(sid) {
 			convID = "grimm-" + sid
 			convTitle = "Grimm"

@@ -4,10 +4,18 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <path
-        android:fillColor="#3B82F6"
-        android:pathData="M34,34h40c3.3,0 6,2.7 6,6v26c0,3.3 -2.7,6 -6,6H46l-12,10V40C34,36.7 36.7,34 40,34z" />
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M51,45h6v14h-6zM51,62h6v5h-6z" />
+    <!-- The Intelligence "^." mark from internal/web/icon-maskable.svg (512 viewBox) scaled to 108dp. -->
+    <group
+        android:scaleX="0.2109375"
+        android:scaleY="0.2109375">
+        <path
+            android:pathData="M172,328 L256,172 L340,328"
+            android:strokeWidth="36"
+            android:strokeColor="#FAF9F8"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:fillColor="#7393E3"
+            android:pathData="M236,328 a20,20 0 1,0 40,0 a20,20 0 1,0 -40,0z" />
+    </group>
 </vector>

@@ -39,6 +39,12 @@ class BubbleNotificationManager(private val context: Context) {
         private const val MAX_MESSAGES_PER_CONVERSATION = 6
 
         private val history = ConcurrentHashMap<String, ArrayDeque<MessageRecord>>()
+
+        /**
+         * Test bubbles still need a conversation shortcut (Android bubbles require one), but it
+         * is not a real conversation, so keep it out of the launcher's long-press menu.
+         */
+        fun excludeFromLauncher(kind: String): Boolean = kind == "test"
     }
 
     fun ensureChannels() {
@@ -117,14 +123,17 @@ class BubbleNotificationManager(private val context: Context) {
             putExtra(MainActivity.EXTRA_TARGET_URL, fullUrl)
             putExtra(MainActivity.EXTRA_CONVERSATION_ID, shortcutId)
         }
-        val shortcut = ShortcutInfoCompat.Builder(context, shortcutId)
+        val shortcutBuilder = ShortcutInfoCompat.Builder(context, shortcutId)
             .setShortLabel(displayTitle)
             .setLongLabel(event.title.ifBlank { displayTitle })
             .setIcon(icon)
             .setPerson(sender)
             .setLongLived(true)
             .setIntent(shortcutIntent)
-            .build()
+        if (excludeFromLauncher(event.kind)) {
+            shortcutBuilder.setExcludedFromSurfaces(ShortcutInfoCompat.SURFACE_LAUNCHER)
+        }
+        val shortcut = shortcutBuilder.build()
         ShortcutManagerCompat.pushDynamicShortcut(context, shortcut)
 
         // 2. Build the mutable PendingIntent targeting our resizeable BubbleActivity for this chat.

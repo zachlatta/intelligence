@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Matches the web app's dark palette (theme-color #1f1e1e). -->
+    <color name="intelligence_surface">#1F1E1E</color>
+    <color name="intelligence_fg">#F5F3F2</color>
+    <color name="intelligence_muted">#A29F9E</color>
+    <color name="intelligence_accent">#7393E3</color>
+    <color name="intelligence_mark_bg">#1F1E1E</color>
+</resources>
