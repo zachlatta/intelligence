@@ -164,9 +164,10 @@ The hierarchy is hosts > workspaces > agents:
   starts; the same for every account, as they hold no account's state), `whats_new_seen` (which
   entries the account has seen) and the view `whats_new_unseen` (those it has not): What's New, below.
 - `grimm_sessions`, `grimm_managers`, `grimm_workers`, `grimm_messages` (the thread and the bus),
-  `grimm_directives`, `grimm_directive_deliveries`, `grimm_wakeups` and `grimm_events`, with the
-  views `grimm_agents`, `grimm_session_status`, `grimm_worker_status`, `grimm_thread` and
-  `grimm_quota`: Grimm, below.
+  `grimm_directives`, `grimm_directive_deliveries`, `grimm_wakeups`, `grimm_events`,
+  `grimm_workflow_runs`, `grimm_workflow_attachments` and `grimm_workflow_prefills`, with the
+  views `grimm_agents`, `grimm_session_status`, `grimm_worker_status`, `grimm_thread`,
+  `grimm_workflow_run_status`, `grimm_session_workflow_items` and `grimm_quota`: Grimm, below.
 - `broker_provider_logins` (the subscription broker's own logins: provider, login, status, when
   the held access token and the sign-in end, refresh schedule and last error, and the grant only as
   AES-256-GCM ciphertext sealed with `INTELLIGENCE_SECRETS_KEY` and bound to its row),
@@ -1872,6 +1873,17 @@ redeploy or a restart loses nothing.
   images, download).
 - **Transcripts** of Grimm sessions' agents are kept after Paseo archives the agents and after the
   session ends, so the thread and every worker's log stay readable in the UI and through `/api/sql`.
+- **Cross-session workflow actions (`ctl attach`, `ctl workflow prefill`, `ctl needs-you`)**: the
+  Grimm manager can attach (`intelligence grimm ctl attach <id>...`) or prefill
+  (`intelligence grimm ctl workflow prefill <id>`) **any** pending workflow proposal or waiting
+  clarification/sign-off/secret ask belonging to the same account—whether created by this session,
+  another Grimm session, a direct workflow run, email/voice-memo trigger, or external CLI/MCP.
+  `intelligence grimm ctl needs-you` (or `ctl workflow list --all`) lists everything waiting on the
+  human across the account. Attached external items are recorded in `grimm_workflow_attachments`,
+  exposed alongside session requests in `grimm_session_workflow_items`, and streamed live so inline
+  buttons and the pinned **Needs you** tray update everywhere as soon as an item is decided in any
+  session, tray, or workflow page. Approve, deny, edit, sign-off, answers, and secrets remain
+  strictly human-only in the browser and account-scoped.
 - **Ending a session** (`POST /api/grimm/sessions/{id}/archive` with `{"deleteWorktree": bool}`,
   or **End session** in the header): opening the confirm dialog inspects the session's worktree
   (`POST /api/grimm/sessions/{id}/worktree-diff`, which enqueues a `worktree_diff` host command

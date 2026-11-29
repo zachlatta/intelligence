@@ -634,14 +634,15 @@ function reconcileWorkflowAttachments() {
     }
     if (!msgs.length || !attaches.length) return;
     for (const a of attaches) {
-      const pid = (a.it.data && a.it.data.proposalId) || "";
-      if (!pid) continue;
+      const d = a.it.data || {};
+      const key = d.itemKey || d.proposalId || d.runId || "";
+      if (!key) continue;
       // Attach to the next manager message in this turn, or else the last one before it.
       const nextMsg = msgs.find((m) => m.idx > a.idx) || msgs[msgs.length - 1];
       if (!nextMsg) continue;
       mergedAttachIds.add(a.it.item_id);
       if (!byMsg.has(nextMsg.it.item_id)) byMsg.set(nextMsg.it.item_id, []);
-      byMsg.get(nextMsg.it.item_id).push({ proposalId: pid, note: a.it.body || "" });
+      byMsg.get(nextMsg.it.item_id).push({ itemKey: key, proposalId: d.proposalId || "", runId: d.runId || "", note: a.it.body || "" });
     }
   };
   for (let i = 0; i < S.order.length; i++) {
