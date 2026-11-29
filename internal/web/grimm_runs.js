@@ -138,6 +138,8 @@ function statusMeta(r, compact) {
       return { cls: "waiting", label: "Waiting on Zach" };
     }
     const map = {
+      waiting_dependency: ["queued", "Waiting on dep"],
+      dependency_blocked: ["error", "Blocked on dep"],
       queued: ["queued", "Queued"],
       finding_project: ["running", "Finding project"],
       starting: ["running", "Starting"],
@@ -505,14 +507,14 @@ function populateCard(node, it, r) {
           <div class="gw-guidance-head">Grimm mid-run guidance (${grimmEvents.length})</div>
           <ul class="gw-guidance-list">${grimmEvents.map((ev) => `<li class="gw-guidance-item gw-guidance-${esc(ev.kind || "input")}">
             <div class="gw-guidance-meta"><span class="gw-guidance-kind">${esc(guidanceKindLabel(ev.kind))}</span>${ev.at ? `<span class="gw-time">${esc(shortTime(ev.at))}</span>` : ""}</div>
-            <div class="gw-guidance-text">${esc(ev.text || "")}</div>
+            <div class="gw-guidance-text">${renderMarkdown(ev.text || "")}</div>
           </li>`).join("")}</ul>
         </div>`;
       }
       if (r.run_status === "succeeded" && (r.done_summary || (Array.isArray(r.deliverables) && r.deliverables.length))) {
         const delivs = Array.isArray(r.deliverables) ? r.deliverables : [];
         bodyHTML += `<div class="gw-callout gw-callout-done">
-          ${r.done_summary ? `<div class="gw-callout-note">${esc(r.done_summary)}</div>` : ""}
+          ${r.done_summary ? `<div class="gw-callout-note">${renderMarkdown(r.done_summary)}</div>` : ""}
           ${delivs.length ? `<div class="gw-delivs"><b>Deliverables:</b> ${delivs.map((d) => `<code>${esc(d)}</code>`).join(" ")}</div>` : ""}
         </div>`;
       }
@@ -573,9 +575,14 @@ function isPhoneViewport() {
   return typeof window.matchMedia === "function" && window.matchMedia("(max-width: 720px)").matches;
 }
 
+function itemKey(r) {
+  if (!r) return "";
+  return r.item_key || r.proposal_id || r.run_id || "";
+}
+
 function setMessageAttachments(itemId, list) {
   if (!itemId) return;
-  const cleaned = Array.isArray(list) ? list.filter((x) => x && x.proposalId) : [];
+  const cleaned = Array.isArray(list) ? list.filter((x) => x && (x.itemKey || x.proposalId || x.runId)) : [];
   if (cleaned.length) msgAttachmentsById.set(itemId, cleaned);
   else msgAttachmentsById.delete(itemId);
 }
@@ -586,7 +593,7 @@ function isSessionArchived() {
 }
 
 function isNeedsYou(r) {
-  if (!r || !r.proposal_id) return false;
+  if (!r || !itemKey(r)) return false;
   if (r.run_id) return r.run_status === "waiting";
   return r.proposal_status === "pending";
 }
@@ -627,11 +634,12 @@ function findMentionedPending(text) {
     if (end < src.length && isHexChar(src[end])) continue;
     const tok = m[0].toLowerCase();
     for (const r of pending) {
-      if (seen.has(r.proposal_id)) continue;
+      const k = itemKey(r);
+      if (!k || seen.has(k)) continue;
       const pid = String(r.proposal_id || "").toLowerCase();
       const rid = String(r.run_id || "").toLowerCase();
       if ((pid && (pid === tok || pid.startsWith(tok))) || (rid && (rid === tok || rid.startsWith(tok)))) {
-        seen.add(r.proposal_id);
+        seen.add(k);
         matched.push(r);
       }
     }
@@ -649,6 +657,7 @@ function renderProposalInlineBlock(r, scopeKey, opts) {
   const ed = editState.get(scopeKey);
   const dn = denyState.get(scopeKey);
   const pf = r.proposal_prefill && r.proposal_prefill.id ? r.proposal_prefill : null;
+  const isRunOp = !r.proposal_operation || r.proposal_operation === "run";
   const inputPreviewHTML = (opts && opts.inputPreviewHTML) || "";
   const editRows = (opts && opts.editRows) || 4;
 
@@ -727,8 +736,8 @@ function renderProposalInlineBlock(r, scopeKey, opts) {
         </div>`;
       } else {
         html += `<div class="gw-actions">
-          <button type="button" class="btn sm primary gw-approve" ${busy ? "disabled" : ""}>${busy === "Approving…" ? "Approving…" : "Approve &amp; start"}</button>
-          <button type="button" class="btn sm ghost gw-edit-btn" ${busy ? "disabled" : ""}>Edit</button>
+          <button type="button" class="btn sm primary gw-approve" ${busy ? "disabled" : ""}>${busy === "Approving…" ? "Approving…" : (isRunOp ? "Approve &amp; start" : "Approve")}</button>
+          ${isRunOp ? `<button type="button" class="btn sm ghost gw-edit-btn" ${busy ? "disabled" : ""}>Edit</button>` : ""}
           <button type="button" class="btn sm danger gw-reject" ${busy ? "disabled" : ""}>${busy === "Denying…" ? "Denying…" : "Deny"}</button>
         </div>`;
       }
@@ -967,7 +976,7 @@ function renderInlineItemHTML(r, scopeKey, opts) {
     ? renderProposalInlineBlock(r, scopeKey)
     : renderAskBlock(r, scopeKey, { compact: true, tray: isTray });
 
-  return `<div class="${isTray ? "gw-tray-item" : "gw-inline-card"} gw-inline-${esc(km.cls)}" data-scope-key="${esc(scopeKey)}" data-proposal-id="${esc(r.proposal_id)}">
+  return `<div class="${isTray ? "gw-tray-item" : "gw-inline-card"} gw-inline-${esc(km.cls)}" data-scope-key="${esc(scopeKey)}" data-item-key="${esc(itemKey(r))}" data-proposal-id="${esc(r.proposal_id || "")}">
     <div class="gw-inline-head">
       <div class="gw-inline-title-wrap">
         <span class="gw-kind-pill gw-kind-${esc(km.cls)}">${esc(km.label)}</span>
@@ -997,17 +1006,37 @@ function resolveMessagePendingEntries(text, itemId) {
   const seen = new Set();
   const attached = itemId ? (msgAttachmentsById.get(itemId) || []) : [];
   for (const a of attached) {
-    const r = runsByProposal.get(a.proposalId);
-    if (!r || !isNeedsYou(r) || seen.has(r.proposal_id)) continue;
-    seen.add(r.proposal_id);
+    const lookup = a.itemKey || a.proposalId || a.runId || "";
+    const r = lookup ? runsByProposal.get(lookup) : null;
+    const k = itemKey(r);
+    if (!r || !k || !isNeedsYou(r) || seen.has(k)) continue;
+    seen.add(k);
     entries.push({ r, note: a.note || "" });
   }
   for (const r of findMentionedPending(text || "")) {
-    if (seen.has(r.proposal_id)) continue;
-    seen.add(r.proposal_id);
+    const k = itemKey(r);
+    if (!k || seen.has(k)) continue;
+    seen.add(k);
     entries.push({ r, note: "" });
   }
   return entries;
+}
+
+function isEditingActiveItemInside(node, activeKeys) {
+  if (!isEditingInside(node)) return false;
+  const activeEl = document.activeElement;
+  const itemNode = activeEl && typeof activeEl.closest === "function" ? activeEl.closest("[data-item-key]") : null;
+  if (!itemNode) return true;
+  const k = itemNode.getAttribute("data-item-key") || "";
+  return !!k && activeKeys.has(k);
+}
+
+function trayShowsProposal(proposalId) {
+  if (!proposalId || isSessionArchived()) return false;
+  const trayEl = document.getElementById("g-needs-tray");
+  if (!trayEl) return false;
+  const r = runsByProposal.get(proposalId);
+  return !!(r && isNeedsYou(r));
 }
 
 function syncMessageActions(msgNode, text, itemId) {
@@ -1016,17 +1045,19 @@ function syncMessageActions(msgNode, text, itemId) {
   const slot = msgNode.querySelector(".gw-msg-actions");
   if (!slot) return;
   const idPart = itemId || msgNode.dataset.id || "msg";
-  const entries = resolveMessagePendingEntries(text || "", idPart);
+  // De-duplicate against #g-needs-tray: each pending action shows once in the always-reachable dock.
+  const entries = resolveMessagePendingEntries(text || "", idPart).filter((e) => !trayShowsProposal(e.r.proposal_id));
   if (!entries.length || isSessionArchived()) {
     slot.innerHTML = "";
     slot.hidden = true;
     return;
   }
-  if (isEditingInside(slot)) return;
-  slot.innerHTML = entries.map((e) => renderInlineItemHTML(e.r, `msg:${idPart}:${e.r.proposal_id}`, { compact: true, note: e.note })).join("");
+  const activeKeys = new Set(entries.map((e) => itemKey(e.r)));
+  if (isEditingActiveItemInside(slot, activeKeys)) return;
+  slot.innerHTML = entries.map((e) => renderInlineItemHTML(e.r, `msg:${idPart}:${itemKey(e.r)}`, { compact: true, note: e.note })).join("");
   slot.hidden = false;
   for (const e of entries) {
-    const scopeKey = `msg:${idPart}:${e.r.proposal_id}`;
+    const scopeKey = `msg:${idPart}:${itemKey(e.r)}`;
     const card = slot.querySelector(`[data-scope-key="${CSS.escape(scopeKey)}"]`);
     wireInlineItem(card, e.r, scopeKey, () => syncMessageActions(msgNode, msgTextById.get(idPart) || text || "", idPart));
   }
@@ -1036,13 +1067,15 @@ function populateAttachCard(node, it, r) {
   const data = (it && it.data) || {};
   const pid = data.proposalId || (r && r.proposal_id) || "";
   const runId = data.runId || (r && r.run_id) || "";
+  const keyId = data.itemKey || pid || runId || itemKey(r);
   const wfName = (r && r.workflow_name) || data.workflowName || "Workflow";
   const stepTitle = (r && r.step_title) || data.stepTitle || "";
-  const key = `attach:${(it && it.item_id) || pid}:${pid}`;
+  const key = `attach:${(it && it.item_id) || keyId}:${keyId}`;
   const active = !!(r && isNeedsYou(r) && !isSessionArchived());
 
   node.className = `gw-card gw-attach-card ${active ? "gw-st-waiting" : "gw-st-muted"}`;
   node.dataset.proposalId = pid;
+  node.dataset.itemKey = keyId;
   node.dataset.attachKey = key;
 
   if (active) {
@@ -1058,7 +1091,7 @@ function populateAttachCard(node, it, r) {
         <span class="gw-badge gw-badge-waiting"><i></i>Needs you</span>
       </div>
       <div class="gw-body">${noteHTML}${inner}</div>`;
-    wireInlineItem(node, r, key, () => populateAttachCard(node, it, runsByProposal.get(pid) || r));
+    wireInlineItem(node, r, key, () => populateAttachCard(node, it, runsByProposal.get(keyId) || r));
   } else {
     const st = statusMeta(r, true);
     const href = runId || (r && r.run_id) ? `/workflow-runs/${esc(runId || r.run_id)}` : (pid ? `/workflow-proposals/${esc(pid)}` : "/workflows");
@@ -1076,11 +1109,11 @@ function populateAttachCard(node, it, r) {
 
 function renderAttachCard(it) {
   const data = (it && it.data) || {};
-  const pid = data.proposalId || "";
-  const key = `attach:${(it && it.item_id) || pid}:${pid}`;
+  const keyId = data.itemKey || data.proposalId || data.runId || "";
+  const key = `attach:${(it && it.item_id) || keyId}:${keyId}`;
   attachItemsByKey.set(key, it);
   const node = document.createElement("div");
-  populateAttachCard(node, it, runsByProposal.get(pid));
+  populateAttachCard(node, it, runsByProposal.get(keyId));
   return node;
 }
 
@@ -1117,7 +1150,8 @@ function renderTray() {
   if (nAsk) parts.push(`${nAsk} ask${nAsk === 1 ? "" : "s"}`);
   if (nProp) parts.push(`${nProp} proposal${nProp === 1 ? "" : "s"}`);
 
-  if (isEditingInside(trayEl)) {
+  const activeTrayKeys = new Set(items.map((r) => itemKey(r)));
+  if (isEditingActiveItemInside(trayEl, activeTrayKeys)) {
     const titleEl = trayEl.querySelector(".gw-tray-title");
     if (titleEl) titleEl.textContent = `Needs you (${items.length})`;
     const sumEl = trayEl.querySelector(".gw-tray-summary");
@@ -1137,7 +1171,7 @@ function renderTray() {
       </button>
     </div>
     <div class="gw-tray-body"${collapsed ? " hidden" : ""}>
-      ${items.map((r) => renderInlineItemHTML(r, `tray:${r.proposal_id}`, { compact: true, tray: true })).join("")}
+      ${items.map((r) => renderInlineItemHTML(r, `tray:${itemKey(r)}`, { compact: true, tray: true })).join("")}
     </div>`;
 
   const toggleBtn = trayEl.querySelector(".gw-tray-toggle");
@@ -1150,7 +1184,7 @@ function renderTray() {
   }
   if (!collapsed) {
     for (const r of items) {
-      const scopeKey = `tray:${r.proposal_id}`;
+      const scopeKey = `tray:${itemKey(r)}`;
       const itemNode = trayEl.querySelector(`[data-scope-key="${CSS.escape(scopeKey)}"]`);
       wireInlineItem(itemNode, r, scopeKey, renderTray);
     }
@@ -1284,6 +1318,30 @@ function panelDetail(r) {
   return null;
 }
 
+function renderDepsSummaryHTML(r) {
+  const deps = Array.isArray(r && r.dependencies) ? r.dependencies : [];
+  const downs = Array.isArray(r && r.dependents) ? r.dependents : [];
+  if (!deps.length && !downs.length) return "";
+  const parts = [];
+  if (deps.length) {
+    const items = deps.map((d) => {
+      const href = d.kind === "proposal" ? `/workflow-proposals/${esc(d.id)}` : `/workflow-runs/${esc(d.id)}`;
+      const label = d.title || (d.id || "").slice(0, 8);
+      return `<a href="${href}">${esc(label)}</a> (${esc(d.status || d.state || "waiting")})`;
+    }).join(", ");
+    parts.push(`Waits on: ${items}`);
+  }
+  if (downs.length) {
+    const items = downs.map((d) => {
+      const href = d.kind === "proposal" ? `/workflow-proposals/${esc(d.id)}` : `/workflow-runs/${esc(d.id)}`;
+      const label = d.title || (d.id || "").slice(0, 8);
+      return `<a href="${href}">${esc(label)}</a> (${esc(d.status || "waiting")})`;
+    }).join(", ");
+    parts.push(`Blocks: ${items}`);
+  }
+  return `<div class="g-wf-detail g-wf-detail-muted">${parts.join(" · ")}</div>`;
+}
+
 function renderPanelItem(r) {
   const st = statusMeta(r, true);
   const title = displayTitle(r);
@@ -1296,6 +1354,7 @@ function renderPanelItem(r) {
     ? `${Math.min(r.run_step + 1, r.step_count)}/${r.step_count}${r.step_title || r.step_id ? " · " + (r.step_title || r.step_id) : ""}`
     : "";
   const detail = panelDetail(r);
+  const depsHTML = renderDepsSummaryHTML(r);
   const proposalTag = !r.run_id ? `<span class="g-wf-tag">proposal</span>` : "";
   const key = r.run_id || r.proposal_id || "";
 
@@ -1311,6 +1370,7 @@ function renderPanelItem(r) {
       ${proposalTag}
       <a class="g-wf-open" href="${href}" aria-label="${r.run_id ? "Open run" : "Review proposal"}">${r.run_id ? "Run ↗" : "Proposal ↗"}</a>
     </div>
+    ${depsHTML}
     ${detail ? `<div class="g-wf-detail g-wf-detail-${esc(detail.cls)}" title="${esc(detail.text)}">${esc(detail.text)}</div>` : ""}
   </article>`;
 }
@@ -1404,30 +1464,33 @@ function isEditingInside(node) {
 function update(items) {
   const list = items || [];
   for (const r of list) {
-    if (!r || !r.proposal_id) continue;
-    runsByProposal.set(r.proposal_id, r);
-    const node = document.querySelector(`.gw-card:not(.gw-ask-card)[data-proposal-id="${CSS.escape(r.proposal_id)}"]`);
-    if (node) {
-      const ed = editState.get(r.proposal_id);
-      const dn = denyState.get(r.proposal_id);
-      if ((ed && ed.open && r.proposal_status === "pending") || (dn && dn.open && r.proposal_status === "pending")) {
-        // Keep active proposal editor / deny box untouched while pending.
-      } else if (isEditingInside(node) && r.run_status === "waiting") {
-        // Do not clobber active typing in reply/secret fields.
-      } else {
-        populateCard(node, threadItemsByProposal.get(r.proposal_id), r);
+    const k = itemKey(r);
+    if (!k) continue;
+    runsByProposal.set(k, r);
+    if (r.proposal_id) {
+      const node = document.querySelector(`.gw-card:not(.gw-ask-card):not(.gw-attach-card)[data-proposal-id="${CSS.escape(r.proposal_id)}"]`);
+      if (node) {
+        const ed = editState.get(r.proposal_id);
+        const dn = denyState.get(r.proposal_id);
+        if ((ed && ed.open && r.proposal_status === "pending") || (dn && dn.open && r.proposal_status === "pending")) {
+          // Keep active proposal editor / deny box untouched while pending.
+        } else if (isEditingInside(node) && r.run_status === "waiting") {
+          // Do not clobber active typing in reply/secret fields.
+        } else {
+          populateCard(node, threadItemsByProposal.get(r.proposal_id), r);
+        }
+      }
+      const askNodes = typeof document.querySelectorAll === "function"
+        ? document.querySelectorAll(`.gw-ask-card[data-proposal-id="${CSS.escape(r.proposal_id)}"]`)
+        : [];
+      for (const askNode of askNodes) {
+        if (isEditingInside(askNode) && r.run_status === "waiting") continue;
+        const key = askNode.dataset.askKey || "";
+        populateAskCard(askNode, askItemsByKey.get(key), r);
       }
     }
-    const askNodes = typeof document.querySelectorAll === "function"
-      ? document.querySelectorAll(`.gw-ask-card[data-proposal-id="${CSS.escape(r.proposal_id)}"]`)
-      : [];
-    for (const askNode of askNodes) {
-      if (isEditingInside(askNode) && r.run_status === "waiting") continue;
-      const key = askNode.dataset.askKey || "";
-      populateAskCard(askNode, askItemsByKey.get(key), r);
-    }
     const attachNodes = typeof document.querySelectorAll === "function"
-      ? document.querySelectorAll(`.gw-attach-card[data-proposal-id="${CSS.escape(r.proposal_id)}"]`)
+      ? document.querySelectorAll(`.gw-attach-card[data-item-key="${CSS.escape(k)}"], .gw-attach-card[data-proposal-id="${CSS.escape(k)}"]`)
       : [];
     for (const attachNode of attachNodes) {
       if (isEditingInside(attachNode) && isNeedsYou(r)) continue;

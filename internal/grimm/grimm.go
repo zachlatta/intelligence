@@ -39,6 +39,12 @@ const (
 	OpusModel    = "claude-opus-5-5"
 	// MaxText bounds one message, task or directive.
 	MaxText = 20000
+	// MaxResultSummary bounds a bus post's --summary, in characters: it is what the manager's
+	// wakeup carries in place of the body.
+	MaxResultSummary = 400
+	// MaxUnsummarizedPost is the longest post to grimm, in characters, that may go without a
+	// --summary: its wakeup carries it whole. A longer one is refused, never cut.
+	MaxUnsummarizedPost = 1500
 	// commandTTL is how long a Grimm command may wait for its host.
 	commandTTL = 10 * time.Minute
 	// updateDebounce gathers worker news for this long before waking a steering-capable manager.

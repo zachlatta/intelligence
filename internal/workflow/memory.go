@@ -10,8 +10,9 @@ import (
 const finderMemory = int64(1 << 30)
 
 // Unknown projects reserve finderMemory until their finder selects a repository. A selected
-// project's estimate is continuous p85 over fourteen days capped by the max of the five most
-// recent succeeded runs in that group, floored at 1 GiB, without a multiplier.
+// project's estimate is continuous p85 over fourteen days capped by the median of the five most
+// recent succeeded runs in that group once at least five runs exist, floored at 1 GiB, without a
+// multiplier.
 // Prefer its workflow/repository's last fourteen days, then ninety-day history.
 // A new project takes its workflow's cross-repository estimate before the repository's
 // cross-workflow estimate (each recent then older), and only then the 4 GiB fallback.

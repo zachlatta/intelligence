@@ -183,19 +183,21 @@ func (a *app) deleteWorkflow(v viewer) http.HandlerFunc {
 	}
 }
 
-// startRun: POST /api/workflow-runs {"workflowId", "input", "host"}: on host, one of the account's,
-// or with none, on the host the workflow names.
+// startRun: POST /api/workflow-runs {"workflowId", "input", "host", "dependsOn", "dependencyCondition"}:
+// on host, one of the account's, or with none, on the host the workflow names.
 func (a *app) startRun(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			WorkflowID string `json:"workflowId"`
-			Input      string `json:"input"`
-			Host       string `json:"host"`
+			WorkflowID          string   `json:"workflowId"`
+			Input               string   `json:"input"`
+			Host                string   `json:"host"`
+			DependsOn           []string `json:"dependsOn,omitempty"`
+			DependencyCondition string   `json:"dependencyCondition,omitempty"`
 		}
 		if !decodeJSON(w, r, &req) {
 			return
 		}
-		id, err := a.wf.StartRun(r.Context(), v.acct.ID, req.WorkflowID, req.Input, strings.TrimSpace(req.Host))
+		id, err := a.wf.StartRunWithDependencies(r.Context(), v.acct.ID, req.WorkflowID, req.Input, strings.TrimSpace(req.Host), req.DependsOn, strings.TrimSpace(req.DependencyCondition))
 		if err != nil {
 			workflowError(w, err)
 			return
@@ -204,6 +206,41 @@ func (a *app) startRun(v viewer) http.HandlerFunc {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]string{"id": id})
+	}
+}
+
+// startAnywayRun: POST /api/workflow-runs/{id}/start-anyway {}: human-only browser override to
+// start a dependency-blocked run anyway.
+func (a *app) startAnywayRun(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct{}
+		if !decodeJSON(w, r, &req) {
+			return
+		}
+		if err := a.wf.StartAnywayFromBrowser(r.Context(), v.acct.ID, r.PathValue("id")); err != nil {
+			workflowError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+// addRunDependencies: POST /api/workflow-runs/{id}/dependencies {"dependsOn", "dependencyCondition"}:
+// adds upstream dependencies to a run still waiting on dependencies (409 otherwise), rejecting cycles.
+func (a *app) addRunDependencies(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			DependsOn           []string `json:"dependsOn"`
+			DependencyCondition string   `json:"dependencyCondition,omitempty"`
+		}
+		if !decodeJSON(w, r, &req) {
+			return
+		}
+		if err := a.wf.AddRunDependencies(r.Context(), v.acct.ID, r.PathValue("id"), req.DependsOn, strings.TrimSpace(req.DependencyCondition)); err != nil {
+			workflowError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	}
 }
 
@@ -590,6 +627,10 @@ func (r runRow) StatusLabel() string {
 		return "retrying"
 	}
 	switch r.Status {
+	case workflow.WaitingDependency:
+		return "waiting on dependency"
+	case workflow.DependencyBlocked:
+		return "blocked on dependency"
 	case workflow.FindingProject, workflow.StartingOrchestrator, workflow.Running:
 		return "running"
 	case workflow.Stalled:
@@ -630,11 +671,11 @@ func (r runRow) StatusClass() string {
 		return "st-running"
 	case workflow.Waiting:
 		return "st-needs"
-	case workflow.Queued:
+	case workflow.Queued, workflow.WaitingDependency:
 		return "st-queued"
 	case workflow.Succeeded:
 		return "st-done"
-	case workflow.Failed, workflow.Stalled:
+	case workflow.Failed, workflow.Stalled, workflow.DependencyBlocked:
 		return "st-error"
 	}
 	return ""
@@ -878,6 +919,8 @@ func runStatusTabs(selected string) []runStatusTab {
 	tabs := []runStatusTab{
 		{Key: "all", Label: "All"},
 		{Key: "running", Label: "Running", Statuses: []string{workflow.FindingProject, workflow.StartingOrchestrator, workflow.Running}},
+		{Key: "waiting_dependency", Label: "Waiting on dep", Statuses: []string{workflow.WaitingDependency}},
+		{Key: "dependency_blocked", Label: "Blocked", Statuses: []string{workflow.DependencyBlocked}},
 		{Key: "queued", Label: "Queued", Statuses: []string{workflow.Queued}},
 		{Key: "waiting", Label: "Needs you", Statuses: []string{workflow.Waiting}},
 		{Key: "stalled", Label: "Stalled", Statuses: []string{workflow.Stalled}},
@@ -1206,10 +1249,16 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 				}
 			}
 		}
+		dependencies, dependents, err := readRunDependencies(ctx, v.pool, id)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		slices.Reverse(emails) // oldest first, as a thread reads
 		renderWorkflows(w, "run", map[string]any{"Version": cfg.Version, "Now": cfg.Now(), "Run": run, "Steps": stepViews(run, events, visits, cfg.Now()),
 			"Agents": agents, "Before": before, "Events": events, "Emails": emails, "VoiceMemos": voiceMemos, "ArchiveStatus": archiveStatus, "ArchiveError": archiveError, "Dictation": dictationPath(cfg),
-			"PendingSecrets": pendingSecrets, "Secrets": secrets, "SecretsConfigured": cfg.SecretBox != nil})
+			"PendingSecrets": pendingSecrets, "Secrets": secrets, "SecretsConfigured": cfg.SecretBox != nil,
+			"Dependencies": dependencies, "Dependents": dependents})
 	}
 }
 

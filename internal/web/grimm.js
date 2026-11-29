@@ -81,23 +81,61 @@ function parseFileURL(raw) {
   if (!filePath.startsWith("/") || filePath.length < 2 || filePath.includes("\u0000")) return null;
   return { path: filePath, hash };
 }
-function fileLinkHTML(labelHTML, rawURL) {
-  const info = parseFileURL(rawURL);
+function fileAnchorHTML(labelHTML, info) {
   if (!info) return null;
   const href = `#file-${encodeURIComponent(info.path)}${info.hash || ""}`;
   return `<a class="g-file-link" href="${esc(href)}" data-file-path="${esc(info.path)}"${info.hash ? ` data-file-hash="${esc(info.hash)}"` : ""} title="${esc(info.path)}"><span class="g-file-ico" aria-hidden="true">📄</span>${labelHTML}</a>`;
 }
-function md(src, names) {
+function fileLinkHTML(labelHTML, rawURL) {
+  return fileAnchorHTML(labelHTML, parseFileURL(rawURL));
+}
+const REL_PATH_EXT = /\.(?:md|markdown|mdx|go|js|mjs|cjs|ts|tsx|jsx|css|scss|html|htm|json|ya?ml|sql|py|sh|bash|zsh|txt|toml|rs|rb|kt|java|swift|c|h|cpp|hpp|csv|png|jpe?g|gif|webp|svg|pdf)$/i;
+function resolveRelativePath(raw, baseDir) {
+  const base = String(baseDir || "").replace(/\/+$/, "");
+  if (!base || !base.startsWith("/")) return null;
+  let s = unescAttr(raw).trim();
+  if (!s || s.startsWith("/") || s.includes("://") || s.includes("\u0000")) return null;
+  let hash = "";
+  const hashIdx = s.indexOf("#");
+  if (hashIdx >= 0) {
+    const frag = s.slice(hashIdx);
+    s = s.slice(0, hashIdx);
+    if (/^#L\d+(-L?\d+)?$/i.test(frag)) hash = frag;
+    else return null;
+  }
+  if (!s.includes("/") || !REL_PATH_EXT.test(s)) return null;
+  const parts = s.split("/");
+  if (parts.some((p) => !p || p === "." || p === ".." || /[\s<>"'`]/.test(p))) return null;
+  return { path: `${base}/${s}`, hash };
+}
+function relFileLinkHTML(labelHTML, rawPath, baseDir) {
+  return fileAnchorHTML(labelHTML, resolveRelativePath(rawPath, baseDir));
+}
+function cleanUpdateBody(body) {
+  let s = String(body || "").trim();
+  if (!s) return "";
+  s = s.replace(/^\[Grimm update\][^\n]*\n*/i, "");
+  s = s.replace(/\n+(?:Review the update|Decide whether|Respond to the human|Report back to)[^\n]*(?:\n[^\n]*)?$/i, "");
+  return s.trim();
+}
+function md(src, names, worktreeOverride) {
+  const baseDir = worktreeOverride !== undefined ? worktreeOverride : ((typeof S !== "undefined" && S && S.session && (S.session.worktree || S.session.repo)) || "");
   const blocks = [];
   const text = String(src ?? "").replace(/```([\w-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
-    blocks.push(`<pre><code>${esc(code.replace(/\n$/, ""))}</code></pre>`);
+    const langAttr = lang ? ` data-lang="${esc(lang)}"` : "";
+    blocks.push(`<pre${langAttr}><code>${esc(code.replace(/\n$/, ""))}</code></pre>`);
     return `\u0000${blocks.length - 1}\u0000`;
   });
   const nameRe = names && names.length ? new RegExp(`\\b(${names.map((n) => n.replace(/[-]/g, "\\-")).join("|")})\\b`, "g") : null;
   const inline = (s) => {
     const codes = [];
-    s = esc(s).replace(/`([^`]+)`/g, (_, c) => { codes.push(`<code>${c}</code>`); return `\u0001${codes.length - 1}\u0001`; });
+    s = esc(s).replace(/`([^`]+)`/g, (_, c) => {
+      const rel = baseDir ? relFileLinkHTML(`<code>${c}</code>`, c, baseDir) : null;
+      codes.push(rel || `<code>${c}</code>`);
+      return `\u0001${codes.length - 1}\u0001`;
+    });
     s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/~~([^~\n]+)~~/g, "<del>$1</del>")
       .replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, "$1<em>$2</em>")
       .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
       .replace(/\[([^\]]+)\]\((file:\/\/[^\s)]+)\)/g, (full, label, url) => fileLinkHTML(label, url) || full)
@@ -108,6 +146,21 @@ function md(src, names) {
         const name = info.path.split("/").pop() || info.path;
         return pre + fileLinkHTML(esc(name), url);
       });
+    if (baseDir) {
+      let inLink = false;
+      s = s.split(/(<[^>]+>)/).map((p) => {
+        if (p.startsWith("<")) {
+          if (/^<a[\s>]/i.test(p)) inLink = true;
+          else if (/^<\/a>/i.test(p)) inLink = false;
+          return p;
+        }
+        if (inLink) return p;
+        return p.replace(/(^|[\s(])((?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,8}(?:#L\d+(?:-L?\d+)?)?)/g, (full, pre, rp) => {
+          const link = relFileLinkHTML(esc(rp), rp, baseDir);
+          return link ? pre + link : full;
+        });
+      }).join("");
+    }
     if (nameRe) {
       let inLink = false;
       s = s.split(/(<[^>]+>)/).map((p) => {
@@ -129,6 +182,7 @@ function md(src, names) {
     let m;
     if (/^\u0000\d+\u0000$/.test(line.trim())) { out.push(line.trim()); i++; continue; }
     if (/^\s*$/.test(line)) { i++; continue; }
+    if (/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(line)) { out.push("<hr>"); i++; continue; }
     if ((m = line.match(/^(#{1,4})\s+(.*)$/))) { out.push(`<h${m[1].length + 1}>${inline(m[2])}</h${m[1].length + 1}>`); i++; continue; }
     if (LIST_RE.test(line)) {
       const start = i;
@@ -151,7 +205,7 @@ function md(src, names) {
       continue;
     }
     const para = [];
-    while (i < lines.length && !/^\s*$/.test(lines[i]) && !/^(#{1,4})\s/.test(lines[i]) && !LIST_RE.test(lines[i]) && !/^\u0000\d+\u0000$/.test(lines[i].trim())) { para.push(lines[i]); i++; }
+    while (i < lines.length && !/^\s*$/.test(lines[i]) && !/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(lines[i]) && !/^(#{1,4})\s/.test(lines[i]) && !LIST_RE.test(lines[i]) && !/^\u0000\d+\u0000$/.test(lines[i].trim())) { para.push(lines[i]); i++; }
     out.push(`<p>${para.map(inline).join("<br>")}</p>`);
   }
   return out.join("").replace(/\u0000(\d+)\u0000/g, (_, n) => blocks[+n]);
@@ -281,11 +335,14 @@ const root = $("#grimm");
 const S = {
   id: root ? root.dataset.session : "",
   session: {}, workers: [], directives: [], quota: [],
-  items: new Map(), nodes: new Map(), order: [], bus: [], feed: [],
-  focus: null, focusTab: "log", focusES: null, focusReconnectTimer: null, focusReconnectDelay: 1000, focusEntries: new Map(), focusWorker: null,
+  items: new Map(), nodes: new Map(), order: [], bus: [],
+  workedOpen: new Map(), workedNodes: new Map(),
+  focus: null, focusTab: "updates", focusES: null, focusReconnectTimer: null, focusReconnectDelay: 1000, focusEntries: new Map(), focusWorker: null,
+  focusTaskOpen: new Map(), focusBusOpen: new Set(), focusLogOpen: new Set(),
   es: null, lastEventId: "", hiddenAt: 0, reconnectTimer: null, reconnectDelay: 1000,
   optimistic: new Map(), optimisticWorking: false,
   mdTimers: new Map(), mdParsedText: new Map(), mdLastAt: new Map(),
+  pinned: true, ready: false, gotThread: false, gotState: false, unseen: 0,
 };
 let nextClientId = 0;
 function workerByName(name) { return S.workers.find((w) => w.name === name); }
@@ -382,7 +439,8 @@ function renderItem(it, isLast) {
     }
     case "update": {
       const sums = (data.summaries || []).map(esc).join(" · ");
-      node = el("div", "", `<div class="g-update" role="button" tabindex="0"><span class="g-uline">⚡ <b>Update</b> ${sums}</span></div><div class="g-update-detail" hidden><pre>${esc(it.body)}</pre></div>`);
+      const cleaned = cleanUpdateBody(it.body);
+      node = el("div", "", `<div class="g-update" role="button" tabindex="0"><span class="g-uline">⚡ <b>Update</b> ${sums}</span></div><div class="g-update-detail g-md g-md-compact" hidden>${md(cleaned || it.body, names)}</div>`);
       const toggle = () => { const dd = $(".g-update-detail", node); dd.hidden = !dd.hidden; };
       $(".g-update", node).addEventListener("click", toggle);
       $(".g-update", node).addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } });
@@ -411,8 +469,32 @@ function renderItem(it, isLast) {
   node.dataset.id = it.item_id;
   return node;
 }
-function nearBottom() { const t = $("#g-thread"); return t.scrollHeight - t.scrollTop - t.clientHeight < 160; }
-function scrollBottom(force) { const t = $("#g-thread"); if (force || nearBottom()) requestAnimationFrame(() => { t.scrollTop = t.scrollHeight; }); }
+let lastScrollTop = 0;
+let newPillEl = null;
+function syncNewPill() {
+  const p = newPillEl || $("#g-new-pill");
+  if (!p) return;
+  p.hidden = S.pinned || S.unseen <= 0;
+  if (!p.hidden) p.textContent = `↓ ${S.unseen} new`;
+}
+function pinToBottom() {
+  const t = $("#g-thread");
+  if (!t) return;
+  S.pinned = true;
+  S.unseen = 0;
+  syncNewPill();
+  t.scrollTop = t.scrollHeight;
+  lastScrollTop = t.scrollTop;
+}
+function finishInitialPin() {
+  if (S.ready || !S.gotThread || !S.gotState) return;
+  S.ready = true;
+  if (scrollToHashTarget()) S.pinned = false;
+  else pinToBottom();
+  $("#g-thread")?.classList.remove("g-loading");
+}
+function nearBottom() { return S.pinned; }
+function scrollBottom(force) { if (force || S.pinned) pinToBottom(); }
 function lastAssistantID() {
   for (let i = S.order.length - 1; i >= 0; i--) {
     const it = S.items.get(S.order[i]);
@@ -439,7 +521,13 @@ function flushMarkdown(id) {
   }
 }
 function flushAllMarkdown() {
-  for (const id of [...S.mdTimers.keys()]) flushMarkdown(id);
+  const ids = new Set(S.mdTimers.keys());
+  for (const [id, it] of S.items) {
+    if (it.kind === "assistant_message" && S.mdParsedText.get(id) !== (it.body || "")) {
+      ids.add(id);
+    }
+  }
+  for (const id of ids) flushMarkdown(id);
 }
 function updateAssistantNode(node, it, isLast) {
   const m = $(".g-md", node);
@@ -505,11 +593,18 @@ function markSupersededReasoning() {
 function applyDeltas(deltas) {
   const stick = nearBottom() && !loadingOlder;
   const last = lastAssistantID();
+  let drifted = false;
   for (const dl of deltas) {
+    if (!dl || !dl.append) continue;
     const it = S.items.get(dl.item_id);
     const node = S.nodes.get(dl.item_id);
-    if (!it || !node || !dl.append) continue;
-    it.body = (it.body || "") + dl.append;
+    if (!it || !node) { drifted = true; continue; }
+    const curBody = it.body || "";
+    if (typeof dl.offset === "number" && curBody.length !== dl.offset) {
+      drifted = true;
+      continue;
+    }
+    it.body = curBody + dl.append;
     if (it.kind === "assistant_message") {
       updateAssistantNode(node, it, dl.item_id === last);
     } else if (it.kind === "reasoning") {
@@ -521,6 +616,7 @@ function applyDeltas(deltas) {
   }
   markSupersededReasoning();
   if (stick) scrollBottom(true);
+  if (drifted) reconcileThread();
 }
 function reconcileWorkflowAttachments() {
   const mergedAttachIds = new Set();
@@ -538,14 +634,15 @@ function reconcileWorkflowAttachments() {
     }
     if (!msgs.length || !attaches.length) return;
     for (const a of attaches) {
-      const pid = (a.it.data && a.it.data.proposalId) || "";
-      if (!pid) continue;
+      const d = a.it.data || {};
+      const key = d.itemKey || d.proposalId || d.runId || "";
+      if (!key) continue;
       // Attach to the next manager message in this turn, or else the last one before it.
       const nextMsg = msgs.find((m) => m.idx > a.idx) || msgs[msgs.length - 1];
       if (!nextMsg) continue;
       mergedAttachIds.add(a.it.item_id);
       if (!byMsg.has(nextMsg.it.item_id)) byMsg.set(nextMsg.it.item_id, []);
-      byMsg.get(nextMsg.it.item_id).push({ proposalId: pid, note: a.it.body || "" });
+      byMsg.get(nextMsg.it.item_id).push({ itemKey: key, proposalId: d.proposalId || "", runId: d.runId || "", note: a.it.body || "" });
     }
   };
   for (let i = 0; i < S.order.length; i++) {
@@ -566,6 +663,98 @@ function reconcileWorkflowAttachments() {
   }
   return { mergedAttachIds, byMsg };
 }
+function isWorkStepKind(kind) {
+  return kind === "reasoning" || kind === "tool_call";
+}
+function groupWorkedRuns() {
+  const box = $("#g-items");
+  if (!box) return;
+  const working = managerWorking();
+  const desired = []; // array of top-level nodes in #g-items
+  const usedGroups = new Set();
+  let i = 0;
+  while (i < S.order.length) {
+    const id = S.order[i];
+    const it = S.items.get(id);
+    const node = S.nodes.get(id);
+    if (!it || !node) { i++; continue; }
+    if (isWorkStepKind(it.kind)) {
+      const runIds = [];
+      let j = i;
+      while (j < S.order.length) {
+        const jid = S.order[j];
+        const jit = S.items.get(jid);
+        const jnode = S.nodes.get(jid);
+        if (!jit || !jnode) { j++; continue; }
+        if (!isWorkStepKind(jit.kind)) break;
+        runIds.push(jid);
+        j++;
+      }
+      if (runIds.length >= 2) {
+        const key = runIds[0];
+        usedGroups.add(key);
+        let hasReplyAfter = false;
+        for (let k = j; k < S.order.length; k++) {
+          const kit = S.items.get(S.order[k]);
+          if (kit && kit.kind === "assistant_message" && (kit.body || "").trim()) { hasReplyAfter = true; break; }
+          if (kit && kit.kind === "human") break;
+        }
+        const anyRunning = runIds.some((rid) => {
+          const rit = S.items.get(rid);
+          return rit && rit.kind === "tool_call" && rit.item && rit.item.status === "running";
+        });
+        const isActiveRun = !hasReplyAfter && (anyRunning || (working && j === S.order.length));
+        let grp = S.workedNodes.get(key);
+        if (!grp) {
+          grp = el("details", "g-worked", `<summary class="g-worked-sum"><span class="g-worked-label"></span><span class="g-worked-caret" aria-hidden="true">▸</span></summary><div class="g-worked-steps"></div>`);
+          grp.dataset.workedKey = key;
+          grp.addEventListener("toggle", () => {
+            S.workedOpen.set(key, grp.open);
+            const caret = $(".g-worked-caret", grp);
+            if (caret) caret.textContent = grp.open ? "▾" : "▸";
+          });
+          S.workedNodes.set(key, grp);
+        }
+        const stepsEl = $(".g-worked-steps", grp);
+        let prevStep = null;
+        for (const rid of runIds) {
+          const rn = S.nodes.get(rid);
+          if (!rn) continue;
+          if (rn.parentNode !== stepsEl || (prevStep ? prevStep.nextSibling !== rn : stepsEl.firstChild !== rn)) {
+            stepsEl.insertBefore(rn, prevStep ? prevStep.nextSibling : stepsEl.firstChild);
+          }
+          prevStep = rn;
+        }
+        const lbl = $(".g-worked-label", grp);
+        if (lbl) lbl.textContent = isActiveRun ? `Working (${runIds.length} steps)…` : `Worked (${runIds.length} steps)`;
+        grp.classList.toggle("is-active", isActiveRun);
+        const manual = S.workedOpen.has(key) ? S.workedOpen.get(key) : null;
+        const shouldOpen = manual !== null ? manual : isActiveRun;
+        if (grp.open !== shouldOpen) grp.open = shouldOpen;
+        const caret = $(".g-worked-caret", grp);
+        if (caret) caret.textContent = grp.open ? "▾" : "▸";
+        desired.push(grp);
+        i = j;
+        continue;
+      }
+    }
+    desired.push(node);
+    i++;
+  }
+  for (const [key, grp] of S.workedNodes) {
+    if (!usedGroups.has(key)) {
+      grp.remove();
+      S.workedNodes.delete(key);
+    }
+  }
+  let prevNode = null;
+  for (const node of desired) {
+    if (node.parentNode !== box || (prevNode ? prevNode.nextSibling !== node : box.firstChild !== node)) {
+      box.insertBefore(node, prevNode ? prevNode.nextSibling : box.firstChild);
+    }
+    prevNode = node;
+  }
+}
 function upsertItems(items, reset) {
   items = items || [];
   const stick = reset || (nearBottom() && !loadingOlder);
@@ -574,16 +763,18 @@ function upsertItems(items, reset) {
     const open = new Set([...S.items.values()].filter((x) => x._open).map((x) => x.item_id));
     for (const t of S.mdTimers.values()) clearTimeout(t);
     S.mdTimers.clear(); S.mdParsedText.clear(); S.mdLastAt.clear();
+    S.workedNodes.clear();
     S.items = new Map(); S.nodes = new Map(); S.order = []; box.innerHTML = "";
     // re-attach any still-in-flight optimistic bubbles
     for (const [cid, p] of S.optimistic) { S.items.set(cid, p); S.order.push(cid); }
     items.forEach((it) => { if (open.has(it.item_id)) it._open = true; });
   }
   reconcileOptimistic(items);
+  const addedIds = [];
   for (const it of items) {
     const prev = S.items.get(it.item_id);
     if (prev && prev._open) it._open = true;
-    if (!prev) S.order.push(it.item_id);
+    if (!prev) { S.order.push(it.item_id); addedIds.push(it.item_id); }
     S.items.set(it.item_id, it);
   }
   if (items.length || reset) {
@@ -593,6 +784,10 @@ function upsertItems(items, reset) {
     });
   }
   const { mergedAttachIds, byMsg } = reconcileWorkflowAttachments();
+  if (!reset && !loadingOlder && S.ready && !S.pinned && addedIds.length) {
+    const freshCount = addedIds.filter((id) => !mergedAttachIds.has(id)).length;
+    if (freshCount > 0) { S.unseen += freshCount; syncNewPill(); }
+  }
   const last = lastAssistantID();
   const touched = new Set(items.map((i) => i.item_id));
   if (reset) for (const cid of S.optimistic.keys()) touched.add(cid);
@@ -627,17 +822,10 @@ function upsertItems(items, reset) {
     if (node) node.replaceWith(fresh); else box.append(fresh);
     S.nodes.set(id, fresh);
   }
-  // keep DOM order equal to S.order using S.nodes (O(1) lookup, no querySelector scans)
-  let prevNode = null;
-  for (const id of S.order) {
-    const node = S.nodes.get(id);
-    if (!node) continue;
-    if (prevNode ? prevNode.nextSibling !== node : box.firstChild !== node) box.insertBefore(node, prevNode ? prevNode.nextSibling : box.firstChild);
-    prevNode = node;
-  }
+  groupWorkedRuns();
   markSupersededReasoning();
   $("#g-empty").hidden = S.items.size > 0;
-  if (!scrollToHashTarget() && stick) scrollBottom(true);
+  if (S.ready && !scrollToHashTarget() && stick) scrollBottom(true);
 }
 
 // ---------- older thread items, read through /api/sql a page at a time ----------
@@ -653,10 +841,27 @@ async function loadOlder() {
     const q = root.dataset.olderSql.replace(":session", sqlText(S.id)).replace(":at", sqlText(oldest.at)).replace(":item", sqlText(oldest.item_id));
     const rows = await sql(q);
     const t = $("#g-thread");
+    const box = $("#g-items");
+    const hasRect = typeof t.getBoundingClientRect === "function";
+    const tTop = hasRect ? t.getBoundingClientRect().top : 0;
+    let anchor = null;
+    if (hasRect) {
+      for (const ch of box.children) {
+        if (ch.getBoundingClientRect().bottom > tTop) { anchor = ch; break; }
+      }
+      if (!anchor) anchor = box.firstElementChild;
+    }
+    const anchorOffset = anchor ? anchor.getBoundingClientRect().top - tTop : 0;
     const fromBottom = t.scrollHeight - t.scrollTop;
-    upsertItems(rows.map((r) => r[0]), false);
-    t.scrollTop = t.scrollHeight - fromBottom; // keep what was in view where it was
     S.older = rows.length >= 200;
+    btn.hidden = !S.older;
+    if (rows.length) upsertItems(rows.map((r) => r[0]), false);
+    if (anchor && anchor.isConnected) {
+      t.scrollTop += (anchor.getBoundingClientRect().top - tTop) - anchorOffset;
+    } else if (rows.length) {
+      t.scrollTop = t.scrollHeight - fromBottom;
+    }
+    lastScrollTop = t.scrollTop;
   } catch (e) {
     toast("Could not load older messages: " + e.message, true);
   } finally {
@@ -750,10 +955,14 @@ function renderSession() {
   const moreModelVal = $("#g-more-model-val");
   if (moreModelVal) moreModelVal.textContent = `${mgrModel}${mgrThinking}`;
   const modelEl = $("#g-model");
+  const pickerDot = $("#g-picker-dot");
+  const pickerBtn = $("#g-picker-btn");
   if (archived) {
     closeCapPopover(false);
     document.title = `Grimm · ${s.title || s.repo} (ended)`;
     const pill = $("#g-pill"); pill.dataset.state = "offline";
+    if (pickerDot) pickerDot.dataset.state = "offline";
+    if (pickerBtn) pickerBtn.title = "Switch session · Ended";
     $("#g-pill-label").textContent = "Ended";
     if (modelEl) modelEl.textContent = "";
     pill.title = "This session has ended. Transcripts and roster are read-only.";
@@ -767,6 +976,7 @@ function renderSession() {
   const rawState = s.manager_state || "offline";
   const st = S.optimisticWorking && rawState !== "working" ? "working" : rawState;
   const pill = $("#g-pill"); pill.dataset.state = st;
+  if (pickerDot) pickerDot.dataset.state = st;
   const working = st === "working" || st === "starting";
   if (modelEl) {
     modelEl.textContent = ` · ${shortModelName(mgrModel, s.manager_thinking)}`;
@@ -781,6 +991,7 @@ function renderSession() {
   if (s.pending_updates && !working) label += ` · ${s.pending_updates} queued`;
   if (s.host_online === false) label += ` · ${s.host} offline`;
   $("#g-pill-label").textContent = label;
+  if (pickerBtn) pickerBtn.title = `Switch session · ${label}`;
   const mgrAgent = s.manager_agent_id ? " · agent " + String(s.manager_agent_id).slice(0, 8) : "";
   const mgrTurns = s.manager_turns != null ? ` · ${s.manager_turns} turns` : "";
   pill.title = `Manager: ${mgrProv}/${mgrModel}${mgrThinking}${s.manager_login ? " on " + s.manager_login : ""}${mgrAgent}${mgrTurns}${s.manager_error ? "\n" + s.manager_error : ""}`;
@@ -1130,12 +1341,17 @@ function renderQuota() {
     node.title = tip;
     list.append(node);
   }
+  const topElig = cands.find((c) => c.eligible && c.remaining_pct != null);
+  const moreQuotaVal = $("#g-more-quota-val");
+  if (moreQuotaVal) moreQuotaVal.textContent = topElig ? `${Number(topElig.remaining_pct).toFixed(0)}% rem` : "";
   $("#g-quota-meta").textContent = `${S.session.host || "host"} · ${shortTime(new Date().toISOString())} · hover a row for score and account`;
 }
 
-// ---------- directives, bus, activity ----------
+// ---------- directives, bus ----------
 function renderDirectives() {
   const ol = $("#g-directives"); ol.innerHTML = "";
+  const moreDirVal = $("#g-more-directives-val");
+  if (moreDirVal) moreDirVal.textContent = S.directives.length ? String(S.directives.length) : "";
   const archived = isArchived();
   for (const d of S.directives) {
     const li = el("li"); li.value = d.seq; li.textContent = d.text;
@@ -1150,11 +1366,39 @@ function renderDirectives() {
     ol.append(li);
   }
 }
-function busLi(m) {
-  const li = el("li", `k-${esc(m.kind)}`, `<div class="route"><b>${esc(m.sender)}</b> → <b>${esc(m.recipient)}</b><span class="kind">${esc(m.kind)}</span> · ${shortTime(m.created_at)}</div><div class="body"></div>`);
-  $(".body", li).textContent = m.body;
-  li.addEventListener("click", () => li.classList.toggle("open"));
+function busLi(m, openSet) {
+  const raw = String(m.body || "");
+  const isLong = raw.length > 320 || raw.split("\n").length > 6;
+  const isOpen = !!(isLong && openSet && openSet.has(m.id));
+  const senderHTML = workerByName(m.sender) ? chipHTML(m.sender) : `<b>${esc(m.sender)}</b>`;
+  const recipHTML = workerByName(m.recipient) ? chipHTML(m.recipient) : `<b>${esc(m.recipient)}</b>`;
+  const li = el("li", `k-${esc(m.kind)}${isLong ? " is-clamped" : ""}${isOpen ? " open" : ""}`,
+    `<div class="route">${senderHTML} <span class="g-bus-arrow" aria-hidden="true">→</span> ${recipHTML}<span class="kind">${esc(m.kind)}</span><time class="g-bus-time">${shortTime(m.created_at)}</time></div>` +
+    `<div class="body g-md g-md-compact">${md(raw, knownNames())}</div>` +
+    (isLong ? `<button type="button" class="g-bus-more">${isOpen ? "Show less" : "Show more"}</button>` : ""));
+  const syncMore = () => {
+    const btn = $(".g-bus-more", li);
+    if (btn) btn.textContent = li.classList.contains("open") ? "Show less" : "Show more";
+  };
+  li.addEventListener("click", (e) => {
+    if (e.target.closest("a, pre, code, .g-wchip")) return;
+    if (e.target.closest("button") && !e.target.closest(".g-bus-more")) return;
+    if (!isLong) return;
+    const nowOpen = li.classList.toggle("open");
+    if (openSet) { if (nowOpen) openSet.add(m.id); else openSet.delete(m.id); }
+    syncMore();
+  });
   return li;
+}
+function syncBusSysToggle() {
+  const ul = $("#g-bus");
+  const btn = $("#g-bus-sys-toggle");
+  if (!ul || !btn) return;
+  const sysCount = S.bus.filter((m) => m.kind === "system").length;
+  btn.hidden = sysCount === 0;
+  const showing = ul.classList.contains("show-system");
+  btn.setAttribute("aria-pressed", showing ? "true" : "false");
+  btn.textContent = showing ? `Hide system (${sysCount})` : `Show system (${sysCount})`;
 }
 function addBus(items) {
   const ul = $("#g-bus");
@@ -1164,27 +1408,25 @@ function addBus(items) {
     S.bus.push(m); ul.append(busLi(m));
   }
   while (S.bus.length > 300) { S.bus.shift(); ul.firstChild?.remove(); }
+  syncBusSysToggle();
   if (stick) ul.scrollTop = ul.scrollHeight;
-  if (S.focus && S.focusTab === "bus") renderFocusBody();
-}
-function addFeed(items) {
-  for (const f of items) if (!S.feed.some((x) => x.id === f.id)) S.feed.push(f);
-  S.feed = S.feed.slice(-120);
-  const ul = $("#g-feed"); ul.innerHTML = "";
-  for (const f of S.feed.slice().reverse()) {
-    const li = el("li", "", `<time>${shortTime(f.at)}</time><span class="${f.level === "warn" ? "warn" : ""}"></span>`);
-    $("span", li).textContent = f.text; ul.append(li);
-  }
+  if (S.focus && S.focusTab === "updates") renderFocusBody();
 }
 
 // ---------- worker focus ----------
+function closeFocusMenu() {
+  const pop = $("#g-focus-more-pop"), btn = $("#g-focus-more-btn");
+  if (pop) pop.hidden = true;
+  if (btn) btn.setAttribute("aria-expanded", "false");
+}
 function openFocus(name) {
   if (!workerByName(name)) return;
   if (S.focus !== name) { S.focusEntries = new Map(); S.focusWorker = null; }
   S.focus = name;
   $("#g-focus").hidden = false;
+  closeFocusMenu();
   if (matchMedia("(max-width: 780px)").matches) setTab("team");
-  setFocusTab("log");
+  setFocusTab("updates");
   renderFocusHead();
   if (S.focusReconnectTimer) { clearTimeout(S.focusReconnectTimer); S.focusReconnectTimer = null; }
   if (S.focusES) S.focusES.close();
@@ -1212,11 +1454,12 @@ function openFocus(name) {
   });
   const card = document.querySelector(`.g-card[data-worker="${CSS.escape(name)}"]`);
   if (card) { card.classList.remove("flash"); void card.offsetWidth; card.classList.add("flash"); }
-  $("#g-focus-input").focus({ preventScroll: true });
+  if (!matchMedia("(pointer: coarse)").matches) $("#g-focus-input").focus({ preventScroll: true });
 }
 function closeFocus() {
   S.focus = null; $("#g-focus").hidden = true;
   if (S.focusReconnectTimer) { clearTimeout(S.focusReconnectTimer); S.focusReconnectTimer = null; }
+  closeFocusMenu();
   if (S.focusES) { S.focusES.close(); S.focusES = null; }
 }
 function renderFocusHead() {
@@ -1226,7 +1469,7 @@ function renderFocusHead() {
   $("#g-focus-name").textContent = w.name;
   $("#g-focus-sub").textContent = `${w.role} · ${PROVIDER[w.provider] || w.provider} ${w.model} · ${w.login}`;
   const pill = $("#g-focus-status"); pill.className = `g-status ${w.status}`; pill.textContent = w.status;
-  $("#g-focus-id").textContent = w.agent_id ? "agent " + w.agent_id.slice(0, 8) : "";
+  $("#g-focus-id").textContent = w.agent_id ? w.agent_id.slice(0, 8) : "—";
   $("#g-focus-form").hidden = archived;
   $("#g-focus-stop").hidden = archived;
   $("#g-focus-archive").hidden = archived;
@@ -1238,18 +1481,37 @@ function setFocusTab(tab) {
   $$("#g-focus-tabs button").forEach((b) => b.classList.toggle("active", b.dataset.ftab === tab));
   renderFocusBody(true);
 }
-function logLine(e) {
+function logEntryNode(e, focusName) {
   const it = e.item || {};
+  const names = knownNames();
+  const logKey = `${focusName || ""}:${e.seq_start}`;
+  if (e.kind === "assistant_message") {
+    return el("div", "g-log-entry g-log-msg g-md g-md-compact", md(e.text || "", names));
+  }
+  if (e.kind === "user_message") {
+    return el("div", "g-log-entry g-log-user", `<div class="g-log-tag">Message</div><div class="g-md g-md-compact">${md(e.text || "", names)}</div>`);
+  }
   if (e.kind === "tool_call") {
     const d = describeTool(it);
     const what = d.info.command || d.info.detail.filePath || d.info.detail.query || "";
     const failed = d.info.status === "failed";
-    return `<span class="${failed ? "t-err" : "t-tool"}">[${esc(failed ? "Failed " + d.info.name : d.info.name)}]</span> ${esc(String(what).split("\n")[0].slice(0, 400))}`;
+    const summary = `${failed ? "✕ " : ""}${d.label || d.info.name}`;
+    const det = el("details", `g-log-entry g-log-tool${failed ? " is-err" : ""}`,
+      `<summary><span class="g-log-tool-name">${esc(summary)}</span></summary>` +
+      `<div class="g-log-tool-body">${what ? `<pre class="cmd">${esc(what)}</pre>` : ""}${d.info.output ? `<pre>${esc(d.info.output)}</pre>` : ""}</div>`);
+    if (S.focusLogOpen.has(logKey)) det.open = true;
+    det.addEventListener("toggle", () => { if (det.open) S.focusLogOpen.add(logKey); else S.focusLogOpen.delete(logKey); });
+    return det;
   }
-  if (e.kind === "reasoning") return `<span class="t-think">[Thinking] ${esc(String(e.text || "").slice(0, 600))}</span>`;
-  if (e.kind === "user_message") return `<span class="t-tool">[Message]</span> ${esc(String(e.text || "").slice(0, 600))}`;
-  if (e.kind === "assistant_message") return `<span class="t-msg">${esc(e.text || "")}</span>`;
-  return `<span class="t-think">[${esc(e.kind)}]</span>`;
+  if (e.kind === "reasoning") {
+    const full = String(e.text || "").trim();
+    const first = full.split("\n")[0].slice(0, 120) || "…";
+    const det = el("details", "g-log-entry g-log-think", `<summary>Thinking: ${esc(first)}</summary><pre>${esc(full)}</pre>`);
+    if (S.focusLogOpen.has(logKey)) det.open = true;
+    det.addEventListener("toggle", () => { if (det.open) S.focusLogOpen.add(logKey); else S.focusLogOpen.delete(logKey); });
+    return det;
+  }
+  return el("div", "g-log-entry g-log-think", `[${esc(e.kind)}]`);
 }
 function renderFocusBody(jump) {
   const body = $("#g-focus-body");
@@ -1257,18 +1519,57 @@ function renderFocusBody(jump) {
   const stick = jump || body.scrollHeight - body.scrollTop - body.clientHeight < 80;
   if (S.focusTab === "log") {
     const entries = [...S.focusEntries.values()].sort((a, b) => a.seq_start - b.seq_start);
-    body.innerHTML = entries.length ? `<pre class="g-log">${entries.map(logLine).join("\n")}</pre>` : `<p class="muted">${w.agent_id ? "No activity yet." : "Starting…"}</p>`;
+    body.innerHTML = "";
+    if (!entries.length) {
+      body.append(el("p", "muted", w.agent_id ? "No activity yet." : "Starting…"));
+    } else {
+      const list = el("div", "g-log-list");
+      entries.forEach((e) => list.append(logEntryNode(e, S.focus)));
+      body.append(list);
+    }
     if (stick) body.scrollTop = body.scrollHeight;
     return;
   }
-  if (S.focusTab === "reply") body.innerHTML = `<div class="g-md">${w.last_response ? md(w.last_response, knownNames()) : '<p class="muted">No final reply yet. It appears when the worker finishes its turn.</p>'}</div>`;
-  else if (S.focusTab === "task") body.innerHTML = `<div class="g-md">${md(w.task || "")}</div><p class="muted small">Hired ${esc(shortTime(w.created_at))} · ${esc(w.provider)}/${esc(w.model)} · plan ${esc(w.login)} (${esc(w.long_window)}) · score at hire ${w.score == null ? "n/a" : (+w.score).toFixed(1)}</p>`;
-  else {
-    const mine = S.bus.filter((m) => m.sender === w.name || m.recipient === w.name || m.recipient === "all");
-    const ul = el("ul", "g-bus"); mine.forEach((m) => ul.append(busLi(m)));
-    body.innerHTML = ""; body.append(mine.length ? ul : el("p", "muted", "No messages yet."));
+  // Updates tab: collapsible Task & plan + rich final reply + rich worker bus messages.
+  body.innerHTML = "";
+  const taskDet = el("details", "g-focus-task",
+    `<summary>Task &amp; plan</summary><div class="g-focus-task-body"><div class="g-md g-md-compact">${md(w.task || "No task recorded.", knownNames())}</div>` +
+    `<p class="muted small">Hired ${esc(shortTime(w.created_at))} · ${esc(w.provider || "")}/${esc(w.model || "")} · plan ${esc(w.login || "")} (${esc(w.long_window || "")})${w.score == null ? "" : ` · score ${(+w.score).toFixed(1)}`}</p></div>`);
+  if (S.focusTaskOpen.get(w.name)) taskDet.open = true;
+  taskDet.addEventListener("toggle", () => S.focusTaskOpen.set(w.name, taskDet.open));
+  body.append(taskDet);
+  if (w.last_response) {
+    const replyBox = el("div", "g-focus-reply", `<div class="g-focus-sec-label">Latest reply</div><div class="g-md g-md-compact">${md(w.last_response, knownNames())}</div>`);
+    body.append(replyBox);
+  }
+  const mine = S.bus.filter((m) => (m.sender === w.name || m.recipient === w.name || m.recipient === "all") && m.kind !== "system");
+  if (mine.length) {
+    const sec = el("div", "g-focus-bus-sec", `<div class="g-focus-sec-label">Updates (${mine.length})</div>`);
+    const ul = el("ul", "g-bus");
+    mine.forEach((m) => ul.append(busLi(m, S.focusBusOpen)));
+    sec.append(ul);
+    body.append(sec);
+  } else if (!w.last_response) {
+    body.append(el("p", "muted small", "No updates or final reply yet. Switch to Log for live activity."));
   }
   if (jump) body.scrollTop = 0;
+}
+
+function openSheet(which) {
+  if (!root) return;
+  root.dataset.sheet = which;
+  const bd = $("#g-sheet-backdrop");
+  if (bd) bd.hidden = false;
+  const title = $("#g-sheet-title");
+  if (title) title.textContent = which === "directives" ? "Standing directives" : "Plans & Quota";
+  const closeBtn = $("#g-sheet-close");
+  if (closeBtn) closeBtn.focus();
+}
+function closeSheet() {
+  if (!root || !root.dataset.sheet) return;
+  delete root.dataset.sheet;
+  const bd = $("#g-sheet-backdrop");
+  if (bd) bd.hidden = true;
 }
 
 function setTab(tab) {
@@ -1297,6 +1598,42 @@ function scheduleReconnect() {
     connect(S.lastEventId);
   }, delay);
 }
+let reconcileInFlight = false;
+let reconcileQueued = false;
+async function reconcileThread() {
+  if (!S.id) return;
+  if (reconcileInFlight) { reconcileQueued = true; return; }
+  reconcileInFlight = true;
+  try {
+    const sid = sqlText(S.id);
+    const assistantIds = [];
+    for (const [id, it] of S.items) {
+      if (it && it.kind === "assistant_message" && /^[mt][0-9.]+$/.test(id)) {
+        assistantIds.push(id);
+      }
+    }
+    const idClause = assistantIds.length
+      ? ` OR (t.kind = 'assistant_message' AND t.item_id IN (${assistantIds.map(sqlText).join(",")}))`
+      : "";
+    const q = `SELECT to_jsonb(t) FROM grimm_thread t WHERE t.session_id = ${sid} AND (` +
+      `(t.kind = 'assistant_message' AND t.at >= coalesce((SELECT max(h.at) FROM grimm_thread h WHERE h.session_id = ${sid} AND h.kind = 'human'), '-infinity'::timestamptz))` +
+      idClause +
+      ` OR t.item_id IN (SELECT r.item_id FROM grimm_thread r WHERE r.session_id = ${sid} ORDER BY r.at DESC, r.item_id DESC LIMIT 50)` +
+      `) ORDER BY t.at, t.item_id`;
+    const rows = await sql(q);
+    if (rows && rows.length) {
+      const items = rows.map((r) => r[0]).filter(Boolean);
+      upsertItems(items, false);
+      if (!managerWorking()) flushAllMarkdown();
+    }
+  } catch (_) {
+    // Ignore transient network errors; next reconnect/visibility/event will retry.
+  } finally {
+    reconcileInFlight = false;
+    if (reconcileQueued) { reconcileQueued = false; reconcileThread(); }
+  }
+}
+
 function connect(resumeId) {
   if (S.reconnectTimer) { clearTimeout(S.reconnectTimer); S.reconnectTimer = null; }
   if (S.es) { S.es.close(); S.es = null; }
@@ -1305,9 +1642,14 @@ function connect(resumeId) {
   S.es = es;
   const hdrBar = $(".g-bar");
   const track = (e) => { if (e && e.lastEventId) S.lastEventId = e.lastEventId; };
+  let openedOnce = false;
   es.onopen = () => {
     S.reconnectDelay = 1000;
     if (hdrBar) hdrBar.classList.remove("is-disconnected");
+    if (openedOnce || (resumeId && S.items.size > 0)) {
+      reconcileThread();
+    }
+    openedOnce = true;
   };
   es.onerror = () => {
     if (S.es !== es) return;
@@ -1322,16 +1664,19 @@ function connect(resumeId) {
     track(e);
     const d = JSON.parse(e.data);
     const was = S.session.manager_state;
+    const wasWorking = was === "working" || was === "starting" || S.optimisticWorking;
     const before = knownNames().join(",");
+    const beforeBase = S.session.worktree || S.session.repo || "";
     S.session = d.session; S.workers = d.workers; S.directives = d.directives; S.quota = d.quota;
+    const afterBase = S.session.worktree || S.session.repo || "";
     if (S.optimisticWorking) {
       if (S.session.manager_state === "working" || S.session.manager_state === "starting" || (!sending && S.optimistic.size === 0)) {
         S.optimisticWorking = false;
       }
     }
-    if (knownNames().join(",") !== before) {
+    if (knownNames().join(",") !== before || afterBase !== beforeBase) {
       for (const it of S.items.values()) {
-        if (it.kind !== "assistant_message" && it.kind !== "tool_call") continue;
+        if (it.kind !== "assistant_message" && it.kind !== "tool_call" && it.kind !== "update" && it.kind !== "notice") continue;
         const node = S.nodes.get(it.item_id);
         if (node) {
           const fresh = renderItem(it, it.item_id === lastAssistantID());
@@ -1339,9 +1684,22 @@ function connect(resumeId) {
           S.nodes.set(it.item_id, fresh);
         }
       }
+      if (afterBase !== beforeBase && S.bus.length) {
+        const ul = $("#g-bus");
+        if (ul) {
+          ul.innerHTML = "";
+          S.bus.forEach((m) => ul.append(busLi(m)));
+        }
+      }
     }
     renderSession(); renderTeam(); renderQuota(); renderDirectives();
     if (was !== S.session.manager_state) upsertItems([], false);
+    if (wasWorking && !managerWorking()) {
+      flushAllMarkdown();
+      reconcileThread();
+    }
+    S.gotState = true;
+    finishInitialPin();
   });
   es.addEventListener("thread", (e) => {
     track(e);
@@ -1353,9 +1711,12 @@ function connect(resumeId) {
     if (d.deltas && d.deltas.length) {
       applyDeltas(d.deltas);
     }
+    S.gotThread = true;
+    finishInitialPin();
   });
   es.addEventListener("bus", (e) => { track(e); addBus(JSON.parse(e.data).items || []); });
-  es.addEventListener("activity", (e) => { track(e); addFeed(JSON.parse(e.data).items || []); });
+  // The page no longer shows the activity feed; still track its ids so a reconnect resumes cleanly.
+  es.addEventListener("activity", track);
   es.addEventListener("workflow_runs", (e) => { track(e); if (window.grimmRuns) window.grimmRuns.update(JSON.parse(e.data).items || []); });
   es.addEventListener("host_resources", (e) => { track(e); document.dispatchEvent(new CustomEvent("grimm:host-resources", { detail: JSON.parse(e.data) })); });
 }
@@ -1446,6 +1807,7 @@ function renderDrafts() {
     li.append(rm);
     list.append(li);
   });
+  syncComposerState();
 }
 async function addFiles(fileList) {
   const incoming = Array.from(fileList || []);
@@ -1513,10 +1875,18 @@ function setSending(active) {
   $$(".g-draft-remove", $("#g-attach-drafts")).forEach((b) => { b.disabled = active; });
 }
 
+function syncComposerState() {
+  const composer = $("#g-composer");
+  const input = $("#g-input");
+  if (!composer || !input) return;
+  const has = input.value.trim().length > 0 || drafts.length > 0;
+  composer.classList.toggle("has-draft", has);
+}
 function autosize() {
   const t = $("#g-input");
   t.style.height = "auto";
   t.style.height = Math.min(216, t.scrollHeight) + "px";
+  syncComposerState();
 }
 function dropOptimistic(cid) {
   if (!cid) return;
@@ -1707,8 +2077,49 @@ function bindSession() {
     if (e.target === $("#g-end-dialog")) closeEndDialog(true);
   });
 
-  $("#g-older").addEventListener("click", loadOlder);
-  $("#g-thread").addEventListener("scroll", () => { if ($("#g-thread").scrollTop < 80) loadOlder(); }, { passive: true });
+  const thread = $("#g-thread");
+  thread.classList.add("g-loading");
+  const olderBtn = $("#g-older");
+  const sentinel = el("div", "g-older-sentinel");
+  sentinel.setAttribute("aria-hidden", "true");
+  if (typeof thread.insertBefore === "function") {
+    thread.insertBefore(sentinel, olderBtn && olderBtn.parentNode === thread ? olderBtn : thread.firstChild);
+  }
+  newPillEl = el("button", "g-new-pill");
+  newPillEl.id = "g-new-pill"; newPillEl.type = "button"; newPillEl.hidden = true;
+  newPillEl.setAttribute("aria-live", "polite");
+  newPillEl.addEventListener("click", pinToBottom);
+  if (typeof thread.append === "function") thread.append(newPillEl);
+  olderBtn.addEventListener("click", loadOlder);
+  thread.addEventListener("scroll", () => {
+    if (!S.ready || loadingOlder) { lastScrollTop = thread.scrollTop; return; }
+    const cur = thread.scrollTop;
+    const dist = thread.scrollHeight - cur - thread.clientHeight;
+    if (cur < lastScrollTop && dist > 40) {
+      S.pinned = false;
+    } else if (!S.pinned && dist <= 40) {
+      S.pinned = true;
+      S.unseen = 0;
+      syncNewPill();
+    }
+    lastScrollTop = cur;
+  }, { passive: true });
+  if (typeof ResizeObserver === "function") {
+    const ro = new ResizeObserver(() => {
+      if (S.ready && S.pinned && !loadingOlder) pinToBottom();
+    });
+    ro.observe($("#g-items"));
+    ro.observe($("#g-typing"));
+    ro.observe(thread);
+  }
+  if (typeof IntersectionObserver === "function") {
+    const io = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting) && S.ready && !S.pinned && S.older && !loadingOlder) {
+        loadOlder();
+      }
+    }, { root: thread, rootMargin: "120px 0px 0px 0px" });
+    io.observe(sentinel);
+  }
   $("#g-directive-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const box = $("#g-directive-input"); const v = box.value.trim(); if (!v) return;
@@ -1735,15 +2146,40 @@ function bindSession() {
     const box = $("#g-focus-input"); const v = box.value.trim(); if (!v || !S.focus) return;
     try { await api("POST", `/api/grimm/sessions/${S.id}/workers/${encodeURIComponent(S.focus)}/message`, { text: v }); box.value = ""; toast(`Sent to ${S.focus}.`); } catch (err) { toast(err.message, true); }
   });
-  $("#g-focus-stop").addEventListener("click", async () => { try { const r = await api("POST", `/api/grimm/sessions/${S.id}/workers/${encodeURIComponent(S.focus)}/stop`, {}); toast(r.message); } catch (e) { toast(e.message, true); } });
+  $("#g-focus-stop").addEventListener("click", async () => { closeFocusMenu(); try { const r = await api("POST", `/api/grimm/sessions/${S.id}/workers/${encodeURIComponent(S.focus)}/stop`, {}); toast(r.message); } catch (e) { toast(e.message, true); } });
   $("#g-focus-archive").addEventListener("click", async () => {
+    closeFocusMenu();
     const name = S.focus; if (!name || !confirm(`Archive ${name}? Its files stay.`)) return;
     toast(`Archiving ${name}…`);
     try { await api("POST", `/api/grimm/sessions/${S.id}/workers/${encodeURIComponent(name)}/archive`, {}); toast(`Archived ${name}.`); } catch (e) { toast(e.message, true); }
   });
+  const focusMoreBtn = $("#g-focus-more-btn"), focusMorePop = $("#g-focus-more-pop"), focusMoreWrap = $("#g-focus-more-wrap");
+  if (focusMoreBtn && focusMorePop) {
+    focusMoreBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const open = focusMorePop.hidden;
+      focusMorePop.hidden = !open;
+      focusMoreBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+    document.addEventListener("click", (e) => {
+      if (!focusMorePop.hidden && focusMoreWrap && !focusMoreWrap.contains(e.target)) closeFocusMenu();
+    });
+  }
+  const busSysToggle = $("#g-bus-sys-toggle");
+  if (busSysToggle) {
+    busSysToggle.addEventListener("click", () => {
+      const ul = $("#g-bus");
+      if (!ul) return;
+      ul.classList.toggle("show-system");
+      syncBusSysToggle();
+    });
+  }
+  const sheetClose = $("#g-sheet-close"), sheetBackdrop = $("#g-sheet-backdrop");
+  if (sheetClose) sheetClose.addEventListener("click", closeSheet);
+  if (sheetBackdrop) sheetBackdrop.addEventListener("click", closeSheet);
   $("#g-tabs").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) setTab(b.dataset.tab); });
 
-  // header overflow menu (⋯): New session, worker cap, host resources (mobile), sandbox/model info, Archive all, End session
+  // header overflow menu (⋯): New session, Plans & Quota, Directives, worker cap, host resources (mobile), sandbox/model info, Archive all, End session
   const bar = $(".g-bar"), barToggle = $("#g-bar-toggle"), morePop = $("#g-more-pop"), moreWrap = $("#g-more-wrap");
   function setBarExpanded(open) {
     if (!bar || !barToggle) return;
@@ -1756,6 +2192,22 @@ function bindSession() {
       e.stopPropagation();
       setBarExpanded(morePop ? morePop.hidden : !bar.classList.contains("is-expanded"));
     });
+    const moreQuotaBtn = $("#g-more-quota");
+    if (moreQuotaBtn) {
+      moreQuotaBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        setBarExpanded(false);
+        openSheet("quota");
+      });
+    }
+    const moreDirBtn = $("#g-more-directives");
+    if (moreDirBtn) {
+      moreDirBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        setBarExpanded(false);
+        openSheet("directives");
+      });
+    }
     const moreCapBtn = $("#g-more-cap");
     if (moreCapBtn) {
       moreCapBtn.addEventListener("click", (e) => {
@@ -1855,9 +2307,11 @@ function bindSession() {
       if ($("#g-file-modal")) { closeFileViewer(); return; }
       const lb = $(".g-lightbox");
       if (lb) { lb.remove(); return; }
+      if (root && root.dataset.sheet) { closeSheet(); return; }
       if (!$("#g-end-dialog").hidden) { closeEndDialog(true); return; }
       if (!$("#g-picker-pop").hidden) { closePicker(true); return; }
       if (!$("#g-cap-pop").hidden) { closeCapPopover(true); return; }
+      if ($("#g-focus-more-pop") && !$("#g-focus-more-pop").hidden) { closeFocusMenu(); return; }
       if (S.focus && !e.target.closest(".g-box")) { closeFocus(); return; }
     }
     if (e.key === "/" && !isArchived() && (document.activeElement === document.body || !document.activeElement)) { e.preventDefault(); input.focus(); }
@@ -1873,6 +2327,7 @@ function bindSession() {
     if (!S.es || S.es.readyState === 2 || stale) {
       connect(S.lastEventId);
     }
+    reconcileThread();
   });
   window.addEventListener("online", () => {
     if (!S.es || S.es.readyState === 2) {
@@ -1880,7 +2335,14 @@ function bindSession() {
       connect(S.lastEventId);
     }
   });
-  if (matchMedia("(max-width: 780px)").matches) input.placeholder = "Tell Grimm what to do…";
+  window.addEventListener("pageshow", (e) => {
+    if (e && e.persisted) {
+      connect(S.lastEventId);
+      reconcileThread();
+    }
+  });
+  if (matchMedia("(max-width: 780px)").matches) input.placeholder = "Message Grimm…";
+  syncComposerState();
   connect();
   if (!matchMedia("(pointer: coarse)").matches && !isArchived()) input.focus();
 }
@@ -2332,8 +2794,14 @@ function renderPhonePushPrompt(mode, vapidKey) {
   }
 }
 
+function isAndroidNativeApp() {
+  const ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
+  return /IntelligenceAndroid\//i.test(ua);
+}
+
 async function initGrimmPush() {
   if (!root || !S.id || typeof navigator === "undefined" || typeof window === "undefined") return;
+  if (isAndroidNativeApp()) return;
   const vapidKey = root.dataset?.vapid || "";
   const phoneNotifyOn = root.dataset?.phoneNotify !== "false";
   const dismissed = (() => { try { return sessionStorage.getItem("intelligence.pushPromptDismissed") === "1"; } catch { return false; } })();
@@ -2362,5 +2830,5 @@ async function initGrimmPush() {
 
 if (root) { bindSession(); initGrimmPush(); } else bindNew();
 // for tests and the console
-window.grimmLabels = { describeTool, grimmCalls, md, statusHTML, parseFileURL, safeRawBlobType, isPhoneClient, isIOSPhone, isStandalonePWA };
+window.grimmLabels = { describeTool, grimmCalls, md, statusHTML, parseFileURL, resolveRelativePath, cleanUpdateBody, safeRawBlobType, isPhoneClient, isIOSPhone, isStandalonePWA, openFocus, setFocusTab };
 })();

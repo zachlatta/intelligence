@@ -10,8 +10,11 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/devboxsecrets"
 )
 
 var now = time.Date(2026, 11, 8, 19, 30, 0, 0, time.UTC)
@@ -405,5 +408,64 @@ func TestReadClaudeFallbackReturnsErrorOnNonJSONFailure(t *testing.T) {
 	s := r.readClaude(context.Background())
 	if s.Missing || !strings.Contains(s.Error, "exit status 1") {
 		t.Errorf("source = %+v", s)
+	}
+}
+
+// A devbox's Claude logins are its broker leases (no cswap, no claude auth status): each with its
+// slot, the active one, and when the broker's sign-in ends, as auth_source 'broker'. Codex and
+// Antigravity read their meters as usual, with their leased token, and say they are leased.
+func TestReadBrokerLeases(t *testing.T) {
+	dir := t.TempDir()
+	expires := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	leases := []devboxsecrets.Lease{
+		{Provider: "claude", Login: "ada@example.com", Slot: 1, Plan: "max", LoginExpiresAt: expires, File: []byte(`{"claudeAiOauth":{"accessToken":"a"}}`)},
+		{Provider: "claude", Login: "grace@example.com", Slot: 2, Active: true, LoginExpiresAt: expires, File: []byte(`{"claudeAiOauth":{"accessToken":"b"}}`)},
+		{Provider: "antigravity", Login: "agy@example.com", File: []byte(`{"access_token":"c"}`)},
+	}
+	if _, err := (devboxsecrets.Dir{Path: dir}).Apply(leases, now); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var calls []string
+	r := &Reader{Home: t.TempDir(), BrokerDir: dir, Now: func() time.Time { return now }, Run: func(_ context.Context, name string, args ...string) ([]byte, error) {
+		mu.Lock()
+		calls = append(calls, name)
+		mu.Unlock()
+		if name == "agy" {
+			return []byte(`{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0.5,"reset_time":"2026-11-13T11:00:00Z"}]}]}}}`), nil
+		}
+		return nil, ErrMissing
+	}}
+	rep := r.Read(t.Context())
+	var claude, agy Source
+	for _, s := range rep.Sources {
+		switch s.Provider {
+		case Claude:
+			claude = s
+		case Antigravity:
+			agy = s
+		}
+	}
+	want := []Account{
+		{ID: "ada@example.com", Label: "ada@example.com", Plan: "max", Slot: 1, AuthSource: AuthBroker, ObservedAt: now, LoginExpiresAt: expires,
+			Note: "leased from the subscription broker; usage is read on the hosts that hold their own sign-in"},
+		{ID: "grace@example.com", Label: "grace@example.com", Slot: 2, Active: true, AuthSource: AuthBroker, ObservedAt: now, LoginExpiresAt: expires,
+			Note: "leased from the subscription broker; usage is read on the hosts that hold their own sign-in"},
+	}
+	if claude.Error != "" || !reflect.DeepEqual(claude.Accounts, want) {
+		t.Fatalf("claude = %+v", claude)
+	}
+	for _, c := range calls {
+		if c == "cswap" || c == "claude" {
+			t.Fatalf("read %s on a broker devbox", c)
+		}
+	}
+	if len(agy.Accounts) != 1 || agy.Accounts[0].AuthSource != AuthBroker {
+		t.Fatalf("antigravity = %+v", agy)
+	}
+	// with no leases the host reads as before
+	r.BrokerDir = t.TempDir()
+	if s := r.readClaude(t.Context()); !s.Missing {
+		t.Fatalf("no leases: %+v", s)
 	}
 }

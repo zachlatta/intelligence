@@ -4,21 +4,35 @@
 // many runs wait on it, the last OOM kills its probe recorded, and whether the phone
 // notification went out. The note goes when the host reports again.
 (() => {
+  /**
+   * A row of host_silence_current.
+   * @typedef {{ host: string, last_seen: string, opened_at: string, active_runs: number, oom_kills: number,
+   *   last_oom_at: string | null, oom_comms: string | null, notify: boolean, alert_sent_at: string | null,
+   *   alert_error: string | null }} HostSilence
+   */
+  /**
+   * @template {keyof HTMLElementTagNameMap} K
+   * @param {K} tag @param {string} [cls] @param {string} [text]
+   * @returns {HTMLElementTagNameMap[K]}
+   */
   const el = (tag, cls, text) => {
     const e = document.createElement(tag);
     if (cls) e.className = cls;
     if (text !== undefined) e.textContent = text;
     return e;
   };
+  /** @param {string} iso */
   const when = (iso) => {
     const d = new Date(iso);
     return isNaN(d) ? "" : d.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
   };
+  /** @param {number} ms */
   const span = (ms) => {
     const m = Math.max(0, Math.floor(ms / 60000));
     return m < 60 ? m + " min" : Math.floor(m / 60) + " h" + (m % 60 ? " " + (m % 60) + " min" : "");
   };
 
+  /** @param {HostSilence} a */
   function note(a) {
     const box = el("div", "login-alert broken host-silent");
     box.setAttribute("role", "alert");
@@ -55,7 +69,7 @@
     if (!top || document.querySelector(".host-alerts")) return;
     const keys = ["host", "last_seen", "opened_at", "active_runs", "oom_kills", "last_oom_at", "oom_comms", "notify", "alert_sent_at", "alert_error"];
     const wrap = el("div", "container host-alerts");
-    for (const row of rows) wrap.append(note(Object.fromEntries(keys.map((k, i) => [k, row[i]]))));
+    for (const row of rows) wrap.append(note(/** @type {HostSilence} */ (Object.fromEntries(keys.map((k, i) => [k, row[i]])))));
     top.after(wrap);
     if (!document.title.startsWith("⚠")) document.title = "⚠ Host silent · " + document.title;
   }

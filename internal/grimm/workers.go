@@ -307,8 +307,9 @@ func (s *Service) archiveWorkersOpts(ctx context.Context, tx pgx.Tx, sess Sessio
 		if _, err := tx.Exec(ctx, `UPDATE grimm_workers SET status = 'archived', archived_at = $3 WHERE session_id = $1 AND name = $2`, sess.ID, x.name, s.now()); err != nil {
 			return nil, err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE grimm_wakeups SET dropped = true, delivered_at = $3 WHERE session_id = $1 AND worker = $2 AND delivered_at IS NULL`,
-			sess.ID, x.name, s.now()); err != nil {
+		// its result, question or blocker still reaches the manager
+		if _, err := tx.Exec(ctx, `UPDATE grimm_wakeups SET dropped = true, delivered_at = $3 WHERE session_id = $1 AND worker = $2 AND delivered_at IS NULL
+			AND kind <> ALL($4)`, sess.ID, x.name, s.now(), keptKinds); err != nil {
 			return nil, err
 		}
 		names = append(names, x.name)
@@ -446,7 +447,9 @@ func (s *Service) removeDirective(ctx context.Context, tx pgx.Tx, sess Session, 
 
 // post puts a message on the bus from sender. One to a worker goes straight into its session; one
 // to grimm wakes the manager.
-func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to, kind, body string) (string, error) {
+// A post to grimm wakes the manager with its summary and artifacts in place of a long body; one
+// too long to go whole without a summary is refused (busPostData), never cut.
+func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to, kind, body, summary string, artifacts []string) (string, error) {
 	body, err := cleanText("the message", body)
 	if err != nil {
 		return "", err
@@ -464,9 +467,18 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 	default:
 		return "", badRequest("--kind is chat, handoff, question or result")
 	}
-	seq, err := busRow(ctx, tx, sess, sender, to, kind, body)
+	d, err := busPostData(to, summary, artifacts, body)
 	if err != nil {
 		return "", err
+	}
+	seq, err := s.postRow(ctx, tx, sess, sender, to, kind, body, d)
+	if err != nil {
+		return "", err
+	}
+	if sender != ManagerName {
+		if err := s.senderAlive(ctx, tx, sess, sender, kind, seq); err != nil {
+			return "", err
+		}
 	}
 	out := fmt.Sprintf("posted #%d to %s", seq, to)
 	switch to {
@@ -477,8 +489,8 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 				return "", err
 			}
 		}
-		if err := s.wake(ctx, tx, sess, sender, sender+" → grimm ("+kind+")",
-			fmt.Sprintf("Bus #%d from **%s** to you (%s): %s", seq, sender, kind, cut(body, 2000))); err != nil {
+		if err := s.wakeKind(ctx, tx, sess, sender, kind, sender+" → grimm ("+kind+")",
+			wakeDetail(seq, sender, kind, body, d)); err != nil {
 			return "", err
 		}
 	default:
@@ -489,6 +501,7 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 		if w.Name == sender {
 			return "", badRequest("that is you")
 		}
+		body = withData(body, d)
 		text := fmt.Sprintf("[Grimm bus #%d: %s from %s]\n\n%s\n\n(Reply with `%s post --to %s --kind handoff - <<'EOF'`.)", seq, kind, sender, body, busCmd, sender)
 		cmdID, err := s.tell(ctx, tx, sess, w, text)
 		if err != nil {
@@ -504,9 +517,42 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 
 // wake queues news for the manager; flushUpdates batches it into one message once the manager is idle.
 func (s *Service) wake(ctx context.Context, tx pgx.Tx, sess Session, worker, summary, detail string) error {
-	_, err := tx.Exec(ctx, `INSERT INTO grimm_wakeups (session_id, account_id, worker, summary, detail, created_at, wakes_manager) VALUES ($1, $2, $3, $4, $5, $6, true)`,
-		sess.ID, sess.Account, worker, summary, detail, s.now())
+	return s.wakeKind(ctx, tx, sess, worker, "", summary, detail)
+}
+
+// wakeKind is wake for news from a bus post of kind; a result, question or blocker is never dropped.
+func (s *Service) wakeKind(ctx context.Context, tx pgx.Tx, sess Session, worker, kind, summary, detail string) error {
+	_, err := tx.Exec(ctx, `INSERT INTO grimm_wakeups (session_id, account_id, worker, summary, detail, created_at, wakes_manager, kind)
+		VALUES ($1, $2, $3, $4, $5, $6, true, $7)`,
+		sess.ID, sess.Account, worker, summary, detail, s.now(), kind)
 	return err
+}
+
+// senderAlive records that a worker that posted on the bus is alive. One the supervisor marked
+// gone (its agent was missing from the host) is un-archived; one the manager archived stays
+// archived and is flagged.
+func (s *Service) senderAlive(ctx context.Context, tx pgx.Tx, sess Session, sender, kind string, seq int64) error {
+	var status string
+	var gone bool
+	err := tx.QueryRow(ctx, `UPDATE grimm_workers SET seen_at = $3 WHERE session_id = $1 AND name = $2
+		RETURNING status, gone_at IS NOT NULL OR archive_reason = 'gone'`, sess.ID, sender, s.now()).Scan(&status, &gone)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil || status != "archived" {
+		return err
+	}
+	data := map[string]any{"worker": sender, "bus": seq, "kind": kind}
+	if gone {
+		if _, err := tx.Exec(ctx, `UPDATE grimm_workers SET status = 'running', archived_at = NULL, gone_at = NULL, archive_reason = '', resume_attempts = 0, finished_at = NULL, seen_running = false
+			WHERE session_id = $1 AND name = $2`, sess.ID, sender); err != nil {
+			return err
+		}
+		return event(ctx, tx, sess, "intelligence", "worker_unarchived", "warn",
+			fmt.Sprintf("%s posted bus #%d (%s) after it was marked gone; un-archived", sender, seq, kind), data)
+	}
+	return event(ctx, tx, sess, "intelligence", "archived_worker_posted", "warn",
+		fmt.Sprintf("%s posted bus #%d (%s) after it was archived", sender, seq, kind), data)
 }
 
 // wakeForRun queues an actionable manager wakeup for a linked workflow run and drops any stale

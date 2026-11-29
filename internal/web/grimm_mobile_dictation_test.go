@@ -134,9 +134,8 @@ func TestGrimmMobileLayoutAndKeyboardHandling(t *testing.T) {
 }
 
 // TestGrimmMobileComposerFullWidth verifies that on narrow mobile viewports (<=780px, including
-// ~412px phone screens), the Grimm composer stacks #g-input across the full box width with
-// #g-actions on its own row below (keeping attach, mic, Stop, and Send reachable and aligned),
-// while preserving the two-column desktop composer layout.
+// ~412px phone screens), the Grimm composer uses a compact single-row layout ([attach] [input] [mic/send])
+// with >=44px tap targets, while preserving the two-column desktop composer layout.
 func TestGrimmMobileComposerFullWidth(t *testing.T) {
 	t.Parallel()
 	html := readWebFile(t, "grimm.html")
@@ -155,16 +154,17 @@ func TestGrimmMobileComposerFullWidth(t *testing.T) {
 	}
 
 	for _, want := range []string{
-		`.g-box { grid-template-columns: minmax(0, 1fr); align-items: stretch;`,
-		`.g-actions { width: 100%; flex-wrap: wrap; }`,
-		`.g-actions #g-stop:not([hidden]), .g-actions #g-stop[hidden] + #g-send { margin-left: auto; }`,
+		`.g-box { display: flex; flex-wrap: wrap; align-items: flex-end;`,
+		`.g-actions { display: contents; }`,
+		`.g-composer[data-dictation]:not(.has-draft) .g-actions #g-send { display: none; }`,
+		`.g-composer[data-dictation].has-draft .g-actions #dictate { display: none; }`,
 	} {
 		if !strings.Contains(mobileCSS, want) {
 			t.Errorf("mobile @media (max-width: 780px) block misses %q", want)
 		}
 	}
 
-	// Ensure #g-stop immediately precedes #g-send inside #g-actions so #g-stop[hidden] + #g-send matches.
+	// Ensure #g-stop immediately precedes #g-send inside #g-actions.
 	stopIdx := strings.Index(html, `id="g-stop"`)
 	sendIdx := strings.Index(html, `id="g-send"`)
 	if stopIdx < 0 || sendIdx < 0 || stopIdx >= sendIdx {

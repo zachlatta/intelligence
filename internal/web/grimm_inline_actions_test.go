@@ -91,6 +91,7 @@ const msgNodes = [];
 const attachNodes = [];
 
 let phoneViewport = false;
+let hasTray = true;
 const sandbox = {
   window: {
     grimmMd: (t) => "<p>" + t + "</p>",
@@ -101,7 +102,7 @@ const sandbox = {
     activeElement: null,
     getElementById(id) {
       if (id === "grimm") return { dataset: { session: "sess-1", secretsConfigured: "true" } };
-      if (id === "g-needs-tray") return trayEl;
+      if (id === "g-needs-tray") return hasTray ? trayEl : null;
       return null;
     },
     createElement(tag) { return makeNode(tag); },
@@ -211,7 +212,7 @@ if (mExplicit[0].proposal_id !== propPending.proposal_id || mExplicit[1].proposa
   throw new Error("wrong match order: " + JSON.stringify(mExplicit.map((x) => x.proposal_id)));
 }
 
-// 2. Inline actions rendered under manager message, including merged workflow_attach items without duplicates.
+// 2. Inline actions under manager message de-duplicate against #g-needs-tray when the tray is present.
 const msgNode = makeNode("div", "g-msg grimm");
 msgNode.dataset.id = "t1.5";
 const actionsSlot = makeNode("div", "gw-msg-actions");
@@ -225,7 +226,12 @@ api.setMessageAttachments("t1.5", [
   { proposalId: signoffWaiting.proposal_id, note: "" },
 ]);
 api.syncMessageActions(msgNode, "Proposal f115fabe needs Approve, and run c0ffee12 asks a question.", "t1.5");
-if (actionsSlot.hidden) throw new Error("actionsSlot stayed hidden");
+if (!actionsSlot.hidden) throw new Error("actionsSlot should stay hidden when items are already shown in #g-needs-tray");
+
+// 2a. Fallback: when #g-needs-tray is absent, gw-msg-actions renders the 3 deduped inline cards.
+hasTray = false;
+api.syncMessageActions(msgNode, "Proposal f115fabe needs Approve, and run c0ffee12 asks a question.", "t1.5");
+if (actionsSlot.hidden) throw new Error("actionsSlot stayed hidden when tray is absent");
 if (!actionsSlot.innerHTML.includes("Approve &amp; start") || !actionsSlot.innerHTML.includes("Edit") || !actionsSlot.innerHTML.includes("Deny")) {
   throw new Error("missing proposal buttons in message actions: " + actionsSlot.innerHTML);
 }
@@ -239,11 +245,12 @@ if (!actionsSlot.innerHTML.includes("Approve sign-off") || !actionsSlot.innerHTM
   throw new Error("missing attached sign-off controls in message actions: " + actionsSlot.innerHTML);
 }
 // Verify proposal was deduplicated (appears once even though both attached AND mentioned in text).
-const propMatches = actionsSlot.innerHTML.match(new RegExp(propPending.proposal_id, "g")) || [];
 const scopeMatches = actionsSlot.innerHTML.match(/data-scope-key="msg:t1\.5:/g) || [];
 if (scopeMatches.length !== 3) {
   throw new Error("expected exactly 3 deduped inline cards (proposal, signoff, ask), got " + scopeMatches.length);
 }
+hasTray = true;
+api.syncMessageActions(msgNode, "Proposal f115fabe needs Approve, and run c0ffee12 asks a question.", "t1.5");
 
 // 2b. Standalone workflow_attach fallback rendering (when there is no manager message in that turn).
 const attPropNode = api.renderAttachCard({

@@ -320,19 +320,28 @@ func TestAnAccountCannotChangeItsOwnRole(t *testing.T) {
 	}
 }
 
-// Dev boxes are hosts: no table, view, column, constraint, index or policy says devbox or box.
+// Enrolled machines are hosts: no table, view, column, constraint, index or policy says devbox or
+// box, except the on-demand burst autoscaler tables (devbox_proposals, devbox_instances,
+// devbox_budget_alerts) introduced for ephemeral burst hosts, and devbox_credential_leases (and its
+// constraints and indexes): an ephemeral burst host's lease of broker credentials.
 func TestTheSchemaSaysHostNotBox(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
 	rows, err := d.Owner.Query(ctx, `
-		SELECT 'relation ' || relname FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relname ~ 'box'
+		SELECT 'relation ' || relname FROM pg_class
+			WHERE relnamespace = 'public'::regnamespace AND relname ~ 'box'
+			  AND relname !~ '^devbox_(proposals|instances|budget_alerts|credential_leases)'
 		UNION ALL SELECT 'column ' || c.relname || '.' || a.attname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
 			WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'v') AND a.attnum > 0 AND a.attname ~ 'box'
-		UNION ALL SELECT 'constraint ' || conname FROM pg_constraint WHERE connamespace = 'public'::regnamespace AND conname ~ 'box'
+			  AND c.relname NOT IN ('devbox_proposals', 'devbox_instances', 'devbox_budget_alerts')
+		UNION ALL SELECT 'constraint ' || conname FROM pg_constraint
+			WHERE connamespace = 'public'::regnamespace AND conname ~ 'box'
+			  AND conname !~ '^devbox_(proposals|instances|budget_alerts|credential_leases)_'
 		UNION ALL SELECT 'policy ' || polname || ': ' || pg_get_expr(polqual, polrelid) FROM pg_policy
 			WHERE polname ~ 'box' OR pg_get_expr(polqual, polrelid) ~ 'box'
 		UNION ALL SELECT 'comment ' || d.description FROM pg_description d JOIN pg_class c ON c.oid = d.objoid
-			WHERE c.relnamespace = 'public'::regnamespace AND d.description ~ 'box'`)
+			WHERE c.relnamespace = 'public'::regnamespace AND d.description ~ 'box'
+			  AND c.relname NOT IN ('devbox_proposals', 'devbox_instances', 'devbox_budget_alerts')`)
 	if err != nil {
 		t.Fatal(err)
 	}
