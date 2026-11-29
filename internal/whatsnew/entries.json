@@ -8,6 +8,30 @@
     "mediaAlt": "The Hosts page in a local demo showing build-box using global admission defaults (CPU 85%, mem 80%/95%, load 1.50/CPU) beside overflow-box with an orange admission override badge displaying max 2 runs, CPU 70%, mem 75%, peak mem 90%, load 1.00/CPU, reserve 4.0 GiB RAM, reserve 2.0 CPUs, and the note Reserve headroom for browser automation."
   },
   {
+    "id": "android-bubbles-and-notification-stream",
+    "released": "2026-11-29",
+    "title": "Android chat bubbles for Grimm chats and workflow asks",
+    "summary": "Intelligence now includes a minimal native Android app (android/) that opens each Grimm chat and standalone workflow ask as a floating Android Bubble over an authenticated Server-Sent Events stream (GET /api/notifications/stream), with full WebView microphone dictation. Connected Android devices appear on Account under App & notifications with a Send test bubble button, and automatically suppress duplicate Android browser Web Push notifications while connected.",
+    "media": "android-bubbles.png",
+    "mediaAlt": "The Account page App & notifications section in a local demo showing the Send test bubble button and a connected Google Pixel 11 Pro native Android SSE client with Android browser push marked suppressed (no duplicates)."
+  },
+  {
+    "id": "grimm-simplified-mobile-and-rich-updates",
+    "released": "2026-11-29",
+    "title": "Simplified Grimm interface and rich markdown team updates",
+    "summary": "Grimm's mobile layout now uses a 3-target header with the status dot folded into the session picker, two tabs (Chat and Team), a single-row composer, and a 2-tab worker focus view (Updates and Log). Plans/Quota and Standing directives move into the ⋯ menu, consecutive manager reasoning and tool steps collapse into Worked (N steps), duplicate inline action cards defer to Needs you, and worker bus updates, live logs, update drawers, and workflow summaries render as rich markdown with clickable worktree file links.",
+    "media": "grimm-simplified-rich-updates.png",
+    "mediaAlt": "A local Grimm session on host-1 showing consecutive manager steps folded into Worked (3 steps), a clickable work/notes/audit.md file pill in Grimm's reply, a single deduplicated Needs you proposal dock, and rich markdown Updates cards in the Team panel with a Show system toggle."
+  },
+  {
+    "id": "subscription-broker",
+    "released": "2026-11-29",
+    "title": "Subscription broker: devboxes lease Claude, Codex and Antigravity logins",
+    "summary": "Intelligence can now hold its own dedicated Claude, Codex and Antigravity logins and lend devboxes short-lived access, so burst devboxes share your subscriptions and plan balancing without ever holding a refresh token. Enroll each login once with intelligence broker enroll <provider> --login <email> on an enrolled host; Intelligence alone refreshes it (Claude every 6 hours, Codex every 7 days, Antigravity every 40 minutes). A broker login that stops refreshing, or whose sign-in ends within 5 days, shows in the login banner on every page with the enroll command to renew it.",
+    "media": "subscription-broker.png",
+    "mediaAlt": "A local demo of the Hosts page with the login banner saying Claude login first@example.com held by the subscription broker ends Dec 2, with How to fix open and the intelligence broker enroll command beside Copy command."
+  },
+  {
     "id": "grimm-bottom-pin-and-new-messages-pill",
     "released": "2026-11-29",
     "title": "Grimm opens at the newest message with a ↓ N new jump button",

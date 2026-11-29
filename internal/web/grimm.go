@@ -76,6 +76,7 @@ func (a *app) grimmRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/grimm/sessions/{id}/workers/{name}/stream", a.read(a.grimmWorkerStream))
 	mux.HandleFunc("POST "+grimm.AgentPath, a.hostWrite(a.grimmAgent))
 	a.grimmWorkflowRoutes(mux)
+	a.grimmHostRoutes(mux)
 }
 
 // grimmError answers err: a refusal with its status and message, anything else as 500.
@@ -706,13 +707,21 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 		defer stopHostRes()
 		transcripts := make(chan struct{}, 1)
 		wfRuns := make(chan struct{}, 1)
+		hostResAny := make(chan struct{}, 1)
 		subs := map[string]func(){}
 		runSubs := map[string]func(){}
+		hostResSubs := map[string]func(){}
+		// The session's active hosts, re-derived by every follow() and reused by every hosts push.
+		var managerHost string
+		var hostCounts map[string]*sessionHostCounts
 		defer func() {
 			for _, s := range subs {
 				s()
 			}
 			for _, s := range runSubs {
+				s()
+			}
+			for _, s := range hostResSubs {
 				s()
 			}
 		}()
@@ -734,7 +743,16 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 				go relay(ctx, done, ch, transcripts)
 				subs[agent] = func() { close(done); stop() }
 			}
-			return a.grimmFollowWorkflowRuns(ctx, v.pool, id, runSubs, wfRuns)
+			if err := a.grimmFollowWorkflowRuns(ctx, v.pool, id, runSubs, wfRuns); err != nil {
+				return err
+			}
+			mh, hc, err := deriveSessionHosts(ctx, v.pool, id)
+			if err != nil {
+				return err
+			}
+			managerHost, hostCounts = mh, hc
+			a.grimmFollowHostResources(ctx, hostCounts, hostResSubs, hostResAny)
+			return nil
 		}
 		if err := follow(); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -759,7 +777,7 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 			return formatGrimmCursor(lastMsg, lastEpoch, lastSeq, lastBus, lastEvent)
 		}
 
-		var lastState, lastWFRuns, lastManagerState string
+		var lastState, lastWFRuns, lastHosts, lastManagerState string
 		var quota []json.RawMessage
 		var quotaAt time.Time
 		var quotaHasHostErr bool
@@ -971,7 +989,7 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 			readState
 			readAll
 		)
-		push := func(what int, first bool) error {
+		push := func(what int, first, withHosts bool) error {
 			if what == readThread {
 				return sendThread(first, false)
 			}
@@ -994,24 +1012,37 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 			if err := grimmSendWorkflowRuns(ctx, v.pool, w, flusher, id, &lastWFRuns); err != nil {
 				return err
 			}
+			if withHosts {
+				if err := grimmSendHosts(ctx, v.pool, w, flusher, managerHost, hostCounts, a.workflowLimits(), &lastHosts); err != nil {
+					return err
+				}
+			}
 			return sendRows("activity", actQ, &lastEvent, 100)
 		}
-		if err := push(readAll, !resuming); err != nil {
+		if err := push(readAll, !resuming, true); err != nil {
 			return
 		}
 		keepalive := time.NewTicker(15 * time.Second)
 		defer keepalive.Stop()
+		keepaliveTicks := 0
 		for {
 			what := 0
+			withHosts := false
 			select {
 			case <-ctx.Done():
 				return
 			case <-wake:
 				what = readAll
+				withHosts = true
 			case <-agentsWake:
 				what = readState
 			case <-hostResWake:
 				if err := writeSSE(w, flusher, "host_resources", "", map[string]any{"host": host}); err != nil {
+					return
+				}
+				continue
+			case <-hostResAny:
+				if err := grimmSendHosts(ctx, v.pool, w, flusher, managerHost, hostCounts, a.workflowLimits(), &lastHosts); err != nil {
 					return
 				}
 				continue
@@ -1021,14 +1052,22 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 				if err := grimmSendWorkflowRuns(ctx, v.pool, w, flusher, id, &lastWFRuns); err != nil {
 					return
 				}
+				if err := follow(); err != nil {
+					return
+				}
+				if err := grimmSendHosts(ctx, v.pool, w, flusher, managerHost, hostCounts, a.workflowLimits(), &lastHosts); err != nil {
+					return
+				}
 				continue
 			case <-keepalive.C:
 				if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
 					return
 				}
+				keepaliveTicks++
 				what = readAll
+				withHosts = keepaliveTicks%2 == 0
 			}
-			if err := push(what, false); err != nil {
+			if err := push(what, false, withHosts); err != nil {
 				return
 			}
 		}

@@ -20,6 +20,7 @@
   <span class="g-vsep" aria-hidden="true"></span>
   <div class="g-picker-wrap" id="g-picker-wrap">
     <button type="button" class="g-picker-btn" id="g-picker-btn" aria-expanded="false" aria-controls="g-picker-pop" aria-label="Switch session">
+      <span class="g-picker-dot" id="g-picker-dot" data-state="offline" aria-hidden="true"></span>
       <span class="g-picker-label" id="g-picker-label">{{.CurrentTitle}}{{if .CurrentHost}} · {{.CurrentHost}}{{end}}</span>
       {{if eq .CurrentStatus "archived"}}<span class="g-ended-tag">Ended</span>{{end}}
       <span class="g-picker-caret" aria-hidden="true">▾</span>
@@ -66,6 +67,8 @@
     <button type="button" class="btn sm ghost g-bar-toggle" id="g-bar-toggle" aria-expanded="false" aria-controls="g-more-pop" aria-haspopup="menu" aria-label="Session actions" title="Session actions">⋯</button>
     <div class="g-more-pop" id="g-more-pop" role="menu" aria-label="Session actions" hidden>
       <a class="g-more-item" role="menuitem" href="/?new=1">＋ New session</a>
+      <button type="button" class="g-more-item g-more-sheet-item" role="menuitem" id="g-more-quota"><span>Plans &amp; Quota…</span><span class="g-more-meta" id="g-more-quota-val"></span></button>
+      <button type="button" class="g-more-item g-more-sheet-item" role="menuitem" id="g-more-directives"><span>Standing directives…</span><span class="g-more-meta" id="g-more-directives-val"></span></button>
       <button type="button" class="g-more-item" role="menuitem" id="g-more-cap"{{if ne .CurrentStatus "active"}} hidden{{end}}><span>Worker cap…</span><span class="g-more-meta" id="g-more-cap-val"></span></button>
       <button type="button" class="g-more-item g-more-mobile-only" role="menuitem" id="g-more-host"><span>Host resources…</span></button>
       <div class="g-more-info" id="g-more-sandbox"{{if not .CurrentSandbox}} hidden{{end}}><span>Sandbox</span><span class="g-more-meta" id="g-more-sandbox-val">{{if .CurrentSandbox}}{{if .CurrentSandboxStatus}}{{.CurrentSandboxStatus}}{{else}}starting{{end}}{{end}}</span></div>
@@ -82,25 +85,25 @@
   <nav class="g-tabs" id="g-tabs" aria-label="Grimm panels">
     <button type="button" data-tab="chat" class="active">Chat</button>
     <button type="button" data-tab="team">Team <span class="g-count" id="g-team-count"></span><span class="g-count g-wf-tab-count" id="g-wf-count" hidden></span></button>
-    <button type="button" data-tab="subs">Quota</button>
   </nav>
 
+  <div class="g-sheet-backdrop" id="g-sheet-backdrop" hidden></div>
   <aside class="g-col g-left" id="g-left">
-    <section class="g-panel">
+    <div class="g-sheet-head" id="g-sheet-head">
+      <strong id="g-sheet-title">Plans &amp; Directives</strong>
+      <button type="button" class="g-icon" id="g-sheet-close" aria-label="Close panel" title="Close (Esc)">×</button>
+    </div>
+    <section class="g-panel" data-sheet="quota">
       <div class="g-panel-head"><h2>Plans</h2><button type="button" class="g-icon" id="g-quota-refresh" title="Refresh plan headroom" aria-label="Refresh plan headroom">↻</button></div>
       <div id="g-quota" class="g-quota"><p class="muted small">Loading plan headroom…</p></div>
       <p class="muted small" id="g-quota-meta"></p>
     </section>
-    <section class="g-panel">
+    <section class="g-panel" data-sheet="directives">
       <div class="g-panel-head"><h2>Standing directives</h2></div>
       <ol id="g-directives" class="g-directives"></ol>
       <form id="g-directive-form" class="g-directive-form" autocomplete="off"{{if ne .CurrentStatus "active"}} hidden{{end}}>
         <input id="g-directive-input" placeholder="Add a rule every agent inherits…" maxlength="2000" aria-label="New standing directive">
       </form>
-    </section>
-    <section class="g-panel g-grow">
-      <div class="g-panel-head"><h2>Activity</h2></div>
-      <ul id="g-feed" class="g-feed"></ul>
     </section>
   </aside>
 
@@ -150,7 +153,7 @@
             <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m21.4 11.1-9.2 9.2a5.4 5.4 0 0 1-7.6-7.6l9.5-9.5a3.6 3.6 0 0 1 5.1 5.1l-9.5 9.5a1.8 1.8 0 1 1-2.5-2.5l8.3-8.3"/></svg>
           </button>
           <button type="button" class="btn sm danger" id="g-stop" hidden title="Interrupt Grimm's turn">Stop</button>
-          <button type="submit" class="btn sm primary" id="g-send" title="Send (Enter)">Send</button>
+          <button type="submit" class="btn sm primary" id="g-send" title="Send (Enter)" aria-label="Send"><span class="g-send-label">Send</span><span class="g-send-ico" aria-hidden="true">↑</span></button>
           {{if .Dictation}}<button type="button" id="dictate" class="btn sm ghost mic g-mic-btn" title="Dictate (⌘D): into the box if it has text, else to send" aria-label="Dictate">{{template "micicon"}}</button>{{end}}
         </div>
       </div>
@@ -170,7 +173,7 @@
       <details class="g-archived g-wf-finished" id="g-workflows-finished" hidden><summary>Finished <span id="g-workflows-finished-count"></span></summary><div id="g-workflows-finished-list" class="g-wf-list"></div></details>
     </section>
     <section class="g-panel g-grow g-bus-panel">
-      <div class="g-panel-head"><h2>Message bus</h2></div>
+      <div class="g-panel-head"><h2>Updates</h2><button type="button" class="g-bus-sys-btn" id="g-bus-sys-toggle" aria-pressed="false" hidden>Show system</button></div>
       <ul id="g-bus" class="g-bus"></ul>
     </section>
     <section class="g-focus" id="g-focus" hidden aria-label="Worker">
@@ -178,23 +181,24 @@
         <button type="button" class="g-icon" id="g-focus-close" title="Back to the team (Esc)" aria-label="Back to the team">←</button>
         <div class="g-focus-title"><div class="g-focus-name" id="g-focus-name"></div><div class="g-focus-sub" id="g-focus-sub"></div></div>
         <span class="g-status" id="g-focus-status"></span>
+        <div class="g-focus-more-wrap" id="g-focus-more-wrap">
+          <button type="button" class="g-icon" id="g-focus-more-btn" aria-expanded="false" aria-controls="g-focus-more-pop" aria-haspopup="menu" aria-label="Worker actions" title="Worker actions">⋯</button>
+          <div class="g-more-pop g-focus-more-pop" id="g-focus-more-pop" role="menu" aria-label="Worker actions" hidden>
+            <button type="button" class="g-more-item" role="menuitem" id="g-focus-stop">Stop turn</button>
+            <button type="button" class="g-more-item danger" role="menuitem" id="g-focus-archive">Archive worker</button>
+            <div class="g-more-info"><span>Agent</span><span class="g-more-meta" id="g-focus-id"></span></div>
+          </div>
+        </div>
       </div>
       <div class="g-focus-tabs" id="g-focus-tabs" role="tablist">
-        <button type="button" data-ftab="log" class="active">Live log</button>
-        <button type="button" data-ftab="reply">Reply</button>
-        <button type="button" data-ftab="task">Task</button>
-        <button type="button" data-ftab="bus">Messages</button>
+        <button type="button" data-ftab="updates" class="active">Updates</button>
+        <button type="button" data-ftab="log">Log</button>
       </div>
       <div class="g-focus-body" id="g-focus-body"></div>
       <form class="g-focus-compose" id="g-focus-form" autocomplete="off">
         <input id="g-focus-input" placeholder="Message this worker directly…" aria-label="Message this worker">
         <button class="btn sm primary" type="submit">Send</button>
       </form>
-      <div class="g-focus-actions">
-        <button type="button" class="btn sm ghost" id="g-focus-stop">Stop turn</button>
-        <button type="button" class="btn sm ghost danger" id="g-focus-archive">Archive</button>
-        <span class="muted small" id="g-focus-id"></span>
-      </div>
     </section>
   </aside>
 
@@ -235,35 +239,40 @@
       <p class="muted">A session is a new git worktree of a repository on a host: desk unless you pick another. Grimm (Claude Opus 5.5 by default, or any available model below)
         warms up as soon as the worktree is ready and hires named workers on your plans.</p>
       <form id="g-new" class="g-new-form" autocomplete="off">
-        <label>Host
-          <select id="g-new-host" required>
-            {{range .Hosts}}<option value="{{.Name}}" data-desk="{{.Desk}}" data-repos="{{range $i, $r := .Repos}}{{if $i}}
-{{end}}{{$r}}{{end}}" data-models="{{.ModelsJSON}}" data-sandbox="{{if .SandboxAvailable}}1{{end}}" data-sandbox-image="{{.SandboxDefaultImage}}" data-sandbox-error="{{.SandboxError}}"{{if eq .Name $.DefaultHost}} selected{{end}}{{if not .Online}} disabled{{end}}>{{.Name}}{{if not .Online}} ({{.Status}}){{else if .SandboxAvailable}} (Docker){{end}}</option>{{end}}
-          </select>
-        </label>
-        <div class="g-new-sandbox-box" id="g-new-sandbox-wrap">
-          <label class="g-new-check">
-            <input type="checkbox" id="g-new-sandbox">
-            <span>Run in Docker sandbox <small class="muted">(isolated per-session container)</small></span>
-          </label>
-          <p class="muted small g-new-sandbox-hint" id="g-new-sandbox-hint" hidden></p>
-          <label id="g-new-sandbox-image-wrap" hidden>Sandbox image <span class="muted">(optional)</span>
-            <input id="g-new-sandbox-image" placeholder="intelligence-sandbox:latest" spellcheck="false">
-          </label>
-        </div>
         <label>Repository on the host
           <input id="g-new-repo" list="g-new-repos" placeholder="/path/to/repo" spellcheck="false">
           <datalist id="g-new-repos"></datalist>
         </label>
-        <label>Manager model
-          <select id="g-new-model" aria-label="Manager model"></select>
-        </label>
-        <label id="g-new-thinking-wrap" hidden>Thinking / effort
-          <select id="g-new-thinking" aria-label="Manager thinking level"></select>
-        </label>
         <label>Title <span class="muted">(optional)</span><input id="g-new-title" maxlength="200" placeholder="The repository's name"></label>
-        <label>Base branch <span class="muted">(optional)</span><input id="g-new-base" placeholder="Paseo's default" spellcheck="false"></label>
-        <label>Live-worker cap<input id="g-new-cap" type="number" min="1" max="{{.CapLimit}}" value="{{.DefaultCap}}" required></label>
+        <details class="g-new-options" id="g-new-options">
+          <summary>Options</summary>
+          <div class="g-new-options-body">
+            <label>Host
+              <select id="g-new-host" required>
+                {{range .Hosts}}<option value="{{.Name}}" data-desk="{{.Desk}}" data-repos="{{range $i, $r := .Repos}}{{if $i}}
+{{end}}{{$r}}{{end}}" data-models="{{.ModelsJSON}}" data-sandbox="{{if .SandboxAvailable}}1{{end}}" data-sandbox-image="{{.SandboxDefaultImage}}" data-sandbox-error="{{.SandboxError}}"{{if eq .Name $.DefaultHost}} selected{{end}}{{if not .Online}} disabled{{end}}>{{.Name}}{{if not .Online}} ({{.Status}}){{else if .SandboxAvailable}} (Docker){{end}}</option>{{end}}
+              </select>
+            </label>
+            <div class="g-new-sandbox-box" id="g-new-sandbox-wrap">
+              <label class="g-new-check">
+                <input type="checkbox" id="g-new-sandbox">
+                <span>Run in Docker sandbox <small class="muted">(isolated per-session container)</small></span>
+              </label>
+              <p class="muted small g-new-sandbox-hint" id="g-new-sandbox-hint" hidden></p>
+              <label id="g-new-sandbox-image-wrap" hidden>Sandbox image <span class="muted">(optional)</span>
+                <input id="g-new-sandbox-image" placeholder="intelligence-sandbox:latest" spellcheck="false">
+              </label>
+            </div>
+            <label>Manager model
+              <select id="g-new-model" aria-label="Manager model"></select>
+            </label>
+            <label id="g-new-thinking-wrap" hidden>Thinking / effort
+              <select id="g-new-thinking" aria-label="Manager thinking level"></select>
+            </label>
+            <label>Base branch <span class="muted">(optional)</span><input id="g-new-base" placeholder="Paseo's default" spellcheck="false"></label>
+            <label>Live-worker cap<input id="g-new-cap" type="number" min="1" max="{{.CapLimit}}" value="{{.DefaultCap}}" required></label>
+          </div>
+        </details>
         <p class="warn" id="g-new-error" role="alert"></p>
         <div class="form-actions"><button type="submit" class="btn primary" id="g-new-start">Start session</button>{{if .ActiveSessions}}<a class="btn" href="/grimm/{{(index .ActiveSessions 0).ID}}">Back</a>{{end}}</div>
       </form>

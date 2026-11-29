@@ -24,6 +24,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/hostwatch"
 	"github.com/zachlatta/intelligence/internal/secretbox"
+	"github.com/zachlatta/intelligence/internal/subbroker"
 	"github.com/zachlatta/intelligence/internal/timing"
 	"github.com/zachlatta/intelligence/internal/voicememo"
 	"github.com/zachlatta/intelligence/internal/webpush"
@@ -85,6 +86,9 @@ type Config struct {
 	// SecretBox seals the temporary secrets Zach gives workflow runs on their asks
 	// (INTELLIGENCE_SECRETS_KEY). Nil: the page says storage is not configured and storing returns 503.
 	SecretBox *secretbox.Box
+	// BrokerEndpoints are the providers' token endpoints the subscription broker refreshes its
+	// logins at (subbroker.DefaultEndpoints); the broker runs when SecretBox is set.
+	BrokerEndpoints subbroker.Endpoints
 	// Timing records every request's route, status and duration (http_requests). Its owner runs
 	// it (timing.Recorder.Run), so it can flush after the server has drained. Default: one the
 	// server runs itself until Context ends.
@@ -102,6 +106,7 @@ type app struct {
 	grimmWatchMu     sync.Mutex
 	grimmWatching    map[string]int // open worker live logs, by session/worker: the first and last flip its pace
 	mail             *email.Service // reads connected mailboxes; nil when email triggers are off
+	broker           *subbroker.Broker
 	push             *webpush.Store // nil when VAPID is unset
 	sseKeepalive     time.Duration  // override for tests; default defaultSSEInterval
 	sseTerminalGrace time.Duration  // override for tests; default defaultSSETerminalGrace
@@ -191,6 +196,7 @@ func newHandler(cfg Config, workers bool) http.Handler {
 	a.wf.NotifyAccount = cfg.PDWAccount
 	a.wf.SecretBox = cfg.SecretBox
 	a.wf.Logf = cfg.AdmissionLogf
+	a.broker = &subbroker.Broker{DB: cfg.DB, Box: cfg.SecretBox, Endpoints: cfg.BrokerEndpoints, Now: cfg.Now}
 	if cfg.QueueLimits != nil {
 		a.wf.Limits = *cfg.QueueLimits
 	}
@@ -204,6 +210,9 @@ func newHandler(cfg Config, workers bool) http.Handler {
 		go a.wf.RunInterruptionRecovery(cfg.Context)
 		go a.wf.RunModelQuotaWatcher(cfg.Context)
 		go a.wf.RunSecretPurge(cfg.Context)
+		if cfg.SecretBox != nil {
+			go a.broker.Run(cfg.Context, time.Minute) // the only refresher of the broker's logins
+		}
 		go a.grimm.Run(cfg.Context, changes)
 		watch := &hostwatch.Watcher{DB: cfg.DB, Notify: cfg.HostAlerts, Push: a.wf.Push, Account: cfg.PDWAccount, Location: cfg.NotifyLocation,
 			Started: cfg.Now(), Now: cfg.Now}
@@ -261,6 +270,8 @@ func newHandler(cfg Config, workers bool) http.Handler {
 	mux.HandleFunc("DELETE /api/push-subscriptions", a.write(a.deletePushSubscriptionByEndpoint))
 	mux.HandleFunc("DELETE /api/push-subscriptions/{id}", a.write(a.deletePushSubscriptionByID))
 	mux.HandleFunc("POST /api/push-subscriptions/test", a.write(a.testPushNotification))
+	mux.HandleFunc("GET /api/notifications/stream", a.read(a.notificationStream))
+	mux.HandleFunc("POST /api/notifications/test", a.write(a.testNotificationStream))
 	mux.HandleFunc("GET /ui.css", stylesheet)
 	mux.HandleFunc("GET /dictation.js", dictationScript)
 	mux.HandleFunc("GET /attachments.js", attachmentsScript)
@@ -371,6 +382,10 @@ func newHandler(cfg Config, workers bool) http.Handler {
 	mux.HandleFunc("POST /api/workflow-runs/{id}/reply", a.write(a.replyToRun))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/secrets", a.write(a.submitRunSecrets))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/secrets/fetch", a.fetchRunSecret)
+	mux.HandleFunc("POST /api/broker/logins", a.hostWrite(a.enrollBrokerLogin))
+	mux.HandleFunc("POST /api/broker/leases/sync", a.syncBrokerLeases)
+	mux.HandleFunc("POST /api/broker/leases", a.write(a.issueBrokerLeases))
+	mux.HandleFunc("POST /api/broker/leases/revoke", a.write(a.revokeBrokerLeases))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/secrets/{secret}/delete", a.write(a.deleteRunSecret))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/input", a.write(a.addRunInput))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/cancel", a.write(a.cancelRun))

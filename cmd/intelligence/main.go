@@ -4,6 +4,7 @@
 //	intelligence host       run on a host: stream its Paseo daemon and its plans' usage to the server, run the server's commands, and stay on its version
 //	intelligence probe      run as root on a Linux host: the eBPF probe that charges each agent's CPU and OOM kills
 //	intelligence workflow   move a workflow run, from its agents on a host (intelligence workflow -h)
+//	intelligence broker     enroll a subscription login for devboxes to lease, or wipe a devbox's leased credentials
 //	intelligence vapid-keys generate a VAPID key pair and print VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY and VAPID_SUBJECT
 //	intelligence version    print this binary's version
 package main
@@ -33,6 +34,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/db"
+	"github.com/zachlatta/intelligence/internal/devboxsecrets"
 	"github.com/zachlatta/intelligence/internal/email"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/grimm"
@@ -43,6 +45,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/resources"
 	"github.com/zachlatta/intelligence/internal/sandbox"
 	"github.com/zachlatta/intelligence/internal/secretbox"
+	"github.com/zachlatta/intelligence/internal/subbroker"
 	"github.com/zachlatta/intelligence/internal/timing"
 	"github.com/zachlatta/intelligence/internal/usage"
 	"github.com/zachlatta/intelligence/internal/voicememo"
@@ -82,12 +85,15 @@ func main() {
 		os.Exit(sandbox.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr))
 	case "secret":
 		os.Exit(workflow.SecretCLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient, workflow.StdoutIsTerminal))
+	case "broker":
+		// nil client: one that never follows a redirect, so a credential goes only to the server named
+		os.Exit(subbroker.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, nil, nil))
 	case "vapid-keys":
 		err = runVAPIDKeys(os.Args[2:], os.Stdout)
 	case "version":
 		fmt.Println(version(os.Getenv))
 	default:
-		err = fmt.Errorf("unknown command %q: want server, host, probe, workflow, grimm, hosts, sandbox, secret, vapid-keys or version", cmd)
+		err = fmt.Errorf("unknown command %q: want server, host, probe, workflow, grimm, hosts, sandbox, secret, broker, vapid-keys or version", cmd)
 	}
 	if err != nil {
 		log.Fatal(err)
@@ -350,6 +356,7 @@ func serve(ctx context.Context) error {
 			AssemblyAIKey: c.AssemblyAIKey, DictationKeyterms: c.DictationKeyterms, Google: c.Google, EmailKey: c.EmailKey, PublicURL: c.PublicURL, EmailInterval: c.EmailInterval, QueueLimits: &c.QueueLimits,
 			PDWURL: c.PDWURL, PDWKey: c.PDWKey, PDWAccount: c.PDWAccount, VoiceMemoInterval: c.VoiceMemoInterval,
 			HostAlerts: hostAlerts(c), NotifyLocation: c.NotifyLocation, VAPID: c.VAPID, SecretBox: c.SecretBox, Timing: timed,
+			BrokerEndpoints:  subbroker.DefaultEndpoints(os.Getenv),
 			GrimmDefaultHost: c.GrimmHost, HostMonitoringOrder: c.HostMonitoringOrder}),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
@@ -384,18 +391,31 @@ type hostSettings struct {
 	AutoUpdate bool          // HOST_AUTOUPDATE: "off" keeps this binary; default on
 	// HOST_PROBE_SOCKET: the eBPF probe's socket; default /run/intelligence/probe.sock ("off": none)
 	ProbeSocket string
+	// HOST_BROKER_SECRETS_DIR: a devbox's RAM-only directory for credentials leased from the
+	// subscription broker; default /run/devbox-secrets ("off": none). Leases sync only when it exists.
+	BrokerDir string
 }
 
 func hostConfig(getenv func(string) string, hostname func() (string, error)) (hostSettings, error) {
 	getenv = withDevboxNames(getenv)
 	c := hostSettings{Server: getenv("HOST_SERVER"), KeyFile: getenv("HOST_KEY_FILE"), Name: getenv("HOST_NAME"),
 		Interval: 15 * time.Second, PaseoHome: getenv("HOST_PASEO_HOME"), AutoUpdate: getenv("HOST_AUTOUPDATE") != "off",
-		ProbeSocket: getenv("HOST_PROBE_SOCKET")}
+		ProbeSocket: getenv("HOST_PROBE_SOCKET"), BrokerDir: getenv("HOST_BROKER_SECRETS_DIR")}
 	switch c.ProbeSocket {
 	case "":
 		c.ProbeSocket = defaultProbeSocket
 	case "off":
 		c.ProbeSocket = ""
+	}
+	switch c.BrokerDir {
+	case "":
+		c.BrokerDir = devboxsecrets.DefaultDir
+	case "off":
+		c.BrokerDir = ""
+	default:
+		if !filepath.IsAbs(c.BrokerDir) {
+			return c, fmt.Errorf("HOST_BROKER_SECRETS_DIR %q: want an absolute path or off", c.BrokerDir)
+		}
 	}
 	if c.PaseoHome == "" {
 		c.PaseoHome = filepath.Join(getenv("HOME"), ".paseo")
@@ -470,6 +490,15 @@ func runHost(ctx context.Context) error {
 			return 0, fmt.Errorf("cannot switch %s logins", provider)
 		}
 		return meters.SwitchClaude(ctx, login)
+	}
+	// a devbox (its RAM-only directory exists): credentials leased from the server's subscription
+	// broker, every minute; its logins read as auth_source 'broker' and switch in RAM
+	if st, err := os.Lstat(c.BrokerDir); c.BrokerDir != "" && err == nil && st.IsDir() {
+		dir := devboxsecrets.Dir{Path: c.BrokerDir, RequireRAM: runtime.GOOS == "linux"}
+		meters.BrokerDir = dir.Path
+		b.SwitchLogin = hostclient.SwitchWithLeases(dir, b.SwitchLogin)
+		b.Leases = &hostclient.LeaseSync{Dir: dir, Fetch: hostclient.FetchLeases(nil, c.Server, b.Link.Keys)}
+		log.Printf("credential leases: syncing into %s", dir.Path)
 	}
 	// every minute: the host, each agent's processes, and the eBPF probe's CPU and OOM kills
 	probeSocket := c.ProbeSocket

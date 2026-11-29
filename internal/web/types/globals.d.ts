@@ -16,3 +16,17 @@ interface Window {
   /** Safari before 14.1 names AudioContext this way; dictation.js falls back to it. */
   webkitAudioContext?: typeof AudioContext;
 }
+
+/** Set by localtime.js: formats instants in the reader's zone and localizes added content. */
+declare var localTime:
+  | {
+      format: (name: string, d: Date) => string;
+      scan: (root: Node | null | undefined) => void;
+    }
+  | undefined;
+
+/**
+ * isNaN converts its argument to a number, and a Date converts to its time value, so the scripts
+ * test a parsed Date with isNaN(d). The standard library types the argument as number only.
+ */
+declare function isNaN(date: Date): boolean;
