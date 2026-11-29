@@ -469,7 +469,10 @@ func (a *app) grimmPage(v viewer) http.HandlerFunc {
 			vapidPub = a.cfg.VAPID.PublicKey
 		}
 		var grimmPhoneNotify bool
-		_ = v.pool.QueryRow(ctx, `SELECT grimm_phone_notifications FROM accounts`).Scan(&grimmPhoneNotify)
+		if err := v.pool.QueryRow(ctx, `SELECT grimm_phone_notifications FROM accounts`).Scan(&grimmPhoneNotify); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		if err := grimmTmpl.ExecuteTemplate(w, "grimm", map[string]any{
