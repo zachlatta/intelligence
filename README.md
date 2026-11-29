@@ -1550,9 +1550,11 @@ capacity: CPU 70% now, about 90% with 1 run starting and this one (queues at 85%
 100%” when the projection is past all of it.
 
 Memory estimates use continuous p85 of successful runs' concurrent-agent peaks, floored at
-1 GiB, without a multiplier; within the fourteen-day window each group is capped by the maximum
-of its five most recent succeeded runs so a sustained RAM fix drops the estimate after five clean
-runs while single outliers or failed runs do not skew it. Even sparse histories interpolate p85
+1 GiB, without a multiplier; within the fourteen-day window each group with at least five
+succeeded runs is capped by the median of its five most recent succeeded runs so a sustained RAM
+fix drops the estimate after three clean runs even when a high fix run remains in the window,
+while 1-2 light runs cannot drop a genuinely heavy repository's estimate and sparse histories
+(< 5 runs) keep p85. Even sparse histories interpolate p85
 rather than taking the maximum plus another margin. `workflow_run_memory` sums each run's
 recorded agents in each minute before taking its peak. Within the account and host, admission
 tries these histories in order: the workflow in this repository over fourteen days, the same over
@@ -1568,8 +1570,9 @@ across repositories; `workflow_id IS NULL`: the repository across workflows).
 `workflow_runs.estimated_memory_bytes` expose the evidence and charged estimate through SQL.
 Queued selected runs refresh `estimated_memory_bytes` when `StartQueued` evaluates the queue so
 already-queued runs pick up improved estimates; running and completed runs keep their charged
-estimate. Migration `20261128T2249_recency_capped_memory_estimates` refreshed
-every unfinished selected run, running ones included, once on upgrade.
+estimate. Migrations `20261128T2249_recency_capped_memory_estimates` and
+`20261129T1825_median_capped_memory_estimates` refreshed every unfinished selected run, running
+ones included, once on upgrade.
 
 Each starting or running run may still grow by `max(estimate - resident memory, 0)`, its
 headroom. Resident memory is the sum for that run's known agents in the exact newest host minute;
@@ -1842,8 +1845,10 @@ redeploy or a restart loses nothing.
 - **Attachments** use the shared picker and limits (below): images and files go to the manager as
   references, delivered to its working directory; a message with attachments always goes to the
   manager, whatever its first word. The thread shows the images, read through `/api/sql`.
-- **File links**: a Markdown `[name](file:///path)` link (or a bare `file:///path`, optionally
-  `#L10-L25`) in the thread is a file pill. Clicking it calls `POST
+- **File links**: a Markdown `[name](file:///path)` link, a bare `file:///path` (optionally
+  `#L10-L25`), or a relative worktree path (such as `` `work/notes/audit.md` `` or
+  `internal/web/grimm.js`, resolved against `grimm_session_status.worktree`) in the thread, team
+  updates, or worker focus renders as a clickable file pill. Clicking it calls `POST
   /api/grimm/sessions/{id}/read-file` `{"path"}`, which refuses a path outside the session's
   worktree, repository or its agents' working directories and queues `read_file` on the session's
   host (returning 202 `{"commandId","path","name"}`); the page reads the command's result from
@@ -1867,7 +1872,13 @@ redeploy or a restart loses nothing.
 The page's commands, run without a manager turn: `@name <message>`, `/quota`, `/roster`, `/spawn
 [name] [--role R] [--provider P] <task>`, `/fanout N [--review] <task>`, `/remember <rule>`,
 `/forget <n>`, `/directives`, `/bus [N]`, `/stop [name]`, `/archive [name|all]`, `/cap N`, `/new`
-and `/help`. On a phone the three columns are the Chat, Team and Quota tabs.
+and `/help`. On a phone the header folds the status dot into the session picker (`[Nav]`
+`[● Session ▾]` `[⋯]`), the main view uses two tabs (**Chat** and **Team**, with **Plans & Quota**
+and **Standing directives** in the `⋯` sheet), consecutive manager reasoning and tool steps fold
+into a collapsible **Worked (N steps)** pill, pending inline actions de-duplicate against the
+**Needs you** dock, the composer uses a single-row `[📎]` `[Message Grimm…]` `[🎤/↑]` bar, worker
+bus updates render as rich Markdown cards (with `system` rows hidden behind a toggle), and Worker
+Focus uses two tabs (**Updates** and **Log**).
 
 #### Sandboxed sessions (Docker)
 
