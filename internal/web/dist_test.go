@@ -4,7 +4,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strings"
 	"testing"
 )
@@ -25,6 +24,10 @@ func TestWebDistMatchesTS(t *testing.T) {
 
 	wantDist := make(map[string]bool, len(tsEntries))
 	for _, p := range tsEntries {
+		// scripts/build-web.mjs bundles neither declaration files nor tests.
+		if strings.HasSuffix(p, ".d.ts") || strings.HasSuffix(p, ".test.ts") {
+			continue
+		}
 		base := strings.TrimSuffix(filepath.Base(p), ".ts") + ".js"
 		wantDist[base] = true
 		info, err := os.Stat(filepath.Join("dist", base))
@@ -41,7 +44,6 @@ func TestWebDistMatchesTS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sort.Strings(distFiles)
 	for _, p := range distFiles {
 		base := filepath.Base(p)
 		if !wantDist[base] {
