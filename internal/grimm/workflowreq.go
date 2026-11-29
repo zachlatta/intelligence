@@ -1204,12 +1204,119 @@ func workflowPeekText(ctx context.Context, tx pgx.Tx, sessionID, ref, agentFlag 
 	return strings.TrimRight(b.String(), "\n"), nil
 }
 
+// QueueRenotifyAfter is how long a linked workflow run may stay queued in the same reason
+// category before Grimm sends another manager wakeup about the wait.
+const QueueRenotifyAfter = 2 * time.Hour
+
+// queueReasonCategory classifies a workflow run's queue_reason into a stable category so
+// numeric fluctuations (for example memory 47% -> 50%) do not trigger repeated wakeups while
+// genuine changes (for example memory -> queue_ahead or host_away) still do.
+func queueReasonCategory(reason string) string {
+	r := strings.TrimSpace(reason)
+	if r == "" {
+		return ""
+	}
+	lower := strings.ToLower(r)
+	switch {
+	case strings.Contains(lower, "comes and goes and is away"):
+		return "host_away"
+	case strings.Contains(lower, "comes and goes and has just come back"):
+		return "host_returning"
+	case strings.Contains(lower, "waiting for a fresh measurement") || strings.Contains(lower, "to report again"):
+		return "measurement"
+	case strings.Contains(lower, "queued on ") && strings.Contains(lower, "ahead of it"):
+		return "queue_ahead"
+	}
+	var dims []string
+	if strings.Contains(lower, "near capacity:") {
+		after := lower[strings.Index(lower, "near capacity:")+len("near capacity:"):]
+		for _, part := range strings.Split(after, ";") {
+			p := strings.TrimSpace(part)
+			switch {
+			case strings.HasPrefix(p, "cpu "):
+				if !slices.Contains(dims, "cpu") {
+					dims = append(dims, "cpu")
+				}
+			case strings.HasPrefix(p, "memory "):
+				if !slices.Contains(dims, "memory") {
+					dims = append(dims, "memory")
+				}
+			case strings.HasPrefix(p, "load "):
+				if !slices.Contains(dims, "load") {
+					dims = append(dims, "load")
+				}
+			}
+		}
+	} else {
+		if strings.Contains(lower, "memory") {
+			dims = append(dims, "memory")
+		}
+		if strings.Contains(lower, "cpu") {
+			dims = append(dims, "cpu")
+		}
+		if strings.Contains(lower, "load") {
+			dims = append(dims, "load")
+		}
+	}
+	if len(dims) > 0 {
+		slices.Sort(dims)
+		return strings.Join(dims, "+")
+	}
+	return "other"
+}
+
+func queueCategoryLabel(cat string) string {
+	switch cat {
+	case "":
+		return "capacity"
+	case "memory":
+		return "memory"
+	case "cpu":
+		return "CPU"
+	case "load":
+		return "load"
+	case "queue_ahead":
+		return "runs ahead in queue"
+	case "host_away":
+		return "host away"
+	case "host_returning":
+		return "host returning"
+	case "measurement":
+		return "fresh host measurement"
+	case "other":
+		return "capacity"
+	default:
+		parts := strings.Split(cat, "+")
+		for i, p := range parts {
+			parts[i] = queueCategoryLabel(p)
+		}
+		return strings.Join(parts, " and ")
+	}
+}
+
+func formatWaitDuration(d time.Duration) string {
+	if d < time.Minute {
+		return "<1m"
+	}
+	d = d.Round(time.Minute)
+	h := d / time.Hour
+	m := (d % time.Hour) / time.Minute
+	if h > 0 && m > 0 {
+		return fmt.Sprintf("%dh%dm", h, m)
+	}
+	if h > 0 {
+		return fmt.Sprintf("%dh", h)
+	}
+	return fmt.Sprintf("%dm", m)
+}
+
 // reconcileWorkflowRuns checks every workflow request in sess for proposal decisions and run
-// milestones, updating grimm_workflow_runs and queueing debounced "[Grimm update]" wakeups.
+// milestones, updating grimm_workflow_runs and queueing debounced "[Grimm update]" wakeups for
+// actionable events while folding routine transitions into the next real wakeup.
 func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Session) (bool, error) {
 	rows, err := tx.Query(ctx, `SELECT g.proposal_id::text, g.last_proposal_status, g.last_run_status, g.last_run_step, g.last_run_note,
-		g.last_queue_reason, g.last_back_event_id, g.last_ask_event_id,
-		s.workflow_name, s.proposal_status, s.reject_reason, coalesce(s.run_id::text, ''), s.run_status, s.run_step, s.step_count, s.step_title, s.step_kind,
+		g.last_queue_reason, g.last_queue_category, g.queued_since, g.last_queue_notified_at, g.last_back_event_id, g.last_ask_event_id,
+		s.workflow_name, s.proposal_status, s.reject_reason, coalesce(s.run_id::text, ''), s.run_status, s.run_step, s.step_count, s.step_title, s.step_kind, s.require_human_signoff,
 		s.run_note, s.run_error, s.waiting_on,
 		s.queue_reason, s.ask_kind, s.ask_event_id, s.last_back_event_id, s.last_back_reason, s.last_back_step, s.last_back_to_step,
 		s.done_summary, s.deliverables
@@ -1224,6 +1331,9 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 		propID, lastProp, lastRun, lastNote string
 		lastStep                            int
 		lastQueueReason                     string
+		lastQueueCategory                   string
+		queuedSince                         *time.Time
+		lastQueueNotifiedAt                 *time.Time
 		lastBackEventID                     int64
 		lastAskEventID                      int64
 		wfName, propStatus, rejectReason    string
@@ -1231,6 +1341,7 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 		runStatus                           string
 		runStep, stepCount                  int
 		stepTitle, stepKind                 string
+		requireHumanSignoff                 bool
 		runNote, runError, waitingOn        string
 		queueReason, askKind                string
 		askEventID                          int64
@@ -1243,8 +1354,8 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (row, error) {
 		var x row
 		return x, r.Scan(&x.propID, &x.lastProp, &x.lastRun, &x.lastStep, &x.lastNote,
-			&x.lastQueueReason, &x.lastBackEventID, &x.lastAskEventID,
-			&x.wfName, &x.propStatus, &x.rejectReason, &x.runID, &x.runStatus, &x.runStep, &x.stepCount, &x.stepTitle, &x.stepKind,
+			&x.lastQueueReason, &x.lastQueueCategory, &x.queuedSince, &x.lastQueueNotifiedAt, &x.lastBackEventID, &x.lastAskEventID,
+			&x.wfName, &x.propStatus, &x.rejectReason, &x.runID, &x.runStatus, &x.runStep, &x.stepCount, &x.stepTitle, &x.stepKind, &x.requireHumanSignoff,
 			&x.runNote, &x.runError, &x.waitingOn,
 			&x.queueReason, &x.askKind, &x.askEventID, &x.backEventID, &x.backReason, &x.backStep, &x.backToStep,
 			&x.doneSummary, &x.deliverablesRaw)
@@ -1253,13 +1364,15 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 		return false, err
 	}
 	changed := false
+	now := s.now()
 	for _, x := range list {
 		propChanged := x.propStatus != x.lastProp
 		backChanged := x.runID != "" && x.backEventID > x.lastBackEventID
 		queueReasonChanged := x.runID != "" && x.runStatus == "queued" && x.queueReason != x.lastQueueReason
+		queueRenotifyDue := x.runID != "" && x.runStatus == "queued" && x.lastQueueNotifiedAt != nil && now.Sub(*x.lastQueueNotifiedAt) >= QueueRenotifyAfter
 		dequeued := x.runID != "" && x.lastRun == "queued" && x.runStatus != "queued" && x.runStatus != ""
 		newAsk := x.runID != "" && x.runStatus == "waiting" && x.askEventID > 0 && x.askEventID > x.lastAskEventID
-		runChanged := x.runID != "" && (x.runStatus != x.lastRun || x.runStep != x.lastStep || (x.runStatus == "waiting" && (x.runNote != x.lastNote || newAsk)) || backChanged || queueReasonChanged)
+		runChanged := x.runID != "" && (x.runStatus != x.lastRun || x.runStep != x.lastStep || (x.runStatus == "waiting" && (x.runNote != x.lastNote || newAsk)) || backChanged || queueReasonChanged || queueRenotifyDue)
 		if !propChanged && !runChanged {
 			continue
 		}
@@ -1268,10 +1381,33 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 		if newAsk {
 			nextAskID = x.askEventID
 		}
+
+		// Compute updated queue-tracking columns for grimm_workflow_runs.
+		nextQueueCat := ""
+		var nextQueuedSince, nextQueueNotified *time.Time
+		queueCategoryChanged := false
+		if x.runID != "" && x.runStatus == "queued" {
+			nextQueueCat = queueReasonCategory(x.queueReason)
+			if x.lastRun == "queued" && x.queuedSince != nil {
+				nextQueuedSince = x.queuedSince
+			} else {
+				t := now
+				nextQueuedSince = &t
+			}
+			nextQueueNotified = x.lastQueueNotifiedAt
+			queueCategoryChanged = x.lastRun == "queued" && x.lastQueueNotifiedAt != nil && nextQueueCat != x.lastQueueCategory
+			if (propChanged && x.propStatus == "applied") || x.lastRun != "queued" || x.lastQueueNotifiedAt == nil || queueCategoryChanged || queueRenotifyDue {
+				t := now
+				nextQueueNotified = &t
+			}
+		}
+
 		if _, err := tx.Exec(ctx, `UPDATE grimm_workflow_runs
 			SET last_proposal_status = $2, last_run_status = $3, last_run_step = $4, last_run_note = $5,
-			    last_queue_reason = $6, last_back_event_id = $7, last_ask_event_id = $8
-			WHERE proposal_id = $1`, x.propID, x.propStatus, x.runStatus, x.runStep, x.runNote, x.queueReason, x.backEventID, nextAskID); err != nil {
+			    last_queue_reason = $6, last_queue_category = $7, queued_since = $8, last_queue_notified_at = $9,
+			    last_back_event_id = $10, last_ask_event_id = $11
+			WHERE proposal_id = $1`, x.propID, x.propStatus, x.runStatus, x.runStep, x.runNote,
+			x.queueReason, nextQueueCat, nextQueuedSince, nextQueueNotified, x.backEventID, nextAskID); err != nil {
 			return false, err
 		}
 
@@ -1337,8 +1473,9 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 			}
 		}
 
-		var sum, detail, evKind, evLevel string
+		var sum, detail, foldLine, evKind, evLevel string
 		evLevel = "info"
+		wakes := true
 		switch {
 		case propChanged && x.propStatus == "applied":
 			evKind = "workflow_started"
@@ -1354,11 +1491,27 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 		case x.runStatus == "queued":
 			evKind = "workflow_queued"
 			sum = fmt.Sprintf("workflow %s queued", x.wfName)
-			detail = fmt.Sprintf("Workflow **%s** (run `%s`) is **queued**", x.wfName, shortRun)
-			if x.queueReason != "" {
-				detail += ": " + x.queueReason
-			} else {
-				detail += "."
+			firstQueued := x.lastRun != "queued" || x.lastQueueNotifiedAt == nil
+			switch {
+			case firstQueued || queueCategoryChanged:
+				detail = fmt.Sprintf("Workflow **%s** (run `%s`) is **queued**", x.wfName, shortRun)
+				if x.queueReason != "" {
+					detail += ": " + x.queueReason
+				} else {
+					detail += "."
+				}
+			case queueRenotifyDue:
+				waited := formatWaitDuration(now.Sub(*nextQueuedSince))
+				detail = fmt.Sprintf("Workflow **%s** (run `%s`) is still **queued** (waiting %s for %s)", x.wfName, shortRun, waited, queueCategoryLabel(nextQueueCat))
+				if x.queueReason != "" {
+					detail += ": " + x.queueReason
+				} else {
+					detail += "."
+				}
+			default:
+				wakes = false
+				sinceStr := nextQueuedSince.UTC().Format(time.RFC3339)
+				foldLine = fmt.Sprintf("`%s` (%s) still queued for %s since %s", shortRun, x.wfName, queueCategoryLabel(nextQueueCat), sinceStr)
 			}
 		case dequeued && x.runStatus != "waiting" && x.runStatus != "succeeded" && x.runStatus != "failed" && x.runStatus != "canceled" && x.runStatus != "stalled":
 			evKind = "workflow_dequeued"
@@ -1464,19 +1617,31 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 		case x.runStep != x.lastStep && x.runStep >= 0:
 			evKind = "workflow_step"
 			sum = fmt.Sprintf("workflow %s -> %s", x.wfName, stepLabel)
-			detail = fmt.Sprintf("Workflow **%s** (run `%s`) moved to **%s** (status: `%s`).", x.wfName, shortRun, stepLabel, x.runStatus)
+			if x.stepKind == "signoff" || x.requireHumanSignoff {
+				detail = fmt.Sprintf("Workflow **%s** (run `%s`) reached **%s** (status: `%s`).", x.wfName, shortRun, stepLabel, x.runStatus)
+			} else {
+				wakes = false
+				foldLine = fmt.Sprintf("`%s` (%s) moved to %s (`%s`)", shortRun, x.wfName, stepLabel, x.runStatus)
+			}
 		case x.runStatus != x.lastRun:
 			evKind = "workflow_status"
 			sum = fmt.Sprintf("workflow %s is %s", x.wfName, x.runStatus)
-			detail = fmt.Sprintf("Workflow **%s** (run `%s`) is now `%s`", x.wfName, shortRun, x.runStatus)
+			wakes = false
 			if stepLabel != "" {
-				detail += " at " + stepLabel
+				foldLine = fmt.Sprintf("`%s` (%s) is `%s` at %s", shortRun, x.wfName, x.runStatus, stepLabel)
+			} else {
+				foldLine = fmt.Sprintf("`%s` (%s) is `%s`", shortRun, x.wfName, x.runStatus)
 			}
-			detail += "."
 		}
 		if sum != "" {
-			if err := s.wake(ctx, tx, sess, "", sum, detail); err != nil {
-				return false, err
+			if wakes {
+				if err := s.wakeForRun(ctx, tx, sess, x.runID, sum, detail); err != nil {
+					return false, err
+				}
+			} else if foldLine != "" {
+				if err := s.foldUpdate(ctx, tx, sess, "run:"+x.runID, sum, foldLine); err != nil {
+					return false, err
+				}
 			}
 			if err := event(ctx, tx, sess, "intelligence", evKind, evLevel, sum,
 				map[string]string{"proposalId": x.propID, "runId": x.runID}); err != nil {

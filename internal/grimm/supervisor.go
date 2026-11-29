@@ -713,7 +713,7 @@ func lastReply(ctx context.Context, tx pgx.Tx, host, agent string) (string, erro
 func (s *Service) flushUpdates(ctx context.Context, tx pgx.Tx, sess Session) (bool, time.Duration, error) {
 	var pending int
 	var newest *time.Time
-	if err := tx.QueryRow(ctx, `SELECT count(*), max(created_at) FROM grimm_wakeups WHERE session_id = $1 AND delivered_at IS NULL`, sess.ID).Scan(&pending, &newest); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT count(*), max(created_at) FROM grimm_wakeups WHERE session_id = $1 AND delivered_at IS NULL AND wakes_manager`, sess.ID).Scan(&pending, &newest); err != nil {
 		return false, 0, err
 	}
 	if pending == 0 || newest == nil {
@@ -737,7 +737,7 @@ func (s *Service) flushUpdates(ctx context.Context, tx pgx.Tx, sess Session) (bo
 	if agentStatus != "idle" || busy {
 		return false, 0, nil
 	}
-	rows, err := tx.Query(ctx, `SELECT u.id, u.summary, u.detail, coalesce(w.status = 'archived', false)
+	rows, err := tx.Query(ctx, `SELECT u.id, u.summary, u.detail, u.wakes_manager, u.fold_key, coalesce(w.status = 'archived', false)
 		FROM grimm_wakeups u LEFT JOIN grimm_workers w ON w.session_id = u.session_id AND w.name = u.worker
 		WHERE u.session_id = $1 AND u.delivered_at IS NULL ORDER BY u.id`, sess.ID)
 	if err != nil {
@@ -746,35 +746,54 @@ func (s *Service) flushUpdates(ctx context.Context, tx pgx.Tx, sess Session) (bo
 	type wk struct {
 		id              int64
 		summary, detail string
+		wakes           bool
+		foldKey         string
 		archived        bool
 	}
 	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (wk, error) {
 		var x wk
-		return x, r.Scan(&x.id, &x.summary, &x.detail, &x.archived)
+		return x, r.Scan(&x.id, &x.summary, &x.detail, &x.wakes, &x.foldKey, &x.archived)
 	})
 	if err != nil {
 		return false, 0, err
 	}
 	var ids, dropped []int64
-	var summaries, details []string
+	var summaries, details, folded []string
+	actionableKeys := map[string]bool{}
 	for _, u := range list {
 		if u.archived { // the manager archived it since: it already wrapped it up
 			dropped = append(dropped, u.id)
 			continue
 		}
+		if u.wakes {
+			ids = append(ids, u.id)
+			summaries = append(summaries, u.summary)
+			details = append(details, u.detail)
+			if u.foldKey != "" {
+				actionableKeys[u.foldKey] = true
+			}
+		}
+	}
+	for _, u := range list {
+		if u.archived || u.wakes {
+			continue
+		}
+		if u.foldKey != "" && actionableKeys[u.foldKey] {
+			dropped = append(dropped, u.id)
+			continue
+		}
 		ids = append(ids, u.id)
-		summaries = append(summaries, u.summary)
-		details = append(details, u.detail)
+		folded = append(folded, u.detail)
 	}
 	if len(dropped) > 0 {
 		if _, err := tx.Exec(ctx, `UPDATE grimm_wakeups SET dropped = true, delivered_at = $2 WHERE id = ANY($1)`, dropped, s.now()); err != nil {
 			return false, 0, err
 		}
 	}
-	if len(ids) == 0 {
-		return true, 0, nil
+	if len(details) == 0 {
+		return len(dropped) > 0, 0, nil
 	}
-	text := updateText(details)
+	text := updateTextWithFolded(details, folded)
 	c, err := enqueue(ctx, tx, sess.Host, hostclient.SendMessageKind, hostclient.AgentArgs{AgentID: m.AgentID, Text: text, Behavior: hostclient.Steer}, commandTTL, s.now())
 	if err != nil {
 		return false, 0, err

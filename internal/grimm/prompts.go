@@ -154,6 +154,19 @@ Do your assignment thoroughly in your working directory, coordinate on the bus a
 
 // updateText is the batched "[Grimm update]" message that wakes the manager.
 func updateText(details []string) string {
-	return "[Grimm update] (from the system, not the human)\n\n- " + strings.Join(details, "\n\n- ") +
-		"\n\nReview the update (`" + ctlCmd + " result <name>` or `" + ctlCmd + " workflow status <id>`), act on it if needed, and tell the human where things stand. If nothing needs the human, one or two lines is enough."
+	return updateTextWithFolded(details, nil)
+}
+
+// updateTextWithFolded builds the batched "[Grimm update]" message with actionable details and
+// optional one-line folded background status summaries collected since the last wakeup.
+func updateTextWithFolded(details, folded []string) string {
+	var b strings.Builder
+	b.WriteString("[Grimm update] (from the system, not the human)\n\n- ")
+	b.WriteString(strings.Join(details, "\n\n- "))
+	if len(folded) > 0 {
+		b.WriteString("\n\nBackground status (folded since last update):\n- ")
+		b.WriteString(strings.Join(folded, "\n- "))
+	}
+	b.WriteString("\n\nReview the update (`" + ctlCmd + " result <name>` or `" + ctlCmd + " workflow status <id>`), act on it if needed, and tell the human where things stand. If nothing needs the human, one or two lines is enough.")
+	return b.String()
 }

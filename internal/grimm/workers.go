@@ -493,7 +493,46 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 
 // wake queues news for the manager; flushUpdates batches it into one message once the manager is idle.
 func (s *Service) wake(ctx context.Context, tx pgx.Tx, sess Session, worker, summary, detail string) error {
-	_, err := tx.Exec(ctx, `INSERT INTO grimm_wakeups (session_id, account_id, worker, summary, detail, created_at) VALUES ($1, $2, $3, $4, $5, $6)`,
+	_, err := tx.Exec(ctx, `INSERT INTO grimm_wakeups (session_id, account_id, worker, summary, detail, created_at, wakes_manager) VALUES ($1, $2, $3, $4, $5, $6, true)`,
 		sess.ID, sess.Account, worker, summary, detail, s.now())
+	return err
+}
+
+// wakeForRun queues an actionable manager wakeup for a linked workflow run and drops any stale
+// pending folded summary for the same run so the manager does not see contradictory status lines.
+func (s *Service) wakeForRun(ctx context.Context, tx pgx.Tx, sess Session, runID, summary, detail string) error {
+	foldKey := "run:" + runID
+	if runID != "" {
+		if _, err := tx.Exec(ctx, `UPDATE grimm_wakeups SET dropped = true, delivered_at = $3
+			WHERE session_id = $1 AND fold_key = $2 AND delivered_at IS NULL AND NOT wakes_manager`,
+			sess.ID, foldKey, s.now()); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO grimm_wakeups (session_id, account_id, worker, summary, detail, created_at, wakes_manager, fold_key)
+		VALUES ($1, $2, '', $3, $4, $5, true, $6)`,
+		sess.ID, sess.Account, summary, detail, s.now(), foldKey)
+	return err
+}
+
+// foldUpdate records a non-actionable one-line status update that does not wake the manager on its
+// own, replacing any earlier undelivered folded line for the same foldKey so it is included in the
+// next real "[Grimm update]" message.
+func (s *Service) foldUpdate(ctx context.Context, tx pgx.Tx, sess Session, foldKey, summary, detail string) error {
+	now := s.now()
+	if foldKey != "" {
+		tag, err := tx.Exec(ctx, `UPDATE grimm_wakeups SET summary = $3, detail = $4, created_at = $5
+			WHERE session_id = $1 AND fold_key = $2 AND delivered_at IS NULL AND NOT wakes_manager`,
+			sess.ID, foldKey, summary, detail, now)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() > 0 {
+			return nil
+		}
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO grimm_wakeups (session_id, account_id, worker, summary, detail, created_at, wakes_manager, fold_key)
+		VALUES ($1, $2, '', $3, $4, $5, false, $6)`,
+		sess.ID, sess.Account, summary, detail, now, foldKey)
 	return err
 }

@@ -1,5 +1,13 @@
 [
   {
+    "id": "grimm-actionable-wakeups-and-folded-status",
+    "released": "2026-11-29",
+    "title": "Grimm wakes only for actionable updates and folds background noise",
+    "summary": "Grimm no longer wakes its manager for repeated queue re-checks, starting/running transitions, or routine step advances. A linked run wakes Grimm only when a proposal is decided or started, when it first queues or dequeues (or its queue reason changes category or waits 2 hours), on gate send-backs, human sign-off steps, asks, stalls, or terminal states. Routine updates still appear in the Activity feed and Workflows panel, and fold as one-line summaries into the next real wakeup.",
+    "media": "grimm-actionable-wakeups.png",
+    "mediaAlt": "A local demo of a Grimm session on build-box showing an actionable update when a linked Factory Task run reaches Human sign-off, with a queued run folded into a one-line background summary while the Activity feed and Workflows panel continue showing all status changes."
+  },
+  {
     "id": "grimm-phone-push-notifications",
     "released": "2026-11-29",
     "title": "Phone push notifications for Grimm chats started on your phone",
