@@ -4,9 +4,11 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.webkit.CookieManager
+import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -69,10 +71,21 @@ class NotificationStreamService : Service() {
         prefs = AppPrefs(this)
         bubbles = BubbleNotificationManager(this)
         bubbles.ensureChannels()
-        startForeground(
+        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+        } else {
+            0
+        }
+        ServiceCompat.startForeground(
+            this,
             BubbleNotificationManager.SERVICE_NOTIFICATION_ID,
             bubbles.buildServiceNotification("Connecting to Intelligence…"),
+            fgsType,
         )
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopSelf()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

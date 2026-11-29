@@ -73,3 +73,67 @@ func TestGrimmReplyEmitsNotificationEventWithoutWebPushSub(t *testing.T) {
 		t.Fatalf("notification_events count=%d after non-human turn, want 1", count)
 	}
 }
+
+func TestGrimmNotificationEventRespectsAccountSetting(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	ctx := t.Context()
+
+	sid, mgr := r.startLiveSession("Muted session")
+
+	// Disable grimm_phone_notifications for the account.
+	r.exec(`UPDATE accounts SET grimm_phone_notifications = false WHERE id = $1`, r.acct)
+
+	if _, err := r.s.PostWithOrigin(ctx, r.acct, sid, "ping while muted", MessageOrigin{
+		DeviceID: "android-webview-1", IsPhone: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r.succeedCmd(hostclient.SendMessageKind, hostclient.CommandResult{})
+	r.agents = []hostclient.Agent{{ID: mgr, WorkspaceID: "ws-1", Status: "running"}}
+	r.report()
+	r.addManagerReply(mgr, 1, "Reply while muted.")
+	if err := r.s.Reconcile(ctx, sid); err != nil {
+		t.Fatal(err)
+	}
+	r.agents = []hostclient.Agent{{ID: mgr, WorkspaceID: "ws-1", Status: "idle"}}
+	r.report()
+	if err := r.s.Reconcile(ctx, sid); err != nil {
+		t.Fatal(err)
+	}
+
+	var count int
+	if err := r.d.Owner.QueryRow(ctx, `SELECT count(*) FROM notification_events WHERE account_id = $1`, r.acct).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("notification_events count=%d with grimm_phone_notifications=false, want 0", count)
+	}
+
+	// Re-enable grimm_phone_notifications and confirm subsequent replies emit bubble events.
+	r.exec(`UPDATE accounts SET grimm_phone_notifications = true WHERE id = $1`, r.acct)
+	if _, err := r.s.PostWithOrigin(ctx, r.acct, sid, "ping after re-enable", MessageOrigin{
+		DeviceID: "android-webview-1", IsPhone: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r.succeedCmd(hostclient.SendMessageKind, hostclient.CommandResult{})
+	r.agents = []hostclient.Agent{{ID: mgr, WorkspaceID: "ws-1", Status: "running"}}
+	r.report()
+	r.addManagerReply(mgr, 2, "Reply after re-enable.")
+	if err := r.s.Reconcile(ctx, sid); err != nil {
+		t.Fatal(err)
+	}
+	r.agents = []hostclient.Agent{{ID: mgr, WorkspaceID: "ws-1", Status: "idle"}}
+	r.report()
+	if err := r.s.Reconcile(ctx, sid); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.d.Owner.QueryRow(ctx, `SELECT count(*) FROM notification_events WHERE account_id = $1`, r.acct).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("notification_events count=%d after re-enabling grimm_phone_notifications, want 1", count)
+	}
+}

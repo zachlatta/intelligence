@@ -67,7 +67,7 @@ for (const [id, path] of [["login", "/api/session"], ["signup", "/api/accounts"]
   <p class="meta">Install Intelligence to your home screen (on iPhone, tap Share &rarr; <b>Add to Home Screen</b>; on Android Chrome, tap the menu &rarr; <b>Install app</b>) for a standalone app window and native notifications when Grimm replies to a phone chat or a workflow needs you.</p>
   <label style="display:flex;align-items:center;gap:.55rem;cursor:pointer;margin:.4rem 0">
     <input type="checkbox" id="grimm-phone-notify"{{if .GrimmPhoneNotifications}} checked{{end}}>
-    <span>Notify my phone for Grimm chats started from my phone</span>
+    <span>Notify my phone for Grimm chats (Web Push for phone-started chats and Android Bubbles for active chats)</span>
   </label>
   <p id="grimm-notify-progress" class="progress meta" role="status"></p>
   {{if .VAPIDPublicKey}}

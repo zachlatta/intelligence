@@ -4,7 +4,6 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.webkit.CookieManager
 import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
@@ -15,7 +14,6 @@ import android.webkit.WebViewClient
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import java.net.URI
 
 /**
  * Shared WebView configuration for both MainActivity and BubbleActivity:
@@ -57,8 +55,10 @@ class WebViewConfigurator(
         webView.webChromeClient = object : WebChromeClient() {
             override fun onPermissionRequest(request: PermissionRequest) {
                 activity.runOnUiThread {
+                    val server = serverUrlProvider()
+                    val originStr = request.origin?.toString()
                     val wantsAudio = request.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
-                    if (!wantsAudio) {
+                    if (!wantsAudio || !UrlNormalizer.isSameOrigin(server, originStr)) {
                         request.deny()
                         return@runOnUiThread
                     }
@@ -91,7 +91,7 @@ class WebViewConfigurator(
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val target = request.url ?: return false
                 val server = serverUrlProvider()
-                if (isSameOrigin(server, target.toString())) {
+                if (UrlNormalizer.isSameOrigin(server, target.toString())) {
                     return false
                 }
                 return try {
@@ -135,23 +135,5 @@ class WebViewConfigurator(
     fun destroy() {
         pendingAudioRequest?.deny()
         pendingAudioRequest = null
-    }
-
-    private fun isSameOrigin(serverUrl: String, candidateUrl: String): Boolean {
-        if (serverUrl.isBlank()) return true
-        return try {
-            val s = URI(serverUrl)
-            val c = URI(candidateUrl)
-            s.scheme.equals(c.scheme, ignoreCase = true) &&
-                s.host.equals(c.host, ignoreCase = true) &&
-                effectivePort(s) == effectivePort(c)
-        } catch (_: Exception) {
-            false
-        }
-    }
-
-    private fun effectivePort(u: URI): Int {
-        if (u.port != -1) return u.port
-        return if (u.scheme.equals("https", ignoreCase = true)) 443 else 80
     }
 }

@@ -115,6 +115,13 @@ func (s *Service) sessionPushTitle(sess Session) string {
 }
 
 func (s *Service) emitNotificationEvent(ctx context.Context, tx pgx.Tx, sess Session, kind, title, body, url string) error {
+	var enabled bool
+	if err := tx.QueryRow(ctx, `SELECT grimm_phone_notifications FROM accounts WHERE id = $1`, sess.Account).Scan(&enabled); err != nil {
+		return err
+	}
+	if !enabled {
+		return nil
+	}
 	_, err := webpush.RecordEvent(ctx, tx, sess.Account, webpush.NotificationEvent{
 		Kind:              "grimm_" + kind,
 		ConversationID:    "grimm-" + sess.ID,
@@ -361,10 +368,11 @@ func (s *Service) claimDuePush(ctx context.Context, tx pgx.Tx, sess Session) (*d
 		accountID: sess.Account,
 		subID:     targetSub,
 		msg: webpush.Message{
-			Title: title,
-			Body:  body,
-			URL:   targetURL,
-			Tag:   "grimm-" + sess.ID,
+			Title:                       title,
+			Body:                        body,
+			URL:                         targetURL,
+			Tag:                         "grimm-" + sess.ID,
+			SuppressAndroidBrowserIfSSE: true,
 		},
 	}, 0, nil
 }

@@ -114,9 +114,12 @@ func (s *Store) SendAccountExcept(ctx context.Context, accountID int64, excludeI
 	if s.Client == nil || s.Client.VAPID == nil {
 		return 0, 0, nil
 	}
-	suppressAndroid, err := s.suppressAndroidBrowserPush(ctx, accountID)
-	if err != nil {
-		return 0, 0, err
+	suppressAndroid := false
+	if msg.SuppressAndroidBrowserIfSSE {
+		suppressAndroid, err = s.suppressAndroidBrowserPush(ctx, accountID)
+		if err != nil {
+			return 0, 0, err
+		}
 	}
 	var rows pgx.Rows
 	if len(excludeIDs) == 0 {
@@ -182,7 +185,7 @@ func (s *Store) SendSubscription(ctx context.Context, accountID int64, subscript
 	if err != nil {
 		return false, false, err
 	}
-	if IsAndroidBrowserUserAgent(userAgent) {
+	if msg.SuppressAndroidBrowserIfSSE && IsAndroidBrowserUserAgent(userAgent) {
 		suppressAndroid, serr := s.suppressAndroidBrowserPush(ctx, accountID)
 		if serr != nil {
 			return false, false, serr

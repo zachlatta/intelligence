@@ -97,12 +97,10 @@ class BubbleActivity : AppCompatActivity() {
 
     private fun loadFromIntent(intent: Intent?) {
         conversationId = intent?.getStringExtra(EXTRA_CONVERSATION_ID)
-        val targetUrl = intent?.getStringExtra(EXTRA_TARGET_URL).orEmpty()
-        val urlToLoad = when {
-            targetUrl.isNotBlank() -> targetUrl
-            prefs.serverUrl.isNotBlank() -> prefs.serverUrl
-            else -> return
-        }
+        val server = prefs.serverUrl
+        if (server.isBlank()) return
+        val safeTarget = UrlNormalizer.validatedTargetUrl(server, intent?.getStringExtra(EXTRA_TARGET_URL))
+        val urlToLoad = safeTarget ?: server
         if (conversationId.isNullOrBlank()) {
             conversationId = UrlNormalizer.conversationIdFromUrl(urlToLoad)
         }

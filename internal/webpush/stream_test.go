@@ -150,12 +150,29 @@ func TestAndroidStreamClientSuppressesAndroidWebPushOnly(t *testing.T) {
 		t.Fatalf("UpsertStreamClient: %v", err)
 	}
 
-	msg := webpush.Message{Title: "Hi", Body: "Reply", URL: "/grimm/1", Tag: "t1"}
+	// Non-bubble alert (e.g. hostwatch / account Web Push test): SuppressAndroidBrowserIfSSE=false
+	// MUST still deliver to Android Chrome Web Push even while the Android SSE client is connected.
+	nonBubbleMsg := webpush.Message{Title: "Host silent", Body: "build-box stopped reporting", URL: "/resources", Tag: "host-silent"}
+	sent, _, err := store.SendAccount(ctx, a1.ID, nonBubbleMsg)
+	if err != nil || sent != 3 {
+		t.Fatalf("SendAccount non-bubble alert while Android SSE active: sent=%d err=%v, want 3", sent, err)
+	}
+	mu.Lock()
+	hitPaths = nil
+	mu.Unlock()
 
-	// SendAccount should skip Android Chrome Web Push, but still send to macOS and iPhone.
-	sent, _, err := store.SendAccount(ctx, a1.ID, msg)
+	bubbleMsg := webpush.Message{
+		Title:                       "Hi",
+		Body:                        "Reply",
+		URL:                         "/grimm/1",
+		Tag:                         "t1",
+		SuppressAndroidBrowserIfSSE: true,
+	}
+
+	// Bubble-backed SendAccount should skip Android Chrome Web Push, but still send to macOS and iPhone.
+	sent, _, err = store.SendAccount(ctx, a1.ID, bubbleMsg)
 	if err != nil || sent != 2 {
-		t.Fatalf("SendAccount while Android SSE active: sent=%d err=%v, want 2", sent, err)
+		t.Fatalf("SendAccount bubble-backed while Android SSE active: sent=%d err=%v, want 2", sent, err)
 	}
 	mu.Lock()
 	got := append([]string(nil), hitPaths...)
@@ -167,8 +184,8 @@ func TestAndroidStreamClientSuppressesAndroidWebPushOnly(t *testing.T) {
 		}
 	}
 
-	// SendSubscription directly to the Android sub should also be suppressed.
-	sentOne, _, err := store.SendSubscription(ctx, a1.ID, androidSubID, msg)
+	// SendSubscription directly to the Android sub for a bubble-backed notification should also be suppressed.
+	sentOne, _, err := store.SendSubscription(ctx, a1.ID, androidSubID, bubbleMsg)
 	if err != nil || sentOne {
 		t.Fatalf("SendSubscription while Android SSE active: sent=%v err=%v, want false", sentOne, err)
 	}
@@ -177,7 +194,7 @@ func TestAndroidStreamClientSuppressesAndroidWebPushOnly(t *testing.T) {
 	if err := webpush.DisconnectStreamClient(ctx, d.Owner, a1.ID, "pixel-client-1", now.Add(5*time.Second)); err != nil {
 		t.Fatalf("DisconnectStreamClient: %v", err)
 	}
-	sent, _, err = store.SendAccount(ctx, a1.ID, msg)
+	sent, _, err = store.SendAccount(ctx, a1.ID, bubbleMsg)
 	if err != nil || sent != 3 {
 		t.Fatalf("SendAccount after Android SSE disconnect: sent=%d err=%v, want 3", sent, err)
 	}
@@ -187,7 +204,7 @@ func TestAndroidStreamClientSuppressesAndroidWebPushOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	now = now.Add(webpush.StreamClientFreshTTL + time.Second)
-	sent, _, err = store.SendAccount(ctx, a1.ID, msg)
+	sent, _, err = store.SendAccount(ctx, a1.ID, bubbleMsg)
 	if err != nil || sent != 3 {
 		t.Fatalf("SendAccount after stale heartbeat: sent=%d err=%v, want 3", sent, err)
 	}

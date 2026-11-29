@@ -40,10 +40,13 @@ class MainActivity : AppCompatActivity() {
         prefs = AppPrefs(this)
         BubbleNotificationManager(this).ensureChannels()
 
-        // Allow optional server_url intent extra for streamlined initial provisioning.
-        intent.getStringExtra(EXTRA_SERVER_URL)?.let { raw ->
-            UrlNormalizer.normalizeServerUrl(raw)?.let { normalized ->
-                prefs.serverUrl = normalized
+        // Allow optional server_url intent extra ONLY during first-time setup (when blank)
+        // so third-party intents cannot hijack an already-configured server URL.
+        if (prefs.serverUrl.isBlank()) {
+            intent.getStringExtra(EXTRA_SERVER_URL)?.let { raw ->
+                UrlNormalizer.normalizeServerUrl(raw)?.let { normalized ->
+                    prefs.serverUrl = normalized
+                }
             }
         }
 
@@ -91,16 +94,20 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        intent.getStringExtra(EXTRA_SERVER_URL)?.let { raw ->
-            UrlNormalizer.normalizeServerUrl(raw)?.let { normalized ->
-                prefs.serverUrl = normalized
+        if (prefs.serverUrl.isBlank()) {
+            intent.getStringExtra(EXTRA_SERVER_URL)?.let { raw ->
+                UrlNormalizer.normalizeServerUrl(raw)?.let { normalized ->
+                    prefs.serverUrl = normalized
+                }
             }
         }
-        val target = intent.getStringExtra(EXTRA_TARGET_URL)
-        if (!target.isNullOrBlank()) {
-            webView.loadUrl(target)
-        } else if (prefs.serverUrl.isNotBlank() && prefs.serverUrl != loadedServerUrl) {
-            loadedServerUrl = prefs.serverUrl
+        val server = prefs.serverUrl
+        if (server.isBlank()) return
+        val safeTarget = UrlNormalizer.validatedTargetUrl(server, intent.getStringExtra(EXTRA_TARGET_URL))
+        if (safeTarget != null) {
+            webView.loadUrl(safeTarget)
+        } else if (server != loadedServerUrl) {
+            loadedServerUrl = server
             webView.loadUrl(loadedServerUrl)
         }
     }
@@ -150,8 +157,8 @@ class MainActivity : AppCompatActivity() {
             return
         }
         loadedServerUrl = server
-        val target = intent?.getStringExtra(EXTRA_TARGET_URL)
-        webView.loadUrl(if (!target.isNullOrBlank()) target else server)
+        val safeTarget = UrlNormalizer.validatedTargetUrl(server, intent?.getStringExtra(EXTRA_TARGET_URL))
+        webView.loadUrl(safeTarget ?: server)
         NotificationStreamService.start(this)
     }
 

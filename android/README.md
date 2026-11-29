@@ -5,7 +5,7 @@ Minimal native Kotlin Android wrapper for Intelligence that adds **Android Bubbl
 ## How it works
 
 - **WebView**: `MainActivity` loads your Intelligence server in an Android WebView with `RECORD_AUDIO` bridged to `WebChromeClient.onPermissionRequest` (`RESOURCE_AUDIO_CAPTURE`) so AssemblyAI dictation works in both the main window and inside chat bubbles.
-- **Background SSE stream (no Firebase)**: Once signed in, `NotificationStreamService` runs as a `dataSync` foreground service and connects to `GET /api/notifications/stream` using the WebView's `intelligence_session` cookie, with `Last-Event-ID` resume and exponential backoff.
+- **Background SSE stream (no Firebase)**: Once signed in, `NotificationStreamService` runs as a `remoteMessaging` foreground service and connects to `GET /api/notifications/stream` using the WebView's `intelligence_session` cookie, with `Last-Event-ID` resume and exponential backoff.
 - **Android Bubbles**: Each incoming conversation event publishes a long-lived dynamic shortcut (`ShortcutManagerCompat`), builds a `MessagingStyle` notification with `NotificationCompat.BubbleMetadata`, and opens that specific chat (`/grimm/<id>` or `/workflow-runs/<id>`) in a resizeable `BubbleActivity` (`allowEmbedded="true"`, `resizeableActivity="true"`, `documentLaunchMode="always"`).
 - **No duplicate notifications**: While the Android app's SSE stream is connected with `suppressPhoneWebPush=true`, the server suppresses Android browser Web Push subscriptions for the same account while leaving desktop and iPhone Web Push untouched. If the app disconnects, Android browser Web Push resumes automatically.
 

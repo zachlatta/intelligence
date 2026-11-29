@@ -167,10 +167,11 @@ func askPush(accountID int64, runID, label, note string) pendingPush {
 	return pendingPush{
 		accountID: accountID,
 		msg: webpush.Message{
-			Title: clipRunes(title, 60),
-			Body:  clipRunes(cleanPushNote(note), 200),
-			URL:   "/workflow-runs/" + runID,
-			Tag:   "run-ask-" + runID,
+			Title:                       clipRunes(title, 60),
+			Body:                        clipRunes(cleanPushNote(note), 200),
+			URL:                         "/workflow-runs/" + runID,
+			Tag:                         "run-ask-" + runID,
+			SuppressAndroidBrowserIfSSE: true,
 		},
 	}
 }
@@ -183,10 +184,11 @@ func failPush(accountID int64, runID, label, errMsg string) pendingPush {
 	return pendingPush{
 		accountID: accountID,
 		msg: webpush.Message{
-			Title: clipRunes(title, 60),
-			Body:  clipRunes(plainFailureError(errMsg), 200),
-			URL:   "/workflow-runs/" + runID,
-			Tag:   "run-failed-" + runID,
+			Title:                       clipRunes(title, 60),
+			Body:                        clipRunes(plainFailureError(errMsg), 200),
+			URL:                         "/workflow-runs/" + runID,
+			Tag:                         "run-failed-" + runID,
+			SuppressAndroidBrowserIfSSE: true,
 		},
 	}
 }
