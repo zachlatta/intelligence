@@ -23,7 +23,7 @@ func (r *rig) lead(id, name, agent string, budget int) {
 	r.reconcile(id)
 }
 
-// as runs a command as the agent.
+// as calls the agent API from agent on host-1, the way intelligence grimm ctl does on a host.
 func (r *rig) as(agent string, c Call) (string, error) {
 	r.t.Helper()
 	return r.s.AgentCall(r.t.Context(), nil, r.acct, "host-1", agent, c)
