@@ -30,6 +30,11 @@ var dictationJS []byte
 //go:embed submitkeys.js
 var submitKeysJS []byte
 
+// navJS is the page switcher menu and ⌘/Ctrl 1-8 shortcut handler.
+//
+//go:embed nav.js
+var navJS []byte
+
 // attachmentsJS is the image picker every form that takes a prompt loads.
 //
 //go:embed attachments.js
@@ -47,6 +52,7 @@ var (
 	stylesheet        = asset("ui.css", "text/css; charset=utf-8", uiCSS)
 	dictationScript   = asset("dictation.js", "text/javascript; charset=utf-8", dictationJS)
 	submitKeysScript  = asset("submitkeys.js", "text/javascript; charset=utf-8", submitKeysJS)
+	navScript         = asset("nav.js", "text/javascript; charset=utf-8", navJS)
 	attachmentsScript = asset("attachments.js", "text/javascript; charset=utf-8", attachmentsJS)
 	modelGroupsScript = asset("model-groups.js", "text/javascript; charset=utf-8", modelGroupsJS)
 )

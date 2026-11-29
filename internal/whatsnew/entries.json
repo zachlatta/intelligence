@@ -1,5 +1,13 @@
 [
   {
+    "id": "grimm-compact-chrome-and-composer-mic",
+    "released": "2026-11-29",
+    "title": "Single-row top bar, page switcher shortcuts, and thumb-friendly dictation",
+    "summary": "Every page now shares a single 40 px top bar with Window Controls Overlay support for installed Chrome apps and a page switcher menu with Proposals badge and ⌘1–8 (Ctrl+1–8) shortcuts. On Grimm, navigation and session controls merge into one non-wrapping row with an inline sandbox icon, combined status and model pill, alert-only host meter text, and a ⋯ menu for Archive all and End session. Plans shows one line per plan, the composer hint folds into the placeholder, and the dictation mic sits in the bottom-right corner with 44 px phone tap targets.",
+    "media": "grimm-compact-chrome.png",
+    "mediaAlt": "A local demo of the Grimm page with a single 40 px WCO-aware top bar combining the page switcher with Proposals badge, session picker, repo chip with inline sandbox icon, compact host meter showing DSK 78%, worker count, combined status and model pill, and ⋯ menu, alongside one-line Plans rows and the bottom-right composer microphone button."
+  },
+  {
     "id": "grimm-inline-proposals-asks-prefills",
     "released": "2026-11-28",
     "title": "Edit proposals, answer workflow asks, and use Grimm prefills inline",

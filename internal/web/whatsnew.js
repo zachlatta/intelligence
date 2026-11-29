@@ -17,6 +17,12 @@
 
   // the tab shows the count, and says it in its accessible name: "What's New, 3 unseen"
   function setCount(n) {
+    const dot = document.getElementById("nav-sw-whatsnew");
+    if (dot) {
+      dot.hidden = n === 0;
+      if (n > 0) dot.title = n + " unseen What's New";
+      else dot.removeAttribute("title");
+    }
     const link = document.getElementById("nav-whats-new");
     const count = link?.querySelector(".unseen-count");
     if (!count) return;
