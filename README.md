@@ -229,8 +229,9 @@ automatic recovery only handles idle orchestrators and does not restart or repla
 `workflow_run_continuations` (event, attempt, command and creation time) expose recovery through SQL.
 
 Zach's replies and later input reach the orchestrator as messages, which fail while its host's
-Paseo daemon is down. Use **Additional input** on a running or stalled run's page to send a follow-up
-to its existing orchestrator. Sending a follow-up to a stalled run resumes it at its current step.
+Paseo daemon is down. Use **Additional input** on a queued, starting, running or stalled run's page
+to send a follow-up to its orchestrator (inputs sent before the orchestrator starts are recorded and
+delivered in order once it starts). Sending a follow-up to a stalled run resumes it at its current step.
 A waiting run shows the reply box. The note and delivery status appear under **What happened**.
 `workflow_run_input_deliveries` links each `reply`, `message` or `input` event to every message that
 carried it (`original`, `redelivery`, or `ask`). The view `workflow_run_inputs` shows whether each

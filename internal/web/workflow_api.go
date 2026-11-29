@@ -1366,7 +1366,9 @@ func (a *app) apiAddRunInput(c apiCaller) http.HandlerFunc {
 			apiWorkflowError(w, err)
 			return
 		}
-		writeJSON(w, map[string]string{"id": id, "status": workflow.Running})
+		status := workflow.Running
+		_ = c.pool.QueryRow(r.Context(), "SELECT status FROM workflow_runs WHERE id = $1", id).Scan(&status)
+		writeJSON(w, map[string]string{"id": id, "status": status})
 	}
 }
 

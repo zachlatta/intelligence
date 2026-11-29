@@ -55,7 +55,7 @@ Workflow orchestration (manager-only writes; workers may read):
 - `+"`%[1]s workflow list`"+` and `+"`%[1]s workflow status <proposal-or-run-id>`"+`: check requested and running workflows.
 - `+"`%[1]s workflow events <run> [--since <event-id>] [--limit N]`"+`: read `+"`workflow_run_events`"+` chronologically.
 - `+"`%[1]s workflow peek <run> [--agent orchestrator|<id>] [--lines N]`"+`: tail recent transcript entries of a linked run's orchestrator or worker.
-- `+"`%[1]s workflow input <run> - <<'EOF'`"+`: send guidance, newly researched context, or relayed human chat direction to a running or stalled linked run (rate-limited per run; resets when the human posts).
+- `+"`%[1]s workflow input <run> - <<'EOF'`"+`: send guidance, newly researched context, or relayed human chat direction to a queued, starting, running or stalled linked run (rate-limited per run; resets when the human posts).
 - `+"`%[1]s workflow prefill <proposal-or-run-id> [--summary \"...\"] [--repo <path>] [--host H] [--recommend approve|send_back|answer|deny] [--note \"<why>\"] [- <<'EOF']`"+`: suggest edits on a pending proposal card OR draft an answer/recommendation for a waiting workflow ask (`+"`clarification`"+`, `+"`signoff`"+`, or non-secret note on `+"`secret`"+`). Shown inline as a suggestion the human can accept, edit, or dismiss; never executes the action itself. Direct `+"`workflow reply`"+`, `+"`approve`"+`, `+"`deny`"+`, and `+"`signoff`"+` are refused by the server.
 - `+"`%[1]s workflow cancel <run> --why \"<reason>\"`"+`: cancel a linked run ONLY when the human explicitly instructed cancellation in this thread.
 

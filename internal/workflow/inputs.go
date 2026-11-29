@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
 // An input is Zach's input to a run's orchestrator: his reply to its ask, or more input (an email in
@@ -29,10 +31,17 @@ type input struct {
 // undeliveredInputs are run's inputs, oldest first, that no message carried: each carrier failed or
 // expired, and none may still arrive. A carrier whose command row is gone counts as delivered.
 func undeliveredInputs(ctx context.Context, tx pgx.Tx, runID string, now time.Time) ([]input, error) {
-	rows, err := tx.Query(ctx, `SELECT e.id, e.at, e.kind, coalesce(c0.args->>'text', e.text)
+	rows, err := tx.Query(ctx, `SELECT e.id, e.at, e.kind,
+  CASE WHEN o.command_id IS NOT NULL AND (
+    SELECT count(*) FROM workflow_run_input_deliveries d0
+    WHERE d0.command_id=o.command_id AND d0.via='original'
+  ) = 1 THEN coalesce(c0.args->>'text', e.text)
+  ELSE '' END,
+  e.text, coalesce(e.grimm_session_id::text, ''), coalesce(k.name, '')
  FROM workflow_run_input_deliveries o
  JOIN workflow_run_events e ON e.id=o.event_id
  LEFT JOIN commands c0 ON c0.id=o.command_id
+ LEFT JOIN workflow_api_keys k ON k.id=e.api_key_id
  WHERE o.run_id=$1 AND o.via='original' AND NOT EXISTS (
   SELECT 1 FROM workflow_run_input_deliveries d LEFT JOIN commands c ON c.id=d.command_id
   WHERE d.event_id=o.event_id AND (d.command_id IS NULL OR c.status='succeeded'
@@ -43,9 +52,108 @@ func undeliveredInputs(ctx context.Context, tx pgx.Tx, runID string, now time.Ti
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (input, error) {
 		var in input
-		err := row.Scan(&in.Event, &in.At, &in.Kind, &in.Text)
-		return in, err
+		var cmdText, rawText, grimmSession, apiKeyName string
+		if err := row.Scan(&in.Event, &in.At, &in.Kind, &cmdText, &rawText, &grimmSession, &apiKeyName); err != nil {
+			return in, err
+		}
+		if cmdText != "" {
+			in.Text = cmdText
+		} else if in.Kind == "input" {
+			in.Text = formatInputHeading(grimmSession, apiKeyName) + "\n\n" + rawText
+		} else {
+			in.Text = rawText
+		}
+		return in, nil
 	})
+}
+
+func formatInputHeading(grimmSessionID, apiKeyName string) string {
+	if grimmSessionID != "" {
+		return fmt.Sprintf("Additional input from Grimm (session %s — automated manager, not the human directly) for this run:", shortGrimmSession(grimmSessionID))
+	}
+	if apiKeyName != "" {
+		return fmt.Sprintf("Additional input from API key %q for this run:", apiKeyName)
+	}
+	return "Additional input for this run:"
+}
+
+func formatInputPrompt(grimmSessionID, apiKeyName, text string) string {
+	return formatInputHeading(grimmSessionID, apiKeyName) + "\n\n" + text +
+		"\n\nTake this into account as you continue the run. If the run is waiting on an answer, keep waiting for the reply."
+}
+
+// recordQueuedInput saves an input event for a run that does not have a live orchestrator yet.
+// It is delivered once the orchestrator starts (or resumes) via deliverQueuedInputs.
+func (e *Engine) recordQueuedInput(ctx context.Context, tx pgx.Tx, r run, text string) error {
+	actor := apiActorFrom(ctx)
+	grimmActor := grimmActorFrom(ctx)
+	var step *int
+	if r.Orchestrator != "" && r.Step >= 0 {
+		step = ptr(r.Step)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text, api_key_id, grimm_session_id)
+		VALUES ($1, $2, $3, 'input', $4, $5, $6, $7)`,
+		r.ID, r.Account, e.Now(), step, text, nullUUID(actor.KeyID), nullUUID(grimmActor.SessionID)); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(r.ID))
+	return err
+}
+
+// deliverQueuedInputs sends any input events recorded before the orchestrator started (or while
+// queued for resume) in chronological order as a single send_message, and records their delivery.
+func (e *Engine) deliverQueuedInputs(ctx context.Context, tx pgx.Tx, r run, afterCommand *string) error {
+	if r.Orchestrator == "" {
+		return nil
+	}
+	rows, err := tx.Query(ctx, `SELECT e.id, e.at, e.kind, e.text, coalesce(e.grimm_session_id::text, ''), coalesce(k.name, '')
+		FROM workflow_run_events e
+		LEFT JOIN workflow_api_keys k ON k.id=e.api_key_id
+		WHERE e.run_id=$1 AND e.kind='input'
+		  AND NOT EXISTS (SELECT 1 FROM workflow_run_input_deliveries d WHERE d.event_id=e.id)
+		ORDER BY e.id`, r.ID)
+	if err != nil {
+		return err
+	}
+	type queuedItem struct {
+		in           input
+		grimmSession string
+		apiKeyName   string
+	}
+	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (queuedItem, error) {
+		var q queuedItem
+		err := row.Scan(&q.in.Event, &q.in.At, &q.in.Kind, &q.in.Text, &q.grimmSession, &q.apiKeyName)
+		return q, err
+	})
+	if err != nil || len(items) == 0 {
+		return err
+	}
+	var prompt string
+	if len(items) == 1 {
+		prompt = formatInputPrompt(items[0].grimmSession, items[0].apiKeyName, items[0].in.Text)
+	} else {
+		var b strings.Builder
+		for i, q := range items {
+			if i > 0 {
+				b.WriteString("\n\n---\n\n")
+			}
+			b.WriteString(formatInputHeading(q.grimmSession, q.apiKeyName))
+			b.WriteString("\n\n")
+			b.WriteString(q.in.Text)
+		}
+		b.WriteString("\n\nTake all of the above additional input into account (oldest first) as you continue the run. If the run is waiting on an answer, keep waiting for the reply.")
+		prompt = b.String()
+	}
+	args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, AfterCommand: afterCommand, Text: prompt})
+	c, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.SendMessageKind, args, replyTTL, e.Now())
+	if err != nil {
+		return err
+	}
+	ins := make([]input, len(items))
+	for i, q := range items {
+		ins[i] = q.in
+	}
+	return e.carried(ctx, tx, r, ins, "original", &c.ID)
 }
 
 func (e *Engine) recordInput(ctx context.Context, tx pgx.Tx, r run, kind string, step *int, eventText, commandID string) error {

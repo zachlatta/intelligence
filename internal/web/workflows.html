@@ -1159,11 +1159,11 @@ render();
       <div class="side">{{if $cur.RequireHumanSignoff}}<button class="btn {{if not $.PendingSecrets}}primary {{end}}sm" id="approve-signoff" data-run-action="reply" data-approve="true">Approve sign-off</button><button class="btn sm" id="send" data-run-action="reply" title="⌘/Ctrl Enter (reply without approving)">Send reply</button>{{else}}<button class="btn {{if not $.PendingSecrets}}primary {{end}}sm" id="send" data-run-action="reply" title="⌘/Ctrl Enter">{{if $.PendingSecrets}}Send plain reply{{else}}Send{{end}}</button>{{end}}{{if $.Dictation}}{{template "dictationbutton"}}{{end}}</div></div>
     <div id="reply-attachments"></div>
   </div></section>
-{{else if and (eq .Run.Status "running" "stalled") .Run.Orchestrator}}
+{{else if eq .Run.Status "queued" "finding_project" "starting" "running" "stalled"}}
 <section class="card">
   <div class="card-head"><h2 id="additional-input-heading">Additional input</h2></div>
   <div class="card-body">
-    <div class="reply-host" data-submit="#send"{{if .Dictation}} data-dictation="{{.Dictation}}"{{end}}><textarea id="additional-input" aria-labelledby="additional-input-heading" placeholder="Send a follow-up to the orchestrator."></textarea>
+    <div class="reply-host" data-submit="#send"{{if .Dictation}} data-dictation="{{.Dictation}}"{{end}}><textarea id="additional-input" aria-labelledby="additional-input-heading" placeholder="{{if and (eq .Run.Status "running" "stalled") .Run.Orchestrator}}Send a follow-up to the orchestrator.{{else}}Send guidance now; it will be delivered when the orchestrator starts.{{end}}"></textarea>
       <div class="side"><button class="btn primary sm" id="send" data-run-action="input" title="⌘/Ctrl Enter">Send</button>{{if .Dictation}}{{template "dictationbutton"}}{{end}}</div></div>
     <div id="reply-attachments"></div>
   </div>
@@ -1184,7 +1184,7 @@ render();
     <div class="node fixed"><div class="nh"><div><div class="kind">Before the orchestrator</div><div class="ttl">Find the project</div></div>
       <span class="grow-r">{{if .Run.ProjectSelected}}<span class="status st-done">done</span>{{else if eq .Run.Status "finding_project"}}<span class="status st-running">running</span>{{else if eq .Run.Status "queued"}}<span class="status st-queued">queued</span>{{else}}<span class="status st-done">done</span>{{end}}</span></div>
       <div class="nb">{{if .Run.ProjectSelected}}{{if .Run.Repo}}<span class="mono">{{.Run.Repo}}</span>{{if .Run.Branch}}, worktree <span class="mono">{{.Run.Branch}}</span>{{end}}{{else}}No repository: the home directory.{{end}}{{else if eq .Run.Status "queued"}}Waits in the queue for room on <span class="mono">{{.Run.Host}}</span>.{{else if eq .Run.Status "finding_project"}}An agent is choosing the repository.{{else}}Project selection did not finish.{{end}}
-        <ul class="events">{{range .Before}}<li><span class="t">{{at .At "time"}}</span><div class="md">{{localMarkdown .Line}}</div></li>{{end}}</ul></div></div>
+        <ul class="events">{{range .Before}}<li><span class="t">{{at .At "time"}}</span>{{template "run-event-body" .}}</li>{{end}}</ul></div></div>
     <div class="link{{if .Run.Orchestrator}} done{{end}}"></div>
     <div class="node fixed"><div class="nh"><div><div class="kind">In the worktree</div><div class="ttl">Orchestrator and its sub-agents</div></div></div>
       <div class="nb">{{if and .Run.ProjectSelected (eq .Run.Status "queued")}}<p>Orchestrator is waiting for host capacity.</p>{{end}}{{if .Agents}}<div class="tree">{{range .Agents}}<div class="ag" style="padding-left:{{.Depth}}.2rem"><span class="status{{if eq .Status "running"}} st-running{{end}}">{{.Status}}</span>
@@ -1409,6 +1409,7 @@ setInterval(refresh, 4000);
 {{if eq .Kind "input" -}}
 <div><b>{{if .GrimmSessionID}}Additional input from Grimm (<a href="/grimm/{{.GrimmSessionID}}">{{short .GrimmSessionID}}</a>){{else if .APIKeyName}}Additional input from API key {{.APIKeyName}}{{else}}Additional input{{end}}</b> · <span>
   {{- if eq .InputStatus "delivered"}}Delivered to orchestrator
+  {{- else if eq .InputStatus "queued"}}Queued for orchestrator
   {{- else if eq .InputStatus "pending"}}Delivery pending
   {{- else}}Delivery failed{{end -}}
 </span>{{if eq .InputStatus "failed"}}{{with .InputError}}<div>{{localText .}}</div>{{end}}{{end}}<div class="input-note">{{.Text}}</div></div>

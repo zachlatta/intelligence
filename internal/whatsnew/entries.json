@@ -8,6 +8,14 @@
     "mediaAlt": "A local demo of a Grimm session showing an inline workflow sign-off ask card with a Grimm suggestion recommending Approve, a prefilled editable note, and Zach-only Approve sign-off and Send back buttons alongside the live Workflows panel."
   },
   {
+    "id": "queued-run-input",
+    "released": "2026-11-28",
+    "title": "Send additional input to queued and starting runs",
+    "summary": "You and Grimm can now send additional input to a workflow run while it is queued for host capacity, finding its project, or starting its orchestrator. Open any queued or starting run's page to use the Additional input box (or run intelligence grimm ctl workflow input from Grimm). Queued notes appear under What happened as Queued for orchestrator, survive failed-start retries and requeues without dropping or duplicating, and are delivered in order once the orchestrator starts.",
+    "media": "queued-run-input.png",
+    "mediaAlt": "A local demo of a queued Factory Task run (Add CSV export to invoices on build-box) showing the Additional input box with Send guidance now; it will be delivered when the orchestrator starts, and two queued input notes listed under What happened as Queued for orchestrator."
+  },
+  {
     "id": "grimm-workflows-panel",
     "released": "2026-11-28",
     "title": "See Grimm's linked workflow runs alongside the team",
