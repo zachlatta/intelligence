@@ -1677,7 +1677,15 @@ redeploy or a restart loses nothing.
   `grimm_wakeups` and sent as one "[Grimm update]" message once the manager is idle and the news
   has settled for 750 ms (2 seconds for an Antigravity manager, which cannot be steered); the
   supervisor arms a timer for the rest of the wait rather than waiting for its next pass. News about a worker archived since is dropped, and a worker that
-  posted its result to `grimm` is not news again when its turn ends.
+  posted its result to `grimm` is not news again when its turn ends. A linked workflow run wakes
+  the manager only for actionable news: a proposal decided or started, first queueing or
+  dequeueing, a queue reason that changes category (memory, CPU, load, runs ahead, host away) or
+  has waited `QueueRenotifyAfter` (2 hours), a send-back, an ask, a human sign-off step, a stall or
+  a terminal state. Routine news (a queue re-check in the same category, `starting` to `running`,
+  an ordinary step advance) still goes to `grimm_events`, and is kept as one undelivered
+  `grimm_wakeups` row per run (`wakes_manager = false`, `fold_key = 'run:<id>'`) that rides along
+  as a one-line "Background status" in the next real update; `pending_updates` counts only
+  wakeups that wake the manager.
 - **The bus**: `intelligence grimm bus post --to <name|grimm|all>` posts as the calling agent (its
   `PASEO_AGENT_ID`, which must be an agent of an active session of the account on the host whose
   key made the call). A message to a worker goes straight into its session; one to `grimm` wakes

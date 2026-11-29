@@ -501,8 +501,9 @@ func (s *Service) wake(ctx context.Context, tx pgx.Tx, sess Session, worker, sum
 // wakeForRun queues an actionable manager wakeup for a linked workflow run and drops any stale
 // pending folded summary for the same run so the manager does not see contradictory status lines.
 func (s *Service) wakeForRun(ctx context.Context, tx pgx.Tx, sess Session, runID, summary, detail string) error {
-	foldKey := "run:" + runID
+	foldKey := ""
 	if runID != "" {
+		foldKey = "run:" + runID
 		if _, err := tx.Exec(ctx, `UPDATE grimm_wakeups SET dropped = true, delivered_at = $3
 			WHERE session_id = $1 AND fold_key = $2 AND delivered_at IS NULL AND NOT wakes_manager`,
 			sess.ID, foldKey, s.now()); err != nil {
