@@ -155,14 +155,22 @@ api.setMessageAttachments("t1.1", [
 api.syncMessageActions(msgNode, "Attached three external items for you.", "t1.1");
 
 if (slot.hidden) throw new Error("slot stayed hidden");
-if (!slot.innerHTML.includes("Approve &amp; start")) throw new Error("missing Approve & start for run proposal");
+// Pending proposals show once, in the Needs you tray; the inline slot defers to it.
+if (slot.innerHTML.includes(extProp.proposal_id) || slot.innerHTML.includes(defProp.proposal_id)) {
+  throw new Error("inline slot duplicated a proposal the tray shows: " + slot.innerHTML);
+}
+if (!trayEl.innerHTML.includes("Approve &amp; start")) throw new Error("tray missing Approve & start for run proposal");
 if (!slot.innerHTML.includes("Approve sign-off")) throw new Error("missing Approve sign-off for direct run without proposal_id");
 if (!slot.innerHTML.includes("Ship it")) throw new Error("missing ask_prefill for direct run");
 
 // Non-run workflow definition proposal should show "Approve" and "Deny", without "Edit".
-const defCardStart = slot.innerHTML.indexOf(defProp.proposal_id);
-const directCardStart = slot.innerHTML.indexOf(directRun.run_id);
-const defChunk = slot.innerHTML.slice(defCardStart, directCardStart);
+const defCardStart = trayEl.innerHTML.indexOf(defProp.proposal_id);
+if (defCardStart < 0) throw new Error("tray missing workflow definition proposal: " + trayEl.innerHTML);
+const defRest = trayEl.innerHTML.slice(defCardStart);
+const nextCard = [extProp.proposal_id, directRun.run_id]
+  .map((id) => defRest.indexOf(id, 1))
+  .filter((i) => i > 0);
+const defChunk = nextCard.length ? defRest.slice(0, Math.min(...nextCard)) : defRest;
 if (!defChunk.includes(">Approve<") || defChunk.includes("gw-edit-btn")) {
   throw new Error("non-run proposal should show Approve without Edit: " + defChunk);
 }

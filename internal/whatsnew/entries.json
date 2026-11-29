@@ -3,7 +3,7 @@
     "id": "grimm-cross-session-attach-and-needs-you",
     "released": "2026-11-29",
     "title": "Attach and act on any account proposal or ask inline in Grimm",
-    "summary": "Grimm can now attach and prefill any pending workflow proposal or waiting clarification, sign-off, or secret ask belonging to your account, whatever session or workflow created it. Run intelligence grimm ctl needs-you (or ctl workflow list --all) to list everything waiting on you across sessions, and attach items inline with Approve & start / Edit / Deny, reply, sign-off, or secret fields. Decisions made anywhere update every inline card and Needs you tray live, while all approvals, sign-offs, replies, and secrets remain human-only.",
+    "summary": "Grimm can now attach and prefill any pending workflow proposal or waiting clarification, sign-off, or secret ask belonging to your account, whatever session or workflow created it. Run intelligence grimm ctl needs-you (or ctl workflow list --all) to list everything waiting on you across sessions, and act on attached items from Grimm's message or the Needs you tray with Approve & start / Edit / Deny, reply, sign-off, or secret fields. Decisions made anywhere update every inline card and Needs you tray live, while all approvals, sign-offs, replies, and secrets remain human-only.",
     "media": "grimm-cross-session-attach.png",
     "mediaAlt": "A local demo of a Grimm session attaching a pending Factory Task proposal from another session and a direct Release Checklist sign-off run inline under Grimm's message with prefilled recommendations, Approve & start / Edit / Deny and Approve sign-off / Send back buttons, and a live pinned Needs you (2) tray above the composer."
   },
