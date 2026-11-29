@@ -86,10 +86,21 @@ type storedSub struct {
 // SendAccount delivers msg to every push subscription owned by accountID.
 // Subscriptions rejected with 404 or 410 are deleted automatically.
 func (s *Store) SendAccount(ctx context.Context, accountID int64, msg Message) (sent, expired int, err error) {
+	return s.SendAccountExcept(ctx, accountID, nil, msg)
+}
+
+// SendAccountExcept delivers msg to every push subscription owned by accountID whose UUID is not
+// in excludeIDs. Subscriptions rejected with 404 or 410 are deleted automatically.
+func (s *Store) SendAccountExcept(ctx context.Context, accountID int64, excludeIDs []string, msg Message) (sent, expired int, err error) {
 	if s.Client == nil || s.Client.VAPID == nil {
 		return 0, 0, nil
 	}
-	rows, err := s.DB.Query(ctx, `SELECT id::text, subscription_sealed FROM push_subscriptions WHERE account_id = $1 ORDER BY created_at, id`, accountID)
+	var rows pgx.Rows
+	if len(excludeIDs) == 0 {
+		rows, err = s.DB.Query(ctx, `SELECT id::text, subscription_sealed FROM push_subscriptions WHERE account_id = $1 ORDER BY created_at, id`, accountID)
+	} else {
+		rows, err = s.DB.Query(ctx, `SELECT id::text, subscription_sealed FROM push_subscriptions WHERE account_id = $1 AND NOT (id::text = ANY($2::text[])) ORDER BY created_at, id`, accountID, excludeIDs)
+	}
 	if err != nil {
 		return 0, 0, err
 	}

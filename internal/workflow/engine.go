@@ -1195,7 +1195,9 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 		if e.Push != nil && m.Move == "ask" {
 			var newStatus, summary string
 			if err := tx.QueryRow(ctx, "SELECT status, task_summary FROM workflow_runs WHERE id = $1", r.ID).Scan(&newStatus, &summary); err == nil && newStatus == Waiting {
-				addPush(ctx, askPush(r.Account, r.ID, runPushLabel(summary, r.Title), m.Note))
+				p := askPush(r.Account, r.ID, runPushLabel(summary, r.Title), m.Note)
+				p.excludeSubs = grimmPhonePushSubs(ctx, tx, r.ID)
+				addPush(ctx, p)
 			}
 		}
 		return nil

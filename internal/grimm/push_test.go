@@ -598,6 +598,210 @@ func TestPushDoesNotFireOnWorkerWakeupManagerReply(t *testing.T) {
 	}
 }
 
+// TestPushLinkedRunAskAndFailureNoDuplicateWithWorkflowEngine wires the same real webpush.Store
+// into both workflow.Engine.Push and grimm.Service.Push and verifies that a linked run's ask
+// and failure each deliver exactly ONE push to the originating phone (via Grimm, not duplicated
+// by the workflow engine), while a non-Grimm run still delivers via the workflow engine.
+func TestPushLinkedRunAskAndFailureNoDuplicateWithWorkflowEngine(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	ctx := t.Context()
+
+	pubB64, privB64, err := webpush.GenerateVAPIDKeys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vapid, err := webpush.ParseVAPID(pubB64, privB64, "mailto:alerts@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Track every HTTP push by endpoint path ("/phone" vs "/desktop") and decrypt payloads.
+	phonePriv, err := ecdh.P256().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneAuth := make([]byte, 16)
+	_, _ = io.ReadFull(rand.Reader, phoneAuth)
+
+	deskPriv, err := ecdh.P256().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deskAuth := make([]byte, 16)
+	_, _ = io.ReadFull(rand.Reader, deskAuth)
+
+	var mu sync.Mutex
+	var phoneMsgs, deskMsgs []webpush.Message
+	pushSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		body, _ := io.ReadAll(req.Body)
+		var plain []byte
+		switch req.URL.Path {
+		case "/phone":
+			plain = decryptRFC8291(t, body, phonePriv, phoneAuth)
+		case "/desktop":
+			plain = decryptRFC8291(t, body, deskPriv, deskAuth)
+		default:
+			t.Errorf("unexpected push path: %s", req.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var msg webpush.Message
+		if err := json.Unmarshal(plain, &msg); err != nil {
+			t.Errorf("unmarshal push: %v", err)
+		}
+		mu.Lock()
+		if req.URL.Path == "/phone" {
+			phoneMsgs = append(phoneMsgs, msg)
+		} else {
+			deskMsgs = append(deskMsgs, msg)
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer pushSrv.Close()
+
+	store := &webpush.Store{
+		DB:     r.d.Owner,
+		Client: &webpush.Client{VAPID: vapid, HTTP: pushSrv.Client(), Now: r.s.now},
+		Now:    r.s.now,
+	}
+	wf := workflow.NewEngine(r.d.Owner, r.s.now)
+	wf.Push = store
+	r.s.Workflows = wf
+	r.s.Push = store
+
+	phoneSubID, err := store.Upsert(ctx, r.acct, webpush.Subscription{
+		Endpoint: pushSrv.URL + "/phone",
+		P256dh:   base64.RawURLEncoding.EncodeToString(phonePriv.PublicKey().Bytes()),
+		Auth:     base64.RawURLEncoding.EncodeToString(phoneAuth),
+	}, "iPhone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Upsert(ctx, r.acct, webpush.Subscription{
+		Endpoint: pushSrv.URL + "/desktop",
+		P256dh:   base64.RawURLEncoding.EncodeToString(deskPriv.PublicKey().Bytes()),
+		Auth:     base64.RawURLEncoding.EncodeToString(deskAuth),
+	}, "Desktop"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a workflow and a phone-started Grimm session.
+	def := workflow.Starting
+	def.Host = "host-1"
+	def.Orchestrator.Provider = "claude"
+	def.Orchestrator.Model = "claude-opus-5-5"
+	def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	def.Steps = []workflow.Step{
+		{ID: "s1", Kind: workflow.KindStep, Title: "Build", Instructions: "build it"},
+	}
+	wfID, err := wf.CreateWorkflow(ctx, r.acct, "Deploy App", "Deploy", def)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid, _ := r.startLiveSession("Deploy chat")
+	if _, err := r.s.PostWithOrigin(ctx, r.acct, sid, "deploy it", MessageOrigin{
+		DeviceID: "iphone-1", SubscriptionID: phoneSubID, IsPhone: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r.succeedCmd(hostclient.SendMessageKind, hostclient.CommandResult{})
+
+	// Propose and approve a linked workflow run; drain the proposal push first.
+	if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr-1", Call{
+		Verb: "workflow", Args: []string{"request"}, Workflow: "Deploy App", Summary: "Deploy v2", Text: "Deploy v2",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r.later(PushDebounce + time.Second)
+	if err := r.s.Reconcile(ctx, sid); err != nil {
+		t.Fatal(err)
+	}
+	var propID string
+	if err := r.d.Owner.QueryRow(ctx, `SELECT proposal_id::text FROM grimm_workflow_runs WHERE session_id = $1`, sid).Scan(&propID); err != nil {
+		t.Fatal(err)
+	}
+	if err := wf.Decide(ctx, r.acct, propID, "approve"); err != nil {
+		t.Fatal(err)
+	}
+	var runID string
+	if err := r.d.Owner.QueryRow(ctx, `SELECT started_run_id::text FROM workflow_proposals WHERE id = $1`, propID).Scan(&runID); err != nil {
+		t.Fatal(err)
+	}
+	r.exec(`UPDATE workflow_runs SET status = 'running', step = 0 WHERE id = $1`, runID)
+	if err := r.s.Reconcile(ctx, sid); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	phoneMsgs, deskMsgs = nil, nil
+	mu.Unlock()
+
+	// 1. Linked run asks via workflow.Engine.MoveRun -> phone must receive EXACTLY 1 push (from Grimm, not 2).
+	if _, err := wf.MoveRun(ctx, "host-1", runID, workflow.Move{Move: "ask", Note: "Confirm target env?"}); err != nil {
+		t.Fatalf("wf.MoveRun ask: %v", err)
+	}
+	if err := r.s.Reconcile(ctx, sid); err != nil {
+		t.Fatal(err)
+	}
+	r.later(PushDebounce + time.Second)
+	if err := r.s.Reconcile(ctx, sid); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	gotAskPhone := append([]webpush.Message(nil), phoneMsgs...)
+	phoneMsgs, deskMsgs = nil, nil
+	mu.Unlock()
+	if len(gotAskPhone) != 1 {
+		t.Fatalf("linked run ask: phone received %d pushes, want 1: %+v", len(gotAskPhone), gotAskPhone)
+	}
+	if gotAskPhone[0].Tag != "grimm-"+sid {
+		t.Fatalf("linked run ask: phone push tag = %q, want %q", gotAskPhone[0].Tag, "grimm-"+sid)
+	}
+
+	// 2. Linked run fails via workflow.Engine.MoveRun -> phone must receive EXACTLY 1 push (from Grimm, not 2).
+	r.exec(`UPDATE workflow_runs SET status = 'running' WHERE id = $1`, runID)
+	if err := r.s.Reconcile(ctx, sid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wf.MoveRun(ctx, "host-1", runID, workflow.Move{Move: "fail", Why: "deploy script exited 1"}); err != nil {
+		t.Fatalf("wf.MoveRun fail: %v", err)
+	}
+	if err := r.s.Reconcile(ctx, sid); err != nil {
+		t.Fatal(err)
+	}
+	r.later(PushDebounce + time.Second)
+	if err := r.s.Reconcile(ctx, sid); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	gotFailPhone := append([]webpush.Message(nil), phoneMsgs...)
+	phoneMsgs, deskMsgs = nil, nil
+	mu.Unlock()
+	if len(gotFailPhone) != 1 {
+		t.Fatalf("linked run fail: phone received %d pushes, want 1: %+v", len(gotFailPhone), gotFailPhone)
+	}
+	if gotFailPhone[0].Tag != "grimm-"+sid {
+		t.Fatalf("linked run fail: phone push tag = %q, want %q", gotFailPhone[0].Tag, "grimm-"+sid)
+	}
+
+	// 3. Non-Grimm standalone workflow run ask -> phone still receives workflow engine push as before.
+	standaloneRunID, err := wf.StartRun(ctx, r.acct, wfID, "standalone task", "")
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+	r.exec(`UPDATE workflow_runs SET status = 'running', step = 0 WHERE id = $1`, standaloneRunID)
+	if _, err := wf.MoveRun(ctx, "host-1", standaloneRunID, workflow.Move{Move: "ask", Note: "Standalone question?"}); err != nil {
+		t.Fatalf("standalone ask: %v", err)
+	}
+	mu.Lock()
+	gotStandalonePhone := append([]webpush.Message(nil), phoneMsgs...)
+	mu.Unlock()
+	if len(gotStandalonePhone) != 1 || gotStandalonePhone[0].Tag != "run-ask-"+standaloneRunID {
+		t.Fatalf("standalone run ask: phone got %+v, want 1 push with tag run-ask-%s", gotStandalonePhone, standaloneRunID)
+	}
+}
+
 // TestPushRealWebPushRoundTrip verifies a real end-to-end Web Push delivery from Grimm:
 // real VAPID ES256 JWT signing + real RFC 8291 aes128gcm encryption over HTTPS to a local
 // test push receiver, verifying the VAPID signature and decrypting the exact JSON payload.

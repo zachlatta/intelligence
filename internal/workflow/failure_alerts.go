@@ -26,7 +26,9 @@ func (e *Engine) recordFailureAlert(ctx context.Context, tx pgx.Tx, r run, errMs
 	if e.Push != nil {
 		var summary string
 		_ = tx.QueryRow(ctx, "SELECT task_summary FROM workflow_runs WHERE id = $1", r.ID).Scan(&summary)
-		addPush(ctx, failPush(r.Account, r.ID, runPushLabel(summary, r.Title), errMsg))
+		p := failPush(r.Account, r.ID, runPushLabel(summary, r.Title), errMsg)
+		p.excludeSubs = grimmPhonePushSubs(ctx, tx, r.ID)
+		addPush(ctx, p)
 	}
 	if !r.AnswerExpected {
 		return nil
