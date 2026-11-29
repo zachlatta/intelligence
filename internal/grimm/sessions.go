@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/plans"
 	"github.com/zachlatta/intelligence/internal/sandbox"
 )
 
@@ -83,13 +84,6 @@ func (s *Service) CreateSession(ctx context.Context, account int64, n NewSession
 	if len(n.ManagerProvider) > 64 || len(n.ManagerModel) > 128 || len(n.ManagerThinking) > 64 {
 		return "", badRequest("manager model selection is too long")
 	}
-	if n.ManagerProvider != "" {
-		for _, p := range disabledProviders {
-			if n.ManagerProvider == p {
-				return "", badRequest("provider %s is disabled", n.ManagerProvider)
-			}
-		}
-	}
 	if n.ManagerProvider == "antigravity" {
 		n.ManagerThinking = ""
 	}
@@ -113,6 +107,15 @@ func (s *Service) CreateSession(ctx context.Context, account int64, n NewSession
 	}
 	var id string
 	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		if n.ManagerProvider != "" {
+			disabled, err := plans.DisabledProviders(ctx, tx)
+			if err != nil {
+				return err
+			}
+			if plans.IsDisabled(disabled, n.ManagerProvider) {
+				return badRequest("provider %s is disabled", n.ManagerProvider)
+			}
+		}
 		// available: online, and for a host that comes and goes (a laptop), up a minute and reporting
 		var available, containerAvail bool
 		var availability, defaultImage string

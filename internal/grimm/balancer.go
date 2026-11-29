@@ -6,42 +6,22 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/paseo"
+	"github.com/zachlatta/intelligence/internal/plans"
 )
 
 // The balancer picks a plan for each hire from Intelligence's own: the account's model groups,
 // scored on the session's host by model_group_candidates (headroom against time to reset, with
-// the same eligibility gates workflows get). grimm_quota adds Grimm's spread penalty for the
-// session's live workers on the same login and window, and Grimm's role policy below decides
-// which entries a role may use.
+// the same eligibility gates and plan_host_auth status that Plans and workflows get). grimm_quota
+// adds Grimm's spread penalty for the session's live workers on the same login and window, and
+// Grimm's role policy below decides which entries a role may use.
 
-// disabledProviders are never picked, whatever the plan settings say.
-var disabledProviders = []string{"gemini", "muse", "copilot", "opencode", "pi", "omp"}
-
-// DisabledProviders is a copy of disabledProviders, for the pages that offer models.
-func DisabledProviders() []string { return slices.Clone(disabledProviders) }
-
-// Candidate is one plan entry the balancer can hire on: a grimm_quota row, judged for a role.
-type Candidate struct {
-	Provider      string     `json:"provider"`
-	Model         string     `json:"model"`
-	Thinking      string     `json:"thinking"`
-	Login         string     `json:"login"`
-	LongWindow    string     `json:"longWindow"`
-	RemainingPct  *float64   `json:"remainingPct"`
-	ExpectedPct   *float64   `json:"expectedRemainingPct"`
-	ResetsAt      *time.Time `json:"resetsAt"`
-	RawScore      *float64   `json:"rawScore"`
-	SpreadPenalty float64    `json:"spreadPenalty"`
-	Score         *float64   `json:"score"`
-	LiveWorkers   int        `json:"liveWorkers"`
-	Eligible      bool       `json:"eligible"`
-	Reason        string     `json:"reason"`
-}
+// Candidate is one plan entry the balancer can hire on: a grimm_quota row (via internal/plans),
+// judged for a role.
+type Candidate plans.SessionQuotaRow
 
 // Spec is provider/model, as `paseo run --provider` takes it.
 func (c Candidate) Spec() string { return c.Provider + "/" + c.Model }
@@ -102,21 +82,17 @@ func Vendor(provider, model string) string {
 	return provider
 }
 
-// quota reads the session's candidates, best first, as the Quota panel shows them.
+// quota reads the session's candidates through internal/plans, best first, as the Quota panel shows them.
 func quota(ctx context.Context, q pgx.Tx, session string) ([]Candidate, error) {
-	rows, err := q.Query(ctx, `SELECT provider, model, thinking, login, long_window, remaining_pct, expected_remaining_pct,
-		resets_at, raw_score, spread_penalty::float8, score, live_workers, eligible, reason
-		FROM grimm_quota WHERE session_id = $1
-		ORDER BY eligible DESC, score DESC NULLS LAST, provider, model, login`, session)
+	rows, err := plans.SessionQuota(ctx, q, session)
 	if err != nil {
 		return nil, err
 	}
-	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Candidate, error) {
-		var c Candidate
-		err := r.Scan(&c.Provider, &c.Model, &c.Thinking, &c.Login, &c.LongWindow, &c.RemainingPct, &c.ExpectedPct, &c.ResetsAt,
-			&c.RawScore, &c.SpreadPenalty, &c.Score, &c.LiveWorkers, &c.Eligible, &c.Reason)
-		return c, err
-	})
+	out := make([]Candidate, len(rows))
+	for i, r := range rows {
+		out[i] = Candidate(r)
+	}
+	return out, nil
 }
 
 // Judge applies role's policy to candidates: it marks what the role may not use (with why),
@@ -133,8 +109,6 @@ func Judge(role string, cands []Candidate, avoidVendors []string) []Candidate {
 		vendor := Vendor(c.Provider, c.Model)
 		why := ""
 		switch {
-		case slices.Contains(disabledProviders, c.Provider):
-			why = "Provider disabled"
 		case p.Providers != nil && !slices.Contains(p.Providers, c.Provider):
 			why = p.Reason
 		case p.Pinned[c.Provider] != "" && p.Pinned[c.Provider] != c.Model:
@@ -235,7 +209,11 @@ func pick(ctx context.Context, tx pgx.Tx, s Session, role, prefer string) (Candi
 	}
 	if prefer = strings.ToLower(strings.TrimSpace(prefer)); prefer != "" {
 		prov, model, _ := strings.Cut(prefer, "/")
-		if slices.Contains(disabledProviders, prov) {
+		disabled, err := plans.DisabledProviders(ctx, tx)
+		if err != nil {
+			return Candidate{}, err
+		}
+		if plans.IsDisabled(disabled, prov) {
 			return Candidate{}, badRequest("provider %s is disabled", prov)
 		}
 		if s.Sandbox && !slices.Contains(allowedSandbox, prov) {
@@ -305,7 +283,11 @@ func pickManager(ctx context.Context, tx pgx.Tx, s Session) (Candidate, error) {
 		}
 		return c, nil
 	}
-	if slices.Contains(disabledProviders, prov) {
+	disabled, err := plans.DisabledProviders(ctx, tx)
+	if err != nil {
+		return Candidate{}, err
+	}
+	if plans.IsDisabled(disabled, prov) {
 		return Candidate{}, badRequest("provider %s is disabled", prov)
 	}
 	if s.Sandbox {

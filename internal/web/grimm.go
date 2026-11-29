@@ -19,6 +19,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/grimm"
+	"github.com/zachlatta/intelligence/internal/plans"
 )
 
 // Grimm is the home page: a multi-agent coding session (internal/grimm). The page reads its
@@ -473,14 +474,14 @@ func grimmHosts(ctx context.Context, p *pgxpool.Pool) ([]grimmHost, error) {
 	}
 	mrows, err := p.Query(ctx, `SELECT host, provider, id, coalesce(nullif(label, ''), id), coalesce(thinking, '{}'), coalesce(default_thinking, '')
 		FROM provider_models
-		WHERE provider <> ALL($1::text[])
+		WHERE NOT EXISTS (SELECT 1 FROM provider_plan_settings ps WHERE ps.provider = provider_models.provider AND NOT ps.enabled)
 		ORDER BY host,
 		  CASE WHEN provider = 'claude' AND id = 'claude-opus-5-5' THEN 0
 		       WHEN provider = 'claude' THEN 1
 		       WHEN provider = 'antigravity' THEN 2
 		       WHEN provider = 'codex' THEN 3
 		       ELSE 4 END,
-		  position, id`, grimm.DisabledProviders())
+		  position, id`)
 	if err != nil {
 		return nil, err
 	}
@@ -716,8 +717,7 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 				return err
 			}
 			if quota == nil || (withQuota && time.Since(quotaAt) >= grimmQuotaCacheTTL) {
-				if quota, err = grimmJSON(ctx, v.pool, `SELECT to_jsonb(q) FROM grimm_quota q WHERE session_id = $1
-					ORDER BY eligible DESC, score DESC NULLS LAST, provider, model, login`, id); err != nil {
+				if quota, err = plans.SessionQuotaJSON(ctx, v.pool, id); err != nil {
 					return err
 				}
 				quotaAt = time.Now()
