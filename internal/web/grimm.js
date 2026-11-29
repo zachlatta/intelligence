@@ -664,6 +664,20 @@ async function loadOlder() {
   }
 }
 
+function shortModelName(model, thinking) {
+  let m = String(model || "").replace(/^claude-/, "");
+  const th = { medium: "med", high: "high", low: "low", max: "max", minimal: "min" }[String(thinking || "").toLowerCase()] || (thinking ? String(thinking) : "");
+  return th ? `${m} ${th}` : m;
+}
+function shortPlanReason(reason) {
+  const r = String(reason || "");
+  if (/login switch/i.test(r)) return "login switch";
+  if (/unavailable/i.test(r)) return "unavail.";
+  if (/stale|unknown/i.test(r)) return "stale";
+  if (/disabled/i.test(r)) return "disabled";
+  return r.length > 16 ? r.slice(0, 15) + "…" : r;
+}
+
 // ---------- header, session picker, end dialog, worker cap popover, and manager ----------
 function renderSession() {
   const s = S.session;
@@ -682,17 +696,26 @@ function renderSession() {
   $("#g-cap").title = archived
     ? `${s.live_workers || 0} live workers of ${s.max_workers} (session ended).`
     : `${s.live_workers || 0} live workers of this session's cap of ${s.max_workers}. Click to change the cap.`;
+  const moreCap = $("#g-more-cap");
+  if (moreCap) moreCap.hidden = archived;
+  const moreCapVal = $("#g-more-cap-val");
+  if (moreCapVal) moreCapVal.textContent = `${s.live_workers ?? 0} / ${s.max_workers}`;
   $("#g-end-session").hidden = archived;
   $("#g-archive-all").hidden = archived;
+  const moreSep = $(".g-more-sep");
+  if (moreSep) moreSep.hidden = archived;
   $("#g-composer").hidden = archived;
   $("#g-ended-banner").hidden = !archived;
   $("#g-directive-form").hidden = archived;
   const branchNote = $("#g-ended-branch-note");
   if (branchNote) branchNote.innerHTML = s.branch ? ` Branch <code>${esc(s.branch)}</code> was kept.` : "";
   const sbxEl = $("#g-sandbox");
+  const moreSbx = $("#g-more-sandbox");
+  const moreSbxVal = $("#g-more-sandbox-val");
   if (sbxEl) {
     const isSbx = !!s.container;
     sbxEl.hidden = !isSbx;
+    if (moreSbx) moreSbx.hidden = !isSbx;
     if (isSbx) {
       const cs = s.container_status || "pending";
       sbxEl.dataset.status = cs;
@@ -706,24 +729,33 @@ function renderSession() {
         remove_failed: "Sandbox cleanup failed",
       };
       $("#g-sandbox-label").textContent = labels[cs] || "Sandboxed";
-      const parts = ["Docker sandbox"];
+      const parts = [labels[cs] || "Docker sandbox"];
       if (s.container_image) parts.push(`image: ${s.container_image}`);
       if (s.container_id) parts.push(`container: ${String(s.container_id).slice(0, 12)}`);
       if (s.container_error) parts.push(`error: ${s.container_error}`);
       sbxEl.title = parts.join(" · ");
+      if (moreSbxVal) moreSbxVal.textContent = labels[cs] || cs;
     } else {
       sbxEl.dataset.status = "";
       $("#g-sandbox-label").textContent = "";
       sbxEl.title = "";
+      if (moreSbxVal) moreSbxVal.textContent = "";
     }
   }
   const endSbxNote = $("#g-end-sandbox-note");
   if (endSbxNote) endSbxNote.hidden = !s.container;
+  const mgrProv = s.manager_provider || "claude";
+  const mgrModel = s.manager_model || "claude-opus-5-5";
+  const mgrThinking = s.manager_thinking ? ` (${s.manager_thinking})` : "";
+  const moreModelVal = $("#g-more-model-val");
+  if (moreModelVal) moreModelVal.textContent = `${mgrModel}${mgrThinking}`;
+  const modelEl = $("#g-model");
   if (archived) {
     closeCapPopover(false);
     document.title = `Grimm · ${s.title || s.repo} (ended)`;
     const pill = $("#g-pill"); pill.dataset.state = "offline";
-    $("#g-pill-label").textContent = "Session ended";
+    $("#g-pill-label").textContent = "Ended";
+    if (modelEl) modelEl.textContent = "";
     pill.title = "This session has ended. Transcripts and roster are read-only.";
     $("#g-typing").hidden = true;
     $("#g-stop").hidden = true;
@@ -736,23 +768,17 @@ function renderSession() {
   const st = S.optimisticWorking && rawState !== "working" ? "working" : rawState;
   const pill = $("#g-pill"); pill.dataset.state = st;
   const working = st === "working" || st === "starting";
-  const mgrProv = s.manager_provider || "claude";
-  const mgrModel = s.manager_model || "claude-opus-5-5";
-  const mgrThinking = s.manager_thinking ? ` (${s.manager_thinking})` : "";
-  const modelEl = $("#g-model");
   if (modelEl) {
-    modelEl.className = `g-model ${provClass(mgrProv)}`;
-    modelEl.innerHTML = `<i></i><span>${esc(mgrModel)}${esc(mgrThinking)}</span>`;
-    modelEl.title = `Manager model: ${mgrProv}/${mgrModel}${mgrThinking}${s.manager_login ? " on " + s.manager_login : ""}`;
+    modelEl.textContent = ` · ${shortModelName(mgrModel, s.manager_thinking)}`;
   }
-  let label = { idle: "Grimm is idle", working: "Grimm is working", starting: s.workspace_id ? "Warming up Grimm…" : "Making the worktree…",
-    offline: s.manager_error ? "Grimm could not start" : "Grimm is ready" }[st] || st;
+  let label = { idle: "Idle", working: "Working", starting: s.workspace_id ? "Warming up…" : "Worktree…",
+    offline: s.manager_error ? "Error" : "Ready" }[st] || st;
   if (s.container && (s.container_status === "pending" || s.container_status === "creating")) label = "Starting sandbox…";
-  if (st === "offline" && !s.workspace_id && !s.workspace_error) label = "Making the worktree…";
+  if (st === "offline" && !s.workspace_id && !s.workspace_error) label = "Worktree…";
   if (s.workspace_error) label = "Worktree failed";
   if (s.container && s.container_status === "failed") label = "Sandbox failed";
   if (st === "working" && s.manager_turn_at) label += " · " + since(s.manager_turn_at);
-  if (s.pending_updates && !working) label += ` · ${s.pending_updates} update${s.pending_updates === 1 ? "" : "s"} queued`;
+  if (s.pending_updates && !working) label += ` · ${s.pending_updates} queued`;
   if (s.host_online === false) label += ` · ${s.host} offline`;
   $("#g-pill-label").textContent = label;
   const mgrAgent = s.manager_agent_id ? " · agent " + String(s.manager_agent_id).slice(0, 8) : "";
@@ -776,7 +802,8 @@ function openPicker() {
   btn.setAttribute("aria-expanded", "true");
   if (matchMedia("(max-width: 780px)").matches) {
     const r = btn.getBoundingClientRect();
-    pop.style.top = Math.round(r.bottom + 6) + "px";
+    const anchor = r.height > 0 ? r.bottom : ($(".g-bar")?.getBoundingClientRect().bottom || 40);
+    pop.style.top = Math.round(anchor + 6) + "px";
   } else {
     pop.style.top = "";
   }
@@ -988,7 +1015,8 @@ function openCapPopover() {
   btn.setAttribute("aria-expanded", "true");
   if (matchMedia("(max-width: 780px)").matches) {
     const r = btn.getBoundingClientRect();
-    pop.style.top = Math.round(r.bottom + 6) + "px";
+    const anchor = r.height > 0 ? r.bottom : ($(".g-bar")?.getBoundingClientRect().bottom || 40);
+    pop.style.top = Math.round(anchor + 6) + "px";
   } else {
     pop.style.top = "";
   }
@@ -1084,14 +1112,25 @@ function renderQuota() {
     const next = c.eligible && !shown; if (next) shown = true;
     const rem = c.remaining_pct == null ? null : +c.remaining_pct;
     const exp = c.expected_remaining_pct == null ? null : +c.expected_remaining_pct;
-    const node = el("div", `g-q ${provClass(c.provider)}${next ? " next" : ""}${c.eligible ? "" : " skip"}`,
-      `<div class="g-q-top"><span class="g-dot"></span><span>${esc(PROVIDER[c.provider] || c.provider)}</span>${next ? '<span class="g-next">next hire</span>' : ""}<span class="g-pct">${rem == null ? "n/a" : rem.toFixed(0) + "%"}</span></div>
-       <div class="g-q-acct" title="${esc(c.model + " · " + c.login + " · " + c.long_window)}">${esc(c.model)}${c.thinking ? " (" + esc(c.thinking) + ")" : ""} · ${esc(c.login)} · ${esc(c.long_window)}</div>
-       <div class="g-bar-meter" title="Remaining ${rem ?? "?"}% · pace line at ${exp == null ? "?" : exp.toFixed(0)}% (the share of the window still to come)"><i style="width:${Math.max(0, Math.min(100, rem ?? 0))}%"></i>${exp == null ? "" : `<b style="left:calc(${Math.max(0, Math.min(100, exp))}% - 1px)"></b>`}</div>
-       <div class="g-q-foot">${c.eligible ? `<span>score ${c.score == null ? "n/a" : (c.score >= 0 ? "+" : "") + (+c.score).toFixed(1)}${c.spread_penalty ? ` (−${(+c.spread_penalty).toFixed(0)} spread)` : ""}</span><span>${c.live_workers ? c.live_workers + " hired" : ""}</span>` : `<span class="why" title="${esc(c.reason)}">${esc(c.reason)}</span>`}</div>`);
+    const prov = PROVIDER[c.provider] || c.provider;
+    const mod = shortModelName(c.model, "").replace(/-(medium|high|low|max|minimal)$/i, "");
+    const acctShort = String(c.login || "").split("@")[0];
+    const scorePart = c.eligible
+      ? `score ${c.score == null ? "n/a" : (c.score >= 0 ? "+" : "") + (+c.score).toFixed(1)}${c.spread_penalty ? ` (−${(+c.spread_penalty).toFixed(0)} spread)` : ""}${c.live_workers ? ` · ${c.live_workers} hired` : ""}`
+      : (c.reason || "ineligible");
+    const tip = `${prov} · ${c.model}${c.thinking ? " (" + c.thinking + ")" : ""} · ${c.login} · ${c.long_window}\nRemaining ${rem == null ? "n/a" : rem.toFixed(0) + "%"}${exp == null ? "" : " (pace " + exp.toFixed(0) + "%)"} · ${scorePart}`;
+    const tail = c.eligible
+      ? (acctShort ? ` <span class="g-q-sub">${esc(acctShort)}</span>` : "")
+      : ` <span class="why">${esc(shortPlanReason(c.reason))}</span>`;
+    const node = el("div", `g-q g-qrow ${provClass(c.provider)}${next ? " next" : ""}${c.eligible ? "" : " skip"}`,
+      `<span class="g-dot"></span>` +
+      `<span class="g-q-nm">${esc(prov)} · ${esc(mod)}${next ? '<span class="g-next">NEXT</span>' : ""}${tail}</span>` +
+      `<span class="g-bar-meter"><i style="width:${Math.max(0, Math.min(100, rem ?? 0))}%"></i>${exp == null ? "" : `<b style="left:calc(${Math.max(0, Math.min(100, exp))}% - 1px)"></b>`}</span>` +
+      `<span class="g-pct">${rem == null ? "n/a" : rem.toFixed(0) + "%"}</span>`);
+    node.title = tip;
     list.append(node);
   }
-  $("#g-quota-meta").textContent = `Live from Intelligence's model groups on ${S.session.host || "the host"} · ${shortTime(new Date().toISOString())} · ahead of pace = higher score`;
+  $("#g-quota-meta").textContent = `${S.session.host || "host"} · ${shortTime(new Date().toISOString())} · hover a row for score and account`;
 }
 
 // ---------- directives, bus, activity ----------
@@ -1239,10 +1278,14 @@ function connect(resumeId) {
   const qs = resumeId ? `?lastEventId=${encodeURIComponent(resumeId)}` : "";
   const es = new EventSource(`/api/grimm/sessions/${S.id}/stream${qs}`);
   S.es = es;
-  const conn = $("#g-conn");
+  const hdrBar = $(".g-bar");
   const track = (e) => { if (e && e.lastEventId) S.lastEventId = e.lastEventId; };
-  es.onopen = () => { conn.classList.add("on"); conn.title = "Live connection"; conn.setAttribute("aria-label", "Live"); };
-  es.onerror = () => { conn.classList.remove("on"); conn.title = "Reconnecting…"; conn.setAttribute("aria-label", "Reconnecting"); };
+  es.onopen = () => {
+    if (hdrBar) hdrBar.classList.remove("is-disconnected");
+  };
+  es.onerror = () => {
+    if (hdrBar) hdrBar.classList.add("is-disconnected");
+  };
   es.addEventListener("state", (e) => {
     track(e);
     const d = JSON.parse(e.data);
@@ -1562,6 +1605,7 @@ function bindSession() {
     } catch (e) { toast(e.message, true); }
   });
   $("#g-archive-all").addEventListener("click", async () => {
+    setBarExpanded(false);
     const live = S.workers.filter((w) => w.status !== "archived");
     if (!live.length) return toast("No workers to archive.");
     if (!confirm(`Archive all ${live.length} worker(s)? Files in the worktree stay.`)) return;
@@ -1618,7 +1662,7 @@ function bindSession() {
   });
 
   // end session confirm dialog
-  $("#g-end-session").addEventListener("click", openEndDialog);
+  $("#g-end-session").addEventListener("click", () => { setBarExpanded(false); openEndDialog(); });
   $("#g-end-cancel").addEventListener("click", () => closeEndDialog(true));
   $("#g-end-confirm").addEventListener("click", confirmEndSession);
   $("#g-end-delete-wt").addEventListener("change", () => { endWtTouched = true; });
@@ -1662,20 +1706,48 @@ function bindSession() {
   });
   $("#g-tabs").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) setTab(b.dataset.tab); });
 
-  // mobile header details toggle (+ New, Workers cap, Host resources)
-  const bar = $(".g-bar"), barToggle = $("#g-bar-toggle");
+  // header overflow menu (⋯): New session, worker cap, host resources (mobile), sandbox/model info, Archive all, End session
+  const bar = $(".g-bar"), barToggle = $("#g-bar-toggle"), morePop = $("#g-more-pop"), moreWrap = $("#g-more-wrap");
   function setBarExpanded(open) {
     if (!bar || !barToggle) return;
     bar.classList.toggle("is-expanded", open);
     barToggle.setAttribute("aria-expanded", open ? "true" : "false");
+    if (morePop) morePop.hidden = !open;
   }
   if (barToggle) {
-    barToggle.addEventListener("click", () => setBarExpanded(!bar.classList.contains("is-expanded")));
+    barToggle.addEventListener("click", (e) => {
+      e.stopPropagation();
+      setBarExpanded(morePop ? morePop.hidden : !bar.classList.contains("is-expanded"));
+    });
+    const moreCapBtn = $("#g-more-cap");
+    if (moreCapBtn) {
+      moreCapBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        setBarExpanded(false);
+        openCapPopover();
+      });
+    }
+    const moreHostBtn = $("#g-more-host");
+    if (moreHostBtn) {
+      moreHostBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        setBarExpanded(false);
+        const hb = $("#g-host .g-host-btn");
+        if (hb) hb.click();
+      });
+    }
     document.addEventListener("click", (e) => {
-      if (!bar.classList.contains("is-expanded")) return;
-      if (bar.contains(e.target)) return;
-      if (e.target.closest("#g-cap-pop, .g-host-card")) return;
+      if (morePop && morePop.hidden) return;
+      if (!morePop && !bar.classList.contains("is-expanded")) return;
+      if (moreWrap && moreWrap.contains(e.target)) return;
       setBarExpanded(false);
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && morePop && !morePop.hidden) {
+        e.preventDefault();
+        setBarExpanded(false);
+        barToggle.focus();
+      }
     });
   }
 

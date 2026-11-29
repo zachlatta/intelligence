@@ -56,7 +56,7 @@ func recordVerifyMinute(t *testing.T, h http.Handler, host string, m time.Time, 
 // gBar cuts the g-bar header out of a session page, failing the test when it is missing.
 func gBar(t *testing.T, page string) string {
 	t.Helper()
-	start := strings.Index(page, `<header class="g-bar"`)
+	start := strings.Index(page, `<header class="g-bar`)
 	if start < 0 {
 		t.Fatalf("no g-bar header:\n%s", page)
 	}

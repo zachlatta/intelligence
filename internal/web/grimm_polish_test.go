@@ -125,7 +125,7 @@ func TestGrimmPolishFromCrobat(t *testing.T) {
 		{"T9", "notices are a boxed card (border)", regexp.MustCompile(`(?s)\.g-notice\s*\{[^}]*border`).MatchString(css)},
 		{"C1", "the attach control is a paperclip icon button", strings.Contains(all, "<svg") && regexp.MustCompile(`(?i)aria-label[^\n]{0,40}attach`).MatchString(all)},
 		{"C3", `a live "N image(s) ready" count`, regexp.MustCompile(`(?i)ready\s*·|images?\$?\{?[^\n]{0,30}ready`).MatchString(all)},
-		{"C4", "the hint says images can be dropped or pasted", regexp.MustCompile(`(?i)class="g-hint"[^<]*(drop|paste)`).MatchString(html)},
+		{"C4", "the composer placeholder says images can be dropped or pasted", regexp.MustCompile(`(?i)id="g-input"[^>]*placeholder="[^"]*(drop|paste)`).MatchString(html)},
 		{"C5", "upload progress (Uploading image i of n)", regexp.MustCompile(`(?i)uploading`).MatchString(js + att)},
 		{"C6", "the textarea is read-only while sending", regexp.MustCompile(`readOnly\s*=`).MatchString(js + att)},
 		{"C8", "the composer refocuses after sending", within(js, "async function send(", ".focus(", 2000)},
@@ -136,7 +136,7 @@ func TestGrimmPolishFromCrobat(t *testing.T) {
 		{"W4", "the focus view slides in", regexp.MustCompile(`(?s)\.g-focus\s*\{[^}]*animation`).MatchString(css)},
 		{"W5", "archiving one worker shows Archiving <name>… first", regexp.MustCompile("(?s)g-focus-archive.{0,400}Archiving \\$\\{").MatchString(js)},
 		{"W6", "bus messages get a left border coloured by kind", regexp.MustCompile(`(?s)\.g-bus\s+li\.k-result[^{]*\{[^}]*border-left`).MatchString(css) || regexp.MustCompile(`(?s)\.g-bus\s+\.k-result\s*\{[^}]*border-left`).MatchString(css)},
-		{"Q2", "an ineligible plan's reason is in the warning colour", regexp.MustCompile(`(?s)\.g-q-foot \.why\s*\{[^}]*color`).MatchString(css)},
+		{"Q2", "an ineligible plan's reason is in the warning colour", regexp.MustCompile(`(?s)\.g-q-nm \.why\s*\{[^}]*color`).MatchString(css)},
 	}
 	for _, c := range cases {
 		if !c.ok {
