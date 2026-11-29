@@ -163,6 +163,7 @@ func newHandler(cfg Config, workers bool) http.Handler {
 			Now:    cfg.Now,
 		}
 		a.wf.Push = a.push
+		a.grimm.Push = a.push
 	}
 	a.wf.Notify = cfg.HostAlerts
 	a.wf.NotifyAccount = cfg.PDWAccount
@@ -217,6 +218,7 @@ func newHandler(cfg Config, workers bool) http.Handler {
 	mux.HandleFunc("POST /api/session", a.signIn)
 	mux.HandleFunc("DELETE /api/session", a.signOut)
 	mux.HandleFunc("PUT /api/account/password", a.write(a.changePassword))
+	mux.HandleFunc("PUT /api/account/grimm-notifications", a.write(a.setGrimmPhoneNotifications))
 	mux.HandleFunc("POST /api/mcp-tokens", a.write(a.createMCPToken))
 	mux.HandleFunc("DELETE /api/mcp-tokens/{id}", a.write(a.revokeMCPToken))
 	mux.HandleFunc("/mcp", a.mcp)

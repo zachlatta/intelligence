@@ -64,7 +64,12 @@ for (const [id, path] of [["login", "/api/session"], ["signup", "/api/accounts"]
 
 <h2 class="section-title" id="notifications">App &amp; notifications</h2>
 <div class="card form" id="push-panel" data-vapid="{{.VAPIDPublicKey}}">
-  <p class="meta">Install Intelligence to your home screen (in Android Chrome, tap the menu &rarr; <b>Add to Home screen</b> / <b>Install app</b>) for a standalone app window and native notifications when a workflow asks for your reply, fails, or a busy host goes silent.</p>
+  <p class="meta">Install Intelligence to your home screen (on iPhone, tap Share &rarr; <b>Add to Home Screen</b>; on Android Chrome, tap the menu &rarr; <b>Install app</b>) for a standalone app window and native notifications when Grimm replies to a phone chat or a workflow needs you.</p>
+  <label style="display:flex;align-items:center;gap:.55rem;cursor:pointer;margin:.4rem 0">
+    <input type="checkbox" id="grimm-phone-notify"{{if .GrimmPhoneNotifications}} checked{{end}}>
+    <span>Notify my phone for Grimm chats started from my phone</span>
+  </label>
+  <p id="grimm-notify-progress" class="progress meta" role="status"></p>
   {{if .VAPIDPublicKey}}
   <div class="form-actions">
     <button type="button" class="btn primary" id="push-toggle" disabled>Checking device…</button>
@@ -238,6 +243,21 @@ document.getElementById("password").addEventListener("submit", (e) => {
     refreshMCPTokens().catch(mcpWarning);
   });
 });
+
+// Per-account Grimm phone notifications toggle.
+const grimmNotifyToggle = document.getElementById("grimm-phone-notify");
+if (grimmNotifyToggle) {
+  const gnOut = document.getElementById("grimm-notify-progress");
+  grimmNotifyToggle.addEventListener("change", () => {
+    grimmNotifyToggle.disabled = true;
+    send("PUT", "/api/account/grimm-notifications", { enabled: grimmNotifyToggle.checked }, gnOut, () => {
+      gnOut.className = "progress meta";
+      gnOut.textContent = grimmNotifyToggle.checked
+        ? "Grimm phone notifications enabled."
+        : "Grimm phone notifications paused.";
+    }).finally(() => { grimmNotifyToggle.disabled = false; });
+  });
+}
 
 // Web Push notifications on this device (when VAPID is configured on the server).
 (() => {

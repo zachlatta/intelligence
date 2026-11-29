@@ -271,6 +271,10 @@ func (s *Service) requestWorkflow(ctx context.Context, account int64, host, agen
 			map[string]string{"proposalId": propID, "workflowId": wfID}); err != nil {
 			return err
 		}
+		pushBody := StripMarkdownForPush(fmt.Sprintf("Approve %s: %s", wfName, summary), maxPushBodyRunes)
+		if err := s.queuePhonePush(ctx, tx, locked, "proposal", s.sessionPushTitle(locked), pushBody, fmt.Sprintf("/grimm/%s#item-m%d", locked.ID, msgID)); err != nil {
+			return err
+		}
 		return notify(ctx, tx, locked.ID)
 	}); err != nil {
 		return "", err
@@ -1158,7 +1162,22 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 				"workflowName": x.wfName,
 				"stepTitle":    x.stepTitle,
 			}
-			if _, err := threadRow(ctx, tx, sess, "workflow_ask", "intelligence", x.runNote, askData); err != nil {
+			askMsgID, err := threadRow(ctx, tx, sess, "workflow_ask", "intelligence", x.runNote, askData)
+			if err != nil {
+				return false, err
+			}
+			prefix := "Needs clarification"
+			switch ak {
+			case "signoff":
+				prefix = "Sign-off needed"
+			case "secret":
+				prefix = "Secret needed"
+			}
+			askText := fmt.Sprintf("%s (%s)", prefix, x.wfName)
+			if note := strings.TrimSpace(x.runNote); note != "" {
+				askText += ": " + note
+			}
+			if err := s.queuePhonePush(ctx, tx, sess, "ask", s.sessionPushTitle(sess), StripMarkdownForPush(askText, maxPushBodyRunes), fmt.Sprintf("/grimm/%s#item-m%d", sess.ID, askMsgID)); err != nil {
 				return false, err
 			}
 		}
@@ -1288,6 +1307,15 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 				detail += ": " + cut(x.runError, 600)
 			} else {
 				detail += "."
+			}
+			if x.lastRun != "failed" {
+				failText := fmt.Sprintf("Run failed (%s)", x.wfName)
+				if errStr := strings.TrimSpace(x.runError); errStr != "" {
+					failText += ": " + errStr
+				}
+				if err := s.queuePhonePush(ctx, tx, sess, "run_failed", s.sessionPushTitle(sess), StripMarkdownForPush(failText, maxPushBodyRunes), "/grimm/"+sess.ID); err != nil {
+					return false, err
+				}
 			}
 		case x.runStatus == "canceled":
 			evKind = "workflow_canceled"

@@ -571,7 +571,7 @@ function upsertItems(items, reset) {
   }
   markSupersededReasoning();
   $("#g-empty").hidden = S.items.size > 0;
-  if (stick) scrollBottom(true);
+  if (!scrollToHashTarget() && stick) scrollBottom(true);
 }
 
 // ---------- older thread items, read through /api/sql a page at a time ----------
@@ -1410,7 +1410,12 @@ async function send() {
   try {
     const text = await uploadDrafts(raw, sentDrafts);
     if (sentDrafts.length) attachStatus("Sending message…");
-    const res = await api("POST", `/api/grimm/sessions/${S.id}/messages`, { text });
+    const res = await api("POST", `/api/grimm/sessions/${S.id}/messages`, {
+      text,
+      deviceId: getDeviceID(),
+      subscriptionId: pushState.subId || "",
+      isPhone: isPhoneClient(),
+    });
     if (clientId && S.optimistic.has(clientId) && res?.messageId) {
       if (S.items.has("m" + res.messageId)) reconcileOptimistic([{ kind: "human", item_id: "m" + res.messageId, body: text }]);
       else S.optimistic.get(clientId).messageId = res.messageId;
@@ -1980,7 +1985,206 @@ async function openFileViewer(filePath, hash) {
   }
 }
 
-if (root) bindSession(); else bindNew();
+// ---------- phone push notifications, presence heartbeat, and scroll-to-reply ----------
+const pushState = {
+  subId: (() => { try { return localStorage.getItem("intelligence.pushSubId") || ""; } catch { return ""; } })(),
+  jumpedHash: "",
+  timer: null,
+};
+
+function getDeviceID() {
+  try {
+    let id = localStorage.getItem("intelligence.deviceId");
+    if (!id) {
+      id = (crypto?.randomUUID ? crypto.randomUUID() : ("dev-" + Math.random().toString(36).slice(2) + Date.now().toString(36)));
+      localStorage.setItem("intelligence.deviceId", id);
+    }
+    return id;
+  } catch {
+    return "";
+  }
+}
+
+function isIOSPhone() {
+  const ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
+  return /iPhone|iPod/i.test(ua);
+}
+
+function isStandalonePWA() {
+  try {
+    return (typeof window !== "undefined" && window.matchMedia && window.matchMedia("(display-mode: standalone)").matches) || (typeof navigator !== "undefined" && navigator.standalone === true);
+  } catch {
+    return false;
+  }
+}
+
+function isPhoneClient() {
+  const ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
+  if (/iPad/i.test(ua)) return false;
+  if (/iPhone|iPod/i.test(ua)) return true;
+  if (/Android/i.test(ua) && /Mobile/i.test(ua)) return true;
+  if (isStandalonePWA() && typeof window !== "undefined" && window.innerWidth <= 640) return true;
+  return false;
+}
+
+function b64ToBytes(str) {
+  const pad = "=".repeat((4 - (str.length % 4)) % 4);
+  const bin = atob((str + pad).replace(/-/g, "+").replace(/_/g, "/"));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+function scrollToHashTarget() {
+  const h = (typeof location !== "undefined" && location.hash) || "";
+  if (!h.startsWith("#item-") || pushState.jumpedHash === h) return false;
+  const targetId = decodeURIComponent(h.slice("#item-".length));
+  const node = S.nodes.get(targetId);
+  if (!node) return false;
+  pushState.jumpedHash = h;
+  requestAnimationFrame(() => {
+    node.scrollIntoView({ block: "center" });
+    node.classList.add("g-jump-highlight");
+    setTimeout(() => node.classList.remove("g-jump-highlight"), 2500);
+  });
+  return true;
+}
+
+if (typeof window !== "undefined" && window.addEventListener) {
+  window.addEventListener("hashchange", () => {
+    pushState.jumpedHash = "";
+    scrollToHashTarget();
+  });
+}
+
+function sendPresence(visible, focused, keepalive) {
+  if (!S.id || !pushState.subId) return;
+  const body = JSON.stringify({ subscriptionId: pushState.subId, visible: !!visible, focused: !!focused });
+  fetch(`/api/grimm/sessions/${S.id}/presence`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body,
+    keepalive: !!keepalive,
+  }).catch(() => {});
+}
+
+function startPresenceHeartbeat() {
+  if (!S.id || !pushState.subId) return;
+  if (pushState.timer) clearInterval(pushState.timer);
+  const report = (keepalive) => {
+    const vis = document.visibilityState === "visible";
+    sendPresence(vis, vis && document.hasFocus(), keepalive);
+  };
+  report(false);
+  pushState.timer = setInterval(() => {
+    if (document.visibilityState === "visible") report(false);
+  }, 15000);
+  if (!pushState.bound) {
+    pushState.bound = true;
+    document.addEventListener("visibilitychange", () => report(document.visibilityState !== "visible"));
+    window.addEventListener("focus", () => report(false));
+    window.addEventListener("blur", () => report(false));
+    window.addEventListener("pagehide", () => sendPresence(false, false, true));
+  }
+}
+
+async function syncPushSubscription(sub) {
+  if (!sub) return "";
+  const payload = sub.toJSON();
+  if (!payload || !payload.endpoint || !payload.keys) return "";
+  const res = await fetch("/api/push-subscriptions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ endpoint: payload.endpoint, keys: payload.keys }),
+  });
+  if (!res.ok) return "";
+  const data = await res.json();
+  if (data && data.id) {
+    pushState.subId = data.id;
+    try { localStorage.setItem("intelligence.pushSubId", data.id); } catch {}
+    startPresenceHeartbeat();
+    return data.id;
+  }
+  return "";
+}
+
+function renderPhonePushPrompt(mode, vapidKey) {
+  const center = $("#g-center");
+  if (!center) return;
+  let banner = $("#g-push-prompt");
+  if (!banner) {
+    banner = el("div", "g-push-prompt");
+    banner.id = "g-push-prompt";
+    center.prepend(banner);
+  }
+  banner.hidden = false;
+  if (mode === "ios-a2hs") {
+    banner.innerHTML = `<div class="g-push-prompt-text"><strong>Get notified when Grimm replies</strong><span>On iPhone, tap Share → <b>Add to Home Screen</b> first, then open Intelligence from your Home Screen to enable notifications.</span></div><div class="g-push-prompt-actions"><button type="button" class="btn sm ghost" id="g-push-dismiss">Dismiss</button></div>`;
+  } else {
+    banner.innerHTML = `<div class="g-push-prompt-text"><strong>Get notified when Grimm replies</strong><span>Notify this phone when Grimm finishes a reply or needs your approval for chats you start here.</span></div><div class="g-push-prompt-actions"><button type="button" class="btn sm primary" id="g-push-enable">Enable notifications</button><button type="button" class="btn sm ghost" id="g-push-dismiss">Dismiss</button></div>`;
+  }
+  $("#g-push-dismiss", banner)?.addEventListener("click", () => {
+    banner.hidden = true;
+    try { sessionStorage.setItem("intelligence.pushPromptDismissed", "1"); } catch {}
+  });
+  const enableBtn = $("#g-push-enable", banner);
+  if (enableBtn) {
+    enableBtn.addEventListener("click", async () => {
+      enableBtn.disabled = true;
+      enableBtn.textContent = "Enabling…";
+      try {
+        const perm = await Notification.requestPermission();
+        if (perm !== "granted") {
+          enableBtn.disabled = false;
+          enableBtn.textContent = "Enable notifications";
+          toast("Notification permission was not granted.", true);
+          return;
+        }
+        const reg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
+        await navigator.serviceWorker.ready;
+        const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(vapidKey) });
+        const id = await syncPushSubscription(sub);
+        if (!id) throw new Error("Could not save push subscription.");
+        banner.hidden = true;
+        toast("Notifications enabled for this phone.");
+      } catch (err) {
+        enableBtn.disabled = false;
+        enableBtn.textContent = "Enable notifications";
+        toast("Could not enable notifications: " + (err?.message || err), true);
+      }
+    });
+  }
+}
+
+async function initGrimmPush() {
+  if (!root || !S.id || typeof navigator === "undefined" || typeof window === "undefined") return;
+  const vapidKey = root.dataset?.vapid || "";
+  const phoneNotifyOn = root.dataset?.phoneNotify !== "false";
+  const dismissed = (() => { try { return sessionStorage.getItem("intelligence.pushPromptDismissed") === "1"; } catch { return false; } })();
+
+  if ("serviceWorker" in navigator && "PushManager" in window && vapidKey) {
+    try {
+      const reg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
+      await navigator.serviceWorker.ready;
+      const existing = await reg.pushManager.getSubscription();
+      if (existing) {
+        await syncPushSubscription(existing);
+        return;
+      }
+      if (isPhoneClient() && phoneNotifyOn && !dismissed && "Notification" in window && Notification.permission !== "denied") {
+        renderPhonePushPrompt("enable", vapidKey);
+      }
+      return;
+    } catch {
+      // Fall through to iOS hint if applicable.
+    }
+  }
+  if (isPhoneClient() && isIOSPhone() && !isStandalonePWA() && vapidKey && phoneNotifyOn && !dismissed) {
+    renderPhonePushPrompt("ios-a2hs", vapidKey);
+  }
+}
+
+if (root) { bindSession(); initGrimmPush(); } else bindNew();
 // for tests and the console
-window.grimmLabels = { describeTool, grimmCalls, md, statusHTML, parseFileURL, safeRawBlobType };
+window.grimmLabels = { describeTool, grimmCalls, md, statusHTML, parseFileURL, safeRawBlobType, isPhoneClient, isIOSPhone, isStandalonePWA };
 })();

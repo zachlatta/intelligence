@@ -559,3 +559,21 @@
 }
 .g-new-check input[type="checkbox"] { width: auto; height: auto; min-height: 0; margin: 0; }
 .g-new-sandbox-hint { margin: 0; }
+
+/* Phone push notification prompt banner & scroll-to-reply highlight */
+.g-push-prompt {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 10px 14px; border-bottom: 1px solid var(--line); background: var(--panel);
+  font-size: 13px; line-height: 1.4;
+}
+.g-push-prompt[hidden] { display: none; }
+.g-push-prompt-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 200px; }
+.g-push-prompt-text strong { font-weight: 600; }
+.g-push-prompt-text span { color: var(--muted); font-size: 12px; }
+.g-push-prompt-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.g-jump-highlight {
+  outline: 2px solid var(--accent, #2563eb);
+  outline-offset: 4px;
+  border-radius: 8px;
+  transition: outline-color .4s ease;
+}

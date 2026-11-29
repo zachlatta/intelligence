@@ -2,7 +2,9 @@ package grimm
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -75,9 +77,41 @@ func (m manager) running() bool { return m.Status == "starting" || m.Status == "
 // SendToManager adds a human message to the thread and sends it to the manager, which folds it
 // into a running turn (steer) or starts one; a session with no manager yet starts one with it.
 func (s *Service) SendToManager(ctx context.Context, tx pgx.Tx, sess Session, text string) (int64, error) {
-	id, err := s.threadRow(ctx, tx, sess, "human", "human", text, map[string]int{"attachments": len(attachment.Reference.FindAllString(text, -1))})
-	if err != nil {
+	return s.sendToManagerWithOrigin(ctx, tx, sess, text, MessageOrigin{})
+}
+
+func (s *Service) sendToManagerWithOrigin(ctx context.Context, tx pgx.Tx, sess Session, text string, origin MessageOrigin) (int64, error) {
+	devID := strings.TrimSpace(origin.DeviceID)
+	if len(devID) > 128 {
+		devID = devID[:128]
+	}
+	var subID *string
+	if rawSub := strings.TrimSpace(origin.SubscriptionID); rawSub != "" && ValidID(rawSub) {
+		var owns bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM push_subscriptions WHERE id = $1::uuid AND account_id = $2)`,
+			rawSub, sess.Account).Scan(&owns); err != nil {
+			return 0, err
+		}
+		if owns {
+			subID = &rawSub
+		}
+	}
+	b, _ := json.Marshal(map[string]int{"attachments": len(attachment.Reference.FindAllString(text, -1))})
+	var id int64
+	if err := tx.QueryRow(ctx, `INSERT INTO grimm_messages
+		(session_id, account_id, channel, sender, kind, body, data, created_at, origin_device_id, origin_subscription_id, origin_is_phone)
+		VALUES ($1, $2, 'thread', 'human', 'human', $3, $4, $5, $6, $7::uuid, $8) RETURNING id`,
+		sess.ID, sess.Account, text, b, s.now(), devID, subID, origin.IsPhone).Scan(&id); err != nil {
 		return 0, err
+	}
+	if !origin.IsPhone {
+		// Desktop took over the conversation: cancel any pending phone push for this session.
+		if _, err := tx.Exec(ctx, `UPDATE grimm_push_state
+			SET pending_subscription_id = NULL, pending_kind = '', pending_title = '', pending_body = '',
+			    pending_url = '', pending_count = 0, pending_since = NULL, pending_send_after = NULL
+			WHERE session_id = $1 AND pending_send_after IS NOT NULL`, sess.ID); err != nil {
+			return 0, err
+		}
 	}
 	if err := s.deliverHuman(ctx, tx, sess, true); err != nil {
 		return 0, err

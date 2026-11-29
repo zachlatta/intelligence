@@ -1,5 +1,13 @@
 [
   {
+    "id": "grimm-phone-push-notifications",
+    "released": "2026-11-29",
+    "title": "Phone push notifications for Grimm chats started on your phone",
+    "summary": "Grimm now sends Web Push notifications to the phone you messaged from whenever Grimm finishes a reply, proposes a workflow awaiting Approve, or a linked run needs your input or fails. Chats sent from desktop never push, pushes are suppressed while the session is open and visible on your phone, and bursts debounce over 20 seconds into one notification that jumps straight to the reply. Phones without a subscription see an Enable notifications prompt in Grimm (with an Add to Home Screen hint on iPhone), and you can toggle the feature on Account under App & notifications.",
+    "media": "grimm-phone-notifications.png",
+    "mediaAlt": "A mobile demo of a Grimm session on build-box showing the Get notified when Grimm replies banner with an Enable notifications button above a phone-started chat and Grimm's reply."
+  },
+  {
     "id": "grimm-inline-proposals-asks-prefills",
     "released": "2026-11-28",
     "title": "Edit proposals, answer workflow asks, and use Grimm prefills inline",

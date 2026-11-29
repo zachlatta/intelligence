@@ -39,6 +39,11 @@ var atWorker = regexp.MustCompile(`(?s)^@([a-z0-9_-]+)[\s,:]+(.+)$`)
 // Post is a message typed on the page: to Grimm, to a worker (@name) or a command (/...).
 // It returns the thread row it added.
 func (s *Service) Post(ctx context.Context, account int64, id, text string) (int64, error) {
+	return s.PostWithOrigin(ctx, account, id, text, MessageOrigin{})
+}
+
+// PostWithOrigin is Post with device/phone origin metadata recorded on human messages to Grimm.
+func (s *Service) PostWithOrigin(ctx context.Context, account int64, id, text string, origin MessageOrigin) (int64, error) {
 	text, err := cleanText("the message", text)
 	if err != nil {
 		return 0, err
@@ -51,12 +56,12 @@ func (s *Service) Post(ctx context.Context, account int64, id, text string) (int
 		}
 		// a message with images or files always goes to the manager, whatever its first word
 		if attachment.Reference.MatchString(text) || !(strings.HasPrefix(text, "/") || strings.HasPrefix(text, "@")) {
-			row, err = s.SendToManager(ctx, tx, sess, text)
+			row, err = s.sendToManagerWithOrigin(ctx, tx, sess, text, origin)
 			return err
 		}
 		if m := atWorker.FindStringSubmatch(strings.ToLower(text[:min(len(text), 40)]) + text[min(len(text), 40):]); m != nil {
 			if m[1] == ManagerName {
-				row, err = s.SendToManager(ctx, tx, sess, strings.TrimSpace(text[len(m[1])+1:]))
+				row, err = s.sendToManagerWithOrigin(ctx, tx, sess, strings.TrimSpace(text[len(m[1])+1:]), origin)
 				return err
 			}
 			body := strings.TrimSpace(text[len(m[1])+1:])

@@ -16,7 +16,7 @@
 <body class="grimm-body{{if not .Session}} g-new-body{{end}}">
 {{template "top" "/"}}
 {{if .Session}}
-<div id="grimm" class="grimm" data-session="{{.Session}}" data-status="{{.CurrentStatus}}" data-tab="chat" data-cap-limit="{{.CapLimit}}" data-older-sql="{{.OlderSQL}}" data-secrets-configured="{{if .SecretsConfigured}}true{{else}}false{{end}}">
+<div id="grimm" class="grimm" data-session="{{.Session}}" data-status="{{.CurrentStatus}}" data-tab="chat" data-cap-limit="{{.CapLimit}}" data-older-sql="{{.OlderSQL}}" data-secrets-configured="{{if .SecretsConfigured}}true{{else}}false{{end}}" data-vapid="{{.VAPIDPublicKey}}" data-phone-notify="{{if .GrimmPhoneNotifications}}true{{else}}false{{end}}">
   <header class="g-bar">
     <div class="g-picker-wrap" id="g-picker-wrap">
       <button type="button" class="g-picker-btn" id="g-picker-btn" aria-expanded="false" aria-controls="g-picker-pop" aria-label="Switch session">

@@ -62,6 +62,7 @@ func (a *app) grimmRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/grimm/sessions/{id}/worktree-diff", a.write(a.grimmWorktreeDiff))
 	mux.HandleFunc("POST /api/grimm/sessions/{id}/archive", a.write(a.grimmArchive))
 	mux.HandleFunc("POST /api/grimm/sessions/{id}/messages", a.write(a.grimmMessage))
+	mux.HandleFunc("POST /api/grimm/sessions/{id}/presence", a.write(a.grimmPresence))
 	mux.HandleFunc("POST /api/grimm/sessions/{id}/manager/interrupt", a.write(a.grimmSimple(a.grimm.Interrupt)))
 	mux.HandleFunc("POST /api/grimm/sessions/{id}/manager/new", a.write(a.grimmSimple(a.grimm.NewManager)))
 	mux.HandleFunc("POST /api/grimm/sessions/{id}/workers", a.write(a.grimmHire))
@@ -200,22 +201,52 @@ func (a *app) grimmSimple(fn func(context.Context, int64, string) error) func(v 
 	}
 }
 
-// grimmMessage is POST /api/grimm/sessions/{id}/messages {"text"}: to Grimm, @name or a /command.
-// Attachments are [attachment:<id>] references from POST /api/attachments in the text.
+// grimmMessage is POST /api/grimm/sessions/{id}/messages {"text", "deviceId", "subscriptionId", "isPhone"}:
+// to Grimm, @name or a /command. Attachments are [attachment:<id>] references from POST /api/attachments in the text.
 func (a *app) grimmMessage(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Text string `json:"text"`
+			Text           string `json:"text"`
+			DeviceID       string `json:"deviceId"`
+			SubscriptionID string `json:"subscriptionId"`
+			IsPhone        *bool  `json:"isPhone"`
 		}
 		if !decodeGrimm(w, r, &req) {
 			return
 		}
-		row, err := a.grimm.Post(r.Context(), v.acct.ID, r.PathValue("id"), req.Text)
+		isPhone := isPhoneUserAgent(r.UserAgent())
+		if req.IsPhone != nil {
+			isPhone = *req.IsPhone
+		}
+		row, err := a.grimm.PostWithOrigin(r.Context(), v.acct.ID, r.PathValue("id"), req.Text, grimm.MessageOrigin{
+			DeviceID:       req.DeviceID,
+			SubscriptionID: req.SubscriptionID,
+			IsPhone:        isPhone,
+		})
 		if err != nil {
 			grimmError(w, err)
 			return
 		}
 		writeJSONStatus(w, http.StatusAccepted, map[string]any{"messageId": row})
+	}
+}
+
+// grimmPresence is POST /api/grimm/sessions/{id}/presence {"subscriptionId", "visible", "focused"}.
+func (a *app) grimmPresence(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			SubscriptionID string `json:"subscriptionId"`
+			Visible        bool   `json:"visible"`
+			Focused        bool   `json:"focused"`
+		}
+		if !decodeGrimm(w, r, &req) {
+			return
+		}
+		if err := a.grimm.UpdatePresence(r.Context(), v.acct.ID, r.PathValue("id"), req.SubscriptionID, req.Visible, req.Focused); err != nil {
+			grimmError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	}
 }
 
@@ -433,6 +464,12 @@ func (a *app) grimmPage(v viewer) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		vapidPub := ""
+		if a.cfg.VAPID != nil {
+			vapidPub = a.cfg.VAPID.PublicKey
+		}
+		var grimmPhoneNotify bool
+		_ = v.pool.QueryRow(ctx, `SELECT grimm_phone_notifications FROM accounts`).Scan(&grimmPhoneNotify)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		if err := grimmTmpl.ExecuteTemplate(w, "grimm", map[string]any{
@@ -442,6 +479,7 @@ func (a *app) grimmPage(v viewer) http.HandlerFunc {
 			"ActiveSessions": activeSessions, "EndedSessions": endedSessions, "Hosts": hosts,
 			"DefaultHost": defaultGrimmHost(hosts, a.cfg.GrimmDefaultHost), "OlderSQL": grimmOlderSQL, "DefaultCap": grimm.DefaultMaxWorkers, "CapLimit": grimm.MaxWorkersLimit,
 			"Dictation": dictationPath(a.cfg), "SecretsConfigured": a.wf != nil && a.wf.SecretBox != nil,
+			"VAPIDPublicKey": vapidPub, "GrimmPhoneNotifications": grimmPhoneNotify,
 		}); err != nil {
 			log.Printf("grimm page: %v", err)
 		}

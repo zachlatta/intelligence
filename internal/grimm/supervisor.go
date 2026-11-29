@@ -213,6 +213,7 @@ func (s *Service) Reconcile(ctx context.Context, id string) error {
 
 func (s *Service) reconcileWithNextWake(ctx context.Context, id string) (time.Duration, error) {
 	var nextWake time.Duration
+	var due *duePush
 	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		sess, err := session(ctx, tx, 0, id)
 		if err != nil || sess.Status != "active" {
@@ -253,11 +254,25 @@ func (s *Service) reconcileWithNextWake(ctx context.Context, id string) (time.Du
 		}
 		changed = changed || flushed
 		nextWake = nw
+		if err := mark(s.reconcileReplyPush(ctx, tx, sess)); err != nil {
+			return err
+		}
+		dp, pushWake, err := s.claimDuePush(ctx, tx, sess)
+		if err != nil {
+			return err
+		}
+		due = dp
+		if pushWake > 0 && (nextWake == 0 || pushWake < nextWake) {
+			nextWake = pushWake
+		}
 		if changed {
 			return notify(ctx, tx, sess.ID)
 		}
 		return nil
 	})
+	if err == nil && due != nil {
+		s.deliverPushBestEffort(ctx, due)
+	}
 	return nextWake, err
 }
 

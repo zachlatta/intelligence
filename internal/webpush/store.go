@@ -128,6 +128,45 @@ func (s *Store) SendAccount(ctx context.Context, accountID int64, msg Message) (
 	return sent, expired, errors.Join(errs...)
 }
 
+// SendSubscription delivers msg to one specific push subscription owned by accountID.
+// Returns (false, false, nil) if the subscription is not found or web push is not configured.
+// If the push service answers 404 or 410, the subscription is deleted and expired is true.
+func (s *Store) SendSubscription(ctx context.Context, accountID int64, subscriptionID string, msg Message) (sent, expired bool, err error) {
+	if s.Client == nil || s.Client.VAPID == nil || strings.TrimSpace(subscriptionID) == "" {
+		return false, false, nil
+	}
+	var sealed []byte
+	err = s.DB.QueryRow(ctx, `SELECT subscription_sealed FROM push_subscriptions WHERE account_id = $1 AND id = $2::uuid`,
+		accountID, subscriptionID).Scan(&sealed)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	now := s.now()
+	sub, uerr := s.Client.VAPID.UnsealSubscription(sealed)
+	if uerr != nil {
+		_, _ = s.DB.Exec(ctx, `UPDATE push_subscriptions SET last_error = $2, last_error_at = $3 WHERE id = $1::uuid`,
+			subscriptionID, clipError(uerr.Error()), now)
+		return false, false, fmt.Errorf("subscription %s: unseal: %w", subscriptionID, uerr)
+	}
+	serr := s.Client.Send(ctx, sub, msg)
+	switch {
+	case serr == nil:
+		_, _ = s.DB.Exec(ctx, `UPDATE push_subscriptions SET last_sent_at = $2, last_error = '', last_error_at = NULL WHERE id = $1::uuid`,
+			subscriptionID, now)
+		return true, false, nil
+	case errors.Is(serr, ErrSubscriptionExpired):
+		_, _ = s.DB.Exec(ctx, `DELETE FROM push_subscriptions WHERE id = $1::uuid`, subscriptionID)
+		return false, true, nil
+	default:
+		_, _ = s.DB.Exec(ctx, `UPDATE push_subscriptions SET last_error = $2, last_error_at = $3 WHERE id = $1::uuid`,
+			subscriptionID, clipError(serr.Error()), now)
+		return false, false, fmt.Errorf("subscription %s: %w", subscriptionID, serr)
+	}
+}
+
 func clipError(s string) string {
 	s = strings.TrimSpace(s)
 	if r := []rune(s); len(r) > 500 {

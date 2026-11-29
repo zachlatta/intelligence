@@ -120,4 +120,33 @@ func TestStoreUpsertSendAndExpire(t *testing.T) {
 	if c1 != 0 {
 		t.Fatalf("expired subscription was not deleted: count=%d", c1)
 	}
+
+	// SendSubscription targets only the requested subscription and ignores another account's or sibling subscription.
+	code.Store(http.StatusCreated)
+	hits.Store(0)
+	subA := sub
+	subA.Endpoint = srv.URL + "/push/phone-a"
+	subB := sub
+	subB.Endpoint = srv.URL + "/push/phone-b"
+	idA, err := store.Upsert(ctx, a1.ID, subA, "PhoneA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idB, err := store.Upsert(ctx, a1.ID, subB, "PhoneB")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, exp, err := store.SendSubscription(ctx, a1.ID, idA, webpush.Message{Title: "Only A"})
+	if err != nil || !ok || exp || hits.Load() != 1 {
+		t.Fatalf("SendSubscription(A) = (%v, %v, %v), hits=%d", ok, exp, err, hits.Load())
+	}
+	var sentB *time.Time
+	if err := r1.QueryRow(ctx, "SELECT last_sent_at FROM push_subscriptions WHERE id = $1::uuid", idB).Scan(&sentB); err != nil || sentB != nil {
+		t.Fatalf("expected phone B untouched, last_sent_at=%v err=%v", sentB, err)
+	}
+	// Cross-account isolation: bob cannot push to alice's subscription.
+	ok, exp, err = store.SendSubscription(ctx, a2.ID, idA, webpush.Message{Title: "Wrong acct"})
+	if err != nil || ok || exp || hits.Load() != 1 {
+		t.Fatalf("SendSubscription cross-account = (%v, %v, %v), hits=%d", ok, exp, err, hits.Load())
+	}
 }

@@ -73,6 +73,7 @@ type Service struct {
 	DB        *pgxpool.Pool
 	Now       func() time.Time
 	Workflows *workflow.Engine
+	Push      PushSender
 }
 
 func (s *Service) now() time.Time {
