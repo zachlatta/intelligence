@@ -44,6 +44,14 @@ function renderMarkdown(text) {
   return `<pre class="gw-callout-note">${esc(text)}</pre>`;
 }
 
+function extractRepoPrefix(input) {
+  const lines = String(input || "").trim().split("\n");
+  if (lines.length && /^repo:/i.test(lines[0].trim())) {
+    return lines[0].trim().slice(5).trim();
+  }
+  return "";
+}
+
 function stripRepoPrefix(input) {
   const lines = String(input || "").trim().split("\n");
   if (lines.length && /^repo:/i.test(lines[0].trim())) {
@@ -406,9 +414,9 @@ function populateCard(node, it, r) {
   const pid = (r && r.proposal_id) || data.proposalId || "";
   const wfName = (r && r.workflow_name) || data.workflowName || "Workflow";
   const host = (r && r.host) || data.host || "";
-  const repo = (r && r.repo) || data.repo || "";
-  const summary = (r && r.summary) || (it && it.body) || "";
   const input = (r && r.input) || "";
+  const repo = r ? (r.repo || extractRepoPrefix(input)) : (data.repo || extractRepoPrefix(input));
+  const summary = (r && r.summary) || (it && it.body) || "";
   const st = statusMeta(r);
   const busy = busyState.get(pid) || "";
   const ed = editState.get(pid);

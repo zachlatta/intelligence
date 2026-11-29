@@ -245,8 +245,12 @@ func (s *Service) requestWorkflow(ctx context.Context, account int64, host, agen
 			"workflowName": wfName,
 			"host":         wfHost,
 		}
-		if repo := strings.TrimSpace(c.Repo); repo != "" {
-			cardData["repo"] = repo
+		storedRepo := strings.TrimSpace(c.Repo)
+		if storedRepo == "" {
+			storedRepo = extractRepoPrefix(input)
+		}
+		if storedRepo != "" {
+			cardData["repo"] = storedRepo
 		}
 		if replacesID != "" {
 			cardData["replacesId"] = replacesID
@@ -259,7 +263,7 @@ func (s *Service) requestWorkflow(ctx context.Context, account int64, host, agen
 			return err
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO grimm_workflow_runs (proposal_id, session_id, account_id, requested_by, message_id, repo)
-			VALUES ($1, $2, $3, $4, $5, $6)`, propID, locked.ID, locked.Account, agent, msgID, strings.TrimSpace(c.Repo)); err != nil {
+			VALUES ($1, $2, $3, $4, $5, $6)`, propID, locked.ID, locked.Account, agent, msgID, storedRepo); err != nil {
 			return err
 		}
 		if err := event(ctx, tx, locked, ManagerName, "workflow_requested", "info",
@@ -615,15 +619,30 @@ func mapWorkflowError(err error) error {
 }
 
 // WorkflowRequestEdit holds the fields Zach can edit inline on a pending Grimm workflow proposal.
+// Repo is a pointer so callers can distinguish omitting repo (nil: preserve existing) from
+// explicitly clearing it (pointer to "": clear both stored repo and any leading "Repo:" line).
 type WorkflowRequestEdit struct {
-	Input   string `json:"input"`
-	Summary string `json:"summary"`
-	Repo    string `json:"repo"`
-	Host    string `json:"host"`
+	Input   string  `json:"input"`
+	Summary string  `json:"summary"`
+	Repo    *string `json:"repo"`
+	Host    string  `json:"host"`
 }
 
-// stripRepoPrefix removes a leading "Repo: <path>" line from input so re-applying a repo
-// doesn't duplicate the prefix.
+// extractRepoPrefix returns the repository path from a leading "Repo: <path>" line, or "".
+func extractRepoPrefix(input string) string {
+	lines := strings.Split(strings.TrimSpace(input), "\n")
+	if len(lines) == 0 {
+		return ""
+	}
+	first := strings.TrimSpace(lines[0])
+	if len(first) >= 5 && strings.EqualFold(first[:5], "repo:") {
+		return strings.TrimSpace(first[5:])
+	}
+	return ""
+}
+
+// stripRepoPrefix removes a leading "Repo: <path>" line from input so re-applying or clearing
+// a repo stays consistent with the stored repo field.
 func stripRepoPrefix(input string) string {
 	lines := strings.Split(strings.TrimSpace(input), "\n")
 	if len(lines) > 0 && strings.HasPrefix(strings.ToLower(strings.TrimSpace(lines[0])), "repo:") {
@@ -647,7 +666,10 @@ func (s *Service) UpdateWorkflowRequest(ctx context.Context, account int64, sess
 	}
 	input := strings.TrimSpace(edit.Input)
 	summary := strings.TrimSpace(edit.Summary)
-	repo := strings.TrimSpace(edit.Repo)
+	repoVal := ""
+	if edit.Repo != nil {
+		repoVal = strings.TrimSpace(*edit.Repo)
+	}
 	hostFlag := strings.TrimSpace(edit.Host)
 	if input == "" || len(input) > workflow.MaxAPITextBytes {
 		return badRequest("run input must contain 1 to 1048576 bytes")
@@ -655,7 +677,7 @@ func (s *Service) UpdateWorkflowRequest(ctx context.Context, account int64, sess
 	if len(summary) > 2000 {
 		return badRequest("summary is longer than 2000 bytes")
 	}
-	if strings.ContainsRune(input+summary+repo+hostFlag, 0) {
+	if strings.ContainsRune(input+summary+repoVal+hostFlag, 0) {
 		return badRequest("request fields cannot contain NUL characters")
 	}
 	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
@@ -692,26 +714,32 @@ func (s *Service) UpdateWorkflowRequest(ctx context.Context, account int64, sess
 		if summary != "" {
 			nextSummary = summary
 		}
-		nextHost := curHost
-		if hostFlag != "" {
-			wfHost, err := chooseRunHost(ctx, tx, sess.Account, wfName, defHost, hostFlag, repo)
-			if err != nil {
-				return err
-			}
-			nextHost = chosenHost(wfHost, defHost)
-		}
 		nextRepo := curRepo
 		finalInput := input
-		if repo != "" {
-			nextRepo = repo
+		if edit.Repo != nil {
+			nextRepo = repoVal
 			body := stripRepoPrefix(input)
 			if body == "" {
 				return badRequest("run input must contain 1 to 1048576 bytes")
 			}
-			finalInput = "Repo: " + repo + "\n\n" + body
+			if nextRepo != "" {
+				finalInput = "Repo: " + nextRepo + "\n\n" + body
+			} else {
+				finalInput = body
+			}
+		} else if nextRepo == "" {
+			nextRepo = extractRepoPrefix(finalInput)
 		}
 		if len(finalInput) > workflow.MaxAPITextBytes {
 			return badRequest("run input must contain 1 to 1048576 bytes")
+		}
+		nextHost := curHost
+		if hostFlag != "" {
+			wfHost, err := chooseRunHost(ctx, tx, sess.Account, wfName, defHost, hostFlag, nextRepo)
+			if err != nil {
+				return err
+			}
+			nextHost = chosenHost(wfHost, defHost)
 		}
 
 		if _, err := tx.Exec(ctx, `UPDATE workflow_proposals SET input = $2, summary = $3, host = $4 WHERE id = $1`,

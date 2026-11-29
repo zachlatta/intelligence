@@ -118,10 +118,11 @@ func TestInlineProposalEditDenyReasonPrefillAndRefusals(t *testing.T) {
 	}
 
 	// 4. Human edits brief, summary, repo, and host inline.
+	otherRepo := "/w/other"
 	if err := r.s.UpdateWorkflowRequest(ctx, r.acct, sid, prop1, WorkflowRequestEdit{
 		Summary: "Edited summary",
 		Input:   "Edited brief",
-		Repo:    "/w/other",
+		Repo:    &otherRepo,
 		Host:    "host-2",
 	}); err != nil {
 		t.Fatalf("UpdateWorkflowRequest: %v", err)
@@ -242,5 +243,76 @@ func TestInlineProposalEditDenyReasonPrefillAndRefusals(t *testing.T) {
 	_ = r.d.Owner.QueryRow(ctx, `SELECT ask_prefill FROM grimm_workflow_run_status WHERE proposal_id = $1`, prop2).Scan(&dismissedRaw)
 	if len(dismissedRaw) != 0 {
 		t.Fatalf("ask_prefill after dismiss = %s, want NULL", string(dismissedRaw))
+	}
+}
+
+func TestInlineEditRepoPreservationAndClear(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	ctx := context.Background()
+	wf := workflow.NewEngine(r.d.Owner, r.s.now)
+	r.s.Workflows = wf
+
+	def := workflow.Starting
+	def.Host = "host-1"
+	def.Orchestrator.Provider = "antigravity"
+	def.Orchestrator.Model = "gemini-4-neon-medium"
+	def.Orchestrator.Thinking = ""
+	def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	def.Steps = []workflow.Step{{ID: "build", Title: "Build", Kind: workflow.KindStep, Instructions: "Build it"}}
+	wfID, err := wf.CreateWorkflow(ctx, r.acct, "Factory Task", "Build", def)
+	if err != nil {
+		t.Fatalf("CreateWorkflow: %v", err)
+	}
+	sid := r.ready()
+	r.setAgent("mgr", "idle")
+
+	// Case A: Grimm wrote "Repo: /w/app" directly in text without --repo.
+	if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{
+		Verb: "workflow", Args: []string{"request"}, Workflow: wfID,
+		Summary: "Text repo summary", Text: "Repo: /w/app\n\nFix auth middleware",
+	}); err != nil {
+		t.Fatalf("request with text Repo: %v", err)
+	}
+	var propID, storedRepo string
+	if err := r.d.Owner.QueryRow(ctx, `SELECT proposal_id::text, repo FROM grimm_workflow_run_status WHERE session_id = $1`, sid).Scan(&propID, &storedRepo); err != nil {
+		t.Fatalf("query status: %v", err)
+	}
+	if storedRepo != "/w/app" {
+		t.Fatalf("stored repo from text Repo: = %q, want /w/app", storedRepo)
+	}
+
+	// Simulate a pre-migration proposal where grimm_workflow_runs.repo = '' while input has "Repo: /w/app".
+	r.exec(`UPDATE grimm_workflow_runs SET repo = '' WHERE proposal_id = $1`, propID)
+
+	// Editing only summary (repo omitted -> nil) MUST preserve "Repo: /w/app" in input and sync repo.
+	if err := r.s.UpdateWorkflowRequest(ctx, r.acct, sid, propID, WorkflowRequestEdit{
+		Summary: "Updated summary only",
+		Input:   "Repo: /w/app\n\nFix auth middleware",
+	}); err != nil {
+		t.Fatalf("UpdateWorkflowRequest (omit repo): %v", err)
+	}
+	var gotSum, gotRepo, gotInput string
+	if err := r.d.Owner.QueryRow(ctx, `SELECT summary, repo, input FROM grimm_workflow_run_status WHERE proposal_id = $1`, propID).Scan(&gotSum, &gotRepo, &gotInput); err != nil {
+		t.Fatalf("query after summary edit: %v", err)
+	}
+	if gotSum != "Updated summary only" || gotRepo != "/w/app" || !strings.HasPrefix(gotInput, "Repo: /w/app\n\n") {
+		t.Fatalf("after summary edit: sum=%q repo=%q input=%q", gotSum, gotRepo, gotInput)
+	}
+
+	// Case B: Explicitly clearing Repository (repo = "") MUST clear both stored repo AND leading Repo: line.
+	empty := ""
+	if err := r.s.UpdateWorkflowRequest(ctx, r.acct, sid, propID, WorkflowRequestEdit{
+		Summary: "Cleared repo summary",
+		Input:   "Repo: /w/app\n\nFix auth middleware",
+		Repo:    &empty,
+	}); err != nil {
+		t.Fatalf("UpdateWorkflowRequest (clear repo): %v", err)
+	}
+	if err := r.d.Owner.QueryRow(ctx, `SELECT summary, repo, input FROM grimm_workflow_run_status WHERE proposal_id = $1`, propID).Scan(&gotSum, &gotRepo, &gotInput); err != nil {
+		t.Fatalf("query after clear repo: %v", err)
+	}
+	if gotRepo != "" || strings.HasPrefix(strings.ToLower(gotInput), "repo:") || gotInput != "Fix auth middleware" {
+		t.Fatalf("after clear repo: repo=%q input=%q, want repo=\"\" input=\"Fix auth middleware\"", gotRepo, gotInput)
 	}
 }

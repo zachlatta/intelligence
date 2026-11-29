@@ -113,9 +113,33 @@ func TestGrimmInlineEditDenyAskSignoffSecretPrefillAndRefusals(t *testing.T) {
 		}
 	}
 
-	// 3. Browser dismisses prefill, then edits brief/summary/repo/host inline, then denies with reason.
+	// 3. Browser dismisses prefill, tests legacy repo preservation + explicit repo clear, then edits and denies with reason.
 	if rec := call(t, h, "POST", "/api/grimm/sessions/"+created.ID+"/workflow-prefills/"+prefillID+"/dismiss", `{}`, sameOriginFetch); rec.Code != http.StatusNoContent {
 		t.Fatalf("dismiss prefill: %d %s", rec.Code, rec.Body)
+	}
+	// Simulate pre-migration row: stored repo='', brief starts with "Repo: /w/app".
+	if _, err := d.Owner.Exec(ctx, `UPDATE grimm_workflow_runs SET repo = '' WHERE proposal_id = $1`, prop1); err != nil {
+		t.Fatalf("clear legacy repo col: %v", err)
+	}
+	// Partial PUT (omitting repo) must keep "Repo: /w/app" in brief and backfill repo.
+	if rec := call(t, h, "PUT", "/api/grimm/sessions/"+created.ID+"/workflow-requests/"+prop1,
+		`{"summary":"Summary tweak","input":"Repo: /w/app\n\nInitial brief","host":"host-1"}`, sameOriginFetch); rec.Code != http.StatusNoContent {
+		t.Fatalf("legacy repo preserve edit: %d %s", rec.Code, rec.Body)
+	}
+	var legacyRepo, legacyInput string
+	_ = d.Owner.QueryRow(ctx, `SELECT repo, input FROM grimm_workflow_run_status WHERE proposal_id = $1`, prop1).Scan(&legacyRepo, &legacyInput)
+	if legacyRepo != "/w/app" || !strings.HasPrefix(legacyInput, "Repo: /w/app\n\n") {
+		t.Fatalf("legacy edit lost repo: repo=%q input=%q", legacyRepo, legacyInput)
+	}
+	// Explicit repo="" clear must clear BOTH stored repo and brief's Repo: line.
+	if rec := call(t, h, "PUT", "/api/grimm/sessions/"+created.ID+"/workflow-requests/"+prop1,
+		`{"summary":"No repo","input":"Repo: /w/app\n\nInitial brief","repo":"","host":"host-1"}`, sameOriginFetch); rec.Code != http.StatusNoContent {
+		t.Fatalf("clear repo edit: %d %s", rec.Code, rec.Body)
+	}
+	var clearedRepo, clearedInput string
+	_ = d.Owner.QueryRow(ctx, `SELECT repo, input FROM grimm_workflow_run_status WHERE proposal_id = $1`, prop1).Scan(&clearedRepo, &clearedInput)
+	if clearedRepo != "" || strings.HasPrefix(strings.ToLower(clearedInput), "repo:") || clearedInput != "Initial brief" {
+		t.Fatalf("clear repo out of sync: repo=%q input=%q", clearedRepo, clearedInput)
 	}
 	editPayload := `{"summary":"Updated summary","input":"Updated brief","repo":"/w/app","host":"host-1"}`
 	if rec := call(t, h, "PUT", "/api/grimm/sessions/"+created.ID+"/workflow-requests/"+prop1, editPayload, sameOriginFetch); rec.Code != http.StatusNoContent {
@@ -235,6 +259,75 @@ func TestGrimmInlineEditDenyAskSignoffSecretPrefillAndRefusals(t *testing.T) {
 	}
 
 	_ = hostclient.Report{}
+}
+
+func TestGrimmInlineEditorRepoFallbackAndClearJS(t *testing.T) {
+	t.Parallel()
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available")
+	}
+	script := `
+const fs = require("fs");
+const src = fs.readFileSync("grimm_runs.js", "utf8");
+const mkEl = (tag) => {
+  const el = {
+    tagName: tag.toUpperCase(),
+    className: "",
+    dataset: {},
+    innerHTML: "",
+    textContent: "",
+    hidden: false,
+    listeners: {},
+    addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); },
+    querySelector(sel) {
+      if (sel === ".gw-edit-btn") return this._editBtn;
+      if (sel === ".gw-edit-area") return { focus() {} };
+      return null;
+    },
+    querySelectorAll() { return []; },
+    contains() { return false; },
+  };
+  el._editBtn = { addEventListener(ev, fn) { el._onEdit = fn; } };
+  return el;
+};
+global.CSS = { escape: (s) => s };
+global.document = {
+  activeElement: null,
+  getElementById: () => null,
+  createElement: mkEl,
+  querySelector: () => null,
+  querySelectorAll: () => [],
+};
+global.window = {};
+global.fetch = async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ rows: [] }) });
+eval(src);
+
+// 1. Legacy proposal: r.repo is "" while r.input starts with "Repo: /w/legacy".
+const legacyItem = { data: { proposalId: "p-legacy", workflowName: "Factory Task", host: "host-1" }, body: "Legacy task" };
+const legacyRow = { proposal_id: "p-legacy", workflow_name: "Factory Task", host: "host-1", repo: "", summary: "Legacy task", input: "Repo: /w/legacy\n\nFix bug", proposal_status: "pending" };
+window.grimmRuns.update([legacyRow]);
+const node1 = window.grimmRuns.renderCard(legacyItem);
+if (!node1.innerHTML.includes("/w/legacy")) throw new Error("expected legacy repo pill from input prefix: " + node1.innerHTML);
+node1._onEdit();
+if (!node1.innerHTML.includes('value="/w/legacy"')) throw new Error("expected editor repo field prefilled with /w/legacy: " + node1.innerHTML);
+if (node1.innerHTML.includes("Repo: /w/legacy")) throw new Error("expected Repo: prefix stripped from brief textarea once populated in repo field");
+
+// 2. Cleared proposal: r.repo is "" and r.input has no Repo: prefix, even though stale data.repo had "/w/old".
+const clearedItem = { data: { proposalId: "p-clear", workflowName: "Factory Task", host: "host-1", repo: "/w/old" }, body: "Cleared" };
+const clearedRow = { proposal_id: "p-clear", workflow_name: "Factory Task", host: "host-1", repo: "", summary: "Cleared", input: "Fix bug", proposal_status: "pending" };
+window.grimmRuns.update([clearedRow]);
+const node2 = window.grimmRuns.renderCard(clearedItem);
+if (node2.innerHTML.includes("/w/old") || node2.innerHTML.includes("gw-repo")) {
+  throw new Error("cleared repo resurrected stale data.repo: " + node2.innerHTML);
+}
+console.log("OK");
+`
+	cmd := exec.CommandContext(t.Context(), node, "-e", script)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node JS check failed: %v\n%s", err, string(out))
+	}
 }
 
 // TestVerifyGrimmInlineBrowser exercises the inline proposal editor, deny with reason,
