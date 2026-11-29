@@ -26,11 +26,13 @@ type Worker struct {
 	DirectiveSeq                                                                                        int
 }
 
-// Hire asks for a worker. Provider may be provider/model; the role's policy can still refuse it.
+// Hire asks for a worker. Provider may be provider or provider/model, and Model may be
+// provider/model or a bare model id; the role's policy can still refuse it.
 type Hire struct {
 	Role     string `json:"role"`
 	Name     string `json:"name"`
-	Provider string `json:"provider"` // provider or provider/model; "" lets the balancer choose
+	Provider string `json:"provider"`        // provider or provider/model; "" lets the balancer choose
+	Model    string `json:"model,omitempty"` // provider/model or bare model id (opt-in direct model hiring)
 	Task     string `json:"task"`
 	Peers    []string
 }
@@ -111,7 +113,18 @@ func (s *Service) hire(ctx context.Context, tx pgx.Tx, sess Session, h Hire, act
 	if live >= sess.MaxWorkers {
 		return Worker{}, Candidate{}, conflict("live-worker cap reached (%d/%d): archive a finished worker before hiring another, or raise the cap", live, sess.MaxWorkers)
 	}
-	c, err := pick(ctx, tx, sess, role, h.Provider)
+	prefer, bareModel, err := combinePrefer(h.Provider, h.Model)
+	if err != nil {
+		return Worker{}, Candidate{}, err
+	}
+	if bareModel {
+		prov, err := resolveModelProvider(ctx, tx, sess.Host, prefer)
+		if err != nil {
+			return Worker{}, Candidate{}, err
+		}
+		prefer = prov + "/" + prefer
+	}
+	c, err := pick(ctx, tx, sess, role, prefer)
 	if err != nil {
 		return Worker{}, Candidate{}, err
 	}

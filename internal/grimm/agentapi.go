@@ -24,6 +24,7 @@ type Call struct {
 	Role           string   `json:"role"`                // hire
 	Name           string   `json:"name"`                // hire
 	Provider       string   `json:"provider"`            // hire
+	Model          string   `json:"model,omitempty"`     // hire --model
 	To             string   `json:"to"`                  // bus post
 	Kind           string   `json:"kind"`                // bus post
 	Lines          int      `json:"lines"`               // peek, bus read
@@ -132,14 +133,13 @@ func (s *Service) AgentCall(ctx context.Context, changes *fleet.Changes, account
 		}
 		switch c.Verb {
 		case "quota":
-			cs, err := quota(ctx, tx, sess.ID)
-			out = QuotaTable(Judge("worker", cs, nil))
+			out, err = sessionQuotaText(ctx, tx, sess)
 			return err
 		case "roster":
 			out, err = roster(ctx, tx, sess.ID)
 			return err
 		case "hire":
-			w, _, err := s.hire(ctx, tx, sess, Hire{Role: c.Role, Name: c.Name, Provider: c.Provider, Task: c.Text}, sender)
+			w, _, err := s.hire(ctx, tx, sess, Hire{Role: c.Role, Name: c.Name, Provider: c.Provider, Model: c.Model, Task: c.Text}, sender)
 			out = HiredLine(w)
 			return err
 		case "say":

@@ -257,12 +257,12 @@ func (a *app) grimmPresence(v viewer) http.HandlerFunc {
 func (a *app) grimmHire(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var h struct {
-			Role, Name, Provider, Task string
+			Role, Name, Provider, Model, Task string
 		}
 		if !decodeGrimm(w, r, &h) {
 			return
 		}
-		wk, err := a.grimm.HireWorker(r.Context(), v.acct.ID, r.PathValue("id"), grimm.Hire{Role: h.Role, Name: h.Name, Provider: h.Provider, Task: h.Task})
+		wk, err := a.grimm.HireWorker(r.Context(), v.acct.ID, r.PathValue("id"), grimm.Hire{Role: h.Role, Name: h.Name, Provider: h.Provider, Model: h.Model, Task: h.Task})
 		if err != nil {
 			grimmError(w, err)
 			return
