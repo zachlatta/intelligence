@@ -23,8 +23,8 @@ func TestQueueReasonCategory(t *testing.T) {
 		{"cpu", "host-1 is near capacity: CPU 88% now, about 96% with this one (queues at 85%)", "cpu"},
 		{"load", "host-1 is near capacity: load 1.60 per CPU now, about 1.85 with this one (queues at 1.50)", "load"},
 		{"memory_and_load", "host-1 is near capacity: memory 78% used now, about 86% with this one (queues at 80%); load 1.55 per CPU now, about 1.80 with this one (queues at 1.50)", "load+memory"},
-		{"concurrency", "host-1 is near capacity: concurrency 4/4 active runs", "concurrency"},
-		{"concurrency_and_memory", "host-1 is near capacity: concurrency 4/4 active runs; memory 82% used now", "concurrency+memory"},
+		{"concurrency", "host-1 is near capacity: concurrency 4 of 4 active runs", "concurrency"},
+		{"concurrency_and_memory", "host-1 is near capacity: concurrency 4 of 4 active runs; memory 82% used now", "concurrency+memory"},
 		{"queue_ahead", "2 runs queued on host-1 ahead of it; the queue holds for \"Task A\", which needs the room runs started after it are using", "queue_ahead"},
 		{"queue_ahead_simple", "1 run queued on host-1 ahead of it", "queue_ahead"},
 		{"host_away", "laptop comes and goes and is away (last seen 2026-11-29T03:00:00Z): waiting for it to come back", "host_away"},
@@ -371,7 +371,7 @@ func requestAndApproveRun(t *testing.T, r *rig, wf *workflow.Engine, sid, task s
 	return runID
 }
 
-// flushWakeup advances past the update debounce, reconciles, and returns the texts of any
+// flushWakeups advances past the update debounce, reconciles, and returns the texts of any
 // send_message commands enqueued to the manager (marking them succeeded so the manager stays idle).
 func flushWakeups(t *testing.T, r *rig, sid string) []string {
 	t.Helper()
@@ -412,29 +412,29 @@ func TestWakeupRateBoundedUnderSustainedQueueSpam(t *testing.T) {
 	// Without folding, this produced 360 wakeups (60/hour).
 	const totalMinutes = 6 * 60
 	var renotifyWakeups int
-	for min := 1; min <= totalMinutes; min++ {
+	for minute := 1; minute <= totalMinutes; minute++ {
 		r.later(55 * time.Second) // + 5s inside flushWakeups = 60s per tick
-		memPct := 45 + (min % 35)
-		freeGiB := 1.5 + float64(min%20)*0.1
+		memPct := 45 + (minute % 35)
+		freeGiB := 1.5 + float64(minute%20)*0.1
 		reason := fmt.Sprintf("host-1 is near capacity: memory %d%% used now, over 100%% should its peak meet the largest to come of the runs going (queues at 95%%); %.1f GiB free", memPct, freeGiB)
 		r.exec(`UPDATE workflow_runs SET queue_reason = $2 WHERE id = $1`, runID, reason)
 
 		wakes := flushWakeups(t, r, sid)
 		if len(wakes) > 1 {
-			t.Fatalf("minute %d produced %d wakeups in a single tick, want <= 1", min, len(wakes))
+			t.Fatalf("minute %d produced %d wakeups in a single tick, want <= 1", minute, len(wakes))
 		}
 		if len(wakes) == 1 {
 			renotifyWakeups++
 			if !strings.Contains(wakes[0], "still **queued**") {
-				t.Fatalf("minute %d wakeup was not a long-wait re-notification: %q", min, wakes[0])
+				t.Fatalf("minute %d wakeup was not a long-wait re-notification: %q", minute, wakes[0])
 			}
 		} else {
 			// On folded ticks, pending_updates must remain 0 and at most 1 folded row may exist.
 			if got := r.one(`SELECT pending_updates FROM grimm_session_status WHERE id = $1`, sid); got != int32(0) {
-				t.Fatalf("minute %d: pending_updates = %v, want 0", min, got)
+				t.Fatalf("minute %d: pending_updates = %v, want 0", minute, got)
 			}
 			if got := r.one(`SELECT count(*) FROM grimm_wakeups WHERE session_id = $1 AND delivered_at IS NULL AND NOT wakes_manager`, sid); got != int64(1) {
-				t.Fatalf("minute %d: pending folded rows = %v, want 1", min, got)
+				t.Fatalf("minute %d: pending folded rows = %v, want 1", minute, got)
 			}
 		}
 	}
@@ -453,7 +453,7 @@ func TestWakeupRateBoundedUnderSustainedQueueSpam(t *testing.T) {
 	// within 1 hour (90 total updates across 3 runs) -> 0 additional wakeups, <= 3 folded rows.
 	run2 := requestAndApproveRun(t, r, wf, sid, "Queued task 2")
 	run3 := requestAndApproveRun(t, r, wf, sid, "Queued task 3")
-	r.exec(`UPDATE workflow_runs SET status = 'queued', queue_reason = 'host-1 is near capacity: concurrency 4/4 active runs' WHERE id = $1`, run2)
+	r.exec(`UPDATE workflow_runs SET status = 'queued', queue_reason = 'host-1 is near capacity: concurrency 4 of 4 active runs' WHERE id = $1`, run2)
 	r.exec(`UPDATE workflow_runs SET status = 'queued', queue_reason = 'host-1 is near capacity: load 1.60 per CPU now (queues at 1.50)' WHERE id = $1`, run3)
 	if wakes := flushWakeups(t, r, sid); len(wakes) != 1 {
 		t.Fatalf("multi-run initial start wakeups = %d, want 1 batched wakeup", len(wakes))
@@ -462,7 +462,7 @@ func TestWakeupRateBoundedUnderSustainedQueueSpam(t *testing.T) {
 	for tick := 1; tick <= 30; tick++ {
 		r.later(55 * time.Second)
 		r.exec(`UPDATE workflow_runs SET queue_reason = $2 WHERE id = $1`, runID, fmt.Sprintf("host-1 is near capacity: memory %d%% used now", 50+tick%20))
-		r.exec(`UPDATE workflow_runs SET queue_reason = $2 WHERE id = $1`, run2, fmt.Sprintf("host-1 is near capacity: concurrency %d/4 active runs", 4+tick%2))
+		r.exec(`UPDATE workflow_runs SET queue_reason = $2 WHERE id = $1`, run2, fmt.Sprintf("host-1 is near capacity: concurrency %d of 4 active runs", 4+tick%2))
 		r.exec(`UPDATE workflow_runs SET queue_reason = $2 WHERE id = $1`, run3, fmt.Sprintf("host-1 is near capacity: load %.2f per CPU now (queues at 1.50)", 1.55+float64(tick%10)*0.05))
 		if wakes := flushWakeups(t, r, sid); len(wakes) != 0 {
 			t.Fatalf("multi-run burst tick %d woke manager: %+v", tick, wakes)
