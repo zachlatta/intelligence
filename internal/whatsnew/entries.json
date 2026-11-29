@@ -1,5 +1,13 @@
 [
   {
+    "id": "grimm-opt-in-model-hiring",
+    "released": "2026-11-29",
+    "title": "Opt-in model hiring (Fable 5.2) in Grimm /spawn, ctl hire and /quota",
+    "summary": "Grimm can now hire an explicit opt-in model such as Claude Fable 5.2 via /spawn --model or ctl hire --model <provider/model|model>, even when it is not in your auto-balanced model groups. Explicit hires still verify host availability, active login auth, and fable/7d, 7d, and 5h quota headroom, while default auto-hires never select Fable 5.2 and reviewers and checkers stay on Opus 5.5. Both /quota and ctl quota now show an Opt-in only line with Fable 5.2 headroom whenever it is available on the session host.",
+    "media": "grimm-opt-in-model-hiring.png",
+    "mediaAlt": "A local Grimm session on host-1 showing /quota with claude/claude-opus-5-5 as NEXT HIRE and an Opt-in only line for claude/claude-fable-5-2 on fable/7d (92% remaining, OPT-IN), followed by /spawn --role analyst --model claude/claude-fable-5-2 hiring athena on claude/claude-fable-5-2 in the Team panel."
+  },
+  {
     "id": "grimm-track-and-steer-runs",
     "released": "2026-11-29",
     "title": "Grimm can follow, and with your approval steer, runs it did not start",
