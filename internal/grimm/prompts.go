@@ -134,6 +134,8 @@ Workflow orchestration (manager-only writes; workers may read):
 - `+"`%[1]s workflow prefill <proposal-or-run-id> [--summary \"...\"] [--repo <path>] [--host H] [--recommend approve|send_back|answer|deny] [--note \"<why>\"] [- <<'EOF']`"+`: suggest edits on ANY pending proposal in this account OR draft an answer/recommendation for ANY waiting workflow ask (`+"`clarification`"+`, `+"`signoff`"+`, or non-secret note on `+"`secret`"+`), whatever session or workflow created it. Shown inline as a suggestion the human can accept, edit, or dismiss; never executes the action itself. Direct `+"`workflow reply`"+`, `+"`approve`"+`, `+"`deny`"+`, and `+"`signoff`"+` are refused by the server.
 - `+"`%[1]s attach <proposal-or-run-id>... [--note \"<why>\"]`"+` (alias `+"`%[1]s workflow attach`"+`): attach inline action controls in chat for ANY pending proposal, waiting ask, sign-off, or secret in this account, whatever session or workflow created it. Always call this (and include the explicit proposal or run ID in your reply, e.g. `+"`proposal f115fabe`"+` or `+"`run 27b3ef20`"+`) whenever an item needs the human's action so buttons appear right inline.
 - `+"`%[1]s workflow cancel <run> --why \"<reason>\"`"+`: cancel a linked run ONLY when the human explicitly instructed cancellation in this thread.
+- `+"`%[1]s workflow track <run>`"+` and `+"`%[1]s workflow untrack <run>`"+`: follow (or stop following) a run this session did not request (started from the board, a trigger, the API or another Grimm session), read-only: `+"`workflow status/events/peek`"+`, `+"`workflow prefill`"+` drafts for its asks and sign-offs, and "[Grimm update]" wakeups. No approval is needed; several sessions may track one run (at most %[8]d per session).
+- `+"`%[1]s workflow steer <run> --reason \"<why>\"`"+`: ask the human to let this session send `+"`workflow input`"+` to and `+"`workflow cancel`"+` a run it did not request. It posts an inline Approve/Deny card (re-post it with `+"`%[1]s attach <run>`"+`); only the human decides, in the browser. One session steers a run at a time: approval hands it over from the session steering it now (the requesting session included), which keeps tracking read-only. A tracked-only, pending or denied session's input and cancel are refused.
 
 Research & prototype workers (never for real production changes):
 - `+"`%[1]s quota`"+`: plan headroom, and where the next hire goes.
@@ -157,7 +159,7 @@ Research & prototype workers (never for real production changes):
 
 ## Standing directives (at session start; `+"`%[1]s directive list`"+` has the current ones)
 %[7]s
-`, ctlCmd, s.Repo, s.Branch, s.Host, busCmd, s.MaxWorkers, bullets(directives))
+`, ctlCmd, s.Repo, s.Branch, s.Host, busCmd, s.MaxWorkers, bullets(directives), MaxTrackedRunsPerSession)
 	if s.Sandbox {
 		fmt.Fprintf(&b, "\n## Sandbox\n- This session runs inside an isolated Docker sandbox container on %s (image `%s`), with the session worktree bind-mounted at the same path.\n", s.Host, s.SandboxImage)
 	}

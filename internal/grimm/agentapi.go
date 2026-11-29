@@ -34,7 +34,7 @@ type Call struct {
 	Host           string   `json:"host"`                // workflow request
 	Replaces       string   `json:"replaces"`            // workflow request --replaces
 	Repo           string   `json:"repo"`                // workflow request --repo
-	Reason         string   `json:"reason"`              // workflow withdraw --reason / cancel --why
+	Reason         string   `json:"reason"`              // workflow withdraw --reason / cancel --why / steer --reason
 	Since          int64    `json:"since"`               // workflow events --since
 	Agent          string   `json:"agent"`               // workflow peek --agent
 	Note           string   `json:"note"`                // workflow prefill --note
@@ -98,6 +98,12 @@ func (s *Service) AgentCall(ctx context.Context, changes *fleet.Changes, account
 			return s.refuseGrimmWorkflowAction(ctx, account, host, agent, c.Args[0])
 		case "cancel":
 			return s.cancelWorkflow(ctx, account, host, agent, c)
+		case "track":
+			return s.trackWorkflow(ctx, account, host, agent, c)
+		case "untrack":
+			return s.untrackWorkflow(ctx, account, host, agent, c)
+		case "steer":
+			return s.steerWorkflow(ctx, account, host, agent, c)
 		}
 	}
 	var out string
@@ -237,7 +243,7 @@ func (s *Service) AgentCall(ctx context.Context, changes *fleet.Changes, account
 			case "peek":
 				out, err = workflowPeekText(ctx, tx, sess.ID, arg(1), c.Agent, c.Lines)
 			default:
-				return badRequest("workflow catalog | request | withdraw | prefill | attach | list [--all] | needs-you | status | events | peek | input | cancel")
+				return badRequest("workflow catalog | request | withdraw | prefill | attach | list [--all] | needs-you | status | events | peek | input | track | untrack | steer | cancel")
 			}
 			return err
 		case "bus-read":

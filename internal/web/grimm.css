@@ -344,9 +344,9 @@
 @keyframes g-spin { to { transform: rotate(360deg); } }
 .g-update { display: flex; align-items: center; gap: .6rem; margin: .2rem 0; color: var(--muted); font-size: 12.5px; cursor: pointer; }
 .g-update::before, .g-update::after { content: ""; flex: 1; height: 1px; background: var(--line); }
-.g-update .g-uline { display: inline-flex; gap: .35rem; align-items: center; padding: .18rem .65rem; border: 1px solid var(--line); border-radius: 999px;
+.g-update .g-uline { display: block; min-width: 0; padding: .18rem .65rem; border: 1px solid var(--line); border-radius: 999px;
   background: var(--bg-subtle); max-width: 85%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.g-update .g-uline b { color: var(--orange); font-weight: 600; }
+.g-update .g-uline b { margin: 0 .1rem; color: var(--orange); font-weight: 600; }
 .g-update-detail { margin: .25rem 0 .4rem; padding: .55rem .7rem; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); }
 .g-update-detail[hidden] { display: none; }
 .g-update-detail pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; background: var(--bg-muted); border: 1px solid var(--line); border-radius: 6px; padding: .45rem .6rem; max-height: 22rem; overflow: auto; margin: .25rem 0; }
@@ -378,8 +378,10 @@
 .g-composer.is-dragging .g-box, .g-box.dropping { border-color: var(--link); background: color-mix(in srgb, var(--link) 6%, var(--panel)); box-shadow: 0 0 0 3px var(--ring); }
 .g-box:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--ring); }
 .g-box:has(textarea.listening) { border-color: var(--red); box-shadow: 0 0 0 3px color-mix(in srgb, var(--red) 22%, transparent); }
-.g-box textarea, .g-box textarea:focus, .g-box textarea.listening, .g-box textarea.listening:focus { width: 100%; min-width: 0; min-height: 0; border: 0; outline: 0; box-shadow: none; resize: none;
+.g-box textarea { width: 100%; min-width: 0; min-height: 0; border: 0; outline: 0; box-shadow: none; resize: none;
   font: inherit; font-size: 14.5px; line-height: 1.45; max-height: 13.5rem; padding: .3rem 0; background: transparent; color: var(--fg); }
+/* reset only: a layout rule here would outrank the mobile .g-box textarea override */
+.g-box textarea:focus, .g-box textarea.listening, .g-box textarea.listening:focus { border: 0; outline: 0; box-shadow: none; }
 .g-actions { display: flex; align-items: center; gap: .35rem; flex: none; }
 .g-actions[hidden] { display: none; }
 .g-send-ico { display: none; }
@@ -575,17 +577,20 @@
   .g-right .g-team { max-height: none; flex: none; overflow-y: visible; }
   .g-right .g-bus-panel { flex: none; min-height: 0; }
   .g-right .g-bus { overflow-y: visible; }
-  .g-thread { padding: .6rem .55rem .4rem; -webkit-overflow-scrolling: touch; }
+  .g-thread { padding: .65rem .75rem .65rem; -webkit-overflow-scrolling: touch; }
+  .g-typing { gap: .45rem; margin: .45rem 0 0; }
   .g-empty { margin: 1.5rem auto; }
   .g-suggest { display: none; }
   .g-tool, .g-command, .g-think, .g-worked { margin-left: 0; }
   .g-notice { margin: 0; }
-  .g-msg-body { max-width: 92%; }
+  .g-msg > .g-avatar { display: none; }
+  .g-msg.grimm .g-msg-body { max-width: 100%; width: 100%; }
+  .g-msg.human .g-msg-body { max-width: 88%; }
   .g-directive-form input, .g-focus-compose input { font-size: 16px; height: 2.25rem; }
-  .g-composer { padding: .35rem .5rem calc(.38rem + env(safe-area-inset-bottom)); }
-  .g-box { display: flex; flex-wrap: wrap; align-items: flex-end; gap: .35rem; padding: .3rem .38rem; border-radius: 22px; }
+  .g-composer { padding: .45rem .6rem calc(.45rem + env(safe-area-inset-bottom)); }
+  .g-box { display: flex; flex-wrap: wrap; align-items: flex-end; gap: .35rem; padding: .3rem .38rem; border-radius: 26px; }
   .g-attach-drafts { order: 0; flex-basis: 100%; }
-  .g-box textarea { order: 2; flex: 1 1 0; min-width: 0; font-size: 16px; line-height: 1.35; max-height: 8.5rem; padding: .5rem .2rem; } /* no zoom on focus in iOS Safari */
+  .g-box textarea { order: 2; flex: 1 1 0; min-width: 0; font-size: 16px; line-height: 1.35; max-height: 8.5rem; padding: .7rem .2rem; } /* no zoom on focus in iOS Safari */
   .g-actions { display: contents; }
   .g-actions[hidden] { display: none; }
   .g-actions #g-attach-btn { order: 1; border-radius: 50%; }
@@ -603,7 +608,7 @@
   .g-box .dictation .btn { min-height: 2.75rem; }
   /* keyboard-open compact mode: hide chat tabs so messages own the viewport */
   .grimm-body.g-kbd .grimm[data-tab="chat"] .g-tabs { display: none; }
-  .grimm-body.g-kbd .g-composer { padding: .3rem .45rem calc(.3rem + env(safe-area-inset-bottom)); }
+  .grimm-body.g-kbd .g-composer { padding: .4rem .55rem calc(.4rem + env(safe-area-inset-bottom)); }
   .grimm-body.g-kbd .g-box textarea { max-height: 5.5rem; }
   .g-new-form input, .g-new-form select { font-size: 16px; min-height: 2.4rem; }
   .g-new-form .form-actions .btn { min-height: 2.4rem; }

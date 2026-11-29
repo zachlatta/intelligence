@@ -3,14 +3,12 @@
     android:id="@+id/main_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:orientation="vertical"
-    android:fitsSystemWindows="true">
+    android:orientation="vertical">
 
     <LinearLayout
         android:id="@+id/native_bar"
         android:layout_width="match_parent"
         android:layout_height="36dp"
-        android:background="#111827"
         android:gravity="center_vertical"
         android:orientation="horizontal"
         android:paddingStart="12dp"
@@ -24,7 +22,7 @@
             android:ellipsize="end"
             android:maxLines="1"
             android:text="Bubbles: not connected"
-            android:textColor="#D1D5DB"
+            android:textColor="@color/intelligence_muted"
             android:textSize="12sp" />
 
         <Button
@@ -37,7 +35,7 @@
             android:paddingEnd="8dp"
             android:text="Reload"
             android:textAllCaps="false"
-            android:textColor="#93C5FD"
+            android:textColor="@color/intelligence_accent"
             android:textSize="12sp" />
 
         <Button
@@ -50,7 +48,7 @@
             android:paddingEnd="8dp"
             android:text="Settings"
             android:textAllCaps="false"
-            android:textColor="#FFFFFF"
+            android:textColor="@color/intelligence_fg"
             android:textSize="12sp" />
     </LinearLayout>
 

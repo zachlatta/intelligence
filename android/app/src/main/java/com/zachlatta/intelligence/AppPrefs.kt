@@ -70,6 +70,25 @@ object UrlNormalizer {
         return if (isSameOrigin(base, candidate)) candidate else null
     }
 
+    /**
+     * The web origin ("scheme://host[:port]") of an http/https [url], with default ports omitted,
+     * in the form WebView origin rules expect. Null for anything else.
+     */
+    fun originOf(url: String?): String? {
+        val raw = url?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        return try {
+            val u = URI(raw)
+            val scheme = u.scheme?.lowercase() ?: return null
+            if (scheme != "http" && scheme != "https") return null
+            val host = u.host?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
+            val defaultPort = if (scheme == "https") 443 else 80
+            if (u.port == -1 || u.port == defaultPort) "$scheme://$host" else "$scheme://$host:${u.port}"
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun effectivePort(u: URI): Int {
         if (u.port != -1) return u.port
         return if (u.scheme.equals("https", ignoreCase = true)) 443 else 80

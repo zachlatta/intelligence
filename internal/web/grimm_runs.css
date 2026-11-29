@@ -551,6 +551,9 @@
 .gw-kind-proposal { border-color: var(--link); color: var(--link); background: var(--bg-subtle); }
 .gw-kind-signoff { border-color: var(--orange); color: var(--orange); background: var(--orange-bg); }
 .gw-kind-secret { border-color: var(--orange); color: var(--orange); background: var(--orange-bg); }
+.gw-kind-steer { border-color: var(--link); color: var(--link); background: var(--bg-subtle); }
+.gw-steer-holder { margin: 6px 0; padding: 8px 10px; border-radius: 8px; font-size: 13px; }
+.gw-steer-note { margin: 6px 0; font-size: 13px; color: var(--fg-2); }
 
 /* Pinned "Needs you (N)" tray above the composer */
 .gw-tray {

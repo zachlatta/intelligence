@@ -247,3 +247,45 @@ func TestNotificationStreamAuthLiveReplayAndClientLifecycle(t *testing.T) {
 		t.Fatalf("expected replayed notification with new id > %s, got %+v", evFrame.ID, replayed)
 	}
 }
+
+// The test bubble must open a page that exists: an Android bubble for a sessionless test
+// once opened "/grimm", which has no route and showed "404 page not found".
+func TestNotificationTestEventURLIsRoutable(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	h := newServer(t, d, d.Owner, "test")
+
+	rec := post(t, h, "/api/notifications/test", "", []byte(`{}`))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/notifications/test: %d %s", rec.Code, rec.Body.String())
+	}
+	var ev webpush.NotificationEvent
+	if err := json.Unmarshal(rec.Body.Bytes(), &ev); err != nil {
+		t.Fatalf("decode: %v (%s)", err, rec.Body.String())
+	}
+	if ev.URL != "/" {
+		t.Fatalf("test event URL = %q, want %q (the Grimm home)", ev.URL, "/")
+	}
+	if page := get(t, h, ev.URL, nil); page.Code != http.StatusOK {
+		t.Fatalf("GET %s = %d, want 200", ev.URL, page.Code)
+	}
+}
+
+// Old test events and hand-typed links point at the bare "/grimm"; they must reach the Grimm
+// home instead of a 404.
+func TestBareGrimmPathRedirectsHome(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	h := newServer(t, d, d.Owner, "test")
+	for _, path := range []string{"/grimm", "/grimm/"} {
+		for name, handler := range map[string]http.Handler{"signed in": h, "anonymous": anon(h)} {
+			rec := get(t, handler, path, nil)
+			if rec.Code != http.StatusSeeOther && rec.Code != http.StatusMovedPermanently && rec.Code != http.StatusFound {
+				t.Fatalf("%s GET %s = %d, want a redirect", name, path, rec.Code)
+			}
+			if loc := rec.Header().Get("Location"); loc != "/" {
+				t.Fatalf("%s GET %s Location = %q, want %q", name, path, loc, "/")
+			}
+		}
+	}
+}

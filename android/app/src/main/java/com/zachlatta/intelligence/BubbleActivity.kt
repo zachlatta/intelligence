@@ -29,7 +29,9 @@ class BubbleActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        SystemInsets.edgeToEdge(this)
         setContentView(R.layout.activity_bubble)
+        SystemInsets.apply(findViewById(R.id.bubble_root))
 
         prefs = AppPrefs(this)
         webView = findViewById(R.id.bubble_webview)
@@ -105,6 +107,6 @@ class BubbleActivity : AppCompatActivity() {
             conversationId = UrlNormalizer.conversationIdFromUrl(urlToLoad)
         }
         ActiveConversationTracker.setVisible(activityKey, conversationId)
-        webView.loadUrl(urlToLoad)
+        configurator.loadUrl(urlToLoad)
     }
 }

@@ -463,6 +463,11 @@ function renderItem(it, isLast) {
         ? window.grimmRuns.renderAttachCard(it)
         : el("div", "g-notice", esc(it.body));
       break;
+    case "workflow_steer":
+      node = window.grimmRuns && typeof window.grimmRuns.renderSteerCard === "function"
+        ? window.grimmRuns.renderSteerCard(it)
+        : el("div", "g-notice", esc(it.body));
+      break;
     default:
       node = el("div", "g-notice" + (data.level === "error" ? " error" : ""), md(it.body));
   }
