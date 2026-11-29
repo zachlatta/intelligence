@@ -21,9 +21,10 @@ type Host struct {
 	Online   bool              `json:"online"`   // it holds a stream to the server
 	// Intermittent: it comes and goes (a laptop). Availability is host_status.availability:
 	// available, returning, away (an intermittent host with no stream) or offline.
-	Intermittent bool              `json:"intermittent"`
-	Availability string            `json:"availability"`
-	Workspaces   []WorkspaceAgents `json:"workspaces"`
+	Intermittent      bool               `json:"intermittent"`
+	Availability      string             `json:"availability"`
+	AdmissionOverride *AdmissionOverride `json:"admissionOverride,omitempty"`
+	Workspaces        []WorkspaceAgents  `json:"workspaces"`
 }
 
 type WorkspaceAgents struct {
@@ -201,24 +202,36 @@ func (r *Registry) list(ctx context.Context, history bool) ([]Host, error) {
 	if history {
 		agentTable, workspaceTable = "recorded_agents", "recorded_workspace_status"
 	}
-	rows, err := r.p.Query(ctx, `SELECT name, client_version, collected_at, last_seen, online, connected, paseo_error,
+	rows, err := r.p.Query(ctx, `SELECT host_status.name, client_version, collected_at, last_seen, online, connected, paseo_error,
 		status_error, paseo_version, hostname, listen, pid, started_at, providers, providers_at,
 		(SELECT projects FROM hosts WHERE hosts.name = host_status.name),
 		(SELECT start_retry_keys FROM hosts WHERE hosts.name = host_status.name),
-		intermittent, availability
-		FROM host_status ORDER BY name`)
+		intermittent, availability,
+		ao.host IS NOT NULL, ao.max_concurrent_runs, ao.cpu_pct, ao.mem_pct, ao.mem_peak_pct,
+		ao.load_per_cpu, ao.reserved_memory_bytes, ao.reserved_cpus, coalesce(ao.note, ''), ao.updated_at
+		FROM host_status
+		LEFT JOIN host_admission_overrides ao ON ao.host = host_status.name
+		ORDER BY host_status.name`)
 	if err != nil {
 		return nil, err
 	}
 	hosts, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Host, error) {
 		var b Host
-		var collected, started, providersAt *time.Time
+		var collected, started, providersAt, ovUpdated *time.Time
 		var providers, projects []byte
+		var hasOverride bool
+		var ov AdmissionOverride
 		p := &b.Report.Paseo
 		if err := row.Scan(&b.Report.Name, &b.Report.Version, &collected, &b.LastSeen, &b.Online, &p.Connected, &p.Error,
 			&p.StatusError, &p.Version, &p.Hostname, &p.Listen, &p.PID, &started, &providers, &providersAt, &projects, &b.Report.StartRetryKeys,
-			&b.Intermittent, &b.Availability); err != nil {
+			&b.Intermittent, &b.Availability,
+			&hasOverride, &ov.MaxConcurrentRuns, &ov.CPUPct, &ov.MemPct, &ov.MemPeakPct,
+			&ov.LoadPerCPU, &ov.ReservedMemoryBytes, &ov.ReservedCPUs, &ov.Note, &ovUpdated); err != nil {
 			return b, err
+		}
+		if hasOverride {
+			ov.UpdatedAt = deref(ovUpdated)
+			b.AdmissionOverride = &ov
 		}
 		b.Report.CollectedAt, p.StartedAt, p.ProvidersAt = deref(collected), deref(started), deref(providersAt)
 		b.LastSeen = b.LastSeen.UTC()

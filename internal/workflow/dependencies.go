@@ -589,14 +589,22 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 		return err
 	}
 
-	var why string
+	var why, admitReason string
 	if r.Priority != PriorityImmediate {
-		why, err = e.room(ctx, tx, r.Host, r.ID, repo, estimate)
+		why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, repo, estimate, false)
 	} else {
-		why, err = e.hostAway(ctx, tx, r.Host)
+		why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, repo, estimate)
+		if why == "" {
+			admitReason = "immediate priority"
+		}
 	}
 	if err != nil {
 		return err
+	}
+	if why != "" {
+		admitReason = ""
+	} else if admitReason == "" {
+		admitReason = "normal"
 	}
 
 	r.Repo = repo
@@ -609,11 +617,14 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 		status = Queued
 	}
 	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, error = '', queue_reason = $3,
-		repo = $4, project_selected = $5, estimated_memory_bytes = $6, updated_at = $7 WHERE id = $1`,
-		r.ID, status, why, repo, selected, estimate, now); err != nil {
+		repo = $4, project_selected = $5, estimated_memory_bytes = $6, updated_at = $7, admission_reason = $8 WHERE id = $1`,
+		r.ID, status, why, repo, selected, estimate, now, admitReason); err != nil {
 		return err
 	}
 	r.Status = status
+	if why == "" {
+		e.logAdmissionStage(r.ID, r.Host, "dependencies_satisfied", admitReason)
+	}
 
 	if !overridden {
 		if err := e.event(ctx, tx, r, "dependencies_satisfied", nil, nil, "All upstream dependencies are satisfied."); err != nil {

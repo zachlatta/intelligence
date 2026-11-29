@@ -1,5 +1,13 @@
 [
   {
+    "id": "host-admission-overrides",
+    "released": "2026-11-29",
+    "title": "Per-host queue admission overrides and reserved headroom floors",
+    "summary": "Hosts can now override global workflow queue limits without a redeploy. On Hosts (/hosts) or via PUT/DELETE /api/hosts/{host}/admission, set optional max concurrent runs, CPU/memory/load ceilings, and hard reserved RAM and CPU floors to protect co-located workloads like browser automation. Unset fields inherit global defaults; active overrides appear on each host card and in queue reason text, and every admission decision is logged.",
+    "media": "host-admission-overrides.png",
+    "mediaAlt": "The Hosts page in a local demo showing build-box using global admission defaults (CPU 85%, mem 80%/95%, load 1.50/CPU) beside overflow-box with an orange admission override badge displaying max 2 runs, CPU 70%, mem 75%, peak mem 90%, load 1.00/CPU, reserve 4.0 GiB RAM, reserve 2.0 CPUs, and the note Reserve headroom for browser automation."
+  },
+  {
     "id": "grimm-cross-session-attach-and-needs-you",
     "released": "2026-11-29",
     "title": "Attach and act on any account proposal or ask inline in Grimm",

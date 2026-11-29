@@ -70,9 +70,12 @@ CREATE INDEX grimm_workflow_prefills_session_run
     ON grimm_workflow_prefills (session_id, run_id, target_kind, ask_event_id, created_at DESC)
     WHERE run_id IS NOT NULL;
 
--- Keep grimm_workflow_run_status column order unchanged while scoping prefills to g.session_id
--- and matching ask prefills by run_id as well as proposal_id.
-CREATE OR REPLACE VIEW grimm_workflow_run_status WITH (security_invoker = true) AS
+-- Scope prefills to g.session_id and match ask prefills by run_id as well as proposal_id.
+-- Drop first: on a database where 20261129T1821_workflow_dependencies already ran, the view has
+-- dependencies/dependents columns this definition lacks, and CREATE OR REPLACE cannot drop columns
+-- (SQLSTATE 42P16). 20261129T2139_grimm_run_status_restore_dependencies adds them back.
+DROP VIEW IF EXISTS grimm_workflow_run_status;
+CREATE VIEW grimm_workflow_run_status WITH (security_invoker = true) AS
 SELECT g.proposal_id,
        g.session_id,
        g.account_id,

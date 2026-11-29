@@ -110,9 +110,11 @@ The hierarchy is hosts > workspaces > agents:
 - `schedules` and `schedule_runs`: each host's Paseo schedules and their runs (below), with the view
   `schedule_status` (each schedule's run counts and newest run). `hosts.schedules_at` and
   `schedules_error` say when the host last listed them, and why it could not.
-- `host_minutes`, `agent_minutes`, `oom_kills`, `host_probes` and `host_filesystems`: each host's
-  resources over time and its filesystems now (below), with the views `host_current`, `host_days`
-  and `agent_days`.
+- `host_minutes`, `agent_minutes`, `oom_kills`, `host_probes`, `host_filesystems` and
+  `host_admission_overrides` (optional per-host workflow queue admission limits and reserved memory/CPU
+  floors, readable by the host's account via RLS): each host's resources over time, its filesystems
+  now (below), and any per-host admission overrides, with the views `host_current`, `host_days` and
+  `agent_days`.
 - `usage_accounts`, `usage_readings`, `usage_active` and `usage_sources`: subscription plans' usage
   over time (below), with the views `usage_current`, `usage_pace`, `usage_cycles` and `usage_totals`.
 - `accounts` (username, argon2id password hash, its role), `sessions` (signed-in browsers; a hash
@@ -1580,13 +1582,24 @@ headroom. Resident memory is the sum for that run's known agents in the exact ne
 without a matching sample, its whole estimate is headroom. A run still starting (or whose start
 retry is pending) counts up to 1 GiB of its headroom at once, what a finder or orchestrator takes
 as it starts; so does the run about to start. Memory used now plus these starts aims under
-`WORKFLOW_QUEUE_MEM_PCT` (80%). The rest of each run's headroom is its peak still to come: a build
-or a test suite, for minutes at a time. A new run needs room for its own peak (its estimate) and
-the `WORKFLOW_QUEUE_MEM_PEAKS` (1) largest peaks still to come of the runs going, under
-`WORKFLOW_QUEUE_MEM_PEAK_PCT` (95%), not for every run's peak at once. Reserving every peak at once held a 19 GiB workflow host full at 30% used
+`WORKFLOW_QUEUE_MEM_PCT` (80%) of the host's **current** `mem_total` so real free memory stays the
+OOM safety margin (and bursts of starting runs reserve against it). The rest of each run's headroom
+is its peak still to come: a build or a test suite, for minutes at a time. A new run needs room for
+its own peak (its estimate) and the `WORKFLOW_QUEUE_MEM_PEAKS` (1) largest peaks still to come of
+the runs going, under `WORKFLOW_QUEUE_MEM_PEAK_PCT` (95%) of the host's **memory ceiling**, not for
+every run's peak at once. On a KVM guest whose memory balloon idles below its maximum RAM, the
+memory ceiling is `hosts.mem_ceiling_bytes` when configured (`> 0`), or otherwise the maximum
+`mem_total` observed in `host_minutes` over the last 30 days (`MemCeilingWindow`), floored at
+current `mem_total` (note: an observed ceiling does not shrink until older peaks age past 30 days
+unless overridden via `hosts.mem_ceiling_bytes`). Reserving every peak at once held a 19 GiB
+workflow host full at 30% used
 on 2026-11-16, with 8 runs queued for hours, when its runs' memory had peaked together at 11.6 GiB
 over 3 days and only two runs had ever been at their peaks at the same minute (for 6 minutes). Two
-runs whose peaks cannot both fit do not run together; lighter runs fit beside a heavy one. This
+runs whose peaks cannot both fit do not run together; lighter runs fit beside a heavy one. In
+addition, a **light run** (estimate at most `1.5 GiB`, such as a `1.0 GiB` project finder) is
+admitted despite an active run's unconsumed peak when real free memory (minus other starting runs)
+is at least `6 GiB` and current used memory (plus other starting runs) is under `65%` of current
+`mem_total`; `WORKFLOW_QUEUE_MEM_PCT`, CPU and load limits still apply. This
 counts no run's resident memory twice: it is in the measured minute. A run waiting for Zach's reply
 (clarification ask, sign-off or secret ask; status `waiting`) releases its host hold and parks its
 agents (`park_agents`, keeping its workspace and worktree intact) so other runs can start right
@@ -1598,8 +1611,9 @@ Memory queue reasons name the run's estimate and repository, measured free RAM a
 active runs' starts and peaks (“memory 32% used now, over 100% should its peak meet the largest to come of the runs going (queues
 at 95%); needs ~8.9 GiB for /w/pdw; 13.0 GiB free (7.7 GiB held for active runs' starts and
 peaks)”). A run alone can pass the steady/start memory ceiling when its estimate is at most
-half the host, live use is below `WORKFLOW_QUEUE_MEM_PCT`, and live use plus its unconsumed
-estimate remains below `WORKFLOW_QUEUE_MEM_PEAK_PCT`. This bounded solo exit does not waive
+half the host's memory ceiling, live use is below `WORKFLOW_QUEUE_MEM_PCT` of current `mem_total`,
+and live use plus its unconsumed estimate remains below `WORKFLOW_QUEUE_MEM_PEAK_PCT` of the memory
+ceiling. This bounded solo exit does not waive
 the peak ceiling. A head too large to fit even alone does not hold lighter work behind it:
 backfill and the hold-for-head rule below still apply. Such a run starts only when measured
 memory leaves room for its peak, or by **Start now**. CPU, load and telemetry checks still
@@ -1693,7 +1707,11 @@ those just before it.
 A new queued run has no agents or commands yet; a run queued after repository selection retains
 its archived finder history. A ready retry keeps its startup phase and joins
 the queue through `workflow_runs.start_retry_queued`. `workflow_runs.queue_reason` says why it waits
-(every queued run's is kept current while it waits, and cleared on dequeue), its events say when it was `queued` and
+(every queued run's is kept current while it waits, and cleared on dequeue), `workflow_runs.admission_reason`
+records why it was last admitted (it starts with `normal`, `balloon ceiling`, `light run`, `solo`,
+`solo balloon ceiling`, `unmonitored`, `immediate priority`, `started by hand`, or
+`started by API key "..."`; memory reasons add the used share and free memory in brackets, also logged
+per run and included in `dequeued` event text), its events say when it was `queued` and
 `dequeued`, and `workflow_run_queue` lists each host's queue in order (`position` 1 is first in line; immediate runs, then answered runs re-entering at the front by `resume_queued_at`, then the rest by `created_at`; a later run that fits may start before runs that need more room). The
 runs list and the run page show it queued, where in line (“2nd in line for host-1”) and why, and
 the run page says when it was queued, not started; the run page's **Start now** starts it at once,
@@ -1704,6 +1722,34 @@ The server starts queued runs on a host, in order, each that the projection leav
 its `dequeued` event says when it went ahead of runs that needed more room): every 15
 seconds, on each minute of resources the host sends, and when a run ends or fails to start. Runs
 already going are never stopped or paused. The queue is rows in Postgres, so it survives restarts.
+
+#### Per-host admission overrides
+
+Hosts can override the global admission defaults without a redeploy via `host_admission_overrides`
+(editable on **Hosts** (`/hosts`) or through `PUT /api/hosts/{host}/admission` and
+`DELETE /api/hosts/{host}/admission`, accepting a signed-in browser session or any of the account's
+host keys as a bearer token):
+
+- **Override precedence**: any `NULL` column inherits the server's global limit (`DefaultLimits` /
+  `WORKFLOW_QUEUE_*`). Any non-`NULL` value overrides the global limit for that host (`0` turns that
+  limit off).
+- **Available fields**: `maxConcurrentRuns` (cap on active workflow runs, enforced even when host
+  telemetry is open), `cpuPct`, `memPct`, `memPeakPct`, `loadPerCpu`, `reservedMemoryBytes` (a hard
+  free-memory floor that blocks steady, peak, and solo admission whenever projected free RAM would
+  drop below it), `reservedCpus` (minimum free logical CPUs kept for non-workflow work), and `note`.
+- **Hard guardrails vs. priority bypass**: on hosts with `maxConcurrentRuns`, `reservedMemoryBytes`,
+  or `reservedCpus` overrides configured, those hard guardrails are enforced even for
+  immediate-priority and started-by-hand runs (**Start now** answers 409 while they would be
+  breached), guaranteeing headroom for co-located workloads. Hosts without those overrides keep
+  their existing immediate and started-by-hand bypass behavior unchanged.
+- **Visibility and logging**: active overrides appear on each host card on `/hosts` and in
+  `workflow_runs.queue_reason` when an override holds a run (for example `host override reserves
+  4.0 GiB` or `concurrency 2 of 2 active runs (host override)`). Every admission decision (`admit`,
+  `queue`, `dequeue`, `hold`) is logged with the host, run ID, active override summary, and reason.
+- **Overflow seed**: migration `20261129T2040_host_admission_overrides` seeds `porygon` (when
+  enrolled) with conservative defaults (`max_concurrent_runs = 2`, `cpu_pct = 70`, `mem_pct = 75`,
+  `mem_peak_pct = 90`, `load_per_cpu = 1.0`, `reserved_memory_bytes = 4 GiB`, `reserved_cpus = 2`)
+  to keep headroom free for computer use, leaving all other hosts unchanged.
 
 ### Activity estimates
 
@@ -2466,7 +2512,12 @@ the account and enrollment routes, the host binaries and the streams (with a hos
 - `GET /api/hosts/{host}/commands/{id}`, optionally `?wait=30s` (at most 1m): the command, after
   waiting until it finishes or the wait is up (woken by its update, not polling). 404 for another
   account's host.
-- `GET /api/hosts`: the same, as JSON.
+- `GET /api/hosts`: the same, as JSON (including any per-host `admissionOverride`).
+- `PUT /api/hosts/{host}/admission` with optional `{"maxConcurrentRuns", "cpuPct", "memPct",
+  "memPeakPct", "loadPerCpu", "reservedMemoryBytes", "reservedCpus", "note"}`: sets per-host workflow
+  queue admission overrides without a redeploy (204; 400 on invalid bounds; 404 outside the
+  account; accepts browser session or host key bearer). `DELETE /api/hosts/{host}/admission` clears
+  the overrides so the host inherits global defaults again (204). Both re-check the queue immediately.
 - `POST /api/accounts` with `{"username", "password"}`: makes an account and signs the browser in
   (201); 409 for a taken username, 400 for one that cannot be used or a password under 12 characters.
 - `POST /api/session` with `{"username", "password"}`: signs a browser in (204, with the session

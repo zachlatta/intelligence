@@ -1,0 +1,143 @@
+package fleet
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// AdmissionOverride holds optional per-host workflow queue admission overrides stored in
+// host_admission_overrides. Nil fields inherit the server's global default; explicit zero turns
+// that limit off for the host.
+type AdmissionOverride struct {
+	MaxConcurrentRuns   *int      `json:"maxConcurrentRuns,omitempty"`
+	CPUPct              *float64  `json:"cpuPct,omitempty"`
+	MemPct              *float64  `json:"memPct,omitempty"`
+	MemPeakPct          *float64  `json:"memPeakPct,omitempty"`
+	LoadPerCPU          *float64  `json:"loadPerCpu,omitempty"`
+	ReservedMemoryBytes *int64    `json:"reservedMemoryBytes,omitempty"`
+	ReservedCPUs        *float64  `json:"reservedCpus,omitempty"`
+	Note                string    `json:"note,omitempty"`
+	UpdatedAt           time.Time `json:"updatedAt,omitempty"`
+}
+
+// IsEmpty reports whether no override fields or note are set.
+func (o AdmissionOverride) IsEmpty() bool {
+	return o.MaxConcurrentRuns == nil &&
+		o.CPUPct == nil &&
+		o.MemPct == nil &&
+		o.MemPeakPct == nil &&
+		o.LoadPerCPU == nil &&
+		o.ReservedMemoryBytes == nil &&
+		o.ReservedCPUs == nil &&
+		strings.TrimSpace(o.Note) == ""
+}
+
+// Summary returns a compact single-line description of the active overrides for display and logs.
+func (o AdmissionOverride) Summary() string {
+	var parts []string
+	if o.MaxConcurrentRuns != nil {
+		if *o.MaxConcurrentRuns == 0 {
+			parts = append(parts, "max runs off")
+		} else {
+			parts = append(parts, fmt.Sprintf("max %d runs", *o.MaxConcurrentRuns))
+		}
+	}
+	if o.CPUPct != nil {
+		if *o.CPUPct == 0 {
+			parts = append(parts, "CPU off")
+		} else {
+			parts = append(parts, fmt.Sprintf("CPU %.0f%%", *o.CPUPct))
+		}
+	}
+	if o.MemPct != nil {
+		if *o.MemPct == 0 {
+			parts = append(parts, "mem off")
+		} else {
+			parts = append(parts, fmt.Sprintf("mem %.0f%%", *o.MemPct))
+		}
+	}
+	if o.MemPeakPct != nil {
+		if *o.MemPeakPct == 0 {
+			parts = append(parts, "peak mem off")
+		} else {
+			parts = append(parts, fmt.Sprintf("peak mem %.0f%%", *o.MemPeakPct))
+		}
+	}
+	if o.LoadPerCPU != nil {
+		if *o.LoadPerCPU == 0 {
+			parts = append(parts, "load off")
+		} else {
+			parts = append(parts, fmt.Sprintf("load %.2f/CPU", *o.LoadPerCPU))
+		}
+	}
+	if o.ReservedMemoryBytes != nil && *o.ReservedMemoryBytes > 0 {
+		parts = append(parts, fmt.Sprintf("reserve %.1f GiB RAM", float64(*o.ReservedMemoryBytes)/(1<<30)))
+	}
+	if o.ReservedCPUs != nil && *o.ReservedCPUs > 0 {
+		parts = append(parts, fmt.Sprintf("reserve %.1f CPUs", *o.ReservedCPUs))
+	}
+	return strings.Join(parts, " · ")
+}
+
+// LogSummary returns a key=value summary for structured admission logs.
+func (o AdmissionOverride) LogSummary() string {
+	var parts []string
+	if o.MaxConcurrentRuns != nil {
+		parts = append(parts, fmt.Sprintf("max_runs=%d", *o.MaxConcurrentRuns))
+	}
+	if o.CPUPct != nil {
+		parts = append(parts, fmt.Sprintf("cpu=%.0f%%", *o.CPUPct))
+	}
+	if o.MemPct != nil {
+		parts = append(parts, fmt.Sprintf("mem=%.0f%%", *o.MemPct))
+	}
+	if o.MemPeakPct != nil {
+		parts = append(parts, fmt.Sprintf("mem_peak=%.0f%%", *o.MemPeakPct))
+	}
+	if o.LoadPerCPU != nil {
+		parts = append(parts, fmt.Sprintf("load=%.2f", *o.LoadPerCPU))
+	}
+	if o.ReservedMemoryBytes != nil {
+		parts = append(parts, fmt.Sprintf("reserve_mem=%.1fGiB", float64(*o.ReservedMemoryBytes)/(1<<30)))
+	}
+	if o.ReservedCPUs != nil {
+		parts = append(parts, fmt.Sprintf("reserve_cpus=%.1f", *o.ReservedCPUs))
+	}
+	if len(parts) == 0 {
+		return "none"
+	}
+	return strings.Join(parts, ",")
+}
+
+// SetAdmissionOverride upserts (or deletes when empty) host's admission override row.
+func (r *Registry) SetAdmissionOverride(ctx context.Context, host string, ov AdmissionOverride) error {
+	ov.Note = strings.TrimSpace(ov.Note)
+	if ov.IsEmpty() {
+		return r.ClearAdmissionOverride(ctx, host)
+	}
+	_, err := r.p.Exec(ctx, `INSERT INTO host_admission_overrides (
+			host, max_concurrent_runs, cpu_pct, mem_pct, mem_peak_pct, load_per_cpu,
+			reserved_memory_bytes, reserved_cpus, note, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
+		ON CONFLICT (host) DO UPDATE SET
+			max_concurrent_runs = EXCLUDED.max_concurrent_runs,
+			cpu_pct = EXCLUDED.cpu_pct,
+			mem_pct = EXCLUDED.mem_pct,
+			mem_peak_pct = EXCLUDED.mem_peak_pct,
+			load_per_cpu = EXCLUDED.load_per_cpu,
+			reserved_memory_bytes = EXCLUDED.reserved_memory_bytes,
+			reserved_cpus = EXCLUDED.reserved_cpus,
+			note = EXCLUDED.note,
+			updated_at = now()`,
+		host, ov.MaxConcurrentRuns, ov.CPUPct, ov.MemPct, ov.MemPeakPct, ov.LoadPerCPU,
+		ov.ReservedMemoryBytes, ov.ReservedCPUs, ov.Note)
+	return err
+}
+
+// ClearAdmissionOverride removes any admission override row for host.
+func (r *Registry) ClearAdmissionOverride(ctx context.Context, host string) error {
+	_, err := r.p.Exec(ctx, "DELETE FROM host_admission_overrides WHERE host = $1", host)
+	return err
+}
