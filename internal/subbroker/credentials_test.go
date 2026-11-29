@@ -21,6 +21,7 @@ func fakeJWT(t *testing.T, claims map[string]any) string {
 }
 
 func TestParseClaudeFile(t *testing.T) {
+	t.Parallel()
 	exp := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
 	file := `{"claudeAiOauth":{"accessToken":"claude-access-1","refreshToken":"claude-refresh-1","expiresAt":` +
 		jsonNum(exp.UnixMilli()) + `,"scopes":["user:inference","user:profile"],"subscriptionType":"max","rateLimitTier":"default_claude_max_20x",` +
@@ -46,6 +47,7 @@ func TestParseClaudeFile(t *testing.T) {
 }
 
 func TestParseCodexFile(t *testing.T) {
+	t.Parallel()
 	exp := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
 	access := fakeJWT(t, map[string]any{"exp": exp.Unix()})
 	id := fakeJWT(t, map[string]any{"email": "Someone@Example.com", "https://api.openai.com/auth": map[string]any{"chatgpt_plan_type": "pro"}})
@@ -67,6 +69,7 @@ func TestParseCodexFile(t *testing.T) {
 }
 
 func TestParseAntigravityFile(t *testing.T) {
+	t.Parallel()
 	file := `{"access_token":"agy-access-1","token_type":"Bearer","refresh_token":"agy-refresh-1","expiry":"2026-11-29T21:00:00Z","auth_method":"consumer","id_token_email":"someone@example.com"}`
 	c, err := ParseFile(Antigravity, []byte(file))
 	if err != nil {
@@ -83,6 +86,7 @@ func TestParseAntigravityFile(t *testing.T) {
 // A lease file is the provider's own file with the current access token and no refresh token, so
 // a devbox can use the login and never refresh it.
 func TestLeaseFilesCarryNoRefreshToken(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 11, 29, 20, 0, 0, 0, time.UTC)
 	exp := now.Add(8 * time.Hour)
 	files := map[string]string{

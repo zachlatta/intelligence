@@ -105,6 +105,7 @@ func (f *fixture) enroll(t *testing.T, provider, login, file string) Login {
 }
 
 func TestEnrollSealsTheLogin(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	// the account reads its broker logins through SQL, and gets only ciphertext
@@ -158,6 +159,7 @@ func TestEnrollSealsTheLogin(t *testing.T) {
 // Each provider refreshes on its own cadence: Claude every 6 h, Codex every 7 d, Antigravity
 // every 40 min.
 func TestRefreshCadence(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	refresh := func() int {
@@ -208,6 +210,7 @@ func TestRefreshCadence(t *testing.T) {
 // Two server instances refreshing at once refresh each login once: a rotating refresh token used
 // twice would end the login.
 func TestRefreshIsSerialized(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.clock.add(7 * 24 * time.Hour)
 	second := *f.broker
@@ -233,6 +236,7 @@ func TestRefreshIsSerialized(t *testing.T) {
 }
 
 func TestRefreshFailures(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	f.google.fail = 2
@@ -296,6 +300,7 @@ func TestRefreshFailures(t *testing.T) {
 // A broker login whose sign-in ends within 5 days shows in login_alerts, once, with the command
 // that renews it.
 func TestExpiryAlert(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	f.enroll(t, Claude, claudeB, claudeFile("b", f.clock.Now().Add(8*time.Hour), f.clock.Now().Add(4*24*time.Hour)))
@@ -325,6 +330,7 @@ func TestExpiryAlert(t *testing.T) {
 }
 
 func TestLeases(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	f.enroll(t, Claude, claudeB, claudeFile("claude-b-refresh-0", f.clock.Now().Add(8*time.Hour), f.clock.Now().Add(29*24*time.Hour)))
@@ -437,6 +443,7 @@ func TestLeases(t *testing.T) {
 // A devbox reporting its leased Claude logins with auth_source 'broker' joins plan balancing as a
 // cswap host does: the standby login is switchable, so model groups rank it 'Needs login switch'.
 func TestBrokerHostIsSwitchable(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
 	now := time.Now()

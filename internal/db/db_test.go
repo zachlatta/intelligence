@@ -321,14 +321,18 @@ func TestAnAccountCannotChangeItsOwnRole(t *testing.T) {
 }
 
 // Dev boxes are hosts: no table, view, column, constraint, index or policy says devbox or box.
+// The one exception is devbox_credential_leases (and its constraints and indexes): a devbox there
+// is an ephemeral burst host leasing broker credentials, not the old name for a host.
 func TestTheSchemaSaysHostNotBox(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
 	rows, err := d.Owner.Query(ctx, `
 		SELECT 'relation ' || relname FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relname ~ 'box'
+			AND relname !~ '^devbox_credential_leases'
 		UNION ALL SELECT 'column ' || c.relname || '.' || a.attname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
 			WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'v') AND a.attnum > 0 AND a.attname ~ 'box'
 		UNION ALL SELECT 'constraint ' || conname FROM pg_constraint WHERE connamespace = 'public'::regnamespace AND conname ~ 'box'
+			AND conname !~ '^devbox_credential_leases_'
 		UNION ALL SELECT 'policy ' || polname || ': ' || pg_get_expr(polqual, polrelid) FROM pg_policy
 			WHERE polname ~ 'box' OR pg_get_expr(polqual, polrelid) ~ 'box'
 		UNION ALL SELECT 'comment ' || d.description FROM pg_description d JOIN pg_class c ON c.oid = d.objoid

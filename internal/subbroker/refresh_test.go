@@ -87,6 +87,7 @@ func (f *fakeOAuth) serve(w http.ResponseWriter, r *http.Request) {
 func itoa(n int) string { b, _ := json.Marshal(n); return string(b) }
 
 func TestRefreshClaudeRotates(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 11, 29, 20, 0, 0, 0, time.UTC)
 	f := newFakeOAuth(t, "claude-refresh-0", true, false, 8*time.Hour)
 	e := Endpoints{ClaudeTokenURL: f.srv.URL, ClaudeClientID: "claude-client"}
@@ -108,6 +109,7 @@ func TestRefreshClaudeRotates(t *testing.T) {
 }
 
 func TestRefreshCodexReadsExpiryFromToken(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 11, 29, 20, 0, 0, 0, time.UTC)
 	f := newFakeOAuth(t, "codex-refresh-0", true, false, 0)
 	exp := now.Add(10 * 24 * time.Hour)
@@ -126,6 +128,7 @@ func TestRefreshCodexReadsExpiryFromToken(t *testing.T) {
 }
 
 func TestRefreshGoogleKeepsRefreshToken(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 11, 29, 20, 0, 0, 0, time.UTC)
 	f := newFakeOAuth(t, "agy-refresh-0", false, true, time.Hour)
 	e := Endpoints{GoogleTokenURL: f.srv.URL, GoogleClientID: "gid", GoogleClientSecret: "gsecret"}
@@ -146,6 +149,7 @@ func TestRefreshGoogleKeepsRefreshToken(t *testing.T) {
 }
 
 func TestRefreshTransientErrorIsNotReenroll(t *testing.T) {
+	t.Parallel()
 	now := time.Now()
 	f := newFakeOAuth(t, "r0", true, false, time.Hour)
 	f.fail = 1
@@ -162,6 +166,7 @@ func TestRefreshTransientErrorIsNotReenroll(t *testing.T) {
 // The default endpoints are the providers' own; the clients refreshing them never follow a
 // redirect, so a token is sent nowhere else.
 func TestDefaultEndpoints(t *testing.T) {
+	t.Parallel()
 	e := DefaultEndpoints(func(string) string { return "" })
 	for _, u := range []string{e.ClaudeTokenURL, e.CodexTokenURL, e.GoogleTokenURL} {
 		if !strings.HasPrefix(u, "https://") {

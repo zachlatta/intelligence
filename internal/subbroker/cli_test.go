@@ -72,6 +72,7 @@ func envOf(env []string, k string) string {
 // Enrolling signs in inside a throwaway directory (never the host's own login), sends the
 // credential file it produced to the server, and wipes the directory.
 func TestEnrollSignsInInAThrowawayDir(t *testing.T) {
+	t.Parallel()
 	srv := newFakeServer(t)
 	getenv, runtime := hostEnv(t, srv.srv.URL)
 	cases := []struct {
@@ -137,6 +138,7 @@ func TestEnrollSignsInInAThrowawayDir(t *testing.T) {
 }
 
 func TestEnrollFromFile(t *testing.T) {
+	t.Parallel()
 	srv := newFakeServer(t)
 	getenv, _ := hostEnv(t, srv.srv.URL)
 	noRun := func(context.Context, []string, string, ...string) error { t.Fatal("ran a sign-in"); return nil }
@@ -170,6 +172,7 @@ func TestEnrollFromFile(t *testing.T) {
 
 // A Codex sign-in names its email: enrolling it as another login is refused.
 func TestEnrollChecksTheLogin(t *testing.T) {
+	t.Parallel()
 	srv := newFakeServer(t)
 	getenv, _ := hostEnv(t, srv.srv.URL)
 	id := fakeJWT(t, map[string]any{"email": "other@example.com"})
@@ -188,6 +191,7 @@ func TestEnrollChecksTheLogin(t *testing.T) {
 }
 
 func TestWipeCLI(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(dir, "codex-auth.json"), []byte("token"), 0o600)
 	var errOut bytes.Buffer

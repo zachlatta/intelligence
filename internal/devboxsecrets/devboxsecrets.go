@@ -52,7 +52,7 @@ type State struct {
 	Leases       []LeaseInfo `json:"leases"`
 }
 
-// LeaseInfo is one lease in State.
+// LeaseInfo is a lease as State keeps it: which file holds it, never the file itself.
 type LeaseInfo struct {
 	Provider        string    `json:"provider"`
 	Login           string    `json:"login"`
@@ -63,7 +63,8 @@ type LeaseInfo struct {
 	LoginExpiresAt  time.Time `json:"loginExpiresAt,omitzero"`
 }
 
-// Dir is the leased-credentials directory.
+// Dir is the leased-credentials directory. Every write is atomic and refuses a symlinked
+// directory; nothing in it is ever written through a symlink.
 type Dir struct {
 	Path string
 	// RequireRAM refuses to write unless Path is RAM-backed (tmpfs or ramfs), so a token never
