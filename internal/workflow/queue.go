@@ -227,6 +227,20 @@ func loadActiveRuns(ctx context.Context, tx pgx.Tx, host string) ([]hostRun, err
 	})
 }
 
+// unmeasured finishes a capacity with no fresh minute to judge by (open or hold): it reads only
+// the host's active runs, and only when MaxConcurrentRuns still has to count them.
+func (c *capacity) unmeasured(ctx context.Context, tx pgx.Tx) (*capacity, error) {
+	if c.limits.MaxConcurrentRuns <= 0 {
+		return c, nil
+	}
+	runs, err := loadActiveRuns(ctx, tx, c.host)
+	if err != nil {
+		return nil, err
+	}
+	c.runs = runs
+	return c, nil
+}
+
 // loadCapacity reads host's capacity (see room).
 func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host string) (*capacity, error) {
 	ov, err := loadHostOverride(ctx, tx, host)
@@ -248,13 +262,7 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host string) (*cap
 		WHERE host = $1 ORDER BY minute DESC LIMIT 1`, host).Scan(&c.m.At, &c.m.CPUs, &c.m.CPU, &c.m.Load1, &c.m.MemTotal, &c.m.MemMin)
 	if errors.Is(err, pgx.ErrNoRows) {
 		c.open = true
-		if l.MaxConcurrentRuns > 0 {
-			c.runs, err = loadActiveRuns(ctx, tx, host)
-			if err != nil {
-				return nil, err
-			}
-		}
-		return c, nil
+		return c.unmeasured(ctx, tx)
 	}
 	if err != nil {
 		return nil, err
@@ -268,34 +276,16 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host string) (*cap
 		}
 		if connected {
 			c.open = true
-			if l.MaxConcurrentRuns > 0 {
-				c.runs, err = loadActiveRuns(ctx, tx, host)
-				if err != nil {
-					return nil, err
-				}
-			}
-			return c, nil
+			return c.unmeasured(ctx, tx)
 		}
 		c.hold = fmt.Sprintf("%s has no room yet: waiting for %s to report again (last measured %s)",
 			host, host, c.m.At.UTC().Format(time.RFC3339))
-		if l.MaxConcurrentRuns > 0 {
-			c.runs, err = loadActiveRuns(ctx, tx, host)
-			if err != nil {
-				return nil, err
-			}
-		}
-		return c, nil
+		return c.unmeasured(ctx, tx)
 	}
 	if c.m.At.Before(now.Add(-l.Fresh)) {
 		c.hold = fmt.Sprintf("%s has no room yet: waiting for a fresh measurement from %s (its newest is from %s)",
 			host, host, c.m.At.UTC().Format(time.RFC3339))
-		if l.MaxConcurrentRuns > 0 {
-			c.runs, err = loadActiveRuns(ctx, tx, host)
-			if err != nil {
-				return nil, err
-			}
-		}
-		return c, nil
+		return c.unmeasured(ctx, tx)
 	}
 	if err := tx.QueryRow(ctx, `SELECT cpu_pct_per_run, load_per_cpu_per_run FROM host_run_footprint WHERE host = $1`,
 		host).Scan(&c.cpuRun, &c.loadRun); err != nil {
@@ -387,50 +377,10 @@ func (c *capacity) fits(k candidate, alone bool) string {
 		return c.hold
 	}
 	l, m := c.limits, c.m
-	before := func(r hostRun) bool {
-		return r.Created.Before(k.Created) || r.Created.Equal(k.Created) && r.ID < k.ID
-	}
-	var started, active int
-	var usedBytes, starts, ownResident float64
-	var peaks []float64 // of the runs going
-	usedBytes = float64(m.MemTotal - m.MemMin)
-	for _, r := range c.runs {
-		if r.ID == k.ID {
-			ownResident = float64(r.Resident)
-			continue
-		}
-		if alone && k.ID != "" && !before(r) {
-			usedBytes -= float64(r.Resident) // the minute's memory of a run after k
-			continue
-		}
-		if r.Waiting {
-			// Only release resident memory for agents actually parked by a succeeded park_agents
-			// command; unparked agents (busy, in-flight, or failed/expired park) still hold RAM.
-			usedBytes -= float64(r.ParkedResident)
-			continue
-		}
-		if !r.Active {
-			continue
-		}
-		active++
-		if r.Starting {
-			started++
-		}
-		headroom := float64(max(r.Estimate-r.Resident, 0))
-		if r.Reserving {
-			start := min(headroom, float64(finderMemory))
-			starts += start
-			headroom -= start
-		}
-		peaks = append(peaks, headroom)
-	}
+	p := c.project(k, alone)
 	var why []string
-	if l.MaxConcurrentRuns > 0 && active >= l.MaxConcurrentRuns {
-		msg := fmt.Sprintf("concurrency %d of %d active runs", active, l.MaxConcurrentRuns)
-		if c.overrides.maxConcurrentRuns {
-			msg += " (host override)"
-		}
-		why = append(why, msg)
+	if l.MaxConcurrentRuns > 0 && p.active >= l.MaxConcurrentRuns {
+		why = append(why, c.concurrencyReason(p.active))
 	}
 	if c.open {
 		if len(why) == 0 {
@@ -438,111 +388,196 @@ func (c *capacity) fits(k candidate, alone bool) string {
 		}
 		return c.host + " is near capacity: " + strings.Join(why, "; ")
 	}
-	kHeadroom := max(float64(k.Memory)-ownResident, 0)
-	kStart := min(kHeadroom, float64(finderMemory))
-	starts += kStart
-	with := "this one"
-	if started > 0 {
-		with = runsWord(started) + " starting and this one"
-	}
-	runs := float64(started + 1)
 	if m.CPU != nil {
-		p := *m.CPU + runs*c.cpuRun
-		cpuPctTripped := l.CPUPct > 0 && p >= l.CPUPct
-		var reservedCPUTripped bool
-		var freeCPUs float64
-		if l.ReservedCPUs > 0 && m.CPUs > 0 {
-			freeCPUs = float64(m.CPUs) * max(0, 100-p) / 100
-			reservedCPUTripped = freeCPUs < l.ReservedCPUs
-		}
-		switch {
-		case reservedCPUTripped:
-			suffix := fmt.Sprintf("leaves %.1f of %d CPUs free; reserves %.1f CPUs", freeCPUs, m.CPUs, l.ReservedCPUs)
-			if c.overrides.reservedCPUs {
-				suffix = fmt.Sprintf("leaves %.1f of %d CPUs free; host override reserves %.1f CPUs", freeCPUs, m.CPUs, l.ReservedCPUs)
-			}
-			why = append(why, fmt.Sprintf("CPU %.0f%% now, %s with %s (%s)", *m.CPU, about(p), with, suffix))
-		case cpuPctTripped:
+		cpu := *m.CPU + p.runs*c.cpuRun
+		if reserved := c.reservedCPUsReason(p); reserved != "" {
+			why = append(why, reserved)
+		} else if l.CPUPct > 0 && cpu >= l.CPUPct {
 			suffix := fmt.Sprintf("queues at %.0f%%", l.CPUPct)
 			if c.overrides.cpuPct {
 				suffix += ", host override"
 			}
-			why = append(why, fmt.Sprintf("CPU %.0f%% now, %s with %s (%s)", *m.CPU, about(p), with, suffix))
+			why = append(why, fmt.Sprintf("CPU %.0f%% now, %s with %s (%s)", *m.CPU, about(cpu), p.with, suffix))
 		}
 	}
 	if m.MemTotal > 0 {
 		pct := func(b float64) float64 { return 100 * b / float64(m.MemTotal) }
-		usedClamped := max(usedBytes, 0)
+		usedClamped := max(p.used, 0)
 		used := pct(usedClamped)
 		freeNow := float64(m.MemTotal) - usedClamped
-		slices.SortFunc(peaks, func(a, b float64) int { return cmp.Compare(b, a) })
-		counted := peaks[:min(max(l.MemPeaks, 0), len(peaks))]
-		var othersPeak float64
-		for _, p := range counted {
-			othersPeak += p
-		}
-		peak := kHeadroom - kStart + othersPeak
-		steady := used + pct(starts)
-		steadyFree := freeNow - starts
-		peakFree := freeNow - starts - peak
-		floor := float64(l.ReservedMemoryBytes)
-		solo := active == 0 && k.Memory <= m.MemTotal/2 &&
+		peak := p.peak()
+		steady := used + pct(p.starts)
+		solo := p.active == 0 && k.Memory <= m.MemTotal/2 &&
 			(l.MemPct <= 0 || used < l.MemPct) &&
-			(l.MemPeakPct <= 0 || used+pct(kHeadroom) < l.MemPeakPct) &&
-			(l.ReservedMemoryBytes <= 0 || freeNow-kHeadroom >= floor)
-		var reason string
+			(l.MemPeakPct <= 0 || used+pct(p.kHeadroom) < l.MemPeakPct) &&
+			(l.ReservedMemoryBytes <= 0 || freeNow-p.kHeadroom >= float64(l.ReservedMemoryBytes))
+		reason := c.reservedMemoryReason(p)
 		switch {
-		case l.ReservedMemoryBytes > 0 && steadyFree < floor:
-			suffix := fmt.Sprintf("reserves %.1f GiB", floor/(1<<30))
-			if c.overrides.reservedMemory {
-				suffix = "host override " + suffix
-			}
-			reason = fmt.Sprintf("memory %.1f GiB free now, about %.1f GiB free with %s (%s)", max(freeNow, 0)/(1<<30), max(steadyFree, 0)/(1<<30), with, suffix)
-		case l.ReservedMemoryBytes > 0 && peakFree < floor:
-			suffix := fmt.Sprintf("reserves %.1f GiB", floor/(1<<30))
-			if c.overrides.reservedMemory {
-				suffix = "host override " + suffix
-			}
-			reason = fmt.Sprintf("memory %.1f GiB free now, about %.1f GiB free %s (%s)", max(freeNow, 0)/(1<<30), max(peakFree, 0)/(1<<30), peaksWords(len(counted)), suffix)
+		case reason != "":
 		case solo:
 		case l.MemPct > 0 && steady >= l.MemPct:
 			suffix := fmt.Sprintf("queues at %.0f%%", l.MemPct)
 			if c.overrides.memPct {
 				suffix += ", host override"
 			}
-			reason = fmt.Sprintf("memory %.0f%% used now, %s with %s (%s)", used, about(steady), with, suffix)
+			reason = fmt.Sprintf("memory %.0f%% used now, %s with %s (%s)", used, about(steady), p.with, suffix)
 		case l.MemPeakPct > 0 && steady+pct(peak) >= l.MemPeakPct:
 			over := steady + pct(peak)
 			suffix := fmt.Sprintf("queues at %.0f%%", l.MemPeakPct)
 			if c.overrides.memPeakPct {
 				suffix += ", host override"
 			}
-			reason = fmt.Sprintf("memory %.0f%% used now, %s %s (%s)", used, about(over), peaksWords(len(counted)), suffix)
+			reason = fmt.Sprintf("memory %.0f%% used now, %s %s (%s)", used, about(over), peaksWords(p.counted), suffix)
 		}
 		if reason != "" {
-			project := k.Repo
-			if project == "" {
-				project = "this run"
-			}
-			reason += fmt.Sprintf("; needs ~%.1f GiB for %s; %.1f GiB free (%.1f GiB held for active runs' starts and peaks)",
-				float64(k.Memory)/(1<<30), project, float64(m.MemMin)/(1<<30), (starts-kStart+othersPeak)/(1<<30))
-			why = append(why, reason)
+			why = append(why, reason+c.memoryNeeds(k, p))
 		}
 	}
 	if l.LoadPerCPU > 0 && m.CPUs > 0 {
 		per := m.Load1 / float64(m.CPUs)
-		if p := per + runs*c.loadRun; p >= l.LoadPerCPU {
+		if load := per + p.runs*c.loadRun; load >= l.LoadPerCPU {
 			suffix := fmt.Sprintf("queues at %.2f", l.LoadPerCPU)
 			if c.overrides.loadPerCPU {
 				suffix += ", host override"
 			}
-			why = append(why, fmt.Sprintf("load %.2f per CPU now, about %.2f with %s (%s)", per, p, with, suffix))
+			why = append(why, fmt.Sprintf("load %.2f per CPU now, about %.2f with %s (%s)", per, load, p.with, suffix))
 		}
 	}
 	if len(why) == 0 {
 		return ""
 	}
 	return c.host + " is near capacity: " + strings.Join(why, "; ")
+}
+
+// projection is the host as k would find it, from the runs other than k (see fits): shared by fits
+// and fitsHard so both judge the same numbers.
+type projection struct {
+	active, started int
+	used            float64   // bytes in use in the minute, less what runs after k (alone) and parked agents hold
+	starts          float64   // what the runs still starting, and k, take as they start
+	kHeadroom       float64   // k's estimate less what it already uses
+	kStart          float64   // the part of kHeadroom its start takes
+	othersPeak      float64   // the MemPeaks largest peaks to come of the runs going
+	counted         int       // how many peaks othersPeak sums
+	runs            float64   // the runs still starting, and k, whose CPU and load the minute cannot show
+	with            string    // those runs, in words
+	peaks           []float64 // every going run's peak to come, largest first
+}
+
+// peak is the memory k's own peak and the counted peaks of the runs going may yet take.
+func (p projection) peak() float64 { return p.kHeadroom - p.kStart + p.othersPeak }
+
+func (c *capacity) project(k candidate, alone bool) projection {
+	before := func(r hostRun) bool {
+		return r.Created.Before(k.Created) || r.Created.Equal(k.Created) && r.ID < k.ID
+	}
+	p := projection{used: float64(c.m.MemTotal - c.m.MemMin)}
+	var ownResident float64
+	for _, r := range c.runs {
+		if r.ID == k.ID {
+			ownResident = float64(r.Resident)
+			continue
+		}
+		if alone && k.ID != "" && !before(r) {
+			p.used -= float64(r.Resident) // the minute's memory of a run after k
+			continue
+		}
+		if r.Waiting {
+			// Only release resident memory for agents actually parked by a succeeded park_agents
+			// command; unparked agents (busy, in-flight, or failed/expired park) still hold RAM.
+			p.used -= float64(r.ParkedResident)
+			continue
+		}
+		if !r.Active {
+			continue
+		}
+		p.active++
+		if r.Starting {
+			p.started++
+		}
+		headroom := float64(max(r.Estimate-r.Resident, 0))
+		if r.Reserving {
+			start := min(headroom, float64(finderMemory))
+			p.starts += start
+			headroom -= start
+		}
+		p.peaks = append(p.peaks, headroom)
+	}
+	p.kHeadroom = max(float64(k.Memory)-ownResident, 0)
+	p.kStart = min(p.kHeadroom, float64(finderMemory))
+	p.starts += p.kStart
+	p.with = "this one"
+	if p.started > 0 {
+		p.with = runsWord(p.started) + " starting and this one"
+	}
+	p.runs = float64(p.started + 1)
+	slices.SortFunc(p.peaks, func(a, b float64) int { return cmp.Compare(b, a) })
+	p.counted = min(max(c.limits.MemPeaks, 0), len(p.peaks))
+	for _, peak := range p.peaks[:p.counted] {
+		p.othersPeak += peak
+	}
+	return p
+}
+
+func (c *capacity) concurrencyReason(active int) string {
+	msg := fmt.Sprintf("concurrency %d of %d active runs", active, c.limits.MaxConcurrentRuns)
+	if c.overrides.maxConcurrentRuns {
+		msg += " (host override)"
+	}
+	return msg
+}
+
+// reservedCPUsReason says why starting k would leave fewer than ReservedCPUs free, or "".
+func (c *capacity) reservedCPUsReason(p projection) string {
+	l, m := c.limits, c.m
+	if l.ReservedCPUs <= 0 || m.CPUs <= 0 || m.CPU == nil {
+		return ""
+	}
+	cpu := *m.CPU + p.runs*c.cpuRun
+	free := float64(m.CPUs) * max(0, 100-cpu) / 100
+	if free >= l.ReservedCPUs {
+		return ""
+	}
+	reserves := "reserves"
+	if c.overrides.reservedCPUs {
+		reserves = "host override reserves"
+	}
+	return fmt.Sprintf("CPU %.0f%% now, %s with %s (leaves %.1f of %d CPUs free; %s %.1f CPUs)",
+		*m.CPU, about(cpu), p.with, free, m.CPUs, reserves, l.ReservedCPUs)
+}
+
+// reservedMemoryReason says why starting k would take free memory below ReservedMemoryBytes, as it
+// starts or at the peaks to come, or "".
+func (c *capacity) reservedMemoryReason(p projection) string {
+	l, m := c.limits, c.m
+	if l.ReservedMemoryBytes <= 0 || m.MemTotal <= 0 {
+		return ""
+	}
+	free := float64(m.MemTotal) - max(p.used, 0)
+	floor := float64(l.ReservedMemoryBytes)
+	reserves := fmt.Sprintf("reserves %.1f GiB", floor/(1<<30))
+	if c.overrides.reservedMemory {
+		reserves = "host override " + reserves
+	}
+	if steady := free - p.starts; steady < floor {
+		return fmt.Sprintf("memory %.1f GiB free now, about %.1f GiB free with %s (%s)",
+			max(free, 0)/(1<<30), max(steady, 0)/(1<<30), p.with, reserves)
+	}
+	if peak := free - p.starts - p.peak(); peak < floor {
+		return fmt.Sprintf("memory %.1f GiB free now, about %.1f GiB free %s (%s)",
+			max(free, 0)/(1<<30), max(peak, 0)/(1<<30), peaksWords(p.counted), reserves)
+	}
+	return ""
+}
+
+// memoryNeeds is the tail of a memory reason: what k needs and what the host holds for others.
+func (c *capacity) memoryNeeds(k candidate, p projection) string {
+	project := k.Repo
+	if project == "" {
+		project = "this run"
+	}
+	return fmt.Sprintf("; needs ~%.1f GiB for %s; %.1f GiB free (%.1f GiB held for active runs' starts and peaks)",
+		float64(k.Memory)/(1<<30), project, float64(c.m.MemMin)/(1<<30), (p.starts-p.kStart+p.othersPeak)/(1<<30))
 }
 
 // fitsHard checks only the non-bypassable per-host guardrails (host away, plus per-host
@@ -552,93 +587,29 @@ func (c *capacity) fitsHard(k candidate) string {
 	if c.away != "" {
 		return c.away
 	}
-	l, m := c.limits, c.m
-	if !c.overrides.hasHardGuardrails(l) {
+	l, f := c.limits, c.overrides
+	if !f.hasHardGuardrails(l) {
 		return ""
 	}
-	var started, active int
-	var usedBytes, starts, ownResident float64
-	var peaks []float64
-	usedBytes = float64(m.MemTotal - m.MemMin)
-	for _, r := range c.runs {
-		if r.ID == k.ID {
-			ownResident = float64(r.Resident)
-			continue
-		}
-		if r.Waiting {
-			usedBytes -= float64(r.ParkedResident)
-			continue
-		}
-		if !r.Active {
-			continue
-		}
-		active++
-		if r.Starting {
-			started++
-		}
-		headroom := float64(max(r.Estimate-r.Resident, 0))
-		if r.Reserving {
-			start := min(headroom, float64(finderMemory))
-			starts += start
-			headroom -= start
-		}
-		peaks = append(peaks, headroom)
-	}
+	p := c.project(k, false)
 	var why []string
-	if c.overrides.maxConcurrentRuns && l.MaxConcurrentRuns > 0 && active >= l.MaxConcurrentRuns {
-		why = append(why, fmt.Sprintf("concurrency %d of %d active runs (host override)", active, l.MaxConcurrentRuns))
+	if f.maxConcurrentRuns && l.MaxConcurrentRuns > 0 && p.active >= l.MaxConcurrentRuns {
+		why = append(why, c.concurrencyReason(p.active))
 	}
-	needsTelemetry := (c.overrides.reservedMemory && l.ReservedMemoryBytes > 0) || (c.overrides.reservedCPUs && l.ReservedCPUs > 0)
-	if needsTelemetry && c.hold != "" {
+	cpuFloor := f.reservedCPUs && l.ReservedCPUs > 0
+	memFloor := f.reservedMemory && l.ReservedMemoryBytes > 0
+	if (cpuFloor || memFloor) && c.hold != "" {
 		return c.hold
 	}
-	if !c.open && needsTelemetry {
-		kHeadroom := max(float64(k.Memory)-ownResident, 0)
-		kStart := min(kHeadroom, float64(finderMemory))
-		starts += kStart
-		with := "this one"
-		if started > 0 {
-			with = runsWord(started) + " starting and this one"
-		}
-		runs := float64(started + 1)
-		if c.overrides.reservedCPUs && l.ReservedCPUs > 0 && m.CPUs > 0 && m.CPU != nil {
-			p := *m.CPU + runs*c.cpuRun
-			freeCPUs := float64(m.CPUs) * max(0, 100-p) / 100
-			if freeCPUs < l.ReservedCPUs {
-				why = append(why, fmt.Sprintf("CPU %.0f%% now, %s with %s (leaves %.1f of %d CPUs free; host override reserves %.1f CPUs)",
-					*m.CPU, about(p), with, freeCPUs, m.CPUs, l.ReservedCPUs))
-			}
-		}
-		if c.overrides.reservedMemory && l.ReservedMemoryBytes > 0 && m.MemTotal > 0 {
-			usedClamped := max(usedBytes, 0)
-			freeNow := float64(m.MemTotal) - usedClamped
-			slices.SortFunc(peaks, func(a, b float64) int { return cmp.Compare(b, a) })
-			counted := peaks[:min(max(l.MemPeaks, 0), len(peaks))]
-			var othersPeak float64
-			for _, p := range counted {
-				othersPeak += p
-			}
-			peak := kHeadroom - kStart + othersPeak
-			steadyFree := freeNow - starts
-			peakFree := freeNow - starts - peak
-			floor := float64(l.ReservedMemoryBytes)
-			var reason string
-			switch {
-			case steadyFree < floor:
-				reason = fmt.Sprintf("memory %.1f GiB free now, about %.1f GiB free with %s (host override reserves %.1f GiB)",
-					max(freeNow, 0)/(1<<30), max(steadyFree, 0)/(1<<30), with, floor/(1<<30))
-			case peakFree < floor:
-				reason = fmt.Sprintf("memory %.1f GiB free now, about %.1f GiB free %s (host override reserves %.1f GiB)",
-					max(freeNow, 0)/(1<<30), max(peakFree, 0)/(1<<30), peaksWords(len(counted)), floor/(1<<30))
-			}
-			if reason != "" {
-				project := k.Repo
-				if project == "" {
-					project = "this run"
-				}
-				reason += fmt.Sprintf("; needs ~%.1f GiB for %s; %.1f GiB free (%.1f GiB held for active runs' starts and peaks)",
-					float64(k.Memory)/(1<<30), project, float64(m.MemMin)/(1<<30), (starts-kStart+othersPeak)/(1<<30))
+	if !c.open {
+		if cpuFloor {
+			if reason := c.reservedCPUsReason(p); reason != "" {
 				why = append(why, reason)
+			}
+		}
+		if memFloor {
+			if reason := c.reservedMemoryReason(p); reason != "" {
+				why = append(why, reason+c.memoryNeeds(k, p))
 			}
 		}
 	}
