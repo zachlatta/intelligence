@@ -63,10 +63,10 @@ func parseArtifact(s string) (Artifact, error) {
 	return a, nil
 }
 
-// busPostData checks a post's summary and artifacts. A post to grimm wakes the manager with its
+// busPostData checks a post's summary and artifacts. A post that wakes the manager carries its
 // summary in place of the body, so one over MaxUnsummarizedPost characters needs a summary: it is
 // refused with a hint rather than cut.
-func busPostData(to, summary string, artifacts []string, body string) (busData, error) {
+func busPostData(wakesManager bool, summary string, artifacts []string, body string) (busData, error) {
 	var d busData
 	d.Summary = strings.TrimSpace(summary)
 	if strings.ContainsAny(d.Summary, "\r\n") {
@@ -85,7 +85,7 @@ func busPostData(to, summary string, artifacts []string, body string) (busData, 
 		}
 		d.Artifacts = append(d.Artifacts, a)
 	}
-	if n := utf8.RuneCountInString(body); to == ManagerName && d.Summary == "" && n > MaxUnsummarizedPost {
+	if n := utf8.RuneCountInString(body); wakesManager && d.Summary == "" && n > MaxUnsummarizedPost {
 		return d, badRequest("this post to grimm is %d characters, over the %d that may go without a summary, and it was not posted. "+
 			"Add --summary \"<one line, at most %d characters>\": the manager's wakeup carries the summary and the full body stays on the bus (`%s show #N`). "+
 			"Point at files with --artifact PATH[@commit] (repeatable) rather than pasting them.",
@@ -105,9 +105,13 @@ func (s *Service) postRow(ctx context.Context, tx pgx.Tx, sess Session, sender, 
 
 // wakeDetail is what the manager's wakeup says about bus post #seq: the whole body when it is
 // short and has no summary, otherwise the summary, the artifacts and where the full body is.
-func wakeDetail(seq int64, sender, kind, body string, d busData) string {
+func wakeDetail(seq int64, sender, to, kind, body string, d busData) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Bus #%d from **%s** to you (%s): ", seq, sender, kind)
+	dest := "you"
+	if to != "" && to != ManagerName {
+		dest = to
+	}
+	fmt.Fprintf(&b, "Bus #%d from **%s** to %s (%s): ", seq, sender, dest, kind)
 	if d.Summary == "" {
 		b.WriteString(body)
 	} else {
@@ -123,6 +127,40 @@ func wakeDetail(seq int64, sender, kind, body string, d busData) string {
 		fmt.Fprintf(&b, "\n  Full (%d characters): `%s show #%d`", utf8.RuneCountInString(body), busCmd, seq)
 	}
 	return b.String()
+}
+
+// urgentThreadNotice formats a worker's question or blocker as an un-folded inline notice in the
+// human's thread, showing the kind, worker, bus id, summary/body and any artifacts.
+func urgentThreadNotice(seq int64, sender, kind, body string, d busData) string {
+	label := "Question"
+	if kind == "blocker" {
+		label = "Blocker"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "**%s** from **%s** (bus #%d): ", label, sender, seq)
+	if d.Summary == "" {
+		b.WriteString(body)
+	} else {
+		b.WriteString(d.Summary)
+	}
+	if len(d.Artifacts) > 0 {
+		b.WriteString("\nArtifacts:")
+		for _, a := range d.Artifacts {
+			b.WriteString(" `" + a.String() + "`")
+		}
+	}
+	if d.Summary != "" {
+		fmt.Fprintf(&b, "\nFull (%d characters): `%s show #%d`", utf8.RuneCountInString(body), busCmd, seq)
+	}
+	return b.String()
+}
+
+func urgentNoticeData(seq int64, sender, kind string) map[string]any {
+	data := map[string]any{"busId": seq, "kind": kind, "worker": sender}
+	if kind == "blocker" {
+		data["level"] = "error"
+	}
+	return data
 }
 
 // busMessageText is one bus message in full, as bus show and ctl result print it.

@@ -286,7 +286,7 @@ func (s *Service) fanout(ctx context.Context, tx pgx.Tx, sess Session, n int, re
 	}
 	var lines []string
 	for i, name := range planned {
-		role, t := "builder", fmt.Sprintf("Part %d of %d of a fan-out across %s. Split the work with your peers on the bus first (post your plan), then do your part.\n\n%s", i+1, n, strings.Join(planned, ", "), task)
+		role, t := "builder", fmt.Sprintf("Part %d of %d of a fan-out across %s. Coordinate with your peers on the bus if needed (plans are optional), then do your part.\n\n%s", i+1, n, strings.Join(planned, ", "), task)
 		if review && i == len(planned)-1 {
 			role, t = "reviewer", "Review the work of "+strings.Join(planned[:n], ", ")+" on this task when they post their results; report findings to grimm.\n\n"+task
 		}

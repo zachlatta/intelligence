@@ -463,11 +463,15 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 		kind = "chat"
 	}
 	switch kind {
-	case "chat", "handoff", "result", "question":
+	case "chat", "handoff", "question", "blocker", "result":
 	default:
-		return "", badRequest("--kind is chat, handoff, question or result")
+		return "", badRequest("--kind is chat, handoff, question, blocker or result")
 	}
-	d, err := busPostData(to, summary, artifacts, body)
+	if kind == "handoff" && (to == "all" || to == ManagerName) {
+		return "", badRequest("--kind handoff needs --to <worker> (use --kind result, question or blocker for grimm, or --kind chat for all)")
+	}
+	wakesManager := to == ManagerName || (to == "all" && isUrgentKind(kind) && sender != ManagerName)
+	d, err := busPostData(wakesManager, summary, artifacts, body)
 	if err != nil {
 		return "", err
 	}
@@ -483,6 +487,16 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 	out := fmt.Sprintf("posted #%d to %s", seq, to)
 	switch to {
 	case "all":
+		if isUrgentKind(kind) && sender != ManagerName {
+			if err := s.wakeKind(ctx, tx, sess, sender, kind, sender+" → all ("+kind+")",
+				wakeDetail(seq, sender, to, kind, body, d)); err != nil {
+				return "", err
+			}
+			if _, err := s.threadRow(ctx, tx, sess, "notice", sender,
+				urgentThreadNotice(seq, sender, kind, body, d), urgentNoticeData(seq, sender, kind)); err != nil {
+				return "", err
+			}
+		}
 	case ManagerName:
 		if kind == "result" {
 			if _, err := tx.Exec(ctx, `UPDATE grimm_workers SET result_posted = true WHERE session_id = $1 AND name = $2`, sess.ID, sender); err != nil {
@@ -490,8 +504,14 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 			}
 		}
 		if err := s.wakeKind(ctx, tx, sess, sender, kind, sender+" → grimm ("+kind+")",
-			wakeDetail(seq, sender, kind, body, d)); err != nil {
+			wakeDetail(seq, sender, to, kind, body, d)); err != nil {
 			return "", err
+		}
+		if isUrgentKind(kind) && sender != ManagerName {
+			if _, err := s.threadRow(ctx, tx, sess, "notice", sender,
+				urgentThreadNotice(seq, sender, kind, body, d), urgentNoticeData(seq, sender, kind)); err != nil {
+				return "", err
+			}
 		}
 	default:
 		w, err := worker(ctx, tx, sess.ID, to)
@@ -502,7 +522,11 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 			return "", badRequest("that is you")
 		}
 		body = withData(body, d)
-		text := fmt.Sprintf("[Grimm bus #%d: %s from %s]\n\n%s\n\n(Reply with `%s post --to %s --kind handoff - <<'EOF'`.)", seq, kind, sender, body, busCmd, sender)
+		replyKind := "handoff"
+		if sender == ManagerName {
+			replyKind = "chat"
+		}
+		text := fmt.Sprintf("[Grimm bus #%d: %s from %s]\n\n%s\n\n(Reply with `%s post --to %s --kind %s - <<'EOF'`.)", seq, kind, sender, body, busCmd, sender, replyKind)
 		cmdID, err := s.tell(ctx, tx, sess, w, text)
 		if err != nil {
 			return "", err

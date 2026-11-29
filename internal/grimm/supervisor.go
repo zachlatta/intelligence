@@ -901,6 +901,13 @@ type liveWorker struct {
 // keptKinds are bus kinds whose news always reaches the manager, even from an archived worker.
 var keptKinds = []string{"result", "question", "blocker"}
 
+// urgentKinds wake the manager immediately (skipping updateDebounce) and appear inline in the thread.
+var urgentKinds = []string{"question", "blocker"}
+
+func isUrgentKind(kind string) bool {
+	return kind == "question" || kind == "blocker"
+}
+
 func (s *Service) reconcileWorkers(ctx context.Context, tx pgx.Tx, sess Session) (bool, error) {
 	rows, err := tx.Query(ctx, `SELECT w.name, w.role, w.provider, w.model, w.status, w.agent_id, w.command_id::text,
 		w.resume_command_id::text, w.resume_attempts, w.seen_running, w.result_posted, w.turn_at, w.finished_at, w.seen_at,
@@ -1110,7 +1117,9 @@ func lastReply(ctx context.Context, tx pgx.Tx, host, agent string) (string, erro
 func (s *Service) flushUpdates(ctx context.Context, tx pgx.Tx, sess Session) (bool, time.Duration, error) {
 	var pending int
 	var newest *time.Time
-	if err := tx.QueryRow(ctx, `SELECT count(*), max(created_at) FROM grimm_wakeups WHERE session_id = $1 AND delivered_at IS NULL AND wakes_manager`, sess.ID).Scan(&pending, &newest); err != nil {
+	var urgent bool
+	if err := tx.QueryRow(ctx, `SELECT count(*), max(created_at), coalesce(bool_or(kind = ANY($2)), false)
+		FROM grimm_wakeups WHERE session_id = $1 AND delivered_at IS NULL AND wakes_manager`, sess.ID, urgentKinds).Scan(&pending, &newest, &urgent); err != nil {
 		return false, 0, err
 	}
 	if pending == 0 || newest == nil {
@@ -1120,9 +1129,11 @@ func (s *Service) flushUpdates(ctx context.Context, tx pgx.Tx, sess Session) (bo
 	if err != nil || !ok || m.Status != "live" || m.AgentID == "" {
 		return false, 0, err
 	}
-	debounce := updateDebounceFor(m.Provider)
-	if elapsed := s.now().Sub(*newest); elapsed < debounce {
-		return false, debounce - elapsed, nil
+	if !urgent {
+		debounce := updateDebounceFor(m.Provider)
+		if elapsed := s.now().Sub(*newest); elapsed < debounce {
+			return false, debounce - elapsed, nil
+		}
 	}
 	var agentStatus string
 	var busy bool

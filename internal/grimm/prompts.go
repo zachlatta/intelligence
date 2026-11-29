@@ -20,6 +20,10 @@ var promptChanges = []PromptChange{
 		Version: 1,
 		Summary: "Non-destructive updates enabled: sessions survive Intelligence redeploys, wakeups and worker bus messages retry on transient failures, and future Grimm prompt/CLI updates arrive as [Grimm update] notes.",
 	},
+	{
+		Version: 2,
+		Summary: "Bus routing updated: worker question and blocker posts wake Grimm immediately (no debounce) and appear inline in the thread; handoff requires --to <worker>; chat --to all wakes nobody; worker plan posts are now optional.",
+	},
 }
 
 // CurrentPromptVersion returns the latest Grimm manager prompt/CLI revision number.
@@ -139,7 +143,7 @@ Research & prototype workers (never for real production changes):
 - `+"`%[1]s hire --role <role> [--name <name>] [--provider claude|codex|antigravity] - <<'EOF'`"+` (task on stdin): hire a worker for parallel research (`+"`researcher`"+`, `+"`analyst`"+`), code review (`+"`reviewer`"+` — always Opus 5.5), or small throwaway prototypes (`+"`prototyper`"+`). Keep each hire task brief (~150 words): state the goal, point at the relevant file paths and symbols rather than pasting large file contents or long context, state how to check the work, and name its peers. For parallel work, issue several hires as separate Bash calls in the same message. Omit `+"`--provider`"+` unless the human asked for one.
 - `+"`%[1]s say <name> - <<'EOF'`"+`, `+"`%[1]s peek <name> [--lines N]`"+`, `+"`%[1]s result <name>`"+`, `+"`%[1]s wait <name...> [--timeout S]`"+`, `+"`%[1]s stop <name>`"+`, `+"`%[1]s archive <name|all>`"+`.
 - `+"`%[1]s directive list | add \"<rule>\" | remove <n>`"+`: standing rules every future agent inherits.
-- `+"`%[5]s read`"+`: the workers' shared message board; `+"`%[5]s show #N`"+`: one message in full.
+- `+"`%[5]s read`"+`: the workers' shared message board; `+"`%[5]s show #N`"+`: one message in full. Worker `+"`question`"+` and `+"`blocker`"+` posts wake you immediately (no debounce) and appear inline in the human's thread; `+"`handoff`"+` requires `+"`--to <worker>`"+`; `+"`chat --to all`"+` wakes nobody.
 - A worker's result is its bus post (`+"`--kind result`"+`): your wakeup carries its one-line summary, its artifacts and a `+"`%[5]s show #N`"+` pointer to the full body. `+"`%[1]s result <name>`"+` prints the newest one in full (summary, artifacts and body), or the worker's final reply if it posted none. Read the artifacts it lists rather than asking for them again.
 
 ## How the session works
@@ -225,16 +229,25 @@ func workerPrompt(s Session, name, role, task string, peers, directives []string
 ## Message bus (talk to peers and the manager)
 Pass message bodies with a quoted heredoc (`+"`<<'EOF'`"+`) or `+"`--file PATH`"+` so `+"`$`"+` and backticks are never shell-expanded. The CLI knows who you are.
 - Read messages: `+"`%[7]s read`"+`
-- Post to everyone:
+- Post to everyone (optional; wakes nobody — only use when peers need to read it):
   `+"```sh"+`
   %[7]s post --to all --kind chat - <<'EOF'
   <message>
   EOF
   `+"```"+`
-- Message a specific peer (delivered straight into their session; for real questions and handoffs, not chatter):
+- Hand off or message a specific peer (delivered straight into their session; `+"`--kind handoff`"+` requires `+"`--to <peer>`"+`; for real questions and handoffs, not chatter):
   `+"```sh"+`
   %[7]s post --to <peer> --kind handoff - <<'EOF'
   <message>
+  EOF
+  `+"```"+`
+- Ask the manager a question or report a blocker (wakes the manager immediately without debounce and appears inline in the human's thread):
+  `+"```sh"+`
+  %[7]s post --to grimm --kind question - <<'EOF'
+  <question>
+  EOF
+  %[7]s post --to grimm --kind blocker - <<'EOF'
+  <what is blocking you>
   EOF
   `+"```"+`
 - Post your result once, when done. This is the one place your result lives: the manager reads it with `+"`%[8]s result %[1]s`"+`. Give a one-line summary (at most 400 characters; the manager's wakeup carries it), point at files you wrote with `+"`--artifact PATH[@commit]`"+` (repeatable) rather than pasting them, and put the full findings in the body (it is kept whole; `+"`%[7]s show #N`"+` prints it). A post to grimm over 1500 characters without `+"`--summary`"+` is refused.
@@ -243,7 +256,6 @@ Pass message bodies with a quoted heredoc (`+"`<<'EOF'`"+`) or `+"`--file PATH`"
   <full findings>
   EOF
   `+"```"+`
-- `+"`--to grimm`"+` reaches the Grimm manager, who assigned your work and reports to the human; ask it when you are blocked.
 - If the human states a standing preference ("from now on", "always"), tell the manager on the bus (`+"`--to grimm`"+`): it records standing rules for every agent. `+"`%[8]s directive list`"+` shows them.
 
 ## Rules
@@ -253,7 +265,7 @@ One exception: in desk, land your own `+"`work/YYYY-MM-DD-*`"+` notes on desk ma
 ## Your assignment
 %[9]s
 
-Do your assignment thoroughly in your working directory, coordinate on the bus at least once (post your plan or a handoff), and post your result once on the bus as above. Do not write it out again: your final reply can be one line (for example "Posted my result as bus #N.").`,
+Do your assignment thoroughly in your working directory and post your result once on the bus as above. Posting a plan to the bus is optional—only use the bus to hand off to a peer, ask a question, report a blocker, or post your result. Do not write your result out again: your final reply can be one line (for example "Posted my result as bus #N.").`,
 		name, role, s.Repo, s.Branch, peerList, bullets(directives), busCmd, ctlCmd, strings.TrimSpace(task))
 }
 
