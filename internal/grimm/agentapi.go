@@ -34,7 +34,7 @@ type Call struct {
 	Host           string   `json:"host"`                // workflow request
 	Replaces       string   `json:"replaces"`            // workflow request --replaces
 	Repo           string   `json:"repo"`                // workflow request --repo
-	Reason         string   `json:"reason"`              // workflow withdraw --reason / cancel --why
+	Reason         string   `json:"reason"`              // workflow withdraw --reason / cancel --why / steer --reason
 	Since          int64    `json:"since"`               // workflow events --since
 	Agent          string   `json:"agent"`               // workflow peek --agent
 	Note           string   `json:"note"`                // workflow prefill --note
@@ -42,6 +42,8 @@ type Call struct {
 	After          []string `json:"after"`               // workflow request --after (repeatable)
 	AfterCondition string   `json:"afterCondition"`      // workflow request --after-condition
 	All            bool     `json:"all,omitempty"`       // workflow list --all
+	Budget         int      `json:"budget,omitempty"`    // hire --budget: hires the new worker's subtree may make
+	Tree           bool     `json:"tree,omitempty"`      // stop --tree: its sub-workers' turns too
 }
 
 // Caller is who an agent call is from.
@@ -68,9 +70,6 @@ func whoIs(ctx context.Context, tx pgx.Tx, account int64, host, agent string) (C
 	}
 	return c, err
 }
-
-// managerVerbs are what only the manager may do.
-var managerVerbs = map[string]bool{"hire": true, "say": true, "stop": true, "archive": true, "wait": true, "peek": true, "result": true}
 
 // AgentCall runs an agent's command and returns what it prints.
 func (s *Service) AgentCall(ctx context.Context, changes *fleet.Changes, account int64, host, agent string, c Call) (string, error) {
@@ -99,6 +98,12 @@ func (s *Service) AgentCall(ctx context.Context, changes *fleet.Changes, account
 			return s.refuseGrimmWorkflowAction(ctx, account, host, agent, c.Args[0])
 		case "cancel":
 			return s.cancelWorkflow(ctx, account, host, agent, c)
+		case "track":
+			return s.trackWorkflow(ctx, account, host, agent, c)
+		case "untrack":
+			return s.untrackWorkflow(ctx, account, host, agent, c)
+		case "steer":
+			return s.steerWorkflow(ctx, account, host, agent, c)
 		}
 	}
 	var out string
@@ -114,8 +119,15 @@ func (s *Service) AgentCall(ctx context.Context, changes *fleet.Changes, account
 		if c.Verb == "directive" && len(c.Args) > 0 && c.Args[0] != "list" && who.Role != "manager" {
 			return refuse(403, "only the Grimm manager changes directives; ask it on the bus (--to grimm)")
 		}
-		if managerVerbs[c.Verb] && who.Role != "manager" {
-			return refuse(403, "only the Grimm manager can %s; post to grimm on the bus instead", c.Verb)
+		if !(c.Verb == "archive" && len(c.Args) > 0 && c.Args[0] == "all") { // a worker's "all" is its own subtree
+			if err := authorize(ctx, tx, sess.ID, who, c.Verb, func() string {
+				if len(c.Args) > 0 {
+					return c.Args[0]
+				}
+				return ""
+			}()); err != nil {
+				return err
+			}
 		}
 		sender := who.Name
 		arg := func(i int) string {
@@ -133,14 +145,22 @@ func (s *Service) AgentCall(ctx context.Context, changes *fleet.Changes, account
 			out, err = roster(ctx, tx, sess.ID)
 			return err
 		case "hire":
-			w, _, err := s.hire(ctx, tx, sess, Hire{Role: c.Role, Name: c.Name, Provider: c.Provider, Task: c.Text}, sender)
+			h := Hire{Role: c.Role, Name: c.Name, Provider: c.Provider, Task: c.Text, Budget: c.Budget}
+			if who.Role != "manager" {
+				h.Parent = who.Name
+			}
+			w, _, err := s.hire(ctx, tx, sess, h, sender)
 			out = HiredLine(w)
 			return err
 		case "say":
 			if arg(0) == "" {
 				return badRequest("say needs a worker's name")
 			}
-			out, err = s.say(ctx, tx, sess, "manager", arg(0), c.Text)
+			from := "manager"
+			if who.Role != "manager" {
+				from = who.Name
+			}
+			out, err = s.say(ctx, tx, sess, from, arg(0), c.Text)
 			return err
 		case "peek":
 			w, err := worker(ctx, tx, sess.ID, arg(0))
@@ -160,17 +180,23 @@ func (s *Service) AgentCall(ctx context.Context, changes *fleet.Changes, account
 			out, err = workerResult(ctx, tx, sess.ID, w)
 			return err
 		case "stop":
-			out, err = s.stop(ctx, tx, sess, sender, arg(0))
+			out, err = s.stopTree(ctx, tx, sess, sender, arg(0), c.Tree)
 			return err
 		case "archive":
 			target := arg(0)
 			if target == "" {
 				return badRequest("archive needs a worker's name, or all")
 			}
-			if target == "all" {
-				target = ""
+			var names []string
+			var err error
+			switch {
+			case target == "all" && who.Role != "manager":
+				names, err = s.archiveTree(ctx, tx, sess, who.Name, false, sender, false)
+			case target == "all":
+				names, err = s.archiveWorkers(ctx, tx, sess, "", sender)
+			default:
+				names, err = s.archiveWorkers(ctx, tx, sess, target, sender)
 			}
-			names, err := s.archiveWorkers(ctx, tx, sess, target, sender)
 			out = "archived: " + strings.Join(names, ", ")
 			if len(names) == 0 {
 				out = "archived: (none)"
@@ -217,7 +243,7 @@ func (s *Service) AgentCall(ctx context.Context, changes *fleet.Changes, account
 			case "peek":
 				out, err = workflowPeekText(ctx, tx, sess.ID, arg(1), c.Agent, c.Lines)
 			default:
-				return badRequest("workflow catalog | request | withdraw | prefill | attach | list [--all] | needs-you | status | events | peek | input | cancel")
+				return badRequest("workflow catalog | request | withdraw | prefill | attach | list [--all] | needs-you | status | events | peek | input | track | untrack | steer | cancel")
 			}
 			return err
 		case "bus-read":
@@ -256,15 +282,29 @@ func (s *Service) wait(ctx context.Context, changes *fleet.Changes, account int6
 	}
 	timeout = min(timeout, MaxWait)
 	var who Caller
+	names := c.Args
 	if err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		var err error
 		who, err = whoIs(ctx, tx, account, host, agent)
-		if err == nil && who.Role != "manager" {
-			err = refuse(403, "only the Grimm manager can wait")
+		if err != nil || who.Role == "manager" {
+			return err
 		}
-		return err
+		// a worker waits on its own sub-workers: those named, or with none, its live children
+		if len(names) == 0 {
+			names, err = liveChildren(ctx, tx, who.Session, who.Name)
+			return err
+		}
+		for _, n := range names {
+			if err := authorize(ctx, tx, who.Session, who, "wait", n); err != nil {
+				return err
+			}
+		}
+		return nil
 	}); err != nil {
 		return "", err
+	}
+	if who.Role != "manager" && len(names) == 0 {
+		return "you have no live sub-workers", nil
 	}
 	var wakeCh <-chan struct{}
 	if changes != nil {
@@ -277,7 +317,7 @@ func (s *Service) wait(ctx context.Context, changes *fleet.Changes, account int6
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
 	for {
-		busy, summary, err := s.waitState(ctx, who.Session, c.Args)
+		busy, summary, err := s.waitState(ctx, who.Session, names)
 		if err != nil {
 			return "", err
 		}

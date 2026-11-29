@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"net/http"
+	"strconv"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -30,6 +31,33 @@ func (a *app) grimmWorkflowRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/grimm/sessions/{id}/workflow-requests/{pid}/input", a.write(a.grimmWorkflowInput))
 	mux.HandleFunc("PUT /api/grimm/sessions/{id}/workflow-requests/{pid}", a.write(a.grimmWorkflowEdit))
 	mux.HandleFunc("POST /api/grimm/sessions/{id}/workflow-prefills/{prefillId}/dismiss", a.write(a.grimmWorkflowPrefillDismiss))
+	mux.HandleFunc("POST /api/grimm/sessions/{id}/run-links/{lid}/approve", a.write(a.grimmRunLinkDecide(true)))
+	mux.HandleFunc("POST /api/grimm/sessions/{id}/run-links/{lid}/deny", a.write(a.grimmRunLinkDecide(false)))
+}
+
+// grimmRunLinkDecide is POST /api/grimm/sessions/{id}/run-links/{lid}/approve|deny {}.
+// Browser-session only (a.write): the human approves or denies a Grimm session's request to steer
+// a workflow run it did not propose. Grimm's agents reach the server with a host key, never a
+// browser session, so they cannot decide it.
+func (a *app) grimmRunLinkDecide(approve bool) func(v viewer) http.HandlerFunc {
+	return func(v viewer) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			var req struct{}
+			if !decodeGrimm(w, r, &req) {
+				return
+			}
+			lid, err := strconv.ParseInt(r.PathValue("lid"), 10, 64)
+			if err != nil || lid <= 0 {
+				grimmError(w, &grimm.Error{Status: http.StatusNotFound, Msg: "no such steer request in this session"})
+				return
+			}
+			if err := a.grimm.DecideRunLink(r.Context(), v.acct.ID, r.PathValue("id"), lid, approve); err != nil {
+				grimmError(w, err)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}
 }
 
 // grimmWorkflowInput is POST /api/grimm/sessions/{id}/workflow-requests/{pid}/input {"input": "..."}.
@@ -114,11 +142,7 @@ func (a *app) notifyGrimmProposal(ctx context.Context, proposalID string) {
 // grimmFollowWorkflowRuns subscribes to fleet.WorkflowRunTopic for each started run linked or
 // attached to session id so the Grimm SSE stream updates live as the workflow run progresses.
 func (a *app) grimmFollowWorkflowRuns(ctx context.Context, p *pgxpool.Pool, sessionID string, subs map[string]func(), out chan struct{}) error {
-	rows, err := p.Query(ctx, `SELECT DISTINCT run_id::text FROM grimm_session_workflow_items WHERE session_id = $1 AND run_id IS NOT NULL`, sessionID)
-	if err != nil {
-		return err
-	}
-	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	ids, err := grimmFollowedRunIDs(ctx, p, sessionID)
 	if err != nil {
 		return err
 	}
@@ -134,9 +158,19 @@ func (a *app) grimmFollowWorkflowRuns(ctx context.Context, p *pgxpool.Pool, sess
 	return nil
 }
 
-// grimmSendWorkflowRuns reads the session's grimm_session_workflow_items rows (both session
-// requests and attached external account items) through the viewer's read-only pool and pushes
-// a `workflow_runs` SSE event when anything changed.
+// grimmFollowedRunIDs are the started runs the session's page follows live: those of
+// grimm_session_workflow_items, which leaves out runs the session tracked and then released.
+func grimmFollowedRunIDs(ctx context.Context, p *pgxpool.Pool, sessionID string) ([]string, error) {
+	rows, err := p.Query(ctx, `SELECT DISTINCT run_id::text FROM grimm_session_workflow_items WHERE session_id = $1 AND run_id IS NOT NULL`, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+// grimmSendWorkflowRuns reads the session's grimm_session_workflow_items rows (its own requests,
+// the runs it tracks or steers, and attached external account items) through the viewer's
+// read-only pool and pushes a `workflow_runs` SSE event when anything changed.
 func grimmSendWorkflowRuns(ctx context.Context, p *pgxpool.Pool, w http.ResponseWriter, flusher http.Flusher, sessionID, eventID string, last *string) error {
 	items, err := grimmJSON(ctx, p, `SELECT to_jsonb(r) FROM grimm_session_workflow_items r WHERE r.session_id = $1 ORDER BY r.created_at`, sessionID)
 	if err != nil {

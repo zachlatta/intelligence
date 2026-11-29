@@ -1,5 +1,21 @@
 [
   {
+    "id": "grimm-worker-trees",
+    "released": "2026-11-29",
+    "title": "Grimm worker trees: workers that hire their own sub-workers",
+    "summary": "Grimm can now give a worker a hire budget (ctl hire --budget N) so it can split a broad task across its own sub-workers. Their results wake that worker instead of the manager, and it reports one combined result. A waiting parent is not auto-archived while its sub-workers run, and archiving it archives them too. The Team tab shows the team as a tree: each worker's sub-workers are indented under it in a section you can collapse.",
+    "media": "grimm-worker-trees.gif",
+    "mediaAlt": "A local demo of the Grimm Team tab showing auth-lead (idle) with 3 sub-workers indented under it, api-review, and docs-lead with 1 sub-worker; the auth-lead subtree collapses to a 3 sub-workers · 2 working line and expands again."
+  },
+  {
+    "id": "grimm-track-and-steer-runs",
+    "released": "2026-11-29",
+    "title": "Grimm can follow, and with your approval steer, runs it did not start",
+    "summary": "A Grimm session can now track any workflow run, even one started from the board, a trigger or another session: it gets the run's updates and can draft answers for its asks, read-only (attaching still only puts an item's buttons in the chat). To send a run input or cancel it, Grimm asks first: a Steer card in the chat (and in Needs you) has Approve steering and Deny. Approving hands the run over from whichever session steered it; that session keeps tracking it read-only.",
+    "media": "grimm-steer-runs.gif",
+    "mediaAlt": "A local Grimm session on host-1 showing a Steer card for a Factory Task run with the reason, a note that the Login fix session steers it now, and Approve steering and Deny buttons; clicking Approve steering turns the card to Approved and the Workflows panel tag from Steer pending to Steering."
+  },
+  {
     "id": "host-admission-overrides",
     "released": "2026-11-29",
     "title": "Per-host queue admission overrides and reserved headroom floors",

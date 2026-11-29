@@ -163,7 +163,7 @@ func resolveLinkedProposal(ctx context.Context, tx pgx.Tx, sessionID, ref string
 	}
 	err = tx.QueryRow(ctx, `SELECT proposal_id::text, workflow_name
 		FROM grimm_workflow_run_status
-		WHERE session_id = $1 AND (proposal_id::text = $2 OR proposal_id::text LIKE $2 || '%')
+		WHERE session_id = $1 AND proposal_id IS NOT NULL AND (proposal_id::text = $2 OR proposal_id::text LIKE $2 || '%')
 		ORDER BY created_at DESC LIMIT 1`, sessionID, ref).Scan(&proposalID, &wfName)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", "", refuse(404, "no workflow proposal matching %q linked to this session", ref)
@@ -171,29 +171,54 @@ func resolveLinkedProposal(ctx context.Context, tx pgx.Tx, sessionID, ref string
 	return proposalID, wfName, err
 }
 
-// resolveLinkedRun finds a started workflow run linked to sessionID by run UUID/prefix or proposal UUID/prefix.
-func resolveLinkedRun(ctx context.Context, tx pgx.Tx, sessionID, ref string) (runID, proposalID, wfName, host string, err error) {
+// resolveSessionRun finds a started workflow run the session can read (its own request's, or one
+// it tracks or asked to steer, until released) by run UUID/prefix or proposal UUID/prefix.
+func resolveSessionRun(ctx context.Context, tx pgx.Tx, sessionID, ref string) (runLink, error) {
 	ref = strings.TrimSpace(ref)
+	var l runLink
 	if ref == "" {
-		return "", "", "", "", badRequest("workflow run id is required")
+		return l, badRequest("workflow run id is required")
 	}
-	err = tx.QueryRow(ctx, `SELECT coalesce(run_id::text, ''), proposal_id::text, workflow_name, host
+	err := tx.QueryRow(ctx, `SELECT link_id, coalesce(proposal_id::text, ''), coalesce(run_id::text, ''), workflow_name, host,
+		mode, link_status, can_steer, run_status,
+		coalesce(steer_holder_session_id::text, ''), steer_holder_title, coalesce(steer_holder_mode, '')
 		FROM grimm_workflow_run_status
-		WHERE session_id = $1 AND (
+		WHERE session_id = $1 AND `+linkReadable+` AND (
 			run_id::text = $2 OR run_id::text LIKE $2 || '%'
 			OR proposal_id::text = $2 OR proposal_id::text LIKE $2 || '%'
 		)
-		ORDER BY created_at DESC LIMIT 1`, sessionID, ref).Scan(&runID, &proposalID, &wfName, &host)
+		ORDER BY created_at DESC LIMIT 1`, sessionID, ref).Scan(
+		&l.ID, &l.ProposalID, &l.RunID, &l.WfName, &l.Host, &l.Mode, &l.Status, &l.CanSteer, &l.RunStatus,
+		&l.HolderID, &l.HolderName, &l.HolderMode)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", "", "", "", refuse(404, "no workflow run matching %q linked to this session", ref)
+		return l, refuse(404, "no workflow run matching %q linked to this session (`%s workflow track <run>` links one it did not request)", ref, ctlCmd)
 	}
 	if err != nil {
-		return "", "", "", "", err
+		return l, err
 	}
-	if runID == "" {
-		return "", "", "", "", conflict("workflow proposal %s has not started a run yet", shortID(proposalID))
+	if l.RunID == "" {
+		return l, conflict("workflow proposal %s has not started a run yet", shortID(l.ProposalID))
 	}
-	return runID, proposalID, wfName, host, nil
+	return l, nil
+}
+
+// resolveLinkedRun is resolveSessionRun's run, proposal (empty for a tracked run), workflow and host.
+func resolveLinkedRun(ctx context.Context, tx pgx.Tx, sessionID, ref string) (runID, proposalID, wfName, host string, err error) {
+	l, err := resolveSessionRun(ctx, tx, sessionID, ref)
+	return l.RunID, l.ProposalID, l.WfName, l.Host, err
+}
+
+// steerRefusal is why a session that does not steer run l may not send it input or cancel it.
+func steerRefusal(l runLink, action string) error {
+	run := shortID(l.RunID)
+	switch {
+	case l.Mode == "steer" && l.Status == "pending":
+		return refuse(403, "cannot %s run %s yet: this session's steer request is pending the human's approval in the chat", action, run)
+	case l.HolderID != "":
+		return refuse(403, "cannot %s run %s: this session tracks it read-only and another session (%s) steers it; `%s workflow steer %s --reason \"<why>\"` asks the human to hand it over", action, run, holderLabel(l), ctlCmd, run)
+	default:
+		return refuse(403, "cannot %s run %s: this session tracks it read-only; `%s workflow steer %s --reason \"<why>\"` asks the human to let it steer", action, run, ctlCmd, run)
+	}
 }
 
 func defaultWorkflowSummary(wfName, input string) string {
@@ -455,10 +480,14 @@ func (s *Service) inputWorkflow(ctx context.Context, account int64, host, agent 
 		if err != nil {
 			return err
 		}
-		runID, propID, wfName, _, err = resolveLinkedRun(ctx, tx, sess.ID, c.Args[1])
+		l, err := resolveSessionRun(ctx, tx, sess.ID, c.Args[1])
 		if err != nil {
 			return err
 		}
+		if !l.CanSteer {
+			return steerRefusal(l, "send input to")
+		}
+		runID, propID, wfName = l.RunID, l.ProposalID, l.WfName
 		var sent int
 		if err := tx.QueryRow(ctx, `SELECT count(*) FROM workflow_run_events
 			WHERE run_id = $1 AND grimm_session_id = $2 AND kind = 'input'
@@ -503,7 +532,7 @@ func (s *Service) refuseGrimmWorkflowAction(ctx context.Context, account int64, 
 	}); err != nil {
 		return "", err
 	}
-	return "", refuse(403, "Grimm cannot %s workflow proposals or asks directly; only the human can act in the browser (use `%s workflow prefill` to suggest edits or draft an answer)", action, ctlCmd)
+	return "", refuse(403, "Grimm cannot %s workflow proposals, asks or steer requests directly; only the human can act in the browser (use `%s workflow prefill` to suggest edits or draft an answer)", action, ctlCmd)
 }
 
 // accountWorkflowItem describes a workflow proposal or workflow run belonging to an account,
@@ -630,8 +659,21 @@ func resolveAccountWorkflowItem(ctx context.Context, tx pgx.Tx, account int64, r
 }
 
 // ensureSessionAttachment records a grimm_workflow_attachments row when an external item
-// (not already in grimm_workflow_runs for sess.ID) is attached or prefilled in sess.
+// (not already in grimm_workflow_runs for sess.ID) is attached or prefilled in sess. A run the
+// session requested, tracks or steers is its own item already, so it gets no attachment.
 func ensureSessionAttachment(ctx context.Context, tx pgx.Tx, sess Session, agent, propID, runID string) error {
+	if runID != "" {
+		var linked bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM grimm_workflow_runs g
+			LEFT JOIN workflow_proposals p ON p.id = g.proposal_id
+			WHERE g.session_id = $1 AND coalesce(g.run_id, p.started_run_id) = $2
+			  AND (g.mode = 'requested' OR g.link_status <> 'released'))`, sess.ID, runID).Scan(&linked); err != nil {
+			return err
+		}
+		if linked {
+			return nil
+		}
+	}
 	if propID != "" {
 		var owned bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM grimm_workflow_runs WHERE session_id = $1 AND proposal_id = $2)`, sess.ID, propID).Scan(&owned); err != nil {
@@ -826,7 +868,7 @@ func (s *Service) prefillWorkflow(ctx context.Context, account int64, host, agen
 // approvals/replies/sign-offs/secrets stay human-only).
 func (s *Service) attachWorkflow(ctx context.Context, account int64, host, agent string, c Call) (string, error) {
 	if len(c.Args) == 0 {
-		return "", badRequest("attach needs at least one proposal or run id")
+		return "", badRequest("attach needs at least one proposal, run or steer link id")
 	}
 	if len(c.Args) > 10 {
 		return "", badRequest("attach accepts at most 10 ids at once")
@@ -857,6 +899,41 @@ func (s *Service) attachWorkflow(ctx context.Context, account int64, host, agent
 		for _, rawRef := range c.Args {
 			ref := strings.TrimSpace(rawRef)
 			if ref == "" {
+				continue
+			}
+			// This session's pending steer request (by link id or run id) re-posts its Approve/Deny card.
+			l, reason, ok, err := pendingSteerLink(ctx, tx, sess.ID, ref)
+			if err != nil {
+				return err
+			}
+			if ok {
+				key := l.ProposalID
+				if key == "" {
+					key = l.RunID
+				}
+				if seenKey["steer:"+key] {
+					continue
+				}
+				seenKey["steer:"+key] = true
+				payload := map[string]any{
+					"itemKey":      key,
+					"linkId":       l.ID,
+					"runId":        l.RunID,
+					"workflowName": l.WfName,
+					"targetKind":   "steer",
+					"reason":       reason,
+				}
+				if l.ProposalID != "" {
+					payload["proposalId"] = l.ProposalID
+				}
+				if l.HolderID != "" {
+					payload["holderSessionId"] = l.HolderID
+					payload["holderTitle"] = l.HolderName
+				}
+				if _, err := threadRow(ctx, tx, sess, "workflow_attach", ManagerName, note, payload); err != nil {
+					return err
+				}
+				lines = append(lines, fmt.Sprintf("attached inline action for pending steer request %d for run %s (%s)", l.ID, shortID(l.RunID), l.WfName))
 				continue
 			}
 			m, err := resolveAccountWorkflowItem(ctx, tx, sess.Account, ref)
@@ -939,6 +1016,7 @@ func (s *Service) cancelWorkflow(ctx context.Context, account int64, host, agent
 	}
 	var sess Session
 	var runID, propID, wfName string
+	var linkID int64
 	if err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		who, err := whoIs(ctx, tx, account, host, agent)
 		if err != nil {
@@ -951,8 +1029,15 @@ func (s *Service) cancelWorkflow(ctx context.Context, account int64, host, agent
 		if err != nil {
 			return err
 		}
-		runID, propID, wfName, _, err = resolveLinkedRun(ctx, tx, sess.ID, c.Args[1])
-		return err
+		l, err := resolveSessionRun(ctx, tx, sess.ID, c.Args[1])
+		if err != nil {
+			return err
+		}
+		if !l.CanSteer {
+			return steerRefusal(l, "cancel")
+		}
+		runID, propID, wfName, linkID = l.RunID, l.ProposalID, l.WfName, l.ID
+		return nil
 	}); err != nil {
 		return "", err
 	}
@@ -965,7 +1050,7 @@ func (s *Service) cancelWorkflow(ctx context.Context, account int64, host, agent
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE grimm_workflow_runs SET last_run_status = 'canceled' WHERE proposal_id = $1 AND session_id = $2`, propID, locked.ID); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE grimm_workflow_runs SET last_run_status = 'canceled' WHERE id = $1 AND session_id = $2`, linkID, locked.ID); err != nil {
 			return err
 		}
 		if err := event(ctx, tx, locked, ManagerName, "workflow_canceled", "info",
@@ -1230,21 +1315,26 @@ func workflowCatalogText(ctx context.Context, tx pgx.Tx, account int64) (string,
 }
 
 func workflowListText(ctx context.Context, tx pgx.Tx, sessionID string) (string, error) {
-	rows, err := tx.Query(ctx, `SELECT proposal_id::text, workflow_name, host, proposal_status,
-		coalesce(run_id::text, ''), run_status, run_step, step_count, step_title
-		FROM grimm_workflow_run_status WHERE session_id = $1 ORDER BY created_at`, sessionID)
+	rows, err := tx.Query(ctx, `SELECT coalesce(proposal_id::text, ''), workflow_name, host, proposal_status,
+		coalesce(run_id::text, ''), run_status, run_step, step_count, step_title, mode, link_status
+		FROM grimm_workflow_run_status WHERE session_id = $1 AND `+linkReadable+` ORDER BY created_at`, sessionID)
 	if err != nil {
 		return "", err
 	}
 	defer rows.Close()
 	var lines []string
 	for rows.Next() {
-		var pid, wfName, host, pStatus, runID, rStatus, stepTitle string
+		var pid, wfName, host, pStatus, runID, rStatus, stepTitle, mode, linkStatus string
 		var step, stepCount int
-		if err := rows.Scan(&pid, &wfName, &host, &pStatus, &runID, &rStatus, &step, &stepCount, &stepTitle); err != nil {
+		if err := rows.Scan(&pid, &wfName, &host, &pStatus, &runID, &rStatus, &step, &stepCount, &stepTitle, &mode, &linkStatus); err != nil {
 			return "", err
 		}
-		line := fmt.Sprintf("%s  %s (%s)  proposal=%s", shortID(pid), wfName, host, pStatus)
+		var line string
+		if pid != "" {
+			line = fmt.Sprintf("%s  %s (%s)  proposal=%s", shortID(pid), wfName, host, pStatus)
+		} else {
+			line = fmt.Sprintf("%s  %s (%s)", shortID(runID), wfName, host)
+		}
 		if runID != "" {
 			line += fmt.Sprintf("  run=%s status=%s", shortID(runID), rStatus)
 			if step >= 0 && stepCount > 0 {
@@ -1253,6 +1343,9 @@ func workflowListText(ctx context.Context, tx pgx.Tx, sessionID string) (string,
 					line += " (" + stepTitle + ")"
 				}
 			}
+		}
+		if mode != "requested" || linkStatus != "active" {
+			line += fmt.Sprintf("  link=%s/%s", mode, linkStatus)
 		}
 		lines = append(lines, line)
 	}
@@ -1365,13 +1458,15 @@ func workflowStatusText(ctx context.Context, tx pgx.Tx, sessionID, target string
 		return "", badRequest("workflow status needs a proposal or run id")
 	}
 	var pid, wfName, host, summary, input, pStatus, runID, rStatus, stepTitle, stepKind, note, rErr, waitingOn, queueReason, askKind, doneSummary string
+	var mode, linkStatus, holderID, holderTitle string
 	var step, stepCount int
 	var stepsRaw, delivRaw []byte
-	err := tx.QueryRow(ctx, `SELECT proposal_id::text, workflow_name, host, summary, input, proposal_status,
+	err := tx.QueryRow(ctx, `SELECT coalesce(proposal_id::text, ''), workflow_name, host, summary, input, proposal_status,
 		coalesce(run_id::text, ''), run_status, run_step, step_count, step_title, step_kind,
-		run_note, run_error, waiting_on, steps, queue_reason, ask_kind, done_summary, deliverables
+		run_note, run_error, waiting_on, steps, queue_reason, ask_kind, done_summary, deliverables,
+		mode, link_status, coalesce(steer_holder_session_id::text, ''), steer_holder_title
 		FROM grimm_workflow_run_status
-		WHERE session_id = $1 AND (
+		WHERE session_id = $1 AND `+linkReadable+` AND (
 			proposal_id::text = $2 OR proposal_id::text LIKE $2 || '%'
 			OR run_id::text = $2 OR run_id::text LIKE $2 || '%'
 		)
@@ -1379,6 +1474,7 @@ func workflowStatusText(ctx context.Context, tx pgx.Tx, sessionID, target string
 		&pid, &wfName, &host, &summary, &input, &pStatus,
 		&runID, &rStatus, &step, &stepCount, &stepTitle, &stepKind,
 		&note, &rErr, &waitingOn, &stepsRaw, &queueReason, &askKind, &doneSummary, &delivRaw,
+		&mode, &linkStatus, &holderID, &holderTitle,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", refuse(404, "no workflow request or run matching %q in this session", target)
@@ -1388,7 +1484,14 @@ func workflowStatusText(ctx context.Context, tx pgx.Tx, sessionID, target string
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Workflow: %s (%s)\n", wfName, host)
-	fmt.Fprintf(&b, "Proposal: %s (%s)\n", pid, pStatus)
+	if pid != "" {
+		fmt.Fprintf(&b, "Proposal: %s (%s)\n", pid, pStatus)
+	}
+	fmt.Fprintf(&b, "Link:     %s", linkLabel(mode, linkStatus))
+	if holderID != "" {
+		fmt.Fprintf(&b, "; steered by %s", holderLabel(runLink{HolderID: holderID, HolderName: holderTitle}))
+	}
+	b.WriteByte('\n')
 	if summary != "" {
 		fmt.Fprintf(&b, "Summary:  %s\n", summary)
 	}
@@ -1625,6 +1728,8 @@ func queueCategoryLabel(cat string) string {
 		return "CPU"
 	case "load":
 		return "load"
+	case "concurrency":
+		return "concurrency"
 	case "queue_ahead":
 		return "runs ahead in queue"
 	case "host_away":
@@ -1636,6 +1741,9 @@ func queueCategoryLabel(cat string) string {
 	case "other":
 		return "capacity"
 	default:
+		if !strings.Contains(cat, "+") {
+			return cat
+		}
 		parts := strings.Split(cat, "+")
 		for i, p := range parts {
 			parts[i] = queueCategoryLabel(p)
@@ -1664,20 +1772,22 @@ func formatWaitDuration(d time.Duration) string {
 // milestones, updating grimm_workflow_runs and queueing debounced "[Grimm update]" wakeups for
 // actionable events while folding routine transitions into the next real wakeup.
 func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Session) (bool, error) {
-	rows, err := tx.Query(ctx, `SELECT g.proposal_id::text, g.last_proposal_status, g.last_run_status, g.last_run_step, g.last_run_note,
+	rows, err := tx.Query(ctx, `SELECT g.id, g.run_id IS NULL, coalesce(g.proposal_id::text, ''), g.last_proposal_status, g.last_run_status, g.last_run_step, g.last_run_note,
 		g.last_queue_reason, g.last_queue_category, g.queued_since, g.last_queue_notified_at, g.last_back_event_id, g.last_ask_event_id,
 		s.workflow_name, s.proposal_status, s.reject_reason, coalesce(s.run_id::text, ''), s.run_status, s.run_step, s.step_count, s.step_title, s.step_kind, s.require_human_signoff,
 		s.run_note, s.run_error, s.waiting_on,
 		s.queue_reason, s.ask_kind, s.ask_event_id, s.last_back_event_id, s.last_back_reason, s.last_back_step, s.last_back_to_step,
 		s.done_summary, s.deliverables
 		FROM grimm_workflow_runs g
-		JOIN grimm_workflow_run_status s ON s.proposal_id = g.proposal_id
-		WHERE g.session_id = $1
-		ORDER BY g.created_at`, sess.ID)
+		JOIN grimm_workflow_run_status s ON s.link_id = g.id
+		WHERE g.session_id = $1 AND g.link_status <> 'released'
+		ORDER BY g.created_at, g.id`, sess.ID)
 	if err != nil {
 		return false, err
 	}
 	type row struct {
+		linkID                              int64
+		noRunID                             bool
 		propID, lastProp, lastRun, lastNote string
 		lastStep                            int
 		lastQueueReason                     string
@@ -1703,7 +1813,7 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 	}
 	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (row, error) {
 		var x row
-		return x, r.Scan(&x.propID, &x.lastProp, &x.lastRun, &x.lastStep, &x.lastNote,
+		return x, r.Scan(&x.linkID, &x.noRunID, &x.propID, &x.lastProp, &x.lastRun, &x.lastStep, &x.lastNote,
 			&x.lastQueueReason, &x.lastQueueCategory, &x.queuedSince, &x.lastQueueNotifiedAt, &x.lastBackEventID, &x.lastAskEventID,
 			&x.wfName, &x.propStatus, &x.rejectReason, &x.runID, &x.runStatus, &x.runStep, &x.stepCount, &x.stepTitle, &x.stepKind, &x.requireHumanSignoff,
 			&x.runNote, &x.runError, &x.waitingOn,
@@ -1716,6 +1826,18 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 	changed := false
 	now := s.now()
 	for _, x := range list {
+		if x.noRunID && x.runID != "" {
+			// The session's own request started a run: record it on the link, so the run's one
+			// steerer is enforced by the database (unless the human handed the run to another session).
+			if _, err := tx.Exec(ctx, `UPDATE grimm_workflow_runs g SET run_id = $2
+				WHERE g.id = $1 AND g.run_id IS NULL AND NOT EXISTS (
+					SELECT 1 FROM grimm_workflow_runs o
+					WHERE o.run_id = $2 AND o.id <> g.id AND (o.session_id = g.session_id
+						OR (o.link_status = 'active' AND o.mode IN ('requested', 'steer')
+							AND g.link_status = 'active' AND g.mode IN ('requested', 'steer'))))`, x.linkID, x.runID); err != nil {
+				return false, err
+			}
+		}
 		propChanged := x.propStatus != x.lastProp
 		backChanged := x.runID != "" && x.backEventID > x.lastBackEventID
 		queueReasonChanged := x.runID != "" && x.runStatus == "queued" && x.queueReason != x.lastQueueReason
@@ -1756,7 +1878,7 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 			SET last_proposal_status = $2, last_run_status = $3, last_run_step = $4, last_run_note = $5,
 			    last_queue_reason = $6, last_queue_category = $7, queued_since = $8, last_queue_notified_at = $9,
 			    last_back_event_id = $10, last_ask_event_id = $11
-			WHERE proposal_id = $1`, x.propID, x.propStatus, x.runStatus, x.runStep, x.runNote,
+			WHERE id = $1`, x.linkID, x.propStatus, x.runStatus, x.runStep, x.runNote,
 			x.queueReason, nextQueueCat, nextQueuedSince, nextQueueNotified, x.backEventID, nextAskID); err != nil {
 			return false, err
 		}
@@ -1767,8 +1889,14 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 			if ak == "" {
 				ak = "clarification"
 			}
+			itemKey := x.propID
+			if itemKey == "" {
+				itemKey = x.runID
+			}
 			askData := map[string]any{
+				"itemKey":      itemKey,
 				"proposalId":   x.propID,
+				"linkId":       x.linkID,
 				"runId":        x.runID,
 				"askEventId":   x.askEventID,
 				"askKind":      ak,
@@ -2006,7 +2134,7 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 				}
 			}
 			if err := event(ctx, tx, sess, "intelligence", evKind, evLevel, sum,
-				map[string]string{"proposalId": x.propID, "runId": x.runID}); err != nil {
+				map[string]any{"proposalId": x.propID, "runId": x.runID, "linkId": x.linkID}); err != nil {
 				return false, err
 			}
 		}
@@ -2020,9 +2148,9 @@ func (s *Service) activeWorkflowRunIDs(ctx context.Context) ([]string, error) {
 	rows, err := s.DB.Query(ctx, `SELECT DISTINCT r.id::text
 		FROM grimm_workflow_runs g
 		JOIN grimm_sessions s ON s.id = g.session_id
-		JOIN workflow_proposals p ON p.id = g.proposal_id
-		JOIN workflow_runs r ON r.id = p.started_run_id
-		WHERE s.status = 'active' AND r.status NOT IN ('succeeded', 'failed', 'canceled')`)
+		LEFT JOIN workflow_proposals p ON p.id = g.proposal_id
+		JOIN workflow_runs r ON r.id = coalesce(g.run_id, p.started_run_id)
+		WHERE s.status = 'active' AND g.link_status <> 'released' AND r.status NOT IN ('succeeded', 'failed', 'canceled')`)
 	if err != nil {
 		return nil, err
 	}

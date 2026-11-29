@@ -81,13 +81,14 @@ func (e *Engine) pushBestEffort(ctx context.Context, items ...pendingPush) {
 }
 
 // grimmPhonePushSubs returns the originating phone push subscription IDs of any active Grimm
-// session linked to runID whose account has grimm_phone_notifications enabled and whose latest
-// human message came from that phone. Those subscriptions receive Grimm's own debounced,
+// session linked to runID (its own request's run, or one it tracks or steers, until it releases
+// it) whose account has grimm_phone_notifications enabled and whose latest human message came
+// from that phone. Those subscriptions receive Grimm's own debounced,
 // visibility-aware notification instead of a duplicate workflow-engine push.
 func grimmPhonePushSubs(ctx context.Context, tx pgx.Tx, runID string) []string {
 	rows, err := tx.Query(ctx, `SELECT DISTINCT m.origin_subscription_id::text
-		FROM workflow_proposals p
-		JOIN grimm_workflow_runs g ON g.proposal_id = p.id
+		FROM grimm_workflow_runs g
+		LEFT JOIN workflow_proposals p ON p.id = g.proposal_id
 		JOIN grimm_sessions s ON s.id = g.session_id AND s.status = 'active'
 		JOIN accounts a ON a.id = s.account_id AND a.grimm_phone_notifications = true
 		JOIN LATERAL (
@@ -96,7 +97,8 @@ func grimmPhonePushSubs(ctx context.Context, tx pgx.Tx, runID string) []string {
 			WHERE session_id = s.id AND channel = 'thread' AND kind = 'human'
 			ORDER BY id DESC LIMIT 1
 		) m ON true
-		WHERE p.started_run_id = $1::uuid
+		WHERE coalesce(g.run_id, p.started_run_id) = $1::uuid
+		  AND g.link_status <> 'released'
 		  AND m.origin_is_phone = true
 		  AND m.origin_subscription_id IS NOT NULL`, runID)
 	if err != nil {
@@ -109,25 +111,26 @@ func grimmPhonePushSubs(ctx context.Context, tx pgx.Tx, runID string) []string {
 	return subs
 }
 
-// activeGrimmSessionStatus reports whether runID is linked to an active Grimm session, and
+// activeGrimmSessionStatus reports whether runID is linked to an active Grimm session (requested,
+// tracked or steered, until released), and
 // whether that session's account has grimm_phone_notifications enabled (in which case Grimm itself
 // emits the conversation stream event).
 func activeGrimmSessionStatus(ctx context.Context, tx pgx.Tx, runID string) (linked, grimmStreamEnabled bool, err error) {
 	err = tx.QueryRow(ctx, `SELECT
 		EXISTS (
 			SELECT 1
-			FROM workflow_proposals p
-			JOIN grimm_workflow_runs g ON g.proposal_id = p.id
+			FROM grimm_workflow_runs g
+			LEFT JOIN workflow_proposals p ON p.id = g.proposal_id
 			JOIN grimm_sessions s ON s.id = g.session_id AND s.status = 'active'
-			WHERE p.started_run_id = $1::uuid
+			WHERE coalesce(g.run_id, p.started_run_id) = $1::uuid AND g.link_status <> 'released'
 		),
 		EXISTS (
 			SELECT 1
-			FROM workflow_proposals p
-			JOIN grimm_workflow_runs g ON g.proposal_id = p.id
+			FROM grimm_workflow_runs g
+			LEFT JOIN workflow_proposals p ON p.id = g.proposal_id
 			JOIN grimm_sessions s ON s.id = g.session_id AND s.status = 'active'
 			JOIN accounts a ON a.id = s.account_id AND a.grimm_phone_notifications = true
-			WHERE p.started_run_id = $1::uuid
+			WHERE coalesce(g.run_id, p.started_run_id) = $1::uuid AND g.link_status <> 'released'
 		)`, runID).Scan(&linked, &grimmStreamEnabled)
 	return linked, grimmStreamEnabled, err
 }
