@@ -1,5 +1,13 @@
 [
   {
+    "id": "grimm-result-summaries",
+    "released": "2026-11-29",
+    "title": "Grimm worker results arrive as a summary with artifacts, never cut off",
+    "summary": "Grimm workers now post their result once, with a one-line summary and links to the files they wrote. The Update in a Grimm chat shows that summary, the artifacts and a pointer to the full text, instead of a long body cut off mid-sentence. The full result stays on the message bus, and Grimm reads it whole when it needs to. A long post with no summary is refused with a hint.",
+    "media": "grimm-result-summaries.png",
+    "mediaAlt": "A local Grimm session on build-box with an expanded Update for athena's result: a one-line summary of why the CSV importer drops rows, two artifact paths with a commit, and the line Full (2460 characters): intelligence grimm bus show #3, beside the message bus with the full result."
+  },
+  {
     "id": "workflow-dependencies",
     "released": "2026-11-29",
     "title": "Queue dependent workflows with --after and dependency graphs",

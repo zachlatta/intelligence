@@ -439,7 +439,9 @@ func (s *Service) removeDirective(ctx context.Context, tx pgx.Tx, sess Session, 
 
 // post puts a message on the bus from sender. One to a worker goes straight into its session; one
 // to grimm wakes the manager.
-func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to, kind, body string) (string, error) {
+// A post to grimm wakes the manager with its summary and artifacts in place of a long body; one
+// too long to go whole without a summary is refused (busPostData), never cut.
+func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to, kind, body, summary string, artifacts []string) (string, error) {
 	body, err := cleanText("the message", body)
 	if err != nil {
 		return "", err
@@ -457,7 +459,11 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 	default:
 		return "", badRequest("--kind is chat, handoff, question or result")
 	}
-	seq, err := busRow(ctx, tx, sess, sender, to, kind, body)
+	d, err := busPostData(to, summary, artifacts, body)
+	if err != nil {
+		return "", err
+	}
+	seq, err := s.postRow(ctx, tx, sess, sender, to, kind, body, d)
 	if err != nil {
 		return "", err
 	}
@@ -471,7 +477,7 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 			}
 		}
 		if err := s.wake(ctx, tx, sess, sender, sender+" → grimm ("+kind+")",
-			fmt.Sprintf("Bus #%d from **%s** to you (%s): %s", seq, sender, kind, cut(body, 2000))); err != nil {
+			wakeDetail(seq, sender, kind, body, d)); err != nil {
 			return "", err
 		}
 	default:
@@ -482,6 +488,7 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 		if w.Name == sender {
 			return "", badRequest("that is you")
 		}
+		body = withData(body, d)
 		text := fmt.Sprintf("[Grimm bus #%d: %s from %s]\n\n%s\n\n(Reply with `%s post --to %s --kind handoff - <<'EOF'`.)", seq, kind, sender, body, busCmd, sender)
 		if err := s.tell(ctx, tx, sess, w, text); err != nil {
 			return "", err

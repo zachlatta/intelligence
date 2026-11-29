@@ -80,7 +80,8 @@ func TestScanReportsLine(t *testing.T) {
 func TestScanTreeSkipsIgnoredAndBinary(t *testing.T) {
 	root := t.TempDir()
 	bad := []byte("/home" + "/zach\n")
-	for _, p := range []string{".git/config", ".factory-scratch/x.txt", "work/x.txt"} {
+	// node_modules: the git-ignored typecheck toolchain (bun install), third-party files
+	for _, p := range []string{".git/config", ".factory-scratch/x.txt", "work/x.txt", "node_modules/typescript/README.md"} {
 		os.MkdirAll(filepath.Join(root, filepath.Dir(p)), 0o755)
 		os.WriteFile(filepath.Join(root, p), bad, 0o644)
 	}
