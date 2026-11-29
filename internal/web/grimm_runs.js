@@ -138,6 +138,8 @@ function statusMeta(r, compact) {
       return { cls: "waiting", label: "Waiting on Zach" };
     }
     const map = {
+      waiting_dependency: ["queued", "Waiting on dep"],
+      dependency_blocked: ["error", "Blocked on dep"],
       queued: ["queued", "Queued"],
       finding_project: ["running", "Finding project"],
       starting: ["running", "Starting"],
@@ -1307,6 +1309,30 @@ function panelDetail(r) {
   return null;
 }
 
+function renderDepsSummaryHTML(r) {
+  const deps = Array.isArray(r && r.dependencies) ? r.dependencies : [];
+  const downs = Array.isArray(r && r.dependents) ? r.dependents : [];
+  if (!deps.length && !downs.length) return "";
+  const parts = [];
+  if (deps.length) {
+    const items = deps.map((d) => {
+      const href = d.kind === "proposal" ? `/workflow-proposals/${esc(d.id)}` : `/workflow-runs/${esc(d.id)}`;
+      const label = d.title || (d.id || "").slice(0, 8);
+      return `<a href="${href}">${esc(label)}</a> (${esc(d.status || d.state || "waiting")})`;
+    }).join(", ");
+    parts.push(`Waits on: ${items}`);
+  }
+  if (downs.length) {
+    const items = downs.map((d) => {
+      const href = d.kind === "proposal" ? `/workflow-proposals/${esc(d.id)}` : `/workflow-runs/${esc(d.id)}`;
+      const label = d.title || (d.id || "").slice(0, 8);
+      return `<a href="${href}">${esc(label)}</a> (${esc(d.status || "waiting")})`;
+    }).join(", ");
+    parts.push(`Blocks: ${items}`);
+  }
+  return `<div class="g-wf-detail g-wf-detail-muted">${parts.join(" · ")}</div>`;
+}
+
 function renderPanelItem(r) {
   const st = statusMeta(r, true);
   const title = displayTitle(r);
@@ -1319,6 +1345,7 @@ function renderPanelItem(r) {
     ? `${Math.min(r.run_step + 1, r.step_count)}/${r.step_count}${r.step_title || r.step_id ? " · " + (r.step_title || r.step_id) : ""}`
     : "";
   const detail = panelDetail(r);
+  const depsHTML = renderDepsSummaryHTML(r);
   const proposalTag = !r.run_id ? `<span class="g-wf-tag">proposal</span>` : "";
   const key = r.run_id || r.proposal_id || "";
 
@@ -1334,6 +1361,7 @@ function renderPanelItem(r) {
       ${proposalTag}
       <a class="g-wf-open" href="${href}" aria-label="${r.run_id ? "Open run" : "Review proposal"}">${r.run_id ? "Run ↗" : "Proposal ↗"}</a>
     </div>
+    ${depsHTML}
     ${detail ? `<div class="g-wf-detail g-wf-detail-${esc(detail.cls)}" title="${esc(detail.text)}">${esc(detail.text)}</div>` : ""}
   </article>`;
 }

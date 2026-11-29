@@ -17,7 +17,7 @@ import (
 // account's role, like the rest of the page, so they show what the same SQL would.
 
 // liveStatuses are the runs In progress lists: every run not ended and not waiting on a reply.
-var liveStatuses = []string{workflow.FindingProject, workflow.StartingOrchestrator, workflow.Running, workflow.Queued, workflow.Stalled}
+var liveStatuses = []string{workflow.WaitingDependency, workflow.DependencyBlocked, workflow.FindingProject, workflow.StartingOrchestrator, workflow.Running, workflow.Queued, workflow.Stalled}
 
 // activeRunsLimit bounds In progress; the history table below still lists every run.
 const activeRunsLimit = 200
@@ -92,6 +92,10 @@ func stepCounts(runs []runRow) []stepCount {
 	}
 	where := func(r runRow) place {
 		switch r.Status {
+		case workflow.WaitingDependency:
+			return place{"Waiting on dependency", -1, 0}
+		case workflow.DependencyBlocked:
+			return place{"Blocked on dependency", 5, 0}
 		case workflow.Queued:
 			return place{"Queued", 0, 0}
 		case workflow.FindingProject:

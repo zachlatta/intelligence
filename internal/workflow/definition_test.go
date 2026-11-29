@@ -276,6 +276,32 @@ func TestProjectFinderRoutesDeliverablesByOutputRatherThanDataSource(t *testing.
 	}
 }
 
+func TestProjectFinderUsesFreshOriginMainAndKnownComponents(t *testing.T) {
+	for _, instructions := range []string{Starting.Project.Instructions, "Pick the repository this task belongs in."} {
+		d := Starting
+		d.Project.Instructions = instructions // Existing saved definitions get the guidance too.
+		p := mustProjectPrompt(t, "run-1", d,
+			"In Grim, on the start page, I can't scroll on mobile",
+			[]string{"/srv/dev/zachlatta/intelligence", "/srv/dev/desk"})
+		for _, want := range []string{
+			"origin/main",
+			"git ls-tree",
+			"git grep",
+			"stale local checkout",
+			"zachlatta/intelligence",
+			"Grimm",
+			"Grim",
+			"Plans",
+			"Hosts",
+			"Workflows",
+		} {
+			if !strings.Contains(p, want) {
+				t.Errorf("project prompt lacks fresh-origin/component guidance %q (instructions %q)", want, instructions)
+			}
+		}
+	}
+}
+
 func TestTheOrchestratorGetsTheRunTheStepsAndTheFirstStep(t *testing.T) {
 	vars := Vars{Run: "run-1", Input: "Show each agent's model", Repo: "/srv/dev/app", Branch: "wf-run1"}
 	p := mustOrchestratorPrompt(t, "Task from Intelligence", Starting, vars)

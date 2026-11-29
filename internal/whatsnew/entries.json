@@ -8,6 +8,14 @@
     "mediaAlt": "A local demo of a Grimm session attaching a pending Factory Task proposal from another session and a direct Release Checklist sign-off run inline under Grimm's message with prefilled recommendations, Approve & start / Edit / Deny and Approve sign-off / Send back buttons, and a live pinned Needs you (2) tray above the composer."
   },
   {
+    "id": "workflow-dependencies",
+    "released": "2026-11-29",
+    "title": "Queue dependent workflows with --after and dependency graphs",
+    "summary": "Workflow runs and proposals can now depend on other runs or proposals (chains and fan-in, cycles rejected). Pass repeatable --after <id> (and optional --after-condition on_success|on_any_finish) to intelligence grimm ctl workflow request, or dependsOn to the APIs. Approved dependents wait in Waiting on dependency without holding host capacity, then re-validate and start automatically with upstream outcomes, SHAs, and host/repo context. Failed or canceled dependencies block the run, notify you, and offer human-only Start anyway or Cancel beside the Dependency graph.",
+    "media": "workflow-dependencies.png",
+    "mediaAlt": "A local demo of a Factory Task run page on build-box in blocked on dependency status showing the red alert banner for its failed upstream dependency, human-only Start anyway and Cancel run buttons, and the Dependency graph card linking to the failed upstream run."
+  },
+  {
     "id": "grimm-actionable-wakeups-and-folded-status",
     "released": "2026-11-29",
     "title": "Grimm wakes only for actionable updates and folds background noise",

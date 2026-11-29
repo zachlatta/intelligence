@@ -439,7 +439,13 @@ function flushMarkdown(id) {
   }
 }
 function flushAllMarkdown() {
-  for (const id of [...S.mdTimers.keys()]) flushMarkdown(id);
+  const ids = new Set(S.mdTimers.keys());
+  for (const [id, it] of S.items) {
+    if (it.kind === "assistant_message" && S.mdParsedText.get(id) !== (it.body || "")) {
+      ids.add(id);
+    }
+  }
+  for (const id of ids) flushMarkdown(id);
 }
 function updateAssistantNode(node, it, isLast) {
   const m = $(".g-md", node);
@@ -505,11 +511,18 @@ function markSupersededReasoning() {
 function applyDeltas(deltas) {
   const stick = nearBottom() && !loadingOlder;
   const last = lastAssistantID();
+  let drifted = false;
   for (const dl of deltas) {
+    if (!dl || !dl.append) continue;
     const it = S.items.get(dl.item_id);
     const node = S.nodes.get(dl.item_id);
-    if (!it || !node || !dl.append) continue;
-    it.body = (it.body || "") + dl.append;
+    if (!it || !node) { drifted = true; continue; }
+    const curBody = it.body || "";
+    if (typeof dl.offset === "number" && curBody.length !== dl.offset) {
+      drifted = true;
+      continue;
+    }
+    it.body = curBody + dl.append;
     if (it.kind === "assistant_message") {
       updateAssistantNode(node, it, dl.item_id === last);
     } else if (it.kind === "reasoning") {
@@ -521,6 +534,7 @@ function applyDeltas(deltas) {
   }
   markSupersededReasoning();
   if (stick) scrollBottom(true);
+  if (drifted) reconcileThread();
 }
 function reconcileWorkflowAttachments() {
   const mergedAttachIds = new Set();
@@ -1274,6 +1288,42 @@ function tickTimes() {
 }
 
 // ---------- the stream ----------
+let reconcileInFlight = false;
+let reconcileQueued = false;
+async function reconcileThread() {
+  if (!S.id) return;
+  if (reconcileInFlight) { reconcileQueued = true; return; }
+  reconcileInFlight = true;
+  try {
+    const sid = sqlText(S.id);
+    const assistantIds = [];
+    for (const [id, it] of S.items) {
+      if (it && it.kind === "assistant_message" && /^[mt][0-9.]+$/.test(id)) {
+        assistantIds.push(id);
+      }
+    }
+    const idClause = assistantIds.length
+      ? ` OR (t.kind = 'assistant_message' AND t.item_id IN (${assistantIds.map(sqlText).join(",")}))`
+      : "";
+    const q = `SELECT to_jsonb(t) FROM grimm_thread t WHERE t.session_id = ${sid} AND (` +
+      `(t.kind = 'assistant_message' AND t.at >= coalesce((SELECT max(h.at) FROM grimm_thread h WHERE h.session_id = ${sid} AND h.kind = 'human'), '-infinity'::timestamptz))` +
+      idClause +
+      ` OR t.item_id IN (SELECT r.item_id FROM grimm_thread r WHERE r.session_id = ${sid} ORDER BY r.at DESC, r.item_id DESC LIMIT 50)` +
+      `) ORDER BY t.at, t.item_id`;
+    const rows = await sql(q);
+    if (rows && rows.length) {
+      const items = rows.map((r) => r[0]).filter(Boolean);
+      upsertItems(items, false);
+      if (!managerWorking()) flushAllMarkdown();
+    }
+  } catch (_) {
+    // Ignore transient network errors; next reconnect/visibility/event will retry.
+  } finally {
+    reconcileInFlight = false;
+    if (reconcileQueued) { reconcileQueued = false; reconcileThread(); }
+  }
+}
+
 function connect(resumeId) {
   if (S.es) { S.es.close(); S.es = null; }
   const qs = resumeId ? `?lastEventId=${encodeURIComponent(resumeId)}` : "";
@@ -1281,8 +1331,13 @@ function connect(resumeId) {
   S.es = es;
   const hdrBar = $(".g-bar");
   const track = (e) => { if (e && e.lastEventId) S.lastEventId = e.lastEventId; };
+  let openedOnce = false;
   es.onopen = () => {
     if (hdrBar) hdrBar.classList.remove("is-disconnected");
+    if (openedOnce || (resumeId && S.items.size > 0)) {
+      reconcileThread();
+    }
+    openedOnce = true;
   };
   es.onerror = () => {
     if (hdrBar) hdrBar.classList.add("is-disconnected");
@@ -1291,6 +1346,7 @@ function connect(resumeId) {
     track(e);
     const d = JSON.parse(e.data);
     const was = S.session.manager_state;
+    const wasWorking = was === "working" || was === "starting" || S.optimisticWorking;
     const before = knownNames().join(",");
     S.session = d.session; S.workers = d.workers; S.directives = d.directives; S.quota = d.quota;
     if (S.optimisticWorking) {
@@ -1311,6 +1367,10 @@ function connect(resumeId) {
     }
     renderSession(); renderTeam(); renderQuota(); renderDirectives();
     if (was !== S.session.manager_state) upsertItems([], false);
+    if (wasWorking && !managerWorking()) {
+      flushAllMarkdown();
+      reconcileThread();
+    }
   });
   es.addEventListener("thread", (e) => {
     track(e);
@@ -1841,6 +1901,13 @@ function bindSession() {
     S.hiddenAt = 0;
     if (!S.es || S.es.readyState === 2 || stale) {
       connect(S.lastEventId);
+    }
+    reconcileThread();
+  });
+  window.addEventListener("pageshow", (e) => {
+    if (e && e.persisted) {
+      connect(S.lastEventId);
+      reconcileThread();
     }
   });
   if (matchMedia("(max-width: 780px)").matches) input.placeholder = "Tell Grimm what to do…";

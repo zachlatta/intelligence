@@ -31,7 +31,17 @@ window.dictation = ({ text, tokenPath, mic, row, label, send = () => {}, warn, a
     ' if (c) this.port.postMessage(c.slice(0)); return true; } } registerProcessor("tap", Tap);';
   let session = null;
 
-  const words = s => [...s.turns.keys()].sort((a, b) => a - b).map(k => s.turns.get(k).trim()).filter(Boolean).join(' ');
+  const words = s => {
+    const parts = [...s.turns.keys()].sort((a, b) => a - b).map(k => s.turns.get(k).trim()).filter(Boolean);
+    let out = '';
+    for (const p of parts) {
+      if (!out) { out = p; continue; }
+      // If a turn split mid-sentence, strip the stray trailing period when the next turn continues lowercase.
+      if (/[^.]\.$/.test(out) && /^[a-z]/.test(p)) out = out.slice(0, -1);
+      out += ' ' + p;
+    }
+    return out;
+  };
   function render(s) {
     const said = words(s);
     const sep = said && s.before && !/\s$/.test(s.before) ? ' ' : '';
@@ -62,15 +72,16 @@ window.dictation = ({ text, tokenPath, mic, row, label, send = () => {}, warn, a
     onstart();
     const mode = insertOnly || text.value.trim() ? 'append' : 'send';
     const s = session = { mode, original: text.value, before: text.value.slice(0, text.selectionStart),
-      after: text.value.slice(text.selectionEnd), turns: new Map(), queue: [], ws: null, stopping: false };
+      after: text.value.slice(text.selectionEnd), turns: new Map(), queue: [], sent: [], accepted: false, ws: null, stopping: false };
     let closed; s.closed = new Promise(r => closed = r);
     show(s);
+    const mintToken = () => fetch(tokenPath, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then(async res => {
+      if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent(location.pathname); throw new Error('signed out'); }
+      if (!res.ok) throw new Error((await res.text()).trim() || res.statusText);
+      return res.json();
+    });
     try {
-      const token = fetch(tokenPath, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then(async res => {
-        if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent(location.pathname); throw new Error('signed out'); }
-        if (!res.ok) throw new Error((await res.text()).trim() || res.statusText);
-        return res.json();
-      });
+      const token = mintToken();
       token.catch(() => {});
       if (!navigator.mediaDevices?.getUserMedia) throw new Error('microphone capture is unavailable in this browser or context (HTTPS required)');
       s.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
@@ -86,7 +97,14 @@ window.dictation = ({ text, tokenPath, mic, row, label, send = () => {}, warn, a
       // 16-bit PCM in 50ms chunks, queued until the stream opens so nothing said early is lost
       const per = Math.round(ctx.sampleRate / 20);
       let buf = new Int16Array(per), n = 0;
-      const push = chunk => s.ws?.readyState === WebSocket.OPEN ? s.ws.send(chunk) : s.queue.length < 1200 && s.queue.push(chunk);
+      const push = chunk => {
+        if (s.ws?.readyState === WebSocket.OPEN) {
+          if (!s.accepted && s.sent.length < 1200) s.sent.push(chunk);
+          s.ws.send(chunk);
+        } else if (s.queue.length < 1200) {
+          s.queue.push(chunk);
+        }
+      };
       s.flush = () => { if (n) push(buf.slice(0, n).buffer); n = 0; };
       const node = new AudioWorkletNode(ctx, 'tap');
       node.port.onmessage = e => {
@@ -99,24 +117,46 @@ window.dictation = ({ text, tokenPath, mic, row, label, send = () => {}, warn, a
       ctx.createMediaStreamSource(s.stream).connect(node);
       node.connect(ctx.destination); // silent; keeps the node pulled
       status.textContent = 'Connecting…';
-      const { token: t, url } = await token;
+      const { token: t, url, fallbackUrl } = await token;
       if (s.mode === 'cancel') return release(s);
-      const ws = s.ws = new WebSocket(url + '&sample_rate=' + ctx.sampleRate + '&token=' + encodeURIComponent(t));
-      ws.binaryType = 'arraybuffer';
-      ws.onopen = () => {
-        s.queue.forEach(c => ws.send(c)); s.queue = [];
-        if (s.stopping) s.end(); else status.textContent = 'Listening…';
+      const connect = (streamURL, tok, canFallback) => {
+        const ws = s.ws = new WebSocket(streamURL + '&sample_rate=' + ctx.sampleRate + '&token=' + encodeURIComponent(tok));
+        ws.binaryType = 'arraybuffer';
+        ws.onopen = () => {
+          const pending = s.queue; s.queue = [];
+          pending.forEach(c => {
+            if (!s.accepted && s.sent.length < 1200) s.sent.push(c);
+            ws.send(c);
+          });
+          if (s.stopping) s.end(); else status.textContent = 'Listening…';
+        };
+        ws.onmessage = e => {
+          const m = JSON.parse(e.data);
+          if (m.type === 'Begin') { s.accepted = true; s.sent = []; }
+          else if (m.type === 'Turn') { s.accepted = true; s.sent = []; s.turns.set(m.turn_order, m.transcript || ''); if (s.mode !== 'cancel') render(s); }
+          else if (m.type === 'Termination') closed();
+        };
+        ws.onclose = e => {
+          if (!s.stopping && !s.accepted && canFallback && fallbackUrl && e.code !== 1000) {
+            s.queue = s.sent.concat(s.queue).slice(0, 1200);
+            s.sent = [];
+            s.ws = null;
+            status.textContent = 'Connecting…';
+            mintToken().then(d => {
+              if (session !== s || s.mode === 'cancel') return closed();
+              connect(d.fallbackUrl || fallbackUrl, d.token, false);
+            }).catch(err => {
+              if (session === s && !s.stopping) { warn('Dictation: ' + err.message); finish(s, 'edit'); }
+              closed();
+            });
+            return;
+          }
+          if (!s.stopping && e.code !== 1000) { warn('Dictation: ' + (e.reason || 'the stream closed (' + e.code + ')')); finish(s, 'edit'); }
+          closed();
+        };
+        ws.onerror = () => {};
       };
-      ws.onmessage = e => {
-        const m = JSON.parse(e.data);
-        if (m.type === 'Turn') { s.turns.set(m.turn_order, m.transcript || ''); if (s.mode !== 'cancel') render(s); }
-        else if (m.type === 'Termination') closed();
-      };
-      ws.onclose = e => {
-        if (!s.stopping && e.code !== 1000) { warn('Dictation: ' + (e.reason || 'the stream closed (' + e.code + ')')); finish(s, 'edit'); }
-        closed();
-      };
-      ws.onerror = () => {};
+      connect(url, t, !!fallbackUrl);
     } catch (err) {
       closed();
       if (session !== s) return;
@@ -139,7 +179,9 @@ window.dictation = ({ text, tokenPath, mic, row, label, send = () => {}, warn, a
       status.textContent = 'Finishing…';
       s.end = () => { try { s.ws.send(JSON.stringify({ type: 'ForceEndpoint' })); s.ws.send(JSON.stringify({ type: 'Terminate' })); } catch {} };
       if (s.ws?.readyState === WebSocket.OPEN) s.end();
-      await Promise.race([s.closed, new Promise(r => setTimeout(r, 8000))]);
+      let timer;
+      await Promise.race([s.closed, new Promise(r => timer = setTimeout(r, 8000))]);
+      clearTimeout(timer);
       s.ws?.close();
     }
     if (session === s) session = null;
