@@ -176,6 +176,53 @@ func TestGrimmMobileComposerFullWidth(t *testing.T) {
 	}
 }
 
+// TestGrimmMobileSpacingAndAlignment pins three mobile spacing fixes: the composer textarea's
+// :focus/.listening rule carries only the border/outline reset (so its higher specificity cannot
+// override the mobile font-size, line-height and padding, which keeps a single line centred against
+// the 44px buttons and avoids iOS zoom), the Update pill truncates with an ellipsis (block, not
+// inline-flex), and the mobile thread drops the avatar gutter with balanced padding.
+func TestGrimmMobileSpacingAndAlignment(t *testing.T) {
+	t.Parallel()
+	css := readWebFile(t, "grimm.css")
+
+	const mobileMarker = "@media (max-width: 780px) {"
+	idx := strings.Index(css, mobileMarker)
+	if idx < 0 {
+		t.Fatalf("grimm.css misses %q", mobileMarker)
+	}
+	desktopCSS, mobileCSS := css[:idx], css[idx:]
+
+	for _, want := range []string{
+		`.g-box textarea:focus, .g-box textarea.listening, .g-box textarea.listening:focus { border: 0; outline: 0; box-shadow: none; }`,
+		`.g-update .g-uline { display: block; min-width: 0;`,
+	} {
+		if !strings.Contains(desktopCSS, want) {
+			t.Errorf("desktop grimm.css misses %q", want)
+		}
+	}
+	if strings.Contains(desktopCSS, `.g-box textarea, .g-box textarea:focus`) {
+		t.Error("the :focus textarea selector must not share layout rules with .g-box textarea (it outranks the mobile override)")
+	}
+	if strings.Contains(desktopCSS, `.g-update .g-uline { display: inline-flex`) {
+		t.Error(".g-update .g-uline must not be inline-flex: text-overflow: ellipsis does not apply to flex containers")
+	}
+
+	for _, want := range []string{
+		`.g-box textarea { order: 2; flex: 1 1 0; min-width: 0; font-size: 16px; line-height: 1.35; max-height: 8.5rem; padding: .7rem .2rem; }`,
+		`.g-msg > .g-avatar { display: none; }`,
+		`.g-msg.grimm .g-msg-body { max-width: 100%; width: 100%; }`,
+		`.g-msg.human .g-msg-body { max-width: 88%; }`,
+		`.g-thread { padding: .65rem .75rem .65rem;`,
+		`.g-composer { padding: .45rem .6rem`,
+		`.grimm-body.g-kbd .g-composer { padding: .4rem .55rem`,
+		`border-radius: 26px; }`,
+	} {
+		if !strings.Contains(mobileCSS, want) {
+			t.Errorf("mobile @media (max-width: 780px) block misses %q", want)
+		}
+	}
+}
+
 const dictationWithoutMicHarness = `
 const assert = require("assert"), fs = require("fs");
 // Verify that grimm.js parses cleanly with Node and that dictation.js guards missing mediaDevices.
