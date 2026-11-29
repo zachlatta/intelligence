@@ -48,7 +48,7 @@
     </div>
     <a class="btn sm ghost" href="/?new=1" title="Start another session">＋ New</a>
     <span class="g-chip" id="g-chip" title=""><span class="g-repo" id="g-repo">…</span><code class="g-branch" id="g-branch"></code></span>
-    <span class="g-sandbox" id="g-sandbox" data-status="{{.CurrentSandboxStatus}}"{{if not .CurrentSandbox}} hidden{{end}} title="{{.CurrentSandboxImage}}"><span class="g-sandbox-icon" aria-hidden="true">⬡</span><span id="g-sandbox-label">{{if eq .CurrentSandboxStatus "running"}}Sandboxed{{else if eq .CurrentSandboxStatus "removed"}}Sandbox removed{{else if eq .CurrentSandboxStatus "removing"}}Removing sandbox…{{else if eq .CurrentSandboxStatus "failed"}}Sandbox failed{{else}}Starting sandbox…{{end}}</span></span>
+    <span class="g-sandbox" id="g-sandbox" data-status="{{.CurrentSandboxStatus}}"{{if not .CurrentSandbox}} hidden{{end}} title="{{.CurrentSandboxImage}}"><span class="g-sandbox-icon" aria-hidden="true">⬡</span><span id="g-sandbox-label">{{if .CurrentSandbox}}{{if eq .CurrentSandboxStatus "running"}}Sandboxed{{else if eq .CurrentSandboxStatus "removed"}}Sandbox removed{{else if eq .CurrentSandboxStatus "removing"}}Removing sandbox…{{else if eq .CurrentSandboxStatus "failed"}}Sandbox failed{{else}}Starting sandbox…{{end}}{{end}}</span></span>
     <div class="g-cap-wrap" id="g-cap-wrap">
       <button type="button" class="g-cap" id="g-cap" aria-expanded="false" aria-controls="g-cap-pop" title="Live workers / this session's cap. Click to change the cap."{{if ne .CurrentStatus "active"}} disabled{{end}}>Workers <b id="g-cap-live">0</b>/<b id="g-cap-max">–</b></button>
       <div class="g-cap-pop" id="g-cap-pop" role="dialog" aria-label="Live-worker cap" hidden>

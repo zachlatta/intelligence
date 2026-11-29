@@ -440,7 +440,7 @@ func runHost(ctx context.Context) error {
 		return err
 	}
 	v := version(os.Getenv)
-	b := &hostclient.Client{Name: c.Name, Version: v, StatusEvery: c.Interval,
+	b := &hostclient.Client{Name: c.Name, Version: v, StatusEvery: c.Interval, DirExists: hostclient.DirExists,
 		Watcher: &hostclient.Watcher{Dial: func(ctx context.Context) (*paseo.Client, error) {
 			// re-read each time: the daemon's listen address and credential change when it restarts
 			t, err := paseo.LocalTarget(c.PaseoHome, "intelligence-host")

@@ -238,6 +238,9 @@ func (s *Service) reconcileWithNextWake(ctx context.Context, id string) (time.Du
 		if err := mark(s.reconcileWorkflowRuns(ctx, tx, sess)); err != nil {
 			return err
 		}
+		if err := mark(s.reconcileHumanDeliveries(ctx, tx, sess)); err != nil {
+			return err
+		}
 		if err := s.deliverHuman(ctx, tx, sess, false); err != nil {
 			return err
 		}
@@ -476,6 +479,73 @@ func (s *Service) reconcileManagers(ctx context.Context, tx pgx.Tx, sess Session
 				return false, err
 			}
 		}
+	}
+	return changed, nil
+}
+
+const maxHumanDeliveryRetries = 3
+
+// reconcileHumanDeliveries checks human messages whose send_message command failed or expired.
+// While retries remain and the host's Paseo daemon is connected, it clears delivered_at so
+// deliverHuman resends the message; once retries are exhausted, it marks the message undelivered
+// and appends an error notice to the thread.
+func (s *Service) reconcileHumanDeliveries(ctx context.Context, tx pgx.Tx, sess Session) (bool, error) {
+	rows, err := tx.Query(ctx, `SELECT m.id, c.status, coalesce(c.error, ''), coalesce((m.data->>'delivery_attempts')::int, 0)
+		FROM grimm_messages m
+		JOIN commands c ON c.id = m.command_id
+		WHERE m.session_id = $1 AND m.kind = 'human' AND m.delivered_at IS NOT NULL
+		  AND coalesce((m.data->>'undelivered')::boolean, false) = false
+		  AND c.kind = 'send_message'
+		  AND c.status IN ('failed', 'expired')
+		ORDER BY m.id`, sess.ID)
+	if err != nil {
+		return false, err
+	}
+	type failedMsg struct {
+		id       int64
+		status   string
+		err      string
+		attempts int
+	}
+	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (failedMsg, error) {
+		var x failedMsg
+		return x, r.Scan(&x.id, &x.status, &x.err, &x.attempts)
+	})
+	if err != nil || len(list) == 0 {
+		return false, err
+	}
+	var hostConnected bool
+	_ = tx.QueryRow(ctx, `SELECT coalesce(connected, false) FROM hosts WHERE name = $1`, sess.Host).Scan(&hostConnected)
+	changed := false
+	for _, m := range list {
+		if m.attempts < maxHumanDeliveryRetries {
+			if !hostConnected {
+				continue // wait until the host's Paseo daemon is connected before spending a retry
+			}
+			if _, err := tx.Exec(ctx, `UPDATE grimm_messages
+				SET delivered_at = NULL, command_id = NULL,
+				    data = data || jsonb_build_object('delivery_attempts', $2::int)
+				WHERE id = $1`, m.id, m.attempts+1); err != nil {
+				return false, err
+			}
+			changed = true
+			continue
+		}
+		why := m.err
+		if why == "" {
+			if m.status == hostclient.CommandExpired {
+				why = "the host did not answer in time"
+			} else {
+				why = "delivery failed"
+			}
+		}
+		if _, err := tx.Exec(ctx, `UPDATE grimm_messages SET data = data || '{"undelivered": true}' WHERE id = $1`, m.id); err != nil {
+			return false, err
+		}
+		if _, err := s.threadRow(ctx, tx, sess, "notice", "intelligence", "That message did not reach Grimm: "+why, map[string]string{"level": "error"}); err != nil {
+			return false, err
+		}
+		changed = true
 	}
 	return changed, nil
 }

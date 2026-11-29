@@ -33,6 +33,8 @@ type Client struct {
 	SwitchLogin func(ctx context.Context, provider, login string) (int, error)
 	// Sandbox probes Docker capability for host reports and executes sandbox commands.
 	Sandbox *sandbox.Manager
+	// DirExists, when set, checks whether an agent's cwd exists before syncing its timeline.
+	DirExists func(path string) bool
 
 	ReportEvery time.Duration // periodic full snapshot; default 30s
 	StatusEvery time.Duration // re-read the daemon's status (a change is reported); default 15s
@@ -247,6 +249,7 @@ func (b *Client) syncSchedules(ctx context.Context) {
 func (b *Client) syncTranscripts(ctx context.Context, reported *latest, diffDirty chan<- struct{}) {
 	ts := &TranscriptSync{
 		Host: b.Name, Timeline: b.Watcher.Timeline, Cursors: b.Link.TranscriptCursors, Send: b.Link.Transcript,
+		DirExists: b.DirExists,
 		OnFileEdit: func(string) {
 			if diffDirty != nil {
 				select {
@@ -302,6 +305,15 @@ func (b *Client) syncTranscripts(ctx context.Context, reported *latest, diffDirt
 				}
 			}
 			pace.dirty[ev.AgentID] = true
+		case <-b.Watcher.TimelineStreamDropped():
+			if stored {
+				snap = b.Watcher.Snapshot()
+				for _, a := range snap.Agents {
+					if a.Live != "" {
+						pace.dirty[a.ID] = true
+					}
+				}
+			}
 		case <-dueC:
 			dueC = nil
 		}

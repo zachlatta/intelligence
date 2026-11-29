@@ -83,9 +83,28 @@ func (r *Registry) StoreTranscript(ctx context.Context, b hostclient.TranscriptB
 }
 
 func (r *Registry) TranscriptCursors(ctx context.Context, host string) (map[string]hostclient.TranscriptCursor, error) {
-	rows, err := r.p.Query(ctx, `SELECT t.agent_id, t.epoch, coalesce(max(e.seq_start), 0), coalesce(max(e.seq_end), 0)
-		FROM transcripts t LEFT JOIN transcript_entries e ON e.host = t.host AND e.agent_id = t.agent_id
-		WHERE t.host = $1 GROUP BY t.agent_id, t.epoch`, host)
+	rows, err := r.p.Query(ctx, `WITH live_gaps AS (
+			SELECT agent_id
+			FROM (
+				SELECT e.agent_id, e.kind, e.seq_start, e.seq_end,
+				       lead(e.seq_start) OVER (PARTITION BY e.agent_id ORDER BY e.seq_start) AS next_seq
+				FROM transcript_entries e
+				JOIN agents a ON a.host = e.host AND a.id = e.agent_id
+				WHERE e.host = $1
+			) o
+			WHERE o.kind IN ('assistant_message', 'reasoning')
+			  AND o.seq_start = o.seq_end
+			  AND o.next_seq > o.seq_end + 1
+			GROUP BY agent_id
+		)
+		SELECT t.agent_id, t.epoch,
+		       CASE WHEN g.agent_id IS NOT NULL THEN 0 ELSE coalesce(max(e.seq_start), 0) END,
+		       CASE WHEN g.agent_id IS NOT NULL THEN 0 ELSE coalesce(max(e.seq_end), 0) END
+		FROM transcripts t
+		LEFT JOIN transcript_entries e ON e.host = t.host AND e.agent_id = t.agent_id
+		LEFT JOIN live_gaps g ON g.agent_id = t.agent_id
+		WHERE t.host = $1
+		GROUP BY t.agent_id, t.epoch, g.agent_id`, host)
 	if err != nil {
 		return nil, err
 	}

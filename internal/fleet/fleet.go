@@ -80,8 +80,9 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
 			ON CONFLICT (name) DO UPDATE SET client_version = EXCLUDED.client_version, collected_at = EXCLUDED.collected_at,
 			last_seen = EXCLUDED.last_seen, connected = EXCLUDED.connected, paseo_error = EXCLUDED.paseo_error,
 			status_error = EXCLUDED.status_error, paseo_version = EXCLUDED.paseo_version, hostname = EXCLUDED.hostname,
-			listen = EXCLUDED.listen, pid = EXCLUDED.pid, started_at = EXCLUDED.started_at, providers = EXCLUDED.providers,
-			providers_at = EXCLUDED.providers_at`,
+			listen = EXCLUDED.listen, pid = EXCLUDED.pid, started_at = EXCLUDED.started_at,
+			providers = CASE WHEN EXCLUDED.connected AND (EXCLUDED.providers_at IS NOT NULL OR jsonb_array_length(EXCLUDED.providers) > 0) THEN EXCLUDED.providers ELSE hosts.providers END,
+			providers_at = CASE WHEN EXCLUDED.connected AND EXCLUDED.providers_at IS NOT NULL THEN EXCLUDED.providers_at ELSE hosts.providers_at END`,
 			rep.Name, rep.Version, nullTime(rep.CollectedAt), at, ps.Connected, ps.Error, ps.StatusError, ps.Version,
 			ps.Hostname, ps.Listen, ps.PID, nullTime(ps.StartedAt), providers, nullTime(ps.ProvidersAt))
 		if err != nil {

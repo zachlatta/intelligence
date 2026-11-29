@@ -1,10 +1,12 @@
 package hostclient
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/paseo"
@@ -49,12 +51,15 @@ type TranscriptSync struct {
 	Send func(ctx context.Context, b TranscriptBatch) error
 	// OnFileEdit, when set, is called with the agentID whenever an uploaded entry indicates a file write/edit.
 	OnFileEdit func(agentID string)
-	MaxBatch   int // bytes per upload; default 4 MB
+	// DirExists reports whether an agent's cwd exists on disk; nil uses os.Stat.
+	DirExists func(path string) bool
+	MaxBatch  int // bytes per upload; default 4 MB
 
-	cursors   map[string]TranscriptCursor           // the server's copy, by agent
-	synced    map[string]time.Time                  // each agent's UpdatedAt when it was last synced
-	active    map[string]TranscriptEntry            // latest projected entry per agent for chunk merging
-	toolCalls map[string]map[string]TranscriptEntry // agentID -> callId -> latest tool_call entry
+	cursors          map[string]TranscriptCursor           // the server's copy, by agent
+	synced           map[string]time.Time                  // each agent's UpdatedAt when it was last synced
+	active           map[string]TranscriptEntry            // latest projected entry per agent for chunk merging
+	toolCalls        map[string]map[string]TranscriptEntry // agentID -> callId -> latest tool_call entry
+	lastTextSeqStart map[string]int                        // SeqStart of last text entry in the current turn
 }
 
 // itemMayEditFiles reports whether a timeline item is a tool call that may have modified files
@@ -210,6 +215,16 @@ func (s *TranscriptSync) PushStreamEvent(ctx context.Context, ev paseo.TimelineS
 		s.active[ev.AgentID] = entry
 		cur.LastSeqStart = entry.SeqStart
 	}
+	if inType == "user_message" {
+		delete(s.lastTextSeqStart, ev.AgentID)
+	} else if inType == "assistant_message" || inType == "reasoning" {
+		if s.lastTextSeqStart == nil {
+			s.lastTextSeqStart = map[string]int{}
+		}
+		if prevSeq := s.lastTextSeqStart[ev.AgentID]; prevSeq == 0 || entry.SeqStart < prevSeq {
+			s.lastTextSeqStart[ev.AgentID] = entry.SeqStart
+		}
+	}
 	if ev.Seq > cur.LastSeqEnd {
 		cur.LastSeqEnd = ev.Seq
 	}
@@ -235,6 +250,11 @@ func itemType(raw json.RawMessage) string {
 		return ""
 	}
 	return t.Type
+}
+
+func isTextItem(raw json.RawMessage) bool {
+	t := itemType(raw)
+	return t == "assistant_message" || t == "reasoning"
 }
 
 func toolCallID(m map[string]any) string {
@@ -296,10 +316,20 @@ func mergeToolCallItem(prevRaw json.RawMessage, incoming map[string]any) (json.R
 
 // Reset forgets what the server has, so the next Sync reads its cursors again (a new stream: the
 // server may have changed meanwhile).
-func (s *TranscriptSync) Reset() { s.cursors, s.synced, s.active, s.toolCalls = nil, nil, nil, nil }
+func (s *TranscriptSync) Reset() {
+	s.cursors, s.synced, s.active, s.toolCalls, s.lastTextSeqStart = nil, nil, nil, nil, nil
+}
 
 // loaded statuses: the daemon holds these agents' timelines, so reading one starts nothing.
 var loaded = map[string]bool{"running": true, "idle": true, "error": true, "initializing": true}
+
+// DirExists reports whether path (expanding leading ~) exists as a directory on disk.
+func DirExists(path string) bool {
+	home, _ := os.UserHomeDir()
+	path = expandHome(path, home)
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
+}
 
 // Sync uploads what is new in each loaded agent's transcript. It returns the first failure; the
 // other agents are still synced, and a failed agent is tried again on the next call.
@@ -316,10 +346,15 @@ func (s *TranscriptSync) Sync(ctx context.Context, agents []Agent) error {
 		if !loaded[a.Status] {
 			continue
 		}
+		// Never ask Paseo to read a timeline whose cwd no longer exists (e.g. deleted worktree):
+		// spawning providers like agy in a missing cwd triggers ENOENT and sticks the provider in error.
+		if s.DirExists != nil && a.Cwd != "" && !s.DirExists(a.Cwd) {
+			continue
+		}
 		if t, ok := s.synced[a.ID]; ok && t.Equal(a.UpdatedAt) && a.Status != "running" {
 			continue
 		}
-		err := s.syncAgent(ctx, a.ID)
+		err := s.syncAgent(ctx, a.ID, a.Status == "running")
 		if errors.Is(err, ErrNotYet) {
 			continue // not a failure: its report has not landed; tried again next time
 		}
@@ -334,12 +369,17 @@ func (s *TranscriptSync) Sync(ctx context.Context, agents []Agent) error {
 	return first
 }
 
-func (s *TranscriptSync) syncAgent(ctx context.Context, id string) error {
+func (s *TranscriptSync) syncAgent(ctx context.Context, id string, running bool) error {
 	cur, have := s.cursors[id]
 	var after *paseo.Cursor
 	if have && cur.LastSeqStart > 0 {
-		// from just before the last entry: a message still streaming grows in place
-		after = &paseo.Cursor{Epoch: cur.Epoch, Seq: cur.LastSeqStart - 1}
+		// Re-fetch from SeqStart-1 of the last text entry of the current turn (or the last
+		// entry if earlier) so any continuation chunks missed during streaming are repaired.
+		fromSeq := cur.LastSeqStart
+		if textSeq := s.lastTextSeqStart[id]; textSeq > 0 && textSeq < fromSeq {
+			fromSeq = textSeq
+		}
+		after = &paseo.Cursor{Epoch: cur.Epoch, Seq: fromSeq - 1}
 	}
 	tl, err := s.Timeline(ctx, id, after)
 	if err != nil {
@@ -347,7 +387,16 @@ func (s *TranscriptSync) syncAgent(ctx context.Context, id string) error {
 	}
 	whole := !have || after == nil || tl.Reset
 	if !whole && len(tl.Entries) == 1 && tl.Entries[0].SeqStart == cur.LastSeqStart && tl.Entries[0].SeqEnd == cur.LastSeqEnd {
-		return nil // nothing new
+		skip := true
+		if isTextItem(tl.Entries[0].Item) {
+			prev, hasPrev := s.active[id]
+			if running || s.lastTextSeqStart[id] > 0 || (hasPrev && !bytes.Equal(prev.Item, tl.Entries[0].Item)) {
+				skip = false
+			}
+		}
+		if skip {
+			return nil // nothing new
+		}
 	}
 	err = s.upload(ctx, id, tl, whole)
 	if errors.Is(err, ErrResend) && !whole {
@@ -409,6 +458,23 @@ func (s *TranscriptSync) upload(ctx context.Context, id string, tl paseo.Timelin
 			s.active = map[string]TranscriptEntry{}
 		}
 		s.active[id] = TranscriptEntry{SeqStart: last.SeqStart, SeqEnd: last.SeqEnd, TurnID: last.TurnID, Provider: last.Provider, At: last.Timestamp, Item: last.Item}
+	}
+	lastText, sawUser := 0, false
+	for _, e := range tl.Entries {
+		switch itemType(e.Item) {
+		case "user_message":
+			lastText, sawUser = 0, true
+		case "assistant_message", "reasoning":
+			lastText = e.SeqStart
+		}
+	}
+	if lastText > 0 {
+		if s.lastTextSeqStart == nil {
+			s.lastTextSeqStart = map[string]int{}
+		}
+		s.lastTextSeqStart[id] = lastText
+	} else if whole || sawUser {
+		delete(s.lastTextSeqStart, id)
 	}
 	if whole && s.toolCalls != nil {
 		delete(s.toolCalls, id)

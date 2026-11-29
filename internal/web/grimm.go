@@ -703,7 +703,8 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 		var lastState, lastWFRuns string
 		var quota []json.RawMessage
 		var quotaAt time.Time
-		sendState := func(withQuota bool) error {
+		var quotaHasHostErr bool
+		sendState := func(withQuota, forceQuota bool) error {
 			session, err := grimmJSON(ctx, v.pool, `SELECT to_jsonb(s) FROM grimm_session_status s WHERE id = $1`, id)
 			if err != nil {
 				return err
@@ -720,11 +721,19 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 			if err != nil {
 				return err
 			}
-			if quota == nil || (withQuota && time.Since(quotaAt) >= grimmQuotaCacheTTL) {
+			if quota == nil || forceQuota || (withQuota && (quotaHasHostErr || time.Since(quotaAt) >= grimmQuotaCacheTTL)) {
 				if quota, err = plans.SessionQuotaJSON(ctx, v.pool, id); err != nil {
 					return err
 				}
 				quotaAt = time.Now()
+				quotaHasHostErr = false
+				for _, q := range quota {
+					s := string(q)
+					if strings.Contains(s, "Host not connected to Paseo") || strings.Contains(s, "Provider unavailable") {
+						quotaHasHostErr = true
+						break
+					}
+				}
 			}
 			if len(session) == 0 {
 				return errors.New("session gone")
@@ -875,7 +884,7 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 				return sendThread(first)
 			}
 			if what == readState {
-				return sendState(false)
+				return sendState(true, false)
 			}
 			if err := follow(); err != nil {
 				return err
@@ -884,7 +893,7 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 			if err := sendThread(first); err != nil {
 				return err
 			}
-			if err := sendState(true); err != nil {
+			if err := sendState(true, false); err != nil {
 				return err
 			}
 			if err := sendRows("bus", busQ, &lastBus, 150); err != nil {

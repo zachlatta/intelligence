@@ -176,11 +176,12 @@ type TimelineStreamEvent struct {
 type Client struct {
 	conn *websocket.Conn
 	// streamEvents has each agent_stream event the daemon pushed for a subscribed timeline; a full
-	// channel drops it, as its reader rereads the timeline on a seq gap
-	streamEvents chan TimelineStreamEvent
-	info         ServerInfo
-	events       chan Event
-	nextID       atomic.Uint64
+	// channel drops it and signals streamDropped so its reader rereads the timeline.
+	streamEvents  chan TimelineStreamEvent
+	streamDropped chan struct{}
+	info          ServerInfo
+	events        chan Event
+	nextID        atomic.Uint64
 
 	mu      sync.Mutex
 	pending map[string]chan reply
@@ -211,7 +212,7 @@ func Dial(ctx context.Context, t Target) (*Client, error) {
 		conn.CloseNow()
 		return nil, fmt.Errorf("hello: %w", err)
 	}
-	c := &Client{conn: conn, events: make(chan Event, 256), streamEvents: make(chan TimelineStreamEvent, 256), pending: map[string]chan reply{}, done: make(chan struct{})}
+	c := &Client{conn: conn, events: make(chan Event, 256), streamEvents: make(chan TimelineStreamEvent, 1024), streamDropped: make(chan struct{}, 1), pending: map[string]chan reply{}, done: make(chan struct{})}
 	for {
 		_, b, err := conn.Read(ctx)
 		if err != nil {
@@ -257,6 +258,9 @@ func (c *Client) Events() <-chan Event { return c.events }
 // TimelineStreamEvents delivers decoded agent_stream payloads for the agents SubscribeTimelines
 // named. An event without Item says only "read the timeline again".
 func (c *Client) TimelineStreamEvents() <-chan TimelineStreamEvent { return c.streamEvents }
+
+// TimelineStreamDropped signals that one or more stream events were dropped because the reader fell behind.
+func (c *Client) TimelineStreamDropped() <-chan struct{} { return c.streamDropped }
 
 // SubscribeTimelines asks the daemon to push agent_stream events for agentIDs' timelines, and
 // returns the subscription (ReleaseSubscription ends it). With the client's selective timeline
@@ -490,7 +494,11 @@ func (c *Client) read() {
 				}
 				select {
 				case c.streamEvents <- ev:
-				default: // the reader is behind: it rereads what it was told of anyway
+				default:
+					select {
+					case c.streamDropped <- struct{}{}:
+					default:
+					}
 				}
 			}
 		case "rpc_error":

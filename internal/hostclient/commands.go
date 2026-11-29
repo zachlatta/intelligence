@@ -513,9 +513,7 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 	if a, ok := parsed.(ParkAgentsArgs); ok && a.WaitForAgent != "" {
 		return w.parkAfterTurn(ctx, a)
 	}
-	w.mu.Lock()
-	c := w.client
-	w.mu.Unlock()
+	c := w.waitClient(ctx, cmd)
 	if c == nil {
 		if a, ok := parsed.(ContinueEmailArgs); ok {
 			return CommandResult{AgentID: a.AgentID, NotDelivered: true, FailureStage: "connect"}, errors.New("not connected to the Paseo daemon")
@@ -606,6 +604,9 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 		}
 		ag := *a.Agent
 		ag.WorkspaceID, ag.Cwd = ws.ID, ws.Directory
+		if err := w.ensureProviderReady(ctx, ag.Provider); err != nil {
+			return CommandResult{WorkspaceID: ws.ID, WorktreeBaseFallback: fallback}, fmt.Errorf("made workspace %s, but its agent: %w", ws.ID, err)
+		}
 		ag.Model, ag.Thinking = w.startModel(ag.Provider, ag.Model, ag.Thinking)
 		// its own idempotency key: a repeat returns the same agent, never the workspace
 		res, err := createAgent(ctx, c, ag, key, key+":agent", key+":agent:retry:"+cmd.ID)
@@ -624,6 +625,9 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 			if a.Cwd == "" {
 				return CommandResult{}, fmt.Errorf("no workspace %s on this host", a.WorkspaceID)
 			}
+		}
+		if err := w.ensureProviderReady(ctx, a.Provider); err != nil {
+			return CommandResult{}, err
 		}
 		a.Model, a.Thinking = w.startModel(a.Provider, a.Model, a.Thinking)
 		return createAgent(ctx, c, a, key, key, key+":retry:"+cmd.ID)

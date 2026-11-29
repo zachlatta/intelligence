@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
+	"os/exec"
 	"reflect"
 	"slices"
 	"strings"
@@ -18,16 +20,22 @@ import (
 // it reads them once per connection, then applies the updates the daemon pushes. When the
 // connection ends it reports why and dials again.
 type Watcher struct {
-	Dial       func(ctx context.Context) (*paseo.Client, error)
-	RetryEvery time.Duration // between dial attempts; default 5s
-	Now        func() time.Time
+	Dial        func(ctx context.Context) (*paseo.Client, error)
+	RetryEvery  time.Duration // between dial attempts; default 5s
+	ConnectWait time.Duration // max wait for Paseo to connect before failing a command; default 60s when Run is active
+	Now         func() time.Time
 	// Tags, when set, gives a workspace's tags (tags.go). It is asked once per workspace, and again
 	// only after it fails.
 	Tags func(workspaceID string) ([]string, error)
 	// Sandbox, when set, runs sandbox_create and sandbox_remove commands on this host.
 	Sandbox *sandbox.Manager
+	// DiagnoseProvider, when set, runs a provider diagnostic when a provider is in error state;
+	// nil runs `paseo provider diagnostic <provider>`.
+	DiagnoseProvider func(ctx context.Context, provider string) error
 
 	mu          sync.Mutex
+	running     bool
+	diagRanAt   map[string]time.Time
 	client      *paseo.Client
 	err         string
 	info        paseo.ServerInfo
@@ -51,17 +59,19 @@ type Watcher struct {
 
 	// pushed timelines: the daemon streams the timelines of live agents (LiveLabel) on this
 	// connection's subscription (subID, for the agents subSet names), and each push goes to
-	// streamEvents; a full channel drops it, and its reader falls back to rereading the timeline.
-	streamEvents chan paseo.TimelineStreamEvent
-	subID        string
-	subSet       string
+	// streamEvents; a full channel drops it and signals streamDropped so the reader rereads.
+	streamEvents  chan paseo.TimelineStreamEvent
+	streamDropped chan struct{}
+	subID         string
+	subSet        string
 }
 
 func (w *Watcher) init() {
 	w.once.Do(func() {
 		w.changed = make(chan struct{}, 1)
 		w.fastChanged = make(chan struct{}, 1)
-		w.streamEvents = make(chan paseo.TimelineStreamEvent, 256)
+		w.streamEvents = make(chan paseo.TimelineStreamEvent, 1024)
+		w.streamDropped = make(chan struct{}, 1)
 		if w.RetryEvery == 0 {
 			w.RetryEvery = 5 * time.Second
 		}
@@ -77,12 +87,18 @@ func (w *Watcher) TimelineStreamEvents() <-chan paseo.TimelineStreamEvent {
 	return w.streamEvents
 }
 
+// TimelineStreamDropped signals that one or more timeline stream events were dropped due to backpressure.
+func (w *Watcher) TimelineStreamDropped() <-chan struct{} {
+	w.init()
+	return w.streamDropped
+}
+
 // liveSet is the ids of the agents labelled LiveLabel, sorted and joined: whose timelines the
 // daemon should push.
 func (w *Watcher) liveSetLocked() []string {
 	var ids []string
 	for id, a := range w.agents {
-		if a.Labels[LiveLabel] != "" {
+		if a.Labels[LiveLabel] != "" && loaded[a.Status] {
 			ids = append(ids, id)
 		}
 	}
@@ -148,6 +164,15 @@ func (w *Watcher) signalFast() {
 // Run connects and follows the daemon until ctx ends.
 func (w *Watcher) Run(ctx context.Context) {
 	w.init()
+	w.mu.Lock()
+	w.running = true
+	w.mu.Unlock()
+	defer func() {
+		w.mu.Lock()
+		w.running = false
+		w.wakeLocked()
+		w.mu.Unlock()
+	}()
 	for ctx.Err() == nil {
 		err := w.session(ctx)
 		w.mu.Lock()
@@ -233,7 +258,16 @@ func (w *Watcher) session(ctx context.Context) error {
 		case ev := <-c.TimelineStreamEvents():
 			select {
 			case w.streamEvents <- ev:
-			default: // its reader is behind: a seq gap or the live tick makes it reread the timeline
+			default:
+				select {
+				case w.streamDropped <- struct{}{}:
+				default:
+				}
+			}
+		case <-c.TimelineStreamDropped():
+			select {
+			case w.streamDropped <- struct{}{}:
+			default:
 			}
 		}
 	}
@@ -374,6 +408,115 @@ func (w *Watcher) Snapshot() PaseoStatus {
 	}
 	slices.SortFunc(s.Agents, func(a, b Agent) int { return cmp.Or(a.CreatedAt.Compare(b.CreatedAt), cmp.Compare(a.ID, b.ID)) })
 	return s
+}
+
+// waitClient returns the connected Paseo client, waiting while Watcher.Run is reconnecting
+// instead of immediately failing commands during a transient daemon restart.
+func (w *Watcher) waitClient(ctx context.Context, cmd Command) *paseo.Client {
+	w.init()
+	w.mu.Lock()
+	if w.client != nil || (!w.running && w.ConnectWait == 0) {
+		c := w.client
+		w.mu.Unlock()
+		return c
+	}
+	wait := w.ConnectWait
+	if wait <= 0 {
+		wait = 60 * time.Second
+	}
+	deadline := w.Now().Add(wait)
+	if !cmd.ExpiresAt.IsZero() && cmd.ExpiresAt.Before(deadline) {
+		deadline = cmd.ExpiresAt
+	}
+	w.mu.Unlock()
+
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(rem)
+	defer timer.Stop()
+	for {
+		w.mu.Lock()
+		if w.client != nil {
+			c := w.client
+			w.mu.Unlock()
+			return c
+		}
+		if !w.running && w.ConnectWait == 0 {
+			w.mu.Unlock()
+			return nil
+		}
+		if w.wake == nil {
+			w.wake = make(chan struct{})
+		}
+		ch := w.wake
+		w.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-timer.C:
+			return nil
+		case <-ch:
+		}
+	}
+}
+
+// providerDiagnosticCooldown bounds how often `paseo provider diagnostic <p>` runs per provider.
+const providerDiagnosticCooldown = 30 * time.Second
+
+// ensureProviderReady checks the daemon's reported status for provider before starting an agent.
+// If the provider is in an error state (e.g. sticky `spawn agy ENOENT`), it runs
+// `paseo provider diagnostic <provider>` once, refreshes daemon status, and returns an error if
+// the provider is still unavailable so the caller can retry later instead of failing blindly.
+func (w *Watcher) ensureProviderReady(ctx context.Context, provider string) error {
+	if provider == "" {
+		return nil
+	}
+	w.init()
+	check := func() (inError bool, errMsg string) {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		for _, p := range w.status.Providers {
+			if p.Provider == provider {
+				if !p.Available || p.Error != "" {
+					return true, cmp.Or(p.Error, "provider unavailable")
+				}
+				return false, ""
+			}
+		}
+		return false, ""
+	}
+	inErr, errMsg := check()
+	if !inErr {
+		return nil
+	}
+	w.mu.Lock()
+	if w.diagRanAt == nil {
+		w.diagRanAt = map[string]time.Time{}
+	}
+	last := w.diagRanAt[provider]
+	shouldRun := last.IsZero() || w.Now().Sub(last) >= providerDiagnosticCooldown
+	if shouldRun {
+		w.diagRanAt[provider] = w.Now()
+	}
+	diagFn := w.DiagnoseProvider
+	w.mu.Unlock()
+	if shouldRun {
+		dctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		if diagFn != nil {
+			_ = diagFn(dctx, provider)
+		} else {
+			_ = exec.CommandContext(dctx, "paseo", "provider", "diagnostic", provider).Run()
+		}
+		cancel()
+		w.RefreshStatus(ctx)
+		inErr, errMsg = check()
+		if !inErr {
+			return nil
+		}
+	}
+	return fmt.Errorf("provider %s is in error state: %s", provider, errMsg)
 }
 
 // withCatalog is p with the models and modes of its catalog entry e.

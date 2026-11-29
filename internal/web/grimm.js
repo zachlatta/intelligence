@@ -645,6 +645,10 @@ function renderSession() {
       if (s.container_id) parts.push(`container: ${String(s.container_id).slice(0, 12)}`);
       if (s.container_error) parts.push(`error: ${s.container_error}`);
       sbxEl.title = parts.join(" · ");
+    } else {
+      sbxEl.dataset.status = "";
+      $("#g-sandbox-label").textContent = "";
+      sbxEl.title = "";
     }
   }
   const endSbxNote = $("#g-end-sandbox-note");

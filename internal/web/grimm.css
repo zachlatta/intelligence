@@ -521,6 +521,7 @@
   border: 1px solid rgba(14, 165, 233, .38); background: rgba(14, 165, 233, .1); color: #0369a1;
   white-space: nowrap; flex-shrink: 0;
 }
+.g-sandbox[hidden] { display: none; }
 @media (prefers-color-scheme: dark) {
   .g-sandbox { color: #7dd3fc; border-color: rgba(56, 189, 248, .38); background: rgba(56, 189, 248, .12); }
 }
