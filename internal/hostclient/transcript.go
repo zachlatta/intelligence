@@ -57,6 +57,8 @@ type TranscriptSync struct {
 
 	cursors          map[string]TranscriptCursor           // the server's copy, by agent
 	synced           map[string]time.Time                  // each agent's UpdatedAt when it was last synced
+	syncedStatus     map[string]string                     // each agent's Status when it was last synced
+	streamDirty      map[string]bool                       // agents that received PushStreamEvent since last full Sync
 	active           map[string]TranscriptEntry            // latest projected entry per agent for chunk merging
 	toolCalls        map[string]map[string]TranscriptEntry // agentID -> callId -> latest tool_call entry
 	lastTextSeqStart map[string]int                        // SeqStart of last text entry in the current turn
@@ -229,6 +231,10 @@ func (s *TranscriptSync) PushStreamEvent(ctx context.Context, ev paseo.TimelineS
 		cur.LastSeqEnd = ev.Seq
 	}
 	s.cursors[ev.AgentID] = cur
+	if s.streamDirty == nil {
+		s.streamDirty = map[string]bool{}
+	}
+	s.streamDirty[ev.AgentID] = true
 	if s.OnFileEdit != nil && itemMayEditFiles(entry.Item) {
 		s.OnFileEdit(ev.AgentID)
 	}
@@ -317,7 +323,7 @@ func mergeToolCallItem(prevRaw json.RawMessage, incoming map[string]any) (json.R
 // Reset forgets what the server has, so the next Sync reads its cursors again (a new stream: the
 // server may have changed meanwhile).
 func (s *TranscriptSync) Reset() {
-	s.cursors, s.synced, s.active, s.toolCalls, s.lastTextSeqStart = nil, nil, nil, nil, nil
+	s.cursors, s.synced, s.syncedStatus, s.streamDirty, s.active, s.toolCalls, s.lastTextSeqStart = nil, nil, nil, nil, nil, nil, nil
 }
 
 // loaded statuses: the daemon holds these agents' timelines, so reading one starts nothing.
@@ -351,7 +357,7 @@ func (s *TranscriptSync) Sync(ctx context.Context, agents []Agent) error {
 		if s.DirExists != nil && a.Cwd != "" && !s.DirExists(a.Cwd) {
 			continue
 		}
-		if t, ok := s.synced[a.ID]; ok && t.Equal(a.UpdatedAt) && a.Status != "running" {
+		if t, ok := s.synced[a.ID]; ok && t.Equal(a.UpdatedAt) && a.Status != "running" && s.syncedStatus[a.ID] == a.Status && !s.streamDirty[a.ID] {
 			continue
 		}
 		err := s.syncAgent(ctx, a.ID, a.Status == "running")
@@ -365,6 +371,11 @@ func (s *TranscriptSync) Sync(ctx context.Context, agents []Agent) error {
 			continue
 		}
 		s.synced[a.ID] = a.UpdatedAt
+		if s.syncedStatus == nil {
+			s.syncedStatus = map[string]string{}
+		}
+		s.syncedStatus[a.ID] = a.Status
+		delete(s.streamDirty, a.ID)
 	}
 	return first
 }
