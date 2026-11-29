@@ -41,6 +41,8 @@ type Engine struct {
 	Push                 webpush.Sender
 	SecretBox            *secretbox.Box // INTELLIGENCE_SECRETS_KEY; nil: asks cannot take secrets
 	ModelQuotaAlertAfter time.Duration
+	// Logf, when set, receives admission logs instead of log.Printf.
+	Logf func(format string, args ...any)
 }
 
 func NewEngine(p *pgxpool.Pool, now func() time.Time) *Engine {
@@ -815,11 +817,14 @@ func (e *Engine) startRunTx(ctx context.Context, tx pgx.Tx, account int64, workf
 			return err
 		}
 		priority := d.EffectivePriority()
-		var why string
+		var why, admitReason string
 		if priority != PriorityImmediate { // immediate skips the queue and the host's capacity
-			why, err = e.room(ctx, tx, host, "", repo, estimate)
+			why, admitReason, err = e.roomDecision(ctx, tx, host, "", repo, estimate, false)
 		} else { // but not a host that is away (an intermittent one, asleep)
 			why, err = e.hostAway(ctx, tx, host)
+			if why == "" {
+				admitReason = "immediate priority"
+			}
 		}
 		if err != nil {
 			return err
@@ -853,6 +858,9 @@ func (e *Engine) startRunTx(ctx context.Context, tx pgx.Tx, account int64, workf
 		}
 		if why != "" {
 			return e.event(ctx, tx, r, "queued", nil, nil, why)
+		}
+		if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "start", admitReason); err != nil {
+			return err
 		}
 		return e.launch(ctx, tx, r)
 	}()
@@ -1329,12 +1337,16 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 		// project's estimate; do not count the finder twice or lose its place in the queue.
 		// A run started by hand or with immediate priority went ahead of the queue and whatever
 		// the load: its orchestrator starts too, rather than waiting behind the queue it skipped.
-		why := ""
+		why, admitReason := "", ""
 		if !r.skipsQueue() {
-			why, err = e.room(ctx, tx, r.Host, r.ID, repo, estimate)
+			why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, repo, estimate, false)
 			if err != nil {
 				return "", err
 			}
+		} else if r.StartedByHand {
+			admitReason = "started by hand"
+		} else {
+			admitReason = "immediate priority"
 		}
 		if why != "" {
 			if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status='queued', queue_reason=$2, pending_command=NULL,
@@ -1342,6 +1354,9 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 				return "", err
 			}
 			return "Project selected. The orchestrator is queued for host capacity. Stop now.", e.event(ctx, tx, r, "queued", nil, nil, why)
+		}
+		if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "project_selected", admitReason); err != nil {
+			return "", err
 		}
 		terminal, err = e.startAttempt(ctx, tx, r, func(start pgx.Tx) error {
 			startErr = e.startOrchestrator(ctx, start, r, repo)
@@ -1765,11 +1780,18 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 		if r.ResumePrompt != "" {
 			prompt += "\n\nWhile you were waiting, the following additional message(s) arrived for this run:" + r.ResumePrompt
 		}
-		var why string
+		var why, admitReason string
 		if r.skipsQueue() {
 			why, err = e.hostAway(ctx, tx, r.Host)
+			if why == "" {
+				if r.StartedByHand {
+					admitReason = "started by hand"
+				} else {
+					admitReason = "immediate priority"
+				}
+			}
 		} else {
-			why, err = e.roomFor(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory, true)
+			why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory, true)
 		}
 		if err != nil {
 			return err
@@ -1801,6 +1823,9 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 			r.Status = Queued
 			r.ResumeQueuedAt = &now
 			return e.refreshActivity(ctx, tx, r)
+		}
+		if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "resume", admitReason); err != nil {
+			return err
 		}
 		afterCmd, err := e.cancelOrAwaitPark(ctx, tx, r.ParkCommand)
 		if err != nil {

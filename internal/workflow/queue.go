@@ -34,12 +34,38 @@ type Limits struct {
 	// is treated as one that never sent its resources (its monitoring stopped), whose runs start;
 	// one that is away keeps holding until it reports again.
 	Fresh, Unmonitored time.Duration
+	// MemCeilingWindow is how far back in host_minutes to look for the observed maximum mem_total
+	// when a host has no explicit hosts.mem_ceiling_bytes configured. On a KVM guest whose balloon
+	// idles below its maximum RAM, peak admission gates against this ceiling while steady-state
+	// MemPct still gates against current mem_total (real free memory safety check).
+	MemCeilingWindow time.Duration
+	// LightRunMaxBytes, LightRunMinFreeBytes and LightRunMaxUsedPct admit light runs (such as
+	// project finders, <= 1.5 GiB) despite an active run's unconsumed peak estimate when real free
+	// memory is at least 6 GiB and current used memory is under 65%. Zero LightRunMaxBytes turns
+	// the rule off.
+	LightRunMaxBytes     int64
+	LightRunMinFreeBytes int64
+	LightRunMaxUsedPct   float64
 }
 
 // DefaultLimits queue runs at 85% CPU, a load of 1.5 per CPU, 80% memory with the runs still
-// starting, or 95% memory should a new run's peak meet the largest peak to come of those going.
+// starting, or 95% memory should a new run's peak meet the largest peak to come of those going
+// (against the host's observed or configured memory ceiling), while admitting light runs (<= 1.5 GiB)
+// when real free memory is at least 6 GiB and used is under 65%.
 func DefaultLimits() Limits {
-	return Limits{CPUPct: 85, MemPct: 80, MemPeakPct: 95, MemPeaks: 1, LoadPerCPU: 1.5, Fresh: 3 * time.Minute, Unmonitored: 30 * time.Minute}
+	return Limits{
+		CPUPct:               85,
+		MemPct:               80,
+		MemPeakPct:           95,
+		MemPeaks:             1,
+		LoadPerCPU:           1.5,
+		Fresh:                3 * time.Minute,
+		Unmonitored:          30 * time.Minute,
+		MemCeilingWindow:     30 * 24 * time.Hour,
+		LightRunMaxBytes:     1536 << 20, // 1.5 GiB
+		LightRunMinFreeBytes: 6 << 30,    // 6 GiB
+		LightRunMaxUsedPct:   65,
+	}
 }
 
 // QueueEvery is how often queued runs are checked for room, besides each host minute and each
@@ -53,11 +79,11 @@ func lockQueue(ctx context.Context, tx pgx.Tx, host string) error {
 }
 
 type minute struct {
-	At               time.Time
-	CPUs             int
-	CPU              *float64
-	Load1            float64
-	MemTotal, MemMin int64
+	At                           time.Time
+	CPUs                         int
+	CPU                          *float64
+	Load1                        float64
+	MemTotal, MemCeiling, MemMin int64
 }
 
 // hostRun is one of a host's runs as its capacity sees it.
@@ -139,6 +165,25 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host string) (*cap
 		host).Scan(&c.cpuRun, &c.loadRun); err != nil {
 		return nil, err
 	}
+	if c.m.MemTotal > 0 {
+		var configured int64
+		if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT mem_ceiling_bytes FROM hosts WHERE name = $1), 0)`, host).Scan(&configured); err != nil {
+			return nil, err
+		}
+		switch {
+		case configured > 0:
+			c.m.MemCeiling = max(configured, c.m.MemTotal)
+		case l.MemCeilingWindow > 0:
+			var observed int64
+			if err := tx.QueryRow(ctx, `SELECT coalesce(max(mem_total), 0) FROM host_minutes WHERE host = $1 AND minute >= $2`,
+				host, now.Add(-l.MemCeilingWindow)).Scan(&observed); err != nil {
+				return nil, err
+			}
+			c.m.MemCeiling = max(observed, c.m.MemTotal)
+		default:
+			c.m.MemCeiling = c.m.MemTotal
+		}
+	}
 	// Starting: from a run's launch for as long as it finds its project (its orchestrator is still
 	// to come), and then until the host reports its start command (launch_command: the workspace and
 	// orchestrator) done and that minute began after it. A failed or expired attempt keeps its room
@@ -218,14 +263,30 @@ type candidate struct {
 // and its entire unconsumed peak below the peak ceiling. An oversized head still
 // permits backfill; it cannot claim the unbounded solo exception.
 func (c *capacity) fits(k candidate, alone bool) string {
+	block, _ := c.fitsDecision(k, alone)
+	return block
+}
+
+// fitsDecision returns (blockReason, admitReason) for candidate k. Exactly one is non-empty.
+//
+// Balloon-aware memory admission: when m.MemCeiling > m.MemTotal (a KVM guest whose balloon idles
+// below its maximum RAM), peak headroom (MemPeakPct) and the solo half-host cap gate against
+// m.MemCeiling, while steady-state MemPct still gates against current m.MemTotal so real free
+// memory remains the OOM safety margin.
+//
+// Light-run admission: runs with an estimate <= LightRunMaxBytes (1.5 GiB by default, e.g. project
+// finders) are admitted despite an active run's unconsumed peak when real free memory (after other
+// starting runs) is at least LightRunMinFreeBytes (6 GiB) and current used memory (including other
+// starting runs) is under LightRunMaxUsedPct (65%).
+func (c *capacity) fitsDecision(k candidate, alone bool) (blockReason, admitReason string) {
 	if c.away != "" {
-		return c.away
+		return c.away, ""
 	}
 	if c.open {
-		return ""
+		return "", "unmonitored"
 	}
 	if c.hold != "" {
-		return c.hold
+		return c.hold, ""
 	}
 	l, m := c.limits, c.m
 	before := func(r hostRun) bool {
@@ -267,6 +328,7 @@ func (c *capacity) fits(k candidate, alone bool) string {
 	}
 	kHeadroom := max(float64(k.Memory)-ownResident, 0)
 	kStart := min(kHeadroom, float64(finderMemory))
+	otherStarts := starts
 	starts += kStart
 	with := "this one"
 	if started > 0 {
@@ -279,12 +341,28 @@ func (c *capacity) fits(k candidate, alone bool) string {
 			why = append(why, fmt.Sprintf("CPU %.0f%% now, %s with %s (queues at %.0f%%)", *m.CPU, about(p), with, l.CPUPct))
 		}
 	}
+	memAdmit := "normal"
 	if m.MemTotal > 0 {
-		pct := func(b float64) float64 { return 100 * b / float64(m.MemTotal) }
-		used := pct(max(usedBytes, 0))
-		solo := active == 0 && k.Memory <= m.MemTotal/2 &&
-			(l.MemPct <= 0 || used < l.MemPct) &&
-			(l.MemPeakPct <= 0 || used+pct(kHeadroom) < l.MemPeakPct)
+		ceiling := max(m.MemCeiling, m.MemTotal)
+		ballooned := ceiling > m.MemTotal
+		curUsedBytes := max(usedBytes, 0)
+		pctCur := func(b float64) float64 { return 100 * b / float64(m.MemTotal) }
+		pctCeil := func(b float64) float64 { return 100 * b / float64(ceiling) }
+		curUsed := pctCur(curUsedBytes)
+		curSteady := curUsed + pctCur(starts)
+		ceilUsed := pctCeil(curUsedBytes)
+		ceilSteady := ceilUsed + pctCeil(starts)
+		realFreeBytes := max(float64(m.MemTotal)-curUsedBytes-otherStarts, 0)
+		realUsedWithOtherStarts := pctCur(curUsedBytes + otherStarts)
+
+		solo := active == 0 && k.Memory <= ceiling/2 &&
+			(l.MemPct <= 0 || curUsed < l.MemPct) &&
+			(l.MemPeakPct <= 0 || ceilUsed+pctCeil(kHeadroom) < l.MemPeakPct)
+		lightRun := l.LightRunMaxBytes > 0 && k.Memory <= l.LightRunMaxBytes &&
+			realFreeBytes >= float64(l.LightRunMinFreeBytes) &&
+			realUsedWithOtherStarts < l.LightRunMaxUsedPct &&
+			(l.MemPct <= 0 || curSteady < l.MemPct)
+
 		slices.SortFunc(peaks, func(a, b float64) int { return cmp.Compare(b, a) })
 		counted := peaks[:min(max(l.MemPeaks, 0), len(peaks))]
 		var othersPeak float64
@@ -292,15 +370,37 @@ func (c *capacity) fits(k candidate, alone bool) string {
 			othersPeak += p
 		}
 		peak := kHeadroom - kStart + othersPeak
-		steady := used + pct(starts)
+		ceilPeak := ceilSteady + pctCeil(peak)
+		curPeak := curSteady + pctCur(peak)
 		var reason string
 		switch {
 		case solo:
-		case l.MemPct > 0 && steady >= l.MemPct:
-			reason = fmt.Sprintf("memory %.0f%% used now, %s with %s (queues at %.0f%%)", used, about(steady), with, l.MemPct)
-		case l.MemPeakPct > 0 && steady+pct(peak) >= l.MemPeakPct:
-			over := steady + pct(peak)
-			reason = fmt.Sprintf("memory %.0f%% used now, %s %s (queues at %.0f%%)", used, about(over), peaksWords(len(counted)), l.MemPeakPct)
+			if ballooned && (k.Memory > m.MemTotal/2 || (l.MemPeakPct > 0 && curUsed+pctCur(kHeadroom) >= l.MemPeakPct)) {
+				memAdmit = fmt.Sprintf("solo balloon ceiling (%.0f%% of %.1f GiB ceiling, %.1f GiB free)", ceilUsed, float64(ceiling)/(1<<30), float64(m.MemMin)/(1<<30))
+			} else {
+				memAdmit = fmt.Sprintf("solo (%.0f%% used, %.1f GiB free)", curUsed, float64(m.MemMin)/(1<<30))
+			}
+		case l.MemPct > 0 && curSteady >= l.MemPct:
+			reason = fmt.Sprintf("memory %.0f%% used now, %s with %s (queues at %.0f%%)", curUsed, about(curSteady), with, l.MemPct)
+		case lightRun:
+			if l.MemPeakPct > 0 && ceilPeak >= l.MemPeakPct {
+				memAdmit = fmt.Sprintf("light run (%.1f GiB <= %.1f GiB, %.0f%% used, %.1f GiB free)",
+					float64(k.Memory)/(1<<30), float64(l.LightRunMaxBytes)/(1<<30), realUsedWithOtherStarts, realFreeBytes/(1<<30))
+			} else if ballooned && l.MemPeakPct > 0 && curPeak >= l.MemPeakPct {
+				memAdmit = fmt.Sprintf("balloon ceiling (%.0f%% of %.1f GiB ceiling, %.0f%% peak, %.1f GiB free)",
+					ceilUsed, float64(ceiling)/(1<<30), ceilPeak, float64(m.MemMin)/(1<<30))
+			} else {
+				memAdmit = fmt.Sprintf("normal (%.0f%% used, %.0f%% peak, %.1f GiB free)", curUsed, ceilPeak, float64(m.MemMin)/(1<<30))
+			}
+		case l.MemPeakPct > 0 && ceilPeak >= l.MemPeakPct:
+			reason = fmt.Sprintf("memory %.0f%% used now, %s %s (queues at %.0f%%)", ceilUsed, about(ceilPeak), peaksWords(len(counted)), l.MemPeakPct)
+		default:
+			if ballooned && l.MemPeakPct > 0 && curPeak >= l.MemPeakPct {
+				memAdmit = fmt.Sprintf("balloon ceiling (%.0f%% of %.1f GiB ceiling, %.0f%% peak, %.1f GiB free)",
+					ceilUsed, float64(ceiling)/(1<<30), ceilPeak, float64(m.MemMin)/(1<<30))
+			} else {
+				memAdmit = fmt.Sprintf("normal (%.0f%% used, %.0f%% peak, %.1f GiB free)", curUsed, ceilPeak, float64(m.MemMin)/(1<<30))
+			}
 		}
 		if reason != "" {
 			project := k.Repo
@@ -319,9 +419,9 @@ func (c *capacity) fits(k candidate, alone bool) string {
 		}
 	}
 	if len(why) == 0 {
-		return ""
+		return "", memAdmit
 	}
-	return c.host + " is near capacity: " + strings.Join(why, "; ")
+	return c.host + " is near capacity: " + strings.Join(why, "; "), ""
 }
 
 // peaksWords says which peaks the projection counts: the new run's, and n of the runs going.
@@ -390,32 +490,24 @@ func heldFor(ahead int, host string, q run) string {
 		runsWord(ahead), host, q.Title)
 }
 
-// room says why a run (candidate's id, "" for a new one; its repository and memory estimate) has
-// to wait on host, or "" if it can start now (fits). A run waits for the runs queued before it
-// that can start now, and for one the runs after it are keeping waiting (heldFor). Runs ahead that
-// older runs are holding (they need more room than the host has beside those) do not hold it: a
-// run that fits starts ahead of them, so a heavy run at the head no longer keeps every light run
-// behind it waiting. Call it holding the host's queue lock (lockQueue).
-func (e *Engine) room(ctx context.Context, tx pgx.Tx, host, candidateID, repo string, memory int64) (string, error) {
-	return e.roomFor(ctx, tx, host, candidateID, repo, memory, false)
-}
-
-// roomFor is room, with resumeQueued=true when an answered waiting run is re-entering at the front
-// of the queue (ahead of all normal queued runs).
-func (e *Engine) roomFor(ctx context.Context, tx pgx.Tx, host, candidateID, repo string, memory int64, resumeQueued bool) (string, error) {
+// roomDecision says why a run (candidate's id, "" for a new one; its repository and memory estimate)
+// has to wait on host (blockReason), or why it can start now (admitReason). With resumeQueued=true,
+// an answered waiting run re-enters at the front of the queue (ahead of all normal queued runs).
+// Call it holding the host's queue lock (lockQueue).
+func (e *Engine) roomDecision(ctx context.Context, tx pgx.Tx, host, candidateID, repo string, memory int64, resumeQueued bool) (blockReason, admitReason string, err error) {
 	c, err := e.loadCapacity(ctx, tx, host)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	k := candidate{ID: candidateID, Created: e.Now(), Memory: memory, Repo: repo}
 	if candidateID != "" && !resumeQueued {
 		if err := tx.QueryRow(ctx, "SELECT coalesce(resume_queued_at, created_at) FROM workflow_runs WHERE id::text = $1", candidateID).Scan(&k.Created); err != nil {
-			return "", err
+			return "", "", err
 		}
 	}
 	queue, created, err := queuedRuns(ctx, tx, host)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	var ahead []int
 	for i, q := range queue {
@@ -439,25 +531,46 @@ func (e *Engine) roomFor(ctx context.Context, tx pgx.Tx, host, candidateID, repo
 	for _, i := range ahead {
 		q := queue[i]
 		if q.skipsQueue() {
-			return fmt.Sprintf("%s queued on %s ahead of it", runsWord(len(ahead)), host), nil
+			return fmt.Sprintf("%s queued on %s ahead of it", runsWord(len(ahead)), host), "", nil
 		}
 		if q.StartRetryAt != nil {
 			if held, err := e.retryHeld(ctx, tx, q); err != nil || held != "" {
 				if err != nil {
-					return "", err
+					return "", "", err
 				}
 				continue // a retry held for its backoff or its host does not hold the queue
 			}
 		}
 		qk := candidate{ID: q.ID, Created: created[i], Memory: q.EstimatedMemory, Repo: q.Repo}
 		if c.fits(qk, false) == "" {
-			return fmt.Sprintf("%s queued on %s ahead of it", runsWord(len(ahead)), host), nil
+			return fmt.Sprintf("%s queued on %s ahead of it", runsWord(len(ahead)), host), "", nil
 		}
 		if c.fits(qk, true) == "" {
-			return heldFor(len(ahead), host, q), nil
+			return heldFor(len(ahead), host, q), "", nil
 		}
 	}
-	return c.fits(k, false), nil
+	block, admit := c.fitsDecision(k, false)
+	return block, admit, nil
+}
+
+func (e *Engine) logf(format string, args ...any) {
+	if e.Logf != nil {
+		e.Logf(format, args...)
+		return
+	}
+	log.Printf(format, args...)
+}
+
+// recordAdmission persists the admission reason on the run and emits a structured log line.
+func (e *Engine) recordAdmission(ctx context.Context, tx pgx.Tx, runID, host, stage, reason string) error {
+	if reason == "" {
+		reason = "normal"
+	}
+	if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET admission_reason = $2 WHERE id = $1", runID, reason); err != nil {
+		return err
+	}
+	e.logf("workflow admission: run=%s host=%s stage=%s reason=%s", runID, host, stage, reason)
+	return nil
 }
 
 // StartQueued starts, on each host with a queue, its queued runs in order while the host has room
@@ -544,7 +657,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 	}
 	reasons := map[string]string{}
 	var pick *run
-	var why string
+	var why, admitReason string
 	var holding *run // a run ahead that only the runs after it keep waiting
 	passed := 0
 	for i := range queue {
@@ -553,7 +666,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 		// gone back in when it chose its project, before started_by_hand kept it out). Immediate runs
 		// come next, ahead of normal ones.
 		if r.Status == Queued && r.StartedByHand {
-			pick, why = &r, startedByHand
+			pick, why, admitReason = &r, startedByHand, "started by hand"
 			break
 		}
 		if r.StartRetryAt != nil {
@@ -567,7 +680,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 			}
 		}
 		if r.Priority == PriorityImmediate {
-			pick, why = &r, "immediate priority, ahead of the queue"
+			pick, why, admitReason = &r, "immediate priority, ahead of the queue", "immediate priority"
 			break
 		}
 		if holding != nil {
@@ -575,15 +688,17 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 			continue
 		}
 		k := candidate{ID: r.ID, Created: created[i], Memory: r.EstimatedMemory, Repo: r.Repo}
-		if reason := c.fits(k, false); reason != "" {
+		if reason, admit := c.fitsDecision(k, false); reason != "" {
 			reasons[r.ID] = reason
 			passed++
 			if c.fits(k, true) == "" {
 				holding = &queue[i]
 			}
 			continue
+		} else {
+			admitReason = admit
 		}
-		pick, why = &r, host+" has room"
+		pick, why = &r, host+" has room ("+admitReason+")"
 		if passed > 0 {
 			why += fmt.Sprintf(", ahead of %s queued before it that need more room", runsWord(passed))
 		}
@@ -617,6 +732,9 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 		return false, err
 	}
 	if r.Status == Queued && r.StartedByHand {
+		if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "dequeue", admitReason); err != nil {
+			return false, err
+		}
 		return true, e.dequeue(ctx, tx, r, why)
 	}
 	// A permanent refusal must not leave this run blocking the host.
@@ -628,8 +746,12 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 	}
 	spCtx, commitPushes := e.CollectPushes(ctx)
 	var started bool
+	if err := e.recordAdmission(spCtx, sp, r.ID, r.Host, "dequeue", admitReason); err != nil {
+		_ = sp.Rollback(ctx)
+		return false, err
+	}
 	if r.StartRetryAt != nil {
-		started, err = e.dequeueRetry(spCtx, sp, r, host+" has room for the retry")
+		started, err = e.dequeueRetry(spCtx, sp, r, host+" has room for the retry ("+admitReason+")")
 	} else {
 		err = e.dequeue(spCtx, sp, r, why)
 		started = err == nil
@@ -750,8 +872,13 @@ func (e *Engine) StartNow(ctx context.Context, account int64, runID string) erro
 		}
 		r.StartedByHand = true
 		why := startedByHand
+		admitReason := "started by hand"
 		if actor := apiActorFrom(ctx); actor.KeyID != "" {
 			why = fmt.Sprintf("started by API key %q, ahead of the queue", actor.KeyName)
+			admitReason = fmt.Sprintf("started by API key %q", actor.KeyName)
+		}
+		if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "start_now", admitReason); err != nil {
+			return err
 		}
 		return e.dequeue(ctx, tx, r, why)
 	})

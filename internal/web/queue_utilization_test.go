@@ -76,42 +76,50 @@ func TestTheNovember16QueueStartsSmallRunsAroundAHeavyHead(t *testing.T) {
 		t.Errorf("head's reason = %q", reason)
 	}
 	var small []string
-	for i := range 6 {
+	for i := range 9 {
 		clock.Add(time.Second)
 		small = append(small, startRun(t, h, finder, fmt.Sprintf("small task %d", i)))
 	}
-	// 6 GiB used and a 7.7 GiB peak still to come for the long run: four finders' starts fit
-	// beside it under 95% of 19 GiB, a fifth does not.
-	for i, want := range []string{"finding_project", "finding_project", "finding_project", "finding_project", "queued", "queued"} {
+	// 6 GiB used and a 7.7 GiB peak still to come for the long run: four finders fit under 95%
+	// of 19 GiB and three more fit via the light-run rule (<65% used, >=6 GiB free); an eighth
+	// pushes effective used to 68% and queues.
+	for i, want := range []string{
+		"finding_project", "finding_project", "finding_project", "finding_project",
+		"finding_project", "finding_project", "finding_project", "queued", "queued",
+	} {
 		if got := runField(t, h, small[i], "status"); got != want {
 			t.Fatalf("small task %d = %v, want %v: %v", i, got, want, runField(t, h, small[i], "queue_reason"))
 		}
 	}
-	if reason := runField(t, h, small[4], "queue_reason").(string); !strings.Contains(reason, "memory") {
-		t.Errorf("fifth small task's reason = %q, want its own memory reason", reason)
+	if reason := runField(t, h, small[7], "queue_reason").(string); !strings.Contains(reason, "memory") {
+		t.Errorf("eighth small task's reason = %q, want its own memory reason", reason)
 	}
 	code, r := sqlPost(t, h, q(`SELECT text FROM workflow_run_events WHERE run_id = '`+small[0]+`' AND kind = 'dequeued'`))
 	if code != http.StatusOK || len(r.Rows) != 0 {
 		t.Errorf("a run that never queued has a dequeued event: %+v", r)
 	}
-	for _, agent := range []string{"finder-0", "finder-1", "finder-2", "finder-3"} {
-		succeed(t, b, b.command(), `{"agentId":"`+agent+`"}`)
+	for i := range 7 {
+		succeed(t, b, b.command(), fmt.Sprintf(`{"agentId":"finder-%d"}`, i))
 	}
 
-	// The long run ends. A minute on, the finders use 1.5 GiB each: the head would fit, were it not
-	// for them, so the queue holds for it, and the small tasks behind it wait, though they fit.
+	// The long run ends. A minute on, the finders hold 6 GiB total (10.8 GiB used): the head would
+	// fit, were it not for them, so the queue holds for it, and the small tasks behind it wait,
+	// though they fit.
 	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET status='succeeded', finished_at=$2 WHERE id=$1`, long, clock.Now()); err != nil {
 		t.Fatal(err)
 	}
 	clock.Add(time.Minute)
 	at = clock.Now()
-	resident(at, map[string]int64{"orch-s1": 614 << 20, "orch-s2": 614 << 20,
-		"finder-0": 1536 << 20, "finder-1": 1536 << 20, "finder-2": 1536 << 20, "finder-3": 1536 << 20})
+	resident(at, map[string]int64{
+		"orch-s1": 614 << 20, "orch-s2": 614 << 20,
+		"finder-0": 878 << 20, "finder-1": 878 << 20, "finder-2": 878 << 20, "finder-3": 878 << 20,
+		"finder-4": 878 << 20, "finder-5": 878 << 20, "finder-6": 878 << 20,
+	})
 	memMinute(t, b, at, 19*gib, 19*gib-11059<<20) // 10.8 GiB used
 	if got := runField(t, h, head, "status"); got != "queued" {
 		t.Fatalf("head = %v, want queued: the finders hold its room", got)
 	}
-	for _, id := range small[4:] {
+	for _, id := range small[7:] {
 		if got := runField(t, h, id, "status"); got != "queued" {
 			t.Fatalf("a small task overtook the head the finders are holding: %v", got)
 		}
@@ -122,7 +130,7 @@ func TestTheNovember16QueueStartsSmallRunsAroundAHeavyHead(t *testing.T) {
 
 	// The finders end; the next minute shows their memory gone. The head starts, and the small
 	// tasks behind it fit beside it.
-	for _, id := range small[:4] {
+	for _, id := range small[:7] {
 		if rec := call(t, h, http.MethodPost, "/api/workflow-runs/"+id+"/cancel", `{}`, sameOriginFetch); rec.Code != http.StatusNoContent {
 			t.Fatal(rec.Body)
 		}
@@ -134,8 +142,8 @@ func TestTheNovember16QueueStartsSmallRunsAroundAHeavyHead(t *testing.T) {
 	if got := runField(t, h, head, "status"); got == "queued" {
 		t.Fatalf("head still queued: %v", runField(t, h, head, "queue_reason"))
 	}
-	if got := runField(t, h, small[4], "status"); got != "finding_project" {
-		t.Fatalf("small task behind the head = %v: %v", got, runField(t, h, small[4], "queue_reason"))
+	if got := runField(t, h, small[7], "status"); got != "finding_project" {
+		t.Fatalf("small task behind the head = %v: %v", got, runField(t, h, small[7], "queue_reason"))
 	}
 }
 
@@ -288,5 +296,93 @@ func TestAHeldStartRetryDoesNotHoldTheRunsBehindIt(t *testing.T) {
 	}
 	if got := runField(t, h, retry, "start_retry_queued"); got != true {
 		t.Errorf("the retry left the queue: %v", got)
+	}
+}
+
+// TestBalloonCeilingAndLightRunEndToEnd verifies observed balloon ceilings from host_minutes,
+// configured hosts.mem_ceiling_bytes overrides, light-run admission, and SQL-readable
+// admission_reason persistence.
+func TestBalloonCeilingAndLightRunEndToEnd(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Minute)}
+	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.Now = clock.Now; c.QueueInterval = time.Hour })
+	b := sendReport(t, h, wfReport())
+	heavy := namedWorkflow(t, h, "Heavy Task", "/w/heavy")
+	pastRuns(t, d, heavy, 9267<<20) // ~9.05 GiB estimate
+	finder := createWorkflow(t, h, workflow.Starting)
+
+	// Earlier minute showed the guest balloon expanded to 31.33 GiB.
+	rawMinute(t, d, clock.Now().Add(-2*time.Hour), 10, 32082<<20, 20000<<20)
+	// Current minute: balloon idled down to 19.33 GiB with 11.5 GiB free (40.5% used).
+	rawMinute(t, d, clock.Now(), 10, 19794<<20, 11776<<20)
+
+	// Start one heavy run (admitted immediately).
+	r1 := startRun(t, h, heavy, "first heavy run")
+	if got := runField(t, h, r1, "status"); got != "starting" {
+		t.Fatalf("r1 status = %v, want starting", got)
+	}
+	succeed(t, b, b.command(), `{"workspaceId":"w-1","agentId":"orch-1"}`)
+	clock.Add(time.Minute)
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO agent_minutes (host, agent_id, minute, mem_max) VALUES ('host-1', 'orch-1', $1, $2)`,
+		clock.Now(), int64(1229<<20)); err != nil {
+		t.Fatal(err)
+	}
+	rawMinute(t, d, clock.Now(), 10, 19794<<20, 11776<<20)
+
+	// Second heavy run fits using the observed 31.33 GiB balloon ceiling.
+	r2 := startRun(t, h, heavy, "second heavy run")
+	if got := runField(t, h, r2, "status"); got != "starting" {
+		t.Fatalf("r2 status = %v, want starting (queue_reason=%v)", got, runField(t, h, r2, "queue_reason"))
+	}
+	if reason := runField(t, h, r2, "admission_reason").(string); !strings.Contains(reason, "balloon ceiling") {
+		t.Fatalf("r2 admission_reason = %q, want balloon ceiling", reason)
+	}
+
+	// Real free memory safety check: if current free drops to 3.5 GiB (82% of 19.33 GiB), a third
+	// run MUST queue even with the 31.33 GiB ceiling.
+	clock.Add(time.Minute)
+	rawMinute(t, d, clock.Now(), 10, 19794<<20, 3584<<20)
+	r3 := startRun(t, h, heavy, "third heavy run while tight")
+	if got := runField(t, h, r3, "status"); got != "queued" {
+		t.Fatalf("r3 status = %v, want queued when real free memory is tight", got)
+	}
+
+	// On a non-ballooning host (reset older minute), a 1 GiB finder still fits via light-run rule
+	// when 10.4 GiB is free (46% used) behind an active heavy run's unconsumed peak.
+	if _, err := d.Owner.Exec(t.Context(), `DELETE FROM host_minutes WHERE mem_total > $1`, int64(20*gib)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET status='canceled' WHERE id IN ($1, $2)`, r2, r3); err != nil {
+		t.Fatal(err)
+	}
+	clock.Add(time.Minute)
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO agent_minutes (host, agent_id, minute, mem_max) VALUES ('host-1', 'orch-1', $1, $2)`,
+		clock.Now(), int64(1024<<20)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET estimated_memory_bytes=$2 WHERE id=$1`, r1, int64(10650<<20)); err != nil {
+		t.Fatal(err)
+	}
+	rawMinute(t, d, clock.Now(), 10, 19794<<20, 10650<<20)
+
+	f1 := startRun(t, h, finder, "light finder run")
+	if got := runField(t, h, f1, "status"); got != "finding_project" {
+		t.Fatalf("f1 status = %v, want finding_project (queue_reason=%v)", got, runField(t, h, f1, "queue_reason"))
+	}
+	if reason := runField(t, h, f1, "admission_reason").(string); !strings.Contains(reason, "light run") {
+		t.Fatalf("f1 admission_reason = %q, want light run", reason)
+	}
+
+	// Explicit hosts.mem_ceiling_bytes overrides the non-ballooning host_minutes max.
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE hosts SET mem_ceiling_bytes = $1 WHERE name = 'host-1'`, int64(32082<<20)); err != nil {
+		t.Fatal(err)
+	}
+	r4 := startRun(t, h, heavy, "heavy run admitted by configured ceiling")
+	if got := runField(t, h, r4, "status"); got != "starting" {
+		t.Fatalf("r4 status = %v, want starting (queue_reason=%v)", got, runField(t, h, r4, "queue_reason"))
+	}
+	if reason := runField(t, h, r4, "admission_reason").(string); !strings.Contains(reason, "balloon ceiling") {
+		t.Fatalf("r4 admission_reason = %q, want balloon ceiling", reason)
 	}
 }

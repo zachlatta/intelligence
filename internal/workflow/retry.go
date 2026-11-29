@@ -85,13 +85,16 @@ func (e *Engine) retryStart(ctx context.Context, tx pgx.Tx, r run, c fleet.Comma
 		// The retry has waited RetryWaitLimit past its time. Send it if the host is ready and
 		// has room (its own reservation was kept), and otherwise fail the run saying why: it
 		// must not sit in starting for hours, nor start beyond the host's capacity.
-		var why string
+		var why, admitReason string
 		if ready {
-			if why, err = e.room(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory); err != nil {
+			if why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory, false); err != nil {
 				return true, msg, err
 			}
 			if why == "" {
-				_, err := e.dequeueRetry(ctx, tx, r, r.Host+" has room for the retry")
+				if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "retry", admitReason); err != nil {
+					return true, msg, err
+				}
+				_, err := e.dequeueRetry(ctx, tx, r, r.Host+" has room for the retry ("+admitReason+")")
 				return true, msg, err
 			}
 			why = r.Host + " still had no room (" + why + ")"

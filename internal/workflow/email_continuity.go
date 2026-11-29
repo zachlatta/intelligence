@@ -54,12 +54,14 @@ func (e *Engine) ContinueEmailTx(ctx context.Context, tx pgx.Tx, account int64, 
 		return "", false, err
 	}
 	priority := r.Def.EffectivePriority()
-	var why string
+	var why, admitReason string
 	if priority != PriorityImmediate {
-		why, err = e.room(ctx, tx, r.Host, "", r.Repo, estimate)
+		why, admitReason, err = e.roomDecision(ctx, tx, r.Host, "", r.Repo, estimate, false)
 		if err != nil {
 			return "", false, err
 		}
+	} else {
+		admitReason = "immediate priority"
 	}
 	status := FindingProject
 	if why != "" {
@@ -88,7 +90,9 @@ func (e *Engine) ContinueEmailTx(ctx context.Context, tx pgx.Tx, account int64, 
 	if why != "" {
 		err = e.event(ctx, tx, next, "queued", nil, nil, why)
 	} else {
-		err = e.launch(ctx, tx, next)
+		if err = e.recordAdmission(ctx, tx, next.ID, next.Host, "email_continuation", admitReason); err == nil {
+			err = e.launch(ctx, tx, next)
+		}
 	}
 	return id, true, err
 }
@@ -152,10 +156,14 @@ func (e *Engine) emailContinued(ctx context.Context, tx pgx.Tx, r run, c fleet.C
 			return err
 		}
 		r.Orchestrator, r.WorkspaceID = "", ""
-		var why string
+		var why, admitReason string
 		var err error
 		if !r.skipsQueue() {
-			why, err = e.room(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory)
+			why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory, false)
+		} else if r.StartedByHand {
+			admitReason = "started by hand"
+		} else {
+			admitReason = "immediate priority"
 		}
 		if err != nil {
 			return err
@@ -165,6 +173,9 @@ func (e *Engine) emailContinued(ctx context.Context, tx pgx.Tx, r run, c fleet.C
 				return err
 			}
 			return e.event(ctx, tx, r, "queued", nil, nil, why)
+		}
+		if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "email_cold_start", admitReason); err != nil {
+			return err
 		}
 		return e.launch(ctx, tx, r)
 	}
