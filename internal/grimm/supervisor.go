@@ -570,11 +570,14 @@ type liveWorker struct {
 	cmd                                                       *string
 	seenRunning, resultPosted, reported, connected            bool
 	turnAt                                                    time.Time
-	finishedAt                                                *time.Time
+	finishedAt, seenAt                                        *time.Time
 }
 
+// keptKinds are bus kinds whose news always reaches the manager, even from an archived worker.
+var keptKinds = []string{"result", "question", "blocker"}
+
 func (s *Service) reconcileWorkers(ctx context.Context, tx pgx.Tx, sess Session) (bool, error) {
-	rows, err := tx.Query(ctx, `SELECT w.name, w.role, w.provider, w.model, w.status, w.agent_id, w.command_id::text, w.seen_running, w.result_posted, w.turn_at, w.finished_at,
+	rows, err := tx.Query(ctx, `SELECT w.name, w.role, w.provider, w.model, w.status, w.agent_id, w.command_id::text, w.seen_running, w.result_posted, w.turn_at, w.finished_at, w.seen_at,
 		coalesce(a.status, ''), a.id IS NOT NULL, coalesce(h.connected, false)
 		FROM grimm_workers w LEFT JOIN agents a ON a.host = w.host AND a.id = w.agent_id AND w.agent_id <> ''
 		LEFT JOIN hosts h ON h.name = w.host
@@ -584,7 +587,7 @@ func (s *Service) reconcileWorkers(ctx context.Context, tx pgx.Tx, sess Session)
 	}
 	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (liveWorker, error) {
 		var x liveWorker
-		return x, r.Scan(&x.name, &x.role, &x.provider, &x.model, &x.status, &x.agentID, &x.cmd, &x.seenRunning, &x.resultPosted, &x.turnAt, &x.finishedAt,
+		return x, r.Scan(&x.name, &x.role, &x.provider, &x.model, &x.status, &x.agentID, &x.cmd, &x.seenRunning, &x.resultPosted, &x.turnAt, &x.finishedAt, &x.seenAt,
 			&x.agentStatus, &x.reported, &x.connected)
 	})
 	if err != nil {
@@ -619,7 +622,9 @@ func (s *Service) reconcileWorker(ctx context.Context, tx pgx.Tx, sess Session, 
 				}
 				return true, set(`agent_id = $3`, c.result.AgentID)
 			}
-			if err := set(`agent_id = $3, status = 'running'`, c.result.AgentID); err != nil {
+			// its grace for showing up on the host runs from now, not from the hire: an agent can take
+			// over a minute to start
+			if err := set(`agent_id = $3, status = 'running', seen_at = $4`, c.result.AgentID, s.now()); err != nil {
 				return false, err
 			}
 			return true, event(ctx, tx, sess, "intelligence", "worker_started", "info", w.name+" started on "+w.provider+"/"+w.model, map[string]string{"worker": w.name, "agentId": c.result.AgentID})
@@ -668,9 +673,14 @@ func (s *Service) reconcileWorker(ctx context.Context, tx pgx.Tx, sess Session, 
 		}
 		return true, s.wake(ctx, tx, sess, w.name, w.name+" finished",
 			fmt.Sprintf("Worker **%s** (%s, %s/%s) finished its turn (status: %s). Its final reply:\n\n%s", w.name, w.role, w.provider, w.model, w.agentStatus, shown))
-	case !w.reported && w.connected && w.status != "archived" && s.now().Sub(w.turnAt) > 3*startGrace:
-		// gone from a connected host: archived outside Grimm
-		if err := set(`status = 'archived', archived_at = $3`, s.now()); err != nil {
+	case !w.reported && w.connected && w.status != "archived" && s.now().Sub(w.aliveSince()) > 3*startGrace:
+		// gone from a connected host: archived outside Grimm. Keep what it last said.
+		reply, err := lastReply(ctx, tx, sess.Host, w.agentID)
+		if err != nil {
+			return false, err
+		}
+		if err := set(`status = 'archived', archived_at = $3, gone_at = $3,
+			last_response = CASE WHEN $4 <> '' THEN $4 ELSE last_response END`, s.now(), reply); err != nil {
 			return false, err
 		}
 		return true, event(ctx, tx, sess, "intelligence", "worker_gone", "warn", w.name+"'s agent is gone from "+sess.Host+"; marked archived", map[string]string{"worker": w.name})
@@ -693,6 +703,15 @@ func (s *Service) reconcileWorker(ctx context.Context, tx pgx.Tx, sess Session, 
 		return true, event(ctx, tx, sess, "intelligence", "worker_auto_archived", "info", "Auto-archived idle worker "+w.name, map[string]string{"worker": w.name})
 	}
 	return false, nil
+}
+
+// aliveSince is when the worker was last known alive: its turn began, its agent started or it
+// posted on the bus, whichever is latest.
+func (w liveWorker) aliveSince() time.Time {
+	if w.seenAt != nil && w.seenAt.After(w.turnAt) {
+		return *w.seenAt
+	}
+	return w.turnAt
 }
 
 // lastReply is an agent's newest assistant message, from the server's copy of its transcript (the
@@ -737,9 +756,12 @@ func (s *Service) flushUpdates(ctx context.Context, tx pgx.Tx, sess Session) (bo
 	if agentStatus != "idle" || busy {
 		return false, 0, nil
 	}
-	rows, err := tx.Query(ctx, `SELECT u.id, u.summary, u.detail, u.wakes_manager, u.fold_key, coalesce(w.status = 'archived', false)
+	// News of a worker the manager archived since is dropped (it already wrapped it up), except a
+	// result, question or blocker, and except news of a worker that was only marked gone.
+	rows, err := tx.Query(ctx, `SELECT u.id, u.summary, u.detail, u.wakes_manager, u.fold_key,
+			coalesce(w.status = 'archived' AND w.gone_at IS NULL AND u.kind <> ALL($2), false)
 		FROM grimm_wakeups u LEFT JOIN grimm_workers w ON w.session_id = u.session_id AND w.name = u.worker
-		WHERE u.session_id = $1 AND u.delivered_at IS NULL ORDER BY u.id`, sess.ID)
+		WHERE u.session_id = $1 AND u.delivered_at IS NULL ORDER BY u.id`, sess.ID, keptKinds)
 	if err != nil {
 		return false, 0, err
 	}
@@ -761,7 +783,7 @@ func (s *Service) flushUpdates(ctx context.Context, tx pgx.Tx, sess Session) (bo
 	var summaries, details, folded []string
 	actionableKeys := map[string]bool{}
 	for _, u := range list {
-		if u.archived { // the manager archived it since: it already wrapped it up
+		if u.archived {
 			dropped = append(dropped, u.id)
 			continue
 		}

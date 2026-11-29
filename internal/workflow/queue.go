@@ -810,22 +810,28 @@ func (e *Engine) startRetryNow(ctx context.Context, tx pgx.Tx, r run) error {
 	return nil
 }
 
-// hostAway says why host takes no new work now ("" when it can): it comes and goes
-// (hosts.intermittent) and is not available at the engine's clock (host_availability, the
-// function host_status.available reads): away while it holds no stream, returning while it has
-// been back under a minute or has not measured itself in the last three. It comes back by itself
-// once it is up and reporting. An ordinary host is never away here: its capacity says when it waits.
+// hostAway says why host takes no new work now ("" when it can): it is draining ahead of teardown
+// (hosts.draining), or it comes and goes (hosts.intermittent) and is not available at the engine's
+// clock (host_availability, the function host_status.available reads): away while it holds no
+// stream, returning while it has been back under a minute or has not measured itself in the last
+// three. An ordinary non-draining host is never away here: its capacity says when it waits.
 func (e *Engine) hostAway(ctx context.Context, tx pgx.Tx, host string) (string, error) {
-	var intermittent bool
+	var intermittent, draining bool
 	var availability string
 	var lastSeen time.Time
-	err := tx.QueryRow(ctx, "SELECT h.intermittent, host_availability(h, $2), h.last_seen FROM hosts h WHERE h.name = $1",
-		host, e.Now()).Scan(&intermittent, &availability, &lastSeen)
-	if errors.Is(err, pgx.ErrNoRows) || err == nil && (!intermittent || availability == "available") {
+	err := tx.QueryRow(ctx, "SELECT h.intermittent, h.draining, host_availability(h, $2), h.last_seen FROM hosts h WHERE h.name = $1",
+		host, e.Now()).Scan(&intermittent, &draining, &availability, &lastSeen)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil
 	}
 	if err != nil {
 		return "", err
+	}
+	if draining {
+		return fmt.Sprintf("%s is draining ahead of teardown and takes no new work", host), nil
+	}
+	if !intermittent || availability == "available" {
+		return "", nil
 	}
 	if availability == "away" {
 		return fmt.Sprintf("%s comes and goes and is away (last seen %s): waiting for it to come back",
