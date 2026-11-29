@@ -331,9 +331,13 @@ func TestServerConfigReadsTheWorkflowQueueLimits(t *testing.T) {
 
 func TestServerConfigReadsTheAssemblyAIKey(t *testing.T) {
 	c, err := serverConfig(env(map[string]string{"DATABASE_URL": "postgres://app:p@db/app",
-		"READONLY_DATABASE_URL": "postgres://ro:p@db/app", "ASSEMBLYAI_API_KEY": "k"}))
+		"READONLY_DATABASE_URL": "postgres://ro:p@db/app", "ASSEMBLYAI_API_KEY": "k",
+		"DICTATION_KEYTERMS": " Grimm , CustomTerm , , "}))
 	if err != nil || c.AssemblyAIKey != "k" {
 		t.Errorf("AssemblyAIKey = %q, %v; want k", c.AssemblyAIKey, err)
+	}
+	if len(c.DictationKeyterms) != 2 || c.DictationKeyterms[0] != "Grimm" || c.DictationKeyterms[1] != "CustomTerm" {
+		t.Errorf("DictationKeyterms = %q, want [Grimm CustomTerm]", c.DictationKeyterms)
 	}
 }
 

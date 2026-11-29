@@ -148,7 +148,7 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host string) (*cap
 	// Resident: its agents' memory in this exact minute. Runs that ended since the minute began
 	// are read too: the minute still shows their memory.
 	rows, err := tx.Query(ctx, `SELECT r.id::text, r.created_at,
-			r.status NOT IN ($3, $4, $5, $6, $7) AND (r.start_retry_at IS NOT NULL OR coalesce(c.status NOT IN ('failed','expired'), true)),
+			r.status NOT IN ($3, $4, $5, $6, $7, $9, $10) AND (r.start_retry_at IS NOT NULL OR coalesce(c.status NOT IN ('failed','expired'), true)),
 			r.status = $6,
 			r.start_retry_at IS NULL AND r.launched_at IS NOT NULL AND
 				(r.launched_at >= $2 OR (r.dequeued_at IS NOT NULL AND r.dequeued_at >= $2) OR r.status = $8 OR c.id IS NOT NULL AND (c.finished_at IS NULL OR c.finished_at > $2)),
@@ -170,9 +170,9 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host string) (*cap
 			JOIN agent_minutes m ON m.host = r.host AND m.agent_id = parked_ids.agent_id AND m.minute = $2
 			WHERE r.status = $6 AND pc.status = 'succeeded'
 		) parked ON true
-		WHERE r.host = $1 AND (r.status NOT IN ($3, $4, $5) OR r.finished_at >= $2)
+		WHERE r.host = $1 AND (r.status NOT IN ($3, $4, $5, $9, $10) OR r.finished_at >= $2)
 		ORDER BY r.created_at, r.id`,
-		host, c.m.At, Failed, Canceled, Succeeded, Waiting, Queued, FindingProject)
+		host, c.m.At, Failed, Canceled, Succeeded, Waiting, Queued, FindingProject, WaitingDependency, DependencyBlocked)
 	if err != nil {
 		return nil, err
 	}
@@ -463,15 +463,18 @@ func (e *Engine) roomFor(ctx context.Context, tx pgx.Tx, host, candidateID, repo
 // StartQueued starts, on each host with a queue, its queued runs in order while the host has room
 // (room). Runs started by hand go first, then immediate runs, which start whatever the load.
 func (e *Engine) StartQueued(ctx context.Context) error {
+	var errs []error
+	if err := e.ReconcileDependencies(ctx); err != nil {
+		errs = append(errs, err)
+	}
 	rows, err := e.p.Query(ctx, "SELECT DISTINCT host FROM workflow_run_queue")
 	if err != nil {
-		return err
+		return errors.Join(append(errs, err)...)
 	}
 	hosts, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	if err != nil {
-		return err
+		return errors.Join(append(errs, err)...)
 	}
-	var errs []error
 	for _, host := range hosts {
 		for {
 			txCtx, flushPushes := e.CollectPushes(ctx)

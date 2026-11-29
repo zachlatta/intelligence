@@ -16,8 +16,27 @@ import (
 // key: POST /api/dictation/token mints a short-lived token for one streaming session with it.
 // Nothing is stored, so the route has no state to read back through SQL.
 
-// dictationModel is AssemblyAI's most accurate streaming model.
-const dictationModel = "universal-3-6-pro"
+// dictationModel is AssemblyAI's latest voice-agent streaming model ($0.45/hr, same as
+// universal-3-6-pro). dictationFallbackModel is used if the primary model or manual mode is
+// rejected on connect.
+const (
+	dictationModel         = "assemblyai-stt-3-7-realtime-agent"
+	dictationFallbackModel = "universal-3-6-pro"
+	dictationMaxKeyterms   = 100
+	dictationMaxTermLen    = 50
+)
+
+// dictationKeyterms is the domain vocabulary list passed via keyterms_prompt (included at no
+// extra cost on assemblyai-stt-3-7-realtime-agent, up to 100 terms of <= 50 characters each).
+// General prompting (`prompt`) is intentionally omitted because AssemblyAI bills it as a
+// +$0.05/hr beta add-on. Host names stay out of this public list: set DICTATION_KEYTERMS
+// (comma-separated) to add them and any other extra terms.
+var dictationKeyterms = []string{
+	"Grimm", "Intelligence", "Factory Task", "PDW", "Outliner", "Hack Club", "Paseo", "Muse", "HCB", "YSWS", "Hackatime", "Orchard",
+	"Coolify", "Vaultwarden", "Antigravity", "agy", "Codex", "Claude", "Opus", "Sonnet",
+	"Fable", "Gemini", "Superhuman", "Airtable", "Loops", "Dagster", "Sunbeam", "Tailscale",
+	"worktree", "OpenWhoop", "Hetzner", "AssemblyAI", "Zach Latta", "zrl-bot", "Grimm manager",
+}
 
 const (
 	assemblyAITokenURL = "https://token.assemblyai.com/v1/token"
@@ -28,11 +47,55 @@ const (
 	maxDictation      = 30 * time.Minute
 )
 
-// dictationURL is the stream to open with the token; the browser adds the token and its own
-// sample rate.
-func dictationURL() string {
-	q := url.Values{"speech_model": {dictationModel}, "encoding": {"pcm_s16le"}}
+func mergedDictationKeyterms(extra []string) []string {
+	seen := make(map[string]bool, len(dictationKeyterms)+len(extra))
+	out := make([]string, 0, len(dictationKeyterms)+len(extra))
+	add := func(list []string) {
+		for _, raw := range list {
+			if len(out) >= dictationMaxKeyterms {
+				return
+			}
+			term := strings.TrimSpace(raw)
+			if term == "" || len(term) > dictationMaxTermLen || seen[term] {
+				continue
+			}
+			seen[term] = true
+			out = append(out, term)
+		}
+	}
+	add(dictationKeyterms)
+	add(extra)
+	return out
+}
+
+func dictationStreamURL(model, mode, maxTurnSilence string, extraKeyterms []string) string {
+	q := url.Values{
+		"speech_model":   {model},
+		"encoding":       {"pcm_s16le"},
+		"mode":           {mode},
+		"language_codes": {`["en"]`},
+	}
+	if maxTurnSilence != "" {
+		q.Set("max_turn_silence", maxTurnSilence)
+	}
+	if terms := mergedDictationKeyterms(extraKeyterms); len(terms) > 0 {
+		encoded, _ := json.Marshal(terms)
+		q.Set("keyterms_prompt", string(encoded))
+	}
 	return assemblyAIStream + "?" + q.Encode()
+}
+
+// dictationURL is the primary stream to open with the token; the browser adds the token and its
+// own sample rate. Manual mode keeps one turn per dictation until ForceEndpoint on stop while
+// continuing to stream live partials.
+func dictationURL(extraKeyterms []string) string {
+	return dictationStreamURL(dictationModel, "manual", "10000", extraKeyterms)
+}
+
+// dictationFallbackURL is used by the browser if the primary model or manual mode is rejected on
+// connect. universal-3-6-pro rejects mode=manual with close code 3006, so fallback uses max_accuracy.
+func dictationFallbackURL(extraKeyterms []string) string {
+	return dictationStreamURL(dictationFallbackModel, "max_accuracy", "", extraKeyterms)
 }
 
 func dictationToken(cfg Config) http.HandlerFunc {
@@ -72,7 +135,12 @@ func dictationToken(cfg Config) http.HandlerFunc {
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		writeJSON(w, map[string]any{"token": got.Token, "url": dictationURL(), "expiresIn": dictationTokenTTL})
+		writeJSON(w, map[string]any{
+			"token":       got.Token,
+			"url":         dictationURL(cfg.DictationKeyterms),
+			"fallbackUrl": dictationFallbackURL(cfg.DictationKeyterms),
+			"expiresIn":   dictationTokenTTL,
+		})
 	}
 }
 

@@ -642,6 +642,24 @@ AND (t.at, t.item_id) < (:at::timestamptz, :item) ORDER BY t.at DESC, t.item_id 
 // grimmQuotaCacheTTL bounds how often grimmStream re-queries the costly grimm_quota view per session.
 const grimmQuotaCacheTTL = 8 * time.Second
 
+// grimmThreadRepairLookback is how many recent transcript sequence numbers behind lastSeq
+// sendThread re-scans so earlier assistant/reasoning/tool rows updated after later tool calls
+// (or repaired on resume/turn-end) are never missed.
+const grimmThreadRepairLookback = 50
+
+// utf16Len returns the number of UTF-16 code units in s (matching JS String.prototype.length).
+func utf16Len(s string) int {
+	n := 0
+	for _, r := range s {
+		if r >= 0x10000 {
+			n += 2
+		} else {
+			n++
+		}
+	}
+	return n
+}
+
 func formatGrimmCursor(msg int64, epoch, seq int, bus, event int64) string {
 	return fmt.Sprintf("m%d:t%d.%d:b%d:e%d", msg, epoch, seq, bus, event)
 }
@@ -741,10 +759,11 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 			return formatGrimmCursor(lastMsg, lastEpoch, lastSeq, lastBus, lastEvent)
 		}
 
-		var lastState, lastWFRuns string
+		var lastState, lastWFRuns, lastManagerState string
 		var quota []json.RawMessage
 		var quotaAt time.Time
 		var quotaHasHostErr bool
+		var sendThread func(first, reconcile bool) error
 		sendState := func() error {
 			session, err := grimmJSON(ctx, v.pool, `SELECT to_jsonb(s) FROM grimm_session_status s WHERE id = $1`, id)
 			if err != nil {
@@ -779,6 +798,18 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 			if len(session) == 0 {
 				return errors.New("session gone")
 			}
+			var sessMeta struct {
+				ManagerState string `json:"manager_state"`
+			}
+			_ = json.Unmarshal(session[0], &sessMeta)
+			turnEnded := (lastManagerState == "working" || lastManagerState == "starting") &&
+				sessMeta.ManagerState != "working" && sessMeta.ManagerState != "starting"
+			lastManagerState = sessMeta.ManagerState
+			if turnEnded && sendThread != nil {
+				if err := sendThread(false, true); err != nil {
+					return err
+				}
+			}
 			payload := map[string]any{"session": session[0], "workers": workers, "directives": directives, "quota": quota}
 			b, _ := json.Marshal(payload)
 			if string(b) == lastState {
@@ -789,7 +820,7 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 		}
 		sent := map[string]string{}     // item_id -> what was sent, for items that can still grow
 		sentBody := map[string]string{} // item_id -> last body sent, for incremental append deltas
-		sendThread := func(first bool) error {
+		sendThread = func(first, reconcile bool) error {
 			q := `SELECT to_jsonb(t), t.item_id, coalesce(t.message_id, 0), coalesce(t.epoch, 0), coalesce(t.seq, 0), t.kind, t.body FROM grimm_thread t
 				WHERE t.session_id = $1 AND (t.message_id > $2 OR (t.epoch IS NOT NULL AND (t.epoch > $3 OR (t.epoch = $3 AND t.seq >= $4))))
 				ORDER BY t.at, t.item_id`
@@ -797,8 +828,25 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 				q = `SELECT * FROM (SELECT to_jsonb(t), t.item_id, coalesce(t.message_id, 0) AS m, coalesce(t.epoch, 0) AS e, coalesce(t.seq, 0) AS s, t.kind, t.body, t.at
 					FROM grimm_thread t WHERE t.session_id = $1 AND $2::bigint >= 0 AND $3::int >= 0 AND $4::int >= 0
 					ORDER BY t.at DESC, t.item_id DESC LIMIT ` + strconv.Itoa(grimmThreadPage+1) + `) x ORDER BY x.at, x.item_id`
+			} else if reconcile {
+				// On turn end, reconcile every assistant_message from the entire current turn
+				// (since the latest human message), regardless of how many tool/reasoning rows intervened.
+				q = `SELECT to_jsonb(t), t.item_id, coalesce(t.message_id, 0), coalesce(t.epoch, 0), coalesce(t.seq, 0), t.kind, t.body FROM grimm_thread t
+					WHERE t.session_id = $1 AND (
+						t.message_id > $2
+						OR (t.epoch IS NOT NULL AND (t.epoch > $3 OR (t.epoch = $3 AND t.seq >= $4)))
+						OR (t.kind = 'assistant_message' AND t.at >= coalesce(
+							(SELECT max(h.at) FROM grimm_thread h WHERE h.session_id = $1 AND h.kind = 'human'),
+							'-infinity'::timestamptz
+						))
+					)
+					ORDER BY t.at, t.item_id`
 			}
-			rows, err := v.pool.Query(ctx, q, id, lastMsg, lastEpoch, lastSeq)
+			querySeq := lastSeq
+			if !first && lastEpoch > 0 && lastSeq > 0 {
+				querySeq = max(0, lastSeq-grimmThreadRepairLookback)
+			}
+			rows, err := v.pool.Query(ctx, q, id, lastMsg, lastEpoch, querySeq)
 			if err != nil {
 				return err
 			}
@@ -835,6 +883,7 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 			type threadDelta struct {
 				ItemID string `json:"item_id"`
 				Kind   string `json:"kind"`
+				Offset int    `json:"offset"`
 				Append string `json:"append"`
 			}
 			var items []json.RawMessage
@@ -845,13 +894,15 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 					lastEpoch, lastSeq = r.epoch, r.seq
 				}
 				raw := trimEntry(r.raw)
-				if sent[r.itemID] == string(raw) {
+				forceFull := reconcile && r.epoch > 0 && r.kind == "assistant_message"
+				if !forceFull && sent[r.itemID] == string(raw) {
 					continue
 				}
-				// Incremental append delta for growing assistant_message / reasoning items already sent.
-				if !first && r.epoch > 0 && (r.kind == "assistant_message" || r.kind == "reasoning") {
+				// Incremental append delta for growing assistant_message / reasoning items already sent,
+				// skipped during turn-end reconciliation so clients always receive the full stored body.
+				if !first && !forceFull && r.epoch > 0 && (r.kind == "assistant_message" || r.kind == "reasoning") {
 					if prev, ok := sentBody[r.itemID]; ok && prev != "" && strings.HasPrefix(r.body, prev) && len(r.body) > len(prev) {
-						deltas = append(deltas, threadDelta{ItemID: r.itemID, Kind: r.kind, Append: r.body[len(prev):]})
+						deltas = append(deltas, threadDelta{ItemID: r.itemID, Kind: r.kind, Offset: utf16Len(prev), Append: r.body[len(prev):]})
 						sent[r.itemID] = string(raw)
 						sentBody[r.itemID] = r.body
 						continue
@@ -922,7 +973,7 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 		)
 		push := func(what int, first bool) error {
 			if what == readThread {
-				return sendThread(first)
+				return sendThread(first, false)
 			}
 			if what == readState {
 				return sendState()
@@ -931,7 +982,7 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 				return err
 			}
 			// Prioritize thread ahead of state/quota so streamed words and new messages flush first.
-			if err := sendThread(first); err != nil {
+			if err := sendThread(first, false); err != nil {
 				return err
 			}
 			if err := sendState(); err != nil {
