@@ -1709,6 +1709,15 @@ redeploy or a restart loses nothing.
   the manager. This keeps each agent to its own name and role; it is not a wall between the agents
   of one host, as each of them can read the host's key and name another agent (the trust
   `intelligence workflow` gives a run's agents). The host's key is the boundary.
+- **Results**: a worker posts its result once, `bus post --to grimm --kind result --summary "<one
+  line>" --artifact PATH[@commit]...`. The row keeps the full body; `grimm_messages.data` keeps
+  `summary` and `artifacts` (`[{path, commit}]`). The manager's wakeup carries the summary, the
+  artifacts and `bus show #N`, never a cut body: a post to `grimm` over 1500 characters
+  (`MaxUnsummarizedPost`) with no summary, or a summary over 400 characters (`MaxResultSummary`)
+  or on two lines, is refused with a hint, and a shorter post without a summary arrives whole.
+  `bus show <id>` prints one bus message in full. `ctl result <name>` prints the worker's newest
+  bus result (summary, artifacts, body), noting one from before its current task, and falls back
+  to its final reply (`grimm_workers.last_response`) when it has posted none.
 - **Directives**: standing rules every agent inherits. A new one is pushed at once to each worker on
   a turn and held for an idle one until its next message, at most once each
   (`grimm_directive_deliveries`).

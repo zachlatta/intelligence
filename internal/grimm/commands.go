@@ -353,7 +353,7 @@ func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 
 func busText(ctx context.Context, tx pgx.Tx, session, forAgent string, n int) (string, error) {
 	n = max(1, min(n, 500))
-	rows, err := tx.Query(ctx, `SELECT * FROM (SELECT id, created_at, sender, recipient, kind, body FROM grimm_messages
+	rows, err := tx.Query(ctx, `SELECT * FROM (SELECT id, created_at, sender, recipient, kind, body, data FROM grimm_messages
 		WHERE session_id = $1 AND channel = 'bus' AND ($2 = '' OR recipient IN ($2, 'all') OR sender = $2)
 		ORDER BY id DESC LIMIT $3) x ORDER BY id`, session, forAgent, n)
 	if err != nil {
@@ -365,10 +365,14 @@ func busText(ctx context.Context, tx pgx.Tx, session, forAgent string, n int) (s
 		var id int64
 		var at time.Time
 		var from, to, kind, body string
-		if err := rows.Scan(&id, &at, &from, &to, &kind, &body); err != nil {
+		var raw []byte
+		if err := rows.Scan(&id, &at, &from, &to, &kind, &body, &raw); err != nil {
 			return "", err
 		}
-		fmt.Fprintf(&b, "#%d %s %s -> %s [%s]\n%s\n\n", id, at.UTC().Format(time.RFC3339), from, to, kind, body)
+		var d busData
+		_ = json.Unmarshal(raw, &d)
+		b.WriteString(busMessageText(id, at, from, to, kind, body, d))
+		b.WriteString("\n\n")
 	}
 	if b.Len() == 0 {
 		return "(the bus is empty)", rows.Err()
