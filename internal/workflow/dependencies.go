@@ -305,6 +305,7 @@ func (e *Engine) StartRunWithDependencies(ctx context.Context, account int64, wo
 	if err == nil {
 		e.sendFailureAlertsBestEffort(ctx)
 		e.sendDependencyAlertsBestEffort(ctx)
+		e.reconcileDependenciesBestEffort(ctx)
 		flushPushes()
 	}
 	return id, err
@@ -460,10 +461,44 @@ func (e *Engine) markRunDependencyBlockedTx(ctx context.Context, tx pgx.Tx, r ru
 	return err
 }
 
+// extractRequestedRepoPrefix extracts a leading "Repo: <path>" line from task input, if present.
+func extractRequestedRepoPrefix(input string) string {
+	for _, line := range strings.Split(input, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if len(trimmed) >= 5 && strings.EqualFold(trimmed[:5], "repo:") {
+			return strings.TrimSpace(trimmed[5:])
+		}
+		return ""
+	}
+	return ""
+}
+
+// requestedRepoForRunTx returns the explicit repository requested for a run (via Grimm's
+// grimm_workflow_runs.repo or a leading "Repo: <path>" line in input), or "".
+func requestedRepoForRunTx(ctx context.Context, tx pgx.Tx, r run) (string, error) {
+	var grimmRepo string
+	err := tx.QueryRow(ctx, `SELECT coalesce(g.repo, '')
+		FROM workflow_proposals p
+		JOIN grimm_workflow_runs g ON g.proposal_id = p.id
+		WHERE p.started_run_id = $1
+		LIMIT 1`, r.ID).Scan(&grimmRepo)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return "", err
+	}
+	if repo := strings.TrimSpace(grimmRepo); repo != "" {
+		return repo, nil
+	}
+	return extractRequestedRepoPrefix(r.Input), nil
+}
+
 // releaseDependentRunTx re-validates a dependent run at start time (after dependencies are satisfied
 // or overridden by a human) and admits it into the normal resource queue or launches it immediately.
-// Caller must hold lockQueue(ctx, tx, r.Host) and FOR UPDATE on r.
-func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, overridden bool) error {
+// Caller must hold lockQueue(ctx, tx, r.Host) and FOR UPDATE on r. For map-mode workflows with
+// treeSource, caller must call prepareVerifiedTree outside the transaction and pass its ctx and err.
+func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, overridden bool, verifyErr error) error {
 	d := r.Def.normalized()
 	failStart := func(reason string) error {
 		now := e.Now()
@@ -488,6 +523,20 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 	repo := r.Repo
 	selected := r.ProjectSelected
 	switch d.Project.Mode {
+	case ProjectMatch:
+		requestedRepo, err := requestedRepoForRunTx(ctx, tx, r)
+		if err != nil {
+			return err
+		}
+		if requestedRepo != "" {
+			var has bool
+			if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM host_repositories WHERE host = $1 AND directory = $2)", r.Host, requestedRepo).Scan(&has); err != nil {
+				return err
+			}
+			if !has {
+				return failStart(fmt.Sprintf("start-time validation failed: requested repository %s is not reported on host %s", requestedRepo, r.Host))
+			}
+		}
 	case ProjectFixed:
 		selected = true
 		repo = d.Project.Directory
@@ -501,6 +550,9 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 	case ProjectMap:
 		var verifiedOutline, verifiedCommit string
 		if d.Project.TreeSource != nil {
+			if verifyErr != nil {
+				return failStart("start-time validation failed: " + verifyErr.Error())
+			}
 			var hasTreeRepo bool
 			if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM host_repositories WHERE host = $1 AND directory = $2)", r.Host, d.Project.TreeSource.Directory).Scan(&hasTreeRepo); err != nil {
 				return err
@@ -508,10 +560,12 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 			if !hasTreeRepo {
 				return failStart(fmt.Sprintf("start-time validation failed: treeSource repository %s is not reported on host %s", d.Project.TreeSource.Directory, r.Host))
 			}
-			if vt := verifiedTreeFrom(ctx); vt != nil && vt.host == r.Host && vt.dir == d.Project.TreeSource.Directory && vt.path == d.Project.TreeSource.Path {
-				verifiedOutline = vt.content
-				verifiedCommit = vt.commit
+			vt := verifiedTreeFrom(ctx)
+			if vt == nil || vt.host != r.Host || vt.dir != d.Project.TreeSource.Directory || vt.path != d.Project.TreeSource.Path {
+				return failStart("start-time validation failed: verified Git outline is required for mapped workflow treeSource")
 			}
+			verifiedOutline = vt.content
+			verifiedCommit = vt.commit
 		}
 		route, err := ResolveProjectRoute(d.Project.Routes, d.Project.TreeSource, r.Input, verifiedOutline, verifiedCommit)
 		if err != nil {
@@ -589,7 +643,8 @@ func (e *Engine) ReconcileDependencies(ctx context.Context) error {
 
 	var errs []error
 	for pass := 0; pass < 16; pass++ {
-		rows, err := e.p.Query(ctx, `SELECT r.id::text, r.host
+		rows, err := e.p.Query(ctx, `SELECT r.id::text, r.host, r.account_id, r.workflow_id::text, r.input,
+				EXISTS (SELECT 1 FROM workflow_run_dependency_status ds WHERE ds.run_id = r.id AND ds.state = 'blocked')
 			FROM workflow_runs r
 			WHERE r.status = $1
 			  AND (
@@ -600,10 +655,14 @@ func (e *Engine) ReconcileDependencies(ctx context.Context) error {
 		if err != nil {
 			return errors.Join(append(errs, err)...)
 		}
-		type candidateRun struct{ id, host string }
+		type candidateRun struct {
+			id, host, workflowID, input string
+			account                     int64
+			blocked                     bool
+		}
 		cands, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (candidateRun, error) {
 			var c candidateRun
-			return c, r.Scan(&c.id, &c.host)
+			return c, r.Scan(&c.id, &c.host, &c.account, &c.workflowID, &c.input, &c.blocked)
 		})
 		if err != nil {
 			return errors.Join(append(errs, err)...)
@@ -613,7 +672,13 @@ func (e *Engine) ReconcileDependencies(ctx context.Context) error {
 		}
 		progressed := false
 		for _, c := range cands {
-			txCtx, flushPushes := e.CollectPushes(ctx)
+			// Fetch any map-mode treeSource Git outline outside the DB transaction so no locks are held.
+			prepCtx := ctx
+			var verifyErr error
+			if !c.blocked {
+				prepCtx, verifyErr = e.prepareVerifiedTree(ctx, c.account, c.workflowID, c.input, c.host)
+			}
+			txCtx, flushPushes := e.CollectPushes(prepCtx)
 			var changed bool
 			err := pgx.BeginFunc(txCtx, e.p, func(tx pgx.Tx) error {
 				if err := lockQueue(txCtx, tx, c.host); err != nil {
@@ -636,7 +701,7 @@ func (e *Engine) ReconcileDependencies(ctx context.Context) error {
 				}
 				if ev.allSatisfied {
 					changed = true
-					return e.releaseDependentRunTx(txCtx, tx, r, false)
+					return e.releaseDependentRunTx(txCtx, tx, r, false, verifyErr)
 				}
 				return nil
 			})
@@ -673,6 +738,18 @@ func (e *Engine) StartAnywayFromBrowser(ctx context.Context, account int64, runI
 	if !uuidRe.MatchString(runID) {
 		return ErrNotFound
 	}
+	// Fetch any map-mode treeSource Git outline outside the DB transaction so no locks are held.
+	var verifyErr error
+	{
+		var workflowID, input, host, status string
+		err := e.p.QueryRow(ctx, "SELECT workflow_id::text, input, host, status FROM workflow_runs WHERE id = $1 AND account_id = $2", runID, account).Scan(&workflowID, &input, &host, &status)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if err == nil && status == DependencyBlocked {
+			ctx, verifyErr = e.prepareVerifiedTree(ctx, account, workflowID, input, host)
+		}
+	}
 	ctx, flushPushes := e.CollectPushes(ctx)
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		var host string
@@ -701,7 +778,7 @@ func (e *Engine) StartAnywayFromBrowser(ctx context.Context, account int64, runI
 		if err := e.event(ctx, tx, r, "dependency_overridden", nil, nil, "Zach chose to start anyway despite blocked dependency."); err != nil {
 			return err
 		}
-		return e.releaseDependentRunTx(ctx, tx, r, true)
+		return e.releaseDependentRunTx(ctx, tx, r, true, verifyErr)
 	})
 	if err == nil {
 		e.sendFailureAlertsBestEffort(ctx)

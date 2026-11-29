@@ -539,3 +539,179 @@ func TestWorkflowDependencyRejectedProposalAndStartTimeValidationFailure(t *test
 		t.Fatalf("runDown error = %q, want missing repo path", errMsg)
 	}
 }
+
+func TestWorkflowDependencyMapModeTreeSourceReleaseAndStartAnyway(t *testing.T) {
+	t.Parallel()
+	eng, d, _, acct, wfID, _, _ := depEngineFixture(t)
+	acctID := acct.ID
+	ctx := t.Context()
+
+	const (
+		commitMain = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		cRoot      = "10000000-0000-4000-8000-000000000001"
+		cAlpha     = "10000000-0000-4000-8000-000000000010"
+		cAlphaLeaf = "10000000-0000-4000-8000-000000000011"
+		gitOutline = `- Contracts <!-- id:10000000-0000-4000-8000-000000000001 -->
+  - Alpha <!-- id:10000000-0000-4000-8000-000000000010 -->
+    - Alpha leaf <!-- id:10000000-0000-4000-8000-000000000011 -->
+`
+	)
+
+	reg := fleet.New(d.Owner)
+	now := eng.Now()
+	if err := reg.Record(ctx, hostclient.Report{
+		Name:        "host-1",
+		CollectedAt: now,
+		Paseo: hostclient.PaseoStatus{
+			Connected: true,
+			Projects: []hostclient.Project{
+				{ID: "p1", Name: "app", Kind: "git", Directory: "/w/app"},
+				{ID: "p2", Name: "alpha", Kind: "git", Directory: "/w/alpha"},
+				{ID: "p3", Name: "contracts", Kind: "git", Directory: "/w/demo-contracts"},
+			},
+		},
+	}, now); err != nil {
+		t.Fatalf("report host-1 repos: %v", err)
+	}
+
+	stopHost := make(chan struct{})
+	defer close(stopHost)
+	go func() {
+		tick := time.NewTicker(10 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stopHost:
+				return
+			case <-tick.C:
+				rows, err := d.Owner.Query(ctx, `SELECT id::text, args FROM commands WHERE host = 'host-1' AND kind = $1 AND status = 'queued'`, hostclient.ReadGitFileKind)
+				if err != nil {
+					continue
+				}
+				type item struct {
+					id   string
+					args []byte
+				}
+				var items []item
+				for rows.Next() {
+					var it item
+					if rows.Scan(&it.id, &it.args) == nil {
+						items = append(items, it)
+					}
+				}
+				rows.Close()
+				for _, it := range items {
+					var a hostclient.ReadGitFileArgs
+					_ = json.Unmarshal(it.args, &a)
+					if a.Directory == "/w/demo-contracts" && a.Path == "outliner/outline.md" && a.Commit == commitMain {
+						res, _ := json.Marshal(hostclient.CommandResult{Content: gitOutline})
+						_ = reg.UpdateCommand(ctx, "host-1", hostclient.CommandUpdate{ID: it.id, Status: hostclient.CommandSucceeded, Result: res}, time.Now())
+					} else {
+						_ = reg.UpdateCommand(ctx, "host-1", hostclient.CommandUpdate{ID: it.id, Status: hostclient.CommandFailed, Error: "unknown commit"}, time.Now())
+					}
+				}
+			}
+		}
+	}()
+
+	mapDef := workflow.Definition{
+		Host:    "host-1",
+		Trigger: workflow.TriggerTask,
+		Project: workflow.Project{
+			Mode: workflow.ProjectMap,
+			Routes: []workflow.ProjectRoute{
+				{Slug: "org/alpha", Directory: "/w/alpha", Keys: []string{cAlpha}},
+			},
+			TreeSource: &workflow.ProjectTreeSource{
+				Directory: "/w/demo-contracts",
+				Path:      "outliner/outline.md",
+			},
+		},
+		Orchestrator: workflow.Orchestrator{
+			Provider:     "claude",
+			Model:        "claude-opus-4-6",
+			Instructions: "Orchestrate mapped work.",
+		},
+		Steps: []workflow.Step{{ID: "work", Kind: workflow.KindStep, Title: "Work", Instructions: "Work in {{repo}}."}},
+	}
+	wfMapID, err := eng.CreateWorkflow(ctx, acctID, "Mapped Tree WF", "desc", mapDef)
+	if err != nil {
+		t.Fatalf("create map workflow: %v", err)
+	}
+
+	mappedInput := "---\ncontract_ids:\n  - " + cAlphaLeaf + "\noutline_commit_sha: " + commitMain + "\ncontract_tree:\n  - id: " + cRoot + "\n    children:\n      - id: " + cAlpha + "\n        children:\n          - id: " + cAlphaLeaf + "\n---\nFix alpha leaf.\n"
+
+	// Case 1: Proposal with unsatisfied dependency -> wait -> upstream completes -> auto-releases and starts!
+	runA, err := eng.StartRun(ctx, acctID, wfID, "Upstream setup A", "")
+	if err != nil {
+		t.Fatalf("start A: %v", err)
+	}
+	propB, err := eng.Propose(ctx, acctID, "host:host-1", workflow.ProposalRequest{
+		Operation: "run", WorkflowID: wfMapID, Input: mappedInput, Summary: "Mapped dependent B",
+		DependsOn: []string{runA},
+	})
+	if err != nil {
+		t.Fatalf("propose B: %v", err)
+	}
+	if err := eng.Decide(ctx, acctID, propB, "approve"); err != nil {
+		t.Fatalf("approve B: %v", err)
+	}
+	var runB string
+	_ = d.Owner.QueryRow(ctx, "SELECT started_run_id::text FROM workflow_proposals WHERE id=$1", propB).Scan(&runB)
+	if got := depRunStatus(t, d, runB); got != workflow.WaitingDependency {
+		t.Fatalf("runB status = %q, want %q", got, workflow.WaitingDependency)
+	}
+
+	depCompleteRun(t, eng, d, "host-1", runA, "A done")
+	if got := depRunStatus(t, d, runB); got != workflow.StartingOrchestrator {
+		var errMsg string
+		_ = d.Owner.QueryRow(ctx, "SELECT error FROM workflow_runs WHERE id=$1", runB).Scan(&errMsg)
+		t.Fatalf("runB status after A succeeded = %q (error=%q), want %q", got, errMsg, workflow.StartingOrchestrator)
+	}
+	var repoB string
+	_ = d.Owner.QueryRow(ctx, "SELECT repo FROM workflow_runs WHERE id=$1", runB).Scan(&repoB)
+	if repoB != "/w/alpha" {
+		t.Fatalf("runB repo = %q, want /w/alpha", repoB)
+	}
+
+	// Case 2: Already-satisfied dependency at proposal approval time -> starts cleanly!
+	propC, err := eng.Propose(ctx, acctID, "host:host-1", workflow.ProposalRequest{
+		Operation: "run", WorkflowID: wfMapID, Input: mappedInput, Summary: "Mapped already satisfied C",
+		DependsOn: []string{runA},
+	})
+	if err != nil {
+		t.Fatalf("propose C: %v", err)
+	}
+	if err := eng.Decide(ctx, acctID, propC, "approve"); err != nil {
+		t.Fatalf("approve C: %v", err)
+	}
+	var runC string
+	_ = d.Owner.QueryRow(ctx, "SELECT started_run_id::text FROM workflow_proposals WHERE id=$1", propC).Scan(&runC)
+	if got := depRunStatus(t, d, runC); got != workflow.StartingOrchestrator {
+		var errMsg string
+		_ = d.Owner.QueryRow(ctx, "SELECT error FROM workflow_runs WHERE id=$1", runC).Scan(&errMsg)
+		t.Fatalf("runC status (already satisfied at approval) = %q (error=%q), want %q", got, errMsg, workflow.StartingOrchestrator)
+	}
+
+	// Case 3: Blocked dependency -> human StartAnywayFromBrowser fetches verified tree and starts!
+	runFailUp, err := eng.StartRun(ctx, acctID, wfID, "Upstream that fails", "")
+	if err != nil {
+		t.Fatalf("start runFailUp: %v", err)
+	}
+	runD, err := eng.StartRunWithDependencies(ctx, acctID, wfMapID, mappedInput, "", []string{runFailUp}, workflow.DependencyOnSuccess)
+	if err != nil {
+		t.Fatalf("start D: %v", err)
+	}
+	depFailRun(t, eng, d, "host-1", runFailUp, "boom")
+	if got := depRunStatus(t, d, runD); got != workflow.DependencyBlocked {
+		t.Fatalf("runD status = %q, want %q", got, workflow.DependencyBlocked)
+	}
+	if err := eng.StartAnywayFromBrowser(ctx, acctID, runD); err != nil {
+		t.Fatalf("StartAnywayFromBrowser D: %v", err)
+	}
+	if got := depRunStatus(t, d, runD); got != workflow.StartingOrchestrator {
+		var errMsg string
+		_ = d.Owner.QueryRow(ctx, "SELECT error FROM workflow_runs WHERE id=$1", runD).Scan(&errMsg)
+		t.Fatalf("runD status after StartAnyway = %q (error=%q), want %q", got, errMsg, workflow.StartingOrchestrator)
+	}
+}

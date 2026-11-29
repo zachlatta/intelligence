@@ -816,10 +816,9 @@ func (e *Engine) startRunWithDepsTx(ctx context.Context, tx pgx.Tx, account int6
 				return e.markRunDependencyBlockedTx(ctx, tx, r, formatBlockedDepsReason(ev.blocked))
 			}
 			if ev.allSatisfied {
-				if err := lockQueue(ctx, tx, host); err != nil {
-					return err
-				}
-				return e.releaseDependentRunTx(ctx, tx, r, false)
+				// Leave in waiting_dependency so post-commit ReconcileDependencies can perform
+				// any out-of-transaction host validation (e.g. map-mode treeSource) before release.
+				return nil
 			}
 			return e.event(ctx, tx, r, "waiting_dependency", nil, nil, formatWaitingDepsSummary(ev.waiting))
 		}
