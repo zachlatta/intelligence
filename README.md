@@ -1543,9 +1543,11 @@ capacity: CPU 70% now, about 90% with 1 run starting and this one (queues at 85%
 100%” when the projection is past all of it.
 
 Memory estimates use continuous p85 of successful runs' concurrent-agent peaks, floored at
-1 GiB, without a multiplier; within the fourteen-day window each group is capped by the maximum
-of its five most recent succeeded runs so a sustained RAM fix drops the estimate after five clean
-runs while single outliers or failed runs do not skew it. Even sparse histories interpolate p85
+1 GiB, without a multiplier; within the fourteen-day window each group with at least five
+succeeded runs is capped by the median of its five most recent succeeded runs so a sustained RAM
+fix drops the estimate after three clean runs even when a high fix run remains in the window,
+while 1-2 light runs cannot drop a genuinely heavy repository's estimate and sparse histories
+(< 5 runs) keep p85. Even sparse histories interpolate p85
 rather than taking the maximum plus another margin. `workflow_run_memory` sums each run's
 recorded agents in each minute before taking its peak. Within the account and host, admission
 tries these histories in order: the workflow in this repository over fourteen days, the same over
@@ -1561,8 +1563,9 @@ across repositories; `workflow_id IS NULL`: the repository across workflows).
 `workflow_runs.estimated_memory_bytes` expose the evidence and charged estimate through SQL.
 Queued selected runs refresh `estimated_memory_bytes` when `StartQueued` evaluates the queue so
 already-queued runs pick up improved estimates; running and completed runs keep their charged
-estimate. Migration `20261128T2249_recency_capped_memory_estimates` refreshed
-every unfinished selected run, running ones included, once on upgrade.
+estimate. Migrations `20261128T2249_recency_capped_memory_estimates` and
+`20261129T1825_median_capped_memory_estimates` refreshed every unfinished selected run, running
+ones included, once on upgrade.
 
 Each starting or running run may still grow by `max(estimate - resident memory, 0)`, its
 headroom. Resident memory is the sum for that run's known agents in the exact newest host minute;
