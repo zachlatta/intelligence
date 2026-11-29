@@ -704,7 +704,7 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 		var quota []json.RawMessage
 		var quotaAt time.Time
 		var quotaHasHostErr bool
-		sendState := func(withQuota, forceQuota bool) error {
+		sendState := func() error {
 			session, err := grimmJSON(ctx, v.pool, `SELECT to_jsonb(s) FROM grimm_session_status s WHERE id = $1`, id)
 			if err != nil {
 				return err
@@ -721,7 +721,7 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 			if err != nil {
 				return err
 			}
-			if quota == nil || forceQuota || (withQuota && (quotaHasHostErr || time.Since(quotaAt) >= grimmQuotaCacheTTL)) {
+			if quota == nil || quotaHasHostErr || time.Since(quotaAt) >= grimmQuotaCacheTTL {
 				if quota, err = plans.SessionQuotaJSON(ctx, v.pool, id); err != nil {
 					return err
 				}
@@ -872,8 +872,8 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 		actQ := `SELECT id, session_id, at, actor, event, level, text FROM grimm_events`
 		// What a wake reads:
 		// - transcripts: ONLY thread (highest priority, lowest latency)
-		// - agentsWake:  ONLY state (status/workers, without re-querying thread or quota)
-		// - wake / tick: thread FIRST, then state (with cached quota), then bus/workflow/activity
+		// - agentsWake:  ONLY state (status/workers; quota once its cache expires or a host was down)
+		// - wake / tick: thread FIRST, then state (same quota cache), then bus/workflow/activity
 		const (
 			readThread = 1 << iota
 			readState
@@ -884,7 +884,7 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 				return sendThread(first)
 			}
 			if what == readState {
-				return sendState(true, false)
+				return sendState()
 			}
 			if err := follow(); err != nil {
 				return err
@@ -893,7 +893,7 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 			if err := sendThread(first); err != nil {
 				return err
 			}
-			if err := sendState(true, false); err != nil {
+			if err := sendState(); err != nil {
 				return err
 			}
 			if err := sendRows("bus", busQ, &lastBus, 150); err != nil {

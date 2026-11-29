@@ -51,7 +51,7 @@ type TranscriptSync struct {
 	Send func(ctx context.Context, b TranscriptBatch) error
 	// OnFileEdit, when set, is called with the agentID whenever an uploaded entry indicates a file write/edit.
 	OnFileEdit func(agentID string)
-	// DirExists reports whether an agent's cwd exists on disk; nil uses os.Stat.
+	// DirExists, when set, reports whether an agent's cwd exists on disk; nil skips the check.
 	DirExists func(path string) bool
 	MaxBatch  int // bytes per upload; default 4 MB
 
