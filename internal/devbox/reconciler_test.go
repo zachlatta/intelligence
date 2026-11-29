@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/webpush"
@@ -488,11 +490,15 @@ func TestRestartMidTeardown(t *testing.T) {
 	}
 	f.markReady(inst.HostName, now)
 
-	// Make Wipe fail first -> Delete must NOT be called.
+	// Make Wipe fail first during an idle teardown (before hard cap and within 120s wipe budget) -> Delete must NOT be called.
 	fp.SetWipeHook(func(id string) (devbox.WipeResult, error) {
 		return devbox.WipeResult{}, errors.New("rescue ssh unreachable")
 	})
-	now = t0.Add(8 * time.Hour)
+	now = t0.Add(time.Minute)
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now = t0.Add(61 * time.Minute)
 	if err := rec.Reconcile(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -588,11 +594,12 @@ func TestOrphanSweep(t *testing.T) {
 		CreatedAt:          t0.Add(-2 * time.Hour),
 		Managed:            true,
 	})
-	// 3) Managed instance stuck in wiping past hard_expires_at + 10 min when Wipe fails:
+	// 3) Managed instance stuck in bootstrapping past hard_expires_at + 10 min (not yet past
+	// the 25m provisioning timeout, so only the orphan sweep catches it) when Wipe fails:
 	// orphan sweep must still cancel it with crypto_erase_only so billing never leaks.
 	f.exec(`INSERT INTO devbox_instances (account_id, host_name, provider, provider_instance_id, hourly_usd, state, created_at, hard_expires_at)
-		VALUES ($1, 'devbox-past-hard', 'hetzner_auction', 'orphan-past-hard', 0.18, 'wiping', $2, $3)`,
-		f.accountID, t0.Add(-9*time.Hour), t0.Add(-15*time.Minute))
+		VALUES ($1, 'devbox-past-hard', 'hetzner_auction', 'orphan-past-hard', 0.18, 'bootstrapping', $2, $3)`,
+		f.accountID, t0.Add(-5*time.Minute), t0.Add(-15*time.Minute))
 	fp.InjectOrphan(devbox.ProviderInstance{
 		ProviderInstanceID: "orphan-past-hard",
 		HostName:           "devbox-past-hard",
@@ -781,5 +788,153 @@ func TestAccountIsolationRLS(t *testing.T) {
 		if annCount != 1 || bobCount != 1 {
 			t.Fatalf("%s RLS failed: ann=%d bob=%d, want 1 each", table, annCount, bobCount)
 		}
+	}
+}
+
+func TestFailingWipeRespectsSpendCapAndHardCap(t *testing.T) {
+	t.Parallel()
+	t.Run("spend_cap", func(t *testing.T) {
+		t.Parallel()
+		f := setup(t)
+		ctx := context.Background()
+		now := t0
+		fp := devbox.NewFakeProvider("hetzner_auction")
+		fp.Now = func() time.Time { return now }
+		rec := &devbox.Reconciler{
+			DB:        f.d.Owner,
+			Providers: map[string]devbox.Provider{"hetzner_auction": fp},
+			Now:       func() time.Time { return now },
+		}
+		inst, err := rec.Provision(ctx, f.accountID, "devbox-wipefail-spend", devbox.Spec{Provider: "hetzner_auction", HourlyUSD: 0.50}, devbox.ProvisionOpts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.markReady(inst.HostName, now)
+		f.insertRun(inst.HostName, "running", now)
+		fp.SetWipeHook(func(string) (devbox.WipeResult, error) {
+			return devbox.WipeResult{}, context.DeadlineExceeded
+		})
+
+		var deletedAt time.Time
+		for now = t0.Add(4*time.Hour + time.Minute); now.Before(t0.Add(6 * time.Hour)); now = now.Add(30 * time.Second) {
+			if err := rec.Reconcile(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if fp.DeleteCount(inst.ProviderInstanceID) > 0 && deletedAt.IsZero() {
+				deletedAt = now
+			}
+		}
+		state, reason, wipeMethod, wipeAt, _, _, accrued := f.instanceRow(inst.ID)
+		if state != "deleted" || reason != "spend_cap" || wipeMethod != devbox.WipeCryptoEraseOnly || wipeAt == nil {
+			t.Fatalf("want deleted/spend_cap/crypto_erase_only; got state=%q reason=%q wipe=%q/%v", state, reason, wipeMethod, wipeAt)
+		}
+		if accrued > 2.50 {
+			t.Fatalf("accrued $%.2f exceeded $2.50 cap (deleted at +%v)", accrued, deletedAt.Sub(t0))
+		}
+		if deletedAt.Sub(t0) > 4*time.Hour+4*time.Minute {
+			t.Fatalf("expected crypto_erase_only fallback within 120s wipe budget, deleted at +%v", deletedAt.Sub(t0))
+		}
+	})
+
+	t.Run("hard_cap", func(t *testing.T) {
+		t.Parallel()
+		f := setup(t)
+		ctx := context.Background()
+		now := t0
+		fp := devbox.NewFakeProvider("hetzner_auction")
+		fp.Now = func() time.Time { return now }
+		rec := &devbox.Reconciler{
+			DB:        f.d.Owner,
+			Providers: map[string]devbox.Provider{"hetzner_auction": fp},
+			Now:       func() time.Time { return now },
+		}
+		inst, err := rec.Provision(ctx, f.accountID, "devbox-wipefail-hard", devbox.Spec{Provider: "hetzner_auction", HourlyUSD: 0.18}, devbox.ProvisionOpts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.markReady(inst.HostName, now)
+		f.insertRun(inst.HostName, "running", now)
+		fp.SetWipeHook(func(string) (devbox.WipeResult, error) {
+			return devbox.WipeResult{}, context.DeadlineExceeded
+		})
+
+		now = t0.Add(8 * time.Hour)
+		if err := rec.Reconcile(ctx); err != nil {
+			t.Fatal(err)
+		}
+		state, reason, wipeMethod, wipeAt, deletedAt, _, _ := f.instanceRow(inst.ID)
+		if state != "deleted" || reason != "hard_lifetime" || wipeMethod != devbox.WipeCryptoEraseOnly || wipeAt == nil || deletedAt == nil {
+			t.Fatalf("at 8h hard cap with failing wipe, want immediate crypto_erase_only delete; got state=%q reason=%q wipe=%q/%v deletedAt=%v",
+				state, reason, wipeMethod, wipeAt, deletedAt)
+		}
+		if !deletedAt.Equal(t0.Add(8 * time.Hour)) {
+			t.Fatalf("deletedAt = %v, want exact hard_expires_at %v", deletedAt, t0.Add(8*time.Hour))
+		}
+	})
+}
+
+func TestDeleteNeverRunsWithoutCommittedWipeRecord(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := context.Background()
+	now := t0
+	fp := devbox.NewFakeProvider("hetzner_auction")
+	fp.Now = func() time.Time { return now }
+	rec := &devbox.Reconciler{
+		DB:        f.d.Owner,
+		Providers: map[string]devbox.Provider{"hetzner_auction": fp},
+		Now:       func() time.Time { return now },
+	}
+	inst, err := rec.Provision(ctx, f.accountID, "devbox-race-1", devbox.Spec{Provider: "hetzner_auction", HourlyUSD: 0.18}, devbox.ProvisionOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.markReady(inst.HostName, now)
+
+	var holder pgx.Tx
+	fp.SetWipeHook(func(id string) (devbox.WipeResult, error) {
+		tx, err := f.d.Owner.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, devbox.LockKey); err != nil {
+			t.Fatal(err)
+		}
+		holder = tx
+		return devbox.WipeResult{Method: devbox.WipeNVMeCrypto, VerifiedAt: now}, nil
+	})
+	var wipeMethodAtDelete string
+	var wipeAtDelete *time.Time
+	fp.SetDeleteHook(func(id string) error {
+		_ = f.d.Owner.QueryRow(ctx, `SELECT wipe_method, wipe_verified_at FROM devbox_instances WHERE id = $1`, inst.ID).
+			Scan(&wipeMethodAtDelete, &wipeAtDelete)
+		return nil
+	})
+
+	now = t0.Add(8 * time.Hour)
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if holder != nil {
+		_ = holder.Rollback(ctx)
+	}
+	if fp.DeleteCount(inst.ProviderInstanceID) != 0 {
+		t.Fatalf("Provider.Delete ran while lock was held and wipe record was not committed (at Delete: wipe_method=%q wipe_verified_at=%v)",
+			wipeMethodAtDelete, wipeAtDelete)
+	}
+
+	// Next tick after lock is released: wipe commits first, then Delete sees committed wipe record.
+	fp.SetWipeHook(nil)
+	now = now.Add(30 * time.Second)
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if fp.DeleteCount(inst.ProviderInstanceID) != 1 || wipeMethodAtDelete != devbox.WipeNVMeCrypto || wipeAtDelete == nil {
+		t.Fatalf("want Delete to run after wipe committed; deletes=%d wipeAtDelete=%q/%v",
+			fp.DeleteCount(inst.ProviderInstanceID), wipeMethodAtDelete, wipeAtDelete)
+	}
+	state, _, wm, wa, _, _, _ := f.instanceRow(inst.ID)
+	if state != "deleted" || wm != devbox.WipeNVMeCrypto || wa == nil {
+		t.Fatalf("want deleted with wipe recorded; got state=%q wipe=%q/%v", state, wm, wa)
 	}
 }

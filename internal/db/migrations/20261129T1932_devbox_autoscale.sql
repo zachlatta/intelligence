@@ -90,6 +90,7 @@ CREATE TABLE devbox_instances (
     spend_cap_usd        double precision NOT NULL DEFAULT 2.50 CHECK (spend_cap_usd > 0),
     accrued_usd          double precision NOT NULL DEFAULT 0 CHECK (accrued_usd >= 0),
     hard_cap_warned_at   timestamptz,
+    wiping_started_at    timestamptz,
     wipe_method          text NOT NULL DEFAULT ''
                          CHECK (wipe_method IN ('', 'nvme_crypto', 'nvme_user', 'blkdiscard', 'crypto_erase_only')),
     wipe_verified_at     timestamptz,

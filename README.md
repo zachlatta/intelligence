@@ -157,6 +157,11 @@ The hierarchy is hosts > workspaces > agents:
   `grimm_directives`, `grimm_directive_deliveries`, `grimm_wakeups` and `grimm_events`, with the
   views `grimm_agents`, `grimm_session_status`, `grimm_worker_status`, `grimm_thread` and
   `grimm_quota`: Grimm, below.
+- `devbox_proposals`, `devbox_instances` (each ephemeral burst devbox's lifecycle state, timers,
+  accrued spend, `wiping_started_at`, `wipe_method` and `wipe_verified_at` recorded before deletion)
+  and `devbox_budget_alerts` (one-shot 50%/80%/100% monthly Web Push budget alerts): account-isolated
+  by RLS (`internal/devbox`). `hosts.ephemeral` marks an ephemeral burst host and `hosts.draining`
+  stops new runs and start retries from being admitted while active work finishes.
 - `schema_migrations`.
 - `hosts.projects`: Paseo's registered project catalog, including projects with no workspaces.
   `host_repositories` combines its git projects with workspaces' repository roots for older hosts.
@@ -177,9 +182,12 @@ signed-in browser session or, for unattended agents, any of the account's host k
 `Authorization: Bearer <key>` (what the CLI sends); a key reaches only its own account's hosts. It
 answers 204; 404 for a host outside the account; 401 with no session and no valid host key.
 `host_status` adds `intermittent`, `online_since` (when the host's current run of being online
-began: a stream that takes over a host still online keeps it), `available` and `availability`,
-computed by the SQL function `host_availability(host, at)`:
+began: a stream that takes over a host still online keeps it), `available`, `availability`,
+`ephemeral` and `draining`, computed by the SQL function `host_availability(host, at)`:
 
+- `draining`: a host with `hosts.draining = true` (overrides `available`, `returning`, `away` and
+  `offline`; `available` is `false` and the workflow queue and start retries refuse new work while
+  existing runs finish).
 - `available`: an ordinary host while it is `online`, as before; an intermittent host once it has
   been online for a minute and has sent a resource minute (`host_minutes`) in the last three.
 - `returning`: an intermittent host that is online but has only just come back (a dark wake lasts

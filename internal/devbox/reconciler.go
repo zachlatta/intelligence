@@ -39,6 +39,8 @@ const (
 	DefaultBoxSpendCapUSD = 2.50
 	// DefaultMonthlyBudgetUSD is the default monthly spend ceiling ($50.00).
 	DefaultMonthlyBudgetUSD = 50.00
+	// DefaultWipeTimeout is the Rescue hardware-wipe budget before falling back to crypto_erase_only (120 s).
+	DefaultWipeTimeout = 120 * time.Second
 
 	// Provisioning timeouts before an unready box is auto-canceled.
 	AuctionProvisionTimeout = 25 * time.Minute
@@ -91,6 +93,7 @@ type Reconciler struct {
 	BoxSpendCapUSD   float64       // default DefaultBoxSpendCapUSD ($2.50)
 	IdleTimeout      time.Duration // default DefaultIdleTimeout (1 h)
 	HardLifetime     time.Duration // default DefaultHardLifetime (8 h)
+	WipeTimeout      time.Duration // default DefaultWipeTimeout (120 s)
 	OrphanEvery      time.Duration // default OrphanEvery (10 min)
 	Now              func() time.Time
 
@@ -131,6 +134,13 @@ func (r *Reconciler) hardLifetime() time.Duration {
 		return r.HardLifetime
 	}
 	return DefaultHardLifetime
+}
+
+func (r *Reconciler) wipeTimeout() time.Duration {
+	if r.WipeTimeout > 0 {
+		return r.WipeTimeout
+	}
+	return DefaultWipeTimeout
 }
 
 func (r *Reconciler) orphanEvery() time.Duration {
@@ -343,6 +353,10 @@ type teardownRow struct {
 	provider           string
 	providerInstanceID string
 	state              string
+	hardExpiresAt      time.Time
+	wipingStartedAt    *time.Time
+	wipeMethod         string
+	wipeVerifiedAt     *time.Time
 }
 
 // Reconcile runs one restart-safe reconciliation pass:
@@ -592,8 +606,10 @@ func startTeardownTx(ctx context.Context, tx pgx.Tx, id, hostName, reason string
 		}
 	}
 	_, err := tx.Exec(ctx, `UPDATE devbox_instances
-		SET state = 'wiping', delete_reason = CASE WHEN delete_reason = '' THEN $2 ELSE delete_reason END
-		WHERE id = $1`, id, reason)
+		SET state = 'wiping',
+		    wiping_started_at = coalesce(wiping_started_at, $3),
+		    delete_reason = CASE WHEN delete_reason = '' THEN $2 ELSE delete_reason END
+		WHERE id = $1`, id, reason, now)
 	return err
 }
 
@@ -664,7 +680,8 @@ func (r *Reconciler) checkMonthlyBudgetAlertsTx(ctx context.Context, tx pgx.Tx, 
 }
 
 func (r *Reconciler) processTeardowns(ctx context.Context, now time.Time) error {
-	rows, err := r.DB.Query(ctx, `SELECT id, account_id, host_name, provider, provider_instance_id, state
+	rows, err := r.DB.Query(ctx, `SELECT id, account_id, host_name, provider, provider_instance_id, state,
+		hard_expires_at, wiping_started_at, wipe_method, wipe_verified_at
 		FROM devbox_instances
 		WHERE state IN ('wiping', 'deleting')
 		ORDER BY created_at`)
@@ -673,16 +690,18 @@ func (r *Reconciler) processTeardowns(ctx context.Context, now time.Time) error 
 	}
 	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (teardownRow, error) {
 		var v teardownRow
-		return v, row.Scan(&v.id, &v.accountID, &v.hostName, &v.provider, &v.providerInstanceID, &v.state)
+		return v, row.Scan(&v.id, &v.accountID, &v.hostName, &v.provider, &v.providerInstanceID, &v.state,
+			&v.hardExpiresAt, &v.wipingStartedAt, &v.wipeMethod, &v.wipeVerifiedAt)
 	})
 	if err != nil {
 		return err
 	}
 
+	wipeBudget := r.wipeTimeout()
 	for _, item := range items {
 		prov := r.Providers[item.provider]
 		if item.providerInstanceID == "" {
-			if err := r.markDeleted(ctx, item.id, item.hostName, now); err != nil {
+			if _, err := r.markDeleted(ctx, item.id, item.hostName, now); err != nil {
 				return err
 			}
 			continue
@@ -695,34 +714,56 @@ func (r *Reconciler) processTeardowns(ctx context.Context, now time.Time) error 
 
 		// Step 1: Wipe and durably record wipe_method + wipe_verified_at BEFORE Delete.
 		if item.state == "wiping" {
+			var method string
+			var verifiedAt time.Time
 			res, werr := prov.Wipe(ctx, item.providerInstanceID)
 			if werr != nil {
-				_, _ = r.DB.Exec(ctx, `UPDATE devbox_instances SET last_error = $2 WHERE id = $1`,
-					item.id, werr.Error())
-				continue
-			}
-			verifiedAt := res.VerifiedAt
-			if verifiedAt.IsZero() {
-				verifiedAt = now
-			}
-			method := res.Method
-			if method == "" {
+				budgetExhausted := item.wipingStartedAt != nil && !now.Before(item.wipingStartedAt.Add(wipeBudget))
+				atHardCap := !now.Before(item.hardExpiresAt)
+				if !budgetExhausted && !atHardCap {
+					_, _ = r.DB.Exec(ctx, `UPDATE devbox_instances SET last_error = $2 WHERE id = $1`,
+						item.id, werr.Error())
+					continue
+				}
+				// Wipe budget (120 s) exhausted or hard cap reached: fall back to crypto_erase_only
+				// so billing never leaks past the spend or lifetime cap (design §4.8).
 				method = WipeCryptoEraseOnly
+				verifiedAt = now
+			} else {
+				verifiedAt = res.VerifiedAt
+				if verifiedAt.IsZero() {
+					verifiedAt = now
+				}
+				method = res.Method
+				if method == "" {
+					method = WipeCryptoEraseOnly
+				}
 			}
-			if err := r.recordWipe(ctx, item.id, method, verifiedAt); err != nil {
+			recorded, err := r.recordWipe(ctx, item.id, method, verifiedAt)
+			if err != nil {
 				return err
 			}
+			if !recorded {
+				// Lock was held by another transaction or row already transitioned: never call Delete
+				// without a committed wipe record.
+				continue
+			}
 			item.state = "deleting"
+			item.wipeMethod = method
+			item.wipeVerifiedAt = &verifiedAt
 		}
 
-		// Step 2: Delete at provider, then revoke host_keys and mark deleted.
+		// Step 2: Delete at provider (only with a committed wipe record), then revoke host_keys and mark deleted.
 		if item.state == "deleting" {
+			if item.wipeMethod == "" || item.wipeVerifiedAt == nil {
+				continue
+			}
 			if derr := prov.Delete(ctx, item.providerInstanceID); derr != nil {
 				_, _ = r.DB.Exec(ctx, `UPDATE devbox_instances SET last_error = $2 WHERE id = $1`,
 					item.id, derr.Error())
 				continue
 			}
-			if err := r.markDeleted(ctx, item.id, item.hostName, now); err != nil {
+			if _, err := r.markDeleted(ctx, item.id, item.hostName, now); err != nil {
 				return err
 			}
 		}
@@ -730,21 +771,47 @@ func (r *Reconciler) processTeardowns(ctx context.Context, now time.Time) error 
 	return nil
 }
 
-func (r *Reconciler) recordWipe(ctx context.Context, id, method string, verifiedAt time.Time) error {
-	return pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
+func (r *Reconciler) recordWipe(ctx context.Context, id, method string, verifiedAt time.Time) (bool, error) {
+	var recorded bool
+	err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
 		var locked bool
 		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, LockKey).Scan(&locked); err != nil || !locked {
 			return err
 		}
-		_, err := tx.Exec(ctx, `UPDATE devbox_instances
+		tag, err := tx.Exec(ctx, `UPDATE devbox_instances
 			SET state = 'deleting', wipe_method = $2, wipe_verified_at = $3, last_error = ''
 			WHERE id = $1 AND state = 'wiping'`, id, method, verifiedAt)
-		return err
+		if err != nil {
+			return err
+		}
+		recorded = tag.RowsAffected() == 1
+		return nil
 	})
+	return recorded, err
 }
 
-func (r *Reconciler) markDeleted(ctx context.Context, id, hostName string, now time.Time) error {
-	return pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
+func (r *Reconciler) recordOrphanWipe(ctx context.Context, id, method string, verifiedAt time.Time) (bool, error) {
+	var recorded bool
+	err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
+		var locked bool
+		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, LockKey).Scan(&locked); err != nil || !locked {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `UPDATE devbox_instances
+			SET wipe_method = $2, wipe_verified_at = $3
+			WHERE id = $1 AND wipe_verified_at IS NULL`, id, method, verifiedAt)
+		if err != nil {
+			return err
+		}
+		recorded = tag.RowsAffected() == 1
+		return nil
+	})
+	return recorded, err
+}
+
+func (r *Reconciler) markDeleted(ctx context.Context, id, hostName string, now time.Time) (bool, error) {
+	var updated bool
+	err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
 		var locked bool
 		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, LockKey).Scan(&locked); err != nil || !locked {
 			return err
@@ -755,11 +822,16 @@ func (r *Reconciler) markDeleted(ctx context.Context, id, hostName string, now t
 		if _, err := tx.Exec(ctx, `UPDATE hosts SET draining = true WHERE name = $1`, hostName); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `UPDATE devbox_instances
+		tag, err := tx.Exec(ctx, `UPDATE devbox_instances
 			SET state = 'deleted', deleted_at = $2, last_error = ''
-			WHERE id = $1`, id, now)
-		return err
+			WHERE id = $1 AND state <> 'deleted'`, id, now)
+		if err != nil {
+			return err
+		}
+		updated = tag.RowsAffected() == 1
+		return nil
 	})
+	return updated, err
 }
 
 func (r *Reconciler) shouldSweepOrphans(now time.Time) bool {
@@ -831,7 +903,7 @@ func (r *Reconciler) sweepOrphans(ctx context.Context, now time.Time) ([]pushIte
 				continue
 			}
 
-			// Best-effort wipe before deleting; record wipe (or crypto_erase_only fallback) if we have a row without one.
+			// Best-effort wipe before deleting; for tracked rows, durably record wipe (or crypto_erase_only fallback) before Delete.
 			if !hasRow || wipeAt == nil {
 				res, werr := prov.Wipe(ctx, pi.ProviderInstanceID)
 				if hasRow {
@@ -845,8 +917,13 @@ func (r *Reconciler) sweepOrphans(ctx context.Context, now time.Time) ([]pushIte
 							vAt = res.VerifiedAt
 						}
 					}
-					_, _ = r.DB.Exec(ctx, `UPDATE devbox_instances SET wipe_method = $2, wipe_verified_at = $3 WHERE id = $1`,
-						rowID, method, vAt)
+					recorded, rerr := r.recordOrphanWipe(ctx, rowID, method, vAt)
+					if rerr != nil {
+						return nil, rerr
+					}
+					if !recorded {
+						continue
+					}
 				}
 			}
 
@@ -855,12 +932,25 @@ func (r *Reconciler) sweepOrphans(ctx context.Context, now time.Time) ([]pushIte
 				continue
 			}
 			if hasRow && state != "deleted" {
-				_, _ = r.DB.Exec(ctx, `DELETE FROM host_keys WHERE host = $1`, hostName)
-				_, _ = r.DB.Exec(ctx, `UPDATE hosts SET draining = true WHERE name = $1`, hostName)
-				_, _ = r.DB.Exec(ctx, `UPDATE devbox_instances
-					SET state = 'deleted', deleted_at = $2,
-					    delete_reason = CASE WHEN delete_reason = '' THEN 'orphan' ELSE delete_reason END
-					WHERE id = $1`, rowID, now)
+				if err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
+					var locked bool
+					if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, LockKey).Scan(&locked); err != nil || !locked {
+						return err
+					}
+					if _, err := tx.Exec(ctx, `DELETE FROM host_keys WHERE host = $1`, hostName); err != nil {
+						return err
+					}
+					if _, err := tx.Exec(ctx, `UPDATE hosts SET draining = true WHERE name = $1`, hostName); err != nil {
+						return err
+					}
+					_, err := tx.Exec(ctx, `UPDATE devbox_instances
+						SET state = 'deleted', deleted_at = $2,
+						    delete_reason = CASE WHEN delete_reason = '' THEN 'orphan' ELSE delete_reason END
+						WHERE id = $1`, rowID, now)
+					return err
+				}); err != nil {
+					return nil, err
+				}
 			}
 
 			alertAcct := accountID
