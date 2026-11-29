@@ -126,7 +126,7 @@ func (a *app) grimmCreate(v viewer) http.HandlerFunc {
 	}
 }
 
-// grimmUpdate is PUT /api/grimm/sessions/{id} {"maxWorkers", "title"}.
+// grimmUpdate is PUT /api/grimm/sessions/{id} {"maxWorkers", "maxDepth", "title"}.
 func (a *app) grimmUpdate(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var u grimm.SessionUpdate
@@ -255,11 +255,12 @@ func (a *app) grimmHire(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var h struct {
 			Role, Name, Provider, Task string
+			Budget                     int
 		}
 		if !decodeGrimm(w, r, &h) {
 			return
 		}
-		wk, err := a.grimm.HireWorker(r.Context(), v.acct.ID, r.PathValue("id"), grimm.Hire{Role: h.Role, Name: h.Name, Provider: h.Provider, Task: h.Task})
+		wk, err := a.grimm.HireWorker(r.Context(), v.acct.ID, r.PathValue("id"), grimm.Hire{Role: h.Role, Name: h.Name, Provider: h.Provider, Task: h.Task, Budget: h.Budget})
 		if err != nil {
 			grimmError(w, err)
 			return

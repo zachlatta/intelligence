@@ -30,13 +30,14 @@ A message, task or rule is the rest of the line, - for stdin, or --file PATH.
 
   ctl quota                              plan headroom and where the next hire goes
   ctl roster                             who is hired, their tasks, statuses and last replies
-  ctl hire --role <role> [--name <name>] [--provider claude|codex|antigravity] <task>|-
-  ctl say <name> <message>|-             a follow-up to a worker (the manager only)
+  ctl hire --role <role> [--name <name>] [--provider claude|codex|antigravity] [--budget N] <task>|-
+                                         --budget N lets the new worker hire N sub-workers of its own
+  ctl say <name> <message>|-             a follow-up to a worker (the manager, or a worker to its sub-workers)
   ctl peek <name> [--lines N]            the tail of a worker's activity
   ctl result <name>                      a worker's newest bus result (summary, artifacts, body), else its last reply
   ctl wait <name...> [--timeout S]       block until they finish (at most 10 minutes)
-  ctl stop <name>                        interrupt a worker's turn
-  ctl archive <name|all>                 archive finished workers (files stay)
+  ctl stop <name> [--tree]               interrupt a worker's turn (--tree: its sub-workers' too)
+  ctl archive <name|all>                 archive finished workers and their sub-workers (files stay)
   ctl directive list | add <rule>|- | remove <n>
   ctl workflow catalog                   list saved workflows (name, trigger, host, steps)
   ctl workflow request --workflow <id|name> [--summary S] [--host H] [--replaces <proposal-id>] [--repo <path>] [--after <run-or-proposal-id>]... [--after-condition on_success|on_any_finish] <input>|-
@@ -145,7 +146,7 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 	for _, f := range []string{"--from", "--state-dir"} {
 		flags[f] = &ignored // kept from the standalone CLI: the server knows who and where
 	}
-	ints := map[string]*int{"--lines": &c.Lines, "--limit": &c.Lines, "--timeout": &c.Timeout}
+	ints := map[string]*int{"--lines": &c.Lines, "--limit": &c.Lines, "--timeout": &c.Timeout, "--budget": &c.Budget}
 	var since int64
 	var attachIDs []string
 	var afterIDs []string
@@ -238,6 +239,8 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 			mine = true
 		case a == "--all":
 			allFlag = true
+		case a == "--tree":
+			c.Tree = true
 		case a == "-":
 			dash = true
 		case strings.HasPrefix(a, "--"):

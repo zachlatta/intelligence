@@ -320,7 +320,7 @@ func directivesText(ctx context.Context, tx pgx.Tx, session string) (string, err
 }
 
 func roster(ctx context.Context, tx pgx.Tx, session string) (string, error) {
-	rows, err := tx.Query(ctx, `SELECT name, role, provider, model, login, status, agent_status, task, last_response
+	rows, err := tx.Query(ctx, `SELECT name, role, provider, model, login, status, agent_status, task, last_response, coalesce(parent, ''), hire_budget
 		FROM grimm_worker_status WHERE session_id = $1 ORDER BY status = 'archived', created_at`, session)
 	if err != nil {
 		return "", err
@@ -329,14 +329,21 @@ func roster(ctx context.Context, tx pgx.Tx, session string) (string, error) {
 	var b strings.Builder
 	n := 0
 	for rows.Next() {
-		var name, role, prov, model, login, status, agent, task, last string
-		if err := rows.Scan(&name, &role, &prov, &model, &login, &status, &agent, &task, &last); err != nil {
+		var name, role, prov, model, login, status, agent, task, last, parent string
+		var budget int
+		if err := rows.Scan(&name, &role, &prov, &model, &login, &status, &agent, &task, &last, &parent, &budget); err != nil {
 			return "", err
 		}
 		n++
 		fmt.Fprintf(&b, "%s (%s) %s/%s [%s] %s", name, role, prov, model, login, status)
 		if agent != "" && agent != status {
 			fmt.Fprintf(&b, " (agent %s)", agent)
+		}
+		if parent != "" {
+			fmt.Fprintf(&b, " under %s", parent)
+		}
+		if budget > 0 {
+			fmt.Fprintf(&b, " (hire budget %d)", budget)
 		}
 		fmt.Fprintf(&b, "\n  task: %s\n", cut(oneLine(task), 160))
 		if last != "" {

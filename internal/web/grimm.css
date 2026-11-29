@@ -406,6 +406,11 @@
 
 /* team */
 .g-roster { display: flex; flex-direction: column; gap: .5rem; }
+.g-node { display: flex; flex-direction: column; gap: .35rem; min-width: 0; }
+.g-subtree { display: flex; flex-direction: column; gap: .5rem; margin-left: .7rem; padding-left: .6rem; border-left: 2px solid var(--line); }
+.g-subtree[hidden] { display: none; }
+.g-subtree-toggle { align-self: flex-start; margin-left: .7rem; font: inherit; font-size: 11px; color: var(--muted); background: none; border: 0; padding: 0 .2rem; cursor: pointer; }
+.g-subtree-toggle:hover { color: var(--fg); }
 .g-card { border: 1px solid var(--line); border-left: 3px solid var(--g-p, var(--g-other)); border-radius: var(--radius); background: var(--panel);
   padding: .5rem .6rem; cursor: pointer; min-width: 0; transition: border-color .15s; }
 .g-card:hover { border-color: var(--line-strong); border-left-color: var(--g-p, var(--g-other)); }
