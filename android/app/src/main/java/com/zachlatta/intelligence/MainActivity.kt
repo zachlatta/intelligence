@@ -35,7 +35,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        SystemInsets.edgeToEdge(this)
         setContentView(R.layout.activity_main)
+        SystemInsets.apply(findViewById(R.id.main_root))
 
         prefs = AppPrefs(this)
         BubbleNotificationManager(this).ensureChannels()
