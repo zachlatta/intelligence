@@ -532,6 +532,11 @@ func (e *Engine) eventID(ctx context.Context, tx pgx.Tx, r run, kind string, ste
 	if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(r.ID)); err != nil {
 		return 0, err
 	}
+	if grimmActor.SessionID != "" {
+		if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.GrimmTopic(grimmActor.SessionID)); err != nil {
+			return 0, err
+		}
+	}
 	return id, nil
 }
 

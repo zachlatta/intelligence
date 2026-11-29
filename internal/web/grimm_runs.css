@@ -228,3 +228,138 @@
   .gw-actions .btn { min-height: 36px; padding: .35rem .75rem; }
   .gw-edit-area { font-size: 16px; }
 }
+
+/* Workflows panel alongside the Team roster in the right column */
+.g-right.has-workflows .g-team { max-height: 36%; }
+.g-right .g-workflows { max-height: 48%; overflow-y: auto; flex: 0 1 auto; }
+.g-right.has-workflows .g-bus-panel { min-height: 5.5rem; }
+.g-right .g-workflows[hidden] { display: none; }
+.g-workflows .g-panel-head { flex-wrap: wrap; row-gap: .15rem; }
+#g-workflows-summary { text-align: right; }
+
+.g-wf-list { display: flex; flex-direction: column; gap: .4rem; }
+.g-wf-item {
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--link);
+  border-radius: var(--radius);
+  background: var(--panel);
+  padding: .42rem .55rem;
+  display: flex;
+  flex-direction: column;
+  gap: .24rem;
+  min-width: 0;
+}
+.g-wf-item.g-wf-st-pending,
+.g-wf-item.g-wf-st-waiting,
+.g-wf-item.g-wf-st-warn { border-left-color: var(--orange); }
+.g-wf-item.g-wf-st-running,
+.g-wf-item.g-wf-st-queued { border-left-color: var(--link); }
+.g-wf-item.g-wf-st-done { border-left-color: var(--green); }
+.g-wf-item.g-wf-st-error { border-left-color: var(--red); }
+.g-wf-item.g-wf-st-muted { border-left-color: var(--faint); opacity: .78; }
+
+.g-wf-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: .35rem;
+  min-width: 0;
+}
+.g-wf-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--fg);
+  text-decoration: none;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow-wrap: anywhere;
+  line-height: 1.3;
+}
+.g-wf-title:hover { color: var(--link); text-decoration: underline; }
+
+.g-wf-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: .28rem;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: .06rem .42rem;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--bg-subtle);
+  color: var(--fg-2);
+  flex: none;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.g-wf-badge i { width: .38rem; height: .38rem; border-radius: 50%; background: var(--faint); flex: none; }
+.g-wf-badge-pending, .g-wf-badge-waiting, .g-wf-badge-warn { color: var(--orange); border-color: var(--orange-line); background: var(--orange-bg); }
+.g-wf-badge-pending i, .g-wf-badge-waiting i, .g-wf-badge-warn i { background: var(--orange); }
+.g-wf-badge-running, .g-wf-badge-queued { color: var(--link); border-color: var(--line-strong); }
+.g-wf-badge-running i { background: var(--link); animation: g-pulse 1.2s ease-in-out infinite; }
+.g-wf-badge-done { color: var(--green); border-color: var(--green-line); background: var(--green-bg); }
+.g-wf-badge-done i { background: var(--green); }
+.g-wf-badge-error { color: var(--red); border-color: var(--red); }
+.g-wf-badge-error i { background: var(--red); }
+
+.g-wf-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .25rem .38rem;
+  font-size: 11px;
+  color: var(--muted);
+  min-width: 0;
+}
+.g-wf-name { font-weight: 500; color: var(--fg-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 10rem; }
+.g-wf-host { font-size: 10.5px; color: var(--muted); background: var(--bg-subtle); border: 1px solid var(--line); border-radius: 4px; padding: 0 .3rem; }
+.g-wf-step { font-variant-numeric: tabular-nums; color: var(--fg-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 11rem; }
+.g-wf-tag {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: .03em;
+  color: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 0 .28rem;
+  background: var(--bg-subtle);
+}
+.g-wf-open {
+  margin-left: auto;
+  color: var(--link);
+  text-decoration: none;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.g-wf-open:hover { text-decoration: underline; }
+
+.g-wf-detail {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--muted);
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow-wrap: anywhere;
+}
+.g-wf-detail-warn { color: var(--orange); }
+.g-wf-detail-err { color: var(--red); }
+.g-wf-detail-info { color: var(--fg-2); }
+
+.g-wf-finished .g-wf-item { opacity: .72; }
+.g-wf-tab-count { margin-left: .2rem; }
+.g-wf-tab-count.is-waiting { color: var(--orange); font-weight: 600; }
+
+@media (max-width: 780px) {
+  .g-right.has-workflows .g-team,
+  .g-right .g-workflows { max-height: none; flex: none; overflow-y: visible; }
+  .g-wf-item { padding: .38rem .5rem; }
+  .g-wf-top { flex-wrap: wrap; }
+  .g-wf-name { max-width: 8.5rem; }
+  .g-wf-step { max-width: 9.5rem; }
+}

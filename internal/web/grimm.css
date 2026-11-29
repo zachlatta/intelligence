@@ -485,7 +485,8 @@
   .g-tabs button { flex: 1; min-height: 2.1rem; }
   .g-left, .g-center, .g-right { grid-area: main; border: 0; display: none; }
   .grimm[data-tab="chat"] .g-center, .grimm[data-tab="team"] .g-right, .grimm[data-tab="subs"] .g-left { display: flex; }
-  .g-right .g-team { max-height: none; flex: 1; }
+  .g-right { overflow-y: auto; -webkit-overflow-scrolling: touch; }
+  .g-right .g-team { max-height: none; flex: none; overflow-y: visible; }
   .g-bus-panel { display: none; }
   .g-thread { padding: .6rem .55rem .4rem; -webkit-overflow-scrolling: touch; }
   .g-tool, .g-command, .g-think { margin-left: 0; }
