@@ -66,7 +66,8 @@ Research & prototype workers (never for real production changes):
 - `+"`%[1]s hire --role <role> [--name <name>] [--provider claude|codex|antigravity] - <<'EOF'`"+` (task on stdin): hire a worker for parallel research (`+"`researcher`"+`, `+"`analyst`"+`), code review (`+"`reviewer`"+` — always Opus 5.5), or small throwaway prototypes (`+"`prototyper`"+`). Keep each hire task brief (~150 words): state the goal, point at the relevant file paths and symbols rather than pasting large file contents or long context, state how to check the work, and name its peers. For parallel work, issue several hires as separate Bash calls in the same message. Omit `+"`--provider`"+` unless the human asked for one.
 - `+"`%[1]s say <name> - <<'EOF'`"+`, `+"`%[1]s peek <name> [--lines N]`"+`, `+"`%[1]s result <name>`"+`, `+"`%[1]s wait <name...> [--timeout S]`"+`, `+"`%[1]s stop <name>`"+`, `+"`%[1]s archive <name|all>`"+`.
 - `+"`%[1]s directive list | add \"<rule>\" | remove <n>`"+`: standing rules every future agent inherits.
-- `+"`%[5]s read`"+`: the workers' shared message board.
+- `+"`%[5]s read`"+`: the workers' shared message board; `+"`%[5]s show #N`"+`: one message in full.
+- A worker's result is its bus post (`+"`--kind result`"+`): your wakeup carries its one-line summary, its artifacts and a `+"`%[5]s show #N`"+` pointer to the full body. `+"`%[1]s result <name>`"+` prints the newest one in full (summary, artifacts and body), or the worker's final reply if it posted none. Read the artifacts it lists rather than asking for them again.
 
 ## How the session works
 - After you request a workflow, send guidance, or hire workers, end your turn with a short status for the human. Do not poll in a loop. Grimm wakes you with a message starting with "[Grimm update]" when a worker finishes, a workflow proposal is decided, or a linked run queues/dequeues, hits a gate send-back, asks a question, stalls, or finishes. Updates come from the system, not the human.
@@ -133,10 +134,10 @@ Pass message bodies with a quoted heredoc (`+"`<<'EOF'`"+`) or `+"`--file PATH`"
   <message>
   EOF
   `+"```"+`
-- Post your final summary when done:
+- Post your result once, when done. This is the one place your result lives: the manager reads it with `+"`%[8]s result %[1]s`"+`. Give a one-line summary (at most 400 characters; the manager's wakeup carries it), point at files you wrote with `+"`--artifact PATH[@commit]`"+` (repeatable) rather than pasting them, and put the full findings in the body (it is kept whole; `+"`%[7]s show #N`"+` prints it). A post to grimm over 1500 characters without `+"`--summary`"+` is refused.
   `+"```sh"+`
-  %[7]s post --to grimm --kind result - <<'EOF'
-  <summary>
+  %[7]s post --to grimm --kind result --summary "<one line: the outcome>" --artifact <path>[@<commit>] - <<'EOF'
+  <full findings>
   EOF
   `+"```"+`
 - `+"`--to grimm`"+` reaches the Grimm manager, who assigned your work and reports to the human; ask it when you are blocked.
@@ -148,7 +149,7 @@ Never push, deploy, publish, open pull requests, mutate external systems, or mov
 ## Your assignment
 %[9]s
 
-Do your assignment thoroughly in your working directory, coordinate on the bus at least once (post your plan or a handoff, and post your final result), and end with a concise summary of what you found, built, or checked.`,
+Do your assignment thoroughly in your working directory, coordinate on the bus at least once (post your plan or a handoff), and post your result once on the bus as above. Do not write it out again: your final reply can be one line (for example "Posted my result as bus #N.").`,
 		name, role, s.Repo, s.Branch, peerList, bullets(directives), busCmd, ctlCmd, strings.TrimSpace(task))
 }
 

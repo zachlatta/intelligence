@@ -1709,6 +1709,15 @@ redeploy or a restart loses nothing.
   the manager. This keeps each agent to its own name and role; it is not a wall between the agents
   of one host, as each of them can read the host's key and name another agent (the trust
   `intelligence workflow` gives a run's agents). The host's key is the boundary.
+- **Results**: a worker posts its result once, `bus post --to grimm --kind result --summary "<one
+  line>" --artifact PATH[@commit]...`. The row keeps the full body; `grimm_messages.data` keeps
+  `summary` and `artifacts` (`[{path, commit}]`). The manager's wakeup carries the summary, the
+  artifacts and `bus show #N`, never a cut body: a post to `grimm` over 1500 characters
+  (`MaxUnsummarizedPost`) with no summary, or a summary over 400 characters (`MaxResultSummary`)
+  or on two lines, is refused with a hint, and a shorter post without a summary arrives whole.
+  `bus show <id>` prints one bus message in full. `ctl result <name>` prints the worker's newest
+  bus result (summary, artifacts, body), noting one from before its current task, and falls back
+  to its final reply (`grimm_workers.last_response`) when it has posted none.
 - **Directives**: standing rules every agent inherits. A new one is pushed at once to each worker on
   a turn and held for an idle one until its next message, at most once each
   (`grimm_directive_deliveries`).
@@ -2148,7 +2157,7 @@ follows the server both forward and back, so a rollback rolls the hosts back too
 ## Develop
 
 ```sh
-make test   # gofmt, go vet, go test -race against a throwaway Postgres in Docker
+make test   # typecheck, gofmt, go vet, go test -race against a throwaway Postgres in Docker
 make run    # http://localhost:8080 (needs DATABASE_URL and READONLY_DATABASE_URL)
 ```
 
@@ -2168,6 +2177,45 @@ unless a line of its doc comment starts with "Not parallel:" and says why. Paral
 not write into shared fixtures such as `sampleReport` or `workflow.Starting`: copy them, and
 decode JSON into a new value, not a copy that shares their slices. The race detector fails such a
 test.
+
+### Type-checking the browser scripts
+
+```sh
+make typecheck            # TypeScript 7 checks internal/web/*.js (about 0.2 s)
+make typecheck-baseline   # shrink the baseline after fixing baselined errors
+```
+
+The browser scripts in `internal/web` are still plain JavaScript, served as written: there is no
+bundle or build step, and type-checking changes nothing at runtime. TypeScript 7 (`tsc`, the
+native Go compiler) checks them with `checkJs` in loose mode. `tsconfig.json` covers the page
+scripts with the DOM library; `tsconfig.sw.json` covers the service worker (`sw.js`) with the
+web worker library. `internal/web/types/globals.d.ts` declares the globals the scripts share
+through `window` (`grimmRuns`, `grimmMd`, `grimmLabels`, `dictation`, `modelGroups`).
+
+The errors that remain are listed in `internal/web/typecheck-baseline.json`, keyed by file, code
+and message without line numbers. `make typecheck` (`scripts/typecheck.mjs`) fails on an error
+that is not in the baseline. It also fails when a baselined error is gone, until
+`make typecheck-baseline` removes it, so the count only shrinks; `--update` refuses to add
+errors. Fix new errors with JSDoc types, not by growing the baseline.
+
+`make typecheck` needs [Bun](https://bun.sh) to install the toolchain (`bun install
+--frozen-lockfile --ignore-scripts` into the git-ignored `node_modules/`); after that Node also
+runs it. `make test` runs it first wherever Bun or the installed toolchain is present and skips
+it otherwise. CI and the image build always run it: CI before `make test`, and the image build
+in a `typecheck` stage that the test stage needs, so a type error fails the build and nothing
+deploys.
+
+**Supply chain.** The repository is public, so the toolchain is pinned end to end:
+
+- `package.json` has one exact dev dependency, `typescript` `7.0.2`, and no runtime
+  dependencies; nothing from npm is served to browsers or built into the Go binary.
+- `bun.lock` pins TypeScript and each platform binary package by version and sha512 integrity
+  hash. `--frozen-lockfile` fails instead of resolving anything new, and `--ignore-scripts` runs
+  no package install scripts.
+- The image build uses `oven/bun:1.4.5-alpine` pinned by digest. CI installs Bun `1.4.5` with
+  `oven-sh/setup-bun`, a third-party action pinned by commit SHA (v2.2.0), not by tag.
+- To upgrade, change the exact version, run `bun install`, and review the `bun.lock` diff (new
+  packages and hashes); bump a digest or SHA only to a release you have looked up.
 
 ### Public repository
 
