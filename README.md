@@ -1670,8 +1670,17 @@ redeploy or a restart loses nothing.
   because Grimm's agents write files: answer agents may run in desk's checkout itself only because
   they write nothing there. Its **live-worker cap** is 20 unless set otherwise
   (1 to 100, `PUT /api/grimm/sessions/{id}` or `/cap N`), shown in the page's header as Workers
-  live/cap. A new session starts with the directive "Never push, deploy, publish, open pull
-  requests or send external messages."
+  live/cap. A new session starts with the seed directive `grimm.SeedDirective`: never push,
+  deploy, publish, open pull requests or send external messages, with one exception (Zach,
+  2026-11-29): in desk, the manager and its workers land the session's own `work/YYYY-MM-DD-*`
+  notes on desk `main` with desk's `bin/land`, after a secrets check and transient cleanup (desk's
+  `AGENTS.md`), before archiving or ending the session. Other repositories and files are never
+  pushed; production changes go through workflows. Only the human removes the seed directive.
+  When the seed text changes, a migration gives each active session whose seed is still the old,
+  untouched text the new rule as a fresh directive (pushed to running workers with their next
+  message) and removes the old one; removed or human-written rules and archived sessions are left
+  alone. Live managers, whose prompt still has the old rule, receive the new one in their next
+  `[Grimm update]`.
 - **The manager** pre-starts as soon as the worktree is ready, with Grimm's instructions (warm-up
   or the human's first message if already sent). By default it runs on the best eligible Claude
   Opus 5.5 (`claude/claude-opus-5-5`) entry of the account's model groups on the host (the
@@ -2164,7 +2173,7 @@ follows the server both forward and back, so a rollback rolls the hosts back too
 ## Develop
 
 ```sh
-make test   # gofmt, go vet, go test -race against a throwaway Postgres in Docker
+make test   # typecheck, gofmt, go vet, go test -race against a throwaway Postgres in Docker
 make run    # http://localhost:8080 (needs DATABASE_URL and READONLY_DATABASE_URL)
 ```
 
@@ -2184,6 +2193,45 @@ unless a line of its doc comment starts with "Not parallel:" and says why. Paral
 not write into shared fixtures such as `sampleReport` or `workflow.Starting`: copy them, and
 decode JSON into a new value, not a copy that shares their slices. The race detector fails such a
 test.
+
+### Type-checking the browser scripts
+
+```sh
+make typecheck            # TypeScript 7 checks internal/web/*.js (about 0.2 s)
+make typecheck-baseline   # shrink the baseline after fixing baselined errors
+```
+
+The browser scripts in `internal/web` are still plain JavaScript, served as written: there is no
+bundle or build step, and type-checking changes nothing at runtime. TypeScript 7 (`tsc`, the
+native Go compiler) checks them with `checkJs` in loose mode. `tsconfig.json` covers the page
+scripts with the DOM library; `tsconfig.sw.json` covers the service worker (`sw.js`) with the
+web worker library. `internal/web/types/globals.d.ts` declares the globals the scripts share
+through `window` (`grimmRuns`, `grimmMd`, `grimmLabels`, `dictation`, `modelGroups`).
+
+The errors that remain are listed in `internal/web/typecheck-baseline.json`, keyed by file, code
+and message without line numbers. `make typecheck` (`scripts/typecheck.mjs`) fails on an error
+that is not in the baseline. It also fails when a baselined error is gone, until
+`make typecheck-baseline` removes it, so the count only shrinks; `--update` refuses to add
+errors. Fix new errors with JSDoc types, not by growing the baseline.
+
+`make typecheck` needs [Bun](https://bun.sh) to install the toolchain (`bun install
+--frozen-lockfile --ignore-scripts` into the git-ignored `node_modules/`); after that Node also
+runs it. `make test` runs it first wherever Bun or the installed toolchain is present and skips
+it otherwise. CI and the image build always run it: CI before `make test`, and the image build
+in a `typecheck` stage that the test stage needs, so a type error fails the build and nothing
+deploys.
+
+**Supply chain.** The repository is public, so the toolchain is pinned end to end:
+
+- `package.json` has one exact dev dependency, `typescript` `7.0.2`, and no runtime
+  dependencies; nothing from npm is served to browsers or built into the Go binary.
+- `bun.lock` pins TypeScript and each platform binary package by version and sha512 integrity
+  hash. `--frozen-lockfile` fails instead of resolving anything new, and `--ignore-scripts` runs
+  no package install scripts.
+- The image build uses `oven/bun:1.4.5-alpine` pinned by digest. CI installs Bun `1.4.5` with
+  `oven-sh/setup-bun`, a third-party action pinned by commit SHA (v2.2.0), not by tag.
+- To upgrade, change the exact version, run `bun install`, and review the `bun.lock` diff (new
+  packages and hashes); bump a digest or SHA only to a release you have looked up.
 
 ### Public repository
 

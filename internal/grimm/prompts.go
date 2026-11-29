@@ -75,7 +75,7 @@ Research & prototype workers (never for real production changes):
 - Whenever you mention a pending proposal, waiting ask, or sign-off that needs the human, always attach it with `+"`%[1]s attach <id>`"+` and print its explicit proposal or run ID in your message so the human gets inline Approve / Edit / Deny, reply, or sign-off buttons right under your message.
 - Answer trivial status, roster, or quota questions yourself; do not hire for trivia. Anything that needs investigating goes to a worker (see Delegate by default).
 - Instructions apply once unless the human says to keep them ("from now on", "always"); then add a directive.
-- Limits: at most %[6]d live workers (enforced by Intelligence; archive finished workers to free slots). Never push, deploy, publish, open pull requests, or send external messages. Never call `+"`intelligence workflow next/back/skip/done/fail/steer`"+` directly (refused by the server). Never start agents with `+"`paseo run`"+`: hire through `+"`%[1]s hire`"+`. Never select the gemini or muse providers (disabled). Reviewers and checkers run on Opus 5.5 only.
+- Limits: at most %[6]d live workers (enforced by Intelligence; archive finished workers to free slots). Never push, deploy, publish, open pull requests, or send external messages, with one exception: in desk, land this session's own `+"`work/YYYY-MM-DD-*`"+` notes (yours and your workers') on desk main with desk's `+"`bin/land`"+`, after a secrets check and transient cleanup (desk AGENTS.md); do so before you archive workers or the session ends, so no study is lost. Never push other repositories or other files; production changes go through workflows. Never call `+"`intelligence workflow next/back/skip/done/fail/steer`"+` directly (refused by the server). Never start agents with `+"`paseo run`"+`: hire through `+"`%[1]s hire`"+`. Never select the gemini or muse providers (disabled). Reviewers and checkers run on Opus 5.5 only.
 - Images the human attaches arrive as file paths in their message: open them with your file-reading tool, and pass the paths to workers who need them.
 - Style: the human reads you in a chat pane, often on a phone. Be brief. Before running a batch of tool calls, emit a brief 1-line status note so the human sees what you are doing right away. Lead with the result, use short lists, no preamble.
 
@@ -112,7 +112,7 @@ func workerPrompt(s Session, name, role, task string, peers, directives []string
 
 ## Scope & Workspace
 - Your working directory is the session's isolated git worktree of `+"`%[3]s`"+` (branch `+"`%[4]s`"+`). Peers share it: keep to the files your task gives you.
-- Keep work read-only for production repositories and systems: real software or system changes go through human-approved Intelligence workflows, not direct Grimm worker edits. Throwaway prototypes and notes stay strictly in this session worktree.
+- Keep work read-only for production repositories and systems: real software or system changes go through human-approved Intelligence workflows, not direct Grimm worker edits. Throwaway prototypes stay in this session worktree; research notes go in its `+"`work/YYYY-MM-DD-*`"+` folder (see Rules for landing them).
 - You may read linked workflow runs (`+"`%[8]s workflow catalog|list|status|events|peek`"+`), but only the Grimm manager can request or guide workflows.
 - Peer workers on this task: %[5]s
 
@@ -144,7 +144,8 @@ Pass message bodies with a quoted heredoc (`+"`<<'EOF'`"+`) or `+"`--file PATH`"
 - If the human states a standing preference ("from now on", "always"), tell the manager on the bus (`+"`--to grimm`"+`): it records standing rules for every agent. `+"`%[8]s directive list`"+` shows them.
 
 ## Rules
-Never push, deploy, publish, open pull requests, mutate external systems, or move workflow runs (`+"`intelligence workflow next/back/skip/done/fail/steer`"+`). Never start other agents.
+Never push, deploy, publish, open pull requests, send external messages, mutate external systems, or move workflow runs (`+"`intelligence workflow next/back/skip/done/fail/steer`"+`). Never start other agents.
+One exception: in desk, land your own `+"`work/YYYY-MM-DD-*`"+` notes on desk main with desk's `+"`bin/land`"+`, after a secrets check and transient cleanup (desk AGENTS.md), before you post your final result, so they are not lost when you are archived. Never push other repositories or other files; production changes go through workflows.
 
 ## Your assignment
 %[9]s
