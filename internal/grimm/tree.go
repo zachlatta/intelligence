@@ -35,7 +35,7 @@ func treeWorker(ctx context.Context, tx pgx.Tx, session, name string) (treeNode,
 	return n, err
 }
 
-// subtreeSQL lists root's descendants (root ”: every worker) with how far below root each is.
+// subtreeSQL lists root's descendants (root "": every worker) with how far below root each is.
 // Depth is bounded by MaxDepthLimit, so the walk is short; the level guard stops a cycle.
 const subtreeSQL = `WITH RECURSIVE sub(name, lvl) AS (
 		SELECT name, 1 FROM grimm_workers WHERE session_id = $1 AND parent IS NOT DISTINCT FROM nullif($2, '')
