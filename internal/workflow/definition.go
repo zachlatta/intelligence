@@ -321,6 +321,8 @@ const projectRoutingGuidance = `Choose by the requested work product, not by top
 - For one-off reports, analyses, decks, emails, research and similar deliverables, choose desk when it is among the candidates. desk is the general workspace for this work, even when it uses data or tools from another repository. Read desk's README before ruling it out.
 - Reading or querying a warehouse does not make its code repository the task's workspace. For example, a deck about program growth using warehouse data belongs in desk; a fix to the warehouse's pipeline or data models belongs in the warehouse repository.
 - Choose a code repository when the task calls for changes to a repository's code, tests, configuration or maintained documentation, or investigation of that repository's behavior. Do not turn a one-off deliverable into a code change merely because its subject appears in a README or recent commits.
+- Local main checkouts can lag behind origin's default branch (run worktrees branch from fresh origin/main, not the local checkout). Always inspect each candidate's fresh remote default branch: fetch origin first (git -C <dir> fetch --no-tags origin) or use the refreshed origin/<default> ref, and read it with git ls-tree, git show origin/main:README.md, git log -n 10 --oneline origin/main and git grep <term> origin/main (using the repo's default branch if not main). Never rule out a repository or answer none just because a feature is missing from a stale local checkout.
+- Dictated requests may misspell or shorten component names (for example, "Grim" for "Grimm"). When zachlatta/intelligence is among the candidates, Grimm (or "Grim"), Plans, Hosts and Workflows are parts of zachlatta/intelligence. Still apply the work-product and visibility rules above: code, UI or behavior fixes for those parts belong in zachlatta/intelligence, while one-off reports, analyses, decks or metrics about them belong in desk.
 - If desk is absent, use another candidate only if the requested work belongs there; otherwise answer none. Do not invent a checkout path.`
 
 // ProjectRule is appended to every finder's prompt after the routing guidance, so saved workflows
@@ -481,7 +483,7 @@ Use frontier models, and spread the work across the plans: claude/claude-opus-5-
 var Starting = Definition{
 	Trigger: TriggerTask,
 	Project: Project{Mode: ProjectMatch, Provider: "claude", Model: "claude-opus-5-5", Thinking: "medium",
-		Instructions: "Pick the repository this task belongs in. Read each candidate's README and recent commits."},
+		Instructions: "Pick the repository this task belongs in. Inspect each candidate's fresh origin default branch (README, tree, and recent commits), not a stale local checkout."},
 	Orchestrator: Orchestrator{Provider: "antigravity", Model: "gemini-4-neon-medium", Instructions: OrchestratorInstructions},
 	Steps: []Step{
 		{ID: "build", Kind: KindStep, Title: "Do the work", Instructions: "Have sub-agents do this:\n\n{{input}}\n\n" +
