@@ -132,8 +132,16 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host string) (*cap
 		c.away = away
 		return c, nil
 	}
-	err = tx.QueryRow(ctx, `SELECT minute, cpus, cpu_avg_pct, load1, mem_total, mem_available_min FROM host_minutes
-		WHERE host = $1 ORDER BY minute DESC LIMIT 1`, host).Scan(&c.m.At, &c.m.CPUs, &c.m.CPU, &c.m.Load1, &c.m.MemTotal, &c.m.MemMin)
+	err = tx.QueryRow(ctx, `SELECT m.minute, m.cpus, m.cpu_avg_pct, m.load1, m.mem_total, m.mem_available_min,
+			CASE
+				WHEN coalesce(h.mem_ceiling_bytes, 0) > 0 THEN GREATEST(h.mem_ceiling_bytes, m.mem_total)
+				WHEN $2::boolean THEN GREATEST(coalesce((SELECT max(hm.mem_total) FROM host_minutes hm WHERE hm.host = $1 AND hm.minute >= $3), 0), m.mem_total)
+				ELSE m.mem_total
+			END
+		FROM host_minutes m
+		LEFT JOIN hosts h ON h.name = m.host
+		WHERE m.host = $1 ORDER BY m.minute DESC LIMIT 1`,
+		host, l.MemCeilingWindow > 0, now.Add(-l.MemCeilingWindow)).Scan(&c.m.At, &c.m.CPUs, &c.m.CPU, &c.m.Load1, &c.m.MemTotal, &c.m.MemMin, &c.m.MemCeiling)
 	if errors.Is(err, pgx.ErrNoRows) {
 		c.open = true
 		return c, nil
@@ -164,25 +172,6 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host string) (*cap
 	if err := tx.QueryRow(ctx, `SELECT cpu_pct_per_run, load_per_cpu_per_run FROM host_run_footprint WHERE host = $1`,
 		host).Scan(&c.cpuRun, &c.loadRun); err != nil {
 		return nil, err
-	}
-	if c.m.MemTotal > 0 {
-		var configured int64
-		if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT mem_ceiling_bytes FROM hosts WHERE name = $1), 0)`, host).Scan(&configured); err != nil {
-			return nil, err
-		}
-		switch {
-		case configured > 0:
-			c.m.MemCeiling = max(configured, c.m.MemTotal)
-		case l.MemCeilingWindow > 0:
-			var observed int64
-			if err := tx.QueryRow(ctx, `SELECT coalesce(max(mem_total), 0) FROM host_minutes WHERE host = $1 AND minute >= $2`,
-				host, now.Add(-l.MemCeilingWindow)).Scan(&observed); err != nil {
-				return nil, err
-			}
-			c.m.MemCeiling = max(observed, c.m.MemTotal)
-		default:
-			c.m.MemCeiling = c.m.MemTotal
-		}
 	}
 	// Starting: from a run's launch for as long as it finds its project (its orchestrator is still
 	// to come), and then until the host reports its start command (launch_command: the workspace and
@@ -561,6 +550,13 @@ func (e *Engine) logf(format string, args ...any) {
 	log.Printf(format, args...)
 }
 
+func (e *Engine) logAdmission(runID, host, stage, reason string) {
+	if reason == "" {
+		reason = "normal"
+	}
+	e.logf("workflow admission: run=%s host=%s stage=%s reason=%s", runID, host, stage, reason)
+}
+
 // recordAdmission persists the admission reason on the run and emits a structured log line.
 func (e *Engine) recordAdmission(ctx context.Context, tx pgx.Tx, runID, host, stage, reason string) error {
 	if reason == "" {
@@ -569,7 +565,7 @@ func (e *Engine) recordAdmission(ctx context.Context, tx pgx.Tx, runID, host, st
 	if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET admission_reason = $2 WHERE id = $1", runID, reason); err != nil {
 		return err
 	}
-	e.logf("workflow admission: run=%s host=%s stage=%s reason=%s", runID, host, stage, reason)
+	e.logAdmission(runID, host, stage, reason)
 	return nil
 }
 
@@ -732,10 +728,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 		return false, err
 	}
 	if r.Status == Queued && r.StartedByHand {
-		if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "dequeue", admitReason); err != nil {
-			return false, err
-		}
-		return true, e.dequeue(ctx, tx, r, why)
+		return true, e.dequeue(ctx, tx, r, "dequeue", why, admitReason)
 	}
 	// A permanent refusal must not leave this run blocking the host.
 	// Roll back any partial launch (including model allocations and commands)
@@ -746,14 +739,14 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 	}
 	spCtx, commitPushes := e.CollectPushes(ctx)
 	var started bool
-	if err := e.recordAdmission(spCtx, sp, r.ID, r.Host, "dequeue", admitReason); err != nil {
-		_ = sp.Rollback(ctx)
-		return false, err
-	}
 	if r.StartRetryAt != nil {
-		started, err = e.dequeueRetry(spCtx, sp, r, host+" has room for the retry ("+admitReason+")")
+		retryWhy := host + " has room for the retry (" + admitReason + ")"
+		if r.Priority == PriorityImmediate {
+			retryWhy = "immediate priority retry, ahead of the queue"
+		}
+		started, err = e.dequeueRetry(spCtx, sp, r, "dequeue_retry", retryWhy, admitReason)
 	} else {
-		err = e.dequeue(spCtx, sp, r, why)
+		err = e.dequeue(spCtx, sp, r, "dequeue", why, admitReason)
 		started = err == nil
 	}
 	if err == nil {
@@ -786,8 +779,8 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 	return true, nil // progressed: continue with the next queued run
 }
 
-func (e *Engine) dequeue(ctx context.Context, tx pgx.Tx, r run, why string) error {
-	if err := e.recordDequeue(ctx, tx, r, why); err != nil {
+func (e *Engine) dequeue(ctx context.Context, tx pgx.Tx, r run, stage, why, admitReason string) error {
+	if err := e.recordDequeue(ctx, tx, r, stage, why, admitReason); err != nil {
 		return err
 	}
 	if r.ResumeQueuedAt != nil {
@@ -819,12 +812,18 @@ func (e *Engine) startAttempt(ctx context.Context, tx pgx.Tx, r run, attempt fun
 	return true, e.archiveRun(ctx, tx, r)
 }
 
-func (e *Engine) recordDequeue(ctx context.Context, tx pgx.Tx, r run, why string) error {
+func (e *Engine) recordDequeue(ctx context.Context, tx pgx.Tx, r run, stage, why, admitReason string) error {
+	if admitReason == "" {
+		admitReason = "normal"
+	}
 	if err := e.event(ctx, tx, r, "dequeued", nil, nil, why); err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx, "UPDATE workflow_runs SET queue_reason = '', dequeued_at = $2, updated_at = $2 WHERE id = $1", r.ID, e.Now())
-	return err
+	if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET queue_reason = '', dequeued_at = $2, admission_reason = $3, updated_at = $2 WHERE id = $1", r.ID, e.Now(), admitReason); err != nil {
+		return err
+	}
+	e.logAdmission(r.ID, r.Host, stage, admitReason)
+	return nil
 }
 
 // StartNow starts account's queued run at once, ahead of its queue and whatever its host's load.
@@ -877,10 +876,7 @@ func (e *Engine) StartNow(ctx context.Context, account int64, runID string) erro
 			why = fmt.Sprintf("started by API key %q, ahead of the queue", actor.KeyName)
 			admitReason = fmt.Sprintf("started by API key %q", actor.KeyName)
 		}
-		if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "start_now", admitReason); err != nil {
-			return err
-		}
-		return e.dequeue(ctx, tx, r, why)
+		return e.dequeue(ctx, tx, r, "start_now", why, admitReason)
 	})
 	if err == nil {
 		e.sendFailureAlertsBestEffort(ctx)
@@ -924,7 +920,11 @@ func (e *Engine) startRetryNow(ctx context.Context, tx pgx.Tx, r run) error {
 		return err
 	}
 	r.StartedByHand = true
-	sent, err := e.dequeueRetry(ctx, tx, r, "retry started by hand, ahead of the queue")
+	admitReason := "started by hand"
+	if actor := apiActorFrom(ctx); actor.KeyID != "" {
+		admitReason = fmt.Sprintf("started by API key %q", actor.KeyName)
+	}
+	sent, err := e.dequeueRetry(ctx, tx, r, "start_retry_now", "retry started by hand, ahead of the queue", admitReason)
 	if err != nil {
 		return err
 	}

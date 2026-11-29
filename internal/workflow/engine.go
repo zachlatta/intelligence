@@ -832,16 +832,19 @@ func (e *Engine) startRunTx(ctx context.Context, tx pgx.Tx, account int64, workf
 		status := FindingProject
 		if why != "" {
 			status = Queued
+			admitReason = ""
+		} else if admitReason == "" {
+			admitReason = "normal"
 		}
 		title := explicitTitleFrom(ctx)
 		if title == "" {
 			title = taskName(input)
 		}
 		answerExpected := apiActorFrom(ctx).KeyID == "" && (d.Trigger == TriggerEmail || d.Trigger == TriggerVoiceMemo)
-		if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, queue_reason, created_at, updated_at,
+		if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, queue_reason, admission_reason, created_at, updated_at,
 			repo, project_selected, estimated_memory_bytes, queued_at_creation, requested_at, answer_expected, priority, host_chosen)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $10, $11, $12, $13, $14, $15, $16, $17) RETURNING id::text`, account, workflowID, version, host, title, input,
-			status, why, e.Now(), repo, selected, estimate, why != "", requestedAt, answerExpected, priority, hostChosen).Scan(&id); err != nil { // now, holding the lock: the queue's order is the order decided
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12, $13, $14, $15, $16, $17, $18) RETURNING id::text`, account, workflowID, version, host, title, input,
+			status, why, admitReason, e.Now(), repo, selected, estimate, why != "", requestedAt, answerExpected, priority, hostChosen).Scan(&id); err != nil { // now, holding the lock: the queue's order is the order decided
 			return err
 		}
 		r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", id))
@@ -859,9 +862,7 @@ func (e *Engine) startRunTx(ctx context.Context, tx pgx.Tx, account int64, workf
 		if why != "" {
 			return e.event(ctx, tx, r, "queued", nil, nil, why)
 		}
-		if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "start", admitReason); err != nil {
-			return err
-		}
+		e.logAdmission(r.ID, r.Host, "start", admitReason)
 		return e.launch(ctx, tx, r)
 	}()
 	if errors.Is(err, fleet.ErrUnknownHost) {

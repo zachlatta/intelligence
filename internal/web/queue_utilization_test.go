@@ -1,6 +1,7 @@
 package web
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -385,4 +386,110 @@ func TestBalloonCeilingAndLightRunEndToEnd(t *testing.T) {
 	if reason := runField(t, h, r4, "admission_reason").(string); !strings.Contains(reason, "balloon ceiling") {
 		t.Fatalf("r4 admission_reason = %q, want balloon ceiling", reason)
 	}
+}
+
+// TestRetryAdmissionRecordsReasonAndLogs verifies that both immediate-priority retries
+// (retry.go) and hand-started retries (StartNow -> startRetryNow) persist admission_reason
+// and emit structured admission logs.
+func TestRetryAdmissionRecordsReasonAndLogs(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Minute)}
+	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.Now = clock.Now; c.QueueInterval = time.Hour })
+	b := sendReport(t, h, wfReport())
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE hosts SET start_retry_keys = true, last_seen = $1 WHERE name = 'host-1'`, clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	rawMinute(t, d, clock.Now(), 10, 16*gib, 16*gib)
+
+	// 1. Immediate-priority retry path (retry.go).
+	immWF := createWorkflowWithPriority(t, h, "Immediate Retry WF", "/w/imm", workflow.PriorityImmediate)
+	immRun := startRun(t, h, immWF, "immediate retry")
+	cmd := b.command()
+	if ack := b.call(hostclient.Frame{Type: hostclient.CommandUpdateFrame, Update: &hostclient.CommandUpdate{ID: cmd.ID, Status: hostclient.CommandFailed, Error: "not connected to the Paseo daemon"}}); ack.Error != "" {
+		t.Fatal(ack.Error)
+	}
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET admission_reason = '' WHERE id = $1`, immRun); err != nil {
+		t.Fatal(err)
+	}
+	clock.Add(2 * time.Minute)
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE hosts SET last_seen = $1 WHERE name = 'host-1'`, clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	rawMinute(t, d, clock.Now(), 97, 16*gib, 16*gib) // busy host, immediate retry still goes
+
+	var logs []string
+	eng := workflow.NewEngine(d.Owner, clock.Now)
+	eng.Logf = func(format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	}
+	if err := eng.RetryStarts(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := runField(t, h, immRun, "admission_reason"); got != "immediate priority" {
+		t.Fatalf("immediate retry admission_reason = %q, want %q", got, "immediate priority")
+	}
+	if !strings.Contains(strings.Join(logs, "\n"), "run="+immRun+" host=host-1 stage=retry reason=immediate priority") {
+		t.Fatalf("missing immediate retry admission log; logs=%v", logs)
+	}
+
+	// 2. Hand-started retry path (StartNow -> startRetryNow).
+	clock.Add(time.Minute)
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE hosts SET last_seen = $1 WHERE name = 'host-1'`, clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	rawMinute(t, d, clock.Now(), 10, 16*gib, 16*gib)
+	normWF := fixedWorkflow(t, h)
+	normRun := startRun(t, h, normWF, "hand retry")
+	// Drain any earlier command from immRun's retry, then fail normRun's launch command.
+	var normCmdID string
+	if err := d.Owner.QueryRow(t.Context(), `SELECT launch_command::text FROM workflow_runs WHERE id = $1`, normRun).Scan(&normCmdID); err != nil {
+		t.Fatal(err)
+	}
+	if ack := b.call(hostclient.Frame{Type: hostclient.CommandUpdateFrame, Update: &hostclient.CommandUpdate{ID: normCmdID, Status: hostclient.CommandFailed, Error: "not connected to the Paseo daemon"}}); ack.Error != "" {
+		t.Fatal(ack.Error)
+	}
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET admission_reason = '' WHERE id = $1`, normRun); err != nil {
+		t.Fatal(err)
+	}
+	clock.Add(2 * time.Minute)
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE hosts SET last_seen = $1 WHERE name = 'host-1'`, clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	rawMinute(t, d, clock.Now(), 97, 16*gib, 16*gib) // busy host so retry waits in queue
+	if err := eng.RetryStarts(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var acctID int64
+	if err := d.Owner.QueryRow(t.Context(), `SELECT account_id FROM workflow_runs WHERE id = $1`, normRun).Scan(&acctID); err != nil {
+		t.Fatal(err)
+	}
+	logs = nil
+	if err := eng.StartNow(t.Context(), acctID, normRun); err != nil {
+		t.Fatal(err)
+	}
+	if got := runField(t, h, normRun, "admission_reason"); got != "started by hand" {
+		t.Fatalf("hand retry admission_reason = %q, want %q", got, "started by hand")
+	}
+	if !strings.Contains(strings.Join(logs, "\n"), "run="+normRun+" host=host-1 stage=start_retry_now reason=started by hand") {
+		t.Fatalf("missing hand retry admission log; logs=%v", logs)
+	}
+}
+
+func createWorkflowWithPriority(t *testing.T, h http.Handler, name, repo, priority string) string {
+	t.Helper()
+	def := workflow.Starting
+	def.Priority = priority
+	def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: repo}
+	rec := call(t, h, http.MethodPost, "/api/workflows", wfBody(t, name, def), sameOriginFetch)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create workflow: %d %s", rec.Code, rec.Body)
+	}
+	var out struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.ID == "" {
+		t.Fatalf("created = %s", rec.Body)
+	}
+	return out.ID
 }
