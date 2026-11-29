@@ -11,7 +11,7 @@ import androidx.core.view.WindowInsetsCompat
 /**
  * Edge-to-edge is enforced at targetSdk 35+, so the window no longer resizes for the keyboard
  * on its own. Pads [root] by the system bars, display cutout and keyboard, whichever is larger
- * on each side, so the web composer stays above the IME in the main window and in bubbles.
+ * on each side, so the web composer stays above the IME.
  */
 object SystemInsets {
     /**

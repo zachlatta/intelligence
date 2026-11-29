@@ -111,8 +111,8 @@ func grimmPhonePushSubs(ctx context.Context, tx pgx.Tx, runID string) []string {
 
 // activeGrimmSessionStatus reports whether runID is linked to an active Grimm session, and
 // whether that session's account has grimm_phone_notifications enabled (in which case Grimm itself
-// emits the conversation bubble event).
-func activeGrimmSessionStatus(ctx context.Context, tx pgx.Tx, runID string) (linked, grimmBubbleEnabled bool, err error) {
+// emits the conversation stream event).
+func activeGrimmSessionStatus(ctx context.Context, tx pgx.Tx, runID string) (linked, grimmStreamEnabled bool, err error) {
 	err = tx.QueryRow(ctx, `SELECT
 		EXISTS (
 			SELECT 1
@@ -128,12 +128,12 @@ func activeGrimmSessionStatus(ctx context.Context, tx pgx.Tx, runID string) (lin
 			JOIN grimm_sessions s ON s.id = g.session_id AND s.status = 'active'
 			JOIN accounts a ON a.id = s.account_id AND a.grimm_phone_notifications = true
 			WHERE p.started_run_id = $1::uuid
-		)`, runID).Scan(&linked, &grimmBubbleEnabled)
-	return linked, grimmBubbleEnabled, err
+		)`, runID).Scan(&linked, &grimmStreamEnabled)
+	return linked, grimmStreamEnabled, err
 }
 
-// recordRunNotification records a standalone workflow bubble event unless the run is linked to an
-// active Grimm session. It returns true ONLY when a bubble event will be emitted (either recorded
+// recordRunNotification records a standalone workflow stream notification event unless the run is linked to an
+// active Grimm session. It returns true ONLY when a stream notification event will be emitted (either recorded
 // here cleanly, or delegated to Grimm with grimm_phone_notifications enabled), so callers know
 // whether it is safe to suppress duplicate Android Chrome Web Push. It works in a savepoint, so a
 // failed lookup or insert is logged and rolled back without aborting the caller's transaction.
@@ -159,12 +159,12 @@ func (e *Engine) recordRunNotification(ctx context.Context, tx pgx.Tx, accountID
 }
 
 func (e *Engine) recordRunNotificationIn(ctx context.Context, tx pgx.Tx, accountID int64, runID, kind, label string, msg webpush.Message) (bool, error) {
-	linked, grimmBubbleEnabled, err := activeGrimmSessionStatus(ctx, tx, runID)
+	linked, grimmStreamEnabled, err := activeGrimmSessionStatus(ctx, tx, runID)
 	if err != nil {
 		return false, err
 	}
 	if linked {
-		return grimmBubbleEnabled, nil
+		return grimmStreamEnabled, nil
 	}
 	convTitle := strings.TrimSpace(label)
 	if convTitle == "" {

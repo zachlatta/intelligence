@@ -6,20 +6,15 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.webkit.WebView
-import android.widget.Button
-import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import androidx.lifecycle.lifecycleScope
-import kotlinx.coroutines.launch
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var prefs: AppPrefs
     private lateinit var webView: WebView
-    private lateinit var statusText: TextView
     private lateinit var configurator: WebViewConfigurator
 
     private var loadedServerUrl: String = ""
@@ -27,7 +22,6 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         const val EXTRA_TARGET_URL = "target_url"
-        const val EXTRA_CONVERSATION_ID = "conversation_id"
         const val EXTRA_SERVER_URL = "server_url"
         private const val REQ_INITIAL_PERMS = 4101
         private const val ACTIVITY_KEY = "main"
@@ -40,7 +34,7 @@ class MainActivity : AppCompatActivity() {
         SystemInsets.apply(findViewById(R.id.main_root))
 
         prefs = AppPrefs(this)
-        BubbleNotificationManager(this).ensureChannels()
+        ConversationNotifier(this).ensureChannels()
 
         // Allow optional server_url intent extra ONLY during first-time setup (when blank)
         // so third-party intents cannot hijack an already-configured server URL.
@@ -53,14 +47,6 @@ class MainActivity : AppCompatActivity() {
         }
 
         webView = findViewById(R.id.main_webview)
-        statusText = findViewById(R.id.stream_status_text)
-
-        findViewById<Button>(R.id.btn_reload).setOnClickListener {
-            webView.reload()
-        }
-        findViewById<Button>(R.id.btn_settings).setOnClickListener {
-            startActivity(Intent(this, SettingsActivity::class.java))
-        }
 
         configurator = WebViewConfigurator(
             activity = this,
@@ -82,12 +68,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         })
-
-        lifecycleScope.launch {
-            ActiveConversationTracker.streamStatus.collect { status ->
-                statusText.text = "Bubbles: $status"
-            }
-        }
 
         requestNeededPermissions()
         loadInitialPage(intent)

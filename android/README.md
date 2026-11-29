@@ -1,13 +1,13 @@
 # Intelligence Android App
 
-Minimal native Kotlin Android wrapper for Intelligence that adds **Android Bubbles** for Grimm chats (`/grimm/<id>`) and standalone workflow asks (`/workflow-runs/<id>`), while keeping full WebView microphone dictation working.
+Minimal native Kotlin Android wrapper for Intelligence: a full-screen WebView with microphone dictation, file uploads and downloads, and standard notifications for Grimm chats (`/grimm/<id>`) and standalone workflow asks (`/workflow-runs/<id>`).
 
 ## How it works
 
-- **WebView**: `MainActivity` loads your Intelligence server in an Android WebView with `RECORD_AUDIO` bridged to `WebChromeClient.onPermissionRequest` (`RESOURCE_AUDIO_CAPTURE`) so AssemblyAI dictation works in both the main window and inside chat bubbles.
+- **WebView**: `MainActivity` loads your Intelligence server in an Android WebView with `RECORD_AUDIO` bridged to `WebChromeClient.onPermissionRequest` (`RESOURCE_AUDIO_CAPTURE`) so AssemblyAI dictation works. Long-press the launcher icon for **Settings** (server URL, permissions, stream reconnect).
 - **Files**: `<input type="file">` opens the system picker (photos and files, honouring `accept` and `multiple`), and `<a download>` links save to Downloads, including the `blob:` links in the Grimm file viewer.
 - **Background SSE stream (no Firebase)**: Once signed in, `NotificationStreamService` runs as a `remoteMessaging` foreground service and connects to `GET /api/notifications/stream` using the WebView's `intelligence_session` cookie, with `Last-Event-ID` resume and exponential backoff.
-- **Android Bubbles**: Each incoming conversation event publishes a long-lived dynamic shortcut (`ShortcutManagerCompat`), builds a `MessagingStyle` notification with `NotificationCompat.BubbleMetadata`, and opens that specific chat (`/grimm/<id>` or `/workflow-runs/<id>`) in a resizeable `BubbleActivity` (`allowEmbedded="true"`, `resizeableActivity="true"`, `documentLaunchMode="always"`).
+- **Notifications**: Each incoming event becomes a standard notification on the `Grimm Chats & Workflow Asks` channel, one per conversation (`ConversationNotifier`). Tapping it opens that chat (`/grimm/<id>` or `/workflow-runs/<id>`) in `MainActivity`. No notification is shown for a chat already on screen.
 - **No duplicate notifications**: While the Android app's SSE stream is connected with `suppressPhoneWebPush=true`, the server suppresses Android browser Web Push subscriptions for the same account while leaving desktop and iPhone Web Push untouched. If the app disconnects, Android browser Web Push resumes automatically.
 
 ## Build

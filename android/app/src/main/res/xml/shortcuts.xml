@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Long-press the launcher icon to reach Settings now that the app has no native top bar. -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutId="settings"
+        android:shortcutShortLabel="@string/settings_shortcut">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetClass="com.zachlatta.intelligence.SettingsActivity"
+            android:targetPackage="com.zachlatta.intelligence" />
+    </shortcut>
+</shortcuts>

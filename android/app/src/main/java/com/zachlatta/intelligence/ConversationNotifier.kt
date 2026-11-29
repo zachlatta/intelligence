@@ -1,0 +1,122 @@
+package com.zachlatta.intelligence
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+
+/**
+ * Notification channels, the foreground service's status notification, and standard
+ * notifications for Grimm chats and workflow asks. Tapping a conversation notification opens
+ * that chat (/grimm/<id> or /workflow-runs/<id>) in MainActivity.
+ */
+class ConversationNotifier(private val context: Context) {
+
+    companion object {
+        const val CHANNEL_SERVICE = "intelligence_service"
+        const val CHANNEL_CONVERSATIONS = "intelligence_conversations"
+        const val SERVICE_NOTIFICATION_ID = 1001
+
+        /** One notification per conversation, kept well clear of [SERVICE_NOTIFICATION_ID]. */
+        fun notificationIdFor(conversationId: String): Int {
+            val h = conversationId.hashCode() and 0x7fffffff
+            return 2000 + (h % 1_000_000)
+        }
+
+        fun titleFor(event: NotificationEvent): String =
+            event.conversationTitle.ifBlank { event.title }.take(60)
+    }
+
+    fun ensureChannels() {
+        val nm = context.getSystemService(NotificationManager::class.java) ?: return
+
+        val serviceChannel = NotificationChannel(
+            CHANNEL_SERVICE,
+            context.getString(R.string.channel_service_name),
+            NotificationManager.IMPORTANCE_MIN,
+        ).apply {
+            description = context.getString(R.string.channel_service_desc)
+            setShowBadge(false)
+        }
+        nm.createNotificationChannel(serviceChannel)
+
+        val convChannel = NotificationChannel(
+            CHANNEL_CONVERSATIONS,
+            context.getString(R.string.channel_conversations_name),
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = context.getString(R.string.channel_conversations_desc)
+        }
+        nm.createNotificationChannel(convChannel)
+    }
+
+    fun buildServiceNotification(statusText: String): Notification {
+        ensureChannels()
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            SERVICE_NOTIFICATION_ID,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        return NotificationCompat.Builder(context, CHANNEL_SERVICE)
+            .setSmallIcon(R.drawable.ic_intelligence_notif)
+            .setContentTitle(context.getString(R.string.app_name))
+            .setContentText(statusText)
+            .setOngoing(true)
+            .setSilent(true)
+            .setContentIntent(pi)
+            .build()
+    }
+
+    fun showConversationNotification(serverUrl: String, event: NotificationEvent) {
+        ensureChannels()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+
+        val conversationId = event.conversationId.take(64)
+        // The chat is already on screen: the web page shows the new message itself.
+        if (ActiveConversationTracker.isConversationVisible(conversationId)) {
+            return
+        }
+
+        val id = notificationIdFor(conversationId)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            action = Intent.ACTION_VIEW
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(MainActivity.EXTRA_TARGET_URL, UrlNormalizer.resolveTargetUrl(serverUrl, event.url))
+        }
+        val contentIntent = PendingIntent.getActivity(
+            context,
+            id,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val notification = NotificationCompat.Builder(context, CHANNEL_CONVERSATIONS)
+            .setSmallIcon(R.drawable.ic_intelligence_notif)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setContentTitle(titleFor(event))
+            .setContentText(event.body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(event.body))
+            .setContentIntent(contentIntent)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .build()
+
+        NotificationManagerCompat.from(context).notify(id, notification)
+    }
+}

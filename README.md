@@ -156,9 +156,9 @@ The hierarchy is hosts > workspaces > agents:
   and keys are sealed with a key derived from `VAPID_PRIVATE_KEY`, so reading it gives nothing to
   push with (`VAPID_PUBLIC_KEY`, below).
 - `notification_events` and `notification_stream_clients`: per-account notification feed streamed
-  over Server-Sent Events (`GET /api/notifications/stream`, with `POST /api/notifications/test` for
-  testing) to native clients such as the minimal Kotlin Android app in `android/` (Android Bubbles
-  for Grimm chats and standalone workflow asks, with WebView microphone dictation). While an Android
+  over Server-Sent Events (`GET /api/notifications/stream`) to native clients such as the minimal
+  Kotlin Android app in `android/`, which shows them as standard Android notifications for Grimm
+  chats and standalone workflow asks and opens the chat in its WebView. While an Android
   SSE client is connected with `suppress_phone_web_push = true` and a fresh heartbeat, Android
   browser Web Push subscriptions for the same account are automatically skipped to prevent duplicate
   notifications while desktop and iPhone Web Push keep working.

@@ -16,7 +16,7 @@ const notificationReplayLimit = 50
 
 // notificationStream is GET /api/notifications/stream.
 // Streams live per-account notification_events over Server-Sent Events for native clients
-// (such as the Intelligence Android app for Android Bubbles).
+// (such as the Intelligence Android app, which shows them as standard notifications).
 //
 // Query parameters:
 //   - clientId: optional stable device identifier recorded in notification_stream_clients
@@ -159,45 +159,5 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 				flusher.Flush()
 			}
 		}
-	}
-}
-
-// testNotificationStream is POST /api/notifications/test {"sessionId"?: "..."}.
-// Emits a test notification event onto the account's SSE notification stream.
-func (a *app) testNotificationStream(v viewer) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			SessionID string `json:"sessionId"`
-		}
-		if !decode(w, r, &req) {
-			return
-		}
-		convID := "intelligence-test"
-		convTitle := "Intelligence"
-		targetURL := "/" // the Grimm home; there is no bare /grimm page
-		if sid := strings.TrimSpace(req.SessionID); sid != "" && pushSubIDRe.MatchString(sid) {
-			convID = "grimm-" + sid
-			convTitle = "Grimm"
-			targetURL = "/grimm/" + sid
-		}
-		ev := webpush.NotificationEvent{
-			Kind:              "test",
-			ConversationID:    convID,
-			ConversationTitle: convTitle,
-			Title:             "Intelligence bubbles are connected",
-			Body:              "Tap this bubble to open Intelligence.",
-			URL:               targetURL,
-			Tag:               convID,
-			CreatedAt:         a.cfg.Now(),
-		}
-		id, err := webpush.RecordEvent(r.Context(), a.cfg.DB, v.acct.ID, ev)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		ev.ID = id
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusCreated)
-		writeJSON(w, ev)
 	}
 }
