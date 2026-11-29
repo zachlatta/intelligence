@@ -97,6 +97,11 @@ func TestLoginsScriptWarnsAndFixes(t *testing.T) {
 	if got := run("["+unknown+"]", ""); !strings.Contains(got, "Copy first step") || !strings.Contains(got, `["clipboard","claude auth login --claudeai"]`) {
 		t.Errorf("unknown login: %s", got)
 	}
+	// the subscription broker's own logins (host 'broker') say so, rather than name a host
+	brokerAlert := `["expiring", null, "broker", "claude", "ada@example.com", "ada@example.com", "login_expiring", "The sign-in ends 2026-11-20 21:26 UTC", "Renew it before then.", "intelligence broker enroll claude --login 'ada@example.com'", false, "broker", "2026-11-19T04:00:00Z", "2026-11-20T21:26:50Z", 0, 0, 0, 0]`
+	if got := run("["+brokerAlert+"]", ""); !strings.Contains(got, "Claude login ada@example.com held by the subscription broker ends") {
+		t.Errorf("broker login: %s", got)
+	}
 	if got := run("[]", ""); got != `{"title":"Hosts · Intelligence","notes":[],"posts":[]}` {
 		t.Errorf("no alerts: %s", got)
 	}

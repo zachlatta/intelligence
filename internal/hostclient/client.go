@@ -28,6 +28,9 @@ type Client struct {
 	// Resources samples the host and its agents' processes and sends each minute up the stream (Run
 	// sets its Send, and its Reader's PaseoPID from the Watcher); nil sends none.
 	Resources *resources.Collector
+	// Leases keeps a devbox's leased subscription credentials current (Run sets its Changed to
+	// send a fresh usage read); nil on a host that holds its own logins.
+	Leases *LeaseSync
 	// SwitchLogin makes login the one the host's provider tool uses (switch_login) and returns its
 	// slot; nil refuses the command.
 	SwitchLogin func(ctx context.Context, provider, login string) (int, error)
@@ -116,6 +119,18 @@ func (b *Client) Run(ctx context.Context) error {
 	if b.Usage != nil {
 		b.Usage.Send = b.Link.Usage
 		runs = append(runs, b.Usage.Run)
+	}
+	if b.Leases != nil {
+		if b.Leases.Changed == nil && b.Usage != nil {
+			b.Leases.Changed = func(ctx context.Context) {
+				sendCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				defer cancel()
+				if err := b.Usage.Send(sendCtx, b.Usage.Read(sendCtx)); err != nil && !errors.Is(err, ErrNotConnected) {
+					b.Logf("usage after a lease change: %v", err)
+				}
+			}
+		}
+		runs = append(runs, b.Leases.Run)
 	}
 	if b.Resources != nil {
 		b.Resources.Send = b.Link.Resources
