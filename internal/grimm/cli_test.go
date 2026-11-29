@@ -104,3 +104,29 @@ func TestCLISendsEachCommandAsTheCallingAgent(t *testing.T) {
 		t.Fatalf("outside an agent: %d %q", code, e)
 	}
 }
+
+func TestCLIPostsAResultWithASummaryAndArtifactsAndShowsOneMessage(t *testing.T) {
+	t.Parallel()
+	c, err := ParseCLI([]string{"bus", "post", "--to", "grimm", "--kind", "result", "--summary", "Parser fixed.",
+		"--artifact", "work/report.md@abc1234", "--artifact=notes.md", "-"}, strings.NewReader("The full body.\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, _ := json.Marshal(c)
+	w, _ := json.Marshal(Call{Verb: "bus-post", To: "grimm", Kind: "result", Summary: "Parser fixed.", Artifacts: []string{"work/report.md@abc1234", "notes.md"}, Text: "The full body."})
+	if string(g) != string(w) {
+		t.Errorf("post = %s, want %s", g, w)
+	}
+	c, err = ParseCLI([]string{"bus", "show", "#12"}, strings.NewReader(""))
+	if err != nil || c.Verb != "bus-show" || len(c.Args) != 1 || c.Args[0] != "12" {
+		t.Errorf("show = %+v, %v", c, err)
+	}
+	for _, bad := range [][]string{{"bus", "show"}, {"bus", "show", "a", "b"}, {"bus", "post", "--to", "grimm", "--artifact"}} {
+		if _, err := ParseCLI(bad, strings.NewReader("")); err == nil {
+			t.Errorf("%v was allowed", bad)
+		}
+	}
+	if !strings.Contains(CLIUsage, "bus show <id>") || !strings.Contains(CLIUsage, "--artifact PATH[@commit]") {
+		t.Error("usage does not document bus show and --artifact")
+	}
+}

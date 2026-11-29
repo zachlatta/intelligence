@@ -76,8 +76,8 @@ func TestAGoneWorkerThatPostsAResultIsUnarchivedAndItsResultReachesTheManager(t 
 	if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "w1", Call{Verb: "bus-post", To: "grimm", Kind: "result", Text: "Subscriptions: 4 found, table in desk."}); err != nil {
 		t.Fatal(err)
 	}
-	if got := r.one(`SELECT status || ': ' || last_response FROM grimm_workers WHERE name = 'devbox'`); got != "running: Subscriptions: 4 found, table in desk." {
-		t.Fatalf("devbox = %v, want un-archived with its result captured", got)
+	if got := r.one(`SELECT status FROM grimm_workers WHERE name = 'devbox'`); got != "running" {
+		t.Fatalf("devbox = %v, want un-archived", got)
 	}
 	if n := r.one(`SELECT count(*) FROM grimm_events WHERE event = 'worker_unarchived' AND level = 'warn'`); n != int64(1) {
 		t.Fatalf("worker_unarchived warn events = %v", n)
@@ -120,8 +120,11 @@ func TestAnArchivedWorkersResultQuestionAndBlockerAreNeverDropped(t *testing.T) 
 	}
 	// a blocker wakeup (from a future kind) is kept the same way
 	r.exec(`INSERT INTO grimm_wakeups (session_id, account_id, worker, summary, detail, kind) VALUES ($1, $2, 'athena', 's', 'Blocked: no DB access.', 'blocker')`, id, r.acct)
-	if got := r.one(`SELECT status || ': ' || last_response FROM grimm_workers WHERE name = 'athena'`); got != "archived: csv2md done, 12 tests pass." {
-		t.Fatalf("athena = %v, want archived with its result captured", got)
+	if got := r.one(`SELECT status FROM grimm_workers WHERE name = 'athena'`); got != "archived" {
+		t.Fatalf("athena = %v, want archived", got)
+	}
+	if out, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{Verb: "result", Args: []string{"athena"}}); err != nil || !strings.Contains(out, "csv2md done, 12 tests pass.") {
+		t.Fatalf("result = %q, %v", out, err)
 	}
 	if n := r.events("archived_worker_posted"); n != 3 {
 		t.Fatalf("archived_worker_posted = %d, want 3", n)
@@ -144,16 +147,20 @@ func TestAnArchivedWorkersResultQuestionAndBlockerAreNeverDropped(t *testing.T) 
 	}
 }
 
-func TestResultFallsBackToTheNewestBusResult(t *testing.T) {
+func TestResultOfAnArchivedWorkerIsItsNewestBusResult(t *testing.T) {
 	t.Parallel()
 	r := newRig(t)
 	ctx := t.Context()
 	id := r.ready()
 	r.started(id, "athena", "w1")
+	if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{Verb: "archive", Args: []string{"athena"}}); err != nil {
+		t.Fatal(err)
+	}
 	out, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{Verb: "result", Args: []string{"athena"}})
-	if err != nil || !strings.Contains(out, "no reply yet") {
+	if err != nil || !strings.Contains(out, "no result or reply yet; it is archived") {
 		t.Fatalf("result before any = %q, %v", out, err)
 	}
+	// still at work after it was archived: its results are what ctl result shows, newest first
 	for _, text := range []string{"First draft.", "Final: csv2md done."} {
 		if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "w1", Call{Verb: "bus-post", To: "grimm", Kind: "result", Text: text}); err != nil {
 			t.Fatal(err)
@@ -162,8 +169,11 @@ func TestResultFallsBackToTheNewestBusResult(t *testing.T) {
 	if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "w1", Call{Verb: "bus-post", To: "grimm", Kind: "chat", Text: "chatter"}); err != nil {
 		t.Fatal(err)
 	}
+	if got := r.one(`SELECT last_response FROM grimm_workers WHERE name = 'athena'`); got != "" {
+		t.Fatalf("last_response = %q, want it left to the final reply", got)
+	}
 	out, err = r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{Verb: "result", Args: []string{"athena"}})
-	if err != nil || !strings.Contains(out, "Final: csv2md done.") || strings.Contains(out, "First draft") || !strings.Contains(out, "bus #") {
+	if err != nil || !strings.Contains(out, "Final: csv2md done.") || strings.Contains(out, "First draft") || !strings.Contains(out, "athena -> grimm [result]") {
 		t.Fatalf("result = %q, %v", out, err)
 	}
 }

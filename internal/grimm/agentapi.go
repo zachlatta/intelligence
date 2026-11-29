@@ -20,26 +20,27 @@ import (
 type Call struct {
 	Verb           string   `json:"verb"`
 	Args           []string `json:"args"`
-	Text           string   `json:"text"`           // a message, task or directive (from stdin or --file)
-	Role           string   `json:"role"`           // hire
-	Name           string   `json:"name"`           // hire
-	Provider       string   `json:"provider"`       // hire
-	To             string   `json:"to"`             // bus post
-	Kind           string   `json:"kind"`           // bus post
-	Lines          int      `json:"lines"`          // peek, bus read
-	Timeout        int      `json:"timeout"`        // wait, in seconds
-	Workflow       string   `json:"workflow"`       // workflow request
-	Summary        string   `json:"summary"`        // workflow request
-	Host           string   `json:"host"`           // workflow request
-	Replaces       string   `json:"replaces"`       // workflow request --replaces
-	Repo           string   `json:"repo"`           // workflow request --repo
-	Reason         string   `json:"reason"`         // workflow withdraw --reason / cancel --why
-	Since          int64    `json:"since"`          // workflow events --since
-	Agent          string   `json:"agent"`          // workflow peek --agent
-	Note           string   `json:"note"`           // workflow prefill --note
-	Recommend      string   `json:"recommend"`      // workflow prefill --recommend
-	After          []string `json:"after"`          // workflow request --after (repeatable)
-	AfterCondition string   `json:"afterCondition"` // workflow request --after-condition
+	Text           string   `json:"text"`                // a message, task or directive (from stdin or --file)
+	Role           string   `json:"role"`                // hire
+	Name           string   `json:"name"`                // hire
+	Provider       string   `json:"provider"`            // hire
+	To             string   `json:"to"`                  // bus post
+	Kind           string   `json:"kind"`                // bus post
+	Lines          int      `json:"lines"`               // peek, bus read
+	Timeout        int      `json:"timeout"`             // wait, in seconds
+	Workflow       string   `json:"workflow"`            // workflow request
+	Summary        string   `json:"summary"`             // workflow request; bus post (a result's summary)
+	Artifacts      []string `json:"artifacts,omitempty"` // bus post --artifact PATH[@commit] (repeatable)
+	Host           string   `json:"host"`                // workflow request
+	Replaces       string   `json:"replaces"`            // workflow request --replaces
+	Repo           string   `json:"repo"`                // workflow request --repo
+	Reason         string   `json:"reason"`              // workflow withdraw --reason / cancel --why
+	Since          int64    `json:"since"`               // workflow events --since
+	Agent          string   `json:"agent"`               // workflow peek --agent
+	Note           string   `json:"note"`                // workflow prefill --note
+	Recommend      string   `json:"recommend"`           // workflow prefill --recommend
+	After          []string `json:"after"`               // workflow request --after (repeatable)
+	AfterCondition string   `json:"afterCondition"`      // workflow request --after-condition
 }
 
 // Caller is who an agent call is from.
@@ -155,24 +156,8 @@ func (s *Service) AgentCall(ctx context.Context, changes *fleet.Changes, account
 			if err != nil {
 				return err
 			}
-			out = w.LastResponse
-			if out != "" {
-				return nil
-			}
-			// no final reply captured: its newest bus result, if it posted one
-			var id int64
-			var body string
-			err = tx.QueryRow(ctx, `SELECT id, body FROM grimm_messages WHERE session_id = $1 AND channel = 'bus' AND kind = 'result' AND sender = $2
-				ORDER BY id DESC LIMIT 1`, sess.ID, w.Name).Scan(&id, &body)
-			switch {
-			case errors.Is(err, pgx.ErrNoRows):
-				out = "(" + w.Name + " has no reply yet; it is " + w.Status + ")"
-			case err != nil:
-				return err
-			default:
-				out = fmt.Sprintf("(%s has no final reply yet; it is %s. Its newest result, bus #%d:)\n\n%s", w.Name, w.Status, id, body)
-			}
-			return nil
+			out, err = workerResult(ctx, tx, sess.ID, w)
+			return err
 		case "stop":
 			out, err = s.stop(ctx, tx, sess, sender, arg(0))
 			return err
@@ -244,7 +229,10 @@ func (s *Service) AgentCall(ctx context.Context, changes *fleet.Changes, account
 			if who.Role == "manager" {
 				from = ManagerName
 			}
-			out, err = s.post(ctx, tx, sess, from, c.To, c.Kind, c.Text)
+			out, err = s.post(ctx, tx, sess, from, c.To, c.Kind, c.Text, c.Summary, c.Artifacts)
+			return err
+		case "bus-show":
+			out, err = busShow(ctx, tx, sess.ID, arg(0))
 			return err
 		}
 		return badRequest("unknown command %q", c.Verb)
