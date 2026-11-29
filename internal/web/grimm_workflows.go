@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"net/http"
+	"strconv"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -30,6 +31,33 @@ func (a *app) grimmWorkflowRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/grimm/sessions/{id}/workflow-requests/{pid}/input", a.write(a.grimmWorkflowInput))
 	mux.HandleFunc("PUT /api/grimm/sessions/{id}/workflow-requests/{pid}", a.write(a.grimmWorkflowEdit))
 	mux.HandleFunc("POST /api/grimm/sessions/{id}/workflow-prefills/{prefillId}/dismiss", a.write(a.grimmWorkflowPrefillDismiss))
+	mux.HandleFunc("POST /api/grimm/sessions/{id}/run-links/{lid}/approve", a.write(a.grimmRunLinkDecide(true)))
+	mux.HandleFunc("POST /api/grimm/sessions/{id}/run-links/{lid}/deny", a.write(a.grimmRunLinkDecide(false)))
+}
+
+// grimmRunLinkDecide is POST /api/grimm/sessions/{id}/run-links/{lid}/approve|deny {}.
+// Browser-session only (a.write): the human approves or denies a Grimm session's request to steer
+// a workflow run it did not propose. Grimm's agents reach the server with a host key, never a
+// browser session, so they cannot decide it.
+func (a *app) grimmRunLinkDecide(approve bool) func(v viewer) http.HandlerFunc {
+	return func(v viewer) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			var req struct{}
+			if !decodeGrimm(w, r, &req) {
+				return
+			}
+			lid, err := strconv.ParseInt(r.PathValue("lid"), 10, 64)
+			if err != nil || lid <= 0 {
+				grimmError(w, &grimm.Error{Status: http.StatusNotFound, Msg: "no such steer request in this session"})
+				return
+			}
+			if err := a.grimm.DecideRunLink(r.Context(), v.acct.ID, r.PathValue("id"), lid, approve); err != nil {
+				grimmError(w, err)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}
 }
 
 // grimmWorkflowInput is POST /api/grimm/sessions/{id}/workflow-requests/{pid}/input {"input": "..."}.

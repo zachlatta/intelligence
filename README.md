@@ -1789,6 +1789,23 @@ redeploy or a restart loses nothing.
   `grimm_wakeups` row per run (`wakes_manager = false`, `fold_key = 'run:<id>'`) that rides along
   as a one-line "Background status" in the next real update; `pending_updates` counts only
   wakeups that wake the manager.
+- **Linked runs**: `grimm_workflow_runs` links a session to a workflow run (surrogate `id`, the
+  `proposal_id` of a run the session requested, else null, the `run_id`, a `mode` and a
+  `link_status`), and `grimm_workflow_run_status` reads each link with its run (`run_id` is
+  `coalesce(g.run_id, p.started_run_id)`; a tracked run reads `proposal_status = 'applied'`). A run
+  the session requested is `requested`. The manager follows any other run of the account with
+  `intelligence grimm ctl workflow track <run>` (`watch`, no approval; several sessions may track a
+  run, at most `MaxTrackedRunsPerSession` (10) each, and the thread gets a short notice): `workflow
+  status/events/peek`, `workflow prefill` drafts for its asks and sign-offs, and `[Grimm update]`
+  wakeups work on it; `untrack <run>` releases it. `workflow steer <run> --reason R` asks to send it
+  input and cancel it: the link is `steer`/`pending` and the thread gets an inline Approve/Deny
+  card (and a phone push; `ctl attach <run|link>` re-posts it) naming the session that steers it
+  now. Only the signed-in human decides (`POST /api/grimm/sessions/{id}/run-links/{lid}/approve`
+  or `/deny`); approval makes the link the run's one steerer (a partial unique index allows one
+  active `requested` or `steer` link per run) and downgrades the previous steerer, the requesting
+  session included, to `watch`; denial leaves the link `watch`/`denied`, still read-only. Input
+  (rate-limited, refused at a sign-off) and cancel need the active steer; Grimm never approves,
+  denies, answers asks or signs off.
 - **The bus**: `intelligence grimm bus post --to <name|grimm|all>` posts as the calling agent (its
   `PASEO_AGENT_ID`, which must be an agent of an active session of the account on the host whose
   key made the call). A message to a worker goes straight into its session; one to `grimm` wakes
@@ -2355,6 +2372,9 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   `POST .../workers/{name}/message` `{"text"}`, `.../stop` and `.../archive` `{}`;
   `POST .../archive-workers` `{}`.
 - `POST /api/grimm/sessions/{id}/directives` `{"text"}`; `DELETE .../directives/{seq}`.
+- `POST /api/grimm/sessions/{id}/run-links/{lid}/approve` and `.../deny` `{}`: the human decides a
+  session's request to steer a run (browser session only; 404 for another session's link, 409 once
+  decided).
 - `GET /api/grimm/sessions/{id}/stream` and `GET .../workers/{name}/stream`: server-sent events
   (`state`, `thread`, `bus`, `activity`; `worker`, `entries`), rows of the `grimm_*` views.
 - `POST /api/grimm/agent` (host key, `X-Paseo-Agent-Id`): an `intelligence grimm` command.

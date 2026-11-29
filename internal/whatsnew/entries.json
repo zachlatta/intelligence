@@ -1,5 +1,13 @@
 [
   {
+    "id": "grimm-track-and-steer-runs",
+    "released": "2026-11-29",
+    "title": "Grimm can follow, and with your approval steer, runs it did not start",
+    "summary": "A Grimm session can now track any workflow run, even one started from the board, a trigger or another session: it gets the run's updates and can draft answers for its asks, read-only. To send a run input or cancel it, Grimm asks first: a Steer card in the chat (and in Needs you) has Approve steering and Deny. Approving hands the run over from whichever session steered it; that session keeps tracking it read-only.",
+    "media": "grimm-steer-runs.gif",
+    "mediaAlt": "A local Grimm session on host-1 showing a Steer card for a Factory Task run with the reason, a note that the Login fix session steers it now, and Approve steering and Deny buttons; clicking Approve steering turns the card to Approved and the Workflows panel tag from Steer pending to Steering."
+  },
+  {
     "id": "grimm-simplified-mobile-and-rich-updates",
     "released": "2026-11-29",
     "title": "Simplified Grimm interface and rich markdown team updates",

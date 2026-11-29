@@ -463,6 +463,11 @@ function renderItem(it, isLast) {
         ? window.grimmRuns.renderAttachCard(it)
         : el("div", "g-notice", esc(it.body));
       break;
+    case "workflow_steer":
+      node = window.grimmRuns && typeof window.grimmRuns.renderSteerCard === "function"
+        ? window.grimmRuns.renderSteerCard(it)
+        : el("div", "g-notice", esc(it.body));
+      break;
     default:
       node = el("div", "g-notice" + (data.level === "error" ? " error" : ""), md(it.body));
   }
@@ -634,7 +639,10 @@ function reconcileWorkflowAttachments() {
     }
     if (!msgs.length || !attaches.length) return;
     for (const a of attaches) {
-      const pid = (a.it.data && a.it.data.proposalId) || "";
+      const d = a.it.data || {};
+      const pid = window.grimmRuns && typeof window.grimmRuns.itemKey === "function"
+        ? window.grimmRuns.itemKey(d)
+        : (d.proposalId || "");
       if (!pid) continue;
       // Attach to the next manager message in this turn, or else the last one before it.
       const nextMsg = msgs.find((m) => m.idx > a.idx) || msgs[msgs.length - 1];

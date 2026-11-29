@@ -48,8 +48,13 @@ A message, task or rule is the rest of the line, - for stdin, or --file PATH.
   ctl workflow input <run> <text>|-      send guidance to a queued, starting, running or stalled linked run
   ctl workflow prefill <proposal|run> [--summary S] [--repo R] [--host H] [--recommend approve|send_back|answer|deny] [--note why] [<text>|-]
                                          suggest edits on a pending proposal or draft an answer/recommendation for a waiting ask (human reviews & acts)
-  ctl attach <proposal|run>... [--attach <id>] [--note why]
-                                         attach inline action controls in chat for pending proposals, waiting asks, or sign-offs (alias: ctl workflow attach)
+  ctl workflow track <run>               follow a run this session did not request, read-only: status, events, peek,
+                                         prefill and [Grimm update]s (no approval needed; several sessions may track a run)
+  ctl workflow untrack <run>             stop following a run (and steering it, if this session did)
+  ctl workflow steer <run> [--reason R]  ask the human to let this session send input to and cancel a run (inline
+                                         Approve/Deny card; approval hands the run over from any session steering it)
+  ctl attach <proposal|run|link>... [--attach <id>] [--note why]
+                                         attach inline action controls in chat for pending proposals, waiting asks, sign-offs, or steer requests (alias: ctl workflow attach)
   ctl workflow cancel <run> --why <reason>
   bus read [--limit N] [--mine]          the shared message board
   bus show <id>                          one bus message in full (#N from a wakeup)
@@ -386,6 +391,16 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 				return c, errors.New("workflow attach needs at least one proposal or run id")
 			}
 			c.Args = ids
+		case "track", "untrack":
+			if len(pos) != 2 {
+				return c, fmt.Errorf("workflow %s <run>", pos[0])
+			}
+			c.Args = pos
+		case "steer":
+			if len(pos) != 2 {
+				return c, errors.New("workflow steer <run> [--reason <why>]")
+			}
+			c.Args = pos
 		case "cancel":
 			if len(pos) != 2 {
 				return c, errors.New("workflow cancel <run> --why <reason>")
@@ -395,7 +410,7 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 			}
 			c.Args = pos
 		default:
-			return c, errors.New("workflow catalog | request | withdraw | prefill | attach | list | status | events | peek | input | cancel")
+			return c, errors.New("workflow catalog | request | withdraw | prefill | attach | list | status | events | peek | input | track | untrack | steer | cancel")
 		}
 	case "bus read":
 		c.Verb = "bus-read"

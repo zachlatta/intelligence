@@ -6,9 +6,29 @@
 // - Dismiss Grimm prefill: POST /api/grimm/sessions/{id}/workflow-prefills/{prefillId}/dismiss
 // - Answer clarification / Approve sign-off / Send back: POST /api/workflow-runs/{run_id}/reply
 // - Submit requested secrets: POST /api/workflow-runs/{run_id}/secrets (password inputs only; never in transcript)
+// - Approve / Deny a Grimm session's request to steer a run: POST /api/grimm/sessions/{id}/run-links/{link_id}/approve|deny
+// Rows are keyed by proposal_id, or "link-<link_id>" for a run the session tracks without having proposed it.
 "use strict";
 (() => {
-const runsByProposal = new Map();
+const runsByProposal = new Map();   // rowKey -> row of grimm_workflow_run_status
+const steerItemsByLink = new Map(); // link_id -> thread item (workflow_steer)
+const steerState = new Map();       // scope key -> { busy, error }
+
+function rowKey(r) {
+  if (!r) return "";
+  if (r.proposal_id) return String(r.proposal_id);
+  return r.link_id ? `link-${r.link_id}` : "";
+}
+
+function dataKey(data) {
+  if (!data) return "";
+  if (data.proposalId) return String(data.proposalId);
+  return data.linkId ? `link-${data.linkId}` : "";
+}
+
+function isSteerPending(r) {
+  return !!(r && r.mode === "steer" && r.link_status === "pending");
+}
 const editState = new Map();   // proposal_id -> { open, summary, input, repo, host, saving, error, actionError }
 const denyState = new Map();   // proposal_id -> { open, reason, sending, error }
 const replyState = new Map();  // key -> { draft, touched, prefillId, sending, error } (NEVER holds secret values)
@@ -588,12 +608,14 @@ function isSessionArchived() {
 }
 
 function isNeedsYou(r) {
-  if (!r || !r.proposal_id) return false;
+  if (!r || !rowKey(r)) return false;
+  if (isSteerPending(r)) return true;
   if (r.run_id) return r.run_status === "waiting";
   return r.proposal_status === "pending";
 }
 
 function needsYouRank(r) {
+  if (isSteerPending(r)) return 3;
   if (r.run_id && r.run_status === "waiting") {
     const ak = r.ask_kind || (r.require_human_signoff || r.step_kind === "signoff" ? "signoff" : "clarification");
     if (ak === "signoff") return 0;
@@ -629,11 +651,12 @@ function findMentionedPending(text) {
     if (end < src.length && isHexChar(src[end])) continue;
     const tok = m[0].toLowerCase();
     for (const r of pending) {
-      if (seen.has(r.proposal_id)) continue;
+      const key = rowKey(r);
+      if (seen.has(key)) continue;
       const pid = String(r.proposal_id || "").toLowerCase();
       const rid = String(r.run_id || "").toLowerCase();
       if ((pid && (pid === tok || pid.startsWith(tok))) || (rid && (rid === tok || rid.startsWith(tok)))) {
-        seen.add(r.proposal_id);
+        seen.add(key);
         matched.push(r);
       }
     }
@@ -946,7 +969,103 @@ function wireProposalInlineBlock(container, r, scopeKey, rerender) {
   }
 }
 
+// renderSteerBlock is the inline Approve/Deny for a Grimm session's request to steer a run it
+// did not propose (send input, cancel). Sign-offs, asks and secrets stay the human's either way.
+function renderSteerBlock(r, scopeKey, data) {
+  const d = data || {};
+  const st = steerState.get(scopeKey) || {};
+  const reason = r.link_reason || d.reason || "";
+  const holderID = r.steer_holder_session_id || "";
+  const holderTitle = r.steer_holder_title || "";
+  const run = (r.run_id || d.runId || "").slice(0, 8);
+  let html = "";
+  if (reason) html += `<div class="gw-summary">${esc(reason)}</div>`;
+  if (holderID) {
+    html += `<div class="gw-callout gw-callout-wait gw-steer-holder"><span>Steered now by <b>${esc(holderTitle || "another Grimm session")}</b> <code>${esc(holderID.slice(0, 8))}</code>. Approving hands the run over; that session keeps tracking it read-only.</span></div>`;
+  }
+  html += `<div class="gw-callout-note gw-steer-note">Lets this Grimm session send input to and cancel run <code>${esc(run)}</code>. Approvals, asks, sign-offs and secrets stay yours.</div>`;
+  if (st.error) html += `<div class="gw-err" role="alert">${esc(st.error)}</div>`;
+  html += `<div class="gw-actions">
+    <button type="button" class="btn sm primary gw-steer-approve" ${st.busy ? "disabled" : ""}>${st.busy === "approve" ? "Approving…" : "Approve steering"}</button>
+    <button type="button" class="btn sm danger gw-steer-deny" ${st.busy ? "disabled" : ""}>${st.busy === "deny" ? "Denying…" : "Deny"}</button>
+  </div>`;
+  return `<div class="gw-steer" data-steer-key="${esc(scopeKey)}">${html}</div>`;
+}
+
+function wireSteerBlock(container, r, scopeKey, rerender) {
+  if (!container || !r || !r.link_id) return;
+  const decide = async (action) => {
+    steerState.set(scopeKey, { busy: action });
+    rerender();
+    try {
+      await postJSON(`/api/grimm/sessions/${encodeURIComponent(sessionID())}/run-links/${encodeURIComponent(String(r.link_id))}/${action}`, {});
+      steerState.delete(scopeKey);
+    } catch (e) {
+      steerState.set(scopeKey, { error: e.message });
+    }
+    rerender();
+  };
+  const approve = container.querySelector(".gw-steer-approve");
+  if (approve) approve.addEventListener("click", () => decide("approve"));
+  const deny = container.querySelector(".gw-steer-deny");
+  if (deny) deny.addEventListener("click", () => decide("deny"));
+}
+
+function populateSteerCard(node, it, r) {
+  const data = (it && it.data) || {};
+  const linkID = String(data.linkId || (r && r.link_id) || "");
+  const wfName = (r && r.workflow_name) || data.workflowName || "Workflow";
+  const runId = (r && r.run_id) || data.runId || "";
+  const key = `steer:${(it && it.item_id) || linkID}`;
+  const pending = !!(r && isSteerPending(r) && !isSessionArchived());
+  let badge = "Resolved", cls = "muted";
+  if (pending) { badge = "Needs you"; cls = "waiting"; }
+  else if (r && r.mode === "steer" && r.link_status === "active") { badge = "Approved"; cls = "done"; }
+  else if (r && r.link_status === "denied") { badge = "Denied"; }
+  else if (r && r.link_status === "released") { badge = "Released"; }
+  else if (r && r.mode === "watch") { badge = "Handed over"; }
+
+  node.className = `gw-card gw-steer-card ${pending ? "gw-st-waiting" : "gw-st-muted"}`;
+  node.dataset.linkId = linkID;
+  node.dataset.steerKey = key;
+  const body = pending
+    ? renderSteerBlock(r, key, data)
+    : (data.reason || (r && r.link_reason) ? `<div class="gw-summary">${esc(data.reason || r.link_reason)}</div>` : "");
+  node.innerHTML = `<div class="gw-head">
+      <div class="gw-title-wrap">
+        <span class="gw-kind-pill gw-kind-steer">Steer</span>
+        <span class="gw-title">${esc(wfName)}</span>
+        ${runId ? `<code class="gw-inline-id">${esc(runId.slice(0, 8))}</code>` : ""}
+      </div>
+      <div class="gw-links">
+        <span class="gw-badge gw-badge-${esc(cls)}"><i></i>${esc(badge)}</span>
+        ${runId ? `<a class="gw-link" href="/workflow-runs/${esc(runId)}">Run ↗</a>` : ""}
+      </div>
+    </div>
+    <div class="gw-body">${body}</div>`;
+  if (pending) {
+    wireSteerBlock(node, r, key, () => populateSteerCard(node, it, steerRow(linkID) || r));
+  }
+}
+
+function steerRow(linkID) {
+  for (const r of runsByProposal.values()) {
+    if (r && String(r.link_id) === String(linkID)) return r;
+  }
+  return null;
+}
+
+function renderSteerCard(it) {
+  const data = (it && it.data) || {};
+  const linkID = String(data.linkId || "");
+  if (linkID) steerItemsByLink.set(linkID, it);
+  const node = document.createElement("div");
+  populateSteerCard(node, it, steerRow(linkID));
+  return node;
+}
+
 function itemKindMeta(r) {
+  if (isSteerPending(r)) return { cls: "steer", label: "Steer", id: (r.run_id || "").slice(0, 8) };
   if (!r.run_id) return { cls: "proposal", label: "Proposal", id: (r.proposal_id || "").slice(0, 8) };
   const ak = r.ask_kind || (r.require_human_signoff || r.step_kind === "signoff" ? "signoff" : "clarification");
   if (ak === "signoff") return { cls: "signoff", label: "Sign-off", id: (r.run_id || "").slice(0, 8) };
@@ -965,11 +1084,13 @@ function renderInlineItemHTML(r, scopeKey, opts) {
   const needsBrowserTag = km.cls === "signoff" || km.cls === "secret";
 
   const noteHTML = attachNote ? `<div class="gw-attach-note">${esc(attachNote)}</div>` : "";
-  const inner = !r.run_id
-    ? renderProposalInlineBlock(r, scopeKey)
-    : renderAskBlock(r, scopeKey, { compact: true, tray: isTray });
+  const inner = isSteerPending(r)
+    ? renderSteerBlock(r, scopeKey)
+    : !r.run_id
+      ? renderProposalInlineBlock(r, scopeKey)
+      : renderAskBlock(r, scopeKey, { compact: true, tray: isTray });
 
-  return `<div class="${isTray ? "gw-tray-item" : "gw-inline-card"} gw-inline-${esc(km.cls)}" data-scope-key="${esc(scopeKey)}" data-proposal-id="${esc(r.proposal_id)}">
+  return `<div class="${isTray ? "gw-tray-item" : "gw-inline-card"} gw-inline-${esc(km.cls)}" data-scope-key="${esc(scopeKey)}" data-proposal-id="${esc(rowKey(r))}">
     <div class="gw-inline-head">
       <div class="gw-inline-title-wrap">
         <span class="gw-kind-pill gw-kind-${esc(km.cls)}">${esc(km.label)}</span>
@@ -987,7 +1108,9 @@ function renderInlineItemHTML(r, scopeKey, opts) {
 
 function wireInlineItem(container, r, scopeKey, rerender) {
   if (!container || !r) return;
-  if (!r.run_id && r.proposal_status === "pending") {
+  if (isSteerPending(r)) {
+    wireSteerBlock(container, r, scopeKey, rerender);
+  } else if (!r.run_id && r.proposal_status === "pending") {
     wireProposalInlineBlock(container, r, scopeKey, rerender);
   } else if (r.run_id && r.run_status === "waiting") {
     wireAskBlock(container.querySelector(`[data-ask-key="${CSS.escape(scopeKey)}"]`), r, scopeKey, rerender);
@@ -1000,13 +1123,13 @@ function resolveMessagePendingEntries(text, itemId) {
   const attached = itemId ? (msgAttachmentsById.get(itemId) || []) : [];
   for (const a of attached) {
     const r = runsByProposal.get(a.proposalId);
-    if (!r || !isNeedsYou(r) || seen.has(r.proposal_id)) continue;
-    seen.add(r.proposal_id);
+    if (!r || !isNeedsYou(r) || seen.has(rowKey(r))) continue;
+    seen.add(rowKey(r));
     entries.push({ r, note: a.note || "" });
   }
   for (const r of findMentionedPending(text || "")) {
-    if (seen.has(r.proposal_id)) continue;
-    seen.add(r.proposal_id);
+    if (seen.has(rowKey(r))) continue;
+    seen.add(rowKey(r));
     entries.push({ r, note: "" });
   }
   return entries;
@@ -1027,17 +1150,17 @@ function syncMessageActions(msgNode, text, itemId) {
   if (!slot) return;
   const idPart = itemId || msgNode.dataset.id || "msg";
   // De-duplicate against #g-needs-tray: each pending action shows once in the always-reachable dock.
-  const entries = resolveMessagePendingEntries(text || "", idPart).filter((e) => !trayShowsProposal(e.r.proposal_id));
+  const entries = resolveMessagePendingEntries(text || "", idPart).filter((e) => !trayShowsProposal(rowKey(e.r)));
   if (!entries.length || isSessionArchived()) {
     slot.innerHTML = "";
     slot.hidden = true;
     return;
   }
   if (isEditingInside(slot)) return;
-  slot.innerHTML = entries.map((e) => renderInlineItemHTML(e.r, `msg:${idPart}:${e.r.proposal_id}`, { compact: true, note: e.note })).join("");
+  slot.innerHTML = entries.map((e) => renderInlineItemHTML(e.r, `msg:${idPart}:${rowKey(e.r)}`, { compact: true, note: e.note })).join("");
   slot.hidden = false;
   for (const e of entries) {
-    const scopeKey = `msg:${idPart}:${e.r.proposal_id}`;
+    const scopeKey = `msg:${idPart}:${rowKey(e.r)}`;
     const card = slot.querySelector(`[data-scope-key="${CSS.escape(scopeKey)}"]`);
     wireInlineItem(card, e.r, scopeKey, () => syncMessageActions(msgNode, msgTextById.get(idPart) || text || "", idPart));
   }
@@ -1045,7 +1168,7 @@ function syncMessageActions(msgNode, text, itemId) {
 
 function populateAttachCard(node, it, r) {
   const data = (it && it.data) || {};
-  const pid = data.proposalId || (r && r.proposal_id) || "";
+  const pid = dataKey(data) || rowKey(r);
   const runId = data.runId || (r && r.run_id) || "";
   const wfName = (r && r.workflow_name) || data.workflowName || "Workflow";
   const stepTitle = (r && r.step_title) || data.stepTitle || "";
@@ -1059,7 +1182,7 @@ function populateAttachCard(node, it, r) {
   if (active) {
     const noteHTML = it && it.body ? `<div class="gw-summary">${esc(it.body)}</div>` : "";
     const km = itemKindMeta(r);
-    const inner = !r.run_id ? renderProposalInlineBlock(r, key) : renderAskBlock(r, key);
+    const inner = isSteerPending(r) ? renderSteerBlock(r, key) : !r.run_id ? renderProposalInlineBlock(r, key) : renderAskBlock(r, key);
     node.innerHTML = `<div class="gw-head">
         <div class="gw-title-wrap">
           <span class="gw-kind-pill gw-kind-${esc(km.cls)}">${esc(km.label)}</span>
@@ -1072,7 +1195,7 @@ function populateAttachCard(node, it, r) {
     wireInlineItem(node, r, key, () => populateAttachCard(node, it, runsByProposal.get(pid) || r));
   } else {
     const st = statusMeta(r, true);
-    const href = runId || (r && r.run_id) ? `/workflow-runs/${esc(runId || r.run_id)}` : (pid ? `/workflow-proposals/${esc(pid)}` : "/workflows");
+    const href = runId || (r && r.run_id) ? `/workflow-runs/${esc(runId || r.run_id)}` : (data.proposalId ? `/workflow-proposals/${esc(data.proposalId)}` : "/workflows");
     node.innerHTML = `<div class="gw-head">
         <div class="gw-title-wrap">
           <span class="gw-title">${esc(wfName)}${stepTitle ? ` · ${esc(stepTitle)}` : ""}</span>
@@ -1087,7 +1210,7 @@ function populateAttachCard(node, it, r) {
 
 function renderAttachCard(it) {
   const data = (it && it.data) || {};
-  const pid = data.proposalId || "";
+  const pid = dataKey(data);
   const key = `attach:${(it && it.item_id) || pid}:${pid}`;
   attachItemsByKey.set(key, it);
   const node = document.createElement("div");
@@ -1114,10 +1237,11 @@ function renderTray() {
   }
   items.sort((a, b) => (needsYouRank(a) - needsYouRank(b)) || (itemTime(b) - itemTime(a)));
 
-  let nProp = 0, nAsk = 0, nSign = 0, nSec = 0;
+  let nProp = 0, nAsk = 0, nSign = 0, nSec = 0, nSteer = 0;
   for (const r of items) {
     const km = itemKindMeta(r);
-    if (km.cls === "proposal") nProp++;
+    if (km.cls === "steer") nSteer++;
+    else if (km.cls === "proposal") nProp++;
     else if (km.cls === "signoff") nSign++;
     else if (km.cls === "secret") nSec++;
     else nAsk++;
@@ -1127,6 +1251,7 @@ function renderTray() {
   if (nSec) parts.push(`${nSec} secret${nSec === 1 ? "" : "s"}`);
   if (nAsk) parts.push(`${nAsk} ask${nAsk === 1 ? "" : "s"}`);
   if (nProp) parts.push(`${nProp} proposal${nProp === 1 ? "" : "s"}`);
+  if (nSteer) parts.push(`${nSteer} steer request${nSteer === 1 ? "" : "s"}`);
 
   if (isEditingInside(trayEl)) {
     const titleEl = trayEl.querySelector(".gw-tray-title");
@@ -1148,7 +1273,7 @@ function renderTray() {
       </button>
     </div>
     <div class="gw-tray-body"${collapsed ? " hidden" : ""}>
-      ${items.map((r) => renderInlineItemHTML(r, `tray:${r.proposal_id}`, { compact: true, tray: true })).join("")}
+      ${items.map((r) => renderInlineItemHTML(r, `tray:${rowKey(r)}`, { compact: true, tray: true })).join("")}
     </div>`;
 
   const toggleBtn = trayEl.querySelector(".gw-tray-toggle");
@@ -1161,7 +1286,7 @@ function renderTray() {
   }
   if (!collapsed) {
     for (const r of items) {
-      const scopeKey = `tray:${r.proposal_id}`;
+      const scopeKey = `tray:${rowKey(r)}`;
       const itemNode = trayEl.querySelector(`[data-scope-key="${CSS.escape(scopeKey)}"]`);
       wireInlineItem(itemNode, r, scopeKey, renderTray);
     }
@@ -1170,7 +1295,7 @@ function renderTray() {
 
 function populateAskCard(node, it, r) {
   const data = (it && it.data) || {};
-  const pid = data.proposalId || (r && r.proposal_id) || "";
+  const pid = dataKey(data) || rowKey(r);
   const runId = data.runId || (r && r.run_id) || "";
   const askEventId = Number(data.askEventId || 0);
   const wfName = (r && r.workflow_name) || data.workflowName || "Workflow";
@@ -1220,7 +1345,7 @@ function renderCard(it) {
 
 function renderAskCard(it) {
   const data = (it && it.data) || {};
-  const pid = data.proposalId || "";
+  const pid = dataKey(data);
   const askEventId = Number(data.askEventId || 0);
   const key = `ask:${pid}:${askEventId}`;
   askItemsByKey.set(key, it);
@@ -1332,7 +1457,10 @@ function renderPanelItem(r) {
     : "";
   const detail = panelDetail(r);
   const depsHTML = renderDepsSummaryHTML(r);
-  const proposalTag = !r.run_id ? `<span class="g-wf-tag">proposal</span>` : "";
+  const linkTag = r.mode === "steer" && r.link_status === "active" ? "steering"
+    : r.mode === "steer" && r.link_status === "pending" ? "steer pending"
+    : r.mode === "watch" ? "tracked" : "";
+  const proposalTag = !r.run_id ? `<span class="g-wf-tag">proposal</span>` : (linkTag ? `<span class="g-wf-tag">${esc(linkTag)}</span>` : "");
   const key = r.run_id || r.proposal_id || "";
 
   return `<article class="g-wf-item g-wf-st-${esc(st.cls)}" data-wf-key="${esc(key)}">
@@ -1441,9 +1569,16 @@ function isEditingInside(node) {
 function update(items) {
   const list = items || [];
   for (const r of list) {
-    if (!r || !r.proposal_id) continue;
-    runsByProposal.set(r.proposal_id, r);
-    const node = document.querySelector(`.gw-card:not(.gw-ask-card)[data-proposal-id="${CSS.escape(r.proposal_id)}"]`);
+    const rk = rowKey(r);
+    if (!rk) continue;
+    runsByProposal.set(rk, r);
+    if (r.link_id) {
+      const steerNodes = typeof document.querySelectorAll === "function"
+        ? document.querySelectorAll(`.gw-steer-card[data-link-id="${CSS.escape(String(r.link_id))}"]`)
+        : [];
+      for (const sn of steerNodes) populateSteerCard(sn, steerItemsByLink.get(String(r.link_id)), r);
+    }
+    const node = r.proposal_id ? document.querySelector(`.gw-card:not(.gw-ask-card)[data-proposal-id="${CSS.escape(r.proposal_id)}"]`) : null;
     if (node) {
       const ed = editState.get(r.proposal_id);
       const dn = denyState.get(r.proposal_id);
@@ -1456,7 +1591,7 @@ function update(items) {
       }
     }
     const askNodes = typeof document.querySelectorAll === "function"
-      ? document.querySelectorAll(`.gw-ask-card[data-proposal-id="${CSS.escape(r.proposal_id)}"]`)
+      ? document.querySelectorAll(`.gw-ask-card[data-proposal-id="${CSS.escape(rk)}"]`)
       : [];
     for (const askNode of askNodes) {
       if (isEditingInside(askNode) && r.run_status === "waiting") continue;
@@ -1464,7 +1599,7 @@ function update(items) {
       populateAskCard(askNode, askItemsByKey.get(key), r);
     }
     const attachNodes = typeof document.querySelectorAll === "function"
-      ? document.querySelectorAll(`.gw-attach-card[data-proposal-id="${CSS.escape(r.proposal_id)}"]`)
+      ? document.querySelectorAll(`.gw-attach-card[data-proposal-id="${CSS.escape(rk)}"]`)
       : [];
     for (const attachNode of attachNodes) {
       if (isEditingInside(attachNode) && isNeedsYou(r)) continue;
@@ -1488,6 +1623,8 @@ window.grimmRuns = {
   renderCard,
   renderAskCard,
   renderAttachCard,
+  renderSteerCard,
+  itemKey: dataKey,
   setMessageAttachments,
   syncMessageActions,
   findMentionedPending,
