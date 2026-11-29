@@ -81,11 +81,13 @@ function parseFileURL(raw) {
   if (!filePath.startsWith("/") || filePath.length < 2 || filePath.includes("\u0000")) return null;
   return { path: filePath, hash };
 }
-function fileLinkHTML(labelHTML, rawURL) {
-  const info = parseFileURL(rawURL);
+function fileAnchorHTML(labelHTML, info) {
   if (!info) return null;
   const href = `#file-${encodeURIComponent(info.path)}${info.hash || ""}`;
   return `<a class="g-file-link" href="${esc(href)}" data-file-path="${esc(info.path)}"${info.hash ? ` data-file-hash="${esc(info.hash)}"` : ""} title="${esc(info.path)}"><span class="g-file-ico" aria-hidden="true">📄</span>${labelHTML}</a>`;
+}
+function fileLinkHTML(labelHTML, rawURL) {
+  return fileAnchorHTML(labelHTML, parseFileURL(rawURL));
 }
 const REL_PATH_EXT = /\.(?:md|markdown|mdx|go|js|mjs|cjs|ts|tsx|jsx|css|scss|html|htm|json|ya?ml|sql|py|sh|bash|zsh|txt|toml|rs|rb|kt|java|swift|c|h|cpp|hpp|csv|png|jpe?g|gif|webp|svg|pdf)$/i;
 function resolveRelativePath(raw, baseDir) {
@@ -107,10 +109,7 @@ function resolveRelativePath(raw, baseDir) {
   return { path: `${base}/${s}`, hash };
 }
 function relFileLinkHTML(labelHTML, rawPath, baseDir) {
-  const info = resolveRelativePath(rawPath, baseDir);
-  if (!info) return null;
-  const href = `#file-${encodeURIComponent(info.path)}${info.hash || ""}`;
-  return `<a class="g-file-link" href="${esc(href)}" data-file-path="${esc(info.path)}"${info.hash ? ` data-file-hash="${esc(info.hash)}"` : ""} title="${esc(info.path)}"><span class="g-file-ico" aria-hidden="true">📄</span>${labelHTML}</a>`;
+  return fileAnchorHTML(labelHTML, resolveRelativePath(rawPath, baseDir));
 }
 function cleanUpdateBody(body) {
   let s = String(body || "").trim();
@@ -336,7 +335,7 @@ const root = $("#grimm");
 const S = {
   id: root ? root.dataset.session : "",
   session: {}, workers: [], directives: [], quota: [],
-  items: new Map(), nodes: new Map(), order: [], bus: [], feed: [],
+  items: new Map(), nodes: new Map(), order: [], bus: [],
   workedOpen: new Map(), workedNodes: new Map(),
   focus: null, focusTab: "updates", focusES: null, focusEntries: new Map(), focusWorker: null,
   focusTaskOpen: new Map(), focusBusOpen: new Set(), focusLogOpen: new Set(),
@@ -1351,17 +1350,6 @@ function addBus(items) {
   if (stick) ul.scrollTop = ul.scrollHeight;
   if (S.focus && S.focusTab === "updates") renderFocusBody();
 }
-function addFeed(items) {
-  const ul = $("#g-feed");
-  if (!ul) return;
-  for (const f of items) if (!S.feed.some((x) => x.id === f.id)) S.feed.push(f);
-  S.feed = S.feed.slice(-120);
-  ul.innerHTML = "";
-  for (const f of S.feed.slice().reverse()) {
-    const li = el("li", "", `<time>${shortTime(f.at)}</time><span class="${f.level === "warn" ? "warn" : ""}"></span>`);
-    $("span", li).textContent = f.text; ul.append(li);
-  }
-}
 
 // ---------- worker focus ----------
 function closeFocusMenu() {
@@ -1583,7 +1571,8 @@ function connect(resumeId) {
     }
   });
   es.addEventListener("bus", (e) => { track(e); addBus(JSON.parse(e.data).items || []); });
-  es.addEventListener("activity", (e) => { track(e); addFeed(JSON.parse(e.data).items || []); });
+  // The page no longer shows the activity feed; still track its ids so a reconnect resumes cleanly.
+  es.addEventListener("activity", track);
   es.addEventListener("workflow_runs", (e) => { track(e); if (window.grimmRuns) window.grimmRuns.update(JSON.parse(e.data).items || []); });
   es.addEventListener("host_resources", (e) => { track(e); document.dispatchEvent(new CustomEvent("grimm:host-resources", { detail: JSON.parse(e.data) })); });
 }
