@@ -1,0 +1,495 @@
+package subbroker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/zachlatta/intelligence/internal/secretbox"
+)
+
+// lockKey serializes every refresh across server instances (pg_advisory_xact_lock): "subbrkr".
+const lockKey int64 = 0x7375626272_6b72
+
+// Broker holds the broker logins and the devboxes' leases of them.
+type Broker struct {
+	DB        *pgxpool.Pool
+	Box       *secretbox.Box // INTELLIGENCE_SECRETS_KEY; nil: the broker is off
+	Endpoints Endpoints
+	HTTP      *http.Client // for the token endpoints; default one that never follows a redirect
+	Now       func() time.Time
+	Logf      func(format string, args ...any)
+}
+
+// ErrNotConfigured: no INTELLIGENCE_SECRETS_KEY, so nothing can be sealed or opened.
+var ErrNotConfigured = errors.New("the subscription broker needs INTELLIGENCE_SECRETS_KEY")
+
+// ErrNotYours: the host is not one of the account's.
+var ErrNotYours = errors.New("no such host in this account")
+
+// Login is a broker login as stored, without its grant.
+type Login struct {
+	ID              string    `json:"id"`
+	Provider        string    `json:"provider"`
+	Login           string    `json:"login"`
+	Plan            string    `json:"plan,omitempty"`
+	Status          string    `json:"status"`
+	AccessExpiresAt time.Time `json:"accessExpiresAt"`
+	LoginExpiresAt  time.Time `json:"loginExpiresAt,omitzero"`
+	NextRefreshAt   time.Time `json:"nextRefreshAt"`
+}
+
+func (b *Broker) now() time.Time {
+	if b.Now != nil {
+		return b.Now()
+	}
+	return time.Now()
+}
+
+func (b *Broker) logf(format string, args ...any) {
+	if b.Logf != nil {
+		b.Logf(format, args...)
+		return
+	}
+	log.Printf(format, args...)
+}
+
+// aad binds a sealed grant to its row.
+func aad(id string, account int64, provider, login string) string {
+	return fmt.Sprintf("broker_provider_logins:%s:%d:%s:%s", id, account, provider, login)
+}
+
+// nextRefresh is when a grant whose access token ends at exp is refreshed next: on its provider's
+// cadence, and never later than 15 minutes before the token ends.
+func nextRefresh(provider string, now, exp time.Time) time.Time {
+	next := now.Add(RefreshEvery[provider])
+	if limit := exp.Add(-15 * time.Minute); limit.Before(next) {
+		next = limit
+	}
+	if next.Before(now) {
+		next = now
+	}
+	return next
+}
+
+// NormalizeLogin is a login as usage names it: a lowercased email.
+func NormalizeLogin(login string) string { return strings.ToLower(strings.TrimSpace(login)) }
+
+// Enroll seals a provider's credential file (from a fresh, dedicated sign-in) as the account's
+// broker login, replacing an earlier grant of the same login in place so its leases carry on.
+func (b *Broker) Enroll(ctx context.Context, account int64, host, provider, login string, file []byte) (Login, error) {
+	if b.Box == nil {
+		return Login{}, ErrNotConfigured
+	}
+	login = NormalizeLogin(login)
+	if login == "" {
+		return Login{}, errors.New("name the login (its email)")
+	}
+	c, err := ParseFile(provider, file)
+	if err != nil {
+		return Login{}, err
+	}
+	now := b.now().UTC()
+	if c.ExpiresAt.IsZero() {
+		c.ExpiresAt = now // unknown: refresh it at once
+	}
+	if provider == Claude && c.LoginExpiresAt.IsZero() {
+		c.LoginExpiresAt = now.Add(claudeLoginLife)
+	}
+	if c.LastRefresh.IsZero() {
+		c.LastRefresh = now
+	}
+	var l Login
+	err = pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
+		var id string
+		err := tx.QueryRow(ctx, `INSERT INTO broker_provider_logins (account_id, provider, login, sealed, access_expires_at, next_refresh_at, enrolled_at, updated_at)
+			VALUES ($1, $2, $3, '\x00', $4, $4, $5, $5)
+			ON CONFLICT (account_id, provider, login) DO UPDATE SET updated_at = EXCLUDED.updated_at
+			RETURNING id::text`, account, provider, login, c.ExpiresAt, now).Scan(&id)
+		if err != nil {
+			return err
+		}
+		sealed, err := b.seal(c, id, account, provider, login)
+		if err != nil {
+			return err
+		}
+		next := nextRefresh(provider, now, c.ExpiresAt)
+		return tx.QueryRow(ctx, `UPDATE broker_provider_logins SET sealed = $2, plan = $3, status = 'active', access_expires_at = $4,
+			login_expires_at = $5, next_refresh_at = $6, refresh_failures = 0, last_error = '', enrolled_at = $7, enrolled_from = $8, updated_at = $7
+			WHERE id = $1
+			RETURNING id::text, provider, login, plan, status, access_expires_at, login_expires_at, next_refresh_at`,
+			id, sealed, c.SubscriptionType, c.ExpiresAt, nullTime(c.LoginExpiresAt), next, now, host).Scan(scanLogin(&l)...)
+	})
+	return l, err
+}
+
+func scanLogin(l *Login) []any {
+	return []any{&l.ID, &l.Provider, &l.Login, &l.Plan, &l.Status, &l.AccessExpiresAt, (*nullableTime)(&l.LoginExpiresAt), &l.NextRefreshAt}
+}
+
+func (b *Broker) seal(c Credential, id string, account int64, provider, login string) ([]byte, error) {
+	plain, err := json.Marshal(c)
+	if err != nil {
+		return nil, err
+	}
+	return b.Box.Seal(plain, aad(id, account, provider, login))
+}
+
+type querier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// open reads and opens one broker login's grant.
+func (b *Broker) open(ctx context.Context, q querier, provider, login string, account int64) (Credential, error) {
+	var id string
+	var sealed []byte
+	if err := q.QueryRow(ctx, `SELECT id::text, sealed FROM broker_provider_logins WHERE account_id = $1 AND provider = $2 AND login = $3`,
+		account, provider, login).Scan(&id, &sealed); err != nil {
+		return Credential{}, err
+	}
+	return b.openSealed(sealed, id, account, provider, login)
+}
+
+func (b *Broker) openSealed(sealed []byte, id string, account int64, provider, login string) (Credential, error) {
+	if b.Box == nil {
+		return Credential{}, ErrNotConfigured
+	}
+	plain, err := b.Box.Open(sealed, aad(id, account, provider, login))
+	if err != nil {
+		return Credential{}, err
+	}
+	var c Credential
+	if err := json.Unmarshal(plain, &c); err != nil {
+		return Credential{}, secretbox.ErrOpen
+	}
+	return c, nil
+}
+
+// RefreshDue refreshes every broker login whose next refresh is due, one at a time and each under
+// the broker's advisory lock, so no two server instances ever refresh at once: a rotating refresh
+// token used twice ends the login. It returns how many it refreshed.
+func (b *Broker) RefreshDue(ctx context.Context) (int, error) {
+	if b.Box == nil {
+		return 0, nil
+	}
+	rows, err := b.DB.Query(ctx, `SELECT id::text FROM broker_provider_logins WHERE next_refresh_at <= $1 AND status <> 'needs_enroll'
+		ORDER BY next_refresh_at`, b.now())
+	if err != nil {
+		return 0, err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	var errs []error
+	for _, id := range ids {
+		ok, err := b.refreshOne(ctx, id)
+		if err != nil {
+			errs = append(errs, err)
+		}
+		if ok {
+			n++
+		}
+	}
+	return n, errors.Join(errs...)
+}
+
+// refreshOne refreshes one login if it is still due once the lock is held (another instance may
+// just have refreshed it). The provider's answer is stored in the same transaction.
+func (b *Broker) refreshOne(ctx context.Context, id string) (bool, error) {
+	refreshed := false
+	err := pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, lockKey); err != nil {
+			return err
+		}
+		now := b.now().UTC()
+		var account int64
+		var provider, login string
+		var sealed []byte
+		var failures int
+		err := tx.QueryRow(ctx, `SELECT account_id, provider, login, sealed, refresh_failures FROM broker_provider_logins
+			WHERE id = $1 AND next_refresh_at <= $2 AND status <> 'needs_enroll' FOR UPDATE`, id, now).
+			Scan(&account, &provider, &login, &sealed, &failures)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		c, err := b.openSealed(sealed, id, account, provider, login)
+		if err != nil {
+			_, err2 := tx.Exec(ctx, `UPDATE broker_provider_logins SET status = 'needs_enroll', last_error = $2, next_refresh_at = NULL, updated_at = $3 WHERE id = $1`,
+				id, err.Error(), now)
+			return errors.Join(fmt.Errorf("broker %s %s: %w", provider, login, err), err2)
+		}
+		callCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		next, rerr := b.Endpoints.Refresh(callCtx, b.HTTP, provider, c, now)
+		cancel()
+		if rerr != nil {
+			msg := rerr.Error()
+			if errors.Is(rerr, ErrReenroll) {
+				b.logf("broker: %s %s: %s", provider, login, msg)
+				_, err := tx.Exec(ctx, `UPDATE broker_provider_logins SET status = 'needs_enroll', last_error = $2, refresh_failures = refresh_failures + 1,
+					next_refresh_at = NULL, updated_at = $3 WHERE id = $1`, id, msg, now)
+				if err == nil {
+					err = recordRefresh(ctx, tx, id, account, now, msg, time.Time{})
+				}
+				return err
+			}
+			b.logf("broker: refresh %s %s: %s", provider, login, msg)
+			_, err := tx.Exec(ctx, `UPDATE broker_provider_logins SET status = 'refresh_failing', last_error = $2, refresh_failures = $3,
+				next_refresh_at = $4, updated_at = $5 WHERE id = $1`, id, msg, failures+1, now.Add(backoff(failures+1)), now)
+			if err == nil {
+				err = recordRefresh(ctx, tx, id, account, now, msg, time.Time{})
+			}
+			return err
+		}
+		sealedNext, err := b.seal(next, id, account, provider, login)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE broker_provider_logins SET sealed = $2, plan = coalesce(nullif($3, ''), plan), status = 'active',
+			access_expires_at = $4, login_expires_at = coalesce($5, login_expires_at), next_refresh_at = $6, last_refreshed_at = $7,
+			refresh_failures = 0, last_error = '', updated_at = $7 WHERE id = $1`,
+			id, sealedNext, next.SubscriptionType, next.ExpiresAt, nullTime(next.LoginExpiresAt), nextRefresh(provider, now, next.ExpiresAt), now); err != nil {
+			return err
+		}
+		refreshed = true
+		return recordRefresh(ctx, tx, id, account, now, "", next.ExpiresAt)
+	})
+	if err != nil && refreshed {
+		// The provider rotated the refresh token but the new one was not stored: this login must be
+		// enrolled again. Say so loudly; there is no way to recover the token.
+		b.logf("broker: refreshed login %s but could not store it: %v", id, err)
+		refreshed = false
+	}
+	return refreshed, err
+}
+
+func recordRefresh(ctx context.Context, tx pgx.Tx, id string, account int64, at time.Time, errMsg string, exp time.Time) error {
+	_, err := tx.Exec(ctx, `INSERT INTO broker_refreshes (login_id, account_id, at, ok, error, access_expires_at) VALUES ($1, $2, $3, $4, $5, $6)`,
+		id, account, at, errMsg == "", errMsg, nullTime(exp))
+	return err
+}
+
+// backoff after the nth failed refresh in a row: 5 min, doubling, at most an hour.
+func backoff(n int) time.Duration {
+	d := 5 * time.Minute
+	for i := 1; i < n && d < time.Hour; i++ {
+		d *= 2
+	}
+	return min(d, time.Hour)
+}
+
+// Run refreshes due logins, expires leases past their end and prunes old refresh records, every
+// interval (default 1 minute), until ctx ends.
+func (b *Broker) Run(ctx context.Context, every time.Duration) {
+	if every <= 0 {
+		every = time.Minute
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		if _, err := b.RefreshDue(ctx); err != nil && ctx.Err() == nil {
+			b.logf("broker: %v", err)
+		}
+		if _, err := b.ExpireLeases(ctx); err != nil && ctx.Err() == nil {
+			b.logf("broker: expire leases: %v", err)
+		}
+		if _, err := b.DB.Exec(ctx, `DELETE FROM broker_refreshes WHERE at < $1`, b.now().Add(-90*24*time.Hour)); err != nil && ctx.Err() == nil {
+			b.logf("broker: prune refreshes: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// Lease is a devbox's lease of one broker login. File, from Sync, is the provider's credential
+// file with the current access token and no refresh token.
+type Lease struct {
+	ID              string    `json:"id"`
+	Provider        string    `json:"provider"`
+	Login           string    `json:"login"`
+	Plan            string    `json:"plan,omitempty"`
+	Slot            int       `json:"slot,omitempty"`
+	Active          bool      `json:"active,omitempty"` // Claude: the login the devbox starts on
+	ExpiresAt       time.Time `json:"expiresAt"`        // the lease's end
+	AccessExpiresAt time.Time `json:"accessExpiresAt"`
+	LoginExpiresAt  time.Time `json:"loginExpiresAt,omitzero"`
+	File            []byte    `json:"file,omitempty"`
+}
+
+// Issue leases every usable broker login of the account to host until until (or extends its
+// live leases to then). Claude logins get slots 1, 2, ... and the one with the most headroom now
+// (usage_pace) is the one the devbox starts on.
+func (b *Broker) Issue(ctx context.Context, account int64, host string, until time.Time) ([]Lease, error) {
+	var out []Lease
+	err := pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
+		var owned bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM host_keys WHERE host = $1 AND account_id = $2)`, host, account).Scan(&owned); err != nil {
+			return err
+		}
+		if !owned {
+			return ErrNotYours
+		}
+		now := b.now().UTC()
+		if !until.After(now) {
+			return errors.New("a lease must end in the future")
+		}
+		rows, err := tx.Query(ctx, `SELECT l.id::text, l.provider, l.login,
+				(SELECT min(p.pace) FROM usage_pace p WHERE p.provider = l.provider AND p.account = l.login AND p.window_id IN ('7d', '5h')) AS pace
+			FROM broker_provider_logins l
+			WHERE l.account_id = $1 AND l.status <> 'needs_enroll'
+			ORDER BY array_position(ARRAY['claude','codex','antigravity'], l.provider), l.login`, account)
+		if err != nil {
+			return err
+		}
+		type cand struct {
+			id, provider, login string
+			pace                *float64
+		}
+		cands, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (cand, error) {
+			var c cand
+			return c, r.Scan(&c.id, &c.provider, &c.login, &c.pace)
+		})
+		if err != nil {
+			return err
+		}
+		best := -1
+		for i, c := range cands {
+			if c.provider != Claude {
+				continue
+			}
+			if best < 0 || (c.pace != nil && (cands[best].pace == nil || *c.pace > *cands[best].pace)) {
+				best = i
+			}
+		}
+		slot := 0
+		for i, c := range cands {
+			var s *int
+			if c.provider == Claude {
+				slot++
+				s = &slot
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO devbox_credential_leases (account_id, host, login_id, provider, login, slot, initially_active, issued_at, expires_at)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+				ON CONFLICT (host, login_id) WHERE revoked_at IS NULL DO UPDATE SET expires_at = EXCLUDED.expires_at`,
+				account, host, c.id, c.provider, c.login, s, i == best, now, until); err != nil {
+				return err
+			}
+		}
+		out, err = leases(ctx, tx, account, host, now)
+		return err
+	})
+	return out, err
+}
+
+func leases(ctx context.Context, tx pgx.Tx, account int64, host string, now time.Time) ([]Lease, error) {
+	rows, err := tx.Query(ctx, `SELECT d.id::text, d.provider, d.login, l.plan, coalesce(d.slot, 0), d.initially_active, d.expires_at,
+			l.access_expires_at, l.login_expires_at
+		FROM devbox_credential_leases d JOIN broker_provider_logins l ON l.id = d.login_id
+		WHERE d.account_id = $1 AND d.host = $2 AND d.revoked_at IS NULL AND d.expires_at > $3
+		ORDER BY array_position(ARRAY['claude','codex','antigravity'], d.provider), d.slot, d.login`, account, host, now)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Lease, error) {
+		var l Lease
+		return l, r.Scan(&l.ID, &l.Provider, &l.Login, &l.Plan, &l.Slot, &l.Active, &l.ExpiresAt, &l.AccessExpiresAt, (*nullableTime)(&l.LoginExpiresAt))
+	})
+}
+
+// Sync is what host may hold now: each live lease with its access-token-only file. It never
+// refreshes (only RefreshDue does); a revoked or expired lease is not in it, and the host wipes
+// what it no longer gets.
+func (b *Broker) Sync(ctx context.Context, account int64, host string) ([]Lease, error) {
+	if b.Box == nil {
+		return nil, ErrNotConfigured
+	}
+	var out []Lease
+	err := pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
+		now := b.now().UTC()
+		ls, err := leases(ctx, tx, account, host, now)
+		if err != nil {
+			return err
+		}
+		for _, l := range ls {
+			var loginID string
+			var sealed []byte
+			if err := tx.QueryRow(ctx, `SELECT l.id::text, l.sealed FROM devbox_credential_leases d JOIN broker_provider_logins l ON l.id = d.login_id
+				WHERE d.id = $1`, l.ID).Scan(&loginID, &sealed); err != nil {
+				return err
+			}
+			c, err := b.openSealed(sealed, loginID, account, l.Provider, l.Login)
+			if err != nil {
+				return fmt.Errorf("broker %s %s: %w", l.Provider, l.Login, err)
+			}
+			if l.File, err = LeaseFile(l.Provider, c); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `UPDATE devbox_credential_leases SET last_synced_at = $2, synced_access_expires_at = $3, syncs = syncs + 1 WHERE id = $1`,
+				l.ID, now, c.ExpiresAt); err != nil {
+				return err
+			}
+			out = append(out, l)
+		}
+		return nil
+	})
+	return out, err
+}
+
+// RevokeReasons are why a lease ends early.
+var RevokeReasons = []string{"teardown", "manual"}
+
+// Revoke ends every live lease of host: at teardown, or by hand. The host's next sync gets
+// nothing and wipes its credential files. It returns how many it ended.
+func (b *Broker) Revoke(ctx context.Context, account int64, host, reason string) (int, error) {
+	if reason != "teardown" && reason != "manual" {
+		return 0, fmt.Errorf("revoke reason %q: want teardown or manual", reason)
+	}
+	tag, err := b.DB.Exec(ctx, `UPDATE devbox_credential_leases SET revoked_at = $4, revoke_reason = $3
+		WHERE account_id = $1 AND host = $2 AND revoked_at IS NULL`, account, host, reason, b.now().UTC())
+	return int(tag.RowsAffected()), err
+}
+
+// ExpireLeases ends every lease past its end.
+func (b *Broker) ExpireLeases(ctx context.Context) (int, error) {
+	now := b.now().UTC()
+	tag, err := b.DB.Exec(ctx, `UPDATE devbox_credential_leases SET revoked_at = $1, revoke_reason = 'expired'
+		WHERE revoked_at IS NULL AND expires_at <= $1`, now)
+	return int(tag.RowsAffected()), err
+}
+
+func nullTime(t time.Time) *time.Time {
+	if t.IsZero() {
+		return nil
+	}
+	return &t
+}
+
+// nullableTime scans a NULL timestamptz as the zero time.
+type nullableTime time.Time
+
+func (n *nullableTime) Scan(src any) error {
+	switch v := src.(type) {
+	case nil:
+		*n = nullableTime(time.Time{})
+	case time.Time:
+		*n = nullableTime(v)
+	default:
+		return fmt.Errorf("cannot scan %T as a time", src)
+	}
+	return nil
+}

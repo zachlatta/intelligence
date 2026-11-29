@@ -42,6 +42,10 @@ const (
 	AuthCodex       = "codex_auth"
 	AuthMuse        = "muse_cli"
 	AuthAntigravity = "agy_cli"
+	// AuthBroker: a devbox's login leased from Intelligence's subscription broker
+	// (internal/subbroker): an access token only, refreshed by the broker alone. Claude's leased
+	// logins have slots, so plan_host_auth counts a standby one as switchable.
+	AuthBroker = "broker"
 )
 
 // Window lengths, in seconds.
