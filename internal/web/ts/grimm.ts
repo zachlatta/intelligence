@@ -26,10 +26,12 @@ import {
   sqlText,
 } from "./grimm/dom";
 import { cleanUpdateBody, parseFileURL, renderMarkdown, resolveRelativePath } from "./grimm/markdown";
+import { mountHosts, type HostsController } from "./grimm/hosts";
 import { describeTool, grimmCalls, statusHTML } from "./grimm/tools";
 import type {
   GrimmBusMessage,
   GrimmDirective,
+  GrimmHostsPayload,
   GrimmLogEntry,
   GrimmMessageAttachment,
   GrimmModelOption,
@@ -90,6 +92,8 @@ interface GrimmState {
   older: boolean;
 }
 
+// The session hosts UI (grimm/hosts.ts), mounted once the page binds; fed by the stream.
+let hostsUI: HostsController | null = null;
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 function toast(msg: string, bad?: boolean): void {
   let t = $("#g-toast");
@@ -711,7 +715,8 @@ function renderSession(): void {
   const repoEl = $("#g-repo"); if (repoEl) repoEl.textContent = s.title || s.repo || "";
   const branchEl = $("#g-branch"); if (branchEl) branchEl.textContent = s.branch || "";
   const pickerLabel = $("#g-picker-label");
-  if (pickerLabel) pickerLabel.textContent = `${s.title || s.repo}${s.host ? " · " + s.host : ""}`;
+  // The host is the #g-mgr-host badge beside the picker, where a long title cannot truncate it.
+  if (pickerLabel) pickerLabel.textContent = s.title || s.repo || "";
   const chipEl = $("#g-chip");
   if (chipEl) chipEl.title = `${s.repo} on ${s.host}\nbranch ${s.branch}${s.workspace_error ? "\nworktree failed: " + s.workspace_error : ""}`;
   const capLiveEl = $("#g-cap-live"); if (capLiveEl) capLiveEl.textContent = String(s.live_workers ?? 0);
@@ -1646,10 +1651,13 @@ function connect(resumeId?: string): void {
     track(e);
     if (window.grimmRuns) window.grimmRuns.update(JSON.parse((e as MessageEvent<string>).data).items || []);
   });
-  es.addEventListener("host_resources", (e) => {
+  // The session's hosts (manager, workers, linked runs): the header badge, Team-tab chips and sheet.
+  es.addEventListener("hosts", (e) => {
     track(e);
-    document.dispatchEvent(new CustomEvent("grimm:host-resources", { detail: JSON.parse((e as MessageEvent<string>).data) }));
+    if (hostsUI) hostsUI.update(JSON.parse((e as MessageEvent<string>).data) as GrimmHostsPayload);
   });
+  // The legacy single-host event still arrives; its ids only need tracking.
+  es.addEventListener("host_resources", track);
 }
 
 // ---------- composer & inline attachment drafts ----------
@@ -2163,7 +2171,7 @@ function bindSession(): void {
     if (b && b.dataset.tab) setTab(b.dataset.tab);
   });
 
-  // header overflow menu (⋯): New session, Plans & Quota, Directives, worker cap, host resources (mobile), sandbox/model info, Archive all, End session
+  // header overflow menu (⋯): New session, Plans & Quota, Directives, worker cap, sandbox/model info, Archive all, End session
   const bar = $(".g-bar"), barToggle = $("#g-bar-toggle"), morePop = $("#g-more-pop"), moreWrap = $("#g-more-wrap");
   function setBarExpanded(open: boolean): void {
     if (!bar || !barToggle) return;
@@ -2198,15 +2206,6 @@ function bindSession(): void {
         e.stopPropagation();
         setBarExpanded(false);
         openCapPopover();
-      });
-    }
-    const moreHostBtn = $("#g-more-host");
-    if (moreHostBtn) {
-      moreHostBtn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        setBarExpanded(false);
-        const hb = $("#g-host .g-host-btn");
-        if (hb) hb.click();
       });
     }
     document.addEventListener("click", (e) => {
@@ -2302,6 +2301,8 @@ function bindSession(): void {
     if (e.key === "/" && !isArchived() && (document.activeElement === document.body || !document.activeElement)) { e.preventDefault(); input.focus(); }
   });
   setInterval(tickTimes, 1000);
+  hostsUI = mountHosts({ sessionId: S.id });
+  setInterval(() => { if (hostsUI) hostsUI.tick(); }, 10000);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") {
       S.hiddenAt = Date.now();

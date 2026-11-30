@@ -536,7 +536,7 @@
 @media (max-width: 1180px) and (min-width: 781px) {
   .grimm { grid-template-columns: minmax(0, 1fr) minmax(17rem, 21rem); grid-template-rows: minmax(0, 1fr);
     grid-template-areas: "center right"; }
-  .g-more-sheet-item { display: flex; }
+  .g-bar.is-expanded .g-more-mobile-only, .g-more-sheet-item { display: flex; }
   .g-left { display: none; }
   .grimm[data-sheet] .g-left { display: flex; position: fixed; top: var(--topbar-h); bottom: 0; left: 0; width: min(22rem, 90vw); z-index: 46;
     box-shadow: var(--shadow-md); border-right: 1px solid var(--line-strong); }
@@ -557,9 +557,9 @@
   .g-picker-caret { margin-left: auto; }
   .g-picker-pop { position: fixed; left: .5rem; right: .5rem; top: auto; width: auto; max-width: none; }
   .g-vsep, .g-spacer, .g-chip, .g-pill, .g-pill-model { display: none; }
-  .g-bar > .g-cap-wrap, .g-bar > .g-host:not([hidden]) { position: absolute; width: 0; height: 0; }
-  .g-bar .g-cap, .g-bar .g-host-btn { display: none; }
-  .g-bar.is-expanded .g-more-mobile-only, .g-more-sheet-item { display: flex; }
+  .g-bar > .g-cap-wrap { position: absolute; width: 0; height: 0; }
+  .g-bar .g-cap { display: none; }
+  .g-more-sheet-item { display: flex; }
   .g-bar-toggle.btn.sm { width: 2.1rem; min-width: 2.1rem; height: 1.95rem; border: 1px solid var(--line); }
   .g-cap-pop { position: fixed; left: .5rem; right: .5rem; top: auto; width: auto; max-width: none; }
   .g-cap-row input { font-size: 16px; height: 2.15rem; }

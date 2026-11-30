@@ -2056,6 +2056,15 @@ redeploy or a restart loses nothing.
   thread, bus and activity positions), and a reconnect that sends it back (`Last-Event-ID`, or
   `?lastEventId=` when the page reconnects after sleep) gets only what came after; growing
   manager words and reasoning are sent as appended text (`deltas`).
+- **Hosts.** A session's hosts are its manager's, its live workers', its unfinished linked runs'
+  and its pending linked proposals'. The stream sends them as `event: hosts` (also `GET
+  /api/grimm/sessions/{id}/hosts`): each host's newest minute, run and queue counts, the head of
+  its queue's reason, and an admission state (`ok`, `near`, `full` or `unavailable`) against the
+  workflow admission limits. The top bar shows the manager's host as a badge beside the session
+  title, coloured by that state; the Team tab opens with a chip per host. A chip or the badge
+  opens the host's sheet: why its runs queue, CPU, memory and load bars marked at the limits, and,
+  fetched once on open (`GET /api/grimm/sessions/{id}/hosts/{host}`), its queued runs,
+  filesystems, OOM kills and this session's agents there.
 - **Workflow map.** **Map** in the top bar (also in ⋯ and the Workflows panel) opens the workflow
   map (Workflows, above) over the session, with the account's unfinished count on the button
   (orange when one needs you). It shows **All workflows** or **This session** (the groups holding
