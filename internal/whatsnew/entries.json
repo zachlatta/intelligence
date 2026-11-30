@@ -1,5 +1,13 @@
 [
   {
+    "id": "grimm-phone-fleet",
+    "released": "2026-11-29",
+    "title": "Grimm on a phone: Needs you, Fleet and Chat tabs",
+    "summary": "On a phone, Grimm now has three tabs. Needs you holds the proposals, asks and sign-offs waiting on you. Fleet lists every run and worker the session tracks, grouped by state (needs you, failed or stalled, landing, running, queued, idle, done today), each with its stage, host, elapsed time and what it waits on, under a host strip and a plan headroom strip. Chat keeps only your messages and Grimm's: update rows now go to each worker's or run's timeline on Fleet. Desktop is unchanged.",
+    "media": "grimm-phone-fleet.png",
+    "mediaAlt": "A local demo session on a phone-width screen with the Fleet tab open: tabs Needs you (1), Fleet (7) and Chat; a host-1 chip and plan headroom bars; then groups Needs you (Rotate the demo API key, stage 4 of 7, waits on your sign-off), Failed or stalled (worker orion), Landing (Fix flaky login test, stage 7 of 7 Land and deploy) and Running."
+  },
+  {
     "id": "grimm-opt-in-model-hiring",
     "released": "2026-11-29",
     "title": "Opt-in model hiring (Fable 5.2) in Grimm /spawn, ctl hire and /quota",

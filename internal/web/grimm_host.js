@@ -333,7 +333,12 @@ async function refresh() {
     if (!r.ok) return;
     const body = await r.json();
     const row = body && Array.isArray(body.rows) && body.rows[0] ? body.rows[0][0] : null;
-    if (row) { current = row; render(); }
+    if (row) {
+      current = row;
+      render();
+      // Fleet's host strip (grimm.js) shows the same reading.
+      document.dispatchEvent(new CustomEvent("grimm:host-row", { detail: row }));
+    }
   } catch (_) {
     // keep last good snapshot if a transient error occurs
   } finally {
