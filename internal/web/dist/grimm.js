@@ -1,4 +1,82 @@
 (() => {
+  // internal/web/ts/api/client.ts
+  class APIError extends Error {
+    status;
+    statusText;
+    body;
+    constructor(message, status, statusText, body) {
+      super(message);
+      this.name = "APIError";
+      this.status = status;
+      this.statusText = statusText;
+      this.body = body;
+    }
+  }
+  async function fetchJSON(method, path, body, opts = {}) {
+    const headers = {};
+    const init = { method, headers };
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(body);
+    }
+    if (opts.keepalive !== undefined)
+      init.keepalive = opts.keepalive;
+    if (opts.credentials !== undefined)
+      init.credentials = opts.credentials;
+    if (opts.signal !== undefined)
+      init.signal = opts.signal;
+    const r = await fetch(path, init);
+    if (r.status === 401 && opts.redirectOnUnauthorized) {
+      if (location.pathname !== "/login") {
+        location.href = "/login?next=" + encodeURIComponent(location.pathname);
+      }
+      throw new APIError("signed out", 401, r.statusText ?? "", null);
+    }
+    let rawText = "";
+    let parsed = undefined;
+    if (r.status !== 204) {
+      if (typeof r.text === "function") {
+        rawText = await r.text();
+        if (rawText) {
+          try {
+            parsed = JSON.parse(rawText);
+          } catch {
+            parsed = { error: rawText };
+          }
+        }
+      } else if (typeof r.json === "function") {
+        try {
+          parsed = await r.json();
+        } catch {
+          parsed = undefined;
+        }
+      }
+    }
+    if (!r.ok) {
+      const obj = parsed && typeof parsed === "object" ? parsed : null;
+      const msg = obj && typeof obj.error === "string" && obj.error || obj && typeof obj.message === "string" && obj.message || rawText || `${r.status} ${r.statusText ?? ""}`.trim();
+      throw new APIError(msg, r.status, r.statusText ?? "", parsed ?? rawText);
+    }
+    return parsed === undefined ? {} : parsed;
+  }
+  async function querySQL(query, opts = {}) {
+    const req = opts.limit !== undefined ? { query, limit: opts.limit } : { query };
+    return fetchJSON("POST", "/api/sql", req, {
+      signal: opts.signal,
+      redirectOnUnauthorized: opts.redirectOnUnauthorized
+    });
+  }
+  async function querySQLRows(query, opts = {}) {
+    const res = await querySQL(query, opts);
+    return res.rows || [];
+  }
+  function uploadAttachment(req, opts) {
+    return fetchJSON("POST", "/api/attachments", req, opts);
+  }
+  function savePushSubscription(req) {
+    return fetchJSON("POST", "/api/push-subscriptions", req);
+  }
+
   // internal/web/ts/grimm/dom.ts
   var PROVIDER = {
     claude: "Claude",
@@ -62,41 +140,8 @@
     return p && ["claude", "codex", "antigravity"].includes(p) ? "p-" + p : "p-other";
   }
   var sqlText = (v) => "'" + String(v).replace(/'/g, "''") + "'";
-  async function api(method, path, body) {
-    const headers = {};
-    const opts = { method, headers };
-    if (body !== undefined) {
-      headers["Content-Type"] = "application/json";
-      opts.body = JSON.stringify(body);
-    }
-    const r = await fetch(path, opts);
-    if (r.status === 401) {
-      location.href = "/login?next=" + encodeURIComponent(location.pathname);
-      throw new Error("signed out");
-    }
-    let data = {};
-    const text = await r.text();
-    try {
-      data = text ? JSON.parse(text) : {};
-    } catch (_) {
-      data = { error: text };
-    }
-    if (!r.ok) {
-      const msg = typeof data.error === "string" && data.error || typeof data.message === "string" && data.message || `${r.status} ${r.statusText}`;
-      throw new Error(msg);
-    }
-    return data;
-  }
-  async function sql(query) {
-    const r = await fetch("/api/sql", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ query })
-    });
-    const body = await r.json();
-    if (!r.ok)
-      throw new Error(body.error || r.statusText);
-    return body.rows || [];
+  function sql(query) {
+    return querySQLRows(query);
   }
   function shortModelName(model, thinking) {
     const m = String(model || "").replace(/^claude-/, "");
@@ -2442,6 +2487,125 @@
     }
   }
 
+  // internal/web/ts/api/sse.ts
+  function openSSEStream(url, opts) {
+    const es = new EventSource(url);
+    if (opts.onOpen) {
+      es.onopen = () => {
+        opts.onOpen?.();
+      };
+    }
+    if (opts.onError) {
+      es.onerror = (ev) => {
+        opts.onError?.(ev);
+      };
+    }
+    for (const eventName of opts.events) {
+      es.addEventListener(eventName, (ev) => {
+        const me = ev;
+        const lastEventId = me?.lastEventId || "";
+        const handler = opts.on?.[eventName];
+        if (!opts.onEvent && !handler)
+          return;
+        const data = JSON.parse(me.data);
+        if (opts.onEvent) {
+          opts.onEvent({ type: eventName, data, lastEventId });
+        }
+        if (handler) {
+          handler(data, lastEventId);
+        }
+      });
+    }
+    return {
+      get raw() {
+        return es;
+      },
+      get readyState() {
+        return es.readyState;
+      },
+      close() {
+        es.close();
+      }
+    };
+  }
+
+  // internal/web/ts/api/grimm.ts
+  var GRIMM_OPTS = { redirectOnUnauthorized: true };
+  function createGrimmSession(req) {
+    return fetchJSON("POST", "/api/grimm/sessions", req, GRIMM_OPTS);
+  }
+  async function updateGrimmSession(sessionId, req) {
+    await fetchJSON("PUT", `/api/grimm/sessions/${sessionId}`, req, GRIMM_OPTS);
+  }
+  function archiveGrimmSession(sessionId, req) {
+    return fetchJSON("POST", `/api/grimm/sessions/${sessionId}/archive`, req, GRIMM_OPTS);
+  }
+  function archiveGrimmWorkers(sessionId) {
+    return fetchJSON("POST", `/api/grimm/sessions/${sessionId}/archive-workers`, {}, GRIMM_OPTS);
+  }
+  function postGrimmMessage(sessionId, req) {
+    return fetchJSON("POST", `/api/grimm/sessions/${sessionId}/messages`, req, GRIMM_OPTS);
+  }
+  async function interruptGrimmManager(sessionId) {
+    await fetchJSON("POST", `/api/grimm/sessions/${sessionId}/manager/interrupt`, {}, GRIMM_OPTS);
+  }
+  function addGrimmDirective(sessionId, text) {
+    return fetchJSON("POST", `/api/grimm/sessions/${sessionId}/directives`, { text }, GRIMM_OPTS);
+  }
+  async function removeGrimmDirective(sessionId, seq) {
+    await fetchJSON("DELETE", `/api/grimm/sessions/${sessionId}/directives/${seq}`, undefined, GRIMM_OPTS);
+  }
+  function messageGrimmWorker(sessionId, workerName, text) {
+    return fetchJSON("POST", `/api/grimm/sessions/${sessionId}/workers/${encodeURIComponent(workerName)}/message`, { text }, GRIMM_OPTS);
+  }
+  function stopGrimmWorker(sessionId, workerName) {
+    return fetchJSON("POST", `/api/grimm/sessions/${sessionId}/workers/${encodeURIComponent(workerName)}/stop`, {}, GRIMM_OPTS);
+  }
+  function archiveGrimmWorker(sessionId, workerName) {
+    return fetchJSON("POST", `/api/grimm/sessions/${sessionId}/workers/${encodeURIComponent(workerName)}/archive`, {}, GRIMM_OPTS);
+  }
+  function requestGrimmWorktreeDiff(sessionId) {
+    return fetchJSON("POST", `/api/grimm/sessions/${sessionId}/worktree-diff`, {}, GRIMM_OPTS);
+  }
+  function requestGrimmReadFile(sessionId, path) {
+    return fetchJSON("POST", `/api/grimm/sessions/${encodeURIComponent(sessionId)}/read-file`, { path }, GRIMM_OPTS);
+  }
+  async function sendGrimmPresence(sessionId, req, keepalive = false) {
+    await fetchJSON("POST", `/api/grimm/sessions/${sessionId}/presence`, req, { keepalive });
+  }
+  var GRIMM_SESSION_EVENTS = [
+    "state",
+    "thread",
+    "bus",
+    "activity",
+    "workflow_runs",
+    "hosts",
+    "host_resources"
+  ];
+  var GRIMM_WORKER_EVENTS = [
+    "worker",
+    "entries"
+  ];
+  function openGrimmSessionStream(sessionId, opts) {
+    const qs = opts.lastEventId ? `?lastEventId=${encodeURIComponent(opts.lastEventId)}` : "";
+    return openSSEStream(`/api/grimm/sessions/${sessionId}/stream${qs}`, {
+      events: GRIMM_SESSION_EVENTS,
+      onEvent: opts.onEvent,
+      on: opts.on,
+      onOpen: opts.onOpen,
+      onError: opts.onError
+    });
+  }
+  function openGrimmWorkerStream(sessionId, workerName, opts) {
+    return openSSEStream(`/api/grimm/sessions/${sessionId}/workers/${encodeURIComponent(workerName)}/stream`, {
+      events: GRIMM_WORKER_EVENTS,
+      onEvent: opts.onEvent,
+      on: opts.on,
+      onOpen: opts.onOpen,
+      onError: opts.onError
+    });
+  }
+
   // internal/web/ts/grimm/tabs.ts
   function openSheet(which) {
     if (!root)
@@ -2802,7 +2966,7 @@ worktree failed: ` + s.workspace_error : ""}`;
     if (saveBtn)
       saveBtn.disabled = true;
     try {
-      await api("PUT", `/api/grimm/sessions/${S.id}`, { maxWorkers: n });
+      await updateGrimmSession(S.id, { maxWorkers: n });
       S.session.max_workers = n;
       renderSession();
       closeCapPopover(false);
@@ -2835,7 +2999,7 @@ worktree failed: ` + s.workspace_error : ""}`;
         return;
       toast("Archiving… (this takes ~20 s per agent, in parallel)");
       try {
-        const r = await api("POST", `/api/grimm/sessions/${S.id}/archive-workers`, {});
+        const r = await archiveGrimmWorkers(S.id);
         const archived = Array.isArray(r.archived) ? r.archived : [];
         toast(`Archived ${archived.length}: ${archived.join(", ") || "none"}`);
       } catch (e) {
@@ -3053,7 +3217,7 @@ worktree failed: ` + s.workspace_error : ""}`;
     setEndWtStatus("checking", "Checking worktree for uncommitted changes…");
     let req;
     try {
-      req = await api("POST", `/api/grimm/sessions/${S.id}/worktree-diff`, {});
+      req = await requestGrimmWorktreeDiff(S.id);
     } catch (e) {
       if (token !== endCheckToken)
         return;
@@ -3174,8 +3338,8 @@ worktree failed: ` + s.workspace_error : ""}`;
     if (chk)
       chk.disabled = true;
     try {
-      const r = await api("POST", `/api/grimm/sessions/${S.id}/archive`, { deleteWorktree: !!(chk && chk.checked) });
-      location.href = typeof r.nextUrl === "string" && r.nextUrl || "/";
+      const r = await archiveGrimmSession(S.id, { deleteWorktree: !!(chk && chk.checked) });
+      location.href = r.nextUrl || "/";
     } catch (e) {
       if (err)
         err.textContent = errMsg(e);
@@ -3327,40 +3491,42 @@ worktree failed: ` + s.workspace_error : ""}`;
     }
     if (S.focusES)
       S.focusES.close();
-    const es = new EventSource(`/api/grimm/sessions/${S.id}/workers/${encodeURIComponent(name)}/stream`);
-    S.focusES = es;
-    es.onopen = () => {
-      S.focusReconnectDelay = 1000;
-    };
-    es.onerror = () => {
-      if (S.focusES !== es || S.focus !== name)
-        return;
-      if (es.readyState === 2) {
-        const delay = S.focusReconnectDelay;
-        S.focusReconnectDelay = Math.min(S.focusReconnectDelay * 2, 15000);
-        if (S.focusReconnectTimer)
-          clearTimeout(S.focusReconnectTimer);
-        S.focusReconnectTimer = setTimeout(() => {
-          S.focusReconnectTimer = null;
-          if (S.focus === name)
-            openFocus(name);
-        }, delay);
+    const es = openGrimmWorkerStream(S.id, name, {
+      onOpen: () => {
+        S.focusReconnectDelay = 1000;
+      },
+      onError: () => {
+        if (S.focusES !== es || S.focus !== name)
+          return;
+        if (es.readyState === 2) {
+          const delay = S.focusReconnectDelay;
+          S.focusReconnectDelay = Math.min(S.focusReconnectDelay * 2, 15000);
+          if (S.focusReconnectTimer)
+            clearTimeout(S.focusReconnectTimer);
+          S.focusReconnectTimer = setTimeout(() => {
+            S.focusReconnectTimer = null;
+            if (S.focus === name)
+              openFocus(name);
+          }, delay);
+        }
+      },
+      on: {
+        worker: (w) => {
+          S.focusWorker = w;
+          if (S.focusTab !== "log")
+            renderFocusBody();
+        },
+        entries: (d) => {
+          if (d.reset)
+            S.focusEntries = new Map;
+          for (const x of d.items)
+            S.focusEntries.set(x.seq_start, x);
+          if (S.focusTab === "log")
+            renderFocusBody();
+        }
       }
-    };
-    es.addEventListener("worker", (e) => {
-      S.focusWorker = JSON.parse(e.data);
-      if (S.focusTab !== "log")
-        renderFocusBody();
     });
-    es.addEventListener("entries", (e) => {
-      const d = JSON.parse(e.data);
-      if (d.reset)
-        S.focusEntries = new Map;
-      for (const x of d.items)
-        S.focusEntries.set(x.seq_start, x);
-      if (S.focusTab === "log")
-        renderFocusBody();
-    });
+    S.focusES = es;
     const card = document.querySelector(`.g-card[data-worker="${CSS.escape(name)}"]`);
     if (card) {
       card.classList.remove("flash");
@@ -3529,7 +3695,7 @@ worktree failed: ` + s.workspace_error : ""}`;
       if (!v || !S.focus)
         return;
       try {
-        await api("POST", `/api/grimm/sessions/${S.id}/workers/${encodeURIComponent(S.focus)}/message`, { text: v });
+        await messageGrimmWorker(S.id, S.focus, v);
         box.value = "";
         toast(`Sent to ${S.focus}.`);
       } catch (err) {
@@ -3541,8 +3707,8 @@ worktree failed: ` + s.workspace_error : ""}`;
       if (!S.focus)
         return;
       try {
-        const r = await api("POST", `/api/grimm/sessions/${S.id}/workers/${encodeURIComponent(S.focus)}/stop`, {});
-        toast(String(r.message ?? ""));
+        const r = await stopGrimmWorker(S.id, S.focus);
+        toast(r.message ?? "");
       } catch (e) {
         toast(errMsg(e), true);
       }
@@ -3555,7 +3721,7 @@ worktree failed: ` + s.workspace_error : ""}`;
         return;
       toast(`Archiving ${name}…`);
       try {
-        await api("POST", `/api/grimm/sessions/${S.id}/workers/${encodeURIComponent(name)}/archive`, {});
+        await archiveGrimmWorker(S.id, name);
         toast(`Archived ${name}.`);
       } catch (e) {
         toast(errMsg(e), true);
@@ -3832,7 +3998,7 @@ Remaining ${rem == null ? "n/a" : rem.toFixed(0) + "%"}${exp == null ? "" : " (p
 ${d.text}`))
             return;
           try {
-            await api("DELETE", `/api/grimm/sessions/${S.id}/directives/${d.seq}`);
+            await removeGrimmDirective(S.id, d.seq);
           } catch (e) {
             toast(errMsg(e), true);
           }
@@ -3864,7 +4030,7 @@ ${d.text}`))
       if (!v)
         return;
       try {
-        await api("POST", `/api/grimm/sessions/${S.id}/directives`, { text: v });
+        await addGrimmDirective(S.id, v);
         box.value = "";
       } catch (err) {
         toast(errMsg(err), true);
@@ -3930,13 +4096,7 @@ ${d.text}`))
   function sendPresence(visible, focused, keepalive) {
     if (!S.id || !pushState.subId)
       return;
-    const body = JSON.stringify({ subscriptionId: pushState.subId, visible: !!visible, focused: !!focused });
-    fetch(`/api/grimm/sessions/${S.id}/presence`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body,
-      keepalive: !!keepalive
-    }).catch(() => {});
+    sendGrimmPresence(S.id, { subscriptionId: pushState.subId, visible: !!visible, focused: !!focused }, !!keepalive).catch(() => {});
   }
   function startPresenceHeartbeat() {
     if (!S.id || !pushState.subId)
@@ -3966,22 +4126,20 @@ ${d.text}`))
     const payload = sub.toJSON();
     if (!payload || !payload.endpoint || !payload.keys)
       return "";
-    const res = await fetch("/api/push-subscriptions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ endpoint: payload.endpoint, keys: payload.keys })
-    });
-    if (!res.ok)
-      return "";
-    const data = await res.json();
-    if (data && data.id) {
-      pushState.subId = data.id;
-      try {
-        localStorage.setItem("intelligence.pushSubId", data.id);
-      } catch {}
-      startPresenceHeartbeat();
-      return data.id;
-    }
+    try {
+      const data = await savePushSubscription({
+        endpoint: payload.endpoint,
+        keys: { p256dh: payload.keys.p256dh || "", auth: payload.keys.auth || "" }
+      });
+      if (data && data.id) {
+        pushState.subId = data.id;
+        try {
+          localStorage.setItem("intelligence.pushSubId", data.id);
+        } catch {}
+        startPresenceHeartbeat();
+        return data.id;
+      }
+    } catch {}
     return "";
   }
   function renderPhonePushPrompt(mode, vapidKey) {
@@ -4179,7 +4337,7 @@ ${d.text}`))
     if (!body)
       return;
     try {
-      const req = await api("POST", `/api/grimm/sessions/${encodeURIComponent(S.id)}/read-file`, { path: filePath });
+      const req = await requestGrimmReadFile(S.id, filePath);
       if (seq !== fileReqSeq || !document.body.contains(modal))
         return;
       const cmdId = typeof req.commandId === "string" ? req.commandId : "";
@@ -4417,8 +4575,8 @@ ${d.text}`))
       attachStatus(todo.length === 1 ? `Uploading ${todo[0]?.isImage ? "image" : "file"}…` : `Uploading ${todo.length} files…`);
       await Promise.all(todo.map(async (d) => {
         const data = await readFileBase64(d.file);
-        const res = await api("POST", "/api/attachments", { name: d.name, data });
-        d.reference = typeof res.reference === "string" ? res.reference : "";
+        const res = await uploadAttachment({ name: d.name, data }, { redirectOnUnauthorized: true });
+        d.reference = res.reference || "";
       }));
     }
     const heading = list.every((d) => d.isImage) ? "Attached images:" : "Attached files:";
@@ -4492,7 +4650,7 @@ ${d.text}`))
     return cid;
   }
   function reconcileSentMessage(clientId, res, text) {
-    const messageId = res && (typeof res.messageId === "string" || typeof res.messageId === "number") ? res.messageId : undefined;
+    const messageId = res && res.messageId ? res.messageId : undefined;
     if (!clientId || !S.optimistic.has(clientId) || !messageId)
       return;
     if (S.items.has("m" + messageId))
@@ -4528,7 +4686,7 @@ ${d.text}`))
       const text = await uploadDrafts(raw, sentDrafts);
       if (sentDrafts.length)
         attachStatus("Sending message…");
-      const res = await api("POST", `/api/grimm/sessions/${S.id}/messages`, {
+      const res = await postGrimmMessage(S.id, {
         text,
         deviceId: getDeviceID(),
         subscriptionId: pushState.subId || "",
@@ -4640,7 +4798,7 @@ ${d.text}`))
     });
     $("#g-stop")?.addEventListener("click", async () => {
       try {
-        await api("POST", `/api/grimm/sessions/${S.id}/manager/interrupt`, {});
+        await interruptGrimmManager(S.id);
       } catch (e) {
         toast(errMsg(e), true);
       }
@@ -5034,142 +5192,145 @@ ${d.text}`))
       S.es.close();
       S.es = null;
     }
-    const qs = resumeId ? `?lastEventId=${encodeURIComponent(resumeId)}` : "";
-    const es = new EventSource(`/api/grimm/sessions/${S.id}/stream${qs}`);
-    S.es = es;
     const hdrBar = $(".g-bar");
-    const track = (e) => {
-      const me = e;
-      if (me && me.lastEventId)
-        S.lastEventId = me.lastEventId;
+    const track = (lastEventId) => {
+      if (lastEventId)
+        S.lastEventId = lastEventId;
     };
     let openedOnce = false;
-    es.onopen = () => {
-      S.reconnectDelay = 1000;
-      if (hdrBar)
-        hdrBar.classList.remove("is-disconnected");
-      if (openedOnce || resumeId && S.items.size > 0) {
-        reconcileThread();
-      }
-      openedOnce = true;
-    };
-    es.onerror = () => {
-      if (S.es !== es)
-        return;
-      if (hdrBar)
-        hdrBar.classList.add("is-disconnected");
-      if (es.readyState === 2) {
-        scheduleReconnect();
-      }
-    };
-    es.addEventListener("state", (e) => {
-      track(e);
-      const d = JSON.parse(e.data);
-      const was = S.session.manager_state;
-      const wasWorking = was === "working" || was === "starting" || S.optimisticWorking;
-      const before = knownNames().join(",");
-      const beforeBase = S.session.worktree || S.session.repo || "";
-      S.session = d.session;
-      S.workers = d.workers;
-      S.directives = d.directives;
-      S.quota = d.quota;
-      const afterBase = S.session.worktree || S.session.repo || "";
-      if (S.optimisticWorking) {
-        if (S.session.manager_state === "working" || S.session.manager_state === "starting" || !isSending() && S.optimistic.size === 0) {
-          S.optimisticWorking = false;
+    const es = openGrimmSessionStream(S.id, {
+      lastEventId: resumeId,
+      onOpen: () => {
+        S.reconnectDelay = 1000;
+        if (hdrBar)
+          hdrBar.classList.remove("is-disconnected");
+        if (openedOnce || resumeId && S.items.size > 0) {
+          reconcileThread();
         }
-      }
-      if (knownNames().join(",") !== before || afterBase !== beforeBase) {
-        rerenderNamedItems();
-        if (afterBase !== beforeBase && S.bus.length)
-          rerenderBus();
-      }
-      renderSession();
-      renderTeam();
-      renderQuota();
-      renderDirectives();
-      renderFleet();
-      if (was !== S.session.manager_state)
-        upsertItems([], false);
-      if (wasWorking && !managerWorking()) {
-        flushAllMarkdown();
-        reconcileThread();
-      }
-      S.gotState = true;
-      finishInitialPin();
-    });
-    es.addEventListener("thread", (e) => {
-      track(e);
-      const d = JSON.parse(e.data);
-      if (S.detached) {
-        if (!d.reset && d.items && d.items.length) {
-          S.unseen += d.items.length;
-          syncNewPill();
+        openedOnce = true;
+      },
+      onError: () => {
+        if (S.es !== es)
+          return;
+        if (hdrBar)
+          hdrBar.classList.add("is-disconnected");
+        if (es.readyState === 2) {
+          scheduleReconnect();
         }
-        S.gotThread = true;
-        finishInitialPin();
-        return;
-      }
-      if (d.items && d.items.length || d.reset) {
-        if (d.reset && S.ready && !S.pinned && S.items.size > 0) {
-          const incoming = d.items || [];
-          const snap = captureThreadAnchor();
-          const prevIds = new Set(S.items.keys());
-          const earliest = incoming.length ? incoming.reduce((min, cur) => compareThreadItem(cur, min) < 0 ? cur : min, incoming[0]) : null;
-          const kept = [];
-          if (earliest) {
-            for (const id of S.order) {
-              if (S.optimistic.has(id))
-                continue;
-              const it = S.items.get(id);
-              if (it && compareThreadItem(it, earliest) < 0)
-                kept.push(it);
+      },
+      on: {
+        state: (d, lastEventId) => {
+          track(lastEventId);
+          const was = S.session.manager_state;
+          const wasWorking = was === "working" || was === "starting" || S.optimisticWorking;
+          const before = knownNames().join(",");
+          const beforeBase = S.session.worktree || S.session.repo || "";
+          S.session = d.session;
+          S.workers = d.workers;
+          S.directives = d.directives;
+          S.quota = d.quota;
+          const afterBase = S.session.worktree || S.session.repo || "";
+          if (S.optimisticWorking) {
+            if (S.session.manager_state === "working" || S.session.manager_state === "starting" || !isSending() && S.optimistic.size === 0) {
+              S.optimisticWorking = false;
             }
           }
-          if (kept.length === 0) {
-            S.older = !!d.more;
-            S.beforeCursor = d.before || "";
-            const olderBtn = $("#g-older");
-            if (olderBtn)
-              olderBtn.hidden = !S.older;
+          if (knownNames().join(",") !== before || afterBase !== beforeBase) {
+            rerenderNamedItems();
+            if (afterBase !== beforeBase && S.bus.length)
+              rerenderBus();
           }
-          applyResetKeepingPlace(kept, incoming, prevIds);
-          restoreThreadAnchor(snap, true);
-        } else {
-          upsertItems(d.items || [], d.reset);
-          if (d.reset) {
-            S.older = !!d.more;
-            S.beforeCursor = d.before || "";
-            const olderBtn = $("#g-older");
-            if (olderBtn)
-              olderBtn.hidden = !S.older;
+          renderSession();
+          renderTeam();
+          renderQuota();
+          renderDirectives();
+          renderFleet();
+          if (was !== S.session.manager_state)
+            upsertItems([], false);
+          if (wasWorking && !managerWorking()) {
+            flushAllMarkdown();
+            reconcileThread();
           }
+          S.gotState = true;
+          finishInitialPin();
+        },
+        thread: (d, lastEventId) => {
+          track(lastEventId);
+          if (S.detached) {
+            if (!d.reset && d.items && d.items.length) {
+              S.unseen += d.items.length;
+              syncNewPill();
+            }
+            S.gotThread = true;
+            finishInitialPin();
+            return;
+          }
+          if (d.items && d.items.length || d.reset) {
+            if (d.reset && S.ready && !S.pinned && S.items.size > 0) {
+              const incoming = d.items || [];
+              const snap = captureThreadAnchor();
+              const prevIds = new Set(S.items.keys());
+              const earliest = incoming.length ? incoming.reduce((min, cur) => compareThreadItem(cur, min) < 0 ? cur : min, incoming[0]) : null;
+              const kept = [];
+              if (earliest) {
+                for (const id of S.order) {
+                  if (S.optimistic.has(id))
+                    continue;
+                  const it = S.items.get(id);
+                  if (it && compareThreadItem(it, earliest) < 0)
+                    kept.push(it);
+                }
+              }
+              if (kept.length === 0) {
+                S.older = !!d.more;
+                S.beforeCursor = d.before || "";
+                const olderBtn = $("#g-older");
+                if (olderBtn)
+                  olderBtn.hidden = !S.older;
+              }
+              applyResetKeepingPlace(kept, incoming, prevIds);
+              restoreThreadAnchor(snap, true);
+            } else {
+              upsertItems(d.items || [], d.reset);
+              if (d.reset) {
+                S.older = !!d.more;
+                S.beforeCursor = d.before || "";
+                const olderBtn = $("#g-older");
+                if (olderBtn)
+                  olderBtn.hidden = !S.older;
+              }
+            }
+          }
+          if (d.deltas && d.deltas.length) {
+            applyDeltas(d.deltas);
+          }
+          S.gotThread = true;
+          finishInitialPin();
+        },
+        bus: (d, lastEventId) => {
+          track(lastEventId);
+          addBus(d.items || []);
+        },
+        activity: (_d, lastEventId) => {
+          track(lastEventId);
+        },
+        workflow_runs: (d, lastEventId) => {
+          track(lastEventId);
+          const runs = d.items || [];
+          if (window.grimmRuns)
+            window.grimmRuns.update(runs);
+          fleetSetRuns(runs);
+        },
+        hosts: (d, lastEventId) => {
+          track(lastEventId);
+          hostsUpdate(d);
+        },
+        host_resources: (_d, lastEventId) => {
+          track(lastEventId);
         }
       }
-      if (d.deltas && d.deltas.length) {
-        applyDeltas(d.deltas);
-      }
-      S.gotThread = true;
-      finishInitialPin();
     });
-    es.addEventListener("bus", (e) => {
-      track(e);
-      const d = JSON.parse(e.data);
-      addBus(d.items || []);
-    });
-    es.addEventListener("activity", track);
-    es.addEventListener("workflow_runs", (e) => {
-      track(e);
-      const runs = JSON.parse(e.data).items || [];
-      if (window.grimmRuns)
-        window.grimmRuns.update(runs);
-      fleetSetRuns(runs);
-    });
-    es.addEventListener("hosts", (e) => {
-      track(e);
-      hostsUpdate(JSON.parse(e.data));
-    });
-    es.addEventListener("host_resources", track);
+    S.es = es;
   }
 
   // internal/web/ts/grimm/newsession.ts
@@ -5318,7 +5479,7 @@ ${d.text}`))
         const titleInput = $("#g-new-title");
         const baseInput = $("#g-new-base");
         const capInput = $("#g-new-cap");
-        const r = await api("POST", "/api/grimm/sessions", {
+        const r = await createGrimmSession({
           host: host.value,
           repo: repo.value.trim(),
           title: titleInput ? titleInput.value.trim() : "",
@@ -5330,7 +5491,7 @@ ${d.text}`))
           sandbox,
           sandboxImage
         });
-        if (typeof r.url === "string")
+        if (r.url)
           location.href = r.url;
       } catch (err) {
         if (errEl)

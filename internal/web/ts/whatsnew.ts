@@ -5,20 +5,19 @@
 // sent when the What's New page shows them (it marks each with data-unseen) or when the note is
 // dismissed.
 
+import { markWhatsNewSeen, querySQLRowsOrNull } from "./api/client";
+
 interface Entry {
   id: string;
   title: string;
 }
 
-const seen = (ids: string[]): Promise<void> =>
-  fetch("/api/whats-new/seen", { method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ids }) }).then((r) => { if (!r.ok) throw new Error("mark seen: " + r.status); });
+const seen = (ids: string[]): Promise<void> => markWhatsNewSeen(ids);
 
 async function unseen(): Promise<Entry[]> {
-  const r = await fetch("/api/sql", { method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ query: "SELECT id, title FROM whats_new_unseen ORDER BY released_on DESC, position" }) });
-  if (!r.ok) return []; // signed out (the sign-in page) or the database is away: show nothing
-  return (await r.json()).rows.map(([id, title]: [string, string]) => ({ id, title }));
+  const rows = await querySQLRowsOrNull("SELECT id, title FROM whats_new_unseen ORDER BY released_on DESC, position");
+  if (!rows) return []; // signed out (the sign-in page) or the database is away: show nothing
+  return rows.map((row) => ({ id: String(row[0] ?? ""), title: String(row[1] ?? "") }));
 }
 
 // the tab shows the count, and says it in its accessible name: "What's New, 3 unseen"

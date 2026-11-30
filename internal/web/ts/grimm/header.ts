@@ -1,7 +1,8 @@
 // The header: session title, manager state pill, the session picker, the live-worker cap popover
 // and the ⋯ menu.
 
-import { $, api, errMsg, esc, shortModelName, since } from "./dom";
+import { archiveGrimmWorkers, updateGrimmSession } from "../api/grimm";
+import { $, errMsg, esc, shortModelName, since } from "./dom";
 import { S, isArchived, root, toast } from "./state";
 import { flushAllMarkdown, lastAssistantID } from "./thread";
 import { openSheet } from "./tabs";
@@ -216,7 +217,7 @@ export async function saveCapPopover(): Promise<void> {
   capSaving = true;
   if (saveBtn) saveBtn.disabled = true;
   try {
-    await api("PUT", `/api/grimm/sessions/${S.id}`, { maxWorkers: n });
+    await updateGrimmSession(S.id, { maxWorkers: n });
     S.session.max_workers = n;
     renderSession();
     closeCapPopover(false);
@@ -249,8 +250,8 @@ export function bindHeader(): void {
     if (!confirm(`Archive all ${live.length} worker(s)? Files in the worktree stay.`)) return;
     toast("Archiving… (this takes ~20 s per agent, in parallel)");
     try {
-      const r = await api("POST", `/api/grimm/sessions/${S.id}/archive-workers`, {});
-      const archived = Array.isArray(r.archived) ? (r.archived as string[]) : [];
+      const r = await archiveGrimmWorkers(S.id);
+      const archived = Array.isArray(r.archived) ? r.archived : [];
       toast(`Archived ${archived.length}: ${archived.join(", ") || "none"}`);
     } catch (e) { toast(errMsg(e), true); }
   });

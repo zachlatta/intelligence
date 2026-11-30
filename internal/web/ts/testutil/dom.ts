@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { Window } from "happy-dom";
@@ -116,18 +117,20 @@ export function installDom(options?: { url?: string; html?: string }): DomEnv {
   };
 }
 
-const tsTranspiler = new Bun.Transpiler({ loader: "ts" });
 const transpiledCache = new Map<string, string>();
 
 /**
- * Transpiles and executes a TypeScript script under internal/web/ts/ fresh against the current
- * happy-dom globals. Avoids ESM module caching so top-level side effects run cleanly per test.
+ * Bundles and executes a TypeScript script under internal/web/ts/ fresh against the current
+ * happy-dom globals. Avoids ESM module caching so top-level side effects run cleanly per test,
+ * while resolving local ES module imports (e.g. ./api/*).
  */
 export function loadTSModule(tsFilename: string): void {
   let js = transpiledCache.get(tsFilename);
   if (js === undefined) {
     const filePath = fileURLToPath(new URL(`../${tsFilename}`, import.meta.url));
-    js = tsTranspiler.transformSync(readFileSync(filePath, "utf8"));
+    js = execFileSync(process.execPath, ["build", filePath, "--target=browser", "--format=iife"], {
+      encoding: "utf8",
+    });
     transpiledCache.set(tsFilename, js);
   }
   (new Function(js) as () => void)();

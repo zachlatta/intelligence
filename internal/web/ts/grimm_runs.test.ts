@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { GrimmWorkflowItem } from "./grimm/types.ts";
+import { installDom, loadWebScript, tick } from "./testutil/dom.ts";
 import type { DomEnv } from "./testutil/dom.ts";
 import { loadGrimmRuns } from "./testutil/grimm.ts";
 
@@ -103,6 +104,48 @@ describe("grimm_runs.js", () => {
       // The in-thread card keeps the full stale status text.
       const stale = api.renderCard({ item_id: "m-stale", data: { proposalId: "p-stale" }, body: "Outdated task" });
       expect(stale.innerHTML).toContain("Stale (workflow changed)");
+    } finally {
+      await dom.cleanup();
+    }
+  });
+
+  test("redirects to /login on 401 from /api/sql when loading the host catalog", async () => {
+    const dom = installDom({
+      url: "https://intelligence.test/grimm/S1",
+      html: `<body><div id="grimm" data-session="S1"><div id="g-items"></div></div></body>`,
+    });
+    try {
+      const g = globalThis as unknown as Record<string, unknown>;
+      g.CSS = { escape: (v: string) => v };
+      const sqlCalls: string[] = [];
+      g.fetch = async (url: string, init?: RequestInit) => {
+        if (url === "/api/sql") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { query?: string };
+          sqlCalls.push(body.query ?? "");
+        }
+        return { ok: false, status: 401, statusText: "Unauthorized", text: async () => "" };
+      };
+      loadWebScript("dist/grimm_runs.js");
+      const runs = window.grimmRuns!;
+      runs.update([{
+        item_key: "P1",
+        proposal_id: "P1",
+        proposal_status: "pending",
+        proposal_operation: "run",
+        workflow_name: "Factory Task",
+        host: "h1",
+        repo: "/w/app",
+        summary: "Test proposal",
+        input: "Do the work",
+      } as unknown as GrimmWorkflowItem]);
+      const card = runs.renderCard({ item_id: "card-1", kind: "workflow_request", data: { proposalId: "P1", itemKey: "P1" } });
+      byId(dom, "g-items").append(card);
+      const editBtn = card.querySelector<HTMLButtonElement>(".gw-edit-btn");
+      expect(editBtn).not.toBeNull();
+      editBtn!.click();
+      await tick(20);
+      expect(sqlCalls.length).toBeGreaterThan(0);
+      expect(location.href).toContain("/login?next=%2Fgrimm%2FS1");
     } finally {
       await dom.cleanup();
     }

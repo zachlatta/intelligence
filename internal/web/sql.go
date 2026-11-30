@@ -24,7 +24,7 @@ const (
 
 type sqlRequest struct {
 	Query string `json:"query"`
-	Limit int    `json:"limit"` // rows to return; default 1000, at most 10000
+	Limit int    `json:"limit,omitempty"` // rows to return; default 1000, at most 10000
 }
 
 type sqlColumn struct {

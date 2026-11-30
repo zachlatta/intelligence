@@ -1,6 +1,8 @@
 // Grimm's page state: the rows the stream last sent and the thread as the page holds it, shared by
 // every surface module (thread, header, team, Fleet, focus, composer).
 
+import type { SSEStream } from "../api/sse";
+import type { GrimmSessionSSEEventMap, GrimmWorkerSSEEventMap } from "../api/types.gen";
 import { $, el, esc, provClass } from "./dom";
 import { renderMarkdown } from "./markdown";
 import type {
@@ -28,7 +30,7 @@ export interface GrimmState {
   workedNodes: Map<string, HTMLDetailsElement>;
   focus: string | null;
   focusTab: string;
-  focusES: EventSource | null;
+  focusES: SSEStream<GrimmWorkerSSEEventMap> | null;
   focusReconnectTimer: ReturnType<typeof setTimeout> | null;
   focusReconnectDelay: number;
   focusEntries: Map<number, GrimmLogEntry>;
@@ -36,7 +38,7 @@ export interface GrimmState {
   focusTaskOpen: Map<string, boolean>;
   focusBusOpen: Set<string | number>;
   focusLogOpen: Set<string>;
-  es: EventSource | null;
+  es: SSEStream<GrimmSessionSSEEventMap> | null;
   lastEventId: string;
   hiddenAt: number;
   reconnectTimer: ReturnType<typeof setTimeout> | null;

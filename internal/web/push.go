@@ -67,13 +67,7 @@ func (a *app) savePushSubscription(v viewer) http.HandlerFunc {
 			http.Error(w, "push notifications are not configured", http.StatusServiceUnavailable)
 			return
 		}
-		var req struct {
-			Endpoint string `json:"endpoint"`
-			Keys     struct {
-				P256dh string `json:"p256dh"`
-				Auth   string `json:"auth"`
-			} `json:"keys"`
-		}
+		var req savePushSubscriptionRequest
 		if !decode(w, r, &req) {
 			return
 		}
@@ -92,7 +86,7 @@ func (a *app) savePushSubscription(v viewer) http.HandlerFunc {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
-		writeJSON(w, map[string]string{"id": id})
+		writeJSON(w, savePushSubscriptionResponse{ID: id})
 	}
 }
 
