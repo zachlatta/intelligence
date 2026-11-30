@@ -1,4 +1,4 @@
-.PHONY: test test-suite test-full test-pkg lint lint-go fmt-vetpreflight hooks run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web gen-web-types
+.PHONY: test test-suite test-full test-pkg lint lint-go fmt-vet preflight hooks run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web gen-web-types
 
 # Canonical Go test flags shared across test-suite, test-full, test-pkg, and lint so Go's test
 # cache hits consistently across targets and worktrees (-trimpath). go vet runs right before go

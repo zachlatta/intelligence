@@ -289,6 +289,8 @@ func (s *slot) resetConnection(ctx context.Context) (*pgx.Conn, error) {
 	// backend's plan cache, and the inspect query is costly to plan. Replica skips FK triggers.
 	cfg.RuntimeParams["session_replication_role"] = "replica"
 	cfg.RuntimeParams["plan_cache_mode"] = "force_generic_plan"
+	// A writer that never finishes fails the reset (and the slot is made again) instead of hanging it.
+	cfg.RuntimeParams["lock_timeout"] = "5s"
 	c, err := pgx.ConnectConfig(ctx, cfg)
 	if err != nil {
 		return nil, err
@@ -336,6 +338,7 @@ type slotPool struct {
 	resetSQLMu sync.Mutex
 	fpSQL      string // cached fast fingerprint SQL (includes migration-seeded tables)
 	inspectSQL string // cached single-query prepared inspect SQL (fingerprint + dirty tables/seqs/roles)
+	lockSQL    string // locks every public table against writes, so a reset waits for writers in flight
 }
 
 // fingerprintExpr is a fast SQL expression returning a deterministic digest of the slot's
@@ -1011,10 +1014,20 @@ func (sp *slotPool) ensureSchemaInfo(ctx context.Context) error {
 		)`,
 		fpExpr, tblArr, seqArr)
 
+	var locked []string
+	for _, tbl := range append(append([]string{}, emptyTables...), seededTables...) {
+		locked = append(locked, pgx.Identifier{"public", tbl}.Sanitize())
+	}
+	lockSQL := "SELECT 1"
+	if len(locked) > 0 {
+		lockSQL = "LOCK TABLE " + strings.Join(locked, ", ") + " IN EXCLUSIVE MODE"
+	}
+
 	sp.resetSQLMu.Lock()
 	if sp.fpSQL == "" {
 		sp.fpSQL = fpSQL
 		sp.inspectSQL = inspectSQL
+		sp.lockSQL = lockSQL
 	}
 	sp.resetSQLMu.Unlock()
 	return nil
@@ -1043,28 +1056,48 @@ func (sp *slotPool) resetSlot(ctx context.Context, s *slot) bool {
 	}
 	gucsReset := make(chan bool, 1)
 	go func() { gucsReset <- s.resetCachedPoolGUCs(ctx) }()
+	ok, err := sp.inspectAndClear(ctx, conn, s)
+	if !<-gucsReset {
+		ok = false
+	}
+	if err != nil {
+		s.closeResetConn()
+		return false
+	}
+	return ok
+}
+
+// inspectAndClear checks and clears the slot in one transaction that first locks every table
+// against writes. A test's background writer can still be inside an insert at release (a server's
+// last timing flush after its context ends): its nextval already shows the sequence as used while
+// its uncommitted row does not show the table as dirty, so without the lock the sequence restarts
+// under a row that then survives, and the next test's insert collides with it. The lock waits for
+// that writer; the inspect after it sees the row. It reports whether the slot is clean, and an
+// error when the connection is no longer fit to use.
+func (sp *slotPool) inspectAndClear(ctx context.Context, conn *pgx.Conn, s *slot) (bool, error) {
+	tx, err := conn.Begin(ctx) // session_replication_role is replica on this connection
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(context.Background()) //nolint:errcheck // a no-op after Commit
+	if _, err := tx.Exec(ctx, sp.lockSQL); err != nil {
+		return false, err
+	}
 	var gotFP string
 	var dirtyTables, dirtySeqs []string
 	var rolesTampered bool
-	inspectErr := conn.QueryRow(ctx, sp.inspectSQL, s.role).Scan(&gotFP, &dirtyTables, &dirtySeqs, &rolesTampered)
-	if !<-gucsReset {
-		return false
-	}
-	if inspectErr != nil {
-		s.closeResetConn()
-		return false
+	if err := tx.QueryRow(ctx, sp.inspectSQL, s.role).Scan(&gotFP, &dirtyTables, &dirtySeqs, &rolesTampered); err != nil {
+		return false, err
 	}
 	if gotFP != s.fingerprint || rolesTampered {
-		return false
+		return false, nil
 	}
-	if len(dirtyTables) == 0 && len(dirtySeqs) == 0 {
-		return true
+	if len(dirtyTables) > 0 || len(dirtySeqs) > 0 {
+		if err := clearDirty(ctx, tx, dirtyTables, dirtySeqs); err != nil {
+			return false, err
+		}
 	}
-	if !execDeleteBatch(ctx, conn, dirtyTables, dirtySeqs) {
-		s.closeResetConn()
-		return false
-	}
-	return true
+	return true, tx.Commit(ctx)
 }
 
 // resetCachedPoolGUCs runs RESET ROLE and RESET ALL on every idle backend of the slot's owner,
@@ -1123,9 +1156,8 @@ func resetPoolSessionGUCs(ctx context.Context, p *pgxpool.Pool) bool {
 	return true
 }
 
-func execDeleteBatch(ctx context.Context, conn *pgx.Conn, dirtyTables, dirtySeqs []string) bool {
+func clearDirty(ctx context.Context, tx pgx.Tx, dirtyTables, dirtySeqs []string) error {
 	batch := &pgx.Batch{}
-	batch.Queue("BEGIN") // on the reset connection, where session_replication_role is replica
 	for _, tbl := range dirtyTables {
 		batch.Queue("DELETE FROM " + pgx.Identifier{"public", tbl}.Sanitize())
 	}
@@ -1138,20 +1170,7 @@ func execDeleteBatch(ctx context.Context, conn *pgx.Conn, dirtyTables, dirtySeqs
 		}
 		batch.Queue("SELECT setval(seqrelid, seqstart, false) FROM pg_sequence WHERE seqrelid = ANY($1::regclass[])", names)
 	}
-	batch.Queue("COMMIT")
-	br := conn.SendBatch(ctx, batch)
-	var batchErr error
-	for i := 0; i < batch.Len(); i++ {
-		if _, err := br.Exec(); err != nil && batchErr == nil {
-			batchErr = err
-		}
-	}
-	_ = br.Close()
-	if batchErr != nil {
-		_, _ = conn.Exec(ctx, "ROLLBACK")
-		return false
-	}
-	return true
+	return tx.SendBatch(ctx, batch).Close()
 }
 
 func (sp *slotPool) release(s *slot) {

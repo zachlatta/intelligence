@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/zachlatta/intelligence/internal/db"
@@ -299,6 +300,61 @@ func TestResetClearsRowsOnItsOwnConnection(t *testing.T) {
 		}
 		if resetters != 1 {
 			t.Errorf("%d backends named %s on the slot, want its one reset connection", resetters, resetApplicationName)
+		}
+	})
+}
+
+// TestResetWaitsForAWriteStillInFlight: a test's background writer (a server's last timing flush
+// after its context ends) can still be inside an insert when the slot is released. The reset must
+// wait for it and clear its row, not see the sequence it advanced as dirty while the uncommitted
+// row is invisible, which restarts the sequence under a row that survives: the next test's insert
+// then collides with it.
+//
+// Not parallel: the second subtest pops the slot the first released.
+func TestResetWaitsForAWriteStillInFlight(t *testing.T) {
+	if os.Getenv("TEST_DATABASE_URL") == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	var filled string
+	t.Run("write_in_flight_at_release", func(t *testing.T) {
+		d := New(t)
+		filled = d.Name
+		writer, err := pgx.Connect(ctx, d.OwnerURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx, err := writer.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO accounts (username, password_hash, role_name) VALUES ('late', 'x', 'late_role')`); err != nil {
+			t.Fatal(err)
+		}
+		// Runs before the slot's release (cleanups run last-registered first): the insert commits
+		// while the reset is under way.
+		t.Cleanup(func() {
+			go func() {
+				time.Sleep(300 * time.Millisecond)
+				_ = tx.Commit(ctx)
+				_ = writer.Close(ctx)
+			}()
+		})
+	})
+	t.Run("observe", func(t *testing.T) {
+		d := New(t)
+		if d.Name != filled {
+			t.Fatalf("got slot %s, want the released %s", d.Name, filled)
+		}
+		var accounts int64
+		if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM accounts`).Scan(&accounts); err != nil {
+			t.Fatal(err)
+		}
+		if accounts != 0 {
+			t.Errorf("the in-flight insert's row survived the reset (%d accounts)", accounts)
+		}
+		if _, err := d.Owner.Exec(ctx, `INSERT INTO accounts (username, password_hash, role_name) VALUES ('next', 'x', 'next_role')`); err != nil {
+			t.Errorf("the next test's insert: %v", err)
 		}
 	})
 }
