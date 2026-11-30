@@ -271,21 +271,9 @@ func TestGCStaleHashesDropsIdleAndSparesActive(t *testing.T) {
 		t.Fatal("synthetic test hash collided with MigrationHash")
 	}
 
-	// Create idle stale hash DBs + roles.
-	for _, sql := range []string{
-		"CREATE DATABASE tmpl_" + idleHash,
-		"CREATE DATABASE s_" + idleHash + "_0",
-		"CREATE ROLE ro_" + idleHash + "_0 LOGIN",
-		"CREATE ROLE ro_" + idleHash + "_0_a1 LOGIN IN ROLE ro_" + idleHash + "_0",
-		"CREATE DATABASE tmpl_" + busyHash,
-		"CREATE DATABASE s_" + busyHash + "_0",
-		"CREATE ROLE ro_" + busyHash + "_0 LOGIN",
-	} {
-		if _, err := admin.Exec(ctx, sql); err != nil {
-			t.Fatalf("%s: %v", sql, err)
-		}
-	}
-	// Hold a slot advisory lock for busyHash on a separate connection so GC must spare it.
+	// Hold a slot advisory lock for busyHash on a separate connection so GC must spare it. Take it
+	// before creating busyHash's databases so a concurrent GC from another test binary or worktree
+	// never sees them unlocked.
 	holder, err := pgx.Connect(ctx, base)
 	if err != nil {
 		t.Fatal(err)
@@ -306,6 +294,21 @@ func TestGCStaleHashesDropsIdleAndSparesActive(t *testing.T) {
 	}()
 	if _, err := holder.Exec(ctx, "SELECT pg_advisory_lock($1::int, 0)", slotClassFor(busyHash)); err != nil {
 		t.Fatal(err)
+	}
+
+	// Create idle and busy stale hash DBs + roles.
+	for _, sql := range []string{
+		"CREATE DATABASE tmpl_" + idleHash,
+		"CREATE DATABASE s_" + idleHash + "_0",
+		"CREATE ROLE ro_" + idleHash + "_0 LOGIN",
+		"CREATE ROLE ro_" + idleHash + "_0_a1 LOGIN IN ROLE ro_" + idleHash + "_0",
+		"CREATE DATABASE tmpl_" + busyHash,
+		"CREATE DATABASE s_" + busyHash + "_0",
+		"CREATE ROLE ro_" + busyHash + "_0 LOGIN",
+	} {
+		if _, err := admin.Exec(ctx, sql); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
 	}
 
 	if _, err := gcStaleHashesLocked(ctx, admin, db.MigrationHash(), true); err != nil {
