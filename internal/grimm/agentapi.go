@@ -26,6 +26,8 @@ type Call struct {
 	Provider       string   `json:"provider"`            // hire
 	To             string   `json:"to"`                  // bus post
 	Kind           string   `json:"kind"`                // bus post
+	ReplyTo        int64    `json:"replyTo,omitempty"`   // bus post --reply #N
+	Unread         bool     `json:"unread,omitempty"`    // bus read --unread
 	Lines          int      `json:"lines"`               // peek, bus read
 	Timeout        int      `json:"timeout"`             // wait, in seconds
 	Workflow       string   `json:"workflow"`            // workflow request
@@ -251,21 +253,28 @@ func (s *Service) AgentCall(ctx context.Context, changes *fleet.Changes, account
 			if n == 0 {
 				n = 30
 			}
+			reader := who.Name
+			if who.Role == "manager" {
+				reader = ManagerName
+			}
 			forAgent := ""
 			if who.Role != "manager" && arg(0) == "mine" {
 				forAgent = who.Name
 			}
-			out, err = busText(ctx, tx, sess.ID, forAgent, n)
+			out, err = s.busRead(ctx, tx, sess, reader, forAgent, n, c.Unread)
 			return err
 		case "bus-post":
 			from := who.Name
 			if who.Role == "manager" {
 				from = ManagerName
 			}
-			out, err = s.post(ctx, tx, sess, from, c.To, c.Kind, c.Text, c.Summary, c.Artifacts)
+			out, err = s.post(ctx, tx, sess, from, c.To, c.Kind, c.Text, c.Summary, c.Artifacts, c.ReplyTo)
 			return err
 		case "bus-show":
 			out, err = busShow(ctx, tx, sess.ID, arg(0))
+			return err
+		case "bus-thread":
+			out, err = busThread(ctx, tx, sess.ID, arg(0))
 			return err
 		}
 		return badRequest("unknown command %q", c.Verb)

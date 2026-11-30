@@ -7,7 +7,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -360,31 +359,27 @@ func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 
 func busText(ctx context.Context, tx pgx.Tx, session, forAgent string, n int) (string, error) {
 	n = max(1, min(n, 500))
-	rows, err := tx.Query(ctx, `SELECT * FROM (SELECT id, created_at, sender, recipient, kind, body, data FROM grimm_messages
+	rows, err := tx.Query(ctx, `SELECT * FROM (SELECT id, created_at, sender, recipient, kind, body, data, coalesce(reply_to, 0) FROM grimm_messages
 		WHERE session_id = $1 AND channel = 'bus' AND ($2 = '' OR recipient IN ($2, 'all') OR sender = $2)
 		ORDER BY id DESC LIMIT $3) x ORDER BY id`, session, forAgent, n)
 	if err != nil {
 		return "", err
 	}
-	defer rows.Close()
+	list, err := scanBusRows(rows)
+	if err != nil {
+		return "", err
+	}
+	if len(list) == 0 {
+		return "(the bus is empty)", nil
+	}
 	var b strings.Builder
-	for rows.Next() {
-		var id int64
-		var at time.Time
-		var from, to, kind, body string
-		var raw []byte
-		if err := rows.Scan(&id, &at, &from, &to, &kind, &body, &raw); err != nil {
-			return "", err
+	for i, m := range list {
+		if i > 0 {
+			b.WriteString("\n\n")
 		}
-		var d busData
-		_ = json.Unmarshal(raw, &d)
-		b.WriteString(busMessageText(id, at, from, to, kind, body, d))
-		b.WriteString("\n\n")
+		b.WriteString(busMessageText(m.id, m.at, m.from, m.to, m.kind, m.body, m.data, m.replyTo))
 	}
-	if b.Len() == 0 {
-		return "(the bus is empty)", rows.Err()
-	}
-	return strings.TrimRight(b.String(), "\n"), rows.Err()
+	return b.String(), nil
 }
 
 // peek is the tail of a worker's transcript, a line an entry.

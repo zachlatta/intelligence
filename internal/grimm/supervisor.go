@@ -1385,7 +1385,11 @@ func (s *Service) flushManagerUpdates(ctx context.Context, tx pgx.Tx, sess Sessi
 	if len(details) == 0 {
 		return len(dropped) > 0, 0, nil
 	}
-	text := updateTextWithFolded(details, folded)
+	unanswered, err := unansweredBusQuestions(ctx, tx, sess.ID, details)
+	if err != nil {
+		return false, 0, err
+	}
+	text := updateTextWithSections(details, folded, unanswered)
 	c, err := enqueue(ctx, tx, sess.Host, hostclient.SendMessageKind, hostclient.AgentArgs{AgentID: m.AgentID, Text: text, Behavior: hostclient.Steer}, commandTTL, s.now())
 	if err != nil {
 		return false, 0, err
