@@ -586,7 +586,7 @@
     return '<span class="g-st done" aria-label="done">✓</span>';
   }
 
-  // internal/web/ts/grimm.ts
+  // internal/web/ts/grimm/state.ts
   var toastTimer;
   function toast(msg, bad) {
     let t = $("#g-toast");
@@ -643,9 +643,10 @@
     gotThread: false,
     gotState: false,
     unseen: 0,
-    older: false
+    older: false,
+    runs: [],
+    hostReading: null
   };
-  var nextClientId = 0;
   function workerByName(name) {
     return S.workers.find((w) => w.name === name);
   }
@@ -660,13 +661,772 @@
     const baseDir = worktreeOverride !== undefined ? worktreeOverride : S && S.session && (S.session.worktree || S.session.repo) || "";
     return renderMarkdown(src, names, baseDir, chipHTML);
   }
-  window.grimmMd = md;
   function managerWorking() {
     return !isArchived() && (S.optimisticWorking || ["working", "starting"].includes(S.session.manager_state || ""));
   }
   function isArchived() {
     return (S.session.status || root?.dataset.status) === "archived";
   }
+  var PHONE_MQ = "(max-width: 780px)";
+  function isPhone() {
+    return typeof matchMedia === "function" && matchMedia(PHONE_MQ).matches;
+  }
+
+  // internal/web/ts/grimm/fleet.ts
+  var FLEET_GROUPS = [
+    { id: "needs", label: "Needs you" },
+    { id: "failed", label: "Failed or stalled" },
+    { id: "landing", label: "Landing" },
+    { id: "running", label: "Running" },
+    { id: "queued", label: "Queued" },
+    { id: "idle", label: "Idle" },
+    { id: "done", label: "Done today" }
+  ];
+  function fleetFirstLine(s, max = 140) {
+    const t = String(s || "").trim();
+    if (!t)
+      return "";
+    const line = t.split(`
+`).map((x) => x.trim()).find(Boolean) || "";
+    return line.length > max ? line.slice(0, max) + "…" : line;
+  }
+  function fleetSameDay(iso, now) {
+    if (!iso)
+      return false;
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime()))
+      return false;
+    return d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  }
+  function fleetRunKey(r) {
+    return "r:" + (r.run_id || r.proposal_id || r.item_key || "");
+  }
+  function fleetWorkerKey(name) {
+    return "w:" + name;
+  }
+  var FLEET_MANAGER_KEY = "grimm";
+  function workerActivity(w) {
+    const a = w.activity;
+    if (!a || typeof a !== "object")
+      return "";
+    if (a.type === "tool_call")
+      return describeTool(a).label;
+    if (a.type === "reasoning")
+      return "Thinking…";
+    if (a.type === "assistant_message")
+      return String(a.text || "").replace(/\s+/g, " ").slice(0, 200);
+    return "";
+  }
+  function fleetAskLabel(r) {
+    const ak = r.ask_kind || (r.require_human_signoff || r.step_kind === "signoff" ? "signoff" : "");
+    if (ak === "signoff")
+      return "Your sign-off";
+    if (ak === "secret")
+      return "A secret from you";
+    return "Your answer";
+  }
+  function fleetIsLanding(r) {
+    return r.step_id === "land" || /\bland(ing)?\b/i.test(r.step_title || "");
+  }
+  function fleetRunRow(r, now) {
+    if (r.link_status === "released")
+      return null;
+    const key = fleetRunKey(r);
+    if (key === "r:")
+      return null;
+    const title = (r.run_title || r.summary || fleetFirstLine(r.input) || r.workflow_name || "Workflow").trim();
+    const count = r.step_count ?? 0;
+    const step = r.run_step ?? -1;
+    const stage = r.run_id && count > 0 && step >= 0 ? `${Math.min(step + 1, count)} of ${count}${r.step_title || r.step_id ? " · " + (r.step_title || r.step_id) : ""}` : "";
+    const row = {
+      key,
+      kind: "run",
+      group: "running",
+      title,
+      sub: r.workflow_name || "Workflow",
+      stage,
+      host: r.host || "",
+      since: r.run_created_at || r.created_at || "",
+      sinceLabel: "",
+      status: "",
+      statusCls: "",
+      waitsOn: "",
+      href: r.run_id ? `/workflow-runs/${r.run_id}` : r.proposal_id ? `/workflow-proposals/${r.proposal_id}` : "",
+      worker: "",
+      events: []
+    };
+    const set = (group, status, cls, waitsOn) => {
+      row.group = group;
+      row.status = status;
+      row.statusCls = cls;
+      row.waitsOn = waitsOn;
+      return row;
+    };
+    if (r.mode === "steer" && r.link_status === "pending")
+      return set("needs", "Steer request", "waiting", "Your approval to steer it");
+    if (r.run_id) {
+      switch (r.run_status) {
+        case "waiting":
+          return set("needs", "Waiting on you", "waiting", fleetFirstLine(r.waiting_on || r.run_note) || fleetAskLabel(r));
+        case "failed":
+          row.since = r.run_finished_at || row.since;
+          row.sinceLabel = "ended";
+          return set("failed", "Failed", "error", fleetFirstLine(r.run_error) || "Look at the run");
+        case "stalled":
+          return set("failed", "Stalled", "warn", fleetFirstLine(r.run_error || r.waiting_on) || "No progress");
+        case "dependency_blocked":
+          return set("failed", "Blocked on dep", "error", fleetDeps(r) || "A dependency failed");
+        case "queued":
+          return set("queued", "Queued", "queued", fleetFirstLine(r.queue_reason) || "A free slot on the host");
+        case "waiting_dependency":
+          return set("queued", "Waiting on dep", "queued", fleetDeps(r) || "Another run");
+        case "succeeded":
+        case "canceled":
+          if (!fleetSameDay(r.run_finished_at || r.run_updated_at, now))
+            return null;
+          row.since = r.run_finished_at || r.run_updated_at || row.since;
+          row.sinceLabel = "ended";
+          return set("done", r.run_status === "succeeded" ? "Succeeded" : "Canceled", r.run_status === "succeeded" ? "done" : "muted", fleetFirstLine(r.done_summary) || "");
+        default: {
+          const waits = r.sent_back ? `Sent back: ${fleetFirstLine(r.last_back_reason) || "an earlier step"}` : fleetFirstLine(r.waiting_on);
+          if (fleetIsLanding(r))
+            return set("landing", "Landing", "running", waits);
+          const label = r.run_status === "starting" ? "Starting" : r.run_status === "finding_project" ? "Finding project" : r.sent_back ? "Sent back" : "Running";
+          return set("running", label, r.sent_back ? "warn" : "running", waits);
+        }
+      }
+    }
+    switch (r.proposal_status) {
+      case "pending":
+        return set("needs", "Proposal", "pending", "Your approval to start");
+      case "applied":
+        return set("queued", "Approved", "queued", "The run to start");
+      case "stale":
+        return set("failed", "Stale", "warn", "The workflow changed since the proposal");
+      default:
+        if (!fleetSameDay(r.decided_at || r.created_at, now))
+          return null;
+        row.since = r.decided_at || row.since;
+        row.sinceLabel = "ended";
+        return set("done", r.proposal_status === "rejected" ? "Denied" : r.proposal_status === "withdrawn" ? "Withdrawn" : "Expired", "muted", fleetFirstLine(r.reject_reason || r.withdraw_reason));
+    }
+  }
+  function fleetDeps(r) {
+    const deps = Array.isArray(r.dependencies) ? r.dependencies : [];
+    return deps.map((d) => d.title || String(d.id || "").slice(0, 8)).filter(Boolean).join(", ");
+  }
+  function fleetWorkerRow(w, now) {
+    const model = shortModelName(w.model, "");
+    const row = {
+      key: fleetWorkerKey(w.name),
+      kind: "worker",
+      group: "running",
+      title: w.name,
+      sub: `${w.role || "worker"} · ${PROVIDER[w.provider] || w.provider}${model ? " " + model : ""}`,
+      stage: w.parent ? `under ${w.parent}` : "",
+      host: w.host || "",
+      since: w.turn_at || w.created_at || "",
+      sinceLabel: "",
+      status: w.status,
+      statusCls: "running",
+      waitsOn: "",
+      href: "",
+      worker: w.name,
+      events: []
+    };
+    if (w.status === "archived") {
+      if (!fleetSameDay(w.archived_at, now))
+        return null;
+      row.group = "done";
+      row.status = "Archived";
+      row.statusCls = "muted";
+      row.since = w.archived_at || row.since;
+      row.sinceLabel = "ended";
+      row.waitsOn = fleetFirstLine(w.archive_reason);
+      return row;
+    }
+    if (w.requires_attention) {
+      row.group = "needs";
+      row.status = "Needs you";
+      row.statusCls = "waiting";
+      row.waitsOn = fleetFirstLine(w.attention_reason) || "A permission or answer";
+      return row;
+    }
+    switch (w.status) {
+      case "failed":
+        row.group = "failed";
+        row.status = "Failed";
+        row.statusCls = "error";
+        row.waitsOn = fleetFirstLine(w.last_response) || "A new task or archiving";
+        break;
+      case "starting":
+        row.group = "running";
+        row.status = "Starting";
+        row.statusCls = "running";
+        row.since = w.created_at || row.since;
+        row.waitsOn = "Its agent to start";
+        break;
+      case "running":
+        row.group = "running";
+        row.status = "Running";
+        row.statusCls = "running";
+        row.waitsOn = workerActivity(w);
+        break;
+      default:
+        row.group = "idle";
+        row.status = "Idle";
+        row.statusCls = "muted";
+        row.since = w.finished_at || w.turn_at || w.created_at || "";
+        row.waitsOn = `A message from ${w.parent || "Grimm"}`;
+    }
+    return row;
+  }
+  function fleetManagerRow(s, now) {
+    if (!s.id)
+      return null;
+    const model = shortModelName(s.manager_model || "claude-opus-5-5", s.manager_thinking);
+    const row = {
+      key: FLEET_MANAGER_KEY,
+      kind: "manager",
+      group: "idle",
+      title: "Grimm",
+      sub: `manager · ${model}`,
+      stage: "",
+      host: s.host || "",
+      since: s.manager_turn_at || "",
+      sinceLabel: "",
+      status: "Idle",
+      statusCls: "muted",
+      waitsOn: "Your next message",
+      href: "",
+      worker: "",
+      events: []
+    };
+    const st = s.manager_state || "offline";
+    if (s.status === "archived") {
+      row.group = fleetSameDay(s.manager_turn_at, now) ? "done" : "idle";
+      row.status = "Ended";
+      row.waitsOn = "";
+    } else if (s.workspace_error || st === "offline" && s.manager_error) {
+      row.group = "failed";
+      row.status = "Error";
+      row.statusCls = "error";
+      row.waitsOn = fleetFirstLine(s.workspace_error || s.manager_error);
+    } else if (st === "working" || st === "starting") {
+      row.group = "running";
+      row.status = st === "starting" ? "Starting" : "Working";
+      row.statusCls = "running";
+      row.waitsOn = s.pending_updates ? `${s.pending_updates} update${s.pending_updates === 1 ? "" : "s"} queued` : "";
+    }
+    if (s.host_online === false)
+      row.waitsOn = `${s.host || "Its host"} to come back online`;
+    return row;
+  }
+  function fleetSinceMs(row) {
+    const ms = row.since ? Date.parse(row.since) : 0;
+    return Number.isFinite(ms) ? ms : 0;
+  }
+  var KIND_ORDER = { manager: 0, run: 1, worker: 2 };
+  function buildFleet(input) {
+    const now = input.now || new Date;
+    const rows = [];
+    const mgr = fleetManagerRow(input.session, now);
+    if (mgr)
+      rows.push(mgr);
+    for (const r of input.runs) {
+      const row = fleetRunRow(r, now);
+      if (row)
+        rows.push(row);
+    }
+    for (const w of input.workers) {
+      const row = fleetWorkerRow(w, now);
+      if (row)
+        rows.push(row);
+    }
+    if (input.events)
+      for (const row of rows)
+        row.events = input.events.get(row.key);
+    return FLEET_GROUPS.map((g) => ({
+      ...g,
+      rows: rows.filter((r) => r.group === g.id).sort((a, b) => KIND_ORDER[a.kind] - KIND_ORDER[b.kind] || fleetSinceMs(b) - fleetSinceMs(a) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+    })).filter((g) => g.rows.length > 0);
+  }
+  function fleetRowSig(row) {
+    return JSON.stringify([
+      row.group,
+      row.title,
+      row.sub,
+      row.stage,
+      row.host,
+      row.since,
+      row.sinceLabel,
+      row.status,
+      row.statusCls,
+      row.waitsOn,
+      row.href,
+      row.worker,
+      row.events.length,
+      row.events.map((e) => e.id + "\x00" + e.text + "\x00" + e.level)
+    ]);
+  }
+  var MAX_EVENTS_PER_ROW = 50;
+
+  class FleetTimeline {
+    byKey = new Map;
+    itemKeys = new Map;
+    itemSig = new Map;
+    get(key) {
+      return this.byKey.get(key) || [];
+    }
+    filedAs(itemId) {
+      return this.itemSig.get(itemId);
+    }
+    drop(itemId) {
+      const touched = new Set;
+      for (const key of this.itemKeys.get(itemId) || []) {
+        const list = this.byKey.get(key);
+        if (!list)
+          continue;
+        this.byKey.set(key, list.filter((e) => !e.id.startsWith(itemId + ":")));
+        touched.add(key);
+      }
+      this.itemKeys.delete(itemId);
+      return touched;
+    }
+    add(itemId, key, ev) {
+      let list = this.byKey.get(key);
+      if (!list) {
+        list = [];
+        this.byKey.set(key, list);
+      }
+      list.push(ev);
+      list.sort((a, b) => a.at < b.at ? -1 : a.at > b.at ? 1 : a.id < b.id ? -1 : 1);
+      if (list.length > MAX_EVENTS_PER_ROW)
+        list.splice(0, list.length - MAX_EVENTS_PER_ROW);
+      let keys = this.itemKeys.get(itemId);
+      if (!keys) {
+        keys = new Set;
+        this.itemKeys.set(itemId, keys);
+      }
+      keys.add(key);
+    }
+    fileUpdate(item, subjects) {
+      const touched = this.drop(item.item_id);
+      const at = item.at || "";
+      if (subjects.length) {
+        subjects.forEach((s, i) => {
+          const key = s.worker ? fleetWorkerKey(s.worker) : s.run_id ? "r:" + s.run_id : FLEET_MANAGER_KEY;
+          this.add(item.item_id, key, { id: `${item.item_id}:${s.wakeup_id ?? i}`, at: s.at || at, text: fleetFirstLine(s.summary, 240), level: "" });
+          touched.add(key);
+        });
+      } else {
+        const sums = (item.data?.summaries || []).filter(Boolean);
+        const lines = sums.length ? sums : [fleetFirstLine(item.body, 240) || "Update"];
+        lines.forEach((text, i) => {
+          this.add(item.item_id, FLEET_MANAGER_KEY, { id: `${item.item_id}:${i}`, at, text: fleetFirstLine(text, 240), level: "" });
+        });
+        touched.add(FLEET_MANAGER_KEY);
+      }
+      this.itemSig.set(item.item_id, item.body || "");
+      return touched;
+    }
+    fileNotice(item) {
+      const touched = this.drop(item.item_id);
+      const d = item.data || {};
+      const worker = typeof d.worker === "string" ? d.worker : "";
+      const key = typeof d.runId === "string" && d.runId ? "r:" + d.runId : worker ? fleetWorkerKey(worker) : FLEET_MANAGER_KEY;
+      this.add(item.item_id, key, { id: `${item.item_id}:0`, at: item.at || "", text: fleetFirstLine(item.body, 240) || "Notice", level: d.level === "error" ? "error" : "" });
+      touched.add(key);
+      this.itemSig.set(item.item_id, item.body || "");
+      return touched;
+    }
+  }
+  function pct(v) {
+    return v == null || !Number.isFinite(+v) ? null : +v;
+  }
+  function fleetHosts(groups, sessionHost, reading) {
+    const by = new Map;
+    const get = (h) => {
+      let x = by.get(h);
+      if (!x) {
+        x = { host: h, rows: 0, active: 0, online: null, detail: "", level: "" };
+        by.set(h, x);
+      }
+      return x;
+    };
+    if (sessionHost)
+      get(sessionHost);
+    for (const g of groups) {
+      for (const r of g.rows) {
+        if (!r.host)
+          continue;
+        const x = get(r.host);
+        x.rows++;
+        if (g.id !== "done" && g.id !== "idle")
+          x.active++;
+      }
+    }
+    if (reading && reading.host && by.has(reading.host)) {
+      const x = get(reading.host);
+      x.online = reading.host_online !== false;
+      if (!x.online) {
+        x.level = "off";
+        x.detail = "offline";
+      } else if (reading.fresh) {
+        const cpu = pct(reading.cpu_avg_pct);
+        const mem = pct(reading.mem_used_frac);
+        const parts = [];
+        if (cpu != null)
+          parts.push(`CPU ${cpu.toFixed(0)}%`);
+        if (mem != null)
+          parts.push(`mem ${(mem * 100).toFixed(0)}%`);
+        x.detail = parts.join(" · ");
+        const worst = Math.max(cpu ?? 0, (mem ?? 0) * 100);
+        x.level = worst >= 90 ? "crit" : worst >= 75 ? "warn" : "ok";
+      }
+    }
+    return [...by.values()];
+  }
+  function fleetQuota(cands, limit = 3) {
+    const elig = cands.filter((c) => c.eligible);
+    const top = elig.slice(0, limit).map((c, i) => ({
+      label: `${PROVIDER[c.provider] || c.provider} · ${shortModelName(c.model, "").replace(/-(medium|high|low|max|minimal)$/i, "")}`,
+      pct: c.remaining_pct == null ? null : +c.remaining_pct,
+      next: i === 0,
+      provider: c.provider
+    }));
+    return { top, more: Math.max(0, cands.length - top.length) };
+  }
+
+  // internal/web/ts/grimm/keyed.ts
+  class KeyedPool {
+    opts;
+    entries = new Map;
+    used = new Set;
+    stats = { created: 0, updated: 0, moved: 0, removed: 0 };
+    constructor(opts) {
+      this.opts = opts;
+    }
+    get size() {
+      return this.entries.size;
+    }
+    node(key) {
+      return this.entries.get(key)?.node;
+    }
+    begin() {
+      this.used = new Set;
+      this.stats = { created: 0, updated: 0, moved: 0, removed: 0 };
+    }
+    place(container, items) {
+      const st = { created: 0, updated: 0, moved: 0, removed: 0 };
+      const want = new Set;
+      const canInsert = typeof container.insertBefore === "function";
+      let prev = null;
+      for (const item of items) {
+        const k = this.opts.key(item);
+        this.used.add(k);
+        let entry = this.entries.get(k);
+        if (!entry) {
+          entry = { node: this.opts.create(item), sig: null };
+          entry.node.dataset.key = k;
+          this.entries.set(k, entry);
+          st.created++;
+        }
+        const sig = this.opts.sig(item);
+        if (entry.sig !== sig) {
+          this.opts.update(entry.node, item);
+          if (entry.sig !== null)
+            st.updated++;
+          entry.sig = sig;
+        }
+        const node = entry.node;
+        want.add(node);
+        const expected = prev ? keyedNext(prev) : keyedFirst(container);
+        if (expected !== node) {
+          const wasPlaced = !!node.parentNode;
+          if (canInsert)
+            container.insertBefore(node, expected);
+          else if (node.parentNode !== container)
+            container.append(node);
+          if (wasPlaced)
+            st.moved++;
+        }
+        prev = node;
+      }
+      for (const child of Array.from(container.children || [])) {
+        if (want.has(child))
+          continue;
+        child.remove();
+        if (child.dataset?.key)
+          st.removed++;
+      }
+      this.stats.created += st.created;
+      this.stats.updated += st.updated;
+      this.stats.moved += st.moved;
+      this.stats.removed += st.removed;
+      return st;
+    }
+    end() {
+      for (const [k, entry] of this.entries) {
+        if (this.used.has(k))
+          continue;
+        if (entry.node.parentNode) {
+          entry.node.remove();
+          this.stats.removed++;
+        }
+        this.entries.delete(k);
+      }
+    }
+  }
+  function keyedFirst(container) {
+    return container.firstElementChild !== undefined ? container.firstElementChild : container.firstChild;
+  }
+  function keyedNext(node) {
+    return node.nextElementSibling !== undefined ? node.nextElementSibling : node.nextSibling;
+  }
+
+  // internal/web/ts/grimm/fleetview.ts
+  function fleetRowHTML(row, open) {
+    const last = row.events[row.events.length - 1];
+    const events = row.events.slice().reverse();
+    const meta = [
+      `<span class="g-fl-sub">${esc(row.sub)}</span>`,
+      row.stage ? `<span class="g-fl-stage" title="Stage ${esc(row.stage)}">${row.kind === "run" ? "Stage " : ""}${esc(row.stage)}</span>` : "",
+      row.host ? `<code class="g-fl-host">${esc(row.host)}</code>` : "",
+      row.since ? `<span class="g-fl-elapsed">${row.sinceLabel ? esc(row.sinceLabel) + " " : ""}<span class="g-since" data-since="${esc(row.since)}">${esc(since(row.since))}</span>${row.sinceLabel ? " ago" : ""}</span>` : ""
+    ].join("");
+    return `<div class="g-fl-top"><span class="g-fl-title">${esc(row.title)}</span><span class="g-fl-badge g-fl-b-${esc(row.statusCls || "muted")}"><i></i>${esc(row.status)}</span></div>` + `<div class="g-fl-meta">${meta}</div>` + (row.waitsOn ? `<div class="g-fl-wait"><span class="g-fl-wait-k">Waits on</span> ${esc(row.waitsOn)}</div>` : "") + (events.length ? `<details class="g-fl-tl"${open ? " open" : ""}><summary><span class="g-fl-tl-n">Updates (${events.length})</span><span class="g-fl-tl-last">${esc(last?.text || "")}</span></summary>` + `<ol class="g-fl-tl-list">${events.map((e) => `<li class="${e.level ? "is-" + esc(e.level) : ""}"><time>${esc(fleetClock(e.at))}</time> ${esc(e.text)}</li>`).join("")}</ol></details>` : "") + (row.worker || row.href ? `<div class="g-fl-acts">${row.worker ? `<button type="button" class="btn sm ghost g-fl-open" data-worker="${esc(row.worker)}">Updates &amp; log</button>` : ""}` + `${row.href ? `<a class="btn sm ghost g-fl-link" href="${esc(row.href)}">${row.href.startsWith("/workflow-proposals/") ? "Proposal" : "Run"} ↗</a>` : ""}</div>` : "");
+  }
+  function fleetClock(iso) {
+    if (!iso)
+      return "";
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime()) ? "" : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  }
+  function fleetHostsHTML(hosts) {
+    if (!hosts.length)
+      return "";
+    return hosts.map((h) => `<span class="g-fl-hostchip${h.level ? " is-" + esc(h.level) : ""}" title="${esc(h.host)}${h.detail ? " · " + esc(h.detail) : ""}">` + `<i></i><code>${esc(h.host)}</code>${h.detail ? `<span class="g-fl-hostd">${esc(h.detail)}</span>` : ""}` + `<span class="g-fl-hostn">${h.active} active</span></span>`).join("");
+  }
+  function fleetQuotaHTML(q) {
+    if (!q.top.length)
+      return `<span class="g-fl-q muted">No eligible plans</span>`;
+    return q.top.map((p) => `<span class="g-fl-q p-${esc(p.provider)}${p.next ? " next" : ""}"><span class="g-fl-qn">${esc(p.label)}</span>` + `<span class="g-fl-qbar"><i style="width:${Math.max(0, Math.min(100, p.pct ?? 0))}%"></i></span><b>${p.pct == null ? "n/a" : p.pct.toFixed(0) + "%"}</b></span>`).join("") + (q.more ? `<button type="button" class="g-fl-qmore" id="g-fleet-quota-more">+${q.more}</button>` : "");
+  }
+
+  class FleetView {
+    els;
+    open = new Set;
+    rows;
+    groups;
+    renders = 0;
+    hostsHTML = "";
+    quotaHTML = "";
+    constructor(els) {
+      this.els = els;
+      this.rows = new KeyedPool({
+        key: (r) => r.key,
+        sig: (r) => fleetRowSig(r) + (this.open.has(r.key) ? "|open" : ""),
+        create: (r) => {
+          const node = document.createElement("article");
+          node.addEventListener("toggle", (e) => {
+            const det = e.target;
+            if (!det || !det.classList || !det.classList.contains("g-fl-tl"))
+              return;
+            const key = node.dataset.key || r.key;
+            if (det.open)
+              this.open.add(key);
+            else
+              this.open.delete(key);
+          }, true);
+          return node;
+        },
+        update: (node, r) => {
+          node.className = `g-fl-row g-fl-k-${r.kind} g-fl-st-${r.statusCls || "muted"}`;
+          node.dataset.group = r.group;
+          node.innerHTML = fleetRowHTML(r, this.open.has(r.key));
+        }
+      });
+      this.groups = new KeyedPool({
+        key: (g) => "g:" + g.id,
+        sig: (g) => `${g.label}|${g.rows.length}`,
+        create: (g) => {
+          const node = document.createElement("section");
+          node.className = `g-fl-group g-fl-g-${g.id}`;
+          node.innerHTML = `<h3 class="g-fl-ghead"><span class="g-fl-glabel"></span><span class="g-fl-gcount"></span></h3><div class="g-fl-rows"></div>`;
+          return node;
+        },
+        update: (node, g) => {
+          const label = node.querySelector(".g-fl-glabel");
+          const count = node.querySelector(".g-fl-gcount");
+          if (label)
+            label.textContent = g.label;
+          if (count)
+            count.textContent = String(g.rows.length);
+        }
+      });
+    }
+    render(input) {
+      this.renders++;
+      const groups = buildFleet({ session: input.session, workers: input.workers, runs: input.runs, events: input.events, now: input.now });
+      this.groups.begin();
+      this.rows.begin();
+      this.groups.place(this.els.list, groups);
+      for (const g of groups) {
+        const node = this.groups.node("g:" + g.id);
+        const box = node ? node.querySelector(".g-fl-rows") : null;
+        if (box)
+          this.rows.place(box, g.rows);
+      }
+      this.rows.end();
+      this.groups.end();
+      for (const key of [...this.open])
+        if (!this.rows.node(key))
+          this.open.delete(key);
+      if (this.els.empty)
+        this.els.empty.hidden = groups.some((g) => g.rows.some((r) => r.kind !== "manager"));
+      if (this.els.count) {
+        const active = groups.filter((g) => g.id !== "done" && g.id !== "idle").reduce((n, g) => n + g.rows.filter((r) => r.kind !== "manager").length, 0);
+        const needs = groups.find((g) => g.id === "needs")?.rows.length || 0;
+        const failed = groups.find((g) => g.id === "failed")?.rows.length || 0;
+        const text = active ? String(active) : "";
+        if (this.els.count.textContent !== text)
+          this.els.count.textContent = text;
+        this.els.count.hidden = !active;
+        this.els.count.classList.toggle("is-waiting", needs > 0 || failed > 0);
+      }
+      if (this.els.hosts) {
+        const html = fleetHostsHTML(fleetHosts(groups, input.session.host || "", input.hostReading));
+        if (html !== this.hostsHTML) {
+          this.els.hosts.innerHTML = html;
+          this.hostsHTML = html;
+        }
+        this.els.hosts.hidden = !html;
+      }
+      if (this.els.quota) {
+        const html = fleetQuotaHTML(fleetQuota(input.quota));
+        if (html !== this.quotaHTML) {
+          this.els.quota.innerHTML = html;
+          this.quotaHTML = html;
+        }
+      }
+      return groups;
+    }
+    tick() {
+      for (const span of this.els.list.querySelectorAll(".g-since[data-since]")) {
+        const t = since(span.dataset.since);
+        if (span.textContent !== t)
+          span.textContent = t;
+      }
+    }
+  }
+
+  // internal/web/ts/grimm/fleetpanel.ts
+  var fleetTimeline = new FleetTimeline;
+  var fleetView = null;
+  var fleetPending = new Map;
+  var fleetFlushQueued = false;
+  function renderFleet() {
+    if (!fleetView)
+      return;
+    fleetView.render({
+      session: S.session,
+      workers: S.workers,
+      runs: S.runs,
+      quota: S.quota,
+      hostReading: S.hostReading,
+      events: fleetTimeline
+    });
+  }
+  function fleetSetRuns(items) {
+    S.runs = items;
+    renderFleet();
+  }
+  function fleetTick() {
+    if (fleetView)
+      fleetView.tick();
+  }
+  async function fleetResolve() {
+    fleetFlushQueued = false;
+    const batch = [...fleetPending.values()];
+    fleetPending.clear();
+    const ids = batch.map((it) => it.item_id).filter((id) => /^m[0-9]+$/.test(id));
+    const bySubject = new Map;
+    let ok = true;
+    if (ids.length && S.id) {
+      try {
+        const rows = await sql(`SELECT to_jsonb(u) FROM grimm_update_subjects u WHERE u.session_id = ${sqlText(S.id)} AND u.item_id IN (${ids.map(sqlText).join(",")}) ORDER BY u.wakeup_id`);
+        for (const r of rows) {
+          const sub = r[0];
+          if (!sub || !sub.item_id)
+            continue;
+          let list = bySubject.get(sub.item_id);
+          if (!list) {
+            list = [];
+            bySubject.set(sub.item_id, list);
+          }
+          list.push(sub);
+        }
+      } catch (_) {
+        ok = false;
+      }
+    }
+    for (const it of batch) {
+      const cur = S.items.get(it.item_id) || it;
+      fleetTimeline.fileUpdate(cur, ok ? bySubject.get(it.item_id) || [] : []);
+    }
+    renderFleet();
+  }
+  function fleetThreadItems(items) {
+    let changed = false;
+    for (const it of items) {
+      if (it.kind !== "update" && it.kind !== "notice")
+        continue;
+      if (fleetTimeline.filedAs(it.item_id) === (it.body || ""))
+        continue;
+      if (it.kind === "notice") {
+        fleetTimeline.fileNotice(it);
+        changed = true;
+      } else {
+        fleetPending.set(it.item_id, it);
+      }
+    }
+    if (fleetPending.size && !fleetFlushQueued) {
+      fleetFlushQueued = true;
+      queueMicrotask(() => {
+        fleetResolve();
+      });
+    }
+    if (changed)
+      renderFleet();
+  }
+  function bindFleet(onQuotaMore) {
+    const list = $("#g-fleet-list");
+    if (!list)
+      return;
+    fleetView = new FleetView({
+      list,
+      hosts: $("#g-fleet-hosts"),
+      quota: $("#g-fleet-quota"),
+      count: $("#g-fleet-count"),
+      empty: $("#g-fleet-empty")
+    });
+    document.addEventListener("grimm:host-row", (e) => {
+      const row = e.detail;
+      if (!row || typeof row !== "object")
+        return;
+      S.hostReading = row;
+      renderFleet();
+    });
+    $("#g-fleet-quota")?.addEventListener("click", (e) => {
+      const target = e.target;
+      if (target && typeof target.closest === "function" && target.closest(".g-fl-q, .g-fl-qmore"))
+        onQuotaMore();
+    });
+    renderFleet();
+  }
+
+  // internal/web/ts/grimm/thread.ts
   var ATTACH = /\[attachment:([0-9a-f-]{36})\]/g;
   var attachmentCache = new Map;
   function attachmentsOf(body) {
@@ -1265,7 +2025,7 @@
     }
     const { mergedAttachIds, byMsg } = reconcileWorkflowAttachments();
     if (!reset && !loadingOlder && S.ready && !S.pinned && addedIds.length) {
-      const freshCount = addedIds.filter((id) => !mergedAttachIds.has(id)).length;
+      const freshCount = addedIds.filter((id) => !mergedAttachIds.has(id) && chatShows(S.items.get(id))).length;
       if (freshCount > 0) {
         S.unseen += freshCount;
         syncNewPill();
@@ -1281,7 +2041,7 @@
       if (!it)
         continue;
       const node = S.nodes.get(id);
-      if (mergedAttachIds.has(id)) {
+      if (mergedAttachIds.has(id) || !chatShows(it)) {
         if (node) {
           node.remove();
           S.nodes.delete(id);
@@ -1329,6 +2089,56 @@
       emptyEl.hidden = S.items.size > 0;
     if (S.ready && !scrollToHashTarget() && stick)
       scrollBottom(true);
+    fleetThreadItems(list);
+  }
+  function chatShows(it) {
+    if (!it)
+      return false;
+    if (!isPhone())
+      return true;
+    if (it.kind === "update")
+      return false;
+    if (it.kind === "notice")
+      return !!(it.data && it.data.level === "error");
+    return true;
+  }
+  function refilterChat() {
+    const box = $("#g-items");
+    if (!box)
+      return;
+    const last = lastAssistantID();
+    const { mergedAttachIds } = reconcileWorkflowAttachments();
+    for (const id of S.order) {
+      const it = S.items.get(id);
+      if (!it)
+        continue;
+      const node = S.nodes.get(id);
+      const show = chatShows(it) && !mergedAttachIds.has(id);
+      if (!show && node) {
+        node.remove();
+        S.nodes.delete(id);
+      } else if (show && !node) {
+        const fresh = renderItem(it, id === last);
+        box.append(fresh);
+        S.nodes.set(id, fresh);
+      }
+    }
+    groupWorkedRuns();
+    markSupersededReasoning();
+    if (S.ready && S.pinned)
+      scrollBottom(true);
+  }
+  function rerenderNamedItems() {
+    for (const it of S.items.values()) {
+      if (it.kind !== "assistant_message" && it.kind !== "tool_call" && it.kind !== "update" && it.kind !== "notice")
+        continue;
+      const node = S.nodes.get(it.item_id);
+      if (node) {
+        const fresh = renderItem(it, it.item_id === lastAssistantID());
+        node.replaceWith(fresh);
+        S.nodes.set(it.item_id, fresh);
+      }
+    }
   }
   var loadingOlder = false;
   async function loadOlder() {
@@ -1388,6 +2198,201 @@
       }
     }
   }
+  var reconcileInFlight = false;
+  var reconcileQueued = false;
+  async function reconcileThread() {
+    if (!S.id)
+      return;
+    if (reconcileInFlight) {
+      reconcileQueued = true;
+      return;
+    }
+    reconcileInFlight = true;
+    try {
+      const sid = sqlText(S.id);
+      const assistantIds = [];
+      for (const [id, it] of S.items) {
+        if (it && it.kind === "assistant_message" && /^[mt][0-9.]+$/.test(id)) {
+          assistantIds.push(id);
+        }
+      }
+      const idClause = assistantIds.length ? ` OR (t.kind = 'assistant_message' AND t.item_id IN (${assistantIds.map(sqlText).join(",")}))` : "";
+      const q = `SELECT to_jsonb(t) FROM grimm_thread t WHERE t.session_id = ${sid} AND (` + `(t.kind = 'assistant_message' AND t.at >= coalesce((SELECT max(h.at) FROM grimm_thread h WHERE h.session_id = ${sid} AND h.kind = 'human'), '-infinity'::timestamptz))` + idClause + ` OR t.item_id IN (SELECT r.item_id FROM grimm_thread r WHERE r.session_id = ${sid} ORDER BY r.at DESC, r.item_id DESC LIMIT 50)` + `) ORDER BY t.at, t.item_id`;
+      const rows = await sql(q);
+      if (rows && rows.length) {
+        const items = rows.map((r) => r[0]).filter((x) => Boolean(x));
+        upsertItems(items, false);
+        if (!managerWorking())
+          flushAllMarkdown();
+      }
+    } catch (_) {} finally {
+      reconcileInFlight = false;
+      if (reconcileQueued) {
+        reconcileQueued = false;
+        reconcileThread();
+      }
+    }
+  }
+  function scrollToHashTarget() {
+    const h = typeof location !== "undefined" && location.hash || "";
+    if (!h.startsWith("#item-") || jumpedHash === h)
+      return false;
+    const targetId = decodeURIComponent(h.slice("#item-".length));
+    const node = S.nodes.get(targetId);
+    if (!node)
+      return false;
+    jumpedHash = h;
+    requestAnimationFrame(() => {
+      node.scrollIntoView({ block: "center" });
+      node.classList.add("g-jump-highlight");
+      setTimeout(() => node.classList.remove("g-jump-highlight"), 2500);
+    });
+    return true;
+  }
+  var jumpedHash = "";
+  if (typeof window !== "undefined" && window.addEventListener) {
+    window.addEventListener("hashchange", () => {
+      jumpedHash = "";
+      scrollToHashTarget();
+    });
+  }
+  function bindThread() {
+    const thread = $("#g-thread");
+    if (thread) {
+      thread.classList.add("g-loading");
+      const olderBtn = $("#g-older");
+      const sentinel = el("div", "g-older-sentinel");
+      sentinel.setAttribute("aria-hidden", "true");
+      if (typeof thread.insertBefore === "function") {
+        thread.insertBefore(sentinel, olderBtn && olderBtn.parentNode === thread ? olderBtn : thread.firstChild);
+      }
+      newPillEl = el("button", "g-new-pill");
+      newPillEl.id = "g-new-pill";
+      newPillEl.type = "button";
+      newPillEl.hidden = true;
+      newPillEl.setAttribute("aria-live", "polite");
+      newPillEl.addEventListener("click", pinToBottom);
+      if (typeof thread.append === "function")
+        thread.append(newPillEl);
+      olderBtn?.addEventListener("click", () => {
+        loadOlder();
+      });
+      thread.addEventListener("scroll", () => {
+        if (!S.ready || loadingOlder) {
+          lastScrollTop = thread.scrollTop;
+          return;
+        }
+        const cur = thread.scrollTop;
+        const dist = thread.scrollHeight - cur - thread.clientHeight;
+        if (cur < lastScrollTop && dist > 40) {
+          S.pinned = false;
+        } else if (!S.pinned && dist <= 40) {
+          S.pinned = true;
+          S.unseen = 0;
+          syncNewPill();
+        }
+        lastScrollTop = cur;
+      }, { passive: true });
+      if (typeof ResizeObserver === "function") {
+        const ro = new ResizeObserver(() => {
+          if (S.ready && S.pinned && !loadingOlder)
+            pinToBottom();
+        });
+        const itemsEl = $("#g-items");
+        const typingEl = $("#g-typing");
+        if (itemsEl)
+          ro.observe(itemsEl);
+        if (typingEl)
+          ro.observe(typingEl);
+        ro.observe(thread);
+      }
+      if (typeof IntersectionObserver === "function") {
+        const io = new IntersectionObserver((entries) => {
+          if (entries.some((e) => e.isIntersecting) && S.ready && !S.pinned && S.older && !loadingOlder) {
+            loadOlder();
+          }
+        }, { root: thread, rootMargin: "120px 0px 0px 0px" });
+        io.observe(sentinel);
+      }
+    }
+  }
+
+  // internal/web/ts/grimm/tabs.ts
+  function openSheet(which) {
+    if (!root)
+      return;
+    root.dataset.sheet = which;
+    const bd = $("#g-sheet-backdrop");
+    if (bd)
+      bd.hidden = false;
+    const title = $("#g-sheet-title");
+    if (title)
+      title.textContent = which === "directives" ? "Standing directives" : "Plans & Quota";
+    const closeBtn = $("#g-sheet-close");
+    if (closeBtn)
+      closeBtn.focus();
+  }
+  function closeSheet() {
+    if (!root || !root.dataset.sheet)
+      return;
+    delete root.dataset.sheet;
+    const bd = $("#g-sheet-backdrop");
+    if (bd)
+      bd.hidden = true;
+  }
+  var TAB_SCROLLERS = { chat: "#g-thread", fleet: "#g-fleet", needs: "#g-needs-tray" };
+  var tabScroll = new Map;
+  function tabScroller(tab) {
+    const sel = TAB_SCROLLERS[tab];
+    return sel ? $(sel) : null;
+  }
+  function restoreTabScroll(tab) {
+    if (tab === "chat" && S.pinned) {
+      pinToBottom();
+      return;
+    }
+    const el = tabScroller(tab);
+    const top = tabScroll.get(tab);
+    if (el && top !== undefined && el.scrollTop !== top)
+      el.scrollTop = top;
+  }
+  function setTab(tab) {
+    const prev = root ? root.dataset.tab || "" : "";
+    if (prev && prev !== tab) {
+      const out = tabScroller(prev);
+      if (out)
+        tabScroll.set(prev, out.scrollTop);
+    }
+    if (root)
+      root.dataset.tab = tab;
+    $$("#g-tabs button").forEach((b) => {
+      b.classList.toggle("active", b.dataset.tab === tab);
+      b.setAttribute("aria-selected", b.dataset.tab === tab ? "true" : "false");
+    });
+    if (tab === "needs" || prev === "needs")
+      window.grimmRuns?.renderTray();
+    restoreTabScroll(tab);
+    if (typeof requestAnimationFrame === "function")
+      requestAnimationFrame(() => {
+        if (root?.dataset.tab === tab)
+          restoreTabScroll(tab);
+      });
+  }
+  function bindTabs() {
+    const sheetClose = $("#g-sheet-close"), sheetBackdrop = $("#g-sheet-backdrop");
+    if (sheetClose)
+      sheetClose.addEventListener("click", closeSheet);
+    if (sheetBackdrop)
+      sheetBackdrop.addEventListener("click", closeSheet);
+    $("#g-tabs")?.addEventListener("click", (e) => {
+      const target = e.target;
+      const b = target && typeof target.closest === "function" ? target.closest("button") : null;
+      if (b && b.dataset.tab)
+        setTab(b.dataset.tab);
+    });
+  }
+
+  // internal/web/ts/grimm/header.ts
   function renderSession() {
     const s = S.session;
     if (!s.id)
@@ -1612,6 +2617,247 @@ worktree failed: ` + s.workspace_error : ""}`;
         btn.focus();
     }
   }
+  var capSaving = false;
+  function capLimit() {
+    return +(root?.dataset.capLimit || 0) || 100;
+  }
+  function openCapPopover() {
+    const pop = $("#g-cap-pop"), btn = $("#g-cap"), inp = $("#g-cap-input"), err = $("#g-cap-error");
+    if (!pop || !btn || !inp)
+      return;
+    if (err)
+      err.textContent = "";
+    inp.value = String(S.session.max_workers || 20);
+    pop.hidden = false;
+    btn.setAttribute("aria-expanded", "true");
+    if (matchMedia("(max-width: 780px)").matches) {
+      const r = btn.getBoundingClientRect();
+      const anchor = r.height > 0 ? r.bottom : $(".g-bar")?.getBoundingClientRect().bottom || 40;
+      pop.style.top = Math.round(anchor + 6) + "px";
+    } else {
+      pop.style.top = "";
+    }
+    inp.focus();
+    inp.select();
+  }
+  function closeCapPopover(refocusBtn) {
+    const pop = $("#g-cap-pop"), btn = $("#g-cap");
+    if (!pop || pop.hidden)
+      return;
+    pop.hidden = true;
+    if (btn)
+      btn.setAttribute("aria-expanded", "false");
+    const errEl = $("#g-cap-error");
+    if (errEl)
+      errEl.textContent = "";
+    if (refocusBtn && btn)
+      btn.focus();
+  }
+  async function saveCapPopover() {
+    if (capSaving)
+      return;
+    const pop = $("#g-cap-pop"), inp = $("#g-cap-input"), err = $("#g-cap-error"), saveBtn = $("#g-cap-save");
+    if (!pop || pop.hidden || !inp)
+      return;
+    const limit = capLimit();
+    const raw = inp.value.trim();
+    const n = Number(raw);
+    if (!raw || !Number.isInteger(n) || n < 1 || n > limit) {
+      if (err)
+        err.textContent = `Enter a whole number from 1 to ${limit}.`;
+      return;
+    }
+    if (err)
+      err.textContent = "";
+    if (n === Number(S.session.max_workers)) {
+      closeCapPopover(false);
+      return;
+    }
+    capSaving = true;
+    if (saveBtn)
+      saveBtn.disabled = true;
+    try {
+      await api("PUT", `/api/grimm/sessions/${S.id}`, { maxWorkers: n });
+      S.session.max_workers = n;
+      renderSession();
+      closeCapPopover(false);
+      toast(`Worker cap set to ${n}.`);
+    } catch (e) {
+      if (err)
+        err.textContent = errMsg(e);
+    } finally {
+      capSaving = false;
+      if (saveBtn)
+        saveBtn.disabled = false;
+    }
+  }
+  function setBarExpanded(open) {
+    const bar = $(".g-bar"), barToggle = $("#g-bar-toggle"), morePop = $("#g-more-pop");
+    if (!bar || !barToggle)
+      return;
+    bar.classList.toggle("is-expanded", open);
+    barToggle.setAttribute("aria-expanded", open ? "true" : "false");
+    if (morePop)
+      morePop.hidden = !open;
+  }
+  function bindHeader() {
+    $("#g-archive-all")?.addEventListener("click", async () => {
+      setBarExpanded(false);
+      const live = S.workers.filter((w) => w.status !== "archived");
+      if (!live.length)
+        return toast("No workers to archive.");
+      if (!confirm(`Archive all ${live.length} worker(s)? Files in the worktree stay.`))
+        return;
+      toast("Archiving… (this takes ~20 s per agent, in parallel)");
+      try {
+        const r = await api("POST", `/api/grimm/sessions/${S.id}/archive-workers`, {});
+        const archived = Array.isArray(r.archived) ? r.archived : [];
+        toast(`Archived ${archived.length}: ${archived.join(", ") || "none"}`);
+      } catch (e) {
+        toast(errMsg(e), true);
+      }
+    });
+    $("#g-cap")?.addEventListener("click", () => {
+      const pop = $("#g-cap-pop");
+      if (pop && pop.hidden)
+        openCapPopover();
+      else
+        closeCapPopover(false);
+    });
+    $("#g-cap-dec")?.addEventListener("click", () => {
+      const inp = $("#g-cap-input");
+      if (!inp)
+        return;
+      const cur = parseInt(inp.value, 10) || S.session.max_workers || 20;
+      inp.value = String(Math.max(1, cur - 1));
+      const err = $("#g-cap-error");
+      if (err)
+        err.textContent = "";
+      inp.focus();
+    });
+    $("#g-cap-inc")?.addEventListener("click", () => {
+      const inp = $("#g-cap-input");
+      if (!inp)
+        return;
+      const cur = parseInt(inp.value, 10) || S.session.max_workers || 20;
+      inp.value = String(Math.min(capLimit(), cur + 1));
+      const err = $("#g-cap-error");
+      if (err)
+        err.textContent = "";
+      inp.focus();
+    });
+    $("#g-cap-save")?.addEventListener("click", () => {
+      saveCapPopover();
+    });
+    $("#g-cap-input")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        saveCapPopover();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        closeCapPopover(true);
+      }
+    });
+    $("#g-cap-input")?.addEventListener("input", () => {
+      const err = $("#g-cap-error");
+      if (err)
+        err.textContent = "";
+    });
+    $("#g-cap-pop")?.addEventListener("focusout", (e) => {
+      const pop = $("#g-cap-pop");
+      if (!pop || pop.hidden)
+        return;
+      const next = e.relatedTarget;
+      if (next && $("#g-cap-wrap")?.contains(next))
+        return;
+      setTimeout(() => {
+        const p = $("#g-cap-pop");
+        if (!p || p.hidden)
+          return;
+        if ($("#g-cap-wrap")?.contains(document.activeElement))
+          return;
+        saveCapPopover();
+      }, 0);
+    });
+    document.addEventListener("mousedown", (e) => {
+      const pop = $("#g-cap-pop");
+      if (!pop || pop.hidden)
+        return;
+      if (!$("#g-cap-wrap")?.contains(e.target))
+        saveCapPopover();
+    });
+    $("#g-picker-btn")?.addEventListener("click", () => {
+      const pop = $("#g-picker-pop");
+      if (pop && pop.hidden)
+        openPicker();
+      else
+        closePicker(false);
+    });
+    document.addEventListener("mousedown", (e) => {
+      const pop = $("#g-picker-pop");
+      if (pop && !pop.hidden && !$("#g-picker-wrap")?.contains(e.target))
+        closePicker(false);
+    });
+    const bar = $(".g-bar"), barToggle = $("#g-bar-toggle"), morePop = $("#g-more-pop"), moreWrap = $("#g-more-wrap");
+    if (barToggle) {
+      barToggle.addEventListener("click", (e) => {
+        e.stopPropagation();
+        setBarExpanded(morePop ? Boolean(morePop.hidden) : !(bar && bar.classList.contains("is-expanded")));
+      });
+      const moreQuotaBtn = $("#g-more-quota");
+      if (moreQuotaBtn) {
+        moreQuotaBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          setBarExpanded(false);
+          openSheet("quota");
+        });
+      }
+      const moreDirBtn = $("#g-more-directives");
+      if (moreDirBtn) {
+        moreDirBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          setBarExpanded(false);
+          openSheet("directives");
+        });
+      }
+      const moreCapBtn = $("#g-more-cap");
+      if (moreCapBtn) {
+        moreCapBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          setBarExpanded(false);
+          openCapPopover();
+        });
+      }
+      const moreHostBtn = $("#g-more-host");
+      if (moreHostBtn) {
+        moreHostBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          setBarExpanded(false);
+          const hb = $("#g-host .g-host-btn");
+          if (hb)
+            hb.click();
+        });
+      }
+      document.addEventListener("click", (e) => {
+        if (morePop && morePop.hidden)
+          return;
+        if (!morePop && !(bar && bar.classList.contains("is-expanded")))
+          return;
+        if (moreWrap && moreWrap.contains(e.target))
+          return;
+        setBarExpanded(false);
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && morePop && !morePop.hidden) {
+          e.preventDefault();
+          setBarExpanded(false);
+          barToggle.focus();
+        }
+      });
+    }
+  }
+
+  // internal/web/ts/grimm/enddialog.ts
   var endingSession = false;
   var endCheckToken = 0;
   var endWtTouched = false;
@@ -1829,267 +3075,25 @@ worktree failed: ` + s.workspace_error : ""}`;
         chk.disabled = false;
     }
   }
-  var capSaving = false;
-  function capLimit() {
-    return +(root?.dataset.capLimit || 0) || 100;
-  }
-  function openCapPopover() {
-    const pop = $("#g-cap-pop"), btn = $("#g-cap"), inp = $("#g-cap-input"), err = $("#g-cap-error");
-    if (!pop || !btn || !inp)
-      return;
-    if (err)
-      err.textContent = "";
-    inp.value = String(S.session.max_workers || 20);
-    pop.hidden = false;
-    btn.setAttribute("aria-expanded", "true");
-    if (matchMedia("(max-width: 780px)").matches) {
-      const r = btn.getBoundingClientRect();
-      const anchor = r.height > 0 ? r.bottom : $(".g-bar")?.getBoundingClientRect().bottom || 40;
-      pop.style.top = Math.round(anchor + 6) + "px";
-    } else {
-      pop.style.top = "";
-    }
-    inp.focus();
-    inp.select();
-  }
-  function closeCapPopover(refocusBtn) {
-    const pop = $("#g-cap-pop"), btn = $("#g-cap");
-    if (!pop || pop.hidden)
-      return;
-    pop.hidden = true;
-    if (btn)
-      btn.setAttribute("aria-expanded", "false");
-    const errEl = $("#g-cap-error");
-    if (errEl)
-      errEl.textContent = "";
-    if (refocusBtn && btn)
-      btn.focus();
-  }
-  async function saveCapPopover() {
-    if (capSaving)
-      return;
-    const pop = $("#g-cap-pop"), inp = $("#g-cap-input"), err = $("#g-cap-error"), saveBtn = $("#g-cap-save");
-    if (!pop || pop.hidden || !inp)
-      return;
-    const limit = capLimit();
-    const raw = inp.value.trim();
-    const n = Number(raw);
-    if (!raw || !Number.isInteger(n) || n < 1 || n > limit) {
-      if (err)
-        err.textContent = `Enter a whole number from 1 to ${limit}.`;
-      return;
-    }
-    if (err)
-      err.textContent = "";
-    if (n === Number(S.session.max_workers)) {
-      closeCapPopover(false);
-      return;
-    }
-    capSaving = true;
-    if (saveBtn)
-      saveBtn.disabled = true;
-    try {
-      await api("PUT", `/api/grimm/sessions/${S.id}`, { maxWorkers: n });
-      S.session.max_workers = n;
-      renderSession();
-      closeCapPopover(false);
-      toast(`Worker cap set to ${n}.`);
-    } catch (e) {
-      if (err)
-        err.textContent = errMsg(e);
-    } finally {
-      capSaving = false;
-      if (saveBtn)
-        saveBtn.disabled = false;
-    }
-  }
-  function activityLine(w) {
-    const a = w.activity;
-    if (!a || typeof a !== "object")
-      return "";
-    if (a.type === "tool_call")
-      return describeTool(a).label;
-    if (a.type === "reasoning")
-      return "Thinking…";
-    if (a.type === "assistant_message")
-      return String(a.text || "").replace(/\s+/g, " ").slice(0, 200);
-    return "";
-  }
-  function workerCard(w) {
-    const status = w.status;
-    const running = status === "running";
-    const act = running ? activityLine(w) : "";
-    const node = el("div", `g-card ${provClass(w.provider)}`, `<div class="g-card-top"><span class="g-card-name">${esc(w.name)}</span><span class="g-card-role">${esc(w.role)}</span><span class="g-status ${esc(status)}">${esc(status)}</span></div>
-    <div class="g-card-spec"><span class="g-dot ${provClass(w.provider)}"></span>${esc(PROVIDER[w.provider] || w.provider)} · ${esc(w.model)} · ${esc(String(w.login || "").split("@")[0])}${running && w.turn_at ? ` · <span class="g-since" data-since="${esc(w.turn_at)}">${since(w.turn_at)}</span>` : ""}</div>
-    ${act ? `<div class="g-card-act">${esc(act)}</div>` : ""}${w.task ? `<div class="g-card-task">${esc(w.task.replace(/\s+/g, " ").slice(0, 220))}</div>` : ""}`);
-    node.dataset.worker = w.name;
-    node.tabIndex = 0;
-    node.setAttribute("role", "button");
-    node.setAttribute("aria-label", `${w.name}, ${w.role}, ${status}`);
-    return node;
-  }
-  var collapsedTrees = new Set;
-  function liveChildrenOf(live) {
-    const names = new Set(live.map((w) => w.name));
-    const kids = new Map;
-    for (const w of live) {
-      const p = w.parent && names.has(w.parent) ? w.parent : "";
-      let arr = kids.get(p);
-      if (!arr) {
-        arr = [];
-        kids.set(p, arr);
-      }
-      arr.push(w);
-    }
-    return kids;
-  }
-  function subtreeOf(kids, name) {
-    const out = [];
-    const walk = (n) => {
-      for (const c of kids.get(n) || []) {
-        out.push(c);
-        walk(c.name);
-      }
-    };
-    walk(name);
-    return out;
-  }
-  function liveDescendants(name) {
-    return subtreeOf(liveChildrenOf(S.workers.filter((w) => w.status !== "archived")), name);
-  }
-  function workerNode(w, kids) {
-    const node = el("div", "g-node");
-    node.append(workerCard(w));
-    const children = kids.get(w.name) || [];
-    if (!children.length)
-      return node;
-    const all = subtreeOf(kids, w.name);
-    const working = all.filter((c) => c.status === "running" || c.status === "starting").length;
-    const open = !collapsedTrees.has(w.name);
-    const btn = el("button", "g-subtree-toggle", `${open ? "▾" : "▸"} ${all.length} sub-worker${all.length === 1 ? "" : "s"} · ${working} working`);
-    btn.type = "button";
-    btn.setAttribute("aria-expanded", String(open));
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      if (collapsedTrees.has(w.name))
-        collapsedTrees.delete(w.name);
-      else
-        collapsedTrees.add(w.name);
-      renderTeam();
+  function bindEndDialog() {
+    $("#g-end-session")?.addEventListener("click", () => {
+      setBarExpanded(false);
+      openEndDialog();
     });
-    node.append(btn);
-    const sub = el("div", "g-subtree");
-    sub.dataset.parent = w.name;
-    sub.hidden = !open;
-    for (const c of children)
-      sub.append(workerNode(c, kids));
-    node.append(sub);
-    return node;
+    $("#g-end-cancel")?.addEventListener("click", () => closeEndDialog(true));
+    $("#g-end-confirm")?.addEventListener("click", () => {
+      confirmEndSession();
+    });
+    $("#g-end-delete-wt")?.addEventListener("change", () => {
+      endWtTouched = true;
+    });
+    $("#g-end-dialog")?.addEventListener("click", (e) => {
+      if (e.target === $("#g-end-dialog"))
+        closeEndDialog(true);
+    });
   }
-  function renderTeam() {
-    const live = S.workers.filter((w) => w.status !== "archived");
-    const arch = S.workers.filter((w) => w.status === "archived");
-    const r = $("#g-roster");
-    if (r) {
-      r.innerHTML = "";
-      if (!live.length)
-        r.append(el("p", "muted small", arch.length ? "No active workers. Archived ones are below." : "No workers yet. Grimm hires them when it needs them."));
-      const kids = liveChildrenOf(live);
-      for (const w of kids.get("") || [])
-        r.append(workerNode(w, kids));
-    }
-    const archWrap = $("#g-archived");
-    if (archWrap)
-      archWrap.hidden = !arch.length;
-    const archCount = $("#g-archived-count");
-    if (archCount)
-      archCount.textContent = `(${arch.length})`;
-    const ra = $("#g-roster-archived");
-    if (ra) {
-      ra.innerHTML = "";
-      arch.forEach((w) => ra.append(workerCard(w)));
-    }
-    const working = live.filter((w) => w.status === "running" || w.status === "starting").length;
-    const nested = live.filter((w) => w.parent && live.some((p) => p.name === w.parent)).length;
-    const teamSummary = $("#g-team-summary");
-    if (teamSummary)
-      teamSummary.textContent = live.length ? `${working} working · ${live.length - working} idle${nested ? ` · ${nested} sub-worker${nested === 1 ? "" : "s"}` : ""}` : "";
-    const teamCount = $("#g-team-count");
-    if (teamCount)
-      teamCount.textContent = live.length ? String(live.length) : "";
-    if (S.focus)
-      renderFocusHead();
-  }
-  function renderQuota() {
-    const list = $("#g-quota");
-    if (!list)
-      return;
-    const cands = S.quota || [];
-    if (!cands.length) {
-      list.innerHTML = '<p class="muted small">No plans on this host: add models to a model group on <a href="/usage">Plans</a>.</p>';
-      return;
-    }
-    list.innerHTML = "";
-    let shown = false;
-    for (const c of cands) {
-      const next = !!(c.eligible && !shown);
-      if (next)
-        shown = true;
-      const rem = c.remaining_pct == null ? null : +c.remaining_pct;
-      const exp = c.expected_remaining_pct == null ? null : +c.expected_remaining_pct;
-      const prov = PROVIDER[c.provider] || c.provider;
-      const mod = shortModelName(c.model, "").replace(/-(medium|high|low|max|minimal)$/i, "");
-      const acctShort = String(c.login || "").split("@")[0] ?? "";
-      const scorePart = c.eligible ? `score ${c.score == null ? "n/a" : (c.score >= 0 ? "+" : "") + (+c.score).toFixed(1)}${c.spread_penalty ? ` (−${(+c.spread_penalty).toFixed(0)} spread)` : ""}${c.live_workers ? ` · ${c.live_workers} hired` : ""}` : c.reason || "ineligible";
-      const tip = `${prov} · ${c.model}${c.thinking ? " (" + c.thinking + ")" : ""} · ${c.login} · ${c.long_window}
-Remaining ${rem == null ? "n/a" : rem.toFixed(0) + "%"}${exp == null ? "" : " (pace " + exp.toFixed(0) + "%)"} · ${scorePart}`;
-      const tail = c.eligible ? acctShort ? ` <span class="g-q-sub">${esc(acctShort)}</span>` : "" : ` <span class="why">${esc(shortPlanReason(c.reason))}</span>`;
-      const node = el("div", `g-q g-qrow ${provClass(c.provider)}${next ? " next" : ""}${c.eligible ? "" : " skip"}`, `<span class="g-dot"></span>` + `<span class="g-q-nm">${esc(prov)} · ${esc(mod)}${next ? '<span class="g-next">NEXT</span>' : ""}${tail}</span>` + `<span class="g-bar-meter"><i style="width:${Math.max(0, Math.min(100, rem ?? 0))}%"></i>${exp == null ? "" : `<b style="left:calc(${Math.max(0, Math.min(100, exp))}% - 1px)"></b>`}</span>` + `<span class="g-pct">${rem == null ? "n/a" : rem.toFixed(0) + "%"}</span>`);
-      node.title = tip;
-      list.append(node);
-    }
-    const topElig = cands.find((c) => c.eligible && c.remaining_pct != null);
-    const moreQuotaVal = $("#g-more-quota-val");
-    if (moreQuotaVal)
-      moreQuotaVal.textContent = topElig ? `${Number(topElig.remaining_pct).toFixed(0)}% rem` : "";
-    const quotaMeta = $("#g-quota-meta");
-    if (quotaMeta)
-      quotaMeta.textContent = `${S.session.host || "host"} · ${shortTime(new Date().toISOString())} · hover a row for score and account`;
-  }
-  function renderDirectives() {
-    const ol = $("#g-directives");
-    if (!ol)
-      return;
-    ol.innerHTML = "";
-    const moreDirVal = $("#g-more-directives-val");
-    if (moreDirVal)
-      moreDirVal.textContent = S.directives.length ? String(S.directives.length) : "";
-    const archived = isArchived();
-    for (const d of S.directives) {
-      const li = el("li");
-      li.value = d.seq;
-      li.textContent = d.text;
-      if (!archived) {
-        const b = el("button", "", "×");
-        b.type = "button";
-        b.title = `Remove directive ${d.seq}`;
-        b.setAttribute("aria-label", `Remove directive ${d.seq}`);
-        b.addEventListener("click", async () => {
-          if (!confirm(`Remove directive ${d.seq}?
 
-${d.text}`))
-            return;
-          try {
-            await api("DELETE", `/api/grimm/sessions/${S.id}/directives/${d.seq}`);
-          } catch (e) {
-            toast(errMsg(e), true);
-          }
-        });
-        li.append(b);
-      }
-      ol.append(li);
-    }
-  }
+  // internal/web/ts/grimm/bus.ts
   function busLi(m, openSet) {
     const raw = String(m.body || "");
     const isLong = raw.length > 320 || raw.split(`
@@ -2156,6 +3160,27 @@ ${d.text}`))
     if (S.focus && S.focusTab === "updates")
       renderFocusBody();
   }
+  function bindBus() {
+    const busSysToggle = $("#g-bus-sys-toggle");
+    if (busSysToggle) {
+      busSysToggle.addEventListener("click", () => {
+        const ul = $("#g-bus");
+        if (!ul)
+          return;
+        ul.classList.toggle("show-system");
+        syncBusSysToggle();
+      });
+    }
+  }
+  function rerenderBus() {
+    const ul = $("#g-bus");
+    if (!ul)
+      return;
+    ul.innerHTML = "";
+    S.bus.forEach((m) => ul.append(busLi(m)));
+  }
+
+  // internal/web/ts/grimm/focus.ts
   function closeFocusMenu() {
     const pop = $("#g-focus-more-pop"), btn = $("#g-focus-more-btn");
     if (pop)
@@ -2175,8 +3200,10 @@ ${d.text}`))
     if (focusEl)
       focusEl.hidden = false;
     closeFocusMenu();
-    if (matchMedia("(max-width: 780px)").matches)
-      setTab("team");
+    if (root)
+      root.dataset.focus = name;
+    if (isPhone())
+      setTab("fleet");
     setFocusTab("updates");
     renderFocusHead();
     if (S.focusReconnectTimer) {
@@ -2230,6 +3257,8 @@ ${d.text}`))
   }
   function closeFocus() {
     S.focus = null;
+    if (root)
+      delete root.dataset.focus;
     const focusEl = $("#g-focus");
     if (focusEl)
       focusEl.hidden = true;
@@ -2368,215 +3397,749 @@ ${d.text}`))
     if (jump)
       body.scrollTop = 0;
   }
-  function openSheet(which) {
-    if (!root)
-      return;
-    root.dataset.sheet = which;
-    const bd = $("#g-sheet-backdrop");
-    if (bd)
-      bd.hidden = false;
-    const title = $("#g-sheet-title");
-    if (title)
-      title.textContent = which === "directives" ? "Standing directives" : "Plans & Quota";
-    const closeBtn = $("#g-sheet-close");
-    if (closeBtn)
-      closeBtn.focus();
-  }
-  function closeSheet() {
-    if (!root || !root.dataset.sheet)
-      return;
-    delete root.dataset.sheet;
-    const bd = $("#g-sheet-backdrop");
-    if (bd)
-      bd.hidden = true;
-  }
-  function setTab(tab) {
-    if (root)
-      root.dataset.tab = tab;
-    $$("#g-tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
-  }
-  function tickTimes() {
-    renderSession();
-    const roster = $("#g-roster");
-    if (!roster)
-      return;
-    for (const span of $$(".g-since[data-since]", roster)) {
-      const t = since(span.dataset.since);
-      if (span.textContent !== t)
-        span.textContent = t;
-    }
-  }
-  function scheduleReconnect() {
-    if (S.reconnectTimer)
-      return;
-    const delay = S.reconnectDelay;
-    S.reconnectDelay = Math.min(S.reconnectDelay * 2, 15000);
-    S.reconnectTimer = setTimeout(() => {
-      S.reconnectTimer = null;
-      connect(S.lastEventId);
-    }, delay);
-  }
-  var reconcileInFlight = false;
-  var reconcileQueued = false;
-  async function reconcileThread() {
-    if (!S.id)
-      return;
-    if (reconcileInFlight) {
-      reconcileQueued = true;
-      return;
-    }
-    reconcileInFlight = true;
-    try {
-      const sid = sqlText(S.id);
-      const assistantIds = [];
-      for (const [id, it] of S.items) {
-        if (it && it.kind === "assistant_message" && /^[mt][0-9.]+$/.test(id)) {
-          assistantIds.push(id);
-        }
-      }
-      const idClause = assistantIds.length ? ` OR (t.kind = 'assistant_message' AND t.item_id IN (${assistantIds.map(sqlText).join(",")}))` : "";
-      const q = `SELECT to_jsonb(t) FROM grimm_thread t WHERE t.session_id = ${sid} AND (` + `(t.kind = 'assistant_message' AND t.at >= coalesce((SELECT max(h.at) FROM grimm_thread h WHERE h.session_id = ${sid} AND h.kind = 'human'), '-infinity'::timestamptz))` + idClause + ` OR t.item_id IN (SELECT r.item_id FROM grimm_thread r WHERE r.session_id = ${sid} ORDER BY r.at DESC, r.item_id DESC LIMIT 50)` + `) ORDER BY t.at, t.item_id`;
-      const rows = await sql(q);
-      if (rows && rows.length) {
-        const items = rows.map((r) => r[0]).filter((x) => Boolean(x));
-        upsertItems(items, false);
-        if (!managerWorking())
-          flushAllMarkdown();
-      }
-    } catch (_) {} finally {
-      reconcileInFlight = false;
-      if (reconcileQueued) {
-        reconcileQueued = false;
-        reconcileThread();
-      }
-    }
-  }
-  function connect(resumeId) {
-    if (S.reconnectTimer) {
-      clearTimeout(S.reconnectTimer);
-      S.reconnectTimer = null;
-    }
-    if (S.es) {
-      S.es.close();
-      S.es = null;
-    }
-    const qs = resumeId ? `?lastEventId=${encodeURIComponent(resumeId)}` : "";
-    const es = new EventSource(`/api/grimm/sessions/${S.id}/stream${qs}`);
-    S.es = es;
-    const hdrBar = $(".g-bar");
-    const track = (e) => {
-      const me = e;
-      if (me && me.lastEventId)
-        S.lastEventId = me.lastEventId;
-    };
-    let openedOnce = false;
-    es.onopen = () => {
-      S.reconnectDelay = 1000;
-      if (hdrBar)
-        hdrBar.classList.remove("is-disconnected");
-      if (openedOnce || resumeId && S.items.size > 0) {
-        reconcileThread();
-      }
-      openedOnce = true;
-    };
-    es.onerror = () => {
-      if (S.es !== es)
+  function bindFocus() {
+    $("#g-focus-close")?.addEventListener("click", closeFocus);
+    $("#g-focus-tabs")?.addEventListener("click", (e) => {
+      const target = e.target;
+      const b = target && typeof target.closest === "function" ? target.closest("button") : null;
+      if (b && b.dataset.ftab)
+        setFocusTab(b.dataset.ftab);
+    });
+    $("#g-focus-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const box = $("#g-focus-input");
+      if (!box)
         return;
-      if (hdrBar)
-        hdrBar.classList.add("is-disconnected");
-      if (es.readyState === 2) {
-        scheduleReconnect();
+      const v = box.value.trim();
+      if (!v || !S.focus)
+        return;
+      try {
+        await api("POST", `/api/grimm/sessions/${S.id}/workers/${encodeURIComponent(S.focus)}/message`, { text: v });
+        box.value = "";
+        toast(`Sent to ${S.focus}.`);
+      } catch (err) {
+        toast(errMsg(err), true);
+      }
+    });
+    $("#g-focus-stop")?.addEventListener("click", async () => {
+      closeFocusMenu();
+      if (!S.focus)
+        return;
+      try {
+        const r = await api("POST", `/api/grimm/sessions/${S.id}/workers/${encodeURIComponent(S.focus)}/stop`, {});
+        toast(String(r.message ?? ""));
+      } catch (e) {
+        toast(errMsg(e), true);
+      }
+    });
+    $("#g-focus-archive")?.addEventListener("click", async () => {
+      closeFocusMenu();
+      const below = S.focus ? liveDescendants(S.focus).length : 0;
+      const name = S.focus;
+      if (!name || !confirm(below ? `Archive ${name}? This also archives its ${below} sub-worker${below === 1 ? "" : "s"}. Files stay.` : `Archive ${name}? Its files stay.`))
+        return;
+      toast(`Archiving ${name}…`);
+      try {
+        await api("POST", `/api/grimm/sessions/${S.id}/workers/${encodeURIComponent(name)}/archive`, {});
+        toast(`Archived ${name}.`);
+      } catch (e) {
+        toast(errMsg(e), true);
+      }
+    });
+    const focusMoreBtn = $("#g-focus-more-btn"), focusMorePop = $("#g-focus-more-pop"), focusMoreWrap = $("#g-focus-more-wrap");
+    if (focusMoreBtn && focusMorePop) {
+      focusMoreBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const open = focusMorePop.hidden;
+        focusMorePop.hidden = !open;
+        focusMoreBtn.setAttribute("aria-expanded", open ? "true" : "false");
+      });
+      document.addEventListener("click", (e) => {
+        if (!focusMorePop.hidden && focusMoreWrap && !focusMoreWrap.contains(e.target))
+          closeFocusMenu();
+      });
+    }
+  }
+
+  // internal/web/ts/grimm/team.ts
+  function activityLine(w) {
+    return workerActivity(w);
+  }
+  function workerCardHTML(w) {
+    const status = w.status;
+    const running = status === "running";
+    const act = running ? activityLine(w) : "";
+    return `<div class="g-card-top"><span class="g-card-name">${esc(w.name)}</span><span class="g-card-role">${esc(w.role)}</span><span class="g-status ${esc(status)}">${esc(status)}</span></div>
+    <div class="g-card-spec"><span class="g-dot ${provClass(w.provider)}"></span>${esc(PROVIDER[w.provider] || w.provider)} · ${esc(w.model)} · ${esc(String(w.login || "").split("@")[0])}${running && w.turn_at ? ` · <span class="g-since" data-since="${esc(w.turn_at)}">${since(w.turn_at)}</span>` : ""}</div>
+    ${act ? `<div class="g-card-act">${esc(act)}</div>` : ""}${w.task ? `<div class="g-card-task">${esc(w.task.replace(/\s+/g, " ").slice(0, 220))}</div>` : ""}`;
+  }
+  function workerCardSig(w) {
+    return JSON.stringify([w.name, w.role, w.status, w.provider, w.model, w.login, w.turn_at, w.task, w.status === "running" ? activityLine(w) : ""]);
+  }
+  function fillWorkerCard(node, w) {
+    node.className = `g-card ${provClass(w.provider)}`;
+    node.innerHTML = workerCardHTML(w);
+    node.dataset.worker = w.name;
+    node.tabIndex = 0;
+    node.setAttribute("role", "button");
+    node.setAttribute("aria-label", `${w.name}, ${w.role}, ${w.status}`);
+  }
+  function workerCard(w) {
+    const node = el("div");
+    fillWorkerCard(node, w);
+    return node;
+  }
+  var collapsedTrees = new Set;
+  function liveChildrenOf(live) {
+    const names = new Set(live.map((w) => w.name));
+    const kids = new Map;
+    for (const w of live) {
+      const p = w.parent && names.has(w.parent) ? w.parent : "";
+      let arr = kids.get(p);
+      if (!arr) {
+        arr = [];
+        kids.set(p, arr);
+      }
+      arr.push(w);
+    }
+    return kids;
+  }
+  function subtreeOf(kids, name) {
+    const out = [];
+    const walk = (n) => {
+      for (const c of kids.get(n) || []) {
+        out.push(c);
+        walk(c.name);
       }
     };
-    es.addEventListener("state", (e) => {
-      track(e);
-      const d = JSON.parse(e.data);
-      const was = S.session.manager_state;
-      const wasWorking = was === "working" || was === "starting" || S.optimisticWorking;
-      const before = knownNames().join(",");
-      const beforeBase = S.session.worktree || S.session.repo || "";
-      S.session = d.session;
-      S.workers = d.workers;
-      S.directives = d.directives;
-      S.quota = d.quota;
-      const afterBase = S.session.worktree || S.session.repo || "";
-      if (S.optimisticWorking) {
-        if (S.session.manager_state === "working" || S.session.manager_state === "starting" || !sending && S.optimistic.size === 0) {
-          S.optimisticWorking = false;
+    walk(name);
+    return out;
+  }
+  function liveDescendants(name) {
+    return subtreeOf(liveChildrenOf(S.workers.filter((w) => w.status !== "archived")), name);
+  }
+  function subtreeToggleText(kids, name, open) {
+    const all = subtreeOf(kids, name);
+    const working = all.filter((c) => c.status === "running" || c.status === "starting").length;
+    return `${open ? "▾" : "▸"} ${all.length} sub-worker${all.length === 1 ? "" : "s"} · ${working} working`;
+  }
+  function toggleTree(name) {
+    if (collapsedTrees.has(name))
+      collapsedTrees.delete(name);
+    else
+      collapsedTrees.add(name);
+    renderTeam();
+  }
+  function workerNode(w, kids) {
+    const node = el("div", "g-node");
+    node.append(workerCard(w));
+    const children = kids.get(w.name) || [];
+    if (!children.length)
+      return node;
+    const open = !collapsedTrees.has(w.name);
+    const btn = el("button", "g-subtree-toggle", subtreeToggleText(kids, w.name, open));
+    btn.type = "button";
+    btn.setAttribute("aria-expanded", String(open));
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      toggleTree(w.name);
+    });
+    node.append(btn);
+    const sub = el("div", "g-subtree");
+    sub.dataset.parent = w.name;
+    sub.hidden = !open;
+    for (const c of children)
+      sub.append(workerNode(c, kids));
+    node.append(sub);
+    return node;
+  }
+  var teamParts = new WeakMap;
+  var livePool = new KeyedPool({
+    key: (w) => w.name,
+    sig: workerCardSig,
+    create: () => {
+      const node = el("div", "g-node");
+      const card = el("div");
+      node.append(card);
+      teamParts.set(node, { card, toggle: null, sub: null });
+      return node;
+    },
+    update: (node, w) => {
+      const parts = teamParts.get(node);
+      if (parts)
+        fillWorkerCard(parts.card, w);
+    }
+  });
+  var archivedPool = new KeyedPool({
+    key: (w) => w.name,
+    sig: workerCardSig,
+    create: (w) => workerCard(w),
+    update: (node, w) => fillWorkerCard(node, w)
+  });
+  function placeTree(container, list, kids) {
+    livePool.place(container, list);
+    for (const w of list) {
+      const node = livePool.node(w.name);
+      const parts = node ? teamParts.get(node) : undefined;
+      if (!node || !parts)
+        continue;
+      const children = kids.get(w.name) || [];
+      if (!children.length) {
+        if (parts.toggle) {
+          parts.toggle.remove();
+          parts.toggle = null;
         }
+        if (parts.sub) {
+          parts.sub.remove();
+          parts.sub = null;
+        }
+        continue;
       }
-      if (knownNames().join(",") !== before || afterBase !== beforeBase) {
-        for (const it of S.items.values()) {
-          if (it.kind !== "assistant_message" && it.kind !== "tool_call" && it.kind !== "update" && it.kind !== "notice")
-            continue;
-          const node = S.nodes.get(it.item_id);
-          if (node) {
-            const fresh = renderItem(it, it.item_id === lastAssistantID());
-            node.replaceWith(fresh);
-            S.nodes.set(it.item_id, fresh);
+      const open = !collapsedTrees.has(w.name);
+      if (!parts.toggle) {
+        const btn = el("button", "g-subtree-toggle");
+        btn.type = "button";
+        const name = w.name;
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          toggleTree(name);
+        });
+        parts.toggle = btn;
+        node.append(btn);
+      }
+      const text = subtreeToggleText(kids, w.name, open);
+      if (parts.toggle.textContent !== text)
+        parts.toggle.textContent = text;
+      if (parts.toggle.getAttribute("aria-expanded") !== String(open))
+        parts.toggle.setAttribute("aria-expanded", String(open));
+      if (!parts.sub) {
+        const sub = el("div", "g-subtree");
+        sub.dataset.parent = w.name;
+        parts.sub = sub;
+        node.append(sub);
+      }
+      if (parts.sub.hidden !== !open)
+        parts.sub.hidden = !open;
+      placeTree(parts.sub, children, kids);
+    }
+  }
+  function renderTeam() {
+    const live = S.workers.filter((w) => w.status !== "archived");
+    const arch = S.workers.filter((w) => w.status === "archived");
+    const r = $("#g-roster");
+    if (r) {
+      const kids = liveChildrenOf(live);
+      livePool.begin();
+      placeTree(r, kids.get("") || [], kids);
+      livePool.end();
+      if (!live.length)
+        r.append(el("p", "muted small", arch.length ? "No active workers. Archived ones are below." : "No workers yet. Grimm hires them when it needs them."));
+    }
+    const archWrap = $("#g-archived");
+    if (archWrap)
+      archWrap.hidden = !arch.length;
+    const archCount = $("#g-archived-count");
+    if (archCount)
+      archCount.textContent = `(${arch.length})`;
+    const ra = $("#g-roster-archived");
+    if (ra) {
+      archivedPool.begin();
+      archivedPool.place(ra, arch);
+      archivedPool.end();
+    }
+    const working = live.filter((w) => w.status === "running" || w.status === "starting").length;
+    const nested = live.filter((w) => w.parent && live.some((p) => p.name === w.parent)).length;
+    const teamSummary = $("#g-team-summary");
+    if (teamSummary)
+      teamSummary.textContent = live.length ? `${working} working · ${live.length - working} idle${nested ? ` · ${nested} sub-worker${nested === 1 ? "" : "s"}` : ""}` : "";
+    if (S.focus)
+      renderFocusHead();
+  }
+
+  // internal/web/ts/grimm/panels.ts
+  function renderQuota() {
+    const list = $("#g-quota");
+    if (!list)
+      return;
+    const cands = S.quota || [];
+    if (!cands.length) {
+      list.innerHTML = '<p class="muted small">No plans on this host: add models to a model group on <a href="/usage">Plans</a>.</p>';
+      return;
+    }
+    list.innerHTML = "";
+    let shown = false;
+    for (const c of cands) {
+      const next = !!(c.eligible && !shown);
+      if (next)
+        shown = true;
+      const rem = c.remaining_pct == null ? null : +c.remaining_pct;
+      const exp = c.expected_remaining_pct == null ? null : +c.expected_remaining_pct;
+      const prov = PROVIDER[c.provider] || c.provider;
+      const mod = shortModelName(c.model, "").replace(/-(medium|high|low|max|minimal)$/i, "");
+      const acctShort = String(c.login || "").split("@")[0] ?? "";
+      const scorePart = c.eligible ? `score ${c.score == null ? "n/a" : (c.score >= 0 ? "+" : "") + (+c.score).toFixed(1)}${c.spread_penalty ? ` (−${(+c.spread_penalty).toFixed(0)} spread)` : ""}${c.live_workers ? ` · ${c.live_workers} hired` : ""}` : c.reason || "ineligible";
+      const tip = `${prov} · ${c.model}${c.thinking ? " (" + c.thinking + ")" : ""} · ${c.login} · ${c.long_window}
+Remaining ${rem == null ? "n/a" : rem.toFixed(0) + "%"}${exp == null ? "" : " (pace " + exp.toFixed(0) + "%)"} · ${scorePart}`;
+      const tail = c.eligible ? acctShort ? ` <span class="g-q-sub">${esc(acctShort)}</span>` : "" : ` <span class="why">${esc(shortPlanReason(c.reason))}</span>`;
+      const node = el("div", `g-q g-qrow ${provClass(c.provider)}${next ? " next" : ""}${c.eligible ? "" : " skip"}`, `<span class="g-dot"></span>` + `<span class="g-q-nm">${esc(prov)} · ${esc(mod)}${next ? '<span class="g-next">NEXT</span>' : ""}${tail}</span>` + `<span class="g-bar-meter"><i style="width:${Math.max(0, Math.min(100, rem ?? 0))}%"></i>${exp == null ? "" : `<b style="left:calc(${Math.max(0, Math.min(100, exp))}% - 1px)"></b>`}</span>` + `<span class="g-pct">${rem == null ? "n/a" : rem.toFixed(0) + "%"}</span>`);
+      node.title = tip;
+      list.append(node);
+    }
+    const topElig = cands.find((c) => c.eligible && c.remaining_pct != null);
+    const moreQuotaVal = $("#g-more-quota-val");
+    if (moreQuotaVal)
+      moreQuotaVal.textContent = topElig ? `${Number(topElig.remaining_pct).toFixed(0)}% rem` : "";
+    const quotaMeta = $("#g-quota-meta");
+    if (quotaMeta)
+      quotaMeta.textContent = `${S.session.host || "host"} · ${shortTime(new Date().toISOString())} · hover a row for score and account`;
+  }
+  function renderDirectives() {
+    const ol = $("#g-directives");
+    if (!ol)
+      return;
+    ol.innerHTML = "";
+    const moreDirVal = $("#g-more-directives-val");
+    if (moreDirVal)
+      moreDirVal.textContent = S.directives.length ? String(S.directives.length) : "";
+    const archived = isArchived();
+    for (const d of S.directives) {
+      const li = el("li");
+      li.value = d.seq;
+      li.textContent = d.text;
+      if (!archived) {
+        const b = el("button", "", "×");
+        b.type = "button";
+        b.title = `Remove directive ${d.seq}`;
+        b.setAttribute("aria-label", `Remove directive ${d.seq}`);
+        b.addEventListener("click", async () => {
+          if (!confirm(`Remove directive ${d.seq}?
+
+${d.text}`))
+            return;
+          try {
+            await api("DELETE", `/api/grimm/sessions/${S.id}/directives/${d.seq}`);
+          } catch (e) {
+            toast(errMsg(e), true);
           }
-        }
-        if (afterBase !== beforeBase && S.bus.length) {
-          const ul = $("#g-bus");
-          if (ul) {
-            ul.innerHTML = "";
-            S.bus.forEach((m) => ul.append(busLi(m)));
-          }
-        }
+        });
+        li.append(b);
       }
-      renderSession();
-      renderTeam();
-      renderQuota();
-      renderDirectives();
-      if (was !== S.session.manager_state)
-        upsertItems([], false);
-      if (wasWorking && !managerWorking()) {
-        flushAllMarkdown();
-        reconcileThread();
+      ol.append(li);
+    }
+  }
+  function bindPanels() {
+    $("#g-quota-refresh")?.addEventListener("click", async () => {
+      const meta = $("#g-quota-meta");
+      if (meta)
+        meta.textContent = "Refreshing…";
+      try {
+        const rows = await sql(`SELECT to_jsonb(q) FROM grimm_quota q WHERE session_id = '${S.id}' ORDER BY eligible DESC, score DESC NULLS LAST, provider, model, login`);
+        S.quota = rows.map((r) => r[0]);
+        renderQuota();
+      } catch (e) {
+        toast(errMsg(e), true);
       }
-      S.gotState = true;
-      finishInitialPin();
     });
-    es.addEventListener("thread", (e) => {
-      track(e);
-      const d = JSON.parse(e.data);
-      if (d.items && d.items.length || d.reset) {
-        upsertItems(d.items || [], d.reset);
-        if (d.reset) {
-          S.older = !!d.more;
-          const olderBtn = $("#g-older");
-          if (olderBtn)
-            olderBtn.hidden = !S.older;
-        }
+    $("#g-directive-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const box = $("#g-directive-input");
+      if (!box)
+        return;
+      const v = box.value.trim();
+      if (!v)
+        return;
+      try {
+        await api("POST", `/api/grimm/sessions/${S.id}/directives`, { text: v });
+        box.value = "";
+      } catch (err) {
+        toast(errMsg(err), true);
       }
-      if (d.deltas && d.deltas.length) {
-        applyDeltas(d.deltas);
-      }
-      S.gotThread = true;
-      finishInitialPin();
-    });
-    es.addEventListener("bus", (e) => {
-      track(e);
-      const d = JSON.parse(e.data);
-      addBus(d.items || []);
-    });
-    es.addEventListener("activity", track);
-    es.addEventListener("workflow_runs", (e) => {
-      track(e);
-      if (window.grimmRuns)
-        window.grimmRuns.update(JSON.parse(e.data).items || []);
-    });
-    es.addEventListener("host_resources", (e) => {
-      track(e);
-      document.dispatchEvent(new CustomEvent("grimm:host-resources", { detail: JSON.parse(e.data) }));
     });
   }
+
+  // internal/web/ts/grimm/push.ts
+  var pushState = {
+    subId: (() => {
+      try {
+        return localStorage.getItem("intelligence.pushSubId") || "";
+      } catch {
+        return "";
+      }
+    })(),
+    timer: null,
+    bound: false
+  };
+  function getDeviceID() {
+    try {
+      let id = localStorage.getItem("intelligence.deviceId");
+      if (!id) {
+        id = crypto?.randomUUID ? crypto.randomUUID() : "dev-" + Math.random().toString(36).slice(2) + Date.now().toString(36);
+        localStorage.setItem("intelligence.deviceId", id);
+      }
+      return id;
+    } catch {
+      return "";
+    }
+  }
+  function isIOSPhone() {
+    const ua = typeof navigator !== "undefined" && navigator.userAgent || "";
+    return /iPhone|iPod/i.test(ua);
+  }
+  function isStandalonePWA() {
+    try {
+      return typeof window !== "undefined" && !!window.matchMedia && window.matchMedia("(display-mode: standalone)").matches || typeof navigator !== "undefined" && navigator.standalone === true;
+    } catch {
+      return false;
+    }
+  }
+  function isPhoneClient() {
+    const ua = typeof navigator !== "undefined" && navigator.userAgent || "";
+    if (/iPad/i.test(ua))
+      return false;
+    if (/iPhone|iPod/i.test(ua))
+      return true;
+    if (/Android/i.test(ua) && /Mobile/i.test(ua))
+      return true;
+    if (isStandalonePWA() && typeof window !== "undefined" && window.innerWidth <= 640)
+      return true;
+    return false;
+  }
+  function b64ToBytes(str) {
+    const pad = "=".repeat((4 - str.length % 4) % 4);
+    const bin = atob((str + pad).replace(/-/g, "+").replace(/_/g, "/"));
+    const bytes = new Uint8Array(new ArrayBuffer(bin.length));
+    for (let i = 0;i < bin.length; i++)
+      bytes[i] = bin.charCodeAt(i);
+    return bytes;
+  }
+  function sendPresence(visible, focused, keepalive) {
+    if (!S.id || !pushState.subId)
+      return;
+    const body = JSON.stringify({ subscriptionId: pushState.subId, visible: !!visible, focused: !!focused });
+    fetch(`/api/grimm/sessions/${S.id}/presence`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body,
+      keepalive: !!keepalive
+    }).catch(() => {});
+  }
+  function startPresenceHeartbeat() {
+    if (!S.id || !pushState.subId)
+      return;
+    if (pushState.timer)
+      clearInterval(pushState.timer);
+    const report = (keepalive) => {
+      const vis = document.visibilityState === "visible";
+      sendPresence(vis, vis && document.hasFocus(), keepalive);
+    };
+    report(false);
+    pushState.timer = setInterval(() => {
+      if (document.visibilityState === "visible")
+        report(false);
+    }, 15000);
+    if (!pushState.bound) {
+      pushState.bound = true;
+      document.addEventListener("visibilitychange", () => report(document.visibilityState !== "visible"));
+      window.addEventListener("focus", () => report(false));
+      window.addEventListener("blur", () => report(false));
+      window.addEventListener("pagehide", () => sendPresence(false, false, true));
+    }
+  }
+  async function syncPushSubscription(sub) {
+    if (!sub)
+      return "";
+    const payload = sub.toJSON();
+    if (!payload || !payload.endpoint || !payload.keys)
+      return "";
+    const res = await fetch("/api/push-subscriptions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ endpoint: payload.endpoint, keys: payload.keys })
+    });
+    if (!res.ok)
+      return "";
+    const data = await res.json();
+    if (data && data.id) {
+      pushState.subId = data.id;
+      try {
+        localStorage.setItem("intelligence.pushSubId", data.id);
+      } catch {}
+      startPresenceHeartbeat();
+      return data.id;
+    }
+    return "";
+  }
+  function renderPhonePushPrompt(mode, vapidKey) {
+    const center = $("#g-center");
+    if (!center)
+      return;
+    let banner = $("#g-push-prompt");
+    if (!banner) {
+      banner = el("div", "g-push-prompt");
+      banner.id = "g-push-prompt";
+      center.prepend(banner);
+    }
+    banner.hidden = false;
+    if (mode === "ios-a2hs") {
+      banner.innerHTML = `<div class="g-push-prompt-text"><strong>Get notified when Grimm replies</strong><span>On iPhone, tap Share → <b>Add to Home Screen</b> first, then open Intelligence from your Home Screen to enable notifications.</span></div><div class="g-push-prompt-actions"><button type="button" class="btn sm ghost" id="g-push-dismiss">Dismiss</button></div>`;
+    } else {
+      banner.innerHTML = `<div class="g-push-prompt-text"><strong>Get notified when Grimm replies</strong><span>Notify this phone when Grimm finishes a reply or needs your approval for chats you start here.</span></div><div class="g-push-prompt-actions"><button type="button" class="btn sm primary" id="g-push-enable">Enable notifications</button><button type="button" class="btn sm ghost" id="g-push-dismiss">Dismiss</button></div>`;
+    }
+    $("#g-push-dismiss", banner)?.addEventListener("click", () => {
+      if (banner)
+        banner.hidden = true;
+      try {
+        sessionStorage.setItem("intelligence.pushPromptDismissed", "1");
+      } catch {}
+    });
+    const enableBtn = $("#g-push-enable", banner);
+    if (enableBtn) {
+      enableBtn.addEventListener("click", async () => {
+        enableBtn.disabled = true;
+        enableBtn.textContent = "Enabling…";
+        try {
+          const perm = await Notification.requestPermission();
+          if (perm !== "granted") {
+            enableBtn.disabled = false;
+            enableBtn.textContent = "Enable notifications";
+            toast("Notification permission was not granted.", true);
+            return;
+          }
+          const reg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
+          await navigator.serviceWorker.ready;
+          const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(vapidKey) });
+          const id = await syncPushSubscription(sub);
+          if (!id)
+            throw new Error("Could not save push subscription.");
+          if (banner)
+            banner.hidden = true;
+          toast("Notifications enabled for this phone.");
+        } catch (err) {
+          enableBtn.disabled = false;
+          enableBtn.textContent = "Enable notifications";
+          toast("Could not enable notifications: " + errMsg(err), true);
+        }
+      });
+    }
+  }
+  function isAndroidNativeApp() {
+    const ua = typeof navigator !== "undefined" && navigator.userAgent || "";
+    return /IntelligenceAndroid\//i.test(ua);
+  }
+  async function initGrimmPush() {
+    if (!root || !S.id || typeof navigator === "undefined" || typeof window === "undefined")
+      return;
+    if (isAndroidNativeApp())
+      return;
+    const vapidKey = root.dataset?.vapid || "";
+    const phoneNotifyOn = root.dataset?.phoneNotify !== "false";
+    const dismissed = (() => {
+      try {
+        return sessionStorage.getItem("intelligence.pushPromptDismissed") === "1";
+      } catch {
+        return false;
+      }
+    })();
+    if ("serviceWorker" in navigator && "PushManager" in window && vapidKey) {
+      try {
+        const reg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
+        await navigator.serviceWorker.ready;
+        const existing = await reg.pushManager.getSubscription();
+        if (existing) {
+          await syncPushSubscription(existing);
+          return;
+        }
+        if (isPhoneClient() && phoneNotifyOn && !dismissed && "Notification" in window && Notification.permission !== "denied") {
+          renderPhonePushPrompt("enable", vapidKey);
+        }
+        return;
+      } catch {}
+    }
+    if (isPhoneClient() && isIOSPhone() && !isStandalonePWA() && vapidKey && phoneNotifyOn && !dismissed) {
+      renderPhonePushPrompt("ios-a2hs", vapidKey);
+    }
+  }
+
+  // internal/web/ts/grimm/fileviewer.ts
+  var fileReqSeq = 0;
+  var fileBlobURLs = [];
+  function revokeFileBlobURLs() {
+    for (const u of fileBlobURLs) {
+      try {
+        URL.revokeObjectURL(u);
+      } catch (_) {}
+    }
+    fileBlobURLs = [];
+  }
+  function closeFileViewer() {
+    fileReqSeq++;
+    revokeFileBlobURLs();
+    $("#g-file-modal")?.remove();
+  }
+  function fileResultToBytes(res) {
+    if (res.encoding === "base64") {
+      const bin = atob(res.content || "");
+      const out = new Uint8Array(new ArrayBuffer(bin.length));
+      for (let i = 0;i < bin.length; i++)
+        out[i] = bin.charCodeAt(i);
+      return out;
+    }
+    const encoded = new TextEncoder().encode(res.content || "");
+    const out = new Uint8Array(new ArrayBuffer(encoded.byteLength));
+    out.set(encoded);
+    return out;
+  }
+  function makeFileBlobURL(bytes, type) {
+    const u = URL.createObjectURL(new Blob([bytes], { type }));
+    fileBlobURLs.push(u);
+    return u;
+  }
+  async function pollReadFileCommand(cmdID, seq, modal) {
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline) {
+      if (seq !== fileReqSeq || !document.body.contains(modal))
+        return null;
+      const rows = await sql(`SELECT status, result, error FROM commands WHERE id = '${cmdID}'`);
+      if (seq !== fileReqSeq || !document.body.contains(modal))
+        return null;
+      const firstRow = rows[0] || [];
+      const status = firstRow[0];
+      const result = firstRow[1];
+      const cmdErr = firstRow[2];
+      if (status === "succeeded")
+        return result || {};
+      if (status === "failed" || status === "expired") {
+        const msg = String(cmdErr || status).trim();
+        if (/unknown command kind/i.test(msg))
+          throw new Error("this host needs an updated intelligence agent to open files");
+        throw new Error(msg || "could not read file");
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    throw new Error(`timed out waiting for ${S.session.host || "the host"} to read the file`);
+  }
+  async function openFileViewer(filePath, hash) {
+    closeFileViewer();
+    const seq = fileReqSeq;
+    const name = filePath.split("/").pop() || filePath;
+    const modal = el("div", "g-file-modal", `
+    <div class="g-file-dialog" role="dialog" aria-modal="true" aria-label="${esc(name)}">
+      <div class="g-file-head">
+        <div class="g-file-title">
+          <div class="g-file-name">${esc(name)}</div>
+          <div class="g-file-path" title="${esc(filePath)}">${esc(filePath)}</div>
+        </div>
+        <div class="g-file-tools">
+          <span class="g-file-meta" id="g-file-meta"></span>
+          <button type="button" class="btn sm ghost" id="g-file-toggle" hidden>Raw</button>
+          <button type="button" class="btn sm ghost" id="g-file-copy" title="Copy full path">Copy path</button>
+          <a class="btn sm ghost" id="g-file-raw" target="_blank" rel="noopener noreferrer" hidden>Open raw</a>
+          <a class="btn sm ghost" id="g-file-dl" download="${esc(name)}" hidden>Download</a>
+          <button type="button" class="g-icon" id="g-file-close" aria-label="Close file viewer" title="Close (Esc)">×</button>
+        </div>
+      </div>
+      <div class="g-file-body" id="g-file-body"><p class="muted">Loading ${esc(name)}…</p></div>
+    </div>`);
+    modal.id = "g-file-modal";
+    modal.addEventListener("click", (e) => {
+      if (e.target === modal)
+        closeFileViewer();
+    });
+    $("#g-file-close", modal)?.addEventListener("click", closeFileViewer);
+    $("#g-file-copy", modal)?.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(filePath);
+        toast("Copied file path.");
+      } catch (_) {
+        toast("Could not copy path.", true);
+      }
+    });
+    document.body.append(modal);
+    $("#g-file-close", modal)?.focus();
+    const body = $("#g-file-body", modal);
+    const meta = $("#g-file-meta", modal);
+    const toggle = $("#g-file-toggle", modal);
+    const rawLink = $("#g-file-raw", modal);
+    const dlLink = $("#g-file-dl", modal);
+    if (!body)
+      return;
+    try {
+      const req = await api("POST", `/api/grimm/sessions/${encodeURIComponent(S.id)}/read-file`, { path: filePath });
+      if (seq !== fileReqSeq || !document.body.contains(modal))
+        return;
+      const cmdId = typeof req.commandId === "string" ? req.commandId : "";
+      if (!cmdId || !/^[0-9a-f-]{36}$/.test(cmdId))
+        throw new Error("unexpected response from server");
+      const res = await pollReadFileCommand(cmdId, seq, modal);
+      if (!res || seq !== fileReqSeq || !document.body.contains(modal))
+        return;
+      const fileName = typeof req.name === "string" && req.name || name;
+      if (meta)
+        meta.textContent = formatBytes(res.size);
+      const mt = String(res.mediaType || "").toLowerCase();
+      const isMD = mt.startsWith("text/markdown") || /\.(md|markdown|mdx)$/i.test(fileName);
+      const isRasterImg = /^image\/(png|jpeg|gif|webp)\b/.test(mt) && res.encoding === "base64";
+      const range = parseLineRange(hash);
+      const bytes = fileResultToBytes(res);
+      const rawURL = makeFileBlobURL(bytes, safeRawBlobType(res.mediaType));
+      const dlURL = makeFileBlobURL(bytes, "application/octet-stream");
+      if (rawLink) {
+        rawLink.href = rawURL;
+        rawLink.hidden = false;
+      }
+      if (dlLink) {
+        dlLink.href = dlURL;
+        dlLink.download = fileName;
+        dlLink.hidden = false;
+      }
+      if (isRasterImg) {
+        const img = el("img", "g-file-img");
+        img.src = rawURL;
+        img.alt = fileName;
+        body.innerHTML = "";
+        body.append(img);
+      } else if (res.encoding === "utf-8") {
+        if (isMD && toggle) {
+          let showRaw = !!range;
+          const draw = () => {
+            toggle.textContent = showRaw ? "Rendered" : "Raw";
+            body.innerHTML = showRaw ? renderCodeLines(res.content, range) : `<div class="g-md g-file-md">${md(res.content, knownNames())}</div>`;
+          };
+          toggle.hidden = false;
+          toggle.addEventListener("click", () => {
+            showRaw = !showRaw;
+            draw();
+          });
+          draw();
+        } else {
+          body.innerHTML = renderCodeLines(res.content, range);
+        }
+        if (range) {
+          const target = body.querySelector(`.g-fline[data-line="${range.start}"]`);
+          if (target)
+            target.scrollIntoView({ block: "center" });
+        }
+      } else {
+        body.innerHTML = `<div class="g-file-binary"><p>Binary file (${esc(res.mediaType || "application/octet-stream")}, ${esc(formatBytes(res.size))}).</p><p><a class="btn sm primary" href="${esc(dlURL)}" download="${esc(fileName)}">Download ${esc(fileName)}</a> <a class="btn sm ghost" href="${esc(rawURL)}" target="_blank" rel="noopener noreferrer">Open in new tab</a></p></div>`;
+      }
+    } catch (err) {
+      if (seq !== fileReqSeq || !document.body.contains(modal))
+        return;
+      body.innerHTML = `<div class="g-file-err" role="alert"><p><b>Could not open file:</b> ${esc(errMsg(err))}</p><p class="muted small"><code>${esc(filePath)}</code></p></div>`;
+    }
+  }
+
+  // internal/web/ts/grimm/composer.ts
   var MAX_ATTACHMENTS = 8;
   var MAX_FILE_BYTES = 4 * 1024 * 1024;
   var MAX_TOTAL_BYTES = 8 * 1024 * 1024;
   var drafts = [];
   var checking = 0;
   var sending = false;
+  var nextClientId = 0;
+  function isSending() {
+    return sending;
+  }
   function draftStorageKey() {
     return S.id ? `grimm:draft:${S.id}` : "";
   }
@@ -2881,12 +4444,7 @@ ${d.text}`))
         input.focus();
     }
   }
-  function bindSession() {
-    const composer = $("#g-composer");
-    const input = $("#g-input");
-    const picker = $("#g-attach-picker");
-    if (!composer || !input || !picker)
-      return;
+  function bindComposer(composer, input, picker) {
     const saved = loadTextDraft();
     if (saved) {
       input.value = saved;
@@ -2980,516 +4538,130 @@ ${d.text}`))
         input.focus();
       }
     });
-    $("#g-quota-refresh")?.addEventListener("click", async () => {
-      const meta = $("#g-quota-meta");
-      if (meta)
-        meta.textContent = "Refreshing…";
-      try {
-        const rows = await sql(`SELECT to_jsonb(q) FROM grimm_quota q WHERE session_id = '${S.id}' ORDER BY eligible DESC, score DESC NULLS LAST, provider, model, login`);
-        S.quota = rows.map((r) => r[0]);
-        renderQuota();
-      } catch (e) {
-        toast(errMsg(e), true);
-      }
-    });
-    $("#g-archive-all")?.addEventListener("click", async () => {
-      setBarExpanded(false);
-      const live = S.workers.filter((w) => w.status !== "archived");
-      if (!live.length)
-        return toast("No workers to archive.");
-      if (!confirm(`Archive all ${live.length} worker(s)? Files in the worktree stay.`))
-        return;
-      toast("Archiving… (this takes ~20 s per agent, in parallel)");
-      try {
-        const r = await api("POST", `/api/grimm/sessions/${S.id}/archive-workers`, {});
-        const archived = Array.isArray(r.archived) ? r.archived : [];
-        toast(`Archived ${archived.length}: ${archived.join(", ") || "none"}`);
-      } catch (e) {
-        toast(errMsg(e), true);
-      }
-    });
-    $("#g-cap")?.addEventListener("click", () => {
-      const pop = $("#g-cap-pop");
-      if (pop && pop.hidden)
-        openCapPopover();
-      else
-        closeCapPopover(false);
-    });
-    $("#g-cap-dec")?.addEventListener("click", () => {
-      const inp = $("#g-cap-input");
-      if (!inp)
-        return;
-      const cur = parseInt(inp.value, 10) || S.session.max_workers || 20;
-      inp.value = String(Math.max(1, cur - 1));
-      const err = $("#g-cap-error");
-      if (err)
-        err.textContent = "";
-      inp.focus();
-    });
-    $("#g-cap-inc")?.addEventListener("click", () => {
-      const inp = $("#g-cap-input");
-      if (!inp)
-        return;
-      const cur = parseInt(inp.value, 10) || S.session.max_workers || 20;
-      inp.value = String(Math.min(capLimit(), cur + 1));
-      const err = $("#g-cap-error");
-      if (err)
-        err.textContent = "";
-      inp.focus();
-    });
-    $("#g-cap-save")?.addEventListener("click", () => {
-      saveCapPopover();
-    });
-    $("#g-cap-input")?.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        saveCapPopover();
-      } else if (e.key === "Escape") {
-        e.preventDefault();
-        closeCapPopover(true);
-      }
-    });
-    $("#g-cap-input")?.addEventListener("input", () => {
-      const err = $("#g-cap-error");
-      if (err)
-        err.textContent = "";
-    });
-    $("#g-cap-pop")?.addEventListener("focusout", (e) => {
-      const pop = $("#g-cap-pop");
-      if (!pop || pop.hidden)
-        return;
-      const next = e.relatedTarget;
-      if (next && $("#g-cap-wrap")?.contains(next))
-        return;
-      setTimeout(() => {
-        const p = $("#g-cap-pop");
-        if (!p || p.hidden)
-          return;
-        if ($("#g-cap-wrap")?.contains(document.activeElement))
-          return;
-        saveCapPopover();
-      }, 0);
-    });
-    document.addEventListener("mousedown", (e) => {
-      const pop = $("#g-cap-pop");
-      if (!pop || pop.hidden)
-        return;
-      if (!$("#g-cap-wrap")?.contains(e.target))
-        saveCapPopover();
-    });
-    $("#g-picker-btn")?.addEventListener("click", () => {
-      const pop = $("#g-picker-pop");
-      if (pop && pop.hidden)
-        openPicker();
-      else
-        closePicker(false);
-    });
-    document.addEventListener("mousedown", (e) => {
-      const pop = $("#g-picker-pop");
-      if (pop && !pop.hidden && !$("#g-picker-wrap")?.contains(e.target))
-        closePicker(false);
-    });
-    $("#g-end-session")?.addEventListener("click", () => {
-      setBarExpanded(false);
-      openEndDialog();
-    });
-    $("#g-end-cancel")?.addEventListener("click", () => closeEndDialog(true));
-    $("#g-end-confirm")?.addEventListener("click", () => {
-      confirmEndSession();
-    });
-    $("#g-end-delete-wt")?.addEventListener("change", () => {
-      endWtTouched = true;
-    });
-    $("#g-end-dialog")?.addEventListener("click", (e) => {
-      if (e.target === $("#g-end-dialog"))
-        closeEndDialog(true);
-    });
-    const thread = $("#g-thread");
-    if (thread) {
-      thread.classList.add("g-loading");
-      const olderBtn = $("#g-older");
-      const sentinel = el("div", "g-older-sentinel");
-      sentinel.setAttribute("aria-hidden", "true");
-      if (typeof thread.insertBefore === "function") {
-        thread.insertBefore(sentinel, olderBtn && olderBtn.parentNode === thread ? olderBtn : thread.firstChild);
-      }
-      newPillEl = el("button", "g-new-pill");
-      newPillEl.id = "g-new-pill";
-      newPillEl.type = "button";
-      newPillEl.hidden = true;
-      newPillEl.setAttribute("aria-live", "polite");
-      newPillEl.addEventListener("click", pinToBottom);
-      if (typeof thread.append === "function")
-        thread.append(newPillEl);
-      olderBtn?.addEventListener("click", () => {
-        loadOlder();
-      });
-      thread.addEventListener("scroll", () => {
-        if (!S.ready || loadingOlder) {
-          lastScrollTop = thread.scrollTop;
-          return;
-        }
-        const cur = thread.scrollTop;
-        const dist = thread.scrollHeight - cur - thread.clientHeight;
-        if (cur < lastScrollTop && dist > 40) {
-          S.pinned = false;
-        } else if (!S.pinned && dist <= 40) {
-          S.pinned = true;
-          S.unseen = 0;
-          syncNewPill();
-        }
-        lastScrollTop = cur;
-      }, { passive: true });
-      if (typeof ResizeObserver === "function") {
-        const ro = new ResizeObserver(() => {
-          if (S.ready && S.pinned && !loadingOlder)
-            pinToBottom();
-        });
-        const itemsEl = $("#g-items");
-        const typingEl = $("#g-typing");
-        if (itemsEl)
-          ro.observe(itemsEl);
-        if (typingEl)
-          ro.observe(typingEl);
-        ro.observe(thread);
-      }
-      if (typeof IntersectionObserver === "function") {
-        const io = new IntersectionObserver((entries) => {
-          if (entries.some((e) => e.isIntersecting) && S.ready && !S.pinned && S.older && !loadingOlder) {
-            loadOlder();
-          }
-        }, { root: thread, rootMargin: "120px 0px 0px 0px" });
-        io.observe(sentinel);
-      }
+  }
+
+  // internal/web/ts/grimm/stream.ts
+  function scheduleReconnect() {
+    if (S.reconnectTimer)
+      return;
+    const delay = S.reconnectDelay;
+    S.reconnectDelay = Math.min(S.reconnectDelay * 2, 15000);
+    S.reconnectTimer = setTimeout(() => {
+      S.reconnectTimer = null;
+      connect(S.lastEventId);
+    }, delay);
+  }
+  function connect(resumeId) {
+    if (S.reconnectTimer) {
+      clearTimeout(S.reconnectTimer);
+      S.reconnectTimer = null;
     }
-    $("#g-directive-form")?.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const box = $("#g-directive-input");
-      if (!box)
-        return;
-      const v = box.value.trim();
-      if (!v)
-        return;
-      try {
-        await api("POST", `/api/grimm/sessions/${S.id}/directives`, { text: v });
-        box.value = "";
-      } catch (err) {
-        toast(errMsg(err), true);
-      }
-    });
-    document.addEventListener("click", (e) => {
-      const target = e.target;
-      if (!target || typeof target.closest !== "function")
-        return;
-      const fileLink = target.closest("a.g-file-link");
-      if (fileLink && fileLink.dataset.filePath) {
-        e.preventDefault();
-        openFileViewer(fileLink.dataset.filePath, fileLink.dataset.fileHash || "");
-        return;
-      }
-      const chip = target.closest(".g-wchip, .g-card");
-      if (chip && chip.dataset.worker) {
-        e.preventDefault();
-        openFocus(chip.dataset.worker);
-      }
-    });
-    document.addEventListener("keydown", (e) => {
-      const target = e.target;
-      const card = target && typeof target.closest === "function" ? target.closest(".g-card") : null;
-      if (card && card.dataset.worker && (e.key === "Enter" || e.key === " ")) {
-        e.preventDefault();
-        openFocus(card.dataset.worker);
-      }
-    });
-    $("#g-focus-close")?.addEventListener("click", closeFocus);
-    $("#g-focus-tabs")?.addEventListener("click", (e) => {
-      const target = e.target;
-      const b = target && typeof target.closest === "function" ? target.closest("button") : null;
-      if (b && b.dataset.ftab)
-        setFocusTab(b.dataset.ftab);
-    });
-    $("#g-focus-form")?.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const box = $("#g-focus-input");
-      if (!box)
-        return;
-      const v = box.value.trim();
-      if (!v || !S.focus)
-        return;
-      try {
-        await api("POST", `/api/grimm/sessions/${S.id}/workers/${encodeURIComponent(S.focus)}/message`, { text: v });
-        box.value = "";
-        toast(`Sent to ${S.focus}.`);
-      } catch (err) {
-        toast(errMsg(err), true);
-      }
-    });
-    $("#g-focus-stop")?.addEventListener("click", async () => {
-      closeFocusMenu();
-      if (!S.focus)
-        return;
-      try {
-        const r = await api("POST", `/api/grimm/sessions/${S.id}/workers/${encodeURIComponent(S.focus)}/stop`, {});
-        toast(String(r.message ?? ""));
-      } catch (e) {
-        toast(errMsg(e), true);
-      }
-    });
-    $("#g-focus-archive")?.addEventListener("click", async () => {
-      closeFocusMenu();
-      const below = S.focus ? liveDescendants(S.focus).length : 0;
-      const name = S.focus;
-      if (!name || !confirm(below ? `Archive ${name}? This also archives its ${below} sub-worker${below === 1 ? "" : "s"}. Files stay.` : `Archive ${name}? Its files stay.`))
-        return;
-      toast(`Archiving ${name}…`);
-      try {
-        await api("POST", `/api/grimm/sessions/${S.id}/workers/${encodeURIComponent(name)}/archive`, {});
-        toast(`Archived ${name}.`);
-      } catch (e) {
-        toast(errMsg(e), true);
-      }
-    });
-    const focusMoreBtn = $("#g-focus-more-btn"), focusMorePop = $("#g-focus-more-pop"), focusMoreWrap = $("#g-focus-more-wrap");
-    if (focusMoreBtn && focusMorePop) {
-      focusMoreBtn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        const open = focusMorePop.hidden;
-        focusMorePop.hidden = !open;
-        focusMoreBtn.setAttribute("aria-expanded", open ? "true" : "false");
-      });
-      document.addEventListener("click", (e) => {
-        if (!focusMorePop.hidden && focusMoreWrap && !focusMoreWrap.contains(e.target))
-          closeFocusMenu();
-      });
+    if (S.es) {
+      S.es.close();
+      S.es = null;
     }
-    const busSysToggle = $("#g-bus-sys-toggle");
-    if (busSysToggle) {
-      busSysToggle.addEventListener("click", () => {
-        const ul = $("#g-bus");
-        if (!ul)
-          return;
-        ul.classList.toggle("show-system");
-        syncBusSysToggle();
-      });
-    }
-    const sheetClose = $("#g-sheet-close"), sheetBackdrop = $("#g-sheet-backdrop");
-    if (sheetClose)
-      sheetClose.addEventListener("click", closeSheet);
-    if (sheetBackdrop)
-      sheetBackdrop.addEventListener("click", closeSheet);
-    $("#g-tabs")?.addEventListener("click", (e) => {
-      const target = e.target;
-      const b = target && typeof target.closest === "function" ? target.closest("button") : null;
-      if (b && b.dataset.tab)
-        setTab(b.dataset.tab);
-    });
-    const bar = $(".g-bar"), barToggle = $("#g-bar-toggle"), morePop = $("#g-more-pop"), moreWrap = $("#g-more-wrap");
-    function setBarExpanded(open) {
-      if (!bar || !barToggle)
-        return;
-      bar.classList.toggle("is-expanded", open);
-      barToggle.setAttribute("aria-expanded", open ? "true" : "false");
-      if (morePop)
-        morePop.hidden = !open;
-    }
-    if (barToggle) {
-      barToggle.addEventListener("click", (e) => {
-        e.stopPropagation();
-        setBarExpanded(morePop ? Boolean(morePop.hidden) : !(bar && bar.classList.contains("is-expanded")));
-      });
-      const moreQuotaBtn = $("#g-more-quota");
-      if (moreQuotaBtn) {
-        moreQuotaBtn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          setBarExpanded(false);
-          openSheet("quota");
-        });
-      }
-      const moreDirBtn = $("#g-more-directives");
-      if (moreDirBtn) {
-        moreDirBtn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          setBarExpanded(false);
-          openSheet("directives");
-        });
-      }
-      const moreCapBtn = $("#g-more-cap");
-      if (moreCapBtn) {
-        moreCapBtn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          setBarExpanded(false);
-          openCapPopover();
-        });
-      }
-      const moreHostBtn = $("#g-more-host");
-      if (moreHostBtn) {
-        moreHostBtn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          setBarExpanded(false);
-          const hb = $("#g-host .g-host-btn");
-          if (hb)
-            hb.click();
-        });
-      }
-      document.addEventListener("click", (e) => {
-        if (morePop && morePop.hidden)
-          return;
-        if (!morePop && !(bar && bar.classList.contains("is-expanded")))
-          return;
-        if (moreWrap && moreWrap.contains(e.target))
-          return;
-        setBarExpanded(false);
-      });
-      document.addEventListener("keydown", (e) => {
-        if (e.key === "Escape" && morePop && !morePop.hidden) {
-          e.preventDefault();
-          setBarExpanded(false);
-          barToggle.focus();
-        }
-      });
-    }
-    const mobileMQ = matchMedia("(max-width: 780px)");
-    let baselineHeight = window.innerHeight;
-    let lastWidth = window.innerWidth;
-    function syncMobileViewport() {
-      if (!mobileMQ.matches) {
-        document.body.style.removeProperty("--g-vh");
-        document.body.classList.remove("g-kbd");
-        setBarExpanded(false);
-        return;
-      }
-      const vv = window.visualViewport;
-      const h = vv ? Math.round(vv.height) : window.innerHeight;
-      if (window.innerWidth !== lastWidth) {
-        lastWidth = window.innerWidth;
-        baselineHeight = h;
-      } else if (h > baselineHeight) {
-        baselineHeight = h;
-      }
-      document.body.style.setProperty("--g-vh", h + "px");
-      const focused = document.activeElement === input;
-      const kbdOpen = focused && (baselineHeight - h > 120 || window.innerHeight - h > 120 || h <= 500);
-      const wasOpen = document.body.classList.contains("g-kbd");
-      document.body.classList.toggle("g-kbd", kbdOpen);
-      if (kbdOpen) {
-        setBarExpanded(false);
-        if (vv && vv.offsetTop > 0)
-          window.scrollTo(0, 0);
-        if (!wasOpen)
-          scrollBottom(true);
-      }
-    }
-    if (window.visualViewport) {
-      window.visualViewport.addEventListener("resize", syncMobileViewport);
-      window.visualViewport.addEventListener("scroll", syncMobileViewport);
-    }
-    window.addEventListener("resize", syncMobileViewport);
-    input.addEventListener("focus", () => {
-      if (mobileMQ.matches) {
-        const stick = nearBottom();
-        setTimeout(() => {
-          syncMobileViewport();
-          if (stick)
-            scrollBottom(true);
-        }, 80);
-      }
-    });
-    input.addEventListener("blur", () => {
-      if (mobileMQ.matches)
-        setTimeout(syncMobileViewport, 120);
-    });
-    syncMobileViewport();
-    const mic = $("#dictate");
-    if (composer.dataset.dictation && mic && window.dictation) {
-      window.dictation({
-        text: input,
-        tokenPath: composer.dataset.dictation,
-        mic,
-        row: $("#g-actions"),
-        label: () => "Send",
-        send: () => send(),
-        warn: (msg) => toast(msg, true),
-        active: () => !sending && ($("#g-cap-pop")?.hidden ?? true) && !S.focus && !$(".g-lightbox") && root?.dataset.tab === "chat"
-      });
-    }
-    document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") {
-        if ($("#g-file-modal")) {
-          closeFileViewer();
-          return;
-        }
-        const lb = $(".g-lightbox");
-        if (lb) {
-          lb.remove();
-          return;
-        }
-        if (root && root.dataset.sheet) {
-          closeSheet();
-          return;
-        }
-        const endDlg = $("#g-end-dialog");
-        if (endDlg && !endDlg.hidden) {
-          closeEndDialog(true);
-          return;
-        }
-        const pickerPop = $("#g-picker-pop");
-        if (pickerPop && !pickerPop.hidden) {
-          closePicker(true);
-          return;
-        }
-        const capPop = $("#g-cap-pop");
-        if (capPop && !capPop.hidden) {
-          closeCapPopover(true);
-          return;
-        }
-        const fPop = $("#g-focus-more-pop");
-        if (fPop && !fPop.hidden) {
-          closeFocusMenu();
-          return;
-        }
-        const target = e.target;
-        if (S.focus && !(target && typeof target.closest === "function" && target.closest(".g-box"))) {
-          closeFocus();
-          return;
-        }
-      }
-      if (e.key === "/" && !isArchived() && (document.activeElement === document.body || !document.activeElement)) {
-        e.preventDefault();
-        input.focus();
-      }
-    });
-    setInterval(tickTimes, 1000);
-    document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "hidden") {
-        S.hiddenAt = Date.now();
-        return;
-      }
-      const stale = S.hiddenAt && Date.now() - S.hiddenAt > 1e4;
-      S.hiddenAt = 0;
-      if (!S.es || S.es.readyState === 2 || stale) {
-        connect(S.lastEventId);
-      }
-      reconcileThread();
-    });
-    window.addEventListener("online", () => {
-      if (!S.es || S.es.readyState === 2) {
-        S.reconnectDelay = 1000;
-        connect(S.lastEventId);
-      }
-    });
-    window.addEventListener("pageshow", (e) => {
-      if (e && e.persisted) {
-        connect(S.lastEventId);
+    const qs = resumeId ? `?lastEventId=${encodeURIComponent(resumeId)}` : "";
+    const es = new EventSource(`/api/grimm/sessions/${S.id}/stream${qs}`);
+    S.es = es;
+    const hdrBar = $(".g-bar");
+    const track = (e) => {
+      const me = e;
+      if (me && me.lastEventId)
+        S.lastEventId = me.lastEventId;
+    };
+    let openedOnce = false;
+    es.onopen = () => {
+      S.reconnectDelay = 1000;
+      if (hdrBar)
+        hdrBar.classList.remove("is-disconnected");
+      if (openedOnce || resumeId && S.items.size > 0) {
         reconcileThread();
       }
+      openedOnce = true;
+    };
+    es.onerror = () => {
+      if (S.es !== es)
+        return;
+      if (hdrBar)
+        hdrBar.classList.add("is-disconnected");
+      if (es.readyState === 2) {
+        scheduleReconnect();
+      }
+    };
+    es.addEventListener("state", (e) => {
+      track(e);
+      const d = JSON.parse(e.data);
+      const was = S.session.manager_state;
+      const wasWorking = was === "working" || was === "starting" || S.optimisticWorking;
+      const before = knownNames().join(",");
+      const beforeBase = S.session.worktree || S.session.repo || "";
+      S.session = d.session;
+      S.workers = d.workers;
+      S.directives = d.directives;
+      S.quota = d.quota;
+      const afterBase = S.session.worktree || S.session.repo || "";
+      if (S.optimisticWorking) {
+        if (S.session.manager_state === "working" || S.session.manager_state === "starting" || !isSending() && S.optimistic.size === 0) {
+          S.optimisticWorking = false;
+        }
+      }
+      if (knownNames().join(",") !== before || afterBase !== beforeBase) {
+        rerenderNamedItems();
+        if (afterBase !== beforeBase && S.bus.length)
+          rerenderBus();
+      }
+      renderSession();
+      renderTeam();
+      renderQuota();
+      renderDirectives();
+      renderFleet();
+      if (was !== S.session.manager_state)
+        upsertItems([], false);
+      if (wasWorking && !managerWorking()) {
+        flushAllMarkdown();
+        reconcileThread();
+      }
+      S.gotState = true;
+      finishInitialPin();
     });
-    if (matchMedia("(max-width: 780px)").matches)
-      input.placeholder = "Message Grimm…";
-    syncComposerState();
-    connect();
-    if (!matchMedia("(pointer: coarse)").matches && !isArchived())
-      input.focus();
+    es.addEventListener("thread", (e) => {
+      track(e);
+      const d = JSON.parse(e.data);
+      if (d.items && d.items.length || d.reset) {
+        upsertItems(d.items || [], d.reset);
+        if (d.reset) {
+          S.older = !!d.more;
+          const olderBtn = $("#g-older");
+          if (olderBtn)
+            olderBtn.hidden = !S.older;
+        }
+      }
+      if (d.deltas && d.deltas.length) {
+        applyDeltas(d.deltas);
+      }
+      S.gotThread = true;
+      finishInitialPin();
+    });
+    es.addEventListener("bus", (e) => {
+      track(e);
+      const d = JSON.parse(e.data);
+      addBus(d.items || []);
+    });
+    es.addEventListener("activity", track);
+    es.addEventListener("workflow_runs", (e) => {
+      track(e);
+      const runs = JSON.parse(e.data).items || [];
+      if (window.grimmRuns)
+        window.grimmRuns.update(runs);
+      fleetSetRuns(runs);
+    });
+    es.addEventListener("host_resources", (e) => {
+      track(e);
+      document.dispatchEvent(new CustomEvent("grimm:host-resources", { detail: JSON.parse(e.data) }));
+    });
   }
+
+  // internal/web/ts/grimm/newsession.ts
   function bindNew() {
     const form = $("#g-new");
     if (!form)
@@ -3657,401 +4829,209 @@ ${d.text}`))
       }
     });
   }
-  var fileReqSeq = 0;
-  var fileBlobURLs = [];
-  function revokeFileBlobURLs() {
-    for (const u of fileBlobURLs) {
-      try {
-        URL.revokeObjectURL(u);
-      } catch (_) {}
-    }
-    fileBlobURLs = [];
-  }
-  function closeFileViewer() {
-    fileReqSeq++;
-    revokeFileBlobURLs();
-    $("#g-file-modal")?.remove();
-  }
-  function fileResultToBytes(res) {
-    if (res.encoding === "base64") {
-      const bin = atob(res.content || "");
-      const out = new Uint8Array(new ArrayBuffer(bin.length));
-      for (let i = 0;i < bin.length; i++)
-        out[i] = bin.charCodeAt(i);
-      return out;
-    }
-    const encoded = new TextEncoder().encode(res.content || "");
-    const out = new Uint8Array(new ArrayBuffer(encoded.byteLength));
-    out.set(encoded);
-    return out;
-  }
-  function makeFileBlobURL(bytes, type) {
-    const u = URL.createObjectURL(new Blob([bytes], { type }));
-    fileBlobURLs.push(u);
-    return u;
-  }
-  async function pollReadFileCommand(cmdID, seq, modal) {
-    const deadline = Date.now() + 15000;
-    while (Date.now() < deadline) {
-      if (seq !== fileReqSeq || !document.body.contains(modal))
-        return null;
-      const rows = await sql(`SELECT status, result, error FROM commands WHERE id = '${cmdID}'`);
-      if (seq !== fileReqSeq || !document.body.contains(modal))
-        return null;
-      const firstRow = rows[0] || [];
-      const status = firstRow[0];
-      const result = firstRow[1];
-      const cmdErr = firstRow[2];
-      if (status === "succeeded")
-        return result || {};
-      if (status === "failed" || status === "expired") {
-        const msg = String(cmdErr || status).trim();
-        if (/unknown command kind/i.test(msg))
-          throw new Error("this host needs an updated intelligence agent to open files");
-        throw new Error(msg || "could not read file");
-      }
-      await new Promise((r) => setTimeout(r, 150));
-    }
-    throw new Error(`timed out waiting for ${S.session.host || "the host"} to read the file`);
-  }
-  async function openFileViewer(filePath, hash) {
-    closeFileViewer();
-    const seq = fileReqSeq;
-    const name = filePath.split("/").pop() || filePath;
-    const modal = el("div", "g-file-modal", `
-    <div class="g-file-dialog" role="dialog" aria-modal="true" aria-label="${esc(name)}">
-      <div class="g-file-head">
-        <div class="g-file-title">
-          <div class="g-file-name">${esc(name)}</div>
-          <div class="g-file-path" title="${esc(filePath)}">${esc(filePath)}</div>
-        </div>
-        <div class="g-file-tools">
-          <span class="g-file-meta" id="g-file-meta"></span>
-          <button type="button" class="btn sm ghost" id="g-file-toggle" hidden>Raw</button>
-          <button type="button" class="btn sm ghost" id="g-file-copy" title="Copy full path">Copy path</button>
-          <a class="btn sm ghost" id="g-file-raw" target="_blank" rel="noopener noreferrer" hidden>Open raw</a>
-          <a class="btn sm ghost" id="g-file-dl" download="${esc(name)}" hidden>Download</a>
-          <button type="button" class="g-icon" id="g-file-close" aria-label="Close file viewer" title="Close (Esc)">×</button>
-        </div>
-      </div>
-      <div class="g-file-body" id="g-file-body"><p class="muted">Loading ${esc(name)}…</p></div>
-    </div>`);
-    modal.id = "g-file-modal";
-    modal.addEventListener("click", (e) => {
-      if (e.target === modal)
-        closeFileViewer();
-    });
-    $("#g-file-close", modal)?.addEventListener("click", closeFileViewer);
-    $("#g-file-copy", modal)?.addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText(filePath);
-        toast("Copied file path.");
-      } catch (_) {
-        toast("Could not copy path.", true);
-      }
-    });
-    document.body.append(modal);
-    $("#g-file-close", modal)?.focus();
-    const body = $("#g-file-body", modal);
-    const meta = $("#g-file-meta", modal);
-    const toggle = $("#g-file-toggle", modal);
-    const rawLink = $("#g-file-raw", modal);
-    const dlLink = $("#g-file-dl", modal);
-    if (!body)
+
+  // internal/web/ts/grimm.ts
+  window.grimmMd = md;
+  function tickTimes() {
+    renderSession();
+    fleetTick();
+    const roster = $("#g-roster");
+    if (!roster)
       return;
-    try {
-      const req = await api("POST", `/api/grimm/sessions/${encodeURIComponent(S.id)}/read-file`, { path: filePath });
-      if (seq !== fileReqSeq || !document.body.contains(modal))
+    for (const span of $$(".g-since[data-since]", roster)) {
+      const t = since(span.dataset.since);
+      if (span.textContent !== t)
+        span.textContent = t;
+    }
+  }
+  function bindSession() {
+    const composer = $("#g-composer");
+    const input = $("#g-input");
+    const picker = $("#g-attach-picker");
+    if (!composer || !input || !picker)
+      return;
+    bindComposer(composer, input, picker);
+    bindThread();
+    bindHeader();
+    bindEndDialog();
+    bindPanels();
+    bindFocus();
+    bindBus();
+    bindTabs();
+    bindFleet(() => openSheet("quota"));
+    const phoneMQ = matchMedia(PHONE_MQ);
+    if (phoneMQ && typeof phoneMQ.addEventListener === "function")
+      phoneMQ.addEventListener("change", () => refilterChat());
+    document.addEventListener("click", (e) => {
+      const target = e.target;
+      if (!target || typeof target.closest !== "function")
         return;
-      const cmdId = typeof req.commandId === "string" ? req.commandId : "";
-      if (!cmdId || !/^[0-9a-f-]{36}$/.test(cmdId))
-        throw new Error("unexpected response from server");
-      const res = await pollReadFileCommand(cmdId, seq, modal);
-      if (!res || seq !== fileReqSeq || !document.body.contains(modal))
+      const fileLink = target.closest("a.g-file-link");
+      if (fileLink && fileLink.dataset.filePath) {
+        e.preventDefault();
+        openFileViewer(fileLink.dataset.filePath, fileLink.dataset.fileHash || "");
         return;
-      const fileName = typeof req.name === "string" && req.name || name;
-      if (meta)
-        meta.textContent = formatBytes(res.size);
-      const mt = String(res.mediaType || "").toLowerCase();
-      const isMD = mt.startsWith("text/markdown") || /\.(md|markdown|mdx)$/i.test(fileName);
-      const isRasterImg = /^image\/(png|jpeg|gif|webp)\b/.test(mt) && res.encoding === "base64";
-      const range = parseLineRange(hash);
-      const bytes = fileResultToBytes(res);
-      const rawURL = makeFileBlobURL(bytes, safeRawBlobType(res.mediaType));
-      const dlURL = makeFileBlobURL(bytes, "application/octet-stream");
-      if (rawLink) {
-        rawLink.href = rawURL;
-        rawLink.hidden = false;
       }
-      if (dlLink) {
-        dlLink.href = dlURL;
-        dlLink.download = fileName;
-        dlLink.hidden = false;
+      const chip = target.closest(".g-wchip, .g-card, .g-fl-open");
+      if (chip && chip.dataset.worker) {
+        e.preventDefault();
+        openFocus(chip.dataset.worker);
       }
-      if (isRasterImg) {
-        const img = el("img", "g-file-img");
-        img.src = rawURL;
-        img.alt = fileName;
-        body.innerHTML = "";
-        body.append(img);
-      } else if (res.encoding === "utf-8") {
-        if (isMD && toggle) {
-          let showRaw = !!range;
-          const draw = () => {
-            toggle.textContent = showRaw ? "Rendered" : "Raw";
-            body.innerHTML = showRaw ? renderCodeLines(res.content, range) : `<div class="g-md g-file-md">${md(res.content, knownNames())}</div>`;
-          };
-          toggle.hidden = false;
-          toggle.addEventListener("click", () => {
-            showRaw = !showRaw;
-            draw();
-          });
-          draw();
-        } else {
-          body.innerHTML = renderCodeLines(res.content, range);
-        }
-        if (range) {
-          const target = body.querySelector(`.g-fline[data-line="${range.start}"]`);
-          if (target)
-            target.scrollIntoView({ block: "center" });
-        }
-      } else {
-        body.innerHTML = `<div class="g-file-binary"><p>Binary file (${esc(res.mediaType || "application/octet-stream")}, ${esc(formatBytes(res.size))}).</p><p><a class="btn sm primary" href="${esc(dlURL)}" download="${esc(fileName)}">Download ${esc(fileName)}</a> <a class="btn sm ghost" href="${esc(rawURL)}" target="_blank" rel="noopener noreferrer">Open in new tab</a></p></div>`;
+    });
+    document.addEventListener("keydown", (e) => {
+      const target = e.target;
+      const card = target && typeof target.closest === "function" ? target.closest(".g-card") : null;
+      if (card && card.dataset.worker && (e.key === "Enter" || e.key === " ")) {
+        e.preventDefault();
+        openFocus(card.dataset.worker);
       }
-    } catch (err) {
-      if (seq !== fileReqSeq || !document.body.contains(modal))
+    });
+    const mobileMQ = matchMedia(PHONE_MQ);
+    let baselineHeight = window.innerHeight;
+    let lastWidth = window.innerWidth;
+    function syncMobileViewport() {
+      if (!mobileMQ.matches) {
+        document.body.style.removeProperty("--g-vh");
+        document.body.classList.remove("g-kbd");
+        setBarExpanded(false);
         return;
-      body.innerHTML = `<div class="g-file-err" role="alert"><p><b>Could not open file:</b> ${esc(errMsg(err))}</p><p class="muted small"><code>${esc(filePath)}</code></p></div>`;
-    }
-  }
-  var pushState = {
-    subId: (() => {
-      try {
-        return localStorage.getItem("intelligence.pushSubId") || "";
-      } catch {
-        return "";
       }
-    })(),
-    jumpedHash: "",
-    timer: null,
-    bound: false
-  };
-  function getDeviceID() {
-    try {
-      let id = localStorage.getItem("intelligence.deviceId");
-      if (!id) {
-        id = crypto?.randomUUID ? crypto.randomUUID() : "dev-" + Math.random().toString(36).slice(2) + Date.now().toString(36);
-        localStorage.setItem("intelligence.deviceId", id);
+      const vv = window.visualViewport;
+      const h = vv ? Math.round(vv.height) : window.innerHeight;
+      if (window.innerWidth !== lastWidth) {
+        lastWidth = window.innerWidth;
+        baselineHeight = h;
+      } else if (h > baselineHeight) {
+        baselineHeight = h;
       }
-      return id;
-    } catch {
-      return "";
+      document.body.style.setProperty("--g-vh", h + "px");
+      const focused = document.activeElement === input;
+      const kbdOpen = focused && (baselineHeight - h > 120 || window.innerHeight - h > 120 || h <= 500);
+      const wasOpen = document.body.classList.contains("g-kbd");
+      document.body.classList.toggle("g-kbd", kbdOpen);
+      if (kbdOpen) {
+        setBarExpanded(false);
+        if (vv && vv.offsetTop > 0)
+          window.scrollTo(0, 0);
+        if (!wasOpen)
+          scrollBottom(true);
+      }
     }
-  }
-  function isIOSPhone() {
-    const ua = typeof navigator !== "undefined" && navigator.userAgent || "";
-    return /iPhone|iPod/i.test(ua);
-  }
-  function isStandalonePWA() {
-    try {
-      return typeof window !== "undefined" && !!window.matchMedia && window.matchMedia("(display-mode: standalone)").matches || typeof navigator !== "undefined" && navigator.standalone === true;
-    } catch {
-      return false;
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener("resize", syncMobileViewport);
+      window.visualViewport.addEventListener("scroll", syncMobileViewport);
     }
-  }
-  function isPhoneClient() {
-    const ua = typeof navigator !== "undefined" && navigator.userAgent || "";
-    if (/iPad/i.test(ua))
-      return false;
-    if (/iPhone|iPod/i.test(ua))
-      return true;
-    if (/Android/i.test(ua) && /Mobile/i.test(ua))
-      return true;
-    if (isStandalonePWA() && typeof window !== "undefined" && window.innerWidth <= 640)
-      return true;
-    return false;
-  }
-  function b64ToBytes(str) {
-    const pad = "=".repeat((4 - str.length % 4) % 4);
-    const bin = atob((str + pad).replace(/-/g, "+").replace(/_/g, "/"));
-    const bytes = new Uint8Array(new ArrayBuffer(bin.length));
-    for (let i = 0;i < bin.length; i++)
-      bytes[i] = bin.charCodeAt(i);
-    return bytes;
-  }
-  function scrollToHashTarget() {
-    const h = typeof location !== "undefined" && location.hash || "";
-    if (!h.startsWith("#item-") || pushState.jumpedHash === h)
-      return false;
-    const targetId = decodeURIComponent(h.slice("#item-".length));
-    const node = S.nodes.get(targetId);
-    if (!node)
-      return false;
-    pushState.jumpedHash = h;
-    requestAnimationFrame(() => {
-      node.scrollIntoView({ block: "center" });
-      node.classList.add("g-jump-highlight");
-      setTimeout(() => node.classList.remove("g-jump-highlight"), 2500);
+    window.addEventListener("resize", syncMobileViewport);
+    input.addEventListener("focus", () => {
+      if (mobileMQ.matches) {
+        const stick = nearBottom();
+        setTimeout(() => {
+          syncMobileViewport();
+          if (stick)
+            scrollBottom(true);
+        }, 80);
+      }
     });
-    return true;
-  }
-  if (typeof window !== "undefined" && window.addEventListener) {
-    window.addEventListener("hashchange", () => {
-      pushState.jumpedHash = "";
-      scrollToHashTarget();
+    input.addEventListener("blur", () => {
+      if (mobileMQ.matches)
+        setTimeout(syncMobileViewport, 120);
     });
-  }
-  function sendPresence(visible, focused, keepalive) {
-    if (!S.id || !pushState.subId)
-      return;
-    const body = JSON.stringify({ subscriptionId: pushState.subId, visible: !!visible, focused: !!focused });
-    fetch(`/api/grimm/sessions/${S.id}/presence`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body,
-      keepalive: !!keepalive
-    }).catch(() => {});
-  }
-  function startPresenceHeartbeat() {
-    if (!S.id || !pushState.subId)
-      return;
-    if (pushState.timer)
-      clearInterval(pushState.timer);
-    const report = (keepalive) => {
-      const vis = document.visibilityState === "visible";
-      sendPresence(vis, vis && document.hasFocus(), keepalive);
-    };
-    report(false);
-    pushState.timer = setInterval(() => {
-      if (document.visibilityState === "visible")
-        report(false);
-    }, 15000);
-    if (!pushState.bound) {
-      pushState.bound = true;
-      document.addEventListener("visibilitychange", () => report(document.visibilityState !== "visible"));
-      window.addEventListener("focus", () => report(false));
-      window.addEventListener("blur", () => report(false));
-      window.addEventListener("pagehide", () => sendPresence(false, false, true));
-    }
-  }
-  async function syncPushSubscription(sub) {
-    if (!sub)
-      return "";
-    const payload = sub.toJSON();
-    if (!payload || !payload.endpoint || !payload.keys)
-      return "";
-    const res = await fetch("/api/push-subscriptions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ endpoint: payload.endpoint, keys: payload.keys })
-    });
-    if (!res.ok)
-      return "";
-    const data = await res.json();
-    if (data && data.id) {
-      pushState.subId = data.id;
-      try {
-        localStorage.setItem("intelligence.pushSubId", data.id);
-      } catch {}
-      startPresenceHeartbeat();
-      return data.id;
-    }
-    return "";
-  }
-  function renderPhonePushPrompt(mode, vapidKey) {
-    const center = $("#g-center");
-    if (!center)
-      return;
-    let banner = $("#g-push-prompt");
-    if (!banner) {
-      banner = el("div", "g-push-prompt");
-      banner.id = "g-push-prompt";
-      center.prepend(banner);
-    }
-    banner.hidden = false;
-    if (mode === "ios-a2hs") {
-      banner.innerHTML = `<div class="g-push-prompt-text"><strong>Get notified when Grimm replies</strong><span>On iPhone, tap Share → <b>Add to Home Screen</b> first, then open Intelligence from your Home Screen to enable notifications.</span></div><div class="g-push-prompt-actions"><button type="button" class="btn sm ghost" id="g-push-dismiss">Dismiss</button></div>`;
-    } else {
-      banner.innerHTML = `<div class="g-push-prompt-text"><strong>Get notified when Grimm replies</strong><span>Notify this phone when Grimm finishes a reply or needs your approval for chats you start here.</span></div><div class="g-push-prompt-actions"><button type="button" class="btn sm primary" id="g-push-enable">Enable notifications</button><button type="button" class="btn sm ghost" id="g-push-dismiss">Dismiss</button></div>`;
-    }
-    $("#g-push-dismiss", banner)?.addEventListener("click", () => {
-      if (banner)
-        banner.hidden = true;
-      try {
-        sessionStorage.setItem("intelligence.pushPromptDismissed", "1");
-      } catch {}
-    });
-    const enableBtn = $("#g-push-enable", banner);
-    if (enableBtn) {
-      enableBtn.addEventListener("click", async () => {
-        enableBtn.disabled = true;
-        enableBtn.textContent = "Enabling…";
-        try {
-          const perm = await Notification.requestPermission();
-          if (perm !== "granted") {
-            enableBtn.disabled = false;
-            enableBtn.textContent = "Enable notifications";
-            toast("Notification permission was not granted.", true);
-            return;
-          }
-          const reg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
-          await navigator.serviceWorker.ready;
-          const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(vapidKey) });
-          const id = await syncPushSubscription(sub);
-          if (!id)
-            throw new Error("Could not save push subscription.");
-          if (banner)
-            banner.hidden = true;
-          toast("Notifications enabled for this phone.");
-        } catch (err) {
-          enableBtn.disabled = false;
-          enableBtn.textContent = "Enable notifications";
-          toast("Could not enable notifications: " + errMsg(err), true);
-        }
+    syncMobileViewport();
+    const mic = $("#dictate");
+    if (composer.dataset.dictation && mic && window.dictation) {
+      window.dictation({
+        text: input,
+        tokenPath: composer.dataset.dictation,
+        mic,
+        row: $("#g-actions"),
+        label: () => "Send",
+        send: () => send(),
+        warn: (msg) => toast(msg, true),
+        active: () => !isSending() && ($("#g-cap-pop")?.hidden ?? true) && !S.focus && !$(".g-lightbox") && root?.dataset.tab === "chat"
       });
     }
-  }
-  function isAndroidNativeApp() {
-    const ua = typeof navigator !== "undefined" && navigator.userAgent || "";
-    return /IntelligenceAndroid\//i.test(ua);
-  }
-  async function initGrimmPush() {
-    if (!root || !S.id || typeof navigator === "undefined" || typeof window === "undefined")
-      return;
-    if (isAndroidNativeApp())
-      return;
-    const vapidKey = root.dataset?.vapid || "";
-    const phoneNotifyOn = root.dataset?.phoneNotify !== "false";
-    const dismissed = (() => {
-      try {
-        return sessionStorage.getItem("intelligence.pushPromptDismissed") === "1";
-      } catch {
-        return false;
-      }
-    })();
-    if ("serviceWorker" in navigator && "PushManager" in window && vapidKey) {
-      try {
-        const reg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
-        await navigator.serviceWorker.ready;
-        const existing = await reg.pushManager.getSubscription();
-        if (existing) {
-          await syncPushSubscription(existing);
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        if ($("#g-file-modal")) {
+          closeFileViewer();
           return;
         }
-        if (isPhoneClient() && phoneNotifyOn && !dismissed && "Notification" in window && Notification.permission !== "denied") {
-          renderPhonePushPrompt("enable", vapidKey);
+        const lb = $(".g-lightbox");
+        if (lb) {
+          lb.remove();
+          return;
         }
+        if (root && root.dataset.sheet) {
+          closeSheet();
+          return;
+        }
+        const endDlg = $("#g-end-dialog");
+        if (endDlg && !endDlg.hidden) {
+          closeEndDialog(true);
+          return;
+        }
+        const pickerPop = $("#g-picker-pop");
+        if (pickerPop && !pickerPop.hidden) {
+          closePicker(true);
+          return;
+        }
+        const capPop = $("#g-cap-pop");
+        if (capPop && !capPop.hidden) {
+          closeCapPopover(true);
+          return;
+        }
+        const fPop = $("#g-focus-more-pop");
+        if (fPop && !fPop.hidden) {
+          closeFocusMenu();
+          return;
+        }
+        const target = e.target;
+        if (S.focus && !(target && typeof target.closest === "function" && target.closest(".g-box"))) {
+          closeFocus();
+          return;
+        }
+      }
+      if (e.key === "/" && !isArchived() && (document.activeElement === document.body || !document.activeElement)) {
+        e.preventDefault();
+        input.focus();
+      }
+    });
+    setInterval(tickTimes, 1000);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") {
+        S.hiddenAt = Date.now();
         return;
-      } catch {}
-    }
-    if (isPhoneClient() && isIOSPhone() && !isStandalonePWA() && vapidKey && phoneNotifyOn && !dismissed) {
-      renderPhonePushPrompt("ios-a2hs", vapidKey);
-    }
+      }
+      const stale = S.hiddenAt && Date.now() - S.hiddenAt > 1e4;
+      S.hiddenAt = 0;
+      if (!S.es || S.es.readyState === 2 || stale) {
+        connect(S.lastEventId);
+      }
+      reconcileThread();
+    });
+    window.addEventListener("online", () => {
+      if (!S.es || S.es.readyState === 2) {
+        S.reconnectDelay = 1000;
+        connect(S.lastEventId);
+      }
+    });
+    window.addEventListener("pageshow", (e) => {
+      if (e && e.persisted) {
+        connect(S.lastEventId);
+        reconcileThread();
+      }
+    });
+    if (matchMedia("(max-width: 780px)").matches)
+      input.placeholder = "Message Grimm…";
+    syncComposerState();
+    connect();
+    if (!matchMedia("(pointer: coarse)").matches && !isArchived())
+      input.focus();
   }
   if (root) {
     bindSession();
     initGrimmPush();
   } else
     bindNew();
-  window.grimmLabels = { describeTool, grimmCalls, md, statusHTML, parseFileURL, resolveRelativePath, cleanUpdateBody, safeRawBlobType, isPhoneClient, isIOSPhone, isStandalonePWA, openFocus, setFocusTab, liveChildrenOf, subtreeOf, workerNode };
+  window.grimmLabels = { describeTool, grimmCalls, md, statusHTML, parseFileURL, resolveRelativePath, cleanUpdateBody, safeRawBlobType, isPhoneClient, isIOSPhone, isStandalonePWA, openFocus, setFocusTab, liveChildrenOf, subtreeOf, workerNode, setTab };
 })();
