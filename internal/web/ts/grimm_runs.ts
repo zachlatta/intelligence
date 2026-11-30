@@ -167,7 +167,7 @@ function shortRepo(repo: string | undefined): string {
 }
 
 function querySQL(sql: string): Promise<unknown[]> {
-  return querySQLRows(sql);
+  return querySQLRows(sql, { redirectOnUnauthorized: true });
 }
 
 function loadHostCatalog(): Promise<HostCatalog> {

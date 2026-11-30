@@ -52,7 +52,9 @@ export async function fetchJSON<TRes = void, TReq = unknown>(
 
   const r = await fetch(path, init);
   if (r.status === 401 && opts.redirectOnUnauthorized) {
-    location.href = "/login?next=" + encodeURIComponent(location.pathname);
+    if (location.pathname !== "/login") {
+      location.href = "/login?next=" + encodeURIComponent(location.pathname);
+    }
     throw new APIError("signed out", 401, r.statusText ?? "", null);
   }
 
@@ -103,7 +105,7 @@ export async function querySQL(
 
 export async function querySQLRows(
   query: string,
-  opts: { limit?: number; signal?: AbortSignal } = {},
+  opts: { limit?: number; signal?: AbortSignal; redirectOnUnauthorized?: boolean } = {},
 ): Promise<unknown[][]> {
   const res = await querySQL(query, opts);
   return res.rows || [];

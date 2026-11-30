@@ -27,7 +27,9 @@
       init.signal = opts.signal;
     const r = await fetch(path, init);
     if (r.status === 401 && opts.redirectOnUnauthorized) {
-      location.href = "/login?next=" + encodeURIComponent(location.pathname);
+      if (location.pathname !== "/login") {
+        location.href = "/login?next=" + encodeURIComponent(location.pathname);
+      }
       throw new APIError("signed out", 401, r.statusText ?? "", null);
     }
     let rawText = "";
@@ -165,7 +167,7 @@
     return parts.length > 2 ? "…/" + parts.slice(-2).join("/") : s;
   }
   function querySQL2(sql) {
-    return querySQLRows(sql);
+    return querySQLRows(sql, { redirectOnUnauthorized: true });
   }
   function loadHostCatalog() {
     if (hostCatalog)
