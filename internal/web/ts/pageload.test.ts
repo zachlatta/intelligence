@@ -9,7 +9,7 @@ interface Posted {
   body: Record<string, unknown>;
 }
 
-async function runMode(mode: "load" | "complete" | "loading" | "signedout"): Promise<Posted[]> {
+async function runMode(mode: "load" | "complete" | "complete-then-load" | "loading" | "signedout"): Promise<Posted[]> {
   const dom = installDom({
     url: "https://intelligence.test/workflow-runs/42?q=secret",
     html: mode === "signedout" ? "<body></body>" : '<body><nav class="topnav"></nav></body>',
@@ -52,8 +52,8 @@ async function runMode(mode: "load" | "complete" | "loading" | "signedout"): Pro
       return Promise.resolve({ ok: true });
     };
 
-    await loadTSModule("pageload.ts");
-    if (mode === "load") {
+    loadTSModule("pageload.ts");
+    if (mode === "load" || mode === "complete-then-load") {
       dom.window.dispatchEvent(new dom.window.Event("load"));
     }
     await tick(5);
@@ -87,6 +87,10 @@ describe("pageload.ts", () => {
 
   test("posts navigation timing immediately when document is already complete", async () => {
     expect(await runMode("complete")).toEqual(expected);
+  });
+
+  test("posts only once when document is already complete and load fires anyway", async () => {
+    expect(await runMode("complete-then-load")).toEqual(expected);
   });
 
   test("posts nothing while page is still loading", async () => {
