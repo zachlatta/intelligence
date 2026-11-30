@@ -85,7 +85,7 @@ func busPostData(to, kind, summary string, artifacts []string, body string) (bus
 		}
 		d.Artifacts = append(d.Artifacts, a)
 	}
-	wakesGrimm := to == ManagerName || (to == "all" && (kind == "question" || kind == "blocker"))
+	wakesGrimm := to == ManagerName || (to == "all" && urgentKind(kind))
 	if n := utf8.RuneCountInString(body); wakesGrimm && d.Summary == "" && n > MaxUnsummarizedPost {
 		return d, badRequest("this post to grimm is %d characters, over the %d that may go without a summary, and it was not posted. "+
 			"Add --summary \"<one line, at most %d characters>\": the manager's wakeup carries the summary and the full body stays on the bus (`%s show #N`). "+

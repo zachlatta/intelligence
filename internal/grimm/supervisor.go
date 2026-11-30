@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"time"
 
@@ -903,6 +904,9 @@ var keptKinds = []string{"result", "question", "blocker"}
 
 // urgentKinds are bus kinds that wake their recipient immediately, without waiting for debounce.
 var urgentKinds = []string{"question", "blocker"}
+
+// urgentKind reports whether a bus post of kind wakes its recipient without debounce.
+func urgentKind(kind string) bool { return slices.Contains(urgentKinds, kind) }
 
 func (s *Service) reconcileWorkers(ctx context.Context, tx pgx.Tx, sess Session) (bool, error) {
 	rows, err := tx.Query(ctx, `SELECT w.name, w.role, w.provider, w.model, w.status, w.agent_id, w.command_id::text,

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -630,7 +631,7 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 	out := fmt.Sprintf("posted #%d to %s", seq, to)
 	switch to {
 	case "all":
-		if sender != ManagerName && (kind == "question" || kind == "blocker") {
+		if sender != ManagerName && urgentKind(kind) {
 			if err := s.wakeKind(ctx, tx, sess, sender, kind, sender+" → all ("+kind+")",
 				wakeDetailTo(seq, sender, "all", kind, body, d)); err != nil {
 				return "", err
@@ -655,7 +656,7 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 			return "", badRequest("that is you")
 		}
 		// a sub-worker's result, question or blocker to an ancestor is news for it, batched like the manager's
-		if sender != ManagerName && (kind == "result" || kind == "question" || kind == "blocker") {
+		if sender != ManagerName && slices.Contains(keptKinds, kind) {
 			up, err := isDescendant(ctx, tx, sess.ID, w.Name, sender)
 			if err != nil {
 				return "", err
@@ -719,7 +720,7 @@ func (s *Service) postUp(ctx context.Context, tx pgx.Tx, sess Session, sender st
 	if err := s.wakeTo(ctx, tx, sess, w.Name, sender, kind, sender+" → "+w.Name+" ("+kind+")", detail); err != nil {
 		return "", err
 	}
-	if kind == "question" || kind == "blocker" {
+	if urgentKind(kind) {
 		line := d.Summary
 		if line == "" {
 			line = cut(oneLine(body), 200)
