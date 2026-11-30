@@ -6,6 +6,7 @@ import (
 )
 
 func TestClassifyRecognisesProviderLoginFailures(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name, provider, kind, text, code string
 	}{
@@ -35,6 +36,7 @@ func TestClassifyRecognisesProviderLoginFailures(t *testing.T) {
 // Agents talk about 401s and logins all the time (every file-share check says "anonymous GET 401").
 // Only the provider's own failure, as the whole message, counts.
 func TestClassifyIgnoresAgentsTalkingAboutAuth(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct{ provider, kind, text string }{
 		{"claude", "assistant_message", "All 4 uploads are verified: SHA-256 matches the local files, and an anonymous GET returns 401. Now drafting the reply to Sarah."},
 		{"claude", "assistant_message", "Access confirmed (anonymous visitors get a 401 \"Sign in with Hack Club\" page)."},
@@ -54,6 +56,7 @@ func TestClassifyIgnoresAgentsTalkingAboutAuth(t *testing.T) {
 }
 
 func TestMessageIsClippedToOneLine(t *testing.T) {
+	t.Parallel()
 	r, ok := Classify("claude", "assistant_message", "Not logged in · Please run /login\n\nsecond line")
 	if !ok {
 		t.Fatal("no match")
@@ -64,6 +67,7 @@ func TestMessageIsClippedToOneLine(t *testing.T) {
 }
 
 func TestMeterStatusSaysWhenALoginIsBroken(t *testing.T) {
+	t.Parallel()
 	for status, want := range map[string]string{"relogin_required": LoginExpired, "no_credentials": LoggedOut} {
 		r, ok := MeterStatus("claude", "cswap usage status: "+status)
 		if !ok || r.Code != want {

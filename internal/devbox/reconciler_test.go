@@ -882,6 +882,13 @@ func TestFailingWipeRespectsSpendCapAndHardCap(t *testing.T) {
 			}
 			if fp.DeleteCount(inst.ProviderInstanceID) > 0 && deletedAt.IsZero() {
 				deletedAt = now
+				// Once deleted, the 30s steps change nothing; one pass at the old loop's last step
+				// (+5h59m30s) still shows that nothing accrues after the delete.
+				now = t0.Add(6*time.Hour - 30*time.Second)
+				if err := rec.Reconcile(ctx); err != nil {
+					t.Fatal(err)
+				}
+				break
 			}
 		}
 		state, reason, wipeMethod, wipeAt, _, _, accrued := f.instanceRow(inst.ID)

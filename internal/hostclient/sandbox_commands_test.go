@@ -31,6 +31,7 @@ func (f *fakeSandboxRunner) ExecInteractive(_ context.Context, _ io.Reader, _, _
 }
 
 func TestParseSandboxCommands(t *testing.T) {
+	t.Parallel()
 	validCreate := `{"sessionId":"11111111-2222-3333-4444-555555555555","workspaceId":"ws-1","image":"intelligence-sandbox:latest"}`
 	if _, err := ParseCommand(SandboxCreateKind, json.RawMessage(validCreate)); err != nil {
 		t.Fatalf("ParseCommand valid sandbox_create: %v", err)
@@ -56,6 +57,7 @@ func TestParseSandboxCommands(t *testing.T) {
 }
 
 func TestExecuteSandboxCreateAndRemove(t *testing.T) {
+	t.Parallel()
 	workDir := t.TempDir()
 	runner := &fakeSandboxRunner{}
 	mgr := &sandbox.Manager{

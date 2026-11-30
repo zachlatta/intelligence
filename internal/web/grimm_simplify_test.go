@@ -17,11 +17,12 @@ import (
 )
 
 // TestGrimmSimplifiedChromeAndTabs verifies the simplified mobile-first chrome:
-// - Header folds status dot into #g-picker-btn (#g-picker-dot) and hides #g-pill on mobile
-// - Exactly 2 tabs (Chat, Team); Quota tab removed; Plans & Directives accessible via overflow menu
-// - Redundant activity feed (#g-feed) removed
-// - Worker focus has 2 tabs: Updates | Log
-// - Bus is visible on mobile (no display:none on .g-bus-panel) and hides system rows by default
+//   - Header folds status dot into #g-picker-btn (#g-picker-dot) and hides #g-pill on mobile
+//   - Phone tabs are Needs you, Fleet and Chat (Team folded into Fleet); Quota tab removed; Plans &
+//     Directives accessible via overflow menu
+//   - Redundant activity feed (#g-feed) removed
+//   - Worker focus has 2 tabs: Updates | Log
+//   - Bus is visible on mobile (no display:none on .g-bus-panel) and hides system rows by default
 func TestGrimmSimplifiedChromeAndTabs(t *testing.T) {
 	t.Parallel()
 	html := readWebFile(t, "grimm.html")
@@ -34,11 +35,14 @@ func TestGrimmSimplifiedChromeAndTabs(t *testing.T) {
 		t.Errorf("grimm.html should fold #g-picker-dot inside #g-picker-btn")
 	}
 
-	// Only 2 tabs: Chat and Team; no Quota tab.
+	// Phone tabs: Needs you, Fleet and Chat; no Quota or Team tab.
 	if strings.Contains(html, `data-tab="subs"`) {
 		t.Errorf("grimm.html should remove the Quota tab (data-tab=\"subs\")")
 	}
-	for _, want := range []string{`data-tab="chat"`, `data-tab="team"`} {
+	if strings.Contains(html, `data-tab="team"`) {
+		t.Errorf("grimm.html should fold the Team tab into Fleet")
+	}
+	for _, want := range []string{`data-tab="needs"`, `data-tab="fleet"`, `data-tab="chat"`} {
 		if !strings.Contains(html, want) {
 			t.Errorf("grimm.html missing tab %s", want)
 		}
@@ -94,161 +98,14 @@ func TestGrimmSimplifiedChromeAndTabs(t *testing.T) {
 // - worked-run collapsing logic groups consecutive reasoning + tool_call items
 func TestGrimmRichMarkdownAndHelpersJS(t *testing.T) {
 	t.Parallel()
-	node := requireNode(t)
-	script := `
-const assert = require("assert"), fs = require("fs"), vm = require("vm");
-const src = fs.readFileSync("dist/grimm.js", "utf8");
-const sandbox = {
-  window: { addEventListener() {}, matchMedia: () => ({ matches: false }) },
-  document: {
-    querySelector: () => null,
-    querySelectorAll: () => [],
-    addEventListener() {},
-    createElement: (t) => ({ tagName: t.toUpperCase(), className: "", innerHTML: "", dataset: {}, style: {}, append() {}, addEventListener() {} }),
-  },
-  navigator: { userAgent: "" },
-  location: { pathname: "/", hash: "" },
-  matchMedia: () => ({ matches: false }),
-  localStorage: { getItem: () => "", setItem() {} },
-  sessionStorage: { getItem: () => "", setItem() {}, removeItem() {} },
-  setInterval() {},
-  clearInterval() {},
-  setTimeout, clearTimeout,
-  console, Date, Map, Set, RegExp, URL, CSS: { escape: (s) => s },
-};
-sandbox.window.window = sandbox.window;
-vm.runInNewContext(src, sandbox);
-
-const L = sandbox.window.grimmLabels;
-assert.ok(L && typeof L.md === "function", "missing grimmLabels.md");
-assert.strictEqual(typeof L.cleanUpdateBody, "function", "missing grimmLabels.cleanUpdateBody");
-assert.strictEqual(typeof L.resolveRelativePath, "function", "missing grimmLabels.resolveRelativePath");
-
-// 1. Relative worktree paths resolve when worktree is provided.
-const rel = L.resolveRelativePath("work/notes/audit.md#L10-L20", "/w/app");
-assert.ok(rel && rel.path === "/w/app/work/notes/audit.md" && rel.hash === "#L10-L20", "unexpected rel: " + JSON.stringify(rel));
-assert.strictEqual(L.resolveRelativePath("../etc/passwd", "/w/app"), null, "must reject traversal");
-assert.strictEqual(L.resolveRelativePath("https://example.com/a.md", "/w/app"), null, "must ignore URLs");
-
-// 2. md() linkifies relative worktree paths inside inline code and prose when worktree is passed.
-const html = L.md("See ` + "`work/notes/audit.md`" + ` and ~~old~~\n\n---\n\nDone.", [], "/w/app");
-assert.ok(html.includes('class="g-file-link"'), "expected relative path to render as g-file-link: " + html);
-assert.ok(html.includes('data-file-path="/w/app/work/notes/audit.md"'), "expected full worktree path in data-file-path: " + html);
-assert.ok(html.includes("<del>old</del>"), "expected strikethrough <del>: " + html);
-assert.ok(html.includes("<hr>"), "expected horizontal rule <hr>: " + html);
-
-// 3. cleanUpdateBody strips manager wakeup boilerplate.
-const rawUpd = "[Grimm update] (from the system, not the human)\n\nWorker **apollo** finished:\n- Done\n\nReview the update and report back to the human.";
-const cleaned = L.cleanUpdateBody(rawUpd);
-assert.ok(!cleaned.includes("[Grimm update]"), "boilerplate header not stripped: " + cleaned);
-assert.ok(!cleaned.includes("Review the update"), "boilerplate footer not stripped: " + cleaned);
-assert.ok(cleaned.includes("Worker **apollo** finished:"), "body content lost: " + cleaned);
-
-console.log("ok");
-`
-	out, err := exec.Command(node, "-e", script).CombinedOutput()
-	if err != nil || strings.TrimSpace(string(out)) != "ok" {
-		t.Fatalf("grimm.js rich markdown/helper check failed: %v\n%s", err, out)
-	}
+	runBunTest(t, "ts/grimm.test.ts", "rich markdown")
 }
 
 // TestGrimmRunsRichMarkdownAndDedupeJS verifies that workflow done_summary and mid-run guidance
 // render through markdown, and that gw-msg-actions suppresses items already shown in #g-needs-tray.
 func TestGrimmRunsRichMarkdownAndDedupeJS(t *testing.T) {
 	t.Parallel()
-	node := requireNode(t)
-	script := `
-const assert = require("assert"), fs = require("fs"), vm = require("vm");
-const src = fs.readFileSync("dist/grimm_runs.js", "utf8");
-function makeNode(tag, cls) {
-  const children = [];
-  return {
-    tagName: (tag || "DIV").toUpperCase(),
-    className: cls || "",
-    dataset: {},
-    hidden: false,
-    innerHTML: "",
-    textContent: "",
-    children,
-    classList: {
-      add() {}, remove() {}, toggle() {},
-      contains: (c) => (cls || "").split(/\s+/).includes(c),
-    },
-    append(ch) { children.push(ch); },
-    addEventListener() {},
-    contains: () => false,
-    querySelector(sel) {
-      if (sel === ".gw-msg-actions") return children.find((c) => c.className.includes("gw-msg-actions")) || null;
-      return null;
-    },
-    querySelectorAll: () => [],
-  };
-}
-const trayEl = makeNode("section", "gw-tray");
-trayEl.id = "g-needs-tray";
-const sandbox = {
-  window: {
-    grimmMd: (t) => "<p>MD:" + t + "</p>",
-    matchMedia: () => ({ matches: false }),
-  },
-  CSS: { escape: (s) => s },
-  document: {
-    activeElement: null,
-    getElementById(id) {
-      if (id === "grimm") return { dataset: { session: "sess-1", secretsConfigured: "true" } };
-      if (id === "g-needs-tray") return trayEl;
-      return null;
-    },
-    createElement: (tag) => makeNode(tag),
-    querySelector: () => null,
-    querySelectorAll: () => [],
-  },
-  fetch: async () => ({ ok: true, status: 200, text: async () => "{}" }),
-  console, Date, Map, Set, Promise, encodeURIComponent,
-};
-sandbox.window.window = sandbox.window;
-vm.runInNewContext(src, sandbox);
-const api = sandbox.window.grimmRuns;
-
-// 1. done_summary and grimm_events guidance render through window.grimmMd.
-const doneRun = {
-  proposal_id: "11111111-1111-4111-8111-111111111111",
-  workflow_name: "Factory Task",
-  proposal_status: "applied",
-  run_id: "22222222-2222-4222-8222-222222222222",
-  run_status: "succeeded",
-  done_summary: "**All green** — see audit.md",
-  grimm_events: [{ kind: "input", text: "Use **markdown** here", at: "2026-11-29T01:00:00Z" }],
-};
-api.update([doneRun]);
-const card = api.renderCard({ item_id: "m1", kind: "workflow_request", data: { proposalId: doneRun.proposal_id } });
-assert.ok(card.innerHTML.includes("<p>MD:**All green** — see audit.md</p>"), "done_summary should render via grimmMd: " + card.innerHTML);
-assert.ok(card.innerHTML.includes("<p>MD:Use **markdown** here</p>"), "grimm_events guidance should render via grimmMd: " + card.innerHTML);
-
-// 2. Deduplication: pending proposal already in #g-needs-tray is suppressed from gw-msg-actions.
-const pending = {
-  proposal_id: "f115fabe-1111-4111-8111-111111111111",
-  workflow_name: "Factory Task",
-  proposal_status: "pending",
-  summary: "Pending proposal",
-  created_at: "2026-11-29T01:00:00Z",
-};
-api.update([pending]);
-assert.strictEqual(trayEl.hidden, false, "tray should be visible");
-const msgNode = makeNode("div", "g-msg grimm");
-msgNode.dataset.id = "t1.5";
-const slot = makeNode("div", "gw-msg-actions");
-slot.hidden = true;
-msgNode.append(slot);
-api.syncMessageActions(msgNode, "Proposal f115fabe needs approval.", "t1.5");
-assert.strictEqual(slot.hidden, true, "gw-msg-actions should stay hidden when proposal is already in #g-needs-tray");
-
-console.log("ok");
-`
-	out, err := exec.Command(node, "-e", script).CombinedOutput()
-	if err != nil || strings.TrimSpace(string(out)) != "ok" {
-		t.Fatalf("grimm_runs.js rich/dedupe check failed: %v\n%s", err, out)
-	}
+	runBunTest(t, "ts/grimm_runs.test.ts", "skips actions already in the tray")
 }
 
 // TestGrimmSessionStatusExposesWorktreeDirectory verifies M1:
@@ -286,38 +143,7 @@ func TestGrimmSessionStatusExposesWorktreeDirectory(t *testing.T) {
 	}
 
 	// Verify via grimm.js that when session has both repo and worktree, relative links resolve to worktree.
-	node := requireNode(t)
-	jsScript := `
-const assert = require("assert"), fs = require("fs"), vm = require("vm");
-const src = fs.readFileSync("dist/grimm.js", "utf8");
-const sandbox = {
-  window: { addEventListener() {}, matchMedia: () => ({ matches: false }) },
-  document: {
-    querySelector: () => null,
-    querySelectorAll: () => [],
-    addEventListener() {},
-    createElement: (t) => ({ tagName: t.toUpperCase(), className: "", innerHTML: "", dataset: {}, style: {}, append() {}, addEventListener() {} }),
-  },
-  navigator: { userAgent: "" },
-  location: { pathname: "/", hash: "" },
-  matchMedia: () => ({ matches: false }),
-  localStorage: { getItem: () => "", setItem() {} },
-  sessionStorage: { getItem: () => "", setItem() {}, removeItem() {} },
-  setInterval() {}, clearInterval() {}, setTimeout, clearTimeout,
-  console, Date, Map, Set, RegExp, URL, CSS: { escape: (s) => s },
-};
-sandbox.window.window = sandbox.window;
-vm.runInNewContext(src, sandbox);
-const L = sandbox.window.grimmLabels;
-const html = L.md("Check ` + "`work/notes/audit.md`" + `", [], "/w/worktrees/grimm-wt-1");
-assert.ok(html.includes('data-file-path="/w/worktrees/grimm-wt-1/work/notes/audit.md"'), "expected worktree path: " + html);
-assert.ok(!html.includes('data-file-path="/w/app/'), "must not fall back to repo path: " + html);
-console.log("ok");
-`
-	out, err := exec.Command(node, "-e", jsScript).CombinedOutput()
-	if err != nil || strings.TrimSpace(string(out)) != "ok" {
-		t.Fatalf("grimm.js worktree link check failed: %v\n%s", err, out)
-	}
+	runBunTest(t, "ts/grimm.test.ts", "against the worktree")
 }
 
 // TestGrimmWorkerFocusPreservesOpenDisclosuresJS verifies M2:
@@ -325,240 +151,7 @@ console.log("ok");
 // tool/reasoning rows in Log) remain open when new worker, bus, or log events trigger re-renders.
 func TestGrimmWorkerFocusPreservesOpenDisclosuresJS(t *testing.T) {
 	t.Parallel()
-	node := requireNode(t)
-	script := `
-const assert = require("assert"), fs = require("fs"), vm = require("vm");
-const src = fs.readFileSync("dist/grimm.js", "utf8");
-
-function makeEl(tag, cls) {
-  const listeners = new Map();
-  const children = [];
-  const node = {
-    tagName: (tag || "DIV").toUpperCase(),
-    className: cls || "",
-    id: "",
-    dataset: {},
-    hidden: false,
-    open: false,
-    disabled: false,
-    value: "",
-    textContent: "",
-    _innerHTML: "",
-    style: { removeProperty() {}, setProperty() {} },
-    scrollTop: 0,
-    scrollHeight: 0,
-    clientHeight: 100,
-    children,
-    classList: {
-      add(...cs) {
-        const set = new Set((node.className || "").split(/\s+/).filter(Boolean));
-        for (const c of cs) set.add(c);
-        node.className = [...set].join(" ");
-      },
-      remove(...cs) {
-        const set = new Set((node.className || "").split(/\s+/).filter(Boolean));
-        for (const c of cs) set.delete(c);
-        node.className = [...set].join(" ");
-      },
-      toggle(c, force) {
-        const set = new Set((node.className || "").split(/\s+/).filter(Boolean));
-        const has = set.has(c);
-        const next = force === undefined ? !has : !!force;
-        if (next) set.add(c); else set.delete(c);
-        node.className = [...set].join(" ");
-        return next;
-      },
-      contains(c) { return (node.className || "").split(/\s+/).includes(c); },
-    },
-    get innerHTML() { return this._innerHTML; },
-    set innerHTML(v) { this._innerHTML = String(v); children.length = 0; },
-    append(...els) { for (const c of els) { if (c && typeof c === "object") { c.parentNode = node; children.push(c); } } },
-    prepend(...els) { for (const c of els.reverse()) { if (c && typeof c === "object") { c.parentNode = node; children.unshift(c); } } },
-    replaceChildren(...els) { children.length = 0; this.append(...els); },
-    remove() {},
-    focus() {},
-    setAttribute(k, v) { this[k] = v; },
-    getAttribute(k) { return this[k] ?? null; },
-    contains(t) { return t === node || children.some((c) => c.contains && c.contains(t)); },
-    closest() { return null; },
-    addEventListener(ev, fn) {
-      if (!listeners.has(ev)) listeners.set(ev, []);
-      listeners.get(ev).push(fn);
-    },
-    fire(ev, payload) {
-      for (const fn of listeners.get(ev) || []) fn(payload || { target: node, preventDefault() {}, stopPropagation() {} });
-    },
-    querySelector(sel) {
-      const all = node.querySelectorAll(sel);
-      return all[0] || null;
-    },
-    querySelectorAll(sel) {
-      const out = [];
-      const walk = (n) => {
-        for (const c of n.children || []) {
-          if (sel.startsWith(".") && c.classList && c.classList.contains(sel.slice(1))) out.push(c);
-          else if (sel.startsWith("#") && c.id === sel.slice(1)) out.push(c);
-          else if (sel === "button" && c.tagName === "BUTTON") out.push(c);
-          walk(c);
-        }
-      };
-      walk(node);
-      return out;
-    },
-  };
-  return node;
-}
-
-const byId = new Map();
-const ids = [
-  "grimm", "g-composer", "g-input", "g-attach-picker", "g-attach-btn", "g-attach-drafts", "g-attach-status",
-  "g-send", "g-stop", "g-suggest", "g-quota-refresh", "g-quota", "g-quota-meta", "g-directives", "g-directive-form",
-  "g-directive-input", "g-archive-all", "g-cap", "g-cap-pop", "g-cap-wrap", "g-cap-dec", "g-cap-inc", "g-cap-save",
-  "g-cap-input", "g-cap-error", "g-cap-live", "g-cap-max", "g-picker-btn", "g-picker-pop", "g-picker-wrap",
-  "g-picker-label", "g-picker-dot", "g-end-session", "g-end-cancel", "g-end-confirm", "g-end-delete-wt",
-  "g-end-dialog", "g-end-error", "g-older", "g-thread", "g-items", "g-empty", "g-typing", "g-typing-label",
-  "g-ended-banner", "g-pill", "g-pill-label", "g-model", "g-repo", "g-branch", "g-chip",
-  "g-roster", "g-archived", "g-archived-count", "g-roster-archived", "g-team-summary", "g-team-count",
-  "g-bus", "g-bus-sys-toggle", "g-tabs", "g-bar-toggle", "g-more-pop", "g-more-wrap",
-  "g-focus", "g-focus-close", "g-focus-name", "g-focus-sub", "g-focus-status", "g-focus-id",
-  "g-focus-tabs", "g-focus-body", "g-focus-form", "g-focus-input", "g-focus-stop", "g-focus-archive",
-  "g-focus-more-btn", "g-focus-more-pop", "g-focus-more-wrap", "g-sheet-close", "g-sheet-backdrop", "g-sheet-title",
-];
-for (const id of ids) {
-  const el = makeEl("div");
-  el.id = id;
-  byId.set(id, el);
-}
-byId.get("grimm").dataset = { session: "sess-1", status: "active", tab: "chat", capLimit: "20" };
-byId.get("g-cap-pop").hidden = true;
-byId.get("g-picker-pop").hidden = true;
-byId.get("g-end-dialog").hidden = true;
-byId.get("g-more-pop").hidden = true;
-byId.get("g-focus").hidden = true;
-byId.get("g-focus-more-pop").hidden = true;
-const tabUpd = makeEl("button"); tabUpd.dataset.ftab = "updates";
-const tabLog = makeEl("button"); tabLog.dataset.ftab = "log";
-byId.get("g-focus-tabs").append(tabUpd, tabLog);
-
-const sources = [];
-class FakeEventSource {
-  constructor(url) {
-    this.url = url;
-    this.listeners = new Map();
-    sources.push(this);
-  }
-  addEventListener(ev, fn) {
-    if (!this.listeners.has(ev)) this.listeners.set(ev, []);
-    this.listeners.get(ev).push(fn);
-  }
-  emit(ev, data) {
-    for (const fn of this.listeners.get(ev) || []) fn({ data: JSON.stringify(data), lastEventId: "" });
-  }
-  close() {}
-}
-
-const sandbox = {
-  window: { addEventListener() {}, matchMedia: () => ({ matches: false }) },
-  document: {
-    body: makeEl("body"),
-    activeElement: null,
-    visibilityState: "visible",
-    querySelector(sel) {
-      if (sel.startsWith("#")) return byId.get(sel.slice(1)) || null;
-      return null;
-    },
-    querySelectorAll(sel) {
-      if (sel === "#g-focus-tabs button") return [tabUpd, tabLog];
-      return [];
-    },
-    addEventListener() {},
-    createElement: (t) => makeEl(t),
-    dispatchEvent() {},
-  },
-  EventSource: FakeEventSource,
-  navigator: { userAgent: "" },
-  location: { pathname: "/grimm/sess-1", hash: "" },
-  matchMedia: () => ({ matches: false }),
-  localStorage: { getItem: () => "", setItem() {} },
-  sessionStorage: { getItem: () => "", setItem() {}, removeItem() {} },
-  requestAnimationFrame: (fn) => fn(),
-  setInterval() {}, clearInterval() {}, setTimeout, clearTimeout,
-  console, Date, Map, Set, RegExp, URL, CSS: { escape: (s) => s },
-};
-sandbox.window.window = sandbox.window;
-vm.runInNewContext(src, sandbox);
-
-// Seed session state with worker "athena" and a long bus message.
-const mainES = sources[0];
-mainES.emit("state", {
-  session: { id: "sess-1", status: "active", repo: "/w/app", worktree: "/w/wt-1", host: "host-1", max_workers: 20, live_workers: 1, manager_state: "idle" },
-  workers: [{ name: "athena", role: "builder", status: "running", provider: "claude", model: "claude-opus-5-5", login: "one", task: "Build the thing", agent_id: "w-1" }],
-  directives: [],
-  quota: [],
-});
-// Verify md() with no override resolves relative worktree paths against S.session.worktree, not repo.
-const wtLink = sandbox.window.grimmLabels.md("See ` + "`work/notes/audit.md`" + `");
-assert.ok(wtLink.includes('data-file-path="/w/wt-1/work/notes/audit.md"'), "expected S.session.worktree link: " + wtLink);
-assert.ok(!wtLink.includes('data-file-path="/w/app/'), "must not resolve to S.session.repo when worktree is set: " + wtLink);
-const longBody = "Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6\nLine 7\nLine 8\n" + "x".repeat(350);
-mainES.emit("bus", { items: [{ id: 101, sender: "athena", recipient: "grimm", kind: "result", body: longBody, created_at: "2026-11-29T12:00:00Z" }] });
-
-// Open worker focus on "athena" (defaults to Updates tab).
-assert.strictEqual(typeof sandbox.window.grimmLabels.openFocus, "function", "missing grimmLabels.openFocus for test");
-sandbox.window.grimmLabels.openFocus("athena");
-const focusES = sources[1];
-const body = byId.get("g-focus-body");
-
-// 1. Open "Task & plan" and expand the long bus card ("Show more").
-const taskDet = body.querySelector(".g-focus-task");
-assert.ok(taskDet, "missing .g-focus-task");
-taskDet.open = true;
-taskDet.fire("toggle");
-
-const busCard = body.querySelector(".k-result");
-assert.ok(busCard, "missing bus card in Updates");
-busCard.fire("click", { target: { closest: (s) => s === ".g-bus-more" ? {} : null } });
-assert.ok(busCard.classList.contains("open"), "bus card should be open after click");
-
-// 2. Trigger new worker and bus events -> both Task & plan and bus card MUST remain open.
-focusES.emit("worker", { name: "athena", role: "builder", status: "running", provider: "claude", model: "claude-opus-5-5", login: "one", task: "Build the thing", agent_id: "w-1", last_response: "Working..." });
-mainES.emit("bus", { items: [{ id: 102, sender: "athena", recipient: "all", kind: "handoff", body: "Second update", created_at: "2026-11-29T12:01:00Z" }] });
-
-const taskDetAfter = body.querySelector(".g-focus-task");
-assert.strictEqual(taskDetAfter.open, true, "Task & plan collapsed after worker/bus update");
-const busCardAfter = body.querySelector(".k-result");
-assert.strictEqual(busCardAfter.classList.contains("open"), true, "Bus card Show more collapsed after worker/bus update");
-
-// 3. Switch to Log tab, emit tool_call + reasoning entries, open both, then emit another entry -> both MUST remain open.
-sandbox.window.grimmLabels.setFocusTab("log");
-focusES.emit("entries", {
-  reset: true,
-  items: [
-    { seq_start: 1, kind: "reasoning", text: "Thinking deeply about layout" },
-    { seq_start: 2, kind: "tool_call", item: { name: "Bash", status: "completed", detail: { type: "shell", command: "go test ./...", output: "ok" } } },
-  ],
-});
-const thinkDet = body.querySelector(".g-log-think");
-const toolDet = body.querySelector(".g-log-tool");
-assert.ok(thinkDet && toolDet, "missing reasoning/tool rows in Log");
-thinkDet.open = true; thinkDet.fire("toggle");
-toolDet.open = true; toolDet.fire("toggle");
-
-focusES.emit("entries", {
-  reset: false,
-  items: [
-    { seq_start: 3, kind: "assistant_message", text: "All tests pass." },
-  ],
-});
-assert.strictEqual(body.querySelector(".g-log-think").open, true, "Log reasoning row collapsed after new log entry");
-assert.strictEqual(body.querySelector(".g-log-tool").open, true, "Log tool row collapsed after new log entry");
-
-console.log("ok");
-`
-	out, err := exec.Command(node, "-e", script).CombinedOutput()
-	if err != nil || strings.TrimSpace(string(out)) != "ok" {
-		t.Fatalf("grimm.js worker focus preservation check failed: %v\n%s", err, out)
-	}
+	runBunTest(t, "ts/grimm.test.ts", "worker focus")
 }
 
 // TestGrimmSimplifyCaptureBrowser seeds a realistic throwaway Grimm session and runs the Playwright
@@ -624,7 +217,7 @@ func TestGrimmSimplifyCaptureBrowser(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("timed out waiting for manager")
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 
 	hostKey := keyOf(t, h, "host-1")
@@ -671,7 +264,7 @@ func TestGrimmSimplifyCaptureBrowser(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("timed out waiting for apollo agent")
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 	if _, err := d.Owner.Exec(ctx, `UPDATE grimm_workers SET status = 'idle', last_response = $2 WHERE session_id = $1 AND name = 'apollo'`,
 		id, "## Audit Summary\n\n- Reduced header to **3 tap targets**\n- Folded consecutive steps into a pill\n- Saved full notes in `work/notes/audit.md`"); err != nil {

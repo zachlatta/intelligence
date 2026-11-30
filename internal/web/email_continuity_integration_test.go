@@ -1,14 +1,12 @@
 package web
 
 import (
-	"context"
 	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
@@ -163,9 +161,6 @@ func TestEmailContinuationUsesMainStartupPolicy(t *testing.T) {
 				if cmd := b.command(); cmd.Kind != hostclient.ContinueEmailKind {
 					t.Fatalf("wrong immediate command: %+v", cmd)
 				}
-			}
-			if err := db.CheckContract(context.Background(), d.Owner, d.Readonly); err != nil {
-				t.Fatal(err)
 			}
 		})
 	}

@@ -230,10 +230,7 @@ func TestWorkflowRunRetryAPIAndPage(t *testing.T) {
 
 	// Auth and origin guards.
 	ts := h.(*testServer)
-	bob, err := ts.store.Create(t.Context(), "bob-retry", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bob := extraAccountFor(t, ts, "bob-retry")
 	if rec := call(t, h, http.MethodPost, path, `{}`, sameOriginFetch, sessionFor(t, ts.store, bob)); rec.Code != http.StatusNotFound {
 		t.Fatalf("other account retry = %d, want 404", rec.Code)
 	}

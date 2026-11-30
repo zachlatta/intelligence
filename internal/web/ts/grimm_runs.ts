@@ -1315,18 +1315,35 @@ function renderAttachCard(it?: GrimmThreadItem | null): HTMLDivElement {
   return node;
 }
 
+// needsTabOpen: the tray is the phone's Needs you tab right now (it then renders expanded).
+function needsTabOpen(): boolean {
+  const root = document.getElementById("grimm");
+  return !!(root && root.dataset && root.dataset.tab === "needs");
+}
+
+// syncNeedsCount shows how many items wait on Zach on the phone's Needs you tab.
+function syncNeedsCount(n: number): void {
+  const countEl = document.getElementById("g-needs-count");
+  if (!countEl) return;
+  const text = n ? String(n) : "";
+  if (countEl.textContent !== text) countEl.textContent = text;
+  countEl.hidden = !n;
+}
+
 function renderTray(): void {
   const trayEl = document.getElementById("g-needs-tray");
   if (!trayEl) return;
   if (isSessionArchived()) {
     trayEl.hidden = true;
     trayEl.innerHTML = "";
+    syncNeedsCount(0);
     return;
   }
   const items: GrimmWorkflowItem[] = [];
   for (const r of runsByProposal.values()) {
     if (isNeedsYou(r)) items.push(r);
   }
+  syncNeedsCount(items.length);
   if (!items.length) {
     trayEl.hidden = true;
     trayEl.innerHTML = "";
@@ -1359,7 +1376,7 @@ function renderTray(): void {
     return;
   }
 
-  const collapsed = trayUserToggled ? trayCollapsed : isPhoneViewport();
+  const collapsed = needsTabOpen() ? false : trayUserToggled ? trayCollapsed : isPhoneViewport();
   trayEl.hidden = false;
   trayEl.classList.toggle("is-collapsed", collapsed);
   trayEl.innerHTML = `<div class="gw-tray-head">

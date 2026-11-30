@@ -1308,6 +1308,19 @@ ${nextInput}` : nextInput;
     populateAttachCard(node, it, runsByProposal.get(keyId));
     return node;
   }
+  function needsTabOpen() {
+    const root = document.getElementById("grimm");
+    return !!(root && root.dataset && root.dataset.tab === "needs");
+  }
+  function syncNeedsCount(n) {
+    const countEl = document.getElementById("g-needs-count");
+    if (!countEl)
+      return;
+    const text = n ? String(n) : "";
+    if (countEl.textContent !== text)
+      countEl.textContent = text;
+    countEl.hidden = !n;
+  }
   function renderTray() {
     const trayEl = document.getElementById("g-needs-tray");
     if (!trayEl)
@@ -1315,6 +1328,7 @@ ${nextInput}` : nextInput;
     if (isSessionArchived()) {
       trayEl.hidden = true;
       trayEl.innerHTML = "";
+      syncNeedsCount(0);
       return;
     }
     const items = [];
@@ -1322,6 +1336,7 @@ ${nextInput}` : nextInput;
       if (isNeedsYou(r))
         items.push(r);
     }
+    syncNeedsCount(items.length);
     if (!items.length) {
       trayEl.hidden = true;
       trayEl.innerHTML = "";
@@ -1363,7 +1378,7 @@ ${nextInput}` : nextInput;
         sumEl.textContent = parts.join(" · ");
       return;
     }
-    const collapsed = trayUserToggled ? trayCollapsed : isPhoneViewport();
+    const collapsed = needsTabOpen() ? false : trayUserToggled ? trayCollapsed : isPhoneViewport();
     trayEl.hidden = false;
     trayEl.classList.toggle("is-collapsed", collapsed);
     trayEl.innerHTML = `<div class="gw-tray-head">

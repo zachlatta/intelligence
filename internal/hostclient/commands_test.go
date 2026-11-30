@@ -13,6 +13,7 @@ import (
 )
 
 func TestContinueEmailRestoresArchivedAgentAndRetriesWithoutRefreshingLiveTurn(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	w := watcher(t, d)
 	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
@@ -41,6 +42,7 @@ func TestContinueEmailRestoresArchivedAgentAndRetriesWithoutRefreshingLiveTurn(t
 }
 
 func TestContinueEmailRestoresDeletedWorktreeBeforeRefreshAndLaterCleanup(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	w := watcher(t, d)
 	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
@@ -67,6 +69,7 @@ func TestContinueEmailRestoresDeletedWorktreeBeforeRefreshAndLaterCleanup(t *tes
 }
 
 func TestContinueEmailFailureStages(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		kind, stage  string
 		notDelivered bool
@@ -106,6 +109,7 @@ func TestContinueEmailFailureStages(t *testing.T) {
 }
 
 func TestParseCommandChecksEachKind(t *testing.T) {
+	t.Parallel()
 	good := map[string]string{
 		ContinueEmailKind:              `{"agentId":"a1","text":"follow-up"}`,
 		CreateWorkspaceKind:            `{"cwd":"/w/app","worktree":true,"branch":"fix","base":"main","title":"Fix","agent":{"provider":"claude","prompt":"go"}}`,
@@ -165,6 +169,7 @@ func execute(t *testing.T, w *Watcher, kind, args string) (CommandResult, error)
 }
 
 func TestExecuteCreatesAnAgentInAWorkspacesDirectory(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	w := watcher(t, d)
 	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
@@ -187,6 +192,7 @@ func TestExecuteCreatesAnAgentInAWorkspacesDirectory(t *testing.T) {
 }
 
 func TestExecuteCreatesAnAgentAtItsServiceTier(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	w := watcher(t, d)
 	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
@@ -201,6 +207,7 @@ func TestExecuteCreatesAnAgentAtItsServiceTier(t *testing.T) {
 }
 
 func TestExecuteCreatesAWorkspaceWithAnAgentInIt(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	w := watcher(t, d)
 	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
@@ -228,6 +235,7 @@ func TestExecuteCreatesAWorkspaceWithAnAgentInIt(t *testing.T) {
 }
 
 func TestAFailedAgentStillReportsTheWorkspaceItsCommandMade(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	w := watcher(t, d)
 	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
@@ -246,6 +254,7 @@ func TestAFailedAgentStillReportsTheWorkspaceItsCommandMade(t *testing.T) {
 }
 
 func TestRetryDeliveryReusesPaseoCreationKey(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	w := watcher(t, d)
 	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
@@ -272,6 +281,7 @@ func TestRetryDeliveryReusesPaseoCreationKey(t *testing.T) {
 // time. The retry attaches to that agent, found by the command label it was made with
 // (run 05fd6160, 2026-11-18).
 func TestRetryKeyConflictAttachesToTheAgentAlreadyMade(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	w := watcher(t, d)
 	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
@@ -297,6 +307,7 @@ func TestRetryKeyConflictAttachesToTheAgentAlreadyMade(t *testing.T) {
 }
 
 func TestRetryKeyConflictWithRefusedFirstCreateRetriesWithFreshKey(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	w := watcher(t, d)
 	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
@@ -331,6 +342,7 @@ func TestRetryKeyConflictWithRefusedFirstCreateRetriesWithFreshKey(t *testing.T)
 }
 
 func TestRetryKeyConflictWithNoAgentLeftRetriesWithFreshKey(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	w := watcher(t, d)
 	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
@@ -348,6 +360,7 @@ func TestRetryKeyConflictWithNoAgentLeftRetriesWithFreshKey(t *testing.T) {
 }
 
 func TestRetryKeyConflictWhenAgentListFailsStillFails(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	w := watcher(t, d)
 	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
@@ -363,6 +376,7 @@ func TestRetryKeyConflictWhenAgentListFailsStillFails(t *testing.T) {
 }
 
 func TestExecuteEveryOtherKind(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	w := watcher(t, d)
 	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
@@ -391,6 +405,7 @@ func TestExecuteEveryOtherKind(t *testing.T) {
 }
 
 func TestExecuteReportsTheDaemonsRefusal(t *testing.T) {
+	t.Parallel()
 	w := watcher(t, daemon(t))
 	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
 	if _, err := execute(t, w, ArchiveWorkspaceKind, `{"workspaceId":"nope"}`); err == nil || !strings.Contains(err.Error(), "not found") {
@@ -429,6 +444,7 @@ func (u *updates) statuses() []string {
 }
 
 func TestRunnerRunsACommandOnceAndAnswersRedeliveries(t *testing.T) {
+	t.Parallel()
 	var runs int
 	var mu sync.Mutex
 	u := &updates{}
@@ -456,6 +472,7 @@ func TestRunnerRunsACommandOnceAndAnswersRedeliveries(t *testing.T) {
 }
 
 func TestRunnerRetriesTheResultUntilTheServerHasIt(t *testing.T) {
+	t.Parallel()
 	u := &updates{fail: 3}
 	r := &Runner{Exec: func(ctx context.Context, c Command) (CommandResult, error) {
 		return CommandResult{}, errors.New("boom")
@@ -469,6 +486,7 @@ func TestRunnerRetriesTheResultUntilTheServerHasIt(t *testing.T) {
 }
 
 func TestRunnerDoesNotStartAnExpiredCommand(t *testing.T) {
+	t.Parallel()
 	u := &updates{}
 	r := &Runner{Exec: func(ctx context.Context, c Command) (CommandResult, error) {
 		t.Error("ran an expired command")
@@ -482,6 +500,7 @@ func TestRunnerDoesNotStartAnExpiredCommand(t *testing.T) {
 }
 
 func TestASentMessageSteersByDefaultOrInterrupts(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	w := watcher(t, d)
 	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
@@ -524,13 +543,14 @@ func sentTexts(d interface {
 }
 
 func TestAQueuedMessageWaitsForTheTurnToEndAndQueuedOnesGoInOrder(t *testing.T) {
+	t.Parallel()
 	d := daemon(t) // a1 is running
 	w := watcher(t, d)
 	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
 	second := sendQueued(w, "q2", t0.Add(time.Second), "second") // arrives first, but was sent later
 	time.Sleep(50 * time.Millisecond)
 	first := sendQueued(w, "q1", t0, "first")
-	time.Sleep(200 * time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
 	if got := sentTexts(d); len(got) != 0 {
 		t.Fatalf("sent %v while the agent was running", got)
 	}
@@ -557,6 +577,7 @@ func TestAQueuedMessageWaitsForTheTurnToEndAndQueuedOnesGoInOrder(t *testing.T) 
 }
 
 func TestAQueuedMessageToAnIdleAgentGoesAtOnce(t *testing.T) {
+	t.Parallel()
 	d := daemon(t) // a2 is idle
 	w := watcher(t, d)
 	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
@@ -569,6 +590,7 @@ func TestAQueuedMessageToAnIdleAgentGoesAtOnce(t *testing.T) {
 }
 
 func TestAQueuedMessageFailsWhenItsAgentIsGone(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	w := watcher(t, d)
 	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
@@ -592,6 +614,7 @@ func TestAQueuedMessageFailsWhenItsAgentIsGone(t *testing.T) {
 }
 
 func TestRunnerLetsAQueuedMessageWaitUntilItExpires(t *testing.T) {
+	t.Parallel()
 	expires := time.Now().Add(time.Hour)
 	var deadlines []time.Time
 	r := &Runner{Exec: func(ctx context.Context, c Command) (CommandResult, error) {
@@ -617,6 +640,7 @@ func TestRunnerLetsAQueuedMessageWaitUntilItExpires(t *testing.T) {
 }
 
 func TestArchivingAWorkspaceArchivesItsAgentsFirst(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	w := watcher(t, d)
 	eventually(t, w, "agents", func(s PaseoStatus) bool { return len(s.Agents) == 2 })
@@ -640,6 +664,7 @@ func TestArchivingAWorkspaceArchivesItsAgentsFirst(t *testing.T) {
 }
 
 func TestArchivingAWorkspaceSkipsAnAgentAlreadyGone(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	w := watcher(t, d)
 	eventually(t, w, "agents", func(s PaseoStatus) bool { return len(s.Agents) == 2 })
@@ -674,6 +699,7 @@ func TestExecuteTakesTildeAsTheHomeDirectory(t *testing.T) {
 }
 
 func TestWorkflowArchiveWaitsForOrchestrator(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	w := watcher(t, d)
 	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
@@ -703,6 +729,7 @@ func TestWorkflowArchiveWaitsForOrchestrator(t *testing.T) {
 }
 
 func TestWorkflowArchiveExpiresWithoutInterruptingOrchestrator(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	w := watcher(t, d)
 	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
@@ -719,6 +746,7 @@ func TestWorkflowArchiveExpiresWithoutInterruptingOrchestrator(t *testing.T) {
 }
 
 func TestWorkflowArchiveSurvivesDaemonRestart(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	w := watcher(t, d)
 	eventually(t, w, "agents", func(s PaseoStatus) bool { return len(s.Agents) == 2 })
@@ -735,7 +763,7 @@ func TestWorkflowArchiveSurvivesDaemonRestart(t *testing.T) {
 	select {
 	case err := <-done:
 		t.Fatalf("archive stopped after restart: %v", err)
-	case <-time.After(1100 * time.Millisecond):
+	case <-time.After(5 * 20 * time.Millisecond): // five TurnPolls after the reconnect
 	}
 	d.SetAgents(paseotest.Agent("a1", "w1", "idle"), paseotest.Agent("a2", "w1", "idle"))
 	if err := <-done; err != nil {
@@ -747,6 +775,7 @@ func TestWorkflowArchiveSurvivesDaemonRestart(t *testing.T) {
 }
 
 func TestParkAgentsWaitsForTurnArchivesAgentsAndKeepsWorkspace(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	w := watcher(t, d)
 	eventually(t, w, "agents", func(s PaseoStatus) bool { return len(s.Agents) == 2 })
@@ -785,6 +814,7 @@ func TestParkAgentsWaitsForTurnArchivesAgentsAndKeepsWorkspace(t *testing.T) {
 }
 
 func TestSendMessageUnparksArchivedAgent(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	w := watcher(t, d)
 	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
@@ -814,6 +844,7 @@ func TestSendMessageUnparksArchivedAgent(t *testing.T) {
 // M1: park_agents waits for busy sub-agents too, and parks sub-agents in other workspaces
 // (passed via agentIds or discovered as descendants), reporting only actually parked IDs.
 func TestParkAgentsWaitsForBusySubAgentAndParksOtherWorkspaceAgent(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	// a1 (orchestrator) in w1, a2 (busy sub-agent) in w1, a3 (sub-agent in another workspace w2).
 	a1 := paseotest.Agent("a1", "w1", "idle")
@@ -859,6 +890,7 @@ func TestParkAgentsWaitsForBusySubAgentAndParksOtherWorkspaceAgent(t *testing.T)
 
 // M2: send_message unparks parked sub-agents listed in unparkAgents alongside the orchestrator.
 func TestSendMessageUnparksSubAgentsAlongsideOrchestrator(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	w := watcher(t, d)
 	eventually(t, w, "agents", func(s PaseoStatus) bool { return len(s.Agents) == 2 })
@@ -882,6 +914,7 @@ func TestSendMessageUnparksSubAgentsAlongsideOrchestrator(t *testing.T) {
 }
 
 func TestRefreshAgentCommand(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	w := watcher(t, d)
 	eventually(t, w, "agents", func(s PaseoStatus) bool { return len(s.Agents) == 2 })

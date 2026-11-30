@@ -5,8 +5,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -94,11 +92,14 @@ func TestDictationTokenIsMintedWithTheServersKey(t *testing.T) {
 func TestDictationTokenFailsClearly(t *testing.T) {
 	t.Parallel()
 	aai := fakeAssemblyAI(t, "right-key", "temp-token")
-	rec := post(t, dictationServer(t, "wrong-key", aai.URL), "/api/dictation/token", "", []byte(`{}`))
+	d := dbtest.New(t)
+	hWrong := newServer(t, d, d.Owner, "v", func(c *Config) { c.AssemblyAIKey = "wrong-key"; c.AssemblyAITokenURL = aai.URL })
+	rec := post(t, hWrong, "/api/dictation/token", "", []byte(`{}`))
 	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "Invalid API key") {
 		t.Errorf("a key AssemblyAI refuses: %d %s, want 502 with its reason", rec.Code, rec.Body)
 	}
-	rec = post(t, dictationServer(t, "", aai.URL), "/api/dictation/token", "", []byte(`{}`))
+	hNone := newServer(t, d, d.Owner, "v", func(c *Config) { c.AssemblyAIKey = ""; c.AssemblyAITokenURL = aai.URL })
+	rec = post(t, hNone, "/api/dictation/token", "", []byte(`{}`))
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Errorf("no key: %d, want 503", rec.Code)
 	}
@@ -205,18 +206,6 @@ func TestChatBoxOffersDictationOnlyWithAKey(t *testing.T) {
 	if strings.Contains(page, `id="dictate"`) {
 		t.Error("without a key, the page offers dictation")
 	}
-}
-
-func requireNode(t *testing.T) string {
-	t.Helper()
-	node, err := exec.LookPath("node")
-	if err != nil {
-		if os.Getenv("CI") != "" || os.Getenv("INTELLIGENCE_REQUIRE_NODE") != "" {
-			t.Fatalf("node is required in CI/Docker test environments: %v", err)
-		}
-		t.Skip("no node")
-	}
-	return node
 }
 
 // TestDictationCanOnlyInsert: with insertOnly, an empty box does not choose sending: dictation

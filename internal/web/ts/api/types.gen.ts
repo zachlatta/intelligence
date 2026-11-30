@@ -216,6 +216,7 @@ export interface GrimmStreamThreadEvent {
   deltas?: GrimmThreadDelta[];
   reset: boolean;
   more: boolean;
+  before?: string;
 }
 
 export interface GrimmStreamBusEvent {

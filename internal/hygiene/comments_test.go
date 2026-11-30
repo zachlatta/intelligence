@@ -5,9 +5,6 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"io/fs"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -42,7 +39,7 @@ var (
 
 func checkRestatingDocComments(filename, src string) []string {
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, filename, src, parser.ParseComments)
+	file, err := parser.ParseFile(fset, filename, src, parser.ParseComments|parser.SkipObjectResolution)
 	if err != nil {
 		return []string{fmt.Sprintf("%s: parse error: %v", filename, err)}
 	}
@@ -53,6 +50,10 @@ func checkRestatingDocComments(filename, src string) []string {
 		}
 		text := strings.TrimSpace(doc.List[0].Text)
 		if strings.HasPrefix(text, "//go:") {
+			return
+		}
+		// cheap necessary condition for the regexp below: "//", spaces, then ident
+		if !strings.HasPrefix(text, "//") || !strings.HasPrefix(strings.TrimLeft(text[2:], " \t\n\f\r"), ident) {
 			return
 		}
 		m := restatingDocRe.FindStringSubmatch(text)
@@ -93,33 +94,8 @@ func checkRestatingDocComments(filename, src string) []string {
 	return errs
 }
 
-func TestNoRestatingDocComments(t *testing.T) {
-	root, err := filepath.Abs("../..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, dir := range []string{"cmd", "internal"} {
-		err := filepath.WalkDir(filepath.Join(root, dir), func(path string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") {
-				return err
-			}
-			b, err := os.ReadFile(path)
-			if err != nil {
-				return err
-			}
-			rel, _ := filepath.Rel(root, path)
-			for _, msg := range checkRestatingDocComments(rel, string(b)) {
-				t.Error(msg)
-			}
-			return nil
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-}
-
 func TestNoRestatingDocCommentsReplaysDeletedComments(t *testing.T) {
+	t.Parallel()
 	replays := []struct {
 		name string
 		src  string

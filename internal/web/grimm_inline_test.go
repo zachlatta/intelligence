@@ -60,7 +60,7 @@ func TestGrimmInlineEditDenyAskSignoffSecretPrefillAndRefusals(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("manager agent never recorded")
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 	hostKey := keyOf(t, h, "host-1")
 	agentHeaders := map[string]string{
@@ -263,71 +263,7 @@ func TestGrimmInlineEditDenyAskSignoffSecretPrefillAndRefusals(t *testing.T) {
 
 func TestGrimmInlineEditorRepoFallbackAndClearJS(t *testing.T) {
 	t.Parallel()
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not available")
-	}
-	script := `
-const fs = require("fs");
-const src = fs.readFileSync("dist/grimm_runs.js", "utf8");
-const mkEl = (tag) => {
-  const el = {
-    tagName: tag.toUpperCase(),
-    className: "",
-    dataset: {},
-    innerHTML: "",
-    textContent: "",
-    hidden: false,
-    listeners: {},
-    addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); },
-    querySelector(sel) {
-      if (sel === ".gw-edit-btn") return this._editBtn;
-      if (sel === ".gw-edit-area") return { focus() {} };
-      return null;
-    },
-    querySelectorAll() { return []; },
-    contains() { return false; },
-  };
-  el._editBtn = { addEventListener(ev, fn) { el._onEdit = fn; } };
-  return el;
-};
-global.CSS = { escape: (s) => s };
-global.document = {
-  activeElement: null,
-  getElementById: () => null,
-  createElement: mkEl,
-  querySelector: () => null,
-  querySelectorAll: () => [],
-};
-global.window = {};
-global.fetch = async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ rows: [] }) });
-eval(src);
-
-// 1. Legacy proposal: r.repo is "" while r.input starts with "Repo: /w/legacy".
-const legacyItem = { data: { proposalId: "p-legacy", workflowName: "Factory Task", host: "host-1" }, body: "Legacy task" };
-const legacyRow = { proposal_id: "p-legacy", workflow_name: "Factory Task", host: "host-1", repo: "", summary: "Legacy task", input: "Repo: /w/legacy\n\nFix bug", proposal_status: "pending" };
-window.grimmRuns.update([legacyRow]);
-const node1 = window.grimmRuns.renderCard(legacyItem);
-if (!node1.innerHTML.includes("/w/legacy")) throw new Error("expected legacy repo pill from input prefix: " + node1.innerHTML);
-node1._onEdit();
-if (!node1.innerHTML.includes('value="/w/legacy"')) throw new Error("expected editor repo field prefilled with /w/legacy: " + node1.innerHTML);
-if (node1.innerHTML.includes("Repo: /w/legacy")) throw new Error("expected Repo: prefix stripped from brief textarea once populated in repo field");
-
-// 2. Cleared proposal: r.repo is "" and r.input has no Repo: prefix, even though stale data.repo had "/w/old".
-const clearedItem = { data: { proposalId: "p-clear", workflowName: "Factory Task", host: "host-1", repo: "/w/old" }, body: "Cleared" };
-const clearedRow = { proposal_id: "p-clear", workflow_name: "Factory Task", host: "host-1", repo: "", summary: "Cleared", input: "Fix bug", proposal_status: "pending" };
-window.grimmRuns.update([clearedRow]);
-const node2 = window.grimmRuns.renderCard(clearedItem);
-if (node2.innerHTML.includes("/w/old") || node2.innerHTML.includes("gw-repo")) {
-  throw new Error("cleared repo resurrected stale data.repo: " + node2.innerHTML);
-}
-console.log("OK");
-`
-	cmd := exec.CommandContext(t.Context(), node, "-e", script)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("node JS check failed: %v\n%s", err, string(out))
-	}
+	runBunTest(t, "ts/grimm_runs_cards.test.ts", "inline editor")
 }
 
 // TestVerifyGrimmInlineBrowser exercises the inline proposal editor, deny with reason,
@@ -384,7 +320,7 @@ func TestVerifyGrimmInlineBrowser(t *testing.T) {
 				if time.Now().After(deadline) {
 					t.Fatal("manager not recorded")
 				}
-				time.Sleep(20 * time.Millisecond)
+				time.Sleep(5 * time.Millisecond)
 			}
 			hostKey := keyOf(t, h, "host-1")
 			agentHeaders := map[string]string{"Authorization": "Bearer " + hostKey, grimm.AgentHeader: "mgr-b"}
@@ -469,7 +405,7 @@ func TestVerifyGrimmInlineBrowser(t *testing.T) {
 				if time.Now().After(deadline) {
 					t.Fatalf("workflow_ask cards not posted in time (got %d)", n)
 				}
-				time.Sleep(50 * time.Millisecond)
+				time.Sleep(5 * time.Millisecond)
 			}
 
 			srv := serve(t, h)

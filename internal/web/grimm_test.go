@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +15,7 @@ import (
 // grimmRig streams as host-1 with Claude Opus 5.5 and Antigravity Gemini 4 Neon Medium in model groups with headroom.
 func grimmRig(t *testing.T, h http.Handler) *rawHost {
 	t.Helper()
+	ensureGrimm(h)
 	d := h.(*testServer).d
 	rep := wfReport()
 	rep.Paseo.Providers = []hostclient.Provider{
@@ -27,14 +27,10 @@ func grimmRig(t *testing.T, h http.Handler) *rawHost {
 		t.Fatal(ack.Error)
 	}
 	for _, q := range []string{
-		`INSERT INTO usage_accounts(provider,account,first_seen,last_seen) VALUES('claude','one',now(),now())`,
-		`INSERT INTO usage_sources(host,provider,account,ok,received_at) VALUES('host-1','claude','one',true,now())`,
-		`INSERT INTO usage_readings(provider,account,window_id,window_seconds,used_pct,resets_at,first_observed,last_observed) VALUES('claude','one','7d',604800,20,now()+interval '1 day',now(),now())`,
-		`INSERT INTO usage_active(host,provider,account,since,until) VALUES('host-1','claude','one',now(),now())`,
-		`INSERT INTO usage_accounts(provider,account,first_seen,last_seen) VALUES('antigravity','one',now(),now())`,
-		`INSERT INTO usage_sources(host,provider,account,ok,received_at) VALUES('host-1','antigravity','one',true,now())`,
-		`INSERT INTO usage_readings(provider,account,window_id,window_seconds,used_pct,resets_at,first_observed,last_observed) VALUES('antigravity','one','gemini/7d',604800,30,now()+interval '1 day',now(),now())`,
-		`INSERT INTO usage_active(host,provider,account,since,until) VALUES('host-1','antigravity','one',now(),now())`,
+		`INSERT INTO usage_accounts(provider,account,first_seen,last_seen) VALUES('claude','one',now(),now()),('antigravity','one',now(),now())`,
+		`INSERT INTO usage_sources(host,provider,account,ok,received_at) VALUES('host-1','claude','one',true,now()),('host-1','antigravity','one',true,now())`,
+		`INSERT INTO usage_readings(provider,account,window_id,window_seconds,used_pct,resets_at,first_observed,last_observed) VALUES('claude','one','7d',604800,20,now()+interval '1 day',now(),now()),('antigravity','one','gemini/7d',604800,30,now()+interval '1 day',now(),now())`,
+		`INSERT INTO usage_active(host,provider,account,since,until) VALUES('host-1','claude','one',now(),now()),('host-1','antigravity','one',now(),now())`,
 	} {
 		if _, err := d.Owner.Exec(t.Context(), q); err != nil {
 			t.Fatal(err)
@@ -259,6 +255,7 @@ func TestGrimmRoutesKeepToTheAccountAndTheCallingAgent(t *testing.T) {
 // openSSE opens a stream as the fixture's account and returns its events, until cancel.
 func openSSE(t *testing.T, h http.Handler, path string) (<-chan [2]string, context.CancelFunc) {
 	t.Helper()
+	ensureChanges(h)
 	srv := serve(t, h)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+path, nil)
@@ -313,7 +310,7 @@ func readySession(t *testing.T, h http.Handler) (string, *rawHost) {
 		if rec.Code == 201 || time.Now().After(deadline) {
 			break
 		}
-		time.Sleep(100 * time.Millisecond) // the supervisor records the worktree
+		time.Sleep(5 * time.Millisecond) // the supervisor records the worktree
 	}
 	if rec.Code != 201 {
 		t.Fatalf("hire: %d %s", rec.Code, rec.Body)
@@ -329,7 +326,7 @@ func readySession(t *testing.T, h http.Handler) (string, *rawHost) {
 		if time.Now().After(deadline) {
 			t.Fatal("the worker never got its agent")
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
@@ -357,8 +354,9 @@ func TestGrimmWorkerFocusSpeedsUpItsTranscript(t *testing.T) {
 	watch(hostclient.LiveSteady)
 }
 
-// A long thread starts with its newest 200 items and says there are more; the page reads the
-// older ones through /api/sql with the query it is given, a page at a time, to the first.
+// A long thread starts with its newest turn-aligned page (capped at 300 rows) and says there are
+// more; the page reads older ones through GET /api/grimm/sessions/{id}/thread with the opaque
+// before cursor, a page at a time, to the first.
 func TestGrimmThreadLoadsOlderItems(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
@@ -372,8 +370,11 @@ func TestGrimmThreadLoadsOlderItems(t *testing.T) {
 		t.Fatal(err)
 	}
 	page := get(t, h, "/grimm/"+created.ID, nil).Body.String()
-	if !strings.Contains(page, `data-older-sql="`) || !strings.Contains(page, `id="g-older"`) {
-		t.Fatal("the page has no way to load older items")
+	if strings.Contains(page, `data-older-sql="`) {
+		t.Fatal("the page still embeds retired data-older-sql")
+	}
+	if !strings.Contains(page, `id="g-older"`) {
+		t.Fatal("the page has no Load older messages control")
 	}
 	events, cancel := openSSE(t, h, "/api/grimm/sessions/"+created.ID+"/stream")
 	defer cancel()
@@ -382,8 +383,10 @@ func TestGrimmThreadLoadsOlderItems(t *testing.T) {
 			ItemID string `json:"item_id"`
 			At     string `json:"at"`
 			Body   string `json:"body"`
-		}
-		Reset, More bool
+		} `json:"items"`
+		Reset  bool   `json:"reset"`
+		More   bool   `json:"more"`
+		Before string `json:"before"`
 	}
 	for e := range events {
 		if e[0] == "thread" {
@@ -391,31 +394,38 @@ func TestGrimmThreadLoadsOlderItems(t *testing.T) {
 			break
 		}
 	}
-	if len(first.Items) != grimmThreadPage || !first.Reset || !first.More || first.Items[len(first.Items)-1].Body != "note 450" {
-		t.Fatalf("first page: %d items, reset %v, more %v", len(first.Items), first.Reset, first.More)
+	if len(first.Items) != grimmThreadMaxRows || !first.Reset || !first.More || first.Before == "" || first.Items[len(first.Items)-1].Body != "note 450" {
+		t.Fatalf("first page: %d items, reset %v, more %v, before %q", len(first.Items), first.Reset, first.More, first.Before)
 	}
-	lit := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 	oldest := first.Items[0]
+	cursor := first.Before
 	seen := len(first.Items)
-	for oldest.Body != "note 1" {
-		query := strings.NewReplacer(":session", lit(created.ID), ":at", lit(oldest.At), ":item", lit(oldest.ItemID)).Replace(grimmOlderSQL)
-		body, _ := json.Marshal(map[string]string{"query": query})
-		code, r := sqlPost(t, h, string(body))
-		if code != 200 || len(r.Rows) == 0 {
-			t.Fatalf("older: %d %+v", code, r)
+	for cursor != "" {
+		resp := get(t, h, "/api/grimm/sessions/"+created.ID+"/thread?before="+cursor, nil)
+		if resp.Code != http.StatusOK {
+			t.Fatalf("older: %d %s", resp.Code, resp.Body)
 		}
-		seen += len(r.Rows)
-		var o struct {
-			ItemID string `json:"item_id"`
-			At     string `json:"at"`
-			Body   string `json:"body"`
+		var p struct {
+			Items []struct {
+				ItemID string `json:"item_id"`
+				At     string `json:"at"`
+				Body   string `json:"body"`
+			} `json:"items"`
+			More   bool   `json:"more"`
+			Before string `json:"before"`
 		}
-		last, _ := json.Marshal(r.Rows[len(r.Rows)-1][0])
-		_ = json.Unmarshal(last, &o)
-		oldest.ItemID, oldest.At, oldest.Body = o.ItemID, o.At, o.Body
+		if err := json.Unmarshal(resp.Body.Bytes(), &p); err != nil {
+			t.Fatal(err)
+		}
+		if len(p.Items) == 0 {
+			t.Fatal("older returned 0 items")
+		}
+		seen += len(p.Items)
+		oldest = p.Items[0]
+		cursor = p.Before
 	}
-	if seen != 450 {
-		t.Errorf("read %d items in all, want 450", seen)
+	if oldest.Body != "note 1" || seen != 450 {
+		t.Errorf("read %d items ending at %q, want 450 ending at note 1", seen, oldest.Body)
 	}
 }
 
@@ -473,58 +483,5 @@ func TestGrimmPageHasPolishAndInlineCap(t *testing.T) {
 func TestGrimmEmptyThreadDoesNotThrow(t *testing.T) {
 	t.Parallel()
 	// Regression: a new session's first SSE thread event has items: null (or omitted).
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not available")
-	}
-	script := `
-const fs = require("fs");
-const vm = require("vm");
-const listeners = {};
-const elStub = (id) => ({
-  id, dataset: { session: "sess-1", capLimit: "100", olderSql: "" },
-  style: { setProperty() {}, removeProperty() {} }, classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
-  setAttribute() {}, addEventListener() {}, focus() {}, select() {},
-  querySelector() { return null; }, querySelectorAll() { return []; },
-  append() {}, replaceChildren() {}, contains() { return false; },
-  scrollHeight: 0, scrollTop: 0, clientHeight: 100, hidden: false, innerHTML: "", textContent: "", value: "",
-});
-const byId = {};
-const doc = {
-  body: elStub("body"),
-  activeElement: null,
-  querySelector(sel) {
-    const m = sel.match(/^#([\w-]+)$/);
-    if (m) return (byId[m[1]] ||= elStub(m[1]));
-    return null;
-  },
-  querySelectorAll() { return []; },
-  addEventListener() {},
-  dispatchEvent() {},
-  createElement(tag) { return elStub(tag); },
-};
-function EventSource() {
-  return {
-    addEventListener(ev, fn) { (listeners[ev] ||= []).push(fn); },
-    close() {},
-  };
-}
-const ctx = {
-  document: doc, addEventListener() {}, location: { pathname: "/", href: "/" },
-  EventSource, CustomEvent: function(t, o) { return { type: t, detail: o && o.detail }; },
-  matchMedia: () => ({ matches: false }),
-  requestAnimationFrame: (fn) => fn(),
-  setInterval: () => 0, setTimeout: () => 0, clearTimeout: () => {},
-  CSS: { escape: (s) => s }, sessionStorage: { getItem: () => "", setItem() {}, removeItem() {} },
-  console,
-};
-ctx.window = ctx;
-vm.runInNewContext(fs.readFileSync("dist/grimm.js", "utf8"), ctx);
-for (const payload of ['{"items":null,"reset":true,"more":false}', '{"reset":true,"more":false}']) {
-  for (const fn of listeners.thread || []) fn({ data: payload });
-}
-`
-	cmd := exec.Command("node", "-e", script)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("grimm.js threw on empty thread event: %v\n%s", err, out)
-	}
+	runBunTest(t, "ts/grimm_markdown.test.ts", "empty first thread event")
 }

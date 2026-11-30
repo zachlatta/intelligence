@@ -57,6 +57,7 @@ func TestRepositoryHistoryIgnoresIncompleteAndUnselectedRuns(t *testing.T) {
 		{"canceled", "", false}, {"succeeded", "", true},
 	} {
 		t.Run(tc.status+tc.repo, func(t *testing.T) {
+			t.Parallel()
 			h, d := dbServer(t)
 			sendReport(t, h, wfReport())
 			wf := repositoryHistory(t, h, d, "/w/app")

@@ -151,6 +151,7 @@ type grimmStreamThreadEvent struct {
 	Deltas []grimmThreadDelta `json:"deltas,omitempty"`
 	Reset  bool               `json:"reset"`
 	More   bool               `json:"more"`
+	Before string             `json:"before,omitempty"`
 }
 
 type grimmStreamBusEvent struct {

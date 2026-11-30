@@ -2051,8 +2051,14 @@ redeploy or a restart loses nothing.
   workers there are. A worker whose live log is open on a page is `fast` while it is open
   (`watch_agent`, below). Running agents are still copied every 2 seconds as a fallback. A
   worker's live log is its own stream (`GET .../workers/{name}/stream`). Each stream starts with
-  a snapshot (the newest 200 thread items, and whether there are older ones, which the page reads
-  through `/api/sql` a page at a time as it scrolls up). Each event carries an id (the newest
+  a snapshot. The session stream's snapshot is the newest turn-aligned page of the thread (about
+  12 human turns, at most 300 rows, cut at a human message so a turn's "Worked" group and cards
+  never split), whether there are older items, and an opaque `before` cursor. The page reads
+  older pages with `GET /api/grimm/sessions/{id}/thread?before=<cursor>` as it scrolls up, and a
+  link to `#item-<id>` that is not loaded reads `?around=<id>` (the page ending at the item plus
+  the page after it). A reset snapshot while you are scrolled up keeps your place. This scoped
+  read exists alongside `/api/sql` because turn alignment needs a server-side cut; it reads the
+  `grimm_thread` view through the viewer's read-only role. Each event carries an id (the newest
   thread, bus and activity positions), and a reconnect that sends it back (`Last-Event-ID`, or
   `?lastEventId=` when the page reconnects after sleep) gets only what came after; growing
   manager words and reasoning are sent as appended text (`deltas`).
@@ -2107,12 +2113,32 @@ The page's commands, run without a manager turn: `@name <message>`, `/quota`, `/
 [name] [--role R] [--provider P] <task>`, `/fanout N [--review] <task>`, `/remember <rule>`,
 `/forget <n>`, `/directives`, `/bus [N]`, `/stop [name]`, `/archive [name|all]`, `/cap N`, `/new`
 and `/help`. On a phone the header folds the status dot into the session picker (`[Nav]`
-`[● Session ▾]` `[⋯]`), the main view uses two tabs (**Chat** and **Team**, with **Plans & Quota**
-and **Standing directives** in the `⋯` sheet), consecutive manager reasoning and tool steps fold
-into a collapsible **Worked (N steps)** pill, pending inline actions de-duplicate against the
-**Needs you** dock, the composer uses a single-row `[📎]` `[Message Grimm…]` `[🎤/↑]` bar, worker
-bus updates render as rich Markdown cards (with `system` rows hidden behind a toggle), and Worker
-Focus uses two tabs (**Updates** and **Log**).
+`[● Session ▾]` `[⋯]`), the main view uses three tabs (with **Plans & Quota** and **Standing
+directives** in the `⋯` sheet), consecutive manager reasoning and tool steps fold into a
+collapsible **Worked (N steps)** pill, pending inline actions de-duplicate against the **Needs
+you** tray, the composer uses a single-row `[📎]` `[Message Grimm…]` `[🎤/↑]` bar, worker bus
+updates render as rich Markdown cards (with `system` rows hidden behind a toggle), and Worker
+Focus uses two tabs (**Updates** and **Log**). Each tab keeps its scroll position (Chat pinned to
+its newest message stays pinned).
+
+- **Needs you** is the tray, expanded, with its count on the tab.
+- **Fleet** lists every run and worker the session tracks, and Grimm itself, grouped by state:
+  needs you, failed or stalled, landing (a running run on its `land` step), running, queued, idle
+  and done today. Each row shows its title, stage `n of m`, host, elapsed time, what it waits on,
+  and a timeline of the update lines and notices about it; a worker's row opens its Worker Focus.
+  A host strip (each host's active rows, and the session host's CPU and memory from
+  `grimm_host_resources`) and a plan headroom strip sit on top.
+- **Chat** shows only the human's and the manager's messages (with the manager's work steps,
+  command output, inline workflow cards and error notices about the human's own message). Update
+  rows and other notices go to Fleet: `grimm_update_subjects` names the worker (`worker`) or run
+  (`run_id`, from the wakeup's `run:<id>` fold key) behind each line of an update row
+  (`item_id`, as in `grimm_thread`), from the wakeups it carried; a line about neither is
+  Grimm's own.
+
+Wider screens keep the three columns (Team, Workflows and Updates on the right, update rows in the
+chat). The page's script is split by surface under `internal/web/ts/grimm/` (thread, header,
+team, fleet, tabs, focus, composer and so on); the roster and Fleet render keyed by worker name
+or run (`keyed.ts`), so a state event that changes one worker or run touches only its node.
 
 #### Sandboxed sessions (Docker)
 
@@ -2492,26 +2518,43 @@ follows the server both forward and back, so a rollback rolls the hosts back too
 ## Develop
 
 ```sh
-make test   # typecheck, gofmt, go vet, go test -race against a throwaway Postgres in Docker
-make run    # http://localhost:8080 (needs DATABASE_URL and READONLY_DATABASE_URL)
+make test       # typecheck, gofmt, go vet, make lint, cached go test -race against warm Postgres
+make test-full  # same as make test with -count=1 (uncached full run)
+make lint       # repo-wide walk checks (hygiene, doc comments, clock formatting, dbtest rules)
+make run        # http://localhost:8080 (needs DATABASE_URL and READONLY_DATABASE_URL)
 ```
 
-Tests talk to a fake Paseo daemon (`internal/paseo/paseotest`). Database tests get their own
-database and read-only role (`internal/dbtest`) on the server in `TEST_DATABASE_URL`, which
-`make test` sets when it is empty. If you set it to your own Postgres, give that server
-`max_connections=150` as `scripts/with-test-postgres` does: the tests run in parallel, and
-Postgres's default of 100 runs out ("too many clients").
+Tests talk to a fake Paseo daemon (`internal/paseo/paseotest`). Database tests get an isolated
+migrated database and read-only role (`internal/dbtest`) on the server in `TEST_DATABASE_URL`,
+which `scripts/with-test-postgres` sets when it is empty. By default, `scripts/with-test-postgres`
+reuses a warm tmpfs-backed Postgres 18 container (`intelligence-test-pg-warm` on `127.0.0.1:15432`)
+so repeated runs skip container startup and keep `TEST_DATABASE_URL` stable for Go's test cache;
+set `INTELLIGENCE_TEST_PG_EPHEMERAL=1` for a one-shot throwaway container removed on exit (or
+`INTELLIGENCE_TEST_PG_RESET=1` to recreate the warm container). If you point `TEST_DATABASE_URL`
+at your own Postgres, give that server `max_connections=2000` as `scripts/with-test-postgres` does
+so parallel test binaries and pooled connections never run out ("too many clients").
 
-Every package whose tests use `dbtest` has a `TestMain` that calls `dbtest.RunWithTemplate` (a
-`dbtest` test fails when one does not): it migrates one template database once and clones it for
-each test, instead of migrating every test database; each clone still gets its own read-only role.
+Every package whose tests use `dbtest` has a `TestMain` that calls `dbtest.RunWithTemplate` (checked
+by `make lint`): `dbtest` migrates one shared template database per migration hash (`tmpl_<hash>`)
+and reuses a pool of warm per-hash slot databases (`s_<hash>_<id>`) and cached per-slot account-role
+pools across tests. Between tests, `dbtest` verifies a schema/trigger/function/index/role
+fingerprint, resets session roles and GUCs (`RESET ROLE; RESET ALL`), and clears touched tables via
+FK-ordered `DELETE` + sequence restart (dropping and recreating any slot whose DDL, role, or seeded
+rows changed). On startup, `dbtest` automatically garbage-collects idle templates, slots, and roles
+left by stale migration hashes while sparing any hash holding an advisory lock or active connection.
 
-Every test in those packages starts with `t.Parallel()`, since each has its own database;
-`TestEveryDatabasePackageTestRunsInParallel` (in `internal/dbtest`) fails on one that does not,
-unless a line of its doc comment starts with "Not parallel:" and says why. Parallel tests must
-not write into shared fixtures such as `sampleReport` or `workflow.Starting`: copy them, and
-decode JSON into a new value, not a copy that shares their slices. The race detector fails such a
-test.
+Repo-wide file walks (hygiene scans, tracked/outgoing agent-output checks, doc-comment checks,
+server clock-formatting checks, and `dbtest`'s template/parallel checks) live behind the `lint`
+build tag so editing one package does not bust unrelated packages in `go test ./...`. `make test`
+and CI run them via `make lint` (`LINT_TESTS`), and the Docker image build runs `go test -tags=lint
+-count=1 ./...`.
+
+Every test in database packages starts with `t.Parallel()`, since each has its own database slot;
+`TestEveryDatabasePackageTestRunsInParallel` (in `internal/dbtest`, run by `make lint`) fails on one
+that does not, unless a line of its doc comment starts with "Not parallel:" and says why. Parallel
+tests must not write into shared fixtures such as `sampleReport` or `workflow.Starting`: copy them,
+and decode JSON into a new value, not a copy that shares their slices. The race detector fails such
+a test.
 
 ### Type-checking and bundling the browser scripts
 
@@ -2546,6 +2589,17 @@ and message without line numbers. `make typecheck` (`scripts/typecheck.mjs`) fai
 that is not in the baseline. It also fails when a baselined error is gone, until
 `make typecheck-baseline` removes it, so the count only shrinks; `--update` refuses to add
 errors. Fix new errors with types, not by growing the baseline.
+
+Browser script behaviour tests are `internal/web/ts/*.test.ts`, run by `bun test` against
+[happy-dom](https://github.com/capricorn86/happy-dom) pages (`internal/web/ts/testutil/`). They
+load the committed `dist/` bundles, the `.ts` sources or the remaining `.js` files, and the inline
+scripts read from the page templates (`workflows.html`, `proposals.html`, `transcript.html`).
+The Go tests that cover the same behaviour call them with `runBunTest`, which skips where Bun is
+missing except under `CI` or `INTELLIGENCE_REQUIRE_BUN`. The image build runs them in its
+`typecheck` stage, so its Go test stage needs no Bun or Node. No Go test evaluates a browser
+script under Node; `internal/hygiene` fails if one does. (The opt-in Playwright checks, run only
+when `GRIMM_BROWSER_SCRIPT` or `GRIMM_WORKFLOW_BROWSER_SCRIPT` is set, still drive a real browser
+through Node.)
 
 `make typecheck` needs [Bun](https://bun.sh) to install the toolchain (`bun install
 --frozen-lockfile --ignore-scripts` into the git-ignored `node_modules/`); after that Node also
@@ -2663,6 +2717,9 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   decided).
 - `GET /api/grimm/sessions/{id}/stream` and `GET .../workers/{name}/stream`: server-sent events
   (`state`, `thread`, `bus`, `activity`; `worker`, `entries`), rows of the `grimm_*` views.
+- `GET /api/grimm/sessions/{id}/thread?before=<cursor>&limit=<turns>` or `?around=<item_id>`: one
+  turn-aligned page of `grimm_thread` rows (`limit` 1 to 50 turns, default 12; at most 300 rows),
+  `{"items","more","before"}`, plus `"more_after"` for `around` (404 for an unknown item).
 - `POST /api/grimm/agent` (host key, `X-Paseo-Agent-Id`): an `intelligence grimm` command.
 - `GET /hosts`: a collapsible tree of hosts > workspaces (with their project, branch and diff stat) >
   agents (with their status; sub-agents indented),
@@ -3048,16 +3105,19 @@ that still holds the files; the server cannot recover them from a path alone.
 
 ## Test capacity
 
-`make test` holds one of two host-wide leases for its entire suite, including `go vet` and the
-throwaway Postgres. Direct `scripts/with-test-postgres` calls use the same lease; nested calls
-share it. To run a full suite against an existing test database, use `make test` with
-`TEST_DATABASE_URL` set, or `scripts/with-test-capacity go test -race -timeout=30m ./...`.
+`make test` holds one of two host-wide leases for its entire suite, including `go vet`, `make lint`,
+and Postgres (`scripts/with-test-postgres`). Direct `scripts/with-test-postgres` calls use the same
+lease; nested calls share it. To run a full suite against an existing test database, use `make test`
+with `TEST_DATABASE_URL` set, or `scripts/with-test-capacity go test -race -timeout=30m ./...`.
 Reviewers use these leased entry points too. The entire web package is heavy; run
 `scripts/with-test-capacity go test -race -timeout=30m ./internal/web` for it.
-To run one package's tests with race detection against a fresh throwaway Postgres, use
-`make test-pkg PKG=./internal/whatsnew`. This also holds a host-wide lease.
-Narrow tests with `-run` can run directly during iteration. `make test` sets a 30-minute
-package timeout so a slow shared host does not hit Go's ten-minute default.
+To run one package's tests with race detection against the shared warm Postgres (or a one-shot
+container with `INTELLIGENCE_TEST_PG_EPHEMERAL=1`), use `make test-pkg PKG=./internal/whatsnew`.
+This also holds a host-wide lease.
+Narrow tests with `-run` can run directly during iteration. `make test` bounds concurrency and Go
+heap (`GOGC=50 GOMEMLIMIT=384MiB -p 6 -parallel 12`) so two concurrent leases stay within a safe
+memory envelope, and sets a 30-minute package timeout so a slow shared host does not hit Go's
+ten-minute default.
 
 `scripts/with-test-capacity` uses standard-library Go advisory file locks in `/var/lock`, shared
 across users and worktrees. Existing files open without `O_CREATE`, so Linux

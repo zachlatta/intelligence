@@ -9,6 +9,7 @@ import (
 )
 
 func TestValidateFileAndPath(t *testing.T) {
+	t.Parallel()
 	var pngBuf bytes.Buffer
 	if err := png.Encode(&pngBuf, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
 		t.Fatal(err)
@@ -51,6 +52,7 @@ func TestValidateFileAndPath(t *testing.T) {
 }
 
 func TestValidateFileRejectsInvalid(t *testing.T) {
+	t.Parallel()
 	if _, err := ValidateFile("empty.txt", nil); err == nil {
 		t.Fatal("accepted empty file")
 	}
@@ -65,6 +67,7 @@ func TestValidateFileRejectsInvalid(t *testing.T) {
 }
 
 func TestSafeDisplayName(t *testing.T) {
+	t.Parallel()
 	got := SafeDisplayName("  ../dir/my report;\n(v1).pdf \x00 ")
 	if strings.ContainsAny(got, "\n\r\x00;") {
 		t.Fatalf("unsafe display name: %q", got)
