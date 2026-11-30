@@ -855,6 +855,9 @@ func (sp *slotPool) resetSlot(ctx context.Context, s *slot) bool {
 	if gotFP != s.fingerprint || rolesTampered {
 		return false
 	}
+	if !s.resetCachedPoolGUCs(ctx) {
+		return false
+	}
 	if len(dirtyTables) == 0 && len(dirtySeqs) == 0 {
 		return true
 	}
@@ -863,6 +866,51 @@ func (sp *slotPool) resetSlot(ctx context.Context, s *slot) bool {
 		// Rare cyclic FK (e.g. devbox_instances <-> devbox_proposals or workflow_runs <-> workflow_run_events):
 		// retry with replica role so FK triggers are skipped.
 		if !execDeleteBatch(ctx, s.owner, dirtyTables, dirtySeqs, true) {
+			return false
+		}
+	}
+	return true
+}
+
+// resetCachedPoolGUCs runs RESET ALL on every idle backend of the slot's readonly and cached
+// account-role pools so session-level GUC changes (e.g. set_config('row_security', 'off', false))
+// cannot leak to the next test while preserving Postgres's warm relcache and plan cache.
+func (s *slot) resetCachedPoolGUCs(ctx context.Context) bool {
+	if !resetPoolSessionGUCs(ctx, s.readonly) {
+		return false
+	}
+	s.acctMu.Lock()
+	pools := make([]*pgxpool.Pool, 0, len(s.accountPools))
+	for _, p := range s.accountPools {
+		pools = append(pools, p)
+	}
+	s.acctMu.Unlock()
+	for _, p := range pools {
+		if !resetPoolSessionGUCs(ctx, p) {
+			return false
+		}
+	}
+	return true
+}
+
+func resetPoolSessionGUCs(ctx context.Context, p *pgxpool.Pool) bool {
+	n := int(p.Stat().IdleConns())
+	if n == 0 {
+		return true
+	}
+	conns := make([]*pgxpool.Conn, 0, n)
+	defer func() {
+		for _, c := range conns {
+			c.Release()
+		}
+	}()
+	for range n {
+		c, err := p.Acquire(ctx)
+		if err != nil {
+			return false
+		}
+		conns = append(conns, c)
+		if _, err := c.Exec(ctx, "RESET ALL"); err != nil {
 			return false
 		}
 	}
