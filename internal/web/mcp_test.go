@@ -143,7 +143,8 @@ func TestMCPPagingAndTimeout(t *testing.T) {
 	if !strings.Contains(got, `"rowCount":0`) {
 		t.Fatal(got)
 	}
-	got = tool("query", `{"query":"SELECT pg_sleep(5)"}`)
+	hShort := newServer(t, d, d.Owner, "test", func(c *Config) { c.SQLTimeout = 30 * time.Millisecond })
+	got = rpc(t, hShort, token, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query","arguments":{"query":"SELECT pg_sleep(1)"}}}`)
 	if !strings.Contains(got, `"isError":true`) || !strings.Contains(got, "timeout") {
 		t.Fatal(got)
 	}
@@ -212,10 +213,7 @@ func TestMCPRunReadsAndAccountIsolation(t *testing.T) {
 	run := startRun(t, h, wf, "MCP run fixture")
 	_, token := mintMCP(t, h)
 	ts := h.(*testServer)
-	other, err := ts.store.Create(t.Context(), "outsider", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	other := extraAccountFor(t, ts, "outsider")
 	c := sessionFor(t, ts.store, other)
 	otherH := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { r.AddCookie(c); anon(h).ServeHTTP(w, r) })
 	_, otherToken := mintMCP(t, otherH)
@@ -329,10 +327,7 @@ func TestAccountMCPTokenControls(t *testing.T) {
 	h, _ := dbServer(t)
 	id, secret := mintMCP(t, h)
 	ts := h.(*testServer)
-	other, err := ts.store.Create(t.Context(), "tokenowner", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	other := extraAccountFor(t, ts, "tokenowner")
 	c := sessionFor(t, ts.store, other)
 	otherH := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { r.AddCookie(c); anon(h).ServeHTTP(w, r) })
 	otherID, _ := mintMCP(t, otherH)
@@ -369,10 +364,7 @@ func TestMCPTokenIsolationAndRevocation(t *testing.T) {
 	sendReport(t, h, sampleReport)
 	id, token := mintMCP(t, h)
 	ts := h.(*testServer)
-	other, err := ts.store.Create(t.Context(), "other", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	other := extraAccountFor(t, ts, "other")
 	c := sessionFor(t, ts.store, other)
 	otherH := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { r.AddCookie(c); anon(h).ServeHTTP(w, r) })
 	_, otherToken := mintMCP(t, otherH)

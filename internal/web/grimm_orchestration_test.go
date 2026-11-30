@@ -56,7 +56,7 @@ func TestGrimmAgentLargePayloadMoveRunGuardAndRunPageAttribution(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("timed out waiting for manager mgr-large-1")
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 
 	hostKey := keyOf(t, h, "host-1")

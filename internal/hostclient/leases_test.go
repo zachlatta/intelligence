@@ -25,6 +25,7 @@ func testLeases(token string) []devboxsecrets.Lease {
 }
 
 func TestLeaseSync(t *testing.T) {
+	t.Parallel()
 	dir := devboxsecrets.Dir{Path: t.TempDir()}
 	var next []devboxsecrets.Lease
 	var fetchErr error
@@ -62,6 +63,7 @@ func TestLeaseSync(t *testing.T) {
 }
 
 func TestFetchLeases(t *testing.T) {
+	t.Parallel()
 	var auth atomic.Value
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth.Store(r.Header.Get("Authorization"))
@@ -93,6 +95,7 @@ func TestFetchLeases(t *testing.T) {
 
 // switch_login on a devbox switches its leased Claude login in RAM; elsewhere cswap does.
 func TestSwitchLoginPrefersLeases(t *testing.T) {
+	t.Parallel()
 	dir := devboxsecrets.Dir{Path: t.TempDir()}
 	fallback := func(context.Context, string, string) (int, error) { return 7, nil }
 	sw := SwitchWithLeases(dir, fallback)

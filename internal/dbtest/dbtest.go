@@ -1,5 +1,5 @@
 // Package dbtest gives each test its own migrated Postgres database and read-only role, on the
-// server in TEST_DATABASE_URL (a superuser URL; `make test` starts a throwaway one).
+// server in TEST_DATABASE_URL (a superuser URL; `make test` starts a throwaway or warm one).
 package dbtest
 
 import (
@@ -8,9 +8,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"net/url"
 	"os"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -30,136 +33,64 @@ type DB struct {
 	ReadonlyURL string // how Readonly connects
 }
 
-var migratedTemplate *databaseTemplate
-
-type databaseTemplate struct {
-	once sync.Once
-	name string
-	err  error
-}
-
-// RunWithTemplate migrates one database on first use and clones it for subsequent fixtures.
-// Call it from TestMain. Each New still makes its own database and roles.
+// RunWithTemplate runs the package's tests against a shared pool of pre-migrated databases
+// (keyed by migration hash across packages and warm Postgres runs) and closes the package's
+// pooled connections before exiting. Call it from TestMain.
 func RunWithTemplate(m *testing.M) int {
-	tmpl := &databaseTemplate{}
-	migratedTemplate = tmpl
 	code := m.Run()
-	if tmpl.name != "" {
-		if err := tmpl.drop(); err != nil {
-			fmt.Fprintln(os.Stderr, "drop test database template:", err)
-			return 1
-		}
-	}
+	closeDefaultPool()
 	return code
 }
 
-func (tmpl *databaseTemplate) prepare(ctx context.Context, admin *pgx.Conn, name, dsn string) {
-	if _, tmpl.err = admin.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize()); tmpl.err != nil {
-		return
-	}
-	tmpl.name = name
-	cfg, err := pgxpool.ParseConfig(dsn)
-	if err != nil {
-		tmpl.err = err
-		return
-	}
-	cfg.MaxConns = 2
-	cfg.MinConns = 0
-	p, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		tmpl.err = err
-		return
-	}
-	defer p.Close()
-	tmpl.err = db.Migrate(ctx, p)
-}
-
-func (tmpl *databaseTemplate) drop() error {
-	ctx := context.Background()
-	admin, err := pgx.Connect(ctx, os.Getenv("TEST_DATABASE_URL"))
-	if err != nil {
-		return err
-	}
-	defer admin.Close(ctx)
-	_, err = admin.Exec(ctx, "DROP DATABASE "+pgx.Identifier{tmpl.name}.Sanitize())
-	return err
-}
-
-// New makes a fresh migrated database and sets up its read-only role. Both go when the test ends.
+// New returns a clean migrated database and read-only role. Clean databases are reset and
+// returned to an internal slot pool when the test finishes; databases whose DDL, role, or
+// pools were mutated are dropped and recreated on demand.
 func New(t testing.TB) DB {
 	t.Helper()
 	base := os.Getenv("TEST_DATABASE_URL")
 	if base == "" {
 		t.Fatal("TEST_DATABASE_URL is not set: run make test or make test-pkg PKG=./internal/yourpackage")
 	}
-	ctx := context.Background()
-	suffix := randHex(t)
-	name, role, pass := "t_"+suffix, "ro_"+suffix, randHex(t)
-
-	admin, err := pgx.Connect(ctx, base)
+	sp, err := getSlotPool(base)
 	if err != nil {
-		t.Fatalf("connect TEST_DATABASE_URL: %v", err)
+		t.Fatalf("init dbtest pool: %v", err)
 	}
-
-	t.Cleanup(func() { _ = admin.Close(context.Background()) })
-	create := "CREATE DATABASE " + pgx.Identifier{name}.Sanitize()
-	if tmpl := migratedTemplate; tmpl != nil {
-		tmpl.once.Do(func() {
-			templateName := "tmpl_" + suffix
-			tmpl.prepare(ctx, admin, templateName, withDB(t, base, templateName, "", ""))
-		})
-		if tmpl.err != nil {
-			t.Fatalf("prepare test database template: %v", tmpl.err)
-		}
-		create += " TEMPLATE " + pgx.Identifier{tmpl.name}.Sanitize()
-	}
-	if _, err := admin.Exec(ctx, create); err != nil {
-		t.Fatal(err)
+	s, err := sp.acquire(context.Background())
+	if err != nil {
+		t.Fatalf("acquire test database: %v", err)
 	}
 	t.Cleanup(func() {
-		ctx := context.Background()
-		_, _ = admin.Exec(ctx, "DROP DATABASE IF EXISTS "+pgx.Identifier{name}.Sanitize()+" WITH (FORCE)")
-		// each account's role (db.AccountRoles) is named after the read-only role
-		if rows, err := admin.Query(ctx, "SELECT rolname FROM pg_roles WHERE starts_with(rolname, $1)", role+"_a"); err == nil {
-			accountRoles, _ := pgx.CollectRows(rows, pgx.RowTo[string])
-			for _, r := range accountRoles {
-				_, _ = admin.Exec(ctx, "DROP ROLE IF EXISTS "+pgx.Identifier{r}.Sanitize())
-			}
-		}
-		_, _ = admin.Exec(ctx, "DROP ROLE IF EXISTS "+pgx.Identifier{role}.Sanitize())
+		sp.release(s)
 	})
-
-	ownerURL := withDB(t, base, name, "", "")
-	owner := pool(t, ownerURL)
-	if migratedTemplate == nil {
-		if err := db.Migrate(ctx, owner); err != nil {
-			t.Fatalf("migrate: %v", err)
-		}
+	return DB{
+		Owner:       s.owner,
+		Readonly:    s.readonly,
+		Name:        s.name,
+		Role:        s.role,
+		OwnerURL:    s.ownerURL,
+		ReadonlyURL: s.readonlyURL,
 	}
-	if err := db.EnsureReadonlyRole(ctx, owner, role, pass); err != nil {
-		t.Fatalf("read-only role: %v", err)
-	}
-	roURL := withDB(t, base, name, role, pass)
-	return DB{Owner: owner, Readonly: pool(t, roURL), Name: name, Role: role, OwnerURL: ownerURL, ReadonlyURL: roURL}
 }
 
 // Pool is another owner pool on d's database, as a second server instance would have.
 func Pool(t testing.TB, d DB) *pgxpool.Pool {
 	t.Helper()
-	return pool(t, d.OwnerURL)
+	return openPool(t, d.OwnerURL)
 }
 
 // Reconnect gives d a fresh read-only pool, so role settings changed since apply.
 func Reconnect(t testing.TB, d DB) DB {
 	t.Helper()
+	markDirty(d.Name)
 	d.Readonly.Close()
-	d.Readonly = pool(t, d.ReadonlyURL)
+	d.Readonly = openPool(t, d.ReadonlyURL)
 	return d
 }
 
 // ReconnectAs gives d a fresh read-only pool that logs in with password, after it changed.
 func ReconnectAs(t testing.TB, d DB, role, password string) DB {
 	t.Helper()
+	markDirty(d.Name)
 	u, err := url.Parse(d.ReadonlyURL)
 	if err != nil {
 		t.Fatal(err)
@@ -169,15 +100,9 @@ func ReconnectAs(t testing.TB, d DB, role, password string) DB {
 	return Reconnect(t, d)
 }
 
-func pool(t testing.TB, dsn string) *pgxpool.Pool {
+func openPool(t testing.TB, dsn string) *pgxpool.Pool {
 	t.Helper()
-	cfg, err := pgxpool.ParseConfig(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.MaxConns = 4
-	cfg.MinConns = 0
-	p, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	p, err := newPool(context.Background(), dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,25 +110,33 @@ func pool(t testing.TB, dsn string) *pgxpool.Pool {
 	return p
 }
 
+func newPool(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, err
+	}
+	cfg.MaxConns = 4
+	cfg.MinConns = 0
+	return pgxpool.NewWithConfig(ctx, cfg)
+}
+
 // withDB is base pointed at database name, as user/pass when user is set.
-func withDB(t testing.TB, base, name, user, pass string) string {
-	t.Helper()
+func withDB(base, name, user, pass string) (string, error) {
 	u, err := url.Parse(base)
 	if err != nil {
-		t.Fatal(err)
+		return "", err
 	}
 	u.Path = "/" + name
 	if user != "" {
 		u.User = url.UserPassword(user, pass)
 	}
-	return u.String()
+	return u.String(), nil
 }
 
-func randHex(t testing.TB) string {
-	t.Helper()
+func randHex() string {
 	b := make([]byte, 6)
 	if _, err := rand.Read(b); err != nil {
-		t.Fatal(err)
+		panic(err)
 	}
 	return hex.EncodeToString(b)
 }
@@ -241,4 +174,999 @@ func Reader(t testing.TB, d DB, host string) *pgxpool.Pool {
 		t.Fatal(err)
 	}
 	return p
+}
+
+// --- Reusable DB slot pool ---
+
+var (
+	poolMu      sync.Mutex
+	defaultPool *slotPool
+)
+
+func getSlotPool(base string) (*slotPool, error) {
+	poolMu.Lock()
+	defer poolMu.Unlock()
+	if defaultPool != nil && defaultPool.base == base {
+		return defaultPool, nil
+	}
+	if defaultPool != nil {
+		defaultPool.closeAll()
+	}
+	hash := db.MigrationHash()
+	sp := &slotPool{
+		base:        base,
+		hash:        hash,
+		tmplName:    "tmpl_" + hash,
+		tmplLockKey: tmplLockKeyFor(hash),
+		slotClass:   slotClassFor(hash),
+		byName:      make(map[string]*slot),
+		byReadonly:  make(map[*pgxpool.Pool]*slot),
+	}
+	defaultPool = sp
+	db.SetAccountPoolCache(sp)
+	return sp, nil
+}
+
+func tmplLockKeyFor(hash string) int64 {
+	h64 := fnv.New64a()
+	_, _ = h64.Write([]byte("dbtest-tmpl-" + hash))
+	return int64(h64.Sum64() & 0x7fffffffffffffff)
+}
+
+func slotClassFor(hash string) int32 {
+	h32 := fnv.New32a()
+	_, _ = h32.Write([]byte("dbtest-slot-" + hash))
+	return int32(h32.Sum32() & 0x7fffffff)
+}
+
+// gcLockKey serializes stale-hash garbage collection across concurrent test binaries.
+const gcLockKey int64 = 0x6462746573746763 // "dbtestgc"
+
+func closeDefaultPool() {
+	db.SetAccountPoolCache(nil)
+	poolMu.Lock()
+	sp := defaultPool
+	defaultPool = nil
+	poolMu.Unlock()
+	if sp != nil {
+		sp.closeAll()
+	}
+}
+
+func markDirty(dbName string) {
+	poolMu.Lock()
+	sp := defaultPool
+	poolMu.Unlock()
+	if sp == nil {
+		return
+	}
+	sp.mu.Lock()
+	s := sp.byName[dbName]
+	if s != nil {
+		s.dirty.Store(true)
+		delete(sp.byReadonly, s.readonly)
+	}
+	sp.mu.Unlock()
+}
+
+type slot struct {
+	id          int32
+	name        string
+	role        string
+	pass        string
+	ownerURL    string
+	readonlyURL string
+	owner       *pgxpool.Pool
+	readonly    *pgxpool.Pool
+	fingerprint string
+	dirty       atomic.Bool
+
+	acctMu       sync.Mutex
+	accountPools map[string]*pgxpool.Pool
+}
+
+func (s *slot) closeAccountPools() {
+	s.acctMu.Lock()
+	pools := s.accountPools
+	s.accountPools = nil
+	s.acctMu.Unlock()
+	for _, p := range pools {
+		p.Close()
+	}
+}
+
+type slotPool struct {
+	base        string
+	hash        string
+	tmplName    string
+	tmplLockKey int64
+	slotClass   int32
+
+	mu         sync.Mutex
+	free       []*slot
+	byName     map[string]*slot
+	byReadonly map[*pgxpool.Pool]*slot
+	all        []*slot
+
+	adminMu   sync.Mutex
+	admin     *pgx.Conn
+	tmplReady bool
+	gcDone    bool
+	nextHint  int32
+
+	resetSQLMu sync.Mutex
+	fpSQL      string // cached fast fingerprint SQL (includes migration-seeded tables)
+	inspectSQL string // cached single-query prepared inspect SQL (fingerprint + dirty tables/seqs/roles)
+}
+
+// fingerprintExpr is a fast SQL expression returning a deterministic digest of the slot's
+// schema (tables, views, indexes, columns via relnatts, RLS, ACLs, options), constraints,
+// policies, triggers, functions, schemas, schema_migrations count, and read-only role
+// credentials/settings.
+// Parameter $1 is the read-only role name.
+const fingerprintExpr = `(
+	(SELECT count(*)::text || ':' || coalesce(sum(oid::bigint), 0)::text || ':' ||
+		coalesce(sum(relnatts::bigint), 0)::text || ':' ||
+		count(*) FILTER (WHERE relrowsecurity)::text || ':' ||
+		coalesce(sum(octet_length(coalesce(relacl::text, ''))), 0)::text || ':' ||
+		coalesce(sum(octet_length(coalesce(reloptions::text, ''))), 0)::text
+		FROM pg_class
+		WHERE relkind IN ('r','p','v','m','f','i','I') AND relnamespace >= 2200)
+	|| '#' ||
+	(SELECT count(*)::text FROM pg_constraint WHERE connamespace = 2200)
+	|| '#' ||
+	(SELECT count(*)::text FROM pg_policy)
+	|| '#' ||
+	(SELECT count(*)::text || ':' || coalesce(sum(oid::bigint), 0)::text
+		FROM pg_trigger WHERE NOT tgisinternal)
+	|| '#' ||
+	coalesce((SELECT count(*)::text || ':' || md5(string_agg(proname || ':' || coalesce(prosrc, ''), '|' ORDER BY oid))
+		FROM pg_proc WHERE pronamespace >= 2200), '0')
+	|| '#' ||
+	(SELECT count(*)::text FROM pg_namespace
+		WHERE oid >= 2200 AND nspname NOT LIKE 'pg_toast%' AND nspname NOT LIKE 'pg_temp%')
+	|| '#' ||
+	(SELECT count(*)::text FROM public.schema_migrations)
+	|| '#' ||
+	coalesce((SELECT rolsuper::text || ':' || rolbypassrls::text || ':' || rolcreaterole::text || ':' || coalesce(rolpassword, '')
+		FROM pg_authid WHERE rolname = $1), 'MISSING')
+	|| '#' ||
+	coalesce((SELECT string_agg(cfg, ',' ORDER BY cfg)
+		FROM pg_db_role_setting s JOIN pg_roles r ON r.oid = s.setrole, unnest(s.setconfig) AS cfg
+		WHERE r.rolname = $1), '')
+)`
+
+func (sp *slotPool) adminConnLocked(ctx context.Context) (*pgx.Conn, error) {
+	if sp.admin != nil && !sp.admin.IsClosed() {
+		return sp.admin, nil
+	}
+	c, err := pgx.Connect(ctx, sp.base)
+	if err != nil {
+		return nil, fmt.Errorf("connect TEST_DATABASE_URL: %w", err)
+	}
+	sp.admin = c
+	return c, nil
+}
+
+func (sp *slotPool) ensureTemplateLocked(ctx context.Context, admin *pgx.Conn) error {
+	if !sp.gcDone {
+		sp.gcDone = true
+		_, _ = gcStaleHashes(ctx, admin, sp.hash)
+	}
+	if sp.tmplReady {
+		return nil
+	}
+	var exists bool
+	if err := admin.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)", sp.tmplName).Scan(&exists); err != nil {
+		return err
+	}
+	if exists {
+		sp.tmplReady = true
+		return nil
+	}
+	if _, err := admin.Exec(ctx, "SELECT pg_advisory_lock($1)", sp.tmplLockKey); err != nil {
+		return err
+	}
+	defer admin.Exec(context.Background(), "SELECT pg_advisory_unlock($1)", sp.tmplLockKey) //nolint:errcheck
+
+	if err := admin.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)", sp.tmplName).Scan(&exists); err != nil {
+		return err
+	}
+	if exists {
+		sp.tmplReady = true
+		return nil
+	}
+
+	tmpName := "tmpl_build_" + randHex()
+	if _, err := admin.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{tmpName}.Sanitize()); err != nil {
+		return err
+	}
+	tmpURL, err := withDB(sp.base, tmpName, "", "")
+	if err != nil {
+		return err
+	}
+	cfg, err := pgxpool.ParseConfig(tmpURL)
+	if err != nil {
+		return err
+	}
+	cfg.MaxConns = 2
+	cfg.MinConns = 0
+	p, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	migErr := db.Migrate(ctx, p)
+	var tmplMeta string
+	if migErr == nil {
+		tmplMeta, migErr = inspectTemplateMeta(ctx, p)
+	}
+	p.Close()
+	if migErr != nil {
+		_, _ = admin.Exec(context.Background(), "DROP DATABASE IF EXISTS "+pgx.Identifier{tmpName}.Sanitize()+" WITH (FORCE)")
+		return fmt.Errorf("migrate template: %w", migErr)
+	}
+	if _, err := admin.Exec(ctx, "COMMENT ON DATABASE "+pgx.Identifier{tmpName}.Sanitize()+" IS "+quoteLiteral(tmplMeta)); err != nil {
+		_, _ = admin.Exec(context.Background(), "DROP DATABASE IF EXISTS "+pgx.Identifier{tmpName}.Sanitize()+" WITH (FORCE)")
+		return fmt.Errorf("comment template: %w", err)
+	}
+	if _, err := admin.Exec(ctx, "ALTER DATABASE "+pgx.Identifier{tmpName}.Sanitize()+" RENAME TO "+pgx.Identifier{sp.tmplName}.Sanitize()); err != nil {
+		_, _ = admin.Exec(context.Background(), "DROP DATABASE IF EXISTS "+pgx.Identifier{tmpName}.Sanitize()+" WITH (FORCE)")
+		return fmt.Errorf("rename template: %w", err)
+	}
+	sp.tmplReady = true
+	return nil
+}
+
+// extractMigrationHash returns the 12-hex-char migration hash embedded in a dbtest template
+// ("tmpl_<hash>") or slot ("s_<hash>_<id>") database name, or "" for any other database.
+func extractMigrationHash(datname string) string {
+	if h, ok := strings.CutPrefix(datname, "tmpl_"); ok {
+		if isHex12(h) {
+			return h
+		}
+		return ""
+	}
+	if rest, ok := strings.CutPrefix(datname, "s_"); ok {
+		if h, _, ok := strings.Cut(rest, "_"); ok && isHex12(h) {
+			return h
+		}
+	}
+	return ""
+}
+
+func isHex12(s string) bool {
+	if len(s) != 12 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// gcStaleHashes drops template and slot databases (and their read-only/account roles) belonging
+// to migration hashes other than keepHash, skipping any hash that holds a template/slot advisory
+// lock or has an active connection so concurrent worktrees on other branches are never disrupted.
+// When wait is false (normal startup), it skips immediately if another process holds gcLockKey.
+func gcStaleHashes(ctx context.Context, admin *pgx.Conn, keepHash string) (int, error) {
+	return gcStaleHashesLocked(ctx, admin, keepHash, false)
+}
+
+func gcStaleHashesLocked(ctx context.Context, admin *pgx.Conn, keepHash string, wait bool) (int, error) {
+	if wait {
+		if _, err := admin.Exec(ctx, "SELECT pg_advisory_lock($1)", gcLockKey); err != nil {
+			return 0, err
+		}
+	} else {
+		var locked bool
+		if err := admin.QueryRow(ctx, "SELECT pg_try_advisory_lock($1)", gcLockKey).Scan(&locked); err != nil {
+			return 0, err
+		}
+		if !locked {
+			return 0, nil
+		}
+	}
+	defer admin.Exec(context.Background(), "SELECT pg_advisory_unlock($1)", gcLockKey) //nolint:errcheck
+
+	rows, err := admin.Query(ctx, `SELECT datname FROM pg_database WHERE datname LIKE 'tmpl_%' OR datname LIKE 's_%'`)
+	if err != nil {
+		return 0, err
+	}
+	names, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return 0, err
+	}
+	byHash := make(map[string][]string)
+	for _, name := range names {
+		h := extractMigrationHash(name)
+		if h == "" || h == keepHash {
+			continue
+		}
+		byHash[h] = append(byHash[h], name)
+	}
+	dropped := 0
+	for h, dbs := range byHash {
+		tmplKey := tmplLockKeyFor(h)
+		var gotTmpl bool
+		if err := admin.QueryRow(ctx, "SELECT pg_try_advisory_lock($1)", tmplKey).Scan(&gotTmpl); err != nil || !gotTmpl {
+			continue
+		}
+		var inUse bool
+		if err := admin.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM pg_locks
+				WHERE locktype = 'advisory' AND objsubid = 2 AND classid = $1::oid
+			) OR EXISTS (
+				SELECT 1 FROM pg_stat_activity
+				WHERE datname = $2 OR starts_with(datname, $3)
+			)`, slotClassFor(h), "tmpl_"+h, "s_"+h+"_").Scan(&inUse); err != nil || inUse {
+			_, _ = admin.Exec(context.Background(), "SELECT pg_advisory_unlock($1)", tmplKey)
+			continue
+		}
+		// Drop slots before the template so template references never block DROP DATABASE.
+		allDropped := true
+		for _, dbName := range dbs {
+			if strings.HasPrefix(dbName, "tmpl_") {
+				continue
+			}
+			if _, err := admin.Exec(ctx, "DROP DATABASE IF EXISTS "+pgx.Identifier{dbName}.Sanitize()); err != nil {
+				allDropped = false
+			} else {
+				dropped++
+			}
+		}
+		for _, dbName := range dbs {
+			if !strings.HasPrefix(dbName, "tmpl_") {
+				continue
+			}
+			if _, err := admin.Exec(ctx, "DROP DATABASE IF EXISTS "+pgx.Identifier{dbName}.Sanitize()); err != nil {
+				allDropped = false
+			} else {
+				dropped++
+			}
+		}
+		if allDropped {
+			// Drop account roles first, then slot read-only roles (since account roles are members).
+			if rrows, err := admin.Query(ctx, "SELECT rolname FROM pg_roles WHERE starts_with(rolname, $1) ORDER BY length(rolname) DESC", "ro_"+h+"_"); err == nil {
+				roles, _ := pgx.CollectRows(rrows, pgx.RowTo[string])
+				for _, r := range roles {
+					_, _ = admin.Exec(ctx, "DROP ROLE IF EXISTS "+pgx.Identifier{r}.Sanitize())
+				}
+			}
+		}
+		_, _ = admin.Exec(context.Background(), "SELECT pg_advisory_unlock($1)", tmplKey)
+	}
+	return dropped, nil
+}
+
+// inspectTemplateMeta returns "empty1,empty2,...|seeded1,seeded2,..." for all public base tables
+// (excluding schema_migrations) right after migrations run, so no process ever needs to connect
+// to the template DB again after it is renamed into place.
+func inspectTemplateMeta(ctx context.Context, p *pgxpool.Pool) (string, error) {
+	rows, err := p.Query(ctx, `
+		SELECT tablename FROM pg_tables
+		WHERE schemaname = 'public' AND tablename <> 'schema_migrations'
+		ORDER BY tablename`)
+	if err != nil {
+		return "", err
+	}
+	tables, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return "", err
+	}
+	batch := &pgx.Batch{}
+	for _, tbl := range tables {
+		batch.Queue("SELECT EXISTS (SELECT 1 FROM " + pgx.Identifier{"public", tbl}.Sanitize() + " LIMIT 1)")
+	}
+	br := p.SendBatch(ctx, batch)
+	var emptyTables, seededTables []string
+	for _, tbl := range tables {
+		var hasRows bool
+		if err := br.QueryRow().Scan(&hasRows); err != nil {
+			_ = br.Close()
+			return "", err
+		}
+		if hasRows {
+			seededTables = append(seededTables, tbl)
+		} else {
+			emptyTables = append(emptyTables, tbl)
+		}
+	}
+	_ = br.Close()
+
+	// Topologically sort emptyTables in FK deletion order (children before parents) so
+	// DELETE FROM can run without changing session_replication_role (which resets PG's plan cache).
+	emptyTables = sortChildrenFirst(ctx, p, emptyTables)
+
+	seqRows, err := p.Query(ctx, `
+		SELECT sequencename FROM pg_sequences
+		WHERE schemaname = 'public'
+		ORDER BY sequencename`)
+	if err != nil {
+		return "", err
+	}
+	seqs, err := pgx.CollectRows(seqRows, pgx.RowTo[string])
+	if err != nil {
+		return "", err
+	}
+	return strings.Join(emptyTables, ",") + "|" + strings.Join(seededTables, ",") + "|" + strings.Join(seqs, ","), nil
+}
+
+// sortChildrenFirst orders tables so referencing (child) tables appear before referenced (parent)
+// tables using Kahn's algorithm. Any tables involved in FK cycles are appended deterministically.
+func sortChildrenFirst(ctx context.Context, p *pgxpool.Pool, tables []string) []string {
+	inSet := make(map[string]bool, len(tables))
+	for _, t := range tables {
+		inSet[t] = true
+	}
+	rows, err := p.Query(ctx, `
+		SELECT DISTINCT c.relname, r.relname
+		FROM pg_constraint con
+		JOIN pg_class c ON c.oid = con.conrelid
+		JOIN pg_class r ON r.oid = con.confrelid
+		WHERE con.contype = 'f' AND con.connamespace = 'public'::regnamespace
+		  AND c.relname <> r.relname`)
+	if err != nil {
+		return tables
+	}
+	// Edge child -> parent means child must be deleted before parent (parent waits on child).
+	parentsOf := make(map[string][]string, len(tables))
+	inDegree := make(map[string]int, len(tables))
+	for rows.Next() {
+		var child, parent string
+		if err := rows.Scan(&child, &parent); err != nil {
+			rows.Close()
+			return tables
+		}
+		if inSet[child] && inSet[parent] {
+			parentsOf[child] = append(parentsOf[child], parent)
+			inDegree[parent]++
+		}
+	}
+	rows.Close()
+
+	var queue []string
+	for _, t := range tables {
+		if inDegree[t] == 0 {
+			queue = append(queue, t)
+		}
+	}
+	out := make([]string, 0, len(tables))
+	placed := make(map[string]bool, len(tables))
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		out = append(out, cur)
+		placed[cur] = true
+		for _, par := range parentsOf[cur] {
+			inDegree[par]--
+			if inDegree[par] == 0 {
+				queue = append(queue, par)
+			}
+		}
+	}
+	for _, t := range tables {
+		if !placed[t] {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// claimSlotIDLocked acquires a cluster-wide session advisory lock for an unused slot ID.
+func (sp *slotPool) claimSlotIDLocked(ctx context.Context, admin *pgx.Conn) (int32, error) {
+	for attempt := 0; attempt < 2048; attempt++ {
+		var candidate int32
+		err := admin.QueryRow(ctx, `
+			SELECT i FROM generate_series($2::int, $2::int + 1023) AS i
+			WHERE NOT EXISTS (
+				SELECT 1 FROM pg_locks
+				WHERE locktype = 'advisory' AND classid = $1::oid AND objid = i::oid
+			)
+			ORDER BY i LIMIT 1`, sp.slotClass, sp.nextHint).Scan(&candidate)
+		if err != nil {
+			// Fallback to starting from 0 if hint ran past 1024.
+			sp.nextHint = 0
+			continue
+		}
+		var ok bool
+		if err := admin.QueryRow(ctx, "SELECT pg_try_advisory_lock($1::int, $2::int)", sp.slotClass, candidate).Scan(&ok); err != nil {
+			return 0, err
+		}
+		if ok {
+			sp.nextHint = candidate + 1
+			return candidate, nil
+		}
+		sp.nextHint = candidate + 1
+	}
+	return 0, errors.New("exhausted dbtest slot IDs")
+}
+
+func (sp *slotPool) acquire(ctx context.Context) (*slot, error) {
+	// Fast path: pop an already-warm, clean slot from this process's free list.
+	sp.mu.Lock()
+	if n := len(sp.free); n > 0 {
+		s := sp.free[n-1]
+		sp.free = sp.free[:n-1]
+		sp.mu.Unlock()
+		return s, nil
+	}
+	sp.mu.Unlock()
+
+	// Cold path: claim a cluster-wide slot ID and attach to (or create) its database.
+	sp.adminMu.Lock()
+	admin, err := sp.adminConnLocked(ctx)
+	if err != nil {
+		sp.adminMu.Unlock()
+		return nil, err
+	}
+	id, err := sp.claimSlotIDLocked(ctx, admin)
+	if err != nil {
+		sp.adminMu.Unlock()
+		return nil, err
+	}
+	name := fmt.Sprintf("s_%s_%d", sp.hash, id)
+	role := fmt.Sprintf("ro_%s_%d", sp.hash, id)
+	pass := fmt.Sprintf("pw_%s_%d", sp.hash, id)
+	var savedFP string
+	var dbExists, roleExists bool
+	err = admin.QueryRow(ctx, `
+		SELECT
+			EXISTS (SELECT 1 FROM pg_database WHERE datname = $1),
+			EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $2),
+			coalesce((SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = $1), '')`,
+		name, role).Scan(&dbExists, &roleExists, &savedFP)
+	sp.adminMu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+
+	s, err := sp.initSlot(ctx, id, name, role, pass, dbExists, roleExists, savedFP)
+	if err != nil {
+		return nil, err
+	}
+
+	sp.mu.Lock()
+	sp.byName[s.name] = s
+	sp.byReadonly[s.readonly] = s
+	sp.all = append(sp.all, s)
+	sp.mu.Unlock()
+	return s, nil
+}
+
+// Get implements db.AccountPoolCache, returning a warm per-slot account-role pool if cached.
+func (sp *slotPool) Get(readonly *pgxpool.Pool, role string) (*pgxpool.Pool, bool) {
+	sp.mu.Lock()
+	s := sp.byReadonly[readonly]
+	sp.mu.Unlock()
+	if s == nil || s.dirty.Load() {
+		return nil, false
+	}
+	s.acctMu.Lock()
+	p := s.accountPools[role]
+	s.acctMu.Unlock()
+	return p, p != nil
+}
+
+// Put implements db.AccountPoolCache, taking ownership of a newly opened account-role pool for the slot.
+func (sp *slotPool) Put(readonly *pgxpool.Pool, role string, pool *pgxpool.Pool) bool {
+	sp.mu.Lock()
+	s := sp.byReadonly[readonly]
+	sp.mu.Unlock()
+	if s == nil || s.dirty.Load() {
+		return false
+	}
+	s.acctMu.Lock()
+	defer s.acctMu.Unlock()
+	if s.dirty.Load() {
+		return false
+	}
+	if s.accountPools == nil {
+		s.accountPools = make(map[string]*pgxpool.Pool)
+	}
+	if _, exists := s.accountPools[role]; exists {
+		return false
+	}
+	s.accountPools[role] = pool
+	return true
+}
+
+func (sp *slotPool) initSlot(ctx context.Context, id int32, name, role, pass string, dbExists, roleExists bool, savedFP string) (*slot, error) {
+	ownerURL, err := withDB(sp.base, name, "", "")
+	if err != nil {
+		return nil, err
+	}
+	roURL, err := withDB(sp.base, name, role, pass)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := sp.ensureSchemaInfo(ctx); err != nil {
+		return nil, err
+	}
+	if dbExists && roleExists && savedFP != "" {
+		owner, err := newPool(ctx, ownerURL)
+		if err == nil {
+			ro, err2 := newPool(ctx, roURL)
+			if err2 == nil {
+				s := &slot{
+					id:          id,
+					name:        name,
+					role:        role,
+					pass:        pass,
+					ownerURL:    ownerURL,
+					readonlyURL: roURL,
+					owner:       owner,
+					readonly:    ro,
+					fingerprint: savedFP,
+				}
+				if sp.resetSlot(ctx, s) {
+					return s, nil
+				}
+				owner.Close()
+				ro.Close()
+			} else {
+				owner.Close()
+			}
+		}
+		// Existing slot was dirty or unreadable; drop and recreate cleanly.
+		sp.adminMu.Lock()
+		if admin, err := sp.adminConnLocked(ctx); err == nil {
+			sp.dropSlotDBLocked(ctx, admin, name, role)
+		}
+		sp.adminMu.Unlock()
+	} else if dbExists {
+		sp.adminMu.Lock()
+		if admin, err := sp.adminConnLocked(ctx); err == nil {
+			sp.dropSlotDBLocked(ctx, admin, name, role)
+		}
+		sp.adminMu.Unlock()
+	}
+
+	sp.adminMu.Lock()
+	admin, err := sp.adminConnLocked(ctx)
+	if err == nil {
+		err = sp.ensureTemplateLocked(ctx, admin)
+	}
+	if err == nil {
+		_, err = admin.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize()+
+			" TEMPLATE "+pgx.Identifier{sp.tmplName}.Sanitize()+" STRATEGY FILE_COPY")
+	}
+	sp.adminMu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+
+	owner, err := newPool(ctx, ownerURL)
+	if err != nil {
+		return nil, err
+	}
+	if err := db.EnsureReadonlyRole(ctx, owner, role, pass); err != nil {
+		owner.Close()
+		return nil, err
+	}
+	ro, err := newPool(ctx, roURL)
+	if err != nil {
+		owner.Close()
+		return nil, err
+	}
+	var fp string
+	if err := owner.QueryRow(ctx, sp.fpSQL, role).Scan(&fp); err != nil {
+		owner.Close()
+		ro.Close()
+		return nil, fmt.Errorf("fingerprint slot %s: %w", name, err)
+	}
+	// Persist fingerprint on the database so future test processes can verify & reuse it.
+	sp.adminMu.Lock()
+	if admin, err := sp.adminConnLocked(ctx); err == nil {
+		_, _ = admin.Exec(ctx, "COMMENT ON DATABASE "+pgx.Identifier{name}.Sanitize()+" IS "+quoteLiteral(fp))
+	}
+	sp.adminMu.Unlock()
+
+	return &slot{
+		id:          id,
+		name:        name,
+		role:        role,
+		pass:        pass,
+		ownerURL:    ownerURL,
+		readonlyURL: roURL,
+		owner:       owner,
+		readonly:    ro,
+		fingerprint: fp,
+	}, nil
+}
+
+func quoteLiteral(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+func (sp *slotPool) ensureSchemaInfo(ctx context.Context) error {
+	sp.resetSQLMu.Lock()
+	if sp.fpSQL != "" {
+		sp.resetSQLMu.Unlock()
+		return nil
+	}
+	sp.resetSQLMu.Unlock()
+
+	sp.adminMu.Lock()
+	admin, err := sp.adminConnLocked(ctx)
+	if err == nil {
+		err = sp.ensureTemplateLocked(ctx, admin)
+	}
+	var meta string
+	if err == nil {
+		err = admin.QueryRow(ctx,
+			"SELECT coalesce(shobj_description(oid, 'pg_database'), '') FROM pg_database WHERE datname = $1",
+			sp.tmplName).Scan(&meta)
+	}
+	sp.adminMu.Unlock()
+	if err != nil {
+		return err
+	}
+
+	parts := strings.SplitN(meta, "|", 3)
+	var emptyTables, seededTables, seqs []string
+	if len(parts) > 0 && parts[0] != "" {
+		emptyTables = strings.Split(parts[0], ",")
+	}
+	if len(parts) > 1 && parts[1] != "" {
+		seededTables = strings.Split(parts[1], ",")
+	}
+	if len(parts) > 2 && parts[2] != "" {
+		seqs = strings.Split(parts[2], ",")
+	}
+
+	// Extend fingerprintExpr with a content digest of every migration-seeded table so any
+	// mutation to seeded rows (e.g. provider_plan_settings) is detected and triggers slot recreate.
+	fpExpr := fingerprintExpr
+	if len(seededTables) > 0 {
+		var extra strings.Builder
+		for _, tbl := range seededTables {
+			ident := pgx.Identifier{"public", tbl}.Sanitize()
+			fmt.Fprintf(&extra, " || '#' || coalesce((SELECT md5(string_agg(t::text, '|' ORDER BY t::text)) FROM %s AS t), '')", ident)
+		}
+		fpExpr = "(" + fpExpr + extra.String() + ")"
+	}
+	fpSQL := "SELECT md5(" + fpExpr + ")"
+
+	var tblCases []string
+	for _, tbl := range emptyTables {
+		ident := pgx.Identifier{"public", tbl}.Sanitize()
+		tblCases = append(tblCases, fmt.Sprintf("CASE WHEN EXISTS (SELECT 1 FROM %s LIMIT 1) THEN %s END", ident, quoteLiteral(tbl)))
+	}
+	tblArr := "ARRAY[]::text[]"
+	if len(tblCases) > 0 {
+		tblArr = "array_remove(ARRAY[" + strings.Join(tblCases, ",") + "], NULL)"
+	}
+
+	var seqCases []string
+	for _, seq := range seqs {
+		reg := quoteLiteral(pgx.Identifier{"public", seq}.Sanitize())
+		seqCases = append(seqCases, fmt.Sprintf("CASE WHEN pg_sequence_last_value(%s::regclass) IS NOT NULL THEN %s END", reg, quoteLiteral(seq)))
+	}
+	seqArr := "ARRAY[]::text[]"
+	if len(seqCases) > 0 {
+		seqArr = "array_remove(ARRAY[" + strings.Join(seqCases, ",") + "], NULL)"
+	}
+
+	inspectSQL := fmt.Sprintf(`SELECT
+		md5(%s),
+		%s,
+		%s,
+		EXISTS (
+			SELECT 1 FROM pg_authid r
+			WHERE starts_with(r.rolname, $1 || '_a')
+			  AND (
+				r.rolsuper OR r.rolbypassrls OR r.rolcreaterole
+				OR NOT EXISTS (
+					SELECT 1 FROM pg_db_role_setting s
+					WHERE s.setrole = r.oid
+					  AND 'default_transaction_read_only=on' = ANY (s.setconfig)
+					  AND 'statement_timeout=10s' = ANY (s.setconfig)
+				)
+			  )
+		)`,
+		fpExpr, tblArr, seqArr)
+
+	sp.resetSQLMu.Lock()
+	if sp.fpSQL == "" {
+		sp.fpSQL = fpSQL
+		sp.inspectSQL = inspectSQL
+	}
+	sp.resetSQLMu.Unlock()
+	return nil
+}
+
+// resetSlot verifies the slot's schema/role/seed fingerprint and discovers dirty tables,
+// sequences, and tampered account roles in a single prepared query, then clears only the touched
+// tables via FK-ordered DELETE (no GUC change, preserving Postgres's plan cache and relcache),
+// falling back to session_replication_role = replica only if a cyclic FK blocks deletion.
+// Intact account roles and their cached pools are retained across resets to keep backends warm.
+// Returns true if the slot is clean and safe to reuse.
+func (sp *slotPool) resetSlot(ctx context.Context, s *slot) bool {
+	if s.dirty.Load() {
+		return false
+	}
+	if err := sp.ensureSchemaInfo(ctx); err != nil {
+		return false
+	}
+
+	var gotFP string
+	var dirtyTables, dirtySeqs []string
+	var rolesTampered bool
+	if err := s.owner.QueryRow(ctx, sp.inspectSQL, s.role).Scan(&gotFP, &dirtyTables, &dirtySeqs, &rolesTampered); err != nil {
+		return false
+	}
+	if gotFP != s.fingerprint || rolesTampered {
+		return false
+	}
+	if !s.resetCachedPoolGUCs(ctx) {
+		return false
+	}
+	if len(dirtyTables) == 0 && len(dirtySeqs) == 0 {
+		return true
+	}
+
+	if !execDeleteBatch(ctx, s.owner, dirtyTables, dirtySeqs, false) {
+		// Rare cyclic FK (e.g. devbox_instances <-> devbox_proposals or workflow_runs <-> workflow_run_events):
+		// retry with replica role so FK triggers are skipped.
+		if !execDeleteBatch(ctx, s.owner, dirtyTables, dirtySeqs, true) {
+			return false
+		}
+	}
+	return true
+}
+
+// resetCachedPoolGUCs runs RESET ROLE and RESET ALL on every idle backend of the slot's owner,
+// readonly, and cached account-role pools so session-level GUC or role changes (e.g. SET ROLE,
+// set_config('TimeZone', ...), set_config('row_security', 'off', false)) cannot leak to the next
+// test while preserving Postgres's warm relcache and plan cache.
+func (s *slot) resetCachedPoolGUCs(ctx context.Context) bool {
+	if !resetPoolSessionGUCs(ctx, s.owner) {
+		return false
+	}
+	if !resetPoolSessionGUCs(ctx, s.readonly) {
+		return false
+	}
+	s.acctMu.Lock()
+	pools := make([]*pgxpool.Pool, 0, len(s.accountPools))
+	for _, p := range s.accountPools {
+		pools = append(pools, p)
+	}
+	s.acctMu.Unlock()
+	for _, p := range pools {
+		if !resetPoolSessionGUCs(ctx, p) {
+			return false
+		}
+	}
+	return true
+}
+
+func resetPoolSessionGUCs(ctx context.Context, p *pgxpool.Pool) bool {
+	n := int(p.Stat().IdleConns())
+	if n == 0 {
+		return true
+	}
+	conns := make([]*pgxpool.Conn, 0, n)
+	defer func() {
+		for _, c := range conns {
+			c.Release()
+		}
+	}()
+	for range n {
+		c, err := p.Acquire(ctx)
+		if err != nil {
+			return false
+		}
+		conns = append(conns, c)
+		batch := &pgx.Batch{}
+		batch.Queue("RESET ROLE")
+		batch.Queue("RESET ALL")
+		br := c.SendBatch(ctx, batch)
+		_, err1 := br.Exec()
+		_, err2 := br.Exec()
+		err3 := br.Close()
+		if err1 != nil || err2 != nil || err3 != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func execDeleteBatch(ctx context.Context, owner *pgxpool.Pool, dirtyTables, dirtySeqs []string, replicaMode bool) bool {
+	conn, err := owner.Acquire(ctx)
+	if err != nil {
+		return false
+	}
+	defer conn.Release()
+
+	batch := &pgx.Batch{}
+	batch.Queue("BEGIN")
+	if replicaMode {
+		batch.Queue("SET LOCAL session_replication_role = replica")
+	}
+	for _, tbl := range dirtyTables {
+		batch.Queue("DELETE FROM " + pgx.Identifier{"public", tbl}.Sanitize())
+	}
+	for _, seq := range dirtySeqs {
+		batch.Queue("ALTER SEQUENCE " + pgx.Identifier{"public", seq}.Sanitize() + " RESTART")
+	}
+	batch.Queue("COMMIT")
+	br := conn.SendBatch(ctx, batch)
+	var batchErr error
+	for i := 0; i < batch.Len(); i++ {
+		if _, err := br.Exec(); err != nil && batchErr == nil {
+			batchErr = err
+		}
+	}
+	_ = br.Close()
+	if batchErr != nil {
+		_, _ = conn.Exec(ctx, "ROLLBACK")
+		return false
+	}
+	return true
+}
+
+func (sp *slotPool) release(s *slot) {
+	ctx := context.Background()
+	if sp.resetSlot(ctx, s) {
+		sp.mu.Lock()
+		sp.free = append(sp.free, s)
+		sp.mu.Unlock()
+		return
+	}
+
+	// Dirty slot (DDL, role, or pool mutated): close pools, drop DB & roles, release lock.
+	sp.mu.Lock()
+	delete(sp.byName, s.name)
+	delete(sp.byReadonly, s.readonly)
+	sp.mu.Unlock()
+
+	s.closeAccountPools()
+	s.owner.Close()
+	s.readonly.Close()
+
+	sp.adminMu.Lock()
+	if admin, err := sp.adminConnLocked(ctx); err == nil {
+		sp.dropSlotDBLocked(ctx, admin, s.name, s.role)
+		_, _ = admin.Exec(ctx, "SELECT pg_advisory_unlock($1::int, $2::int)", sp.slotClass, s.id)
+	}
+	sp.adminMu.Unlock()
+}
+
+func (sp *slotPool) dropSlotDBLocked(ctx context.Context, admin *pgx.Conn, name, role string) {
+	_, _ = admin.Exec(ctx, "DROP DATABASE IF EXISTS "+pgx.Identifier{name}.Sanitize()+" WITH (FORCE)")
+	if rows, err := admin.Query(ctx, "SELECT rolname FROM pg_roles WHERE starts_with(rolname, $1)", role+"_a"); err == nil {
+		accountRoles, _ := pgx.CollectRows(rows, pgx.RowTo[string])
+		for _, r := range accountRoles {
+			_, _ = admin.Exec(ctx, "DROP ROLE IF EXISTS "+pgx.Identifier{r}.Sanitize())
+		}
+	}
+	_, _ = admin.Exec(ctx, "DROP ROLE IF EXISTS "+pgx.Identifier{role}.Sanitize())
+}
+
+func (sp *slotPool) closeAll() {
+	sp.mu.Lock()
+	all := sp.all
+	sp.all = nil
+	sp.free = nil
+	sp.byName = make(map[string]*slot)
+	sp.byReadonly = make(map[*pgxpool.Pool]*slot)
+	sp.mu.Unlock()
+
+	for _, s := range all {
+		s.closeAccountPools()
+		s.owner.Close()
+		s.readonly.Close()
+	}
+
+	sp.adminMu.Lock()
+	if sp.admin != nil {
+		_ = sp.admin.Close(context.Background())
+		sp.admin = nil
+	}
+	sp.adminMu.Unlock()
 }

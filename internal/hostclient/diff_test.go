@@ -72,6 +72,7 @@ func gitWorkspace(id, dir string, additions int) Workspace {
 }
 
 func TestDiffSyncSendsEachGitWorkspacesDiffOnceUntilItChanges(t *testing.T) {
+	t.Parallel()
 	f := &fakeDiffs{diffs: map[string]paseo.CheckoutDiff{}}
 	f.set("/w/a", diffFile("a.go", "one"))
 	f.set("/w/b")
@@ -120,6 +121,7 @@ func TestDiffSyncSendsEachGitWorkspacesDiffOnceUntilItChanges(t *testing.T) {
 }
 
 func TestDiffSyncRereadsWhileAnAgentWorksAndOnceAfter(t *testing.T) {
+	t.Parallel()
 	f := &fakeDiffs{diffs: map[string]paseo.CheckoutDiff{}}
 	f.set("/w/a", diffFile("a.go", "one"))
 	s := f.sync()
@@ -154,6 +156,7 @@ func TestDiffSyncRereadsWhileAnAgentWorksAndOnceAfter(t *testing.T) {
 }
 
 func TestDiffSyncSendsTheDaemonsRefusalButNotAConnectionFailure(t *testing.T) {
+	t.Parallel()
 	f := &fakeDiffs{diffs: map[string]paseo.CheckoutDiff{"/w/big": {TooLarge: true}}}
 	s := f.sync()
 	snap := PaseoStatus{Connected: true, Workspaces: []Workspace{gitWorkspace("gone", "/w/gone", 0), gitWorkspace("big", "/w/big", 0)}}
@@ -182,6 +185,7 @@ func TestDiffSyncSendsTheDaemonsRefusalButNotAConnectionFailure(t *testing.T) {
 }
 
 func TestDiffSyncCutsADiffTooBigToSend(t *testing.T) {
+	t.Parallel()
 	f := &fakeDiffs{diffs: map[string]paseo.CheckoutDiff{}}
 	big := strings.Repeat("x", maxDiffLine+100)
 	huge := make([]string, 0, 3000)
@@ -210,6 +214,7 @@ func TestDiffSyncCutsADiffTooBigToSend(t *testing.T) {
 }
 
 func TestDiffSyncForgetsWorkspacesThatAreGone(t *testing.T) {
+	t.Parallel()
 	f := &fakeDiffs{diffs: map[string]paseo.CheckoutDiff{}}
 	f.set("/w/a", diffFile("a.go", "one"))
 	s := f.sync()

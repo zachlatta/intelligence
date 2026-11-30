@@ -18,10 +18,18 @@ import (
 // scripts when no key is configured.
 func TestGrimmOffersDictationOnlyWithAKey(t *testing.T) {
 	t.Parallel()
-	for _, key := range []string{"k", ""} {
-		d := dbtest.New(t)
-		h := newServer(t, d, d.Owner, "v", func(c *Config) { c.AssemblyAIKey = key })
-		id, _ := readySession(t, h)
+	d := dbtest.New(t)
+	hWithKey := newServer(t, d, d.Owner, "v", func(c *Config) { c.AssemblyAIKey = "k" })
+	id, _ := readySession(t, hWithKey)
+	hNoKey := newServer(t, d, d.Owner, "v", func(c *Config) { c.AssemblyAIKey = "" })
+	for _, tc := range []struct {
+		key string
+		h   *testServer
+	}{
+		{"k", hWithKey},
+		{"", hNoKey},
+	} {
+		key, h := tc.key, tc.h
 		rec := get(t, h, "/grimm/"+id, nil)
 		if rec.Code != 200 {
 			t.Fatalf("key=%q: status %d: %s", key, rec.Code, rec.Body)
@@ -110,7 +118,6 @@ func TestGrimmMobileLayoutAndKeyboardHandling(t *testing.T) {
 	for _, want := range []string{
 		`var(--g-vh, 100dvh)`,
 		`.g-bar-toggle`,
-		`.g-bar.is-expanded`,
 		`.grimm-body.g-kbd`,
 	} {
 		if !strings.Contains(css, want) {
@@ -126,6 +133,7 @@ func TestGrimmMobileLayoutAndKeyboardHandling(t *testing.T) {
 		`g-kbd`,
 		`focused &&`,
 		`g-bar-toggle`,
+		`"is-expanded"`, // the ⋯ menu's open state on .g-bar (header.ts setBarExpanded)
 	} {
 		if !strings.Contains(js, want) {
 			t.Errorf("grimm.js misses mobile viewport/toggle handling %q", want)

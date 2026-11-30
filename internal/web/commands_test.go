@@ -37,6 +37,7 @@ func TestCommandsCrossServerInstances(t *testing.T) {
 	t.Parallel()
 	h, d := cmdServer(t)
 	other := instance(t, d, dbtest.Pool(t, d))
+	ensureChanges(other)
 	b := openStream(t, h, "host-1")
 	start := time.Now()
 	_, c, _ := enqueue(t, other, "host-1", "", archiveA1)
@@ -45,7 +46,7 @@ func TestCommandsCrossServerInstances(t *testing.T) {
 	}
 	done := make(chan fleet.Command)
 	go func() { _, c := showCmd(t, other, "host-1", c.ID, "?wait=30s"); done <- c }()
-	time.Sleep(100 * time.Millisecond) // let the wait start
+	time.Sleep(15 * time.Millisecond) // let the wait start
 	b.call(hostclient.Frame{Type: hostclient.CommandUpdateFrame, Update: &hostclient.CommandUpdate{ID: c.ID, Status: hostclient.CommandSucceeded}})
 	select {
 	case fin := <-done:
@@ -94,10 +95,7 @@ func TestCommandsGoOnlyToTheAccountsOwnHosts(t *testing.T) {
 	h, _ := cmdServer(t)
 	_, c, _ := enqueue(t, h, "host-1", "", archiveA1)
 	ts := h.(*testServer)
-	bob, err := ts.store.Create(t.Context(), "bob", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bob := extraAccountFor(t, ts, "bob")
 	asBob := sessionFor(t, ts.store, bob)
 	if rec := call(t, h, http.MethodPost, "/api/hosts/host-1/commands", archiveA1, nil, asBob); rec.Code != http.StatusNotFound {
 		t.Errorf("bob queues for someone's host: %d", rec.Code)

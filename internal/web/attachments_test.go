@@ -102,10 +102,7 @@ func TestImageAttachments(t *testing.T) {
 		t.Fatalf("oversized upload: %d", rec.Code)
 	}
 	ts := h.(*testServer)
-	bob, err := ts.store.Create(t.Context(), "bob", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bob := extraAccountFor(t, ts, "bob")
 	asBob := sessionFor(t, ts.store, bob)
 	rec = call(t, h, http.MethodPost, "/api/sql", q("SELECT * FROM attachments"), sameOriginFetch, asBob)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"rowCount":0`) {
@@ -289,10 +286,7 @@ func TestWorkflowRunReplyAndInputAttachments(t *testing.T) {
 
 	// Cross-account attachment reference is rejected on /input too.
 	ts := h.(*testServer)
-	bob, err := ts.store.Create(t.Context(), "bob-reply", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bob := extraAccountFor(t, ts, "bob-reply")
 	asBob := sessionFor(t, ts.store, bob)
 	bobUpload, _ := json.Marshal(map[string]any{"name": "secret.txt", "data": []byte("bob secret")})
 	rec = call(t, h, http.MethodPost, "/api/attachments", string(bobUpload), sameOriginFetch, asBob)

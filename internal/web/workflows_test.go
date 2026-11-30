@@ -405,6 +405,7 @@ func TestWorktreeBaseFallbackIsRecordedOnce(t *testing.T) {
 	t.Parallel()
 	for _, status := range []string{hostclient.CommandSucceeded, hostclient.CommandFailed} {
 		t.Run(status, func(t *testing.T) {
+			t.Parallel()
 			h, _ := dbServer(t)
 			b := sendReport(t, h, wfReport())
 			def := workflow.Starting
@@ -527,10 +528,7 @@ func TestWorkflowsAreTheAccountsOwn(t *testing.T) {
 	sendReport(t, h, wfReport())
 	wf := createWorkflow(t, h, workflow.Starting)
 	run := startRun(t, h, wf, "a secret task")
-	bob, err := ts.store.Create(t.Context(), "bob", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bob := extraAccountFor(t, ts, "bob")
 	asBob := sessionFor(t, ts.store, bob)
 	for _, tbl := range []string{"workflows", "workflow_versions", "workflow_runs", "workflow_run_events"} {
 		rec := call(t, h, http.MethodGet, "/api/sql?q=SELECT+count(*)+FROM+"+tbl, "", nil, asBob)
@@ -775,10 +773,7 @@ func TestDefaultWorkflowRespectsAccountAndRequestBoundaries(t *testing.T) {
 	ts := h.(*testServer)
 	sendReport(t, h, wfReport())
 	wf := createWorkflow(t, h, workflow.Starting)
-	bob, err := ts.store.Create(t.Context(), "bob", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bob := extraAccountFor(t, ts, "bob")
 	asBob := sessionFor(t, ts.store, bob)
 	path := "/api/workflows/" + wf + "/default"
 	for _, id := range []string{"bad-id", "00000000-0000-4000-8000-000000000000"} {
@@ -890,6 +885,7 @@ func TestFinishedWorkflowQueuesArchiveAndKeepsArchiveFailureSeparate(t *testing.
 	t.Parallel()
 	for _, ending := range []string{"next", "skip", "done"} {
 		t.Run(ending, func(t *testing.T) {
+			t.Parallel()
 			h, _ := dbServer(t)
 			sendReport(t, h, wfReport())
 			key := keyOf(t, h, "host-1")
@@ -1085,10 +1081,7 @@ func TestFinishedWorkflowRetainsAgentsTranscriptsAndDiffAfterArchiveReport(t *te
 		t.Fatalf("SQL lost transcript: %+v", rows)
 	}
 	ts := h.(*testServer)
-	bob, err := ts.store.Create(t.Context(), "bob", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bob := extraAccountFor(t, ts, "bob")
 	asBob := sessionFor(t, ts.store, bob)
 	for _, table := range []string{"workflow_run_agents", "recorded_agents", "recorded_workspaces", "recorded_workspace_status", "archived_workflow_agents", "transcript_entries", "workspace_diffs"} {
 		rec := call(t, h, http.MethodGet, "/api/sql?q=SELECT+count(*)+FROM+"+table, "", nil, asBob)
@@ -1103,6 +1096,7 @@ func TestEndedWorkflowStopsCapturingHistory(t *testing.T) {
 	t.Parallel()
 	for _, ending := range []string{"fail", "done"} {
 		t.Run(ending, func(t *testing.T) {
+			t.Parallel()
 			h, d := dbServer(t)
 			rep := wfReport()
 			sendReport(t, h, rep)
@@ -1162,6 +1156,7 @@ func TestLegacyFinishedRunKeepsLiveAgentLinksAndBackfillsHistory(t *testing.T) {
 	t.Parallel()
 	for _, status := range []string{"succeeded", "failed", "canceled"} {
 		t.Run(status, func(t *testing.T) {
+			t.Parallel()
 			h, d := dbServer(t)
 			rep := wfReport()
 			rep.Paseo.Agents = append([]hostclient.Agent{}, rep.Paseo.Agents...)
@@ -1317,10 +1312,7 @@ func TestDeletingAWorkflowKeepsItsRuns(t *testing.T) {
 	}
 
 	// only its own account, from the same origin, signed in
-	bob, err := ts.store.Create(t.Context(), "bob", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bob := extraAccountFor(t, ts, "bob")
 	if rec := call(t, h, http.MethodDelete, path, "", sameOriginFetch, sessionFor(t, ts.store, bob)); rec.Code != http.StatusNotFound {
 		t.Errorf("bob deleted someone's workflow: %d", rec.Code)
 	}
@@ -1400,6 +1392,7 @@ func TestMoveRepliesControlTurnLifetime(t *testing.T) {
 	t.Parallel()
 	for _, ending := range []string{"next", "skip", "done", "fail", "ask"} {
 		t.Run(ending, func(t *testing.T) {
+			t.Parallel()
 			h, _ := dbServer(t)
 			sendReport(t, h, wfReport())
 			key := keyOf(t, h, "host-1")

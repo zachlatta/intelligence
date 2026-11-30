@@ -11,6 +11,7 @@ func ptrInt64(v int64) *int64     { return &v }
 func ptrFloat(v float64) *float64 { return &v }
 
 func TestApplyHostOverridePrecedence(t *testing.T) {
+	t.Parallel()
 	base := DefaultLimits() // CPU 85, Mem 80, MemPeak 95, Load 1.5, MaxConcurrent 0, ReservedMem 0, ReservedCPUs 0
 
 	// Nil override leaves global limits unchanged and marks nothing overridden.
@@ -58,6 +59,7 @@ func TestApplyHostOverridePrecedence(t *testing.T) {
 }
 
 func TestReservedMemoryFloorBlocksSteadyPeakAndSolo(t *testing.T) {
+	t.Parallel()
 	const g = int64(1 << 30)
 	base := DefaultLimits()
 	limits, ov := applyHostOverride(base, &HostAdmissionOverride{
@@ -99,6 +101,7 @@ func TestReservedMemoryFloorBlocksSteadyPeakAndSolo(t *testing.T) {
 }
 
 func TestReservedCPUsAndMaxConcurrentRunsOverride(t *testing.T) {
+	t.Parallel()
 	const g = int64(1 << 30)
 	base := DefaultLimits()
 	limits, ov := applyHostOverride(base, &HostAdmissionOverride{
@@ -163,6 +166,7 @@ func TestReservedCPUsAndMaxConcurrentRunsOverride(t *testing.T) {
 }
 
 func TestOverrideQueueReasonMentionsHostOverride(t *testing.T) {
+	t.Parallel()
 	const g = int64(1 << 30)
 	base := DefaultLimits()
 	limits, ov := applyHostOverride(base, &HostAdmissionOverride{
@@ -188,6 +192,7 @@ func TestOverrideQueueReasonMentionsHostOverride(t *testing.T) {
 }
 
 func TestAdmissionDecisionLoggingFormat(t *testing.T) {
+	t.Parallel()
 	var logs []string
 	e := &Engine{
 		Logf: func(format string, args ...any) {
@@ -207,6 +212,7 @@ func TestAdmissionDecisionLoggingFormat(t *testing.T) {
 }
 
 func TestFitsHardEnforcesGuardrailsOnlyWhenOverridden(t *testing.T) {
+	t.Parallel()
 	const g = int64(1 << 30)
 	base := DefaultLimits()
 

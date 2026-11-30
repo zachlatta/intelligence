@@ -7,6 +7,7 @@ import (
 )
 
 func TestDenyPermissionUsesPromptID(t *testing.T) {
+	t.Parallel()
 	d := paseotest.New(t, token)
 	c := dial(t, d)
 	if err := c.DenyPermission(ctx5(t), "a", "permission-1", "rewrite"); err != nil {

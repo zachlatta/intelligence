@@ -6,6 +6,7 @@ import (
 )
 
 func TestUnattendedModesAndProviders(t *testing.T) {
+	t.Parallel()
 	for provider, want := range map[string]string{"claude": "bypassPermissions", "codex": "full-access", "muse": "allowAll", "antigravity": "full-access", "unknown": ""} {
 		if got := paseo.UnattendedMode(provider); got != want {
 			t.Errorf("%s: %s, want %s", provider, got, want)

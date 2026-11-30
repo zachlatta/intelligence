@@ -161,7 +161,7 @@
 .g-more-item.danger { color: var(--red); }
 .g-more-item.danger:hover { background: var(--red-bg); color: var(--red); }
 .g-more-item[hidden], .g-more-info[hidden], .g-more-sep[hidden] { display: none; }
-.g-more-mobile-only, .g-more-sheet-item { display: none; }
+.g-more-sheet-item { display: none; }
 .g-sheet-backdrop { position: fixed; inset: 0; z-index: 44; background: rgba(0, 0, 0, .5); }
 .g-sheet-backdrop[hidden] { display: none; }
 .g-sheet-head { display: none; align-items: center; justify-content: space-between; gap: .5rem; padding: .6rem .9rem; border-bottom: 1px solid var(--line); background: var(--panel); flex: none; }
@@ -174,6 +174,11 @@
 @keyframes g-ring { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--green) 55%, transparent); } 70% { box-shadow: 0 0 0 6px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
 
 .g-tabs { display: none; }
+/* The Fleet tab and the Needs you empty state are phone-only: wider screens show the Team,
+   Workflows and Updates columns and the pinned tray instead. .g-col.g-fleet outranks .g-col's
+   display: flex; the phone rule .grimm[data-tab="fleet"] .g-fleet outranks this one. */
+.g-col.g-fleet { display: none; }
+.g-needs-empty { display: none; }
 .g-col { min-height: 0; min-width: 0; display: flex; flex-direction: column; }
 .g-left { grid-area: left; border-right: 1px solid var(--line); overflow-y: auto; background: var(--bg-subtle); }
 .g-right { grid-area: right; border-left: 1px solid var(--line); background: var(--bg-subtle); position: relative; overflow: hidden; }
@@ -557,9 +562,9 @@
   .g-picker-caret { margin-left: auto; }
   .g-picker-pop { position: fixed; left: .5rem; right: .5rem; top: auto; width: auto; max-width: none; }
   .g-vsep, .g-spacer, .g-chip, .g-pill, .g-pill-model { display: none; }
-  .g-bar > .g-cap-wrap, .g-bar > .g-host:not([hidden]) { position: absolute; width: 0; height: 0; }
-  .g-bar .g-cap, .g-bar .g-host-btn { display: none; }
-  .g-bar.is-expanded .g-more-mobile-only, .g-more-sheet-item { display: flex; }
+  .g-bar > .g-cap-wrap { position: absolute; width: 0; height: 0; }
+  .g-bar .g-cap { display: none; }
+  .g-more-sheet-item { display: flex; }
   .g-bar-toggle.btn.sm { width: 2.1rem; min-width: 2.1rem; height: 1.95rem; border: 1px solid var(--line); }
   .g-cap-pop { position: fixed; left: .5rem; right: .5rem; top: auto; width: auto; max-width: none; }
   .g-cap-row input { font-size: 16px; height: 2.15rem; }
@@ -567,7 +572,24 @@
   .g-tabs { grid-area: tabs; display: flex; gap: .25rem; padding: .22rem .5rem; border-bottom: 1px solid var(--line); background: var(--panel); }
   .g-tabs button { flex: 1; min-height: 2rem; }
   .g-left, .g-center, .g-right { grid-area: main; border: 0; display: none; }
-  .grimm[data-tab="chat"] .g-center, .grimm[data-tab="team"] .g-right { display: flex; }
+  .grimm[data-tab="chat"] .g-center, .grimm[data-tab="needs"] .g-center { display: flex; }
+  .grimm[data-tab="fleet"] .g-fleet { display: flex; }
+  /* a worker opened from Fleet shows over it, in the right column's focus panel */
+  .grimm[data-tab="fleet"][data-focus] .g-fleet { display: none; }
+  .grimm[data-tab="fleet"][data-focus] .g-right { display: flex; }
+  /* Chat: the tray is its own tab here */
+  .grimm[data-tab="chat"] .gw-tray { display: none; }
+  /* Needs you: the tray fills the tab, expanded */
+  .grimm[data-tab="needs"] .g-thread, .grimm[data-tab="needs"] .g-composer, .grimm[data-tab="needs"] .g-ended-banner,
+  .grimm[data-tab="needs"] .g-push-prompt { display: none; }
+  .grimm[data-tab="needs"] .gw-tray { flex: 1 1 auto; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; border-top: 0; }
+  .grimm[data-tab="needs"] .gw-tray-body { max-height: none; overflow: visible; padding: .5rem .7rem calc(.7rem + env(safe-area-inset-bottom)); }
+  .grimm[data-tab="needs"] .gw-tray-toggle { pointer-events: none; }
+  .grimm[data-tab="needs"] .gw-tray-caret { display: none; }
+  .grimm[data-tab="needs"] .gw-tray[hidden] + .g-needs-empty { display: block; margin: 2rem 1.2rem; color: var(--muted); text-align: center; }
+  .g-tabs .g-count[hidden] { display: none; }
+  .g-tabs .g-needs-count { background: var(--orange-bg); color: var(--orange); font-weight: 600; }
+  .g-tabs .g-fleet-count.is-waiting { color: var(--orange); font-weight: 600; }
   .grimm[data-sheet] .g-left { display: flex; position: fixed; left: 0; right: 0; bottom: 0; max-height: 78dvh; z-index: 46;
     border-top: 1px solid var(--line-strong); border-radius: 16px 16px 0 0; box-shadow: var(--shadow-md); padding-bottom: env(safe-area-inset-bottom); }
   .grimm[data-sheet] .g-sheet-head { display: flex; border-radius: 16px 16px 0 0; }
@@ -675,3 +697,56 @@
   border-radius: 8px;
   transition: outline-color .4s ease;
 }
+
+/* Fleet (phone): a host strip and a quota strip, then each run and worker grouped by state */
+.g-fleet { grid-area: main; flex-direction: column; overflow-y: auto; -webkit-overflow-scrolling: touch; background: var(--bg-subtle);
+  padding-bottom: env(safe-area-inset-bottom); }
+.g-fl-strips { display: flex; flex-direction: column; gap: .35rem; padding: .5rem .65rem; border-bottom: 1px solid var(--line); background: var(--panel); }
+.g-fl-quota { display: flex; gap: .35rem; overflow-x: auto; scrollbar-width: none; }
+.g-fl-hosts { display: block; } /* chips: grimm_hosts.css */
+.g-fl-hosts[hidden] { display: none; }
+.g-fl-q { display: inline-flex; align-items: center; gap: .3rem; flex: none; font-size: 11.5px; color: var(--fg-2); cursor: pointer; }
+.g-fl-q.next .g-fl-qn { font-weight: 600; color: var(--fg); }
+.g-fl-qbar { width: 2.6rem; height: .3rem; border-radius: 999px; background: var(--bg-muted); overflow: hidden; }
+.g-fl-qbar i { display: block; height: 100%; background: var(--green); }
+.g-fl-q b { font-weight: 600; font-variant-numeric: tabular-nums; }
+.g-fl-qmore { border: 1px solid var(--line); background: transparent; border-radius: 999px; font: inherit; font-size: 11px; color: var(--muted); padding: 0 .4rem; flex: none; }
+.g-fl-list { display: flex; flex-direction: column; gap: .2rem; padding: .35rem .5rem .8rem; }
+.g-fl-empty { margin: 1rem .9rem; }
+.g-fl-empty[hidden] { display: none; }
+.g-fl-ghead { display: flex; align-items: baseline; gap: .4rem; margin: .55rem .2rem .25rem; font-size: 11px; font-weight: 700; text-transform: uppercase;
+  letter-spacing: .05em; color: var(--muted); }
+.g-fl-g-needs .g-fl-ghead { color: var(--orange); }
+.g-fl-g-failed .g-fl-ghead { color: var(--red); }
+.g-fl-gcount { font-weight: 600; color: var(--faint); }
+.g-fl-rows { display: flex; flex-direction: column; gap: .3rem; }
+.g-fl-row { border: 1px solid var(--line); border-left: 3px solid var(--faint); border-radius: 8px; background: var(--panel); padding: .45rem .6rem;
+  display: flex; flex-direction: column; gap: .2rem; min-width: 0; }
+.g-fl-st-waiting, .g-fl-st-pending, .g-fl-st-warn { border-left-color: var(--orange); }
+.g-fl-st-running, .g-fl-st-queued { border-left-color: var(--link); }
+.g-fl-st-done { border-left-color: var(--green); }
+.g-fl-st-error { border-left-color: var(--red); }
+.g-fl-top { display: flex; align-items: center; gap: .5rem; min-width: 0; }
+.g-fl-title { font-weight: 600; font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+.g-fl-badge { display: inline-flex; align-items: center; gap: .25rem; flex: none; font-size: 11px; color: var(--muted); }
+.g-fl-badge i { width: .45rem; height: .45rem; border-radius: 50%; background: var(--faint); }
+.g-fl-b-running i, .g-fl-b-queued i { background: var(--link); }
+.g-fl-b-waiting i, .g-fl-b-pending i, .g-fl-b-warn i { background: var(--orange); }
+.g-fl-b-done i { background: var(--green); }
+.g-fl-b-error i { background: var(--red); }
+.g-fl-meta { display: flex; flex-wrap: wrap; align-items: center; gap: .2rem .55rem; font-size: 11.5px; color: var(--muted); min-width: 0; }
+.g-fl-stage { color: var(--fg-2); font-weight: 500; }
+.g-fl-host { font-size: 11px; }
+.g-fl-elapsed { font-variant-numeric: tabular-nums; }
+.g-fl-wait { font-size: 12.5px; color: var(--fg-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.g-fl-wait-k { font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--faint); margin-right: .2rem; }
+.g-fl-tl { font-size: 12px; }
+.g-fl-tl summary { display: flex; gap: .4rem; cursor: pointer; color: var(--muted); list-style-position: inside; min-width: 0; }
+.g-fl-tl-n { flex: none; font-weight: 600; }
+.g-fl-tl-last { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; color: var(--fg-2); }
+.g-fl-tl-list { margin: .3rem 0 0; padding: 0 0 0 .2rem; list-style: none; display: flex; flex-direction: column; gap: .2rem; color: var(--fg-2); }
+.g-fl-tl-list li { overflow-wrap: anywhere; }
+.g-fl-tl-list li.is-error { color: var(--red); }
+.g-fl-tl-list time { color: var(--faint); font-variant-numeric: tabular-nums; margin-right: .25rem; }
+.g-fl-acts { display: flex; gap: .35rem; margin-top: .1rem; }
+.g-fl-acts .btn { min-height: 2rem; }

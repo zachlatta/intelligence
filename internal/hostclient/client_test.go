@@ -2,6 +2,7 @@ package hostclient
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -15,7 +16,8 @@ func hostRig(t *testing.T, s *streamServer, d *paseotest.Daemon, opts ...func(*C
 	t.Helper()
 	b := &Client{Name: "host", Version: "v1", StatusEvery: 20 * time.Millisecond, LiveEvery: 20 * time.Millisecond, DiffEvery: 20 * time.Millisecond,
 		Settle: 10 * time.Millisecond, Logf: t.Logf,
-		Watcher: &Watcher{RetryEvery: 20 * time.Millisecond, Dial: func(ctx context.Context) (*paseo.Client, error) {
+		PermissionEvery: 20 * time.Millisecond,
+		Watcher: &Watcher{RetryEvery: 20 * time.Millisecond, TurnPoll: 20 * time.Millisecond, Dial: func(ctx context.Context) (*paseo.Client, error) {
 			return paseo.Dial(ctx, paseo.Target{URL: d.URL(), Token: tok, ClientID: "test"})
 		}},
 		Link: &Link{Server: s.srv.URL, Token: "tok", Host: "host", RetryEvery: 20 * time.Millisecond, AckTimeout: 5 * time.Second}}
@@ -45,7 +47,26 @@ func reports(t *testing.T, s *streamServer, n int, what string) []Frame {
 	}
 }
 
+// quietReports waits until no report has come for quiet, and returns how many came. The connect
+// report can already hold the daemon's first read, with the report of that read still to come.
+func quietReports(t *testing.T, s *streamServer, quiet time.Duration) int {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	n, since := len(s.frames(ReportFrame)), time.Now()
+	for time.Since(since) < quiet {
+		if time.Now().After(deadline) {
+			t.Fatalf("reports never settled: %d", n)
+		}
+		time.Sleep(10 * time.Millisecond)
+		if m := len(s.frames(ReportFrame)); m != n {
+			n, since = m, time.Now()
+		}
+	}
+	return n
+}
+
 func TestHostReportsOnConnectAndOnChangeOnly(t *testing.T) {
+	t.Parallel()
 	s, d := newStreamServer(t), daemon(t)
 	hostRig(t, s, d)
 	deadline := time.Now().Add(5 * time.Second)
@@ -59,8 +80,8 @@ func TestHostReportsOnConnectAndOnChangeOnly(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	settled := len(s.frames(ReportFrame))
-	time.Sleep(300 * time.Millisecond) // 15 status reads, nothing changed
+	settled := quietReports(t, s, 100*time.Millisecond)
+	time.Sleep(100 * time.Millisecond) // 5 status reads, nothing changed
 	if n := len(s.frames(ReportFrame)); n != settled {
 		t.Fatalf("%d reports with nothing changed, want %d", n, settled)
 	}
@@ -72,6 +93,7 @@ func TestHostReportsOnConnectAndOnChangeOnly(t *testing.T) {
 }
 
 func TestHostReportsAgainOnANewStream(t *testing.T) {
+	t.Parallel()
 	s, d := newStreamServer(t), daemon(t)
 	hostRig(t, s, d)
 	n := len(reports(t, s, 1, "first"))
@@ -86,6 +108,7 @@ func TestHostReportsAgainOnANewStream(t *testing.T) {
 // TestHostReportsWhileATranscriptUploads: a transcript upload the server is slow to store does
 // not hold up the host's reports.
 func TestHostReportsWhileATranscriptUploads(t *testing.T) {
+	t.Parallel()
 	s, d := newStreamServer(t), daemon(t)
 	d.SetTimeline("a1", "e9", paseotest.Entry(1, 1, paseotest.Message("user_message", "hi")))
 	release := make(chan struct{})
@@ -111,6 +134,7 @@ func TestHostReportsWhileATranscriptUploads(t *testing.T) {
 }
 
 func TestHostSendsItsPlansUsage(t *testing.T) {
+	t.Parallel()
 	s, d := newStreamServer(t), daemon(t)
 	hostRig(t, s, d, func(b *Client) {
 		b.Usage = &UsageSync{RetryEvery: 20 * time.Millisecond,
@@ -126,6 +150,7 @@ func TestHostSendsItsPlansUsage(t *testing.T) {
 }
 
 func TestHostSendsItsWorkspacesDiffs(t *testing.T) {
+	t.Parallel()
 	s, d := newStreamServer(t), daemon(t)
 	d.SetDiff("/w/w1", paseotest.DiffFile("main.go", 2, 1))
 	hostRig(t, s, d)
@@ -151,8 +176,8 @@ func TestHostSendsItsWorkspacesDiffs(t *testing.T) {
 	// a1 works in w1: its diff is read again and a change goes up
 	d.SetDiff("/w/w1", paseotest.DiffFile("main.go", 3, 1))
 	for {
-		got := s.frames(DiffFrame)
-		if last := got[len(got)-1].Diff; last.WorkspaceID == "w1" && last.Additions == 3 {
+		// any frame, not just the last: w2's diff can go up again after w1's
+		if slices.ContainsFunc(s.frames(DiffFrame), func(f Frame) bool { return f.Diff.WorkspaceID == "w1" && f.Diff.Additions == 3 }) {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -163,6 +188,7 @@ func TestHostSendsItsWorkspacesDiffs(t *testing.T) {
 }
 
 func TestHostWatchdogHandlesExistingAndPushedPrompts(t *testing.T) {
+	t.Parallel()
 	s, d := newStreamServer(t), daemon(t)
 	a := paseotest.Agent("a1", "w1", "running")
 	a["currentModeId"] = "bypassPermissions"
@@ -194,6 +220,7 @@ func TestHostWatchdogHandlesExistingAndPushedPrompts(t *testing.T) {
 }
 
 func TestHostRestoresPermissionAuditsOnStartAndBothReconnects(t *testing.T) {
+	t.Parallel()
 	server, d := newStreamServer(t), daemon(t)
 	old := time.Now().Add(-time.Hour)
 	server.answer = func(f Frame) Frame {
@@ -235,6 +262,7 @@ func TestHostRestoresPermissionAuditsOnStartAndBothReconnects(t *testing.T) {
 }
 
 func TestHostSendsPeriodicSnapshotsWithoutChanges(t *testing.T) {
+	t.Parallel()
 	s, d := newStreamServer(t), daemon(t)
 	ticks := make(chan time.Time)
 	seen := make(chan Frame, 16)

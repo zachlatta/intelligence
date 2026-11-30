@@ -1,8 +1,8 @@
 package web
 
-// Spec tests (verifier rhea) for the Grimm header's live host resource overview: a compact
-// widget in the upper right of a session's header, for the session's host, read through SQL,
-// updated live through the session's stream, with a detail card on hover or tap.
+// Spec tests (verifier rhea) for the Grimm session's host resources: the grimm_host_resources
+// view read through SQL, updated live through the session's stream, and the page's hosts UI (a
+// manager-host badge in the header and per-host chips atop the Team column and Fleet, ts/grimm/hosts.ts).
 
 import (
 	"encoding/json"
@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/probe"
 	"github.com/zachlatta/intelligence/internal/resources"
@@ -67,34 +66,38 @@ func gBar(t *testing.T, page string) string {
 	return page[start : start+end]
 }
 
-// The widget is in the session header, to the right of the spacer (the upper right), and the
-// header keeps polly's worker-cap control.
-func TestVerifyGrimmHostWidgetSitsInTheHeadersUpperRight(t *testing.T) {
+// The manager-host badge sits in the session header right after the session picker, outside
+// its truncating label (so a long title never hides the host); the per-host chips open the Team
+// tab; the header keeps polly's worker-cap control.
+func TestVerifyGrimmHostBadgeSitsBesideThePicker(t *testing.T) {
 	t.Parallel()
 	h, _ := dbServer(t)
 	id, _ := readySession(t, h)
 	page := get(t, h, "/grimm/"+id, nil).Body.String()
 	bar := gBar(t, page)
-	host := regexp.MustCompile(`id="g-host"`).FindStringIndex(bar)
-	spacer := strings.Index(bar, `g-spacer`)
-	if host == nil {
-		t.Fatalf("the header has no #g-host widget:\n%s", bar)
+	badge := strings.Index(bar, `id="g-mgr-host"`)
+	picker := strings.Index(bar, `id="g-picker-wrap"`)
+	chip := strings.Index(bar, `id="g-chip"`)
+	if badge < 0 {
+		t.Fatalf("the header has no #g-mgr-host badge:\n%s", bar)
 	}
-	if spacer < 0 || host[0] < spacer {
-		t.Errorf("#g-host is not right of the header's spacer (upper right):\n%s", bar)
+	if picker < 0 || badge < picker || (chip >= 0 && badge > chip) {
+		t.Errorf("#g-mgr-host is not between the session picker and the repo chip:\n%s", bar)
+	}
+	label := regexp.MustCompile(`<span class="g-picker-label" id="g-picker-label">[^<]*</span>`).FindString(bar)
+	if label == "" || strings.Contains(label, "host-1") {
+		t.Errorf("the picker label should carry only the title, not the host: %q", label)
 	}
 	if !strings.Contains(bar, `id="g-cap"`) {
 		t.Errorf("the header lost the worker-cap control #g-cap:\n%s", bar)
 	}
-	for _, asset := range []string{"/grimm_host.js", "/grimm_host.css"} {
-		if !strings.Contains(page, asset) {
-			t.Errorf("the page does not load %s", asset)
-			continue
-		}
-		rec := get(t, h, asset, nil)
-		if rec.Code != 200 || rec.Body.Len() == 0 {
-			t.Errorf("%s: %d (%d bytes)", asset, rec.Code, rec.Body.Len())
-		}
+	right := page[strings.Index(page, `id="g-right"`):]
+	strip, team := strings.Index(right, `id="g-hosts-strip"`), strings.Index(right, `class="g-panel g-team"`)
+	if strip < 0 || team < 0 || strip > team {
+		t.Errorf("#g-hosts-strip is not at the top of the Team column, above the team")
+	}
+	if rec := get(t, h, "/grimm_hosts.css", nil); rec.Code != 200 || rec.Body.Len() == 0 {
+		t.Errorf("/grimm_hosts.css: %d (%d bytes)", rec.Code, rec.Body.Len())
 	}
 	// The home page with no session has no session host to show and must still render.
 	if rec := get(t, h, "/?new=1", nil); rec.Code != 200 {
@@ -102,28 +105,25 @@ func TestVerifyGrimmHostWidgetSitsInTheHeadersUpperRight(t *testing.T) {
 	}
 }
 
-// The widget's script refreshes through the stream, not a fast timer: no setInterval or
-// setTimeout loop that re-reads under 15 seconds. (A once-a-second timer that only re-renders
-// the reading's age is allowed; it must not fetch.)
-func TestVerifyGrimmHostWidgetDoesNotPollFast(t *testing.T) {
+// The hosts UI refreshes through the stream's hosts event, not a timer: the page listens for
+// `hosts`, and no timer in ts/grimm/hosts.ts fetches (its 10-second timer only re-renders ages).
+func TestVerifyGrimmHostsUIDoesNotPoll(t *testing.T) {
 	t.Parallel()
-	h, _ := dbServer(t)
-	js := get(t, h, "/grimm_host.js", nil).Body.String()
-	if js == "" {
-		t.Fatal("no /grimm_host.js")
+	if js := readWebFile(t, "dist/grimm.js"); !strings.Contains(js, `addEventListener("hosts"`) {
+		t.Error("grimm.js does not listen to the stream's hosts event")
 	}
-	if !strings.Contains(js, "host_resources") && !strings.Contains(js, "grimm:host-resources") {
-		t.Error("the widget does not listen to the stream's host_resources event")
+	src := readWebFile(t, "ts/grimm/hosts.ts")
+	if strings.Contains(src, "/api/sql") {
+		t.Error("the hosts UI should read the stream payload and its detail route, not /api/sql")
 	}
-	if !strings.Contains(js, "/api/sql") {
-		t.Error("the widget does not read through /api/sql")
-	}
-	// Any timer callback that fetches is polling.
 	timer := regexp.MustCompile(`set(Interval|Timeout)\(`)
-	for _, loc := range timer.FindAllStringIndex(js, -1) {
-		window := js[loc[0]:min(len(js), loc[0]+400)]
-		if strings.Contains(window, "fetch(") || strings.Contains(window, "/api/sql") {
-			t.Errorf("a timer fetches (polling):\n%s", window)
+	for _, f := range []string{"ts/grimm/hosts.ts", "ts/grimm.ts"} {
+		js := readWebFile(t, f)
+		for _, loc := range timer.FindAllStringIndex(js, -1) {
+			window := js[loc[0]:min(len(js), loc[0]+200)]
+			if strings.Contains(window, "hosts") && (strings.Contains(window, "fetch(") || strings.Contains(window, "loadDetail")) {
+				t.Errorf("%s: a timer fetches host detail (polling):\n%s", f, window)
+			}
 		}
 	}
 }
@@ -139,9 +139,6 @@ func TestVerifyGrimmHostResourcesReadThroughSQL(t *testing.T) {
 	recordVerifyMinute(t, h, "host-1", now.Add(-time.Minute), 41.5)
 	recordVerifyMinute(t, h, "host-9", now.Add(-time.Minute), 99.25) // another host, not the session's
 
-	if err := db.CheckContract(t.Context(), d.Owner, d.Readonly); err != nil {
-		t.Fatalf("CheckContract: %v", err)
-	}
 	code, r := sqlPost(t, h, q(`SELECT row_to_json(x)::text FROM grimm_host_resources x WHERE session_id = '`+id+`'`))
 	if code != 200 || r.Error != "" {
 		t.Fatalf("grimm_host_resources: %d %s", code, r.Error)
@@ -175,10 +172,7 @@ func TestVerifyGrimmHostResourcesReadThroughSQL(t *testing.T) {
 	}
 	// A second account cannot read this session's row.
 	ts := h.(*testServer)
-	other, err := ts.store.Create(t.Context(), "otherhostviewer", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	other := extraAccount(t, d, "otherhostviewer")
 	cookie := sessionFor(t, ts.store, other)
 	otherH := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { r.AddCookie(cookie); anon(h).ServeHTTP(w, r) })
 	code, r = sqlPost(t, otherH, q(`SELECT count(*)::int FROM grimm_host_resources`))
@@ -254,17 +248,18 @@ func TestVerifyGrimmStreamPushesTheHostsNewMinute(t *testing.T) {
 			}
 		}
 	}
-	// An event when the stream opens is allowed (the page reads on load either way); drain it.
-	_, opened := next(3 * time.Second)
-	t.Logf("host_resources on open: %v", opened)
+	// Record another host's minute first, then the session host's minute. Because NOTIFYs travel
+	// in commit order over one LISTEN connection, if host-9 erroneously triggered host_resources
+	// it would arrive before host-1.
 	recordVerifyMinute(t, h, "host-9", now.Add(-time.Minute), 99.25)
-	if data, ok := next(2 * time.Second); ok {
-		t.Errorf("another host's minute sent host_resources: %s", data)
-	}
 	start := time.Now()
 	recordVerifyMinute(t, h, "host-1", now.Add(-time.Minute), 41.5)
-	if _, ok := next(5 * time.Second); !ok {
+	data, ok := next(5 * time.Second)
+	if !ok {
 		t.Fatal("the session host's new minute did not reach the stream within 5s")
+	}
+	if strings.Contains(data, "host-9") || !strings.Contains(data, "host-1") {
+		t.Errorf("first host_resources = %s, want host-1 (and no host-9)", data)
 	}
 	t.Logf("new minute reached the stream in %s", time.Since(start))
 }

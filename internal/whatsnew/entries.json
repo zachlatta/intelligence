@@ -1,5 +1,13 @@
 [
   {
+    "id": "grimm-session-hosts",
+    "released": "2026-11-30",
+    "title": "Every host a Grimm session uses, at a glance",
+    "summary": "Grimm's top bar shows the manager's host as a small badge beside the session title, with a dot that turns amber near the workflow admission limits, red when the host is full or has queued runs, and grey when it is away. Fleet on a phone, and the top of the Team column on a wider screen, show a chip for each host the session uses (its manager, workers, linked runs and proposals): CPU, memory, running runs and queued count. Tap a chip or the badge to see why runs queue there, bars marked at the limits, queued runs, disks and this session's agents.",
+    "media": "grimm-session-hosts.gif",
+    "mediaAlt": "Grimm on a phone with throwaway data: the host-1 badge beside a long session title, then the Fleet tab with chips for host-1, build-box (red, Q1), gpu-box (amber) and spare-box, then build-box's sheet with its queue reason, CPU, memory and load bars marked at the limits and its queued run, then the manager host's sheet opened from the badge."
+  },
+  {
     "id": "workflow-map",
     "released": "2026-11-30",
     "title": "Workflow map on Workflows and in Grimm",
@@ -14,6 +22,14 @@
     "summary": "The New task Host menu on Workflows has Any host with room: the run starts on a connected host that has its repository and room, and moves while queued to the first such host that frees up. A run queued on a named host for over 30 minutes is moved once to another host with room. A queued run can also be moved to another host in place (POST /api/workflow-runs/{id}/host, or grimm ctl workflow move), so the same task is never run twice.",
     "media": "workflow-run-host-auto.png",
     "mediaAlt": "The Workflows page's New task box with a task for /w/app, the workflow Task from Intelligence on host-a, and Any host with room chosen in the Host menu."
+  },
+  {
+    "id": "grimm-phone-fleet",
+    "released": "2026-11-29",
+    "title": "Grimm on a phone: Needs you, Fleet and Chat tabs",
+    "summary": "On a phone, Grimm now has three tabs. Needs you holds the proposals, asks and sign-offs waiting on you. Fleet lists every run and worker the session tracks, grouped by state (needs you, failed or stalled, landing, running, queued, idle, done today), each with its stage, host, elapsed time and what it waits on, under a host strip and a plan headroom strip. Chat keeps only your messages and Grimm's: update rows now go to each worker's or run's timeline on Fleet. Desktop is unchanged.",
+    "media": "grimm-phone-fleet.png",
+    "mediaAlt": "A local demo session on a phone-width screen with the Fleet tab open: tabs Needs you (1), Fleet (7) and Chat; a host-1 chip and plan headroom bars; then groups Needs you (Rotate the demo API key, stage 4 of 7, waits on your sign-off), Failed or stalled (worker orion), Landing (Fix flaky login test, stage 7 of 7 Land and deploy) and Running."
   },
   {
     "id": "grimm-opt-in-model-hiring",

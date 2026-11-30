@@ -42,6 +42,7 @@ const cswapJSON = `{"schemaVersion":1,"activeAccountNumber":2,"accounts":[
 ]}`
 
 func TestParseClaudeListsEveryLogin(t *testing.T) {
+	t.Parallel()
 	s := parseClaude([]byte(cswapJSON), now)
 	if s.Provider != Claude || s.Error != "" {
 		t.Fatalf("source = %+v", s)
@@ -63,6 +64,7 @@ func TestParseClaudeListsEveryLogin(t *testing.T) {
 }
 
 func TestParseClaudeKeepsTwoOrganizationsOfOneEmailApart(t *testing.T) {
+	t.Parallel()
 	s := parseClaude([]byte(`{"accounts":[
 		{"number":1,"email":"ada@example.com","organizationUuid":"org-1","usageStatus":"ok","usage":{"sevenDay":{"pct":1,"resetsAt":"2026-11-13T11:00:00Z"}}},
 		{"number":2,"email":"ada@example.com","organizationUuid":"org-2","usageStatus":"ok","usage":{"sevenDay":{"pct":2,"resetsAt":"2026-11-13T11:00:00Z"}}}]}`), now)
@@ -74,6 +76,7 @@ func TestParseClaudeKeepsTwoOrganizationsOfOneEmailApart(t *testing.T) {
 
 // cswap says when each login's sign-in ends (its refresh token's hard limit), and when one is gone.
 func TestParseClaudeKeepsWhenEachSignInEnds(t *testing.T) {
+	t.Parallel()
 	s := parseClaude([]byte(`{"accounts":[
 		{"number":1,"email":"ada@example.com","usageStatus":"ok","loginExpiresAt":"2026-12-18T18:16:24Z","usage":{"sevenDay":{"pct":1,"resetsAt":"2026-11-13T11:00:00Z"}}},
 		{"number":2,"email":"grace@example.com","usageStatus":"relogin_required","usage":null}]}`), now)
@@ -84,6 +87,7 @@ func TestParseClaudeKeepsWhenEachSignInEnds(t *testing.T) {
 }
 
 func TestParseClaudeRejectsGarbage(t *testing.T) {
+	t.Parallel()
 	for _, raw := range []string{`not json`, `{"accounts":[]}`} {
 		if s := parseClaude([]byte(raw), now); s.Error == "" || len(s.Accounts) != 0 {
 			t.Errorf("%s: %+v", raw, s)
@@ -96,6 +100,7 @@ const codexJSON = `{"user_id":"u","account_id":"acct-1","email":"Ada@example.com
                "secondary_window":{"used_percent":7.5,"limit_window_seconds":18000,"reset_at":1794175246}}}`
 
 func TestParseCodexMeter(t *testing.T) {
+	t.Parallel()
 	a, err := parseCodexMeter([]byte(codexJSON), now)
 	if err != nil {
 		t.Fatal(err)
@@ -140,6 +145,7 @@ func writeCodexHome(t *testing.T) string {
 }
 
 func TestReadCodexUsesTheLiveMeterWithTheLoginsToken(t *testing.T) {
+	t.Parallel()
 	home := writeCodexHome(t)
 	var gotAuth, gotAcct string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -158,6 +164,7 @@ func TestReadCodexUsesTheLiveMeterWithTheLoginsToken(t *testing.T) {
 }
 
 func TestReadCodexFallsBackToTheNewestSessionReading(t *testing.T) {
+	t.Parallel()
 	home := writeCodexHome(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "nope", http.StatusUnauthorized)
@@ -179,6 +186,7 @@ func TestReadCodexFallsBackToTheNewestSessionReading(t *testing.T) {
 }
 
 func TestReadCodexWithoutALoginIsMissing(t *testing.T) {
+	t.Parallel()
 	r := &Reader{Home: t.TempDir(), Now: func() time.Time { return now }}
 	if s := r.readCodex(context.Background()); !s.Missing {
 		t.Errorf("source = %+v", s)
@@ -186,6 +194,7 @@ func TestReadCodexWithoutALoginIsMissing(t *testing.T) {
 }
 
 func TestParseMuse(t *testing.T) {
+	t.Parallel()
 	s := parseMuse([]byte(`{"allowance":{"asOfMs":1794166595360,"source":"mint","tier":"Muse Code Power Usage",
 		"weekly":{"resetsAtMs":1794182400000,"usedPercent":25},"window":{"resetsAtMs":1794175246000,"usedPercent":0}},
 		"hint":null,"reason":null,"schemaVersion":1}`), now)
@@ -200,6 +209,7 @@ func TestParseMuse(t *testing.T) {
 }
 
 func TestParseMuseBeforeFirstUseInAWindowIsNoUsageNotAGuess(t *testing.T) {
+	t.Parallel()
 	s := parseMuse([]byte(`{"allowance":null,"reason":"server_sent_no_usage","schemaVersion":1}`), now)
 	if s.Error != "" || len(s.Accounts) != 1 {
 		t.Fatalf("source = %+v", s)
@@ -214,6 +224,7 @@ func TestParseMuseBeforeFirstUseInAWindowIsNoUsageNotAGuess(t *testing.T) {
 }
 
 func TestParseAntigravityKeepsEachPool(t *testing.T) {
+	t.Parallel()
 	s := parseAntigravity([]byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
 		{"name":"Gemini Models","buckets":[
 			{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.75,"reset_time":"2026-11-14T00:00:53Z"},
@@ -239,6 +250,7 @@ func TestParseAntigravityKeepsEachPool(t *testing.T) {
 }
 
 func TestResetTimeTreatsEpochOrEarlierAsUnset(t *testing.T) {
+	t.Parallel()
 	for _, s := range []string{"", "not-a-time", "1970-01-01T00:00:00Z", "1970-01-01T00:00:00.5Z", "1969-12-31T23:59:59Z"} {
 		if got := resetTime(s); !got.IsZero() {
 			t.Errorf("resetTime(%q) = %v, want zero", s, got)
@@ -250,6 +262,7 @@ func TestResetTimeTreatsEpochOrEarlierAsUnset(t *testing.T) {
 }
 
 func TestParseAntigravityEpochResetSentinel(t *testing.T) {
+	t.Parallel()
 	atNow := time.Date(2026, 11, 8, 19, 30, 35, 0, time.UTC)
 	s := parseAntigravity([]byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
 		{"name":"Claude and GPT models","buckets":[
@@ -275,6 +288,7 @@ func TestParseAntigravityEpochResetSentinel(t *testing.T) {
 }
 
 func TestReadRunsEveryProviderAndMarksMissingTools(t *testing.T) {
+	t.Parallel()
 	r := &Reader{Home: t.TempDir(), Now: func() time.Time { return now },
 		Run: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			switch name {
@@ -327,6 +341,7 @@ func TestRunFindsToolsInLocalBin(t *testing.T) {
 }
 
 func TestReadClaudeFallsBackToClaudeAuthStatusWhenCswapMissing(t *testing.T) {
+	t.Parallel()
 	r := &Reader{Home: t.TempDir(), Now: func() time.Time { return now },
 		Run: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			if name == "cswap" {
@@ -356,6 +371,7 @@ func TestReadClaudeFallsBackToClaudeAuthStatusWhenCswapMissing(t *testing.T) {
 }
 
 func TestReadClaudeFallbackReportsLoggedOutStoredLogin(t *testing.T) {
+	t.Parallel()
 	// Real `claude auth status` exits 1 while still printing JSON when signed out.
 	r := &Reader{Home: t.TempDir(), Now: func() time.Time { return now },
 		Run: func(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -377,6 +393,7 @@ func TestReadClaudeFallbackReportsLoggedOutStoredLogin(t *testing.T) {
 }
 
 func TestReadClaudeFallbackMissingWhenNotSignedIn(t *testing.T) {
+	t.Parallel()
 	// Real `claude auth status` exits 1 with loggedIn:false when never signed in.
 	r := &Reader{Home: t.TempDir(), Now: func() time.Time { return now },
 		Run: func(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -395,6 +412,7 @@ func TestReadClaudeFallbackMissingWhenNotSignedIn(t *testing.T) {
 }
 
 func TestReadClaudeFallbackReturnsErrorOnNonJSONFailure(t *testing.T) {
+	t.Parallel()
 	r := &Reader{Home: t.TempDir(), Now: func() time.Time { return now },
 		Run: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			if name == "cswap" {
@@ -415,6 +433,7 @@ func TestReadClaudeFallbackReturnsErrorOnNonJSONFailure(t *testing.T) {
 // slot, the active one, and when the broker's sign-in ends, as auth_source 'broker'. Codex and
 // Antigravity read their meters as usual, with their leased token, and say they are leased.
 func TestReadBrokerLeases(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	expires := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
 	leases := []devboxsecrets.Lease{

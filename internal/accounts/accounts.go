@@ -131,7 +131,7 @@ func (s *Store) Authenticate(ctx context.Context, username, password string) (Ac
 	var hash string
 	err := s.p.QueryRow(ctx, "SELECT id, role_name, password_hash FROM accounts WHERE username = $1", a.Username).Scan(&a.ID, &a.Role, &hash)
 	if errors.Is(err, pgx.ErrNoRows) {
-		_ = verifyPassword(dummyHash, password) // take as long as for a real account
+		_ = verifyPassword(dummyHash(), password) // take as long as for a real account
 		return Account{}, ErrBadCredentials
 	}
 	if err != nil {

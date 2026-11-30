@@ -118,10 +118,7 @@ func TestVoiceMemoAPIStartsOnceAndIsAccountScoped(t *testing.T) {
 	if page := get(t, configured, "/workflows/"+wf, nil); !strings.Contains(page.Body.String(), "PDW is configured for this account") || !strings.Contains(page.Body.String(), "PDW request failed") || !strings.Contains(page.Body.String(), "Last check:") {
 		t.Fatal("missing polling status")
 	}
-	bob, err := h.store.Create(t.Context(), "other-voice", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bob := extraAccountFor(t, h, "other-voice")
 	rec := call(t, h, http.MethodPost, "/api/sql", q("SELECT * FROM voice_memos WHERE recording_id = 'new-memo'"), sameOriginFetch, sessionFor(t, h.store, bob))
 	if !strings.Contains(rec.Body.String(), `"rows":[]`) {
 		t.Fatal(rec.Body.String())
@@ -148,6 +145,7 @@ func TestVoiceMemoRefusalDoesNotBlockLaterRecordings(t *testing.T) {
 	t.Parallel()
 	for _, removed := range []bool{false, true} {
 		t.Run(map[bool]string{false: "unreported host", true: "removed host"}[removed], func(t *testing.T) {
+			t.Parallel()
 			d := dbtest.New(t)
 			h := newServer(t, d, d.Owner, "v")
 			sendReport(t, h, wfReport())

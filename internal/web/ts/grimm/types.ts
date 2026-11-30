@@ -61,6 +61,7 @@ export interface GrimmWorkflowItem {
   step_kind?: string;
   run_note?: string;
   run_error?: string;
+  run_created_at?: string;
   run_updated_at?: string;
   run_finished_at?: string;
   waiting_on?: string;
@@ -221,6 +222,22 @@ export interface GrimmWorker {
   parent?: string | null;
   last_response?: string;
   activity?: GrimmToolItem | null;
+  host?: string;
+  requires_attention?: boolean;
+  attention_reason?: string;
+  finished_at?: string | null;
+  archived_at?: string | null;
+  archive_reason?: string;
+}
+
+// One line of a thread update, filed under the worker or run it is about (grimm_update_subjects).
+export interface GrimmUpdateSubject {
+  item_id: string;
+  wakeup_id?: number;
+  worker?: string | null;
+  run_id?: string | null;
+  summary?: string;
+  at?: string;
 }
 
 export interface GrimmDirective {
@@ -303,4 +320,103 @@ export interface GrimmRunsAPI {
   /** Opens and closes the workflow map over the session (workflow_dag.ts). */
   openMap: (opener?: HTMLElement | null) => void;
   closeMap: () => void;
+}
+
+/** Admission limits a host is measured against (workflow.Limits; GET /api/grimm/sessions/{id}/hosts). */
+export interface GrimmHostLimits {
+  cpu_pct: number;
+  mem_pct: number;
+  mem_peak_pct: number;
+  load_per_cpu: number;
+}
+
+export type GrimmAdmissionState = "ok" | "near" | "full" | "unavailable";
+
+/** One host the session uses, as the stream's `event: hosts` sends it (internal/web/grimm_hosts.go). */
+export interface GrimmHostSummary {
+  host: string;
+  is_manager: boolean;
+  online: boolean;
+  available: boolean;
+  availability: string;
+  intermittent: boolean;
+  has_reading: boolean;
+  fresh: boolean;
+  minute: string | null;
+  cpus: number;
+  cpu_avg_pct: number | null;
+  cpu_max_pct: number | null;
+  load1: number | null;
+  load5: number | null;
+  load15: number | null;
+  load1_per_cpu: number | null;
+  mem_total: number;
+  mem_available_min: number;
+  mem_used_pct: number | null;
+  disk_used_pct: number | null;
+  psi_cpu_some: number | null;
+  psi_mem_some: number | null;
+  psi_io_some: number | null;
+  oom_kills_minute: number;
+  running_agents: number;
+  running_runs: number;
+  waiting_runs: number;
+  queued_runs: number;
+  queue_head_reason: string;
+  session_workers: number;
+  session_running_runs: number;
+  session_queued_runs: number;
+  session_pending_proposals: number;
+  admission_state: GrimmAdmissionState | string;
+  admission_flags: string[] | null;
+}
+
+export interface GrimmHostsPayload {
+  manager_host: string;
+  limits: GrimmHostLimits;
+  hosts: GrimmHostSummary[] | null;
+}
+
+export interface GrimmHostFilesystem {
+  mount: string;
+  device: string;
+  fs_type: string;
+  total: number;
+  available: number;
+  used_frac: number | null;
+}
+
+export interface GrimmHostOOM {
+  at: string;
+  pid: number;
+  comm: string;
+  agent_id: string;
+  anon_rss: number;
+}
+
+export interface GrimmHostSessionAgent {
+  name: string;
+  role: string;
+  agent_id: string;
+  mem_max: number;
+  cpu_seconds: number;
+  processes_max: number;
+  last_minute: string;
+}
+
+export interface GrimmHostQueuedRun {
+  run_id: string;
+  position: number;
+  title: string;
+  queue_reason: string;
+  is_session_run: boolean;
+}
+
+/** GET /api/grimm/sessions/{id}/hosts/{host}: the summary plus what the sheet loads on open. */
+export interface GrimmHostDetail extends GrimmHostSummary {
+  limits: GrimmHostLimits;
+  filesystems: GrimmHostFilesystem[] | null;
+  recent_ooms: GrimmHostOOM[] | null;
+  session_agents: GrimmHostSessionAgent[] | null;
+  queued_list: GrimmHostQueuedRun[] | null;
 }

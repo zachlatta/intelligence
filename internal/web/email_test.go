@@ -54,9 +54,10 @@ func emailServer(t *testing.T) (*testServer, *gmailfake.Server) {
 	fake := gmailfake.New(t, "bot@example.com")
 	d := dbtest.New(t)
 	h := newServer(t, d, d.Owner, "v", func(c *Config) {
-		c.Google, c.EmailKey, c.EmailInterval = fake.Google(), emailKey(t), 20*time.Millisecond
+		c.Google, c.EmailKey, c.EmailInterval = fake.Google(), emailKey(t), 5*time.Millisecond
 		c.EmailQuotaRate = fakeGmailQuotaRate
 	})
+	ensureMail(h)
 	return h, fake
 }
 
@@ -90,7 +91,7 @@ func connectGmail(t *testing.T, h http.Handler, fake *gmailfake.Server) {
 
 func eventually(t *testing.T, what string, f func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
 		if f() {
 			return
 		}

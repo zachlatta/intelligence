@@ -28,17 +28,22 @@ func TestGrimmHostResourcesViewAndAssets(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &created)
 	succeed(t, stream, stream.command(), `{"workspaceId":"w-app"}`)
 
-	// Assets and header slot are served.
-	if js := get(t, h, "/grimm_host.js", nil); js.Code != http.StatusOK || !strings.Contains(js.Body.String(), "grimm_host_resources") {
-		t.Fatalf("grimm_host.js: %d", js.Code)
+	// The hosts UI's style and slots are served; the single-host widget it replaced is gone.
+	if css := get(t, h, "/grimm_hosts.css", nil); css.Code != http.StatusOK || !strings.Contains(css.Body.String(), ".g-hchip") {
+		t.Fatalf("grimm_hosts.css: %d", css.Code)
 	}
-	if css := get(t, h, "/grimm_host.css", nil); css.Code != http.StatusOK || !strings.Contains(css.Body.String(), ".g-host") {
-		t.Fatalf("grimm_host.css: %d", css.Code)
+	if js := get(t, h, "/grimm_host.js", nil); js.Code == http.StatusOK && strings.Contains(js.Header().Get("Content-Type"), "javascript") {
+		t.Errorf("/grimm_host.js is still served")
 	}
 	page := get(t, h, created.URL, nil).Body.String()
-	for _, want := range []string{`/grimm_host.css`, `/grimm_host.js`, `id="g-host"`} {
+	for _, want := range []string{`/grimm_hosts.css`, `id="g-mgr-host"`, `id="g-hosts-strip"`, `id="g-host-sheet"`} {
 		if !strings.Contains(page, want) {
 			t.Errorf("session page missing %s", want)
+		}
+	}
+	for _, gone := range []string{`/grimm_host.js`, `/grimm_host.css`, `id="g-host"`, `id="g-more-host"`} {
+		if strings.Contains(page, gone) {
+			t.Errorf("session page still has %s", gone)
 		}
 	}
 
@@ -231,7 +236,8 @@ func sqlQuery(t *testing.T, h http.Handler, query string) [][]json.RawMessage {
 	return out.Rows
 }
 
-func TestGrimmHostWidgetRendersMetersDetailAndStaleState(t *testing.T) {
+// The badge, chips and sheet render the stream's hosts payload (ts/grimm/hosts.ts).
+func TestGrimmHostsBadgeChipsAndSheet(t *testing.T) {
 	t.Parallel()
-	runBunTest(t, "ts/grimm_host.test.ts", "renders fresh meters")
+	runBunTest(t, "ts/grimm_hosts.test.ts", "")
 }

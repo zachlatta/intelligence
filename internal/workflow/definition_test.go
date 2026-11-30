@@ -9,6 +9,7 @@ import (
 )
 
 func TestSavedEmailWorkflowGetsFollowUpReplyRules(t *testing.T) {
+	t.Parallel()
 	d := Starting
 	d.Trigger = TriggerEmail
 	d.Orchestrator.Instructions = "Saved instructions without the new rules."
@@ -24,6 +25,7 @@ func TestSavedEmailWorkflowGetsFollowUpReplyRules(t *testing.T) {
 }
 
 func TestOrchestratorSummarizesTheTaskBeforeStartingWork(t *testing.T) {
+	t.Parallel()
 	p := mustOrchestratorPrompt(t, "Saved workflow", Starting, Vars{Run: "run-1", Input: "a long task"})
 	for _, want := range []string{"intelligence workflow summarize --run run-1 --summary", "3–8 words", "whole task", "If saving the summary fails, continue"} {
 		if !strings.Contains(p, want) {
@@ -33,6 +35,7 @@ func TestOrchestratorSummarizesTheTaskBeforeStartingWork(t *testing.T) {
 }
 
 func TestSavedOrchestratorPreservesNamesBeforeSummarizing(t *testing.T) {
+	t.Parallel()
 	d := clone(Starting)
 	d.Orchestrator.Instructions = "Custom saved workflow instructions"
 	p := mustOrchestratorPrompt(t, "Saved", d, Vars{Run: "run-1", Input: "Send the transcript to Maxwell"})
@@ -53,6 +56,7 @@ func TestSavedOrchestratorPreservesNamesBeforeSummarizing(t *testing.T) {
 }
 
 func TestStartingWorkflowRecommendsSubscribedPlans(t *testing.T) {
+	t.Parallel()
 	if strings.Contains(OrchestratorInstructions, "antigravity/") || strings.Contains(OrchestratorInstructions, "muse/") {
 		t.Error("starting guidance recommends an unsubscribed provider")
 	}
@@ -65,6 +69,7 @@ func TestStartingWorkflowRecommendsSubscribedPlans(t *testing.T) {
 }
 
 func TestTheStartingWorkflowIsValidOnceItHasAHost(t *testing.T) {
+	t.Parallel()
 	if err := Starting.Validate(); err == nil || !strings.Contains(err.Error(), "host") {
 		t.Errorf("the starting workflow names no host: err = %v", err)
 	}
@@ -85,6 +90,7 @@ func TestTheStartingWorkflowIsValidOnceItHasAHost(t *testing.T) {
 }
 
 func TestParseRefusesWhatCannotRun(t *testing.T) {
+	t.Parallel()
 	ok := func() Definition { return onHost(clone(Starting)) }
 	for name, c := range map[string]struct {
 		mod  func(*Definition)
@@ -148,6 +154,7 @@ func TestParseRefusesWhatCannotRun(t *testing.T) {
 }
 
 func TestCodexAgentsTakeAServiceTier(t *testing.T) {
+	t.Parallel()
 	for _, tier := range []string{"", "priority", "ultrafast"} {
 		d := onHost(clone(Starting))
 		d.Orchestrator = Orchestrator{Provider: "codex", Model: "gpt-6.2-sol", Thinking: "high", ServiceTier: tier, Instructions: "x"}
@@ -164,6 +171,7 @@ func TestCodexAgentsTakeAServiceTier(t *testing.T) {
 }
 
 func TestOrchestratorPinsWorkersToItsWorkspace(t *testing.T) {
+	t.Parallel()
 	p := mustOrchestratorPrompt(t, "Tasks", Starting, Vars{Run: "run-1", Repo: "/w/files", Branch: "fix-files"})
 	for _, want := range []string{"--workspace", "paseo inspect", "working directory", "Stop a misplaced worker"} {
 		if !strings.Contains(p, want) {
@@ -173,6 +181,7 @@ func TestOrchestratorPinsWorkersToItsWorkspace(t *testing.T) {
 }
 
 func TestSavedWorkflowStepsRequirePublicFileDelivery(t *testing.T) {
+	t.Parallel()
 	d := clone(Starting)
 	d.Orchestrator.Instructions = "Custom saved instructions"
 	for i := range d.Steps {
@@ -191,6 +200,7 @@ func TestSavedWorkflowStepsRequirePublicFileDelivery(t *testing.T) {
 // Saved workflows get the rule too: runs of the saved Factory Task in other repositories than the
 // one its landing step named finished with the result only on the run page.
 func TestSavedWorkflowStepsEmailDeliverablesEvenWhenNothingLands(t *testing.T) {
+	t.Parallel()
 	d := clone(Starting)
 	d.Orchestrator.Instructions = "Custom saved instructions"
 	d.Steps[len(d.Steps)-1].Instructions = "Land on main the way AGENTS.md says."
@@ -214,6 +224,7 @@ func TestSavedWorkflowStepsEmailDeliverablesEvenWhenNothingLands(t *testing.T) {
 }
 
 func TestSignoffPermitsFileDeliveryAndProtectsPrivateData(t *testing.T) {
+	t.Parallel()
 	for _, prompt := range []string{mustOrchestratorPrompt(t, "Tasks", Starting, Vars{}), mustStepMessage(t, Starting, 4, Vars{})} {
 		for _, want := range []string{
 			"allowed in any step, including sign-off", "not deferred to landing",
@@ -234,6 +245,7 @@ func TestSignoffPermitsFileDeliveryAndProtectsPrivateData(t *testing.T) {
 // Aggregate metrics are not "student or financial data" on a literal reading, so the rule names
 // internal metrics too: they stay restricted, aggregate or not.
 func TestFileDeliveryKeepsInternalMetricsRestricted(t *testing.T) {
+	t.Parallel()
 	for _, want := range []string{"internal metrics", "counts, rates or spend about people, programs or money",
 		"aggregate"} {
 		if !strings.Contains(FileDeliveryRule, want) {
@@ -243,6 +255,7 @@ func TestFileDeliveryKeepsInternalMetricsRestricted(t *testing.T) {
 }
 
 func TestTheProjectFinderIsToldTheRepositoriesAndHowToAnswer(t *testing.T) {
+	t.Parallel()
 	p := mustProjectPrompt(t, "run-1", Starting, "Show each agent's model", []string{"/srv/dev/app", "/srv/dev/site"})
 	for _, want := range []string{Starting.Project.Instructions, "Show each agent's model", "- /srv/dev/app\n- /srv/dev/site",
 		"intelligence workflow project --run run-1 <directory>", "intelligence workflow project --run run-1 none"} {
@@ -253,6 +266,7 @@ func TestTheProjectFinderIsToldTheRepositoriesAndHowToAnswer(t *testing.T) {
 }
 
 func TestProjectFinderRoutesDeliverablesByOutputRatherThanDataSource(t *testing.T) {
+	t.Parallel()
 	for _, instructions := range []string{Starting.Project.Instructions, "Pick the repository this task belongs in."} {
 		d := Starting
 		d.Project.Instructions = instructions // Existing saved definitions get the policy too.
@@ -277,6 +291,7 @@ func TestProjectFinderRoutesDeliverablesByOutputRatherThanDataSource(t *testing.
 }
 
 func TestProjectFinderUsesFreshOriginMainAndKnownComponents(t *testing.T) {
+	t.Parallel()
 	for _, instructions := range []string{Starting.Project.Instructions, "Pick the repository this task belongs in."} {
 		d := Starting
 		d.Project.Instructions = instructions // Existing saved definitions get the guidance too.
@@ -303,6 +318,7 @@ func TestProjectFinderUsesFreshOriginMainAndKnownComponents(t *testing.T) {
 }
 
 func TestTheOrchestratorGetsTheRunTheStepsAndTheFirstStep(t *testing.T) {
+	t.Parallel()
 	vars := Vars{Run: "run-1", Input: "Show each agent's model", Repo: "/srv/dev/app", Branch: "wf-run1"}
 	p := mustOrchestratorPrompt(t, "Task from Intelligence", Starting, vars)
 	for _, want := range []string{Starting.Orchestrator.Instructions, "run run-1 of the workflow “Task from Intelligence”",
@@ -319,6 +335,7 @@ func TestTheOrchestratorGetsTheRunTheStepsAndTheFirstStep(t *testing.T) {
 }
 
 func TestAStepsInstructionsFillItsVariables(t *testing.T) {
+	t.Parallel()
 	d := clone(Starting)
 	d.Steps[0].Instructions = "Do {{input}} in {{repo}} on {{branch}} for run {{run}}; leave {{unknown}}."
 	got := mustStepMessage(t, d, 0, Vars{Run: "r", Input: "it", Repo: "/a", Branch: "b"})
@@ -340,6 +357,7 @@ func onHost(d Definition) Definition {
 }
 
 func TestWorkflowAgentsStartInTheModeThatNeverAsks(t *testing.T) {
+	t.Parallel()
 	// The ids are the modes paseo's provider catalogs mark isUnattended.
 	for provider, want := range map[string]string{"claude": "bypassPermissions", "codex": "full-access",
 		"muse": "allowAll", "antigravity": "full-access", "other": ""} {
@@ -360,6 +378,7 @@ func TestWorkflowAgentsStartInTheModeThatNeverAsks(t *testing.T) {
 }
 
 func TestTheOrchestratorStartsSubAgentsInTheModeThatNeverAsks(t *testing.T) {
+	t.Parallel()
 	if !strings.Contains(OrchestratorInstructions, "--provider claude/claude-opus-5-5 --mode "+agentMode("claude")) {
 		t.Errorf("the example sub-agent has no mode:\n%s", OrchestratorInstructions)
 	}
@@ -377,6 +396,7 @@ func TestTheOrchestratorStartsSubAgentsInTheModeThatNeverAsks(t *testing.T) {
 // Saved workflows can have older standing instructions. The generated prompt must still
 // tell the orchestrator to pass the current step's limits to workers.
 func TestSavedWorkflowsKeepWorkersInsideTheirAssignedStep(t *testing.T) {
+	t.Parallel()
 	d := clone(Starting)
 	d.Orchestrator.Instructions = "Coordinate this task."
 	p := mustOrchestratorPrompt(t, "Saved workflow", d, Vars{Run: "run-1"})
@@ -398,6 +418,7 @@ func TestSavedWorkflowsKeepWorkersInsideTheirAssignedStep(t *testing.T) {
 }
 
 func TestLandingOwnsApprovedExternalChanges(t *testing.T) {
+	t.Parallel()
 	const want = "The landing step also applies the run's approved external changes (skill edits, queued mutations)."
 	// Saved definitions get the contract too; neither their standing instructions nor
 	// their landing step needs to have been updated to the new defaults.
@@ -416,6 +437,7 @@ func TestLandingOwnsApprovedExternalChanges(t *testing.T) {
 // repository's history ("merge it as this repo does: past PRs #119 and #120"), so every run,
 // saved definitions included, is told to land straight on main.
 func TestWorkflowsLandWithoutPullRequests(t *testing.T) {
+	t.Parallel()
 	saved := clone(Starting)
 	saved.Orchestrator.Instructions = "Coordinate this task."
 	for i := range saved.Steps {
@@ -455,6 +477,7 @@ func TestWorkflowsLandWithoutPullRequests(t *testing.T) {
 }
 
 func TestWorkflowCredentialHandoffRule(t *testing.T) {
+	t.Parallel()
 	for _, p := range []string{mustOrchestratorPrompt(t, "Saved", Starting, Vars{}), mustStepMessage(t, Starting, 0, Vars{})} {
 		for _, want := range []string{"Never paste credentials", "environment variable", "0600"} {
 			if !strings.Contains(p, want) {
@@ -465,6 +488,7 @@ func TestWorkflowCredentialHandoffRule(t *testing.T) {
 }
 
 func TestWorkflowPromptsAvoidPermissionTraps(t *testing.T) {
+	t.Parallel()
 	for _, p := range []string{mustOrchestratorPrompt(t, "task", Starting, Vars{Run: "r"}), mustStepMessage(t, Starting, 0, Vars{})} {
 		if n := strings.Count(p, UnattendedShellRule); n != 1 {
 			t.Errorf("unattended guidance occurs %d times, want once", n)
@@ -478,6 +502,7 @@ func TestWorkflowPromptsAvoidPermissionTraps(t *testing.T) {
 }
 
 func TestWorkflowPromptsDenyRemovalAndPreserveScratch(t *testing.T) {
+	t.Parallel()
 	saved := clone(Starting)
 	saved.Orchestrator.Instructions = "Coordinate this task."
 	for i := range saved.Steps {
@@ -507,6 +532,7 @@ func TestWorkflowPromptsDenyRemovalAndPreserveScratch(t *testing.T) {
 }
 
 func TestUnattendedModeGuidanceIsNotDuplicated(t *testing.T) {
+	t.Parallel()
 	p := mustOrchestratorPrompt(t, "task", Starting, Vars{Run: "r"})
 	for _, provider := range Providers() {
 		want := "--mode " + agentMode(provider) + " for " + provider
@@ -522,6 +548,7 @@ func TestUnattendedModeGuidanceIsNotDuplicated(t *testing.T) {
 // Reports and data pulls are results, not changes to a repository. A finder that picks the
 // repository the data comes from publishes them when that repository is public.
 func TestTheProjectFinderKeepsResultsOutOfPublicRepositories(t *testing.T) {
+	t.Parallel()
 	d := clone(Starting)
 	d.Project.Instructions = "Pick the repository this task belongs in."
 	p := mustProjectPrompt(t, "run-1", d, "Give me a report on growth", []string{"/srv/dev/warehouse", "/srv/dev/notes"})
@@ -538,6 +565,7 @@ func TestTheProjectFinderKeepsResultsOutOfPublicRepositories(t *testing.T) {
 
 // Every run, saved definitions included, is told what a public repository must never get.
 func TestSavedWorkflowsKeepResultsOutOfPublicRepositories(t *testing.T) {
+	t.Parallel()
 	d := clone(Starting)
 	d.Orchestrator.Instructions = "Coordinate this task."
 	d.Steps = d.Steps[:1]
@@ -554,6 +582,7 @@ func TestSavedWorkflowsKeepResultsOutOfPublicRepositories(t *testing.T) {
 }
 
 func TestTheStartingWorkflowChecksPublicRepositoriesBeforeLanding(t *testing.T) {
+	t.Parallel()
 	i := Starting.Index("public")
 	if i < 0 || Starting.Steps[i].Kind != KindGate || i != Starting.Index("land")-1 {
 		t.Fatalf("want a public gate just before landing, got index %d", i)
@@ -570,6 +599,7 @@ func TestTheStartingWorkflowChecksPublicRepositoriesBeforeLanding(t *testing.T) 
 // Audits and walkthroughs can hold private operational details and no counts at all: a public
 // link to one publishes those details just the same.
 func TestFileDeliveryKeepsInternalReportsWithoutMetricsRestricted(t *testing.T) {
+	t.Parallel()
 	for _, want := range []string{"every internal report", "audits", "reviews", "walkthroughs",
 		"incidents", "security weaknesses", "credential names", "even redacted", "even with no metrics"} {
 		if !strings.Contains(FileDeliveryRule, want) {
@@ -585,6 +615,7 @@ func TestFileDeliveryKeepsInternalReportsWithoutMetricsRestricted(t *testing.T) 
 // A report committed and deleted again before the push is still in the pushed history, so the
 // public repository checks read every outgoing commit, not the final diff.
 func TestPublicRepositoryChecksReadEveryOutgoingCommit(t *testing.T) {
+	t.Parallel()
 	gate := Starting.Steps[Starting.Index("public")].Instructions
 	for name, text := range map[string]string{"contract": PublicRepoRule, "gate": gate} {
 		for _, want := range []string{"git log -m --stat origin/main..HEAD", "merge commits", "every outgoing commit",
@@ -603,6 +634,7 @@ func TestPublicRepositoryChecksReadEveryOutgoingCommit(t *testing.T) {
 }
 
 func TestOrchestratorLifecycleForEveryDefinition(t *testing.T) {
+	t.Parallel()
 	for _, d := range []Definition{Starting, {Orchestrator: Orchestrator{Instructions: "Custom"}, Steps: []Step{{ID: "one", Title: "One"}}}} {
 		p := mustOrchestratorPrompt(t, "Saved", d, Vars{})
 		for _, want := range []string{"after next, skip or back", "same turn", "foreground", "only after a successful ask", "waiting on model quota", "do NOT ask Zach", "--exclude"} {
@@ -614,6 +646,7 @@ func TestOrchestratorLifecycleForEveryDefinition(t *testing.T) {
 }
 
 func TestParseRejectsRemovedStepModelFields(t *testing.T) {
+	t.Parallel()
 	b, _ := json.Marshal(onHost(clone(Starting)))
 	for _, field := range []string{`"model":"{{frontier_model}}"`, `"model":"codex/sol"`, `"thinking":"high"`} {
 		raw := strings.Replace(string(b), `"steps":[{`, `"steps":[{`+field+",", 1)

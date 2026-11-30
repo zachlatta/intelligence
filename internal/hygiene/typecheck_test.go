@@ -1,3 +1,5 @@
+//go:build lint
+
 package hygiene
 
 import (
@@ -12,6 +14,7 @@ import (
 // every tsconfig*.json project at the repository root. A project the stage does not copy fails
 // only when the image builds, so every one must be copied there.
 func TestDockerTypecheckStageCopiesEveryTSConfig(t *testing.T) {
+	t.Parallel()
 	root, err := filepath.Abs("../..")
 	if err != nil {
 		t.Fatal(err)
@@ -56,5 +59,39 @@ func TestDockerTypecheckStageCopiesEveryTSConfig(t *testing.T) {
 	}
 	if !strings.Contains(string(stage[1]), "bun test internal/web/ts") {
 		t.Error("the Dockerfile typecheck stage does not run bun test internal/web/ts")
+	}
+}
+
+// Browser-script behaviour tests run under Bun with happy-dom (internal/web/ts/*.test.ts, through
+// runBunTest), not as Node harnesses inside Go tests: the image's test stage has no Node, so such a
+// harness would only skip there.
+func TestBrowserTestsDoNotShellOutToNode(t *testing.T) {
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	harness := regexp.MustCompile(`exec\.LookPath\("node"\)|vm\.runInNewContext|"node", "-e"|requireNode\(`)
+	err = filepath.WalkDir(filepath.Join(root, "internal"), func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() && d.Name() == "hygiene" {
+			return filepath.SkipDir
+		}
+		if d.IsDir() || !strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		src, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if m := harness.Find(src); m != nil {
+			rel, _ := filepath.Rel(root, path)
+			t.Errorf("%s runs a Node harness (%s): port it to a bun test in internal/web/ts and call it with runBunTest", rel, m)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

@@ -6,6 +6,7 @@ import (
 )
 
 func TestDependencyConditionNormalization(t *testing.T) {
+	t.Parallel()
 	for in, want := range map[string]string{
 		"":              DependencyOnSuccess,
 		"on_success":    DependencyOnSuccess,
@@ -23,6 +24,7 @@ func TestDependencyConditionNormalization(t *testing.T) {
 }
 
 func TestExtractCommitSHAsAndFormatDependencyContext(t *testing.T) {
+	t.Parallel()
 	shas := extractCommitSHAs("Landed 1234567890abcdef1234567890abcdef12345678 and deadbeef1234 on main (issue 12345678).")
 	if len(shas) != 2 || shas[0] != "1234567890abcdef1234567890abcdef12345678" || shas[1] != "deadbeef1234" {
 		t.Fatalf("extractCommitSHAs = %v, want 2 hex SHAs", shas)
