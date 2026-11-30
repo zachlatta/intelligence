@@ -1842,7 +1842,9 @@ redeploy or a restart loses nothing.
 - **Waking the manager**: news (a worker finished or failed, a bus message to `grimm`) is queued in
   `grimm_wakeups` and sent as one "[Grimm update]" message once the manager is idle and the news
   has settled for 750 ms (2 seconds for an Antigravity manager, which cannot be steered); the
-  supervisor arms a timer for the rest of the wait rather than waiting for its next pass. News about a worker the manager archived since is dropped, except a `result`, `question` or `blocker` (`grimm_wakeups.kind`), which always goes, and a worker that
+  supervisor arms a timer for the rest of the wait rather than waiting for its next pass. Bus
+  `question` and `blocker` posts bypass that debounce and wake the manager (or parent worker)
+  immediately, never folded, with the kind shown in the wakeup and thread update. News about a worker the manager archived since is dropped, except a `result`, `question` or `blocker` (`grimm_wakeups.kind`), which always goes, and a worker that
   posted its result to `grimm` is not news again when its turn ends. A linked workflow run wakes
   the manager only for actionable news: a proposal decided or started, first queueing or
   dequeueing, a queue reason that changes category (memory, CPU, load, runs ahead, host away) or
@@ -1875,12 +1877,15 @@ redeploy or a restart loses nothing.
   (rate-limited, refused at a sign-off) and cancel need the active steer; Grimm never approves,
   denies, answers asks or signs off. A Grimm session's phone gets one push for a linked or
   steered run's ask (Grimm's own); the board's push leaves that phone out until the link is released.
-- **The bus**: `intelligence grimm bus post --to <name|grimm|all>` posts as the calling agent (its
-  `PASEO_AGENT_ID`, which must be an agent of an active session of the account on the host whose
-  key made the call). A message to a worker goes straight into its session; one to `grimm` wakes
-  the manager. This keeps each agent to its own name and role; it is not a wall between the agents
-  of one host, as each of them can read the host's key and name another agent (the trust
-  `intelligence workflow` gives a run's agents). The host's key is the boundary.
+- **The bus**: `intelligence grimm bus post --to <name|grimm|all> [--kind chat|handoff|question|blocker|result]`
+  posts as the calling agent (its `PASEO_AGENT_ID`, which must be an agent of an active session of
+  the account on the host whose key made the call). `question` and `blocker` wake `grimm` (or a
+  parent worker) immediately without debounce; `handoff` requires `--to <worker>` (refused for
+  `grimm` or `all`) and goes straight into that worker's session; `chat --to all` wakes nobody.
+  A message to a worker goes straight into its session; one to `grimm` wakes the manager. This keeps
+  each agent to its own name and role; it is not a wall between the agents of one host, as each of
+  them can read the host's key and name another agent (the trust `intelligence workflow` gives a
+  run's agents). The host's key is the boundary.
 - **Results**: a worker posts its result once, `bus post --to grimm --kind result --summary "<one
   line>" --artifact PATH[@commit]...`. The row keeps the full body; `grimm_messages.data` keeps
   `summary` and `artifacts` (`[{path, commit}]`). The manager's wakeup carries the summary, the

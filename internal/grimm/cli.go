@@ -62,7 +62,8 @@ A message, task or rule is the rest of the line, - for stdin, or --file PATH.
   ctl workflow cancel <run> --why <reason>
   bus read [--limit N] [--mine]          the shared message board
   bus show <id>                          one bus message in full (#N from a wakeup)
-  bus post --to <name|grimm|all> [--kind chat|handoff|question|result] [--summary S] [--artifact PATH[@commit]]... <message>|-
+  bus post --to <name|grimm|all> [--kind chat|handoff|question|blocker|result] [--summary S] [--artifact PATH[@commit]]... <message>|-
+                                         question and blocker wake grimm immediately; handoff needs --to <worker>; chat --to all wakes nobody
                                          to grimm: over 1500 characters needs --summary (at most 400); the full body is kept
 
 It reaches the server with this host's key (HOST_SERVER and the key, as the host client has them).`
