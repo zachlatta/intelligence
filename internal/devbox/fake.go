@@ -22,6 +22,7 @@ type FakeProvider struct {
 	events       []FakeEvent
 	wipeCounts   map[string]int
 	deleteCounts map[string]int
+	createReqs   []CreateReq
 
 	DefaultSpec Spec
 	Now         func() time.Time
@@ -128,9 +129,17 @@ func (f *FakeProvider) Quote(_ context.Context, minRAMGiB, minCPUs int, _ bool) 
 	return spec, nil
 }
 
+// CreateReqs returns every request Create received, in order.
+func (f *FakeProvider) CreateReqs() []CreateReq {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]CreateReq(nil), f.createReqs...)
+}
+
 func (f *FakeProvider) Create(_ context.Context, req CreateReq) (InstanceRef, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.createReqs = append(f.createReqs, req)
 	if f.CreateErr != nil {
 		f.events = append(f.events, FakeEvent{Op: "create"})
 		return InstanceRef{}, f.CreateErr

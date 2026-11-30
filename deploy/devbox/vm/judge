@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""Judge a VM dry run: read /work/results and the serial logs, write summary.json, print a table.
+
+    judge <work dir>
+
+Exit 0 when every check passed.
+"""
+
+import json
+import os
+import re
+import sys
+
+W = sys.argv[1]
+R = os.path.join(W, "results")
+checks = []
+
+
+def read(name, default=""):
+    try:
+        with open(os.path.join(R, name)) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def rc(name):
+    v = read(name + ".rc")
+    return int(v) if v.lstrip("-").isdigit() else None
+
+
+def js(name):
+    try:
+        with open(os.path.join(R, name)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def marker(log, name):
+    try:
+        with open(os.path.join(W, log), errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return None
+    m = re.findall(re.escape(name) + r" (\{.*\})", text)
+    if not m:
+        return None
+    try:
+        return json.loads(m[-1])
+    except ValueError:
+        return None
+
+
+def check(name, ok, evidence):
+    checks.append({"check": name, "pass": bool(ok), "evidence": evidence})
+
+
+# phase 1: install
+err = read("install-badsha.err")
+check("install refuses a wrong image sha256", rc("install-badsha") not in (0, None) and "sha256 mismatch" in err,
+      {"rc": rc("install-badsha"), "stderr_tail": err.splitlines()[-1:] if err else []})
+left = [x for x in read("install-badsha.rootfs").splitlines() if x]
+# only the empty mountpoint the installer made for /boot, and no file anywhere
+check("refused install extracted nothing", read("install-badsha.files") == "0"
+      and set(left) <= {"lost+found", "boot"}, {"root_entries": left, "files": read("install-badsha.files")})
+inst = js("install.json") or {}
+check("install succeeds", rc("install") == 0 and inst.get("ok") is True,
+      {"rc": rc("install"), "luks": inst.get("luks"), "raid": inst.get("raid"), "disks": inst.get("disks"),
+       "image_sha256": inst.get("image_sha256")})
+
+# phase 2: boot and remote unlock
+check("dropbear host key matches the installer's (pinned)", read("boot-dropbear-key-pinned.txt") == "true",
+      {"scanned": read("boot-dropbear-scanned-key.txt"), "installer": inst.get("dropbear_host_key"),
+       "fingerprint": inst.get("dropbear_fingerprint")})
+check("wrong passphrase is refused over dropbear", rc("unlock-wrong") not in (0, None),
+      {"rc": rc("unlock-wrong"), "out": read("unlock-wrong.out")[-300:]})
+check("right passphrase unlocks over dropbear", rc("unlock") == 0,
+      {"rc": rc("unlock"), "out": read("unlock.out")[-300:]})
+rep = marker("boot.serial.log", "DEVBOX-DRYRUN-REPORT") or {}
+status = rep.get("cryptsetup_status", "")
+check("booted root is LUKS2 aes-xts-plain64 512-bit", rep.get("root_source") == "/dev/mapper/cryptroot"
+      and re.search(r"type:\s+LUKS2", status) and re.search(r"cipher:\s+aes-xts-plain64", status)
+      and re.search(r"keysize:\s+512 \[?bits", status),
+      {"root_source": rep.get("root_source"), "cryptsetup_status": status, "luks_dump": rep.get("luks_dump")})
+md = rep.get("mdstat", "")
+# members in either order: NVMe enumeration order can change between boots
+array = re.search(r"^(md\S*) : active raid0 (.*)$", md, re.M)
+luks_dev = re.search(r"device:\s+/dev/(\S+)", status)
+check("LUKS sits on an NVMe RAID0", array and sorted(re.sub(r"\[\d+\]", "", m) for m in array.group(2).split())
+      == ["nvme0n1p4", "nvme1n1p4"] and luks_dev and luks_dev.group(1) == array.group(1),
+      {"mdstat": md, "luks_device": luks_dev.group(1) if luks_dev else None})
+swaps = rep.get("swaps", "")
+check("swap is zram only", swaps.startswith("/dev/zram0") and len(swaps.splitlines()) == 1, {"swaps": swaps})
+ufw = rep.get("ufw", "")
+check("UFW active, deny incoming, tailscale0 only", "Status: active" in ufw and "Default: deny (incoming)" in ufw
+      and re.search(r"Anywhere on tailscale0\s+ALLOW IN", ufw)
+      and len(re.findall(r"ALLOW IN", ufw)) == 2,  # the v4 and v6 tailscale0 rules, nothing else
+      {"ufw": ufw})
+check("public SSH port closed after boot (sshd listens, UFW drops)",
+      read("boot-public-ssh-state.txt") == "closed" and ":22 " in rep.get("listening_tcp", ""),
+      {"probe": read("boot-public-ssh-state.txt"), "listening": rep.get("listening_tcp")})
+dj = rep.get("docker_daemon_json", "")
+ct = rep.get("containers", {})
+check("Docker starts cleanly; default -p binds 127.0.0.1", rep.get("docker", "").split(" ")[0][:1].isdigit()
+      and '"ip":"127.0.0.1"' in dj and ct.get("port_default", "").startswith("8080/tcp -> 127.0.0.1:18081")
+      and ct.get("local_default") == "ok",
+      {"docker": rep.get("docker"), "daemon_json": dj, "port_default": ct.get("port_default"),
+       "local_default": ct.get("local_default"), "journal": rep.get("docker_journal", "")[-400:]})
+v4 = ct.get("docker_user_v4", "")
+check("DOCKER-USER admits only tailscale0 and Docker bridges (v4 and v6)",
+      all(r in v4 for r in ("-A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN",
+                            "-A DOCKER-USER -i tailscale0 -j RETURN", "-A DOCKER-USER -j DROP"))
+      and "-A DOCKER-USER -i tailscale0 -j RETURN" in ct.get("docker_user_v6", ""),
+      {"v4": v4, "v6": ct.get("docker_user_v6"), "forward_head": ct.get("forward_head")})
+check("container published on 0.0.0.0 is unreachable from outside (control: reachable when bypassed)",
+      ct.get("port_public", "").startswith("8080/tcp -> 0.0.0.0:18080") and ct.get("local_public") == "ok"
+      and read("boot-docker-public.txt") != "ok" and read("boot-docker-control.txt") == "ok",
+      {"port_public": ct.get("port_public"), "inside_box": ct.get("local_public"),
+       "outside_probe": read("boot-docker-public.txt"), "outside_probe_with_DOCKER-USER_bypassed":
+       read("boot-docker-control.txt"), "build": ct.get("build"), "run": ct.get("run_public")})
+mnt = rep.get("secrets_mount", "")
+opts = set(mnt.split(None, 1)[1].split(",")) if " " in mnt else set()
+links = rep.get("secrets_links", "")
+want_links = {".claude/.credentials.json": "/run/devbox-secrets/claude-credentials.json",
+              ".codex/auth.json": "/run/devbox-secrets/codex-auth.json",
+              ".gemini/antigravity-cli/antigravity-oauth-token": "/run/devbox-secrets/agy-oauth-token"}
+got_links = dict(l.split(" -> ") for l in links.splitlines() if " -> " in l)
+check("/run/devbox-secrets is a 16 MiB tmpfs, 0700 zrl, nosuid,nodev,noexec; login symlinks point into it",
+      mnt.startswith("tmpfs ") and {"nosuid", "nodev", "noexec", "mode=700", "size=16384k"} <= opts
+      and rep.get("secrets_dir") == "zrl:zrl 700" and got_links == want_links
+      and rep.get("secrets_mount_unit", "").split() == ["enabled", "active"],
+      {"mount": mnt, "dir": rep.get("secrets_dir"), "links": got_links, "unit": rep.get("secrets_mount_unit")})
+up = dict(l.split("=", 1) for l in rep.get("pdw_uploader_state", "").splitlines() if "=" in l)
+check("PDW agent-sessions uploader installed, enabled, skipped without its env file",
+      rep.get("pdw_uploader_enabled", "").split() == ["enabled", "enabled"] and up.get("LoadState") == "loaded"
+      and up.get("UnitFileState") == "enabled" and up.get("ActiveState") == "inactive"
+      and up.get("ConditionResult") == "no" and rep.get("pdw_env_present") == "no"
+      and "waiting" in rep.get("pdw_uploader_path_state", ""),
+      {"enabled": rep.get("pdw_uploader_enabled"), "service": up, "path": rep.get("pdw_uploader_path_state"),
+       "env_file_present": rep.get("pdw_env_present")})
+tools = rep.get("tools", {})
+want = {"paseo": "0.15.4", "claude": "2.1.332", "codex": "0.172.0", "bun": "1.4.5", "node": "v26.13.1",
+        "go": "go1.27.4", "uv": "0.13.10"}
+check("toolchain matches the primary agent host's versions", all(v in tools.get(k, "") for k, v in want.items())
+      and all(tools.get(k) and "not found" not in tools.get(k) for k in ("agy", "pdw", "intelligence")),
+      {k: tools.get(k) for k in sorted(tools)})
+check("zrl user with ~/dev/<org>/<repo>", "uid=1000(zrl)" in rep.get("user", "")
+      and "/dev/zachlatta/intelligence" in rep.get("repos", ""), {"user": rep.get("user"), "repos": rep.get("repos")})
+owners = rep.get("root_owners", "")
+check("system directories owned by root", owners and all(l.split()[1] == "0:0" for l in owners.splitlines()),
+      {"root_owners": owners})
+hdr = marker("boot.serial.log", "DEVBOX-DRYRUN-HEADER") or {}
+check("live LUKS header erase: header gone, box still running", hdr.get("rc") == 0
+      and hdr.get("is_luks_after_rc") not in (0, None) and hdr.get("root_still_mounted") == "/dev/mapper/cryptroot",
+      hdr)
+check("passphrase is nowhere on the disks", read("passphrase-on-disk-hits.txt") == "0",
+      {"hits": read("passphrase-on-disk-hits.txt")})
+
+
+# phase 3: wipe
+def disk(result, i=0):
+    try:
+        return result["disks"][i]
+    except (TypeError, KeyError, IndexError):
+        return {}
+
+
+vu = js("verify-unwiped.json")
+check("NEGATIVE: verify fails on the unwiped RAID members", rc("verify-unwiped") == 1 and vu and vu["ok"] is False
+      and all(not d["verified"] for d in vu["disks"]), vu)
+vl = js("verify-luks.json")
+check("NEGATIVE: verify fails on a LUKS disk (not_luks false)", rc("verify-luks") == 1
+      and disk(vl).get("checks", {}).get("not_luks") is False, vl)
+vn = js("verify-nonzero.json")
+c = disk(vn).get("checks", {})
+# the harness planted 1 MiB of random data at 512 MiB, and nothing else: exactly that range fails
+check("NEGATIVE: verify fails on a disk with non-zero data (signatures clean, zero reads false)",
+      rc("verify-nonzero") == 1 and c.get("not_luks") is True and c.get("blkid_empty") is True
+      and c.get("zero_reads") is False and disk(vn).get("nonzero_offsets") == [512 << 20], vn)
+wn = js("wipe-nvme.json")
+check("wipe of the NVMe disks verifies", rc("wipe-nvme") == 0 and wn and wn["ok"] is True
+      and wn["wipe_method"] in ("nvme_crypto", "nvme_user", "blkdiscard"), wn)
+wl = js("wipe-luks.json")
+check("wipe of the LUKS disk verifies", rc("wipe-luks") == 0 and wl and wl["ok"] is True, wl)
+wz = js("wipe-nonzero.json")
+check("wipe of the non-zero disk verifies", rc("wipe-nonzero") == 0 and wz and wz["ok"] is True, wz)
+va = js("verify-after.json")
+check("POSITIVE: verify passes on every wiped disk", rc("verify-after") == 0 and va and va["ok"] is True
+      and len(va["disks"]) == 4, va)
+
+summary = {"ok": all(c["pass"] for c in checks), "passed": sum(c["pass"] for c in checks), "total": len(checks),
+           "checks": checks}
+with open(os.path.join(W, "summary.json"), "w") as f:
+    json.dump(summary, f, indent=2, sort_keys=True)
+for c in checks:
+    print(f"{'PASS' if c['pass'] else 'FAIL'}  {c['check']}")
+print(f"{summary['passed']}/{summary['total']} checks passed")
+sys.exit(0 if summary["ok"] else 1)

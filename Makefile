@@ -1,4 +1,4 @@
-.PHONY: test test-suite test-full test-pkg lint run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web
+.PHONY: test test-suite test-full test-pkg lint preflight hooks run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web
 
 # Canonical Go test flags shared across test-suite, test-full, test-pkg, and lint so Go's test
 # cache hits consistently across targets and worktrees (-trimpath). go vet runs right before go
@@ -50,6 +50,18 @@ lint:
 test-pkg:
 	@test -n "$(PKG)" || { echo "usage: make test-pkg PKG=./internal/whatsnew"; exit 1; }
 	scripts/with-test-postgres env $(GO_TEST_ENV) go test $(GO_TEST_FLAGS) "$(PKG)"
+
+# The mechanical checks gates send work back for, in seconds, on the branch's outgoing commits
+# (origin/main..HEAD) and working tree: private strings, a missing What's New entry, migration
+# order and bundle drift (internal/preflight). Run it before handing off.
+preflight:
+	@scripts/preflight
+
+# Install the commit hooks (.githooks: preflight's private check) in this worktree only. Workflow
+# worktrees get them from the host when they are made.
+hooks:
+	git config extensions.worktreeConfig true
+	git config --worktree core.hooksPath .githooks
 
 # Type-check internal/web's browser scripts with TypeScript 7 (package.json pins it, bun.lock pins
 # its hashes). Errors not in internal/web/typecheck-baseline.json fail; so do fixed ones, until the

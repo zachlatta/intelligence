@@ -1,0 +1,10 @@
+# DHCP on every wired interface; IPv6 by router advertisement.
+network:
+  version: 2
+  renderer: networkd
+  ethernets:
+    wired:
+      match:
+        name: "en*"
+      dhcp4: true
+      accept-ra: true

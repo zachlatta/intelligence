@@ -239,6 +239,7 @@ func TestTheTaskComposerOffersTheHostsThatCanRunIt(t *testing.T) {
 	createWorkflow(t, h, workflow.Starting)
 	page := get(t, h, "/workflows", nil).Body.String()
 	for _, want := range []string{`<select id="task-host"`, `<option value="">Workflow’s host</option>`,
+		`<option value="auto">Any host with room</option>`,
 		`<option value="host-1">host-1</option>`, `<option value="host-2">host-2</option>`, `"host": taskHost.value`} {
 		if !strings.Contains(page, want) {
 			t.Errorf("/workflows lacks %s", want)

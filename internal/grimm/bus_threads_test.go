@@ -64,10 +64,10 @@ func TestBusReplyToAndThread(t *testing.T) {
 		t.Errorf("reply_to = %d, want %d", storedReplyTo, rootID)
 	}
 
-	// Peer delivery text includes --reply #N hint.
+	// Peer delivery text includes bare --reply <id> hint (never unquoted #, which starts a shell comment).
 	c := r.take("send_message")
-	if text, _ := c.Args["text"].(string); !strings.Contains(text, fmt.Sprintf("--reply #%d", reply1ID)) {
-		t.Errorf("peer delivery lacks --reply #%d:\n%s", reply1ID, text)
+	if text, _ := c.Args["text"].(string); !strings.Contains(text, fmt.Sprintf("--reply %d ", reply1ID)) || strings.Contains(text, "--reply #") {
+		t.Errorf("peer delivery hint = %q, want bare --reply %d without #", text, reply1ID)
 	}
 	r.exec(`UPDATE commands SET status = 'succeeded' WHERE kind = 'send_message'`)
 
@@ -331,8 +331,9 @@ func TestManagerWakeupListsUnansweredQuestionsUntilReplied(t *testing.T) {
 	if !strings.Contains(text2, "Unanswered bus questions:") ||
 		!strings.Contains(text2, fmt.Sprintf("#%d", qID)) ||
 		!strings.Contains(text2, "Should we keep the legacy table?") ||
-		!strings.Contains(text2, fmt.Sprintf("bus thread #%d", qID)) {
-		t.Errorf("wakeup did not list unanswered question #%d:\n%s", qID, text2)
+		!strings.Contains(text2, fmt.Sprintf("bus thread %d", qID)) ||
+		strings.Contains(text2, "bus thread #") {
+		t.Errorf("wakeup did not list unanswered question #%d with bare thread id:\n%s", qID, text2)
 	}
 	r.exec(`UPDATE commands SET status = 'succeeded' WHERE kind = 'send_message'`)
 
@@ -402,9 +403,62 @@ func TestCLIThreadsAndUnreadFlags(t *testing.T) {
 		}
 	}
 
-	for _, want := range []string{"bus thread <id>", "--reply #N", "--unread"} {
+	for _, want := range []string{"bus thread <id>", "--reply <id>", "--unread"} {
 		if !strings.Contains(CLIUsage, want) {
 			t.Errorf("CLIUsage lacks %q", want)
+		}
+	}
+}
+
+func TestShellCommandsNeverUseUnquotedHashIDs(t *testing.T) {
+	t.Parallel()
+	// In bash and zsh, an unquoted word starting with # starts a comment, truncating the command
+	// (and turning a trailing heredoc's body lines into shell commands).
+	forbidden := []string{
+		"--reply #",
+		"--reply-to #",
+		"bus show #",
+		"bus thread #",
+	}
+	check := func(label, s string) {
+		t.Helper()
+		for _, bad := range forbidden {
+			if strings.Contains(s, bad) {
+				t.Errorf("%s contains unquoted shell comment %q:\n%s", label, bad, s)
+			}
+		}
+	}
+
+	check("CLIUsage", CLIUsage)
+	check("managerPrompt", managerPrompt(Session{Repo: "/r", Branch: "b", Host: "h", MaxWorkers: 4}, nil, nil))
+	check("workerPrompt", workerPrompt(Session{Repo: "/r", Branch: "b"}, "athena", "researcher", "check it", nil, nil))
+	check("workerTreePrompt", workerTreePrompt(Session{Repo: "/r", Branch: "b"}, Spot{Name: "leaf", Role: "researcher", Task: "subtask", Parent: "lead", Depth: 1}, nil, nil))
+
+	// Refused long post hint must not suggest unquoted `bus show #N`.
+	_, err := busPostData("grimm", "result", "", nil, strings.Repeat("x", MaxUnsummarizedPost+1))
+	if err == nil {
+		t.Fatal("expected refusal for long unsummarized post")
+	}
+	check("long post refusal", err.Error())
+
+	// wakeDetailTo with summary must use bare id in `bus show <id>`.
+	wake := wakeDetailTo(42, "athena", "you", "result", "full body", busData{Summary: "short"}, 0)
+	check("wakeDetailTo", wake)
+	if !strings.Contains(wake, "bus show 42") {
+		t.Errorf("wakeDetailTo lacks bare `bus show 42`:\n%s", wake)
+	}
+
+	// CLI parser still accepts both bare numbers and #N (e.g. when quoted or from API).
+	for _, args := range [][]string{
+		{"bus", "post", "--to", "athena", "--reply", "12", "ok"},
+		{"bus", "post", "--to", "athena", "--reply", "#12", "ok"},
+		{"bus", "thread", "12"},
+		{"bus", "thread", "#12"},
+		{"bus", "show", "12"},
+		{"bus", "show", "#12"},
+	} {
+		if _, err := ParseCLI(args, strings.NewReader("")); err != nil {
+			t.Errorf("ParseCLI(%v) failed: %v", args, err)
 		}
 	}
 }

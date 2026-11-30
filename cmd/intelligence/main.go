@@ -154,7 +154,9 @@ type serverSettings struct {
 	// WORKFLOW_QUEUE_LOAD_PER_CPU: when a host is near capacity, so a new workflow run queues; each
 	// defaults to workflow.DefaultLimits (85, 80, 95 and 1.5), and 0 or "off" turns it off.
 	// WORKFLOW_QUEUE_MEM_PEAKS (default 1): how many peaks of the runs going the host keeps room
-	// for beside a new run's own.
+	// for beside a new run's own. WORKFLOW_QUEUE_REPLACE_AFTER (default 30m; 0 or "off" turns it
+	// off): how long a run waits queued on a named host before the queue re-places it, once, on
+	// another eligible host with room.
 	QueueLimits workflow.Limits
 	// VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY and VAPID_SUBJECT enable Web Push notifications for the PWA;
 	// unset turns Web Push off gracefully.
@@ -300,6 +302,17 @@ func queueLimits(getenv func(string) string) (workflow.Limits, error) {
 			return l, fmt.Errorf("WORKFLOW_QUEUE_MEM_PEAKS %q: want a whole number of runs, 0 or more", v)
 		}
 		l.MemPeaks = n
+	}
+	switch v := strings.TrimSpace(getenv("WORKFLOW_QUEUE_REPLACE_AFTER")); v {
+	case "":
+	case "off", "0":
+		l.ReplaceAfter = 0
+	default:
+		d, err := time.ParseDuration(v)
+		if err != nil || d < 0 {
+			return l, fmt.Errorf("WORKFLOW_QUEUE_REPLACE_AFTER %q: want a duration such as 30m, 0 or off", v)
+		}
+		l.ReplaceAfter = d
 	}
 	return l, nil
 }
@@ -472,7 +485,9 @@ func runHost(ctx context.Context) error {
 			return paseo.Dial(ctx, t)
 		}, Tags: hostclient.PaseoHomeTags(c.PaseoHome)},
 		// with no key yet, the host joins an account: it logs a code to enter on the server's account page
-		Link: &hostclient.Link{Server: c.Server, Host: c.Name, Keys: &hostclient.Keys{File: c.KeyFile, Server: c.Server, Host: c.Name}}}
+		Link: &hostclient.Link{Server: c.Server, Host: c.Name, Keys: &hostclient.Keys{File: c.KeyFile, Server: c.Server, Host: c.Name},
+			// the account's host names, for preflight (cmd/preflight reads the same file)
+			FleetHostsFile: filepath.Join(os.Getenv("HOME"), ".config", "intelligence", hostclient.FleetHostsFileName)}}
 	if c.AutoUpdate {
 		if up, err := newUpdater(c, v); err != nil {
 			log.Printf("self-update off: %v", err)

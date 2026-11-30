@@ -60,12 +60,15 @@ A message, task or rule is the rest of the line, - for stdin, or --file PATH.
                                          attach inline action controls in chat for any account pending proposal, waiting ask, sign-off,
                                          secret, or this session's pending steer request (alias: ctl workflow attach)
   ctl workflow cancel <run> --why <reason>
+  ctl workflow move <run> --host <H|auto>
+                                         move a queued run that has not started to host H (one with its repository), or to auto:
+                                         wherever the queue finds room; the same run and approval, never a second one
   bus read [--limit N] [--mine] [--unread]
                                          the shared message board (unread first, marks read)
   bus show <id>                          one bus message in full (#N from a wakeup)
   bus thread <id>                        a bus message and all its replies in chronological order
-  bus post [--to <name|grimm|all>] [--reply #N] [--kind chat|handoff|question|blocker|result] [--summary S] [--artifact PATH[@commit]]... <message>|-
-                                         --reply #N replies in a thread (--to defaults to the parent's sender)
+  bus post [--to <name|grimm|all>] [--reply <id>] [--kind chat|handoff|question|blocker|result] [--summary S] [--artifact PATH[@commit]]... <message>|-
+                                         --reply <id> replies in a thread (--to defaults to the parent's sender)
                                          question and blocker wake grimm immediately; handoff needs --to <worker>; chat --to all wakes nobody
                                          to grimm: over 1500 characters needs --summary (at most 400); the full body is kept
 
@@ -210,14 +213,14 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 		if (name == "--reply" || name == "--reply-to") && strings.HasPrefix(a, "--") {
 			if !hasVal {
 				if i+1 >= len(rest) {
-					return c, fmt.Errorf("%s needs a bus message id, such as #12", name)
+					return c, fmt.Errorf("%s needs a bus message id, such as 12", name)
 				}
 				i++
 				val = rest[i]
 			}
 			n, err := strconv.ParseInt(strings.TrimPrefix(strings.TrimSpace(val), "#"), 10, 64)
 			if err != nil || n <= 0 {
-				return c, fmt.Errorf("%s needs a bus message id, such as #12", name)
+				return c, fmt.Errorf("%s needs a bus message id, such as 12", name)
 			}
 			replyTo = n
 			continue
@@ -461,6 +464,11 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 				return c, errors.New("workflow steer <run> [--reason <why>]")
 			}
 			c.Args = pos
+		case "move":
+			if len(pos) != 2 || strings.TrimSpace(c.Host) == "" {
+				return c, errors.New("workflow move <run> --host <H|auto>")
+			}
+			c.Args = pos
 		case "cancel":
 			if len(pos) != 2 {
 				return c, errors.New("workflow cancel <run> --why <reason>")
@@ -470,7 +478,7 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 			}
 			c.Args = pos
 		default:
-			return c, errors.New("workflow catalog | request | withdraw | prefill | attach | list | status | events | peek | input | track | untrack | steer | cancel")
+			return c, errors.New("workflow catalog | request | withdraw | prefill | attach | list | status | events | peek | input | track | untrack | steer | cancel | move")
 		}
 	case "bus read":
 		c.Verb = "bus-read"
@@ -481,13 +489,13 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 	case "bus show":
 		c.Verb = "bus-show"
 		if len(pos) != 1 {
-			return c, errors.New("show needs one bus message id, such as #12")
+			return c, errors.New("show needs one bus message id, such as 12")
 		}
 		c.Args = []string{strings.TrimPrefix(pos[0], "#")}
 	case "bus thread":
 		c.Verb = "bus-thread"
 		if len(pos) != 1 {
-			return c, errors.New("thread needs one bus message id, such as #12")
+			return c, errors.New("thread needs one bus message id, such as 12")
 		}
 		c.Args = []string{strings.TrimPrefix(pos[0], "#")}
 	case "bus post":
@@ -495,7 +503,7 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 		c.Artifacts = artifacts
 		c.ReplyTo = replyTo
 		if c.To == "" && c.ReplyTo == 0 {
-			return c, errors.New("post needs --to (or --reply #N)")
+			return c, errors.New("post needs --to (or --reply <id>)")
 		}
 		if c.Text, err = text(0); err == nil && c.Text == "" {
 			err = errors.New("post needs a message")

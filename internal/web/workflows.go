@@ -371,6 +371,29 @@ func (a *app) startQueuedRun(v viewer) http.HandlerFunc {
 	}
 }
 
+// moveRunHost: POST /api/workflow-runs/{id}/host {"host"}: a queued run that has not started moves
+// to another of the account's hosts, or to "auto" (wherever the queue finds room), in place: the
+// same run and approval, its old queue place released in the same transaction. It answers
+// {"message"}; a run that has started answers 409.
+func (a *app) moveRunHost(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Host string `json:"host"`
+		}
+		if !decodeJSON(w, r, &req) {
+			return
+		}
+		msg, err := a.wf.MoveRunHost(r.Context(), v.acct.ID, r.PathValue("id"), req.Host)
+		if err != nil {
+			workflowError(w, err)
+			return
+		}
+		a.startQueued(r.Context()) // the run may start on its new host now
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"message": msg})
+	}
+}
+
 // startQueued starts the queued runs whose hosts have room. It is best effort: what it misses,
 // the queue's own ticker picks up.
 func (a *app) startQueued(ctx context.Context) {

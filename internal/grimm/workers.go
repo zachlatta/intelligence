@@ -614,7 +614,7 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 	}
 	to = strings.ToLower(strings.TrimSpace(to))
 	if replyTo < 0 {
-		return "", badRequest("--reply needs a bus message id, such as #12")
+		return "", badRequest("--reply needs a bus message id, such as 12")
 	}
 	if replyTo > 0 {
 		var parentSender, parentRecipient string
@@ -708,7 +708,7 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 		if replyTo > 0 {
 			replyHdr = fmt.Sprintf(" (reply to #%d)", replyTo)
 		}
-		text := fmt.Sprintf("[Grimm bus #%d%s: %s from %s]\n\n%s\n\n(Reply with `%s post --to %s --reply #%d --kind %s - <<'EOF'`.)", seq, replyHdr, kind, sender, body, busCmd, sender, seq, replyKind)
+		text := fmt.Sprintf("[Grimm bus #%d%s: %s from %s]\n\n%s\n\n(Reply with `%s post --to %s --reply %d --kind %s - <<'EOF'`.)", seq, replyHdr, kind, sender, body, busCmd, sender, seq, replyKind)
 		cmdID, err := s.tell(ctx, tx, sess, w, text)
 		if err != nil {
 			return "", err

@@ -1,0 +1,15 @@
+[Unit]
+Description=Intelligence host client: reports this host's Paseo daemon to the server
+After=network-online.target
+Wants=network-online.target
+# provisioning writes host.env (and the single-use host.key); until then this does not start
+ConditionPathExists=%h/.config/intelligence/host.env
+
+[Service]
+EnvironmentFile=%h/.config/intelligence/host.env
+ExecStart=%h/.local/bin/intelligence host
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

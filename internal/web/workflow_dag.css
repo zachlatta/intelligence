@@ -1,0 +1,163 @@
+/* The workflow map (workflow_dag.ts): an SVG graph of unfinished runs and proposals on /workflows
+   and in Grimm. Colours come from ui.css; each node's tone sets --dag-tone. */
+.dag { --dag-h: 440px; --dag-tone: var(--faint); --dag-tone-bg: var(--bg-subtle); --dag-tone-line: var(--line-strong);
+  position: relative; display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: var(--radius-lg);
+  background: var(--panel); box-shadow: var(--shadow); overflow: hidden; }
+.dag[hidden] { display: none; }
+.tone-warn { --dag-tone: var(--orange); --dag-tone-bg: var(--orange-bg); --dag-tone-line: var(--orange-line); }
+.tone-run { --dag-tone: var(--link); --dag-tone-bg: color-mix(in srgb, var(--link) 9%, var(--panel)); --dag-tone-line: color-mix(in srgb, var(--link) 35%, var(--panel)); }
+.tone-queue { --dag-tone: var(--muted); --dag-tone-bg: var(--bg-subtle); --dag-tone-line: var(--line-strong); }
+.tone-error { --dag-tone: var(--red); --dag-tone-bg: var(--red-bg); --dag-tone-line: var(--red-line); }
+.tone-proposal { --dag-tone: #8a5cd6; --dag-tone-bg: color-mix(in srgb, #8a5cd6 9%, var(--panel)); --dag-tone-line: color-mix(in srgb, #8a5cd6 38%, var(--panel)); }
+.tone-done { --dag-tone: var(--green); --dag-tone-bg: var(--green-bg); --dag-tone-line: var(--green-line); }
+.tone-muted { --dag-tone: var(--faint); --dag-tone-bg: var(--bg-subtle); --dag-tone-line: var(--line); }
+
+/* toolbar: legend, live status, zoom */
+.dag-toolbar { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; padding: .5rem .6rem; border-bottom: 1px solid var(--line);
+  background: var(--bg-subtle); }
+.dag-grow { flex: 1; }
+.dag-legend { display: flex; flex-wrap: wrap; gap: .3rem; }
+.dag-chip { display: inline-flex; align-items: center; gap: .35rem; height: 1.5rem; padding: 0 .55rem; border: 1px solid var(--line);
+  border-radius: 999px; background: var(--panel); color: var(--fg-2); font: inherit; font-size: 12px; cursor: pointer;
+  transition: border-color .12s, background .12s; }
+.dag-chip i { width: .45rem; height: .45rem; border-radius: 50%; background: var(--dag-tone); }
+.dag-chip b { font-weight: 600; color: var(--fg); font-variant-numeric: tabular-nums; }
+.dag-chip:hover { border-color: var(--dag-tone-line); }
+.dag-chip[aria-pressed="true"] { border-color: var(--dag-tone); background: var(--dag-tone-bg); }
+.dag-live { display: inline-flex; align-items: center; gap: .35rem; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.dag-live i { width: .4rem; height: .4rem; border-radius: 50%; background: var(--green); animation: dag-pulse 2.4s ease-in-out infinite; }
+.dag-live.is-error { color: var(--red); }
+.dag-live.is-error i { background: var(--red); animation: none; }
+.dag-zoom { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.dag-btn { min-width: 1.6rem; height: 1.5rem; padding: 0 .4rem; border: 0; border-radius: 6px; background: transparent; color: var(--fg-2);
+  font: inherit; font-size: 14px; line-height: 1; cursor: pointer; }
+.dag-btn:hover { background: var(--bg-muted); color: var(--fg); }
+.dag-btn-text { font-size: 12px; font-weight: 600; }
+
+/* stage and SVG */
+.dag-stage { position: relative; height: var(--dag-h); overflow: hidden; cursor: grab; touch-action: pan-y; outline: none;
+  background-color: var(--panel);
+  background-image: radial-gradient(circle, color-mix(in srgb, var(--line-strong) 70%, transparent) 1px, transparent 1.2px);
+  background-size: 22px 22px; }
+.dag-stage.dag-touch-all { touch-action: none; }
+.dag-stage:focus-visible { box-shadow: inset 0 0 0 2px var(--ring); }
+.dag-stage.is-panning { cursor: grabbing; }
+.dag-svg { display: block; width: 100%; height: 100%; user-select: none; -webkit-user-select: none; }
+.dag-viewport.dag-anim { transition: transform .3s cubic-bezier(.2, .7, .2, 1); }
+.dag-group-label { fill: var(--muted); font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
+
+/* nodes */
+.dag-node { cursor: pointer; outline: none; transition: transform .45s cubic-bezier(.2, .7, .2, 1), opacity .2s; }
+.dag-node.dag-enter { opacity: 0; }
+.dag-card { fill: var(--panel); stroke: var(--line-strong); stroke-width: 1; filter: drop-shadow(0 1px 1.5px rgba(31, 30, 30, .07));
+  transition: stroke .15s, fill .15s; }
+.dag-node:hover .dag-card, .dag-node:focus-visible .dag-card { stroke: var(--dag-tone); }
+.dag-node:focus-visible .dag-card { stroke-width: 2; }
+.dag-node.is-selected .dag-card { stroke: var(--dag-tone); stroke-width: 2; fill: var(--dag-tone-bg); }
+.dag-node.is-session .dag-card { stroke: var(--accent); stroke-width: 1.6; }
+.dag-bar { fill: var(--dag-tone); }
+.dag-dot { fill: var(--dag-tone); }
+.dag-node.tone-run .dag-dot, .dag-node.tone-warn .dag-dot { animation: dag-pulse 1.6s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
+.dag-node.st-queued .dag-dot, .dag-node.st-waiting_dependency .dag-dot { fill: none; stroke: var(--dag-tone); stroke-width: 1.6; }
+.dag-state { fill: var(--dag-tone); font-size: 11px; font-weight: 600; }
+.dag-title { fill: var(--fg); font-size: 13.5px; font-weight: 600; letter-spacing: -.01em; }
+.dag-title-sm { font-size: 12.5px; font-weight: 500; fill: var(--fg-2); }
+.dag-sub { fill: var(--muted); font-size: 11.5px; }
+.dag-host rect { fill: var(--bg-muted); stroke: var(--line); }
+.dag-host text { fill: var(--fg-2); font-family: var(--mono); font-size: 10.5px; }
+.dag-steps rect.todo { fill: var(--bg-muted); }
+.dag-steps rect.done { fill: var(--dag-tone); opacity: .55; }
+.dag-steps rect.now { fill: var(--dag-tone); }
+.dag-node.tone-run .dag-steps rect.now { animation: dag-pulse 1.6s ease-in-out infinite; }
+.dag-node.is-proposal .dag-card { stroke-dasharray: 5 3; }
+.dag-node.is-ghost .dag-card { fill: var(--bg-subtle); stroke-dasharray: 3 3; }
+.dag-node.is-ghost { opacity: .85; }
+.dag-tag rect { fill: var(--panel); stroke: var(--line-strong); }
+.dag-tag text { fill: var(--muted); font-size: 10px; font-weight: 600; }
+.dag-tag-session rect { fill: var(--accent); stroke: var(--accent); }
+.dag-tag-session text { fill: var(--panel); }
+
+/* edges */
+.dag-edge-hit { fill: none; stroke: transparent; stroke-width: 12; }
+.dag-edge-line { fill: none; stroke: var(--line-strong); stroke-width: 1.6; transition: stroke .15s, stroke-width .15s, opacity .2s; }
+.dag-arrow path { fill: var(--line-strong); }
+.dag-edge.e-waiting .dag-edge-line { stroke: var(--muted); stroke-dasharray: 5 4; animation: dag-flow 1.2s linear infinite; }
+.dag-edge.e-satisfied .dag-edge-line { stroke: var(--green); }
+.dag-edge.e-blocked .dag-edge-line { stroke: var(--red); stroke-width: 2; }
+.dag-edge.e-overridden .dag-edge-line { stroke: var(--faint); stroke-dasharray: 2 4; }
+.dag-edge.c-on_any_finish .dag-edge-line { stroke-dasharray: 1 5; stroke-linecap: round; stroke-width: 2.2; }
+.dag-edge-label rect { fill: var(--panel); stroke: var(--line-strong); }
+.dag-edge-label text { fill: var(--muted); font-size: 10px; font-weight: 600; }
+.dag-edge.e-blocked .dag-edge-label rect { stroke: var(--red-line); fill: var(--red-bg); }
+.dag-edge.e-blocked .dag-edge-label text { fill: var(--red); }
+
+/* highlight: what the focused node waits on and holds up */
+.dag-stage.has-focus .dag-node:not(.on-path) { opacity: .28; }
+.dag-stage.has-focus .dag-edge:not(.on-path) { opacity: .18; }
+.dag-stage.has-focus .dag-edge.on-path .dag-edge-line { stroke-width: 2.6; }
+.dag-stage.has-focus .dag-edge.on-path.e-waiting .dag-edge-line { stroke: var(--fg-2); }
+
+/* empty and hint */
+.dag-empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: .5rem;
+  color: var(--muted); text-align: center; padding: 1rem; pointer-events: none; }
+.dag-empty[hidden] { display: none; }
+.dag-empty p { margin: 0; max-width: 26rem; }
+.dag-empty button { pointer-events: auto; border: 1px solid var(--line); background: var(--panel); }
+.dag-hint { position: absolute; left: .7rem; bottom: .5rem; margin: 0; color: var(--faint); font-size: 11.5px; pointer-events: none; }
+.dag-stage.is-empty .dag-hint, .dag-stage.has-detail .dag-hint { display: none; }
+
+/* details */
+.dag-detail { position: absolute; top: .6rem; right: .6rem; bottom: .6rem; width: min(320px, calc(100% - 1.2rem)); overflow: auto;
+  padding: .75rem .85rem; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--panel);
+  box-shadow: var(--shadow-md); cursor: auto; animation: dag-in .18s ease-out; }
+.dag-detail[hidden] { display: none; }
+.dag-d-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
+.dag-badge { display: inline-flex; align-items: center; gap: .35rem; padding: .1rem .5rem; border: 1px solid var(--dag-tone-line);
+  border-radius: 999px; background: var(--dag-tone-bg); color: var(--dag-tone); font-size: 12px; font-weight: 600; }
+.dag-badge i { width: .45rem; height: .45rem; border-radius: 50%; background: var(--dag-tone); }
+.dag-d-title { margin: .5rem 0 .15rem; font-size: 15px; line-height: 1.35; overflow-wrap: anywhere; }
+.dag-d-meta { margin: 0; color: var(--muted); font-size: 12.5px; }
+.dag-d-step { margin: .45rem 0 0; font-size: 13px; color: var(--fg-2); font-weight: 500; }
+.dag-d-line { margin: .45rem 0 0; font-size: 12.5px; color: var(--fg-2); }
+.dag-d-line b { color: var(--muted); font-weight: 600; margin-right: .3rem; }
+.dag-d-error { color: var(--red); }
+.dag-d-note { margin: .55rem 0 0; padding: .45rem .6rem; border-left: 3px solid var(--orange); border-radius: 0 6px 6px 0;
+  background: var(--orange-bg); color: var(--fg-2); font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.dag-d-rel h4 { margin: .8rem 0 .3rem; color: var(--muted); font-size: 11px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; }
+.dag-d-rel ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: .25rem; }
+.dag-rel { display: grid; grid-template-columns: auto 1fr; column-gap: .45rem; align-items: center; width: 100%; padding: .35rem .45rem;
+  border: 1px solid var(--line); border-radius: 7px; background: var(--bg-subtle); color: var(--fg); font: inherit; text-align: left; cursor: pointer; }
+.dag-rel:hover { border-color: var(--dag-tone-line); background: var(--dag-tone-bg); }
+.dag-rel i { grid-row: span 2; width: .5rem; height: .5rem; border-radius: 50%; background: var(--dag-tone); }
+.dag-rel-title { font-size: 12.5px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dag-rel-meta { font-size: 11.5px; color: var(--muted); }
+.dag-edge-chip { font-weight: 600; }
+.dag-edge-chip.e-satisfied { color: var(--green); }
+.dag-edge-chip.e-blocked { color: var(--red); }
+.dag-d-actions { display: flex; flex-wrap: wrap; gap: .35rem; margin-top: .9rem; padding-top: .7rem; border-top: 1px solid var(--line); }
+
+/* expanded to the viewport (/workflows) */
+.dag.dag-expanded { position: fixed; inset: .75rem; z-index: 60; box-shadow: var(--shadow-md), 0 0 0 100vmax rgba(0, 0, 0, .28); }
+.dag.dag-expanded .dag-stage { height: auto; flex: 1; touch-action: none; }
+html.dag-lock, html.dag-lock body { overflow: hidden; }
+
+@keyframes dag-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
+@keyframes dag-flow { to { stroke-dashoffset: -18; } }
+@keyframes dag-in { from { opacity: 0; transform: translateX(8px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .dag-node, .dag-viewport.dag-anim { transition: none; }
+  .dag-live i, .dag-dot, .dag-steps rect.now, .dag-edge.e-waiting .dag-edge-line, .dag-detail { animation: none !important; }
+}
+@media (prefers-color-scheme: dark) {
+  .dag-card { filter: none; }
+}
+@media (max-width: 640px) {
+  .dag { --dag-h: 360px; }
+  .dag-toolbar { gap: .4rem; }
+  .dag-legend { flex-wrap: nowrap; width: 100%; overflow-x: auto; scrollbar-width: none; }
+  .dag-legend::-webkit-scrollbar { display: none; }
+  .dag-chip { flex: none; }
+  .dag-detail { top: auto; left: .5rem; right: .5rem; bottom: .5rem; width: auto; max-height: 62%; animation-name: dag-up; }
+  .dag-hint { display: none; }
+  @keyframes dag-up { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+}

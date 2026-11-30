@@ -229,13 +229,19 @@ func outputPaths(paths []string) []string {
 			continue
 		}
 		seen[p] = true
-		first, _, _ := strings.Cut(p, "/")
-		if (outputDirs[first] && first != p) || dataExt[strings.ToLower(path.Ext(p))] {
+		if IsOutput(p) {
 			found = append(found, p)
 		}
 	}
 	sort.Strings(found)
 	return found
+}
+
+// IsOutput reports whether the repository path p (slash-separated, from the root) is agent output
+// (under work/, scratch/, .factory-scratch/ or .factory-evidence/) or a data file.
+func IsOutput(p string) bool {
+	first, _, _ := strings.Cut(p, "/")
+	return (outputDirs[first] && first != p) || dataExt[strings.ToLower(path.Ext(p))]
 }
 
 // skipped holds directories that are not part of the repository's contents: git's own, the

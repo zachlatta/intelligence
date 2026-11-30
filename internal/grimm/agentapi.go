@@ -28,7 +28,7 @@ type Call struct {
 	Model          string                   `json:"model,omitempty"`       // hire --model
 	To             string                   `json:"to"`                    // bus post
 	Kind           string                   `json:"kind"`                  // bus post
-	ReplyTo        int64                    `json:"replyTo,omitempty"`     // bus post --reply #N
+	ReplyTo        int64                    `json:"replyTo,omitempty"`     // bus post --reply <id>
 	Unread         bool                     `json:"unread,omitempty"`      // bus read --unread
 	Lines          int                      `json:"lines"`                 // peek, bus read
 	Timeout        int                      `json:"timeout"`               // wait, in seconds
@@ -103,6 +103,8 @@ func (s *Service) AgentCall(ctx context.Context, changes *fleet.Changes, account
 			return s.refuseGrimmWorkflowAction(ctx, account, host, agent, c.Args[0])
 		case "cancel":
 			return s.cancelWorkflow(ctx, account, host, agent, c)
+		case "move":
+			return s.moveWorkflow(ctx, account, host, agent, c)
 		case "track":
 			return s.trackWorkflow(ctx, account, host, agent, c)
 		case "untrack":

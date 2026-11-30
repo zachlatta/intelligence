@@ -16,6 +16,12 @@ Read `README.md` first.
 - Run a single package against the shared warm Postgres (or ephemeral with
   `INTELLIGENCE_TEST_PG_EPHEMERAL=1`) under the same lease with
   `make test-pkg PKG=./internal/whatsnew`. Run `make test` before committing.
+- Run `make preflight` before you hand off (end a step, ask for review, push), and fix everything it
+  reports: private strings in any outgoing commit, a missing What's New entry, a migration ordered
+  before ones on `origin/main`, and a stale `internal/web/dist`. It takes seconds. Each problem
+  names the file, the reason and the fix. A run's first gate runs it too (`intelligence workflow
+  next`) and sends back what fails before any model review. Workflow worktrees run its private
+  check as a commit hook (`.githooks`); elsewhere, `make hooks` installs it.
 - Keep `main` deployable: every push to `main` deploys to production.
 - Prefer the standard library. Add a dependency only when it clearly earns its place.
 - Do all work in the repo, never in `/tmp`. Transient scratch goes in `.factory-scratch/` (git-ignored).

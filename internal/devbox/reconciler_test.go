@@ -1005,3 +1005,130 @@ func TestDeleteNeverRunsWithoutCommittedWipeRecord(t *testing.T) {
 		t.Fatalf("want deleted with wipe recorded; got state=%q wipe=%q/%v", state, wm, wa)
 	}
 }
+
+func TestProvisionPassesTheSpendCapAndHardExpiryToCreate(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := context.Background()
+	fp := devbox.NewFakeProvider("hetzner_auction")
+	rec := &devbox.Reconciler{
+		DB:        f.d.Owner,
+		Providers: map[string]devbox.Provider{"hetzner_auction": fp},
+		Now:       func() time.Time { return t0 },
+	}
+	spec, err := fp.Quote(ctx, 64, 6, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, err := rec.Provision(ctx, f.accountID, "devbox-cap-pass-1", spec, devbox.ProvisionOpts{SpendCapUSD: 1.25})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqs := fp.CreateReqs()
+	if len(reqs) != 1 || reqs[0].SpendCapUSD != 1.25 || !reqs[0].HardExpiresAt.Equal(inst.HardExpiresAt) ||
+		reqs[0].DevboxID != inst.ID || reqs[0].HostName != "devbox-cap-pass-1" {
+		t.Errorf("create requests = %+v (instance %+v)", reqs, inst)
+	}
+}
+
+// A Robot Create takes minutes. While it installs, the orphan sweep must neither wipe nor cancel
+// the server it ordered: Provision records the server as soon as the order is ready.
+func TestOrphanSweepLeavesAnInFlightRobotCreateAlone(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := context.Background()
+	box := newFakeBox(t)
+	started, gate := make(chan struct{}), make(chan struct{})
+	box.installStarted, box.installGate = started, gate
+	robot := newFakeRobot(t, box, standardListings()...)
+	p := newRobotProvider(t, robot, box)
+	var clock sync.Mutex
+	now := t0
+	rec := &devbox.Reconciler{
+		DB:        f.d.Owner,
+		Providers: map[string]devbox.Provider{"hetzner_auction": p},
+		Now:       func() time.Time { clock.Lock(); defer clock.Unlock(); return now },
+	}
+	spec := approved(t, p)
+	type result struct {
+		inst devbox.Instance
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		inst, err := rec.Provision(ctx, f.accountID, "devbox-inflight-1", spec, devbox.ProvisionOpts{})
+		done <- result{inst, err}
+	}()
+	<-started
+
+	var pid, state string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT provider_instance_id, state FROM devbox_instances WHERE host_name = 'devbox-inflight-1'`).
+		Scan(&pid, &state); err != nil {
+		t.Fatal(err)
+	}
+	if pid != "2300101" || state != "provisioning" {
+		t.Fatalf("during install: provider_instance_id = %q, state = %q", pid, state)
+	}
+	clock.Lock()
+	now = t0.Add(11 * time.Minute) // an orphan sweep is due
+	clock.Unlock()
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	close(gate)
+	res := <-done
+	if res.err != nil {
+		t.Fatal(res.err)
+	}
+	for _, r := range robot.requests() {
+		if strings.HasSuffix(r.Path, "/cancellation") {
+			t.Errorf("sweep cancelled the in-flight server: %s %s", r.Method, r.Path)
+		}
+	}
+	if box.wipeCmd != "" || robot.cancelled(2300101) {
+		t.Errorf("in-flight box wiped (%q) or cancelled (%v)", box.wipeCmd, robot.cancelled(2300101))
+	}
+	if res.inst.ProviderInstanceID != "2300101" {
+		t.Errorf("instance = %+v", res.inst)
+	}
+}
+
+// Before the order is ready the server number is unknown: an untracked server is left alone while
+// an order of that provider is in flight, and swept once no order is.
+func TestOrphanSweepWaitsForAnOrderStillInFlight(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := context.Background()
+	fp := devbox.NewFakeProvider("hetzner_auction")
+	now := t0
+	rec := &devbox.Reconciler{
+		DB:        f.d.Owner,
+		Providers: map[string]devbox.Provider{"hetzner_auction": fp},
+		Now:       func() time.Time { return now },
+	}
+	if _, err := f.d.Owner.Exec(ctx, `INSERT INTO devbox_instances
+		(account_id, host_name, provider, hourly_usd, monthly_usd, state, created_at, idle_timeout_min, hard_expires_at, spend_cap_usd, accrued_usd)
+		VALUES ($1, 'devbox-ordering-1', 'hetzner_auction', 0.2, 100, 'provisioning', $2, 60, $3, 2.5, 0.2)`,
+		f.accountID, t0, t0.Add(8*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	fp.InjectOrphan(devbox.ProviderInstance{ProviderInstanceID: "2300999", Managed: true})
+	now = t0.Add(5 * time.Minute)
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if fp.WipeCount("2300999") != 0 || fp.DeleteCount("2300999") != 0 {
+		t.Fatal("swept a server while an order was in flight")
+	}
+
+	// Past the provisioning timeout the row is torn down and the next sweep takes the server.
+	now = t0.Add(devbox.AuctionProvisionTimeout + devbox.OrphanEvery)
+	for i := 0; i < 3; i++ {
+		if err := rec.Reconcile(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if fp.DeleteCount("2300999") == 0 {
+		t.Error("orphan never swept once the order was over")
+	}
+}

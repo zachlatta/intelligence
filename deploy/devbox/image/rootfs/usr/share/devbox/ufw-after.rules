@@ -1,0 +1,12 @@
+
+# devbox: Docker publishes ports with its own DNAT and FORWARD rules, ahead of UFW. DOCKER-USER
+# runs first in FORWARD, so new connections to containers are admitted only from tailscale0 and
+# from containers themselves (Docker bridges); replies and container outbound traffic pass.
+*filter
+:DOCKER-USER - [0:0]
+-A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A DOCKER-USER -i tailscale0 -j RETURN
+-A DOCKER-USER -i docker0 -j RETURN
+-A DOCKER-USER -i br-+ -j RETURN
+-A DOCKER-USER -j DROP
+COMMIT

@@ -1,0 +1,369 @@
+import { describe, expect, test } from "bun:test";
+import { installDom, tick } from "./testutil/dom.ts";
+import {
+  EDGES_SQL,
+  NODES_SQL,
+  buildGraph,
+  components,
+  edgePath,
+  filterToSession,
+  layers,
+  layout,
+  pathOf,
+  reach,
+  rowsOf,
+  stateLabel,
+  stepText,
+  NODE_W,
+} from "./workflow_dag/model.ts";
+import { mountDag, primaryAction } from "./workflow_dag/view.ts";
+
+type Row = Record<string, unknown>;
+
+function node(id: string, state: string, extra: Row = {}): Row {
+  return {
+    kind: state === "proposal" ? "proposal" : "run",
+    id,
+    status: state === "proposal" ? "pending" : state === "ask" || state === "signoff" || state === "secret" ? "waiting" : state,
+    state,
+    title: `Task ${id}`,
+    workflow_name: "Factory",
+    host: "host-1",
+    repo: "/w/app",
+    step: 1,
+    step_count: 4,
+    step_title: "Build it",
+    ask_kind: "",
+    queue_reason: "",
+    queue_position: 0,
+    current_activity: "",
+    note: "",
+    error: "",
+    created_at: `2026-11-29T10:0${id.length % 10}:00Z`,
+    updated_at: "2026-11-29T10:00:00Z",
+    grimm_sessions: [],
+    ...extra,
+  };
+}
+
+function edge(from: string, to: string, extra: Row = {}): Row {
+  return { from_kind: "run", from_id: from, to_kind: "run", to_id: to, condition: "on_success", state: "waiting", from_status: "running", from_title: `Task ${from}`, ...extra };
+}
+
+describe("workflow_dag model", () => {
+  test("rowsOf keys rows by column", () => {
+    expect(rowsOf({ columns: [{ name: "a" }, { name: "b" }], rows: [[1, "x"], [2, "y"]] })).toEqual([{ a: 1, b: "x" }, { a: 2, b: "y" }]);
+    expect(rowsOf(null)).toEqual([]);
+  });
+
+  test("the queries read the graph views", () => {
+    expect(NODES_SQL).toContain("FROM workflow_graph_nodes");
+    expect(EDGES_SQL).toContain("FROM workflow_graph_edges");
+  });
+
+  test("a finished upstream becomes a settled ghost node; edges to unknown nodes drop", () => {
+    const g = buildGraph([node("b", "dependency_blocked")], [
+      edge("a", "b", { state: "blocked", from_status: "failed", from_title: "Setup" }),
+      edge("a", "zzz"),
+    ]);
+    expect(g.nodes.size).toBe(2);
+    const a = g.nodes.get("run:a");
+    expect(a?.ghost).toBe(true);
+    expect(a?.state).toBe("failed");
+    expect(a?.title).toBe("Setup");
+    expect(stateLabel(a!)).toBe("Failed");
+    expect(g.edges).toEqual([{ from: "run:a", to: "run:b", condition: "on_success", state: "blocked" }]);
+    expect(g.up.get("run:b")).toEqual(["run:a"]);
+    expect(g.down.get("run:a")).toEqual(["run:b"]);
+  });
+
+  test("layers put a chain left to right and fan-in after all its inputs", () => {
+    // a -> b -> d, c -> d, d -> e, d -> f
+    const g = buildGraph(["a", "b", "c", "d", "e", "f"].map((id) => node(id, "running")), [
+      edge("a", "b"), edge("b", "d"), edge("c", "d"), edge("d", "e"), edge("d", "f"),
+    ]);
+    const l = layers(g, [...g.nodes.keys()]);
+    expect(l.get("run:a")).toBe(0);
+    expect(l.get("run:c")).toBe(0);
+    expect(l.get("run:b")).toBe(1);
+    expect(l.get("run:d")).toBe(2);
+    expect(l.get("run:e")).toBe(3);
+    expect(l.get("run:f")).toBe(3);
+    expect([...reach(g, "run:d", "up")].sort()).toEqual(["run:a", "run:b", "run:c"]);
+    expect([...reach(g, "run:d", "down")].sort()).toEqual(["run:e", "run:f"]);
+    expect([...pathOf(g, "run:b")].sort()).toEqual(["run:a", "run:b", "run:d", "run:e", "run:f"]);
+  });
+
+  test("a cycle does not hang the layout", () => {
+    const g = buildGraph([node("a", "running"), node("b", "running")], [edge("a", "b"), edge("b", "a")]);
+    const lay = layout(g);
+    expect(lay.pos.size).toBe(2);
+    expect(edgePath(lay.pos.get("run:a")!, lay.pos.get("run:b")!)).toMatch(/^M/);
+  });
+
+  test("layout stacks chains first, most urgent first, and grids standalone nodes beneath", () => {
+    const g = buildGraph([
+      node("q1", "queued"), node("q2", "waiting_dependency"),
+      node("w1", "running"), node("w2", "waiting_dependency"),
+      node("s1", "proposal"), node("s2", "ask"), node("s3", "running"), node("s4", "stalled"),
+    ], [
+      edge("q1", "q2"),
+      edge("w1", "w2"),
+      edge("x", "w1", { state: "satisfied", from_status: "succeeded" }),
+    ]);
+    // make the w chain urgent: its downstream needs you
+    g.nodes.get("run:w2")!.state = "ask";
+    const lay = layout(g, { maxWidth: 3 * NODE_W });
+    expect(lay.groups.map((gr) => gr.label)).toEqual(["Dependency chains", "Independent"]);
+    const y = (k: string): number => lay.pos.get(k)!.y;
+    const x = (k: string): number => lay.pos.get(k)!.x;
+    expect(y("run:w2") < y("run:q2")).toBe(true);
+    expect(x("run:w1")).toBeGreaterThan(x("run:x"));
+    expect(x("run:w2")).toBeGreaterThan(x("run:w1"));
+    // standalone: needs you, then stalled, then proposal, then running
+    const singles = ["run:s2", "run:s4", "proposal:s1", "run:s3"];
+    const order = [...singles].sort((a, b) => y(a) - y(b) || x(a) - x(b));
+    expect(order).toEqual(singles);
+    for (const k of singles) expect(y(k)).toBeGreaterThan(y("run:q2"));
+    expect(components(g).filter((c) => c.length > 1).length).toBe(2);
+  });
+
+  test("only standalone nodes read as one group", () => {
+    const lay = layout(buildGraph([node("a", "running"), node("b", "queued")], []));
+    expect(lay.groups.map((g) => g.label)).toEqual(["Unfinished workflows"]);
+  });
+
+  test("step text and labels say where each node is", () => {
+    const g = buildGraph([
+      node("r", "running"),
+      node("q", "queued", { queue_position: 2 }),
+      node("p", "proposal", { step_count: 3 }),
+      node("f", "starting", { status: "finding_project" }),
+      node("s", "signoff"),
+    ], []);
+    expect(stepText(g.nodes.get("run:r")!)).toBe("Step 2/4 · Build it");
+    expect(stepText(g.nodes.get("run:q")!)).toBe("2nd in line on host-1");
+    expect(stepText(g.nodes.get("proposal:p")!)).toBe("3 steps · awaiting approval");
+    expect(stateLabel(g.nodes.get("run:f")!)).toBe("Finding project");
+    expect(stateLabel(g.nodes.get("run:s")!)).toBe("Needs you · sign-off");
+    expect(primaryAction(g.nodes.get("run:s")!)).toEqual({ label: "Review & sign off", href: "/workflow-runs/s#reply", primary: true });
+    expect(primaryAction(g.nodes.get("proposal:p")!).href).toBe("/workflow-proposals/p");
+  });
+
+  test("session filter keeps whole groups that touch the session", () => {
+    const g = buildGraph([
+      node("a", "running", { grimm_sessions: [{ session_id: "S1", title: "Mine", mode: "requested", link_status: "active" }] }),
+      node("b", "waiting_dependency"),
+      node("c", "running"),
+    ], [edge("a", "b")]);
+    const f = filterToSession(g, "S1");
+    expect([...f.nodes.keys()].sort()).toEqual(["run:a", "run:b"]);
+    expect(f.edges.length).toBe(1);
+  });
+});
+
+interface Harness {
+  el: HTMLElement;
+  ctl: ReturnType<typeof mountDag>;
+  queries: string[];
+  setData: (nodes: Row[], edges: Row[]) => void;
+  cleanup: () => Promise<void>;
+}
+
+const cols = (rows: Row[]): { name: string }[] => Object.keys(rows[0] || {}).map((name) => ({ name }));
+
+async function harness(nodes: Row[], edges: Row[], opts: Parameters<typeof mountDag>[1] = {}): Promise<Harness> {
+  const dom = installDom({ html: `<body><section><div id="map"></div></section></body>` });
+  let data = { nodes, edges };
+  const queries: string[] = [];
+  const el = dom.document.getElementById("map") as unknown as HTMLElement;
+  const ctl = mountDag(el, {
+    pollMs: 0,
+    fetchSQL: async (sql) => {
+      queries.push(sql);
+      const rows = sql.includes("workflow_graph_nodes") ? data.nodes : data.edges;
+      const c = cols(rows.length ? rows : [sql.includes("workflow_graph_nodes") ? node("x", "running") : edge("x", "y")]);
+      return { columns: c, rows: rows.map((r) => c.map((k) => r[k.name])) };
+    },
+    ...opts,
+  });
+  await tick(5);
+  return {
+    el, ctl, queries,
+    setData: (n, e) => { data = { nodes: n, edges: e }; },
+    cleanup: async () => { ctl.destroy(); await dom.cleanup(); },
+  };
+}
+
+const click = (el: Element | null): void => {
+  el?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+};
+
+describe("workflow_dag view", () => {
+  test("draws a node per run and proposal, edges by state, and a legend with counts", async () => {
+    const h = await harness([
+      node("a", "running"), node("b", "waiting_dependency"), node("p", "proposal"), node("s", "ask"),
+    ], [edge("a", "b"), edge("z", "b", { state: "satisfied", from_status: "succeeded" }), edge("a", "p", { to_kind: "proposal", condition: "on_any_finish" })]);
+    try {
+      expect(h.queries.length).toBe(2);
+      const nodes = [...h.el.querySelectorAll(".dag-node")];
+      expect(nodes.length).toBe(5);
+      expect(h.el.querySelector('.dag-node[data-key="run:z"]')?.getAttribute("class")).toContain("is-ghost");
+      expect(h.el.querySelector('.dag-node[data-key="run:s"]')?.getAttribute("class")).toContain("tone-warn");
+      expect(h.el.querySelector('.dag-node[data-key="proposal:p"]')?.getAttribute("class")).toContain("is-proposal");
+      expect(h.el.querySelectorAll(".dag-edge.e-waiting").length).toBe(2);
+      expect(h.el.querySelectorAll(".dag-edge.e-satisfied").length).toBe(1);
+      expect(h.el.querySelector(".dag-edge.c-on_any_finish .dag-edge-label")?.textContent).toBe("any finish");
+      const legend = [...h.el.querySelectorAll(".dag-chip")].map((c) => c.textContent?.trim());
+      expect(legend).toEqual(["Needs you 1", "Proposal 1", "Running 1", "Waiting on dep 1"]);
+      const runNode = h.el.querySelector('.dag-node[data-key="run:a"]');
+      expect(runNode?.querySelector(".dag-host text")?.textContent).toBe("host-1");
+      expect(runNode?.querySelector(".dag-sub")?.textContent).toBe("Factory · Step 2/4 · Build it");
+      expect(runNode?.querySelectorAll(".dag-steps rect").length).toBe(4);
+      expect(runNode?.querySelectorAll(".dag-steps rect.done").length).toBe(1);
+      expect(runNode?.querySelectorAll(".dag-steps rect.now").length).toBe(1);
+      expect(h.el.querySelector(".dag-live-text")?.textContent).toContain("Live");
+    } finally { await h.cleanup(); }
+  });
+
+  test("clicking a node highlights its path and opens its details with actions", async () => {
+    const h = await harness([
+      node("a", "running"), node("b", "waiting_dependency"), node("c", "running"),
+      node("s", "secret", { note: "Need the **token**", grimm_sessions: [{ session_id: "G1", title: "Ship it" }] }),
+    ], [edge("a", "b"), edge("a", "s")]);
+    try {
+      click(h.el.querySelector('.dag-node[data-key="run:b"] .dag-card'));
+      expect(h.ctl.selected()).toBe("run:b");
+      expect(h.el.querySelector(".dag-stage")?.classList.contains("has-focus")).toBe(true);
+      const on = [...h.el.querySelectorAll(".dag-node.on-path")].map((n) => (n as HTMLElement).dataset.key).sort();
+      expect(on).toEqual(["run:a", "run:b"]);
+      expect(h.el.querySelector('.dag-edge[data-from="run:a"][data-to="run:b"]')?.classList.contains("on-path")).toBe(true);
+      expect(h.el.querySelector('.dag-edge[data-from="run:a"][data-to="run:s"]')?.classList.contains("on-path")).toBe(false);
+      const detail = h.el.querySelector(".dag-detail") as HTMLElement;
+      expect(detail.hidden).toBe(false);
+      expect(detail.querySelector(".dag-d-title")?.textContent).toBe("Task b");
+      expect(detail.querySelector(".dag-d-rel h4")?.textContent).toBe("Waits on 1");
+      expect(detail.querySelector("a.btn.primary")?.getAttribute("href")).toBe("/workflow-runs/b");
+
+      // jump to the upstream from the details
+      click(detail.querySelector('[data-dag-select="run:a"]'));
+      expect(h.ctl.selected()).toBe("run:a");
+      expect(detail.querySelector(".dag-d-rel h4")?.textContent).toBe("Holds up 2");
+
+      // a waiting node offers the reply and its Grimm session
+      click(h.el.querySelector('.dag-node[data-key="run:s"]'));
+      const links = [...detail.querySelectorAll("a.btn")].map((a) => [a.textContent, a.getAttribute("href")]);
+      expect(links).toEqual([
+        ["Provide the secret", "/workflow-runs/s#reply"],
+        ["Open run", "/workflow-runs/s"],
+        ["Open in Grimm · Ship it", "/grimm/G1"],
+      ]);
+      expect(detail.querySelector(".dag-d-note")?.textContent).toBe("Need the **token**");
+      expect(h.el.querySelector('.dag-node[data-key="run:s"] .dag-tag text')?.textContent).toBe("Grimm");
+
+      // Escape clears the selection
+      h.el.querySelector(".dag-stage")?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      expect(h.ctl.selected()).toBe(null);
+      expect(detail.hidden).toBe(true);
+    } finally { await h.cleanup(); }
+  });
+
+  test("zoom buttons and keys change the view; Fit restores it", async () => {
+    const h = await harness([node("a", "running"), node("b", "queued")], [edge("a", "b")]);
+    try {
+      const k0 = h.ctl.transform().k;
+      click(h.el.querySelector('[data-dag-zoom="in"]'));
+      expect(Math.abs(h.ctl.transform().k - (k0 * 1.25)) < 1e-6).toBe(true);
+      h.el.querySelector(".dag-stage")?.dispatchEvent(new KeyboardEvent("keydown", { key: "-", bubbles: true }));
+      expect(Math.abs(h.ctl.transform().k - (k0)) < 1e-6).toBe(true);
+      click(h.el.querySelector('[data-dag-zoom="in"]'));
+      click(h.el.querySelector('[data-dag-zoom="fit"]'));
+      expect(Math.abs(h.ctl.transform().k - (k0)) < 1e-6).toBe(true);
+      expect(h.el.querySelector(".dag-viewport")?.getAttribute("transform")).toContain("scale(");
+    } finally { await h.cleanup(); }
+  });
+
+  test("a legend chip highlights every node in that state", async () => {
+    const h = await harness([node("a", "running"), node("b", "queued"), node("c", "running")], []);
+    try {
+      click(h.el.querySelector('[data-dag-legend="Running"]'));
+      const on = [...h.el.querySelectorAll(".dag-node.on-path")].map((n) => (n as HTMLElement).dataset.key).sort();
+      expect(on).toEqual(["run:a", "run:c"]);
+      expect(h.el.querySelector('[data-dag-legend="Running"]')?.getAttribute("aria-pressed")).toBe("true");
+    } finally { await h.cleanup(); }
+  });
+
+  test("refresh keeps the selection and updates node states live", async () => {
+    const updates: number[] = [];
+    const h = await harness([node("a", "running"), node("b", "waiting_dependency")], [edge("a", "b")], {
+      onUpdate: (u) => updates.push(u.count),
+    });
+    try {
+      click(h.el.querySelector('.dag-node[data-key="run:b"]'));
+      const before = h.el.querySelector('.dag-node[data-key="run:b"]');
+      h.setData([node("b", "running", { step: 0 })], [edge("a", "b", { state: "satisfied", from_status: "succeeded" })]);
+      await h.ctl.refresh();
+      const after = h.el.querySelector('.dag-node[data-key="run:b"]');
+      expect(after).toBe(before); // the same element, so it glides rather than blinks
+      expect(after?.getAttribute("data-state")).toBe("running");
+      expect(h.el.querySelector('.dag-node[data-key="run:a"]')?.getAttribute("class")).toContain("is-ghost");
+      expect(h.ctl.selected()).toBe("run:b");
+      expect(updates).toEqual([2, 1]);
+      h.setData([], []);
+      await h.ctl.refresh();
+      expect(h.ctl.selected()).toBe(null);
+      expect((h.el.querySelector(".dag-empty") as HTMLElement).hidden).toBe(false);
+      expect(h.el.querySelector(".dag-empty")?.textContent).toContain("Nothing unfinished");
+    } finally { await h.cleanup(); }
+  });
+
+  test("the current Grimm session's nodes stand out and the session scope narrows to them", async () => {
+    const mine = [{ session_id: "S1", title: "Mine", mode: "requested", link_status: "active" }];
+    const seen: string[] = [];
+    const h = await harness([
+      node("a", "running", { grimm_sessions: mine }), node("b", "waiting_dependency"), node("c", "running"),
+    ], [edge("a", "b")], {
+      currentSession: "S1",
+      actions: (n) => n.sessions.some((s) => s.session_id === "S1") ? [{ label: "Show in chat", primary: true, run: () => seen.push(n.id) }] : [],
+    });
+    try {
+      const a = h.el.querySelector('.dag-node[data-key="run:a"]');
+      expect(a?.getAttribute("class")).toContain("is-session");
+      expect(a?.querySelector(".dag-tag-session text")?.textContent).toBe("This session");
+      click(a);
+      const btn = h.el.querySelector(".dag-detail button.btn.primary");
+      expect(btn?.textContent).toBe("Show in chat");
+      expect(h.el.querySelector(".dag-detail a.btn.primary")).toBe(null); // the run link steps aside
+      click(btn);
+      expect(seen).toEqual(["a"]);
+      expect(h.el.querySelectorAll(".dag-detail a.btn").length).toBe(1); // Open run; no link to itself
+      h.ctl.setScope("session");
+      expect([...h.el.querySelectorAll(".dag-node")].map((n) => (n as HTMLElement).dataset.key).sort()).toEqual(["run:a", "run:b"]);
+      h.ctl.setScope("all");
+      expect(h.el.querySelectorAll(".dag-node").length).toBe(3);
+    } finally { await h.cleanup(); }
+  });
+
+  test("a failed read says so and keeps the last graph", async () => {
+    let fail = false;
+    const dom = installDom({ html: `<body><div id="map"></div></body>` });
+    const el = dom.document.getElementById("map") as unknown as HTMLElement;
+    const n = node("a", "running");
+    const c = cols([n]);
+    const ctl = mountDag(el, {
+      pollMs: 0,
+      fetchSQL: async (sql) => {
+        if (fail) throw new Error("timeout");
+        return sql.includes("nodes") ? { columns: c, rows: [c.map((k) => n[k.name])] } : { columns: [], rows: [] };
+      },
+    });
+    try {
+      await tick(5);
+      fail = true;
+      await ctl.refresh();
+      expect(el.querySelector(".dag-live")?.classList.contains("is-error")).toBe(true);
+      expect(el.querySelector(".dag-live-text")?.textContent).toBe("Could not refresh: timeout");
+      expect(el.querySelectorAll(".dag-node").length).toBe(1);
+    } finally { ctl.destroy(); await dom.cleanup(); }
+  });
+});

@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Dry run only: runs inside the stand-in Rescue VM (deploy/devbox/vm/inside boots it), from the
+# payload disk mounted at /dryrun. The phase comes from the kernel command line (dryrun.phase=).
+#
+#   install  a negative install (wrong sha256: must refuse and extract nothing), then the real
+#            install onto the two emulated NVMe disks, with the image fetched over HTTP from the
+#            harness and checked against its sha256
+#   wipe     negative verifications (unwiped RAID members, a LUKS disk, a disk with non-zero data),
+#            then the wipe of every disk and a final verification
+#
+# Every command's exit code and JSON go to /dryrun/results for the harness to read and judge.
+set -uo pipefail
+
+P=/dryrun
+R=$P/results
+mkdir -p "$R"
+exec > >(tee -a "$R/scenario.log" /dev/console) 2>&1
+phase=$(sed -n 's/.*dryrun\.phase=\([a-z]*\).*/\1/p' /proc/cmdline)
+echo "DEVBOX-DRYRUN-SCENARIO phase=$phase"
+nvme=(/dev/nvme0n1 /dev/nvme1n1)
+run() { # run <name> <command...>: record exit code, stdout and stderr
+  local name=$1
+  shift
+  "$@" > "$R/$name.out" 2> "$R/$name.err"
+  echo $? > "$R/$name.rc"
+  echo "DEVBOX-DRYRUN-STEP $name rc=$(cat "$R/$name.rc")"
+  tail -n 5 "$R/$name.err"
+}
+
+case "$phase" in
+  install)
+    gw=""
+    for _ in $(seq 1 60); do
+      gw=$(ip route | awk '/^default/ {print $3; exit}')
+      [ -n "$gw" ] && break
+      sleep 1
+    done
+    url="http://$gw:8088/$(cat $P/image.name)"
+    sha=$(cat $P/image.sha256)
+    key=$(cat $P/unlock.pub)
+    bad=$(printf '%064d' 0)
+    run install-badsha "$P/devbox-install" --yes --allow-http --image-url "$url" --image-sha256 "$bad" \
+      --unlock-key "$key" --disk "${nvme[0]}" --disk "${nvme[1]}" < "$P/pass"
+    # the refused install must have extracted nothing into the new encrypted filesystem (the
+    # installer stopped the array on its way out)
+    mdadm --assemble /dev/md/devbox "${nvme[0]}p4" "${nvme[1]}p4" >/dev/null 2>&1
+    udevadm settle
+    cryptsetup open --key-file <(tr -d '\n' < "$P/pass") /dev/md/devbox badcheck &&
+      mkdir -p /mnt/badcheck && mount -o ro /dev/mapper/badcheck /mnt/badcheck &&
+      { find /mnt/badcheck -mindepth 1 -maxdepth 1 -printf '%f\n' | sort > "$R/install-badsha.rootfs"
+        find /mnt/badcheck -type f | wc -l > "$R/install-badsha.files"; }
+    umount /mnt/badcheck 2>/dev/null
+    cryptsetup close badcheck 2>/dev/null
+    mdadm --stop /dev/md/devbox >/dev/null 2>&1
+    run install "$P/devbox-install" --yes --allow-http --image-url "$url" --image-sha256 "$sha" \
+      --unlock-key "$key" --disk "${nvme[0]}" --disk "${nvme[1]}" --hostname devbox-dryrun \
+      --overlay "$P/overlay" --json "$R/install.json" < "$P/pass"
+    ;;
+  wipe)
+    luks=/dev/disk/by-id/virtio-luksdisk
+    nonzero=/dev/disk/by-id/virtio-nonzerodisk
+    udevadm settle
+    cat /proc/mdstat > "$R/wipe-mdstat-before.txt"
+    lsblk -o NAME,TYPE,FSTYPE,SIZE > "$R/wipe-lsblk-before.txt"
+    run verify-unwiped "$P/devbox-wipe" --json "$R/verify-unwiped.json" verify "${nvme[@]}"
+    run verify-luks "$P/devbox-wipe" --json "$R/verify-luks.json" verify "$luks"
+    run verify-nonzero "$P/devbox-wipe" --json "$R/verify-nonzero.json" verify "$nonzero"
+    run wipe-nvme "$P/devbox-wipe" --json "$R/wipe-nvme.json" wipe "${nvme[@]}"
+    run wipe-luks "$P/devbox-wipe" --json "$R/wipe-luks.json" wipe "$luks"
+    run wipe-nonzero "$P/devbox-wipe" --json "$R/wipe-nonzero.json" wipe "$nonzero"
+    run verify-after "$P/devbox-wipe" --json "$R/verify-after.json" verify "${nvme[@]}" "$luks" "$nonzero"
+    nvme id-ctrl "${nvme[0]}" > "$R/nvme-id-ctrl.txt" 2>&1
+    ;;
+  *)
+    echo "unknown phase: $phase"
+    ;;
+esac
+sync
+echo "DEVBOX-DRYRUN-SCENARIO-DONE phase=$phase"
+systemctl poweroff

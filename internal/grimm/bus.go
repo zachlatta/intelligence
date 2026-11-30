@@ -88,7 +88,7 @@ func busPostData(to, kind, summary string, artifacts []string, body string) (bus
 	wakesGrimm := to == ManagerName || (to == "all" && urgentKind(kind))
 	if n := utf8.RuneCountInString(body); wakesGrimm && d.Summary == "" && n > MaxUnsummarizedPost {
 		return d, badRequest("this post to grimm is %d characters, over the %d that may go without a summary, and it was not posted. "+
-			"Add --summary \"<one line, at most %d characters>\": the manager's wakeup carries the summary and the full body stays on the bus (`%s show #N`). "+
+			"Add --summary \"<one line, at most %d characters>\": the manager's wakeup carries the summary and the full body stays on the bus (`%s show <id>`). "+
 			"Point at files with --artifact PATH[@commit] (repeatable) rather than pasting them.",
 			n, MaxUnsummarizedPost, MaxResultSummary, busCmd)
 	}
@@ -133,7 +133,7 @@ func wakeDetailTo(seq int64, sender, to, kind, body string, d busData, replyTo i
 		}
 	}
 	if d.Summary != "" {
-		fmt.Fprintf(&b, "\n  Full (%d characters): `%s show #%d`", utf8.RuneCountInString(body), busCmd, seq)
+		fmt.Fprintf(&b, "\n  Full (%d characters): `%s show %d`", utf8.RuneCountInString(body), busCmd, seq)
 	}
 	return b.String()
 }
@@ -173,7 +173,7 @@ func withData(body string, d busData) string {
 func busShow(ctx context.Context, tx pgx.Tx, session, arg string) (string, error) {
 	id, err := strconv.ParseInt(strings.TrimPrefix(strings.TrimSpace(arg), "#"), 10, 64)
 	if err != nil || id <= 0 {
-		return "", badRequest("bus show <id>: the id is a bus message number, such as #12")
+		return "", badRequest("bus show <id>: the id is a bus message number, such as 12")
 	}
 	var at time.Time
 	var from, to, kind, body string
@@ -223,7 +223,7 @@ func scanBusRows(rows pgx.Rows) ([]busMsgRow, error) {
 func busThread(ctx context.Context, tx pgx.Tx, session, arg string) (string, error) {
 	id, err := strconv.ParseInt(strings.TrimPrefix(strings.TrimSpace(arg), "#"), 10, 64)
 	if err != nil || id <= 0 {
-		return "", badRequest("bus thread <id>: the id is a bus message number, such as #12")
+		return "", badRequest("bus thread <id>: the id is a bus message number, such as 12")
 	}
 	rows, err := tx.Query(ctx, `WITH RECURSIVE up(id, reply_to, depth) AS (
 			SELECT id, reply_to, 0 FROM grimm_messages
@@ -387,7 +387,7 @@ func unansweredBusQuestions(ctx context.Context, tx pgx.Tx, session string, curr
 		if line == "" {
 			line = cut(oneLine(body), 160)
 		}
-		out = append(out, fmt.Sprintf("#%d from %s: %s (`%s thread #%d`)", id, sender, line, busCmd, id))
+		out = append(out, fmt.Sprintf("#%d from %s: %s (`%s thread %d`)", id, sender, line, busCmd, id))
 	}
 	return out, rows.Err()
 }

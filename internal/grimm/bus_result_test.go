@@ -59,7 +59,7 @@ func TestAResultWithASummaryWakesTheManagerWithTheSummaryArtifactsAndAPointer(t 
 		t.Errorf("data = %s", data)
 	}
 	text := r.wakeText(id)
-	for _, want := range []string{"Found 3 bugs in the parser", "work/report.md", "abc1234", "notes/parser.md", fmt.Sprintf("bus show #%d", seq)} {
+	for _, want := range []string{"Found 3 bugs in the parser", "work/report.md", "abc1234", "notes/parser.md", fmt.Sprintf("bus show %d", seq)} {
 		if !strings.Contains(text, want) {
 			t.Errorf("wakeup lacks %q:\n%s", want, text)
 		}

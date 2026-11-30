@@ -1,0 +1,8 @@
+#!/bin/sh
+# The image carries no keys. The installer makes the OpenSSH host keys per box; a box made another
+# way (a cloud snapshot) gets them here. The snakeoil TLS pair (for Postgres) is always made here.
+set -eu
+[ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -A
+if [ ! -f /etc/ssl/private/ssl-cert-snakeoil.key ] && command -v make-ssl-cert >/dev/null; then
+  make-ssl-cert generate-default-snakeoil --force-overwrite
+fi

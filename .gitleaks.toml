@@ -1,0 +1,23 @@
+# gitleaks configuration: the default rules, plus allowlists for known false positives. CI's
+# secrets job (gitleaks git . --log-opts=--all) reads this file from the repository root.
+[extend]
+useDefault = true
+
+# A sha256 pin is a checksum of a public file, not a secret: deploy/devbox/versions.env pins
+# downloads and public apt signing keys as NAME_SHA256=<64 hex> (DOCKER_KEY_SHA256, ...), which
+# generic-api-key reads as a key. Only that exact shape is allowed, for that rule only, so a bumped
+# pin stays allowed and any other value in the file (or anywhere) is still reported. (A path
+# allowlist would skip the whole file: gitleaks applies paths before the regex.)
+[[allowlists]]
+description = "NAME_SHA256=<64 hex> checksum pins"
+targetRules = ["generic-api-key"]
+regexTarget = "match"
+regexes = ['''[A-Z0-9_]+_SHA256=[0-9a-f]{64}$''']
+
+# The S3 documentation's published SigV4 example secret key, the input of a test vector in
+# internal/devbox/objectstore_test.go. Only that exact value is allowed.
+[[allowlists]]
+description = "S3 documentation SigV4 example secret"
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+regexes = ['''^wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY$''']
