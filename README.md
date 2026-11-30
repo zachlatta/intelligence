@@ -973,8 +973,10 @@ clicking opens its details (why it is queued, its question, what it waits on and
 one a link) with its reply, review or run link and its Grimm sessions. Drag pans, ⌘/Ctrl + scroll
 or a pinch zooms, `+`, `-` and `0` (Fit) work from the keyboard, Escape clears; a legend chip
 lights every node in that state. It re-reads every 5 seconds while the tab is visible and keeps its
-pan, zoom and selection. It is on `/workflows` (below) and in Grimm (Grimm, below). Each save is a new version (`workflow_versions.definition`); a run keeps the
-version it started with. A run:
+pan, zoom and selection. It is on `/workflows` (below) and in Grimm (Grimm, below).
+
+Each save is a new version (`workflow_versions.definition`); a run keeps the version it started
+with. A run:
 
 0. **Waits for room on its host.** A run started while its host is near capacity is `queued`
    instead (below), and starts once the host has room, oldest first, unless a lighter run
