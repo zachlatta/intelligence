@@ -223,59 +223,11 @@ func TestGrimmMobileSpacingAndAlignment(t *testing.T) {
 	}
 }
 
-const dictationWithoutMicHarness = `
-const assert = require("assert"), fs = require("fs");
-// Verify that grimm.js parses cleanly with Node and that dictation.js guards missing mediaDevices.
-const dictationSrc = fs.readFileSync(process.argv[1], "utf8");
-const grimmSrc = fs.readFileSync(process.argv[2], "utf8");
-new Function(dictationSrc);
-new Function(grimmSrc);
-
-function makeEl() {
-  const listeners = {};
-  const el = {
-    value: "", selectionStart: 0, selectionEnd: 0, hidden: false, readOnly: false, textContent: "", title: "",
-    classList: { toggle() {}, remove() {}, add() {}, contains: () => false },
-    firstChild: { textContent: "" },
-    children: {},
-    after() {},
-    focus() {},
-    setSelectionRange() {},
-    dispatchEvent() {},
-    addEventListener(k, fn) { (listeners[k] ||= []).push(fn); },
-    fire(k, ev) { return Promise.all((listeners[k] || []).map((fn) => fn(ev || {}))); },
-    querySelector(sel) { return el.children[sel] || (el.children[sel] = makeEl()); },
-  };
-  return el;
-}
-globalThis.window = globalThis;
-globalThis.document = { createElement: () => makeEl(), addEventListener() {} };
-globalThis.fetch = () => new Promise(() => {});
-globalThis.navigator = {}; // no mediaDevices (e.g. insecure context)
-eval(dictationSrc);
-
-(async () => {
-  let warned = "";
-  const text = makeEl(), mic = makeEl(), row = makeEl();
-  window.dictation({
-    text, tokenPath: "/api/dictation/token", mic, row,
-    label: () => "Send", send: () => {}, warn: (m) => { warned = m; },
-  });
-  await mic.fire("click");
-  assert.ok(warned.toLowerCase().includes("microphone"), "expected clear microphone warning when mediaDevices is absent, got: " + warned);
-  console.log("ok");
-})().catch((e) => { console.error(e); process.exit(1); });
-`
-
 // TestGrimmDictationMissingMediaDevicesWarning: grimm.js and dictation.js parse, and where the
 // browser has no navigator.mediaDevices (an insecure context), the mic warns instead of throwing.
 func TestGrimmDictationMissingMediaDevicesWarning(t *testing.T) {
 	t.Parallel()
-	node := requireNode(t)
-	out, err := exec.Command(node, "-e", dictationWithoutMicHarness, "dictation.js", "grimm.js").CombinedOutput()
-	if err != nil || strings.TrimSpace(string(out)) != "ok" {
-		t.Fatalf("dictation/grimm JS check failed: %v\n%s", err, out)
-	}
+	runBunTest(t, "ts/dictation.test.ts", "missing mediaDevices warns cleanly")
 }
 
 // TestGrimmMobileDictationBrowser serves a seeded Grimm session with dictation enabled and runs

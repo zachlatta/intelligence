@@ -2396,6 +2396,7 @@ make typecheck            # TypeScript 7 checks internal/web/ts/*.ts (strict) an
 make typecheck-baseline   # shrink the baseline after fixing baselined errors
 make build-web            # bundle internal/web/ts/*.ts -> internal/web/dist/*.js (unminified IIFE)
 make check-web-dist       # fail if committed internal/web/dist/ differs from a fresh build
+make test-web             # run browser script behaviour tests under Bun + happy-dom
 ```
 
 The leaf browser scripts (`attachments`, `hostalerts`, `localtime`, `logins`, `nav`, `pageload`,
@@ -2430,11 +2431,11 @@ deploys.
 
 **Supply chain.** The repository is public, so the toolchain is pinned end to end:
 
-- `package.json` has one exact dev dependency, `typescript` `7.0.2`, and no runtime
-  dependencies; nothing from npm is served to browsers or built into the Go binary.
-- `bun.lock` pins TypeScript and each platform binary package by version and sha512 integrity
-  hash. `--frozen-lockfile` fails instead of resolving anything new, and `--ignore-scripts` runs
-  no package install scripts.
+- `package.json` has exact dev dependencies (`typescript` `7.0.2`, `happy-dom` `21.0.4`) and no
+  runtime dependencies; nothing from npm is served to browsers or built into the Go binary.
+- `bun.lock` pins TypeScript, its platform binary packages, and `happy-dom` by version and sha512
+  integrity hash. `--frozen-lockfile` fails instead of resolving anything new, and
+  `--ignore-scripts` runs no package install scripts.
 - The image build uses `oven/bun:1.4.5-alpine` pinned by digest. CI installs Bun `1.4.5` with
   `oven-sh/setup-bun`, a third-party action pinned by commit SHA (v2.2.0), not by tag.
 - To upgrade, change the exact version, run `bun install`, and review the `bun.lock` diff (new

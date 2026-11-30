@@ -24,6 +24,8 @@ jobs:
         run: make typecheck
       - name: check internal/web/dist
         run: make check-web-dist
+      - name: test internal/web
+        run: make test-web
       - name: formal state-machine models
         run: go test -race -v -run TestFormalModel ./internal/workflow
       - run: make test

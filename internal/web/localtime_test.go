@@ -1,10 +1,8 @@
 package web
 
 import (
-	"encoding/json"
 	"html/template"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -141,65 +139,9 @@ func TestPagesLoadLocalTimeScript(t *testing.T) {
 	}
 }
 
-// localTimeHarness runs localtime.js (argv[1]) against a small fake DOM holding the elements in
-// argv[2] (JSON: tag, attributes), then prints each one's text and title.
-const localTimeHarness = `
-const fs = require("fs");
-const [file, specJSON] = process.argv.slice(1);
-const els = JSON.parse(specJSON).map(([tag, attrs, text]) => ({
-  tagName: tag.toUpperCase(), attrs: { ...attrs }, textContent: text, title: "",
-  getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
-  setAttribute(k, v) { this.attrs[k] = String(v); },
-  matches() { return false; },
-}));
-const root = { querySelectorAll: () => els, matches: () => false };
-global.document = { readyState: "complete", documentElement: root, querySelectorAll: () => els, addEventListener() {} };
-global.window = global;
-global.MutationObserver = class { observe() {} };
-eval(fs.readFileSync(file, "utf8"));
-console.log(JSON.stringify(els.map((e) => [e.textContent, e.title])));
-`
-
 // localtime.js shows each time in the browser's own zone: the same instant reads differently in
 // New York and Tokyo, a relative time keeps its words, and a date alone is left as written.
 func TestLocalTimeScriptUsesBrowserZone(t *testing.T) {
 	t.Parallel()
-	node := requireNode(t)
-	spec := `[["time",{"datetime":"2026-11-11T18:57:05Z","data-format":"time"},"18:57 UTC"],
-		["time",{"datetime":"2026-11-11T18:57:05Z","data-format":"short"},"Nov 11 18:57 UTC"],
-		["time",{"datetime":"2026-11-11T18:57:05Z"},"5m ago"],
-		["text",{"data-datetime":"2026-11-11T18:57:05Z","data-format":"day"},"Nov 11"],
-		["time",{"datetime":"2026-11-10"},"November 10, 2026"],
-        ["time",{"datetime":"2026-11-11T18:57:05Z","data-format":"clock"},"18:57"]]`
-	run := func(zone string) [][2]string {
-		cmd := exec.Command(node, "-e", localTimeHarness, "dist/localtime.js", spec)
-		cmd.Env = append(os.Environ(), "TZ="+zone, "LANG=en_US.UTF-8", "LC_ALL=en_US.UTF-8")
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("%s: %v %s", zone, err, out)
-		}
-		var got [][2]string
-		if err := json.Unmarshal(out, &got); err != nil {
-			t.Fatalf("%s: %v %s", zone, err, out)
-		}
-		return got
-	}
-	ny, tokyo := run("America/New_York"), run("Asia/Tokyo")
-	for i, want := range []string{"1:57 PM", "Nov 11, 1:57 PM", "5m ago", "Nov 11", "November 10, 2026", "13:57"} {
-		if ny[i][0] != want {
-			t.Errorf("New York %d = %q, want %q", i, ny[i][0], want)
-		}
-	}
-	for i, want := range []string{"3:57 AM", "Nov 12, 3:57 AM", "5m ago", "Nov 12", "November 10, 2026", "03:57"} {
-		if tokyo[i][0] != want {
-			t.Errorf("Tokyo %d = %q, want %q", i, tokyo[i][0], want)
-		}
-	}
-	// the title is the full local instant, with its zone
-	if !strings.Contains(ny[2][1], "1:57:05 PM") || !strings.Contains(ny[2][1], "EST") || !strings.Contains(tokyo[2][1], "GMT+9") {
-		t.Errorf("titles: %q, %q", ny[2][1], tokyo[2][1])
-	}
-	if ny[4][1] != "" {
-		t.Errorf("a date alone got a title: %q", ny[4][1])
-	}
+	runBunTest(t, "ts/localtime.test.ts", "")
 }
