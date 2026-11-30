@@ -289,3 +289,26 @@ func TestSubWorkerBlockerWakesParentImmediatelyAndFoldsForManager(t *testing.T) 
 		t.Errorf("folded manager lines for sub-worker blocker = %v, want 1", got)
 	}
 }
+
+func TestManagerQuestionAndBlockerToAllDoNotWakeItself(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	ctx := t.Context()
+	id := r.ready()
+	r.setAgent("mgr", "idle")
+
+	for _, kind := range []string{"question", "blocker"} {
+		if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{
+			Verb: "bus-post", To: "all", Kind: kind, Text: "Manager broadcast " + kind,
+		}); err != nil {
+			t.Fatalf("manager %s to all: %v", kind, err)
+		}
+		if got := r.one(`SELECT count(*) FROM grimm_wakeups WHERE session_id = $1 AND recipient = '' AND delivered_at IS NULL`, id); got != int64(0) {
+			t.Fatalf("manager %s to all queued %v wakeup rows for itself, want 0", kind, got)
+		}
+		r.reconcile(id)
+		if cmds := r.commands(); len(cmds) != 0 {
+			t.Fatalf("manager %s to all woke itself: %+v", kind, cmds)
+		}
+	}
+}

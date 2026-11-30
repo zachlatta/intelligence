@@ -630,7 +630,7 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 	out := fmt.Sprintf("posted #%d to %s", seq, to)
 	switch to {
 	case "all":
-		if kind == "question" || kind == "blocker" {
+		if sender != ManagerName && (kind == "question" || kind == "blocker") {
 			if err := s.wakeKind(ctx, tx, sess, sender, kind, sender+" → all ("+kind+")",
 				wakeDetailTo(seq, sender, "all", kind, body, d)); err != nil {
 				return "", err
