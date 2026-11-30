@@ -95,87 +95,7 @@ func TestPageSwitcherAndShortcuts(t *testing.T) {
 		t.Fatalf("/nav.js: %d %q", navRec.Code, navRec.Header().Get("Content-Type"))
 	}
 
-	node := requireNode(t)
-	const harness = `
-const assert = require("assert"), fs = require("fs");
-const src = fs.readFileSync(process.argv[1], "utf8");
-const platform = process.argv[2];
-const listeners = {};
-const links = [
-  { href: "/", dataset: { shortcut: "1", kbd: "⌘1" }, getAttribute: (k) => k === "href" ? "/" : null },
-  { href: "/hosts", dataset: { shortcut: "2", kbd: "⌘2" }, getAttribute: (k) => k === "href" ? "/hosts" : null },
-  { href: "/workflow-proposals", dataset: { shortcut: "4", kbd: "⌘4" }, getAttribute: (k) => k === "href" ? "/workflow-proposals" : null },
-];
-const menu = {
-  hidden: true,
-  querySelectorAll: () => links,
-  querySelector: (sel) => {
-    const m = sel.match(/data-shortcut="(\d)"/);
-    return m ? links.find((l) => l.dataset.shortcut === m[1]) || null : null;
-  },
-  contains: () => false,
-};
-const btn = {
-  attrs: {},
-  setAttribute(k, v) { this.attrs[k] = v; },
-  addEventListener(k, fn) { (listeners["btn:" + k] ||= []).push(fn); },
-  focus() {},
-};
-const wrap = { contains: () => false };
-let navTo = "";
-Object.defineProperty(global, "navigator", { value: { platform, userAgent: platform }, configurable: true });
-global.location = { get href() { return navTo; }, set href(v) { navTo = v; } };
-global.document = {
-  readyState: "complete",
-  activeElement: null,
-  getElementById: (id) => ({ "nav-sw-btn": btn, "nav-menu": menu, "nav-sw": wrap })[id] || null,
-  addEventListener(k, fn) { (listeners["doc:" + k] ||= []).push(fn); },
-};
-eval(src);
-
-function fireKey(opts) {
-  let prevented = false;
-  const ev = Object.assign({
-    key: "2", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false,
-    defaultPrevented: false, target: { tagName: "BODY", isContentEditable: false, closest: () => null },
-    preventDefault() { prevented = true; },
-  }, opts);
-  for (const fn of listeners["doc:keydown"] || []) fn(ev);
-  return prevented;
-}
-
-const isMac = /Mac/i.test(platform);
-// Typing inside an input, textarea, select, or contenteditable must NOT navigate.
-for (const target of [
-  { tagName: "INPUT", isContentEditable: false, closest: () => null },
-  { tagName: "TEXTAREA", isContentEditable: false, closest: () => null },
-  { tagName: "SELECT", isContentEditable: false, closest: () => null },
-  { tagName: "DIV", isContentEditable: true, closest: () => ({}) },
-]) {
-  navTo = "";
-  const p = fireKey({ key: "2", metaKey: isMac, ctrlKey: !isMac, target });
-  assert.strictEqual(p, false, "should not preventDefault in " + target.tagName);
-  assert.strictEqual(navTo, "", "should not navigate while typing in " + target.tagName);
-}
-
-// Pressing Cmd+2 (Mac) or Ctrl+2 (non-Mac) outside an input navigates to /hosts.
-navTo = "";
-const p = fireKey({ key: "2", metaKey: isMac, ctrlKey: !isMac });
-assert.strictEqual(p, true, "expected preventDefault");
-assert.strictEqual(navTo, "/hosts", "expected navigation to /hosts, got " + navTo);
-
-// Non-Mac updates kbd labels to Ctrl+N.
-if (!isMac) {
-  assert.strictEqual(links[1].dataset.kbd, "Ctrl+2");
-}
-console.log("ok");
-`
-	for _, plat := range []string{"MacIntel", "Linux x86_64"} {
-		out, err := exec.Command(node, "-e", harness, "dist/nav.js", plat).CombinedOutput()
-		if err != nil || strings.TrimSpace(string(out)) != "ok" {
-			t.Fatalf("nav.js (%s): %v\n%s", plat, err, out)
-		}
-	}
+	runBunTest(t, "ts/nav.test.ts", "")
 }
 
 func TestGrimmSingleRowHeaderAndComposerMicOrder(t *testing.T) {
@@ -296,55 +216,7 @@ func TestGrimmPhoneOverflowPopoversNotHiddenByWrapper(t *testing.T) {
 
 func TestGrimmHostMeterTextOnlyAtWarnOrCrit(t *testing.T) {
 	t.Parallel()
-	node := requireNode(t)
-	run := func(row string) string {
-		t.Helper()
-		out, err := exec.Command(node, "-e", grimmHostHarness, "grimm_host.js", row).CombinedOutput()
-		if err != nil {
-			t.Fatalf("%v\n%s", err, out)
-		}
-		var res struct{ HTML string }
-		if err := json.Unmarshal(out, &res); err != nil {
-			t.Fatalf("decode: %v\n%s", err, out)
-		}
-		btnEnd := strings.Index(res.HTML, "</button>")
-		if btnEnd < 0 {
-			t.Fatalf("no trigger button in %s", res.HTML)
-		}
-		return res.HTML[:btnEnd]
-	}
-
-	calmRow := `{
-		"session_id": "00000000-0000-4000-8000-000000000001",
-		"host": "calm-box",
-		"host_online": true,
-		"has_reading": true,
-		"minute": "2026-11-27T23:14:40Z",
-		"fresh": true,
-		"cpus": 8,
-		"cpu_avg_pct": 12.0,
-		"mem_used_frac": 0.42,
-		"disk_used_frac": 0.35,
-		"load1_per_cpu": 0.2,
-		"filesystems": [],
-		"recent_ooms": [],
-		"session_agents": []
-	}`
-	calmBtn := run(calmRow)
-	for _, bad := range []string{"CPU", "MEM", "DSK", "12%", "42%", "35%"} {
-		if strings.Contains(calmBtn, ">"+bad+"<") {
-			t.Errorf("calm trigger button should not render metric text %q:\n%s", bad, calmBtn)
-		}
-	}
-
-	warnDiskRow := strings.Replace(calmRow, `"disk_used_frac": 0.35`, `"disk_used_frac": 0.76`, 1)
-	warnBtn := run(warnDiskRow)
-	if !strings.Contains(warnBtn, "DSK") || !strings.Contains(warnBtn, "76%") {
-		t.Errorf("warn trigger button should show DSK 76%%:\n%s", warnBtn)
-	}
-	if strings.Contains(warnBtn, ">12%<") || strings.Contains(warnBtn, ">42%<") {
-		t.Errorf("warn trigger button should omit ok metric values:\n%s", warnBtn)
-	}
+	runBunTest(t, "ts/grimm_host.test.ts", "trigger button shows metric text only at warn or crit")
 }
 
 // TestGrimmChromeBrowser boots a local seeded Intelligence instance with throwaway data and runs

@@ -2,7 +2,6 @@ package web
 
 import (
 	"net/http"
-	"os/exec"
 	"strings"
 	"testing"
 
@@ -194,41 +193,11 @@ func TestLayoutLoadsPageLoadScript(t *testing.T) {
 	}
 }
 
-// pageLoadHarness runs pageload.js (argv[1]) with a fake navigation entry and fetch, fires the
-// load event (if argv[2] is "load"), and prints what it posted.
-const pageLoadHarness = `
-const fs = require("fs");
-const [file, mode] = process.argv.slice(1);
-const listeners = {};
-global.window = global;
-global.addEventListener = (k, f) => { (listeners[k] = listeners[k] || []).push(f); };
-global.document = { readyState: mode === "loading" ? "loading" : "complete", querySelector: (sel) => sel === "nav.topnav" && mode !== "signedout" ? {} : null };
-global.location = { pathname: "/workflow-runs/42", search: "?q=secret" };
-global.performance = { getEntriesByType: (k) => k === "navigation" ? [{ type: "navigate", startTime: 0, requestStart: 3, responseStart: 12.5, domContentLoadedEventEnd: 80.4, loadEventEnd: mode === "none" ? 0 : 120, duration: 121 }] : [] };
-const posts = [];
-global.fetch = (url, opts) => { posts.push({ url, method: opts.method, keepalive: opts.keepalive, type: opts.headers["Content-Type"], body: JSON.parse(opts.body) }); return Promise.resolve({ ok: true }); };
-eval(fs.readFileSync(file, "utf8"));
-if (mode === "load") for (const f of listeners.load || []) f();
-setTimeout(() => console.log(JSON.stringify(posts)), 20);
-`
-
 // After the page loads, pageload.js posts its navigation timing once, with its path but not its
 // query; a page still loading posts nothing until its load event, and a signed-out page nothing.
 func TestPageLoadScript(t *testing.T) {
 	t.Parallel()
-	node := requireNode(t)
-	want := `[{"url":"/api/page-loads","method":"POST","keepalive":true,"type":"application/json","body":{"path":"/workflow-runs/42","navigationType":"navigate","ttfbMs":12.5,"domContentLoadedMs":80.4,"loadMs":120,"durationMs":121}}]`
-	for _, tc := range []struct{ mode, want string }{
-		{"load", want},
-		{"complete", want},
-		{"loading", `[]`},
-		{"signedout", `[]`},
-	} {
-		out, err := exec.Command(node, "-e", pageLoadHarness, "dist/pageload.js", tc.mode).CombinedOutput()
-		if err != nil || strings.TrimSpace(string(out)) != tc.want {
-			t.Errorf("%s: %v\n got %s\nwant %s", tc.mode, err, strings.TrimSpace(string(out)), tc.want)
-		}
-	}
+	runBunTest(t, "ts/pageload.test.ts", "")
 }
 
 // An MCP request (PDW's SQL queries among them) is timed as its token's account, so another

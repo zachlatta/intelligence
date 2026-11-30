@@ -1,4 +1,4 @@
-.PHONY: test test-suite test-pkg run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist
+.PHONY: test test-suite test-pkg run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web
 
 # What every commit must pass. Database tests need TEST_DATABASE_URL (a superuser URL); without it,
 # a throwaway Postgres runs in Docker for the length of the tests.
@@ -41,6 +41,10 @@ build-web:
 check-web-dist:
 	@command -v bun >/dev/null || { echo "check-web-dist needs Bun: https://bun.sh"; exit 1; }
 	bun scripts/build-web.mjs --check
+
+test-web: node_modules/.installed
+	@command -v bun >/dev/null || { echo "test-web needs Bun: https://bun.sh"; exit 1; }
+	bun test internal/web/ts
 
 # --frozen-lockfile: install exactly bun.lock, failing if package.json and it disagree;
 # --ignore-scripts: no package's install scripts run.

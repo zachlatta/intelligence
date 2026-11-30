@@ -187,148 +187,9 @@ func TestDictationURLConfiguresModelManualModeLanguageAndKeyterms(t *testing.T) 
 	}
 }
 
-const dictationFallbackAndTurnHarness = `
-const assert = require("assert"), fs = require("fs");
-function makeEl() {
-  const listeners = {};
-  const el = {
-    value: "", selectionStart: 0, selectionEnd: 0, hidden: false, readOnly: false, textContent: "", title: "",
-    classList: { toggle() {}, remove() {}, add() {}, contains: () => false },
-    firstChild: { textContent: "" },
-    children: {},
-    after() {},
-    focus() {},
-    setSelectionRange(a, b) { el.selectionStart = a; el.selectionEnd = b; },
-    dispatchEvent() {},
-    addEventListener(k, fn) { (listeners[k] ||= []).push(fn); },
-    fire(k, ev) { return Promise.all((listeners[k] || []).map((fn) => fn(ev || {}))); },
-    querySelector(sel) { return el.children[sel] || (el.children[sel] = makeEl()); },
-  };
-  return el;
-}
-globalThis.window = globalThis;
-globalThis.Event = class Event { constructor(t) { this.type = t; } };
-globalThis.Blob = class Blob {};
-globalThis.URL = { createObjectURL: () => "blob:tap", revokeObjectURL() {} };
-globalThis.document = {
-  createElement: () => makeEl(),
-  addEventListener() {},
-};
-let workletPort;
-globalThis.AudioContext = class AudioContext {
-  constructor() { this.sampleRate = 16000; this.state = "running"; this.audioWorklet = { addModule: async () => {} }; this.destination = {}; }
-  createMediaStreamSource() { return { connect() {} }; }
-  close() { return Promise.resolve(); }
-};
-globalThis.AudioWorkletNode = class AudioWorkletNode {
-  constructor() { this.port = {}; workletPort = this.port; }
-  connect() {}
-};
-Object.defineProperty(globalThis, "navigator", {
-  value: { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [{ stop() {} }] }) } },
-  configurable: true,
-});
-
-const sockets = [];
-class FakeWS {
-  constructor(u) {
-    this.url = u;
-    this.readyState = 0;
-    this.sent = [];
-    sockets.push(this);
-  }
-  send(d) { this.sent.push(d); }
-  close() { this.readyState = 3; }
-  open() { this.readyState = 1; this.onopen && this.onopen(); }
-  message(obj) { this.onmessage && this.onmessage({ data: JSON.stringify(obj) }); }
-  closeWith(code, reason) { this.readyState = 3; this.onclose && this.onclose({ code, reason }); }
-}
-FakeWS.OPEN = 1;
-globalThis.WebSocket = FakeWS;
-
-let tokenCount = 0;
-globalThis.fetch = async () => ({
-  ok: true,
-  status: 200,
-  json: async () => ({
-    token: "tok-" + (++tokenCount),
-    url: "wss://streaming.assemblyai.com/v3/ws?speech_model=assemblyai-stt-3-7-realtime-agent&mode=manual",
-    fallbackUrl: "wss://streaming.assemblyai.com/v3/ws?speech_model=universal-3-6-pro&mode=max_accuracy",
-  }),
-});
-
-eval(fs.readFileSync(process.argv[1], "utf8"));
-
-const tick = () => new Promise((r) => setTimeout(r, 15));
-
-(async () => {
-  // 1. Model rejection before Begin triggers seamless fallback with replayed audio chunks.
-  const warnings = [];
-  const text = makeEl(), mic = makeEl(), row = makeEl();
-  let bar;
-  row.after = (el) => { bar = el; };
-  window.dictation({
-    text, tokenPath: "/api/dictation/token", mic, row,
-    label: () => "Send", send: () => {}, warn: (m) => warnings.push(m), insertOnly: true,
-  });
-  mic.fire("click");
-  await tick();
-  assert.strictEqual(sockets.length, 1, "warnings: " + warnings.join("; "));
-  assert.ok(sockets[0].url.includes("assemblyai-stt-3-7-realtime-agent"));
-  // Emit 50ms of audio (800 samples at 16 kHz) before/at open.
-  workletPort.onmessage({ data: new Float32Array(800).fill(0.1) });
-  sockets[0].open();
-  assert.strictEqual(sockets[0].sent.length, 1, "primary socket sent buffered chunk");
-  // Primary rejects model/mode before Begin.
-  sockets[0].closeWith(3006, "Invalid model");
-  await tick();
-  assert.strictEqual(warnings.length, 0, "fallback must not show an error warning");
-  assert.strictEqual(sockets.length, 2, "must open fallback socket");
-  assert.ok(sockets[1].url.includes("universal-3-6-pro"), "fallback socket uses universal-3-6-pro");
-  assert.ok(sockets[1].url.includes("token=tok-2"), "fallback socket mints a fresh token");
-  sockets[1].open();
-  assert.strictEqual(sockets[1].sent.length, 1, "fallback socket replays audio sent before rejection");
-  sockets[1].message({ type: "Begin" });
-  // Live preview + stray period stripping across turn split + normal sentence boundary + empty final.
-  sockets[1].message({ type: "Turn", turn_order: 0, transcript: "Grimm, Factory Task, PDW, Outliner, Paseo." });
-  assert.strictEqual(text.value, "Grimm, Factory Task, PDW, Outliner, Paseo.");
-  sockets[1].message({ type: "Turn", turn_order: 1, transcript: "and Hackatime." });
-  assert.strictEqual(text.value, "Grimm, Factory Task, PDW, Outliner, Paseo and Hackatime.");
-  sockets[1].message({ type: "Turn", turn_order: 2, transcript: "Next sentence." });
-  assert.strictEqual(text.value, "Grimm, Factory Task, PDW, Outliner, Paseo and Hackatime. Next sentence.");
-  sockets[1].message({ type: "Turn", turn_order: 3, transcript: "" });
-  assert.strictEqual(text.value, "Grimm, Factory Task, PDW, Outliner, Paseo and Hackatime. Next sentence.");
-  // Stopping sends ForceEndpoint and Terminate.
-  const stopP = mic.fire("click");
-  await tick();
-  assert.ok(sockets[1].sent.includes(JSON.stringify({ type: "ForceEndpoint" })), "stop sends ForceEndpoint");
-  assert.ok(sockets[1].sent.includes(JSON.stringify({ type: "Terminate" })), "stop sends Terminate");
-  sockets[1].message({ type: "Termination" });
-  await stopP;
-  assert.strictEqual(warnings.length, 0);
-
-  // 2. Unexpected close AFTER Begin does not fall back; it warns and stops cleanly.
-  const startLen = sockets.length;
-  mic.fire("click");
-  await tick();
-  assert.strictEqual(sockets.length, startLen + 1);
-  sockets[startLen].open();
-  sockets[startLen].message({ type: "Begin" });
-  sockets[startLen].closeWith(1006, "dropped");
-  await tick();
-  assert.strictEqual(sockets.length, startLen + 1, "must not fall back after session was accepted");
-  assert.strictEqual(warnings.length, 1, "must warn on mid-session disconnect");
-  console.log("ok");
-})().catch((e) => { console.error(e); process.exit(1); });
-`
-
 func TestDictationJSFallbackAndTurnJoining(t *testing.T) {
 	t.Parallel()
-	node := requireNode(t)
-	out, err := exec.Command(node, "-e", dictationFallbackAndTurnHarness, "dictation.js").CombinedOutput()
-	if err != nil || strings.TrimSpace(string(out)) != "ok" {
-		t.Fatalf("dictation.js fallback/turn behaviour: %v\n%s", err, out)
-	}
+	runBunTest(t, "ts/dictation.test.ts", "fallback on pre-Begin rejection")
 }
 
 func TestChatBoxOffersDictationOnlyWithAKey(t *testing.T) {
@@ -346,60 +207,6 @@ func TestChatBoxOffersDictationOnlyWithAKey(t *testing.T) {
 	}
 }
 
-const dictationInsertOnlyHarness = `
-const assert = require("assert"), fs = require("fs");
-function makeEl() {
-  const listeners = {};
-  const el = {
-    value: "", selectionStart: 0, selectionEnd: 0, hidden: false, readOnly: false, textContent: "", title: "",
-    classList: { toggle() {}, remove() {}, contains: () => false },
-    firstChild: { textContent: "" },
-    children: {},
-    after() {},
-    focus() {},
-    setSelectionRange() {},
-    dispatchEvent() {},
-    addEventListener(k, fn) { (listeners[k] ||= []).push(fn); },
-    fire(k, ev) { return Promise.all((listeners[k] || []).map((fn) => fn(ev || {}))); },
-    querySelector(sel) { return el.children[sel] || (el.children[sel] = makeEl()); },
-  };
-  return el;
-}
-globalThis.window = globalThis;
-globalThis.document = {
-  createElement: () => makeEl(),
-  addEventListener() {},
-};
-globalThis.fetch = () => new Promise(() => {});
-globalThis.navigator = { mediaDevices: { getUserMedia: () => new Promise(() => {}) } };
-eval(fs.readFileSync(process.argv[1], "utf8"));
-
-async function runCase(insertOnly) {
-  let sent = 0;
-  const text = makeEl(), mic = makeEl(), row = makeEl();
-  let bar;
-  row.after = (el) => { bar = el; };
-  window.dictation({
-    text, tokenPath: "/api/dictation/token", mic, row,
-    label: () => "Save", send: () => { sent++; }, warn: () => {}, insertOnly,
-  });
-  mic.fire("click");
-  const sendBtn = bar.querySelector("[data-act=send]");
-  const editBtn = bar.querySelector("[data-act=edit]");
-  return { sendLabel: sendBtn.firstChild.textContent, editHidden: editBtn.hidden, sent };
-}
-(async () => {
-  const ins = await runCase(true);
-  assert.strictEqual(ins.sendLabel, "Done", "insertOnly on empty box must use append mode (Done), not Save");
-  assert.strictEqual(ins.editHidden, true, "insertOnly must hide Edit button");
-  assert.strictEqual(ins.sent, 0, "insertOnly must never call send");
-  const normal = await runCase(false);
-  assert.strictEqual(normal.sendLabel, "Save", "default dictation on empty box uses send mode");
-  assert.strictEqual(normal.editHidden, false, "default dictation shows Edit button");
-  console.log("ok");
-})().catch((e) => { console.error(e); process.exit(1); });
-`
-
 func requireNode(t *testing.T) string {
 	t.Helper()
 	node, err := exec.LookPath("node")
@@ -416,11 +223,7 @@ func requireNode(t *testing.T) string {
 // always appends at the cursor, and stopping it never calls send.
 func TestDictationCanOnlyInsert(t *testing.T) {
 	t.Parallel()
-	node := requireNode(t)
-	out, err := exec.Command(node, "-e", dictationInsertOnlyHarness, "dictation.js").CombinedOutput()
-	if err != nil || strings.TrimSpace(string(out)) != "ok" {
-		t.Fatalf("dictation.js insertOnly behaviour: %v\n%s", err, out)
-	}
+	runBunTest(t, "ts/dictation.test.ts", "insertOnly uses Done append mode")
 }
 
 // TestDictationBarWrapsOnNarrowScreens guards cce6417: on a phone the dictation bar keeps its

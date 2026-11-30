@@ -85,53 +85,13 @@ func TestModelGroupPageMarkup(t *testing.T) {
 
 func TestModelGroupInitialLoadGate(t *testing.T) {
 	t.Parallel()
-	node := requireNode(t)
-	out, err := exec.Command(node, "-e", `
-const assert=require('assert'),vm=require('vm'),fs=require('fs');
-const script=fs.readFileSync(process.argv[1],'utf8');
-async function scenario(sheet, fail) {
- const create={disabled:false}, host={replaceChildren(){}}, cards={replaceChildren(){}}, pending=[];
- const manager=sheet?{open:false,showModal(){this.open=true;}}:null;
- const root={querySelector:s=>s==='[data-new]'?create:s==='[data-host]'?host:cards,querySelectorAll:()=>[create],scrollIntoView(){}};
- const document={querySelector:s=>s==='#model-groups'?root:s==='#model-group-manager'?manager:{},querySelectorAll:()=>[],dispatchEvent(){}};
- const window={};
- const context=vm.createContext({document,window,fetch:()=>new Promise(resolve=>pending.push(resolve)),Event:class {}});
- vm.runInContext(script,context);
- assert(create.disabled,'create must stay disabled while initial SQL is pending');
- const opened=window.modelGroups.open();
- assert.equal(pending.length,4,'opening the manager must share the in-flight initial load');
- if(manager)assert(!manager.open,'sheet must wait for the catalog');
- pending.forEach(resolve=>resolve({ok:!fail,json:async()=>fail?{error:'unavailable'}:{columns:[],rows:[]}}));
- await opened;await new Promise(resolve=>setImmediate(resolve));
- assert.equal(create.disabled,fail,'only a successful complete load enables creation');
- if(manager)assert.equal(manager.open,!fail);
-}
-(async()=>{await scenario(false,false);await scenario(true,false);await scenario(false,true);await scenario(true,true);})().catch(e=>{console.error(e);process.exitCode=1;});
-`, "model-groups.js").CombinedOutput()
-	if err != nil {
-		t.Fatalf("initial model group load: %v\n%s", err, out)
-	}
+	runBunTest(t, "ts/model_groups.test.ts", "initial load gate")
 }
 
 func TestModelGroupClientHelpers(t *testing.T) {
 	t.Parallel()
+	runBunTest(t, "ts/model_groups.test.ts", "modelGroupPools")
 	node := requireNode(t)
-	out, err := exec.Command(node, "-e", `
-const assert=require('assert'),vm=require('vm'),fs=require('fs');
-global.document={querySelector:()=>null};
-vm.runInThisContext(fs.readFileSync(process.argv[1],'utf8'));
-const windows=[
- {provider:'p',account:'one',window_id:'capacity/cycle',window_seconds:1000},
- {provider:'p',account:'one',window_id:'capacity/burst',window_seconds:50},
- {provider:'p',account:'one',window_id:'other/cycle',window_seconds:800},
- {provider:'p',account:'two',window_id:'private/cycle',window_seconds:9000}];
-assert.deepEqual(modelGroupPools(windows,'p','one'),['capacity/cycle','other/cycle']);
-assert.deepEqual(modelGroupPools([], 'p','one'),[]);
-assert.deepEqual(modelGroupPools([{provider:'p',account:'one',window_id:'unknown',window_seconds:null}],'p','one'),[]);
-`, "model-groups.js").CombinedOutput()
-	if err != nil {
-		t.Fatalf("model group pools: %v\n%s", err, out)
-	}
 	// Exercise the inspector's own renderer using the same plain-node approach as other UI tests.
 	_, script, ok := strings.Cut(workflowsHTML, "function modelTokenChips(")
 	if !ok {
@@ -141,7 +101,7 @@ assert.deepEqual(modelGroupPools([{provider:'p',account:'one',window_id:'unknown
 	if !ok {
 		t.Fatal("missing renderer end")
 	}
-	out, err = exec.Command(node, "-e", `const assert=require('assert');const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('"','&quot;').replaceAll('<','&lt;');const V=s=>'{{'+s+'}}';`+"function modelTokenChips("+script+"\n}\n"+`
+	out, err := exec.Command(node, "-e", `const assert=require('assert');const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('"','&quot;').replaceAll('<','&lt;');const V=s=>'{{'+s+'}}';`+"function modelTokenChips("+script+"\n}\n"+`
 const html=modelTokenChips([{name:'Frontier',token:'frontier_model'},{name:'Fast <checks>',token:'fast_checks_model'}]);
 assert(html.includes('data-var="{{frontier_model}}"'));
 assert(html.includes('data-var="{{fast_checks_model}}"'));
