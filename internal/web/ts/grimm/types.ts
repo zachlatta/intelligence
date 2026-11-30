@@ -300,4 +300,7 @@ export interface GrimmRunsAPI {
   renderTray: () => void;
   update: (items?: GrimmWorkflowItem[] | null) => void;
   renderPanel: (items?: (GrimmWorkflowItem | null | undefined)[] | null) => void;
+  /** Opens and closes the workflow map over the session (workflow_dag.ts). */
+  openMap: (opener?: HTMLElement | null) => void;
+  closeMap: () => void;
 }
