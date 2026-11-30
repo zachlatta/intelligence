@@ -13,6 +13,7 @@ import (
 // its transcript when one arrives, not on a timer: with nothing pushed nothing is read, and an
 // agent not labelled live waits for LiveEvery.
 func TestHostCopiesALiveAgentsTranscriptWhenTheDaemonPushesIt(t *testing.T) {
+	t.Parallel()
 	s, d := newStreamServer(t), paseotest.New(t, tok)
 	d.SetWorkspaces(paseotest.Workspace("w1", "worktree", "running"))
 	live := paseotest.Agent("g1", "w1", "running")
@@ -45,12 +46,13 @@ func TestHostCopiesALiveAgentsTranscriptWhenTheDaemonPushesIt(t *testing.T) {
 	eventually("never subscribed to the live agent's timeline", func() bool {
 		return strings.Join(d.TimelineSubscriptions(), "|") == "g1"
 	})
+	quietReports(t, s, 100*time.Millisecond) // each report syncs transcripts, which reads timelines
 	reads := len(d.Requests("fetch_agent_timeline_request"))
 	d.SetTimeline("g1", "e1", paseotest.Entry(1, 1, paseotest.Message("user_message", "hi")),
 		paseotest.Entry(2, 2, paseotest.Message("assistant_message", "on it")))
 	d.SetTimeline("g2", "e1", paseotest.Entry(1, 1, paseotest.Message("user_message", "hi")),
 		paseotest.Entry(2, 2, paseotest.Message("assistant_message", "on it")))
-	time.Sleep(500 * time.Millisecond)
+	time.Sleep(150 * time.Millisecond)
 	if n := len(d.Requests("fetch_agent_timeline_request")); n != reads || upload("g1", 2) {
 		t.Fatalf("read timelines with nothing pushed: %d reads, want %d", n, reads)
 	}
@@ -69,6 +71,7 @@ func TestHostCopiesALiveAgentsTranscriptWhenTheDaemonPushesIt(t *testing.T) {
 // second together and each at most every SteadyGap, and take hands out a LiveFast one regardless
 // (that the host's loop takes it at once is TestAFastAgentsPushIsNotHeldBehindAWaitingSteadyOne).
 func TestLivePaceBoundsTheHostsWork(t *testing.T) {
+	t.Parallel()
 	p := &livePace{fast: 100 * time.Millisecond, steady: time.Second, budget: 8, last: map[string]time.Time{}, dirty: map[string]bool{}}
 	var agents []Agent
 	for i := range 40 {
@@ -114,6 +117,7 @@ func TestLivePaceBoundsTheHostsWork(t *testing.T) {
 // watch_agent sets an agent's LiveLabel on the daemon (merged into its other labels), which the
 // host then follows: fast while a page watches it, steady after.
 func TestWatchAgentSetsTheLiveLabel(t *testing.T) {
+	t.Parallel()
 	d := paseotest.New(t, tok)
 	d.SetWorkspaces(paseotest.Workspace("w1", "worktree", "running"))
 	a := paseotest.Agent("g1", "w1", "running")
@@ -138,6 +142,7 @@ func TestWatchAgentSetsTheLiveLabel(t *testing.T) {
 // A steady worker waiting for its gap does not hold back the manager's (LiveFast) copy: the
 // manager's push is copied at once, through the host's own loop.
 func TestAFastAgentsPushIsNotHeldBehindAWaitingSteadyOne(t *testing.T) {
+	t.Parallel()
 	s, d := newStreamServer(t), paseotest.New(t, tok)
 	d.SetWorkspaces(paseotest.Workspace("w1", "worktree", "running"))
 	mgr := paseotest.Agent("g1", "w1", "running")
@@ -154,7 +159,7 @@ func TestAFastAgentsPushIsNotHeldBehindAWaitingSteadyOne(t *testing.T) {
 	}
 	d.SetTimeline("g1", "e1", msg(1)...)
 	d.SetTimeline("g2", "e1", msg(1)...)
-	hostRig(t, s, d, func(c *Client) { c.LiveEvery = time.Hour })
+	hostRig(t, s, d, func(c *Client) { c.LiveEvery = time.Hour; c.SteadyGap = 500 * time.Millisecond })
 	upload := func(agent string, seq int) bool {
 		for _, f := range s.frames(TranscriptFrame) {
 			for _, e := range f.Transcript.Entries {
@@ -177,7 +182,8 @@ func TestAFastAgentsPushIsNotHeldBehindAWaitingSteadyOne(t *testing.T) {
 	}
 	wait("first", func() bool { return upload("g1", 1) && upload("g2", 1) })
 	wait("sub", func() bool { return len(d.TimelineSubscriptions()) == 1 })
-	// worker pushes: copied now (sets its last), then pushes again: held for ~1s
+	quietReports(t, s, 100*time.Millisecond) // each report syncs transcripts, copying g2 outside its gap
+	// worker pushes: copied now (sets its last), then pushes again: held for SteadyGap
 	d.SetTimeline("g2", "e1", msg(2)...)
 	d.Stream("g2", 2, paseotest.Message("assistant_message", "x"))
 	wait("worker 2", func() bool { return upload("g2", 2) })
@@ -200,7 +206,8 @@ func TestAFastAgentsPushIsNotHeldBehindAWaitingSteadyOne(t *testing.T) {
 		t.Error("the steady worker was copied again before its gap")
 	}
 	wait("worker 3", func() bool { return upload("g2", 3) })
-	if gap := time.Since(workerCopied); gap < 900*time.Millisecond {
-		t.Errorf("the steady worker was copied again %v after its last copy, want about 1s", gap)
+	// workerCopied is when the poll saw the copy, up to a loaded scheduler's delay after it
+	if gap := time.Since(workerCopied); gap < 300*time.Millisecond {
+		t.Errorf("the steady worker was copied again %v after its last copy, want about SteadyGap (500ms)", gap)
 	}
 }

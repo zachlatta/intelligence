@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -42,7 +44,7 @@ var (
 
 func checkRestatingDocComments(filename, src string) []string {
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, filename, src, parser.ParseComments)
+	file, err := parser.ParseFile(fset, filename, src, parser.ParseComments|parser.SkipObjectResolution)
 	if err != nil {
 		return []string{fmt.Sprintf("%s: parse error: %v", filename, err)}
 	}
@@ -53,6 +55,10 @@ func checkRestatingDocComments(filename, src string) []string {
 		}
 		text := strings.TrimSpace(doc.List[0].Text)
 		if strings.HasPrefix(text, "//go:") {
+			return
+		}
+		// cheap necessary condition for the regexp below: "//", spaces, then ident
+		if !strings.HasPrefix(text, "//") || !strings.HasPrefix(strings.TrimLeft(text[2:], " \t\n\f\r"), ident) {
 			return
 		}
 		m := restatingDocRe.FindStringSubmatch(text)
@@ -94,32 +100,59 @@ func checkRestatingDocComments(filename, src string) []string {
 }
 
 func TestNoRestatingDocComments(t *testing.T) {
+	t.Parallel()
 	root, err := filepath.Abs("../..")
 	if err != nil {
 		t.Fatal(err)
 	}
+	var paths []string
 	for _, dir := range []string{"cmd", "internal"} {
 		err := filepath.WalkDir(filepath.Join(root, dir), func(path string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") {
 				return err
 			}
-			b, err := os.ReadFile(path)
-			if err != nil {
-				return err
-			}
-			rel, _ := filepath.Rel(root, path)
-			for _, msg := range checkRestatingDocComments(rel, string(b)) {
-				t.Error(msg)
-			}
+			paths = append(paths, path)
 			return nil
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
+	// Parse on every CPU; report in walk order.
+	msgs := make([][]string, len(paths))
+	errs := make([]error, len(paths))
+	next := make(chan int)
+	var wg sync.WaitGroup
+	for range runtime.GOMAXPROCS(0) {
+		wg.Go(func() {
+			for i := range next {
+				b, err := os.ReadFile(paths[i])
+				if err != nil {
+					errs[i] = err
+					continue
+				}
+				rel, _ := filepath.Rel(root, paths[i])
+				msgs[i] = checkRestatingDocComments(rel, string(b))
+			}
+		})
+	}
+	for i := range paths {
+		next <- i
+	}
+	close(next)
+	wg.Wait()
+	for i := range paths {
+		if errs[i] != nil {
+			t.Fatal(errs[i])
+		}
+		for _, msg := range msgs[i] {
+			t.Error(msg)
+		}
+	}
 }
 
 func TestNoRestatingDocCommentsReplaysDeletedComments(t *testing.T) {
+	t.Parallel()
 	replays := []struct {
 		name string
 		src  string

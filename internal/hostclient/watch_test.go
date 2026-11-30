@@ -19,6 +19,7 @@ func watcher(t *testing.T, d *paseotest.Daemon) *Watcher {
 			return paseo.Dial(ctx, paseo.Target{URL: d.URL(), Token: tok, ClientID: "test"})
 		},
 		RetryEvery: 50 * time.Millisecond,
+		TurnPoll:   20 * time.Millisecond,
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -49,6 +50,7 @@ func daemon(t *testing.T) *paseotest.Daemon {
 }
 
 func TestWatcherReadsTheDaemon(t *testing.T) {
+	t.Parallel()
 	w := watcher(t, daemon(t))
 	s := eventually(t, w, "agents", func(s PaseoStatus) bool { return len(s.Agents) == 2 })
 	if !s.Connected || s.Error != "" || s.Version != "0.15.3" || s.Hostname != "host-1" || s.PID != 42 ||
@@ -74,6 +76,7 @@ func TestWatcherReadsTheDaemon(t *testing.T) {
 }
 
 func TestWatcherReportsProjectsWithoutWorkspacesAndRefreshesThem(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	project := func(name string) map[string]any {
 		return map[string]any{"projectId": "p1", "projectDisplayName": name, "projectKind": "git", "projectRootPath": "/w/files"}
@@ -93,6 +96,7 @@ func TestWatcherReportsProjectsWithoutWorkspacesAndRefreshesThem(t *testing.T) {
 }
 
 func TestAFailedProjectReadOnReconnectKeepsTheLastProjects(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	d.SetProjects(map[string]any{"projectId": "p1", "projectDisplayName": "files", "projectKind": "git", "projectRootPath": "/w/files"})
 	w := watcher(t, d)
@@ -109,6 +113,7 @@ func TestAFailedProjectReadOnReconnectKeepsTheLastProjects(t *testing.T) {
 }
 
 func TestWatcherAppliesPushedUpdatesAndSignalsThem(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	w := watcher(t, d)
 	eventually(t, w, "agents", func(s PaseoStatus) bool { return len(s.Agents) == 2 })
@@ -131,6 +136,7 @@ func TestWatcherAppliesPushedUpdatesAndSignalsThem(t *testing.T) {
 }
 
 func TestWatcherReportsADaemonThatIsDown(t *testing.T) {
+	t.Parallel()
 	w := &Watcher{Dial: func(ctx context.Context) (*paseo.Client, error) {
 		return paseo.Dial(ctx, paseo.Target{URL: "ws://127.0.0.1:1/ws", Token: tok, ClientID: "x"})
 	}, RetryEvery: 50 * time.Millisecond}
@@ -144,6 +150,7 @@ func TestWatcherReportsADaemonThatIsDown(t *testing.T) {
 }
 
 func TestWatcherReconnectsAfterTheDaemonRestarts(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	w := watcher(t, d)
 	eventually(t, w, "agents", func(s PaseoStatus) bool { return len(s.Agents) == 2 })
@@ -161,6 +168,7 @@ func TestWatcherReconnectsAfterTheDaemonRestarts(t *testing.T) {
 }
 
 func TestStatusFailureKeepsTheLastProviders(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	w := watcher(t, d)
 	first := eventually(t, w, "providers", func(s PaseoStatus) bool { return len(s.Providers) == 2 })
@@ -188,6 +196,7 @@ func drain(w *Watcher) {
 }
 
 func TestWatcherReadsTimelinesOnItsConnection(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	d.SetTimeline("a1", "ep1", paseotest.Entry(1, 1, paseotest.Message("user_message", "hi")))
 	w := watcher(t, d)
@@ -205,6 +214,7 @@ func TestWatcherReadsTimelinesOnItsConnection(t *testing.T) {
 // TestRefreshStatusSignalsOnlyAChange: re-reading the daemon's status says the snapshot changed
 // only when the status did, so an unchanged daemon sends no report.
 func TestRefreshStatusSignalsOnlyAChange(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	w := watcher(t, d)
 	eventually(t, w, "agents", func(s PaseoStatus) bool { return len(s.Agents) == 2 })
@@ -237,6 +247,7 @@ func drainChanged(w *Watcher) {
 // TestProvidersCarryTheirCatalog: each provider comes with the models (and their thinking levels)
 // and modes the daemon offers. A provider still loading, or failing, keeps the last catalog read.
 func TestProvidersCarryTheirCatalog(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	w := watcher(t, d)
 	s := eventually(t, w, "a catalog", func(s PaseoStatus) bool { return len(s.Providers) == 2 && len(s.Providers[0].Models) > 0 })

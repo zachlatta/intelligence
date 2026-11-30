@@ -752,7 +752,7 @@ func (w *Watcher) archiveAfterTurn(ctx context.Context, a WorkspaceArgs) (Comman
 		select {
 		case <-ctx.Done():
 			return CommandResult{WorkspaceID: a.WorkspaceID}, fmt.Errorf("waiting for orchestrator's turn to end: %w", ctx.Err())
-		case <-time.After(time.Second):
+		case <-time.After(w.turnPoll()):
 		}
 	}
 }
@@ -867,7 +867,7 @@ func (w *Watcher) parkAfterTurn(ctx context.Context, a ParkAgentsArgs) (CommandR
 		select {
 		case <-ctx.Done():
 			return CommandResult{WorkspaceID: a.WorkspaceID, AgentID: a.AgentID}, fmt.Errorf("waiting for run agents' turns to end: %w", ctx.Err())
-		case <-time.After(time.Second):
+		case <-time.After(w.turnPoll()):
 		}
 	}
 }
@@ -1101,4 +1101,11 @@ func (r *Runner) report(ctx context.Context, u CommandUpdate) {
 		case <-time.After(retry):
 		}
 	}
+}
+
+func (w *Watcher) turnPoll() time.Duration {
+	if w.TurnPoll > 0 {
+		return w.TurnPoll
+	}
+	return time.Second
 }

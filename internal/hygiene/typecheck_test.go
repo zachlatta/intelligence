@@ -12,6 +12,7 @@ import (
 // every tsconfig*.json project at the repository root. A project the stage does not copy fails
 // only when the image builds, so every one must be copied there.
 func TestDockerTypecheckStageCopiesEveryTSConfig(t *testing.T) {
+	t.Parallel()
 	root, err := filepath.Abs("../..")
 	if err != nil {
 		t.Fatal(err)

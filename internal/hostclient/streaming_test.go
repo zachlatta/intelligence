@@ -13,12 +13,13 @@ import (
 // A LiveFast agent flipping status (idle <-> running) flushes its report right away instead of
 // waiting for the 1s Settle window, while non-LiveFast updates still wait for Settle.
 func TestLiveFastStatusFlipSkipsSettle(t *testing.T) {
+	t.Parallel()
 	s, d := newStreamServer(t), paseotest.New(t, tok)
 	d.SetWorkspaces(paseotest.Workspace("w1", "worktree", "running"))
 	mgr := paseotest.Agent("mgr-1", "w1", "idle")
 	mgr["labels"] = map[string]any{LiveLabel: LiveFast}
 	d.SetAgents(mgr)
-	hostRig(t, s, d, func(c *Client) {
+	b := hostRig(t, s, d, func(c *Client) {
 		c.Settle = 2 * time.Second
 		c.LiveEvery = time.Hour
 		c.DiffEvery = time.Hour
@@ -41,7 +42,16 @@ func TestLiveFastStatusFlipSkipsSettle(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
-	waitReport("idle")
+	// Wait for the connect report and the daemon's first read, not for a report of that read: it
+	// sits out the 2s Settle. The flip then lands mid-settle, and must cut it short.
+	eventually(t, b.Watcher, "mgr-1 idle", func(st PaseoStatus) bool {
+		return len(st.Agents) == 1 && st.Agents[0].Status == "idle"
+	})
+	for dl := time.Now().Add(5 * time.Second); len(s.frames(ReportFrame)) == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(dl) {
+			t.Fatal("no connect report")
+		}
+	}
 
 	start := time.Now()
 	running := paseotest.Agent("mgr-1", "w1", "running")
@@ -56,6 +66,7 @@ func TestLiveFastStatusFlipSkipsSettle(t *testing.T) {
 // agent_stream timeline events for a LiveFast agent with contiguous seq push straight to the
 // server without issuing an extra fetch_agent_timeline_request RPC.
 func TestLiveFastAgentStreamPushesDeltaWithoutRefetch(t *testing.T) {
+	t.Parallel()
 	s, d := newStreamServer(t), paseotest.New(t, tok)
 	d.SetWorkspaces(paseotest.Workspace("w1", "worktree", "running"))
 	mgr := paseotest.Agent("g1", "w1", "running")
@@ -92,6 +103,7 @@ func TestLiveFastAgentStreamPushesDeltaWithoutRefetch(t *testing.T) {
 	}
 	waitFor("initial transcript", func() bool { return hasSeq(1) })
 	waitFor("timeline subscription", func() bool { return len(d.TimelineSubscriptions()) == 1 })
+	quietReports(t, s, 100*time.Millisecond) // each report syncs transcripts, which fetches
 
 	fetchesBefore := len(d.Requests("fetch_agent_timeline_request"))
 	d.Stream("g1", 2, paseotest.Message("assistant_message", "streamed directly"))
@@ -102,6 +114,7 @@ func TestLiveFastAgentStreamPushesDeltaWithoutRefetch(t *testing.T) {
 }
 
 func TestDiffSyncDefaultFallbackIs30SecondsAndTriggersOnFileEdit(t *testing.T) {
+	t.Parallel()
 	if !itemMayEditFiles([]byte(`{"type":"tool_call","name":"Edit","detail":{"type":"edit","filePath":"a.go"}}`)) {
 		t.Error("expected edit tool_call to trigger diff sync")
 	}
@@ -119,6 +132,7 @@ func TestDiffSyncDefaultFallbackIs30SecondsAndTriggersOnFileEdit(t *testing.T) {
 // M1: PushStreamEvent merges consecutive assistant_message/reasoning chunks into one entry at
 // the same seq_start and merges tool_call updates by callId, reconciling cleanly with Sync.
 func TestPushStreamEventMergesChunksAndToolCalls(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	at := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
 	msg := func(kind, text string) json.RawMessage {

@@ -11,6 +11,7 @@ import (
 // The repository is public: none of its files may carry a private address, tailnet name,
 // home-directory path, personal email or credential.
 func TestRepositoryIsClean(t *testing.T) {
+	t.Parallel()
 	root, err := filepath.Abs("../..")
 	if err != nil {
 		t.Fatal(err)
@@ -29,6 +30,7 @@ func TestRepositoryIsClean(t *testing.T) {
 
 // Samples are built by concatenation so this file does not trip its own check.
 func TestScanFlags(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ rule, text string }{
 		{"private-ip", "listen on 10.1" + ".2.3:80"},
 		{"private-ip", "host 172.20" + ".0.5"},
@@ -54,6 +56,7 @@ func TestScanFlags(t *testing.T) {
 }
 
 func TestScanAllows(t *testing.T) {
+	t.Parallel()
 	for _, text := range []string{
 		"listen 0.0.0.0:8080 and 127.0.0.1:5432",
 		"documentation addresses 192.0.2.9, 198.51.100.7 and 203.0.113.1",
@@ -71,6 +74,7 @@ func TestScanAllows(t *testing.T) {
 }
 
 func TestScanReportsLine(t *testing.T) {
+	t.Parallel()
 	got := Scan("a/b.go", []byte("ok\nok\nssh /home"+"/zach\n"))
 	if len(got) != 1 || got[0].Line != 3 || !strings.Contains(got[0].String(), "a/b.go:3") {
 		t.Fatalf("got %v", got)
@@ -78,6 +82,7 @@ func TestScanReportsLine(t *testing.T) {
 }
 
 func TestScanTreeSkipsIgnoredAndBinary(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	bad := []byte("/home" + "/zach\n")
 	// node_modules: the git-ignored typecheck toolchain (bun install), third-party files
@@ -100,6 +105,7 @@ func TestScanTreeSkipsIgnoredAndBinary(t *testing.T) {
 // file, would put reports, metrics or exports on a public GitHub. The image build
 // has no .git (.dockerignore), so this check runs in make test and CI.
 func TestRepositoryTracksNoAgentOutput(t *testing.T) {
+	t.Parallel()
 	root, err := filepath.Abs("../..")
 	if err != nil {
 		t.Fatal(err)
@@ -117,6 +123,7 @@ func TestRepositoryTracksNoAgentOutput(t *testing.T) {
 }
 
 func TestTrackedOutputFlagsWorkScratchAndDataFiles(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("no git")
 	}
@@ -153,6 +160,7 @@ func TestTrackedOutputFlagsWorkScratchAndDataFiles(t *testing.T) {
 
 // A file committed and deleted again before a push is still published with that push's history.
 func TestOutgoingOutputFindsFilesAddedThenDeleted(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("no git")
 	}
@@ -196,6 +204,7 @@ func TestOutgoingOutputFindsFilesAddedThenDeleted(t *testing.T) {
 
 // This branch's commits not yet on origin/main add no agent output, even ones deleted later.
 func TestOutgoingCommitsAddNoAgentOutput(t *testing.T) {
+	t.Parallel()
 	root, err := filepath.Abs("../..")
 	if err != nil {
 		t.Fatal(err)
@@ -215,6 +224,7 @@ func TestOutgoingCommitsAddNoAgentOutput(t *testing.T) {
 // git log leaves merge commits' diffs out unless asked, so a report added while resolving a merge
 // and deleted afterwards would escape a check that reads only ordinary commits.
 func TestOutgoingOutputFindsFilesAddedInAMergeThenDeleted(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("no git")
 	}
