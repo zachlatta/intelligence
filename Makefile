@@ -4,8 +4,17 @@
 # cache hits consistently across targets and worktrees (-trimpath). go vet runs right before go
 # test, so -vet=off avoids repeating it. GORACE=atexit_sleep_ms=0 removes TSan's 1s exit sleep
 # per binary.
-GO_TEST_ENV := GORACE=atexit_sleep_ms=0
-GO_TEST_FLAGS := -race -trimpath -vet=off -ldflags='-s -w' -p 8 -parallel 16 -timeout=30m
+#
+# Memory bounds (GOGC=50 GOMEMLIMIT=384MiB -p 6 -parallel 12) keep -race TSan shadow memory and
+# Go heaps bounded for two concurrent host-wide leases (scripts/with-test-capacity). Measured on
+# a 16-core host for cold `go test -race -count=1 ./...`:
+#   unbounded (-p 8 -parallel 16):                    1785 MiB peak Go RSS
+#   GOGC=50 GOMEMLIMIT=384MiB -p 8 -parallel 16:      1465 MiB peak Go RSS
+#   GOGC=50 GOMEMLIMIT=384MiB -p 6 -parallel 12:      1287 MiB peak Go RSS (fastest, ~32s @ load 25)
+# Combined with the shared warm Postgres container (~1.6 GiB, bounded by dbtest stale-hash GC),
+# two concurrent suites stay around ~4.2 GiB total RSS.
+GO_TEST_ENV := GORACE=atexit_sleep_ms=0 GOGC=50 GOMEMLIMIT=384MiB
+GO_TEST_FLAGS := -race -trimpath -vet=off -ldflags='-s -w' -p 6 -parallel 12 -timeout=30m
 
 # Repo-wide walk checks live behind the lint build tag so editing a single package does not bust
 # unrelated packages in go test ./..., while make lint / make test / CI still run every check.
