@@ -72,13 +72,6 @@
             android:layout_marginTop="8dp"
             android:text="@string/reconnect_stream" />
 
-        <Button
-            android:id="@+id/btn_test_bubble"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="@string/test_bubble" />
-
         <TextView
             android:id="@+id/text_feedback"
             android:layout_width="match_parent"

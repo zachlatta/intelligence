@@ -42,7 +42,7 @@ type Message struct {
 	Tag   string `json:"tag,omitempty"`
 	// SuppressAndroidBrowserIfSSE suppresses delivery to Android browser Web Push subscriptions
 	// when an Android native SSE client is actively connected with suppression enabled.
-	// Only notifications also emitted to notification_events set this to true; non-bubble alerts
+	// Only notifications also emitted to notification_events set this to true; other alerts
 	// (such as hostwatch alerts or account Web Push tests) leave it false.
 	SuppressAndroidBrowserIfSSE bool `json:"-"`
 }

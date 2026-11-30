@@ -16,7 +16,7 @@ import (
 const StreamClientFreshTTL = 2 * time.Minute
 
 // NotificationEvent is a single event written to notification_events and streamed over SSE to
-// native clients such as the Intelligence Android app (for Android Bubbles).
+// native clients such as the Intelligence Android app (shown as standard Android notifications).
 type NotificationEvent struct {
 	ID                int64     `json:"id"`
 	Kind              string    `json:"kind"`

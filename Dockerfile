@@ -20,9 +20,9 @@ WORKDIR /src
 COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile --ignore-scripts
 COPY tsconfig.json tsconfig.sw.json tsconfig.strict.json ./
-COPY scripts/typecheck.mjs scripts/
+COPY scripts/typecheck.mjs scripts/build-web.mjs scripts/
 COPY internal/web internal/web
-RUN bun scripts/typecheck.mjs && touch /typecheck-passed
+RUN bun scripts/typecheck.mjs && bun scripts/build-web.mjs --check && touch /typecheck-passed
 
 # Every test passes, the read-only SQL contract with them, against a throwaway Postgres 18,
 # before an image exists: a failure fails the build, so Coolify never deploys it.

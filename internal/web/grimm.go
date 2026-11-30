@@ -55,7 +55,7 @@ func (a *app) grimmRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /grimm.css", grimmStyle)
 	mux.HandleFunc("GET /grimm_host.js", grimmHostScript)
 	mux.HandleFunc("GET /grimm_host.css", grimmHostStyle)
-	// The bare path has no page of its own; old test bubbles and hand-typed links land home.
+	// The bare path has no page of its own; old notification links and hand-typed links land home.
 	mux.Handle("GET /grimm", http.RedirectHandler("/", http.StatusSeeOther))
 	mux.Handle("GET /grimm/{$}", http.RedirectHandler("/", http.StatusSeeOther))
 	mux.HandleFunc("GET /grimm/{id}", a.page(func(v viewer) http.HandlerFunc { return a.grimmPage(v) }))

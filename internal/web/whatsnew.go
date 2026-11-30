@@ -18,7 +18,7 @@ import (
 //go:embed whatsnew.html
 var whatsNewHTML string
 
-//go:embed whatsnew.js
+//go:embed dist/whatsnew.js
 var whatsNewJS []byte
 
 var (
