@@ -796,10 +796,10 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 		if host == "" {
 			return bad("this workflow does not say which host it runs on: pick one in its editor, and save")
 		}
+		if explicitRepo != "" && d.Project.Mode == ProjectMap {
+			return bad("mapped project workflows do not accept an explicit repo")
+		}
 		if auto {
-			if explicitRepo != "" && d.Project.Mode == ProjectMap {
-				return bad("mapped project workflows do not accept an explicit repo")
-			}
 			// Placed: the first connected, available host with the repository and room.
 			if host, err = e.placeNewRun(ctx, tx, account, d, workflowID, input, explicitRepo, d.EffectivePriority(), len(deps) > 0); err != nil {
 				return err
@@ -816,9 +816,6 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 		priority := d.EffectivePriority()
 		answerExpected := apiActorFrom(ctx).KeyID == "" && (d.Trigger == TriggerEmail || d.Trigger == TriggerVoiceMemo)
 
-		if explicitRepo != "" && d.Project.Mode == ProjectMap {
-			return bad("mapped project workflows do not accept an explicit repo")
-		}
 		if len(deps) > 0 {
 			// Dependent runs defer host repository/tree validation and capacity admission until
 			// dependencies are satisfied, so they never fail prematurely or hold capacity slots.

@@ -949,11 +949,12 @@ answered back into the queue) in place: the same run, the same approved proposal
 (`workflow_proposals.started_run_id` is unchanged), its place in the old host's queue released in
 the same transaction, holding both hosts' queue locks in name order before the run's row. It
 joins the new host's queue in the place its age gives it, with its memory estimate recomputed for
-that host. The target must be one of the account's hosts that reports the run's repository (its fixed
-directory, the repository it asked for even before its project is selected, its selected one, or
-for a run still waiting on dependencies what its release will check; 400 otherwise); moving to its own host answers 409, unless it was `auto` (then it stays there for
-good). A run that has started answers 409: running runs never move. Moving a run therefore never
-makes a second proposal or run. Every host change is a `moved` event and a row of
+that host. The target must be one of the account's hosts that reports the run's repository (its
+fixed directory, the repository it asked for even before its project is selected, its selected
+one, or for a run still waiting on dependencies what its release will check; 400 otherwise);
+moving to its own host answers 409, unless it was `auto` (then it stays there for good). A run
+that has started answers 409: running runs never move. Moving a run therefore never makes a
+second proposal or run. Every host change is a `moved` event and a row of
 `workflow_run_host_moves` (`from_host`, `to_host`, `kind`: `move` by hand or Grimm, `auto` by the
 queue for a run on host auto, `replace` after a long wait, below, and `reason`);
 `workflow_runs.moved_at`, `host_moves` and `replaced_at` sum them up.
