@@ -2563,11 +2563,19 @@ review gate would otherwise send back. Each one prints the file (and line, and c
 and the fix. It exits 1 when any check fails, and 2 when it cannot run, for example with no
 `origin/main` (run `git fetch origin main`).
 
+It first fetches `origin main` (15 seconds at most, never prompting; `-fetch=false` skips it), since
+a migration goes out of order only against one that landed after the branch last fetched. When the
+fetch fails, it says why and how old the local `origin/main` is (`WARN base`), and compares with
+that ref. The commit hooks never fetch.
+
 - **private**: every line an outgoing commit adds, every outgoing commit message, and every
   uncommitted or untracked file, against `internal/hygiene`'s rules, plus private strings: this
-  host's own name, and each line of `~/.config/intelligence/private-strings` (or the file
-  `PREFLIGHT_PRIVATE_STRINGS` names), such as other hosts' names. That file stays outside the
-  repository. A merge counts only lines neither parent had, so lines merged from `main` are not
+  host's own name; every host in its account, by fleet name and machine hostname (and that
+  hostname's first label), which the server sends in each stream's hello and the host client
+  writes to `~/.config/intelligence/fleet-hosts`, so a host that has connected needs no setup;
+  and each line of `~/.config/intelligence/private-strings` (or the file
+  `PREFLIGHT_PRIVATE_STRINGS` names), a person's own, which nothing writes. Both files stay
+  outside the repository. A merge counts only lines neither parent had, so lines merged from `main` are not
   flagged again. It also flags agent output or data files that an outgoing commit adds.
   A line that a later commit removes is still published by the push, so the fix is to rewrite the
   commit.

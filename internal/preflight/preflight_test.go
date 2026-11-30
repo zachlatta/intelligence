@@ -464,3 +464,63 @@ func TestWriteReportsFileReasonAndFix(t *testing.T) {
 		}
 	}
 }
+
+// remoteRepo is a clone of a bare origin, and a second clone that pushes to origin's main as
+// other branches landing would.
+func remoteRepo(t *testing.T) (local, other *repo) {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	seed := newRepo(t)
+	seed.git("checkout", "-q", "main") // origin's HEAD, so clones start on main
+	origin := filepath.Join(t.TempDir(), "origin.git")
+	seed.git("clone", "-q", "--bare", seed.root, origin)
+	clone := func() *repo {
+		r := &repo{t: t, root: filepath.Join(t.TempDir(), "clone")}
+		(&repo{t: t, root: filepath.Dir(r.root)}).git("clone", "-q", origin, r.root)
+		return r
+	}
+	local, other = clone(), clone()
+	local.git("checkout", "-q", "-b", "feature")
+	return local, other
+}
+
+// A migration written while main had nothing newer goes out of order when main gains a newer one
+// after the branch last fetched: only a fresh origin/main shows it, so preflight fetches.
+func TestMigrationsCatchesOneLandedOnMainSinceTheLastFetch(t *testing.T) {
+	local, other := remoteRepo(t)
+	local.write("internal/db/migrations/20261125T0800_gadgets.sql", "SELECT 1;\n")
+	local.commit("add gadgets")
+	other.write("internal/db/migrations/20261126T0900_sprockets.sql", "SELECT 1;\n")
+	other.commit("land sprockets")
+	other.git("push", "-q", "origin", "main")
+
+	stale := local.opts()
+	stale.NoFetch = true
+	wantOK(t, run(t, stale), CheckMigrations) // what a stale ref misses
+
+	res := run(t, local.opts())
+	wantProblem(t, res, CheckMigrations, "20261125T0800_gadgets.sql", "20261126T0900_sprockets.sql")
+	if c := check(t, res, CheckBase); c.Status != OK || !strings.Contains(c.Note, "fetched") {
+		t.Errorf("base = %+v, want fetched", c)
+	}
+}
+
+// Offline, preflight still runs, on the local origin/main, and says how old that is.
+func TestBaseReportsAFailedFetchAndTheRefsAge(t *testing.T) {
+	local, _ := remoteRepo(t)
+	local.git("remote", "set-url", "origin", filepath.Join(t.TempDir(), "missing.git"))
+	var out bytes.Buffer
+	res := run(t, local.opts())
+	c := check(t, res, CheckBase)
+	if c.Status != Warn || !strings.Contains(c.Note, "could not fetch") || !strings.Contains(c.Note, "ago") {
+		t.Errorf("base = %+v, want a warning with the ref's age", c)
+	}
+	if Write(&out, res) {
+		t.Errorf("a failed fetch alone fails preflight:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "WARN base") {
+		t.Errorf("output lacks the warning:\n%s", out.String())
+	}
+}

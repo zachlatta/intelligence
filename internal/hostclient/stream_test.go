@@ -28,6 +28,7 @@ type streamServer struct {
 	stall  bool                // after the hello, stop reading (and so answering pings), as a hung server does
 	async  bool                // answer each frame on its own goroutine, so a slow answer holds up no other
 	answer func(f Frame) Frame // the ack for a host frame; nil never acks
+	hosts  []string            // the hello's account hosts
 }
 
 func newStreamServer(t *testing.T) *streamServer {
@@ -61,7 +62,7 @@ func newStreamServer(t *testing.T) *streamServer {
 		s.mu.Unlock()
 		ctx := r.Context()
 		WriteFrame(ctx, c, Frame{Type: HelloFrame, Hello: &Hello{
-			Cursors: map[string]TranscriptCursor{"a1": {Epoch: "e1", LastSeqStart: 4, LastSeqEnd: 5}}}})
+			Cursors: map[string]TranscriptCursor{"a1": {Epoch: "e1", LastSeqStart: 4, LastSeqEnd: 5}}, Hosts: s.hosts}})
 		s.mu.Lock()
 		stall := s.stall
 		s.mu.Unlock()

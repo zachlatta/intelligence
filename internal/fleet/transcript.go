@@ -204,3 +204,20 @@ func (r *Registry) TranscriptEntry(ctx context.Context, host, agentID string, se
 	e.At, e.Item = deref(at), json.RawMessage(item)
 	return e, err
 }
+
+// AccountHostNames are the names of the hosts in host's account, fleet names and the machine
+// hostnames they last reported, sorted: the stream's hello gives them to the host for preflight,
+// which keeps them out of a public repository.
+func (r *Registry) AccountHostNames(ctx context.Context, host string) ([]string, error) {
+	rows, err := r.p.Query(ctx, `SELECT DISTINCT n.name
+		FROM host_keys me
+		JOIN host_keys k ON k.account_id = me.account_id
+		LEFT JOIN hosts h ON h.name = k.host
+		CROSS JOIN LATERAL (VALUES (k.host), (h.hostname)) AS n(name)
+		WHERE me.host = $1 AND coalesce(n.name, '') <> ''
+		ORDER BY n.name`, host)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}

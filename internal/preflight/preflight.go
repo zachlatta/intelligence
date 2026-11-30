@@ -41,10 +41,12 @@ const (
 	CheckWhatsNew   = "whats-new"
 	CheckMigrations = "migrations"
 	CheckBundle     = "bundle"
+	CheckBase       = "base" // how fresh the base preflight compares with is
 
 	OK   = "ok"
 	Fail = "fail"
 	Skip = "skip"
+	Warn = "warn" // something to know that is no problem to fix: preflight still passes
 
 	HookPreCommit = "pre-commit"
 	HookCommitMsg = "commit-msg"
@@ -56,6 +58,10 @@ type Options struct {
 	Base    string   // what the branch is pushed onto; default origin/main
 	Private []string // literal strings that must not be published, matched as whole words, any case
 	Bun     string   // bun's path for the bundle check: "" looks it up on PATH, "-" has none
+	// NoFetch compares with the local base ref as it is. By default Run first fetches the base
+	// (origin/main from origin's main), since a migration only goes out of order against one that
+	// landed after the branch last fetched.
+	NoFetch bool
 	Now     func() time.Time
 }
 
@@ -89,6 +95,7 @@ func (o *Options) defaults() {
 func Run(ctx context.Context, o Options) ([]Result, error) {
 	o.defaults()
 	g := gitRunner{ctx: ctx, root: o.Root}
+	base := fetchBase(ctx, g, o)
 	if _, err := g.run("rev-parse", "--verify", "-q", o.Base+"^{commit}"); err != nil {
 		return nil, fmt.Errorf("no %s to compare against: run `git fetch origin main` (or pass -base)", o.Base)
 	}
@@ -117,7 +124,82 @@ func Run(ctx context.Context, o Options) ([]Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	return []Result{private, whatsNew, migrations, checkBundle(ctx, o, changed)}, nil
+	return []Result{base, private, whatsNew, migrations, checkBundle(ctx, o, changed)}, nil
+}
+
+// fetchTimeout bounds the base's fetch: preflight runs in seconds, offline too.
+const fetchTimeout = 15 * time.Second
+
+// fetchBase brings o.Base (remote/branch) up to date from its remote, and says how that went: a
+// base that could not be fetched is compared with as it is, with its age, so a stale one shows.
+func fetchBase(ctx context.Context, g gitRunner, o Options) Result {
+	res := Result{Check: CheckBase, Status: OK}
+	if o.NoFetch {
+		res.Status, res.Note = Skip, "not fetched (-fetch=false): comparing with the local "+o.Base+refAge(g, o)
+		return res
+	}
+	remote, branch, ok := strings.Cut(o.Base, "/")
+	if !ok || branch == "" {
+		res.Status, res.Note = Skip, o.Base+" is not a remote branch: not fetched"
+		return res
+	}
+	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "-C", g.root, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", remote,
+		"+refs/heads/"+branch+":refs/remotes/"+o.Base)
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_SSH_COMMAND=ssh -o BatchMode=yes")
+	cmd.WaitDelay = time.Second
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		why := strings.TrimSpace(string(out))
+		if ctx.Err() != nil {
+			why = fmt.Sprintf("no answer within %s", fetchTimeout)
+		}
+		if i := strings.IndexByte(why, '\n'); i >= 0 {
+			why = why[:i]
+		}
+		if why == "" {
+			why = err.Error()
+		}
+		res.Status = Warn
+		res.Note = fmt.Sprintf("could not fetch %s from %s (%s): comparing with the local %s%s; "+
+			"a migration that landed since then is not checked", branch, remote, why, o.Base, refAge(g, o))
+		return res
+	}
+	res.Note = "fetched " + o.Base
+	return res
+}
+
+// refAge says when the local base ref last changed (its reflog), as ", updated 3h ago".
+func refAge(g gitRunner, o Options) string {
+	var at time.Time
+	out, err := g.run("log", "-g", "-1", "--format=%ct", "refs/remotes/"+o.Base, "--")
+	if secs, perr := strconv.ParseInt(strings.TrimSpace(out), 10, 64); err == nil && perr == nil {
+		at = time.Unix(secs, 0)
+	} else if common, err := g.run("rev-parse", "--path-format=absolute", "--git-common-dir"); err == nil {
+		// no reflog (a clone writes none): the ref file's time, the last fetch's, or packed refs'
+		dir := strings.TrimSpace(common)
+		for _, f := range []string{filepath.Join("refs", "remotes", filepath.FromSlash(o.Base)), "FETCH_HEAD", "packed-refs"} {
+			if info, err := os.Stat(filepath.Join(dir, f)); err == nil {
+				at = info.ModTime()
+				break
+			}
+		}
+	}
+	if at.IsZero() {
+		return ", which has no record of when it was last fetched"
+	}
+	age := o.Now().Sub(at)
+	switch {
+	case age < time.Minute:
+		return ", updated under a minute ago"
+	case age < time.Hour:
+		return fmt.Sprintf(", updated %dm ago", int(age.Minutes()))
+	case age < 48*time.Hour:
+		return fmt.Sprintf(", updated %dh ago", int(age.Hours()))
+	default:
+		return fmt.Sprintf(", updated %d days ago", int(age.Hours()/24))
+	}
 }
 
 // Hook runs the private check on what a commit is about to record: the staged changes
@@ -199,6 +281,8 @@ func Write(w io.Writer, results []Result) (failed bool) {
 			}
 		case Skip:
 			fmt.Fprintf(w, "skip %s: %s\n", r.Check, r.Note)
+		case Warn:
+			fmt.Fprintf(w, "WARN %s: %s\n", r.Check, r.Note)
 		default:
 			if r.Note != "" {
 				fmt.Fprintf(w, "ok   %s: %s\n", r.Check, r.Note)
