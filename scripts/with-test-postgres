@@ -4,7 +4,16 @@
 #
 # By default, reuses a warm tmpfs-backed container (intelligence-test-pg-warm on 127.0.0.1:15432)
 # so repeated runs skip Postgres startup and share pre-migrated dbtest slots.
-# Set INTELLIGENCE_TEST_PG_EPHEMERAL=1 for a one-shot container removed on exit.
+# Earlier (before slot reuse), keeping cloned test databases on tmpfs risked pinning gigabytes of
+# RAM because every test cloned an un-reused database. With dbtest's warm slot pool, each active
+# migration hash reuses ~16-24 slots (~350 MiB total) and dbtest automatically garbage-collects
+# idle databases/roles from stale migration hashes (sparing any hash with active locks or
+# connections). A periodic health check below also recycles the container if pg_isready fails or
+# tmpfs reaches >=90% with no active test sessions.
+#
+# Set INTELLIGENCE_TEST_PG_EPHEMERAL=1 for a one-shot container removed on exit (e.g. CI).
+# Set INTELLIGENCE_TEST_PG_RESET=1 to force recreating the warm container.
+# Logins still use SCRAM-SHA-256 with real passwords, but with one hash iteration instead of 4096.
 set -euo pipefail
 if [ "${INTELLIGENCE_TEST_CAPACITY_HELD:-}" != 1 ]; then
   exec scripts/with-test-capacity "$0" "$@"
@@ -53,16 +62,33 @@ runtime_dir="${XDG_RUNTIME_DIR:-/tmp}"
 ready_file="${runtime_dir}/${name}.ready"
 lock_file="${runtime_dir}/${name}.lock"
 
-# Fast path (<1ms, zero docker forks): warm container is already listening.
-if [ -f "$ready_file" ] && (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
-  exec "$@"
+# Fast path (<1ms, zero docker forks): warm container was verified healthy recently and is listening.
+if [ "${INTELLIGENCE_TEST_PG_RESET:-0}" != 1 ] && [ -f "$ready_file" ]; then
+  ready_age=$(( $(date +%s) - $(stat -c %Y "$ready_file" 2>/dev/null || echo 0) ))
+  if [ "$ready_age" -lt 300 ] && (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
+    exec "$@"
+  fi
 fi
 
-# Cold start: serialize container creation across concurrent invocations.
+# Cold start or periodic (5m) health/tmpfs check: serialize container lifecycle across invocations.
 (
   flock -x 9
+  need_recreate=0
   running=$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null || true)
-  if [ "$running" != "true" ]; then
+  if [ "${INTELLIGENCE_TEST_PG_RESET:-0}" = 1 ] || [ "$running" != "true" ]; then
+    need_recreate=1
+  elif ! docker exec "$name" pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; then
+    need_recreate=1
+  else
+    used_pct=$(docker exec "$name" df -P /var/lib/postgresql/18/docker 2>/dev/null | awk 'NR==2 {sub(/%/, "", $5); print $5}')
+    if [ -n "$used_pct" ] && [ "$used_pct" -ge 90 ]; then
+      active_conns=$(docker exec "$name" psql -U postgres -tAc "SELECT count(*) FROM pg_stat_activity WHERE datname LIKE 'tmpl_%' OR datname LIKE 's_%'" 2>/dev/null || echo 1)
+      if [ "${active_conns:-1}" = "0" ]; then
+        need_recreate=1
+      fi
+    fi
+  fi
+  if [ "$need_recreate" = 1 ]; then
     rm -f "$ready_file"
     docker rm -f "$name" >/dev/null 2>&1 || true
     docker run -d --rm --name "$name" \
@@ -76,10 +102,8 @@ fi
       sleep 0.05
     done
     docker exec "$name" pg_isready -U postgres -h 127.0.0.1 >/dev/null
-    touch "$ready_file"
-  else
-    touch "$ready_file"
   fi
+  touch "$ready_file"
 ) 9>"$lock_file"
 
 exec "$@"

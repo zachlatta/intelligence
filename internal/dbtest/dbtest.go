@@ -193,16 +193,12 @@ func getSlotPool(base string) (*slotPool, error) {
 		defaultPool.closeAll()
 	}
 	hash := db.MigrationHash()
-	h64 := fnv.New64a()
-	_, _ = h64.Write([]byte("dbtest-tmpl-" + hash))
-	h32 := fnv.New32a()
-	_, _ = h32.Write([]byte("dbtest-slot-" + hash))
 	sp := &slotPool{
 		base:        base,
 		hash:        hash,
 		tmplName:    "tmpl_" + hash,
-		tmplLockKey: int64(h64.Sum64() & 0x7fffffffffffffff),
-		slotClass:   int32(h32.Sum32() & 0x7fffffff),
+		tmplLockKey: tmplLockKeyFor(hash),
+		slotClass:   slotClassFor(hash),
 		byName:      make(map[string]*slot),
 		byReadonly:  make(map[*pgxpool.Pool]*slot),
 	}
@@ -210,6 +206,21 @@ func getSlotPool(base string) (*slotPool, error) {
 	db.SetAccountPoolCache(sp)
 	return sp, nil
 }
+
+func tmplLockKeyFor(hash string) int64 {
+	h64 := fnv.New64a()
+	_, _ = h64.Write([]byte("dbtest-tmpl-" + hash))
+	return int64(h64.Sum64() & 0x7fffffffffffffff)
+}
+
+func slotClassFor(hash string) int32 {
+	h32 := fnv.New32a()
+	_, _ = h32.Write([]byte("dbtest-slot-" + hash))
+	return int32(h32.Sum32() & 0x7fffffff)
+}
+
+// gcLockKey serializes stale-hash garbage collection across concurrent test binaries.
+const gcLockKey int64 = 0x6462746573746763 // "dbtestgc"
 
 func closeDefaultPool() {
 	db.SetAccountPoolCache(nil)
@@ -280,6 +291,7 @@ type slotPool struct {
 	adminMu   sync.Mutex
 	admin     *pgx.Conn
 	tmplReady bool
+	gcDone    bool
 	nextHint  int32
 
 	resetSQLMu sync.Mutex
@@ -337,6 +349,10 @@ func (sp *slotPool) adminConnLocked(ctx context.Context) (*pgx.Conn, error) {
 }
 
 func (sp *slotPool) ensureTemplateLocked(ctx context.Context, admin *pgx.Conn) error {
+	if !sp.gcDone {
+		sp.gcDone = true
+		_, _ = gcStaleHashes(ctx, admin, sp.hash)
+	}
 	if sp.tmplReady {
 		return nil
 	}
@@ -399,6 +415,120 @@ func (sp *slotPool) ensureTemplateLocked(ctx context.Context, admin *pgx.Conn) e
 	}
 	sp.tmplReady = true
 	return nil
+}
+
+// extractMigrationHash returns the 12-hex-char migration hash embedded in a dbtest template
+// ("tmpl_<hash>") or slot ("s_<hash>_<id>") database name, or "" for any other database.
+func extractMigrationHash(datname string) string {
+	if h, ok := strings.CutPrefix(datname, "tmpl_"); ok {
+		if isHex12(h) {
+			return h
+		}
+		return ""
+	}
+	if rest, ok := strings.CutPrefix(datname, "s_"); ok {
+		if h, _, ok := strings.Cut(rest, "_"); ok && isHex12(h) {
+			return h
+		}
+	}
+	return ""
+}
+
+func isHex12(s string) bool {
+	if len(s) != 12 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// gcStaleHashes drops template and slot databases (and their read-only/account roles) belonging
+// to migration hashes other than keepHash, skipping any hash that holds a template/slot advisory
+// lock or has an active connection so concurrent worktrees on other branches are never disrupted.
+func gcStaleHashes(ctx context.Context, admin *pgx.Conn, keepHash string) (int, error) {
+	var locked bool
+	if err := admin.QueryRow(ctx, "SELECT pg_try_advisory_lock($1)", gcLockKey).Scan(&locked); err != nil {
+		return 0, err
+	}
+	if !locked {
+		return 0, nil
+	}
+	defer admin.Exec(context.Background(), "SELECT pg_advisory_unlock($1)", gcLockKey) //nolint:errcheck
+
+	rows, err := admin.Query(ctx, `SELECT datname FROM pg_database WHERE datname LIKE 'tmpl_%' OR datname LIKE 's_%'`)
+	if err != nil {
+		return 0, err
+	}
+	names, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return 0, err
+	}
+	byHash := make(map[string][]string)
+	for _, name := range names {
+		h := extractMigrationHash(name)
+		if h == "" || h == keepHash {
+			continue
+		}
+		byHash[h] = append(byHash[h], name)
+	}
+	dropped := 0
+	for h, dbs := range byHash {
+		tmplKey := tmplLockKeyFor(h)
+		var gotTmpl bool
+		if err := admin.QueryRow(ctx, "SELECT pg_try_advisory_lock($1)", tmplKey).Scan(&gotTmpl); err != nil || !gotTmpl {
+			continue
+		}
+		var inUse bool
+		if err := admin.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM pg_locks
+				WHERE locktype = 'advisory' AND objsubid = 2 AND classid = $1::oid
+			) OR EXISTS (
+				SELECT 1 FROM pg_stat_activity
+				WHERE datname = $2 OR starts_with(datname, $3)
+			)`, slotClassFor(h), "tmpl_"+h, "s_"+h+"_").Scan(&inUse); err != nil || inUse {
+			_, _ = admin.Exec(context.Background(), "SELECT pg_advisory_unlock($1)", tmplKey)
+			continue
+		}
+		// Drop slots before the template so template references never block DROP DATABASE.
+		allDropped := true
+		for _, dbName := range dbs {
+			if strings.HasPrefix(dbName, "tmpl_") {
+				continue
+			}
+			if _, err := admin.Exec(ctx, "DROP DATABASE IF EXISTS "+pgx.Identifier{dbName}.Sanitize()); err != nil {
+				allDropped = false
+			} else {
+				dropped++
+			}
+		}
+		for _, dbName := range dbs {
+			if !strings.HasPrefix(dbName, "tmpl_") {
+				continue
+			}
+			if _, err := admin.Exec(ctx, "DROP DATABASE IF EXISTS "+pgx.Identifier{dbName}.Sanitize()); err != nil {
+				allDropped = false
+			} else {
+				dropped++
+			}
+		}
+		if allDropped {
+			// Drop account roles first, then slot read-only roles (since account roles are members).
+			if rrows, err := admin.Query(ctx, "SELECT rolname FROM pg_roles WHERE starts_with(rolname, $1) ORDER BY length(rolname) DESC", "ro_"+h+"_"); err == nil {
+				roles, _ := pgx.CollectRows(rrows, pgx.RowTo[string])
+				for _, r := range roles {
+					_, _ = admin.Exec(ctx, "DROP ROLE IF EXISTS "+pgx.Identifier{r}.Sanitize())
+				}
+			}
+		}
+		_, _ = admin.Exec(context.Background(), "SELECT pg_advisory_unlock($1)", tmplKey)
+	}
+	return dropped, nil
 }
 
 // inspectTemplateMeta returns "empty1,empty2,...|seeded1,seeded2,..." for all public base tables

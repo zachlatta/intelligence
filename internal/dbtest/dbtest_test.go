@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/zachlatta/intelligence/internal/db"
 )
 
@@ -245,4 +246,94 @@ func TestSlotIsolationPreventsLeaks(t *testing.T) {
 			t.Errorf("index leaked across slot reuse")
 		}
 	})
+}
+
+// TestGCStaleHashesDropsIdleAndSparesActive verifies that gcStaleHashes drops template/slot
+// databases and roles belonging to idle stale migration hashes while sparing hashes that hold
+// a slot advisory lock or have an active connection.
+func TestGCStaleHashesDropsIdleAndSparesActive(t *testing.T) {
+	t.Parallel()
+	base := os.Getenv("TEST_DATABASE_URL")
+	if base == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	admin, err := pgx.Connect(ctx, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close(ctx)
+
+	// Two synthetic 12-hex-char hashes distinct from db.MigrationHash().
+	idleHash := "deadbeef0001"
+	busyHash := "deadbeef0002"
+	if idleHash == db.MigrationHash() || busyHash == db.MigrationHash() {
+		t.Fatal("synthetic test hash collided with MigrationHash")
+	}
+
+	// Create idle stale hash DBs + roles.
+	for _, sql := range []string{
+		"CREATE DATABASE tmpl_" + idleHash,
+		"CREATE DATABASE s_" + idleHash + "_0",
+		"CREATE ROLE ro_" + idleHash + "_0 LOGIN",
+		"CREATE ROLE ro_" + idleHash + "_0_a1 LOGIN IN ROLE ro_" + idleHash + "_0",
+		"CREATE DATABASE tmpl_" + busyHash,
+		"CREATE DATABASE s_" + busyHash + "_0",
+		"CREATE ROLE ro_" + busyHash + "_0 LOGIN",
+	} {
+		if _, err := admin.Exec(ctx, sql); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+	// Hold a slot advisory lock for busyHash on a separate connection so GC must spare it.
+	holder, err := pgx.Connect(ctx, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = holder.Close(context.Background())
+		for _, sql := range []string{
+			"DROP DATABASE IF EXISTS s_" + idleHash + "_0 WITH (FORCE)",
+			"DROP DATABASE IF EXISTS tmpl_" + idleHash + " WITH (FORCE)",
+			"DROP ROLE IF EXISTS ro_" + idleHash + "_0_a1",
+			"DROP ROLE IF EXISTS ro_" + idleHash + "_0",
+			"DROP DATABASE IF EXISTS s_" + busyHash + "_0 WITH (FORCE)",
+			"DROP DATABASE IF EXISTS tmpl_" + busyHash + " WITH (FORCE)",
+			"DROP ROLE IF EXISTS ro_" + busyHash + "_0",
+		} {
+			_, _ = admin.Exec(context.Background(), sql)
+		}
+	}()
+	if _, err := holder.Exec(ctx, "SELECT pg_advisory_lock($1::int, 0)", slotClassFor(busyHash)); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := gcStaleHashes(ctx, admin, db.MigrationHash()); err != nil {
+		t.Fatalf("gcStaleHashes: %v", err)
+	}
+
+	dbExists := func(name string) bool {
+		var ok bool
+		if err := admin.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)", name).Scan(&ok); err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	roleExists := func(name string) bool {
+		var ok bool
+		if err := admin.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)", name).Scan(&ok); err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+
+	if dbExists("tmpl_"+idleHash) || dbExists("s_"+idleHash+"_0") {
+		t.Errorf("idle stale hash DBs were not garbage-collected")
+	}
+	if roleExists("ro_"+idleHash+"_0") || roleExists("ro_"+idleHash+"_0_a1") {
+		t.Errorf("idle stale hash roles were not garbage-collected")
+	}
+	if !dbExists("tmpl_"+busyHash) || !dbExists("s_"+busyHash+"_0") || !roleExists("ro_"+busyHash+"_0") {
+		t.Errorf("active (advisory-locked) stale hash was wrongly dropped by GC")
+	}
 }
