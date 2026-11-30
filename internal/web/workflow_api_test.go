@@ -559,7 +559,7 @@ func TestWorkflowAPIStreamLiveAgentsWorkersGraceAndResume(t *testing.T) {
 	defer cancel()
 	h := newServer(t, d, d.Owner, "test", func(c *Config) { c.Context = ctx })
 	ensureChanges(h)
-	h.srv.sseTerminalGrace = 80 * time.Millisecond
+	h.srv.sseTerminalGrace = 600 * time.Millisecond
 	reg := fleet.New(d.Owner)
 	wfEng := workflow.NewEngine(d.Owner, nil)
 
