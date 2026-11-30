@@ -180,3 +180,17 @@ func TestCLIWorkflowRequestSecretSlots(t *testing.T) {
 		t.Fatal("accepted --secret-slot on workflow list")
 	}
 }
+
+func TestCLIWorkflowMove(t *testing.T) {
+	t.Parallel()
+	c, err := ParseCLI([]string{"ctl", "workflow", "move", "abcd1234", "--host", "auto"}, strings.NewReader(""))
+	if err != nil || c.Verb != "workflow" || len(c.Args) != 2 || c.Args[0] != "move" || c.Args[1] != "abcd1234" || c.Host != "auto" {
+		t.Fatalf("move = %+v, %v", c, err)
+	}
+	if _, err := ParseCLI([]string{"ctl", "workflow", "move", "abcd1234"}, strings.NewReader("")); err == nil {
+		t.Fatal("move without --host was accepted")
+	}
+	if !strings.Contains(CLIUsage, "ctl workflow move <run> --host <H|auto>") {
+		t.Error("usage does not document workflow move")
+	}
+}
