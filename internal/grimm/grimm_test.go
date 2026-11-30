@@ -27,6 +27,7 @@ type rig struct {
 
 	mu       sync.Mutex
 	skew     time.Duration
+	frozen   time.Time // when set, the clock stands still here and only later moves it
 	agents   []hostclient.Agent
 	projects []hostclient.Project
 }
@@ -35,7 +36,7 @@ func newRig(t *testing.T) *rig {
 	t.Helper()
 	d := dbtest.New(t)
 	r := &rig{t: t, d: d, reg: fleet.New(d.Owner)}
-	r.s = &Service{DB: d.Owner, Now: func() time.Time { r.mu.Lock(); defer r.mu.Unlock(); return time.Now().Add(r.skew) }}
+	r.s = &Service{DB: d.Owner, Now: r.clock}
 	ctx := t.Context()
 	r.exec(`INSERT INTO accounts (username, password_hash, role_name) VALUES ('zach', 'x', 'zach_role')`)
 	if err := d.Owner.QueryRow(ctx, `SELECT id FROM accounts`).Scan(&r.acct); err != nil {
@@ -77,6 +78,24 @@ func (r *rig) exec(q string, args ...any) {
 }
 
 func (r *rig) later(d time.Duration) { r.mu.Lock(); r.skew += d; r.mu.Unlock() }
+
+// clock is the Grimm service's clock: the wall clock plus skew, or the frozen time plus skew.
+func (r *rig) clock() time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.frozen.IsZero() {
+		return r.frozen.Add(r.skew)
+	}
+	return time.Now().Add(r.skew)
+}
+
+// freeze stops the clock at its current reading, so a slow machine cannot pass a debounce that
+// the test means to be within; only later moves it on.
+func (r *rig) freeze() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.frozen = time.Now()
+}
 
 // report sends host-1's report: its providers, the session worktree, and r.agents.
 func (r *rig) report() {
@@ -370,6 +389,7 @@ func (r *rig) started(id, name, agent string) {
 func TestAFinishedWorkerWakesTheIdleManagerOnceWithItsReply(t *testing.T) {
 	t.Parallel()
 	r := newRig(t)
+	r.freeze()
 	id := r.ready()
 	r.started(id, "athena", "w1")
 	r.started(id, "hermes", "w2")
