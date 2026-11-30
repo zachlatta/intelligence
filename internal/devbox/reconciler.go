@@ -546,7 +546,8 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 			continue
 		}
 		// The hard-cap teardown starts one wipe budget early, so the box is cancelled by the cap.
-		if !now.Before(inst.hardExpiresAt.Add(-r.wipeBudget(r.Providers[inst.provider]))) {
+		teardownAt := inst.hardExpiresAt.Add(-r.wipeBudget(r.Providers[inst.provider]))
+		if !now.Before(teardownAt) {
 			ended, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "hard_lifetime", true, now)
 			if err != nil {
 				return nil, nil, err
@@ -555,18 +556,19 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 			continue
 		}
 
-		// 15-minute warning before hard cap when work is still active.
-		if inst.hardCapWarnedAt == nil && hasActivity && !now.Before(inst.hardExpiresAt.Add(-DefaultHardCapWarnLead)) {
+		// 15-minute warning before the hard-cap teardown (not the cap itself: the teardown starts
+		// one wipe budget earlier) when work is still active.
+		if inst.hardCapWarnedAt == nil && hasActivity && !now.Before(teardownAt.Add(-DefaultHardCapWarnLead)) {
 			if _, err := tx.Exec(ctx, `UPDATE devbox_instances SET hard_cap_warned_at = $2 WHERE id = $1`, inst.id, now); err != nil {
 				return nil, nil, err
 			}
-			rem := inst.hardExpiresAt.Sub(now)
+			rem := teardownAt.Sub(now)
 			remMin := max(int(math.Ceil(rem.Minutes())), 1)
 			pushes = append(pushes, pushItem{
 				accountID: inst.accountID,
 				msg: webpush.Message{
 					Title: fmt.Sprintf("Devbox %s hits hard cap soon", inst.hostName),
-					Body:  fmt.Sprintf("%s hits hard cap in %d min (%d active runs).", inst.hostName, remMin, activeRuns),
+					Body:  fmt.Sprintf("%s stops for its hard cap in %d min (%d active runs).", inst.hostName, remMin, activeRuns),
 					URL:   "/resources",
 					Tag:   "devbox-hardcap-" + inst.id,
 				},

@@ -2,6 +2,7 @@ package devbox_test
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -207,4 +208,55 @@ func TestRobotWipeBudget(t *testing.T) {
 		t.Fatalf("WipeBudget with WipeTimeout 7m = %s", got)
 	}
 	var _ devbox.WipeBudgeter = &devbox.RobotProvider{}
+}
+
+// With a 20-minute wipe budget (Robot's), the hard-cap teardown starts at T-20 min, and the
+// 15-minute warning comes 15 minutes before that teardown, counting down to it.
+func TestHardCapWarningLeadsTheEarlyTeardown(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := context.Background()
+	now := t0
+	prov := newSlowWipe(devbox.DefaultRobotWipeTimeout)
+	prov.Now = func() time.Time { return now }
+	push := &fakePush{}
+	rec := &devbox.Reconciler{DB: f.d.Owner, Providers: map[string]devbox.Provider{"hetzner_auction": prov},
+		Push: push, Now: func() time.Time { return now }}
+	inst, err := rec.Provision(ctx, f.accountID, "devbox-warn-1",
+		devbox.Spec{Provider: "hetzner_auction", HourlyUSD: 0.18}, devbox.ProvisionOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.markReady(inst.HostName, t0)
+	f.insertRun(inst.HostName, "running", t0)
+	hard := inst.HardExpiresAt
+	teardownAt := hard.Add(-devbox.DefaultRobotWipeTimeout)
+
+	now = teardownAt.Add(-devbox.DefaultHardCapWarnLead - 30*time.Second) // T-35m30s: too early
+	tick(t, rec)
+	if got := push.records(); len(got) != 0 {
+		t.Fatalf("warning before T-35 min: %+v", got)
+	}
+	now = teardownAt.Add(-devbox.DefaultHardCapWarnLead) // T-35 min
+	tick(t, rec)
+	got := push.records()
+	if len(got) != 1 || !strings.Contains(got[0].Msg.Body, "in 15 min") || !strings.Contains(got[0].Msg.Body, "hard cap") {
+		t.Fatalf("warning at T-35 min = %+v, want one saying 15 min", got)
+	}
+	if state, _, _, _, _, _, _ := f.instanceRow(inst.ID); state != "ready" {
+		t.Fatalf("state at T-35 min = %q", state)
+	}
+	now = teardownAt.Add(-30 * time.Second)
+	tick(t, rec)
+	if state, _, _, _, _, _, _ := f.instanceRow(inst.ID); state != "ready" || len(push.records()) != 1 {
+		t.Fatalf("at T-20m30s: state=%q pushes=%d, want ready and no second warning", state, len(push.records()))
+	}
+	now = teardownAt // T-20 min: teardown starts
+	tick(t, rec)
+	if state, reason, _, _, _, _, _ := f.instanceRow(inst.ID); state != "wiping" || reason != "hard_lifetime" {
+		t.Fatalf("at T-20 min: state=%q reason=%q, want wiping/hard_lifetime", state, reason)
+	}
+	prov.release <- devbox.WipeResult{Method: devbox.WipeNVMeCrypto, VerifiedAt: now}
+	waitUntil(t, "the box to be cancelled", func() bool { return prov.DeleteCount(inst.ProviderInstanceID) == 1 })
+	rec.WaitJobs()
 }

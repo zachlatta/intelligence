@@ -300,13 +300,21 @@ func TestHardLifetimeCapUnconditional(t *testing.T) {
 	f.exec(`UPDATE workflow_runs SET orchestrator_id = 'orch-hard-1', pending_command = gen_random_uuid(), queue_reason = 'stale' WHERE id = $1`, runID)
 	queuedRunID := f.insertRun(inst.HostName, "queued", now)
 
-	// At 7h 45m (hard_expires_at - 15m), send exactly one Web Push warning.
-	now = t0.Add(7*time.Hour + 45*time.Minute)
+	// Teardown starts one wipe budget (120 s) before the 8 h cap, at 7h58m; the warning comes 15
+	// minutes before that, at 7h43m, and not a tick earlier.
+	now = t0.Add(7*time.Hour + 42*time.Minute + 30*time.Second)
 	if err := rec.Reconcile(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if got := push.records(); len(got) != 1 || !strings.Contains(strings.ToLower(got[0].Msg.Body), "hard cap") {
-		t.Fatalf("want 1 hard cap warning push, got %+v", got)
+	if got := push.records(); len(got) != 0 {
+		t.Fatalf("warning before 7h43m: %+v", got)
+	}
+	now = t0.Add(7*time.Hour + 43*time.Minute)
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := push.records(); len(got) != 1 || !strings.Contains(got[0].Msg.Body, "hard cap in 15 min") {
+		t.Fatalf("want 1 hard cap warning push saying 15 min, got %+v", got)
 	}
 	// Next 30s tick must not duplicate the warning.
 	now = now.Add(30 * time.Second)

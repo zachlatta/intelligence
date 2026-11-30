@@ -220,7 +220,8 @@ from the environment (`DEVBOXES_ROBOT_USER`, `DEVBOXES_ROBOT_PASSWORD`, `DEVBOXE
   server on a fresh context. A quick failure with budget left is retried by the next tick. When
   the budget or the hard cap runs out, the tick cancels the job, which records `crypto_erase_only`
   and cancels anyway (Delete also stops the Robot wipe). A hard-cap teardown starts one wipe
-  budget before `hard_expires_at`, so the box is cancelled by its cap. A restart loses the jobs;
+  budget before `hard_expires_at`, so the box is cancelled by its cap; the 15-minute
+  warning push counts down to that teardown, not to the cap. A restart loses the jobs;
   the next tick starts them again from the rows.
 - **Delete** posts `cancellation_date=now`, `reserve_location=false`; an unknown or already
   cancelled server counts as deleted. **ListActive** lists servers that are not cancelled; on the
