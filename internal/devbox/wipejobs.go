@@ -17,9 +17,9 @@ type WipeBudgeter interface {
 	WipeBudget() time.Duration
 }
 
-// DefaultJobWait is how long a tick waits for the wipe jobs it started before going on, so a
-// fast wipe (seconds) still finishes within one tick. Slow ones go on in the background.
-const DefaultJobWait = 5 * time.Second
+// jobWait is how long a tick waits for the wipe jobs it started before going on, so a fast
+// wipe (seconds) still finishes within one tick. Slow ones go on in the background.
+const jobWait = 5 * time.Second
 
 // A wipe job wipes one server, records the result (or the crypto_erase_only fallback) and
 // cancels the server, all on its own context: a Robot wipe takes minutes and must never share
@@ -42,13 +42,6 @@ func (r *Reconciler) wipeBudget(prov Provider) time.Duration {
 		return b.WipeBudget()
 	}
 	return DefaultWipeTimeout
-}
-
-func (r *Reconciler) jobWait() time.Duration {
-	if r.JobWait > 0 {
-		return r.JobWait
-	}
-	return DefaultJobWait
 }
 
 // startJob runs fn in the background with a context that ends after timeout, unless a job for
@@ -107,7 +100,7 @@ func (r *Reconciler) awaitJobs(ctx context.Context, jobs []*reconcileJob) {
 	if len(jobs) == 0 {
 		return
 	}
-	wait := r.jobWait()
+	wait := jobWait
 	if dl, ok := ctx.Deadline(); ok {
 		wait = min(wait, time.Until(dl)/3)
 	}
@@ -195,7 +188,6 @@ func (r *Reconciler) processTeardowns(ctx context.Context, now time.Time) error 
 
 		switch item.state {
 		case "wiping":
-			item := item
 			j, ok := r.startJob(base, key, max(deadline.Sub(now), time.Millisecond), func(jctx context.Context) {
 				r.teardownJob(jctx, base, prov, item, expired, deadline)
 			})
@@ -223,8 +215,8 @@ func (r *Reconciler) processTeardowns(ctx context.Context, now time.Time) error 
 // teardownJob wipes item's server (unless its budget or hard cap has already passed), records
 // the result or crypto_erase_only, then cancels the server and marks the row deleted.
 func (r *Reconciler) teardownJob(ctx, base context.Context, prov Provider, item teardownRow, expired bool, deadline time.Time) {
-	method := ""
-	verifiedAt := time.Time{}
+	var method string
+	var verifiedAt time.Time
 	if !expired {
 		res, werr := prov.Wipe(ctx, item.providerInstanceID)
 		switch {

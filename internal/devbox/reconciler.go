@@ -33,7 +33,7 @@ const (
 	DefaultDrainLead = 5 * time.Minute
 	// DefaultHardLifetime is the default unconditional hard cap (8 h).
 	DefaultHardLifetime = 8 * time.Hour
-	// DefaultHardCapWarnLead is when the hard-cap warning push is sent before expiry (15 min).
+	// DefaultHardCapWarnLead is how long before the hard-cap teardown the warning is pushed (15 min).
 	DefaultHardCapWarnLead = 15 * time.Minute
 	// DefaultBoxSpendCapUSD is the default per-box spend cap ($2.50).
 	DefaultBoxSpendCapUSD = 2.50
@@ -109,7 +109,6 @@ type Reconciler struct {
 	// crypto_erase_only and cancels. Default: the provider's WipeBudget (a Robot wipe needs
 	// minutes), else DefaultWipeTimeout (120 s). Hard-cap teardowns start one budget early.
 	WipeTimeout time.Duration
-	JobWait     time.Duration // how long a tick waits for its wipe jobs (default 5 s)
 	OrphanEvery time.Duration // default OrphanEvery (10 min)
 	Now         func() time.Time
 
@@ -916,9 +915,8 @@ func (r *Reconciler) sweepOrphans(ctx context.Context, now time.Time) error {
 			if o.hostName == "" {
 				o.hostName = pi.HostName
 			}
-			p := prov
 			j, ok := r.startJob(base, key, r.wipeBudget(prov), func(jctx context.Context) {
-				r.runOrphanJob(jctx, base, p, o)
+				r.runOrphanJob(jctx, base, prov, o)
 			})
 			if ok {
 				started = append(started, j)
