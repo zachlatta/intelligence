@@ -254,6 +254,29 @@ func TestWorkerPromptDropsMandatoryPlanPostAndDocumentsBlocker(t *testing.T) {
 	}
 }
 
+func TestFanoutTaskDoesNotMandateAPlanPost(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	id := r.ready()
+	if _, err := r.s.Post(t.Context(), r.acct, id, "/fanout 2 investigate the cache"); err != nil {
+		t.Fatal(err)
+	}
+	var seen int
+	for _, c := range r.commands() {
+		prompt, _ := c.Args["prompt"].(string)
+		if !strings.Contains(prompt, "fan-out") {
+			continue
+		}
+		seen++
+		if strings.Contains(strings.ToLower(prompt), "post your plan") {
+			t.Errorf("fanout task still mandates a plan post:\n%s", prompt)
+		}
+	}
+	if seen == 0 {
+		t.Fatal("no fan-out worker prompt was sent")
+	}
+}
+
 func TestSubWorkerBlockerWakesParentImmediatelyAndFoldsForManager(t *testing.T) {
 	t.Parallel()
 	r := newRig(t)
