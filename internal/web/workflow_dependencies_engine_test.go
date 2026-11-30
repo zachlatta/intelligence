@@ -52,10 +52,7 @@ func depEngineFixture(t *testing.T) (*workflow.Engine, dbtest.DB, *accounts.Stor
 	roles := db.NewAccountRoles(d.Owner, d.Readonly)
 	t.Cleanup(roles.Close)
 	store := accounts.New(d.Owner, roles)
-	acct, err := store.Create(ctx, "zach", "correct-horse-battery")
-	if err != nil {
-		t.Fatalf("create account: %v", err)
-	}
+	acct := extraAccount(t, d, "zach")
 	depEnrollHost(t, store, acct, "host-1")
 	now := time.Date(2026, 11, 29, 18, 0, 0, 0, time.UTC)
 	reg := fleet.New(d.Owner)

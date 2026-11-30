@@ -10,6 +10,7 @@ import (
 )
 
 func TestCheckoutDiffReadsEverythingTheCheckoutChanged(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	f.SetDiff("/w/app", paseotest.DiffFile("main.go", 2, 1), paseotest.DiffFile("logo.png", 0, 0, "binary"))
 	c := dial(t, f)
@@ -40,6 +41,7 @@ func TestCheckoutDiffReadsEverythingTheCheckoutChanged(t *testing.T) {
 }
 
 func TestCheckoutDiffOfACleanCheckoutIsEmpty(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	f.SetDiff("/w/app")
 	d, err := dial(t, f).CheckoutDiff(ctx5(t), "/w/app")
@@ -49,6 +51,7 @@ func TestCheckoutDiffOfACleanCheckoutIsEmpty(t *testing.T) {
 }
 
 func TestCheckoutDiffSaysWhyTheDaemonCannotReadIt(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	c := dial(t, f)
 	if _, err := c.CheckoutDiff(ctx5(t), "/tmp/plain"); err == nil || !strings.Contains(err.Error(), "Not a git repository: /tmp/plain") {
@@ -61,6 +64,7 @@ func TestCheckoutDiffSaysWhyTheDaemonCannotReadIt(t *testing.T) {
 }
 
 func TestCheckoutDiffRefusalIsACheckoutError(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	_, err := dial(t, f).CheckoutDiff(ctx5(t), "/tmp/plain")
 	var ce *CheckoutError

@@ -93,6 +93,7 @@ func (h *installHost) called(prefix string) bool {
 }
 
 func TestInstallHostMacOSInstallsLaunchAgent(t *testing.T) {
+	t.Parallel()
 	h := newInstallHost(t, "Darwin")
 	out := h.run("HOST_SERVER=https://server.example", "STUB_CODE=ABCD-1234")
 
@@ -154,6 +155,7 @@ func checkXML(t *testing.T, b []byte) {
 }
 
 func TestInstallHostMacOSRerunRestartsAndPrintsOnlyTheNewCode(t *testing.T) {
+	t.Parallel()
 	h := newInstallHost(t, "Darwin")
 	h.run("HOST_SERVER=https://server.example", "STUB_CODE=OLD-0000")
 	if err := os.WriteFile(h.calls, nil, 0o644); err != nil {
@@ -183,6 +185,7 @@ func TestInstallHostMacOSRerunRestartsAndPrintsOnlyTheNewCode(t *testing.T) {
 }
 
 func TestInstallHostMacOSWithKeySkipsTheCode(t *testing.T) {
+	t.Parallel()
 	h := newInstallHost(t, "Darwin")
 	if err := os.MkdirAll(filepath.Join(h.home, ".config/intelligence"), 0o700); err != nil {
 		t.Fatal(err)
@@ -197,6 +200,7 @@ func TestInstallHostMacOSWithKeySkipsTheCode(t *testing.T) {
 }
 
 func TestInstallHostLinuxKeepsSystemdUserService(t *testing.T) {
+	t.Parallel()
 	h := newInstallHost(t, "Linux")
 	out := h.run("HOST_SERVER=https://server.example", "STUB_CODE=ABCD-1234")
 	unit := filepath.Join(h.home, ".config/systemd/user/intelligence-host.service")
@@ -264,6 +268,7 @@ func fakeBinaryServer(t *testing.T, wantPath string, body []byte, shaOverride st
 }
 
 func TestInstallHostLinuxStandalonePipedFromServer(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("curl"); err != nil {
 		t.Skip("no curl")
 	}
@@ -301,6 +306,7 @@ func TestInstallHostLinuxStandalonePipedFromServer(t *testing.T) {
 }
 
 func TestInstallHostMacOSStandalonePipedFromServer(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("curl"); err != nil {
 		t.Skip("no curl")
 	}
@@ -325,6 +331,7 @@ func TestInstallHostMacOSStandalonePipedFromServer(t *testing.T) {
 }
 
 func TestInstallHostStandaloneRerunReadsServerFromEnvFile(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("curl"); err != nil {
 		t.Skip("no curl")
 	}
@@ -346,6 +353,7 @@ func TestInstallHostStandaloneRerunReadsServerFromEnvFile(t *testing.T) {
 }
 
 func TestInstallHostStandaloneRejectsBadChecksum(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("curl"); err != nil {
 		t.Skip("no curl")
 	}

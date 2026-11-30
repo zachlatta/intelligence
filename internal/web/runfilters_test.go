@@ -26,10 +26,7 @@ func TestWaitingRunBannerIgnoresStatusFilter(t *testing.T) {
 			t.Fatalf("%s: waiting run's banner is missing", status)
 		}
 	}
-	bob, err := h.store.Create(t.Context(), "bob", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bob := extraAccountFor(t, h, "bob")
 	page := call(t, h, http.MethodGet, "/workflows?status=completed", "", nil, sessionFor(t, h.store, bob))
 	if strings.Contains(page.Body.String(), "is asking you:") {
 		t.Fatal("other account can see waiting banner")
@@ -98,10 +95,7 @@ func TestRunStatusTabsFilterBeforeLimitAndCountAllRuns(t *testing.T) {
 	if page := get(t, h, "/workflows?status=invalid", nil); !strings.Contains(page.Body.String(), `data-run-status="all" aria-current="page"`) {
 		t.Error("unknown filter should select all")
 	}
-	bob, err := h.store.Create(t.Context(), "bob", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bob := extraAccountFor(t, h, "bob")
 	page := call(t, h, http.MethodGet, "/workflows?status=queued", "", nil, sessionFor(t, h.store, bob))
 	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "No Queued runs.") {
 		t.Fatal("missing filtered empty state")

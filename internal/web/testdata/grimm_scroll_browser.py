@@ -46,7 +46,8 @@ with sync_playwright() as p:
         try:
             browser = p.chromium.launch(**launch_opts)
         except Exception as exc:
-            print(f"SKIP: chromium launch unavailable: {exc}")
+            # a cached Chromium that cannot start (such as missing system libraries) is unavailable too
+            print(f"SKIP: chromium cannot start: {str(exc).splitlines()[0]}")
             sys.exit(77)
 
     ctx = browser.new_context(

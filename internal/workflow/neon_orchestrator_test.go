@@ -6,6 +6,7 @@ import (
 )
 
 func TestTheStartingOrchestratorRunsOnNeonMedium(t *testing.T) {
+	t.Parallel()
 	o := Starting.Orchestrator
 	if o.Provider != "antigravity" || o.Model != "gemini-4-neon-medium" {
 		t.Errorf("starting orchestrator = %s/%s, want antigravity/gemini-4-neon-medium", o.Provider, o.Model)
@@ -24,6 +25,7 @@ func TestTheStartingOrchestratorRunsOnNeonMedium(t *testing.T) {
 }
 
 func TestTheNeonStartingWorkflowStillValidatesAndRoundTrips(t *testing.T) {
+	t.Parallel()
 	d := onHost(clone(Starting))
 	if err := d.Validate(); err != nil {
 		t.Fatalf("Validate(Starting on a host) = %v", err)

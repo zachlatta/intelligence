@@ -7,6 +7,7 @@ import (
 )
 
 func TestCommandsRefuseCredentialsInAgentText(t *testing.T) {
+	t.Parallel()
 	for _, prefix := range []string{"pdw_" + strings.Repeat("a", 12) + "_", "ibk_", "imcp_"} {
 		secret := prefix + strings.Repeat("x", 43)
 		for _, tc := range []struct {
@@ -33,6 +34,7 @@ func TestCommandsRefuseCredentialsInAgentText(t *testing.T) {
 }
 
 func TestCommandCredentialChecksDecodeEscapesAndDoNotEchoFields(t *testing.T) {
+	t.Parallel()
 	secret := "pdw_" + strings.Repeat("a", 12) + "_" + strings.Repeat("x", 40)
 	for _, raw := range []string{
 		`{"agentId":"a","text":"` + strings.ReplaceAll(secret, "p", `\u0070`) + `"}`,

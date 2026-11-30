@@ -82,6 +82,7 @@ func TestRetryWaitExpiresAfterTheWaitLimit(t *testing.T) {
 	t.Parallel()
 	for _, connected := range []bool{false, true} {
 		t.Run(map[bool]string{false: "daemon", true: "host upgrade"}[connected], func(t *testing.T) {
+			t.Parallel()
 			h, db := dbServer(t)
 			rep := wfReport()
 			b := sendReport(t, h, rep)

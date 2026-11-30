@@ -1,7 +1,6 @@
 package web
 
 import (
-	"context"
 	"encoding/json"
 	"maps"
 	"net/http"
@@ -13,7 +12,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -134,9 +132,6 @@ func TestAReplyThatFailedToSendReachesTheOrchestratorOnce(t *testing.T) {
 			code, r := sqlPost(t, h, q(`SELECT count(*) FILTER (WHERE delivered), count(*) FROM workflow_run_inputs WHERE run_id='`+run+`'`))
 			if code != 200 || len(r.Rows) != 1 || r.Rows[0][1] == float64(0) {
 				t.Fatalf("inputs: %d %+v", code, r)
-			}
-			if err := db.CheckContract(context.Background(), d.Owner, d.Readonly); err != nil {
-				t.Fatal(err)
 			}
 		})
 	}

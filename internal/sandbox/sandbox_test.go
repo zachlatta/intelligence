@@ -43,6 +43,7 @@ func (f *fakeRunner) ExecInteractive(ctx context.Context, stdin io.Reader, stdou
 }
 
 func TestContainerName(t *testing.T) {
+	t.Parallel()
 	id := "12345678-9abc-def0-1234-56789abcdef0"
 	got := ContainerName(id)
 	if got != "intelligence-sbx-123456789abc" {
@@ -54,6 +55,7 @@ func TestContainerName(t *testing.T) {
 }
 
 func TestValidateImage(t *testing.T) {
+	t.Parallel()
 	valid := []string{
 		"intelligence-sandbox:latest",
 		"ghcr.io/example/intelligence-sandbox:v1.2.3",
@@ -81,6 +83,7 @@ func TestValidateImage(t *testing.T) {
 }
 
 func TestFindGitCommonDir(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	mainGit := filepath.Join(root, "repo", ".git")
 	wtGit := filepath.Join(mainGit, "worktrees", "wt1")
@@ -109,6 +112,7 @@ func TestFindGitCommonDir(t *testing.T) {
 }
 
 func TestProbe(t *testing.T) {
+	t.Parallel()
 	r := &fakeRunner{
 		runFunc: func(_ context.Context, name string, args ...string) ([]byte, error) {
 			return []byte("29.10.1\n"), nil
@@ -143,6 +147,7 @@ func TestProbe(t *testing.T) {
 }
 
 func TestCreateLookupAndRemove(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	homeDir := t.TempDir()
 	workDir := filepath.Join(t.TempDir(), "wt")
@@ -240,6 +245,7 @@ func TestCreateLookupAndRemove(t *testing.T) {
 }
 
 func TestCreateIdempotentReuseStoppedContainer(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	workDir := t.TempDir()
 	started := false
@@ -274,6 +280,7 @@ func TestCreateIdempotentReuseStoppedContainer(t *testing.T) {
 }
 
 func TestCreateAuthProxyMode(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	homeDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(homeDir, ".claude"), 0o700); err != nil {
@@ -314,6 +321,7 @@ func TestCreateAuthProxyMode(t *testing.T) {
 }
 
 func TestExecSandboxedVsHost(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	workDir := t.TempDir()
 	r := &fakeRunner{
@@ -369,6 +377,7 @@ func TestExecSandboxedVsHost(t *testing.T) {
 }
 
 func TestSetupPaseoConfig(t *testing.T) {
+	t.Parallel()
 	cfgPath := filepath.Join(t.TempDir(), "config.json")
 	initial := `{"version":1,"agents":{"resumeOnStartup":true,"providers":{"muse":{"enabled":false}}}}`
 	if err := os.WriteFile(cfgPath, []byte(initial), 0o600); err != nil {
@@ -406,6 +415,7 @@ func TestSetupPaseoConfig(t *testing.T) {
 }
 
 func TestCreateMountsIntelligenceWritableHomeAndRestartPolicy(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	homeDir := t.TempDir()
 	workDir := t.TempDir()
@@ -468,6 +478,7 @@ func TestCreateMountsIntelligenceWritableHomeAndRestartPolicy(t *testing.T) {
 }
 
 func TestExecRecoversStoppedContainerAndForwardsIntelligenceEnv(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	workDir := t.TempDir()
 	running := false

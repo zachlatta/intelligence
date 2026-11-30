@@ -6,6 +6,7 @@ import (
 )
 
 func TestRenderedPromptsRefuseCredentials(t *testing.T) {
+	t.Parallel()
 	token := "pdw_" + strings.Repeat("a", 24) + "_" + strings.Repeat("X", 30)
 	d := Starting
 	d.Steps = append([]Step(nil), d.Steps...)

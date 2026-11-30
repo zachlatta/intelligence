@@ -14,6 +14,7 @@ import (
 )
 
 func TestProposalAnswerCLIValidation(t *testing.T) {
+	t.Parallel()
 	id := "11111111-1111-4111-8111-111111111111"
 	path, body, err := parseAnswerProposalCLI([]string{"--proposal", id, "--question", "42", "--note", "-"}, strings.NewReader("## Answer\nBecause."))
 	if err != nil || path != "/api/workflow-proposals/"+id+"/comments/agent" {
@@ -37,6 +38,7 @@ func TestProposalAnswerCLIValidation(t *testing.T) {
 }
 
 func TestProposalAnswerCLIReopen(t *testing.T) {
+	t.Parallel()
 	id := "11111111-1111-4111-8111-111111111111"
 	_, body, err := parseAnswerProposalCLI([]string{"--proposal", id, "--question", "42", "--note", "-", "--reopen"}, strings.NewReader("Reopened for review."))
 	var got struct {
@@ -52,6 +54,7 @@ func TestProposalAnswerCLIReopen(t *testing.T) {
 }
 
 func TestProposalCLIUsesHostConfiguration(t *testing.T) {
+	t.Parallel()
 	var paths []string
 	var bodies []map[string]any
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -81,6 +84,7 @@ func TestProposalCLIUsesHostConfiguration(t *testing.T) {
 }
 
 func TestCLISuggestDoesNotAdvanceRun(t *testing.T) {
+	t.Parallel()
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/workflow-runs/run-1/suggestions" {
 			t.Errorf("path: %s", r.URL.Path)
@@ -138,6 +142,7 @@ func runCLI(t *testing.T, home, stdin string, args ...string) (int, string, stri
 }
 
 func TestTheCLISendsEachMoveWithTheBoxsKey(t *testing.T) {
+	t.Parallel()
 	s, reqs, moves := fakeServer(t, http.StatusOK)
 	home := boxHome(t, s.URL)
 	note := filepath.Join(t.TempDir(), "note.md")
@@ -174,6 +179,7 @@ func TestTheCLISendsEachMoveWithTheBoxsKey(t *testing.T) {
 }
 
 func TestTheCLIRefusesWhatItCannotSend(t *testing.T) {
+	t.Parallel()
 	s, reqs, _ := fakeServer(t, http.StatusOK)
 	home := boxHome(t, s.URL)
 	for _, args := range [][]string{
@@ -197,6 +203,7 @@ func TestTheCLIRefusesWhatItCannotSend(t *testing.T) {
 }
 
 func TestTheCLIShowsTheServersRefusal(t *testing.T) {
+	t.Parallel()
 	s, _, _ := fakeServer(t, http.StatusConflict)
 	code, out, errOut := runCLI(t, boxHome(t, s.URL), "", "next", "--run", "r1")
 	if code == 0 || out != "" || !strings.Contains(errOut, "moved: next") {
@@ -207,6 +214,7 @@ func TestTheCLIShowsTheServersRefusal(t *testing.T) {
 // TestTheCLIReadsAHostInstalledAsADevBox: a host installed before hosts were called dev boxes has
 // devbox.env and devbox.key.
 func TestTheCLIReadsAHostInstalledAsADevBox(t *testing.T) {
+	t.Parallel()
 	s, reqs, _ := fakeServer(t, http.StatusOK)
 	home := t.TempDir()
 	dir := filepath.Join(home, ".config", "intelligence")
@@ -219,6 +227,7 @@ func TestTheCLIReadsAHostInstalledAsADevBox(t *testing.T) {
 }
 
 func TestRunAnswerCLI(t *testing.T) {
+	t.Parallel()
 	id := "11111111-1111-4111-8111-111111111111"
 	args := []string{"--run", id, "--channel", "email", "--message-id", "sent-demo", "--thread-id", "thread-demo", "--sent-at", "2026-11-11T20:00:00Z", "--checked"}
 	path, body, err := parseAnswerCLI(args)
@@ -241,6 +250,7 @@ func TestRunAnswerCLI(t *testing.T) {
 }
 
 func TestAnswerCLIRecordsSteeredAndNotNeeded(t *testing.T) {
+	t.Parallel()
 	id := "11111111-1111-4111-8111-111111111111"
 	to := "22222222-2222-4222-8222-222222222222"
 	path, body, err := parseAnswerCLI([]string{"--run", id, "--steered-to", to, "--sent-at", "Thu, 12 Nov 2026 18:24:00 -0500", "--reason", "Folded into the deck run"})
@@ -280,6 +290,7 @@ func TestAnswerCLIRecordsSteeredAndNotNeeded(t *testing.T) {
 }
 
 func TestRunAnswerCLIAcceptsMailDatesAndOmittedTime(t *testing.T) {
+	t.Parallel()
 	for _, date := range []string{"", "Thu, 12 Nov 2026 14:13:23 -0500", "Thu, 12 Nov 2026 14:13:23 -0500 (EST)"} {
 		args := []string{"--run", "11111111-1111-4111-8111-111111111111", "--channel", "email", "--message-id", "sent-example"}
 		if date != "" {
@@ -301,6 +312,7 @@ func TestRunAnswerCLIAcceptsMailDatesAndOmittedTime(t *testing.T) {
 }
 
 func TestAnswerInstructionsCoverRequestersAndEarlyExits(t *testing.T) {
+	t.Parallel()
 	for _, want := range []string{"requester", "fail", "skip", "--sent-at", "RFC 5322", "server"} {
 		if !strings.Contains(RunAnswerRule, want) {
 			t.Errorf("answer instructions miss %q", want)

@@ -205,10 +205,7 @@ func TestAVariantNeedsASourceOfItsOwnAccountThatIsNoVariant(t *testing.T) {
 	if rec := call(t, h, http.MethodPut, "/api/workflows/"+source, variantBody(t, "Has one", workflow.Starting, &made.ID), sameOriginFetch); rec.Code != http.StatusBadRequest {
 		t.Errorf("a source with variants becoming a variant = %d %s", rec.Code, rec.Body)
 	}
-	bob, err := ts.store.Create(t.Context(), "bob", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bob := extraAccountFor(t, ts, "bob")
 	joinHost(t, ts.store, bob, "bobs-host")
 	asBob := sessionFor(t, ts.store, bob)
 	bobs := fast

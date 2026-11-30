@@ -17,6 +17,7 @@ func testKey(t *testing.T) string {
 }
 
 func TestNewNeeds32Bytes(t *testing.T) {
+	t.Parallel()
 	for _, bad := range []string{"", "not base64!", base64.StdEncoding.EncodeToString(make([]byte, 16))} {
 		if _, err := New(bad); err == nil {
 			t.Errorf("New(%q) accepted", bad)
@@ -28,6 +29,7 @@ func TestNewNeeds32Bytes(t *testing.T) {
 }
 
 func TestSealOpenBindsAAD(t *testing.T) {
+	t.Parallel()
 	b, err := New(testKey(t))
 	if err != nil {
 		t.Fatal(err)

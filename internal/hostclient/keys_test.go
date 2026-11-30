@@ -58,6 +58,7 @@ func (f *fakeJoin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func TestAKeylessHostJoinsAndKeepsItsKey(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(&fakeJoin{t: t, waits: 2})
 	defer srv.Close()
 	file := filepath.Join(t.TempDir(), "conf", "host.key")
@@ -87,6 +88,7 @@ func TestAKeylessHostJoinsAndKeepsItsKey(t *testing.T) {
 }
 
 func TestAnExpiredCodeIsReplacedWithANewOne(t *testing.T) {
+	t.Parallel()
 	f := &fakeJoin{t: t, expire: true}
 	srv := httptest.NewServer(f)
 	defer srv.Close()
@@ -97,6 +99,7 @@ func TestAnExpiredCodeIsReplacedWithANewOne(t *testing.T) {
 }
 
 func TestARefusedKeyIsForgottenSoTheHostJoinsAgain(t *testing.T) {
+	t.Parallel()
 	file := filepath.Join(t.TempDir(), "host.key")
 	os.WriteFile(file, []byte("old-key\n"), 0o600)
 	k := &Keys{File: file, Host: "host-1"}

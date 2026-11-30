@@ -1,14 +1,12 @@
 package web
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/workflow"
@@ -35,10 +33,7 @@ func TestWorkflowRunInputAPI(t *testing.T) {
 	postInput(`{"text":"ibk_`+strings.Repeat("x", 43)+`"}`, http.StatusBadRequest)
 
 	ts := h.(*testServer)
-	bob, err := ts.store.Create(t.Context(), "bob", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bob := extraAccountFor(t, ts, "bob")
 	asBob := sessionFor(t, ts.store, bob)
 	if rec := call(t, h, http.MethodPost, path, body, sameOriginFetch, asBob); rec.Code != http.StatusNotFound {
 		t.Fatalf("another account's input = %d", rec.Code)
@@ -121,10 +116,7 @@ func TestWorkflowRunInputCannotReachAReassignedHost(t *testing.T) {
 	if err := ts.store.RemoveHost(t.Context(), ts.acct.ID, "host-1"); err != nil {
 		t.Fatal(err)
 	}
-	bob, err := ts.store.Create(t.Context(), "bob", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bob := extraAccountFor(t, ts, "bob")
 	otherHost, _, err := dialStream(t, serve(t, h), "host-1", joinHost(t, ts.store, bob, "host-1"))
 	if err != nil {
 		t.Fatal(err)
@@ -339,9 +331,6 @@ func TestQueuedRunInputDeliveredOnceInOrderAndSurvivesRequeue(t *testing.T) {
 		postInput("too late for "+termStatus, http.StatusConflict)
 	}
 
-	if err := db.CheckContract(context.Background(), d.Owner, d.Readonly); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func TestFindingProjectRunInputDeliveredWhenOrchestratorStarts(t *testing.T) {

@@ -24,6 +24,7 @@ print fmt: "pid=%d"
 `
 
 func TestParseFormatFindsFieldOffsets(t *testing.T) {
+	t.Parallel()
 	f := parseFormat(markVictimFormat)
 	want := map[string]field{"pid": {8, 4}, "comm": {12, 4}, "anon_rss": {24, 8}, "file_rss": {32, 8}, "shmem_rss": {40, 8}, "common_pid": {4, 4}}
 	for name, w := range want {
@@ -34,6 +35,7 @@ func TestParseFormatFindsFieldOffsets(t *testing.T) {
 }
 
 func TestSocketServesSnapshots(t *testing.T) {
+	t.Parallel()
 	sock := filepath.Join(t.TempDir(), "probe.sock")
 	src := fakeSource{snap: Snapshot{Epoch: "e1", Agents: map[string]Counters{"a1": {CPUNanos: 5e9, Execs: 3}},
 		OOMs: []OOM{{Seq: 1, PID: 9, Comm: "node", AgentID: "a1"}, {Seq: 2, PID: 10}}}}

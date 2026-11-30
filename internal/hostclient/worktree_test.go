@@ -37,6 +37,9 @@ func TestWorkflowWorktreeBase(t *testing.T) {
 		{name: "explicit base", branch: "main", base: "main"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.fetchRace == "" {
+				t.Parallel() // the fetch-race cases set PATH (t.Setenv), so they stay serial
+			}
 			scratch := filepath.Join("..", "..", ".factory-scratch")
 			if err := os.MkdirAll(scratch, 0700); err != nil {
 				t.Fatal(err)
@@ -175,6 +178,7 @@ exec "$WORKTREE_TEST_GIT" "$@"
 }
 
 func TestReadGitFileEnforcesOriginDefaultBranch(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	origin := filepath.Join(dir, "origin.git")
 	upstream := filepath.Join(dir, "upstream")

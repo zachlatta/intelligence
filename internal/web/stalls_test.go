@@ -1,7 +1,6 @@
 package web
 
 import (
-	"context"
 	"fmt"
 	"net/http"
 	"strings"
@@ -9,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
@@ -94,10 +92,7 @@ func TestStallRecoveryIsBoundedAndResumable(t *testing.T) {
 		t.Fatal("no stalled Resume UI")
 	}
 	path := "/api/workflow-runs/" + run + "/resume"
-	bob, err := h.store.Create(t.Context(), "bob", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bob := extraAccountFor(t, h, "bob")
 	if r := call(t, h, http.MethodPost, path, `{}`, sameOriginFetch, sessionFor(t, h.store, bob)); r.Code != 404 {
 		t.Fatalf("other account: %d", r.Code)
 	}
@@ -124,9 +119,6 @@ func TestStallRecoveryIsBoundedAndResumable(t *testing.T) {
 	}
 	if rec := call(t, h, http.MethodDelete, "/api/hosts/host-1", "", sameOriginFetch); rec.Code != 204 {
 		t.Fatalf("remove recovered host: %d %s", rec.Code, rec.Body)
-	}
-	if err := db.CheckContract(context.Background(), d.Owner, d.Readonly); err != nil {
-		t.Fatal(err)
 	}
 }
 

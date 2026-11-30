@@ -59,7 +59,7 @@ host=${endpoint#*://}
 region=${S3_REGION:-${host%%.*}}
 
 echo "upload: checking $file against its sha256"
-(cd "$dir" && sha256sum -c --quiet "$file.sha256") || die "$file does not match $file.sha256"
+(cd "$dir" && sha256sum -c "$file.sha256" >/dev/null) || die "$file does not match $file.sha256"
 size=$(stat -c %s "$artifact")
 [ "$size" -le $((5 * 1024 * 1024 * 1024)) ] || die "$file is over 5 GiB, the single PUT limit"
 

@@ -165,3 +165,21 @@ func TestTablesKeepTheContract(t *testing.T) {
 		t.Errorf("the read-only role cannot read: %v", err)
 	}
 }
+
+func TestRecorderFlushAndRunErrorOnClosedPool(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	closed := dbtest.Pool(t, d)
+	closed.Close()
+
+	rec := New(closed, 16)
+	rec.Request(Request{At: time.Now(), Method: "GET", Route: "/", Status: 200, Duration: time.Millisecond})
+	if err := rec.Flush(t.Context()); err == nil {
+		t.Fatal("Flush on closed pool succeeded; want error")
+	}
+
+	rec.Request(Request{At: time.Now(), Method: "GET", Route: "/", Status: 200, Duration: time.Millisecond})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	rec.Run(ctx, time.Hour)
+}

@@ -101,9 +101,9 @@ func TestSQLCapsRows(t *testing.T) {
 func TestSQLTimesOut(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
-	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.SQLTimeout = 200 * time.Millisecond })
+	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.SQLTimeout = 30 * time.Millisecond })
 	start := time.Now()
-	code, r := sqlPost(t, h, q("SELECT pg_sleep(5)"))
+	code, r := sqlPost(t, h, q("SELECT pg_sleep(1)"))
 	if code != http.StatusBadRequest || !strings.Contains(r.Error, "timeout") || time.Since(start) > 3*time.Second {
 		t.Fatalf("status %d error %q after %v", code, r.Error, time.Since(start))
 	}

@@ -19,21 +19,28 @@ const DOM_GLOBAL_KEYS = [
   "HTMLSpanElement",
   "HTMLDivElement",
   "HTMLDialogElement",
+  "HTMLDetailsElement",
   "Element",
   "Node",
   "Event",
   "CustomEvent",
+  "MessageEvent",
   "KeyboardEvent",
   "MouseEvent",
   "MutationObserver",
   "DOMParser",
   "getComputedStyle",
+  "matchMedia",
+  "CSS",
   "localStorage",
   "sessionStorage",
   "requestAnimationFrame",
   "addEventListener",
   "removeEventListener",
 ] as const;
+
+// Window methods that need the Window as `this` when scripts call them as bare globals.
+const BOUND_METHODS = new Set<string>(["addEventListener", "removeEventListener", "matchMedia", "getComputedStyle", "requestAnimationFrame"]);
 
 export interface DomEnv {
   window: Window;
@@ -46,7 +53,11 @@ export interface DomEnv {
  * cleanup function that closes the window and restores prior global descriptors.
  */
 export function installDom(options?: { url?: string; html?: string }): DomEnv {
-  const win = new Window({ url: options?.url ?? "https://intelligence.test/" });
+  // Navigation stays off: a script setting location.href must not make happy-dom fetch a page.
+  const win = new Window({
+    url: options?.url ?? "https://intelligence.test/",
+    settings: { navigation: { disableMainFrameNavigation: true } },
+  });
   if (options?.html !== undefined) {
     win.document.documentElement.innerHTML = options.html;
   }
@@ -58,7 +69,7 @@ export function installDom(options?: { url?: string; html?: string }): DomEnv {
   for (const key of DOM_GLOBAL_KEYS) {
     saved.set(key, Object.getOwnPropertyDescriptor(g, key));
     const raw = key === "window" ? win : w[key];
-    const val = (key === "addEventListener" || key === "removeEventListener") && typeof raw === "function"
+    const val = BOUND_METHODS.has(key) && typeof raw === "function"
       ? (raw as (...args: unknown[]) => unknown).bind(win)
       : raw;
     Object.defineProperty(g, key, {
@@ -70,7 +81,11 @@ export function installDom(options?: { url?: string; html?: string }): DomEnv {
 
   // Globals tests may override (and the window.* namespaces scripts publish), restored on cleanup;
   // URL.createObjectURL, URL.revokeObjectURL and Date.now are restored below.
-  const extraKeys = ["fetch", "performance", "FileReader", "WebSocket", "AudioContext", "imageAttachments", "dictation", "modelGroups"] as const;
+  const extraKeys = [
+    "fetch", "performance", "FileReader", "WebSocket", "AudioContext", "EventSource",
+    "setInterval", "clearInterval", "setTimeout", "clearTimeout", "ResizeObserver", "IntersectionObserver",
+    "imageAttachments", "dictation", "modelGroups", "api", "err",
+  ] as const;
   for (const key of extraKeys) {
     saved.set(key, Object.getOwnPropertyDescriptor(g, key));
   }
@@ -131,4 +146,29 @@ export function loadWebScript(jsFilename: string): void {
 /** Flushes queued microtasks and macrotasks so async DOM handlers settle. */
 export function tick(ms = 10): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Returns the inline script in an internal/web/ template (e.g. "workflows.html") that starts at
+ * start and runs up to, not including, end; throws if either marker is missing.
+ */
+export function templateScript(templateFile: string, start: string, end: string): string {
+  const filePath = fileURLToPath(new URL(`../../${templateFile}`, import.meta.url));
+  const src = readFileSync(filePath, "utf8");
+  const i = src.indexOf(start);
+  if (i < 0) throw new Error(`${templateFile}: no ${JSON.stringify(start)}`);
+  const j = src.indexOf(end, i + start.length);
+  if (j < 0) throw new Error(`${templateFile}: no ${JSON.stringify(end)} after ${JSON.stringify(start)}`);
+  return src.slice(i, j);
+}
+
+/**
+ * Runs a classic script against the current happy-dom globals, with scope's entries shadowing
+ * globals of the same name (stubs such as api, fetch or setTimeout), and returns the script's own
+ * top-level bindings named in exports.
+ */
+export function runScript(src: string, scope: Record<string, unknown> = {}, exports: string[] = []): Record<string, unknown> {
+  const names = Object.keys(scope);
+  const fn = new Function(...names, `${src}\n;return { ${exports.join(", ")} };`) as (...args: unknown[]) => Record<string, unknown>;
+  return fn(...names.map((n) => scope[n]));
 }

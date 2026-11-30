@@ -22,6 +22,7 @@ func TestStartRetryRebuildsInputAndResolvesImages(t *testing.T) {
 	}{{"finder image", false, true}, {"orchestrator image", true, true}, {"finder catalog", false, false}} {
 		fixed := scenario.fixed
 		t.Run(scenario.name, func(t *testing.T) {
+			t.Parallel()
 			h, db := dbServer(t)
 			rep := wfReport()
 			rep.Paseo.Connected = false
@@ -108,6 +109,7 @@ func TestOfflineStartupCommandsExpireAndReachDeadline(t *testing.T) {
 	t.Parallel()
 	for _, status := range []string{"queued", "sent", "running"} {
 		t.Run(status, func(t *testing.T) {
+			t.Parallel()
 			h, db := dbServer(t)
 			b := sendReport(t, h, wfReport())
 			run := startRun(t, h, createWorkflow(t, h, workflow.Starting), "offline start")
@@ -147,6 +149,7 @@ func TestOfflineHostDoesNotConsumeRetryOrLookReady(t *testing.T) {
 	t.Parallel()
 	for _, stale := range []bool{false, true} {
 		t.Run(map[bool]string{false: "no stream", true: "stale heartbeat"}[stale], func(t *testing.T) {
+			t.Parallel()
 			h, db := dbServer(t)
 			b := sendReport(t, h, wfReport())
 			run := startRun(t, h, createWorkflow(t, h, workflow.Starting), "offline retry")

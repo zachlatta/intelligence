@@ -1,26 +1,60 @@
-.PHONY: test test-suite test-pkg preflight hooks run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web
+.PHONY: test test-suite test-full test-pkg lint preflight hooks run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web
+
+# Canonical Go test flags shared across test-suite, test-full, test-pkg, and lint so Go's test
+# cache hits consistently across targets and worktrees (-trimpath). go vet runs right before go
+# test, so -vet=off avoids repeating it. GORACE=atexit_sleep_ms=0 removes TSan's 1s exit sleep
+# per binary.
+#
+# Memory bounds (GOGC=50 GOMEMLIMIT=384MiB -p 6 -parallel 12) keep -race TSan shadow memory and
+# Go heaps bounded for two concurrent host-wide leases (scripts/with-test-capacity). Measured on
+# a 16-core host for cold `go test -race -count=1 ./...`:
+#   unbounded (-p 8 -parallel 16):                    1785 MiB peak Go RSS
+#   GOGC=50 GOMEMLIMIT=384MiB -p 8 -parallel 16:      1465 MiB peak Go RSS
+#   GOGC=50 GOMEMLIMIT=384MiB -p 6 -parallel 12:      1287 MiB peak Go RSS (fastest, ~32s @ load 25)
+# Combined with the shared warm Postgres container (~1.6 GiB, bounded by dbtest stale-hash GC),
+# two concurrent suites stay around ~4.2 GiB total RSS.
+# Cap -p at min(6, nproc) and -parallel at min(12, nproc) so a 16-core host runs -p 6 -parallel 12
+# while smaller CI runners (2-4 vCPUs) do not oversubscribe Postgres or starve timing-sensitive tests.
+NPROC := $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+GO_TEST_P := $(shell if [ "$(NPROC)" -lt 6 ]; then echo "$(NPROC)"; else echo 6; fi)
+GO_TEST_PARALLEL := $(shell if [ "$(NPROC)" -lt 12 ]; then echo "$(NPROC)"; else echo 12; fi)
+GO_TEST_ENV := GORACE=atexit_sleep_ms=0 GOGC=50 GOMEMLIMIT=384MiB
+GO_TEST_FLAGS := -race -trimpath -vet=off -ldflags='-s -w' -p $(GO_TEST_P) -parallel $(GO_TEST_PARALLEL) -timeout=30m
+
+# Repo-wide walk checks live behind the lint build tag so editing a single package does not bust
+# unrelated packages in go test ./..., while make lint / make test / CI still run every check.
+LINT_TESTS := ^(TestRepositoryIsClean|TestRepositoryTracksNoAgentOutput|TestOutgoingCommitsAddNoAgentOutput|TestDockerTypecheckStageCopiesEveryTSConfig|TestNoRestatingDocComments|TestNoServerFormattedClockTimes|TestEveryDatabasePackageClonesATemplate|TestEveryDatabasePackageTestRunsInParallel)$$
 
 # What every commit must pass. Database tests need TEST_DATABASE_URL (a superuser URL); without it,
-# a throwaway Postgres runs in Docker for the length of the tests.
+# scripts/with-test-postgres reuses a warm tmpfs Postgres 18 on 127.0.0.1:15432 (stable URL so
+# Go's test cache hits for unchanged DB packages).
 test:
 	scripts/with-test-capacity $(MAKE) test-suite
 
-# Internal target: the supervising test target holds capacity across formatting, vet and Postgres.
-# go vet runs before go test so their memory peaks do not overlap, and test concurrency/heap are
-# bounded to keep -race TSan shadow memory from ballooning on high-core hosts.
+# Internal target: the supervising test target holds capacity across formatting, vet, lint and Postgres.
 test-suite: typecheck-if-available
 	@test -z "$$(gofmt -l .)" || { gofmt -l .; echo "gofmt needed"; exit 1; }
 	go vet ./...
+	$(MAKE) --no-print-directory lint
 	@if [ -n "$$TEST_DATABASE_URL" ]; then \
-		GOGC=50 GOMEMLIMIT=384MiB go test -race -p 4 -parallel 6 -timeout=30m ./...; \
+		$(GO_TEST_ENV) go test $(GO_TEST_FLAGS) ./...; \
 	else \
-		scripts/with-test-postgres env GOGC=50 GOMEMLIMIT=384MiB go test -race -p 4 -parallel 6 -timeout=30m ./...; \
+		scripts/with-test-postgres env $(GO_TEST_ENV) go test $(GO_TEST_FLAGS) ./...; \
 	fi
 
-# Run one package's tests against their own throwaway Postgres, with the same capacity lease.
+# Forced uncached full run (pre-land / CI): identical flags plus -count=1.
+test-full:
+	scripts/with-test-capacity $(MAKE) test-suite GO_TEST_FLAGS="$(GO_TEST_FLAGS) -count=1"
+
+# Repo-wide lint checks (hygiene scan, tracked/outgoing agent output, doc comments, server clock
+# formatting, dbtest template/parallel checks).
+lint:
+	$(GO_TEST_ENV) go test -tags=lint $(GO_TEST_FLAGS) -run '$(LINT_TESTS)' ./internal/hygiene ./internal/dbtest
+
+# Run one package's tests with the same canonical flags and warm Postgres so cache entries match.
 test-pkg:
 	@test -n "$(PKG)" || { echo "usage: make test-pkg PKG=./internal/whatsnew"; exit 1; }
-	scripts/with-test-postgres env GOGC=50 GOMEMLIMIT=384MiB go test -race -parallel 6 -timeout=30m "$(PKG)"
+	scripts/with-test-postgres env $(GO_TEST_ENV) go test $(GO_TEST_FLAGS) "$(PKG)"
 
 # The mechanical checks gates send work back for, in seconds, on the branch's outgoing commits
 # (origin/main..HEAD) and working tree: private strings, a missing What's New entry, migration
