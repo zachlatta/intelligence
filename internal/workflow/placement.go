@@ -45,16 +45,132 @@ func placementRepos(d Definition, input, explicitRepo string) (required []string
 	return nil, "", nil
 }
 
-// runPlacementRepos are the directories a host must report to take queued run r.
-func runPlacementRepos(r run) []string {
+// runPlacementRepos are the directories a host must report to take run r, which has not started:
+// a fixed project's directory, the repository it asked for (requested_repo, even before its project
+// is selected), its selected repository, and a mapped workflow's tree source. A run still waiting on
+// dependencies also needs what its release will check (requestedRepoForRunTx, or a mapped route).
+func runPlacementRepos(ctx context.Context, tx pgx.Tx, r run) ([]string, error) {
 	var repos []string
-	if r.ProjectSelected && r.Repo != "" {
-		repos = append(repos, r.Repo)
+	add := func(dir string) {
+		if dir = strings.TrimSpace(dir); dir != "" && !slices.Contains(repos, dir) {
+			repos = append(repos, dir)
+		}
 	}
-	if d := r.Def.normalized(); d.Project.Mode == ProjectMap && d.Project.TreeSource != nil && !slices.Contains(repos, d.Project.TreeSource.Directory) {
-		repos = append(repos, d.Project.TreeSource.Directory)
+	d := r.Def.normalized()
+	if d.Project.Mode == ProjectFixed {
+		add(d.Project.Directory)
 	}
-	return repos
+	add(r.RequestedRepo)
+	if r.ProjectSelected {
+		add(r.Repo)
+	}
+	if r.Status == WaitingDependency || r.Status == DependencyBlocked {
+		switch d.Project.Mode {
+		case ProjectMatch:
+			repo, err := requestedRepoForRunTx(ctx, tx, r)
+			if err != nil {
+				return nil, err
+			}
+			add(repo)
+		case ProjectMap:
+			if d.Project.TreeSource == nil {
+				if route, err := ResolveProjectRoute(d.Project.Routes, nil, r.Input, "", ""); err == nil {
+					add(route.Directory)
+				}
+			}
+		}
+	}
+	if d.Project.Mode == ProjectMap && d.Project.TreeSource != nil {
+		add(d.Project.TreeSource.Directory)
+	}
+	return repos, nil
+}
+
+// reportingHosts are account's hosts, by name, that report every one of repos, connected or not.
+func reportingHosts(ctx context.Context, tx pgx.Tx, account int64, repos []string) ([]string, error) {
+	rows, err := tx.Query(ctx, `SELECT DISTINCT k.host FROM host_keys k
+		WHERE k.account_id = $1 AND NOT EXISTS (SELECT 1 FROM unnest($2::text[]) want(dir)
+			WHERE NOT EXISTS (SELECT 1 FROM host_repositories hr WHERE hr.host = k.host AND hr.directory = want.dir))
+		ORDER BY k.host`, account, repos)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+// lockReleaseQueues takes the queue locks a dependent run's release needs, before its row: its
+// host's, and for a run on host auto, those of every host of the account's that reports its
+// repository (placeReleasedAuto may move it to one), all in name order.
+func (e *Engine) lockReleaseQueues(ctx context.Context, tx pgx.Tx, id, host string) error {
+	r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", id))
+	if errors.Is(err, ErrNotFound) || err == nil && !r.HostAuto {
+		return lockQueue(ctx, tx, host)
+	}
+	if err != nil {
+		return err
+	}
+	repos, err := runPlacementRepos(ctx, tx, r)
+	if err != nil {
+		return err
+	}
+	hosts := []string{host}
+	if len(repos) > 0 {
+		reporting, err := reportingHosts(ctx, tx, r.Account, repos)
+		if err != nil {
+			return err
+		}
+		hosts = append(hosts, reporting...)
+	}
+	return lockQueues(ctx, tx, hosts...)
+}
+
+// placeReleasedAuto places a run on host auto whose dependencies are done, before its release
+// checks its repository on its host: on the first connected, available host with its repository
+// and room (its own first), else such a host without room (where it queues), else, with none
+// connected, a host of the account's that reports it. It stays when its host is one of those, or
+// when no host of the account's reports the repository (the release then fails it, saying so).
+// The caller holds lockReleaseQueues and the run's row.
+func (e *Engine) placeReleasedAuto(ctx context.Context, tx pgx.Tx, r run) (run, error) {
+	if !r.HostAuto {
+		return r, nil
+	}
+	repos, err := runPlacementRepos(ctx, tx, r)
+	if err != nil || len(repos) == 0 {
+		return r, err // a finder run needs no repository: any host does
+	}
+	hosts, err := e.eligibleHosts(ctx, tx, r.Account, repos)
+	if err != nil {
+		return r, err
+	}
+	target := ""
+	if len(hosts) > 0 {
+		if err := lockQueues(ctx, tx, hosts...); err != nil { // held already (lockReleaseQueues): re-entrant
+			return r, err
+		}
+		if target, err = e.firstWithRoom(ctx, tx, preferring(hosts, r.Host), r.Account, r.ID, r.WorkflowID, repos[0], true, r.Priority); err != nil {
+			return r, err
+		}
+		if target == "" {
+			target = preferring(hosts, r.Host)[0]
+		}
+	} else {
+		reporting, err := reportingHosts(ctx, tx, r.Account, repos)
+		if err != nil || len(reporting) == 0 || slices.Contains(reporting, r.Host) {
+			return r, err
+		}
+		target = reporting[0]
+		if err := lockQueue(ctx, tx, target); err != nil {
+			return r, err
+		}
+	}
+	if target == r.Host {
+		return r, nil
+	}
+	if err := e.moveRunHost(ctx, tx, r, target, "auto",
+		fmt.Sprintf("host auto, released from its dependencies: %s reports %s", target, strings.Join(repos, " and "))); err != nil {
+		return r, err
+	}
+	return scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", r.ID))
 }
 
 // eligibleHosts are account's hosts, by name, that can take a placed run now: connected (a stream
@@ -173,7 +289,7 @@ func (e *Engine) placeNewRun(ctx context.Context, tx pgx.Tx, account int64, d De
 	}
 	if len(hosts) == 0 {
 		if deps {
-			return d.Host, nil // an upstream run may yet set the repository up: placed when released
+			return d.Host, nil // an upstream run may yet set the repository up: placeReleasedAuto places it when released
 		}
 		return "", noEligibleHost(repos)
 	}
@@ -265,7 +381,10 @@ func (e *Engine) MoveRunHost(ctx context.Context, account int64, runID, to strin
 			return conflict("only a run that has not started can move to another host; this one is %s and has started on its host",
 				strings.ReplaceAll(r.Status, "_", " "))
 		}
-		repos := runPlacementRepos(r)
+		repos, err := runPlacementRepos(ctx, tx, r)
+		if err != nil {
+			return err
+		}
 		var hosts []string
 		if to == HostAuto {
 			if hosts, err = e.eligibleHosts(ctx, tx, account, repos); err != nil {
@@ -320,7 +439,13 @@ func (e *Engine) MoveRunHost(ctx context.Context, account int64, runID, to strin
 			return err
 		}
 		if r.Status == WaitingDependency {
-			msg = fmt.Sprintf("set to host auto: it waits on its dependencies on %s, and is placed when it joins the queue", r.Host)
+			// Placed for good when its dependencies are done (placeReleasedAuto); meanwhile on a
+			// connected host with its repository, when its own is not one.
+			if len(hosts) > 0 && !slices.Contains(hosts, r.Host) {
+				msg = fmt.Sprintf("set to host auto and moved from %s to %s, which has its repository; it is placed again when its dependencies are done", r.Host, hosts[0])
+				return e.moveRunHost(ctx, tx, r, hosts[0], "auto", "host auto, set by "+moverWords(ctx)+": "+hosts[0]+" has its repository")
+			}
+			msg = fmt.Sprintf("set to host auto: it waits on its dependencies on %s, and is placed on a host with its repository when they are done", r.Host)
 			return e.event(ctx, tx, r, "moved", nil, nil, msg)
 		}
 		// Stay where there is room; else go to the first other eligible host with room.
@@ -390,7 +515,11 @@ func (e *Engine) replaceOne(ctx context.Context, tx pgx.Tx, id string) error {
 	if err != nil {
 		return err
 	}
-	hosts, err := e.eligibleHosts(ctx, tx, r.Account, runPlacementRepos(r))
+	repos, err := runPlacementRepos(ctx, tx, r)
+	if err != nil {
+		return err
+	}
+	hosts, err := e.eligibleHosts(ctx, tx, r.Account, repos)
 	if err != nil {
 		return err
 	}

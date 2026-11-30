@@ -935,7 +935,10 @@ the queue moves it to the first eligible host that has room while its own has no
 the repository is never chosen; with no eligible host at all, the request is refused (400). A
 mapped workflow whose routes come from Git (`treeSource`) needs a named host. A run that waits on
 dependencies is placed on an eligible host when made (the workflow's, if none has its repository
-yet) and moves like any other once it queues. `workflow_runs.host_auto` marks such runs; their
+yet), and placed again when its dependencies are done, before its repository is checked: on an
+eligible host with its repository (one with room first), else, with none connected, a host of the
+account's that reports it; it fails only when no host of the account's reports its repository. It
+then moves like any other once it queues. `workflow_runs.host_auto` marks such runs; their
 retries stay on the host they ran on.
 
 **Moving a queued run.** `POST /api/workflow-runs/{id}/host` with `{"host":"host-b"}` (or
@@ -946,8 +949,9 @@ answered back into the queue) in place: the same run, the same approved proposal
 (`workflow_proposals.started_run_id` is unchanged), its place in the old host's queue released in
 the same transaction, holding both hosts' queue locks in name order before the run's row. It
 joins the new host's queue in the place its age gives it, with its memory estimate recomputed for
-that host. The target must be one of the account's hosts that reports the run's repository (400
-otherwise); moving to its own host answers 409, unless it was `auto` (then it stays there for
+that host. The target must be one of the account's hosts that reports the run's repository (its fixed
+directory, the repository it asked for even before its project is selected, its selected one, or
+for a run still waiting on dependencies what its release will check; 400 otherwise); moving to its own host answers 409, unless it was `auto` (then it stays there for
 good). A run that has started answers 409: running runs never move. Moving a run therefore never
 makes a second proposal or run. Every host change is a `moved` event and a row of
 `workflow_run_host_moves` (`from_host`, `to_host`, `kind`: `move` by hand or Grimm, `auto` by the

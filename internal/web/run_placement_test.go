@@ -282,3 +282,75 @@ func TestAMoveLeavesExactlyOneRun(t *testing.T) {
 		t.Fatalf("runs = %+v, want exactly one", r)
 	}
 }
+
+// startDependent posts a run of wf after upstream (on any finish), with host and repo.
+func startDependent(t *testing.T, h http.Handler, wf, input, host, repo, upstream string) string {
+	t.Helper()
+	body, _ := json.Marshal(map[string]any{"workflowId": wf, "input": input, "host": host, "repo": repo,
+		"dependsOn": []string{upstream}, "dependencyCondition": "on_any_finish"})
+	rec := call(t, h, http.MethodPost, "/api/workflow-runs", string(body), sameOriginFetch)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST dependent run = %d %s", rec.Code, rec.Body)
+	}
+	var out struct {
+		ID string `json:"id"`
+	}
+	json.Unmarshal(rec.Body.Bytes(), &out)
+	return out.ID
+}
+
+// An auto run that waits on a dependency, made while the only host with its repository was away,
+// is placed on that host when released, not failed on the workflow's host, which lacks it.
+func TestAnAutoDependentRunIsReleasedOntoAHostWithItsRepository(t *testing.T) {
+	t.Parallel()
+	f := newPlacementFleet(t)
+	f.roots["host-a"] = "/w/other" // only host-b has /w/app
+	f.load(t, "host-a", 10, 0.2)
+	f.load(t, "host-b", 10, 0.2)
+	upstream := startRun(t, f.h, f.wf, "Set things up")
+
+	f.clock.Add(2 * time.Minute) // host-b is away: only host-a and host-c report in
+	f.load(t, "host-a", 10, 0.2)
+	f.load(t, "host-c", 10, 0.2)
+	run := startDependent(t, f.h, f.wf, "Then fix the login page", "auto", "", upstream)
+	if s := runField(t, f.h, run, "status"); s != "waiting_dependency" {
+		t.Fatalf("dependent run = %v, want waiting_dependency", s)
+	}
+
+	f.load(t, "host-b", 10, 0.2) // back
+	if rec := call(t, f.h, http.MethodPost, "/api/workflow-runs/"+upstream+"/cancel", `{}`, sameOriginFetch); rec.Code != http.StatusNoContent {
+		t.Fatalf("cancel upstream = %d %s", rec.Code, rec.Body)
+	}
+	f.load(t, "host-b", 10, 0.2) // a queue pass: dependencies reconcile
+	if s := runField(t, f.h, run, "status"); s == "failed" || s == "waiting_dependency" {
+		t.Fatalf("released auto run = %v (%v), want started on host-b", s, runField(t, f.h, run, "error"))
+	}
+	if host, _ := runHost(t, f.h, run); host != "host-b" {
+		t.Fatalf("released auto run on %s, want host-b, the only host with /w/app", host)
+	}
+}
+
+// A run waiting on dependencies that names its repository cannot move to a host without it,
+// even before its project is selected.
+func TestAMoveOfAWaitingRunNeedsItsRequestedRepository(t *testing.T) {
+	t.Parallel()
+	f := newPlacementFleet(t)
+	f.load(t, "host-a", 97, 0.5)
+	match := workflow.Starting
+	match.Host = "host-a"
+	wf := createWorkflow(t, f.h, match)
+	upstream := startRun(t, f.h, f.wf, "Set things up")
+	run := startDependent(t, f.h, wf, "Fix the login page", "", "/w/app", upstream)
+	if s := runField(t, f.h, run, "status"); s != "waiting_dependency" {
+		t.Fatalf("dependent run = %v, want waiting_dependency", s)
+	}
+	if code, body := moveHost(t, f.h, run, "host-c"); code != http.StatusBadRequest || !strings.Contains(body, "/w/app") {
+		t.Fatalf("move to host-c = %d %s, want 400 naming /w/app", code, body)
+	}
+	if host, _ := runHost(t, f.h, run); host != "host-a" {
+		t.Fatalf("refused move left the run on %s", host)
+	}
+	if code, body := moveHost(t, f.h, run, "host-b"); code != http.StatusOK {
+		t.Fatalf("move to host-b = %d %s", code, body)
+	}
+}
