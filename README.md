@@ -2593,6 +2593,17 @@ that is not in the baseline. It also fails when a baselined error is gone, until
 `make typecheck-baseline` removes it, so the count only shrinks; `--update` refuses to add
 errors. Fix new errors with types, not by growing the baseline.
 
+Browser script behaviour tests are `internal/web/ts/*.test.ts`, run by `bun test` against
+[happy-dom](https://github.com/capricorn86/happy-dom) pages (`internal/web/ts/testutil/`). They
+load the committed `dist/` bundles, the `.ts` sources or the remaining `.js` files, and the inline
+scripts read from the page templates (`workflows.html`, `proposals.html`, `transcript.html`).
+The Go tests that cover the same behaviour call them with `runBunTest`, which skips where Bun is
+missing except under `CI` or `INTELLIGENCE_REQUIRE_BUN`. The image build runs them in its
+`typecheck` stage, so its Go test stage needs no Bun or Node. No Go test evaluates a browser
+script under Node; `internal/hygiene` fails if one does. (The opt-in Playwright checks, run only
+when `GRIMM_BROWSER_SCRIPT` or `GRIMM_WORKFLOW_BROWSER_SCRIPT` is set, still drive a real browser
+through Node.)
+
 `make typecheck` needs [Bun](https://bun.sh) to install the toolchain (`bun install
 --frozen-lockfile --ignore-scripts` into the git-ignored `node_modules/`); after that Node also
 runs it. `make test` runs it first wherever Bun or the installed toolchain is present and skips
