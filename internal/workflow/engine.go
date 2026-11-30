@@ -707,10 +707,10 @@ func (e *Engine) fetchGitFileFromHost(ctx context.Context, host, dir, commit, fi
 // definition names), and returns the run's id. A matched project starts its finder agent unless
 // an explicit repository is given; a fixed or mapped one starts the orchestrator directly.
 func (e *Engine) StartRun(ctx context.Context, account int64, workflowID, input, host string) (string, error) {
-	return e.startRunWithRepo(ctx, account, workflowID, input, host, "")
+	return e.startRunWithRepo(ctx, account, workflowID, input, host, "", nil)
 }
 
-func (e *Engine) startRunWithRepo(ctx context.Context, account int64, workflowID, input, host, repo string) (string, error) {
+func (e *Engine) startRunWithRepo(ctx context.Context, account int64, workflowID, input, host, repo string, launch *launchSecretsContext) (string, error) {
 	ctx, err := e.prepareVerifiedTree(ctx, account, workflowID, input, host)
 	if err != nil {
 		return "", err
@@ -719,7 +719,7 @@ func (e *Engine) startRunWithRepo(ctx context.Context, account int64, workflowID
 	var id string
 	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		var err error
-		id, err = e.startRunWithDepsTx(ctx, tx, account, workflowID, input, host, repo, time.Time{}, nil)
+		id, err = e.startRunWithDepsAndSecretsTx(ctx, tx, account, workflowID, input, host, repo, time.Time{}, nil, launch)
 		return err
 	})
 	if err == nil {

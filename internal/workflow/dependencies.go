@@ -311,22 +311,7 @@ func (e *Engine) StartRunWithSecrets(ctx context.Context, account int64, actorUs
 		launch = &launchSecretsContext{Actor: actorUsername, Submissions: secrets}
 	}
 	if len(dependsOn) == 0 {
-		ctx, err = e.prepareVerifiedTree(ctx, account, workflowID, input, host)
-		if err != nil {
-			return "", err
-		}
-		ctx, flushPushes := e.CollectPushes(ctx)
-		var id string
-		err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
-			var err error
-			id, err = e.startRunWithDepsAndSecretsTx(ctx, tx, account, workflowID, input, host, repo, time.Time{}, nil, launch)
-			return err
-		})
-		if err == nil {
-			e.sendFailureAlertsBestEffort(ctx)
-			flushPushes()
-		}
-		return id, err
+		return e.startRunWithRepo(ctx, account, workflowID, input, host, repo, launch)
 	}
 	ctx, flushPushes := e.CollectPushes(ctx)
 	var id string
