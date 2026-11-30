@@ -1,0 +1,9 @@
+# Starts the uploader when provisioning writes its env file into RAM.
+[Unit]
+Description=Start the PDW agent-sessions uploader once its env file arrives
+
+[Path]
+PathExists=/run/devbox-secrets/pdw-ingest.env
+
+[Install]
+WantedBy=default.target

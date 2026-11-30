@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# Upload a built devbox image to S3-compatible object storage (Hetzner Object Storage).
+#
+#   S3_ENDPOINT=https://<location>.your-objectstorage.com S3_BUCKET=<bucket> \
+#     deploy/devbox/upload [<out dir>/devbox-<version>.tar.zst]
+#
+# With no argument, uploads the newest artifact in DEVBOX_OUT (default .factory-scratch/devbox/out).
+# It checks the artifact against its .sha256 file first, refuses to replace a version already in
+# the bucket (set FORCE=1 to), and uploads three objects under S3_PREFIX (default "devbox/"):
+#
+#   <prefix><name>.tar.zst  then  <prefix><name>.manifest.json  then  <prefix><name>.tar.zst.sha256
+#
+# so a .sha256 object means the upload is complete. Boxes fetch the tarball with a short-lived
+# presigned URL and check it against the sha256 (devbox-install --image-sha256).
+#
+# Environment:
+#   S3_ENDPOINT   https endpoint (required)          S3_BUCKET   bucket name (required)
+#   S3_REGION     SigV4 region (default: the endpoint's first label, e.g. fsn1)
+#   S3_PREFIX     key prefix (default devbox/)
+#   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY   credentials, from the environment only; they are
+#                 passed to curl on stdin, never as arguments. Nothing here stores them.
+#   DRY_RUN=1     print what would be uploaded and exit
+#
+# Uses curl's SigV4 signing (single PUT, up to 5 GiB per object, the S3 single-upload limit).
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+die() { printf 'upload: %s\n' "$*" >&2; exit 1; }
+
+artifact=${1:-}
+if [ -z "$artifact" ]; then
+  repo=$(git -C "$here" rev-parse --show-toplevel)
+  out=${DEVBOX_OUT:-$repo/.factory-scratch/devbox/out}
+  # shellcheck disable=SC2012 # names are ours: devbox-<version>.tar.zst
+  artifact=$(ls -t "$out"/devbox-*.tar.zst 2>/dev/null | head -1)
+  [ -n "$artifact" ] || die "no artifact in $out: run make -C deploy/devbox image"
+fi
+[ -f "$artifact" ] || die "$artifact does not exist"
+dir=$(cd "$(dirname "$artifact")" && pwd)
+file=$(basename "$artifact")
+name=${file%.tar.zst}
+[ "$name" != "$file" ] || die "$file is not a .tar.zst"
+sha_file="$dir/$file.sha256"
+manifest="$dir/$name.manifest.json"
+[ -f "$sha_file" ] || die "missing $sha_file"
+[ -f "$manifest" ] || die "missing $manifest"
+
+: "${S3_ENDPOINT:?set S3_ENDPOINT (e.g. https://fsn1.your-objectstorage.com)}"
+: "${S3_BUCKET:?set S3_BUCKET}"
+endpoint=${S3_ENDPOINT%/}
+case "$endpoint" in
+  https://*) ;;
+  http://127.0.0.1:*|http://localhost:*) ;; # tests against a local fake
+  *) die "S3_ENDPOINT must be https" ;;
+esac
+[[ "$S3_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]] || die "S3_BUCKET is not a valid bucket name"
+prefix=${S3_PREFIX-devbox/}
+host=${endpoint#*://}
+region=${S3_REGION:-${host%%.*}}
+
+echo "upload: checking $file against its sha256"
+(cd "$dir" && sha256sum -c --quiet "$file.sha256") || die "$file does not match $file.sha256"
+size=$(stat -c %s "$artifact")
+[ "$size" -le $((5 * 1024 * 1024 * 1024)) ] || die "$file is over 5 GiB, the single PUT limit"
+
+url() { printf '%s/%s/%s%s' "$endpoint" "$S3_BUCKET" "$prefix" "$1"; }
+
+if [ "${DRY_RUN:-}" = 1 ]; then
+  for f in "$file" "$name.manifest.json" "$file.sha256"; do echo "upload: would PUT $(url "$f")"; done
+  exit 0
+fi
+: "${AWS_ACCESS_KEY_ID:?set AWS_ACCESS_KEY_ID (from the environment, never committed)}"
+: "${AWS_SECRET_ACCESS_KEY:?set AWS_SECRET_ACCESS_KEY (from the environment, never committed)}"
+
+# curl options with the credentials go in on stdin (-K -), so they never show in ps
+cfg_quote() { local s=${1//\\/\\\\}; printf '%s' "${s//\"/\\\"}"; }
+s3() { # s3 <curl args...>
+  printf 'user = "%s:%s"\n' "$(cfg_quote "$AWS_ACCESS_KEY_ID")" "$(cfg_quote "$AWS_SECRET_ACCESS_KEY")" |
+    curl -K - --aws-sigv4 "aws:amz:$region:s3" -sS "$@"
+}
+
+if [ "${FORCE:-}" != 1 ]; then
+  code=$(s3 -o /dev/null -w '%{http_code}' -I "$(url "$file.sha256")") || die "cannot reach $endpoint"
+  case "$code" in
+    200) die "$S3_BUCKET/$prefix$file.sha256 exists: this version is uploaded (FORCE=1 replaces it)" ;;
+    404|403) ;;
+    *) die "HEAD $S3_BUCKET/$prefix$file.sha256: HTTP $code" ;;
+  esac
+fi
+
+sha=$(cut -d' ' -f1 "$sha_file")
+put() { # put <local file> <key> <content type>
+  local code
+  echo "upload: PUT $S3_BUCKET/$prefix$2"
+  code=$(s3 -o /dev/null -w '%{http_code}' -X PUT -T "$1" \
+    -H "Content-Type: $3" -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" \
+    -H "x-amz-meta-sha256: $sha" "$(url "$2")") || die "PUT $2 failed"
+  [ "$code" = 200 ] || die "PUT $2: HTTP $code"
+}
+put "$artifact" "$file" application/zstd
+put "$manifest" "$name.manifest.json" application/json
+put "$sha_file" "$file.sha256" text/plain
+echo "upload: done: $S3_BUCKET/$prefix$file (sha256 $sha, $size bytes)"

@@ -3203,6 +3203,11 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
     (below) but not each agent's processes, CPU or OOM kills: those read `/proc` and the eBPF probe.
 - eBPF probe: once per Linux host, after the host client, run `deploy/install-probe` (it needs
   sudo). After that the probe updates itself. Logs: `journalctl -u intelligence-probe`.
+- Burst devboxes (on-demand Hetzner auction servers): `deploy/devbox` builds the devbox rootfs
+  image (a versioned `.tar.zst` with a sha256 manifest, ready for object storage), the Rescue
+  installer (LUKS2 over NVMe RAID0, unlocked over dropbear SSH with a key that is never on disk) and
+  the teardown wipe with its verification. `deploy/devbox/README.md` has the details; nothing there
+  orders a server.
 
 ## License
 

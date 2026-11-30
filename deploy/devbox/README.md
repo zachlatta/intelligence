@@ -1,0 +1,185 @@
+# Devbox image, Rescue installer and secure wipe
+
+Burst devboxes are Hetzner auction servers that Intelligence orders when the queue backs up and
+cancels when they go idle. This directory holds the parts that run on the box: the root filesystem
+image, the installer that puts it on encrypted disks from Hetzner Rescue, and the wipe that runs
+before cancellation. Nothing here orders, cancels or touches a real server; the provider code that
+does (Robot API, key handling in Intelligence's memory) is separate.
+
+| Path | What it is |
+| --- | --- |
+| `versions.env` | Every pinned input: base image digest, apt snapshot, vendor versions and sha256s |
+| `image/Dockerfile`, `image/rootfs/` | The rootfs: Ubuntu 26.04 LTS with the primary agent host's toolchain |
+| `image/build` | Builds the image and writes the artifact, its `.sha256` and its manifest |
+| `image/repack.py` | Turns `docker export` into a deterministic tarball |
+| `image/scan-secrets` | Fails the build if the rootfs carries a key, token or login |
+| `install/devbox-install` | The Rescue installer (LUKS2 over NVMe RAID0, dropbear unlock) |
+| `wipe/devbox-wipe` | Header destruction, disk wipe and verification, with a JSON result |
+| `upload` | Puts an artifact in S3-compatible object storage |
+| `vm/` | The QEMU/KVM dry run of install, encrypted boot, unlock and wipe |
+| `devbox_test.go` | Unit tests for the scripts (part of the repository's `make test`) |
+
+`make -C deploy/devbox image|upload|dryrun|test|lint` runs each step.
+
+## The image
+
+`image/build` (Linux, Docker, Go, git, python3, zstd) writes three files to
+`.factory-scratch/devbox/out`:
+
+```
+devbox-ubuntu-26.04-<apt snapshot date>-<commit>.tar.zst          the rootfs
+devbox-ubuntu-26.04-<apt snapshot date>-<commit>.tar.zst.sha256   sha256sum format
+devbox-ubuntu-26.04-<apt snapshot date>-<commit>.manifest.json    version, sha256, sizes, inputs
+```
+
+The version names the apt snapshot and the commit, so each build of a commit has one name; a
+build from uncommitted changes gets `-dirty`. The manifest records the source commit, the base
+image digest, the apt snapshot, every tool version, the sha256 of the binaries the build host
+supplies, and the commit of each repository checkout in the image.
+
+What is in it, matching the primary agent host:
+
+- Ubuntu 26.04 LTS with the generic kernel, GRUB for BIOS and UEFI, `mdadm`, `cryptsetup` with
+  `dropbear-initramfs`, and `systemd-zram-generator` (swap in RAM only, never on the disks).
+- The `zrl` user (uid 1000, passwordless sudo, no password login), with `~/dev/<org>/<repo>`
+  checkouts so `host_repositories` paths match the primary agent host. The default is this
+  repository at the build's commit; `DEVBOX_MIRRORS="org/repo[@ref] ..."` adds more, cloned with
+  the build host's git access. Each origin is plain `https://github.com/<org>/<repo>.git` with no
+  credentials; the build fails if a checkout's git config carries any.
+- UFW: deny all incoming, allow everything in on `tailscale0`, nothing else. OpenSSH listens but
+  only Tailscale reaches it (keys only, no root login).
+- Docker CE with the `local` log driver. Two layers keep containers off the public network:
+  `daemon.json` sets `"ip": "127.0.0.1"`, so a plain `-p 8080:80` binds loopback only; and since
+  an explicit `-p 0.0.0.0:5432:5432` would still publish (Docker's DNAT and FORWARD rules run ahead
+  of UFW), a `DOCKER-USER` rule in UFW's `after.rules` and `after6.rules` drops every new
+  connection to a container unless it comes in on `tailscale0` or a Docker bridge. Replies and the
+  containers' own outbound traffic pass.
+- `/run/devbox-secrets`: a RAM-only tmpfs (`mode=0700`, owned by `zrl`, 16 MiB, `nosuid,nodev,
+  noexec`) mounted at boot by `run-devbox\x2dsecrets.mount`. `~/.claude/.credentials.json`,
+  `~/.codex/auth.json` and `~/.gemini/antigravity-cli/antigravity-oauth-token` are symlinks to
+  `claude-credentials.json`, `codex-auth.json` and `agy-oauth-token` in it, so the subscription
+  logins the broker delivers at boot never touch a disk. There is no `cswap`: logins switch by
+  swapping those files.
+- The PDW agent-sessions uploader, as on the primary agent host
+  (`personal-data-warehouse-agent-sessions-upload.service`, a user unit running `pdw ingest
+  agent-sessions --watch 300s`). Its env file, `/run/devbox-secrets/pdw-ingest.env`, arrives at
+  boot; until then the unit is skipped, and its `.path` unit starts it when the file appears.
+- Tailscale, Go, Node, Bun, uv, gh, git-lfs, Postgres, poppler-utils, `claude` (native binary),
+  `codex` and `paseo` (npm), all at the primary agent host's versions. `agy` and `pdw` have no public pinned
+  download, so the build copies them from its own `PATH` (or `DEVBOX_AGY`/`DEVBOX_PDW`) and
+  records their sha256. Both update themselves.
+- `intelligence` built from the commit, at `~/.local/bin/intelligence` (the host client, a user
+  unit) and `/usr/local/lib/intelligence/intelligence` (the probe). Both units start only once
+  provisioning writes `~/.config/intelligence/host.env` and `/etc/intelligence/probe.env`.
+- `devbox-wipe` at `/usr/local/sbin/devbox-wipe` for the live header erase at teardown.
+
+Zero baked secrets: the build deletes OpenSSH and dropbear host keys, the snakeoil TLS key, the
+machine id and every initramfs, and `image/scan-secrets` then fails the build on any secret-only
+file (host keys, CLI logins, git and cloud credentials, Tailscale state, Intelligence host keys),
+a non-empty machine id, or a private key or token in the text of configuration and home files.
+Per-box keys are made by the installer; credentials arrive at boot into RAM (`/run/devbox-secrets`).
+The only credential paths in the image are the three dangling login symlinks into that tmpfs, and
+`scan-secrets` allows exactly those links with exactly those targets.
+
+Reproducibility: the base image is pinned by digest, apt reads `snapshot.ubuntu.com` at
+`APT_SNAPSHOT`, npm resolves dependencies as published before `NPM_BEFORE`, every vendor download
+is checked against its sha256, and the tarball is repacked with sorted entries, numeric owners and
+mtimes clamped to the commit time. So a rebuild resolves exactly the same package and tool
+versions, and two exports of one built image pack to identical bytes. A rebuild from scratch is
+not promised to be byte-identical: package scripts write some dates and generated caches (the
+password-change day in `/etc/shadow`, for one). To move to newer packages, bump the snapshot and
+the versions together.
+
+## Hosting the image
+
+The image lives in a private bucket in Hetzner Object Storage on the devboxes account. Boxes fetch
+it with a short-lived presigned URL and check it against the sha256 from the manifest.
+
+```
+S3_ENDPOINT=https://fsn1.your-objectstorage.com S3_BUCKET=<bucket> \
+  AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... deploy/devbox/upload
+```
+
+`upload` checks the artifact against its `.sha256`, refuses to overwrite a version that is already
+there (`FORCE=1` replaces it), and puts the tarball, then the manifest, then the `.sha256` under
+`S3_PREFIX` (default `devbox/`): a `.sha256` object means the upload finished. The credentials come
+from the environment only and reach curl on stdin, never as arguments. `DRY_RUN=1` prints the plan.
+It signs with curl's SigV4 in a single PUT, so an artifact must be under 5 GiB.
+
+## Installing from Rescue
+
+Run as root in Hetzner Rescue (the provider copies the script over SSH):
+
+```
+devbox-install --yes --image-url '<presigned URL>' --image-sha256 <sha256> \
+  --unlock-key 'ssh-ed25519 AAAA... intelligence-unlock' --hostname devbox-<id> \
+  [--disk /dev/nvme0n1 --disk /dev/nvme1n1] [--ip dhcp] [--overlay DIR] < passphrase
+```
+
+Hetzner's `installimage` cannot put a custom tarball on LUKS2 with a chosen cipher and a dropbear
+unlock, so this script does that step itself with the tools Rescue has:
+
+1. Each disk (default: every NVMe disk) gets GPT: BIOS boot (1 MiB), ESP (256 MiB), `/boot`
+   (1 GiB), and the rest for RAID. Only the first disk's ESP and `/boot` are used. They hold the
+   stock kernel, the initramfs and the unlock public key: no secrets and no user data.
+2. `mdadm` RAID0 over the RAID partitions (speed over redundancy: the box is ephemeral).
+3. LUKS2, `aes-xts-plain64` with a 512-bit key, Argon2id, 4 KiB sectors; ext4 for `/`.
+4. The image is downloaded into the new encrypted filesystem and its sha256 checked before
+   anything is extracted. A mismatch stops the install with nothing installed.
+5. fstab, crypttab, mdadm.conf, a fresh machine id, fresh OpenSSH and dropbear host keys, the
+   dropbear authorized key (forced to `cryptroot-unlock`, no forwarding), GRUB for BIOS and UEFI,
+   and an initramfs that brings up the network (`ip=dhcp`, or a static `--ip`) for dropbear.
+
+The passphrase is one line on stdin (send 64 hex characters of a 256-bit random key). It stays in
+the shell's memory: never in a file, an argument or the environment. The script prints JSON with
+the LUKS and RAID UUIDs, the image sha256 and the dropbear and OpenSSH host public keys, which the
+unlocker pins. After the reboot out of Rescue, the box waits in its initramfs:
+
+```
+printf '%s' "$passphrase" | ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile=<pinned> root@<box>
+```
+
+runs `cryptroot-unlock`, which passes every byte of stdin on as the passphrase (so no trailing
+newline), and the box boots. Argon2id is set to about 1 second: the key is random, so a slow PBKDF
+adds nothing, and `cryptroot-unlock` stops waiting after 10 seconds. A reboot locks it again,
+and nothing on disk can unlock it.
+
+## Teardown wipe
+
+```
+devbox-wipe header --live          on the box before teardown: destroy the LUKS header under /
+devbox-wipe wipe DISK...           in Rescue: release, zero headers, nvme format, verify
+devbox-wipe verify DISK...         only verify
+```
+
+`wipe` closes dm-crypt mappings and stops md arrays on the disks (zeroing the LUKS header on the
+way), zeroes RAID superblocks, then tries `nvme format --ses=2` (crypto erase, if the controller's
+FNA bit 2 says it can), then `--ses=1` (user data erase), then `blkdiscard`, verifying after each
+and stopping at the first that verifies. Verification needs, on every disk: `cryptsetup isLuks`
+fails on the disk and each partition, `blkid -p` finds nothing, and reads return only zeros (the
+first and last 64 MiB and a 1 MiB sample every 1/256th of the disk). The result is one JSON object
+on stdout (and `--json FILE`); `wipe_method` is the weakest method any disk needed, as recorded in
+`devbox_instances.wipe_method`, or `none` if a disk did not verify. Exit 0 only when every disk
+verified.
+
+## VM dry run
+
+`deploy/devbox/vm/dryrun` (Docker and `/dev/kvm`) runs the lifecycle in QEMU inside a container
+that gets only `/dev/kvm`, with disk images as files, so nothing touches the host's disks, md or
+dm-crypt, and nothing leaves the host:
+
+1. **Install:** a stand-in Rescue (the image's own kernel and tools) refuses a wrong sha256, then
+   installs onto two emulated NVMe disks, fetching the image over HTTP from the container.
+2. **Boot:** UEFI boots the disks; the harness pins dropbear's host key against the installer's
+   output, sends a wrong passphrase (refused), then the right one. The box boots and reports on
+   the serial console: root on LUKS2 aes-xts over RAID0, zram swap only, UFW, the secrets tmpfs and
+   login symlinks, the PDW uploader (enabled, skipped without its env file), Docker, the toolchain.
+   It runs two containers, one with `-p 0.0.0.0:18080:8080` and one with a default `-p`. Its
+   public SSH port and the `0.0.0.0` container port must both be closed from outside the VM; then,
+   as a control, the box bypasses `DOCKER-USER` for a moment and the same probe must get through. It then destroys its own LUKS header and powers
+   off. The disks must not contain the passphrase anywhere.
+3. **Wipe:** `verify` must fail on the unwiped disks, a LUKS disk and a disk with non-zero data in
+   the middle. After `wipe`, `verify` must pass on all four.
+
+`.factory-scratch/devbox/vm/summary.json` lists each check with its evidence, and `summary.txt`
+has one line per check. The test credentials are generated per run.

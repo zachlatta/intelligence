@@ -1,0 +1,15 @@
+# Dry run only (never in the image): report how the installed box booted, then power off.
+[Unit]
+Description=Devbox dry run: boot report
+After=docker.service ufw.service tailscaled.service ssh.service network-online.target systemd-user-sessions.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/devbox-dryrun-report
+StandardOutput=journal+console
+StandardError=journal+console
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target

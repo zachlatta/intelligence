@@ -1,0 +1,665 @@
+// Package devbox holds tests for the devbox image pipeline, Rescue installer, wipe and upload
+// scripts in this directory. They run the scripts against files and local fake servers, never
+// against real disks or services. The VM dry run (vm/dryrun) covers what needs a real kernel.
+package devbox
+
+import (
+	"archive/tar"
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func need(t *testing.T, cmds ...string) {
+	t.Helper()
+	for _, c := range cmds {
+		if _, err := exec.LookPath(c); err != nil {
+			t.Skipf("no %s", c)
+		}
+	}
+}
+
+// run runs a script with env added to the environment; it returns stdout, stderr and the exit code.
+func run(t *testing.T, env []string, stdin string, name string, args ...string) (string, string, int) {
+	t.Helper()
+	cmd := exec.Command(name, args...)
+	cmd.Env = append(os.Environ(), env...)
+	cmd.Stdin = strings.NewReader(stdin)
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	err := cmd.Run()
+	code := 0
+	if err != nil {
+		ee, ok := err.(*exec.ExitError)
+		if !ok {
+			t.Fatalf("%s: %v", name, err)
+		}
+		code = ee.ExitCode()
+	}
+	return out.String(), errb.String(), code
+}
+
+func TestShellScriptsPassShellcheck(t *testing.T) {
+	need(t, "shellcheck")
+	scripts := []string{"image/build", "install/devbox-install", "wipe/devbox-wipe", "upload", "vm/dryrun",
+		"vm/inside", "vm/scenario", "image/rootfs/usr/local/sbin/devbox-firstboot"}
+	args := []string{"-x"}
+	for _, s := range scripts {
+		args = append(args, filepath.Join("deploy/devbox", s))
+	}
+	// shellcheck -x resolves "source=deploy/devbox/..." from the repository root
+	cmd := exec.Command("shellcheck", args...)
+	cmd.Dir = "../.."
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("shellcheck: %v\n%s", err, out)
+	}
+}
+
+type wipeResult struct {
+	OK         bool   `json:"ok"`
+	Action     string `json:"action"`
+	WipeMethod string `json:"wipe_method"`
+	Disks      []struct {
+		Device   string `json:"device"`
+		Verified bool   `json:"verified"`
+		Checks   struct {
+			NotLUKS    bool `json:"not_luks"`
+			BlkidEmpty bool `json:"blkid_empty"`
+			ZeroReads  bool `json:"zero_reads"`
+		} `json:"checks"`
+		Samples        int      `json:"samples"`
+		NonzeroOffsets []int64  `json:"nonzero_offsets"`
+		Errors         []string `json:"errors"`
+	} `json:"disks"`
+}
+
+// disk makes a sparse all-zero file of size MiB.
+func disk(t *testing.T, mib int64) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "disk.img")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := f.Truncate(mib << 20); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func verify(t *testing.T, paths ...string) (wipeResult, int) {
+	t.Helper()
+	// 8 MiB edges instead of 64 keep the test quick; the sampling is the same
+	out, errOut, code := run(t, []string{"DEVBOX_WIPE_EDGE_MIB=8", "DEVBOX_WIPE_SAMPLES=256"}, "", "wipe/devbox-wipe",
+		append([]string{"verify"}, paths...)...)
+	var r wipeResult
+	if err := json.Unmarshal([]byte(out), &r); err != nil {
+		t.Fatalf("verify output is not JSON: %v\nstdout: %s\nstderr: %s", err, out, errOut)
+	}
+	return r, code
+}
+
+func TestVerifyPassesOnZeroDisk(t *testing.T) {
+	need(t, "bash", "dd", "blkid", "cryptsetup")
+	r, code := verify(t, disk(t, 512))
+	if code != 0 || !r.OK || r.Action != "verify" || len(r.Disks) != 1 || !r.Disks[0].Verified {
+		t.Fatalf("zero disk: exit %d, %+v", code, r)
+	}
+	if c := r.Disks[0].Checks; !c.NotLUKS || !c.BlkidEmpty || !c.ZeroReads {
+		t.Fatalf("zero disk checks: %+v", c)
+	}
+	// both 8 MiB edges plus a 1 MiB sample every 2 MiB (1/256th) in between: offsets 8 to 502 MiB
+	if r.Disks[0].Samples != 2+248 {
+		t.Fatalf("samples = %d", r.Disks[0].Samples)
+	}
+}
+
+func TestVerifyFailsOnNonzeroData(t *testing.T) {
+	need(t, "bash", "dd", "blkid", "cryptsetup")
+	p := disk(t, 512)
+	f, err := os.OpenFile(p, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// one byte in the middle, away from where any signature lives
+	if _, err := f.WriteAt([]byte{0x5a}, 256<<20+17); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	r, code := verify(t, p)
+	if code != 1 || r.OK || r.Disks[0].Verified {
+		t.Fatalf("non-zero disk passed: exit %d, %+v", code, r)
+	}
+	c := r.Disks[0].Checks
+	if !c.NotLUKS || !c.BlkidEmpty || c.ZeroReads {
+		t.Fatalf("want only zero_reads to fail: %+v", c)
+	}
+	if len(r.Disks[0].NonzeroOffsets) != 1 || r.Disks[0].NonzeroOffsets[0] != 256<<20 {
+		t.Fatalf("nonzero offsets = %v", r.Disks[0].NonzeroOffsets)
+	}
+}
+
+func TestVerifyFailsOnLUKSDisk(t *testing.T) {
+	need(t, "bash", "dd", "blkid", "cryptsetup")
+	p := disk(t, 64)
+	cmd := exec.Command("cryptsetup", "luksFormat", "-q", "--type", "luks2", "--pbkdf", "pbkdf2",
+		"--pbkdf-force-iterations", "1000", "--key-file", "-", p)
+	cmd.Stdin = strings.NewReader("throwaway-test-passphrase-0123456789")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Skipf("cannot luksFormat a file here: %v %s", err, out)
+	}
+	r, code := verify(t, p)
+	if code != 1 || r.OK {
+		t.Fatalf("LUKS disk passed: exit %d, %+v", code, r)
+	}
+	if c := r.Disks[0].Checks; c.NotLUKS || c.BlkidEmpty {
+		t.Fatalf("want not_luks and blkid_empty false: %+v", c)
+	}
+}
+
+func TestVerifyFailsOnPartitionTable(t *testing.T) {
+	need(t, "bash", "dd", "blkid", "cryptsetup", "sgdisk")
+	p := disk(t, 64)
+	if out, err := exec.Command("sgdisk", "-n", "1:0:+8M", p).CombinedOutput(); err != nil {
+		t.Fatalf("sgdisk: %v %s", err, out)
+	}
+	r, code := verify(t, p)
+	if code != 1 || r.OK || r.Disks[0].Checks.BlkidEmpty {
+		t.Fatalf("GPT disk passed: exit %d, %+v", code, r)
+	}
+}
+
+func TestVerifyReportsEveryDisk(t *testing.T) {
+	need(t, "bash", "dd", "blkid", "cryptsetup")
+	good, bad := disk(t, 16), disk(t, 16)
+	if err := os.WriteFile(bad, bytes.Repeat([]byte{1}, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r, code := verify(t, good, bad)
+	if code != 1 || r.OK || len(r.Disks) != 2 || !r.Disks[0].Verified || r.Disks[1].Verified {
+		t.Fatalf("exit %d, %+v", code, r)
+	}
+}
+
+func TestWipeAndHeaderNeedRootAndArguments(t *testing.T) {
+	need(t, "bash")
+	if os.Geteuid() == 0 {
+		t.Skip("running as root")
+	}
+	for _, args := range [][]string{{"wipe", "/nonexistent"}, {"header", "--live"}, {"wipe"}, {}, {"bogus"}} {
+		if _, _, code := run(t, nil, "", "wipe/devbox-wipe", args...); code != 2 {
+			t.Errorf("devbox-wipe %v: exit %d, want 2", args, code)
+		}
+	}
+}
+
+// tarEntry is one entry of a test tarball.
+type tarEntry struct {
+	name, body, link string
+	typ              byte
+	mtime            int64
+	uname            string
+}
+
+func writeTar(t *testing.T, path string, entries []tarEntry) {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, e := range entries {
+		typ := e.typ
+		if typ == 0 {
+			typ = tar.TypeReg
+		}
+		h := &tar.Header{Name: e.name, Typeflag: typ, Mode: 0o644, Linkname: e.link, Uname: e.uname,
+			ModTime: time.Unix(e.mtime, 0), Format: tar.FormatPAX}
+		if typ == tar.TypeDir {
+			h.Mode = 0o755
+		}
+		if typ == tar.TypeReg {
+			h.Size = int64(len(e.body))
+		}
+		if err := tw.WriteHeader(h); err != nil {
+			t.Fatal(err)
+		}
+		if typ == tar.TypeReg {
+			if _, err := tw.Write([]byte(e.body)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func scan(t *testing.T, entries []tarEntry) (string, int) {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "rootfs.tar")
+	writeTar(t, p, entries)
+	out, errOut, code := run(t, nil, "", "python3", "image/scan-secrets", p)
+	return out + errOut, code
+}
+
+// home is the image user's home in a rootfs tarball (DEVBOX_USER, zrl by default)
+var home = filepath.Join("home", "zrl")
+
+func TestScanSecrets(t *testing.T) {
+	need(t, "python3")
+	clean := []tarEntry{
+		{name: "etc/", typ: tar.TypeDir},
+		{name: "etc/machine-id", body: ""},
+		{name: "etc/ssh/ssh_host_ed25519_key.pub", body: "ssh-ed25519 AAAA test"},
+		{name: "etc/ssl/certs/ca.pem", body: "-----BEGIN CERTIFICATE-----\n"},
+		// Go's sources carry test keys: outside the scanned configuration and home trees
+		{name: "usr/local/go/src/crypto/tls/testdata/key.pem", body: "-----BEGIN RSA " + "PRIVATE KEY-----\n"},
+	}
+	if out, code := scan(t, clean); code != 0 {
+		t.Fatalf("clean rootfs flagged (exit %d):\n%s", code, out)
+	}
+	key := "-----BEGIN OPENSSH " + "PRIVATE KEY-----\n"
+	cases := map[string][]tarEntry{
+		"etc/ssh/ssh_host_ed25519_key":                     {{name: "etc/ssh/ssh_host_ed25519_key", body: key}},
+		"etc/dropbear/initramfs/dropbear_ed25519_host_key": {{name: "etc/dropbear/initramfs/dropbear_ed25519_host_key", body: "x"}},
+		"etc/ssl/private/ssl-cert-snakeoil.key":            {{name: "etc/ssl/private/ssl-cert-snakeoil.key", body: "x"}},
+		home + "/.claude/.credentials.json":                {{name: home + "/.claude/.credentials.json", body: "{}"}},
+		home + "/.codex/auth.json":                         {{name: home + "/.codex/auth.json", body: "{}"}},
+		home + "/.config/intelligence/host.key":            {{name: home + "/.config/intelligence/host.key", body: "k"}},
+		home + "/.ssh/id_ed25519":                          {{name: home + "/.ssh/id_ed25519", body: "k"}},
+		"var/lib/tailscale/tailscaled.state":               {{name: "var/lib/tailscale/tailscaled.state", body: "{}"}},
+		"etc/app.conf: private-key":                        {{name: "etc/app.conf", body: "x\n" + key}},
+		"root/.bashrc: token":                              {{name: "root/.bashrc", body: "export T=ghp_" + strings.Repeat("a", 36)}},
+		"etc/machine-id: not empty":                        {{name: "etc/machine-id", body: "0123456789abcdef0123456789abcdef\n"}},
+	}
+	for want, extra := range cases {
+		entries := append([]tarEntry{}, clean...)
+		if strings.HasPrefix(want, "etc/machine-id") {
+			entries = entries[:1]
+		}
+		entries = append(entries, extra...)
+		out, code := scan(t, entries)
+		if code != 1 || !strings.Contains(out, want) {
+			t.Errorf("%s: exit %d, output:\n%s", want, code, out)
+		}
+	}
+	// the CLI logins are symlinks into the RAM-only /run/devbox-secrets, made in the image on purpose
+	ramLinks := []tarEntry{
+		{name: home + "/.claude/.credentials.json", typ: tar.TypeSymlink, link: "/run/devbox-secrets/claude-credentials.json"},
+		{name: home + "/.codex/auth.json", typ: tar.TypeSymlink, link: "/run/devbox-secrets/codex-auth.json"},
+		{name: home + "/.gemini/antigravity-cli/antigravity-oauth-token", typ: tar.TypeSymlink, link: "/run/devbox-secrets/agy-oauth-token"},
+	}
+	if out, code := scan(t, append(append([]tarEntry{}, clean...), ramLinks...)); code != 0 {
+		t.Errorf("RAM-only credential symlinks flagged (exit %d):\n%s", code, out)
+	}
+	for want, extra := range map[string]tarEntry{
+		// a login symlink pointing anywhere else is a secret on disk
+		home + "/.claude/.credentials.json": {name: home + "/.claude/.credentials.json", typ: tar.TypeSymlink, link: "/srv/creds.json"},
+		// the right target at another secret path is not one of the three
+		home + "/.ssh/id_ed25519": {name: home + "/.ssh/id_ed25519", typ: tar.TypeSymlink, link: "/run/devbox-secrets/claude-credentials.json"},
+		// another user's home is not the devbox user's
+		"root/.codex/auth.json": {name: "root/.codex/auth.json", typ: tar.TypeSymlink, link: "/run/devbox-secrets/codex-auth.json"},
+	} {
+		out, code := scan(t, append(append([]tarEntry{}, clean...), extra))
+		if code != 1 || !strings.Contains(out, want) {
+			t.Errorf("%s -> %s: exit %d:\n%s", want, extra.link, code, out)
+		}
+	}
+	if out, code := scan(t, clean[:1]); code != 1 || !strings.Contains(out, "etc/machine-id: missing") {
+		t.Errorf("missing machine-id: exit %d:\n%s", code, out)
+	}
+}
+
+func readTar(t *testing.T, data []byte) []*tar.Header {
+	t.Helper()
+	var hs []*tar.Header
+	tr := tar.NewReader(bytes.NewReader(data))
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			return hs
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		hs = append(hs, h)
+	}
+}
+
+func TestRepackIsDeterministic(t *testing.T) {
+	need(t, "python3")
+	dir := t.TempDir()
+	src := filepath.Join(dir, "export.tar")
+	future := int64(4102444800) // 2100
+	writeTar(t, src, []tarEntry{
+		{name: "usr/", typ: tar.TypeDir, mtime: future},
+		{name: "usr/bin/", typ: tar.TypeDir},
+		// a hard link whose sorted name comes before its target's
+		{name: "usr/bin/zz-real", body: "binary", mtime: future, uname: "builder"},
+		{name: "usr/bin/aa-link", typ: tar.TypeLink, link: "usr/bin/zz-real"},
+		{name: ".dockerenv", body: ""},
+		{name: "etc/", typ: tar.TypeDir},
+		{name: "etc/hostname", body: "0123abcd\n"},
+		{name: "etc/resolv.conf", body: ""},
+		{name: "etc/hosts", body: "container-address 0123abcd\n"},
+	})
+	repack := func() []byte {
+		cmd := exec.Command("python3", "image/repack.py", src, filepath.Join(dir, "stats.json"))
+		cmd.Env = append(os.Environ(), "SOURCE_DATE_EPOCH=1795982957")
+		var out, errb bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &errb
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("repack: %v\n%s", err, errb.String())
+		}
+		return out.Bytes()
+	}
+	a, b := repack(), repack()
+	if !bytes.Equal(a, b) {
+		t.Fatal("two repacks of the same input differ")
+	}
+	hs := readTar(t, a)
+	var names []string
+	byName := map[string]*tar.Header{}
+	for _, h := range hs {
+		names = append(names, h.Name)
+		byName[h.Name] = h
+		if h.Uname != "" || h.Gname != "" {
+			t.Errorf("%s has owner names %q:%q", h.Name, h.Uname, h.Gname)
+		}
+		if h.ModTime.Unix() > 1795982957 {
+			t.Errorf("%s mtime %d not clamped", h.Name, h.ModTime.Unix())
+		}
+	}
+	// directories carry the usual trailing slash
+	want := []string{"etc/", "etc/hostname", "etc/hosts", "etc/resolv.conf", "usr/", "usr/bin/", "usr/bin/aa-link", "usr/bin/zz-real"}
+	if strings.Join(names, " ") != strings.Join(want, " ") {
+		t.Fatalf("entries = %v, want %v", names, want)
+	}
+	if h := byName["usr/bin/aa-link"]; h.Typeflag != tar.TypeReg || h.Size != int64(len("binary")) {
+		t.Errorf("first name of the link group should hold the data: %+v", h)
+	}
+	if h := byName["usr/bin/zz-real"]; h.Typeflag != tar.TypeLink || h.Linkname != "usr/bin/aa-link" {
+		t.Errorf("later name should link to the first: %+v", h)
+	}
+	if h := byName["etc/resolv.conf"]; h.Typeflag != tar.TypeSymlink || !strings.Contains(h.Linkname, "systemd/resolve") {
+		t.Errorf("resolv.conf: %+v", h)
+	}
+	var stats struct{ Entries, Bytes int }
+	data, _ := os.ReadFile(filepath.Join(dir, "stats.json"))
+	if err := json.Unmarshal(data, &stats); err != nil || stats.Entries != len(want) {
+		t.Errorf("stats %s: %v", data, err)
+	}
+}
+
+func sha(b []byte) string {
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:])
+}
+
+func TestInstallFetchChecksSHA256(t *testing.T) {
+	need(t, "bash", "curl", "sha256sum")
+	body := []byte("pretend this is a rootfs tarball")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(body) }))
+	defer srv.Close()
+	dir := t.TempDir()
+
+	dest := filepath.Join(dir, "good.tar.zst")
+	if _, errOut, code := run(t, nil, "", "install/devbox-install", "fetch", srv.URL+"/img?X-Amz-Signature=abc&x=1", sha(body), dest); code != 0 {
+		t.Fatalf("good sha: exit %d: %s", code, errOut)
+	}
+	if got, _ := os.ReadFile(dest); !bytes.Equal(got, body) {
+		t.Fatalf("downloaded %q", got)
+	}
+
+	dest = filepath.Join(dir, "bad.tar.zst")
+	_, errOut, code := run(t, nil, "", "install/devbox-install", "fetch", srv.URL+"/img", strings.Repeat("0", 64), dest)
+	if code == 0 || !strings.Contains(errOut, "sha256 mismatch") {
+		t.Fatalf("bad sha: exit %d: %s", code, errOut)
+	}
+	for _, p := range []string{dest, dest + ".part"} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("%s left behind after a mismatch", p)
+		}
+	}
+}
+
+func TestInstallValidatesArgumentsBeforeTouchingDisks(t *testing.T) {
+	need(t, "bash")
+	key := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExample unlock"
+	good := []string{"--yes", "--image-url", "https://objects.example.com/devbox.tar.zst", "--image-sha256",
+		strings.Repeat("a", 64), "--unlock-key", key, "--disk", "/nonexistent"}
+	cases := map[string][]string{
+		"pass --yes":                good[1:],
+		"--image-sha256 must be 64": replace(good, strings.Repeat("a", 64), "abc"),
+		"--unlock-key must be one":  replace(good, key, "not a key"),
+		"--hostname must be a DNS":  append(append([]string{}, good...), "--hostname", "Bad_Name"),
+		"--image-url is required":   append([]string{"--yes"}, good[3:]...),
+		"unknown argument: --bogus": append(append([]string{}, good...), "--bogus"),
+	}
+	for want, args := range cases {
+		_, errOut, code := run(t, nil, "", "install/devbox-install", args...)
+		if code != 2 || !strings.Contains(errOut, want) {
+			t.Errorf("%s: exit %d: %s", want, code, errOut)
+		}
+	}
+}
+
+func replace(args []string, old, new string) []string {
+	out := append([]string{}, args...)
+	for i, a := range out {
+		if a == old {
+			out[i] = new
+		}
+	}
+	return out
+}
+
+// artifact writes a fake build output: name.tar.zst, its .sha256 and its manifest.
+func artifact(t *testing.T) (dir, name string, body []byte) {
+	t.Helper()
+	dir = t.TempDir()
+	name = "devbox-ubuntu-26.04-20261128-abcdef123456"
+	body = []byte("compressed rootfs bytes")
+	files := map[string][]byte{
+		name + ".tar.zst":        body,
+		name + ".tar.zst.sha256": []byte(sha(body) + "  " + name + ".tar.zst\n"),
+		name + ".manifest.json":  []byte(`{"sha256":"` + sha(body) + `"}` + "\n"),
+	}
+	for n, b := range files {
+		if err := os.WriteFile(filepath.Join(dir, n), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir, name, body
+}
+
+type s3Request struct {
+	method, path, auth, contentSHA string
+	body                           []byte
+}
+
+func fakeS3(t *testing.T, existing bool) (*httptest.Server, func() []s3Request) {
+	var mu sync.Mutex
+	var reqs []s3Request
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		reqs = append(reqs, s3Request{r.Method, r.URL.Path, r.Header.Get("Authorization"), r.Header.Get("X-Amz-Content-Sha256"), b})
+		mu.Unlock()
+		if r.Method == http.MethodHead && !existing {
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() []s3Request { mu.Lock(); defer mu.Unlock(); return append([]s3Request{}, reqs...) }
+}
+
+func curlHasSigV4(t *testing.T) {
+	need(t, "bash", "curl", "sha256sum")
+	out, _ := exec.Command("curl", "--help", "all").CombinedOutput()
+	if !strings.Contains(string(out), "--aws-sigv4") {
+		t.Skip("curl has no --aws-sigv4")
+	}
+}
+
+func s3Env(url string) []string {
+	return []string{"S3_ENDPOINT=" + url, "S3_BUCKET=devboxes-test", "S3_REGION=fsn1",
+		"AWS_ACCESS_KEY_ID=testkeyid", "AWS_SECRET_ACCESS_KEY=test-secret-not-real", "S3_PREFIX=", "FORCE=", "DRY_RUN="}
+}
+
+func TestUploadPutsArtifactManifestThenSHA(t *testing.T) {
+	curlHasSigV4(t)
+	dir, name, body := artifact(t)
+	srv, reqs := fakeS3(t, false)
+	env := append(s3Env(srv.URL), "S3_PREFIX=devbox/")
+	out, errOut, code := run(t, env, "", "./upload", filepath.Join(dir, name+".tar.zst"))
+	if code != 0 {
+		t.Fatalf("upload: exit %d\n%s%s", code, out, errOut)
+	}
+	got := reqs()
+	want := []string{
+		"HEAD /devboxes-test/devbox/" + name + ".tar.zst.sha256",
+		"PUT /devboxes-test/devbox/" + name + ".tar.zst",
+		"PUT /devboxes-test/devbox/" + name + ".manifest.json",
+		"PUT /devboxes-test/devbox/" + name + ".tar.zst.sha256",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("requests: %+v", got)
+	}
+	for i, r := range got {
+		if r.method+" "+r.path != want[i] {
+			t.Errorf("request %d = %s %s, want %s", i, r.method, r.path, want[i])
+		}
+		if !strings.HasPrefix(r.auth, "AWS4-HMAC-SHA256 Credential=testkeyid/") || !strings.Contains(r.auth, "/fsn1/s3/aws4_request") {
+			t.Errorf("request %d not SigV4-signed for fsn1: %q", i, r.auth)
+		}
+		if strings.Contains(r.auth, "test-secret-not-real") {
+			t.Errorf("secret sent in the clear")
+		}
+	}
+	if !bytes.Equal(got[1].body, body) {
+		t.Errorf("artifact body = %q", got[1].body)
+	}
+	if !strings.Contains(string(got[3].body), sha(body)) {
+		t.Errorf("sha256 object = %q", got[3].body)
+	}
+}
+
+func TestUploadRefusesExistingVersionBadSHAAndMissingCredentials(t *testing.T) {
+	curlHasSigV4(t)
+	dir, name, _ := artifact(t)
+	path := filepath.Join(dir, name+".tar.zst")
+
+	srv, reqs := fakeS3(t, true)
+	_, errOut, code := run(t, s3Env(srv.URL), "", "./upload", path)
+	if code == 0 || !strings.Contains(errOut, "exists") {
+		t.Errorf("existing version: exit %d: %s", code, errOut)
+	}
+	for _, r := range reqs() {
+		if r.method == http.MethodPut {
+			t.Errorf("PUT after finding the version exists: %s", r.path)
+		}
+	}
+
+	env := s3Env(srv.URL)
+	for i, e := range env {
+		if strings.HasPrefix(e, "AWS_SECRET_ACCESS_KEY=") {
+			env[i] = "AWS_SECRET_ACCESS_KEY="
+		}
+	}
+	if _, errOut, code := run(t, env, "", "./upload", path); code == 0 || !strings.Contains(errOut, "AWS_SECRET_ACCESS_KEY") {
+		t.Errorf("no secret: exit %d: %s", code, errOut)
+	}
+
+	if err := os.WriteFile(path, []byte("tampered"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, errOut, code := run(t, s3Env(srv.URL), "", "./upload", path); code == 0 || !strings.Contains(errOut, "does not match") {
+		t.Errorf("tampered artifact: exit %d: %s", code, errOut)
+	}
+}
+
+func TestUploadDryRunAndEndpointRules(t *testing.T) {
+	need(t, "bash", "sha256sum")
+	dir, name, _ := artifact(t)
+	path := filepath.Join(dir, name+".tar.zst")
+	env := []string{"S3_ENDPOINT=https://fsn1.your-objectstorage.com", "S3_BUCKET=devboxes-test", "DRY_RUN=1",
+		"AWS_ACCESS_KEY_ID=", "AWS_SECRET_ACCESS_KEY=", "S3_PREFIX=devbox/"}
+	out, errOut, code := run(t, env, "", "./upload", path)
+	if code != 0 || !strings.Contains(out, "would PUT https://fsn1.your-objectstorage.com/devboxes-test/devbox/"+name+".tar.zst") {
+		t.Fatalf("dry run: exit %d\n%s%s", code, out, errOut)
+	}
+	env[0] = "S3_ENDPOINT=http://objects.example.com"
+	if _, errOut, code := run(t, env, "", "./upload", path); code == 0 || !strings.Contains(errOut, "must be https") {
+		t.Errorf("plain http endpoint: exit %d: %s", code, errOut)
+	}
+}
+
+func readFile(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestSecretsMountUploaderAndDockerUserRules(t *testing.T) {
+	mount := readFile(t, `image/rootfs/etc/systemd/system/run-devbox\x2dsecrets.mount`)
+	for _, want := range []string{"Where=/run/devbox-secrets", "Type=tmpfs",
+		"Options=mode=0700,uid=1000,gid=1000,size=16m,nosuid,nodev,noexec", "WantedBy=local-fs.target"} {
+		if !strings.Contains(mount, want) {
+			t.Errorf("secrets mount unit lacks %q", want)
+		}
+	}
+	up := readFile(t, "image/rootfs/usr/lib/systemd/user/personal-data-warehouse-agent-sessions-upload.service")
+	for _, want := range []string{"ConditionPathExists=/run/devbox-secrets/pdw-ingest.env",
+		"EnvironmentFile=/run/devbox-secrets/pdw-ingest.env", "pdw ingest agent-sessions --watch 300s"} {
+		if !strings.Contains(up, want) {
+			t.Errorf("uploader unit lacks %q", want)
+		}
+	}
+	if p := readFile(t, "image/rootfs/usr/lib/systemd/user/personal-data-warehouse-agent-sessions-upload.path"); !strings.Contains(p, "PathExists=/run/devbox-secrets/pdw-ingest.env") {
+		t.Error("uploader path unit does not watch the env file")
+	}
+	df := readFile(t, "image/Dockerfile")
+	for _, want := range []string{`'run-devbox\x2dsecrets.mount'`, "personal-data-warehouse-agent-sessions-upload.service personal-data-warehouse-agent-sessions-upload.path",
+		"ufw-after.rules >> /etc/ufw/after.rules", "ufw-after6.rules >> /etc/ufw/after6.rules"} {
+		if !strings.Contains(df, want) {
+			t.Errorf("Dockerfile lacks %q", want)
+		}
+	}
+	for _, f := range []string{"image/rootfs/usr/share/devbox/ufw-after.rules", "image/rootfs/usr/share/devbox/ufw-after6.rules"} {
+		rules := readFile(t, f)
+		var lines []string
+		for _, l := range strings.Split(rules, "\n") {
+			if strings.HasPrefix(l, "-A DOCKER-USER") {
+				lines = append(lines, l)
+			}
+		}
+		// replies first, then the admitted interfaces, then drop: the order is the policy
+		want := []string{
+			"-A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN",
+			"-A DOCKER-USER -i tailscale0 -j RETURN",
+			"-A DOCKER-USER -i docker0 -j RETURN",
+			"-A DOCKER-USER -i br-+ -j RETURN",
+			"-A DOCKER-USER -j DROP",
+		}
+		if strings.Join(lines, "\n") != strings.Join(want, "\n") || !strings.Contains(rules, "*filter") || !strings.Contains(rules, "COMMIT") {
+			t.Errorf("%s DOCKER-USER rules = %q", f, lines)
+		}
+	}
+}

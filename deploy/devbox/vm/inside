@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+# The VM dry run, inside the runner container (deploy/devbox/vm/dryrun starts it). Three QEMU/KVM
+# boots against two emulated NVMe disks:
+#
+#   1. install  a stand-in Rescue (the devbox kernel and rootfs, booted without the disks' help)
+#               runs devbox-install: a wrong sha256 is refused, then the real install fetches the
+#               image over HTTP from this container and checks its sha256
+#   2. boot     UEFI firmware boots the NVMe disks; the initramfs waits for the passphrase; this
+#               script SSHes to dropbear, pins its host key against the installer's output, sends a
+#               wrong passphrase (refused) and the right one; the box boots, reports its state on
+#               the serial console, shows its public SSH port and a container port published on
+#               0.0.0.0 are closed from outside (and the container answers once DOCKER-USER is
+#               bypassed, as a control), destroys its own LUKS
+#               header (devbox-wipe header --live) and powers off
+#   3. wipe     the Rescue stand-in again: devbox-wipe verify fails on the unwiped disks, a LUKS
+#               disk and a non-zero disk, then the wipes run and verification passes
+#
+#   inside <image.tar.zst>      (the .sha256 file must sit next to it)
+#
+# Writes everything to /work (serial logs, results/*.json, summary.json). Exit 0 when every check
+# in summary.json passed.
+set -euo pipefail
+
+image=$1
+W=/work
+D=/devbox
+# DRYRUN_ONLY=wipe reruns only phase 3 on the disks and results a full run left (for debugging)
+only=${DRYRUN_ONLY:-}
+if [ "$only" = wipe ]; then
+  rm -rf "$W/rescue-root" "$W/payload"
+else
+  rm -rf "$W/rescue-root" "$W/payload" "$W/results" "$W/secret"
+fi
+mkdir -p "$W/results" "$W/secret" "$W/payload/results"
+log() { printf 'vm: %s\n' "$*" >&2; }
+
+sha=$(cut -d' ' -f1 "$image.sha256")
+log "image $(basename "$image") sha256 $sha"
+
+# throwaway test credentials: a passphrase and an unlock key for this run only
+if [ "$only" != wipe ]; then
+  od -An -N32 -tx1 /dev/urandom | tr -d ' \n' > "$W/secret/pass"
+  echo >> "$W/secret/pass"
+  ssh-keygen -q -t ed25519 -N '' -C devbox-dryrun-unlock -f "$W/secret/unlock"
+fi
+
+# the stand-in Rescue: the devbox rootfs itself, with the image's tools, booted by direct kernel
+# boot (virtio and ext4 are built into Ubuntu's kernel, so it needs no initramfs). Its disk is the
+# first virtio device, so it is /dev/vda.
+log "building the Rescue stand-in disk"
+mkdir -p "$W/rescue-root"
+zstd -dcq "$image" | tar -x --numeric-owner -p --xattrs --xattrs-include='*' -C "$W/rescue-root"
+kernel=$(find "$W/rescue-root/boot" -name 'vmlinuz-*' | sort | tail -1)
+cp "$kernel" "$W/vmlinuz"
+rr="$W/rescue-root"
+cat > "$rr/etc/fstab" <<'EOF'
+LABEL=dryrun /dryrun ext4 defaults 0 0
+EOF
+mkdir -p "$rr/dryrun"
+cat > "$rr/etc/systemd/system/dryrun.service" <<'EOF'
+[Unit]
+Description=Devbox dry run scenario
+After=network-online.target systemd-udev-settle.service
+Wants=network-online.target
+RequiresMountsFor=/dryrun
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /dryrun/scenario
+StandardOutput=journal+console
+StandardError=journal+console
+TimeoutStartSec=3600
+
+[Install]
+WantedBy=multi-user.target
+EOF
+ln -sf ../dryrun.service "$rr/etc/systemd/system/multi-user.target.wants/dryrun.service"
+for u in docker containerd tailscaled ufw intelligence-probe ssh postgresql; do
+  ln -sf /dev/null "$rr/etc/systemd/system/$u.service"
+done
+echo devbox-rescue > "$rr/etc/hostname"
+mkfs.ext4 -q -F -L rescue -d "$rr" "$W/rescue.img" 16G
+rm -rf "$rr"
+
+# the payload disk: scripts, the test credentials, the overlay with the boot report unit
+P="$W/payload"
+install -m 755 "$D/install/devbox-install" "$D/wipe/devbox-wipe" "$D/vm/scenario" "$P/"
+cp -a "$D/vm/overlay" "$P/overlay"
+chown -R 0:0 "$P/overlay"
+install -m 755 "$D/wipe/devbox-wipe" "$P/overlay/usr/local/sbin/devbox-wipe"
+cp "$W/secret/pass" "$P/pass"
+cp "$W/secret/unlock.pub" "$P/unlock.pub"
+basename "$image" > "$P/image.name"
+echo "$sha" > "$P/image.sha256"
+mkpayload() { rm -f "$W/payload.img"; mkfs.ext4 -q -F -L dryrun -d "$P" "$W/payload.img" 256M; }
+getresults() { # copy /results out of the payload disk
+  rm -rf "$W/results.tmp"
+  mkdir -p "$W/results.tmp"
+  debugfs -R "rdump /results $W/results.tmp" "$W/payload.img" >/dev/null 2>&1
+  cp -a "$W/results.tmp/results/." "$W/results/"
+  rm -rf "$W/results.tmp"
+}
+
+# two emulated NVMe disks, the RAID0 members; sparse files
+if [ "$only" != wipe ]; then
+  rm -f "$W/nvme0.img" "$W/nvme1.img"
+  truncate -s 12G "$W/nvme0.img" "$W/nvme1.img"
+fi
+# shellcheck disable=SC2054 # commas belong to QEMU options
+nvme_args=(
+  -drive file="$W/nvme0.img",if=none,id=nvm0,format=raw,discard=unmap
+  -device nvme,serial=devbox0,drive=nvm0
+  -drive file="$W/nvme1.img",if=none,id=nvm1,format=raw,discard=unmap
+  -device nvme,serial=devbox1,drive=nvm1
+)
+qemu_base=(qemu-system-x86_64 -enable-kvm -cpu host -machine q35 -m "${VM_MEM:-3072}" -smp 4
+  -display none -no-reboot -monitor none)
+
+rescue() { # rescue <phase> <extra qemu args...>
+  local phase=$1
+  shift
+  mkpayload
+  log "phase $phase: booting the Rescue stand-in"
+  timeout "${PHASE_TIMEOUT:-2400}" "${qemu_base[@]}" \
+    -kernel "$W/vmlinuz" -append "root=/dev/vda rw console=ttyS0,115200 panic=-1 dryrun.phase=$phase" \
+    -drive file="$W/rescue.img",if=none,id=rescue,format=raw,snapshot=on -device virtio-blk-pci,drive=rescue \
+    -drive file="$W/payload.img",if=none,id=payload,format=raw -device virtio-blk-pci,drive=payload \
+    "${nvme_args[@]}" "$@" \
+    -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
+    -serial file:"$W/$phase.serial.log" || log "phase $phase: qemu exited $?"
+  getresults
+}
+
+# serve the image to the Rescue VM: QEMU's user network maps the guest's gateway to this container
+(cd "$(dirname "$image")" && exec python3 -m http.server 8088 --bind 127.0.0.1) > "$W/http.log" 2>&1 &
+http_pid=$!
+trap 'kill $http_pid 2>/dev/null || true; [ -z "${HOST_OWNER:-}" ] || chown -R "$HOST_OWNER" "$W"' EXIT
+
+if [ "$only" != wipe ]; then
+rescue install
+if ! grep -q . "$W/results/install.json" 2>/dev/null; then
+  log "install failed; see install.serial.log"
+  python3 "$D/vm/judge" "$W" | tee "$W/summary.txt"
+  exit 1
+fi
+
+# phase 2: UEFI boot from the NVMe disks
+cp /usr/share/OVMF/OVMF_VARS_4M.fd "$W/ovmf-vars.fd"
+log "phase boot: UEFI boot from the NVMe RAID0"
+"${qemu_base[@]}" \
+  -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+  -drive if=pflash,format=raw,file="$W/ovmf-vars.fd" \
+  "${nvme_args[@]}" \
+  -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:2280-:18080 \
+  -device virtio-net-pci,netdev=n0 \
+  -serial file:"$W/boot.serial.log" &
+qemu_pid=$!
+
+dropbear_key=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["dropbear_host_key"])' "$W/results/install.json")
+printf '[127.0.0.1]:2222 %s\n' "$dropbear_key" > "$W/secret/known_hosts"
+ssh_opts=(-p 2222 -i "$W/secret/unlock" -o UserKnownHostsFile="$W/secret/known_hosts"
+  -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=5 -o LogLevel=ERROR -T)
+
+log "waiting for dropbear in the initramfs"
+seen=""
+for _ in $(seq 1 120); do
+  seen=$(ssh-keyscan -T 3 -p 2222 -t ed25519 127.0.0.1 2>/dev/null | awk '$1 !~ /^#/ {print $2 " " $3}' || true)
+  [ -n "$seen" ] && break
+  sleep 2
+done
+printf '%s\n' "$seen" > "$W/results/boot-dropbear-scanned-key.txt"
+if [ "$seen" = "$dropbear_key" ]; then echo true; else echo false; fi > "$W/results/boot-dropbear-key-pinned.txt"
+
+# a wrong passphrase first: the initramfs must refuse it and stay locked. cryptroot-unlock reads
+# stdin to the end and passes every byte on, so the passphrase goes without a trailing newline.
+set +e
+printf '%064d' 0 | ssh "${ssh_opts[@]}" root@127.0.0.1 > "$W/results/unlock-wrong.out" 2>&1
+echo $? > "$W/results/unlock-wrong.rc"
+tr -d '\n' < "$W/secret/pass" | ssh "${ssh_opts[@]}" root@127.0.0.1 > "$W/results/unlock.out" 2>&1
+echo $? > "$W/results/unlock.rc"
+set -e
+log "unlock rc $(cat "$W/results/unlock.rc"); waiting for the boot report"
+
+# once the box reports it is up, its public SSH port (OpenSSH listens on all addresses) must be
+# closed: UFW admits tailscale0 only
+for _ in $(seq 1 300); do
+  grep -q 'DEVBOX-DRYRUN-PROBE-NOW' "$W/boot.serial.log" 2>/dev/null && break
+  kill -0 $qemu_pid 2>/dev/null || break
+  sleep 2
+done
+if ssh-keyscan -T 8 -p 2222 127.0.0.1 > "$W/results/boot-public-ssh.txt" 2>/dev/null && [ -s "$W/results/boot-public-ssh.txt" ]; then
+  echo reachable
+else
+  echo closed
+fi > "$W/results/boot-public-ssh-state.txt"
+# the container published on 0.0.0.0:18080 inside the box, reached from outside it: what it says
+# when connected (it answers "ok" to anyone who gets through)
+banner() {
+  python3 - "$1" <<'PY'
+import socket, sys
+try:
+    with socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5) as c:
+        c.settimeout(8)
+        print(c.recv(16).decode(errors="replace").strip() or "no data")
+except OSError as e:
+    print("error:", e)
+PY
+}
+banner 2280 > "$W/results/boot-docker-public.txt"
+for _ in $(seq 1 60); do
+  grep -q 'DEVBOX-DRYRUN-CONTROL-NOW' "$W/boot.serial.log" 2>/dev/null && break
+  kill -0 $qemu_pid 2>/dev/null || break
+  sleep 1
+done
+banner 2280 > "$W/results/boot-docker-control.txt"
+for _ in $(seq 1 300); do kill -0 $qemu_pid 2>/dev/null || break; sleep 2; done
+kill $qemu_pid 2>/dev/null || true
+wait $qemu_pid 2>/dev/null || true
+
+# the passphrase must appear nowhere on either disk (in the clear)
+pass=$(tr -d '\n' < "$W/secret/pass")
+hits=0
+for d in "$W/nvme0.img" "$W/nvme1.img"; do
+  n=$(grep -caF "$pass" "$d" || true)
+  hits=$((hits + n))
+done
+echo "$hits" > "$W/results/passphrase-on-disk-hits.txt"
+fi
+
+# phase 3: wipe, with a LUKS disk and a non-zero disk beside the two NVMe disks
+rm -f "$W/luks.img" "$W/nonzero.img"
+truncate -s 1G "$W/luks.img" "$W/nonzero.img"
+tr -d '\n' < "$W/secret/pass" | cryptsetup luksFormat -q --type luks2 --pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file - "$W/luks.img"
+# non-zero data in the middle, where no signature lives: only the zero-read check can catch it
+head -c 1048576 /dev/urandom | dd of="$W/nonzero.img" bs=1M seek=512 conv=notrunc status=none
+rescue wipe \
+  -drive file="$W/luks.img",if=none,id=lk,format=raw,discard=unmap -device virtio-blk-pci,drive=lk,serial=luksdisk \
+  -drive file="$W/nonzero.img",if=none,id=nz,format=raw,discard=unmap -device virtio-blk-pci,drive=nz,serial=nonzerodisk
+
+python3 "$D/vm/judge" "$W" | tee "$W/summary.txt"

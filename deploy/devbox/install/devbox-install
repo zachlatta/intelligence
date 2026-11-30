@@ -1,0 +1,284 @@
+#!/usr/bin/env bash
+# devbox-install: install the devbox rootfs from Hetzner Rescue onto LUKS2 over NVMe RAID0.
+#
+#   devbox-install --yes --image-url URL --image-sha256 HEX --unlock-key 'ssh-ed25519 AAAA...' \
+#       [--disk /dev/nvme0n1 --disk /dev/nvme1n1] [--hostname NAME] [--ip dhcp|IP-SPEC] \
+#       [--overlay DIR] [--json FILE] < passphrase
+#   devbox-install fetch URL HEX DEST     only download URL to DEST and check its sha256
+#
+# This is the installimage step for devboxes. Hetzner's installimage cannot put a custom tarball on
+# LUKS2 with a chosen cipher and dropbear remote unlock, so this does the same job directly, with
+# the tools Rescue has (sgdisk, mdadm, cryptsetup, curl, zstd, tar):
+#
+#   1. every disk (default: all NVMe disks) gets GPT: BIOS boot 1 MiB, ESP 256 MiB, /boot 1 GiB,
+#      the rest for RAID. Only the first disk's ESP and /boot are used; they hold the stock kernel,
+#      the initramfs with dropbear and the unlock public key: no secrets, no user data.
+#   2. mdadm RAID0 over the RAID partitions (a single disk uses its partition directly)
+#   3. LUKS2 aes-xts-plain64, 512-bit key, Argon2id, 4 KiB sectors, then ext4 for /
+#   4. the image is downloaded into the new encrypted filesystem, its sha256 checked against
+#      --image-sha256, and only then extracted; a mismatch stops the install with nothing extracted
+#   5. fstab, crypttab, mdadm.conf, hostname, a fresh machine id, fresh OpenSSH and dropbear host
+#      keys, the dropbear authorized key (forced to cryptroot-unlock), zram swap (in the image), GRUB
+#      for BIOS and UEFI, and an initramfs that brings up the network for dropbear
+#
+# The passphrase is one line on stdin (at least 32 characters of [A-Za-z0-9+/=_.-]; send 64 hex
+# characters of a 256-bit random key). It lives in this shell's memory only: never in a file, an
+# argument or the environment. At boot the box waits in its initramfs; the unlocker SSHes in on
+# port 22 (pinning the dropbear host key this prints) and sends the passphrase on stdin:
+#
+#   printf '%s' "$passphrase" | ssh -o StrictHostKeyChecking=yes root@<box>   (cryptroot-unlock)
+#
+# cryptroot-unlock passes every byte of stdin on as the passphrase: send it without a newline.
+# The PBKDF is Argon2id at 1 s: the key is random, and cryptroot-unlock gives up after 10 s.
+#
+# Prints one JSON object (also to --json FILE): the disks, RAID and LUKS UUIDs, the image sha256,
+# and the dropbear and OpenSSH host public keys and fingerprints. Diagnostics go to stderr.
+# --overlay copies a directory tree into the installed root (enrollment files; the dry run's report
+# unit). --ip is the kernel ip= setting for the initramfs network (default dhcp), for example
+# IP::GATEWAY:NETMASK::INTERFACE:none for a static address. --allow-http permits http:// and file://
+# image URLs (tests only; real images come over HTTPS from presigned object storage URLs).
+set -euo pipefail
+
+log() { printf 'devbox-install: %s\n' "$*" >&2; }
+die() { log "$*"; exit 1; }
+usage() { sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "$0" >&2; exit 2; }
+
+# fetch URL HEX DEST: download to DEST.part, check sha256, rename to DEST. Nothing is left at DEST
+# when the hash does not match.
+fetch() {
+  local url=$1 want=$2 dest=$3 protos=${4:-=https} got
+  [[ "$want" =~ ^[0-9a-f]{64}$ ]] || die "image sha256 must be 64 lowercase hex characters"
+  rm -f "$dest" "$dest.part"
+  log "downloading the image"
+  curl -fsSL --proto "$protos" --retry 3 --retry-delay 2 -o "$dest.part" "$url" || {
+    rm -f "$dest.part"
+    die "download failed"
+  }
+  got=$(sha256sum "$dest.part" | cut -d' ' -f1)
+  if [ "$got" != "$want" ]; then
+    rm -f "$dest.part"
+    die "image sha256 mismatch: got $got, want $want; nothing installed"
+  fi
+  mv "$dest.part" "$dest"
+  log "image sha256 verified: $got"
+}
+
+if [ "${1:-}" = fetch ]; then
+  [ $# -eq 4 ] || usage
+  fetch "$2" "$3" "$4" "=https,http,file"
+  exit 0
+fi
+
+disks=() image_url="" image_sha="" unlock_key="" host_name=devbox ip_cfg=dhcp overlay="" json_file=""
+yes=0 protos="=https"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --disk) disks+=("${2:?}"); shift 2 ;;
+    --image-url) image_url=${2:?}; shift 2 ;;
+    --image-sha256) image_sha=${2:?}; shift 2 ;;
+    --unlock-key) unlock_key=${2:?}; shift 2 ;;
+    --hostname) host_name=${2:?}; shift 2 ;;
+    --ip) ip_cfg=${2:?}; shift 2 ;;
+    --overlay) overlay=${2:?}; shift 2 ;;
+    --json) json_file=${2:?}; shift 2 ;;
+    --allow-http) protos="=https,http,file"; shift ;;
+    --yes) yes=1; shift ;;
+    -h|--help) usage ;;
+    *) log "unknown argument: $1"; usage ;;
+  esac
+done
+
+[ "$yes" = 1 ] || { log "this destroys every disk named: pass --yes"; exit 2; }
+[ -n "$image_url" ] || { log "--image-url is required"; exit 2; }
+[[ "$image_sha" =~ ^[0-9a-f]{64}$ ]] || { log "--image-sha256 must be 64 lowercase hex characters"; exit 2; }
+[[ "$unlock_key" =~ ^(ssh-ed25519|ecdsa-sha2-nistp[0-9]+|ssh-rsa)\ [A-Za-z0-9+/=]+(\ [^\"]*)?$ ]] ||
+  { log "--unlock-key must be one OpenSSH public key line"; exit 2; }
+[[ "$host_name" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { log "--hostname must be a DNS label"; exit 2; }
+[[ "$ip_cfg" =~ ^[A-Za-z0-9.:_-]+$ ]] || { log "--ip has unexpected characters"; exit 2; }
+[ -z "$overlay" ] || [ -d "$overlay" ] || { log "--overlay $overlay is not a directory"; exit 2; }
+[ "$(id -u)" = 0 ] || die "run as root (in Rescue)"
+
+IFS= read -r pass || true
+[[ "$pass" =~ ^[A-Za-z0-9+/=_.-]{32,}$ ]] || die "need a passphrase line on stdin: at least 32 characters of [A-Za-z0-9+/=_.-]"
+
+for c in sgdisk mdadm cryptsetup mkfs.ext4 mkfs.vfat curl sha256sum zstd tar wipefs blkid \
+  udevadm chroot findmnt lsblk blockdev; do
+  command -v "$c" >/dev/null || die "$c is required"
+done
+
+if [ ${#disks[@]} -eq 0 ]; then
+  while read -r name type; do
+    [ "$type" = disk ] && case "$name" in /dev/nvme*) disks+=("$name") ;; esac
+  done < <(lsblk -dnpo NAME,TYPE)
+fi
+[ ${#disks[@]} -gt 0 ] || die "no disks (none named with --disk, no NVMe disks found)"
+for d in "${disks[@]}"; do
+  [ -b "$d" ] || die "$d is not a block device"
+  if lsblk -nro MOUNTPOINTS "$d" | grep -q .; then die "$d (or a partition) is mounted"; fi
+done
+
+part() { case "$1" in *[0-9]) printf '%sp%s' "$1" "$2" ;; *) printf '%s%s' "$1" "$2" ;; esac; }
+
+mnt=/mnt/devbox
+cleanup() {
+  set +e
+  for m in /boot/efi /boot /sys/firmware/efi/efivars /dev/pts /dev /proc /sys /run; do
+    mountpoint -q "$mnt$m" && umount -l "$mnt$m"
+  done
+  mountpoint -q "$mnt" && umount -l "$mnt"
+  [ -e /dev/mapper/cryptroot ] && cryptsetup close cryptroot
+  [ -e /dev/md/devbox ] && mdadm --stop /dev/md/devbox >/dev/null 2>&1
+}
+trap cleanup EXIT
+
+# release anything Rescue assembled from earlier installs
+release() {
+  local base h holder
+  base=$(basename "$(readlink -f "$1")")
+  for h in /sys/class/block/"$base"/holders/*; do
+    [ -e "$h" ] || continue
+    holder=$(basename "$h")
+    release "/dev/$holder"
+    case "$holder" in
+      dm-*) dmsetup remove --retry "$(cat "/sys/class/block/$holder/dm/name")" ;;
+      md*) mdadm --stop "/dev/$holder" >/dev/null ;;
+    esac
+  done
+}
+
+log "partitioning ${disks[*]}"
+raid_parts=()
+for d in "${disks[@]}"; do
+  release "$d"
+  for p in /sys/class/block/"$(basename "$d")"/"$(basename "$d")"*; do
+    [ -e "$p/partition" ] || continue
+    release "/dev/$(basename "$p")"
+    mdadm --zero-superblock "/dev/$(basename "$p")" >/dev/null 2>&1 || true
+    wipefs -aq "/dev/$(basename "$p")" || true
+  done
+  wipefs -aq "$d"
+  sgdisk --zap-all "$d" >/dev/null
+  sgdisk -a 2048 \
+    -n 1:0:+1M -t 1:EF02 -c 1:bios \
+    -n 2:0:+256M -t 2:EF00 -c 2:efi \
+    -n 3:0:+1G -t 3:8300 -c 3:boot \
+    -n 4:0:0 -t 4:FD00 -c 4:devbox \
+    "$d" >/dev/null
+  { command -v partprobe >/dev/null && partprobe "$d"; } || blockdev --rereadpt "$d" || true
+  raid_parts+=("$(part "$d" 4)")
+done
+udevadm settle
+for p in "${raid_parts[@]}"; do wipefs -aq "$p"; done
+
+if [ ${#raid_parts[@]} -gt 1 ]; then
+  log "RAID0 over ${raid_parts[*]}"
+  mdadm --create /dev/md/devbox --run --level=0 --chunk=512 --metadata=1.2 --homehost=any \
+    --name=devbox --raid-devices=${#raid_parts[@]} "${raid_parts[@]}" >&2
+  udevadm settle
+  data=/dev/md/devbox
+else
+  data=${raid_parts[0]}
+fi
+
+log "LUKS2 on $data"
+printf '%s' "$pass" | cryptsetup luksFormat --batch-mode --type luks2 --cipher aes-xts-plain64 \
+  --key-size 512 --hash sha256 --pbkdf argon2id --pbkdf-memory 262144 --pbkdf-parallel 4 \
+  --iter-time 1000 --sector-size 4096 --label devbox-root --key-file - "$data"
+printf '%s' "$pass" | cryptsetup open --allow-discards --key-file - "$data" cryptroot
+
+efi=$(part "${disks[0]}" 2)
+boot=$(part "${disks[0]}" 3)
+mkfs.ext4 -q -F -L devbox-root /dev/mapper/cryptroot
+mkfs.ext4 -q -F -L devbox-boot "$boot"
+mkfs.vfat -F 32 -n EFI "$efi" >/dev/null
+for d in "${disks[@]:1}"; do wipefs -aq "$(part "$d" 2)" "$(part "$d" 3)"; done
+
+mkdir -p "$mnt"
+mount /dev/mapper/cryptroot "$mnt"
+mkdir -p "$mnt/boot"
+mount "$boot" "$mnt/boot"
+mkdir -p "$mnt/boot/efi"
+mount "$efi" "$mnt/boot/efi"
+
+image="$mnt/.devbox-image.tar.zst"
+fetch "$image_url" "$image_sha" "$image" "$protos"
+log "extracting"
+zstd -dcq "$image" | tar -x --numeric-owner -p --xattrs --xattrs-include='*' -C "$mnt"
+rm -f "$image"
+
+log "configuring"
+luks_uuid=$(cryptsetup luksUUID "$data")
+root_uuid=$(blkid -s UUID -o value /dev/mapper/cryptroot)
+boot_uuid=$(blkid -s UUID -o value "$boot")
+efi_uuid=$(blkid -s UUID -o value "$efi")
+cat > "$mnt/etc/fstab" <<EOF
+# devbox: / on LUKS2 over RAID0; /boot and the ESP hold no secrets; swap is zram (RAM only)
+UUID=$root_uuid / ext4 errors=remount-ro,discard 0 1
+UUID=$boot_uuid /boot ext4 defaults,nodev,nosuid,noexec 0 2
+UUID=$efi_uuid /boot/efi vfat umask=0077 0 1
+EOF
+printf 'cryptroot UUID=%s none luks,discard,initramfs\n' "$luks_uuid" > "$mnt/etc/crypttab"
+md_uuid=""
+if [ "$data" = /dev/md/devbox ]; then
+  md_uuid=$(mdadm --detail --export /dev/md/devbox | sed -n 's/^MD_UUID=//p')
+  {
+    printf 'HOMEHOST <ignore>\nMAILADDR root\n'
+    printf 'ARRAY /dev/md/devbox metadata=1.2 UUID=%s name=devbox\n' "$md_uuid"
+  } > "$mnt/etc/mdadm/mdadm.conf"
+fi
+printf '%s\n' "$host_name" > "$mnt/etc/hostname"
+sed -i "s/^127\.0\.1\.1 .*/127.0.1.1 $host_name/" "$mnt/etc/hosts"
+od -An -N16 -tx1 /dev/urandom | tr -d ' \n' > "$mnt/etc/machine-id"
+echo >> "$mnt/etc/machine-id"
+printf 'GRUB_CMDLINE_LINUX="ip=%s"\n' "$ip_cfg" > "$mnt/etc/default/grub.d/60-devbox-ip.cfg"
+
+install -d -m 700 "$mnt/etc/dropbear/initramfs"
+printf 'no-port-forwarding,no-agent-forwarding,no-X11-forwarding,command="/usr/bin/cryptroot-unlock" %s\n' \
+  "$unlock_key" > "$mnt/etc/dropbear/initramfs/authorized_keys"
+chmod 600 "$mnt/etc/dropbear/initramfs/authorized_keys"
+
+if [ -n "$overlay" ]; then
+  log "overlay $overlay"
+  # files keep the overlay's owners and modes; directories that exist keep the image's
+  tar -C "$overlay" -cf - . | tar -C "$mnt" -xpf - --numeric-owner --no-overwrite-dir
+fi
+
+for m in /dev /dev/pts /proc /sys /run; do mkdir -p "$mnt$m"; mount --bind "$m" "$mnt$m"; done
+if [ -d /sys/firmware/efi/efivars ]; then mount --bind /sys/firmware/efi/efivars "$mnt/sys/firmware/efi/efivars"; fi
+in_target() { chroot "$mnt" /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 "$@"; }
+
+rm -f "$mnt"/etc/dropbear/initramfs/dropbear_*_host_key* "$mnt"/etc/ssh/ssh_host_*
+in_target dropbearkey -t ed25519 -f /etc/dropbear/initramfs/dropbear_ed25519_host_key >/dev/null 2>&1
+in_target ssh-keygen -q -A
+dropbear_pub=$(in_target dropbearkey -y -f /etc/dropbear/initramfs/dropbear_ed25519_host_key | grep '^ssh-ed25519 ' | cut -d' ' -f1,2)
+ssh_pub=$(cut -d' ' -f1,2 "$mnt/etc/ssh/ssh_host_ed25519_key.pub")
+fp() { printf '%s\n' "$1" | ssh-keygen -lf - 2>/dev/null | cut -d' ' -f2 || true; }
+
+kernels=()
+for k in "$mnt"/lib/modules/*; do kernels+=("$(basename "$k")"); done
+for k in "${kernels[@]}"; do
+  if [ -e "$mnt/boot/initrd.img-$k" ]; then in_target update-initramfs -u -k "$k" >&2
+  else in_target update-initramfs -c -k "$k" >&2; fi
+done
+for d in "${disks[@]}"; do in_target grub-install --target=i386-pc --recheck "$d" >&2; done
+in_target grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=ubuntu --removable \
+  --no-nvram --recheck >&2
+in_target update-grub >&2
+# the initramfs must carry the unlock tooling and the box's own dropbear key
+for k in "${kernels[@]}"; do
+  lsinitramfs "$mnt/boot/initrd.img-$k" | grep -q 'cryptroot-unlock$' || die "initramfs $k has no cryptroot-unlock"
+  lsinitramfs "$mnt/boot/initrd.img-$k" | grep -q 'dropbear_ed25519_host_key$' || die "initramfs $k has no dropbear host key"
+done
+sync
+
+result=$(printf '{"ok":true,"hostname":"%s","disks":[%s],"raid":%s,"md_uuid":"%s","luks_uuid":"%s","luks":{"type":"luks2","cipher":"aes-xts-plain64","key_bits":512,"pbkdf":"argon2id"},"image_sha256":"%s","kernels":[%s],"dropbear_host_key":"%s","dropbear_fingerprint":"%s","ssh_host_key":"%s","ssh_fingerprint":"%s","initramfs_ip":"%s"}' \
+  "$host_name" "$(printf '"%s",' "${disks[@]}" | sed 's/,$//')" \
+  "$([ -n "$md_uuid" ] && echo true || echo false)" "$md_uuid" "$luks_uuid" "$image_sha" \
+  "$(printf '"%s",' "${kernels[@]}" | sed 's/,$//')" "$dropbear_pub" "$(fp "$dropbear_pub")" \
+  "$ssh_pub" "$(fp "$ssh_pub")" "$ip_cfg")
+unset pass
+cleanup
+trap - EXIT
+printf '%s\n' "$result"
+[ -z "$json_file" ] || printf '%s\n' "$result" > "$json_file"
+log "installed; reboot out of Rescue and unlock over SSH"

@@ -1,0 +1,13 @@
+[Unit]
+Description=Paseo daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/local/go/bin:/usr/bin:/bin
+ExecStart=/usr/local/bin/paseo daemon run
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

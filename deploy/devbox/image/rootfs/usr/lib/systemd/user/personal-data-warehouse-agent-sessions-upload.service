@@ -1,0 +1,21 @@
+# The PDW agent-sessions uploader, as on the primary agent host: uploads Claude Code, Codex and pi transcripts as
+# they are written. Its env file (the ingest signing secret) arrives at boot in RAM; until then the
+# unit is skipped, and the matching .path unit starts it as soon as the file appears. Teardown
+# flushes it before the box is deleted.
+[Unit]
+Description=Upload local AI agent session transcripts to PDW as they are written
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/run/devbox-secrets/pdw-ingest.env
+
+[Service]
+Type=simple
+EnvironmentFile=/run/devbox-secrets/pdw-ingest.env
+Environment=PDW_NO_AUTO_UPDATE=1 GOGC=40 GOMEMLIMIT=64MiB
+ExecStart=%h/.local/bin/pdw ingest agent-sessions --watch 300s
+Restart=always
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=default.target

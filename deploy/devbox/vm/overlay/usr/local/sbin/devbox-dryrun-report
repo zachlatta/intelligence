@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Dry run only: report how the installed devbox booted, on the serial console, then power off.
+
+Prints marker lines the harness (deploy/devbox/vm/inside) reads from the serial log:
+
+  DEVBOX-DRYRUN-REPORT {json}     the box's encryption, RAID, swap, firewall, Docker and toolchain
+  DEVBOX-DRYRUN-PROBE-NOW         the box is fully up: probe its public SSH port and the container
+                                  port published on 0.0.0.0 now (both must be closed)
+  DEVBOX-DRYRUN-CONTROL-NOW       DOCKER-USER is bypassed for a moment: the same container probe must
+                                  now get through (so the closed result above is the rule's doing)
+  DEVBOX-DRYRUN-HEADER {json}     devbox-wipe header --live: the LUKS header under / destroyed
+"""
+
+import json
+import subprocess
+import time
+
+USER = "zrl"
+# the user's own systemd manager (lingering, so it runs from boot), over the user's session bus
+USERCTL = ("runuser -u zrl -- env XDG_RUNTIME_DIR=/run/user/1000 "
+           "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus systemctl --user ")
+
+
+def sh(cmd, user=False):
+    if user:
+        cmd = ["runuser", "-l", USER, "-c", cmd]
+    elif isinstance(cmd, str):
+        cmd = ["bash", "-c", cmd]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        return {"rc": p.returncode, "out": (p.stdout + p.stderr).strip()[-4000:]}
+    except Exception as e:  # noqa: BLE001 - a report, not a check: record what failed
+        return {"rc": -1, "out": str(e)}
+
+
+def emit(marker, obj):
+    line = f"{marker} {json.dumps(obj, sort_keys=True)}" if obj is not None else marker
+    with open("/dev/console", "w") as c:
+        c.write(line + "\n")
+    print(line, flush=True)
+
+
+LISTENER = """package main
+
+import "net"
+
+func main() {
+	l, err := net.Listen("tcp", ":8080")
+	if err != nil {
+		panic(err)
+	}
+	for {
+		c, err := l.Accept()
+		if err == nil {
+			c.Write([]byte("ok\\n"))
+			c.Close()
+		}
+	}
+}
+"""
+
+
+def tcp_banner(host, port):
+    import socket
+    try:
+        with socket.create_connection((host, port), timeout=5) as c:
+            c.settimeout(5)
+            return c.recv(16).decode(errors="replace").strip() or "(no data)"
+    except OSError as e:
+        return f"error: {e}"
+
+
+def containers():
+    """A tiny static listener in two containers: one published on 0.0.0.0, one on the default."""
+    import os
+    os.makedirs("/tmp/listen", exist_ok=True)
+    with open("/tmp/listen/main.go", "w") as f:
+        f.write(LISTENER)
+    env = "cd /tmp/listen && HOME=/root GOCACHE=/tmp/gocache GOPATH=/tmp/gopath GOTOOLCHAIN=local CGO_ENABLED=0 "
+    out = {"build": sh(env + "/usr/local/go/bin/go build -o rootfs/listen main.go")}
+    out["import"] = sh("tar -C /tmp/listen/rootfs -cf - listen | docker import - devbox-dryrun-listen:1")
+    out["run_public"] = sh("docker run -d --name pub -p 0.0.0.0:18080:8080 devbox-dryrun-listen:1 /listen")
+    out["run_default"] = sh("docker run -d --name def -p 18081:8080 devbox-dryrun-listen:1 /listen")
+    time.sleep(2)
+    out["port_public"] = sh("docker port pub")["out"]
+    out["port_default"] = sh("docker port def")["out"]
+    out["local_public"] = tcp_banner("127.0.0.1", 18080)
+    out["local_default"] = tcp_banner("127.0.0.1", 18081)
+    out["docker_user_v4"] = sh("iptables -S DOCKER-USER")["out"]
+    out["docker_user_v6"] = sh("ip6tables -S DOCKER-USER")["out"]
+    out["forward_head"] = sh("iptables -S FORWARD | head -3")["out"]
+    return out
+
+
+def main():
+    # give user units, docker and tailscaled a moment to settle (this unit is part of the boot, so
+    # it cannot wait for the boot to finish)
+    time.sleep(15)
+    root = sh("findmnt -no SOURCE /")["out"]
+    report = {
+        "root_source": root,
+        "cryptsetup_status": sh("cryptsetup status cryptroot")["out"],
+        "luks_dump": sh("cryptsetup luksDump \"$(cryptsetup status cryptroot | awk '$1==\"device:\"{print $2}')\" | "
+                        "grep -E '^Version|cipher:|Cipher key|PBKDF:|Memory:|Key:|sector'")["out"],
+        "mdstat": sh("cat /proc/mdstat")["out"],
+        "lsblk": sh("lsblk -o NAME,TYPE,FSTYPE,SIZE,MOUNTPOINTS")["out"],
+        "swaps": sh("swapon --show=NAME,TYPE,SIZE --noheadings")["out"],
+        "fstab": sh("cat /etc/fstab")["out"],
+        "crypttab": sh("cat /etc/crypttab")["out"],
+        "ufw": sh("ufw status verbose")["out"],
+        "listening_tcp": sh("ss -ltnH")["out"],
+        "docker": sh("docker info --format '{{.ServerVersion}} {{.LoggingDriver}}'")["out"],
+        "docker_daemon_json": sh("cat /etc/docker/daemon.json")["out"],
+        "docker_journal": sh("journalctl -u docker -n 15 --no-pager -o cat")["out"],
+        "root_owners": sh("stat -c '%n %u:%g %a' / /etc /usr /home /boot")["out"],
+        "docker_published_ports": sh("docker ps --format '{{.Ports}}' | grep -c . || true")["out"],
+        "secrets_mount": sh("findmnt -no FSTYPE,OPTIONS /run/devbox-secrets")["out"],
+        "secrets_dir": sh("stat -c '%U:%G %a' /run/devbox-secrets")["out"],
+        "secrets_links": sh("for l in .claude/.credentials.json .codex/auth.json "
+                            ".gemini/antigravity-cli/antigravity-oauth-token; do "
+                            "printf '%s -> %s\\n' $l $(readlink ~zrl/$l); done")["out"],
+        "secrets_mount_unit": sh("systemctl is-enabled 'run-devbox\\x2dsecrets.mount'; "
+                                 "systemctl is-active 'run-devbox\\x2dsecrets.mount'")["out"],
+        "pdw_uploader_enabled": sh("systemctl --global is-enabled "
+                                   "personal-data-warehouse-agent-sessions-upload.service "
+                                   "personal-data-warehouse-agent-sessions-upload.path")["out"],
+        "pdw_uploader_state": sh(USERCTL + "show -p LoadState,UnitFileState,ActiveState,"
+                                 "SubState,ConditionResult personal-data-warehouse-agent-sessions-upload.service")["out"],
+        "pdw_uploader_path_state": sh(USERCTL + "show -p ActiveState,SubState "
+                                      "personal-data-warehouse-agent-sessions-upload.path")["out"],
+        "pdw_env_present": sh("test -e /run/devbox-secrets/pdw-ingest.env && echo yes || echo no")["out"],
+        "units": sh("systemctl is-active ufw docker tailscaled ssh devbox-firstboot systemd-zram-setup@zram0")["out"],
+        "user": sh("id " + USER)["out"],
+        "repos": sh("ls -d ~/dev/*/*", user=True)["out"],
+        "tools": {
+            "paseo": sh("paseo --version", user=True)["out"],
+            "claude": sh("claude --version", user=True)["out"],
+            "codex": sh("codex --version", user=True)["out"],
+            "agy": sh("agy --version", user=True)["out"],
+            "pdw": sh("PDW_NO_AUTO_UPDATE=1 pdw version", user=True)["out"],
+            "intelligence": sh("ls -l ~/.local/bin/intelligence /usr/local/lib/intelligence/intelligence", user=True)["out"],
+            "bun": sh("bun --version", user=True)["out"],
+            "node": sh("node --version", user=True)["out"],
+            "go": sh("go version", user=True)["out"],
+            "uv": sh("uv --version", user=True)["out"],
+            "gh": sh("gh --version | head -1", user=True)["out"],
+            "git_lfs": sh("git lfs version", user=True)["out"],
+            "psql": sh("psql --version", user=True)["out"],
+            "tailscale": sh("tailscale version | head -1")["out"],
+        },
+        "devbox_release": sh("cat /etc/devbox-release")["out"],
+        "machine_id": sh("cat /etc/machine-id")["out"],
+        "hostname": sh("hostname")["out"],
+        "kernel_cmdline": sh("cat /proc/cmdline")["out"],
+    }
+    report["containers"] = containers()
+    emit("DEVBOX-DRYRUN-REPORT", report)
+    emit("DEVBOX-DRYRUN-PROBE-NOW", None)
+    time.sleep(45)
+    # control: with DOCKER-USER bypassed the harness's probe must reach the container
+    sh("iptables -I DOCKER-USER 1 -j RETURN")
+    emit("DEVBOX-DRYRUN-CONTROL-NOW", None)
+    time.sleep(30)
+    sh("iptables -D DOCKER-USER 1")
+    sh("docker rm -f pub def")
+    header = sh("/usr/local/sbin/devbox-wipe header --live")
+    after = sh("cryptsetup isLuks \"$(cryptsetup status cryptroot | awk '$1==\"device:\"{print $2}')\"")
+    try:
+        result = json.loads(header["out"].splitlines()[-1])
+    except (ValueError, IndexError):
+        result = {"raw": header["out"]}
+    emit("DEVBOX-DRYRUN-HEADER", {"rc": header["rc"], "result": result, "is_luks_after_rc": after["rc"],
+                                  "root_still_mounted": sh("findmnt -no SOURCE /")["out"]})
+    time.sleep(2)
+    subprocess.run(["systemctl", "poweroff"])
+
+
+if __name__ == "__main__":
+    main()

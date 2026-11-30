@@ -1,0 +1,302 @@
+#!/usr/bin/env bash
+# devbox-wipe: crypto-erase and wipe a devbox's disks, then prove it, with a machine-readable result.
+#
+#   devbox-wipe header --live            on the running box: destroy the LUKS2 header and keyslots
+#                                        of the device under / (the volume key stays in RAM only
+#                                        until power-off; nothing on disk can unlock it again)
+#   devbox-wipe header DEVICE...         the same for named LUKS devices
+#   devbox-wipe wipe DISK...             in Rescue: release the disks (close dm-crypt, stop md
+#                                        arrays), zero LUKS headers and RAID superblocks, then
+#                                        nvme format -s2 (crypto erase) if the controller supports
+#                                        it, else -s1 (user data erase), else blkdiscard; verify
+#                                        after each method and stop at the first that verifies
+#   devbox-wipe verify DISK...           only verify
+#
+# Verification, per disk: `cryptsetup isLuks` fails (no LUKS header on the disk or a partition),
+# `blkid -p` finds nothing (no partition table, RAID, filesystem or LUKS signature), and reads
+# return only zeros: the first and last 64 MiB and a 1 MiB sample every 1/256th of the disk
+# (every MiB on a disk under 256 MiB) in between.
+#
+# Prints one JSON object on stdout (also to --json FILE); diagnostics go to stderr. Exit 0 when
+# every disk verified (or the header was destroyed), 1 when not, 2 on usage errors.
+#   {"ok":true,"action":"wipe","wipe_method":"nvme_crypto","disks":[{"device":"/dev/nvme0n1",
+#    "size_bytes":...,"method":"nvme_crypto","attempts":["nvme_crypto"],"verified":true,
+#    "checks":{"not_luks":true,"blkid_empty":true,"zero_reads":true},"samples":258,
+#    "nonzero_offsets":[],"errors":[]}]}
+# wipe_method is the weakest method any disk needed (nvme_crypto > nvme_user > blkdiscard), the
+# value devbox_instances.wipe_method records; "none" when a disk did not verify.
+#
+# Environment: DEVBOX_WIPE_SAMPLES (default 256), DEVBOX_WIPE_EDGE_MIB (default 64),
+# DEVBOX_WIPE_FORMAT_TIMEOUT seconds per nvme format (default 120).
+set -uo pipefail
+
+samples=${DEVBOX_WIPE_SAMPLES:-256}
+edge_mib=${DEVBOX_WIPE_EDGE_MIB:-64}
+format_timeout=${DEVBOX_WIPE_FORMAT_TIMEOUT:-120}
+json_file=""
+mib=$((1024 * 1024))
+
+log() { printf 'devbox-wipe: %s\n' "$*" >&2; }
+usage() { sed -n '2,/^set -uo/{/^set -uo/d;s/^# \{0,1\}//;p}' "$0" >&2; exit 2; }
+
+json_str() { # a JSON string: values here are device paths, method names and short messages
+  local s=${1//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//$'\n'/ }
+  s=${s//$'\t'/ }
+  printf '"%s"' "$s"
+}
+json_list() { # json_list item... -> ["a","b"]
+  local out="" i
+  for i in "$@"; do out+="${out:+,}$(json_str "$i")"; done
+  printf '[%s]' "$out"
+}
+emit() {
+  printf '%s\n' "$1"
+  [ -z "$json_file" ] || printf '%s\n' "$1" > "$json_file"
+}
+
+size_of() { # bytes of a block device or regular file
+  if [ -b "$1" ]; then blockdev --getsize64 "$1"; else stat -L -c %s "$1"; fi
+}
+
+# all-zero check of len bytes at off: 0 when every byte reads as zero (a short read fails too).
+# Ordinary reads: verify_disk drops the device's buffer cache first, so the disk answers. (No
+# O_DIRECT: the Rust dd in Ubuntu 26.04 fails it on some devices with EINVAL.)
+zero_at() {
+  local dev=$1 off=$2 len=$3
+  dd if="$dev" bs=$mib skip=$((off / mib)) count=$((len / mib)) status=none 2>/dev/null |
+    cmp -s -n "$len" - /dev/zero
+}
+
+# partitions of a disk, from sysfs (block devices) or nothing (regular files)
+parts_of() {
+  local base
+  [ -b "$1" ] || return 0
+  base=$(basename "$(readlink -f "$1")")
+  for p in /sys/class/block/"$base"/"$base"*; do
+    [ -e "$p/partition" ] && printf '/dev/%s\n' "$(basename "$p")"
+  done
+}
+
+# verify_disk DEV -> sets V_* globals and returns 0 when verified
+verify_disk() {
+  local dev=$1 size off step i
+  V_NOT_LUKS=true V_BLKID_EMPTY=true V_ZERO=true V_SAMPLES=0 V_NONZERO=() V_ERRORS=()
+  size=$(size_of "$dev") || { V_ERRORS+=("cannot read size"); V_ZERO=false; return 1; }
+  V_SIZE=$size
+  if [ -b "$dev" ]; then
+    sync
+    blockdev --flushbufs "$dev" 2>/dev/null || V_ERRORS+=("cannot flush the buffer cache")
+  fi
+  for p in "$dev" $(parts_of "$dev"); do
+    if cryptsetup isLuks "$p" 2>/dev/null; then
+      V_NOT_LUKS=false
+      V_ERRORS+=("LUKS header on $p")
+    fi
+  done
+  local probe
+  probe=$(blkid -p -o export "$dev" 2>/dev/null)
+  if [ -n "$probe" ]; then
+    V_BLKID_EMPTY=false
+    V_ERRORS+=("blkid finds: $(printf '%s' "$probe" | grep -E '^(TYPE|PTTYPE|PART_ENTRY_TYPE)=' | tr '\n' ' ')")
+  fi
+  for p in $(parts_of "$dev"); do
+    if [ -n "$(blkid -p -o export "$p" 2>/dev/null)" ]; then
+      V_BLKID_EMPTY=false
+      V_ERRORS+=("blkid finds a signature on $p")
+    fi
+  done
+  local edge=$((edge_mib * mib)) offsets=()
+  if [ "$size" -lt $((2 * edge)) ]; then edge=$(((size / 2 / mib) * mib)); fi
+  [ "$edge" -ge "$mib" ] || { V_ERRORS+=("disk smaller than 2 MiB"); V_ZERO=false; return 1; }
+  offsets+=("0:$edge" "$((((size - edge) / mib) * mib)):$edge")
+  # a 1 MiB sample every 1/samples of the disk (every MiB on a small disk), between the edges
+  step=$(((size / samples / mib) * mib))
+  [ "$step" -ge "$mib" ] || step=$mib
+  for ((i = 1; i * step + mib <= size - edge; i++)); do
+    [ $((i * step)) -ge "$edge" ] && offsets+=("$((i * step)):$mib")
+  done
+  for o in "${offsets[@]}"; do
+    off=${o%%:*}
+    V_SAMPLES=$((V_SAMPLES + 1))
+    if ! zero_at "$dev" "$off" "${o##*:}"; then
+      V_ZERO=false
+      V_NONZERO+=("$off")
+    fi
+  done
+  [ "$V_ZERO" = true ] || V_ERRORS+=("non-zero data at ${#V_NONZERO[@]} of $V_SAMPLES sampled ranges")
+  [ "$V_NOT_LUKS" = true ] && [ "$V_BLKID_EMPTY" = true ] && [ "$V_ZERO" = true ]
+}
+
+disk_json() { # disk_json DEV METHOD VERIFIED ATTEMPTS...
+  local dev=$1 method=$2 verified=$3
+  shift 3
+  local nz=""
+  for o in "${V_NONZERO[@]}"; do nz+="${nz:+,}$o"; done
+  printf '{"device":%s,"size_bytes":%s,"method":%s,"attempts":%s,"verified":%s,"checks":{"not_luks":%s,"blkid_empty":%s,"zero_reads":%s},"samples":%s,"nonzero_offsets":[%s],"errors":%s}' \
+    "$(json_str "$dev")" "${V_SIZE:-0}" "$(json_str "$method")" "$(json_list "$@")" "$verified" \
+    "$V_NOT_LUKS" "$V_BLKID_EMPTY" "$V_ZERO" "$V_SAMPLES" "$nz" "$(json_list "${V_ERRORS[@]}")"
+}
+
+# zero the LUKS2 header area (both header copies and all keyslots live in the first 16 MiB; zero 32)
+erase_header() {
+  local dev=$1
+  if cryptsetup isLuks "$dev" 2>/dev/null; then
+    cryptsetup erase --batch-mode "$dev" >&2 2>&1 || log "cryptsetup erase failed on $dev"
+  fi
+  dd if=/dev/zero of="$dev" bs=$mib count=32 conv=fsync,notrunc status=none 2>/dev/null ||
+    log "zeroing the header of $dev failed"
+  wipefs -a -q "$dev" 2>/dev/null || true
+}
+
+# release DEV: close dm-crypt mappings and stop md arrays built on it, zeroing LUKS headers on the
+# way down (the md array is the LUKS device on a devbox)
+release() {
+  local dev base h holder
+  dev=$(readlink -f "$1")
+  [ -b "$dev" ] || return 0
+  base=$(basename "$dev")
+  for h in /sys/class/block/"$base"/holders/*; do
+    [ -e "$h" ] || continue
+    holder=$(basename "$h")
+    release "/dev/$holder"
+    case "$holder" in
+      dm-*)
+        local name
+        name=$(cat "/sys/class/block/$holder/dm/name")
+        cryptsetup close "$name" 2>/dev/null || dmsetup remove --retry "$name" 2>/dev/null ||
+          log "cannot close /dev/mapper/$name"
+        ;;
+      md*)
+        erase_header "/dev/$holder"
+        mdadm --stop "/dev/$holder" >/dev/null 2>&1 || log "cannot stop /dev/$holder"
+        ;;
+    esac
+  done
+}
+
+nvme_crypto_supported() { # FNA bit 2: cryptographic erase is supported as part of a format
+  local fna
+  command -v nvme >/dev/null || return 1
+  fna=$(nvme id-ctrl "$1" 2>/dev/null | awk -F: '$1 ~ /^fna[[:space:]]*$/ {gsub(/[[:space:]]/, "", $2); print $2}')
+  [ -n "$fna" ] || return 1
+  (((fna & 4) != 0))
+}
+
+is_nvme() { case "$(readlink -f "$1")" in /dev/nvme*n*) [ -b "$1" ] ;; *) return 1 ;; esac; }
+
+try_method() { # try_method DEV METHOD
+  local dev=$1
+  case "$2" in
+    nvme_crypto) timeout "$format_timeout" nvme format "$dev" --ses=2 --force >&2 2>&1 ;;
+    nvme_user) timeout "$format_timeout" nvme format "$dev" --ses=1 --force >&2 2>&1 ;;
+    blkdiscard) blkdiscard -f "$dev" >&2 2>&1 ;;
+  esac
+  local rc=$?
+  # whichever method ran, the edges are zeroed so no signature can survive a quirky controller
+  if [ -b "$dev" ]; then
+    blockdev --rereadpt "$dev" 2>/dev/null || true
+    wipefs -a -q "$dev" 2>/dev/null || true
+    dd if=/dev/zero of="$dev" bs=$mib count="$edge_mib" conv=fsync,notrunc status=none 2>/dev/null || true
+    local size
+    size=$(size_of "$dev")
+    dd if=/dev/zero of="$dev" bs=$mib seek=$(((size / mib) - edge_mib)) count="$edge_mib" \
+      conv=fsync,notrunc status=none 2>/dev/null || true
+  fi
+  return $rc
+}
+
+rank() { case "$1" in nvme_crypto) echo 3 ;; nvme_user) echo 2 ;; blkdiscard) echo 1 ;; *) echo 0 ;; esac; }
+
+cmd_wipe() {
+  local all_ok=true disks_json="" weakest="" dev
+  for dev in "$@"; do
+    [ -b "$dev" ] || { log "$dev is not a block device"; exit 2; }
+    if lsblk -nro MOUNTPOINTS "$dev" 2>/dev/null | grep -q .; then
+      log "$dev (or a partition) is mounted: refusing"
+      exit 2
+    fi
+  done
+  for dev in "$@"; do
+    release "$dev"
+    for p in $(parts_of "$dev"); do release "$p"; done
+    for p in $(parts_of "$dev"); do
+      mdadm --zero-superblock "$p" >/dev/null 2>&1 || true
+      erase_header "$p"
+    done
+    erase_header "$dev"
+  done
+  for dev in "$@"; do
+    local methods=() attempts=() method="none" verified=false m
+    if is_nvme "$dev"; then
+      nvme_crypto_supported "$dev" && methods+=(nvme_crypto)
+      methods+=(nvme_user)
+    fi
+    methods+=(blkdiscard)
+    for m in "${methods[@]}"; do
+      attempts+=("$m")
+      log "$dev: $m"
+      if ! try_method "$dev" "$m"; then
+        log "$dev: $m failed"
+        continue
+      fi
+      if verify_disk "$dev"; then
+        method=$m verified=true
+        break
+      fi
+      log "$dev: $m ran but the disk did not verify: ${V_ERRORS[*]}"
+    done
+    [ "$verified" = true ] || { verify_disk "$dev"; all_ok=false; }
+    disks_json+="${disks_json:+,}$(disk_json "$dev" "$method" "$verified" "${attempts[@]}")"
+    if [ "$verified" = true ]; then
+      if [ -z "$weakest" ] || [ "$(rank "$method")" -lt "$(rank "$weakest")" ]; then weakest=$method; fi
+    fi
+  done
+  [ "$all_ok" = true ] || weakest=none
+  emit "{\"ok\":$all_ok,\"action\":\"wipe\",\"wipe_method\":$(json_str "${weakest:-none}"),\"disks\":[$disks_json]}"
+  [ "$all_ok" = true ]
+}
+
+cmd_verify() {
+  local all_ok=true disks_json="" dev verified
+  for dev in "$@"; do
+    [ -e "$dev" ] || { log "$dev does not exist"; exit 2; }
+    if verify_disk "$dev"; then verified=true; else verified=false all_ok=false; fi
+    disks_json+="${disks_json:+,}$(disk_json "$dev" none "$verified")"
+  done
+  emit "{\"ok\":$all_ok,\"action\":\"verify\",\"disks\":[$disks_json]}"
+  [ "$all_ok" = true ]
+}
+
+cmd_header() {
+  local devs=() out="" ok=true dev
+  if [ "${1:-}" = --live ]; then
+    shift
+    local src
+    src=$(findmnt -no SOURCE /)
+    dev=$(cryptsetup status "$src" 2>/dev/null | awk '$1 == "device:" {print $2}')
+    [ -n "$dev" ] || { log "/ ($src) is not on dm-crypt"; exit 2; }
+    devs+=("$dev")
+  fi
+  devs+=("$@")
+  [ ${#devs[@]} -gt 0 ] || usage
+  for dev in "${devs[@]}"; do
+    erase_header "$dev"
+    local gone=true
+    if cryptsetup isLuks "$dev" 2>/dev/null; then gone=false ok=false; fi
+    out+="${out:+,}{\"device\":$(json_str "$dev"),\"luks_header_destroyed\":$gone}"
+  done
+  emit "{\"ok\":$ok,\"action\":\"header\",\"devices\":[$out]}"
+  [ "$ok" = true ]
+}
+
+[ "${1:-}" = --json ] && { json_file=${2:?--json needs a file}; shift 2; }
+action=${1:-}
+shift || true
+case "$action" in
+  wipe) [ $# -gt 0 ] || usage; [ "$(id -u)" = 0 ] || { log "wipe needs root"; exit 2; }; cmd_wipe "$@" ;;
+  verify) [ $# -gt 0 ] || usage; cmd_verify "$@" ;;
+  header) [ "$(id -u)" = 0 ] || { log "header needs root"; exit 2; }; cmd_header "$@" ;;
+  *) usage ;;
+esac

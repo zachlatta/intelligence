@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# Build the devbox root filesystem as an S3-ready artifact:
+#
+#   <out>/devbox-ubuntu-<release>-<snapshot date>-<commit>.tar.zst           the rootfs
+#   <out>/devbox-ubuntu-<release>-<snapshot date>-<commit>.tar.zst.sha256    sha256sum format
+#   <out>/devbox-ubuntu-<release>-<snapshot date>-<commit>.manifest.json     version, sizes, inputs
+#
+# Run from a checkout, on a Linux host with Docker, Go, git, python3 and zstd. Inputs come pinned
+# from deploy/devbox/versions.env; agy and pdw (no public pinned download) are taken from this
+# host's PATH, or from DEVBOX_AGY / DEVBOX_PDW, and their sha256 is recorded.
+#
+# Environment:
+#   DEVBOX_OUT       output directory (default: .factory-scratch/devbox/out in the checkout)
+#   DEVBOX_MIRRORS   extra "org/repo[@ref]" checkouts for ~/dev, space separated, cloned with this
+#                    host's git credentials; the credentials are not copied
+#   ZSTD_LEVEL       default 19; ZSTD_THREADS default 8
+#
+# The tarball's entries are sorted, owned numerically, and their mtimes clamped to the commit's
+# time (SOURCE_DATE_EPOCH), so the artifact depends on the inputs, not on when it was built.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+devbox=$(dirname "$here")
+repo=$(git -C "$devbox" rev-parse --show-toplevel)
+# shellcheck source=deploy/devbox/versions.env
+. "$devbox/versions.env"
+
+commit=$(git -C "$repo" rev-parse HEAD)
+short=${commit:0:12}
+dirty=""
+if [ -n "$(git -C "$repo" status --porcelain -- deploy/devbox cmd internal go.mod go.sum)" ]; then
+  dirty="-dirty"
+fi
+SOURCE_DATE_EPOCH=$(git -C "$repo" log -1 --format=%ct "$commit")
+export SOURCE_DATE_EPOCH
+version="ubuntu-${UBUNTU_RELEASE}-${APT_SNAPSHOT%%T*}-${short}${dirty}"
+name="devbox-${version}"
+scratch="$repo/.factory-scratch/devbox"
+out=${DEVBOX_OUT:-$scratch/out}
+ctx="$scratch/context"
+mkdir -p "$out" "$scratch"
+
+for c in docker go git python3 zstd sha256sum; do
+  command -v "$c" >/dev/null || { echo "build: $c is required" >&2; exit 1; }
+done
+
+echo "build: $name (SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH)"
+rm -rf "$ctx"
+mkdir -p "$ctx/inputs" "$ctx/mirrors"
+cp "$here/Dockerfile" "$ctx/"
+cp -a "$here/rootfs" "$ctx/rootfs"
+install -D -m 644 "$repo/deploy/intelligence-probe.service" "$ctx/rootfs/etc/systemd/system/intelligence-probe.service"
+install -m 755 "$devbox/wipe/devbox-wipe" "$ctx/devbox-wipe"
+
+# The intelligence client (host and probe), built from this commit like deploy/install-host does.
+(cd "$repo" && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.buildCommit=$commit" \
+  -o "$ctx/inputs/intelligence" ./cmd/intelligence)
+for tool in agy pdw; do
+  var="DEVBOX_$(printf '%s' "$tool" | tr '[:lower:]' '[:upper:]')"
+  src=${!var:-$(command -v "$tool" || true)}
+  [ -n "$src" ] && [ -f "$src" ] || { echo "build: no $tool binary (set $var)" >&2; exit 1; }
+  install -m 755 "$(readlink -f "$src")" "$ctx/inputs/$tool"
+done
+(cd "$ctx/inputs" && sha256sum intelligence agy pdw > inputs.sha256)
+
+# ~/dev/<org>/<repo>: this repository at the build's commit, plus DEVBOX_MIRRORS. Origins point at
+# GitHub over HTTPS with no credentials; a box fetches with the short-lived token it gets at boot.
+mirror() { # mirror <org/repo> <source> <ref>
+  local dest="$ctx/mirrors/$1"
+  mkdir -p "$dest"
+  git -C "$dest" init -q -b main
+  git -C "$dest" -c protocol.file.allow=always fetch -q --no-tags "$2" "$3"
+  git -C "$dest" checkout -q -B main FETCH_HEAD
+  git -C "$dest" remote add origin "https://github.com/$1.git"
+  git -C "$dest" -c pack.threads=1 gc -q --aggressive --prune=now
+  if git -C "$dest" config --local --get-regexp '.*' | grep -Eiq '://[^/]*@|extraheader|credential'; then
+    echo "build: $1 has credentials in its git config" >&2
+    exit 1
+  fi
+  printf '%s %s\n' "$1" "$(git -C "$dest" rev-parse HEAD)" >> "$ctx/mirrors.lock"
+}
+: > "$ctx/mirrors.lock"
+mirror zachlatta/intelligence "$repo" "$commit"
+for m in ${DEVBOX_MIRRORS:-}; do
+  ref=HEAD
+  case "$m" in *@*) ref=${m#*@}; m=${m%@*} ;; esac
+  mirror "$m" "https://github.com/$m.git" "$ref"
+done
+
+build_args=(--build-arg "DEVBOX_VERSION=$version")
+for v in BASE_IMAGE APT_SNAPSHOT NPM_BEFORE DOCKER_CE_VERSION DOCKER_KEY_SHA256 TAILSCALE_VERSION \
+  TAILSCALE_KEY_SHA256 UBUNTU_CODENAME GO_VERSION GO_SHA256 NODE_VERSION NODE_SHA256 BUN_VERSION \
+  BUN_SHA256 UV_VERSION UV_SHA256 CLAUDE_VERSION CLAUDE_SHA256 CODEX_VERSION PASEO_VERSION; do
+  build_args+=(--build-arg "$v=${!v}")
+done
+tag="devbox-rootfs:${short}${dirty}"
+docker build --provenance=false "${build_args[@]}" -t "$tag" "$ctx"
+
+raw="$scratch/rootfs-export.tar"
+cid=$(docker create "$tag" /bin/true)
+trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+docker export -o "$raw" "$cid"
+
+artifact="$out/$name.tar.zst"
+python3 "$here/repack.py" "$raw" "$scratch/rootfs-stats.json" |
+  zstd -q -"${ZSTD_LEVEL:-19}" -T"${ZSTD_THREADS:-8}" -o "$artifact.tmp" -f
+python3 "$here/scan-secrets" "$artifact.tmp"
+mv "$artifact.tmp" "$artifact"
+rm -f "$raw"
+
+(cd "$out" && sha256sum "$name.tar.zst" > "$name.tar.zst.sha256")
+sha=$(cut -d' ' -f1 "$artifact.sha256")
+size=$(stat -c %s "$artifact")
+python3 - "$out/$name.manifest.json" <<EOF
+import json, sys
+stats = json.load(open("$scratch/rootfs-stats.json"))
+inputs = {}
+for line in open("$ctx/inputs/inputs.sha256"):
+    h, n = line.split()
+    inputs[n] = h
+mirrors = dict(l.split() for l in open("$ctx/mirrors.lock"))
+manifest = {
+    "name": "$name",
+    "version": "$version",
+    "artifact": "$name.tar.zst",
+    "sha256": "$sha",
+    "compressed_bytes": $size,
+    "uncompressed_bytes": stats["bytes"],
+    "entries": stats["entries"],
+    "format": "tar+zstd",
+    "source_commit": "$commit",
+    "source_date_epoch": $SOURCE_DATE_EPOCH,
+    "base_image": "$BASE_IMAGE",
+    "apt_snapshot": "$APT_SNAPSHOT",
+    "npm_before": "$NPM_BEFORE",
+    "tools": {
+        "docker-ce": "$DOCKER_CE_VERSION", "tailscale": "$TAILSCALE_VERSION",
+        "go": "$GO_VERSION", "node": "$NODE_VERSION", "bun": "$BUN_VERSION", "uv": "$UV_VERSION",
+        "claude": "$CLAUDE_VERSION", "codex": "$CODEX_VERSION", "paseo": "$PASEO_VERSION",
+    },
+    "host_inputs_sha256": inputs,
+    "mirrors": mirrors,
+}
+json.dump(manifest, open(sys.argv[1], "w"), indent=2, sort_keys=True)
+open(sys.argv[1], "a").write("\n")
+EOF
+echo "build: $artifact"
+echo "build: sha256 $sha, $size bytes ($(numfmt --to=iec-i --suffix=B "$size"))"

@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# VM dry run of the whole devbox lifecycle on this host, with no real server and no secrets:
+# install from a stand-in Rescue onto LUKS2 over two emulated NVMe disks, an encrypted UEFI boot
+# unlocked over dropbear SSH, and the wipe with its positive and negative verifications.
+#
+#   deploy/devbox/vm/dryrun [<out dir>/devbox-<version>.tar.zst]
+#
+# Needs Docker and /dev/kvm. QEMU runs in a container (deploy/devbox/vm/Dockerfile) with only
+# /dev/kvm passed in: the disks are files, and nothing touches this host's block devices, md or
+# dm-crypt. Results land in .factory-scratch/devbox/vm (summary.json, serial logs, results/).
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+devbox=$(dirname "$here")
+repo=$(git -C "$devbox" rev-parse --show-toplevel)
+# shellcheck source=deploy/devbox/versions.env
+. "$devbox/versions.env"
+out=${DEVBOX_OUT:-$repo/.factory-scratch/devbox/out}
+artifact=${1:-}
+if [ -z "$artifact" ]; then
+  # shellcheck disable=SC2012 # names are ours: devbox-<version>.tar.zst
+  artifact=$(ls -t "$out"/devbox-*.tar.zst 2>/dev/null | head -1)
+fi
+[ -n "$artifact" ] && [ -f "$artifact" ] || { echo "dryrun: no image: run make -C deploy/devbox image" >&2; exit 1; }
+[ -f "$artifact.sha256" ] || { echo "dryrun: no $artifact.sha256" >&2; exit 1; }
+[ -c /dev/kvm ] || { echo "dryrun: no /dev/kvm" >&2; exit 1; }
+work="$repo/.factory-scratch/devbox/vm"
+mkdir -p "$work"
+images=$(cd "$(dirname "$artifact")" && pwd)
+
+docker build -q --build-arg "BASE_IMAGE=$BASE_IMAGE" -t devbox-vmtest "$here" >/dev/null
+exec docker run --rm --device /dev/kvm --network none -e "HOST_OWNER=$(id -u):$(id -g)" \
+  -e "VM_MEM=${VM_MEM:-3072}" -e "PHASE_TIMEOUT=${PHASE_TIMEOUT:-2400}" -e "DRYRUN_ONLY=${DRYRUN_ONLY:-}" \
+  -v "$devbox:/devbox:ro" -v "$images:/images:ro" -v "$work:/work" \
+  devbox-vmtest /devbox/vm/inside "/images/$(basename "$artifact")"

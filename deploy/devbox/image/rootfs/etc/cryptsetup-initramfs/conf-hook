@@ -1,0 +1,2 @@
+# Always include cryptsetup in the initramfs: the root is LUKS2 over RAID0.
+CRYPTSETUP=y
