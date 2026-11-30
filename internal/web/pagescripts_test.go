@@ -9,11 +9,14 @@ import (
 	"testing"
 )
 
-var scriptOpenRe = regexp.MustCompile(`<script\b[^>]*>`)
+var (
+	scriptOpenRe    = regexp.MustCompile(`<script\b[^>]*>`)
+	inlineHandlerRe = regexp.MustCompile(`<[a-zA-Z][^>]*\son[a-z]+\s*=`)
+)
 
 // TestTemplatesHaveNoExecutableInlineScripts ensures every HTML template keeps executable code in
 // TypeScript modules bundled into internal/web/dist/ (only external src= scripts and
-// type="application/json" data islands are allowed in templates).
+// type="application/json" data islands are allowed in templates, and no inline on* handlers).
 func TestTemplatesHaveNoExecutableInlineScripts(t *testing.T) {
 	t.Parallel()
 	paths, err := filepath.Glob("*.html")
@@ -33,6 +36,9 @@ func TestTemplatesHaveNoExecutableInlineScripts(t *testing.T) {
 				continue
 			}
 			t.Errorf("%s has executable inline script tag %q", p, tag)
+		}
+		for _, tag := range inlineHandlerRe.FindAllString(string(raw), -1) {
+			t.Errorf("%s has an inline event handler in %q", p, tag)
 		}
 	}
 }

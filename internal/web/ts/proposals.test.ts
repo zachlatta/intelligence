@@ -4,10 +4,12 @@ import { installDom, loadTSModule, tick, type DomEnv } from "./testutil/dom.ts";
 let dom: DomEnv | undefined;
 let origSetTimeout: typeof setTimeout;
 let origClearTimeout: typeof clearTimeout;
+let origSetInterval: typeof setInterval;
 
 afterEach(async () => {
   if (origSetTimeout) globalThis.setTimeout = origSetTimeout;
   if (origClearTimeout) globalThis.clearTimeout = origClearTimeout;
+  if (origSetInterval) globalThis.setInterval = origSetInterval;
   if (dom) {
     await dom.cleanup();
     dom = undefined;
@@ -19,6 +21,7 @@ describe("proposals.ts", () => {
     test(`thread refresh preserves draft and pauses when hidden or idle (pending=${initialPending})`, async () => {
       origSetTimeout = globalThis.setTimeout;
       origClearTimeout = globalThis.clearTimeout;
+      origSetInterval = globalThis.setInterval;
 
       dom = installDom({
         url: "https://example.com/workflow-proposals/demo",
@@ -53,6 +56,11 @@ describe("proposals.ts", () => {
         }
         return origSetTimeout(fn, ms);
       }) as typeof setTimeout;
+      // The thread refreshes on a single 4-second timeout only while an answer is pending, never on
+      // an unconditional interval.
+      globalThis.setInterval = (() => {
+        throw new Error("unconditional polling interval");
+      }) as unknown as typeof setInterval;
       globalThis.clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
         if (id === (1 as unknown as ReturnType<typeof setTimeout>)) timerFn = null;
         else origClearTimeout(id);
