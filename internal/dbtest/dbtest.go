@@ -261,8 +261,43 @@ type slot struct {
 	fingerprint string
 	dirty       atomic.Bool
 
+	// resetConn is the slot's own backend for resets, opened on the first one. Only the test
+	// releasing the slot resets it, so it needs no lock.
+	resetConn *pgx.Conn
+
 	acctMu       sync.Mutex
 	accountPools map[string]*pgxpool.Pool
+}
+
+// resetApplicationName names a slot's reset connection in pg_stat_activity.
+const resetApplicationName = "dbtest-reset"
+
+// resetConnection is the slot's reset backend. Resets run there, not on an Owner pool backend:
+// clearing accounts fires an FK cascade query per referencing table (58) and row, which costs a
+// backend that has not run them ~50 ms of planning and a warm one ~2 ms, and the Owner pool's
+// backends change as tests come and go while this one stays warm.
+func (s *slot) resetConnection(ctx context.Context) (*pgx.Conn, error) {
+	if s.resetConn != nil && !s.resetConn.IsClosed() {
+		return s.resetConn, nil
+	}
+	cfg, err := pgx.ParseConfig(s.ownerURL)
+	if err != nil {
+		return nil, err
+	}
+	cfg.RuntimeParams["application_name"] = resetApplicationName
+	c, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	s.resetConn = c
+	return c, nil
+}
+
+func (s *slot) closeResetConn() {
+	if s.resetConn != nil {
+		_ = s.resetConn.Close(context.Background())
+		s.resetConn = nil
+	}
 }
 
 func (s *slot) closeAccountPools() {
@@ -577,8 +612,8 @@ func inspectTemplateMeta(ctx context.Context, p *pgxpool.Pool) (string, error) {
 	}
 	_ = br.Close()
 
-	// Topologically sort emptyTables in FK deletion order (children before parents) so
-	// DELETE FROM can run without changing session_replication_role (which resets PG's plan cache).
+	// Topologically sort emptyTables in FK deletion order (children before parents). Resets skip FK
+	// triggers (session_replication_role = replica), so this only keeps their order readable.
 	emptyTables = sortChildrenFirst(ctx, p, emptyTables)
 
 	seqRows, err := p.Query(ctx, `
@@ -806,6 +841,7 @@ func (sp *slotPool) initSlot(ctx context.Context, id int32, name, role, pass str
 				if sp.resetSlot(ctx, s) {
 					return s, nil
 				}
+				s.closeResetConn()
 				owner.Close()
 				ro.Close()
 			} else {
@@ -981,9 +1017,13 @@ func (sp *slotPool) ensureSchemaInfo(ctx context.Context) error {
 }
 
 // resetSlot verifies the slot's schema/role/seed fingerprint and discovers dirty tables,
-// sequences, and tampered account roles in a single prepared query, then clears only the touched
-// tables via FK-ordered DELETE (no GUC change, preserving Postgres's plan cache and relcache),
-// falling back to session_replication_role = replica only if a cyclic FK blocks deletion.
+// sequences, and tampered account roles in a single prepared query on the slot's reset
+// connection, while the pools' session GUCs are reset on their own backends. It then deletes every
+// row of every dirty table with session_replication_role = replica, which skips FK triggers:
+// deleting accounts otherwise runs a cascade query per referencing table (58) and row. Skipping
+// them cannot strand a row, because every table holding rows is dirty and emptied whole, and a
+// seeded table that a test changed fails the fingerprint first. Changing that GUC clears the plan
+// cache of the reset backend only; the pools' backends, which the next test uses, stay warm.
 // Intact account roles and their cached pools are retained across resets to keep backends warm.
 // Returns true if the slot is clean and safe to reuse.
 func (sp *slotPool) resetSlot(ctx context.Context, s *slot) bool {
@@ -994,28 +1034,32 @@ func (sp *slotPool) resetSlot(ctx context.Context, s *slot) bool {
 		return false
 	}
 
+	conn, err := s.resetConnection(ctx)
+	if err != nil {
+		return false
+	}
+	gucsReset := make(chan bool, 1)
+	go func() { gucsReset <- s.resetCachedPoolGUCs(ctx) }()
 	var gotFP string
 	var dirtyTables, dirtySeqs []string
 	var rolesTampered bool
-	if err := s.owner.QueryRow(ctx, sp.inspectSQL, s.role).Scan(&gotFP, &dirtyTables, &dirtySeqs, &rolesTampered); err != nil {
+	inspectErr := conn.QueryRow(ctx, sp.inspectSQL, s.role).Scan(&gotFP, &dirtyTables, &dirtySeqs, &rolesTampered)
+	if !<-gucsReset {
+		return false
+	}
+	if inspectErr != nil {
+		s.closeResetConn()
 		return false
 	}
 	if gotFP != s.fingerprint || rolesTampered {
 		return false
 	}
-	if !s.resetCachedPoolGUCs(ctx) {
-		return false
-	}
 	if len(dirtyTables) == 0 && len(dirtySeqs) == 0 {
 		return true
 	}
-
-	if !execDeleteBatch(ctx, s.owner, dirtyTables, dirtySeqs, false) {
-		// Rare cyclic FK (e.g. devbox_instances <-> devbox_proposals or workflow_runs <-> workflow_run_events):
-		// retry with replica role so FK triggers are skipped.
-		if !execDeleteBatch(ctx, s.owner, dirtyTables, dirtySeqs, true) {
-			return false
-		}
+	if !execDeleteBatch(ctx, conn, dirtyTables, dirtySeqs) {
+		s.closeResetConn()
+		return false
 	}
 	return true
 }
@@ -1076,18 +1120,10 @@ func resetPoolSessionGUCs(ctx context.Context, p *pgxpool.Pool) bool {
 	return true
 }
 
-func execDeleteBatch(ctx context.Context, owner *pgxpool.Pool, dirtyTables, dirtySeqs []string, replicaMode bool) bool {
-	conn, err := owner.Acquire(ctx)
-	if err != nil {
-		return false
-	}
-	defer conn.Release()
-
+func execDeleteBatch(ctx context.Context, conn *pgx.Conn, dirtyTables, dirtySeqs []string) bool {
 	batch := &pgx.Batch{}
 	batch.Queue("BEGIN")
-	if replicaMode {
-		batch.Queue("SET LOCAL session_replication_role = replica")
-	}
+	batch.Queue("SET LOCAL session_replication_role = replica")
 	for _, tbl := range dirtyTables {
 		batch.Queue("DELETE FROM " + pgx.Identifier{"public", tbl}.Sanitize())
 	}
@@ -1125,6 +1161,7 @@ func (sp *slotPool) release(s *slot) {
 	delete(sp.byReadonly, s.readonly)
 	sp.mu.Unlock()
 
+	s.closeResetConn()
 	s.closeAccountPools()
 	s.owner.Close()
 	s.readonly.Close()
@@ -1158,6 +1195,7 @@ func (sp *slotPool) closeAll() {
 	sp.mu.Unlock()
 
 	for _, s := range all {
+		s.closeResetConn()
 		s.closeAccountPools()
 		s.owner.Close()
 		s.readonly.Close()

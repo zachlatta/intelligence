@@ -248,6 +248,61 @@ func TestSlotIsolationPreventsLeaks(t *testing.T) {
 	})
 }
 
+// TestResetClearsRowsOnItsOwnConnection: a released slot comes back with every row gone and every
+// sequence restarted, and the reset ran on the slot's own reset connection, not on one of the
+// Owner pool's backends: deleting accounts fires an FK cascade per referencing table and row, and
+// skipping those (session_replication_role) clears that backend's plan cache, which the next
+// test's backends must keep.
+//
+// Not parallel: the second subtest pops the slot the first released.
+func TestResetClearsRowsOnItsOwnConnection(t *testing.T) {
+	if os.Getenv("TEST_DATABASE_URL") == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	var filled string
+	t.Run("fill", func(t *testing.T) {
+		d := New(t)
+		filled = d.Name
+		for _, name := range []string{"ann", "bob", "cat"} {
+			var id int64
+			if err := d.Owner.QueryRow(ctx, `INSERT INTO accounts (username, password_hash, role_name) VALUES ($1, 'x', $1 || '_role') RETURNING id`, name).Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := d.Owner.Exec(ctx, `INSERT INTO workflows (account_id, name, version, created_at, updated_at) VALUES ($1, 'w', 1, now(), now())`, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	t.Run("observe", func(t *testing.T) {
+		d := New(t)
+		if d.Name != filled {
+			t.Fatalf("got slot %s, want the released %s", d.Name, filled)
+		}
+		var accounts, workflows int64
+		if err := d.Owner.QueryRow(ctx, `SELECT (SELECT count(*) FROM accounts), (SELECT count(*) FROM workflows)`).Scan(&accounts, &workflows); err != nil {
+			t.Fatal(err)
+		}
+		if accounts != 0 || workflows != 0 {
+			t.Fatalf("reset left %d accounts and %d workflows", accounts, workflows)
+		}
+		var id int64
+		if err := d.Owner.QueryRow(ctx, `INSERT INTO accounts (username, password_hash, role_name) VALUES ('dan', 'x', 'dan_role') RETURNING id`).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		if id != 1 {
+			t.Errorf("first account after reset has id %d, want 1 (sequence restarted)", id)
+		}
+		var resetters int64
+		if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND application_name = $1`, resetApplicationName).Scan(&resetters); err != nil {
+			t.Fatal(err)
+		}
+		if resetters != 1 {
+			t.Errorf("%d backends named %s on the slot, want its one reset connection", resetters, resetApplicationName)
+		}
+	})
+}
+
 // TestGCStaleHashesDropsIdleAndSparesActive verifies that gcStaleHashes drops template/slot
 // databases and roles belonging to idle stale migration hashes while sparing hashes that hold
 // a slot advisory lock or have an active connection.
