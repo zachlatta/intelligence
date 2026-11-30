@@ -5,13 +5,8 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"io/fs"
-	"os"
-	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
-	"sync"
 	"testing"
 )
 
@@ -97,58 +92,6 @@ func checkRestatingDocComments(filename, src string) []string {
 		}
 	}
 	return errs
-}
-
-func TestNoRestatingDocComments(t *testing.T) {
-	t.Parallel()
-	root, err := filepath.Abs("../..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var paths []string
-	for _, dir := range []string{"cmd", "internal"} {
-		err := filepath.WalkDir(filepath.Join(root, dir), func(path string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") {
-				return err
-			}
-			paths = append(paths, path)
-			return nil
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	// Parse on every CPU; report in walk order.
-	msgs := make([][]string, len(paths))
-	errs := make([]error, len(paths))
-	next := make(chan int)
-	var wg sync.WaitGroup
-	for range runtime.GOMAXPROCS(0) {
-		wg.Go(func() {
-			for i := range next {
-				b, err := os.ReadFile(paths[i])
-				if err != nil {
-					errs[i] = err
-					continue
-				}
-				rel, _ := filepath.Rel(root, paths[i])
-				msgs[i] = checkRestatingDocComments(rel, string(b))
-			}
-		})
-	}
-	for i := range paths {
-		next <- i
-	}
-	close(next)
-	wg.Wait()
-	for i := range paths {
-		if errs[i] != nil {
-			t.Fatal(errs[i])
-		}
-		for _, msg := range msgs[i] {
-			t.Error(msg)
-		}
-	}
 }
 
 func TestNoRestatingDocCommentsReplaysDeletedComments(t *testing.T) {

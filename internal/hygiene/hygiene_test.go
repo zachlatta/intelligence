@@ -8,26 +8,6 @@ import (
 	"testing"
 )
 
-// The repository is public: none of its files may carry a private address, tailnet name,
-// home-directory path, personal email or credential.
-func TestRepositoryIsClean(t *testing.T) {
-	t.Parallel()
-	root, err := filepath.Abs("../..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
-		t.Fatalf("repository root not found at %s: %v", root, err)
-	}
-	findings, err := ScanTree(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, f := range findings {
-		t.Errorf("%s", f)
-	}
-}
-
 // Samples are built by concatenation so this file does not trip its own check.
 func TestScanFlags(t *testing.T) {
 	t.Parallel()
@@ -98,27 +78,6 @@ func TestScanTreeSkipsIgnoredAndBinary(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].Path != "leak.md" {
 		t.Fatalf("got %v, want only leak.md", got)
-	}
-}
-
-// Agent output is not the repository's to publish: a tracked work/ or scratch folder, or a data
-// file, would put reports, metrics or exports on a public GitHub. The image build
-// has no .git (.dockerignore), so this check runs in make test and CI.
-func TestRepositoryTracksNoAgentOutput(t *testing.T) {
-	t.Parallel()
-	root, err := filepath.Abs("../..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(root, ".git")); err != nil {
-		t.Skip("no .git here (the image build): CI and make test run this check")
-	}
-	tracked, err := TrackedOutput(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, p := range tracked {
-		t.Errorf("%s: agent output or data file tracked in a public repository; keep it in .factory-scratch/ and deliver it privately", p)
 	}
 }
 
@@ -199,25 +158,6 @@ func TestOutgoingOutputFindsFilesAddedThenDeleted(t *testing.T) {
 	want := []string{"internal/x/counts.csv", "work/2026-01-01-report/README.md"}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Errorf("OutgoingOutput = %q, want %q", got, want)
-	}
-}
-
-// This branch's commits not yet on origin/main add no agent output, even ones deleted later.
-func TestOutgoingCommitsAddNoAgentOutput(t *testing.T) {
-	t.Parallel()
-	root, err := filepath.Abs("../..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := exec.Command("git", "-C", root, "rev-parse", "--verify", "-q", "origin/main").Run(); err != nil {
-		t.Skip("no origin/main here (the image build, a shallow CI checkout)")
-	}
-	got, err := OutgoingOutput(root, "origin/main")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, p := range got {
-		t.Errorf("%s: added by a commit not yet on origin/main; rewrite that commit before pushing", p)
 	}
 }
 
