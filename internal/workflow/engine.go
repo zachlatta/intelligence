@@ -480,6 +480,7 @@ type run struct {
 	StartRetryAt                                 *time.Time
 	StartRetries                                 int
 	EstimatedMemory                              int64
+	EstimatedMemorySource                        string // where EstimatedMemory came from, for queue reasons
 	ProjectSelected                              bool
 	StartedByHand                                bool // Start now: it bypasses its host's queue until it has started
 	HostChosen                                   bool // started on a host other than its workflow's: its retries stay there
@@ -492,6 +493,11 @@ type run struct {
 	ResumePrompt                                 string
 	ResumeEventID                                *int64
 	Def                                          Definition
+}
+
+// estimate is the memory estimate r was charged and where it came from.
+func (r run) estimate() memoryEstimate {
+	return memoryEstimate{r.EstimatedMemory, r.EstimatedMemorySource}
 }
 
 // skipsQueue says r goes ahead of its host's queue and whatever the host's load, through project
@@ -510,7 +516,7 @@ func (r run) vars() Vars { return Vars{Run: r.ID, Input: r.Input, Repo: r.Repo, 
 
 const runSelect = `SELECT r.id::text, r.host, r.title, r.input, r.status, r.repo, r.branch, r.requested_repo, r.account_id, r.step, r.workspace_id,
 	r.project_agent_id, r.orchestrator_id, r.project_command::text, w.name, v.definition, r.start_retry_at, r.start_retries,
-	r.estimated_memory_bytes, r.project_selected, r.started_by_hand, r.answer_expected, r.priority, r.workflow_id::text, coalesce(r.continued_run_id::text,''), r.host_chosen,
+	r.estimated_memory_bytes, r.estimated_memory_source, r.project_selected, r.started_by_hand, r.answer_expected, r.priority, r.workflow_id::text, coalesce(r.continued_run_id::text,''), r.host_chosen,
 	r.park_command::text, r.resume_queued_at, r.resume_prompt, r.resume_event_id, r.host_auto
 	FROM workflow_runs r JOIN workflow_versions v USING (workflow_id, version) JOIN workflows w ON w.id = r.workflow_id `
 
@@ -518,7 +524,7 @@ func scanRun(row pgx.Row) (run, error) {
 	var r run
 	var def []byte
 	err := row.Scan(&r.ID, &r.Host, &r.Title, &r.Input, &r.Status, &r.Repo, &r.Branch, &r.RequestedRepo, &r.Account, &r.Step, &r.WorkspaceID,
-		&r.ProjectAgent, &r.Orchestrator, &r.ProjectCommand, &r.Name, &def, &r.StartRetryAt, &r.StartRetries, &r.EstimatedMemory, &r.ProjectSelected, &r.StartedByHand, &r.AnswerExpected, &r.Priority, &r.WorkflowID, &r.ContinuedRun, &r.HostChosen,
+		&r.ProjectAgent, &r.Orchestrator, &r.ProjectCommand, &r.Name, &def, &r.StartRetryAt, &r.StartRetries, &r.EstimatedMemory, &r.EstimatedMemorySource, &r.ProjectSelected, &r.StartedByHand, &r.AnswerExpected, &r.Priority, &r.WorkflowID, &r.ContinuedRun, &r.HostChosen,
 		&r.ParkCommand, &r.ResumeQueuedAt, &r.ResumePrompt, &r.ResumeEventID, &r.HostAuto)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrNotFound
@@ -846,9 +852,11 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 			}
 			now := e.Now()
 			if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, queue_reason, created_at, updated_at,
-				repo, requested_repo, project_selected, estimated_memory_bytes, queued_at_creation, requested_at, answer_expected, priority, host_chosen, host_auto)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, '', $8, $8, $9, $10, $11, $12, false, $13, $14, $15, $16, $17) RETURNING id::text`,
-				account, workflowID, version, host, title, input, WaitingDependency, now, repo, explicitRepo, selected, estimate, requestedAt, answerExpected, priority, hostChosen, auto).Scan(&id); err != nil {
+				repo, requested_repo, project_selected, estimated_memory_bytes, queued_at_creation, requested_at, answer_expected, priority, host_chosen, host_auto,
+				estimated_memory_source)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, '', $8, $8, $9, $10, $11, $12, false, $13, $14, $15, $16, $17, $18) RETURNING id::text`,
+				account, workflowID, version, host, title, input, WaitingDependency, now, repo, explicitRepo, selected, estimate.Bytes, requestedAt, answerExpected, priority, hostChosen, auto,
+				estimate.Source).Scan(&id); err != nil {
 				return err
 			}
 			if err := insertRunDependenciesTx(ctx, tx, account, id, deps, now); err != nil {
@@ -976,9 +984,10 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 			admitReason = "normal"
 		}
 		if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, queue_reason, admission_reason, created_at, updated_at,
-			repo, requested_repo, project_selected, estimated_memory_bytes, queued_at_creation, requested_at, answer_expected, priority, host_chosen, host_auto)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) RETURNING id::text`, account, workflowID, version, host, title, input,
-			status, why, admitReason, e.Now(), repo, explicitRepo, selected, estimate, why != "", requestedAt, answerExpected, priority, hostChosen, auto).Scan(&id); err != nil { // now, holding the lock: the queue's order is the order decided
+			repo, requested_repo, project_selected, estimated_memory_bytes, queued_at_creation, requested_at, answer_expected, priority, host_chosen, host_auto,
+			estimated_memory_source)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21) RETURNING id::text`, account, workflowID, version, host, title, input,
+			status, why, admitReason, e.Now(), repo, explicitRepo, selected, estimate.Bytes, why != "", requestedAt, answerExpected, priority, hostChosen, auto, estimate.Source).Scan(&id); err != nil { // now, holding the lock: the queue's order is the order decided
 			return err
 		}
 		r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", id))
@@ -1493,8 +1502,9 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 		if err != nil {
 			return "", err
 		}
-		r.Repo, r.ProjectSelected, r.EstimatedMemory = repo, true, estimate
-		if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET repo=$2, project_selected=true, estimated_memory_bytes=$3 WHERE id=$1`, r.ID, repo, estimate); err != nil {
+		r.Repo, r.ProjectSelected, r.EstimatedMemory, r.EstimatedMemorySource = repo, true, estimate.Bytes, estimate.Source
+		if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET repo=$2, project_selected=true, estimated_memory_bytes=$3, estimated_memory_source=$4 WHERE id=$1`,
+			r.ID, repo, estimate.Bytes, estimate.Source); err != nil {
 			return "", err
 		}
 		if err := e.recordProject(ctx, tx, r, repo); err != nil {
@@ -1965,12 +1975,12 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 		}
 		var why, admitReason string
 		if r.skipsQueue() {
-			why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory)
+			why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.Repo, r.estimate())
 			if why == "" {
 				admitReason = r.skipReason()
 			}
 		} else {
-			why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory, true)
+			why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.Repo, r.estimate(), true)
 		}
 		if err != nil {
 			return err

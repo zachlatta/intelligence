@@ -334,12 +334,12 @@ func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 			}
 			var why, admitReason string
 			if r.skipsQueue() {
-				why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory)
+				why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.Repo, r.estimate())
 				if why == "" {
 					admitReason = r.skipReason()
 				}
 			} else {
-				why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory, true)
+				why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.Repo, r.estimate(), true)
 			}
 			if err != nil {
 				return err

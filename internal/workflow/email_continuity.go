@@ -75,8 +75,8 @@ func (e *Engine) ContinueEmailTx(ctx context.Context, tx pgx.Tx, account int64, 
 	}
 	var id string
 	err = tx.QueryRow(ctx, `INSERT INTO workflow_runs(account_id,workflow_id,version,host,title,input,status,repo,branch,workspace_id,orchestrator_id,continued_run_id,created_at,updated_at,
- requested_at,answer_expected,project_selected,estimated_memory_bytes,priority,queued_at_creation,queue_reason,admission_reason)
- SELECT account_id,workflow_id,version,host,$2,$3,$5,repo,branch,workspace_id,orchestrator_id,id,$4,$4,$6,true,true,$7,$8,$9,$10,$11 FROM workflow_runs WHERE id=$1 RETURNING id::text`, r.ID, taskName(input), input, e.Now(), status, requestedAt, estimate, priority, why != "", why, admitReason).Scan(&id)
+ requested_at,answer_expected,project_selected,estimated_memory_bytes,priority,queued_at_creation,queue_reason,admission_reason,estimated_memory_source)
+ SELECT account_id,workflow_id,version,host,$2,$3,$5,repo,branch,workspace_id,orchestrator_id,id,$4,$4,$6,true,true,$7,$8,$9,$10,$11,$12 FROM workflow_runs WHERE id=$1 RETURNING id::text`, r.ID, taskName(input), input, e.Now(), status, requestedAt, estimate.Bytes, priority, why != "", why, admitReason, estimate.Source).Scan(&id)
 	if err != nil {
 		return "", false, err
 	}
@@ -164,9 +164,9 @@ func (e *Engine) emailContinued(ctx context.Context, tx pgx.Tx, r run, c fleet.C
 		var why, admitReason string
 		var err error
 		if !r.skipsQueue() {
-			why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory, false)
+			why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.Repo, r.estimate(), false)
 		} else {
-			why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory)
+			why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.Repo, r.estimate())
 			if why == "" {
 				admitReason = r.skipReason()
 			}

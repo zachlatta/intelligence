@@ -328,3 +328,17 @@ func TestSevenDayQueueReplaySimulation(t *testing.T) {
 		})
 	}
 }
+
+func TestMemoryReasonSaysWhereTheEstimateCameFrom(t *testing.T) {
+	t.Parallel()
+	const g = int64(1 << 30)
+	c := capacity{host: "host-b", limits: DefaultLimits(), m: minute{MemTotal: 16 * g, MemMin: g}}
+	got, _ := c.fitsDecision(candidate{Memory: 3 * g / 2, Repo: "/srv/host-b/repos/acme/app", Source: "from host-a history"}, false)
+	if !strings.Contains(got, "needs ~1.5 GiB for /srv/host-b/repos/acme/app (from host-a history);") {
+		t.Fatalf("reason = %q", got)
+	}
+	got, _ = c.fitsDecision(candidate{Memory: 3 * g / 2, Repo: "/srv/host-b/repos/acme/app"}, false)
+	if !strings.Contains(got, "needs ~1.5 GiB for /srv/host-b/repos/acme/app;") {
+		t.Fatalf("reason without a source = %q", got)
+	}
+}
