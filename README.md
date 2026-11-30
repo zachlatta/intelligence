@@ -2107,12 +2107,32 @@ The page's commands, run without a manager turn: `@name <message>`, `/quota`, `/
 [name] [--role R] [--provider P] <task>`, `/fanout N [--review] <task>`, `/remember <rule>`,
 `/forget <n>`, `/directives`, `/bus [N]`, `/stop [name]`, `/archive [name|all]`, `/cap N`, `/new`
 and `/help`. On a phone the header folds the status dot into the session picker (`[Nav]`
-`[● Session ▾]` `[⋯]`), the main view uses two tabs (**Chat** and **Team**, with **Plans & Quota**
-and **Standing directives** in the `⋯` sheet), consecutive manager reasoning and tool steps fold
-into a collapsible **Worked (N steps)** pill, pending inline actions de-duplicate against the
-**Needs you** dock, the composer uses a single-row `[📎]` `[Message Grimm…]` `[🎤/↑]` bar, worker
-bus updates render as rich Markdown cards (with `system` rows hidden behind a toggle), and Worker
-Focus uses two tabs (**Updates** and **Log**).
+`[● Session ▾]` `[⋯]`), the main view uses three tabs (with **Plans & Quota** and **Standing
+directives** in the `⋯` sheet), consecutive manager reasoning and tool steps fold into a
+collapsible **Worked (N steps)** pill, pending inline actions de-duplicate against the **Needs
+you** tray, the composer uses a single-row `[📎]` `[Message Grimm…]` `[🎤/↑]` bar, worker bus
+updates render as rich Markdown cards (with `system` rows hidden behind a toggle), and Worker
+Focus uses two tabs (**Updates** and **Log**). Each tab keeps its scroll position (Chat pinned to
+its newest message stays pinned).
+
+- **Needs you** is the tray, expanded, with its count on the tab.
+- **Fleet** lists every run and worker the session tracks, and Grimm itself, grouped by state:
+  needs you, failed or stalled, landing (a running run on its `land` step), running, queued, idle
+  and done today. Each row shows its title, stage `n of m`, host, elapsed time, what it waits on,
+  and a timeline of the update lines and notices about it; a worker's row opens its Worker Focus.
+  A host strip (each host's active rows, and the session host's CPU and memory from
+  `grimm_host_resources`) and a plan headroom strip sit on top.
+- **Chat** shows only the human's and the manager's messages (with the manager's work steps,
+  command output, inline workflow cards and error notices about the human's own message). Update
+  rows and other notices go to Fleet: `grimm_update_subjects` names the worker (`worker`) or run
+  (`run_id`, from the wakeup's `run:<id>` fold key) behind each line of an update row
+  (`item_id`, as in `grimm_thread`), from the wakeups it carried; a line about neither is
+  Grimm's own.
+
+Wider screens keep the three columns (Team, Workflows and Updates on the right, update rows in the
+chat). The page's script is split by surface under `internal/web/ts/grimm/` (thread, header,
+team, fleet, tabs, focus, composer and so on); the roster and Fleet render keyed by worker name
+or run (`keyed.ts`), so a state event that changes one worker or run touches only its node.
 
 #### Sandboxed sessions (Docker)
 
