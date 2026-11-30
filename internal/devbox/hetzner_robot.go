@@ -299,10 +299,7 @@ func (p *RobotProvider) Quote(ctx context.Context, minRAMGiB, minCPUs int, prefe
 // the ceiling, and its whole life up to the hard cap stays under the box's spend cap.
 func (p *RobotProvider) affordable(l listing, req CreateReq) bool {
 	approved := req.Spec.HourlyUSD
-	tol := p.RaceTolerance
-	if tol <= 0 {
-		tol = 0.10
-	}
+	tol := orDefault(p.RaceTolerance, 0.10)
 	if approved <= 0 || l.hourly > round4(approved*(1+tol)) || !p.fits(l, req.Spec.RAMGiB, req.Spec.CPUs) {
 		return false
 	}
@@ -508,12 +505,6 @@ func (p *RobotProvider) waitSSH(ctx context.Context, t SSHTarget, cmd string) er
 // shq single-quotes s for a POSIX shell.
 func shq(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
-func zero(b []byte) {
-	for i := range b {
-		b[i] = 0
-	}
-}
-
 func overlayTar(files []OverlayFile) ([]byte, error) {
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
@@ -604,7 +595,6 @@ func (p *RobotProvider) Create(ctx context.Context, req CreateReq) (InstanceRef,
 		return InstanceRef{}, fmt.Errorf("devbox order %s: %w", tx.ID, err)
 	}
 	ref := InstanceRef{ProviderInstanceID: strconv.Itoa(number), IP: ip}
-	err = nil
 	if req.OnOrdered != nil {
 		if err = req.OnOrdered(ctx, ref); err != nil {
 			err = fmt.Errorf("recording the server: %w", err)
@@ -642,7 +632,7 @@ func (p *RobotProvider) provision(ctx context.Context, req CreateReq, number int
 			if overlay, err = overlayTar(files); err != nil {
 				return err
 			}
-			defer zero(overlay)
+			defer clear(overlay)
 		}
 	}
 	imageURL, err := p.Image.Store.PresignGet(p.Image.Key, orDefault(p.Image.URLTTL, time.Hour))
@@ -658,12 +648,12 @@ func (p *RobotProvider) provision(ctx context.Context, req CreateReq, number int
 	raw := make([]byte, 32)
 	pass := make([]byte, 64)
 	line := make([]byte, 65)
-	defer func() { zero(raw); zero(pass); zero(line) }()
+	defer func() { clear(raw); clear(pass); clear(line) }()
 	if _, err := rand.Read(raw); err != nil {
 		return err
 	}
 	hex.Encode(pass, raw)
-	zero(raw)
+	clear(raw)
 	copy(line, pass)
 	line[64] = '\n'
 
@@ -690,7 +680,7 @@ func (p *RobotProvider) provision(ctx context.Context, req CreateReq, number int
 	ictx, cancel := context.WithTimeout(ctx, orDefault(p.InstallTimeout, 15*time.Minute))
 	out, err := x.Run(ictx, rescue, strings.Join(cmd, " "), line)
 	cancel()
-	zero(line)
+	clear(line)
 	if err != nil {
 		return fmt.Errorf("devbox-install: %w", err)
 	}
@@ -716,7 +706,7 @@ func (p *RobotProvider) provision(ctx context.Context, req CreateReq, number int
 	if err := p.unlock(ctx, unlock, pass); err != nil {
 		return err
 	}
-	zero(pass)
+	clear(pass)
 	return nil
 }
 

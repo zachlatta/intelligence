@@ -7,6 +7,7 @@ package devbox_test
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
@@ -21,8 +22,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"context"
 
 	"golang.org/x/crypto/ssh"
 
