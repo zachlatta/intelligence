@@ -186,6 +186,9 @@ The hierarchy is hosts > workspaces > agents:
   and `devbox_budget_alerts` (one-shot 50%/80%/100% monthly Web Push budget alerts): account-isolated
   by RLS (`internal/devbox`). `hosts.ephemeral` marks an ephemeral burst host and `hosts.draining`
   stops new runs and start retries from being admitted while active work finishes.
+- `host_provider_refusals`: providers a host's Paseo daemon refused to start (`Provider 'x' is
+  disabled`), which the workflow queue does not place or start runs needing there while the
+  refusal stands (Host auto, below).
 - `schema_migrations`.
 - `hosts.projects`: Paseo's registered project catalog, including projects with no workspaces.
   `host_repositories` combines its git projects with workspaces' repository roots for older hosts.
@@ -940,6 +943,21 @@ eligible host with its repository (one with room first), else, with none connect
 account's that reports it; it fails only when no host of the account's reports its repository. It
 then moves like any other once it queues. `workflow_runs.host_auto` marks such runs; their
 retries stay on the host they ran on.
+
+**A host that can run the plan's models.** Placement, re-placement and admission (every start,
+even by hand or at immediate priority) only use a host that can start the run's agents: its
+reported provider catalog (`provider_models`) has the orchestrator's provider and model (any of
+the provider's models when the plan names none) and, while a matched project is not chosen, the
+project finder's; and its daemon has not refused that provider (`host_provider_refusals`). A host
+that has reported no catalog at all is not refused on it. Host auto passes such a host over; a run
+on a named one waits there with a queue reason that names the host and the missing provider, and
+starts once the host reports it (or is re-placed after the long wait, below). A start error that
+says a provider is disabled, not installed, not enabled, not found or unknown (`Provider 'x' is
+disabled`) is permanent for that host: it is never retried there, and the host is recorded in
+`host_provider_refusals` (until its Paseo daemon restarts or reports that provider differently). A
+run on host auto goes back into the queue unstarted (its workspace archived) and the queue moves it
+to a host that can run it; with no such host, or on a named host, it fails at once with a one-line
+reason.
 
 **Moving a queued run.** `POST /api/workflow-runs/{id}/host` with `{"host":"host-b"}` (or
 `"auto"`), from a signed-in browser, or `intelligence grimm ctl workflow move <run> --host

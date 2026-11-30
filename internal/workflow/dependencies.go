@@ -627,10 +627,16 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 		return err
 	}
 
-	var why, admitReason string
-	if r.Priority != PriorityImmediate {
+	why, err := catalogReason(ctx, tx, r.Host, r.Def.normalized().modelNeeds(!selected))
+	if err != nil {
+		return err
+	}
+	var admitReason string
+	switch {
+	case why != "": // queued, saying why
+	case r.Priority != PriorityImmediate:
 		why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, repo, estimate, false)
-	} else {
+	default:
 		why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, repo, estimate)
 		if why == "" {
 			admitReason = "immediate priority"

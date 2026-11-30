@@ -997,6 +997,18 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 	for i := range queue {
 		r := queue[i]
 		k := candidate{ID: r.ID, Created: created[i], Memory: r.EstimatedMemory, Repo: r.Repo}
+		// Nothing starts a run on a host that cannot run its plan's models, not even by hand: it
+		// waits, saying which provider is missing (host auto: until the queue places it elsewhere).
+		if r.StartRetryAt == nil {
+			reason, err := catalogReason(ctx, tx, host, runModelNeeds(r))
+			if err != nil {
+				return false, err
+			}
+			if reason != "" {
+				reasons[r.ID] = reason
+				continue
+			}
+		}
 		// A queued run started by hand comes first: Start now put it ahead of the queue (it may have
 		// gone back in when it chose its project, before started_by_hand kept it out). Immediate runs
 		// come next, ahead of normal ones. Both still respect per-host hard headroom/concurrency overrides.
@@ -1211,6 +1223,16 @@ func (e *Engine) StartNow(ctx context.Context, account int64, runID string) erro
 		if reason := c.fitsHard(candidate{ID: r.ID, Created: e.Now(), Memory: r.EstimatedMemory, Repo: r.Repo}); reason != "" {
 			e.logAdmission(host, r.ID, "hold", reason, c.overrides.logSummary())
 			return conflict("%s", reason)
+		}
+		if r.StartRetryAt == nil {
+			reason, err := catalogReason(ctx, tx, host, runModelNeeds(r))
+			if err != nil {
+				return err
+			}
+			if reason != "" {
+				e.logAdmission(host, r.ID, "hold", reason, c.overrides.logSummary())
+				return conflict("%s", reason)
+			}
 		}
 		if r.StartRetryAt != nil {
 			return e.startRetryNow(ctx, tx, r)

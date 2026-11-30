@@ -53,7 +53,7 @@ func TestModelTokensInApprovedQueuedRunSummaryAndStartRetry(t *testing.T) {
 	h, d := dbServer(t)
 	rep := wfReport()
 	rep.StartRetryKeys = true
-	rep.Paseo.Providers = []hostclient.Provider{{Name: "codex", Available: true, Models: []hostclient.Model{{ID: "sol", Label: "GPT Sol", Thinking: []string{"high"}}}}}
+	rep.Paseo.Providers = withStartingOrchestrator([]hostclient.Provider{{Name: "codex", Available: true, Models: []hostclient.Model{{ID: "sol", Label: "GPT Sol", Thinking: []string{"high"}}}}})
 	b := sendReport(t, h, rep)
 	for _, query := range []string{
 		`INSERT INTO usage_accounts(provider,account,label,first_seen,last_seen) VALUES('codex','default','Test plan',now(),now())`,

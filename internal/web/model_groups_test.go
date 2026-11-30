@@ -375,7 +375,7 @@ func TestModelGroupRejectsBlankLoginAndHidesDatabaseErrors(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
 	rep := wfReport()
-	rep.Paseo.Providers = []hostclient.Provider{{Name: "codex", Available: true, Models: []hostclient.Model{{ID: "sol", Thinking: []string{"high"}}}}}
+	rep.Paseo.Providers = withStartingOrchestrator([]hostclient.Provider{{Name: "codex", Available: true, Models: []hostclient.Model{{ID: "sol", Thinking: []string{"high"}}}}})
 	sendReport(t, h, rep)
 	// Provider-level source rows deliberately use an empty account; they are not plan logins.
 	for _, query := range []string{
@@ -412,10 +412,10 @@ func TestModelGroupRankingAndWorkflowExpansion(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
 	rep := wfReport()
-	rep.Paseo.Providers = []hostclient.Provider{
+	rep.Paseo.Providers = withStartingOrchestrator([]hostclient.Provider{
 		{Name: "claude", Available: true, Models: []hostclient.Model{{ID: "opus", Label: "Claude Opus 5.5", Thinking: []string{"medium"}}}},
 		{Name: "codex", Available: true, Models: []hostclient.Model{{ID: "sol", Thinking: []string{"high"}}}},
-	}
+	})
 	sendReport(t, h, rep)
 	exec := func(q string, args ...any) {
 		t.Helper()
@@ -550,7 +550,7 @@ func TestModelGroupSkipsABrokenLogin(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
 	rep := wfReport()
-	rep.Paseo.Providers = []hostclient.Provider{{Name: "codex", Available: true, Models: []hostclient.Model{{ID: "sol", Thinking: []string{"high"}}}}}
+	rep.Paseo.Providers = withStartingOrchestrator([]hostclient.Provider{{Name: "codex", Available: true, Models: []hostclient.Model{{ID: "sol", Thinking: []string{"high"}}}}})
 	sendReport(t, h, rep)
 	exec := func(q string, args ...any) {
 		t.Helper()
@@ -593,7 +593,7 @@ func TestModelGroupPenaltyIsAShareOfTheWindowUntilTheNextReading(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
 	rep := wfReport()
-	rep.Paseo.Providers = []hostclient.Provider{{Name: "claude", Available: true, Models: []hostclient.Model{{ID: "opus", Thinking: []string{"medium"}}, {ID: "claude-fable-5-2"}}}}
+	rep.Paseo.Providers = withStartingOrchestrator([]hostclient.Provider{{Name: "claude", Available: true, Models: []hostclient.Model{{ID: "opus", Thinking: []string{"medium"}}, {ID: "claude-fable-5-2"}}}})
 	sendReport(t, h, rep)
 	exec := func(q string, args ...any) {
 		t.Helper()
@@ -672,7 +672,7 @@ func TestModelGroupSwitchesToAHeldLogin(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
 	rep := wfReport()
-	rep.Paseo.Providers = []hostclient.Provider{{Name: "claude", Available: true, Models: []hostclient.Model{{ID: "opus", Label: "Claude Opus 5.5", Thinking: []string{"medium"}}}}}
+	rep.Paseo.Providers = withStartingOrchestrator([]hostclient.Provider{{Name: "claude", Available: true, Models: []hostclient.Model{{ID: "opus", Label: "Claude Opus 5.5", Thinking: []string{"medium"}}}}})
 	sendReport(t, h, rep)
 	exec := func(q string, args ...any) {
 		t.Helper()

@@ -949,10 +949,17 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 		if err != nil {
 			return err
 		}
-		var why, admitReason string
-		if priority != PriorityImmediate { // immediate skips normal queue thresholds
+		// Not even immediate priority starts a run on a host that cannot run its plan's models.
+		why, err := catalogReason(ctx, tx, host, d.modelNeeds(!selected))
+		if err != nil {
+			return err
+		}
+		var admitReason string
+		switch {
+		case why != "": // queued, saying why
+		case priority != PriorityImmediate: // immediate skips normal queue thresholds
 			why, admitReason, err = e.roomDecision(ctx, tx, host, "", repo, estimate, false)
-		} else { // but not an away host or hard per-host headroom/concurrency overrides
+		default: // but not an away host or hard per-host headroom/concurrency overrides
 			why, err = e.roomImmediate(ctx, tx, host, "", repo, estimate)
 			if why == "" {
 				admitReason = "immediate priority"
@@ -1224,7 +1231,13 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 			}
 			if r.Status == FindingProject || r.Status == StartingOrchestrator {
 				var handled bool
-				if handled, msg, err = e.retryStart(ctx, tx, r, c, msg, res.WorkspaceID, at); handled || err != nil {
+				if provider := missingProvider(c.Error); provider != "" {
+					// The host lacks the provider: permanent there, never retried.
+					handled, msg, err = e.providerRefused(ctx, tx, r, provider, what, c.Error, res.WorkspaceID, at)
+				} else {
+					handled, msg, err = e.retryStart(ctx, tx, r, c, msg, res.WorkspaceID, at)
+				}
+				if handled || err != nil {
 					return err
 				}
 			}
@@ -1491,10 +1504,17 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 		// project's estimate; do not count the finder twice or lose its place in the queue.
 		// A run started by hand or with immediate priority went ahead of the queue and whatever
 		// the load: its orchestrator starts too, rather than waiting behind the queue it skipped.
-		why, admitReason := "", ""
-		if !r.skipsQueue() {
+		// Its orchestrator, too, needs a host that can run its model.
+		why, err := catalogReason(ctx, tx, r.Host, r.Def.normalized().modelNeeds(false))
+		if err != nil {
+			return "", err
+		}
+		admitReason := ""
+		switch {
+		case why != "": // queued, saying why
+		case !r.skipsQueue():
 			why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, repo, estimate, false)
-		} else {
+		default:
 			why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, repo, estimate)
 			if why == "" {
 				admitReason = r.skipReason()

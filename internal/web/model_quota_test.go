@@ -33,9 +33,9 @@ func setupModelQuotaFixture(t *testing.T) (*testServer, dbtest.DB, *fakeClock, *
 	h := newStallServer(t, d, d.Owner, "v", func(c *Config) { c.Now = clock.Now })
 	e := workflow.NewEngine(d.Owner, clock.Now)
 	rep := wfReport()
-	rep.Paseo.Providers = []hostclient.Provider{
+	rep.Paseo.Providers = withStartingOrchestrator([]hostclient.Provider{
 		{Name: "claude", Available: true, Models: []hostclient.Model{{ID: "claude-opus-5-5", Label: "Claude Opus 5.5", Thinking: []string{"high"}}}},
-	}
+	})
 	keyOf(t, h, "host-1")
 	b := stallReport(t, h, rep)
 	exec := func(q string, args ...any) {
@@ -130,9 +130,9 @@ func TestModelQuotaBlockWaitsAndResumesWithoutAsk(t *testing.T) {
 
 	// Stall watchdog must NOT stall a run that is waiting on model quota.
 	rep := wfReport()
-	rep.Paseo.Providers = []hostclient.Provider{
+	rep.Paseo.Providers = withStartingOrchestrator([]hostclient.Provider{
 		{Name: "claude", Available: true, Models: []hostclient.Model{{ID: "claude-opus-5-5", Label: "Claude Opus 5.5", Thinking: []string{"high"}}}},
-	}
+	})
 	rep.Paseo.Agents = []hostclient.Agent{{ID: "orch-1", WorkspaceID: "w-1", Status: "idle", RequiresAttention: true, AttentionReason: "finished"}}
 	for _, dt := range []time.Duration{0, 5 * time.Minute, 15 * time.Minute} {
 		clock.Add(dt)
@@ -347,10 +347,10 @@ func TestModelQuotaHonorsExcludeAndResumesOnAllowedModel(t *testing.T) {
 	e.NotifyAccount = h.acct.Username
 
 	rep := wfReport()
-	rep.Paseo.Providers = []hostclient.Provider{
+	rep.Paseo.Providers = withStartingOrchestrator([]hostclient.Provider{
 		{Name: "claude", Available: true, Models: []hostclient.Model{{ID: "claude-opus-5-5", Label: "Claude Opus 5.5", Thinking: []string{"high"}}}},
 		{Name: "antigravity", Available: true, Models: []hostclient.Model{{ID: "claude-opus-5-5-medium", Label: "Claude Opus 5.5 Medium"}}},
-	}
+	})
 	keyOf(t, h, "host-1")
 	b := stallReport(t, h, rep)
 	exec := func(q string, args ...any) {
