@@ -16,8 +16,9 @@ type memoryEstimate struct {
 	Source string
 }
 
-// The sources of an estimate, in the order repositoryMemory tries them. Another host's is
-// "from <host> history".
+// The sources of an estimate: a finder's reservation, then a selected project's in the order
+// repositoryMemory tries them (another host's is "from <host> history"), and the default it
+// falls back to.
 const (
 	sourceFinder     = "while its finder chooses the project"
 	sourceHost       = "from this host's history"

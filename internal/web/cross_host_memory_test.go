@@ -99,3 +99,39 @@ func TestFirstRunOnANewHostTakesTheRepositorysEstimateFromAnotherHost(t *testing
 		t.Fatalf("source = %v", got)
 	}
 }
+
+// Another host's history matches the repository by its directory name, ignoring case, a trailing
+// slash and ".git"; among several hosts, the one with the most runs wins over a larger estimate,
+// and a tie on runs takes the larger estimate.
+func TestAnotherHostsEstimateMatchesTheDirectoryNameAndPrefersTheHostWithMostRuns(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.QueueInterval = time.Hour })
+	for _, name := range []string{"host-a", "host-b", "host-c"} {
+		rep := wfReport()
+		rep.Name = name
+		sendReport(t, h, rep)
+	}
+	def := workflow.Starting
+	def.Host = "host-b"
+	def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/srv/host-b/repos/acme/app"}
+	wf := createWorkflow(t, h, def)
+
+	hostRuns(t, d, wf, "host-a", "/srv/host-a/work/App.git/", 5*gib)
+	hostRuns(t, d, wf, "host-c", "/srv/host-c/app", 2*gib, 2*gib)
+
+	id := startRun(t, h, wf, "first run on host-b")
+	if got := runField(t, h, id, "estimated_memory_source"); got != "from host-c history" {
+		t.Fatalf("source = %v, want host-c's (more runs)", got)
+	}
+	if got := runField(t, h, id, "estimated_memory_bytes"); got != float64(2*gib) {
+		t.Fatalf("estimate = %.2f GiB, want 2.00 GiB", got.(float64)/float64(gib))
+	}
+
+	// host-a's /clones/APP ties host-c on runs: the larger estimate wins.
+	hostRuns(t, d, wf, "host-a", "/srv/host-a/clones/APP", 5*gib, 5*gib)
+	again := startRun(t, h, wf, "host-a ties on runs now")
+	if got := runField(t, h, again, "estimated_memory_source"); got != "from host-a history" {
+		t.Fatalf("source = %v, want host-a's (APP matches app; a tie on runs takes the larger estimate)", got)
+	}
+}
