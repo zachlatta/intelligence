@@ -988,8 +988,33 @@ runs' outcomes, branches and referenced commits added to its prompt. A dependenc
 canceled or whose proposal is rejected, withdrawn, expired or stale (under `on_success`) makes the
 run `dependency_blocked`, with a push and a phone alert (`workflow_run_dependency_alerts`); its
 page offers **Start anyway** (human browser session only) or **Cancel run**. Run and proposal pages
-show the dependency graph. Each save is a new version (`workflow_versions.definition`); a run keeps the
-version it started with. A run:
+show the dependency graph.
+
+The **workflow map** draws all of it at once: every unfinished run (`waiting_dependency`,
+`dependency_blocked`, `queued`, `finding_project`, `starting`, `running`, `waiting`, `stalled`) and
+pending run proposal as a node, and every dependency edge into one. Two views hold it:
+`workflow_graph_nodes` (`kind` `run` or `proposal`, `id`, `status`, a display `state` — `running`,
+`starting`, `queued`, `ask`, `signoff`, `secret`, `stalled`, `waiting_dependency`,
+`dependency_blocked` or `proposal` — title, workflow, host, repository, step, step count and title,
+`ask_kind`, queue reason and position, activity, the start of its note and error, and
+`grimm_sessions`, the Grimm sessions linked to it that have not released it) and
+`workflow_graph_edges` (`from_kind`/`from_id` upstream, `to_kind`/`to_id` downstream, `condition`,
+`state`, and the upstream's status, title, workflow and host, since a finished upstream is no longer
+a node; a dependency on a proposal that has started a run points at the run). `workflow_dag.ts`
+reads both through `/api/sql` and lays them out with no library: connected groups first, most
+urgent first, in columns left to right (each node right of everything it waits on, columns
+ordered to cut crossings), then standalone nodes in a grid; a finished upstream is a small settled
+node. Each node shows its state, step N/M and title with a bar of its steps, host and any Grimm
+link; edges show `waiting` (moving dashes), `satisfied`, `blocked` or `overridden`, and
+`on_any_finish`. Hovering, focusing or clicking a node lights its upstream and downstream path;
+clicking opens its details (why it is queued, its question, what it waits on and holds up, each
+one a link) with its reply, review or run link and its Grimm sessions. Drag pans, ⌘/Ctrl + scroll
+or a pinch zooms, `+`, `-` and `0` (Fit) work from the keyboard, Escape clears; a legend chip
+lights every node in that state. It re-reads every 5 seconds while the tab is visible and keeps its
+pan, zoom and selection. It is on `/workflows` (below) and in Grimm (Grimm, below).
+
+Each save is a new version (`workflow_versions.definition`); a run keeps the version it started
+with. A run:
 
 0. **Waits for room on its host.** A run started while its host is near capacity is `queued`
    instead (below), and starts once the host has room, oldest first, unless a lighter run
@@ -2031,6 +2056,15 @@ redeploy or a restart loses nothing.
   thread, bus and activity positions), and a reconnect that sends it back (`Last-Event-ID`, or
   `?lastEventId=` when the page reconnects after sleep) gets only what came after; growing
   manager words and reasoning are sent as appended text (`deltas`).
+- **Workflow map.** **Map** in the top bar (also in ⋯ and the Workflows panel) opens the workflow
+  map (Workflows, above) over the session, with the account's unfinished count on the button
+  (orange when one needs you). It shows **All workflows** or **This session** (the groups holding
+  a run or proposal this session requested, tracks or steers), remembered in the browser; this
+  session's nodes carry a This session tag. A node this session tracks offers **Answer**, **Review**
+  or **Show in this chat**, which closes the map and scrolls to its card (the Needs you tray first)
+  with the reply box focused; another session's node links to that Grimm session. It re-reads
+  every 5 seconds while open, every 30 while closed (for the count), and soon after the stream's
+  `workflow_runs` event. Escape clears a selection, then closes it.
 - **Attachments** use the shared picker and limits (below): images and files go to the manager as
   references, delivered to its working directory; a message with attachments always goes to the
   manager, whatever its first word. The thread shows the images, read through `/api/sql`.
@@ -2490,8 +2524,8 @@ make test-web             # run browser script behaviour tests under Bun + happy
 ```
 
 The migrated browser scripts (`attachments`, `grimm`, `grimm_runs`, `hostalerts`, `localtime`,
-`logins`, `nav`, `pageload`, `pwa`, `submitkeys`, `whatsnew`, plus shared modules under
-`internal/web/ts/grimm/`) live in `internal/web/ts/` and are bundled with Bun
+`logins`, `nav`, `pageload`, `pwa`, `submitkeys`, `whatsnew`, `workflow_dag`, plus shared modules
+under `internal/web/ts/grimm/` and `internal/web/ts/workflow_dag/`) live in `internal/web/ts/` and are bundled with Bun
 (`scripts/build-web.mjs`, `--target=browser --format=iife`, minification off so source-text tests
 keep passing) into committed `internal/web/dist/*.js` files with the same served names. The
 remaining scripts in `internal/web/*.js` are still plain JavaScript served as written. Committed
@@ -2802,8 +2836,13 @@ origin (another site's request is refused with 403), and those with a body must 
   page shows locally. Other API and SQL values stay as they are.
 - `GET /ui.css`: the one stylesheet every page shares, with the top bar (`layout.html`) that links the
   pages.
+- `GET /workflow_dag.js` and `GET /workflow_dag.css`: the workflow map (Workflows, above), loaded by
+  `/workflows` and Grimm. The script sets `window.workflowDag.mount(element, options)` and mounts
+  itself into any `[data-workflow-dag]` element.
 - `GET /workflows`: in this order, a new task (for workflows triggered by a task: pick the
-  workflow, which names its host, with the default first and selected), Needs you, In progress,
+  workflow, which names its host, with the default first and selected), Needs you, the Workflow
+  map (with how many are unfinished and how many need you; Hide map folds it away, remembered in
+  the browser; ⤢ expands it to the window), In progress,
   the runs history, and the account's workflows last. Without workflows, a button adds the
   starting one (`workflow.Starting`) on the account's first host. **Needs you** has a card for
   each run waiting on a reply, oldest first: the workflow and run, the start of its note as plain

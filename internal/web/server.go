@@ -411,6 +411,7 @@ func newHandler(cfg Config, workers bool) http.Handler {
 	mux.HandleFunc("POST /api/login-incidents/{id}/resolve", a.write(a.resolveLoginIncident))
 	mux.HandleFunc("GET /logins.js", loginsScript)
 	mux.HandleFunc("GET /hostalerts.js", hostAlertsScript)
+	workflowDagRoutes(mux)
 	mux.HandleFunc("GET /usage", a.page(func(v viewer) http.HandlerFunc { return usagePage(cfg, v.reg) }))
 	mux.HandleFunc("GET /resources", a.page(func(v viewer) http.HandlerFunc { return hostResourcesPage(cfg, v.reg) }))
 	hosts := a.page(func(v viewer) http.HandlerFunc { return homePage(cfg, v) })

@@ -7,6 +7,8 @@
 <script src="/attachments.js"></script>
 {{template "css"}}
 <script src="/model-groups.js" defer></script>
+<link rel="stylesheet" href="/workflow_dag.css">
+<script src="/workflow_dag.js" defer></script>
 <style>
   .run-activity { overflow-wrap: anywhere; white-space: normal; }
   td.run-activity { min-width: 14rem; max-width: 24rem; }
@@ -278,6 +280,11 @@
   <div class="ask-foot"><span class="meta">{{with .StepOf}}{{.}} · {{end}}waiting {{.Waited}}</span><a class="btn sm primary" href="/workflow-runs/{{.ID}}#reply">Read the note and reply →</a></div>
 </article>{{end}}
 </div>{{end}}
+</section>
+<section id="workflow-map" aria-label="Workflow map">
+<div class="sec-head"><h2 class="section-title">Workflow map</h2><span class="badge" data-dag-count>…</span><span class="badge orange" data-dag-needs hidden></span>
+  <span class="meta">Every unfinished run and pending proposal, and what each waits on. Live.</span><span class="grow"></span><button class="btn sm ghost" type="button" data-dag-toggle aria-controls="workflow-map-graph" aria-expanded="true">Hide map</button></div>
+<div id="workflow-map-graph" data-workflow-dag></div>
 </section>
 <section id="active-runs" aria-label="In progress">
 <div class="sec-head"><h2 class="section-title">In progress</h2><span class="badge">{{with .Active}}{{len .}}{{else}}0{{end}}</span>
