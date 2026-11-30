@@ -118,6 +118,8 @@ type proposalView struct {
 	Target, Dictation                                                                           string
 	BaseVersion, ResultVersion                                                                  int
 	Pending, Applied, Reopenable                                                                bool
+	SecretsConfigured                                                                           bool
+	SecretSlots                                                                                 []workflow.SecretRequest
 	Reopens                                                                                     []proposalReopen
 	Changes                                                                                     []proposalChange
 	Comments                                                                                    []proposalComment
@@ -211,7 +213,7 @@ func (c proposalComment) AnswerPending() bool {
 func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposalView, error) {
 	rows, err := v.pool.Query(ctx, `SELECT id::text,coalesce(workflow_id::text,''),summary,operation,proposer,proposed_by,run_id,effective_status,
  withdraw_reason,coalesce(replaces_id::text,''),created_at,expires_at,decided_at,undone_at,before_state,proposed_state,after_state,undo_state,
- (SELECT t.created_at FROM mcp_tokens t WHERE 'mcp:' || t.id::text = proposer) AS token_created_at,input,coalesce(started_run_id::text,'')
+ (SELECT t.created_at FROM mcp_tokens t WHERE 'mcp:' || t.id::text = proposer) AS token_created_at,input,coalesce(started_run_id::text,''),secret_slots
  FROM workflow_proposal_status WHERE ($1='' OR id::text=$1) AND ($2='' OR workflow_id::text=$2)
  ORDER BY (effective_status='pending') DESC,created_at DESC,id LIMIT 200`, id, wid)
 	if err != nil {
@@ -219,10 +221,15 @@ func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposa
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (proposalView, error) {
 		var p proposalView
-		var before, after, applied, undo []byte
-		err := row.Scan(&p.ID, &p.WorkflowID, &p.Summary, &p.Operation, &p.Proposer, &p.ProposedBy, &p.RunID, &p.Status, &p.Reason, &p.ReplacesID, &p.Created, &p.Expiry, &p.Decided, &p.Undone, &before, &after, &applied, &undo, &p.TokenCreated, &p.Input, &p.StartedRunID)
+		var before, after, applied, undo, slotsJSON []byte
+		err := row.Scan(&p.ID, &p.WorkflowID, &p.Summary, &p.Operation, &p.Proposer, &p.ProposedBy, &p.RunID, &p.Status, &p.Reason, &p.ReplacesID, &p.Created, &p.Expiry, &p.Decided, &p.Undone, &before, &after, &applied, &undo, &p.TokenCreated, &p.Input, &p.StartedRunID, &slotsJSON)
 		if err != nil {
 			return p, err
+		}
+		if len(slotsJSON) > 0 {
+			if err := json.Unmarshal(slotsJSON, &p.SecretSlots); err != nil {
+				return p, err
+			}
 		}
 		for _, pair := range []struct {
 			data   []byte
@@ -308,6 +315,7 @@ func proposalPage(cfg Config, v viewer) http.HandlerFunc {
 			return
 		}
 		ps[0].Dictation = dictationPath(cfg)
+		ps[0].SecretsConfigured = cfg.SecretBox != nil
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_ = proposalTmpl.ExecuteTemplate(w, "proposal", ps[0])
 	}

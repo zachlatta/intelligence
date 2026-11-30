@@ -49,6 +49,9 @@ const (
 	// OpusProvider and OpusModel are what Opus-pinned roles (reviewers, checkers, auditors, verifiers) run on.
 	OpusProvider = "claude"
 	OpusModel    = "claude-opus-5-5"
+	// FableProvider and FableModel identify Claude Fable 5.2, which is opt-in only for Grimm workers.
+	FableProvider = "claude"
+	FableModel    = "claude-fable-5-2"
 	// MaxText bounds one message, task or directive.
 	MaxText = 20000
 	// MaxResultSummary bounds a bus post's --summary, in characters: it is what the manager's

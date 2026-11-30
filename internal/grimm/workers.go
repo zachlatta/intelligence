@@ -28,11 +28,13 @@ type Worker struct {
 	DirectiveSeq                                                                                        int
 }
 
-// Hire asks for a worker. Provider may be provider/model; the role's policy can still refuse it.
+// Hire asks for a worker. Provider may be provider or provider/model, and Model may be
+// provider/model or a bare model id; the role's policy can still refuse it.
 type Hire struct {
 	Role     string `json:"role"`
 	Name     string `json:"name"`
-	Provider string `json:"provider"` // provider or provider/model; "" lets the balancer choose
+	Provider string `json:"provider"`        // provider or provider/model; "" lets the balancer choose
+	Model    string `json:"model,omitempty"` // provider/model or bare model id (opt-in direct model hiring)
 	Task     string `json:"task"`
 	Budget   int    `json:"budget"` // hires its own subtree may make (0: it cannot hire)
 	Peers    []string
@@ -172,7 +174,18 @@ func (s *Service) hire(ctx context.Context, tx pgx.Tx, sess Session, h Hire, act
 			return Worker{}, Candidate{}, conflict("the last %d slots of the session's cap (%d/%d live) are reserved for the manager: do this part yourself", ManagerReserve, live, sess.MaxWorkers)
 		}
 	}
-	c, err := pick(ctx, tx, sess, role, h.Provider)
+	prefer, bareModel, err := combinePrefer(h.Provider, h.Model)
+	if err != nil {
+		return Worker{}, Candidate{}, err
+	}
+	if bareModel {
+		prov, err := resolveModelProvider(ctx, tx, sess.Host, prefer)
+		if err != nil {
+			return Worker{}, Candidate{}, err
+		}
+		prefer = prov + "/" + prefer
+	}
+	c, err := pick(ctx, tx, sess, role, prefer)
 	if err != nil {
 		return Worker{}, Candidate{}, err
 	}
@@ -594,12 +607,33 @@ func (s *Service) removeDirective(ctx context.Context, tx pgx.Tx, sess Session, 
 // to grimm wakes the manager.
 // A post to grimm wakes the manager with its summary and artifacts in place of a long body; one
 // too long to go whole without a summary is refused (busPostData), never cut.
-func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to, kind, body, summary string, artifacts []string) (string, error) {
+func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to, kind, body, summary string, artifacts []string, replyTo int64) (string, error) {
 	body, err := cleanText("the message", body)
 	if err != nil {
 		return "", err
 	}
 	to = strings.ToLower(strings.TrimSpace(to))
+	if replyTo < 0 {
+		return "", badRequest("--reply needs a bus message id, such as #12")
+	}
+	if replyTo > 0 {
+		var parentSender, parentRecipient string
+		err := tx.QueryRow(ctx, `SELECT sender, recipient FROM grimm_messages
+			WHERE session_id = $1 AND channel = 'bus' AND id = $2`, sess.ID, replyTo).Scan(&parentSender, &parentRecipient)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", refuse(404, "no bus message #%d in this session", replyTo)
+		}
+		if err != nil {
+			return "", err
+		}
+		if to == "" {
+			if parentSender != "" && parentSender != sender {
+				to = strings.ToLower(parentSender)
+			} else if parentRecipient != "" {
+				to = strings.ToLower(parentRecipient)
+			}
+		}
+	}
 	if to == "" || to == "manager" {
 		to = ManagerName
 	}
@@ -619,7 +653,7 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 	if err != nil {
 		return "", err
 	}
-	seq, err := s.postRow(ctx, tx, sess, sender, to, kind, body, d)
+	seq, err := s.postRow(ctx, tx, sess, sender, to, kind, body, d, replyTo)
 	if err != nil {
 		return "", err
 	}
@@ -633,7 +667,7 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 	case "all":
 		if sender != ManagerName && urgentKind(kind) {
 			if err := s.wakeKind(ctx, tx, sess, sender, kind, sender+" → all ("+kind+")",
-				wakeDetailTo(seq, sender, "all", kind, body, d)); err != nil {
+				wakeDetailTo(seq, sender, "all", kind, body, d, replyTo)); err != nil {
 				return "", err
 			}
 		}
@@ -644,7 +678,7 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 			}
 		}
 		if err := s.wakeKind(ctx, tx, sess, sender, kind, sender+" → grimm ("+kind+")",
-			wakeDetail(seq, sender, kind, body, d)); err != nil {
+			wakeDetail(seq, sender, kind, body, d, replyTo)); err != nil {
 			return "", err
 		}
 	default:
@@ -662,7 +696,7 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 				return "", err
 			}
 			if up {
-				return s.postUp(ctx, tx, sess, sender, w, kind, body, d, seq)
+				return s.postUp(ctx, tx, sess, sender, w, kind, body, d, seq, replyTo)
 			}
 		}
 		body = withData(body, d)
@@ -670,7 +704,11 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 		if sender == ManagerName {
 			replyKind = "chat"
 		}
-		text := fmt.Sprintf("[Grimm bus #%d: %s from %s]\n\n%s\n\n(Reply with `%s post --to %s --kind %s - <<'EOF'`.)", seq, kind, sender, body, busCmd, sender, replyKind)
+		replyHdr := ""
+		if replyTo > 0 {
+			replyHdr = fmt.Sprintf(" (reply to #%d)", replyTo)
+		}
+		text := fmt.Sprintf("[Grimm bus #%d%s: %s from %s]\n\n%s\n\n(Reply with `%s post --to %s --reply #%d --kind %s - <<'EOF'`.)", seq, replyHdr, kind, sender, body, busCmd, sender, seq, replyKind)
 		cmdID, err := s.tell(ctx, tx, sess, w, text)
 		if err != nil {
 			return "", err
@@ -710,13 +748,13 @@ func (s *Service) wakeTo(ctx context.Context, tx pgx.Tx, sess Session, recipient
 // other sub-workers' news once w is idle (immediately for question/blocker). A result means the
 // sender's turn end is not news again; a question or blocker also folds a line into the manager's
 // next update.
-func (s *Service) postUp(ctx context.Context, tx pgx.Tx, sess Session, sender string, w Worker, kind, body string, d busData, seq int64) (string, error) {
+func (s *Service) postUp(ctx context.Context, tx pgx.Tx, sess Session, sender string, w Worker, kind, body string, d busData, seq, replyTo int64) (string, error) {
 	if kind == "result" {
 		if _, err := tx.Exec(ctx, `UPDATE grimm_workers SET result_posted = true WHERE session_id = $1 AND name = $2`, sess.ID, sender); err != nil {
 			return "", err
 		}
 	}
-	detail := wakeDetail(seq, sender, kind, body, d)
+	detail := wakeDetail(seq, sender, kind, body, d, replyTo)
 	if err := s.wakeTo(ctx, tx, sess, w.Name, sender, kind, sender+" → "+w.Name+" ("+kind+")", detail); err != nil {
 		return "", err
 	}

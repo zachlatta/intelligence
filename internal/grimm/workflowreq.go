@@ -315,6 +315,7 @@ func (s *Service) requestWorkflow(ctx context.Context, account int64, host, agen
 		Repo:                strings.TrimSpace(c.Repo),
 		DependsOn:           afterIDs,
 		DependencyCondition: strings.TrimSpace(c.AfterCondition),
+		SecretSlots:         c.SecretSlots,
 	})
 	if err != nil {
 		return "", mapWorkflowError(err)
@@ -351,6 +352,9 @@ func (s *Service) requestWorkflow(ctx context.Context, account int64, host, agen
 			} else {
 				cardData["dependencyCondition"] = workflow.DependencyOnSuccess
 			}
+		}
+		if len(c.SecretSlots) > 0 {
+			cardData["secretSlots"] = c.SecretSlots
 		}
 		msgID, err := threadRow(ctx, tx, locked, "workflow_request", ManagerName, summary, cardData)
 		if err != nil {

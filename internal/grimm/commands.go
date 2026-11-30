@@ -7,7 +7,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -20,7 +19,7 @@ const Help = `Talk to Grimm in plain words; it plans, hires and reports back. Po
 @name <message>        message a worker directly
 /quota                 plan headroom and where the next hire goes
 /roster                who is hired
-/spawn [name] [--role R] [--provider P] <task>   hire one worker yourself
+/spawn [name] [--role R] [--provider P] [--model M] <task>   hire one worker yourself
 /fanout <N> [--review] <task>   hire N workers on the same task (and a reviewer)
 /remember <rule>       add a standing directive
 /forget <n>            remove directive n
@@ -113,8 +112,7 @@ func (s *Service) slash(ctx context.Context, tx pgx.Tx, sess Session, text strin
 		return run(func() (string, error) { return Help, nil })
 	case "/quota":
 		return run(func() (string, error) {
-			cs, err := quota(ctx, tx, sess.ID)
-			return QuotaTable(Judge("worker", cs, nil)), err
+			return sessionQuotaText(ctx, tx, sess)
 		})
 	case "/roster":
 		return run(func() (string, error) { return roster(ctx, tx, sess.ID) })
@@ -204,7 +202,7 @@ func parseSpawn(args []string) (Hire, error) {
 	var task []string
 	for i := 0; i < len(args); i++ {
 		switch a := args[i]; {
-		case (a == "--role" || a == "--provider" || a == "--name") && i+1 < len(args):
+		case (a == "--role" || a == "--provider" || a == "--model" || a == "--name") && i+1 < len(args):
 			v := args[i+1]
 			i++
 			switch a {
@@ -212,6 +210,8 @@ func parseSpawn(args []string) (Hire, error) {
 				h.Role = v
 			case "--provider":
 				h.Provider = v
+			case "--model":
+				h.Model = v
 			default:
 				h.Name = v
 			}
@@ -225,7 +225,7 @@ func parseSpawn(args []string) (Hire, error) {
 	}
 	h.Task = strings.Join(task, " ")
 	if strings.TrimSpace(h.Task) == "" {
-		return h, badRequest("usage: /spawn [name] [--role R] [--provider P] <task>")
+		return h, badRequest("usage: /spawn [name] [--role R] [--provider P] [--model M] <task>")
 	}
 	return h, nil
 }
@@ -360,31 +360,20 @@ func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 
 func busText(ctx context.Context, tx pgx.Tx, session, forAgent string, n int) (string, error) {
 	n = max(1, min(n, 500))
-	rows, err := tx.Query(ctx, `SELECT * FROM (SELECT id, created_at, sender, recipient, kind, body, data FROM grimm_messages
+	rows, err := tx.Query(ctx, `SELECT * FROM (SELECT id, created_at, sender, recipient, kind, body, data, coalesce(reply_to, 0) FROM grimm_messages
 		WHERE session_id = $1 AND channel = 'bus' AND ($2 = '' OR recipient IN ($2, 'all') OR sender = $2)
 		ORDER BY id DESC LIMIT $3) x ORDER BY id`, session, forAgent, n)
 	if err != nil {
 		return "", err
 	}
-	defer rows.Close()
-	var b strings.Builder
-	for rows.Next() {
-		var id int64
-		var at time.Time
-		var from, to, kind, body string
-		var raw []byte
-		if err := rows.Scan(&id, &at, &from, &to, &kind, &body, &raw); err != nil {
-			return "", err
-		}
-		var d busData
-		_ = json.Unmarshal(raw, &d)
-		b.WriteString(busMessageText(id, at, from, to, kind, body, d))
-		b.WriteString("\n\n")
+	list, err := scanBusRows(rows)
+	if err != nil {
+		return "", err
 	}
-	if b.Len() == 0 {
-		return "(the bus is empty)", rows.Err()
+	if len(list) == 0 {
+		return "(the bus is empty)", nil
 	}
-	return strings.TrimRight(b.String(), "\n"), rows.Err()
+	return busListText(list), nil
 }
 
 // peek is the tail of a worker's transcript, a line an entry.

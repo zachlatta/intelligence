@@ -95,24 +95,32 @@ func busPostData(to, kind, summary string, artifacts []string, body string) (bus
 	return d, nil
 }
 
-// postRow is a worker's or the manager's bus post, with its summary and artifacts.
-func (s *Service) postRow(ctx context.Context, tx pgx.Tx, sess Session, sender, recipient, kind, body string, d busData) (int64, error) {
+// postRow is a worker's or the manager's bus post, with its summary, artifacts and optional reply_to.
+func (s *Service) postRow(ctx context.Context, tx pgx.Tx, sess Session, sender, recipient, kind, body string, d busData, replyTo int64) (int64, error) {
 	b, _ := json.Marshal(d)
+	var parent *int64
+	if replyTo > 0 {
+		parent = &replyTo
+	}
 	var id int64
-	err := tx.QueryRow(ctx, `INSERT INTO grimm_messages (session_id, account_id, channel, sender, recipient, kind, body, data, created_at)
-		VALUES ($1, $2, 'bus', $3, $4, $5, $6, $7, $8) RETURNING id`, sess.ID, sess.Account, sender, recipient, kind, body, b, s.now()).Scan(&id)
+	err := tx.QueryRow(ctx, `INSERT INTO grimm_messages (session_id, account_id, channel, sender, recipient, kind, body, data, reply_to, created_at)
+		VALUES ($1, $2, 'bus', $3, $4, $5, $6, $7, $8, $9) RETURNING id`, sess.ID, sess.Account, sender, recipient, kind, body, b, parent, s.now()).Scan(&id)
 	return id, err
 }
 
 // wakeDetail is what the manager's wakeup says about bus post #seq: the whole body when it is
 // short and has no summary, otherwise the summary, the artifacts and where the full body is.
-func wakeDetail(seq int64, sender, kind, body string, d busData) string {
-	return wakeDetailTo(seq, sender, "you", kind, body, d)
+func wakeDetail(seq int64, sender, kind, body string, d busData, replyTo int64) string {
+	return wakeDetailTo(seq, sender, "you", kind, body, d, replyTo)
 }
 
-func wakeDetailTo(seq int64, sender, to, kind, body string, d busData) string {
+func wakeDetailTo(seq int64, sender, to, kind, body string, d busData, replyTo int64) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Bus #%d from **%s** to %s (%s): ", seq, sender, to, kind)
+	if replyTo > 0 {
+		fmt.Fprintf(&b, "Bus #%d (reply to #%d) from **%s** to %s (%s): ", seq, replyTo, sender, to, kind)
+	} else {
+		fmt.Fprintf(&b, "Bus #%d from **%s** to %s (%s): ", seq, sender, to, kind)
+	}
 	if d.Summary == "" {
 		b.WriteString(body)
 	} else {
@@ -130,10 +138,14 @@ func wakeDetailTo(seq int64, sender, to, kind, body string, d busData) string {
 	return b.String()
 }
 
-// busMessageText is one bus message in full, as bus show and ctl result print it.
-func busMessageText(id int64, at time.Time, from, to, kind, body string, d busData) string {
+// busMessageText is one bus message in full, as bus show, bus read, bus thread and ctl result print it.
+func busMessageText(id int64, at time.Time, from, to, kind, body string, d busData, replyTo int64) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "#%d %s %s -> %s [%s]\n", id, at.UTC().Format(time.RFC3339), from, to, kind)
+	if replyTo > 0 {
+		fmt.Fprintf(&b, "#%d %s %s -> %s [%s] (reply to #%d)\n", id, at.UTC().Format(time.RFC3339), from, to, kind, replyTo)
+	} else {
+		fmt.Fprintf(&b, "#%d %s %s -> %s [%s]\n", id, at.UTC().Format(time.RFC3339), from, to, kind)
+	}
 	b.WriteString(withData(body, d))
 	return b.String()
 }
@@ -166,8 +178,9 @@ func busShow(ctx context.Context, tx pgx.Tx, session, arg string) (string, error
 	var at time.Time
 	var from, to, kind, body string
 	var raw []byte
-	err = tx.QueryRow(ctx, `SELECT created_at, sender, recipient, kind, body, data FROM grimm_messages
-		WHERE session_id = $1 AND channel = 'bus' AND id = $2`, session, id).Scan(&at, &from, &to, &kind, &body, &raw)
+	var replyTo int64
+	err = tx.QueryRow(ctx, `SELECT created_at, sender, recipient, kind, body, data, coalesce(reply_to, 0) FROM grimm_messages
+		WHERE session_id = $1 AND channel = 'bus' AND id = $2`, session, id).Scan(&at, &from, &to, &kind, &body, &raw, &replyTo)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", refuse(404, "no bus message #%d in this session", id)
 	}
@@ -176,7 +189,207 @@ func busShow(ctx context.Context, tx pgx.Tx, session, arg string) (string, error
 	}
 	var d busData
 	_ = json.Unmarshal(raw, &d)
-	return busMessageText(id, at, from, to, kind, body, d), nil
+	return busMessageText(id, at, from, to, kind, body, d, replyTo), nil
+}
+
+type busMsgRow struct {
+	id      int64
+	at      time.Time
+	from    string
+	to      string
+	kind    string
+	body    string
+	data    busData
+	replyTo int64
+}
+
+func scanBusRows(rows pgx.Rows) ([]busMsgRow, error) {
+	defer rows.Close()
+	var list []busMsgRow
+	for rows.Next() {
+		var m busMsgRow
+		var raw []byte
+		if err := rows.Scan(&m.id, &m.at, &m.from, &m.to, &m.kind, &m.body, &raw, &m.replyTo); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal(raw, &m.data)
+		list = append(list, m)
+	}
+	return list, rows.Err()
+}
+
+// busThread returns the entire reply thread containing bus message #arg (walking up to its root
+// and collecting all descendants) in chronological order.
+func busThread(ctx context.Context, tx pgx.Tx, session, arg string) (string, error) {
+	id, err := strconv.ParseInt(strings.TrimPrefix(strings.TrimSpace(arg), "#"), 10, 64)
+	if err != nil || id <= 0 {
+		return "", badRequest("bus thread <id>: the id is a bus message number, such as #12")
+	}
+	rows, err := tx.Query(ctx, `WITH RECURSIVE up(id, reply_to, depth) AS (
+			SELECT id, reply_to, 0 FROM grimm_messages
+			WHERE session_id = $1 AND channel = 'bus' AND id = $2
+			UNION ALL
+			SELECT m.id, m.reply_to, up.depth + 1
+			FROM grimm_messages m JOIN up ON m.id = up.reply_to
+			WHERE m.session_id = $1 AND m.channel = 'bus' AND up.depth < 64
+		),
+		root AS (
+			SELECT id FROM up ORDER BY depth DESC LIMIT 1
+		),
+		tree(id, depth) AS (
+			SELECT id, 0 FROM root
+			UNION ALL
+			SELECT m.id, tree.depth + 1
+			FROM grimm_messages m JOIN tree ON m.reply_to = tree.id
+			WHERE m.session_id = $1 AND m.channel = 'bus' AND tree.depth < 64
+		)
+		SELECT m.id, m.created_at, m.sender, m.recipient, m.kind, m.body, m.data, coalesce(m.reply_to, 0)
+		FROM grimm_messages m
+		JOIN (SELECT DISTINCT id FROM tree) t ON t.id = m.id
+		ORDER BY m.id ASC`, session, id)
+	if err != nil {
+		return "", err
+	}
+	list, err := scanBusRows(rows)
+	if err != nil {
+		return "", err
+	}
+	if len(list) == 0 {
+		return "", refuse(404, "no bus message #%d in this session", id)
+	}
+	return busListText(list), nil
+}
+
+// busListText is bus messages in full, a blank line between them.
+func busListText(list []busMsgRow) string {
+	parts := make([]string, len(list))
+	for i, m := range list {
+		parts[i] = busMessageText(m.id, m.at, m.from, m.to, m.kind, m.body, m.data, m.replyTo)
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+// busRead shows unread bus messages first (oldest-first), followed by recent earlier messages up
+// to n (unless unreadOnly is true), and advances reader's cursor in grimm_bus_reads to the highest
+// message id shown.
+func (s *Service) busRead(ctx context.Context, tx pgx.Tx, sess Session, reader, forAgent string, n int, unreadOnly bool) (string, error) {
+	n = max(1, min(n, 500))
+	var lastID int64
+	err := tx.QueryRow(ctx, `SELECT last_id FROM grimm_bus_reads WHERE session_id = $1 AND reader = $2`, sess.ID, reader).Scan(&lastID)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return "", err
+	}
+	var totalUnread int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM grimm_messages
+		WHERE session_id = $1 AND channel = 'bus' AND id > $2
+		  AND ($3 = '' OR recipient IN ($3, 'all') OR sender = $3)`, sess.ID, lastID, forAgent).Scan(&totalUnread); err != nil {
+		return "", err
+	}
+	uRows, err := tx.Query(ctx, `SELECT id, created_at, sender, recipient, kind, body, data, coalesce(reply_to, 0)
+		FROM grimm_messages
+		WHERE session_id = $1 AND channel = 'bus' AND id > $2
+		  AND ($3 = '' OR recipient IN ($3, 'all') OR sender = $3)
+		ORDER BY id ASC LIMIT $4`, sess.ID, lastID, forAgent, n)
+	if err != nil {
+		return "", err
+	}
+	unread, err := scanBusRows(uRows)
+	if err != nil {
+		return "", err
+	}
+	var earlier []busMsgRow
+	if !unreadOnly && len(unread) < n && lastID > 0 {
+		rem := n - len(unread)
+		eRows, err := tx.Query(ctx, `SELECT * FROM (
+			SELECT id, created_at, sender, recipient, kind, body, data, coalesce(reply_to, 0)
+			FROM grimm_messages
+			WHERE session_id = $1 AND channel = 'bus' AND id <= $2
+			  AND ($3 = '' OR recipient IN ($3, 'all') OR sender = $3)
+			ORDER BY id DESC LIMIT $4
+		) x ORDER BY id ASC`, sess.ID, lastID, forAgent, rem)
+		if err != nil {
+			return "", err
+		}
+		earlier, err = scanBusRows(eRows)
+		if err != nil {
+			return "", err
+		}
+	}
+	if len(unread) == 0 && len(earlier) == 0 {
+		if unreadOnly && lastID > 0 {
+			return "(no unread messages)", nil
+		}
+		return "(the bus is empty)", nil
+	}
+	if len(unread) > 0 {
+		maxShown := unread[len(unread)-1].id
+		if maxShown > lastID {
+			if _, err := tx.Exec(ctx, `INSERT INTO grimm_bus_reads (session_id, account_id, reader, last_id, updated_at)
+				VALUES ($1, $2, $3, $4, $5)
+				ON CONFLICT (session_id, reader) DO UPDATE
+				SET last_id = GREATEST(grimm_bus_reads.last_id, EXCLUDED.last_id),
+				    updated_at = EXCLUDED.updated_at`, sess.ID, sess.Account, reader, maxShown, s.now()); err != nil {
+				return "", err
+			}
+		}
+	}
+	var b strings.Builder
+	if len(unread) > 0 {
+		fmt.Fprintf(&b, "== Unread (%d) ==\n", len(unread))
+		b.WriteString(busListText(unread))
+		if more := totalUnread - len(unread); more > 0 {
+			fmt.Fprintf(&b, "\n\n(%d more unread; run `%s read` again)", more, busCmd)
+		}
+	} else {
+		b.WriteString("(no unread messages)")
+	}
+	if len(earlier) > 0 {
+		b.WriteString("\n\n")
+		fmt.Fprintf(&b, "== Earlier (%d) ==\n", len(earlier))
+		b.WriteString(busListText(earlier))
+	}
+	return b.String(), nil
+}
+
+// unansweredBusQuestions returns one-line reminders for open bus questions from live workers
+// addressed to grimm or all that have no reply yet and are not already in the current wakeup batch.
+func unansweredBusQuestions(ctx context.Context, tx pgx.Tx, session string, currentDetails []string) ([]string, error) {
+	rows, err := tx.Query(ctx, `SELECT m.id, m.sender, m.body, m.data
+		FROM grimm_messages m
+		LEFT JOIN grimm_workers w ON w.session_id = m.session_id AND w.name = m.sender
+		WHERE m.session_id = $1 AND m.channel = 'bus' AND m.kind = 'question'
+		  AND m.sender <> $2 AND m.recipient IN ($2, 'all')
+		  AND coalesce(w.status, '') <> 'archived'
+		  AND NOT EXISTS (
+			SELECT 1 FROM grimm_messages r
+			WHERE r.session_id = m.session_id AND r.channel = 'bus' AND r.reply_to = m.id
+		  )
+		ORDER BY m.id ASC LIMIT 10`, session, ManagerName)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	joined := strings.Join(currentDetails, "\n")
+	var out []string
+	for rows.Next() {
+		var id int64
+		var sender, body string
+		var raw []byte
+		if err := rows.Scan(&id, &sender, &body, &raw); err != nil {
+			return nil, err
+		}
+		if strings.Contains(joined, fmt.Sprintf("Bus #%d ", id)) {
+			continue
+		}
+		var d busData
+		_ = json.Unmarshal(raw, &d)
+		line := d.Summary
+		if line == "" {
+			line = cut(oneLine(body), 160)
+		}
+		out = append(out, fmt.Sprintf("#%d from %s: %s (`%s thread #%d`)", id, sender, line, busCmd, id))
+	}
+	return out, rows.Err()
 }
 
 // workerResult is what `ctl result` prints: the worker's newest bus result, with its summary,
@@ -188,10 +401,11 @@ func workerResult(ctx context.Context, tx pgx.Tx, session string, w Worker) (str
 	var turnAt *time.Time
 	var to, body string
 	var raw []byte
-	err := tx.QueryRow(ctx, `SELECT m.id, m.created_at, m.recipient, m.body, m.data, w.turn_at FROM grimm_messages m
+	var replyTo int64
+	err := tx.QueryRow(ctx, `SELECT m.id, m.created_at, m.recipient, m.body, m.data, coalesce(m.reply_to, 0), w.turn_at FROM grimm_messages m
 		JOIN grimm_workers w ON w.session_id = m.session_id AND w.name = m.sender
 		WHERE m.session_id = $1 AND m.channel = 'bus' AND m.kind = 'result' AND m.sender = $2
-		ORDER BY m.id DESC LIMIT 1`, session, w.Name).Scan(&id, &at, &to, &body, &raw, &turnAt)
+		ORDER BY m.id DESC LIMIT 1`, session, w.Name).Scan(&id, &at, &to, &body, &raw, &replyTo, &turnAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		if w.LastResponse == "" {
 			return "(" + w.Name + " has no result or reply yet; it is " + w.Status + ")", nil
@@ -203,7 +417,7 @@ func workerResult(ctx context.Context, tx pgx.Tx, session string, w Worker) (str
 	}
 	var d busData
 	_ = json.Unmarshal(raw, &d)
-	out := busMessageText(id, at, w.Name, to, "result", body, d)
+	out := busMessageText(id, at, w.Name, to, "result", body, d, replyTo)
 	if turnAt != nil && at.Before(*turnAt) {
 		note := fmt.Sprintf("(bus result #%d is from before its current task; it has posted none since.", id)
 		if w.LastResponse != "" {

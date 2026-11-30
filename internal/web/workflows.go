@@ -183,22 +183,24 @@ func (a *app) deleteWorkflow(v viewer) http.HandlerFunc {
 	}
 }
 
-// startRun: POST /api/workflow-runs {"workflowId", "input", "host", "repo", "dependsOn", "dependencyCondition"}:
+// startRun: POST /api/workflow-runs {"workflowId", "input", "host", "repo", "dependsOn", "dependencyCondition", "secrets"}:
 // on host, one of the account's, or with none, on the host the workflow names.
 func (a *app) startRun(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
 		var req struct {
-			WorkflowID          string   `json:"workflowId"`
-			Input               string   `json:"input"`
-			Host                string   `json:"host"`
-			Repo                string   `json:"repo,omitempty"`
-			DependsOn           []string `json:"dependsOn,omitempty"`
-			DependencyCondition string   `json:"dependencyCondition,omitempty"`
+			WorkflowID          string                            `json:"workflowId"`
+			Input               string                            `json:"input"`
+			Host                string                            `json:"host"`
+			Repo                string                            `json:"repo,omitempty"`
+			DependsOn           []string                          `json:"dependsOn,omitempty"`
+			DependencyCondition string                            `json:"dependencyCondition,omitempty"`
+			Secrets             []workflow.LaunchSecretSubmission `json:"secrets,omitempty"`
 		}
 		if !decodeJSON(w, r, &req) {
 			return
 		}
-		id, err := a.wf.StartRunWithRepoAndDependencies(r.Context(), v.acct.ID, req.WorkflowID, req.Input, strings.TrimSpace(req.Host), strings.TrimSpace(req.Repo), req.DependsOn, strings.TrimSpace(req.DependencyCondition))
+		id, err := a.wf.StartRunWithSecrets(r.Context(), v.acct.ID, v.acct.Username, req.WorkflowID, req.Input, strings.TrimSpace(req.Host), strings.TrimSpace(req.Repo), req.DependsOn, strings.TrimSpace(req.DependencyCondition), req.Secrets)
 		if err != nil {
 			workflowError(w, err)
 			return
@@ -1048,7 +1050,7 @@ func workflowsPage(cfg Config, v viewer) http.HandlerFunc {
 		}
 		renderWorkflows(w, "list", map[string]any{"Version": cfg.Version, "Now": cfg.Now(), "Workflows": wfs,
 			"List": list, "Waiting": waitingRuns, "RunTabs": tabs, "RunFilter": selected, "Hosts": hosts, "TaskHosts": taskHosts, "Tasks": tasks, "Starting": workflow.Starting, "Dictation": dictationPath(cfg),
-			"QueueHeads": heads, "Active": activeRuns, "StepCounts": stepCounts(activeRuns), "ActiveLimit": activeRunsLimit})
+			"QueueHeads": heads, "Active": activeRuns, "StepCounts": stepCounts(activeRuns), "ActiveLimit": activeRunsLimit, "SecretsConfigured": cfg.SecretBox != nil})
 	}
 }
 
@@ -1129,7 +1131,7 @@ func workflowPage(cfg Config, a *app, v viewer) http.HandlerFunc {
 		}
 		renderWorkflows(w, "editor", map[string]any{"Version": cfg.Version, "Workflow": wfs[0], "Hosts": hosts, "Repos": repos,
 			"VoiceStatus": voiceStatus, "EmailOn": a.mail != nil, "Mailbox": mb.Address, "Emails": previews(emails), "Others": others,
-			"Dictation": dictationPath(cfg), "Providers": providers, "APIKeys": apiKeys})
+			"Dictation": dictationPath(cfg), "Providers": providers, "APIKeys": apiKeys, "SecretsConfigured": cfg.SecretBox != nil})
 	}
 }
 
@@ -1265,27 +1267,27 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 
 // runSecretView is a run's secret as its page shows it: never its value or ciphertext.
 type runSecretView struct {
-	ID, Name, Purpose, Username, Status, StoredBy, PurgeReason string
-	Multiline                                                  bool
-	Pending                                                    bool // asked on the ask the run waits on, not yet given
-	StoredAt, ExpiresAt, PurgedAt, LastFetched                 *time.Time
-	Fetches                                                    int
+	ID, Name, Purpose, Username, Status, Source, StoredBy, PurgeReason string
+	Multiline                                                          bool
+	Pending                                                            bool // asked on the ask the run waits on, not yet given
+	StoredAt, ExpiresAt, PurgedAt, LastFetched                         *time.Time
+	Fetches                                                            int
 }
 
 func readRunSecrets(ctx context.Context, p *pgxpool.Pool, runID string) ([]runSecretView, error) {
-	rows, err := p.Query(ctx, `SELECT s.id::text, s.name, s.purpose, s.username, s.status, s.stored_by, s.purge_reason, s.multiline,
+	rows, err := p.Query(ctx, `SELECT s.id::text, s.name, s.purpose, s.username, s.status, s.source, s.stored_by, s.purge_reason, s.multiline,
 		s.status = 'pending' AND s.ask_event_id = (SELECT coalesce(max(id), 0) FROM workflow_run_events WHERE run_id = $1 AND kind = 'ask'),
 		s.stored_at, s.expires_at, s.purged_at, f.last, coalesce(f.n, 0)
 		FROM workflow_run_secrets s
 		LEFT JOIN LATERAL (SELECT count(*)::int AS n, max(at) AS last FROM workflow_run_secret_fetches WHERE secret_id = s.id) f ON true
 		WHERE s.run_id = $1
-		ORDER BY s.ask_event_id, s.position, s.id`, runID)
+		ORDER BY s.ask_event_id NULLS FIRST, s.position, s.id`, runID)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (runSecretView, error) {
 		var s runSecretView
-		err := row.Scan(&s.ID, &s.Name, &s.Purpose, &s.Username, &s.Status, &s.StoredBy, &s.PurgeReason, &s.Multiline,
+		err := row.Scan(&s.ID, &s.Name, &s.Purpose, &s.Username, &s.Status, &s.Source, &s.StoredBy, &s.PurgeReason, &s.Multiline,
 			&s.Pending, &s.StoredAt, &s.ExpiresAt, &s.PurgedAt, &s.LastFetched, &s.Fetches)
 		return s, err
 	})

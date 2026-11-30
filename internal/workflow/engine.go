@@ -707,10 +707,10 @@ func (e *Engine) fetchGitFileFromHost(ctx context.Context, host, dir, commit, fi
 // definition names), and returns the run's id. A matched project starts its finder agent unless
 // an explicit repository is given; a fixed or mapped one starts the orchestrator directly.
 func (e *Engine) StartRun(ctx context.Context, account int64, workflowID, input, host string) (string, error) {
-	return e.startRunWithRepo(ctx, account, workflowID, input, host, "")
+	return e.startRunWithRepo(ctx, account, workflowID, input, host, "", nil)
 }
 
-func (e *Engine) startRunWithRepo(ctx context.Context, account int64, workflowID, input, host, repo string) (string, error) {
+func (e *Engine) startRunWithRepo(ctx context.Context, account int64, workflowID, input, host, repo string, launch *launchSecretsContext) (string, error) {
 	ctx, err := e.prepareVerifiedTree(ctx, account, workflowID, input, host)
 	if err != nil {
 		return "", err
@@ -719,7 +719,7 @@ func (e *Engine) startRunWithRepo(ctx context.Context, account int64, workflowID
 	var id string
 	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		var err error
-		id, err = e.startRunWithDepsTx(ctx, tx, account, workflowID, input, host, repo, time.Time{}, nil)
+		id, err = e.startRunWithDepsAndSecretsTx(ctx, tx, account, workflowID, input, host, repo, time.Time{}, nil, launch)
 		return err
 	})
 	if err == nil {
@@ -740,6 +740,10 @@ func (e *Engine) startRunTx(ctx context.Context, tx pgx.Tx, account int64, workf
 }
 
 func (e *Engine) startRunWithDepsTx(ctx context.Context, tx pgx.Tx, account int64, workflowID, input, chosen, explicitRepo string, requestedAt time.Time, deps []resolvedDep) (string, error) {
+	return e.startRunWithDepsAndSecretsTx(ctx, tx, account, workflowID, input, chosen, explicitRepo, requestedAt, deps, nil)
+}
+
+func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, account int64, workflowID, input, chosen, explicitRepo string, requestedAt time.Time, deps []resolvedDep, launch *launchSecretsContext) (string, error) {
 	if chosen != "" && !hostclient.ValidName(chosen) {
 		return "", bad("%q is not a host's name", chosen)
 	}
@@ -833,6 +837,9 @@ func (e *Engine) startRunWithDepsTx(ctx context.Context, tx pgx.Tx, account int6
 				return err
 			}
 			if err := e.event(ctx, tx, r, "started", nil, nil, input); err != nil {
+				return err
+			}
+			if err := e.insertLaunchSecretsTx(ctx, tx, r, launch); err != nil {
 				return err
 			}
 			ev, err := evaluateRunDependenciesTx(ctx, tx, id)
@@ -952,6 +959,9 @@ func (e *Engine) startRunWithDepsTx(ctx context.Context, tx pgx.Tx, account int6
 		if err := e.event(ctx, tx, r, "started", nil, nil, input); err != nil {
 			return err
 		}
+		if err := e.insertLaunchSecretsTx(ctx, tx, r, launch); err != nil {
+			return err
+		}
 		if selected {
 			if err := e.recordProject(ctx, tx, r, repo); err != nil {
 				return err
@@ -1064,6 +1074,11 @@ func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (j
 	v := r.vars()
 	if outcomes, oerr := loadDependencyOutcomes(ctx, tx, r.ID); oerr == nil && len(outcomes) > 0 {
 		v.Dependencies = formatDependencyContext(outcomes)
+	}
+	if sec, serr := e.loadLaunchSecretsSection(ctx, tx, r); serr != nil {
+		return nil, serr
+	} else if sec != "" {
+		v.LaunchSecrets = sec
 	}
 	if d.Trigger == TriggerEmail || d.Trigger == TriggerVoiceMemo {
 		live, err := liveRuns(ctx, tx, r.Account, r.ID)

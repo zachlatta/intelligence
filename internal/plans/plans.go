@@ -306,11 +306,21 @@ type SessionQuotaRow struct {
 	Reason         string     `json:"reason"`
 }
 
-// SessionQuota reads a Grimm session's quota candidates from grimm_quota, best first.
+// SessionQuota reads a Grimm session's auto-balanced quota candidates from grimm_quota, best first.
 func SessionQuota(ctx context.Context, q Querier, sessionID string) ([]SessionQuotaRow, error) {
+	return querySessionQuota(ctx, q, "grimm_quota", sessionID)
+}
+
+// SessionOptInQuota reads a Grimm session's opt-in host-catalog quota candidates (models reported
+// on the session host that are not in a model group) from grimm_opt_in_quota, best first.
+func SessionOptInQuota(ctx context.Context, q Querier, sessionID string) ([]SessionQuotaRow, error) {
+	return querySessionQuota(ctx, q, "grimm_opt_in_quota", sessionID)
+}
+
+func querySessionQuota(ctx context.Context, q Querier, view, sessionID string) ([]SessionQuotaRow, error) {
 	rows, err := q.Query(ctx, `SELECT provider, model, thinking, login, long_window, remaining_pct, expected_remaining_pct,
 		resets_at, raw_score, spread_penalty::float8, score, live_workers, eligible, needs_switch, host_auth_status, reason
-		FROM grimm_quota WHERE session_id = $1
+		FROM `+view+` WHERE session_id = $1
 		ORDER BY eligible DESC, score DESC NULLS LAST, provider, model, login`, sessionID)
 	if err != nil {
 		return nil, err

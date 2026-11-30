@@ -57,15 +57,22 @@ type SecretSubmission struct {
 	Value string `json:"value"`
 }
 
-func validateSecretRequests(move string, reqs []SecretRequest) ([]SecretRequest, error) {
+// LaunchSecretSubmission is one secret value Zach attaches when approving a run proposal or
+// starting a run directly from the browser. Values are sealed immediately and never logged.
+type LaunchSecretSubmission struct {
+	Name      string `json:"name"`
+	Value     string `json:"value"`
+	Multiline bool   `json:"multiline,omitempty"`
+}
+
+// ValidateSecretSlots validates metadata-only secret slot declarations (names, purposes,
+// usernames, multiline flags; never values) for a run proposal or ask move.
+func ValidateSecretSlots(reqs []SecretRequest) ([]SecretRequest, error) {
 	if len(reqs) == 0 {
 		return nil, nil
 	}
-	if move != "ask" {
-		return nil, bad("secrets can only be requested on an ask move")
-	}
 	if len(reqs) > maxSecretsPerAsk {
-		return nil, bad("an ask can request at most %d secrets", maxSecretsPerAsk)
+		return nil, bad("at most %d secrets can be requested", maxSecretsPerAsk)
 	}
 	seen := make(map[string]bool, len(reqs))
 	out := make([]SecretRequest, len(reqs))
@@ -98,6 +105,226 @@ func validateSecretRequests(move string, reqs []SecretRequest) ([]SecretRequest,
 		out[i] = SecretRequest{Name: name, Purpose: purpose, Username: username, Multiline: r.Multiline}
 	}
 	return out, nil
+}
+
+func validateSecretRequests(move string, reqs []SecretRequest) ([]SecretRequest, error) {
+	if len(reqs) == 0 {
+		return nil, nil
+	}
+	if move != "ask" {
+		return nil, bad("secrets can only be requested on an ask move")
+	}
+	return ValidateSecretSlots(reqs)
+}
+
+func validateLaunchSecrets(submissions []LaunchSecretSubmission) ([]LaunchSecretSubmission, error) {
+	if len(submissions) == 0 {
+		return nil, nil
+	}
+	if len(submissions) > maxSecretsPerAsk {
+		return nil, bad("at most %d secrets can be attached at launch", maxSecretsPerAsk)
+	}
+	seen := make(map[string]bool, len(submissions))
+	out := make([]LaunchSecretSubmission, len(submissions))
+	for i, s := range submissions {
+		name := strings.TrimSpace(s.Name)
+		if name == "" || utf8.RuneCountInString(name) > maxSecretNameRunes || hasDisallowedLineRune(name) {
+			return nil, bad("each secret needs a single-line name of 1–%d characters", maxSecretNameRunes)
+		}
+		if uuidRe.MatchString(name) {
+			return nil, bad("secret name %q looks like an id; give it a descriptive name", name)
+		}
+		if err := agenttext.Validate(name); err != nil {
+			return nil, bad("%s", err)
+		}
+		key := strings.ToLower(name)
+		if seen[key] {
+			return nil, bad("duplicate secret name %q", name)
+		}
+		seen[key] = true
+		if s.Value == "" {
+			return nil, bad("secret %q must have a non-empty value", name)
+		}
+		if len(s.Value) > maxSecretValue {
+			return nil, bad("secret %q value can be at most %d KiB", name, maxSecretValue>>10)
+		}
+		if strings.ContainsRune(s.Value, 0) || !utf8.ValidString(s.Value) {
+			return nil, bad("secret %q value must be UTF-8 text with no NUL character", name)
+		}
+		out[i] = LaunchSecretSubmission{Name: name, Value: s.Value, Multiline: s.Multiline}
+	}
+	return out, nil
+}
+
+func checkLaunchSecretLeaks(submissions []LaunchSecretSubmission, texts ...string) error {
+	for _, s := range submissions {
+		if len(s.Value) < minLeakCheckLen {
+			continue
+		}
+		for _, text := range texts {
+			if text != "" && strings.Contains(text, s.Value) {
+				return bad("a secret value appears in the task input, summary, or secret metadata; not stored")
+			}
+		}
+	}
+	return nil
+}
+
+type launchSecretsContext struct {
+	Actor       string
+	Summary     string
+	Slots       []SecretRequest
+	Submissions []LaunchSecretSubmission
+}
+
+func (e *Engine) insertLaunchSecretsTx(ctx context.Context, tx pgx.Tx, r run, lc *launchSecretsContext) error {
+	if lc == nil || (len(lc.Slots) == 0 && len(lc.Submissions) == 0) {
+		return nil
+	}
+	if len(lc.Submissions) > 0 && e.SecretBox == nil {
+		return ErrSecretsNotConfigured
+	}
+	texts := make([]string, 0, 2+len(lc.Slots)*3+len(lc.Submissions))
+	texts = append(texts, r.Input, lc.Summary)
+	for _, slot := range lc.Slots {
+		texts = append(texts, slot.Name, slot.Purpose, slot.Username)
+	}
+	for _, sub := range lc.Submissions {
+		texts = append(texts, sub.Name)
+	}
+	if err := checkLaunchSecretLeaks(lc.Submissions, texts...); err != nil {
+		return err
+	}
+	byName := make(map[string]LaunchSecretSubmission, len(lc.Submissions))
+	for _, sub := range lc.Submissions {
+		byName[strings.ToLower(sub.Name)] = sub
+	}
+	now := e.Now()
+	expires := now.Add(SecretTTL)
+	used := make(map[string]bool, len(lc.Submissions))
+	pos := 0
+
+	sealAndInsert := func(name, purpose, username string, multiline bool, val string) error {
+		var secID string
+		if err := tx.QueryRow(ctx, `SELECT gen_random_uuid()::text`).Scan(&secID); err != nil {
+			return err
+		}
+		sealed, err := e.SecretBox.Seal([]byte(val), secretAAD(secID, r.ID, r.Account))
+		if err != nil {
+			return errors.New("could not seal the secret")
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO workflow_run_secrets
+			(id, run_id, account_id, ask_event_id, source, position, name, purpose, username, multiline, status, ciphertext, stored_by, stored_at, expires_at, created_at)
+			VALUES ($1, $2, $3, NULL, 'launch', $4, $5, $6, $7, $8, 'stored', $9, $10, $11, $12, $11)`,
+			secID, r.ID, r.Account, pos, name, purpose, username, multiline, sealed, lc.Actor, now, expires); err != nil {
+			return err
+		}
+		return e.event(ctx, tx, r, "secret_stored", nil, nil,
+			fmt.Sprintf("Stored secret %q at launch (encrypted; expires %s or when the run ends)", name, expires.UTC().Format(time.RFC3339)))
+	}
+
+	for _, slot := range lc.Slots {
+		key := strings.ToLower(slot.Name)
+		if sub, ok := byName[key]; ok {
+			used[key] = true
+			if err := sealAndInsert(slot.Name, slot.Purpose, slot.Username, slot.Multiline || sub.Multiline, sub.Value); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.Exec(ctx, `INSERT INTO workflow_run_secrets
+				(run_id, account_id, ask_event_id, source, position, name, purpose, username, multiline, status, created_at)
+				VALUES ($1, $2, NULL, 'launch', $3, $4, $5, $6, $7, 'dismissed', $8)`,
+				r.ID, r.Account, pos, slot.Name, slot.Purpose, slot.Username, slot.Multiline, now); err != nil {
+				return err
+			}
+		}
+		pos++
+	}
+	for _, sub := range lc.Submissions {
+		key := strings.ToLower(sub.Name)
+		if used[key] {
+			continue
+		}
+		if err := sealAndInsert(sub.Name, "", "", sub.Multiline, sub.Value); err != nil {
+			return err
+		}
+		pos++
+	}
+	return nil
+}
+
+type launchSecretRow struct {
+	ID          string
+	Name        string
+	Username    string
+	Status      string
+	ExpiresAt   *time.Time
+	PurgeReason string
+}
+
+func (e *Engine) loadLaunchSecretsSection(ctx context.Context, tx pgx.Tx, r run) (string, error) {
+	rows, err := tx.Query(ctx, `SELECT id::text, name, username, status, expires_at, purge_reason
+		FROM workflow_run_secrets
+		WHERE run_id = $1 AND source = 'launch'
+		ORDER BY position, id`, r.ID)
+	if err != nil {
+		return "", err
+	}
+	list, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (launchSecretRow, error) {
+		var s launchSecretRow
+		err := row.Scan(&s.ID, &s.Name, &s.Username, &s.Status, &s.ExpiresAt, &s.PurgeReason)
+		return s, err
+	})
+	if err != nil || len(list) == 0 {
+		return "", err
+	}
+	return formatLaunchSecretsSection(r.ID, r.Host, e.Now(), list), nil
+}
+
+func formatLaunchSecretsSection(runID, host string, now time.Time, list []launchSecretRow) string {
+	if len(list) == 0 {
+		return ""
+	}
+	var availLines []string
+	var unavailLines []string
+	for _, s := range list {
+		if s.Status == "stored" && s.ExpiresAt != nil && now.Before(*s.ExpiresAt) {
+			line := secretFetchLine(runID, pendingSecretRow{ID: s.ID, Name: s.Name, Username: s.Username})
+			line += fmt.Sprintf(" (expires %s)", s.ExpiresAt.UTC().Format(time.RFC3339))
+			availLines = append(availLines, line)
+		} else {
+			why := "skipped"
+			switch {
+			case s.Status == "dismissed":
+				why = "skipped"
+			case s.Status == "purged" && s.PurgeReason == "deleted":
+				why = "deleted"
+			case s.Status == "purged" && s.PurgeReason == "expired":
+				why = "expired"
+			case s.Status == "stored":
+				why = "expired"
+			case s.PurgeReason != "":
+				why = strings.ReplaceAll(s.PurgeReason, "_", " ")
+			}
+			unavailLines = append(unavailLines, fmt.Sprintf("- Not available at launch (%s): %q — ask Zach with `intelligence workflow ask --secret` if needed.", why, s.Name))
+		}
+	}
+	var b strings.Builder
+	b.WriteString("Secrets attached at launch:\n\n")
+	if len(availLines) > 0 {
+		fmt.Fprintf(&b, "Zach attached %d encrypted secret(s) for this run in Intelligence. They are fetchable only with the host key of %s (by any agent of this run there), and wiped at their expiry or when the run ends, whichever is first.\n\n%s\n\n"+
+			"Fetch a value only into the command or file that needs it, with one of these two commands: `intelligence secret env` sets it in that command's environment, and `intelligence secret get --to-file <path>` writes a 0600 file. "+
+			"Your shell's output is your transcript: never run a command that prints a value. "+
+			"Never print, echo, log, commit or paste a secret value into chat, notes, events, files in a repository or transcripts; pass it on to workers by these commands, not by value. Each fetch is recorded on the run.",
+			len(availLines), host, strings.Join(availLines, "\n"))
+	}
+	if len(unavailLines) > 0 {
+		if len(availLines) > 0 {
+			b.WriteString("\n\n")
+		}
+		b.WriteString(strings.Join(unavailLines, "\n"))
+	}
+	return b.String()
 }
 
 func hasDisallowedLineRune(s string) bool {
@@ -359,13 +586,14 @@ func (e *Engine) FetchSecret(ctx context.Context, account int64, host, runID, re
 		var (
 			sealed  []byte
 			sStatus string
+			sSource string
 			reason  string
 			expires *time.Time
 		)
-		err := tx.QueryRow(ctx, `SELECT id::text, name, status, ciphertext, expires_at, purge_reason FROM workflow_run_secrets
+		err := tx.QueryRow(ctx, `SELECT id::text, name, status, source, ciphertext, expires_at, purge_reason FROM workflow_run_secrets
 			WHERE run_id = $1 AND (id::text = $2 OR lower(name) = lower($2))
 			ORDER BY (status = 'stored') DESC, stored_at DESC NULLS LAST, created_at DESC LIMIT 1 FOR UPDATE`, runID, ref).
-			Scan(&out.ID, &out.Name, &sStatus, &sealed, &expires, &reason)
+			Scan(&out.ID, &out.Name, &sStatus, &sSource, &sealed, &expires, &reason)
 		if errors.Is(err, pgx.ErrNoRows) {
 			refusal = &Refusal{Msg: fmt.Sprintf("this run has no secret %q: ask Zach for it with `intelligence workflow ask --secret`", ref)}
 			return nil
@@ -378,7 +606,11 @@ func (e *Engine) FetchSecret(ctx context.Context, account int64, host, runID, re
 			refusal = conflict("Zach has not given %q yet", out.Name)
 			return nil
 		case "dismissed":
-			refusal = conflict("Zach replied without giving %q; ask again if it is still needed", out.Name)
+			if sSource == "launch" {
+				refusal = conflict("%q was not provided at launch; ask Zach with intelligence workflow ask --secret if it is still needed", out.Name)
+			} else {
+				refusal = conflict("Zach replied without giving %q; ask again if it is still needed", out.Name)
+			}
 			return nil
 		case "purged":
 			refusal = conflict("%q was wiped (%s); ask Zach again if it is still needed", out.Name, strings.ReplaceAll(reason, "_", " "))
@@ -488,6 +720,12 @@ func (e *Engine) RunSecretPurge(ctx context.Context) {
 		case <-tick.C:
 		}
 	}
+}
+
+// ParseSecretFlag parses a `--secret` / `--secret-slot` flag value ("<name>[: <purpose>]" or JSON
+// object with name/purpose/username/multiline). Unknown JSON fields (including "value") are refused.
+func ParseSecretFlag(raw string) (SecretRequest, error) {
+	return parseSecretFlag(raw)
 }
 
 func parseSecretFlag(raw string) (SecretRequest, error) {

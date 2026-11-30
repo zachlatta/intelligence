@@ -32,6 +32,9 @@ type ProposalRequest struct {
 	DependsOn []string `json:"dependsOn,omitempty"`
 	// DependencyCondition is "on_success" (default) or "on_any_finish".
 	DependencyCondition string `json:"dependencyCondition,omitempty"`
+	// SecretSlots declares metadata-only optional secret slots (name, purpose, username, multiline;
+	// never values) that Zach may fill when approving a run proposal.
+	SecretSlots []SecretRequest `json:"secretSlots,omitempty"`
 }
 
 // Withdraw only removes the caller's pending proposal; it never edits workflows.
@@ -110,6 +113,16 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 	}
 	if r.Operation != "run" && (len(r.DependsOn) > 0 || strings.TrimSpace(r.DependencyCondition) != "") {
 		return "", bad("dependsOn and dependencyCondition are only supported for run proposals")
+	}
+	if len(r.SecretSlots) > 0 {
+		if r.Operation != "run" {
+			return "", bad("secretSlots is only supported for run proposals")
+		}
+		var err error
+		r.SecretSlots, err = ValidateSecretSlots(r.SecretSlots)
+		if err != nil {
+			return "", err
+		}
 	}
 	if len(r.DependsOn) > 0 || strings.TrimSpace(r.DependencyCondition) != "" {
 		if _, err := normalizeDependencyCondition(r.DependencyCondition); err != nil {
@@ -251,13 +264,17 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 		}
 		b, _ := json.Marshal(before)
 		p, _ := json.Marshal(r.Workflow)
+		slotsJSON := []byte("[]")
+		if len(r.SecretSlots) > 0 {
+			slotsJSON, _ = json.Marshal(r.SecretSlots)
+		}
 		if r.ReplacesID != "" {
 			if err := e.withdrawTx(ctx, tx, account, proposer, r.ReplacesID, "Replaced: "+r.Summary); err != nil {
 				return err
 			}
 		}
-		if err := tx.QueryRow(ctx, `INSERT INTO workflow_proposals(account_id,proposer,operation,workflow_id,summary,before_state,proposed_state,created_at,expires_at,proposed_by,run_id,replaces_id,input,host,repo)
-   VALUES($1,$2,$3,NULLIF($4,'')::uuid,$5,$6,$7,$8::timestamptz,$8::timestamptz+interval '7 days',$9,$10,NULLIF($11,'')::uuid,$12,$13,$14) RETURNING id::text`, account, proposer, r.Operation, r.WorkflowID, r.Summary, b, p, e.Now(), r.ProposedBy, r.RunID, r.ReplacesID, r.Input, r.Host, r.Repo).Scan(&id); err != nil {
+		if err := tx.QueryRow(ctx, `INSERT INTO workflow_proposals(account_id,proposer,operation,workflow_id,summary,before_state,proposed_state,created_at,expires_at,proposed_by,run_id,replaces_id,input,host,repo,secret_slots)
+   VALUES($1,$2,$3,NULLIF($4,'')::uuid,$5,$6,$7,$8::timestamptz,$8::timestamptz+interval '7 days',$9,$10,NULLIF($11,'')::uuid,$12,$13,$14,$15) RETURNING id::text`, account, proposer, r.Operation, r.WorkflowID, r.Summary, b, p, e.Now(), r.ProposedBy, r.RunID, r.ReplacesID, r.Input, r.Host, r.Repo, slotsJSON).Scan(&id); err != nil {
 			return err
 		}
 		if len(deps) > 0 {
@@ -281,6 +298,12 @@ func (e *Engine) Decide(ctx context.Context, account int64, id, action string) e
 
 // DecideWithReason is Decide with an optional reason recorded when action is "reject".
 func (e *Engine) DecideWithReason(ctx context.Context, account int64, id, action, reason string) error {
+	return e.DecideWithSecrets(ctx, account, "", id, action, reason, nil)
+}
+
+// DecideWithSecrets is DecideWithReason with optional encrypted secrets attached at approval of a
+// run proposal. Secrets are only allowed when action == "approve" on an operation == "run" proposal.
+func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUsername, id, action, reason string, secrets []LaunchSecretSubmission) error {
 	if !uuidRe.MatchString(id) {
 		return ErrNotFound
 	}
@@ -294,6 +317,17 @@ func (e *Engine) DecideWithReason(ctx context.Context, account int64, id, action
 		}
 	} else if reason != "" {
 		return bad("reason is only valid when rejecting a proposal")
+	}
+	if len(secrets) > 0 && action != "approve" {
+		return bad("secrets can only be attached when approving a run proposal")
+	}
+	var err error
+	secrets, err = validateLaunchSecrets(secrets)
+	if err != nil {
+		return err
+	}
+	if len(secrets) > 0 && e.SecretBox == nil {
+		return ErrSecretsNotConfigured
 	}
 	// Approving a run proposal starts the run exactly as a direct start does, so a workflow whose
 	// project map uses treeSource needs its outline verified against Git first. That waits on the
@@ -318,22 +352,25 @@ func (e *Engine) DecideWithReason(ctx context.Context, account int64, id, action
 	}
 	ctx, flushPushes := e.CollectPushes(ctx)
 	var refusal error
-	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		// Account lock serializes proposal creates/restores and default restoration.
 		if err := lockWorkflowAccount(ctx, tx, account); err != nil {
 			return err
 		}
-		var status, operation, input, host, repo string
+		var status, operation, summary, input, host, repo string
 		var wid *string
-		var before, proposed, after []byte
+		var before, proposed, after, secretSlotsJSON []byte
 		var expired bool
-		err := tx.QueryRow(ctx, `SELECT status,workflow_id::text,before_state,proposed_state,after_state,expires_at <= $3,operation,input,host,repo
-   FROM workflow_proposals WHERE id=$1 AND account_id=$2 FOR UPDATE`, id, account, e.Now()).Scan(&status, &wid, &before, &proposed, &after, &expired, &operation, &input, &host, &repo)
+		err := tx.QueryRow(ctx, `SELECT status,workflow_id::text,before_state,proposed_state,after_state,expires_at <= $3,operation,summary,input,host,repo,secret_slots
+   FROM workflow_proposals WHERE id=$1 AND account_id=$2 FOR UPDATE`, id, account, e.Now()).Scan(&status, &wid, &before, &proposed, &after, &expired, &operation, &summary, &input, &host, &repo, &secretSlotsJSON)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
 		if err != nil {
 			return err
+		}
+		if len(secrets) > 0 && operation != "run" {
+			return bad("secrets can only be attached to run proposals")
 		}
 		set := func(s string) error {
 			_, err := tx.Exec(ctx, "UPDATE workflow_proposals SET status=$2,decided_at=$3 WHERE id=$1", id, s, e.Now())
@@ -406,7 +443,22 @@ func (e *Engine) DecideWithReason(ctx context.Context, account int64, id, action
 				}
 				repo = strings.TrimSpace(grimmRepo)
 			}
-			run, err := e.startRunWithDepsTx(ctx, tx, account, *wid, input, host, repo, time.Time{}, deps)
+			var declaredSlots []SecretRequest
+			if len(secretSlotsJSON) > 0 {
+				if err := json.Unmarshal(secretSlotsJSON, &declaredSlots); err != nil {
+					return err
+				}
+			}
+			var launch *launchSecretsContext
+			if len(declaredSlots) > 0 || len(secrets) > 0 {
+				launch = &launchSecretsContext{
+					Actor:       actorUsername,
+					Summary:     summary,
+					Slots:       declaredSlots,
+					Submissions: secrets,
+				}
+			}
+			run, err := e.startRunWithDepsAndSecretsTx(ctx, tx, account, *wid, input, host, repo, time.Time{}, deps, launch)
 			if err != nil {
 				return err
 			}

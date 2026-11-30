@@ -125,11 +125,15 @@ The hierarchy is hosts > workspaces > agents:
   times; account-isolated by RLS), `workflow_runs` (including `api_key_id`, `idempotency_key` and
   `idempotency_hash` for API-triggered runs) and
   `workflow_run_events` (what happened in each run, in order, including `api_key_id` when an API key
-  acted), `workflow_run_secrets` (the secrets an `ask` requested: name, purpose, username, status,
-  who stored each and when, when it expires or was wiped and why, and its value only as AES-256-GCM
-  ciphertext sealed with `INTELLIGENCE_SECRETS_KEY` and bound to its row, so reading it gives
-  nothing) and `workflow_run_secret_fetches` (each time an agent fetched one: which, from which host,
-  when; never the value; Temporary secrets, below), with the views
+  acted), `workflow_proposals` (including `secret_slots`: metadata-only optional secret slot
+  declarations on run proposals, never values; exposed by `workflow_proposal_status` and
+  `grimm_workflow_run_status`), `workflow_run_secrets` (temporary secrets for a run, either requested
+  on an `ask` with `source = 'ask'` and `ask_event_id` set, or attached at launch with
+  `source = 'launch'` and `ask_event_id` NULL: name, purpose, username, status, who stored each and
+  when, when it expires or was wiped and why, and its value only as AES-256-GCM ciphertext sealed
+  with `INTELLIGENCE_SECRETS_KEY` and bound to its row, so reading it gives nothing) and
+  `workflow_run_secret_fetches` (each time an agent fetched one: which, from which host, when; never
+  the value; Temporary secrets, below), with the views
   `workflow_run_step_visits` (each time a run was on a step, from its moves) and
   `workflow_run_step_times` (each step's visits and time spent, the current one to now): Workflows, below.
 - `gmail_connections` (the account's Gmail mailbox: its address, the account holder's own
@@ -165,7 +169,8 @@ The hierarchy is hosts > workspaces > agents:
 - `whats_new` (the release notes, synced from `internal/whatsnew/entries.json` when the server
   starts; the same for every account, as they hold no account's state), `whats_new_seen` (which
   entries the account has seen) and the view `whats_new_unseen` (those it has not): What's New, below.
-- `grimm_sessions`, `grimm_managers`, `grimm_workers`, `grimm_messages` (the thread and the bus),
+- `grimm_sessions`, `grimm_managers`, `grimm_workers`, `grimm_messages` (the thread and the bus,
+  with `reply_to` for bus threads), `grimm_bus_reads` (per-reader bus read cursors),
   `grimm_directives`, `grimm_directive_deliveries`, `grimm_wakeups`, `grimm_events`,
   `grimm_workflow_runs`, `grimm_workflow_attachments` and `grimm_workflow_prefills`, with the
   views `grimm_agents`, `grimm_session_status`, `grimm_worker_status`, `grimm_thread`,
@@ -928,7 +933,12 @@ directory is refused (400), or fails a dependent run at start; mapped-project wo
 **Dependencies.** A run or run proposal can wait on other runs or run proposals of the account:
 `"dependsOn"` (UUIDs) and `"dependencyCondition"` (`on_success`, the default, or `on_any_finish`)
 on `POST /api/workflow-runs` or `POST /api/workflow-proposals`, or repeatable `--after <id or
-prefix>` with `--after-condition` on `intelligence grimm ctl workflow request`. Chains and fan-in
+prefix>` with `--after-condition` on `intelligence grimm ctl workflow request`. Run proposals can
+also declare optional launch-secret slot metadata (never values) with `"secretSlots"` on
+`POST /api/workflow-proposals` (and MCP `propose_mutation`) or repeatable `--secret-slot
+"<name>[: <purpose>]"` and `--multiline-secret-slot "<name>[: <purpose>]"` (or JSON
+`{"name","purpose","username","multiline"}`) on `intelligence grimm ctl workflow request` (Temporary
+secrets, below). Chains and fan-in
 are allowed; a cycle is refused (400). The edges are `workflow_run_dependencies` and
 `workflow_proposal_dependencies`; `workflow_run_dependency_status` and
 `workflow_proposal_dependency_status` read each one's target and its `state` (`waiting`,
@@ -1104,9 +1114,32 @@ this: the variants follow at the source's next save.
 
 #### Temporary secrets
 
-When a run needs a password or an API key from Zach, the orchestrator asks with `--secret`. The
-ask shows a password field for each (`autocomplete="new-password"`, with Show/Hide), and Zach
-stores them all with one button, with or without a note; a plain reply instead dismisses them.
+When a run needs a password or an API key from Zach, he can attach it either at launch or in-run
+when the orchestrator asks with `--secret`.
+
+**At launch.** Run proposals may declare optional secret slot metadata (up to 10 slots: `name`,
+`purpose`, `username`, `multiline`; never values) via `secretSlots` on `POST /api/workflow-proposals`
+/ MCP `propose_mutation` or repeatable `--secret-slot` / `--multiline-secret-slot` on
+`intelligence grimm ctl workflow request` (`workflow_proposals.secret_slots`, projected on
+`workflow_proposal_status` and `grimm_workflow_run_status`). On the proposal review page
+(`/workflow-proposals/{id}`), declared slots render as optional masked fields (`autocomplete="new-password"`,
+with Show/Hide) above **Approve run**, alongside **+ Add secret** for ad-hoc launch secrets; both
+manual start forms (`/workflows` New task composer and `/workflows/{id}` Run modal) also offer
+**+ Add secret**. Approving (`POST /api/workflow-proposals/{id}/approve`) or starting directly
+(`POST /api/workflow-runs`, browser-session only, `Cache-Control: no-store`) with `secrets` seals
+each supplied value atomically into `workflow_run_secrets` with `source = 'launch'` and
+`ask_event_id = NULL` (emitting `secret_stored`), refuses any value ≥ 6 characters that also appears
+in `input`, `summary` or secret metadata, and records unfilled declared slots as `source = 'launch'`,
+`status = 'dismissed'`. When the orchestrator starts, only `OrchestratorPrompt` (never the project
+finder's `ProjectPrompt`) receives fetch commands for stored launch secrets and a fallback note for
+skipped, deleted or expired ones. Fetching an unfilled launch slot returns 409 prompting
+`intelligence workflow ask --secret`; if the orchestrator later asks for the same name and Zach
+fills it, the new `source = 'ask'` row resolves cleanly. Launch secrets are never inherited by
+retries (`RetryRun`) or `--after` dependent runs.
+
+**In-run asks.** When the orchestrator asks with `--secret`, the ask shows a password field for each
+(`autocomplete="new-password"`, with Show/Hide), and Zach stores them all with one button, with or
+without a note; a plain reply instead dismisses them.
 
 - Storing (`POST /api/workflow-runs/{id}/secrets`) seals every value with AES-256-GCM under
   `INTELLIGENCE_SECRETS_KEY` (a fresh nonce each; the additional data is the secret's id, run and
@@ -1877,15 +1910,20 @@ redeploy or a restart loses nothing.
   (rate-limited, refused at a sign-off) and cancel need the active steer; Grimm never approves,
   denies, answers asks or signs off. A Grimm session's phone gets one push for a linked or
   steered run's ask (Grimm's own); the board's push leaves that phone out until the link is released.
-- **The bus**: `intelligence grimm bus post --to <name|grimm|all> [--kind chat|handoff|question|blocker|result]`
+- **The bus**: `intelligence grimm bus post [--to <name|grimm|all>] [--reply #N] [--kind chat|handoff|question|blocker|result]`
   posts as the calling agent (its `PASEO_AGENT_ID`, which must be an agent of an active session of
-  the account on the host whose key made the call). `question` and `blocker` wake `grimm` (or a
-  parent worker) immediately without debounce; `handoff` requires `--to <worker>` (refused for
-  `grimm` or `all`) and goes straight into that worker's session; `chat --to all` wakes nobody.
-  A message to a worker goes straight into its session; one to `grimm` wakes the manager. This keeps
-  each agent to its own name and role; it is not a wall between the agents of one host, as each of
-  them can read the host's key and name another agent (the trust `intelligence workflow` gives a
-  run's agents). The host's key is the boundary.
+  the account on the host whose key made the call). `--reply #N` links a post to a parent bus
+  message (`grimm_messages.reply_to`; `--to` defaults to the parent's sender) and `bus thread #N`
+  prints the full thread (root and all descendants, chronological). Each reader (`grimm` or a
+  worker) keeps a read cursor in `grimm_bus_reads`: `bus read [--limit N] [--mine] [--unread]`
+  shows unread messages first and advances the reader's cursor to the highest message shown. The
+  manager's wakeup also lists open bus `question` posts that nobody has replied to yet. `question`
+  and `blocker` wake `grimm` (or a parent worker) immediately without debounce; `handoff` requires
+  `--to <worker>` (refused for `grimm` or `all`) and goes straight into that worker's session;
+  `chat --to all` wakes nobody. A message to a worker goes straight into its session; one to `grimm`
+  wakes the manager. This keeps each agent to its own name and role; it is not a wall between the
+  agents of one host, as each of them can read the host's key and name another agent (the trust
+  `intelligence workflow` gives a run's agents). The host's key is the boundary.
 - **Results**: a worker posts its result once, `bus post --to grimm --kind result --summary "<one
   line>" --artifact PATH[@commit]...`. The row keeps the full body; `grimm_messages.data` keeps
   `summary` and `artifacts` (`[{path, commit}]`). The manager's wakeup carries the summary, the
