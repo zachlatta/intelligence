@@ -8,54 +8,120 @@
 // - Submit requested secrets: POST /api/workflow-runs/{run_id}/secrets (password inputs only; never in transcript)
 // - Approve / Deny a Grimm session's request to steer a run: POST /api/grimm/sessions/{id}/run-links/{link_id}/approve|deny
 // Rows are keyed by item_key: the proposal id, else the run id (a tracked or attached run without a proposal).
-"use strict";
-(() => {
-const runsByProposal = new Map();   // item key -> row of grimm_session_workflow_items
-const steerItemsByLink = new Map(); // link_id -> thread item (workflow_steer)
-const steerState = new Map();       // scope key -> { busy, error }
+
+import type {
+  GrimmMessageAttachment,
+  GrimmProposalPrefill,
+  GrimmThreadItem,
+  GrimmThreadItemData,
+  GrimmWorkflowItem,
+  GrimmWorkflowStep,
+} from "./grimm/types";
+
+interface SteerActionState {
+  busy?: string;
+  error?: string;
+}
+
+interface EditState {
+  open: boolean;
+  summary?: string;
+  input?: string;
+  repo?: string;
+  host?: string;
+  saving?: boolean;
+  error?: string;
+  actionError?: string;
+}
+
+interface DenyState {
+  open: boolean;
+  reason: string;
+  sending: boolean;
+  error: string;
+}
+
+interface ReplyState {
+  draft: string;
+  touched: boolean;
+  prefillId: string;
+  sending: boolean;
+  error: string;
+}
+
+interface HostCatalog {
+  hosts: string[];
+  reposByHost: Map<string, string[]>;
+}
+
+interface AskRenderOptions {
+  compact?: boolean;
+  tray?: boolean;
+}
+
+interface ProposalRenderOptions {
+  inputPreviewHTML?: string;
+  editRows?: number;
+}
+
+interface InlineItemRenderOptions {
+  compact?: boolean;
+  tray?: boolean;
+  note?: string;
+}
+
+const runsByProposal = new Map<string, GrimmWorkflowItem>();   // item key -> row of grimm_session_workflow_items
+const steerItemsByLink = new Map<string, GrimmThreadItem>();   // link_id -> thread item (workflow_steer)
+const steerState = new Map<string, SteerActionState>();        // scope key -> { busy, error }
 
 // dataKey is a thread card's item key (proposal id, else run id), as itemKey is a row's.
-function dataKey(data) {
+function dataKey(data: GrimmThreadItemData | null | undefined): string {
   if (!data) return "";
   return data.itemKey || data.proposalId || data.runId || "";
 }
 
-function isSteerPending(r) {
+function isSteerPending(r: GrimmWorkflowItem | null | undefined): boolean {
   return !!(r && r.mode === "steer" && r.link_status === "pending");
 }
 
 // isReleased: the session untracked the run (a run it requested keeps its row, read-only).
-function isReleased(r) {
+function isReleased(r: GrimmWorkflowItem | null | undefined): boolean {
   return !!(r && r.link_status === "released");
 }
-const editState = new Map();   // proposal_id -> { open, summary, input, repo, host, saving, error, actionError }
-const denyState = new Map();   // proposal_id -> { open, reason, sending, error }
-const replyState = new Map();  // key -> { draft, touched, prefillId, sending, error } (NEVER holds secret values)
-const busyState = new Map();   // proposal_id -> string ("Approving…", "Denying…", "Applying…")
-const expandedInputs = new Set();
 
-let hostCatalog = null;        // { hosts: string[], reposByHost: Map<string, string[]> }
-let hostCatalogPromise = null;
+const editState = new Map<string, EditState>();   // proposal_id -> { open, summary, input, repo, host, saving, error, actionError }
+const denyState = new Map<string, DenyState>();   // proposal_id -> { open, reason, sending, error }
+const replyState = new Map<string, ReplyState>(); // key -> { draft, touched, prefillId, sending, error } (NEVER holds secret values)
+const busyState = new Map<string, string>();      // proposal_id -> string ("Approving…", "Denying…", "Applying…")
+const expandedInputs = new Set<string>();
 
-function esc(s) {
-  return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+let hostCatalog: HostCatalog | null = null;       // { hosts: string[], reposByHost: Map<string, string[]> }
+let hostCatalogPromise: Promise<HostCatalog> | null = null;
+
+const escMap: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+function esc(s: unknown): string {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => escMap[c] ?? c);
 }
 
-function sessionID() {
+function errMsg(e: unknown): string {
+  return e instanceof Error ? e.message : String(e ?? "");
+}
+
+function sessionID(): string {
   const root = document.getElementById("grimm");
   return root ? root.dataset.session || "" : "";
 }
 
-function secretsConfigured() {
+function secretsConfigured(): boolean {
   const root = document.getElementById("grimm");
   return !root || root.dataset.secretsConfigured !== "false";
 }
 
-function shortTime(iso) {
+function shortTime(iso: string | undefined): string {
   return iso ? new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
 }
 
-function renderMarkdown(text) {
+function renderMarkdown(text: string): string {
   if (!text) return "";
   if (typeof window.grimmMd === "function") {
     return `<div class="gw-md">${window.grimmMd(text)}</div>`;
@@ -63,30 +129,32 @@ function renderMarkdown(text) {
   return `<pre class="gw-callout-note">${esc(text)}</pre>`;
 }
 
-function extractRepoPrefix(input) {
+function extractRepoPrefix(input: string | undefined): string {
   const lines = String(input || "").trim().split("\n");
-  if (lines.length && /^repo:/i.test(lines[0].trim())) {
-    return lines[0].trim().slice(5).trim();
+  const first = lines[0];
+  if (first !== undefined && /^repo:/i.test(first.trim())) {
+    return first.trim().slice(5).trim();
   }
   return "";
 }
 
-function stripRepoPrefix(input) {
+function stripRepoPrefix(input: string | undefined): string {
   const lines = String(input || "").trim().split("\n");
-  if (lines.length && /^repo:/i.test(lines[0].trim())) {
+  const first = lines[0];
+  if (first !== undefined && /^repo:/i.test(first.trim())) {
     return lines.slice(1).join("\n").trim();
   }
   return String(input || "").trim();
 }
 
-function shortRepo(repo) {
+function shortRepo(repo: string | undefined): string {
   const s = String(repo || "").trim().replace(/\/+$/, "");
   if (!s) return "";
   const parts = s.split("/");
   return parts.length > 2 ? "…/" + parts.slice(-2).join("/") : s;
 }
 
-async function requestJSON(method, path, body) {
+async function requestJSON(method: string, path: string, body: unknown): Promise<Record<string, unknown>> {
   const r = await fetch(path, {
     method,
     headers: { "Content-Type": "application/json" },
@@ -97,42 +165,53 @@ async function requestJSON(method, path, body) {
     throw new Error("signed out");
   }
   const text = await r.text();
-  let data = {};
-  try { data = text ? JSON.parse(text) : {}; } catch (_) { data = { error: text }; }
-  if (!r.ok) throw new Error(data.error || data.message || `${r.status} ${r.statusText}`);
+  let data: Record<string, unknown> = {};
+  try {
+    data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  } catch (_) {
+    data = { error: text };
+  }
+  if (!r.ok) {
+    const msg = (typeof data.error === "string" && data.error)
+      || (typeof data.message === "string" && data.message)
+      || `${r.status} ${r.statusText}`;
+    throw new Error(msg);
+  }
   return data;
 }
 
-function postJSON(path, body) {
+function postJSON(path: string, body: unknown): Promise<Record<string, unknown>> {
   return requestJSON("POST", path, body);
 }
 
-async function querySQL(sql) {
+async function querySQL(sql: string): Promise<unknown[]> {
   const data = await postJSON("/api/sql", { query: sql });
   return Array.isArray(data.rows) ? data.rows : [];
 }
 
-function loadHostCatalog() {
+function loadHostCatalog(): Promise<HostCatalog> {
   if (hostCatalog) return Promise.resolve(hostCatalog);
   if (hostCatalogPromise) return hostCatalogPromise;
   hostCatalogPromise = (async () => {
-    const hosts = [];
-    const reposByHost = new Map();
+    const hosts: string[] = [];
+    const reposByHost = new Map<string, string[]>();
     try {
       const [hRows, rRows] = await Promise.all([
         querySQL("SELECT name FROM host_status ORDER BY name"),
         querySQL("SELECT host, directory FROM host_repositories ORDER BY host, directory"),
       ]);
       for (const row of hRows) {
-        const h = Array.isArray(row) ? row[0] : row && row.name;
+        const h = Array.isArray(row) ? row[0] : (row as Record<string, unknown> | null)?.name;
         if (h) hosts.push(String(h));
       }
       for (const row of rRows) {
-        const h = Array.isArray(row) ? row[0] : row && row.host;
-        const d = Array.isArray(row) ? row[1] : row && row.directory;
+        const h = Array.isArray(row) ? row[0] : (row as Record<string, unknown> | null)?.host;
+        const d = Array.isArray(row) ? row[1] : (row as Record<string, unknown> | null)?.directory;
         if (h && d) {
-          if (!reposByHost.has(h)) reposByHost.set(h, []);
-          reposByHost.get(h).push(String(d));
+          const hs = String(h);
+          const list = reposByHost.get(hs);
+          if (list) list.push(String(d));
+          else reposByHost.set(hs, [String(d)]);
         }
       }
     } catch (_) {
@@ -144,7 +223,7 @@ function loadHostCatalog() {
   return hostCatalogPromise;
 }
 
-function statusMeta(r, compact) {
+function statusMeta(r: GrimmWorkflowItem | null | undefined, compact?: boolean): { cls: string; label: string } {
   if (!r) return { cls: "pending", label: "Pending approval" };
   if (r.run_id && r.run_status) {
     if (r.run_status === "running" && r.sent_back) {
@@ -156,7 +235,7 @@ function statusMeta(r, compact) {
       if (ak === "secret") return { cls: "waiting", label: "Waiting on Zach · secret" };
       return { cls: "waiting", label: "Waiting on Zach" };
     }
-    const map = {
+    const map: Record<string, [string, string]> = {
       waiting_dependency: ["queued", "Waiting on dep"],
       dependency_blocked: ["error", "Blocked on dep"],
       queued: ["queued", "Queued"],
@@ -168,10 +247,10 @@ function statusMeta(r, compact) {
       failed: ["error", "Failed"],
       canceled: ["muted", "Canceled"],
     };
-    const m = map[r.run_status] || ["muted", r.run_status];
-    return { cls: m[0], label: m[1] };
+    const m = map[r.run_status];
+    return m ? { cls: m[0], label: m[1] } : { cls: "muted", label: r.run_status };
   }
-  const pmap = {
+  const pmap: Record<string, [string, string]> = {
     pending: ["pending", "Pending approval"],
     applied: ["running", "Approved"],
     rejected: ["muted", "Denied"],
@@ -179,24 +258,34 @@ function statusMeta(r, compact) {
     expired: ["muted", "Expired"],
     stale: ["warn", compact ? "Stale" : "Stale (workflow changed)"],
   };
-  const m = pmap[r.proposal_status] || ["muted", r.proposal_status || "Pending"];
-  return { cls: m[0], label: m[1] };
+  const m = r.proposal_status ? pmap[r.proposal_status] : undefined;
+  return m ? { cls: m[0], label: m[1] } : { cls: "muted", label: r.proposal_status || "Pending" };
 }
 
-function stepBadge(s) {
+function stepBadge(s: GrimmWorkflowStep): string {
   const cls = `gw-step gw-step-${esc(s.outcome || "pending")}` + (s.kind === "gate" || s.kind === "signoff" ? " gw-step-gate" : "");
-  const icon = { passed: "✓", skipped: "–", current: "●", waiting: "?", failed: "✕", stalled: "!", canceled: "×", pending: "○" }[s.outcome] || "○";
+  const icons: Record<string, string> = {
+    passed: "✓",
+    skipped: "–",
+    current: "●",
+    waiting: "?",
+    failed: "✕",
+    stalled: "!",
+    canceled: "×",
+    pending: "○",
+  };
+  const icon = (s.outcome ? icons[s.outcome] : undefined) || "○";
   const kindTag = s.kind === "gate" ? "gate" : s.kind === "signoff" ? "sign-off" : "";
   return `<span class="${cls}" title="${esc(s.title)}${kindTag ? " (" + kindTag + ")" : ""}: ${esc(s.outcome)}"><i>${icon}</i>${esc(s.title || s.id)}${kindTag ? `<small>${kindTag}</small>` : ""}</span>`;
 }
 
-function guidanceKindLabel(kind) {
+function guidanceKindLabel(kind: string | undefined): string {
   if (kind === "reply") return "Grimm reply";
   if (kind === "cancel") return "Canceled via Grimm";
   return "Grimm input";
 }
 
-function recommendationLabel(rec) {
+function recommendationLabel(rec: string | undefined): string {
   if (rec === "approve") return "Recommends: Approve";
   if (rec === "send_back") return "Recommends: Send back";
   if (rec === "deny") return "Recommends: Deny";
@@ -204,7 +293,7 @@ function recommendationLabel(rec) {
   return "";
 }
 
-function syncAskPrefillState(key, r) {
+function syncAskPrefillState(key: string, r: GrimmWorkflowItem): ReplyState {
   const pf = r && r.ask_prefill;
   let rp = replyState.get(key);
   if (!rp) {
@@ -220,7 +309,7 @@ function syncAskPrefillState(key, r) {
   return rp;
 }
 
-function renderAskBlock(r, key, opts) {
+function renderAskBlock(r: GrimmWorkflowItem, key: string, opts?: AskRenderOptions): string {
   const askKind = r.ask_kind || (r.require_human_signoff || r.step_kind === "signoff" ? "signoff" : "clarification");
   const isSignoff = askKind === "signoff" || !!r.require_human_signoff || r.step_kind === "signoff";
   const pendingSecrets = Array.isArray(r.pending_secrets) ? r.pending_secrets : [];
@@ -334,9 +423,10 @@ function renderAskBlock(r, key, opts) {
   return html;
 }
 
-function wireAskBlock(container, r, key, rerender) {
+function wireAskBlock(container: Element | null, r: GrimmWorkflowItem | null | undefined, key: string, rerender: () => void): void {
   if (!container || !r || !r.run_id) return;
-  const replyArea = container.querySelector(".gw-reply-area");
+  const runId = r.run_id;
+  const replyArea = container.querySelector<HTMLTextAreaElement>(".gw-reply-area");
   if (replyArea) {
     replyArea.addEventListener("input", () => {
       const cur = replyState.get(key) || { draft: "", touched: false, prefillId: "", sending: false, error: "" };
@@ -344,16 +434,17 @@ function wireAskBlock(container, r, key, rerender) {
     });
   }
 
-  const useDraftBtn = container.querySelector(".gw-use-ask-prefill");
+  const useDraftBtn = container.querySelector<HTMLButtonElement>(".gw-use-ask-prefill");
   if (useDraftBtn && r.ask_prefill) {
+    const pf = r.ask_prefill;
     useDraftBtn.addEventListener("click", () => {
-      const cur = replyState.get(key) || { draft: "", touched: false, prefillId: r.ask_prefill.id, sending: false, error: "" };
-      replyState.set(key, { ...cur, draft: r.ask_prefill.reply_text || "", touched: false, error: "" });
+      const cur = replyState.get(key) || { draft: "", touched: false, prefillId: pf.id, sending: false, error: "" };
+      replyState.set(key, { ...cur, draft: pf.reply_text || "", touched: false, error: "" });
       rerender();
     });
   }
 
-  const dismissBtn = container.querySelector(".gw-dismiss-prefill");
+  const dismissBtn = container.querySelector<HTMLButtonElement>(".gw-dismiss-prefill");
   if (dismissBtn) {
     dismissBtn.addEventListener("click", async () => {
       const pfid = dismissBtn.dataset.prefillId || "";
@@ -363,13 +454,13 @@ function wireAskBlock(container, r, key, rerender) {
         if (r.ask_prefill && r.ask_prefill.id === pfid) r.ask_prefill = null;
       } catch (e) {
         const cur = replyState.get(key) || { draft: "", touched: false, prefillId: "", sending: false, error: "" };
-        replyState.set(key, { ...cur, error: e.message });
+        replyState.set(key, { ...cur, error: errMsg(e) });
       }
       rerender();
     });
   }
 
-  for (const toggleBtn of container.querySelectorAll(".gw-toggle-secret")) {
+  for (const toggleBtn of container.querySelectorAll<HTMLButtonElement>(".gw-toggle-secret")) {
     toggleBtn.addEventListener("click", () => {
       const target = document.getElementById(toggleBtn.dataset.secretTarget || "");
       if (!target) return;
@@ -377,18 +468,19 @@ function wireAskBlock(container, r, key, rerender) {
         const masked = target.classList.toggle("masked");
         toggleBtn.textContent = masked ? "Show" : "Hide";
       } else {
-        const hidden = target.type === "password";
-        target.type = hidden ? "text" : "password";
+        const inputEl = target as HTMLInputElement;
+        const hidden = inputEl.type === "password";
+        inputEl.type = hidden ? "text" : "password";
         toggleBtn.textContent = hidden ? "Hide" : "Show";
       }
     });
   }
 
-  for (const secBtn of container.querySelectorAll(".gw-secret-submit")) {
+  for (const secBtn of container.querySelectorAll<HTMLButtonElement>(".gw-secret-submit")) {
     secBtn.addEventListener("click", async () => {
       const approve = secBtn.dataset.approve === "true";
-      const inputs = [...container.querySelectorAll(".gw-secret-input")];
-      const secrets = [];
+      const inputs = [...container.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(".gw-secret-input")];
+      const secrets: { id: string | undefined; value: string }[] = [];
       for (const inp of inputs) {
         const val = inp.value;
         if (!val) {
@@ -403,18 +495,18 @@ function wireAskBlock(container, r, key, rerender) {
       const cur = replyState.get(key) || { draft: note, touched: true, prefillId: "", sending: false, error: "" };
       replyState.set(key, { ...cur, draft: note, sending: true, error: "" });
       try {
-        await postJSON(`/api/workflow-runs/${encodeURIComponent(r.run_id)}/secrets`, { secrets, text: note, approve });
+        await postJSON(`/api/workflow-runs/${encodeURIComponent(runId)}/secrets`, { secrets, text: note, approve });
         // Wipe secret DOM inputs immediately.
         for (const inp of inputs) inp.value = "";
         replyState.delete(key);
       } catch (e) {
-        replyState.set(key, { ...cur, draft: note, sending: false, error: e.message });
+        replyState.set(key, { ...cur, draft: note, sending: false, error: errMsg(e) });
       }
       rerender();
     });
   }
 
-  for (const sendBtn of container.querySelectorAll(".gw-reply-send")) {
+  for (const sendBtn of container.querySelectorAll<HTMLButtonElement>(".gw-reply-send")) {
     sendBtn.addEventListener("click", async () => {
       const approve = sendBtn.dataset.approve === "true";
       const sendBack = sendBtn.dataset.sendBack === "true";
@@ -434,17 +526,17 @@ function wireAskBlock(container, r, key, rerender) {
       replyState.set(key, { ...cur, draft: val, sending: true, error: "" });
       rerender();
       try {
-        await postJSON(`/api/workflow-runs/${encodeURIComponent(r.run_id)}/reply`, { text: val, approve });
+        await postJSON(`/api/workflow-runs/${encodeURIComponent(runId)}/reply`, { text: val, approve });
         replyState.delete(key);
       } catch (e) {
-        replyState.set(key, { ...cur, draft: val, sending: false, error: e.message });
+        replyState.set(key, { ...cur, draft: val, sending: false, error: errMsg(e) });
       }
       rerender();
     });
   }
 }
 
-function populateCard(node, it, r) {
+function populateCard(node: HTMLElement, it: GrimmThreadItem | null | undefined, r: GrimmWorkflowItem | undefined): void {
   const data = (it && it.data) || {};
   const pid = (r && r.proposal_id) || data.proposalId || "";
   const wfName = (r && r.workflow_name) || data.workflowName || "Workflow";
@@ -456,7 +548,7 @@ function populateCard(node, it, r) {
   const ed = editState.get(pid);
   const isPending = !r || r.proposal_status === "pending";
   const pf = isPending && r && r.proposal_prefill && r.proposal_prefill.id ? r.proposal_prefill : null;
-  const propModel = { proposal_id: pid, host, repo, summary, input, proposal_prefill: pf };
+  const propModel: GrimmWorkflowItem = { proposal_id: pid, host, repo, summary, input, proposal_prefill: pf };
 
   node.className = `gw-card gw-st-${st.cls}`;
   node.dataset.proposalId = pid;
@@ -491,11 +583,13 @@ function populateCard(node, it, r) {
       bodyHTML += `<div class="gw-callout gw-callout-info"><b>Denied:</b> ${esc(r.reject_reason)}</div>`;
     }
     if (r && r.run_id) {
-      if (r.step_count > 0 && r.run_step >= 0) {
-        const idx = Math.min(r.run_step + 1, r.step_count);
+      if ((r.step_count ?? 0) > 0 && (r.run_step ?? -1) >= 0) {
+        const stepCount = r.step_count ?? 0;
+        const runStep = r.run_step ?? 0;
+        const idx = Math.min(runStep + 1, stepCount);
         const kindSuffix = r.step_kind && r.step_kind !== "step" ? ` · ${r.step_kind === "signoff" ? "sign-off" : r.step_kind}` : "";
         bodyHTML += `<div class="gw-progress">
-          <span class="gw-step-now">Step ${idx}/${r.step_count}: <b>${esc(r.step_title || r.step_id)}</b>${esc(kindSuffix)}</span>
+          <span class="gw-step-now">Step ${idx}/${stepCount}: <b>${esc(r.step_title || r.step_id)}</b>${esc(kindSuffix)}</span>
           ${r.run_updated_at ? `<span class="gw-time">${esc(shortTime(r.run_updated_at))}</span>` : ""}
         </div>`;
       }
@@ -563,7 +657,7 @@ function populateCard(node, it, r) {
       <div class="gw-links">${links}</div>
     </div>`;
 
-  const rerender = () => populateCard(node, it, runsByProposal.get(pid) || r);
+  const rerender = (): void => populateCard(node, it, runsByProposal.get(pid) || r);
 
   const moreBtn = node.querySelector(".gw-more");
   if (moreBtn) {
@@ -582,43 +676,43 @@ function populateCard(node, it, r) {
   }
 }
 
-const threadItemsByProposal = new Map();
-const askItemsByKey = new Map();
-const attachItemsByKey = new Map();
-const msgTextById = new Map();
-const msgAttachmentsById = new Map(); // itemId -> [{ proposalId, note }]
+const threadItemsByProposal = new Map<string, GrimmThreadItem>();
+const askItemsByKey = new Map<string, GrimmThreadItem>();
+const attachItemsByKey = new Map<string, GrimmThreadItem>();
+const msgTextById = new Map<string, string>();
+const msgAttachmentsById = new Map<string, GrimmMessageAttachment[]>(); // itemId -> [{ proposalId, note }]
 let trayCollapsed = false;
 let trayUserToggled = false;
 
-function isPhoneViewport() {
+function isPhoneViewport(): boolean {
   return typeof window.matchMedia === "function" && window.matchMedia("(max-width: 720px)").matches;
 }
 
-function itemKey(r) {
+function itemKey(r: GrimmWorkflowItem | null | undefined): string {
   if (!r) return "";
   return r.item_key || r.proposal_id || r.run_id || "";
 }
 
-function setMessageAttachments(itemId, list) {
+function setMessageAttachments(itemId: string, list: GrimmMessageAttachment[]): void {
   if (!itemId) return;
   const cleaned = Array.isArray(list) ? list.filter((x) => x && (x.itemKey || x.proposalId || x.runId)) : [];
   if (cleaned.length) msgAttachmentsById.set(itemId, cleaned);
   else msgAttachmentsById.delete(itemId);
 }
 
-function isSessionArchived() {
+function isSessionArchived(): boolean {
   const root = document.getElementById("grimm");
   return !!(root && root.dataset.status === "archived");
 }
 
-function isNeedsYou(r) {
+function isNeedsYou(r: GrimmWorkflowItem | null | undefined): boolean {
   if (!r || !itemKey(r) || isReleased(r)) return false;
   if (isSteerPending(r)) return true;
   if (r.run_id) return r.run_status === "waiting";
   return r.proposal_status === "pending";
 }
 
-function needsYouRank(r) {
+function needsYouRank(r: GrimmWorkflowItem): number {
   if (isSteerPending(r)) return 3;
   if (r.run_id && r.run_status === "waiting") {
     const ak = r.ask_kind || (r.require_human_signoff || r.step_kind === "signoff" ? "signoff" : "clarification");
@@ -629,25 +723,25 @@ function needsYouRank(r) {
   return 3;
 }
 
-function isHexChar(ch) {
+function isHexChar(ch: string | undefined): boolean {
   return !!ch && /[0-9a-f]/i.test(ch);
 }
 
 // findMentionedPending returns session-linked pending proposals or waiting runs explicitly
 // referenced by UUID or >=8-char hex prefix in text. Never guesses from loose prose.
-function findMentionedPending(text) {
+function findMentionedPending(text?: string): GrimmWorkflowItem[] {
   const src = String(text || "");
   if (!src) return [];
-  const pending = [];
+  const pending: GrimmWorkflowItem[] = [];
   for (const r of runsByProposal.values()) {
     if (isNeedsYou(r)) pending.push(r);
   }
   if (!pending.length) return [];
 
   const re = /[0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?|[0-9a-f]{8,32}/gi;
-  const matched = [];
-  const seen = new Set();
-  let m;
+  const matched: GrimmWorkflowItem[] = [];
+  const seen = new Set<string>();
+  let m: RegExpExecArray | null;
   while ((m = re.exec(src)) !== null) {
     const start = m.index;
     const end = start + m[0].length;
@@ -668,8 +762,8 @@ function findMentionedPending(text) {
   return matched;
 }
 
-function renderProposalInlineBlock(r, scopeKey, opts) {
-  const pid = r.proposal_id;
+function renderProposalInlineBlock(r: GrimmWorkflowItem, scopeKey: string, opts?: ProposalRenderOptions): string {
+  const pid = r.proposal_id || "";
   const host = r.host || "";
   const input = r.input || "";
   const repo = r.repo || extractRepoPrefix(input);
@@ -688,7 +782,7 @@ function renderProposalInlineBlock(r, scopeKey, opts) {
   }
   if (pf && !(ed && ed.open)) {
     const recText = recommendationLabel(pf.recommendation);
-    const changes = [];
+    const changes: string[] = [];
     if (pf.summary) changes.push(`<div><b>Summary:</b> ${esc(pf.summary)}</div>`);
     if (pf.host) changes.push(`<div><b>Host:</b> <code>${esc(pf.host)}</code></div>`);
     if (pf.repo) changes.push(`<div><b>Repo:</b> <code>${esc(pf.repo)}</code></div>`);
@@ -708,7 +802,7 @@ function renderProposalInlineBlock(r, scopeKey, opts) {
     </div>`;
   }
   if (ed && ed.open) {
-    const hosts = [...new Set([...(hostCatalog ? hostCatalog.hosts : []), host, ed.host].filter(Boolean))];
+    const hosts = [...new Set([...(hostCatalog ? hostCatalog.hosts : []), host, ed.host].filter((h): h is string => Boolean(h)))];
     const curHost = ed.host || host;
     const repos = (hostCatalog && hostCatalog.reposByHost.get(curHost)) || [];
     const listId = `gw-repos-${esc(scopeKey)}`;
@@ -770,7 +864,7 @@ function renderProposalInlineBlock(r, scopeKey, opts) {
   return html;
 }
 
-function wireProposalInlineBlock(container, r, scopeKey, rerender) {
+function wireProposalInlineBlock(container: Element | null, r: GrimmWorkflowItem | null | undefined, scopeKey: string, rerender: () => void): void {
   if (!container || !r || !r.proposal_id) return;
   const pid = r.proposal_id;
   const host = r.host || "";
@@ -789,7 +883,7 @@ function wireProposalInlineBlock(container, r, scopeKey, rerender) {
       try {
         await postJSON(`/api/workflow-proposals/${encodeURIComponent(pid)}/approve`, {});
       } catch (e) {
-        editState.set(scopeKey, { open: false, actionError: e.message });
+        editState.set(scopeKey, { open: false, actionError: errMsg(e) });
       } finally {
         busyState.delete(pid);
         rerender();
@@ -802,12 +896,12 @@ function wireProposalInlineBlock(container, r, scopeKey, rerender) {
     rejBtn.addEventListener("click", () => {
       denyState.set(scopeKey, { open: true, reason: "", sending: false, error: "" });
       rerender();
-      const inp = container.querySelector(".gw-deny-reason");
+      const inp = container.querySelector<HTMLInputElement>(".gw-deny-reason");
       if (inp) inp.focus();
     });
   }
 
-  const denyInput = container.querySelector(".gw-deny-reason");
+  const denyInput = container.querySelector<HTMLInputElement>(".gw-deny-reason");
   if (denyInput) {
     denyInput.addEventListener("input", () => {
       const cur = denyState.get(scopeKey) || { open: true, reason: "", sending: false, error: "" };
@@ -833,13 +927,13 @@ function wireProposalInlineBlock(container, r, scopeKey, rerender) {
         await postJSON(`/api/workflow-proposals/${encodeURIComponent(pid)}/reject`, reason ? { reason } : {});
         denyState.delete(scopeKey);
       } catch (e) {
-        denyState.set(scopeKey, { open: true, reason, sending: false, error: e.message });
+        denyState.set(scopeKey, { open: true, reason, sending: false, error: errMsg(e) });
       }
       rerender();
     });
   }
 
-  const openEditor = (seed) => {
+  const openEditor = (seed: GrimmProposalPrefill | null): void => {
     denyState.delete(scopeKey);
     editState.set(scopeKey, {
       open: true,
@@ -854,7 +948,7 @@ function wireProposalInlineBlock(container, r, scopeKey, rerender) {
     loadHostCatalog().then(() => {
       if (editState.get(scopeKey)?.open) rerender();
     });
-    const ta = container.querySelector(".gw-edit-area");
+    const ta = container.querySelector<HTMLTextAreaElement>(".gw-edit-area");
     if (ta) ta.focus();
   };
 
@@ -886,7 +980,7 @@ function wireProposalInlineBlock(container, r, scopeKey, rerender) {
           cur.proposal_prefill = null;
         }
       } catch (e) {
-        editState.set(scopeKey, { open: false, actionError: e.message });
+        editState.set(scopeKey, { open: false, actionError: errMsg(e) });
       } finally {
         busyState.delete(pid);
         rerender();
@@ -894,7 +988,7 @@ function wireProposalInlineBlock(container, r, scopeKey, rerender) {
     });
   }
 
-  const dismissPropPrefill = container.querySelector(".gw-dismiss-prop-prefill");
+  const dismissPropPrefill = container.querySelector<HTMLButtonElement>(".gw-dismiss-prop-prefill");
   if (dismissPropPrefill) {
     dismissPropPrefill.addEventListener("click", async () => {
       const pfid = dismissPropPrefill.dataset.prefillId || "";
@@ -904,13 +998,13 @@ function wireProposalInlineBlock(container, r, scopeKey, rerender) {
         const cur = runsByProposal.get(pid);
         if (cur && cur.proposal_prefill && cur.proposal_prefill.id === pfid) cur.proposal_prefill = null;
       } catch (e) {
-        editState.set(scopeKey, { open: false, actionError: e.message });
+        editState.set(scopeKey, { open: false, actionError: errMsg(e) });
       }
       rerender();
     });
   }
 
-  const hostSelect = container.querySelector(".gw-edit-host");
+  const hostSelect = container.querySelector<HTMLSelectElement>(".gw-edit-host");
   if (hostSelect) {
     hostSelect.addEventListener("change", () => {
       const cur = editState.get(scopeKey);
@@ -935,10 +1029,10 @@ function wireProposalInlineBlock(container, r, scopeKey, rerender) {
   const saveBtn = container.querySelector(".gw-save-edit");
   if (saveBtn) {
     saveBtn.addEventListener("click", async () => {
-      const sumEl = container.querySelector(".gw-edit-summary");
-      const hostEl = container.querySelector(".gw-edit-host");
-      const repoEl = container.querySelector(".gw-edit-repo");
-      const ta = container.querySelector(".gw-edit-area");
+      const sumEl = container.querySelector<HTMLInputElement>(".gw-edit-summary");
+      const hostEl = container.querySelector<HTMLSelectElement>(".gw-edit-host");
+      const repoEl = container.querySelector<HTMLInputElement>(".gw-edit-repo");
+      const ta = container.querySelector<HTMLTextAreaElement>(".gw-edit-area");
       const nextSummary = sumEl ? sumEl.value.trim() : summary;
       const nextHost = hostEl ? hostEl.value.trim() : host;
       const nextRepo = repoEl ? repoEl.value.trim() : "";
@@ -967,7 +1061,7 @@ function wireProposalInlineBlock(container, r, scopeKey, rerender) {
           cur.proposal_prefill = null;
         }
       } catch (e) {
-        editState.set(scopeKey, { open: true, summary: nextSummary, input: nextInput, repo: nextRepo, host: nextHost, saving: false, error: e.message });
+        editState.set(scopeKey, { open: true, summary: nextSummary, input: nextInput, repo: nextRepo, host: nextHost, saving: false, error: errMsg(e) });
       }
       rerender();
     });
@@ -976,7 +1070,7 @@ function wireProposalInlineBlock(container, r, scopeKey, rerender) {
 
 // renderSteerBlock is the inline Approve/Deny for a Grimm session's request to steer a run it
 // did not propose (send input, cancel). Sign-offs, asks and secrets stay the human's either way.
-function renderSteerBlock(r, scopeKey, data) {
+function renderSteerBlock(r: GrimmWorkflowItem, scopeKey: string, data?: GrimmThreadItemData | null): string {
   const d = data || {};
   const st = steerState.get(scopeKey) || {};
   const reason = r.link_reason || d.reason || "";
@@ -997,26 +1091,27 @@ function renderSteerBlock(r, scopeKey, data) {
   return `<div class="gw-steer" data-steer-key="${esc(scopeKey)}">${html}</div>`;
 }
 
-function wireSteerBlock(container, r, scopeKey, rerender) {
+function wireSteerBlock(container: Element | null, r: GrimmWorkflowItem | null | undefined, scopeKey: string, rerender: () => void): void {
   if (!container || !r || !r.link_id) return;
-  const decide = async (action) => {
+  const linkId = String(r.link_id);
+  const decide = async (action: "approve" | "deny"): Promise<void> => {
     steerState.set(scopeKey, { busy: action });
     rerender();
     try {
-      await postJSON(`/api/grimm/sessions/${encodeURIComponent(sessionID())}/run-links/${encodeURIComponent(String(r.link_id))}/${action}`, {});
+      await postJSON(`/api/grimm/sessions/${encodeURIComponent(sessionID())}/run-links/${encodeURIComponent(linkId)}/${action}`, {});
       steerState.delete(scopeKey);
     } catch (e) {
-      steerState.set(scopeKey, { error: e.message });
+      steerState.set(scopeKey, { error: errMsg(e) });
     }
     rerender();
   };
   const approve = container.querySelector(".gw-steer-approve");
-  if (approve) approve.addEventListener("click", () => decide("approve"));
+  if (approve) approve.addEventListener("click", () => { void decide("approve"); });
   const deny = container.querySelector(".gw-steer-deny");
-  if (deny) deny.addEventListener("click", () => decide("deny"));
+  if (deny) deny.addEventListener("click", () => { void decide("deny"); });
 }
 
-function populateSteerCard(node, it, r) {
+function populateSteerCard(node: HTMLElement, it: GrimmThreadItem | null | undefined, r: GrimmWorkflowItem | null | undefined): void {
   const data = (it && it.data) || {};
   const linkID = String(data.linkId || (r && r.link_id) || "");
   const wfName = (r && r.workflow_name) || data.workflowName || "Workflow";
@@ -1033,9 +1128,9 @@ function populateSteerCard(node, it, r) {
   node.className = `gw-card gw-steer-card ${pending ? "gw-st-waiting" : "gw-st-muted"}`;
   node.dataset.linkId = linkID;
   node.dataset.steerKey = key;
-  const body = pending
+  const body = pending && r
     ? renderSteerBlock(r, key, data)
-    : (data.reason || (r && r.link_reason) ? `<div class="gw-summary">${esc(data.reason || r.link_reason)}</div>` : "");
+    : (data.reason || (r && r.link_reason) ? `<div class="gw-summary">${esc(data.reason || (r && r.link_reason))}</div>` : "");
   node.innerHTML = `<div class="gw-head">
       <div class="gw-title-wrap">
         <span class="gw-kind-pill gw-kind-steer">Steer</span>
@@ -1048,28 +1143,28 @@ function populateSteerCard(node, it, r) {
       </div>
     </div>
     <div class="gw-body">${body}</div>`;
-  if (pending) {
+  if (pending && r) {
     wireSteerBlock(node, r, key, () => populateSteerCard(node, it, steerRow(linkID) || r));
   }
 }
 
-function steerRow(linkID) {
+function steerRow(linkID: string): GrimmWorkflowItem | null {
   for (const r of runsByProposal.values()) {
     if (r && String(r.link_id) === String(linkID)) return r;
   }
   return null;
 }
 
-function renderSteerCard(it) {
+function renderSteerCard(it?: GrimmThreadItem | null): HTMLDivElement {
   const data = (it && it.data) || {};
   const linkID = String(data.linkId || "");
-  if (linkID) steerItemsByLink.set(linkID, it);
+  if (linkID && it) steerItemsByLink.set(linkID, it);
   const node = document.createElement("div");
   populateSteerCard(node, it, steerRow(linkID));
   return node;
 }
 
-function itemKindMeta(r) {
+function itemKindMeta(r: GrimmWorkflowItem): { cls: string; label: string; id: string } {
   if (isSteerPending(r)) return { cls: "steer", label: "Steer", id: (r.run_id || "").slice(0, 8) };
   if (!r.run_id) return { cls: "proposal", label: "Proposal", id: (r.proposal_id || "").slice(0, 8) };
   const ak = r.ask_kind || (r.require_human_signoff || r.step_kind === "signoff" ? "signoff" : "clarification");
@@ -1078,7 +1173,7 @@ function itemKindMeta(r) {
   return { cls: "ask", label: "Ask", id: (r.run_id || "").slice(0, 8) };
 }
 
-function renderInlineItemHTML(r, scopeKey, opts) {
+function renderInlineItemHTML(r: GrimmWorkflowItem, scopeKey: string, opts?: InlineItemRenderOptions): string {
   const km = itemKindMeta(r);
   const wfName = r.workflow_name || "Workflow";
   const stepSuffix = r.run_id && (r.step_title || r.step_id) ? ` · ${r.step_title || r.step_id}` : "";
@@ -1111,7 +1206,7 @@ function renderInlineItemHTML(r, scopeKey, opts) {
   </div>`;
 }
 
-function wireInlineItem(container, r, scopeKey, rerender) {
+function wireInlineItem(container: Element | null, r: GrimmWorkflowItem | null | undefined, scopeKey: string, rerender: () => void): void {
   if (!container || !r) return;
   if (isSteerPending(r)) {
     wireSteerBlock(container, r, scopeKey, rerender);
@@ -1122,9 +1217,9 @@ function wireInlineItem(container, r, scopeKey, rerender) {
   }
 }
 
-function resolveMessagePendingEntries(text, itemId) {
-  const entries = [];
-  const seen = new Set();
+function resolveMessagePendingEntries(text: string, itemId: string): { r: GrimmWorkflowItem; note: string }[] {
+  const entries: { r: GrimmWorkflowItem; note: string }[] = [];
+  const seen = new Set<string>();
   const attached = itemId ? (msgAttachmentsById.get(itemId) || []) : [];
   for (const a of attached) {
     const lookup = a.itemKey || a.proposalId || a.runId || "";
@@ -1143,7 +1238,7 @@ function resolveMessagePendingEntries(text, itemId) {
   return entries;
 }
 
-function isEditingActiveItemInside(node, activeKeys) {
+function isEditingActiveItemInside(node: Element, activeKeys: Set<string>): boolean {
   if (!isEditingInside(node)) return false;
   const activeEl = document.activeElement;
   const itemNode = activeEl && typeof activeEl.closest === "function" ? activeEl.closest("[data-item-key]") : null;
@@ -1152,7 +1247,7 @@ function isEditingActiveItemInside(node, activeKeys) {
   return !!k && activeKeys.has(k);
 }
 
-function trayShowsProposal(proposalId) {
+function trayShowsProposal(proposalId: string | undefined): boolean {
   if (!proposalId || isSessionArchived()) return false;
   const trayEl = document.getElementById("g-needs-tray");
   if (!trayEl) return false;
@@ -1160,10 +1255,10 @@ function trayShowsProposal(proposalId) {
   return !!(r && isNeedsYou(r));
 }
 
-function syncMessageActions(msgNode, text, itemId) {
+function syncMessageActions(msgNode: HTMLElement | null, text?: string, itemId?: string): void {
   if (!msgNode) return;
   if (itemId) msgTextById.set(itemId, text || "");
-  const slot = msgNode.querySelector(".gw-msg-actions");
+  const slot = msgNode.querySelector<HTMLElement>(".gw-msg-actions");
   if (!slot) return;
   const idPart = itemId || msgNode.dataset.id || "msg";
   // De-duplicate against #g-needs-tray: each pending action shows once in the always-reachable dock.
@@ -1184,7 +1279,7 @@ function syncMessageActions(msgNode, text, itemId) {
   }
 }
 
-function populateAttachCard(node, it, r) {
+function populateAttachCard(node: HTMLElement, it: GrimmThreadItem | null | undefined, r: GrimmWorkflowItem | undefined): void {
   const data = (it && it.data) || {};
   const pid = data.proposalId || (r && r.proposal_id) || "";
   const runId = data.runId || (r && r.run_id) || "";
@@ -1199,7 +1294,7 @@ function populateAttachCard(node, it, r) {
   node.dataset.itemKey = keyId;
   node.dataset.attachKey = key;
 
-  if (active) {
+  if (active && r) {
     const noteHTML = it && it.body ? `<div class="gw-summary">${esc(it.body)}</div>` : "";
     const km = itemKindMeta(r);
     const inner = isSteerPending(r) ? renderSteerBlock(r, key) : !r.run_id ? renderProposalInlineBlock(r, key) : renderAskBlock(r, key);
@@ -1215,30 +1310,31 @@ function populateAttachCard(node, it, r) {
     wireInlineItem(node, r, key, () => populateAttachCard(node, it, runsByProposal.get(keyId) || r));
   } else {
     const st = statusMeta(r, true);
-    const href = runId || (r && r.run_id) ? `/workflow-runs/${esc(runId || r.run_id)}` : (data.proposalId ? `/workflow-proposals/${esc(data.proposalId)}` : "/workflows");
+    const resolvedRunId = runId || (r && r.run_id) || "";
+    const href = resolvedRunId ? `/workflow-runs/${esc(resolvedRunId)}` : (data.proposalId ? `/workflow-proposals/${esc(data.proposalId)}` : "/workflows");
     node.innerHTML = `<div class="gw-head">
         <div class="gw-title-wrap">
           <span class="gw-title">${esc(wfName)}${stepTitle ? ` · ${esc(stepTitle)}` : ""}</span>
         </div>
         <div class="gw-links">
           <span class="gw-badge gw-badge-${esc(st.cls)}"><i></i>${esc(st.label)}</span>
-          <a class="gw-link" href="${href}">${runId || (r && r.run_id) ? "Open run →" : "Review →"}</a>
+          <a class="gw-link" href="${href}">${resolvedRunId ? "Open run →" : "Review →"}</a>
         </div>
       </div>`;
   }
 }
 
-function renderAttachCard(it) {
+function renderAttachCard(it?: GrimmThreadItem | null): HTMLDivElement {
   const data = (it && it.data) || {};
   const keyId = data.itemKey || data.proposalId || data.runId || "";
   const key = `attach:${(it && it.item_id) || keyId}:${keyId}`;
-  attachItemsByKey.set(key, it);
+  if (it) attachItemsByKey.set(key, it);
   const node = document.createElement("div");
   populateAttachCard(node, it, runsByProposal.get(keyId));
   return node;
 }
 
-function renderTray() {
+function renderTray(): void {
   const trayEl = document.getElementById("g-needs-tray");
   if (!trayEl) return;
   if (isSessionArchived()) {
@@ -1246,7 +1342,7 @@ function renderTray() {
     trayEl.innerHTML = "";
     return;
   }
-  const items = [];
+  const items: GrimmWorkflowItem[] = [];
   for (const r of runsByProposal.values()) {
     if (isNeedsYou(r)) items.push(r);
   }
@@ -1266,7 +1362,7 @@ function renderTray() {
     else if (km.cls === "secret") nSec++;
     else nAsk++;
   }
-  const parts = [];
+  const parts: string[] = [];
   if (nSign) parts.push(`${nSign} sign-off${nSign === 1 ? "" : "s"}`);
   if (nSec) parts.push(`${nSec} secret${nSec === 1 ? "" : "s"}`);
   if (nAsk) parts.push(`${nAsk} ask${nAsk === 1 ? "" : "s"}`);
@@ -1314,7 +1410,7 @@ function renderTray() {
   }
 }
 
-function populateAskCard(node, it, r) {
+function populateAskCard(node: HTMLElement, it: GrimmThreadItem | null | undefined, r: GrimmWorkflowItem | undefined): void {
   const data = (it && it.data) || {};
   const pid = dataKey(data) || itemKey(r);
   const runId = data.runId || (r && r.run_id) || "";
@@ -1329,7 +1425,7 @@ function populateAskCard(node, it, r) {
   node.dataset.askKey = key;
 
   let bodyHTML = "";
-  if (isActive) {
+  if (isActive && r) {
     bodyHTML = renderAskBlock(r, key);
   } else {
     const orig = (it && it.body) || "";
@@ -1351,38 +1447,38 @@ function populateAskCard(node, it, r) {
     </div>
     <div class="gw-body">${bodyHTML}</div>`;
 
-  if (isActive) {
+  if (isActive && r) {
     wireAskBlock(node.querySelector(`[data-ask-key="${CSS.escape(key)}"]`), r, key, () => populateAskCard(node, it, runsByProposal.get(pid) || r));
   }
 }
 
-function renderCard(it) {
+function renderCard(it?: GrimmThreadItem | null): HTMLDivElement {
   const pid = (it && it.data && it.data.proposalId) || "";
-  if (pid) threadItemsByProposal.set(pid, it);
+  if (pid && it) threadItemsByProposal.set(pid, it);
   const node = document.createElement("div");
   populateCard(node, it, runsByProposal.get(pid));
   return node;
 }
 
-function renderAskCard(it) {
+function renderAskCard(it?: GrimmThreadItem | null): HTMLDivElement {
   const data = (it && it.data) || {};
   const pid = dataKey(data);
   const askEventId = Number(data.askEventId || 0);
   const key = `ask:${pid}:${askEventId}`;
-  askItemsByKey.set(key, it);
+  if (it) askItemsByKey.set(key, it);
   const node = document.createElement("div");
   populateAskCard(node, it, runsByProposal.get(pid));
   return node;
 }
 
-function firstLine(s) {
+function firstLine(s: string | undefined): string {
   const t = String(s || "").trim();
   if (!t) return "";
   const line = t.split("\n").map((x) => x.trim()).find(Boolean) || "";
   return line.length > 140 ? line.slice(0, 140) + "…" : line;
 }
 
-function isFinishedItem(r) {
+function isFinishedItem(r: GrimmWorkflowItem | null | undefined): boolean {
   if (!r) return false;
   if (r.run_id) {
     return r.run_status === "succeeded" || r.run_status === "failed" || r.run_status === "canceled";
@@ -1390,7 +1486,7 @@ function isFinishedItem(r) {
   return r.proposal_status !== "pending" && r.proposal_status !== "applied";
 }
 
-function activeRank(r) {
+function activeRank(r: GrimmWorkflowItem): number {
   if (r.run_id) {
     if (r.run_status === "waiting") return 0;
     if (r.run_status === "stalled" || (r.run_status === "running" && r.sent_back)) return 1;
@@ -1401,17 +1497,17 @@ function activeRank(r) {
   return r.proposal_status === "pending" ? 4 : 5;
 }
 
-function itemTime(r) {
+function itemTime(r: GrimmWorkflowItem): number {
   const iso = r.run_finished_at || r.run_updated_at || r.decided_at || r.created_at || "";
   const ms = iso ? Date.parse(iso) : 0;
   return Number.isFinite(ms) ? ms : 0;
 }
 
-function displayTitle(r) {
+function displayTitle(r: GrimmWorkflowItem): string {
   return (r.run_title || r.summary || firstLine(r.input) || r.workflow_name || "Workflow").trim();
 }
 
-function panelDetail(r) {
+function panelDetail(r: GrimmWorkflowItem): { cls: string; text: string } | null {
   if (r.run_id) {
     if (r.run_status === "queued" && r.queue_reason) {
       return { cls: "info", text: r.queue_reason };
@@ -1441,11 +1537,11 @@ function panelDetail(r) {
   return null;
 }
 
-function renderDepsSummaryHTML(r) {
-  const deps = Array.isArray(r && r.dependencies) ? r.dependencies : [];
-  const downs = Array.isArray(r && r.dependents) ? r.dependents : [];
+function renderDepsSummaryHTML(r: GrimmWorkflowItem): string {
+  const deps = Array.isArray(r.dependencies) ? r.dependencies : [];
+  const downs = Array.isArray(r.dependents) ? r.dependents : [];
   if (!deps.length && !downs.length) return "";
-  const parts = [];
+  const parts: string[] = [];
   if (deps.length) {
     const items = deps.map((d) => {
       const href = d.kind === "proposal" ? `/workflow-proposals/${esc(d.id)}` : `/workflow-runs/${esc(d.id)}`;
@@ -1465,7 +1561,7 @@ function renderDepsSummaryHTML(r) {
   return `<div class="g-wf-detail g-wf-detail-muted">${parts.join(" · ")}</div>`;
 }
 
-function renderPanelItem(r) {
+function renderPanelItem(r: GrimmWorkflowItem): string {
   const st = statusMeta(r, true);
   const title = displayTitle(r);
   const href = r.run_id
@@ -1473,8 +1569,10 @@ function renderPanelItem(r) {
     : (r.proposal_id ? `/workflow-proposals/${esc(r.proposal_id)}` : "/workflows");
   const wfName = r.workflow_name || "Workflow";
   const host = r.host || "";
-  const stepText = (r.run_id && r.step_count > 0 && r.run_step >= 0)
-    ? `${Math.min(r.run_step + 1, r.step_count)}/${r.step_count}${r.step_title || r.step_id ? " · " + (r.step_title || r.step_id) : ""}`
+  const stepCount = r.step_count ?? 0;
+  const runStep = r.run_step ?? -1;
+  const stepText = (r.run_id && stepCount > 0 && runStep >= 0)
+    ? `${Math.min(runStep + 1, stepCount)}/${stepCount}${r.step_title || r.step_id ? " · " + (r.step_title || r.step_id) : ""}`
     : "";
   const detail = panelDetail(r);
   const depsHTML = renderDepsSummaryHTML(r);
@@ -1502,10 +1600,10 @@ function renderPanelItem(r) {
   </article>`;
 }
 
-function renderPanel(items) {
+function renderPanel(items?: (GrimmWorkflowItem | null | undefined)[] | null): void {
   const panel = document.getElementById("g-workflows-panel");
   if (!panel) return;
-  const list = (items || []).filter(Boolean);
+  const list = (items || []).filter((x): x is GrimmWorkflowItem => Boolean(x));
   const right = document.getElementById("g-right");
   const activeEl = document.getElementById("g-workflows-active");
   const finDetails = document.getElementById("g-workflows-finished");
@@ -1528,8 +1626,8 @@ function renderPanel(items) {
   panel.hidden = false;
   if (right) right.classList.add("has-workflows");
 
-  const active = [];
-  const finished = [];
+  const active: GrimmWorkflowItem[] = [];
+  const finished: GrimmWorkflowItem[] = [];
   for (const r of list) {
     if (isFinishedItem(r)) finished.push(r);
     else active.push(r);
@@ -1548,7 +1646,7 @@ function renderPanel(items) {
     }
   }
   if (summaryEl) {
-    const parts = [];
+    const parts: string[] = [];
     if (waiting) parts.push(`${waiting} waiting`);
     if (running) parts.push(`${running} running`);
     if (queued) parts.push(`${queued} queued`);
@@ -1578,7 +1676,7 @@ function renderPanel(items) {
   }
 }
 
-function isEditingInside(node) {
+function isEditingInside(node: Element): boolean {
   const activeEl = document.activeElement;
   if (!activeEl || !node.contains(activeEl)) return false;
   return activeEl.classList.contains("gw-reply-area")
@@ -1588,7 +1686,7 @@ function isEditingInside(node) {
     || activeEl.classList.contains("gw-edit-area");
 }
 
-function update(items) {
+function update(items?: GrimmWorkflowItem[] | null): void {
   const list = items || [];
   // Each update is the session's whole list: a run it no longer shows (untracked) drops out.
   runsByProposal.clear();
@@ -1598,12 +1696,12 @@ function update(items) {
     runsByProposal.set(k, r);
     if (r.link_id) {
       const steerNodes = typeof document.querySelectorAll === "function"
-        ? document.querySelectorAll(`.gw-steer-card[data-link-id="${CSS.escape(String(r.link_id))}"]`)
+        ? document.querySelectorAll<HTMLElement>(`.gw-steer-card[data-link-id="${CSS.escape(String(r.link_id))}"]`)
         : [];
       for (const sn of steerNodes) populateSteerCard(sn, steerItemsByLink.get(String(r.link_id)), r);
     }
     if (r.proposal_id) {
-      const node = document.querySelector(`.gw-card:not(.gw-ask-card):not(.gw-attach-card)[data-proposal-id="${CSS.escape(r.proposal_id)}"]`);
+      const node = document.querySelector<HTMLElement>(`.gw-card:not(.gw-ask-card):not(.gw-attach-card)[data-proposal-id="${CSS.escape(r.proposal_id)}"]`);
       if (node) {
         const ed = editState.get(r.proposal_id);
         const dn = denyState.get(r.proposal_id);
@@ -1618,7 +1716,7 @@ function update(items) {
     }
     // Ask cards key by their item: the proposal, else the run (a tracked run has no proposal).
     const askNodes = typeof document.querySelectorAll === "function"
-      ? document.querySelectorAll(`.gw-ask-card[data-proposal-id="${CSS.escape(k)}"]`)
+      ? document.querySelectorAll<HTMLElement>(`.gw-ask-card[data-proposal-id="${CSS.escape(k)}"]`)
       : [];
     for (const askNode of askNodes) {
       if (isEditingInside(askNode) && r.run_status === "waiting") continue;
@@ -1626,7 +1724,7 @@ function update(items) {
       populateAskCard(askNode, askItemsByKey.get(key), r);
     }
     const attachNodes = typeof document.querySelectorAll === "function"
-      ? document.querySelectorAll(`.gw-attach-card[data-item-key="${CSS.escape(k)}"], .gw-attach-card[data-proposal-id="${CSS.escape(k)}"]`)
+      ? document.querySelectorAll<HTMLElement>(`.gw-attach-card[data-item-key="${CSS.escape(k)}"], .gw-attach-card[data-proposal-id="${CSS.escape(k)}"]`)
       : [];
     for (const attachNode of attachNodes) {
       if (isEditingInside(attachNode) && isNeedsYou(r)) continue;
@@ -1635,7 +1733,7 @@ function update(items) {
     }
   }
   const msgNodes = typeof document.querySelectorAll === "function"
-    ? document.querySelectorAll(".g-msg.grimm[data-id]")
+    ? document.querySelectorAll<HTMLElement>(".g-msg.grimm[data-id]")
     : [];
   for (const msgNode of msgNodes) {
     const id = msgNode.dataset.id || "";
@@ -1658,4 +1756,3 @@ window.grimmRuns = {
   update,
   renderPanel,
 };
-})();

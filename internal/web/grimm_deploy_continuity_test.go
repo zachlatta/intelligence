@@ -382,7 +382,7 @@ const sandbox = {
 };
 sandbox.window.window = sandbox.window;
 sandbox.globalThis = sandbox;
-vm.runInNewContext(fs.readFileSync("grimm.js", "utf8"), sandbox);
+vm.runInNewContext(fs.readFileSync("dist/grimm.js", "utf8"), sandbox);
 if (opened.length !== 1) throw new Error("expected initial EventSource, got " + opened.length);
 const es1 = opened[0];
 es1.onopen();

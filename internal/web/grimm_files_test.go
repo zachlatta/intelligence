@@ -52,7 +52,7 @@ const ctx = {
   console,
 };
 ctx.window = ctx;
-vm.runInNewContext(fs.readFileSync("grimm.js", "utf8"), ctx);
+vm.runInNewContext(fs.readFileSync("dist/grimm.js", "utf8"), ctx);
 const { md, parseFileURL, safeRawBlobType } = ctx.window.grimmLabels;
 
 // 1. Standard markdown file:// link renders as formatted clickable link, not raw literal text

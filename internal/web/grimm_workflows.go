@@ -14,7 +14,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/grimm"
 )
 
-//go:embed grimm_runs.js
+//go:embed dist/grimm_runs.js
 var grimmRunsJS []byte
 
 //go:embed grimm_runs.css

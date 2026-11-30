@@ -1,6 +1,6 @@
 {
   "comment": "Type errors tolerated while internal/web moves to TypeScript. Only shrink it: make typecheck-baseline.",
-  "total": 72,
+  "total": 63,
   "errors": {
     "internal/web/dictation.js: TS2339: Property 'closed' does not exist on type '{ mode: string; original: any; before: any; after: any; turns: Map<any, any>; queue: any[]; sent: any[]; accepted: boolean; ws: any; stopping: boolean; }'.": 1,
     "internal/web/dictation.js: TS2339: Property 'closest' does not exist on type 'EventTarget'.": 1,
@@ -10,15 +10,11 @@
     "internal/web/dictation.js: TS2339: Property 'hidden' does not exist on type 'Element'.": 1,
     "internal/web/dictation.js: TS2339: Property 'stream' does not exist on type '{ mode: string; original: any; before: any; after: any; turns: Map<any, any>; queue: any[]; sent: any[]; accepted: boolean; ws: any; stopping: boolean; }'.": 3,
     "internal/web/dictation.js: TS2339: Property 'title' does not exist on type 'Element'.": 1,
-    "internal/web/grimm.js: TS2339: Property 'closest' does not exist on type 'EventTarget'.": 5,
-    "internal/web/grimm.js: TS2339: Property 'offsetWidth' does not exist on type 'Element'.": 1,
-    "internal/web/grimm.js: TS2339: Property 'standalone' does not exist on type 'Navigator'.": 1,
     "internal/web/grimm_host.js: TS2339: Property 'closest' does not exist on type 'EventTarget'.": 4,
     "internal/web/grimm_host.js: TS2339: Property 'dataset' does not exist on type 'Element'.": 1,
     "internal/web/grimm_host.js: TS2339: Property 'hidden' does not exist on type 'Element'.": 3,
     "internal/web/grimm_host.js: TS2339: Property 'style' does not exist on type 'Element'.": 6,
     "internal/web/grimm_host.js: TS2740: Type 'EventTarget' is missing the following properties from type 'Node': baseURI, childNodes, firstChild, isConnected, and 43 more.": 1,
-    "internal/web/grimm_runs.js: TS2339: Property 'type' does not exist on type 'HTMLElement'.": 2,
     "internal/web/model-groups.js: TS2339: Property 'content' does not exist on type 'HTMLElement'.": 1,
     "internal/web/model-groups.js: TS2339: Property 'disabled' does not exist on type 'Element'.": 4,
     "internal/web/model-groups.js: TS2339: Property 'name' does not exist on type 'HTMLFormControlsCollection'.": 4,

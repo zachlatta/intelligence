@@ -30,7 +30,7 @@ import (
 //go:embed grimm.html
 var grimmHTML string
 
-//go:embed grimm.js
+//go:embed dist/grimm.js
 var grimmJS []byte
 
 //go:embed grimm.css

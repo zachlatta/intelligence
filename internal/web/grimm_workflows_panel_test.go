@@ -486,7 +486,7 @@ func TestGrimmWorkflowsPanelRendering(t *testing.T) {
 		},
 	}
 	raw, _ := json.Marshal(items)
-	out, err := exec.Command(node, "-e", grimmWorkflowsPanelHarness, "grimm_runs.js", string(raw)).CombinedOutput()
+	out, err := exec.Command(node, "-e", grimmWorkflowsPanelHarness, "dist/grimm_runs.js", string(raw)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}

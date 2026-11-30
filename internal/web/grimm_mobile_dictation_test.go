@@ -58,7 +58,7 @@ func TestGrimmOffersDictationOnlyWithAKey(t *testing.T) {
 // dictation bar is open.
 func TestGrimmDictationWiringAndCSS(t *testing.T) {
 	t.Parallel()
-	js := readWebFile(t, "grimm.js")
+	js := readWebFile(t, "dist/grimm.js")
 	css := readWebFile(t, "grimm.css")
 
 	for _, want := range []string{
@@ -102,7 +102,7 @@ func TestGrimmMobileLayoutAndKeyboardHandling(t *testing.T) {
 	t.Parallel()
 	html := readWebFile(t, "grimm.html")
 	css := readWebFile(t, "grimm.css")
-	js := readWebFile(t, "grimm.js")
+	js := readWebFile(t, "dist/grimm.js")
 
 	if !strings.Contains(html, `id="g-bar-toggle"`) {
 		t.Error("grimm.html misses mobile header details toggle #g-bar-toggle")
@@ -272,7 +272,7 @@ eval(dictationSrc);
 func TestGrimmDictationMissingMediaDevicesWarning(t *testing.T) {
 	t.Parallel()
 	node := requireNode(t)
-	out, err := exec.Command(node, "-e", dictationWithoutMicHarness, "dictation.js", "grimm.js").CombinedOutput()
+	out, err := exec.Command(node, "-e", dictationWithoutMicHarness, "dictation.js", "dist/grimm.js").CombinedOutput()
 	if err != nil || strings.TrimSpace(string(out)) != "ok" {
 		t.Fatalf("dictation/grimm JS check failed: %v\n%s", err, out)
 	}

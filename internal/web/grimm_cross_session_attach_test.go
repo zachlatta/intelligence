@@ -28,7 +28,7 @@ func TestGrimmCrossSessionInlineJS(t *testing.T) {
 	}
 	script := `
 const fs = require("fs");
-const src = fs.readFileSync("grimm_runs.js", "utf8");
+const src = fs.readFileSync("dist/grimm_runs.js", "utf8");
 
 function makeEl(tag) {
   const listeners = {};

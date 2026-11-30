@@ -1,0 +1,303 @@
+// Shared TypeScript interfaces for Grimm's browser scripts (grimm_runs.ts and grimm.ts).
+
+export interface GrimmWorkflowStep {
+  id?: string;
+  title?: string;
+  kind?: string;
+  outcome?: string;
+}
+
+export interface GrimmWorkflowEvent {
+  kind?: string;
+  at?: string;
+  text?: string;
+}
+
+export interface GrimmPendingSecret {
+  id: string;
+  name?: string;
+  username?: string;
+  purpose?: string;
+  multiline?: boolean;
+}
+
+export interface GrimmAskPrefill {
+  id: string;
+  recommendation?: string;
+  note?: string;
+  reply_text?: string;
+}
+
+export interface GrimmProposalPrefill {
+  id: string;
+  recommendation?: string;
+  note?: string;
+  summary?: string;
+  host?: string;
+  repo?: string;
+  input?: string;
+}
+
+export interface GrimmWorkflowDep {
+  kind?: string;
+  id?: string;
+  title?: string;
+  status?: string;
+  state?: string;
+}
+
+export interface GrimmWorkflowItem {
+  item_key?: string;
+  proposal_id?: string;
+  proposal_status?: string;
+  proposal_operation?: string;
+  run_id?: string;
+  run_status?: string;
+  run_title?: string;
+  run_step?: number;
+  step_count?: number;
+  step_id?: string;
+  step_title?: string;
+  step_kind?: string;
+  run_note?: string;
+  run_error?: string;
+  run_updated_at?: string;
+  run_finished_at?: string;
+  waiting_on?: string;
+  ask_kind?: string;
+  ask_event_id?: number | string;
+  require_human_signoff?: boolean;
+  sent_back?: boolean;
+  last_back_reason?: string;
+  queue_reason?: string;
+  reject_reason?: string;
+  withdraw_reason?: string;
+  done_summary?: string;
+  deliverables?: string[];
+  workflow_name?: string;
+  host?: string;
+  repo?: string;
+  summary?: string;
+  input?: string;
+  created_at?: string;
+  decided_at?: string;
+  steps?: GrimmWorkflowStep[];
+  grimm_events?: GrimmWorkflowEvent[];
+  pending_secrets?: GrimmPendingSecret[];
+  ask_prefill?: GrimmAskPrefill | null;
+  proposal_prefill?: GrimmProposalPrefill | null;
+  dependencies?: GrimmWorkflowDep[];
+  dependents?: GrimmWorkflowDep[];
+  mode?: string;
+  link_id?: string | number;
+  link_status?: string;
+  link_reason?: string;
+  steer_holder_session_id?: string;
+  steer_holder_title?: string;
+}
+
+export interface GrimmMessageAttachment {
+  itemKey?: string;
+  proposalId?: string;
+  runId?: string;
+  note?: string;
+  messageId?: string;
+}
+
+export interface GrimmToolDetail {
+  type?: string;
+  command?: string;
+  output?: unknown;
+  content?: unknown;
+  input?: {
+    command?: string;
+    description?: string;
+    file_path?: string;
+    pattern?: string;
+    [key: string]: unknown;
+  };
+  description?: string;
+  filePath?: string;
+  query?: string;
+  [key: string]: unknown;
+}
+
+export interface GrimmToolItem {
+  type?: string;
+  name?: string;
+  status?: string;
+  error?: unknown;
+  text?: string;
+  detail?: GrimmToolDetail;
+  [key: string]: unknown;
+}
+
+export interface GrimmThreadItemData {
+  itemKey?: string;
+  proposalId?: string;
+  runId?: string;
+  workflowName?: string;
+  host?: string;
+  repo?: string;
+  stepTitle?: string;
+  askEventId?: number | string;
+  linkId?: string | number;
+  reason?: string;
+  note?: string;
+  messageId?: string;
+  summaries?: string[];
+  status?: string;
+  output?: string;
+  level?: string;
+  clientId?: string;
+  [key: string]: unknown;
+}
+
+export interface GrimmThreadItem {
+  item_id: string;
+  kind?: string;
+  sender?: string;
+  from_name?: string;
+  to_name?: string;
+  body?: string;
+  at?: string;
+  created_at?: string;
+  delivered_at?: string | null;
+  data?: GrimmThreadItemData | null;
+  item?: GrimmToolItem | null;
+  _open?: boolean;
+  messageId?: string | number;
+}
+
+export interface GrimmThreadDelta {
+  item_id: string;
+  append?: string;
+  offset?: number;
+}
+
+export interface GrimmSession {
+  id?: string;
+  status?: string;
+  title?: string;
+  repo?: string;
+  worktree?: string;
+  host?: string;
+  host_online?: boolean;
+  branch?: string;
+  workspace_id?: string;
+  workspace_error?: string;
+  live_workers?: number;
+  max_workers?: number;
+  container?: boolean;
+  container_status?: string;
+  container_image?: string;
+  container_id?: string;
+  container_error?: string;
+  manager_provider?: string;
+  manager_model?: string;
+  manager_thinking?: string;
+  manager_login?: string;
+  manager_state?: string;
+  manager_error?: string;
+  manager_turn_at?: string;
+  manager_agent_id?: string;
+  manager_turns?: number | null;
+  pending_updates?: number;
+}
+
+export interface GrimmWorker {
+  name: string;
+  role: string;
+  status: string;
+  provider: string;
+  model: string;
+  login?: string;
+  long_window?: string;
+  score?: number | null;
+  task?: string;
+  turn_at?: string;
+  created_at?: string;
+  agent_id?: string;
+  parent?: string | null;
+  last_response?: string;
+  activity?: GrimmToolItem | null;
+}
+
+export interface GrimmDirective {
+  seq: number;
+  text: string;
+}
+
+export interface GrimmQuotaCandidate {
+  provider: string;
+  model: string;
+  thinking?: string;
+  login?: string;
+  long_window?: string;
+  eligible?: boolean;
+  remaining_pct?: number | null;
+  expected_remaining_pct?: number | null;
+  score?: number | null;
+  spread_penalty?: number | null;
+  live_workers?: number | null;
+  reason?: string;
+}
+
+export interface GrimmBusMessage {
+  id: string | number;
+  sender: string;
+  recipient: string;
+  kind: string;
+  body?: string;
+  created_at?: string;
+}
+
+export interface GrimmLogEntry {
+  seq_start: number;
+  kind: string;
+  text?: string;
+  item?: GrimmToolItem | null;
+}
+
+export interface GrimmWorktreeDiffFile {
+  path: string;
+  status?: string;
+  binary?: boolean;
+  additions?: number;
+  deletions?: number;
+  diff?: string;
+  truncated?: boolean;
+}
+
+export interface GrimmReadFileResult {
+  size?: number;
+  mediaType?: string;
+  encoding?: string;
+  content?: string;
+}
+
+export interface GrimmModelOption {
+  provider: string;
+  model: string;
+  label?: string;
+  thinking?: string[];
+  defaultThinking?: string;
+}
+
+export interface GrimmFileRef {
+  path: string;
+  hash: string;
+}
+
+export interface GrimmRunsAPI {
+  renderCard: (it?: GrimmThreadItem | null) => HTMLDivElement;
+  renderAskCard: (it?: GrimmThreadItem | null) => HTMLDivElement;
+  renderAttachCard: (it?: GrimmThreadItem | null) => HTMLDivElement;
+  renderSteerCard: (it?: GrimmThreadItem | null) => HTMLDivElement;
+  setMessageAttachments: (itemId: string, list: GrimmMessageAttachment[]) => void;
+  syncMessageActions: (msgNode: HTMLElement | null, text?: string, itemId?: string) => void;
+  findMentionedPending: (text?: string) => GrimmWorkflowItem[];
+  renderTray: () => void;
+  update: (items?: GrimmWorkflowItem[] | null) => void;
+  renderPanel: (items?: (GrimmWorkflowItem | null | undefined)[] | null) => void;
+}

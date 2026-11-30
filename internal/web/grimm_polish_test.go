@@ -41,7 +41,7 @@ func within(s, before, after string, n int) bool {
 // browser's prompt() dialog.
 func TestGrimmCapIsEditedInlineNotWithPrompt(t *testing.T) {
 	t.Parallel()
-	js := readWebFile(t, "grimm.js")
+	js := readWebFile(t, "dist/grimm.js")
 	// picker.prompt(...) is the attachment helper; a bare prompt( or window.prompt( is the dialog
 	if m := regexp.MustCompile(`(^|[^.\w])(window\.)?prompt\s*\(`).FindString(js); m != "" {
 		t.Errorf("grimm.js still opens a prompt() dialog: %q", m)
@@ -111,7 +111,7 @@ func TestGrimmCapSavesAndStreamsAndRefusesOutOfRange(t *testing.T) {
 // .factory-scratch/grimm-ux-inventory-quinn.md; the browser check covers the rest.
 func TestGrimmPolishFromCrobat(t *testing.T) {
 	t.Parallel()
-	js, css, html := readWebFile(t, "grimm.js"), readWebFile(t, "grimm.css"), readWebFile(t, "grimm.html")
+	js, css, html := readWebFile(t, "dist/grimm.js"), readWebFile(t, "grimm.css"), readWebFile(t, "grimm.html")
 	att := readWebFile(t, "dist/attachments.js")
 	all := js + css + html + att
 	cases := []struct {

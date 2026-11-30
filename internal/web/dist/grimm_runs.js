@@ -1,0 +1,1657 @@
+(() => {
+  // internal/web/ts/grimm_runs.ts
+  var runsByProposal = new Map;
+  var steerItemsByLink = new Map;
+  var steerState = new Map;
+  function dataKey(data) {
+    if (!data)
+      return "";
+    return data.itemKey || data.proposalId || data.runId || "";
+  }
+  function isSteerPending(r) {
+    return !!(r && r.mode === "steer" && r.link_status === "pending");
+  }
+  function isReleased(r) {
+    return !!(r && r.link_status === "released");
+  }
+  var editState = new Map;
+  var denyState = new Map;
+  var replyState = new Map;
+  var busyState = new Map;
+  var expandedInputs = new Set;
+  var hostCatalog = null;
+  var hostCatalogPromise = null;
+  var escMap = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+  function esc(s) {
+    return String(s ?? "").replace(/[&<>"']/g, (c) => escMap[c] ?? c);
+  }
+  function errMsg(e) {
+    return e instanceof Error ? e.message : String(e ?? "");
+  }
+  function sessionID() {
+    const root = document.getElementById("grimm");
+    return root ? root.dataset.session || "" : "";
+  }
+  function secretsConfigured() {
+    const root = document.getElementById("grimm");
+    return !root || root.dataset.secretsConfigured !== "false";
+  }
+  function shortTime(iso) {
+    return iso ? new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+  }
+  function renderMarkdown(text) {
+    if (!text)
+      return "";
+    if (typeof window.grimmMd === "function") {
+      return `<div class="gw-md">${window.grimmMd(text)}</div>`;
+    }
+    return `<pre class="gw-callout-note">${esc(text)}</pre>`;
+  }
+  function extractRepoPrefix(input) {
+    const lines = String(input || "").trim().split(`
+`);
+    const first = lines[0];
+    if (first !== undefined && /^repo:/i.test(first.trim())) {
+      return first.trim().slice(5).trim();
+    }
+    return "";
+  }
+  function stripRepoPrefix(input) {
+    const lines = String(input || "").trim().split(`
+`);
+    const first = lines[0];
+    if (first !== undefined && /^repo:/i.test(first.trim())) {
+      return lines.slice(1).join(`
+`).trim();
+    }
+    return String(input || "").trim();
+  }
+  function shortRepo(repo) {
+    const s = String(repo || "").trim().replace(/\/+$/, "");
+    if (!s)
+      return "";
+    const parts = s.split("/");
+    return parts.length > 2 ? "…/" + parts.slice(-2).join("/") : s;
+  }
+  async function requestJSON(method, path, body) {
+    const r = await fetch(path, {
+      method,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    });
+    if (r.status === 401) {
+      location.href = "/login?next=" + encodeURIComponent(location.pathname);
+      throw new Error("signed out");
+    }
+    const text = await r.text();
+    let data = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch (_) {
+      data = { error: text };
+    }
+    if (!r.ok) {
+      const msg = typeof data.error === "string" && data.error || typeof data.message === "string" && data.message || `${r.status} ${r.statusText}`;
+      throw new Error(msg);
+    }
+    return data;
+  }
+  function postJSON(path, body) {
+    return requestJSON("POST", path, body);
+  }
+  async function querySQL(sql) {
+    const data = await postJSON("/api/sql", { query: sql });
+    return Array.isArray(data.rows) ? data.rows : [];
+  }
+  function loadHostCatalog() {
+    if (hostCatalog)
+      return Promise.resolve(hostCatalog);
+    if (hostCatalogPromise)
+      return hostCatalogPromise;
+    hostCatalogPromise = (async () => {
+      const hosts = [];
+      const reposByHost = new Map;
+      try {
+        const [hRows, rRows] = await Promise.all([
+          querySQL("SELECT name FROM host_status ORDER BY name"),
+          querySQL("SELECT host, directory FROM host_repositories ORDER BY host, directory")
+        ]);
+        for (const row of hRows) {
+          const h = Array.isArray(row) ? row[0] : row?.name;
+          if (h)
+            hosts.push(String(h));
+        }
+        for (const row of rRows) {
+          const h = Array.isArray(row) ? row[0] : row?.host;
+          const d = Array.isArray(row) ? row[1] : row?.directory;
+          if (h && d) {
+            const hs = String(h);
+            const list = reposByHost.get(hs);
+            if (list)
+              list.push(String(d));
+            else
+              reposByHost.set(hs, [String(d)]);
+          }
+        }
+      } catch (_) {}
+      hostCatalog = { hosts, reposByHost };
+      return hostCatalog;
+    })();
+    return hostCatalogPromise;
+  }
+  function statusMeta(r, compact) {
+    if (!r)
+      return { cls: "pending", label: "Pending approval" };
+    if (r.run_id && r.run_status) {
+      if (r.run_status === "running" && r.sent_back) {
+        return { cls: "warn", label: "Sent back" };
+      }
+      if (r.run_status === "waiting") {
+        const ak = r.ask_kind || (r.require_human_signoff || r.step_kind === "signoff" ? "signoff" : "");
+        if (ak === "signoff")
+          return { cls: "waiting", label: "Waiting on Zach · sign-off" };
+        if (ak === "secret")
+          return { cls: "waiting", label: "Waiting on Zach · secret" };
+        return { cls: "waiting", label: "Waiting on Zach" };
+      }
+      const map = {
+        waiting_dependency: ["queued", "Waiting on dep"],
+        dependency_blocked: ["error", "Blocked on dep"],
+        queued: ["queued", "Queued"],
+        finding_project: ["running", "Finding project"],
+        starting: ["running", "Starting"],
+        running: ["running", "Running"],
+        stalled: ["warn", "Stalled"],
+        succeeded: ["done", "Succeeded"],
+        failed: ["error", "Failed"],
+        canceled: ["muted", "Canceled"]
+      };
+      const m = map[r.run_status];
+      return m ? { cls: m[0], label: m[1] } : { cls: "muted", label: r.run_status };
+    }
+    const pmap = {
+      pending: ["pending", "Pending approval"],
+      applied: ["running", "Approved"],
+      rejected: ["muted", "Denied"],
+      withdrawn: ["muted", "Withdrawn"],
+      expired: ["muted", "Expired"],
+      stale: ["warn", compact ? "Stale" : "Stale (workflow changed)"]
+    };
+    const m = r.proposal_status ? pmap[r.proposal_status] : undefined;
+    return m ? { cls: m[0], label: m[1] } : { cls: "muted", label: r.proposal_status || "Pending" };
+  }
+  function stepBadge(s) {
+    const cls = `gw-step gw-step-${esc(s.outcome || "pending")}` + (s.kind === "gate" || s.kind === "signoff" ? " gw-step-gate" : "");
+    const icons = {
+      passed: "✓",
+      skipped: "–",
+      current: "●",
+      waiting: "?",
+      failed: "✕",
+      stalled: "!",
+      canceled: "×",
+      pending: "○"
+    };
+    const icon = (s.outcome ? icons[s.outcome] : undefined) || "○";
+    const kindTag = s.kind === "gate" ? "gate" : s.kind === "signoff" ? "sign-off" : "";
+    return `<span class="${cls}" title="${esc(s.title)}${kindTag ? " (" + kindTag + ")" : ""}: ${esc(s.outcome)}"><i>${icon}</i>${esc(s.title || s.id)}${kindTag ? `<small>${kindTag}</small>` : ""}</span>`;
+  }
+  function guidanceKindLabel(kind) {
+    if (kind === "reply")
+      return "Grimm reply";
+    if (kind === "cancel")
+      return "Canceled via Grimm";
+    return "Grimm input";
+  }
+  function recommendationLabel(rec) {
+    if (rec === "approve")
+      return "Recommends: Approve";
+    if (rec === "send_back")
+      return "Recommends: Send back";
+    if (rec === "deny")
+      return "Recommends: Deny";
+    if (rec === "answer")
+      return "Drafted answer";
+    return "";
+  }
+  function syncAskPrefillState(key, r) {
+    const pf = r && r.ask_prefill;
+    let rp = replyState.get(key);
+    if (!rp) {
+      rp = { draft: "", touched: false, prefillId: "", sending: false, error: "" };
+      replyState.set(key, rp);
+    }
+    if (pf && pf.id && pf.id !== rp.prefillId) {
+      rp.prefillId = pf.id;
+      if (!rp.touched && pf.reply_text) {
+        rp.draft = pf.reply_text;
+      }
+    }
+    return rp;
+  }
+  function renderAskBlock(r, key, opts) {
+    const askKind = r.ask_kind || (r.require_human_signoff || r.step_kind === "signoff" ? "signoff" : "clarification");
+    const isSignoff = askKind === "signoff" || !!r.require_human_signoff || r.step_kind === "signoff";
+    const pendingSecrets = Array.isArray(r.pending_secrets) ? r.pending_secrets : [];
+    const hasSecrets = pendingSecrets.length > 0;
+    const rp = syncAskPrefillState(key, r);
+    const pf = r.ask_prefill;
+    const secOK = secretsConfigured();
+    const compact = !!(opts && opts.compact);
+    const isTray = !!(opts && opts.tray);
+    let title = "Question waiting on you";
+    let calloutCls = "gw-callout-wait";
+    if (isSignoff) {
+      title = "Sign-off waiting on you";
+      calloutCls = "gw-callout-signoff";
+    } else if (hasSecrets) {
+      title = pendingSecrets.length === 1 ? "Secret requested" : "Secrets requested";
+    }
+    let html = `<div class="gw-callout ${calloutCls}${compact ? " gw-callout-compact" : ""}" data-ask-key="${esc(key)}">`;
+    if (!compact) {
+      html += `<div class="gw-callout-head">
+      <b>${esc(title)}${isSignoff || hasSecrets ? ` <span class="gw-tag-browser">Zach only</span>` : ""}</b>
+      <a class="btn sm ghost" href="/workflow-runs/${esc(r.run_id)}">Open run</a>
+    </div>`;
+    }
+    if (r.run_note) {
+      html += isTray ? `<div class="gw-tray-note">${esc(firstLine(r.run_note))}</div>` : renderMarkdown(r.run_note);
+    } else if (r.waiting_on) {
+      html += `<p class="gw-callout-note">${esc(isTray ? firstLine(r.waiting_on) : r.waiting_on)}</p>`;
+    }
+    if (pf && pf.id) {
+      const recText = recommendationLabel(pf.recommendation);
+      const matchesDraft = !pf.reply_text || rp.draft === pf.reply_text;
+      if (isTray || compact) {
+        html += `<div class="gw-tray-prefill" data-prefill-id="${esc(pf.id)}">
+        <span class="gw-prefill-tag">Grimm</span>
+        ${recText ? `<span class="gw-prefill-rec gw-prefill-rec-${esc(pf.recommendation)}">${esc(recText)}</span>` : ""}
+        ${pf.note ? `<span class="gw-prefill-note">${esc(firstLine(pf.note))}</span>` : ""}
+        ${pf.reply_text && !matchesDraft ? `<button type="button" class="gw-more gw-use-ask-prefill">Use draft</button>` : ""}
+        <button type="button" class="gw-more gw-dismiss-prefill" data-prefill-id="${esc(pf.id)}">Dismiss</button>
+      </div>`;
+      } else {
+        html += `<div class="gw-prefill" data-prefill-id="${esc(pf.id)}">
+        <div class="gw-prefill-head">
+          <span class="gw-prefill-tag">Grimm suggestion</span>
+          ${recText ? `<span class="gw-prefill-rec gw-prefill-rec-${esc(pf.recommendation)}">${esc(recText)}</span>` : ""}
+        </div>
+        ${pf.note ? `<div class="gw-prefill-note">${esc(pf.note)}</div>` : ""}
+        ${pf.reply_text && !matchesDraft ? `<pre class="gw-prefill-preview">${esc(pf.reply_text)}</pre>` : ""}
+        <div class="gw-actions">
+          ${pf.reply_text && !matchesDraft ? `<button type="button" class="btn sm ghost gw-use-ask-prefill">Use draft</button>` : ""}
+          <button type="button" class="btn sm ghost gw-dismiss-prefill" data-prefill-id="${esc(pf.id)}">Dismiss</button>
+        </div>
+      </div>`;
+      }
+    }
+    if (hasSecrets) {
+      html += `<div class="gw-secret-box">
+      <div class="gw-secret-meta">Encrypted by Intelligence; fetched only with this run's host key and never saved in chat transcripts or run events.</div>
+      ${!secOK ? `<div class="gw-err" role="alert">Secret storage is not configured on this server (<code>INTELLIGENCE_SECRETS_KEY</code>). You can still send a plain reply.</div>` : ""}
+      ${pendingSecrets.map((sec) => {
+        const fid = `gw-sec-${esc(key)}-${esc(sec.id)}`;
+        return `<div class="gw-secret-field">
+          <label for="${fid}"><b>${esc(sec.name)}</b>${sec.username ? ` <span class="gw-meta">(username: <code>${esc(sec.username)}</code>)</span>` : ""}</label>
+          ${sec.purpose ? `<div class="gw-secret-purpose">${esc(sec.purpose)}</div>` : ""}
+          <div class="gw-secret-row">
+            ${sec.multiline ? `<textarea id="${fid}" class="gw-secret-input gw-secret-multiline masked" data-secret-id="${esc(sec.id)}" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" rows="3" placeholder="Paste secret value" ${!secOK || rp.sending ? "disabled" : ""}></textarea>` : `<input id="${fid}" type="password" class="gw-secret-input" data-secret-id="${esc(sec.id)}" autocomplete="new-password" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Enter secret value" ${!secOK || rp.sending ? "disabled" : ""}>`}
+            <button type="button" class="btn sm ghost gw-toggle-secret" data-secret-target="${fid}" ${!secOK ? "disabled" : ""}>Show</button>
+          </div>
+        </div>`;
+      }).join("")}
+    </div>`;
+    }
+    const placeholder = hasSecrets ? "Optional non-secret note (never paste secret values here)…" : isSignoff ? "Optional note with approval, or explain what to change when sending back…" : "Reply directly to this run…";
+    html += `<div class="gw-reply-form">
+    ${!isTray && !compact && pf && pf.reply_text && !rp.touched ? `<div class="gw-prefill-hint">Prefilled by Grimm — edit before sending.</div>` : ""}
+    <textarea class="gw-reply-area" rows="${isTray || compact ? 1 : 2}" placeholder="${esc(placeholder)}" ${rp.sending ? "disabled" : ""}>${esc(rp.draft)}</textarea>
+    ${rp.error ? `<div class="gw-err" role="alert">${esc(rp.error)}</div>` : ""}
+    <div class="gw-actions">`;
+    if (hasSecrets) {
+      const label = pendingSecrets.length === 1 ? "secret" : "secrets";
+      if (isSignoff) {
+        html += `<button type="button" class="btn sm primary gw-secret-submit" data-approve="true" ${!secOK || rp.sending ? "disabled" : ""}>${rp.sending ? "Sending…" : `Store ${label} & approve sign-off`}</button>
+        <button type="button" class="btn sm ghost gw-secret-submit" data-approve="false" ${!secOK || rp.sending ? "disabled" : ""}>Store ${label} & reply</button>
+        <button type="button" class="btn sm ghost gw-reply-send" data-approve="false" ${rp.sending ? "disabled" : ""}>Send plain reply</button>`;
+      } else {
+        html += `<button type="button" class="btn sm primary gw-secret-submit" data-approve="false" ${!secOK || rp.sending ? "disabled" : ""}>${rp.sending ? "Sending…" : `Store ${label} & reply`}</button>
+        <button type="button" class="btn sm ghost gw-reply-send" data-approve="false" ${rp.sending ? "disabled" : ""}>Send plain reply</button>`;
+      }
+    } else if (isSignoff) {
+      html += `<button type="button" class="btn sm primary gw-reply-send" data-approve="true" ${rp.sending ? "disabled" : ""}>${rp.sending ? "Sending…" : "Approve sign-off"}</button>
+      <button type="button" class="btn sm danger gw-reply-send" data-approve="false" data-send-back="true" ${rp.sending ? "disabled" : ""}>Send back</button>`;
+    } else {
+      html += `<button type="button" class="btn sm primary gw-reply-send" data-approve="false" ${rp.sending ? "disabled" : ""}>${rp.sending ? "Sending…" : "Send answer"}</button>`;
+    }
+    html += `</div></div></div>`;
+    return html;
+  }
+  function wireAskBlock(container, r, key, rerender) {
+    if (!container || !r || !r.run_id)
+      return;
+    const runId = r.run_id;
+    const replyArea = container.querySelector(".gw-reply-area");
+    if (replyArea) {
+      replyArea.addEventListener("input", () => {
+        const cur = replyState.get(key) || { draft: "", touched: false, prefillId: "", sending: false, error: "" };
+        replyState.set(key, { ...cur, draft: replyArea.value, touched: true, error: "" });
+      });
+    }
+    const useDraftBtn = container.querySelector(".gw-use-ask-prefill");
+    if (useDraftBtn && r.ask_prefill) {
+      const pf = r.ask_prefill;
+      useDraftBtn.addEventListener("click", () => {
+        const cur = replyState.get(key) || { draft: "", touched: false, prefillId: pf.id, sending: false, error: "" };
+        replyState.set(key, { ...cur, draft: pf.reply_text || "", touched: false, error: "" });
+        rerender();
+      });
+    }
+    const dismissBtn = container.querySelector(".gw-dismiss-prefill");
+    if (dismissBtn) {
+      dismissBtn.addEventListener("click", async () => {
+        const pfid = dismissBtn.dataset.prefillId || "";
+        if (!pfid)
+          return;
+        try {
+          await postJSON(`/api/grimm/sessions/${encodeURIComponent(sessionID())}/workflow-prefills/${encodeURIComponent(pfid)}/dismiss`, {});
+          if (r.ask_prefill && r.ask_prefill.id === pfid)
+            r.ask_prefill = null;
+        } catch (e) {
+          const cur = replyState.get(key) || { draft: "", touched: false, prefillId: "", sending: false, error: "" };
+          replyState.set(key, { ...cur, error: errMsg(e) });
+        }
+        rerender();
+      });
+    }
+    for (const toggleBtn of container.querySelectorAll(".gw-toggle-secret")) {
+      toggleBtn.addEventListener("click", () => {
+        const target = document.getElementById(toggleBtn.dataset.secretTarget || "");
+        if (!target)
+          return;
+        if (target.tagName === "TEXTAREA") {
+          const masked = target.classList.toggle("masked");
+          toggleBtn.textContent = masked ? "Show" : "Hide";
+        } else {
+          const inputEl = target;
+          const hidden = inputEl.type === "password";
+          inputEl.type = hidden ? "text" : "password";
+          toggleBtn.textContent = hidden ? "Hide" : "Show";
+        }
+      });
+    }
+    for (const secBtn of container.querySelectorAll(".gw-secret-submit")) {
+      secBtn.addEventListener("click", async () => {
+        const approve = secBtn.dataset.approve === "true";
+        const inputs = [...container.querySelectorAll(".gw-secret-input")];
+        const secrets = [];
+        for (const inp of inputs) {
+          const val = inp.value;
+          if (!val) {
+            const cur = replyState.get(key) || { draft: "", touched: false, prefillId: "", sending: false, error: "" };
+            replyState.set(key, { ...cur, error: "Fill in every requested secret, or use Send plain reply." });
+            rerender();
+            return;
+          }
+          secrets.push({ id: inp.dataset.secretId, value: val });
+        }
+        const note = replyArea ? replyArea.value.trim() : "";
+        const cur = replyState.get(key) || { draft: note, touched: true, prefillId: "", sending: false, error: "" };
+        replyState.set(key, { ...cur, draft: note, sending: true, error: "" });
+        try {
+          await postJSON(`/api/workflow-runs/${encodeURIComponent(runId)}/secrets`, { secrets, text: note, approve });
+          for (const inp of inputs)
+            inp.value = "";
+          replyState.delete(key);
+        } catch (e) {
+          replyState.set(key, { ...cur, draft: note, sending: false, error: errMsg(e) });
+        }
+        rerender();
+      });
+    }
+    for (const sendBtn of container.querySelectorAll(".gw-reply-send")) {
+      sendBtn.addEventListener("click", async () => {
+        const approve = sendBtn.dataset.approve === "true";
+        const sendBack = sendBtn.dataset.sendBack === "true";
+        const val = replyArea ? replyArea.value.trim() : "";
+        if (!approve && !val) {
+          const cur = replyState.get(key) || { draft: "", touched: false, prefillId: "", sending: false, error: "" };
+          replyState.set(key, {
+            ...cur,
+            draft: replyArea ? replyArea.value : "",
+            sending: false,
+            error: sendBack ? "Add a note explaining what to change before sending back." : "Reply cannot be empty."
+          });
+          rerender();
+          return;
+        }
+        const cur = replyState.get(key) || { draft: val, touched: true, prefillId: "", sending: false, error: "" };
+        replyState.set(key, { ...cur, draft: val, sending: true, error: "" });
+        rerender();
+        try {
+          await postJSON(`/api/workflow-runs/${encodeURIComponent(runId)}/reply`, { text: val, approve });
+          replyState.delete(key);
+        } catch (e) {
+          replyState.set(key, { ...cur, draft: val, sending: false, error: errMsg(e) });
+        }
+        rerender();
+      });
+    }
+  }
+  function populateCard(node, it, r) {
+    const data = it && it.data || {};
+    const pid = r && r.proposal_id || data.proposalId || "";
+    const wfName = r && r.workflow_name || data.workflowName || "Workflow";
+    const host = r && r.host || data.host || "";
+    const input = r && r.input || "";
+    const repo = r ? r.repo || extractRepoPrefix(input) : data.repo || extractRepoPrefix(input);
+    const summary = r && r.summary || it && it.body || "";
+    const st = statusMeta(r);
+    const ed = editState.get(pid);
+    const isPending = !r || r.proposal_status === "pending";
+    const pf = isPending && r && r.proposal_prefill && r.proposal_prefill.id ? r.proposal_prefill : null;
+    const propModel = { proposal_id: pid, host, repo, summary, input, proposal_prefill: pf };
+    node.className = `gw-card gw-st-${st.cls}`;
+    node.dataset.proposalId = pid;
+    const headRight = `<span class="gw-badge gw-badge-${st.cls}"><i></i>${esc(st.label)}</span>`;
+    let links = "";
+    if (r && r.run_id) {
+      links = `<a class="gw-link" href="/workflow-runs/${esc(r.run_id)}">Open run →</a><a class="gw-link muted" href="/workflows">Workflows</a>`;
+    } else if (pid) {
+      links = `<a class="gw-link muted" href="/workflow-proposals/${esc(pid)}">Review proposal →</a>`;
+    }
+    let inputPreviewHTML = "";
+    if (input) {
+      const long = input.length > 260 || input.split(`
+`).length > 4;
+      const open = expandedInputs.has(pid);
+      const shown = long && !open ? input.slice(0, 260) + "…" : input;
+      inputPreviewHTML = `<div class="gw-input-wrap"><pre class="gw-input">${esc(shown)}</pre>${long ? `<button type="button" class="gw-more">${open ? "Show less" : "Show full input"}</button>` : ""}</div>`;
+    }
+    let bodyHTML = "";
+    if (isPending) {
+      bodyHTML += renderProposalInlineBlock(propModel, pid, { inputPreviewHTML, editRows: 5 });
+    } else {
+      if (summary) {
+        bodyHTML += `<div class="gw-summary">${esc(summary)}</div>`;
+      }
+      if (inputPreviewHTML) {
+        bodyHTML += inputPreviewHTML;
+      }
+      if (r && r.proposal_status === "rejected" && r.reject_reason) {
+        bodyHTML += `<div class="gw-callout gw-callout-info"><b>Denied:</b> ${esc(r.reject_reason)}</div>`;
+      }
+      if (r && r.run_id) {
+        if ((r.step_count ?? 0) > 0 && (r.run_step ?? -1) >= 0) {
+          const stepCount = r.step_count ?? 0;
+          const runStep = r.run_step ?? 0;
+          const idx = Math.min(runStep + 1, stepCount);
+          const kindSuffix = r.step_kind && r.step_kind !== "step" ? ` · ${r.step_kind === "signoff" ? "sign-off" : r.step_kind}` : "";
+          bodyHTML += `<div class="gw-progress">
+          <span class="gw-step-now">Step ${idx}/${stepCount}: <b>${esc(r.step_title || r.step_id)}</b>${esc(kindSuffix)}</span>
+          ${r.run_updated_at ? `<span class="gw-time">${esc(shortTime(r.run_updated_at))}</span>` : ""}
+        </div>`;
+        }
+        const steps = Array.isArray(r.steps) ? r.steps : [];
+        if (steps.length) {
+          bodyHTML += `<div class="gw-steps">${steps.map(stepBadge).join("")}</div>`;
+        }
+        if (r.run_status === "queued" && r.queue_reason) {
+          bodyHTML += `<div class="gw-callout gw-callout-info"><b>Queued:</b> ${esc(r.queue_reason)}</div>`;
+        }
+        if (r.run_status === "waiting") {
+          const hasAskCard = askItemsByKey.has(`ask:${pid}:${Number(r.ask_event_id || 0)}`);
+          if (hasAskCard) {
+            bodyHTML += `<div class="gw-callout gw-callout-wait">
+            <div class="gw-callout-head">
+              <b>Waiting on you in chat below</b>
+              <a class="btn sm ghost" href="/workflow-runs/${esc(r.run_id)}">Open run</a>
+            </div>
+            ${r.run_note ? `<div class="gw-callout-note">${esc(firstLine(r.run_note))}</div>` : ""}
+          </div>`;
+          } else {
+            bodyHTML += renderAskBlock(r, `card:${pid}`);
+          }
+        }
+        const grimmEvents = Array.isArray(r.grimm_events) ? r.grimm_events : [];
+        if (grimmEvents.length) {
+          bodyHTML += `<div class="gw-guidance">
+          <div class="gw-guidance-head">Grimm mid-run guidance (${grimmEvents.length})</div>
+          <ul class="gw-guidance-list">${grimmEvents.map((ev) => `<li class="gw-guidance-item gw-guidance-${esc(ev.kind || "input")}">
+            <div class="gw-guidance-meta"><span class="gw-guidance-kind">${esc(guidanceKindLabel(ev.kind))}</span>${ev.at ? `<span class="gw-time">${esc(shortTime(ev.at))}</span>` : ""}</div>
+            <div class="gw-guidance-text">${renderMarkdown(ev.text || "")}</div>
+          </li>`).join("")}</ul>
+        </div>`;
+        }
+        if (r.run_status === "succeeded" && (r.done_summary || Array.isArray(r.deliverables) && r.deliverables.length)) {
+          const delivs = Array.isArray(r.deliverables) ? r.deliverables : [];
+          bodyHTML += `<div class="gw-callout gw-callout-done">
+          ${r.done_summary ? `<div class="gw-callout-note">${renderMarkdown(r.done_summary)}</div>` : ""}
+          ${delivs.length ? `<div class="gw-delivs"><b>Deliverables:</b> ${delivs.map((d) => `<code>${esc(d)}</code>`).join(" ")}</div>` : ""}
+        </div>`;
+        }
+        if (r.run_error) {
+          bodyHTML += `<div class="gw-callout gw-callout-err"><b>${r.run_status === "stalled" ? "Stalled" : "Error"}:</b> ${esc(r.run_error)}</div>`;
+        }
+      } else if (r && r.proposal_status === "stale") {
+        bodyHTML += `<div class="gw-callout gw-callout-err">The workflow definition changed after this request. Ask Grimm to request it again.</div>`;
+      }
+      if (ed && ed.actionError) {
+        bodyHTML += `<div class="gw-err" role="alert">${esc(ed.actionError)}</div>`;
+      }
+    }
+    node.innerHTML = `<div class="gw-head">
+      <div class="gw-title-wrap">
+        <span class="gw-ico" aria-hidden="true">⚡</span>
+        <span class="gw-title">${esc(wfName)}</span>
+        ${host ? `<code class="gw-host">${esc(host)}</code>` : ""}
+        ${repo ? `<code class="gw-repo" title="${esc(repo)}">${esc(shortRepo(repo))}</code>` : ""}
+      </div>
+      ${headRight}
+    </div>
+    <div class="gw-body">${bodyHTML}</div>
+    <div class="gw-foot">
+      <span class="gw-meta">${r && r.decided_at ? `Decided ${esc(shortTime(r.decided_at))}` : r && r.created_at ? `Requested ${esc(shortTime(r.created_at))}` : "Workflow request"}</span>
+      <div class="gw-links">${links}</div>
+    </div>`;
+    const rerender = () => populateCard(node, it, runsByProposal.get(pid) || r);
+    const moreBtn = node.querySelector(".gw-more");
+    if (moreBtn) {
+      moreBtn.addEventListener("click", () => {
+        if (expandedInputs.has(pid))
+          expandedInputs.delete(pid);
+        else
+          expandedInputs.add(pid);
+        rerender();
+      });
+    }
+    if (isPending && pid) {
+      wireProposalInlineBlock(node, propModel, pid, rerender);
+    }
+    if (r && r.run_id && r.run_status === "waiting") {
+      wireAskBlock(node.querySelector(`[data-ask-key="card:${CSS.escape(pid)}"]`), r, `card:${pid}`, rerender);
+    }
+  }
+  var threadItemsByProposal = new Map;
+  var askItemsByKey = new Map;
+  var attachItemsByKey = new Map;
+  var msgTextById = new Map;
+  var msgAttachmentsById = new Map;
+  var trayCollapsed = false;
+  var trayUserToggled = false;
+  function isPhoneViewport() {
+    return typeof window.matchMedia === "function" && window.matchMedia("(max-width: 720px)").matches;
+  }
+  function itemKey(r) {
+    if (!r)
+      return "";
+    return r.item_key || r.proposal_id || r.run_id || "";
+  }
+  function setMessageAttachments(itemId, list) {
+    if (!itemId)
+      return;
+    const cleaned = Array.isArray(list) ? list.filter((x) => x && (x.itemKey || x.proposalId || x.runId)) : [];
+    if (cleaned.length)
+      msgAttachmentsById.set(itemId, cleaned);
+    else
+      msgAttachmentsById.delete(itemId);
+  }
+  function isSessionArchived() {
+    const root = document.getElementById("grimm");
+    return !!(root && root.dataset.status === "archived");
+  }
+  function isNeedsYou(r) {
+    if (!r || !itemKey(r) || isReleased(r))
+      return false;
+    if (isSteerPending(r))
+      return true;
+    if (r.run_id)
+      return r.run_status === "waiting";
+    return r.proposal_status === "pending";
+  }
+  function needsYouRank(r) {
+    if (isSteerPending(r))
+      return 3;
+    if (r.run_id && r.run_status === "waiting") {
+      const ak = r.ask_kind || (r.require_human_signoff || r.step_kind === "signoff" ? "signoff" : "clarification");
+      if (ak === "signoff")
+        return 0;
+      if (ak === "secret")
+        return 1;
+      return 2;
+    }
+    return 3;
+  }
+  function isHexChar(ch) {
+    return !!ch && /[0-9a-f]/i.test(ch);
+  }
+  function findMentionedPending(text) {
+    const src = String(text || "");
+    if (!src)
+      return [];
+    const pending = [];
+    for (const r of runsByProposal.values()) {
+      if (isNeedsYou(r))
+        pending.push(r);
+    }
+    if (!pending.length)
+      return [];
+    const re = /[0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?|[0-9a-f]{8,32}/gi;
+    const matched = [];
+    const seen = new Set;
+    let m;
+    while ((m = re.exec(src)) !== null) {
+      const start = m.index;
+      const end = start + m[0].length;
+      if (start > 0 && isHexChar(src[start - 1]))
+        continue;
+      if (end < src.length && isHexChar(src[end]))
+        continue;
+      const tok = m[0].toLowerCase();
+      for (const r of pending) {
+        const k = itemKey(r);
+        if (!k || seen.has(k))
+          continue;
+        const pid = String(r.proposal_id || "").toLowerCase();
+        const rid = String(r.run_id || "").toLowerCase();
+        if (pid && (pid === tok || pid.startsWith(tok)) || rid && (rid === tok || rid.startsWith(tok))) {
+          seen.add(k);
+          matched.push(r);
+        }
+      }
+    }
+    return matched;
+  }
+  function renderProposalInlineBlock(r, scopeKey, opts) {
+    const pid = r.proposal_id || "";
+    const host = r.host || "";
+    const input = r.input || "";
+    const repo = r.repo || extractRepoPrefix(input);
+    const summary = r.summary || "";
+    const busy = busyState.get(pid) || "";
+    const ed = editState.get(scopeKey);
+    const dn = denyState.get(scopeKey);
+    const pf = r.proposal_prefill && r.proposal_prefill.id ? r.proposal_prefill : null;
+    const isRunOp = !r.proposal_operation || r.proposal_operation === "run";
+    const inputPreviewHTML = opts && opts.inputPreviewHTML || "";
+    const editRows = opts && opts.editRows || 4;
+    let html = "";
+    if (summary && !(ed && ed.open)) {
+      html += `<div class="gw-summary">${esc(summary)}</div>`;
+    }
+    if (pf && !(ed && ed.open)) {
+      const recText = recommendationLabel(pf.recommendation);
+      const changes = [];
+      if (pf.summary)
+        changes.push(`<div><b>Summary:</b> ${esc(pf.summary)}</div>`);
+      if (pf.host)
+        changes.push(`<div><b>Host:</b> <code>${esc(pf.host)}</code></div>`);
+      if (pf.repo)
+        changes.push(`<div><b>Repo:</b> <code>${esc(pf.repo)}</code></div>`);
+      if (pf.input)
+        changes.push(`<div><b>Brief:</b><pre class="gw-prefill-preview">${esc(pf.input)}</pre></div>`);
+      html += `<div class="gw-prefill" data-prefill-id="${esc(pf.id)}">
+      <div class="gw-prefill-head">
+        <span class="gw-prefill-tag">Grimm suggestion</span>
+        ${recText ? `<span class="gw-prefill-rec gw-prefill-rec-${esc(pf.recommendation)}">${esc(recText)}</span>` : ""}
+      </div>
+      ${pf.note ? `<div class="gw-prefill-note">${esc(pf.note)}</div>` : ""}
+      ${changes.length ? `<div class="gw-prefill-changes">${changes.join("")}</div>` : ""}
+      <div class="gw-actions">
+        ${pf.summary || pf.host || pf.repo || pf.input ? `<button type="button" class="btn sm primary gw-apply-prefill" ${busy ? "disabled" : ""}>Apply suggestion</button>` : ""}
+        ${pf.summary || pf.host || pf.repo || pf.input ? `<button type="button" class="btn sm ghost gw-edit-prefill" ${busy ? "disabled" : ""}>Edit with suggestion</button>` : ""}
+        <button type="button" class="btn sm ghost gw-dismiss-prop-prefill" data-prefill-id="${esc(pf.id)}" ${busy ? "disabled" : ""}>Dismiss</button>
+      </div>
+    </div>`;
+    }
+    if (ed && ed.open) {
+      const hosts = [...new Set([...hostCatalog ? hostCatalog.hosts : [], host, ed.host].filter((h) => Boolean(h)))];
+      const curHost = ed.host || host;
+      const repos = hostCatalog && hostCatalog.reposByHost.get(curHost) || [];
+      const listId = `gw-repos-${esc(scopeKey)}`;
+      html += `<div class="gw-edit">
+      <div class="gw-edit-field">
+        <label class="gw-edit-label">Summary</label>
+        <input type="text" class="gw-edit-input gw-edit-summary" value="${esc(ed.summary)}" placeholder="Short summary" ${ed.saving ? "disabled" : ""}>
+      </div>
+      <div class="gw-edit-grid">
+        <div class="gw-edit-field">
+          <label class="gw-edit-label">Host</label>
+          <select class="gw-edit-input gw-edit-host" ${ed.saving ? "disabled" : ""}>
+            ${hosts.map((h) => `<option value="${esc(h)}"${h === curHost ? " selected" : ""}>${esc(h)}</option>`).join("")}
+          </select>
+        </div>
+        <div class="gw-edit-field">
+          <label class="gw-edit-label">Repository</label>
+          <input type="text" class="gw-edit-input gw-edit-repo" list="${listId}" value="${esc(ed.repo)}" placeholder="/path/to/repo (optional)" ${ed.saving ? "disabled" : ""}>
+          <datalist id="${listId}">${repos.map((rp) => `<option value="${esc(rp)}"></option>`).join("")}</datalist>
+        </div>
+      </div>
+      <div class="gw-edit-field">
+        <label class="gw-edit-label">Brief / task input</label>
+        <textarea class="gw-edit-area" rows="${editRows}" ${ed.saving ? "disabled" : ""}>${esc(ed.input)}</textarea>
+      </div>
+      ${ed.error ? `<div class="gw-err" role="alert">${esc(ed.error)}</div>` : ""}
+      <div class="gw-actions">
+        <button type="button" class="btn sm primary gw-save-edit" ${ed.saving ? "disabled" : ""}>${ed.saving ? "Saving…" : "Save changes"}</button>
+        <button type="button" class="btn sm ghost gw-cancel-edit" ${ed.saving ? "disabled" : ""}>Cancel</button>
+      </div>
+    </div>`;
+    } else {
+      if (inputPreviewHTML) {
+        html += inputPreviewHTML;
+      }
+      if (pid) {
+        if (dn && dn.open) {
+          html += `<div class="gw-deny-box">
+          <label class="gw-edit-label">Reason for denying (optional)</label>
+          <input type="text" class="gw-edit-input gw-deny-reason" value="${esc(dn.reason)}" placeholder="Tell Grimm why so it can adjust…" ${dn.sending ? "disabled" : ""}>
+          ${dn.error ? `<div class="gw-err" role="alert">${esc(dn.error)}</div>` : ""}
+          <div class="gw-actions">
+            <button type="button" class="btn sm danger gw-confirm-deny" ${dn.sending ? "disabled" : ""}>${dn.sending ? "Denying…" : "Confirm deny"}</button>
+            <button type="button" class="btn sm ghost gw-cancel-deny" ${dn.sending ? "disabled" : ""}>Cancel</button>
+          </div>
+        </div>`;
+        } else {
+          html += `<div class="gw-actions">
+          <button type="button" class="btn sm primary gw-approve" ${busy ? "disabled" : ""}>${busy === "Approving…" ? "Approving…" : isRunOp ? "Approve &amp; start" : "Approve"}</button>
+          ${isRunOp ? `<button type="button" class="btn sm ghost gw-edit-btn" ${busy ? "disabled" : ""}>Edit</button>` : ""}
+          <button type="button" class="btn sm danger gw-reject" ${busy ? "disabled" : ""}>${busy === "Denying…" ? "Denying…" : "Deny"}</button>
+        </div>`;
+        }
+      }
+    }
+    if (ed && ed.actionError) {
+      html += `<div class="gw-err" role="alert">${esc(ed.actionError)}</div>`;
+    }
+    return html;
+  }
+  function wireProposalInlineBlock(container, r, scopeKey, rerender) {
+    if (!container || !r || !r.proposal_id)
+      return;
+    const pid = r.proposal_id;
+    const host = r.host || "";
+    const input = r.input || "";
+    const repo = r.repo || extractRepoPrefix(input);
+    const summary = r.summary || "";
+    const pf = r.proposal_prefill && r.proposal_prefill.id ? r.proposal_prefill : null;
+    const appBtn = container.querySelector(".gw-approve");
+    if (appBtn) {
+      appBtn.addEventListener("click", async () => {
+        busyState.set(pid, "Approving…");
+        editState.delete(scopeKey);
+        denyState.delete(scopeKey);
+        rerender();
+        try {
+          await postJSON(`/api/workflow-proposals/${encodeURIComponent(pid)}/approve`, {});
+        } catch (e) {
+          editState.set(scopeKey, { open: false, actionError: errMsg(e) });
+        } finally {
+          busyState.delete(pid);
+          rerender();
+        }
+      });
+    }
+    const rejBtn = container.querySelector(".gw-reject");
+    if (rejBtn) {
+      rejBtn.addEventListener("click", () => {
+        denyState.set(scopeKey, { open: true, reason: "", sending: false, error: "" });
+        rerender();
+        const inp = container.querySelector(".gw-deny-reason");
+        if (inp)
+          inp.focus();
+      });
+    }
+    const denyInput = container.querySelector(".gw-deny-reason");
+    if (denyInput) {
+      denyInput.addEventListener("input", () => {
+        const cur = denyState.get(scopeKey) || { open: true, reason: "", sending: false, error: "" };
+        denyState.set(scopeKey, { ...cur, reason: denyInput.value, error: "" });
+      });
+    }
+    const cancelDeny = container.querySelector(".gw-cancel-deny");
+    if (cancelDeny) {
+      cancelDeny.addEventListener("click", () => {
+        denyState.delete(scopeKey);
+        rerender();
+      });
+    }
+    const confirmDeny = container.querySelector(".gw-confirm-deny");
+    if (confirmDeny) {
+      confirmDeny.addEventListener("click", async () => {
+        const reason = denyInput ? denyInput.value.trim() : "";
+        denyState.set(scopeKey, { open: true, reason, sending: true, error: "" });
+        rerender();
+        try {
+          await postJSON(`/api/workflow-proposals/${encodeURIComponent(pid)}/reject`, reason ? { reason } : {});
+          denyState.delete(scopeKey);
+        } catch (e) {
+          denyState.set(scopeKey, { open: true, reason, sending: false, error: errMsg(e) });
+        }
+        rerender();
+      });
+    }
+    const openEditor = (seed) => {
+      denyState.delete(scopeKey);
+      editState.set(scopeKey, {
+        open: true,
+        summary: seed && seed.summary ? seed.summary : summary,
+        input: seed && seed.input ? stripRepoPrefix(seed.input) : stripRepoPrefix(input),
+        repo: seed && seed.repo ? seed.repo : repo,
+        host: seed && seed.host ? seed.host : host,
+        saving: false,
+        error: ""
+      });
+      rerender();
+      loadHostCatalog().then(() => {
+        if (editState.get(scopeKey)?.open)
+          rerender();
+      });
+      const ta = container.querySelector(".gw-edit-area");
+      if (ta)
+        ta.focus();
+    };
+    const editBtn = container.querySelector(".gw-edit-btn");
+    if (editBtn)
+      editBtn.addEventListener("click", () => openEditor(null));
+    const editPrefillBtn = container.querySelector(".gw-edit-prefill");
+    if (editPrefillBtn && pf)
+      editPrefillBtn.addEventListener("click", () => openEditor(pf));
+    const applyPrefillBtn = container.querySelector(".gw-apply-prefill");
+    if (applyPrefillBtn && pf) {
+      applyPrefillBtn.addEventListener("click", async () => {
+        busyState.set(pid, "Applying…");
+        rerender();
+        const payload = {
+          summary: pf.summary || summary,
+          input: pf.input ? stripRepoPrefix(pf.input) : stripRepoPrefix(input),
+          repo: pf.repo || repo,
+          host: pf.host || host
+        };
+        try {
+          await requestJSON("PUT", `/api/grimm/sessions/${encodeURIComponent(sessionID())}/workflow-requests/${encodeURIComponent(pid)}`, payload);
+          const cur = runsByProposal.get(pid);
+          if (cur) {
+            cur.summary = payload.summary;
+            cur.repo = payload.repo;
+            cur.host = payload.host;
+            cur.input = payload.repo ? `Repo: ${payload.repo}
+
+${payload.input}` : payload.input;
+            cur.proposal_prefill = null;
+          }
+        } catch (e) {
+          editState.set(scopeKey, { open: false, actionError: errMsg(e) });
+        } finally {
+          busyState.delete(pid);
+          rerender();
+        }
+      });
+    }
+    const dismissPropPrefill = container.querySelector(".gw-dismiss-prop-prefill");
+    if (dismissPropPrefill) {
+      dismissPropPrefill.addEventListener("click", async () => {
+        const pfid = dismissPropPrefill.dataset.prefillId || "";
+        if (!pfid)
+          return;
+        try {
+          await postJSON(`/api/grimm/sessions/${encodeURIComponent(sessionID())}/workflow-prefills/${encodeURIComponent(pfid)}/dismiss`, {});
+          const cur = runsByProposal.get(pid);
+          if (cur && cur.proposal_prefill && cur.proposal_prefill.id === pfid)
+            cur.proposal_prefill = null;
+        } catch (e) {
+          editState.set(scopeKey, { open: false, actionError: errMsg(e) });
+        }
+        rerender();
+      });
+    }
+    const hostSelect = container.querySelector(".gw-edit-host");
+    if (hostSelect) {
+      hostSelect.addEventListener("change", () => {
+        const cur = editState.get(scopeKey);
+        if (!cur)
+          return;
+        cur.host = hostSelect.value;
+        const dl = container.querySelector(`#gw-repos-${CSS.escape(scopeKey)}`);
+        if (dl && hostCatalog) {
+          const repos = hostCatalog.reposByHost.get(cur.host) || [];
+          dl.innerHTML = repos.map((rp) => `<option value="${esc(rp)}"></option>`).join("");
+        }
+      });
+    }
+    const cancelBtn = container.querySelector(".gw-cancel-edit");
+    if (cancelBtn) {
+      cancelBtn.addEventListener("click", () => {
+        editState.delete(scopeKey);
+        rerender();
+      });
+    }
+    const saveBtn = container.querySelector(".gw-save-edit");
+    if (saveBtn) {
+      saveBtn.addEventListener("click", async () => {
+        const sumEl = container.querySelector(".gw-edit-summary");
+        const hostEl = container.querySelector(".gw-edit-host");
+        const repoEl = container.querySelector(".gw-edit-repo");
+        const ta = container.querySelector(".gw-edit-area");
+        const nextSummary = sumEl ? sumEl.value.trim() : summary;
+        const nextHost = hostEl ? hostEl.value.trim() : host;
+        const nextRepo = repoEl ? repoEl.value.trim() : "";
+        const nextInput = ta ? ta.value.trim() : "";
+        if (!nextInput) {
+          editState.set(scopeKey, { open: true, summary: nextSummary, input: "", repo: nextRepo, host: nextHost, saving: false, error: "Brief cannot be empty." });
+          rerender();
+          return;
+        }
+        editState.set(scopeKey, { open: true, summary: nextSummary, input: nextInput, repo: nextRepo, host: nextHost, saving: true, error: "" });
+        rerender();
+        try {
+          await requestJSON("PUT", `/api/grimm/sessions/${encodeURIComponent(sessionID())}/workflow-requests/${encodeURIComponent(pid)}`, {
+            summary: nextSummary,
+            input: nextInput,
+            repo: nextRepo,
+            host: nextHost
+          });
+          editState.delete(scopeKey);
+          const cur = runsByProposal.get(pid);
+          if (cur) {
+            cur.summary = nextSummary || cur.summary;
+            cur.host = nextHost || cur.host;
+            cur.repo = nextRepo;
+            cur.input = nextRepo ? `Repo: ${nextRepo}
+
+${nextInput}` : nextInput;
+            cur.proposal_prefill = null;
+          }
+        } catch (e) {
+          editState.set(scopeKey, { open: true, summary: nextSummary, input: nextInput, repo: nextRepo, host: nextHost, saving: false, error: errMsg(e) });
+        }
+        rerender();
+      });
+    }
+  }
+  function renderSteerBlock(r, scopeKey, data) {
+    const d = data || {};
+    const st = steerState.get(scopeKey) || {};
+    const reason = r.link_reason || d.reason || "";
+    const holderID = r.steer_holder_session_id || "";
+    const holderTitle = r.steer_holder_title || "";
+    const run = (r.run_id || d.runId || "").slice(0, 8);
+    let html = "";
+    if (reason)
+      html += `<div class="gw-summary">${esc(reason)}</div>`;
+    if (holderID) {
+      html += `<div class="gw-callout gw-callout-wait gw-steer-holder"><span>Steered now by <b>${esc(holderTitle || "another Grimm session")}</b> <code>${esc(holderID.slice(0, 8))}</code>. Approving hands the run over; that session keeps tracking it read-only.</span></div>`;
+    }
+    html += `<div class="gw-callout-note gw-steer-note">Lets this Grimm session send input to and cancel run <code>${esc(run)}</code>. Approvals, asks, sign-offs and secrets stay yours.</div>`;
+    if (st.error)
+      html += `<div class="gw-err" role="alert">${esc(st.error)}</div>`;
+    html += `<div class="gw-actions">
+    <button type="button" class="btn sm primary gw-steer-approve" ${st.busy ? "disabled" : ""}>${st.busy === "approve" ? "Approving…" : "Approve steering"}</button>
+    <button type="button" class="btn sm danger gw-steer-deny" ${st.busy ? "disabled" : ""}>${st.busy === "deny" ? "Denying…" : "Deny"}</button>
+  </div>`;
+    return `<div class="gw-steer" data-steer-key="${esc(scopeKey)}">${html}</div>`;
+  }
+  function wireSteerBlock(container, r, scopeKey, rerender) {
+    if (!container || !r || !r.link_id)
+      return;
+    const linkId = String(r.link_id);
+    const decide = async (action) => {
+      steerState.set(scopeKey, { busy: action });
+      rerender();
+      try {
+        await postJSON(`/api/grimm/sessions/${encodeURIComponent(sessionID())}/run-links/${encodeURIComponent(linkId)}/${action}`, {});
+        steerState.delete(scopeKey);
+      } catch (e) {
+        steerState.set(scopeKey, { error: errMsg(e) });
+      }
+      rerender();
+    };
+    const approve = container.querySelector(".gw-steer-approve");
+    if (approve)
+      approve.addEventListener("click", () => {
+        decide("approve");
+      });
+    const deny = container.querySelector(".gw-steer-deny");
+    if (deny)
+      deny.addEventListener("click", () => {
+        decide("deny");
+      });
+  }
+  function populateSteerCard(node, it, r) {
+    const data = it && it.data || {};
+    const linkID = String(data.linkId || r && r.link_id || "");
+    const wfName = r && r.workflow_name || data.workflowName || "Workflow";
+    const runId = r && r.run_id || data.runId || "";
+    const key = `steer:${it && it.item_id || linkID}`;
+    const pending = !!(r && isSteerPending(r) && !isSessionArchived());
+    let badge = "Resolved", cls = "muted";
+    if (pending) {
+      badge = "Needs you";
+      cls = "waiting";
+    } else if (r && r.mode === "steer" && r.link_status === "active") {
+      badge = "Approved";
+      cls = "done";
+    } else if (r && r.link_status === "denied") {
+      badge = "Denied";
+    } else if (r && r.link_status === "released") {
+      badge = "Released";
+    } else if (r && r.mode === "watch") {
+      badge = "Handed over";
+    }
+    node.className = `gw-card gw-steer-card ${pending ? "gw-st-waiting" : "gw-st-muted"}`;
+    node.dataset.linkId = linkID;
+    node.dataset.steerKey = key;
+    const body = pending && r ? renderSteerBlock(r, key, data) : data.reason || r && r.link_reason ? `<div class="gw-summary">${esc(data.reason || r && r.link_reason)}</div>` : "";
+    node.innerHTML = `<div class="gw-head">
+      <div class="gw-title-wrap">
+        <span class="gw-kind-pill gw-kind-steer">Steer</span>
+        <span class="gw-title">${esc(wfName)}</span>
+        ${runId ? `<code class="gw-inline-id">${esc(runId.slice(0, 8))}</code>` : ""}
+      </div>
+      <div class="gw-links">
+        <span class="gw-badge gw-badge-${esc(cls)}"><i></i>${esc(badge)}</span>
+        ${runId ? `<a class="gw-link" href="/workflow-runs/${esc(runId)}">Run ↗</a>` : ""}
+      </div>
+    </div>
+    <div class="gw-body">${body}</div>`;
+    if (pending && r) {
+      wireSteerBlock(node, r, key, () => populateSteerCard(node, it, steerRow(linkID) || r));
+    }
+  }
+  function steerRow(linkID) {
+    for (const r of runsByProposal.values()) {
+      if (r && String(r.link_id) === String(linkID))
+        return r;
+    }
+    return null;
+  }
+  function renderSteerCard(it) {
+    const data = it && it.data || {};
+    const linkID = String(data.linkId || "");
+    if (linkID && it)
+      steerItemsByLink.set(linkID, it);
+    const node = document.createElement("div");
+    populateSteerCard(node, it, steerRow(linkID));
+    return node;
+  }
+  function itemKindMeta(r) {
+    if (isSteerPending(r))
+      return { cls: "steer", label: "Steer", id: (r.run_id || "").slice(0, 8) };
+    if (!r.run_id)
+      return { cls: "proposal", label: "Proposal", id: (r.proposal_id || "").slice(0, 8) };
+    const ak = r.ask_kind || (r.require_human_signoff || r.step_kind === "signoff" ? "signoff" : "clarification");
+    if (ak === "signoff")
+      return { cls: "signoff", label: "Sign-off", id: (r.run_id || "").slice(0, 8) };
+    if (ak === "secret")
+      return { cls: "secret", label: "Secret", id: (r.run_id || "").slice(0, 8) };
+    return { cls: "ask", label: "Ask", id: (r.run_id || "").slice(0, 8) };
+  }
+  function renderInlineItemHTML(r, scopeKey, opts) {
+    const km = itemKindMeta(r);
+    const wfName = r.workflow_name || "Workflow";
+    const stepSuffix = r.run_id && (r.step_title || r.step_id) ? ` · ${r.step_title || r.step_id}` : "";
+    const href = r.run_id ? `/workflow-runs/${esc(r.run_id)}` : `/workflow-proposals/${esc(r.proposal_id)}`;
+    const repo = r.repo || extractRepoPrefix(r.input || "");
+    const isTray = !!(opts && opts.tray);
+    const attachNote = opts && opts.note ? String(opts.note).trim() : "";
+    const needsBrowserTag = km.cls === "signoff" || km.cls === "secret";
+    const noteHTML = attachNote ? `<div class="gw-attach-note">${esc(attachNote)}</div>` : "";
+    const inner = isSteerPending(r) ? renderSteerBlock(r, scopeKey) : !r.run_id ? renderProposalInlineBlock(r, scopeKey) : renderAskBlock(r, scopeKey, { compact: true, tray: isTray });
+    return `<div class="${isTray ? "gw-tray-item" : "gw-inline-card"} gw-inline-${esc(km.cls)}" data-scope-key="${esc(scopeKey)}" data-item-key="${esc(itemKey(r))}" data-proposal-id="${esc(r.proposal_id || "")}">
+    <div class="gw-inline-head">
+      <div class="gw-inline-title-wrap">
+        <span class="gw-kind-pill gw-kind-${esc(km.cls)}">${esc(km.label)}</span>
+        <span class="gw-inline-title" title="${esc(wfName + stepSuffix)}">${esc(wfName)}${esc(stepSuffix)}</span>
+        ${needsBrowserTag ? `<span class="gw-tag-browser">Zach only</span>` : ""}
+        ${km.id ? `<code class="gw-inline-id">${esc(km.id)}</code>` : ""}
+        ${!isTray && !r.run_id && r.host ? `<code class="gw-host">${esc(r.host)}</code>` : ""}
+        ${!isTray && !r.run_id && repo ? `<code class="gw-repo" title="${esc(repo)}">${esc(shortRepo(repo))}</code>` : ""}
+      </div>
+      <a class="gw-link" href="${href}">${r.run_id ? "Run ↗" : "Review ↗"}</a>
+    </div>
+    <div class="gw-inline-body">${noteHTML}${inner}</div>
+  </div>`;
+  }
+  function wireInlineItem(container, r, scopeKey, rerender) {
+    if (!container || !r)
+      return;
+    if (isSteerPending(r)) {
+      wireSteerBlock(container, r, scopeKey, rerender);
+    } else if (!r.run_id && r.proposal_status === "pending") {
+      wireProposalInlineBlock(container, r, scopeKey, rerender);
+    } else if (r.run_id && r.run_status === "waiting") {
+      wireAskBlock(container.querySelector(`[data-ask-key="${CSS.escape(scopeKey)}"]`), r, scopeKey, rerender);
+    }
+  }
+  function resolveMessagePendingEntries(text, itemId) {
+    const entries = [];
+    const seen = new Set;
+    const attached = itemId ? msgAttachmentsById.get(itemId) || [] : [];
+    for (const a of attached) {
+      const lookup = a.itemKey || a.proposalId || a.runId || "";
+      const r = lookup ? runsByProposal.get(lookup) : null;
+      const k = itemKey(r);
+      if (!r || !k || !isNeedsYou(r) || seen.has(k))
+        continue;
+      seen.add(k);
+      entries.push({ r, note: a.note || "" });
+    }
+    for (const r of findMentionedPending(text || "")) {
+      const k = itemKey(r);
+      if (!k || seen.has(k))
+        continue;
+      seen.add(k);
+      entries.push({ r, note: "" });
+    }
+    return entries;
+  }
+  function isEditingActiveItemInside(node, activeKeys) {
+    if (!isEditingInside(node))
+      return false;
+    const activeEl = document.activeElement;
+    const itemNode = activeEl && typeof activeEl.closest === "function" ? activeEl.closest("[data-item-key]") : null;
+    if (!itemNode)
+      return true;
+    const k = itemNode.getAttribute("data-item-key") || "";
+    return !!k && activeKeys.has(k);
+  }
+  function trayShowsProposal(proposalId) {
+    if (!proposalId || isSessionArchived())
+      return false;
+    const trayEl = document.getElementById("g-needs-tray");
+    if (!trayEl)
+      return false;
+    const r = runsByProposal.get(proposalId);
+    return !!(r && isNeedsYou(r));
+  }
+  function syncMessageActions(msgNode, text, itemId) {
+    if (!msgNode)
+      return;
+    if (itemId)
+      msgTextById.set(itemId, text || "");
+    const slot = msgNode.querySelector(".gw-msg-actions");
+    if (!slot)
+      return;
+    const idPart = itemId || msgNode.dataset.id || "msg";
+    const entries = resolveMessagePendingEntries(text || "", idPart).filter((e) => !trayShowsProposal(e.r.proposal_id));
+    if (!entries.length || isSessionArchived()) {
+      slot.innerHTML = "";
+      slot.hidden = true;
+      return;
+    }
+    const activeKeys = new Set(entries.map((e) => itemKey(e.r)));
+    if (isEditingActiveItemInside(slot, activeKeys))
+      return;
+    slot.innerHTML = entries.map((e) => renderInlineItemHTML(e.r, `msg:${idPart}:${itemKey(e.r)}`, { compact: true, note: e.note })).join("");
+    slot.hidden = false;
+    for (const e of entries) {
+      const scopeKey = `msg:${idPart}:${itemKey(e.r)}`;
+      const card = slot.querySelector(`[data-scope-key="${CSS.escape(scopeKey)}"]`);
+      wireInlineItem(card, e.r, scopeKey, () => syncMessageActions(msgNode, msgTextById.get(idPart) || text || "", idPart));
+    }
+  }
+  function populateAttachCard(node, it, r) {
+    const data = it && it.data || {};
+    const pid = data.proposalId || r && r.proposal_id || "";
+    const runId = data.runId || r && r.run_id || "";
+    const keyId = data.itemKey || pid || runId || itemKey(r);
+    const wfName = r && r.workflow_name || data.workflowName || "Workflow";
+    const stepTitle = r && r.step_title || data.stepTitle || "";
+    const key = `attach:${it && it.item_id || keyId}:${keyId}`;
+    const active = !!(r && isNeedsYou(r) && !isSessionArchived());
+    node.className = `gw-card gw-attach-card ${active ? "gw-st-waiting" : "gw-st-muted"}`;
+    node.dataset.proposalId = pid;
+    node.dataset.itemKey = keyId;
+    node.dataset.attachKey = key;
+    if (active && r) {
+      const noteHTML = it && it.body ? `<div class="gw-summary">${esc(it.body)}</div>` : "";
+      const km = itemKindMeta(r);
+      const inner = isSteerPending(r) ? renderSteerBlock(r, key) : !r.run_id ? renderProposalInlineBlock(r, key) : renderAskBlock(r, key);
+      node.innerHTML = `<div class="gw-head">
+        <div class="gw-title-wrap">
+          <span class="gw-kind-pill gw-kind-${esc(km.cls)}">${esc(km.label)}</span>
+          <span class="gw-title">${esc(wfName)}${stepTitle ? ` · ${esc(stepTitle)}` : ""}</span>
+          ${km.id ? `<code class="gw-inline-id">${esc(km.id)}</code>` : ""}
+        </div>
+        <span class="gw-badge gw-badge-waiting"><i></i>Needs you</span>
+      </div>
+      <div class="gw-body">${noteHTML}${inner}</div>`;
+      wireInlineItem(node, r, key, () => populateAttachCard(node, it, runsByProposal.get(keyId) || r));
+    } else {
+      const st = statusMeta(r, true);
+      const resolvedRunId = runId || r && r.run_id || "";
+      const href = resolvedRunId ? `/workflow-runs/${esc(resolvedRunId)}` : data.proposalId ? `/workflow-proposals/${esc(data.proposalId)}` : "/workflows";
+      node.innerHTML = `<div class="gw-head">
+        <div class="gw-title-wrap">
+          <span class="gw-title">${esc(wfName)}${stepTitle ? ` · ${esc(stepTitle)}` : ""}</span>
+        </div>
+        <div class="gw-links">
+          <span class="gw-badge gw-badge-${esc(st.cls)}"><i></i>${esc(st.label)}</span>
+          <a class="gw-link" href="${href}">${resolvedRunId ? "Open run →" : "Review →"}</a>
+        </div>
+      </div>`;
+    }
+  }
+  function renderAttachCard(it) {
+    const data = it && it.data || {};
+    const keyId = data.itemKey || data.proposalId || data.runId || "";
+    const key = `attach:${it && it.item_id || keyId}:${keyId}`;
+    if (it)
+      attachItemsByKey.set(key, it);
+    const node = document.createElement("div");
+    populateAttachCard(node, it, runsByProposal.get(keyId));
+    return node;
+  }
+  function renderTray() {
+    const trayEl = document.getElementById("g-needs-tray");
+    if (!trayEl)
+      return;
+    if (isSessionArchived()) {
+      trayEl.hidden = true;
+      trayEl.innerHTML = "";
+      return;
+    }
+    const items = [];
+    for (const r of runsByProposal.values()) {
+      if (isNeedsYou(r))
+        items.push(r);
+    }
+    if (!items.length) {
+      trayEl.hidden = true;
+      trayEl.innerHTML = "";
+      return;
+    }
+    items.sort((a, b) => needsYouRank(a) - needsYouRank(b) || itemTime(b) - itemTime(a));
+    let nProp = 0, nAsk = 0, nSign = 0, nSec = 0, nSteer = 0;
+    for (const r of items) {
+      const km = itemKindMeta(r);
+      if (km.cls === "steer")
+        nSteer++;
+      else if (km.cls === "proposal")
+        nProp++;
+      else if (km.cls === "signoff")
+        nSign++;
+      else if (km.cls === "secret")
+        nSec++;
+      else
+        nAsk++;
+    }
+    const parts = [];
+    if (nSign)
+      parts.push(`${nSign} sign-off${nSign === 1 ? "" : "s"}`);
+    if (nSec)
+      parts.push(`${nSec} secret${nSec === 1 ? "" : "s"}`);
+    if (nAsk)
+      parts.push(`${nAsk} ask${nAsk === 1 ? "" : "s"}`);
+    if (nProp)
+      parts.push(`${nProp} proposal${nProp === 1 ? "" : "s"}`);
+    if (nSteer)
+      parts.push(`${nSteer} steer request${nSteer === 1 ? "" : "s"}`);
+    const activeTrayKeys = new Set(items.map((r) => itemKey(r)));
+    if (isEditingActiveItemInside(trayEl, activeTrayKeys)) {
+      const titleEl = trayEl.querySelector(".gw-tray-title");
+      if (titleEl)
+        titleEl.textContent = `Needs you (${items.length})`;
+      const sumEl = trayEl.querySelector(".gw-tray-summary");
+      if (sumEl)
+        sumEl.textContent = parts.join(" · ");
+      return;
+    }
+    const collapsed = trayUserToggled ? trayCollapsed : isPhoneViewport();
+    trayEl.hidden = false;
+    trayEl.classList.toggle("is-collapsed", collapsed);
+    trayEl.innerHTML = `<div class="gw-tray-head">
+      <button type="button" class="gw-tray-toggle" aria-expanded="${collapsed ? "false" : "true"}">
+        <span class="gw-tray-dot" aria-hidden="true"></span>
+        <strong class="gw-tray-title">Needs you (${items.length})</strong>
+        <span class="gw-tray-summary">${esc(parts.join(" · "))}</span>
+        <span class="gw-tray-caret" aria-hidden="true">${collapsed ? "▸" : "▾"}</span>
+      </button>
+    </div>
+    <div class="gw-tray-body"${collapsed ? " hidden" : ""}>
+      ${items.map((r) => renderInlineItemHTML(r, `tray:${itemKey(r)}`, { compact: true, tray: true })).join("")}
+    </div>`;
+    const toggleBtn = trayEl.querySelector(".gw-tray-toggle");
+    if (toggleBtn) {
+      toggleBtn.addEventListener("click", () => {
+        trayUserToggled = true;
+        trayCollapsed = !collapsed;
+        renderTray();
+      });
+    }
+    if (!collapsed) {
+      for (const r of items) {
+        const scopeKey = `tray:${itemKey(r)}`;
+        const itemNode = trayEl.querySelector(`[data-scope-key="${CSS.escape(scopeKey)}"]`);
+        wireInlineItem(itemNode, r, scopeKey, renderTray);
+      }
+    }
+  }
+  function populateAskCard(node, it, r) {
+    const data = it && it.data || {};
+    const pid = dataKey(data) || itemKey(r);
+    const runId = data.runId || r && r.run_id || "";
+    const askEventId = Number(data.askEventId || 0);
+    const wfName = r && r.workflow_name || data.workflowName || "Workflow";
+    const stepTitle = data.stepTitle || r && r.step_title || "";
+    const key = `ask:${pid}:${askEventId}`;
+    const isActive = !!(r && !isReleased(r) && r.run_status === "waiting" && (!askEventId || Number(r.ask_event_id) === askEventId));
+    node.className = `gw-card gw-ask-card ${isActive ? "gw-st-waiting" : "gw-st-muted"}`;
+    node.dataset.proposalId = pid;
+    node.dataset.askKey = key;
+    let bodyHTML = "";
+    if (isActive && r) {
+      bodyHTML = renderAskBlock(r, key);
+    } else {
+      const orig = it && it.body || "";
+      bodyHTML = `<div class="gw-callout gw-callout-info">
+      <div class="gw-callout-head">
+        <b>Resolved</b>
+        ${runId ? `<a class="gw-link" href="/workflow-runs/${esc(runId)}">Open run →</a>` : ""}
+      </div>
+      ${orig ? `<div class="gw-callout-note">${esc(firstLine(orig))}</div>` : ""}
+    </div>`;
+    }
+    node.innerHTML = `<div class="gw-head">
+      <div class="gw-title-wrap">
+        <span class="gw-ico" aria-hidden="true">?</span>
+        <span class="gw-title">${esc(wfName)}${stepTitle ? ` · ${esc(stepTitle)}` : ""}</span>
+      </div>
+      <span class="gw-badge ${isActive ? "gw-badge-waiting" : "gw-badge-muted"}"><i></i>${isActive ? "Waiting on Zach" : "Resolved"}</span>
+    </div>
+    <div class="gw-body">${bodyHTML}</div>`;
+    if (isActive && r) {
+      wireAskBlock(node.querySelector(`[data-ask-key="${CSS.escape(key)}"]`), r, key, () => populateAskCard(node, it, runsByProposal.get(pid) || r));
+    }
+  }
+  function renderCard(it) {
+    const pid = it && it.data && it.data.proposalId || "";
+    if (pid && it)
+      threadItemsByProposal.set(pid, it);
+    const node = document.createElement("div");
+    populateCard(node, it, runsByProposal.get(pid));
+    return node;
+  }
+  function renderAskCard(it) {
+    const data = it && it.data || {};
+    const pid = dataKey(data);
+    const askEventId = Number(data.askEventId || 0);
+    const key = `ask:${pid}:${askEventId}`;
+    if (it)
+      askItemsByKey.set(key, it);
+    const node = document.createElement("div");
+    populateAskCard(node, it, runsByProposal.get(pid));
+    return node;
+  }
+  function firstLine(s) {
+    const t = String(s || "").trim();
+    if (!t)
+      return "";
+    const line = t.split(`
+`).map((x) => x.trim()).find(Boolean) || "";
+    return line.length > 140 ? line.slice(0, 140) + "…" : line;
+  }
+  function isFinishedItem(r) {
+    if (!r)
+      return false;
+    if (r.run_id) {
+      return r.run_status === "succeeded" || r.run_status === "failed" || r.run_status === "canceled";
+    }
+    return r.proposal_status !== "pending" && r.proposal_status !== "applied";
+  }
+  function activeRank(r) {
+    if (r.run_id) {
+      if (r.run_status === "waiting")
+        return 0;
+      if (r.run_status === "stalled" || r.run_status === "running" && r.sent_back)
+        return 1;
+      if (r.run_status === "running" || r.run_status === "starting" || r.run_status === "finding_project")
+        return 2;
+      if (r.run_status === "queued")
+        return 3;
+      return 5;
+    }
+    return r.proposal_status === "pending" ? 4 : 5;
+  }
+  function itemTime(r) {
+    const iso = r.run_finished_at || r.run_updated_at || r.decided_at || r.created_at || "";
+    const ms = iso ? Date.parse(iso) : 0;
+    return Number.isFinite(ms) ? ms : 0;
+  }
+  function displayTitle(r) {
+    return (r.run_title || r.summary || firstLine(r.input) || r.workflow_name || "Workflow").trim();
+  }
+  function panelDetail(r) {
+    if (r.run_id) {
+      if (r.run_status === "queued" && r.queue_reason) {
+        return { cls: "info", text: r.queue_reason };
+      }
+      if (r.run_status === "running" && r.sent_back) {
+        const reason = firstLine(r.last_back_reason);
+        return { cls: "warn", text: reason ? `Sent back: ${reason}` : "Sent back to earlier step" };
+      }
+      if (r.run_status === "waiting") {
+        const why = firstLine(r.waiting_on || r.run_note);
+        if (why)
+          return { cls: "warn", text: why };
+      }
+      if ((r.run_status === "failed" || r.run_status === "stalled") && r.run_error) {
+        return { cls: r.run_status === "failed" ? "err" : "warn", text: firstLine(r.run_error) };
+      }
+      return null;
+    }
+    if (r.proposal_status === "rejected" && r.reject_reason) {
+      return { cls: "muted", text: firstLine(r.reject_reason) };
+    }
+    if (r.proposal_status === "withdrawn" && r.withdraw_reason) {
+      return { cls: "muted", text: firstLine(r.withdraw_reason) };
+    }
+    if (r.proposal_status === "stale") {
+      return { cls: "warn", text: "Workflow changed since proposal" };
+    }
+    return null;
+  }
+  function renderDepsSummaryHTML(r) {
+    const deps = Array.isArray(r.dependencies) ? r.dependencies : [];
+    const downs = Array.isArray(r.dependents) ? r.dependents : [];
+    if (!deps.length && !downs.length)
+      return "";
+    const parts = [];
+    if (deps.length) {
+      const items = deps.map((d) => {
+        const href = d.kind === "proposal" ? `/workflow-proposals/${esc(d.id)}` : `/workflow-runs/${esc(d.id)}`;
+        const label = d.title || (d.id || "").slice(0, 8);
+        return `<a href="${href}">${esc(label)}</a> (${esc(d.status || d.state || "waiting")})`;
+      }).join(", ");
+      parts.push(`Waits on: ${items}`);
+    }
+    if (downs.length) {
+      const items = downs.map((d) => {
+        const href = d.kind === "proposal" ? `/workflow-proposals/${esc(d.id)}` : `/workflow-runs/${esc(d.id)}`;
+        const label = d.title || (d.id || "").slice(0, 8);
+        return `<a href="${href}">${esc(label)}</a> (${esc(d.status || "waiting")})`;
+      }).join(", ");
+      parts.push(`Blocks: ${items}`);
+    }
+    return `<div class="g-wf-detail g-wf-detail-muted">${parts.join(" · ")}</div>`;
+  }
+  function renderPanelItem(r) {
+    const st = statusMeta(r, true);
+    const title = displayTitle(r);
+    const href = r.run_id ? `/workflow-runs/${esc(r.run_id)}` : r.proposal_id ? `/workflow-proposals/${esc(r.proposal_id)}` : "/workflows";
+    const wfName = r.workflow_name || "Workflow";
+    const host = r.host || "";
+    const stepCount = r.step_count ?? 0;
+    const runStep = r.run_step ?? -1;
+    const stepText = r.run_id && stepCount > 0 && runStep >= 0 ? `${Math.min(runStep + 1, stepCount)}/${stepCount}${r.step_title || r.step_id ? " · " + (r.step_title || r.step_id) : ""}` : "";
+    const detail = panelDetail(r);
+    const depsHTML = renderDepsSummaryHTML(r);
+    const linkTag = isReleased(r) ? "untracked" : r.mode === "steer" && r.link_status === "active" ? "steering" : r.mode === "steer" && r.link_status === "pending" ? "steer pending" : r.mode === "watch" ? "tracked" : "";
+    const proposalTag = !r.run_id ? `<span class="g-wf-tag">proposal</span>` : linkTag ? `<span class="g-wf-tag">${esc(linkTag)}</span>` : "";
+    const key = r.run_id || r.proposal_id || "";
+    return `<article class="g-wf-item g-wf-st-${esc(st.cls)}" data-wf-key="${esc(key)}">
+    <div class="g-wf-top">
+      <a class="g-wf-title" href="${href}" title="${esc(title)}">${esc(title)}</a>
+      <span class="g-wf-badge g-wf-badge-${esc(st.cls)}"><i></i>${esc(st.label)}</span>
+    </div>
+    <div class="g-wf-meta">
+      <span class="g-wf-name">${esc(wfName)}</span>
+      ${host ? `<code class="g-wf-host">${esc(host)}</code>` : ""}
+      ${stepText ? `<span class="g-wf-step" title="Step ${esc(stepText)}">${esc(stepText)}</span>` : ""}
+      ${proposalTag}
+      <a class="g-wf-open" href="${href}" aria-label="${r.run_id ? "Open run" : "Review proposal"}">${r.run_id ? "Run ↗" : "Proposal ↗"}</a>
+    </div>
+    ${depsHTML}
+    ${detail ? `<div class="g-wf-detail g-wf-detail-${esc(detail.cls)}" title="${esc(detail.text)}">${esc(detail.text)}</div>` : ""}
+  </article>`;
+  }
+  function renderPanel(items) {
+    const panel = document.getElementById("g-workflows-panel");
+    if (!panel)
+      return;
+    const list = (items || []).filter((x) => Boolean(x));
+    const right = document.getElementById("g-right");
+    const activeEl = document.getElementById("g-workflows-active");
+    const finDetails = document.getElementById("g-workflows-finished");
+    const finCountEl = document.getElementById("g-workflows-finished-count");
+    const finListEl = document.getElementById("g-workflows-finished-list");
+    const summaryEl = document.getElementById("g-workflows-summary");
+    const tabCountEl = document.getElementById("g-wf-count");
+    if (!list.length) {
+      panel.hidden = true;
+      if (right)
+        right.classList.remove("has-workflows");
+      if (tabCountEl) {
+        tabCountEl.textContent = "";
+        tabCountEl.hidden = true;
+        tabCountEl.classList.remove("is-waiting");
+      }
+      return;
+    }
+    panel.hidden = false;
+    if (right)
+      right.classList.add("has-workflows");
+    const active = [];
+    const finished = [];
+    for (const r of list) {
+      if (isFinishedItem(r))
+        finished.push(r);
+      else
+        active.push(r);
+    }
+    active.sort((a, b) => activeRank(a) - activeRank(b) || itemTime(b) - itemTime(a));
+    finished.sort((a, b) => itemTime(b) - itemTime(a));
+    let waiting = 0, running = 0, queued = 0, pending = 0;
+    for (const r of active) {
+      if (r.run_id) {
+        if (r.run_status === "waiting")
+          waiting++;
+        else if (r.run_status === "queued")
+          queued++;
+        else
+          running++;
+      } else if (r.proposal_status === "pending") {
+        pending++;
+      }
+    }
+    if (summaryEl) {
+      const parts = [];
+      if (waiting)
+        parts.push(`${waiting} waiting`);
+      if (running)
+        parts.push(`${running} running`);
+      if (queued)
+        parts.push(`${queued} queued`);
+      if (pending)
+        parts.push(`${pending} pending`);
+      if (!parts.length && finished.length)
+        parts.push(`${finished.length} finished`);
+      summaryEl.textContent = parts.join(" · ");
+    }
+    if (tabCountEl) {
+      if (active.length) {
+        tabCountEl.textContent = `⚡${active.length}`;
+        tabCountEl.hidden = false;
+        tabCountEl.classList.toggle("is-waiting", waiting > 0);
+      } else {
+        tabCountEl.textContent = "";
+        tabCountEl.hidden = true;
+        tabCountEl.classList.remove("is-waiting");
+      }
+    }
+    if (activeEl) {
+      activeEl.innerHTML = active.map(renderPanelItem).join("");
+    }
+    if (finDetails && finCountEl && finListEl) {
+      finDetails.hidden = finished.length === 0;
+      finCountEl.textContent = finished.length ? `(${finished.length})` : "";
+      finListEl.innerHTML = finished.map(renderPanelItem).join("");
+    }
+  }
+  function isEditingInside(node) {
+    const activeEl = document.activeElement;
+    if (!activeEl || !node.contains(activeEl))
+      return false;
+    return activeEl.classList.contains("gw-reply-area") || activeEl.classList.contains("gw-secret-input") || activeEl.classList.contains("gw-deny-reason") || activeEl.classList.contains("gw-edit-input") || activeEl.classList.contains("gw-edit-area");
+  }
+  function update(items) {
+    const list = items || [];
+    runsByProposal.clear();
+    for (const r of list) {
+      const k = itemKey(r);
+      if (!k)
+        continue;
+      runsByProposal.set(k, r);
+      if (r.link_id) {
+        const steerNodes = typeof document.querySelectorAll === "function" ? document.querySelectorAll(`.gw-steer-card[data-link-id="${CSS.escape(String(r.link_id))}"]`) : [];
+        for (const sn of steerNodes)
+          populateSteerCard(sn, steerItemsByLink.get(String(r.link_id)), r);
+      }
+      if (r.proposal_id) {
+        const node = document.querySelector(`.gw-card:not(.gw-ask-card):not(.gw-attach-card)[data-proposal-id="${CSS.escape(r.proposal_id)}"]`);
+        if (node) {
+          const ed = editState.get(r.proposal_id);
+          const dn = denyState.get(r.proposal_id);
+          if (ed && ed.open && r.proposal_status === "pending" || dn && dn.open && r.proposal_status === "pending") {} else if (isEditingInside(node) && r.run_status === "waiting") {} else {
+            populateCard(node, threadItemsByProposal.get(r.proposal_id), r);
+          }
+        }
+      }
+      const askNodes = typeof document.querySelectorAll === "function" ? document.querySelectorAll(`.gw-ask-card[data-proposal-id="${CSS.escape(k)}"]`) : [];
+      for (const askNode of askNodes) {
+        if (isEditingInside(askNode) && r.run_status === "waiting")
+          continue;
+        const key = askNode.dataset.askKey || "";
+        populateAskCard(askNode, askItemsByKey.get(key), r);
+      }
+      const attachNodes = typeof document.querySelectorAll === "function" ? document.querySelectorAll(`.gw-attach-card[data-item-key="${CSS.escape(k)}"], .gw-attach-card[data-proposal-id="${CSS.escape(k)}"]`) : [];
+      for (const attachNode of attachNodes) {
+        if (isEditingInside(attachNode) && isNeedsYou(r))
+          continue;
+        const key = attachNode.dataset.attachKey || "";
+        populateAttachCard(attachNode, attachItemsByKey.get(key), r);
+      }
+    }
+    const msgNodes = typeof document.querySelectorAll === "function" ? document.querySelectorAll(".g-msg.grimm[data-id]") : [];
+    for (const msgNode of msgNodes) {
+      const id = msgNode.dataset.id || "";
+      if (!id || !msgTextById.has(id))
+        continue;
+      syncMessageActions(msgNode, msgTextById.get(id), id);
+    }
+    renderTray();
+    renderPanel(list);
+  }
+  window.grimmRuns = {
+    renderCard,
+    renderAskCard,
+    renderAttachCard,
+    renderSteerCard,
+    setMessageAttachments,
+    syncMessageActions,
+    findMentionedPending,
+    renderTray,
+    update,
+    renderPanel
+  };
+})();

@@ -1,339 +1,107 @@
 // Grimm, the home page. The page reads rows of the grimm_* views (the same ones /api/sql reads):
 // the stream (/api/grimm/sessions/{id}/stream, server-sent events woken by the server's change
 // hub) pushes them as they change, and a worker's live log streams the same way. Every change
-// goes through a JSON route under /api/grimm/. No framework, no build step.
-"use strict";
-(() => {
-const $ = (sel, el = document) => el.querySelector(sel);
-const $$ = (sel, el = document) => Array.from(el.querySelectorAll(sel));
+// goes through a JSON route under /api/grimm/.
 
-const PROVIDER = { claude: "Claude", codex: "Codex", antigravity: "Antigravity" };
-const ICONS = { hire: "＋", say: "✉", peek: "👁", wait: "⏳", stop: "■", archive: "⌫", roster: "☰", quota: "◔", directive: "§",
-  bus: "⇄", shell: "$", read: "📄", edit: "✎", search: "⌕", tool: "•" };
+import {
+  $,
+  $$,
+  ICONS,
+  PROVIDER,
+  api,
+  el,
+  errMsg,
+  esc,
+  formatBytes,
+  formatUnifiedDiff,
+  parseLineRange,
+  provClass,
+  renderCodeLines,
+  safeRawBlobType,
+  shortModelName,
+  shortPlanReason,
+  shortTime,
+  since,
+  sql,
+  sqlText,
+} from "./grimm/dom";
+import { cleanUpdateBody, parseFileURL, renderMarkdown, resolveRelativePath } from "./grimm/markdown";
+import { describeTool, grimmCalls, statusHTML } from "./grimm/tools";
+import type {
+  GrimmBusMessage,
+  GrimmDirective,
+  GrimmLogEntry,
+  GrimmMessageAttachment,
+  GrimmModelOption,
+  GrimmQuotaCandidate,
+  GrimmReadFileResult,
+  GrimmSession,
+  GrimmThreadDelta,
+  GrimmThreadItem,
+  GrimmWorker,
+  GrimmWorktreeDiffFile,
+} from "./grimm/types";
 
-function esc(s) {
-  return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+interface DraftAttachment {
+  file: File;
+  name: string;
+  isImage: boolean;
+  preview: string;
+  reference: string | null;
 }
-function el(tag, cls, html) {
-  const e = document.createElement(tag);
-  if (cls) e.className = cls;
-  if (html !== undefined) e.innerHTML = html;
-  return e;
-}
-function shortTime(iso) {
-  return iso ? new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
-}
-function since(iso) {
-  if (!iso) return "";
-  const s = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
-  if (s < 60) return `${Math.floor(s)}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ${Math.floor(s % 60)}s`;
-  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
-}
-function provClass(p) { return ["claude", "codex", "antigravity"].includes(p) ? "p-" + p : "p-other"; }
 
-let toastTimer;
-function toast(msg, bad) {
+interface GrimmState {
+  id: string;
+  session: GrimmSession;
+  workers: GrimmWorker[];
+  directives: GrimmDirective[];
+  quota: GrimmQuotaCandidate[];
+  items: Map<string, GrimmThreadItem>;
+  nodes: Map<string, HTMLElement>;
+  order: string[];
+  bus: GrimmBusMessage[];
+  workedOpen: Map<string, boolean>;
+  workedNodes: Map<string, HTMLDetailsElement>;
+  focus: string | null;
+  focusTab: string;
+  focusES: EventSource | null;
+  focusReconnectTimer: ReturnType<typeof setTimeout> | null;
+  focusReconnectDelay: number;
+  focusEntries: Map<number, GrimmLogEntry>;
+  focusWorker: GrimmWorker | null;
+  focusTaskOpen: Map<string, boolean>;
+  focusBusOpen: Set<string | number>;
+  focusLogOpen: Set<string>;
+  es: EventSource | null;
+  lastEventId: string;
+  hiddenAt: number;
+  reconnectTimer: ReturnType<typeof setTimeout> | null;
+  reconnectDelay: number;
+  optimistic: Map<string, GrimmThreadItem>;
+  optimisticWorking: boolean;
+  mdTimers: Map<string, ReturnType<typeof setTimeout>>;
+  mdParsedText: Map<string, string>;
+  mdLastAt: Map<string, number>;
+  pinned: boolean;
+  ready: boolean;
+  gotThread: boolean;
+  gotState: boolean;
+  unseen: number;
+  older: boolean;
+}
+
+let toastTimer: ReturnType<typeof setTimeout> | undefined;
+function toast(msg: string, bad?: boolean): void {
   let t = $("#g-toast");
   if (!t) { t = el("div", "g-toast"); t.id = "g-toast"; t.setAttribute("role", "status"); document.body.append(t); }
   t.textContent = msg; t.className = "g-toast " + (bad ? "bad" : "ok"); t.hidden = false;
-  clearTimeout(toastTimer); toastTimer = setTimeout(() => (t.hidden = true), 4200);
-}
-
-async function api(method, path, body) {
-  const opts = { method, headers: {} };
-  if (body !== undefined) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
-  const r = await fetch(path, opts);
-  if (r.status === 401) { location.href = "/login?next=" + encodeURIComponent(location.pathname); throw new Error("signed out"); }
-  let data = {};
-  const text = await r.text();
-  try { data = text ? JSON.parse(text) : {}; } catch (_) { data = { error: text }; }
-  if (!r.ok) throw new Error(data.error || data.message || `${r.status} ${r.statusText}`);
-  return data;
-}
-async function sql(query) {
-  const r = await fetch("/api/sql", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ query }) });
-  const body = await r.json();
-  if (!r.ok) throw new Error(body.error || r.statusText);
-  return body.rows || [];
-}
-
-// ---------- markdown: escape first, then a small safe subset ----------
-const LIST_RE = /^\s*([-*+]|\d+[.)])\s+/;
-function unescAttr(s) {
-  return String(s ?? "").replace(/&amp;/g, "&").replace(/&#39;/g, "'").replace(/&quot;/g, '"');
-}
-function parseFileURL(raw) {
-  const s = unescAttr(raw);
-  let rest;
-  if (s.startsWith("file:///")) rest = s.slice(7); // keep leading "/"
-  else if (/^file:\/\/localhost\//i.test(s)) rest = s.slice(16); // keep leading "/"
-  else return null;
-  let hash = "";
-  const hashIdx = rest.indexOf("#");
-  if (hashIdx >= 0) {
-    const frag = rest.slice(hashIdx);
-    rest = rest.slice(0, hashIdx);
-    if (/^#L\d+(-L?\d+)?$/i.test(frag)) hash = frag;
-  }
-  let filePath = rest;
-  try { filePath = decodeURIComponent(rest); } catch (_) { /* keep raw if malformed % */ }
-  if (!filePath.startsWith("/") || filePath.length < 2 || filePath.includes("\u0000")) return null;
-  return { path: filePath, hash };
-}
-function fileAnchorHTML(labelHTML, info) {
-  if (!info) return null;
-  const href = `#file-${encodeURIComponent(info.path)}${info.hash || ""}`;
-  return `<a class="g-file-link" href="${esc(href)}" data-file-path="${esc(info.path)}"${info.hash ? ` data-file-hash="${esc(info.hash)}"` : ""} title="${esc(info.path)}"><span class="g-file-ico" aria-hidden="true">📄</span>${labelHTML}</a>`;
-}
-function fileLinkHTML(labelHTML, rawURL) {
-  return fileAnchorHTML(labelHTML, parseFileURL(rawURL));
-}
-const REL_PATH_EXT = /\.(?:md|markdown|mdx|go|js|mjs|cjs|ts|tsx|jsx|css|scss|html|htm|json|ya?ml|sql|py|sh|bash|zsh|txt|toml|rs|rb|kt|java|swift|c|h|cpp|hpp|csv|png|jpe?g|gif|webp|svg|pdf)$/i;
-function resolveRelativePath(raw, baseDir) {
-  const base = String(baseDir || "").replace(/\/+$/, "");
-  if (!base || !base.startsWith("/")) return null;
-  let s = unescAttr(raw).trim();
-  if (!s || s.startsWith("/") || s.includes("://") || s.includes("\u0000")) return null;
-  let hash = "";
-  const hashIdx = s.indexOf("#");
-  if (hashIdx >= 0) {
-    const frag = s.slice(hashIdx);
-    s = s.slice(0, hashIdx);
-    if (/^#L\d+(-L?\d+)?$/i.test(frag)) hash = frag;
-    else return null;
-  }
-  if (!s.includes("/") || !REL_PATH_EXT.test(s)) return null;
-  const parts = s.split("/");
-  if (parts.some((p) => !p || p === "." || p === ".." || /[\s<>"'`]/.test(p))) return null;
-  return { path: `${base}/${s}`, hash };
-}
-function relFileLinkHTML(labelHTML, rawPath, baseDir) {
-  return fileAnchorHTML(labelHTML, resolveRelativePath(rawPath, baseDir));
-}
-function cleanUpdateBody(body) {
-  let s = String(body || "").trim();
-  if (!s) return "";
-  s = s.replace(/^\[Grimm update\][^\n]*\n*/i, "");
-  s = s.replace(/\n+(?:Review the update|Decide whether|Respond to the human|Report back to)[^\n]*(?:\n[^\n]*)?$/i, "");
-  return s.trim();
-}
-function md(src, names, worktreeOverride) {
-  const baseDir = worktreeOverride !== undefined ? worktreeOverride : ((typeof S !== "undefined" && S && S.session && (S.session.worktree || S.session.repo)) || "");
-  const blocks = [];
-  const text = String(src ?? "").replace(/```([\w-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
-    const langAttr = lang ? ` data-lang="${esc(lang)}"` : "";
-    blocks.push(`<pre${langAttr}><code>${esc(code.replace(/\n$/, ""))}</code></pre>`);
-    return `\u0000${blocks.length - 1}\u0000`;
-  });
-  const nameRe = names && names.length ? new RegExp(`\\b(${names.map((n) => n.replace(/[-]/g, "\\-")).join("|")})\\b`, "g") : null;
-  const inline = (s) => {
-    const codes = [];
-    s = esc(s).replace(/`([^`]+)`/g, (_, c) => {
-      const rel = baseDir ? relFileLinkHTML(`<code>${c}</code>`, c, baseDir) : null;
-      codes.push(rel || `<code>${c}</code>`);
-      return `\u0001${codes.length - 1}\u0001`;
-    });
-    s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-      .replace(/~~([^~\n]+)~~/g, "<del>$1</del>")
-      .replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, "$1<em>$2</em>")
-      .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
-      .replace(/\[([^\]]+)\]\((file:\/\/[^\s)]+)\)/g, (full, label, url) => fileLinkHTML(label, url) || full)
-      .replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener noreferrer">$2</a>')
-      .replace(/(^|[\s(])(file:\/\/\/[^\s<)]+)/g, (full, pre, url) => {
-        const info = parseFileURL(url);
-        if (!info) return full;
-        const name = info.path.split("/").pop() || info.path;
-        return pre + fileLinkHTML(esc(name), url);
-      });
-    if (baseDir) {
-      let inLink = false;
-      s = s.split(/(<[^>]+>)/).map((p) => {
-        if (p.startsWith("<")) {
-          if (/^<a[\s>]/i.test(p)) inLink = true;
-          else if (/^<\/a>/i.test(p)) inLink = false;
-          return p;
-        }
-        if (inLink) return p;
-        return p.replace(/(^|[\s(])((?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,8}(?:#L\d+(?:-L?\d+)?)?)/g, (full, pre, rp) => {
-          const link = relFileLinkHTML(esc(rp), rp, baseDir);
-          return link ? pre + link : full;
-        });
-      }).join("");
-    }
-    if (nameRe) {
-      let inLink = false;
-      s = s.split(/(<[^>]+>)/).map((p) => {
-        if (p.startsWith("<")) {
-          if (/^<a[\s>]/i.test(p)) inLink = true;
-          else if (/^<\/a>/i.test(p)) inLink = false;
-          return p;
-        }
-        return inLink ? p : p.replace(nameRe, (m) => chipHTML(m));
-      }).join("");
-    }
-    return s.replace(/\u0001(\d+)\u0001/g, (_, i) => codes[+i]);
-  };
-  const lines = text.split("\n");
-  const out = [];
-  let i = 0;
-  while (i < lines.length) {
-    const line = lines[i];
-    let m;
-    if (/^\u0000\d+\u0000$/.test(line.trim())) { out.push(line.trim()); i++; continue; }
-    if (/^\s*$/.test(line)) { i++; continue; }
-    if (/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(line)) { out.push("<hr>"); i++; continue; }
-    if ((m = line.match(/^(#{1,4})\s+(.*)$/))) { out.push(`<h${m[1].length + 1}>${inline(m[2])}</h${m[1].length + 1}>`); i++; continue; }
-    if (LIST_RE.test(line)) {
-      const start = i;
-      while (i < lines.length && (LIST_RE.test(lines[i]) || /^\s{2,}\S/.test(lines[i]))) i++;
-      out.push(renderList(lines.slice(start, i), inline));
-      continue;
-    }
-    if (/^\|.*\|\s*$/.test(line) && i + 1 < lines.length && /^\|[\s:|-]+\|\s*$/.test(lines[i + 1])) {
-      const row = (l) => l.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
-      const head = row(line); i += 2;
-      const rows = [];
-      while (i < lines.length && /^\|.*\|\s*$/.test(lines[i])) { rows.push(row(lines[i])); i++; }
-      out.push(`<table><thead><tr>${head.map((h) => `<th>${inline(h)}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${inline(c)}</td>`).join("")}</tr>`).join("")}</tbody></table>`);
-      continue;
-    }
-    if (/^>\s?/.test(line)) {
-      const q = [];
-      while (i < lines.length && /^>\s?/.test(lines[i])) { q.push(lines[i].replace(/^>\s?/, "")); i++; }
-      out.push(`<blockquote>${inline(q.join(" "))}</blockquote>`);
-      continue;
-    }
-    const para = [];
-    while (i < lines.length && !/^\s*$/.test(lines[i]) && !/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(lines[i]) && !/^(#{1,4})\s/.test(lines[i]) && !LIST_RE.test(lines[i]) && !/^\u0000\d+\u0000$/.test(lines[i].trim())) { para.push(lines[i]); i++; }
-    out.push(`<p>${para.map(inline).join("<br>")}</p>`);
-  }
-  return out.join("").replace(/\u0000(\d+)\u0000/g, (_, n) => blocks[+n]);
-}
-window.grimmMd = md;
-function renderList(lines, inline) {
-  const indent = (l) => l.match(/^\s*/)[0].length;
-  const base = indent(lines[0]);
-  const ordered = /^\s*\d+[.)]\s+/.test(lines[0]);
-  const items = [];
-  for (const l of lines) {
-    if (LIST_RE.test(l) && indent(l) <= base + 1) items.push({ text: l.replace(LIST_RE, ""), sub: [] });
-    else if (items.length) {
-      const it = items[items.length - 1];
-      if (LIST_RE.test(l) || it.sub.length) it.sub.push(l); else it.text += " " + l.trim();
-    }
-  }
-  const html = items.map((it) => `<li>${inline(it.text)}${it.sub.length ? renderList(it.sub, inline) : ""}</li>`).join("");
-  return ordered ? `<ol>${html}</ol>` : `<ul>${html}</ul>`;
-}
-
-// ---------- tool-call labels: what the manager did, in plain words ----------
-function splitShell(s) {
-  const out = []; let cur = ""; let q = "";
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i];
-    if (q) { if (c === q) q = ""; else cur += c; continue; }
-    if (c === "'" || c === '"') { q = c; continue; }
-    if (/\s/.test(c)) { if (cur) { out.push(cur); cur = ""; } continue; }
-    cur += c;
-  }
-  if (cur) out.push(cur);
-  return out;
-}
-function grimmCalls(command) {
-  const calls = [];
-  for (const part of String(command || "").split(/\s*(?:&&|\|\||;|\n|\|)\s*/)) {
-    const toks = splitShell(part.trim());
-    for (let i = 0; i < toks.length; i++) {
-      if (/(^|\/)(intelligence|grimm)$/.test(toks[i])) {
-        let j = i + 1;
-        if (toks[i].endsWith("intelligence") && toks[j] === "grimm") j++;
-        if (toks[j] === "ctl" || toks[j] === "bus") {
-          const rest = toks.slice(j).filter((t, k, a) => t !== "--state-dir" && a[k - 1] !== "--state-dir");
-          calls.push(rest);
-          break;
-        }
-      }
-    }
-  }
-  return calls;
-}
-function flag(toks, name) {
-  for (let i = 0; i < toks.length; i++) {
-    if (toks[i] === name && i + 1 < toks.length) return toks[i + 1];
-    if (toks[i].startsWith(name + "=")) return toks[i].slice(name.length + 1);
-  }
-  return "";
-}
-function positionals(toks) {
-  const out = []; const skip = new Set(["--lines", "--timeout", "--from", "--file", "--role", "--name", "--provider", "--to", "--kind", "--limit"]);
-  for (let i = 0; i < toks.length; i++) {
-    if (skip.has(toks[i])) { i++; continue; }
-    if (toks[i].startsWith("--") || toks[i] === "-" || toks[i].startsWith("<<")) continue;
-    out.push(toks[i]);
-  }
-  return out;
-}
-function toolInfo(item) {
-  const d = (item && item.detail) || {};
-  const input = d.input || {};
-  const command = d.command || input.command || "";
-  const output = typeof d.output === "string" ? d.output : d.output != null ? JSON.stringify(d.output, null, 2) : (typeof d.content === "string" ? d.content : "");
-  const name = item.name || d.type || "tool";
-  const shell = d.type === "shell" || !!command;
-  return { name, command, output, input, detail: d, shell, status: item.status || "running", error: item.error };
-}
-function describeTool(item) {
-  const t = toolInfo(item);
-  let icon = "tool"; const workers = []; let label = "";
-  if (t.shell) {
-    const calls = grimmCalls(t.command);
-    if (calls.length) {
-      const hired = [...String(t.output || "").matchAll(/^hired ([\w-]+) \(([^)]+)\) on ([\w.-]+\/[\w.-]+)/gm)].map((m) => ({ name: m[1], role: m[2], spec: m[3] }));
-      let labels = [];
-      for (const call of calls) {
-        const verb = call[1] || ""; const args = call.slice(2);
-        if (call[0] === "bus") { labels.push(verb === "read" ? "Read the message board" : `Posted to ${flag(args, "--to") || "the board"} on the bus`); icon = "bus"; continue; }
-        const pos = positionals(args);
-        switch (verb) {
-          case "hire": labels.push(`Hiring ${flag(args, "--name") || "a " + (flag(args, "--role") || "worker")}`); icon = "hire"; break;
-          case "say": labels.push(`Messaged ${pos[0] || "a worker"}`); workers.push(pos[0]); icon = "say"; break;
-          case "peek": labels.push(`Checked on ${pos[0] || "a worker"}`); workers.push(pos[0]); icon = "peek"; break;
-          case "result": labels.push(`Read ${pos[0] || "a worker"}'s report`); workers.push(pos[0]); icon = "peek"; break;
-          case "stop": labels.push(`Stopped ${pos[0] || "a worker"}`); workers.push(pos[0]); icon = "stop"; break;
-          case "wait": labels.push(`Waiting for ${pos.join(", ") || "all running workers"}`); workers.push(...pos); icon = "wait"; break;
-          case "archive": labels.push(pos[0] === "all" ? "Archived everyone" : `Archived ${pos[0] || "a worker"}`); icon = "archive"; break;
-          case "roster": labels.push("Checked the roster"); icon = "roster"; break;
-          case "quota": labels.push("Checked plan headroom"); icon = "quota"; break;
-          case "directive": labels.push({ add: "Added a standing directive", remove: "Removed a directive" }[args[0]] || "Read the directives"); icon = "directive"; break;
-          case "workflow": labels.push({ request: `Requested workflow ${flag(args, "--workflow") || ""}`.trim(), status: "Checked workflow status" }[args[0]] || "Listed workflow runs"); icon = "tool"; break;
-          default: labels.push("grimm " + call.join(" ").slice(0, 80));
-        }
-      }
-      if (hired.length) labels = ["Hired " + hired.map((h) => `${h.name} (${h.role}) on ${h.spec}`).join(", ")].concat(labels.filter((l) => !l.startsWith("Hiring")));
-      label = [...new Set(labels)].join("; ");
-    } else {
-      label = (t.input && t.input.description) || (t.detail && t.detail.description) || `Ran ${String(t.command).split("\n")[0].slice(0, 90) || "a command"}`;
-      icon = "shell";
-    }
-  } else if (t.detail.type === "read" || /^read$/i.test(t.name)) {
-    label = "Read " + (t.detail.filePath || t.input.file_path || ""); icon = "read";
-  } else if (t.detail.type === "edit" || t.detail.type === "write" || /^(edit|write)$/i.test(t.name)) {
-    label = "Edited " + (t.detail.filePath || t.input.file_path || ""); icon = "edit";
-  } else if (t.detail.type === "search" || /^(grep|glob)$/i.test(t.name)) {
-    label = "Searched for " + JSON.stringify(String(t.detail.query || t.input.pattern || "").slice(0, 60)); icon = "search";
-  } else if (t.detail.type === "unknown" && t.status === "running") {
-    label = /^bash$/i.test(t.name) ? "Running a command…" : `Running ${t.name}…`; icon = /^bash$/i.test(t.name) ? "shell" : "tool";
-  } else {
-    label = t.name;
-  }
-  return { label, icon, workers: workers.filter(Boolean), info: t };
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => { if (t) t.hidden = true; }, 4200);
 }
 
 // ---------- state ----------
 const root = $("#grimm");
-const S = {
-  id: root ? root.dataset.session : "",
+const S: GrimmState = {
+  id: root ? root.dataset.session || "" : "",
   session: {}, workers: [], directives: [], quota: [],
   items: new Map(), nodes: new Map(), order: [], bus: [],
   workedOpen: new Map(), workedNodes: new Map(),
@@ -343,32 +111,52 @@ const S = {
   optimistic: new Map(), optimisticWorking: false,
   mdTimers: new Map(), mdParsedText: new Map(), mdLastAt: new Map(),
   pinned: true, ready: false, gotThread: false, gotState: false, unseen: 0,
+  older: false,
 };
 let nextClientId = 0;
-function workerByName(name) { return S.workers.find((w) => w.name === name); }
-function knownNames() { return S.workers.map((w) => w.name).filter((n) => n.length > 2); }
-function chipHTML(name) {
+
+function workerByName(name: string | null | undefined): GrimmWorker | undefined {
+  return S.workers.find((w) => w.name === name);
+}
+function knownNames(): string[] {
+  return S.workers.map((w) => w.name).filter((n) => n.length > 2);
+}
+function chipHTML(name: string): string {
   const w = workerByName(name);
   return `<span class="g-wchip ${w ? provClass(w.provider) : "p-other"}" data-worker="${esc(name)}"><i></i>${esc(name)}</span>`;
 }
-function managerWorking() { return !isArchived() && (S.optimisticWorking || ["working", "starting"].includes(S.session.manager_state)); }
-function isArchived() { return (S.session.status || root?.dataset.status) === "archived"; }
+function md(src: unknown, names?: string[], worktreeOverride?: string): string {
+  const baseDir = worktreeOverride !== undefined ? worktreeOverride : ((S && S.session && (S.session.worktree || S.session.repo)) || "");
+  return renderMarkdown(src, names, baseDir, chipHTML);
+}
+window.grimmMd = md;
+
+function managerWorking(): boolean {
+  return !isArchived() && (S.optimisticWorking || ["working", "starting"].includes(S.session.manager_state || ""));
+}
+function isArchived(): boolean {
+  return (S.session.status || root?.dataset.status) === "archived";
+}
 
 // ---------- thread ----------
 const ATTACH = /\[attachment:([0-9a-f-]{36})\]/g;
-const attachmentCache = new Map();
-function attachmentsOf(body) { return [...String(body || "").matchAll(ATTACH)].map((m) => m[1]); }
-function humanText(body) {
+const attachmentCache = new Map<string, Promise<unknown[] | null>>();
+function attachmentsOf(body: string | undefined): string[] {
+  return [...String(body || "").matchAll(ATTACH)].map((m) => m[1] ?? "").filter(Boolean);
+}
+function humanText(body: string | undefined): string {
   return String(body || "").replace(/\n*Attached (images|files):\n(\[attachment:[0-9a-f-]{36}\]\n?)+\s*$/, "").replace(ATTACH, "").trim();
 }
-async function loadAttachment(id, holder) {
+async function loadAttachment(id: string, holder: HTMLElement): Promise<void> {
   if (!attachmentCache.has(id)) {
     attachmentCache.set(id, sql(`SELECT name, media_type, CASE WHEN media_type LIKE 'image/%' AND octet_length(data) <= 4194304 THEN encode(data, 'base64') ELSE '' END
       FROM attachments WHERE id = '${id}'`).then((rows) => rows[0] || null).catch(() => null));
   }
   const row = await attachmentCache.get(id);
   if (!row) { holder.append(el("span", "g-file", "attachment")); return; }
-  const [name, type, data] = row;
+  const name = String(row[0] ?? "");
+  const type = String(row[1] ?? "");
+  const data = String(row[2] ?? "");
   if (data) {
     const img = el("img"); img.alt = name; img.src = `data:${type};base64,${data}`; img.loading = "lazy";
     img.addEventListener("click", () => {
@@ -381,24 +169,28 @@ async function loadAttachment(id, holder) {
     const f = el("span", "g-file"); f.textContent = name; holder.append(f);
   }
 }
-function statusHTML(st) {
-  if (st === "running") return '<span class="g-st running" aria-label="running"></span>';
-  if (st === "failed" || st === "error") return '<span class="g-st error" aria-label="failed">✕</span>';
-  if (st === "unknown") return '<span class="g-st unknown" aria-label="unknown">·</span>';
-  return '<span class="g-st done" aria-label="done">✓</span>';
-}
-function renderItem(it, isLast) {
+
+function renderItem(it: GrimmThreadItem, isLast: boolean): HTMLElement {
   const names = knownNames();
-  let node;
+  let node: HTMLElement;
   const data = it.data || {};
   switch (it.kind) {
     case "human": {
       node = el("div", "g-msg human", `<span class="g-avatar h">Z</span><div class="g-msg-body"></div>`);
       const body = $(".g-msg-body", node);
       const text = humanText(it.body);
-      if (text) { const b = el("div", "g-bubble" + (it.delivered_at ? "" : " pending")); b.textContent = text; b.title = it.delivered_at ? "" : "Waiting for Grimm to start"; body.append(b); }
+      if (text && body) {
+        const b = el("div", "g-bubble" + (it.delivered_at ? "" : " pending"));
+        b.textContent = text;
+        b.title = it.delivered_at ? "" : "Waiting for Grimm to start";
+        body.append(b);
+      }
       const ids = attachmentsOf(it.body);
-      if (ids.length) { const th = el("div", "g-thumbs"); body.append(th); ids.forEach((id) => loadAttachment(id, th)); }
+      if (ids.length && body) {
+        const th = el("div", "g-thumbs");
+        body.append(th);
+        ids.forEach((id) => { void loadAttachment(id, th); });
+      }
       break;
     }
     case "assistant_message":
@@ -411,15 +203,18 @@ function renderItem(it, isLast) {
       break;
     case "reasoning": {
       const full = String(it.body || "").trim();
-      const firstLine = full.split("\n")[0].slice(0, 140) || "…";
+      const firstLine = (full.split("\n")[0] ?? "").slice(0, 140) || "…";
       node = el("div", "g-think", `<div class="g-think-row" role="button" tabindex="0"><span class="g-think-label">Thinking: ${esc(firstLine)}</span></div><div class="g-think-body">${esc(full)}</div>`);
       if (S.items.get(it.item_id)?._open) node.classList.add("open");
-      const toggle = () => {
+      const toggle = (): void => {
         node.classList.toggle("open");
         const cur = S.items.get(it.item_id); if (cur) cur._open = node.classList.contains("open");
       };
-      $(".g-think-row", node).addEventListener("click", toggle);
-      $(".g-think-row", node).addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } });
+      const row = $(".g-think-row", node);
+      if (row) {
+        row.addEventListener("click", toggle);
+        row.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Enter" || (e as KeyboardEvent).key === " ") { e.preventDefault(); toggle(); } });
+      }
       break;
     }
     case "tool_call": {
@@ -430,20 +225,27 @@ function renderItem(it, isLast) {
         <div class="g-tool-detail">${d.info.command ? `<pre class="cmd">${esc(d.info.command)}</pre>` : `<pre class="cmd">${esc(JSON.stringify(d.info.input || d.info.detail || {}, null, 2))}</pre>`}${d.info.output ? `<pre>${esc(d.info.output)}</pre>` : ""}</div>`);
       node.dataset.icon = d.icon || "tool";
       if (S.items.get(it.item_id)?._open) node.classList.add("open");
-      $(".g-tool-row", node).addEventListener("click", (e) => {
-        if (e.target.closest(".g-wchip")) return;
-        node.classList.toggle("open");
-        const cur = S.items.get(it.item_id); if (cur) cur._open = node.classList.contains("open");
-      });
+      const row = $(".g-tool-row", node);
+      if (row) {
+        row.addEventListener("click", (e) => {
+          const target = e.target as Element | null;
+          if (target && typeof target.closest === "function" && target.closest(".g-wchip")) return;
+          node.classList.toggle("open");
+          const cur = S.items.get(it.item_id); if (cur) cur._open = node.classList.contains("open");
+        });
+      }
       break;
     }
     case "update": {
       const sums = (data.summaries || []).map(esc).join(" · ");
       const cleaned = cleanUpdateBody(it.body);
       node = el("div", "", `<div class="g-update" role="button" tabindex="0"><span class="g-uline">⚡ <b>Update</b> ${sums}</span></div><div class="g-update-detail g-md g-md-compact" hidden>${md(cleaned || it.body, names)}</div>`);
-      const toggle = () => { const dd = $(".g-update-detail", node); dd.hidden = !dd.hidden; };
-      $(".g-update", node).addEventListener("click", toggle);
-      $(".g-update", node).addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } });
+      const toggle = (): void => { const dd = $(".g-update-detail", node); if (dd) dd.hidden = !dd.hidden; };
+      const upd = $(".g-update", node);
+      if (upd) {
+        upd.addEventListener("click", toggle);
+        upd.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Enter" || (e as KeyboardEvent).key === " ") { e.preventDefault(); toggle(); } });
+      }
       break;
     }
     case "command":
@@ -474,15 +276,16 @@ function renderItem(it, isLast) {
   node.dataset.id = it.item_id;
   return node;
 }
+
 let lastScrollTop = 0;
-let newPillEl = null;
-function syncNewPill() {
+let newPillEl: HTMLButtonElement | null = null;
+function syncNewPill(): void {
   const p = newPillEl || $("#g-new-pill");
   if (!p) return;
   p.hidden = S.pinned || S.unseen <= 0;
   if (!p.hidden) p.textContent = `↓ ${S.unseen} new`;
 }
-function pinToBottom() {
+function pinToBottom(): void {
   const t = $("#g-thread");
   if (!t) return;
   S.pinned = true;
@@ -491,25 +294,28 @@ function pinToBottom() {
   t.scrollTop = t.scrollHeight;
   lastScrollTop = t.scrollTop;
 }
-function finishInitialPin() {
+function finishInitialPin(): void {
   if (S.ready || !S.gotThread || !S.gotState) return;
   S.ready = true;
   if (scrollToHashTarget()) S.pinned = false;
   else pinToBottom();
   $("#g-thread")?.classList.remove("g-loading");
 }
-function nearBottom() { return S.pinned; }
-function scrollBottom(force) { if (force || S.pinned) pinToBottom(); }
-function lastAssistantID() {
+function nearBottom(): boolean { return S.pinned; }
+function scrollBottom(force?: boolean): void { if (force || S.pinned) pinToBottom(); }
+function lastAssistantID(): string {
   for (let i = S.order.length - 1; i >= 0; i--) {
-    const it = S.items.get(S.order[i]);
+    const id = S.order[i];
+    if (!id) continue;
+    const it = S.items.get(id);
+    if (!it) continue;
     if (it.kind === "assistant_message") return it.item_id;
     if (it.kind === "human") return "";
   }
   return "";
 }
 const MD_THROTTLE_MS = 300;
-function flushMarkdown(id) {
+function flushMarkdown(id: string): void {
   const timer = S.mdTimers.get(id);
   if (timer) { clearTimeout(timer); S.mdTimers.delete(id); }
   const it = S.items.get(id);
@@ -525,7 +331,7 @@ function flushMarkdown(id) {
     window.grimmRuns.syncMessageActions(node, it.body || "", id);
   }
 }
-function flushAllMarkdown() {
+function flushAllMarkdown(): void {
   const ids = new Set(S.mdTimers.keys());
   for (const [id, it] of S.items) {
     if (it.kind === "assistant_message" && S.mdParsedText.get(id) !== (it.body || "")) {
@@ -534,7 +340,7 @@ function flushAllMarkdown() {
   }
   for (const id of ids) flushMarkdown(id);
 }
-function updateAssistantNode(node, it, isLast) {
+function updateAssistantNode(node: HTMLElement, it: GrimmThreadItem, isLast: boolean): void {
   const m = $(".g-md", node);
   if (!m) return;
   const body = it.body || "";
@@ -561,7 +367,7 @@ function updateAssistantNode(node, it, isLast) {
     window.grimmRuns.syncMessageActions(node, body, it.item_id);
   }
 }
-function reconcileOptimistic(incoming) {
+function reconcileOptimistic(incoming: GrimmThreadItem[]): void {
   if (!S.optimistic.size || !incoming.length) return;
   for (const it of incoming) {
     if (it.kind !== "human" || S.optimistic.has(it.item_id)) continue;
@@ -578,10 +384,11 @@ function reconcileOptimistic(incoming) {
     }
   }
 }
-function markSupersededReasoning() {
+function markSupersededReasoning(): void {
   let seenReply = false;
   for (let i = S.order.length - 1; i >= 0; i--) {
     const id = S.order[i];
+    if (!id) continue;
     const it = S.items.get(id);
     if (!it) continue;
     if (it.kind === "assistant_message" && (it.body || "").trim()) { seenReply = true; continue; }
@@ -595,7 +402,7 @@ function markSupersededReasoning() {
     }
   }
 }
-function applyDeltas(deltas) {
+function applyDeltas(deltas: GrimmThreadDelta[]): void {
   const stick = nearBottom() && !loadingOlder;
   const last = lastAssistantID();
   let drifted = false;
@@ -614,25 +421,27 @@ function applyDeltas(deltas) {
       updateAssistantNode(node, it, dl.item_id === last);
     } else if (it.kind === "reasoning") {
       const full = String(it.body || "").trim();
-      const firstLine = full.split("\n")[0].slice(0, 140) || "…";
+      const firstLine = (full.split("\n")[0] ?? "").slice(0, 140) || "…";
       const lbl = $(".g-think-label", node); if (lbl) lbl.textContent = "Thinking: " + firstLine;
       const bdy = $(".g-think-body", node); if (bdy) bdy.textContent = full;
     }
   }
   markSupersededReasoning();
   if (stick) scrollBottom(true);
-  if (drifted) reconcileThread();
+  if (drifted) void reconcileThread();
 }
-function reconcileWorkflowAttachments() {
-  const mergedAttachIds = new Set();
-  const byMsg = new Map(); // msgItemId -> [{ proposalId, note }]
+function reconcileWorkflowAttachments(): { mergedAttachIds: Set<string>; byMsg: Map<string, GrimmMessageAttachment[]> } {
+  const mergedAttachIds = new Set<string>();
+  const byMsg = new Map<string, GrimmMessageAttachment[]>(); // msgItemId -> [{ proposalId, note }]
   // Partition S.order into manager turns separated by human messages or dividers.
   let turnStart = 0;
-  const flushTurn = (from, to) => {
-    const msgs = [];
-    const attaches = [];
+  const flushTurn = (from: number, to: number): void => {
+    const msgs: { idx: number; it: GrimmThreadItem }[] = [];
+    const attaches: { idx: number; it: GrimmThreadItem }[] = [];
     for (let i = from; i < to; i++) {
-      const it = S.items.get(S.order[i]);
+      const id = S.order[i];
+      if (!id) continue;
+      const it = S.items.get(id);
       if (!it) continue;
       if (it.kind === "assistant_message") msgs.push({ idx: i, it });
       else if (it.kind === "workflow_attach") attaches.push({ idx: i, it });
@@ -646,12 +455,17 @@ function reconcileWorkflowAttachments() {
       const nextMsg = msgs.find((m) => m.idx > a.idx) || msgs[msgs.length - 1];
       if (!nextMsg) continue;
       mergedAttachIds.add(a.it.item_id);
-      if (!byMsg.has(nextMsg.it.item_id)) byMsg.set(nextMsg.it.item_id, []);
-      byMsg.get(nextMsg.it.item_id).push({ itemKey: key, proposalId: d.proposalId || "", runId: d.runId || "", note: a.it.body || "" });
+      let list = byMsg.get(nextMsg.it.item_id);
+      if (!list) {
+        list = [];
+        byMsg.set(nextMsg.it.item_id, list);
+      }
+      list.push({ itemKey: key, proposalId: d.proposalId || "", runId: d.runId || "", note: a.it.body || "" });
     }
   };
   for (let i = 0; i < S.order.length; i++) {
-    const it = S.items.get(S.order[i]);
+    const id = S.order[i];
+    const it = id ? S.items.get(id) : undefined;
     if (it && (it.kind === "human" || it.kind === "divider")) {
       flushTurn(turnStart, i);
       turnStart = i + 1;
@@ -668,72 +482,76 @@ function reconcileWorkflowAttachments() {
   }
   return { mergedAttachIds, byMsg };
 }
-function isWorkStepKind(kind) {
+function isWorkStepKind(kind: string | undefined): boolean {
   return kind === "reasoning" || kind === "tool_call";
 }
-function groupWorkedRuns() {
+function groupWorkedRuns(): void {
   const box = $("#g-items");
   if (!box) return;
   const working = managerWorking();
-  const desired = []; // array of top-level nodes in #g-items
-  const usedGroups = new Set();
+  const desired: HTMLElement[] = []; // array of top-level nodes in #g-items
+  const usedGroups = new Set<string>();
   let i = 0;
   while (i < S.order.length) {
     const id = S.order[i];
-    const it = S.items.get(id);
-    const node = S.nodes.get(id);
+    const it = id ? S.items.get(id) : undefined;
+    const node = id ? S.nodes.get(id) : undefined;
     if (!it || !node) { i++; continue; }
     if (isWorkStepKind(it.kind)) {
-      const runIds = [];
+      const runIds: string[] = [];
       let j = i;
       while (j < S.order.length) {
         const jid = S.order[j];
-        const jit = S.items.get(jid);
-        const jnode = S.nodes.get(jid);
-        if (!jit || !jnode) { j++; continue; }
+        const jit = jid ? S.items.get(jid) : undefined;
+        const jnode = jid ? S.nodes.get(jid) : undefined;
+        if (!jid || !jit || !jnode) { j++; continue; }
         if (!isWorkStepKind(jit.kind)) break;
         runIds.push(jid);
         j++;
       }
       if (runIds.length >= 2) {
-        const key = runIds[0];
+        const key = runIds[0]!;
         usedGroups.add(key);
         let hasReplyAfter = false;
         for (let k = j; k < S.order.length; k++) {
-          const kit = S.items.get(S.order[k]);
+          const kid = S.order[k];
+          const kit = kid ? S.items.get(kid) : undefined;
           if (kit && kit.kind === "assistant_message" && (kit.body || "").trim()) { hasReplyAfter = true; break; }
           if (kit && kit.kind === "human") break;
         }
         const anyRunning = runIds.some((rid) => {
           const rit = S.items.get(rid);
-          return rit && rit.kind === "tool_call" && rit.item && rit.item.status === "running";
+          return !!(rit && rit.kind === "tool_call" && rit.item && rit.item.status === "running");
         });
         const isActiveRun = !hasReplyAfter && (anyRunning || (working && j === S.order.length));
         let grp = S.workedNodes.get(key);
         if (!grp) {
-          grp = el("details", "g-worked", `<summary class="g-worked-sum"><span class="g-worked-label"></span><span class="g-worked-caret" aria-hidden="true">▸</span></summary><div class="g-worked-steps"></div>`);
-          grp.dataset.workedKey = key;
-          grp.addEventListener("toggle", () => {
-            S.workedOpen.set(key, grp.open);
-            const caret = $(".g-worked-caret", grp);
-            if (caret) caret.textContent = grp.open ? "▾" : "▸";
+          const created = el("details", "g-worked", `<summary class="g-worked-sum"><span class="g-worked-label"></span><span class="g-worked-caret" aria-hidden="true">▸</span></summary><div class="g-worked-steps"></div>`);
+          created.dataset.workedKey = key;
+          created.addEventListener("toggle", () => {
+            S.workedOpen.set(key, created.open);
+            const caret = $(".g-worked-caret", created);
+            if (caret) caret.textContent = created.open ? "▾" : "▸";
           });
-          S.workedNodes.set(key, grp);
+          S.workedNodes.set(key, created);
+          grp = created;
         }
         const stepsEl = $(".g-worked-steps", grp);
-        let prevStep = null;
-        for (const rid of runIds) {
-          const rn = S.nodes.get(rid);
-          if (!rn) continue;
-          if (rn.parentNode !== stepsEl || (prevStep ? prevStep.nextSibling !== rn : stepsEl.firstChild !== rn)) {
-            stepsEl.insertBefore(rn, prevStep ? prevStep.nextSibling : stepsEl.firstChild);
+        if (stepsEl) {
+          let prevStep: HTMLElement | null = null;
+          for (const rid of runIds) {
+            const rn = S.nodes.get(rid);
+            if (!rn) continue;
+            if (rn.parentNode !== stepsEl || (prevStep ? prevStep.nextSibling !== rn : stepsEl.firstChild !== rn)) {
+              stepsEl.insertBefore(rn, prevStep ? prevStep.nextSibling : stepsEl.firstChild);
+            }
+            prevStep = rn;
           }
-          prevStep = rn;
         }
         const lbl = $(".g-worked-label", grp);
         if (lbl) lbl.textContent = isActiveRun ? `Working (${runIds.length} steps)…` : `Worked (${runIds.length} steps)`;
         grp.classList.toggle("is-active", isActiveRun);
-        const manual = S.workedOpen.has(key) ? S.workedOpen.get(key) : null;
+        const manual = S.workedOpen.has(key) ? (S.workedOpen.get(key) ?? null) : null;
         const shouldOpen = manual !== null ? manual : isActiveRun;
         if (grp.open !== shouldOpen) grp.open = shouldOpen;
         const caret = $(".g-worked-caret", grp);
@@ -752,7 +570,7 @@ function groupWorkedRuns() {
       S.workedNodes.delete(key);
     }
   }
-  let prevNode = null;
+  let prevNode: HTMLElement | null = null;
   for (const node of desired) {
     if (node.parentNode !== box || (prevNode ? prevNode.nextSibling !== node : box.firstChild !== node)) {
       box.insertBefore(node, prevNode ? prevNode.nextSibling : box.firstChild);
@@ -760,10 +578,11 @@ function groupWorkedRuns() {
     prevNode = node;
   }
 }
-function upsertItems(items, reset) {
-  items = items || [];
+function upsertItems(items: GrimmThreadItem[] | null | undefined, reset?: boolean): void {
+  const list = items || [];
   const stick = reset || (nearBottom() && !loadingOlder);
   const box = $("#g-items");
+  if (!box) return;
   if (reset) {
     const open = new Set([...S.items.values()].filter((x) => x._open).map((x) => x.item_id));
     for (const t of S.mdTimers.values()) clearTimeout(t);
@@ -772,20 +591,23 @@ function upsertItems(items, reset) {
     S.items = new Map(); S.nodes = new Map(); S.order = []; box.innerHTML = "";
     // re-attach any still-in-flight optimistic bubbles
     for (const [cid, p] of S.optimistic) { S.items.set(cid, p); S.order.push(cid); }
-    items.forEach((it) => { if (open.has(it.item_id)) it._open = true; });
+    list.forEach((it) => { if (open.has(it.item_id)) it._open = true; });
   }
-  reconcileOptimistic(items);
-  const addedIds = [];
-  for (const it of items) {
+  reconcileOptimistic(list);
+  const addedIds: string[] = [];
+  for (const it of list) {
     const prev = S.items.get(it.item_id);
     if (prev && prev._open) it._open = true;
     if (!prev) { S.order.push(it.item_id); addedIds.push(it.item_id); }
     S.items.set(it.item_id, it);
   }
-  if (items.length || reset) {
+  if (list.length || reset) {
     S.order.sort((a, b) => {
-      const x = S.items.get(a), y = S.items.get(b);
-      return x.at < y.at ? -1 : x.at > y.at ? 1 : a < b ? -1 : a > b ? 1 : 0;
+      const x = S.items.get(a);
+      const y = S.items.get(b);
+      const xa = x?.at || "";
+      const ya = y?.at || "";
+      return xa < ya ? -1 : xa > ya ? 1 : a < b ? -1 : a > b ? 1 : 0;
     });
   }
   const { mergedAttachIds, byMsg } = reconcileWorkflowAttachments();
@@ -794,11 +616,12 @@ function upsertItems(items, reset) {
     if (freshCount > 0) { S.unseen += freshCount; syncNewPill(); }
   }
   const last = lastAssistantID();
-  const touched = new Set(items.map((i) => i.item_id));
+  const touched = new Set(list.map((i) => i.item_id));
   if (reset) for (const cid of S.optimistic.keys()) touched.add(cid);
   for (const id of S.order) {
     const it = S.items.get(id);
-    let node = S.nodes.get(id);
+    if (!it) continue;
+    const node = S.nodes.get(id);
     if (mergedAttachIds.has(id)) {
       if (node) { node.remove(); S.nodes.delete(id); }
       continue;
@@ -818,7 +641,7 @@ function upsertItems(items, reset) {
     }
     if (node && it.kind === "reasoning") {
       const full = String(it.body || "").trim();
-      const firstLine = full.split("\n")[0].slice(0, 140) || "…";
+      const firstLine = (full.split("\n")[0] ?? "").slice(0, 140) || "…";
       const lbl = $(".g-think-label", node); if (lbl) lbl.textContent = "Thinking: " + firstLine;
       const bdy = $(".g-think-body", node); if (bdy) bdy.textContent = full;
       continue;
@@ -829,94 +652,89 @@ function upsertItems(items, reset) {
   }
   groupWorkedRuns();
   markSupersededReasoning();
-  $("#g-empty").hidden = S.items.size > 0;
+  const emptyEl = $("#g-empty");
+  if (emptyEl) emptyEl.hidden = S.items.size > 0;
   if (S.ready && !scrollToHashTarget() && stick) scrollBottom(true);
 }
 
 // ---------- older thread items, read through /api/sql a page at a time ----------
-const sqlText = (v) => "'" + String(v).replace(/'/g, "''") + "'";
 let loadingOlder = false;
-async function loadOlder() {
-  if (loadingOlder || !S.older || !S.order.length) return;
-  const oldest = S.items.get(S.order[0]);
-  if (!/^[mt][0-9.]+$/.test(oldest.item_id) || !/^[0-9T:.+\- Z]+$/.test(oldest.at)) return;
+async function loadOlder(): Promise<void> {
+  if (loadingOlder || !S.older || !S.order.length || !root) return;
+  const oldestId = S.order[0];
+  const oldest = oldestId ? S.items.get(oldestId) : undefined;
+  if (!oldest || !/^[mt][0-9.]+$/.test(oldest.item_id) || !/^[0-9T:.+\- Z]+$/.test(oldest.at || "")) return;
   loadingOlder = true;
-  const btn = $("#g-older"); btn.disabled = true; btn.textContent = "Loading…";
+  const btn = $<HTMLButtonElement>("#g-older");
+  if (btn) { btn.disabled = true; btn.textContent = "Loading…"; }
   try {
-    const q = root.dataset.olderSql.replace(":session", sqlText(S.id)).replace(":at", sqlText(oldest.at)).replace(":item", sqlText(oldest.item_id));
+    const q = (root.dataset.olderSql || "").replace(":session", sqlText(S.id)).replace(":at", sqlText(oldest.at)).replace(":item", sqlText(oldest.item_id));
     const rows = await sql(q);
     const t = $("#g-thread");
     const box = $("#g-items");
-    const hasRect = typeof t.getBoundingClientRect === "function";
-    const tTop = hasRect ? t.getBoundingClientRect().top : 0;
-    let anchor = null;
-    if (hasRect) {
+    const hasRect = !!(t && typeof t.getBoundingClientRect === "function");
+    const tTop = hasRect && t ? t.getBoundingClientRect().top : 0;
+    let anchor: Element | null = null;
+    if (hasRect && box) {
       for (const ch of box.children) {
         if (ch.getBoundingClientRect().bottom > tTop) { anchor = ch; break; }
       }
       if (!anchor) anchor = box.firstElementChild;
     }
     const anchorOffset = anchor ? anchor.getBoundingClientRect().top - tTop : 0;
-    const fromBottom = t.scrollHeight - t.scrollTop;
+    const fromBottom = t ? t.scrollHeight - t.scrollTop : 0;
     S.older = rows.length >= 200;
-    btn.hidden = !S.older;
-    if (rows.length) upsertItems(rows.map((r) => r[0]), false);
-    if (anchor && anchor.isConnected) {
-      t.scrollTop += (anchor.getBoundingClientRect().top - tTop) - anchorOffset;
-    } else if (rows.length) {
-      t.scrollTop = t.scrollHeight - fromBottom;
+    if (btn) btn.hidden = !S.older;
+    if (rows.length) upsertItems(rows.map((r) => r[0] as GrimmThreadItem), false);
+    if (t) {
+      if (anchor && anchor.isConnected) {
+        t.scrollTop += (anchor.getBoundingClientRect().top - tTop) - anchorOffset;
+      } else if (rows.length) {
+        t.scrollTop = t.scrollHeight - fromBottom;
+      }
+      lastScrollTop = t.scrollTop;
     }
-    lastScrollTop = t.scrollTop;
   } catch (e) {
-    toast("Could not load older messages: " + e.message, true);
+    toast("Could not load older messages: " + errMsg(e), true);
   } finally {
-    loadingOlder = false; btn.disabled = false; btn.textContent = "Load older messages"; btn.hidden = !S.older;
+    loadingOlder = false;
+    if (btn) { btn.disabled = false; btn.textContent = "Load older messages"; btn.hidden = !S.older; }
   }
 }
 
-function shortModelName(model, thinking) {
-  let m = String(model || "").replace(/^claude-/, "");
-  const th = { medium: "med", high: "high", low: "low", max: "max", minimal: "min" }[String(thinking || "").toLowerCase()] || (thinking ? String(thinking) : "");
-  return th ? `${m} ${th}` : m;
-}
-function shortPlanReason(reason) {
-  const r = String(reason || "");
-  if (/login switch/i.test(r)) return "login switch";
-  if (/unavailable/i.test(r)) return "unavail.";
-  if (/stale|unknown/i.test(r)) return "stale";
-  if (/disabled/i.test(r)) return "disabled";
-  return r.length > 16 ? r.slice(0, 15) + "…" : r;
-}
-
 // ---------- header, session picker, end dialog, worker cap popover, and manager ----------
-function renderSession() {
+function renderSession(): void {
   const s = S.session;
   if (!s.id) return;
   const archived = s.status === "archived";
   if (root) root.dataset.status = s.status || "active";
-  $("#g-repo").textContent = s.title || s.repo;
-  $("#g-branch").textContent = s.branch || "";
+  const repoEl = $("#g-repo"); if (repoEl) repoEl.textContent = s.title || s.repo || "";
+  const branchEl = $("#g-branch"); if (branchEl) branchEl.textContent = s.branch || "";
   const pickerLabel = $("#g-picker-label");
   if (pickerLabel) pickerLabel.textContent = `${s.title || s.repo}${s.host ? " · " + s.host : ""}`;
-  $("#g-chip").title = `${s.repo} on ${s.host}\nbranch ${s.branch}${s.workspace_error ? "\nworktree failed: " + s.workspace_error : ""}`;
-  $("#g-cap-live").textContent = s.live_workers ?? 0;
-  $("#g-cap-max").textContent = s.max_workers;
-  $("#g-cap").classList.toggle("full", !archived && (s.live_workers || 0) >= s.max_workers);
-  $("#g-cap").disabled = archived;
-  $("#g-cap").title = archived
-    ? `${s.live_workers || 0} live workers of ${s.max_workers} (session ended).`
-    : `${s.live_workers || 0} live workers of this session's cap of ${s.max_workers}. Click to change the cap.`;
+  const chipEl = $("#g-chip");
+  if (chipEl) chipEl.title = `${s.repo} on ${s.host}\nbranch ${s.branch}${s.workspace_error ? "\nworktree failed: " + s.workspace_error : ""}`;
+  const capLiveEl = $("#g-cap-live"); if (capLiveEl) capLiveEl.textContent = String(s.live_workers ?? 0);
+  const capMaxEl = $("#g-cap-max"); if (capMaxEl) capMaxEl.textContent = String(s.max_workers ?? "");
+  const capBtn = $<HTMLButtonElement>("#g-cap");
+  if (capBtn) {
+    capBtn.classList.toggle("full", !archived && (s.live_workers || 0) >= (s.max_workers ?? 0));
+    capBtn.disabled = archived;
+    capBtn.title = archived
+      ? `${s.live_workers || 0} live workers of ${s.max_workers} (session ended).`
+      : `${s.live_workers || 0} live workers of this session's cap of ${s.max_workers}. Click to change the cap.`;
+  }
   const moreCap = $("#g-more-cap");
   if (moreCap) moreCap.hidden = archived;
   const moreCapVal = $("#g-more-cap-val");
   if (moreCapVal) moreCapVal.textContent = `${s.live_workers ?? 0} / ${s.max_workers}`;
-  $("#g-end-session").hidden = archived;
-  $("#g-archive-all").hidden = archived;
+  const endSessionBtn = $("#g-end-session"); if (endSessionBtn) endSessionBtn.hidden = archived;
+  const archAllBtn = $("#g-archive-all"); if (archAllBtn) archAllBtn.hidden = archived;
   const moreSep = $(".g-more-sep");
   if (moreSep) moreSep.hidden = archived;
-  $("#g-composer").hidden = archived;
-  $("#g-ended-banner").hidden = !archived;
-  $("#g-directive-form").hidden = archived;
+  const composerEl = $("#g-composer"); if (composerEl) composerEl.hidden = archived;
+  const endedBanner = $("#g-ended-banner"); if (endedBanner) endedBanner.hidden = !archived;
+  const dirForm = $("#g-directive-form"); if (dirForm) dirForm.hidden = archived;
   const branchNote = $("#g-ended-branch-note");
   if (branchNote) branchNote.innerHTML = s.branch ? ` Branch <code>${esc(s.branch)}</code> was kept.` : "";
   const sbxEl = $("#g-sandbox");
@@ -926,10 +744,11 @@ function renderSession() {
     const isSbx = !!s.container;
     sbxEl.hidden = !isSbx;
     if (moreSbx) moreSbx.hidden = !isSbx;
+    const sbxLabel = $("#g-sandbox-label");
     if (isSbx) {
       const cs = s.container_status || "pending";
       sbxEl.dataset.status = cs;
-      const labels = {
+      const labels: Record<string, string> = {
         pending: "Starting sandbox…",
         creating: "Starting sandbox…",
         running: "Sandboxed",
@@ -938,7 +757,7 @@ function renderSession() {
         removed: "Sandbox removed",
         remove_failed: "Sandbox cleanup failed",
       };
-      $("#g-sandbox-label").textContent = labels[cs] || "Sandboxed";
+      if (sbxLabel) sbxLabel.textContent = labels[cs] || "Sandboxed";
       const parts = [labels[cs] || "Docker sandbox"];
       if (s.container_image) parts.push(`image: ${s.container_image}`);
       if (s.container_id) parts.push(`container: ${String(s.container_id).slice(0, 12)}`);
@@ -947,7 +766,7 @@ function renderSession() {
       if (moreSbxVal) moreSbxVal.textContent = labels[cs] || cs;
     } else {
       sbxEl.dataset.status = "";
-      $("#g-sandbox-label").textContent = "";
+      if (sbxLabel) sbxLabel.textContent = "";
       sbxEl.title = "";
       if (moreSbxVal) moreSbxVal.textContent = "";
     }
@@ -962,17 +781,23 @@ function renderSession() {
   const modelEl = $("#g-model");
   const pickerDot = $("#g-picker-dot");
   const pickerBtn = $("#g-picker-btn");
+  const pill = $("#g-pill");
+  const pillLabel = $("#g-pill-label");
+  const typingEl = $("#g-typing");
+  const stopBtn = $("#g-stop");
   if (archived) {
     closeCapPopover(false);
     document.title = `Grimm · ${s.title || s.repo} (ended)`;
-    const pill = $("#g-pill"); pill.dataset.state = "offline";
+    if (pill) {
+      pill.dataset.state = "offline";
+      pill.title = "This session has ended. Transcripts and roster are read-only.";
+    }
     if (pickerDot) pickerDot.dataset.state = "offline";
     if (pickerBtn) pickerBtn.title = "Switch session · Ended";
-    $("#g-pill-label").textContent = "Ended";
+    if (pillLabel) pillLabel.textContent = "Ended";
     if (modelEl) modelEl.textContent = "";
-    pill.title = "This session has ended. Transcripts and roster are read-only.";
-    $("#g-typing").hidden = true;
-    $("#g-stop").hidden = true;
+    if (typingEl) typingEl.hidden = true;
+    if (stopBtn) stopBtn.hidden = true;
     const cur = $(`#g-items [data-id="${CSS.escape(lastAssistantID())}"] .g-md`);
     if (cur) cur.classList.remove("cursor");
     return;
@@ -980,14 +805,19 @@ function renderSession() {
   document.title = `Grimm · ${s.title || s.repo}`;
   const rawState = s.manager_state || "offline";
   const st = S.optimisticWorking && rawState !== "working" ? "working" : rawState;
-  const pill = $("#g-pill"); pill.dataset.state = st;
+  if (pill) pill.dataset.state = st;
   if (pickerDot) pickerDot.dataset.state = st;
   const working = st === "working" || st === "starting";
   if (modelEl) {
     modelEl.textContent = ` · ${shortModelName(mgrModel, s.manager_thinking)}`;
   }
-  let label = { idle: "Idle", working: "Working", starting: s.workspace_id ? "Warming up…" : "Worktree…",
-    offline: s.manager_error ? "Error" : "Ready" }[st] || st;
+  const stateLabels: Record<string, string> = {
+    idle: "Idle",
+    working: "Working",
+    starting: s.workspace_id ? "Warming up…" : "Worktree…",
+    offline: s.manager_error ? "Error" : "Ready",
+  };
+  let label = stateLabels[st] || st;
   if (s.container && (s.container_status === "pending" || s.container_status === "creating")) label = "Starting sandbox…";
   if (st === "offline" && !s.workspace_id && !s.workspace_error) label = "Worktree…";
   if (s.workspace_error) label = "Worktree failed";
@@ -995,14 +825,15 @@ function renderSession() {
   if (st === "working" && s.manager_turn_at) label += " · " + since(s.manager_turn_at);
   if (s.pending_updates && !working) label += ` · ${s.pending_updates} queued`;
   if (s.host_online === false) label += ` · ${s.host} offline`;
-  $("#g-pill-label").textContent = label;
+  if (pillLabel) pillLabel.textContent = label;
   if (pickerBtn) pickerBtn.title = `Switch session · ${label}`;
   const mgrAgent = s.manager_agent_id ? " · agent " + String(s.manager_agent_id).slice(0, 8) : "";
   const mgrTurns = s.manager_turns != null ? ` · ${s.manager_turns} turns` : "";
-  pill.title = `Manager: ${mgrProv}/${mgrModel}${mgrThinking}${s.manager_login ? " on " + s.manager_login : ""}${mgrAgent}${mgrTurns}${s.manager_error ? "\n" + s.manager_error : ""}`;
-  $("#g-typing").hidden = !working;
-  $("#g-typing-label").textContent = st === "starting" ? "Warming up Grimm…" : "Grimm is working" + (s.manager_turn_at ? " · " + since(s.manager_turn_at) : "");
-  $("#g-stop").hidden = st !== "working";
+  if (pill) pill.title = `Manager: ${mgrProv}/${mgrModel}${mgrThinking}${s.manager_login ? " on " + s.manager_login : ""}${mgrAgent}${mgrTurns}${s.manager_error ? "\n" + s.manager_error : ""}`;
+  if (typingEl) typingEl.hidden = !working;
+  const typingLabel = $("#g-typing-label");
+  if (typingLabel) typingLabel.textContent = st === "starting" ? "Warming up Grimm…" : "Grimm is working" + (s.manager_turn_at ? " · " + since(s.manager_turn_at) : "");
+  if (stopBtn) stopBtn.hidden = st !== "working";
   const lastID = lastAssistantID();
   const curNode = lastID ? S.nodes.get(lastID) : null;
   const cur = curNode ? $(".g-md", curNode) : null;
@@ -1010,7 +841,7 @@ function renderSession() {
   if (!working) flushAllMarkdown();
 }
 
-function openPicker() {
+function openPicker(): void {
   const pop = $("#g-picker-pop"), btn = $("#g-picker-btn");
   if (!pop || !btn) return;
   closeCapPopover(false);
@@ -1024,30 +855,22 @@ function openPicker() {
     pop.style.top = "";
   }
 }
-function closePicker(refocusBtn) {
+function closePicker(refocusBtn?: boolean): void {
   const pop = $("#g-picker-pop"), btn = $("#g-picker-btn");
   if (!pop || pop.hidden) return;
   pop.hidden = true;
-  btn.setAttribute("aria-expanded", "false");
-  if (refocusBtn) btn.focus();
+  if (btn) {
+    btn.setAttribute("aria-expanded", "false");
+    if (refocusBtn) btn.focus();
+  }
 }
 
 let endingSession = false;
 let endCheckToken = 0;
 let endWtTouched = false;
-let endDiffFiles = [];
+let endDiffFiles: GrimmWorktreeDiffFile[] = [];
 
-function formatUnifiedDiff(text) {
-  return String(text || "").split("\n").map((line) => {
-    let cls = "ctx";
-    if (line.startsWith("@@")) cls = "hunk";
-    else if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git ") || line.startsWith("index ")) cls = "meta";
-    else if (line.startsWith("+")) cls = "add";
-    else if (line.startsWith("-")) cls = "del";
-    return `<span class="g-dl ${cls}">${esc(line)}</span>`;
-  }).join("");
-}
-function renderEndDiffFile(idx) {
+function renderEndDiffFile(idx: number): void {
   const view = $("#g-end-diff-view");
   const filesBox = $("#g-end-diff-files");
   if (!view || !filesBox) return;
@@ -1071,7 +894,7 @@ function renderEndDiffFile(idx) {
   }
   view.innerHTML = `<div class="g-diff-head"><span class="g-dst st-${esc(f.status === "?" ? "u" : (f.status || "m").toLowerCase())}">${esc(f.status || "M")}</span><code class="g-diff-path">${esc(f.path)}</code><span class="g-diff-stats">${stats}</span></div>${body}`;
 }
-function renderEndDiff(files) {
+function renderEndDiff(files: GrimmWorktreeDiffFile[] | undefined): void {
   endDiffFiles = files || [];
   const box = $("#g-end-diff");
   const list = $("#g-end-diff-files");
@@ -1098,14 +921,14 @@ function renderEndDiff(files) {
   modal?.classList.add("has-diff");
   renderEndDiffFile(0);
 }
-function setEndWtStatus(state, text) {
+function setEndWtStatus(state: string, text: string): void {
   const st = $("#g-end-wt-status");
   if (!st) return;
   st.dataset.state = state;
   st.textContent = text;
 }
-async function loadWorktreeDiff(token) {
-  const chk = $("#g-end-delete-wt");
+async function loadWorktreeDiff(token: number): Promise<void> {
+  const chk = $<HTMLInputElement>("#g-end-delete-wt");
   const box = $("#g-end-diff");
   const modal = $("#g-end-modal");
   if (box) box.hidden = true;
@@ -1114,16 +937,17 @@ async function loadWorktreeDiff(token) {
   if (chk) { chk.checked = false; chk.disabled = false; }
 
   setEndWtStatus("checking", "Checking worktree for uncommitted changes…");
-  let req;
+  let req: Record<string, unknown>;
   try {
     req = await api("POST", `/api/grimm/sessions/${S.id}/worktree-diff`, {});
   } catch (e) {
     if (token !== endCheckToken) return;
-    setEndWtStatus("warn", `Could not inspect worktree: ${e.message}. You can still end the session.`);
+    setEndWtStatus("warn", `Could not inspect worktree: ${errMsg(e)}. You can still end the session.`);
     return;
   }
   if (token !== endCheckToken) return;
-  if (req.noWorkspace || !req.commandId || !/^[0-9a-f-]{36}$/.test(req.commandId)) {
+  const cmdId = typeof req.commandId === "string" ? req.commandId : "";
+  if (req.noWorkspace || !cmdId || !/^[0-9a-f-]{36}$/.test(cmdId)) {
     setEndWtStatus("none", "No git worktree has been created for this session yet.");
     if (chk) chk.disabled = true;
     return;
@@ -1132,9 +956,12 @@ async function loadWorktreeDiff(token) {
   while (Date.now() < deadline) {
     if (token !== endCheckToken) return;
     try {
-      const rows = await sql(`SELECT status, result, error FROM commands WHERE id = '${req.commandId}'`);
+      const rows = await sql(`SELECT status, result, error FROM commands WHERE id = '${cmdId}'`);
       if (token !== endCheckToken) return;
-      const [status, result, errMsg] = rows[0] || [];
+      const firstRow = rows[0] || [];
+      const status = firstRow[0];
+      const result = firstRow[1] as { worktreeDiff?: { error?: string; clean?: boolean; files?: GrimmWorktreeDiffFile[]; truncated?: boolean } } | null | undefined;
+      const cmdErr = firstRow[2];
       if (status === "succeeded") {
         const wt = (result && result.worktreeDiff) || {};
         if (wt.error) {
@@ -1153,12 +980,12 @@ async function loadWorktreeDiff(token) {
         return;
       }
       if (status === "failed" || status === "expired") {
-        setEndWtStatus("warn", `Could not inspect worktree (${errMsg || status}). You can still end the session.`);
+        setEndWtStatus("warn", `Could not inspect worktree (${String(cmdErr || status)}). You can still end the session.`);
         return;
       }
     } catch (e) {
       if (token !== endCheckToken) return;
-      setEndWtStatus("warn", `Could not read worktree status: ${e.message}. You can still end the session.`);
+      setEndWtStatus("warn", `Could not read worktree status: ${errMsg(e)}. You can still end the session.`);
       return;
     }
     await new Promise((ok) => setTimeout(ok, 350));
@@ -1166,7 +993,7 @@ async function loadWorktreeDiff(token) {
   if (token !== endCheckToken) return;
   setEndWtStatus("warn", "Worktree check timed out (host may be offline). You can still end the session.");
 }
-function openEndDialog() {
+function openEndDialog(): void {
   if (isArchived()) return;
   const dlg = $("#g-end-dialog");
   if (!dlg) return;
@@ -1181,51 +1008,52 @@ function openEndDialog() {
   }
   const br = $("#g-end-branch");
   if (br) br.textContent = S.session.branch || "grimm/…";
-  $("#g-end-error").textContent = "";
+  const errEl = $("#g-end-error"); if (errEl) errEl.textContent = "";
   endWtTouched = false;
   const token = ++endCheckToken;
   dlg.hidden = false;
-  $("#g-end-cancel").focus();
-  loadWorktreeDiff(token);
+  $("#g-end-cancel")?.focus();
+  void loadWorktreeDiff(token);
 }
-function closeEndDialog(refocusBtn) {
+function closeEndDialog(refocusBtn?: boolean): void {
   if (endingSession) return;
   const dlg = $("#g-end-dialog");
   if (!dlg || dlg.hidden) return;
   endCheckToken++;
   dlg.hidden = true;
-  $("#g-end-error").textContent = "";
-  if (refocusBtn) $("#g-end-session").focus();
+  const errEl = $("#g-end-error"); if (errEl) errEl.textContent = "";
+  if (refocusBtn) $("#g-end-session")?.focus();
 }
-async function confirmEndSession() {
+async function confirmEndSession(): Promise<void> {
   if (endingSession) return;
-  const err = $("#g-end-error"), confirmBtn = $("#g-end-confirm"), cancelBtn = $("#g-end-cancel"), chk = $("#g-end-delete-wt");
-  err.textContent = "";
+  const err = $("#g-end-error");
+  const confirmBtn = $<HTMLButtonElement>("#g-end-confirm");
+  const cancelBtn = $<HTMLButtonElement>("#g-end-cancel");
+  const chk = $<HTMLInputElement>("#g-end-delete-wt");
+  if (err) err.textContent = "";
   endingSession = true;
   endCheckToken++;
-  confirmBtn.disabled = true;
-  cancelBtn.disabled = true;
+  if (confirmBtn) { confirmBtn.disabled = true; confirmBtn.textContent = "Ending session…"; }
+  if (cancelBtn) cancelBtn.disabled = true;
   if (chk) chk.disabled = true;
-  confirmBtn.textContent = "Ending session…";
   try {
     const r = await api("POST", `/api/grimm/sessions/${S.id}/archive`, { deleteWorktree: !!(chk && chk.checked) });
-    location.href = (r && r.nextUrl) || "/";
+    location.href = (typeof r.nextUrl === "string" && r.nextUrl) || "/";
   } catch (e) {
-    err.textContent = e.message;
+    if (err) err.textContent = errMsg(e);
     endingSession = false;
-    confirmBtn.disabled = false;
-    cancelBtn.disabled = false;
+    if (confirmBtn) { confirmBtn.disabled = false; confirmBtn.textContent = "End session"; }
+    if (cancelBtn) cancelBtn.disabled = false;
     if (chk && S.session.workspace_id) chk.disabled = false;
-    confirmBtn.textContent = "End session";
   }
 }
 
 let capSaving = false;
-function capLimit() { return +root.dataset.capLimit || 100; }
-function openCapPopover() {
-  const pop = $("#g-cap-pop"), btn = $("#g-cap"), inp = $("#g-cap-input"), err = $("#g-cap-error");
-  if (!pop) return;
-  err.textContent = "";
+function capLimit(): number { return +(root?.dataset.capLimit || 0) || 100; }
+function openCapPopover(): void {
+  const pop = $("#g-cap-pop"), btn = $("#g-cap"), inp = $<HTMLInputElement>("#g-cap-input"), err = $("#g-cap-error");
+  if (!pop || !btn || !inp) return;
+  if (err) err.textContent = "";
   inp.value = String(S.session.max_workers || 20);
   pop.hidden = false;
   btn.setAttribute("aria-expanded", "true");
@@ -1239,32 +1067,32 @@ function openCapPopover() {
   inp.focus();
   inp.select();
 }
-function closeCapPopover(refocusBtn) {
+function closeCapPopover(refocusBtn?: boolean): void {
   const pop = $("#g-cap-pop"), btn = $("#g-cap");
   if (!pop || pop.hidden) return;
   pop.hidden = true;
-  btn.setAttribute("aria-expanded", "false");
-  $("#g-cap-error").textContent = "";
-  if (refocusBtn) btn.focus();
+  if (btn) btn.setAttribute("aria-expanded", "false");
+  const errEl = $("#g-cap-error"); if (errEl) errEl.textContent = "";
+  if (refocusBtn && btn) btn.focus();
 }
-async function saveCapPopover() {
+async function saveCapPopover(): Promise<void> {
   if (capSaving) return;
-  const pop = $("#g-cap-pop"), inp = $("#g-cap-input"), err = $("#g-cap-error"), saveBtn = $("#g-cap-save");
-  if (!pop || pop.hidden) return;
+  const pop = $("#g-cap-pop"), inp = $<HTMLInputElement>("#g-cap-input"), err = $("#g-cap-error"), saveBtn = $<HTMLButtonElement>("#g-cap-save");
+  if (!pop || pop.hidden || !inp) return;
   const limit = capLimit();
   const raw = inp.value.trim();
   const n = Number(raw);
   if (!raw || !Number.isInteger(n) || n < 1 || n > limit) {
-    err.textContent = `Enter a whole number from 1 to ${limit}.`;
+    if (err) err.textContent = `Enter a whole number from 1 to ${limit}.`;
     return;
   }
-  err.textContent = "";
+  if (err) err.textContent = "";
   if (n === Number(S.session.max_workers)) {
     closeCapPopover(false);
     return;
   }
   capSaving = true;
-  saveBtn.disabled = true;
+  if (saveBtn) saveBtn.disabled = true;
   try {
     await api("PUT", `/api/grimm/sessions/${S.id}`, { maxWorkers: n });
     S.session.max_workers = n;
@@ -1272,15 +1100,15 @@ async function saveCapPopover() {
     closeCapPopover(false);
     toast(`Worker cap set to ${n}.`);
   } catch (e) {
-    err.textContent = e.message;
+    if (err) err.textContent = errMsg(e);
   } finally {
     capSaving = false;
-    saveBtn.disabled = false;
+    if (saveBtn) saveBtn.disabled = false;
   }
 }
 
 // ---------- team ----------
-function activityLine(w) {
+function activityLine(w: GrimmWorker): string {
   const a = w.activity;
   if (!a || typeof a !== "object") return "";
   if (a.type === "tool_call") return describeTool(a).label;
@@ -1288,7 +1116,7 @@ function activityLine(w) {
   if (a.type === "assistant_message") return String(a.text || "").replace(/\s+/g, " ").slice(0, 200);
   return "";
 }
-function workerCard(w) {
+function workerCard(w: GrimmWorker): HTMLDivElement {
   const status = w.status;
   const running = status === "running";
   const act = running ? activityLine(w) : "";
@@ -1304,27 +1132,30 @@ function workerCard(w) {
 // Worker trees: a worker with a hire budget can hire sub-workers (parent names who hired it; null
 // is the manager). The live team renders as a tree, each worker's sub-workers indented under it in
 // a collapsible .g-subtree.
-const collapsedTrees = new Set();
-function liveChildrenOf(live) {
+const collapsedTrees = new Set<string>();
+function liveChildrenOf(live: GrimmWorker[]): Map<string, GrimmWorker[]> {
   const names = new Set(live.map((w) => w.name));
-  const kids = new Map();
+  const kids = new Map<string, GrimmWorker[]>();
   for (const w of live) {
     const p = w.parent && names.has(w.parent) ? w.parent : "";
-    if (!kids.has(p)) kids.set(p, []);
-    kids.get(p).push(w);
+    let arr = kids.get(p);
+    if (!arr) { arr = []; kids.set(p, arr); }
+    arr.push(w);
   }
   return kids;
 }
-function subtreeOf(kids, name) {
-  const out = [];
-  const walk = (n) => { for (const c of kids.get(n) || []) { out.push(c); walk(c.name); } };
+function subtreeOf(kids: Map<string, GrimmWorker[]>, name: string): GrimmWorker[] {
+  const out: GrimmWorker[] = [];
+  const walk = (n: string): void => {
+    for (const c of kids.get(n) || []) { out.push(c); walk(c.name); }
+  };
   walk(name);
   return out;
 }
-function liveDescendants(name) {
+function liveDescendants(name: string): GrimmWorker[] {
   return subtreeOf(liveChildrenOf(S.workers.filter((w) => w.status !== "archived")), name);
 }
-function workerNode(w, kids) {
+function workerNode(w: GrimmWorker, kids: Map<string, GrimmWorker[]>): HTMLDivElement {
   const node = el("div", "g-node");
   node.append(workerCard(w));
   const children = kids.get(w.name) || [];
@@ -1348,38 +1179,47 @@ function workerNode(w, kids) {
   node.append(sub);
   return node;
 }
-function renderTeam() {
+function renderTeam(): void {
   const live = S.workers.filter((w) => w.status !== "archived");
   const arch = S.workers.filter((w) => w.status === "archived");
-  const r = $("#g-roster"); r.innerHTML = "";
-  if (!live.length) r.append(el("p", "muted small", arch.length ? "No active workers. Archived ones are below." : "No workers yet. Grimm hires them when it needs them."));
-  const kids = liveChildrenOf(live);
-  for (const w of kids.get("") || []) r.append(workerNode(w, kids));
-  $("#g-archived").hidden = !arch.length;
-  $("#g-archived-count").textContent = `(${arch.length})`;
-  const ra = $("#g-roster-archived"); ra.innerHTML = "";
-  arch.forEach((w) => ra.append(workerCard(w)));
+  const r = $("#g-roster");
+  if (r) {
+    r.innerHTML = "";
+    if (!live.length) r.append(el("p", "muted small", arch.length ? "No active workers. Archived ones are below." : "No workers yet. Grimm hires them when it needs them."));
+    const kids = liveChildrenOf(live);
+    for (const w of kids.get("") || []) r.append(workerNode(w, kids));
+  }
+  const archWrap = $("#g-archived"); if (archWrap) archWrap.hidden = !arch.length;
+  const archCount = $("#g-archived-count"); if (archCount) archCount.textContent = `(${arch.length})`;
+  const ra = $("#g-roster-archived");
+  if (ra) {
+    ra.innerHTML = "";
+    arch.forEach((w) => ra.append(workerCard(w)));
+  }
   const working = live.filter((w) => w.status === "running" || w.status === "starting").length;
   const nested = live.filter((w) => w.parent && live.some((p) => p.name === w.parent)).length;
-  $("#g-team-summary").textContent = live.length ? `${working} working · ${live.length - working} idle${nested ? ` · ${nested} sub-worker${nested === 1 ? "" : "s"}` : ""}` : "";
-  $("#g-team-count").textContent = live.length ? String(live.length) : "";
+  const teamSummary = $("#g-team-summary");
+  if (teamSummary) teamSummary.textContent = live.length ? `${working} working · ${live.length - working} idle${nested ? ` · ${nested} sub-worker${nested === 1 ? "" : "s"}` : ""}` : "";
+  const teamCount = $("#g-team-count");
+  if (teamCount) teamCount.textContent = live.length ? String(live.length) : "";
   if (S.focus) renderFocusHead();
 }
 
 // ---------- plans ----------
-function renderQuota() {
+function renderQuota(): void {
   const list = $("#g-quota");
+  if (!list) return;
   const cands = S.quota || [];
   if (!cands.length) { list.innerHTML = '<p class="muted small">No plans on this host: add models to a model group on <a href="/usage">Plans</a>.</p>'; return; }
   list.innerHTML = "";
   let shown = false;
   for (const c of cands) {
-    const next = c.eligible && !shown; if (next) shown = true;
+    const next = !!(c.eligible && !shown); if (next) shown = true;
     const rem = c.remaining_pct == null ? null : +c.remaining_pct;
     const exp = c.expected_remaining_pct == null ? null : +c.expected_remaining_pct;
     const prov = PROVIDER[c.provider] || c.provider;
     const mod = shortModelName(c.model, "").replace(/-(medium|high|low|max|minimal)$/i, "");
-    const acctShort = String(c.login || "").split("@")[0];
+    const acctShort = String(c.login || "").split("@")[0] ?? "";
     const scorePart = c.eligible
       ? `score ${c.score == null ? "n/a" : (c.score >= 0 ? "+" : "") + (+c.score).toFixed(1)}${c.spread_penalty ? ` (−${(+c.spread_penalty).toFixed(0)} spread)` : ""}${c.live_workers ? ` · ${c.live_workers} hired` : ""}`
       : (c.reason || "ineligible");
@@ -1398,12 +1238,15 @@ function renderQuota() {
   const topElig = cands.find((c) => c.eligible && c.remaining_pct != null);
   const moreQuotaVal = $("#g-more-quota-val");
   if (moreQuotaVal) moreQuotaVal.textContent = topElig ? `${Number(topElig.remaining_pct).toFixed(0)}% rem` : "";
-  $("#g-quota-meta").textContent = `${S.session.host || "host"} · ${shortTime(new Date().toISOString())} · hover a row for score and account`;
+  const quotaMeta = $("#g-quota-meta");
+  if (quotaMeta) quotaMeta.textContent = `${S.session.host || "host"} · ${shortTime(new Date().toISOString())} · hover a row for score and account`;
 }
 
 // ---------- directives, bus ----------
-function renderDirectives() {
-  const ol = $("#g-directives"); ol.innerHTML = "";
+function renderDirectives(): void {
+  const ol = $("#g-directives");
+  if (!ol) return;
+  ol.innerHTML = "";
   const moreDirVal = $("#g-more-directives-val");
   if (moreDirVal) moreDirVal.textContent = S.directives.length ? String(S.directives.length) : "";
   const archived = isArchived();
@@ -1413,14 +1256,14 @@ function renderDirectives() {
       const b = el("button", "", "×"); b.type = "button"; b.title = `Remove directive ${d.seq}`; b.setAttribute("aria-label", `Remove directive ${d.seq}`);
       b.addEventListener("click", async () => {
         if (!confirm(`Remove directive ${d.seq}?\n\n${d.text}`)) return;
-        try { await api("DELETE", `/api/grimm/sessions/${S.id}/directives/${d.seq}`); } catch (e) { toast(e.message, true); }
+        try { await api("DELETE", `/api/grimm/sessions/${S.id}/directives/${d.seq}`); } catch (e) { toast(errMsg(e), true); }
       });
       li.append(b);
     }
     ol.append(li);
   }
 }
-function busLi(m, openSet) {
+function busLi(m: GrimmBusMessage, openSet?: Set<string | number>): HTMLLIElement {
   const raw = String(m.body || "");
   const isLong = raw.length > 320 || raw.split("\n").length > 6;
   const isOpen = !!(isLong && openSet && openSet.has(m.id));
@@ -1430,13 +1273,16 @@ function busLi(m, openSet) {
     `<div class="route">${senderHTML} <span class="g-bus-arrow" aria-hidden="true">→</span> ${recipHTML}<span class="kind">${esc(m.kind)}</span><time class="g-bus-time">${shortTime(m.created_at)}</time></div>` +
     `<div class="body g-md g-md-compact">${md(raw, knownNames())}</div>` +
     (isLong ? `<button type="button" class="g-bus-more">${isOpen ? "Show less" : "Show more"}</button>` : ""));
-  const syncMore = () => {
+  const syncMore = (): void => {
     const btn = $(".g-bus-more", li);
     if (btn) btn.textContent = li.classList.contains("open") ? "Show less" : "Show more";
   };
   li.addEventListener("click", (e) => {
-    if (e.target.closest("a, pre, code, .g-wchip")) return;
-    if (e.target.closest("button") && !e.target.closest(".g-bus-more")) return;
+    const target = e.target as Element | null;
+    if (target && typeof target.closest === "function") {
+      if (target.closest("a, pre, code, .g-wchip")) return;
+      if (target.closest("button") && !target.closest(".g-bus-more")) return;
+    }
     if (!isLong) return;
     const nowOpen = li.classList.toggle("open");
     if (openSet) { if (nowOpen) openSet.add(m.id); else openSet.delete(m.id); }
@@ -1444,7 +1290,7 @@ function busLi(m, openSet) {
   });
   return li;
 }
-function syncBusSysToggle() {
+function syncBusSysToggle(): void {
   const ul = $("#g-bus");
   const btn = $("#g-bus-sys-toggle");
   if (!ul || !btn) return;
@@ -1454,30 +1300,31 @@ function syncBusSysToggle() {
   btn.setAttribute("aria-pressed", showing ? "true" : "false");
   btn.textContent = showing ? `Hide system (${sysCount})` : `Show system (${sysCount})`;
 }
-function addBus(items) {
+function addBus(items: GrimmBusMessage[]): void {
   const ul = $("#g-bus");
+  if (!ul) return;
   const stick = ul.scrollHeight - ul.scrollTop - ul.clientHeight < 60;
   for (const m of items) {
     if (S.bus.some((x) => x.id === m.id)) continue;
     S.bus.push(m); ul.append(busLi(m));
   }
-  while (S.bus.length > 300) { S.bus.shift(); ul.firstChild?.remove(); }
+  while (S.bus.length > 300) { S.bus.shift(); (ul.firstChild as ChildNode | null)?.remove(); }
   syncBusSysToggle();
   if (stick) ul.scrollTop = ul.scrollHeight;
   if (S.focus && S.focusTab === "updates") renderFocusBody();
 }
 
 // ---------- worker focus ----------
-function closeFocusMenu() {
+function closeFocusMenu(): void {
   const pop = $("#g-focus-more-pop"), btn = $("#g-focus-more-btn");
   if (pop) pop.hidden = true;
   if (btn) btn.setAttribute("aria-expanded", "false");
 }
-function openFocus(name) {
+function openFocus(name: string): void {
   if (!workerByName(name)) return;
   if (S.focus !== name) { S.focusEntries = new Map(); S.focusWorker = null; }
   S.focus = name;
-  $("#g-focus").hidden = false;
+  const focusEl = $("#g-focus"); if (focusEl) focusEl.hidden = false;
   closeFocusMenu();
   if (matchMedia("(max-width: 780px)").matches) setTab("team");
   setFocusTab("updates");
@@ -1499,43 +1346,44 @@ function openFocus(name) {
       }, delay);
     }
   };
-  es.addEventListener("worker", (e) => { S.focusWorker = JSON.parse(e.data); if (S.focusTab !== "log") renderFocusBody(); });
+  es.addEventListener("worker", (e) => { S.focusWorker = JSON.parse((e as MessageEvent<string>).data) as GrimmWorker; if (S.focusTab !== "log") renderFocusBody(); });
   es.addEventListener("entries", (e) => {
-    const d = JSON.parse(e.data);
+    const d = JSON.parse((e as MessageEvent<string>).data) as { reset?: boolean; items: GrimmLogEntry[] };
     if (d.reset) S.focusEntries = new Map();
     for (const x of d.items) S.focusEntries.set(x.seq_start, x);
     if (S.focusTab === "log") renderFocusBody();
   });
-  const card = document.querySelector(`.g-card[data-worker="${CSS.escape(name)}"]`);
+  const card = document.querySelector<HTMLElement>(`.g-card[data-worker="${CSS.escape(name)}"]`);
   if (card) { card.classList.remove("flash"); void card.offsetWidth; card.classList.add("flash"); }
-  if (!matchMedia("(pointer: coarse)").matches) $("#g-focus-input").focus({ preventScroll: true });
+  if (!matchMedia("(pointer: coarse)").matches) $("#g-focus-input")?.focus({ preventScroll: true });
 }
-function closeFocus() {
-  S.focus = null; $("#g-focus").hidden = true;
+function closeFocus(): void {
+  S.focus = null;
+  const focusEl = $("#g-focus"); if (focusEl) focusEl.hidden = true;
   if (S.focusReconnectTimer) { clearTimeout(S.focusReconnectTimer); S.focusReconnectTimer = null; }
   closeFocusMenu();
   if (S.focusES) { S.focusES.close(); S.focusES = null; }
 }
-function renderFocusHead() {
+function renderFocusHead(): void {
   const w = workerByName(S.focus);
   if (!w) return;
   const archived = isArchived();
-  $("#g-focus-name").textContent = w.name;
-  $("#g-focus-sub").textContent = `${w.role} · ${PROVIDER[w.provider] || w.provider} ${w.model} · ${w.login}`;
-  const pill = $("#g-focus-status"); pill.className = `g-status ${w.status}`; pill.textContent = w.status;
-  $("#g-focus-id").textContent = w.agent_id ? w.agent_id.slice(0, 8) : "—";
-  $("#g-focus-form").hidden = archived;
-  $("#g-focus-stop").hidden = archived;
-  $("#g-focus-archive").hidden = archived;
-  $("#g-focus-archive").disabled = archived || w.status === "archived";
-  $("#g-focus-stop").disabled = archived || w.status !== "running";
+  const focusName = $("#g-focus-name"); if (focusName) focusName.textContent = w.name;
+  const focusSub = $("#g-focus-sub"); if (focusSub) focusSub.textContent = `${w.role} · ${PROVIDER[w.provider] || w.provider} ${w.model} · ${w.login}`;
+  const pill = $("#g-focus-status"); if (pill) { pill.className = `g-status ${w.status}`; pill.textContent = w.status; }
+  const focusId = $("#g-focus-id"); if (focusId) focusId.textContent = w.agent_id ? w.agent_id.slice(0, 8) : "—";
+  const focusForm = $("#g-focus-form"); if (focusForm) focusForm.hidden = archived;
+  const focusStop = $<HTMLButtonElement>("#g-focus-stop");
+  if (focusStop) { focusStop.hidden = archived; focusStop.disabled = archived || w.status !== "running"; }
+  const focusArchive = $<HTMLButtonElement>("#g-focus-archive");
+  if (focusArchive) { focusArchive.hidden = archived; focusArchive.disabled = archived || w.status === "archived"; }
 }
-function setFocusTab(tab) {
+function setFocusTab(tab: string): void {
   S.focusTab = tab;
-  $$("#g-focus-tabs button").forEach((b) => b.classList.toggle("active", b.dataset.ftab === tab));
+  $$<HTMLButtonElement>("#g-focus-tabs button").forEach((b) => b.classList.toggle("active", b.dataset.ftab === tab));
   renderFocusBody(true);
 }
-function logEntryNode(e, focusName) {
+function logEntryNode(e: GrimmLogEntry, focusName: string | null): HTMLElement {
   const it = e.item || {};
   const names = knownNames();
   const logKey = `${focusName || ""}:${e.seq_start}`;
@@ -1559,7 +1407,7 @@ function logEntryNode(e, focusName) {
   }
   if (e.kind === "reasoning") {
     const full = String(e.text || "").trim();
-    const first = full.split("\n")[0].slice(0, 120) || "…";
+    const first = (full.split("\n")[0] ?? "").slice(0, 120) || "…";
     const det = el("details", "g-log-entry g-log-think", `<summary>Thinking: ${esc(first)}</summary><pre>${esc(full)}</pre>`);
     if (S.focusLogOpen.has(logKey)) det.open = true;
     det.addEventListener("toggle", () => { if (det.open) S.focusLogOpen.add(logKey); else S.focusLogOpen.delete(logKey); });
@@ -1567,9 +1415,10 @@ function logEntryNode(e, focusName) {
   }
   return el("div", "g-log-entry g-log-think", `[${esc(e.kind)}]`);
 }
-function renderFocusBody(jump) {
+function renderFocusBody(jump?: boolean): void {
   const body = $("#g-focus-body");
-  const w = S.focusWorker || workerByName(S.focus) || {};
+  if (!body) return;
+  const w: Partial<GrimmWorker> = S.focusWorker || workerByName(S.focus) || {};
   const stick = jump || body.scrollHeight - body.scrollTop - body.clientHeight < 80;
   if (S.focusTab === "log") {
     const entries = [...S.focusEntries.values()].sort((a, b) => a.seq_start - b.seq_start);
@@ -1589,8 +1438,9 @@ function renderFocusBody(jump) {
   const taskDet = el("details", "g-focus-task",
     `<summary>Task &amp; plan</summary><div class="g-focus-task-body"><div class="g-md g-md-compact">${md(w.task || "No task recorded.", knownNames())}</div>` +
     `<p class="muted small">Hired ${esc(shortTime(w.created_at))} · ${esc(w.provider || "")}/${esc(w.model || "")} · plan ${esc(w.login || "")} (${esc(w.long_window || "")})${w.score == null ? "" : ` · score ${(+w.score).toFixed(1)}`}</p></div>`);
-  if (S.focusTaskOpen.get(w.name)) taskDet.open = true;
-  taskDet.addEventListener("toggle", () => S.focusTaskOpen.set(w.name, taskDet.open));
+  const wName = w.name || "";
+  if (S.focusTaskOpen.get(wName)) taskDet.open = true;
+  taskDet.addEventListener("toggle", () => S.focusTaskOpen.set(wName, taskDet.open));
   body.append(taskDet);
   if (w.last_response) {
     const replyBox = el("div", "g-focus-reply", `<div class="g-focus-sec-label">Latest reply</div><div class="g-md g-md-compact">${md(w.last_response, knownNames())}</div>`);
@@ -1609,7 +1459,7 @@ function renderFocusBody(jump) {
   if (jump) body.scrollTop = 0;
 }
 
-function openSheet(which) {
+function openSheet(which: string): void {
   if (!root) return;
   root.dataset.sheet = which;
   const bd = $("#g-sheet-backdrop");
@@ -1619,31 +1469,31 @@ function openSheet(which) {
   const closeBtn = $("#g-sheet-close");
   if (closeBtn) closeBtn.focus();
 }
-function closeSheet() {
+function closeSheet(): void {
   if (!root || !root.dataset.sheet) return;
   delete root.dataset.sheet;
   const bd = $("#g-sheet-backdrop");
   if (bd) bd.hidden = true;
 }
 
-function setTab(tab) {
-  root.dataset.tab = tab;
-  $$("#g-tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+function setTab(tab: string): void {
+  if (root) root.dataset.tab = tab;
+  $$<HTMLButtonElement>("#g-tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
 }
 
 // Update relative timestamps in place every 1s without rebuilding the #g-roster DOM.
-function tickTimes() {
+function tickTimes(): void {
   renderSession();
   const roster = $("#g-roster");
   if (!roster) return;
   for (const span of $$(".g-since[data-since]", roster)) {
-    const t = since(span.dataset.since);
+    const t = since((span as HTMLElement).dataset.since);
     if (span.textContent !== t) span.textContent = t;
   }
 }
 
 // ---------- the stream ----------
-function scheduleReconnect() {
+function scheduleReconnect(): void {
   if (S.reconnectTimer) return;
   const delay = S.reconnectDelay;
   S.reconnectDelay = Math.min(S.reconnectDelay * 2, 15000);
@@ -1654,13 +1504,13 @@ function scheduleReconnect() {
 }
 let reconcileInFlight = false;
 let reconcileQueued = false;
-async function reconcileThread() {
+async function reconcileThread(): Promise<void> {
   if (!S.id) return;
   if (reconcileInFlight) { reconcileQueued = true; return; }
   reconcileInFlight = true;
   try {
     const sid = sqlText(S.id);
-    const assistantIds = [];
+    const assistantIds: string[] = [];
     for (const [id, it] of S.items) {
       if (it && it.kind === "assistant_message" && /^[mt][0-9.]+$/.test(id)) {
         assistantIds.push(id);
@@ -1676,7 +1526,7 @@ async function reconcileThread() {
       `) ORDER BY t.at, t.item_id`;
     const rows = await sql(q);
     if (rows && rows.length) {
-      const items = rows.map((r) => r[0]).filter(Boolean);
+      const items = rows.map((r) => r[0] as GrimmThreadItem | null | undefined).filter((x): x is GrimmThreadItem => Boolean(x));
       upsertItems(items, false);
       if (!managerWorking()) flushAllMarkdown();
     }
@@ -1684,24 +1534,27 @@ async function reconcileThread() {
     // Ignore transient network errors; next reconnect/visibility/event will retry.
   } finally {
     reconcileInFlight = false;
-    if (reconcileQueued) { reconcileQueued = false; reconcileThread(); }
+    if (reconcileQueued) { reconcileQueued = false; void reconcileThread(); }
   }
 }
 
-function connect(resumeId) {
+function connect(resumeId?: string): void {
   if (S.reconnectTimer) { clearTimeout(S.reconnectTimer); S.reconnectTimer = null; }
   if (S.es) { S.es.close(); S.es = null; }
   const qs = resumeId ? `?lastEventId=${encodeURIComponent(resumeId)}` : "";
   const es = new EventSource(`/api/grimm/sessions/${S.id}/stream${qs}`);
   S.es = es;
   const hdrBar = $(".g-bar");
-  const track = (e) => { if (e && e.lastEventId) S.lastEventId = e.lastEventId; };
+  const track = (e: Event): void => {
+    const me = e as MessageEvent<string>;
+    if (me && me.lastEventId) S.lastEventId = me.lastEventId;
+  };
   let openedOnce = false;
   es.onopen = () => {
     S.reconnectDelay = 1000;
     if (hdrBar) hdrBar.classList.remove("is-disconnected");
     if (openedOnce || (resumeId && S.items.size > 0)) {
-      reconcileThread();
+      void reconcileThread();
     }
     openedOnce = true;
   };
@@ -1716,7 +1569,12 @@ function connect(resumeId) {
   };
   es.addEventListener("state", (e) => {
     track(e);
-    const d = JSON.parse(e.data);
+    const d = JSON.parse((e as MessageEvent<string>).data) as {
+      session: GrimmSession;
+      workers: GrimmWorker[];
+      directives: GrimmDirective[];
+      quota: GrimmQuotaCandidate[];
+    };
     const was = S.session.manager_state;
     const wasWorking = was === "working" || was === "starting" || S.optimisticWorking;
     const before = knownNames().join(",");
@@ -1750,17 +1608,26 @@ function connect(resumeId) {
     if (was !== S.session.manager_state) upsertItems([], false);
     if (wasWorking && !managerWorking()) {
       flushAllMarkdown();
-      reconcileThread();
+      void reconcileThread();
     }
     S.gotState = true;
     finishInitialPin();
   });
   es.addEventListener("thread", (e) => {
     track(e);
-    const d = JSON.parse(e.data);
-    if (d.items && d.items.length || d.reset) {
+    const d = JSON.parse((e as MessageEvent<string>).data) as {
+      items?: GrimmThreadItem[];
+      deltas?: GrimmThreadDelta[];
+      reset?: boolean;
+      more?: boolean;
+    };
+    if ((d.items && d.items.length) || d.reset) {
       upsertItems(d.items || [], d.reset);
-      if (d.reset) { S.older = !!d.more; $("#g-older").hidden = !S.older; }
+      if (d.reset) {
+        S.older = !!d.more;
+        const olderBtn = $("#g-older");
+        if (olderBtn) olderBtn.hidden = !S.older;
+      }
     }
     if (d.deltas && d.deltas.length) {
       applyDeltas(d.deltas);
@@ -1768,63 +1635,74 @@ function connect(resumeId) {
     S.gotThread = true;
     finishInitialPin();
   });
-  es.addEventListener("bus", (e) => { track(e); addBus(JSON.parse(e.data).items || []); });
+  es.addEventListener("bus", (e) => {
+    track(e);
+    const d = JSON.parse((e as MessageEvent<string>).data) as { items?: GrimmBusMessage[] };
+    addBus(d.items || []);
+  });
   // The page no longer shows the activity feed; still track its ids so a reconnect resumes cleanly.
   es.addEventListener("activity", track);
-  es.addEventListener("workflow_runs", (e) => { track(e); if (window.grimmRuns) window.grimmRuns.update(JSON.parse(e.data).items || []); });
-  es.addEventListener("host_resources", (e) => { track(e); document.dispatchEvent(new CustomEvent("grimm:host-resources", { detail: JSON.parse(e.data) })); });
+  es.addEventListener("workflow_runs", (e) => {
+    track(e);
+    if (window.grimmRuns) window.grimmRuns.update(JSON.parse((e as MessageEvent<string>).data).items || []);
+  });
+  es.addEventListener("host_resources", (e) => {
+    track(e);
+    document.dispatchEvent(new CustomEvent("grimm:host-resources", { detail: JSON.parse((e as MessageEvent<string>).data) }));
+  });
 }
 
 // ---------- composer & inline attachment drafts ----------
 const MAX_ATTACHMENTS = 8;
 const MAX_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 8 * 1024 * 1024;
-const drafts = [];
+const drafts: DraftAttachment[] = [];
 let checking = 0;
 let sending = false;
 
-function draftStorageKey() { return S.id ? `grimm:draft:${S.id}` : ""; }
-function saveTextDraft(val) {
+function draftStorageKey(): string { return S.id ? `grimm:draft:${S.id}` : ""; }
+function saveTextDraft(val: string): void {
   try {
     const k = draftStorageKey();
     if (!k) return;
     if (val) sessionStorage.setItem(k, val); else sessionStorage.removeItem(k);
   } catch (_) { /* ignore storage quota/privacy errors */ }
 }
-function loadTextDraft() {
+function loadTextDraft(): string {
   try {
     const k = draftStorageKey();
     return k ? (sessionStorage.getItem(k) || "") : "";
   } catch (_) { return ""; }
 }
 
-function attachStatus(msg, isError) {
+function attachStatus(msg: string, isError?: boolean): void {
   const s = $("#g-attach-status");
   if (!s) return;
   s.textContent = msg || "";
   s.classList.toggle("is-error", !!isError);
 }
-function showAttachCount() {
+function showAttachCount(): void {
   const n = drafts.length;
   if (!n) { attachStatus(""); return; }
   const noun = drafts.every((d) => d.isImage) ? (n === 1 ? "image" : "images") : (n === 1 ? "file" : "files");
   attachStatus(`${n} ${noun} ready · ${MAX_ATTACHMENTS} max per message`);
 }
-function fileBadge(name) {
+function fileBadge(name: string): string {
   const dot = name.lastIndexOf(".");
   const ext = dot > 0 ? name.slice(dot + 1).replace(/[^a-zA-Z0-9]/g, "").toUpperCase().slice(0, 4) : "";
   return ext || "FILE";
 }
-function fileLabel(file, detectedType) {
+function fileLabel(file: File, detectedType: string): string {
   const raw = (file.name || "").trim();
   if (raw) return raw;
-  const ext = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" }[detectedType || file.type];
+  const extMap: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" };
+  const ext = extMap[detectedType || file.type];
   return ext ? `pasted-image.${ext}` : "pasted-file";
 }
-async function detectImageType(file) {
+async function detectImageType(file: File): Promise<string> {
   try {
     const header = new Uint8Array(await file.slice(0, 12).arrayBuffer());
-    const at = (off, ...bytes) => bytes.every((b, i) => header[off + i] === b);
+    const at = (off: number, ...bytes: number[]): boolean => bytes.every((b, i) => header[off + i] === b);
     if (at(0, 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return "image/png";
     if (at(0, 0xff, 0xd8, 0xff)) return "image/jpeg";
     if (at(0, 0x47, 0x49, 0x46, 0x38) && (header[4] === 0x37 || header[4] === 0x39) && header[5] === 0x61) return "image/gif";
@@ -1832,7 +1710,7 @@ async function detectImageType(file) {
   } catch (_) { /* unreadable */ }
   return "";
 }
-function renderDrafts() {
+function renderDrafts(): void {
   const list = $("#g-attach-drafts");
   if (!list) return;
   list.hidden = !drafts.length;
@@ -1855,20 +1733,21 @@ function renderDrafts() {
       drafts.splice(i, 1);
       renderDrafts();
       showAttachCount();
-      const buttons = $$(".g-draft-remove", list);
-      (buttons[Math.min(i, buttons.length - 1)] || $("#g-attach-btn")).focus();
+      const buttons = $$<HTMLButtonElement>(".g-draft-remove", list);
+      (buttons[Math.min(i, buttons.length - 1)] || $("#g-attach-btn"))?.focus();
     });
     li.append(rm);
     list.append(li);
   });
   syncComposerState();
 }
-async function addFiles(fileList) {
+async function addFiles(fileList: FileList | File[] | null | undefined): Promise<void> {
   const incoming = Array.from(fileList || []);
   if (sending || !incoming.length) return;
   checking++;
-  $("#g-send").disabled = true;
-  const errors = new Set();
+  const sendBtn = $<HTMLButtonElement>("#g-send");
+  if (sendBtn) sendBtn.disabled = true;
+  const errors = new Set<string>();
   try {
     for (const file of incoming) {
       if (drafts.length >= MAX_ATTACHMENTS) {
@@ -1894,10 +1773,11 @@ async function addFiles(fileList) {
     if (errors.size) attachStatus(`${drafts.length} ready. ${[...errors].join(" ")}`, true);
     else showAttachCount();
   } finally {
-    $("#g-send").disabled = --checking > 0;
+    if (sendBtn) sendBtn.disabled = --checking > 0;
+    else checking--;
   }
 }
-function readFileBase64(file) {
+function readFileBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(new Error("Could not read file."));
@@ -1905,44 +1785,46 @@ function readFileBase64(file) {
     reader.readAsDataURL(file);
   });
 }
-async function uploadDrafts(rawText, list) {
+async function uploadDrafts(rawText: string, list: DraftAttachment[]): Promise<string> {
   if (!list.length) return rawText;
   const todo = list.filter((d) => !d.reference);
   if (todo.length) {
-    attachStatus(todo.length === 1 ? `Uploading ${todo[0].isImage ? "image" : "file"}…` : `Uploading ${todo.length} files…`);
+    attachStatus(todo.length === 1 ? `Uploading ${todo[0]?.isImage ? "image" : "file"}…` : `Uploading ${todo.length} files…`);
     await Promise.all(todo.map(async (d) => {
       const data = await readFileBase64(d.file);
       const res = await api("POST", "/api/attachments", { name: d.name, data });
-      d.reference = res.reference;
+      d.reference = typeof res.reference === "string" ? res.reference : "";
     }));
   }
   const heading = list.every((d) => d.isImage) ? "Attached images:" : "Attached files:";
   return (rawText ? rawText + "\n\n" : "") + heading + "\n" + list.map((d) => d.reference).join("\n");
 }
-function setSending(active) {
+function setSending(active: boolean): void {
   sending = active;
-  $("#g-send").disabled = active || checking > 0;
-  $("#g-attach-btn").disabled = active;
-  const mic = $("#dictate");
+  const sendBtn = $<HTMLButtonElement>("#g-send"); if (sendBtn) sendBtn.disabled = active || checking > 0;
+  const attachBtn = $<HTMLButtonElement>("#g-attach-btn"); if (attachBtn) attachBtn.disabled = active;
+  const mic = $<HTMLButtonElement>("#dictate");
   if (mic) mic.disabled = active;
-  $("#g-input").readOnly = active;
-  $$(".g-draft-remove", $("#g-attach-drafts")).forEach((b) => { b.disabled = active; });
+  const input = $<HTMLTextAreaElement>("#g-input"); if (input) input.readOnly = active;
+  const draftsList = $("#g-attach-drafts");
+  if (draftsList) $$<HTMLButtonElement>(".g-draft-remove", draftsList).forEach((b) => { b.disabled = active; });
 }
 
-function syncComposerState() {
+function syncComposerState(): void {
   const composer = $("#g-composer");
-  const input = $("#g-input");
+  const input = $<HTMLTextAreaElement>("#g-input");
   if (!composer || !input) return;
   const has = input.value.trim().length > 0 || drafts.length > 0;
   composer.classList.toggle("has-draft", has);
 }
-function autosize() {
-  const t = $("#g-input");
+function autosize(): void {
+  const t = $<HTMLTextAreaElement>("#g-input");
+  if (!t) return;
   t.style.height = "auto";
   t.style.height = Math.min(216, t.scrollHeight) + "px";
   syncComposerState();
 }
-function dropOptimistic(cid) {
+function dropOptimistic(cid: string): void {
   if (!cid) return;
   S.optimistic.delete(cid);
   S.items.delete(cid);
@@ -1950,19 +1832,29 @@ function dropOptimistic(cid) {
   if (idx >= 0) S.order.splice(idx, 1);
   const oldNode = S.nodes.get(cid);
   if (oldNode) { oldNode.remove(); S.nodes.delete(cid); }
-  $("#g-empty").hidden = S.items.size > 0;
+  const emptyEl = $("#g-empty"); if (emptyEl) emptyEl.hidden = S.items.size > 0;
 }
-function addOptimistic(raw) {
+function addOptimistic(raw: string): string {
   const cid = `pending-${++nextClientId}`;
-  const item = { item_id: cid, at: new Date().toISOString(), kind: "human", sender: "human", body: raw, data: { clientId: cid }, delivered_at: null };
+  const item: GrimmThreadItem = { item_id: cid, at: new Date().toISOString(), kind: "human", sender: "human", body: raw, data: { clientId: cid }, delivered_at: null };
   S.optimistic.set(cid, item);
   if (S.session.manager_state !== "working" && S.session.manager_state !== "starting") S.optimisticWorking = true;
   upsertItems([item], false);
   renderSession();
   return cid;
 }
-async function send() {
-  const input = $("#g-input");
+function reconcileSentMessage(clientId: string, res: Record<string, unknown>, text: string): void {
+  const messageId = res && (typeof res.messageId === "string" || typeof res.messageId === "number") ? res.messageId : undefined;
+  if (!clientId || !S.optimistic.has(clientId) || !messageId) return;
+  if (S.items.has("m" + messageId)) reconcileOptimistic([{ kind: "human", item_id: "m" + messageId, body: text }]);
+  else {
+    const pending = S.optimistic.get(clientId);
+    if (pending) pending.messageId = messageId;
+  }
+}
+async function send(): Promise<void> {
+  const input = $<HTMLTextAreaElement>("#g-input");
+  if (!input) return;
   const raw = input.value.trim();
   if (sending || checking || (!raw && !drafts.length)) return;
   const refocus = document.activeElement === input || document.activeElement === $("#g-send");
@@ -1981,232 +1873,265 @@ async function send() {
       subscriptionId: pushState.subId || "",
       isPhone: isPhoneClient(),
     });
-    if (clientId && S.optimistic.has(clientId) && res?.messageId) {
-      if (S.items.has("m" + res.messageId)) reconcileOptimistic([{ kind: "human", item_id: "m" + res.messageId, body: text }]);
-      else S.optimistic.get(clientId).messageId = res.messageId;
-    }
+    reconcileSentMessage(clientId, res, text);
     for (const d of sentDrafts) if (d.preview) URL.revokeObjectURL(d.preview);
     attachStatus(""); scrollBottom(true);
   } catch (e) {
     dropOptimistic(clientId);
     S.optimisticWorking = false; renderSession();
     if (!input.value) { input.value = raw; saveTextDraft(raw); autosize(); }
-    if (sentDrafts.length) { drafts.push(...sentDrafts); renderDrafts(); attachStatus(e.message, true); }
-    else toast(e.message, true);
+    if (sentDrafts.length) { drafts.push(...sentDrafts); renderDrafts(); attachStatus(errMsg(e), true); }
+    else toast(errMsg(e), true);
   } finally {
     setSending(false);
     if (refocus && (document.activeElement === document.body || document.activeElement === input)) input.focus();
   }
 }
 
-function bindSession() {
+function bindSession(): void {
   const composer = $("#g-composer");
-  const input = $("#g-input");
-  const picker = $("#g-attach-picker");
+  const input = $<HTMLTextAreaElement>("#g-input");
+  const picker = $<HTMLInputElement>("#g-attach-picker");
+  if (!composer || !input || !picker) return;
 
   // restore any unsent text draft for this session
   const saved = loadTextDraft();
   if (saved) { input.value = saved; autosize(); }
 
-  composer.addEventListener("submit", (e) => { e.preventDefault(); send(); });
+  composer.addEventListener("submit", (e) => { e.preventDefault(); void send(); });
   input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !matchMedia("(pointer: coarse)").matches) { e.preventDefault(); send(); }
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !matchMedia("(pointer: coarse)").matches) { e.preventDefault(); void send(); }
   });
   input.addEventListener("input", () => { autosize(); saveTextDraft(input.value); });
 
-  $("#g-attach-btn").addEventListener("click", () => { if (!sending) picker.click(); });
-  picker.addEventListener("change", () => { addFiles(picker.files); picker.value = ""; });
+  $("#g-attach-btn")?.addEventListener("click", () => { if (!sending) picker.click(); });
+  picker.addEventListener("change", () => { void addFiles(picker.files); picker.value = ""; });
   composer.addEventListener("paste", (e) => {
-    const cb = e.clipboardData;
+    const cb = (e as ClipboardEvent).clipboardData;
     if (!cb) return;
-    let files = Array.from(cb.items || []).filter((it) => it.kind === "file").map((it) => it.getAsFile()).filter(Boolean);
+    let files = Array.from(cb.items || []).filter((it) => it.kind === "file").map((it) => it.getAsFile()).filter((f): f is File => Boolean(f));
     if (!files.length && cb.files && cb.files.length) files = Array.from(cb.files);
     if (!files.length) return;
     e.preventDefault();
-    addFiles(files);
+    void addFiles(files);
   });
   let dragDepth = 0;
   composer.addEventListener("dragenter", (e) => {
-    if (!e.dataTransfer?.types.includes("Files")) return;
+    const dt = (e as DragEvent).dataTransfer;
+    if (!dt?.types.includes("Files")) return;
     e.preventDefault();
     dragDepth++;
     if (!sending) composer.classList.add("is-dragging");
   });
   composer.addEventListener("dragover", (e) => {
-    if (!e.dataTransfer?.types.includes("Files")) return;
+    const dt = (e as DragEvent).dataTransfer;
+    if (!dt?.types.includes("Files")) return;
     e.preventDefault();
-    e.dataTransfer.dropEffect = sending ? "none" : "copy";
+    dt.dropEffect = sending ? "none" : "copy";
   });
   composer.addEventListener("dragleave", () => {
     dragDepth = Math.max(0, dragDepth - 1);
     if (!dragDepth) composer.classList.remove("is-dragging");
   });
   composer.addEventListener("drop", (e) => {
-    if (!e.dataTransfer?.types.includes("Files")) return;
+    const dt = (e as DragEvent).dataTransfer;
+    if (!dt?.types.includes("Files")) return;
     e.preventDefault();
     dragDepth = 0;
     composer.classList.remove("is-dragging");
-    addFiles(e.dataTransfer.files);
+    void addFiles(dt.files);
   });
   window.addEventListener("pagehide", () => {
     for (const d of drafts) if (d.preview) URL.revokeObjectURL(d.preview);
     revokeFileBlobURLs();
   });
 
-  $("#g-stop").addEventListener("click", async () => { try { await api("POST", `/api/grimm/sessions/${S.id}/manager/interrupt`, {}); } catch (e) { toast(e.message, true); } });
-  $("#g-suggest").addEventListener("click", (e) => {
-    const b = e.target.closest("button");
-    if (b && !sending) { input.value = b.textContent; saveTextDraft(input.value); autosize(); input.focus(); }
+  $("#g-stop")?.addEventListener("click", async () => { try { await api("POST", `/api/grimm/sessions/${S.id}/manager/interrupt`, {}); } catch (e) { toast(errMsg(e), true); } });
+  $("#g-suggest")?.addEventListener("click", (e) => {
+    const target = e.target as Element | null;
+    const b = target && typeof target.closest === "function" ? target.closest("button") : null;
+    if (b && !sending) { input.value = b.textContent || ""; saveTextDraft(input.value); autosize(); input.focus(); }
   });
-  $("#g-quota-refresh").addEventListener("click", async () => {
-    $("#g-quota-meta").textContent = "Refreshing…";
+  $("#g-quota-refresh")?.addEventListener("click", async () => {
+    const meta = $("#g-quota-meta"); if (meta) meta.textContent = "Refreshing…";
     try {
       const rows = await sql(`SELECT to_jsonb(q) FROM grimm_quota q WHERE session_id = '${S.id}' ORDER BY eligible DESC, score DESC NULLS LAST, provider, model, login`);
-      S.quota = rows.map((r) => r[0]); renderQuota();
-    } catch (e) { toast(e.message, true); }
+      S.quota = rows.map((r) => r[0] as GrimmQuotaCandidate); renderQuota();
+    } catch (e) { toast(errMsg(e), true); }
   });
-  $("#g-archive-all").addEventListener("click", async () => {
+  $("#g-archive-all")?.addEventListener("click", async () => {
     setBarExpanded(false);
     const live = S.workers.filter((w) => w.status !== "archived");
     if (!live.length) return toast("No workers to archive.");
     if (!confirm(`Archive all ${live.length} worker(s)? Files in the worktree stay.`)) return;
     toast("Archiving… (this takes ~20 s per agent, in parallel)");
-    try { const r = await api("POST", `/api/grimm/sessions/${S.id}/archive-workers`, {}); toast(`Archived ${r.archived.length}: ${r.archived.join(", ") || "none"}`); } catch (e) { toast(e.message, true); }
+    try {
+      const r = await api("POST", `/api/grimm/sessions/${S.id}/archive-workers`, {});
+      const archived = Array.isArray(r.archived) ? (r.archived as string[]) : [];
+      toast(`Archived ${archived.length}: ${archived.join(", ") || "none"}`);
+    } catch (e) { toast(errMsg(e), true); }
   });
 
   // inline worker cap popover/stepper
-  $("#g-cap").addEventListener("click", () => {
-    if ($("#g-cap-pop").hidden) openCapPopover(); else closeCapPopover(false);
+  $("#g-cap")?.addEventListener("click", () => {
+    const pop = $("#g-cap-pop");
+    if (pop && pop.hidden) openCapPopover(); else closeCapPopover(false);
   });
-  $("#g-cap-dec").addEventListener("click", () => {
-    const inp = $("#g-cap-input");
+  $("#g-cap-dec")?.addEventListener("click", () => {
+    const inp = $<HTMLInputElement>("#g-cap-input");
+    if (!inp) return;
     const cur = parseInt(inp.value, 10) || S.session.max_workers || 20;
     inp.value = String(Math.max(1, cur - 1));
-    $("#g-cap-error").textContent = "";
+    const err = $("#g-cap-error"); if (err) err.textContent = "";
     inp.focus();
   });
-  $("#g-cap-inc").addEventListener("click", () => {
-    const inp = $("#g-cap-input");
+  $("#g-cap-inc")?.addEventListener("click", () => {
+    const inp = $<HTMLInputElement>("#g-cap-input");
+    if (!inp) return;
     const cur = parseInt(inp.value, 10) || S.session.max_workers || 20;
     inp.value = String(Math.min(capLimit(), cur + 1));
-    $("#g-cap-error").textContent = "";
+    const err = $("#g-cap-error"); if (err) err.textContent = "";
     inp.focus();
   });
-  $("#g-cap-save").addEventListener("click", saveCapPopover);
-  $("#g-cap-input").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") { e.preventDefault(); saveCapPopover(); }
+  $("#g-cap-save")?.addEventListener("click", () => { void saveCapPopover(); });
+  $("#g-cap-input")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); void saveCapPopover(); }
     else if (e.key === "Escape") { e.preventDefault(); closeCapPopover(true); }
   });
-  $("#g-cap-input").addEventListener("input", () => { $("#g-cap-error").textContent = ""; });
-  $("#g-cap-pop").addEventListener("focusout", (e) => {
-    if ($("#g-cap-pop").hidden) return;
-    const next = e.relatedTarget;
-    if (next && $("#g-cap-wrap").contains(next)) return;
+  $("#g-cap-input")?.addEventListener("input", () => { const err = $("#g-cap-error"); if (err) err.textContent = ""; });
+  $("#g-cap-pop")?.addEventListener("focusout", (e) => {
+    const pop = $("#g-cap-pop");
+    if (!pop || pop.hidden) return;
+    const next = (e as FocusEvent).relatedTarget as Node | null;
+    if (next && $("#g-cap-wrap")?.contains(next)) return;
     // blur outside popover saves valid changes (or closes if unchanged)
     setTimeout(() => {
-      if ($("#g-cap-pop").hidden) return;
-      if ($("#g-cap-wrap").contains(document.activeElement)) return;
-      saveCapPopover();
+      const p = $("#g-cap-pop");
+      if (!p || p.hidden) return;
+      if ($("#g-cap-wrap")?.contains(document.activeElement)) return;
+      void saveCapPopover();
     }, 0);
   });
   document.addEventListener("mousedown", (e) => {
-    if ($("#g-cap-pop").hidden) return;
-    if (!$("#g-cap-wrap").contains(e.target)) saveCapPopover();
+    const pop = $("#g-cap-pop");
+    if (!pop || pop.hidden) return;
+    if (!$("#g-cap-wrap")?.contains(e.target as Node | null)) void saveCapPopover();
   });
 
   // session picker popover
-  $("#g-picker-btn").addEventListener("click", () => {
-    if ($("#g-picker-pop").hidden) openPicker(); else closePicker(false);
+  $("#g-picker-btn")?.addEventListener("click", () => {
+    const pop = $("#g-picker-pop");
+    if (pop && pop.hidden) openPicker(); else closePicker(false);
   });
   document.addEventListener("mousedown", (e) => {
-    if (!$("#g-picker-pop").hidden && !$("#g-picker-wrap").contains(e.target)) closePicker(false);
+    const pop = $("#g-picker-pop");
+    if (pop && !pop.hidden && !$("#g-picker-wrap")?.contains(e.target as Node | null)) closePicker(false);
   });
 
   // end session confirm dialog
-  $("#g-end-session").addEventListener("click", () => { setBarExpanded(false); openEndDialog(); });
-  $("#g-end-cancel").addEventListener("click", () => closeEndDialog(true));
-  $("#g-end-confirm").addEventListener("click", confirmEndSession);
-  $("#g-end-delete-wt").addEventListener("change", () => { endWtTouched = true; });
-  $("#g-end-dialog").addEventListener("click", (e) => {
+  $("#g-end-session")?.addEventListener("click", () => { setBarExpanded(false); openEndDialog(); });
+  $("#g-end-cancel")?.addEventListener("click", () => closeEndDialog(true));
+  $("#g-end-confirm")?.addEventListener("click", () => { void confirmEndSession(); });
+  $("#g-end-delete-wt")?.addEventListener("change", () => { endWtTouched = true; });
+  $("#g-end-dialog")?.addEventListener("click", (e) => {
     if (e.target === $("#g-end-dialog")) closeEndDialog(true);
   });
 
   const thread = $("#g-thread");
-  thread.classList.add("g-loading");
-  const olderBtn = $("#g-older");
-  const sentinel = el("div", "g-older-sentinel");
-  sentinel.setAttribute("aria-hidden", "true");
-  if (typeof thread.insertBefore === "function") {
-    thread.insertBefore(sentinel, olderBtn && olderBtn.parentNode === thread ? olderBtn : thread.firstChild);
-  }
-  newPillEl = el("button", "g-new-pill");
-  newPillEl.id = "g-new-pill"; newPillEl.type = "button"; newPillEl.hidden = true;
-  newPillEl.setAttribute("aria-live", "polite");
-  newPillEl.addEventListener("click", pinToBottom);
-  if (typeof thread.append === "function") thread.append(newPillEl);
-  olderBtn.addEventListener("click", loadOlder);
-  thread.addEventListener("scroll", () => {
-    if (!S.ready || loadingOlder) { lastScrollTop = thread.scrollTop; return; }
-    const cur = thread.scrollTop;
-    const dist = thread.scrollHeight - cur - thread.clientHeight;
-    if (cur < lastScrollTop && dist > 40) {
-      S.pinned = false;
-    } else if (!S.pinned && dist <= 40) {
-      S.pinned = true;
-      S.unseen = 0;
-      syncNewPill();
+  if (thread) {
+    thread.classList.add("g-loading");
+    const olderBtn = $("#g-older");
+    const sentinel = el("div", "g-older-sentinel");
+    sentinel.setAttribute("aria-hidden", "true");
+    if (typeof thread.insertBefore === "function") {
+      thread.insertBefore(sentinel, olderBtn && olderBtn.parentNode === thread ? olderBtn : thread.firstChild);
     }
-    lastScrollTop = cur;
-  }, { passive: true });
-  if (typeof ResizeObserver === "function") {
-    const ro = new ResizeObserver(() => {
-      if (S.ready && S.pinned && !loadingOlder) pinToBottom();
-    });
-    ro.observe($("#g-items"));
-    ro.observe($("#g-typing"));
-    ro.observe(thread);
-  }
-  if (typeof IntersectionObserver === "function") {
-    const io = new IntersectionObserver((entries) => {
-      if (entries.some((e) => e.isIntersecting) && S.ready && !S.pinned && S.older && !loadingOlder) {
-        loadOlder();
+    newPillEl = el("button", "g-new-pill");
+    newPillEl.id = "g-new-pill"; newPillEl.type = "button"; newPillEl.hidden = true;
+    newPillEl.setAttribute("aria-live", "polite");
+    newPillEl.addEventListener("click", pinToBottom);
+    if (typeof thread.append === "function") thread.append(newPillEl);
+    olderBtn?.addEventListener("click", () => { void loadOlder(); });
+    thread.addEventListener("scroll", () => {
+      if (!S.ready || loadingOlder) { lastScrollTop = thread.scrollTop; return; }
+      const cur = thread.scrollTop;
+      const dist = thread.scrollHeight - cur - thread.clientHeight;
+      if (cur < lastScrollTop && dist > 40) {
+        S.pinned = false;
+      } else if (!S.pinned && dist <= 40) {
+        S.pinned = true;
+        S.unseen = 0;
+        syncNewPill();
       }
-    }, { root: thread, rootMargin: "120px 0px 0px 0px" });
-    io.observe(sentinel);
+      lastScrollTop = cur;
+    }, { passive: true });
+    if (typeof ResizeObserver === "function") {
+      const ro = new ResizeObserver(() => {
+        if (S.ready && S.pinned && !loadingOlder) pinToBottom();
+      });
+      const itemsEl = $("#g-items");
+      const typingEl = $("#g-typing");
+      if (itemsEl) ro.observe(itemsEl);
+      if (typingEl) ro.observe(typingEl);
+      ro.observe(thread);
+    }
+    if (typeof IntersectionObserver === "function") {
+      const io = new IntersectionObserver((entries) => {
+        if (entries.some((e) => e.isIntersecting) && S.ready && !S.pinned && S.older && !loadingOlder) {
+          void loadOlder();
+        }
+      }, { root: thread, rootMargin: "120px 0px 0px 0px" });
+      io.observe(sentinel);
+    }
   }
-  $("#g-directive-form").addEventListener("submit", async (e) => {
+  $("#g-directive-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const box = $("#g-directive-input"); const v = box.value.trim(); if (!v) return;
-    try { await api("POST", `/api/grimm/sessions/${S.id}/directives`, { text: v }); box.value = ""; } catch (err) { toast(err.message, true); }
+    const box = $<HTMLInputElement>("#g-directive-input");
+    if (!box) return;
+    const v = box.value.trim(); if (!v) return;
+    try { await api("POST", `/api/grimm/sessions/${S.id}/directives`, { text: v }); box.value = ""; } catch (err) { toast(errMsg(err), true); }
   });
   document.addEventListener("click", (e) => {
-    const fileLink = e.target.closest("a.g-file-link");
+    const target = e.target as Element | null;
+    if (!target || typeof target.closest !== "function") return;
+    const fileLink = target.closest("a.g-file-link") as HTMLElement | null;
     if (fileLink && fileLink.dataset.filePath) {
       e.preventDefault();
-      openFileViewer(fileLink.dataset.filePath, fileLink.dataset.fileHash || "");
+      void openFileViewer(fileLink.dataset.filePath, fileLink.dataset.fileHash || "");
       return;
     }
-    const chip = e.target.closest(".g-wchip, .g-card");
+    const chip = target.closest(".g-wchip, .g-card") as HTMLElement | null;
     if (chip && chip.dataset.worker) { e.preventDefault(); openFocus(chip.dataset.worker); }
   });
   document.addEventListener("keydown", (e) => {
-    const card = e.target.closest && e.target.closest(".g-card");
-    if (card && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openFocus(card.dataset.worker); }
+    const target = e.target as Element | null;
+    const card = target && typeof target.closest === "function" ? target.closest(".g-card") as HTMLElement | null : null;
+    if (card && card.dataset.worker && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openFocus(card.dataset.worker); }
   });
-  $("#g-focus-close").addEventListener("click", closeFocus);
-  $("#g-focus-tabs").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) setFocusTab(b.dataset.ftab); });
-  $("#g-focus-form").addEventListener("submit", async (e) => {
+  $("#g-focus-close")?.addEventListener("click", closeFocus);
+  $("#g-focus-tabs")?.addEventListener("click", (e) => {
+    const target = e.target as Element | null;
+    const b = target && typeof target.closest === "function" ? target.closest("button") as HTMLButtonElement | null : null;
+    if (b && b.dataset.ftab) setFocusTab(b.dataset.ftab);
+  });
+  $("#g-focus-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const box = $("#g-focus-input"); const v = box.value.trim(); if (!v || !S.focus) return;
-    try { await api("POST", `/api/grimm/sessions/${S.id}/workers/${encodeURIComponent(S.focus)}/message`, { text: v }); box.value = ""; toast(`Sent to ${S.focus}.`); } catch (err) { toast(err.message, true); }
+    const box = $<HTMLInputElement>("#g-focus-input");
+    if (!box) return;
+    const v = box.value.trim(); if (!v || !S.focus) return;
+    try { await api("POST", `/api/grimm/sessions/${S.id}/workers/${encodeURIComponent(S.focus)}/message`, { text: v }); box.value = ""; toast(`Sent to ${S.focus}.`); } catch (err) { toast(errMsg(err), true); }
   });
-  $("#g-focus-stop").addEventListener("click", async () => { closeFocusMenu(); try { const r = await api("POST", `/api/grimm/sessions/${S.id}/workers/${encodeURIComponent(S.focus)}/stop`, {}); toast(r.message); } catch (e) { toast(e.message, true); } });
-  $("#g-focus-archive").addEventListener("click", async () => {
+  $("#g-focus-stop")?.addEventListener("click", async () => {
+    closeFocusMenu();
+    if (!S.focus) return;
+    try { const r = await api("POST", `/api/grimm/sessions/${S.id}/workers/${encodeURIComponent(S.focus)}/stop`, {}); toast(String(r.message ?? "")); } catch (e) { toast(errMsg(e), true); }
+  });
+  $("#g-focus-archive")?.addEventListener("click", async () => {
     closeFocusMenu();
     const below = S.focus ? liveDescendants(S.focus).length : 0;
     const name = S.focus; if (!name || !confirm(below ? `Archive ${name}? This also archives its ${below} sub-worker${below === 1 ? "" : "s"}. Files stay.` : `Archive ${name}? Its files stay.`)) return;
     toast(`Archiving ${name}…`);
-    try { await api("POST", `/api/grimm/sessions/${S.id}/workers/${encodeURIComponent(name)}/archive`, {}); toast(`Archived ${name}.`); } catch (e) { toast(e.message, true); }
+    try { await api("POST", `/api/grimm/sessions/${S.id}/workers/${encodeURIComponent(name)}/archive`, {}); toast(`Archived ${name}.`); } catch (e) { toast(errMsg(e), true); }
   });
   const focusMoreBtn = $("#g-focus-more-btn"), focusMorePop = $("#g-focus-more-pop"), focusMoreWrap = $("#g-focus-more-wrap");
   if (focusMoreBtn && focusMorePop) {
@@ -2217,7 +2142,7 @@ function bindSession() {
       focusMoreBtn.setAttribute("aria-expanded", open ? "true" : "false");
     });
     document.addEventListener("click", (e) => {
-      if (!focusMorePop.hidden && focusMoreWrap && !focusMoreWrap.contains(e.target)) closeFocusMenu();
+      if (!focusMorePop.hidden && focusMoreWrap && !focusMoreWrap.contains(e.target as Node | null)) closeFocusMenu();
     });
   }
   const busSysToggle = $("#g-bus-sys-toggle");
@@ -2232,11 +2157,15 @@ function bindSession() {
   const sheetClose = $("#g-sheet-close"), sheetBackdrop = $("#g-sheet-backdrop");
   if (sheetClose) sheetClose.addEventListener("click", closeSheet);
   if (sheetBackdrop) sheetBackdrop.addEventListener("click", closeSheet);
-  $("#g-tabs").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) setTab(b.dataset.tab); });
+  $("#g-tabs")?.addEventListener("click", (e) => {
+    const target = e.target as Element | null;
+    const b = target && typeof target.closest === "function" ? target.closest("button") as HTMLButtonElement | null : null;
+    if (b && b.dataset.tab) setTab(b.dataset.tab);
+  });
 
   // header overflow menu (⋯): New session, Plans & Quota, Directives, worker cap, host resources (mobile), sandbox/model info, Archive all, End session
   const bar = $(".g-bar"), barToggle = $("#g-bar-toggle"), morePop = $("#g-more-pop"), moreWrap = $("#g-more-wrap");
-  function setBarExpanded(open) {
+  function setBarExpanded(open: boolean): void {
     if (!bar || !barToggle) return;
     bar.classList.toggle("is-expanded", open);
     barToggle.setAttribute("aria-expanded", open ? "true" : "false");
@@ -2245,7 +2174,7 @@ function bindSession() {
   if (barToggle) {
     barToggle.addEventListener("click", (e) => {
       e.stopPropagation();
-      setBarExpanded(morePop ? morePop.hidden : !bar.classList.contains("is-expanded"));
+      setBarExpanded(morePop ? Boolean(morePop.hidden) : !(bar && bar.classList.contains("is-expanded")));
     });
     const moreQuotaBtn = $("#g-more-quota");
     if (moreQuotaBtn) {
@@ -2282,8 +2211,8 @@ function bindSession() {
     }
     document.addEventListener("click", (e) => {
       if (morePop && morePop.hidden) return;
-      if (!morePop && !bar.classList.contains("is-expanded")) return;
-      if (moreWrap && moreWrap.contains(e.target)) return;
+      if (!morePop && !(bar && bar.classList.contains("is-expanded"))) return;
+      if (moreWrap && moreWrap.contains(e.target as Node | null)) return;
       setBarExpanded(false);
     });
     document.addEventListener("keydown", (e) => {
@@ -2300,7 +2229,7 @@ function bindSession() {
   const mobileMQ = matchMedia("(max-width: 780px)");
   let baselineHeight = window.innerHeight;
   let lastWidth = window.innerWidth;
-  function syncMobileViewport() {
+  function syncMobileViewport(): void {
     if (!mobileMQ.matches) {
       document.body.style.removeProperty("--g-vh");
       document.body.classList.remove("g-kbd");
@@ -2352,8 +2281,8 @@ function bindSession() {
       row: $("#g-actions"),
       label: () => "Send",
       send: () => send(),
-      warn: (msg) => toast(msg, true),
-      active: () => !sending && $("#g-cap-pop").hidden && !S.focus && !$(".g-lightbox") && root.dataset.tab === "chat",
+      warn: (msg: string) => toast(msg, true),
+      active: () => !sending && ($("#g-cap-pop")?.hidden ?? true) && !S.focus && !$(".g-lightbox") && root?.dataset.tab === "chat",
     });
   }
 
@@ -2363,11 +2292,12 @@ function bindSession() {
       const lb = $(".g-lightbox");
       if (lb) { lb.remove(); return; }
       if (root && root.dataset.sheet) { closeSheet(); return; }
-      if (!$("#g-end-dialog").hidden) { closeEndDialog(true); return; }
-      if (!$("#g-picker-pop").hidden) { closePicker(true); return; }
-      if (!$("#g-cap-pop").hidden) { closeCapPopover(true); return; }
-      if ($("#g-focus-more-pop") && !$("#g-focus-more-pop").hidden) { closeFocusMenu(); return; }
-      if (S.focus && !e.target.closest(".g-box")) { closeFocus(); return; }
+      const endDlg = $("#g-end-dialog"); if (endDlg && !endDlg.hidden) { closeEndDialog(true); return; }
+      const pickerPop = $("#g-picker-pop"); if (pickerPop && !pickerPop.hidden) { closePicker(true); return; }
+      const capPop = $("#g-cap-pop"); if (capPop && !capPop.hidden) { closeCapPopover(true); return; }
+      const fPop = $("#g-focus-more-pop"); if (fPop && !fPop.hidden) { closeFocusMenu(); return; }
+      const target = e.target as Element | null;
+      if (S.focus && !(target && typeof target.closest === "function" && target.closest(".g-box"))) { closeFocus(); return; }
     }
     if (e.key === "/" && !isArchived() && (document.activeElement === document.body || !document.activeElement)) { e.preventDefault(); input.focus(); }
   });
@@ -2382,7 +2312,7 @@ function bindSession() {
     if (!S.es || S.es.readyState === 2 || stale) {
       connect(S.lastEventId);
     }
-    reconcileThread();
+    void reconcileThread();
   });
   window.addEventListener("online", () => {
     if (!S.es || S.es.readyState === 2) {
@@ -2393,7 +2323,7 @@ function bindSession() {
   window.addEventListener("pageshow", (e) => {
     if (e && e.persisted) {
       connect(S.lastEventId);
-      reconcileThread();
+      void reconcileThread();
     }
   });
   if (matchMedia("(max-width: 780px)").matches) input.placeholder = "Message Grimm…";
@@ -2402,18 +2332,25 @@ function bindSession() {
   if (!matchMedia("(pointer: coarse)").matches && !isArchived()) input.focus();
 }
 
-function bindNew() {
-  const form = $("#g-new"); if (!form) return;
-  const host = $("#g-new-host"), list = $("#g-new-repos"), repo = $("#g-new-repo");
-  const modelSel = $("#g-new-model"), thinkWrap = $("#g-new-thinking-wrap"), thinkSel = $("#g-new-thinking");
-  const sbxCheck = $("#g-new-sandbox"), sbxHint = $("#g-new-sandbox-hint");
-  const sbxImgWrap = $("#g-new-sandbox-image-wrap"), sbxImg = $("#g-new-sandbox-image");
-  const syncSandbox = () => {
+function bindNew(): void {
+  const form = $<HTMLFormElement>("#g-new"); if (!form) return;
+  const host = $<HTMLSelectElement>("#g-new-host");
+  const list = $("#g-new-repos");
+  const repo = $<HTMLInputElement>("#g-new-repo");
+  if (!host || !list || !repo) return;
+  const modelSel = $<HTMLSelectElement>("#g-new-model");
+  const thinkWrap = $("#g-new-thinking-wrap");
+  const thinkSel = $<HTMLSelectElement>("#g-new-thinking");
+  const sbxCheck = $<HTMLInputElement>("#g-new-sandbox");
+  const sbxHint = $("#g-new-sandbox-hint");
+  const sbxImgWrap = $("#g-new-sandbox-image-wrap");
+  const sbxImg = $<HTMLInputElement>("#g-new-sandbox-image");
+  const syncSandbox = (): void => {
     if (!sbxCheck) return;
     const opt = host.selectedOptions[0];
     const avail = opt?.dataset.sandbox === "1";
     const defImg = opt?.dataset.sandboxImage || "intelligence-sandbox:latest";
-    const errMsg = opt?.dataset.sandboxError || "";
+    const sbxErr = opt?.dataset.sandboxError || "";
     sbxCheck.disabled = !avail;
     if (!avail) sbxCheck.checked = false;
     if (sbxImg) sbxImg.placeholder = defImg;
@@ -2424,7 +2361,7 @@ function bindNew() {
         sbxHint.textContent = "";
       } else {
         sbxHint.hidden = false;
-        sbxHint.textContent = errMsg ? `Docker sandbox unavailable on this host (${errMsg}).` : "Docker sandbox unavailable on this host.";
+        sbxHint.textContent = sbxErr ? `Docker sandbox unavailable on this host (${sbxErr}).` : "Docker sandbox unavailable on this host.";
       }
     }
   };
@@ -2432,16 +2369,16 @@ function bindNew() {
   // The repository is the host's desk checkout unless the user typed another; a host without desk
   // leaves it blank to fill in.
   let auto = "";
-  let currentModels = [];
+  let currentModels: GrimmModelOption[] = [];
   const DEFAULT_THINKING = ["low", "medium", "high", "xhigh", "max"];
-  const fillThinking = () => {
+  const fillThinking = (): void => {
     if (!modelSel || !thinkWrap || !thinkSel) return;
     const val = modelSel.value;
     const prev = thinkSel.value;
     const picked = val
       ? currentModels.find((m) => `${m.provider}/${m.model}` === val)
       : currentModels.find((m) => m.provider === "claude" && m.model === "claude-opus-5-5");
-    let levels = [];
+    let levels: string[] = [];
     let defThinking = "";
     if (!val) {
       levels = picked && Array.isArray(picked.thinking) && picked.thinking.length ? picked.thinking : DEFAULT_THINKING;
@@ -2464,7 +2401,7 @@ function bindNew() {
     thinkSel.value = levels.includes(prev) ? prev : "";
     thinkWrap.hidden = false;
   };
-  const fill = () => {
+  const fill = (): void => {
     const opt = host.selectedOptions[0];
     list.innerHTML = "";
     for (const r of (opt?.dataset.repos || "").split("\n").filter(Boolean)) { const o = document.createElement("option"); o.value = r; list.append(o); }
@@ -2472,7 +2409,7 @@ function bindNew() {
     if (repo.value === auto) { repo.value = desk; auto = desk; }
     repo.placeholder = desk ? desk : "/path/to/repo";
     if (modelSel) {
-      try { currentModels = JSON.parse(opt?.dataset.models || "[]"); } catch (_) { currentModels = []; }
+      try { currentModels = JSON.parse(opt?.dataset.models || "[]") as GrimmModelOption[]; } catch (_) { currentModels = []; }
       modelSel.innerHTML = "";
       const def = document.createElement("option");
       def.value = "";
@@ -2493,7 +2430,10 @@ function bindNew() {
   fill();
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
-    $("#g-new-error").textContent = ""; $("#g-new-start").disabled = true;
+    const errEl = $("#g-new-error");
+    const startBtn = $<HTMLButtonElement>("#g-new-start");
+    if (errEl) errEl.textContent = "";
+    if (startBtn) startBtn.disabled = true;
     try {
       let managerProvider = "", managerModel = "", managerThinking = "";
       if (modelSel && modelSel.value) {
@@ -2506,83 +2446,66 @@ function bindNew() {
       if (thinkWrap && !thinkWrap.hidden && thinkSel) managerThinking = thinkSel.value;
       const sandbox = !!(sbxCheck && sbxCheck.checked);
       const sandboxImage = sandbox && sbxImg ? sbxImg.value.trim() : "";
+      const titleInput = $<HTMLInputElement>("#g-new-title");
+      const baseInput = $<HTMLInputElement>("#g-new-base");
+      const capInput = $<HTMLInputElement>("#g-new-cap");
       const r = await api("POST", "/api/grimm/sessions", {
-        host: host.value, repo: repo.value.trim(), title: $("#g-new-title").value.trim(),
-        base: $("#g-new-base").value.trim(), maxWorkers: parseInt($("#g-new-cap").value, 10) || 0,
+        host: host.value, repo: repo.value.trim(), title: titleInput ? titleInput.value.trim() : "",
+        base: baseInput ? baseInput.value.trim() : "", maxWorkers: capInput ? (parseInt(capInput.value, 10) || 0) : 0,
         managerProvider, managerModel, managerThinking, sandbox, sandboxImage,
       });
-      location.href = r.url;
+      if (typeof r.url === "string") location.href = r.url;
     } catch (err) {
-      $("#g-new-error").textContent = err.message; $("#g-new-start").disabled = false;
+      if (errEl) errEl.textContent = errMsg(err);
+      if (startBtn) startBtn.disabled = false;
     }
   });
 }
 
 // ---------- file viewer modal ----------
-function formatBytes(n) {
-  if (n == null || n < 0) return "";
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
-  return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
-}
-function parseLineRange(hash) {
-  const m = String(hash || "").match(/^#L(\d+)(?:-L?(\d+))?$/i);
-  if (!m) return null;
-  const start = parseInt(m[1], 10);
-  const end = m[2] ? Math.max(start, parseInt(m[2], 10)) : start;
-  return { start, end };
-}
-function renderCodeLines(text, range) {
-  const lines = String(text ?? "").split("\n");
-  const rows = lines.map((line, idx) => {
-    const n = idx + 1;
-    const hi = range && n >= range.start && n <= range.end ? " hi" : "";
-    return `<div class="g-fline${hi}" data-line="${n}"><span class="g-fnum">${n}</span><span class="g-ftxt">${esc(line) || " "}</span></div>`;
-  }).join("");
-  return `<div class="g-fcode">${rows}</div>`;
-}
 let fileReqSeq = 0;
-let fileBlobURLs = [];
-function revokeFileBlobURLs() {
+let fileBlobURLs: string[] = [];
+function revokeFileBlobURLs(): void {
   for (const u of fileBlobURLs) {
     try { URL.revokeObjectURL(u); } catch (_) { /* ignore */ }
   }
   fileBlobURLs = [];
 }
-function closeFileViewer() {
+function closeFileViewer(): void {
   fileReqSeq++;
   revokeFileBlobURLs();
   $("#g-file-modal")?.remove();
 }
-function safeRawBlobType(mediaType) {
-  const base = String(mediaType || "").split(";")[0].trim().toLowerCase();
-  if (["image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf"].includes(base)) return base;
-  return "text/plain; charset=utf-8";
-}
-function fileResultToBytes(res) {
+function fileResultToBytes(res: GrimmReadFileResult): Uint8Array<ArrayBuffer> {
   if (res.encoding === "base64") {
     const bin = atob(res.content || "");
-    const out = new Uint8Array(bin.length);
+    const out = new Uint8Array(new ArrayBuffer(bin.length));
     for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
     return out;
   }
-  return new TextEncoder().encode(res.content || "");
+  const encoded = new TextEncoder().encode(res.content || "");
+  const out = new Uint8Array(new ArrayBuffer(encoded.byteLength));
+  out.set(encoded);
+  return out;
 }
-function makeFileBlobURL(bytes, type) {
+function makeFileBlobURL(bytes: Uint8Array<ArrayBuffer>, type: string): string {
   const u = URL.createObjectURL(new Blob([bytes], { type }));
   fileBlobURLs.push(u);
   return u;
 }
-async function pollReadFileCommand(cmdID, seq, modal) {
+async function pollReadFileCommand(cmdID: string, seq: number, modal: HTMLElement): Promise<GrimmReadFileResult | null> {
   const deadline = Date.now() + 15000;
   while (Date.now() < deadline) {
     if (seq !== fileReqSeq || !document.body.contains(modal)) return null;
     const rows = await sql(`SELECT status, result, error FROM commands WHERE id = '${cmdID}'`);
     if (seq !== fileReqSeq || !document.body.contains(modal)) return null;
-    const [status, result, errMsg] = rows[0] || [];
+    const firstRow = rows[0] || [];
+    const status = firstRow[0];
+    const result = firstRow[1] as GrimmReadFileResult | null | undefined;
+    const cmdErr = firstRow[2];
     if (status === "succeeded") return result || {};
     if (status === "failed" || status === "expired") {
-      const msg = String(errMsg || status).trim();
+      const msg = String(cmdErr || status).trim();
       if (/unknown command kind/i.test(msg)) throw new Error("this host needs an updated intelligence agent to open files");
       throw new Error(msg || "could not read file");
     }
@@ -2590,7 +2513,7 @@ async function pollReadFileCommand(cmdID, seq, modal) {
   }
   throw new Error(`timed out waiting for ${S.session.host || "the host"} to read the file`);
 }
-async function openFileViewer(filePath, hash) {
+async function openFileViewer(filePath: string, hash: string): Promise<void> {
   closeFileViewer();
   const seq = fileReqSeq;
   const name = filePath.split("/").pop() || filePath;
@@ -2614,27 +2537,29 @@ async function openFileViewer(filePath, hash) {
     </div>`);
   modal.id = "g-file-modal";
   modal.addEventListener("click", (e) => { if (e.target === modal) closeFileViewer(); });
-  $("#g-file-close", modal).addEventListener("click", closeFileViewer);
-  $("#g-file-copy", modal).addEventListener("click", async () => {
+  $("#g-file-close", modal)?.addEventListener("click", closeFileViewer);
+  $("#g-file-copy", modal)?.addEventListener("click", async () => {
     try { await navigator.clipboard.writeText(filePath); toast("Copied file path."); }
     catch (_) { toast("Could not copy path.", true); }
   });
   document.body.append(modal);
-  $("#g-file-close", modal).focus();
+  $("#g-file-close", modal)?.focus();
 
   const body = $("#g-file-body", modal);
   const meta = $("#g-file-meta", modal);
   const toggle = $("#g-file-toggle", modal);
-  const rawLink = $("#g-file-raw", modal);
-  const dlLink = $("#g-file-dl", modal);
+  const rawLink = $<HTMLAnchorElement>("#g-file-raw", modal);
+  const dlLink = $<HTMLAnchorElement>("#g-file-dl", modal);
+  if (!body) return;
   try {
     const req = await api("POST", `/api/grimm/sessions/${encodeURIComponent(S.id)}/read-file`, { path: filePath });
     if (seq !== fileReqSeq || !document.body.contains(modal)) return;
-    if (!req.commandId || !/^[0-9a-f-]{36}$/.test(req.commandId)) throw new Error("unexpected response from server");
-    const res = await pollReadFileCommand(req.commandId, seq, modal);
+    const cmdId = typeof req.commandId === "string" ? req.commandId : "";
+    if (!cmdId || !/^[0-9a-f-]{36}$/.test(cmdId)) throw new Error("unexpected response from server");
+    const res = await pollReadFileCommand(cmdId, seq, modal);
     if (!res || seq !== fileReqSeq || !document.body.contains(modal)) return;
-    const fileName = req.name || name;
-    meta.textContent = formatBytes(res.size);
+    const fileName = (typeof req.name === "string" && req.name) || name;
+    if (meta) meta.textContent = formatBytes(res.size);
     const mt = String(res.mediaType || "").toLowerCase();
     const isMD = mt.startsWith("text/markdown") || /\.(md|markdown|mdx)$/i.test(fileName);
     const isRasterImg = /^image\/(png|jpeg|gif|webp)\b/.test(mt) && res.encoding === "base64";
@@ -2643,8 +2568,8 @@ async function openFileViewer(filePath, hash) {
     const bytes = fileResultToBytes(res);
     const rawURL = makeFileBlobURL(bytes, safeRawBlobType(res.mediaType));
     const dlURL = makeFileBlobURL(bytes, "application/octet-stream");
-    rawLink.href = rawURL; rawLink.hidden = false;
-    dlLink.href = dlURL; dlLink.download = fileName; dlLink.hidden = false;
+    if (rawLink) { rawLink.href = rawURL; rawLink.hidden = false; }
+    if (dlLink) { dlLink.href = dlURL; dlLink.download = fileName; dlLink.hidden = false; }
 
     if (isRasterImg) {
       const img = el("img", "g-file-img");
@@ -2653,9 +2578,9 @@ async function openFileViewer(filePath, hash) {
       body.innerHTML = "";
       body.append(img);
     } else if (res.encoding === "utf-8") {
-      if (isMD) {
+      if (isMD && toggle) {
         let showRaw = !!range; // a #L anchor opens Markdown raw so the lines can be highlighted
-        const draw = () => {
+        const draw = (): void => {
           toggle.textContent = showRaw ? "Rendered" : "Raw";
           body.innerHTML = showRaw ? renderCodeLines(res.content, range) : `<div class="g-md g-file-md">${md(res.content, knownNames())}</div>`;
         };
@@ -2674,18 +2599,24 @@ async function openFileViewer(filePath, hash) {
     }
   } catch (err) {
     if (seq !== fileReqSeq || !document.body.contains(modal)) return;
-    body.innerHTML = `<div class="g-file-err" role="alert"><p><b>Could not open file:</b> ${esc(err.message)}</p><p class="muted small"><code>${esc(filePath)}</code></p></div>`;
+    body.innerHTML = `<div class="g-file-err" role="alert"><p><b>Could not open file:</b> ${esc(errMsg(err))}</p><p class="muted small"><code>${esc(filePath)}</code></p></div>`;
   }
 }
 
 // ---------- phone push notifications, presence heartbeat, and scroll-to-reply ----------
-const pushState = {
+const pushState: {
+  subId: string;
+  jumpedHash: string;
+  timer: ReturnType<typeof setInterval> | null;
+  bound: boolean;
+} = {
   subId: (() => { try { return localStorage.getItem("intelligence.pushSubId") || ""; } catch { return ""; } })(),
   jumpedHash: "",
   timer: null,
+  bound: false,
 };
 
-function getDeviceID() {
+function getDeviceID(): string {
   try {
     let id = localStorage.getItem("intelligence.deviceId");
     if (!id) {
@@ -2698,20 +2629,21 @@ function getDeviceID() {
   }
 }
 
-function isIOSPhone() {
+function isIOSPhone(): boolean {
   const ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
   return /iPhone|iPod/i.test(ua);
 }
 
-function isStandalonePWA() {
+function isStandalonePWA(): boolean {
   try {
-    return (typeof window !== "undefined" && window.matchMedia && window.matchMedia("(display-mode: standalone)").matches) || (typeof navigator !== "undefined" && navigator.standalone === true);
+    return (typeof window !== "undefined" && !!window.matchMedia && window.matchMedia("(display-mode: standalone)").matches)
+      || (typeof navigator !== "undefined" && (navigator as Navigator & { standalone?: boolean }).standalone === true);
   } catch {
     return false;
   }
 }
 
-function isPhoneClient() {
+function isPhoneClient(): boolean {
   const ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
   if (/iPad/i.test(ua)) return false;
   if (/iPhone|iPod/i.test(ua)) return true;
@@ -2720,15 +2652,15 @@ function isPhoneClient() {
   return false;
 }
 
-function b64ToBytes(str) {
+function b64ToBytes(str: string): Uint8Array<ArrayBuffer> {
   const pad = "=".repeat((4 - (str.length % 4)) % 4);
   const bin = atob((str + pad).replace(/-/g, "+").replace(/_/g, "/"));
-  const bytes = new Uint8Array(bin.length);
+  const bytes = new Uint8Array(new ArrayBuffer(bin.length));
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   return bytes;
 }
 
-function scrollToHashTarget() {
+function scrollToHashTarget(): boolean {
   const h = (typeof location !== "undefined" && location.hash) || "";
   if (!h.startsWith("#item-") || pushState.jumpedHash === h) return false;
   const targetId = decodeURIComponent(h.slice("#item-".length));
@@ -2750,7 +2682,7 @@ if (typeof window !== "undefined" && window.addEventListener) {
   });
 }
 
-function sendPresence(visible, focused, keepalive) {
+function sendPresence(visible: boolean, focused: boolean, keepalive: boolean): void {
   if (!S.id || !pushState.subId) return;
   const body = JSON.stringify({ subscriptionId: pushState.subId, visible: !!visible, focused: !!focused });
   fetch(`/api/grimm/sessions/${S.id}/presence`, {
@@ -2761,10 +2693,10 @@ function sendPresence(visible, focused, keepalive) {
   }).catch(() => {});
 }
 
-function startPresenceHeartbeat() {
+function startPresenceHeartbeat(): void {
   if (!S.id || !pushState.subId) return;
   if (pushState.timer) clearInterval(pushState.timer);
-  const report = (keepalive) => {
+  const report = (keepalive: boolean): void => {
     const vis = document.visibilityState === "visible";
     sendPresence(vis, vis && document.hasFocus(), keepalive);
   };
@@ -2781,7 +2713,7 @@ function startPresenceHeartbeat() {
   }
 }
 
-async function syncPushSubscription(sub) {
+async function syncPushSubscription(sub: PushSubscription | null): Promise<string> {
   if (!sub) return "";
   const payload = sub.toJSON();
   if (!payload || !payload.endpoint || !payload.keys) return "";
@@ -2791,7 +2723,7 @@ async function syncPushSubscription(sub) {
     body: JSON.stringify({ endpoint: payload.endpoint, keys: payload.keys }),
   });
   if (!res.ok) return "";
-  const data = await res.json();
+  const data = (await res.json()) as { id?: string };
   if (data && data.id) {
     pushState.subId = data.id;
     try { localStorage.setItem("intelligence.pushSubId", data.id); } catch {}
@@ -2801,7 +2733,7 @@ async function syncPushSubscription(sub) {
   return "";
 }
 
-function renderPhonePushPrompt(mode, vapidKey) {
+function renderPhonePushPrompt(mode: string, vapidKey: string): void {
   const center = $("#g-center");
   if (!center) return;
   let banner = $("#g-push-prompt");
@@ -2817,10 +2749,10 @@ function renderPhonePushPrompt(mode, vapidKey) {
     banner.innerHTML = `<div class="g-push-prompt-text"><strong>Get notified when Grimm replies</strong><span>Notify this phone when Grimm finishes a reply or needs your approval for chats you start here.</span></div><div class="g-push-prompt-actions"><button type="button" class="btn sm primary" id="g-push-enable">Enable notifications</button><button type="button" class="btn sm ghost" id="g-push-dismiss">Dismiss</button></div>`;
   }
   $("#g-push-dismiss", banner)?.addEventListener("click", () => {
-    banner.hidden = true;
+    if (banner) banner.hidden = true;
     try { sessionStorage.setItem("intelligence.pushPromptDismissed", "1"); } catch {}
   });
-  const enableBtn = $("#g-push-enable", banner);
+  const enableBtn = $<HTMLButtonElement>("#g-push-enable", banner);
   if (enableBtn) {
     enableBtn.addEventListener("click", async () => {
       enableBtn.disabled = true;
@@ -2838,23 +2770,23 @@ function renderPhonePushPrompt(mode, vapidKey) {
         const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(vapidKey) });
         const id = await syncPushSubscription(sub);
         if (!id) throw new Error("Could not save push subscription.");
-        banner.hidden = true;
+        if (banner) banner.hidden = true;
         toast("Notifications enabled for this phone.");
       } catch (err) {
         enableBtn.disabled = false;
         enableBtn.textContent = "Enable notifications";
-        toast("Could not enable notifications: " + (err?.message || err), true);
+        toast("Could not enable notifications: " + errMsg(err), true);
       }
     });
   }
 }
 
-function isAndroidNativeApp() {
+function isAndroidNativeApp(): boolean {
   const ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
   return /IntelligenceAndroid\//i.test(ua);
 }
 
-async function initGrimmPush() {
+async function initGrimmPush(): Promise<void> {
   if (!root || !S.id || typeof navigator === "undefined" || typeof window === "undefined") return;
   if (isAndroidNativeApp()) return;
   const vapidKey = root.dataset?.vapid || "";
@@ -2883,7 +2815,6 @@ async function initGrimmPush() {
   }
 }
 
-if (root) { bindSession(); initGrimmPush(); } else bindNew();
+if (root) { bindSession(); void initGrimmPush(); } else bindNew();
 // for tests and the console
 window.grimmLabels = { describeTool, grimmCalls, md, statusHTML, parseFileURL, resolveRelativePath, cleanUpdateBody, safeRawBlobType, isPhoneClient, isIOSPhone, isStandalonePWA, openFocus, setFocusTab, liveChildrenOf, subtreeOf, workerNode };
-})();

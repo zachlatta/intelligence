@@ -2398,8 +2398,9 @@ make build-web            # bundle internal/web/ts/*.ts -> internal/web/dist/*.j
 make check-web-dist       # fail if committed internal/web/dist/ differs from a fresh build
 ```
 
-The leaf browser scripts (`attachments`, `hostalerts`, `localtime`, `logins`, `nav`, `pageload`,
-`pwa`, `submitkeys`, `whatsnew`) live in `internal/web/ts/*.ts` and are bundled with Bun
+The migrated browser scripts (`attachments`, `grimm`, `grimm_runs`, `hostalerts`, `localtime`,
+`logins`, `nav`, `pageload`, `pwa`, `submitkeys`, `whatsnew`, plus shared modules under
+`internal/web/ts/grimm/`) live in `internal/web/ts/` and are bundled with Bun
 (`scripts/build-web.mjs`, `--target=browser --format=iife`, minification off so source-text tests
 keep passing) into committed `internal/web/dist/*.js` files with the same served names. The
 remaining scripts in `internal/web/*.js` are still plain JavaScript served as written. Committed

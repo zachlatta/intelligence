@@ -5,11 +5,11 @@
 interface Window {
   /** Set by dictation.js; used by grimm.js and the page templates. */
   dictation?: (options: any) => any;
-  /** Set by grimm.js: renders Markdown to HTML; grimm_runs.js reuses it. */
-  grimmMd?: (src: string, names?: any) => string;
-  /** Set by grimm.js: label and rendering helpers shared with grimm_runs.js. */
+  /** Set by grimm.ts: renders Markdown to HTML; grimm_runs.ts reuses it. */
+  grimmMd?: (src: string, names?: string[], worktreeOverride?: string) => string;
+  /** Set by grimm.ts: label and rendering helpers shared with tests and the console. */
   grimmLabels?: Record<string, any>;
-  /** Set by grimm_runs.js: run cards and message actions that grimm.js calls. */
+  /** Set by grimm_runs.ts: run cards and message actions that grimm.ts calls. */
   grimmRuns?: Record<string, any>;
   /** Set by model-groups.js. */
   modelGroups?: { groups: () => any; open: (...args: any[]) => any };

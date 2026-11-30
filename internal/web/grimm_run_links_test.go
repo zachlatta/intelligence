@@ -210,7 +210,7 @@ const sandbox = {
   console, Date, Map, Set, Promise, encodeURIComponent,
 };
 sandbox.window.window = sandbox.window;
-vm.runInNewContext(fs.readFileSync("grimm_runs.js", "utf8"), sandbox);
+vm.runInNewContext(fs.readFileSync("dist/grimm_runs.js", "utf8"), sandbox);
 const api = sandbox.window.grimmRuns;
 if (typeof api.renderSteerCard !== "function") throw new Error("missing grimmRuns.renderSteerCard");
 

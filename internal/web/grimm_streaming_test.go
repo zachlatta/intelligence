@@ -261,7 +261,7 @@ const ctx = {
   console,
 };
 ctx.window = ctx;
-vm.runInNewContext(fs.readFileSync("grimm.js", "utf8"), ctx);
+vm.runInNewContext(fs.readFileSync("dist/grimm.js", "utf8"), ctx);
 
 // 1. Live reasoning renders as .g-think and is marked .done when assistant_message arrives.
 for (const fn of listeners.thread || []) {
@@ -700,7 +700,7 @@ const ctx = {
   console,
 };
 ctx.window = ctx;
-vm.runInNewContext(fs.readFileSync("grimm.js", "utf8"), ctx);
+vm.runInNewContext(fs.readFileSync("dist/grimm.js", "utf8"), ctx);
 
 function renderedBody(itemId) {
   const box = byId["g-items"];
@@ -1115,7 +1115,7 @@ const ctx = {
   console,
 };
 ctx.window = ctx;
-vm.runInNewContext(fs.readFileSync("grimm.js", "utf8"), ctx);
+vm.runInNewContext(fs.readFileSync("dist/grimm.js", "utf8"), ctx);
 
 function renderedBody(itemId) {
   const box = byId["g-items"];

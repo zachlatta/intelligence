@@ -14,7 +14,7 @@ func TestGrimmTeamRendersAWorkerTreeJS(t *testing.T) {
 	node := requireNode(t)
 	script := `
 const assert = require("assert"), fs = require("fs"), vm = require("vm");
-const src = fs.readFileSync("grimm.js", "utf8");
+const src = fs.readFileSync("dist/grimm.js", "utf8");
 function mk(t) {
   const n = { tagName: t.toUpperCase(), className: "", innerHTML: "", dataset: {}, style: {}, hidden: false, children: [], attrs: {}, on: {},
     append(...cs) { this.children.push(...cs); }, setAttribute(k, v) { this.attrs[k] = v; },
@@ -69,7 +69,7 @@ console.log("ok");
 			t.Errorf("grimm.css lacks %s", want)
 		}
 	}
-	js := readWebFile(t, "grimm.js")
+	js := readWebFile(t, "dist/grimm.js")
 	if !strings.Contains(js, "also archives its ${below} sub-worker") {
 		t.Error("archiving a parent from the page does not warn that it cascades")
 	}

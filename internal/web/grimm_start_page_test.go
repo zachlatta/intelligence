@@ -166,7 +166,7 @@ const ctx = {
 };
 ctx.window = ctx;
 
-vm.runInNewContext(fs.readFileSync("grimm.js", "utf8"), ctx);
+vm.runInNewContext(fs.readFileSync("dist/grimm.js", "utf8"), ctx);
 
 (async () => {
   const modelSel = byId["g-new-model"];

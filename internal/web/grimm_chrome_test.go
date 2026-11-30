@@ -227,7 +227,7 @@ func TestGrimmSingleRowHeaderAndComposerMicOrder(t *testing.T) {
 	if strings.Contains(page, `id="g-conn"`) {
 		t.Errorf("Grimm header still carries the always-hidden #g-conn dot")
 	}
-	for _, f := range []string{"grimm.css", "grimm.js"} {
+	for _, f := range []string{"grimm.css", "dist/grimm.js"} {
 		if src := readWebFile(t, f); strings.Contains(src, "g-conn") || strings.Contains(src, "g-q-foot") {
 			t.Errorf("%s still references the removed g-conn dot or g-q-foot plan footer", f)
 		}
@@ -260,7 +260,7 @@ func TestGrimmSingleRowHeaderAndComposerMicOrder(t *testing.T) {
 func TestGrimmPhoneOverflowPopoversNotHiddenByWrapper(t *testing.T) {
 	t.Parallel()
 	css := readWebFile(t, "grimm.css")
-	js := readWebFile(t, "grimm.js")
+	js := readWebFile(t, "dist/grimm.js")
 
 	const mobileMarker = "@media (max-width: 780px) {"
 	idx := strings.Index(css, mobileMarker)

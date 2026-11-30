@@ -97,7 +97,7 @@ func TestGrimmRichMarkdownAndHelpersJS(t *testing.T) {
 	node := requireNode(t)
 	script := `
 const assert = require("assert"), fs = require("fs"), vm = require("vm");
-const src = fs.readFileSync("grimm.js", "utf8");
+const src = fs.readFileSync("dist/grimm.js", "utf8");
 const sandbox = {
   window: { addEventListener() {}, matchMedia: () => ({ matches: false }) },
   document: {
@@ -159,7 +159,7 @@ func TestGrimmRunsRichMarkdownAndDedupeJS(t *testing.T) {
 	node := requireNode(t)
 	script := `
 const assert = require("assert"), fs = require("fs"), vm = require("vm");
-const src = fs.readFileSync("grimm_runs.js", "utf8");
+const src = fs.readFileSync("dist/grimm_runs.js", "utf8");
 function makeNode(tag, cls) {
   const children = [];
   return {
@@ -289,7 +289,7 @@ func TestGrimmSessionStatusExposesWorktreeDirectory(t *testing.T) {
 	node := requireNode(t)
 	jsScript := `
 const assert = require("assert"), fs = require("fs"), vm = require("vm");
-const src = fs.readFileSync("grimm.js", "utf8");
+const src = fs.readFileSync("dist/grimm.js", "utf8");
 const sandbox = {
   window: { addEventListener() {}, matchMedia: () => ({ matches: false }) },
   document: {
@@ -328,7 +328,7 @@ func TestGrimmWorkerFocusPreservesOpenDisclosuresJS(t *testing.T) {
 	node := requireNode(t)
 	script := `
 const assert = require("assert"), fs = require("fs"), vm = require("vm");
-const src = fs.readFileSync("grimm.js", "utf8");
+const src = fs.readFileSync("dist/grimm.js", "utf8");
 
 function makeEl(tag, cls) {
   const listeners = new Map();

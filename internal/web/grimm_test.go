@@ -518,7 +518,7 @@ const ctx = {
   console,
 };
 ctx.window = ctx;
-vm.runInNewContext(fs.readFileSync("grimm.js", "utf8"), ctx);
+vm.runInNewContext(fs.readFileSync("dist/grimm.js", "utf8"), ctx);
 for (const payload of ['{"items":null,"reset":true,"more":false}', '{"reset":true,"more":false}']) {
   for (const fn of listeners.thread || []) fn({ data: payload });
 }
