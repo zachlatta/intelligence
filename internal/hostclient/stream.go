@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -68,6 +69,9 @@ const (
 // end. (Its version comes in the dial's response header, which a refused dial has too.)
 type Hello struct {
 	Cursors map[string]TranscriptCursor `json:"cursors"`
+	// Hosts are the names of the hosts in this host's account, fleet names and machine hostnames,
+	// for preflight's private strings (FleetHostsFileName). An older server sends none.
+	Hosts []string `json:"hosts,omitempty"`
 }
 
 var (
@@ -97,6 +101,8 @@ type Link struct {
 	// ServerVersion is called with the server's version after every dial, also a refused one, so
 	// a host can update to the server it cannot talk to.
 	ServerVersion func(v string)
+	// FleetHostsFile, when set, gets each hello's account hosts (WriteFleetHosts).
+	FleetHostsFile string
 
 	once      sync.Once
 	commands  chan Command
@@ -207,6 +213,11 @@ func (l *Link) session(ctx context.Context) error {
 		return fmt.Errorf("stream: no hello from the server (%v)", err)
 	}
 	cancel()
+	if l.FleetHostsFile != "" {
+		if err := WriteFleetHosts(l.FleetHostsFile, hello.Hello.Hosts); err != nil {
+			log.Printf("fleet hosts: %v", err)
+		}
+	}
 	l.mu.Lock()
 	l.conn, l.hello, l.err = conn, *hello.Hello, ""
 	l.generation++
