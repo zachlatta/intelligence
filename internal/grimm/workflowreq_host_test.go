@@ -174,3 +174,72 @@ func TestRunProposalOnAnotherHostNeedsTheFixedDirectory(t *testing.T) {
 		t.Fatalf("err = %v, want host-9 refused", err)
 	}
 }
+
+// busy gives host a fresh minute at 97% CPU: a normal run queues there.
+func busy(r *rig, host string) {
+	r.exec(`INSERT INTO host_minutes (host, minute, samples, cpus, cpu_avg_pct, load1, mem_total, mem_available_min)
+		VALUES ($1, date_trunc('minute', now()) - interval '1 minute', 12, 8, 97, 1, 100::bigint << 30, 50::bigint << 30)`, host)
+}
+
+func runOf(t *testing.T, r *rig, propID string) (id, host, status string, auto bool) {
+	t.Helper()
+	if err := r.d.Owner.QueryRow(t.Context(), `SELECT r.id::text, r.host, r.status, r.host_auto FROM workflow_proposals p
+		JOIN workflow_runs r ON r.id = p.started_run_id WHERE p.id = $1`, propID).Scan(&id, &host, &status, &auto); err != nil {
+		t.Fatalf("run of %s: %v", propID, err)
+	}
+	return id, host, status, auto
+}
+
+// `ctl workflow request --host auto` places the approved run where there is room, and
+// `ctl workflow move` moves a queued run in place: the same run, never a second proposal.
+func TestGrimmPlacesAutoRunsAndMovesQueuedRunsInPlace(t *testing.T) {
+	t.Parallel()
+	r, wf, _, sid := hostRig(t)
+	busy(r, "host-1")
+
+	propID, host, _, err := requestCard(t, r, sid, Call{Host: "auto", Text: "Ship it"})
+	if err != nil || host != "auto" {
+		t.Fatalf("request --host auto: card host %q, %v", host, err)
+	}
+	if err := wf.Decide(t.Context(), r.acct, propID, "approve"); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	if _, host, status, auto := runOf(t, r, propID); host != "host-2" || status == "queued" || !auto {
+		t.Fatalf("auto run on %s (%s, auto %v), want started on host-2, which has room", host, status, auto)
+	}
+
+	propID, _, _, err = requestCard(t, r, sid, Call{Text: "Ship it again"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wf.Decide(t.Context(), r.acct, propID, "approve"); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	run, host, status, _ := runOf(t, r, propID)
+	if host != "host-1" || status != "queued" {
+		t.Fatalf("run on %s (%s), want queued on busy host-1", host, status)
+	}
+	move := func(to string) (string, error) {
+		return r.s.AgentCall(t.Context(), nil, r.acct, "host-1", "mgr", Call{Verb: "workflow", Args: []string{"move", run[:8]}, Host: to})
+	}
+	if _, err := move("host-9"); err == nil {
+		t.Fatal("moved to a host not the account's")
+	}
+	out, err := move("host-2")
+	if err != nil || !strings.Contains(out, "host-2") {
+		t.Fatalf("move --host host-2: %q, %v", out, err)
+	}
+	if again, host, _, _ := runOf(t, r, propID); again != run || host != "host-2" {
+		t.Fatalf("after the move: run %s on %s, want %s on host-2", again, host, run)
+	}
+	var runs, proposals int
+	if err := r.d.Owner.QueryRow(t.Context(), `SELECT (SELECT count(*) FROM workflow_runs), (SELECT count(*) FROM workflow_proposals)`).Scan(&runs, &proposals); err != nil {
+		t.Fatal(err)
+	}
+	if runs != 2 || proposals != 2 {
+		t.Fatalf("runs %d, proposals %d after the move: want 2 and 2 (nothing made twice)", runs, proposals)
+	}
+	if _, err := move("host-1"); err == nil || !strings.Contains(err.Error(), "not started") {
+		t.Fatalf("move of a started run: %v, want refused", err)
+	}
+}
