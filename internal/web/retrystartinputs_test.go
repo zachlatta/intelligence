@@ -24,11 +24,15 @@ func TestStartRetryRebuildsInputAndResolvesImages(t *testing.T) {
 		t.Run(scenario.name, func(t *testing.T) {
 			t.Parallel()
 			h, db := dbServer(t)
+			// The host reported its providers before its daemon went away.
+			b := sendReport(t, h, wfReport())
 			rep := wfReport()
 			rep.Paseo.Connected = false
 			rep.Paseo.Workspaces = nil
 			rep.Paseo.Projects = nil
-			b := sendReport(t, h, rep)
+			if ack := b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
+				t.Fatal(ack.Error)
+			}
 			var img bytes.Buffer
 			if err := png.Encode(&img, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
 				t.Fatal(err)

@@ -21,7 +21,39 @@ func wfReport() hostclient.Report {
 	rep.StartRetryKeys = true
 	rep.Paseo.Workspaces = append([]hostclient.Workspace(nil), sampleReport.Paseo.Workspaces...)
 	rep.Paseo.Workspaces[0].ProjectRoot = "/w/app"
+	rep.Paseo.Providers = workflowCatalog()
 	return rep
+}
+
+// catalogWith is rep with provider (when its catalog lacks it) offering the starting workflow's
+// models, so a run whose agents use provider can start on rep's host.
+func catalogWith(rep hostclient.Report, provider string) hostclient.Report {
+	for _, p := range rep.Paseo.Providers {
+		if p.Name == provider {
+			return rep
+		}
+	}
+	rep.Paseo.Providers = append(append([]hostclient.Provider(nil), rep.Paseo.Providers...), hostclient.Provider{Name: provider, Available: true,
+		Models: []hostclient.Model{{ID: workflow.Starting.Orchestrator.Model}, {ID: workflow.Starting.Project.Model}}})
+	return rep
+}
+
+// workflowCatalog is a provider catalog with every model the workflow tests' agents use: a host
+// must report a run's models to start it.
+func workflowCatalog() []hostclient.Provider {
+	models := func(ids ...string) []hostclient.Model {
+		out := make([]hostclient.Model, len(ids))
+		for i, id := range ids {
+			out[i] = hostclient.Model{ID: id}
+		}
+		return out
+	}
+	return []hostclient.Provider{
+		{Name: "claude", Available: true, Models: models("claude-opus-5-5", "opus", "claude-sonnet-5-5", "claude-sonnet-4-6", "claude-opus-4-6")},
+		{Name: "antigravity", Available: true, Models: models("gemini-4-neon-medium", "gemini-4-neon-xhigh", "claude-opus-5-5-medium", "claude-opus-5-5")},
+		{Name: "codex", Available: true, Models: models("gpt-6.2-sol", "gpt-5.4")},
+		{Name: "copilot"},
+	}
 }
 
 // wfBody is a workflow request for d, on host-1 unless d names a host.

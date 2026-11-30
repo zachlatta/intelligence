@@ -254,3 +254,88 @@ func withStartingOrchestrator(ps []hostclient.Provider) []hostclient.Provider {
 	}
 	return append(out, hostclient.Provider{Name: o.Provider, Available: true, Models: []hostclient.Model{{ID: o.Model}}})
 }
+
+// An auto run started by hand whose host refuses its provider is re-placed on a host that has it,
+// and starts there by hand (ahead of that host's load), with no retry on the first.
+func TestProviderDisabledStartErrorRePlacesAnAutoRunStartedByHand(t *testing.T) {
+	t.Parallel()
+	f := newCatalogFleet(t, map[string][]hostclient.Provider{"host-a": withAntigravity, "host-b": withAntigravity})
+	f.load(t, "host-a", 97, 0.5) // full
+	f.load(t, "host-b", 97, 0.5) // full
+	code, run := startRunOn(t, f.h, f.wf, "Fix the login page", "auto")
+	if code != http.StatusCreated {
+		t.Fatalf("POST host auto = %d %s", code, run)
+	}
+	if s := runField(t, f.h, run, "status"); s != "queued" {
+		t.Fatalf("auto run with no room = %v, want queued", s)
+	}
+	host, _ := runHost(t, f.h, run)
+	other := map[string]string{"host-a": "host-b", "host-b": "host-a"}[host]
+	if rec := call(t, f.h, http.MethodPost, "/api/workflow-runs/"+run+"/start", `{}`, sameOriginFetch); rec.Code != http.StatusNoContent {
+		t.Fatalf("start now = %d %s", rec.Code, rec.Body)
+	}
+	b := f.streams[host]
+	failCommand(t, b, b.command(), providerDisabled)
+	f.load(t, other, 97, 0.5) // a queue pass
+
+	if got, _ := runHost(t, f.h, run); got != other {
+		t.Fatalf("run started by hand on %s after %s refused antigravity, want re-placed on %s", got, host, other)
+	}
+	if s := runField(t, f.h, run, "status"); s == "queued" || s == "failed" {
+		t.Fatalf("re-placed run = %v (%v %v)", s, runField(t, f.h, run, "queue_reason"), runField(t, f.h, run, "error"))
+	}
+	if c := f.streams[other].command(); c.Kind != hostclient.CreateWorkspaceKind {
+		t.Fatalf("%s got %s, want the run's workspace", other, c.Kind)
+	}
+	code, r := sqlPost(t, f.h, q(`SELECT count(*) FROM commands WHERE host = '`+host+`' AND kind = 'create_workspace'`))
+	if code != http.StatusOK || r.Rows[0][0] != float64(1) {
+		t.Fatalf("%s workspaces = %+v, want the one that failed and no retry", host, r)
+	}
+}
+
+// A host that has not reported its provider catalog yet (a fresh devbox) is not chosen for host
+// auto, even as the workflow's own host, while another host reports the plan's provider.
+func TestAutoPlacementSkipsAHostWithNoCatalog(t *testing.T) {
+	t.Parallel()
+	f := newCatalogFleet(t, map[string][]hostclient.Provider{"host-a": nil, "host-b": withAntigravity})
+	f.load(t, "host-a", 1, 0.05)
+	f.load(t, "host-b", 10, 0.2)
+	code, run := startRunOn(t, f.h, f.wf, "Fix the login page", "auto")
+	if code != http.StatusCreated {
+		t.Fatalf("POST host auto = %d %s", code, run)
+	}
+	if host, _ := runHost(t, f.h, run); host != "host-b" {
+		t.Fatalf("auto run on %s, want host-b (host-a has reported no providers)", host)
+	}
+	if s := runField(t, f.h, run, "status"); s == "queued" {
+		t.Fatalf("auto run queued on host-b: %v", runField(t, f.h, run, "queue_reason"))
+	}
+}
+
+// A run on a named host that has not reported its providers waits, saying so, and starts once the
+// host reports the plan's provider.
+func TestNamedHostRunWaitsForTheHostsCatalog(t *testing.T) {
+	t.Parallel()
+	f := newCatalogFleet(t, map[string][]hostclient.Provider{"host-a": nil})
+	f.load(t, "host-a", 1, 0.05)
+	code, run := startRunOn(t, f.h, f.wf, "Fix the login page", "host-a")
+	if code != http.StatusCreated {
+		t.Fatalf("POST host-a = %d %s", code, run)
+	}
+	f.load(t, "host-a", 1, 0.05)
+	if s := runField(t, f.h, run, "status"); s != "queued" {
+		t.Fatalf("run on a host with no catalog = %v, want queued", s)
+	}
+	reason, _ := runField(t, f.h, run, "queue_reason").(string)
+	if !strings.Contains(reason, "host-a") || !strings.Contains(reason, "not reported its providers") || !strings.Contains(reason, "antigravity") {
+		t.Fatalf("queue_reason = %q, want it to say host-a has not reported its providers and name antigravity", reason)
+	}
+	f.catalogs["host-a"] = withAntigravity
+	f.load(t, "host-a", 1, 0.05)
+	if s := runField(t, f.h, run, "status"); s == "queued" {
+		t.Fatalf("run still queued once host-a reported antigravity: %v", runField(t, f.h, run, "queue_reason"))
+	}
+	if c := f.streams["host-a"].command(); c.Kind != hostclient.CreateWorkspaceKind {
+		t.Fatalf("host-a got %s, want the run's workspace", c.Kind)
+	}
+}

@@ -61,6 +61,7 @@ func depEngineFixture(t *testing.T) (*workflow.Engine, dbtest.DB, *accounts.Stor
 		CollectedAt: now,
 		Paseo: hostclient.PaseoStatus{
 			Connected: true,
+			Providers: workflowCatalog(),
 			Projects:  []hostclient.Project{{ID: "p1", Name: "app", Kind: "git", Directory: "/w/app"}},
 		},
 	}, now); err != nil {
@@ -423,7 +424,7 @@ func TestWorkflowDependencyQueueSeparationAndStartTimeRevalidation(t *testing.T)
 	if err := reg.Record(ctx, hostclient.Report{
 		Name:        "host-2",
 		CollectedAt: now,
-		Paseo:       hostclient.PaseoStatus{Connected: true},
+		Paseo:       hostclient.PaseoStatus{Connected: true, Providers: workflowCatalog()},
 	}, now); err != nil {
 		t.Fatalf("report host-2: %v", err)
 	}
@@ -470,6 +471,7 @@ func TestWorkflowDependencyQueueSeparationAndStartTimeRevalidation(t *testing.T)
 		CollectedAt: now,
 		Paseo: hostclient.PaseoStatus{
 			Connected: true,
+			Providers: workflowCatalog(),
 			Projects:  []hostclient.Project{{ID: "p2", Name: "new-app", Kind: "git", Directory: "/w/new-app"}},
 		},
 	}, now); err != nil {
@@ -534,7 +536,7 @@ func TestWorkflowDependencyRejectedProposalAndStartTimeValidationFailure(t *test
 	if err := fleet.New(d.Owner).Record(ctx, hostclient.Report{
 		Name:        "host-2",
 		CollectedAt: now,
-		Paseo:       hostclient.PaseoStatus{Connected: true},
+		Paseo:       hostclient.PaseoStatus{Connected: true, Providers: workflowCatalog()},
 	}, now); err != nil {
 		t.Fatalf("report host-2: %v", err)
 	}
@@ -596,6 +598,7 @@ func TestWorkflowDependencyMapModeTreeSourceReleaseAndStartAnyway(t *testing.T) 
 		CollectedAt: now,
 		Paseo: hostclient.PaseoStatus{
 			Connected: true,
+			Providers: workflowCatalog(),
 			Projects: []hostclient.Project{
 				{ID: "p1", Name: "app", Kind: "git", Directory: "/w/app"},
 				{ID: "p2", Name: "alpha", Kind: "git", Directory: "/w/alpha"},

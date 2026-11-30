@@ -55,7 +55,7 @@ func TestDisabledOrchestratorCannotStrandProjectFinder(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()
 				h, d := dbServer(t)
-				b := sendReport(t, h, wfReport())
+				b := sendReport(t, h, catalogWith(wfReport(), provider))
 				def := workflow.Starting
 				def.Orchestrator.Provider = provider
 				if provider == "antigravity" {
@@ -140,7 +140,7 @@ func TestDisabledProviderDoesNotBlockHostQueue(t *testing.T) {
 					// fresh through the test's timeout and drive retries explicitly.
 					clock := &fakeClock{t: time.Now().UTC().Truncate(time.Minute).Add(time.Hour)}
 					h := newStallServer(t, d, d.Owner, "v", func(c *Config) { c.Now = clock.Now })
-					b := stallReport(t, h, wfReport())
+					b := stallReport(t, h, catalogWith(wfReport(), provider))
 					def := workflow.Starting
 					def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
 					if finder {

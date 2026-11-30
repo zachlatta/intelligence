@@ -949,14 +949,18 @@ even by hand or at immediate priority) only use a host that can start the run's 
 reported provider catalog (`provider_models`) has the orchestrator's provider and model (any of
 the provider's models when the plan names none) and, while a matched project is not chosen, the
 project finder's; and its daemon has not refused that provider (`host_provider_refusals`). A host
-that has reported no catalog at all is not refused on it. Host auto passes such a host over; a run
-on a named one waits there with a queue reason that names the host and the missing provider, and
-starts once the host reports it (or is re-placed after the long wait, below). A start error that
+that has not reported its catalog yet (a fresh devbox, before its daemon lists its providers) has
+none of them. A provider the deployment disables (`provider_plan_settings`) is not waited for: the
+start refuses it and fails the run. Host auto passes such a host over; a run on a named one waits
+there with a queue reason that names the host and the missing provider (or says the host has not
+reported its providers yet), and starts once the host reports it (or is re-placed after the long
+wait, below). A start error that
 says a provider is disabled, not installed, not enabled, not found or unknown (`Provider 'x' is
 disabled`) is permanent for that host: it is never retried there, and the host is recorded in
 `host_provider_refusals` (until its Paseo daemon restarts or reports that provider differently). A
 run on host auto goes back into the queue unstarted (its workspace archived) and the queue moves it
-to a host that can run it; with no such host, or on a named host, it fails at once with a one-line
+to a host that can run it (a run started by hand too, which then starts there whatever that host's
+load, within its hard guardrails); with no such host, or on a named host, it fails at once with a one-line
 reason.
 
 **Moving a queued run.** `POST /api/workflow-runs/{id}/host` with `{"host":"host-b"}` (or

@@ -510,7 +510,7 @@ func (e *Engine) replaceQueued(ctx context.Context) error {
 	now := e.Now()
 	rows, err := e.p.Query(ctx, `SELECT r.id::text FROM workflow_runs r
 		WHERE r.status = $1 AND NOT r.start_retry_queued AND r.start_retry_at IS NULL AND r.launched_at IS NULL
-		  AND r.resume_queued_at IS NULL AND r.workspace_id = '' AND NOT r.started_by_hand
+		  AND r.resume_queued_at IS NULL AND r.workspace_id = '' AND (NOT r.started_by_hand OR r.host_auto)
 		  AND (
 			r.host_auto
 			OR ($2::bigint > 0 AND r.replaced_at IS NULL AND coalesce(r.moved_at, r.created_at) <= $3)
@@ -595,6 +595,12 @@ func (e *Engine) replaceOne(ctx context.Context, tx pgx.Tx, id string) error {
 		return nil // moved or released meanwhile: the next pass looks again
 	}
 	r = locked
+	// A run started by hand (host auto, back in the queue after its host refused its provider)
+	// skips the queue's load: it needs only a host's hard guardrails, as an immediate run does.
+	priority := r.Priority
+	if r.StartedByHand {
+		priority = PriorityImmediate
+	}
 	var replaced bool
 	var queuedAt time.Time
 	if err := tx.QueryRow(ctx, "SELECT replaced_at IS NOT NULL, coalesce(moved_at, created_at) FROM workflow_runs WHERE id = $1", r.ID).Scan(&replaced, &queuedAt); err != nil {
@@ -605,11 +611,11 @@ func (e *Engine) replaceOne(ctx context.Context, tx pgx.Tx, id string) error {
 		return err
 	}
 	// A run its own host has room for stays: the queue starts it there.
-	if h, err := e.firstWithRoom(ctx, tx, []string{r.Host}, needs, r.Account, r.ID, r.WorkflowID, r.Repo, r.ProjectSelected, r.Priority); err != nil || h != "" {
+	if h, err := e.firstWithRoom(ctx, tx, []string{r.Host}, needs, r.Account, r.ID, r.WorkflowID, r.Repo, r.ProjectSelected, priority); err != nil || h != "" {
 		return err
 	}
 	if r.HostAuto {
-		h, err := e.firstWithRoom(ctx, tx, others, needs, r.Account, r.ID, r.WorkflowID, r.Repo, r.ProjectSelected, r.Priority)
+		h, err := e.firstWithRoom(ctx, tx, others, needs, r.Account, r.ID, r.WorkflowID, r.Repo, r.ProjectSelected, priority)
 		if err != nil || h == "" {
 			return err
 		}
@@ -623,7 +629,7 @@ func (e *Engine) replaceOne(ctx context.Context, tx pgx.Tx, id string) error {
 			return err
 		}
 		if len(burstOthers) > 0 {
-			h, err := e.firstWithRoom(ctx, tx, burstOthers, needs, r.Account, r.ID, r.WorkflowID, r.Repo, r.ProjectSelected, r.Priority)
+			h, err := e.firstWithRoom(ctx, tx, burstOthers, needs, r.Account, r.ID, r.WorkflowID, r.Repo, r.ProjectSelected, priority)
 			if err != nil {
 				return err
 			}
@@ -635,7 +641,7 @@ func (e *Engine) replaceOne(ctx context.Context, tx pgx.Tx, id string) error {
 	if replaced || e.Limits.ReplaceAfter <= 0 || e.Now().Before(queuedAt.Add(e.Limits.ReplaceAfter)) {
 		return nil
 	}
-	h, err := e.firstWithRoom(ctx, tx, others, needs, r.Account, r.ID, r.WorkflowID, r.Repo, r.ProjectSelected, r.Priority)
+	h, err := e.firstWithRoom(ctx, tx, others, needs, r.Account, r.ID, r.WorkflowID, r.Repo, r.ProjectSelected, priority)
 	if err != nil || h == "" {
 		return err
 	}
