@@ -955,7 +955,7 @@ start refuses it and fails the run. Host auto passes such a host over; a run on 
 there with a queue reason that names the host and the missing provider (or says the host has not
 reported its providers yet), and starts once the host reports it (or is re-placed after the long
 wait, below). A start error that
-says a provider is disabled, not installed, not enabled, not found or unknown (`Provider 'x' is
+says a provider is disabled, not installed, not enabled, not found, not configured, missing or unknown (`Provider 'x' is
 disabled`) is permanent for that host: it is never retried there, and the host is recorded in
 `host_provider_refusals` (until its Paseo daemon restarts or reports that provider differently). A
 run on host auto goes back into the queue unstarted (its workspace archived) and the queue moves it
