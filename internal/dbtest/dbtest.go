@@ -288,8 +288,9 @@ type slotPool struct {
 }
 
 // fingerprintExpr is a fast SQL expression returning a deterministic digest of the slot's
-// schema (tables, views, columns via relnatts, RLS, ACLs, options), constraints, policies,
-// schemas, schema_migrations count, and read-only role credentials/settings.
+// schema (tables, views, indexes, columns via relnatts, RLS, ACLs, options), constraints,
+// policies, triggers, functions, schemas, schema_migrations count, and read-only role
+// credentials/settings.
 // Parameter $1 is the read-only role name.
 const fingerprintExpr = `(
 	(SELECT count(*)::text || ':' || coalesce(sum(oid::bigint), 0)::text || ':' ||
@@ -298,11 +299,17 @@ const fingerprintExpr = `(
 		coalesce(sum(octet_length(coalesce(relacl::text, ''))), 0)::text || ':' ||
 		coalesce(sum(octet_length(coalesce(reloptions::text, ''))), 0)::text
 		FROM pg_class
-		WHERE relkind IN ('r','p','v','m','f') AND relnamespace >= 2200)
+		WHERE relkind IN ('r','p','v','m','f','i','I') AND relnamespace >= 2200)
 	|| '#' ||
 	(SELECT count(*)::text FROM pg_constraint WHERE connamespace = 2200)
 	|| '#' ||
 	(SELECT count(*)::text FROM pg_policy)
+	|| '#' ||
+	(SELECT count(*)::text || ':' || coalesce(sum(oid::bigint), 0)::text
+		FROM pg_trigger WHERE NOT tgisinternal)
+	|| '#' ||
+	coalesce((SELECT count(*)::text || ':' || md5(string_agg(proname || ':' || coalesce(prosrc, ''), '|' ORDER BY oid))
+		FROM pg_proc WHERE pronamespace >= 2200), '0')
 	|| '#' ||
 	(SELECT count(*)::text FROM pg_namespace
 		WHERE oid >= 2200 AND nspname NOT LIKE 'pg_toast%' AND nspname NOT LIKE 'pg_temp%')
@@ -872,10 +879,14 @@ func (sp *slotPool) resetSlot(ctx context.Context, s *slot) bool {
 	return true
 }
 
-// resetCachedPoolGUCs runs RESET ALL on every idle backend of the slot's readonly and cached
-// account-role pools so session-level GUC changes (e.g. set_config('row_security', 'off', false))
-// cannot leak to the next test while preserving Postgres's warm relcache and plan cache.
+// resetCachedPoolGUCs runs RESET ROLE and RESET ALL on every idle backend of the slot's owner,
+// readonly, and cached account-role pools so session-level GUC or role changes (e.g. SET ROLE,
+// set_config('TimeZone', ...), set_config('row_security', 'off', false)) cannot leak to the next
+// test while preserving Postgres's warm relcache and plan cache.
 func (s *slot) resetCachedPoolGUCs(ctx context.Context) bool {
+	if !resetPoolSessionGUCs(ctx, s.owner) {
+		return false
+	}
 	if !resetPoolSessionGUCs(ctx, s.readonly) {
 		return false
 	}
@@ -910,7 +921,14 @@ func resetPoolSessionGUCs(ctx context.Context, p *pgxpool.Pool) bool {
 			return false
 		}
 		conns = append(conns, c)
-		if _, err := c.Exec(ctx, "RESET ALL"); err != nil {
+		batch := &pgx.Batch{}
+		batch.Queue("RESET ROLE")
+		batch.Queue("RESET ALL")
+		br := c.SendBatch(ctx, batch)
+		_, err1 := br.Exec()
+		_, err2 := br.Exec()
+		err3 := br.Close()
+		if err1 != nil || err2 != nil || err3 != nil {
 			return false
 		}
 	}
