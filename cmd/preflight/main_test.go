@@ -76,6 +76,28 @@ func TestPrivateStringsWithNothingConfigured(t *testing.T) {
 	}
 }
 
+// A host name too short or too generic to be anyone's in particular (the first label of a
+// machine's default hostname, say) would flag ordinary words in every commit, so the fleet hosts
+// file's names pass the same filter as this host's own. A person's own private strings are kept
+// as written.
+func TestShortAndGenericFleetHostNamesAreSkipped(t *testing.T) {
+	home := t.TempDir()
+	if err := hostclient.WriteFleetHosts(filepath.Join(home, ".config", "intelligence", hostclient.FleetHostsFileName),
+		[]string{"host-a", "ab", "localhost", "ubuntu.local", "raspberrypi"}); err != nil {
+		t.Fatal(err)
+	}
+	own := filepath.Join(home, "mine")
+	if err := os.WriteFile(own, []byte("xy\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{"HOME": home, "PREFLIGHT_PRIVATE_STRINGS": own}
+	got := privateStrings(func(k string) string { return env[k] }, func() (string, error) { return "localhost", nil })
+	slices.Sort(got)
+	if want := []string{"host-a", "ubuntu.local", "xy"}; !slices.Equal(got, want) {
+		t.Errorf("private strings = %q, want %q", got, want)
+	}
+}
+
 func TestFleetHostsFileIsTheHostClients(t *testing.T) {
 	if fleetHostsFile != hostclient.FleetHostsFileName {
 		t.Errorf("fleetHostsFile = %q, hostclient writes %q", fleetHostsFile, hostclient.FleetHostsFileName)

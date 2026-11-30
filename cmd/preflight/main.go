@@ -9,7 +9,8 @@
 // Private strings, besides the hygiene rules: this host's own name, the account's host names the
 // host client writes to ~/.config/intelligence/fleet-hosts, and each line of the file
 // PREFLIGHT_PRIVATE_STRINGS names (default ~/.config/intelligence/private-strings), a person's own.
-// Blank lines and lines starting with # are skipped.
+// Blank lines and lines starting with # are skipped, and so are host names too short or too
+// generic to be anyone's in particular (distinctive).
 package main
 
 import (
@@ -82,20 +83,31 @@ func privateStrings(getenv func(string) string, hostname func() (string, error))
 	var out []string
 	if h, err := hostname(); err == nil {
 		h, _, _ = strings.Cut(strings.ToLower(h), ".")
-		// A name too short or too generic to be anyone's in particular would flag ordinary words.
-		if len(h) >= 4 && h != "localhost" {
+		if distinctive(h) {
 			out = append(out, h)
 		}
 	}
 	dir := filepath.Join(getenv("HOME"), ".config", "intelligence")
+	for _, h := range readLines(filepath.Join(dir, fleetHostsFile)) {
+		if distinctive(h) {
+			out = append(out, h)
+		}
+	}
 	file := getenv("PREFLIGHT_PRIVATE_STRINGS")
 	if file == "" {
 		file = filepath.Join(dir, "private-strings")
 	}
-	for _, f := range []string{filepath.Join(dir, fleetHostsFile), file} {
-		out = append(out, readLines(f)...)
-	}
-	return out
+	// a person's own strings are kept as written: they chose them
+	return append(out, readLines(file)...)
+}
+
+// genericHostNames are machines' default hostnames: no one's in particular.
+var genericHostNames = map[string]bool{"localhost": true, "ubuntu": true, "debian": true, "raspberrypi": true}
+
+// distinctive reports whether a host name is worth flagging: one too short or too generic to be
+// anyone's in particular would flag ordinary words in every commit.
+func distinctive(h string) bool {
+	return len(h) >= 4 && !genericHostNames[strings.ToLower(h)]
 }
 
 // readLines are f's lines but blank ones and # comments; nothing for a file that is not there.

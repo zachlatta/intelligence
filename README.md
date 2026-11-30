@@ -2572,8 +2572,9 @@ that ref. The commit hooks never fetch.
   uncommitted or untracked file, against `internal/hygiene`'s rules, plus private strings: this
   host's own name; every host in its account, by fleet name and machine hostname (and that
   hostname's first label), which the server sends in each stream's hello and the host client
-  writes to `~/.config/intelligence/fleet-hosts`, so a host that has connected needs no setup;
-  and each line of `~/.config/intelligence/private-strings` (or the file
+  writes to `~/.config/intelligence/fleet-hosts`, so a host that has connected needs no setup
+  (a host name under four characters, or a machine's default such as `localhost` or `ubuntu`,
+  would flag ordinary words, so it is skipped); and each line of `~/.config/intelligence/private-strings` (or the file
   `PREFLIGHT_PRIVATE_STRINGS` names), a person's own, which nothing writes. Both files stay
   outside the repository. A merge counts only lines neither parent had, so lines merged from `main` are not
   flagged again. It also flags agent output or data files that an outgoing commit adds.
