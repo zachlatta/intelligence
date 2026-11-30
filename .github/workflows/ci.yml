@@ -36,6 +36,17 @@ jobs:
       - name: Go strictness wall (golangci-lint, nilaway)
         run: make lint-go
       - run: make test
+  # The Dockerfile's test stage, as the production image build runs it: the whole suite on Alpine,
+  # where sha256sum, sed, grep, tar and find are BusyBox's. A GNU-only option in a script a test
+  # runs passes the job above and fails here, before it reaches main and stops every deploy.
+  docker-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: the Dockerfile's test stage (make test-docker)
+        run: docker build --target test .
   # Secrets anywhere in history, not only in the files internal/hygiene checks.
   secrets:
     runs-on: ubuntu-latest

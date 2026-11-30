@@ -95,3 +95,30 @@ func TestBrowserTestsDoNotShellOutToNode(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// The image build runs the tests in the Dockerfile's test stage, on Alpine with BusyBox's tools.
+// CI runs that stage itself (docker build --target test ., as make test-docker does), so a test
+// that passes on GNU tools and fails there fails the branch, not the deploy after it lands.
+func TestCIRunsTheDockerTestStage(t *testing.T) {
+	t.Parallel()
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(p string) string {
+		b, err := os.ReadFile(filepath.Join(root, p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	if !regexp.MustCompile(`(?m)^FROM \S+ AS test$`).MatchString(read("Dockerfile")) {
+		t.Fatal("the Dockerfile has no stage named test")
+	}
+	if !regexp.MustCompile(`(?m)^test-docker:\n\t(scripts/with-test-capacity )?docker build --target test \.$`).MatchString(read("Makefile")) {
+		t.Error("the Makefile's test-docker target does not run `docker build --target test .`")
+	}
+	if !regexp.MustCompile(`(?m)^\s+run: docker build --target test \.$`).MatchString(read(".github/workflows/ci.yml")) {
+		t.Error("CI (.github/workflows/ci.yml) does not run `docker build --target test .`, the Dockerfile's test stage")
+	}
+}

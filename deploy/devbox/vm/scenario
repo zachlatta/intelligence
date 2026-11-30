@@ -47,7 +47,7 @@ case "$phase" in
     udevadm settle
     cryptsetup open --key-file <(tr -d '\n' < "$P/pass") /dev/md/devbox badcheck &&
       mkdir -p /mnt/badcheck && mount -o ro /dev/mapper/badcheck /mnt/badcheck &&
-      { find /mnt/badcheck -mindepth 1 -maxdepth 1 -printf '%f\n' | sort > "$R/install-badsha.rootfs"
+      { find /mnt/badcheck -mindepth 1 -maxdepth 1 -printf '%f\n' | sort > "$R/install-badsha.rootfs"  # gnu-only: runs in the stand-in Rescue VM
         find /mnt/badcheck -type f | wc -l > "$R/install-badsha.files"; }
     umount /mnt/badcheck 2>/dev/null
     cryptsetup close badcheck 2>/dev/null

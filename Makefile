@@ -1,4 +1,4 @@
-.PHONY: test test-suite test-full test-pkg lint lint-go fmt-vet preflight hooks run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web gen-web-types
+.PHONY: test test-suite test-full test-pkg test-docker lint lint-go fmt-vet preflight hooks run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web gen-web-types
 
 # Canonical Go test flags shared across test-suite, test-full, test-pkg, and lint so Go's test
 # cache hits consistently across targets and worktrees (-trimpath). go vet runs right before go
@@ -24,7 +24,7 @@ GO_TEST_FLAGS := -race -trimpath -vet=off -ldflags='-s -w' -p $(GO_TEST_P) -para
 # Repo-wide walk checks live behind the lint build tag so editing a single package does not bust
 # unrelated packages in go test ./..., while make lint / make test / CI still run every check
 # (TestMakeLintRunsEveryLintTest fails when a lint-tagged test is missing here).
-LINT_TESTS := ^(TestRepositoryIsClean|TestRepositoryTracksNoAgentOutput|TestOutgoingCommitsAddNoAgentOutput|TestDockerTypecheckStageCopiesEveryTSConfig|TestBrowserTestsDoNotShellOutToNode|TestNoRestatingDocComments|TestNoServerFormattedClockTimes|TestNoTestWritesScratchInsideTheRepository|TestMakeLintRunsEveryLintTest|TestEveryDatabasePackageClonesATemplate|TestEveryDatabasePackageTestRunsInParallel)$$
+LINT_TESTS := ^(TestRepositoryIsClean|TestRepositoryTracksNoAgentOutput|TestOutgoingCommitsAddNoAgentOutput|TestDockerTypecheckStageCopiesEveryTSConfig|TestBrowserTestsDoNotShellOutToNode|TestNoRestatingDocComments|TestNoServerFormattedClockTimes|TestNoTestWritesScratchInsideTheRepository|TestMakeLintRunsEveryLintTest|TestEveryDatabasePackageClonesATemplate|TestEveryDatabasePackageTestRunsInParallel|TestScriptsUnderTestUseNoGNUOnlyOptions|TestCIRunsTheDockerTestStage)$$
 # The lint checks read files and run no concurrent code under test, so they skip -race (3-4x faster).
 LINT_FLAGS = $(filter-out -race,$(GO_TEST_FLAGS))
 
@@ -57,11 +57,12 @@ test-full:
 	scripts/with-test-capacity env INTELLIGENCE_NO_SKIP=1 $(MAKE) test-suite GO_TEST_FLAGS="$(GO_TEST_FLAGS) -count=1"
 
 # Repo-wide lint checks (hygiene scan, tracked/outgoing agent output, doc comments, server clock
-# formatting, dbtest template/parallel checks), then the Go strictness wall (lint-go). The repo-wide
+# formatting, dbtest template/parallel checks, GNU-only options in scripts tests run, CI running the
+# Docker test stage), then the Go strictness wall (lint-go). The repo-wide
 # checks are skipped when the tree's bytes, HEAD, origin/main and the index match a passing run
 # (scripts/skip-unchanged), not only when Go's mtime-keyed test cache says so.
 lint:
-	scripts/skip-unchanged lint --tree -- env $(GO_TEST_ENV) go test -tags=lint $(LINT_FLAGS) -run '$(LINT_TESTS)' ./internal/hygiene ./internal/dbtest
+	scripts/skip-unchanged lint --tree -- env $(GO_TEST_ENV) go test -tags=lint $(LINT_FLAGS) -run '$(LINT_TESTS)' ./internal/hygiene ./internal/dbtest ./internal/preflight
 	@$(MAKE) --no-print-directory lint-go
 
 # The Go strictness wall: golangci-lint (.golangci.yml: errcheck, exhaustive, govet, ineffassign,
@@ -150,3 +151,9 @@ run:
 
 docker:
 	docker build -t intelligence .
+
+# The image build's test stage on its own: the whole suite on Alpine, with BusyBox's sha256sum, sed,
+# grep, tar and find, against a throwaway Postgres, as the production image build runs it. CI runs
+# the same docker build; here it takes the host-wide test lease like make test.
+test-docker:
+	scripts/with-test-capacity docker build --target test .

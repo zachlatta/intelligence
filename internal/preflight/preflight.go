@@ -9,6 +9,8 @@
 //   - migrations: a new migration is well named and orders after every migration on the base,
 //     which production has applied already; no migration on the base is renamed or deleted.
 //   - bundle: when the browser scripts' sources change, internal/web/dist matches a fresh build.
+//   - busybox: the lines the branch adds to shell scripts a Go test runs use no GNU-only option
+//     that BusyBox, which the Docker image's test stage runs the tests with, rejects.
 //
 // `make preflight` runs it; the commit hooks in .githooks run the private check on what is being
 // committed, so a private string never enters history.
@@ -41,6 +43,7 @@ const (
 	CheckWhatsNew   = "whats-new"
 	CheckMigrations = "migrations"
 	CheckBundle     = "bundle"
+	CheckBusyBox    = "busybox"
 	CheckBase       = "base" // how fresh the base preflight compares with is
 
 	OK   = "ok"
@@ -124,7 +127,11 @@ func Run(ctx context.Context, o Options) ([]Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	return []Result{base, private, whatsNew, migrations, checkBundle(ctx, o, changed)}, nil
+	busybox, err := checkBusyBox(g, o, mergeBase, changed)
+	if err != nil {
+		return nil, err
+	}
+	return []Result{base, private, whatsNew, migrations, checkBundle(ctx, o, changed), busybox}, nil
 }
 
 // fetchTimeout bounds the base's fetch: preflight runs in seconds, offline too.

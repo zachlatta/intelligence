@@ -1,8 +1,12 @@
-FROM golang:1.27-alpine AS build
+# The module and its source, which the build and test stages share: `docker build --target test .`
+# (make test-docker, CI) runs the tests without building the release binaries.
+FROM golang:1.27-alpine AS source
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
+
+FROM source AS build
 # Coolify passes the deployed commit (include_source_commit_in_build); every binary carries it
 ARG SOURCE_COMMIT=dev
 RUN set -eu; ldflags="-s -w -X main.buildCommit=${SOURCE_COMMIT}"; \
@@ -26,14 +30,15 @@ RUN bun scripts/typecheck.mjs && bun scripts/build-web.mjs --check && bun test i
 
 # Every test passes, the read-only SQL contract with them, against a throwaway Postgres 18,
 # before an image exists: a failure fails the build, so Coolify never deploys it.
+# Its tools are BusyBox's, not GNU's, so CI runs this stage too (docker build --target test .).
 FROM postgres:18-alpine AS test
 # git: workflow naming tests check branch names. Browser script behaviour tests run under Bun in the
 # typecheck stage (bun test internal/web/ts); their Go callers skip here, where there is no Bun.
 RUN apk add --no-cache git
-COPY --from=build /usr/local/go /usr/local/go
-COPY --from=build /go/pkg/mod /go/pkg/mod
+COPY --from=source /usr/local/go /usr/local/go
+COPY --from=source /go/pkg/mod /go/pkg/mod
 ENV PATH=/usr/local/go/bin:$PATH GOPATH=/go GOTOOLCHAIN=local GOFLAGS=-mod=mod CGO_ENABLED=0
-COPY --from=build /src /src
+COPY --from=source /src /src
 # the test stage, and so the image, needs the type check to have passed
 COPY --from=typecheck /typecheck-passed /typecheck-passed
 WORKDIR /src

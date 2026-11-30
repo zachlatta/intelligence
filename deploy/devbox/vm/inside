@@ -49,7 +49,7 @@ fi
 # first virtio device, so it is /dev/vda.
 log "building the Rescue stand-in disk"
 mkdir -p "$W/rescue-root"
-zstd -dcq "$image" | tar -x --numeric-owner -p --xattrs --xattrs-include='*' -C "$W/rescue-root"
+zstd -dcq "$image" | tar -x --numeric-owner -p --xattrs --xattrs-include='*' -C "$W/rescue-root"  # gnu-only: runs in the dry-run container (Ubuntu)
 kernel=$(find "$W/rescue-root/boot" -name 'vmlinuz-*' | sort | tail -1)
 cp "$kernel" "$W/vmlinuz"
 rr="$W/rescue-root"

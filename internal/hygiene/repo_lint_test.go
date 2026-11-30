@@ -129,7 +129,7 @@ func TestMakeLintRunsEveryLintTest(t *testing.T) {
 	}
 	testFunc := regexp.MustCompile(`(?m)^func (Test\w+)\(t \*testing\.T\)`)
 	found := 0
-	for _, dir := range []string{"internal/hygiene", "internal/dbtest"} {
+	for _, dir := range []string{"internal/hygiene", "internal/dbtest", "internal/preflight"} {
 		files, err := filepath.Glob(filepath.Join(root, dir, "*_test.go"))
 		if err != nil {
 			t.Fatal(err)

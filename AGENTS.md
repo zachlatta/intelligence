@@ -18,12 +18,21 @@ Read `README.md` first.
   `make test-pkg PKG=./internal/whatsnew`. Run `make test` before committing.
 - Run `make preflight` before you hand off (end a step, ask for review, push), and fix everything it
   reports: private strings in any outgoing commit, a missing What's New entry, a migration ordered
-  before ones on `origin/main`, a stale `internal/web/dist`, then any `make lint-go` finding. It
+  before ones on `origin/main`, a stale `internal/web/dist`, a GNU-only option added to a shell
+  script a test runs, then any `make lint-go` finding. It
   takes seconds. Each problem names the file, the reason and the fix. A run's first gate runs its
   mechanical checks too (`intelligence workflow next`) and sends back what fails before any model
   review. Workflow worktrees run its private
   check as a commit hook (`.githooks`); elsewhere, `make hooks` installs it.
 - Keep `main` deployable: every push to `main` deploys to production.
+- The production image build runs the whole suite again in the Dockerfile's `test` stage, on
+  Alpine, where `sha256sum`, `sed`, `grep`, `tar`, `find` and the rest are BusyBox's, not GNU's, so
+  a test can pass `make test` and still fail there, and then nothing deploys. CI runs that stage
+  too. Reproduce it locally with `docker build --target test .`; builders and reviewers run it as
+  `make test-docker`, the same build under the host-wide lease. Do so when you change a shell
+  script a test runs or a test that depends on the host's tools. In a script a test runs, use only options GNU and BusyBox both
+  take (`make preflight` and `make lint` flag the others, with the portable form); end a line
+  that only ever runs on a GNU host with `# gnu-only: <where it runs>`.
 - Prefer the standard library. Add a dependency only when it clearly earns its place.
 - Do all work in the repo, never in `/tmp`. Transient scratch goes in `.factory-scratch/` (git-ignored).
 

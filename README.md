@@ -2564,8 +2564,23 @@ make test       # typecheck, gofmt, go vet, make lint, cached go test -race agai
 make test-full  # same as make test with -count=1 (uncached full run)
 make lint       # repo-wide walk checks (hygiene, doc comments, clock formatting, dbtest rules), then lint-go
 make lint-go    # the Go strictness wall: golangci-lint (.golangci.yml) and nilaway
+make test-docker # docker build --target test .: the image build's test stage (Alpine, BusyBox tools)
 make run        # http://localhost:8080 (needs DATABASE_URL and READONLY_DATABASE_URL)
 ```
+
+The image build runs the suite again in the Dockerfile's `test` stage, on Alpine, where
+`sha256sum`, `sed`, `grep`, `tar`, `find` and the other tools are BusyBox's, not GNU's. A test that
+runs a shell script can pass on a GNU host and fail there, and then no image is built and nothing
+deploys. CI runs that stage as its own job (`docker build --target test .`, which `make test-docker`
+runs under the host-wide test lease), so such a failure fails the branch. The stage builds from
+the shared `source` stage, so it does not build the release binaries. `make lint`'s
+`TestScriptsUnderTestUseNoGNUOnlyOptions` reads every shell script a Go test names (a string
+literal that is its path from the test's directory or the repository's top level) and fails on an
+option BusyBox rejects; `make preflight`'s `busybox` check flags the same on the lines a branch adds,
+with the portable form. A line that only ever runs on a GNU host (a remote installer, a VM) ends
+with `# gnu-only: <where it runs>`. The option table (`internal/preflight/busybox_table.go`) lists
+the GNU options BusyBox 1.37 rejects, measured against both; `TestBusyBoxRejectsEveryOptionPreflightFlags`
+re-checks it wherever the tools are BusyBox, which includes the test stage.
 
 Tests talk to a fake Paseo daemon (`internal/paseo/paseotest`). Database tests get an isolated
 migrated database and read-only role (`internal/dbtest`) on the server in `TEST_DATABASE_URL`,
@@ -2742,6 +2757,13 @@ that ref. The commit hooks never fetch.
 - **bundle**: when `internal/web/ts/`, `internal/web/dist/`, `scripts/build-web.mjs`,
   `package.json` or `bun.lock` changes, `bun scripts/build-web.mjs --check` passes. It is skipped
   when Bun is not installed (CI's `make check-web-dist` still runs it).
+- **busybox**: the lines the branch adds (committed, uncommitted or in a new file) to a shell
+  script that a Go test names use no GNU-only option that BusyBox, the image build's test stage's
+  toolset, rejects: `sha256sum -c --quiet`, `grep -P`, `sed -z`, `xargs -d`, `find -printf`,
+  `tar --sort` and the rest of `internal/preflight/busybox_table.go`, and `date -d` with a relative
+  time. Each problem names the test that runs the script and the portable form (for `--quiet`,
+  `sha256sum -c FILE >/dev/null`). A line that only ever runs on a GNU host ends with
+  `# gnu-only: <where it runs>`. `docker build --target test .` (`make test-docker`) runs the stage.
 
 `.githooks/pre-commit` and `.githooks/commit-msg` run the private check on the staged changes and
 on the message, so a private string never enters history. Concluding a merge checks only the

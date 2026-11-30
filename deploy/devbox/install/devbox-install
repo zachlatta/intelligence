@@ -203,7 +203,7 @@ mount "$efi" "$mnt/boot/efi"
 image="$mnt/.devbox-image.tar.zst"
 fetch "$image_url" "$image_sha" "$image" "$protos"
 log "extracting"
-zstd -dcq "$image" | tar -x --numeric-owner -p --xattrs --xattrs-include='*' -C "$mnt"
+zstd -dcq "$image" | tar -x --numeric-owner -p --xattrs --xattrs-include='*' -C "$mnt"  # gnu-only: runs in Rescue (GNU tar)
 rm -f "$image"
 
 log "configuring"
@@ -240,7 +240,7 @@ chmod 600 "$mnt/etc/dropbear/initramfs/authorized_keys"
 if [ -n "$overlay" ]; then
   log "overlay $overlay"
   # files keep the overlay's owners and modes; directories that exist keep the image's
-  tar -C "$overlay" -cf - . | tar -C "$mnt" -xpf - --numeric-owner --no-overwrite-dir
+  tar -C "$overlay" -cf - . | tar -C "$mnt" -xpf - --numeric-owner --no-overwrite-dir  # gnu-only: runs in Rescue (GNU tar)
 fi
 
 for m in /dev /dev/pts /proc /sys /run; do mkdir -p "$mnt$m"; mount --bind "$m" "$mnt$m"; done
