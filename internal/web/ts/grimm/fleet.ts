@@ -357,12 +357,6 @@ export class FleetTimeline {
     this.itemSig.set(item.item_id, item.body || "");
     return touched;
   }
-
-  clear(): void {
-    this.byKey.clear();
-    this.itemKeys.clear();
-    this.itemSig.clear();
-  }
 }
 
 // ---------- host and quota strips ----------

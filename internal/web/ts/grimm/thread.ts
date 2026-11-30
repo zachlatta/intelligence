@@ -526,7 +526,7 @@ export function upsertItems(items: GrimmThreadItem[] | null | undefined, reset?:
   const emptyEl = $("#g-empty");
   if (emptyEl) emptyEl.hidden = S.items.size > 0;
   if (S.ready && !scrollToHashTarget() && stick) scrollBottom(true);
-  fleetThreadItems(list, !!reset);
+  fleetThreadItems(list);
 }
 
 // ---------- the phone's chat filter ----------

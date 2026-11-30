@@ -1040,11 +1040,6 @@
       this.itemSig.set(item.item_id, item.body || "");
       return touched;
     }
-    clear() {
-      this.byKey.clear();
-      this.itemKeys.clear();
-      this.itemSig.clear();
-    }
   }
   function pct(v) {
     return v == null || !Number.isFinite(+v) ? null : +v;
@@ -1181,11 +1176,6 @@
         }
         this.entries.delete(k);
       }
-    }
-    forget(key) {
-      const entry = this.entries.get(key);
-      if (entry)
-        entry.sig = null;
     }
   }
   function keyedFirst(container) {
@@ -1387,7 +1377,7 @@
     }
     renderFleet();
   }
-  function fleetThreadItems(items, _reset) {
+  function fleetThreadItems(items) {
     let changed = false;
     for (const it of items) {
       if (it.kind !== "update" && it.kind !== "notice")
@@ -2099,7 +2089,7 @@
       emptyEl.hidden = S.items.size > 0;
     if (S.ready && !scrollToHashTarget() && stick)
       scrollBottom(true);
-    fleetThreadItems(list, !!reset);
+    fleetThreadItems(list);
   }
   function chatShows(it) {
     if (!it)

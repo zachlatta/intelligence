@@ -56,8 +56,6 @@ export function setTab(tab: string): void {
   if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => { if (root?.dataset.tab === tab) restoreTabScroll(tab); });
 }
 
-
-
 // bindTabs wires the phone's tabs and the sheet's close controls.
 export function bindTabs(): void {
   const sheetClose = $("#g-sheet-close"), sheetBackdrop = $("#g-sheet-backdrop");
@@ -68,5 +66,4 @@ export function bindTabs(): void {
     const b = target && typeof target.closest === "function" ? target.closest("button") as HTMLButtonElement | null : null;
     if (b && b.dataset.tab) setTab(b.dataset.tab);
   });
-
 }

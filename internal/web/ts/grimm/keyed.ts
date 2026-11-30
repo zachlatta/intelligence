@@ -106,12 +106,6 @@ export class KeyedPool<T> {
       this.entries.delete(k);
     }
   }
-
-  // forget drops a key's node so the next pass renders it afresh.
-  forget(key: string): void {
-    const entry = this.entries.get(key);
-    if (entry) entry.sig = null;
-  }
 }
 
 function keyedFirst(container: Element): Element | null {

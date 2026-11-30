@@ -8,7 +8,7 @@
 // fleetpanel (the phone's Fleet tab), tabs, panels (plans and directives), bus, focus (one worker),
 // composer, fileviewer, push, stream and newsession.
 
-import { $, $$, since } from "./grimm/dom";
+import { $, $$, safeRawBlobType, since } from "./grimm/dom";
 import { cleanUpdateBody, parseFileURL, resolveRelativePath } from "./grimm/markdown";
 import { describeTool, grimmCalls, statusHTML } from "./grimm/tools";
 import { PHONE_MQ, S, isArchived, md, root, toast } from "./grimm/state";
@@ -26,7 +26,6 @@ import { closeFileViewer, openFileViewer } from "./grimm/fileviewer";
 import { initGrimmPush, isIOSPhone, isPhoneClient, isStandalonePWA } from "./grimm/push";
 import { connect } from "./grimm/stream";
 import { bindNew } from "./grimm/newsession";
-import { safeRawBlobType } from "./grimm/dom";
 
 window.grimmMd = md;
 

@@ -14,10 +14,6 @@ let fleetView: FleetView | null = null;
 const fleetPending = new Map<string, GrimmThreadItem>();
 let fleetFlushQueued = false;
 
-export function fleetViewForTests(): FleetView | null {
-  return fleetView;
-}
-
 export function renderFleet(): void {
   if (!fleetView) return;
   fleetView.render({
@@ -65,7 +61,7 @@ async function fleetResolve(): Promise<void> {
 
 // fleetThreadItems takes thread rows as they arrive: notices are filed at once, update rows once
 // their subjects are read. A row already filed with the same body is skipped.
-export function fleetThreadItems(items: readonly GrimmThreadItem[], _reset: boolean): void {
+export function fleetThreadItems(items: readonly GrimmThreadItem[]): void {
   let changed = false;
   for (const it of items) {
     if (it.kind !== "update" && it.kind !== "notice") continue;
