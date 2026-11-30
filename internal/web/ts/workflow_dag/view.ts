@@ -3,6 +3,7 @@
 // live refresh through /api/sql. mountDag builds it into any element; /workflows and Grimm both
 // use it (through window.workflowDag, set by workflow_dag.ts).
 
+import { querySQL } from "../api/client";
 import {
   EDGES_SQL,
   NODES_SQL,
@@ -77,18 +78,7 @@ function svg(tag: string, attrs: Record<string, string | number>, text?: string)
 }
 
 async function defaultFetchSQL(sql: string): Promise<SQLResult> {
-  const r = await fetch("/api/sql", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ query: sql, limit: 2000 }),
-  });
-  if (r.status === 401) {
-    location.href = "/login?next=" + encodeURIComponent(location.pathname);
-    throw new Error("signed out");
-  }
-  const data = (await r.json().catch(() => ({}))) as SQLResult & { error?: string };
-  if (!r.ok) throw new Error(data.error || `${r.status}`);
-  return data;
+  return querySQL(sql, { limit: 2000, redirectOnUnauthorized: true });
 }
 
 export function nodeHref(n: DagNode): string {

@@ -1,7 +1,10 @@
 // The composer: the message box, inline attachment drafts, and the optimistic bubble a message
 // shows until the thread confirms it.
 
-import { $, $$, api, el, errMsg, esc } from "./dom";
+import { uploadAttachment } from "../api/client";
+import { interruptGrimmManager, postGrimmMessage } from "../api/grimm";
+import type { GrimmMessageResponse } from "../api/types.gen";
+import { $, $$, el, errMsg, esc } from "./dom";
 import { S, toast } from "./state";
 import { humanText, jumpToLatest, reconcileOptimistic, scrollBottom, upsertItems } from "./thread";
 import { renderSession } from "./header";
@@ -162,8 +165,8 @@ export async function uploadDrafts(rawText: string, list: DraftAttachment[]): Pr
     attachStatus(todo.length === 1 ? `Uploading ${todo[0]?.isImage ? "image" : "file"}…` : `Uploading ${todo.length} files…`);
     await Promise.all(todo.map(async (d) => {
       const data = await readFileBase64(d.file);
-      const res = await api("POST", "/api/attachments", { name: d.name, data });
-      d.reference = typeof res.reference === "string" ? res.reference : "";
+      const res = await uploadAttachment({ name: d.name, data }, { redirectOnUnauthorized: true });
+      d.reference = res.reference || "";
     }));
   }
   const heading = list.every((d) => d.isImage) ? "Attached images:" : "Attached files:";
@@ -213,8 +216,8 @@ export function addOptimistic(raw: string): string {
   renderSession();
   return cid;
 }
-export function reconcileSentMessage(clientId: string, res: Record<string, unknown>, text: string): void {
-  const messageId = res && (typeof res.messageId === "string" || typeof res.messageId === "number") ? res.messageId : undefined;
+export function reconcileSentMessage(clientId: string, res: GrimmMessageResponse, text: string): void {
+  const messageId = res && res.messageId ? res.messageId : undefined;
   if (!clientId || !S.optimistic.has(clientId) || !messageId) return;
   if (S.items.has("m" + messageId)) reconcileOptimistic([{ kind: "human", item_id: "m" + messageId, body: text }]);
   else {
@@ -238,7 +241,7 @@ export async function send(): Promise<void> {
   try {
     const text = await uploadDrafts(raw, sentDrafts);
     if (sentDrafts.length) attachStatus("Sending message…");
-    const res = await api("POST", `/api/grimm/sessions/${S.id}/messages`, {
+    const res = await postGrimmMessage(S.id, {
       text,
       deviceId: getDeviceID(),
       subscriptionId: pushState.subId || "",
@@ -315,7 +318,7 @@ export function bindComposer(composer: HTMLElement, input: HTMLTextAreaElement, 
     revokeFileBlobURLs();
   });
 
-  $("#g-stop")?.addEventListener("click", async () => { try { await api("POST", `/api/grimm/sessions/${S.id}/manager/interrupt`, {}); } catch (e) { toast(errMsg(e), true); } });
+  $("#g-stop")?.addEventListener("click", async () => { try { await interruptGrimmManager(S.id); } catch (e) { toast(errMsg(e), true); } });
   $("#g-suggest")?.addEventListener("click", (e) => {
     const target = e.target as Element | null;
     const b = target && typeof target.closest === "function" ? target.closest("button") : null;

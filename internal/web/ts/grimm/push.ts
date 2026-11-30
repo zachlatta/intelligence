@@ -1,6 +1,8 @@
 // Phone push notifications and the presence heartbeat that keeps a push from going to a phone
 // that is looking at the session.
 
+import { savePushSubscription } from "../api/client";
+import { sendGrimmPresence } from "../api/grimm";
 import { $, el, errMsg } from "./dom";
 import { S, root, toast } from "./state";
 
@@ -62,13 +64,11 @@ export function b64ToBytes(str: string): Uint8Array<ArrayBuffer> {
 
 export function sendPresence(visible: boolean, focused: boolean, keepalive: boolean): void {
   if (!S.id || !pushState.subId) return;
-  const body = JSON.stringify({ subscriptionId: pushState.subId, visible: !!visible, focused: !!focused });
-  fetch(`/api/grimm/sessions/${S.id}/presence`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body,
-    keepalive: !!keepalive,
-  }).catch(() => {});
+  sendGrimmPresence(
+    S.id,
+    { subscriptionId: pushState.subId, visible: !!visible, focused: !!focused },
+    !!keepalive,
+  ).catch(() => {});
 }
 
 export function startPresenceHeartbeat(): void {
@@ -95,19 +95,18 @@ export async function syncPushSubscription(sub: PushSubscription | null): Promis
   if (!sub) return "";
   const payload = sub.toJSON();
   if (!payload || !payload.endpoint || !payload.keys) return "";
-  const res = await fetch("/api/push-subscriptions", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ endpoint: payload.endpoint, keys: payload.keys }),
-  });
-  if (!res.ok) return "";
-  const data = (await res.json()) as { id?: string };
-  if (data && data.id) {
-    pushState.subId = data.id;
-    try { localStorage.setItem("intelligence.pushSubId", data.id); } catch {}
-    startPresenceHeartbeat();
-    return data.id;
-  }
+  try {
+    const data = await savePushSubscription({
+      endpoint: payload.endpoint,
+      keys: { p256dh: payload.keys.p256dh || "", auth: payload.keys.auth || "" },
+    });
+    if (data && data.id) {
+      pushState.subId = data.id;
+      try { localStorage.setItem("intelligence.pushSubId", data.id); } catch {}
+      startPresenceHeartbeat();
+      return data.id;
+    }
+  } catch { /* ignore */ }
   return "";
 }
 

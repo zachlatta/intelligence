@@ -4,6 +4,8 @@
 // many runs wait on it, the last OOM kills its probe recorded, and whether the phone
 // notification went out. The note goes when the host reports again.
 
+import { querySQLRowsOrNull } from "./api/client";
+
 interface HostSilence {
   host: string;
   last_seen: string;
@@ -58,11 +60,8 @@ function note(a: HostSilence): HTMLDivElement {
 }
 
 async function run(): Promise<void> {
-  const r = await fetch("/api/sql", { method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ query: `SELECT host, last_seen, opened_at, active_runs, oom_kills, last_oom_at, oom_comms, notify,
-      alert_sent_at, alert_error FROM host_silence_current ORDER BY last_seen` }) });
-  if (!r.ok) return; // signed out, or the database is away: show nothing
-  const rows = (await r.json()).rows as unknown[][] | undefined;
+  const rows = await querySQLRowsOrNull(`SELECT host, last_seen, opened_at, active_runs, oom_kills, last_oom_at, oom_comms, notify,
+      alert_sent_at, alert_error FROM host_silence_current ORDER BY last_seen`);
   if (!rows || !rows.length) return;
   const top = document.querySelector("header.topbar");
   if (!top || document.querySelector(".host-alerts")) return;

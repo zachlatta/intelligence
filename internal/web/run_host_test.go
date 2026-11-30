@@ -240,9 +240,12 @@ func TestTheTaskComposerOffersTheHostsThatCanRunIt(t *testing.T) {
 	page := get(t, h, "/workflows", nil).Body.String()
 	for _, want := range []string{`<select id="task-host"`, `<option value="">Workflow’s host</option>`,
 		`<option value="auto">Any host with room</option>`,
-		`<option value="host-1">host-1</option>`, `<option value="host-2">host-2</option>`, `"host": taskHost.value`} {
+		`<option value="host-1">host-1</option>`, `<option value="host-2">host-2</option>`, `src="/workflows_list.js"`} {
 		if !strings.Contains(page, want) {
 			t.Errorf("/workflows lacks %s", want)
 		}
+	}
+	if !strings.Contains(string(workflowsListJS), `host: taskHost.value`) {
+		t.Error("workflows_list.js lacks host: taskHost.value")
 	}
 }

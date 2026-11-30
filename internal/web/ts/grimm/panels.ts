@@ -1,6 +1,7 @@
 // The left column (a sheet on phones and tablets): plan headroom and standing directives.
 
-import { $, PROVIDER, api, el, errMsg, esc, provClass, shortModelName, shortPlanReason, shortTime, sql } from "./dom";
+import { addGrimmDirective, removeGrimmDirective } from "../api/grimm";
+import { $, PROVIDER, el, errMsg, esc, provClass, shortModelName, shortPlanReason, shortTime, sql } from "./dom";
 import { S, isArchived, toast } from "./state";
 import type { GrimmQuotaCandidate } from "./types";
 
@@ -55,7 +56,7 @@ export function renderDirectives(): void {
       const b = el("button", "", "×"); b.type = "button"; b.title = `Remove directive ${d.seq}`; b.setAttribute("aria-label", `Remove directive ${d.seq}`);
       b.addEventListener("click", async () => {
         if (!confirm(`Remove directive ${d.seq}?\n\n${d.text}`)) return;
-        try { await api("DELETE", `/api/grimm/sessions/${S.id}/directives/${d.seq}`); } catch (e) { toast(errMsg(e), true); }
+        try { await removeGrimmDirective(S.id, d.seq); } catch (e) { toast(errMsg(e), true); }
       });
       li.append(b);
     }
@@ -79,6 +80,6 @@ export function bindPanels(): void {
     const box = $<HTMLInputElement>("#g-directive-input");
     if (!box) return;
     const v = box.value.trim(); if (!v) return;
-    try { await api("POST", `/api/grimm/sessions/${S.id}/directives`, { text: v }); box.value = ""; } catch (err) { toast(errMsg(err), true); }
+    try { await addGrimmDirective(S.id, v); box.value = ""; } catch (err) { toast(errMsg(err), true); }
   });
 }

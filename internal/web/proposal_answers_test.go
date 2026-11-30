@@ -198,10 +198,13 @@ func TestProposalQuestionDispatchAndAnswer(t *testing.T) {
 		t.Fatalf("duplicate answer: %+v", res)
 	}
 	page := get(t, h, "/workflow-proposals/"+id, nil).Body.String()
-	for _, want := range []string{"<strong>reduces risk</strong>", "answered", `id="proposal-thread"`, "setTimeout(refreshThread, 4000)"} {
+	for _, want := range []string{"<strong>reduces risk</strong>", "answered", `id="proposal-thread"`, `src="/proposals.js"`} {
 		if !strings.Contains(page, want) {
 			t.Errorf("page missing %q", want)
 		}
+	}
+	if !strings.Contains(string(proposalsJS), "setTimeout(refreshThread, 4000)") {
+		t.Error("proposals.js missing setTimeout(refreshThread, 4000)")
 	}
 	next := askProposal(t, h, id, "What about compatibility?")
 	var argsJSON []byte

@@ -608,16 +608,16 @@ func TestWorkflowPages(t *testing.T) {
 	if ed.Code != http.StatusOK || !strings.Contains(ed.Body.String(), "Meets the request") || !strings.Contains(ed.Body.String(), `"version":1`) {
 		t.Errorf("editor = %d", ed.Code)
 	}
-	if !strings.Contains(ed.Body.String(), `"host":"host-1"`) || !strings.Contains(ed.Body.String(), `const hosts = ["host-1"]`) {
+	if !strings.Contains(ed.Body.String(), `"host":"host-1"`) || !strings.Contains(ed.Body.String(), `"hosts":["host-1"]`) {
 		t.Errorf("the editor should show the workflow's host and offer the account's")
 	}
 	// The editor offers enabled providers with an unattended mode.
 	providers, _ := json.Marshal([]string{"claude", "codex", "antigravity"})
-	if !strings.Contains(ed.Body.String(), "const providers = "+string(providers)+";") || strings.Contains(ed.Body.String(), "<option>claude</option>") {
+	if !strings.Contains(ed.Body.String(), `"providers":`+string(providers)) || strings.Contains(ed.Body.String(), "<option>claude</option>") {
 		t.Errorf("the editor should offer enabled unattended providers %s", providers)
 	}
 	// a fixed project is picked from the repositories the account's hosts reported
-	if !strings.Contains(ed.Body.String(), `const allRepos = [{"directory":"/w/app","project":"example/app","hosts":["host-1"]}]`) {
+	if !strings.Contains(ed.Body.String(), `"repos":[{"directory":"/w/app","project":"example/app","hosts":["host-1"]}]`) {
 		t.Errorf("the editor should offer the hosts' repositories")
 	}
 	for _, p := range []string{"/workflows/bad-id", "/workflows/00000000-0000-4000-8000-000000000000", "/workflows/" + wf + "/prompts"} {
@@ -762,7 +762,7 @@ func TestDefaultWorkflowIsFirstAndSelectedForTasks(t *testing.T) {
 		t.Fatalf("manual trigger kept default: %d %+v", code, rows)
 	}
 	page = get(t, h, "/workflows", nil).Body.String()
-	if !strings.Contains(page, "Make default") || !strings.Contains(page, "/default") {
+	if !strings.Contains(page, "Make default") || !strings.Contains(page, `src="/workflows_list.js"`) || !strings.Contains(string(workflowsListJS), "/default") {
 		t.Fatal("workflows UI lacks the default action")
 	}
 }
@@ -1373,8 +1373,16 @@ func TestDeletingAWorkflowKeepsItsRuns(t *testing.T) {
 	}
 
 	// the pages offer Delete, behind a confirmation, through the API
-	for _, page := range []string{list, get(t, h, "/workflows/"+keep, nil).Body.String()} {
-		if !strings.Contains(page, `"DELETE"`) || !strings.Contains(page, "confirm(") || !strings.Contains(page, ">Delete<") {
+	for _, tc := range []struct {
+		page   string
+		script string
+		bundle []byte
+	}{
+		{list, `src="/workflows_list.js"`, workflowsListJS},
+		{get(t, h, "/workflows/"+keep, nil).Body.String(), `src="/workflows_editor.js"`, workflowsEditorJS},
+	} {
+		if !strings.Contains(tc.page, ">Delete<") || !strings.Contains(tc.page, tc.script) ||
+			!strings.Contains(string(tc.bundle), `"DELETE"`) || !strings.Contains(string(tc.bundle), "confirm(") {
 			t.Error("a workflows page lacks the Delete action")
 		}
 	}

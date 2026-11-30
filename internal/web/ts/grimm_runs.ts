@@ -9,6 +9,16 @@
 // - Approve / Deny a Grimm session's request to steer a run: POST /api/grimm/sessions/{id}/run-links/{link_id}/approve|deny
 // Rows are keyed by item_key: the proposal id, else the run id (a tracked or attached run without a proposal).
 
+import { querySQLRows } from "./api/client";
+import {
+  decideGrimmRunLink,
+  decideWorkflowProposal,
+  dismissGrimmWorkflowPrefill,
+  editGrimmWorkflowRequest,
+  replyToWorkflowRun,
+  submitWorkflowRunSecrets,
+} from "./api/grimm";
+import type { WorkflowSecretSubmission } from "./api/types.gen";
 import type {
   GrimmMessageAttachment,
   GrimmProposalPrefill,
@@ -156,39 +166,8 @@ function shortRepo(repo: string | undefined): string {
   return parts.length > 2 ? "…/" + parts.slice(-2).join("/") : s;
 }
 
-async function requestJSON(method: string, path: string, body: unknown): Promise<Record<string, unknown>> {
-  const r = await fetch(path, {
-    method,
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  if (r.status === 401) {
-    location.href = "/login?next=" + encodeURIComponent(location.pathname);
-    throw new Error("signed out");
-  }
-  const text = await r.text();
-  let data: Record<string, unknown> = {};
-  try {
-    data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
-  } catch (_) {
-    data = { error: text };
-  }
-  if (!r.ok) {
-    const msg = (typeof data.error === "string" && data.error)
-      || (typeof data.message === "string" && data.message)
-      || `${r.status} ${r.statusText}`;
-    throw new Error(msg);
-  }
-  return data;
-}
-
-function postJSON(path: string, body: unknown): Promise<Record<string, unknown>> {
-  return requestJSON("POST", path, body);
-}
-
-async function querySQL(sql: string): Promise<unknown[]> {
-  const data = await postJSON("/api/sql", { query: sql });
-  return Array.isArray(data.rows) ? data.rows : [];
+function querySQL(sql: string): Promise<unknown[]> {
+  return querySQLRows(sql, { redirectOnUnauthorized: true });
 }
 
 function loadHostCatalog(): Promise<HostCatalog> {
@@ -452,7 +431,7 @@ function wireAskBlock(container: Element | null, r: GrimmWorkflowItem | null | u
       const pfid = dismissBtn.dataset.prefillId || "";
       if (!pfid) return;
       try {
-        await postJSON(`/api/grimm/sessions/${encodeURIComponent(sessionID())}/workflow-prefills/${encodeURIComponent(pfid)}/dismiss`, {});
+        await dismissGrimmWorkflowPrefill(sessionID(), pfid);
         if (r.ask_prefill && r.ask_prefill.id === pfid) r.ask_prefill = null;
       } catch (e) {
         const cur = replyState.get(key) || { draft: "", touched: false, prefillId: "", sending: false, error: "" };
@@ -482,7 +461,7 @@ function wireAskBlock(container: Element | null, r: GrimmWorkflowItem | null | u
     secBtn.addEventListener("click", async () => {
       const approve = secBtn.dataset.approve === "true";
       const inputs = [...container.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(".gw-secret-input")];
-      const secrets: { id: string | undefined; value: string }[] = [];
+      const secrets: WorkflowSecretSubmission[] = [];
       for (const inp of inputs) {
         const val = inp.value;
         if (!val) {
@@ -491,13 +470,13 @@ function wireAskBlock(container: Element | null, r: GrimmWorkflowItem | null | u
           rerender();
           return;
         }
-        secrets.push({ id: inp.dataset.secretId, value: val });
+        secrets.push({ id: inp.dataset.secretId || "", value: val });
       }
       const note = replyArea ? replyArea.value.trim() : "";
       const cur = replyState.get(key) || { draft: note, touched: true, prefillId: "", sending: false, error: "" };
       replyState.set(key, { ...cur, draft: note, sending: true, error: "" });
       try {
-        await postJSON(`/api/workflow-runs/${encodeURIComponent(runId)}/secrets`, { secrets, text: note, approve });
+        await submitWorkflowRunSecrets(runId, { secrets, text: note, approve });
         // Wipe secret DOM inputs immediately.
         for (const inp of inputs) inp.value = "";
         replyState.delete(key);
@@ -528,7 +507,7 @@ function wireAskBlock(container: Element | null, r: GrimmWorkflowItem | null | u
       replyState.set(key, { ...cur, draft: val, sending: true, error: "" });
       rerender();
       try {
-        await postJSON(`/api/workflow-runs/${encodeURIComponent(runId)}/reply`, { text: val, approve });
+        await replyToWorkflowRun(runId, { text: val, approve });
         replyState.delete(key);
       } catch (e) {
         replyState.set(key, { ...cur, draft: val, sending: false, error: errMsg(e) });
@@ -883,7 +862,7 @@ function wireProposalInlineBlock(container: Element | null, r: GrimmWorkflowItem
       denyState.delete(scopeKey);
       rerender();
       try {
-        await postJSON(`/api/workflow-proposals/${encodeURIComponent(pid)}/approve`, {});
+        await decideWorkflowProposal(pid, "approve", {});
       } catch (e) {
         editState.set(scopeKey, { open: false, actionError: errMsg(e) });
       } finally {
@@ -926,7 +905,7 @@ function wireProposalInlineBlock(container: Element | null, r: GrimmWorkflowItem
       denyState.set(scopeKey, { open: true, reason, sending: true, error: "" });
       rerender();
       try {
-        await postJSON(`/api/workflow-proposals/${encodeURIComponent(pid)}/reject`, reason ? { reason } : {});
+        await decideWorkflowProposal(pid, "reject", reason ? { reason } : {});
         denyState.delete(scopeKey);
       } catch (e) {
         denyState.set(scopeKey, { open: true, reason, sending: false, error: errMsg(e) });
@@ -972,7 +951,7 @@ function wireProposalInlineBlock(container: Element | null, r: GrimmWorkflowItem
         host: pf.host || host,
       };
       try {
-        await requestJSON("PUT", `/api/grimm/sessions/${encodeURIComponent(sessionID())}/workflow-requests/${encodeURIComponent(pid)}`, payload);
+        await editGrimmWorkflowRequest(sessionID(), pid, payload);
         const cur = runsByProposal.get(pid);
         if (cur) {
           cur.summary = payload.summary;
@@ -996,7 +975,7 @@ function wireProposalInlineBlock(container: Element | null, r: GrimmWorkflowItem
       const pfid = dismissPropPrefill.dataset.prefillId || "";
       if (!pfid) return;
       try {
-        await postJSON(`/api/grimm/sessions/${encodeURIComponent(sessionID())}/workflow-prefills/${encodeURIComponent(pfid)}/dismiss`, {});
+        await dismissGrimmWorkflowPrefill(sessionID(), pfid);
         const cur = runsByProposal.get(pid);
         if (cur && cur.proposal_prefill && cur.proposal_prefill.id === pfid) cur.proposal_prefill = null;
       } catch (e) {
@@ -1047,7 +1026,7 @@ function wireProposalInlineBlock(container: Element | null, r: GrimmWorkflowItem
       editState.set(scopeKey, { open: true, summary: nextSummary, input: nextInput, repo: nextRepo, host: nextHost, saving: true, error: "" });
       rerender();
       try {
-        await requestJSON("PUT", `/api/grimm/sessions/${encodeURIComponent(sessionID())}/workflow-requests/${encodeURIComponent(pid)}`, {
+        await editGrimmWorkflowRequest(sessionID(), pid, {
           summary: nextSummary,
           input: nextInput,
           repo: nextRepo,
@@ -1100,7 +1079,7 @@ function wireSteerBlock(container: Element | null, r: GrimmWorkflowItem | null |
     steerState.set(scopeKey, { busy: action });
     rerender();
     try {
-      await postJSON(`/api/grimm/sessions/${encodeURIComponent(sessionID())}/run-links/${encodeURIComponent(linkId)}/${action}`, {});
+      await decideGrimmRunLink(sessionID(), linkId, action);
       steerState.delete(scopeKey);
     } catch (e) {
       steerState.set(scopeKey, { error: errMsg(e) });

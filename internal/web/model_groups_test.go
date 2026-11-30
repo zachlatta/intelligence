@@ -90,7 +90,7 @@ func TestModelGroupInitialLoadGate(t *testing.T) {
 func TestModelGroupClientHelpers(t *testing.T) {
 	t.Parallel()
 	runBunTest(t, "ts/model_groups.test.ts", "modelGroupPools")
-	runBunTest(t, "ts/workflows_page.test.ts", "model token chips")
+	runBunTest(t, "ts/workflows_editor.test.ts", "model token chips")
 }
 
 func TestWorkflowHostAPIErrorsAreJSON(t *testing.T) {

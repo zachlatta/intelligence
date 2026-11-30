@@ -1,7 +1,8 @@
 // The file viewer: a file link in the thread opens the file, read on the session's host through
 // /api/grimm/sessions/{id}/read-file and the commands table.
 
-import { $, api, el, errMsg, esc, formatBytes, parseLineRange, renderCodeLines, safeRawBlobType, sql } from "./dom";
+import { requestGrimmReadFile } from "../api/grimm";
+import { $, el, errMsg, esc, formatBytes, parseLineRange, renderCodeLines, safeRawBlobType, sql } from "./dom";
 import { S, knownNames, md, toast } from "./state";
 import type { GrimmReadFileResult } from "./types";
 
@@ -95,7 +96,7 @@ export async function openFileViewer(filePath: string, hash: string): Promise<vo
   const dlLink = $<HTMLAnchorElement>("#g-file-dl", modal);
   if (!body) return;
   try {
-    const req = await api("POST", `/api/grimm/sessions/${encodeURIComponent(S.id)}/read-file`, { path: filePath });
+    const req = await requestGrimmReadFile(S.id, filePath);
     if (seq !== fileReqSeq || !document.body.contains(modal)) return;
     const cmdId = typeof req.commandId === "string" ? req.commandId : "";
     if (!cmdId || !/^[0-9a-f-]{36}$/.test(cmdId)) throw new Error("unexpected response from server");

@@ -1,0 +1,184 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { installDom, loadTSModule, tick, type DomEnv } from "./testutil/dom.ts";
+
+let dom: DomEnv | undefined;
+let origSetTimeout: typeof setTimeout;
+let origClearTimeout: typeof clearTimeout;
+let origSetInterval: typeof setInterval;
+
+afterEach(async () => {
+  if (origSetTimeout) globalThis.setTimeout = origSetTimeout;
+  if (origClearTimeout) globalThis.clearTimeout = origClearTimeout;
+  if (origSetInterval) globalThis.setInterval = origSetInterval;
+  if (dom) {
+    await dom.cleanup();
+    dom = undefined;
+  }
+});
+
+describe("proposals.ts", () => {
+  for (const initialPending of ["true", "false"] as const) {
+    test(`thread refresh preserves draft and pauses when hidden or idle (pending=${initialPending})`, async () => {
+      origSetTimeout = globalThis.setTimeout;
+      origClearTimeout = globalThis.clearTimeout;
+      origSetInterval = globalThis.setInterval;
+
+      dom = installDom({
+        url: "https://example.com/workflow-proposals/demo",
+        html: `<body>
+          <main data-proposal-id="demo">
+            <p id="error"></p>
+            <section id="discussion">
+              <div id="proposal-thread" data-pending="${initialPending}"><p>Question</p></div>
+              <p id="thread-update"></p>
+              <form id="proposal-comment">
+                <textarea id="comment-text"></textarea>
+                <button type="submit">Ask</button>
+                <p id="comment-error"></p>
+              </form>
+            </section>
+          </main>
+        </body>`,
+      });
+
+      const form = dom.document.getElementById("proposal-comment") as unknown as HTMLFormElement;
+      const text = dom.document.getElementById("comment-text") as unknown as HTMLTextAreaElement;
+      const button = form.querySelector("button") as unknown as HTMLButtonElement;
+      const errEl = dom.document.getElementById("comment-error") as unknown as HTMLElement;
+      text.value = "An unfinished follow-up";
+
+      let timerFn: (() => unknown) | null = null;
+      globalThis.setTimeout = ((fn: () => unknown, ms?: number) => {
+        if (ms === 4000) {
+          expect(timerFn).toBeNull();
+          timerFn = fn;
+          return 1 as unknown as ReturnType<typeof setTimeout>;
+        }
+        return origSetTimeout(fn, ms);
+      }) as typeof setTimeout;
+      // The thread refreshes on a single 4-second timeout only while an answer is pending, never on
+      // an unconditional interval.
+      globalThis.setInterval = (() => {
+        throw new Error("unconditional polling interval");
+      }) as unknown as typeof setInterval;
+      globalThis.clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
+        if (id === (1 as unknown as ReturnType<typeof setTimeout>)) timerFn = null;
+        else origClearTimeout(id);
+      }) as typeof clearTimeout;
+
+      let hidden = false;
+      Object.defineProperty(dom.document, "hidden", {
+        configurable: true,
+        get: () => hidden,
+      });
+
+      let responsePending = "false";
+      let gets = 0;
+      let posts = 0;
+      let failPost = false;
+      let releaseGet: (() => void) | undefined;
+
+      globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+        if (init?.method === "POST") {
+          posts++;
+          return new Response(failPost ? "Could not dispatch" : "{}", { status: failPost ? 500 : 201 });
+        }
+        gets++;
+        return new Promise<Response>((resolve) => {
+          releaseGet = () =>
+            resolve(
+              new Response(
+                `<html><body><div id="proposal-thread" data-pending="${responsePending}"><p>Automatic answer</p></div></body></html>`,
+                { status: 200 },
+              ),
+            );
+        });
+      }) as typeof fetch;
+
+      loadTSModule("proposals.ts");
+
+      if (initialPending === "true") {
+        errEl.textContent = "An answer is already queued";
+        expect(timerFn).not.toBeNull();
+        const fn = timerFn!;
+        timerFn = null;
+        const poll = fn();
+        await tick();
+        // Triggering visibilitychange while a poll is in flight must not start an overlapping request.
+        document.dispatchEvent(new Event("visibilitychange"));
+        expect(gets).toBe(1);
+        releaseGet!();
+        await poll;
+        expect(dom.document.getElementById("proposal-thread")!.innerHTML).toContain("Automatic answer");
+        expect(timerFn).toBeNull();
+        expect(errEl.textContent).toBe("");
+      } else {
+        expect(timerFn).toBeNull();
+        document.dispatchEvent(new Event("visibilitychange"));
+        expect(gets).toBe(0);
+      }
+
+      expect(text.value).toBe("An unfinished follow-up");
+      expect(dom.document.getElementById("proposal-comment")).toBe(form as unknown as typeof form);
+
+      // Failed dispatch preserves draft and restores controls.
+      failPost = true;
+      await form.onsubmit!({ preventDefault() {}, currentTarget: form } as unknown as SubmitEvent);
+      expect(text.value).toBe("An unfinished follow-up");
+      expect(button.disabled).toBe(false);
+      expect(text.readOnly).toBe(false);
+      expect(errEl.textContent).toBe("Could not dispatch");
+
+      // Post finishing while tab is hidden preserves pending state and resumes on return.
+      failPost = false;
+      responsePending = "true";
+      hidden = true;
+      await form.onsubmit!({ preventDefault() {}, currentTarget: form } as unknown as SubmitEvent);
+      expect((dom.document.getElementById("proposal-thread") as unknown as HTMLElement).dataset.pending).toBe("true");
+      expect(timerFn).toBeNull();
+
+      hidden = false;
+      document.dispatchEvent(new Event("visibilitychange"));
+      await tick();
+      releaseGet!();
+      await tick();
+      expect(text.value).toBe("");
+      expect(posts).toBe(2);
+      expect(errEl.textContent).toBe("");
+      expect(button.disabled).toBe(false);
+      expect(timerFn).not.toBeNull();
+
+      // Hidden tab pauses polling; returning and seeing answered stops polling.
+      hidden = true;
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(timerFn).toBeNull();
+
+      hidden = false;
+      responsePending = "false";
+      document.dispatchEvent(new Event("visibilitychange"));
+      await tick();
+      releaseGet!();
+      await tick();
+      expect(timerFn).toBeNull();
+
+      // Retry answer button error and success.
+      const retryBtn = document.createElement("button");
+      retryBtn.dataset.retryAnswer = "7";
+      document.getElementById("discussion")!.append(retryBtn);
+
+      failPost = true;
+      retryBtn.click();
+      await tick();
+      expect(retryBtn.disabled).toBe(false);
+      expect(errEl.textContent).toBe("Could not dispatch");
+
+      failPost = false;
+      responsePending = "true";
+      retryBtn.click();
+      await tick();
+      releaseGet!();
+      await tick();
+      expect(errEl.textContent).toBe("");
+    });
+  }
+});

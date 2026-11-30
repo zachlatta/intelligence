@@ -139,7 +139,8 @@ func TestProjectMapRoutingEnforcedBeforeRunCreation(t *testing.T) {
 
 	// Editor HTML exposes deterministic map mode + Git tree verification UI.
 	editorRec := call(t, h, http.MethodGet, "/workflows/"+wfID, "", nil)
-	if editorRec.Code != http.StatusOK || !strings.Contains(editorRec.Body.String(), "Git tree verification (optional)") {
+	if editorRec.Code != http.StatusOK || !strings.Contains(editorRec.Body.String(), `src="/workflows_editor.js"`) ||
+		!strings.Contains(string(workflowsEditorJS), "Git tree verification (optional)") {
 		t.Fatalf("GET workflow editor = %d (missing Git tree verification UI)", editorRec.Code)
 	}
 

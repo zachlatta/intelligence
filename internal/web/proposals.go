@@ -52,10 +52,7 @@ func (a *app) decideProposal(action string) func(viewer) http.HandlerFunc {
 	return func(v viewer) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "no-store")
-			var body struct {
-				Reason  string                            `json:"reason,omitempty"`
-				Secrets []workflow.LaunchSecretSubmission `json:"secrets,omitempty"`
-			}
+			var body decideProposalRequest
 			if !decodeJSON(w, r, &body) {
 				return
 			}
@@ -74,7 +71,7 @@ func (a *app) decideProposal(action string) func(viewer) http.HandlerFunc {
 				return
 			}
 			a.notifyGrimmProposal(r.Context(), r.PathValue("id"))
-			writeJSON(w, map[string]string{"decision": action})
+			writeJSON(w, decideProposalResponse{Decision: action})
 		}
 	}
 }

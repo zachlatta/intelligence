@@ -8,6 +8,8 @@
 // (POST /api/login-incidents/{id}/resolve) for when the host's meter cannot tell that it works again. On the Plans page it also fills the
 // history of interrupted agents (#login-history) from agent_interruptions.
 
+import { querySQLRowsOrNull, resolveLoginIncident } from "./api/client";
+
 interface LoginAlert {
   kind: string;
   incident_id: string | number | null;
@@ -29,12 +31,7 @@ interface LoginAlert {
   stuck: number;
 }
 
-const sql = async (query: string): Promise<any[][] | null> => {
-  const r = await fetch("/api/sql", { method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ query }) });
-  if (!r.ok) return null; // signed out, or the database is away: show nothing
-  return (await r.json()).rows;
-};
+const sql = (query: string): Promise<any[][] | null> => querySQLRowsOrNull(query);
 
 const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] => {
   const e = document.createElement(tag);
@@ -106,11 +103,13 @@ function note(a: LoginAlert): HTMLDivElement {
     fixed.title = "You signed it in again: resume what waited for it";
     fixed.addEventListener("click", async () => {
       fixed.disabled = true;
-      const r = await fetch("/api/login-incidents/" + encodeURIComponent(incidentId) + "/resolve", { method: "POST",
-        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ note: "marked fixed from " + location.pathname }) });
-      if (r.ok) { box.remove(); return; }
-      fixed.disabled = false;
-      fixed.textContent = "Mark fixed (failed, try again)";
+      try {
+        await resolveLoginIncident(incidentId, "marked fixed from " + location.pathname);
+        box.remove();
+      } catch {
+        fixed.disabled = false;
+        fixed.textContent = "Mark fixed (failed, try again)";
+      }
     });
     box.append(fixed);
   }

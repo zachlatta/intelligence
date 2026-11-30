@@ -134,7 +134,8 @@ func TestSessionCreationMetadataIsReadableViaSQL(t *testing.T) {
 	}
 	login := call(t, h, http.MethodGet, landing.Header().Get("Location"), "", nil)
 	if !strings.Contains(login.Body.String(), `data-next="`+run+`?key=private"`) ||
-		!strings.Contains(login.Body.String(), `next: form.dataset.next.split(/[?#]/, 1)[0]`) {
+		!strings.Contains(login.Body.String(), `src="/account.js"`) ||
+		!strings.Contains(string(accountJS), `next: next.split(/[?#]/, 1)[0]`) {
 		t.Fatal("login form should send the path from the return-to redirect")
 	}
 	var cookies []*http.Cookie

@@ -1,4 +1,97 @@
 (() => {
+  // internal/web/ts/api/client.ts
+  class APIError extends Error {
+    status;
+    statusText;
+    body;
+    constructor(message, status, statusText, body) {
+      super(message);
+      this.name = "APIError";
+      this.status = status;
+      this.statusText = statusText;
+      this.body = body;
+    }
+  }
+  async function fetchJSON(method, path, body, opts = {}) {
+    const headers = {};
+    const init = { method, headers };
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(body);
+    }
+    if (opts.keepalive !== undefined)
+      init.keepalive = opts.keepalive;
+    if (opts.credentials !== undefined)
+      init.credentials = opts.credentials;
+    if (opts.signal !== undefined)
+      init.signal = opts.signal;
+    const r = await fetch(path, init);
+    if (r.status === 401 && opts.redirectOnUnauthorized) {
+      if (location.pathname !== "/login") {
+        location.href = "/login?next=" + encodeURIComponent(location.pathname);
+      }
+      throw new APIError("signed out", 401, r.statusText ?? "", null);
+    }
+    let rawText = "";
+    let parsed = undefined;
+    if (r.status !== 204) {
+      if (typeof r.text === "function") {
+        rawText = await r.text();
+        if (rawText) {
+          try {
+            parsed = JSON.parse(rawText);
+          } catch {
+            parsed = { error: rawText };
+          }
+        }
+      } else if (typeof r.json === "function") {
+        try {
+          parsed = await r.json();
+        } catch {
+          parsed = undefined;
+        }
+      }
+    }
+    if (!r.ok) {
+      const obj = parsed && typeof parsed === "object" ? parsed : null;
+      const msg = obj && typeof obj.error === "string" && obj.error || obj && typeof obj.message === "string" && obj.message || rawText || `${r.status} ${r.statusText ?? ""}`.trim();
+      throw new APIError(msg, r.status, r.statusText ?? "", parsed ?? rawText);
+    }
+    return parsed === undefined ? {} : parsed;
+  }
+  async function querySQL(query, opts = {}) {
+    const req = opts.limit !== undefined ? { query, limit: opts.limit } : { query };
+    return fetchJSON("POST", "/api/sql", req, {
+      signal: opts.signal,
+      redirectOnUnauthorized: opts.redirectOnUnauthorized
+    });
+  }
+  async function querySQLRows(query, opts = {}) {
+    const res = await querySQL(query, opts);
+    return res.rows || [];
+  }
+
+  // internal/web/ts/api/grimm.ts
+  var GRIMM_OPTS = { redirectOnUnauthorized: true };
+  async function editGrimmWorkflowRequest(sessionId, proposalId, req) {
+    await fetchJSON("PUT", `/api/grimm/sessions/${encodeURIComponent(sessionId)}/workflow-requests/${encodeURIComponent(proposalId)}`, req, GRIMM_OPTS);
+  }
+  async function dismissGrimmWorkflowPrefill(sessionId, prefillId) {
+    await fetchJSON("POST", `/api/grimm/sessions/${encodeURIComponent(sessionId)}/workflow-prefills/${encodeURIComponent(prefillId)}/dismiss`, {}, GRIMM_OPTS);
+  }
+  async function decideGrimmRunLink(sessionId, linkId, action) {
+    await fetchJSON("POST", `/api/grimm/sessions/${encodeURIComponent(sessionId)}/run-links/${encodeURIComponent(String(linkId))}/${action}`, {}, GRIMM_OPTS);
+  }
+  function decideWorkflowProposal(proposalId, action, req = {}) {
+    return fetchJSON("POST", `/api/workflow-proposals/${encodeURIComponent(proposalId)}/${action}`, req, GRIMM_OPTS);
+  }
+  async function replyToWorkflowRun(runId, req) {
+    await fetchJSON("POST", `/api/workflow-runs/${encodeURIComponent(runId)}/reply`, req, GRIMM_OPTS);
+  }
+  async function submitWorkflowRunSecrets(runId, req) {
+    await fetchJSON("POST", `/api/workflow-runs/${encodeURIComponent(runId)}/secrets`, req, GRIMM_OPTS);
+  }
+
   // internal/web/ts/grimm_runs.ts
   var runsByProposal = new Map;
   var steerItemsByLink = new Map;
@@ -73,35 +166,8 @@
     const parts = s.split("/");
     return parts.length > 2 ? "…/" + parts.slice(-2).join("/") : s;
   }
-  async function requestJSON(method, path, body) {
-    const r = await fetch(path, {
-      method,
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body)
-    });
-    if (r.status === 401) {
-      location.href = "/login?next=" + encodeURIComponent(location.pathname);
-      throw new Error("signed out");
-    }
-    const text = await r.text();
-    let data = {};
-    try {
-      data = text ? JSON.parse(text) : {};
-    } catch (_) {
-      data = { error: text };
-    }
-    if (!r.ok) {
-      const msg = typeof data.error === "string" && data.error || typeof data.message === "string" && data.message || `${r.status} ${r.statusText}`;
-      throw new Error(msg);
-    }
-    return data;
-  }
-  function postJSON(path, body) {
-    return requestJSON("POST", path, body);
-  }
-  async function querySQL(sql) {
-    const data = await postJSON("/api/sql", { query: sql });
-    return Array.isArray(data.rows) ? data.rows : [];
+  function querySQL2(sql) {
+    return querySQLRows(sql, { redirectOnUnauthorized: true });
   }
   function loadHostCatalog() {
     if (hostCatalog)
@@ -113,8 +179,8 @@
       const reposByHost = new Map;
       try {
         const [hRows, rRows] = await Promise.all([
-          querySQL("SELECT name FROM host_status ORDER BY name"),
-          querySQL("SELECT host, directory FROM host_repositories ORDER BY host, directory")
+          querySQL2("SELECT name FROM host_status ORDER BY name"),
+          querySQL2("SELECT host, directory FROM host_repositories ORDER BY host, directory")
         ]);
         for (const row of hRows) {
           const h = Array.isArray(row) ? row[0] : row?.name;
@@ -354,7 +420,7 @@
         if (!pfid)
           return;
         try {
-          await postJSON(`/api/grimm/sessions/${encodeURIComponent(sessionID())}/workflow-prefills/${encodeURIComponent(pfid)}/dismiss`, {});
+          await dismissGrimmWorkflowPrefill(sessionID(), pfid);
           if (r.ask_prefill && r.ask_prefill.id === pfid)
             r.ask_prefill = null;
         } catch (e) {
@@ -393,13 +459,13 @@
             rerender();
             return;
           }
-          secrets.push({ id: inp.dataset.secretId, value: val });
+          secrets.push({ id: inp.dataset.secretId || "", value: val });
         }
         const note = replyArea ? replyArea.value.trim() : "";
         const cur = replyState.get(key) || { draft: note, touched: true, prefillId: "", sending: false, error: "" };
         replyState.set(key, { ...cur, draft: note, sending: true, error: "" });
         try {
-          await postJSON(`/api/workflow-runs/${encodeURIComponent(runId)}/secrets`, { secrets, text: note, approve });
+          await submitWorkflowRunSecrets(runId, { secrets, text: note, approve });
           for (const inp of inputs)
             inp.value = "";
           replyState.delete(key);
@@ -429,7 +495,7 @@
         replyState.set(key, { ...cur, draft: val, sending: true, error: "" });
         rerender();
         try {
-          await postJSON(`/api/workflow-runs/${encodeURIComponent(runId)}/reply`, { text: val, approve });
+          await replyToWorkflowRun(runId, { text: val, approve });
           replyState.delete(key);
         } catch (e) {
           replyState.set(key, { ...cur, draft: val, sending: false, error: errMsg(e) });
@@ -783,7 +849,7 @@
         denyState.delete(scopeKey);
         rerender();
         try {
-          await postJSON(`/api/workflow-proposals/${encodeURIComponent(pid)}/approve`, {});
+          await decideWorkflowProposal(pid, "approve", {});
         } catch (e) {
           editState.set(scopeKey, { open: false, actionError: errMsg(e) });
         } finally {
@@ -823,7 +889,7 @@
         denyState.set(scopeKey, { open: true, reason, sending: true, error: "" });
         rerender();
         try {
-          await postJSON(`/api/workflow-proposals/${encodeURIComponent(pid)}/reject`, reason ? { reason } : {});
+          await decideWorkflowProposal(pid, "reject", reason ? { reason } : {});
           denyState.delete(scopeKey);
         } catch (e) {
           denyState.set(scopeKey, { open: true, reason, sending: false, error: errMsg(e) });
@@ -869,7 +935,7 @@
           host: pf.host || host
         };
         try {
-          await requestJSON("PUT", `/api/grimm/sessions/${encodeURIComponent(sessionID())}/workflow-requests/${encodeURIComponent(pid)}`, payload);
+          await editGrimmWorkflowRequest(sessionID(), pid, payload);
           const cur = runsByProposal.get(pid);
           if (cur) {
             cur.summary = payload.summary;
@@ -895,7 +961,7 @@ ${payload.input}` : payload.input;
         if (!pfid)
           return;
         try {
-          await postJSON(`/api/grimm/sessions/${encodeURIComponent(sessionID())}/workflow-prefills/${encodeURIComponent(pfid)}/dismiss`, {});
+          await dismissGrimmWorkflowPrefill(sessionID(), pfid);
           const cur = runsByProposal.get(pid);
           if (cur && cur.proposal_prefill && cur.proposal_prefill.id === pfid)
             cur.proposal_prefill = null;
@@ -945,7 +1011,7 @@ ${payload.input}` : payload.input;
         editState.set(scopeKey, { open: true, summary: nextSummary, input: nextInput, repo: nextRepo, host: nextHost, saving: true, error: "" });
         rerender();
         try {
-          await requestJSON("PUT", `/api/grimm/sessions/${encodeURIComponent(sessionID())}/workflow-requests/${encodeURIComponent(pid)}`, {
+          await editGrimmWorkflowRequest(sessionID(), pid, {
             summary: nextSummary,
             input: nextInput,
             repo: nextRepo,
@@ -999,7 +1065,7 @@ ${nextInput}` : nextInput;
       steerState.set(scopeKey, { busy: action });
       rerender();
       try {
-        await postJSON(`/api/grimm/sessions/${encodeURIComponent(sessionID())}/run-links/${encodeURIComponent(linkId)}/${action}`, {});
+        await decideGrimmRunLink(sessionID(), linkId, action);
         steerState.delete(scopeKey);
       } catch (e) {
         steerState.set(scopeKey, { error: errMsg(e) });

@@ -10,40 +10,28 @@ import (
 
 func TestResumeButtonWorksAfterRunsTableRefresh(t *testing.T) {
 	t.Parallel()
-	runBunTest(t, "ts/workflows_page.test.ts", "Resume button added by a runs-table refresh")
+	runBunTest(t, "ts/workflows_list.test.ts", "resume button")
 }
 
-// Execute the actual run template script, rather than an editor or list fragment.
+// Verify the run template wires data-run-id and /workflows_run.js, and exercise the script under Bun.
 func TestRunPageResumeIsWiredAfterRefresh(t *testing.T) {
 	t.Parallel()
 	rec := httptest.NewRecorder()
-	if err := workflowsTmpl.ExecuteTemplate(rec, "run", map[string]any{"Version": "test", "Run": runRow{ID: "run-1", Title: "Sample", Status: workflow.Stalled, Steps: []workflow.Step{{Title: "Build"}}}, "Now": t0, "Agents": []agentRow{}, "Steps": []stepView{}, "Events": []runEvent{}}); err != nil {
+	if err := workflowsTmpl.ExecuteTemplate(rec, "run", map[string]any{
+		"Version": "test",
+		"Run":     runRow{ID: "run-1", Title: "Sample", Status: workflow.Stalled, Steps: []workflow.Step{{Title: "Build"}}},
+		"Now":     t0,
+		"Agents":  []agentRow{},
+		"Steps":   []stepView{},
+		"Events":  []runEvent{},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	page := rec.Body.String()
-	var script string
-	for rest := page; ; {
-		_, body, ok := strings.Cut(rest, "<script>")
-		if !ok {
-			break
+	for _, want := range []string{`data-run-id="run-1"`, `src="/workflows_run.js"`} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("run page missing %s", want)
 		}
-		candidate, tail, ok := strings.Cut(body, "</script>")
-		if !ok {
-			t.Fatal("unterminated script")
-		}
-		if strings.Contains(candidate, "const run =") {
-			script = candidate
-			break
-		}
-		rest = tail
 	}
-	if script == "" {
-		t.Fatal("missing run script")
-	}
-	// The rendered script is the template's with its one action, the run ID, filled in; the Bun test
-	// runs that template script with the ID substituted.
-	if !strings.Contains(script, `const run = "run-1";`) {
-		t.Fatalf("run script does not start from the run ID:\n%.300s", script)
-	}
-	runBunTest(t, "ts/workflows_page.test.ts", "run page wires Resume")
+	runBunTest(t, "ts/workflows_run.test.ts", "")
 }

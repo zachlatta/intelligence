@@ -1,7 +1,8 @@
 // Worker focus: one worker's task, latest reply and bus updates, and its live log streamed from
 // /api/grimm/sessions/{id}/workers/{name}/stream.
 
-import { $, $$, PROVIDER, api, el, errMsg, esc, shortTime } from "./dom";
+import { archiveGrimmWorker, messageGrimmWorker, openGrimmWorkerStream, stopGrimmWorker } from "../api/grimm";
+import { $, $$, PROVIDER, el, errMsg, esc, shortTime } from "./dom";
 import { describeTool } from "./tools";
 import { S, isArchived, isPhone, knownNames, md, root, toast, workerByName } from "./state";
 import { busLi } from "./bus";
@@ -28,28 +29,30 @@ export function openFocus(name: string): void {
   renderFocusHead();
   if (S.focusReconnectTimer) { clearTimeout(S.focusReconnectTimer); S.focusReconnectTimer = null; }
   if (S.focusES) S.focusES.close();
-  const es = new EventSource(`/api/grimm/sessions/${S.id}/workers/${encodeURIComponent(name)}/stream`);
-  S.focusES = es;
-  es.onopen = () => { S.focusReconnectDelay = 1000; };
-  es.onerror = () => {
-    if (S.focusES !== es || S.focus !== name) return;
-    if (es.readyState === 2) {
-      const delay = S.focusReconnectDelay;
-      S.focusReconnectDelay = Math.min(S.focusReconnectDelay * 2, 15000);
-      if (S.focusReconnectTimer) clearTimeout(S.focusReconnectTimer);
-      S.focusReconnectTimer = setTimeout(() => {
-        S.focusReconnectTimer = null;
-        if (S.focus === name) openFocus(name);
-      }, delay);
-    }
-  };
-  es.addEventListener("worker", (e) => { S.focusWorker = JSON.parse((e as MessageEvent<string>).data) as GrimmWorker; if (S.focusTab !== "log") renderFocusBody(); });
-  es.addEventListener("entries", (e) => {
-    const d = JSON.parse((e as MessageEvent<string>).data) as { reset?: boolean; items: GrimmLogEntry[] };
-    if (d.reset) S.focusEntries = new Map();
-    for (const x of d.items) S.focusEntries.set(x.seq_start, x);
-    if (S.focusTab === "log") renderFocusBody();
+  const es = openGrimmWorkerStream(S.id, name, {
+    onOpen: () => { S.focusReconnectDelay = 1000; },
+    onError: () => {
+      if (S.focusES !== es || S.focus !== name) return;
+      if (es.readyState === 2) {
+        const delay = S.focusReconnectDelay;
+        S.focusReconnectDelay = Math.min(S.focusReconnectDelay * 2, 15000);
+        if (S.focusReconnectTimer) clearTimeout(S.focusReconnectTimer);
+        S.focusReconnectTimer = setTimeout(() => {
+          S.focusReconnectTimer = null;
+          if (S.focus === name) openFocus(name);
+        }, delay);
+      }
+    },
+    on: {
+      worker: (w) => { S.focusWorker = w; if (S.focusTab !== "log") renderFocusBody(); },
+      entries: (d) => {
+        if (d.reset) S.focusEntries = new Map();
+        for (const x of d.items) S.focusEntries.set(x.seq_start, x);
+        if (S.focusTab === "log") renderFocusBody();
+      },
+    },
   });
+  S.focusES = es;
   const card = document.querySelector<HTMLElement>(`.g-card[data-worker="${CSS.escape(name)}"]`);
   if (card) { card.classList.remove("flash"); void card.offsetWidth; card.classList.add("flash"); }
   if (!matchMedia("(pointer: coarse)").matches) $("#g-focus-input")?.focus({ preventScroll: true });
@@ -172,19 +175,19 @@ export function bindFocus(): void {
     const box = $<HTMLInputElement>("#g-focus-input");
     if (!box) return;
     const v = box.value.trim(); if (!v || !S.focus) return;
-    try { await api("POST", `/api/grimm/sessions/${S.id}/workers/${encodeURIComponent(S.focus)}/message`, { text: v }); box.value = ""; toast(`Sent to ${S.focus}.`); } catch (err) { toast(errMsg(err), true); }
+    try { await messageGrimmWorker(S.id, S.focus, v); box.value = ""; toast(`Sent to ${S.focus}.`); } catch (err) { toast(errMsg(err), true); }
   });
   $("#g-focus-stop")?.addEventListener("click", async () => {
     closeFocusMenu();
     if (!S.focus) return;
-    try { const r = await api("POST", `/api/grimm/sessions/${S.id}/workers/${encodeURIComponent(S.focus)}/stop`, {}); toast(String(r.message ?? "")); } catch (e) { toast(errMsg(e), true); }
+    try { const r = await stopGrimmWorker(S.id, S.focus); toast(r.message ?? ""); } catch (e) { toast(errMsg(e), true); }
   });
   $("#g-focus-archive")?.addEventListener("click", async () => {
     closeFocusMenu();
     const below = S.focus ? liveDescendants(S.focus).length : 0;
     const name = S.focus; if (!name || !confirm(below ? `Archive ${name}? This also archives its ${below} sub-worker${below === 1 ? "" : "s"}. Files stay.` : `Archive ${name}? Its files stay.`)) return;
     toast(`Archiving ${name}…`);
-    try { await api("POST", `/api/grimm/sessions/${S.id}/workers/${encodeURIComponent(name)}/archive`, {}); toast(`Archived ${name}.`); } catch (e) { toast(errMsg(e), true); }
+    try { await archiveGrimmWorker(S.id, name); toast(`Archived ${name}.`); } catch (e) { toast(errMsg(e), true); }
   });
   const focusMoreBtn = $("#g-focus-more-btn"), focusMorePop = $("#g-focus-more-pop"), focusMoreWrap = $("#g-focus-more-wrap");
   if (focusMoreBtn && focusMorePop) {

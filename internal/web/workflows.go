@@ -250,10 +250,7 @@ func (a *app) addRunDependencies(v viewer) http.HandlerFunc {
 // replyToRun: POST /api/workflow-runs/{id}/reply {"text", "approve"}: Zach's answer to the note the run waits on.
 func (a *app) replyToRun(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Text    string `json:"text"`
-			Approve bool   `json:"approve,omitempty"`
-		}
+		var req replyToRunRequest
 		if !decodeJSON(w, r, &req) {
 			return
 		}
@@ -270,11 +267,7 @@ func (a *app) replyToRun(v viewer) http.HandlerFunc {
 func (a *app) submitRunSecrets(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		var req struct {
-			Secrets []workflow.SecretSubmission `json:"secrets"`
-			Text    string                      `json:"text,omitempty"`
-			Approve bool                        `json:"approve,omitempty"`
-		}
+		var req submitRunSecretsRequest
 		if !decodeJSON(w, r, &req) {
 			return
 		}

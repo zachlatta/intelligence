@@ -64,7 +64,7 @@ func TestSchedulesPageListsEverySchedule(t *testing.T) {
 	for _, want := range []string{"host-1", "Nightly &lt;tidy&gt;", `href="/hosts/host-1/schedules/sch-nightly"`,
 		"daily at 02:00", "America/New_York", "every 30m", "paused", "failed", "ping the service",
 		`href="/hosts/host-1/schedules/new"`, `data-kind="pause_schedule"`, `data-kind="resume_schedule"`, "<thead>",
-		`<main class="container page">`, `class="sched-actions"`, `class="table sched-table"`, `data-label="When"`} {
+		`<main class="container page" data-command-sql=`, `class="sched-actions"`, `class="table sched-table"`, `data-label="When"`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("schedules page misses %q", want)
 		}

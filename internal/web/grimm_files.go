@@ -26,9 +26,7 @@ const grimmFileReadTTL = 30 * time.Second
 // over /api/sql.
 func (a *app) grimmReadFile(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Path string `json:"path"`
-		}
+		var req grimmReadFileRequest
 		if !decodeGrimm(w, r, &req) {
 			return
 		}
@@ -37,10 +35,10 @@ func (a *app) grimmReadFile(v viewer) http.HandlerFunc {
 			grimmError(w, err)
 			return
 		}
-		writeJSONStatus(w, http.StatusAccepted, map[string]string{
-			"commandId": cmdID,
-			"path":      cleanPath,
-			"name":      path.Base(cleanPath),
+		writeJSONStatus(w, http.StatusAccepted, grimmReadFileResponse{
+			CommandID: cmdID,
+			Path:      cleanPath,
+			Name:      path.Base(cleanPath),
 		})
 	}
 }

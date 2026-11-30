@@ -1,6 +1,7 @@
 // The start-a-session form (/ with no session).
 
-import { $, PROVIDER, api, errMsg } from "./dom";
+import { createGrimmSession } from "../api/grimm";
+import { $, PROVIDER, errMsg } from "./dom";
 import type { GrimmModelOption } from "./types";
 
 export function bindNew(): void {
@@ -120,12 +121,12 @@ export function bindNew(): void {
       const titleInput = $<HTMLInputElement>("#g-new-title");
       const baseInput = $<HTMLInputElement>("#g-new-base");
       const capInput = $<HTMLInputElement>("#g-new-cap");
-      const r = await api("POST", "/api/grimm/sessions", {
+      const r = await createGrimmSession({
         host: host.value, repo: repo.value.trim(), title: titleInput ? titleInput.value.trim() : "",
         base: baseInput ? baseInput.value.trim() : "", maxWorkers: capInput ? (parseInt(capInput.value, 10) || 0) : 0,
         managerProvider, managerModel, managerThinking, sandbox, sandboxImage,
       });
-      if (typeof r.url === "string") location.href = r.url;
+      if (r.url) location.href = r.url;
     } catch (err) {
       if (errEl) errEl.textContent = errMsg(err);
       if (startBtn) startBtn.disabled = false;

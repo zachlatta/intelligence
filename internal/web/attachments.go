@@ -10,10 +10,7 @@ import (
 
 func (a *app) uploadAttachment(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Name string `json:"name"`
-			Data []byte `json:"data"`
-		}
+		var req uploadAttachmentRequest
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 6<<20))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&req); err != nil {
@@ -38,6 +35,6 @@ func (a *app) uploadAttachment(v viewer) http.HandlerFunc {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(map[string]string{"id": id, "reference": "[attachment:" + id + "]"})
+		_ = json.NewEncoder(w).Encode(uploadAttachmentResponse{ID: id, Reference: "[attachment:" + id + "]"})
 	}
 }

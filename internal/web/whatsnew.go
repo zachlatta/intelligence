@@ -69,9 +69,7 @@ func whatsNewPage(cfg Config, v viewer) http.HandlerFunc {
 // entries. Each must exist; marking one again keeps when it was first seen.
 func (a *app) markWhatsNewSeen(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			IDs []string `json:"ids"`
-		}
+		var body markWhatsNewSeenRequest
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil || len(body.IDs) == 0 || len(body.IDs) > 200 {
 			http.Error(w, `send {"ids": ["<entry id>", ...]}: 1 to 200 ids from whats_new`, http.StatusBadRequest)
 			return

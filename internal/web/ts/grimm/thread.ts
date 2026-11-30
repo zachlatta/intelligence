@@ -7,7 +7,8 @@ import { cleanUpdateBody } from "./markdown";
 import { describeTool, statusHTML } from "./tools";
 import { fleetThreadItems } from "./fleetpanel";
 import { S, chipHTML, isPhone, knownNames, managerWorking, md, toast } from "./state";
-import type { GrimmMessageAttachment, GrimmThreadDelta, GrimmThreadItem } from "./types";
+import type { GrimmThreadDelta } from "../api/types.gen";
+import type { GrimmMessageAttachment, GrimmThreadItem } from "./types";
 
 // ---------- thread ----------
 export const ATTACH = /\[attachment:([0-9a-f-]{36})\]/g;

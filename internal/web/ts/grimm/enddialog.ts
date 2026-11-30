@@ -1,7 +1,9 @@
 // Ending a session: the confirm dialog, which inspects the worktree for uncommitted changes and
 // offers to delete it.
 
-import { $, $$, api, el, errMsg, esc, formatUnifiedDiff, sql } from "./dom";
+import { archiveGrimmSession, requestGrimmWorktreeDiff } from "../api/grimm";
+import type { GrimmWorktreeDiffResponse } from "../api/types.gen";
+import { $, $$, el, errMsg, esc, formatUnifiedDiff, sql } from "./dom";
 import { S, isArchived } from "./state";
 import { closeCapPopover, closePicker, setBarExpanded } from "./header";
 import type { GrimmWorktreeDiffFile } from "./types";
@@ -78,9 +80,9 @@ export async function loadWorktreeDiff(token: number): Promise<void> {
   if (chk) { chk.checked = false; chk.disabled = false; }
 
   setEndWtStatus("checking", "Checking worktree for uncommitted changes…");
-  let req: Record<string, unknown>;
+  let req: GrimmWorktreeDiffResponse;
   try {
-    req = await api("POST", `/api/grimm/sessions/${S.id}/worktree-diff`, {});
+    req = await requestGrimmWorktreeDiff(S.id);
   } catch (e) {
     if (token !== endCheckToken) return;
     setEndWtStatus("warn", `Could not inspect worktree: ${errMsg(e)}. You can still end the session.`);
@@ -178,8 +180,8 @@ export async function confirmEndSession(): Promise<void> {
   if (cancelBtn) cancelBtn.disabled = true;
   if (chk) chk.disabled = true;
   try {
-    const r = await api("POST", `/api/grimm/sessions/${S.id}/archive`, { deleteWorktree: !!(chk && chk.checked) });
-    location.href = (typeof r.nextUrl === "string" && r.nextUrl) || "/";
+    const r = await archiveGrimmSession(S.id, { deleteWorktree: !!(chk && chk.checked) });
+    location.href = r.nextUrl || "/";
   } catch (e) {
     if (err) err.textContent = errMsg(e);
     endingSession = false;

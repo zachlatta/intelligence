@@ -247,29 +247,39 @@ func TestEveryTaskEntryPointOffersDictation(t *testing.T) {
 	t.Parallel()
 	entries := []struct {
 		name, path string
-		wiring     []string // the box the button dictates into, and how it sends
-		absent     []string // what the page must not do
+		script     string   // page script tag that wires dictation
+		bundle     []byte   // bundled JS that holds the wiring
+		pageWant   []string // markup/CSS expected in the rendered HTML
+		jsWant     []string // wiring expected in the bundled JS
+		absent     []string // what the page and bundle must not do
 	}{
-		{"workflow task", "/workflows", []string{`<textarea id="task"`, `text: document.getElementById("task")`,
-			`send: () => submit.click()`, `#task-dictation .dictation`, `.composer .task-actions[hidden] { display: none; }`}, nil},
-		{"workflow run", "/workflows/{id}", []string{`<textarea id="s-input"`, `text: document.getElementById("s-input")`,
-			`send: () => form.requestSubmit(start)`, `active: () => dlg.open`, `onstart: clearWarning`,
-			`dlg.addEventListener("toggle", clearWarning)`, `error.textContent = ""; error.hidden = true;`}, nil},
-		{"new agent", newAgentPath, []string{`id="spawn"`, `text: form.prompt`}, nil},
-		{"new workspace", "/hosts/host-1/workspaces/new", []string{`id="spawn"`, `text: form.prompt`}, nil},
-		{"new schedule", "/hosts/host-1/schedules/new", []string{`id="schedule"`, `text: form.prompt`,
-			`send: () => form.requestSubmit()`}, nil},
+		{"workflow task", "/workflows", `src="/workflows_list.js"`, workflowsListJS,
+			[]string{`<textarea id="task"`, `#task-dictation .dictation`, `.composer .task-actions[hidden] { display: none; }`},
+			[]string{`text: taskText`, `send: () => taskSubmit.click()`}, nil},
+		{"workflow run", "/workflows/{id}", `src="/workflows_editor.js"`, workflowsEditorJS,
+			[]string{`<textarea id="s-input"`},
+			[]string{`text: sInput`, `send: () => startForm.requestSubmit(start)`, `active: () => startDlg.open`,
+				`onstart: clearWarning`, `startDlg.addEventListener("toggle", clearWarning)`, `error.textContent = "";`}, nil},
+		{"new agent", newAgentPath, `src="/spawn.js"`, spawnJS,
+			[]string{`id="spawn"`}, []string{`text: promptEl`}, nil},
+		{"new workspace", "/hosts/host-1/workspaces/new", `src="/spawn.js"`, spawnJS,
+			[]string{`id="spawn"`}, []string{`text: promptEl`}, nil},
+		{"new schedule", "/hosts/host-1/schedules/new", `src="/schedules.js"`, schedulesJS,
+			[]string{`id="schedule"`}, []string{`text: promptEl`, `send: () => form.requestSubmit()`}, nil},
 		// editing a schedule, dictation only puts words in the prompt: saving stays a click on Save,
 		// even when the prompt was cleared first
-		{"schedule edit", "/hosts/host-1/schedules/sch-nightly", []string{`id="edit"`, `text: edit.prompt`,
-			`insertOnly: true`}, []string{`send: () => edit.requestSubmit()`}},
-		{"reply to a waiting run", "/workflow-runs/{run}", []string{`<textarea id="reply"`, `text: reply`,
-			`send: () => send.click()`, `active: () => reply.isConnected`, `.reply-host .side[hidden] { display: none; }`,
-			`reply.classList.contains("listening")`,
-			// the bar takes its own row under the reply, so a phone keeps the reply's width while dictating
-			`.reply-host { display: flex; flex-wrap: wrap;`, `.reply-host .dictation { flex: 1 1 100%;`}, nil},
-		{"proposal question", "/workflow-proposals/{proposal}", []string{`<textarea id="comment-text"`,
-			`text: document.getElementById("comment-text")`, `send: () => form.requestSubmit()`}, nil},
+		{"schedule edit", "/hosts/host-1/schedules/sch-nightly", `src="/schedules.js"`, schedulesJS,
+			[]string{`id="edit"`}, []string{`text: edit.elements.namedItem("prompt")`, `insertOnly: true`},
+			[]string{`send: () => edit.requestSubmit()`}},
+		{"reply to a waiting run", "/workflow-runs/{run}", `src="/workflows_run.js"`, workflowsRunJS,
+			[]string{`<textarea id="reply"`, `.reply-host .side[hidden] { display: none; }`,
+				// the bar takes its own row under the reply, so a phone keeps the reply's width while dictating
+				`.reply-host { display: flex; flex-wrap: wrap;`, `.reply-host .dictation { flex: 1 1 100%;`},
+			[]string{`text: reply`, `send: () => send.click()`, `active: () => reply.isConnected`,
+				`reply.classList.contains("listening")`}, nil},
+		{"proposal question", "/workflow-proposals/{proposal}", `src="/proposals.js"`, proposalsJS,
+			[]string{`<textarea id="comment-text"`},
+			[]string{`text: document.getElementById("comment-text")`, `send: () => commentForm.requestSubmit()`}, nil},
 	}
 	for _, key := range []string{"k", ""} {
 		d := dbtest.New(t)
@@ -297,16 +307,22 @@ func TestEveryTaskEntryPointOffersDictation(t *testing.T) {
 				}
 				continue
 			}
-			want := append([]string{`data-dictation="/api/dictation/token"`, `id="dictate"`, `src="/dictation.js"`,
-				`mic: document.getElementById("dictate")`}, e.wiring...)
+			pageWant := append([]string{`data-dictation="/api/dictation/token"`, `id="dictate"`, `src="/dictation.js"`, e.script}, e.pageWant...)
+			jsWant := append([]string{`mic: document.getElementById("dictate")`}, e.jsWant...)
+			js := string(e.bundle)
 			for _, w := range e.absent {
-				if strings.Contains(page, w) {
+				if strings.Contains(page, w) || strings.Contains(js, w) {
 					t.Errorf("%s has %s", e.name, w)
 				}
 			}
-			for _, w := range want {
+			for _, w := range pageWant {
 				if !strings.Contains(page, w) {
 					t.Errorf("%s misses %s", e.name, w)
+				}
+			}
+			for _, w := range jsWant {
+				if !strings.Contains(js, w) {
+					t.Errorf("%s bundle misses %s", e.name, w)
 				}
 			}
 			// a form's bar stands in for its .form-actions row and takes its spacing from ui.css's

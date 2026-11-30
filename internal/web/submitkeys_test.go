@@ -54,10 +54,13 @@ func TestTextBoxesOutsideAFormNameTheirSendButton(t *testing.T) {
 		t.Error("the new task box should send with #submit-task")
 	}
 	ed := get(t, h, "/workflows/"+wf, nil).Body.String()
-	for _, want := range []string{`<main class="container page" data-submit="#save">`, `<div class="card" data-submit="#json-apply">`} {
+	for _, want := range []string{`<main class="container page" data-submit="#save">`, `src="/workflows_editor.js"`} {
 		if !strings.Contains(ed, want) {
 			t.Errorf("the editor misses %q", want)
 		}
+	}
+	if !strings.Contains(string(workflowsEditorJS), `<div class="card" data-submit="#json-apply">`) {
+		t.Error("workflows_editor.js misses JSON apply data-submit")
 	}
 	email, err := os.ReadFile("email.html")
 	if err != nil {

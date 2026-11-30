@@ -1,4 +1,4 @@
-.PHONY: test test-suite test-full test-pkg lint preflight hooks run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web
+.PHONY: test test-suite test-full test-pkg lint preflight hooks run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web gen-web-types
 
 # Canonical Go test flags shared across test-suite, test-full, test-pkg, and lint so Go's test
 # cache hits consistently across targets and worktrees (-trimpath). go vet runs right before go
@@ -87,6 +87,9 @@ build-web:
 check-web-dist:
 	@command -v bun >/dev/null || { echo "check-web-dist needs Bun: https://bun.sh"; exit 1; }
 	bun scripts/build-web.mjs --check
+
+gen-web-types:
+	go test ./internal/web -run '^TestAPITypesGen$$' -update-api-types
 
 test-web: node_modules/.installed
 	@command -v bun >/dev/null || { echo "test-web needs Bun: https://bun.sh"; exit 1; }

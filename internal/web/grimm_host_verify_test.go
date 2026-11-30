@@ -109,7 +109,10 @@ func TestVerifyGrimmHostBadgeSitsBesideThePicker(t *testing.T) {
 // `hosts`, and no timer in ts/grimm/hosts.ts fetches (its 10-second timer only re-renders ages).
 func TestVerifyGrimmHostsUIDoesNotPoll(t *testing.T) {
 	t.Parallel()
-	if js := readWebFile(t, "dist/grimm.js"); !strings.Contains(js, `addEventListener("hosts"`) {
+	js := readWebFile(t, "dist/grimm.js")
+	listensDirectly := strings.Contains(js, `addEventListener("hosts"`)
+	listensTyped := strings.Contains(js, "addEventListener(") && strings.Contains(js, `"hosts"`) && strings.Contains(js, "hostsUpdate(")
+	if !listensDirectly && !listensTyped {
 		t.Error("grimm.js does not listen to the stream's hosts event")
 	}
 	src := readWebFile(t, "ts/grimm/hosts.ts")
