@@ -342,8 +342,9 @@ func (e *Engine) moveRunHost(ctx context.Context, tx pgx.Tx, r run, to, kind, re
 	}
 	now := e.Now()
 	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET host = $2, host_chosen = $3, estimated_memory_bytes = $4, moved_at = $5,
-		host_moves = host_moves + 1, replaced_at = CASE WHEN $6 THEN $5 ELSE replaced_at END, queue_reason = '', updated_at = $5
-		WHERE id = $1`, r.ID, to, to != r.Def.Host, est, now, kind == "replace"); err != nil {
+		host_moves = host_moves + 1, replaced_at = CASE WHEN $6 THEN $5 ELSE replaced_at END, queue_reason = '', updated_at = $5,
+		estimated_memory_source = $7
+		WHERE id = $1`, r.ID, to, to != r.Def.Host, est.Bytes, now, kind == "replace", est.Source); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO workflow_run_host_moves (run_id, account_id, at, from_host, to_host, kind, reason)

@@ -87,7 +87,7 @@ func (e *Engine) retryStart(ctx context.Context, tx pgx.Tx, r run, c fleet.Comma
 		// must not sit in starting for hours, nor start beyond the host's capacity.
 		var why, admitReason string
 		if ready {
-			if why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.Repo, r.EstimatedMemory, false); err != nil {
+			if why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.Repo, r.estimate(), false); err != nil {
 				return true, msg, err
 			}
 			if why == "" {

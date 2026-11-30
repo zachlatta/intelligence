@@ -1664,10 +1664,20 @@ fix drops the estimate after three clean runs even when a high fix run remains i
 while 1-2 light runs cannot drop a genuinely heavy repository's estimate and sparse histories
 (< 5 runs) keep p85. Even sparse histories interpolate p85
 rather than taking the maximum plus another margin. `workflow_run_memory` sums each run's
-recorded agents in each minute before taking its peak. Within the account and host, admission
-tries these histories in order: the workflow in this repository over fourteen days, the same over
-ninety days, the workflow across repositories over fourteen then ninety days, and the repository
-across workflows over fourteen then ninety days. Only a run with no such history reserves 4 GiB.
+recorded agents in each minute before taking its peak. Within the account, admission tries these
+histories in order: the workflow in this repository on this host over fourteen days, the same over
+ninety days, the workflow in the same repository on other hosts over fourteen then ninety days,
+then on this host the workflow across repositories over fourteen then ninety days, and the
+repository across workflows over fourteen then ninety days. Only a run with no such history
+reserves 4 GiB. Hosts keep a repository at different paths (`/srv/host-a/work/app` on `host-a`,
+`/srv/host-b/repos/acme/app` on `host-b`), and the server knows only the path, so another host's
+history matches by the repository's directory name (lower-cased, without `.git`); among several
+hosts, the one with the most runs wins, then the larger estimate. A new host's first run of a
+repository then reserves what that repository needs elsewhere, not the 4 GiB fallback.
+`workflow_runs.estimated_memory_source` says where the estimate came from (`from this host's
+history`, `from host-a history`, `from this workflow's other repositories`, `from this
+repository's other workflows`, `default: no history`, or the finder's reservation), and a memory
+queue reason names it: `needs ~1.4 GiB for /srv/host-b/repos/acme/app (from host-a history)`.
 A finder reserves 1 GiB until it selects its project, when admission checks the new estimate.
 The fortnight covers less frequent work while ninety-day fallback prevents a quiet repository
 from losing useful evidence after a week. Samples themselves expire after ninety days.

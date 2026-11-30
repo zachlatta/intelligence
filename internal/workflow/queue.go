@@ -383,11 +383,13 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host string) (*cap
 }
 
 // candidate is a run asking for room: its id ("" for one not made yet), when it was made (its
-// place in the queue), its memory estimate and its repository.
+// place in the queue), its memory estimate, where that came from (memoryEstimate.Source; "" if not
+// recorded) and its repository.
 type candidate struct {
 	ID      string
 	Created time.Time
 	Memory  int64
+	Source  string
 	Repo    string
 }
 
@@ -669,6 +671,9 @@ func (c *capacity) memoryNeeds(k candidate, p projection) string {
 	if project == "" {
 		project = "this run"
 	}
+	if k.Source != "" {
+		project += " (" + k.Source + ")"
+	}
 	return fmt.Sprintf("; needs ~%.1f GiB for %s; %.1f GiB free (%.1f GiB held for active runs' starts and peaks)",
 		float64(k.Memory)/(1<<30), project, float64(c.m.MemMin)/(1<<30), (p.starts-p.kStart+p.othersPeak)/(1<<30))
 }
@@ -781,12 +786,12 @@ func heldFor(ahead int, host string, q run) string {
 // roomImmediate checks only the host's non-bypassable guardrails (away/draining, plus any per-host
 // max_concurrent_runs, reserved_memory_bytes, or reserved_cpus overrides) for immediate-priority
 // and started-by-hand runs, and logs the admission decision.
-func (e *Engine) roomImmediate(ctx context.Context, tx pgx.Tx, host, candidateID, repo string, memory int64) (string, error) {
+func (e *Engine) roomImmediate(ctx context.Context, tx pgx.Tx, host, candidateID, repo string, memory memoryEstimate) (string, error) {
 	c, err := e.loadCapacity(ctx, tx, host)
 	if err != nil {
 		return "", err
 	}
-	k := candidate{ID: candidateID, Created: e.Now(), Memory: memory, Repo: repo}
+	k := candidate{ID: candidateID, Created: e.Now(), Memory: memory.Bytes, Source: memory.Source, Repo: repo}
 	reason := c.fitsHard(k)
 	if reason == "" {
 		e.logAdmission(host, candidateID, "admit", "immediate priority", c.overrides.logSummary())
@@ -805,12 +810,12 @@ func (e *Engine) roomImmediate(ctx context.Context, tx pgx.Tx, host, candidateID
 // behind it waiting. resumeQueued=true when an answered waiting run is
 // re-entering at the front of the queue (ahead of all normal queued runs). Exactly one of
 // blockReason and admitReason is non-empty. Call it holding the host's queue lock (lockQueue).
-func (e *Engine) roomDecision(ctx context.Context, tx pgx.Tx, host, candidateID, repo string, memory int64, resumeQueued bool) (blockReason, admitReason string, err error) {
+func (e *Engine) roomDecision(ctx context.Context, tx pgx.Tx, host, candidateID, repo string, memory memoryEstimate, resumeQueued bool) (blockReason, admitReason string, err error) {
 	c, err := e.loadCapacity(ctx, tx, host)
 	if err != nil {
 		return "", "", err
 	}
-	k := candidate{ID: candidateID, Created: e.Now(), Memory: memory, Repo: repo}
+	k := candidate{ID: candidateID, Created: e.Now(), Memory: memory.Bytes, Source: memory.Source, Repo: repo}
 	if candidateID != "" && !resumeQueued {
 		if err := tx.QueryRow(ctx, "SELECT coalesce(resume_queued_at, created_at) FROM workflow_runs WHERE id::text = $1", candidateID).Scan(&k.Created); err != nil {
 			return "", "", err
@@ -850,7 +855,7 @@ func (e *Engine) roomDecision(ctx context.Context, tx pgx.Tx, host, candidateID,
 	for _, i := range ahead {
 		q := queue[i]
 		if q.skipsQueue() {
-			qk := candidate{ID: q.ID, Created: created[i], Memory: q.EstimatedMemory, Repo: q.Repo}
+			qk := candidate{ID: q.ID, Created: created[i], Memory: q.EstimatedMemory, Source: q.EstimatedMemorySource, Repo: q.Repo}
 			if c.fitsHard(qk) == "" {
 				return logDecision(fmt.Sprintf("%s queued on %s ahead of it", runsWord(len(ahead)), host), "")
 			}
@@ -864,7 +869,7 @@ func (e *Engine) roomDecision(ctx context.Context, tx pgx.Tx, host, candidateID,
 				continue // a retry held for its backoff or its host does not hold the queue
 			}
 		}
-		qk := candidate{ID: q.ID, Created: created[i], Memory: q.EstimatedMemory, Repo: q.Repo}
+		qk := candidate{ID: q.ID, Created: created[i], Memory: q.EstimatedMemory, Source: q.EstimatedMemorySource, Repo: q.Repo}
 		if c.fits(qk, false) == "" {
 			return logDecision(fmt.Sprintf("%s queued on %s ahead of it", runsWord(len(ahead)), host), "")
 		}
@@ -964,11 +969,12 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 		if err != nil {
 			return false, err
 		}
-		if est != r.EstimatedMemory {
-			if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET estimated_memory_bytes = $2 WHERE id = $1 AND status = $3", r.ID, est, Queued); err != nil {
+		if est != r.estimate() {
+			if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET estimated_memory_bytes = $2, estimated_memory_source = $4 WHERE id = $1 AND status = $3",
+				r.ID, est.Bytes, Queued, est.Source); err != nil {
 				return false, err
 			}
-			r.EstimatedMemory = est
+			r.EstimatedMemory, r.EstimatedMemorySource = est.Bytes, est.Source
 		}
 	}
 	c, err := e.loadCapacity(ctx, tx, host)
@@ -996,7 +1002,7 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 	passed := 0
 	for i := range queue {
 		r := queue[i]
-		k := candidate{ID: r.ID, Created: created[i], Memory: r.EstimatedMemory, Repo: r.Repo}
+		k := candidate{ID: r.ID, Created: created[i], Memory: r.EstimatedMemory, Source: r.EstimatedMemorySource, Repo: r.Repo}
 		// A queued run started by hand comes first: Start now put it ahead of the queue (it may have
 		// gone back in when it chose its project, before started_by_hand kept it out). Immediate runs
 		// come next, ahead of normal ones. Both still respect per-host hard headroom/concurrency overrides.
@@ -1208,7 +1214,7 @@ func (e *Engine) StartNow(ctx context.Context, account int64, runID string) erro
 		if err != nil {
 			return err
 		}
-		if reason := c.fitsHard(candidate{ID: r.ID, Created: e.Now(), Memory: r.EstimatedMemory, Repo: r.Repo}); reason != "" {
+		if reason := c.fitsHard(candidate{ID: r.ID, Created: e.Now(), Memory: r.EstimatedMemory, Source: r.EstimatedMemorySource, Repo: r.Repo}); reason != "" {
 			e.logAdmission(host, r.ID, "hold", reason, c.overrides.logSummary())
 			return conflict("%s", reason)
 		}

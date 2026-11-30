@@ -647,7 +647,7 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 
 	r.Repo = repo
 	r.ProjectSelected = selected
-	r.EstimatedMemory = estimate
+	r.EstimatedMemory, r.EstimatedMemorySource = estimate.Bytes, estimate.Source
 
 	now := e.Now()
 	status := FindingProject
@@ -655,8 +655,9 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 		status = Queued
 	}
 	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, error = '', queue_reason = $3,
-		repo = $4, project_selected = $5, estimated_memory_bytes = $6, updated_at = $7, admission_reason = $8 WHERE id = $1`,
-		r.ID, status, why, repo, selected, estimate, now, admitReason); err != nil {
+		repo = $4, project_selected = $5, estimated_memory_bytes = $6, updated_at = $7, admission_reason = $8,
+		estimated_memory_source = $9 WHERE id = $1`,
+		r.ID, status, why, repo, selected, estimate.Bytes, now, admitReason, estimate.Source); err != nil {
 		return err
 	}
 	r.Status = status
