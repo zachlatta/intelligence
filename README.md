@@ -2530,7 +2530,8 @@ follows the server both forward and back, so a rollback rolls the hosts back too
 ```sh
 make test       # typecheck, gofmt, go vet, make lint, cached go test -race against warm Postgres
 make test-full  # same as make test with -count=1 (uncached full run)
-make lint       # repo-wide walk checks (hygiene, doc comments, clock formatting, dbtest rules)
+make lint       # repo-wide walk checks (hygiene, doc comments, clock formatting, dbtest rules), then lint-go
+make lint-go    # the Go strictness wall: golangci-lint (.golangci.yml) and nilaway
 make run        # http://localhost:8080 (needs DATABASE_URL and READONLY_DATABASE_URL)
 ```
 
@@ -2558,6 +2559,18 @@ server clock-formatting checks, and `dbtest`'s template/parallel checks) live be
 build tag so editing one package does not bust unrelated packages in `go test ./...`. `make test`
 and CI run them via `make lint` (`LINT_TESTS`), and the Docker image build runs `go test -tags=lint
 -count=1 ./...`.
+
+`make lint-go` is the Go strictness wall, which `make lint`, `make preflight` and CI run. It runs
+golangci-lint v2 with `errcheck`, `exhaustive`, `govet`, `ineffassign`, `staticcheck` (every check
+but the quick fixes) and `unused` (`.golangci.yml`), then nilaway, Uber's nil-dereference checker,
+through `go vet -vettool` on this module's non-test code. Both are pinned in `tools/go.mod` and run
+with `go tool -modfile=tools/go.mod`, so no host installs them: the first run builds them into Go's
+build cache. A finding fails the build. Fix it; where the code is right and the analyzer cannot see
+why, say so on the line (`//nolint:staticcheck // ST1005: Gmail is a name`, `//exhaustive:ignore`
+under a comment giving the reason). nilaway has no line-level ignore: restate the code so the guard
+is explicit. Bump a tool with `go get -modfile=tools/go.mod -tool <module>@<version>`. Warm, the
+wall takes about 2 seconds on a 24-core host; after an exported change in a central package,
+about 15; cold (empty caches, as on a fresh runner), about 35.
 
 Every test in database packages starts with `t.Parallel()`, since each has its own database slot;
 `TestEveryDatabasePackageTestRunsInParallel` (in `internal/dbtest`, run by `make lint`) fails on one
@@ -2652,7 +2665,7 @@ approval before CI runs.
 ### Preflight
 
 ```sh
-make preflight   # the mechanical checks, on origin/main..HEAD and the working tree, in seconds
+make preflight   # the mechanical checks, on origin/main..HEAD and the working tree, then make lint-go
 make hooks       # run its private check as this worktree's commit hooks
 ```
 

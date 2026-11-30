@@ -5,7 +5,8 @@ Read `README.md` first.
 ## Code
 
 - Go, test-first: write the failing test, watch it fail, then make the change.
-- `make test` (typecheck, gofmt, `go vet ./...`, `make lint`, and `go test -race ./...` against
+- `make test` (typecheck, gofmt, `go vet ./...`, `make lint` with the golangci-lint and nilaway wall
+  `make lint-go`, and `go test -race ./...` against
   the warm tmpfs Postgres container, or a one-shot container with `INTELLIGENCE_TEST_PG_EPHEMERAL=1`)
   passes before every commit. Use `make test-full` for an uncached `-count=1` run.
 - Builders and reviewers run heavy suites through the host-wide lease: use `make test` or

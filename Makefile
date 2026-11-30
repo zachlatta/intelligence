@@ -1,4 +1,4 @@
-.PHONY: test test-suite test-full test-pkg lint preflight hooks run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web gen-web-types
+.PHONY: test test-suite test-full test-pkg lint lint-go preflight hooks run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web gen-web-types
 
 # Canonical Go test flags shared across test-suite, test-full, test-pkg, and lint so Go's test
 # cache hits consistently across targets and worktrees (-trimpath). go vet runs right before go
@@ -47,9 +47,24 @@ test-full:
 	scripts/with-test-capacity $(MAKE) test-suite GO_TEST_FLAGS="$(GO_TEST_FLAGS) -count=1"
 
 # Repo-wide lint checks (hygiene scan, tracked/outgoing agent output, doc comments, server clock
-# formatting, dbtest template/parallel checks).
+# formatting, dbtest template/parallel checks), then the Go strictness wall (lint-go).
 lint:
 	$(GO_TEST_ENV) go test -tags=lint $(GO_TEST_FLAGS) -run '$(LINT_TESTS)' ./internal/hygiene ./internal/dbtest
+	@$(MAKE) --no-print-directory lint-go
+
+# The Go strictness wall: golangci-lint (.golangci.yml: errcheck, exhaustive, govet, ineffassign,
+# staticcheck, unused) and nilaway (nil dereferences, through go vet -vettool). Both are pinned in
+# tools/go.mod and built by `go tool` into Go's build cache, so no host needs them installed.
+# nilaway checks this module's non-test code only (-include-pkgs, -exclude-test-files): a nil
+# panic in a test fails that test.
+# Measured on a 24-core host: warm ~1.5s + ~0.7s; after an exported edit in internal/workflow ~14s
+# + ~4s; cold (empty GOCACHE and lint cache, tools built too) ~29s + ~8s.
+GO_TOOL := go tool -modfile=tools/go.mod
+NILAWAY_FLAGS = -include-pkgs=$(shell go list -m) -exclude-test-files
+
+lint-go:
+	$(GO_TOOL) golangci-lint run ./...
+	go vet -vettool="$$($(GO_TOOL) -n nilaway)" $(NILAWAY_FLAGS) ./...
 
 # Run one package's tests with the same canonical flags and warm Postgres so cache entries match.
 test-pkg:
@@ -58,9 +73,11 @@ test-pkg:
 
 # The mechanical checks gates send work back for, in seconds, on the branch's outgoing commits
 # (origin/main..HEAD) and working tree: private strings, a missing What's New entry, migration
-# order and bundle drift (internal/preflight). Run it before handing off.
+# order and bundle drift (internal/preflight), then the Go strictness wall (lint-go: about 2s warm).
+# Run it before handing off. Gates and the commit hooks run scripts/preflight alone.
 preflight:
 	@scripts/preflight
+	@$(MAKE) --no-print-directory lint-go
 
 # Install the commit hooks (.githooks: preflight's private check) in this worktree only. Workflow
 # worktrees get them from the host when they are made.

@@ -16,6 +16,10 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          # tools/go.mod pins golangci-lint and nilaway (make lint-go builds them with go tool).
+          cache-dependency-path: |
+            go.sum
+            tools/go.sum
       # Third-party action pinned by commit (v2.2.0); Bun and TypeScript by exact version and hash.
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
@@ -28,6 +32,9 @@ jobs:
         run: make test-web
       - name: formal state-machine models
         run: go test -race -v -run TestFormalModel ./internal/workflow
+      # Its own step so a lint failure reads as one; make test runs it again from the lint cache.
+      - name: Go strictness wall (golangci-lint, nilaway)
+        run: make lint-go
       - run: make test
   # Secrets anywhere in history, not only in the files internal/hygiene checks.
   secrets:

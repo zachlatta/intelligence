@@ -1,0 +1,57 @@
+# The Go strictness wall (make lint, CI). golangci-lint v2 and nilaway are pinned in tools/go.mod
+# and run through `go tool -modfile=tools/go.mod`, so every host and CI lint with the same build.
+# nilaway is not a golangci-lint linter: make lint runs it with `go vet -vettool`.
+version: "2"
+run:
+  # Lint the code that ships and the tests, with the default build tags plus lint (the repo-wide
+  # hygiene walks in internal/hygiene and internal/dbtest).
+  build-tags:
+    - lint
+linters:
+  default: none
+  enable:
+    - errcheck
+    - exhaustive
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+  settings:
+    errcheck:
+      exclude-functions:
+        - (io.ReadCloser).Close
+        - (*database/sql.DB).Close
+        - (*database/sql.Rows).Close
+        - (*database/sql.Stmt).Close
+        # Drops a WebSocket on teardown or a failed handshake; there is nothing to report to.
+        - (*github.com/coder/websocket.Conn).CloseNow
+    exhaustive:
+      # A default: branch does not count: a new enum value must be handled where it is switched on.
+      default-signifies-exhaustive: false
+    staticcheck:
+      checks:
+        - all
+        # Quick fixes are refactoring suggestions (De Morgan, tagged switch), not defects.
+        - -QF*
+  exclusions:
+    presets:
+      # Package and exported-identifier comment form (ST1000, ST1020, ST1021, ST1022). The repo's
+      # own rule (internal/hygiene TestNoRestatingDocComments) forbids the "Foo is ..." comments
+      # those checks ask for.
+      - comments
+      # Unchecked Close, Flush, os.Remove(All), fmt.Fprint* and os.(Un)Setenv: teardown and
+      # terminal output whose error has no handler. Files the repo writes return f.Close() on the
+      # success path; the flagged Close calls were error-path or read-only teardown.
+      - std-error-handling
+    rules:
+      - path: _test\.go
+        linters:
+          - errcheck
+      # Used only by walk_darwin.go, which a Linux lint run does not build.
+      - path: internal/resources/(proc|darwin)\.go
+        linters:
+          - unused
+        text: darwin
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
