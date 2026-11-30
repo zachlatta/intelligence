@@ -36,25 +36,20 @@ var grimmJS []byte
 //go:embed grimm.css
 var grimmCSS []byte
 
-//go:embed grimm_host.js
-var grimmHostJS []byte
-
-//go:embed grimm_host.css
-var grimmHostCSS []byte
+//go:embed grimm_hosts.css
+var grimmHostsCSS []byte
 
 var (
 	grimmTmpl       = template.Must(template.New("grimm").Funcs(localFuncs).Funcs(template.FuncMap{"short": short}).Parse(grimmHTML + layoutHTML))
 	grimmScript     = asset("grimm.js", "text/javascript; charset=utf-8", grimmJS)
 	grimmStyle      = asset("grimm.css", "text/css; charset=utf-8", grimmCSS)
-	grimmHostScript = asset("grimm_host.js", "text/javascript; charset=utf-8", grimmHostJS)
-	grimmHostStyle  = asset("grimm_host.css", "text/css; charset=utf-8", grimmHostCSS)
+	grimmHostsStyle = asset("grimm_hosts.css", "text/css; charset=utf-8", grimmHostsCSS)
 )
 
 func (a *app) grimmRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /grimm.js", grimmScript)
 	mux.HandleFunc("GET /grimm.css", grimmStyle)
-	mux.HandleFunc("GET /grimm_host.js", grimmHostScript)
-	mux.HandleFunc("GET /grimm_host.css", grimmHostStyle)
+	mux.HandleFunc("GET /grimm_hosts.css", grimmHostsStyle)
 	// The bare path has no page of its own; old notification links and hand-typed links land home.
 	mux.Handle("GET /grimm", http.RedirectHandler("/", http.StatusSeeOther))
 	mux.Handle("GET /grimm/{$}", http.RedirectHandler("/", http.StatusSeeOther))

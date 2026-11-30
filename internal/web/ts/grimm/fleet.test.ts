@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { installDom, type DomEnv } from "../testutil/dom.ts";
-import { buildFleet, fleetHosts, fleetQuota, fleetRunRow, fleetWorkerRow, FleetTimeline, FLEET_MANAGER_KEY } from "./fleet.ts";
+import { buildFleet, fleetQuota, fleetRunRow, fleetWorkerRow, FleetTimeline, FLEET_MANAGER_KEY } from "./fleet.ts";
 import { FleetView } from "./fleetview.ts";
 import type { GrimmSession, GrimmWorker, GrimmWorkflowItem } from "./types.ts";
 
@@ -80,11 +80,7 @@ describe("fleet model", () => {
     expect(tl.get("r:a").map((e) => e.text)).toEqual(["Tracking run a"]);
   });
 
-  test("host strip counts rows per host and carries the session host's reading; quota strip shows the top plans", () => {
-    const groups = buildFleet({ session, workers: [worker("nova")], runs: [run("a")], now: NOW });
-    const hosts = fleetHosts(groups, "demo-host", { host: "demo-host", host_online: true, fresh: true, cpu_avg_pct: 40, mem_used_frac: 0.8 });
-    expect(hosts.map((h) => [h.host, h.active, h.level])).toEqual([["demo-host", 1, "warn"], ["build-host", 1, ""]]);
-    expect(hosts[0]!.detail).toBe("CPU 40% · mem 80%");
+  test("quota strip shows the top plans", () => {
     const q = fleetQuota([
       { provider: "claude", model: "claude-opus-5-5", eligible: true, remaining_pct: 70 },
       { provider: "codex", model: "gpt-5", eligible: true, remaining_pct: 40 },
@@ -97,12 +93,11 @@ describe("fleet model", () => {
 
 describe("FleetView", () => {
   let dom: DomEnv;
-  beforeEach(() => { dom = installDom({ html: `<body><div id="list"></div><div id="hosts"></div><div id="quota"></div><span id="count"></span></body>` }); });
+  beforeEach(() => { dom = installDom({ html: `<body><div id="list"></div><div id="quota"></div><span id="count"></span></body>` }); });
   afterEach(async () => { await dom.cleanup(); });
 
   const view = (): FleetView => new FleetView({
     list: document.getElementById("list") as unknown as HTMLElement,
-    hosts: document.getElementById("hosts") as unknown as HTMLElement,
     quota: document.getElementById("quota") as unknown as HTMLElement,
     count: document.getElementById("count") as unknown as HTMLElement,
   });
@@ -112,7 +107,7 @@ describe("FleetView", () => {
     const v = view();
     const tl = new FleetTimeline();
     const workers = [worker("nova"), worker("lyra"), worker("vega")];
-    const input = { session, workers, runs: [run("a")], quota: [], hostReading: null, events: tl, now: NOW };
+    const input = { session, workers, runs: [run("a")], quota: [], events: tl, now: NOW };
     v.render(input);
     const before = rowNodes();
     const html = new Map([...before].map(([k, n]) => [k, n.innerHTML]));
@@ -131,12 +126,12 @@ describe("FleetView", () => {
     const v = view();
     const tl = new FleetTimeline();
     const workers = Array.from({ length: 100 }, (_, i) => worker("w" + i, { turn_at: new Date(NOW.getTime() - i * 1000).toISOString() }));
-    v.render({ session, workers, runs: [], quota: [], hostReading: null, events: tl, now: NOW });
+    v.render({ session, workers, runs: [], quota: [], events: tl, now: NOW });
     expect(v.rows.stats.created).toBe(101);
     const before = rowNodes();
     const next = workers.map((w) => ({ ...w }));
     next[37] = { ...next[37]!, status: "idle", finished_at: NOW.toISOString() };
-    v.render({ session, workers: next, runs: [], quota: [], hostReading: null, events: tl, now: NOW });
+    v.render({ session, workers: next, runs: [], quota: [], events: tl, now: NOW });
     expect(v.rows.stats.created).toBe(0);
     expect(v.rows.stats.updated).toBe(1);
     const after = rowNodes();
@@ -150,7 +145,7 @@ describe("FleetView", () => {
     const v = view();
     const tl = new FleetTimeline();
     tl.fileUpdate({ item_id: "m1", kind: "update", at: today(13), body: "u", data: {} }, [{ item_id: "m1", wakeup_id: 1, worker: "nova", summary: "first" }]);
-    const input = { session, workers: [worker("nova")], runs: [], quota: [], hostReading: null, events: tl, now: NOW };
+    const input = { session, workers: [worker("nova")], runs: [], quota: [], events: tl, now: NOW };
     v.render(input);
     const det = document.querySelector(".g-fl-row[data-key='w:nova'] details") as unknown as HTMLDetailsElement;
     det.open = true;

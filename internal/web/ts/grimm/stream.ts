@@ -11,6 +11,7 @@ import { addBus, rerenderBus } from "./bus";
 import { fleetSetRuns, renderFleet } from "./fleetpanel";
 import { isSending } from "./composer";
 import { openGrimmSessionStream } from "../api/grimm";
+import { hostsUpdate } from "./hosts";
 import type { GrimmThreadItem } from "./types";
 
 // ---------- the stream ----------
@@ -143,9 +144,14 @@ export function connect(resumeId?: string): void {
         if (window.grimmRuns) window.grimmRuns.update(runs);
         fleetSetRuns(runs);
       },
-      host_resources: (d, lastEventId) => {
+      // The session's hosts (manager, workers, linked runs): the header badge, host chips and sheet.
+      hosts: (d, lastEventId) => {
         track(lastEventId);
-        document.dispatchEvent(new CustomEvent("grimm:host-resources", { detail: d }));
+        hostsUpdate(d);
+      },
+      // The legacy single-host event still arrives; its ids only need tracking.
+      host_resources: (_d, lastEventId) => {
+        track(lastEventId);
       },
     },
   });

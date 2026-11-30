@@ -92,6 +92,7 @@ var apiSSEStreams = []tsSSEStreamSpec{
 			{eventName: "bus", dataType: "GrimmStreamBusEvent"},
 			{eventName: "activity", dataType: "GrimmStreamActivityEvent"},
 			{eventName: "workflow_runs", dataType: "GrimmStreamWorkflowRunsEvent"},
+			{eventName: "hosts", dataType: "GrimmHostsPayload"},
 			{eventName: "host_resources", dataType: "GrimmStreamHostResourcesEvent"},
 		},
 	},
@@ -125,6 +126,7 @@ func generateAPITypesTS() ([]byte, error) {
 	buf.WriteString("import type {\n")
 	buf.WriteString("  GrimmBusMessage,\n")
 	buf.WriteString("  GrimmDirective,\n")
+	buf.WriteString("  GrimmHostsPayload,\n")
 	buf.WriteString("  GrimmLogEntry,\n")
 	buf.WriteString("  GrimmQuotaCandidate,\n")
 	buf.WriteString("  GrimmSession,\n")

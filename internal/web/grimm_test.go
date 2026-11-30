@@ -452,7 +452,7 @@ func TestGrimmPageHasPolishAndInlineCap(t *testing.T) {
 		`id="g-attach-btn"`,
 		`id="g-attach-status"`,
 		`class="g-empty-mark"`,
-		`id="g-host"`,
+		`id="g-mgr-host"`,
 	} {
 		if !strings.Contains(page, want) {
 			t.Errorf("grimm page missing %s", want)

@@ -223,6 +223,7 @@ const GRIMM_SESSION_EVENTS = [
   "bus",
   "activity",
   "workflow_runs",
+  "hosts",
   "host_resources",
 ] as const satisfies readonly (keyof GrimmSessionSSEEventMap)[];
 

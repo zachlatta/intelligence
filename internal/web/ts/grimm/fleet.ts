@@ -6,7 +6,6 @@
 import { PROVIDER, shortModelName } from "./dom";
 import { describeTool } from "./tools";
 import type {
-  GrimmHostRow,
   GrimmQuotaCandidate,
   GrimmSession,
   GrimmThreadItem,
@@ -359,57 +358,7 @@ export class FleetTimeline {
   }
 }
 
-// ---------- host and quota strips ----------
-
-export interface FleetHost {
-  host: string;
-  rows: number;
-  active: number;
-  online: boolean | null;
-  detail: string;
-  level: "ok" | "warn" | "crit" | "off" | "";
-}
-
-function pct(v: number | null | undefined): number | null {
-  return v == null || !Number.isFinite(+v) ? null : +v;
-}
-
-// fleetHosts: each host the fleet runs on, with how many rows run there; the session's host also
-// carries its live resource reading (grimm_host_resources) when one has arrived.
-export function fleetHosts(groups: ReturnType<typeof buildFleet>, sessionHost: string, reading: GrimmHostRow | null): FleetHost[] {
-  const by = new Map<string, FleetHost>();
-  const get = (h: string): FleetHost => {
-    let x = by.get(h);
-    if (!x) { x = { host: h, rows: 0, active: 0, online: null, detail: "", level: "" }; by.set(h, x); }
-    return x;
-  };
-  if (sessionHost) get(sessionHost);
-  for (const g of groups) {
-    for (const r of g.rows) {
-      if (!r.host) continue;
-      const x = get(r.host);
-      x.rows++;
-      if (g.id !== "done" && g.id !== "idle") x.active++;
-    }
-  }
-  if (reading && reading.host && by.has(reading.host)) {
-    const x = get(reading.host);
-    x.online = reading.host_online !== false;
-    if (!x.online) {
-      x.level = "off"; x.detail = "offline";
-    } else if (reading.fresh) {
-      const cpu = pct(reading.cpu_avg_pct);
-      const mem = pct(reading.mem_used_frac);
-      const parts: string[] = [];
-      if (cpu != null) parts.push(`CPU ${cpu.toFixed(0)}%`);
-      if (mem != null) parts.push(`mem ${(mem * 100).toFixed(0)}%`);
-      x.detail = parts.join(" · ");
-      const worst = Math.max(cpu ?? 0, (mem ?? 0) * 100);
-      x.level = worst >= 90 ? "crit" : worst >= 75 ? "warn" : "ok";
-    }
-  }
-  return [...by.values()];
-}
+// ---------- quota strip ----------
 
 export interface FleetQuota {
   label: string;

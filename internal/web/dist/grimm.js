@@ -692,8 +692,7 @@
     beforeCursor: "",
     detached: false,
     jumpingToHash: false,
-    runs: [],
-    hostReading: null
+    runs: []
   };
   function workerByName(name) {
     return S.workers.find((w) => w.name === name);
@@ -1089,52 +1088,6 @@
       return touched;
     }
   }
-  function pct(v) {
-    return v == null || !Number.isFinite(+v) ? null : +v;
-  }
-  function fleetHosts(groups, sessionHost, reading) {
-    const by = new Map;
-    const get = (h) => {
-      let x = by.get(h);
-      if (!x) {
-        x = { host: h, rows: 0, active: 0, online: null, detail: "", level: "" };
-        by.set(h, x);
-      }
-      return x;
-    };
-    if (sessionHost)
-      get(sessionHost);
-    for (const g of groups) {
-      for (const r of g.rows) {
-        if (!r.host)
-          continue;
-        const x = get(r.host);
-        x.rows++;
-        if (g.id !== "done" && g.id !== "idle")
-          x.active++;
-      }
-    }
-    if (reading && reading.host && by.has(reading.host)) {
-      const x = get(reading.host);
-      x.online = reading.host_online !== false;
-      if (!x.online) {
-        x.level = "off";
-        x.detail = "offline";
-      } else if (reading.fresh) {
-        const cpu = pct(reading.cpu_avg_pct);
-        const mem = pct(reading.mem_used_frac);
-        const parts = [];
-        if (cpu != null)
-          parts.push(`CPU ${cpu.toFixed(0)}%`);
-        if (mem != null)
-          parts.push(`mem ${(mem * 100).toFixed(0)}%`);
-        x.detail = parts.join(" · ");
-        const worst = Math.max(cpu ?? 0, (mem ?? 0) * 100);
-        x.level = worst >= 90 ? "crit" : worst >= 75 ? "warn" : "ok";
-      }
-    }
-    return [...by.values()];
-  }
   function fleetQuota(cands, limit = 3) {
     const elig = cands.filter((c) => c.eligible);
     const top = elig.slice(0, limit).map((c, i) => ({
@@ -1251,11 +1204,6 @@
     const d = new Date(iso);
     return Number.isNaN(d.getTime()) ? "" : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   }
-  function fleetHostsHTML(hosts) {
-    if (!hosts.length)
-      return "";
-    return hosts.map((h) => `<span class="g-fl-hostchip${h.level ? " is-" + esc(h.level) : ""}" title="${esc(h.host)}${h.detail ? " · " + esc(h.detail) : ""}">` + `<i></i><code>${esc(h.host)}</code>${h.detail ? `<span class="g-fl-hostd">${esc(h.detail)}</span>` : ""}` + `<span class="g-fl-hostn">${h.active} active</span></span>`).join("");
-  }
   function fleetQuotaHTML(q) {
     if (!q.top.length)
       return `<span class="g-fl-q muted">No eligible plans</span>`;
@@ -1268,7 +1216,6 @@
     rows;
     groups;
     renders = 0;
-    hostsHTML = "";
     quotaHTML = "";
     constructor(els) {
       this.els = els;
@@ -1343,14 +1290,6 @@
         this.els.count.hidden = !active;
         this.els.count.classList.toggle("is-waiting", needs > 0 || failed > 0);
       }
-      if (this.els.hosts) {
-        const html = fleetHostsHTML(fleetHosts(groups, input.session.host || "", input.hostReading));
-        if (html !== this.hostsHTML) {
-          this.els.hosts.innerHTML = html;
-          this.hostsHTML = html;
-        }
-        this.els.hosts.hidden = !html;
-      }
       if (this.els.quota) {
         const html = fleetQuotaHTML(fleetQuota(input.quota));
         if (html !== this.quotaHTML) {
@@ -1382,7 +1321,6 @@
       workers: S.workers,
       runs: S.runs,
       quota: S.quota,
-      hostReading: S.hostReading,
       events: fleetTimeline
     });
   }
@@ -1454,17 +1392,9 @@
       return;
     fleetView = new FleetView({
       list,
-      hosts: $("#g-fleet-hosts"),
       quota: $("#g-fleet-quota"),
       count: $("#g-fleet-count"),
       empty: $("#g-fleet-empty")
-    });
-    document.addEventListener("grimm:host-row", (e) => {
-      const row = e.detail;
-      if (!row || typeof row !== "object")
-        return;
-      S.hostReading = row;
-      renderFleet();
     });
     $("#g-fleet-quota")?.addEventListener("click", (e) => {
       const target = e.target;
@@ -2649,6 +2579,7 @@
     "bus",
     "activity",
     "workflow_runs",
+    "hosts",
     "host_resources"
   ];
   var GRIMM_WORKER_EVENTS = [
@@ -2766,7 +2697,7 @@
       branchEl.textContent = s.branch || "";
     const pickerLabel = $("#g-picker-label");
     if (pickerLabel)
-      pickerLabel.textContent = `${s.title || s.repo}${s.host ? " · " + s.host : ""}`;
+      pickerLabel.textContent = s.title || s.repo || "";
     const chipEl = $("#g-chip");
     if (chipEl)
       chipEl.title = `${s.repo} on ${s.host}
@@ -3184,16 +3115,6 @@ worktree failed: ` + s.workspace_error : ""}`;
           e.stopPropagation();
           setBarExpanded(false);
           openCapPopover();
-        });
-      }
-      const moreHostBtn = $("#g-more-host");
-      if (moreHostBtn) {
-        moreHostBtn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          setBarExpanded(false);
-          const hb = $("#g-host .g-host-btn");
-          if (hb)
-            hb.click();
         });
       }
       document.addEventListener("click", (e) => {
@@ -4894,6 +4815,363 @@ ${d.text}`))
     });
   }
 
+  // internal/web/ts/grimm/hosts.ts
+  var STATES = new Set(["ok", "near", "full", "unavailable"]);
+  var NO_LIMITS = { cpu_pct: 0, mem_pct: 0, mem_peak_pct: 0, load_per_cpu: 0 };
+  function num(v) {
+    return typeof v === "number" && Number.isFinite(v) ? v : null;
+  }
+  function pct(v) {
+    return v === null ? "–" : `${Math.round(v)}%`;
+  }
+  function gb(bytes) {
+    const b = num(bytes);
+    if (b === null || b < 0)
+      return "–";
+    if (b >= 1024 ** 4)
+      return `${(b / 1024 ** 4).toFixed(2)} TB`;
+    if (b >= 1024 ** 3)
+      return `${(b / 1024 ** 3).toFixed(1)} GB`;
+    if (b >= 1024 ** 2)
+      return `${Math.round(b / 1024 ** 2)} MB`;
+    return `${Math.round(b / 1024)} KB`;
+  }
+  function stateOf(h) {
+    return STATES.has(h.admission_state) ? h.admission_state : "ok";
+  }
+  function flagsOf(h) {
+    return Array.isArray(h.admission_flags) ? h.admission_flags : [];
+  }
+  function ageText(iso, now = Date.now()) {
+    if (!iso)
+      return "no reading";
+    const t = Date.parse(iso);
+    if (!Number.isFinite(t))
+      return "no reading";
+    const s = Math.max(0, Math.floor((now - t) / 1000));
+    if (s < 60)
+      return `${s}s ago`;
+    if (s < 3600)
+      return `${Math.floor(s / 60)}m ago`;
+    if (s < 86400)
+      return `${Math.floor(s / 3600)}h ago`;
+    return `${Math.floor(s / 86400)}d ago`;
+  }
+  function unavailableWhy(h) {
+    const flags = flagsOf(h);
+    if (!h.available) {
+      const a = h.availability && h.availability !== "available" ? h.availability : "offline";
+      if (a === "away")
+        return `${h.host} is away: it is not reporting and runs wait for it to return`;
+      if (a === "returning")
+        return `${h.host} is returning: it reports again but is not yet taking new work`;
+      return `${h.host} is offline`;
+    }
+    if (flags.includes("stale"))
+      return `${h.host} has not reported resources since ${ageText(h.minute)}`;
+    return "";
+  }
+  function unavailableWord(h) {
+    if (!h.available)
+      return h.availability && h.availability !== "available" ? h.availability : "offline";
+    if (flagsOf(h).includes("stale"))
+      return "stale";
+    return "unavailable";
+  }
+  function metric(name, label, flags) {
+    return `<span class="g-hchip-m${flags.includes(name) ? " is-flag" : ""}" data-metric="${name}">${esc(label)}</span>`;
+  }
+  function chipHTML2(h) {
+    const state = stateOf(h);
+    const flags = flagsOf(h);
+    const mgr = h.is_manager ? `<span class="g-hchip-mgr" title="Grimm's manager runs here">mgr</span>` : "";
+    let line2;
+    if (state === "unavailable") {
+      line2 = `<span class="g-hchip-m is-flag">${esc(unavailableWord(h))}</span>`;
+    } else if (!h.has_reading) {
+      line2 = `<span class="g-hchip-m">no reading</span>`;
+    } else {
+      const parts = [
+        metric("cpu", `CPU ${pct(num(h.cpu_avg_pct))}`, flags),
+        metric("mem", `MEM ${pct(num(h.mem_used_pct))}`, flags)
+      ];
+      const ld = num(h.load1_per_cpu);
+      if (ld !== null && ld >= 1)
+        parts.push(metric("load", `LD ${ld.toFixed(1)}`, flags));
+      parts.push(`<span class="g-hchip-m" title="Workflow runs running on ${esc(h.host)}">${h.running_runs || 0}▶</span>`);
+      line2 = parts.join(`<span class="g-hchip-sep" aria-hidden="true">·</span>`);
+    }
+    const q = h.queued_runs > 0 ? `<span class="g-hchip-q" title="${h.queued_runs} queued">Q${h.queued_runs}</span>` : "";
+    return `<button type="button" class="g-hchip" data-host="${esc(h.host)}" data-state="${state}" aria-haspopup="dialog" aria-controls="g-host-sheet" aria-expanded="false" title="${esc(h.host)}: tap for details">` + `<span class="g-hchip-l1"><span class="g-hdot" data-state="${state}" aria-hidden="true"></span><span class="g-hchip-name">${esc(h.host)}</span>${mgr}</span>` + `<span class="g-hchip-l2">${line2}${q}</span></button>`;
+  }
+  function tileLevel(name, value, limit, flags) {
+    if (!flags.includes(name))
+      return "ok";
+    return limit > 0 && value !== null && value >= limit ? "full" : "near";
+  }
+  function bar(fillPct, tickPct, tickTitle) {
+    const w = Math.max(0, Math.min(100, fillPct ?? 0));
+    const tick = tickPct !== null && tickPct > 0 ? `<b class="g-hs-tick" style="left:${Math.round(Math.min(100, tickPct))}%" title="${esc(tickTitle)}"></b>` : "";
+    return `<span class="g-hs-bar"><i style="width:${w.toFixed(0)}%"></i>${tick}</span>`;
+  }
+  function plural(n, one, many = one + "s") {
+    return `${n} ${n === 1 ? one : many}`;
+  }
+  function agePillText(h, now) {
+    const age = h.has_reading ? ageText(h.minute, now) : "no reading";
+    return stateOf(h) === "unavailable" ? `${unavailableWord(h)} · ${age}` : age;
+  }
+  function summaryHTML(h, limits, now) {
+    const state = stateOf(h);
+    const flags = flagsOf(h);
+    const href = `/resources#${encodeURIComponent(h.host)}`;
+    const agePill = `<span class="g-hs-pill g-hs-age" data-state="${state === "unavailable" ? "unavailable" : "ok"}">${esc(agePillText(h, now))}</span>`;
+    const head = `<div class="g-hs-head">` + `<div class="g-hs-title"><span class="g-hdot" data-state="${state}" aria-hidden="true"></span><strong id="g-hs-name">${esc(h.host)}</strong>` + `${h.is_manager ? `<span class="g-hs-pill g-hs-mgr">Manager host</span>` : ""}${agePill}</div>` + `<div class="g-hs-actions"><a class="g-hs-link" href="${href}">Full charts →</a>` + `<button type="button" class="g-icon g-hs-close" aria-label="Close host details" title="Close (Esc)">×</button></div></div>`;
+    let banner = "";
+    if (state === "unavailable") {
+      banner = unavailableWhy(h) || h.queue_head_reason;
+    } else if (state === "full") {
+      banner = h.queue_head_reason || "At its admission limits: new runs queue until it frees up.";
+    }
+    const bannerHTML = banner ? `<p class="g-hs-banner" data-state="${state}" role="status">${esc(banner)}</p>` : "";
+    const cpu = num(h.cpu_avg_pct);
+    const cpuMax = num(h.cpu_max_pct);
+    const mem = num(h.mem_used_pct);
+    const ld = num(h.load1_per_cpu);
+    const memUsed = Math.max(0, (h.mem_total || 0) - (h.mem_available_min || 0));
+    const loadScale = limits.load_per_cpu > 0 ? limits.load_per_cpu * 2 : 2;
+    const loads = [num(h.load1), num(h.load5), num(h.load15)].map((v) => v === null ? "–" : v.toFixed(1)).join(" / ");
+    const tiles = `<div class="g-hs-tiles">` + `<div class="g-hs-tile" data-tile="cpu" data-level="${tileLevel("cpu", cpu, limits.cpu_pct, flags)}">` + `<div class="g-hs-k">CPU${h.cpus ? ` <span>${h.cpus} cores</span>` : ""}</div>` + `<div class="g-hs-v">${pct(cpu)} <span>avg · ${pct(cpuMax)} peak</span></div>` + bar(cpu, limits.cpu_pct || null, `queues at ${limits.cpu_pct}%`) + `</div>` + `<div class="g-hs-tile" data-tile="mem" data-level="${tileLevel("mem", mem, limits.mem_pct, flags)}">` + `<div class="g-hs-k">Memory</div>` + `<div class="g-hs-v">${pct(mem)} <span>${esc(gb(memUsed))} / ${esc(gb(h.mem_total || 0))}</span></div>` + bar(mem, limits.mem_pct || null, `queues at ${limits.mem_pct}%`) + `</div>` + `<div class="g-hs-tile" data-tile="load" data-level="${tileLevel("load", ld, limits.load_per_cpu, flags)}">` + `<div class="g-hs-k">Load <span>1 / 5 / 15m</span></div>` + `<div class="g-hs-v">${ld === null ? "–" : ld.toFixed(2)}<span>/CPU · ${esc(loads)}</span></div>` + bar(ld === null ? null : ld / loadScale * 100, limits.load_per_cpu > 0 ? 50 : null, `queues at ${limits.load_per_cpu}/CPU`) + `</div>` + `<div class="g-hs-tile" data-tile="runs" data-level="${h.queued_runs > 0 ? "full" : "ok"}">` + `<div class="g-hs-k">Runs &amp; queue</div>` + `<div class="g-hs-v g-hs-runs">${h.running_runs || 0} running · ${h.waiting_runs || 0} waiting · ${h.queued_runs || 0} queued</div>` + `<div class="g-hs-sub">this session: ${plural(h.session_workers || 0, "worker")}, ${plural(h.session_running_runs || 0, "run")}, ${h.session_pending_proposals || 0} pending</div></div>` + `</div>`;
+    return head + bannerHTML + tiles;
+  }
+  function detailHTML(d, now) {
+    const queued = Array.isArray(d.queued_list) ? d.queued_list : [];
+    const fses = Array.isArray(d.filesystems) ? d.filesystems : [];
+    const ooms = Array.isArray(d.recent_ooms) ? d.recent_ooms : [];
+    const agents = Array.isArray(d.session_agents) ? d.session_agents : [];
+    const out = [];
+    if (queued.length) {
+      out.push(`<section class="g-hs-sec g-hs-queued"><h3>Queued here</h3>` + queued.map((q) => `<div class="g-hs-row${q.is_session_run ? " is-session" : ""}"><span class="g-hs-pos">#${q.position}</span>` + `<span class="g-hs-qt"><b>${esc(q.title || q.run_id)}</b>${q.is_session_run ? ` <span class="g-hs-pill">this session</span>` : ""}` + `${q.queue_reason ? `<span class="g-hs-sub">${esc(q.queue_reason)}</span>` : ""}</span></div>`).join("") + `</section>`);
+    }
+    const psi = [["CPU", d.psi_cpu_some], ["Mem", d.psi_mem_some], ["I/O", d.psi_io_some]];
+    const psiText = psi.map(([k, v]) => `${k} ${num(v) === null ? "–" : v.toFixed(1) + "%"}`).join(" · ");
+    out.push(`<section class="g-hs-sec"><h3>Disk &amp; pressure</h3>` + (fses.length ? fses.map((f) => {
+      const used = num(f.used_frac) !== null ? f.used_frac * 100 : f.total > 0 ? (f.total - f.available) / f.total * 100 : null;
+      return `<div class="g-hs-row g-hs-fs"><span class="g-hs-mount" title="${esc(f.device || f.mount)}">${esc(f.mount)}${f.fs_type ? ` <i>${esc(f.fs_type)}</i>` : ""}</span>` + `<span class="g-hs-sub">${esc(gb(f.available))} free / ${esc(gb(f.total))}</span><b>${pct(used)}</b></div>`;
+    }).join("") : `<div class="g-hs-sub">No filesystem data.</div>`) + `<div class="g-hs-row"><span>PSI</span><span class="g-hs-sub">${esc(psiText)}</span></div></section>`);
+    out.push(ooms.length ? `<section class="g-hs-sec g-hs-oom"><h3>OOM kills (24h)</h3>` + ooms.map((o) => `<div class="g-hs-row"><span class="mono">${esc(o.comm || "process")} (${esc(o.pid)})</span><span class="g-hs-sub">${esc(gb(o.anon_rss))} · ${esc(ageText(o.at, now))}</span></div>`).join("") + `</section>` : `<section class="g-hs-sec g-hs-oom-ok"><span class="g-hs-sub">0 OOM kills in 24h</span></section>`);
+    out.push(`<section class="g-hs-sec"><h3>This session's agents here <span>(15m)</span></h3>` + (agents.length ? agents.map((a) => `<div class="g-hs-row"><span><b>${esc(a.name)}</b> <span class="g-hs-pill">${esc(a.role)}</span></span>` + `<span class="g-hs-sub">${esc(gb(a.mem_max))} · ${Math.round(a.cpu_seconds || 0)} CPU-s${a.processes_max ? ` · ${a.processes_max}p` : ""}</span></div>`).join("") : `<div class="g-hs-sub">No agent readings in the last 15 minutes.</div>`) + `</section>`);
+    return out.join("");
+  }
+  var mounted = null;
+  function bindHosts(sessionId) {
+    mounted = mountHosts({ sessionId });
+  }
+  function hostsUpdate(p) {
+    if (mounted)
+      mounted.update(p);
+  }
+  function hostsTick() {
+    if (mounted)
+      mounted.tick();
+  }
+  function mountHosts(opts) {
+    const badge = $("#g-mgr-host");
+    const strips = [$("#g-hosts-strip"), $("#g-fleet-hosts")].filter((x) => x !== null);
+    const sheet = $("#g-host-sheet");
+    let payload = null;
+    let openHost = "";
+    let opener = null;
+    let detail = null;
+    let detailFor = "";
+    let detailErr = "";
+    let loading = "";
+    const hosts = () => payload && Array.isArray(payload.hosts) ? payload.hosts : [];
+    const find = (name) => hosts().find((h) => h.host === name);
+    function renderBadge() {
+      if (!badge)
+        return;
+      const mgr = payload ? find(payload.manager_host) ?? hosts().find((h) => h.is_manager) : undefined;
+      if (!mgr) {
+        badge.hidden = true;
+        badge.innerHTML = "";
+        return;
+      }
+      const state = stateOf(mgr);
+      badge.hidden = false;
+      badge.dataset.state = state;
+      badge.dataset.host = mgr.host;
+      badge.setAttribute("aria-haspopup", "dialog");
+      badge.setAttribute("aria-controls", "g-host-sheet");
+      badge.setAttribute("aria-expanded", openHost === mgr.host ? "true" : "false");
+      const metrics = state === "unavailable" ? unavailableWord(mgr) : mgr.has_reading ? `CPU ${pct(num(mgr.cpu_avg_pct))}, memory ${pct(num(mgr.mem_used_pct))}` : "no reading";
+      badge.title = `Manager host ${mgr.host}: ${metrics}${mgr.queued_runs > 0 ? `, ${mgr.queued_runs} queued` : ""}. Tap for details.`;
+      badge.setAttribute("aria-label", badge.title);
+      badge.innerHTML = `<span class="g-hdot" data-state="${state}" aria-hidden="true"></span><span class="g-mh-name">${esc(mgr.host)}</span>` + (mgr.queued_runs > 0 ? `<sup class="g-mh-q">Q${mgr.queued_runs}</sup>` : "");
+    }
+    function renderStrip(strip) {
+      const list = hosts();
+      if (!list.length) {
+        strip.hidden = true;
+        strip.innerHTML = "";
+        return;
+      }
+      const active = document.activeElement;
+      const focused = active && strip.contains(active) ? active.dataset.host || "" : "";
+      const head = strip.id === "g-hosts-strip" ? `<div class="g-panel-head"><h2>Hosts</h2><span class="muted small">${list.length}</span></div>` : "";
+      strip.hidden = false;
+      strip.innerHTML = head + `<div class="g-hosts-list">${list.map(chipHTML2).join("")}</div>`;
+      for (const c of Array.from(strip.querySelectorAll(".g-hchip"))) {
+        c.setAttribute("aria-expanded", c.dataset.host === openHost ? "true" : "false");
+        if (focused && c.dataset.host === focused)
+          c.focus();
+      }
+    }
+    function renderSheet() {
+      if (!sheet)
+        return;
+      const h = openHost ? find(openHost) : undefined;
+      if (!h) {
+        sheet.hidden = true;
+        return;
+      }
+      const now = Date.now();
+      const limits = payload && payload.limits || NO_LIMITS;
+      let det;
+      if (detail && detailFor === h.host)
+        det = detailHTML(detail, now);
+      else if (detailErr)
+        det = `<p class="g-hs-sub">Could not load details: ${esc(detailErr)}</p>`;
+      else
+        det = `<p class="g-hs-sub">Loading details…</p>`;
+      sheet.hidden = false;
+      sheet.dataset.host = h.host;
+      sheet.innerHTML = `<div class="g-hs-panel" role="dialog" aria-modal="false" aria-labelledby="g-hs-name">` + summaryHTML(h, limits, now) + `<div class="g-hs-detail">${det}</div></div>`;
+    }
+    function render() {
+      renderBadge();
+      strips.forEach(renderStrip);
+      renderSheet();
+    }
+    async function loadDetail(name) {
+      if (loading === name)
+        return;
+      loading = name;
+      try {
+        const r = await fetch(`/api/grimm/sessions/${encodeURIComponent(opts.sessionId)}/hosts/${encodeURIComponent(name)}`);
+        const text = await r.text();
+        const body = text ? JSON.parse(text) : null;
+        if (!r.ok || !body)
+          throw new Error(body && body.error || `HTTP ${r.status}`);
+        if (openHost !== name)
+          return;
+        detail = body;
+        detailFor = name;
+        detailErr = "";
+      } catch (e) {
+        if (openHost !== name)
+          return;
+        detailErr = e instanceof Error ? e.message : String(e);
+      } finally {
+        if (loading === name)
+          loading = "";
+      }
+      renderSheet();
+    }
+    function open(name, from) {
+      if (!find(name))
+        return;
+      if (openHost !== name) {
+        detail = null;
+        detailFor = "";
+        detailErr = "";
+      }
+      openHost = name;
+      opener = from ?? null;
+      render();
+      const closeBtn = sheet ? sheet.querySelector(".g-hs-close") : null;
+      if (closeBtn)
+        closeBtn.focus();
+      loadDetail(name);
+    }
+    function close() {
+      if (!openHost)
+        return;
+      openHost = "";
+      detail = null;
+      detailFor = "";
+      detailErr = "";
+      render();
+      if (opener && typeof opener.focus === "function")
+        opener.focus();
+      opener = null;
+    }
+    if (!badge && !strips.length && !sheet) {
+      return { update: () => {}, tick: () => {}, open: () => {}, close: () => {} };
+    }
+    if (badge) {
+      badge.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const name = badge.dataset.host || "";
+        if (openHost === name)
+          close();
+        else
+          open(name, badge);
+      });
+    }
+    for (const strip of strips) {
+      strip.addEventListener("click", (e) => {
+        const t = e.target;
+        const chip = t && typeof t.closest === "function" ? t.closest(".g-hchip") : null;
+        if (!chip || !chip.dataset.host)
+          return;
+        e.stopPropagation();
+        if (openHost === chip.dataset.host)
+          close();
+        else
+          open(chip.dataset.host, chip);
+      });
+    }
+    if (sheet) {
+      sheet.addEventListener("click", (e) => {
+        const t = e.target;
+        if (t === sheet) {
+          close();
+          return;
+        }
+        if (t && typeof t.closest === "function" && t.closest(".g-hs-close"))
+          close();
+      });
+    }
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && openHost) {
+        e.preventDefault();
+        close();
+      }
+    });
+    return {
+      update(p) {
+        const prev = openHost ? JSON.stringify(find(openHost) ?? null) : "";
+        payload = p ?? null;
+        if (openHost && !find(openHost)) {
+          close();
+          return;
+        }
+        render();
+        if (openHost && prev !== JSON.stringify(find(openHost) ?? null))
+          loadDetail(openHost);
+      },
+      tick() {
+        const h = openHost ? find(openHost) : undefined;
+        const pill = h && sheet ? sheet.querySelector(".g-hs-age") : null;
+        if (h && pill)
+          pill.textContent = agePillText(h, Date.now());
+      },
+      open,
+      close
+    };
+  }
+
   // internal/web/ts/grimm/stream.ts
   function scheduleReconnect() {
     if (S.reconnectTimer)
@@ -5043,9 +5321,12 @@ ${d.text}`))
             window.grimmRuns.update(runs);
           fleetSetRuns(runs);
         },
-        host_resources: (d, lastEventId) => {
+        hosts: (d, lastEventId) => {
           track(lastEventId);
-          document.dispatchEvent(new CustomEvent("grimm:host-resources", { detail: d }));
+          hostsUpdate(d);
+        },
+        host_resources: (_d, lastEventId) => {
+          track(lastEventId);
         }
       }
     });
@@ -5388,6 +5669,8 @@ ${d.text}`))
       }
     });
     setInterval(tickTimes, 1000);
+    bindHosts(S.id);
+    setInterval(hostsTick, 1e4);
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "hidden") {
         S.hiddenAt = Date.now();

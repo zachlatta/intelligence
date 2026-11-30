@@ -16,7 +16,8 @@ export function renderSession(): void {
   const repoEl = $("#g-repo"); if (repoEl) repoEl.textContent = s.title || s.repo || "";
   const branchEl = $("#g-branch"); if (branchEl) branchEl.textContent = s.branch || "";
   const pickerLabel = $("#g-picker-label");
-  if (pickerLabel) pickerLabel.textContent = `${s.title || s.repo}${s.host ? " · " + s.host : ""}`;
+  // The host is the #g-mgr-host badge beside the picker, where a long title cannot truncate it.
+  if (pickerLabel) pickerLabel.textContent = s.title || s.repo || "";
   const chipEl = $("#g-chip");
   if (chipEl) chipEl.title = `${s.repo} on ${s.host}\nbranch ${s.branch}${s.workspace_error ? "\nworktree failed: " + s.workspace_error : ""}`;
   const capLiveEl = $("#g-cap-live"); if (capLiveEl) capLiveEl.textContent = String(s.live_workers ?? 0);
@@ -341,15 +342,6 @@ export function bindHeader(): void {
         e.stopPropagation();
         setBarExpanded(false);
         openCapPopover();
-      });
-    }
-    const moreHostBtn = $("#g-more-host");
-    if (moreHostBtn) {
-      moreHostBtn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        setBarExpanded(false);
-        const hb = $("#g-host .g-host-btn");
-        if (hb) hb.click();
       });
     }
     document.addEventListener("click", (e) => {

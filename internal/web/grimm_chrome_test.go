@@ -189,15 +189,15 @@ func TestGrimmPhoneOverflowPopoversNotHiddenByWrapper(t *testing.T) {
 	}
 	mobileCSS := css[idx:]
 
-	// Wrapper containers holding #g-cap-pop and .g-host-card must NOT be display:none on phones.
-	for _, bad := range []string{".g-cap-wrap, .g-bar > .g-host, .g-pill-model { display: none", ".g-cap-wrap { display: none", ".g-host { display: none"} {
+	// The wrapper holding #g-cap-pop must NOT be display:none on phones.
+	for _, bad := range []string{".g-cap-wrap, .g-pill-model { display: none", ".g-cap-wrap { display: none"} {
 		if strings.Contains(mobileCSS, bad) {
 			t.Errorf("phone CSS must not hide popover wrapper with %q", bad)
 		}
 	}
 	for _, want := range []string{
-		".g-bar .g-cap, .g-bar .g-host-btn { display: none; }",
-		".g-bar > .g-cap-wrap, .g-bar > .g-host:not([hidden]) { position: absolute; width: 0; height: 0; }",
+		".g-bar .g-cap { display: none; }",
+		".g-bar > .g-cap-wrap { position: absolute; width: 0; height: 0; }",
 	} {
 		if !strings.Contains(mobileCSS, want) {
 			t.Errorf("phone CSS misses %q", want)
@@ -212,11 +212,6 @@ func TestGrimmPhoneOverflowPopoversNotHiddenByWrapper(t *testing.T) {
 	if !strings.Contains(js, `r.height > 0 ? r.bottom`) {
 		t.Errorf("grimm.js openCapPopover should fall back to .g-bar bottom when #g-cap is hidden")
 	}
-}
-
-func TestGrimmHostMeterTextOnlyAtWarnOrCrit(t *testing.T) {
-	t.Parallel()
-	runBunTest(t, "ts/grimm_host.test.ts", "trigger button shows metric text only at warn or crit")
 }
 
 // TestGrimmChromeBrowser boots a local seeded Intelligence instance with throwaway data and runs

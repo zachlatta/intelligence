@@ -8,7 +8,6 @@ import { renderMarkdown } from "./markdown";
 import type {
   GrimmBusMessage,
   GrimmDirective,
-  GrimmHostRow,
   GrimmLogEntry,
   GrimmQuotaCandidate,
   GrimmSession,
@@ -58,9 +57,8 @@ export interface GrimmState {
   beforeCursor: string;
   detached: boolean;
   jumpingToHash: boolean;
-  // Fleet: the session's linked workflow runs (the workflow_runs event) and its host's latest reading.
+  // Fleet: the session's linked workflow runs (the workflow_runs event). Host readings are hosts.ts's.
   runs: GrimmWorkflowItem[];
-  hostReading: GrimmHostRow | null;
 }
 
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -85,7 +83,7 @@ export const S: GrimmState = {
   mdTimers: new Map(), mdParsedText: new Map(), mdLastAt: new Map(),
   pinned: true, ready: false, gotThread: false, gotState: false, unseen: 0,
   older: false, beforeCursor: "", detached: false, jumpingToHash: false,
-  runs: [], hostReading: null,
+  runs: [],
 };
 
 export function workerByName(name: string | null | undefined): GrimmWorker | undefined {

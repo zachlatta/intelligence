@@ -25,6 +25,7 @@ import { bindComposer, isSending, send, syncComposerState } from "./grimm/compos
 import { closeFileViewer, openFileViewer } from "./grimm/fileviewer";
 import { initGrimmPush, isIOSPhone, isPhoneClient, isStandalonePWA } from "./grimm/push";
 import { connect } from "./grimm/stream";
+import { bindHosts, hostsTick } from "./grimm/hosts";
 import { bindNew } from "./grimm/newsession";
 
 window.grimmMd = md;
@@ -155,6 +156,8 @@ function bindSession(): void {
     if (e.key === "/" && !isArchived() && (document.activeElement === document.body || !document.activeElement)) { e.preventDefault(); input.focus(); }
   });
   setInterval(tickTimes, 1000);
+  bindHosts(S.id);
+  setInterval(hostsTick, 10000);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") {
       S.hiddenAt = Date.now();

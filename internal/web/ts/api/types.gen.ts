@@ -4,6 +4,7 @@
 import type {
   GrimmBusMessage,
   GrimmDirective,
+  GrimmHostsPayload,
   GrimmLogEntry,
   GrimmQuotaCandidate,
   GrimmSession,
@@ -246,6 +247,7 @@ export interface GrimmSessionSSEEventMap {
   bus: GrimmStreamBusEvent;
   activity: GrimmStreamActivityEvent;
   workflow_runs: GrimmStreamWorkflowRunsEvent;
+  hosts: GrimmHostsPayload;
   host_resources: GrimmStreamHostResourcesEvent;
 }
 
@@ -255,6 +257,7 @@ export type GrimmSessionSSEEvent =
   | { type: "bus"; data: GrimmStreamBusEvent; lastEventId: string }
   | { type: "activity"; data: GrimmStreamActivityEvent; lastEventId: string }
   | { type: "workflow_runs"; data: GrimmStreamWorkflowRunsEvent; lastEventId: string }
+  | { type: "hosts"; data: GrimmHostsPayload; lastEventId: string }
   | { type: "host_resources"; data: GrimmStreamHostResourcesEvent; lastEventId: string };
 
 export interface GrimmWorkerSSEEventMap {

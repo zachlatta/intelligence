@@ -1,5 +1,13 @@
 [
   {
+    "id": "grimm-session-hosts",
+    "released": "2026-11-30",
+    "title": "Every host a Grimm session uses, at a glance",
+    "summary": "Grimm's top bar shows the manager's host as a small badge beside the session title, with a dot that turns amber near the workflow admission limits, red when the host is full or has queued runs, and grey when it is away. Fleet on a phone, and the top of the Team column on a wider screen, show a chip for each host the session uses (its manager, workers, linked runs and proposals): CPU, memory, running runs and queued count. Tap a chip or the badge to see why runs queue there, bars marked at the limits, queued runs, disks and this session's agents.",
+    "media": "grimm-session-hosts.gif",
+    "mediaAlt": "Grimm on a phone with throwaway data: the host-1 badge beside a long session title, then the Fleet tab with chips for host-1, build-box (red, Q1), gpu-box (amber) and spare-box, then build-box's sheet with its queue reason, CPU, memory and load bars marked at the limits and its queued run, then the manager host's sheet opened from the badge."
+  },
+  {
     "id": "workflow-map",
     "released": "2026-11-30",
     "title": "Workflow map on Workflows and in Grimm",

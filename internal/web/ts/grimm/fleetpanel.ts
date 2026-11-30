@@ -7,7 +7,7 @@ import { $, sql, sqlText } from "./dom";
 import { FleetTimeline } from "./fleet";
 import { FleetView } from "./fleetview";
 import { S } from "./state";
-import type { GrimmHostRow, GrimmThreadItem, GrimmUpdateSubject, GrimmWorkflowItem } from "./types";
+import type { GrimmThreadItem, GrimmUpdateSubject, GrimmWorkflowItem } from "./types";
 
 export const fleetTimeline = new FleetTimeline();
 let fleetView: FleetView | null = null;
@@ -18,7 +18,7 @@ export function renderFleet(): void {
   if (!fleetView) return;
   fleetView.render({
     session: S.session, workers: S.workers, runs: S.runs, quota: S.quota,
-    hostReading: S.hostReading, events: fleetTimeline,
+    events: fleetTimeline,
   });
 }
 
@@ -85,16 +85,9 @@ export function bindFleet(onQuotaMore: () => void): void {
   if (!list) return;
   fleetView = new FleetView({
     list,
-    hosts: $("#g-fleet-hosts"),
     quota: $("#g-fleet-quota"),
     count: $("#g-fleet-count"),
     empty: $("#g-fleet-empty"),
-  });
-  document.addEventListener("grimm:host-row", (e) => {
-    const row = (e as CustomEvent<GrimmHostRow | null>).detail;
-    if (!row || typeof row !== "object") return;
-    S.hostReading = row;
-    renderFleet();
   });
   $("#g-fleet-quota")?.addEventListener("click", (e) => {
     const target = e.target as Element | null;

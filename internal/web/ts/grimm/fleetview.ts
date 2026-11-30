@@ -1,16 +1,15 @@
-// The Fleet tab's DOM: a host strip and a quota strip on top, then one section per state group with
+// The Fleet tab's DOM: a quota strip on top (the host chips above it are hosts.ts's), then one section per state group with
 // a row per run or worker. Rendering is keyed (KeyedPool): an event that changes one row touches
 // only that row's node; the others keep their nodes, open timelines and listeners.
 
 import { esc, since } from "./dom";
 import { KeyedPool } from "./keyed";
-import { buildFleet, fleetHosts, fleetQuota, fleetRowSig, type FleetGroupId, type FleetHost, type FleetQuota, type FleetRow } from "./fleet";
-import type { GrimmHostRow, GrimmQuotaCandidate, GrimmSession, GrimmWorker, GrimmWorkflowItem } from "./types";
+import { buildFleet, fleetQuota, fleetRowSig, type FleetGroupId, type FleetQuota, type FleetRow } from "./fleet";
+import type { GrimmQuotaCandidate, GrimmSession, GrimmWorker, GrimmWorkflowItem } from "./types";
 import type { FleetTimeline } from "./fleet";
 
 export interface FleetViewEls {
   list: HTMLElement;
-  hosts?: HTMLElement | null;
   quota?: HTMLElement | null;
   count?: HTMLElement | null;
   empty?: HTMLElement | null;
@@ -21,7 +20,6 @@ export interface FleetRenderInput {
   workers: readonly GrimmWorker[];
   runs: readonly GrimmWorkflowItem[];
   quota: readonly GrimmQuotaCandidate[];
-  hostReading: GrimmHostRow | null;
   events: FleetTimeline;
   now?: Date;
 }
@@ -60,13 +58,6 @@ function fleetClock(iso: string): string {
   return Number.isNaN(d.getTime()) ? "" : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
-function fleetHostsHTML(hosts: readonly FleetHost[]): string {
-  if (!hosts.length) return "";
-  return hosts.map((h) => `<span class="g-fl-hostchip${h.level ? " is-" + esc(h.level) : ""}" title="${esc(h.host)}${h.detail ? " · " + esc(h.detail) : ""}">` +
-    `<i></i><code>${esc(h.host)}</code>${h.detail ? `<span class="g-fl-hostd">${esc(h.detail)}</span>` : ""}` +
-    `<span class="g-fl-hostn">${h.active} active</span></span>`).join("");
-}
-
 function fleetQuotaHTML(q: { top: FleetQuota[]; more: number }): string {
   if (!q.top.length) return `<span class="g-fl-q muted">No eligible plans</span>`;
   return q.top.map((p) => `<span class="g-fl-q p-${esc(p.provider)}${p.next ? " next" : ""}"><span class="g-fl-qn">${esc(p.label)}</span>` +
@@ -80,7 +71,6 @@ export class FleetView {
   readonly rows: KeyedPool<FleetRow>;
   readonly groups: KeyedPool<FleetGroupView>;
   renders = 0;
-  private hostsHTML = "";
   private quotaHTML = "";
 
   constructor(els: FleetViewEls) {
@@ -146,11 +136,6 @@ export class FleetView {
       if (this.els.count.textContent !== text) this.els.count.textContent = text;
       this.els.count.hidden = !active;
       this.els.count.classList.toggle("is-waiting", needs > 0 || failed > 0);
-    }
-    if (this.els.hosts) {
-      const html = fleetHostsHTML(fleetHosts(groups, input.session.host || "", input.hostReading));
-      if (html !== this.hostsHTML) { this.els.hosts.innerHTML = html; this.hostsHTML = html; }
-      this.els.hosts.hidden = !html;
     }
     if (this.els.quota) {
       const html = fleetQuotaHTML(fleetQuota(input.quota));
