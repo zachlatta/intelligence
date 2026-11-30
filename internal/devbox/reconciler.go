@@ -105,12 +105,18 @@ type Reconciler struct {
 	BoxSpendCapUSD   float64       // default DefaultBoxSpendCapUSD ($2.50)
 	IdleTimeout      time.Duration // default DefaultIdleTimeout (1 h)
 	HardLifetime     time.Duration // default DefaultHardLifetime (8 h)
-	WipeTimeout      time.Duration // default DefaultWipeTimeout (120 s)
-	OrphanEvery      time.Duration // default OrphanEvery (10 min)
-	Now              func() time.Time
+	// WipeTimeout is the wipe budget: after it (or at the hard cap) a teardown records
+	// crypto_erase_only and cancels. Default: the provider's WipeBudget (a Robot wipe needs
+	// minutes), else DefaultWipeTimeout (120 s). Hard-cap teardowns start one budget early.
+	WipeTimeout time.Duration
+	JobWait     time.Duration // how long a tick waits for its wipe jobs (default 5 s)
+	OrphanEvery time.Duration // default OrphanEvery (10 min)
+	Now         func() time.Time
 
 	mu              sync.Mutex
 	lastOrphanSweep time.Time
+	jobs            map[string]*reconcileJob // running wipe jobs, by provider/id
+	runCtx          context.Context          // Run's context: jobs end with it
 }
 
 func (r *Reconciler) now() time.Time {
@@ -148,13 +154,6 @@ func (r *Reconciler) hardLifetime() time.Duration {
 	return DefaultHardLifetime
 }
 
-func (r *Reconciler) wipeTimeout() time.Duration {
-	if r.WipeTimeout > 0 {
-		return r.WipeTimeout
-	}
-	return DefaultWipeTimeout
-}
-
 func (r *Reconciler) orphanEvery() time.Duration {
 	if r.OrphanEvery > 0 {
 		return r.OrphanEvery
@@ -164,6 +163,9 @@ func (r *Reconciler) orphanEvery() time.Duration {
 
 // Run ticks every 30 s until ctx is canceled.
 func (r *Reconciler) Run(ctx context.Context) {
+	r.mu.Lock()
+	r.runCtx = ctx
+	r.mu.Unlock()
 	tick := time.NewTicker(Every)
 	defer tick.Stop()
 	for {
@@ -442,18 +444,16 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 		}
 	}
 
-	// Phase 2: restart-safe teardown (wiping -> deleting -> deleted).
+	// Phase 2: restart-safe teardown (wiping -> deleting -> deleted), each wipe in its own job.
 	if err := r.processTeardowns(ctx, now); err != nil {
 		return err
 	}
 
 	// Phase 3: 10-minute orphan sweep.
 	if r.shouldSweepOrphans(now) {
-		orphanPushes, err := r.sweepOrphans(ctx, now)
-		if err != nil {
+		if err := r.sweepOrphans(ctx, now); err != nil {
 			return err
 		}
-		pushes = append(pushes, orphanPushes...)
 		r.markOrphanSwept(now)
 	}
 
@@ -545,7 +545,8 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 			runsToEnd = append(runsToEnd, ended...)
 			continue
 		}
-		if !now.Before(inst.hardExpiresAt) {
+		// The hard-cap teardown starts one wipe budget early, so the box is cancelled by the cap.
+		if !now.Before(inst.hardExpiresAt.Add(-r.wipeBudget(r.Providers[inst.provider]))) {
 			ended, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "hard_lifetime", true, now)
 			if err != nil {
 				return nil, nil, err
@@ -735,98 +736,6 @@ func (r *Reconciler) checkMonthlyBudgetAlertsTx(ctx context.Context, tx pgx.Tx, 
 	return pushes, nil
 }
 
-func (r *Reconciler) processTeardowns(ctx context.Context, now time.Time) error {
-	rows, err := r.DB.Query(ctx, `SELECT id, account_id, host_name, provider, provider_instance_id, state,
-		hard_expires_at, wiping_started_at, wipe_method, wipe_verified_at
-		FROM devbox_instances
-		WHERE state IN ('wiping', 'deleting')
-		ORDER BY created_at`)
-	if err != nil {
-		return err
-	}
-	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (teardownRow, error) {
-		var v teardownRow
-		return v, row.Scan(&v.id, &v.accountID, &v.hostName, &v.provider, &v.providerInstanceID, &v.state,
-			&v.hardExpiresAt, &v.wipingStartedAt, &v.wipeMethod, &v.wipeVerifiedAt)
-	})
-	if err != nil {
-		return err
-	}
-
-	wipeBudget := r.wipeTimeout()
-	for _, item := range items {
-		prov := r.Providers[item.provider]
-		if item.providerInstanceID == "" {
-			if _, err := r.markDeleted(ctx, item.id, item.hostName, now); err != nil {
-				return err
-			}
-			continue
-		}
-		if prov == nil {
-			_, _ = r.DB.Exec(ctx, `UPDATE devbox_instances SET last_error = $2 WHERE id = $1`,
-				item.id, fmt.Sprintf("unknown provider %q", item.provider))
-			continue
-		}
-
-		// Step 1: Wipe and durably record wipe_method + wipe_verified_at BEFORE Delete.
-		if item.state == "wiping" {
-			var method string
-			var verifiedAt time.Time
-			res, werr := prov.Wipe(ctx, item.providerInstanceID)
-			if werr != nil {
-				budgetExhausted := item.wipingStartedAt != nil && !now.Before(item.wipingStartedAt.Add(wipeBudget))
-				atHardCap := !now.Before(item.hardExpiresAt)
-				if !budgetExhausted && !atHardCap {
-					_, _ = r.DB.Exec(ctx, `UPDATE devbox_instances SET last_error = $2 WHERE id = $1`,
-						item.id, werr.Error())
-					continue
-				}
-				// Wipe budget (120 s) exhausted or hard cap reached: fall back to crypto_erase_only
-				// so billing never leaks past the spend or lifetime cap (design §4.8).
-				method = WipeCryptoEraseOnly
-				verifiedAt = now
-			} else {
-				verifiedAt = res.VerifiedAt
-				if verifiedAt.IsZero() {
-					verifiedAt = now
-				}
-				method = res.Method
-				if method == "" {
-					method = WipeCryptoEraseOnly
-				}
-			}
-			recorded, err := r.recordWipe(ctx, item.id, method, verifiedAt)
-			if err != nil {
-				return err
-			}
-			if !recorded {
-				// Lock was held by another transaction or row already transitioned: never call Delete
-				// without a committed wipe record.
-				continue
-			}
-			item.state = "deleting"
-			item.wipeMethod = method
-			item.wipeVerifiedAt = &verifiedAt
-		}
-
-		// Step 2: Delete at provider (only with a committed wipe record), then revoke host_keys and mark deleted.
-		if item.state == "deleting" {
-			if item.wipeMethod == "" || item.wipeVerifiedAt == nil {
-				continue
-			}
-			if derr := prov.Delete(ctx, item.providerInstanceID); derr != nil {
-				_, _ = r.DB.Exec(ctx, `UPDATE devbox_instances SET last_error = $2 WHERE id = $1`,
-					item.id, derr.Error())
-				continue
-			}
-			if _, err := r.markDeleted(ctx, item.id, item.hostName, now); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
 func (r *Reconciler) recordWipe(ctx context.Context, id, method string, verifiedAt time.Time) (bool, error) {
 	var recorded bool
 	err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
@@ -913,14 +822,26 @@ func (r *Reconciler) markOrphanSwept(now time.Time) {
 	r.lastOrphanSweep = now
 }
 
-func (r *Reconciler) sweepOrphans(ctx context.Context, now time.Time) ([]pushItem, error) {
+// SweepOrphansNow runs the orphan sweep immediately (outside its 10-minute schedule). Each
+// orphan's job sends its own alert when it has cancelled the server.
+func (r *Reconciler) SweepOrphansNow(ctx context.Context) error {
+	now := r.now()
+	if err := r.sweepOrphans(ctx, now); err != nil {
+		return err
+	}
+	r.markOrphanSwept(now)
+	return nil
+}
+
+func (r *Reconciler) sweepOrphans(ctx context.Context, now time.Time) error {
 	names := make([]string, 0, len(r.Providers))
 	for name := range r.Providers {
 		names = append(names, name)
 	}
 	sort.Strings(names)
 
-	var pushes []pushItem
+	var started []*reconcileJob
+	base := r.jobBase(ctx)
 	for _, provName := range names {
 		prov := r.Providers[provName]
 		active, err := prov.ListActive(ctx)
@@ -931,6 +852,10 @@ func (r *Reconciler) sweepOrphans(ctx context.Context, now time.Time) ([]pushIte
 		for _, pi := range active {
 			if !pi.Managed {
 				continue
+			}
+			key := jobKey(provName, pi.ProviderInstanceID)
+			if r.runningJob(key) != nil {
+				continue // its teardown or sweep wipe is underway
 			}
 			var (
 				rowID         string
@@ -957,7 +882,7 @@ func (r *Reconciler) sweepOrphans(ctx context.Context, now time.Time) ([]pushIte
 					WHERE provider = $1 AND state IN ('provisioning', 'bootstrapping') AND created_at > $3
 					  AND (provider_instance_id = '' OR ($2 <> '' AND host_name = $2)))`,
 					provName, pi.HostName, now.Add(-ProvisionTimeout(provName))).Scan(&inFlight); err != nil {
-					return nil, err
+					return err
 				}
 				if inFlight {
 					continue
@@ -969,7 +894,7 @@ func (r *Reconciler) sweepOrphans(ctx context.Context, now time.Time) ([]pushIte
 				isOrphan = true
 				orphanKind = "untracked at database"
 			case err != nil:
-				return nil, err
+				return err
 			case state == "deleted" || state == "failed":
 				isOrphan = true
 				orphanKind = "still active after " + state
@@ -981,78 +906,25 @@ func (r *Reconciler) sweepOrphans(ctx context.Context, now time.Time) ([]pushIte
 				continue
 			}
 
-			// Best-effort wipe before deleting; for tracked rows, durably record wipe (or crypto_erase_only fallback) before Delete.
-			if !hasRow || wipeAt == nil {
-				res, werr := prov.Wipe(ctx, pi.ProviderInstanceID)
-				if hasRow {
-					method := WipeCryptoEraseOnly
-					vAt := now
-					if werr == nil {
-						if res.Method != "" {
-							method = res.Method
-						}
-						if !res.VerifiedAt.IsZero() {
-							vAt = res.VerifiedAt
-						}
-					}
-					recorded, rerr := r.recordOrphanWipe(ctx, rowID, method, vAt)
-					if rerr != nil {
-						return nil, rerr
-					}
-					if !recorded {
-						continue
-					}
-				}
+			// Wipe (best effort, within the budget), record, cancel and alert in a background
+			// job: a Robot wipe takes minutes, longer than a tick.
+			o := orphanJob{provName: provName, providerID: pi.ProviderInstanceID, hostName: hostName,
+				orphanKind: orphanKind, hasRow: hasRow, needsWipe: !hasRow || wipeAt == nil,
+				rowID: rowID, state: state, accountID: accountID}
+			if o.hostName == "" {
+				o.hostName = pi.HostName
 			}
-
-			if derr := prov.Delete(ctx, pi.ProviderInstanceID); derr != nil {
-				log.Printf("devbox orphan delete %s/%s: %v", provName, pi.ProviderInstanceID, derr)
-				continue
-			}
-			if hasRow && state != "deleted" {
-				if err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
-					var locked bool
-					if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, LockKey).Scan(&locked); err != nil || !locked {
-						return err
-					}
-					if _, err := tx.Exec(ctx, `DELETE FROM host_keys WHERE host = $1`, hostName); err != nil {
-						return err
-					}
-					if _, err := tx.Exec(ctx, `UPDATE hosts SET draining = true WHERE name = $1`, hostName); err != nil {
-						return err
-					}
-					_, err := tx.Exec(ctx, `UPDATE devbox_instances
-						SET state = 'deleted', deleted_at = $2,
-						    delete_reason = CASE WHEN delete_reason = '' THEN 'orphan' ELSE delete_reason END
-						WHERE id = $1`, rowID, now)
-					return err
-				}); err != nil {
-					return nil, err
-				}
-			}
-
-			alertAcct := accountID
-			if alertAcct == 0 {
-				alertAcct = r.AlertAccountID
-			}
-			if alertAcct > 0 {
-				label := pi.HostName
-				if label == "" {
-					label = pi.ProviderInstanceID
-				}
-				pushes = append(pushes, pushItem{
-					accountID: alertAcct,
-					msg: webpush.Message{
-						Title: fmt.Sprintf("Orphan devbox %s swept", label),
-						Body:  fmt.Sprintf("Deleted %s/%s (%s).", provName, pi.ProviderInstanceID, orphanKind),
-						URL:   "/resources",
-						Tag:   "devbox-orphan-" + pi.ProviderInstanceID,
-					},
-				})
+			p := prov
+			j, ok := r.startJob(base, key, r.wipeBudget(prov), func(jctx context.Context) {
+				r.runOrphanJob(jctx, base, p, o)
+			})
+			if ok {
+				started = append(started, j)
 			}
 		}
 	}
-	return pushes, nil
+	r.awaitJobs(ctx, started)
+	return nil
 }
 
 func (r *Reconciler) sendPushes(ctx context.Context, pushes []pushItem) {

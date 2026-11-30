@@ -978,7 +978,8 @@ func TestDeleteNeverRunsWithoutCommittedWipeRecord(t *testing.T) {
 		return nil
 	})
 
-	now = t0.Add(8 * time.Hour)
+	// The hard-cap teardown starts one wipe budget (120 s here) before the cap.
+	now = t0.Add(8*time.Hour - time.Minute)
 	if err := rec.Reconcile(ctx); err != nil {
 		t.Fatal(err)
 	}

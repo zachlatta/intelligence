@@ -212,8 +212,16 @@ from the environment (`DEVBOXES_ROBOT_USER`, `DEVBOXES_ROBOT_PASSWORD`, `DEVBOXE
   names `nvme_crypto`, `nvme_user` or `blkdiscard`. The wipe takes minutes, longer than one
   reconcile tick, so it runs on its own context: a call that times out returns `ErrWipeInProgress`
   and the next call collects the same run. A cancelled or unknown server is `crypto_erase_only`.
-  Set the reconciler's `WipeTimeout` above a Rescue boot (several minutes) for Robot, or the
-  reconciler falls back to `crypto_erase_only` first.
+  Its budget is `WipeBudget`: the wipe job's own timeout (`WipeTimeout`, default 20 min), which
+  the reconciler uses in place of its 120 s default.
+- **The reconciler runs each wipe as a background job** on its own context, at most one per
+  server, shared by teardowns and orphan sweeps, so a wipe never shares a tick's 25 s and Rescue
+  is not re-armed while it runs. When the wipe ends, the job records `wipe_method` and cancels the
+  server on a fresh context. A quick failure with budget left is retried by the next tick. When
+  the budget or the hard cap runs out, the tick cancels the job, which records `crypto_erase_only`
+  and cancels anyway (Delete also stops the Robot wipe). A hard-cap teardown starts one wipe
+  budget before `hard_expires_at`, so the box is cancelled by its cap. A restart loses the jobs;
+  the next tick starts them again from the rows.
 - **Delete** posts `cancellation_date=now`, `reserve_location=false`; an unknown or already
   cancelled server counts as deleted. **ListActive** lists servers that are not cancelled; on the
   dedicated devboxes account every one is managed, so an order that crashed before it was named is

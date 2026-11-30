@@ -97,7 +97,7 @@ type RobotProvider struct {
 	OrderTimeout   time.Duration // order to ready; default 15 min
 	BootTimeout    time.Duration // reset to SSH answering (Rescue or dropbear); default 8 min
 	InstallTimeout time.Duration // the installer run; default 15 min
-	WipeTimeout    time.Duration // one whole wipe job; default 20 min
+	WipeTimeout    time.Duration // one whole wipe job, and its WipeBudget; default DefaultRobotWipeTimeout
 	Now            func() time.Time
 	Logf           func(format string, args ...any)
 
@@ -840,7 +840,7 @@ func (p *RobotProvider) Wipe(ctx context.Context, providerID string) (WipeResult
 	}
 	j := p.wipes[providerID]
 	if j == nil {
-		jctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), orDefault(p.WipeTimeout, 20*time.Minute))
+		jctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.WipeBudget())
 		j = &wipeJob{done: make(chan struct{}), cancel: cancel}
 		p.wipes[providerID] = j
 		go func() {
@@ -1020,4 +1020,15 @@ func RobotProviderFromEnv(getenv func(string) string, x Executor) (*RobotProvide
 		}
 	}
 	return p, nil
+}
+
+// DefaultRobotWipeTimeout bounds one Robot wipe: the hardware reset, the Rescue boot (minutes),
+// then devbox-wipe over every disk.
+const DefaultRobotWipeTimeout = 20 * time.Minute
+
+// WipeBudget is the reconciler's budget for this provider's Wipe (WipeBudgeter): its own wipe
+// job's timeout, so the reconciler falls back to crypto_erase_only only after the whole Rescue
+// wipe could have run, and starts hard-cap teardowns that long before the cap.
+func (p *RobotProvider) WipeBudget() time.Duration {
+	return orDefault(p.WipeTimeout, DefaultRobotWipeTimeout)
 }
