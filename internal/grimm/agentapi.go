@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // Call is one `intelligence grimm ctl|bus` command from an agent on a host. The host's key says
@@ -18,33 +19,34 @@ import (
 // the manager. It is not a wall between one host's agents: each can read the host's key and name
 // another agent, as with `intelligence workflow`. The host's key is the boundary.
 type Call struct {
-	Verb           string   `json:"verb"`
-	Args           []string `json:"args"`
-	Text           string   `json:"text"`                // a message, task or directive (from stdin or --file)
-	Role           string   `json:"role"`                // hire
-	Name           string   `json:"name"`                // hire
-	Provider       string   `json:"provider"`            // hire
-	Model          string   `json:"model,omitempty"`     // hire --model
-	To             string   `json:"to"`                  // bus post
-	Kind           string   `json:"kind"`                // bus post
-	Lines          int      `json:"lines"`               // peek, bus read
-	Timeout        int      `json:"timeout"`             // wait, in seconds
-	Workflow       string   `json:"workflow"`            // workflow request
-	Summary        string   `json:"summary"`             // workflow request; bus post (a result's summary)
-	Artifacts      []string `json:"artifacts,omitempty"` // bus post --artifact PATH[@commit] (repeatable)
-	Host           string   `json:"host"`                // workflow request
-	Replaces       string   `json:"replaces"`            // workflow request --replaces
-	Repo           string   `json:"repo"`                // workflow request --repo
-	Reason         string   `json:"reason"`              // workflow withdraw --reason / cancel --why / steer --reason
-	Since          int64    `json:"since"`               // workflow events --since
-	Agent          string   `json:"agent"`               // workflow peek --agent
-	Note           string   `json:"note"`                // workflow prefill --note
-	Recommend      string   `json:"recommend"`           // workflow prefill --recommend
-	After          []string `json:"after"`               // workflow request --after (repeatable)
-	AfterCondition string   `json:"afterCondition"`      // workflow request --after-condition
-	All            bool     `json:"all,omitempty"`       // workflow list --all
-	Budget         int      `json:"budget,omitempty"`    // hire --budget: hires the new worker's subtree may make
-	Tree           bool     `json:"tree,omitempty"`      // stop --tree: its sub-workers' turns too
+	Verb           string                   `json:"verb"`
+	Args           []string                 `json:"args"`
+	Text           string                   `json:"text"`                  // a message, task or directive (from stdin or --file)
+	Role           string                   `json:"role"`                  // hire
+	Name           string                   `json:"name"`                  // hire
+	Provider       string                   `json:"provider"`              // hire
+	Model          string                   `json:"model,omitempty"`       // hire --model
+	To             string                   `json:"to"`                    // bus post
+	Kind           string                   `json:"kind"`                  // bus post
+	Lines          int                      `json:"lines"`                 // peek, bus read
+	Timeout        int                      `json:"timeout"`               // wait, in seconds
+	Workflow       string                   `json:"workflow"`              // workflow request
+	Summary        string                   `json:"summary"`               // workflow request; bus post (a result's summary)
+	Artifacts      []string                 `json:"artifacts,omitempty"`   // bus post --artifact PATH[@commit] (repeatable)
+	Host           string                   `json:"host"`                  // workflow request
+	Replaces       string                   `json:"replaces"`              // workflow request --replaces
+	Repo           string                   `json:"repo"`                  // workflow request --repo
+	Reason         string                   `json:"reason"`                // workflow withdraw --reason / cancel --why / steer --reason
+	Since          int64                    `json:"since"`                 // workflow events --since
+	Agent          string                   `json:"agent"`                 // workflow peek --agent
+	Note           string                   `json:"note"`                  // workflow prefill --note
+	Recommend      string                   `json:"recommend"`             // workflow prefill --recommend
+	After          []string                 `json:"after"`                 // workflow request --after (repeatable)
+	AfterCondition string                   `json:"afterCondition"`        // workflow request --after-condition
+	SecretSlots    []workflow.SecretRequest `json:"secretSlots,omitempty"` // workflow request --secret-slot / --multiline-secret-slot (metadata only)
+	All            bool                     `json:"all,omitempty"`         // workflow list --all
+	Budget         int                      `json:"budget,omitempty"`      // hire --budget: hires the new worker's subtree may make
+	Tree           bool                     `json:"tree,omitempty"`        // stop --tree: its sub-workers' turns too
 }
 
 // Caller is who an agent call is from.

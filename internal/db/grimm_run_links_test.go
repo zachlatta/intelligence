@@ -74,28 +74,38 @@ func TestRunLinksMigrationUpgradesExistingRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	propose := func(input string) string {
+	// Seed pre-migration proposals and runs directly against the pre-run-links schema so this
+	// migration test does not depend on later schema additions to workflow_proposals or workflow_run_secrets.
+	var stateJSON []byte
+	if err := d.Owner.QueryRow(ctx, `SELECT jsonb_build_object('name', w.name, 'description', w.description,
+		'version', w.version, 'isDefault', w.is_default, 'deleted', w.deleted_at IS NOT NULL, 'definition', v.definition)
+		FROM workflows w JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version WHERE w.id = $1`, wfID).Scan(&stateJSON); err != nil {
+		t.Fatal(err)
+	}
+	insertRun := func(input string) string {
 		t.Helper()
-		id, err := wf.Propose(ctx, 1, "grimm:x:mgr", workflow.ProposalRequest{Operation: "run", WorkflowID: wfID, Input: input, Summary: input})
-		if err != nil {
+		var id string
+		if err := d.Owner.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, repo, project_selected, created_at, updated_at)
+			VALUES (1, $1, 1, 'ann-host', $2, $2, 'queued', '/w', true, now(), now()) RETURNING id::text`, wfID, input).Scan(&id); err != nil {
 			t.Fatal(err)
 		}
 		return id
 	}
-	started := propose("Started request")
-	if err := wf.Decide(ctx, 1, started, "approve"); err != nil {
-		t.Fatal(err)
+	insertProp := func(input, status string, startedRunID *string) string {
+		t.Helper()
+		var id string
+		if err := d.Owner.QueryRow(ctx, `INSERT INTO workflow_proposals (account_id, proposer, operation, workflow_id, summary, before_state, proposed_state, status, created_at, expires_at, input, started_run_id)
+			VALUES (1, 'grimm:x:mgr', 'run', $1, $2, $3, $3, $4, now(), now() + interval '7 days', $2, $5::uuid) RETURNING id::text`,
+			wfID, input, stateJSON, status, startedRunID).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
 	}
-	var startedRun string
-	if err := d.Owner.QueryRow(ctx, `SELECT started_run_id::text FROM workflow_proposals WHERE id = $1`, started).Scan(&startedRun); err != nil || startedRun == "" {
-		t.Fatalf("started run %q: %v", startedRun, err)
-	}
-	pending := propose("Pending request")
-	external := propose("Another session's request")
-	direct, err := wf.StartRun(ctx, 1, wfID, "Started from the board", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	startedRun := insertRun("Started request")
+	started := insertProp("Started request", "applied", &startedRun)
+	pending := insertProp("Pending request", "pending", nil)
+	external := insertProp("Another session's request", "pending", nil)
+	direct := insertRun("Started from the board")
 
 	const (
 		sess  = "11111111-1111-4111-8111-111111111111"
