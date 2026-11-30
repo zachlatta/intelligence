@@ -1,4 +1,4 @@
-// Code generated from probes of GNU coreutils/grep/sed/tar/findutils/diffutils/gzip (Debian) and
+// Measured by probing GNU coreutils/grep/sed/tar/findutils/diffutils/gzip (Debian) and
 // BusyBox 1.37 (the test stage's postgres:18-alpine); TestBusyBoxRejectsEveryOptionPreflightFlags
 // re-checks every entry wherever the tools are BusyBox. Edit by hand: drop an option BusyBox learns.
 

@@ -281,7 +281,7 @@ func scanCommand(words []string) []shellFinding {
 				arg = words[i+1]
 			}
 			if !strings.Contains(arg, "$") && strings.ContainsFunc(arg, func(r rune) bool { return 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' }) {
-				f := finding2(cmd, "-d "+arg, fixDateRelative)
+				f := optionFinding(cmd, "-d "+arg, fixDateRelative)
 				f.why = "BusyBox date -d reads only absolute times, not " + arg
 				out = append(out, f)
 			}
@@ -290,7 +290,7 @@ func scanCommand(words []string) []shellFinding {
 		if cmd == "find" || strings.HasPrefix(w, "--") {
 			name, _, _ := strings.Cut(w, "=")
 			if short, ok := missing[name]; ok {
-				out = append(out, finding2(cmd, name, fixFor(cmd, name, short)))
+				out = append(out, optionFinding(cmd, name, fixFor(cmd, name, short)))
 			}
 			continue
 		}
@@ -301,14 +301,14 @@ func scanCommand(words []string) []shellFinding {
 		for _, c := range letters {
 			opt := "-" + string(c)
 			if _, ok := missing[opt]; ok {
-				out = append(out, finding2(cmd, opt, fixFor(cmd, opt, "")))
+				out = append(out, optionFinding(cmd, opt, fixFor(cmd, opt, "")))
 			}
 		}
 	}
 	return out
 }
 
-func finding2(cmd, opt, fix string) shellFinding {
+func optionFinding(cmd, opt, fix string) shellFinding {
 	return shellFinding{what: cmd + " " + opt, why: fmt.Sprintf("BusyBox %s has no %s", cmd, opt), cmd: cmd, fix: fix}
 }
 
