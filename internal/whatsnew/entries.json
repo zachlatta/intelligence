@@ -5,7 +5,7 @@
     "title": "Attach encrypted secrets when approving or starting a workflow",
     "summary": "You can now supply temporary encrypted secrets at launch on any run proposal (/workflow-proposals/{id}) or manual start form (/workflows New task composer and /workflows/{id} Run modal) via optional slot fields or + Add secret. Grimm can declare slot metadata with repeatable --secret-slot and --multiline-secret-slot on intelligence grimm ctl workflow request. Secrets seal into workflow_run_secrets (source='launch'), inject fetch commands into the orchestrator only, fall back to in-run asks if left blank, never carry over to retries or --after dependents, and wipe on run end or after 7 days.",
     "media": "launch-secrets.png",
-    "mediaAlt": "A local demo of a pending Billing Sync run proposal on build-box showing the Launch secrets box with a filled masked Stripe API key slot, a blank multiline Deploy key slot, an ad-hoc Webhook signing secret row with Multiline and Remove controls, a + Add secret button, and the dynamic Approve & start (2 secrets) button below."
+    "mediaAlt": "A local demo of a pending Billing Sync run proposal on build-box showing the Launch secrets box with a filled masked Stripe API key slot, a blank multiline Deploy key slot, an ad-hoc Webhook signing secret row with Multiline and Remove controls, a + Add secret button, and the dynamic Approve run (2 secrets) button below."
   },
   {
     "id": "grimm-track-and-steer-runs",
