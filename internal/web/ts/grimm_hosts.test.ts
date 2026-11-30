@@ -14,6 +14,7 @@ const PAGE = `<body>
   <header class="g-bar"><div class="g-picker-wrap"><button id="g-picker-btn"></button></div>
     <button type="button" class="g-mgr-host" id="g-mgr-host" hidden></button></header>
   <div id="grimm" data-session="${SESSION}">
+    <section id="g-fleet"><div class="g-fl-hosts" id="g-fleet-hosts" hidden></div></section>
     <aside id="g-right"><section class="g-hosts" id="g-hosts-strip" hidden></section><section class="g-team"></section></aside>
     <div class="g-host-sheet" id="g-host-sheet" hidden></div>
   </div>
@@ -111,7 +112,15 @@ describe("grimm hosts", () => {
 
       expect(chips[2]!.textContent).toContain("away");
       expect(chips[2]!.textContent).not.toContain("CPU");
-      expect(r.fetches).toEqual([]); // the summary comes from the stream: no request
+      // A phone's Fleet tab shows the same chips, without the desktop strip's heading.
+      const fleet = r.$("#g-fleet-hosts")!;
+      expect(fleet.hidden).toBe(false);
+      expect(fleet.querySelector("h2")).toBe(null);
+      expect(Array.from(fleet.querySelectorAll(".g-hchip")).map((c) => (c as unknown as HTMLElement).dataset.host)).toEqual(["host-1", "host-2", "host-3"]);
+      (fleet.querySelector('.g-hchip[data-host="host-2"]') as unknown as HTMLButtonElement).click();
+      expect(r.$("#g-host-sheet")!.dataset.host).toBe("host-2");
+      r.ctl.close();
+      expect(r.fetches).toEqual([`/api/grimm/sessions/${SESSION}/hosts/host-2`]); // only the sheet fetches
     } finally {
       await r.dom.cleanup();
     }
@@ -126,6 +135,7 @@ describe("grimm hosts", () => {
       expect(r.$("#g-mgr-host")!.querySelector("b")).toBe(null);
       r.ctl.update({ ...PAYLOAD, manager_host: "", hosts: null });
       expect(r.$("#g-hosts-strip")!.hidden).toBe(true);
+      expect(r.$("#g-fleet-hosts")!.hidden).toBe(true);
       expect(r.$("#g-mgr-host")!.hidden).toBe(true);
     } finally {
       await r.dom.cleanup();

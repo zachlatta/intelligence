@@ -57,7 +57,7 @@ func TestGrimmEndSessionAPIAndUIAndReadOnlySQL(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatalf("manager never became live (status=%q)", status)
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 
 	// Create a second active session so ending session 1 navigates to session 2.
@@ -231,7 +231,7 @@ func TestGrimmEndSessionBrowser(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("workspaces never recorded")
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 
 	// Send a message to session 1 and hire two workers.
@@ -279,7 +279,7 @@ func TestGrimmEndSessionBrowser(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatalf("demo session never became ready (mgr=%q workers=%d)", mStatus, wCount)
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 
 	// Respond to worktree_diff commands from the browser: w-csv is dirty (3 files), w-docs is clean.
@@ -308,7 +308,7 @@ func TestGrimmEndSessionBrowser(t *testing.T) {
 				}
 				_, _ = d.Owner.Exec(t.Context(), `UPDATE commands SET status = 'succeeded', result = $2::jsonb, finished_at = now() WHERE id = $1`, cid, res)
 			}
-			time.Sleep(50 * time.Millisecond)
+			time.Sleep(5 * time.Millisecond)
 		}
 	}()
 

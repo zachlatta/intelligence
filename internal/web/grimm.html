@@ -87,9 +87,10 @@
 {{template "proposalsbadgejs"}}
 <div id="grimm" class="grimm" data-session="{{.Session}}" data-status="{{.CurrentStatus}}" data-tab="chat" data-cap-limit="{{.CapLimit}}" data-older-sql="{{.OlderSQL}}" data-secrets-configured="{{if .SecretsConfigured}}true{{else}}false{{end}}" data-vapid="{{.VAPIDPublicKey}}" data-phone-notify="{{if .GrimmPhoneNotifications}}true{{else}}false{{end}}">
 
-  <nav class="g-tabs" id="g-tabs" aria-label="Grimm panels">
-    <button type="button" data-tab="chat" class="active">Chat</button>
-    <button type="button" data-tab="team">Team <span class="g-count" id="g-team-count"></span><span class="g-count g-wf-tab-count" id="g-wf-count" hidden></span></button>
+  <nav class="g-tabs" id="g-tabs" aria-label="Grimm panels" role="tablist">
+    <button type="button" role="tab" data-tab="needs" aria-selected="false">Needs you <span class="g-count g-needs-count" id="g-needs-count" hidden></span></button>
+    <button type="button" role="tab" data-tab="fleet" aria-selected="false">Fleet <span class="g-count g-fleet-count" id="g-fleet-count" hidden></span></button>
+    <button type="button" role="tab" data-tab="chat" aria-selected="true" class="active">Chat</button>
   </nav>
 
   <div class="g-sheet-backdrop" id="g-sheet-backdrop" hidden></div>
@@ -148,6 +149,7 @@
       <a class="btn sm primary" href="/?new=1">Start new session</a>
     </div>
     <section class="gw-tray" id="g-needs-tray" aria-label="Items needing your action" hidden></section>
+    <p class="g-needs-empty" id="g-needs-empty">Nothing needs you right now. Proposals, asks, sign-offs and steer requests show here.</p>
     <form class="g-composer" id="g-composer" autocomplete="off"{{if .Dictation}} data-dictation="{{.Dictation}}"{{end}}{{if ne .CurrentStatus "active"}} hidden{{end}}>
       <div class="g-box" id="g-box">
         <ul class="g-attach-drafts" id="g-attach-drafts" aria-label="Attachments ready to send" hidden></ul>
@@ -166,6 +168,15 @@
     </form>
   </main>
 
+  <section class="g-col g-fleet" id="g-fleet" aria-label="Fleet">
+    <div class="g-fl-strips">
+      <div class="g-fl-hosts" id="g-fleet-hosts" aria-label="Hosts" hidden></div>
+      <div class="g-fl-quota" id="g-fleet-quota" aria-label="Plan headroom" role="button" tabindex="0" title="Plans &amp; Quota"></div>
+    </div>
+    <div class="g-fl-list" id="g-fleet-list"></div>
+    <p class="muted small g-fl-empty" id="g-fleet-empty">No runs or workers yet. Grimm hires workers and tracks runs as it needs them.</p>
+  </section>
+
   <aside class="g-col g-right" id="g-right">
     <section class="g-panel g-hosts" id="g-hosts-strip" aria-label="Hosts this session uses" hidden></section>
     <section class="g-panel g-team">
@@ -174,7 +185,7 @@
       <details class="g-archived" id="g-archived" hidden><summary>Archived <span id="g-archived-count"></span></summary><div id="g-roster-archived" class="g-roster"></div></details>
     </section>
     <section class="g-panel g-workflows" id="g-workflows-panel" hidden>
-      <div class="g-panel-head"><h2>Workflows</h2><span class="muted small" id="g-workflows-summary"></span><button type="button" class="g-wf-map-btn" id="g-workflows-map" aria-controls="g-map" title="See every unfinished workflow and its dependencies">Map ↗</button></div>
+      <div class="g-panel-head"><h2>Workflows <span class="g-count g-wf-tab-count" id="g-wf-count" hidden></span></h2><span class="muted small" id="g-workflows-summary"></span><button type="button" class="g-wf-map-btn" id="g-workflows-map" aria-controls="g-map" title="See every unfinished workflow and its dependencies">Map ↗</button></div>
       <div id="g-workflows-active" class="g-wf-list"></div>
       <details class="g-archived g-wf-finished" id="g-workflows-finished" hidden><summary>Finished <span id="g-workflows-finished-count"></span></summary><div id="g-workflows-finished-list" class="g-wf-list"></div></details>
     </section>

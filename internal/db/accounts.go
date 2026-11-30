@@ -9,11 +9,31 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// AccountPoolCache lets tests (internal/dbtest) reuse warm per-slot account-role pools across
+// tests on the same database slot. In production this is unset and every AccountRoles owns
+// and closes its own pools.
+type AccountPoolCache interface {
+	Get(readonly *pgxpool.Pool, role string) (*pgxpool.Pool, bool)
+	Put(readonly *pgxpool.Pool, role string, pool *pgxpool.Pool) bool
+}
+
+var accountPoolCache atomic.Pointer[AccountPoolCache]
+
+// SetAccountPoolCache installs (or clears, when nil) the process-wide test pool cache.
+func SetAccountPoolCache(c AccountPoolCache) {
+	if c == nil {
+		accountPoolCache.Store(nil)
+		return
+	}
+	accountPoolCache.Store(&c)
+}
 
 // AccountRoles gives each account its own login role, through which it reads only its own rows
 // (row-level security keys on the role: current_account_id()). A role is named after the read-only
@@ -24,8 +44,9 @@ import (
 type AccountRoles struct {
 	owner, readonly *pgxpool.Pool
 
-	mu    sync.Mutex
-	pools map[string]*pgxpool.Pool
+	mu     sync.Mutex
+	pools  map[string]*pgxpool.Pool
+	cached map[string]bool
 }
 
 // accountPoolConns bounds each account's read pool.
@@ -97,6 +118,16 @@ func (a *AccountRoles) Pool(ctx context.Context, role string) (*pgxpool.Pool, er
 	if p := a.pools[role]; p != nil {
 		return p, nil
 	}
+	if cp := accountPoolCache.Load(); cp != nil {
+		if p, ok := (*cp).Get(a.readonly, role); ok {
+			a.pools[role] = p
+			if a.cached == nil {
+				a.cached = map[string]bool{}
+			}
+			a.cached[role] = true
+			return p, nil
+		}
+	}
 	if err := a.Ensure(ctx, a.owner, role); err != nil {
 		return nil, err
 	}
@@ -109,6 +140,12 @@ func (a *AccountRoles) Pool(ctx context.Context, role string) (*pgxpool.Pool, er
 		return nil, err
 	}
 	a.pools[role] = p
+	if cp := accountPoolCache.Load(); cp != nil && (*cp).Put(a.readonly, role, p) {
+		if a.cached == nil {
+			a.cached = map[string]bool{}
+		}
+		a.cached[role] = true
+	}
 	return p, nil
 }
 
@@ -116,7 +153,10 @@ func (a *AccountRoles) Close() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for role, p := range a.pools {
-		p.Close()
+		if !a.cached[role] {
+			p.Close()
+		}
 		delete(a.pools, role)
+		delete(a.cached, role)
 	}
 }

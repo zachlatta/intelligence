@@ -1,5 +1,6 @@
 // The hosts a Grimm session uses: a manager-host badge in the header (#g-mgr-host), one chip per
-// host at the top of the Team tab (#g-hosts-strip), and a sheet (#g-host-sheet) a chip or the badge
+// host atop the Team column on wide screens (#g-hosts-strip) and atop Fleet on a phone
+// (#g-fleet-hosts), and a sheet (#g-host-sheet) a chip or the badge
 // opens. The stream's `event: hosts` carries the summary (internal/web/grimm_hosts.go), so nothing
 // here polls; the sheet fetches GET /api/grimm/sessions/{id}/hosts/{host} once when it opens, and a
 // local timer only re-renders ages.
@@ -214,9 +215,23 @@ function detailHTML(d: GrimmHostDetail, now: number): string {
   return out.join("");
 }
 
+let mounted: HostsController | null = null;
+
+/** Mounts the page's hosts UI once; the stream feeds it through hostsUpdate. */
+export function bindHosts(sessionId: string): void {
+  mounted = mountHosts({ sessionId });
+}
+export function hostsUpdate(p: GrimmHostsPayload | null | undefined): void {
+  if (mounted) mounted.update(p);
+}
+export function hostsTick(): void {
+  if (mounted) mounted.tick();
+}
+
 export function mountHosts(opts: HostsOptions): HostsController {
   const badge = $("#g-mgr-host");
-  const strip = $("#g-hosts-strip");
+  // Two strips show the same chips: atop the Team column on wide screens, atop Fleet on a phone.
+  const strips = [$("#g-hosts-strip"), $("#g-fleet-hosts")].filter((x): x is HTMLElement => x !== null);
   const sheet = $("#g-host-sheet");
   let payload: GrimmHostsPayload | null = null;
   let openHost = "";
@@ -252,8 +267,7 @@ export function mountHosts(opts: HostsOptions): HostsController {
       (mgr.queued_runs > 0 ? `<sup class="g-mh-q">Q${mgr.queued_runs}</sup>` : "");
   }
 
-  function renderStrip(): void {
-    if (!strip) return;
+  function renderStrip(strip: HTMLElement): void {
     const list = hosts();
     if (!list.length) {
       strip.hidden = true;
@@ -262,9 +276,10 @@ export function mountHosts(opts: HostsOptions): HostsController {
     }
     const active = document.activeElement as HTMLElement | null;
     const focused = active && strip.contains(active) ? active.dataset.host || "" : "";
+    const head = strip.id === "g-hosts-strip"
+      ? `<div class="g-panel-head"><h2>Hosts</h2><span class="muted small">${list.length}</span></div>` : "";
     strip.hidden = false;
-    strip.innerHTML = `<div class="g-panel-head"><h2>Hosts</h2><span class="muted small">${list.length}</span></div>` +
-      `<div class="g-hosts-list">${list.map(chipHTML).join("")}</div>`;
+    strip.innerHTML = head + `<div class="g-hosts-list">${list.map(chipHTML).join("")}</div>`;
     for (const c of Array.from(strip.querySelectorAll<HTMLElement>(".g-hchip"))) {
       c.setAttribute("aria-expanded", c.dataset.host === openHost ? "true" : "false");
       if (focused && c.dataset.host === focused) c.focus();
@@ -292,7 +307,7 @@ export function mountHosts(opts: HostsOptions): HostsController {
 
   function render(): void {
     renderBadge();
-    renderStrip();
+    strips.forEach(renderStrip);
     renderSheet();
   }
 
@@ -343,7 +358,7 @@ export function mountHosts(opts: HostsOptions): HostsController {
     opener = null;
   }
 
-  if (!badge && !strip && !sheet) {
+  if (!badge && !strips.length && !sheet) {
     return { update: () => {}, tick: () => {}, open: () => {}, close: () => {} };
   }
 
@@ -355,7 +370,7 @@ export function mountHosts(opts: HostsOptions): HostsController {
       else open(name, badge);
     });
   }
-  if (strip) {
+  for (const strip of strips) {
     strip.addEventListener("click", (e) => {
       const t = e.target as Element | null;
       const chip = t && typeof t.closest === "function" ? t.closest<HTMLElement>(".g-hchip") : null;

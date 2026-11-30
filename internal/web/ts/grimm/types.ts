@@ -61,6 +61,7 @@ export interface GrimmWorkflowItem {
   step_kind?: string;
   run_note?: string;
   run_error?: string;
+  run_created_at?: string;
   run_updated_at?: string;
   run_finished_at?: string;
   waiting_on?: string;
@@ -221,6 +222,22 @@ export interface GrimmWorker {
   parent?: string | null;
   last_response?: string;
   activity?: GrimmToolItem | null;
+  host?: string;
+  requires_attention?: boolean;
+  attention_reason?: string;
+  finished_at?: string | null;
+  archived_at?: string | null;
+  archive_reason?: string;
+}
+
+// One line of a thread update, filed under the worker or run it is about (grimm_update_subjects).
+export interface GrimmUpdateSubject {
+  item_id: string;
+  wakeup_id?: number;
+  worker?: string | null;
+  run_id?: string | null;
+  summary?: string;
+  at?: string;
 }
 
 export interface GrimmDirective {

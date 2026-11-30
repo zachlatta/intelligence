@@ -7,6 +7,7 @@ import (
 )
 
 func TestParseDarwin(t *testing.T) {
+	t.Parallel()
 	if l, ok := parseDarwinLoad("{ 1.50 1.20 1.00 }\n"); !ok || l != [3]float64{1.5, 1.2, 1} {
 		t.Errorf("load = %v %v", l, ok)
 	}
@@ -43,6 +44,7 @@ func makeProcArgs2(execPath string, padNuls int, argv, envp []string) []byte {
 }
 
 func TestParseDarwinProcArgs2(t *testing.T) {
+	t.Parallel()
 	buf := makeProcArgs2("/usr/local/bin/node", 5,
 		[]string{"node", "server.js", "PASEO_AGENT_ID=not-env"},
 		[]string{"HOME=/Users/someone", "PASEO_AGENT_ID=agent-42", "PATH=/usr/bin"},
@@ -92,6 +94,7 @@ func TestParseDarwinProcArgs2(t *testing.T) {
 }
 
 func TestDarwinProcArgsBufSizeAndTruncation(t *testing.T) {
+	t.Parallel()
 	// Buffer must be sized to kern.argmax (e.g. 1 MiB), not capped at 64 KiB.
 	if got := darwinProcArgsBufSize(1<<20, true); got != 1<<20 {
 		t.Errorf("argmax=1MiB: got %d, want %d", got, 1<<20)
@@ -124,6 +127,7 @@ func TestDarwinProcArgsBufSizeAndTruncation(t *testing.T) {
 }
 
 func TestMachToTicks(t *testing.T) {
+	t.Parallel()
 	// Apple Silicon: 24 MHz timebase.
 	if got := machToTicks(36_000_000, 24_000_000); got != 150 {
 		t.Errorf("arm64 1.5s = %d, want 150", got)
@@ -143,6 +147,7 @@ func TestMachToTicks(t *testing.T) {
 }
 
 func TestResolveDarwinAgentsAndAggregate(t *testing.T) {
+	t.Parallel()
 	procs := []darwinProc{
 		{pid: 50, ppid: 1, start: 10, mem: 100, ticks: 5},                                    // unrelated
 		{pid: 100, ppid: 50, start: 20, agentID: "a1", mem: 1000, ticks: 200, hasTask: true}, // agent root

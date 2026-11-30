@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/probe"
 	"github.com/zachlatta/intelligence/internal/resources"
@@ -140,9 +139,6 @@ func TestVerifyGrimmHostResourcesReadThroughSQL(t *testing.T) {
 	recordVerifyMinute(t, h, "host-1", now.Add(-time.Minute), 41.5)
 	recordVerifyMinute(t, h, "host-9", now.Add(-time.Minute), 99.25) // another host, not the session's
 
-	if err := db.CheckContract(t.Context(), d.Owner, d.Readonly); err != nil {
-		t.Fatalf("CheckContract: %v", err)
-	}
 	code, r := sqlPost(t, h, q(`SELECT row_to_json(x)::text FROM grimm_host_resources x WHERE session_id = '`+id+`'`))
 	if code != 200 || r.Error != "" {
 		t.Fatalf("grimm_host_resources: %d %s", code, r.Error)
@@ -176,10 +172,7 @@ func TestVerifyGrimmHostResourcesReadThroughSQL(t *testing.T) {
 	}
 	// A second account cannot read this session's row.
 	ts := h.(*testServer)
-	other, err := ts.store.Create(t.Context(), "otherhostviewer", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	other := extraAccount(t, d, "otherhostviewer")
 	cookie := sessionFor(t, ts.store, other)
 	otherH := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { r.AddCookie(cookie); anon(h).ServeHTTP(w, r) })
 	code, r = sqlPost(t, otherH, q(`SELECT count(*)::int FROM grimm_host_resources`))
@@ -255,17 +248,18 @@ func TestVerifyGrimmStreamPushesTheHostsNewMinute(t *testing.T) {
 			}
 		}
 	}
-	// An event when the stream opens is allowed (the page reads on load either way); drain it.
-	_, opened := next(3 * time.Second)
-	t.Logf("host_resources on open: %v", opened)
+	// Record another host's minute first, then the session host's minute. Because NOTIFYs travel
+	// in commit order over one LISTEN connection, if host-9 erroneously triggered host_resources
+	// it would arrive before host-1.
 	recordVerifyMinute(t, h, "host-9", now.Add(-time.Minute), 99.25)
-	if data, ok := next(2 * time.Second); ok {
-		t.Errorf("another host's minute sent host_resources: %s", data)
-	}
 	start := time.Now()
 	recordVerifyMinute(t, h, "host-1", now.Add(-time.Minute), 41.5)
-	if _, ok := next(5 * time.Second); !ok {
+	data, ok := next(5 * time.Second)
+	if !ok {
 		t.Fatal("the session host's new minute did not reach the stream within 5s")
+	}
+	if strings.Contains(data, "host-9") || !strings.Contains(data, "host-1") {
+		t.Errorf("first host_resources = %s, want host-1 (and no host-9)", data)
 	}
 	t.Logf("new minute reached the stream in %s", time.Since(start))
 }

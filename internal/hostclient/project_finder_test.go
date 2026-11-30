@@ -98,6 +98,7 @@ func setupStaleIntelligenceRepo(t *testing.T) (dir, intelCheckout, deskCheckout,
 }
 
 func TestProjectFinderPicksIntelligenceForGrimWhenLocalCheckoutIsBehind(t *testing.T) {
+	t.Parallel()
 	_, intelCheckout, deskCheckout, oldCommit, newTip := setupStaleIntelligenceRepo(t)
 
 	task := "In Grim, on the start page, I can't scroll on mobile"
@@ -132,6 +133,7 @@ func TestProjectFinderPicksIntelligenceForGrimWhenLocalCheckoutIsBehind(t *testi
 }
 
 func TestProjectFinderMatchesKnownIntelligenceComponentsAndRespectsDeliverables(t *testing.T) {
+	t.Parallel()
 	_, intelCheckout, deskCheckout, _, _ := setupStaleIntelligenceRepo(t)
 	repos := []string{deskCheckout, intelCheckout}
 
@@ -161,6 +163,7 @@ func TestProjectFinderMatchesKnownIntelligenceComponentsAndRespectsDeliverables(
 }
 
 func TestProjectFinderCreateAgentRefreshesOriginAndEnrichesPrompt(t *testing.T) {
+	t.Parallel()
 	_, intelCheckout, deskCheckout, oldCommit, newTip := setupStaleIntelligenceRepo(t)
 
 	d := daemon(t)
@@ -216,6 +219,7 @@ func TestProjectFinderCreateAgentRefreshesOriginAndEnrichesPrompt(t *testing.T) 
 }
 
 func TestProjectFinderPromptMarksSnapshotsThatCouldNotBeRefreshed(t *testing.T) {
+	t.Parallel()
 	root, err := os.MkdirTemp(filepath.Join("..", "..", ".factory-scratch"), "project-finder-noorigin-")
 	if err != nil {
 		t.Fatal(err)
@@ -238,6 +242,7 @@ func TestProjectFinderPromptMarksSnapshotsThatCouldNotBeRefreshed(t *testing.T) 
 }
 
 func TestProjectFinderRespectsExplicitRepoPrefixOverBriefText(t *testing.T) {
+	t.Parallel()
 	_, intelCheckout, deskCheckout, _, _ := setupStaleIntelligenceRepo(t)
 	repos := []string{deskCheckout, intelCheckout}
 

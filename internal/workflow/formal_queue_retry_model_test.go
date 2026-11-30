@@ -113,6 +113,7 @@ func queueRaceNext(s queueRaceState) []modelStep[queueRaceState] {
 }
 
 func TestFormalModelQueueStartsNoCanceledRun(t *testing.T) {
+	t.Parallel()
 	explore(t,
 		[]queueRaceState{
 			{status: Queued},
@@ -183,6 +184,7 @@ func retryRaceNext(s retryRaceState) []modelStep[retryRaceState] {
 }
 
 func TestFormalModelConcurrentRetriesStartOneRun(t *testing.T) {
+	t.Parallel()
 	explore(t,
 		[]retryRaceState{{lockedBy: -1}},
 		retryRaceNext,

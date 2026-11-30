@@ -77,6 +77,7 @@ func (r *updaterRig) exeBody(t *testing.T) string {
 }
 
 func TestNoUpdateWhenVersionsMatch(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, "abc", "abc")
 	if err := r.u.Maybe(context.Background(), "abc"); err != nil {
 		t.Fatal(err)
@@ -87,6 +88,7 @@ func TestNoUpdateWhenVersionsMatch(t *testing.T) {
 }
 
 func TestNoUpdateWithoutAServerVersion(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, "abc", "def")
 	if err := r.u.Maybe(context.Background(), ""); err != nil || r.srv.downloads != 0 {
 		t.Fatalf("err %v downloads %d", err, r.srv.downloads)
@@ -94,6 +96,7 @@ func TestNoUpdateWithoutAServerVersion(t *testing.T) {
 }
 
 func TestUpdateReplacesTheBinaryAndReExecs(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, "abc", "def")
 	if err := r.u.Maybe(context.Background(), "def"); err != nil {
 		t.Fatal(err)
@@ -116,6 +119,7 @@ func TestUpdateReplacesTheBinaryAndReExecs(t *testing.T) {
 }
 
 func TestUpdateChecksAtMostOncePerMinute(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, "abc", "def")
 	r.srv.badSum = true // every attempt fails, so each one is a fresh try
 	ctx := context.Background()
@@ -133,6 +137,7 @@ func TestUpdateChecksAtMostOncePerMinute(t *testing.T) {
 }
 
 func TestUpdateRefusesABadChecksum(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, "abc", "def")
 	r.srv.badSum = true
 	if err := r.u.Maybe(context.Background(), "def"); err == nil || !strings.Contains(err.Error(), "sha256") {
@@ -144,6 +149,7 @@ func TestUpdateRefusesABadChecksum(t *testing.T) {
 }
 
 func TestUpdateRefusesABinaryThatIsNotTheAdvertisedVersion(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, "abc", "def")
 	r.srv.body = "new binary zzz" // claims def, is zzz
 	if err := r.u.Maybe(context.Background(), "def"); err == nil {
@@ -155,6 +161,7 @@ func TestUpdateRefusesABinaryThatIsNotTheAdvertisedVersion(t *testing.T) {
 }
 
 func TestUpdateRefusesABinaryThatDoesNotRun(t *testing.T) {
+	t.Parallel()
 	r := newRig(t, "abc", "def")
 	r.u.Verify = func(context.Context, string) (string, error) { return "", errors.New("exec format error") }
 	if err := r.u.Maybe(context.Background(), "def"); err == nil || !strings.Contains(err.Error(), "exec format error") {

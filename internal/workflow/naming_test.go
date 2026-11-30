@@ -12,6 +12,7 @@ import (
 var paseoBranch = regexp.MustCompile(`^[a-z0-9/]+(-[a-z0-9/]+)*$`)
 
 func TestRunNamesSayWhichWorkflowAndWhatTask(t *testing.T) {
+	t.Parallel()
 	const id = "b7ea7838-1c2d-4e5f-8a9b-0c1d2e3f4a5b" // its first 12 hex digits, which end both names: b7ea78381c2d
 	for _, c := range []struct {
 		name, workflow, input, title, branch string
@@ -272,6 +273,7 @@ func TestRunNamesSayWhichWorkflowAndWhatTask(t *testing.T) {
 }
 
 func TestRunNamesAreUniquePerRun(t *testing.T) {
+	t.Parallel()
 	ta, ba := runNames("aaaaaaaa-1111-4000-8000-000000000000", "Factory Task", taskName("Fix the login page"))
 	_, bb := runNames("aaaaaaaa-2222-4000-8000-000000000000", "Factory Task", taskName("Fix the login page"))
 	if ba == bb || !strings.HasSuffix(ba, "-aaaaaaaa1111") {
@@ -284,6 +286,7 @@ func TestRunNamesAreUniquePerRun(t *testing.T) {
 }
 
 func TestAgentTitlesNameTheRoleWorkflowAndTask(t *testing.T) {
+	t.Parallel()
 	if got := agentTitle("Orchestrator", "Factory Task", "Fix the login page"); got != "Orchestrator · Factory Task: Fix the login page" {
 		t.Errorf("agentTitle = %q", got)
 	}
@@ -325,6 +328,7 @@ func checkTitlePreservesWords(extract func(string) []string) []string {
 }
 
 func TestRunTitlePreservesEveryContentWord(t *testing.T) {
+	t.Parallel()
 	for _, msg := range checkTitlePreservesWords(taskWords) {
 		t.Error(msg)
 	}
@@ -358,6 +362,7 @@ func TestRunTitlePreservesEveryContentWord(t *testing.T) {
 }
 
 func TestTaskNameStripsYAMLFrontmatterAndSchemaLines(t *testing.T) {
+	t.Parallel()
 	contractCheckMulti := "---\n" +
 		"schema: example_schema_v1\n" +
 		"workflow_kind: check\n" +
@@ -447,6 +452,7 @@ func TestTaskNameStripsYAMLFrontmatterAndSchemaLines(t *testing.T) {
 }
 
 func TestWorktreeSlugUniquePerRunAndWithinPaseoLimit(t *testing.T) {
+	t.Parallel()
 	idA := "aaaa1111-2222-4333-8444-555555555555"
 	idB := "bbbb2222-3333-4444-8555-666666666666"
 	wf := "Contract Check"

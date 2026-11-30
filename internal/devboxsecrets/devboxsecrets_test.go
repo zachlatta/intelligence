@@ -49,6 +49,7 @@ func read(t *testing.T, path string) string {
 }
 
 func TestApplyWritesEachProvidersFile(t *testing.T) {
+	t.Parallel()
 	d := Dir{Path: t.TempDir()}
 	changed, err := d.Apply(leases("claude"), time.Now())
 	if err != nil || !changed {
@@ -97,6 +98,7 @@ func TestApplyWritesEachProvidersFile(t *testing.T) {
 // A Claude switch happens in RAM, and survives the next sync: the server's first pick is only
 // where the devbox starts.
 func TestSwitchClaude(t *testing.T) {
+	t.Parallel()
 	d := Dir{Path: t.TempDir()}
 	if _, err := d.Apply(leases("claude"), time.Now()); err != nil {
 		t.Fatal(err)
@@ -121,6 +123,7 @@ func TestSwitchClaude(t *testing.T) {
 
 // Revoked leases (an empty sync) and teardown wipe every file: zeroed, then unlinked.
 func TestWipe(t *testing.T) {
+	t.Parallel()
 	d := Dir{Path: t.TempDir()}
 	if _, err := d.Apply(leases("claude"), time.Now()); err != nil {
 		t.Fatal(err)
@@ -156,6 +159,7 @@ func TestWipe(t *testing.T) {
 }
 
 func TestRefusesASymlinkedDir(t *testing.T) {
+	t.Parallel()
 	real := t.TempDir()
 	link := filepath.Join(t.TempDir(), "link")
 	if err := os.Symlink(real, link); err != nil {
@@ -179,6 +183,7 @@ func TestRefusesASymlinkedDir(t *testing.T) {
 }
 
 func TestRequireRAM(t *testing.T) {
+	t.Parallel()
 	d := Dir{Path: t.TempDir(), RequireRAM: true, isRAM: func(string) (bool, error) { return false, nil }}
 	if _, err := d.Apply(leases("claude"), time.Now()); err == nil || !strings.Contains(err.Error(), "RAM") {
 		t.Fatalf("wrote to disk: %v", err)
@@ -189,6 +194,7 @@ func TestRequireRAM(t *testing.T) {
 }
 
 func TestLeaseJSON(t *testing.T) {
+	t.Parallel()
 	// the server sends File as base64 (Go's []byte), and LoginExpiresAt only when there is one
 	var l Lease
 	if err := json.Unmarshal([]byte(`{"provider":"codex","login":"x@example.com","file":"e30="}`), &l); err != nil || string(l.File) != "{}" {

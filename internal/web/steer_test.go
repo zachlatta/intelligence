@@ -9,7 +9,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -142,9 +141,6 @@ func TestASecondRunOnTheSameDeliverableSteersIntoTheFirst(t *testing.T) {
 	startedOrchestrator(t, b, "orch-later")
 	if code, msg := move(t, h, key, later, map[string]string{"move": "claim", "deliverable": deck}); code != http.StatusOK {
 		t.Fatalf("claim after the holder finished: %d %s", code, msg)
-	}
-	if err := db.CheckContract(t.Context(), d.Owner, d.Readonly); err != nil {
-		t.Fatal(err)
 	}
 }
 

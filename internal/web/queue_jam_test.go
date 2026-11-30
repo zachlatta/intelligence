@@ -242,6 +242,7 @@ func TestAStuckStartRetryRetriesOrFailsWithinMinutes(t *testing.T) {
 	}
 	for _, ready := range []bool{true, false} {
 		t.Run(map[bool]string{true: "host full", false: "daemon away"}[ready], func(t *testing.T) {
+			t.Parallel()
 			d := dbtest.New(t)
 			clock := &fakeClock{t: time.Now().UTC()}
 			h := newServer(t, d, d.Owner, "v", func(c *Config) { c.QueueInterval = time.Hour; c.Now = clock.Now })

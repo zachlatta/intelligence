@@ -12,6 +12,7 @@ import (
 )
 
 func TestPermissionRecovery(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		provider, mode string
 		want           bool
@@ -48,6 +49,7 @@ func TestPermissionRecovery(t *testing.T) {
 }
 
 func TestPermissionRecoveryRetriesAndAuditsBeforeDeny(t *testing.T) {
+	t.Parallel()
 	a := paseo.Agent{ID: "a", Provider: "claude", CurrentModeID: "bypassPermissions", PendingPermissions: []paseo.Permission{{ID: "p"}}}
 	now := time.Unix(1, 0)
 	offline, refuse := true, true
@@ -87,6 +89,7 @@ func TestPermissionRecoveryRetriesAndAuditsBeforeDeny(t *testing.T) {
 }
 
 func TestPermissionAuditRetriesAfterPromptDisappears(t *testing.T) {
+	t.Parallel()
 	a := paseo.Agent{ID: "a", Provider: "claude", CurrentModeID: "bypassPermissions", PendingPermissions: []paseo.Permission{{ID: "p"}}}
 	now := time.Unix(1, 0)
 	denies, finals := 0, 0
@@ -112,6 +115,7 @@ func TestPermissionAuditRetriesAfterPromptDisappears(t *testing.T) {
 }
 
 func TestPermissionRetryBackoffIsPerPromptAndCapped(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1, 0)
 	a := paseo.Agent{ID: "a", Provider: "claude", CurrentModeID: "bypassPermissions", PendingPermissions: []paseo.Permission{{ID: "p"}}}
 	calls, writes := 0, 0
@@ -142,6 +146,7 @@ func TestPermissionRetryBackoffIsPerPromptAndCapped(t *testing.T) {
 }
 
 func TestPermissionStuckAndCleared(t *testing.T) {
+	t.Parallel()
 	for _, reject := range []bool{false, true} {
 		t.Run(fmt.Sprint(reject), func(t *testing.T) {
 			now := time.Unix(1, 0)
@@ -174,6 +179,7 @@ func TestPermissionStuckAndCleared(t *testing.T) {
 }
 
 func TestPermissionRewriteDeniesRemovalAndPreservesScratch(t *testing.T) {
+	t.Parallel()
 	if strings.Contains(permissionRewrite, "literal absolute paths") {
 		t.Error("denial still suggests retrying rm with literal absolute paths")
 	}
@@ -185,6 +191,7 @@ func TestPermissionRewriteDeniesRemovalAndPreservesScratch(t *testing.T) {
 }
 
 func TestPermissionRetryStopsWhenModeChanges(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1, 0)
 	calls := 0
 	var last PermissionResolution
@@ -200,6 +207,7 @@ func TestPermissionRetryStopsWhenModeChanges(t *testing.T) {
 }
 
 func TestPermissionRestartClearsPersistedStuckPrompt(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1, 0)
 	var row PermissionResolution
 	send := func(_ context.Context, r PermissionResolution) error { row = r; return nil }
@@ -224,6 +232,7 @@ func TestPermissionRestartClearsPersistedStuckPrompt(t *testing.T) {
 }
 
 func TestPermissionRestoreResumesBackoffAndStuckTracking(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1, 0)
 	row := PermissionResolution{AgentID: "a", PermissionID: "p", Provider: "claude", Mode: "bypassPermissions", Status: "error",
 		FirstSeenAt: now.Add(-20 * time.Minute), At: now, NextRetryAt: now.Add(time.Minute), RetryDelay: time.Minute}
@@ -253,6 +262,7 @@ func TestPermissionRestoreResumesBackoffAndStuckTracking(t *testing.T) {
 }
 
 func TestPermissionRestoreFailureBlocksRecoveryAndRetries(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1, 0)
 	calls, loads := 0, 0
 	offline := true
@@ -281,6 +291,7 @@ func TestPermissionRestoreFailureBlocksRecoveryAndRetries(t *testing.T) {
 }
 
 func TestPermissionRestoreDoesNotReplaceUnuploadedDenial(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1, 0)
 	old := PermissionResolution{AgentID: "a", PermissionID: "p", Provider: "claude", Mode: "bypassPermissions", Status: "pending", At: now, FirstSeenAt: now}
 	fail := true
@@ -307,6 +318,7 @@ func TestPermissionRestoreDoesNotReplaceUnuploadedDenial(t *testing.T) {
 }
 
 func TestPermissionRestoreKeepsConfirmedDenialAndOriginalAge(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1, 0)
 	row := PermissionResolution{AgentID: "a", PermissionID: "p", Provider: "claude", Mode: "bypassPermissions", Status: "denied",
 		At: now, FirstSeenAt: now.Add(-time.Hour), DeniedAt: now.Add(-19 * time.Minute)}

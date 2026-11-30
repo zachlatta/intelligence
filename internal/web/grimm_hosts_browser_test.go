@@ -20,7 +20,7 @@ import (
 // host-1, a worker's gpu-box, build-box with a linked run and a queued one, and spare-box that a
 // pending proposal targets) and runs testdata/grimm_hosts_browser.py against it in headless
 // Chromium on a phone and a desktop viewport: the header badge stays whole beside a long title,
-// the Team tab opens with one chip per host, and a chip or the badge opens the host sheet. It
+// the phone's Fleet tab (the desktop's Team column) opens with one chip per host, and a chip or the badge opens the host sheet. It
 // writes screenshots to GRIMM_HOSTS_BROWSER_OUT (What's New captures them) and is skipped unless
 // that is set, or when Playwright or Chromium is missing.
 func TestGrimmHostsBrowser(t *testing.T) {

@@ -16,6 +16,7 @@ import (
 //
 //	go test -c -o probe.test ./internal/probe && sudo INTELLIGENCE_EBPF_TEST=1 ./probe.test -test.run Probe -test.v
 func TestProbeChargesAnAgentsShortLivedCommands(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("INTELLIGENCE_EBPF_TEST") != "1" || os.Geteuid() != 0 {
 		t.Skip("loads eBPF programs: set INTELLIGENCE_EBPF_TEST=1 and run as root")
 	}

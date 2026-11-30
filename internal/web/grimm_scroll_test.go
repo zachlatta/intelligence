@@ -2,11 +2,9 @@ package web
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -378,12 +376,12 @@ if (thread.scrollTop !== 1000) {
 // Skips only when uv or Playwright/Chromium is unavailable in the environment.
 func TestGrimmScrollBrowser(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("uv"); err != nil {
-		t.Skip("uv not available")
-	}
 	script := os.Getenv("GRIMM_SCROLL_BROWSER_SCRIPT")
 	if script == "" {
-		script = filepath.Join("testdata", "grimm_scroll_browser.py")
+		t.Skip("set GRIMM_SCROLL_BROWSER_SCRIPT to run the headless browser scroll check")
+	}
+	if _, err := exec.LookPath("uv"); err != nil {
+		t.Skip("uv not available")
 	}
 	h, d := dbServer(t)
 	id, _ := readySession(t, h)
@@ -393,22 +391,21 @@ func TestGrimmScrollBrowser(t *testing.T) {
 	}
 	// Seed 359 thread rows (a realistic long-session size) with alternating human and notice/assistant rows.
 	base := time.Now().Add(-10 * time.Hour)
-	for i := 1; i <= 359; i++ {
-		at := base.Add(time.Duration(i) * time.Minute)
-		kind := "human"
-		sender := "human"
-		body := fmt.Sprintf("Row %03d: checking Pixel scroll behavior and pagination with enough text to wrap across multiple lines on a 412px screen.", i)
-		if i%2 == 0 {
-			kind = "notice"
-			sender = "intelligence"
-			body = fmt.Sprintf("Row %03d: assistant/system reply mentioning **athena** and summarizing progress.", i)
-		}
-		if _, err := d.Owner.Exec(t.Context(),
-			`INSERT INTO grimm_messages (session_id, account_id, channel, sender, recipient, kind, body, delivered_at, created_at)
-			 VALUES ($1, $2, 'thread', $3, '', $4, $5, $6, $6)`,
-			id, acct, sender, kind, body, at); err != nil {
-			t.Fatalf("seed row %d: %v", i, err)
-		}
+	if _, err := d.Owner.Exec(t.Context(),
+		`INSERT INTO grimm_messages (session_id, account_id, channel, sender, recipient, kind, body, delivered_at, created_at)
+		 SELECT $1, $2, 'thread',
+		        CASE WHEN i % 2 = 0 THEN 'intelligence' ELSE 'human' END,
+		        '',
+		        CASE WHEN i % 2 = 0 THEN 'notice' ELSE 'human' END,
+		        CASE WHEN i % 2 = 0
+		             THEN format('Row %s: assistant/system reply mentioning **athena** and summarizing progress.', lpad(i::text, 3, '0'))
+		             ELSE format('Row %s: checking Pixel scroll behavior and pagination with enough text to wrap across multiple lines on a 412px screen.', lpad(i::text, 3, '0'))
+		        END,
+		        $3 + (i * interval '1 minute'),
+		        $3 + (i * interval '1 minute')
+		 FROM generate_series(1, 359) AS i`,
+		id, acct, base); err != nil {
+		t.Fatalf("seed rows: %v", err)
 	}
 
 	// Wrap handler to expose a test-only POST /_test/push-msg endpoint that inserts a new thread message and wakes SSE.

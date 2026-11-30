@@ -219,7 +219,7 @@ func (b *Client) watchPermissions(ctx context.Context) {
 		}
 		return c.DenyPermission(ctx, agent, id, permissionRewrite)
 	}}
-	tick := time.NewTicker(time.Second)
+	tick := time.NewTicker(b.PermissionEvery)
 	defer tick.Stop()
 	last := ""
 	var lastDaemon *paseo.Client

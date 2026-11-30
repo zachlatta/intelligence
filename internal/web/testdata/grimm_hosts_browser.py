@@ -1,6 +1,6 @@
 """Headless check of Grimm's hosts UI (TestGrimmHostsBrowser serves the session).
 
-On a 390x844 phone: the manager-host badge sits whole beside a long session title, the Team tab
+On a 390x844 phone: the manager-host badge sits whole beside a long session title, the Fleet tab
 opens with one chip per host, a chip opens the host's bottom sheet with its queue reason and lazy
 detail, and the badge opens the manager host's sheet in one tap. On a 1280x800 desktop: the chips
 sit at the top of the right column. Writes numbered PNGs to out_dir. Exit 77 skips.
@@ -78,21 +78,21 @@ with sync_playwright() as p:
     check(page.locator("#g-more-host").count() == 0, "the ⋯ menu still has Host resources…")
     shot(page, "01-phone-chat.png")
 
-    page.locator('#g-tabs button[data-tab="team"]').click()
-    chips = page.locator("#g-hosts-strip .g-hchip")
+    page.locator('#g-tabs button[data-tab="fleet"]').click()
+    chips = page.locator("#g-fleet-hosts .g-hchip")
     chips.first.wait_for(state="visible", timeout=10000)
-    page.wait_for_function("() => document.querySelectorAll('#g-hosts-strip .g-hchip').length === 4", timeout=10000)
+    page.wait_for_function("() => document.querySelectorAll('#g-fleet-hosts .g-hchip').length === 4", timeout=10000)
     names = chips.evaluate_all("els => els.map(e => e.dataset.host)")
     check(names[0] == "host-1" and set(names) == {"host-1", "gpu-box", "build-box", "spare-box"}, f"chips {names}")
     states = dict(chips.evaluate_all("els => els.map(e => [e.dataset.host, e.dataset.state])"))
     check(states["build-box"] == "full", f"build-box state {states}")
     check(states["gpu-box"] == "near", f"gpu-box state {states}")
-    strip_top = page.locator("#g-hosts-strip").bounding_box()["y"]
-    team_top = page.locator(".g-team").bounding_box()["y"]
-    check(strip_top < team_top, "chips are not above the team")
-    shot(page, "02-phone-team.png")
+    strip_top = page.locator("#g-fleet-hosts").bounding_box()["y"]
+    list_top = page.locator("#g-fleet-list").bounding_box()["y"]
+    check(strip_top < list_top, "chips are not above the Fleet list")
+    shot(page, "02-phone-fleet.png")
 
-    page.locator('.g-hchip[data-host="build-box"]').click()
+    page.locator('#g-fleet-hosts .g-hchip[data-host="build-box"]').click()
     sheet = page.locator("#g-host-sheet")
     sheet.locator(".g-hs-banner").wait_for(state="visible", timeout=5000)
     sheet.locator(".g-hs-queued").wait_for(state="visible", timeout=10000)
@@ -119,7 +119,7 @@ with sync_playwright() as p:
     page.goto(url)
     page.locator("#g-right #g-hosts-strip .g-hchip").first.wait_for(state="visible", timeout=15000)
     check(page.locator("#g-mgr-host").is_visible(), "desktop badge hidden")
-    page.locator('.g-hchip[data-host="build-box"]').click()
+    page.locator('#g-hosts-strip .g-hchip[data-host="build-box"]').click()
     page.locator("#g-host-sheet .g-hs-queued").wait_for(state="visible", timeout=10000)
     shot(page, "05-desktop-sheet.png")
     ctx.close()

@@ -16,6 +16,7 @@ func TestStartRetryWaitsForDaemonAndCanBeCanceledOrSucceed(t *testing.T) {
 	t.Parallel()
 	for _, cancelRun := range []bool{false, true} {
 		t.Run(map[bool]string{false: "recover", true: "cancel"}[cancelRun], func(t *testing.T) {
+			t.Parallel()
 			h, db := dbServer(t)
 			rep := wfReport()
 			rep.StartRetryKeys = true
@@ -93,6 +94,7 @@ func TestWorkflowStartRetriesDurably(t *testing.T) {
 	t.Parallel()
 	for _, fixed := range []bool{false, true} {
 		t.Run(map[bool]string{false: "finder", true: "orchestrator"}[fixed], func(t *testing.T) {
+			t.Parallel()
 			h, db := dbServer(t)
 			b := sendReport(t, h, wfReport())
 			def := workflow.Starting

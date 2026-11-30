@@ -11,6 +11,7 @@ import (
 )
 
 func TestSchedulesListsWithoutRunsOrSecrets(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	f.SetSchedules(paseotest.Schedule("sch1", "active"), paseotest.Schedule("sch2", "paused"))
 	c := dial(t, f)
@@ -37,6 +38,7 @@ func TestSchedulesListsWithoutRunsOrSecrets(t *testing.T) {
 }
 
 func TestInspectScheduleHasItsRuns(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	f.SetSchedules(paseotest.Schedule("sch1", "active"))
 	c := dial(t, f)
@@ -61,6 +63,7 @@ func TestInspectScheduleHasItsRuns(t *testing.T) {
 }
 
 func TestCreateScheduleForANewAgent(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	c := dial(t, f)
 	archive := false
@@ -88,6 +91,7 @@ func TestCreateScheduleForANewAgent(t *testing.T) {
 }
 
 func TestCreateScheduleEvery(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	c := dial(t, f)
 	if _, err := c.CreateSchedule(ctx5(t), CreateSchedule{Prompt: "ping", Cadence: Cadence{Type: "every", EveryMs: 1800000},
@@ -109,6 +113,7 @@ func TestCreateScheduleEvery(t *testing.T) {
 }
 
 func TestUpdateSchedule(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	f.SetSchedules(paseotest.Schedule("sch1", "active"))
 	c := dial(t, f)
@@ -152,6 +157,7 @@ func TestUpdateSchedule(t *testing.T) {
 }
 
 func TestPauseResumeDeleteSchedule(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	f.SetSchedules(paseotest.Schedule("sch1", "active"))
 	c := dial(t, f)
@@ -175,6 +181,7 @@ func TestPauseResumeDeleteSchedule(t *testing.T) {
 }
 
 func TestRunScheduleOnceWaitsForTheRun(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	f.SetSchedules(paseotest.Schedule("sch1", "active"))
 	c := dial(t, f)

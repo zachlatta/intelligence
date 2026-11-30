@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -186,11 +187,37 @@ func assertNoLeak(t *testing.T, d dbtest.DB, runID string, extra map[string]stri
 	}
 }
 
-// Not parallel: it captures the server log, which other tests also write to.
+var (
+	logTapMu sync.Mutex
+	logTaps  = map[*bytes.Buffer]struct{}{}
+)
+
+type logTapWriter struct{}
+
+func (logTapWriter) Write(p []byte) (int, error) {
+	logTapMu.Lock()
+	for b := range logTaps {
+		b.Write(p)
+	}
+	logTapMu.Unlock()
+	return os.Stderr.Write(p)
+}
+
+func init() {
+	log.SetOutput(logTapWriter{})
+}
+
 func TestWorkflowSecretAskStoreFetchNeverLeaksValue(t *testing.T) {
+	t.Parallel()
 	var logs bytes.Buffer
-	log.SetOutput(&logs)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	logTapMu.Lock()
+	logTaps[&logs] = struct{}{}
+	logTapMu.Unlock()
+	t.Cleanup(func() {
+		logTapMu.Lock()
+		delete(logTaps, &logs)
+		logTapMu.Unlock()
+	})
 	box := testSecretBox(t)
 	h, d := dbServerWithSecrets(t, box)
 	ctx := context.Background()
@@ -387,7 +414,10 @@ func TestWorkflowSecretAskStoreFetchNeverLeaksValue(t *testing.T) {
 
 	// 11. Everywhere else, the values are nowhere: not in the page, the message, the log, nor any table.
 	afterHTML := call(t, h, http.MethodGet, "/workflow-runs/"+runID, "", nil).Body.String()
-	assertNoLeak(t, d, runID, map[string]string{"run page HTML": afterHTML, "orchestrator message": cmdText, "server log": logs.String()},
+	logTapMu.Lock()
+	capturedLogs := logs.String()
+	logTapMu.Unlock()
+	assertNoLeak(t, d, runID, map[string]string{"run page HTML": afterHTML, "orchestrator message": cmdText, "server log": capturedLogs},
 		secret1, secret2, "NEVERLEAKPEMLINE2222222")
 
 	// 12. The run ending wipes what is left.

@@ -11,6 +11,7 @@ import (
 // SwitchClaude finds the login's cswap slot as cswap lists it now (slots can change), switches
 // with a backup of the outgoing login (no --force), and checks cswap then reports it active.
 func TestSwitchClaudeUsesTheSlotCswapListsNow(t *testing.T) {
+	t.Parallel()
 	active := "ada"
 	var calls []string
 	r := &Reader{Now: func() time.Time { return now }, Run: func(_ context.Context, name string, args ...string) ([]byte, error) {
@@ -54,6 +55,7 @@ func TestSwitchClaudeUsesTheSlotCswapListsNow(t *testing.T) {
 
 // A switch cswap accepts but does not apply is a failure.
 func TestSwitchClaudeChecksTheResult(t *testing.T) {
+	t.Parallel()
 	r := &Reader{Now: func() time.Time { return now }, Run: func(_ context.Context, name string, args ...string) ([]byte, error) {
 		if args[0] == "list" {
 			return []byte(cswapJSON), nil

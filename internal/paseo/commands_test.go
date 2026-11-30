@@ -9,6 +9,7 @@ import (
 )
 
 func TestCreateWorkspaceFromADirectory(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	c := dial(t, f)
 	w, err := c.CreateWorkspace(ctx5(t), CreateWorkspace{Cwd: "/w/app", Title: "Docs", IdempotencyKey: "cmd-1"})
@@ -26,6 +27,7 @@ func TestCreateWorkspaceFromADirectory(t *testing.T) {
 }
 
 func TestCreateWorkspaceAsAWorktree(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	c := dial(t, f)
 	if _, err := c.CreateWorkspace(ctx5(t), CreateWorkspace{Cwd: "/w/app", Worktree: true, Branch: "fix-login", Base: "main",
@@ -40,6 +42,7 @@ func TestCreateWorkspaceAsAWorktree(t *testing.T) {
 }
 
 func TestCreateWorkspaceTheSameKeyTwiceMakesOne(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	c := dial(t, f)
 	a, err := c.CreateWorkspace(ctx5(t), CreateWorkspace{Cwd: "/w/app", IdempotencyKey: "cmd-1"})
@@ -53,6 +56,7 @@ func TestCreateWorkspaceTheSameKeyTwiceMakesOne(t *testing.T) {
 }
 
 func TestCreateAgent(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	c := dial(t, f)
 	a, err := c.CreateAgent(ctx5(t), CreateAgent{WorkspaceID: "wks_1", Cwd: "/w/wks_1", Provider: "claude", Model: "claude-opus-5-5",
@@ -79,6 +83,7 @@ func TestCreateAgent(t *testing.T) {
 }
 
 func TestCreateAgentSendsTheServiceTierAsAFeatureValue(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	c := dial(t, f)
 	if _, err := c.CreateAgent(ctx5(t), CreateAgent{Cwd: "/w/wks_1", Provider: "codex", Model: "gpt-6.2-sol", Thinking: "high",
@@ -99,6 +104,7 @@ func TestCreateAgentSendsTheServiceTierAsAFeatureValue(t *testing.T) {
 }
 
 func TestDaemonRefusalsAreErrors(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	c := dial(t, f)
 	if _, err := c.CreateAgent(ctx5(t), CreateAgent{Cwd: "/w/x", Provider: "nope", IdempotencyKey: "k"}); err == nil ||
@@ -120,6 +126,7 @@ func TestDaemonRefusalsAreErrors(t *testing.T) {
 }
 
 func TestWorkspaceAndAgentActions(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	f.SetWorkspaces(paseotest.Workspace("wks_1", "worktree", "done"))
 	f.SetAgents(paseotest.Agent("a1", "wks_1", "idle"))
@@ -159,6 +166,7 @@ func TestWorkspaceAndAgentActions(t *testing.T) {
 }
 
 func TestSendMessageSaysHowToTreatARunningTurn(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	f.SetAgents(paseotest.Agent("a1", "wks_1", "idle"))
 	c := dial(t, f)
@@ -181,6 +189,7 @@ func TestSendMessageSaysHowToTreatARunningTurn(t *testing.T) {
 }
 
 func TestTheDaemonStartsATurnForAMessage(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	f.SetAgents(paseotest.Agent("a1", "wks_1", "idle"))
 	c := dial(t, f)

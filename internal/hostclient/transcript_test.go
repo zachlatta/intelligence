@@ -138,6 +138,7 @@ func (r *syncRig) timelineReads(agent string) []map[string]any {
 }
 
 func TestSyncUploadsLoadedAgentsAndNeverWakesClosedOnes(t *testing.T) {
+	t.Parallel()
 	r := newSyncRig(t, "a1", "a2", "a3")
 	r.d.SetTimeline("a1", "ep1", paseotest.Entry(1, 1, paseotest.Message("user_message", "hi")),
 		paseotest.Entry(2, 3, paseotest.Message("assistant_message", "hello")))
@@ -156,6 +157,7 @@ func TestSyncUploadsLoadedAgentsAndNeverWakesClosedOnes(t *testing.T) {
 }
 
 func TestSyncSkipsAnIdleAgentThatDidNotChange(t *testing.T) {
+	t.Parallel()
 	r := newSyncRig(t, "a1")
 	r.d.SetTimeline("a1", "ep1", paseotest.Entry(1, 1, paseotest.Message("user_message", "hi")))
 	r.sync(t, ag("a1", "idle", t0))
@@ -166,6 +168,7 @@ func TestSyncSkipsAnIdleAgentThatDidNotChange(t *testing.T) {
 }
 
 func TestSyncSendsOnlyTheGrownTail(t *testing.T) {
+	t.Parallel()
 	r := newSyncRig(t, "a1")
 	r.d.SetTimeline("a1", "ep1", paseotest.Entry(1, 1, paseotest.Message("user_message", "hi")),
 		paseotest.Entry(2, 3, paseotest.Message("assistant_message", "hel")))
@@ -189,6 +192,7 @@ func TestSyncSendsOnlyTheGrownTail(t *testing.T) {
 }
 
 func TestSyncReplacesOnANewEpoch(t *testing.T) {
+	t.Parallel()
 	r := newSyncRig(t, "a1")
 	r.d.SetTimeline("a1", "ep1", paseotest.Entry(1, 1, paseotest.Message("user_message", "old")),
 		paseotest.Entry(2, 2, paseotest.Message("assistant_message", "older")))
@@ -201,6 +205,7 @@ func TestSyncReplacesOnANewEpoch(t *testing.T) {
 }
 
 func TestSyncResumesFromTheServersCursorsAfterARestart(t *testing.T) {
+	t.Parallel()
 	r := newSyncRig(t, "a1")
 	r.d.SetTimeline("a1", "ep1", paseotest.Entry(1, 1, paseotest.Message("user_message", "hi")),
 		paseotest.Entry(2, 2, paseotest.Message("assistant_message", "hello")))
@@ -220,6 +225,7 @@ func TestSyncResumesFromTheServersCursorsAfterARestart(t *testing.T) {
 }
 
 func TestSyncSplitsLargeTranscriptsIntoBatches(t *testing.T) {
+	t.Parallel()
 	r := newSyncRig(t, "a1")
 	var entries []map[string]any
 	for i := 1; i <= 40; i++ {
@@ -242,6 +248,7 @@ func TestSyncSplitsLargeTranscriptsIntoBatches(t *testing.T) {
 }
 
 func TestSyncResendsWholeWhenTheServerLostItsPlace(t *testing.T) {
+	t.Parallel()
 	r := newSyncRig(t, "a1")
 	r.d.SetTimeline("a1", "ep1", paseotest.Entry(1, 1, paseotest.Message("user_message", "hi")))
 	r.sync(t, ag("a1", "idle", t0))
@@ -257,6 +264,7 @@ func TestSyncResendsWholeWhenTheServerLostItsPlace(t *testing.T) {
 }
 
 func TestSyncRetriesAnAgentTheServerDoesNotKnowYet(t *testing.T) {
+	t.Parallel()
 	r := newSyncRig(t)
 	r.d.SetTimeline("a1", "ep1", paseotest.Entry(1, 1, paseotest.Message("user_message", "hi")))
 	r.sync(t, ag("a1", "idle", t0)) // 404: its report has not landed

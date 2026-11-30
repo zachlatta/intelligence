@@ -1,6 +1,7 @@
 package fleet
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -74,6 +75,9 @@ func scanCommand(row pgx.Row) (Command, error) {
 
 // Enqueue queues a command for host, created at at, that expires ttl later.
 func (r *Registry) Enqueue(ctx context.Context, host, kind string, args json.RawMessage, ttl time.Duration, at time.Time) (Command, error) {
+	if err := refuseOversizedArgs(args); err != nil {
+		return Command{}, err
+	}
 	var c Command
 	err := pgx.BeginFunc(ctx, r.p, func(tx pgx.Tx) error {
 		var err error
@@ -100,6 +104,9 @@ func (r *Registry) Enqueue(ctx context.Context, host, kind string, args json.Raw
 // EnqueueTx is Enqueue in tx, so a command is queued with whatever else tx changes, or not at
 // all. The host hears of it when tx commits.
 func EnqueueTx(ctx context.Context, tx pgx.Tx, host, kind string, args json.RawMessage, ttl time.Duration, at time.Time) (Command, error) {
+	if err := refuseOversizedArgs(args); err != nil {
+		return Command{}, err
+	}
 	parsed, err := hostclient.ParseCommand(kind, args)
 	if err != nil {
 		return Command{}, &BadCommandError{err}
@@ -145,6 +152,26 @@ func EnqueueTx(ctx context.Context, tx pgx.Tx, host, kind string, args json.RawM
 	}
 	_, err = tx.Exec(ctx, notifySQL, CommandsTopic(host))
 	return c, err
+}
+
+var attachmentRefPrefix = []byte("[attachment:")
+
+// refuseOversizedArgs refuses, before any parsing or credential scan, args whose frame must exceed
+// hostclient.MaxFrame. The frame holds args compacted, which drops only whitespace; and without
+// escapes or a literal attachment reference, resolveImages returns args unchanged, so the bound
+// holds. Other args fall through to the exact check after marshaling.
+func refuseOversizedArgs(args json.RawMessage) error {
+	if len(args) <= hostclient.MaxFrame || bytes.IndexByte(args, '\\') >= 0 || bytes.Contains(args, attachmentRefPrefix) {
+		return nil
+	}
+	minCompact := len(args)
+	for _, ws := range [...]byte{' ', '\t', '\n', '\r'} {
+		minCompact -= bytes.Count(args, []byte{ws})
+	}
+	if minCompact > hostclient.MaxFrame {
+		return &BadCommandError{fmt.Errorf("command exceeds maximum host frame size (%d bytes)", hostclient.MaxFrame)}
+	}
+	return nil
 }
 
 // Command is one command; pgx.ErrNoRows when there is none.

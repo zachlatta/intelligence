@@ -16,6 +16,7 @@ import (
 )
 
 func TestImageDeliveryRejectsMalformedID(t *testing.T) {
+	t.Parallel()
 	scratch := filepath.Join("..", "..", ".factory-scratch")
 	if err := os.MkdirAll(scratch, 0700); err != nil {
 		t.Fatal(err)
@@ -39,6 +40,7 @@ func TestImageDeliveryRejectsMalformedID(t *testing.T) {
 }
 
 func TestImageDeliveryBeforeAgentStarts(t *testing.T) {
+	t.Parallel()
 	scratch := filepath.Join("..", "..", ".factory-scratch")
 	if err := os.MkdirAll(scratch, 0700); err != nil {
 		t.Fatal(err)
@@ -83,6 +85,7 @@ func TestImageDeliveryBeforeAgentStarts(t *testing.T) {
 }
 
 func TestImageDeliveryToExistingSession(t *testing.T) {
+	t.Parallel()
 	for _, behavior := range []string{"steer", "interrupt", "queue"} {
 		t.Run(behavior, func(t *testing.T) {
 			scratch := filepath.Join("..", "..", ".factory-scratch")
@@ -180,6 +183,7 @@ func TestImageDeliveryToExistingSession(t *testing.T) {
 }
 
 func TestFileAttachmentDeliveryToExistingSession(t *testing.T) {
+	t.Parallel()
 	scratch := filepath.Join("..", "..", ".factory-scratch")
 	if err := os.MkdirAll(scratch, 0700); err != nil {
 		t.Fatal(err)

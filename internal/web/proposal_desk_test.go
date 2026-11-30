@@ -109,10 +109,7 @@ func TestProposalAnswerDoesNotUseAnotherAccountsDesk(t *testing.T) {
 	h, d := dbServer(t)
 	sendReport(t, h, wfReport())
 	ts := h.(*testServer)
-	other, err := ts.store.Create(t.Context(), "desk-other", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	other := extraAccountFor(t, ts, "desk-other")
 	joinHost(t, ts.store, other, "other-host")
 	rep := wfReport()
 	rep.Name = "other-host"
