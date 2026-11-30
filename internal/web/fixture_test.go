@@ -174,18 +174,6 @@ func newServer(t *testing.T, d dbtest.DB, p *pgxpool.Pool, v string, mod ...func
 	return &testServer{Handler: h, srv: a, d: d, fixture: fixtureFor(t, d)}
 }
 
-func newServerWithWorkers(t *testing.T, d dbtest.DB, p *pgxpool.Pool, v string, mod ...func(*Config)) *testServer {
-	t.Helper()
-	cfg := Config{Context: t.Context(), Version: v, DB: p, Readonly: d.Readonly}
-	for _, m := range mod {
-		m(&cfg)
-	}
-	if cfg.Timing == nil {
-		cfg.Timing = timing.New(p, 64)
-	}
-	return &testServer{Handler: New(cfg), d: d, fixture: fixtureFor(t, d)}
-}
-
 func ensureChanges(h http.Handler) {
 	if ts, ok := h.(*testServer); ok && ts.srv != nil {
 		ts.changesOnce.Do(func() {

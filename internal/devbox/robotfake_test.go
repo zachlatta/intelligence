@@ -21,7 +21,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"golang.org/x/crypto/ssh"
 
@@ -372,10 +371,9 @@ func (f *fakeRobot) txJSON(tx *fakeTx) map[string]any {
 // fakeBox simulates the servers' consoles: Rescue (pinned by the host key Robot reports), the
 // initramfs dropbear (pinned by the host key the installer printed) and the booted OS.
 type fakeBox struct {
-	t            *testing.T
-	rescueKey    ssh.Signer
-	dropbearKey  ssh.Signer
-	wantImageSHA string
+	t           *testing.T
+	rescueKey   ssh.Signer
+	dropbearKey ssh.Signer
 
 	mu         sync.Mutex
 	state      map[string]string   // ip -> off | os | rescue | dropbear
@@ -665,15 +663,4 @@ func (b *fakeBox) secretBuffersZeroed() bool {
 		}
 	}
 	return true
-}
-
-func waitFor(t *testing.T, what string, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %s", what)
-		}
-		time.Sleep(time.Millisecond)
-	}
 }

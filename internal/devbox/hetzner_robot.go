@@ -518,9 +518,9 @@ func overlayTar(files []OverlayFile) ([]byte, error) {
 		for d := path.Dir(name); d != "." && !dirs[d]; d = path.Dir(d) {
 			parents = append(parents, d)
 		}
-		for i := len(parents) - 1; i >= 0; i-- {
-			dirs[parents[i]] = true
-			if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeDir, Name: parents[i] + "/", Mode: 0o700,
+		for _, d := range slices.Backward(parents) {
+			dirs[d] = true
+			if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeDir, Name: d + "/", Mode: 0o700,
 				Uid: f.UID, Gid: f.GID, Format: tar.FormatPAX}); err != nil {
 				return nil, err
 			}

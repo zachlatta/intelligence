@@ -105,6 +105,8 @@ func stallNextStates(s stallState) []stallTransition {
 				n := s
 				n.status = sStalled
 				out = append(out, stallTransition{fmt.Sprintf("WatchdogMarkStalled(@%s)", elapsed), n})
+			case stallClearIdle, stallWait:
+				// no transition: the watchdog leaves the run as it is
 			}
 		}
 	}

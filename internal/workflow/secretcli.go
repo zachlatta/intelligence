@@ -41,7 +41,10 @@ func StdoutIsTerminal(w io.Writer) bool {
 		return false
 	}
 	fi, err := f.Stat()
-	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+	if err != nil {
+		return false
+	}
+	return fi.Mode()&os.ModeCharDevice != 0
 }
 
 // SecretCLI is `intelligence secret`. isTerminal says whether stdout is a terminal.

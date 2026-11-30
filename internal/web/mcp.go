@@ -61,19 +61,19 @@ func (a *app) revokeMCPToken(v viewer) http.HandlerFunc {
 func (a *app) mcp(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if !mcpOrigin(a.cfg, r) {
-		http.Error(w, "cross-site request refused", 403)
+		http.Error(w, "cross-site request refused", http.StatusForbidden)
 		return
 	}
 	scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " ")
 	if !ok || !strings.EqualFold(scheme, "Bearer") || token == "" {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="intelligence-mcp"`)
-		http.Error(w, "MCP bearer token required", 401)
+		http.Error(w, "MCP bearer token required", http.StatusUnauthorized)
 		return
 	}
 	acct, tokenID, err := a.store.MCPIdentity(r.Context(), token)
 	if errors.Is(err, accounts.ErrNoSession) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="intelligence-mcp", error="invalid_token"`)
-		http.Error(w, "invalid or expired MCP token", 401)
+		http.Error(w, "invalid or expired MCP token", http.StatusUnauthorized)
 		return
 	}
 	if err != nil {
@@ -83,7 +83,7 @@ func (a *app) mcp(w http.ResponseWriter, r *http.Request) {
 	signedInAs(r, acct.ID)
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
-		http.Error(w, "only POST is supported (no SSE stream)", 405)
+		http.Error(w, "only POST is supported (no SSE stream)", http.StatusMethodNotAllowed)
 		return
 	}
 	if v := r.Header.Get("MCP-Protocol-Version"); v != "" && !supportedMCPVersion(v) {

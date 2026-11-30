@@ -341,6 +341,9 @@ func taskWords(input string) []string {
 			continue
 		}
 		sentences := splitSentences(strings.Fields(line))
+		if len(sentences) == 0 {
+			continue
+		}
 		if fallback == nil {
 			fallback = sentences[0]
 		}
@@ -362,14 +365,11 @@ func taskWords(input string) []string {
 	if r := []rune(words[0]); len(r) > titleMax {
 		return []string{string(r[:titleMax-1]) + "…"}
 	}
-	var out []string
-	n := 0
-	for _, w := range words {
-		size := utf8.RuneCountInString(w)
-		if len(out) > 0 {
-			size++
-		}
-		if len(out) == titleWords || (len(out) > 0 && n+size > titleMax) {
+	out := []string{words[0]}
+	n := utf8.RuneCountInString(words[0])
+	for _, w := range words[1:] {
+		size := utf8.RuneCountInString(w) + 1
+		if len(out) == titleWords || n+size > titleMax {
 			break
 		}
 		out = append(out, w)

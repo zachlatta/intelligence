@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -883,17 +884,15 @@ func (sc *streamCursor) encode() string {
 	if len(sc.agents) == 0 {
 		return b.String()
 	}
-	ids := make([]string, 0, len(sc.agents))
-	for id := range sc.agents {
-		ids = append(ids, id)
-	}
-	slices.Sort(ids)
 	b.WriteByte(';')
-	for i, id := range ids {
+	for i, id := range slices.Sorted(maps.Keys(sc.agents)) {
 		if i > 0 {
 			b.WriteByte(',')
 		}
-		p := sc.agents[id]
+		var p agentStreamPos
+		if q := sc.agents[id]; q != nil {
+			p = *q
+		}
 		fmt.Fprintf(&b, "%s=%s:%d:%d:%d", id, p.epoch, p.seqStart, p.seqEnd, p.textLen)
 	}
 	return b.String()

@@ -134,7 +134,7 @@ func TestGrimmPolishFromCrobat(t *testing.T) {
 		{"W1", "status pills have a leading dot", regexp.MustCompile(`\.g-status::?before`).MatchString(css)},
 		{"W2", "archived worker cards are dimmed", regexp.MustCompile(`(?s)\.g-archived[^{]*\.g-card[^{]*\{[^}]*opacity`).MatchString(css)},
 		{"W4", "the focus view slides in", regexp.MustCompile(`(?s)\.g-focus\s*\{[^}]*animation`).MatchString(css)},
-		{"W5", "archiving one worker shows Archiving <name>… first", regexp.MustCompile("(?s)g-focus-archive.{0,400}Archiving \\$\\{").MatchString(js)},
+		{"W5", "archiving one worker shows Archiving <name>… first", regexp.MustCompile(`(?s)g-focus-archive.{0,400}Archiving \$\{`).MatchString(js)},
 		{"W6", "bus messages get a left border coloured by kind", regexp.MustCompile(`(?s)\.g-bus\s+li\.k-result[^{]*\{[^}]*border-left`).MatchString(css) || regexp.MustCompile(`(?s)\.g-bus\s+\.k-result\s*\{[^}]*border-left`).MatchString(css)},
 		{"Q2", "an ineligible plan's reason is in the warning colour", regexp.MustCompile(`(?s)\.g-q-nm \.why\s*\{[^}]*color`).MatchString(css)},
 	}

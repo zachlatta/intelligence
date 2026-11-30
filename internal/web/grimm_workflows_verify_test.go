@@ -185,17 +185,6 @@ func (r *wfReqRig) tiedToSession(t *testing.T, proposal string) bool {
 
 func (r *wfReqRig) runs(t *testing.T) int { return r.count(t, `SELECT count(*) FROM workflow_runs`) }
 
-// wakeupsMention: the manager's queued or delivered news mentioning any of words.
-func (r *wfReqRig) wakeupsMention(t *testing.T, words ...string) bool {
-	t.Helper()
-	for _, w := range words {
-		if r.count(t, `SELECT count(*) FROM grimm_wakeups WHERE session_id = $1 AND (summary || ' ' || detail) ILIKE '%' || $2 || '%'`, r.session, w) > 0 {
-			return true
-		}
-	}
-	return false
-}
-
 func (r *wfReqRig) request(t *testing.T, agent, summary, input string) (int, string) {
 	t.Helper()
 	return r.agent(t, agent, verifyRequestArgs(r.wf, summary, input)...)

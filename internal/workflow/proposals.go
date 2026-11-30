@@ -365,7 +365,9 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 			var hasDeps bool
 			_ = e.p.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM workflow_proposal_dependencies WHERE proposal_id=$1)", id).Scan(&hasDeps)
 			if !hasDeps {
-				ctx, verifyErr = e.prepareVerifiedTree(ctx, account, *wid, input, host)
+				var vt *verifiedTreeData
+				vt, verifyErr = e.verifiedTree(ctx, account, *wid, input, host)
+				ctx = withVerifiedTree(ctx, vt)
 			}
 		}
 	}

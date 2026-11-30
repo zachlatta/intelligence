@@ -223,6 +223,8 @@ func goTypeToTS(t reflect.Type, named map[reflect.Type]string) (string, error) {
 	if tsName, ok := named[t]; ok {
 		return tsName, nil
 	}
+	// Every other reflect.Kind has no JSON form here and takes the default error.
+	//exhaustive:ignore
 	switch t.Kind() {
 	case reflect.String:
 		return "string", nil

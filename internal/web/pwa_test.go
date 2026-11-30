@@ -128,18 +128,6 @@ func TestPushSubscriptionsDegradeGracefullyWhenVAPIDUnset(t *testing.T) {
 	}
 }
 
-type fakePushRecorder struct {
-	mu   sync.Mutex
-	msgs []webpush.Message
-}
-
-func (f *fakePushRecorder) SendAccount(_ context.Context, _ int64, msg webpush.Message) (int, int, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.msgs = append(f.msgs, msg)
-	return 1, 0, nil
-}
-
 func signUpTestAccount(t *testing.T, h http.Handler) *http.Cookie {
 	t.Helper()
 	rec := call(t, h, http.MethodPost, "/api/accounts", `{"username":"alice","password":"password-twelve-chars"}`,

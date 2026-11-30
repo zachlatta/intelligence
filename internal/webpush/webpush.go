@@ -20,7 +20,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
 	"net/http"
 	"net/url"
 	"strings"
@@ -130,13 +129,9 @@ func ParseVAPID(publicKey, privateKey, subject string) (*VAPID, error) {
 	if !bytes.Equal(ecdhPriv.PublicKey().Bytes(), pubBytes) {
 		return nil, errors.New("VAPID_PUBLIC_KEY does not match VAPID_PRIVATE_KEY")
 	}
-	x, y := elliptic.Unmarshal(elliptic.P256(), pubBytes)
-	if x == nil {
-		return nil, errors.New("VAPID_PUBLIC_KEY is not a valid P-256 point")
-	}
-	ecdsaPriv := &ecdsa.PrivateKey{
-		PublicKey: ecdsa.PublicKey{Curve: elliptic.P256(), X: x, Y: y},
-		D:         new(big.Int).SetBytes(privBytes),
+	ecdsaPriv, err := ecdsa.ParseRawPrivateKey(elliptic.P256(), privBytes)
+	if err != nil {
+		return nil, fmt.Errorf("VAPID_PRIVATE_KEY: %w", err)
 	}
 	sealKey, err := hkdf.Key(sha256.New, privBytes, nil, "intelligence-push-subscription-seal-v1", 32)
 	if err != nil {

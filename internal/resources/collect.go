@@ -138,14 +138,10 @@ func (c *Collector) finish(m time.Time, snap *probe.Snapshot, probeErr error) Re
 		}
 	}
 	c.walks = nil
-	ids := make([]string, 0, len(agents))
-	for id := range agents {
-		ids = append(ids, id)
+	for _, a := range agents {
+		r.Agents = append(r.Agents, *a)
 	}
-	sort.Strings(ids)
-	for _, id := range ids {
-		r.Agents = append(r.Agents, *agents[id])
-	}
+	sort.Slice(r.Agents, func(i, j int) bool { return r.Agents[i].AgentID < r.Agents[j].AgentID })
 	return r
 }
 

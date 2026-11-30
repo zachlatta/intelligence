@@ -197,7 +197,10 @@ func readUntracked(path string, limit int) ([]byte, bool) {
 		return nil, false // replaced between Lstat and Open
 	}
 	data, err := io.ReadAll(io.LimitReader(fh, int64(limit)+1))
-	return data, err == nil
+	if err != nil {
+		return nil, false
+	}
+	return data, true
 }
 
 func fillTrackedDiff(ctx context.Context, dir, base string, f *WorktreeDiffFile, limit int) {

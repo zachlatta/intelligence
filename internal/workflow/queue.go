@@ -778,17 +778,6 @@ func heldFor(ahead int, host string, q run) string {
 		runsWord(ahead), host, q.Title)
 }
 
-// room says why a run (candidate's id, "" for a new one; its repository and memory estimate) has
-// to wait on host, or "" if it can start now (fits). A run waits for the runs queued before it
-// that can start now, and for one the runs after it are keeping waiting (heldFor). Runs ahead that
-// older runs are holding (they need more room than the host has beside those) do not hold it: a
-// run that fits starts ahead of them, so a heavy run at the head no longer keeps every light run
-// behind it waiting. Call it holding the host's queue lock (lockQueue).
-func (e *Engine) room(ctx context.Context, tx pgx.Tx, host, candidateID, repo string, memory int64) (string, error) {
-	why, _, err := e.roomDecision(ctx, tx, host, candidateID, repo, memory, false)
-	return why, err
-}
-
 // roomImmediate checks only the host's non-bypassable guardrails (away/draining, plus any per-host
 // max_concurrent_runs, reserved_memory_bytes, or reserved_cpus overrides) for immediate-priority
 // and started-by-hand runs, and logs the admission decision.
@@ -807,8 +796,13 @@ func (e *Engine) roomImmediate(ctx context.Context, tx pgx.Tx, host, candidateID
 	return reason, nil
 }
 
-// roomDecision is room that also says why a run can start now (admitReason: normal, balloon
-// ceiling, light run, solo, unmonitored), with resumeQueued=true when an answered waiting run is
+// roomDecision says why a run (candidate's id, "" for a new one; its repository and memory
+// estimate) has to wait on host (blockReason), or why it can start now (admitReason: normal,
+// balloon ceiling, light run, solo, unmonitored). A run waits for the runs queued before it that
+// can start now, and for one the runs after it are keeping waiting (heldFor). Runs ahead that
+// older runs are holding (they need more room than the host has beside those) do not hold it: a
+// run that fits starts ahead of them, so a heavy run at the head no longer keeps every light run
+// behind it waiting. resumeQueued=true when an answered waiting run is
 // re-entering at the front of the queue (ahead of all normal queued runs). Exactly one of
 // blockReason and admitReason is non-empty. Call it holding the host's queue lock (lockQueue).
 func (e *Engine) roomDecision(ctx context.Context, tx pgx.Tx, host, candidateID, repo string, memory int64, resumeQueued bool) (blockReason, admitReason string, err error) {

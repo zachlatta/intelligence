@@ -18,7 +18,7 @@ import (
 
 // AsVariantOf is v's definition as a variant of source: source's, with v's own orchestrator agent
 // and trigger. It shares nothing with source.
-func (v Definition) AsVariantOf(source Definition) Definition {
+func (v Definition) AsVariantOf(source Definition) Definition { //nolint:staticcheck // ST1016: v is the variant, d the definition it builds
 	var d Definition
 	b, _ := json.Marshal(source)
 	_ = json.Unmarshal(b, &d)

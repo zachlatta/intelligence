@@ -580,75 +580,85 @@ const gitTreeReadTimeout = 15 * time.Second
 // It returns a Refusal (400) if the workflow uses project.treeSource and the input's commit/tree
 // cannot be verified against Git on origin's default branch.
 func (e *Engine) prepareVerifiedTree(ctx context.Context, account int64, workflowID, input, chosen string) (context.Context, error) {
+	vt, err := e.verifiedTree(ctx, account, workflowID, input, chosen)
+	if err != nil {
+		return ctx, err
+	}
+	return withVerifiedTree(ctx, vt), nil
+}
+
+// verifiedTree is prepareVerifiedTree's check: the verified outline to attach to ctx, or nil when
+// the workflow does not take its routes from Git.
+func (e *Engine) verifiedTree(ctx context.Context, account int64, workflowID, input, chosen string) (*verifiedTreeData, error) {
 	if !uuidRe.MatchString(workflowID) {
-		return ctx, nil // let startRunTx return ErrNotFound
+		return nil, nil // let startRunTx return ErrNotFound
 	}
 	if chosen != "" && !hostclient.ValidName(chosen) {
-		return ctx, bad("%q is not a host's name", chosen)
+		return nil, bad("%q is not a host's name", chosen)
 	}
 	var defBytes []byte
 	err := e.p.QueryRow(ctx, `SELECT v.definition FROM workflows w JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
 		WHERE w.id = $1 AND w.account_id = $2 AND w.deleted_at IS NULL`, workflowID, account).Scan(&defBytes)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ctx, nil // let startRunTx return ErrNotFound
+		return nil, nil // let startRunTx return ErrNotFound
 	}
 	if err != nil {
-		return ctx, err
+		return nil, err
 	}
 	var d Definition
 	if err := json.Unmarshal(defBytes, &d); err != nil {
-		return ctx, err
+		return nil, err
 	}
 	d = d.normalized()
 	if d.Project.Mode != ProjectMap || d.Project.TreeSource == nil {
-		return ctx, nil
+		return nil, nil
 	}
 	// Fast local validation before touching the host.
 	hdr, err := parseRoutingHeader(input)
 	if err != nil {
-		return ctx, err
+		return nil, err
 	}
 	if !hdr.hasTree || len(hdr.tree) == 0 {
-		return ctx, bad("mapped workflow with treeSource requires contract_tree in leading YAML frontmatter")
+		return nil, bad("mapped workflow with treeSource requires contract_tree in leading YAML frontmatter")
 	}
 	if !gitCommitSHARe.MatchString(hdr.commitSHA) {
-		return ctx, bad("mapped workflow with treeSource requires a 40-character hex outline_commit_sha in leading YAML frontmatter")
+		return nil, bad("mapped workflow with treeSource requires a 40-character hex outline_commit_sha in leading YAML frontmatter")
 	}
 	if chosen == HostAuto {
-		return ctx, bad("host auto cannot place a mapped workflow whose routes come from Git (treeSource): name a host")
+		return nil, bad("host auto cannot place a mapped workflow whose routes come from Git (treeSource): name a host")
 	}
 	host := d.Host
 	if chosen != "" && chosen != d.Host {
 		host = chosen
 	}
 	if host == "" {
-		return ctx, bad("this workflow does not say which host it runs on: pick one in its editor, and save")
+		return nil, bad("this workflow does not say which host it runs on: pick one in its editor, and save")
 	}
 	var owns bool
 	if err := e.p.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM host_keys WHERE host = $1 AND account_id = $2)", host, account).Scan(&owns); err != nil {
-		return ctx, err
+		return nil, err
 	}
 	if !owns {
-		return ctx, bad("host %s is not one of this account's hosts", host)
+		return nil, bad("host %s is not one of this account's hosts", host)
 	}
 	var hasRepo bool
 	if err := e.p.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM host_repositories WHERE host = $1 AND directory = $2)", host, d.Project.TreeSource.Directory).Scan(&hasRepo); err != nil {
-		return ctx, err
+		return nil, err
 	}
 	if !hasRepo {
-		return ctx, bad("treeSource repository %s is not reported on host %s", d.Project.TreeSource.Directory, host)
+		return nil, bad("treeSource repository %s is not reported on host %s", d.Project.TreeSource.Directory, host)
 	}
 	content, err := e.fetchGitFileFromHost(ctx, host, d.Project.TreeSource.Directory, hdr.commitSHA, d.Project.TreeSource.Path)
 	if err != nil {
-		return ctx, bad("could not verify contract_tree against Git (%s@%s): %s", d.Project.TreeSource.Path, hdr.commitSHA, err)
+		return nil, bad("could not verify contract_tree against Git (%s@%s): %s", d.Project.TreeSource.Path, hdr.commitSHA, err)
 	}
-	return withVerifiedTree(ctx, &verifiedTreeData{
+	return &verifiedTreeData{
 		host:    host,
 		dir:     d.Project.TreeSource.Directory,
 		path:    d.Project.TreeSource.Path,
 		commit:  hdr.commitSHA,
 		content: content,
-	}), nil
+	}, nil
 }
 
 func (e *Engine) fetchGitFileFromHost(ctx context.Context, host, dir, commit, filePath string) (string, error) {

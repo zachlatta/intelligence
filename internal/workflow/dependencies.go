@@ -727,7 +727,10 @@ func (e *Engine) ReconcileDependencies(ctx context.Context) error {
 			prepCtx := ctx
 			var verifyErr error
 			if !c.blocked {
-				prepCtx, verifyErr = e.prepareVerifiedTree(ctx, c.account, c.workflowID, c.input, c.host)
+				// A failed verification leaves ctx as it was; verifyErr refuses the release.
+				var vt *verifiedTreeData
+				vt, verifyErr = e.verifiedTree(ctx, c.account, c.workflowID, c.input, c.host)
+				prepCtx = withVerifiedTree(ctx, vt)
 			}
 			txCtx, flushPushes := e.CollectPushes(prepCtx)
 			var changed bool
@@ -798,7 +801,9 @@ func (e *Engine) StartAnywayFromBrowser(ctx context.Context, account int64, runI
 			return err
 		}
 		if err == nil && status == DependencyBlocked {
-			ctx, verifyErr = e.prepareVerifiedTree(ctx, account, workflowID, input, host)
+			var vt *verifiedTreeData
+			vt, verifyErr = e.verifiedTree(ctx, account, workflowID, input, host)
+			ctx = withVerifiedTree(ctx, vt)
 		}
 	}
 	ctx, flushPushes := e.CollectPushes(ctx)

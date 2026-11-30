@@ -116,12 +116,14 @@ func (r *Registry) RecordSchedules(ctx context.Context, host string, rep hostcli
 
 const scheduleColumns = `host, id, name, prompt, status, coalesce(every_ms, 0), cron, timezone, target, agent_id, provider, cwd, model,
 	mode, thinking, isolation, archive_on_finish, title, coalesce(max_runs, 0), created_at, updated_at, next_run_at, last_run_at,
-	paused_at, expires_at, runs, failed_runs, running, last_run_id, last_run_status, last_run_started_at, last_run_agent_id, last_run_error`
+	paused_at, expires_at, runs, failed_runs, running, coalesce(last_run_id, ''), last_run_status,
+	last_run_started_at, coalesce(last_run_agent_id, ''), coalesce(last_run_error, '')`
 
 func scanSchedule(row pgx.Row) (ScheduleView, error) {
 	var s ScheduleView
 	var created, updated, next, last, paused, expires, lastStarted *time.Time
-	var lastID, lastStatus, lastAgent, lastError *string
+	var lastStatus *string // NULL when the schedule has not run
+	var lastID, lastAgent, lastError string
 	err := row.Scan(&s.Host, &s.ID, &s.Name, &s.Prompt, &s.Status, &s.EveryMs, &s.Cron, &s.Timezone, &s.Target, &s.AgentID,
 		&s.Provider, &s.Cwd, &s.Model, &s.Mode, &s.Thinking, &s.Isolation, &s.ArchiveOnFinish, &s.Title, &s.MaxRuns, &created,
 		&updated, &next, &last, &paused, &expires, &s.RunCount, &s.FailedRuns, &s.Running, &lastID, &lastStatus, &lastStarted, &lastAgent,
@@ -129,8 +131,8 @@ func scanSchedule(row pgx.Row) (ScheduleView, error) {
 	s.CreatedAt, s.UpdatedAt, s.NextRunAt, s.LastRunAt, s.PausedAt, s.ExpiresAt = deref(created), deref(updated), deref(next),
 		deref(last), deref(paused), deref(expires)
 	if lastStatus != nil {
-		s.LastRun = &RunView{ScheduleRun: hostclient.ScheduleRun{ID: *lastID, Status: *lastStatus, StartedAt: deref(lastStarted), AgentID: *lastAgent,
-			Error: *lastError}}
+		s.LastRun = &RunView{ScheduleRun: hostclient.ScheduleRun{ID: lastID, Status: *lastStatus, StartedAt: deref(lastStarted), AgentID: lastAgent,
+			Error: lastError}}
 	}
 	return s, err
 }

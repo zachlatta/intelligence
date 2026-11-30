@@ -860,6 +860,9 @@ func (r *Reconciler) sweepOrphans(ctx context.Context, now time.Time) error {
 	base := r.jobBase(ctx)
 	for _, provName := range names {
 		prov := r.Providers[provName]
+		if prov == nil {
+			continue
+		}
 		active, err := prov.ListActive(ctx)
 		if err != nil {
 			log.Printf("devbox orphan sweep %s: %v", provName, err)

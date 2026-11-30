@@ -334,7 +334,10 @@ func DirExists(path string) bool {
 	home, _ := os.UserHomeDir()
 	path = expandHome(path, home)
 	info, err := os.Stat(path)
-	return err == nil && info.IsDir()
+	if err != nil {
+		return false
+	}
+	return info.IsDir()
 }
 
 // Sync uploads what is new in each loaded agent's transcript. It returns the first failure; the

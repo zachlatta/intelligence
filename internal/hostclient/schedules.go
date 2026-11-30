@@ -385,8 +385,14 @@ func (a ScheduleArgs) expiry() *time.Time {
 func executeSchedule(ctx context.Context, c *paseo.Client, cmd Command, parsed any) (CommandResult, error) {
 	switch a := parsed.(type) {
 	case ScheduleArgs:
-		cad, _ := a.cadence()
+		cad, err := a.cadence()
+		if err != nil {
+			return CommandResult{}, err
+		}
 		if cmd.Kind == CreateScheduleKind {
+			if cad == nil {
+				return CommandResult{}, errors.New("create_schedule needs every or cron")
+			}
 			ag := a.Agent
 			cs := paseo.CreateSchedule{Prompt: *a.Prompt, Cadence: *cad, RunOnCreate: a.RunNow,
 				Agent: paseo.ScheduleAgent{Provider: ag.Provider, Cwd: ag.Cwd, Model: ag.Model, ModeID: ag.Mode, ThinkingOptionID: ag.Thinking,
@@ -408,7 +414,7 @@ func executeSchedule(ctx context.Context, c *paseo.Client, cmd Command, parsed a
 			u.Agent = &paseo.ScheduleAgentPatch{Provider: ag.Provider, Cwd: ag.Cwd, Model: ag.Model, ModeID: ag.Mode,
 				ThinkingOptionID: ag.Thinking, Isolation: ag.Isolation, ArchiveOnFinish: ag.ArchiveOnFinish}
 		}
-		_, err := c.UpdateSchedule(ctx, a.ScheduleID, u)
+		_, err = c.UpdateSchedule(ctx, a.ScheduleID, u)
 		return CommandResult{ScheduleID: a.ScheduleID}, err
 	case ScheduleIDArgs:
 		r := CommandResult{ScheduleID: a.ScheduleID}

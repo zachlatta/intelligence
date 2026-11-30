@@ -66,7 +66,8 @@ func (w *Watcher) sendQueued(ctx context.Context, cmd Command, a AgentArgs) erro
 		w.mu.Lock()
 		c, wake := w.client, w.wake
 		ag, ok := w.agents[a.AgentID]
-		first := w.queues[a.AgentID][0].id == cmd.ID
+		q := w.queues[a.AgentID]
+		first := len(q) > 0 && q[0].id == cmd.ID
 		settle := time.Until(w.settling[a.AgentID])
 		w.mu.Unlock()
 		if c != nil && !ok {

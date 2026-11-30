@@ -279,7 +279,7 @@ type Mailbox struct {
 }
 
 // ErrHistoryGone: Gmail no longer has the history asked for (it keeps about a week).
-var ErrHistoryGone = errors.New("Gmail no longer has history that old")
+var ErrHistoryGone = errors.New("Gmail no longer has history that old") //nolint:staticcheck // ST1005: Gmail is a name
 
 func (m *Mailbox) accessToken(ctx context.Context) (string, error) {
 	m.mu.Lock()

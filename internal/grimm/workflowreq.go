@@ -2054,6 +2054,10 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 			evKind = "workflow_queued"
 			sum = fmt.Sprintf("workflow %s queued", x.wfName)
 			firstQueued := x.lastRun != "queued" || x.lastQueueNotifiedAt == nil
+			queuedSince := now // set above for every queued run; a run with no id has none
+			if nextQueuedSince != nil {
+				queuedSince = *nextQueuedSince
+			}
 			switch {
 			case firstQueued || queueCategoryChanged:
 				detail = fmt.Sprintf("Workflow **%s** (run `%s`) is **queued**", x.wfName, shortRun)
@@ -2063,7 +2067,7 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 					detail += "."
 				}
 			case queueRenotifyDue:
-				waited := formatWaitDuration(now.Sub(*nextQueuedSince))
+				waited := formatWaitDuration(now.Sub(queuedSince))
 				detail = fmt.Sprintf("Workflow **%s** (run `%s`) is still **queued** (waiting %s for %s)", x.wfName, shortRun, waited, queueCategoryLabel(nextQueueCat))
 				if x.queueReason != "" {
 					detail += ": " + x.queueReason
@@ -2072,7 +2076,7 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 				}
 			default:
 				wakes = false
-				sinceStr := nextQueuedSince.UTC().Format(time.RFC3339)
+				sinceStr := queuedSince.UTC().Format(time.RFC3339)
 				foldLine = fmt.Sprintf("`%s` (%s) still queued for %s since %s", shortRun, x.wfName, queueCategoryLabel(nextQueueCat), sinceStr)
 			}
 		case dequeued && x.runStatus != "waiting" && x.runStatus != "succeeded" && x.runStatus != "failed" && x.runStatus != "canceled" && x.runStatus != "stalled":

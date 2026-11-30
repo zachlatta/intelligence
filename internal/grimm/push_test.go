@@ -930,8 +930,10 @@ func verifyVAPIDAuth(t *testing.T, header, wantPubB64, wantOrigin string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	x, y := elliptic.Unmarshal(elliptic.P256(), pubBytes)
-	pub := &ecdsa.PublicKey{Curve: elliptic.P256(), X: x, Y: y}
+	pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), pubBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
 	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil || len(sig) != 64 {
 		t.Fatalf("bad sig: %v len=%d", err, len(sig))

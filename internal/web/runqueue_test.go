@@ -123,7 +123,7 @@ func TestABusyHostQueuesNewRunsAndStartsThemInOrder(t *testing.T) {
 	if code != http.StatusOK || r.Rows[0][0] != float64(0) {
 		t.Errorf("the queue should be empty: %+v", r)
 	}
-	code, r = sqlPost(t, h, q("SELECT kind FROM workflow_run_events WHERE run_id = '"+first+"' ORDER BY id"))
+	_, r = sqlPost(t, h, q("SELECT kind FROM workflow_run_events WHERE run_id = '"+first+"' ORDER BY id"))
 	var kinds []string
 	for _, row := range r.Rows {
 		kinds = append(kinds, row[0].(string))
@@ -386,7 +386,7 @@ func TestARunHoldsItsReservationUntilTheHostHasStartedIt(t *testing.T) {
 	for i, c := range cmds {
 		succeed(t, b, c, fmt.Sprintf(`{"workspaceId":"w-%d","agentId":"orch-%d"}`, i, i))
 	}
-	if code, r = sqlPost(t, h, q("SELECT count(*) FROM workflow_run_queue")); r.Rows[0][0] != float64(3) {
+	if _, r = sqlPost(t, h, q("SELECT count(*) FROM workflow_run_queue")); r.Rows[0][0] != float64(3) {
 		t.Fatalf("made, but not measured yet: %+v", r)
 	}
 	clock.Add(2 * time.Minute)

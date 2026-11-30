@@ -88,7 +88,7 @@ func transcriptPage(cfg Config, reg *fleet.Registry, w http.ResponseWriter, r *h
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if agent == nil {
+	if agent == nil || ws == nil {
 		http.NotFound(w, r)
 		return
 	}

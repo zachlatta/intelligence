@@ -692,7 +692,7 @@ func TestDefaultWorkflowIsFirstAndSelectedForTasks(t *testing.T) {
 			t.Fatal("task workflow picker missing")
 		}
 		picker := page[start : strings.Index(page[start:], "</select>")+start]
-		if strings.Index(picker, want) < 0 || strings.Index(picker, want) > strings.Index(picker, next) {
+		if !strings.Contains(picker, want) || strings.Index(picker, want) > strings.Index(picker, next) {
 			t.Fatalf("wrong task order: %s", picker)
 		}
 		if selected && !strings.Contains(picker, `value="`+want+`" selected`) {

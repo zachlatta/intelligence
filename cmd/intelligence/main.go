@@ -245,7 +245,7 @@ func serverConfig(getenv func(string) string) (serverSettings, error) {
 	vPub, vPriv, vSub := getenv("VAPID_PUBLIC_KEY"), getenv("VAPID_PRIVATE_KEY"), getenv("VAPID_SUBJECT")
 	if vPub != "" || vPriv != "" || vSub != "" {
 		if vPub == "" || vPriv == "" || vSub == "" {
-			return c, errors.New("Web Push notifications need VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY and VAPID_SUBJECT")
+			return c, errors.New("Web Push notifications need VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY and VAPID_SUBJECT") //nolint:staticcheck // ST1005: Web Push is a name
 		}
 		if c.VAPID, err = webpush.ParseVAPID(vPub, vPriv, vSub); err != nil {
 			return c, err

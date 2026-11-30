@@ -83,7 +83,10 @@ func (f *EmailFilter) Normalize() error {
 
 func validAddress(s string) bool {
 	a, err := mail.ParseAddress(s)
-	return err == nil && a.Address == s && strings.Contains(s[strings.Index(s, "@")+1:], ".")
+	if err != nil {
+		return false
+	}
+	return a.Address == s && strings.Contains(s[strings.Index(s, "@")+1:], ".")
 }
 
 func validSender(s string) bool {

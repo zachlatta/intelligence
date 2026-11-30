@@ -183,8 +183,10 @@ func TestVAPIDConfigAndJWTVerification(t *testing.T) {
 	r := new(big.Int).SetBytes(sig[:32])
 	s := new(big.Int).SetBytes(sig[32:])
 	pubBytes := b64url(t, pubB64)
-	x, y := elliptic.Unmarshal(elliptic.P256(), pubBytes)
-	pub := &ecdsa.PublicKey{Curve: elliptic.P256(), X: x, Y: y}
+	pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), pubBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
 	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
 	if !ecdsa.Verify(pub, digest[:], r, s) {
 		t.Fatalf("ECDSA signature did not verify")
