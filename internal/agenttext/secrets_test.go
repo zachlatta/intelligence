@@ -20,6 +20,9 @@ func TestCredentialPatternsAndSafeReferences(t *testing.T) {
 		{"short non-key", "pdw_" + strings.Repeat("a", 11) + "_" + strings.Repeat("x", 30), false},
 		{"env reference", "Read PDW_TOKEN_FILE from your environment", false},
 		{"file reference", "Use the 0600 file .factory-scratch/access-key", false},
+		{"key inside long text", strings.Repeat("plain words ", 2000) + "iwfk_" + strings.Repeat("d", 43) + " more", true},
+		{"prefix without a key", strings.Repeat("ibk_ imcp_x iwfk_ pdw_y ", 50), false},
+		{"long text without any prefix", strings.Repeat(`{"kind":"send_message","text":"hello"} `, 2000), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := Checked(tc.text)

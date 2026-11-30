@@ -4,6 +4,7 @@ package agenttext
 import (
 	"errors"
 	"regexp"
+	"strings"
 )
 
 // PDW access keys, Intelligence host keys, MCP keys and workflow API keys. The
@@ -13,7 +14,14 @@ var secret = regexp.MustCompile(`pdw_[a-z0-9]{12,24}_[A-Za-z0-9_-]{30,}|(?:ibk_|
 // ErrCredential identifies a permanent refusal without exposing the matched text.
 var ErrCredential = errors.New("refusing agent text containing a credential; pass an environment variable name or a 0600 file path instead")
 
+// prefixes are the literals every match of secret starts with. Most text holds none, and checking
+// for them is far cheaper than running secret's repetition counts over the whole text.
+var prefixes = []string{"pdw_", "ibk_", "imcp_", "iwfk_"}
+
 func Validate(text string) error {
+	if !containsAny(text, prefixes) {
+		return nil
+	}
 	if secret.MatchString(text) {
 		return ErrCredential
 	}
@@ -25,4 +33,13 @@ func Checked(text string) (string, error) {
 		return "", err
 	}
 	return text, nil
+}
+
+func containsAny(text string, subs []string) bool {
+	for _, sub := range subs {
+		if strings.Contains(text, sub) {
+			return true
+		}
+	}
+	return false
 }

@@ -1129,8 +1129,14 @@ func execDeleteBatch(ctx context.Context, conn *pgx.Conn, dirtyTables, dirtySeqs
 	for _, tbl := range dirtyTables {
 		batch.Queue("DELETE FROM " + pgx.Identifier{"public", tbl}.Sanitize())
 	}
-	for _, seq := range dirtySeqs {
-		batch.Queue("ALTER SEQUENCE " + pgx.Identifier{"public", seq}.Sanitize() + " RESTART")
+	if len(dirtySeqs) > 0 {
+		// setval, not ALTER SEQUENCE ... RESTART: that is DDL, and invalidates every cached plan that
+		// names the sequence (the inspect query, each INSERT that takes a default from it).
+		names := make([]string, len(dirtySeqs))
+		for i, seq := range dirtySeqs {
+			names[i] = pgx.Identifier{"public", seq}.Sanitize()
+		}
+		batch.Queue("SELECT setval(seqrelid, seqstart, false) FROM pg_sequence WHERE seqrelid = ANY($1::regclass[])", names)
 	}
 	batch.Queue("COMMIT")
 	br := conn.SendBatch(ctx, batch)
