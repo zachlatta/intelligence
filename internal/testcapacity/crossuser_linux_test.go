@@ -22,14 +22,7 @@ func TestCapacitySharedAcrossUsers(t *testing.T) {
 	if err != nil || strings.TrimSpace(string(policy)) == "0" {
 		t.Skip("protected_regular not enabled")
 	}
-	if err := os.MkdirAll("../../.factory-scratch", 0700); err != nil {
-		t.Fatal(err)
-	}
-	dir, err := os.MkdirTemp("../../.factory-scratch", "cross-user-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
+	dir := t.TempDir()
 	if err := os.Chmod(dir, os.ModeSticky|0777); err != nil {
 		t.Fatal(err)
 	}

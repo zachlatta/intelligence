@@ -40,19 +40,7 @@ func TestWorkflowWorktreeBase(t *testing.T) {
 			if tc.fetchRace == "" {
 				t.Parallel() // the fetch-race cases set PATH (t.Setenv), so they stay serial
 			}
-			scratch := filepath.Join("..", "..", ".factory-scratch")
-			if err := os.MkdirAll(scratch, 0700); err != nil {
-				t.Fatal(err)
-			}
-			dir, err := os.MkdirTemp(scratch, "worktree-base-")
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { os.RemoveAll(dir) })
-			dir, err = filepath.Abs(dir)
-			if err != nil {
-				t.Fatal(err)
-			}
+			dir := t.TempDir()
 			origin := filepath.Join(dir, "origin.git")
 			upstream := filepath.Join(dir, "upstream")
 			checkout := filepath.Join(dir, "checkout")

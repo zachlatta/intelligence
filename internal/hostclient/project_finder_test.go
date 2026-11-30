@@ -10,19 +10,7 @@ import (
 
 func setupStaleIntelligenceRepo(t *testing.T) (dir, intelCheckout, deskCheckout, oldCommit, newTip string) {
 	t.Helper()
-	scratch := filepath.Join("..", "..", ".factory-scratch")
-	if err := os.MkdirAll(scratch, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	root, err := os.MkdirTemp(scratch, "project-finder-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(root) })
-	root, err = filepath.Abs(root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	root := t.TempDir()
 
 	// Bare remote under zachlatta/intelligence.git so origin URL carries the repo slug.
 	intelOrigin := filepath.Join(root, "remotes", "zachlatta", "intelligence.git")
@@ -220,14 +208,7 @@ func TestProjectFinderCreateAgentRefreshesOriginAndEnrichesPrompt(t *testing.T) 
 
 func TestProjectFinderPromptMarksSnapshotsThatCouldNotBeRefreshed(t *testing.T) {
 	t.Parallel()
-	root, err := os.MkdirTemp(filepath.Join("..", "..", ".factory-scratch"), "project-finder-noorigin-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(root) })
-	if root, err = filepath.Abs(root); err != nil {
-		t.Fatal(err)
-	}
+	root := t.TempDir()
 	worktreeGit(t, root, "init", "--initial-branch=main", root)
 	if err := os.WriteFile(filepath.Join(root, "README.md"), []byte("# Local only\n"), 0o644); err != nil {
 		t.Fatal(err)

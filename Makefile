@@ -1,4 +1,4 @@
-.PHONY: test test-suite test-full test-pkg lint lint-go preflight hooks run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web gen-web-types
+.PHONY: test test-suite test-full test-pkg lint lint-go fmt-vetpreflight hooks run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web gen-web-types
 
 # Canonical Go test flags shared across test-suite, test-full, test-pkg, and lint so Go's test
 # cache hits consistently across targets and worktrees (-trimpath). go vet runs right before go
@@ -22,8 +22,11 @@ GO_TEST_ENV := GORACE=atexit_sleep_ms=0 GOGC=50 GOMEMLIMIT=384MiB
 GO_TEST_FLAGS := -race -trimpath -vet=off -ldflags='-s -w' -p $(GO_TEST_P) -parallel $(GO_TEST_PARALLEL) -timeout=30m
 
 # Repo-wide walk checks live behind the lint build tag so editing a single package does not bust
-# unrelated packages in go test ./..., while make lint / make test / CI still run every check.
-LINT_TESTS := ^(TestRepositoryIsClean|TestRepositoryTracksNoAgentOutput|TestOutgoingCommitsAddNoAgentOutput|TestDockerTypecheckStageCopiesEveryTSConfig|TestNoRestatingDocComments|TestNoServerFormattedClockTimes|TestEveryDatabasePackageClonesATemplate|TestEveryDatabasePackageTestRunsInParallel)$$
+# unrelated packages in go test ./..., while make lint / make test / CI still run every check
+# (TestMakeLintRunsEveryLintTest fails when a lint-tagged test is missing here).
+LINT_TESTS := ^(TestRepositoryIsClean|TestRepositoryTracksNoAgentOutput|TestOutgoingCommitsAddNoAgentOutput|TestDockerTypecheckStageCopiesEveryTSConfig|TestBrowserTestsDoNotShellOutToNode|TestNoRestatingDocComments|TestNoServerFormattedClockTimes|TestNoTestWritesScratchInsideTheRepository|TestMakeLintRunsEveryLintTest|TestEveryDatabasePackageClonesATemplate|TestEveryDatabasePackageTestRunsInParallel)$$
+# The lint checks read files and run no concurrent code under test, so they skip -race (3-4x faster).
+LINT_FLAGS = $(filter-out -race,$(GO_TEST_FLAGS))
 
 # What every commit must pass. Database tests need TEST_DATABASE_URL (a superuser URL); without it,
 # scripts/with-test-postgres reuses a warm tmpfs Postgres 18 on 127.0.0.1:15432 (stable URL so
@@ -33,8 +36,7 @@ test:
 
 # Internal target: the supervising test target holds capacity across formatting, vet, lint and Postgres.
 test-suite: typecheck-if-available
-	@test -z "$$(gofmt -l .)" || { gofmt -l .; echo "gofmt needed"; exit 1; }
-	go vet ./...
+	scripts/skip-unchanged fmt-vet ':(glob)**/*.go' go.mod go.sum Makefile -- $(MAKE) --no-print-directory fmt-vet
 	$(MAKE) --no-print-directory lint
 	@if [ -n "$$TEST_DATABASE_URL" ]; then \
 		$(GO_TEST_ENV) go test $(GO_TEST_FLAGS) ./...; \
@@ -42,14 +44,24 @@ test-suite: typecheck-if-available
 		scripts/with-test-postgres env $(GO_TEST_ENV) go test $(GO_TEST_FLAGS) ./...; \
 	fi
 
-# Forced uncached full run (pre-land / CI): identical flags plus -count=1.
+# gofmt and go vet over every package. make test skips them when no Go file, go.mod, go.sum or this
+# Makefile changed since they last passed (scripts/skip-unchanged): their 0.7 s is mostly loading
+# packages, even when go vet's own cache hits.
+fmt-vet:
+	@test -z "$$(gofmt -l .)" || { gofmt -l .; echo "gofmt needed"; exit 1; }
+	go vet ./...
+
+# Forced uncached full run (pre-land / CI): identical flags plus -count=1, and every check runs
+# (INTELLIGENCE_NO_SKIP: scripts/skip-unchanged never skips; CI never skips either).
 test-full:
-	scripts/with-test-capacity $(MAKE) test-suite GO_TEST_FLAGS="$(GO_TEST_FLAGS) -count=1"
+	scripts/with-test-capacity env INTELLIGENCE_NO_SKIP=1 $(MAKE) test-suite GO_TEST_FLAGS="$(GO_TEST_FLAGS) -count=1"
 
 # Repo-wide lint checks (hygiene scan, tracked/outgoing agent output, doc comments, server clock
-# formatting, dbtest template/parallel checks), then the Go strictness wall (lint-go).
+# formatting, dbtest template/parallel checks), then the Go strictness wall (lint-go). The repo-wide
+# checks are skipped when the tree's bytes, HEAD, origin/main and the index match a passing run
+# (scripts/skip-unchanged), not only when Go's mtime-keyed test cache says so.
 lint:
-	$(GO_TEST_ENV) go test -tags=lint $(GO_TEST_FLAGS) -run '$(LINT_TESTS)' ./internal/hygiene ./internal/dbtest
+	scripts/skip-unchanged lint --tree -- env $(GO_TEST_ENV) go test -tags=lint $(LINT_FLAGS) -run '$(LINT_TESTS)' ./internal/hygiene ./internal/dbtest
 	@$(MAKE) --no-print-directory lint-go
 
 # The Go strictness wall: golangci-lint (.golangci.yml: errcheck, exhaustive, govet, ineffassign,
@@ -90,9 +102,14 @@ hooks:
 # baseline shrinks with them (make typecheck-baseline). Runs under Bun, or Node once installed.
 JS_RUNTIME := $(shell command -v bun || command -v node)
 
+# Skipped when no TypeScript/JavaScript input changed since a passing run (scripts/skip-unchanged);
+# CI and make test-full always run it.
+TYPECHECK_INPUTS := ':(glob)internal/web/**/*.js' ':(glob)internal/web/**/*.ts' ':(glob)internal/web/**/*.mjs' \
+	':(glob)tsconfig*.json' internal/web/typecheck-baseline.json scripts/typecheck.mjs package.json bun.lock
+
 typecheck: node_modules/.installed
 	@test -n "$(JS_RUNTIME)" || { echo "typecheck needs Bun (or Node): https://bun.sh"; exit 1; }
-	$(JS_RUNTIME) scripts/typecheck.mjs
+	scripts/skip-unchanged typecheck $(TYPECHECK_INPUTS) --file node_modules/typescript/package.json -- $(JS_RUNTIME) scripts/typecheck.mjs
 
 typecheck-baseline: node_modules/.installed
 	$(JS_RUNTIME) scripts/typecheck.mjs --update

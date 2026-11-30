@@ -16,15 +16,7 @@ func TestCapacityIsSharedAndReleased(t *testing.T) {
 }
 
 func testCapacityIsSharedAndReleased(t *testing.T) {
-	// Keep test scratch inside the repository, including during CI.
-	if err := os.MkdirAll("../../.factory-scratch", 0700); err != nil {
-		t.Fatal(err)
-	}
-	dir, err := os.MkdirTemp("../../.factory-scratch", "capacity-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
+	dir := t.TempDir()
 	first, err := Acquire(context.Background(), dir, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -78,14 +70,7 @@ func testCapacityIsSharedAndReleased(t *testing.T) {
 }
 
 func TestLeaseSurvivesWrapperExitAndReleasesAfterChildExit(t *testing.T) {
-	if err := os.MkdirAll("../../.factory-scratch", 0700); err != nil {
-		t.Fatal(err)
-	}
-	dir, err := os.MkdirTemp("../../.factory-scratch", "capacity-process-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
+	dir := t.TempDir()
 	first, err := Acquire(context.Background(), dir, nil)
 	if err != nil {
 		t.Fatal(err)

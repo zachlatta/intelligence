@@ -17,15 +17,7 @@ import (
 
 func TestImageDeliveryRejectsMalformedID(t *testing.T) {
 	t.Parallel()
-	scratch := filepath.Join("..", "..", ".factory-scratch")
-	if err := os.MkdirAll(scratch, 0700); err != nil {
-		t.Fatal(err)
-	}
-	dir, err := os.MkdirTemp(scratch, "invalid-image-id-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
+	dir := t.TempDir()
 	var data bytes.Buffer
 	if err := png.Encode(&data, image.NewRGBA(image.Rect(0, 0, 1, 1))); err != nil {
 		t.Fatal(err)
@@ -41,15 +33,7 @@ func TestImageDeliveryRejectsMalformedID(t *testing.T) {
 
 func TestImageDeliveryBeforeAgentStarts(t *testing.T) {
 	t.Parallel()
-	scratch := filepath.Join("..", "..", ".factory-scratch")
-	if err := os.MkdirAll(scratch, 0700); err != nil {
-		t.Fatal(err)
-	}
-	dir, err := os.MkdirTemp(scratch, "images-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
+	dir := t.TempDir()
 	var data bytes.Buffer
 	png.Encode(&data, image.NewRGBA(image.Rect(0, 0, 2, 2)))
 	img := attachment.Image{ID: "00000000-0000-4000-8000-000000000001", Data: data.Bytes(), MediaType: "image/png"}
@@ -88,17 +72,7 @@ func TestImageDeliveryToExistingSession(t *testing.T) {
 	t.Parallel()
 	for _, behavior := range []string{"steer", "interrupt", "queue"} {
 		t.Run(behavior, func(t *testing.T) {
-			scratch := filepath.Join("..", "..", ".factory-scratch")
-			os.MkdirAll(scratch, 0700)
-			dir, err := os.MkdirTemp(scratch, "chat-images-")
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { os.RemoveAll(dir) })
-			dir, err = filepath.Abs(dir)
-			if err != nil {
-				t.Fatal(err)
-			}
+			dir := t.TempDir()
 			var data bytes.Buffer
 			png.Encode(&data, image.NewRGBA(image.Rect(0, 0, 2, 2)))
 			img := attachment.Image{ID: "00000000-0000-4000-8000-000000000001", Data: data.Bytes(), MediaType: "image/png"}
@@ -184,19 +158,7 @@ func TestImageDeliveryToExistingSession(t *testing.T) {
 
 func TestFileAttachmentDeliveryToExistingSession(t *testing.T) {
 	t.Parallel()
-	scratch := filepath.Join("..", "..", ".factory-scratch")
-	if err := os.MkdirAll(scratch, 0700); err != nil {
-		t.Fatal(err)
-	}
-	dir, err := os.MkdirTemp(scratch, "chat-files-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
-	dir, err = filepath.Abs(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
+	dir := t.TempDir()
 	pdfData := []byte("%PDF-1.4\n1 0 obj\n<<>>\nendobj\n")
 	file := attachment.Image{
 		ID:        "00000000-0000-4000-8000-000000000002",

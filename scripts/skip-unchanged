@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Run a check unless it already passed on exactly these inputs.
+#   scripts/skip-unchanged NAME --tree -- CMD...                  inputs: the whole tree (below)
+#   scripts/skip-unchanged NAME PATHSPEC... [--file F...] -- CMD...  inputs: those files
+#
+# The key is a content hash: the files' bytes (tracked and untracked; with --tree also ignored ones,
+# as the repo-wide walks read them, except .git, .factory-scratch, work and node_modules), the
+# command line and the Go version and build environment (GOOS, GOARCH, GOFLAGS, CGO_ENABLED). --tree adds HEAD, origin/main and the index, which the
+# tracked-output and outgoing-commit checks read. --file adds a file outside Git's view (an
+# installed tool's package.json). Unlike Go's test cache, which keys on modification times, a
+# checkout that changes times but not bytes still skips.
+#
+# On a hit it prints one line and exits 0; on a miss it runs CMD and records the key if CMD passed.
+# Keys live in the Git common directory, shared by every worktree of the clone.
+# CI, INTELLIGENCE_NO_SKIP=1 (make test-full) or a key that cannot be computed: CMD always runs.
+set -euo pipefail
+name=$1
+shift
+tree=0
+specs=()
+files=()
+while [ $# -gt 0 ] && [ "$1" != -- ]; do
+  case "$1" in
+    --tree) tree=1 ;;
+    --file) files+=("$2"); shift ;;
+    *) specs+=("$1") ;;
+  esac
+  shift
+done
+[ "${1:-}" = -- ] || { echo "usage: scripts/skip-unchanged NAME (--tree | PATHSPEC... [--file F]) -- CMD..." >&2; exit 2; }
+shift
+
+if [ -n "${CI:-}" ] || [ "${INTELLIGENCE_NO_SKIP:-0}" = 1 ]; then
+  exec "$@"
+fi
+
+# key prints the inputs' hash; any failure (a file that vanished, no Git) fails it, and CMD runs.
+# The key lists every input file with the blob hash of its bytes on disk. Tracked files take the
+# index's hash unless the index's stat data says the file may differ; only those, and untracked
+# (with --tree, also ignored) files, are read and hashed. So an edit changes the key, a touch or a
+# checkout that only moves times does not, and nothing reads the whole tree.
+key() {
+  local tracked changed others present hashes merged extra="" state="" goversion f h
+  local -a scope=("${specs[@]}") untracked=(--exclude-standard)
+  if [ "$tree" = 1 ]; then
+    scope=(. ':(exclude,glob)**/node_modules/**' ':(exclude,glob)**/work/**' ':(exclude).factory-scratch/**' ':(exclude)intelligence')
+    untracked=()
+    # what is tracked, anywhere (a tracked work/ file is a finding even though no walk reads it)
+    state=$(git rev-parse HEAD && { git rev-parse -q --verify origin/main || true; } && git ls-files -s) || return 1
+  fi
+  tracked=$(git ls-files -s -- "${scope[@]}") || return 1
+  changed=$(git diff-files --name-only -z -- "${scope[@]}" | tr '\0' '\n') || return 1
+  others=$(git ls-files -z -o "${untracked[@]}" -- "${scope[@]}" | tr '\0' '\n') || return 1
+  # A deleted tracked file is in $changed but has no bytes: hash only the files that exist.
+  present=$(printf '%s\n' "$changed" "$others" | while IFS= read -r f; do
+    if [ -n "$f" ] && [ -f "$f" ]; then printf '%s\n' "$f"; fi
+  done) || return 1
+  hashes=""
+  if [ -n "$present" ]; then
+    hashes=$(printf '%s\n' "$present" | git hash-object --no-filters --stdin-paths) || return 1
+  fi
+  merged=$(awk -F'\t' '
+    FILENAME == ARGV[1] { if ($1 != "") disk[$1] = $2; next }
+    FILENAME == ARGV[2] { if ($1 != "") gone[$1] = 1; next }
+    { split($1, m, " "); path = $2
+      if (path in disk) { print path "\t" disk[path]; seen[path] = 1 }
+      else if (!(path in gone)) print path "\t" m[2] }
+    END { for (p in disk) if (!(p in seen)) print p "\t" disk[p] }
+  ' <(paste <(printf '%s\n' "$present") <(printf '%s\n' "$hashes")) <(printf '%s\n' "$changed") <(printf '%s\n' "$tracked") | LC_ALL=C sort) || return 1
+  [ -n "$merged" ] || return 1
+  for f in "${files[@]}"; do
+    h=$(git hash-object --no-filters "$f") || return 1
+    extra+="$f $h"$'\n'
+  done
+  goversion=$(go env GOVERSION GOOS GOARCH GOFLAGS CGO_ENABLED) || return 1
+  { printf '%s\0' "$name" "$@"; printf '%s\n' "$goversion" "$state" "$merged" "$extra"; } | sha256sum | cut -c1-32
+}
+
+dir=$(git rev-parse --git-common-dir 2>/dev/null)/intelligence-skip-unchanged
+if ! k=$(key "$@" 2>/dev/null); then
+  exec "$@"
+fi
+stamp="$dir/$name-$k"
+if [ -e "$stamp" ]; then
+  echo "$name: unchanged since it last passed, skipped (scripts/skip-unchanged; make test-full always runs it)"
+  exit 0
+fi
+"$@"
+mkdir -p "$dir"
+touch "$stamp"
+# Keep a week of keys.
+find "$dir" -type f -mtime +7 -delete 2>/dev/null || true
