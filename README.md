@@ -2538,9 +2538,11 @@ make run        # http://localhost:8080 (needs DATABASE_URL and READONLY_DATABAS
 Tests talk to a fake Paseo daemon (`internal/paseo/paseotest`). Database tests get an isolated
 migrated database and read-only role (`internal/dbtest`) on the server in `TEST_DATABASE_URL`,
 which `scripts/with-test-postgres` sets when it is empty. By default, `scripts/with-test-postgres`
-reuses a warm tmpfs-backed Postgres 18 container (`intelligence-test-pg-warm` on `127.0.0.1:15432`)
-so repeated runs skip container startup and keep `TEST_DATABASE_URL` stable for Go's test cache;
-set `INTELLIGENCE_TEST_PG_EPHEMERAL=1` for a one-shot throwaway container removed on exit (or
+reuses a warm tmpfs-backed Postgres 18 container (`intelligence-test-pg-warm`, published on
+`127.0.0.1:15432`) so repeated runs skip container startup and keep `TEST_DATABASE_URL` stable for
+Go's test cache. Tests connect to the container's address on Docker's bridge network when the host
+can reach it, because the published port goes through `docker-proxy`, which makes every query's
+round trip 2-3x slower; `INTELLIGENCE_TEST_PG_VIA_PORT=1` uses the published port instead. Set `INTELLIGENCE_TEST_PG_EPHEMERAL=1` for a one-shot throwaway container removed on exit (or
 `INTELLIGENCE_TEST_PG_RESET=1` to recreate the warm container). If you point `TEST_DATABASE_URL`
 at your own Postgres, give that server `max_connections=2000` as `scripts/with-test-postgres` does
 so parallel test binaries and pooled connections never run out ("too many clients").
@@ -2549,16 +2551,21 @@ Every package whose tests use `dbtest` has a `TestMain` that calls `dbtest.RunWi
 by `make lint`): `dbtest` migrates one shared template database per migration hash (`tmpl_<hash>`)
 and reuses a pool of warm per-hash slot databases (`s_<hash>_<id>`) and cached per-slot account-role
 pools across tests. Between tests, `dbtest` verifies a schema/trigger/function/index/role
-fingerprint, resets session roles and GUCs (`RESET ROLE; RESET ALL`), and clears touched tables via
-FK-ordered `DELETE` + sequence restart (dropping and recreating any slot whose DDL, role, or seeded
-rows changed). On startup, `dbtest` automatically garbage-collects idle templates, slots, and roles
+fingerprint, resets session roles and GUCs (`RESET ROLE; RESET ALL`), and clears touched tables with
+`DELETE` + `setval` on each slot's own reset connection, where `session_replication_role = replica`
+skips the FK cascade triggers (dropping and recreating any slot whose DDL, role, or seeded rows
+changed). Nothing in a reset is DDL, so the tests' backends keep their cached plans. On startup, `dbtest` automatically garbage-collects idle templates, slots, and roles
 left by stale migration hashes while sparing any hash holding an advisory lock or active connection.
 
 Repo-wide file walks (hygiene scans, tracked/outgoing agent-output checks, doc-comment checks,
 server clock-formatting checks, and `dbtest`'s template/parallel checks) live behind the `lint`
 build tag so editing one package does not bust unrelated packages in `go test ./...`. `make test`
-and CI run them via `make lint` (`LINT_TESTS`), and the Docker image build runs `go test -tags=lint
--count=1 ./...`.
+and CI run them via `make lint` (`LINT_TESTS`, without `-race`: they only read files), and the
+Docker image build runs `go test -tags=lint -count=1 ./...`. `make test` skips `make lint`, the
+type check and gofmt + `go vet` when their inputs' bytes match a run that passed
+(`scripts/skip-unchanged`, keyed in the Git directory); `make test-full` and CI always run them.
+Tests keep their scratch in `t.TempDir()`: one that writes under the repository's `.factory-scratch/`
+changes a directory other tests' cache entries recorded, so they would re-run every time.
 
 `make lint-go` is the Go strictness wall, which `make lint`, `make preflight` and CI run. It runs
 golangci-lint v2 with `errcheck`, `exhaustive`, `govet`, `ineffassign`, `staticcheck` (every check

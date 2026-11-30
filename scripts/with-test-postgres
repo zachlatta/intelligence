@@ -11,6 +11,12 @@
 # connections). A periodic health check below also recycles the container if pg_isready fails or
 # tmpfs reaches >=90% with no active test sessions.
 #
+# Tests connect to the container's own address on Docker's bridge network when the host can reach
+# it, not to the published 127.0.0.1 port: that port goes through docker-proxy, a userspace relay
+# that made each query's round trip 2-3x slower (about 70-90 us direct, 170-240 us relayed) and
+# spent CPU on every byte. The published port stays, for older checkouts sharing the container,
+# and is the fallback (Docker Desktop, rootless Docker, or INTELLIGENCE_TEST_PG_VIA_PORT=1).
+#
 # Set INTELLIGENCE_TEST_PG_EPHEMERAL=1 for a one-shot container removed on exit (e.g. CI).
 # Set INTELLIGENCE_TEST_PG_RESET=1 to force recreating the warm container.
 # Logins still use SCRAM-SHA-256 with real passwords, but with one hash iteration instead of 4096.
@@ -18,6 +24,16 @@ set -euo pipefail
 if [ "${INTELLIGENCE_TEST_CAPACITY_HELD:-}" != 1 ]; then
   exec scripts/with-test-capacity "$0" "$@"
 fi
+
+# container_addr prints container $1's bridge address, if the host can reach Postgres there.
+container_addr() {
+  [ "${INTELLIGENCE_TEST_PG_VIA_PORT:-0}" != 1 ] || return 0
+  local addr
+  addr=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$1" 2>/dev/null | awk '{print $1}')
+  if [ -n "$addr" ] && (exec 3<>"/dev/tcp/${addr}/5432") 2>/dev/null; then
+    echo "$addr"
+  fi
+}
 
 pg_args=(
   -c fsync=off
@@ -50,6 +66,10 @@ if [ "${INTELLIGENCE_TEST_PG_EPHEMERAL:-0}" = 1 ]; then
   docker exec "$name" pg_isready -U postgres -h 127.0.0.1 >/dev/null
   port=$(docker port "$name" 5432/tcp | head -1 | sed 's/.*://')
   export TEST_DATABASE_URL="postgres://postgres:test@127.0.0.1:${port}/postgres?sslmode=disable"
+  addr=$(container_addr "$name")
+  if [ -n "$addr" ]; then
+    export TEST_DATABASE_URL="postgres://postgres:test@${addr}:5432/postgres?sslmode=disable"
+  fi
   "$@"
   exit $?
 fi
@@ -61,11 +81,23 @@ export TEST_DATABASE_URL="postgres://postgres:test@127.0.0.1:${port}/postgres?ss
 runtime_dir="${XDG_RUNTIME_DIR:-/tmp}"
 ready_file="${runtime_dir}/${name}.ready"
 lock_file="${runtime_dir}/${name}.lock"
+# The container's bridge address, written at each health check (empty: use the published port).
+addr_file="${runtime_dir}/${name}.addr"
+
+# use_direct_addr points TEST_DATABASE_URL at the address in addr_file if Postgres answers there.
+use_direct_addr() {
+  local addr=""
+  [ "${INTELLIGENCE_TEST_PG_VIA_PORT:-0}" != 1 ] && [ -s "$addr_file" ] && read -r addr < "$addr_file" || true
+  if [ -n "$addr" ] && (exec 3<>"/dev/tcp/${addr}/5432") 2>/dev/null; then
+    export TEST_DATABASE_URL="postgres://postgres:test@${addr}:5432/postgres?sslmode=disable"
+  fi
+}
 
 # Fast path (<1ms, zero docker forks): warm container was verified healthy recently and is listening.
 if [ "${INTELLIGENCE_TEST_PG_RESET:-0}" != 1 ] && [ -f "$ready_file" ]; then
   ready_age=$(( $(date +%s) - $(stat -c %Y "$ready_file" 2>/dev/null || echo 0) ))
   if [ "$ready_age" -lt 300 ] && (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
+    use_direct_addr
     exec "$@"
   fi
 fi
@@ -103,7 +135,9 @@ fi
     done
     docker exec "$name" pg_isready -U postgres -h 127.0.0.1 >/dev/null
   fi
+  { container_addr "$name" > "$addr_file.tmp" && mv "$addr_file.tmp" "$addr_file"; } 2>/dev/null || true
   touch "$ready_file"
 ) 9>"$lock_file"
 
+use_direct_addr
 exec "$@"
