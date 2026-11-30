@@ -1,4 +1,4 @@
-.PHONY: test test-suite test-pkg run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web
+.PHONY: test test-suite test-pkg preflight hooks run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web
 
 # What every commit must pass. Database tests need TEST_DATABASE_URL (a superuser URL); without it,
 # a throwaway Postgres runs in Docker for the length of the tests.
@@ -21,6 +21,18 @@ test-suite: typecheck-if-available
 test-pkg:
 	@test -n "$(PKG)" || { echo "usage: make test-pkg PKG=./internal/whatsnew"; exit 1; }
 	scripts/with-test-postgres env GOGC=50 GOMEMLIMIT=384MiB go test -race -parallel 6 -timeout=30m "$(PKG)"
+
+# The mechanical checks gates send work back for, in seconds, on the branch's outgoing commits
+# (origin/main..HEAD) and working tree: private strings, a missing What's New entry, migration
+# order and bundle drift (internal/preflight). Run it before handing off.
+preflight:
+	@scripts/preflight
+
+# Install the commit hooks (.githooks: preflight's private check) in this worktree only. Workflow
+# worktrees get them from the host when they are made.
+hooks:
+	git config extensions.worktreeConfig true
+	git config --worktree core.hooksPath .githooks
 
 # Type-check internal/web's browser scripts with TypeScript 7 (package.json pins it, bun.lock pins
 # its hashes). Errors not in internal/web/typecheck-baseline.json fail; so do fixed ones, until the

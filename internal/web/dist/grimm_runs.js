@@ -1656,7 +1656,201 @@ ${nextInput}` : nextInput;
     }
     renderTray();
     renderPanel(list);
+    scheduleMapRefresh();
   }
+  var MAP_SCOPE_KEY = "grimm-map-scope";
+  var mapState = {
+    ctl: null,
+    open: false,
+    opener: null,
+    timer: null
+  };
+  function rowForNode(n) {
+    for (const r of runsByProposal.values()) {
+      if (n.kind === "run" ? r.run_id === n.id : r.proposal_id === n.id && !r.run_id)
+        return r;
+    }
+    return null;
+  }
+  function cssAttr(v) {
+    return typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(v) : v.replace(/["\\]/g, "\\$&");
+  }
+  function focusWorkflowItem(r) {
+    const key = itemKey(r);
+    if (!key)
+      return false;
+    const k = cssAttr(key);
+    const tray = document.getElementById("g-needs-tray");
+    const pick = (sel) => {
+      const all = document.querySelectorAll(sel);
+      return all.length ? all[all.length - 1] : null;
+    };
+    let node = tray && !tray.hidden ? tray.querySelector(`.gw-tray-item[data-item-key="${k}"]`) : null;
+    if (node && tray && tray.classList.contains("is-collapsed"))
+      tray.querySelector(".gw-tray-toggle")?.click();
+    node = node || pick(`#g-items .gw-ask-card[data-proposal-id="${k}"]`) || pick(`#g-items .gw-card[data-proposal-id="${k}"]`) || pick(`#g-items [data-item-key="${k}"]`) || document.querySelector(`#g-workflows-panel [data-wf-key="${cssAttr(r.run_id || r.proposal_id || "")}"]`);
+    if (!node)
+      return false;
+    if (node.closest("#g-right") && isPhoneViewport())
+      document.querySelector('#g-tabs [data-tab="team"]')?.click();
+    node.scrollIntoView({ block: "center", behavior: "smooth" });
+    node.classList.add("g-jump-highlight");
+    setTimeout(() => node?.classList.remove("g-jump-highlight"), 2500);
+    const field = node.querySelector(".gw-reply-area, .gw-secret-input");
+    if (field)
+      setTimeout(() => field.focus({ preventScroll: true }), 350);
+    return true;
+  }
+  function mapActions(n) {
+    const r = rowForNode(n);
+    if (!r || isReleased(r))
+      return [];
+    const needs = ["ask", "signoff", "secret", "proposal"].includes(n.state);
+    return [{
+      label: needs ? n.kind === "proposal" ? "Review in this chat" : "Answer in this chat" : "Show in this chat",
+      primary: true,
+      run: () => {
+        closeMap();
+        focusWorkflowItem(r);
+      }
+    }];
+  }
+  function setMapScope(scope) {
+    for (const b of document.querySelectorAll("#g-map [data-map-scope]")) {
+      b.setAttribute("aria-pressed", b.dataset.mapScope === scope ? "true" : "false");
+    }
+    mapState.ctl?.setScope(scope);
+    try {
+      localStorage.setItem(MAP_SCOPE_KEY, scope);
+    } catch (_) {}
+  }
+  function openMap(opener) {
+    const dlg = document.getElementById("g-map");
+    if (!dlg || !mapState.ctl)
+      return;
+    mapState.open = true;
+    mapState.opener = opener || document.activeElement;
+    dlg.hidden = false;
+    document.getElementById("g-map-btn")?.setAttribute("aria-expanded", "true");
+    mapState.ctl.refresh();
+    setTimeout(() => {
+      mapState.ctl?.fit(false);
+      document.querySelector("#g-map .dag-stage")?.focus({ preventScroll: true });
+    }, 0);
+  }
+  function closeMap() {
+    const dlg = document.getElementById("g-map");
+    if (!dlg || !mapState.open)
+      return;
+    mapState.open = false;
+    dlg.hidden = true;
+    document.getElementById("g-map-btn")?.setAttribute("aria-expanded", "false");
+    const back = mapState.opener;
+    mapState.opener = null;
+    if (back && document.contains(back))
+      back.focus({ preventScroll: true });
+  }
+  function scheduleMapRefresh() {
+    if (!mapState.ctl)
+      return;
+    if (mapState.timer)
+      clearTimeout(mapState.timer);
+    mapState.timer = setTimeout(() => {
+      mapState.timer = null;
+      mapState.ctl?.refresh();
+    }, 600);
+  }
+  function initWorkflowMap() {
+    const host = document.getElementById("g-map-dag");
+    const dag = window.workflowDag;
+    if (!host || !dag || mapState.ctl)
+      return;
+    let scope = "all";
+    try {
+      if (localStorage.getItem(MAP_SCOPE_KEY) === "session")
+        scope = "session";
+    } catch (_) {}
+    const count = document.getElementById("g-map-count");
+    mapState.ctl = dag.mount(host, {
+      currentSession: sessionID(),
+      scope,
+      wheelPan: true,
+      pollMs: () => mapState.open ? 5000 : 30000,
+      actions: mapActions,
+      sessionEmptyText: "Nothing unfinished is linked to this session.",
+      onUpdate: (u) => {
+        if (count) {
+          count.hidden = u.count === 0;
+          count.textContent = String(u.count);
+          count.classList.toggle("is-waiting", u.needsYou > 0);
+        }
+        const btn = document.getElementById("g-map-btn");
+        if (btn)
+          btn.title = `Workflow map: ${u.count} unfinished${u.needsYou ? `, ${u.needsYou} need${u.needsYou === 1 ? "s" : ""} you` : ""}`;
+        const more = document.getElementById("g-more-map-val");
+        if (more)
+          more.textContent = u.count ? String(u.count) : "";
+        const nAll = document.getElementById("g-map-n-all");
+        if (nAll)
+          nAll.textContent = String(u.count);
+        const nSes = document.getElementById("g-map-n-session");
+        if (nSes)
+          nSes.textContent = String(u.sessionCount);
+      }
+    });
+    setMapScope(scope);
+    const opener = (id, closeMenu) => {
+      document.getElementById(id)?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (closeMenu) {
+          const pop = document.getElementById("g-more-pop");
+          if (pop)
+            pop.hidden = true;
+          document.querySelector(".g-bar")?.classList.remove("is-expanded");
+          document.getElementById("g-bar-toggle")?.setAttribute("aria-expanded", "false");
+        }
+        if (mapState.open)
+          closeMap();
+        else
+          openMap(closeMenu ? document.getElementById("g-bar-toggle") : e.currentTarget);
+      });
+    };
+    opener("g-map-btn");
+    opener("g-workflows-map");
+    opener("g-more-map", true);
+    document.getElementById("g-map-close")?.addEventListener("click", closeMap);
+    const dlg = document.getElementById("g-map");
+    dlg?.addEventListener("click", (e) => {
+      const t = e.target;
+      if (t === dlg) {
+        closeMap();
+        return;
+      }
+      const sc = t.closest("[data-map-scope]");
+      if (sc)
+        setMapScope(sc.dataset.mapScope === "session" ? "session" : "all");
+      if (t.closest('[data-dag-scope="all"]'))
+        setMapScope("all");
+    });
+    document.addEventListener("keydown", (e) => {
+      if (!mapState.open || e.key !== "Escape")
+        return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (mapState.ctl?.selected())
+        mapState.ctl.select(null);
+      else
+        closeMap();
+    }, true);
+  }
+  try {
+    if (typeof document !== "undefined" && typeof document.getElementById === "function") {
+      if (document.readyState === "loading")
+        document.addEventListener("DOMContentLoaded", initWorkflowMap);
+      else
+        initWorkflowMap();
+    }
+  } catch (_) {}
   window.grimmRuns = {
     renderCard,
     renderAskCard,
@@ -1667,6 +1861,8 @@ ${nextInput}` : nextInput;
     findMentionedPending,
     renderTray,
     update,
-    renderPanel
+    renderPanel,
+    openMap,
+    closeMap
   };
 })();

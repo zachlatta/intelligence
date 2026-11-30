@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Set up and check the private object storage bucket that holds the devbox image (Hetzner Object
+# Storage on the devboxes account).
+#
+#   S3_ENDPOINT=https://<location>.your-objectstorage.com S3_BUCKET=<bucket> deploy/devbox/bucket create
+#   S3_ENDPOINT=... S3_BUCKET=... deploy/devbox/bucket check
+#
+# create  makes the bucket if it is not there (private ACL), then runs check. A bucket that exists
+#         but answers 403 belongs to someone else (or the keys lack access): it stops.
+# check   the bucket exists and the keys reach it, and an unsigned listing is refused, so nothing
+#         in it is public. Boxes fetch the image only with short-lived presigned URLs.
+#
+# Environment (as deploy/devbox/upload):
+#   S3_ENDPOINT   https endpoint (required)          S3_BUCKET   bucket name (required)
+#   S3_REGION     SigV4 region (default: the endpoint's first label, e.g. fsn1)
+#   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY   credentials, from the environment only (for a workflow
+#                 run: intelligence secret env --run <id> AWS_ACCESS_KEY_ID=... -- deploy/devbox/bucket);
+#                 they reach curl on stdin, never as arguments
+#   DRY_RUN=1     print what would be done and exit
+set -euo pipefail
+
+die() { printf 'bucket: %s\n' "$*" >&2; exit 1; }
+usage() { sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "$0" >&2; exit 2; }
+
+action=${1:-}
+case "$action" in create|check) ;; *) usage ;; esac
+
+: "${S3_ENDPOINT:?set S3_ENDPOINT (e.g. https://fsn1.your-objectstorage.com)}"
+: "${S3_BUCKET:?set S3_BUCKET}"
+endpoint=${S3_ENDPOINT%/}
+case "$endpoint" in
+  https://*) ;;
+  http://127.0.0.1:*|http://localhost:*) ;; # tests against a local fake
+  *) die "S3_ENDPOINT must be https" ;;
+esac
+[[ "$S3_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]] || die "S3_BUCKET is not a valid bucket name"
+host=${endpoint#*://}
+region=${S3_REGION:-${host%%.*}}
+url="$endpoint/$S3_BUCKET"
+
+if [ "${DRY_RUN:-}" = 1 ]; then
+  [ "$action" = create ] && echo "bucket: would create $url (private) if it does not exist"
+  echo "bucket: would check $url is reachable with the keys and refuses unsigned listing"
+  exit 0
+fi
+: "${AWS_ACCESS_KEY_ID:?set AWS_ACCESS_KEY_ID (from the environment, never committed)}"
+: "${AWS_SECRET_ACCESS_KEY:?set AWS_SECRET_ACCESS_KEY (from the environment, never committed)}"
+
+# curl options with the credentials go in on stdin (-K -), so they never show in ps
+cfg_quote() { local s=${1//\\/\\\\}; printf '%s' "${s//\"/\\\"}"; }
+s3() { # s3 <curl args...>: prints the HTTP status
+  printf 'user = "%s:%s"\n' "$(cfg_quote "$AWS_ACCESS_KEY_ID")" "$(cfg_quote "$AWS_SECRET_ACCESS_KEY")" |
+    curl -K - --aws-sigv4 "aws:amz:$region:s3" -sS -o /dev/null -w '%{http_code}' \
+      -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" "$@"
+}
+
+if [ "$action" = create ]; then
+  code=$(s3 -I "$url") || die "cannot reach $endpoint"
+  case "$code" in
+    200) echo "bucket: $S3_BUCKET exists" ;;
+    404)
+      code=$(s3 -X PUT -T /dev/null -H "x-amz-acl: private" "$url") || die "PUT $S3_BUCKET failed"
+      [ "$code" = 200 ] || die "creating $S3_BUCKET: HTTP $code"
+      echo "bucket: created $S3_BUCKET (private)"
+      ;;
+    403) die "$S3_BUCKET: HTTP 403: it belongs to another account, or these keys cannot reach it" ;;
+    *) die "HEAD $S3_BUCKET: HTTP $code" ;;
+  esac
+fi
+
+code=$(s3 -I "$url") || die "cannot reach $endpoint"
+case "$code" in
+  200) ;;
+  404) die "$S3_BUCKET does not exist (bucket create makes it)" ;;
+  *) die "HEAD $S3_BUCKET: HTTP $code" ;;
+esac
+anon=$(curl -sS -o /dev/null -w '%{http_code}' "$url?list-type=2&max-keys=1") || die "cannot reach $endpoint"
+case "$anon" in
+  401|403) ;;
+  2*) die "$S3_BUCKET is public: an unsigned listing returned HTTP $anon; make it private" ;;
+  *) die "unsigned listing of $S3_BUCKET: HTTP $anon, expected 403" ;;
+esac
+echo "bucket: $S3_BUCKET is reachable with the keys and private (unsigned listing: HTTP $anon)"

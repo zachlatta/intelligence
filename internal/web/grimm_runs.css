@@ -668,3 +668,43 @@
   .gw-inline-card .gw-reply-area { min-height: 1.75rem; font-size: 12px; }
   .gw-edit-grid { grid-template-columns: 1fr; }
 }
+
+/* ---------- workflow map (workflow_dag.ts) over the session ---------- */
+.g-map-btn { display: inline-flex; align-items: center; gap: .35rem; height: 1.65rem; padding: 0 .5rem; border: 1px solid var(--line);
+  border-radius: 7px; background: var(--panel); color: var(--fg-2); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer;
+  white-space: nowrap; transition: border-color .15s, background .15s, color .15s; }
+.g-map-btn:hover, .g-map-btn[aria-expanded="true"] { border-color: var(--line-strong); background: var(--bg-muted); color: var(--fg); }
+.g-map-btn svg { flex: none; }
+.g-map-count { min-width: 1.05rem; height: 1.05rem; padding: 0 .3rem; border-radius: 999px; background: var(--bg-muted); color: var(--fg-2);
+  font-size: 10.5px; line-height: 1.05rem; text-align: center; font-variant-numeric: tabular-nums; }
+.g-map-count.is-waiting { background: var(--orange); color: #fff; }
+.g-map-count[hidden] { display: none; }
+.g-wf-map-btn { margin-left: auto; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--fg-2);
+  font: inherit; font-size: 11.5px; font-weight: 600; padding: .05rem .45rem; cursor: pointer; }
+.g-wf-map-btn:hover { border-color: var(--line-strong); color: var(--fg); }
+.g-map-backdrop { position: fixed; inset: 0; z-index: 64; display: flex; padding: 1.25rem; background: rgba(0, 0, 0, .38);
+  animation: g-map-fade .16s ease-out; }
+.g-map-backdrop[hidden] { display: none; }
+.g-map-sheet { display: flex; flex-direction: column; width: 100%; max-width: 92rem; margin: 0 auto; min-height: 0; background: var(--panel);
+  border: 1px solid var(--line-strong); border-radius: 14px; box-shadow: var(--shadow-md); overflow: hidden; }
+.g-map-head { display: flex; align-items: center; gap: .75rem; flex-wrap: wrap; padding: .65rem .8rem .65rem 1rem; border-bottom: 1px solid var(--line); }
+.g-map-head h2 { margin: 0; font-size: 15px; }
+.g-map-sub { flex: 1; min-width: 12rem; }
+.g-map-scope { display: inline-flex; padding: 2px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg-subtle); }
+.g-map-scope button { border: 0; border-radius: 6px; background: transparent; color: var(--muted); font: inherit; font-size: 12px; font-weight: 600;
+  padding: .2rem .6rem; cursor: pointer; }
+.g-map-scope button[aria-pressed="true"] { background: var(--panel); color: var(--fg); box-shadow: var(--shadow); }
+.g-map-scope-n { color: var(--faint); font-variant-numeric: tabular-nums; }
+.g-map-body { flex: 1; min-height: 0; display: flex; }
+.g-map-body.dag { border: 0; border-radius: 0; box-shadow: none; }
+.g-map-body.dag .dag-stage { flex: 1; height: auto; }
+@keyframes g-map-fade { from { opacity: 0; } to { opacity: 1; } }
+@media (max-width: 780px) {
+  .g-map-label { display: none; }
+  .g-map-btn { padding: 0 .4rem; }
+  .g-map-backdrop { padding: 0; }
+  .g-map-sheet { border-radius: 0; border: 0; }
+  .g-map-sub { display: none; }
+  .g-map-head { gap: .5rem; padding: .5rem .6rem; }
+  .g-map-head .g-icon { margin-left: auto; }
+}

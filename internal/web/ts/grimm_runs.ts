@@ -17,6 +17,8 @@ import type {
   GrimmWorkflowItem,
   GrimmWorkflowStep,
 } from "./grimm/types";
+import type { DagNode } from "./workflow_dag/model";
+import type { DagAction, DagController } from "./workflow_dag/view";
 
 interface SteerActionState {
   busy?: string;
@@ -1759,6 +1761,187 @@ function update(items?: GrimmWorkflowItem[] | null): void {
   }
   renderTray();
   renderPanel(list);
+  scheduleMapRefresh();
+}
+
+// ---------- workflow map ----------
+// The header's Map button (and the Workflows panel's, and the ⋯ menu's) opens the account's
+// workflow map (workflow_dag.ts) over the session: every unfinished run and pending proposal and
+// what each waits on, this session's nodes marked. A node this session tracks jumps back to its
+// card here; any other opens its run, proposal or own Grimm session.
+
+const MAP_SCOPE_KEY = "grimm-map-scope";
+const mapState: { ctl: DagController | null; open: boolean; opener: HTMLElement | null; timer: ReturnType<typeof setTimeout> | null } = {
+  ctl: null, open: false, opener: null, timer: null,
+};
+
+// rowForNode is this session's row of a map node: its run, else its proposal.
+function rowForNode(n: DagNode): GrimmWorkflowItem | null {
+  for (const r of runsByProposal.values()) {
+    if (n.kind === "run" ? r.run_id === n.id : r.proposal_id === n.id && !r.run_id) return r;
+  }
+  return null;
+}
+
+function cssAttr(v: string): string {
+  return typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(v) : v.replace(/["\\]/g, "\\$&");
+}
+
+// focusWorkflowItem scrolls to the card of a row in this session (the Needs you tray first, then
+// the newest card in the thread, then the Workflows panel) and flashes it.
+function focusWorkflowItem(r: GrimmWorkflowItem): boolean {
+  const key = itemKey(r);
+  if (!key) return false;
+  const k = cssAttr(key);
+  const tray = document.getElementById("g-needs-tray");
+  const pick = (sel: string): HTMLElement | null => {
+    const all = document.querySelectorAll<HTMLElement>(sel);
+    return all.length ? all[all.length - 1] as HTMLElement : null;
+  };
+  let node = tray && !tray.hidden ? tray.querySelector<HTMLElement>(`.gw-tray-item[data-item-key="${k}"]`) : null;
+  if (node && tray && tray.classList.contains("is-collapsed")) tray.querySelector<HTMLElement>(".gw-tray-toggle")?.click();
+  node = node
+    || pick(`#g-items .gw-ask-card[data-proposal-id="${k}"]`)
+    || pick(`#g-items .gw-card[data-proposal-id="${k}"]`)
+    || pick(`#g-items [data-item-key="${k}"]`)
+    || document.querySelector<HTMLElement>(`#g-workflows-panel [data-wf-key="${cssAttr(r.run_id || r.proposal_id || "")}"]`);
+  if (!node) return false;
+  if (node.closest("#g-right") && isPhoneViewport()) document.querySelector<HTMLElement>('#g-tabs [data-tab="team"]')?.click();
+  node.scrollIntoView({ block: "center", behavior: "smooth" });
+  node.classList.add("g-jump-highlight");
+  setTimeout(() => node?.classList.remove("g-jump-highlight"), 2500);
+  const field = node.querySelector<HTMLElement>(".gw-reply-area, .gw-secret-input");
+  if (field) setTimeout(() => field.focus({ preventScroll: true }), 350);
+  return true;
+}
+
+function mapActions(n: DagNode): DagAction[] {
+  const r = rowForNode(n);
+  if (!r || isReleased(r)) return [];
+  const needs = ["ask", "signoff", "secret", "proposal"].includes(n.state);
+  return [{
+    label: needs ? (n.kind === "proposal" ? "Review in this chat" : "Answer in this chat") : "Show in this chat",
+    primary: true,
+    run: () => {
+      closeMap();
+      focusWorkflowItem(r);
+    },
+  }];
+}
+
+function setMapScope(scope: "all" | "session"): void {
+  for (const b of document.querySelectorAll<HTMLElement>("#g-map [data-map-scope]")) {
+    b.setAttribute("aria-pressed", b.dataset.mapScope === scope ? "true" : "false");
+  }
+  mapState.ctl?.setScope(scope);
+  try { localStorage.setItem(MAP_SCOPE_KEY, scope); } catch (_) { /* private mode */ }
+}
+
+function openMap(opener?: HTMLElement | null): void {
+  const dlg = document.getElementById("g-map");
+  if (!dlg || !mapState.ctl) return;
+  mapState.open = true;
+  mapState.opener = opener || (document.activeElement as HTMLElement | null);
+  dlg.hidden = false;
+  document.getElementById("g-map-btn")?.setAttribute("aria-expanded", "true");
+  void mapState.ctl.refresh();
+  setTimeout(() => {
+    mapState.ctl?.fit(false);
+    document.querySelector<HTMLElement>("#g-map .dag-stage")?.focus({ preventScroll: true });
+  }, 0);
+}
+
+function closeMap(): void {
+  const dlg = document.getElementById("g-map");
+  if (!dlg || !mapState.open) return;
+  mapState.open = false;
+  dlg.hidden = true;
+  document.getElementById("g-map-btn")?.setAttribute("aria-expanded", "false");
+  const back = mapState.opener;
+  mapState.opener = null;
+  if (back && document.contains(back)) back.focus({ preventScroll: true });
+}
+
+// scheduleMapRefresh re-reads the map soon after the session's runs change, so it follows the
+// same stream the cards do.
+function scheduleMapRefresh(): void {
+  if (!mapState.ctl) return;
+  if (mapState.timer) clearTimeout(mapState.timer);
+  mapState.timer = setTimeout(() => { mapState.timer = null; void mapState.ctl?.refresh(); }, 600);
+}
+
+function initWorkflowMap(): void {
+  const host = document.getElementById("g-map-dag");
+  const dag = window.workflowDag;
+  if (!host || !dag || mapState.ctl) return;
+  let scope: "all" | "session" = "all";
+  try { if (localStorage.getItem(MAP_SCOPE_KEY) === "session") scope = "session"; } catch (_) { /* private mode */ }
+  const count = document.getElementById("g-map-count");
+  mapState.ctl = dag.mount(host, {
+    currentSession: sessionID(),
+    scope,
+    wheelPan: true,
+    pollMs: () => (mapState.open ? 5000 : 30000),
+    actions: mapActions,
+    sessionEmptyText: "Nothing unfinished is linked to this session.",
+    onUpdate: (u) => {
+      if (count) {
+        count.hidden = u.count === 0;
+        count.textContent = String(u.count);
+        count.classList.toggle("is-waiting", u.needsYou > 0);
+      }
+      const btn = document.getElementById("g-map-btn");
+      if (btn) btn.title = `Workflow map: ${u.count} unfinished${u.needsYou ? `, ${u.needsYou} need${u.needsYou === 1 ? "s" : ""} you` : ""}`;
+      const more = document.getElementById("g-more-map-val");
+      if (more) more.textContent = u.count ? String(u.count) : "";
+      const nAll = document.getElementById("g-map-n-all");
+      if (nAll) nAll.textContent = String(u.count);
+      const nSes = document.getElementById("g-map-n-session");
+      if (nSes) nSes.textContent = String(u.sessionCount);
+    },
+  });
+  setMapScope(scope);
+  const opener = (id: string, closeMenu?: boolean): void => {
+    document.getElementById(id)?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (closeMenu) {
+        const pop = document.getElementById("g-more-pop");
+        if (pop) pop.hidden = true;
+        document.querySelector(".g-bar")?.classList.remove("is-expanded");
+        document.getElementById("g-bar-toggle")?.setAttribute("aria-expanded", "false");
+      }
+      if (mapState.open) closeMap();
+      else openMap(closeMenu ? document.getElementById("g-bar-toggle") : e.currentTarget as HTMLElement);
+    });
+  };
+  opener("g-map-btn");
+  opener("g-workflows-map");
+  opener("g-more-map", true);
+  document.getElementById("g-map-close")?.addEventListener("click", closeMap);
+  const dlg = document.getElementById("g-map");
+  dlg?.addEventListener("click", (e) => {
+    const t = e.target as HTMLElement;
+    if (t === dlg) { closeMap(); return; }
+    const sc = t.closest<HTMLElement>("[data-map-scope]");
+    if (sc) setMapScope(sc.dataset.mapScope === "session" ? "session" : "all");
+    if (t.closest('[data-dag-scope="all"]')) setMapScope("all");
+  });
+  document.addEventListener("keydown", (e) => {
+    if (!mapState.open || e.key !== "Escape") return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (mapState.ctl?.selected()) mapState.ctl.select(null);
+    else closeMap();
+  }, true);
+}
+
+try {
+  if (typeof document !== "undefined" && typeof document.getElementById === "function") {
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", initWorkflowMap);
+    else initWorkflowMap();
+  }
+} catch (_) {
+  // The map is an extra; a page or harness without it keeps every card working.
 }
 
 window.grimmRuns = {
@@ -1772,4 +1955,6 @@ window.grimmRuns = {
   renderTray,
   update,
   renderPanel,
+  openMap,
+  closeMap,
 };
