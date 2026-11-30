@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -32,7 +34,9 @@ type Hire struct {
 	Name     string `json:"name"`
 	Provider string `json:"provider"` // provider or provider/model; "" lets the balancer choose
 	Task     string `json:"task"`
+	Budget   int    `json:"budget"` // hires its own subtree may make (0: it cannot hire)
 	Peers    []string
+	Parent   string `json:"-"` // the worker hiring it; "" is the manager or the human
 }
 
 var nonName = regexp.MustCompile(`[^a-z0-9_-]+`)
@@ -87,21 +91,67 @@ func (s *Service) hire(ctx context.Context, tx pgx.Tx, sess Session, h Hire, act
 	if !sess.sandboxReady() {
 		return Worker{}, Candidate{}, conflict("the session's sandbox container is not running yet")
 	}
-	var live int
+	if h.Budget < 0 || h.Budget > MaxWorkersLimit {
+		return Worker{}, Candidate{}, badRequest("--budget is 0 to %d", MaxWorkersLimit)
+	}
+	maxDepth := sess.MaxDepth
+	if maxDepth < 1 {
+		maxDepth = DefaultMaxDepth
+	}
+	var par *treeNode
+	depth := 0
+	if h.Parent != "" {
+		p, err := treeWorker(ctx, tx, sess.ID, h.Parent)
+		if err != nil {
+			return Worker{}, Candidate{}, err
+		}
+		if !liveStatus(p.Status) {
+			return Worker{}, Candidate{}, conflict("%s is %s and cannot hire", p.Name, p.Status)
+		}
+		par, depth = &p, p.Depth+1
+		if depth >= maxDepth {
+			return Worker{}, Candidate{}, refuse(403, "a sub-worker of %s would be %d levels deep, past the session's max depth of %d; do this part yourself", p.Name, depth+1, maxDepth)
+		}
+	}
+	if h.Budget > 0 && depth+1 >= maxDepth {
+		return Worker{}, Candidate{}, badRequest("a worker %d levels deep cannot hire (the session's max depth is %d), so it cannot use a --budget; omit it", depth+1, maxDepth)
+	}
+	if par != nil {
+		if cost := 1 + h.Budget; cost > par.Budget {
+			if par.Budget == 0 {
+				return Worker{}, Candidate{}, refuse(403, "your hire budget is spent; post to your parent or grimm on the bus if you need more help")
+			}
+			return Worker{}, Candidate{}, refuse(403, "this hire costs %d of your hire budget (1, plus --budget %d) and you have %d left", cost, h.Budget, par.Budget)
+		}
+	}
+	var live, children, recent int
 	taken := map[string]bool{}
-	rows, err := tx.Query(ctx, `SELECT name, status FROM grimm_workers WHERE session_id = $1`, sess.ID)
+	var siblings []string
+	since := s.now().Add(-time.Minute)
+	rows, err := tx.Query(ctx, `SELECT name, status, coalesce(parent, ''), created_at FROM grimm_workers WHERE session_id = $1`, sess.ID)
 	if err != nil {
 		return Worker{}, Candidate{}, err
 	}
 	for rows.Next() {
-		var n, st string
-		if err := rows.Scan(&n, &st); err != nil {
+		var n, st, parent string
+		var at time.Time
+		if err := rows.Scan(&n, &st, &parent, &at); err != nil {
 			rows.Close()
 			return Worker{}, Candidate{}, err
 		}
 		taken[n] = true
-		if st == "starting" || st == "running" || st == "idle" {
+		alive := st == "starting" || st == "running" || st == "idle"
+		if alive {
 			live++
+		}
+		if par != nil && parent == par.Name {
+			siblings = append(siblings, n)
+			if alive {
+				children++
+			}
+			if at.After(since) {
+				recent++
+			}
 		}
 	}
 	rows.Close()
@@ -110,6 +160,17 @@ func (s *Service) hire(ctx context.Context, tx pgx.Tx, sess Session, h Hire, act
 	}
 	if live >= sess.MaxWorkers {
 		return Worker{}, Candidate{}, conflict("live-worker cap reached (%d/%d): archive a finished worker before hiring another, or raise the cap", live, sess.MaxWorkers)
+	}
+	if par != nil {
+		if children >= MaxChildren {
+			return Worker{}, Candidate{}, conflict("you already have %d live sub-workers, the most one worker may have: archive a finished one first", children)
+		}
+		if recent >= MaxHiresPerMinute {
+			return Worker{}, Candidate{}, conflict("at most %d hires per minute per worker: wait a minute, or end your turn and let your sub-workers work", MaxHiresPerMinute)
+		}
+		if live >= sess.MaxWorkers-ManagerReserve {
+			return Worker{}, Candidate{}, conflict("the last %d slots of the session's cap (%d/%d live) are reserved for the manager: do this part yourself", ManagerReserve, live, sess.MaxWorkers)
+		}
 	}
 	c, err := pick(ctx, tx, sess, role, h.Provider)
 	if err != nil {
@@ -132,31 +193,55 @@ func (s *Service) hire(ctx context.Context, tx pgx.Tx, sess Session, h Hire, act
 		maxSeq = max(maxSeq, all)
 	}
 	peers := h.Peers
-	if peers == nil {
+	if peers == nil && par != nil {
+		peers = append(siblings, par.Name) // a sub-worker's peers are its siblings and its parent
+	} else if peers == nil {
 		for n := range taken {
 			peers = append(peers, n)
 		}
 	}
+	parentName := ""
+	if par != nil {
+		parentName = par.Name
+	}
+	spot := Spot{Name: name, Role: role, Task: task, Parent: parentName, Budget: h.Budget, Depth: depth}
 	cmd, err := enqueue(ctx, tx, sess.Host, hostclient.CreateAgentKind, hostclient.CreateAgentArgs{
 		WorkspaceID: sess.WorkspaceID, Provider: c.Provider, Model: c.Model, Thinking: c.Thinking, Mode: c.Mode(),
-		Title: fmt.Sprintf("Grimm/%s (%s)", name, role), Prompt: workerPrompt(sess, name, role, task, peers, texts),
+		Title: fmt.Sprintf("Grimm/%s (%s)", name, role), Prompt: workerTreePrompt(sess, spot, peers, texts),
 		Labels: map[string]string{SessionLabel: sess.ID, RoleLabel: role, NameLabel: name, LiveLabel: hostclient.LiveSteady},
 	}, commandTTL, s.now())
 	if err != nil {
 		return Worker{}, Candidate{}, err
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO grimm_workers (session_id, account_id, name, role, provider, model, thinking, mode, login,
-		long_window, score, remaining_pct, host, command_id, task, directive_seq, turn_at, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $17)`,
+		long_window, score, remaining_pct, host, command_id, task, directive_seq, turn_at, created_at, parent, depth, hire_budget)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $17, nullif($18, ''), $19, $20)`,
 		sess.ID, sess.Account, name, role, c.Provider, c.Model, c.Thinking, c.Mode(), c.Login, c.LongWindow, c.Score, c.RemainingPct,
-		sess.Host, cmd.ID, task, maxSeq, s.now()); err != nil {
+		sess.Host, cmd.ID, task, maxSeq, s.now(), parentName, depth, h.Budget); err != nil {
 		return Worker{}, Candidate{}, err
 	}
 	line := fmt.Sprintf("Hired %s (%s) on %s [%s %s, rem=%s, score=%s]", name, role, c.Spec(), c.Login, c.LongWindow, pct(c.RemainingPct), signed(c.Score))
-	if _, err := busRow(ctx, tx, sess, "manager", name, "system", line); err != nil {
+	if h.Budget > 0 {
+		line += fmt.Sprintf(" with a hire budget of %d", h.Budget)
+	}
+	from := "manager"
+	if par != nil {
+		from = par.Name
+		if _, err := tx.Exec(ctx, `UPDATE grimm_workers SET hire_budget = hire_budget - $3 WHERE session_id = $1 AND name = $2`,
+			sess.ID, par.Name, 1+h.Budget); err != nil {
+			return Worker{}, Candidate{}, err
+		}
+		// the manager hears of sub-hires in its next update, without a wakeup of their own
+		if err := s.foldUpdate(ctx, tx, sess, "hire:"+name, par.Name+" hired "+name,
+			fmt.Sprintf("%s hired sub-worker %s (%s) on %s: %s", par.Name, name, role, c.Spec(), cut(oneLine(task), 160))); err != nil {
+			return Worker{}, Candidate{}, err
+		}
+	}
+	if _, err := busRow(ctx, tx, sess, from, name, "system", line); err != nil {
 		return Worker{}, Candidate{}, err
 	}
-	if err := event(ctx, tx, sess, actor, "hire", "info", line, map[string]any{"worker": name, "role": role, "candidate": c, "task": task}); err != nil {
+	if err := event(ctx, tx, sess, actor, "hire", "info", line, map[string]any{"worker": name, "role": role, "candidate": c, "task": task,
+		"parent": parentName, "depth": depth, "budget": h.Budget}); err != nil {
 		return Worker{}, Candidate{}, err
 	}
 	w := Worker{Name: name, Role: role, Provider: c.Provider, Model: c.Model, Thinking: c.Thinking, Login: c.Login, LongWindow: c.LongWindow,
@@ -230,8 +315,12 @@ func (s *Service) say(ctx context.Context, tx pgx.Tx, sess Session, from, name, 
 		return "", err
 	}
 	header := "[Message from the Grimm manager]"
-	if from == "human" {
+	switch from {
+	case "human":
 		header = "[Message from the human, through the Grimm page]"
+	case "manager", ManagerName:
+	default:
+		header = "[Message from your parent " + from + "]"
 	}
 	cmdID, err := s.tell(ctx, tx, sess, w, header+"\n\n"+text)
 	if err != nil {
@@ -251,6 +340,12 @@ func (s *Service) say(ctx context.Context, tx pgx.Tx, sess Session, from, name, 
 }
 
 func (s *Service) stop(ctx context.Context, tx pgx.Tx, sess Session, actor, name string) (string, error) {
+	return s.stopTree(ctx, tx, sess, actor, name, false)
+}
+
+// stopTree interrupts a worker's turn and, with tree, the turns of its working descendants. A
+// parent is often stopped to redirect it, so by default its sub-workers carry on.
+func (s *Service) stopTree(ctx context.Context, tx pgx.Tx, sess Session, actor, name string, tree bool) (string, error) {
 	w, err := worker(ctx, tx, sess.ID, name)
 	if err != nil {
 		return "", err
@@ -261,10 +356,30 @@ func (s *Service) stop(ctx context.Context, tx pgx.Tx, sess Session, actor, name
 	if _, err := enqueue(ctx, tx, sess.Host, hostclient.CancelAgentKind, hostclient.AgentArgs{AgentID: w.AgentID}, commandTTL, s.now()); err != nil {
 		return "", err
 	}
-	if err := event(ctx, tx, sess, actor, "stop", "info", "Stopped "+w.Name+"'s turn", map[string]string{"worker": w.Name}); err != nil {
+	stopped := []string{w.Name}
+	if tree {
+		nodes, err := subtree(ctx, tx, sess.ID, w.Name)
+		if err != nil {
+			return "", err
+		}
+		for _, n := range nodes {
+			if n.AgentID == "" || (n.Status != "running" && n.Status != "starting") {
+				continue
+			}
+			if _, err := enqueue(ctx, tx, sess.Host, hostclient.CancelAgentKind, hostclient.AgentArgs{AgentID: n.AgentID}, commandTTL, s.now()); err != nil {
+				return "", err
+			}
+			stopped = append(stopped, n.Name)
+		}
+	}
+	text := "Stopped " + w.Name + "'s turn"
+	if len(stopped) > 1 {
+		text = "Stopped the turns of " + strings.Join(stopped, ", ")
+	}
+	if err := event(ctx, tx, sess, actor, "stop", "info", text, map[string]any{"worker": w.Name, "workers": stopped}); err != nil {
 		return "", err
 	}
-	return "stopped " + w.Name, notify(ctx, tx, sess.ID)
+	return "stopped " + strings.Join(stopped, ", "), notify(ctx, tx, sess.ID)
 }
 
 // archiveWorkers archives one worker, or with name "" every one not yet archived. Their files stay.
@@ -273,29 +388,49 @@ func (s *Service) archiveWorkers(ctx context.Context, tx pgx.Tx, sess Session, n
 }
 
 func (s *Service) archiveWorkersOpts(ctx context.Context, tx pgx.Tx, sess Session, name, actor string, stopFirst bool) ([]string, error) {
-	q := `SELECT name, agent_id FROM grimm_workers WHERE session_id = $1 AND status <> 'archived' AND ($2 = '' OR name = $2) ORDER BY created_at`
-	rows, err := tx.Query(ctx, q, sess.ID, name)
-	if err != nil {
-		return nil, err
+	return s.archiveTree(ctx, tx, sess, name, name != "", actor, stopFirst)
+}
+
+// archiveTree archives root's subtree, deepest first, and root itself with includeRoot (root "":
+// every worker). A descendant still on a turn is cancelled first. News addressed to an archived
+// node that must not be lost (a result, question or blocker) goes to its nearest live ancestor.
+func (s *Service) archiveTree(ctx context.Context, tx pgx.Tx, sess Session, root string, includeRoot bool, actor string, stopFirst bool) ([]string, error) {
+	type wa struct {
+		name, agent string
+		cancel      bool
 	}
-	type wa struct{ name, agent string }
-	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (wa, error) {
-		var x wa
-		return x, r.Scan(&x.name, &x.agent)
-	})
-	if err != nil {
-		return nil, err
-	}
-	if name != "" && len(list) == 0 {
-		if _, err := worker(ctx, tx, sess.ID, name); err != nil {
+	if includeRoot {
+		w, err := worker(ctx, tx, sess.ID, root)
+		if err != nil {
 			return nil, err
 		}
-		return nil, conflict("%s is already archived", name)
+		root = w.Name
+	}
+	nodes, err := subtree(ctx, tx, sess.ID, root)
+	if err != nil {
+		return nil, err
+	}
+	var list []wa
+	for _, n := range nodes {
+		if n.Status != "archived" {
+			list = append(list, wa{name: n.Name, agent: n.AgentID, cancel: stopFirst || (root != "" && (n.Status == "running" || n.Status == "starting"))})
+		}
+	}
+	if includeRoot {
+		w, err := worker(ctx, tx, sess.ID, root)
+		if err != nil {
+			return nil, err
+		}
+		if w.Status != "archived" {
+			list = append(list, wa{name: w.Name, agent: w.AgentID, cancel: stopFirst})
+		} else if len(list) == 0 {
+			return nil, conflict("%s is already archived", w.Name)
+		}
 	}
 	var names []string
 	for _, x := range list {
 		if x.agent != "" {
-			if stopFirst {
+			if x.cancel {
 				if _, err := enqueue(ctx, tx, sess.Host, hostclient.CancelAgentKind, hostclient.AgentArgs{AgentID: x.agent}, commandTTL, s.now()); err != nil {
 					return nil, err
 				}
@@ -312,7 +447,17 @@ func (s *Service) archiveWorkersOpts(ctx context.Context, tx pgx.Tx, sess Sessio
 			AND kind <> ALL($4)`, sess.ID, x.name, s.now(), keptKinds); err != nil {
 			return nil, err
 		}
+		// news for it now (a child's result it will not read) goes up the tree, or is dropped as above
+		if _, err := tx.Exec(ctx, `UPDATE grimm_wakeups SET dropped = true, delivered_at = $3 WHERE session_id = $1 AND recipient = $2 AND delivered_at IS NULL
+			AND kind <> ALL($4)`, sess.ID, x.name, s.now(), keptKinds); err != nil {
+			return nil, err
+		}
 		names = append(names, x.name)
+	}
+	for _, n := range names {
+		if _, err := s.readdressWakeups(ctx, tx, sess, n); err != nil {
+			return nil, err
+		}
 	}
 	if len(names) > 0 {
 		if err := event(ctx, tx, sess, actor, "archive", "info", "Archived "+strings.Join(names, ", "), map[string]any{"workers": names}); err != nil {
@@ -463,11 +608,14 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 		kind = "chat"
 	}
 	switch kind {
-	case "chat", "handoff", "result", "question":
+	case "chat", "handoff", "result", "question", "blocker":
 	default:
-		return "", badRequest("--kind is chat, handoff, question or result")
+		return "", badRequest("--kind is chat, handoff, question, blocker or result")
 	}
-	d, err := busPostData(to, summary, artifacts, body)
+	if kind == "handoff" && (to == ManagerName || to == "all") {
+		return "", badRequest("--kind handoff needs --to <worker>, not %s", to)
+	}
+	d, err := busPostData(to, kind, summary, artifacts, body)
 	if err != nil {
 		return "", err
 	}
@@ -483,6 +631,12 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 	out := fmt.Sprintf("posted #%d to %s", seq, to)
 	switch to {
 	case "all":
+		if sender != ManagerName && urgentKind(kind) {
+			if err := s.wakeKind(ctx, tx, sess, sender, kind, sender+" → all ("+kind+")",
+				wakeDetailTo(seq, sender, "all", kind, body, d)); err != nil {
+				return "", err
+			}
+		}
 	case ManagerName:
 		if kind == "result" {
 			if _, err := tx.Exec(ctx, `UPDATE grimm_workers SET result_posted = true WHERE session_id = $1 AND name = $2`, sess.ID, sender); err != nil {
@@ -501,8 +655,22 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 		if w.Name == sender {
 			return "", badRequest("that is you")
 		}
+		// a sub-worker's result, question or blocker to an ancestor is news for it, batched like the manager's
+		if sender != ManagerName && slices.Contains(keptKinds, kind) {
+			up, err := isDescendant(ctx, tx, sess.ID, w.Name, sender)
+			if err != nil {
+				return "", err
+			}
+			if up {
+				return s.postUp(ctx, tx, sess, sender, w, kind, body, d, seq)
+			}
+		}
 		body = withData(body, d)
-		text := fmt.Sprintf("[Grimm bus #%d: %s from %s]\n\n%s\n\n(Reply with `%s post --to %s --kind handoff - <<'EOF'`.)", seq, kind, sender, body, busCmd, sender)
+		replyKind := "handoff"
+		if sender == ManagerName {
+			replyKind = "chat"
+		}
+		text := fmt.Sprintf("[Grimm bus #%d: %s from %s]\n\n%s\n\n(Reply with `%s post --to %s --kind %s - <<'EOF'`.)", seq, kind, sender, body, busCmd, sender, replyKind)
 		cmdID, err := s.tell(ctx, tx, sess, w, text)
 		if err != nil {
 			return "", err
@@ -515,17 +683,59 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 	return out, notify(ctx, tx, sess.ID)
 }
 
-// wake queues news for the manager; flushUpdates batches it into one message once the manager is idle.
+// wake queues news about worker for whoever it reports to: its nearest live ancestor, or the
+// manager. flushUpdates batches it into one message once that agent is idle.
 func (s *Service) wake(ctx context.Context, tx pgx.Tx, sess Session, worker, summary, detail string) error {
-	return s.wakeKind(ctx, tx, sess, worker, "", summary, detail)
+	to, err := nearestLiveAncestor(ctx, tx, sess.ID, worker)
+	if err != nil {
+		return err
+	}
+	return s.wakeTo(ctx, tx, sess, to, worker, "", summary, detail)
 }
 
-// wakeKind is wake for news from a bus post of kind; a result, question or blocker is never dropped.
+// wakeKind is news for the manager from a bus post of kind; a result, question or blocker is never dropped.
 func (s *Service) wakeKind(ctx context.Context, tx pgx.Tx, sess Session, worker, kind, summary, detail string) error {
-	_, err := tx.Exec(ctx, `INSERT INTO grimm_wakeups (session_id, account_id, worker, summary, detail, created_at, wakes_manager, kind)
-		VALUES ($1, $2, $3, $4, $5, $6, true, $7)`,
-		sess.ID, sess.Account, worker, summary, detail, s.now(), kind)
+	return s.wakeTo(ctx, tx, sess, "", worker, kind, summary, detail)
+}
+
+// wakeTo queues news for recipient ("" is the manager, else a parent worker).
+func (s *Service) wakeTo(ctx context.Context, tx pgx.Tx, sess Session, recipient, worker, kind, summary, detail string) error {
+	_, err := tx.Exec(ctx, `INSERT INTO grimm_wakeups (session_id, account_id, worker, summary, detail, created_at, wakes_manager, kind, recipient)
+		VALUES ($1, $2, $3, $4, $5, $6, true, $7, $8)`,
+		sess.ID, sess.Account, worker, summary, detail, s.now(), kind, recipient)
 	return err
+}
+
+// postUp queues a sub-worker's result, question or blocker for its ancestor w: it wakes w with its
+// other sub-workers' news once w is idle (immediately for question/blocker). A result means the
+// sender's turn end is not news again; a question or blocker also folds a line into the manager's
+// next update.
+func (s *Service) postUp(ctx context.Context, tx pgx.Tx, sess Session, sender string, w Worker, kind, body string, d busData, seq int64) (string, error) {
+	if kind == "result" {
+		if _, err := tx.Exec(ctx, `UPDATE grimm_workers SET result_posted = true WHERE session_id = $1 AND name = $2`, sess.ID, sender); err != nil {
+			return "", err
+		}
+	}
+	detail := wakeDetail(seq, sender, kind, body, d)
+	if err := s.wakeTo(ctx, tx, sess, w.Name, sender, kind, sender+" → "+w.Name+" ("+kind+")", detail); err != nil {
+		return "", err
+	}
+	if urgentKind(kind) {
+		line := d.Summary
+		if line == "" {
+			line = cut(oneLine(body), 200)
+		}
+		summary := sender + " asked " + w.Name
+		folded := fmt.Sprintf("Sub-worker %s asked its parent %s (bus #%d): %s", sender, w.Name, seq, line)
+		if kind == "blocker" {
+			summary = sender + " blocked (" + w.Name + ")"
+			folded = fmt.Sprintf("Sub-worker %s flagged a blocker to its parent %s (bus #%d): %s", sender, w.Name, seq, line)
+		}
+		if err := s.foldUpdate(ctx, tx, sess, fmt.Sprintf("ask:%d", seq), summary, folded); err != nil {
+			return "", err
+		}
+	}
+	return fmt.Sprintf("posted #%d to %s (it wakes %s with its next update)", seq, w.Name, w.Name), notify(ctx, tx, sess.ID)
 }
 
 // senderAlive records that a worker that posted on the bus is alive. One the supervisor marked

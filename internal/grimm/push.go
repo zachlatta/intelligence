@@ -315,7 +315,7 @@ func (s *Service) reconcileReplyPush(ctx context.Context, tx pgx.Tx, sess Sessio
 	}
 	title := s.sessionPushTitle(sess)
 	targetURL := fmt.Sprintf("/grimm/%s#item-t%d.%d", sess.ID, m.Epoch, seq)
-	// Always emit to the SSE notification stream (e.g. Android Bubbles), regardless of origin Web Push subscription.
+	// Always emit to the SSE notification stream (e.g. the Android app), regardless of origin Web Push subscription.
 	if err := s.emitNotificationEvent(ctx, tx, sess, "reply", title, plain, targetURL); err != nil {
 		return false, err
 	}

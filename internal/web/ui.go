@@ -27,17 +27,17 @@ var dictationJS []byte
 
 // submitKeysJS is the ⌘/Ctrl Enter handler every page loads with its stylesheet ("css").
 //
-//go:embed submitkeys.js
+//go:embed dist/submitkeys.js
 var submitKeysJS []byte
 
 // navJS is the page switcher menu and ⌘/Ctrl 1-8 shortcut handler.
 //
-//go:embed nav.js
+//go:embed dist/nav.js
 var navJS []byte
 
 // attachmentsJS is the image picker every form that takes a prompt loads.
 //
-//go:embed attachments.js
+//go:embed dist/attachments.js
 var attachmentsJS []byte
 
 // modelGroupsJS is the model group manager and token chips on Plans and Workflows.

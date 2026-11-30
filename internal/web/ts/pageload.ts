@@ -1,13 +1,10 @@
 // Every page reports how long it took to load (its navigation timing) to POST /api/page-loads,
 // once, after its load event. It sends the page's path, never its query; the server stores the
 // route pattern that serves it (page_loads).
-(() => {
-  // signed out (the sign-in page) there is no one to report as
-  if (!document.querySelector("nav.topnav")) return;
-  /** @param {number | undefined} v */
-  const ms = (v) => Math.max(0, Math.round((v || 0) * 100) / 100);
-  function report() {
-    const nav = /** @type {PerformanceNavigationTiming | undefined} */ (performance.getEntriesByType && performance.getEntriesByType("navigation")[0]);
+if (document.querySelector("nav.topnav")) {
+  const ms = (v: number | undefined): number => Math.max(0, Math.round((v || 0) * 100) / 100);
+  function report(): void {
+    const nav = performance.getEntriesByType && (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined);
     if (!nav || !nav.loadEventEnd) return;
     fetch("/api/page-loads", {
       method: "POST",
@@ -25,7 +22,7 @@
     }).catch(() => {});
   }
   // loadEventEnd is set once the load handlers have run, so report on the next turn
-  const later = () => setTimeout(report, 0);
+  const later = (): ReturnType<typeof setTimeout> => setTimeout(report, 0);
   if (document.readyState === "complete") later();
   else addEventListener("load", later, { once: true });
-})();
+}

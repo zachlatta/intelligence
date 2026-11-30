@@ -8,7 +8,7 @@ import (
 func TestAttachmentPickerBehaviour(t *testing.T) {
 	t.Parallel()
 	node := requireNode(t)
-	out, err := exec.Command(node, "-e", attachmentPickerHarness, "attachments.js").CombinedOutput()
+	out, err := exec.Command(node, "-e", attachmentPickerHarness, "dist/attachments.js").CombinedOutput()
 	if err != nil {
 		t.Fatalf("attachment picker: %v\n%s", err, out)
 	}

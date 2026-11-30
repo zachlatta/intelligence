@@ -21,7 +21,7 @@ func TestGrimmReplyEmitsNotificationEventWithoutWebPushSub(t *testing.T) {
 	r := newRig(t)
 	ctx := t.Context()
 
-	sid, mgr := r.startLiveSession("Android bubbles")
+	sid, mgr := r.startLiveSession("Android notifications")
 
 	// Human message from Android WebView (no Web Push subscription ID).
 	if _, err := r.s.PostWithOrigin(ctx, r.acct, sid, "status update?", MessageOrigin{
@@ -55,8 +55,8 @@ func TestGrimmReplyEmitsNotificationEventWithoutWebPushSub(t *testing.T) {
 	if convID != "grimm-"+sid {
 		t.Fatalf("conversation_id=%q, want grimm-%s", convID, sid)
 	}
-	if convTitle != "Android bubbles" {
-		t.Fatalf("conversation_title=%q, want Android bubbles", convTitle)
+	if convTitle != "Android notifications" {
+		t.Fatalf("conversation_title=%q, want Android notifications", convTitle)
 	}
 	if body != "All checks are green." {
 		t.Fatalf("body=%q, want plain stripped markdown", body)
@@ -119,7 +119,7 @@ func TestGrimmNotificationEventRespectsAccountSetting(t *testing.T) {
 		t.Fatalf("notification_events count=%d with grimm_phone_notifications=false, want 0", count)
 	}
 
-	// Re-enable grimm_phone_notifications and confirm subsequent replies emit bubble events.
+	// Re-enable grimm_phone_notifications and confirm subsequent replies emit stream events.
 	r.exec(`UPDATE accounts SET grimm_phone_notifications = true WHERE id = $1`, r.acct)
 	if _, err := r.s.PostWithOrigin(ctx, r.acct, sid, "ping after re-enable", MessageOrigin{
 		DeviceID: "android-webview-1", IsPhone: true,
@@ -236,7 +236,7 @@ func TestGrimmLinkedWorkflowAskAndFailDeliverAndroidWebPushWhenGrimmMuted(t *tes
 	}
 
 	// 1. Linked workflow asks while grimm_phone_notifications=false:
-	// Neither workflow nor Grimm emits a bubble event, so Android Chrome Web Push MUST NOT be suppressed.
+	// Neither workflow nor Grimm emits a stream event, so Android Chrome Web Push MUST NOT be suppressed.
 	if _, err := wf.MoveRun(ctx, "host-1", runID, workflow.Move{Move: "ask", Note: "Confirm prod deploy?"}); err != nil {
 		t.Fatalf("wf.MoveRun ask: %v", err)
 	}
@@ -249,7 +249,7 @@ func TestGrimmLinkedWorkflowAskAndFailDeliverAndroidWebPushWhenGrimmMuted(t *tes
 	}
 
 	// 2. Linked workflow fails while grimm_phone_notifications=false:
-	// Neither workflow nor Grimm emits a bubble event, so Android Chrome Web Push MUST NOT be suppressed.
+	// Neither workflow nor Grimm emits a stream event, so Android Chrome Web Push MUST NOT be suppressed.
 	r.exec(`UPDATE workflow_runs SET status = 'running' WHERE id = $1`, runID)
 	if _, err := wf.MoveRun(ctx, "host-1", runID, workflow.Move{Move: "fail", Why: "deploy failed"}); err != nil {
 		t.Fatalf("wf.MoveRun fail: %v", err)
@@ -271,7 +271,7 @@ func TestGrimmLinkedWorkflowAskAndFailDeliverAndroidWebPushWhenGrimmMuted(t *tes
 	}
 
 	// 3. Re-enable grimm_phone_notifications=true and verify linked workflow ask DOES suppress Android Chrome Web Push
-	// (because Grimm now emits the bubble event).
+	// (because Grimm now emits the stream event).
 	r.exec(`UPDATE accounts SET grimm_phone_notifications = true WHERE id = $1`, r.acct)
 	r.exec(`UPDATE workflow_runs SET status = 'running' WHERE id = $1`, runID)
 	r.later(time.Second)
@@ -307,7 +307,7 @@ func TestStandaloneWorkflowAskSurvivesNotificationEventFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.exec(`UPDATE workflow_runs SET status = 'running', step = 0 WHERE id = $1`, runID)
-	// Make every notification_events insert fail: a failed bubble event must not abort the move.
+	// Make every notification_events insert fail: a failed stream event must not abort the move.
 	r.exec(`ALTER TABLE notification_events ADD CONSTRAINT refuse_all CHECK (false) NOT VALID`)
 
 	if _, err := wf.MoveRun(ctx, "host-1", runID, workflow.Move{Move: "ask", Note: "Ship it?"}); err != nil {

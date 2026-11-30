@@ -6,6 +6,4 @@
         <item name="colorAccent">@color/intelligence_accent</item>
         <item name="android:windowBackground">@color/intelligence_surface</item>
     </style>
-
-    <style name="Theme.Intelligence.Bubble" parent="Theme.Intelligence" />
 </resources>

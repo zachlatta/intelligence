@@ -5,7 +5,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import android.webkit.CookieManager
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
@@ -14,13 +13,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 
 class SettingsActivity : AppCompatActivity() {
 
@@ -29,8 +22,6 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var suppressCheck: CheckBox
     private lateinit var statusText: TextView
     private lateinit var feedbackText: TextView
-
-    private val httpClient = OkHttpClient()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -82,45 +73,6 @@ class SettingsActivity : AppCompatActivity() {
             feedbackText.text = "Reconnecting notification stream…"
         }
 
-        findViewById<Button>(R.id.btn_test_bubble).setOnClickListener {
-            sendTestBubble()
-        }
-    }
-
-    private fun sendTestBubble() {
-        val server = prefs.serverUrl.trimEnd('/')
-        if (server.isBlank()) {
-            feedbackText.text = "Save a server URL first."
-            return
-        }
-        val cookies = CookieManager.getInstance().getCookie(server).orEmpty()
-        if (!cookies.contains("intelligence_session=")) {
-            feedbackText.text = "Sign in to Intelligence first, then tap Send Test Bubble."
-            return
-        }
-        feedbackText.text = "Sending test bubble…"
-        lifecycleScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                try {
-                    val req = Request.Builder()
-                        .url("$server/api/notifications/test")
-                        .header("Cookie", cookies)
-                        .header("Origin", server)
-                        .post("{}".toRequestBody("application/json".toMediaType()))
-                        .build()
-                    httpClient.newCall(req).execute().use { resp ->
-                        if (resp.isSuccessful) {
-                            "Test bubble sent from server."
-                        } else {
-                            "Server returned HTTP ${resp.code}."
-                        }
-                    }
-                } catch (e: Exception) {
-                    "Request failed: ${e.message}"
-                }
-            }
-            feedbackText.text = result
-        }
     }
 
     override fun onRequestPermissionsResult(

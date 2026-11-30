@@ -166,7 +166,7 @@ console.log("ok");
 func TestSubmitKeysBehaviour(t *testing.T) {
 	t.Parallel()
 	node := requireNode(t)
-	out, err := exec.Command(node, "-e", submitKeysHarness, "submitkeys.js").CombinedOutput()
+	out, err := exec.Command(node, "-e", submitKeysHarness, "dist/submitkeys.js").CombinedOutput()
 	if err != nil || strings.TrimSpace(string(out)) != "ok" {
 		t.Fatalf("submitkeys.js: %v\n%s", err, out)
 	}
