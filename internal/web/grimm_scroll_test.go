@@ -54,7 +54,7 @@ function makeEl(tag, id) {
   const node = {
     tagName: tag.toUpperCase(),
     id: id || "",
-    dataset: id === "grimm" ? { session: "sess-1", capLimit: "100", olderSql: "SELECT item FROM older WHERE s=:session AND at<:at AND id<:item" } : {},
+    dataset: id === "grimm" ? { session: "sess-1", capLimit: "100" } : {},
     style: { setProperty() {}, removeProperty() {} },
     hidden: false,
     disabled: false,
@@ -85,6 +85,8 @@ function makeEl(tag, id) {
       return i >= 0 && i + 1 < node.parentNode.children.length ? node.parentNode.children[i + 1] : null;
     },
     getBoundingClientRect() { return { top: this._rectTop, bottom: this._rectBottom, height: this._rectBottom - this._rectTop }; },
+    scrollIntoView(opts) { node._scrolledIntoView = opts || true; },
+    closest() { return null; },
     setAttribute() {},
     addEventListener(ev, fn) { let m = elListeners.get(node); if (!m) { m = {}; elListeners.set(node, m); } (m[ev] ||= []).push(fn); },
     dispatch(ev, arg) { const m = elListeners.get(node); for (const fn of (m && m[ev]) || []) fn(arg || { preventDefault() {} }); },
@@ -150,14 +152,18 @@ const itemsBox = (byId["g-items"] = makeEl("div", "g-items"));
 const typingEl = (byId["g-typing"] = makeEl("div", "g-typing"));
 thread.append(olderBtn, itemsBox, typingEl);
 
-let sqlCalls = 0;
-let olderRowsToReturn = [];
+let threadCalls = [];
+let olderRespToReturn = { items: [], more: false, before: "" };
+let aroundRespToReturn = { items: [], more: false, before: "", more_after: false };
+let latestRespToReturn = { items: [], more: false, before: "" };
 let reconcileRowsToReturn = [];
 let reconcileCalls = 0;
+const winListeners = {};
 
 const ctx = {
   document: doc,
-  addEventListener() {},
+  addEventListener(ev, fn) { (winListeners[ev] ||= []).push(fn); },
+  dispatchWindow(ev, arg) { for (const fn of winListeners[ev] || []) fn(arg || {}); },
   location: { pathname: "/grimm/sess-1", href: "/grimm/sess-1", hash: "" },
   EventSource: function() {
     return {
@@ -183,14 +189,23 @@ const ctx = {
   CSS: { escape: (s) => s },
   sessionStorage: { getItem: () => "", setItem() {}, removeItem() {} },
   fetch: async (url, opts) => {
+    if (typeof url === "string" && url.startsWith("/api/grimm/sessions/sess-1/thread")) {
+      threadCalls.push(url);
+      if (url.includes("around=")) {
+        return { ok: true, json: async () => aroundRespToReturn };
+      }
+      if (url.includes("before=")) {
+        return { ok: true, json: async () => olderRespToReturn };
+      }
+      return { ok: true, json: async () => latestRespToReturn };
+    }
     if (url === "/api/sql") {
       const q = opts && opts.body ? JSON.parse(opts.body).query : "";
       if (q.includes("FROM grimm_thread")) {
         reconcileCalls++;
         return { ok: true, json: async () => ({ rows: reconcileRowsToReturn.map((r) => [r]) }) };
       }
-      sqlCalls++;
-      return { ok: true, json: async () => ({ rows: olderRowsToReturn.map((r) => [r]) }) };
+      throw new Error("unexpected /api/sql call: " + q);
     }
     return { ok: true, text: async () => "{}", json: async () => ({}) };
   },
@@ -209,10 +224,11 @@ if (!thread.classList.contains("g-loading")) {
   throw new Error("expected #g-thread to have g-loading class before initial render");
 }
 
-// 2. First thread event arrives (with more: true). Still hidden until state arrives!
+// 2. First thread event arrives (with more: true and opaque before cursor). Still hidden until state arrives!
 emit("thread", {
   reset: true,
   more: true,
+  before: "cur-m10",
   items: [
     { item_id: "m10", at: "2026-11-29T10:00:10Z", kind: "human", body: "msg 10" },
     { item_id: "t11", at: "2026-11-29T10:00:11Z", kind: "assistant_message", body: "reply 11" },
@@ -227,8 +243,8 @@ if (intersectionObservers.length === 0) {
   throw new Error("expected IntersectionObserver to be registered for older sentinel");
 }
 intersectionObservers[0].cb([{ isIntersecting: true }]);
-if (sqlCalls !== 0) {
-  throw new Error("loadOlder fired before initial pin (sqlCalls=" + sqlCalls + ")");
+if (threadCalls.length !== 0) {
+  throw new Error("loadOlder fired before initial pin (threadCalls=" + threadCalls.length + ")");
 }
 
 // 4. First state event arrives -> pins to bottom and removes g-loading.
@@ -249,7 +265,7 @@ if (thread.scrollTop !== 4000) {
 
 // 5. IntersectionObserver firing while still pinned must NOT trigger loadOlder.
 intersectionObservers[0].cb([{ isIntersecting: true }]);
-if (sqlCalls !== 0) {
+if (threadCalls.length !== 0) {
   throw new Error("loadOlder fired while still pinned at bottom");
 }
 
@@ -294,17 +310,20 @@ if (thread.scrollTop !== 1000) {
   throw new Error("new items scrolled while user was scrolled up: scrollTop=" + thread.scrollTop);
 }
 
-// 9. Scrolling up to sentinel triggers loadOlder and restores position via anchor node.
+// 9. Scrolling up to sentinel triggers loadOlder via /api/grimm/sessions/sess-1/thread?before=cur-m10 and restores anchor.
 (async () => {
   const anchor = itemsBox.children[0];
   thread._rectTop = 100;
   anchor._rectTop = 150;
   anchor._rectBottom = 210;
-  olderRowsToReturn = [
-    { item_id: "m8", at: "2026-11-29T10:00:08Z", kind: "human", body: "msg 8" },
-    { item_id: "m9", at: "2026-11-29T10:00:09Z", kind: "human", body: "msg 9" },
-  ];
-  // Simulate anchor shifting down by 300px once prepended items are inserted
+  olderRespToReturn = {
+    items: [
+      { item_id: "m8", at: "2026-11-29T10:00:08Z", kind: "human", body: "msg 8" },
+      { item_id: "m9", at: "2026-11-29T10:00:09Z", kind: "human", body: "msg 9" },
+    ],
+    more: true,
+    before: "cur-m8",
+  };
   const origInsertBefore = itemsBox.insertBefore.bind(itemsBox);
   itemsBox.insertBefore = function(n, ref) {
     origInsertBefore(n, ref);
@@ -316,18 +335,45 @@ if (thread.scrollTop !== 1000) {
   thread.scrollTop = 100;
   intersectionObservers[0].cb([{ isIntersecting: true }]);
   await new Promise((r) => setImmediate(r));
-  if (sqlCalls !== 1) {
-    throw new Error("expected loadOlder to fire once on scroll up, got sqlCalls=" + sqlCalls);
+  if (threadCalls.length !== 1 || threadCalls[0] !== "/api/grimm/sessions/sess-1/thread?before=cur-m10") {
+    throw new Error("expected 1 thread API call with before=cur-m10, got " + JSON.stringify(threadCalls));
   }
   if (thread.scrollTop !== 400) {
     throw new Error("expected anchor restore scrollTop=400 (100+300), got " + thread.scrollTop);
   }
-  // Pill should still show 2 new (loadOlder must not increment unseen)
   if (pill.textContent !== "↓ 2 new") {
     throw new Error("loadOlder changed pill text to " + JSON.stringify(pill.textContent));
   }
 
-  // 10. reconcileThread() triggered on working -> idle while scrolled up must NOT falsely
+  // 10. Reset while !pinned keeps loaded older items (m8, m9), preserves anchor & older cursor, does NOT jump to bottom.
+  const anchorM8 = itemsBox.children.find((c) => c.dataset && c.dataset.id === "m8");
+  anchorM8._rectTop = 120;
+  anchorM8._rectBottom = 180;
+  thread.scrollTop = 250;
+  emit("thread", {
+    reset: true,
+    more: true,
+    before: "cur-m10-new",
+    items: [
+      { item_id: "m10", at: "2026-11-29T10:00:10Z", kind: "human", body: "msg 10" },
+      { item_id: "t11", at: "2026-11-29T10:00:11Z", kind: "assistant_message", body: "reply 11" },
+      { item_id: "m12", at: "2026-11-29T10:00:12Z", kind: "human", body: "msg 12" },
+      { item_id: "t13", at: "2026-11-29T10:00:13Z", kind: "assistant_message", body: "reply 13" },
+      { item_id: "m14", at: "2026-11-29T10:00:14Z", kind: "human", body: "msg 14" },
+    ],
+  });
+  const idsAfterReset = itemsBox.children.map((c) => c.dataset && c.dataset.id);
+  if (!idsAfterReset.includes("m8") || !idsAfterReset.includes("m9") || !idsAfterReset.includes("m14")) {
+    throw new Error("reset while scrolled up lost older items or missed new item: " + JSON.stringify(idsAfterReset));
+  }
+  if (thread.scrollTop !== 250) {
+    throw new Error("reset while scrolled up jumped away from anchor: scrollTop=" + thread.scrollTop);
+  }
+  if (pill.textContent !== "↓ 3 new") {
+    throw new Error("expected pill to count 1 new item on reset ('↓ 3 new'), got " + JSON.stringify(pill.textContent));
+  }
+
+  // 11. reconcileThread() triggered on working -> idle while scrolled up must NOT falsely
   // increment the pill for already-rendered items.
   reconcileRowsToReturn = [
     { item_id: "m10", at: "2026-11-29T10:00:10Z", kind: "human", body: "msg 10" },
@@ -350,11 +396,11 @@ if (thread.scrollTop !== 1000) {
   if (reconcileCalls !== 1) {
     throw new Error("expected reconcileThread to run on working -> idle, got reconcileCalls=" + reconcileCalls);
   }
-  if (pill.textContent !== "↓ 2 new") {
+  if (pill.textContent !== "↓ 3 new") {
     throw new Error("reconcileThread falsely incremented pill for existing items: " + JSON.stringify(pill.textContent));
   }
 
-  // 11. Clicking pill pins to bottom and hides pill.
+  // 12. Clicking pill pins to bottom and hides pill.
   thread.scrollHeight = 5000;
   pill.dispatch("click");
   if (!pill.hidden) {
@@ -362,6 +408,82 @@ if (thread.scrollTop !== 1000) {
   }
   if (thread.scrollTop !== 5000) {
     throw new Error("expected pill click to jump to scrollHeight=5000, got " + thread.scrollTop);
+  }
+
+  // 13. Deep link to unloaded item -> fetches ?around=m5, stitches contiguously when overlapping m8.
+  aroundRespToReturn = {
+    items: [
+      { item_id: "m5", at: "2026-11-29T10:00:05Z", kind: "human", body: "msg 5" },
+      { item_id: "m8", at: "2026-11-29T10:00:08Z", kind: "human", body: "msg 8" },
+    ],
+    more: true,
+    before: "cur-m5",
+    more_after: true,
+  };
+  ctx.location.hash = "#item-m5";
+  ctx.dispatchWindow("hashchange");
+  await new Promise((r) => setImmediate(r));
+  if (!threadCalls.includes("/api/grimm/sessions/sess-1/thread?around=m5")) {
+    throw new Error("expected around=m5 fetch, got " + JSON.stringify(threadCalls));
+  }
+  const m5Node = itemsBox.children.find((c) => c.dataset && c.dataset.id === "m5");
+  if (!m5Node || !m5Node._scrolledIntoView) {
+    throw new Error("expected m5 to be stitched and scrolled into view");
+  }
+  if (!itemsBox.children.some((c) => c.dataset && c.dataset.id === "m14")) {
+    throw new Error("contiguous around should keep existing newer items");
+  }
+
+  // 14. Deep link to far-back non-contiguous item -> detached mode shows '↓ Jump to latest', clicking reloads latest.
+  aroundRespToReturn = {
+    items: [
+      { item_id: "m1", at: "2026-11-29T10:00:01Z", kind: "human", body: "msg 1" },
+      { item_id: "m2", at: "2026-11-29T10:00:02Z", kind: "assistant_message", body: "reply 2" },
+    ],
+    more: false,
+    before: "",
+    more_after: true,
+  };
+  ctx.location.hash = "#item-m1";
+  ctx.dispatchWindow("hashchange");
+  await new Promise((r) => setImmediate(r));
+  if (pill.hidden || pill.textContent !== "↓ Jump to latest") {
+    throw new Error("expected detached pill '↓ Jump to latest', got hidden=" + pill.hidden + " text=" + JSON.stringify(pill.textContent));
+  }
+  if (itemsBox.children.some((c) => c.dataset && c.dataset.id === "m14")) {
+    throw new Error("non-contiguous around should not stitch across gap");
+  }
+  // Live message while detached updates pill without appending across gap.
+  emit("thread", {
+    reset: false,
+    items: [{ item_id: "m20", at: "2026-11-29T10:00:20Z", kind: "human", body: "msg 20" }],
+  });
+  if (itemsBox.children.some((c) => c.dataset && c.dataset.id === "m20")) {
+    throw new Error("live item should not append across gap while detached");
+  }
+  if (pill.textContent !== "↓ Jump to latest (1 new)") {
+    throw new Error("expected pill '↓ Jump to latest (1 new)', got " + JSON.stringify(pill.textContent));
+  }
+  // Clicking 'Jump to latest' reloads latest page and pins to bottom.
+  latestRespToReturn = {
+    items: [
+      { item_id: "m14", at: "2026-11-29T10:00:14Z", kind: "human", body: "msg 14" },
+      { item_id: "m20", at: "2026-11-29T10:00:20Z", kind: "human", body: "msg 20" },
+    ],
+    more: true,
+    before: "cur-m14",
+  };
+  thread.scrollHeight = 5200;
+  pill.dispatch("click");
+  await new Promise((r) => setImmediate(r));
+  if (!pill.hidden) {
+    throw new Error("expected pill to hide after jumping to latest");
+  }
+  if (thread.scrollTop !== 5200) {
+    throw new Error("expected jump to latest to pin to scrollHeight=5200, got " + thread.scrollTop);
+  }
+  if (!itemsBox.children.some((c) => c.dataset && c.dataset.id === "m20")) {
+    throw new Error("expected latest page item m20 after jumping to latest");
   }
 })().catch((e) => { console.error(e); process.exit(1); });
 `
@@ -393,6 +515,7 @@ func TestGrimmScrollBrowser(t *testing.T) {
 	}
 	// Seed 359 thread rows (a realistic long-session size) with alternating human and notice/assistant rows.
 	base := time.Now().Add(-10 * time.Hour)
+	var deepItemID string
 	for i := 1; i <= 359; i++ {
 		at := base.Add(time.Duration(i) * time.Minute)
 		kind := "human"
@@ -403,11 +526,15 @@ func TestGrimmScrollBrowser(t *testing.T) {
 			sender = "intelligence"
 			body = fmt.Sprintf("Row %03d: assistant/system reply mentioning **athena** and summarizing progress.", i)
 		}
-		if _, err := d.Owner.Exec(t.Context(),
+		var msgID int64
+		if err := d.Owner.QueryRow(t.Context(),
 			`INSERT INTO grimm_messages (session_id, account_id, channel, sender, recipient, kind, body, delivered_at, created_at)
-			 VALUES ($1, $2, 'thread', $3, '', $4, $5, $6, $6)`,
-			id, acct, sender, kind, body, at); err != nil {
+			 VALUES ($1, $2, 'thread', $3, '', $4, $5, $6, $6) RETURNING id`,
+			id, acct, sender, kind, body, at).Scan(&msgID); err != nil {
 			t.Fatalf("seed row %d: %v", i, err)
+		}
+		if i == 10 {
+			deepItemID = fmt.Sprintf("m%d", msgID)
 		}
 	}
 
@@ -436,7 +563,7 @@ func TestGrimmScrollBrowser(t *testing.T) {
 	if outDir == "" {
 		outDir = t.TempDir()
 	}
-	cmd := exec.CommandContext(t.Context(), "uv", "run", "--with", "playwright", "python", script, srv.URL+"/grimm/"+id, c.Name, c.Value, outDir, srv.URL+"/_test/push-msg")
+	cmd := exec.CommandContext(t.Context(), "uv", "run", "--with", "playwright", "python", script, srv.URL+"/grimm/"+id, c.Name, c.Value, outDir, srv.URL+"/_test/push-msg", deepItemID)
 	cmd.Env = os.Environ()
 	b, err := cmd.CombinedOutput()
 	if err != nil {

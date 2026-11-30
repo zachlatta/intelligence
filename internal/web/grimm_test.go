@@ -357,8 +357,9 @@ func TestGrimmWorkerFocusSpeedsUpItsTranscript(t *testing.T) {
 	watch(hostclient.LiveSteady)
 }
 
-// A long thread starts with its newest 200 items and says there are more; the page reads the
-// older ones through /api/sql with the query it is given, a page at a time, to the first.
+// A long thread starts with its newest turn-aligned page (capped at 300 rows) and says there are
+// more; the page reads older ones through GET /api/grimm/sessions/{id}/thread with the opaque
+// before cursor, a page at a time, to the first.
 func TestGrimmThreadLoadsOlderItems(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
@@ -372,8 +373,11 @@ func TestGrimmThreadLoadsOlderItems(t *testing.T) {
 		t.Fatal(err)
 	}
 	page := get(t, h, "/grimm/"+created.ID, nil).Body.String()
-	if !strings.Contains(page, `data-older-sql="`) || !strings.Contains(page, `id="g-older"`) {
-		t.Fatal("the page has no way to load older items")
+	if strings.Contains(page, `data-older-sql="`) {
+		t.Fatal("the page still embeds retired data-older-sql")
+	}
+	if !strings.Contains(page, `id="g-older"`) {
+		t.Fatal("the page has no Load older messages control")
 	}
 	events, cancel := openSSE(t, h, "/api/grimm/sessions/"+created.ID+"/stream")
 	defer cancel()
@@ -382,8 +386,10 @@ func TestGrimmThreadLoadsOlderItems(t *testing.T) {
 			ItemID string `json:"item_id"`
 			At     string `json:"at"`
 			Body   string `json:"body"`
-		}
-		Reset, More bool
+		} `json:"items"`
+		Reset  bool   `json:"reset"`
+		More   bool   `json:"more"`
+		Before string `json:"before"`
 	}
 	for e := range events {
 		if e[0] == "thread" {
@@ -391,31 +397,38 @@ func TestGrimmThreadLoadsOlderItems(t *testing.T) {
 			break
 		}
 	}
-	if len(first.Items) != grimmThreadPage || !first.Reset || !first.More || first.Items[len(first.Items)-1].Body != "note 450" {
-		t.Fatalf("first page: %d items, reset %v, more %v", len(first.Items), first.Reset, first.More)
+	if len(first.Items) != grimmThreadMaxRows || !first.Reset || !first.More || first.Before == "" || first.Items[len(first.Items)-1].Body != "note 450" {
+		t.Fatalf("first page: %d items, reset %v, more %v, before %q", len(first.Items), first.Reset, first.More, first.Before)
 	}
-	lit := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 	oldest := first.Items[0]
+	cursor := first.Before
 	seen := len(first.Items)
-	for oldest.Body != "note 1" {
-		query := strings.NewReplacer(":session", lit(created.ID), ":at", lit(oldest.At), ":item", lit(oldest.ItemID)).Replace(grimmOlderSQL)
-		body, _ := json.Marshal(map[string]string{"query": query})
-		code, r := sqlPost(t, h, string(body))
-		if code != 200 || len(r.Rows) == 0 {
-			t.Fatalf("older: %d %+v", code, r)
+	for cursor != "" {
+		resp := get(t, h, "/api/grimm/sessions/"+created.ID+"/thread?before="+cursor, nil)
+		if resp.Code != http.StatusOK {
+			t.Fatalf("older: %d %s", resp.Code, resp.Body)
 		}
-		seen += len(r.Rows)
-		var o struct {
-			ItemID string `json:"item_id"`
-			At     string `json:"at"`
-			Body   string `json:"body"`
+		var p struct {
+			Items []struct {
+				ItemID string `json:"item_id"`
+				At     string `json:"at"`
+				Body   string `json:"body"`
+			} `json:"items"`
+			More   bool   `json:"more"`
+			Before string `json:"before"`
 		}
-		last, _ := json.Marshal(r.Rows[len(r.Rows)-1][0])
-		_ = json.Unmarshal(last, &o)
-		oldest.ItemID, oldest.At, oldest.Body = o.ItemID, o.At, o.Body
+		if err := json.Unmarshal(resp.Body.Bytes(), &p); err != nil {
+			t.Fatal(err)
+		}
+		if len(p.Items) == 0 {
+			t.Fatal("older returned 0 items")
+		}
+		seen += len(p.Items)
+		oldest = p.Items[0]
+		cursor = p.Before
 	}
-	if seen != 450 {
-		t.Errorf("read %d items in all, want 450", seen)
+	if oldest.Body != "note 1" || seen != 450 {
+		t.Errorf("read %d items ending at %q, want 450 ending at note 1", seen, oldest.Body)
 	}
 }
 
