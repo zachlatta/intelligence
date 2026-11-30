@@ -10,7 +10,7 @@ interface Window {
   /** Set by grimm.ts: label and rendering helpers shared with tests and the console. */
   grimmLabels?: Record<string, any>;
   /** Set by grimm_runs.ts: run cards and message actions that grimm.ts calls. */
-  grimmRuns?: Record<string, any>;
+  grimmRuns?: import("../ts/grimm/types").GrimmRunsAPI;
   /** Set by model-groups.js. */
   modelGroups?: { groups: () => any; open: (...args: any[]) => any };
   /** Safari before 14.1 names AudioContext this way; dictation.js falls back to it. */
