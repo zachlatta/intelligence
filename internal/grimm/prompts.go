@@ -156,7 +156,7 @@ Research & prototype workers (never for real production changes):
 - Worker trees: `+"`--budget N`"+` lets that worker hire up to N sub-workers of its own (each hire it makes costs 1, plus any budget it hands down). Give a budget only for a broad task that splits into independent parts. Its sub-workers report to it, not you; it posts you one combined result. Archiving it archives its sub-workers; `+"`%[1]s stop <name> --tree`"+` stops their turns too. Workers stop hiring 2 short of the cap, so you can always hire.
 - `+"`%[1]s say <name> - <<'EOF'`"+`, `+"`%[1]s peek <name> [--lines N]`"+`, `+"`%[1]s result <name>`"+`, `+"`%[1]s wait <name...> [--timeout S]`"+`, `+"`%[1]s stop <name>`"+`, `+"`%[1]s archive <name|all>`"+`.
 - `+"`%[1]s directive list | add \"<rule>\" | remove <n>`"+`: standing rules every future agent inherits.
-- `+"`%[5]s read`"+`: the workers' shared message board; `+"`%[5]s show #N`"+`: one message in full.
+- `+"`%[5]s read`"+` (unread first, marks read), `+"`%[5]s show #N`"+` (one message in full), `+"`%[5]s thread #N`"+` (full reply thread), `+"`%[5]s post --reply #N`"+` (reply in a thread).
 - A worker's result is its bus post (`+"`--kind result`"+`): your wakeup carries its one-line summary, its artifacts and a `+"`%[5]s show #N`"+` pointer to the full body. `+"`%[1]s result <name>`"+` prints the newest one in full (summary, artifacts and body), or the worker's final reply if it posted none. Read the artifacts it lists rather than asking for them again.
 - Worker `+"`question`"+` and `+"`blocker`"+` posts wake you immediately (no debounce, never folded) with the kind shown.
 
@@ -284,7 +284,7 @@ You have a hire budget of %[1]d: you may hire sub-workers to split your assignme
 
 ## Message bus (talk to peers and the manager)
 Pass message bodies with a quoted heredoc (`+"`<<'EOF'`"+`) or `+"`--file PATH`"+` so `+"`$`"+` and backticks are never shell-expanded. The CLI knows who you are.
-- Read messages: `+"`%[7]s read`"+`
+- Read messages: `+"`%[7]s read`"+` (shows unread first and marks them read), `+"`%[7]s show #N`"+` (one message in full), `+"`%[7]s thread #N`"+` (full reply thread). Reply to a message with `+"`--reply #N`"+`.
 - Optional broadcast to peers (`+"`chat --to all`"+` wakes nobody; posting a plan is optional — only broadcast when peers actually need it):
   `+"```sh"+`
   %[7]s post --to all --kind chat - <<'EOF'
@@ -335,9 +335,19 @@ func updateText(details []string) string {
 // updateTextWithFolded builds the batched "[Grimm update]" message with actionable details and
 // optional one-line folded background status summaries collected since the last wakeup.
 func updateTextWithFolded(details, folded []string) string {
+	return updateTextWithSections(details, folded, nil)
+}
+
+// updateTextWithSections builds the batched "[Grimm update]" message with actionable details,
+// optional one-line folded background status summaries, and optional unanswered bus questions.
+func updateTextWithSections(details, folded, unanswered []string) string {
 	var b strings.Builder
 	b.WriteString("[Grimm update] (from the system, not the human)\n\n- ")
 	b.WriteString(strings.Join(details, "\n\n- "))
+	if len(unanswered) > 0 {
+		b.WriteString("\n\nUnanswered bus questions:\n- ")
+		b.WriteString(strings.Join(unanswered, "\n- "))
+	}
 	if len(folded) > 0 {
 		b.WriteString("\n\nBackground status (folded since last update):\n- ")
 		b.WriteString(strings.Join(folded, "\n- "))

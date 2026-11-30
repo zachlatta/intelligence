@@ -60,9 +60,12 @@ A message, task or rule is the rest of the line, - for stdin, or --file PATH.
                                          attach inline action controls in chat for any account pending proposal, waiting ask, sign-off,
                                          secret, or this session's pending steer request (alias: ctl workflow attach)
   ctl workflow cancel <run> --why <reason>
-  bus read [--limit N] [--mine]          the shared message board
+  bus read [--limit N] [--mine] [--unread]
+                                         the shared message board (unread first, marks read)
   bus show <id>                          one bus message in full (#N from a wakeup)
-  bus post --to <name|grimm|all> [--kind chat|handoff|question|blocker|result] [--summary S] [--artifact PATH[@commit]]... <message>|-
+  bus thread <id>                        a bus message and all its replies in chronological order
+  bus post [--to <name|grimm|all>] [--reply #N] [--kind chat|handoff|question|blocker|result] [--summary S] [--artifact PATH[@commit]]... <message>|-
+                                         --reply #N replies in a thread (--to defaults to the parent's sender)
                                          question and blocker wake grimm immediately; handoff needs --to <worker>; chat --to all wakes nobody
                                          to grimm: over 1500 characters needs --summary (at most 400); the full body is kept
 
@@ -156,11 +159,13 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 	}
 	ints := map[string]*int{"--lines": &c.Lines, "--limit": &c.Lines, "--timeout": &c.Timeout, "--budget": &c.Budget}
 	var since int64
+	var replyTo int64
 	var attachIDs []string
 	var afterIDs []string
 	var secretSlots []workflow.SecretRequest
 	var artifacts []string
 	mine := false
+	unread := false
 	allFlag := false
 	rest := args[2:]
 	if group == "ctl" && verb == "--state-dir" && len(args) > 3 {
@@ -200,6 +205,21 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 				val = rest[i]
 			}
 			afterIDs = append(afterIDs, val)
+			continue
+		}
+		if (name == "--reply" || name == "--reply-to") && strings.HasPrefix(a, "--") {
+			if !hasVal {
+				if i+1 >= len(rest) {
+					return c, fmt.Errorf("%s needs a bus message id, such as #12", name)
+				}
+				i++
+				val = rest[i]
+			}
+			n, err := strconv.ParseInt(strings.TrimPrefix(strings.TrimSpace(val), "#"), 10, 64)
+			if err != nil || n <= 0 {
+				return c, fmt.Errorf("%s needs a bus message id, such as #12", name)
+			}
+			replyTo = n
 			continue
 		}
 		if (name == "--secret-slot" || name == "--multiline-secret-slot") && strings.HasPrefix(a, "--") {
@@ -264,6 +284,8 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 		switch {
 		case a == "--mine":
 			mine = true
+		case a == "--unread":
+			unread = true
 		case a == "--all":
 			allFlag = true
 		case a == "--tree":
@@ -452,6 +474,7 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 		}
 	case "bus read":
 		c.Verb = "bus-read"
+		c.Unread = unread
 		if mine {
 			c.Args = []string{"mine"}
 		}
@@ -461,11 +484,18 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 			return c, errors.New("show needs one bus message id, such as #12")
 		}
 		c.Args = []string{strings.TrimPrefix(pos[0], "#")}
+	case "bus thread":
+		c.Verb = "bus-thread"
+		if len(pos) != 1 {
+			return c, errors.New("thread needs one bus message id, such as #12")
+		}
+		c.Args = []string{strings.TrimPrefix(pos[0], "#")}
 	case "bus post":
 		c.Verb = "bus-post"
 		c.Artifacts = artifacts
-		if c.To == "" {
-			return c, errors.New("post needs --to")
+		c.ReplyTo = replyTo
+		if c.To == "" && c.ReplyTo == 0 {
+			return c, errors.New("post needs --to (or --reply #N)")
 		}
 		if c.Text, err = text(0); err == nil && c.Text == "" {
 			err = errors.New("post needs a message")

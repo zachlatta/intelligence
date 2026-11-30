@@ -169,7 +169,8 @@ The hierarchy is hosts > workspaces > agents:
 - `whats_new` (the release notes, synced from `internal/whatsnew/entries.json` when the server
   starts; the same for every account, as they hold no account's state), `whats_new_seen` (which
   entries the account has seen) and the view `whats_new_unseen` (those it has not): What's New, below.
-- `grimm_sessions`, `grimm_managers`, `grimm_workers`, `grimm_messages` (the thread and the bus),
+- `grimm_sessions`, `grimm_managers`, `grimm_workers`, `grimm_messages` (the thread and the bus,
+  with `reply_to` for bus threads), `grimm_bus_reads` (per-reader bus read cursors),
   `grimm_directives`, `grimm_directive_deliveries`, `grimm_wakeups`, `grimm_events`,
   `grimm_workflow_runs`, `grimm_workflow_attachments` and `grimm_workflow_prefills`, with the
   views `grimm_agents`, `grimm_session_status`, `grimm_worker_status`, `grimm_thread`,
@@ -1909,15 +1910,20 @@ redeploy or a restart loses nothing.
   (rate-limited, refused at a sign-off) and cancel need the active steer; Grimm never approves,
   denies, answers asks or signs off. A Grimm session's phone gets one push for a linked or
   steered run's ask (Grimm's own); the board's push leaves that phone out until the link is released.
-- **The bus**: `intelligence grimm bus post --to <name|grimm|all> [--kind chat|handoff|question|blocker|result]`
+- **The bus**: `intelligence grimm bus post [--to <name|grimm|all>] [--reply #N] [--kind chat|handoff|question|blocker|result]`
   posts as the calling agent (its `PASEO_AGENT_ID`, which must be an agent of an active session of
-  the account on the host whose key made the call). `question` and `blocker` wake `grimm` (or a
-  parent worker) immediately without debounce; `handoff` requires `--to <worker>` (refused for
-  `grimm` or `all`) and goes straight into that worker's session; `chat --to all` wakes nobody.
-  A message to a worker goes straight into its session; one to `grimm` wakes the manager. This keeps
-  each agent to its own name and role; it is not a wall between the agents of one host, as each of
-  them can read the host's key and name another agent (the trust `intelligence workflow` gives a
-  run's agents). The host's key is the boundary.
+  the account on the host whose key made the call). `--reply #N` links a post to a parent bus
+  message (`grimm_messages.reply_to`; `--to` defaults to the parent's sender) and `bus thread #N`
+  prints the full thread (root and all descendants, chronological). Each reader (`grimm` or a
+  worker) keeps a read cursor in `grimm_bus_reads`: `bus read [--limit N] [--mine] [--unread]`
+  shows unread messages first and advances the reader's cursor to the highest message shown. The
+  manager's wakeup also lists open bus `question` posts that nobody has replied to yet. `question`
+  and `blocker` wake `grimm` (or a parent worker) immediately without debounce; `handoff` requires
+  `--to <worker>` (refused for `grimm` or `all`) and goes straight into that worker's session;
+  `chat --to all` wakes nobody. A message to a worker goes straight into its session; one to `grimm`
+  wakes the manager. This keeps each agent to its own name and role; it is not a wall between the
+  agents of one host, as each of them can read the host's key and name another agent (the trust
+  `intelligence workflow` gives a run's agents). The host's key is the boundary.
 - **Results**: a worker posts its result once, `bus post --to grimm --kind result --summary "<one
   line>" --artifact PATH[@commit]...`. The row keeps the full body; `grimm_messages.data` keeps
   `summary` and `artifacts` (`[{path, commit}]`). The manager's wakeup carries the summary, the
