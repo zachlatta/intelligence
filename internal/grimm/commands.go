@@ -372,14 +372,7 @@ func busText(ctx context.Context, tx pgx.Tx, session, forAgent string, n int) (s
 	if len(list) == 0 {
 		return "(the bus is empty)", nil
 	}
-	var b strings.Builder
-	for i, m := range list {
-		if i > 0 {
-			b.WriteString("\n\n")
-		}
-		b.WriteString(busMessageText(m.id, m.at, m.from, m.to, m.kind, m.body, m.data, m.replyTo))
-	}
-	return b.String(), nil
+	return busListText(list), nil
 }
 
 // peek is the tail of a worker's transcript, a line an entry.

@@ -257,14 +257,16 @@ func busThread(ctx context.Context, tx pgx.Tx, session, arg string) (string, err
 	if len(list) == 0 {
 		return "", refuse(404, "no bus message #%d in this session", id)
 	}
-	var b strings.Builder
+	return busListText(list), nil
+}
+
+// busListText is bus messages in full, a blank line between them.
+func busListText(list []busMsgRow) string {
+	parts := make([]string, len(list))
 	for i, m := range list {
-		if i > 0 {
-			b.WriteString("\n\n")
-		}
-		b.WriteString(busMessageText(m.id, m.at, m.from, m.to, m.kind, m.body, m.data, m.replyTo))
+		parts[i] = busMessageText(m.id, m.at, m.from, m.to, m.kind, m.body, m.data, m.replyTo)
 	}
-	return b.String(), nil
+	return strings.Join(parts, "\n\n")
 }
 
 // busRead shows unread bus messages first (oldest-first), followed by recent earlier messages up
@@ -334,12 +336,7 @@ func (s *Service) busRead(ctx context.Context, tx pgx.Tx, sess Session, reader, 
 	var b strings.Builder
 	if len(unread) > 0 {
 		fmt.Fprintf(&b, "== Unread (%d) ==\n", len(unread))
-		for i, m := range unread {
-			if i > 0 {
-				b.WriteString("\n\n")
-			}
-			b.WriteString(busMessageText(m.id, m.at, m.from, m.to, m.kind, m.body, m.data, m.replyTo))
-		}
+		b.WriteString(busListText(unread))
 		if more := totalUnread - len(unread); more > 0 {
 			fmt.Fprintf(&b, "\n\n(%d more unread; run `%s read` again)", more, busCmd)
 		}
@@ -349,12 +346,7 @@ func (s *Service) busRead(ctx context.Context, tx pgx.Tx, sess Session, reader, 
 	if len(earlier) > 0 {
 		b.WriteString("\n\n")
 		fmt.Fprintf(&b, "== Earlier (%d) ==\n", len(earlier))
-		for i, m := range earlier {
-			if i > 0 {
-				b.WriteString("\n\n")
-			}
-			b.WriteString(busMessageText(m.id, m.at, m.from, m.to, m.kind, m.body, m.data, m.replyTo))
-		}
+		b.WriteString(busListText(earlier))
 	}
 	return b.String(), nil
 }
