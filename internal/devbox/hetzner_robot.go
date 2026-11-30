@@ -89,10 +89,14 @@ type RobotProvider struct {
 	// (devbox-wipe header --live, through the host client). Best effort: its error is logged.
 	LiveHeaderWipe func(ctx context.Context, providerID string) error
 
-	PollEvery      time.Duration // default 15 s
-	OrderTimeout   time.Duration // order to ready; default 30 min
-	BootTimeout    time.Duration // reset to SSH answering (Rescue or dropbear); default 10 min
-	InstallTimeout time.Duration // the installer run; default 20 min
+	PollEvery time.Duration // default 15 s
+	// CreateTimeout bounds a whole Create; default AuctionProvisionTimeout less ProvisionMargin
+	// and a minute, so Create gives up (and cancels its server) before the reconciler's
+	// provisioning timeout. Each step timeout below is also cut short by it.
+	CreateTimeout  time.Duration
+	OrderTimeout   time.Duration // order to ready; default 15 min
+	BootTimeout    time.Duration // reset to SSH answering (Rescue or dropbear); default 8 min
+	InstallTimeout time.Duration // the installer run; default 15 min
 	WipeTimeout    time.Duration // one whole wipe job; default 20 min
 	Now            func() time.Time
 	Logf           func(format string, args ...any)
@@ -111,6 +115,11 @@ type wipeJob struct {
 var _ Provider = (*RobotProvider)(nil)
 
 func (p *RobotProvider) Name() string { return ProviderHetznerAuction }
+
+// CreateDeadline is the longest one Create may take.
+func (p *RobotProvider) CreateDeadline() time.Duration {
+	return orDefault(p.CreateTimeout, AuctionProvisionTimeout-ProvisionMargin-time.Minute)
+}
 
 func (p *RobotProvider) now() time.Time {
 	if p.Now != nil {
@@ -426,7 +435,7 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 func (p *RobotProvider) poll() time.Duration { return orDefault(p.PollEvery, 15*time.Second) }
 
 func (p *RobotProvider) waitReady(ctx context.Context, txID string) (int, string, error) {
-	ctx, cancel := context.WithTimeout(ctx, orDefault(p.OrderTimeout, 30*time.Minute))
+	ctx, cancel := context.WithTimeout(ctx, orDefault(p.OrderTimeout, 15*time.Minute))
 	defer cancel()
 	for {
 		tx, err := p.Robot.MarketTransaction(ctx, txID)
@@ -477,7 +486,7 @@ func sshAddr(ip string) string {
 // waitSSH runs cmd until it succeeds. A host key mismatch is retried too: until the reset lands,
 // the old system (or the Rescue before the reboot) still answers with a different key.
 func (p *RobotProvider) waitSSH(ctx context.Context, t SSHTarget, cmd string) error {
-	ctx, cancel := context.WithTimeout(ctx, orDefault(p.BootTimeout, 10*time.Minute))
+	ctx, cancel := context.WithTimeout(ctx, orDefault(p.BootTimeout, 8*time.Minute))
 	defer cancel()
 	var last error
 	for {
@@ -563,6 +572,8 @@ func (p *RobotProvider) Create(ctx context.Context, req CreateReq) (InstanceRef,
 	if !validHostName(req.HostName) {
 		return InstanceRef{}, fmt.Errorf("host name %q is not a DNS label", req.HostName)
 	}
+	ctx, cancelCreate := context.WithTimeout(ctx, p.CreateDeadline())
+	defer cancelCreate()
 	// The order and Rescue authorize one temporary key, made only once there is a listing to buy.
 	var signer ssh.Signer
 	var keyFP string
@@ -593,7 +604,16 @@ func (p *RobotProvider) Create(ctx context.Context, req CreateReq) (InstanceRef,
 		return InstanceRef{}, fmt.Errorf("devbox order %s: %w", tx.ID, err)
 	}
 	ref := InstanceRef{ProviderInstanceID: strconv.Itoa(number), IP: ip}
-	if err := p.provision(ctx, req, number, ip, signer, keyFP); err != nil {
+	err = nil
+	if req.OnOrdered != nil {
+		if err = req.OnOrdered(ctx, ref); err != nil {
+			err = fmt.Errorf("recording the server: %w", err)
+		}
+	}
+	if err == nil {
+		err = p.provision(ctx, req, number, ip, signer, keyFP)
+	}
+	if err != nil {
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 		defer cancel()
 		if cerr := p.Robot.CancelNow(cctx, number); cerr != nil && !robotNotFound(cerr) {
@@ -667,7 +687,7 @@ func (p *RobotProvider) provision(ctx context.Context, req CreateReq, number int
 		}
 		cmd = append(cmd, "--overlay", "/root/devbox-overlay")
 	}
-	ictx, cancel := context.WithTimeout(ctx, orDefault(p.InstallTimeout, 20*time.Minute))
+	ictx, cancel := context.WithTimeout(ctx, orDefault(p.InstallTimeout, 15*time.Minute))
 	out, err := x.Run(ictx, rescue, strings.Join(cmd, " "), line)
 	cancel()
 	zero(line)
@@ -703,7 +723,7 @@ func (p *RobotProvider) provision(ctx context.Context, req CreateReq, number int
 // unlock sends the passphrase (no newline: cryptroot-unlock takes every byte) to the dropbear
 // pinned by the installer, retrying while the box boots.
 func (p *RobotProvider) unlock(ctx context.Context, t SSHTarget, pass []byte) error {
-	ctx, cancel := context.WithTimeout(ctx, orDefault(p.BootTimeout, 10*time.Minute))
+	ctx, cancel := context.WithTimeout(ctx, orDefault(p.BootTimeout, 8*time.Minute))
 	defer cancel()
 	var last error
 	for {

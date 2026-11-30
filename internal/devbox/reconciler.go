@@ -45,6 +45,9 @@ const (
 	// Provisioning timeouts before an unready box is auto-canceled.
 	AuctionProvisionTimeout = 25 * time.Minute
 	CloudProvisionTimeout   = 10 * time.Minute
+	// ProvisionMargin is how long before the provisioning timeout Provision gives up on Create,
+	// so the provider cancels its own server before the reconciler tears the row down.
+	ProvisionMargin = 2 * time.Minute
 	// OrphanHardGrace is how far past hard_expires_at a provider instance is swept as an orphan.
 	OrphanHardGrace = 10 * time.Minute
 )
@@ -330,12 +333,27 @@ func (r *Reconciler) Provision(ctx context.Context, accountID int64, hostName st
 		return Instance{}, err
 	}
 
-	ref, err := prov.Create(ctx, CreateReq{
+	// Create must finish before the reconciler's provisioning timeout tears the row down (a real
+	// duration: r.Now may be a test clock).
+	cctx, cancel := context.WithTimeout(ctx, ProvisionTimeout(spec.Provider)-ProvisionMargin)
+	defer cancel()
+	ref, err := prov.Create(cctx, CreateReq{
 		DevboxID:      inst.ID,
 		HostName:      hostName,
 		Spec:          spec,
 		HardExpiresAt: hardExpires,
 		SpendCapUSD:   spendCap,
+		OnOrdered: func(ctx context.Context, ref InstanceRef) error {
+			tag, err := r.DB.Exec(ctx, `UPDATE devbox_instances SET provider_instance_id = $2, provider_ip = $3
+				WHERE id = $1 AND state IN ('provisioning', 'bootstrapping')`, inst.ID, ref.ProviderInstanceID, ref.IP)
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() != 1 {
+				return fmt.Errorf("devbox %s is no longer provisioning", inst.ID)
+			}
+			return nil
+		},
 	})
 	if err != nil {
 		_, _ = r.DB.Exec(ctx, `UPDATE devbox_instances SET state = 'failed', delete_reason = 'provision_failed', last_error = $2 WHERE id = $1`,
@@ -504,11 +522,7 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 
 		// Provisioning / bootstrapping timeout.
 		if inst.state == "provisioning" || inst.state == "bootstrapping" {
-			timeout := AuctionProvisionTimeout
-			if inst.provider == "hetzner_cloud" {
-				timeout = CloudProvisionTimeout
-			}
-			if now.Sub(inst.createdAt) >= timeout {
+			if now.Sub(inst.createdAt) >= ProvisionTimeout(inst.provider) {
 				if _, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "provision_failed", false, now); err != nil {
 					return nil, nil, err
 				}
@@ -876,6 +890,14 @@ func (r *Reconciler) markDeleted(ctx context.Context, id, hostName string, now t
 	return updated, err
 }
 
+// ProvisionTimeout is how long a box of provider may stay provisioning or bootstrapping.
+func ProvisionTimeout(provider string) time.Duration {
+	if provider == "hetzner_cloud" {
+		return CloudProvisionTimeout
+	}
+	return AuctionProvisionTimeout
+}
+
 func (r *Reconciler) shouldSweepOrphans(now time.Time) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -927,6 +949,20 @@ func (r *Reconciler) sweepOrphans(ctx context.Context, now time.Time) ([]pushIte
 			isOrphan := false
 			hasRow := true
 			orphanKind := ""
+			if errors.Is(err, pgx.ErrNoRows) {
+				// An order still in flight has no server id yet (Create reports it once the order
+				// is ready): leave untracked servers alone until it is recorded or times out.
+				var inFlight bool
+				if err := r.DB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM devbox_instances
+					WHERE provider = $1 AND state IN ('provisioning', 'bootstrapping') AND created_at > $3
+					  AND (provider_instance_id = '' OR ($2 <> '' AND host_name = $2)))`,
+					provName, pi.HostName, now.Add(-ProvisionTimeout(provName))).Scan(&inFlight); err != nil {
+					return nil, err
+				}
+				if inFlight {
+					continue
+				}
+			}
 			switch {
 			case errors.Is(err, pgx.ErrNoRows):
 				hasRow = false

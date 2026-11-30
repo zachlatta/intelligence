@@ -720,3 +720,45 @@ func TestRobotProviderFromEnv(t *testing.T) {
 		t.Error("bad sha accepted")
 	}
 }
+
+func TestRobotCreateReportsTheServerBeforeInstallingAndCancelsIfThatFails(t *testing.T) {
+	t.Parallel()
+	box := newFakeBox(t)
+	robot := newFakeRobot(t, box, standardListings()...)
+	p := newRobotProvider(t, robot, box)
+	var got []devbox.InstanceRef
+	req := devbox.CreateReq{HostName: "devbox-ordered-1", Spec: approved(t, p), HardExpiresAt: testNow.Add(8 * time.Hour),
+		OnOrdered: func(_ context.Context, ref devbox.InstanceRef) error {
+			if box.installCmd != "" {
+				t.Error("OnOrdered after the install started")
+			}
+			got = append(got, ref)
+			return nil
+		}}
+	ref, err := p.Create(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, []devbox.InstanceRef{ref}) {
+		t.Errorf("OnOrdered got %v, want [%v]", got, ref)
+	}
+
+	box2 := newFakeBox(t)
+	robot2 := newFakeRobot(t, box2, standardListings()...)
+	p2 := newRobotProvider(t, robot2, box2)
+	req.OnOrdered = func(context.Context, devbox.InstanceRef) error { return errors.New("row is gone") }
+	if _, err := p2.Create(context.Background(), req); err == nil || !strings.Contains(err.Error(), "row is gone") {
+		t.Fatalf("err = %v", err)
+	}
+	if !robot2.cancelled(2300101) || box2.installCmd != "" {
+		t.Errorf("cancelled = %v, install = %q", robot2.cancelled(2300101), box2.installCmd)
+	}
+}
+
+func TestRobotCreateFitsInsideTheAuctionProvisionTimeout(t *testing.T) {
+	t.Parallel()
+	p := &devbox.RobotProvider{}
+	if d := p.CreateDeadline(); d <= 0 || d >= devbox.AuctionProvisionTimeout {
+		t.Errorf("create deadline %s, want under %s", d, devbox.AuctionProvisionTimeout)
+	}
+}

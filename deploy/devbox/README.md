@@ -200,8 +200,12 @@ from the environment (`DEVBOXES_ROBOT_USER`, `DEVBOXES_ROBOT_PASSWORD`, `DEVBOXE
   and runs the installer with a presigned image URL (1 hour), the image sha256 and a fresh unlock
   key. The LUKS passphrase is 32 random bytes as 64 hex characters, in this process's memory only,
   sent on stdin; after the reboot it goes once to the dropbear pinned from the installer's output,
-  and every buffer holding it is zeroed before Create returns. Any failure after the order cancels
-  the server; the orphan sweep is the backstop. `DEVBOXES_ROBOT_TEST_ORDERS=1` sends `test=true`
+  and every buffer holding it is zeroed before Create returns. Once the order is ready, before
+  anything is installed, Create reports the server through `CreateReq.OnOrdered`, and `Provision`
+  records it in `devbox_instances`, so the orphan sweep (which also leaves untracked servers alone
+  while an order is still in flight) never wipes or cancels a box mid-install. The whole Create is
+  bounded to finish before the 25 minute provisioning timeout (`CreateTimeout`, default 22 min).
+  Any failure after the order cancels the server; the orphan sweep is the backstop. `DEVBOXES_ROBOT_TEST_ORDERS=1` sends `test=true`
   and stops there (`ErrTestOrder`).
 - **Wipe** arms Rescue with a temporary key, hardware-resets, copies `devbox-wipe` and runs `wipe`
   over every disk `lsblk` lists. It succeeds only when the JSON result says every disk verified and

@@ -394,10 +394,12 @@ type fakeBox struct {
 	unlocks    int
 	failUnlock int // refuse this many unlock attempts (box still booting)
 
-	installFail bool
-	wipeJSON    string
-	wipeExit    int
-	wipeDelay   chan struct{} // if set, the wipe blocks until closed
+	installFail    bool
+	installStarted chan struct{} // closed when the installer starts, if set
+	installGate    chan struct{} // the installer blocks until closed, if set
+	wipeJSON       string
+	wipeExit       int
+	wipeDelay      chan struct{} // if set, the wipe blocks until closed
 }
 
 func newFakeBox(t *testing.T) *fakeBox {
@@ -545,6 +547,16 @@ func (b *fakeBox) write(name string, data []byte) {
 }
 
 func (b *fakeBox) install(ip, cmd string, stdin []byte) ([]byte, error) {
+	b.mu.Lock()
+	started, gate := b.installStarted, b.installGate
+	b.installStarted = nil
+	b.mu.Unlock()
+	if started != nil {
+		close(started)
+	}
+	if gate != nil {
+		<-gate
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.installCmd = cmd

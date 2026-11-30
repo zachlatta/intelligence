@@ -37,6 +37,10 @@ type CreateReq struct {
 	// SpendCapUSD is the box's spend cap: a provider that substitutes a sold listing never picks
 	// one whose price up to HardExpiresAt would exceed it. 0: no cap check.
 	SpendCapUSD float64
+	// OnOrdered, if set, is called once the provider knows the server's id and address, before
+	// it installs anything (minutes, for a Robot box), so the caller can record it and the orphan
+	// sweep never mistakes the box for a leak. An error stops Create, which then cancels the server.
+	OnOrdered func(ctx context.Context, ref InstanceRef) error
 }
 
 // InstanceRef identifies a newly created server at its provider.
