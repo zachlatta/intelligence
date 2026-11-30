@@ -1,9 +1,11 @@
 {
   "name": "intelligence-web",
   "private": true,
-  "description": "Type-check tooling for internal/web browser scripts. No runtime dependencies.",
+  "description": "Type-check and bundle tooling for internal/web browser scripts. No runtime dependencies.",
   "scripts": {
-    "typecheck": "bun scripts/typecheck.mjs"
+    "typecheck": "bun scripts/typecheck.mjs",
+    "build": "bun scripts/build-web.mjs",
+    "build:check": "bun scripts/build-web.mjs --check"
   },
   "devDependencies": {
     "typescript": "7.0.2"

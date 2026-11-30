@@ -48,4 +48,10 @@ func TestDockerTypecheckStageCopiesEveryTSConfig(t *testing.T) {
 			t.Errorf("scripts/typecheck.mjs does not run %s", name)
 		}
 	}
+	if !copied["scripts/build-web.mjs"] {
+		t.Error("the Dockerfile typecheck stage does not copy scripts/build-web.mjs")
+	}
+	if !strings.Contains(string(stage[1]), "scripts/build-web.mjs --check") {
+		t.Error("the Dockerfile typecheck stage does not run scripts/build-web.mjs --check")
+	}
 }

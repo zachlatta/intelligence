@@ -112,7 +112,7 @@ func TestGrimmCapSavesAndStreamsAndRefusesOutOfRange(t *testing.T) {
 func TestGrimmPolishFromCrobat(t *testing.T) {
 	t.Parallel()
 	js, css, html := readWebFile(t, "grimm.js"), readWebFile(t, "grimm.css"), readWebFile(t, "grimm.html")
-	att := readWebFile(t, "attachments.js")
+	att := readWebFile(t, "dist/attachments.js")
 	all := js + css + html + att
 	cases := []struct {
 		id, what string

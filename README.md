@@ -1901,7 +1901,27 @@ redeploy or a restart loses nothing.
   avoid a live verifier's vendor when they can; gemini and muse are never picked.
 - **Only the manager** may hire, message, stop, archive, peek at or wait on workers, or add and
   remove directives; a worker may read the directives and read and post on the bus. The seed
-  directive can be removed only by Zach, on the page.
+  directive can be removed only by Zach, on the page. The one exception is a worker tree (below).
+- **Worker trees**: `ctl hire --budget N` (or `budget` on `POST /api/grimm/sessions/{id}/workers`)
+  gives the new worker a hire budget (`grimm_workers.hire_budget`; 0, the default, keeps it flat).
+  Such a worker may hire sub-workers (`parent` = it, `depth` = its depth + 1); each hire costs 1
+  plus the budget it hands down. A worker may say, peek, result, wait (no names: its live
+  children), stop and archive only its own descendants (`authorize`, a recursive walk of
+  `parent`); directives and workflow requests and changes stay the manager's. Limits: a tree at
+  most `grimm_sessions.max_depth` levels deep (2 by default, at most 3; `maxDepth` on `PUT
+  /api/grimm/sessions/{id}`), 5 live children per worker, 3 hires a minute per worker, and the
+  session cap counts the whole tree, with its last 2 slots kept for the manager. A sub-worker's
+  turn end, and a `result` or `question` it posts to an ancestor, are queued for its parent
+  (`grimm_wakeups.recipient`; `''` is the manager) and sent as one "[Grimm update from your
+  sub-workers]" message once that parent is idle, as for the manager. The manager gets one folded
+  line for each sub-hire, sub-worker question and parent waiting on its children, not a wakeup. A
+  parent with a live descendant, or news addressed to it, is never auto-archived. Archiving a
+  worker archives its subtree, deepest first, and sends their undelivered `result`, `question` and
+  `blocker` news to the nearest live ancestor; `ctl stop <name>` stops only that worker, `--tree`
+  its working descendants too. A worker that is gone or failed hands its live children to its
+  nearest live ancestor (the manager if none is), which is told once. The page shows the team as a
+  tree, each worker's sub-workers indented under it and collapsible. As for the bus, this keeps
+  agents that follow their prompt in their lane; it is not a security boundary.
 - **Live streaming**: the page's stream (`GET /api/grimm/sessions/{id}/stream`) is server-sent
   events woken by the change hub (Postgres `NOTIFY`: `grimm:<id>`, the host's reports
   `agents:<host>`, and each manager's transcript topic), never polled; a transcript update reads
@@ -2369,32 +2389,37 @@ not write into shared fixtures such as `sampleReport` or `workflow.Starting`: co
 decode JSON into a new value, not a copy that shares their slices. The race detector fails such a
 test.
 
-### Type-checking the browser scripts
+### Type-checking and bundling the browser scripts
 
 ```sh
-make typecheck            # TypeScript 7 checks internal/web/*.js, the leaf scripts strictly (about 0.3 s)
+make typecheck            # TypeScript 7 checks internal/web/ts/*.ts (strict) and remaining internal/web/*.js
 make typecheck-baseline   # shrink the baseline after fixing baselined errors
+make build-web            # bundle internal/web/ts/*.ts -> internal/web/dist/*.js (unminified IIFE)
+make check-web-dist       # fail if committed internal/web/dist/ differs from a fresh build
 ```
 
-The browser scripts in `internal/web` are still plain JavaScript, served as written: there is no
-bundle or build step, and type-checking changes nothing at runtime. TypeScript 7 (`tsc`, the
-native Go compiler) checks them with `checkJs` in loose mode. `tsconfig.json` covers the page
-scripts with the DOM library; `tsconfig.sw.json` covers the service worker (`sw.js`) with the
-web worker library. `internal/web/types/globals.d.ts` declares the globals the scripts share
-through `window` (`grimmRuns`, `grimmMd`, `grimmLabels`, `dictation`, `modelGroups`).
+The leaf browser scripts (`attachments`, `hostalerts`, `localtime`, `logins`, `nav`, `pageload`,
+`pwa`, `submitkeys`, `whatsnew`) live in `internal/web/ts/*.ts` and are bundled with Bun
+(`scripts/build-web.mjs`, `--target=browser --format=iife`, minification off so source-text tests
+keep passing) into committed `internal/web/dist/*.js` files with the same served names. The
+remaining scripts in `internal/web/*.js` are still plain JavaScript served as written. Committed
+`dist/` bundles keep `go build`, `go run` and the Docker `build` stage working with no Bun;
+`TestWebDistMatchesTS`, CI (`make check-web-dist`) and the Docker `typecheck` stage fail if `dist/`
+drifts from `ts/`.
 
-The errors that remain are listed in `internal/web/typecheck-baseline.json`, keyed by file, code
+TypeScript 7 (`tsc`, the native Go compiler) checks `internal/web/ts/**/*.ts` under
+`tsconfig.strict.json` (`strict`, `noUncheckedIndexedAccess`, `noImplicitOverride`,
+`moduleDetection: "force"`, no baseline: any error fails `make typecheck`). For the remaining plain
+JS files, `tsconfig.json` covers the page scripts with the DOM library and `tsconfig.sw.json`
+covers the service worker (`sw.js`) with the web worker library. `internal/web/types/globals.d.ts`
+declares the globals the scripts share through `window` (`grimmRuns`, `grimmMd`, `grimmLabels`,
+`dictation`, `modelGroups`, `localTime`, `imageAttachments`).
+
+The errors that remain in the unmigrated `.js` files are listed in `internal/web/typecheck-baseline.json`, keyed by file, code
 and message without line numbers. `make typecheck` (`scripts/typecheck.mjs`) fails on an error
 that is not in the baseline. It also fails when a baselined error is gone, until
 `make typecheck-baseline` removes it, so the count only shrinks; `--update` refuses to add
-errors. Fix new errors with JSDoc types, not by growing the baseline.
-
-Files that are clean under `strict` stay so: `tsconfig.strict.json` lists them and checks them
-again with `strict`, `noUncheckedIndexedAccess` and `noImplicitOverride`. No baseline covers that
-project, so any error in a listed file fails `make typecheck`. It lists the leaf scripts
-(`attachments`, `hostalerts`, `localtime`, `logins`, `nav`, `pageload`, `pwa`, `submitkeys`,
-`whatsnew`). Add a file to it once it checks clean, and never take one out. The types are JSDoc
-comments and casts (`/** @type {HTMLElement} */ (x)`), so the served code does not change.
+errors. Fix new errors with types, not by growing the baseline.
 
 `make typecheck` needs [Bun](https://bun.sh) to install the toolchain (`bun install
 --frozen-lockfile --ignore-scripts` into the git-ignored `node_modules/`); after that Node also

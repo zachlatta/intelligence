@@ -302,4 +302,74 @@ func TestWorkerPromptsDropMandatoryPlanPostAndDocumentBlocker(t *testing.T) {
 			t.Errorf("fanout prompt still mandates post your plan:\n%s", prompt)
 		}
 	}
+
+	// Sub-worker prompt also drops "post your plan" and documents --kind blocker/--kind question to parent.
+	sub := workerTreePrompt(Session{Repo: "/r", Branch: "b"}, Spot{Name: "kid", Role: "researcher", Task: "subtask", Parent: "lead", Depth: 1}, []string{"lead", "kid"}, nil)
+	for _, forbidden := range []string{"post your plan", "coordinate on the bus at least once"} {
+		if strings.Contains(strings.ToLower(sub), forbidden) {
+			t.Errorf("sub-worker prompt still mandates %q", forbidden)
+		}
+	}
+	for _, want := range []string{"--to lead --kind question", "--to lead --kind blocker", "optional"} {
+		if !strings.Contains(strings.ToLower(sub), want) {
+			t.Errorf("sub-worker prompt lacks %q", want)
+		}
+	}
+}
+
+func TestSubWorkerQuestionAndBlockerWakeParentImmediatelyWithoutDebounce(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	id := r.ready()
+	r.lead(id, "lead", "w1", 2)
+	r.subHire(id, "w1", "kid", "c1", 0)
+	r.setAgent("w1", "idle")
+	r.setAgent("mgr", "idle")
+
+	// Control: a sub-worker's normal result to its parent waits for updateDebounce.
+	if _, err := r.as("c1", Call{Verb: "bus-post", To: "lead", Kind: "result", Text: "Part 1 done."}); err != nil {
+		t.Fatal(err)
+	}
+	r.reconcile(id)
+	if cmds := r.commands(); len(cmds) != 0 {
+		t.Fatalf("sub-worker result woke parent before debounce: %+v", cmds)
+	}
+	r.later(updateDebounce + time.Second)
+	r.reconcile(id)
+	up := r.take("send_message")
+	if up.Args["agentId"] != "w1" {
+		t.Fatalf("sub-worker result woke %+v, want w1", up.Args)
+	}
+	r.exec(`UPDATE commands SET status = 'succeeded' WHERE kind = 'send_message'`)
+	r.setAgent("w1", "idle")
+
+	// 1. Sub-worker question to parent wakes parent immediately (0ms elapsed, no debounce) and folds a line for the manager.
+	if _, err := r.as("c1", Call{Verb: "bus-post", To: "lead", Kind: "question", Text: "Should I check legacy endpoints too?"}); err != nil {
+		t.Fatal(err)
+	}
+	r.reconcile(id) // no r.later(): must wake parent immediately!
+	up = r.take("send_message")
+	text, _ := up.Args["text"].(string)
+	if up.Args["agentId"] != "w1" || !strings.Contains(text, "(question)") || !strings.Contains(text, "Should I check legacy endpoints too?") {
+		t.Fatalf("immediate sub-worker question wakeup = %+v", up.Args)
+	}
+	if got := r.one(`SELECT count(*) FROM grimm_wakeups WHERE session_id = $1 AND recipient = '' AND NOT wakes_manager AND delivered_at IS NULL AND fold_key LIKE 'ask:%'`, id); got != int64(1) {
+		t.Errorf("folded manager notice for sub-worker question = %v, want 1", got)
+	}
+	r.exec(`UPDATE commands SET status = 'succeeded' WHERE kind = 'send_message'`)
+	r.setAgent("w1", "idle")
+
+	// 2. Sub-worker blocker to parent wakes parent immediately (0ms elapsed, no debounce) and folds a line for the manager.
+	if _, err := r.as("c1", Call{Verb: "bus-post", To: "lead", Kind: "blocker", Text: "Missing staging fixture for endpoint B."}); err != nil {
+		t.Fatal(err)
+	}
+	r.reconcile(id) // no r.later(): must wake parent immediately!
+	up = r.take("send_message")
+	text, _ = up.Args["text"].(string)
+	if up.Args["agentId"] != "w1" || !strings.Contains(text, "(blocker)") || !strings.Contains(text, "Missing staging fixture for endpoint B.") {
+		t.Fatalf("immediate sub-worker blocker wakeup = %+v", up.Args)
+	}
+	if got := r.one(`SELECT count(*) FROM grimm_wakeups WHERE session_id = $1 AND recipient = '' AND NOT wakes_manager AND delivered_at IS NULL AND fold_key LIKE 'ask:%'`, id); got != int64(2) {
+		t.Errorf("folded manager notices for sub-worker question+blocker = %v, want 2", got)
+	}
 }

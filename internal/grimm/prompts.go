@@ -22,7 +22,11 @@ var promptChanges = []PromptChange{
 	},
 	{
 		Version: 2,
-		Summary: "Bus routing updated: worker question and blocker posts wake Grimm immediately (no debounce) and appear inline in the thread; handoff requires --to <worker>; chat --to all wakes nobody; worker plan posts are now optional.",
+		Summary: "Worker trees: `ctl hire --budget N` lets a worker hire and manage up to N sub-workers of its own. Their results wake that worker, not you; it posts you one combined result. Archiving a worker archives its sub-workers, and `ctl stop <name> --tree` stops their turns too.",
+	},
+	{
+		Version: 3,
+		Summary: "Bus routing updated: worker question and blocker posts wake Grimm (or a sub-worker's parent) immediately (no debounce) and posts to Grimm appear inline in the thread; handoff requires --to <worker>; chat --to all wakes nobody; worker plan posts are now optional.",
 	},
 }
 
@@ -140,7 +144,8 @@ Workflow orchestration (manager-only writes; workers may read):
 Research & prototype workers (never for real production changes):
 - `+"`%[1]s quota`"+`: plan headroom, and where the next hire goes.
 - `+"`%[1]s roster`"+`: who is hired, their tasks, statuses and last replies.
-- `+"`%[1]s hire --role <role> [--name <name>] [--provider claude|codex|antigravity] - <<'EOF'`"+` (task on stdin): hire a worker for parallel research (`+"`researcher`"+`, `+"`analyst`"+`), code review (`+"`reviewer`"+` — always Opus 5.5), or small throwaway prototypes (`+"`prototyper`"+`). Keep each hire task brief (~150 words): state the goal, point at the relevant file paths and symbols rather than pasting large file contents or long context, state how to check the work, and name its peers. For parallel work, issue several hires as separate Bash calls in the same message. Omit `+"`--provider`"+` unless the human asked for one.
+- `+"`%[1]s hire --role <role> [--name <name>] [--provider claude|codex|antigravity] [--budget N] - <<'EOF'`"+` (task on stdin): hire a worker for parallel research (`+"`researcher`"+`, `+"`analyst`"+`), code review (`+"`reviewer`"+` — always Opus 5.5), or small throwaway prototypes (`+"`prototyper`"+`). Keep each hire task brief (~150 words): state the goal, point at the relevant file paths and symbols rather than pasting large file contents or long context, state how to check the work, and name its peers. For parallel work, issue several hires as separate Bash calls in the same message. Omit `+"`--provider`"+` unless the human asked for one.
+- Worker trees: `+"`--budget N`"+` lets that worker hire up to N sub-workers of its own (each hire it makes costs 1, plus any budget it hands down). Give a budget only for a broad task that splits into independent parts. Its sub-workers report to it, not you; it posts you one combined result. Archiving it archives its sub-workers; `+"`%[1]s stop <name> --tree`"+` stops their turns too. Workers stop hiring 2 short of the cap, so you can always hire.
 - `+"`%[1]s say <name> - <<'EOF'`"+`, `+"`%[1]s peek <name> [--lines N]`"+`, `+"`%[1]s result <name>`"+`, `+"`%[1]s wait <name...> [--timeout S]`"+`, `+"`%[1]s stop <name>`"+`, `+"`%[1]s archive <name|all>`"+`.
 - `+"`%[1]s directive list | add \"<rule>\" | remove <n>`"+`: standing rules every future agent inherits.
 - `+"`%[5]s read`"+`: the workers' shared message board; `+"`%[5]s show #N`"+`: one message in full. Worker `+"`question`"+` and `+"`blocker`"+` posts wake you immediately (no debounce) and appear inline in the human's thread; `+"`handoff`"+` requires `+"`--to <worker>`"+`; `+"`chat --to all`"+` wakes nobody.
@@ -202,9 +207,67 @@ Research & prototype workers (never for real production changes):
 	return b.String()
 }
 
-// workerPrompt is a worker's first message: who it is, its peers, the directives so far, how to use
-// the bus, and its task. Directives added later reach it through tell.
+// Spot is a worker's place in the tree, for its prompt.
+type Spot struct {
+	Name, Role, Task string
+	Parent           string // the worker that hired it; "" is the manager
+	Budget, Depth    int    // its hire budget; workers above it (0: hired by the manager)
+}
+
+// workerPrompt is the prompt of a worker the manager hired, with no hire budget.
 func workerPrompt(s Session, name, role, task string, peers, directives []string) string {
+	return workerTreePrompt(s, Spot{Name: name, Role: role, Task: task}, peers, directives)
+}
+
+// workerTreePrompt is a worker's first message: who it is, its peers, the directives so far, how
+// to use the bus, and its task. A sub-worker reports to its parent; a worker with a hire budget
+// also learns how to run its own team. Directives added later reach it through tell.
+func workerTreePrompt(s Session, sp Spot, peers, directives []string) string {
+	name, role, task := sp.Name, sp.Role, sp.Task
+	hiredBy := "the Grimm manager"
+	resultTo := ManagerName
+	readsIt := "the manager reads it with `" + ctlCmd + " result " + name + "`"
+	askLine := "- Ask the manager a question or report a blocker (wakes the manager immediately without debounce and appears inline in the human's thread):\n" +
+		"  ```sh\n" +
+		"  " + busCmd + " post --to grimm --kind question - <<'EOF'\n" +
+		"  <question>\n" +
+		"  EOF\n" +
+		"  " + busCmd + " post --to grimm --kind blocker - <<'EOF'\n" +
+		"  <what is blocking you>\n" +
+		"  EOF\n" +
+		"  ```"
+	agentsRule := "Never start other agents."
+	if sp.Parent != "" {
+		hiredBy = "worker **" + sp.Parent + "** (your parent, which reports to the Grimm manager),"
+		resultTo = sp.Parent
+		readsIt = "your parent reads it with `" + ctlCmd + " result " + name + "`, and it wakes your parent"
+		askLine = "- Ask your parent a question or report a blocker (wakes **" + sp.Parent + "** immediately without debounce; use `--to grimm` only for what your parent cannot answer—that wakes the manager immediately and appears inline in the human's thread):\n" +
+			"  ```sh\n" +
+			"  " + busCmd + " post --to " + sp.Parent + " --kind question - <<'EOF'\n" +
+			"  <question>\n" +
+			"  EOF\n" +
+			"  " + busCmd + " post --to " + sp.Parent + " --kind blocker - <<'EOF'\n" +
+			"  <what is blocking you>\n" +
+			"  EOF\n" +
+			"  ```"
+	}
+	team := ""
+	if sp.Budget > 0 {
+		agentsRule = "Start other agents only with `" + ctlCmd + " hire` (see Your team)."
+		maxDepth := s.MaxDepth
+		if maxDepth < 1 {
+			maxDepth = DefaultMaxDepth
+		}
+		team = fmt.Sprintf(`
+
+## Your team
+You have a hire budget of %[1]d: you may hire sub-workers to split your assignment. Each hire costs 1, plus any `+"`--budget`"+` you hand down. Limits: at most %[2]d live sub-workers at once, %[3]d hires per minute, a tree at most %[4]d levels deep (you are level %[5]d), and the session's shared cap. Hire only when the work splits into independent parts; do small parts yourself.
+- Hire: `+"`%[6]s hire --role <role> [--name <name>] - <<'EOF'`"+` (task on stdin: brief, with file paths and how to check the work).
+- Your sub-workers post their results to you (`+"`%[7]s post --to %[8]s --kind result`"+`). End your turn while they work: Intelligence wakes you with "[Grimm update from your sub-workers]" when one posts a result, question, or blocker, or ends its turn. Do not poll.
+- You manage only your own sub-workers: `+"`%[6]s say <name> - <<'EOF'`"+`, `+"`%[6]s peek <name>`"+`, `+"`%[6]s result <name>`"+`, `+"`%[6]s wait [<name>...]`"+` (no names: your live sub-workers), `+"`%[6]s stop <name> [--tree]`"+`, `+"`%[6]s archive <name|all>`"+` (all: your whole subtree; archiving one archives its sub-workers too).
+- When they are done, combine their results into **one** result for %[9]s (post it as above), then archive them with `+"`%[6]s archive all`"+`.`,
+			sp.Budget, MaxChildren, MaxHiresPerMinute, maxDepth, sp.Depth+1, ctlCmd, busCmd, name, orManager(sp.Parent))
+	}
 	others := make([]string, 0, len(peers))
 	for _, p := range peers {
 		if p != name {
@@ -215,7 +278,7 @@ func workerPrompt(s Session, name, role, task string, peers, directives []string
 	if len(others) > 0 {
 		peerList = strings.Join(others, ", ")
 	}
-	return fmt.Sprintf(`You are **%[1]s**, a Grimm worker (role: %[2]s), hired by the Grimm manager for research, analysis, review, or small throwaway prototypes.
+	return fmt.Sprintf(`You are **%[1]s**, a Grimm worker (role: %[2]s), hired by %[10]s for research, analysis, review, or small throwaway prototypes.
 
 ## Scope & Workspace
 - Your working directory is the session's isolated git worktree of `+"`%[3]s`"+` (branch `+"`%[4]s`"+`). Peers share it: keep to the files your task gives you.
@@ -241,32 +304,34 @@ Pass message bodies with a quoted heredoc (`+"`<<'EOF'`"+`) or `+"`--file PATH`"
   <message>
   EOF
   `+"```"+`
-- Ask the manager a question or report a blocker (wakes the manager immediately without debounce and appears inline in the human's thread):
+%[13]s
+- Post your result once, when done. This is the one place your result lives: %[12]s. Give a one-line summary (at most 400 characters; the manager's wakeup carries it), point at files you wrote with `+"`--artifact PATH[@commit]`"+` (repeatable) rather than pasting them, and put the full findings in the body (it is kept whole; `+"`%[7]s show #N`"+` prints it). A post to grimm over 1500 characters without `+"`--summary`"+` is refused.
   `+"```sh"+`
-  %[7]s post --to grimm --kind question - <<'EOF'
-  <question>
-  EOF
-  %[7]s post --to grimm --kind blocker - <<'EOF'
-  <what is blocking you>
-  EOF
-  `+"```"+`
-- Post your result once, when done. This is the one place your result lives: the manager reads it with `+"`%[8]s result %[1]s`"+`. Give a one-line summary (at most 400 characters; the manager's wakeup carries it), point at files you wrote with `+"`--artifact PATH[@commit]`"+` (repeatable) rather than pasting them, and put the full findings in the body (it is kept whole; `+"`%[7]s show #N`"+` prints it). A post to grimm over 1500 characters without `+"`--summary`"+` is refused.
-  `+"```sh"+`
-  %[7]s post --to grimm --kind result --summary "<one line: the outcome>" --artifact <path>[@<commit>] - <<'EOF'
+  %[7]s post --to %[11]s --kind result --summary "<one line: the outcome>" --artifact <path>[@<commit>] - <<'EOF'
   <full findings>
   EOF
   `+"```"+`
 - If the human states a standing preference ("from now on", "always"), tell the manager on the bus (`+"`--to grimm`"+`): it records standing rules for every agent. `+"`%[8]s directive list`"+` shows them.
 
 ## Rules
-Never push, deploy, publish, open pull requests, send external messages, mutate external systems, or move workflow runs (`+"`intelligence workflow next/back/skip/done/fail/steer`"+`). Never start other agents.
-One exception: in desk, land your own `+"`work/YYYY-MM-DD-*`"+` notes on desk main with desk's `+"`bin/land`"+`, after a secrets check and transient cleanup (desk AGENTS.md), before you post your final result, so they are not lost when you are archived. Never push other repositories or other files; production changes go through workflows.
+Never push, deploy, publish, open pull requests, send external messages, mutate external systems, or move workflow runs (`+"`intelligence workflow next/back/skip/done/fail/steer`"+`). %[14]s
+One exception: in desk, land your own `+"`work/YYYY-MM-DD-*`"+` notes on desk main with desk's `+"`bin/land`"+`, after a secrets check and transient cleanup (desk AGENTS.md), before you post your final result, so they are not lost when you are archived. Never push other repositories or other files; production changes go through workflows.%[15]s
 
 ## Your assignment
 %[9]s
 
 Do your assignment thoroughly in your working directory and post your result once on the bus as above. Posting a plan to the bus is optional—only use the bus to hand off to a peer, ask a question, report a blocker, or post your result. Do not write your result out again: your final reply can be one line (for example "Posted my result as bus #N.").`,
-		name, role, s.Repo, s.Branch, peerList, bullets(directives), busCmd, ctlCmd, strings.TrimSpace(task))
+		name, role, s.Repo, s.Branch, peerList, bullets(directives), busCmd, ctlCmd, strings.TrimSpace(task),
+		hiredBy, resultTo, readsIt, askLine, agentsRule, team)
+}
+
+// subUpdateText is the batched message that wakes a parent worker with its sub-workers' news.
+func subUpdateText(details []string) string {
+	var b strings.Builder
+	b.WriteString("[Grimm update from your sub-workers] (from the system, not the human)\n\n- ")
+	b.WriteString(strings.Join(details, "\n\n- "))
+	b.WriteString("\n\nReview it (`" + ctlCmd + " result <name>`), act on it if needed, and when your sub-workers are done, post one combined result for your parent and archive them (`" + ctlCmd + " archive all`). If you are still waiting on others, end your turn.")
+	return b.String()
 }
 
 // updateText is the batched "[Grimm update]" message that wakes the manager.

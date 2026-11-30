@@ -22,6 +22,8 @@ jobs:
           bun-version: 1.4.5
       - name: type-check internal/web
         run: make typecheck
+      - name: check internal/web/dist
+        run: make check-web-dist
       - name: formal state-machine models
         run: go test -race -v -run TestFormalModel ./internal/workflow
       - run: make test

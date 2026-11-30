@@ -166,7 +166,7 @@ func (s *Service) CreateSession(ctx context.Context, account int64, n NewSession
 		if n.Sandbox {
 			sandboxStatus = "pending"
 		}
-		sess := Session{ID: id, Account: account, Host: n.Host, Repo: n.Repo, Title: n.Title, Branch: "grimm/" + id[:8], MaxWorkers: n.MaxWorkers, Status: "active",
+		sess := Session{ID: id, Account: account, Host: n.Host, Repo: n.Repo, Title: n.Title, Branch: "grimm/" + id[:8], MaxWorkers: n.MaxWorkers, MaxDepth: DefaultMaxDepth, Status: "active",
 			ManagerProvider: n.ManagerProvider, ManagerModel: n.ManagerModel, ManagerThinking: n.ManagerThinking,
 			Sandbox: n.Sandbox, SandboxImage: n.SandboxImage, SandboxStatus: sandboxStatus}
 		if sess.Title == "" {
@@ -228,6 +228,7 @@ func checkManagerChoice(ctx context.Context, tx pgx.Tx, host string, sandbox boo
 // SessionUpdate changes a session: its worker cap, title, or manager model/provider.
 type SessionUpdate struct {
 	MaxWorkers      *int    `json:"maxWorkers"`
+	MaxDepth        *int    `json:"maxDepth"` // how many levels of workers the tree may have, 1 to MaxDepthLimit
 	Title           *string `json:"title"`
 	ManagerProvider *string `json:"managerProvider"`
 	ManagerModel    *string `json:"managerModel"`
@@ -242,6 +243,17 @@ func (s *Service) UpdateSession(ctx context.Context, account int64, id string, u
 		}
 		if u.MaxWorkers != nil {
 			if err := s.setMaxWorkers(ctx, tx, sess, *u.MaxWorkers); err != nil {
+				return err
+			}
+		}
+		if u.MaxDepth != nil {
+			if *u.MaxDepth < 1 || *u.MaxDepth > MaxDepthLimit {
+				return badRequest("the worker tree's depth must be 1 to %d", MaxDepthLimit)
+			}
+			if _, err := tx.Exec(ctx, `UPDATE grimm_sessions SET max_depth = $2 WHERE id = $1`, id, *u.MaxDepth); err != nil {
+				return err
+			}
+			if err := event(ctx, tx, sess, "human", "max_depth", "info", fmt.Sprintf("Set the worker tree's depth to %d", *u.MaxDepth), map[string]int{"maxDepth": *u.MaxDepth}); err != nil {
 				return err
 			}
 		}

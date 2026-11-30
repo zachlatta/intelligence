@@ -1,4 +1,4 @@
-.PHONY: test test-suite test-pkg run docker typecheck typecheck-baseline typecheck-if-available
+.PHONY: test test-suite test-pkg run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist
 
 # What every commit must pass. Database tests need TEST_DATABASE_URL (a superuser URL); without it,
 # a throwaway Postgres runs in Docker for the length of the tests.
@@ -33,6 +33,14 @@ typecheck: node_modules/.installed
 
 typecheck-baseline: node_modules/.installed
 	$(JS_RUNTIME) scripts/typecheck.mjs --update
+
+build-web:
+	@command -v bun >/dev/null || { echo "build-web needs Bun: https://bun.sh"; exit 1; }
+	bun scripts/build-web.mjs
+
+check-web-dist:
+	@command -v bun >/dev/null || { echo "check-web-dist needs Bun: https://bun.sh"; exit 1; }
+	bun scripts/build-web.mjs --check
 
 # --frozen-lockfile: install exactly bun.lock, failing if package.json and it disagree;
 # --ignore-scripts: no package's install scripts run.
