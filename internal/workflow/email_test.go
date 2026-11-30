@@ -10,6 +10,7 @@ func mailFrom(from string) Mail {
 }
 
 func TestAnEmailFilterMatchesEveryFieldItFills(t *testing.T) {
+	t.Parallel()
 	f := EmailFilter{From: []string{"christina@example.com", "@example.org"}, Replies: RepliesToRun}
 	for _, c := range []struct {
 		name string
@@ -46,6 +47,7 @@ func TestAnEmailFilterMatchesEveryFieldItFills(t *testing.T) {
 }
 
 func TestAnEmailFilterIsNormalizedAndChecked(t *testing.T) {
+	t.Parallel()
 	f := EmailFilter{From: []string{" Christina@Example.com ", "@Example.ORG", ""}, To: " Bot@Example.com ", Subject: " deck "}
 	if err := f.Normalize(); err != nil {
 		t.Fatal(err)
@@ -68,6 +70,7 @@ func TestAnEmailFilterIsNormalizedAndChecked(t *testing.T) {
 }
 
 func TestTheMostSpecificFilterWins(t *testing.T) {
+	t.Parallel()
 	broad := EmailFilter{From: []string{"@example.com"}}
 	narrow := EmailFilter{From: []string{"@example.com"}, Subject: "invoice"}
 	if broad.Specificity() >= narrow.Specificity() {
@@ -79,6 +82,7 @@ func TestTheMostSpecificFilterWins(t *testing.T) {
 }
 
 func TestTwoFiltersOverlapWhenNothingTellsThemApart(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		a, b EmailFilter
 		want bool
@@ -102,6 +106,7 @@ func TestTwoFiltersOverlapWhenNothingTellsThemApart(t *testing.T) {
 }
 
 func TestAnEmailTriggerNeedsAFilter(t *testing.T) {
+	t.Parallel()
 	d := Starting
 	d.Host = "host-1"
 	d.Trigger = TriggerEmail
@@ -119,6 +124,7 @@ func TestAnEmailTriggerNeedsAFilter(t *testing.T) {
 }
 
 func TestAnEmailBecomesTheRunsInput(t *testing.T) {
+	t.Parallel()
 	m := Mail{FromName: "Christina", From: "christina@example.com", Verified: true, To: []string{"bot@example.com"},
 		Subject: "Q4 board deck", Text: "Numbers for slide 6.", Attachments: []string{"deck.pdf"}, MessageID: "m1", ThreadID: "t1"}
 	in := m.Input(false)
@@ -146,6 +152,7 @@ func TestAnEmailBecomesTheRunsInput(t *testing.T) {
 }
 
 func TestEmailInputNamesMailboxAndReadCommand(t *testing.T) {
+	t.Parallel()
 	m := Mail{MessageID: "m1", ThreadID: "t1", To: []string{"alias@example.com"}}
 	// The mailbox is authoritative, not To/Delivered-To (which can be aliases).
 	// The repository is public and carries no real address: the bot mailbox is recognised by its

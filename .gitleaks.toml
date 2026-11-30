@@ -13,3 +13,11 @@ description = "NAME_SHA256=<64 hex> checksum pins"
 targetRules = ["generic-api-key"]
 regexTarget = "match"
 regexes = ['''[A-Z0-9_]+_SHA256=[0-9a-f]{64}$''']
+
+# The S3 documentation's published SigV4 example secret key, the input of a test vector in
+# internal/devbox/objectstore_test.go. Only that exact value is allowed.
+[[allowlists]]
+description = "S3 documentation SigV4 example secret"
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+regexes = ['''^wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY$''']

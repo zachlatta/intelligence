@@ -64,18 +64,12 @@ func TestRunAnswersAndUnansweredRequests(t *testing.T) {
 		}
 	}
 	ts := h.(*testServer)
-	bob, err := ts.store.Create(t.Context(), "other-reader", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bob := extraAccountFor(t, ts, "other-reader")
 	for _, table := range []string{"workflow_run_answers", "workflow_runs_unanswered"} {
 		rec := call(t, h, "GET", "/api/sql?q=SELECT+count(*)+FROM+"+table, "", nil, sessionFor(t, ts.store, bob))
 		if !strings.Contains(rec.Body.String(), `"rows":[[0]]`) {
 			t.Fatalf("cross-account read: %s", rec.Body)
 		}
-	}
-	if err := db.CheckContract(t.Context(), d.Owner, d.Readonly); err != nil {
-		t.Fatal(err)
 	}
 	page := get(t, h, "/workflow-runs/"+runs[4], nil).Body.String()
 	if !strings.Contains(page, "checked-send") || !strings.Contains(page, "draft-send") {

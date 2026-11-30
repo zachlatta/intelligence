@@ -77,6 +77,7 @@ func sched(id string, updated time.Time) paseo.Schedule {
 }
 
 func TestScheduleSyncSendsEverythingFirstThenOnlyWhatChanged(t *testing.T) {
+	t.Parallel()
 	t0 := time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)
 	f := &fakeSchedules{list: []paseo.Schedule{sched("a", t0), sched("b", t0)},
 		runs: map[string][]paseo.ScheduleRun{"a": {{ID: "r1", Status: "succeeded", Output: "ok", StartedAt: t0}}}}
@@ -155,6 +156,7 @@ func TestScheduleSyncSendsEverythingFirstThenOnlyWhatChanged(t *testing.T) {
 }
 
 func TestScheduleSyncReportsADaemonWithoutSchedulesOnce(t *testing.T) {
+	t.Parallel()
 	f := &fakeSchedules{listErr: errors.New("schedule/list: Unknown request, try upgrading the daemon")}
 	s := f.sync()
 	ctx := context.Background()
@@ -187,6 +189,7 @@ func TestScheduleSyncReportsADaemonWithoutSchedulesOnce(t *testing.T) {
 }
 
 func TestScheduleSyncSendsTheNewestRunsWithOutputCut(t *testing.T) {
+	t.Parallel()
 	t0 := time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)
 	var runs []paseo.ScheduleRun
 	for i := range keepRuns + 10 {
@@ -207,6 +210,7 @@ func TestScheduleSyncSendsTheNewestRunsWithOutputCut(t *testing.T) {
 }
 
 func TestParseScheduleCommands(t *testing.T) {
+	t.Parallel()
 	good := map[string]string{
 		CreateScheduleKind:              `{"name":"N","prompt":"go","cron":"0 7 * * *","timezone":"America/New_York","agent":{"provider":"claude","cwd":"/w","isolation":"worktree","archiveOnFinish":true},"maxRuns":3,"expiresAt":"2026-12-01T00:00:00Z"}`,
 		CreateScheduleKind + " every":   `{"prompt":"go","every":"30m","agent":{"provider":"claude","cwd":"/w"},"runNow":true}`,
@@ -263,6 +267,7 @@ func TestParseScheduleCommands(t *testing.T) {
 }
 
 func TestExecuteScheduleCommands(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	d.SetSchedules(paseotest.Schedule("sch1", "active"))
 	w := watcher(t, d)
@@ -315,6 +320,7 @@ func TestExecuteScheduleCommands(t *testing.T) {
 }
 
 func TestRunScheduleReturnsOnceTheRunStarts(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	d.SetSchedules(paseotest.Schedule("sch1", "active"))
 	w := watcher(t, d)
@@ -336,6 +342,7 @@ func TestRunScheduleReturnsOnceTheRunStarts(t *testing.T) {
 }
 
 func TestClientSendsSchedulesAndReportsThemBeforeACommandsResult(t *testing.T) {
+	t.Parallel()
 	s, d := newStreamServer(t), daemon(t)
 	d.SetSchedules(paseotest.Schedule("sch1", "active"))
 	hostRig(t, s, d)
@@ -384,6 +391,7 @@ func (s *streamServer) ordered() []Frame {
 // switch_login switches the host's Claude login, then sends a fresh usage read before its result,
 // so the server sees the new active login as soon as the switch is reported.
 func TestClientSwitchesLoginAndSendsUsageBeforeTheResult(t *testing.T) {
+	t.Parallel()
 	s, d := newStreamServer(t), daemon(t)
 	var mu sync.Mutex
 	active, switched := "one", ""

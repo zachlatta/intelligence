@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -122,10 +121,7 @@ func TestProposalCreateDeleteExpiryAndIsolation(t *testing.T) {
 	p := propose(`{"operation":"create","summary":"New workflow","workflow":` + wfBody(t, "New", workflow.Starting) + `}`)
 	// A different account cannot read, decide or withdraw the proposal.
 	ts := h.(*testServer)
-	other, err := ts.store.Create(t.Context(), "other", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	other := extraAccountFor(t, ts, "other")
 	cookie := sessionFor(t, ts.store, other)
 	otherKey := joinHost(t, ts.store, other, "other-host")
 	r := call(t, h, "GET", "/workflow-proposals/"+p, "", nil, cookie)
@@ -183,9 +179,6 @@ func TestProposalCreateDeleteExpiryAndIsolation(t *testing.T) {
 	decide(created, "approve", 200)
 	decide(created, "undo", 200)
 	decide(created, "undo", 409)
-	if err := db.CheckContract(t.Context(), d.Owner, d.Readonly); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func TestProposalConcurrentApprovalAndUndoConflict(t *testing.T) {

@@ -389,10 +389,7 @@ func TestGrimmHostsListDetailAndIsolation(t *testing.T) {
 
 	// 3. RLS account isolation: a second account gets 404 for both list and detail.
 	ts := h.(*testServer)
-	bob, err := ts.store.Create(t.Context(), "otheruser", testPassword)
-	if err != nil {
-		t.Fatalf("create bob: %v", err)
-	}
+	bob := extraAccountFor(t, ts, "otheruser")
 	asBob := sessionFor(t, ts.store, bob)
 	if r := call(t, h, http.MethodGet, "/api/grimm/sessions/"+created.ID+"/hosts", "", nil, asBob); r.Code != http.StatusNotFound {
 		t.Errorf("other account list status = %d, want 404", r.Code)

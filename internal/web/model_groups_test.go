@@ -314,10 +314,7 @@ func TestModelGroupNames(t *testing.T) {
 	}
 	// Names are scoped to the app account, and a deleted name may be used again.
 	ts := h.(*testServer)
-	other, err := ts.store.Create(t.Context(), "group-names", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	other := extraAccountFor(t, ts, "group-names")
 	rec = call(t, h, "POST", "/api/model-groups", body("Frontier", 0), sameOriginFetch, sessionFor(t, ts.store, other))
 	if rec.Code != 201 {
 		t.Errorf("other account: %d %s", rec.Code, rec.Body)
@@ -523,10 +520,7 @@ func TestModelGroupRankingAndWorkflowExpansion(t *testing.T) {
 	}
 	// Another account cannot read or mutate group state or use its token.
 	ts := h.(*testServer)
-	bob, err := ts.store.Create(t.Context(), "group-reader", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bob := extraAccountFor(t, ts, "group-reader")
 	cookie := sessionFor(t, ts.store, bob)
 	rec = call(t, h, "GET", "/api/sql?q=SELECT+token+FROM+model_groups", "", nil, cookie)
 	if rec.Code != 200 || strings.Contains(rec.Body.String(), "frontier_model") {
@@ -626,12 +620,16 @@ func TestModelGroupPenaltyIsAShareOfTheWindowUntilTheNextReading(t *testing.T) {
 	run := startRun(t, h, wf, "Check the build")
 	succeed(t, stream, stream.command(), `{"workspaceId":"work","agentId":"orch"}`)
 	key := keyOf(t, h, "host-1")
-	for i := 0; i < 29; i++ { // with the run's first, 30 suggestions
+	for i := 0; i < 2; i++ { // exercise the suggestion API, then bulk-seed the remaining 27 for 30 total
 		rec := call(t, anon(h), "POST", "/api/workflow-runs/"+run+"/suggestions", `{"token":"opus_model"}`, map[string]string{"Authorization": "Bearer " + key})
 		if rec.Code != 200 {
 			t.Fatalf("suggest %d: %d %s", i, rec.Code, rec.Body)
 		}
 	}
+	exec(`INSERT INTO workflow_model_suggestions (account_id, run_id, step, group_id, token, revision, provider, login, long_window, snapshot, message, created_at)
+		SELECT s.account_id, s.run_id, s.step, s.group_id, s.token, s.revision, s.provider, s.login, s.long_window, s.snapshot, s.message, s.created_at
+		FROM (SELECT * FROM workflow_model_suggestions WHERE run_id = $1 LIMIT 1) s
+		CROSS JOIN generate_series(1, 27)`, run)
 	candidate := func(want string, eligible bool, penalty string) {
 		t.Helper()
 		code, r := sqlPost(t, h, q(`SELECT eligible,reason,round(penalty,1)::text FROM model_group_candidates`))

@@ -8,7 +8,9 @@
 <link rel="stylesheet" href="/grimm.css">
 <link rel="stylesheet" href="/grimm_host.css">
 <link rel="stylesheet" href="/grimm_runs.css">
+<link rel="stylesheet" href="/workflow_dag.css">
 {{if and .Session .Dictation}}<script src="/dictation.js" defer></script>{{end}}
+<script src="/workflow_dag.js" defer></script>
 <script src="/grimm_runs.js" defer></script>
 <script src="/grimm.js" defer></script>
 <script src="/grimm_host.js" defer></script>
@@ -49,6 +51,10 @@
   </div>
   <span class="g-chip" id="g-chip" title=""><span class="g-repo" id="g-repo">…</span><code class="g-branch" id="g-branch"></code><span class="g-sandbox" id="g-sandbox" data-status="{{.CurrentSandboxStatus}}"{{if not .CurrentSandbox}} hidden{{end}} title="{{.CurrentSandboxImage}}"><span class="g-sandbox-icon" aria-hidden="true">⬡</span><span class="g-sandbox-label" id="g-sandbox-label">{{if .CurrentSandbox}}{{if eq .CurrentSandboxStatus "running"}}Sandboxed{{else if eq .CurrentSandboxStatus "removed"}}Sandbox removed{{else if eq .CurrentSandboxStatus "removing"}}Removing sandbox…{{else if eq .CurrentSandboxStatus "failed"}}Sandbox failed{{else}}Starting sandbox…{{end}}{{end}}</span></span></span>
   <span class="g-spacer"></span>
+  <button type="button" class="g-map-btn" id="g-map-btn" aria-haspopup="dialog" aria-controls="g-map" aria-expanded="false" title="Workflow map: every unfinished workflow and what it waits on">
+    <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="9.5" width="6" height="5" rx="1.5"/><rect x="15.5" y="3.5" width="6" height="5" rx="1.5"/><rect x="15.5" y="15.5" width="6" height="5" rx="1.5"/><path d="M8.5 12H11c1.4 0 2-.6 2-2V8c0-1.4.6-2 2-2h.5M11 12c1.4 0 2 .6 2 2v2c0 1.4.6 2 2 2h.5"/></svg>
+    <span class="g-map-label">Map</span><span class="g-map-count" id="g-map-count" hidden></span>
+  </button>
   <div class="g-host" id="g-host" hidden></div>
   <div class="g-cap-wrap" id="g-cap-wrap">
     <button type="button" class="g-cap" id="g-cap" aria-expanded="false" aria-controls="g-cap-pop" title="Live workers / this session's cap. Click to change the cap."{{if ne .CurrentStatus "active"}} disabled{{end}}><span class="g-cap-ico" aria-hidden="true">👥</span><b id="g-cap-live">0</b>/<b id="g-cap-max">–</b></button>
@@ -69,6 +75,7 @@
       <a class="g-more-item" role="menuitem" href="/?new=1">＋ New session</a>
       <button type="button" class="g-more-item g-more-sheet-item" role="menuitem" id="g-more-quota"><span>Plans &amp; Quota…</span><span class="g-more-meta" id="g-more-quota-val"></span></button>
       <button type="button" class="g-more-item g-more-sheet-item" role="menuitem" id="g-more-directives"><span>Standing directives…</span><span class="g-more-meta" id="g-more-directives-val"></span></button>
+      <button type="button" class="g-more-item" role="menuitem" id="g-more-map" aria-controls="g-map"><span>Workflow map…</span><span class="g-more-meta" id="g-more-map-val"></span></button>
       <button type="button" class="g-more-item" role="menuitem" id="g-more-cap"{{if ne .CurrentStatus "active"}} hidden{{end}}><span>Worker cap…</span><span class="g-more-meta" id="g-more-cap-val"></span></button>
       <button type="button" class="g-more-item g-more-mobile-only" role="menuitem" id="g-more-host"><span>Host resources…</span></button>
       <div class="g-more-info" id="g-more-sandbox"{{if not .CurrentSandbox}} hidden{{end}}><span>Sandbox</span><span class="g-more-meta" id="g-more-sandbox-val">{{if .CurrentSandbox}}{{if .CurrentSandboxStatus}}{{.CurrentSandboxStatus}}{{else}}starting{{end}}{{end}}</span></div>
@@ -82,9 +89,10 @@
 {{template "proposalsbadgejs"}}
 <div id="grimm" class="grimm" data-session="{{.Session}}" data-status="{{.CurrentStatus}}" data-tab="chat" data-cap-limit="{{.CapLimit}}" data-older-sql="{{.OlderSQL}}" data-secrets-configured="{{if .SecretsConfigured}}true{{else}}false{{end}}" data-vapid="{{.VAPIDPublicKey}}" data-phone-notify="{{if .GrimmPhoneNotifications}}true{{else}}false{{end}}">
 
-  <nav class="g-tabs" id="g-tabs" aria-label="Grimm panels">
-    <button type="button" data-tab="chat" class="active">Chat</button>
-    <button type="button" data-tab="team">Team <span class="g-count" id="g-team-count"></span><span class="g-count g-wf-tab-count" id="g-wf-count" hidden></span></button>
+  <nav class="g-tabs" id="g-tabs" aria-label="Grimm panels" role="tablist">
+    <button type="button" role="tab" data-tab="needs" aria-selected="false">Needs you <span class="g-count g-needs-count" id="g-needs-count" hidden></span></button>
+    <button type="button" role="tab" data-tab="fleet" aria-selected="false">Fleet <span class="g-count g-fleet-count" id="g-fleet-count" hidden></span></button>
+    <button type="button" role="tab" data-tab="chat" aria-selected="true" class="active">Chat</button>
   </nav>
 
   <div class="g-sheet-backdrop" id="g-sheet-backdrop" hidden></div>
@@ -143,6 +151,7 @@
       <a class="btn sm primary" href="/?new=1">Start new session</a>
     </div>
     <section class="gw-tray" id="g-needs-tray" aria-label="Items needing your action" hidden></section>
+    <p class="g-needs-empty" id="g-needs-empty">Nothing needs you right now. Proposals, asks, sign-offs and steer requests show here.</p>
     <form class="g-composer" id="g-composer" autocomplete="off"{{if .Dictation}} data-dictation="{{.Dictation}}"{{end}}{{if ne .CurrentStatus "active"}} hidden{{end}}>
       <div class="g-box" id="g-box">
         <ul class="g-attach-drafts" id="g-attach-drafts" aria-label="Attachments ready to send" hidden></ul>
@@ -161,6 +170,15 @@
     </form>
   </main>
 
+  <section class="g-col g-fleet" id="g-fleet" aria-label="Fleet">
+    <div class="g-fl-strips">
+      <div class="g-fl-hosts" id="g-fleet-hosts" aria-label="Hosts" hidden></div>
+      <div class="g-fl-quota" id="g-fleet-quota" aria-label="Plan headroom" role="button" tabindex="0" title="Plans &amp; Quota"></div>
+    </div>
+    <div class="g-fl-list" id="g-fleet-list"></div>
+    <p class="muted small g-fl-empty" id="g-fleet-empty">No runs or workers yet. Grimm hires workers and tracks runs as it needs them.</p>
+  </section>
+
   <aside class="g-col g-right" id="g-right">
     <section class="g-panel g-team">
       <div class="g-panel-head"><h2>Team</h2><span class="muted small" id="g-team-summary"></span></div>
@@ -168,7 +186,7 @@
       <details class="g-archived" id="g-archived" hidden><summary>Archived <span id="g-archived-count"></span></summary><div id="g-roster-archived" class="g-roster"></div></details>
     </section>
     <section class="g-panel g-workflows" id="g-workflows-panel" hidden>
-      <div class="g-panel-head"><h2>Workflows</h2><span class="muted small" id="g-workflows-summary"></span></div>
+      <div class="g-panel-head"><h2>Workflows <span class="g-count g-wf-tab-count" id="g-wf-count" hidden></span></h2><span class="muted small" id="g-workflows-summary"></span><button type="button" class="g-wf-map-btn" id="g-workflows-map" aria-controls="g-map" title="See every unfinished workflow and its dependencies">Map ↗</button></div>
       <div id="g-workflows-active" class="g-wf-list"></div>
       <details class="g-archived g-wf-finished" id="g-workflows-finished" hidden><summary>Finished <span id="g-workflows-finished-count"></span></summary><div id="g-workflows-finished-list" class="g-wf-list"></div></details>
     </section>
@@ -202,6 +220,20 @@
     </section>
   </aside>
 
+  <div class="g-map-backdrop" id="g-map" role="dialog" aria-modal="true" aria-labelledby="g-map-title" hidden>
+    <div class="g-map-sheet">
+      <div class="g-map-head">
+        <h2 id="g-map-title">Workflow map</h2>
+        <div class="g-map-scope" role="group" aria-label="Which workflows">
+          <button type="button" data-map-scope="all" aria-pressed="true">All workflows <span class="g-map-scope-n" id="g-map-n-all"></span></button>
+          <button type="button" data-map-scope="session" aria-pressed="false">This session <span class="g-map-scope-n" id="g-map-n-session"></span></button>
+        </div>
+        <span class="muted small g-map-sub">Every unfinished run and pending proposal, with what each waits on. Live.</span>
+        <button type="button" class="g-icon" id="g-map-close" aria-label="Close the map" title="Close (Esc)">×</button>
+      </div>
+      <div class="g-map-body" id="g-map-dag"></div>
+    </div>
+  </div>
   <div class="g-modal-backdrop" id="g-end-dialog" role="dialog" aria-modal="true" aria-labelledby="g-end-title" hidden>
     <div class="g-modal" id="g-end-modal">
       <h2 id="g-end-title">End this Grimm session?</h2>

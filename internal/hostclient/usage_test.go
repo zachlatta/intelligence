@@ -11,6 +11,7 @@ import (
 )
 
 func TestUsageSyncReadsEveryIntervalAndRetriesAFailedSend(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	reads, sends := 0, 0
 	var sent []time.Time
@@ -51,6 +52,7 @@ func TestUsageSyncReadsEveryIntervalAndRetriesAFailedSend(t *testing.T) {
 }
 
 func TestUsageSyncRereadsWhenSendingFailsPastTheInterval(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	reads := 0
 	u := &UsageSync{Every: 20 * time.Millisecond, RetryEvery: 5 * time.Millisecond,

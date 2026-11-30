@@ -100,10 +100,7 @@ func TestAChosenHostMustBeTheAccountsAndAbleToRunIt(t *testing.T) {
 	sendReport(t, h, hostReport("host-3", "/w/other"))
 	wf := createWorkflow(t, h, workflow.Starting)
 
-	bob, err := ts.store.Create(t.Context(), "bob", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bob := extraAccountFor(t, ts, "bob")
 	joinHost(t, ts.store, bob, "bobs-host")
 	for _, host := range []string{"bobs-host", "nowhere", "not a host"} {
 		if code, body := startRunOn(t, h, wf, "x", host); code != http.StatusBadRequest {
@@ -242,6 +239,7 @@ func TestTheTaskComposerOffersTheHostsThatCanRunIt(t *testing.T) {
 	createWorkflow(t, h, workflow.Starting)
 	page := get(t, h, "/workflows", nil).Body.String()
 	for _, want := range []string{`<select id="task-host"`, `<option value="">Workflow’s host</option>`,
+		`<option value="auto">Any host with room</option>`,
 		`<option value="host-1">host-1</option>`, `<option value="host-2">host-2</option>`, `"host": taskHost.value`} {
 		if !strings.Contains(page, want) {
 			t.Errorf("/workflows lacks %s", want)

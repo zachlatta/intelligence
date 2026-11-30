@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path"
 	"path/filepath"
@@ -578,8 +579,9 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 		return result, nil
 	case CreateWorkspaceArgs:
 		a.Cwd = expandHome(a.Cwd, home)
-		workflowBase := a.Worktree && a.Base == "" && a.Agent != nil &&
+		workflowWorktree := a.Worktree && a.Agent != nil &&
 			a.Agent.Labels["intelligence.run"] != "" && a.Agent.Labels["intelligence.role"] == "orchestrator"
+		workflowBase := workflowWorktree && a.Base == ""
 		if workflowBase {
 			a.Base = refreshWorkflowBase(ctx, a.Cwd)
 		}
@@ -599,6 +601,12 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 			// if origin's default or its availability changed. Resume that creation.
 			fallback = false
 			ws, err = c.WorkspaceCreation(ctx, key)
+		}
+		if err == nil && workflowWorktree && ws.Directory != "" {
+			// before the orchestrator starts, so no commit in the run skips the repository's hooks
+			if herr := installWorktreeHooks(ctx, ws.Directory); herr != nil {
+				log.Printf("workspace %s: commit hooks not installed: %v", ws.ID, herr)
+			}
 		}
 		if err != nil || a.Agent == nil {
 			return CommandResult{WorkspaceID: ws.ID, WorktreeBaseFallback: fallback}, err
@@ -752,7 +760,7 @@ func (w *Watcher) archiveAfterTurn(ctx context.Context, a WorkspaceArgs) (Comman
 		select {
 		case <-ctx.Done():
 			return CommandResult{WorkspaceID: a.WorkspaceID}, fmt.Errorf("waiting for orchestrator's turn to end: %w", ctx.Err())
-		case <-time.After(time.Second):
+		case <-time.After(w.turnPoll()):
 		}
 	}
 }
@@ -867,7 +875,7 @@ func (w *Watcher) parkAfterTurn(ctx context.Context, a ParkAgentsArgs) (CommandR
 		select {
 		case <-ctx.Done():
 			return CommandResult{WorkspaceID: a.WorkspaceID, AgentID: a.AgentID}, fmt.Errorf("waiting for run agents' turns to end: %w", ctx.Err())
-		case <-time.After(time.Second):
+		case <-time.After(w.turnPoll()):
 		}
 	}
 }
@@ -1101,4 +1109,11 @@ func (r *Runner) report(ctx context.Context, u CommandUpdate) {
 		case <-time.After(retry):
 		}
 	}
+}
+
+func (w *Watcher) turnPoll() time.Duration {
+	if w.TurnPoll > 0 {
+		return w.TurnPoll
+	}
+	return time.Second
 }

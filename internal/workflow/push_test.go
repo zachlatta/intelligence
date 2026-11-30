@@ -21,6 +21,7 @@ func (s *spyPushSender) SendAccount(_ context.Context, _ int64, msg webpush.Mess
 }
 
 func TestCollectPushesNestedSavepointRollbackDiscardsPhantomPush(t *testing.T) {
+	t.Parallel()
 	spy := &spyPushSender{}
 	e := &Engine{Push: spy}
 
@@ -47,6 +48,7 @@ func TestCollectPushesNestedSavepointRollbackDiscardsPhantomPush(t *testing.T) {
 }
 
 func TestAskAndFailPushDefaultSuppressAndroidBrowserFalse(t *testing.T) {
+	t.Parallel()
 	if p := askPush(1, "run-1", "Label", "Question?"); p.msg.SuppressAndroidBrowserIfSSE {
 		t.Fatalf("askPush defaulted SuppressAndroidBrowserIfSSE=true; must stay false until stream event emission succeeds")
 	}

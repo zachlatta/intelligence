@@ -1,111 +1,17 @@
 package dbtest
 
 import (
+	"context"
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"io/fs"
 	"os"
-	"path/filepath"
-	"sort"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/zachlatta/intelligence/internal/db"
 )
-
-// databasePackages are the directories whose tests use dbtest, and of those, the ones whose
-// TestMain clones a template.
-func databasePackages(t *testing.T) (uses, clones map[string]bool) {
-	t.Helper()
-	root := filepath.Join("..", "..")
-	uses, clones = map[string]bool{}, map[string]bool{}
-	err := filepath.WalkDir(root, func(path string, e fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if e.IsDir() && path != root && strings.HasPrefix(e.Name(), ".") {
-			return filepath.SkipDir
-		}
-		if e.IsDir() || !strings.HasSuffix(path, "_test.go") {
-			return nil
-		}
-		dir := filepath.Dir(path)
-		if dir == "." {
-			return nil // this package
-		}
-		src, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		if strings.Contains(string(src), `"github.com/zachlatta/intelligence/internal/dbtest"`) {
-			uses[dir] = true
-		}
-		if strings.Contains(string(src), "dbtest.RunWithTemplate(m)") {
-			clones[dir] = true
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(uses) == 0 {
-		t.Fatal("found no package that uses dbtest: the walk is broken")
-	}
-	return uses, clones
-}
-
-// TestEveryDatabasePackageClonesATemplate: a package whose tests make databases migrates once, in
-// TestMain, and clones that template for each test, instead of running every migration per test.
-func TestEveryDatabasePackageClonesATemplate(t *testing.T) {
-	t.Parallel()
-	uses, clones := databasePackages(t)
-	var missing []string
-	for dir := range uses {
-		if !clones[dir] {
-			missing = append(missing, dir)
-		}
-	}
-	sort.Strings(missing)
-	if len(missing) > 0 {
-		t.Errorf("these packages use dbtest without a TestMain that calls os.Exit(dbtest.RunWithTemplate(m)): %v", missing)
-	}
-}
-
-// TestEveryDatabasePackageTestRunsInParallel: each test gets its own database, so the tests of a
-// package that uses dbtest run side by side. A test that cannot says why in its doc comment, on a
-// line starting "Not parallel:".
-func TestEveryDatabasePackageTestRunsInParallel(t *testing.T) {
-	t.Parallel()
-	uses, _ := databasePackages(t)
-	fset := token.NewFileSet()
-	var serial []string
-	for dir := range uses {
-		files, err := filepath.Glob(filepath.Join(dir, "*_test.go"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, name := range files {
-			f, err := parser.ParseFile(fset, name, nil, parser.ParseComments)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, decl := range f.Decls {
-				fn, ok := decl.(*ast.FuncDecl)
-				if !ok || fn.Recv != nil || !strings.HasPrefix(fn.Name.Name, "Test") {
-					continue
-				}
-				param := testingT(fn)
-				if param == "" || callsParallel(fn, param) || notParallel(fn) {
-					continue
-				}
-				serial = append(serial, fset.Position(fn.Pos()).String()+" "+fn.Name.Name)
-			}
-		}
-	}
-	sort.Strings(serial)
-	if len(serial) > 0 {
-		t.Errorf("%d tests do not start with t.Parallel():\n%s", len(serial), strings.Join(serial, "\n"))
-	}
-}
 
 // testingT is the name of fn's *testing.T parameter, if fn is a test.
 func testingT(fn *ast.FuncDecl) string {
@@ -221,5 +127,216 @@ func TestPoolCapsMaxConns(t *testing.T) {
 	}
 	if got := d.Readonly.Config().MinConns; got != 0 {
 		t.Errorf("Readonly MinConns = %d, want 0", got)
+	}
+}
+
+// TestSlotIsolationPreventsLeaks verifies that slot reuse never leaks triggers, functions,
+// indexes, owner session GUCs (e.g. TimeZone), or SET ROLE state on cached account-role pools.
+//
+// Not parallel: sequential subtests intentionally pop the slot released by the prior subtest.
+func TestSlotIsolationPreventsLeaks(t *testing.T) {
+	if os.Getenv("TEST_DATABASE_URL") == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+
+	// 1. Session GUC on owner pool + SET ROLE on cached account-role pool must reset on reuse.
+	var gucSlot string
+	t.Run("poison_guc_and_role", func(t *testing.T) {
+		d := New(t)
+		gucSlot = d.Name
+		for range 4 {
+			if _, err := d.Owner.Exec(ctx, `SELECT set_config('TimeZone', 'Pacific/Kiritimati', false)`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		roles := db.NewAccountRoles(d.Owner, d.Readonly)
+		defer roles.Close()
+		role, err := roles.RoleName(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.Owner.Exec(ctx, `INSERT INTO accounts (id, username, password_hash, role_name) VALUES (1, 'ann', 'x', $1)`, role); err != nil {
+			t.Fatal(err)
+		}
+		p, err := roles.Pool(ctx, role)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := p.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Exec(ctx, "SET ROLE "+d.Role); err != nil {
+			c.Release()
+			t.Fatal(err)
+		}
+		c.Release()
+	})
+	t.Run("observe_guc_and_role_clean", func(t *testing.T) {
+		d := New(t)
+		if d.Name != gucSlot {
+			t.Logf("note: got slot %s instead of %s", d.Name, gucSlot)
+		}
+		var tz string
+		if err := d.Owner.QueryRow(ctx, `SHOW TimeZone`).Scan(&tz); err != nil {
+			t.Fatal(err)
+		}
+		if tz == "Pacific/Kiritimati" {
+			t.Errorf("owner session TimeZone leaked across slot reuse")
+		}
+		roles := db.NewAccountRoles(d.Owner, d.Readonly)
+		defer roles.Close()
+		role, err := roles.RoleName(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := roles.Pool(ctx, role)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 4 {
+			var cu string
+			if err := p.QueryRow(ctx, `SELECT current_user`).Scan(&cu); err != nil {
+				t.Fatal(err)
+			}
+			if cu != role {
+				t.Fatalf("cached account pool ran as %q after SET ROLE, want %q", cu, role)
+			}
+		}
+	})
+
+	// 2. Trigger and function DDL must invalidate the slot so the next test gets a clean DB.
+	t.Run("poison_trigger_and_function", func(t *testing.T) {
+		d := New(t)
+		if _, err := d.Owner.Exec(ctx, `
+			CREATE FUNCTION leak_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'leaked trigger'; END $$;
+			CREATE TRIGGER leak_trg BEFORE INSERT ON hosts FOR EACH ROW EXECUTE FUNCTION leak_fn()`); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("observe_trigger_and_function_clean", func(t *testing.T) {
+		d := New(t)
+		var trg, fn bool
+		if err := d.Owner.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'leak_trg')`).Scan(&trg); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Owner.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'leak_fn')`).Scan(&fn); err != nil {
+			t.Fatal(err)
+		}
+		if trg || fn {
+			t.Errorf("DDL leaked across slot reuse: trigger=%v function=%v", trg, fn)
+		}
+	})
+
+	// 3. Index DDL must invalidate the slot so the next test gets a clean DB.
+	t.Run("poison_index", func(t *testing.T) {
+		d := New(t)
+		if _, err := d.Owner.Exec(ctx, `CREATE INDEX leak_idx ON hosts (connected)`); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("observe_index_clean", func(t *testing.T) {
+		d := New(t)
+		var idx bool
+		if err := d.Owner.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_class WHERE relname = 'leak_idx' AND relkind = 'i')`).Scan(&idx); err != nil {
+			t.Fatal(err)
+		}
+		if idx {
+			t.Errorf("index leaked across slot reuse")
+		}
+	})
+}
+
+// TestGCStaleHashesDropsIdleAndSparesActive verifies that gcStaleHashes drops template/slot
+// databases and roles belonging to idle stale migration hashes while sparing hashes that hold
+// a slot advisory lock or have an active connection.
+func TestGCStaleHashesDropsIdleAndSparesActive(t *testing.T) {
+	t.Parallel()
+	base := os.Getenv("TEST_DATABASE_URL")
+	if base == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	admin, err := pgx.Connect(ctx, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close(ctx)
+
+	// Two synthetic 12-hex-char hashes distinct from db.MigrationHash().
+	idleHash := "deadbeef0001"
+	busyHash := "deadbeef0002"
+	if idleHash == db.MigrationHash() || busyHash == db.MigrationHash() {
+		t.Fatal("synthetic test hash collided with MigrationHash")
+	}
+
+	// Hold a slot advisory lock for busyHash on a separate connection so GC must spare it. Take it
+	// before creating busyHash's databases so a concurrent GC from another test binary or worktree
+	// never sees them unlocked.
+	holder, err := pgx.Connect(ctx, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = holder.Close(context.Background())
+		for _, sql := range []string{
+			"DROP DATABASE IF EXISTS s_" + idleHash + "_0 WITH (FORCE)",
+			"DROP DATABASE IF EXISTS tmpl_" + idleHash + " WITH (FORCE)",
+			"DROP ROLE IF EXISTS ro_" + idleHash + "_0_a1",
+			"DROP ROLE IF EXISTS ro_" + idleHash + "_0",
+			"DROP DATABASE IF EXISTS s_" + busyHash + "_0 WITH (FORCE)",
+			"DROP DATABASE IF EXISTS tmpl_" + busyHash + " WITH (FORCE)",
+			"DROP ROLE IF EXISTS ro_" + busyHash + "_0",
+		} {
+			_, _ = admin.Exec(context.Background(), sql)
+		}
+	}()
+	if _, err := holder.Exec(ctx, "SELECT pg_advisory_lock($1::int, 0)", slotClassFor(busyHash)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create idle and busy stale hash DBs + roles.
+	for _, sql := range []string{
+		"CREATE DATABASE tmpl_" + idleHash,
+		"CREATE DATABASE s_" + idleHash + "_0",
+		"CREATE ROLE ro_" + idleHash + "_0 LOGIN",
+		"CREATE ROLE ro_" + idleHash + "_0_a1 LOGIN IN ROLE ro_" + idleHash + "_0",
+		"CREATE DATABASE tmpl_" + busyHash,
+		"CREATE DATABASE s_" + busyHash + "_0",
+		"CREATE ROLE ro_" + busyHash + "_0 LOGIN",
+	} {
+		if _, err := admin.Exec(ctx, sql); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+
+	if _, err := gcStaleHashesLocked(ctx, admin, db.MigrationHash(), true); err != nil {
+		t.Fatalf("gcStaleHashesLocked: %v", err)
+	}
+
+	dbExists := func(name string) bool {
+		var ok bool
+		if err := admin.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)", name).Scan(&ok); err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	roleExists := func(name string) bool {
+		var ok bool
+		if err := admin.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)", name).Scan(&ok); err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+
+	if dbExists("tmpl_"+idleHash) || dbExists("s_"+idleHash+"_0") {
+		t.Errorf("idle stale hash DBs were not garbage-collected")
+	}
+	if roleExists("ro_"+idleHash+"_0") || roleExists("ro_"+idleHash+"_0_a1") {
+		t.Errorf("idle stale hash roles were not garbage-collected")
+	}
+	if !dbExists("tmpl_"+busyHash) || !dbExists("s_"+busyHash+"_0") || !roleExists("ro_"+busyHash+"_0") {
+		t.Errorf("active (advisory-locked) stale hash was wrongly dropped by GC")
 	}
 }

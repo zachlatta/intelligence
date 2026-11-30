@@ -1,5 +1,29 @@
 [
   {
+    "id": "workflow-map",
+    "released": "2026-11-30",
+    "title": "Workflow map on Workflows and in Grimm",
+    "summary": "A live map of every unfinished run and pending proposal, with what each waits on. Find it under Workflow map on the Workflows page, or open Map in Grimm's top bar, where this session's work is marked and can be shown alone. Each node shows its state, step and host; click one to light up its dependency path, see why it waits, and reply, review, open the run or jump to its Grimm chat. Drag to pan, pinch or Ctrl + scroll to zoom, Fit to see it all.",
+    "media": "workflow-map.gif",
+    "mediaAlt": "The Workflow map on a local Workflows page with throwaway data: dependency chains and independent runs as cards with state, step and host; clicking Cut release 4.2 dims everything but its two upstreams and opens a panel listing what it waits on, then the legend highlights what needs you."
+  },
+  {
+    "id": "workflow-run-host-auto",
+    "released": "2026-11-30",
+    "title": "Run a task on any host with room, and move queued runs",
+    "summary": "The New task Host menu on Workflows has Any host with room: the run starts on a connected host that has its repository and room, and moves while queued to the first such host that frees up. A run queued on a named host for over 30 minutes is moved once to another host with room. A queued run can also be moved to another host in place (POST /api/workflow-runs/{id}/host, or grimm ctl workflow move), so the same task is never run twice.",
+    "media": "workflow-run-host-auto.png",
+    "mediaAlt": "The Workflows page's New task box with a task for /w/app, the workflow Task from Intelligence on host-a, and Any host with room chosen in the Host menu."
+  },
+  {
+    "id": "grimm-phone-fleet",
+    "released": "2026-11-29",
+    "title": "Grimm on a phone: Needs you, Fleet and Chat tabs",
+    "summary": "On a phone, Grimm now has three tabs. Needs you holds the proposals, asks and sign-offs waiting on you. Fleet lists every run and worker the session tracks, grouped by state (needs you, failed or stalled, landing, running, queued, idle, done today), each with its stage, host, elapsed time and what it waits on, under a host strip and a plan headroom strip. Chat keeps only your messages and Grimm's: update rows now go to each worker's or run's timeline on Fleet. Desktop is unchanged.",
+    "media": "grimm-phone-fleet.png",
+    "mediaAlt": "A local demo session on a phone-width screen with the Fleet tab open: tabs Needs you (1), Fleet (7) and Chat; a host-1 chip and plan headroom bars; then groups Needs you (Rotate the demo API key, stage 4 of 7, waits on your sign-off), Failed or stalled (worker orion), Landing (Fix flaky login test, stage 7 of 7 Land and deploy) and Running."
+  },
+  {
     "id": "grimm-opt-in-model-hiring",
     "released": "2026-11-29",
     "title": "Opt-in model hiring (Fable 5.2) in Grimm /spawn, ctl hire and /quota",

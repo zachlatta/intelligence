@@ -60,7 +60,7 @@ func TestGrimmInlineEditDenyAskSignoffSecretPrefillAndRefusals(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("manager agent never recorded")
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 	hostKey := keyOf(t, h, "host-1")
 	agentHeaders := map[string]string{
@@ -320,7 +320,7 @@ func TestVerifyGrimmInlineBrowser(t *testing.T) {
 				if time.Now().After(deadline) {
 					t.Fatal("manager not recorded")
 				}
-				time.Sleep(20 * time.Millisecond)
+				time.Sleep(5 * time.Millisecond)
 			}
 			hostKey := keyOf(t, h, "host-1")
 			agentHeaders := map[string]string{"Authorization": "Bearer " + hostKey, grimm.AgentHeader: "mgr-b"}
@@ -405,7 +405,7 @@ func TestVerifyGrimmInlineBrowser(t *testing.T) {
 				if time.Now().After(deadline) {
 					t.Fatalf("workflow_ask cards not posted in time (got %d)", n)
 				}
-				time.Sleep(50 * time.Millisecond)
+				time.Sleep(5 * time.Millisecond)
 			}
 
 			srv := serve(t, h)

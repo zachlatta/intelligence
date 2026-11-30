@@ -45,13 +45,14 @@ type Client struct {
 	// A live agent's transcript (LiveLabel) is copied on each push of its timeline from the
 	// daemon: a LiveFast one at most every FastGap (default 100ms), others every SteadyGap
 	// (default 1s), at most SteadyBudget (default 8) of those a second together.
-	FastGap      time.Duration
-	SteadyGap    time.Duration
-	SteadyBudget int
-	DiffEvery    time.Duration // fallback interval to re-read diffs while an agent works; default 30s
-	Settle       time.Duration // gather a burst of daemon updates into one report; default 1s
-	FastSettle   time.Duration // settle window for LiveFast agent status flips; default 25ms
-	Logf         func(format string, args ...any)
+	FastGap         time.Duration
+	SteadyGap       time.Duration
+	SteadyBudget    int
+	DiffEvery       time.Duration // fallback interval to re-read diffs while an agent works; default 30s
+	Settle          time.Duration // gather a burst of daemon updates into one report; default 1s
+	FastSettle      time.Duration // settle window for LiveFast agent status flips; default 25ms
+	PermissionEvery time.Duration // between permission watchdog passes; default 1s
+	Logf            func(format string, args ...any)
 
 	schedules       *ScheduleSync
 	scheduleMu      sync.Mutex
@@ -87,6 +88,9 @@ func (b *Client) Run(ctx context.Context) error {
 	}
 	if b.FastSettle == 0 {
 		b.FastSettle = 25 * time.Millisecond
+	}
+	if b.PermissionEvery == 0 {
+		b.PermissionEvery = time.Second
 	}
 	if b.Logf == nil {
 		b.Logf = log.Printf

@@ -80,7 +80,7 @@ func TestGrimmCrossSessionAttachApproveAndLiveTraySync(t *testing.T) {
 			if time.Now().After(deadline) {
 				t.Fatalf("manager %s not recorded", mgrID)
 			}
-			time.Sleep(20 * time.Millisecond)
+			time.Sleep(5 * time.Millisecond)
 		}
 	}
 
@@ -287,7 +287,7 @@ func TestVerifyGrimmCrossSessionAttachBrowser(t *testing.T) {
 			if time.Now().After(deadline) {
 				t.Fatalf("manager %s not recorded", mgrID)
 			}
-			time.Sleep(20 * time.Millisecond)
+			time.Sleep(5 * time.Millisecond)
 		}
 	}
 

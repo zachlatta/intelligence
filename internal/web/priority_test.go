@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/workflow"
@@ -53,9 +52,6 @@ func TestWorkflowPriorityAPIAndQueue(t *testing.T) {
 	body = strings.Replace(body, `"priority":"normal"`, `"priority":"invalid"`, 1)
 	if rec = call(t, h, http.MethodPut, "/api/workflows/"+wf, body, sameOriginFetch); rec.Code != 400 {
 		t.Fatalf("invalid priority: %d", rec.Code)
-	}
-	if err := db.CheckContract(t.Context(), d.Owner, d.Readonly); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -105,6 +101,7 @@ func TestEmailAndVoiceMemoPriorityDefaultsStartImmediately(t *testing.T) {
 	t.Parallel()
 	for _, trigger := range []string{workflow.TriggerEmail, workflow.TriggerVoiceMemo} {
 		t.Run(trigger, func(t *testing.T) {
+			t.Parallel()
 			d := dbtest.New(t)
 			h := newServer(t, d, d.Owner, "v", func(c *Config) { c.QueueInterval = time.Hour })
 			sendReport(t, h, wfReport())

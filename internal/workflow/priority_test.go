@@ -6,6 +6,7 @@ import (
 )
 
 func TestPriorityDefaultsAndValidation(t *testing.T) {
+	t.Parallel()
 	for _, trigger := range []string{TriggerTask, TriggerManual, TriggerEmail, TriggerVoiceMemo} {
 		for _, priority := range []string{"", "normal", "immediate", "invalid"} {
 			d := Starting

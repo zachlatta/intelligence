@@ -62,7 +62,7 @@ func TestGrimmAttachAPIAndHumanOnlyEnforcement(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("manager not recorded")
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 	hostKey := keyOf(t, h, "host-1")
 	agentHeaders := map[string]string{"Authorization": "Bearer " + hostKey, grimm.AgentHeader: "mgr-att-1"}
@@ -166,7 +166,7 @@ func TestVerifyGrimmInlineActionsBrowser(t *testing.T) {
 				if time.Now().After(deadline) {
 					t.Fatal("manager not recorded")
 				}
-				time.Sleep(20 * time.Millisecond)
+				time.Sleep(5 * time.Millisecond)
 			}
 			hostKey := keyOf(t, h, "host-1")
 			agentHeaders := map[string]string{"Authorization": "Bearer " + hostKey, grimm.AgentHeader: "mgr-ui"}

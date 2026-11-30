@@ -7,6 +7,7 @@ import (
 )
 
 func TestDeliverableKeysCompareOneThingInEveryForm(t *testing.T) {
+	t.Parallel()
 	for in, want := range map[string]string{
 		"https://Files.Example.com/ns/index.html":    "https://files.example.com/ns",
 		"https://files.example.com/ns/":              "https://files.example.com/ns",
@@ -26,6 +27,7 @@ func TestDeliverableKeysCompareOneThingInEveryForm(t *testing.T) {
 }
 
 func TestTheCLIClaimsAndSteers(t *testing.T) {
+	t.Parallel()
 	run := "11111111-1111-4111-8111-111111111111"
 	m, got, err := parseCLI([]string{"claim", "--run", run, "https://files.example.com/ns/"}, nil)
 	if err != nil || got != run || m.Move != "claim" || m.Deliverable != "https://files.example.com/ns/" {
@@ -43,6 +45,7 @@ func TestTheCLIClaimsAndSteers(t *testing.T) {
 }
 
 func TestEmailAndVoiceMemoRunsCheckLiveRunsBeforeBuilding(t *testing.T) {
+	t.Parallel()
 	d := Starting
 	d.Trigger = TriggerVoiceMemo
 	d.VoiceMemo = &VoiceMemoFilter{}
@@ -72,6 +75,7 @@ func TestEmailAndVoiceMemoRunsCheckLiveRunsBeforeBuilding(t *testing.T) {
 }
 
 func TestATruncatedLiveRunListSaysHowToFindTheRest(t *testing.T) {
+	t.Parallel()
 	live := LiveRuns{Runs: []LiveRun{{ID: "run-new", Workflow: "Zach Email Task", Summary: "Deck", Status: Running}}, Total: 31}
 	p := liveRunsSection("run-x", live)
 	for _, want := range []string{"These are the 1 newest of 31 live runs", LiveRunsQuery, "A claim is checked against every live run"} {

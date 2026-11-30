@@ -60,6 +60,7 @@ func runSecretCLI(t *testing.T, getenv func(string) string, terminal bool, args 
 }
 
 func TestSecretGetPrintsOnlyToAPipe(t *testing.T) {
+	t.Parallel()
 	srv, asked := secretServer(t)
 	env := secretEnv(t, srv.URL)
 	code, out, errs := runSecretCLI(t, env, false, "get", "--run", "r1", "Stripe API key")
@@ -80,6 +81,7 @@ func TestSecretGetPrintsOnlyToAPipe(t *testing.T) {
 }
 
 func TestSecretGetToFileIs0600(t *testing.T) {
+	t.Parallel()
 	srv, _ := secretServer(t)
 	env := secretEnv(t, srv.URL)
 	path := filepath.Join(t.TempDir(), "stripe.key")
@@ -107,6 +109,7 @@ func TestSecretGetToFileIs0600(t *testing.T) {
 }
 
 func TestSecretEnvRunsTheCommandWithTheValue(t *testing.T) {
+	t.Parallel()
 	srv, _ := secretServer(t)
 	env := secretEnv(t, srv.URL)
 	out := filepath.Join(t.TempDir(), "out")

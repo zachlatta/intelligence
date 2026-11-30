@@ -921,6 +921,44 @@ proposal can choose a host the same way (`"host"` on `POST /api/workflow-proposa
 uses it with `intelligence grimm ctl workflow request --host H`, which refuses a host that is not
 the account's and, with `--repo`, a repository H has not reported; the Grimm card shows the host.
 
+**Host auto.** The host can also be `"auto"` (on `POST /api/workflow-runs`, a run proposal's
+`"host"`, MCP `propose_mutation`, `--host auto` on `intelligence grimm ctl workflow request`, or
+**Any host with room** in the New task Host menu). The queue then places the run
+(`internal/workflow/placement.go`): on a connected host of the account's (a stream seen in the last
+minute), not draining or away, that reports the run's repository (a fixed project's directory, an
+explicit repo, a mapped route's directory, or a leading `Repo:` line; a matched project with none
+needs none, and its finder picks one of that host's) and that passes its own admission check (The
+run queue and Per-host admission overrides, below: room, or for an immediate run its hard
+guardrails). The workflow's own host is tried first, then the others by name. With none that has
+room, the run queues on the workflow's host when it is eligible, else the first eligible one, and
+the queue moves it to the first eligible host that has room while its own has none. A host without
+the repository is never chosen; with no eligible host at all, the request is refused (400). A
+mapped workflow whose routes come from Git (`treeSource`) needs a named host. A run that waits on
+dependencies is placed on an eligible host when made (the workflow's, if none has its repository
+yet), and placed again when its dependencies are done, before its repository is checked: on an
+eligible host with its repository (one with room first), else, with none connected, a host of the
+account's that reports it; it fails only when no host of the account's reports its repository. It
+then moves like any other once it queues. `workflow_runs.host_auto` marks such runs; their
+retries stay on the host they ran on.
+
+**Moving a queued run.** `POST /api/workflow-runs/{id}/host` with `{"host":"host-b"}` (or
+`"auto"`), from a signed-in browser, or `intelligence grimm ctl workflow move <run> --host
+H|auto` from a Grimm manager that steers the run, changes the host of a run that has not started
+(queued, or waiting on dependencies, never launched, with no workspace, no start retry and not
+answered back into the queue) in place: the same run, the same approved proposal
+(`workflow_proposals.started_run_id` is unchanged), its place in the old host's queue released in
+the same transaction, holding both hosts' queue locks in name order before the run's row. It
+joins the new host's queue in the place its age gives it, with its memory estimate recomputed for
+that host. The target must be one of the account's hosts that reports the run's repository (its
+fixed directory, the repository it asked for even before its project is selected, its selected
+one, or for a run still waiting on dependencies what its release will check; 400 otherwise);
+moving to its own host answers 409, unless it was `auto` (then it stays there for good). A run
+that has started answers 409: running runs never move. Moving a run therefore never makes a
+second proposal or run. Every host change is a `moved` event and a row of
+`workflow_run_host_moves` (`from_host`, `to_host`, `kind`: `move` by hand or Grimm, `auto` by the
+queue for a run on host auto, `replace` after a long wait, below, and `reason`);
+`workflow_runs.moved_at`, `host_moves` and `replaced_at` sum them up.
+
 **Explicit repository.** A run or run proposal of a match-project workflow can name its repository:
 `"repo"` (a directory the run's host reports in `host_repositories`) on `POST /api/workflow-runs`
 or `POST /api/workflow-proposals`, or `--repo` on `intelligence grimm ctl workflow request`. The run
@@ -950,8 +988,33 @@ runs' outcomes, branches and referenced commits added to its prompt. A dependenc
 canceled or whose proposal is rejected, withdrawn, expired or stale (under `on_success`) makes the
 run `dependency_blocked`, with a push and a phone alert (`workflow_run_dependency_alerts`); its
 page offers **Start anyway** (human browser session only) or **Cancel run**. Run and proposal pages
-show the dependency graph. Each save is a new version (`workflow_versions.definition`); a run keeps the
-version it started with. A run:
+show the dependency graph.
+
+The **workflow map** draws all of it at once: every unfinished run (`waiting_dependency`,
+`dependency_blocked`, `queued`, `finding_project`, `starting`, `running`, `waiting`, `stalled`) and
+pending run proposal as a node, and every dependency edge into one. Two views hold it:
+`workflow_graph_nodes` (`kind` `run` or `proposal`, `id`, `status`, a display `state` — `running`,
+`starting`, `queued`, `ask`, `signoff`, `secret`, `stalled`, `waiting_dependency`,
+`dependency_blocked` or `proposal` — title, workflow, host, repository, step, step count and title,
+`ask_kind`, queue reason and position, activity, the start of its note and error, and
+`grimm_sessions`, the Grimm sessions linked to it that have not released it) and
+`workflow_graph_edges` (`from_kind`/`from_id` upstream, `to_kind`/`to_id` downstream, `condition`,
+`state`, and the upstream's status, title, workflow and host, since a finished upstream is no longer
+a node; a dependency on a proposal that has started a run points at the run). `workflow_dag.ts`
+reads both through `/api/sql` and lays them out with no library: connected groups first, most
+urgent first, in columns left to right (each node right of everything it waits on, columns
+ordered to cut crossings), then standalone nodes in a grid; a finished upstream is a small settled
+node. Each node shows its state, step N/M and title with a bar of its steps, host and any Grimm
+link; edges show `waiting` (moving dashes), `satisfied`, `blocked` or `overridden`, and
+`on_any_finish`. Hovering, focusing or clicking a node lights its upstream and downstream path;
+clicking opens its details (why it is queued, its question, what it waits on and holds up, each
+one a link) with its reply, review or run link and its Grimm sessions. Drag pans, ⌘/Ctrl + scroll
+or a pinch zooms, `+`, `-` and `0` (Fit) work from the keyboard, Escape clears; a legend chip
+lights every node in that state. It re-reads every 5 seconds while the tab is visible and keeps its
+pan, zoom and selection. It is on `/workflows` (below) and in Grimm (Grimm, below).
+
+Each save is a new version (`workflow_versions.definition`); a run keeps the version it started
+with. A run:
 
 0. **Waits for room on its host.** A run started while its host is near capacity is `queued`
    instead (below), and starts once the host has room, oldest first, unless a lighter run
@@ -1760,6 +1823,15 @@ the run page says when it was queued, not started; the run page's **Start now** 
 whatever the host's load (`POST /api/workflow-runs/{id}/start`; for a queued retry the button reads
 **Start retry now** and sends the retry), and **Cancel run** cancels it.
 
+**Re-placing a long wait.** A run queued on a named host for longer than
+`WORKFLOW_QUEUE_REPLACE_AFTER` (default `30m`; `0` or `off` turns it off), counted from its
+creation or its last move, is re-placed once on another eligible host (as for host auto: connected,
+available, with its repository) whose admission check admits it, while its own host does not: it
+moves in place as above, `replaced_at` records it, and it is never re-placed again. Runs started by
+hand, start retries, answered runs back in the queue and runs that have started are never
+re-placed. Each queue pass re-places before it starts runs, so a moved run starts on its new host in
+the same pass.
+
 The server starts queued runs on a host, in order, each that the projection leaves room for (above;
 its `dequeued` event says when it went ahead of runs that needed more room): every 15
 seconds, on each minute of resources the host sends, and when a run ends or fails to start. Runs
@@ -1984,6 +2056,15 @@ redeploy or a restart loses nothing.
   thread, bus and activity positions), and a reconnect that sends it back (`Last-Event-ID`, or
   `?lastEventId=` when the page reconnects after sleep) gets only what came after; growing
   manager words and reasoning are sent as appended text (`deltas`).
+- **Workflow map.** **Map** in the top bar (also in ⋯ and the Workflows panel) opens the workflow
+  map (Workflows, above) over the session, with the account's unfinished count on the button
+  (orange when one needs you). It shows **All workflows** or **This session** (the groups holding
+  a run or proposal this session requested, tracks or steers), remembered in the browser; this
+  session's nodes carry a This session tag. A node this session tracks offers **Answer**, **Review**
+  or **Show in this chat**, which closes the map and scrolls to its card (the Needs you tray first)
+  with the reply box focused; another session's node links to that Grimm session. It re-reads
+  every 5 seconds while open, every 30 while closed (for the count), and soon after the stream's
+  `workflow_runs` event. Escape clears a selection, then closes it.
 - **Attachments** use the shared picker and limits (below): images and files go to the manager as
   references, delivered to its working directory; a message with attachments always goes to the
   manager, whatever its first word. The thread shows the images, read through `/api/sql`.
@@ -2026,12 +2107,32 @@ The page's commands, run without a manager turn: `@name <message>`, `/quota`, `/
 [name] [--role R] [--provider P] <task>`, `/fanout N [--review] <task>`, `/remember <rule>`,
 `/forget <n>`, `/directives`, `/bus [N]`, `/stop [name]`, `/archive [name|all]`, `/cap N`, `/new`
 and `/help`. On a phone the header folds the status dot into the session picker (`[Nav]`
-`[● Session ▾]` `[⋯]`), the main view uses two tabs (**Chat** and **Team**, with **Plans & Quota**
-and **Standing directives** in the `⋯` sheet), consecutive manager reasoning and tool steps fold
-into a collapsible **Worked (N steps)** pill, pending inline actions de-duplicate against the
-**Needs you** dock, the composer uses a single-row `[📎]` `[Message Grimm…]` `[🎤/↑]` bar, worker
-bus updates render as rich Markdown cards (with `system` rows hidden behind a toggle), and Worker
-Focus uses two tabs (**Updates** and **Log**).
+`[● Session ▾]` `[⋯]`), the main view uses three tabs (with **Plans & Quota** and **Standing
+directives** in the `⋯` sheet), consecutive manager reasoning and tool steps fold into a
+collapsible **Worked (N steps)** pill, pending inline actions de-duplicate against the **Needs
+you** tray, the composer uses a single-row `[📎]` `[Message Grimm…]` `[🎤/↑]` bar, worker bus
+updates render as rich Markdown cards (with `system` rows hidden behind a toggle), and Worker
+Focus uses two tabs (**Updates** and **Log**). Each tab keeps its scroll position (Chat pinned to
+its newest message stays pinned).
+
+- **Needs you** is the tray, expanded, with its count on the tab.
+- **Fleet** lists every run and worker the session tracks, and Grimm itself, grouped by state:
+  needs you, failed or stalled, landing (a running run on its `land` step), running, queued, idle
+  and done today. Each row shows its title, stage `n of m`, host, elapsed time, what it waits on,
+  and a timeline of the update lines and notices about it; a worker's row opens its Worker Focus.
+  A host strip (each host's active rows, and the session host's CPU and memory from
+  `grimm_host_resources`) and a plan headroom strip sit on top.
+- **Chat** shows only the human's and the manager's messages (with the manager's work steps,
+  command output, inline workflow cards and error notices about the human's own message). Update
+  rows and other notices go to Fleet: `grimm_update_subjects` names the worker (`worker`) or run
+  (`run_id`, from the wakeup's `run:<id>` fold key) behind each line of an update row
+  (`item_id`, as in `grimm_thread`), from the wakeups it carried; a line about neither is
+  Grimm's own.
+
+Wider screens keep the three columns (Team, Workflows and Updates on the right, update rows in the
+chat). The page's script is split by surface under `internal/web/ts/grimm/` (thread, header,
+team, fleet, tabs, focus, composer and so on); the roster and Fleet render keyed by worker name
+or run (`keyed.ts`), so a state event that changes one worker or run touches only its node.
 
 #### Sandboxed sessions (Docker)
 
@@ -2411,26 +2512,43 @@ follows the server both forward and back, so a rollback rolls the hosts back too
 ## Develop
 
 ```sh
-make test   # typecheck, gofmt, go vet, go test -race against a throwaway Postgres in Docker
-make run    # http://localhost:8080 (needs DATABASE_URL and READONLY_DATABASE_URL)
+make test       # typecheck, gofmt, go vet, make lint, cached go test -race against warm Postgres
+make test-full  # same as make test with -count=1 (uncached full run)
+make lint       # repo-wide walk checks (hygiene, doc comments, clock formatting, dbtest rules)
+make run        # http://localhost:8080 (needs DATABASE_URL and READONLY_DATABASE_URL)
 ```
 
-Tests talk to a fake Paseo daemon (`internal/paseo/paseotest`). Database tests get their own
-database and read-only role (`internal/dbtest`) on the server in `TEST_DATABASE_URL`, which
-`make test` sets when it is empty. If you set it to your own Postgres, give that server
-`max_connections=150` as `scripts/with-test-postgres` does: the tests run in parallel, and
-Postgres's default of 100 runs out ("too many clients").
+Tests talk to a fake Paseo daemon (`internal/paseo/paseotest`). Database tests get an isolated
+migrated database and read-only role (`internal/dbtest`) on the server in `TEST_DATABASE_URL`,
+which `scripts/with-test-postgres` sets when it is empty. By default, `scripts/with-test-postgres`
+reuses a warm tmpfs-backed Postgres 18 container (`intelligence-test-pg-warm` on `127.0.0.1:15432`)
+so repeated runs skip container startup and keep `TEST_DATABASE_URL` stable for Go's test cache;
+set `INTELLIGENCE_TEST_PG_EPHEMERAL=1` for a one-shot throwaway container removed on exit (or
+`INTELLIGENCE_TEST_PG_RESET=1` to recreate the warm container). If you point `TEST_DATABASE_URL`
+at your own Postgres, give that server `max_connections=2000` as `scripts/with-test-postgres` does
+so parallel test binaries and pooled connections never run out ("too many clients").
 
-Every package whose tests use `dbtest` has a `TestMain` that calls `dbtest.RunWithTemplate` (a
-`dbtest` test fails when one does not): it migrates one template database once and clones it for
-each test, instead of migrating every test database; each clone still gets its own read-only role.
+Every package whose tests use `dbtest` has a `TestMain` that calls `dbtest.RunWithTemplate` (checked
+by `make lint`): `dbtest` migrates one shared template database per migration hash (`tmpl_<hash>`)
+and reuses a pool of warm per-hash slot databases (`s_<hash>_<id>`) and cached per-slot account-role
+pools across tests. Between tests, `dbtest` verifies a schema/trigger/function/index/role
+fingerprint, resets session roles and GUCs (`RESET ROLE; RESET ALL`), and clears touched tables via
+FK-ordered `DELETE` + sequence restart (dropping and recreating any slot whose DDL, role, or seeded
+rows changed). On startup, `dbtest` automatically garbage-collects idle templates, slots, and roles
+left by stale migration hashes while sparing any hash holding an advisory lock or active connection.
 
-Every test in those packages starts with `t.Parallel()`, since each has its own database;
-`TestEveryDatabasePackageTestRunsInParallel` (in `internal/dbtest`) fails on one that does not,
-unless a line of its doc comment starts with "Not parallel:" and says why. Parallel tests must
-not write into shared fixtures such as `sampleReport` or `workflow.Starting`: copy them, and
-decode JSON into a new value, not a copy that shares their slices. The race detector fails such a
-test.
+Repo-wide file walks (hygiene scans, tracked/outgoing agent-output checks, doc-comment checks,
+server clock-formatting checks, and `dbtest`'s template/parallel checks) live behind the `lint`
+build tag so editing one package does not bust unrelated packages in `go test ./...`. `make test`
+and CI run them via `make lint` (`LINT_TESTS`), and the Docker image build runs `go test -tags=lint
+-count=1 ./...`.
+
+Every test in database packages starts with `t.Parallel()`, since each has its own database slot;
+`TestEveryDatabasePackageTestRunsInParallel` (in `internal/dbtest`, run by `make lint`) fails on one
+that does not, unless a line of its doc comment starts with "Not parallel:" and says why. Parallel
+tests must not write into shared fixtures such as `sampleReport` or `workflow.Starting`: copy them,
+and decode JSON into a new value, not a copy that shares their slices. The race detector fails such
+a test.
 
 ### Type-checking and bundling the browser scripts
 
@@ -2443,8 +2561,8 @@ make test-web             # run browser script behaviour tests under Bun + happy
 ```
 
 The migrated browser scripts (`attachments`, `grimm`, `grimm_runs`, `hostalerts`, `localtime`,
-`logins`, `nav`, `pageload`, `pwa`, `submitkeys`, `whatsnew`, plus shared modules under
-`internal/web/ts/grimm/`) live in `internal/web/ts/` and are bundled with Bun
+`logins`, `nav`, `pageload`, `pwa`, `submitkeys`, `whatsnew`, `workflow_dag`, plus shared modules
+under `internal/web/ts/grimm/` and `internal/web/ts/workflow_dag/`) live in `internal/web/ts/` and are bundled with Bun
 (`scripts/build-web.mjs`, `--target=browser --format=iife`, minification off so source-text tests
 keep passing) into committed `internal/web/dist/*.js` files with the same served names. The
 remaining scripts in `internal/web/*.js` are still plain JavaScript served as written. Committed
@@ -2514,6 +2632,61 @@ This repository is public. Three gates keep private details out of it:
 On GitHub, `main` cannot be force-pushed or deleted, secret scanning with push protection is on,
 workflows get a read-only token and no secrets, and pull requests from outside contributors need
 approval before CI runs.
+
+### Preflight
+
+```sh
+make preflight   # the mechanical checks, on origin/main..HEAD and the working tree, in seconds
+make hooks       # run its private check as this worktree's commit hooks
+```
+
+`make preflight` (`scripts/preflight`, `cmd/preflight`, `internal/preflight`) finds the problems a
+review gate would otherwise send back. Each one prints the file (and line, and commit), the reason
+and the fix. It exits 1 when any check fails, and 2 when it cannot run, for example with no
+`origin/main` (run `git fetch origin main`).
+
+It first fetches `origin main` (15 seconds at most, never prompting; `-fetch=false` skips it), since
+a migration goes out of order only against one that landed after the branch last fetched. When the
+fetch fails, it says why and how old the local `origin/main` is (`WARN base`), and compares with
+that ref. The commit hooks never fetch.
+
+- **private**: every line an outgoing commit adds, every outgoing commit message, and every
+  uncommitted or untracked file, against `internal/hygiene`'s rules, plus private strings: this
+  host's own name; every host in its account, by fleet name and machine hostname (and that
+  hostname's first label), which the server sends in each stream's hello and the host client
+  writes to `~/.config/intelligence/fleet-hosts`, so a host that has connected needs no setup
+  (a host name under four characters, or a machine's default such as `localhost` or `ubuntu`,
+  would flag ordinary words, so it is skipped); and each line of `~/.config/intelligence/private-strings` (or the file
+  `PREFLIGHT_PRIVATE_STRINGS` names), a person's own, which nothing writes. Both files stay
+  outside the repository. A merge counts only lines neither parent had, so lines merged from `main` are not
+  flagged again. It also flags agent output or data files that an outgoing commit adds.
+  A line that a later commit removes is still published by the push, so the fix is to rewrite the
+  commit.
+- **whats-new**: a change to a page template, style sheet, browser script or the manifest under
+  `internal/web/` (not tests, fixtures, type declarations or `dist/`) adds a new entry to
+  `internal/whatsnew/entries.json`. A fix, refactor or internal change says so with a
+  `What's-New: none` line in a commit message.
+- **migrations**: each new migration in `internal/db/migrations/` has a well-formed timestamped
+  name and sorts after the newest one on `origin/main`, which production has already applied. The
+  branch renames or deletes no migration that is on `origin/main` (one main added since the branch
+  began is not missing, only not merged yet). The fix for one ordered too early is a
+  `git mv` to the current UTC time, which is safe because it has not landed.
+- **bundle**: when `internal/web/ts/`, `internal/web/dist/`, `scripts/build-web.mjs`,
+  `package.json` or `bun.lock` changes, `bun scripts/build-web.mjs --check` passes. It is skipped
+  when Bun is not installed (CI's `make check-web-dist` still runs it).
+
+`.githooks/pre-commit` and `.githooks/commit-msg` run the private check on the staged changes and
+on the message, so a private string never enters history. Concluding a merge checks only the
+lines that neither side had. When a host makes a workflow run's worktree of a repository that
+ships `.githooks`, it sets that worktree's own `core.hooksPath` to it (`extensions.worktreeConfig`,
+`git config --worktree`), so the main checkout and other worktrees keep their own hooks.
+
+`intelligence workflow next` and `skip` run the worktree's `scripts/preflight`, if its repository
+has one, and send the result with the move. A run whose preflight failed does not enter its
+first gate: the move is refused (409) with the output, so the problems go back to the step that
+made the change before any model review starts. Moves into later steps carry the result but do
+not wait on it, and a move without one, from an older CLI or a repository with no preflight,
+goes ahead as before.
 
 ## Routes
 
@@ -2711,8 +2884,13 @@ origin (another site's request is refused with 403), and those with a body must 
   page shows locally. Other API and SQL values stay as they are.
 - `GET /ui.css`: the one stylesheet every page shares, with the top bar (`layout.html`) that links the
   pages.
+- `GET /workflow_dag.js` and `GET /workflow_dag.css`: the workflow map (Workflows, above), loaded by
+  `/workflows` and Grimm. The script sets `window.workflowDag.mount(element, options)` and mounts
+  itself into any `[data-workflow-dag]` element.
 - `GET /workflows`: in this order, a new task (for workflows triggered by a task: pick the
-  workflow, which names its host, with the default first and selected), Needs you, In progress,
+  workflow, which names its host, with the default first and selected), Needs you, the Workflow
+  map (with how many are unfinished and how many need you; Hide map folds it away, remembered in
+  the browser; ⤢ expands it to the window), In progress,
   the runs history, and the account's workflows last. Without workflows, a button adds the
   starting one (`workflow.Starting`) on the account's first host. **Needs you** has a card for
   each run waiting on a reply, oldest first: the workflow and run, the start of its note as plain
@@ -2816,6 +2994,11 @@ origin (another site's request is refused with 403), and those with a body must 
   whatever its host's load, or sends a run's queued start retry the same way (it still counts as
   a retry) (204; 409 for a run that is not queued, or a retry still in its backoff, past its
   deadline or whose host is not ready).
+- `POST /api/workflow-runs/{id}/host` with `{"host"}` (one of the account's hosts, or `"auto"`):
+  moves a run that has not started to that host in place, the same run and approval (200
+  `{"message"}`; 400 for a host not the account's or without the run's repository, 409 for a run
+  that has started or is already there). Requires a same-origin browser session (Moving a queued
+  run, above).
 - `POST /api/workflow-runs/{id}/retry` with `{}`: starts a new run of a failed run's workflow (latest
   version) with the same input (201 `{"id"}`, with its `Location`; 409 for a run that is not failed,
   already retried, or whose workflow was deleted). Requires a same-origin browser session.
@@ -2913,16 +3096,19 @@ that still holds the files; the server cannot recover them from a path alone.
 
 ## Test capacity
 
-`make test` holds one of two host-wide leases for its entire suite, including `go vet` and the
-throwaway Postgres. Direct `scripts/with-test-postgres` calls use the same lease; nested calls
-share it. To run a full suite against an existing test database, use `make test` with
-`TEST_DATABASE_URL` set, or `scripts/with-test-capacity go test -race -timeout=30m ./...`.
+`make test` holds one of two host-wide leases for its entire suite, including `go vet`, `make lint`,
+and Postgres (`scripts/with-test-postgres`). Direct `scripts/with-test-postgres` calls use the same
+lease; nested calls share it. To run a full suite against an existing test database, use `make test`
+with `TEST_DATABASE_URL` set, or `scripts/with-test-capacity go test -race -timeout=30m ./...`.
 Reviewers use these leased entry points too. The entire web package is heavy; run
 `scripts/with-test-capacity go test -race -timeout=30m ./internal/web` for it.
-To run one package's tests with race detection against a fresh throwaway Postgres, use
-`make test-pkg PKG=./internal/whatsnew`. This also holds a host-wide lease.
-Narrow tests with `-run` can run directly during iteration. `make test` sets a 30-minute
-package timeout so a slow shared host does not hit Go's ten-minute default.
+To run one package's tests with race detection against the shared warm Postgres (or a one-shot
+container with `INTELLIGENCE_TEST_PG_EPHEMERAL=1`), use `make test-pkg PKG=./internal/whatsnew`.
+This also holds a host-wide lease.
+Narrow tests with `-run` can run directly during iteration. `make test` bounds concurrency and Go
+heap (`GOGC=50 GOMEMLIMIT=384MiB -p 6 -parallel 12`) so two concurrent leases stay within a safe
+memory envelope, and sets a 30-minute package timeout so a slow shared host does not hit Go's
+ten-minute default.
 
 `scripts/with-test-capacity` uses standard-library Go advisory file locks in `/var/lock`, shared
 across users and worktrees. Existing files open without `O_CREATE`, so Linux
@@ -3154,7 +3340,9 @@ Server:
   `WORKFLOW_QUEUE_LOAD_PER_CPU`: optional; when a host is near capacity, so a new workflow run
   queues (The run queue, above). Defaults 85, 80, 95 and 1.5; `0` or `off` turns one off.
   `WORKFLOW_QUEUE_MEM_PEAKS`: how many memory peaks of the runs going the host keeps room for
-  beside a new run's own; default 1.
+  beside a new run's own; default 1. `WORKFLOW_QUEUE_REPLACE_AFTER`: how long a run waits queued on
+  a named host before the queue re-places it, once, on another eligible host with room (a Go
+  duration; default `30m`; `0` or `off` turns it off).
 
 The version is stamped at build (`-X main.buildCommit`, from Coolify's `SOURCE_COMMIT` build
 argument); else `SOURCE_COMMIT` at run time, else Go's VCS stamp, else `dev`.
@@ -3217,8 +3405,11 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
 - Burst devboxes (on-demand Hetzner auction servers): `deploy/devbox` builds the devbox rootfs
   image (a versioned `.tar.zst` with a sha256 manifest, ready for object storage), the Rescue
   installer (LUKS2 over NVMe RAID0, unlocked over dropbear SSH with a key that is never on disk) and
-  the teardown wipe with its verification. `deploy/devbox/README.md` has the details; nothing there
-  orders a server.
+  the teardown wipe with its verification, and `bucket` sets up the private Object Storage bucket
+  for the image. `internal/devbox/hetzner_robot.go` is the Robot provider for the devboxes Hetzner
+  account (quote, order with a sold-out guard, Rescue LUKS2 install from a presigned image URL,
+  RAM-only key unlock, verified wipe, cancellation now); its credentials come only from the
+  environment. `deploy/devbox/README.md` has the details.
 
 ## License
 

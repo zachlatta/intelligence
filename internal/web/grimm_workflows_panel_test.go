@@ -63,7 +63,7 @@ func TestGrimmWorkflowsPanelStatusAndSSE(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("timed out waiting for manager mgr-panel-1")
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 
 	hostKey := keyOf(t, h, "host-1")
@@ -277,10 +277,7 @@ func TestGrimmWorkflowsPanelStatusAndSSE(t *testing.T) {
 
 	// Account isolation: a second account reading grimm_workflow_run_status sees 0 rows.
 	ts := h.(*testServer)
-	otherAcct, err := ts.store.Create(ctx, "panelother", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	otherAcct := extraAccountFor(t, ts, "panelother")
 	otherCookie := sessionFor(t, ts.store, otherAcct)
 	otherSQL := call(t, h, "POST", "/api/sql", `{"query":"SELECT count(*) FROM grimm_workflow_run_status"}`, sameOriginFetch, otherCookie)
 	if otherSQL.Code != 200 {

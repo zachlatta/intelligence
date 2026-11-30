@@ -41,7 +41,7 @@ RUN set -eu; \
     mkdir -p /run/pgtest && chown postgres /run/pgtest; \
     su postgres -c "initdb -D /run/pgtest/data -U postgres --auth=trust >/dev/null"; \
     su postgres -c "pg_ctl -D /run/pgtest/data -o '-k /run/pgtest -c listen_addresses=127.0.0.1 -c max_connections=500' -w start >/dev/null"; \
-    TEST_DATABASE_URL="postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable" go test -count=1 ./...; \
+    TEST_DATABASE_URL="postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable" go test -tags=lint -count=1 ./...; \
     su postgres -c "pg_ctl -D /run/pgtest/data -m fast stop >/dev/null"; \
     touch /tests-passed
 

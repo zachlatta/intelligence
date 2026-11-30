@@ -17,6 +17,7 @@ import (
 )
 
 func TestWatcherTagsEachWorkspaceOnce(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	var mu sync.Mutex
 	asked := map[string]int{}
@@ -54,6 +55,7 @@ func TestWatcherTagsEachWorkspaceOnce(t *testing.T) {
 }
 
 func TestAFailedTagLookupIsTriedAgain(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	var mu sync.Mutex
 	fail := true
@@ -83,6 +85,7 @@ func TestAFailedTagLookupIsTriedAgain(t *testing.T) {
 }
 
 func TestPaseoHomeTagsWorkspacesMadeInTheApp(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	dir := filepath.Join(home, "creations")
 	if err := os.MkdirAll(dir, 0o700); err != nil {

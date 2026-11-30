@@ -11,6 +11,8 @@ interface Window {
   grimmLabels?: Record<string, any>;
   /** Set by grimm_runs.ts: run cards and message actions that grimm.ts calls. */
   grimmRuns?: import("../ts/grimm/types").GrimmRunsAPI;
+  /** Set by workflow_dag.ts: the interactive workflow map /workflows and Grimm mount. */
+  workflowDag?: import("../ts/workflow_dag").WorkflowDagAPI;
   /** Set by model-groups.js. */
   modelGroups?: { groups: () => any; open: (...args: any[]) => any };
   /** Safari before 14.1 names AudioContext this way; dictation.js falls back to it. */

@@ -483,6 +483,7 @@ type run struct {
 	ProjectSelected                              bool
 	StartedByHand                                bool // Start now: it bypasses its host's queue until it has started
 	HostChosen                                   bool // started on a host other than its workflow's: its retries stay there
+	HostAuto                                     bool // host "auto": the queue places it on any eligible host with room
 	AnswerExpected                               bool
 	Name                                         string
 	Priority                                     string // the effective priority snapshotted at creation: normal or immediate
@@ -510,7 +511,7 @@ func (r run) vars() Vars { return Vars{Run: r.ID, Input: r.Input, Repo: r.Repo, 
 const runSelect = `SELECT r.id::text, r.host, r.title, r.input, r.status, r.repo, r.branch, r.requested_repo, r.account_id, r.step, r.workspace_id,
 	r.project_agent_id, r.orchestrator_id, r.project_command::text, w.name, v.definition, r.start_retry_at, r.start_retries,
 	r.estimated_memory_bytes, r.project_selected, r.started_by_hand, r.answer_expected, r.priority, r.workflow_id::text, coalesce(r.continued_run_id::text,''), r.host_chosen,
-	r.park_command::text, r.resume_queued_at, r.resume_prompt, r.resume_event_id
+	r.park_command::text, r.resume_queued_at, r.resume_prompt, r.resume_event_id, r.host_auto
 	FROM workflow_runs r JOIN workflow_versions v USING (workflow_id, version) JOIN workflows w ON w.id = r.workflow_id `
 
 func scanRun(row pgx.Row) (run, error) {
@@ -518,7 +519,7 @@ func scanRun(row pgx.Row) (run, error) {
 	var def []byte
 	err := row.Scan(&r.ID, &r.Host, &r.Title, &r.Input, &r.Status, &r.Repo, &r.Branch, &r.RequestedRepo, &r.Account, &r.Step, &r.WorkspaceID,
 		&r.ProjectAgent, &r.Orchestrator, &r.ProjectCommand, &r.Name, &def, &r.StartRetryAt, &r.StartRetries, &r.EstimatedMemory, &r.ProjectSelected, &r.StartedByHand, &r.AnswerExpected, &r.Priority, &r.WorkflowID, &r.ContinuedRun, &r.HostChosen,
-		&r.ParkCommand, &r.ResumeQueuedAt, &r.ResumePrompt, &r.ResumeEventID)
+		&r.ParkCommand, &r.ResumeQueuedAt, &r.ResumePrompt, &r.ResumeEventID, &r.HostAuto)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrNotFound
 	}
@@ -612,6 +613,9 @@ func (e *Engine) prepareVerifiedTree(ctx context.Context, account int64, workflo
 	}
 	if !gitCommitSHARe.MatchString(hdr.commitSHA) {
 		return ctx, bad("mapped workflow with treeSource requires a 40-character hex outline_commit_sha in leading YAML frontmatter")
+	}
+	if chosen == HostAuto {
+		return ctx, bad("host auto cannot place a mapped workflow whose routes come from Git (treeSource): name a host")
 	}
 	host := d.Host
 	if chosen != "" && chosen != d.Host {
@@ -784,12 +788,23 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 		}
 		d = d.normalized()
 		host = d.Host
-		hostChosen := chosen != "" && chosen != d.Host
+		auto := chosen == HostAuto
+		hostChosen := !auto && chosen != "" && chosen != d.Host
 		if hostChosen {
 			host = chosen
 		}
 		if host == "" {
 			return bad("this workflow does not say which host it runs on: pick one in its editor, and save")
+		}
+		if explicitRepo != "" && d.Project.Mode == ProjectMap {
+			return bad("mapped project workflows do not accept an explicit repo")
+		}
+		if auto {
+			// Placed: the first connected, available host with the repository and room.
+			if host, err = e.placeNewRun(ctx, tx, account, d, workflowID, input, explicitRepo, d.EffectivePriority(), len(deps) > 0); err != nil {
+				return err
+			}
+			hostChosen = host != d.Host
 		}
 		if err := ownsHost(ctx, tx, account, host); err != nil {
 			return err
@@ -801,9 +816,6 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 		priority := d.EffectivePriority()
 		answerExpected := apiActorFrom(ctx).KeyID == "" && (d.Trigger == TriggerEmail || d.Trigger == TriggerVoiceMemo)
 
-		if explicitRepo != "" && d.Project.Mode == ProjectMap {
-			return bad("mapped project workflows do not accept an explicit repo")
-		}
 		if len(deps) > 0 {
 			// Dependent runs defer host repository/tree validation and capacity admission until
 			// dependencies are satisfied, so they never fail prematurely or hold capacity slots.
@@ -824,9 +836,9 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 			}
 			now := e.Now()
 			if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, queue_reason, created_at, updated_at,
-				repo, requested_repo, project_selected, estimated_memory_bytes, queued_at_creation, requested_at, answer_expected, priority, host_chosen)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, '', $8, $8, $9, $10, $11, $12, false, $13, $14, $15, $16) RETURNING id::text`,
-				account, workflowID, version, host, title, input, WaitingDependency, now, repo, explicitRepo, selected, estimate, requestedAt, answerExpected, priority, hostChosen).Scan(&id); err != nil {
+				repo, requested_repo, project_selected, estimated_memory_bytes, queued_at_creation, requested_at, answer_expected, priority, host_chosen, host_auto)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, '', $8, $8, $9, $10, $11, $12, false, $13, $14, $15, $16, $17) RETURNING id::text`,
+				account, workflowID, version, host, title, input, WaitingDependency, now, repo, explicitRepo, selected, estimate, requestedAt, answerExpected, priority, hostChosen, auto).Scan(&id); err != nil {
 				return err
 			}
 			if err := insertRunDependenciesTx(ctx, tx, account, id, deps, now); err != nil {
@@ -947,9 +959,9 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 			admitReason = "normal"
 		}
 		if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, queue_reason, admission_reason, created_at, updated_at,
-			repo, requested_repo, project_selected, estimated_memory_bytes, queued_at_creation, requested_at, answer_expected, priority, host_chosen)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19) RETURNING id::text`, account, workflowID, version, host, title, input,
-			status, why, admitReason, e.Now(), repo, explicitRepo, selected, estimate, why != "", requestedAt, answerExpected, priority, hostChosen).Scan(&id); err != nil { // now, holding the lock: the queue's order is the order decided
+			repo, requested_repo, project_selected, estimated_memory_bytes, queued_at_creation, requested_at, answer_expected, priority, host_chosen, host_auto)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) RETURNING id::text`, account, workflowID, version, host, title, input,
+			status, why, admitReason, e.Now(), repo, explicitRepo, selected, estimate, why != "", requestedAt, answerExpected, priority, hostChosen, auto).Scan(&id); err != nil { // now, holding the lock: the queue's order is the order decided
 			return err
 		}
 		r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", id))
@@ -1264,13 +1276,15 @@ type Move struct {
 	Deliverable string          `json:"deliverable,omitempty"`
 	Into        string          `json:"into,omitempty"`    // steer: the live run on the same deliverable
 	Secrets     []SecretRequest `json:"secrets,omitempty"` // ask: secrets requested from Zach (stored encrypted by Intelligence)
+	// next, skip: the worktree's scripts/preflight result, run by the CLI; nil when it has none
+	Preflight *Preflight `json:"preflight,omitempty"`
 }
 
 // MoveRun makes m on run, for host (whose key the caller checked): the run must be on host. It
 // returns what the agent should read next.
 func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (string, error) {
 	for _, text := range []string{m.Move, m.Directory, m.Step, m.Summary, m.Why, m.Note, m.Token, m.Exclude,
-		m.Now, m.WaitingOn, m.ETA, m.Deliverable, m.Into} {
+		m.Now, m.WaitingOn, m.ETA, m.Deliverable, m.Into, preflightOutput(m.Preflight)} {
 		if err := agenttext.Validate(text); err != nil {
 			return "", bad("%s", err)
 		}
@@ -1579,6 +1593,10 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 		if m.Move == "skip" {
 			text = m.Why
 		}
+		enteringGate := m.Move != "done" && r.Step < last && r.Step+1 == firstGate(r.Def)
+		if enteringGate && m.Preflight != nil && !m.Preflight.Passed {
+			return "", preflightRefusal(r.Def, r.Step+1, m.Preflight)
+		}
 		if m.Move == "done" || r.Step >= last {
 			if err := e.event(ctx, tx, r, "done", ptr(r.Step), nil, text); err != nil {
 				return "", err
@@ -1599,7 +1617,11 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 		if err != nil {
 			return "", bad("%s", err)
 		}
-		return fmt.Sprintf("Step %d is done.\n\n%s", r.Step+1, step+sameTurnReminder), set(Running, r.Step+1, "")
+		done := fmt.Sprintf("Step %d is done.", r.Step+1)
+		if enteringGate && m.Preflight != nil {
+			done += " Preflight passed: the mechanical checks found nothing to fix."
+		}
+		return done + "\n\n" + step + sameTurnReminder, set(Running, r.Step+1, "")
 	case "back":
 		to := r.Def.Index(m.Step)
 		if to < 0 || to >= r.Step {

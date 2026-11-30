@@ -37,6 +37,7 @@ func ctx5(t *testing.T) context.Context {
 }
 
 func TestHelloAsksOnlyForWhatItSubscribesTo(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	c := dial(t, f)
 	if info := c.Info(); info.ServerID != "srv_test" || info.Hostname != "host-1" || info.Version != "0.15.3" {
@@ -56,6 +57,7 @@ func TestHelloAsksOnlyForWhatItSubscribesTo(t *testing.T) {
 }
 
 func TestWrongTokenIsAnAuthError(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	_, err := Dial(ctx5(t), Target{URL: f.URL(), Token: "wrong", ClientID: "x"})
 	if !errors.Is(err, ErrRejected) || !strings.Contains(err.Error(), "incorrect_password") {
@@ -64,6 +66,7 @@ func TestWrongTokenIsAnAuthError(t *testing.T) {
 }
 
 func TestDaemonStatus(t *testing.T) {
+	t.Parallel()
 	c := dial(t, paseotest.New(t, token))
 	s, err := c.DaemonStatus(ctx5(t))
 	if err != nil {
@@ -78,6 +81,7 @@ func TestDaemonStatus(t *testing.T) {
 }
 
 func TestRPCErrorsComeBackAsErrors(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	f.FailStatus("status exploded")
 	c := dial(t, f)
@@ -87,6 +91,7 @@ func TestRPCErrorsComeBackAsErrors(t *testing.T) {
 }
 
 func TestRequestsTimeOutWithTheirContext(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	f.Silence()
 	c := dial(t, f)
@@ -98,6 +103,7 @@ func TestRequestsTimeOutWithTheirContext(t *testing.T) {
 }
 
 func TestAgentsReadsEveryPageAndSubscribes(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	var snaps []map[string]any
 	for i := range 450 {
@@ -127,6 +133,7 @@ func TestAgentsReadsEveryPageAndSubscribes(t *testing.T) {
 }
 
 func TestAgentFieldsAreReadAndPrivateOnesAreNot(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	f.SetAgents(paseotest.Agent("a1", "w1", "running"))
 	c := dial(t, f)
@@ -146,6 +153,7 @@ func TestAgentFieldsAreReadAndPrivateOnesAreNot(t *testing.T) {
 }
 
 func TestWorkspacesReadEveryPage(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	var descs []map[string]any
 	for i := range 250 {
@@ -172,6 +180,7 @@ func TestWorkspacesReadEveryPage(t *testing.T) {
 }
 
 func TestPushedUpdatesArriveAsEvents(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	c := dial(t, f)
 	if _, err := c.Agents(ctx5(t)); err != nil {
@@ -206,6 +215,7 @@ func TestPushedUpdatesArriveAsEvents(t *testing.T) {
 }
 
 func TestADroppedConnectionEndsTheClient(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	c := dial(t, f)
 	f.DropAll()
@@ -223,6 +233,7 @@ func TestADroppedConnectionEndsTheClient(t *testing.T) {
 }
 
 func TestLocalTargetReadsThePaseoHome(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	write := func(name, body string, mode os.FileMode) {
 		if err := os.WriteFile(filepath.Join(home, name), []byte(body), mode); err != nil {
@@ -249,12 +260,14 @@ func TestLocalTargetReadsThePaseoHome(t *testing.T) {
 }
 
 func TestLocalTargetExplainsAMissingDaemon(t *testing.T) {
+	t.Parallel()
 	if _, err := LocalTarget(t.TempDir(), "x"); err == nil || !strings.Contains(err.Error(), "paseo.pid") {
 		t.Fatalf("err = %v", err)
 	}
 }
 
 func TestTimelineReadsWholeThenAfterACursor(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	f.SetTimeline("a1", "ep1",
 		paseotest.Entry(1, 1, paseotest.Message("user_message", "fix the login")),
@@ -288,6 +301,7 @@ func TestTimelineReadsWholeThenAfterACursor(t *testing.T) {
 }
 
 func TestTimelineFromAnotherEpochIsAWholeReset(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	f.SetTimeline("a1", "ep2", paseotest.Entry(1, 1, paseotest.Message("user_message", "again")))
 	c := dial(t, f)
@@ -301,6 +315,7 @@ func TestTimelineFromAnotherEpochIsAWholeReset(t *testing.T) {
 }
 
 func TestTimelineErrorsComeBack(t *testing.T) {
+	t.Parallel()
 	c := dial(t, paseotest.New(t, token))
 	if _, err := c.Timeline(ctx5(t), "nope", nil); err == nil || !strings.Contains(err.Error(), "agent not found") {
 		t.Fatalf("err = %v", err)
@@ -328,6 +343,7 @@ func creation(t *testing.T, home, workspaceID, key string) {
 }
 
 func TestCreationKeyReadsTheDaemonsReceipt(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	creation(t, home, "wks_5d8ec80b0643cc24", "draft_msg_1794182094800_sw78to36g")
 	key, err := CreationKey(home, "wks_5d8ec80b0643cc24")
@@ -344,6 +360,7 @@ func TestCreationKeyReadsTheDaemonsReceipt(t *testing.T) {
 }
 
 func TestCreatedInTheApp(t *testing.T) {
+	t.Parallel()
 	for key, want := range map[string]bool{
 		"draft_msg_1794182094800_sw78to36g":    true,  // the app's composer
 		"0c8e2b1e-5a6f-4c55-9d7e-0d6a3f2b9c11": false, // CLI, MCP
@@ -357,6 +374,7 @@ func TestCreatedInTheApp(t *testing.T) {
 }
 
 func TestProviderCatalog(t *testing.T) {
+	t.Parallel()
 	f := paseotest.New(t, token)
 	loading := map[string]any{"provider": "codex", "status": "loading", "enabled": true}
 	f.SetCatalog(paseotest.CatalogEntry("claude"), loading, map[string]any{"provider": "pi", "status": "error", "error": "boom"})

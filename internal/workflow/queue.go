@@ -58,6 +58,11 @@ type Limits struct {
 	LightRunMaxBytes     int64
 	LightRunMinFreeBytes int64
 	LightRunMaxUsedPct   float64
+	// ReplaceAfter is how long a run may wait queued on a named host before the queue re-places
+	// it, once, on another connected, available host of the account's that has its repository and
+	// room (WORKFLOW_QUEUE_REPLACE_AFTER; 0 turns it off). Runs for host "auto" move whenever
+	// another such host has room and theirs has none. Server-wide: a host override does not change it.
+	ReplaceAfter time.Duration
 }
 
 type overrideFlags struct {
@@ -177,6 +182,7 @@ func DefaultLimits() Limits {
 		LightRunMaxBytes:     1536 << 20, // 1.5 GiB
 		LightRunMinFreeBytes: 6 << 30,    // 6 GiB
 		LightRunMaxUsedPct:   65,
+		ReplaceAfter:         30 * time.Minute,
 	}
 }
 
@@ -904,6 +910,10 @@ func (e *Engine) recordAdmission(ctx context.Context, tx pgx.Tx, runID, host, st
 func (e *Engine) StartQueued(ctx context.Context) error {
 	var errs []error
 	if err := e.ReconcileDependencies(ctx); err != nil {
+		errs = append(errs, err)
+	}
+	// Re-place first, so the runs it moves start on their new hosts in this pass.
+	if err := e.replaceQueued(ctx); err != nil {
 		errs = append(errs, err)
 	}
 	rows, err := e.p.Query(ctx, "SELECT DISTINCT host FROM workflow_run_queue")

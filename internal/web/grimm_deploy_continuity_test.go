@@ -81,7 +81,7 @@ func TestGrimmEndToEndServerRestartContinuity(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("timed out waiting for worker wk-1 to be reconciled")
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 
 	// Seed a saved workflow and create a pending Grimm workflow proposal card via the agent API,

@@ -154,6 +154,11 @@ func New(cfg Config) http.Handler {
 
 // newHandler can leave workers to a synchronous test driver. New always starts them.
 func newHandler(cfg Config, workers bool) http.Handler {
+	h, _ := newHandlerApp(cfg, workers)
+	return h
+}
+
+func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
@@ -389,6 +394,7 @@ func newHandler(cfg Config, workers bool) http.Handler {
 	mux.HandleFunc("POST /api/workflow-runs/{id}/input", a.write(a.addRunInput))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/cancel", a.write(a.cancelRun))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/start", a.write(a.startQueuedRun))
+	mux.HandleFunc("POST /api/workflow-runs/{id}/host", a.write(a.moveRunHost))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/start-anyway", a.write(a.startAnywayRun))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/dependencies", a.write(a.addRunDependencies))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/resume", a.write(a.resumeRun))
@@ -410,6 +416,7 @@ func newHandler(cfg Config, workers bool) http.Handler {
 	mux.HandleFunc("POST /api/login-incidents/{id}/resolve", a.write(a.resolveLoginIncident))
 	mux.HandleFunc("GET /logins.js", loginsScript)
 	mux.HandleFunc("GET /hostalerts.js", hostAlertsScript)
+	workflowDagRoutes(mux)
 	mux.HandleFunc("GET /usage", a.page(func(v viewer) http.HandlerFunc { return usagePage(cfg, v.reg) }))
 	mux.HandleFunc("GET /resources", a.page(func(v viewer) http.HandlerFunc { return hostResourcesPage(cfg, v.reg) }))
 	hosts := a.page(func(v viewer) http.HandlerFunc { return homePage(cfg, v) })
@@ -430,7 +437,7 @@ func newHandler(cfg Config, workers bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(hostclient.VersionHeader, cfg.Version)
 		served.ServeHTTP(w, r)
-	})
+	}), a
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

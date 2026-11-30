@@ -52,7 +52,7 @@ func run(t *testing.T, env []string, stdin string, name string, args ...string) 
 
 func TestShellScriptsPassShellcheck(t *testing.T) {
 	need(t, "shellcheck")
-	scripts := []string{"image/build", "install/devbox-install", "wipe/devbox-wipe", "upload", "vm/dryrun",
+	scripts := []string{"image/build", "install/devbox-install", "wipe/devbox-wipe", "upload", "bucket", "vm/dryrun",
 		"vm/inside", "vm/scenario", "image/rootfs/usr/local/sbin/devbox-firstboot"}
 	args := []string{"-x"}
 	for _, s := range scripts {
@@ -661,5 +661,121 @@ func TestSecretsMountUploaderAndDockerUserRules(t *testing.T) {
 		if strings.Join(lines, "\n") != strings.Join(want, "\n") || !strings.Contains(rules, "*filter") || !strings.Contains(rules, "COMMIT") {
 			t.Errorf("%s DOCKER-USER rules = %q", f, lines)
 		}
+	}
+}
+
+// fakeBucketS3 is an S3 endpoint with one bucket (devboxes-test): exists says whether it is
+// there; public whether an unsigned listing is allowed; foreign whether it belongs to someone else.
+func fakeBucketS3(t *testing.T, exists, public, foreign bool) (*httptest.Server, func() []s3Request) {
+	var mu sync.Mutex
+	var reqs []s3Request
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		reqs = append(reqs, s3Request{r.Method, r.URL.Path + "?" + r.URL.RawQuery + " acl=" + r.Header.Get("X-Amz-Acl"),
+			r.Header.Get("Authorization"), r.Header.Get("X-Amz-Content-Sha256"), b})
+		signed := strings.HasPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 ")
+		switch {
+		case r.URL.Path != "/devboxes-test":
+			w.WriteHeader(http.StatusNotFound)
+		case foreign:
+			w.WriteHeader(http.StatusForbidden)
+		case r.Method == http.MethodPut && signed:
+			exists = true
+		case !exists:
+			w.WriteHeader(http.StatusNotFound)
+		case !signed && !public:
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() []s3Request { mu.Lock(); defer mu.Unlock(); return append([]s3Request{}, reqs...) }
+}
+
+func TestBucketCreatesAPrivateBucketAndChecksItIsNotPublic(t *testing.T) {
+	curlHasSigV4(t)
+	srv, reqs := fakeBucketS3(t, false, false, false)
+	out, errOut, code := run(t, s3Env(srv.URL), "", "./bucket", "create")
+	if code != 0 {
+		t.Fatalf("bucket create: exit %d\n%s%s", code, out, errOut)
+	}
+	got := reqs()
+	want := []string{
+		"HEAD /devboxes-test? acl=",
+		"PUT /devboxes-test? acl=private",
+		"HEAD /devboxes-test? acl=",
+		"GET /devboxes-test?list-type=2&max-keys=1 acl=",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("requests: %+v", got)
+	}
+	for i, r := range got {
+		if r.method+" "+r.path != want[i] {
+			t.Errorf("request %d = %s %s, want %s", i, r.method, r.path, want[i])
+		}
+		signed := strings.HasPrefix(r.auth, "AWS4-HMAC-SHA256 Credential=testkeyid/")
+		if anonymous := i == 3; signed == anonymous {
+			t.Errorf("request %d signed = %v", i, signed)
+		}
+		if strings.Contains(r.auth, "test-secret-not-real") {
+			t.Error("secret sent in the clear")
+		}
+	}
+	if !strings.Contains(out, "private") {
+		t.Errorf("output: %s", out)
+	}
+
+	// Already there: no PUT, still checked.
+	srv2, reqs2 := fakeBucketS3(t, true, false, false)
+	if _, errOut, code := run(t, s3Env(srv2.URL), "", "./bucket", "create"); code != 0 {
+		t.Fatalf("existing bucket: exit %d: %s", code, errOut)
+	}
+	for _, r := range reqs2() {
+		if r.method == http.MethodPut {
+			t.Error("PUT on an existing bucket")
+		}
+	}
+}
+
+func TestBucketRefusesPublicForeignAndUnconfigured(t *testing.T) {
+	curlHasSigV4(t)
+	srv, _ := fakeBucketS3(t, true, true, false)
+	if _, errOut, code := run(t, s3Env(srv.URL), "", "./bucket", "check"); code == 0 || !strings.Contains(errOut, "public") {
+		t.Errorf("public bucket: exit %d: %s", code, errOut)
+	}
+	srv2, _ := fakeBucketS3(t, true, false, true)
+	if _, errOut, code := run(t, s3Env(srv2.URL), "", "./bucket", "create"); code == 0 || !strings.Contains(errOut, "403") {
+		t.Errorf("foreign bucket: exit %d: %s", code, errOut)
+	}
+	srv3, reqs3 := fakeBucketS3(t, false, false, false)
+	if _, errOut, code := run(t, s3Env(srv3.URL), "", "./bucket", "check"); code == 0 || !strings.Contains(errOut, "does not exist") {
+		t.Errorf("check on a missing bucket: exit %d: %s", code, errOut)
+	}
+	for _, r := range reqs3() {
+		if r.method == http.MethodPut {
+			t.Error("check created the bucket")
+		}
+	}
+
+	env := replace(s3Env(srv.URL), "AWS_SECRET_ACCESS_KEY=test-secret-not-real", "AWS_SECRET_ACCESS_KEY=")
+	if _, errOut, code := run(t, env, "", "./bucket", "create"); code == 0 || !strings.Contains(errOut, "AWS_SECRET_ACCESS_KEY") {
+		t.Errorf("no secret: exit %d: %s", code, errOut)
+	}
+	env = replace(s3Env(srv.URL), "S3_ENDPOINT="+srv.URL, "S3_ENDPOINT=http://objects.example.com")
+	if _, errOut, code := run(t, env, "", "./bucket", "create"); code == 0 || !strings.Contains(errOut, "must be https") {
+		t.Errorf("plain http: exit %d: %s", code, errOut)
+	}
+	env = replace(s3Env(srv.URL), "S3_BUCKET=devboxes-test", "S3_BUCKET=Bad_Bucket")
+	if _, errOut, code := run(t, env, "", "./bucket", "create"); code == 0 || !strings.Contains(errOut, "bucket name") {
+		t.Errorf("bad bucket: exit %d: %s", code, errOut)
+	}
+	if _, _, code := run(t, s3Env(srv.URL), "", "./bucket", "delete"); code != 2 {
+		t.Errorf("unknown action: exit %d", code)
+	}
+	dry := append(replace(s3Env(srv.URL), "DRY_RUN=", "DRY_RUN=1"), "AWS_ACCESS_KEY_ID=", "AWS_SECRET_ACCESS_KEY=")
+	out, errOut, code := run(t, dry, "", "./bucket", "create")
+	if code != 0 || !strings.Contains(out, "would create") {
+		t.Errorf("dry run: exit %d: %s%s", code, out, errOut)
 	}
 }

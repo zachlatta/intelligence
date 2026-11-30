@@ -92,11 +92,14 @@ func TestDictationTokenIsMintedWithTheServersKey(t *testing.T) {
 func TestDictationTokenFailsClearly(t *testing.T) {
 	t.Parallel()
 	aai := fakeAssemblyAI(t, "right-key", "temp-token")
-	rec := post(t, dictationServer(t, "wrong-key", aai.URL), "/api/dictation/token", "", []byte(`{}`))
+	d := dbtest.New(t)
+	hWrong := newServer(t, d, d.Owner, "v", func(c *Config) { c.AssemblyAIKey = "wrong-key"; c.AssemblyAITokenURL = aai.URL })
+	rec := post(t, hWrong, "/api/dictation/token", "", []byte(`{}`))
 	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "Invalid API key") {
 		t.Errorf("a key AssemblyAI refuses: %d %s, want 502 with its reason", rec.Code, rec.Body)
 	}
-	rec = post(t, dictationServer(t, "", aai.URL), "/api/dictation/token", "", []byte(`{}`))
+	hNone := newServer(t, d, d.Owner, "v", func(c *Config) { c.AssemblyAIKey = ""; c.AssemblyAITokenURL = aai.URL })
+	rec = post(t, hNone, "/api/dictation/token", "", []byte(`{}`))
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Errorf("no key: %d, want 503", rec.Code)
 	}

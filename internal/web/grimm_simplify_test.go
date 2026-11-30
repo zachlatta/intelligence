@@ -17,11 +17,12 @@ import (
 )
 
 // TestGrimmSimplifiedChromeAndTabs verifies the simplified mobile-first chrome:
-// - Header folds status dot into #g-picker-btn (#g-picker-dot) and hides #g-pill on mobile
-// - Exactly 2 tabs (Chat, Team); Quota tab removed; Plans & Directives accessible via overflow menu
-// - Redundant activity feed (#g-feed) removed
-// - Worker focus has 2 tabs: Updates | Log
-// - Bus is visible on mobile (no display:none on .g-bus-panel) and hides system rows by default
+//   - Header folds status dot into #g-picker-btn (#g-picker-dot) and hides #g-pill on mobile
+//   - Phone tabs are Needs you, Fleet and Chat (Team folded into Fleet); Quota tab removed; Plans &
+//     Directives accessible via overflow menu
+//   - Redundant activity feed (#g-feed) removed
+//   - Worker focus has 2 tabs: Updates | Log
+//   - Bus is visible on mobile (no display:none on .g-bus-panel) and hides system rows by default
 func TestGrimmSimplifiedChromeAndTabs(t *testing.T) {
 	t.Parallel()
 	html := readWebFile(t, "grimm.html")
@@ -34,11 +35,14 @@ func TestGrimmSimplifiedChromeAndTabs(t *testing.T) {
 		t.Errorf("grimm.html should fold #g-picker-dot inside #g-picker-btn")
 	}
 
-	// Only 2 tabs: Chat and Team; no Quota tab.
+	// Phone tabs: Needs you, Fleet and Chat; no Quota or Team tab.
 	if strings.Contains(html, `data-tab="subs"`) {
 		t.Errorf("grimm.html should remove the Quota tab (data-tab=\"subs\")")
 	}
-	for _, want := range []string{`data-tab="chat"`, `data-tab="team"`} {
+	if strings.Contains(html, `data-tab="team"`) {
+		t.Errorf("grimm.html should fold the Team tab into Fleet")
+	}
+	for _, want := range []string{`data-tab="needs"`, `data-tab="fleet"`, `data-tab="chat"`} {
 		if !strings.Contains(html, want) {
 			t.Errorf("grimm.html missing tab %s", want)
 		}
@@ -213,7 +217,7 @@ func TestGrimmSimplifyCaptureBrowser(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("timed out waiting for manager")
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 
 	hostKey := keyOf(t, h, "host-1")
@@ -260,7 +264,7 @@ func TestGrimmSimplifyCaptureBrowser(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("timed out waiting for apollo agent")
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 	if _, err := d.Owner.Exec(ctx, `UPDATE grimm_workers SET status = 'idle', last_response = $2 WHERE session_id = $1 AND name = 'apollo'`,
 		id, "## Audit Summary\n\n- Reduced header to **3 tap targets**\n- Folded consecutive steps into a pill\n- Saved full notes in `work/notes/audit.md`"); err != nil {
