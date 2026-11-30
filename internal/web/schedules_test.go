@@ -140,10 +140,7 @@ func TestAnotherAccountSeesNoSchedules(t *testing.T) {
 	h := reported(t)
 	sendSchedules(t, h, sampleSchedules)
 	ts := h.(*testServer)
-	bob, err := ts.store.Create(t.Context(), "bob", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bob := extraAccountFor(t, ts, "bob")
 	asBob := sessionFor(t, ts.store, bob)
 	if body := call(t, h, http.MethodGet, "/schedules", "", nil, asBob).Body.String(); strings.Contains(body, "Nightly") || strings.Contains(body, "host-1") {
 		t.Error("bob's schedules page shows someone's schedules")

@@ -291,10 +291,7 @@ func TestProposalQuestionFailureRetryAndIsolation(t *testing.T) {
 		t.Fatalf("other host answered: %d %s", r.Code, r.Body)
 	}
 	ts := h.(*testServer)
-	other, err := ts.store.Create(t.Context(), "proposal-other", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	other := extraAccountFor(t, ts, "proposal-other")
 	cookie := sessionFor(t, ts.store, other)
 	r = call(t, h, "POST", "/api/sql", q("SELECT * FROM workflow_proposal_question_status"), sameOriginFetch, cookie)
 	if r.Code != 200 || !strings.Contains(r.Body.String(), `"rowCount":0`) {

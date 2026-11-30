@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"html/template"
 	"os"
 	"path/filepath"
@@ -109,6 +110,23 @@ func TestNoServerFormattedClockTimes(t *testing.T) {
 			b, err := os.ReadFile(f)
 			if err != nil {
 				return err
+			}
+			// Fast literal prefilter avoids running the 12-way NFA regexp under -race on files that cannot match.
+			matched := false
+			for _, lit := range [][]byte{
+				[]byte("15:04"), []byte(`"Mon Jan`), []byte(`"Jan 2`), []byte("MST"),
+				[]byte("time.DateTime"), []byte("time.Kitchen"), []byte("time.Stamp"),
+				[]byte("time.ANSIC"), []byte("time.UnixDate"), []byte("time.RubyDate"),
+				[]byte("time.RFC822"), []byte("time.RFC850"), []byte("time.RFC1123"),
+				[]byte("toISOString"),
+			} {
+				if bytes.Contains(b, lit) {
+					matched = true
+					break
+				}
+			}
+			if !matched || !clock.Match(b) {
+				return nil
 			}
 			for i, line := range strings.Split(string(b), "\n") {
 				if clock.MatchString(line) {

@@ -13,6 +13,7 @@ func TestProposalReopen(t *testing.T) {
 	t.Parallel()
 	for _, scenario := range []string{"success", "drift", "expired", "pending"} {
 		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
 			h, d := dbServer(t)
 			sendReport(t, h, wfReport())
 			wid := createWorkflow(t, h, workflow.Starting)
@@ -104,6 +105,7 @@ func TestProposalReopenAnswerRefusals(t *testing.T) {
 	t.Parallel()
 	for _, scenario := range []string{"drift", "expired", "wrong host", "ordinary answer", "standalone"} {
 		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
 			h, d := dbServer(t)
 			sendReport(t, h, wfReport())
 			wid := createWorkflow(t, h, workflow.Starting)
@@ -178,10 +180,7 @@ func TestProposalReopenAccountIsolation(t *testing.T) {
 		t.Fatal(r.Body)
 	}
 	ts := h.(*testServer)
-	other, err := ts.store.Create(t.Context(), "other-reviewer", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	other := extraAccountFor(t, ts, "other-reviewer")
 	cookie := sessionFor(t, ts.store, other)
 	if r := call(t, h, "POST", path+"/reopen", `{}`, sameOriginFetch, cookie); r.Code != 404 {
 		t.Fatalf("other owner reopen: %d", r.Code)

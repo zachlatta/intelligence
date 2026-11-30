@@ -23,10 +23,7 @@ func TestEachAccountSeesOnlyItsOwnHosts(t *testing.T) {
 	h, _ := dbServer(t)
 	ts := h.(*testServer)
 	sendReport(t, h, sampleReport) // host-1, someone's
-	bob, err := ts.store.Create(t.Context(), "bob", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bob := extraAccountFor(t, ts, "bob")
 	asBob := sessionFor(t, ts.store, bob)
 	bobKey := joinHost(t, ts.store, bob, "bobs-host")
 	b, _, err := dialStream(t, serve(t, h), "bobs-host", bobKey)
@@ -97,6 +94,7 @@ func TestAHostJoinsAnAccountWithItsCode(t *testing.T) {
 	if rec := call(t, anon(h), http.MethodPost, "/api/host-enrollments/claim", `{"code":"`+e.Code+`"}`, nil); rec.Code != http.StatusUnauthorized {
 		t.Errorf("claim with no one signed in: %d", rec.Code)
 	}
+	ensureChanges(h)
 	got := make(chan *http.Response, 1)
 	go func() {
 		req, _ := http.NewRequest(http.MethodPost, srv.URL+keyPath+"?wait=20s", nil)
@@ -109,7 +107,7 @@ func TestAHostJoinsAnAccountWithItsCode(t *testing.T) {
 		}
 		got <- resp
 	}()
-	time.Sleep(200 * time.Millisecond) // let the wait start
+	time.Sleep(15 * time.Millisecond) // let the wait start
 	start := time.Now()
 	claim := call(t, h, http.MethodPost, "/api/host-enrollments/claim", `{"code":"`+strings.ToLower(e.Code)+`"}`, sameOriginFetch)
 	if claim.Code != http.StatusOK || !strings.Contains(claim.Body.String(), `"new-host"`) {
@@ -232,6 +230,6 @@ func TestAKeylessHostJoinsAndReports(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatalf("the host never reported to its account: %+v", hosts(t, d))
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 }

@@ -624,7 +624,7 @@ func TestGrimmSimplifyCaptureBrowser(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("timed out waiting for manager")
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 
 	hostKey := keyOf(t, h, "host-1")
@@ -671,7 +671,7 @@ func TestGrimmSimplifyCaptureBrowser(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("timed out waiting for apollo agent")
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 	if _, err := d.Owner.Exec(ctx, `UPDATE grimm_workers SET status = 'idle', last_response = $2 WHERE session_id = $1 AND name = 'apollo'`,
 		id, "## Audit Summary\n\n- Reduced header to **3 tap targets**\n- Folded consecutive steps into a pill\n- Saved full notes in `work/notes/audit.md`"); err != nil {

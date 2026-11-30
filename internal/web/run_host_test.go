@@ -100,10 +100,7 @@ func TestAChosenHostMustBeTheAccountsAndAbleToRunIt(t *testing.T) {
 	sendReport(t, h, hostReport("host-3", "/w/other"))
 	wf := createWorkflow(t, h, workflow.Starting)
 
-	bob, err := ts.store.Create(t.Context(), "bob", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bob := extraAccountFor(t, ts, "bob")
 	joinHost(t, ts.store, bob, "bobs-host")
 	for _, host := range []string{"bobs-host", "nowhere", "not a host"} {
 		if code, body := startRunOn(t, h, wf, "x", host); code != http.StatusBadRequest {

@@ -15,7 +15,7 @@ import (
 // Full-message and thread reads are quota paced; allow scheduling slack under -race.
 func continuityDecided(t *testing.T, h http.Handler, id string) map[string]any {
 	t.Helper()
-	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
 		if row := emailDecision(t, h, id); row != nil {
 			return row
 		}

@@ -60,6 +60,7 @@ func dialStream(t *testing.T, srv *httptest.Server, host, token string) (*rawHos
 }
 
 func serve(t *testing.T, h http.Handler) *httptest.Server {
+	ensureChanges(h)
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 	return srv
@@ -67,6 +68,7 @@ func serve(t *testing.T, h http.Handler) *httptest.Server {
 
 func openStream(t *testing.T, h http.Handler, host string) *rawHost {
 	t.Helper()
+	ensureChanges(h)
 	b, _, err := dialStream(t, serve(t, h), host, keyOf(t, h, host))
 	if err != nil {
 		t.Fatal(err)
@@ -307,7 +309,7 @@ func TestAHostIsOnlineWhileItsStreamIsOpen(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("still online after its stream closed")
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
@@ -330,7 +332,7 @@ func TestANewStreamEndsTheOldOneOnAnyInstance(t *testing.T) {
 			break
 		}
 	}
-	time.Sleep(100 * time.Millisecond)
+	time.Sleep(15 * time.Millisecond)
 	if bs := hosts(t, d); len(bs) != 1 || !bs[0].Online {
 		t.Fatalf("after the old stream ended: %+v", bs)
 	}

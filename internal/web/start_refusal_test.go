@@ -39,6 +39,7 @@ func TestCredentialQueuedRunFailsAndNextRunStarts(t *testing.T) {
 	t.Parallel()
 	for _, source := range []string{"legacy input", "project instructions", "orchestrator instructions"} {
 		t.Run(source, func(t *testing.T) {
+			t.Parallel()
 			db := dbtest.New(t)
 			h := newServer(t, db, db.Owner, "v", func(c *Config) { c.QueueInterval = time.Hour })
 			sendReport(t, h, wfReport())
@@ -92,6 +93,7 @@ func TestCredentialStartRetryFailsAndNextRunStarts(t *testing.T) {
 	t.Parallel()
 	for _, fixed := range []bool{false, true} {
 		t.Run(map[bool]string{false: "finder", true: "orchestrator"}[fixed], func(t *testing.T) {
+			t.Parallel()
 			db := dbtest.New(t)
 			h := newServer(t, db, db.Owner, "v", func(c *Config) { c.QueueInterval = time.Hour })
 			rep := wfReport()

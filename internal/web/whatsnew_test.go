@@ -122,10 +122,7 @@ func TestWhatsNew(t *testing.T) {
 
 	// what one account has seen is its own
 	ts := h.(*testServer)
-	other, err := ts.store.Create(context.Background(), "someone-else", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	other := extraAccountFor(t, ts, "someone-else")
 	otherCookie := sessionFor(t, ts.store, other)
 	if got := unseenIDs(t, anon(h), otherCookie); strings.Join(got, ",") != "newer,older" {
 		t.Fatalf("another account's unseen: %v", got)

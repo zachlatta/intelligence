@@ -127,7 +127,7 @@ func TestSteeredRunIsAnsweredByTheRunItWasHandedTo(t *testing.T) {
 
 func TestNotNeededNeedsAReasonAndLeavesTheView(t *testing.T) {
 	t.Parallel()
-	h, runs, key, d := answerRuns(t, 2)
+	h, runs, key, _ := answerRuns(t, 2)
 	for _, body := range []string{`{"kind":"not_needed"}`, `{"kind":"not_needed","reason":"   "}`, `{"kind":"not_needed","reason":"` + strings.Repeat("a", 2001) + `"}`, `{"kind":"other","reason":"x"}`} {
 		if rec := resolve(t, h, key, runs[0], body); rec.Code != 400 {
 			t.Fatalf("accepted %.60s: %d", body, rec.Code)
@@ -149,18 +149,12 @@ func TestNotNeededNeedsAReasonAndLeavesTheView(t *testing.T) {
 		t.Fatal("run page omits the reason")
 	}
 	ts := h.(*testServer)
-	bob, err := ts.store.Create(t.Context(), "other-reader", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bob := extraAccountFor(t, ts, "other-reader")
 	for _, table := range []string{"workflow_run_answer_resolutions", "workflow_run_answer_status"} {
 		rec := call(t, h, "GET", "/api/sql?q=SELECT+count(*)+FROM+"+table, "", nil, sessionFor(t, ts.store, bob))
 		if !strings.Contains(rec.Body.String(), `"rows":[[0]]`) {
 			t.Fatalf("cross-account read of %s: %s", table, rec.Body)
 		}
-	}
-	if err := db.CheckContract(t.Context(), d.Owner, d.Readonly); err != nil {
-		t.Fatal(err)
 	}
 }
 

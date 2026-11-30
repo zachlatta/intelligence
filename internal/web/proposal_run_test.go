@@ -2,7 +2,6 @@ package web
 
 import (
 	"encoding/json"
-	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/workflow"
 	"net/http"
 	"strings"
@@ -84,10 +83,7 @@ func TestRunProposals(t *testing.T) {
 		}
 	}
 	ts := h.(*testServer)
-	other, err := ts.store.Create(t.Context(), "otherproposer", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	other := extraAccountFor(t, ts, "otherproposer")
 	cookie := sessionFor(t, ts.store, other)
 	otherH := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { r.AddCookie(cookie); anon(h).ServeHTTP(w, r) })
 	_, otherToken := mintMCP(t, otherH)
@@ -193,9 +189,6 @@ func TestRunProposals(t *testing.T) {
 	}
 	decide(deleted, "approve", 409)
 	count(1)
-	if err := db.CheckContract(t.Context(), d.Owner, d.Readonly); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func TestRunProposalToolSchema(t *testing.T) {

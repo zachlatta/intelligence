@@ -59,7 +59,7 @@ func TestGrimmWorkflowRequestApproveRejectAndStream(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("timed out waiting for manager mgr-wf-1 to be reconciled")
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 
 	// Manager requests a workflow run via POST /api/grimm/agent (host key).

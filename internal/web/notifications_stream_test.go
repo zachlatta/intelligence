@@ -87,6 +87,7 @@ func TestNotificationStreamAuthLiveReplayAndClientLifecycle(t *testing.T) {
 	}
 
 	// Start a real httptest server so we can stream SSE cleanly.
+	ensureChanges(h)
 	srv := httptest.NewServer(h)
 	defer srv.Close()
 
@@ -215,7 +216,7 @@ func TestNotificationStreamAuthLiveReplayAndClientLifecycle(t *testing.T) {
 		if strings.Contains(out, `[[false]]`) {
 			break
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 	if out := querySQL(aliceCookie, `SELECT connected FROM notification_stream_clients WHERE client_id = 'pixel-1'`); !strings.Contains(out, `[[false]]`) {
 		t.Fatalf("expected connected=false after stream close, got %s", out)
