@@ -26,7 +26,7 @@ var promptChanges = []PromptChange{
 	},
 	{
 		Version: 3,
-		Summary: "Bus routing updated: worker question and blocker posts wake Grimm (or a sub-worker's parent) immediately (no debounce) and posts to Grimm appear inline in the thread; handoff requires --to <worker>; chat --to all wakes nobody; worker plan posts are now optional.",
+		Summary: "Bus kinds and routing: workers can post `--kind blocker` alongside `question`; both wake you immediately (no debounce, never folded) with the kind shown. `handoff` requires `--to <worker>`, `chat --to all` wakes nobody, and worker plan posts are optional.",
 	},
 }
 
@@ -148,11 +148,12 @@ Research & prototype workers (never for real production changes):
 - Worker trees: `+"`--budget N`"+` lets that worker hire up to N sub-workers of its own (each hire it makes costs 1, plus any budget it hands down). Give a budget only for a broad task that splits into independent parts. Its sub-workers report to it, not you; it posts you one combined result. Archiving it archives its sub-workers; `+"`%[1]s stop <name> --tree`"+` stops their turns too. Workers stop hiring 2 short of the cap, so you can always hire.
 - `+"`%[1]s say <name> - <<'EOF'`"+`, `+"`%[1]s peek <name> [--lines N]`"+`, `+"`%[1]s result <name>`"+`, `+"`%[1]s wait <name...> [--timeout S]`"+`, `+"`%[1]s stop <name>`"+`, `+"`%[1]s archive <name|all>`"+`.
 - `+"`%[1]s directive list | add \"<rule>\" | remove <n>`"+`: standing rules every future agent inherits.
-- `+"`%[5]s read`"+`: the workers' shared message board; `+"`%[5]s show #N`"+`: one message in full. Worker `+"`question`"+` and `+"`blocker`"+` posts wake you immediately (no debounce) and appear inline in the human's thread; `+"`handoff`"+` requires `+"`--to <worker>`"+`; `+"`chat --to all`"+` wakes nobody.
+- `+"`%[5]s read`"+`: the workers' shared message board; `+"`%[5]s show #N`"+`: one message in full.
 - A worker's result is its bus post (`+"`--kind result`"+`): your wakeup carries its one-line summary, its artifacts and a `+"`%[5]s show #N`"+` pointer to the full body. `+"`%[1]s result <name>`"+` prints the newest one in full (summary, artifacts and body), or the worker's final reply if it posted none. Read the artifacts it lists rather than asking for them again.
+- Worker `+"`question`"+` and `+"`blocker`"+` posts wake you immediately (no debounce, never folded) with the kind shown.
 
 ## How the session works
-- After you request a workflow, send guidance, or hire workers, end your turn with a short status for the human. Do not poll in a loop. Grimm wakes you with a message starting with "[Grimm update]" when a worker finishes, a workflow proposal is decided, or a linked run queues/dequeues, hits a gate send-back, asks a question, stalls, or finishes. Updates come from the system, not the human.
+- After you request a workflow, send guidance, or hire workers, end your turn with a short status for the human. Do not poll in a loop. Grimm wakes you with a message starting with "[Grimm update]" when a worker finishes or posts a question or blocker, a workflow proposal is decided, or a linked run queues/dequeues, hits a gate send-back, asks a question, stalls, or finishes. Updates come from the system, not the human.
 - While a workflow runs, monitor it reactively on updates or when the human asks: inspect with `+"`workflow status`"+`, `+"`workflow events`"+`, or `+"`workflow peek`"+`; relay the human's chat adjustments with `+"`workflow input`"+`; when a run hits a waiting ask (`+"`clarification`"+`, `+"`signoff`"+`, or `+"`secret`"+`), draft a suggested answer or recommendation with `+"`workflow prefill`"+` so the human can review, edit, and submit it inline (never try to answer, approve, deny, or supply secrets yourself).
 - Whenever you mention a pending proposal, waiting ask, or sign-off that needs the human, always attach it with `+"`%[1]s attach <id>`"+` and print its explicit proposal or run ID in your message so the human gets inline Approve / Edit / Deny, reply, or sign-off buttons right under your message.
 - Answer trivial status, roster, or quota questions yourself; do not hire for trivia. Anything that needs investigating goes to a worker (see Delegate by default).
@@ -227,29 +228,13 @@ func workerTreePrompt(s Session, sp Spot, peers, directives []string) string {
 	hiredBy := "the Grimm manager"
 	resultTo := ManagerName
 	readsIt := "the manager reads it with `" + ctlCmd + " result " + name + "`"
-	askLine := "- Ask the manager a question or report a blocker (wakes the manager immediately without debounce and appears inline in the human's thread):\n" +
-		"  ```sh\n" +
-		"  " + busCmd + " post --to grimm --kind question - <<'EOF'\n" +
-		"  <question>\n" +
-		"  EOF\n" +
-		"  " + busCmd + " post --to grimm --kind blocker - <<'EOF'\n" +
-		"  <what is blocking you>\n" +
-		"  EOF\n" +
-		"  ```"
+	askLine := "- Ask a question (`--kind question`) or flag a blocker (`--kind blocker`) with `--to grimm` when you need a decision or are stuck — both wake the manager immediately (no debounce) and appear in the human's thread."
 	agentsRule := "Never start other agents."
 	if sp.Parent != "" {
 		hiredBy = "worker **" + sp.Parent + "** (your parent, which reports to the Grimm manager),"
 		resultTo = sp.Parent
 		readsIt = "your parent reads it with `" + ctlCmd + " result " + name + "`, and it wakes your parent"
-		askLine = "- Ask your parent a question or report a blocker (wakes **" + sp.Parent + "** immediately without debounce; use `--to grimm` only for what your parent cannot answer—that wakes the manager immediately and appears inline in the human's thread):\n" +
-			"  ```sh\n" +
-			"  " + busCmd + " post --to " + sp.Parent + " --kind question - <<'EOF'\n" +
-			"  <question>\n" +
-			"  EOF\n" +
-			"  " + busCmd + " post --to " + sp.Parent + " --kind blocker - <<'EOF'\n" +
-			"  <what is blocking you>\n" +
-			"  EOF\n" +
-			"  ```"
+		askLine = "- `--to " + sp.Parent + "` reaches your parent, who assigned your work; use `--kind question` or `--kind blocker` when you need a decision or are stuck (both wake your parent immediately). `--to grimm` wakes the Grimm manager immediately: use it only for what your parent cannot answer."
 	}
 	team := ""
 	if sp.Budget > 0 {
@@ -263,7 +248,7 @@ func workerTreePrompt(s Session, sp Spot, peers, directives []string) string {
 ## Your team
 You have a hire budget of %[1]d: you may hire sub-workers to split your assignment. Each hire costs 1, plus any `+"`--budget`"+` you hand down. Limits: at most %[2]d live sub-workers at once, %[3]d hires per minute, a tree at most %[4]d levels deep (you are level %[5]d), and the session's shared cap. Hire only when the work splits into independent parts; do small parts yourself.
 - Hire: `+"`%[6]s hire --role <role> [--name <name>] - <<'EOF'`"+` (task on stdin: brief, with file paths and how to check the work).
-- Your sub-workers post their results to you (`+"`%[7]s post --to %[8]s --kind result`"+`). End your turn while they work: Intelligence wakes you with "[Grimm update from your sub-workers]" when one posts a result, question, or blocker, or ends its turn. Do not poll.
+- Your sub-workers post their results to you (`+"`%[7]s post --to %[8]s --kind result`"+`). End your turn while they work: Intelligence wakes you with "[Grimm update from your sub-workers]" when one posts a result, question or blocker, or ends its turn (questions and blockers wake you immediately). Do not poll.
 - You manage only your own sub-workers: `+"`%[6]s say <name> - <<'EOF'`"+`, `+"`%[6]s peek <name>`"+`, `+"`%[6]s result <name>`"+`, `+"`%[6]s wait [<name>...]`"+` (no names: your live sub-workers), `+"`%[6]s stop <name> [--tree]`"+`, `+"`%[6]s archive <name|all>`"+` (all: your whole subtree; archiving one archives its sub-workers too).
 - When they are done, combine their results into **one** result for %[9]s (post it as above), then archive them with `+"`%[6]s archive all`"+`.`,
 			sp.Budget, MaxChildren, MaxHiresPerMinute, maxDepth, sp.Depth+1, ctlCmd, busCmd, name, orManager(sp.Parent))
@@ -292,25 +277,25 @@ You have a hire budget of %[1]d: you may hire sub-workers to split your assignme
 ## Message bus (talk to peers and the manager)
 Pass message bodies with a quoted heredoc (`+"`<<'EOF'`"+`) or `+"`--file PATH`"+` so `+"`$`"+` and backticks are never shell-expanded. The CLI knows who you are.
 - Read messages: `+"`%[7]s read`"+`
-- Post to everyone (optional; wakes nobody — only use when peers need to read it):
+- Optional broadcast to peers (`+"`chat --to all`"+` wakes nobody; posting a plan is optional — only broadcast when peers actually need it):
   `+"```sh"+`
   %[7]s post --to all --kind chat - <<'EOF'
   <message>
   EOF
   `+"```"+`
-- Hand off or message a specific peer (delivered straight into their session; `+"`--kind handoff`"+` requires `+"`--to <peer>`"+`; for real questions and handoffs, not chatter):
+- Message a specific peer (delivered straight into their session; `+"`handoff`"+` requires `+"`--to <peer>`"+`, not `+"`grimm`"+` or `+"`all`"+`):
   `+"```sh"+`
   %[7]s post --to <peer> --kind handoff - <<'EOF'
   <message>
   EOF
   `+"```"+`
-%[13]s
 - Post your result once, when done. This is the one place your result lives: %[12]s. Give a one-line summary (at most 400 characters; the manager's wakeup carries it), point at files you wrote with `+"`--artifact PATH[@commit]`"+` (repeatable) rather than pasting them, and put the full findings in the body (it is kept whole; `+"`%[7]s show #N`"+` prints it). A post to grimm over 1500 characters without `+"`--summary`"+` is refused.
   `+"```sh"+`
   %[7]s post --to %[11]s --kind result --summary "<one line: the outcome>" --artifact <path>[@<commit>] - <<'EOF'
   <full findings>
   EOF
   `+"```"+`
+%[13]s
 - If the human states a standing preference ("from now on", "always"), tell the manager on the bus (`+"`--to grimm`"+`): it records standing rules for every agent. `+"`%[8]s directive list`"+` shows them.
 
 ## Rules
@@ -320,7 +305,7 @@ One exception: in desk, land your own `+"`work/YYYY-MM-DD-*`"+` notes on desk ma
 ## Your assignment
 %[9]s
 
-Do your assignment thoroughly in your working directory and post your result once on the bus as above. Posting a plan to the bus is optional—only use the bus to hand off to a peer, ask a question, report a blocker, or post your result. Do not write your result out again: your final reply can be one line (for example "Posted my result as bus #N.").`,
+Do your assignment thoroughly in your working directory and post your result once on the bus as above. Posting a plan or coordinating with peers on the bus is optional — only post when it helps, and use `+"`--kind question`"+` or `+"`--kind blocker`"+` if you are stuck. Do not write your result out again: your final reply can be one line (for example "Posted my result as bus #N.").`,
 		name, role, s.Repo, s.Branch, peerList, bullets(directives), busCmd, ctlCmd, strings.TrimSpace(task),
 		hiredBy, resultTo, readsIt, askLine, agentsRule, team)
 }

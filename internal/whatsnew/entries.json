@@ -1,13 +1,5 @@
 [
   {
-    "id": "grimm-question-blocker-routing",
-    "released": "2026-11-29",
-    "title": "Grimm worker questions and blockers arrive immediately inline",
-    "summary": "Worker question and blocker bus posts now wake Grimm at once without waiting for the update debounce and appear un-folded right in your Grimm chat thread, with blockers highlighted in red. Handoffs now require a specific worker (--to <worker>), broadcast chat to all wakes nobody, and worker plan posts to the bus are now optional.",
-    "media": "grimm-question-blocker-routing.png",
-    "mediaAlt": "A local Grimm session on build-box for billing-sync showing an inline Question notice from athena and a red-highlighted inline Blocker notice from hermes in the chat thread above an immediate Update pill, beside the Team and Updates panels listing both workers and their question and blocker posts."
-  },
-  {
     "id": "grimm-worker-trees",
     "released": "2026-11-29",
     "title": "Grimm worker trees: workers that hire their own sub-workers",

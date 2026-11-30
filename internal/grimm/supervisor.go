@@ -902,12 +902,11 @@ type liveWorker struct {
 // keptKinds are bus kinds whose news always reaches the manager, even from an archived worker.
 var keptKinds = []string{"result", "question", "blocker"}
 
-// urgentKinds wake the manager immediately (skipping updateDebounce) and appear inline in the thread.
+// urgentKinds are bus kinds that wake their recipient immediately, without waiting for debounce.
 var urgentKinds = []string{"question", "blocker"}
 
-func isUrgentKind(kind string) bool {
-	return slices.Contains(urgentKinds, kind)
-}
+// urgentKind reports whether a bus post of kind wakes its recipient without debounce.
+func urgentKind(kind string) bool { return slices.Contains(urgentKinds, kind) }
 
 func (s *Service) reconcileWorkers(ctx context.Context, tx pgx.Tx, sess Session) (bool, error) {
 	rows, err := tx.Query(ctx, `SELECT w.name, w.role, w.provider, w.model, w.status, w.agent_id, w.command_id::text,
@@ -1199,11 +1198,11 @@ func (s *Service) flushWorkerUpdates(ctx context.Context, tx pgx.Tx, sess Sessio
 		return false, 0, err
 	}
 	var pending int
-	var newest *time.Time
 	var urgent bool
-	if err := tx.QueryRow(ctx, `SELECT count(*), max(created_at), coalesce(bool_or(kind = ANY($3)), false)
+	var newest *time.Time
+	if err := tx.QueryRow(ctx, `SELECT count(*), coalesce(bool_or(kind = ANY($3)), false), max(created_at)
 		FROM grimm_wakeups WHERE session_id = $1 AND recipient = $2 AND delivered_at IS NULL AND wakes_manager`,
-		sess.ID, name, urgentKinds).Scan(&pending, &newest, &urgent); err != nil {
+		sess.ID, name, urgentKinds).Scan(&pending, &urgent, &newest); err != nil {
 		return false, 0, err
 	}
 	if pending == 0 || newest == nil {
@@ -1277,14 +1276,15 @@ func (s *Service) flushWorkerUpdates(ctx context.Context, tx pgx.Tx, sess Sessio
 }
 
 // flushManagerUpdates wakes an idle manager with its pending news, once it has settled for
-// updateDebounceFor(manager.Provider), in one "[Grimm update]" message.
+// updateDebounceFor(manager.Provider) (or immediately for urgentKinds such as question/blocker),
+// in one "[Grimm update]" message.
 func (s *Service) flushManagerUpdates(ctx context.Context, tx pgx.Tx, sess Session) (bool, time.Duration, error) {
 	var pending int
-	var newest *time.Time
 	var urgent bool
-	if err := tx.QueryRow(ctx, `SELECT count(*), max(created_at), coalesce(bool_or(kind = ANY($2)), false)
+	var newest *time.Time
+	if err := tx.QueryRow(ctx, `SELECT count(*), coalesce(bool_or(kind = ANY($2)), false), max(created_at)
 		FROM grimm_wakeups WHERE session_id = $1 AND recipient = '' AND delivered_at IS NULL AND wakes_manager`,
-		sess.ID, urgentKinds).Scan(&pending, &newest, &urgent); err != nil {
+		sess.ID, urgentKinds).Scan(&pending, &urgent, &newest); err != nil {
 		return false, 0, err
 	}
 	if pending == 0 || newest == nil {

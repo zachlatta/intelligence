@@ -64,7 +64,7 @@ class IntelligenceAppTest {
     @Test
     fun activeConversationTrackerTracksMultipleActivities() {
         ActiveConversationTracker.setVisible("main", "grimm-1")
-        ActiveConversationTracker.setVisible("bubble-a", "grimm-2")
+        ActiveConversationTracker.setVisible("main-2", "grimm-2")
 
         assertTrue(ActiveConversationTracker.isConversationVisible("grimm-1"))
         assertTrue(ActiveConversationTracker.isConversationVisible("grimm-2"))
@@ -74,7 +74,7 @@ class IntelligenceAppTest {
         assertFalse(ActiveConversationTracker.isConversationVisible("grimm-1"))
         assertTrue(ActiveConversationTracker.isConversationVisible("grimm-2"))
 
-        ActiveConversationTracker.clearVisible("bubble-a")
+        ActiveConversationTracker.clearVisible("main-2")
         assertFalse(ActiveConversationTracker.isConversationVisible("grimm-2"))
     }
 
@@ -123,10 +123,23 @@ class IntelligenceAppTest {
     }
 
     @Test
-    fun testNotificationsStayOutOfTheLauncher() {
-        assertTrue(BubbleNotificationManager.excludeFromLauncher("test"))
-        assertFalse(BubbleNotificationManager.excludeFromLauncher("grimm_reply"))
-        assertFalse(BubbleNotificationManager.excludeFromLauncher(""))
+    fun conversationNotificationIdsAreStableAndClearOfTheServiceNotification() {
+        val a = ConversationNotifier.notificationIdFor("grimm-abc")
+        assertEquals(a, ConversationNotifier.notificationIdFor("grimm-abc"))
+        assertTrue(a >= 2000)
+        assertTrue(a != ConversationNotifier.SERVICE_NOTIFICATION_ID)
+        assertTrue(a != ConversationNotifier.notificationIdFor("workflow-abc"))
+    }
+
+    @Test
+    fun conversationNotificationTitlePrefersConversationTitle() {
+        val ev = NotificationEvent(
+            id = 1, kind = "grimm_reply", conversationId = "grimm-abc",
+            conversationTitle = "Billing fix", title = "Grimm · Billing fix", body = "Tests pass.",
+            url = "/grimm/abc", tag = "",
+        )
+        assertEquals("Billing fix", ConversationNotifier.titleFor(ev))
+        assertEquals("Grimm · Billing fix", ConversationNotifier.titleFor(ev.copy(conversationTitle = " ")))
     }
 
     @Test

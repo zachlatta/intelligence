@@ -6,7 +6,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Tracks currently foregrounded conversations (in MainActivity or BubbleActivity)
+ * Tracks currently foregrounded conversations (in MainActivity), so a chat already on screen is not notified again,
  * and publishes live SSE stream connection state for the UI.
  */
 object ActiveConversationTracker {

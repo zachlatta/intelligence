@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -607,15 +608,14 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 		kind = "chat"
 	}
 	switch kind {
-	case "chat", "handoff", "question", "blocker", "result":
+	case "chat", "handoff", "result", "question", "blocker":
 	default:
 		return "", badRequest("--kind is chat, handoff, question, blocker or result")
 	}
-	if kind == "handoff" && (to == "all" || to == ManagerName) {
-		return "", badRequest("--kind handoff needs --to <worker> (use --kind result, question or blocker for grimm, or --kind chat for all)")
+	if kind == "handoff" && (to == ManagerName || to == "all") {
+		return "", badRequest("--kind handoff needs --to <worker>, not %s", to)
 	}
-	wakesManager := to == ManagerName || (to == "all" && isUrgentKind(kind) && sender != ManagerName)
-	d, err := busPostData(wakesManager, summary, artifacts, body)
+	d, err := busPostData(to, kind, summary, artifacts, body)
 	if err != nil {
 		return "", err
 	}
@@ -631,13 +631,9 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 	out := fmt.Sprintf("posted #%d to %s", seq, to)
 	switch to {
 	case "all":
-		if isUrgentKind(kind) && sender != ManagerName {
+		if sender != ManagerName && urgentKind(kind) {
 			if err := s.wakeKind(ctx, tx, sess, sender, kind, sender+" → all ("+kind+")",
-				wakeDetail(seq, sender, to, kind, body, d)); err != nil {
-				return "", err
-			}
-			if _, err := s.threadRow(ctx, tx, sess, "notice", sender,
-				urgentThreadNotice(seq, sender, kind, body, d), urgentNoticeData(seq, sender, kind)); err != nil {
+				wakeDetailTo(seq, sender, "all", kind, body, d)); err != nil {
 				return "", err
 			}
 		}
@@ -648,14 +644,8 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 			}
 		}
 		if err := s.wakeKind(ctx, tx, sess, sender, kind, sender+" → grimm ("+kind+")",
-			wakeDetail(seq, sender, to, kind, body, d)); err != nil {
+			wakeDetail(seq, sender, kind, body, d)); err != nil {
 			return "", err
-		}
-		if isUrgentKind(kind) && sender != ManagerName {
-			if _, err := s.threadRow(ctx, tx, sess, "notice", sender,
-				urgentThreadNotice(seq, sender, kind, body, d), urgentNoticeData(seq, sender, kind)); err != nil {
-				return "", err
-			}
 		}
 	default:
 		w, err := worker(ctx, tx, sess.ID, to)
@@ -666,7 +656,7 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 			return "", badRequest("that is you")
 		}
 		// a sub-worker's result, question or blocker to an ancestor is news for it, batched like the manager's
-		if sender != ManagerName && (kind == "result" || isUrgentKind(kind)) {
+		if sender != ManagerName && slices.Contains(keptKinds, kind) {
 			up, err := isDescendant(ctx, tx, sess.ID, w.Name, sender)
 			if err != nil {
 				return "", err
@@ -717,31 +707,31 @@ func (s *Service) wakeTo(ctx context.Context, tx pgx.Tx, sess Session, recipient
 }
 
 // postUp queues a sub-worker's result, question or blocker for its ancestor w: it wakes w with its
-// other sub-workers' news once w is idle (immediately without debounce for question/blocker). A
-// result means the sender's turn end is not news again; a question or blocker also folds a line
-// into the manager's next update.
+// other sub-workers' news once w is idle (immediately for question/blocker). A result means the
+// sender's turn end is not news again; a question or blocker also folds a line into the manager's
+// next update.
 func (s *Service) postUp(ctx context.Context, tx pgx.Tx, sess Session, sender string, w Worker, kind, body string, d busData, seq int64) (string, error) {
 	if kind == "result" {
 		if _, err := tx.Exec(ctx, `UPDATE grimm_workers SET result_posted = true WHERE session_id = $1 AND name = $2`, sess.ID, sender); err != nil {
 			return "", err
 		}
 	}
-	detail := wakeDetail(seq, sender, "", kind, body, d)
+	detail := wakeDetail(seq, sender, kind, body, d)
 	if err := s.wakeTo(ctx, tx, sess, w.Name, sender, kind, sender+" → "+w.Name+" ("+kind+")", detail); err != nil {
 		return "", err
 	}
-	if isUrgentKind(kind) {
+	if urgentKind(kind) {
 		line := d.Summary
 		if line == "" {
 			line = cut(oneLine(body), 200)
 		}
 		summary := sender + " asked " + w.Name
-		detailLine := fmt.Sprintf("Sub-worker %s asked its parent %s (bus #%d): %s", sender, w.Name, seq, line)
+		folded := fmt.Sprintf("Sub-worker %s asked its parent %s (bus #%d): %s", sender, w.Name, seq, line)
 		if kind == "blocker" {
-			summary = sender + " blocked (reported to " + w.Name + ")"
-			detailLine = fmt.Sprintf("Sub-worker %s reported a blocker to its parent %s (bus #%d): %s", sender, w.Name, seq, line)
+			summary = sender + " blocked (" + w.Name + ")"
+			folded = fmt.Sprintf("Sub-worker %s flagged a blocker to its parent %s (bus #%d): %s", sender, w.Name, seq, line)
 		}
-		if err := s.foldUpdate(ctx, tx, sess, fmt.Sprintf("ask:%d", seq), summary, detailLine); err != nil {
+		if err := s.foldUpdate(ctx, tx, sess, fmt.Sprintf("ask:%d", seq), summary, folded); err != nil {
 			return "", err
 		}
 	}
