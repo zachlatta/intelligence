@@ -68,7 +68,8 @@ export function installDom(options?: { url?: string; html?: string }): DomEnv {
     });
   }
 
-  // Also save fetch, performance, URL, FileReader, Date.now if tests override them.
+  // Globals tests may override (and the window.* namespaces scripts publish), restored on cleanup;
+  // URL.createObjectURL, URL.revokeObjectURL and Date.now are restored below.
   const extraKeys = ["fetch", "performance", "FileReader", "WebSocket", "AudioContext", "imageAttachments", "dictation", "modelGroups"] as const;
   for (const key of extraKeys) {
     saved.set(key, Object.getOwnPropertyDescriptor(g, key));

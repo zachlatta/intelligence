@@ -22,7 +22,7 @@ async function runInZone(zone: string): Promise<[string, string][]> {
 
   try {
     Object.defineProperty(dom.document, "readyState", { configurable: true, value: "complete" });
-    await loadTSModule("localtime.ts");
+    loadTSModule("localtime.ts");
 
     const ids = ["t0", "t1", "t2", "t3", "t4", "t5"];
     return ids.map((id) => {

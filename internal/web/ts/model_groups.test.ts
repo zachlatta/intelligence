@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import { describe, expect, test } from "bun:test";
-import { installDom, tick } from "./testutil/dom.ts";
+import { installDom, loadWebScript, tick } from "./testutil/dom.ts";
 
 const modelGroupsPath = fileURLToPath(new URL("../model-groups.js", import.meta.url));
 const modelGroupsSrc = readFileSync(modelGroupsPath, "utf8");
@@ -38,7 +38,7 @@ describe("model-groups.js", () => {
             pending.push(resolve as (res: { ok: boolean; json: () => Promise<unknown> }) => void);
           });
 
-        (new Function(modelGroupsSrc) as () => void)();
+        loadWebScript("model-groups.js");
 
         const create = dom.document.querySelector("[data-new]") as unknown as HTMLButtonElement;
         expect(create.disabled).toBe(true);

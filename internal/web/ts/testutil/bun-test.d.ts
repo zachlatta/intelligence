@@ -1,5 +1,5 @@
 // Minimal ambient declarations for Bun's built-in test runner and Node built-ins used by
-// internal/web/ts/*.test.ts so tsconfig.strict.json can type-check tests without adding @types/*
+// internal/web/ts/*.test.ts, so tsconfig.strict.json can type-check tests without adding @types/*
 // dependencies to package.json.
 declare module "bun:test" {
   export function describe(name: string, fn: () => void): void;
@@ -37,11 +37,6 @@ declare module "node:fs" {
   export function readFileSync(path: string, encoding: "utf8"): string;
 }
 
-declare module "node:path" {
-  export function join(...paths: string[]): string;
-  export function resolve(...paths: string[]): string;
-}
-
 declare module "node:url" {
   export function fileURLToPath(url: string | URL): string;
 }
@@ -49,7 +44,6 @@ declare module "node:url" {
 declare module "node:vm" {
   export function createContext(contextObject?: Record<string, unknown>): Record<string, unknown>;
   export function runInContext(code: string, contextObject: Record<string, unknown>): unknown;
-  export function runInThisContext(code: string): unknown;
 }
 
 declare const process: {
@@ -60,8 +54,4 @@ declare const Bun: {
   Transpiler: new (opts?: { loader?: "ts" | "tsx" | "js" | "jsx" }) => {
     transformSync(code: string): string;
   };
-  spawnSync(
-    cmd: string[],
-    opts?: { cwd?: string; env?: Record<string, string | undefined>; stdout?: "pipe"; stderr?: "pipe" },
-  ): { exitCode: number; stdout: { toString(): string }; stderr: { toString(): string } };
 };

@@ -45,7 +45,7 @@ beforeEach(async () => {
     log.push(`click ${sendBtn.id}`);
   });
 
-  await loadTSModule("submitkeys.ts");
+  loadTSModule("submitkeys.ts");
 });
 
 afterEach(async () => {

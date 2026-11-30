@@ -40,7 +40,7 @@ async function runForPlatform(platform: "MacIntel" | "Linux x86_64"): Promise<vo
       },
     });
 
-    await loadTSModule("nav.ts");
+    loadTSModule("nav.ts");
 
     const isMac = /Mac/i.test(platform);
     const fireKey = (target: EventTarget, opts: KeyboardEventInit): boolean => {
