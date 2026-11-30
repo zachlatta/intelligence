@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { GrimmRunsAPI } from "../grimm/types.ts";
 import { installDom, loadWebScript, type DomEnv } from "./dom.ts";
@@ -64,10 +64,22 @@ const VOID_TAGS = new Set(["input"]);
 
 let grimmIds: [string, string][] | null = null;
 
-/** Every element id grimm.ts looks up, with the tag its lookup's type implies (div otherwise). */
+/** grimm.ts and the surface modules it is split into (grimm/*.ts), tests left out. */
+function grimmSources(): string {
+  const dir = fileURLToPath(new URL("../grimm/", import.meta.url));
+  const files = readdirSync(dir)
+    .filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts") && !f.endsWith(".d.ts"))
+    .sort()
+    .map((f) => dir + f);
+  return [fileURLToPath(new URL("../grimm.ts", import.meta.url)), ...files]
+    .map((p) => readFileSync(p, "utf8"))
+    .join("\n");
+}
+
+/** Every element id Grimm's scripts look up, with the tag its lookup's type implies (div otherwise). */
 function grimmPageIds(): [string, string][] {
   if (grimmIds) return grimmIds;
-  const src = readFileSync(fileURLToPath(new URL("../grimm.ts", import.meta.url)), "utf8");
+  const src = grimmSources();
   const tags = new Map<string, string>();
   for (const m of src.matchAll(/"#([a-z][\w-]*)"/g)) {
     const id = m[1];
