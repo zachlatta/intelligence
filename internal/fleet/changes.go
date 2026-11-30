@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -91,11 +92,12 @@ func (c *Changes) Run(ctx context.Context) {
 }
 
 func (c *Changes) listen(ctx context.Context) error {
-	pc, err := c.p.Acquire(ctx)
+	// A connection of its own, with the pool's settings: taking one of the pool's would leave the
+	// pool a cold backend to replace its warm one with.
+	conn, err := pgx.ConnectConfig(ctx, c.p.Config().ConnConfig)
 	if err != nil {
 		return err
 	}
-	conn := pc.Hijack() // held for good, so it leaves the pool
 	defer conn.Close(context.Background())
 	if _, err := conn.Exec(ctx, "LISTEN "+channel); err != nil {
 		return err

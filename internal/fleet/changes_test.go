@@ -79,6 +79,34 @@ func TestChangesWakeTheirTopicsSubscribersOnEveryInstance(t *testing.T) {
 	woken(t, done, "a command's waiter")
 }
 
+// Run listens on a connection of its own, not one taken from the pool: a pooled backend has its
+// catalog and plans warm for the queries the pool runs, and taking it would leave the pool to open
+// a cold one in its place.
+func TestChangesListenWithoutTakingAPooledConnection(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	var pid int32
+	if err := d.Owner.QueryRow(t.Context(), `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	if idle := d.Owner.Stat().IdleConns(); idle < 1 {
+		t.Fatalf("pool has %d idle connections after a query, want its warm one", idle)
+	}
+	before := d.Owner.Stat().TotalConns()
+	c := changes(t, d.Owner)
+	c.Ready(t.Context())
+	if got := d.Owner.Stat().TotalConns(); got != before {
+		t.Errorf("pool has %d connections once Run listens, want the %d it had", got, before)
+	}
+	var listening int64
+	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid = $1 AND query LIKE 'LISTEN%'`, pid).Scan(&listening); err != nil {
+		t.Fatal(err)
+	}
+	if listening != 0 {
+		t.Errorf("Run listens on the pool's warm backend %d", pid)
+	}
+}
+
 func TestChangesWakeEveryoneWhenTheyStartListening(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)

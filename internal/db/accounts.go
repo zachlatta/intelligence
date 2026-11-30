@@ -3,11 +3,14 @@ package db
 import (
 	"context"
 	"crypto/hmac"
+	"crypto/pbkdf2"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -78,7 +81,9 @@ type Querier interface {
 }
 
 // Ensure creates role, or brings it up to date: its password, its settings, its membership.
-// Within a transaction it is undone with it.
+// Within a transaction it is undone with it. It leaves the role's attributes and password alone
+// when they are already right and it can tell (it can read pg_authid): rewriting a role's
+// pg_authid row, a catalog every database shares, clears every cached plan on the cluster.
 func (a *AccountRoles) Ensure(ctx context.Context, q Querier, role string) error {
 	ro := a.readonly.Config().ConnConfig.User
 	if role == "" || ro == "" {
@@ -98,17 +103,89 @@ func (a *AccountRoles) Ensure(ctx context.Context, q Querier, role string) error
 		return err
 	}
 	r := pgx.Identifier{role}.Sanitize()
-	for _, s := range []string{
+	stmts := []string{
 		set,
+		// Setting a role's setting to the value it has, or granting a membership it has, changes
+		// nothing that clears plans.
 		"ALTER ROLE " + r + " SET default_transaction_read_only = on",
 		"ALTER ROLE " + r + " SET statement_timeout = '10s'",
 		"GRANT " + pgx.Identifier{ro}.Sanitize() + " TO " + r,
-	} {
+	}
+	if exists {
+		current, err := a.roleIsCurrent(ctx, q, role)
+		if err != nil {
+			return err
+		}
+		if current {
+			stmts = stmts[1:]
+		}
+	}
+	for _, s := range stmts {
 		if _, err := q.Exec(ctx, s); err != nil {
 			return fmt.Errorf("account role %s: %w", role, err)
 		}
 	}
 	return nil
+}
+
+// roleIsCurrent reports whether role already has the attributes Ensure gives it and its password.
+// Reading that takes pg_authid, which only a superuser may read; without it, it reports false.
+func (a *AccountRoles) roleIsCurrent(ctx context.Context, q Querier, role string) (bool, error) {
+	var readable bool
+	if err := q.QueryRow(ctx, "SELECT has_table_privilege('pg_catalog.pg_authid', 'SELECT')").Scan(&readable); err != nil || !readable {
+		return false, err
+	}
+	var attrs bool
+	var secret string
+	if err := q.QueryRow(ctx, `SELECT rolcanlogin AND NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole
+			AND rolinherit AND NOT rolbypassrls AND NOT rolreplication, coalesce(rolpassword, '')
+		FROM pg_authid WHERE rolname = $1`, role).Scan(&attrs, &secret); err != nil {
+		return false, err
+	}
+	return attrs && scramSecretMatches(secret, a.password(role)), nil
+}
+
+// scramSecretMatches reports whether secret, a SCRAM-SHA-256 verifier as Postgres stores it
+// ("SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>", RFC 5803), is password's. The
+// password must be ASCII (SASLprep leaves it as it is): the derived ones are hex.
+func scramSecretMatches(secret, password string) bool {
+	rest, ok := strings.CutPrefix(secret, "SCRAM-SHA-256$")
+	if !ok {
+		return false
+	}
+	params, keys, ok := strings.Cut(rest, "$")
+	if !ok {
+		return false
+	}
+	iterText, saltText, ok := strings.Cut(params, ":")
+	if !ok {
+		return false
+	}
+	storedText, serverText, ok := strings.Cut(keys, ":")
+	if !ok {
+		return false
+	}
+	iterations, err := strconv.Atoi(iterText)
+	if err != nil || iterations < 1 {
+		return false
+	}
+	salt, err1 := base64.StdEncoding.DecodeString(saltText)
+	stored, err2 := base64.StdEncoding.DecodeString(storedText)
+	server, err3 := base64.StdEncoding.DecodeString(serverText)
+	if err1 != nil || err2 != nil || err3 != nil {
+		return false
+	}
+	salted, err := pbkdf2.Key(sha256.New, password, salt, iterations, sha256.Size)
+	if err != nil {
+		return false
+	}
+	mac := func(key []byte, msg string) []byte {
+		m := hmac.New(sha256.New, key)
+		m.Write([]byte(msg))
+		return m.Sum(nil)
+	}
+	clientKey := sha256.Sum256(mac(salted, "Client Key"))
+	return hmac.Equal(clientKey[:], stored) && hmac.Equal(mac(salted, "Server Key"), server)
 }
 
 // Pool is role's read pool, made (and the role brought up to date) the first time it is asked for.

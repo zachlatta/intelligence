@@ -246,6 +246,94 @@ func TestAccountRolesAreIdempotentAndFollowTheReadonlyPassword(t *testing.T) {
 	}
 }
 
+// Ensure leaves a role that is already as it should be untouched: any change to a role's
+// pg_authid row (a catalog every database shares) clears the cached plans of every backend on the
+// cluster, and Ensure runs for each account made and each server that reads as one. A role that
+// has drifted is still brought back.
+func TestEnsureChangesARoleOnlyWhenItDiffers(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	roles, _, _ := twoAccounts(t, d)
+	role, _ := roles.RoleName(1)
+	version := func() string {
+		t.Helper()
+		var v string
+		if err := d.Owner.QueryRow(ctx, `SELECT xmin::text FROM pg_authid WHERE rolname = $1`, role).Scan(&v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	before := version()
+	if err := roles.Ensure(ctx, d.Owner, role); err != nil {
+		t.Fatal(err)
+	}
+	if after := version(); after != before {
+		t.Errorf("Ensure rewrote an up-to-date role (pg_authid xmin %s -> %s)", before, after)
+	}
+
+	for _, drift := range []string{"NOLOGIN", "PASSWORD 'not-the-derived-one'", "CREATEDB", "NOINHERIT"} {
+		if _, err := d.Owner.Exec(ctx, "ALTER ROLE "+pgx.Identifier{role}.Sanitize()+" "+drift); err != nil {
+			t.Fatal(err)
+		}
+		if err := roles.Ensure(ctx, d.Owner, role); err != nil {
+			t.Fatal(err)
+		}
+		var ok bool
+		if err := d.Owner.QueryRow(ctx, `SELECT rolcanlogin AND rolinherit AND NOT rolcreatedb FROM pg_authid WHERE rolname = $1`, role).Scan(&ok); err != nil || !ok {
+			t.Fatalf("after %s, Ensure left the role's attributes wrong: %v, %v", drift, ok, err)
+		}
+		fresh := db.NewAccountRoles(d.Owner, d.Readonly)
+		p, err := fresh.Pool(ctx, role)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings1(t, p, "SELECT username FROM accounts"); len(got) != 1 || got[0] != "ann" {
+			t.Errorf("after %s and Ensure, the role reads %v", drift, got)
+		}
+		fresh.Close()
+	}
+}
+
+// The SCRAM check matches the verifier Postgres stores for exactly that password, and nothing
+// that is not a well-formed SCRAM-SHA-256 verifier.
+func TestScramSecretMatchesOnlyItsPassword(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	var secret string
+	if err := d.Owner.QueryRow(ctx, `SELECT format('CREATE ROLE %I PASSWORD %L', $1::text, 'pencil')`, d.Role+"_scram").Scan(&secret); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Owner.Exec(ctx, secret); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Owner.Exec(context.Background(), "DROP ROLE "+pgx.Identifier{d.Role + "_scram"}.Sanitize()) })
+	if err := d.Owner.QueryRow(ctx, `SELECT rolpassword FROM pg_authid WHERE rolname = $1`, d.Role+"_scram").Scan(&secret); err != nil {
+		t.Fatal(err)
+	}
+	if !db.ScramSecretMatches(secret, "pencil") {
+		t.Errorf("the verifier Postgres made for pencil does not match it: %s", secret)
+	}
+	params, keys, _ := strings.Cut(strings.TrimPrefix(secret, "SCRAM-SHA-256$"), "$")
+	iterations, salt, _ := strings.Cut(params, ":")
+	stored, server, _ := strings.Cut(keys, ":")
+	for _, bad := range []struct{ secret, password string }{
+		{secret, "pen"},
+		{"", "pencil"},
+		{"md5" + strings.Repeat("0", 32), "pencil"},
+		{"SCRAM-SHA-256$" + params, "pencil"},
+		{"SCRAM-SHA-256$" + iterations + "$" + keys, "pencil"},
+		{"SCRAM-SHA-256$" + params + "$" + stored, "pencil"},
+		{"SCRAM-SHA-256$0:" + salt + "$" + keys, "pencil"},
+		{"SCRAM-SHA-256$x:" + salt + "$" + keys, "pencil"},
+		{"SCRAM-SHA-256$" + iterations + ":!$" + keys, "pencil"},
+		{"SCRAM-SHA-256$" + params + "$" + server + ":" + stored, "pencil"},
+	} {
+		if db.ScramSecretMatches(bad.secret, bad.password) {
+			t.Errorf("%q matches %q", bad.secret, bad.password)
+		}
+	}
+}
+
 func TestContractFailsForATableWithoutRowLevelSecurity(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)

@@ -285,6 +285,10 @@ func (s *slot) resetConnection(ctx context.Context) (*pgx.Conn, error) {
 		return nil, err
 	}
 	cfg.RuntimeParams["application_name"] = resetApplicationName
+	// Set once for the session, never changed: changing session_replication_role clears the
+	// backend's plan cache, and the inspect query is costly to plan. Replica skips FK triggers.
+	cfg.RuntimeParams["session_replication_role"] = "replica"
+	cfg.RuntimeParams["plan_cache_mode"] = "force_generic_plan"
 	c, err := pgx.ConnectConfig(ctx, cfg)
 	if err != nil {
 		return nil, err
@@ -1019,11 +1023,10 @@ func (sp *slotPool) ensureSchemaInfo(ctx context.Context) error {
 // resetSlot verifies the slot's schema/role/seed fingerprint and discovers dirty tables,
 // sequences, and tampered account roles in a single prepared query on the slot's reset
 // connection, while the pools' session GUCs are reset on their own backends. It then deletes every
-// row of every dirty table with session_replication_role = replica, which skips FK triggers:
-// deleting accounts otherwise runs a cascade query per referencing table (58) and row. Skipping
-// them cannot strand a row, because every table holding rows is dirty and emptied whole, and a
-// seeded table that a test changed fails the fingerprint first. Changing that GUC clears the plan
-// cache of the reset backend only; the pools' backends, which the next test uses, stay warm.
+// row of every dirty table there, where session_replication_role is replica, which skips FK
+// triggers: deleting accounts otherwise runs a cascade query per referencing table (58) and row.
+// Skipping them cannot strand a row, because every table holding rows is dirty and emptied whole,
+// and a seeded table that a test changed fails the fingerprint first.
 // Intact account roles and their cached pools are retained across resets to keep backends warm.
 // Returns true if the slot is clean and safe to reuse.
 func (sp *slotPool) resetSlot(ctx context.Context, s *slot) bool {
@@ -1122,8 +1125,7 @@ func resetPoolSessionGUCs(ctx context.Context, p *pgxpool.Pool) bool {
 
 func execDeleteBatch(ctx context.Context, conn *pgx.Conn, dirtyTables, dirtySeqs []string) bool {
 	batch := &pgx.Batch{}
-	batch.Queue("BEGIN")
-	batch.Queue("SET LOCAL session_replication_role = replica")
+	batch.Queue("BEGIN") // on the reset connection, where session_replication_role is replica
 	for _, tbl := range dirtyTables {
 		batch.Queue("DELETE FROM " + pgx.Identifier{"public", tbl}.Sanitize())
 	}
