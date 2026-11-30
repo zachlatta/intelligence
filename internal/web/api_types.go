@@ -166,6 +166,29 @@ type grimmStreamWorkflowRunsEvent struct {
 	Items []json.RawMessage `json:"items" tstype:"GrimmWorkflowItem[] | null"`
 }
 
+type grimmStreamDevboxProposalsEvent struct {
+	Items []json.RawMessage `json:"items" tstype:"DevboxProposal[] | null"`
+}
+
+type approveDevboxProposalRequest struct {
+	IdleTimeoutMin  *int     `json:"idleTimeoutMin,omitempty"`
+	HardLifetimeMin *int     `json:"hardLifetimeMin,omitempty"`
+	SpendCapUSD     *float64 `json:"spendCapUsd,omitempty"`
+}
+
+type approveDevboxProposalResponse struct {
+	ProposalID         string  `json:"proposalId"`
+	DevboxID           string  `json:"devboxId"`
+	HostName           string  `json:"hostName"`
+	Provider           string  `json:"provider"`
+	ProviderInstanceID string  `json:"providerInstanceId"`
+	State              string  `json:"state"`
+	HourlyUSD          float64 `json:"hourlyUsd"`
+	IdleTimeoutMin     int     `json:"idleTimeoutMin"`
+	HardLifetimeMin    int     `json:"hardLifetimeMin"`
+	SpendCapUSD        float64 `json:"spendCapUsd"`
+}
+
 type grimmStreamHostResourcesEvent struct {
 	Host string `json:"host"`
 }

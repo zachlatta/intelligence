@@ -680,6 +680,8 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 		defer stopAgents()
 		hostResWake, stopHostRes := a.changes.Subscribe(fleet.HostResourcesTopic(host))
 		defer stopHostRes()
+		devboxWake, stopDevbox := a.changes.Subscribe(fleet.DevboxTopic(v.acct.ID))
+		defer stopDevbox()
 		transcripts := make(chan struct{}, 1)
 		wfRuns := make(chan struct{}, 1)
 		hostResAny := make(chan struct{}, 1)
@@ -752,7 +754,7 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 			return formatGrimmCursor(lastMsg, lastEpoch, lastSeq, lastBus, lastEvent)
 		}
 
-		var lastState, lastWFRuns, lastHosts, lastManagerState string
+		var lastState, lastWFRuns, lastDevboxProps, lastHosts, lastManagerState string
 		var quota []json.RawMessage
 		var quotaAt time.Time
 		var quotaHasHostErr bool
@@ -967,6 +969,9 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 			if err := grimmSendWorkflowRuns(ctx, v.pool, w, flusher, id, cursorID(), &lastWFRuns); err != nil {
 				return err
 			}
+			if err := grimmSendDevboxProposals(ctx, v.pool, w, flusher, cursorID(), &lastDevboxProps); err != nil {
+				return err
+			}
 			if withHosts {
 				if err := grimmSendHosts(ctx, v.pool, w, flusher, managerHost, hostCounts, a.workflowLimits(), &lastHosts); err != nil {
 					return err
@@ -1011,6 +1016,11 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 					return
 				}
 				if err := grimmSendHosts(ctx, v.pool, w, flusher, managerHost, hostCounts, a.workflowLimits(), &lastHosts); err != nil {
+					return
+				}
+				continue
+			case <-devboxWake:
+				if err := grimmSendDevboxProposals(ctx, v.pool, w, flusher, cursorID(), &lastDevboxProps); err != nil {
 					return
 				}
 				continue

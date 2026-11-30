@@ -4,6 +4,8 @@
 import { fetchJSON } from "./client";
 import { openSSEStream, type SSEEventHandlers, type SSEStream } from "./sse";
 import type {
+  ApproveDevboxProposalRequest,
+  ApproveDevboxProposalResponse,
   DecideProposalRequest,
   DecideProposalResponse,
   GrimmArchiveSessionRequest,
@@ -217,12 +219,34 @@ export async function submitWorkflowRunSecrets(runId: string, req: SubmitRunSecr
   );
 }
 
+export function approveDevboxProposal(
+  proposalId: string,
+  req: ApproveDevboxProposalRequest = {},
+): Promise<ApproveDevboxProposalResponse> {
+  return fetchJSON<ApproveDevboxProposalResponse, ApproveDevboxProposalRequest>(
+    "POST",
+    `/api/devbox/proposals/${encodeURIComponent(proposalId)}/approve`,
+    req,
+    GRIMM_OPTS,
+  );
+}
+
+export async function denyDevboxProposal(proposalId: string): Promise<void> {
+  await fetchJSON<void, Record<string, never>>(
+    "POST",
+    `/api/devbox/proposals/${encodeURIComponent(proposalId)}/deny`,
+    {},
+    GRIMM_OPTS,
+  );
+}
+
 const GRIMM_SESSION_EVENTS = [
   "state",
   "thread",
   "bus",
   "activity",
   "workflow_runs",
+  "devbox_proposals",
   "hosts",
   "host_resources",
 ] as const satisfies readonly (keyof GrimmSessionSSEEventMap)[];

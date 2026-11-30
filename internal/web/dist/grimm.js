@@ -1570,6 +1570,9 @@
       case "workflow_steer":
         node = window.grimmRuns && typeof window.grimmRuns.renderSteerCard === "function" ? window.grimmRuns.renderSteerCard(it) : el("div", "g-notice", esc(it.body));
         break;
+      case "devbox_proposal":
+        node = window.grimmRuns && typeof window.grimmRuns.renderDevboxCard === "function" ? window.grimmRuns.renderDevboxCard(it) : el("div", "g-notice", esc(it.body));
+        break;
       default:
         node = el("div", "g-notice" + (data.level === "error" ? " error" : ""), md(it.body));
     }
@@ -2579,6 +2582,7 @@
     "bus",
     "activity",
     "workflow_runs",
+    "devbox_proposals",
     "hosts",
     "host_resources"
   ];
@@ -5320,6 +5324,12 @@ ${d.text}`))
           if (window.grimmRuns)
             window.grimmRuns.update(runs);
           fleetSetRuns(runs);
+        },
+        devbox_proposals: (d, lastEventId) => {
+          track(lastEventId);
+          if (window.grimmRuns && typeof window.grimmRuns.updateDevboxProposals === "function") {
+            window.grimmRuns.updateDevboxProposals(d.items || []);
+          }
         },
         hosts: (d, lastEventId) => {
           track(lastEventId);

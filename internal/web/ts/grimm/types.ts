@@ -300,11 +300,51 @@ export interface GrimmFileRef {
   hash: string;
 }
 
+export interface DevboxSpec {
+  provider: string;
+  productId: string;
+  location: string;
+  cpus: number;
+  ramGiB: number;
+  diskGB: number;
+  hourlyUsd: number;
+  monthlyUsd: number;
+  bootEstMin: number;
+}
+
+export interface DevboxProposal {
+  id: string;
+  account_id?: number;
+  session_id?: string | null;
+  status: string;
+  effective_status: string;
+  provider: string;
+  spec_json: DevboxSpec;
+  hourly_usd: number;
+  est_hours: number;
+  est_total_usd: number;
+  idle_timeout_min: number;
+  hard_lifetime_min: number;
+  spend_cap_usd: number;
+  trigger_reason: string;
+  queued_run_ids?: string[] | null;
+  created_at: string;
+  expires_at: string;
+  decided_at?: string | null;
+  decided_by?: string;
+  devbox_id?: string | null;
+  devbox_host_name?: string;
+  devbox_state?: string;
+  devbox_error?: string;
+}
+
 export interface GrimmRunsAPI {
   renderCard: (it?: GrimmThreadItem | null) => HTMLDivElement;
   renderAskCard: (it?: GrimmThreadItem | null) => HTMLDivElement;
   renderAttachCard: (it?: GrimmThreadItem | null) => HTMLDivElement;
   renderSteerCard: (it?: GrimmThreadItem | null) => HTMLDivElement;
+  renderDevboxCard?: (it?: GrimmThreadItem | null) => HTMLDivElement;
+  updateDevboxProposals?: (items: DevboxProposal[]) => void;
   setMessageAttachments: (itemId: string, list: GrimmMessageAttachment[]) => void;
   syncMessageActions: (msgNode: HTMLElement | null, text?: string, itemId?: string) => void;
   findMentionedPending: (text?: string) => GrimmWorkflowItem[];

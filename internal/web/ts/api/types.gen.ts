@@ -2,6 +2,7 @@
 // DO NOT EDIT. Regenerate with `make gen-web-types`.
 
 import type {
+  DevboxProposal,
   GrimmBusMessage,
   GrimmDirective,
   GrimmHostsPayload,
@@ -198,6 +199,25 @@ export interface SubmitRunSecretsRequest {
   approve?: boolean;
 }
 
+export interface ApproveDevboxProposalRequest {
+  idleTimeoutMin?: number | null;
+  hardLifetimeMin?: number | null;
+  spendCapUsd?: number | null;
+}
+
+export interface ApproveDevboxProposalResponse {
+  proposalId: string;
+  devboxId: string;
+  hostName: string;
+  provider: string;
+  providerInstanceId: string;
+  state: string;
+  hourlyUsd: number;
+  idleTimeoutMin: number;
+  hardLifetimeMin: number;
+  spendCapUsd: number;
+}
+
 export interface GrimmThreadDelta {
   item_id: string;
   kind: string;
@@ -232,6 +252,10 @@ export interface GrimmStreamWorkflowRunsEvent {
   items: GrimmWorkflowItem[] | null;
 }
 
+export interface GrimmStreamDevboxProposalsEvent {
+  items: DevboxProposal[] | null;
+}
+
 export interface GrimmStreamHostResourcesEvent {
   host: string;
 }
@@ -247,6 +271,7 @@ export interface GrimmSessionSSEEventMap {
   bus: GrimmStreamBusEvent;
   activity: GrimmStreamActivityEvent;
   workflow_runs: GrimmStreamWorkflowRunsEvent;
+  devbox_proposals: GrimmStreamDevboxProposalsEvent;
   hosts: GrimmHostsPayload;
   host_resources: GrimmStreamHostResourcesEvent;
 }
@@ -257,6 +282,7 @@ export type GrimmSessionSSEEvent =
   | { type: "bus"; data: GrimmStreamBusEvent; lastEventId: string }
   | { type: "activity"; data: GrimmStreamActivityEvent; lastEventId: string }
   | { type: "workflow_runs"; data: GrimmStreamWorkflowRunsEvent; lastEventId: string }
+  | { type: "devbox_proposals"; data: GrimmStreamDevboxProposalsEvent; lastEventId: string }
   | { type: "hosts"; data: GrimmHostsPayload; lastEventId: string }
   | { type: "host_resources"; data: GrimmStreamHostResourcesEvent; lastEventId: string };
 

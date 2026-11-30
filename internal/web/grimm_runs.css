@@ -708,3 +708,20 @@
   .g-map-head { gap: .5rem; padding: .5rem .6rem; }
   .g-map-head .g-icon { margin-left: auto; }
 }
+
+/* Burst devbox human-only approval card (Grimm inline & Needs you tray) */
+.gw-devbox-card { border-left: 3px solid var(--orange); }
+.gw-devbox-cost { font-size: 12px; font-weight: 600; color: var(--fg); font-variant-numeric: tabular-nums; }
+.gw-devbox-meta { font-size: 12px; color: var(--fg-2); }
+.gw-devbox-caps { display: flex; flex-wrap: wrap; gap: .45rem; align-items: flex-end; margin: .15rem 0; }
+.gw-devbox-field { display: flex; flex-direction: column; gap: .15rem; font-size: 11.5px; color: var(--fg-2); }
+.gw-devbox-field input {
+  width: 5.5rem;
+  padding: .2rem .35rem;
+  border: 1px solid var(--line);
+  border-radius: var(--control-radius);
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}

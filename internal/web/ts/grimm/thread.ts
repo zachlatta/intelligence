@@ -142,6 +142,11 @@ export function renderItem(it: GrimmThreadItem, isLast: boolean): HTMLElement {
         ? window.grimmRuns.renderSteerCard(it)
         : el("div", "g-notice", esc(it.body));
       break;
+    case "devbox_proposal":
+      node = window.grimmRuns && typeof window.grimmRuns.renderDevboxCard === "function"
+        ? window.grimmRuns.renderDevboxCard(it)
+        : el("div", "g-notice", esc(it.body));
+      break;
     default:
       node = el("div", "g-notice" + (data.level === "error" ? " error" : ""), md(it.body));
   }

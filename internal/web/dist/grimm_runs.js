@@ -91,9 +91,17 @@
   async function submitWorkflowRunSecrets(runId, req) {
     await fetchJSON("POST", `/api/workflow-runs/${encodeURIComponent(runId)}/secrets`, req, GRIMM_OPTS);
   }
+  function approveDevboxProposal(proposalId, req = {}) {
+    return fetchJSON("POST", `/api/devbox/proposals/${encodeURIComponent(proposalId)}/approve`, req, GRIMM_OPTS);
+  }
+  async function denyDevboxProposal(proposalId) {
+    await fetchJSON("POST", `/api/devbox/proposals/${encodeURIComponent(proposalId)}/deny`, {}, GRIMM_OPTS);
+  }
 
   // internal/web/ts/grimm_runs.ts
   var runsByProposal = new Map;
+  var devboxProposalsById = new Map;
+  var devboxDrafts = new Map;
   var steerItemsByLink = new Map;
   var steerState = new Map;
   function dataKey(data) {
@@ -1336,8 +1344,15 @@ ${nextInput}` : nextInput;
       if (isNeedsYou(r))
         items.push(r);
     }
-    syncNeedsCount(items.length);
-    if (!items.length) {
+    const pendingDevboxes = [];
+    for (const p of devboxProposalsById.values()) {
+      if (p.effective_status === "pending")
+        pendingDevboxes.push(p);
+    }
+    pendingDevboxes.sort((a, b) => Date.parse(b.created_at || "") - Date.parse(a.created_at || ""));
+    const totalCount = items.length + pendingDevboxes.length;
+    syncNeedsCount(totalCount);
+    if (!totalCount) {
       trayEl.hidden = true;
       trayEl.innerHTML = "";
       return;
@@ -1358,6 +1373,8 @@ ${nextInput}` : nextInput;
         nAsk++;
     }
     const parts = [];
+    if (pendingDevboxes.length)
+      parts.push(`${pendingDevboxes.length} burst devbox${pendingDevboxes.length === 1 ? "" : "es"}`);
     if (nSign)
       parts.push(`${nSign} sign-off${nSign === 1 ? "" : "s"}`);
     if (nSec)
@@ -1368,11 +1385,14 @@ ${nextInput}` : nextInput;
       parts.push(`${nProp} proposal${nProp === 1 ? "" : "s"}`);
     if (nSteer)
       parts.push(`${nSteer} steer request${nSteer === 1 ? "" : "s"}`);
-    const activeTrayKeys = new Set(items.map((r) => itemKey(r)));
+    const activeTrayKeys = new Set([
+      ...items.map((r) => itemKey(r)),
+      ...pendingDevboxes.map((p) => `devbox:${p.id}`)
+    ]);
     if (isEditingActiveItemInside(trayEl, activeTrayKeys)) {
       const titleEl = trayEl.querySelector(".gw-tray-title");
       if (titleEl)
-        titleEl.textContent = `Needs you (${items.length})`;
+        titleEl.textContent = `Needs you (${totalCount})`;
       const sumEl = trayEl.querySelector(".gw-tray-summary");
       if (sumEl)
         sumEl.textContent = parts.join(" · ");
@@ -1384,12 +1404,13 @@ ${nextInput}` : nextInput;
     trayEl.innerHTML = `<div class="gw-tray-head">
       <button type="button" class="gw-tray-toggle" aria-expanded="${collapsed ? "false" : "true"}">
         <span class="gw-tray-dot" aria-hidden="true"></span>
-        <strong class="gw-tray-title">Needs you (${items.length})</strong>
+        <strong class="gw-tray-title">Needs you (${totalCount})</strong>
         <span class="gw-tray-summary">${esc(parts.join(" · "))}</span>
         <span class="gw-tray-caret" aria-hidden="true">${collapsed ? "▸" : "▾"}</span>
       </button>
     </div>
     <div class="gw-tray-body"${collapsed ? " hidden" : ""}>
+      ${pendingDevboxes.map((p) => renderDevboxCardHTML(p, `tray:devbox:${p.id}`, true)).join("")}
       ${items.map((r) => renderInlineItemHTML(r, `tray:${itemKey(r)}`, { compact: true, tray: true })).join("")}
     </div>`;
     const toggleBtn = trayEl.querySelector(".gw-tray-toggle");
@@ -1401,6 +1422,12 @@ ${nextInput}` : nextInput;
       });
     }
     if (!collapsed) {
+      for (const p of pendingDevboxes) {
+        const scopeKey = `tray:devbox:${p.id}`;
+        const itemNode = trayEl.querySelector(`[data-scope-key="${CSS.escape(scopeKey)}"]`);
+        if (itemNode)
+          wireDevboxCard(itemNode, p, scopeKey, renderTray);
+      }
       for (const r of items) {
         const scopeKey = `tray:${itemKey(r)}`;
         const itemNode = trayEl.querySelector(`[data-scope-key="${CSS.escape(scopeKey)}"]`);
@@ -1917,11 +1944,229 @@ ${nextInput}` : nextInput;
         initWorkflowMap();
     }
   } catch (_) {}
+  function devboxProviderLabel(name) {
+    if (name === "hetzner_auction")
+      return "Hetzner Auction";
+    if (name === "hetzner_cloud")
+      return "Hetzner Cloud";
+    return name || "Burst devbox";
+  }
+  function devboxDraftFor(p) {
+    let d = devboxDrafts.get(p.id);
+    if (!d) {
+      d = {
+        idleTimeoutMin: p.idle_timeout_min || 60,
+        hardLifetimeMin: p.hard_lifetime_min || 480,
+        spendCapUsd: p.spend_cap_usd || 2.5
+      };
+      devboxDrafts.set(p.id, d);
+    }
+    return d;
+  }
+  function devboxCostSummary(p, idleMin, hardMin, spendCap) {
+    const hourly = Number(p.hourly_usd || 0);
+    const estHours = Math.min(3 + idleMin / 60, hardMin / 60);
+    const estTotal = Math.round(estHours * hourly * 100) / 100;
+    return `$${hourly.toFixed(2)}/h · est. ~$${estTotal.toFixed(2)} (${estHours.toFixed(1)}h) · cap $${spendCap.toFixed(2)}`;
+  }
+  function renderDevboxCardHTML(p, scopeKey, compact) {
+    const eff = p.effective_status || p.status || "pending";
+    const pending = eff === "pending";
+    const spec = p.spec_json || {};
+    const draft = devboxDraftFor(p);
+    const idleMin = pending ? draft.idleTimeoutMin : p.idle_timeout_min;
+    const hardMin = pending ? draft.hardLifetimeMin : p.hard_lifetime_min;
+    const spendCap = pending ? draft.spendCapUsd : p.spend_cap_usd;
+    let badge = "Needs you";
+    let badgeCls = "waiting";
+    if (eff === "approved") {
+      badge = p.devbox_state ? `Approved · ${p.devbox_state}` : "Approved";
+      badgeCls = "running";
+    } else if (eff === "denied") {
+      badge = "Denied";
+      badgeCls = "canceled";
+    } else if (eff === "expired") {
+      badge = "Expired";
+      badgeCls = "canceled";
+    } else if (eff === "superseded") {
+      badge = "Superseded";
+      badgeCls = "canceled";
+    }
+    const specParts = [devboxProviderLabel(p.provider)];
+    if (spec.cpus)
+      specParts.push(`${spec.cpus}c`);
+    if (spec.ramGiB)
+      specParts.push(`${spec.ramGiB} GB RAM`);
+    if (spec.diskGB)
+      specParts.push(`${spec.diskGB} GB NVMe`);
+    if (spec.location)
+      specParts.push(spec.location.toUpperCase());
+    if (spec.bootEstMin)
+      specParts.push(`~${spec.bootEstMin}m boot`);
+    const costText = devboxCostSummary(p, idleMin, hardMin, spendCap);
+    const hostInfo = p.devbox_host_name ? `<div class="gw-devbox-meta">Host: <code>${esc(p.devbox_host_name)}</code>${p.devbox_error ? ` · <span class="gw-err">${esc(p.devbox_error)}</span>` : ""}</div>` : "";
+    const controls = pending ? `<div class="gw-devbox-caps">
+        <label class="gw-devbox-field"><span>Idle (min)</span><input type="number" class="gw-devbox-idle" min="5" max="1440" step="5" value="${esc(String(idleMin))}"${draft.busy ? " disabled" : ""}></label>
+        <label class="gw-devbox-field"><span>Hard cap (min)</span><input type="number" class="gw-devbox-hard" min="15" max="2880" step="15" value="${esc(String(hardMin))}"${draft.busy ? " disabled" : ""}></label>
+        <label class="gw-devbox-field"><span>Spend cap ($)</span><input type="number" class="gw-devbox-cap" min="0.5" max="50" step="0.25" value="${esc(spendCap.toFixed(2))}"${draft.busy ? " disabled" : ""}></label>
+      </div>
+      ${draft.error ? `<div class="gw-err">${esc(draft.error)}</div>` : ""}
+      <div class="gw-actions">
+        <button type="button" class="gw-btn gw-btn-primary gw-devbox-approve"${draft.busy ? " disabled" : ""}>${draft.busy === "approve" ? "Provisioning…" : "Approve &amp; provision"}</button>
+        <button type="button" class="gw-btn gw-devbox-deny"${draft.busy ? " disabled" : ""}>${draft.busy === "deny" ? "Denying…" : "Deny"}</button>
+      </div>` : `<div class="gw-devbox-meta">Caps: ${esc(String(idleMin))}m idle · ${esc(String(hardMin))}m hard · $${esc(spendCap.toFixed(2))} max${p.decided_by ? ` · by ${esc(p.decided_by)}` : ""}</div>`;
+    return `<div class="gw-card gw-devbox-card${compact ? " gw-tray-item" : ""}" data-devbox-proposal-id="${esc(p.id)}" data-scope-key="${esc(scopeKey)}" data-item-key="devbox:${esc(p.id)}">
+    <div class="gw-head">
+      <span class="gw-badge gw-badge-${badgeCls}"><i></i>${esc(badge)}</span>
+      <strong class="gw-title">Burst devbox</strong>
+      <span class="gw-meta">${esc(specParts.join(" · "))}</span>
+    </div>
+    ${p.trigger_reason ? `<div class="gw-summary">${esc(p.trigger_reason)}</div>` : ""}
+    <div class="gw-devbox-cost">${esc(costText)}</div>
+    ${hostInfo}
+    ${controls}
+  </div>`;
+  }
+  function wireDevboxCard(node, p, _scopeKey, rerender) {
+    const draft = devboxDraftFor(p);
+    const idleInput = node.querySelector(".gw-devbox-idle");
+    const hardInput = node.querySelector(".gw-devbox-hard");
+    const capInput = node.querySelector(".gw-devbox-cap");
+    const costEl = node.querySelector(".gw-devbox-cost");
+    const syncCost = () => {
+      if (idleInput) {
+        const v = Number.parseInt(idleInput.value, 10);
+        if (Number.isFinite(v) && v > 0)
+          draft.idleTimeoutMin = v;
+      }
+      if (hardInput) {
+        const v = Number.parseInt(hardInput.value, 10);
+        if (Number.isFinite(v) && v > 0)
+          draft.hardLifetimeMin = v;
+      }
+      if (capInput) {
+        const v = Number.parseFloat(capInput.value);
+        if (Number.isFinite(v) && v > 0)
+          draft.spendCapUsd = v;
+      }
+      if (costEl)
+        costEl.textContent = devboxCostSummary(p, draft.idleTimeoutMin, draft.hardLifetimeMin, draft.spendCapUsd);
+    };
+    idleInput?.addEventListener("input", syncCost);
+    hardInput?.addEventListener("input", syncCost);
+    capInput?.addEventListener("input", syncCost);
+    const approveBtn = node.querySelector(".gw-devbox-approve");
+    approveBtn?.addEventListener("click", async () => {
+      syncCost();
+      draft.busy = "approve";
+      draft.error = "";
+      refreshAllDevboxCards();
+      try {
+        const resp = await approveDevboxProposal(p.id, {
+          idleTimeoutMin: draft.idleTimeoutMin,
+          hardLifetimeMin: draft.hardLifetimeMin,
+          spendCapUsd: draft.spendCapUsd
+        });
+        devboxProposalsById.set(p.id, {
+          ...p,
+          status: "approved",
+          effective_status: "approved",
+          idle_timeout_min: resp.idleTimeoutMin,
+          hard_lifetime_min: resp.hardLifetimeMin,
+          spend_cap_usd: resp.spendCapUsd,
+          devbox_id: resp.devboxId,
+          devbox_host_name: resp.hostName,
+          devbox_state: resp.state
+        });
+        draft.busy = undefined;
+        draft.error = "";
+      } catch (err) {
+        draft.busy = undefined;
+        draft.error = err instanceof Error ? err.message : String(err);
+      }
+      refreshAllDevboxCards();
+      rerender();
+      renderTray();
+    });
+    const denyBtn = node.querySelector(".gw-devbox-deny");
+    denyBtn?.addEventListener("click", async () => {
+      draft.busy = "deny";
+      draft.error = "";
+      refreshAllDevboxCards();
+      try {
+        await denyDevboxProposal(p.id);
+        devboxProposalsById.set(p.id, {
+          ...p,
+          status: "denied",
+          effective_status: "denied"
+        });
+        draft.busy = undefined;
+        draft.error = "";
+      } catch (err) {
+        draft.busy = undefined;
+        draft.error = err instanceof Error ? err.message : String(err);
+      }
+      refreshAllDevboxCards();
+      rerender();
+      renderTray();
+    });
+  }
+  function populateDevboxInlineNode(node, pid, fallbackBody) {
+    node.dataset.devboxProposalId = pid;
+    const p = devboxProposalsById.get(pid);
+    if (!p) {
+      node.innerHTML = `<div class="gw-card gw-devbox-card"><div class="gw-summary">${esc(fallbackBody || "Burst devbox proposal")}</div></div>`;
+      return;
+    }
+    const scopeKey = `inline:devbox:${pid}`;
+    node.innerHTML = renderDevboxCardHTML(p, scopeKey, false);
+    const card = node.querySelector(`[data-scope-key="${CSS.escape(scopeKey)}"]`);
+    if (card)
+      wireDevboxCard(card, p, scopeKey, () => populateDevboxInlineNode(node, pid, fallbackBody));
+  }
+  function renderDevboxCard(it) {
+    const data = it && it.data || {};
+    const pid = String(data.proposalId || "");
+    const fallbackBody = it && it.body || "";
+    const node = document.createElement("div");
+    node.dataset.devboxFallback = fallbackBody;
+    populateDevboxInlineNode(node, pid, fallbackBody);
+    return node;
+  }
+  function refreshAllDevboxCards() {
+    if (typeof document === "undefined")
+      return;
+    const nodes = document.querySelectorAll("[data-devbox-proposal-id]");
+    for (const node of nodes) {
+      if (node.closest("#g-needs-tray"))
+        continue;
+      if (node.classList.contains("gw-devbox-card"))
+        continue;
+      const pid = node.dataset.devboxProposalId || "";
+      if (!pid)
+        continue;
+      const active = document.activeElement;
+      if (active && node.contains(active) && (active.tagName === "INPUT" || active.tagName === "TEXTAREA"))
+        continue;
+      populateDevboxInlineNode(node, pid, node.dataset.devboxFallback || "");
+    }
+  }
+  function updateDevboxProposals(items) {
+    devboxProposalsById.clear();
+    for (const item of items || []) {
+      if (item && item.id)
+        devboxProposalsById.set(item.id, item);
+    }
+    refreshAllDevboxCards();
+    renderTray();
+  }
   window.grimmRuns = {
     renderCard,
     renderAskCard,
     renderAttachCard,
     renderSteerCard,
+    renderDevboxCard,
+    updateDevboxProposals,
     setMessageAttachments,
     syncMessageActions,
     findMentionedPending,

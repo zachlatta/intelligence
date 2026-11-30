@@ -479,15 +479,30 @@ func moverWords(ctx context.Context) string {
 }
 
 // replaceQueued re-places queued runs that have not started on another eligible host with room:
-// runs for host auto whenever theirs has none, and runs on a named host once, after waiting there
-// longer than Limits.ReplaceAfter. Running runs are never moved. Each is its own transaction.
+// runs for host auto whenever theirs has none, runs on a non-ephemeral host immediately onto any
+// ready ephemeral burst host that reports the repository and has room, and runs on a named host
+// once, after waiting there longer than Limits.ReplaceAfter. Running runs are never moved.
 func (e *Engine) replaceQueued(ctx context.Context) error {
 	wait := e.Limits.ReplaceAfter
-	rows, err := e.p.Query(ctx, `SELECT id::text FROM workflow_runs
-		WHERE status = $1 AND NOT start_retry_queued AND start_retry_at IS NULL AND launched_at IS NULL
-		  AND resume_queued_at IS NULL AND workspace_id = '' AND NOT started_by_hand
-		  AND (host_auto OR ($2::bigint > 0 AND replaced_at IS NULL AND coalesce(moved_at, created_at) <= $3))
-		ORDER BY created_at, id LIMIT 200`, Queued, int64(wait), e.Now().Add(-wait))
+	now := e.Now()
+	rows, err := e.p.Query(ctx, `SELECT r.id::text FROM workflow_runs r
+		WHERE r.status = $1 AND NOT r.start_retry_queued AND r.start_retry_at IS NULL AND r.launched_at IS NULL
+		  AND r.resume_queued_at IS NULL AND r.workspace_id = '' AND NOT r.started_by_hand
+		  AND (
+			r.host_auto
+			OR ($2::bigint > 0 AND r.replaced_at IS NULL AND coalesce(r.moved_at, r.created_at) <= $3)
+			OR (
+				EXISTS (
+					SELECT 1 FROM devbox_instances d
+					JOIN hosts dh ON dh.name = d.host_name
+					WHERE d.account_id = r.account_id AND d.state = 'ready'
+					  AND dh.ephemeral AND NOT dh.draining
+					  AND dh.stream_id IS NOT NULL AND dh.last_seen > $4
+				)
+				AND NOT EXISTS (SELECT 1 FROM hosts rh WHERE rh.name = r.host AND rh.ephemeral)
+			)
+		  )
+		ORDER BY r.created_at, r.id LIMIT 200`, Queued, int64(wait), now.Add(-wait), now.Add(-time.Minute))
 	if err != nil {
 		return err
 	}
@@ -505,6 +520,21 @@ func (e *Engine) replaceQueued(ctx context.Context) error {
 		flushPushes()
 	}
 	return errors.Join(errs...)
+}
+
+func readyBurstHosts(ctx context.Context, tx pgx.Tx, account int64, candidates []string) ([]string, error) {
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	rows, err := tx.Query(ctx, `SELECT d.host_name FROM devbox_instances d
+		JOIN hosts h ON h.name = d.host_name
+		WHERE d.account_id = $1 AND d.state = 'ready' AND h.ephemeral AND NOT h.draining
+		  AND d.host_name = ANY($2::text[])
+		ORDER BY d.host_name`, account, candidates)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
 func (e *Engine) replaceOne(ctx context.Context, tx pgx.Tx, id string) error {
@@ -542,22 +572,48 @@ func (e *Engine) replaceOne(ctx context.Context, tx pgx.Tx, id string) error {
 	}
 	r = locked
 	var replaced bool
-	if err := tx.QueryRow(ctx, "SELECT replaced_at IS NOT NULL FROM workflow_runs WHERE id = $1", r.ID).Scan(&replaced); err != nil {
+	var queuedAt time.Time
+	if err := tx.QueryRow(ctx, "SELECT replaced_at IS NOT NULL, coalesce(moved_at, created_at) FROM workflow_runs WHERE id = $1", r.ID).Scan(&replaced, &queuedAt); err != nil {
 		return err
 	}
-	if !r.HostAuto && replaced {
-		return nil
+	var hostEphemeral bool
+	if err := tx.QueryRow(ctx, "SELECT coalesce((SELECT ephemeral FROM hosts WHERE name = $1), false)", r.Host).Scan(&hostEphemeral); err != nil {
+		return err
 	}
 	// A run its own host has room for stays: the queue starts it there.
 	if h, err := e.firstWithRoom(ctx, tx, []string{r.Host}, r.Account, r.ID, r.WorkflowID, r.Repo, r.ProjectSelected, r.Priority); err != nil || h != "" {
 		return err
 	}
+	if r.HostAuto {
+		h, err := e.firstWithRoom(ctx, tx, others, r.Account, r.ID, r.WorkflowID, r.Repo, r.ProjectSelected, r.Priority)
+		if err != nil || h == "" {
+			return err
+		}
+		return e.moveRunHost(ctx, tx, r, h, "auto", fmt.Sprintf("host auto: %s has no room, %s has", r.Host, h))
+	}
+	// Re-home unlaunched queued runs from primary hosts immediately onto any ready burst devbox
+	// that reports the required repository and has room.
+	if !hostEphemeral {
+		burstOthers, err := readyBurstHosts(ctx, tx, r.Account, others)
+		if err != nil {
+			return err
+		}
+		if len(burstOthers) > 0 {
+			h, err := e.firstWithRoom(ctx, tx, burstOthers, r.Account, r.ID, r.WorkflowID, r.Repo, r.ProjectSelected, r.Priority)
+			if err != nil {
+				return err
+			}
+			if h != "" {
+				return e.moveRunHost(ctx, tx, r, h, "burst", fmt.Sprintf("re-homed from %s to ready devbox %s", r.Host, h))
+			}
+		}
+	}
+	if replaced || e.Limits.ReplaceAfter <= 0 || e.Now().Before(queuedAt.Add(e.Limits.ReplaceAfter)) {
+		return nil
+	}
 	h, err := e.firstWithRoom(ctx, tx, others, r.Account, r.ID, r.WorkflowID, r.Repo, r.ProjectSelected, r.Priority)
 	if err != nil || h == "" {
 		return err
-	}
-	if r.HostAuto {
-		return e.moveRunHost(ctx, tx, r, h, "auto", fmt.Sprintf("host auto: %s has no room, %s has", r.Host, h))
 	}
 	return e.moveRunHost(ctx, tx, r, h, "replace", fmt.Sprintf("queued on %s for longer than %.0f minutes; %s has room", r.Host, e.Limits.ReplaceAfter.Minutes(), h))
 }

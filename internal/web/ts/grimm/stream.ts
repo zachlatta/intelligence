@@ -144,6 +144,12 @@ export function connect(resumeId?: string): void {
         if (window.grimmRuns) window.grimmRuns.update(runs);
         fleetSetRuns(runs);
       },
+      devbox_proposals: (d, lastEventId) => {
+        track(lastEventId);
+        if (window.grimmRuns && typeof window.grimmRuns.updateDevboxProposals === "function") {
+          window.grimmRuns.updateDevboxProposals(d.items || []);
+        }
+      },
       // The session's hosts (manager, workers, linked runs): the header badge, host chips and sheet.
       hosts: (d, lastEventId) => {
         track(lastEventId);

@@ -170,3 +170,6 @@ func HostResourcesTopic(host string) string { return "hostres:" + host }
 
 // NotificationsTopic: a new notification event was recorded for accountID.
 func NotificationsTopic(accountID int64) string { return fmt.Sprintf("notif:%d", accountID) }
+
+// DevboxTopic: a burst devbox proposal or instance changed for accountID.
+func DevboxTopic(accountID int64) string { return fmt.Sprintf("devbox:%d", accountID) }

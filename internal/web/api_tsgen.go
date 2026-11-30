@@ -71,6 +71,10 @@ var apiTypeRegistry = []tsNamedType{
 	{tsName: "ReplyToRunRequest", goType: reflect.TypeFor[replyToRunRequest]()},
 	{tsName: "SubmitRunSecretsRequest", goType: reflect.TypeFor[submitRunSecretsRequest]()},
 
+	// Burst devbox proposal APIs (human-only)
+	{tsName: "ApproveDevboxProposalRequest", goType: reflect.TypeFor[approveDevboxProposalRequest]()},
+	{tsName: "ApproveDevboxProposalResponse", goType: reflect.TypeFor[approveDevboxProposalResponse]()},
+
 	// Grimm SSE event payloads
 	{tsName: "GrimmThreadDelta", goType: reflect.TypeFor[grimmThreadDelta]()},
 	{tsName: "GrimmStreamStateEvent", goType: reflect.TypeFor[grimmStreamStateEvent]()},
@@ -78,6 +82,7 @@ var apiTypeRegistry = []tsNamedType{
 	{tsName: "GrimmStreamBusEvent", goType: reflect.TypeFor[grimmStreamBusEvent]()},
 	{tsName: "GrimmStreamActivityEvent", goType: reflect.TypeFor[grimmStreamActivityEvent]()},
 	{tsName: "GrimmStreamWorkflowRunsEvent", goType: reflect.TypeFor[grimmStreamWorkflowRunsEvent]()},
+	{tsName: "GrimmStreamDevboxProposalsEvent", goType: reflect.TypeFor[grimmStreamDevboxProposalsEvent]()},
 	{tsName: "GrimmStreamHostResourcesEvent", goType: reflect.TypeFor[grimmStreamHostResourcesEvent]()},
 	{tsName: "GrimmWorkerStreamEntriesEvent", goType: reflect.TypeFor[grimmWorkerStreamEntriesEvent]()},
 }
@@ -92,6 +97,7 @@ var apiSSEStreams = []tsSSEStreamSpec{
 			{eventName: "bus", dataType: "GrimmStreamBusEvent"},
 			{eventName: "activity", dataType: "GrimmStreamActivityEvent"},
 			{eventName: "workflow_runs", dataType: "GrimmStreamWorkflowRunsEvent"},
+			{eventName: "devbox_proposals", dataType: "GrimmStreamDevboxProposalsEvent"},
 			{eventName: "hosts", dataType: "GrimmHostsPayload"},
 			{eventName: "host_resources", dataType: "GrimmStreamHostResourcesEvent"},
 		},
@@ -124,6 +130,7 @@ func generateAPITypesTS() ([]byte, error) {
 	buf.WriteString("// Code generated from Go structs in internal/web/api_types.go (and internal/grimm, internal/workflow).\n")
 	buf.WriteString("// DO NOT EDIT. Regenerate with `make gen-web-types`.\n\n")
 	buf.WriteString("import type {\n")
+	buf.WriteString("  DevboxProposal,\n")
 	buf.WriteString("  GrimmBusMessage,\n")
 	buf.WriteString("  GrimmDirective,\n")
 	buf.WriteString("  GrimmHostsPayload,\n")

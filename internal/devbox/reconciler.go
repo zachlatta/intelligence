@@ -519,8 +519,23 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 			continue
 		}
 
-		// Provisioning / bootstrapping timeout.
+		// Provisioning / bootstrapping: promote to ready once the host connects, or cancel on timeout.
 		if inst.state == "provisioning" || inst.state == "bootstrapping" {
+			var connected bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (
+				SELECT 1 FROM hosts
+				WHERE name = $1 AND stream_id IS NOT NULL AND connected AND last_seen > $2
+			)`, inst.hostName, now.Add(-time.Minute)).Scan(&connected); err != nil {
+				return nil, nil, err
+			}
+			if connected {
+				if _, err := tx.Exec(ctx, `UPDATE devbox_instances
+					SET state = 'ready', ready_at = coalesce(ready_at, $2), last_active_at = $2
+					WHERE id = $1`, inst.id, now); err != nil {
+					return nil, nil, err
+				}
+				continue
+			}
 			if now.Sub(inst.createdAt) >= ProvisionTimeout(inst.provider) {
 				if _, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "provision_failed", false, now); err != nil {
 					return nil, nil, err

@@ -18,6 +18,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/db"
+	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/email"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/grimm"
@@ -93,6 +94,10 @@ type Config struct {
 	// it (timing.Recorder.Run), so it can flush after the server has drained. Default: one the
 	// server runs itself until Context ends.
 	Timing *timing.Recorder
+	// DevboxReconciler and DevboxDetector enable on-demand burst devbox lifecycle management and
+	// queue-pressure proposals. Nil disables burst devbox autoscaling cleanly.
+	DevboxReconciler *devbox.Reconciler
+	DevboxDetector   *devbox.Detector
 }
 
 type app struct {
@@ -107,6 +112,8 @@ type app struct {
 	grimmWatching    map[string]int // open worker live logs, by session/worker: the first and last flip its pace
 	mail             *email.Service // reads connected mailboxes; nil when email triggers are off
 	broker           *subbroker.Broker
+	devboxRec        *devbox.Reconciler
+	devboxDet        *devbox.Detector
 	push             *webpush.Store // nil when VAPID is unset
 	sseKeepalive     time.Duration  // override for tests; default defaultSSEInterval
 	sseTerminalGrace time.Duration  // override for tests; default defaultSSETerminalGrace
@@ -202,6 +209,36 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	a.wf.SecretBox = cfg.SecretBox
 	a.wf.Logf = cfg.AdmissionLogf
 	a.broker = &subbroker.Broker{DB: cfg.DB, Box: cfg.SecretBox, Endpoints: cfg.BrokerEndpoints, Now: cfg.Now}
+	a.devboxRec = cfg.DevboxReconciler
+	a.devboxDet = cfg.DevboxDetector
+	if a.devboxRec != nil {
+		if a.devboxRec.DB == nil {
+			a.devboxRec.DB = cfg.DB
+		}
+		if a.devboxRec.Runs == nil {
+			a.devboxRec.Runs = a.wf
+		}
+		if a.devboxRec.Push == nil && a.push != nil {
+			a.devboxRec.Push = a.push
+		}
+		if a.devboxRec.Now == nil {
+			a.devboxRec.Now = cfg.Now
+		}
+	}
+	if a.devboxDet != nil {
+		if a.devboxDet.DB == nil {
+			a.devboxDet.DB = cfg.DB
+		}
+		if a.devboxDet.Reconciler == nil {
+			a.devboxDet.Reconciler = a.devboxRec
+		}
+		if a.devboxDet.Push == nil && a.push != nil {
+			a.devboxDet.Push = a.push
+		}
+		if a.devboxDet.Now == nil {
+			a.devboxDet.Now = cfg.Now
+		}
+	}
 	if cfg.QueueLimits != nil {
 		a.wf.Limits = *cfg.QueueLimits
 	}
@@ -217,6 +254,12 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		go a.wf.RunSecretPurge(cfg.Context)
 		if cfg.SecretBox != nil {
 			go a.broker.Run(cfg.Context, time.Minute) // the only refresher of the broker's logins
+		}
+		if a.devboxRec != nil {
+			go a.devboxRec.Run(cfg.Context)
+		}
+		if a.devboxDet != nil {
+			go a.devboxDet.Run(cfg.Context)
 		}
 		go a.grimm.Run(cfg.Context, changes)
 		watch := &hostwatch.Watcher{DB: cfg.DB, Notify: cfg.HostAlerts, Push: a.wf.Push, Account: cfg.PDWAccount, Location: cfg.NotifyLocation,
@@ -431,6 +474,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		hosts(w, r)
 	})
 	a.grimmRoutes(mux)
+	a.devboxRoutes(mux)
 	mux.HandleFunc("GET /{$}", a.page(func(v viewer) http.HandlerFunc { return a.grimmPage(v) }))
 	// every request is timed (http_requests)
 	served := timed(cfg.Timing, time.Now, mux)

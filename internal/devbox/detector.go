@@ -1,0 +1,772 @@
+package devbox
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"math"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/webpush"
+)
+
+const (
+	// DetectEvery is how often the queue pressure detector checks for burst demand (60 s).
+	DetectEvery = 60 * time.Second
+	// DefaultQueueMinRuns is the queued-run count threshold paired with DefaultQueueShortWait.
+	DefaultQueueMinRuns = 2
+	// DefaultQueueShortWait is the wait threshold when at least DefaultQueueMinRuns are queued (5 min).
+	DefaultQueueShortWait = 5 * time.Minute
+	// DefaultQueueLongWait is the wait threshold when at least 1 run is queued (10 min).
+	DefaultQueueLongWait = 10 * time.Minute
+	// DefaultMaxActiveBoxes caps concurrent active burst boxes per account to start.
+	DefaultMaxActiveBoxes = 1
+	// DefaultProposalTTL is how long a quoted auction proposal stays valid before expiring.
+	DefaultProposalTTL = 30 * time.Minute
+	// DefaultMinRAMGiB is the default burst box RAM request (64 GiB NVMe auction tier).
+	DefaultMinRAMGiB = 64
+	// DefaultHeavyRAMGiB is requested when the queue has at least DefaultHeavyQueueRuns waiting.
+	DefaultHeavyRAMGiB = 128
+	// DefaultHeavyQueueRuns switches the quote target from 64 GiB to 128 GiB.
+	DefaultHeavyQueueRuns = 6
+	// DefaultMinCPUs is the minimum CPU count requested for a burst box.
+	DefaultMinCPUs = 4
+	// DefaultEstWorkHours is the estimated active burst work hours used for cost previews.
+	DefaultEstWorkHours = 3.0
+
+	// MinIdleTimeoutMin and MaxIdleTimeoutMin bound user-edited idle teardown caps.
+	MinIdleTimeoutMin = 5
+	MaxIdleTimeoutMin = 1440
+	// MinHardLifetimeMin and MaxHardLifetimeMin bound user-edited hard lifetime caps.
+	MinHardLifetimeMin = 15
+	MaxHardLifetimeMin = 2880
+)
+
+var (
+	// ErrProposalNotFound is returned when a devbox proposal does not exist in the account.
+	ErrProposalNotFound = errors.New("devbox proposal not found")
+	// ErrProposalNotPending is returned when a proposal was already approved, denied, or superseded.
+	ErrProposalNotPending = errors.New("devbox proposal is no longer pending")
+	// ErrProposalExpired is returned when a pending proposal's quote window has elapsed.
+	ErrProposalExpired = errors.New("devbox proposal has expired")
+	// ErrMaxActiveBoxes is returned when approving would exceed the account's active box limit.
+	ErrMaxActiveBoxes = errors.New("maximum active burst devboxes already running")
+	// ErrInvalidCaps is returned when user-edited idle, hard-lifetime, or spend caps are out of range.
+	ErrInvalidCaps = errors.New("invalid devbox cap settings")
+)
+
+// Proposal is a human-only approval record created by Detector in devbox_proposals.
+type Proposal struct {
+	ID              string
+	AccountID       int64
+	SessionID       string
+	Status          string
+	Provider        string
+	Spec            Spec
+	HourlyUSD       float64
+	EstHours        float64
+	EstTotalUSD     float64
+	IdleTimeoutMin  int
+	HardLifetimeMin int
+	SpendCapUSD     float64
+	TriggerReason   string
+	QueuedRunIDs    []string
+	CreatedAt       time.Time
+	ExpiresAt       time.Time
+}
+
+// ApprovalOpts carries optional human-edited guardrails submitted when approving a proposal.
+type ApprovalOpts struct {
+	IdleTimeoutMin  *int
+	HardLifetimeMin *int
+	SpendCapUSD     *float64
+}
+
+// Detector watches primary-host workflow queues and proposes an on-demand auction devbox when
+// sustained queue pressure builds, leaving provisioning to explicit human approval.
+type Detector struct {
+	DB             *pgxpool.Pool
+	Reconciler     *Reconciler
+	ProviderName   string // default "hetzner_auction"
+	Push           webpush.Sender
+	Every          time.Duration // default DetectEvery (60 s)
+	QueueMinRuns   int           // default DefaultQueueMinRuns (2)
+	QueueShortWait time.Duration // default DefaultQueueShortWait (5 min)
+	QueueLongWait  time.Duration // default DefaultQueueLongWait (10 min)
+	MaxActiveBoxes int           // default DefaultMaxActiveBoxes (1)
+	ProposalTTL    time.Duration // default DefaultProposalTTL (30 min)
+	MinRAMGiB      int           // default DefaultMinRAMGiB (64)
+	HeavyRAMGiB    int           // default DefaultHeavyRAMGiB (128)
+	HeavyQueueRuns int           // default DefaultHeavyQueueRuns (6)
+	MinCPUs        int           // default DefaultMinCPUs (4)
+	EstWorkHours   float64       // default DefaultEstWorkHours (3.0)
+	PrimaryHosts   []string      // optional allowlist; empty means all non-ephemeral hosts
+	Now            func() time.Time
+}
+
+func (d *Detector) now() time.Time {
+	if d.Now != nil {
+		return d.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (d *Detector) providerName() string {
+	if d.ProviderName != "" {
+		return d.ProviderName
+	}
+	return ProviderHetznerAuction
+}
+
+func (d *Detector) provider() (Provider, error) {
+	if d.Reconciler == nil {
+		return nil, errors.New("devbox reconciler is not configured")
+	}
+	name := d.providerName()
+	if p, ok := d.Reconciler.Providers[name]; ok {
+		return p, nil
+	}
+	return nil, fmt.Errorf("devbox provider %q is not configured", name)
+}
+
+func (d *Detector) queueMinRuns() int {
+	if d.QueueMinRuns > 0 {
+		return d.QueueMinRuns
+	}
+	return DefaultQueueMinRuns
+}
+
+func (d *Detector) queueShortWait() time.Duration {
+	if d.QueueShortWait > 0 {
+		return d.QueueShortWait
+	}
+	return DefaultQueueShortWait
+}
+
+func (d *Detector) queueLongWait() time.Duration {
+	if d.QueueLongWait > 0 {
+		return d.QueueLongWait
+	}
+	return DefaultQueueLongWait
+}
+
+func (d *Detector) maxActiveBoxes() int {
+	if d.MaxActiveBoxes > 0 {
+		return d.MaxActiveBoxes
+	}
+	return DefaultMaxActiveBoxes
+}
+
+func (d *Detector) proposalTTL() time.Duration {
+	if d.ProposalTTL > 0 {
+		return d.ProposalTTL
+	}
+	return DefaultProposalTTL
+}
+
+func (d *Detector) minRAMGiB() int {
+	if d.MinRAMGiB > 0 {
+		return d.MinRAMGiB
+	}
+	return DefaultMinRAMGiB
+}
+
+func (d *Detector) heavyRAMGiB() int {
+	if d.HeavyRAMGiB > 0 {
+		return d.HeavyRAMGiB
+	}
+	return DefaultHeavyRAMGiB
+}
+
+func (d *Detector) heavyQueueRuns() int {
+	if d.HeavyQueueRuns > 0 {
+		return d.HeavyQueueRuns
+	}
+	return DefaultHeavyQueueRuns
+}
+
+func (d *Detector) minCPUs() int {
+	if d.MinCPUs > 0 {
+		return d.MinCPUs
+	}
+	return DefaultMinCPUs
+}
+
+func (d *Detector) estWorkHours() float64 {
+	if d.EstWorkHours > 0 {
+		return d.EstWorkHours
+	}
+	return DefaultEstWorkHours
+}
+
+func (d *Detector) idleTimeoutMin() int {
+	if d.Reconciler != nil {
+		return max(int(d.Reconciler.idleTimeout()/time.Minute), 1)
+	}
+	return int(DefaultIdleTimeout / time.Minute)
+}
+
+func (d *Detector) hardLifetimeMin() int {
+	if d.Reconciler != nil {
+		return max(int(d.Reconciler.hardLifetime()/time.Minute), 1)
+	}
+	return int(DefaultHardLifetime / time.Minute)
+}
+
+func (d *Detector) spendCapUSD() float64 {
+	if d.Reconciler != nil {
+		return d.Reconciler.boxSpendCap()
+	}
+	return DefaultBoxSpendCapUSD
+}
+
+func (d *Detector) monthlyBudgetUSD() float64 {
+	if d.Reconciler != nil {
+		return d.Reconciler.monthlyBudget()
+	}
+	return DefaultMonthlyBudgetUSD
+}
+
+// Run ticks every DetectEvery (default 60 s) until ctx is canceled.
+func (d *Detector) Run(ctx context.Context) {
+	every := d.Every
+	if every <= 0 {
+		every = DetectEvery
+	}
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for {
+		bounded, cancel := context.WithTimeout(ctx, 25*time.Second)
+		if _, err := d.Detect(bounded); err != nil && ctx.Err() == nil {
+			log.Printf("devbox detector: %v", err)
+		}
+		cancel()
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+type queuedCandidate struct {
+	ID       string
+	Host     string
+	QueuedAt time.Time
+}
+
+// Detect evaluates every account with unlaunched queued runs on primary hosts and creates
+// pending human-only proposals where sustained queue pressure warrants an auction burst box.
+func (d *Detector) Detect(ctx context.Context) ([]Proposal, error) {
+	prov, err := d.provider()
+	if err != nil {
+		return nil, err
+	}
+	now := d.now()
+	rows, err := d.DB.Query(ctx, `SELECT DISTINCT r.account_id
+		FROM workflow_runs r
+		JOIN hosts h ON h.name = r.host
+		WHERE r.status = 'queued'
+		  AND NOT r.start_retry_queued AND r.start_retry_at IS NULL
+		  AND r.launched_at IS NULL AND r.resume_queued_at IS NULL
+		  AND r.workspace_id = '' AND NOT r.started_by_hand
+		  AND NOT h.ephemeral
+		ORDER BY r.account_id`)
+	if err != nil {
+		return nil, err
+	}
+	accounts, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil {
+		return nil, err
+	}
+	var created []Proposal
+	var errs []error
+	for _, acct := range accounts {
+		p, ok, err := d.detectAccount(ctx, prov, acct, now)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("account %d: %w", acct, err))
+			continue
+		}
+		if ok {
+			created = append(created, p)
+		}
+	}
+	return created, errors.Join(errs...)
+}
+
+func (d *Detector) detectAccount(ctx context.Context, prov Provider, accountID int64, now time.Time) (Proposal, bool, error) {
+	// Fast pre-check before quoting the provider over the network.
+	eligible, queued, err := d.checkQueuePressure(ctx, d.DB, accountID, now)
+	if err != nil || !eligible {
+		return Proposal{}, false, err
+	}
+
+	ramGiB := d.minRAMGiB()
+	if len(queued) >= d.heavyQueueRuns() && d.heavyRAMGiB() > ramGiB {
+		ramGiB = d.heavyRAMGiB()
+	}
+	spec, err := prov.Quote(ctx, ramGiB, d.minCPUs(), false)
+	if err != nil {
+		return Proposal{}, false, fmt.Errorf("quote %s: %w", prov.Name(), err)
+	}
+	if spec.Provider == "" {
+		spec.Provider = prov.Name()
+	}
+	spendCap := d.spendCapUSD()
+	if spec.HourlyUSD > spendCap {
+		return Proposal{}, false, nil
+	}
+
+	idleMin := d.idleTimeoutMin()
+	hardMin := d.hardLifetimeMin()
+	estHours := d.estWorkHours() + float64(idleMin)/60.0
+	if hardHours := float64(hardMin) / 60.0; estHours > hardHours {
+		estHours = hardHours
+	}
+	estTotal := math.Round(estHours*spec.HourlyUSD*100) / 100
+	if spec.MonthlyUSD > 0 && estTotal > spec.MonthlyUSD {
+		estTotal = spec.MonthlyUSD
+	}
+
+	specJSON, err := json.Marshal(spec)
+	if err != nil {
+		return Proposal{}, false, err
+	}
+	reason := formatTriggerReason(queued, now)
+	runIDs := make([]string, len(queued))
+	for i, q := range queued {
+		runIDs[i] = q.ID
+	}
+
+	var prop Proposal
+	var inserted bool
+	err = pgx.BeginFunc(ctx, d.DB, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, LockKey); err != nil {
+			return err
+		}
+		// Re-check eligibility atomically under LockKey so concurrent ticks never duplicate proposals.
+		ok, latestQueued, err := d.checkQueuePressure(ctx, tx, accountID, now)
+		if err != nil || !ok {
+			return err
+		}
+		reason = formatTriggerReason(latestQueued, now)
+		runIDs = make([]string, len(latestQueued))
+		for i, q := range latestQueued {
+			runIDs[i] = q.ID
+		}
+
+		// Attach to the most recently created active Grimm session if one exists.
+		var sessID *string
+		var sid string
+		err = tx.QueryRow(ctx, `SELECT id::text FROM grimm_sessions
+			WHERE account_id = $1 AND status = 'active' AND archived_at IS NULL
+			ORDER BY created_at DESC LIMIT 1`, accountID).Scan(&sid)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if err == nil && sid != "" {
+			sessID = &sid
+		}
+
+		expiresAt := now.Add(d.proposalTTL())
+		if err := tx.QueryRow(ctx, `INSERT INTO devbox_proposals
+			(account_id, session_id, status, provider, spec_json, hourly_usd, est_hours, est_total_usd,
+			 idle_timeout_min, hard_lifetime_min, spend_cap_usd, trigger_reason, queued_run_ids, created_at, expires_at)
+			VALUES ($1, $2, 'pending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+			RETURNING id::text`,
+			accountID, sessID, spec.Provider, specJSON, spec.HourlyUSD, estHours, estTotal,
+			idleMin, hardMin, spendCap, reason, runIDs, now, expiresAt).Scan(&prop.ID); err != nil {
+			return err
+		}
+
+		prop = Proposal{
+			ID:              prop.ID,
+			AccountID:       accountID,
+			SessionID:       sid,
+			Status:          "pending",
+			Provider:        spec.Provider,
+			Spec:            spec,
+			HourlyUSD:       spec.HourlyUSD,
+			EstHours:        estHours,
+			EstTotalUSD:     estTotal,
+			IdleTimeoutMin:  idleMin,
+			HardLifetimeMin: hardMin,
+			SpendCapUSD:     spendCap,
+			TriggerReason:   reason,
+			QueuedRunIDs:    runIDs,
+			CreatedAt:       now,
+			ExpiresAt:       expiresAt,
+		}
+
+		// Post an inline approval card into the active Grimm thread when a session exists.
+		if sid != "" {
+			msgData, _ := json.Marshal(map[string]any{"proposalId": prop.ID})
+			body := fmt.Sprintf("Burst devbox proposed (%s · %d GB · $%.2f/h): %s",
+				spec.Provider, spec.RAMGiB, spec.HourlyUSD, reason)
+			if _, err := tx.Exec(ctx, `INSERT INTO grimm_messages
+				(session_id, account_id, channel, sender, kind, body, data, created_at)
+				VALUES ($1, $2, 'thread', 'system', 'devbox_proposal', $3, $4, $5)`,
+				sid, accountID, body, msgData, now); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.GrimmTopic(sid)); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.DevboxTopic(accountID)); err != nil {
+			return err
+		}
+		inserted = true
+		return nil
+	})
+	if err != nil || !inserted {
+		return Proposal{}, false, err
+	}
+
+	if d.Push != nil {
+		url := "/grimm"
+		if prop.SessionID != "" {
+			url = "/grimm/" + prop.SessionID
+		}
+		msg := webpush.Message{
+			Title: "Approve burst devbox?",
+			Body: fmt.Sprintf("%s · %dc · %d GB · $%.2f/h (~$%.2f est.) — %s",
+				providerLabel(spec.Provider), spec.CPUs, spec.RAMGiB, spec.HourlyUSD, estTotal, reason),
+			URL: url,
+			Tag: "devbox-proposal-" + prop.ID,
+		}
+		if _, _, err := d.Push.SendAccount(ctx, accountID, msg); err != nil && ctx.Err() == nil {
+			log.Printf("devbox detector push account %d: %v", accountID, err)
+		}
+	}
+
+	return prop, true, nil
+}
+
+type queryRunner interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func (d *Detector) checkQueuePressure(ctx context.Context, q queryRunner, accountID int64, now time.Time) (bool, []queuedCandidate, error) {
+	// 1. Active box cap (provisioning, bootstrapping, ready, draining).
+	var activeBoxes int
+	if err := q.QueryRow(ctx, `SELECT count(*)::int FROM devbox_instances
+		WHERE account_id = $1 AND state IN ('provisioning', 'bootstrapping', 'ready', 'draining')`,
+		accountID).Scan(&activeBoxes); err != nil {
+		return false, nil, err
+	}
+	if activeBoxes >= d.maxActiveBoxes() {
+		return false, nil, nil
+	}
+
+	// 2. No pending unexpired proposal already open for this account.
+	var pendingCount int
+	if err := q.QueryRow(ctx, `SELECT count(*)::int FROM devbox_proposals
+		WHERE account_id = $1 AND status = 'pending' AND expires_at > $2`,
+		accountID, now).Scan(&pendingCount); err != nil {
+		return false, nil, err
+	}
+	if pendingCount > 0 {
+		return false, nil, nil
+	}
+
+	// 3. Monthly budget headroom.
+	monthStart := utcMonthStart(now)
+	monthEnd := monthStart.AddDate(0, 1, 0)
+	var spent float64
+	if err := q.QueryRow(ctx, `SELECT coalesce(sum(accrued_usd), 0) FROM devbox_instances
+		WHERE account_id = $1 AND created_at >= $2 AND created_at < $3`,
+		accountID, monthStart, monthEnd).Scan(&spent); err != nil {
+		return false, nil, err
+	}
+	if spent >= d.monthlyBudgetUSD() {
+		return false, nil, nil
+	}
+
+	// 4. Primary-host queued runs.
+	rows, err := q.Query(ctx, `SELECT r.id::text, r.host, coalesce(r.moved_at, r.created_at)
+		FROM workflow_runs r
+		JOIN hosts h ON h.name = r.host
+		WHERE r.account_id = $1
+		  AND r.status = 'queued'
+		  AND NOT r.start_retry_queued AND r.start_retry_at IS NULL
+		  AND r.launched_at IS NULL AND r.resume_queued_at IS NULL
+		  AND r.workspace_id = '' AND NOT r.started_by_hand
+		  AND NOT h.ephemeral
+		ORDER BY coalesce(r.moved_at, r.created_at) ASC, r.id ASC`, accountID)
+	if err != nil {
+		return false, nil, err
+	}
+	allQueued, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (queuedCandidate, error) {
+		var c queuedCandidate
+		return c, row.Scan(&c.ID, &c.Host, &c.QueuedAt)
+	})
+	if err != nil {
+		return false, nil, err
+	}
+
+	var queued []queuedCandidate
+	shortCount := 0
+	longCount := 0
+	shortWait := d.queueShortWait()
+	longWait := d.queueLongWait()
+	for _, c := range allQueued {
+		if len(d.PrimaryHosts) > 0 && !slices.Contains(d.PrimaryHosts, c.Host) {
+			continue
+		}
+		queued = append(queued, c)
+		age := now.Sub(c.QueuedAt)
+		if age >= shortWait {
+			shortCount++
+		}
+		if age >= longWait {
+			longCount++
+		}
+	}
+	if shortCount < d.queueMinRuns() && longCount < 1 {
+		return false, nil, nil
+	}
+	return true, queued, nil
+}
+
+// ApproveProposal validates human-edited caps, marks the proposal approved, provisions the box
+// through Reconciler.Provision (calling Provider.Create), and links devbox_id on the proposal.
+func (d *Detector) ApproveProposal(ctx context.Context, accountID int64, proposalID, decidedBy string, opts ApprovalOpts) (Instance, error) {
+	if d.Reconciler == nil {
+		return Instance{}, errors.New("devbox reconciler is not configured")
+	}
+	now := d.now()
+
+	var spec Spec
+	var sessionID *string
+	var idleMin, hardMin int
+	var spendCap float64
+	var approved bool
+
+	err := pgx.BeginFunc(ctx, d.DB, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, LockKey); err != nil {
+			return err
+		}
+		var status string
+		var specRaw []byte
+		var expiresAt time.Time
+		err := tx.QueryRow(ctx, `SELECT status, session_id::text, spec_json, idle_timeout_min, hard_lifetime_min, spend_cap_usd, expires_at
+			FROM devbox_proposals
+			WHERE id = $1 AND account_id = $2 FOR UPDATE`, proposalID, accountID).
+			Scan(&status, &sessionID, &specRaw, &idleMin, &hardMin, &spendCap, &expiresAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrProposalNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if status != "pending" {
+			return ErrProposalNotPending
+		}
+		if !now.Before(expiresAt) {
+			if _, err := tx.Exec(ctx, `UPDATE devbox_proposals SET status = 'expired' WHERE id = $1`, proposalID); err != nil {
+				return err
+			}
+			return ErrProposalExpired
+		}
+		if err := json.Unmarshal(specRaw, &spec); err != nil {
+			return fmt.Errorf("decode proposal spec: %w", err)
+		}
+
+		if opts.IdleTimeoutMin != nil {
+			idleMin = *opts.IdleTimeoutMin
+		}
+		if opts.HardLifetimeMin != nil {
+			hardMin = *opts.HardLifetimeMin
+		}
+		if opts.SpendCapUSD != nil {
+			spendCap = *opts.SpendCapUSD
+		}
+		if idleMin < MinIdleTimeoutMin || idleMin > MaxIdleTimeoutMin ||
+			hardMin < MinHardLifetimeMin || hardMin > MaxHardLifetimeMin ||
+			idleMin > hardMin ||
+			spendCap <= 0 || spendCap > d.monthlyBudgetUSD() {
+			return ErrInvalidCaps
+		}
+		if spec.HourlyUSD > spendCap {
+			return fmt.Errorf("%w ($%.2f/h > $%.2f cap)", ErrBoxSpendCapExceeded, spec.HourlyUSD, spendCap)
+		}
+
+		var activeBoxes int
+		if err := tx.QueryRow(ctx, `SELECT count(*)::int FROM devbox_instances
+			WHERE account_id = $1 AND state IN ('provisioning', 'bootstrapping', 'ready', 'draining')`,
+			accountID).Scan(&activeBoxes); err != nil {
+			return err
+		}
+		if activeBoxes >= d.maxActiveBoxes() {
+			return ErrMaxActiveBoxes
+		}
+
+		monthStart := utcMonthStart(now)
+		monthEnd := monthStart.AddDate(0, 1, 0)
+		var spent float64
+		if err := tx.QueryRow(ctx, `SELECT coalesce(sum(accrued_usd), 0) FROM devbox_instances
+			WHERE account_id = $1 AND created_at >= $2 AND created_at < $3`,
+			accountID, monthStart, monthEnd).Scan(&spent); err != nil {
+			return err
+		}
+		if spent >= d.monthlyBudgetUSD() {
+			return fmt.Errorf("%w ($%.2f / $%.2f)", ErrMonthlyBudgetExceeded, spent, d.monthlyBudgetUSD())
+		}
+
+		estHours := d.estWorkHours() + float64(idleMin)/60.0
+		if hardHours := float64(hardMin) / 60.0; estHours > hardHours {
+			estHours = hardHours
+		}
+		estTotal := math.Round(estHours*spec.HourlyUSD*100) / 100
+		if spec.MonthlyUSD > 0 && estTotal > spec.MonthlyUSD {
+			estTotal = spec.MonthlyUSD
+		}
+
+		if _, err := tx.Exec(ctx, `UPDATE devbox_proposals
+			SET status = 'approved', idle_timeout_min = $2, hard_lifetime_min = $3, spend_cap_usd = $4,
+			    est_hours = $5, est_total_usd = $6, decided_at = $7, decided_by = $8
+			WHERE id = $1`,
+			proposalID, idleMin, hardMin, spendCap, estHours, estTotal, now, decidedBy); err != nil {
+			return err
+		}
+		approved = true
+		return nil
+	})
+	if err != nil {
+		// If the proposal just expired, commit the expiry outside the rolled-back tx.
+		if errors.Is(err, ErrProposalExpired) {
+			_, _ = d.DB.Exec(ctx, `UPDATE devbox_proposals SET status = 'expired' WHERE id = $1 AND status = 'pending'`, proposalID)
+			d.notifyProposalChanged(ctx, accountID, sessionID)
+		}
+		return Instance{}, err
+	}
+	if !approved {
+		return Instance{}, ErrProposalNotPending
+	}
+
+	hostName := generateDevboxHostName(now)
+	inst, err := d.Reconciler.Provision(ctx, accountID, hostName, spec, ProvisionOpts{
+		ProposalID:   proposalID,
+		IdleTimeout:  time.Duration(idleMin) * time.Minute,
+		HardLifetime: time.Duration(hardMin) * time.Minute,
+		SpendCapUSD:  spendCap,
+	})
+	if err != nil {
+		// Link any failed instance row created by Provision for auditability.
+		_, _ = d.DB.Exec(ctx, `UPDATE devbox_proposals
+			SET devbox_id = (SELECT id FROM devbox_instances WHERE proposal_id = $1 ORDER BY created_at DESC LIMIT 1)
+			WHERE id = $1 AND devbox_id IS NULL`, proposalID)
+		d.notifyProposalChanged(ctx, accountID, sessionID)
+		return Instance{}, err
+	}
+	if _, err := d.DB.Exec(ctx, `UPDATE devbox_proposals SET devbox_id = $2 WHERE id = $1`, proposalID, inst.ID); err != nil {
+		return inst, err
+	}
+	d.notifyProposalChanged(ctx, accountID, sessionID)
+	return inst, nil
+}
+
+// DenyProposal marks a pending devbox proposal as denied without provisioning anything.
+func (d *Detector) DenyProposal(ctx context.Context, accountID int64, proposalID, decidedBy string) error {
+	now := d.now()
+	var sessionID *string
+	err := pgx.BeginFunc(ctx, d.DB, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, LockKey); err != nil {
+			return err
+		}
+		var status string
+		var expiresAt time.Time
+		err := tx.QueryRow(ctx, `SELECT status, session_id::text, expires_at
+			FROM devbox_proposals WHERE id = $1 AND account_id = $2 FOR UPDATE`,
+			proposalID, accountID).Scan(&status, &sessionID, &expiresAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrProposalNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if status != "pending" {
+			return ErrProposalNotPending
+		}
+		if !now.Before(expiresAt) {
+			return ErrProposalExpired
+		}
+		if _, err := tx.Exec(ctx, `UPDATE devbox_proposals
+			SET status = 'denied', decided_at = $2, decided_by = $3
+			WHERE id = $1`, proposalID, now, decidedBy); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.DevboxTopic(accountID)); err != nil {
+			return err
+		}
+		if sessionID != nil && *sessionID != "" {
+			if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.GrimmTopic(*sessionID)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if errors.Is(err, ErrProposalExpired) {
+		_, _ = d.DB.Exec(ctx, `UPDATE devbox_proposals SET status = 'expired' WHERE id = $1 AND status = 'pending'`, proposalID)
+		d.notifyProposalChanged(ctx, accountID, sessionID)
+	}
+	return err
+}
+
+func (d *Detector) notifyProposalChanged(ctx context.Context, accountID int64, sessionID *string) {
+	_, _ = d.DB.Exec(ctx, fleet.NotifySQL, fleet.DevboxTopic(accountID))
+	if sessionID != nil && *sessionID != "" {
+		_, _ = d.DB.Exec(ctx, fleet.NotifySQL, fleet.GrimmTopic(*sessionID))
+	}
+}
+
+func generateDevboxHostName(now time.Time) string {
+	var b [3]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("devbox-%s-%s", now.UTC().Format("20060102"), hex.EncodeToString(b[:]))
+}
+
+func formatTriggerReason(queued []queuedCandidate, now time.Time) string {
+	if len(queued) == 0 {
+		return ""
+	}
+	oldest := now.Sub(queued[0].QueuedAt)
+	hosts := make([]string, 0, len(queued))
+	for _, q := range queued {
+		if age := now.Sub(q.QueuedAt); age > oldest {
+			oldest = age
+		}
+		if !slices.Contains(hosts, q.Host) {
+			hosts = append(hosts, q.Host)
+		}
+	}
+	oldestMin := max(int(math.Round(oldest.Minutes())), 1)
+	word := "runs"
+	if len(queued) == 1 {
+		word = "run"
+	}
+	return fmt.Sprintf("%d %s queued on %s (oldest %dm)", len(queued), word, strings.Join(hosts, ", "), oldestMin)
+}
+
+func providerLabel(name string) string {
+	switch name {
+	case ProviderHetznerAuction:
+		return "Hetzner Auction"
+	case "hetzner_cloud":
+		return "Hetzner Cloud"
+	default:
+		return name
+	}
+}
