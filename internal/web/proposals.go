@@ -51,17 +51,23 @@ func (a *app) withdrawProposal(acct accounts.Account, host string) http.HandlerF
 func (a *app) decideProposal(action string) func(viewer) http.HandlerFunc {
 	return func(v viewer) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-store")
 			var body struct {
-				Reason string `json:"reason,omitempty"`
+				Reason  string                            `json:"reason,omitempty"`
+				Secrets []workflow.LaunchSecretSubmission `json:"secrets,omitempty"`
 			}
 			if !decodeJSON(w, r, &body) {
 				return
 			}
 			var err error
 			if action == "reopen" {
+				if len(body.Secrets) > 0 {
+					http.Error(w, "secrets can only be attached when approving a run proposal", http.StatusBadRequest)
+					return
+				}
 				err = a.wf.Reopen(r.Context(), v.acct.ID, r.PathValue("id"))
 			} else {
-				err = a.wf.DecideWithReason(r.Context(), v.acct.ID, r.PathValue("id"), action, body.Reason)
+				err = a.wf.DecideWithSecrets(r.Context(), v.acct.ID, v.acct.Username, r.PathValue("id"), action, body.Reason, body.Secrets)
 			}
 			if err != nil {
 				workflowError(w, err)

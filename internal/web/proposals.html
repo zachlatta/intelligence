@@ -33,6 +33,21 @@
 .review-comment .request, #error, #comment-error {border:1px solid var(--red-line);border-radius:var(--radius);background:var(--red-bg);color:var(--red);}
 #error, #comment-error {padding:.55rem .8rem;margin:.6rem 0;font-size:13px;white-space:pre-wrap;overflow-wrap:anywhere;}
 #error:empty, #comment-error:empty, #thread-update:empty {display:none;}
+.secret-box { margin: 1rem 0; padding: .9rem 1.1rem; border: 1px solid var(--orange-line); border-radius: var(--radius-lg); background: var(--panel); }
+.secret-box-head { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; margin-bottom: .65rem; }
+.secret-box-head h2 { margin: 0; font-size: .95rem; }
+.secret-field { margin-top: .7rem; }
+.secret-field:first-of-type { margin-top: 0; }
+.secret-field label { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin: 0 0 .25rem; font-weight: 600; font-size: 13px; }
+.secret-field .secret-purpose { margin: 0 0 .35rem; font-size: 12.5px; color: var(--muted); }
+.secret-input-row { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
+.secret-input-row input, .secret-input-row textarea { flex: 1; min-width: 0; font-family: var(--mono); font-size: 12.5px; }
+.secret-input-row textarea.masked { -webkit-text-security: disc; }
+.adhoc-secret-row { margin-top: .7rem; padding-top: .7rem; border-top: 1px solid var(--line); }
+.adhoc-secret-head { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; margin-bottom: .35rem; }
+.adhoc-secret-head input[type="text"] { flex: 1; min-width: 10rem; }
+.adhoc-secret-ml { display: inline-flex; align-items: center; gap: .3rem; font-size: 12px; color: var(--muted); margin: 0; font-weight: 400; }
+.secret-box-foot { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-top: .75rem; }
 @media(max-width:650px){.review-pair{grid-template-columns:minmax(0,1fr);}}
 </style></head><body>{{template "top" "/workflow-proposals"}}{{end}}
 
@@ -58,6 +73,33 @@
 {{if .Dependencies}}<p class="meta"><strong>Waits on</strong> (starts automatically once satisfied after approval):</p><ul>{{range .Dependencies}}<li><a href="{{.URL}}">{{or .Title .ShortID}}</a> <span class="badge">{{.Status}}</span> <span class="meta">{{.Kind}} {{.ShortID}} · {{.Condition}} · {{.State}}</span></li>{{end}}</ul>{{end}}
 {{if .Dependents}}<p class="meta"><strong>Depended on by:</strong></p><ul>{{range .Dependents}}<li><a href="{{.URL}}">{{or .Title .ShortID}}</a> <span class="badge">{{.Status}}</span> <span class="meta">{{.Kind}} {{.ShortID}} · {{.Condition}}</span></li>{{end}}</ul>{{end}}
 </section>{{end}}
+{{if and .Pending (eq .Operation "run")}}
+<section class="secret-box" id="launch-secrets-box" data-secrets-configured="{{.SecretsConfigured}}">
+  <div class="secret-box-head">
+    <h2>Launch secrets</h2>
+    <span class="badge">Optional</span>
+    <span class="meta">Optional at launch — encrypted by Intelligence, scoped to this run, wiped when it ends or after 7 days. Leave blank to let the run ask later.</span>
+  </div>
+  {{if not .SecretsConfigured}}
+  <p class="request" role="alert">Secret storage is not configured on this server: set <code>INTELLIGENCE_SECRETS_KEY</code> to attach secrets. You can still approve and start without secrets.</p>
+  {{end}}
+  {{range $i, $s := .SecretSlots}}
+  <div class="secret-field" data-secret-slot-row>
+    <label for="launch-secret-{{$i}}">{{$s.Name}}{{if $s.Username}} <span class="meta">(username: <span class="mono">{{$s.Username}}</span>)</span>{{end}}</label>
+    {{if $s.Purpose}}<p class="secret-purpose">{{$s.Purpose}}</p>{{end}}
+    <div class="secret-input-row">
+      {{if $s.Multiline}}<textarea class="secret-multiline masked" id="launch-secret-{{$i}}" data-launch-secret-name="{{$s.Name}}" data-launch-secret-multiline="true" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" rows="3" placeholder="Optional — leave blank to let the run ask later"{{if not $.SecretsConfigured}} disabled{{end}}></textarea>
+      {{else}}<input type="password" id="launch-secret-{{$i}}" data-launch-secret-name="{{$s.Name}}" autocomplete="new-password" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Optional — leave blank to let the run ask later"{{if not $.SecretsConfigured}} disabled{{end}}>{{end}}
+      <button type="button" class="btn sm ghost" data-toggle-secret="launch-secret-{{$i}}"{{if not $.SecretsConfigured}} disabled{{end}}>Show</button>
+    </div>
+  </div>
+  {{end}}
+  <div id="adhoc-secrets"></div>
+  <div class="secret-box-foot">
+    <button type="button" class="btn sm" id="add-launch-secret"{{if not .SecretsConfigured}} disabled{{end}}>+ Add secret</button>
+  </div>
+</section>
+{{end}}
 <div class="review-toolbar"><div class="review-actions">{{if .Pending}}<button class="btn primary" data-action="approve">{{if eq .Operation "run"}}Approve run{{else}}Approve change{{end}}</button><button class="btn" data-action="reject">Reject</button>{{end}}{{if .Reopenable}}<button class="btn" data-action="reopen">Reopen</button>{{end}}{{if .Applied}}<button class="btn" data-action="undo">Undo change</button>{{end}}<a class="btn" href="#discussion">Ask a question</a></div><p id="error" role="alert"></p><p class="meta">{{if eq .Operation "run"}}Approval starts one run with the full task below. No run starts before approval. Workflow changes require a fresh proposal. A started run cannot be undone here; use its run page to cancel it.{{else}}Approval applies the reviewed change. Undo restores the saved prior workflow state. Later workflow edits prevent approval or undo.{{end}}</p></div>
 {{if eq .Operation "run"}}<section class="review-change"><h2 class="section-title">Full task input</h2><p class="meta">Quoted task data for the proposed run of {{.Target}} · v{{.BaseVersion}}.</p><blockquote><pre class="review-text">{{.Input}}</pre></blockquote></section>
 <details class="review-full"><summary>Workflow to run</summary>{{template "workflow-state" .BeforeState}}</details>
@@ -143,7 +185,180 @@ document.getElementById('discussion').addEventListener('click',async event=>{
     warn: (msg) => { error.textContent = msg; } });
 })();
 </script>{{end}}
-<script>document.querySelectorAll('[data-action]').forEach(button=>button.onclick=async()=>{document.querySelectorAll('[data-action]').forEach(b=>b.disabled=true);document.querySelector('#error').textContent='';try{const res=await fetch('/api/workflow-proposals/{{.ID}}/'+button.dataset.action,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});if(!res.ok)throw new Error(await res.text());location.reload();}catch(e){document.querySelector('#error').textContent=e.message;document.querySelectorAll('[data-action]').forEach(b=>b.disabled=false);}});</script></body></html>{{end}}
+<script>
+(() => {
+  const box = document.getElementById('launch-secrets-box');
+  const approveBtn = document.querySelector('[data-action="approve"]');
+  const adhocWrap = document.getElementById('adhoc-secrets');
+  const addBtn = document.getElementById('add-launch-secret');
+  const baseApproveLabel = approveBtn ? approveBtn.textContent : '';
+  let adhocSeq = 0;
+
+  function toggleMask(input, btn) {
+    if (!input) return;
+    if (input.tagName === 'TEXTAREA') {
+      const masked = input.classList.toggle('masked');
+      btn.textContent = masked ? 'Show' : 'Hide';
+    } else {
+      const hidden = input.type === 'password';
+      input.type = hidden ? 'text' : 'password';
+      btn.textContent = hidden ? 'Hide' : 'Show';
+    }
+  }
+
+  function updateApproveLabel() {
+    if (!box || !approveBtn) return;
+    let count = 0;
+    box.querySelectorAll('[data-launch-secret-name]').forEach((el) => { if (el.value !== '') count++; });
+    box.querySelectorAll('[data-adhoc-row]').forEach((row) => {
+      const val = row.querySelector('[data-adhoc-value]');
+      if (val && val.value !== '') count++;
+    });
+    approveBtn.textContent = count > 0 ? `${baseApproveLabel} (${count} ${count === 1 ? 'secret' : 'secrets'})` : baseApproveLabel;
+  }
+
+  function makeValueInput(id, multiline) {
+    const el = document.createElement(multiline ? 'textarea' : 'input');
+    el.id = id;
+    el.dataset.adhocValue = 'true';
+    el.setAttribute('autocorrect', 'off');
+    el.setAttribute('autocapitalize', 'off');
+    el.spellcheck = false;
+    if (multiline) {
+      el.className = 'secret-multiline masked';
+      el.rows = 3;
+      el.autocomplete = 'off';
+      el.placeholder = 'Secret value (several lines allowed)';
+    } else {
+      el.type = 'password';
+      el.autocomplete = 'new-password';
+      el.placeholder = 'Secret value';
+    }
+    return el;
+  }
+
+  function addAdhocRow() {
+    if (!adhocWrap) return;
+    const id = 'adhoc-secret-val-' + (++adhocSeq);
+    const row = document.createElement('div');
+    row.className = 'adhoc-secret-row';
+    row.dataset.adhocRow = 'true';
+    const head = document.createElement('div');
+    head.className = 'adhoc-secret-head';
+    const nameInput = document.createElement('input');
+    nameInput.type = 'text';
+    nameInput.dataset.adhocName = 'true';
+    nameInput.placeholder = 'Secret name (e.g. Stripe API key)';
+    nameInput.autocomplete = 'off';
+    const mlLabel = document.createElement('label');
+    mlLabel.className = 'adhoc-secret-ml';
+    const mlCheck = document.createElement('input');
+    mlCheck.type = 'checkbox';
+    mlCheck.dataset.adhocMultiline = 'true';
+    mlLabel.append(mlCheck, ' Multiline');
+    const rmBtn = document.createElement('button');
+    rmBtn.type = 'button';
+    rmBtn.className = 'btn sm ghost';
+    rmBtn.textContent = 'Remove';
+    rmBtn.onclick = () => {
+      const val = row.querySelector('[data-adhoc-value]');
+      if (val) val.value = '';
+      row.remove();
+      updateApproveLabel();
+    };
+    head.append(nameInput, mlLabel, rmBtn);
+
+    const valRow = document.createElement('div');
+    valRow.className = 'secret-input-row';
+    let valInput = makeValueInput(id, false);
+    const toggleBtn = document.createElement('button');
+    toggleBtn.type = 'button';
+    toggleBtn.className = 'btn sm ghost';
+    toggleBtn.textContent = 'Show';
+    toggleBtn.onclick = () => toggleMask(row.querySelector('[data-adhoc-value]'), toggleBtn);
+    mlCheck.onchange = () => {
+      const prev = row.querySelector('[data-adhoc-value]');
+      const cur = prev ? prev.value : '';
+      const next = makeValueInput(id, mlCheck.checked);
+      next.value = cur;
+      if (prev) prev.replaceWith(next);
+      toggleBtn.textContent = 'Show';
+    };
+    valRow.append(valInput, toggleBtn);
+    row.append(head, valRow);
+    adhocWrap.append(row);
+    nameInput.focus();
+  }
+
+  if (box) {
+    box.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('[data-toggle-secret]');
+      if (!btn) return;
+      toggleMask(document.getElementById(btn.dataset.toggleSecret), btn);
+    });
+    box.addEventListener('input', updateApproveLabel);
+    if (addBtn) addBtn.onclick = addAdhocRow;
+  }
+
+  function collectLaunchSecrets() {
+    if (!box) return [];
+    const out = [];
+    box.querySelectorAll('[data-launch-secret-name]').forEach((el) => {
+      if (el.value !== '') {
+        out.push({ name: el.dataset.launchSecretName, value: el.value, multiline: el.dataset.launchSecretMultiline === 'true' });
+      }
+    });
+    box.querySelectorAll('[data-adhoc-row]').forEach((row) => {
+      const nameEl = row.querySelector('[data-adhoc-name]');
+      const valEl = row.querySelector('[data-adhoc-value]');
+      const mlEl = row.querySelector('[data-adhoc-multiline]');
+      const name = (nameEl?.value || '').trim();
+      const val = valEl?.value || '';
+      if (!name && !val) return;
+      if (!name || !val) throw new Error('Each added secret needs both a name and a value (or remove the row).');
+      out.push({ name, value: val, multiline: !!mlEl?.checked });
+    });
+    return out;
+  }
+
+  function clearLaunchSecrets() {
+    if (!box) return;
+    box.querySelectorAll('[data-launch-secret-name], [data-adhoc-value]').forEach((el) => { el.value = ''; });
+    updateApproveLabel();
+  }
+
+  document.querySelectorAll('[data-action]').forEach((button) => {
+    button.onclick = async () => {
+      const action = button.dataset.action;
+      document.querySelector('#error').textContent = '';
+      let payload = {};
+      if (action === 'approve' && box) {
+        try {
+          const secrets = collectLaunchSecrets();
+          if (secrets.length > 0) payload = { secrets };
+        } catch (e) {
+          document.querySelector('#error').textContent = e.message;
+          return;
+        }
+      }
+      document.querySelectorAll('[data-action]').forEach((b) => { b.disabled = true; });
+      try {
+        const res = await fetch('/api/workflow-proposals/{{.ID}}/' + action, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) throw new Error(await res.text());
+        clearLaunchSecrets();
+        location.reload();
+      } catch (e) {
+        document.querySelector('#error').textContent = e.message;
+        document.querySelectorAll('[data-action]').forEach((b) => { b.disabled = false; });
+      }
+    };
+  });
+})();
+</script></body></html>{{end}}
 
 {{define "proposals"}}{{template "proposal-head" "Workflow proposals"}}<main class="container page mid"><div class="page-head"><div><h1>Workflow proposals</h1><p class="sub">Pending proposals appear first. Each link opens a review; no change is applied by opening it.</p></div></div>
 {{range .}}<article class="proposal-item {{if .Pending}}pending{{end}}"><h2><a href="/workflow-proposals/{{.ID}}">{{.Headline}}</a></h2><p>{{.Status}} · {{.Operation}} · {{.Target}}{{if .BaseVersion}} · v{{.BaseVersion}}{{else}} · new workflow{{end}}{{with .StartedRunID}} → <a href="/workflow-runs/{{.}}">Run</a>{{end}}{{if .ResultVersion}} → <a href="/workflows/{{.WorkflowID}}/versions/{{.ResultVersion}}">v{{.ResultVersion}}</a>{{end}}</p>

@@ -292,12 +292,45 @@ func (e *Engine) StartRunWithDependencies(ctx context.Context, account int64, wo
 // StartRunWithRepoAndDependencies starts a run of workflowID with an optional explicit repository
 // and optional upstream run/proposal dependencies.
 func (e *Engine) StartRunWithRepoAndDependencies(ctx context.Context, account int64, workflowID, input, host, repo string, dependsOn []string, condition string) (string, error) {
+	return e.StartRunWithSecrets(ctx, account, "", workflowID, input, host, repo, dependsOn, condition, nil)
+}
+
+// StartRunWithSecrets starts a run of workflowID with optional explicit repository, upstream
+// dependencies, and launch-time encrypted secrets submitted from the browser.
+func (e *Engine) StartRunWithSecrets(ctx context.Context, account int64, actorUsername, workflowID, input, host, repo string, dependsOn []string, condition string, secrets []LaunchSecretSubmission) (string, error) {
+	var err error
+	secrets, err = validateLaunchSecrets(secrets)
+	if err != nil {
+		return "", err
+	}
+	if len(secrets) > 0 && e.SecretBox == nil {
+		return "", ErrSecretsNotConfigured
+	}
+	var launch *launchSecretsContext
+	if len(secrets) > 0 {
+		launch = &launchSecretsContext{Actor: actorUsername, Submissions: secrets}
+	}
 	if len(dependsOn) == 0 {
-		return e.startRunWithRepo(ctx, account, workflowID, input, host, repo)
+		ctx, err = e.prepareVerifiedTree(ctx, account, workflowID, input, host)
+		if err != nil {
+			return "", err
+		}
+		ctx, flushPushes := e.CollectPushes(ctx)
+		var id string
+		err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+			var err error
+			id, err = e.startRunWithDepsAndSecretsTx(ctx, tx, account, workflowID, input, host, repo, time.Time{}, nil, launch)
+			return err
+		})
+		if err == nil {
+			e.sendFailureAlertsBestEffort(ctx)
+			flushPushes()
+		}
+		return id, err
 	}
 	ctx, flushPushes := e.CollectPushes(ctx)
 	var id string
-	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		if err := lockWorkflowAccount(ctx, tx, account); err != nil {
 			return err
 		}
@@ -305,7 +338,7 @@ func (e *Engine) StartRunWithRepoAndDependencies(ctx context.Context, account in
 		if err != nil {
 			return err
 		}
-		id, err = e.startRunWithDepsTx(ctx, tx, account, workflowID, input, host, repo, time.Time{}, deps)
+		id, err = e.startRunWithDepsAndSecretsTx(ctx, tx, account, workflowID, input, host, repo, time.Time{}, deps, launch)
 		return err
 	})
 	if err == nil {

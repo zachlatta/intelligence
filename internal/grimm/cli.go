@@ -39,8 +39,8 @@ A message, task or rule is the rest of the line, - for stdin, or --file PATH.
   ctl archive <name|all>                 archive finished workers (files stay)
   ctl directive list | add <rule>|- | remove <n>
   ctl workflow catalog                   list saved workflows (name, trigger, host, steps)
-  ctl workflow request --workflow <id|name> [--summary S] [--host H] [--replaces <proposal-id>] [--repo <path>] [--after <run-or-proposal-id>]... [--after-condition on_success|on_any_finish] <input>|-
-                                         --host runs it on host H instead of the workflow's (--repo: its path on H); --after waits for upstream run/proposal(s)
+  ctl workflow request --workflow <id|name> [--summary S] [--host H] [--replaces <proposal-id>] [--repo <path>] [--after <run-or-proposal-id>]... [--after-condition on_success|on_any_finish] [--secret-slot "<name>[: <purpose>]"]... [--multiline-secret-slot "<name>[: <purpose>]"]... <input>|-
+                                         --host runs it on host H instead of the workflow's (--repo: its path on H); --after waits for upstream run/proposal(s); --secret-slot declares optional secret slots Zach may fill at launch (metadata only, never values)
   ctl workflow withdraw <proposal-id> --reason <why>
   ctl workflow list [--all] | status <proposal-or-run-id>
                                          --all lists everything waiting on the human across all sessions & workflows
@@ -155,6 +155,7 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 	var since int64
 	var attachIDs []string
 	var afterIDs []string
+	var secretSlots []workflow.SecretRequest
 	var artifacts []string
 	mine := false
 	allFlag := false
@@ -196,6 +197,24 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 				val = rest[i]
 			}
 			afterIDs = append(afterIDs, val)
+			continue
+		}
+		if (name == "--secret-slot" || name == "--multiline-secret-slot") && strings.HasPrefix(a, "--") {
+			if !hasVal {
+				if i+1 >= len(rest) {
+					return c, fmt.Errorf("%s needs a value", name)
+				}
+				i++
+				val = rest[i]
+			}
+			req, err := workflow.ParseSecretFlag(val)
+			if err != nil {
+				return c, err
+			}
+			if name == "--multiline-secret-slot" {
+				req.Multiline = true
+			}
+			secretSlots = append(secretSlots, req)
 			continue
 		}
 		if name == "--since" && strings.HasPrefix(a, "--") {
@@ -255,6 +274,10 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 	c.Since = since
 	c.All = allFlag
 	c.After = afterIDs
+	if len(secretSlots) > 0 && (group != "ctl" || verb != "workflow" || len(pos) == 0 || pos[0] != "request") {
+		return c, errors.New("--secret-slot and --multiline-secret-slot are only valid on ctl workflow request")
+	}
+	c.SecretSlots = secretSlots
 	readText := func(from int, maxBytes int64) (string, error) {
 		switch {
 		case file != "":
