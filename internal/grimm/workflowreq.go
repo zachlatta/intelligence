@@ -86,6 +86,20 @@ func chooseRunHostFor(ctx context.Context, tx pgx.Tx, account int64, wfName, def
 	if hostFlag == "" || hostFlag == defHost {
 		return defHost, nil
 	}
+	if hostFlag == workflow.HostAuto {
+		// Placed when approved, on a connected, available host with the repository and room.
+		if repo = strings.TrimSpace(repo); repo != "" && !hasDeps {
+			var has bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM host_repositories hr JOIN host_keys k ON k.host = hr.host
+				WHERE k.account_id = $1 AND hr.directory = $2)`, account, repo).Scan(&has); err != nil {
+				return "", err
+			}
+			if !has {
+				return "", badRequest("--host auto: no host of this account's has reported the repository %s (host_repositories lists them)", repo)
+			}
+		}
+		return workflow.HostAuto, nil
+	}
 	if !hostclient.ValidName(hostFlag) {
 		return "", badRequest("--host %q is not a host's name", hostFlag)
 	}
@@ -1067,6 +1081,66 @@ func (s *Service) cancelWorkflow(ctx context.Context, account int64, host, agent
 		return "", err
 	}
 	return fmt.Sprintf("canceled %s (run %s): %s", wfName, shortID(runID), reason), nil
+}
+
+// moveWorkflow moves a queued run this session steers to another host, or to auto, in place
+// (`ctl workflow move <run> --host H|auto`): the same run and approval, never a second proposal.
+func (s *Service) moveWorkflow(ctx context.Context, account int64, host, agent string, c Call) (string, error) {
+	if s.Workflows == nil {
+		return "", refuse(503, "workflow engine is not configured")
+	}
+	if len(c.Args) < 2 || strings.TrimSpace(c.Host) == "" {
+		return "", badRequest("workflow move <run> --host <H|auto>")
+	}
+	var sess Session
+	var runID, propID, wfName string
+	if err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		who, err := whoIs(ctx, tx, account, host, agent)
+		if err != nil {
+			return err
+		}
+		if who.Role != "manager" {
+			return refuse(403, "only the Grimm manager can move workflow runs; post to grimm on the bus instead")
+		}
+		sess, err = activeSession(ctx, tx, 0, who.Session)
+		if err != nil {
+			return err
+		}
+		l, err := resolveSessionRun(ctx, tx, sess.ID, c.Args[1])
+		if err != nil {
+			return err
+		}
+		if !l.CanSteer {
+			return steerRefusal(l, "move")
+		}
+		runID, propID, wfName = l.RunID, l.ProposalID, l.WfName
+		return nil
+	}); err != nil {
+		return "", err
+	}
+	actCtx := workflow.WithGrimmActor(ctx, workflow.GrimmActor{SessionID: sess.ID, AgentID: agent})
+	msg, err := s.Workflows.MoveRunHost(actCtx, sess.Account, runID, strings.TrimSpace(c.Host))
+	if err != nil {
+		return "", mapWorkflowError(err)
+	}
+	if err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		locked, err := activeSession(ctx, tx, 0, sess.ID)
+		if err != nil {
+			return err
+		}
+		if err := event(ctx, tx, locked, ManagerName, "workflow_moved", "info",
+			fmt.Sprintf("%s (%s): %s", wfName, shortID(runID), msg),
+			map[string]string{"proposalId": propID, "runId": runID}); err != nil {
+			return err
+		}
+		return notify(ctx, tx, locked.ID)
+	}); err != nil {
+		return "", err
+	}
+	if s.Workflows != nil {
+		_ = s.Workflows.StartQueued(ctx) // best effort: the queue's ticker picks up what this misses
+	}
+	return fmt.Sprintf("%s (run %s): %s", wfName, shortID(runID), msg), nil
 }
 
 func mapWorkflowError(err error) error {

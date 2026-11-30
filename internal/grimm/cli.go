@@ -60,6 +60,9 @@ A message, task or rule is the rest of the line, - for stdin, or --file PATH.
                                          attach inline action controls in chat for any account pending proposal, waiting ask, sign-off,
                                          secret, or this session's pending steer request (alias: ctl workflow attach)
   ctl workflow cancel <run> --why <reason>
+  ctl workflow move <run> --host <H|auto>
+                                         move a queued run that has not started to host H (one with its repository), or to auto:
+                                         wherever the queue finds room; the same run and approval, never a second one
   bus read [--limit N] [--mine] [--unread]
                                          the shared message board (unread first, marks read)
   bus show <id>                          one bus message in full (#N from a wakeup)
@@ -461,6 +464,11 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 				return c, errors.New("workflow steer <run> [--reason <why>]")
 			}
 			c.Args = pos
+		case "move":
+			if len(pos) != 2 || strings.TrimSpace(c.Host) == "" {
+				return c, errors.New("workflow move <run> --host <H|auto>")
+			}
+			c.Args = pos
 		case "cancel":
 			if len(pos) != 2 {
 				return c, errors.New("workflow cancel <run> --why <reason>")
@@ -470,7 +478,7 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 			}
 			c.Args = pos
 		default:
-			return c, errors.New("workflow catalog | request | withdraw | prefill | attach | list | status | events | peek | input | track | untrack | steer | cancel")
+			return c, errors.New("workflow catalog | request | withdraw | prefill | attach | list | status | events | peek | input | track | untrack | steer | cancel | move")
 		}
 	case "bus read":
 		c.Verb = "bus-read"

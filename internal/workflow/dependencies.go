@@ -549,6 +549,11 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 		return err
 	}
 
+	// A run on host auto goes to a host with its repository before the checks below.
+	r, err := e.placeReleasedAuto(ctx, tx, r)
+	if err != nil {
+		return err
+	}
 	if err := ownsHost(ctx, tx, r.Account, r.Host); err != nil {
 		return failStart(err.Error())
 	}
@@ -727,7 +732,7 @@ func (e *Engine) ReconcileDependencies(ctx context.Context) error {
 			txCtx, flushPushes := e.CollectPushes(prepCtx)
 			var changed bool
 			err := pgx.BeginFunc(txCtx, e.p, func(tx pgx.Tx) error {
-				if err := lockQueue(txCtx, tx, c.host); err != nil {
+				if err := e.lockReleaseQueues(txCtx, tx, c.id, c.host); err != nil {
 					return err
 				}
 				r, err := scanRun(tx.QueryRow(txCtx, runSelect+"WHERE r.id = $1 FOR UPDATE OF r", c.id))
@@ -806,7 +811,7 @@ func (e *Engine) StartAnywayFromBrowser(ctx context.Context, account int64, runI
 		if err != nil {
 			return err
 		}
-		if err := lockQueue(ctx, tx, host); err != nil {
+		if err := e.lockReleaseQueues(ctx, tx, runID, host); err != nil {
 			return err
 		}
 		r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1 AND r.account_id = $2 FOR UPDATE OF r", runID, account))

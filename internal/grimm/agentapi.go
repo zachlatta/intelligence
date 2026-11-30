@@ -103,6 +103,8 @@ func (s *Service) AgentCall(ctx context.Context, changes *fleet.Changes, account
 			return s.refuseGrimmWorkflowAction(ctx, account, host, agent, c.Args[0])
 		case "cancel":
 			return s.cancelWorkflow(ctx, account, host, agent, c)
+		case "move":
+			return s.moveWorkflow(ctx, account, host, agent, c)
 		case "track":
 			return s.trackWorkflow(ctx, account, host, agent, c)
 		case "untrack":

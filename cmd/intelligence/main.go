@@ -154,7 +154,9 @@ type serverSettings struct {
 	// WORKFLOW_QUEUE_LOAD_PER_CPU: when a host is near capacity, so a new workflow run queues; each
 	// defaults to workflow.DefaultLimits (85, 80, 95 and 1.5), and 0 or "off" turns it off.
 	// WORKFLOW_QUEUE_MEM_PEAKS (default 1): how many peaks of the runs going the host keeps room
-	// for beside a new run's own.
+	// for beside a new run's own. WORKFLOW_QUEUE_REPLACE_AFTER (default 30m; 0 or "off" turns it
+	// off): how long a run waits queued on a named host before the queue re-places it, once, on
+	// another eligible host with room.
 	QueueLimits workflow.Limits
 	// VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY and VAPID_SUBJECT enable Web Push notifications for the PWA;
 	// unset turns Web Push off gracefully.
@@ -300,6 +302,17 @@ func queueLimits(getenv func(string) string) (workflow.Limits, error) {
 			return l, fmt.Errorf("WORKFLOW_QUEUE_MEM_PEAKS %q: want a whole number of runs, 0 or more", v)
 		}
 		l.MemPeaks = n
+	}
+	switch v := strings.TrimSpace(getenv("WORKFLOW_QUEUE_REPLACE_AFTER")); v {
+	case "":
+	case "off", "0":
+		l.ReplaceAfter = 0
+	default:
+		d, err := time.ParseDuration(v)
+		if err != nil || d < 0 {
+			return l, fmt.Errorf("WORKFLOW_QUEUE_REPLACE_AFTER %q: want a duration such as 30m, 0 or off", v)
+		}
+		l.ReplaceAfter = d
 	}
 	return l, nil
 }

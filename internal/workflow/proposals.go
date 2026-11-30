@@ -222,7 +222,26 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 			if r.Host == before.Definition.Host {
 				r.Host = "" // the workflow's own host is the default, not a choice
 			}
-			if r.Host != "" {
+			if r.Host == HostAuto {
+				// Placed when approved: the run's repository must be on some host of the account's.
+				norm := before.Definition.normalized()
+				required, _, err := placementRepos(norm, r.Input, r.Repo)
+				if err != nil {
+					return err
+				}
+				if len(r.DependsOn) == 0 {
+					for _, repo := range required {
+						var has bool
+						if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM host_repositories hr JOIN host_keys k ON k.host = hr.host
+							WHERE k.account_id = $1 AND hr.directory = $2)`, account, repo).Scan(&has); err != nil {
+							return err
+						}
+						if !has {
+							return bad("host auto: no host of this account's reports the repository %s", repo)
+						}
+					}
+				}
+			} else if r.Host != "" {
 				if err := ownsHost(ctx, tx, account, r.Host); err != nil {
 					return err
 				}
@@ -237,7 +256,7 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 				if norm.Project.Mode == ProjectMap {
 					return bad("mapped project workflows do not accept an explicit repo")
 				}
-				if norm.Project.Mode == ProjectMatch && len(r.DependsOn) == 0 {
+				if norm.Project.Mode == ProjectMatch && len(r.DependsOn) == 0 && r.Host != HostAuto {
 					targetHost := before.Definition.Host
 					if r.Host != "" {
 						targetHost = r.Host
