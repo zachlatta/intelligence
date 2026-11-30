@@ -308,8 +308,8 @@ func TestGCStaleHashesDropsIdleAndSparesActive(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := gcStaleHashes(ctx, admin, db.MigrationHash()); err != nil {
-		t.Fatalf("gcStaleHashes: %v", err)
+	if _, err := gcStaleHashesLocked(ctx, admin, db.MigrationHash(), true); err != nil {
+		t.Fatalf("gcStaleHashesLocked: %v", err)
 	}
 
 	dbExists := func(name string) bool {

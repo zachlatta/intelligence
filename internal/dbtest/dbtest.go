@@ -450,13 +450,24 @@ func isHex12(s string) bool {
 // gcStaleHashes drops template and slot databases (and their read-only/account roles) belonging
 // to migration hashes other than keepHash, skipping any hash that holds a template/slot advisory
 // lock or has an active connection so concurrent worktrees on other branches are never disrupted.
+// When wait is false (normal startup), it skips immediately if another process holds gcLockKey.
 func gcStaleHashes(ctx context.Context, admin *pgx.Conn, keepHash string) (int, error) {
-	var locked bool
-	if err := admin.QueryRow(ctx, "SELECT pg_try_advisory_lock($1)", gcLockKey).Scan(&locked); err != nil {
-		return 0, err
-	}
-	if !locked {
-		return 0, nil
+	return gcStaleHashesLocked(ctx, admin, keepHash, false)
+}
+
+func gcStaleHashesLocked(ctx context.Context, admin *pgx.Conn, keepHash string, wait bool) (int, error) {
+	if wait {
+		if _, err := admin.Exec(ctx, "SELECT pg_advisory_lock($1)", gcLockKey); err != nil {
+			return 0, err
+		}
+	} else {
+		var locked bool
+		if err := admin.QueryRow(ctx, "SELECT pg_try_advisory_lock($1)", gcLockKey).Scan(&locked); err != nil {
+			return 0, err
+		}
+		if !locked {
+			return 0, nil
+		}
 	}
 	defer admin.Exec(context.Background(), "SELECT pg_advisory_unlock($1)", gcLockKey) //nolint:errcheck
 
