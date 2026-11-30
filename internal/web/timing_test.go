@@ -99,10 +99,7 @@ func TestRequestTimingIsReadableBySQL(t *testing.T) {
 	if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"/login"`) || !strings.Contains(res.Body.String(), `"/workflows"`) {
 		t.Fatalf("SQL: %d %s", res.Code, res.Body)
 	}
-	other, err := h.store.Create(t.Context(), "other", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	other := extraAccountFor(t, h, "other")
 	res = call(t, h, http.MethodPost, "/api/sql", `{"query":"SELECT route FROM http_requests WHERE account_id IS NOT NULL"}`, sameOriginFetch, sessionFor(t, h.store, other))
 	if res.Code != http.StatusOK || strings.Contains(res.Body.String(), "/workflows") {
 		t.Errorf("another account read the first's requests: %d %s", res.Code, res.Body)
@@ -136,10 +133,7 @@ func TestPageLoadBeacon(t *testing.T) {
 		t.Errorf("stored the raw path: %s", res.Body)
 	}
 	// another account reads none of them
-	other, err := h.store.Create(t.Context(), "other", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	other := extraAccountFor(t, h, "other")
 	res = call(t, h, http.MethodPost, "/api/sql", `{"query":"SELECT count(*) FROM page_loads"}`, sameOriginFetch, sessionFor(t, h.store, other))
 	if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `[[0]]`) {
 		t.Errorf("another account read the first's page loads: %d %s", res.Code, res.Body)

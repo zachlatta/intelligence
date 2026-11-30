@@ -6,7 +6,9 @@ package db
 
 import (
 	"context"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -14,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -28,6 +31,36 @@ var migrations embed.FS
 
 // migrateLock serializes migrations across app instances starting at once.
 const migrateLock = 7356216601
+
+var (
+	migrationHashOnce sync.Once
+	migrationHashVal  string
+)
+
+// MigrationHash returns a short deterministic hex digest of all embedded migration files
+// (names and contents in apply order). Test helpers use it to key shared template databases.
+func MigrationHash() string {
+	migrationHashOnce.Do(func() {
+		dir := migrationDir()
+		names, err := migrationNames(dir)
+		if err != nil {
+			panic(err)
+		}
+		h := sha256.New()
+		for _, name := range names {
+			h.Write([]byte(name))
+			h.Write([]byte{0})
+			data, err := fs.ReadFile(dir, name)
+			if err != nil {
+				panic(err)
+			}
+			h.Write(data)
+			h.Write([]byte{0})
+		}
+		migrationHashVal = hex.EncodeToString(h.Sum(nil))[:12]
+	})
+	return migrationHashVal
+}
 
 // Migrate applies the migrations not yet recorded in schema_migrations, in order (migrationOrder).
 func Migrate(ctx context.Context, p *pgxpool.Pool) error {
@@ -65,13 +98,21 @@ func migrateFrom(ctx context.Context, p *pgxpool.Pool, dir fs.FS) error {
 		version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`); err != nil {
 		return err
 	}
+	rows, err := conn.Query(ctx, "SELECT version FROM schema_migrations")
+	if err != nil {
+		return err
+	}
+	appliedList, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	applied := make(map[string]bool, len(appliedList))
+	for _, v := range appliedList {
+		applied[v] = true
+	}
 	for _, name := range names {
 		version := strings.TrimSuffix(name, ".sql")
-		var done bool
-		if err := conn.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)", version).Scan(&done); err != nil {
-			return err
-		}
-		if done {
+		if applied[version] {
 			continue
 		}
 		sql, err := fs.ReadFile(dir, name)
@@ -88,6 +129,7 @@ func migrateFrom(ctx context.Context, p *pgxpool.Pool, dir fs.FS) error {
 		if err != nil {
 			return fmt.Errorf("migration %s: %w", version, err)
 		}
+		applied[version] = true
 	}
 	return nil
 }
@@ -238,21 +280,52 @@ func CheckContract(ctx context.Context, owner, readonly *pgxpool.Pool) error {
 	if len(rels) == 0 {
 		problems = append(problems, "no tables found: the database is not migrated")
 	}
+	var publicRels [][2]string
 	for _, rel := range rels {
 		if rel[0] != "public" {
 			problems = append(problems, fmt.Sprintf("%s.%s is outside the public schema, where the SQL API cannot see it", rel[0], rel[1]))
 			continue
 		}
-		q := "SELECT * FROM " + pgx.Identifier{rel[0], rel[1]}.Sanitize() + " LIMIT 1"
-		r, err := readonly.Query(ctx, q)
-		if err == nil {
-			for r.Next() {
-			}
-			err = r.Err()
-			r.Close()
+		publicRels = append(publicRels, rel)
+	}
+	// Fast path: pipeline all public relation SELECT checks in one round-trip.
+	// If any query fails (which aborts subsequent statements in the same batch),
+	// fall back to sequential checks so every broken relation is reported individually.
+	if len(publicRels) > 0 {
+		batch := &pgx.Batch{}
+		for _, rel := range publicRels {
+			batch.Queue("SELECT * FROM " + pgx.Identifier{rel[0], rel[1]}.Sanitize() + " LIMIT 1")
 		}
-		if err != nil {
-			problems = append(problems, fmt.Sprintf("read-only role cannot read %s: %v", rel[1], err))
+		br := readonly.SendBatch(ctx, batch)
+		batchFailed := false
+		for range publicRels {
+			r, err := br.Query()
+			if err == nil {
+				for r.Next() {
+				}
+				err = r.Err()
+				r.Close()
+			}
+			if err != nil {
+				batchFailed = true
+				break
+			}
+		}
+		_ = br.Close()
+		if batchFailed {
+			for _, rel := range publicRels {
+				q := "SELECT * FROM " + pgx.Identifier{rel[0], rel[1]}.Sanitize() + " LIMIT 1"
+				r, err := readonly.Query(ctx, q)
+				if err == nil {
+					for r.Next() {
+					}
+					err = r.Err()
+					r.Close()
+				}
+				if err != nil {
+					problems = append(problems, fmt.Sprintf("read-only role cannot read %s: %v", rel[1], err))
+				}
+			}
 		}
 	}
 	problems = append(problems, scopeProblems(ctx, owner)...)

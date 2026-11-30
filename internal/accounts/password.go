@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"strings"
+	"sync"
 
 	"golang.org/x/crypto/argon2"
 )
@@ -20,7 +21,12 @@ const (
 )
 
 // dummyHash is checked against for an unknown username, so its answer takes as long as a known one's.
-var dummyHash, _ = hashPassword("not anyone's password")
+// It is made on first use, not at init: every binary that links this package (the server's tests
+// among them) would otherwise pay an argon2id hash at start.
+var dummyHash = sync.OnceValue(func() string {
+	h, _ := hashPassword("not anyone's password")
+	return h
+})
 
 func hashPassword(pw string) (string, error) {
 	salt := make([]byte, 16)

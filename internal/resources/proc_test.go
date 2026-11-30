@@ -62,6 +62,7 @@ func fakeCgroup(t *testing.T) string {
 }
 
 func TestLinuxSample(t *testing.T) {
+	t.Parallel()
 	proc, cg := fakeProc(t), fakeCgroup(t)
 	r := &Reader{Proc: proc, Cgroup: cg, Home: t.TempDir(), PaseoPID: func() int { return 100 }}
 	s := r.Sample(time.Unix(100, 0))
@@ -87,6 +88,7 @@ func TestLinuxSample(t *testing.T) {
 }
 
 func TestAgentProcessesAreGroupedByTheirAgent(t *testing.T) {
+	t.Parallel()
 	proc := fakeProc(t)
 	w := &AgentWalker{Proc: proc, PageSize: 4096}
 	got := w.Walk()

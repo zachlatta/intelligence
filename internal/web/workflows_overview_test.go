@@ -105,10 +105,7 @@ func TestWorkflowsPageLeadsWithWhatNeedsYouAndWhatIsRunning(t *testing.T) {
 		}
 	}
 
-	bob, err := h.store.Create(t.Context(), "bob", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bob := extraAccountFor(t, h, "bob")
 	other := call(t, h, http.MethodGet, "/workflows", "", nil, sessionFor(t, h.store, bob)).Body.String()
 	if strings.Contains(other, working) || strings.Contains(other, "is asking you") {
 		t.Fatal("another account sees this account's live runs")

@@ -124,6 +124,7 @@ func stallNextStates(s stallState) []stallTransition {
 }
 
 func TestFormalModelStallsAndReplyRedelivery(t *testing.T) {
+	t.Parallel()
 	initials := []stallState{
 		{status: sRunning, hasLifecycleEpoch: true, epoch: 1, daemonUp: true},
 		{status: sRunning, hasLifecycleEpoch: false, epoch: 0, daemonUp: true},

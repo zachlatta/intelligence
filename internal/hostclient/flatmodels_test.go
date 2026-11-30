@@ -24,6 +24,7 @@ func antigravityEntry() map[string]any {
 // thinking levels also lists each level as its own model, the way older Paseo daemons do, so a
 // plan that names "gemini-4-neon-medium" is eligible on every host.
 func TestAntigravityListsFlatThinkingModels(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	d.SetCatalog(paseotest.CatalogEntry("claude"), antigravityEntry())
 	d.SetStatusProviders("claude", "antigravity")
@@ -49,6 +50,7 @@ func TestAntigravityListsFlatThinkingModels(t *testing.T) {
 // model starts on the model and thinking level the daemon lists; a model the daemon lists itself
 // is passed through.
 func TestAntigravityFlatModelStartsAsModelAndThinking(t *testing.T) {
+	t.Parallel()
 	d := daemon(t)
 	d.SetCatalog(paseotest.CatalogEntry("claude"), antigravityEntry())
 	d.SetStatusProviders("claude", "antigravity")
@@ -86,6 +88,7 @@ func TestAntigravityFlatModelStartsAsModelAndThinking(t *testing.T) {
 // TestFlatAgentModel: a running Antigravity agent on a model and thinking level the daemon lists
 // is reported on its flat model, so it matches plans; other agents are reported as they are.
 func TestFlatAgentModel(t *testing.T) {
+	t.Parallel()
 	cat := map[string]paseo.ProviderEntry{"antigravity": {Models: []paseo.Model{{ID: "gemini-4-neon",
 		ThinkingOptions: []paseo.Option{{ID: "low"}, {ID: "medium"}}}}}}
 	for _, c := range []struct{ provider, model, thinking, wantModel, wantThinking string }{

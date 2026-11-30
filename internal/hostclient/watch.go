@@ -23,6 +23,7 @@ type Watcher struct {
 	Dial        func(ctx context.Context) (*paseo.Client, error)
 	RetryEvery  time.Duration // between dial attempts; default 5s
 	ConnectWait time.Duration // max wait for Paseo to connect before failing a command; default 60s when Run is active
+	TurnPoll    time.Duration // between checks for a turn to end before archiving or parking; default 1s
 	Now         func() time.Time
 	// Tags, when set, gives a workspace's tags (tags.go). It is asked once per workspace, and again
 	// only after it fails.

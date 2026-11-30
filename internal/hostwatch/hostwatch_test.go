@@ -431,3 +431,41 @@ func TestAnIntermittentHostThatSleepsDoesNotAlert(t *testing.T) {
 		t.Fatalf("alerts opened: %d %v", open, err)
 	}
 }
+
+func TestCheckSkipsWhenAdvisoryLockHeldAndHandlesCancel(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := context.Background()
+	other := dbtest.Pool(t, f.d)
+	tx, err := other.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, int64(0x686f737477617463)); err != nil {
+		t.Fatal(err)
+	}
+	rec := &recorder{}
+	now := t0.Add(11 * time.Minute)
+	w := f.watcher(rec, &now)
+	if err := w.Check(ctx); err != nil {
+		t.Fatalf("Check under advisory lock: %v", err)
+	}
+	if got := rec.notices(); len(got) != 0 {
+		t.Fatalf("Check alerted while another instance held the lock: %+v", got)
+	}
+	// Canceled context surfaces an error from Check and exits Run cleanly.
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := w.Check(canceled); err == nil {
+		t.Fatal("Check with canceled context succeeded; want error")
+	}
+	w.Run(canceled)
+
+	// Closed pool exercises Run's non-canceled error logging and default Now() clock.
+	closed := dbtest.Pool(t, f.d)
+	closed.Close()
+	rctx, rcancel := context.WithTimeout(ctx, 15*time.Millisecond)
+	defer rcancel()
+	(&hostwatch.Watcher{DB: closed}).Run(rctx)
+}

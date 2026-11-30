@@ -6,6 +6,7 @@ import (
 )
 
 func TestSoloAdmissionHasAPhysicalBound(t *testing.T) {
+	t.Parallel()
 	const g = int64(1 << 30)
 	c := capacity{limits: DefaultLimits(), m: minute{MemTotal: 20 * g, MemMin: 12 * g}}
 	if c.fits(candidate{Memory: 12 * g}, false) == "" {
@@ -26,6 +27,7 @@ func TestSoloAdmissionHasAPhysicalBound(t *testing.T) {
 }
 
 func TestReadmissionSubtractsItsOwnMeasuredUse(t *testing.T) {
+	t.Parallel()
 	const g = int64(1 << 30)
 	c := capacity{limits: DefaultLimits(), m: minute{MemTotal: 20 * g, MemMin: 5 * g}, runs: []hostRun{{ID: "resume", Waiting: true, Estimate: 8 * g, Resident: 8 * g}}}
 	if got := c.fits(candidate{ID: "resume", Memory: 8 * g}, false); got != "" {
@@ -34,6 +36,7 @@ func TestReadmissionSubtractsItsOwnMeasuredUse(t *testing.T) {
 }
 
 func TestAdmissionPreservesMainOverlappingPeakRule(t *testing.T) {
+	t.Parallel()
 	const g = int64(1 << 30)
 	c := capacity{limits: DefaultLimits(), m: minute{MemTotal: 20 * g, MemMin: 14 * g}, runs: []hostRun{
 		{ID: "a", Active: true, Estimate: 6 * g, Resident: 2 * g},
@@ -46,6 +49,7 @@ func TestAdmissionPreservesMainOverlappingPeakRule(t *testing.T) {
 }
 
 func TestWaitingRunReleasesItsMeasuredMemory(t *testing.T) {
+	t.Parallel()
 	const g = int64(1 << 30)
 	// 19 GiB host with 1.5 GiB free, where two waiting runs hold 10.5 GiB resident memory.
 	// Only memory of actually parked agents (ParkedResident) is released; unparked waiting runs
@@ -78,6 +82,7 @@ func TestWaitingRunReleasesItsMeasuredMemory(t *testing.T) {
 }
 
 func TestBalloonAwareAdmissionUsesCeilingAndRealFreeSafety(t *testing.T) {
+	t.Parallel()
 	const mib = int64(1 << 20)
 	const gib = int64(1 << 30)
 	idleTotal := 19794 * mib  // ~19.33 GiB (balloon idled down)
@@ -143,6 +148,7 @@ func TestBalloonAwareAdmissionUsesCeilingAndRealFreeSafety(t *testing.T) {
 }
 
 func TestLightRunAdmissionBypassesActivePeakWithOOMSafety(t *testing.T) {
+	t.Parallel()
 	const mib = int64(1 << 20)
 	const gib = int64(1 << 30)
 	// Non-ballooning 19.33 GiB host with 10.4 GiB free (46.2% used) and 1 active run holding a
@@ -222,6 +228,7 @@ func TestLightRunAdmissionBypassesActivePeakWithOOMSafety(t *testing.T) {
 }
 
 func TestSevenDayQueueReplaySimulation(t *testing.T) {
+	t.Parallel()
 	const mib = int64(1 << 20)
 	const gib = int64(1 << 30)
 	idleTotal := 19794 * mib  // 19.33 GiB

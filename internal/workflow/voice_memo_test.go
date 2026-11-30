@@ -7,6 +7,7 @@ import (
 )
 
 func TestVoiceMemoFilterAndBoundedInput(t *testing.T) {
+	t.Parallel()
 	d := Starting
 	d.Host = "host-1"
 	d.Trigger = TriggerVoiceMemo
@@ -36,6 +37,7 @@ func TestVoiceMemoFilterAndBoundedInput(t *testing.T) {
 }
 
 func TestVoiceMemoPreviewBoundary(t *testing.T) {
+	t.Parallel()
 	for _, n := range []int{0, 999, 1000, 1001} {
 		m := VoiceMemo{Transcript: strings.Repeat("é", n)}
 		input := m.Input()
@@ -49,6 +51,7 @@ func TestVoiceMemoPreviewBoundary(t *testing.T) {
 }
 
 func TestVoiceMemoIncludesBoundedPDWSummary(t *testing.T) {
+	t.Parallel()
 	m := VoiceMemo{Summary: strings.Repeat("界", 1000) + "summary-tail", Transcript: "hello"}
 	input := m.Input()
 	if !strings.Contains(input, "PDW summary") || !strings.Contains(input, strings.Repeat("界", 1000)) || strings.Contains(input, "summary-tail") {
@@ -59,6 +62,7 @@ func TestVoiceMemoIncludesBoundedPDWSummary(t *testing.T) {
 // November 13 regression: generated metadata expanded a spoken first name.
 // Surnames and source identifiers here are fictional.
 func TestVoiceMemoNamesUseTranscriptInsteadOfGeneratedIdentity(t *testing.T) {
+	t.Parallel()
 	m := VoiceMemo{
 		Source: "recorder", Account: "owner", ID: "memo-1",
 		Title:      "Send transcript to Maxwell Reed",
@@ -88,6 +92,7 @@ func TestVoiceMemoNamesUseTranscriptInsteadOfGeneratedIdentity(t *testing.T) {
 }
 
 func TestVoiceMemoNamesNeverFallThroughToGeneratedMetadata(t *testing.T) {
+	t.Parallel()
 	for _, transcript := range []string{"", "\n", "🙏", "Task:", "Hi!", "Hello!\nSend it to Maxwell."} {
 		m := VoiceMemo{Title: "Maxwell Reed", Summary: "Maxwell Reed", Transcript: transcript}
 		if name := taskName(m.Input()); strings.Contains(name, "Reed") || strings.Contains(name, "Recorded:") {

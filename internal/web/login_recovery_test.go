@@ -304,10 +304,7 @@ func TestMarkingALoginFixedResumesWhatWaitedForIt(t *testing.T) {
 		t.Fatalf("alerts: %v", rows)
 	}
 	path := fmt.Sprintf("/api/login-incidents/%v/resolve", rows[0][0])
-	bob, err := g.h.store.Create(t.Context(), "bob", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bob := extraAccountFor(t, g.h, "bob")
 	if r := call(t, g.h, http.MethodPost, path, `{}`, sameOriginFetch, sessionFor(t, g.h.store, bob)); r.Code != 404 {
 		t.Fatalf("other account: %d", r.Code)
 	}

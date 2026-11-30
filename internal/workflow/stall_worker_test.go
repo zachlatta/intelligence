@@ -7,6 +7,7 @@ import (
 )
 
 func TestStallWorkerReconcilesBeforeTickAndStops(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	ticks := make(chan time.Time, 1)

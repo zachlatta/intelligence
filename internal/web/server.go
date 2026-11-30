@@ -154,6 +154,11 @@ func New(cfg Config) http.Handler {
 
 // newHandler can leave workers to a synchronous test driver. New always starts them.
 func newHandler(cfg Config, workers bool) http.Handler {
+	h, _ := newHandlerApp(cfg, workers)
+	return h
+}
+
+func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
@@ -432,7 +437,7 @@ func newHandler(cfg Config, workers bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(hostclient.VersionHeader, cfg.Version)
 		served.ServeHTTP(w, r)
-	})
+	}), a
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

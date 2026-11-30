@@ -11,6 +11,7 @@ import (
 var m0 = time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)
 
 func TestCollectorSummarizesAMinuteWithTheProbesCPU(t *testing.T) {
+	t.Parallel()
 	c := &Collector{}
 	f := func(v float64) *float64 { return &v }
 	c.addSample(Sample{At: m0.Add(5 * time.Second), CPUPct: f(10), MemTotal: 100, MemAvailable: 50})
@@ -59,6 +60,7 @@ func TestCollectorSummarizesAMinuteWithTheProbesCPU(t *testing.T) {
 }
 
 func TestCollectorWithoutTheProbeUsesProcTicks(t *testing.T) {
+	t.Parallel()
 	c := &Collector{}
 	c.addWalk(m0.Add(5*time.Second), map[string]AgentProcs{"a1": {Processes: 1, Mem: 1, CPUTicks: 150}})
 	r := c.finish(m0, nil, errors.New("dial unix: no such file"))
@@ -71,6 +73,7 @@ func TestCollectorWithoutTheProbeUsesProcTicks(t *testing.T) {
 }
 
 func TestCollectorWhenProbeUnsupportedMarksUnsupported(t *testing.T) {
+	t.Parallel()
 	c := &Collector{ProbeUnsupported: true}
 	c.addWalk(m0.Add(5*time.Second), map[string]AgentProcs{"a1": {Processes: 2, Mem: 4096, CPUTicks: 250}})
 	r := c.finish(m0, nil, nil)
@@ -83,6 +86,7 @@ func TestCollectorWhenProbeUnsupportedMarksUnsupported(t *testing.T) {
 }
 
 func TestPendingReportsMergeAndAreBounded(t *testing.T) {
+	t.Parallel()
 	var p pending
 	for i := range maxPendingMinutes + 10 {
 		p.add(Report{Minutes: []Minute{{Minute: m0.Add(time.Duration(i) * time.Minute)}}, Agents: []AgentMinute{{AgentID: "a"}}})

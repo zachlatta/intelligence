@@ -120,6 +120,7 @@ func connected(t *testing.T, l *Link) {
 }
 
 func TestLinkDialsWithTheTokenAndReadsTheHello(t *testing.T) {
+	t.Parallel()
 	s := newStreamServer(t)
 	l, versions := link(t, s)
 	connected(t, l)
@@ -139,6 +140,7 @@ func TestLinkDialsWithTheTokenAndReadsTheHello(t *testing.T) {
 }
 
 func TestLinkPassesTheServerVersionOnARefusedDial(t *testing.T) {
+	t.Parallel()
 	s := newStreamServer(t)
 	s.refuse = true
 	l, versions := link(t, s)
@@ -158,6 +160,7 @@ func TestLinkPassesTheServerVersionOnARefusedDial(t *testing.T) {
 }
 
 func TestLinkMapsAckCodes(t *testing.T) {
+	t.Parallel()
 	s := newStreamServer(t)
 	s.answer = func(f Frame) Frame {
 		switch f.Transcript.AgentID {
@@ -183,6 +186,7 @@ func TestLinkMapsAckCodes(t *testing.T) {
 }
 
 func TestLinkDeliversCommands(t *testing.T) {
+	t.Parallel()
 	s := newStreamServer(t)
 	l, _ := link(t, s)
 	connected(t, l)
@@ -198,6 +202,7 @@ func TestLinkDeliversCommands(t *testing.T) {
 }
 
 func TestLinkRedialsWhenTheServerStopsAnswering(t *testing.T) {
+	t.Parallel()
 	s := newStreamServer(t)
 	s.answer = nil
 	l, _ := link(t, s)
@@ -232,6 +237,7 @@ func (s *streamServer) connections() int { s.mu.Lock(); defer s.mu.Unlock(); ret
 // TestLinkPingsAHungServer: a host with nothing to send still notices a server that stopped
 // answering, and dials again.
 func TestLinkPingsAHungServer(t *testing.T) {
+	t.Parallel()
 	s := newStreamServer(t)
 	s.stall = true
 	l := &Link{Server: s.srv.URL, Token: "tok", Host: "host", RetryEvery: 20 * time.Millisecond, PingEvery: 50 * time.Millisecond,
@@ -248,6 +254,7 @@ func TestLinkPingsAHungServer(t *testing.T) {
 }
 
 func TestTranscriptSyncRereadsCursorsAfterReset(t *testing.T) {
+	t.Parallel()
 	r := newSyncRig(t, "a1")
 	calls := 0
 	r.ts.Cursors = func(ctx context.Context) (map[string]TranscriptCursor, error) { calls++; return r.srv.cursors(ctx) }
@@ -261,6 +268,7 @@ func TestTranscriptSyncRereadsCursorsAfterReset(t *testing.T) {
 }
 
 func TestLinkSendsUsage(t *testing.T) {
+	t.Parallel()
 	s := newStreamServer(t)
 	l, _ := link(t, s)
 	connected(t, l)
@@ -277,6 +285,7 @@ func TestLinkSendsUsage(t *testing.T) {
 }
 
 func TestLinkSendsHostMinutes(t *testing.T) {
+	t.Parallel()
 	s := newStreamServer(t)
 	l, _ := link(t, s)
 	connected(t, l)
@@ -291,6 +300,7 @@ func TestLinkSendsHostMinutes(t *testing.T) {
 }
 
 func TestPermissionRestoreReadsAllPages(t *testing.T) {
+	t.Parallel()
 	s := newStreamServer(t)
 	s.answer = func(f Frame) Frame {
 		ack := Frame{Type: AckFrame, ID: f.ID}

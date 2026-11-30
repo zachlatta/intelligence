@@ -200,10 +200,7 @@ func TestTheRunsListPagesThroughHistoryAndSearchesIt(t *testing.T) {
 
 	// another account sees none of them
 	ts := h.(*testServer)
-	bob, err := ts.store.Create(t.Context(), "bob", testPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bob := extraAccountFor(t, ts, "bob")
 	rec := call(t, h, http.MethodGet, "/workflows?q=old", "", nil, sessionFor(t, ts.store, bob))
 	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "Old run") {
 		t.Error("bob found alice's runs")

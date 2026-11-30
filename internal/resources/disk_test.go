@@ -14,6 +14,7 @@ func diskstatsLine(name string, reads, sectorsRead, writes, sectorsWritten, busy
 }
 
 func TestParseDiskstatsKeepsWholeDisks(t *testing.T) {
+	t.Parallel()
 	text := diskstatsLine("nvme0n1", 100, 2000, 50, 4000, 1000) +
 		diskstatsLine("nvme0n1p1", 90, 1800, 40, 3000, 900) + // a partition: counted in its disk
 		diskstatsLine("dm-0", 90, 1800, 40, 3000, 900) + // a mapper on the disk: counted in it
@@ -31,6 +32,7 @@ func TestParseDiskstatsKeepsWholeDisks(t *testing.T) {
 }
 
 func TestDiskRates(t *testing.T) {
+	t.Parallel()
 	prev := diskCounters{
 		"a": {readBytes: 1000, writeBytes: 0, ops: 10, busyMs: 1000, hasBusy: true},
 		"b": {readBytes: 0, writeBytes: 0, ops: 0, busyMs: 0, hasBusy: true},
@@ -59,6 +61,7 @@ func TestDiskRates(t *testing.T) {
 }
 
 func TestParseMountsKeepsLocalFilesystemsOnce(t *testing.T) {
+	t.Parallel()
 	text := "/dev/nvme0n1p2 / ext4 rw,relatime 0 0\n" +
 		"proc /proc proc rw 0 0\n" +
 		"tmpfs /run tmpfs rw 0 0\n" +
@@ -82,6 +85,7 @@ func TestParseMountsKeepsLocalFilesystemsOnce(t *testing.T) {
 }
 
 func TestParseDarwinDf(t *testing.T) {
+	t.Parallel()
 	text := "Filesystem     1024-blocks      Used Available Capacity  Mounted on\n" +
 		"/dev/disk3s1s1   971350180  10000000 500000000     3%    /\n" +
 		"devfs                  200       200         0   100%    /dev\n" +
@@ -101,6 +105,7 @@ func TestParseDarwinDf(t *testing.T) {
 }
 
 func TestParseDarwinIoreg(t *testing.T) {
+	t.Parallel()
 	text := `+-o IOBlockStorageDriver  <class IOBlockStorageDriver>
     {
       "Statistics" = {"Operations (Write)"=20,"Bytes (Read)"=3000,"Operations (Read)"=10,"Bytes (Write)"=4000,"Total Time (Read)"=5}
@@ -121,6 +126,7 @@ func TestParseDarwinIoreg(t *testing.T) {
 }
 
 func TestLinuxSampleReadsDiskIOAndFilesystems(t *testing.T) {
+	t.Parallel()
 	proc, sys := fakeProc(t), t.TempDir()
 	write(t, sys, "block/sda/device/vendor", "x\n")
 	write(t, sys, "block/loop0/size", "0\n")        // no device: not a physical disk
@@ -147,6 +153,7 @@ func TestLinuxSampleReadsDiskIOAndFilesystems(t *testing.T) {
 }
 
 func TestMinuteKeepsDiskIOAndNewestFilesystems(t *testing.T) {
+	t.Parallel()
 	f := func(v float64) *float64 { return &v }
 	m := time.Unix(60, 0)
 	fsOld := []Filesystem{{Mount: "/", Total: 100, Available: 50}}
