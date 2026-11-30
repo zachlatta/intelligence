@@ -1,0 +1,722 @@
+package devbox_test
+
+import (
+	"context"
+	"errors"
+	"math"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	deploydevbox "github.com/zachlatta/intelligence/deploy/devbox"
+	"github.com/zachlatta/intelligence/internal/devbox"
+)
+
+const imageSHA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+var testNow = time.Date(2026, 11, 29, 18, 0, 0, 0, time.UTC)
+
+func newRobotProvider(t *testing.T, robot *fakeRobot, box *fakeBox) *devbox.RobotProvider {
+	return &devbox.RobotProvider{
+		Robot: robot.client(),
+		Image: devbox.RobotImage{
+			Store: devbox.ObjectStore{Endpoint: "https://fsn1.your-objectstorage.com", Bucket: "devboxes-test",
+				AccessKeyID: "testkeyid", SecretAccessKey: "test-secret-not-real"},
+			Key:    "devbox/devbox-ubuntu-26.04-20261128-abcdef123456.tar.zst",
+			SHA256: imageSHA,
+		},
+		SSH:          box,
+		EURUSD:       1.10,
+		MaxHourlyUSD: 0.40,
+		MinRAMGiB:    32,
+		PollEvery:    time.Millisecond,
+		Now:          func() time.Time { return testNow },
+		Logf:         func(string, ...any) {},
+	}
+}
+
+// Prices are net EUR/h; the provider charges the gross (19% VAT) price at 1.10 USD/EUR.
+func usd(netEUR float64) float64 { return math.Round(netEUR*1.19*1.10*10000) / 10000 }
+
+func standardListings() []product {
+	hdd := nvme(1000001, "Intel Core i7-8700", 64, 0.10, "FSN1-DC14", 13000)
+	hdd.Description = []string{"Intel Core i7-8700", "2x HDD SATA 2,0 TB Enterprise"}
+	hdd.HDDText = "ENT.HDD"
+	notHourly := nvme(1000002, "Intel Core i7-8700", 64, 0.11, "FSN1-DC14", 13000)
+	notHourly.Hourly, notHourly.HourlyVAT = nil, nil
+	return []product{
+		hdd,
+		notHourly,
+		nvme(1000003, "Intel Core i7-6700", 16, 0.08, "HEL1-DC2", 8000),     // too little RAM
+		nvme(1000004, "AMD Ryzen 9 5950X", 128, 0.40, "FSN1-DC18", 46000),   // over the ceiling
+		nvme(1000005, "Intel Core i7-8700", 64, 0.16, "ASH-DC1", 13000),     // outside the allowed locations
+		nvme(1000006, "Intel Core i7-8700", 64, 0.18, "FSN1-DC14", 13000),   // the cheapest that fits
+		nvme(1000007, "AMD Ryzen 7 3700X", 64, 0.21, "HEL1-DC7", 24000),     // faster, a bit dearer
+		nvme(1000008, "Intel Xeon E3-1275 v6", 64, 0.19, "NBG1-DC3", 10000), // 4 cores
+	}
+}
+
+func TestRobotQuoteFiltersLiveMarket(t *testing.T) {
+	t.Parallel()
+	box := newFakeBox(t)
+	robot := newFakeRobot(t, box, standardListings()...)
+	p := newRobotProvider(t, robot, box)
+
+	spec, err := p.Quote(context.Background(), 48, 8, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := devbox.Spec{Provider: "hetzner_auction", ProductID: "1000006", Location: "fsn1", CPUs: 12, RAMGiB: 64,
+		DiskGB: 1024, HourlyUSD: usd(0.18), MonthlyUSD: usd(0.18 * 730), BootEstMin: 15}
+	if spec != want {
+		t.Errorf("quote = %+v\nwant    %+v", spec, want)
+	}
+	if spec.HourlyUSD > p.MaxHourlyUSD {
+		t.Errorf("quote over the ceiling")
+	}
+
+	fast, err := p.Quote(context.Background(), 48, 8, true)
+	if err != nil || fast.ProductID != "1000007" || fast.CPUs != 16 {
+		t.Errorf("fast quote = %+v, %v", fast, err)
+	}
+
+	// The 4-core Xeon is cheaper than the Ryzen but has too few threads for 13.
+	if s, err := p.Quote(context.Background(), 32, 13, false); err != nil || s.ProductID != "1000007" {
+		t.Errorf("13-thread quote = %+v, %v", s, err)
+	}
+
+	if _, err := p.Quote(context.Background(), 256, 0, false); !errors.Is(err, devbox.ErrNoListing) {
+		t.Errorf("256 GiB quote err = %v", err)
+	}
+	if got := robot.calls(); !slices.Equal(got, []string{"GET /order/server_market/product"}) {
+		t.Errorf("quote calls = %v (a quote never orders)", got)
+	}
+}
+
+func TestRobotCreateOrdersInstallsAndUnlocks(t *testing.T) {
+	t.Parallel()
+	box := newFakeBox(t)
+	robot := newFakeRobot(t, box, standardListings()...)
+	p := newRobotProvider(t, robot, box)
+	p.Overlay = func(_ context.Context, req devbox.CreateReq) ([]devbox.OverlayFile, error) {
+		return []devbox.OverlayFile{{Path: "home/zrl/.config/intelligence/host.env", Mode: 0o600, UID: 1000, GID: 1000,
+			Data: []byte("HOST_NAME=" + req.HostName + "\n")}}, nil
+	}
+	spec, err := p.Quote(context.Background(), 48, 8, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	robot.with(func() { robot.reqs = nil })
+
+	ref, err := p.Create(context.Background(), devbox.CreateReq{DevboxID: "11111111-2222-3333-4444-555555555555",
+		HostName: "devbox-20261129-a1b2", Spec: spec, HardExpiresAt: testNow.Add(8 * time.Hour), SpendCapUSD: 2.50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ref.ProviderInstanceID != "2300101" || ref.IP != "203.0.113.102" {
+		t.Errorf("ref = %+v", ref)
+	}
+
+	want := []string{
+		"GET /order/server_market/product/1000006",
+		"POST /key",
+		"POST /order/server_market/transaction",
+		"GET /order/server_market/transaction/B20261129-1",
+		"POST /server/2300101",
+		"POST /boot/2300101/rescue",
+		"POST /reset/2300101",
+		"DELETE /key/" + robotKeyFingerprint(t, robot),
+	}
+	if got := robot.calls(); !slices.Equal(got, want) {
+		t.Errorf("robot calls:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	order := findReq(robot, "POST", "/order/server_market/transaction")
+	if order.Form.Get("product_id") != "1000006" || len(order.Form["authorized_key[]"]) != 1 ||
+		!slices.Equal(order.Form["addon[]"], []string{"primary_ipv4"}) || order.Form.Has("test") ||
+		order.Form.Has("comment") || order.Form.Has("password") {
+		t.Errorf("order form = %v", order.Form)
+	}
+	if n := findReq(robot, "POST", "/server/2300101"); n.Form.Get("server_name") != "devbox-20261129-a1b2" {
+		t.Errorf("server name form = %v", n.Form)
+	}
+	if r := findReq(robot, "POST", "/reset/2300101"); r.Form.Get("type") != "hw" {
+		t.Errorf("reset form = %v", r.Form)
+	}
+	if n := robot.keyCount(); n != 0 {
+		t.Errorf("the provider left %d SSH keys in Robot", n)
+	}
+
+	// The installer ran with the image's presigned URL and sha256, and the overlay.
+	args := shellWords(box.installCmd)
+	if flagValue(args, "--image-sha256") != imageSHA || flagValue(args, "--hostname") != "devbox-20261129-a1b2" ||
+		!slices.Contains(args, "--yes") || flagValue(args, "--overlay") == "" {
+		t.Errorf("install command = %q", box.installCmd)
+	}
+	img, err := url.Parse(flagValue(args, "--image-url"))
+	if err != nil || img.Scheme != "https" || img.Host != "fsn1.your-objectstorage.com" ||
+		img.Path != "/devboxes-test/devbox/devbox-ubuntu-26.04-20261128-abcdef123456.tar.zst" ||
+		img.Query().Get("X-Amz-Signature") == "" || img.Query().Get("X-Amz-Expires") != "3600" {
+		t.Errorf("image url = %v (%v)", img, err)
+	}
+	if strings.Contains(box.installCmd, "test-secret-not-real") || strings.Contains(box.installCmd, robotPass) {
+		t.Error("a credential reached the box")
+	}
+	if !strings.HasPrefix(box.unlockKey, "ssh-ed25519 ") {
+		t.Errorf("unlock key = %q", box.unlockKey)
+	}
+	if got := string(box.overlay["home/zrl/.config/intelligence/host.env"]); got != "HOST_NAME=devbox-20261129-a1b2\n" {
+		t.Errorf("overlay = %q", got)
+	}
+	if h := box.overlayHdr["home/zrl/.config/intelligence/host.env"]; h == nil || h.Mode != 0o600 || h.Uid != 1000 {
+		t.Errorf("overlay header = %+v", h)
+	}
+
+	// Unlocked once through dropbear with the passphrase the installer got, then the key is gone.
+	if box.unlocks != 1 || box.stateOf("203.0.113.102") != "os" {
+		t.Errorf("unlocks = %d, state = %q", box.unlocks, box.stateOf("203.0.113.102"))
+	}
+	if !box.secretBuffersZeroed() {
+		t.Error("the LUKS passphrase is still in a buffer the provider owns")
+	}
+}
+
+func robotKeyFingerprint(t *testing.T, robot *fakeRobot) string {
+	t.Helper()
+	r := findReq(robot, "POST", "/key")
+	pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(r.Form.Get("data")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(r.Form.Get("name"), "devbox-") {
+		t.Errorf("key name = %q", r.Form.Get("name"))
+	}
+	return ssh.FingerprintLegacyMD5(pub)
+}
+
+func findReq(robot *fakeRobot, method, path string) robotReq {
+	for _, r := range robot.requests() {
+		if r.Method == method && r.Path == path {
+			return r
+		}
+	}
+	return robotReq{}
+}
+
+func approved(t *testing.T, p *devbox.RobotProvider) devbox.Spec {
+	t.Helper()
+	spec, err := p.Quote(context.Background(), 48, 8, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return spec
+}
+
+func TestRobotCreateRaceGuardSubstitutesWithinTenPercent(t *testing.T) {
+	t.Parallel()
+	box := newFakeBox(t)
+	robot := newFakeRobot(t, box,
+		nvme(1000006, "Intel Core i7-8700", 64, 0.18, "FSN1-DC14", 13000),
+		nvme(1000010, "Intel Core i7-8700", 64, 0.21, "FSN1-DC14", 13000),  // +16.7%: too dear
+		nvme(1000011, "Intel Core i7-8700", 32, 0.185, "FSN1-DC14", 13000), // less RAM than approved
+		nvme(1000012, "Intel Core i7-8700", 64, 0.195, "FSN1-DC14", 13000), // +8.3%: the substitute
+		nvme(1000013, "Intel Core i7-8700", 64, 0.197, "FSN1-DC14", 13000), // +9.4%, dearer than 12
+	)
+	p := newRobotProvider(t, robot, box)
+	spec := approved(t, p)
+	robot.with(func() { delete(robot.products, 1000006) }) // sold between the proposal and the click
+
+	ref, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-race-1", Spec: spec,
+		HardExpiresAt: testNow.Add(8 * time.Hour), SpendCapUSD: 2.50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if order := findReq(robot, "POST", "/order/server_market/transaction"); order.Form.Get("product_id") != "1000012" {
+		t.Errorf("ordered %q, want the cheapest equivalent 1000012", order.Form.Get("product_id"))
+	}
+	if ref.ProviderInstanceID == "" {
+		t.Error("no server")
+	}
+
+	// Gone at order time (listed a moment ago): the next equivalent is ordered.
+	box2 := newFakeBox(t)
+	robot2 := newFakeRobot(t, box2,
+		nvme(1000006, "Intel Core i7-8700", 64, 0.18, "FSN1-DC14", 13000),
+		nvme(1000012, "Intel Core i7-8700", 64, 0.195, "FSN1-DC14", 13000))
+	p2 := newRobotProvider(t, robot2, box2)
+	spec2 := approved(t, p2)
+	robot2.with(func() { robot2.soldOnOrder[1000006] = true })
+	if _, err := p2.Create(context.Background(), devbox.CreateReq{HostName: "devbox-race-2", Spec: spec2,
+		HardExpiresAt: testNow.Add(8 * time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	var ordered []string
+	for _, r := range robot2.requests() {
+		if r.Path == "/order/server_market/transaction" {
+			ordered = append(ordered, r.Form.Get("product_id"))
+		}
+	}
+	if !slices.Equal(ordered, []string{"1000006", "1000012"}) {
+		t.Errorf("orders = %v", ordered)
+	}
+}
+
+func TestRobotCreateFailsSafelyWithoutAnEquivalent(t *testing.T) {
+	t.Parallel()
+	box := newFakeBox(t)
+	robot := newFakeRobot(t, box,
+		nvme(1000006, "Intel Core i7-8700", 64, 0.18, "FSN1-DC14", 13000),
+		nvme(1000010, "Intel Core i7-8700", 64, 0.21, "FSN1-DC14", 13000))
+	p := newRobotProvider(t, robot, box)
+	spec := approved(t, p)
+	robot.with(func() { delete(robot.products, 1000006) })
+
+	_, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-race-3", Spec: spec,
+		HardExpiresAt: testNow.Add(8 * time.Hour)})
+	if !errors.Is(err, devbox.ErrSoldOut) {
+		t.Fatalf("err = %v, want ErrSoldOut", err)
+	}
+	for _, r := range robot.requests() {
+		if r.Method == http.MethodPost {
+			t.Errorf("POST %s with nothing to order", r.Path)
+		}
+	}
+}
+
+func TestRobotCreateKeepsTheBoxUnderItsSpendCap(t *testing.T) {
+	t.Parallel()
+	box := newFakeBox(t)
+	// Approved at 0.1990 EUR net (0.2605 USD gross): 8 h = $2.08. The substitute is +9%, within
+	// the race tolerance, but 8 h of it would cost more than a $2.20 cap.
+	robot := newFakeRobot(t, box,
+		nvme(1000006, "Intel Core i7-8700", 64, 0.199, "FSN1-DC14", 13000),
+		nvme(1000012, "Intel Core i7-8700", 64, 0.217, "FSN1-DC14", 13000))
+	p := newRobotProvider(t, robot, box)
+	spec := approved(t, p)
+	robot.with(func() { delete(robot.products, 1000006) })
+	_, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-cap-1", Spec: spec,
+		HardExpiresAt: testNow.Add(8 * time.Hour), SpendCapUSD: 2.20})
+	if !errors.Is(err, devbox.ErrSoldOut) {
+		t.Fatalf("err = %v, want ErrSoldOut (the substitute breaks the cap)", err)
+	}
+
+	// A quote over the ceiling is never ordered, even if it is still listed.
+	robot.with(func() { robot.products[1000006] = nvme(1000006, "Intel Core i7-8700", 64, 0.199, "FSN1-DC14", 13000) })
+	over := spec
+	over.HourlyUSD = 0.01
+	if _, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-cap-2", Spec: over,
+		HardExpiresAt: testNow.Add(8 * time.Hour)}); !errors.Is(err, devbox.ErrSoldOut) {
+		t.Errorf("listing dearer than approved: err = %v", err)
+	}
+}
+
+func TestRobotCreateCancelsAndZeroesTheKeyWhenInstallFails(t *testing.T) {
+	t.Parallel()
+	box := newFakeBox(t)
+	box.installFail = true
+	robot := newFakeRobot(t, box, standardListings()...)
+	p := newRobotProvider(t, robot, box)
+	_, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-fail-1", Spec: approved(t, p),
+		HardExpiresAt: testNow.Add(8 * time.Hour)})
+	if err == nil || !strings.Contains(err.Error(), "2300101") {
+		t.Fatalf("err = %v, want an install error naming the server", err)
+	}
+	c := findReq(robot, "POST", "/server/2300101/cancellation")
+	if c.Form.Get("cancellation_date") != "now" || c.Form.Get("reserve_location") != "false" {
+		t.Errorf("cancellation form = %v", c.Form)
+	}
+	if !robot.cancelled(2300101) || robot.keyCount() != 0 {
+		t.Errorf("server cancelled = %v, keys left = %d", robot.cancelled(2300101), robot.keyCount())
+	}
+	if !box.secretBuffersZeroed() {
+		t.Error("passphrase left in a buffer")
+	}
+}
+
+func TestRobotCreateRetriesUnlockUntilDropbearAnswers(t *testing.T) {
+	t.Parallel()
+	box := newFakeBox(t)
+	box.failUnlock = 3
+	robot := newFakeRobot(t, box, standardListings()...)
+	p := newRobotProvider(t, robot, box)
+	if _, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-slow-1", Spec: approved(t, p),
+		HardExpiresAt: testNow.Add(8 * time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if box.unlocks != 1 || !box.secretBuffersZeroed() {
+		t.Errorf("unlocks = %d", box.unlocks)
+	}
+}
+
+func TestRobotCreateRefusesAnUnpinnedRescue(t *testing.T) {
+	t.Parallel()
+	box := newFakeBox(t)
+	robot := newFakeRobot(t, box, standardListings()...)
+	robot.with(func() { robot.noRescueHost = true })
+	p := newRobotProvider(t, robot, box)
+	_, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-pin-1", Spec: approved(t, p),
+		HardExpiresAt: testNow.Add(8 * time.Hour)})
+	if err == nil || !strings.Contains(err.Error(), "host key") {
+		t.Fatalf("err = %v, want a host key refusal", err)
+	}
+	if box.installCmd != "" {
+		t.Error("the installer ran on an unpinned Rescue")
+	}
+	if !robot.cancelled(2300101) {
+		t.Error("server not cancelled")
+	}
+}
+
+func TestRobotCreateTestOrderStopsAfterValidation(t *testing.T) {
+	t.Parallel()
+	box := newFakeBox(t)
+	robot := newFakeRobot(t, box, standardListings()...)
+	p := newRobotProvider(t, robot, box)
+	p.TestOrders = true
+	_, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-test-1", Spec: approved(t, p),
+		HardExpiresAt: testNow.Add(8 * time.Hour)})
+	if !errors.Is(err, devbox.ErrTestOrder) {
+		t.Fatalf("err = %v", err)
+	}
+	if o := findReq(robot, "POST", "/order/server_market/transaction"); o.Form.Get("test") != "true" {
+		t.Errorf("order form = %v", o.Form)
+	}
+	var servers int
+	robot.with(func() { servers = len(robot.servers) })
+	if servers != 0 || robot.keyCount() != 0 {
+		t.Errorf("servers = %d, keys = %d", servers, robot.keyCount())
+	}
+}
+
+func TestRobotCreateHonorsContext(t *testing.T) {
+	t.Parallel()
+	box := newFakeBox(t)
+	robot := newFakeRobot(t, box, standardListings()...)
+	robot.with(func() { robot.readyAfter = 1 << 30 }) // never ready
+	p := newRobotProvider(t, robot, box)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, err := p.Create(ctx, devbox.CreateReq{HostName: "devbox-ctx-1", Spec: approved(t, p),
+		HardExpiresAt: testNow.Add(8 * time.Hour)})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v", err)
+	}
+	if robot.keyCount() != 0 {
+		t.Error("key left in Robot")
+	}
+}
+
+// provisioned returns a provider with one box created and unlocked.
+func provisioned(t *testing.T) (*devbox.RobotProvider, *fakeRobot, *fakeBox, string) {
+	t.Helper()
+	box := newFakeBox(t)
+	robot := newFakeRobot(t, box, standardListings()...)
+	p := newRobotProvider(t, robot, box)
+	ref, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-wipe-1", Spec: approved(t, p),
+		HardExpiresAt: testNow.Add(8 * time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	robot.mu.Lock()
+	robot.reqs = nil
+	robot.mu.Unlock()
+	return p, robot, box, ref.ProviderInstanceID
+}
+
+func TestRobotWipeRunsTheVerifiedWipeInRescue(t *testing.T) {
+	t.Parallel()
+	p, robot, box, id := provisioned(t)
+	var live []string
+	p.LiveHeaderWipe = func(_ context.Context, providerID string) error {
+		live = append(live, providerID)
+		return errors.New("box unreachable") // best effort: the Rescue wipe still runs
+	}
+	res, err := p.Wipe(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Method != devbox.WipeNVMeUser || !res.VerifiedAt.Equal(testNow) {
+		t.Errorf("wipe = %+v", res)
+	}
+	if !slices.Equal(live, []string{id}) {
+		t.Errorf("live header wipe calls = %v", live)
+	}
+	want := []string{
+		"GET /server/" + id,
+		"POST /key",
+		"POST /boot/" + id + "/rescue",
+		"POST /reset/" + id,
+		"DELETE /key/" + robotKeyFingerprint(t, robot),
+	}
+	if got := robot.calls(); !slices.Equal(got, want) {
+		t.Errorf("robot calls:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if string(box.files["devbox-wipe"]) != string(deploydevbox.WipeScript) {
+		t.Error("the box did not get the repository's devbox-wipe")
+	}
+	if !strings.HasPrefix(box.wipeCmd, "/root/devbox-wipe --json /root/devbox-wipe.json wipe ") ||
+		!strings.Contains(box.wipeCmd, `lsblk -dnpo NAME,TYPE`) {
+		t.Errorf("wipe command = %q", box.wipeCmd)
+	}
+	for _, r := range robot.requests() {
+		if strings.HasSuffix(r.Path, "/cancellation") {
+			t.Error("Wipe cancelled the server; that is Delete's job")
+		}
+	}
+}
+
+func TestRobotWipeFailsWhenADiskDoesNotVerify(t *testing.T) {
+	t.Parallel()
+	p, _, box, id := provisioned(t)
+	box.wipeJSON = `{"ok":false,"action":"wipe","wipe_method":"none","disks":[` +
+		`{"device":"/dev/nvme0n1","method":"nvme_crypto","verified":true},` +
+		`{"device":"/dev/nvme1n1","method":"none","verified":false,"errors":["zero reads failed at 4096"]}]}`
+	box.wipeExit = 1
+	_, err := p.Wipe(context.Background(), id)
+	if err == nil || !strings.Contains(err.Error(), "/dev/nvme1n1") || !strings.Contains(err.Error(), "zero reads failed") {
+		t.Fatalf("err = %v", err)
+	}
+
+	// ok:true but a method the schema does not allow, or no disks: still refused.
+	for _, out := range []string{
+		`{"ok":true,"action":"wipe","wipe_method":"shred","disks":[{"device":"/dev/sda","method":"shred","verified":true}]}`,
+		`{"ok":true,"action":"wipe","wipe_method":"nvme_crypto","disks":[]}`,
+		`not json`,
+	} {
+		box.wipeJSON, box.wipeExit = out, 0
+		if _, err := p.Wipe(context.Background(), id); err == nil {
+			t.Errorf("wipe output %s accepted", out)
+		}
+	}
+}
+
+func TestRobotWipeOutlivesAShortReconcileTick(t *testing.T) {
+	t.Parallel()
+	p, _, box, id := provisioned(t)
+	box.wipeDelay = make(chan struct{})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	_, err := p.Wipe(ctx, id)
+	cancel()
+	if !errors.Is(err, devbox.ErrWipeInProgress) {
+		t.Fatalf("err = %v, want ErrWipeInProgress", err)
+	}
+	// The next tick joins the same wipe instead of starting another.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	_, err = p.Wipe(ctx2, id)
+	cancel2()
+	if !errors.Is(err, devbox.ErrWipeInProgress) {
+		t.Fatalf("second err = %v", err)
+	}
+	close(box.wipeDelay)
+	res, err := p.Wipe(context.Background(), id)
+	if err != nil || res.Method != devbox.WipeNVMeUser {
+		t.Fatalf("wipe = %+v, %v", res, err)
+	}
+	box.mu.Lock()
+	n := 0
+	for _, c := range box.commands {
+		if strings.HasPrefix(c, "/root/devbox-wipe ") {
+			n++
+		}
+	}
+	box.mu.Unlock()
+	if n != 1 {
+		t.Errorf("wipe ran %d times", n)
+	}
+}
+
+func TestRobotWipeOfAGoneServerIsCryptoEraseOnly(t *testing.T) {
+	t.Parallel()
+	p, robot, _, id := provisioned(t)
+	if err := p.Delete(context.Background(), id); err != nil {
+		t.Fatal(err)
+	}
+	res, err := p.Wipe(context.Background(), id)
+	if err != nil || res.Method != devbox.WipeCryptoEraseOnly {
+		t.Fatalf("wipe = %+v, %v", res, err)
+	}
+	res, err = p.Wipe(context.Background(), "9999999")
+	if err != nil || res.Method != devbox.WipeCryptoEraseOnly {
+		t.Fatalf("unknown server wipe = %+v, %v", res, err)
+	}
+	for _, r := range robot.requests() {
+		if strings.HasPrefix(r.Path, "/boot/") {
+			t.Error("rescue booted on a cancelled server")
+		}
+	}
+}
+
+func TestRobotDeleteCancelsNowAndIsIdempotent(t *testing.T) {
+	t.Parallel()
+	p, robot, box, id := provisioned(t)
+	if err := p.Delete(context.Background(), id); err != nil {
+		t.Fatal(err)
+	}
+	c := findReq(robot, "POST", "/server/"+id+"/cancellation")
+	if c.Form.Get("cancellation_date") != "now" || c.Form.Get("reserve_location") != "false" {
+		t.Errorf("cancellation form = %v", c.Form)
+	}
+	n, _ := strconv.Atoi(id)
+	var ip string
+	robot.with(func() { ip = robot.servers[n].IP })
+	if !robot.cancelled(n) || box.stateOf(ip) != "off" {
+		t.Error("not cancelled")
+	}
+	if err := p.Delete(context.Background(), id); err != nil {
+		t.Errorf("second delete: %v", err)
+	}
+	if err := p.Delete(context.Background(), "9999999"); err != nil {
+		t.Errorf("unknown server: %v", err)
+	}
+	if err := p.Delete(context.Background(), "not-a-number"); err == nil {
+		t.Error("bad id accepted")
+	}
+
+	_, robot2, _, id2 := provisioned(t)
+	n2, _ := strconv.Atoi(id2)
+	robot2.with(func() { robot2.cancelErr[n2] = "INTERNAL_ERROR" })
+	p2 := newRobotProvider(t, robot2, newFakeBox(t))
+	if err := p2.Delete(context.Background(), id2); err == nil || !strings.Contains(err.Error(), "INTERNAL_ERROR") {
+		t.Errorf("failed cancellation err = %v", err)
+	}
+}
+
+func TestRobotStatusAndListActive(t *testing.T) {
+	t.Parallel()
+	p, robot, _, id := provisioned(t)
+	st, err := p.Status(context.Background(), id)
+	if err != nil || st.State != "running" || st.IP != "203.0.113.102" {
+		t.Errorf("status = %+v, %v", st, err)
+	}
+	robot.with(func() {
+		robot.servers[4000001] = &fakeServer{Number: 4000001, IP: "203.0.113.9", Name: "", Status: "in process"}
+		robot.servers[4000002] = &fakeServer{Number: 4000002, IP: "203.0.113.10", Name: "old", Status: "ready", Cancelled: true}
+	})
+	if st, _ := p.Status(context.Background(), "4000001"); st.State != "provisioning" {
+		t.Errorf("in process status = %+v", st)
+	}
+	if st, _ := p.Status(context.Background(), "4000002"); st.State != "deleted" {
+		t.Errorf("cancelled status = %+v", st)
+	}
+	if st, err := p.Status(context.Background(), "9999999"); err != nil || st.State != "not_found" {
+		t.Errorf("unknown status = %+v, %v", st, err)
+	}
+
+	list, err := p.ListActive(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.SortFunc(list, func(a, b devbox.ProviderInstance) int {
+		return strings.Compare(a.ProviderInstanceID, b.ProviderInstanceID)
+	})
+	want := []devbox.ProviderInstance{
+		{ProviderInstanceID: id, HostName: "devbox-wipe-1", IP: "203.0.113.102", Managed: true},
+		// Unnamed (crashed between order and naming): on the dedicated devboxes account, still ours.
+		{ProviderInstanceID: "4000001", HostName: "", IP: "203.0.113.9", Managed: true},
+	}
+	if !slices.Equal(list, want) {
+		t.Errorf("list = %+v", list)
+	}
+	p.SharedAccount = true
+	list, _ = p.ListActive(context.Background())
+	for _, inst := range list {
+		if inst.ProviderInstanceID == "4000001" && inst.Managed {
+			t.Error("on a shared account an unnamed server is not ours")
+		}
+	}
+
+	robot.with(func() { robot.servers = map[int]*fakeServer{} })
+	if list, err := p.ListActive(context.Background()); err != nil || len(list) != 0 {
+		t.Errorf("empty account list = %v, %v", list, err)
+	}
+}
+
+func TestRobotErrorsNeverCarryCredentials(t *testing.T) {
+	t.Parallel()
+	box := newFakeBox(t)
+	robot := newFakeRobot(t, box, standardListings()...)
+	p := newRobotProvider(t, robot, box)
+	p.Robot.Password = "wrong-password-not-real"
+	_, err := p.Quote(context.Background(), 32, 0, false)
+	var re *devbox.RobotError
+	if !errors.As(err, &re) || re.Status != 401 {
+		t.Fatalf("err = %v", err)
+	}
+	if strings.Contains(err.Error(), "wrong-password-not-real") || strings.Contains(err.Error(), robotUser) {
+		t.Errorf("credential in error: %v", err)
+	}
+}
+
+func TestRobotProviderFromEnv(t *testing.T) {
+	t.Parallel()
+	env := map[string]string{
+		"DEVBOXES_ROBOT_USER":                 robotUser,
+		"DEVBOXES_ROBOT_PASSWORD":             robotPass,
+		"DEVBOXES_S3_ENDPOINT":                "https://fsn1.your-objectstorage.com",
+		"DEVBOXES_S3_BUCKET":                  "devboxes-test",
+		"DEVBOXES_S3_ACCESS_KEY_ID":           "testkeyid",
+		"DEVBOXES_S3_SECRET_ACCESS_KEY":       "test-secret-not-real",
+		"DEVBOXES_IMAGE_KEY":                  "devbox/devbox-ubuntu-26.04-20261128-abcdef123456.tar.zst",
+		"DEVBOXES_IMAGE_SHA256":               imageSHA,
+		"DEVBOXES_EUR_USD":                    "1.08",
+		"DEVBOXES_LOCATIONS":                  "fsn1, hel1",
+		"DEVBOXES_ROBOT_TEST_ORDERS":          "1",
+		"DEVBOXES_MAX_HOURLY_USD":             "0.25",
+		"DEVBOXES_MIN_RAM_GIB":                "48",
+		"DEVBOXES_RESCUE_ACCEPT_ANY_HOST_KEY": "",
+	}
+	getenv := func(k string) string { return env[k] }
+	p, err := devbox.RobotProviderFromEnv(getenv, newFakeBox(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Robot.BaseURL != "https://robot-ws.your-server.de" || p.Robot.User != robotUser || p.EURUSD != 1.08 ||
+		!slices.Equal(p.Locations, []string{"fsn1", "hel1"}) || !p.TestOrders || p.MaxHourlyUSD != 0.25 ||
+		p.MinRAMGiB != 48 || p.Image.SHA256 != imageSHA || p.Image.Store.Bucket != "devboxes-test" || p.AllowRescueTOFU {
+		t.Errorf("provider = %+v", p)
+	}
+
+	defaults := map[string]string{}
+	for k, v := range env {
+		defaults[k] = v
+	}
+	for _, k := range []string{"DEVBOXES_EUR_USD", "DEVBOXES_LOCATIONS", "DEVBOXES_ROBOT_TEST_ORDERS", "DEVBOXES_MAX_HOURLY_USD", "DEVBOXES_MIN_RAM_GIB"} {
+		delete(defaults, k)
+	}
+	p, err = devbox.RobotProviderFromEnv(func(k string) string { return defaults[k] }, newFakeBox(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// $2.50 per box over the 8 h lifetime: no listing above $0.3125/h.
+	if p.MaxHourlyUSD != 0.3125 || p.TestOrders || len(p.Locations) != 3 || p.EURUSD != 1.20 {
+		t.Errorf("defaults = %+v", p)
+	}
+
+	for _, missing := range []string{"DEVBOXES_ROBOT_USER", "DEVBOXES_ROBOT_PASSWORD", "DEVBOXES_S3_SECRET_ACCESS_KEY", "DEVBOXES_IMAGE_SHA256"} {
+		m := map[string]string{}
+		for k, v := range env {
+			m[k] = v
+		}
+		delete(m, missing)
+		_, err := devbox.RobotProviderFromEnv(func(k string) string { return m[k] }, newFakeBox(t))
+		if err == nil || !strings.Contains(err.Error(), missing) {
+			t.Errorf("without %s: err = %v", missing, err)
+		}
+		if err != nil && (strings.Contains(err.Error(), robotPass) || strings.Contains(err.Error(), "test-secret-not-real")) {
+			t.Errorf("credential in error: %v", err)
+		}
+	}
+	bad := map[string]string{}
+	for k, v := range env {
+		bad[k] = v
+	}
+	bad["DEVBOXES_IMAGE_SHA256"] = "not-a-sha"
+	if _, err := devbox.RobotProviderFromEnv(func(k string) string { return bad[k] }, newFakeBox(t)); err == nil {
+		t.Error("bad sha accepted")
+	}
+}

@@ -3206,8 +3206,11 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
 - Burst devboxes (on-demand Hetzner auction servers): `deploy/devbox` builds the devbox rootfs
   image (a versioned `.tar.zst` with a sha256 manifest, ready for object storage), the Rescue
   installer (LUKS2 over NVMe RAID0, unlocked over dropbear SSH with a key that is never on disk) and
-  the teardown wipe with its verification. `deploy/devbox/README.md` has the details; nothing there
-  orders a server.
+  the teardown wipe with its verification, and `bucket` sets up the private Object Storage bucket
+  for the image. `internal/devbox/hetzner_robot.go` is the Robot provider for the devboxes Hetzner
+  account (quote, order with a sold-out guard, Rescue LUKS2 install from a presigned image URL,
+  RAM-only key unlock, verified wipe, cancellation now); its credentials come only from the
+  environment. `deploy/devbox/README.md` has the details.
 
 ## License
 

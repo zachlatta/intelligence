@@ -4,7 +4,8 @@ Burst devboxes are Hetzner auction servers that Intelligence orders when the que
 cancels when they go idle. This directory holds the parts that run on the box: the root filesystem
 image, the installer that puts it on encrypted disks from Hetzner Rescue, and the wipe that runs
 before cancellation. Nothing here orders, cancels or touches a real server; the provider code that
-does (Robot API, key handling in Intelligence's memory) is separate.
+does is `internal/devbox/hetzner_robot.go` (Robot provider, below), which embeds the installer and
+the wipe from here (`scripts.go`), so a box always runs the scripts these tests cover.
 
 | Path | What it is |
 | --- | --- |
@@ -16,10 +17,12 @@ does (Robot API, key handling in Intelligence's memory) is separate.
 | `install/devbox-install` | The Rescue installer (LUKS2 over NVMe RAID0, dropbear unlock) |
 | `wipe/devbox-wipe` | Header destruction, disk wipe and verification, with a JSON result |
 | `upload` | Puts an artifact in S3-compatible object storage |
+| `bucket` | Creates the private image bucket and checks it is not public |
+| `scripts.go` | Embeds `devbox-install` and `devbox-wipe` for the Robot provider |
 | `vm/` | The QEMU/KVM dry run of install, encrypted boot, unlock and wipe |
 | `devbox_test.go` | Unit tests for the scripts (part of the repository's `make test`) |
 
-`make -C deploy/devbox image|upload|dryrun|test|lint` runs each step.
+`make -C deploy/devbox image|bucket|upload|dryrun|test|lint` runs each step.
 
 ## The image
 
@@ -95,10 +98,21 @@ the versions together.
 The image lives in a private bucket in Hetzner Object Storage on the devboxes account. Boxes fetch
 it with a short-lived presigned URL and check it against the sha256 from the manifest.
 
+The object storage keys (and the Robot login) are never committed and never typed into a command
+line. On a workflow run, the orchestrator asks Zach for them with `intelligence workflow ask
+--secret` and agents pass them on with `intelligence secret env`:
+
 ```
-S3_ENDPOINT=https://fsn1.your-objectstorage.com S3_BUCKET=<bucket> \
-  AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... deploy/devbox/upload
+intelligence secret env --run <id> AWS_ACCESS_KEY_ID='Object Storage access key' \
+  AWS_SECRET_ACCESS_KEY='Object Storage secret key' -- \
+  env S3_ENDPOINT=https://fsn1.your-objectstorage.com S3_BUCKET=<bucket> deploy/devbox/bucket create
+intelligence secret env --run <id> AWS_ACCESS_KEY_ID='...' AWS_SECRET_ACCESS_KEY='...' -- \
+  env S3_ENDPOINT=https://fsn1.your-objectstorage.com S3_BUCKET=<bucket> deploy/devbox/upload
 ```
+
+`bucket create` makes the bucket with a private ACL if it is not there (a bucket that answers 403
+belongs to another account, and it stops), then does what `bucket check` does: the keys reach the
+bucket, and an unsigned listing is refused, so nothing in it is public. `DRY_RUN=1` prints the plan.
 
 `upload` checks the artifact against its `.sha256`, refuses to overwrite a version that is already
 there (`FORCE=1` replaces it), and puts the tarball, then the manifest, then the `.sha256` under
@@ -161,6 +175,45 @@ first and last 64 MiB and a 1 MiB sample every 1/256th of the disk). The result 
 on stdout (and `--json FILE`); `wipe_method` is the weakest method any disk needed, as recorded in
 `devbox_instances.wipe_method`, or `none` if a disk did not verify. Exit 0 only when every disk
 verified.
+
+## Robot provider
+
+`internal/devbox/hetzner_robot.go` is the `hetzner_auction` `Provider` for the devboxes Robot
+account. It is tested against a fake Robot webservice and a fake box (`internal/devbox/*_test.go`);
+it has never placed a real order. `RobotProviderFromEnv` reads its settings, the credentials only
+from the environment (`DEVBOXES_ROBOT_USER`, `DEVBOXES_ROBOT_PASSWORD`, `DEVBOXES_S3_ENDPOINT`,
+`DEVBOXES_S3_BUCKET`, `DEVBOXES_S3_ACCESS_KEY_ID`, `DEVBOXES_S3_SECRET_ACCESS_KEY`,
+`DEVBOXES_IMAGE_KEY`, `DEVBOXES_IMAGE_SHA256`; the function's comment lists the rest).
+
+- **Quote** reads the live auction (`GET /order/server_market/product`) and keeps hourly-billed
+  NVMe listings without a setup fee, in an allowed location (default `fsn1`, `nbg1`, `hel1`), with
+  enough RAM (and a 32 GiB floor) and threads, at or under the price ceiling (default $2.50 / 8 h =
+  $0.3125/h). Prices are Robot's euros, the with-VAT figure, at `DEVBOXES_EUR_USD` (default 1.20,
+  on the high side). The cheapest wins, or with `preferFast` the best CPU benchmark.
+- **Create** checks the approved listing is still for sale. If it sold, it orders the cheapest
+  equivalent (as much RAM and as many threads) at most 10% dearer whose cost up to the box's hard
+  expiry stays under its spend cap, trying at most three, else fails with `ErrSoldOut` and buys
+  nothing. The order (`addon[]=primary_ipv4`) and Rescue authorize a temporary ed25519 key that is
+  removed from Robot when Create returns. Once the order is ready it names the server after the
+  host, arms Rescue, hardware-resets into it (SSH pinned to the host keys Robot reports; a Rescue
+  without them is refused), copies `devbox-install` and the optional overlay (enrollment files),
+  and runs the installer with a presigned image URL (1 hour), the image sha256 and a fresh unlock
+  key. The LUKS passphrase is 32 random bytes as 64 hex characters, in this process's memory only,
+  sent on stdin; after the reboot it goes once to the dropbear pinned from the installer's output,
+  and every buffer holding it is zeroed before Create returns. Any failure after the order cancels
+  the server; the orphan sweep is the backstop. `DEVBOXES_ROBOT_TEST_ORDERS=1` sends `test=true`
+  and stops there (`ErrTestOrder`).
+- **Wipe** arms Rescue with a temporary key, hardware-resets, copies `devbox-wipe` and runs `wipe`
+  over every disk `lsblk` lists. It succeeds only when the JSON result says every disk verified and
+  names `nvme_crypto`, `nvme_user` or `blkdiscard`. The wipe takes minutes, longer than one
+  reconcile tick, so it runs on its own context: a call that times out returns `ErrWipeInProgress`
+  and the next call collects the same run. A cancelled or unknown server is `crypto_erase_only`.
+  Set the reconciler's `WipeTimeout` above a Rescue boot (several minutes) for Robot, or the
+  reconciler falls back to `crypto_erase_only` first.
+- **Delete** posts `cancellation_date=now`, `reserve_location=false`; an unknown or already
+  cancelled server counts as deleted. **ListActive** lists servers that are not cancelled; on the
+  dedicated devboxes account every one is managed, so an order that crashed before it was named is
+  swept too (`DEVBOXES_SHARED_ACCOUNT=1`: only `devbox-*`).
 
 ## VM dry run
 

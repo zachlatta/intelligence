@@ -34,6 +34,9 @@ type CreateReq struct {
 	HostName      string
 	Spec          Spec
 	HardExpiresAt time.Time
+	// SpendCapUSD is the box's spend cap: a provider that substitutes a sold listing never picks
+	// one whose price up to HardExpiresAt would exceed it. 0: no cap check.
+	SpendCapUSD float64
 }
 
 // InstanceRef identifies a newly created server at its provider.

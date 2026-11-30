@@ -1,0 +1,1013 @@
+package devbox
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log"
+	"math"
+	"path"
+	"regexp"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	deploydevbox "github.com/zachlatta/intelligence/deploy/devbox"
+)
+
+// ProviderHetznerAuction is the Robot provider's name (devbox_instances.provider).
+const ProviderHetznerAuction = "hetzner_auction"
+
+var (
+	// ErrNoListing: no live auction listing meets the filters.
+	ErrNoListing = errors.New("no hetzner auction listing matches")
+	// ErrSoldOut: the approved listing is gone and no equivalent is within the approved price.
+	ErrSoldOut = errors.New("approved hetzner auction listing sold and no equivalent within +10% and the spend cap")
+	// ErrTestOrder: TestOrders is on, so Robot validated the order and nothing was bought.
+	ErrTestOrder = errors.New("hetzner robot test order: validated, not placed")
+	// ErrWipeInProgress: the Rescue wipe is still running; call Wipe again to collect it.
+	ErrWipeInProgress = errors.New("devbox wipe still running")
+)
+
+// RobotImage is the devbox rootfs in object storage and its sha256 (from the build's manifest).
+type RobotImage struct {
+	Store  ObjectStore
+	Key    string        // e.g. devbox/devbox-ubuntu-26.04-<snapshot>-<commit>.tar.zst
+	SHA256 string        // 64 lowercase hex
+	URLTTL time.Duration // presigned URL lifetime; default 1 h
+}
+
+// OverlayFile is a file written into the installed root (on the encrypted disk) by the installer,
+// such as the host client's enrollment. Path is relative to /. Parent directories that the image
+// lacks are created with the file's owner and mode 0700.
+type OverlayFile struct {
+	Path     string
+	Mode     fs.FileMode
+	UID, GID int
+	Data     []byte
+}
+
+// RobotProvider orders, installs, wipes and cancels Hetzner auction servers on the devboxes
+// Robot account. Create installs the devbox image onto LUKS2 from Rescue with a random key that
+// exists only in this process's memory, unlocks the box once through its initramfs dropbear,
+// and zeroes the key. Wipe runs the repository's devbox-wipe in Rescue; Delete cancels now.
+type RobotProvider struct {
+	Robot *RobotClient
+	Image RobotImage
+	SSH   Executor // default SSHExecutor{}
+
+	Locations     []string // allowed datacenter locations; default fsn1, nbg1, hel1 (EU)
+	MinRAMGiB     int      // floor under every quote; default 32
+	MaxHourlyUSD  float64  // price ceiling; default DefaultBoxSpendCapUSD over DefaultHardLifetime
+	EURUSD        float64  // USD per EUR for Robot's euro prices; default 1.20 (conservative)
+	RaceTolerance float64  // a sold listing may be replaced by one up to this much dearer; default 0.10
+	TestOrders    bool     // send Robot's test=true: validate the order, buy nothing (ErrTestOrder)
+	// SharedAccount: the Robot account also holds servers that are not devboxes, so only servers
+	// named devbox-* count as ours. Default false: the devboxes account is dedicated, and an
+	// unnamed server (an order whose naming never happened) is ours too, so sweeps never leak it.
+	SharedAccount bool
+	// AllowRescueTOFU accepts a Rescue host key when Robot reports none. Off: such a Rescue is
+	// refused, since the LUKS passphrase goes to it.
+	AllowRescueTOFU bool
+	InitramfsIP     string // kernel ip= for the dropbear network; default dhcp
+
+	// Overlay returns the files to install for a box (enrollment), or nil.
+	Overlay func(ctx context.Context, req CreateReq) ([]OverlayFile, error)
+	// LiveHeaderWipe, if set, destroys the LUKS header on the running box before the Rescue wipe
+	// (devbox-wipe header --live, through the host client). Best effort: its error is logged.
+	LiveHeaderWipe func(ctx context.Context, providerID string) error
+
+	PollEvery      time.Duration // default 15 s
+	OrderTimeout   time.Duration // order to ready; default 30 min
+	BootTimeout    time.Duration // reset to SSH answering (Rescue or dropbear); default 10 min
+	InstallTimeout time.Duration // the installer run; default 20 min
+	WipeTimeout    time.Duration // one whole wipe job; default 20 min
+	Now            func() time.Time
+	Logf           func(format string, args ...any)
+
+	mu    sync.Mutex
+	wipes map[string]*wipeJob
+}
+
+type wipeJob struct {
+	done   chan struct{}
+	cancel context.CancelFunc
+	res    WipeResult
+	err    error
+}
+
+var _ Provider = (*RobotProvider)(nil)
+
+func (p *RobotProvider) Name() string { return ProviderHetznerAuction }
+
+func (p *RobotProvider) now() time.Time {
+	if p.Now != nil {
+		return p.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (p *RobotProvider) logf(format string, args ...any) {
+	if p.Logf != nil {
+		p.Logf(format, args...)
+		return
+	}
+	log.Printf(format, args...)
+}
+
+func (p *RobotProvider) ssh() Executor {
+	if p.SSH != nil {
+		return p.SSH
+	}
+	return SSHExecutor{}
+}
+
+func orDefault[T int | float64 | time.Duration](v, def T) T {
+	if v > 0 {
+		return v
+	}
+	return def
+}
+
+func (p *RobotProvider) locations() []string {
+	if len(p.Locations) > 0 {
+		return p.Locations
+	}
+	return []string{"fsn1", "nbg1", "hel1"}
+}
+
+func (p *RobotProvider) maxHourly() float64 {
+	return orDefault(p.MaxHourlyUSD, DefaultBoxSpendCapUSD/DefaultHardLifetime.Hours())
+}
+
+// listing is a market product with its USD prices and what the filters need.
+type listing struct {
+	product  RobotProduct
+	location string
+	threads  int
+	hourly   float64
+	monthly  float64
+}
+
+func (l listing) spec() Spec {
+	return Spec{
+		Provider: ProviderHetznerAuction, ProductID: strconv.Itoa(l.product.ID), Location: l.location,
+		CPUs: l.threads, RAMGiB: l.product.MemoryGB, DiskGB: l.product.HDDSizeGB * max(l.product.HDDCount, 1),
+		HourlyUSD: l.hourly, MonthlyUSD: l.monthly, BootEstMin: 15,
+	}
+}
+
+func parsePrice(s *string) (float64, bool) {
+	if s == nil {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(strings.TrimSpace(*s), 64)
+	return v, err == nil && v >= 0
+}
+
+func round4(v float64) float64 { return math.Round(v*10000) / 10000 }
+
+// usable converts a product to a listing, or false if it is not an hourly-billed NVMe server in
+// an allowed location. Prices are the gross (with VAT) figure when Robot gives one, so a ceiling
+// is never beaten by a net price.
+func (p *RobotProvider) usable(pr RobotProduct) (listing, bool) {
+	if !isNVMe(pr) {
+		return listing{}, false
+	}
+	loc := strings.ToLower(strings.SplitN(pr.Datacenter, "-", 2)[0])
+	if !slices.Contains(p.locations(), loc) {
+		return listing{}, false
+	}
+	hourly, ok := parsePrice(pr.PriceHourly)
+	if !ok {
+		return listing{}, false // not billed by the hour
+	}
+	if v, ok := parsePrice(pr.PriceHourlyVAT); ok && v > hourly {
+		hourly = v
+	}
+	monthly, _ := parsePrice(&pr.Price)
+	if v, ok := parsePrice(&pr.PriceVAT); ok && v > monthly {
+		monthly = v
+	}
+	if setup, ok := parsePrice(&pr.PriceSetup); ok && setup > 0 {
+		return listing{}, false // a setup fee is not hourly billing
+	}
+	rate := orDefault(p.EURUSD, 1.20)
+	return listing{product: pr, location: loc, threads: cpuThreads(pr.CPU),
+		hourly: round4(hourly * rate), monthly: round4(monthly * rate)}, true
+}
+
+func isNVMe(pr RobotProduct) bool {
+	if strings.Contains(strings.ToLower(pr.HDDText), "nvme") {
+		return true
+	}
+	for _, d := range pr.Description {
+		if strings.Contains(strings.ToLower(d), "nvme") {
+			return true
+		}
+	}
+	return false
+}
+
+// cpuThreads knows the hardware threads of the CPUs common in the auction; 0 is unknown.
+func cpuThreads(cpu string) int {
+	c := strings.ToLower(cpu)
+	for _, k := range cpuTable {
+		if strings.Contains(c, k.name) {
+			return k.threads
+		}
+	}
+	return 0
+}
+
+var cpuTable = []struct {
+	name    string
+	threads int
+}{
+	{"i7-6700", 8}, {"i7-7700", 8}, {"i7-8700", 12}, {"i9-9900k", 16}, {"i9-12900k", 24}, {"i5-12500", 12},
+	{"i5-13500", 20}, {"i9-13900", 32}, {"e3-1270 v3", 8}, {"e3-1271 v3", 8}, {"e3-1275 v5", 8},
+	{"e3-1275 v6", 8}, {"e3-1275v5", 8}, {"e3-1275v6", 8}, {"e5-1650 v3", 12}, {"e5-1650v3", 12},
+	{"w-2145", 16}, {"w-2245", 16}, {"w-2295", 36}, {"ryzen 5 3600", 12}, {"ryzen 7 3700x", 16},
+	{"ryzen 7 7700", 16}, {"ryzen 9 3900", 24}, {"ryzen 9 5900x", 24}, {"ryzen 9 5950x", 32},
+	{"ryzen 9 7950x", 32}, {"epyc 7401p", 48}, {"epyc 7502p", 64},
+}
+
+func (p *RobotProvider) fits(l listing, minRAM, minThreads int) bool {
+	if l.product.MemoryGB < max(minRAM, orDefault(p.MinRAMGiB, 32)) {
+		return false
+	}
+	if minThreads > 0 && l.threads < minThreads {
+		return false
+	}
+	return l.hourly <= p.maxHourly()
+}
+
+// Quote returns the cheapest live auction listing that is hourly-billed NVMe in an allowed
+// location with at least minRAMGiB (and the provider's floor) and minCPUs threads, at or under
+// the price ceiling. preferFast picks the highest CPU benchmark under the ceiling instead.
+func (p *RobotProvider) Quote(ctx context.Context, minRAMGiB, minCPUs int, preferFast bool) (Spec, error) {
+	products, err := p.Robot.MarketProducts(ctx)
+	if err != nil {
+		return Spec{}, err
+	}
+	var ok []listing
+	for _, pr := range products {
+		if l, usable := p.usable(pr); usable && p.fits(l, minRAMGiB, minCPUs) {
+			ok = append(ok, l)
+		}
+	}
+	if len(ok) == 0 {
+		return Spec{}, fmt.Errorf("%w: NVMe, >= %d GiB RAM, >= %d threads, <= $%.4f/h in %s",
+			ErrNoListing, max(minRAMGiB, orDefault(p.MinRAMGiB, 32)), minCPUs, p.maxHourly(), strings.Join(p.locations(), ","))
+	}
+	sort.SliceStable(ok, func(i, j int) bool {
+		a, b := ok[i], ok[j]
+		if preferFast && a.product.CPUBenchmark != b.product.CPUBenchmark {
+			return a.product.CPUBenchmark > b.product.CPUBenchmark
+		}
+		if a.hourly != b.hourly {
+			return a.hourly < b.hourly
+		}
+		return a.product.ID < b.product.ID
+	})
+	return ok[0].spec(), nil
+}
+
+// affordable applies the race guard: a listing is orderable for an approved spec if it still fits
+// the approval's size, is at most RaceTolerance dearer than the approved hourly price, stays under
+// the ceiling, and its whole life up to the hard cap stays under the box's spend cap.
+func (p *RobotProvider) affordable(l listing, req CreateReq) bool {
+	approved := req.Spec.HourlyUSD
+	tol := p.RaceTolerance
+	if tol <= 0 {
+		tol = 0.10
+	}
+	if approved <= 0 || l.hourly > round4(approved*(1+tol)) || !p.fits(l, req.Spec.RAMGiB, req.Spec.CPUs) {
+		return false
+	}
+	if req.SpendCapUSD > 0 && !req.HardExpiresAt.IsZero() {
+		hours := math.Max(1, math.Ceil(req.HardExpiresAt.Sub(p.now()).Hours()))
+		if l.hourly*hours > req.SpendCapUSD+1e-9 {
+			return false
+		}
+	}
+	return true
+}
+
+// productGone: the order failed because the listing is no longer for sale.
+func productGone(err error) bool {
+	var re *RobotError
+	if !errors.As(err, &re) {
+		return false
+	}
+	return re.Status == 404 || re.Status == 409 || re.Status == 400 && slices.Contains(re.Invalid, "product_id")
+}
+
+// order places the market order for the approved listing or, if it sold, the cheapest
+// equivalent the race guard allows. It returns the transaction and the listing bought.
+func (p *RobotProvider) order(ctx context.Context, req CreateReq, key func() (string, error)) (RobotTransaction, listing, error) {
+	approvedID, err := strconv.Atoi(req.Spec.ProductID)
+	if err != nil {
+		return RobotTransaction{}, listing{}, fmt.Errorf("product id %q is not a Robot market product", req.Spec.ProductID)
+	}
+	tried := map[int]bool{}
+	try := func(l listing) (RobotTransaction, bool, error) {
+		tried[l.product.ID] = true
+		keyFP, err := key()
+		if err != nil {
+			return RobotTransaction{}, false, err
+		}
+		tx, err := p.Robot.OrderMarket(ctx, l.product.ID, []string{keyFP}, p.TestOrders)
+		if err != nil {
+			if productGone(err) {
+				p.logf("devbox: auction listing %d gone at order time: %v", l.product.ID, err)
+				return RobotTransaction{}, false, nil
+			}
+			return RobotTransaction{}, false, err
+		}
+		return tx, true, nil
+	}
+
+	pr, err := p.Robot.MarketProduct(ctx, approvedID)
+	switch {
+	case err == nil:
+		if l, ok := p.usable(pr); ok && p.affordable(l, req) {
+			if tx, ok, err := try(l); err != nil || ok {
+				return tx, l, err
+			}
+		}
+	case robotNotFound(err):
+		p.logf("devbox: approved auction listing %d sold; looking for an equivalent", approvedID)
+	default:
+		return RobotTransaction{}, listing{}, err
+	}
+
+	products, err := p.Robot.MarketProducts(ctx)
+	if err != nil {
+		return RobotTransaction{}, listing{}, err
+	}
+	var subs []listing
+	for _, pr := range products {
+		if l, ok := p.usable(pr); ok && !tried[pr.ID] && p.affordable(l, req) {
+			subs = append(subs, l)
+		}
+	}
+	sort.SliceStable(subs, func(i, j int) bool {
+		if subs[i].hourly != subs[j].hourly {
+			return subs[i].hourly < subs[j].hourly
+		}
+		return subs[i].product.ID < subs[j].product.ID
+	})
+	for i, l := range subs {
+		if i == 3 {
+			break // Robot allows 20 market orders a day; never burn them on a race
+		}
+		if tx, ok, err := try(l); err != nil || ok {
+			return tx, l, err
+		}
+	}
+	return RobotTransaction{}, listing{}, ErrSoldOut
+}
+
+func newEd25519() (ssh.Signer, string, error) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, "", err
+	}
+	s, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		return nil, "", err
+	}
+	return s, strings.TrimSpace(string(ssh.MarshalAuthorizedKey(s.PublicKey()))), nil
+}
+
+// tempKey stores a fresh ed25519 key in Robot for one operation and returns a func to remove it.
+func (p *RobotProvider) tempKey(ctx context.Context, name string) (ssh.Signer, string, func(), error) {
+	signer, pub, err := newEd25519()
+	if err != nil {
+		return nil, "", nil, err
+	}
+	fp, err := p.Robot.AddKey(ctx, name, pub+" "+name)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	return signer, fp, func() {
+		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if err := p.Robot.DeleteKey(dctx, fp); err != nil {
+			p.logf("devbox: removing temporary Robot key %s: %v", name, err)
+		}
+	}, nil
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func (p *RobotProvider) poll() time.Duration { return orDefault(p.PollEvery, 15*time.Second) }
+
+func (p *RobotProvider) waitReady(ctx context.Context, txID string) (int, string, error) {
+	ctx, cancel := context.WithTimeout(ctx, orDefault(p.OrderTimeout, 30*time.Minute))
+	defer cancel()
+	for {
+		tx, err := p.Robot.MarketTransaction(ctx, txID)
+		switch {
+		case err == nil && tx.Status == "ready" && tx.ServerNumber != nil && tx.ServerIP != "":
+			return *tx.ServerNumber, tx.ServerIP, nil
+		case err == nil && tx.Status == "cancelled":
+			return 0, "", fmt.Errorf("hetzner robot: order %s was cancelled", txID)
+		case err != nil && ctx.Err() == nil:
+			p.logf("devbox: polling order %s: %v", txID, err)
+		}
+		if err := sleepCtx(ctx, p.poll()); err != nil {
+			return 0, "", err
+		}
+	}
+}
+
+// rescue arms Rescue with signer's Robot key, hardware-resets the server into it and waits until
+// Rescue answers SSH with a pinned host key.
+func (p *RobotProvider) rescue(ctx context.Context, number int, ip string, signer ssh.Signer, keyFP string) (SSHTarget, error) {
+	hostKeys, err := p.Robot.ActivateRescue(ctx, number, []string{keyFP})
+	if err != nil {
+		return SSHTarget{}, err
+	}
+	t := SSHTarget{Addr: sshAddr(ip), User: "root", Signer: signer, HostKeys: hostKeys}
+	if len(hostKeys) == 0 {
+		if !p.AllowRescueTOFU {
+			return SSHTarget{}, fmt.Errorf("server %d: Robot reported no Rescue host key to pin; refusing to send a key to it", number)
+		}
+		t.AcceptAnyHostKey = true
+	}
+	if err := p.Robot.Reset(ctx, number, "hw"); err != nil {
+		return SSHTarget{}, err
+	}
+	if err := p.waitSSH(ctx, t, "true"); err != nil {
+		return SSHTarget{}, fmt.Errorf("server %d: waiting for Rescue: %w", number, err)
+	}
+	return t, nil
+}
+
+func sshAddr(ip string) string {
+	if strings.Contains(ip, ":") {
+		return "[" + ip + "]:22"
+	}
+	return ip + ":22"
+}
+
+// waitSSH runs cmd until it succeeds. A host key mismatch is retried too: until the reset lands,
+// the old system (or the Rescue before the reboot) still answers with a different key.
+func (p *RobotProvider) waitSSH(ctx context.Context, t SSHTarget, cmd string) error {
+	ctx, cancel := context.WithTimeout(ctx, orDefault(p.BootTimeout, 10*time.Minute))
+	defer cancel()
+	var last error
+	for {
+		_, err := p.ssh().Run(ctx, t, cmd, nil)
+		if err == nil {
+			return nil
+		}
+		var ee *ExitError
+		if errors.As(err, &ee) {
+			return err
+		}
+		last = err
+		if err := sleepCtx(ctx, p.poll()); err != nil {
+			return fmt.Errorf("%w (last: %v)", err, last)
+		}
+	}
+}
+
+// shq single-quotes s for a POSIX shell.
+func shq(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+
+func zero(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}
+
+func overlayTar(files []OverlayFile) ([]byte, error) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	dirs := map[string]bool{}
+	for _, f := range files {
+		name := path.Clean(strings.TrimPrefix(f.Path, "/"))
+		if name == "." || strings.HasPrefix(name, "..") {
+			return nil, fmt.Errorf("overlay path %q is not inside the root", f.Path)
+		}
+		var parents []string
+		for d := path.Dir(name); d != "." && !dirs[d]; d = path.Dir(d) {
+			parents = append(parents, d)
+		}
+		for i := len(parents) - 1; i >= 0; i-- {
+			dirs[parents[i]] = true
+			if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeDir, Name: parents[i] + "/", Mode: 0o700,
+				Uid: f.UID, Gid: f.GID, Format: tar.FormatPAX}); err != nil {
+				return nil, err
+			}
+		}
+		mode := f.Mode.Perm()
+		if mode == 0 {
+			mode = 0o600
+		}
+		if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: name, Mode: int64(mode), Size: int64(len(f.Data)),
+			Uid: f.UID, Gid: f.GID, Format: tar.FormatPAX}); err != nil {
+			return nil, err
+		}
+		if _, err := tw.Write(f.Data); err != nil {
+			return nil, err
+		}
+	}
+	if err := tw.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+var hexSHA = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+type installOutput struct {
+	OK              bool   `json:"ok"`
+	ImageSHA256     string `json:"image_sha256"`
+	DropbearHostKey string `json:"dropbear_host_key"`
+}
+
+// Create orders the server (with the race guard), names it after the host, installs the image on
+// LUKS2 from Rescue, reboots it and unlocks it once over its initramfs dropbear. The LUKS
+// passphrase is 32 random bytes that live only in this call and are zeroed before it returns. On
+// any failure after the order, the server is cancelled (crypto-erased: its key is gone) and the
+// error names it; the orphan sweep is the backstop if that cancellation fails too.
+func (p *RobotProvider) Create(ctx context.Context, req CreateReq) (InstanceRef, error) {
+	if !hexSHA.MatchString(p.Image.SHA256) || p.Image.Key == "" {
+		return InstanceRef{}, errors.New("devbox image key and sha256 are not configured")
+	}
+	if !validHostName(req.HostName) {
+		return InstanceRef{}, fmt.Errorf("host name %q is not a DNS label", req.HostName)
+	}
+	// The order and Rescue authorize one temporary key, made only once there is a listing to buy.
+	var signer ssh.Signer
+	var keyFP string
+	removeKey := func() {}
+	defer func() { removeKey() }()
+	key := func() (string, error) {
+		if keyFP != "" {
+			return keyFP, nil
+		}
+		s, fp, rm, err := p.tempKey(ctx, req.HostName+"-rescue")
+		if err != nil {
+			return "", err
+		}
+		signer, keyFP, removeKey = s, fp, rm
+		return fp, nil
+	}
+
+	tx, l, err := p.order(ctx, req, key)
+	if err != nil {
+		return InstanceRef{}, err
+	}
+	if p.TestOrders {
+		return InstanceRef{}, fmt.Errorf("%w (listing %d, $%.4f/h)", ErrTestOrder, l.product.ID, l.hourly)
+	}
+	p.logf("devbox: ordered auction listing %d ($%.4f/h) for %s: %s", l.product.ID, l.hourly, req.HostName, tx.ID)
+	number, ip, err := p.waitReady(ctx, tx.ID)
+	if err != nil {
+		return InstanceRef{}, fmt.Errorf("devbox order %s: %w", tx.ID, err)
+	}
+	ref := InstanceRef{ProviderInstanceID: strconv.Itoa(number), IP: ip}
+	if err := p.provision(ctx, req, number, ip, signer, keyFP); err != nil {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		defer cancel()
+		if cerr := p.Robot.CancelNow(cctx, number); cerr != nil && !robotNotFound(cerr) {
+			return InstanceRef{}, fmt.Errorf("devbox server %d: %w (cancelling it failed too: %v)", number, err, cerr)
+		}
+		return InstanceRef{}, fmt.Errorf("devbox server %d (cancelled): %w", number, err)
+	}
+	return ref, nil
+}
+
+var dnsLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+func validHostName(s string) bool { return dnsLabel.MatchString(s) }
+
+func (p *RobotProvider) provision(ctx context.Context, req CreateReq, number int, ip string, signer ssh.Signer, keyFP string) error {
+	if err := p.Robot.SetServerName(ctx, number, req.HostName); err != nil {
+		return err
+	}
+	var overlay []byte
+	if p.Overlay != nil {
+		files, err := p.Overlay(ctx, req)
+		if err != nil {
+			return fmt.Errorf("overlay: %w", err)
+		}
+		if len(files) > 0 {
+			if overlay, err = overlayTar(files); err != nil {
+				return err
+			}
+			defer zero(overlay)
+		}
+	}
+	imageURL, err := p.Image.Store.PresignGet(p.Image.Key, orDefault(p.Image.URLTTL, time.Hour))
+	if err != nil {
+		return err
+	}
+	unlockSigner, unlockPub, err := newEd25519()
+	if err != nil {
+		return err
+	}
+
+	// The LUKS passphrase: 64 hex characters of 32 random bytes, zeroed on every path out.
+	raw := make([]byte, 32)
+	pass := make([]byte, 64)
+	line := make([]byte, 65)
+	defer func() { zero(raw); zero(pass); zero(line) }()
+	if _, err := rand.Read(raw); err != nil {
+		return err
+	}
+	hex.Encode(pass, raw)
+	zero(raw)
+	copy(line, pass)
+	line[64] = '\n'
+
+	rescue, err := p.rescue(ctx, number, ip, signer, keyFP)
+	if err != nil {
+		return err
+	}
+	x := p.ssh()
+	if _, err := x.Run(ctx, rescue, "umask 077 && cat > /root/devbox-install && chmod 700 /root/devbox-install", deploydevbox.InstallScript); err != nil {
+		return fmt.Errorf("copying devbox-install: %w", err)
+	}
+	cmd := []string{"/root/devbox-install", "--yes", "--image-url", shq(imageURL), "--image-sha256", p.Image.SHA256,
+		"--unlock-key", shq(unlockPub + " intelligence-unlock"), "--hostname", req.HostName,
+		"--json", "/root/devbox-install.json"}
+	if p.InitramfsIP != "" {
+		cmd = append(cmd, "--ip", shq(p.InitramfsIP))
+	}
+	if overlay != nil {
+		if _, err := x.Run(ctx, rescue, "rm -rf /root/devbox-overlay && mkdir -m 700 /root/devbox-overlay && tar -x --numeric-owner -p -C /root/devbox-overlay", overlay); err != nil {
+			return fmt.Errorf("copying the overlay: %w", err)
+		}
+		cmd = append(cmd, "--overlay", "/root/devbox-overlay")
+	}
+	ictx, cancel := context.WithTimeout(ctx, orDefault(p.InstallTimeout, 20*time.Minute))
+	out, err := x.Run(ictx, rescue, strings.Join(cmd, " "), line)
+	cancel()
+	zero(line)
+	if err != nil {
+		return fmt.Errorf("devbox-install: %w", err)
+	}
+	var res installOutput
+	if err := json.Unmarshal(lastLine(out), &res); err != nil || !res.OK {
+		return fmt.Errorf("devbox-install did not report success: %q", truncate(out, 500))
+	}
+	if res.ImageSHA256 != p.Image.SHA256 {
+		return fmt.Errorf("devbox-install installed image %s, want %s", res.ImageSHA256, p.Image.SHA256)
+	}
+	if _, _, _, _, err := ssh.ParseAuthorizedKey([]byte(res.DropbearHostKey)); err != nil {
+		return errors.New("devbox-install printed no dropbear host key to pin")
+	}
+
+	// Out of Rescue (it is armed for one boot only) into the initramfs, then unlock.
+	if _, err := x.Run(ctx, rescue, "reboot", nil); err != nil {
+		var ee *ExitError
+		if errors.As(err, &ee) {
+			return fmt.Errorf("reboot: %w", err)
+		}
+	}
+	unlock := SSHTarget{Addr: sshAddr(ip), User: "root", Signer: unlockSigner, HostKeys: []string{res.DropbearHostKey}}
+	if err := p.unlock(ctx, unlock, pass); err != nil {
+		return err
+	}
+	zero(pass)
+	return nil
+}
+
+// unlock sends the passphrase (no newline: cryptroot-unlock takes every byte) to the dropbear
+// pinned by the installer, retrying while the box boots.
+func (p *RobotProvider) unlock(ctx context.Context, t SSHTarget, pass []byte) error {
+	ctx, cancel := context.WithTimeout(ctx, orDefault(p.BootTimeout, 10*time.Minute))
+	defer cancel()
+	var last error
+	for {
+		_, err := p.ssh().Run(ctx, t, "cryptroot-unlock", pass)
+		if err == nil {
+			return nil
+		}
+		var ee *ExitError
+		if errors.As(err, &ee) {
+			return fmt.Errorf("cryptroot-unlock refused the key: %w", err)
+		}
+		last = err
+		if err := sleepCtx(ctx, p.poll()); err != nil {
+			return fmt.Errorf("unlocking over dropbear: %w (last: %v)", err, last)
+		}
+	}
+}
+
+func lastLine(b []byte) []byte {
+	b = bytes.TrimSpace(b)
+	if i := bytes.LastIndexByte(b, '\n'); i >= 0 {
+		return b[i+1:]
+	}
+	return b
+}
+
+func truncate(b []byte, n int) string {
+	if len(b) > n {
+		return string(b[:n]) + "..."
+	}
+	return string(b)
+}
+
+func serverNumber(providerID string) (int, error) {
+	n, err := strconv.Atoi(providerID)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("%q is not a Robot server number", providerID)
+	}
+	return n, nil
+}
+
+// Status reports a server: provisioning (in process), running, deleted (cancelled) or not_found.
+func (p *RobotProvider) Status(ctx context.Context, providerID string) (ProviderStatus, error) {
+	n, err := serverNumber(providerID)
+	if err != nil {
+		return ProviderStatus{}, err
+	}
+	s, err := p.Robot.Server(ctx, n)
+	switch {
+	case robotNotFound(err):
+		return ProviderStatus{State: "not_found"}, nil
+	case err != nil:
+		return ProviderStatus{}, err
+	case s.Cancelled:
+		return ProviderStatus{State: "deleted", IP: s.ServerIP}, nil
+	case s.Status == "ready":
+		return ProviderStatus{State: "running", IP: s.ServerIP}, nil
+	default:
+		return ProviderStatus{State: "provisioning", IP: s.ServerIP}, nil
+	}
+}
+
+// ListActive lists the account's servers that are not cancelled.
+func (p *RobotProvider) ListActive(ctx context.Context) ([]ProviderInstance, error) {
+	servers, err := p.Robot.Servers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := []ProviderInstance{}
+	for _, s := range servers {
+		if s.Cancelled {
+			continue
+		}
+		out = append(out, ProviderInstance{
+			ProviderInstanceID: strconv.Itoa(s.ServerNumber),
+			HostName:           s.ServerName,
+			IP:                 s.ServerIP,
+			Managed:            strings.HasPrefix(s.ServerName, "devbox-") || !p.SharedAccount,
+		})
+	}
+	return out, nil
+}
+
+// Delete cancels the server now (reserve_location=false) and stops any wipe still running on it.
+// A server that is already cancelled or unknown is deleted.
+func (p *RobotProvider) Delete(ctx context.Context, providerID string) error {
+	n, err := serverNumber(providerID)
+	if err != nil {
+		return err
+	}
+	p.mu.Lock()
+	if j := p.wipes[providerID]; j != nil {
+		j.cancel()
+	}
+	p.mu.Unlock()
+	err = p.Robot.CancelNow(ctx, n)
+	switch {
+	case err == nil, robotNotFound(err):
+		return nil
+	case isRobotCode(err, 409):
+		cancelled, gerr := p.Robot.Cancelled(ctx, n)
+		if gerr == nil && cancelled || robotNotFound(gerr) {
+			return nil
+		}
+		return err
+	default:
+		return err
+	}
+}
+
+// Wipe destroys the box's data and proves it before cancellation: the optional live header wipe,
+// then Rescue (hardware reset) and the repository's devbox-wipe over every disk, which must
+// verify every disk. A wipe takes minutes, longer than one reconcile tick: it runs on its own
+// context, a call returns ErrWipeInProgress if ctx ends first, and the next call collects it.
+// A server that is gone or cancelled is crypto_erase_only: its key was only ever in memory.
+func (p *RobotProvider) Wipe(ctx context.Context, providerID string) (WipeResult, error) {
+	n, err := serverNumber(providerID)
+	if err != nil {
+		return WipeResult{}, err
+	}
+	p.mu.Lock()
+	if p.wipes == nil {
+		p.wipes = map[string]*wipeJob{}
+	}
+	j := p.wipes[providerID]
+	if j == nil {
+		jctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), orDefault(p.WipeTimeout, 20*time.Minute))
+		j = &wipeJob{done: make(chan struct{}), cancel: cancel}
+		p.wipes[providerID] = j
+		go func() {
+			defer cancel()
+			j.res, j.err = p.wipe(jctx, providerID, n)
+			close(j.done)
+		}()
+	}
+	p.mu.Unlock()
+	select {
+	case <-j.done:
+		p.mu.Lock()
+		if p.wipes[providerID] == j {
+			delete(p.wipes, providerID)
+		}
+		p.mu.Unlock()
+		return j.res, j.err
+	case <-ctx.Done():
+		return WipeResult{}, fmt.Errorf("server %d: %w", n, ErrWipeInProgress)
+	}
+}
+
+type wipeOutput struct {
+	OK         bool   `json:"ok"`
+	Action     string `json:"action"`
+	WipeMethod string `json:"wipe_method"`
+	Disks      []struct {
+		Device   string   `json:"device"`
+		Method   string   `json:"method"`
+		Verified bool     `json:"verified"`
+		Errors   []string `json:"errors"`
+	} `json:"disks"`
+}
+
+func (p *RobotProvider) wipe(ctx context.Context, providerID string, n int) (WipeResult, error) {
+	s, err := p.Robot.Server(ctx, n)
+	if robotNotFound(err) || err == nil && s.Cancelled {
+		return WipeResult{Method: WipeCryptoEraseOnly, VerifiedAt: p.now()}, nil
+	}
+	if err != nil {
+		return WipeResult{}, err
+	}
+	if p.LiveHeaderWipe != nil {
+		if err := p.LiveHeaderWipe(ctx, providerID); err != nil {
+			p.logf("devbox: live LUKS header wipe on server %d: %v (the Rescue wipe follows)", n, err)
+		}
+	}
+	name := s.ServerName
+	if !validHostName(name) {
+		name = "devbox-" + providerID
+	}
+	signer, keyFP, removeKey, err := p.tempKey(ctx, name+"-wipe")
+	if err != nil {
+		return WipeResult{}, err
+	}
+	defer removeKey()
+	rescue, err := p.rescue(ctx, n, s.ServerIP, signer, keyFP)
+	if err != nil {
+		return WipeResult{}, err
+	}
+	x := p.ssh()
+	if _, err := x.Run(ctx, rescue, "umask 077 && cat > /root/devbox-wipe && chmod 700 /root/devbox-wipe", deploydevbox.WipeScript); err != nil {
+		return WipeResult{}, fmt.Errorf("copying devbox-wipe: %w", err)
+	}
+	out, runErr := x.Run(ctx, rescue,
+		`/root/devbox-wipe --json /root/devbox-wipe.json wipe $(lsblk -dnpo NAME,TYPE | awk '$2=="disk"{print $1}')`, nil)
+	var res wipeOutput
+	if err := json.Unmarshal(lastLine(out), &res); err != nil {
+		if runErr != nil {
+			return WipeResult{}, fmt.Errorf("server %d: devbox-wipe: %w", n, runErr)
+		}
+		return WipeResult{}, fmt.Errorf("server %d: devbox-wipe printed no result: %q", n, truncate(out, 300))
+	}
+	var bad []string
+	for _, d := range res.Disks {
+		if !d.Verified {
+			bad = append(bad, fmt.Sprintf("%s (%s)", d.Device, strings.Join(d.Errors, "; ")))
+		}
+	}
+	switch {
+	case len(bad) > 0:
+		return WipeResult{}, fmt.Errorf("server %d: wipe did not verify %s", n, strings.Join(bad, ", "))
+	case runErr != nil || !res.OK:
+		return WipeResult{}, fmt.Errorf("server %d: devbox-wipe failed: %v", n, runErr)
+	case len(res.Disks) == 0:
+		return WipeResult{}, fmt.Errorf("server %d: devbox-wipe found no disks", n)
+	case res.WipeMethod != WipeNVMeCrypto && res.WipeMethod != WipeNVMeUser && res.WipeMethod != WipeBlkdiscard:
+		return WipeResult{}, fmt.Errorf("server %d: devbox-wipe reported method %q", n, res.WipeMethod)
+	}
+	p.logf("devbox: server %d wiped (%s, %d disks verified)", n, res.WipeMethod, len(res.Disks))
+	return WipeResult{Method: res.WipeMethod, VerifiedAt: p.now()}, nil
+}
+
+// RobotProviderFromEnv builds the provider from the devboxes account's settings. The Robot and
+// object storage credentials are never committed: they reach the process environment from a
+// secret store (Coolify, or `intelligence secret env` on a workflow run).
+//
+//	DEVBOXES_ROBOT_USER, DEVBOXES_ROBOT_PASSWORD     Robot webservice login (required)
+//	DEVBOXES_ROBOT_URL                               default DefaultRobotURL
+//	DEVBOXES_S3_ENDPOINT, DEVBOXES_S3_BUCKET         object storage holding the image (required)
+//	DEVBOXES_S3_REGION                               default the endpoint's first label
+//	DEVBOXES_S3_ACCESS_KEY_ID, DEVBOXES_S3_SECRET_ACCESS_KEY   (required)
+//	DEVBOXES_IMAGE_KEY, DEVBOXES_IMAGE_SHA256        the image object and its sha256 (required)
+//	DEVBOXES_EUR_USD                                 USD per EUR; default 1.20
+//	DEVBOXES_MAX_HOURLY_USD                          price ceiling; default $2.50 / 8 h
+//	DEVBOXES_MIN_RAM_GIB                             default 32
+//	DEVBOXES_LOCATIONS                               default fsn1,nbg1,hel1
+//	DEVBOXES_ROBOT_TEST_ORDERS=1                     validate orders only
+//	DEVBOXES_SHARED_ACCOUNT=1                        only devbox-* servers are ours
+//	DEVBOXES_RESCUE_ACCEPT_ANY_HOST_KEY=1            trust an unpinned Rescue (off by default)
+func RobotProviderFromEnv(getenv func(string) string, x Executor) (*RobotProvider, error) {
+	var missing []string
+	need := func(k string) string {
+		v := strings.TrimSpace(getenv(k))
+		if v == "" {
+			missing = append(missing, k)
+		}
+		return v
+	}
+	p := &RobotProvider{
+		Robot: &RobotClient{BaseURL: getenv("DEVBOXES_ROBOT_URL"), User: need("DEVBOXES_ROBOT_USER"),
+			Password: need("DEVBOXES_ROBOT_PASSWORD")},
+		Image: RobotImage{
+			Store: ObjectStore{Endpoint: need("DEVBOXES_S3_ENDPOINT"), Bucket: need("DEVBOXES_S3_BUCKET"),
+				Region: getenv("DEVBOXES_S3_REGION"), AccessKeyID: need("DEVBOXES_S3_ACCESS_KEY_ID"),
+				SecretAccessKey: need("DEVBOXES_S3_SECRET_ACCESS_KEY")},
+			Key: need("DEVBOXES_IMAGE_KEY"), SHA256: need("DEVBOXES_IMAGE_SHA256"),
+		},
+		SSH:             x,
+		TestOrders:      getenv("DEVBOXES_ROBOT_TEST_ORDERS") == "1",
+		SharedAccount:   getenv("DEVBOXES_SHARED_ACCOUNT") == "1",
+		AllowRescueTOFU: getenv("DEVBOXES_RESCUE_ACCEPT_ANY_HOST_KEY") == "1",
+	}
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("devboxes robot provider: set %s", strings.Join(missing, ", "))
+	}
+	if p.Robot.BaseURL == "" {
+		p.Robot.BaseURL = DefaultRobotURL
+	}
+	if !hexSHA.MatchString(p.Image.SHA256) {
+		return nil, errors.New("DEVBOXES_IMAGE_SHA256 must be 64 lowercase hex characters")
+	}
+	if _, err := (ObjectStore{Endpoint: p.Image.Store.Endpoint, Bucket: p.Image.Store.Bucket, AccessKeyID: "x",
+		SecretAccessKey: "x"}).PresignGet("x", time.Minute); err != nil {
+		return nil, fmt.Errorf("DEVBOXES_S3_ENDPOINT/DEVBOXES_S3_BUCKET: %w", err)
+	}
+	num := func(k string, def float64) (float64, error) {
+		v := strings.TrimSpace(getenv(k))
+		if v == "" {
+			return def, nil
+		}
+		f, err := strconv.ParseFloat(v, 64)
+		if err != nil || f <= 0 || math.IsInf(f, 0) {
+			return 0, fmt.Errorf("%s must be a positive number", k)
+		}
+		return f, nil
+	}
+	var err error
+	if p.EURUSD, err = num("DEVBOXES_EUR_USD", 1.20); err != nil {
+		return nil, err
+	}
+	if p.MaxHourlyUSD, err = num("DEVBOXES_MAX_HOURLY_USD", DefaultBoxSpendCapUSD/DefaultHardLifetime.Hours()); err != nil {
+		return nil, err
+	}
+	ram, err := num("DEVBOXES_MIN_RAM_GIB", 32)
+	if err != nil {
+		return nil, err
+	}
+	p.MinRAMGiB = int(ram)
+	p.Locations = []string{"fsn1", "nbg1", "hel1"}
+	if v := getenv("DEVBOXES_LOCATIONS"); strings.TrimSpace(v) != "" {
+		p.Locations = nil
+		for _, l := range strings.Split(v, ",") {
+			if l = strings.ToLower(strings.TrimSpace(l)); l != "" {
+				p.Locations = append(p.Locations, l)
+			}
+		}
+	}
+	return p, nil
+}

@@ -998,3 +998,28 @@ func TestDeleteNeverRunsWithoutCommittedWipeRecord(t *testing.T) {
 		t.Fatalf("want deleted with wipe recorded; got state=%q wipe=%q/%v", state, wm, wa)
 	}
 }
+
+func TestProvisionPassesTheSpendCapAndHardExpiryToCreate(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := context.Background()
+	fp := devbox.NewFakeProvider("hetzner_auction")
+	rec := &devbox.Reconciler{
+		DB:        f.d.Owner,
+		Providers: map[string]devbox.Provider{"hetzner_auction": fp},
+		Now:       func() time.Time { return t0 },
+	}
+	spec, err := fp.Quote(ctx, 64, 6, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, err := rec.Provision(ctx, f.accountID, "devbox-cap-pass-1", spec, devbox.ProvisionOpts{SpendCapUSD: 1.25})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqs := fp.CreateReqs()
+	if len(reqs) != 1 || reqs[0].SpendCapUSD != 1.25 || !reqs[0].HardExpiresAt.Equal(inst.HardExpiresAt) ||
+		reqs[0].DevboxID != inst.ID || reqs[0].HostName != "devbox-cap-pass-1" {
+		t.Errorf("create requests = %+v (instance %+v)", reqs, inst)
+	}
+}

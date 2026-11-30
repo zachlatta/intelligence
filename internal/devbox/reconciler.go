@@ -335,6 +335,7 @@ func (r *Reconciler) Provision(ctx context.Context, accountID int64, hostName st
 		HostName:      hostName,
 		Spec:          spec,
 		HardExpiresAt: hardExpires,
+		SpendCapUSD:   spendCap,
 	})
 	if err != nil {
 		_, _ = r.DB.Exec(ctx, `UPDATE devbox_instances SET state = 'failed', delete_reason = 'provision_failed', last_error = $2 WHERE id = $1`,
