@@ -35,96 +35,14 @@
     <a href="/account"{{if eq . "/account"}} aria-current="page"{{end}}>Account</a>
   </nav>
 </div>{{end}}
-{{define "proposalsbadgejs"}}<script>
-// Every page reads its pending count through the same account-scoped SQL API.
-fetch('/api/sql?q='+encodeURIComponent("SELECT count(*) FROM workflow_proposal_status WHERE effective_status='pending'"))
-.then(r=>r.ok?r.json():null).then(data=>{if(!data)return;const count=Number(data.rows?.[0]?.[0]||0);const badge=document.getElementById('proposals-count');if(badge){badge.textContent=count?' ('+count+')':'';badge.parentElement.setAttribute('aria-label','Proposals, '+count+' pending');}const sw=document.getElementById('nav-sw-proposals');if(sw){sw.textContent=count?String(count):'';sw.hidden=!count;}}).catch(()=>{});
-</script>{{end}}
+{{define "proposalsbadgejs"}}<script src="/proposalsbadge.js" defer></script>{{end}}
 {{define "top"}}{{/* the top bar, with the page switcher whose path is . marked; with no path (signed out), no switcher */}}
 <header class="topbar"><div class="container topbar-inner">
   {{if .}}{{template "navswitcher" .}}{{else}}<a class="brand" href="/"><svg viewBox="0 0 20 20" aria-hidden="true"><rect width="20" height="20" rx="5" fill="currentColor"/><path d="M6 13.5 10 6l4 7.5" fill="none" stroke="var(--panel)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Intelligence</a>{{end}}
 </div></header>
 {{if .}}{{template "proposalsbadgejs"}}{{end}}
 {{end}}
-{{define "archivejs"}}
-<script>
-// Archive buttons (button[data-archive]: workspace or agent, on data-host, data-id) send
-// archive_workspace or archive_agent through the commands API and follow the command through the
-// read-only SQL API. Archiving a workspace archives its agents too: the host archives each, then the
-// workspace. One that would stop a running agent (data-running) or remove a worktree with
-// uncommitted changes (data-dirty) asks again: the first click arms the button, a second within 5
-// seconds archives. Once archived, the button's row goes, or the page goes to data-then.
-// the agent page's status changes live (an agentstatus event); its button follows it
-document.addEventListener("agentstatus", (e) => {
-  const b = document.querySelector("#archive[data-archive=agent]");
-  if (b) b.dataset.running = e.detail === "running" || e.detail === "initializing" ? "1" : "0";
-});
-
-function archiveWarning(b) {
-  const running = +b.dataset.running || 0, parts = [];
-  if (running) parts.push(b.dataset.archive === "agent" ? "it is running" : running + (running === 1 ? " agent" : " agents") + " running");
-  if (b.dataset.dirty) parts.push("uncommitted changes");
-  return parts.join(", ");
-}
-
-async function archive(b) {
-  const kind = "archive_" + b.dataset.archive;
-  const args = b.dataset.archive === "workspace" ? { workspaceId: b.dataset.id } : { agentId: b.dataset.id };
-  const res = await fetch("/api/hosts/" + encodeURIComponent(b.dataset.host) + "/commands", { method: "POST",
-    headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind, args }) });
-  if (res.status === 401) { location.href = "/login?next=" + encodeURIComponent(location.pathname); return new Promise(() => {}); }
-  if (!res.ok) throw new Error(await res.text());
-  const id = (await res.json()).id;
-  if (!/^[0-9a-f-]{36}$/.test(id)) throw new Error("the server returned a bad command id");
-  for (;;) {
-    const r = await fetch("/api/sql", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ query: "SELECT status, error FROM commands WHERE id = '" + id + "'" }) });
-    const body = await r.json();
-    if (!r.ok) throw new Error(body.error);
-    const [status, error] = body.rows[0] || [];
-    if (status === "succeeded") return;
-    if (status === "failed" || status === "expired") throw new Error(error || "the command " + status);
-    b.textContent = status === "queued" ? "Waiting for " + b.dataset.host + "…" : "Archiving…";
-    await new Promise((ok) => setTimeout(ok, 700));
-  }
-}
-
-function disarm(b) {
-  clearTimeout(b._disarm);
-  delete b.dataset.armed;
-  b.classList.remove("danger");
-  b.textContent = b.dataset.label || "Archive";
-}
-
-document.addEventListener("click", async (e) => {
-  const b = e.target.closest("button[data-archive]");
-  if (!b) return;
-  e.preventDefault(); // in a summary, a click would also fold its details
-  if (b.disabled) return;
-  b.dataset.label ||= b.textContent;
-  const warning = archiveWarning(b);
-  if (warning && !b.dataset.armed) {
-    b.dataset.armed = "1";
-    b.classList.add("danger");
-    b.textContent = "Archive? " + warning;
-    b._disarm = setTimeout(() => disarm(b), 5000);
-    return;
-  }
-  clearTimeout(b._disarm);
-  b.disabled = true;
-  b.textContent = "Archiving…";
-  try {
-    await archive(b);
-    if (b.dataset.then) { location.href = b.dataset.then; return; }
-    (b.closest("li, details.ws") || b).remove();
-  } catch (err) {
-    b.disabled = false;
-    disarm(b);
-    alert("Could not archive " + (b.dataset.name || b.dataset.id) + ": " + err.message);
-  }
-});
-</script>
-{{end}}
+{{define "archivejs"}}<script src="/archive.js" defer></script>{{end}}
 {{define "micicon"}}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>{{end}}
 
 {{define "dictationbutton"}}<button type="button" class="btn ghost mic" id="dictate" title="Dictate (⌘D): into the box if it has text, else to start" aria-label="Dictate">{{template "micicon"}}</button>{{end}}

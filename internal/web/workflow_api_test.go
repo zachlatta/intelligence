@@ -413,7 +413,9 @@ func TestWorkflowAPIKeyScopingAuthAndControl(t *testing.T) {
 
 	// 7. UI pages render API trigger checkbox, API keys, and API-key reply/cancel attribution (never "Zach replied").
 	editorRec := call(t, h, http.MethodGet, "/workflows/"+wfA, "", sameOriginFetch)
-	if editorRec.Code != http.StatusOK || !strings.Contains(editorRec.Body.String(), "ci-prod") || !strings.Contains(editorRec.Body.String(), "Allow triggering via API") {
+	if editorRec.Code != http.StatusOK || !strings.Contains(editorRec.Body.String(), "ci-prod") ||
+		!strings.Contains(editorRec.Body.String(), `src="/workflows_editor.js"`) ||
+		!strings.Contains(string(workflowsEditorJS), "Allow triggering via API") {
 		t.Fatalf("GET /workflows/%s = %d (missing API UI)", wfA, editorRec.Code)
 	}
 	runPageRec := call(t, h, http.MethodGet, "/workflow-runs/"+runA.ID, "", sameOriginFetch)

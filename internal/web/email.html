@@ -76,37 +76,7 @@
 </table></div>{{else}}<p class="empty-state">No email yet.</p>{{end}}
 <footer title="{{.Version}}">version {{short .Version}}</footer>
 </main>
-<script>
-const err = (m) => { const e = document.getElementById("error"); e.hidden = !m; e.textContent = m || ""; };
-async function api(method, path, body) {
-  const res = await fetch(path, { method, headers: { "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
-  if (res.status === 401) { location.href = "/login?next=" + encodeURIComponent(location.pathname); return new Promise(() => {}); }
-  if (!res.ok) throw new Error(await res.text());
-  return res.status === 204 ? null : res.json();
-}
-document.getElementById("connect")?.addEventListener("click", async () => {
-  try {
-    const s = await api("POST", "/api/gmail/sign-in", {});
-    if (!s.paste) { location.href = s.url; return; }
-    window.open(s.url, "_blank", "noopener");
-    document.getElementById("paste").hidden = false;
-    document.getElementById("paste-url").focus();
-  } catch (e) { err(e.message); }
-});
-document.getElementById("paste-go")?.addEventListener("click", async () => {
-  try { await api("POST", "/api/gmail/connect", { url: document.getElementById("paste-url").value }); location.reload(); }
-  catch (e) { err(e.message); }
-});
-document.getElementById("save-owners")?.addEventListener("click", async (ev) => {
-  const owners = document.getElementById("owners").value.split(/[\s,]+/).filter(Boolean);
-  try { await api("PUT", "/api/gmail/owners", { owners }); ev.target.textContent = "Saved"; setTimeout(() => (ev.target.textContent = "Save"), 1500); }
-  catch (e) { err(e.message); }
-});
-document.getElementById("disconnect")?.addEventListener("click", async () => {
-  if (!confirm("Disconnect this mailbox? Its email stops starting runs.")) return;
-  try { await api("DELETE", "/api/gmail"); location.reload(); } catch (e) { err(e.message); }
-});
-</script>
+<script src="/email.js" defer></script>
 </body>
 </html>
 {{end}}
@@ -119,23 +89,12 @@ document.getElementById("disconnect")?.addEventListener("click", async () => {
 {{template "css"}}
 </head>
 <body>
-<main class="container page narrow">
+<main class="container page narrow" data-email-callback="1">
 <h1>Connecting Gmail…</h1>
 <p class="banner" id="error" hidden></p>
 <p><a href="/workflows/email">Back to Email</a></p>
 </main>
-<script>
-(async () => {
-  const q = new URLSearchParams(location.search), e = document.getElementById("error");
-  const fail = (m) => { e.hidden = false; e.textContent = m; };
-  if (q.get("error")) return fail("Google said: " + q.get("error"));
-  const res = await fetch("/api/gmail/connect", { method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ code: q.get("code"), state: q.get("state") }) });
-  if (res.status === 401) { location.href = "/login?next=" + encodeURIComponent(location.pathname + location.search); return; }
-  if (!res.ok) return fail(await res.text());
-  location.replace("/workflows/email");
-})();
-</script>
+<script src="/email.js" defer></script>
 </body>
 </html>
 {{end}}

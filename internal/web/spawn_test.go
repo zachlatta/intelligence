@@ -185,9 +185,14 @@ func TestSpawnPagesNeedASession(t *testing.T) {
 		}
 	}
 	login := get(t, h, "/login?next="+url.QueryEscape(newAgentPath), nil).Body.String()
-	for _, want := range []string{`type="password"`, "/api/session", "/api/accounts", `"` + newAgentPath + `"`} {
+	for _, want := range []string{`type="password"`, `src="/account.js"`, `"` + newAgentPath + `"`} {
 		if !strings.Contains(login, want) {
 			t.Errorf("login page misses %s", want)
+		}
+	}
+	for _, want := range []string{"/api/session", "/api/accounts"} {
+		if !strings.Contains(string(accountJS), want) {
+			t.Errorf("account.js misses %s", want)
 		}
 	}
 	for _, next := range []string{"//evil.example/x", "https://evil.example/", "javascript:alert(1)"} {
@@ -209,10 +214,13 @@ func TestNewAgentPage(t *testing.T) {
 	page := rec.Body.String()
 	for _, want := range []string{"Login fix", "/w/app-login", "fix-login", `<option value="claude" selected>`, `name="prompt"`,
 		`value="claude-opus-5-5"`, `<option value="medium" selected>`, `value="bypassPermissions"`, `"/api/hosts/host-1/commands"`,
-		`"create_agent"`, `"w-app"`, "/api/sql"} {
+		`"create_agent"`, `"w-app"`, `src="/spawn.js"`} {
 		if !strings.Contains(page, want) {
 			t.Errorf("new agent page misses %s", want)
 		}
+	}
+	if !strings.Contains(string(spawnJS), "/api/sql") {
+		t.Errorf("spawn.js misses /api/sql")
 	}
 	if strings.Contains(page, `<option value="copilot"`) {
 		t.Errorf("an unavailable provider is offered")
@@ -369,7 +377,9 @@ func TestSpawnFormsKnowEachProvidersModels(t *testing.T) {
 		if _, ok := cat["copilot"]; ok {
 			t.Errorf("%s: an unavailable provider's catalog is offered", path)
 		}
-		if !strings.Contains(page, "providerPickers(") {
+		hasSpawn := strings.Contains(page, `src="/spawn.js"`) && strings.Contains(string(spawnJS), "providerPickers(")
+		hasSched := strings.Contains(page, `src="/schedules.js"`) && strings.Contains(string(schedulesJS), "providerPickers(")
+		if !hasSpawn && !hasSched {
 			t.Errorf("%s: the form does not turn its fields into pickers", path)
 		}
 	}

@@ -53,87 +53,7 @@
 <button class="btn sm ghost" data-kind="delete_schedule" data-host="{{.Host}}" data-id="{{.ID}}" data-confirm="Delete the schedule {{or .Name .ID}}? Its runs' agents stay.">Delete</button>
 {{end}}
 
-{{define "schedjs"}}
-<script>
-// Each change goes through the commands API; the page follows the command through the read-only SQL
-// API. The host sends its schedules before the command's result, so a reload then shows the change.
-const commandSQL = document.body.dataset.commandSql;
-const progress = document.getElementById("progress");
-
-function say(text, warn) {
-  if (!progress) { if (warn) alert(text); return; }
-  progress.textContent = text;
-  progress.className = warn ? "progress warn" : "progress meta";
-}
-
-async function sql(query) {
-  const res = await fetch("/api/sql", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ query }) });
-  const body = await res.json();
-  if (!res.ok) throw new Error(body.error);
-  return body.rows;
-}
-
-// command sends one command to host and resolves with the schedule it made or changed once the host ran it.
-async function command(host, kind, args) {
-  const res = await fetch("/api/hosts/" + encodeURIComponent(host) + "/commands", { method: "POST",
-    headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind, args }) });
-  if (res.status === 401) { location.href = "/login?next=" + encodeURIComponent(location.pathname); return new Promise(() => {}); }
-  if (!res.ok) throw new Error(await res.text());
-  const id = (await res.json()).id;
-  if (!/^[0-9a-f-]{36}$/.test(id)) throw new Error("the server returned a bad command id");
-  for (;;) {
-    const [row] = await sql(commandSQL.replaceAll("$ID", id));
-    const [status, error, schedule] = row || [];
-    if (status === "succeeded") return schedule;
-    if (status === "failed" || status === "expired") throw new Error(error || "the command " + status);
-    say(status === "queued" ? "Waiting for " + host + " to connect…" : host + " is on it…");
-    await new Promise((r) => setTimeout(r, 700));
-  }
-}
-
-document.addEventListener("click", async (e) => {
-  const b = e.target.closest("button[data-kind]");
-  if (!b) return;
-  if (b.dataset.confirm && !confirm(b.dataset.confirm)) return;
-  const buttons = document.querySelectorAll("button[data-kind]");
-  buttons.forEach((x) => (x.disabled = true));
-  say("Sending…");
-  try {
-    await command(b.dataset.host, b.dataset.kind, { scheduleId: b.dataset.id });
-    if (b.dataset.kind === "delete_schedule" && document.body.dataset.page === "schedule") location.href = "/schedules";
-    else location.reload();
-  } catch (err) {
-    say(err.message, true);
-    buttons.forEach((x) => (x.disabled = false));
-  }
-});
-
-// the cadence fields: every or cron (and its zone, the browser's by default)
-function cadenceFields(form) {
-  const kind = () => form.querySelector("[name=cadence]:checked").value;
-  const show = () => {
-    form.querySelector("#every-fields").hidden = kind() !== "every";
-    form.querySelector("#cron-fields").hidden = kind() !== "cron";
-  };
-  form.querySelectorAll("[name=cadence]").forEach((r) => r.addEventListener("change", show));
-  if (!form.timezone.value) form.timezone.value = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
-  show();
-  return kind;
-}
-
-// expiry is a datetime-local input's value as an RFC 3339 time, "" for none.
-function expiry(input) {
-  return input.value ? new Date(input.value).toISOString().replace(/\.\d+Z$/, "Z") : "";
-}
-
-// a datetime-local input given a UTC time shows it in the browser's zone
-document.querySelectorAll("input[type=datetime-local][data-utc]").forEach((i) => {
-  if (!i.dataset.utc) return;
-  const d = new Date(i.dataset.utc), p = (n) => String(n).padStart(2, "0");
-  i.value = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
-});
-</script>
-{{end}}
+{{define "schedjs"}}<script src="/schedules.js" defer></script>{{end}}
 
 {{define "cadencefields"}}{{/* . is the schedule being edited, or false */}}
   <label>Runs</label>
@@ -168,7 +88,7 @@ document.querySelectorAll("input[type=datetime-local][data-utc]").forEach((i) =>
 {{end}}
 
 {{define "schedules"}}{{template "schedhead" "Schedules"}}
-<main class="container page">
+<main class="container page" data-command-sql="{{.CommandSQL}}">
 <div class="page-head"><div><h1>Schedules</h1>
 <p class="sub">Prompts each host's Paseo runs on a cadence, each time in a new agent.</p></div></div>
 <p id="progress" class="progress"></p>
@@ -204,14 +124,13 @@ document.querySelectorAll("input[type=datetime-local][data-utc]").forEach((i) =>
 {{end}}
 <footer title="{{.Version}}">version {{short .Version}}</footer>
 </main>
-<script>document.body.dataset.commandSql = {{.CommandSQL}};</script>
 {{template "schedjs"}}
 </body>
 </html>
 {{end}}
 
 {{define "schedule"}}{{template "schedhead" (or .S.Name .S.ID)}}
-<main class="container page mid">
+<main class="container page mid" data-command-sql="{{.CommandSQL}}" data-page="schedule">
 <div class="crumbs"><a href="/schedules">Schedules</a><span class="sep">/</span><a href="/schedules#{{.S.Host}}">{{.S.Host}}</a></div>
 <div class="page-head"><div><h1>{{or .S.Name .S.Title .S.ID}} {{template "status" .S.Status}}</h1>
 <p class="sub">{{cadence .S.Schedule}}{{if .S.Timezone}} ({{.S.Timezone}}){{end}}{{if eq .S.Status "active"}} · next {{until .Now .S.NextRunAt}}, {{at .S.NextRunAt "weekday"}}{{end}}</p></div>
@@ -283,62 +202,14 @@ document.querySelectorAll("input[type=datetime-local][data-utc]").forEach((i) =>
 {{end}}
 <footer title="{{.Version}}">version {{short .Version}}</footer>
 </main>
-<script>document.body.dataset.commandSql = {{.CommandSQL}}; document.body.dataset.page = "schedule";</script>
+{{if and (eq .S.Target "new-agent") .Dictation}}<script src="/dictation.js" defer></script>{{end}}
 {{template "schedjs"}}
-{{template "pickersjs"}}
-<script>
-const edit = document.getElementById("edit");
-if (edit) {
-  const kind = cadenceFields(edit);
-  providerPickers(edit, "unchanged");
-  edit.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const o = edit.dataset, f = edit, args = { scheduleId: o.id }, agent = {};
-    if (f.name.value.trim() !== o.name) args.name = f.name.value.trim();
-    if (f.prompt.value !== o.prompt) args.prompt = f.prompt.value;
-    if (kind() === "every" && f.every.value.trim() !== o.every) args.every = f.every.value.trim();
-    if (kind() === "cron" && (f.cron.value.trim() !== o.cron || f.timezone.value.trim() !== o.timezone)) {
-      args.cron = f.cron.value.trim();
-      if (f.timezone.value.trim()) args.timezone = f.timezone.value.trim();
-    }
-    for (const [k, d] of [["provider", "provider"], ["model", "model"], ["thinking", "thinking"], ["mode", "mode"], ["cwd", "cwd"], ["isolation", "isolation"]]) {
-      const v = f[k].value.trim();
-      if (v && v !== o[d]) agent[k] = v;
-    }
-    if (f.archiveOnFinish.checked !== (o.archive === "true")) agent.archiveOnFinish = f.archiveOnFinish.checked;
-    if (Object.keys(agent).length) args.agent = agent;
-    if (f.maxRuns.value !== o.maxRuns) args.maxRuns = f.maxRuns.value ? Number(f.maxRuns.value) : 0;
-    const exp = expiry(f.expiresAt);
-    if (exp !== o.expires) args.expiresAt = exp;
-    if (Object.keys(args).length === 1) { say("Nothing changed."); return; }
-    const button = f.querySelector("button[type=submit]");
-    button.disabled = true;
-    say("Saving…");
-    try {
-      await command(o.host, "update_schedule", args);
-      location.reload();
-    } catch (err) {
-      say(err.message, true);
-      button.disabled = false;
-    }
-  });
-}
-</script>
-{{if and (eq .S.Target "new-agent") .Dictation}}<script src="/dictation.js"></script>
-<script>
-(() => {
-  // only puts words in the prompt: the schedule is saved with Save, never by dictation
-  dictation({ text: edit.prompt, tokenPath: edit.dataset.dictation, mic: document.getElementById("dictate"),
-    row: edit.querySelector(".form-actions"), label: () => "Done", insertOnly: true,
-    warn: (msg) => say(msg, true) });
-})();
-</script>{{end}}
 </body>
 </html>
 {{end}}
 
 {{define "newschedule"}}{{template "schedhead" "New schedule"}}
-<main class="container page narrow">
+<main class="container page narrow" data-command-sql="{{.CommandSQL}}">
 <div class="crumbs"><a href="/schedules">Schedules</a><span class="sep">/</span><a href="/schedules#{{.Host}}">{{.Host}}</a></div>
 <div class="page-head"><div><h1>New schedule on {{.Host}}</h1>
 <p class="sub">A prompt Paseo runs on a cadence, each time in a new agent.</p></div></div>
@@ -362,52 +233,8 @@ if (edit) {
 </form>
 <footer title="{{.Version}}">version {{short .Version}}</footer>
 </main>
-<script>document.body.dataset.commandSql = {{.CommandSQL}};</script>
+{{if .Dictation}}<script src="/dictation.js" defer></script>{{end}}
 {{template "schedjs"}}
-{{template "pickersjs"}}
-<script>
-const form = document.getElementById("schedule");
-const kind = cadenceFields(form);
-const dir = form.dir, cwd = form.cwd;
-dir.addEventListener("change", () => { cwd.hidden = dir.value !== ""; });
-providerPickers(form, "default");
-form.prompt.labels[0].textContent = "What should each run do?";
-form.addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const button = form.querySelector("button[type=submit]");
-  try {
-    const where = dir.value || cwd.value.trim();
-    if (!where) throw new Error("Choose a directory or type one.");
-    const agent = { provider: form.provider.value, cwd: where, isolation: form.isolation.value, archiveOnFinish: form.archiveOnFinish.checked };
-    for (const k of ["model", "thinking", "mode", "title"]) if (form[k].value.trim()) agent[k] = form[k].value.trim();
-    const args = { prompt: form.prompt.value, agent, runNow: form.runNow.checked };
-    if (form.name.value.trim()) args.name = form.name.value.trim();
-    if (kind() === "every") args.every = form.every.value.trim();
-    else {
-      args.cron = form.cron.value.trim();
-      if (form.timezone.value.trim()) args.timezone = form.timezone.value.trim();
-    }
-    if (form.maxRuns.value) args.maxRuns = Number(form.maxRuns.value);
-    if (form.expiresAt.value) args.expiresAt = expiry(form.expiresAt);
-    button.disabled = true;
-    say("Sending…");
-    const id = await command(form.dataset.host, "create_schedule", args);
-    location.href = "/hosts/" + encodeURIComponent(form.dataset.host) + "/schedules/" + encodeURIComponent(id);
-  } catch (err) {
-    say(err.message, true);
-    button.disabled = false;
-  }
-});
-</script>
-{{if .Dictation}}<script src="/dictation.js"></script>
-<script>
-(() => {
-  const start = form.querySelector(".form-actions .primary");
-  dictation({ text: form.prompt, tokenPath: form.dataset.dictation, mic: document.getElementById("dictate"),
-    row: form.querySelector(".form-actions"), label: () => start.textContent, send: () => form.requestSubmit(),
-    warn: (msg) => say(msg, true) });
-})();
-</script>{{end}}
 </body>
 </html>
 {{end}}

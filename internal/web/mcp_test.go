@@ -340,10 +340,13 @@ func TestAccountMCPTokenControls(t *testing.T) {
 	if page.Code != 200 {
 		t.Fatalf("account: %d %s", page.Code, page.Body)
 	}
-	for _, want := range []string{"Create MCP token", `data-token-id="` + id + `"`, "Revoke", "Shown once", "/api/mcp-tokens", `id="mcp-token-value"`, `id="mcp-url"`} {
+	for _, want := range []string{"Create MCP token", `data-token-id="` + id + `"`, "Revoke", "Shown once", `src="/account.js"`, `id="mcp-token-value"`, `id="mcp-url"`} {
 		if !strings.Contains(page.Body.String(), want) {
 			t.Errorf("account missing %s", want)
 		}
+	}
+	if !strings.Contains(string(accountJS), "/api/mcp-tokens") {
+		t.Error("account.js missing /api/mcp-tokens")
 	}
 	if strings.Contains(page.Body.String(), secret) || strings.Contains(page.Body.String(), otherID) {
 		t.Fatal("account exposed a token secret or another account's ID")

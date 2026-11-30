@@ -138,7 +138,8 @@ func TestVoiceMemoAPIStartsOnceAndIsAccountScoped(t *testing.T) {
 	if err := s.Poll(t.Context()); err == nil || !strings.Contains(err.Error(), `PDW_INTELLIGENCE_ACCOUNT "missing-account" does not exist`) {
 		t.Fatalf("unclear missing account error: %v", err)
 	}
-	if page := get(t, h, "/workflows/"+wf, nil); !strings.Contains(page.Body.String(), "A voice memo is transcribed in PDW") {
+	if page := get(t, h, "/workflows/"+wf, nil); !strings.Contains(page.Body.String(), `src="/workflows_editor.js"`) ||
+		!strings.Contains(string(workflowsEditorJS), "A voice memo is transcribed in PDW") {
 		t.Fatal("missing trigger editor")
 	}
 }

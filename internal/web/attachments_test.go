@@ -129,10 +129,21 @@ func TestAttachmentControlsOnTaskAndSpawnForms(t *testing.T) {
 	h, _ := dbServer(t)
 	sendReport(t, h, wfReport())
 	wf := createWorkflow(t, h, workflow.Starting)
-	for _, path := range []string{"/workflows", "/workflows/" + wf, newAgentPath, "/hosts/host-1/workspaces/new", "/hosts/host-1/agents/" + agentA1} {
-		page := get(t, h, path, nil)
-		if page.Code != 200 || !strings.Contains(page.Body.String(), `src="/attachments.js"`) || !strings.Contains(page.Body.String(), `imageAttachments(`) {
-			t.Errorf("missing attachments on %s", path)
+	for _, tc := range []struct {
+		path   string
+		script string
+		bundle []byte
+	}{
+		{"/workflows", `src="/workflows_list.js"`, workflowsListJS},
+		{"/workflows/" + wf, `src="/workflows_editor.js"`, workflowsEditorJS},
+		{newAgentPath, `src="/spawn.js"`, spawnJS},
+		{"/hosts/host-1/workspaces/new", `src="/spawn.js"`, spawnJS},
+		{"/hosts/host-1/agents/" + agentA1, `src="/transcript.js"`, transcriptJS},
+	} {
+		page := get(t, h, tc.path, nil)
+		if page.Code != 200 || !strings.Contains(page.Body.String(), `src="/attachments.js"`) ||
+			!strings.Contains(page.Body.String(), tc.script) || !strings.Contains(string(tc.bundle), `imageAttachments(`) {
+			t.Errorf("missing attachments on %s", tc.path)
 		}
 	}
 }
@@ -206,7 +217,8 @@ func TestWorkflowRunReplyAndInputAttachments(t *testing.T) {
 	page := get(t, h, "/workflow-runs/"+run, nil)
 	if page.Code != 200 || !strings.Contains(page.Body.String(), `src="/attachments.js"`) ||
 		!strings.Contains(page.Body.String(), `id="reply-attachments"`) ||
-		!strings.Contains(page.Body.String(), `imageAttachments(`) {
+		!strings.Contains(page.Body.String(), `src="/workflows_run.js"`) ||
+		!strings.Contains(string(workflowsRunJS), `imageAttachments(`) {
 		t.Fatalf("waiting run page missing attachment UI: %d", page.Code)
 	}
 

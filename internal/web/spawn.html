@@ -42,185 +42,11 @@
 {{/* The host's provider catalog (providerCatalog) for providerPickers. */}}
 {{define "catalog"}}<script id="provider-catalog" type="application/json">{{.}}</script>{{end}}
 
-{{define "pickersjs"}}
-<script>
-// providerPickers turns a form's model and mode fields into choices from the host's provider
-// catalog (#provider-catalog), each with "other…" for a name the catalog does not list, and offers
-// the chosen model's thinking levels. A provider whose catalog has no models (or modes) keeps free
-// text. The text inputs stay the fields' values: a choice writes its id into them. blank names the
-// empty choice ("default" adds which one it is).
-function providerPickers(form, blank) {
-  const catalog = JSON.parse(document.getElementById("provider-catalog").textContent || "null") || {};
-  const OTHER = "\u0000other";
-  const { defaultProvider, defaultModel, defaultMode } = form.dataset;
-  const named = blank === "default";
-  const genericThinking = [...form.thinking.options].map((o) => o.value).filter(Boolean);
-  const pickers = {};
-  const option = (select, value, text, title) => {
-    const o = document.createElement("option");
-    o.value = value;
-    o.textContent = text;
-    if (title) o.title = title;
-    select.append(o);
-  };
-  for (const name of ["model", "mode"]) {
-    const input = form[name], select = document.createElement("select");
-    select.id = input.id + "-pick";
-    select.setAttribute("aria-label", name);
-    input.before(select);
-    select.addEventListener("change", () => {
-      const other = select.value === OTHER;
-      input.hidden = !other;
-      input.value = other ? "" : select.value;
-      if (other) input.focus();
-      if (name === "model") thinking();
-    });
-    pickers[name] = { input, select, label: input.labels[0] };
-  }
-  form.model.addEventListener("input", () => thinking());
-
-  // fill offers items (each {id, label, description}) for one field, with current chosen: an id
-  // not among them is "other…" with its text shown.
-  function fill(name, items, def, current) {
-    const { input, select, label } = pickers[name];
-    if (!items || !items.length) {
-      select.hidden = true;
-      input.hidden = false;
-      input.value = current;
-      input.style.marginTop = "";
-      if (label) label.htmlFor = input.id;
-      return;
-    }
-    if (label) label.htmlFor = select.id;
-    select.replaceChildren();
-    const d = items.find((i) => i.id === def);
-    option(select, "", named && d ? blank + " · " + (d.label || d.id) : blank);
-    for (const i of items) option(select, i.id, i.label || i.id, [i.id, i.description].filter(Boolean).join(" · "));
-    option(select, OTHER, "other…");
-    const known = current === "" || items.some((i) => i.id === current);
-    select.value = known ? current : OTHER;
-    select.hidden = false;
-    input.hidden = known;
-    input.value = current;
-    input.style.marginTop = ".4rem"; // under its picker
-  }
-
-  // thinking offers the levels of the chosen model (the provider's default model when none is
-  // chosen), keeping the chosen level while the model has it.
-  function thinking() {
-    const p = catalog[form.provider.value] || {};
-    const models = p.models || [];
-    const id = form.model.value.trim();
-    const m = id ? models.find((x) => x.id === id) : models.find((x) => x.default);
-    const levels = m && m.thinking && m.thinking.length ? m.thinking : genericThinking;
-    const current = form.thinking.value;
-    form.thinking.replaceChildren();
-    option(form.thinking, "", named && m && m.defaultThinking ? blank + " · " + m.defaultThinking : blank);
-    for (const l of levels) option(form.thinking, l, l);
-    form.thinking.value = levels.includes(current) ? current : "";
-  }
-
-  // provider fills the pickers for the chosen provider: the form's own values at first, then (model
-  // and mode names belong to a provider) the fleet's defaults for the default provider, else none.
-  function provider(initial) {
-    const p = catalog[form.provider.value] || {};
-    const def = form.provider.value === defaultProvider;
-    const model = initial ? form.model.value : def ? defaultModel || "" : "";
-    const mode = initial ? form.mode.value : def ? defaultMode || "" : "";
-    fill("model", p.models, ((p.models || []).find((m) => m.default) || {}).id, model);
-    fill("mode", p.modes, p.defaultMode, mode);
-    thinking();
-  }
-  form.provider.addEventListener("change", () => provider(false));
-  provider(true);
-}
-</script>
-{{end}}
-
 {{define "spawnjs"}}
-<script src="/attachments.js"></script>
-{{template "pickersjs"}}
-<script>
-// The form writes through the commands API and follows its command through the read-only SQL API,
-// then opens the new agent's transcript.
-const form = document.getElementById("spawn");
-const { host, commands, kind } = form.dataset;
-const progressSQL = form.dataset.progressSql;
-const attachments = imageAttachments(form.prompt, form);
-const out = document.getElementById("progress");
-providerPickers(form, "default");
-
-function agentArgs() {
-  const a = { provider: form.provider.value, prompt: form.prompt.value };
-  for (const k of ["model", "thinking", "mode", "title"]) {
-    if (form[k].value.trim()) a[k] = form[k].value.trim();
-  }
-  return a;
-}
-
-function say(text, warn) {
-  out.textContent = text;
-  out.className = warn ? "progress warn" : "progress meta";
-}
-
-async function sql(query) {
-  const res = await fetch("/api/sql", { method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ query }) });
-  const body = await res.json();
-  if (!res.ok) throw new Error(body.error);
-  return body.rows;
-}
-
-async function follow(id) {
-  if (!/^[0-9a-f-]{36}$/.test(id)) throw new Error("the server returned a bad command id");
-  for (;;) {
-    const [row] = await sql(progressSQL.replaceAll("$ID", id));
-    const [status, error, workspace, agent, reported] = row || [];
-    if (status === "failed" || status === "expired") {
-      throw new Error(error || "the command " + status);
-    }
-    if (reported) {
-      location.href = "/hosts/" + encodeURIComponent(host) + "/agents/" + encodeURIComponent(agent);
-      return;
-    }
-    say(status === "succeeded" ? "Started. Waiting for the host to report it…" :
-        status === "queued" ? "Waiting for the host to connect…" : "The host is starting it…");
-    await new Promise((r) => setTimeout(r, 1000));
-  }
-}
-
-form.addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const button = form.querySelector(".form-actions .primary");
-  if (button.disabled) return;
-  button.disabled = true;
-  say("Sending…");
-  try {
-    const args = spawnArgs();
-    const agent = kind === "create_workspace" ? args.agent : args;
-    agent.prompt = await attachments.prompt(agent.prompt);
-    const res = await fetch(commands, { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ kind, args }) });
-    if (res.status === 401) { location.href = "/login?next=" + encodeURIComponent(location.pathname); return; }
-    if (!res.ok) throw new Error(await res.text());
-    await follow((await res.json()).id);
-  } catch (err) {
-    say(err.message, true);
-    button.disabled = false;
-  }
-});
-</script>
+<script src="/attachments.js" defer></script>
+{{if .Dictation}}<script src="/dictation.js" defer></script>{{end}}
+<script src="/spawn.js" defer></script>
 {{end}}
-
-{{define "dictationjs"}}{{if .Dictation}}<script src="/dictation.js"></script>
-<script>
-(() => {
-  const form = document.getElementById("spawn"), start = form.querySelector(".form-actions .primary");
-  dictation({ text: form.prompt, tokenPath: form.dataset.dictation, mic: document.getElementById("dictate"),
-    row: form.querySelector(".form-actions"), label: () => start.textContent, send: () => form.requestSubmit(),
-    warn: (msg) => say(msg, true) });
-})();
-</script>{{end}}{{end}}
 
 {{define "agent"}}{{template "head" "New agent"}}
 <div class="crumbs"><a href="/hosts">Hosts</a><span class="sep">/</span>{{.Host}}<span class="sep">/</span>{{or .Workspace.Name .Workspace.ID}}</div>
@@ -233,13 +59,7 @@ form.addEventListener("submit", async (e) => {
   <div class="form-actions"><button class="btn primary">Start agent</button><a class="btn" href="/hosts">Cancel</a>{{if .Dictation}}{{template "dictationbutton"}}{{end}}</div>
   <p id="progress" class="progress"></p>
 </form>
-<script>
-function spawnArgs() {
-  return { workspaceId: document.getElementById("spawn").dataset.workspace, ...agentArgs() };
-}
-</script>
-{{template "spawnjs"}}
-{{template "dictationjs" .}}
+{{template "spawnjs" .}}
 {{template "foot" .}}{{end}}
 
 {{define "workspace"}}{{template "head" "New workspace"}}
@@ -266,27 +86,5 @@ function spawnArgs() {
   <div class="form-actions"><button class="btn primary">Start workspace and agent</button><a class="btn" href="/hosts">Cancel</a>{{if .Dictation}}{{template "dictationbutton"}}{{end}}</div>
   <p id="progress" class="progress"></p>
 </form>
-<script>
-const repo = document.getElementById("repo"), cwd = document.getElementById("cwd");
-const worktree = document.querySelector("[name=worktree]");
-repo.addEventListener("change", () => { cwd.hidden = repo.value !== ""; });
-worktree.addEventListener("change", () => { document.getElementById("worktree-fields").hidden = !worktree.checked; });
-
-function spawnArgs() {
-  const dir = repo.value || cwd.value.trim();
-  if (!dir) throw new Error("Choose a repository or type a directory.");
-  const agent = agentArgs();
-  const args = { cwd: dir, agent };
-  if (agent.title) args.title = agent.title;
-  if (worktree.checked) {
-    args.worktree = true;
-    const branch = document.getElementById("branch").value.trim(), base = document.getElementById("base").value.trim();
-    if (branch) args.branch = branch;
-    if (base) args.base = base;
-  }
-  return args;
-}
-</script>
-{{template "spawnjs"}}
-{{template "dictationjs" .}}
+{{template "spawnjs" .}}
 {{template "foot" .}}{{end}}

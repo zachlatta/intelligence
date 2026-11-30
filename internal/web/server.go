@@ -277,6 +277,7 @@ func newHandler(cfg Config, workers bool) http.Handler {
 	mux.HandleFunc("POST /api/attachments", a.write(a.uploadAttachment))
 	mux.HandleFunc("GET /submitkeys.js", submitKeysScript)
 	mux.HandleFunc("GET /nav.js", navScript)
+	pageScriptRoutes(mux)
 	// What's New: the release notes (whatsnew), and which of them the account has seen
 	mux.HandleFunc("GET /whatsnew.js", whatsNewScript)
 	mux.HandleFunc("GET /localtime.js", localTimeScript)

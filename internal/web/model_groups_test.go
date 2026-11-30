@@ -93,11 +93,11 @@ func TestModelGroupClientHelpers(t *testing.T) {
 	runBunTest(t, "ts/model_groups.test.ts", "modelGroupPools")
 	node := requireNode(t)
 	// Exercise the inspector's own renderer using the same plain-node approach as other UI tests.
-	_, script, ok := strings.Cut(workflowsHTML, "function modelTokenChips(")
+	_, script, ok := strings.Cut(string(workflowsEditorJS), "function modelTokenChips(")
 	if !ok {
 		t.Fatal("missing inspector renderer")
 	}
-	script, _, ok = strings.Cut(script, "\n}")
+	script, _, ok = strings.Cut(script, "\n  }")
 	if !ok {
 		t.Fatal("missing renderer end")
 	}

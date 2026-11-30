@@ -158,7 +158,7 @@ func TestProposalPagesShareThePageLayout(t *testing.T) {
 	json.Unmarshal(r.Body.Bytes(), &p)
 	for path, wants := range map[string][]string{
 		"/workflow-proposals": {`<main class="container page mid">`, `<div class="page-head"><div><h1>Workflow proposals</h1><p class="sub">`},
-		"/workflow-proposals/" + p.ID: {`<main class="container page mid">`, `<div class="crumbs"><a href="/workflow-proposals">Proposals</a>`,
+		"/workflow-proposals/" + p.ID: {`<main class="container page mid" data-proposal-id=`, `<div class="crumbs"><a href="/workflow-proposals">Proposals</a>`,
 			`<div class="page-head"><div><h1>Review `},
 		"/workflows/" + id + "/versions/1": {`<main class="container page mid">`, `<div class="crumbs"><a href="/workflows">Workflows</a>`,
 			`<div class="page-head"><div><h1>Saved workflow definition · v1</h1>`},

@@ -76,7 +76,9 @@ func connectGmail(t *testing.T, h http.Handler, fake *gmailfake.Server) {
 		t.Fatalf("Google sends the browser to %s", back)
 	}
 	if page := get(t, anon(h), strings.TrimPrefix(back, "http://example.com"), nil); page.Code != http.StatusOK ||
-		!strings.Contains(page.Body.String(), "/api/gmail/connect") {
+		!strings.Contains(page.Body.String(), `data-email-callback="1"`) ||
+		!strings.Contains(page.Body.String(), `src="/email.js"`) ||
+		!strings.Contains(string(emailJS), "/api/gmail/connect") {
 		t.Fatalf("callback page = %d %s", page.Code, page.Body)
 	}
 	body, _ := json.Marshal(map[string]string{"url": back})

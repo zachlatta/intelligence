@@ -327,7 +327,7 @@ func TestHomePageRefreshesWithoutResettingTheTree(t *testing.T) {
 	if strings.Contains(page, `http-equiv="refresh"`) {
 		t.Errorf("a full-page refresh would collapse what the reader opened")
 	}
-	if !strings.Contains(page, "<script>") || !strings.Contains(page, "setInterval") {
+	if !strings.Contains(page, `src="/hosts.js"`) || !strings.Contains(string(hostsJS), "setInterval") {
 		t.Errorf("the page should refresh the tree in place")
 	}
 }

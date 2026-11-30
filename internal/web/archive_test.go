@@ -17,11 +17,14 @@ func TestHomePageArchivesWorkspacesAndAgentsThroughTheCommandsAPI(t *testing.T) 
 		`data-archive="workspace" data-host="host-1" data-id="w-idle" data-name="Quiet checkout" data-agents="0" data-running="0"`,
 		`data-archive="agent" data-host="host-1" data-id="` + agentA1 + `" data-name="Fix the &lt;b&gt;login&lt;/b&gt; page" data-running="1"`,
 		`data-archive="agent" data-host="host-1" data-id="a2000000-0000-4000-8000-000000000002" data-name="Write notes" data-running="0"`,
-		`function archive(`,
+		`src="/archive.js"`,
 	} {
 		if !strings.Contains(page, want) {
 			t.Errorf("home page misses %q", want)
 		}
+	}
+	if !strings.Contains(string(archiveJS), "function archive(") {
+		t.Error("archive.js misses function archive(")
 	}
 	for _, body := range []string{`{"kind":"archive_workspace","args":{"workspaceId":"w-app"}}`, `{"kind":"archive_agent","args":{"agentId":"` + agentA1 + `"}}`} {
 		if rec := call(t, h, http.MethodPost, "/api/hosts/host-1/commands", body, sameOriginFetch); rec.Code != http.StatusAccepted {
@@ -34,7 +37,7 @@ func TestAgentPageHasAnArchiveButton(t *testing.T) {
 	t.Parallel()
 	h := reported(t)
 	page := get(t, h, "/hosts/host-1/agents/"+agentA1, nil).Body.String()
-	for _, want := range []string{`data-archive="agent" data-host="host-1" data-id="` + agentA1 + `"`, `data-running="1"`, `data-then="/hosts"`, `function archive(`} {
+	for _, want := range []string{`data-archive="agent" data-host="host-1" data-id="` + agentA1 + `"`, `data-running="1"`, `data-then="/hosts"`, `src="/archive.js"`} {
 		if !strings.Contains(page, want) {
 			t.Errorf("agent page misses %q", want)
 		}
