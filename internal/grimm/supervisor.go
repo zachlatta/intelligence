@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"time"
 
@@ -901,6 +902,12 @@ type liveWorker struct {
 // keptKinds are bus kinds whose news always reaches the manager, even from an archived worker.
 var keptKinds = []string{"result", "question", "blocker"}
 
+// urgentKinds are bus kinds that wake their recipient immediately, without waiting for debounce.
+var urgentKinds = []string{"question", "blocker"}
+
+// urgentKind reports whether a bus post of kind wakes its recipient without debounce.
+func urgentKind(kind string) bool { return slices.Contains(urgentKinds, kind) }
+
 func (s *Service) reconcileWorkers(ctx context.Context, tx pgx.Tx, sess Session) (bool, error) {
 	rows, err := tx.Query(ctx, `SELECT w.name, w.role, w.provider, w.model, w.status, w.agent_id, w.command_id::text,
 		w.resume_command_id::text, w.resume_attempts, w.seen_running, w.result_posted, w.turn_at, w.finished_at, w.seen_at,
@@ -1191,17 +1198,21 @@ func (s *Service) flushWorkerUpdates(ctx context.Context, tx pgx.Tx, sess Sessio
 		return false, 0, err
 	}
 	var pending int
+	var urgent bool
 	var newest *time.Time
-	if err := tx.QueryRow(ctx, `SELECT count(*), max(created_at) FROM grimm_wakeups WHERE session_id = $1 AND recipient = $2 AND delivered_at IS NULL AND wakes_manager`,
-		sess.ID, name).Scan(&pending, &newest); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT count(*), coalesce(bool_or(kind = ANY($3)), false), max(created_at)
+		FROM grimm_wakeups WHERE session_id = $1 AND recipient = $2 AND delivered_at IS NULL AND wakes_manager`,
+		sess.ID, name, urgentKinds).Scan(&pending, &urgent, &newest); err != nil {
 		return false, 0, err
 	}
 	if pending == 0 || newest == nil {
 		return false, 0, nil
 	}
-	debounce := updateDebounceFor(w.Provider)
-	if elapsed := s.now().Sub(*newest); elapsed < debounce {
-		return false, debounce - elapsed, nil
+	if !urgent {
+		debounce := updateDebounceFor(w.Provider)
+		if elapsed := s.now().Sub(*newest); elapsed < debounce {
+			return false, debounce - elapsed, nil
+		}
 	}
 	var agentStatus string
 	var busy bool
@@ -1265,11 +1276,15 @@ func (s *Service) flushWorkerUpdates(ctx context.Context, tx pgx.Tx, sess Sessio
 }
 
 // flushManagerUpdates wakes an idle manager with its pending news, once it has settled for
-// updateDebounceFor(manager.Provider), in one "[Grimm update]" message.
+// updateDebounceFor(manager.Provider) (or immediately for urgentKinds such as question/blocker),
+// in one "[Grimm update]" message.
 func (s *Service) flushManagerUpdates(ctx context.Context, tx pgx.Tx, sess Session) (bool, time.Duration, error) {
 	var pending int
+	var urgent bool
 	var newest *time.Time
-	if err := tx.QueryRow(ctx, `SELECT count(*), max(created_at) FROM grimm_wakeups WHERE session_id = $1 AND recipient = '' AND delivered_at IS NULL AND wakes_manager`, sess.ID).Scan(&pending, &newest); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT count(*), coalesce(bool_or(kind = ANY($2)), false), max(created_at)
+		FROM grimm_wakeups WHERE session_id = $1 AND recipient = '' AND delivered_at IS NULL AND wakes_manager`,
+		sess.ID, urgentKinds).Scan(&pending, &urgent, &newest); err != nil {
 		return false, 0, err
 	}
 	if pending == 0 || newest == nil {
@@ -1279,9 +1294,11 @@ func (s *Service) flushManagerUpdates(ctx context.Context, tx pgx.Tx, sess Sessi
 	if err != nil || !ok || m.Status != "live" || m.AgentID == "" {
 		return false, 0, err
 	}
-	debounce := updateDebounceFor(m.Provider)
-	if elapsed := s.now().Sub(*newest); elapsed < debounce {
-		return false, debounce - elapsed, nil
+	if !urgent {
+		debounce := updateDebounceFor(m.Provider)
+		if elapsed := s.now().Sub(*newest); elapsed < debounce {
+			return false, debounce - elapsed, nil
+		}
 	}
 	var agentStatus string
 	var busy bool
