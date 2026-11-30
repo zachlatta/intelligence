@@ -1,15 +1,88 @@
 (() => {
-  // internal/web/ts/logins.ts
-  var sql = async (query) => {
-    const r = await fetch("/api/sql", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ query })
+  // internal/web/ts/api/client.ts
+  class APIError extends Error {
+    status;
+    statusText;
+    body;
+    constructor(message, status, statusText, body) {
+      super(message);
+      this.name = "APIError";
+      this.status = status;
+      this.statusText = statusText;
+      this.body = body;
+    }
+  }
+  async function fetchJSON(method, path, body, opts = {}) {
+    const headers = {};
+    const init = { method, headers };
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(body);
+    }
+    if (opts.keepalive !== undefined)
+      init.keepalive = opts.keepalive;
+    if (opts.credentials !== undefined)
+      init.credentials = opts.credentials;
+    if (opts.signal !== undefined)
+      init.signal = opts.signal;
+    const r = await fetch(path, init);
+    if (r.status === 401 && opts.redirectOnUnauthorized) {
+      location.href = "/login?next=" + encodeURIComponent(location.pathname);
+      throw new APIError("signed out", 401, r.statusText ?? "", null);
+    }
+    let rawText = "";
+    let parsed = undefined;
+    if (r.status !== 204) {
+      if (typeof r.text === "function") {
+        rawText = await r.text();
+        if (rawText) {
+          try {
+            parsed = JSON.parse(rawText);
+          } catch {
+            parsed = { error: rawText };
+          }
+        }
+      } else if (typeof r.json === "function") {
+        try {
+          parsed = await r.json();
+        } catch {
+          parsed = undefined;
+        }
+      }
+    }
+    if (!r.ok) {
+      const obj = parsed && typeof parsed === "object" ? parsed : null;
+      const msg = obj && typeof obj.error === "string" && obj.error || obj && typeof obj.message === "string" && obj.message || rawText || `${r.status} ${r.statusText ?? ""}`.trim();
+      throw new APIError(msg, r.status, r.statusText ?? "", parsed ?? rawText);
+    }
+    return parsed === undefined ? {} : parsed;
+  }
+  async function querySQL(query, opts = {}) {
+    const req = opts.limit !== undefined ? { query, limit: opts.limit } : { query };
+    return fetchJSON("POST", "/api/sql", req, {
+      signal: opts.signal,
+      redirectOnUnauthorized: opts.redirectOnUnauthorized
     });
-    if (!r.ok)
-      return null;
-    return (await r.json()).rows;
-  };
+  }
+  async function querySQLRows(query, opts = {}) {
+    const res = await querySQL(query, opts);
+    return res.rows || [];
+  }
+  async function querySQLRowsOrNull(query, opts = {}) {
+    try {
+      return await querySQLRows(query, opts);
+    } catch (err) {
+      if (err instanceof APIError)
+        return null;
+      throw err;
+    }
+  }
+  async function resolveLoginIncident(incidentId, note) {
+    await fetchJSON("POST", `/api/login-incidents/${encodeURIComponent(String(incidentId))}/resolve`, { note });
+  }
+
+  // internal/web/ts/logins.ts
+  var sql = (query) => querySQLRowsOrNull(query);
   var el = (tag, cls, text) => {
     const e = document.createElement(tag);
     if (cls)
@@ -87,17 +160,13 @@
       fixed.title = "You signed it in again: resume what waited for it";
       fixed.addEventListener("click", async () => {
         fixed.disabled = true;
-        const r = await fetch("/api/login-incidents/" + encodeURIComponent(incidentId) + "/resolve", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ note: "marked fixed from " + location.pathname })
-        });
-        if (r.ok) {
+        try {
+          await resolveLoginIncident(incidentId, "marked fixed from " + location.pathname);
           box.remove();
-          return;
+        } catch {
+          fixed.disabled = false;
+          fixed.textContent = "Mark fixed (failed, try again)";
         }
-        fixed.disabled = false;
-        fixed.textContent = "Mark fixed (failed, try again)";
       });
       box.append(fixed);
     }

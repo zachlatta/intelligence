@@ -1,4 +1,83 @@
 (() => {
+  // internal/web/ts/api/client.ts
+  class APIError extends Error {
+    status;
+    statusText;
+    body;
+    constructor(message, status, statusText, body) {
+      super(message);
+      this.name = "APIError";
+      this.status = status;
+      this.statusText = statusText;
+      this.body = body;
+    }
+  }
+  async function fetchJSON(method, path, body, opts = {}) {
+    const headers = {};
+    const init = { method, headers };
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(body);
+    }
+    if (opts.keepalive !== undefined)
+      init.keepalive = opts.keepalive;
+    if (opts.credentials !== undefined)
+      init.credentials = opts.credentials;
+    if (opts.signal !== undefined)
+      init.signal = opts.signal;
+    const r = await fetch(path, init);
+    if (r.status === 401 && opts.redirectOnUnauthorized) {
+      location.href = "/login?next=" + encodeURIComponent(location.pathname);
+      throw new APIError("signed out", 401, r.statusText ?? "", null);
+    }
+    let rawText = "";
+    let parsed = undefined;
+    if (r.status !== 204) {
+      if (typeof r.text === "function") {
+        rawText = await r.text();
+        if (rawText) {
+          try {
+            parsed = JSON.parse(rawText);
+          } catch {
+            parsed = { error: rawText };
+          }
+        }
+      } else if (typeof r.json === "function") {
+        try {
+          parsed = await r.json();
+        } catch {
+          parsed = undefined;
+        }
+      }
+    }
+    if (!r.ok) {
+      const obj = parsed && typeof parsed === "object" ? parsed : null;
+      const msg = obj && typeof obj.error === "string" && obj.error || obj && typeof obj.message === "string" && obj.message || rawText || `${r.status} ${r.statusText ?? ""}`.trim();
+      throw new APIError(msg, r.status, r.statusText ?? "", parsed ?? rawText);
+    }
+    return parsed === undefined ? {} : parsed;
+  }
+  async function querySQL(query, opts = {}) {
+    const req = opts.limit !== undefined ? { query, limit: opts.limit } : { query };
+    return fetchJSON("POST", "/api/sql", req, {
+      signal: opts.signal,
+      redirectOnUnauthorized: opts.redirectOnUnauthorized
+    });
+  }
+  async function querySQLRows(query, opts = {}) {
+    const res = await querySQL(query, opts);
+    return res.rows || [];
+  }
+  async function querySQLRowsOrNull(query, opts = {}) {
+    try {
+      return await querySQLRows(query, opts);
+    } catch (err) {
+      if (err instanceof APIError)
+        return null;
+      throw err;
+    }
+  }
+
   // internal/web/ts/hostalerts.ts
   var el = (tag, cls, text) => {
     const e = document.createElement(tag);
@@ -42,15 +121,8 @@
     return box;
   }
   async function run() {
-    const r = await fetch("/api/sql", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ query: `SELECT host, last_seen, opened_at, active_runs, oom_kills, last_oom_at, oom_comms, notify,
-      alert_sent_at, alert_error FROM host_silence_current ORDER BY last_seen` })
-    });
-    if (!r.ok)
-      return;
-    const rows = (await r.json()).rows;
+    const rows = await querySQLRowsOrNull(`SELECT host, last_seen, opened_at, active_runs, oom_kills, last_oom_at, oom_comms, notify,
+      alert_sent_at, alert_error FROM host_silence_current ORDER BY last_seen`);
     if (!rows || !rows.length)
       return;
     const top = document.querySelector("header.topbar");

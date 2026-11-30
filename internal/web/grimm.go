@@ -125,7 +125,7 @@ func (a *app) grimmCreate(v viewer) http.HandlerFunc {
 			grimmError(w, err)
 			return
 		}
-		writeJSONStatus(w, http.StatusCreated, map[string]string{"id": id, "url": "/grimm/" + id})
+		writeJSONStatus(w, http.StatusCreated, grimmCreateSessionResponse{ID: id, URL: "/grimm/" + id})
 	}
 }
 
@@ -158,10 +158,10 @@ func (a *app) grimmWorktreeDiff(v viewer) http.HandlerFunc {
 			return
 		}
 		if cmdID == "" {
-			writeJSONStatus(w, http.StatusOK, map[string]any{"commandId": "", "noWorkspace": true})
+			writeJSONStatus(w, http.StatusOK, grimmWorktreeDiffResponse{CommandID: "", NoWorkspace: true})
 			return
 		}
-		writeJSONStatus(w, http.StatusAccepted, map[string]any{"commandId": cmdID})
+		writeJSONStatus(w, http.StatusAccepted, grimmWorktreeDiffResponse{CommandID: cmdID})
 	}
 }
 
@@ -169,9 +169,7 @@ func (a *app) grimmWorktreeDiff(v viewer) http.HandlerFunc {
 // and returns the next URL for the page to open (another active session, or / for the start form).
 func (a *app) grimmArchive(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			DeleteWorktree bool `json:"deleteWorktree"`
-		}
+		var req grimmArchiveSessionRequest
 		if !decodeGrimm(w, r, &req) {
 			return
 		}
@@ -184,7 +182,7 @@ func (a *app) grimmArchive(v viewer) http.HandlerFunc {
 		if err := v.pool.QueryRow(r.Context(), `SELECT id::text FROM grimm_sessions WHERE status = 'active' ORDER BY created_at DESC LIMIT 1`).Scan(&nextID); err == nil && nextID != "" {
 			nextURL = "/grimm/" + nextID
 		}
-		writeJSONStatus(w, http.StatusOK, map[string]string{"status": "archived", "nextUrl": nextURL})
+		writeJSONStatus(w, http.StatusOK, grimmArchiveSessionResponse{Status: "archived", NextURL: nextURL})
 	}
 }
 
@@ -209,12 +207,7 @@ func (a *app) grimmSimple(fn func(context.Context, int64, string) error) func(v 
 // to Grimm, @name or a /command. Attachments are [attachment:<id>] references from POST /api/attachments in the text.
 func (a *app) grimmMessage(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Text           string `json:"text"`
-			DeviceID       string `json:"deviceId"`
-			SubscriptionID string `json:"subscriptionId"`
-			IsPhone        *bool  `json:"isPhone"`
-		}
+		var req grimmMessageRequest
 		if !decodeGrimm(w, r, &req) {
 			return
 		}
@@ -231,18 +224,14 @@ func (a *app) grimmMessage(v viewer) http.HandlerFunc {
 			grimmError(w, err)
 			return
 		}
-		writeJSONStatus(w, http.StatusAccepted, map[string]any{"messageId": row})
+		writeJSONStatus(w, http.StatusAccepted, grimmMessageResponse{MessageID: row})
 	}
 }
 
 // grimmPresence is POST /api/grimm/sessions/{id}/presence {"subscriptionId", "visible", "focused"}.
 func (a *app) grimmPresence(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			SubscriptionID string `json:"subscriptionId"`
-			Visible        bool   `json:"visible"`
-			Focused        bool   `json:"focused"`
-		}
+		var req grimmPresenceRequest
 		if !decodeGrimm(w, r, &req) {
 			return
 		}
@@ -274,9 +263,7 @@ func (a *app) grimmHire(v viewer) http.HandlerFunc {
 
 func (a *app) grimmWorkerMessage(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Text string `json:"text"`
-		}
+		var req grimmWorkerMessageRequest
 		if !decodeGrimm(w, r, &req) {
 			return
 		}
@@ -285,7 +272,7 @@ func (a *app) grimmWorkerMessage(v viewer) http.HandlerFunc {
 			grimmError(w, err)
 			return
 		}
-		writeJSONStatus(w, http.StatusAccepted, map[string]string{"message": out})
+		writeJSONStatus(w, http.StatusAccepted, grimmMessageTextResponse{Message: out})
 	}
 }
 
@@ -300,7 +287,7 @@ func (a *app) grimmWorkerStop(v viewer) http.HandlerFunc {
 			grimmError(w, err)
 			return
 		}
-		writeJSONStatus(w, http.StatusAccepted, map[string]string{"message": out})
+		writeJSONStatus(w, http.StatusAccepted, grimmMessageTextResponse{Message: out})
 	}
 }
 
@@ -320,16 +307,14 @@ func (a *app) grimmWorkerArchive(all bool) func(v viewer) http.HandlerFunc {
 				grimmError(w, err)
 				return
 			}
-			writeJSONStatus(w, http.StatusAccepted, map[string]any{"archived": names})
+			writeJSONStatus(w, http.StatusAccepted, grimmArchiveWorkersResponse{Archived: names})
 		}
 	}
 }
 
 func (a *app) grimmDirectiveAdd(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Text string `json:"text"`
-		}
+		var req grimmDirectiveAddRequest
 		if !decodeGrimm(w, r, &req) {
 			return
 		}
@@ -338,7 +323,7 @@ func (a *app) grimmDirectiveAdd(v viewer) http.HandlerFunc {
 			grimmError(w, err)
 			return
 		}
-		writeJSONStatus(w, http.StatusCreated, map[string]any{"seq": seq, "pushedTo": pushed})
+		writeJSONStatus(w, http.StatusCreated, grimmDirectiveAddResponse{Seq: seq, PushedTo: pushed})
 	}
 }
 
@@ -832,7 +817,7 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 					return err
 				}
 			}
-			payload := map[string]any{"session": session[0], "workers": workers, "directives": directives, "quota": quota}
+			payload := grimmStreamStateEvent{Session: session[0], Workers: workers, Directives: directives, Quota: quota}
 			b, _ := json.Marshal(payload)
 			if string(b) == lastState {
 				return nil
@@ -902,14 +887,8 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 			if more {
 				got = got[1:]
 			}
-			type threadDelta struct {
-				ItemID string `json:"item_id"`
-				Kind   string `json:"kind"`
-				Offset int    `json:"offset"`
-				Append string `json:"append"`
-			}
 			var items []json.RawMessage
-			var deltas []threadDelta
+			var deltas []grimmThreadDelta
 			for _, r := range got {
 				lastMsg = max(lastMsg, r.msg)
 				if r.epoch > lastEpoch || (r.epoch == lastEpoch && r.seq > lastSeq) {
@@ -924,7 +903,7 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 				// skipped during turn-end reconciliation so clients always receive the full stored body.
 				if !first && !forceFull && r.epoch > 0 && (r.kind == "assistant_message" || r.kind == "reasoning") {
 					if prev, ok := sentBody[r.itemID]; ok && prev != "" && strings.HasPrefix(r.body, prev) && len(r.body) > len(prev) {
-						deltas = append(deltas, threadDelta{ItemID: r.itemID, Kind: r.kind, Offset: utf16Len(prev), Append: r.body[len(prev):]})
+						deltas = append(deltas, grimmThreadDelta{ItemID: r.itemID, Kind: r.kind, Offset: utf16Len(prev), Append: r.body[len(prev):]})
 						sent[r.itemID] = string(raw)
 						sentBody[r.itemID] = r.body
 						continue
@@ -950,10 +929,7 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 			if len(items) == 0 && len(deltas) == 0 && !first {
 				return nil
 			}
-			payload := map[string]any{"items": items, "reset": first, "more": more}
-			if len(deltas) > 0 {
-				payload["deltas"] = deltas
-			}
+			payload := grimmStreamThreadEvent{Items: items, Deltas: deltas, Reset: first, More: more}
 			return writeSSE(w, flusher, "thread", cursorID(), payload)
 		}
 		sendRows := func(event, q string, last *int64, limit int) error {
@@ -980,7 +956,10 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 			if len(items) == 0 {
 				return nil
 			}
-			return writeSSE(w, flusher, event, cursorID(), map[string]any{"items": items})
+			if event == "bus" {
+				return writeSSE(w, flusher, event, cursorID(), grimmStreamBusEvent{Items: items})
+			}
+			return writeSSE(w, flusher, event, cursorID(), grimmStreamActivityEvent{Items: items})
 		}
 		busQ := `SELECT id, session_id, sender, recipient, kind, body, created_at FROM grimm_messages WHERE channel = 'bus'`
 		actQ := `SELECT id, session_id, at, actor, event, level, text FROM grimm_events`
@@ -1041,7 +1020,7 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 			case <-agentsWake:
 				what = readState
 			case <-hostResWake:
-				if err := writeSSE(w, flusher, "host_resources", cursorID(), map[string]any{"host": host}); err != nil {
+				if err := writeSSE(w, flusher, "host_resources", cursorID(), grimmStreamHostResourcesEvent{Host: host}); err != nil {
 					return
 				}
 				continue
@@ -1203,7 +1182,7 @@ func (a *app) grimmWorkerStream(v viewer) http.HandlerFunc {
 			if items == nil {
 				items = []json.RawMessage{}
 			}
-			return writeSSE(w, flusher, "entries", "", map[string]any{"items": items, "reset": first})
+			return writeSSE(w, flusher, "entries", "", grimmWorkerStreamEntriesEvent{Items: items, Reset: first})
 		}
 		if err := push(); err != nil {
 			return

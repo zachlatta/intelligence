@@ -1,6 +1,8 @@
 // Shared file and image picker for workflow tasks, replies, and agent-session prompts.
 // Upload only on submit; previews stay local until then. Keep IDs after failed submits.
 
+import { uploadAttachment } from "./api/client";
+
 interface PickedFile {
   file: File;
   name: string;
@@ -119,9 +121,8 @@ function imageAttachments(
             const reader = new FileReader(); reader.onerror = () => reject(new Error('Could not read file.'));
             reader.onload = () => resolve((reader.result as string).split(',')[1]); reader.readAsDataURL(item.file);
           });
-          const res = await fetch('/api/attachments', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: item.name, data }) });
-          if (!res.ok) throw new Error(await res.text());
-          item.reference = (await res.json()).reference;
+          const uploaded = await uploadAttachment({ name: item.name, data: data || "" });
+          item.reference = uploaded.reference;
         }
         if (!files.length) return value;
         const heading = files.every(f => f.isImage) ? 'Attached images:' : 'Attached files:';

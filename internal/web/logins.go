@@ -38,9 +38,7 @@ func (a *app) resolveLoginIncident(v viewer) http.HandlerFunc {
 			http.Error(w, "no such login incident on your hosts", http.StatusNotFound)
 			return
 		}
-		var req struct {
-			Note string `json:"note"`
-		}
+		var req resolveLoginIncidentRequest
 		if !decodeJSON(w, r, &req) {
 			return
 		}

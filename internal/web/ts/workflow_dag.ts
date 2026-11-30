@@ -3,6 +3,7 @@
 // itself into any [data-workflow-dag] element, as on /workflows. State is read with read-only SQL
 // (workflow_graph_nodes, workflow_graph_edges); the map changes nothing.
 
+import { querySQLRows } from "./api/client";
 import { mountDag, type DagController } from "./workflow_dag/view";
 import { STATE_META } from "./workflow_dag/model";
 
@@ -61,13 +62,7 @@ function autoMount(): void {
 
 async function fetchCount(count: HTMLElement | null, needs: HTMLElement | null): Promise<void> {
   try {
-    const r = await fetch("/api/sql", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ query: "SELECT state FROM workflow_graph_nodes", limit: 2000 }),
-    });
-    const data = (await r.json()) as { rows?: unknown[][] };
-    const rows = data.rows || [];
+    const rows = await querySQLRows("SELECT state FROM workflow_graph_nodes", { limit: 2000 });
     if (count) count.textContent = String(rows.length);
     const n = rows.filter((row) => STATE_META[String(row[0]) as keyof typeof STATE_META]?.legend === "Needs you").length;
     if (needs) { needs.hidden = n === 0; needs.textContent = `${n} need${n === 1 ? "s" : ""} you`; }

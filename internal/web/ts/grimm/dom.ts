@@ -1,5 +1,7 @@
 // Shared DOM, formatting, and API helpers for Grimm.
 
+import { querySQLRows } from "../api/client";
+
 export const PROVIDER: Record<string, string> = {
   claude: "Claude",
   codex: "Codex",
@@ -75,44 +77,8 @@ export function provClass(p: string | undefined): string {
 
 export const sqlText = (v: unknown): string => "'" + String(v).replace(/'/g, "''") + "'";
 
-export async function api(method: string, path: string, body?: unknown): Promise<Record<string, unknown>> {
-  const headers: Record<string, string> = {};
-  const opts: RequestInit = { method, headers };
-  if (body !== undefined) {
-    headers["Content-Type"] = "application/json";
-    opts.body = JSON.stringify(body);
-  }
-  const r = await fetch(path, opts);
-  if (r.status === 401) {
-    location.href = "/login?next=" + encodeURIComponent(location.pathname);
-    throw new Error("signed out");
-  }
-  let data: Record<string, unknown> = {};
-  const text = await r.text();
-  try {
-    data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
-  } catch (_) {
-    data = { error: text };
-  }
-  if (!r.ok) {
-    const msg =
-      (typeof data.error === "string" && data.error)
-      || (typeof data.message === "string" && data.message)
-      || `${r.status} ${r.statusText}`;
-    throw new Error(msg);
-  }
-  return data;
-}
-
-export async function sql(query: string): Promise<unknown[][]> {
-  const r = await fetch("/api/sql", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ query }),
-  });
-  const body = (await r.json()) as { error?: string; rows?: unknown[][] };
-  if (!r.ok) throw new Error(body.error || r.statusText);
-  return body.rows || [];
+export function sql(query: string): Promise<unknown[][]> {
+  return querySQLRows(query);
 }
 
 export function shortModelName(model: string | undefined, thinking: string | undefined): string {

@@ -176,7 +176,7 @@ func grimmSendWorkflowRuns(ctx context.Context, p *pgxpool.Pool, w http.Response
 	if err != nil {
 		return err
 	}
-	b, _ := json.Marshal(map[string]any{"items": items})
+	b, _ := json.Marshal(grimmStreamWorkflowRunsEvent{Items: items})
 	if string(b) == *last {
 		return nil
 	}
