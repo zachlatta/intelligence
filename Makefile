@@ -13,8 +13,13 @@
 #   GOGC=50 GOMEMLIMIT=384MiB -p 6 -parallel 12:      1287 MiB peak Go RSS (fastest, ~32s @ load 25)
 # Combined with the shared warm Postgres container (~1.6 GiB, bounded by dbtest stale-hash GC),
 # two concurrent suites stay around ~4.2 GiB total RSS.
+# Cap -p at min(6, nproc) and -parallel at min(12, nproc) so a 16-core host runs -p 6 -parallel 12
+# while smaller CI runners (2-4 vCPUs) do not oversubscribe Postgres or starve timing-sensitive tests.
+NPROC := $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+GO_TEST_P := $(shell if [ "$(NPROC)" -lt 6 ]; then echo "$(NPROC)"; else echo 6; fi)
+GO_TEST_PARALLEL := $(shell if [ "$(NPROC)" -lt 12 ]; then echo "$(NPROC)"; else echo 12; fi)
 GO_TEST_ENV := GORACE=atexit_sleep_ms=0 GOGC=50 GOMEMLIMIT=384MiB
-GO_TEST_FLAGS := -race -trimpath -vet=off -ldflags='-s -w' -p 6 -parallel 12 -timeout=30m
+GO_TEST_FLAGS := -race -trimpath -vet=off -ldflags='-s -w' -p $(GO_TEST_P) -parallel $(GO_TEST_PARALLEL) -timeout=30m
 
 # Repo-wide walk checks live behind the lint build tag so editing a single package does not bust
 # unrelated packages in go test ./..., while make lint / make test / CI still run every check.
