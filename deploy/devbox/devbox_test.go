@@ -51,6 +51,7 @@ func run(t *testing.T, env []string, stdin string, name string, args ...string) 
 }
 
 func TestShellScriptsPassShellcheck(t *testing.T) {
+	t.Parallel()
 	need(t, "shellcheck")
 	scripts := []string{"image/build", "install/devbox-install", "wipe/devbox-wipe", "upload", "bucket", "vm/dryrun",
 		"vm/inside", "vm/scenario", "image/rootfs/usr/local/sbin/devbox-firstboot"}
@@ -112,6 +113,7 @@ func verify(t *testing.T, paths ...string) (wipeResult, int) {
 }
 
 func TestVerifyPassesOnZeroDisk(t *testing.T) {
+	t.Parallel()
 	need(t, "bash", "dd", "blkid", "cryptsetup")
 	r, code := verify(t, disk(t, 512))
 	if code != 0 || !r.OK || r.Action != "verify" || len(r.Disks) != 1 || !r.Disks[0].Verified {
@@ -127,6 +129,7 @@ func TestVerifyPassesOnZeroDisk(t *testing.T) {
 }
 
 func TestVerifyFailsOnNonzeroData(t *testing.T) {
+	t.Parallel()
 	need(t, "bash", "dd", "blkid", "cryptsetup")
 	p := disk(t, 512)
 	f, err := os.OpenFile(p, os.O_WRONLY, 0)
@@ -152,6 +155,7 @@ func TestVerifyFailsOnNonzeroData(t *testing.T) {
 }
 
 func TestVerifyFailsOnLUKSDisk(t *testing.T) {
+	t.Parallel()
 	need(t, "bash", "dd", "blkid", "cryptsetup")
 	p := disk(t, 64)
 	cmd := exec.Command("cryptsetup", "luksFormat", "-q", "--type", "luks2", "--pbkdf", "pbkdf2",
@@ -170,6 +174,7 @@ func TestVerifyFailsOnLUKSDisk(t *testing.T) {
 }
 
 func TestVerifyFailsOnPartitionTable(t *testing.T) {
+	t.Parallel()
 	need(t, "bash", "dd", "blkid", "cryptsetup", "sgdisk")
 	p := disk(t, 64)
 	if out, err := exec.Command("sgdisk", "-n", "1:0:+8M", p).CombinedOutput(); err != nil {
@@ -182,6 +187,7 @@ func TestVerifyFailsOnPartitionTable(t *testing.T) {
 }
 
 func TestVerifyReportsEveryDisk(t *testing.T) {
+	t.Parallel()
 	need(t, "bash", "dd", "blkid", "cryptsetup")
 	good, bad := disk(t, 16), disk(t, 16)
 	if err := os.WriteFile(bad, bytes.Repeat([]byte{1}, 4096), 0o644); err != nil {
@@ -194,6 +200,7 @@ func TestVerifyReportsEveryDisk(t *testing.T) {
 }
 
 func TestWipeAndHeaderNeedRootAndArguments(t *testing.T) {
+	t.Parallel()
 	need(t, "bash")
 	if os.Geteuid() == 0 {
 		t.Skip("running as root")
@@ -259,6 +266,7 @@ func scan(t *testing.T, entries []tarEntry) (string, int) {
 var home = filepath.Join("home", "zrl")
 
 func TestScanSecrets(t *testing.T) {
+	t.Parallel()
 	need(t, "python3")
 	clean := []tarEntry{
 		{name: "etc/", typ: tar.TypeDir},
@@ -340,6 +348,7 @@ func readTar(t *testing.T, data []byte) []*tar.Header {
 }
 
 func TestRepackIsDeterministic(t *testing.T) {
+	t.Parallel()
 	need(t, "python3")
 	dir := t.TempDir()
 	src := filepath.Join(dir, "export.tar")
@@ -410,6 +419,7 @@ func sha(b []byte) string {
 }
 
 func TestInstallFetchChecksSHA256(t *testing.T) {
+	t.Parallel()
 	need(t, "bash", "curl", "sha256sum")
 	body := []byte("pretend this is a rootfs tarball")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(body) }))
@@ -437,6 +447,7 @@ func TestInstallFetchChecksSHA256(t *testing.T) {
 }
 
 func TestInstallValidatesArgumentsBeforeTouchingDisks(t *testing.T) {
+	t.Parallel()
 	need(t, "bash")
 	key := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExample unlock"
 	good := []string{"--yes", "--image-url", "https://objects.example.com/devbox.tar.zst", "--image-sha256",
@@ -521,6 +532,7 @@ func s3Env(url string) []string {
 }
 
 func TestUploadPutsArtifactManifestThenSHA(t *testing.T) {
+	t.Parallel()
 	curlHasSigV4(t)
 	dir, name, body := artifact(t)
 	srv, reqs := fakeS3(t, false)
@@ -559,6 +571,7 @@ func TestUploadPutsArtifactManifestThenSHA(t *testing.T) {
 }
 
 func TestUploadRefusesExistingVersionBadSHAAndMissingCredentials(t *testing.T) {
+	t.Parallel()
 	curlHasSigV4(t)
 	dir, name, _ := artifact(t)
 	path := filepath.Join(dir, name+".tar.zst")
@@ -593,6 +606,7 @@ func TestUploadRefusesExistingVersionBadSHAAndMissingCredentials(t *testing.T) {
 }
 
 func TestUploadDryRunAndEndpointRules(t *testing.T) {
+	t.Parallel()
 	need(t, "bash", "sha256sum")
 	dir, name, _ := artifact(t)
 	path := filepath.Join(dir, name+".tar.zst")
@@ -618,6 +632,7 @@ func readFile(t *testing.T, path string) string {
 }
 
 func TestSecretsMountUploaderAndDockerUserRules(t *testing.T) {
+	t.Parallel()
 	mount := readFile(t, `image/rootfs/etc/systemd/system/run-devbox\x2dsecrets.mount`)
 	for _, want := range []string{"Where=/run/devbox-secrets", "Type=tmpfs",
 		"Options=mode=0700,uid=1000,gid=1000,size=16m,nosuid,nodev,noexec", "WantedBy=local-fs.target"} {
@@ -694,6 +709,7 @@ func fakeBucketS3(t *testing.T, exists, public, foreign bool) (*httptest.Server,
 }
 
 func TestBucketCreatesAPrivateBucketAndChecksItIsNotPublic(t *testing.T) {
+	t.Parallel()
 	curlHasSigV4(t)
 	srv, reqs := fakeBucketS3(t, false, false, false)
 	out, errOut, code := run(t, s3Env(srv.URL), "", "./bucket", "create")
@@ -739,6 +755,7 @@ func TestBucketCreatesAPrivateBucketAndChecksItIsNotPublic(t *testing.T) {
 }
 
 func TestBucketRefusesPublicForeignAndUnconfigured(t *testing.T) {
+	t.Parallel()
 	curlHasSigV4(t)
 	srv, _ := fakeBucketS3(t, true, true, false)
 	if _, errOut, code := run(t, s3Env(srv.URL), "", "./bucket", "check"); code == 0 || !strings.Contains(errOut, "public") {
