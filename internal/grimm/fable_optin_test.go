@@ -327,3 +327,85 @@ func TestQuotaSurfacesFable52OptInWhenAvailable(t *testing.T) {
 		t.Fatalf("quota did not report exhausted Fable 5.2 opt-in status:\n%s", out)
 	}
 }
+
+func TestOptInQuotaViewDisconnectedHostAndDisjointPolicy(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	ctx := t.Context()
+	id := r.ready()
+
+	// Report claude-fable-5-2 and an extra non-group codex model (gpt-6.2-mini) on host-1.
+	rep := hostclient.Report{Name: "host-1", Version: "v", Paseo: hostclient.PaseoStatus{Connected: true,
+		Providers: []hostclient.Provider{
+			{Name: "claude", Available: true, Models: []hostclient.Model{
+				{ID: "claude-opus-5-5", Thinking: []string{"medium"}},
+				{ID: "claude-fable-5-2"},
+			}},
+			{Name: "codex", Available: true, Models: []hostclient.Model{
+				{ID: "gpt-6.2-sol", Thinking: []string{"high"}},
+				{ID: "gpt-6.2-mini", Thinking: []string{"medium"}, DefaultThinking: "medium"},
+			}},
+			{Name: "antigravity", Available: true, Models: []hostclient.Model{{ID: "gemini-4-neon-medium"}}},
+		},
+		Workspaces: []hostclient.Workspace{{ID: "ws-1", Name: "grimm", Kind: "worktree", Status: "running", Directory: "/w/app-grimm"}},
+		Agents:     r.agents}}
+	if err := r.reg.Record(ctx, rep, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	r.addFableMeters(10, 20, 15)
+
+	// 1. Read-only SQL view grimm_opt_in_quota exposes claude/claude-fable-5-2 with fable/7d.
+	var longWin, reason string
+	var eligible bool
+	if err := r.d.Owner.QueryRow(ctx, `SELECT long_window, eligible, reason
+		FROM grimm_opt_in_quota
+		WHERE session_id = $1 AND provider = 'claude' AND model = 'claude-fable-5-2'`, id).
+		Scan(&longWin, &eligible, &reason); err != nil {
+		t.Fatalf("query grimm_opt_in_quota: %v", err)
+	}
+	if longWin != "fable/7d" || !eligible || reason != "" {
+		t.Fatalf("grimm_opt_in_quota fable = (%q, %v, %q), want (fable/7d, true, '')", longWin, eligible, reason)
+	}
+
+	// 2. DisjointFrom/avoid (F2): hire a live builder on codex, then hiring a verifier on a
+	// non-group codex opt-in model must be refused by verifier's policy.
+	if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{
+		Verb:     "hire",
+		Role:     "builder",
+		Name:     "codex-builder",
+		Provider: "codex",
+		Text:     "Build the feature",
+	}); err != nil {
+		t.Fatalf("hire codex builder: %v", err)
+	}
+	_ = r.take(hostclient.CreateAgentKind)
+
+	if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{
+		Verb:  "hire",
+		Role:  "verifier",
+		Name:  "codex-verifier",
+		Model: "codex/gpt-6.2-mini",
+		Text:  "Verify the feature",
+	}); err == nil || !strings.Contains(err.Error(), "never share the builder's vendor") {
+		t.Fatalf("verifier on opt-in codex model with live codex builder: got %v, want disjoint vendor refusal", err)
+	}
+
+	// 3. Disconnected host (F1): hosts.providers is preserved while h.connected = false and
+	// paseo_error <> '' -> explicit Fable 5.2 hire and ctl quota must report Host not connected to Paseo.
+	r.exec(`UPDATE hosts SET connected = false, paseo_error = 'connection refused' WHERE name = 'host-1'`)
+	if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{
+		Verb:  "hire",
+		Role:  "analyst",
+		Model: "claude/claude-fable-5-2",
+		Text:  "Analyze while disconnected",
+	}); err == nil || !strings.Contains(err.Error(), "Host not connected to Paseo") {
+		t.Fatalf("disconnected host opt-in hire: got %v, want Host not connected to Paseo", err)
+	}
+	out, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{Verb: "quota"})
+	if err != nil {
+		t.Fatalf("quota on disconnected host: %v", err)
+	}
+	if !strings.Contains(out, "opt-in unavailable: Host not connected to Paseo") {
+		t.Fatalf("quota on disconnected host did not report Host not connected to Paseo:\n%s", out)
+	}
+}

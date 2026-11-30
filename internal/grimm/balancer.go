@@ -2,12 +2,10 @@ package grimm
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -89,6 +87,19 @@ func Vendor(provider, model string) string {
 // quota reads the session's candidates through internal/plans, best first, as the Quota panel shows them.
 func quota(ctx context.Context, q pgx.Tx, session string) ([]Candidate, error) {
 	rows, err := plans.SessionQuota(ctx, q, session)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Candidate, len(rows))
+	for i, r := range rows {
+		out[i] = Candidate(r)
+	}
+	return out, nil
+}
+
+// optInQuota reads the session's opt-in host-catalog candidates through internal/plans (grimm_opt_in_quota), best first.
+func optInQuota(ctx context.Context, q pgx.Tx, session string) ([]Candidate, error) {
+	rows, err := plans.SessionOptInQuota(ctx, q, session)
 	if err != nil {
 		return nil, err
 	}
@@ -247,21 +258,39 @@ func pick(ctx context.Context, tx pgx.Tx, s Session, role, prefer string) (Candi
 			reasons = append(reasons, c.Model+" on "+c.Login+": "+c.Reason)
 		}
 		if len(reasons) == 0 && model != "" {
-			direct, avail, err := directModelCandidate(ctx, tx, s, prov, model)
+			optIns, err := optInQuota(ctx, tx, s.ID)
 			if err != nil {
 				return Candidate{}, err
 			}
-			if !avail {
+			if s.Sandbox {
+				for i := range optIns {
+					if optIns[i].Eligible && !slices.Contains(allowedSandbox, optIns[i].Provider) {
+						optIns[i].Eligible = false
+						optIns[i].Reason = "not configured for Docker sandbox on " + s.Host
+					}
+				}
+			}
+			judgedOptIns := Judge(role, optIns, avoid)
+			if p.Soft && len(avoid) > 0 && !anyEligible(judgedOptIns) {
+				judgedOptIns = Judge(role, optIns, nil)
+			}
+			for _, c := range judgedOptIns {
+				if c.Provider != prov || c.Model != model {
+					continue
+				}
+				if c.Eligible {
+					return c, nil
+				}
+				who := c.Model
+				if c.Login != "" {
+					who += " on " + c.Login
+				}
+				reasons = append(reasons, who+": "+c.Reason)
+			}
+			if len(reasons) == 0 {
 				return Candidate{}, conflict("%s/%s is not available on %s", prov, model, s.Host)
 			}
-			if direct.Eligible {
-				return direct, nil
-			}
-			who := direct.Model
-			if direct.Login != "" {
-				who += " on " + direct.Login
-			}
-			return Candidate{}, conflict("%s is not eligible on %s (%s: %s)", prefer, s.Host, who, direct.Reason)
+			return Candidate{}, conflict("%s is not eligible on %s (%s)", prefer, s.Host, strings.Join(reasons, "; "))
 		}
 		if len(reasons) == 0 {
 			return Candidate{}, conflict("no model group entry on %s for %s", s.Host, prefer)
@@ -362,193 +391,39 @@ func resolveModelProvider(ctx context.Context, tx pgx.Tx, host, model string) (s
 	}
 }
 
-func directLongWindow(prov, model string) (longWindow string, isFable bool) {
-	if prov == FableProvider && strings.HasPrefix(model, "claude-fable-") {
-		return "fable/7d", true
-	}
-	if prov == "antigravity" {
-		if strings.Contains(model, "gemini") {
-			return "gemini/7d", false
-		}
-		return "claude-gpt/7d", false
-	}
-	return "7d", false
-}
-
-// directModelCandidate evaluates an explicit provider/model that is not in the account's model
-// groups, verifying host provider_models availability, active non-broken host auth (plan_host_auth),
-// and quota headroom (matching model_group_candidates and grimm_quota).
-func directModelCandidate(ctx context.Context, tx pgx.Tx, s Session, prov, model string) (Candidate, bool, error) {
-	var defaultThinking string
-	err := tx.QueryRow(ctx, `SELECT coalesce(pm.default_thinking, '')
-		FROM hosts h
-		JOIN provider_models pm ON pm.host = h.name
-		WHERE h.name = $1 AND pm.provider = $2 AND pm.id = $3
-		  AND EXISTS (SELECT 1 FROM jsonb_array_elements(h.providers) p
-		              WHERE p->>'name' = $2 AND p->>'available' = 'true')
-		LIMIT 1`, s.Host, prov, model).Scan(&defaultThinking)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Candidate{}, false, nil
-	}
-	if err != nil {
-		return Candidate{}, false, err
-	}
-	longWindow, isFable := directLongWindow(prov, model)
-	thinking := defaultThinking
-	if prov == "antigravity" {
-		thinking = ""
-	}
-	c := Candidate{
-		Provider:   prov,
-		Model:      model,
-		Thinking:   thinking,
-		LongWindow: longWindow,
-	}
-
-	// Check host auth via plan_host_auth (plus unresolved login_incidents).
-	type authRow struct {
-		account    string
-		active     bool
-		switchable bool
-		status     string
-		broken     bool
-	}
-	rows, err := tx.Query(ctx, `SELECT pha.account,
-			pha.active,
-			pha.switchable,
-			pha.status,
-			(pha.status = 'broken'
-			 OR EXISTS (SELECT 1 FROM login_incidents li
-			            WHERE li.host = $1 AND li.provider = $2
-			              AND (li.login = pha.account OR li.login = '')
-			              AND li.resolved_at IS NULL)) AS broken
-		FROM plan_host_auth pha
-		WHERE pha.host = $1 AND pha.provider = $2
-		ORDER BY pha.active DESC, pha.switchable DESC, pha.account`, s.Host, prov)
-	if err != nil {
-		return Candidate{}, true, err
-	}
-	var auths []authRow
-	for rows.Next() {
-		var a authRow
-		if err := rows.Scan(&a.account, &a.active, &a.switchable, &a.status, &a.broken); err != nil {
-			rows.Close()
-			return Candidate{}, true, err
-		}
-		auths = append(auths, a)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return Candidate{}, true, err
-	}
-	if len(auths) == 0 {
-		c.HostAuthStatus = "inactive"
-		c.Reason = "Inactive login"
-		return c, true, nil
-	}
-	chosen := auths[0]
-	c.Login = chosen.account
-	c.HostAuthStatus = chosen.status
-	if chosen.broken {
-		c.HostAuthStatus = "broken"
-		c.Reason = "Login broken"
-		return c, true, nil
-	}
-	if !chosen.active {
-		if chosen.switchable {
-			c.NeedsSwitch = true
-			c.Reason = "Needs login switch"
-		} else {
-			c.Reason = "Inactive login"
-		}
-		return c, true, nil
-	}
-
-	// Verify quota headroom against usage_current and usage_pace (same rules as model_group_candidates).
-	var rem, exp, rawScore, scoreVal *float64
-	var resetsAt *time.Time
-	var liveWorkers int
-	var spreadPenalty float64
-	var reason string
-	if err := tx.QueryRow(ctx, `SELECT c.remaining_pct::float8,
-			up.window_left_pct::float8,
-			c.resets_at,
-			(headroom.remaining_pct - up.window_left_pct)::float8 AS raw_score,
-			live.n,
-			(15.0 * live.n)::float8 AS spread_penalty,
-			(headroom.remaining_pct - up.window_left_pct - 15.0 * live.n)::float8 AS score,
-			CASE
-			  WHEN c.remaining_pct IS NULL OR c.stale OR up.window_left_pct IS NULL THEN 'Meter unknown or stale'
-			  WHEN $5 AND (shared.remaining_pct IS NULL OR shared.stale OR shared.resets_at IS NULL
-			               OR scoped.remaining_pct IS NULL OR scoped.stale OR scoped.resets_at IS NULL) THEN 'Fable or shared weekly meter unknown or stale'
-			  WHEN headroom.remaining_pct <= 5 THEN 'Quota reserve'
-			  WHEN EXISTS (SELECT 1 FROM usage_current gate
-			               WHERE gate.provider = $2 AND gate.account = $3
-			                 AND gate.window_id <> $4
-			                 AND ((regexp_replace(gate.window_id, '[^/]+$', '') = regexp_replace($4, '[^/]+$', '')
-			                       AND (gate.window_seconds < c.window_seconds OR gate.window_seconds IS NULL))
-			                      OR ($5 AND gate.window_id = '5h'))
-			                 AND (gate.remaining_pct IS NULL OR gate.stale OR gate.resets_at IS NULL OR gate.remaining_pct <= 5)) THEN 'Short-window quota unavailable'
-			  ELSE ''
-			END AS reason
-		FROM (SELECT 1) one
-		LEFT JOIN usage_current c ON c.provider = $2 AND c.account = $3 AND c.window_id = $4
-		LEFT JOIN usage_pace up ON up.provider = $2 AND up.account = $3 AND up.window_id = $4
-		LEFT JOIN usage_current shared ON $5 AND shared.provider = $2 AND shared.account = $3 AND shared.window_id = '7d'
-		LEFT JOIN usage_current scoped ON $5 AND scoped.provider = $2 AND scoped.account = $3 AND scoped.window_id = 'fable/7d'
-		CROSS JOIN LATERAL (SELECT least(c.remaining_pct, shared.remaining_pct, scoped.remaining_pct) AS remaining_pct) headroom
-		CROSS JOIN LATERAL (
-			SELECT count(*)::int AS n FROM grimm_workers w
-			WHERE w.session_id = $1 AND w.status IN ('starting', 'running', 'idle')
-			  AND w.provider = $2 AND w.login = $3 AND w.long_window = $4
-		) live`, s.ID, prov, chosen.account, longWindow, isFable).
-		Scan(&rem, &exp, &resetsAt, &rawScore, &liveWorkers, &spreadPenalty, &scoreVal, &reason); err != nil {
-		return Candidate{}, true, err
-	}
-	c.RemainingPct = rem
-	c.ExpectedPct = exp
-	c.ResetsAt = resetsAt
-	c.RawScore = rawScore
-	c.LiveWorkers = liveWorkers
-	c.SpreadPenalty = spreadPenalty
-	c.Score = scoreVal
-	c.Reason = reason
-	c.Eligible = reason == ""
-	return c, true, nil
-}
-
 // sessionQuotaText renders `ctl quota` / `/quota` for session s, appending an opt-in Fable 5.2 line
-// when claude/claude-fable-5-2 is available on the session host and not already in a model group.
+// from grimm_opt_in_quota when claude/claude-fable-5-2 is available on the session host and not
+// already in a model group.
 func sessionQuotaText(ctx context.Context, tx pgx.Tx, s Session) (string, error) {
 	cs, err := quota(ctx, tx, s.ID)
 	if err != nil {
 		return "", err
 	}
 	table := QuotaTable(Judge("worker", cs, nil))
-	for _, c := range cs {
-		if c.Provider == FableProvider && c.Model == FableModel {
-			return table, nil
-		}
-	}
-	disabled, err := plans.GrimmDisabledProviders(ctx, tx)
+	optIns, err := optInQuota(ctx, tx, s.ID)
 	if err != nil {
 		return "", err
 	}
-	if plans.IsDisabled(disabled, FableProvider) {
-		return table, nil
-	}
+	var allowedSandbox []string
 	if s.Sandbox {
-		allowed, err := sandboxProviders(ctx, tx, s.Host)
+		allowedSandbox, err = sandboxProviders(ctx, tx, s.Host)
 		if err != nil {
 			return "", err
 		}
-		if !slices.Contains(allowed, FableProvider) {
+		if !slices.Contains(allowedSandbox, FableProvider) {
 			return table, nil
 		}
 	}
-	fc, avail, err := directModelCandidate(ctx, tx, s, FableProvider, FableModel)
-	if err != nil || !avail {
-		return table, err
+	judgedOptIns := Judge("worker", optIns, nil)
+	var fc *Candidate
+	for i := range judgedOptIns {
+		if judgedOptIns[i].Provider == FableProvider && judgedOptIns[i].Model == FableModel {
+			fc = &judgedOptIns[i]
+			break
+		}
+	}
+	if fc == nil {
+		return table, nil
 	}
 	status := "OPT-IN"
 	if !fc.Eligible {
