@@ -2,9 +2,12 @@ package web
 
 import (
 	"context"
+	"encoding/base64"
 	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -13,6 +16,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/email"
+	"github.com/zachlatta/intelligence/internal/secretbox"
 	"github.com/zachlatta/intelligence/internal/timing"
 )
 
@@ -259,6 +263,40 @@ func TestFixtureForReusesPasswordHash(t *testing.T) {
 	if _, err := f2.store.Authenticate(t.Context(), "someone", testPassword); err != nil {
 		t.Fatalf("reused fixture hash failed Authenticate: %v", err)
 	}
+}
+
+func TestNewStartsAndStopsBackgroundWorkers(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	box, err := secretbox.New(base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pdw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer pdw.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	h := New(Config{
+		Context:           ctx,
+		Version:           "test",
+		DB:                d.Owner,
+		Readonly:          d.Readonly,
+		SecretBox:         box,
+		PDWURL:            pdw.URL,
+		PDWKey:            "k",
+		PDWAccount:        "someone",
+		VoiceMemoInterval: time.Hour,
+	})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/healthz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("healthz = %d %s", rec.Code, rec.Body)
+	}
+	// Brief yield so background Run goroutines enter their loops before cancellation.
+	time.Sleep(25 * time.Millisecond)
+	cancel()
 }
 
 func keyOf(t *testing.T, h http.Handler, host string) string {
