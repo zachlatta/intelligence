@@ -614,7 +614,7 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 	}
 	to = strings.ToLower(strings.TrimSpace(to))
 	if replyTo < 0 {
-		return "", badRequest("--reply needs a bus message id, such as #12")
+		return "", badRequest("--reply needs a bus message id, such as 12")
 	}
 	if replyTo > 0 {
 		var parentSender, parentRecipient string
