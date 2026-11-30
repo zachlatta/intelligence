@@ -288,3 +288,49 @@ func TestDetectorApproveAndDenyProposal(t *testing.T) {
 		t.Fatalf("ApproveProposal(expired) = %v, want ErrProposalExpired", err)
 	}
 }
+
+func TestDetectorHonorsDenialUntilCooldownOrNewRuns(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	now := t0
+	fake := devbox.NewFakeProvider("hetzner_auction")
+	push := &fakePush{}
+	_, det := newTestDetector(f, fake, push, &now)
+	det.DenyCooldown = 30 * time.Minute
+
+	f.insertRun("seed-host", "queued", now.Add(-12*time.Minute))
+	props, err := det.Detect(context.Background())
+	if err != nil || len(props) != 1 {
+		t.Fatalf("initial Detect: err=%v len=%d", err, len(props))
+	}
+	if err := det.DenyProposal(context.Background(), f.accountID, props[0].ID, "tester"); err != nil {
+		t.Fatalf("DenyProposal: %v", err)
+	}
+
+	// 1. Next 60s tick (and 10m later) with the same queued run must NOT re-propose.
+	now = now.Add(time.Minute)
+	if got, err := det.Detect(context.Background()); err != nil || len(got) != 0 {
+		t.Fatalf("Detect 1m after deny: err=%v len=%d, want 0", err, len(got))
+	}
+	now = now.Add(10 * time.Minute)
+	if got, err := det.Detect(context.Background()); err != nil || len(got) != 0 {
+		t.Fatalf("Detect 11m after deny: err=%v len=%d, want 0", err, len(got))
+	}
+
+	// 2. A genuinely new queued run that itself meets the threshold (10m wait) DOES propose.
+	f.insertRun("seed-host", "queued", now.Add(-10*time.Minute))
+	props2, err := det.Detect(context.Background())
+	if err != nil || len(props2) != 1 {
+		t.Fatalf("Detect with new qualifying run: err=%v len=%d, want 1", err, len(props2))
+	}
+	if err := det.DenyProposal(context.Background(), f.accountID, props2[0].ID, "tester"); err != nil {
+		t.Fatalf("second DenyProposal: %v", err)
+	}
+
+	// 3. After the full DenyCooldown elapses with the queue still backed up, it proposes again.
+	now = now.Add(30 * time.Minute)
+	props3, err := det.Detect(context.Background())
+	if err != nil || len(props3) != 1 {
+		t.Fatalf("Detect after cooldown: err=%v len=%d, want 1", err, len(props3))
+	}
+}

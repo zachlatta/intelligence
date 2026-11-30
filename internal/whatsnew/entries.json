@@ -5,7 +5,7 @@
     "title": "On-demand burst devbox proposals, approval cards and queue re-homing",
     "summary": "When primary hosts have sustained queue pressure (two runs queued for 5 minutes or one run queued for 10 minutes), Intelligence proposes an auction burst devbox with a human-only approval card in Grimm's thread, the Needs you tray and Web Push. Each card shows the quoted server specs, hourly rate, estimated cost and editable idle, hard-lifetime and spend caps before provisioning. Once a burst host joins and reports the repository, unlaunched queued runs automatically re-home onto it.",
     "media": "devbox-burst-approval.png",
-    "mediaAlt": "A Grimm session with throwaway data showing the Needs you tray with a pending Hetzner Auction burst devbox proposal (6c, 64 GB RAM, 1024 GB NVMe, FSN1, $0.18/h, est. ~$0.72, editable idle/hard/spend caps, Approve & provision and Deny buttons), followed by the inline thread card after approval showing the ready burst host."
+    "mediaAlt": "A local Grimm session on host-1 (Q2) with throwaway data showing the pending Hetzner Auction burst devbox approval card both inline in the thread and in the pinned Needs you (1) tray above the composer: 6c, 64 GB RAM, 1024 GB NVMe, FSN1, ~10m boot, 2 runs queued on host-1 (oldest 8m), $0.18/h, est. ~$0.72 (4.0h), cap $2.50, editable Idle, Hard cap and Spend cap inputs, and Approve & provision / Deny buttons."
   },
   {
     "id": "grimm-session-hosts",

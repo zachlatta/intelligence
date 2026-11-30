@@ -34,6 +34,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/db"
+	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/devboxsecrets"
 	"github.com/zachlatta/intelligence/internal/email"
 	"github.com/zachlatta/intelligence/internal/fleet"
@@ -164,6 +165,11 @@ type serverSettings struct {
 	// INTELLIGENCE_SECRETS_KEY seals the temporary secrets Zach gives workflow runs on their asks;
 	// unset, asks cannot take secrets (the page says so and storing returns 503).
 	SecretBox *secretbox.Box
+	// DEVBOXES_ROBOT_USER (plus Robot/S3 image settings in devbox.RobotProviderFromEnv) turns on
+	// on-demand burst devbox proposals, approvals, lifecycle reconciliation and orphan sweeps;
+	// unset turns burst devboxes off cleanly.
+	DevboxReconciler *devbox.Reconciler
+	DevboxDetector   *devbox.Detector
 }
 
 func serverConfig(getenv func(string) string) (serverSettings, error) {
@@ -250,7 +256,109 @@ func serverConfig(getenv func(string) string) (serverSettings, error) {
 			return c, err
 		}
 	}
+	if c.DevboxReconciler, c.DevboxDetector, err = devboxConfig(getenv); err != nil {
+		return c, err
+	}
 	return c, nil
+}
+
+func devboxConfig(getenv func(string) string) (*devbox.Reconciler, *devbox.Detector, error) {
+	if strings.TrimSpace(getenv("DEVBOXES_ROBOT_USER")) == "" && strings.TrimSpace(getenv("DEVBOXES_ROBOT_PASSWORD")) == "" {
+		return nil, nil, nil
+	}
+	prov, err := devbox.RobotProviderFromEnv(getenv, devbox.SSHExecutor{})
+	if err != nil {
+		return nil, nil, err
+	}
+	posInt := func(name string, def int) (int, error) {
+		v := strings.TrimSpace(getenv(name))
+		if v == "" {
+			return def, nil
+		}
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			return 0, fmt.Errorf("%s %q: want a positive whole number", name, v)
+		}
+		return n, nil
+	}
+	posDur := func(name string, def time.Duration) (time.Duration, error) {
+		v := strings.TrimSpace(getenv(name))
+		if v == "" {
+			return def, nil
+		}
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			return 0, fmt.Errorf("%s %q: want a positive duration such as 5m or 1h", name, v)
+		}
+		return d, nil
+	}
+	posFloat := func(name string, def float64) (float64, error) {
+		v := strings.TrimSpace(getenv(name))
+		if v == "" {
+			return def, nil
+		}
+		f, err := strconv.ParseFloat(v, 64)
+		if err != nil || f <= 0 {
+			return 0, fmt.Errorf("%s %q: want a positive number", name, v)
+		}
+		return f, nil
+	}
+
+	maxBoxes, err := posInt("DEVBOXES_MAX_ACTIVE_BOXES", devbox.DefaultMaxActiveBoxes)
+	if err != nil {
+		return nil, nil, err
+	}
+	minRuns, err := posInt("DEVBOXES_QUEUE_MIN_RUNS", devbox.DefaultQueueMinRuns)
+	if err != nil {
+		return nil, nil, err
+	}
+	shortWait, err := posDur("DEVBOXES_QUEUE_SHORT_WAIT", devbox.DefaultQueueShortWait)
+	if err != nil {
+		return nil, nil, err
+	}
+	longWait, err := posDur("DEVBOXES_QUEUE_LONG_WAIT", devbox.DefaultQueueLongWait)
+	if err != nil {
+		return nil, nil, err
+	}
+	denyCooldown, err := posDur("DEVBOXES_DENY_COOLDOWN", devbox.DefaultDenyCooldown)
+	if err != nil {
+		return nil, nil, err
+	}
+	idleTimeout, err := posDur("DEVBOXES_IDLE_TIMEOUT", devbox.DefaultIdleTimeout)
+	if err != nil {
+		return nil, nil, err
+	}
+	hardLifetime, err := posDur("DEVBOXES_HARD_LIFETIME", devbox.DefaultHardLifetime)
+	if err != nil {
+		return nil, nil, err
+	}
+	boxCap, err := posFloat("DEVBOXES_BOX_SPEND_CAP_USD", devbox.DefaultBoxSpendCapUSD)
+	if err != nil {
+		return nil, nil, err
+	}
+	monthlyBudget, err := posFloat("DEVBOXES_MONTHLY_BUDGET_USD", devbox.DefaultMonthlyBudgetUSD)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	rec := &devbox.Reconciler{
+		Providers:        map[string]devbox.Provider{prov.Name(): prov},
+		MonthlyBudgetUSD: monthlyBudget,
+		BoxSpendCapUSD:   boxCap,
+		IdleTimeout:      idleTimeout,
+		HardLifetime:     hardLifetime,
+	}
+	det := &devbox.Detector{
+		Reconciler:     rec,
+		ProviderName:   prov.Name(),
+		QueueMinRuns:   minRuns,
+		QueueShortWait: shortWait,
+		QueueLongWait:  longWait,
+		MaxActiveBoxes: maxBoxes,
+		DenyCooldown:   denyCooldown,
+		PrimaryHosts:   parseHostOrder(getenv("DEVBOXES_PRIMARY_HOSTS")),
+	}
+	return rec, det, nil
 }
 
 // parseHostOrder splits a comma-separated host list, trimming whitespace, skipping empty entries,
@@ -370,7 +478,8 @@ func serve(ctx context.Context) error {
 			PDWURL: c.PDWURL, PDWKey: c.PDWKey, PDWAccount: c.PDWAccount, VoiceMemoInterval: c.VoiceMemoInterval,
 			HostAlerts: hostAlerts(c), NotifyLocation: c.NotifyLocation, VAPID: c.VAPID, SecretBox: c.SecretBox, Timing: timed,
 			BrokerEndpoints:  subbroker.DefaultEndpoints(os.Getenv),
-			GrimmDefaultHost: c.GrimmHost, HostMonitoringOrder: c.HostMonitoringOrder}),
+			GrimmDefaultHost: c.GrimmHost, HostMonitoringOrder: c.HostMonitoringOrder,
+			DevboxReconciler: c.DevboxReconciler, DevboxDetector: c.DevboxDetector}),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go pruneHosts(ctx, fleet.New(owner))

@@ -33,6 +33,8 @@ const (
 	DefaultMaxActiveBoxes = 1
 	// DefaultProposalTTL is how long a quoted auction proposal stays valid before expiring.
 	DefaultProposalTTL = 30 * time.Minute
+	// DefaultDenyCooldown suppresses re-proposing for the same denied runs until this much time elapses.
+	DefaultDenyCooldown = 30 * time.Minute
 	// DefaultMinRAMGiB is the default burst box RAM request (64 GiB NVMe auction tier).
 	DefaultMinRAMGiB = 64
 	// DefaultHeavyRAMGiB is requested when the queue has at least DefaultHeavyQueueRuns waiting.
@@ -105,6 +107,7 @@ type Detector struct {
 	QueueLongWait  time.Duration // default DefaultQueueLongWait (10 min)
 	MaxActiveBoxes int           // default DefaultMaxActiveBoxes (1)
 	ProposalTTL    time.Duration // default DefaultProposalTTL (30 min)
+	DenyCooldown   time.Duration // default DefaultDenyCooldown (30 min)
 	MinRAMGiB      int           // default DefaultMinRAMGiB (64)
 	HeavyRAMGiB    int           // default DefaultHeavyRAMGiB (128)
 	HeavyQueueRuns int           // default DefaultHeavyQueueRuns (6)
@@ -172,6 +175,13 @@ func (d *Detector) proposalTTL() time.Duration {
 		return d.ProposalTTL
 	}
 	return DefaultProposalTTL
+}
+
+func (d *Detector) denyCooldown() time.Duration {
+	if d.DenyCooldown > 0 {
+		return d.DenyCooldown
+	}
+	return DefaultDenyCooldown
 }
 
 func (d *Detector) minRAMGiB() int {
@@ -494,7 +504,27 @@ func (d *Detector) checkQueuePressure(ctx context.Context, q queryRunner, accoun
 		return false, nil, nil
 	}
 
-	// 4. Primary-host queued runs.
+	// 4. Recent denial cooldown: runs already covered by a recently denied proposal do not
+	// re-trigger a new proposal until DenyCooldown elapses, unless genuinely new queued runs
+	// meet the threshold on their own.
+	var deniedRunIDs map[string]bool
+	var deniedAt time.Time
+	var covered []string
+	err := q.QueryRow(ctx, `SELECT decided_at, queued_run_ids::text[]
+		FROM devbox_proposals
+		WHERE account_id = $1 AND status = 'denied' AND decided_at IS NOT NULL
+		ORDER BY decided_at DESC LIMIT 1`, accountID).Scan(&deniedAt, &covered)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return false, nil, err
+	}
+	if err == nil && now.Sub(deniedAt) < d.denyCooldown() {
+		deniedRunIDs = make(map[string]bool, len(covered))
+		for _, id := range covered {
+			deniedRunIDs[id] = true
+		}
+	}
+
+	// 5. Primary-host queued runs.
 	rows, err := q.Query(ctx, `SELECT r.id::text, r.host, coalesce(r.moved_at, r.created_at)
 		FROM workflow_runs r
 		JOIN hosts h ON h.name = r.host
@@ -526,6 +556,9 @@ func (d *Detector) checkQueuePressure(ctx context.Context, q queryRunner, accoun
 			continue
 		}
 		queued = append(queued, c)
+		if deniedRunIDs[c.ID] {
+			continue
+		}
 		age := now.Sub(c.QueuedAt)
 		if age >= shortWait {
 			shortCount++

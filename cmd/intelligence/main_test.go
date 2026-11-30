@@ -483,3 +483,90 @@ func TestHostConfigBrokerDir(t *testing.T) {
 		t.Error("a relative HOST_BROKER_SECRETS_DIR was taken")
 	}
 }
+
+func TestServerConfigDevboxAutoscaling(t *testing.T) {
+	base := map[string]string{
+		"DATABASE_URL":          "postgres://app:p@db/app",
+		"READONLY_DATABASE_URL": "postgres://ro:p@db/app",
+	}
+	c, err := serverConfig(env(base))
+	if err != nil {
+		t.Fatalf("unconfigured serverConfig: %v", err)
+	}
+	if c.DevboxReconciler != nil || c.DevboxDetector != nil {
+		t.Fatalf("expected devbox autoscaling off by default, got rec=%v det=%v", c.DevboxReconciler, c.DevboxDetector)
+	}
+
+	// Partial config (missing S3/image env) fails clearly.
+	partial := map[string]string{
+		"DATABASE_URL":          base["DATABASE_URL"],
+		"READONLY_DATABASE_URL": base["READONLY_DATABASE_URL"],
+		"DEVBOXES_ROBOT_USER":   "robot-user",
+	}
+	if _, err := serverConfig(env(partial)); err == nil {
+		t.Fatal("partial DEVBOXES_ROBOT_USER without password/S3 should fail")
+	}
+
+	// Full synthetic Robot config builds Reconciler + Detector with defaults.
+	full := map[string]string{
+		"DATABASE_URL":                  base["DATABASE_URL"],
+		"READONLY_DATABASE_URL":         base["READONLY_DATABASE_URL"],
+		"DEVBOXES_ROBOT_USER":           "robot-user",
+		"DEVBOXES_ROBOT_PASSWORD":       "robot-pass",
+		"DEVBOXES_S3_ENDPOINT":          "https://s3.example.com",
+		"DEVBOXES_S3_BUCKET":            "devbox-images",
+		"DEVBOXES_S3_ACCESS_KEY_ID":     "ak-test",
+		"DEVBOXES_S3_SECRET_ACCESS_KEY": "sk-test",
+		"DEVBOXES_IMAGE_KEY":            "devbox-ubuntu.tar.zst",
+		"DEVBOXES_IMAGE_SHA256":         strings.Repeat("a", 64),
+	}
+	c, err = serverConfig(env(full))
+	if err != nil {
+		t.Fatalf("full devbox serverConfig: %v", err)
+	}
+	if c.DevboxReconciler == nil || c.DevboxDetector == nil {
+		t.Fatalf("expected Reconciler and Detector, got rec=%v det=%v", c.DevboxReconciler, c.DevboxDetector)
+	}
+	if c.DevboxDetector.Reconciler != c.DevboxReconciler {
+		t.Error("Detector.Reconciler does not point to Reconciler")
+	}
+	if _, ok := c.DevboxReconciler.Providers["hetzner_auction"]; !ok {
+		t.Fatalf("missing hetzner_auction provider: %+v", c.DevboxReconciler.Providers)
+	}
+	if c.DevboxDetector.MaxActiveBoxes != 1 || c.DevboxDetector.QueueMinRuns != 2 ||
+		c.DevboxDetector.QueueShortWait != 5*time.Minute || c.DevboxDetector.QueueLongWait != 10*time.Minute ||
+		c.DevboxDetector.DenyCooldown != 30*time.Minute {
+		t.Errorf("unexpected detector defaults: %+v", c.DevboxDetector)
+	}
+
+	// Custom env overrides apply cleanly.
+	full["DEVBOXES_MAX_ACTIVE_BOXES"] = "2"
+	full["DEVBOXES_QUEUE_MIN_RUNS"] = "3"
+	full["DEVBOXES_QUEUE_SHORT_WAIT"] = "4m"
+	full["DEVBOXES_QUEUE_LONG_WAIT"] = "12m"
+	full["DEVBOXES_DENY_COOLDOWN"] = "45m"
+	full["DEVBOXES_IDLE_TIMEOUT"] = "90m"
+	full["DEVBOXES_HARD_LIFETIME"] = "6h"
+	full["DEVBOXES_BOX_SPEND_CAP_USD"] = "3.00"
+	full["DEVBOXES_MONTHLY_BUDGET_USD"] = "75.00"
+	full["DEVBOXES_PRIMARY_HOSTS"] = "host-1, host-2"
+	c, err = serverConfig(env(full))
+	if err != nil {
+		t.Fatalf("override devbox serverConfig: %v", err)
+	}
+	if c.DevboxDetector.MaxActiveBoxes != 2 || c.DevboxDetector.QueueMinRuns != 3 ||
+		c.DevboxDetector.QueueShortWait != 4*time.Minute || c.DevboxDetector.QueueLongWait != 12*time.Minute ||
+		c.DevboxDetector.DenyCooldown != 45*time.Minute || len(c.DevboxDetector.PrimaryHosts) != 2 {
+		t.Errorf("detector overrides not applied: %+v", c.DevboxDetector)
+	}
+	if c.DevboxReconciler.IdleTimeout != 90*time.Minute || c.DevboxReconciler.HardLifetime != 6*time.Hour ||
+		c.DevboxReconciler.BoxSpendCapUSD != 3.00 || c.DevboxReconciler.MonthlyBudgetUSD != 75.00 {
+		t.Errorf("reconciler overrides not applied: %+v", c.DevboxReconciler)
+	}
+
+	// Bad threshold value fails cleanly.
+	full["DEVBOXES_MAX_ACTIVE_BOXES"] = "0"
+	if _, err := serverConfig(env(full)); err == nil {
+		t.Fatal("DEVBOXES_MAX_ACTIVE_BOXES=0 should fail")
+	}
+}
