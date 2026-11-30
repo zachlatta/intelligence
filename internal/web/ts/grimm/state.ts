@@ -52,7 +52,7 @@ export interface GrimmState {
   gotState: boolean;
   unseen: number;
   older: boolean;
-  // Fleet: the session's linked workflow runs (the workflow_runs event) and its host's latest reading.
+  // Fleet: the session's linked workflow runs (the workflow_runs event). Host readings are hosts.ts's.
   runs: GrimmWorkflowItem[];
 }
 

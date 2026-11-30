@@ -2,8 +2,8 @@
 // host atop the Team column on wide screens (#g-hosts-strip) and atop Fleet on a phone
 // (#g-fleet-hosts), and a sheet (#g-host-sheet) a chip or the badge
 // opens. The stream's `event: hosts` carries the summary (internal/web/grimm_hosts.go), so nothing
-// here polls; the sheet fetches GET /api/grimm/sessions/{id}/hosts/{host} once when it opens, and a
-// local timer only re-renders ages.
+// here polls; the sheet fetches GET /api/grimm/sessions/{id}/hosts/{host} when it opens and again
+// when the stream changes that host's summary, and a local timer only re-renders ages.
 
 import { $, esc } from "./dom";
 import type {

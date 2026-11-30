@@ -118,7 +118,6 @@ func TestGrimmMobileLayoutAndKeyboardHandling(t *testing.T) {
 	for _, want := range []string{
 		`var(--g-vh, 100dvh)`,
 		`.g-bar-toggle`,
-		`.g-bar.is-expanded`,
 		`.grimm-body.g-kbd`,
 	} {
 		if !strings.Contains(css, want) {
@@ -134,6 +133,7 @@ func TestGrimmMobileLayoutAndKeyboardHandling(t *testing.T) {
 		`g-kbd`,
 		`focused &&`,
 		`g-bar-toggle`,
+		`"is-expanded"`, // the ⋯ menu's open state on .g-bar (header.ts setBarExpanded)
 	} {
 		if !strings.Contains(js, want) {
 			t.Errorf("grimm.js misses mobile viewport/toggle handling %q", want)

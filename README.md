@@ -2064,8 +2064,9 @@ redeploy or a restart loses nothing.
   title, coloured by that state; Fleet (on a phone) and the Team column (wider screens) open with
   a chip per host. A chip or the badge
   opens the host's sheet: why its runs queue, CPU, memory and load bars marked at the limits, and,
-  fetched once on open (`GET /api/grimm/sessions/{id}/hosts/{host}`), its queued runs,
-  filesystems, OOM kills and this session's agents there.
+  fetched on open and again when the stream changes that host's summary (`GET
+  /api/grimm/sessions/{id}/hosts/{host}`), its queued runs, filesystems, OOM kills and this
+  session's agents there.
 - **Workflow map.** **Map** in the top bar (also in ⋯ and the Workflows panel) opens the workflow
   map (Workflows, above) over the session, with the account's unfinished count on the button
   (orange when one needs you). It shows **All workflows** or **This session** (the groups holding

@@ -1,5 +1,5 @@
 /* The hosts a Grimm session uses (ts/grimm/hosts.ts): the manager-host badge in the header, the
-   per-host chips at the top of the Team tab, and the sheet a chip or the badge opens. Colours
+   per-host chips atop the Team column (wide) and Fleet (phone), and the sheet a chip or the badge opens. Colours
    follow the server's admission_state: ok green, near amber, full red, unavailable grey. */
 .g-hdot { width: .42rem; height: .42rem; border-radius: 50%; flex: none; background: var(--faint); }
 .g-hdot[data-state="ok"] { background: var(--green); }

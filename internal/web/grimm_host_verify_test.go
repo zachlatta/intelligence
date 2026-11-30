@@ -2,7 +2,7 @@ package web
 
 // Spec tests (verifier rhea) for the Grimm session's host resources: the grimm_host_resources
 // view read through SQL, updated live through the session's stream, and the page's hosts UI (a
-// manager-host badge in the header and per-host chips on the Team tab, ts/grimm/hosts.ts).
+// manager-host badge in the header and per-host chips atop the Team column and Fleet, ts/grimm/hosts.ts).
 
 import (
 	"encoding/json"
@@ -94,7 +94,7 @@ func TestVerifyGrimmHostBadgeSitsBesideThePicker(t *testing.T) {
 	right := page[strings.Index(page, `id="g-right"`):]
 	strip, team := strings.Index(right, `id="g-hosts-strip"`), strings.Index(right, `class="g-panel g-team"`)
 	if strip < 0 || team < 0 || strip > team {
-		t.Errorf("#g-hosts-strip is not at the top of the Team tab, above the team")
+		t.Errorf("#g-hosts-strip is not at the top of the Team column, above the team")
 	}
 	if rec := get(t, h, "/grimm_hosts.css", nil); rec.Code != 200 || rec.Body.Len() == 0 {
 		t.Errorf("/grimm_hosts.css: %d (%d bytes)", rec.Code, rec.Body.Len())
