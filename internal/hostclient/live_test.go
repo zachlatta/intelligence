@@ -21,7 +21,11 @@ func TestHostCopiesALiveAgentsTranscriptWhenTheDaemonPushesIt(t *testing.T) {
 	d.SetAgents(live, paseotest.Agent("g2", "w1", "running"))
 	d.SetTimeline("g1", "e1", paseotest.Entry(1, 1, paseotest.Message("user_message", "hi")))
 	d.SetTimeline("g2", "e1", paseotest.Entry(1, 1, paseotest.Message("user_message", "hi")))
-	hostRig(t, s, d, func(c *Client) { c.LiveEvery = time.Hour })
+	hostRig(t, s, d, func(c *Client) {
+		c.LiveEvery = time.Hour
+		c.StatusEvery = time.Hour
+		c.ReportEvery = time.Hour
+	})
 	upload := func(agent string, seq int) bool {
 		for _, f := range s.frames(TranscriptFrame) {
 			for _, e := range f.Transcript.Entries {
@@ -47,7 +51,14 @@ func TestHostCopiesALiveAgentsTranscriptWhenTheDaemonPushesIt(t *testing.T) {
 		return strings.Join(d.TimelineSubscriptions(), "|") == "g1"
 	})
 	quietReports(t, s, 100*time.Millisecond) // each report syncs transcripts, which reads timelines
-	reads := len(d.Requests("fetch_agent_timeline_request"))
+	// Also wait for any in-flight syncTranscripts from the last settled report to finish reading timelines.
+	reads, quietSince := len(d.Requests("fetch_agent_timeline_request")), time.Now()
+	for time.Since(quietSince) < 100*time.Millisecond {
+		time.Sleep(10 * time.Millisecond)
+		if n := len(d.Requests("fetch_agent_timeline_request")); n != reads {
+			reads, quietSince = n, time.Now()
+		}
+	}
 	d.SetTimeline("g1", "e1", paseotest.Entry(1, 1, paseotest.Message("user_message", "hi")),
 		paseotest.Entry(2, 2, paseotest.Message("assistant_message", "on it")))
 	d.SetTimeline("g2", "e1", paseotest.Entry(1, 1, paseotest.Message("user_message", "hi")),
