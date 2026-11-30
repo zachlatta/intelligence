@@ -1,6 +1,7 @@
 package grimm
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -125,9 +126,13 @@ func TestSandboxSessionLifecycle(t *testing.T) {
 		t.Fatalf("container_status after archive = %q, want removing", cStatus)
 	}
 
-	// Supervisor Pass reconciles removing sandboxes even for archived sessions.
+	// Supervisor Pass reconciles removing sandboxes even for archived sessions; one failing part
+	// way, at any statement, reports it and leaves the sandbox removing for the next.
 	r.succeed(rmCmd, mustJSON(t, hostclient.CommandResult{SandboxID: "intelligence-sbx-1234"}))
-	if _, err := r.s.Pass(ctx); err != nil {
+	if err := failEachStatement(t, r, func(ctx context.Context, s *Service) error {
+		_, err := s.Pass(ctx)
+		return err
+	}); err != nil {
 		t.Fatalf("Pass: %v", err)
 	}
 	if err := r.d.Owner.QueryRow(ctx, `SELECT container_status FROM grimm_sessions WHERE id = $1`, id).Scan(&cStatus); err != nil {
