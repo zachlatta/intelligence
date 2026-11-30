@@ -290,10 +290,12 @@ func (d Definition) Index(id string) int {
 // Vars fill a step's instructions: {{run}}, {{input}}, {{repo}} and {{branch}}. Live, when set,
 // is the account's other live runs, which an email or voice-memo run checks before building.
 // Dependencies, when set, summarizes the upstream runs/proposals this run waited on.
+// LaunchSecrets, when set, gives fetch commands (or fallback notes) for secrets attached at launch.
 type Vars struct {
 	Run, Input, Repo, Branch string
 	Live                     *LiveRuns
 	Dependencies             string
+	LaunchSecrets            string
 }
 
 func (v Vars) fill(s string) string {
@@ -387,6 +389,9 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 	fmt.Fprintf(&b, ".\n\nWhat started it:\n\n%s\n\n", strings.TrimSpace(v.Input))
 	if strings.TrimSpace(v.Dependencies) != "" {
 		b.WriteString(strings.TrimSpace(v.Dependencies) + "\n\n")
+	}
+	if strings.TrimSpace(v.LaunchSecrets) != "" {
+		b.WriteString(strings.TrimSpace(v.LaunchSecrets) + "\n\n")
 	}
 	if v.Live != nil {
 		b.WriteString(liveRunsSection(v.Run, *v.Live) + "\n\n")

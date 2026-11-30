@@ -137,3 +137,46 @@ func TestCLIPostsAResultWithASummaryAndArtifactsAndShowsOneMessage(t *testing.T)
 		t.Error("usage does not document blocker kind")
 	}
 }
+
+func TestCLIWorkflowRequestSecretSlots(t *testing.T) {
+	t.Parallel()
+	c, err := ParseCLI([]string{
+		"ctl", "workflow", "request",
+		"--workflow", "Factory Task",
+		"--secret-slot", "Stripe API key: Read billing invoices",
+		"--secret-slot", `{"name":"DB password","purpose":"Prod migration","username":"migrator"}`,
+		"--multiline-secret-slot", "Deploy key: Push to mirror",
+		"Run billing sync",
+	}, strings.NewReader(""))
+	if err != nil {
+		t.Fatalf("ParseCLI: %v", err)
+	}
+	if len(c.SecretSlots) != 3 {
+		t.Fatalf("SecretSlots = %+v, want 3", c.SecretSlots)
+	}
+	if c.SecretSlots[0].Name != "Stripe API key" || c.SecretSlots[0].Purpose != "Read billing invoices" || c.SecretSlots[0].Multiline {
+		t.Fatalf("slot 0 = %+v", c.SecretSlots[0])
+	}
+	if c.SecretSlots[1].Name != "DB password" || c.SecretSlots[1].Purpose != "Prod migration" || c.SecretSlots[1].Username != "migrator" {
+		t.Fatalf("slot 1 = %+v", c.SecretSlots[1])
+	}
+	if c.SecretSlots[2].Name != "Deploy key" || c.SecretSlots[2].Purpose != "Push to mirror" || !c.SecretSlots[2].Multiline {
+		t.Fatalf("slot 2 = %+v", c.SecretSlots[2])
+	}
+	// Reject secret value in JSON (agents declare slot metadata only).
+	if _, err := ParseCLI([]string{
+		"ctl", "workflow", "request",
+		"--workflow", "Factory Task",
+		"--secret-slot", `{"name":"Stripe API key","value":"sk_live_nope"}`,
+		"Run billing sync",
+	}, strings.NewReader("")); err == nil {
+		t.Fatal("accepted value field in --secret-slot JSON")
+	}
+	// Reject --secret-slot on non-request commands.
+	if _, err := ParseCLI([]string{
+		"ctl", "workflow", "list",
+		"--secret-slot", "Stripe API key",
+	}, strings.NewReader("")); err == nil {
+		t.Fatal("accepted --secret-slot on workflow list")
+	}
+}
