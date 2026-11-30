@@ -169,12 +169,6 @@ export interface GrimmThreadItem {
   messageId?: string | number;
 }
 
-export interface GrimmThreadDelta {
-  item_id: string;
-  append?: string;
-  offset?: number;
-}
-
 export interface GrimmSession {
   id?: string;
   status?: string;

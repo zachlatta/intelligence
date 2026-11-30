@@ -26,6 +26,7 @@ import type { SSEStream } from "./api/sse";
 import type {
   GrimmMessageResponse,
   GrimmSessionSSEEventMap,
+  GrimmThreadDelta,
   GrimmWorkerSSEEventMap,
   GrimmWorktreeDiffResponse,
 } from "./api/types.gen";
@@ -61,7 +62,6 @@ import type {
   GrimmQuotaCandidate,
   GrimmReadFileResult,
   GrimmSession,
-  GrimmThreadDelta,
   GrimmThreadItem,
   GrimmWorker,
   GrimmWorktreeDiffFile,
