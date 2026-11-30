@@ -1910,10 +1910,10 @@ redeploy or a restart loses nothing.
   (rate-limited, refused at a sign-off) and cancel need the active steer; Grimm never approves,
   denies, answers asks or signs off. A Grimm session's phone gets one push for a linked or
   steered run's ask (Grimm's own); the board's push leaves that phone out until the link is released.
-- **The bus**: `intelligence grimm bus post [--to <name|grimm|all>] [--reply #N] [--kind chat|handoff|question|blocker|result]`
+- **The bus**: `intelligence grimm bus post [--to <name|grimm|all>] [--reply <id>] [--kind chat|handoff|question|blocker|result]`
   posts as the calling agent (its `PASEO_AGENT_ID`, which must be an agent of an active session of
-  the account on the host whose key made the call). `--reply #N` links a post to a parent bus
-  message (`grimm_messages.reply_to`; `--to` defaults to the parent's sender) and `bus thread #N`
+  the account on the host whose key made the call). `--reply <id>` links a post to a parent bus
+  message (`grimm_messages.reply_to`; `--to` defaults to the parent's sender) and `bus thread <id>`
   prints the full thread (root and all descendants, chronological). Each reader (`grimm` or a
   worker) keeps a read cursor in `grimm_bus_reads`: `bus read [--limit N] [--mine] [--unread]`
   shows unread messages first and advances the reader's cursor to the highest message shown. The
@@ -1927,7 +1927,7 @@ redeploy or a restart loses nothing.
 - **Results**: a worker posts its result once, `bus post --to grimm --kind result --summary "<one
   line>" --artifact PATH[@commit]...`. The row keeps the full body; `grimm_messages.data` keeps
   `summary` and `artifacts` (`[{path, commit}]`). The manager's wakeup carries the summary, the
-  artifacts and `bus show #N`, never a cut body: a post to `grimm` over 1500 characters
+  artifacts and `bus show <id>`, never a cut body: a post to `grimm` over 1500 characters
   (`MaxUnsummarizedPost`) with no summary, or a summary over 400 characters (`MaxResultSummary`)
   or on two lines, is refused with a hint, and a shorter post without a summary arrives whole.
   `bus show <id>` prints one bus message in full. `ctl result <name>` prints the worker's newest

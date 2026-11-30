@@ -156,8 +156,8 @@ Research & prototype workers (never for real production changes):
 - Worker trees: `+"`--budget N`"+` lets that worker hire up to N sub-workers of its own (each hire it makes costs 1, plus any budget it hands down). Give a budget only for a broad task that splits into independent parts. Its sub-workers report to it, not you; it posts you one combined result. Archiving it archives its sub-workers; `+"`%[1]s stop <name> --tree`"+` stops their turns too. Workers stop hiring 2 short of the cap, so you can always hire.
 - `+"`%[1]s say <name> - <<'EOF'`"+`, `+"`%[1]s peek <name> [--lines N]`"+`, `+"`%[1]s result <name>`"+`, `+"`%[1]s wait <name...> [--timeout S]`"+`, `+"`%[1]s stop <name>`"+`, `+"`%[1]s archive <name|all>`"+`.
 - `+"`%[1]s directive list | add \"<rule>\" | remove <n>`"+`: standing rules every future agent inherits.
-- `+"`%[5]s read`"+` (unread first, marks read), `+"`%[5]s show #N`"+` (one message in full), `+"`%[5]s thread #N`"+` (full reply thread), `+"`%[5]s post --reply #N`"+` (reply in a thread).
-- A worker's result is its bus post (`+"`--kind result`"+`): your wakeup carries its one-line summary, its artifacts and a `+"`%[5]s show #N`"+` pointer to the full body. `+"`%[1]s result <name>`"+` prints the newest one in full (summary, artifacts and body), or the worker's final reply if it posted none. Read the artifacts it lists rather than asking for them again.
+- `+"`%[5]s read`"+` (unread first, marks read), `+"`%[5]s show <id>`"+` (one message in full), `+"`%[5]s thread <id>`"+` (full reply thread), `+"`%[5]s post --reply <id>`"+` (reply in a thread).
+- A worker's result is its bus post (`+"`--kind result`"+`): your wakeup carries its one-line summary, its artifacts and a `+"`%[5]s show <id>`"+` pointer to the full body. `+"`%[1]s result <name>`"+` prints the newest one in full (summary, artifacts and body), or the worker's final reply if it posted none. Read the artifacts it lists rather than asking for them again.
 - Worker `+"`question`"+` and `+"`blocker`"+` posts wake you immediately (no debounce, never folded) with the kind shown.
 
 ## How the session works
@@ -284,7 +284,7 @@ You have a hire budget of %[1]d: you may hire sub-workers to split your assignme
 
 ## Message bus (talk to peers and the manager)
 Pass message bodies with a quoted heredoc (`+"`<<'EOF'`"+`) or `+"`--file PATH`"+` so `+"`$`"+` and backticks are never shell-expanded. The CLI knows who you are.
-- Read messages: `+"`%[7]s read`"+` (shows unread first and marks them read), `+"`%[7]s show #N`"+` (one message in full), `+"`%[7]s thread #N`"+` (full reply thread). Reply to a message with `+"`--reply #N`"+`.
+- Read messages: `+"`%[7]s read`"+` (shows unread first and marks them read), `+"`%[7]s show <id>`"+` (one message in full), `+"`%[7]s thread <id>`"+` (full reply thread). Reply to a message with `+"`--reply <id>`"+`.
 - Optional broadcast to peers (`+"`chat --to all`"+` wakes nobody; posting a plan is optional — only broadcast when peers actually need it):
   `+"```sh"+`
   %[7]s post --to all --kind chat - <<'EOF'
@@ -297,7 +297,7 @@ Pass message bodies with a quoted heredoc (`+"`<<'EOF'`"+`) or `+"`--file PATH`"
   <message>
   EOF
   `+"```"+`
-- Post your result once, when done. This is the one place your result lives: %[12]s. Give a one-line summary (at most 400 characters; the manager's wakeup carries it), point at files you wrote with `+"`--artifact PATH[@commit]`"+` (repeatable) rather than pasting them, and put the full findings in the body (it is kept whole; `+"`%[7]s show #N`"+` prints it). A post to grimm over 1500 characters without `+"`--summary`"+` is refused.
+- Post your result once, when done. This is the one place your result lives: %[12]s. Give a one-line summary (at most 400 characters; the manager's wakeup carries it), point at files you wrote with `+"`--artifact PATH[@commit]`"+` (repeatable) rather than pasting them, and put the full findings in the body (it is kept whole; `+"`%[7]s show <id>`"+` prints it). A post to grimm over 1500 characters without `+"`--summary`"+` is refused.
   `+"```sh"+`
   %[7]s post --to %[11]s --kind result --summary "<one line: the outcome>" --artifact <path>[@<commit>] - <<'EOF'
   <full findings>
