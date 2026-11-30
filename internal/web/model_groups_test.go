@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -91,26 +90,7 @@ func TestModelGroupInitialLoadGate(t *testing.T) {
 func TestModelGroupClientHelpers(t *testing.T) {
 	t.Parallel()
 	runBunTest(t, "ts/model_groups.test.ts", "modelGroupPools")
-	node := requireNode(t)
-	// Exercise the inspector's own renderer using the same plain-node approach as other UI tests.
-	_, script, ok := strings.Cut(workflowsHTML, "function modelTokenChips(")
-	if !ok {
-		t.Fatal("missing inspector renderer")
-	}
-	script, _, ok = strings.Cut(script, "\n}")
-	if !ok {
-		t.Fatal("missing renderer end")
-	}
-	out, err := exec.Command(node, "-e", `const assert=require('assert');const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('"','&quot;').replaceAll('<','&lt;');const V=s=>'{{'+s+'}}';`+"function modelTokenChips("+script+"\n}\n"+`
-const html=modelTokenChips([{name:'Frontier',token:'frontier_model'},{name:'Fast <checks>',token:'fast_checks_model'}]);
-assert(html.includes('data-var="{{frontier_model}}"'));
-assert(html.includes('data-var="{{fast_checks_model}}"'));
-assert(html.includes('Fast &lt;checks>'));
-assert(modelTokenChips([]).includes('Edit groups'));
-`).CombinedOutput()
-	if err != nil {
-		t.Fatalf("model token chips: %v\n%s", err, out)
-	}
+	runBunTest(t, "ts/workflows_page.test.ts", "model token chips")
 }
 
 func TestWorkflowHostAPIErrorsAreJSON(t *testing.T) {

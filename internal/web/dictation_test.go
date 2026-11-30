@@ -5,8 +5,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -205,18 +203,6 @@ func TestChatBoxOffersDictationOnlyWithAKey(t *testing.T) {
 	if strings.Contains(page, `id="dictate"`) {
 		t.Error("without a key, the page offers dictation")
 	}
-}
-
-func requireNode(t *testing.T) string {
-	t.Helper()
-	node, err := exec.LookPath("node")
-	if err != nil {
-		if os.Getenv("CI") != "" || os.Getenv("INTELLIGENCE_REQUIRE_NODE") != "" {
-			t.Fatalf("node is required in CI/Docker test environments: %v", err)
-		}
-		t.Skip("no node")
-	}
-	return node
 }
 
 // TestDictationCanOnlyInsert: with insertOnly, an empty box does not choose sending: dictation
