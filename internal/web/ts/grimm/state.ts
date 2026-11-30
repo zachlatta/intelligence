@@ -52,6 +52,9 @@ export interface GrimmState {
   gotState: boolean;
   unseen: number;
   older: boolean;
+  beforeCursor: string;
+  detached: boolean;
+  jumpingToHash: boolean;
   // Fleet: the session's linked workflow runs (the workflow_runs event). Host readings are hosts.ts's.
   runs: GrimmWorkflowItem[];
 }
@@ -77,7 +80,7 @@ export const S: GrimmState = {
   optimistic: new Map(), optimisticWorking: false,
   mdTimers: new Map(), mdParsedText: new Map(), mdLastAt: new Map(),
   pinned: true, ready: false, gotThread: false, gotState: false, unseen: 0,
-  older: false,
+  older: false, beforeCursor: "", detached: false, jumpingToHash: false,
   runs: [],
 };
 

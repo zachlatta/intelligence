@@ -1,12 +1,12 @@
 // The chat thread: the manager's words, reasoning and tool calls merged with the thread's own rows
 // (the human's messages, updates, command output, notices, workflow cards), rendered by item id so
-// streamed deltas touch only their row, and read a page at a time through /api/sql as it scrolls up.
+// streamed deltas touch only their row, and read a page at a time through the thread API as it scrolls up.
 
 import { $, ICONS, el, errMsg, esc, sql, sqlText } from "./dom";
 import { cleanUpdateBody } from "./markdown";
 import { describeTool, statusHTML } from "./tools";
 import { fleetThreadItems } from "./fleetpanel";
-import { S, chipHTML, isPhone, knownNames, managerWorking, md, root, toast } from "./state";
+import { S, chipHTML, isPhone, knownNames, managerWorking, md, toast } from "./state";
 import type { GrimmMessageAttachment, GrimmThreadDelta, GrimmThreadItem } from "./types";
 
 // ---------- thread ----------
@@ -150,9 +150,19 @@ export function renderItem(it: GrimmThreadItem, isLast: boolean): HTMLElement {
 
 let lastScrollTop = 0;
 let newPillEl: HTMLButtonElement | null = null;
+export function compareThreadItem(a: { at?: string; item_id: string }, b: { at?: string; item_id: string }): number {
+  const xa = a.at || "";
+  const ya = b.at || "";
+  return xa < ya ? -1 : xa > ya ? 1 : a.item_id < b.item_id ? -1 : a.item_id > b.item_id ? 1 : 0;
+}
 export function syncNewPill(): void {
   const p = newPillEl || $("#g-new-pill");
   if (!p) return;
+  if (S.detached) {
+    p.hidden = false;
+    p.textContent = S.unseen > 0 ? `↓ Jump to latest (${S.unseen} new)` : "↓ Jump to latest";
+    return;
+  }
   p.hidden = S.pinned || S.unseen <= 0;
   if (!p.hidden) p.textContent = `↓ ${S.unseen} new`;
 }
@@ -167,9 +177,21 @@ export function pinToBottom(): void {
 }
 export function finishInitialPin(): void {
   if (S.ready || !S.gotThread || !S.gotState) return;
+  const h = (typeof location !== "undefined" && location.hash) || "";
+  if (h.startsWith("#item-") && jumpedHash !== h) {
+    if (scrollToHashTarget()) {
+      S.ready = true;
+      S.pinned = false;
+      $("#g-thread")?.classList.remove("g-loading");
+      return;
+    }
+    if (fetchedHash !== h) {
+      void jumpToHashTarget();
+      return;
+    }
+  }
   S.ready = true;
-  if (scrollToHashTarget()) S.pinned = false;
-  else pinToBottom();
+  pinToBottom();
   $("#g-thread")?.classList.remove("g-loading");
 }
 export function nearBottom(): boolean { return S.pinned; }
@@ -449,9 +471,9 @@ export function groupWorkedRuns(): void {
     prevNode = node;
   }
 }
-export function upsertItems(items: GrimmThreadItem[] | null | undefined, reset?: boolean): void {
+export function upsertItems(items: GrimmThreadItem[] | null | undefined, reset?: boolean, preservePlace?: boolean): void {
   const list = items || [];
-  const stick = reset || (nearBottom() && !loadingOlder);
+  const stick = !preservePlace && (reset || (nearBottom() && !loadingOlder));
   const box = $("#g-items");
   if (!box) return;
   if (reset) {
@@ -476,13 +498,11 @@ export function upsertItems(items: GrimmThreadItem[] | null | undefined, reset?:
     S.order.sort((a, b) => {
       const x = S.items.get(a);
       const y = S.items.get(b);
-      const xa = x?.at || "";
-      const ya = y?.at || "";
-      return xa < ya ? -1 : xa > ya ? 1 : a < b ? -1 : a > b ? 1 : 0;
+      return compareThreadItem({ at: x?.at, item_id: a }, { at: y?.at, item_id: b });
     });
   }
   const { mergedAttachIds, byMsg } = reconcileWorkflowAttachments();
-  if (!reset && !loadingOlder && S.ready && !S.pinned && addedIds.length) {
+  if (!reset && !preservePlace && !loadingOlder && S.ready && !S.pinned && addedIds.length) {
     const freshCount = addedIds.filter((id) => !mergedAttachIds.has(id) && chatShows(S.items.get(id))).length;
     if (freshCount > 0) { S.unseen += freshCount; syncNewPill(); }
   }
@@ -525,8 +545,34 @@ export function upsertItems(items: GrimmThreadItem[] | null | undefined, reset?:
   markSupersededReasoning();
   const emptyEl = $("#g-empty");
   if (emptyEl) emptyEl.hidden = S.items.size > 0;
-  if (S.ready && !scrollToHashTarget() && stick) scrollBottom(true);
+  if (S.ready && !preservePlace && !scrollToHashTarget() && stick) scrollBottom(true);
   fleetThreadItems(list);
+}
+
+// applyResetKeepingPlace applies a reset snapshot while the reader is scrolled up: rows older than
+// the snapshot that the reader already loaded stay, everything else is replaced, and the place holds.
+export function applyResetKeepingPlace(kept: GrimmThreadItem[], incoming: GrimmThreadItem[], prevIds: Set<string>): void {
+  const keepIds = new Set<string>(S.optimistic.keys());
+  for (const it of kept) keepIds.add(it.item_id);
+  for (const it of incoming) keepIds.add(it.item_id);
+  for (const id of [...S.items.keys()]) {
+    if (keepIds.has(id)) continue;
+    const t = S.mdTimers.get(id);
+    if (t) { clearTimeout(t); S.mdTimers.delete(id); }
+    S.mdParsedText.delete(id);
+    S.mdLastAt.delete(id);
+    S.items.delete(id);
+    const n = S.nodes.get(id);
+    if (n) { n.remove(); S.nodes.delete(id); }
+  }
+  S.order = S.order.filter((id) => keepIds.has(id));
+  upsertItems(incoming, false, true);
+  const { mergedAttachIds } = reconcileWorkflowAttachments();
+  const freshCount = incoming.filter((it) => !prevIds.has(it.item_id) && !mergedAttachIds.has(it.item_id) && chatShows(it)).length;
+  if (freshCount > 0) {
+    S.unseen += freshCount;
+    syncNewPill();
+  }
 }
 
 // ---------- the phone's chat filter ----------
@@ -576,43 +622,104 @@ export function rerenderNamedItems(): void {
   }
 }
 
-// ---------- older thread items, read through /api/sql a page at a time ----------
+// ---------- thread pagination via GET /api/grimm/sessions/{id}/thread ----------
+interface GrimmThreadPageResponse {
+  items?: GrimmThreadItem[];
+  more?: boolean;
+  before?: string;
+  more_after?: boolean;
+}
+async function fetchThreadPage(params?: { before?: string; around?: string; limit?: number }): Promise<GrimmThreadPageResponse> {
+  const parts: string[] = [];
+  if (params?.before) parts.push(`before=${encodeURIComponent(params.before)}`);
+  if (params?.around) parts.push(`around=${encodeURIComponent(params.around)}`);
+  if (params?.limit) parts.push(`limit=${encodeURIComponent(String(params.limit))}`);
+  const suffix = parts.length ? `?${parts.join("&")}` : "";
+  const res = await fetch(`/api/grimm/sessions/${encodeURIComponent(S.id)}/thread${suffix}`, {
+    headers: { Accept: "application/json" },
+  });
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const errBody = (await res.json()) as { error?: string; message?: string };
+      if (errBody?.error || errBody?.message) msg = String(errBody.error || errBody.message);
+    } catch { /* ignore */ }
+    throw new Error(msg);
+  }
+  return (await res.json()) as GrimmThreadPageResponse;
+}
+
+export interface ThreadAnchorSnapshot {
+  anchor: Element | null;
+  anchorId: string;
+  anchorWorkedKey: string;
+  anchorOffset: number;
+  tTop: number;
+  fromBottom: number;
+}
+export function captureThreadAnchor(): ThreadAnchorSnapshot | null {
+  const t = $("#g-thread");
+  if (!t) return null;
+  const box = $("#g-items");
+  const hasRect = typeof t.getBoundingClientRect === "function";
+  const tTop = hasRect ? t.getBoundingClientRect().top : 0;
+  let anchor: Element | null = null;
+  if (hasRect && box) {
+    for (const ch of box.children) {
+      if (ch.getBoundingClientRect().bottom > tTop) { anchor = ch; break; }
+    }
+    if (!anchor) anchor = box.firstElementChild;
+  }
+  const anchorEl = anchor as HTMLElement | null;
+  return {
+    anchor,
+    anchorId: anchorEl?.dataset?.id || "",
+    anchorWorkedKey: anchorEl?.dataset?.workedKey || "",
+    anchorOffset: anchor ? anchor.getBoundingClientRect().top - tTop : 0,
+    tTop,
+    fromBottom: t.scrollHeight - t.scrollTop,
+  };
+}
+export function restoreThreadAnchor(snap: ThreadAnchorSnapshot | null, fallbackFromBottom: boolean): void {
+  const t = $("#g-thread");
+  if (!t || !snap) return;
+  let target: Element | null = snap.anchor && snap.anchor.isConnected ? snap.anchor : null;
+  if (!target) {
+    const box = $("#g-items");
+    if (box) {
+      for (const ch of box.children) {
+        const node = ch as HTMLElement;
+        if ((snap.anchorId && node.dataset?.id === snap.anchorId) ||
+            (snap.anchorWorkedKey && node.dataset?.workedKey === snap.anchorWorkedKey)) {
+          target = ch;
+          break;
+        }
+      }
+    }
+  }
+  if (target && typeof target.getBoundingClientRect === "function") {
+    t.scrollTop += (target.getBoundingClientRect().top - snap.tTop) - snap.anchorOffset;
+  } else if (fallbackFromBottom) {
+    t.scrollTop = t.scrollHeight - snap.fromBottom;
+  }
+  lastScrollTop = t.scrollTop;
+}
+
 let loadingOlder = false;
 export async function loadOlder(): Promise<void> {
-  if (loadingOlder || !S.older || !S.order.length || !root) return;
-  const oldestId = S.order[0];
-  const oldest = oldestId ? S.items.get(oldestId) : undefined;
-  if (!oldest || !/^[mt][0-9.]+$/.test(oldest.item_id) || !/^[0-9T:.+\- Z]+$/.test(oldest.at || "")) return;
+  if (loadingOlder || !S.older || !S.beforeCursor || !S.id) return;
   loadingOlder = true;
   const btn = $<HTMLButtonElement>("#g-older");
   if (btn) { btn.disabled = true; btn.textContent = "Loading…"; }
   try {
-    const q = (root.dataset.olderSql || "").replace(":session", sqlText(S.id)).replace(":at", sqlText(oldest.at)).replace(":item", sqlText(oldest.item_id));
-    const rows = await sql(q);
-    const t = $("#g-thread");
-    const box = $("#g-items");
-    const hasRect = !!(t && typeof t.getBoundingClientRect === "function");
-    const tTop = hasRect && t ? t.getBoundingClientRect().top : 0;
-    let anchor: Element | null = null;
-    if (hasRect && box) {
-      for (const ch of box.children) {
-        if (ch.getBoundingClientRect().bottom > tTop) { anchor = ch; break; }
-      }
-      if (!anchor) anchor = box.firstElementChild;
-    }
-    const anchorOffset = anchor ? anchor.getBoundingClientRect().top - tTop : 0;
-    const fromBottom = t ? t.scrollHeight - t.scrollTop : 0;
-    S.older = rows.length >= 200;
+    const data = await fetchThreadPage({ before: S.beforeCursor });
+    const items = data.items || [];
+    const snap = captureThreadAnchor();
+    S.older = !!data.more;
+    S.beforeCursor = data.before || "";
     if (btn) btn.hidden = !S.older;
-    if (rows.length) upsertItems(rows.map((r) => r[0] as GrimmThreadItem), false);
-    if (t) {
-      if (anchor && anchor.isConnected) {
-        t.scrollTop += (anchor.getBoundingClientRect().top - tTop) - anchorOffset;
-      } else if (rows.length) {
-        t.scrollTop = t.scrollHeight - fromBottom;
-      }
-      lastScrollTop = t.scrollTop;
-    }
+    if (items.length) upsertItems(items, false);
+    restoreThreadAnchor(snap, items.length > 0);
   } catch (e) {
     toast("Could not load older messages: " + errMsg(e), true);
   } finally {
@@ -621,10 +728,31 @@ export async function loadOlder(): Promise<void> {
   }
 }
 
+let jumpingToLatest = false;
+export async function jumpToLatest(): Promise<void> {
+  if (!S.detached) { pinToBottom(); return; }
+  if (jumpingToLatest || !S.id) return;
+  jumpingToLatest = true;
+  try {
+    const data = await fetchThreadPage();
+    S.detached = false;
+    S.older = !!data.more;
+    S.beforeCursor = data.before || "";
+    const btn = $<HTMLButtonElement>("#g-older");
+    if (btn) btn.hidden = !S.older;
+    upsertItems(data.items || [], true);
+    pinToBottom();
+  } catch (e) {
+    toast("Could not load latest messages: " + errMsg(e), true);
+  } finally {
+    jumpingToLatest = false;
+  }
+}
+
 let reconcileInFlight = false;
 let reconcileQueued = false;
 export async function reconcileThread(): Promise<void> {
-  if (!S.id) return;
+  if (!S.id || S.detached) return;
   if (reconcileInFlight) { reconcileQueued = true; return; }
   reconcileInFlight = true;
   try {
@@ -657,26 +785,89 @@ export async function reconcileThread(): Promise<void> {
   }
 }
 
+function focusHashNode(node: HTMLElement, h: string): void {
+  const grp = typeof node.closest === "function" ? node.closest("details.g-worked") as HTMLDetailsElement | null : null;
+  if (grp && !grp.open) grp.open = true;
+  jumpedHash = h;
+  S.pinned = false;
+  requestAnimationFrame(() => {
+    node.scrollIntoView({ block: "center" });
+    node.classList.add("g-jump-highlight");
+    setTimeout(() => node.classList.remove("g-jump-highlight"), 2500);
+  });
+}
+
 export function scrollToHashTarget(): boolean {
   const h = (typeof location !== "undefined" && location.hash) || "";
   if (!h.startsWith("#item-") || jumpedHash === h) return false;
   const targetId = decodeURIComponent(h.slice("#item-".length));
   const node = S.nodes.get(targetId);
   if (!node) return false;
-  jumpedHash = h;
-  requestAnimationFrame(() => {
-    node.scrollIntoView({ block: "center" });
-    node.classList.add("g-jump-highlight");
-    setTimeout(() => node.classList.remove("g-jump-highlight"), 2500);
-  });
+  focusHashNode(node, h);
   return true;
 }
 
+// jumpToHashTarget loads the page around a deep-linked item that is not on screen. When that page
+// does not join the rows already loaded, the thread detaches from the live tail until the reader
+// jumps back to the latest.
+export async function jumpToHashTarget(): Promise<boolean> {
+  const h = (typeof location !== "undefined" && location.hash) || "";
+  if (!h.startsWith("#item-") || jumpedHash === h) return false;
+  if (scrollToHashTarget()) return true;
+  if (S.jumpingToHash || fetchedHash === h || !S.id) return false;
+  const targetId = decodeURIComponent(h.slice("#item-".length));
+  fetchedHash = h;
+  S.jumpingToHash = true;
+  try {
+    const data = await fetchThreadPage({ around: targetId });
+    const items = data.items || [];
+    const contiguous = !data.more_after || S.items.size === 0 || items.some((it) => S.items.has(it.item_id));
+    if (contiguous) {
+      S.detached = false;
+      const curOldestId = S.order[0];
+      const curOldest = curOldestId ? S.items.get(curOldestId) : undefined;
+      if (items.length && (!curOldest || compareThreadItem(items[0]!, curOldest) <= 0)) {
+        S.older = !!data.more;
+        S.beforeCursor = data.before || "";
+      }
+      if (items.length) upsertItems(items, false, true);
+    } else {
+      S.detached = true;
+      S.unseen = 0;
+      S.older = !!data.more;
+      S.beforeCursor = data.before || "";
+      upsertItems(items, true, true);
+    }
+    const olderBtn = $("#g-older");
+    if (olderBtn) olderBtn.hidden = !S.older;
+    S.pinned = false;
+    syncNewPill();
+    const node = S.nodes.get(targetId);
+    if (node) focusHashNode(node, h);
+    if (!S.ready) {
+      S.ready = true;
+      $("#g-thread")?.classList.remove("g-loading");
+    }
+    return Boolean(node);
+  } catch {
+    if (!S.ready) {
+      S.ready = true;
+      pinToBottom();
+      $("#g-thread")?.classList.remove("g-loading");
+    }
+    return false;
+  } finally {
+    S.jumpingToHash = false;
+  }
+}
+
 let jumpedHash = "";
+let fetchedHash = "";
 if (typeof window !== "undefined" && window.addEventListener) {
   window.addEventListener("hashchange", () => {
     jumpedHash = "";
-    scrollToHashTarget();
+    fetchedHash = "";
+    if (!scrollToHashTarget()) void jumpToHashTarget();
   });
 }
 
@@ -695,7 +886,7 @@ export function bindThread(): void {
     newPillEl = el("button", "g-new-pill");
     newPillEl.id = "g-new-pill"; newPillEl.type = "button"; newPillEl.hidden = true;
     newPillEl.setAttribute("aria-live", "polite");
-    newPillEl.addEventListener("click", pinToBottom);
+    newPillEl.addEventListener("click", () => { void jumpToLatest(); });
     if (typeof thread.append === "function") thread.append(newPillEl);
     olderBtn?.addEventListener("click", () => { void loadOlder(); });
     thread.addEventListener("scroll", () => {
@@ -704,7 +895,7 @@ export function bindThread(): void {
       const dist = thread.scrollHeight - cur - thread.clientHeight;
       if (cur < lastScrollTop && dist > 40) {
         S.pinned = false;
-      } else if (!S.pinned && dist <= 40) {
+      } else if (!S.detached && !S.pinned && dist <= 40) {
         S.pinned = true;
         S.unseen = 0;
         syncNewPill();

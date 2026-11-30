@@ -70,6 +70,7 @@ func (a *app) grimmRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/grimm/sessions/{id}/archive-workers", a.write(a.grimmWorkerArchive(true)))
 	mux.HandleFunc("POST /api/grimm/sessions/{id}/directives", a.write(a.grimmDirectiveAdd))
 	mux.HandleFunc("DELETE /api/grimm/sessions/{id}/directives/{seq}", a.write(a.grimmDirectiveRemove))
+	mux.HandleFunc("GET /api/grimm/sessions/{id}/thread", a.read(a.grimmThread))
 	mux.HandleFunc("GET /api/grimm/sessions/{id}/stream", a.read(a.grimmStream))
 	mux.HandleFunc("GET /api/grimm/sessions/{id}/workers/{name}/stream", a.read(a.grimmWorkerStream))
 	mux.HandleFunc("POST "+grimm.AgentPath, a.hostWrite(a.grimmAgent))
@@ -480,7 +481,7 @@ func (a *app) grimmPage(v viewer) http.HandlerFunc {
 			"CurrentHost": cur.Host, "CurrentBranch": cur.Branch,
 			"CurrentSandbox": cur.Sandbox, "CurrentSandboxStatus": cur.SandboxStatus, "CurrentSandboxImage": cur.SandboxImage,
 			"ActiveSessions": activeSessions, "EndedSessions": endedSessions, "Hosts": hosts,
-			"DefaultHost": defaultGrimmHost(hosts, a.cfg.GrimmDefaultHost), "OlderSQL": grimmOlderSQL, "DefaultCap": grimm.DefaultMaxWorkers, "CapLimit": grimm.MaxWorkersLimit,
+			"DefaultHost": defaultGrimmHost(hosts, a.cfg.GrimmDefaultHost), "DefaultCap": grimm.DefaultMaxWorkers, "CapLimit": grimm.MaxWorkersLimit,
 			"Dictation": dictationPath(a.cfg), "SecretsConfigured": a.wf != nil && a.wf.SecretBox != nil,
 			"VAPIDPublicKey": vapidPub, "GrimmPhoneNotifications": grimmPhoneNotify,
 		}); err != nil {
@@ -628,16 +629,6 @@ func trimEntry(raw json.RawMessage) json.RawMessage {
 	}
 	return b
 }
-
-// grimmThreadPage is how many thread items the stream starts with; the page reads older ones a
-// page at a time through /api/sql with grimmOlderSQL.
-const grimmThreadPage = 200
-
-// grimmOlderSQL is the page's read of the thread items before one it has, newest first: the page
-// puts the session's id, and the item's at and item_id, as quoted literals in place of :session,
-// :at and :item.
-const grimmOlderSQL = `SELECT to_jsonb(t) FROM grimm_thread t WHERE t.session_id = :session
-AND (t.at, t.item_id) < (:at::timestamptz, :item) ORDER BY t.at DESC, t.item_id DESC LIMIT 200`
 
 // grimmQuotaCacheTTL bounds how often grimmStream re-queries the costly grimm_quota view per session.
 const grimmQuotaCacheTTL = 8 * time.Second
@@ -838,64 +829,47 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 		sent := map[string]string{}     // item_id -> what was sent, for items that can still grow
 		sentBody := map[string]string{} // item_id -> last body sent, for incremental append deltas
 		sendThread = func(first, reconcile bool) error {
-			q := `SELECT to_jsonb(t), t.item_id, coalesce(t.message_id, 0), coalesce(t.epoch, 0), coalesce(t.seq, 0), t.kind, t.body FROM grimm_thread t
-				WHERE t.session_id = $1 AND (t.message_id > $2 OR (t.epoch IS NOT NULL AND (t.epoch > $3 OR (t.epoch = $3 AND t.seq >= $4))))
-				ORDER BY t.at, t.item_id`
+			var got []grimmThreadRow
+			var more bool
+			var beforeCursor string
 			if first {
-				q = `SELECT * FROM (SELECT to_jsonb(t), t.item_id, coalesce(t.message_id, 0) AS m, coalesce(t.epoch, 0) AS e, coalesce(t.seq, 0) AS s, t.kind, t.body, t.at
-					FROM grimm_thread t WHERE t.session_id = $1 AND $2::bigint >= 0 AND $3::int >= 0 AND $4::int >= 0
-					ORDER BY t.at DESC, t.item_id DESC LIMIT ` + strconv.Itoa(grimmThreadPage+1) + `) x ORDER BY x.at, x.item_id`
-			} else if reconcile {
-				// On turn end, reconcile every assistant_message from the entire current turn
-				// (since the latest human message), regardless of how many tool/reasoning rows intervened.
-				q = `SELECT to_jsonb(t), t.item_id, coalesce(t.message_id, 0), coalesce(t.epoch, 0), coalesce(t.seq, 0), t.kind, t.body FROM grimm_thread t
-					WHERE t.session_id = $1 AND (
-						t.message_id > $2
-						OR (t.epoch IS NOT NULL AND (t.epoch > $3 OR (t.epoch = $3 AND t.seq >= $4)))
-						OR (t.kind = 'assistant_message' AND t.at >= coalesce(
-							(SELECT max(h.at) FROM grimm_thread h WHERE h.session_id = $1 AND h.kind = 'human'),
-							'-infinity'::timestamptz
-						))
-					)
-					ORDER BY t.at, t.item_id`
-			}
-			querySeq := lastSeq
-			if !first && lastEpoch > 0 && lastSeq > 0 {
-				querySeq = max(0, lastSeq-grimmThreadRepairLookback)
-			}
-			rows, err := v.pool.Query(ctx, q, id, lastMsg, lastEpoch, querySeq)
-			if err != nil {
-				return err
-			}
-			type threadRow struct {
-				raw        json.RawMessage
-				itemID     string
-				msg        int64
-				epoch, seq int
-				kind, body string
-			}
-			var got []threadRow
-			for rows.Next() {
-				var r threadRow
-				var at any
-				dest := []any{&r.raw, &r.itemID, &r.msg, &r.epoch, &r.seq, &r.kind, &r.body}
-				if first {
-					dest = append(dest, &at)
-				}
-				if err := rows.Scan(dest...); err != nil {
-					rows.Close()
+				page, err := readGrimmThreadPage(ctx, v.pool, id, false, time.Time{}, "", grimmThreadDefaultTurns, grimmThreadMaxRows)
+				if err != nil {
 					return err
 				}
-				got = append(got, r)
-			}
-			rows.Close()
-			if err := rows.Err(); err != nil {
-				return err
-			}
-			// a first page reads one row more than it sends: that row says there are older ones
-			more := first && len(got) > grimmThreadPage
-			if more {
-				got = got[1:]
+				got = page.rows
+				more = page.more
+				beforeCursor = page.before
+			} else {
+				q := `SELECT to_jsonb(t), t.item_id, t.at, coalesce(t.message_id, 0), coalesce(t.epoch, 0), coalesce(t.seq, 0), t.kind, t.body FROM grimm_thread t
+					WHERE t.session_id = $1 AND (t.message_id > $2 OR (t.epoch IS NOT NULL AND (t.epoch > $3 OR (t.epoch = $3 AND t.seq >= $4))))
+					ORDER BY t.at, t.item_id`
+				if reconcile {
+					// On turn end, reconcile every assistant_message from the entire current turn
+					// (since the latest human message), regardless of how many tool/reasoning rows intervened.
+					q = `SELECT to_jsonb(t), t.item_id, t.at, coalesce(t.message_id, 0), coalesce(t.epoch, 0), coalesce(t.seq, 0), t.kind, t.body FROM grimm_thread t
+						WHERE t.session_id = $1 AND (
+							t.message_id > $2
+							OR (t.epoch IS NOT NULL AND (t.epoch > $3 OR (t.epoch = $3 AND t.seq >= $4)))
+							OR (t.kind = 'assistant_message' AND t.at >= coalesce(
+								(SELECT max(h.at) FROM grimm_thread h WHERE h.session_id = $1 AND h.kind = 'human'),
+								'-infinity'::timestamptz
+							))
+						)
+						ORDER BY t.at, t.item_id`
+				}
+				querySeq := lastSeq
+				if lastEpoch > 0 && lastSeq > 0 {
+					querySeq = max(0, lastSeq-grimmThreadRepairLookback)
+				}
+				rows, err := v.pool.Query(ctx, q, id, lastMsg, lastEpoch, querySeq)
+				if err != nil {
+					return err
+				}
+				got, err = scanGrimmThreadRows(rows)
+				if err != nil {
+					return err
+				}
 			}
 			type threadDelta struct {
 				ItemID string `json:"item_id"`
@@ -946,6 +920,9 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 				return nil
 			}
 			payload := map[string]any{"items": items, "reset": first, "more": more}
+			if first && beforeCursor != "" {
+				payload["before"] = beforeCursor
+			}
 			if len(deltas) > 0 {
 				payload["deltas"] = deltas
 			}

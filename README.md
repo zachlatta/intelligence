@@ -2051,8 +2051,14 @@ redeploy or a restart loses nothing.
   workers there are. A worker whose live log is open on a page is `fast` while it is open
   (`watch_agent`, below). Running agents are still copied every 2 seconds as a fallback. A
   worker's live log is its own stream (`GET .../workers/{name}/stream`). Each stream starts with
-  a snapshot (the newest 200 thread items, and whether there are older ones, which the page reads
-  through `/api/sql` a page at a time as it scrolls up). Each event carries an id (the newest
+  a snapshot. The session stream's snapshot is the newest turn-aligned page of the thread (about
+  12 human turns, at most 300 rows, cut at a human message so a turn's "Worked" group and cards
+  never split), whether there are older items, and an opaque `before` cursor. The page reads
+  older pages with `GET /api/grimm/sessions/{id}/thread?before=<cursor>` as it scrolls up, and a
+  link to `#item-<id>` that is not loaded reads `?around=<id>` (the page ending at the item plus
+  the page after it). A reset snapshot while you are scrolled up keeps your place. This scoped
+  read exists alongside `/api/sql` because turn alignment needs a server-side cut; it reads the
+  `grimm_thread` view through the viewer's read-only role. Each event carries an id (the newest
   thread, bus and activity positions), and a reconnect that sends it back (`Last-Event-ID`, or
   `?lastEventId=` when the page reconnects after sleep) gets only what came after; growing
   manager words and reasoning are sent as appended text (`deltas`).
@@ -2721,6 +2727,9 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   decided).
 - `GET /api/grimm/sessions/{id}/stream` and `GET .../workers/{name}/stream`: server-sent events
   (`state`, `thread`, `bus`, `activity`; `worker`, `entries`), rows of the `grimm_*` views.
+- `GET /api/grimm/sessions/{id}/thread?before=<cursor>&limit=<turns>` or `?around=<item_id>`: one
+  turn-aligned page of `grimm_thread` rows (`limit` 1 to 50 turns, default 12; at most 300 rows),
+  `{"items","more","before"}`, plus `"more_after"` for `around` (404 for an unknown item).
 - `POST /api/grimm/agent` (host key, `X-Paseo-Agent-Id`): an `intelligence grimm` command.
 - `GET /hosts`: a collapsible tree of hosts > workspaces (with their project, branch and diff stat) >
   agents (with their status; sub-agents indented),

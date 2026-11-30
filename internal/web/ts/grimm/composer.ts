@@ -3,7 +3,7 @@
 
 import { $, $$, api, el, errMsg, esc } from "./dom";
 import { S, toast } from "./state";
-import { humanText, reconcileOptimistic, scrollBottom, upsertItems } from "./thread";
+import { humanText, jumpToLatest, reconcileOptimistic, scrollBottom, upsertItems } from "./thread";
 import { renderSession } from "./header";
 import { getDeviceID, isPhoneClient, pushState } from "./push";
 import { revokeFileBlobURLs } from "./fileviewer";
@@ -230,6 +230,7 @@ export async function send(): Promise<void> {
   const refocus = document.activeElement === input || document.activeElement === $("#g-send");
   const sentDrafts = drafts.slice();
   const isLocalCmd = !sentDrafts.length && (raw.startsWith("/") || raw.startsWith("@"));
+  if (S.detached) await jumpToLatest();
   input.value = ""; saveTextDraft(""); autosize();
   const clientId = isLocalCmd ? "" : addOptimistic(raw);
   if (sentDrafts.length) { drafts.length = 0; renderDrafts(); }

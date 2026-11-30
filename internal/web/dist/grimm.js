@@ -644,6 +644,9 @@
     gotState: false,
     unseen: 0,
     older: false,
+    beforeCursor: "",
+    detached: false,
+    jumpingToHash: false,
     runs: []
   };
   function workerByName(name) {
@@ -1530,10 +1533,20 @@
   }
   var lastScrollTop = 0;
   var newPillEl = null;
+  function compareThreadItem(a, b) {
+    const xa = a.at || "";
+    const ya = b.at || "";
+    return xa < ya ? -1 : xa > ya ? 1 : a.item_id < b.item_id ? -1 : a.item_id > b.item_id ? 1 : 0;
+  }
   function syncNewPill() {
     const p = newPillEl || $("#g-new-pill");
     if (!p)
       return;
+    if (S.detached) {
+      p.hidden = false;
+      p.textContent = S.unseen > 0 ? `↓ Jump to latest (${S.unseen} new)` : "↓ Jump to latest";
+      return;
+    }
     p.hidden = S.pinned || S.unseen <= 0;
     if (!p.hidden)
       p.textContent = `↓ ${S.unseen} new`;
@@ -1551,11 +1564,21 @@
   function finishInitialPin() {
     if (S.ready || !S.gotThread || !S.gotState)
       return;
+    const h = typeof location !== "undefined" && location.hash || "";
+    if (h.startsWith("#item-") && jumpedHash !== h) {
+      if (scrollToHashTarget()) {
+        S.ready = true;
+        S.pinned = false;
+        $("#g-thread")?.classList.remove("g-loading");
+        return;
+      }
+      if (fetchedHash !== h) {
+        jumpToHashTarget();
+        return;
+      }
+    }
     S.ready = true;
-    if (scrollToHashTarget())
-      S.pinned = false;
-    else
-      pinToBottom();
+    pinToBottom();
     $("#g-thread")?.classList.remove("g-loading");
   }
   function nearBottom() {
@@ -1905,9 +1928,9 @@
       prevNode = node;
     }
   }
-  function upsertItems(items, reset) {
+  function upsertItems(items, reset, preservePlace) {
     const list = items || [];
-    const stick = reset || nearBottom() && !loadingOlder;
+    const stick = !preservePlace && (reset || nearBottom() && !loadingOlder);
     const box = $("#g-items");
     if (!box)
       return;
@@ -1948,13 +1971,11 @@
       S.order.sort((a, b) => {
         const x = S.items.get(a);
         const y = S.items.get(b);
-        const xa = x?.at || "";
-        const ya = y?.at || "";
-        return xa < ya ? -1 : xa > ya ? 1 : a < b ? -1 : a > b ? 1 : 0;
+        return compareThreadItem({ at: x?.at, item_id: a }, { at: y?.at, item_id: b });
       });
     }
     const { mergedAttachIds, byMsg } = reconcileWorkflowAttachments();
-    if (!reset && !loadingOlder && S.ready && !S.pinned && addedIds.length) {
+    if (!reset && !preservePlace && !loadingOlder && S.ready && !S.pinned && addedIds.length) {
       const freshCount = addedIds.filter((id) => !mergedAttachIds.has(id) && chatShows(S.items.get(id))).length;
       if (freshCount > 0) {
         S.unseen += freshCount;
@@ -2017,9 +2038,41 @@
     const emptyEl = $("#g-empty");
     if (emptyEl)
       emptyEl.hidden = S.items.size > 0;
-    if (S.ready && !scrollToHashTarget() && stick)
+    if (S.ready && !preservePlace && !scrollToHashTarget() && stick)
       scrollBottom(true);
     fleetThreadItems(list);
+  }
+  function applyResetKeepingPlace(kept, incoming, prevIds) {
+    const keepIds = new Set(S.optimistic.keys());
+    for (const it of kept)
+      keepIds.add(it.item_id);
+    for (const it of incoming)
+      keepIds.add(it.item_id);
+    for (const id of [...S.items.keys()]) {
+      if (keepIds.has(id))
+        continue;
+      const t = S.mdTimers.get(id);
+      if (t) {
+        clearTimeout(t);
+        S.mdTimers.delete(id);
+      }
+      S.mdParsedText.delete(id);
+      S.mdLastAt.delete(id);
+      S.items.delete(id);
+      const n = S.nodes.get(id);
+      if (n) {
+        n.remove();
+        S.nodes.delete(id);
+      }
+    }
+    S.order = S.order.filter((id) => keepIds.has(id));
+    upsertItems(incoming, false, true);
+    const { mergedAttachIds } = reconcileWorkflowAttachments();
+    const freshCount = incoming.filter((it) => !prevIds.has(it.item_id) && !mergedAttachIds.has(it.item_id) && chatShows(it)).length;
+    if (freshCount > 0) {
+      S.unseen += freshCount;
+      syncNewPill();
+    }
   }
   function chatShows(it) {
     if (!it)
@@ -2070,13 +2123,84 @@
       }
     }
   }
+  async function fetchThreadPage(params) {
+    const parts = [];
+    if (params?.before)
+      parts.push(`before=${encodeURIComponent(params.before)}`);
+    if (params?.around)
+      parts.push(`around=${encodeURIComponent(params.around)}`);
+    if (params?.limit)
+      parts.push(`limit=${encodeURIComponent(String(params.limit))}`);
+    const suffix = parts.length ? `?${parts.join("&")}` : "";
+    const res = await fetch(`/api/grimm/sessions/${encodeURIComponent(S.id)}/thread${suffix}`, {
+      headers: { Accept: "application/json" }
+    });
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try {
+        const errBody = await res.json();
+        if (errBody?.error || errBody?.message)
+          msg = String(errBody.error || errBody.message);
+      } catch {}
+      throw new Error(msg);
+    }
+    return await res.json();
+  }
+  function captureThreadAnchor() {
+    const t = $("#g-thread");
+    if (!t)
+      return null;
+    const box = $("#g-items");
+    const hasRect = typeof t.getBoundingClientRect === "function";
+    const tTop = hasRect ? t.getBoundingClientRect().top : 0;
+    let anchor = null;
+    if (hasRect && box) {
+      for (const ch of box.children) {
+        if (ch.getBoundingClientRect().bottom > tTop) {
+          anchor = ch;
+          break;
+        }
+      }
+      if (!anchor)
+        anchor = box.firstElementChild;
+    }
+    const anchorEl = anchor;
+    return {
+      anchor,
+      anchorId: anchorEl?.dataset?.id || "",
+      anchorWorkedKey: anchorEl?.dataset?.workedKey || "",
+      anchorOffset: anchor ? anchor.getBoundingClientRect().top - tTop : 0,
+      tTop,
+      fromBottom: t.scrollHeight - t.scrollTop
+    };
+  }
+  function restoreThreadAnchor(snap, fallbackFromBottom) {
+    const t = $("#g-thread");
+    if (!t || !snap)
+      return;
+    let target = snap.anchor && snap.anchor.isConnected ? snap.anchor : null;
+    if (!target) {
+      const box = $("#g-items");
+      if (box) {
+        for (const ch of box.children) {
+          const node = ch;
+          if (snap.anchorId && node.dataset?.id === snap.anchorId || snap.anchorWorkedKey && node.dataset?.workedKey === snap.anchorWorkedKey) {
+            target = ch;
+            break;
+          }
+        }
+      }
+    }
+    if (target && typeof target.getBoundingClientRect === "function") {
+      t.scrollTop += target.getBoundingClientRect().top - snap.tTop - snap.anchorOffset;
+    } else if (fallbackFromBottom) {
+      t.scrollTop = t.scrollHeight - snap.fromBottom;
+    }
+    lastScrollTop = t.scrollTop;
+  }
   var loadingOlder = false;
   async function loadOlder() {
-    if (loadingOlder || !S.older || !S.order.length || !root)
-      return;
-    const oldestId = S.order[0];
-    const oldest = oldestId ? S.items.get(oldestId) : undefined;
-    if (!oldest || !/^[mt][0-9.]+$/.test(oldest.item_id) || !/^[0-9T:.+\- Z]+$/.test(oldest.at || ""))
+    if (loadingOlder || !S.older || !S.beforeCursor || !S.id)
       return;
     loadingOlder = true;
     const btn = $("#g-older");
@@ -2085,38 +2209,16 @@
       btn.textContent = "Loading…";
     }
     try {
-      const q = (root.dataset.olderSql || "").replace(":session", sqlText(S.id)).replace(":at", sqlText(oldest.at)).replace(":item", sqlText(oldest.item_id));
-      const rows = await sql(q);
-      const t = $("#g-thread");
-      const box = $("#g-items");
-      const hasRect = !!(t && typeof t.getBoundingClientRect === "function");
-      const tTop = hasRect && t ? t.getBoundingClientRect().top : 0;
-      let anchor = null;
-      if (hasRect && box) {
-        for (const ch of box.children) {
-          if (ch.getBoundingClientRect().bottom > tTop) {
-            anchor = ch;
-            break;
-          }
-        }
-        if (!anchor)
-          anchor = box.firstElementChild;
-      }
-      const anchorOffset = anchor ? anchor.getBoundingClientRect().top - tTop : 0;
-      const fromBottom = t ? t.scrollHeight - t.scrollTop : 0;
-      S.older = rows.length >= 200;
+      const data = await fetchThreadPage({ before: S.beforeCursor });
+      const items = data.items || [];
+      const snap = captureThreadAnchor();
+      S.older = !!data.more;
+      S.beforeCursor = data.before || "";
       if (btn)
         btn.hidden = !S.older;
-      if (rows.length)
-        upsertItems(rows.map((r) => r[0]), false);
-      if (t) {
-        if (anchor && anchor.isConnected) {
-          t.scrollTop += anchor.getBoundingClientRect().top - tTop - anchorOffset;
-        } else if (rows.length) {
-          t.scrollTop = t.scrollHeight - fromBottom;
-        }
-        lastScrollTop = t.scrollTop;
-      }
+      if (items.length)
+        upsertItems(items, false);
+      restoreThreadAnchor(snap, items.length > 0);
     } catch (e) {
       toast("Could not load older messages: " + errMsg(e), true);
     } finally {
@@ -2128,10 +2230,35 @@
       }
     }
   }
+  var jumpingToLatest = false;
+  async function jumpToLatest() {
+    if (!S.detached) {
+      pinToBottom();
+      return;
+    }
+    if (jumpingToLatest || !S.id)
+      return;
+    jumpingToLatest = true;
+    try {
+      const data = await fetchThreadPage();
+      S.detached = false;
+      S.older = !!data.more;
+      S.beforeCursor = data.before || "";
+      const btn = $("#g-older");
+      if (btn)
+        btn.hidden = !S.older;
+      upsertItems(data.items || [], true);
+      pinToBottom();
+    } catch (e) {
+      toast("Could not load latest messages: " + errMsg(e), true);
+    } finally {
+      jumpingToLatest = false;
+    }
+  }
   var reconcileInFlight = false;
   var reconcileQueued = false;
   async function reconcileThread() {
-    if (!S.id)
+    if (!S.id || S.detached)
       return;
     if (reconcileInFlight) {
       reconcileQueued = true;
@@ -2163,6 +2290,18 @@
       }
     }
   }
+  function focusHashNode(node, h) {
+    const grp = typeof node.closest === "function" ? node.closest("details.g-worked") : null;
+    if (grp && !grp.open)
+      grp.open = true;
+    jumpedHash = h;
+    S.pinned = false;
+    requestAnimationFrame(() => {
+      node.scrollIntoView({ block: "center" });
+      node.classList.add("g-jump-highlight");
+      setTimeout(() => node.classList.remove("g-jump-highlight"), 2500);
+    });
+  }
   function scrollToHashTarget() {
     const h = typeof location !== "undefined" && location.hash || "";
     if (!h.startsWith("#item-") || jumpedHash === h)
@@ -2171,19 +2310,73 @@
     const node = S.nodes.get(targetId);
     if (!node)
       return false;
-    jumpedHash = h;
-    requestAnimationFrame(() => {
-      node.scrollIntoView({ block: "center" });
-      node.classList.add("g-jump-highlight");
-      setTimeout(() => node.classList.remove("g-jump-highlight"), 2500);
-    });
+    focusHashNode(node, h);
     return true;
   }
+  async function jumpToHashTarget() {
+    const h = typeof location !== "undefined" && location.hash || "";
+    if (!h.startsWith("#item-") || jumpedHash === h)
+      return false;
+    if (scrollToHashTarget())
+      return true;
+    if (S.jumpingToHash || fetchedHash === h || !S.id)
+      return false;
+    const targetId = decodeURIComponent(h.slice("#item-".length));
+    fetchedHash = h;
+    S.jumpingToHash = true;
+    try {
+      const data = await fetchThreadPage({ around: targetId });
+      const items = data.items || [];
+      const contiguous = !data.more_after || S.items.size === 0 || items.some((it) => S.items.has(it.item_id));
+      if (contiguous) {
+        S.detached = false;
+        const curOldestId = S.order[0];
+        const curOldest = curOldestId ? S.items.get(curOldestId) : undefined;
+        if (items.length && (!curOldest || compareThreadItem(items[0], curOldest) <= 0)) {
+          S.older = !!data.more;
+          S.beforeCursor = data.before || "";
+        }
+        if (items.length)
+          upsertItems(items, false, true);
+      } else {
+        S.detached = true;
+        S.unseen = 0;
+        S.older = !!data.more;
+        S.beforeCursor = data.before || "";
+        upsertItems(items, true, true);
+      }
+      const olderBtn = $("#g-older");
+      if (olderBtn)
+        olderBtn.hidden = !S.older;
+      S.pinned = false;
+      syncNewPill();
+      const node = S.nodes.get(targetId);
+      if (node)
+        focusHashNode(node, h);
+      if (!S.ready) {
+        S.ready = true;
+        $("#g-thread")?.classList.remove("g-loading");
+      }
+      return Boolean(node);
+    } catch {
+      if (!S.ready) {
+        S.ready = true;
+        pinToBottom();
+        $("#g-thread")?.classList.remove("g-loading");
+      }
+      return false;
+    } finally {
+      S.jumpingToHash = false;
+    }
+  }
   var jumpedHash = "";
+  var fetchedHash = "";
   if (typeof window !== "undefined" && window.addEventListener) {
     window.addEventListener("hashchange", () => {
       jumpedHash = "";
-      scrollToHashTarget();
+      fetchedHash = "";
+      if (!scrollToHashTarget())
+        jumpToHashTarget();
     });
   }
   function bindThread() {
@@ -2201,7 +2394,9 @@
       newPillEl.type = "button";
       newPillEl.hidden = true;
       newPillEl.setAttribute("aria-live", "polite");
-      newPillEl.addEventListener("click", pinToBottom);
+      newPillEl.addEventListener("click", () => {
+        jumpToLatest();
+      });
       if (typeof thread.append === "function")
         thread.append(newPillEl);
       olderBtn?.addEventListener("click", () => {
@@ -2216,7 +2411,7 @@
         const dist = thread.scrollHeight - cur - thread.clientHeight;
         if (cur < lastScrollTop && dist > 40) {
           S.pinned = false;
-        } else if (!S.pinned && dist <= 40) {
+        } else if (!S.detached && !S.pinned && dist <= 40) {
           S.pinned = true;
           S.unseen = 0;
           syncNewPill();
@@ -4318,6 +4513,8 @@ ${d.text}`))
     const refocus = document.activeElement === input || document.activeElement === $("#g-send");
     const sentDrafts = drafts.slice();
     const isLocalCmd = !sentDrafts.length && (raw.startsWith("/") || raw.startsWith("@"));
+    if (S.detached)
+      await jumpToLatest();
     input.value = "";
     saveTextDraft("");
     autosize();
@@ -4904,13 +5101,49 @@ ${d.text}`))
     es.addEventListener("thread", (e) => {
       track(e);
       const d = JSON.parse(e.data);
+      if (S.detached) {
+        if (!d.reset && d.items && d.items.length) {
+          S.unseen += d.items.length;
+          syncNewPill();
+        }
+        S.gotThread = true;
+        finishInitialPin();
+        return;
+      }
       if (d.items && d.items.length || d.reset) {
-        upsertItems(d.items || [], d.reset);
-        if (d.reset) {
-          S.older = !!d.more;
-          const olderBtn = $("#g-older");
-          if (olderBtn)
-            olderBtn.hidden = !S.older;
+        if (d.reset && S.ready && !S.pinned && S.items.size > 0) {
+          const incoming = d.items || [];
+          const snap = captureThreadAnchor();
+          const prevIds = new Set(S.items.keys());
+          const earliest = incoming.length ? incoming.reduce((min, cur) => compareThreadItem(cur, min) < 0 ? cur : min, incoming[0]) : null;
+          const kept = [];
+          if (earliest) {
+            for (const id of S.order) {
+              if (S.optimistic.has(id))
+                continue;
+              const it = S.items.get(id);
+              if (it && compareThreadItem(it, earliest) < 0)
+                kept.push(it);
+            }
+          }
+          if (kept.length === 0) {
+            S.older = !!d.more;
+            S.beforeCursor = d.before || "";
+            const olderBtn = $("#g-older");
+            if (olderBtn)
+              olderBtn.hidden = !S.older;
+          }
+          applyResetKeepingPlace(kept, incoming, prevIds);
+          restoreThreadAnchor(snap, true);
+        } else {
+          upsertItems(d.items || [], d.reset);
+          if (d.reset) {
+            S.older = !!d.more;
+            S.beforeCursor = d.before || "";
+            const olderBtn = $("#g-older");
+            if (olderBtn)
+              olderBtn.hidden = !S.older;
+          }
         }
       }
       if (d.deltas && d.deltas.length) {

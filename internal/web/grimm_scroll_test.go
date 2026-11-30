@@ -2,6 +2,7 @@ package web
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -74,6 +75,14 @@ func TestGrimmScrollBrowser(t *testing.T) {
 		id, acct, base); err != nil {
 		t.Fatalf("seed rows: %v", err)
 	}
+	// The browser script deep-links to the tenth row, far above the first page.
+	var deepMsgID int64
+	if err := d.Owner.QueryRow(t.Context(),
+		`SELECT id FROM grimm_messages WHERE session_id = $1 AND channel = 'thread' AND created_at = $2 + interval '10 minutes'`,
+		id, base).Scan(&deepMsgID); err != nil {
+		t.Fatalf("find deep-link row: %v", err)
+	}
+	deepItemID := fmt.Sprintf("m%d", deepMsgID)
 
 	// Wrap handler to expose a test-only POST /_test/push-msg endpoint that inserts a new thread message and wakes SSE.
 	mux := http.NewServeMux()
@@ -100,7 +109,7 @@ func TestGrimmScrollBrowser(t *testing.T) {
 	if outDir == "" {
 		outDir = t.TempDir()
 	}
-	cmd := exec.CommandContext(t.Context(), "uv", "run", "--with", "playwright", "python", script, srv.URL+"/grimm/"+id, c.Name, c.Value, outDir, srv.URL+"/_test/push-msg")
+	cmd := exec.CommandContext(t.Context(), "uv", "run", "--with", "playwright", "python", script, srv.URL+"/grimm/"+id, c.Name, c.Value, outDir, srv.URL+"/_test/push-msg", deepItemID)
 	cmd.Env = os.Environ()
 	b, err := cmd.CombinedOutput()
 	if err != nil {

@@ -7,7 +7,7 @@ import { grimmPageHTML, loadGrimm, sessionStream } from "./testutil/grimm.ts";
 describe("grimm.js session controls", () => {
   test("the End session dialog counts only live workers", async () => {
     const { dom } = loadGrimm(
-      grimmPageHTML({ dataset: { session: "sess-1", status: "active", capLimit: "100", olderSql: "" } }),
+      grimmPageHTML({ dataset: { session: "sess-1", status: "active", capLimit: "100" } }),
       { url: "https://intelligence.test/grimm/sess-1" },
     );
     try {

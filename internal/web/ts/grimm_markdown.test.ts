@@ -55,7 +55,7 @@ describe("grimm.js markdown and thread", () => {
 
   test("an empty first thread event does not throw", async () => {
     // Regression: a new session's first SSE thread event has items: null (or omits them).
-    const { dom } = loadGrimm(grimmPageHTML({ dataset: { session: "sess-1", capLimit: "100", olderSql: "" } }));
+    const { dom } = loadGrimm(grimmPageHTML({ dataset: { session: "sess-1", capLimit: "100" } }));
     try {
       const es = sessionStream();
       expect(es.listeners.get("thread")?.length ?? 0).toBeGreaterThan(0);

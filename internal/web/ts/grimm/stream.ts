@@ -3,7 +3,7 @@
 
 import { $ } from "./dom";
 import { S, knownNames, managerWorking } from "./state";
-import { applyDeltas, finishInitialPin, flushAllMarkdown, reconcileThread, rerenderNamedItems, upsertItems } from "./thread";
+import { applyDeltas, applyResetKeepingPlace, captureThreadAnchor, compareThreadItem, finishInitialPin, flushAllMarkdown, reconcileThread, rerenderNamedItems, restoreThreadAnchor, syncNewPill, upsertItems } from "./thread";
 import { renderSession } from "./header";
 import { renderTeam } from "./team";
 import { renderDirectives, renderQuota } from "./panels";
@@ -92,13 +92,49 @@ export function connect(resumeId?: string): void {
       deltas?: GrimmThreadDelta[];
       reset?: boolean;
       more?: boolean;
+      before?: string;
     };
+    if (S.detached) {
+      if (!d.reset && d.items && d.items.length) {
+        S.unseen += d.items.length;
+        syncNewPill();
+      }
+      S.gotThread = true;
+      finishInitialPin();
+      return;
+    }
     if ((d.items && d.items.length) || d.reset) {
-      upsertItems(d.items || [], d.reset);
-      if (d.reset) {
-        S.older = !!d.more;
-        const olderBtn = $("#g-older");
-        if (olderBtn) olderBtn.hidden = !S.older;
+      if (d.reset && S.ready && !S.pinned && S.items.size > 0) {
+        const incoming = d.items || [];
+        const snap = captureThreadAnchor();
+        const prevIds = new Set(S.items.keys());
+        const earliest = incoming.length
+          ? incoming.reduce((min, cur) => (compareThreadItem(cur, min) < 0 ? cur : min), incoming[0]!)
+          : null;
+        const kept: GrimmThreadItem[] = [];
+        if (earliest) {
+          for (const id of S.order) {
+            if (S.optimistic.has(id)) continue;
+            const it = S.items.get(id);
+            if (it && compareThreadItem(it, earliest) < 0) kept.push(it);
+          }
+        }
+        if (kept.length === 0) {
+          S.older = !!d.more;
+          S.beforeCursor = d.before || "";
+          const olderBtn = $("#g-older");
+          if (olderBtn) olderBtn.hidden = !S.older;
+        }
+        applyResetKeepingPlace(kept, incoming, prevIds);
+        restoreThreadAnchor(snap, true);
+      } else {
+        upsertItems(d.items || [], d.reset);
+        if (d.reset) {
+          S.older = !!d.more;
+          S.beforeCursor = d.before || "";
+          const olderBtn = $("#g-older");
+          if (olderBtn) olderBtn.hidden = !S.older;
+        }
       }
     }
     if (d.deltas && d.deltas.length) {

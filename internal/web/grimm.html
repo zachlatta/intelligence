@@ -85,7 +85,7 @@
   </div>
 </header>
 {{template "proposalsbadgejs"}}
-<div id="grimm" class="grimm" data-session="{{.Session}}" data-status="{{.CurrentStatus}}" data-tab="chat" data-cap-limit="{{.CapLimit}}" data-older-sql="{{.OlderSQL}}" data-secrets-configured="{{if .SecretsConfigured}}true{{else}}false{{end}}" data-vapid="{{.VAPIDPublicKey}}" data-phone-notify="{{if .GrimmPhoneNotifications}}true{{else}}false{{end}}">
+<div id="grimm" class="grimm" data-session="{{.Session}}" data-status="{{.CurrentStatus}}" data-tab="chat" data-cap-limit="{{.CapLimit}}" data-secrets-configured="{{if .SecretsConfigured}}true{{else}}false{{end}}" data-vapid="{{.VAPIDPublicKey}}" data-phone-notify="{{if .GrimmPhoneNotifications}}true{{else}}false{{end}}">
 
   <nav class="g-tabs" id="g-tabs" aria-label="Grimm panels" role="tablist">
     <button type="button" role="tab" data-tab="needs" aria-selected="false">Needs you <span class="g-count g-needs-count" id="g-needs-count" hidden></span></button>

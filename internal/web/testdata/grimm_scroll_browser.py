@@ -12,10 +12,13 @@ except Exception as exc:
     sys.exit(77)
 
 url, cookie_name, cookie_val, out_dir, push_url = sys.argv[1:6]
+deep_item_id = sys.argv[6] if len(sys.argv) > 6 else ""
 os.makedirs(out_dir, exist_ok=True)
 parsed = urlparse(url)
 
 older_sql_calls = 0
+thread_api_calls = 0
+around_api_calls = 0
 
 
 def find_cached_chromium():
@@ -57,19 +60,24 @@ with sync_playwright() as p:
     page = ctx.new_page()
 
     def on_request(req):
-        global older_sql_calls
+        global older_sql_calls, thread_api_calls, around_api_calls
         if req.url.endswith("/api/sql") and req.post_data and "grimm_thread" in req.post_data:
             older_sql_calls += 1
+        if "/api/grimm/sessions/" in req.url and "/thread" in req.url:
+            if "around=" in req.url:
+                around_api_calls += 1
+            elif "before=" in req.url:
+                thread_api_calls += 1
 
     page.on("request", on_request)
 
-    # 1. Cold load at Pixel width (412x915) on 359-row session
+    # 1. Cold load at Pixel width (412x915) on 359-row session (12 human turns -> 23 rows: 337..359)
     page.goto(url, wait_until="domcontentloaded")
     page.wait_for_function(
         """() => {
             const t = document.querySelector('#g-thread');
             const items = document.querySelectorAll('#g-items > *');
-            return t && !t.classList.contains('g-loading') && items.length >= 200;
+            return t && !t.classList.contains('g-loading') && items.length >= 20;
         }""",
         timeout=15000,
     )
@@ -78,6 +86,7 @@ with sync_playwright() as p:
     state1 = page.evaluate("""() => {
         const t = document.querySelector('#g-thread');
         const items = document.querySelectorAll('#g-items > *');
+        const first = items[0];
         const last = items[items.length - 1];
         const tRect = t.getBoundingClientRect();
         const lRect = last.getBoundingClientRect();
@@ -87,20 +96,23 @@ with sync_playwright() as p:
             scrollHeight: t.scrollHeight,
             clientHeight: t.clientHeight,
             distFromBottom: t.scrollHeight - t.scrollTop - t.clientHeight,
+            firstText: first.textContent,
             lastText: last.textContent,
             lastVisible: lRect.bottom <= tRect.bottom + 4 && lRect.top >= tRect.top - 4,
             scrollBehavior: getComputedStyle(t).scrollBehavior,
             overflowAnchor: getComputedStyle(t).overflowAnchor,
         };
     }""")
-    print("COLD LOAD:", state1, "older_sql_calls:", older_sql_calls)
-    assert state1["count"] == 200, f"expected 200 initial rows, got {state1['count']}"
+    print("COLD LOAD:", state1, "older_sql_calls:", older_sql_calls, "thread_api_calls:", thread_api_calls)
+    assert state1["count"] == 23, f"expected 23 initial turn-aligned rows (12 human turns), got {state1['count']}"
+    assert "Row 337" in state1["firstText"], f"first row not turn-aligned Row 337: {state1['firstText']}"
     assert state1["distFromBottom"] <= 2, f"not at bottom on cold load: dist={state1['distFromBottom']}"
     assert "Row 359" in state1["lastText"], f"newest row not last: {state1['lastText']}"
     assert state1["lastVisible"], "newest row not visible in viewport"
     assert state1["scrollBehavior"] == "auto", f"scroll-behavior still {state1['scrollBehavior']}"
     assert state1["overflowAnchor"] != "none", f"overflow-anchor must not be none: {state1['overflowAnchor']}"
-    assert older_sql_calls == 0, f"loadOlder fired on cold load! count={older_sql_calls}"
+    assert older_sql_calls == 0, f"retired /api/sql pagination fired! count={older_sql_calls}"
+    assert thread_api_calls == 0, f"loadOlder fired on cold load! count={thread_api_calls}"
     page.screenshot(path=os.path.join(out_dir, "pixel-cold-load.png"))
 
     # 2. Simulate workflow card attaching + async image loading (>350px growth at bottom)
@@ -135,7 +147,7 @@ with sync_playwright() as p:
     # 3. Scroll up to mid-thread -> unpins; grow content ABOVE viewport and verify drift < 2px
     page.evaluate("""() => {
         const t = document.querySelector('#g-thread');
-        t.scrollTop = Math.max(0, t.scrollTop - 1200);
+        t.scrollTop = Math.max(250, t.scrollTop - 600);
     }""")
     page.wait_for_timeout(150)
 
@@ -172,13 +184,13 @@ with sync_playwright() as p:
     print("ABOVE-VIEWPORT GROWTH (+80px):", "before=", above_before, "after=", above_after, "drift_px=", above_drift)
     assert above_drift < 2.0, f"visible item jumped when content grew above viewport! drift={above_drift}px"
 
-    # 4. Scroll near top -> triggers IntersectionObserver loadOlder without a jump
+    # 4. Scroll near top -> triggers IntersectionObserver loadOlder via /thread API without a jump
     page.evaluate("""() => {
         const t = document.querySelector('#g-thread');
         t.scrollTop = 200;
     }""")
     page.wait_for_timeout(100)
-    assert older_sql_calls == 0, f"loadOlder fired too early at scrollTop=200: {older_sql_calls}"
+    assert thread_api_calls == 0, f"loadOlder fired too early at scrollTop=200: {thread_api_calls}"
 
     anchor_at_trigger = page.evaluate("""() => {
         const t = document.querySelector('#g-thread');
@@ -192,7 +204,7 @@ with sync_playwright() as p:
         return { id: anchor.dataset.id, top: anchor.getBoundingClientRect().top - tTop };
     }""")
     page.wait_for_function(
-        "() => document.querySelectorAll('#g-items > *').length === 359",
+        "() => document.querySelectorAll('#g-items > *').length === 47",
         timeout=15000,
     )
     page.wait_for_timeout(200)
@@ -207,9 +219,10 @@ with sync_playwright() as p:
         };
     }""", anchor_at_trigger["id"])
     drift = abs(anchor_after["top"] - anchor_at_trigger["top"])
-    print("LOAD OLDER:", "calls=", older_sql_calls, "before=", anchor_at_trigger, "after=", anchor_after, "drift_px=", drift)
-    assert older_sql_calls == 1, f"expected 1 loadOlder call, got {older_sql_calls}"
-    assert anchor_after["count"] == 359, f"expected 359 rows after loadOlder, got {anchor_after['count']}"
+    print("LOAD OLDER:", "calls=", thread_api_calls, "before=", anchor_at_trigger, "after=", anchor_after, "drift_px=", drift)
+    assert thread_api_calls == 1, f"expected 1 loadOlder thread API call, got {thread_api_calls}"
+    assert older_sql_calls == 0, f"expected 0 /api/sql pagination calls, got {older_sql_calls}"
+    assert anchor_after["count"] == 47, f"expected 47 rows (24 human turns) after loadOlder, got {anchor_after['count']}"
     assert drift < 2.0, f"scroll jumped on prepend! drift={drift}px"
     page.screenshot(path=os.path.join(out_dir, "pixel-scrolled-up.png"))
 
@@ -254,6 +267,30 @@ with sync_playwright() as p:
     assert state6["pillHidden"], "pill did not hide after click"
     assert state6["distFromBottom"] <= 2, f"did not jump to bottom on pill click: dist={state6['distFromBottom']}"
     assert "Live message 361" in state6["lastText"], f"newest live message not at bottom: {state6['lastText']}"
+
+    # 7. Deep link to unloaded early item -> fetches ?around=, shows '↓ Jump to latest', clicking jumps back.
+    if deep_item_id:
+        page.evaluate(f"() => {{ location.hash = '#item-{deep_item_id}'; }}")
+        page.wait_for_function(
+            f"""() => {{
+                const el = document.querySelector('#g-items [data-id="{deep_item_id}"]');
+                const p = document.querySelector('#g-new-pill');
+                return Boolean(el) && p && !p.hidden && p.textContent.includes('Jump to latest');
+            }}""",
+            timeout=10000,
+        )
+        print("DEEP LINK:", "around_api_calls=", around_api_calls)
+        assert around_api_calls == 1, f"expected 1 around fetch, got {around_api_calls}"
+        page.click("#g-new-pill")
+        page.wait_for_function(
+            """() => {
+                const items = document.querySelectorAll('#g-items > *');
+                const last = items[items.length - 1];
+                const p = document.querySelector('#g-new-pill');
+                return last && last.textContent.includes('Live message 361') && p && p.hidden;
+            }""",
+            timeout=10000,
+        )
 
     browser.close()
     print("ALL PIXEL HEADLESS CHECKS PASSED!")

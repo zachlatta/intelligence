@@ -27,7 +27,7 @@ const PAGE = `<body class="grimm-body">
   <button id="g-cap"><b id="g-cap-live"></b>/<b id="g-cap-max"></b></button>
   <span id="g-pill"><span id="g-pill-label"></span><span id="g-model"></span></span>
   <button id="g-bar-toggle"></button><div id="g-more-pop" hidden></div></header>
-<div id="grimm" class="grimm" data-session="${SESSION}" data-status="active" data-tab="chat" data-cap-limit="100" data-older-sql="">
+<div id="grimm" class="grimm" data-session="${SESSION}" data-status="active" data-tab="chat" data-cap-limit="100">
   <nav class="g-tabs" id="g-tabs">
     <button type="button" data-tab="needs">Needs you <span id="g-needs-count" hidden></span></button>
     <button type="button" data-tab="fleet">Fleet <span id="g-fleet-count" hidden></span></button>

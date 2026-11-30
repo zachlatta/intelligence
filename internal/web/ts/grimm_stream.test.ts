@@ -7,7 +7,7 @@ describe("grimm.js session stream", () => {
   test("reconnects with the last event ID after a deploy's 502 closes the stream", async () => {
     const timers: { fn: () => void; ms: number }[] = [];
     const { dom } = loadGrimm(
-      grimmPageHTML({ dataset: { session: "sess-1", capLimit: "100", olderSql: "" }, omit: ["g-new"], extra: `<header class="g-bar"></header>` }),
+      grimmPageHTML({ dataset: { session: "sess-1", capLimit: "100" }, omit: ["g-new"], extra: `<header class="g-bar"></header>` }),
       {
         url: "https://intelligence.test/grimm/sess-1",
         globals: {
@@ -41,7 +41,7 @@ describe("grimm.js session stream", () => {
   });
 
   test("live reasoning, optimistic sends, going idle, deltas and reconnecting on return", async () => {
-    const { dom } = loadGrimm(grimmPageHTML({ dataset: { session: "sess-1", capLimit: "100", olderSql: "" } }), {
+    const { dom } = loadGrimm(grimmPageHTML({ dataset: { session: "sess-1", capLimit: "100" } }), {
       fetch: () => new Promise(() => {}), // the message POST stays pending
       globals: { setTimeout: (fn: () => void) => { fn(); return 0; }, clearTimeout: () => {} },
     });
@@ -113,7 +113,7 @@ describe("grimm.js session stream", () => {
       [{ item_id: "t1.14", at: "2026-01-01T00:00:03Z", kind: "assistant_message", body: fullReply }],
     ];
     let sqlCalls = 0;
-    const { dom } = loadGrimm(grimmPageHTML({ dataset: { session: "sess-1", capLimit: "100", olderSql: "" } }), {
+    const { dom } = loadGrimm(grimmPageHTML({ dataset: { session: "sess-1", capLimit: "100" } }), {
       url: "https://intelligence.test/grimm/sess-1",
       fetch: async (url: string) => {
         if (url === "/api/sql") {
@@ -217,7 +217,7 @@ describe("grimm.js session stream", () => {
       return items;
     };
     const fullTurn = buildTurn(false);
-    const { dom } = loadGrimm(grimmPageHTML({ dataset: { session: "sess-long", capLimit: "100", olderSql: "" } }), {
+    const { dom } = loadGrimm(grimmPageHTML({ dataset: { session: "sess-long", capLimit: "100" } }), {
       url: "https://intelligence.test/grimm/sess-long",
       fetch: async (url: string, opts: { body: string }) => {
         if (url === "/api/sql") {
