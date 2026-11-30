@@ -18,6 +18,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/email"
 	"github.com/zachlatta/intelligence/internal/secretbox"
 	"github.com/zachlatta/intelligence/internal/timing"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // testServer is a server on a test database, with that database's account signed in: get and
@@ -297,6 +298,48 @@ func TestNewStartsAndStopsBackgroundWorkers(t *testing.T) {
 	// Brief yield so background Run goroutines enter their loops before cancellation.
 	time.Sleep(25 * time.Millisecond)
 	cancel()
+}
+
+func TestWorkflowReconcilersHandleCanceledContext(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	e := workflow.NewEngine(d.Owner, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := e.ReconcileModelWaits(ctx); err == nil {
+		t.Error("ReconcileModelWaits with canceled ctx: want error")
+	}
+	if err := e.RecoverInterruptions(ctx); err == nil {
+		t.Error("RecoverInterruptions with canceled ctx: want error")
+	}
+	if err := e.StartQueued(ctx); err == nil {
+		t.Error("StartQueued with canceled ctx: want error")
+	}
+	if err := e.RetryStarts(ctx); err == nil {
+		t.Error("RetryStarts with canceled ctx: want error")
+	}
+	if err := e.ReconcileStalls(ctx); err == nil {
+		t.Error("ReconcileStalls with canceled ctx: want error")
+	}
+
+	// Closed pool exercises RunQueue/RunModelQuotaWatcher/RunStartRetries/RunStallWatchdog/RunInterruptionRecovery
+	// non-canceled error logging on startup before context cancellation.
+	closed := dbtest.Pool(t, d)
+	closed.Close()
+	eClosed := workflow.NewEngine(closed, nil)
+	rctx, rcancel := context.WithTimeout(t.Context(), 15*time.Millisecond)
+	defer rcancel()
+	var wg sync.WaitGroup
+	for _, fn := range []func(context.Context){
+		func(c context.Context) { eClosed.RunQueue(c, 5*time.Millisecond) },
+		eClosed.RunStartRetries,
+		eClosed.RunStallWatchdog,
+		eClosed.RunInterruptionRecovery,
+		eClosed.RunModelQuotaWatcher,
+	} {
+		wg.Go(func() { fn(rctx) })
+	}
+	wg.Wait()
 }
 
 func keyOf(t *testing.T, h http.Handler, host string) string {
