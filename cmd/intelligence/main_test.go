@@ -304,7 +304,7 @@ func TestServerConfigReadsTheWorkflowQueueLimits(t *testing.T) {
 		t.Fatalf("default limits = %+v, %v", c.QueueLimits, err)
 	}
 	set := map[string]string{"WORKFLOW_QUEUE_CPU_PCT": "70", "WORKFLOW_QUEUE_MEM_PCT": "off", "WORKFLOW_QUEUE_LOAD_PER_CPU": "2.5",
-		"WORKFLOW_QUEUE_MEM_PEAK_PCT": "90", "WORKFLOW_QUEUE_MEM_PEAKS": "2"}
+		"WORKFLOW_QUEUE_MEM_PEAK_PCT": "90", "WORKFLOW_QUEUE_MEM_PEAKS": "2", "WORKFLOW_QUEUE_REPLACE_AFTER": "45m"}
 	for k, v := range base {
 		set[k] = v
 	}
@@ -312,13 +312,24 @@ func TestServerConfigReadsTheWorkflowQueueLimits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if l := c.QueueLimits; l.CPUPct != 70 || l.MemPct != 0 || l.LoadPerCPU != 2.5 || l.MemPeakPct != 90 || l.MemPeaks != 2 {
+	if l := c.QueueLimits; l.CPUPct != 70 || l.MemPct != 0 || l.LoadPerCPU != 2.5 || l.MemPeakPct != 90 || l.MemPeaks != 2 || l.ReplaceAfter != 45*time.Minute {
 		t.Errorf("limits = %+v", l)
 	}
 	if l := workflow.DefaultLimits(); l.MemPct != 80 || l.MemPeakPct != 95 || l.MemPeaks != 1 {
 		t.Errorf("default memory limits = %+v, want 80%% now, 95%% should a new run's peak meet the largest to come", l)
 	}
-	for k, v := range map[string]string{"WORKFLOW_QUEUE_CPU_PCT": "lots", "WORKFLOW_QUEUE_MEM_PEAKS": "1.5", "WORKFLOW_QUEUE_MEM_PEAK_PCT": "-1"} {
+	if l := workflow.DefaultLimits(); l.ReplaceAfter != 30*time.Minute {
+		t.Errorf("default re-place wait = %s, want 30m", l.ReplaceAfter)
+	}
+	off := map[string]string{"WORKFLOW_QUEUE_REPLACE_AFTER": "off"}
+	for k, v := range base {
+		off[k] = v
+	}
+	if c, err := serverConfig(env(off)); err != nil || c.QueueLimits.ReplaceAfter != 0 {
+		t.Errorf("WORKFLOW_QUEUE_REPLACE_AFTER=off: %s, %v; want 0", c.QueueLimits.ReplaceAfter, err)
+	}
+	for k, v := range map[string]string{"WORKFLOW_QUEUE_CPU_PCT": "lots", "WORKFLOW_QUEUE_MEM_PEAKS": "1.5", "WORKFLOW_QUEUE_MEM_PEAK_PCT": "-1",
+		"WORKFLOW_QUEUE_REPLACE_AFTER": "soon"} {
 		bad := map[string]string{k: v}
 		for k, v := range base {
 			bad[k] = v

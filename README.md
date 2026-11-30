@@ -921,6 +921,44 @@ proposal can choose a host the same way (`"host"` on `POST /api/workflow-proposa
 uses it with `intelligence grimm ctl workflow request --host H`, which refuses a host that is not
 the account's and, with `--repo`, a repository H has not reported; the Grimm card shows the host.
 
+**Host auto.** The host can also be `"auto"` (on `POST /api/workflow-runs`, a run proposal's
+`"host"`, MCP `propose_mutation`, `--host auto` on `intelligence grimm ctl workflow request`, or
+**Any host with room** in the New task Host menu). The queue then places the run
+(`internal/workflow/placement.go`): on a connected host of the account's (a stream seen in the last
+minute), not draining or away, that reports the run's repository (a fixed project's directory, an
+explicit repo, a mapped route's directory, or a leading `Repo:` line; a matched project with none
+needs none, and its finder picks one of that host's) and that passes its own admission check (The
+run queue and Per-host admission overrides, below: room, or for an immediate run its hard
+guardrails). The workflow's own host is tried first, then the others by name. With none that has
+room, the run queues on the workflow's host when it is eligible, else the first eligible one, and
+the queue moves it to the first eligible host that has room while its own has none. A host without
+the repository is never chosen; with no eligible host at all, the request is refused (400). A
+mapped workflow whose routes come from Git (`treeSource`) needs a named host. A run that waits on
+dependencies is placed on an eligible host when made (the workflow's, if none has its repository
+yet), and placed again when its dependencies are done, before its repository is checked: on an
+eligible host with its repository (one with room first), else, with none connected, a host of the
+account's that reports it; it fails only when no host of the account's reports its repository. It
+then moves like any other once it queues. `workflow_runs.host_auto` marks such runs; their
+retries stay on the host they ran on.
+
+**Moving a queued run.** `POST /api/workflow-runs/{id}/host` with `{"host":"host-b"}` (or
+`"auto"`), from a signed-in browser, or `intelligence grimm ctl workflow move <run> --host
+H|auto` from a Grimm manager that steers the run, changes the host of a run that has not started
+(queued, or waiting on dependencies, never launched, with no workspace, no start retry and not
+answered back into the queue) in place: the same run, the same approved proposal
+(`workflow_proposals.started_run_id` is unchanged), its place in the old host's queue released in
+the same transaction, holding both hosts' queue locks in name order before the run's row. It
+joins the new host's queue in the place its age gives it, with its memory estimate recomputed for
+that host. The target must be one of the account's hosts that reports the run's repository (its
+fixed directory, the repository it asked for even before its project is selected, its selected
+one, or for a run still waiting on dependencies what its release will check; 400 otherwise);
+moving to its own host answers 409, unless it was `auto` (then it stays there for good). A run
+that has started answers 409: running runs never move. Moving a run therefore never makes a
+second proposal or run. Every host change is a `moved` event and a row of
+`workflow_run_host_moves` (`from_host`, `to_host`, `kind`: `move` by hand or Grimm, `auto` by the
+queue for a run on host auto, `replace` after a long wait, below, and `reason`);
+`workflow_runs.moved_at`, `host_moves` and `replaced_at` sum them up.
+
 **Explicit repository.** A run or run proposal of a match-project workflow can name its repository:
 `"repo"` (a directory the run's host reports in `host_repositories`) on `POST /api/workflow-runs`
 or `POST /api/workflow-proposals`, or `--repo` on `intelligence grimm ctl workflow request`. The run
@@ -1759,6 +1797,15 @@ runs list and the run page show it queued, where in line (“2nd in line for hos
 the run page says when it was queued, not started; the run page's **Start now** starts it at once,
 whatever the host's load (`POST /api/workflow-runs/{id}/start`; for a queued retry the button reads
 **Start retry now** and sends the retry), and **Cancel run** cancels it.
+
+**Re-placing a long wait.** A run queued on a named host for longer than
+`WORKFLOW_QUEUE_REPLACE_AFTER` (default `30m`; `0` or `off` turns it off), counted from its
+creation or its last move, is re-placed once on another eligible host (as for host auto: connected,
+available, with its repository) whose admission check admits it, while its own host does not: it
+moves in place as above, `replaced_at` records it, and it is never re-placed again. Runs started by
+hand, start retries, answered runs back in the queue and runs that have started are never
+re-placed. Each queue pass re-places before it starts runs, so a moved run starts on its new host in
+the same pass.
 
 The server starts queued runs on a host, in order, each that the projection leaves room for (above;
 its `dequeued` event says when it went ahead of runs that needed more room): every 15
@@ -2825,6 +2872,11 @@ origin (another site's request is refused with 403), and those with a body must 
   whatever its host's load, or sends a run's queued start retry the same way (it still counts as
   a retry) (204; 409 for a run that is not queued, or a retry still in its backoff, past its
   deadline or whose host is not ready).
+- `POST /api/workflow-runs/{id}/host` with `{"host"}` (one of the account's hosts, or `"auto"`):
+  moves a run that has not started to that host in place, the same run and approval (200
+  `{"message"}`; 400 for a host not the account's or without the run's repository, 409 for a run
+  that has started or is already there). Requires a same-origin browser session (Moving a queued
+  run, above).
 - `POST /api/workflow-runs/{id}/retry` with `{}`: starts a new run of a failed run's workflow (latest
   version) with the same input (201 `{"id"}`, with its `Location`; 409 for a run that is not failed,
   already retried, or whose workflow was deleted). Requires a same-origin browser session.
@@ -3163,7 +3215,9 @@ Server:
   `WORKFLOW_QUEUE_LOAD_PER_CPU`: optional; when a host is near capacity, so a new workflow run
   queues (The run queue, above). Defaults 85, 80, 95 and 1.5; `0` or `off` turns one off.
   `WORKFLOW_QUEUE_MEM_PEAKS`: how many memory peaks of the runs going the host keeps room for
-  beside a new run's own; default 1.
+  beside a new run's own; default 1. `WORKFLOW_QUEUE_REPLACE_AFTER`: how long a run waits queued on
+  a named host before the queue re-places it, once, on another eligible host with room (a Go
+  duration; default `30m`; `0` or `off` turns it off).
 
 The version is stamped at build (`-X main.buildCommit`, from Coolify's `SOURCE_COMMIT` build
 argument); else `SOURCE_COMMIT` at run time, else Go's VCS stamp, else `dev`.

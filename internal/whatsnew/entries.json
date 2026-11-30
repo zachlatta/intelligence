@@ -1,5 +1,13 @@
 [
   {
+    "id": "workflow-run-host-auto",
+    "released": "2026-11-30",
+    "title": "Run a task on any host with room, and move queued runs",
+    "summary": "The New task Host menu on Workflows has Any host with room: the run starts on a connected host that has its repository and room, and moves while queued to the first such host that frees up. A run queued on a named host for over 30 minutes is moved once to another host with room. A queued run can also be moved to another host in place (POST /api/workflow-runs/{id}/host, or grimm ctl workflow move), so the same task is never run twice.",
+    "media": "workflow-run-host-auto.png",
+    "mediaAlt": "The Workflows page's New task box with a task for /w/app, the workflow Task from Intelligence on host-a, and Any host with room chosen in the Host menu."
+  },
+  {
     "id": "grimm-phone-fleet",
     "released": "2026-11-29",
     "title": "Grimm on a phone: Needs you, Fleet and Chat tabs",

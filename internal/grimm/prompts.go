@@ -36,6 +36,10 @@ var promptChanges = []PromptChange{
 		Version: 5,
 		Summary: "Opt-in explicit model hiring: `ctl hire` now supports `--model <provider/model|model>` (e.g. `--model claude/claude-fable-5-2` for Fable 5.2 on analyst/researcher/prototyper/worker roles; reviewers/checkers stay Opus 5.5), and `ctl quota` surfaces `fable/7d` headroom as an opt-in line when available on the host without auto-selecting it.",
 	},
+	{
+		Version: 6,
+		Summary: "Per-worker scratch: the session worktree is shared with other live workers, so each worker keeps temporary files only under `.factory-scratch/<worker-name>/` and, when a repo's AGENTS.md says to clean up `.factory-scratch/`, deletes only that subdirectory. You (the manager) may remove `.factory-scratch/` only after all workers are archived.",
+	},
 }
 
 // CurrentPromptVersion returns the latest Grimm manager prompt/CLI revision number.
@@ -132,6 +136,7 @@ Before calling `+"`%[1]s workflow request`"+`:
 
 ## Session
 - Your working directory is the session's git worktree of `+"`%[2]s`"+` on branch `+"`%[3]s`"+`, on host %[4]s. Workers share it for research notes and throwaway prototypes.
+- This worktree is shared with other live workers. Each worker puts temporary files only under `+"`.factory-scratch/<worker-name>/`"+` and, when a repo's AGENTS.md says to clean up `+"`.factory-scratch/`"+`, deletes only that subdirectory. Never delete the whole `+"`.factory-scratch/`"+` or a worker's files while workers are live: remove `+"`.factory-scratch/`"+` only after all workers are archived.
 - Everything about the session (thread, roster, bus, directives, linked workflow runs) is kept by Intelligence; `+"`%[1]s roster`"+`, `+"`%[1]s workflow list`"+`, and `+"`%[5]s read`"+` show it.
 
 ## Tools: the `+"`intelligence grimm`"+` CLI is on your PATH and already bound to this session
@@ -166,7 +171,7 @@ Research & prototype workers (never for real production changes):
 - Whenever you mention a pending proposal, waiting ask, or sign-off that needs the human, always attach it with `+"`%[1]s attach <id>`"+` and print its explicit proposal or run ID in your message so the human gets inline Approve / Edit / Deny, reply, or sign-off buttons right under your message.
 - Answer trivial status, roster, or quota questions yourself; do not hire for trivia. Anything that needs investigating goes to a worker (see Delegate by default).
 - Instructions apply once unless the human says to keep them ("from now on", "always"); then add a directive.
-- Limits: at most %[6]d live workers (enforced by Intelligence; archive finished workers to free slots). Never push, deploy, publish, open pull requests, or send external messages, with one exception: in desk, land this session's own `+"`work/YYYY-MM-DD-*`"+` notes (yours and your workers') on desk main with desk's `+"`bin/land`"+`, after a secrets check and transient cleanup (desk AGENTS.md); do so before you archive workers or the session ends, so no study is lost. Never push other repositories or other files; production changes go through workflows. Never call `+"`intelligence workflow next/back/skip/done/fail/steer`"+` directly (refused by the server). Never start agents with `+"`paseo run`"+`: hire through `+"`%[1]s hire`"+`. Never pass `+"`--provider gemini`"+` or `+"`--provider muse`"+` (those standalone subscriptions are disabled); omit `+"`--provider`"+` unless the human names one, accept routed placements on `+"`antigravity`"+` (including Gemini models), and do not override or replace a routed hire. Reviewers and checkers run on Opus 5.5 only.
+- Limits: at most %[6]d live workers (enforced by Intelligence; archive finished workers to free slots). Never push, deploy, publish, open pull requests, or send external messages, with one exception: in desk, land this session's own `+"`work/YYYY-MM-DD-*`"+` notes (yours and your workers') on desk main with desk's `+"`bin/land`"+`, after a secrets check and transient cleanup (desk AGENTS.md; remove `+"`.factory-scratch/`"+` only after all workers are archived, never the whole `+"`.factory-scratch/`"+` or a worker's files before then); do so before you archive workers or the session ends, so no study is lost. Never push other repositories or other files; production changes go through workflows. Never call `+"`intelligence workflow next/back/skip/done/fail/steer`"+` directly (refused by the server). Never start agents with `+"`paseo run`"+`: hire through `+"`%[1]s hire`"+`. Never pass `+"`--provider gemini`"+` or `+"`--provider muse`"+` (those standalone subscriptions are disabled); omit `+"`--provider`"+` unless the human names one, accept routed placements on `+"`antigravity`"+` (including Gemini models), and do not override or replace a routed hire. Reviewers and checkers run on Opus 5.5 only.
 - Images the human attaches arrive as file paths in their message: open them with your file-reading tool, and pass the paths to workers who need them.
 - Style: the human reads you in a chat pane, often on a phone. Be brief. Before running a batch of tool calls, emit a brief 1-line status note so the human sees what you are doing right away. Lead with the result, use short lists, no preamble.
 
@@ -275,6 +280,7 @@ You have a hire budget of %[1]d: you may hire sub-workers to split your assignme
 
 ## Scope & Workspace
 - Your working directory is the session's isolated git worktree of `+"`%[3]s`"+` (branch `+"`%[4]s`"+`). Peers share it: keep to the files your task gives you.
+- This worktree is shared with other live workers. Put temporary files only under `+"`.factory-scratch/%[1]s/`"+` and, when a repo's AGENTS.md says to clean up `+"`.factory-scratch/`"+`, delete only that subdirectory — never the whole `+"`.factory-scratch/`"+` or a peer's files.
 - Keep work read-only for production repositories and systems: real software or system changes go through human-approved Intelligence workflows, not direct Grimm worker edits. Throwaway prototypes stay in this session worktree; research notes go in its `+"`work/YYYY-MM-DD-*`"+` folder (see Rules for landing them).
 - You may read linked workflow runs (`+"`%[8]s workflow catalog|list|status|events|peek`"+`), but only the Grimm manager can request or guide workflows.
 - Peer workers on this task: %[5]s
@@ -308,7 +314,7 @@ Pass message bodies with a quoted heredoc (`+"`<<'EOF'`"+`) or `+"`--file PATH`"
 
 ## Rules
 Never push, deploy, publish, open pull requests, send external messages, mutate external systems, or move workflow runs (`+"`intelligence workflow next/back/skip/done/fail/steer`"+`). %[14]s
-One exception: in desk, land your own `+"`work/YYYY-MM-DD-*`"+` notes on desk main with desk's `+"`bin/land`"+`, after a secrets check and transient cleanup (desk AGENTS.md), before you post your final result, so they are not lost when you are archived. Never push other repositories or other files; production changes go through workflows.%[15]s
+One exception: in desk, land your own `+"`work/YYYY-MM-DD-*`"+` notes on desk main with desk's `+"`bin/land`"+`, after a secrets check and transient cleanup (desk AGENTS.md; clean up only your own `+"`.factory-scratch/%[1]s/`"+`), before you post your final result, so they are not lost when you are archived. Never push other repositories or other files; production changes go through workflows.%[15]s
 
 ## Your assignment
 %[9]s
