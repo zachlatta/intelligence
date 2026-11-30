@@ -1,0 +1,10 @@
+#!/bin/sh
+# Runs the preflight checks (cmd/preflight) from the repository's top level: `make preflight`, the
+# commit hooks in .githooks, and `intelligence workflow next` before a run's first gate run it.
+# It builds into the git-ignored .factory-scratch/ (Go's build cache makes a rebuild quick) and
+# runs the binary, so the exit code is preflight's own: 1 for problems, 2 when it cannot run.
+set -e
+cd "$(git rev-parse --show-toplevel)"
+mkdir -p .factory-scratch/bin
+go build -o .factory-scratch/bin/preflight ./cmd/preflight
+exec .factory-scratch/bin/preflight "$@"

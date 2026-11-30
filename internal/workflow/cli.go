@@ -64,6 +64,10 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 		var m Move
 		var run string
 		m, run, err = parseCLI(args, stdin)
+		if err == nil && (m.Move == "next" || m.Move == "skip") {
+			// PWD: the shell's directory, the orchestrator's worktree
+			m.Preflight = repoPreflight(ctx, getenv("PWD"))
+		}
 		body, _ = json.Marshal(m)
 		path = "/api/workflow-runs/" + run + "/moves"
 		if m.Move == "suggest" {

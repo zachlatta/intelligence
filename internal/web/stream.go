@@ -49,6 +49,11 @@ func stream(a *app) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		hosts, err := reg.AccountHostNames(r.Context(), host)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			return
@@ -72,7 +77,7 @@ func stream(a *app) http.HandlerFunc {
 				log.Printf("stream %s: %v", host, err)
 			}
 		}()
-		if err := hostclient.WriteFrame(ctx, conn, hostclient.Frame{Type: hostclient.HelloFrame, Hello: &hostclient.Hello{Cursors: cursors}}); err != nil {
+		if err := hostclient.WriteFrame(ctx, conn, hostclient.Frame{Type: hostclient.HelloFrame, Hello: &hostclient.Hello{Cursors: cursors, Hosts: hosts}}); err != nil {
 			return
 		}
 		retryReport := make(chan struct{})

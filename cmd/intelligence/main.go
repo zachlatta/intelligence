@@ -485,7 +485,9 @@ func runHost(ctx context.Context) error {
 			return paseo.Dial(ctx, t)
 		}, Tags: hostclient.PaseoHomeTags(c.PaseoHome)},
 		// with no key yet, the host joins an account: it logs a code to enter on the server's account page
-		Link: &hostclient.Link{Server: c.Server, Host: c.Name, Keys: &hostclient.Keys{File: c.KeyFile, Server: c.Server, Host: c.Name}}}
+		Link: &hostclient.Link{Server: c.Server, Host: c.Name, Keys: &hostclient.Keys{File: c.KeyFile, Server: c.Server, Host: c.Name},
+			// the account's host names, for preflight (cmd/preflight reads the same file)
+			FleetHostsFile: filepath.Join(os.Getenv("HOME"), ".config", "intelligence", hostclient.FleetHostsFileName)}}
 	if c.AutoUpdate {
 		if up, err := newUpdater(c, v); err != nil {
 			log.Printf("self-update off: %v", err)
