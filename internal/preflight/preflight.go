@@ -1,0 +1,814 @@
+// Package preflight runs the mechanical checks that otherwise send a branch back at a review gate,
+// in seconds, on the branch's outgoing commits (base..HEAD) and its working tree:
+//
+//   - private: no private address, home path, credential, listed private string (such as a host's
+//     name) or agent output in any outgoing commit, commit message or uncommitted file. A string
+//     a commit adds is published with the push even if a later commit removes it.
+//   - whats-new: a change to the web interface's pages, styles or scripts adds a What's New entry,
+//     or a commit says it needs none (a What's-New: none trailer).
+//   - migrations: a new migration is well named and orders after every migration on the base,
+//     which production has applied already; no migration on the base is renamed or deleted.
+//   - bundle: when the browser scripts' sources change, internal/web/dist matches a fresh build.
+//
+// `make preflight` runs it; the commit hooks in .githooks run the private check on what is being
+// committed, so a private string never enters history.
+package preflight
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/zachlatta/intelligence/internal/hygiene"
+)
+
+// Checks and their outcomes.
+const (
+	CheckPrivate    = "private"
+	CheckWhatsNew   = "whats-new"
+	CheckMigrations = "migrations"
+	CheckBundle     = "bundle"
+
+	OK   = "ok"
+	Fail = "fail"
+	Skip = "skip"
+
+	HookPreCommit = "pre-commit"
+	HookCommitMsg = "commit-msg"
+)
+
+// Options say what to check.
+type Options struct {
+	Root    string   // the repository's top level
+	Base    string   // what the branch is pushed onto; default origin/main
+	Private []string // literal strings that must not be published, matched as whole words, any case
+	Bun     string   // bun's path for the bundle check: "" looks it up on PATH, "-" has none
+	Now     func() time.Time
+}
+
+// A Problem is one thing to fix: where it is, what is wrong and how to fix it.
+type Problem struct {
+	Check  string
+	Where  string // file:line, a file, or "commit message:line"
+	Commit string // the outgoing commit it is in, or "" for the working tree
+	Reason string
+	Fix    string
+}
+
+// A Result is one check's outcome.
+type Result struct {
+	Check    string
+	Status   string
+	Note     string // why it was skipped, or what it covered
+	Problems []Problem
+}
+
+func (o *Options) defaults() {
+	if o.Base == "" {
+		o.Base = "origin/main"
+	}
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+}
+
+// Run runs every check on base..HEAD and the working tree.
+func Run(ctx context.Context, o Options) ([]Result, error) {
+	o.defaults()
+	g := gitRunner{ctx: ctx, root: o.Root}
+	if _, err := g.run("rev-parse", "--verify", "-q", o.Base+"^{commit}"); err != nil {
+		return nil, fmt.Errorf("no %s to compare against: run `git fetch origin main` (or pass -base)", o.Base)
+	}
+	mergeBase, err := g.run("merge-base", o.Base, "HEAD")
+	if err != nil {
+		return nil, fmt.Errorf("git merge-base %s HEAD: %w", o.Base, err)
+	}
+	mergeBase = strings.TrimSpace(mergeBase)
+	changed, err := g.changedPaths(mergeBase)
+	if err != nil {
+		return nil, err
+	}
+	messages, err := g.messages(o.Base)
+	if err != nil {
+		return nil, err
+	}
+	private, err := checkPrivate(g, o, mergeBase, messages)
+	if err != nil {
+		return nil, err
+	}
+	whatsNew, err := checkWhatsNew(g, o, mergeBase, changed, messages)
+	if err != nil {
+		return nil, err
+	}
+	migrations, err := checkMigrations(g, o, mergeBase)
+	if err != nil {
+		return nil, err
+	}
+	return []Result{private, whatsNew, migrations, checkBundle(ctx, o, changed)}, nil
+}
+
+// Hook runs the private check on what a commit is about to record: the staged changes
+// (HookPreCommit) or the message in msgFile (HookCommitMsg).
+func Hook(ctx context.Context, o Options, kind, msgFile string) ([]Result, error) {
+	o.defaults()
+	g := gitRunner{ctx: ctx, root: o.Root}
+	res := Result{Check: CheckPrivate}
+	switch kind {
+	case HookPreCommit:
+		patch, err := g.run(append([]string{"diff", "--cached"}, patchFlags...)...)
+		if err != nil {
+			return nil, err
+		}
+		lines := parsePatch(patch)
+		if _, err := g.run("rev-parse", "--verify", "-q", "MERGE_HEAD"); err == nil {
+			// Concluding a merge stages the other side's lines too; only the lines that neither
+			// side has are this commit's own.
+			theirs, err := g.run(append([]string{"diff", "--cached", "MERGE_HEAD"}, patchFlags...)...)
+			if err != nil {
+				return nil, err
+			}
+			alsoNew := map[string]bool{}
+			for _, l := range parsePatch(theirs) {
+				alsoNew[l.path+"\x00"+l.text] = true
+			}
+			var own []addedLine
+			for _, l := range lines {
+				if alsoNew[l.path+"\x00"+l.text] {
+					own = append(own, l)
+				}
+			}
+			lines = own
+		}
+		res.Problems = append(res.Problems, scanLines(lines, o.Private, "hook")...)
+		names, err := g.run("diff", "--cached", "--name-only", "--diff-filter=A", "--no-renames", "-z")
+		if err != nil {
+			return nil, err
+		}
+		res.Problems = append(res.Problems, outputProblems(splitZ(names), "", "hook")...)
+	case HookCommitMsg:
+		b, err := os.ReadFile(msgFile)
+		if err != nil {
+			return nil, err
+		}
+		res.Problems = scanMessage("", commitMessage(string(b)), o.Private, "hook")
+	default:
+		return nil, fmt.Errorf("unknown hook %q: want %s or %s", kind, HookPreCommit, HookCommitMsg)
+	}
+	return []Result{finish(res)}, nil
+}
+
+func finish(r Result) Result {
+	if r.Status == "" {
+		r.Status = OK
+		if len(r.Problems) > 0 {
+			r.Status = Fail
+		}
+	}
+	return r
+}
+
+// Write prints each check's outcome, every problem with its file, reason and fix, and reports
+// whether any check failed.
+func Write(w io.Writer, results []Result) (failed bool) {
+	problems := 0
+	for _, r := range results {
+		switch r.Status {
+		case Fail:
+			failed = true
+			problems += len(r.Problems)
+			fmt.Fprintf(w, "FAIL %s: %d problem%s\n", r.Check, len(r.Problems), plural(len(r.Problems)))
+			for _, p := range r.Problems {
+				where := p.Where
+				if p.Commit != "" {
+					where += " (commit " + p.Commit + ")"
+				}
+				fmt.Fprintf(w, "  %s: %s\n    fix: %s\n", where, p.Reason, p.Fix)
+			}
+		case Skip:
+			fmt.Fprintf(w, "skip %s: %s\n", r.Check, r.Note)
+		default:
+			if r.Note != "" {
+				fmt.Fprintf(w, "ok   %s: %s\n", r.Check, r.Note)
+			} else {
+				fmt.Fprintf(w, "ok   %s\n", r.Check)
+			}
+		}
+	}
+	if failed {
+		fmt.Fprintf(w, "preflight failed: %d problem%s. Fix each one, then run make preflight again.\n", problems, plural(problems))
+	}
+	return failed
+}
+
+func plural(n int) string {
+	if n == 1 {
+		return ""
+	}
+	return "s"
+}
+
+// The private check.
+
+func checkPrivate(g gitRunner, o Options, mergeBase string, messages []message) (Result, error) {
+	res := Result{Check: CheckPrivate}
+	// Every outgoing commit's own lines: a merge's combined diff keeps only lines neither parent had.
+	patch, err := g.run(append([]string{"log", "--diff-merges=dense-combined", "--format=\x01%h"}, append(patchFlags, o.Base+"..HEAD")...)...)
+	if err != nil {
+		return res, err
+	}
+	res.Problems = append(res.Problems, scanLines(parsePatch(patch), o.Private, mergeBase)...)
+	for _, m := range messages {
+		res.Problems = append(res.Problems, scanMessage(m.commit, m.body, o.Private, mergeBase)...)
+	}
+	if _, err := g.run("rev-parse", "--verify", "-q", "HEAD"); err == nil {
+		wt, err := g.run(append([]string{"diff", "HEAD"}, patchFlags...)...)
+		if err != nil {
+			return res, err
+		}
+		res.Problems = append(res.Problems, scanLines(parsePatch(wt), o.Private, mergeBase)...)
+	}
+	untracked, err := g.untracked()
+	if err != nil {
+		return res, err
+	}
+	for _, p := range untracked {
+		data, err := os.ReadFile(filepath.Join(o.Root, filepath.FromSlash(p)))
+		if err != nil || bytes.IndexByte(data, 0) >= 0 {
+			continue // gone since listed, a directory link, or binary
+		}
+		var lines []addedLine
+		for i, text := range strings.Split(string(data), "\n") {
+			lines = append(lines, addedLine{path: p, line: i + 1, text: text})
+		}
+		res.Problems = append(res.Problems, scanLines(lines, o.Private, mergeBase)...)
+	}
+	outgoing, err := hygiene.OutgoingOutput(o.Root, o.Base)
+	if err != nil {
+		return res, err
+	}
+	res.Problems = append(res.Problems, outputProblems(outgoing, "an outgoing commit", mergeBase)...)
+	staged, err := g.run("diff", "HEAD", "--name-only", "--diff-filter=A", "--no-renames", "-z")
+	if err != nil {
+		return res, err
+	}
+	res.Problems = append(res.Problems, outputProblems(splitZ(staged), "", mergeBase)...)
+	res.Note = "outgoing commits, their messages and the working tree"
+	return finish(res), nil
+}
+
+// ruleFix says how to fix each hygiene rule's finding.
+var ruleFix = map[string]string{
+	"private-ip":     "use a documentation address (192.0.2.0/24, 198.51.100.0/24 or 203.0.113.0/24) or 127.0.0.1",
+	"tailnet-name":   "use a placeholder host such as host-a",
+	"home-path":      "use /home/someone, ~ or a path relative to the repository",
+	"email":          "use someone@example.com",
+	"private-key":    "remove the key, and rotate it if it was ever real",
+	"token":          "remove the credential, and rotate it if it was ever real",
+	"private-string": "replace it with a synthetic name such as host-a",
+}
+
+// where says how to get rid of a problem in a commit, the working tree or (base "hook") the commit
+// being made.
+func locationFix(commit, base string) string {
+	switch {
+	case base == "hook":
+		return " before committing."
+	case commit == "":
+		return " in the working tree before committing it."
+	default:
+		return fmt.Sprintf(", then rewrite commit %s, which added it: the push publishes it even if a later commit removes it "+
+			"(for example `git reset --soft %s`, fix, and commit again).", commit, short(base))
+	}
+}
+
+func short(sha string) string {
+	if len(sha) > 12 {
+		return sha[:12]
+	}
+	return sha
+}
+
+func scanLines(lines []addedLine, private []string, base string) []Problem {
+	var out []Problem
+	for _, l := range lines {
+		for _, f := range scanText(l.text, private) {
+			out = append(out, Problem{Check: CheckPrivate, Where: fmt.Sprintf("%s:%d", l.path, l.line), Commit: l.commit,
+				Reason: f.reason, Fix: ruleFix[f.rule] + locationFix(l.commit, base)})
+		}
+	}
+	return out
+}
+
+func scanMessage(commit, body string, private []string, base string) []Problem {
+	var out []Problem
+	for i, text := range strings.Split(body, "\n") {
+		for _, f := range scanText(text, private) {
+			fix := ruleFix[f.rule] + " in the commit message before committing."
+			if base != "hook" {
+				fix = ruleFix[f.rule] + fmt.Sprintf(", and reword the message of commit %s (`git commit --amend` for the last commit; "+
+					"otherwise rewrite the branch, for example `git reset --soft %s` and commit again).", commit, short(base))
+			}
+			out = append(out, Problem{Check: CheckPrivate, Where: fmt.Sprintf("commit message:%d", i+1), Commit: commit,
+				Reason: f.reason, Fix: fix})
+		}
+	}
+	return out
+}
+
+func outputProblems(paths []string, what, base string) []Problem {
+	var out []Problem
+	for _, p := range paths {
+		if !hygiene.IsOutput(p) {
+			continue
+		}
+		fix := "keep it in .factory-scratch/ (git-ignored) and deliver it privately: " +
+			"`git rm --cached " + p + "`"
+		switch {
+		case base == "hook":
+			fix += " before committing."
+		case what != "":
+			fix += ", then rewrite the commit that added it: the push publishes it even if a later commit deletes it."
+		default:
+			fix += " before committing."
+		}
+		reason := "agent output or data file in a public repository"
+		if what != "" {
+			reason += ", added by " + what
+		}
+		out = append(out, Problem{Check: CheckPrivate, Where: p, Reason: reason, Fix: fix})
+	}
+	return out
+}
+
+type finding struct{ rule, reason string }
+
+func scanText(text string, private []string) []finding {
+	var out []finding
+	for _, f := range hygiene.Scan("", []byte(text)) {
+		if f.Rule == "email" && noReply(f.Match) {
+			continue // no one's address: Co-Authored-By trailers use them
+		}
+		match := f.Match
+		if f.Rule == "token" || f.Rule == "private-key" {
+			match = redact(match)
+		}
+		out = append(out, finding{f.Rule, fmt.Sprintf("%s %q", f.Rule, match)})
+	}
+	lower := strings.ToLower(text)
+	for _, s := range private {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s == "" {
+			continue
+		}
+		for i := 0; ; {
+			j := strings.Index(lower[i:], s)
+			if j < 0 {
+				break
+			}
+			at := i + j
+			end := at + len(s)
+			if (at == 0 || !wordByte(lower[at-1])) && (end == len(lower) || !wordByte(lower[end])) {
+				out = append(out, finding{"private-string", fmt.Sprintf("private-string %q", text[at:end])})
+			}
+			i = at + 1
+		}
+	}
+	return out
+}
+
+func noReply(email string) bool {
+	local, _, _ := strings.Cut(strings.ToLower(email), "@")
+	return local == "noreply" || local == "no-reply"
+}
+
+func wordByte(b byte) bool {
+	return b == '-' || b == '_' || '0' <= b && b <= '9' || 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z'
+}
+
+// redact keeps a credential's kind (its first characters) and hides the rest.
+func redact(s string) string {
+	if len(s) <= 6 {
+		return "…"
+	}
+	return s[:6] + "…"
+}
+
+// commitMessage drops what git strips from a message: comment lines and everything after the
+// scissors line of a verbose commit.
+func commitMessage(s string) string {
+	var keep []string
+	for _, l := range strings.Split(s, "\n") {
+		if strings.HasPrefix(l, "# ------------------------ >8 ------------------------") {
+			break
+		}
+		if strings.HasPrefix(l, "#") {
+			keep = append(keep, "") // keep line numbers
+			continue
+		}
+		keep = append(keep, l)
+	}
+	return strings.Join(keep, "\n")
+}
+
+// The What's New check.
+
+const entriesPath = "internal/whatsnew/entries.json"
+
+var noEntryTrailer = regexp.MustCompile(`(?im)^\s*what['’]?s[- ]new:\s*none\b`)
+
+// visible reports whether p is part of what people see in the web interface: a page template,
+// style sheet, browser script or the web app manifest. Tests, fixtures, type declarations and
+// the built bundles (derived from internal/web/ts) are not.
+func visible(p string) bool {
+	rest, ok := strings.CutPrefix(p, "internal/web/")
+	if !ok {
+		return false
+	}
+	for _, dir := range []string{"dist/", "testdata/", "types/", "ts/testutil/"} {
+		if strings.HasPrefix(rest, dir) {
+			return false
+		}
+	}
+	if strings.HasSuffix(p, ".test.ts") || strings.HasSuffix(p, ".d.ts") {
+		return false
+	}
+	switch path.Ext(p) {
+	case ".html", ".css", ".js", ".ts", ".webmanifest":
+		return true
+	}
+	return false
+}
+
+func checkWhatsNew(g gitRunner, o Options, mergeBase string, changed []string, messages []message) (Result, error) {
+	res := Result{Check: CheckWhatsNew}
+	var shown []string
+	for _, p := range changed {
+		if visible(p) {
+			shown = append(shown, p)
+		}
+	}
+	if len(shown) == 0 {
+		res.Status, res.Note = Skip, "no page, style or browser script changed"
+		return res, nil
+	}
+	for _, m := range messages {
+		if noEntryTrailer.MatchString(m.body) {
+			res.Status, res.Note = OK, "commit "+m.commit+" says it needs no entry (What's-New: none)"
+			return res, nil
+		}
+	}
+	before := map[string]bool{}
+	if old, err := g.run("show", mergeBase+":"+entriesPath); err == nil {
+		ids, err := entryIDs([]byte(old))
+		if err != nil {
+			return res, fmt.Errorf("%s at %s: %w", entriesPath, short(mergeBase), err)
+		}
+		for _, id := range ids {
+			before[id] = true
+		}
+	}
+	now, err := os.ReadFile(filepath.Join(o.Root, filepath.FromSlash(entriesPath)))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return res, err
+	}
+	ids, err := entryIDs(now)
+	if err != nil {
+		res.Problems = append(res.Problems, Problem{Check: CheckWhatsNew, Where: entriesPath, Reason: "not a JSON list of entries: " + err.Error(),
+			Fix: "fix the JSON; README's What's New section has the format."})
+		return finish(res), nil
+	}
+	for _, id := range ids {
+		if !before[id] {
+			res.Status, res.Note = OK, "adds entry "+id
+			return res, nil
+		}
+	}
+	where := strings.Join(shown, ", ")
+	if len(shown) > 3 {
+		where = strings.Join(shown[:3], ", ") + fmt.Sprintf(" and %d more", len(shown)-3)
+	}
+	res.Problems = append(res.Problems, Problem{Check: CheckWhatsNew, Where: where,
+		Reason: "the web interface changed, but there is no new What's New entry",
+		Fix: "if people can see the change (a new page, tab, button or visible behaviour), add an entry at the top of " + entriesPath +
+			" with a demo in internal/whatsnew/media/ (README's What's New section); if it is a fix, refactor or internal change, " +
+			"add a `What's-New: none` line to a commit message saying why."})
+	return finish(res), nil
+}
+
+func entryIDs(b []byte) ([]string, error) {
+	if len(bytes.TrimSpace(b)) == 0 {
+		return nil, nil
+	}
+	var entries []struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(b, &entries); err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(entries))
+	for _, e := range entries {
+		ids = append(ids, e.ID)
+	}
+	return ids, nil
+}
+
+// The migrations check.
+
+const migrationsDir = "internal/db/migrations"
+
+// migrationName is a new migration's name (internal/db's timestampName): legacy four-digit names
+// are closed.
+var migrationName = regexp.MustCompile(`^([0-9]{8}T[0-9]{4})_([a-z0-9]+(?:_[a-z0-9]+)*)\.sql$`)
+
+// checkMigrations compares the working tree's migrations with base's, which production has
+// applied, and with mergeBase's, the ones the branch started from (and so may not rename or delete).
+func checkMigrations(g gitRunner, o Options, mergeBase string) (Result, error) {
+	res := Result{Check: CheckMigrations}
+	names := func(rev string) (map[string]bool, string, error) {
+		listing, err := g.run("ls-tree", "--name-only", "-z", rev, migrationsDir+"/")
+		if err != nil {
+			return nil, "", err
+		}
+		set, newest := map[string]bool{}, ""
+		for _, p := range splitZ(listing) {
+			name := path.Base(p)
+			set[name] = true
+			newest = max(newest, name)
+		}
+		return set, newest, nil
+	}
+	onBase, newest, err := names(o.Base)
+	if err != nil {
+		return res, err
+	}
+	started, _, err := names(mergeBase)
+	if err != nil {
+		return res, err
+	}
+	entries, err := os.ReadDir(filepath.Join(o.Root, filepath.FromSlash(migrationsDir)))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return res, err
+	}
+	here := map[string]bool{}
+	var added []string
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+			continue // Go embed leaves these out: never applied
+		}
+		here[name] = true
+		if !onBase[name] {
+			added = append(added, name)
+		}
+	}
+	sort.Strings(added)
+	stamp := o.Now().UTC().Format("20060102T1504")
+	for _, name := range added {
+		p := migrationsDir + "/" + name
+		m := migrationName.FindStringSubmatch(name)
+		if m == nil {
+			res.Problems = append(res.Problems, Problem{Check: CheckMigrations, Where: p,
+				Reason: "bad name: a new migration is YYYYMMDDTHHMM_lower_snake_description.sql (UTC); four-digit numbers are closed, and nothing else belongs in " + migrationsDir,
+				Fix:    fmt.Sprintf("rename it to %s_<description>.sql (`date -u +%%Y%%m%%dT%%H%%M`), or move a file that is not a migration elsewhere.", stamp)})
+			continue
+		}
+		if at, err := time.Parse("20060102T1504", m[1]); err != nil || at.Year() < 2026 {
+			res.Problems = append(res.Problems, Problem{Check: CheckMigrations, Where: p,
+				Reason: "bad name: its timestamp is not a UTC time from 2026 on",
+				Fix:    fmt.Sprintf("git mv %s %s/%s_%s.sql", p, migrationsDir, stamp, m[2])})
+			continue
+		}
+		if name < newest {
+			res.Problems = append(res.Problems, Problem{Check: CheckMigrations, Where: p,
+				Reason: fmt.Sprintf("orders before %s, which is on %s and applied in production already, so it would run out of order", newest, o.Base),
+				Fix:    fmt.Sprintf("it has not landed, so rename it to the current UTC time: git mv %s %s/%s_%s.sql", p, migrationsDir, stamp, m[2])})
+		}
+	}
+	var gone []string
+	for name := range started {
+		if onBase[name] && !here[name] && !strings.HasPrefix(name, ".") && !strings.HasPrefix(name, "_") {
+			gone = append(gone, name)
+		}
+	}
+	sort.Strings(gone)
+	for _, name := range gone {
+		p := migrationsDir + "/" + name
+		res.Problems = append(res.Problems, Problem{Check: CheckMigrations, Where: p,
+			Reason: "renamed or deleted, but it is on " + o.Base + ": production records a migration by its name",
+			Fix:    fmt.Sprintf("restore it: git checkout %s -- %s (put a change in a new migration instead)", o.Base, p)})
+	}
+	if len(added) == 0 && len(gone) == 0 {
+		res.Note = "no migration added"
+	}
+	return finish(res), nil
+}
+
+// The bundle check.
+
+// bundleInputs are the paths whose change can make internal/web/dist stale.
+func bundleInput(p string) bool {
+	return strings.HasPrefix(p, "internal/web/ts/") || strings.HasPrefix(p, "internal/web/dist/") ||
+		p == "scripts/build-web.mjs" || p == "package.json" || p == "bun.lock"
+}
+
+var bundleProblem = regexp.MustCompile(`^(stale|missing|orphaned|unexpected) `)
+
+func checkBundle(ctx context.Context, o Options, changed []string) Result {
+	res := Result{Check: CheckBundle}
+	touched := false
+	for _, p := range changed {
+		if bundleInput(p) {
+			touched = true
+			break
+		}
+	}
+	if !touched {
+		res.Status, res.Note = Skip, "no browser script sources changed"
+		return res
+	}
+	bun := o.Bun
+	if bun == "" {
+		bun, _ = exec.LookPath("bun")
+	}
+	if bun == "" || bun == "-" {
+		res.Status, res.Note = Skip, "browser script sources changed, but bun is not installed here (https://bun.sh); CI's make check-web-dist checks it"
+		return res
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bun, "scripts/build-web.mjs", "--check")
+	cmd.Dir = o.Root
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		res.Status, res.Note = OK, "internal/web/dist matches a fresh build"
+		return res
+	}
+	fix := "run `make build-web` and commit internal/web/dist/ with the change to internal/web/ts/."
+	var other []string
+	sc := bufio.NewScanner(bytes.NewReader(out))
+	for sc.Scan() {
+		line := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(sc.Text()), "build-web:"))
+		line = strings.TrimSpace(strings.TrimPrefix(line, "-"))
+		if bundleProblem.MatchString(line) {
+			res.Problems = append(res.Problems, Problem{Check: CheckBundle, Where: "internal/web/dist/", Reason: line, Fix: fix})
+		} else if line != "" {
+			other = append(other, line)
+		}
+	}
+	if len(res.Problems) == 0 {
+		if len(other) > 20 {
+			other = other[len(other)-20:]
+		}
+		res.Problems = append(res.Problems, Problem{Check: CheckBundle, Where: "internal/web/dist/",
+			Reason: "bun scripts/build-web.mjs --check failed (" + err.Error() + "): " + strings.Join(other, " / "), Fix: fix})
+	}
+	return finish(res)
+}
+
+// Git.
+
+// patchFlags make a patch preflight can parse whatever the user's git configuration says.
+var patchFlags = []string{"-p", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-relative",
+	"--src-prefix=a/", "--dst-prefix=b/"}
+
+type gitRunner struct {
+	ctx  context.Context
+	root string
+}
+
+func (g gitRunner) run(args ...string) (string, error) {
+	cmd := exec.CommandContext(g.ctx, "git", append([]string{"-C", g.root, "-c", "core.quotePath=false"}, args...)...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return string(out), fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return string(out), nil
+}
+
+func (g gitRunner) untracked() ([]string, error) {
+	out, err := g.run("ls-files", "-z", "--others", "--exclude-standard")
+	return splitZ(out), err
+}
+
+// changedPaths lists the files the branch and its working tree change since mergeBase, untracked
+// files included.
+func (g gitRunner) changedPaths(mergeBase string) ([]string, error) {
+	out, err := g.run("diff", "--name-only", "-z", "--no-renames", "--no-relative", mergeBase)
+	if err != nil {
+		return nil, err
+	}
+	paths := splitZ(out)
+	untracked, err := g.untracked()
+	if err != nil {
+		return nil, err
+	}
+	paths = append(paths, untracked...)
+	sort.Strings(paths)
+	return paths, nil
+}
+
+type message struct{ commit, body string }
+
+func (g gitRunner) messages(base string) ([]message, error) {
+	out, err := g.run("log", "--format=%h%x02%B%x03", base+"..HEAD")
+	if err != nil {
+		return nil, err
+	}
+	var msgs []message
+	for _, rec := range strings.Split(out, "\x03") {
+		rec = strings.TrimLeft(rec, "\n")
+		commit, body, ok := strings.Cut(rec, "\x02")
+		if ok {
+			msgs = append(msgs, message{commit, body})
+		}
+	}
+	return msgs, nil
+}
+
+func splitZ(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool { return r == 0 })
+}
+
+type addedLine struct {
+	commit, path string
+	line         int
+	text         string
+}
+
+// parsePatch reads the lines a patch adds, with their line numbers in the new file. In git log
+// output each commit starts with a line "\x01<sha>"; a combined diff (a merge) counts only lines
+// added against every parent, which neither side of the merge had.
+func parsePatch(patch string) []addedLine {
+	var out []addedLine
+	var commit, file string
+	line, parents := 0, 1
+	inHunk := false
+	for _, l := range strings.Split(patch, "\n") {
+		switch {
+		case strings.HasPrefix(l, "\x01"):
+			commit, file, inHunk = strings.TrimPrefix(l, "\x01"), "", false
+			continue
+		case strings.HasPrefix(l, "diff --git ") || strings.HasPrefix(l, "diff --cc ") || strings.HasPrefix(l, "diff --combined "):
+			file, inHunk = "", false
+			continue
+		case strings.HasPrefix(l, "@@"):
+			n := len(l) - len(strings.TrimLeft(l, "@"))
+			parents = n - 1
+			line = hunkStart(l)
+			inHunk = parents > 0 && line >= 0
+			continue
+		}
+		if !inHunk {
+			if p, ok := strings.CutPrefix(l, "+++ "); ok {
+				file = strings.TrimPrefix(p, "b/")
+				if p == "/dev/null" {
+					file = ""
+				}
+			}
+			continue
+		}
+		if l == "" || l[0] == '\\' || len(l) < parents {
+			continue
+		}
+		prefix := l[:parents]
+		if strings.Contains(prefix, "-") {
+			continue // a line only a parent has
+		}
+		if file != "" && strings.Count(prefix, "+") == parents {
+			out = append(out, addedLine{commit: commit, path: file, line: line, text: l[parents:]})
+		}
+		line++
+	}
+	return out
+}
+
+// hunkStart reads the new file's first line from a hunk header (@@ -a,b +c,d @@, or @@@ ... for
+// a combined diff), or -1.
+func hunkStart(h string) int {
+	for _, f := range strings.Fields(h) {
+		if rest, ok := strings.CutPrefix(f, "+"); ok {
+			n, _, _ := strings.Cut(rest, ",")
+			v, err := strconv.Atoi(n)
+			if err != nil {
+				return -1
+			}
+			return v
+		}
+	}
+	return -1
+}

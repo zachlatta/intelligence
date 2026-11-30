@@ -1,0 +1,4 @@
+#!/bin/sh
+# Refuses a commit whose staged changes hold something private (preflight's private check), so it
+# never enters history. Installed in workflow worktrees by the host; elsewhere by `make hooks`.
+exec "$(git rev-parse --show-toplevel)/scripts/preflight" -hook pre-commit

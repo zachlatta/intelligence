@@ -1276,13 +1276,15 @@ type Move struct {
 	Deliverable string          `json:"deliverable,omitempty"`
 	Into        string          `json:"into,omitempty"`    // steer: the live run on the same deliverable
 	Secrets     []SecretRequest `json:"secrets,omitempty"` // ask: secrets requested from Zach (stored encrypted by Intelligence)
+	// next, skip: the worktree's scripts/preflight result, run by the CLI; nil when it has none
+	Preflight *Preflight `json:"preflight,omitempty"`
 }
 
 // MoveRun makes m on run, for host (whose key the caller checked): the run must be on host. It
 // returns what the agent should read next.
 func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (string, error) {
 	for _, text := range []string{m.Move, m.Directory, m.Step, m.Summary, m.Why, m.Note, m.Token, m.Exclude,
-		m.Now, m.WaitingOn, m.ETA, m.Deliverable, m.Into} {
+		m.Now, m.WaitingOn, m.ETA, m.Deliverable, m.Into, preflightOutput(m.Preflight)} {
 		if err := agenttext.Validate(text); err != nil {
 			return "", bad("%s", err)
 		}
@@ -1591,6 +1593,10 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 		if m.Move == "skip" {
 			text = m.Why
 		}
+		enteringGate := m.Move != "done" && r.Step < last && r.Step+1 == firstGate(r.Def)
+		if enteringGate && m.Preflight != nil && !m.Preflight.Passed {
+			return "", preflightRefusal(r.Def, r.Step+1, m.Preflight)
+		}
 		if m.Move == "done" || r.Step >= last {
 			if err := e.event(ctx, tx, r, "done", ptr(r.Step), nil, text); err != nil {
 				return "", err
@@ -1611,7 +1617,11 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 		if err != nil {
 			return "", bad("%s", err)
 		}
-		return fmt.Sprintf("Step %d is done.\n\n%s", r.Step+1, step+sameTurnReminder), set(Running, r.Step+1, "")
+		done := fmt.Sprintf("Step %d is done.", r.Step+1)
+		if enteringGate && m.Preflight != nil {
+			done += " Preflight passed: the mechanical checks found nothing to fix."
+		}
+		return done + "\n\n" + step + sameTurnReminder, set(Running, r.Step+1, "")
 	case "back":
 		to := r.Def.Index(m.Step)
 		if to < 0 || to >= r.Step {

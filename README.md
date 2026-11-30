@@ -2551,6 +2551,52 @@ On GitHub, `main` cannot be force-pushed or deleted, secret scanning with push p
 workflows get a read-only token and no secrets, and pull requests from outside contributors need
 approval before CI runs.
 
+### Preflight
+
+```sh
+make preflight   # the mechanical checks, on origin/main..HEAD and the working tree, in seconds
+make hooks       # run its private check as this worktree's commit hooks
+```
+
+`make preflight` (`scripts/preflight`, `cmd/preflight`, `internal/preflight`) finds the problems a
+review gate would otherwise send back. Each one prints the file (and line, and commit), the reason
+and the fix. It exits 1 when any check fails, and 2 when it cannot run, for example with no
+`origin/main` (run `git fetch origin main`).
+
+- **private**: every line an outgoing commit adds, every outgoing commit message, and every
+  uncommitted or untracked file, against `internal/hygiene`'s rules, plus private strings: this
+  host's own name, and each line of `~/.config/intelligence/private-strings` (or the file
+  `PREFLIGHT_PRIVATE_STRINGS` names), such as other hosts' names. That file stays outside the
+  repository. A merge counts only lines neither parent had, so lines merged from `main` are not
+  flagged again. It also flags agent output or data files that an outgoing commit adds.
+  A line that a later commit removes is still published by the push, so the fix is to rewrite the
+  commit.
+- **whats-new**: a change to a page template, style sheet, browser script or the manifest under
+  `internal/web/` (not tests, fixtures, type declarations or `dist/`) adds a new entry to
+  `internal/whatsnew/entries.json`. A fix, refactor or internal change says so with a
+  `What's-New: none` line in a commit message.
+- **migrations**: each new migration in `internal/db/migrations/` has a well-formed timestamped
+  name and sorts after the newest one on `origin/main`, which production has already applied. The
+  branch renames or deletes no migration that is on `origin/main` (one main added since the branch
+  began is not missing, only not merged yet). The fix for one ordered too early is a
+  `git mv` to the current UTC time, which is safe because it has not landed.
+- **bundle**: when `internal/web/ts/`, `internal/web/dist/`, `scripts/build-web.mjs`,
+  `package.json` or `bun.lock` changes, `bun scripts/build-web.mjs --check` passes. It is skipped
+  when Bun is not installed (CI's `make check-web-dist` still runs it).
+
+`.githooks/pre-commit` and `.githooks/commit-msg` run the private check on the staged changes and
+on the message, so a private string never enters history. Concluding a merge checks only the
+lines that neither side had. When a host makes a workflow run's worktree of a repository that
+ships `.githooks`, it sets that worktree's own `core.hooksPath` to it (`extensions.worktreeConfig`,
+`git config --worktree`), so the main checkout and other worktrees keep their own hooks.
+
+`intelligence workflow next` and `skip` run the worktree's `scripts/preflight`, if its repository
+has one, and send the result with the move. A run whose preflight failed does not enter its
+first gate: the move is refused (409) with the output, so the problems go back to the step that
+made the change before any model review starts. Moves into later steps carry the result but do
+not wait on it, and a move without one, from an older CLI or a repository with no preflight,
+goes ahead as before.
+
 ## Routes
 
 Every page and read route needs a signed-in account and shows only its own hosts: a page sends a
