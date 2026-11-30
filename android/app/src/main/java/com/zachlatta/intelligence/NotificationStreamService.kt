@@ -29,7 +29,7 @@ import java.util.concurrent.TimeUnit
  * GET /api/notifications/stream on the configured Intelligence server.
  *
  * Uses the session cookie from Android WebView's CookieManager so signing in once in the app
- * authenticates both the WebView and the background bubble stream with no extra token setup.
+ * authenticates both the WebView and the background notification stream with no extra token setup.
  */
 class NotificationStreamService : Service() {
 
@@ -39,7 +39,7 @@ class NotificationStreamService : Service() {
     private var activeCall: Call? = null
 
     private lateinit var prefs: AppPrefs
-    private lateinit var bubbles: BubbleNotificationManager
+    private lateinit var notifier: ConversationNotifier
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -70,8 +70,8 @@ class NotificationStreamService : Service() {
     override fun onCreate() {
         super.onCreate()
         prefs = AppPrefs(this)
-        bubbles = BubbleNotificationManager(this)
-        bubbles.ensureChannels()
+        notifier = ConversationNotifier(this)
+        notifier.ensureChannels()
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
         } else {
@@ -79,8 +79,8 @@ class NotificationStreamService : Service() {
         }
         ServiceCompat.startForeground(
             this,
-            BubbleNotificationManager.SERVICE_NOTIFICATION_ID,
-            bubbles.buildServiceNotification("Connecting to Intelligence…"),
+            ConversationNotifier.SERVICE_NOTIFICATION_ID,
+            notifier.buildServiceNotification("Connecting to Intelligence…"),
             fgsType,
         )
     }
@@ -124,7 +124,7 @@ class NotificationStreamService : Service() {
 
             val cookieHeader = CookieManager.getInstance().getCookie(serverUrl).orEmpty()
             if (!cookieHeader.contains("intelligence_session=")) {
-                updateStatus("Sign in to enable bubbles")
+                updateStatus("Sign in to enable notifications")
                 delay(5_000L)
                 continue
             }
@@ -169,7 +169,7 @@ class NotificationStreamService : Service() {
                         }
                         else -> {
                             backoffMs = 2_000L
-                            updateStatus("Connected (bubbles active)")
+                            updateStatus("Connected")
                             val body = resp.body ?: return@use
                             val source = body.source()
                             val parser = SseParser()
@@ -182,7 +182,7 @@ class NotificationStreamService : Service() {
                                 if (frame.event == "notification") {
                                     val ev = SseParser.parseNotificationEvent(frame.data)
                                     if (ev != null) {
-                                        bubbles.showConversationBubble(serverUrl, ev)
+                                        notifier.showConversationNotification(serverUrl, ev)
                                     }
                                 }
                             }
@@ -209,8 +209,8 @@ class NotificationStreamService : Service() {
         ActiveConversationTracker.updateStreamStatus(status)
         val nm = getSystemService(NotificationManager::class.java)
         nm?.notify(
-            BubbleNotificationManager.SERVICE_NOTIFICATION_ID,
-            bubbles.buildServiceNotification(status),
+            ConversationNotifier.SERVICE_NOTIFICATION_ID,
+            notifier.buildServiceNotification(status),
         )
     }
 }

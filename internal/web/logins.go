@@ -15,7 +15,7 @@ import (
 // fix it, and fills the Plans page's history of interrupted agents. It reads through /api/sql and
 // writes only through POST /api/login-incidents/{id}/resolve.
 //
-//go:embed logins.js
+//go:embed dist/logins.js
 var loginsJS []byte
 
 var loginsScript = asset("logins.js", "text/javascript; charset=utf-8", loginsJS)
@@ -23,7 +23,7 @@ var loginsScript = asset("logins.js", "text/javascript; charset=utf-8", loginsJS
 // hostalerts.js shows a red note on every page for each host with active runs that stopped
 // reporting (host_silence_current, kept by internal/hostwatch). It only reads.
 //
-//go:embed hostalerts.js
+//go:embed dist/hostalerts.js
 var hostAlertsJS []byte
 
 var hostAlertsScript = asset("hostalerts.js", "text/javascript; charset=utf-8", hostAlertsJS)

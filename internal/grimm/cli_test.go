@@ -129,4 +129,11 @@ func TestCLIPostsAResultWithASummaryAndArtifactsAndShowsOneMessage(t *testing.T)
 	if !strings.Contains(CLIUsage, "bus show <id>") || !strings.Contains(CLIUsage, "--artifact PATH[@commit]") {
 		t.Error("usage does not document bus show and --artifact")
 	}
+	c, err = ParseCLI([]string{"bus", "post", "--to", "grimm", "--kind", "blocker", "Blocked on credentials."}, strings.NewReader(""))
+	if err != nil || c.Verb != "bus-post" || c.To != "grimm" || c.Kind != "blocker" || c.Text != "Blocked on credentials." {
+		t.Errorf("blocker post = %+v, %v", c, err)
+	}
+	if !strings.Contains(CLIUsage, "chat|handoff|question|blocker|result") {
+		t.Error("usage does not document blocker kind")
+	}
 }

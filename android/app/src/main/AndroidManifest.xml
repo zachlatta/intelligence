@@ -28,17 +28,10 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
         </activity>
-
-        <activity
-            android:name=".BubbleActivity"
-            android:allowEmbedded="true"
-            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
-            android:documentLaunchMode="always"
-            android:exported="false"
-            android:resizeableActivity="true"
-            android:theme="@style/Theme.Intelligence.Bubble"
-            android:windowSoftInputMode="adjustResize" />
 
         <activity
             android:name=".SettingsActivity"

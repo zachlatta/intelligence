@@ -16,7 +16,7 @@ var manifestJSON []byte
 //go:embed sw.js
 var swJS []byte
 
-//go:embed pwa.js
+//go:embed dist/pwa.js
 var pwaJS []byte
 
 //go:embed icon.svg

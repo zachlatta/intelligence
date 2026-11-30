@@ -17,12 +17,27 @@ interface Window {
   webkitAudioContext?: typeof AudioContext;
 }
 
-/** Set by localtime.js: formats instants in the reader's zone and localizes added content. */
+/** Set by localtime.ts: formats instants in the reader's zone and localizes added content. */
 declare var localTime:
   | {
       format: (name: string, d: Date) => string;
       scan: (root: Node | null | undefined) => void;
     }
+  | undefined;
+
+/** Set by attachments.ts: shared file and image picker for workflow tasks, replies, and prompts. */
+declare var imageAttachments:
+  | ((
+      text: HTMLElement,
+      zone?: HTMLElement,
+      options?: { panel?: HTMLElement; action?: HTMLElement | null },
+    ) => {
+      hasImages: () => boolean;
+      hasFiles: () => boolean;
+      setDisabled: (value: boolean) => void;
+      clear: () => void;
+      prompt: (value: string) => Promise<string>;
+    })
   | undefined;
 
 /**

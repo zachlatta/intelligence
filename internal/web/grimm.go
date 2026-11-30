@@ -55,7 +55,7 @@ func (a *app) grimmRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /grimm.css", grimmStyle)
 	mux.HandleFunc("GET /grimm_host.js", grimmHostScript)
 	mux.HandleFunc("GET /grimm_host.css", grimmHostStyle)
-	// The bare path has no page of its own; old test bubbles and hand-typed links land home.
+	// The bare path has no page of its own; old notification links and hand-typed links land home.
 	mux.Handle("GET /grimm", http.RedirectHandler("/", http.StatusSeeOther))
 	mux.Handle("GET /grimm/{$}", http.RedirectHandler("/", http.StatusSeeOther))
 	mux.HandleFunc("GET /grimm/{id}", a.page(func(v viewer) http.HandlerFunc { return a.grimmPage(v) }))
@@ -129,7 +129,7 @@ func (a *app) grimmCreate(v viewer) http.HandlerFunc {
 	}
 }
 
-// grimmUpdate is PUT /api/grimm/sessions/{id} {"maxWorkers", "title"}.
+// grimmUpdate is PUT /api/grimm/sessions/{id} {"maxWorkers", "maxDepth", "title"}.
 func (a *app) grimmUpdate(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var u grimm.SessionUpdate
@@ -258,11 +258,12 @@ func (a *app) grimmHire(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var h struct {
 			Role, Name, Provider, Model, Task string
+			Budget                            int
 		}
 		if !decodeGrimm(w, r, &h) {
 			return
 		}
-		wk, err := a.grimm.HireWorker(r.Context(), v.acct.ID, r.PathValue("id"), grimm.Hire{Role: h.Role, Name: h.Name, Provider: h.Provider, Model: h.Model, Task: h.Task})
+		wk, err := a.grimm.HireWorker(r.Context(), v.acct.ID, r.PathValue("id"), grimm.Hire{Role: h.Role, Name: h.Name, Provider: h.Provider, Model: h.Model, Task: h.Task, Budget: h.Budget})
 		if err != nil {
 			grimmError(w, err)
 			return

@@ -172,26 +172,26 @@ func TestNotificationStreamAuthLiveReplayAndClientLifecycle(t *testing.T) {
 		t.Fatalf("bob should see 0 stream clients, got: %s", bobSQL)
 	}
 
-	// 3. Emit a test notification for bob (must NOT reach alice) and then for alice (MUST reach alice).
-	postTest := func(c *http.Cookie) {
-		r, err := http.NewRequest("POST", srv.URL+"/api/notifications/test", strings.NewReader(`{}`))
-		if err != nil {
+	// 3. Record a notification for bob (must NOT reach alice) and then for alice (MUST reach alice).
+	accountID := func(user string) int64 {
+		var id int64
+		if err := d.Owner.QueryRow(context.Background(), `SELECT id FROM accounts WHERE username = $1`, user).Scan(&id); err != nil {
 			t.Fatal(err)
 		}
-		r.Header.Set("Content-Type", "application/json")
-		r.AddCookie(c)
-		res, err := srv.Client().Do(r)
-		if err != nil {
+		return id
+	}
+	aliceID, bobID := accountID("alice"), accountID("bob")
+	emit := func(acct int64) {
+		if _, err := webpush.RecordEvent(context.Background(), d.Owner, acct, webpush.NotificationEvent{
+			Kind: "grimm_reply", ConversationID: "grimm-abc", ConversationTitle: "Billing fix",
+			Title: "Grimm · Billing fix", Body: "Tests pass.", URL: "/grimm/abc",
+		}); err != nil {
 			t.Fatal(err)
-		}
-		defer res.Body.Close()
-		if res.StatusCode != http.StatusCreated {
-			t.Fatalf("POST /api/notifications/test: %d", res.StatusCode)
 		}
 	}
 
-	postTest(bobCookie)
-	postTest(aliceCookie)
+	emit(bobID)
+	emit(aliceID)
 
 	evFrame := readSSEEvent(t, br, 5*time.Second)
 	if evFrame.Event != "notification" || evFrame.ID == "" {
@@ -201,8 +201,8 @@ func TestNotificationStreamAuthLiveReplayAndClientLifecycle(t *testing.T) {
 	if err := json.Unmarshal([]byte(evFrame.Data), &ev); err != nil {
 		t.Fatalf("unmarshal event: %v (%s)", err, evFrame.Data)
 	}
-	if ev.Kind != "test" || ev.ConversationID == "" || ev.URL == "" {
-		t.Fatalf("unexpected test notification payload: %+v", ev)
+	if ev.Kind != "grimm_reply" || ev.ConversationID != "grimm-abc" || ev.URL != "/grimm/abc" {
+		t.Fatalf("unexpected notification payload: %+v", ev)
 	}
 
 	// 4. Disconnect stream and verify connected flips to false.
@@ -222,7 +222,7 @@ func TestNotificationStreamAuthLiveReplayAndClientLifecycle(t *testing.T) {
 	}
 
 	// 5. Emit another notification while disconnected, then reconnect with Last-Event-ID and verify replay!
-	postTest(aliceCookie)
+	emit(aliceID)
 
 	streamCtx2, cancelStream2 := context.WithCancel(context.Background())
 	defer cancelStream2()
@@ -248,26 +248,22 @@ func TestNotificationStreamAuthLiveReplayAndClientLifecycle(t *testing.T) {
 	}
 }
 
-// The test bubble must open a page that exists: an Android bubble for a sessionless test
-// once opened "/grimm", which has no route and showed "404 page not found".
-func TestNotificationTestEventURLIsRoutable(t *testing.T) {
+// The Android Bubbles test route is retired: it has no handler left to emit events.
+func TestNotificationTestRouteIsRetired(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
 	h := newServer(t, d, d.Owner, "test")
 
 	rec := post(t, h, "/api/notifications/test", "", []byte(`{}`))
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("POST /api/notifications/test: %d %s", rec.Code, rec.Body.String())
+	if rec.Code == http.StatusCreated || rec.Code == http.StatusOK {
+		t.Fatalf("POST /api/notifications/test = %d, want it gone", rec.Code)
 	}
-	var ev webpush.NotificationEvent
-	if err := json.Unmarshal(rec.Body.Bytes(), &ev); err != nil {
-		t.Fatalf("decode: %v (%s)", err, rec.Body.String())
+	var n int
+	if err := d.Owner.QueryRow(context.Background(), `SELECT count(*) FROM notification_events`).Scan(&n); err != nil {
+		t.Fatal(err)
 	}
-	if ev.URL != "/" {
-		t.Fatalf("test event URL = %q, want %q (the Grimm home)", ev.URL, "/")
-	}
-	if page := get(t, h, ev.URL, nil); page.Code != http.StatusOK {
-		t.Fatalf("GET %s = %d, want 200", ev.URL, page.Code)
+	if n != 0 {
+		t.Fatalf("notification_events has %d rows after the retired route, want 0", n)
 	}
 }
 

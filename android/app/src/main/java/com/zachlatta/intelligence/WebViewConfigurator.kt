@@ -30,7 +30,7 @@ import androidx.webkit.WebViewFeature
 import java.util.concurrent.Executors
 
 /**
- * Shared WebView configuration for both MainActivity and BubbleActivity:
+ * Shared WebView configuration for MainActivity:
  * - Enables JS, DOM storage, and WebAudio/MediaStream for AssemblyAI microphone dictation
  * - Appends IntelligenceAndroid/1.0 to the User-Agent so the web UI skips duplicate Web Push prompts
  * - Bridges WebChromeClient.onPermissionRequest(RESOURCE_AUDIO_CAPTURE) to Android RECORD_AUDIO permission

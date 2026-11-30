@@ -17,7 +17,7 @@ import (
 // Every request is timed (http_requests) and every signed-in page reports its own load timing
 // (pageload.js, POST /api/page-loads, page_loads): internal/timing.
 
-//go:embed pageload.js
+//go:embed dist/pageload.js
 var pageLoadJS []byte
 
 var pageLoadScript = asset("pageload.js", "text/javascript; charset=utf-8", pageLoadJS)

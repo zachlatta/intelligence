@@ -31,6 +31,18 @@ const (
 	DefaultMaxWorkers = 20
 	// MaxWorkersLimit is the highest cap a session can set.
 	MaxWorkersLimit = 100
+	// DefaultMaxDepth is how many levels of workers a new session's tree may have: the manager's
+	// workers and, when they have a hire budget, their sub-workers.
+	DefaultMaxDepth = 2
+	// MaxDepthLimit is the deepest tree a session can allow.
+	MaxDepthLimit = 3
+	// MaxChildren bounds one worker's live sub-workers.
+	MaxChildren = 5
+	// ManagerReserve is how many slots of the session cap a worker's hire may not take, so the
+	// manager can always hire.
+	ManagerReserve = 2
+	// MaxHiresPerMinute bounds how fast one worker hires.
+	MaxHiresPerMinute = 3
 	// ManagerProvider and ManagerModel are what the manager runs on by default.
 	ManagerProvider = "claude"
 	ManagerModel    = "claude-opus-5-5"
@@ -155,6 +167,7 @@ type Session struct {
 	WorkspaceID          string
 	WorkspaceError       string
 	MaxWorkers           int
+	MaxDepth             int
 	Status               string
 	ManagerProvider      string
 	ManagerModel         string
@@ -186,12 +199,12 @@ func session(ctx context.Context, tx pgx.Tx, account int64, id string) (Session,
 		return Session{}, err
 	}
 	var s Session
-	err := tx.QueryRow(ctx, `SELECT id::text, account_id, host, repo, title, branch, workspace_id, workspace_error, max_workers, status,
+	err := tx.QueryRow(ctx, `SELECT id::text, account_id, host, repo, title, branch, workspace_id, workspace_error, max_workers, max_depth, status,
 		requested_manager_provider, requested_manager_model, requested_manager_thinking,
 		container, container_image, container_status, container_id, container_error,
 		needs_context_rebuild, context_rebuild_reason
 		FROM grimm_sessions WHERE id = $1 AND ($2 = 0 OR account_id = $2)`, id, account).
-		Scan(&s.ID, &s.Account, &s.Host, &s.Repo, &s.Title, &s.Branch, &s.WorkspaceID, &s.WorkspaceError, &s.MaxWorkers, &s.Status,
+		Scan(&s.ID, &s.Account, &s.Host, &s.Repo, &s.Title, &s.Branch, &s.WorkspaceID, &s.WorkspaceError, &s.MaxWorkers, &s.MaxDepth, &s.Status,
 			&s.ManagerProvider, &s.ManagerModel, &s.ManagerThinking,
 			&s.Sandbox, &s.SandboxImage, &s.SandboxStatus, &s.SandboxContainerID, &s.SandboxError,
 			&s.NeedsContextRebuild, &s.ContextRebuildReason)

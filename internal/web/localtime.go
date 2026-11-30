@@ -14,7 +14,7 @@ import (
 // instant as its title. The text the server writes is the instant in UTC, for a browser that runs
 // no script. TestNoServerFormattedClockTimes keeps it so.
 
-//go:embed localtime.js
+//go:embed dist/localtime.js
 var localTimeJS []byte
 
 var localTimeScript = asset("localtime.js", "text/javascript; charset=utf-8", localTimeJS)

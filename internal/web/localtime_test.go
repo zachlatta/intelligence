@@ -172,7 +172,7 @@ func TestLocalTimeScriptUsesBrowserZone(t *testing.T) {
 		["time",{"datetime":"2026-11-10"},"November 10, 2026"],
         ["time",{"datetime":"2026-11-11T18:57:05Z","data-format":"clock"},"18:57"]]`
 	run := func(zone string) [][2]string {
-		cmd := exec.Command(node, "-e", localTimeHarness, "localtime.js", spec)
+		cmd := exec.Command(node, "-e", localTimeHarness, "dist/localtime.js", spec)
 		cmd.Env = append(os.Environ(), "TZ="+zone, "LANG=en_US.UTF-8", "LC_ALL=en_US.UTF-8")
 		out, err := cmd.CombinedOutput()
 		if err != nil {

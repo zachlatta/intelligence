@@ -3,18 +3,11 @@
   "compilerOptions": {
     "strict": true,
     "noUncheckedIndexedAccess": true,
-    "noImplicitOverride": true
+    "noImplicitOverride": true,
+    "moduleDetection": "force"
   },
   "include": [
-    "internal/web/attachments.js",
-    "internal/web/hostalerts.js",
-    "internal/web/localtime.js",
-    "internal/web/logins.js",
-    "internal/web/nav.js",
-    "internal/web/pageload.js",
-    "internal/web/pwa.js",
-    "internal/web/submitkeys.js",
-    "internal/web/whatsnew.js",
+    "internal/web/ts/**/*.ts",
     "internal/web/types/*.d.ts"
   ],
   "exclude": []

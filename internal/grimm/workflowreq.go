@@ -1728,6 +1728,8 @@ func queueCategoryLabel(cat string) string {
 		return "CPU"
 	case "load":
 		return "load"
+	case "concurrency":
+		return "concurrency"
 	case "queue_ahead":
 		return "runs ahead in queue"
 	case "host_away":
@@ -1739,6 +1741,9 @@ func queueCategoryLabel(cat string) string {
 	case "other":
 		return "capacity"
 	default:
+		if !strings.Contains(cat, "+") {
+			return cat
+		}
 		parts := strings.Split(cat, "+")
 		for i, p := range parts {
 			parts[i] = queueCategoryLabel(p)
