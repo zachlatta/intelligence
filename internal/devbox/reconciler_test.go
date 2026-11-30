@@ -1141,3 +1141,59 @@ func TestOrphanSweepWaitsForAnOrderStillInFlight(t *testing.T) {
 		t.Error("orphan never swept once the order was over")
 	}
 }
+
+// A provisioning box turns ready once its host is connected and seen in the last minute, and not
+// before: a host that never joined, or whose last report is stale, leaves it provisioning.
+func TestReconcilePromotesProvisioningOnceTheHostConnects(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := context.Background()
+	fp := devbox.NewFakeProvider("hetzner_auction")
+	now := t0.Add(2 * time.Minute)
+	rec := &devbox.Reconciler{
+		DB:        f.d.Owner,
+		Providers: map[string]devbox.Provider{"hetzner_auction": fp},
+		Now:       func() time.Time { return now },
+	}
+	var id string
+	if err := f.d.Owner.QueryRow(ctx, `INSERT INTO devbox_instances
+		(account_id, host_name, provider, hourly_usd, monthly_usd, state, created_at, idle_timeout_min, hard_expires_at, spend_cap_usd, accrued_usd)
+		VALUES ($1, 'devbox-join-1', 'hetzner_auction', 0.2, 100, 'provisioning', $2, 60, $3, 2.5, 0)
+		RETURNING id::text`, f.accountID, t0, t0.Add(8*time.Hour)).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	stateOf := func() (string, *time.Time) {
+		t.Helper()
+		var state string
+		var readyAt *time.Time
+		if err := f.d.Owner.QueryRow(ctx, `SELECT state, ready_at FROM devbox_instances WHERE id = $1`, id).Scan(&state, &readyAt); err != nil {
+			t.Fatal(err)
+		}
+		return state, readyAt
+	}
+
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if state, _ := stateOf(); state != "provisioning" {
+		t.Fatalf("state = %s before the host joined, want provisioning", state)
+	}
+
+	f.exec(`INSERT INTO hosts (name, last_seen, stream_id, connected) VALUES ('devbox-join-1', $1, gen_random_uuid(), true)`,
+		now.Add(-2*time.Minute))
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if state, _ := stateOf(); state != "provisioning" {
+		t.Fatalf("state = %s with a stale host report, want provisioning", state)
+	}
+
+	f.exec(`UPDATE hosts SET last_seen = $2 WHERE name = $1`, "devbox-join-1", now)
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	state, readyAt := stateOf()
+	if state != "ready" || readyAt == nil || !readyAt.Equal(now) {
+		t.Fatalf("state = %s ready_at = %v once the host connected, want ready at %v", state, readyAt, now)
+	}
+}
