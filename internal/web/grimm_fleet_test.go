@@ -122,7 +122,7 @@ func TestGrimmPhoneTabsAndFleetMarkup(t *testing.T) {
 			t.Errorf("grimm.html missing %s", want)
 		}
 	}
-	for _, want := range []string{`.grimm[data-tab="fleet"] .g-fleet`, `.grimm[data-tab="needs"]`, `.g-fleet { display: none; }`} {
+	for _, want := range []string{`.grimm[data-tab="fleet"] .g-fleet`, `.grimm[data-tab="needs"]`, `.g-col.g-fleet { display: none; }`} {
 		if !strings.Contains(css, want) {
 			t.Errorf("grimm.css missing %q", want)
 		}
@@ -130,10 +130,11 @@ func TestGrimmPhoneTabsAndFleetMarkup(t *testing.T) {
 }
 
 // TestGrimmFleetAndModulesBunSuite runs the page tests for the split Grimm modules: keyed Fleet and
-// roster rendering, the phone chat filter, and tabs that keep their scroll position.
+// roster rendering, the phone chat filter, tabs that keep their scroll position, and the layout
+// grimm.css gives each width and tab (Fleet only on the phone's Fleet tab).
 func TestGrimmFleetAndModulesBunSuite(t *testing.T) {
 	t.Parallel()
-	for _, f := range []string{"ts/grimm/fleet.test.ts", "ts/grimm/keyed.test.ts", "ts/grimm/page.test.ts"} {
+	for _, f := range []string{"ts/grimm/fleet.test.ts", "ts/grimm/keyed.test.ts", "ts/grimm/page.test.ts", "ts/grimm/layout.test.ts"} {
 		runBunTest(t, f, "")
 	}
 }

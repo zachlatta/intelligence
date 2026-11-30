@@ -175,8 +175,9 @@
 
 .g-tabs { display: none; }
 /* The Fleet tab and the Needs you empty state are phone-only: wider screens show the Team,
-   Workflows and Updates columns and the pinned tray instead. */
-.g-fleet { display: none; }
+   Workflows and Updates columns and the pinned tray instead. .g-col.g-fleet outranks .g-col's
+   display: flex; the phone rule .grimm[data-tab="fleet"] .g-fleet outranks this one. */
+.g-col.g-fleet { display: none; }
 .g-needs-empty { display: none; }
 .g-col { min-height: 0; min-width: 0; display: flex; flex-direction: column; }
 .g-left { grid-area: left; border-right: 1px solid var(--line); overflow-y: auto; background: var(--bg-subtle); }
