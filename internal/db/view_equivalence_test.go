@@ -88,6 +88,151 @@ func TestModelGroupCandidatesMatchesReference(t *testing.T) {
 	}
 }
 
+// TestGrimmQuotaMatchesReference proves that the rewritten grimm_quota view produces identical
+// rows, columns, and values to the original correlated-lateral definition across multiple
+// sessions, live-worker spread penalties (starting/running/idle vs finished), deduplication
+// across model groups, non-subscription provider filtering, and RLS account scoping.
+func TestGrimmQuotaMatchesReference(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	ctx := context.Background()
+
+	readerA, _ := seedQuotaEquivalenceFixture(t, d)
+
+	var acctA, acctB int64
+	if err := d.Owner.QueryRow(ctx, `SELECT account_id FROM host_keys WHERE host = 'host-ok'`).Scan(&acctA); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Owner.QueryRow(ctx, `SELECT account_id FROM host_keys WHERE host = 'host-other'`).Scan(&acctB); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add a second active model group with a duplicate entry and a copilot entry to test
+	// DISTINCT ON deduplication and non-subscription provider filtering.
+	groupA2 := "55555555-5555-5555-5555-555555555555"
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO model_groups (id, account_id, token, name) VALUES ($1::uuid, $2, 'grp_a2_model', 'Group A2')`, groupA2, acctA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO usage_accounts (provider, account, first_seen, last_seen) VALUES ('copilot', 'cp@example.com', now(), now()) ON CONFLICT DO NOTHING`); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []struct {
+		pos    int
+		prov   string
+		model  string
+		login  string
+		enable bool
+	}{
+		{1, "claude", "claude-opus-4-6", "a@example.com", false}, // duplicate of eligible entry in groupA
+		{2, "copilot", "gpt-4o", "cp@example.com", true},         // filtered out by grimm_quota
+	} {
+		if _, err := d.Owner.Exec(ctx, `
+			INSERT INTO model_group_members (account_id, group_id, position, provider, model, thinking, login, long_window, enabled)
+			VALUES ($1, $2::uuid, $3, $4, $5, 'high', $6, '7d', $7)`,
+			acctA, groupA2, m.pos, m.prov, m.model, m.login, m.enable); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Seed Grimm sessions (two for account A on different hosts, one for account B).
+	var sessOk, sessDown string
+	if err := d.Owner.QueryRow(ctx, `
+		INSERT INTO grimm_sessions (account_id, host, repo, branch, title, status)
+		VALUES ($1, 'host-ok', '/repo', 'grimm-ok', 'Session OK', 'active') RETURNING id`, acctA).Scan(&sessOk); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Owner.QueryRow(ctx, `
+		INSERT INTO grimm_sessions (account_id, host, repo, branch, title, status)
+		VALUES ($1, 'host-down', '/repo', 'grimm-down', 'Session Down', 'active') RETURNING id`, acctA).Scan(&sessDown); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Owner.Exec(ctx, `
+		INSERT INTO grimm_sessions (account_id, host, repo, branch, title, status)
+		VALUES ($1, 'host-other', '/repo', 'grimm-b', 'Session B', 'active')`, acctB); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed Grimm workers on sessOk: 2 live (starting + running) on claude/a@example.com/7d,
+	// 1 live (idle) on claude/a@example.com/fable/7d, and 1 archived (must not count).
+	for _, w := range []struct {
+		name, status, prov, login, win string
+	}{
+		{"w1", "starting", "claude", "a@example.com", "7d"},
+		{"w2", "running", "claude", "a@example.com", "7d"},
+		{"w3", "idle", "claude", "a@example.com", "fable/7d"},
+		{"w4", "archived", "claude", "a@example.com", "7d"},
+	} {
+		if _, err := d.Owner.Exec(ctx, `
+			INSERT INTO grimm_workers (session_id, account_id, host, name, role, provider, model, login, long_window, status)
+			VALUES ($1::uuid, $2, 'host-ok', $3, 'worker', $4, 'claude-opus-4-6', $5, $6, $7)`,
+			sessOk, acctA, w.name, w.prov, w.login, w.win, w.status); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	tx, err := readerA.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+
+	gotRows := queryJSONRows(t, ctx, tx, `
+		SELECT row_to_json(t)::text
+		FROM (
+			SELECT * FROM grimm_quota
+			ORDER BY session_id, provider, model, thinking, login, long_window
+		) t`)
+
+	wantRows := queryJSONRows(t, ctx, tx, `
+		SELECT row_to_json(t)::text
+		FROM (
+			SELECT s.id AS session_id, c.provider, c.model, c.thinking, c.login, c.long_window,
+			       c.remaining_pct, c.resets_at, c.last_observed, c.score AS raw_score,
+			       c.expected_remaining_pct,
+			       live.n AS live_workers, 15.0 * live.n AS spread_penalty, c.score - 15.0 * live.n AS score,
+			       c.eligible, c.reason, c.needs_switch, c.host_auth_status
+			FROM grimm_sessions s
+			CROSS JOIN LATERAL (
+				SELECT DISTINCT ON (c.provider, c.model, c.thinking, c.login, c.long_window) c.*
+				FROM model_group_candidates c
+				WHERE c.account_id = s.account_id AND c.host = s.host
+				  AND NOT EXISTS (SELECT 1 FROM provider_plan_settings ps WHERE ps.provider = c.provider AND NOT ps.enabled)
+				  AND c.provider NOT IN ('copilot', 'opencode', 'pi', 'omp')
+				ORDER BY c.provider, c.model, c.thinking, c.login, c.long_window, c.eligible DESC, c.score DESC NULLS LAST
+			) c
+			CROSS JOIN LATERAL (
+				SELECT count(*)::int AS n FROM grimm_workers w
+				WHERE w.session_id = s.id AND w.status IN ('starting', 'running', 'idle')
+				  AND w.provider = c.provider AND w.login = c.login AND w.long_window = c.long_window
+			) live
+			ORDER BY s.id, c.provider, c.model, c.thinking, c.login, c.long_window
+		) t`)
+
+	if len(gotRows) < 10 {
+		t.Fatalf("fixture produced only %d grimm_quota rows, expected rich coverage (>=10)", len(gotRows))
+	}
+	if !reflect.DeepEqual(gotRows, wantRows) {
+		t.Fatalf("grimm_quota mismatch:\ngot  (%d rows): %v\nwant (%d rows): %v",
+			len(gotRows), gotRows, len(wantRows), wantRows)
+	}
+
+	// Sanity-check that spread penalty and copilot filtering actually fired.
+	sawLive2 := false
+	for _, r := range gotRows {
+		if r["provider"] == "copilot" {
+			t.Errorf("copilot should be excluded from grimm_quota: %v", r)
+		}
+		if r["session_id"] == sessOk && r["login"] == "a@example.com" && r["long_window"] == "7d" {
+			if n, ok := r["live_workers"].(float64); ok && n == 2 {
+				sawLive2 = true
+			}
+		}
+	}
+	if !sawLive2 {
+		t.Errorf("expected live_workers=2 for claude/a@example.com/7d on sessOk")
+	}
+}
+
 // seedQuotaEquivalenceFixture populates two accounts, multiple hosts, model groups, usage readings
 // (including elapsed, rolling-deadline, Fable, short-window gate, and stale windows), login
 // incidents, recent suggestions, and Grimm sessions/workers.
