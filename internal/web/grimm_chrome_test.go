@@ -171,7 +171,7 @@ if (!isMac) {
 console.log("ok");
 `
 	for _, plat := range []string{"MacIntel", "Linux x86_64"} {
-		out, err := exec.Command(node, "-e", harness, "nav.js", plat).CombinedOutput()
+		out, err := exec.Command(node, "-e", harness, "dist/nav.js", plat).CombinedOutput()
 		if err != nil || strings.TrimSpace(string(out)) != "ok" {
 			t.Fatalf("nav.js (%s): %v\n%s", plat, err, out)
 		}

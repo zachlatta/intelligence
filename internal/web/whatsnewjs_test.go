@@ -80,7 +80,7 @@ func TestWhatsNewScriptBehaviour(t *testing.T) {
 		{"dismissing the note", "/", three, "dismiss",
 			`{"label":"What's New, 3 unseen","count":"3","posts":[],"note":true,"after":{"label":null,"count":"","posts":[["c","b","a"]],"note":false}}`},
 	} {
-		out, err := exec.Command(node, "-e", whatsNewHarness, "whatsnew.js", tc.path, tc.unseen, tc.act).CombinedOutput()
+		out, err := exec.Command(node, "-e", whatsNewHarness, "dist/whatsnew.js", tc.path, tc.unseen, tc.act).CombinedOutput()
 		if err != nil || strings.TrimSpace(string(out)) != tc.want {
 			t.Errorf("%s: %v\n got %s\nwant %s", tc.name, err, strings.TrimSpace(string(out)), tc.want)
 		}
