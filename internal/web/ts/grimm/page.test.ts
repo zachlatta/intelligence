@@ -22,11 +22,15 @@ beforeAll(async () => {
 });
 
 const PAGE = `<body class="grimm-body">
-<header class="g-bar topbar"><span id="g-picker-label"></span><button id="g-picker-btn"></button><span id="g-picker-dot"></span>
+<header class="g-bar topbar"><div id="g-picker-wrap"><span id="g-picker-label"></span><button id="g-picker-btn"></button><span id="g-picker-dot"></span>
+  <div id="g-picker-pop" hidden><ul class="g-picker-list"><li><a href="/grimm/${SESSION}" class="is-current"><span class="g-picker-name">app <span class="g-sandbox-tag">Sandbox</span></span></a></li></ul>
+    <button type="button" id="g-picker-rename">Rename this session…</button></div>
+  <form id="g-rename-pop" hidden><input type="text" id="g-rename-input" maxlength="200"><button type="submit" id="g-rename-save">Save</button>
+    <button type="button" id="g-rename-cancel">Cancel</button><p id="g-rename-error"></p></form></div>
   <span id="g-chip"><span id="g-repo"></span><code id="g-branch"></code></span>
   <button id="g-cap"><b id="g-cap-live"></b>/<b id="g-cap-max"></b></button>
   <span id="g-pill"><span id="g-pill-label"></span><span id="g-model"></span></span>
-  <button id="g-bar-toggle"></button><div id="g-more-pop" hidden></div></header>
+  <button id="g-bar-toggle"></button><div id="g-more-pop" hidden><button type="button" id="g-more-rename">Rename session…</button></div></header>
 <div id="grimm" class="grimm" data-session="${SESSION}" data-status="active" data-tab="chat" data-cap-limit="100">
   <nav class="g-tabs" id="g-tabs">
     <button type="button" data-tab="needs">Needs you <span id="g-needs-count" hidden></span></button>
@@ -81,6 +85,8 @@ interface MQ { matches: boolean; media: string; fns: (() => void)[]; addEventLis
 let dom: DomEnv;
 let phone = true;
 const queries: MQ[] = [];
+let puts: { url: string; body: unknown }[] = [];
+let putStatus = 204;
 let subjects: Record<string, { item_id: string; wakeup_id: number; worker?: string; run_id?: string; summary: string }[]> = {};
 const g = globalThis as Record<string, unknown>;
 const saved = new Map<string, unknown>();
@@ -125,7 +131,14 @@ beforeEach(() => {
   (dom.window as unknown as Record<string, unknown>).matchMedia = mm;
   g.CSS = { escape: (s: string) => String(s).replace(/["\\]/g, "\\$&") };
   g.setInterval = () => 0; // no 1 s ticker between tests
-  g.fetch = async (_url: string, opts: { body?: string }) => {
+  puts = [];
+  putStatus = 204;
+  g.fetch = async (url: string, opts: { method?: string; body?: string }) => {
+    if (opts && opts.method === "PUT") {
+      puts.push({ url, body: JSON.parse(opts.body || "{}") });
+      if (putStatus >= 400) return { ok: false, status: putStatus, headers: new Headers({ "content-type": "application/json" }), json: async () => ({ error: "the server is down" }), text: async () => JSON.stringify({ error: "the server is down" }) };
+      return { ok: true, status: 204, headers: new Headers(), json: async () => ({}), text: async () => "" };
+    }
     const q = opts && opts.body ? (JSON.parse(opts.body) as { query?: string }).query || "" : "";
     const rows: unknown[][] = [];
     if (q.includes("grimm_update_subjects")) {
@@ -323,5 +336,77 @@ describe("Grimm page on a desktop", () => {
     ($("#g-roster .g-card[data-worker=nova]") as HTMLElement).click();
     expect($("#g-focus").hidden).toBe(false);
     expect($("#grimm").dataset.tab).toBe("chat");
+  });
+});
+
+describe("Renaming a started session", () => {
+  const key = (k: string): void => { $("#g-rename-input").dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true })); };
+  const submit = (): void => { $("#g-rename-pop").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); };
+
+  test("the ⋯ menu opens it with the current name; Enter saves and the header, picker and tab title follow", async () => {
+    setPhone(false);
+    await boot([], []);
+    expect($("#g-picker-label").textContent).toBe("/w/app");
+    stream().emit("state", { session: { ...session, title: "app" }, workers: [], directives: [], quota: [] });
+    await tick(5);
+    expect(document.title).toBe("Grimm · app");
+
+    ($("#g-more-rename") as HTMLButtonElement).click();
+    expect($("#g-rename-pop").hidden).toBe(false);
+    const inp = $<HTMLInputElement>("#g-rename-input");
+    expect(inp.value).toBe("app");
+    inp.value = "  Launch plan  ";
+    submit();
+    await tick(5);
+    expect(puts).toEqual([{ url: `/api/grimm/sessions/${SESSION}`, body: { title: "Launch plan" } }]);
+    expect($("#g-rename-pop").hidden).toBe(true);
+    expect($("#g-picker-label").textContent).toBe("Launch plan");
+    expect($("#g-repo").textContent).toBe("Launch plan");
+    expect(document.title).toBe("Grimm · Launch plan");
+    expect($(".g-picker-list a.is-current .g-picker-name").textContent).toBe("Launch plan Sandbox");
+
+    // A later stream state keeps the new name (the server pushes it after the PUT).
+    stream().emit("state", { session: { ...session, title: "Launch plan" }, workers: [], directives: [], quota: [] });
+    await tick(5);
+    expect($("#g-picker-label").textContent).toBe("Launch plan");
+  });
+
+  test("a blank name is refused in place; Escape cancels without saving", async () => {
+    await boot([], []);
+    ($("#g-picker-rename") as HTMLButtonElement).click();
+    const inp = $<HTMLInputElement>("#g-rename-input");
+    inp.value = "   ";
+    submit();
+    await tick(5);
+    expect(puts).toEqual([]);
+    expect($("#g-rename-error").textContent).toBe("Enter a name.");
+    expect($("#g-rename-pop").hidden).toBe(false);
+    inp.value = "Something else";
+    key("Escape");
+    expect($("#g-rename-pop").hidden).toBe(true);
+    expect(puts).toEqual([]);
+    expect($("#g-picker-label").textContent).toBe("/w/app");
+  });
+
+  test("an API failure keeps the popover open with the error and the old name", async () => {
+    await boot([], []);
+    putStatus = 500;
+    ($("#g-more-rename") as HTMLButtonElement).click();
+    $<HTMLInputElement>("#g-rename-input").value = "New name";
+    submit();
+    await tick(5);
+    expect(puts.length).toBe(1);
+    expect($("#g-rename-pop").hidden).toBe(false);
+    expect($("#g-rename-error").textContent).toContain("Could not rename");
+    expect($("#g-picker-label").textContent).toBe("/w/app");
+  });
+
+  test("an ended session offers no rename", async () => {
+    const es = stream();
+    es.emit("state", { session: { ...session, status: "archived" }, workers: [], directives: [], quota: [] });
+    es.emit("thread", { items: [], reset: true, more: false });
+    await tick(5);
+    expect($("#g-more-rename").hidden).toBe(true);
+    expect($("#g-picker-rename").hidden).toBe(true);
   });
 });

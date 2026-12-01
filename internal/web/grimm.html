@@ -44,9 +44,20 @@
       </details>
       {{end}}
       <div class="g-picker-foot">
+        <button type="button" class="btn sm ghost" id="g-picker-rename"{{if ne .CurrentStatus "active"}} hidden{{end}}>Rename this session…</button>
         <a class="btn sm ghost" href="/?new=1">＋ New session</a>
       </div>
     </div>
+    <form class="g-rename-pop" id="g-rename-pop" role="dialog" aria-label="Rename session" autocomplete="off" hidden>
+      <label class="g-rename-label" for="g-rename-input">Session name</label>
+      <div class="g-rename-row">
+        <input type="text" id="g-rename-input" maxlength="200" required spellcheck="false" enterkeyhint="done">
+        <button type="submit" class="btn sm primary" id="g-rename-save">Save</button>
+        <button type="button" class="btn sm ghost" id="g-rename-cancel">Cancel</button>
+      </div>
+      <p class="g-rename-hint muted small">Enter saves · Esc cancels</p>
+      <p class="g-rename-error" id="g-rename-error" role="alert"></p>
+    </form>
   </div>
   <button type="button" class="g-mgr-host" id="g-mgr-host"{{if .CurrentHost}} data-host="{{.CurrentHost}}"{{end}} aria-haspopup="dialog" aria-controls="g-host-sheet" aria-expanded="false" hidden></button>
   <span class="g-chip" id="g-chip" title=""><span class="g-repo" id="g-repo">…</span><code class="g-branch" id="g-branch"></code><span class="g-sandbox" id="g-sandbox" data-status="{{.CurrentSandboxStatus}}"{{if not .CurrentSandbox}} hidden{{end}} title="{{.CurrentSandboxImage}}"><span class="g-sandbox-icon" aria-hidden="true">⬡</span><span class="g-sandbox-label" id="g-sandbox-label">{{if .CurrentSandbox}}{{if eq .CurrentSandboxStatus "running"}}Sandboxed{{else if eq .CurrentSandboxStatus "removed"}}Sandbox removed{{else if eq .CurrentSandboxStatus "removing"}}Removing sandbox…{{else if eq .CurrentSandboxStatus "failed"}}Sandbox failed{{else}}Starting sandbox…{{end}}{{end}}</span></span></span>
@@ -75,6 +86,7 @@
       <button type="button" class="g-more-item g-more-sheet-item" role="menuitem" id="g-more-quota"><span>Plans &amp; Quota…</span><span class="g-more-meta" id="g-more-quota-val"></span></button>
       <button type="button" class="g-more-item g-more-sheet-item" role="menuitem" id="g-more-directives"><span>Standing directives…</span><span class="g-more-meta" id="g-more-directives-val"></span></button>
       <button type="button" class="g-more-item" role="menuitem" id="g-more-map" aria-controls="g-map"><span>Workflow map…</span><span class="g-more-meta" id="g-more-map-val"></span></button>
+      <button type="button" class="g-more-item" role="menuitem" id="g-more-rename"{{if ne .CurrentStatus "active"}} hidden{{end}}><span>Rename session…</span></button>
       <button type="button" class="g-more-item" role="menuitem" id="g-more-cap"{{if ne .CurrentStatus "active"}} hidden{{end}}><span>Worker cap…</span><span class="g-more-meta" id="g-more-cap-val"></span></button>
       <div class="g-more-info" id="g-more-sandbox"{{if not .CurrentSandbox}} hidden{{end}}><span>Sandbox</span><span class="g-more-meta" id="g-more-sandbox-val">{{if .CurrentSandbox}}{{if .CurrentSandboxStatus}}{{.CurrentSandboxStatus}}{{else}}starting{{end}}{{end}}</span></div>
       <div class="g-more-info" id="g-more-model"><span>Model</span><span class="g-more-meta" id="g-more-model-val"></span></div>

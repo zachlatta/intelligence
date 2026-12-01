@@ -1940,7 +1940,11 @@ redeploy or a restart loses nothing.
   because Grimm's agents write files: answer agents may run in desk's checkout itself only because
   they write nothing there. Its **live-worker cap** is 20 unless set otherwise
   (1 to 100, `PUT /api/grimm/sessions/{id}` or `/cap N`), shown in the page's header as Workers
-  live/cap. A new session starts with the seed directive `grimm.SeedDirective`: never push,
+  live/cap. An active session can be **renamed** at any time (`PUT /api/grimm/sessions/{id}`
+  `{"title"}`, 1 to 200 bytes after trimming): the ⋯ menu's Rename session… or the session picker's
+  Rename this session… opens a box under the picker (Enter saves, Esc cancels). The title is
+  `grimm_sessions.title`, so the header, the picker, the tab title and `/api/sql` all show it, and a
+  real change logs a `rename` event. A new session starts with the seed directive `grimm.SeedDirective`: never push,
   deploy, publish, open pull requests or send external messages, with one exception (Zach,
   2026-11-29): in desk, the manager and its workers land the session's own `work/YYYY-MM-DD-*`
   notes on desk `main` with desk's `bin/land`, after a secrets check and transient cleanup (desk's

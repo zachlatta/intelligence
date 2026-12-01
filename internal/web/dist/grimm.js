@@ -2702,6 +2702,15 @@
     const pickerLabel = $("#g-picker-label");
     if (pickerLabel)
       pickerLabel.textContent = s.title || s.repo || "";
+    setCurrentPickerName(s.title || s.repo || "");
+    const moreRename = $("#g-more-rename");
+    if (moreRename)
+      moreRename.hidden = archived;
+    const pickerRename = $("#g-picker-rename");
+    if (pickerRename)
+      pickerRename.hidden = archived;
+    if (archived)
+      closeRename(false);
     const chipEl = $("#g-chip");
     if (chipEl)
       chipEl.title = `${s.repo} on ${s.host}
@@ -2910,6 +2919,104 @@ worktree failed: ` + s.workspace_error : ""}`;
         btn.focus();
     }
   }
+  function setCurrentPickerName(name) {
+    const el = $(".g-picker-list a.is-current .g-picker-name");
+    if (!el || !name)
+      return;
+    const first = el.firstChild;
+    const text = first && first.nodeType === 3 ? first : null;
+    const want = name + ((text ? text.nextSibling : first) ? " " : "");
+    if (text) {
+      if (text.textContent !== want)
+        text.textContent = want;
+    } else {
+      el.insertBefore(document.createTextNode(want), first);
+    }
+  }
+  var renameSaving = false;
+  var renameMaxBytes = 200;
+  function openRename() {
+    const pop = $("#g-rename-pop"), inp = $("#g-rename-input"), err = $("#g-rename-error");
+    if (!pop || !inp || S.session.status === "archived")
+      return;
+    closePicker(false);
+    closeCapPopover(false);
+    setBarExpanded(false);
+    if (err)
+      err.textContent = "";
+    inp.value = S.session.title || S.session.repo || "";
+    pop.hidden = false;
+    if (matchMedia("(max-width: 780px)").matches) {
+      const btn = $("#g-picker-btn");
+      const r = btn ? btn.getBoundingClientRect() : null;
+      const anchor = r && r.height > 0 ? r.bottom : $(".g-bar")?.getBoundingClientRect().bottom || 40;
+      pop.style.top = Math.round(anchor + 6) + "px";
+    } else {
+      pop.style.top = "";
+    }
+    inp.focus();
+    inp.select();
+  }
+  function closeRename(refocus) {
+    const pop = $("#g-rename-pop");
+    if (!pop || pop.hidden)
+      return;
+    pop.hidden = true;
+    const err = $("#g-rename-error");
+    if (err)
+      err.textContent = "";
+    if (refocus)
+      $("#g-picker-btn")?.focus();
+  }
+  function renameProblem(raw) {
+    const t = raw.trim();
+    if (!t)
+      return "Enter a name.";
+    if (new TextEncoder().encode(t).length > renameMaxBytes)
+      return `Keep the name under ${renameMaxBytes} characters.`;
+    return "";
+  }
+  async function saveRename() {
+    if (renameSaving)
+      return;
+    const pop = $("#g-rename-pop"), inp = $("#g-rename-input"), err = $("#g-rename-error"), saveBtn = $("#g-rename-save");
+    if (!pop || pop.hidden || !inp)
+      return;
+    const problem = renameProblem(inp.value);
+    if (problem) {
+      if (err)
+        err.textContent = problem;
+      inp.focus();
+      return;
+    }
+    const title = inp.value.trim();
+    if (title === (S.session.title || "")) {
+      closeRename(true);
+      return;
+    }
+    if (err)
+      err.textContent = "";
+    renameSaving = true;
+    if (saveBtn)
+      saveBtn.disabled = true;
+    inp.readOnly = true;
+    try {
+      await updateGrimmSession(S.id, { title });
+      S.session.title = title;
+      renderSession();
+      closeRename(true);
+      toast(`Renamed to “${title}”.`);
+    } catch (e) {
+      if (err)
+        err.textContent = `Could not rename: ${errMsg(e)}`;
+      inp.focus();
+    } finally {
+      renameSaving = false;
+      if (saveBtn)
+        saveBtn.disabled = false;
+      inp.readOnly = false;
+    }
+  }
   var capSaving = false;
   function capLimit() {
     return +(root?.dataset.capLimit || 0) || 100;
@@ -3078,6 +3185,36 @@ worktree failed: ` + s.workspace_error : ""}`;
         return;
       if (!$("#g-cap-wrap")?.contains(e.target))
         saveCapPopover();
+    });
+    $("#g-more-rename")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openRename();
+    });
+    $("#g-picker-rename")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openRename();
+    });
+    $("#g-rename-pop")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      saveRename();
+    });
+    $("#g-rename-cancel")?.addEventListener("click", () => closeRename(true));
+    $("#g-rename-input")?.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeRename(true);
+      }
+    });
+    $("#g-rename-input")?.addEventListener("input", () => {
+      const err = $("#g-rename-error");
+      if (err)
+        err.textContent = "";
+    });
+    document.addEventListener("mousedown", (e) => {
+      const pop = $("#g-rename-pop");
+      if (pop && !pop.hidden && !pop.contains(e.target))
+        closeRename(false);
     });
     $("#g-picker-btn")?.addEventListener("click", () => {
       const pop = $("#g-picker-pop");
@@ -5629,7 +5766,7 @@ ${d.text}`))
         label: () => "Send",
         send: () => send(),
         warn: (msg) => toast(msg, true),
-        active: () => !isSending() && ($("#g-cap-pop")?.hidden ?? true) && !S.focus && !$(".g-lightbox") && root?.dataset.tab === "chat"
+        active: () => !isSending() && ($("#g-cap-pop")?.hidden ?? true) && ($("#g-rename-pop")?.hidden ?? true) && !S.focus && !$(".g-lightbox") && root?.dataset.tab === "chat"
       });
     }
     document.addEventListener("keydown", (e) => {
@@ -5660,6 +5797,11 @@ ${d.text}`))
         const capPop = $("#g-cap-pop");
         if (capPop && !capPop.hidden) {
           closeCapPopover(true);
+          return;
+        }
+        const renamePop = $("#g-rename-pop");
+        if (renamePop && !renamePop.hidden) {
+          closeRename(true);
           return;
         }
         const fPop = $("#g-focus-more-pop");

@@ -13,7 +13,7 @@ import { cleanUpdateBody, parseFileURL, resolveRelativePath } from "./grimm/mark
 import { describeTool, grimmCalls, statusHTML } from "./grimm/tools";
 import { PHONE_MQ, S, isArchived, md, root, toast } from "./grimm/state";
 import { bindThread, nearBottom, reconcileThread, refilterChat, scrollBottom } from "./grimm/thread";
-import { bindHeader, closeCapPopover, closePicker, renderSession, setBarExpanded } from "./grimm/header";
+import { bindHeader, closeCapPopover, closePicker, closeRename, renderSession, setBarExpanded } from "./grimm/header";
 import { bindEndDialog, closeEndDialog } from "./grimm/enddialog";
 import { liveChildrenOf, subtreeOf, workerNode } from "./grimm/team";
 import { bindPanels } from "./grimm/panels";
@@ -136,7 +136,7 @@ function bindSession(): void {
       label: () => "Send",
       send: () => send(),
       warn: (msg: string) => toast(msg, true),
-      active: () => !isSending() && ($("#g-cap-pop")?.hidden ?? true) && !S.focus && !$(".g-lightbox") && root?.dataset.tab === "chat",
+      active: () => !isSending() && ($("#g-cap-pop")?.hidden ?? true) && ($("#g-rename-pop")?.hidden ?? true) && !S.focus && !$(".g-lightbox") && root?.dataset.tab === "chat",
     });
   }
 
@@ -149,6 +149,7 @@ function bindSession(): void {
       const endDlg = $("#g-end-dialog"); if (endDlg && !endDlg.hidden) { closeEndDialog(true); return; }
       const pickerPop = $("#g-picker-pop"); if (pickerPop && !pickerPop.hidden) { closePicker(true); return; }
       const capPop = $("#g-cap-pop"); if (capPop && !capPop.hidden) { closeCapPopover(true); return; }
+      const renamePop = $("#g-rename-pop"); if (renamePop && !renamePop.hidden) { closeRename(true); return; }
       const fPop = $("#g-focus-more-pop"); if (fPop && !fPop.hidden) { closeFocusMenu(); return; }
       const target = e.target as Element | null;
       if (S.focus && !(target && typeof target.closest === "function" && target.closest(".g-box"))) { closeFocus(); return; }
