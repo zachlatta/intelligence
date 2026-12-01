@@ -283,7 +283,7 @@ why (`queue_reason`), and so do immediate-priority runs; **Start now** answers 4
 a new session on it; proposal answers prefer any available host. Work already on it is paused, not
 failed: running runs keep their status and their page says they carry on when the host is back; a
 start retry waits, unspent, however long the host is away (an ordinary host offline past
-`RetryWaitLimit` still fails the run), and is due afresh when the host returns; the queue starts
+`ReconnectWaitLimit` still fails the run), and is due afresh when the host returns; the queue starts
 in order once the host is available; and the host raises no silent-host alert.
 
 Orchestrators continue in the same turn after `next`, `skip` and `back`, and wait for workers
@@ -1402,6 +1402,17 @@ retry needs. Then, if the host is ready and has room, it is sent; if not, the ru
 last start error and why: the host was not ready (offline, Paseo daemon not connected, or no retry
 keys), or it had no room (with the queue reason). No automatic retry is sent beyond the host's
 capacity; only a run started by hand or with immediate priority skips the queue.
+
+One exception: when the host is not ready only because it is offline or its Paseo daemon is not
+connected (a dropped daemon link), and the run has started no agent, nothing has run, so a short
+outage does not fail it. The retry waits for the host to reconnect, back in its host's queue at its
+original place (`workflow_run_queue`), with the queue reason `waiting for <host> to reconnect`, and
+no retry is used up by the wait. It is due afresh while it waits, so once the host reconnects it is
+sent with the whole `RetryWaitLimit` for room. The run fails only if the host has not reconnected
+`workflow.ReconnectWaitLimit` (60 minutes) after the retry was first due
+(`workflow_runs.reconnect_wait_due_at`), saying so. The host's silent-host alert covers a host that
+stops reporting through the wait. A host without retry keys still fails the run
+after `RetryWaitLimit`.
 
 A retry waiting only for capacity (due, its host ready, in the queue) has a **Start retry now**
 button: the same `POST /api/workflow-runs/{id}/start` as **Start now**, which sends that retry at

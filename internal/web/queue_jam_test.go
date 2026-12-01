@@ -234,7 +234,8 @@ func TestAFailedStartsRetryIsNotOvertakenByTheNextQueuedRun(t *testing.T) {
 
 // A start retry that is due must not sit for hours, and must not start beyond its host's capacity.
 // Once it is RetryWaitLimit past due and still cannot go, the run fails and says why: the host is
-// not ready, or it has no room (with the queue reason).
+// not ready, or it has no room (with the queue reason). A host whose Paseo daemon is not connected,
+// for a run that has started no agent, has ReconnectWaitLimit to reconnect instead.
 func TestAStuckStartRetryRetriesOrFailsWithinMinutes(t *testing.T) {
 	t.Parallel()
 	if workflow.RetryWaitLimit > 10*time.Minute {
@@ -283,9 +284,22 @@ func TestAStuckStartRetryRetriesOrFailsWithinMinutes(t *testing.T) {
 			if got := runField(t, h, run, "start_retries"); got != float64(0) {
 				t.Fatalf("overdue retry sent beyond capacity: %v", got)
 			}
+			if !ready {
+				// A run that has started no agent waits, in the queue, for its daemon to reconnect
+				// (TestAStartRetryWaitsInTheQueueForItsHostToReconnect), and fails only once
+				// ReconnectWaitLimit has passed. The runs behind it on host-1 are not held by it.
+				if r := readRun(t, h, run); r["status"] != "starting" || runField(t, h, run, "queue_reason") != "waiting for host-1 to reconnect" {
+					t.Fatalf("status %v (%v), want waiting for host-1 to reconnect", r["status"], r["error"])
+				}
+				clock.Add(workflow.ReconnectWaitLimit)
+				hostMinute(t, b, clock.Now().Truncate(time.Minute), 97, 0.5)
+				if err := e.RetryStarts(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
 			r := readRun(t, h, run)
 			msg, _ := r["error"].(string)
-			want := map[bool][]string{true: {"still had no room", "host-1 is near capacity: CPU 97%"}, false: {"Paseo daemon was still not connected"}}[ready]
+			want := map[bool][]string{true: {"still had no room", "host-1 is near capacity: CPU 97%"}, false: {"Paseo daemon was still not connected 60 minutes after it was due"}}[ready]
 			for _, w := range append(want, "was due at", "not connected to the Paseo daemon") {
 				if r["status"] != "failed" || !strings.Contains(msg, w) {
 					t.Fatalf("status %v, error %q lacks %q", r["status"], msg, w)

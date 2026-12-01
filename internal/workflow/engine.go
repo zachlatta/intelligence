@@ -478,6 +478,7 @@ type run struct {
 	WorkspaceID, ProjectAgent, Orchestrator      string
 	ProjectCommand                               *string
 	StartRetryAt                                 *time.Time
+	ReconnectWaitDueAt                           *time.Time // when a retry waiting for its host to reconnect was first due
 	StartRetries                                 int
 	EstimatedMemory                              int64
 	EstimatedMemorySource                        string // where EstimatedMemory came from, for queue reasons
@@ -517,7 +518,7 @@ func (r run) vars() Vars { return Vars{Run: r.ID, Input: r.Input, Repo: r.Repo, 
 const runSelect = `SELECT r.id::text, r.host, r.title, r.input, r.status, r.repo, r.branch, r.requested_repo, r.account_id, r.step, r.workspace_id,
 	r.project_agent_id, r.orchestrator_id, r.project_command::text, w.name, v.definition, r.start_retry_at, r.start_retries,
 	r.estimated_memory_bytes, r.estimated_memory_source, r.project_selected, r.started_by_hand, r.answer_expected, r.priority, r.workflow_id::text, coalesce(r.continued_run_id::text,''), r.host_chosen,
-	r.park_command::text, r.resume_queued_at, r.resume_prompt, r.resume_event_id, r.host_auto
+	r.park_command::text, r.resume_queued_at, r.resume_prompt, r.resume_event_id, r.host_auto, r.reconnect_wait_due_at
 	FROM workflow_runs r JOIN workflow_versions v USING (workflow_id, version) JOIN workflows w ON w.id = r.workflow_id `
 
 func scanRun(row pgx.Row) (run, error) {
@@ -525,7 +526,7 @@ func scanRun(row pgx.Row) (run, error) {
 	var def []byte
 	err := row.Scan(&r.ID, &r.Host, &r.Title, &r.Input, &r.Status, &r.Repo, &r.Branch, &r.RequestedRepo, &r.Account, &r.Step, &r.WorkspaceID,
 		&r.ProjectAgent, &r.Orchestrator, &r.ProjectCommand, &r.Name, &def, &r.StartRetryAt, &r.StartRetries, &r.EstimatedMemory, &r.EstimatedMemorySource, &r.ProjectSelected, &r.StartedByHand, &r.AnswerExpected, &r.Priority, &r.WorkflowID, &r.ContinuedRun, &r.HostChosen,
-		&r.ParkCommand, &r.ResumeQueuedAt, &r.ResumePrompt, &r.ResumeEventID, &r.HostAuto)
+		&r.ParkCommand, &r.ResumeQueuedAt, &r.ResumePrompt, &r.ResumeEventID, &r.HostAuto, &r.ReconnectWaitDueAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrNotFound
 	}
@@ -1169,7 +1170,7 @@ func (e *Engine) startOrchestrator(ctx context.Context, tx pgx.Tx, r run, repo s
 	// the workspace becomes the command that starts the run (launch_command): a run whose finder ran
 	// keeps its place in its host's projected load until the host has made its orchestrator too
 	_, err = tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, repo = $3, branch = $4, workspace_title = $5, pending_command = $6, launch_command = $6, updated_at = $7,
-		start_retries=0, start_retry_at=NULL, start_retry_queued=false, error='',
+		start_retries=0, start_retry_at=NULL, start_retry_queued=false, reconnect_wait_due_at=NULL, error='',
 		title = $8 WHERE id = $1`, r.ID, StartingOrchestrator, repo, r.Branch, wsTitle, c.ID, e.Now(), r.Title)
 	if err != nil {
 		return err

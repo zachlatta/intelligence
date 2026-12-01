@@ -22,6 +22,11 @@ const (
 	// room in its host's queue. Then it is sent if the host is ready and has room (its run kept
 	// its reservation), and the run fails, saying why, if not.
 	RetryWaitLimit = 5 * time.Minute
+	// ReconnectWaitLimit is how long past due a start retry may wait for its host to reconnect
+	// (online, with a connected Paseo daemon) when the run has started no agent. It waits in its
+	// place in the queue, its retry unspent, and the run fails only if the host has not reconnected
+	// by then. hostwatch alerts on a host that stays silent through it.
+	ReconnectWaitLimit = 60 * time.Minute
 )
 
 // retryStart schedules a retry and makes it eligible for the host's capacity queue
@@ -58,7 +63,7 @@ func (e *Engine) retryStart(ctx context.Context, tx pgx.Tx, r run, c fleet.Comma
 	if err != nil {
 		return true, msg, err
 	}
-	if overdue && !ready {
+	if !ready && (overdue || r.ReconnectWaitDueAt != nil) {
 		// A host that comes and goes (a laptop) and is away has not failed the run: it sleeps. The
 		// retry waits, unspent, however long: it is due again now, so once the host is back and
 		// reporting it has the whole RetryWaitLimit for room, as a fresh retry has.
@@ -70,6 +75,13 @@ func (e *Engine) retryStart(ctx context.Context, tx pgx.Tx, r run, c fleet.Comma
 			_, err := tx.Exec(ctx, `UPDATE workflow_runs SET start_retry_queued=false, queue_reason='', start_retry_at=$2
 				WHERE id=$1`, r.ID, at)
 			return true, msg, err
+		}
+		waiting, failure, err := reconnectWait(ctx, tx, r, *due, at, msg)
+		if err != nil || waiting {
+			return true, msg, err
+		}
+		if failure != "" {
+			return false, failure, nil
 		}
 	}
 	if ready && r.skipsQueue() {
@@ -101,10 +113,49 @@ func (e *Engine) retryStart(ctx context.Context, tx pgx.Tx, r run, c fleet.Comma
 		return false, fmt.Sprintf("Start retry %d of %d was due at %s, but %s %s after it was due. Last start error: %s",
 			retries+1, StartRetryLimit, due.UTC().Format(time.RFC3339), why, waitLimitWords(), msg), nil
 	}
-	// Preserve the run's original place in the queue when it becomes eligible again.
+	// Preserve the run's original place in the queue when it becomes eligible again. A retry that
+	// waited in the queue for its host to reconnect stays there, and loses that reason.
 	_, err = tx.Exec(ctx, `UPDATE workflow_runs SET start_retry_queued=$2, queue_reason=''
-		WHERE id=$1 AND start_retry_queued IS DISTINCT FROM $2`, r.ID, ready)
+		WHERE id=$1 AND (start_retry_queued IS DISTINCT FROM $2 OR $2 AND queue_reason=$3)`, r.ID, ready, reconnectReason(r.Host))
 	return true, msg, err
+}
+
+// reconnectReason is the queue reason of a start retry waiting for host to reconnect.
+func reconnectReason(host string) string { return "waiting for " + host + " to reconnect" }
+
+// reconnectWait keeps r's due start retry waiting for its host to reconnect, when the host is not
+// ready only because it is offline or its Paseo daemon is not connected (a dropped daemon link) and
+// r has started no agent: nothing has run, so the run should not fail on a short outage and have
+// to be filed again by hand. The retry waits in the queue at its original place (the queue orders
+// it by when the run was made), saying why, and unspent: it is due again now, so once the host is
+// back it has the whole RetryWaitLimit for room, as a fresh retry has. The wait is counted from
+// when the retry was first due (reconnect_wait_due_at), and once ReconnectWaitLimit has passed
+// the run fails, saying why (failure). waiting is false and failure empty when it does not apply.
+func reconnectWait(ctx context.Context, tx pgx.Tx, r run, due, at time.Time, msg string) (waiting bool, failure string, _ error) {
+	if r.ProjectAgent != "" || r.Orchestrator != "" {
+		return false, "", nil
+	}
+	var reconnecting bool
+	err := tx.QueryRow(ctx, `SELECT NOT h.draining AND h.start_retry_keys AND NOT (coalesce(s.online, false) AND coalesce(s.connected, false))
+		FROM hosts h LEFT JOIN host_status s USING (name) WHERE h.name=$1`, r.Host).Scan(&reconnecting)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && !reconnecting {
+		return false, "", nil
+	}
+	if err != nil {
+		return false, "", err
+	}
+	since := due
+	if r.ReconnectWaitDueAt != nil {
+		since = *r.ReconnectWaitDueAt
+	}
+	if !at.Before(since.Add(ReconnectWaitLimit)) {
+		why, err := retryHostNotReady(ctx, tx, r.Host)
+		return false, fmt.Sprintf("Start retry %d of %d was due at %s, but %s %d minutes after it was due. Last start error: %s",
+			r.StartRetries+1, StartRetryLimit, since.UTC().Format(time.RFC3339), why, int(ReconnectWaitLimit.Minutes()), msg), err
+	}
+	_, err = tx.Exec(ctx, `UPDATE workflow_runs SET start_retry_queued=true, queue_reason=$3, start_retry_at=$2,
+		reconnect_wait_due_at=coalesce(reconnect_wait_due_at, $4) WHERE id=$1`, r.ID, at, reconnectReason(r.Host), since)
+	return err == nil, "", err
 }
 
 // A draining host takes no retries, and an intermittent host is ready only while available at at
@@ -226,7 +277,7 @@ func (e *Engine) launchRetry(ctx context.Context, tx pgx.Tx, r run, stage, why, 
 		return false, err
 	}
 	_, err = tx.Exec(ctx, `UPDATE workflow_runs SET pending_command=$2, launch_command=$2, launched_at=$3, branch=$4,
-		start_retries=start_retries+1, start_retry_at=NULL, start_retry_queued=false,
+		start_retries=start_retries+1, start_retry_at=NULL, start_retry_queued=false, reconnect_wait_due_at=NULL,
 		project_command=CASE WHEN status='finding_project' THEN $2 ELSE project_command END, updated_at=$3 WHERE id=$1`, r.ID, next.ID, at, r.Branch)
 	return err == nil, err
 }

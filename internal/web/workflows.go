@@ -524,6 +524,7 @@ type runRow struct {
 	FinishedAt                                                           *time.Time
 	StartRetries                                                         int
 	StartRetryAt                                                         *time.Time
+	ReconnectWaitDueAt                                                   *time.Time // workflow_runs.reconnect_wait_due_at
 	HostOnline, DaemonConnected, RetryKeys                               bool
 	HostAvailability                                                     string // host_status.availability: available, returning, away or offline
 	RetriedFrom, RetriedTo                                               string
@@ -548,7 +549,7 @@ const runRowSelect = `SELECT r.id::text, coalesce(nullif(r.task_summary, ''), r.
  coalesce(r.api_key_id::text, ''),
  coalesce(ak.name, ''), r.task_summary,
  coalesce((SELECT availability FROM host_status WHERE name=r.host),'offline'),
- r.resume_queued_at
+ r.resume_queued_at, r.reconnect_wait_due_at
 	FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
  JOIN workflow_run_activity activity ON activity.run_id=r.id
 	LEFT JOIN workflow_run_queue q ON q.run_id = r.id LEFT JOIN workflow_run_answer_status st ON st.id = r.id
@@ -559,7 +560,7 @@ func scanRunRow(row pgx.CollectableRow) (runRow, error) {
 	var steps, answers []byte
 	err := row.Scan(&r.ID, &r.Title, &r.Input, &r.Status, &r.Host, &r.Repo, &r.Branch, &r.Workflow, &r.WorkflowID, &r.WorkspaceID, &r.WorkspaceTitle,
 		&r.Orchestrator, &r.ProjectAgent, &r.Note, &r.Error, &r.Step, &r.Version, &steps, &r.CreatedAt, &r.UpdatedAt, &r.FinishedAt, &r.WorkflowDeleted,
-		&r.StartRetries, &r.StartRetryAt, &r.HostOnline, &r.DaemonConnected, &r.RetryKeys, &r.QueueReason, &r.Position, &r.EstimatedMemory, &r.ProjectSelected, &r.QueuedAtCreation, &r.RequestedAt, &r.AnswerExpected, &r.AnsweredAt, &r.AnsweredVia, &r.Resolution, &r.SteeredTo, &r.ResolutionReason, &r.SteerLive, &r.FirstUncheckedAt, &answers, &r.CurrentActivity, &r.ActivityUpdatedAt, &r.ActivityETA, &r.ActivityETAEstimated, &r.ActivityWaitingOn, &r.RetriedFrom, &r.RetriedTo, &r.APIKeyID, &r.APIKeyName, &r.TaskSummary, &r.HostAvailability, &r.ResumeQueuedAt)
+		&r.StartRetries, &r.StartRetryAt, &r.HostOnline, &r.DaemonConnected, &r.RetryKeys, &r.QueueReason, &r.Position, &r.EstimatedMemory, &r.ProjectSelected, &r.QueuedAtCreation, &r.RequestedAt, &r.AnswerExpected, &r.AnsweredAt, &r.AnsweredVia, &r.Resolution, &r.SteeredTo, &r.ResolutionReason, &r.SteerLive, &r.FirstUncheckedAt, &answers, &r.CurrentActivity, &r.ActivityUpdatedAt, &r.ActivityETA, &r.ActivityETAEstimated, &r.ActivityWaitingOn, &r.RetriedFrom, &r.RetriedTo, &r.APIKeyID, &r.APIKeyName, &r.TaskSummary, &r.HostAvailability, &r.ResumeQueuedAt, &r.ReconnectWaitDueAt)
 	if err == nil {
 		r.CurrentActivity = workflow.CleanActivity(r.CurrentActivity)
 		err = json.Unmarshal(steps, &r.Steps)
@@ -675,6 +676,26 @@ func (r runRow) RetryStatus() string {
 // it ahead of the queue.
 func (r runRow) RetryInQueue() bool {
 	return r.Position > 0 && r.StartRetryAt != nil && r.Status != workflow.Queued
+}
+
+// WaitsForReconnect says r's start retry waits up to workflow.ReconnectWaitLimit for its host to
+// reconnect rather than workflow.RetryWaitLimit: the host is offline or its Paseo daemon is not
+// connected, and r has started no agent.
+func (r runRow) WaitsForReconnect() bool {
+	return r.StartRetryAt != nil && r.Orchestrator == "" && r.ProjectAgent == "" && r.RetryKeys && !r.DaemonConnected
+}
+
+// ReconnectDeadline is when r fails if its host has not reconnected: ReconnectWaitLimit after its
+// start retry was first due.
+func (r runRow) ReconnectDeadline() time.Time {
+	due := r.ReconnectWaitDueAt
+	if due == nil {
+		due = r.StartRetryAt
+	}
+	if due == nil {
+		return time.Time{}
+	}
+	return due.Add(workflow.ReconnectWaitLimit)
 }
 
 func (r runRow) RetryDeadline() time.Time {
