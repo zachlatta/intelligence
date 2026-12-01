@@ -283,7 +283,8 @@ why (`queue_reason`), and so do immediate-priority runs; **Start now** answers 4
 a new session on it; proposal answers prefer any available host. Work already on it is paused, not
 failed: running runs keep their status and their page says they carry on when the host is back; a
 start retry waits, unspent, however long the host is away (an ordinary host offline past
-`ReconnectWaitLimit` still fails the run), and is due afresh when the host returns; the queue starts
+`ReconnectWaitLimit` still fails a run that has started no agent, and past `RetryWaitLimit` one
+that has), and is due afresh when the host returns; the queue starts
 in order once the host is available; and the host raises no silent-host alert.
 
 Orchestrators continue in the same turn after `next`, `skip` and `back`, and wait for workers
