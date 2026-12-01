@@ -4,7 +4,9 @@ On a 1100x620 desktop: the ⋯ menu's Rename session… opens the popover with t
 selected, Escape closes it unchanged, a blank name is refused in place, Enter saves, the header and
 the tab title change at once, and after a reload the header, the tab title and the session picker
 show the new name. On a 390x844 phone the session picker's Rename this session… opens the same
-popover. Writes numbered PNG frames to out_dir. Exit 77 skips.
+popover. Then, on desktop and phone, the start page's Active sessions list renames the row in place
+(Escape cancels, Enter saves) and the name survives a reload. Writes numbered PNG frames to
+out_dir. Exit 77 skips.
 """
 import glob
 import os
@@ -136,5 +138,51 @@ with sync_playwright() as p:
     page.wait_for_timeout(250)
     page.screenshot(path=os.path.join(out_dir, "phone-rename.png"))
     ctx.close()
+
+    # Start page: the Active sessions list renames a row in place, and the name survives a reload.
+    START = "Renamed from the list"
+    start_url = f"{urlparse(url).scheme}://{urlparse(url).netloc}/?new=1"
+    sid = url.rstrip("/").rsplit("/", 1)[-1]
+    for width, height, scale, mobile in [(1100, 620, 1, False), (390, 844, 2, True)]:
+        ctx = browser.new_context(viewport={"width": width, "height": height}, device_scale_factor=scale, is_mobile=mobile, has_touch=mobile)
+        ctx.add_cookies([{"name": cookie_name, "value": cookie_val, "domain": host, "path": "/"}])
+        page = ctx.new_page()
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto(start_url)
+        row = page.locator(f'.g-sl-row[data-session="{sid}"]')
+        row.wait_for(state="visible", timeout=15000)
+        name = NEW if not mobile else START
+        target = START if not mobile else NEW
+        check(row.locator(".g-sl-link").inner_text().strip() == name, f"row starts as {row.locator('.g-sl-link').inner_text()!r}")
+        row.locator(".g-sl-rename").click()
+        inp = row.locator(".g-sl-input")
+        inp.wait_for(state="visible", timeout=5000)
+        check(inp.input_value() == name, f"list input starts at {inp.input_value()!r}")
+        box = row.bounding_box()
+        for part in [".g-sl-input", ".g-sl-save", ".g-sl-cancel"]:
+            b = row.locator(part).bounding_box()
+            check(b and b["x"] >= 0 and b["x"] + b["width"] <= width, f"{part} off screen at {width}px: {b}")
+        page.keyboard.press("Escape")
+        check(row.locator(".g-sl-form").count() == 0, "Escape did not close the list box")
+        check(row.locator(".g-sl-link").inner_text().strip() == name, "Escape changed the list name")
+        row.locator(".g-sl-rename").click()
+        inp.fill(target)
+        if not mobile:
+            shot(page, "list-typed", 3)
+        else:
+            page.wait_for_timeout(250)
+            page.screenshot(path=os.path.join(out_dir, "phone-list-rename.png"))
+        page.keyboard.press("Enter")
+        page.wait_for_function(
+            f"() => document.querySelector('.g-sl-row[data-session=\"{sid}\"] .g-sl-link').textContent.trim() === {target!r}", timeout=10000)
+        check(row.locator(".g-sl-form").count() == 0, "the list box stayed open after saving")
+        if not mobile:
+            shot(page, "list-saved", 3)
+        page.reload()
+        row.wait_for(state="visible", timeout=15000)
+        check(row.locator(".g-sl-link").inner_text().strip() == target, f"after reload the row is {row.locator('.g-sl-link').inner_text()!r}")
+        check(not errors, f"page errors: {errors}")
+        ctx.close()
     browser.close()
-print("ok: rename a started session, persisted across reload")
+print("ok: rename a started session from its page and the start page list, persisted across reload")

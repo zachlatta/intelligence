@@ -27,6 +27,7 @@ import { initGrimmPush, isIOSPhone, isPhoneClient, isStandalonePWA } from "./gri
 import { connect } from "./grimm/stream";
 import { bindHosts, hostsTick } from "./grimm/hosts";
 import { bindNew } from "./grimm/newsession";
+import { bindSessionList } from "./grimm/sessionlist";
 
 window.grimmMd = md;
 
@@ -189,6 +190,6 @@ function bindSession(): void {
   if (!matchMedia("(pointer: coarse)").matches && !isArchived()) input.focus();
 }
 
-if (root) { bindSession(); void initGrimmPush(); } else bindNew();
+if (root) { bindSession(); void initGrimmPush(); } else { bindNew(); bindSessionList(); }
 // for tests and the console
 window.grimmLabels = { describeTool, grimmCalls, md, statusHTML, parseFileURL, resolveRelativePath, cleanUpdateBody, safeRawBlobType, isPhoneClient, isIOSPhone, isStandalonePWA, openFocus, setFocusTab, liveChildrenOf, subtreeOf, workerNode, setTab };

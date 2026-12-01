@@ -325,7 +325,7 @@
     </div>
   </div>
   {{if .ActiveSessions}}<div class="card"><div class="card-head"><h2>Active sessions</h2></div><ul class="g-session-list">
-    {{range .ActiveSessions}}<li><a href="/grimm/{{.ID}}">{{.Title}}</a>{{if .Sandbox}} <span class="g-sandbox-tag">Sandbox</span>{{end}} <span class="muted">{{.Host}} · {{.Repo}}</span></li>{{end}}
+    {{range .ActiveSessions}}<li class="g-sl-row" data-session="{{.ID}}"><span class="g-sl-main"><a class="g-sl-link" href="/grimm/{{.ID}}">{{.Title}}</a>{{if .Sandbox}} <span class="g-sandbox-tag">Sandbox</span>{{end}} <span class="muted">{{.Host}} · {{.Repo}}</span></span><button type="button" class="btn sm ghost g-sl-rename" aria-label="Rename {{.Title}}" title="Rename this session">Rename</button></li>{{end}}
   </ul></div>{{end}}
   {{if .EndedSessions}}<div class="card"><details class="g-ended-group g-new-ended"><summary>Ended sessions ({{len .EndedSessions}})</summary><ul class="g-session-list">
     {{range .EndedSessions}}<li><a href="/grimm/{{.ID}}">{{.Title}}</a>{{if .Sandbox}} <span class="g-sandbox-tag">Sandbox</span>{{end}} <span class="muted">{{.Host}} · {{.Repo}} · ended</span></li>{{end}}

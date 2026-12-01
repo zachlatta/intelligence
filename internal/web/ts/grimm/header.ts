@@ -6,6 +6,7 @@ import { $, errMsg, esc, shortModelName, since } from "./dom";
 import { S, isArchived, root, toast } from "./state";
 import { flushAllMarkdown, lastAssistantID } from "./thread";
 import { openSheet } from "./tabs";
+import { renameProblem } from "./rename";
 
 // ---------- header, session picker, end dialog, worker cap popover, and manager ----------
 export function renderSession(): void {
@@ -194,7 +195,6 @@ function setCurrentPickerName(name: string): void {
 // The rename popover sits under the session picker. Enter (or Save) saves through
 // PUT /api/grimm/sessions/{id} {"title"}; Escape (or Cancel) closes it unchanged.
 let renameSaving = false;
-export const renameMaxBytes = 200;
 export function openRename(): void {
   const pop = $("#g-rename-pop"), inp = $<HTMLInputElement>("#g-rename-input"), err = $("#g-rename-error");
   if (!pop || !inp || S.session.status === "archived") return;
@@ -221,13 +221,6 @@ export function closeRename(refocus?: boolean): void {
   pop.hidden = true;
   const err = $("#g-rename-error"); if (err) err.textContent = "";
   if (refocus) $("#g-picker-btn")?.focus();
-}
-// renameProblem says what is wrong with a proposed title, or "" when it can be saved.
-export function renameProblem(raw: string): string {
-  const t = raw.trim();
-  if (!t) return "Enter a name.";
-  if (new TextEncoder().encode(t).length > renameMaxBytes) return `Keep the name under ${renameMaxBytes} characters.`;
-  return "";
 }
 export async function saveRename(): Promise<void> {
   if (renameSaving) return;

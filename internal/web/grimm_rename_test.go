@@ -57,6 +57,13 @@ func TestGrimmRenameStartedSession(t *testing.T) {
 	if !strings.Contains(page, `id="g-picker-label">Launch plan<`) || !strings.Contains(page, `<span class="g-picker-name">Launch plan`) {
 		t.Errorf("the reloaded page does not show the new name in the header and picker")
 	}
+	// The start page's Active sessions list shows the new name, with a Rename button on the row.
+	if rec := call(t, h, "GET", "/?new=1", "", nil); rec.Code != 200 {
+		t.Fatalf("start page: %d", rec.Code)
+	} else if start := rec.Body.String(); !strings.Contains(start, `<li class="g-sl-row" data-session="`+id+`"><span class="g-sl-main"><a class="g-sl-link" href="/grimm/`+id+`">Launch plan</a>`) ||
+		!strings.Contains(start, `class="btn sm ghost g-sl-rename" aria-label="Rename Launch plan"`) {
+		t.Errorf("the start page's Active sessions row has no new name or no Rename button")
+	}
 	// The rename control is on the page for an active session.
 	if !strings.Contains(page, `id="g-rename-input"`) || !strings.Contains(page, `id="g-more-rename"`) {
 		t.Errorf("the session page has no rename control")

@@ -14,7 +14,8 @@ import (
 // TestGrimmRenameBrowser serves a throwaway started Grimm session and runs
 // testdata/grimm_rename_browser.py against it in headless Chromium: the ⋯ menu's Rename session…
 // opens the rename popover with the current name, Escape cancels, Enter saves, the header and tab
-// title change at once, and the new name is still there after a reload. It writes numbered frames
+// title change at once, and the new name is still there after a reload; then the start page's
+// Active sessions list renames the row in place on desktop and phone. It writes numbered frames
 // to GRIMM_RENAME_BROWSER_OUT (What's New captures them) and is skipped unless that is set, or when
 // Playwright or Chromium is missing.
 func TestGrimmRenameBrowser(t *testing.T) {
@@ -70,6 +71,7 @@ func TestGrimmRenameBrowser(t *testing.T) {
 	if err := d.Owner.QueryRow(t.Context(), `SELECT title FROM grimm_sessions WHERE id = $1`, created.ID).Scan(&title); err != nil {
 		t.Fatal(err)
 	}
+	// The phone pass of the start page list renamed it back last.
 	if title != "CSV to Markdown CLI" {
 		t.Errorf("stored title = %q", title)
 	}

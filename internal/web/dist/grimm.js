@@ -2685,6 +2685,17 @@
     });
   }
 
+  // internal/web/ts/grimm/rename.ts
+  var renameMaxBytes = 200;
+  function renameProblem(raw) {
+    const t = raw.trim();
+    if (!t)
+      return "Enter a name.";
+    if (new TextEncoder().encode(t).length > renameMaxBytes)
+      return `Keep the name under ${renameMaxBytes} characters.`;
+    return "";
+  }
+
   // internal/web/ts/grimm/header.ts
   function renderSession() {
     const s = S.session;
@@ -2934,7 +2945,6 @@ worktree failed: ` + s.workspace_error : ""}`;
     }
   }
   var renameSaving = false;
-  var renameMaxBytes = 200;
   function openRename() {
     const pop = $("#g-rename-pop"), inp = $("#g-rename-input"), err = $("#g-rename-error");
     if (!pop || !inp || S.session.status === "archived")
@@ -2967,14 +2977,6 @@ worktree failed: ` + s.workspace_error : ""}`;
       err.textContent = "";
     if (refocus)
       $("#g-picker-btn")?.focus();
-  }
-  function renameProblem(raw) {
-    const t = raw.trim();
-    if (!t)
-      return "Enter a name.";
-    if (new TextEncoder().encode(t).length > renameMaxBytes)
-      return `Keep the name under ${renameMaxBytes} characters.`;
-    return "";
   }
   async function saveRename() {
     if (renameSaving)
@@ -5649,6 +5651,102 @@ ${d.text}`))
     });
   }
 
+  // internal/web/ts/grimm/sessionlist.ts
+  function closeRow(row, refocus) {
+    row.querySelector(".g-sl-form")?.remove();
+    const main = row.querySelector(".g-sl-main");
+    const btn = row.querySelector(".g-sl-rename");
+    if (main)
+      main.hidden = false;
+    if (btn) {
+      btn.hidden = false;
+      if (refocus)
+        btn.focus();
+    }
+  }
+  function openRow(row) {
+    const id = row.dataset.session || "";
+    const link = row.querySelector(".g-sl-link");
+    const main = row.querySelector(".g-sl-main");
+    const btn = row.querySelector(".g-sl-rename");
+    if (!id || !link || !main || !btn || row.querySelector(".g-sl-form"))
+      return;
+    for (const other of $$(".g-sl-row"))
+      if (other !== row && other.querySelector(".g-sl-form"))
+        closeRow(other, false);
+    const current = (link.textContent || "").trim();
+    const form = el("form", "g-sl-form");
+    form.setAttribute("autocomplete", "off");
+    const input = el("input", "g-sl-input");
+    input.type = "text";
+    input.maxLength = 200;
+    input.value = current;
+    input.spellcheck = false;
+    input.setAttribute("aria-label", `New name for ${current}`);
+    const save = el("button", "btn sm primary g-sl-save", "Save");
+    save.type = "submit";
+    const cancel = el("button", "btn sm ghost g-sl-cancel", "Cancel");
+    cancel.type = "button";
+    const err = el("p", "g-sl-error");
+    err.setAttribute("role", "alert");
+    form.append(input, save, cancel, err);
+    main.hidden = true;
+    btn.hidden = true;
+    row.append(form);
+    input.focus();
+    input.select();
+    let saving = false;
+    cancel.addEventListener("click", () => closeRow(row, true));
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeRow(row, true);
+      }
+    });
+    input.addEventListener("input", () => {
+      err.textContent = "";
+    });
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (saving)
+        return;
+      const problem = renameProblem(input.value);
+      if (problem) {
+        err.textContent = problem;
+        input.focus();
+        return;
+      }
+      const title = input.value.trim();
+      if (title === current) {
+        closeRow(row, true);
+        return;
+      }
+      saving = true;
+      save.disabled = true;
+      input.readOnly = true;
+      try {
+        await updateGrimmSession(id, { title });
+        link.textContent = title;
+        btn.setAttribute("aria-label", `Rename ${title}`);
+        closeRow(row, true);
+      } catch (ex) {
+        err.textContent = `Could not rename: ${errMsg(ex)}`;
+        input.focus();
+      } finally {
+        saving = false;
+        save.disabled = false;
+        input.readOnly = false;
+      }
+    });
+  }
+  function bindSessionList() {
+    for (const row of $$(".g-sl-row")) {
+      const btn = $(".g-sl-rename", row);
+      btn?.addEventListener("click", () => openRow(row));
+    }
+  }
+
   // internal/web/ts/grimm.ts
   window.grimmMd = md;
   function tickTimes() {
@@ -5857,7 +5955,9 @@ ${d.text}`))
   if (root) {
     bindSession();
     initGrimmPush();
-  } else
+  } else {
     bindNew();
+    bindSessionList();
+  }
   window.grimmLabels = { describeTool, grimmCalls, md, statusHTML, parseFileURL, resolveRelativePath, cleanUpdateBody, safeRawBlobType, isPhoneClient, isIOSPhone, isStandalonePWA, openFocus, setFocusTab, liveChildrenOf, subtreeOf, workerNode, setTab };
 })();
