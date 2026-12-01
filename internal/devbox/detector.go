@@ -1,12 +1,14 @@
 package devbox
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"math"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -61,6 +63,8 @@ var (
 	ErrProposalExpired = errors.New("devbox proposal has expired")
 	// ErrMaxActiveBoxes is returned when approving would exceed the account's active box limit.
 	ErrMaxActiveBoxes = errors.New("maximum active burst devboxes already running")
+	// ErrProposalPending is returned when a proposal by hand meets one still pending.
+	ErrProposalPending = errors.New("a devbox proposal is already pending")
 	// ErrInvalidCaps is returned when user-edited idle, hard-lifetime, or spend caps are out of range.
 	ErrInvalidCaps = errors.New("invalid devbox cap settings")
 )
@@ -316,8 +320,46 @@ func (d *Detector) Detect(ctx context.Context) ([]Proposal, error) {
 }
 
 func (d *Detector) detectAccount(ctx context.Context, prov Provider, accountID int64, now time.Time) (Proposal, bool, error) {
+	return d.propose(ctx, prov, accountID, now, nil)
+}
+
+// byHand is a proposal a person asked for: by names them, sessionID is the Grimm session to post
+// its card in (else the account's latest active one).
+type byHand struct {
+	by        string
+	sessionID string
+}
+
+// Propose quotes and records a pending proposal now, for a person (by) who asked for one: the
+// detector's quote, spend-cap, monthly-budget, active-box and one-pending checks, without its
+// queue threshold or denial cooldown. Each check that fails is an error (ErrBoxSpendCapExceeded,
+// ErrMonthlyBudgetExceeded, ErrMaxActiveBoxes, ErrProposalPending). The card goes in sessionID's
+// thread when that is the account's active session, else in its latest active one; no Web Push.
+func (d *Detector) Propose(ctx context.Context, accountID int64, by, sessionID string) (Proposal, error) {
+	prov, err := d.provider()
+	if err != nil {
+		return Proposal{}, err
+	}
+	p, _, err := d.propose(ctx, prov, accountID, d.now(), &byHand{by: by, sessionID: sessionID})
+	return p, err
+}
+
+// eligible is the check before a proposal: the queue threshold for the detector, the guards alone
+// (as errors) for a proposal by hand. queued is every primary-host queued run either way.
+func (d *Detector) eligible(ctx context.Context, q queryRunner, accountID int64, now time.Time, hand *byHand) (bool, []queuedCandidate, error) {
+	if hand == nil {
+		return d.checkQueuePressure(ctx, q, accountID, now)
+	}
+	if err := d.checkGuards(ctx, q, accountID, now); err != nil {
+		return false, nil, err
+	}
+	queued, err := d.queuedRuns(ctx, q, accountID)
+	return err == nil, queued, err
+}
+
+func (d *Detector) propose(ctx context.Context, prov Provider, accountID int64, now time.Time, hand *byHand) (Proposal, bool, error) {
 	// Fast pre-check before quoting the provider over the network.
-	eligible, queued, err := d.checkQueuePressure(ctx, d.DB, accountID, now)
+	eligible, queued, err := d.eligible(ctx, d.DB, accountID, now, hand)
 	if err != nil || !eligible {
 		return Proposal{}, false, err
 	}
@@ -335,6 +377,9 @@ func (d *Detector) detectAccount(ctx context.Context, prov Provider, accountID i
 	}
 	spendCap := d.spendCapUSD()
 	if spec.HourlyUSD > spendCap {
+		if hand != nil {
+			return Proposal{}, false, fmt.Errorf("%w ($%.2f/h > $%.2f cap)", ErrBoxSpendCapExceeded, spec.HourlyUSD, spendCap)
+		}
 		return Proposal{}, false, nil
 	}
 
@@ -353,7 +398,7 @@ func (d *Detector) detectAccount(ctx context.Context, prov Provider, accountID i
 	if err != nil {
 		return Proposal{}, false, err
 	}
-	reason := formatTriggerReason(queued, now)
+	reason := triggerReason(queued, now, hand)
 	runIDs := make([]string, len(queued))
 	for i, q := range queued {
 		runIDs[i] = q.ID
@@ -366,22 +411,27 @@ func (d *Detector) detectAccount(ctx context.Context, prov Provider, accountID i
 			return err
 		}
 		// Re-check eligibility atomically under LockKey so concurrent ticks never duplicate proposals.
-		ok, latestQueued, err := d.checkQueuePressure(ctx, tx, accountID, now)
+		ok, latestQueued, err := d.eligible(ctx, tx, accountID, now, hand)
 		if err != nil || !ok {
 			return err
 		}
-		reason = formatTriggerReason(latestQueued, now)
+		reason = triggerReason(latestQueued, now, hand)
 		runIDs = make([]string, len(latestQueued))
 		for i, q := range latestQueued {
 			runIDs[i] = q.ID
 		}
 
 		// Attach to the most recently created active Grimm session if one exists.
+		// A proposal by hand prefers the session it was asked from.
 		var sessID *string
 		var sid string
+		want := ""
+		if hand != nil && isUUID(hand.sessionID) {
+			want = hand.sessionID
+		}
 		err = tx.QueryRow(ctx, `SELECT id::text FROM grimm_sessions
 			WHERE account_id = $1 AND status = 'active' AND archived_at IS NULL
-			ORDER BY created_at DESC LIMIT 1`, accountID).Scan(&sid)
+			ORDER BY id::text = $2 DESC, created_at DESC LIMIT 1`, accountID, want).Scan(&sid)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
@@ -444,7 +494,7 @@ func (d *Detector) detectAccount(ctx context.Context, prov Provider, accountID i
 		return Proposal{}, false, err
 	}
 
-	if d.Push != nil {
+	if d.Push != nil && hand == nil {
 		url := "/grimm"
 		if prop.SessionID != "" {
 			url = "/grimm/" + prop.SessionID
@@ -469,16 +519,19 @@ type queryRunner interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-func (d *Detector) checkQueuePressure(ctx context.Context, q queryRunner, accountID int64, now time.Time) (bool, []queuedCandidate, error) {
+// checkGuards is every check a proposal must pass besides queue pressure: the active-box limit
+// (ErrMaxActiveBoxes), no unexpired pending proposal (ErrProposalPending) and monthly budget
+// headroom (ErrMonthlyBudgetExceeded).
+func (d *Detector) checkGuards(ctx context.Context, q queryRunner, accountID int64, now time.Time) error {
 	// 1. Active box cap (provisioning, bootstrapping, ready, draining).
 	var activeBoxes int
 	if err := q.QueryRow(ctx, `SELECT count(*)::int FROM devbox_instances
 		WHERE account_id = $1 AND state IN ('provisioning', 'bootstrapping', 'ready', 'draining')`,
 		accountID).Scan(&activeBoxes); err != nil {
-		return false, nil, err
+		return err
 	}
 	if activeBoxes >= d.maxActiveBoxes() {
-		return false, nil, nil
+		return ErrMaxActiveBoxes
 	}
 
 	// 2. No pending unexpired proposal already open for this account.
@@ -486,10 +539,10 @@ func (d *Detector) checkQueuePressure(ctx context.Context, q queryRunner, accoun
 	if err := q.QueryRow(ctx, `SELECT count(*)::int FROM devbox_proposals
 		WHERE account_id = $1 AND status = 'pending' AND expires_at > $2`,
 		accountID, now).Scan(&pendingCount); err != nil {
-		return false, nil, err
+		return err
 	}
 	if pendingCount > 0 {
-		return false, nil, nil
+		return ErrProposalPending
 	}
 
 	// 3. Monthly budget headroom.
@@ -499,10 +552,45 @@ func (d *Detector) checkQueuePressure(ctx context.Context, q queryRunner, accoun
 	if err := q.QueryRow(ctx, `SELECT coalesce(sum(accrued_usd), 0) FROM devbox_instances
 		WHERE account_id = $1 AND created_at >= $2 AND created_at < $3`,
 		accountID, monthStart, monthEnd).Scan(&spent); err != nil {
-		return false, nil, err
+		return err
 	}
 	if spent >= d.monthlyBudgetUSD() {
-		return false, nil, nil
+		return fmt.Errorf("%w ($%.2f / $%.2f)", ErrMonthlyBudgetExceeded, spent, d.monthlyBudgetUSD())
+	}
+	return nil
+}
+
+// queuedRuns is the account's unlaunched queued runs on primary hosts, oldest first.
+func (d *Detector) queuedRuns(ctx context.Context, q queryRunner, accountID int64) ([]queuedCandidate, error) {
+	rows, err := q.Query(ctx, `SELECT r.id::text, r.host, coalesce(r.moved_at, r.created_at)
+		FROM workflow_runs r
+		JOIN hosts h ON h.name = r.host
+		WHERE r.account_id = $1
+		  AND r.status = 'queued'
+		  AND NOT r.start_retry_queued AND r.start_retry_at IS NULL
+		  AND r.launched_at IS NULL AND r.resume_queued_at IS NULL
+		  AND r.workspace_id = '' AND NOT r.started_by_hand
+		  AND NOT h.ephemeral
+		ORDER BY coalesce(r.moved_at, r.created_at) ASC, r.id ASC`, accountID)
+	if err != nil {
+		return nil, err
+	}
+	all, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (queuedCandidate, error) {
+		var c queuedCandidate
+		return c, row.Scan(&c.ID, &c.Host, &c.QueuedAt)
+	})
+	if err != nil || len(d.PrimaryHosts) == 0 {
+		return all, err
+	}
+	return slices.DeleteFunc(all, func(c queuedCandidate) bool { return !slices.Contains(d.PrimaryHosts, c.Host) }), nil
+}
+
+func (d *Detector) checkQueuePressure(ctx context.Context, q queryRunner, accountID int64, now time.Time) (bool, []queuedCandidate, error) {
+	if err := d.checkGuards(ctx, q, accountID, now); err != nil {
+		if errors.Is(err, ErrMaxActiveBoxes) || errors.Is(err, ErrProposalPending) || errors.Is(err, ErrMonthlyBudgetExceeded) {
+			return false, nil, nil
+		}
+		return false, nil, err
 	}
 
 	// 4. Recent denial cooldown: runs already covered by a recently denied proposal do not
@@ -526,37 +614,15 @@ func (d *Detector) checkQueuePressure(ctx context.Context, q queryRunner, accoun
 	}
 
 	// 5. Primary-host queued runs.
-	rows, err := q.Query(ctx, `SELECT r.id::text, r.host, coalesce(r.moved_at, r.created_at)
-		FROM workflow_runs r
-		JOIN hosts h ON h.name = r.host
-		WHERE r.account_id = $1
-		  AND r.status = 'queued'
-		  AND NOT r.start_retry_queued AND r.start_retry_at IS NULL
-		  AND r.launched_at IS NULL AND r.resume_queued_at IS NULL
-		  AND r.workspace_id = '' AND NOT r.started_by_hand
-		  AND NOT h.ephemeral
-		ORDER BY coalesce(r.moved_at, r.created_at) ASC, r.id ASC`, accountID)
+	queued, err := d.queuedRuns(ctx, q, accountID)
 	if err != nil {
 		return false, nil, err
 	}
-	allQueued, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (queuedCandidate, error) {
-		var c queuedCandidate
-		return c, row.Scan(&c.ID, &c.Host, &c.QueuedAt)
-	})
-	if err != nil {
-		return false, nil, err
-	}
-
-	var queued []queuedCandidate
 	shortCount := 0
 	longCount := 0
 	shortWait := d.queueShortWait()
 	longWait := d.queueLongWait()
-	for _, c := range allQueued {
-		if len(d.PrimaryHosts) > 0 && !slices.Contains(d.PrimaryHosts, c.Host) {
-			continue
-		}
-		queued = append(queued, c)
+	for _, c := range queued {
 		if deniedRunIDs[c.ID] {
 			continue
 		}
@@ -574,8 +640,9 @@ func (d *Detector) checkQueuePressure(ctx context.Context, q queryRunner, accoun
 	return true, queued, nil
 }
 
-// ApproveProposal validates human-edited caps, marks the proposal approved, provisions the box
-// through Reconciler.Provision (calling Provider.Create), and links devbox_id on the proposal.
+// ApproveProposal validates human-edited caps, marks the proposal approved, records the box
+// (state provisioning) and links devbox_id on the proposal, then returns: Provider.Create runs in
+// the background (Reconciler.StartProvision), and devbox_proposal_status shows how it went.
 func (d *Detector) ApproveProposal(ctx context.Context, accountID int64, proposalID, decidedBy string, opts ApprovalOpts) (Instance, error) {
 	if d.Reconciler == nil {
 		return Instance{}, errors.New("devbox reconciler is not configured")
@@ -691,17 +758,20 @@ func (d *Detector) ApproveProposal(ctx context.Context, accountID int64, proposa
 	}
 
 	hostName := NewHostName(d.HostNamePrefix, now)
-	inst, err := d.Reconciler.Provision(ctx, accountID, hostName, spec, ProvisionOpts{
+	// Create (a Robot install is ~20 min) runs on in the background, outside ctx: the caller is
+	// an HTTP request, and closing its tab must not cancel an approved box.
+	inst, err := d.Reconciler.StartProvision(ctx, accountID, hostName, spec, ProvisionOpts{
 		ProposalID:   proposalID,
 		IdleTimeout:  time.Duration(idleMin) * time.Minute,
 		HardLifetime: time.Duration(hardMin) * time.Minute,
 		SpendCapUSD:  spendCap,
+	}, func(_ Instance, _ error) {
+		// Provision recorded the outcome (provider id, or failed with last_error); show it.
+		nctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		d.notifyProposalChanged(nctx, accountID, sessionID)
 	})
 	if err != nil {
-		// Link any failed instance row created by Provision for auditability.
-		_, _ = d.DB.Exec(ctx, `UPDATE devbox_proposals
-			SET devbox_id = (SELECT id FROM devbox_instances WHERE proposal_id = $1 ORDER BY created_at DESC LIMIT 1)
-			WHERE id = $1 AND devbox_id IS NULL`, proposalID)
 		d.notifyProposalChanged(ctx, accountID, sessionID)
 		return Instance{}, err
 	}
@@ -710,6 +780,13 @@ func (d *Detector) ApproveProposal(ctx context.Context, accountID int64, proposa
 	}
 	d.notifyProposalChanged(ctx, accountID, sessionID)
 	return inst, nil
+}
+
+// Wait is for tests: ApproveProposal returns before Create, which finishes on its own.
+func (d *Detector) Wait() {
+	if d.Reconciler != nil {
+		d.Reconciler.WaitProvisions()
+	}
 }
 
 // DenyProposal marks a pending devbox proposal as denied without provisioning anything.
@@ -765,6 +842,24 @@ func (d *Detector) notifyProposalChanged(ctx context.Context, accountID int64, s
 		_, _ = d.DB.Exec(ctx, fleet.NotifySQL, fleet.GrimmTopic(*sessionID))
 	}
 }
+
+// triggerReason is the detector's queue summary, or for a proposal by hand who asked for it and
+// what is queued (if anything).
+func triggerReason(queued []queuedCandidate, now time.Time, hand *byHand) string {
+	q := formatTriggerReason(queued, now)
+	if hand == nil {
+		return q
+	}
+	who := cmp.Or(hand.by, "hand")
+	if q == "" {
+		return "Proposed by " + who
+	}
+	return "Proposed by " + who + " · " + q
+}
+
+var uuidRE = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
+func isUUID(s string) bool { return uuidRE.MatchString(s) }
 
 func formatTriggerReason(queued []queuedCandidate, now time.Time) string {
 	if len(queued) == 0 {

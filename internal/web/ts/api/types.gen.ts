@@ -199,6 +199,25 @@ export interface SubmitRunSecretsRequest {
   approve?: boolean;
 }
 
+export interface ProposeDevboxRequest {
+  sessionId?: string;
+}
+
+export interface ProposeDevboxResponse {
+  proposalId: string;
+  sessionId: string;
+  provider: string;
+  cpus: number;
+  ramGiB: number;
+  hourlyUsd: number;
+  estTotalUsd: number;
+  idleTimeoutMin: number;
+  hardLifetimeMin: number;
+  spendCapUsd: number;
+  triggerReason: string;
+  expiresAt: string;
+}
+
 export interface ApproveDevboxProposalRequest {
   idleTimeoutMin?: number | null;
   hardLifetimeMin?: number | null;

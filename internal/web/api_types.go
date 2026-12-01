@@ -170,6 +170,26 @@ type grimmStreamDevboxProposalsEvent struct {
 	Items []json.RawMessage `json:"items" tstype:"DevboxProposal[] | null"`
 }
 
+type proposeDevboxRequest struct {
+	// SessionID is the Grimm session to post the card in; default: the latest active one.
+	SessionID string `json:"sessionId,omitempty"`
+}
+
+type proposeDevboxResponse struct {
+	ProposalID      string  `json:"proposalId"`
+	SessionID       string  `json:"sessionId"`
+	Provider        string  `json:"provider"`
+	CPUs            int     `json:"cpus"`
+	RAMGiB          int     `json:"ramGiB"`
+	HourlyUSD       float64 `json:"hourlyUsd"`
+	EstTotalUSD     float64 `json:"estTotalUsd"`
+	IdleTimeoutMin  int     `json:"idleTimeoutMin"`
+	HardLifetimeMin int     `json:"hardLifetimeMin"`
+	SpendCapUSD     float64 `json:"spendCapUsd"`
+	TriggerReason   string  `json:"triggerReason"`
+	ExpiresAt       string  `json:"expiresAt"`
+}
+
 type approveDevboxProposalRequest struct {
 	IdleTimeoutMin  *int     `json:"idleTimeoutMin,omitempty"`
 	HardLifetimeMin *int     `json:"hardLifetimeMin,omitempty"`

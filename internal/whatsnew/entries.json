@@ -1,5 +1,13 @@
 [
   {
+    "id": "devbox-propose-by-hand",
+    "released": "2026-12-01",
+    "title": "Propose a burst devbox yourself",
+    "summary": "Grimm has a Propose devbox button at the top of the Team column (in Fleet on a phone). It quotes a burst devbox now, without waiting for runs to queue, and puts the usual card under Needs you and in the thread, with the quote, the estimated cost and editable caps. The same limits apply: one pending proposal at a time, the active-box limit, the per-box spend cap and the monthly budget, and the button says which one stops it. Once you approve, the box provisions on the server, so you can close the page while it installs (about 20 minutes); the card shows its progress when you come back.",
+    "media": "devbox-propose-by-hand.gif",
+    "mediaAlt": "A local Grimm session named try a devbox with throwaway data on a desktop: Propose devbox at the top of the right column is clicked, its note reads Proposed: Hetzner Auction · 6c · 64 GB · $0.18/h, and a Burst devbox card appears in the thread and the Needs you tray with Proposed by someone, $0.18/h, est. ~$0.72 (4.0h), cap $2.50, editable caps and Approve & provision and Deny. After Approve the card reads Approved · provisioning, host zrl-devbox-20261201-826b1f, and that provisioning runs on the server and closing the page does not stop it. A second Propose devbox shows maximum active burst devboxes already running in red."
+  },
+  {
     "id": "grimm-dictation-bar",
     "released": "2026-12-01",
     "title": "A bigger dictation bar in Grimm",

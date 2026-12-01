@@ -469,6 +469,7 @@ func (a *app) grimmPage(v viewer) http.HandlerFunc {
 			"DefaultHost": defaultGrimmHost(hosts, a.cfg.GrimmDefaultHost), "DefaultCap": grimm.DefaultMaxWorkers, "CapLimit": grimm.MaxWorkersLimit,
 			"Dictation": dictationPath(a.cfg), "SecretsConfigured": a.wf != nil && a.wf.SecretBox != nil,
 			"VAPIDPublicKey": vapidPub, "GrimmPhoneNotifications": grimmPhoneNotify,
+			"Devboxes": a.devboxDet != nil,
 		}); err != nil {
 			log.Printf("grimm page: %v", err)
 		}

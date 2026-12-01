@@ -6,6 +6,8 @@ import { openSSEStream, type SSEEventHandlers, type SSEStream } from "./sse";
 import type {
   ApproveDevboxProposalRequest,
   ApproveDevboxProposalResponse,
+  ProposeDevboxRequest,
+  ProposeDevboxResponse,
   DecideProposalRequest,
   DecideProposalResponse,
   GrimmArchiveSessionRequest,
@@ -217,6 +219,10 @@ export async function submitWorkflowRunSecrets(runId: string, req: SubmitRunSecr
     req,
     GRIMM_OPTS,
   );
+}
+
+export function proposeDevbox(req: ProposeDevboxRequest = {}): Promise<ProposeDevboxResponse> {
+  return fetchJSON<ProposeDevboxResponse, ProposeDevboxRequest>("POST", "/api/devbox/proposals", req, GRIMM_OPTS);
 }
 
 export function approveDevboxProposal(

@@ -91,6 +91,9 @@
   async function submitWorkflowRunSecrets(runId, req) {
     await fetchJSON("POST", `/api/workflow-runs/${encodeURIComponent(runId)}/secrets`, req, GRIMM_OPTS);
   }
+  function proposeDevbox(req = {}) {
+    return fetchJSON("POST", "/api/devbox/proposals", req, GRIMM_OPTS);
+  }
   function approveDevboxProposal(proposalId, req = {}) {
     return fetchJSON("POST", `/api/devbox/proposals/${encodeURIComponent(proposalId)}/approve`, req, GRIMM_OPTS);
   }
@@ -2004,7 +2007,9 @@ ${nextInput}` : nextInput;
     if (spec.bootEstMin)
       specParts.push(`~${spec.bootEstMin}m boot`);
     const costText = devboxCostSummary(p, idleMin, hardMin, spendCap);
+    const provisioning = eff === "approved" && (p.devbox_state === "provisioning" || p.devbox_state === "bootstrapping");
     const hostInfo = p.devbox_host_name ? `<div class="gw-devbox-meta">Host: <code>${esc(p.devbox_host_name)}</code>${p.devbox_error ? ` · <span class="gw-err">${esc(p.devbox_error)}</span>` : ""}</div>` : "";
+    const provisionNote = provisioning ? `<div class="gw-devbox-meta">Provisioning runs on the server (a Hetzner auction box takes about 20 minutes); closing this page does not stop it.</div>` : "";
     const controls = pending ? `<div class="gw-devbox-caps">
         <label class="gw-devbox-field"><span>Idle (min)</span><input type="number" class="gw-devbox-idle" min="5" max="1440" step="5" value="${esc(String(idleMin))}"${draft.busy ? " disabled" : ""}></label>
         <label class="gw-devbox-field"><span>Hard cap (min)</span><input type="number" class="gw-devbox-hard" min="15" max="2880" step="15" value="${esc(String(hardMin))}"${draft.busy ? " disabled" : ""}></label>
@@ -2012,7 +2017,7 @@ ${nextInput}` : nextInput;
       </div>
       ${draft.error ? `<div class="gw-err">${esc(draft.error)}</div>` : ""}
       <div class="gw-actions">
-        <button type="button" class="gw-btn gw-btn-primary gw-devbox-approve"${draft.busy ? " disabled" : ""}>${draft.busy === "approve" ? "Provisioning…" : "Approve &amp; provision"}</button>
+        <button type="button" class="gw-btn gw-btn-primary gw-devbox-approve"${draft.busy ? " disabled" : ""}>${draft.busy === "approve" ? "Approving…" : "Approve &amp; provision"}</button>
         <button type="button" class="gw-btn gw-devbox-deny"${draft.busy ? " disabled" : ""}>${draft.busy === "deny" ? "Denying…" : "Deny"}</button>
       </div>` : `<div class="gw-devbox-meta">Caps: ${esc(String(idleMin))}m idle · ${esc(String(hardMin))}m hard · $${esc(spendCap.toFixed(2))} max${p.decided_by ? ` · by ${esc(p.decided_by)}` : ""}</div>`;
     return `<div class="gw-card gw-devbox-card${compact ? " gw-tray-item" : ""}" data-devbox-proposal-id="${esc(p.id)}" data-scope-key="${esc(scopeKey)}" data-item-key="devbox:${esc(p.id)}">
@@ -2024,6 +2029,7 @@ ${nextInput}` : nextInput;
     ${p.trigger_reason ? `<div class="gw-summary">${esc(p.trigger_reason)}</div>` : ""}
     <div class="gw-devbox-cost">${esc(costText)}</div>
     ${hostInfo}
+    ${provisionNote}
     ${controls}
   </div>`;
   }
@@ -2160,6 +2166,54 @@ ${nextInput}` : nextInput;
     refreshAllDevboxCards();
     renderTray();
   }
+  function initDevboxPropose() {
+    const btns = Array.from(document.querySelectorAll(".g-devbox-propose-btn"));
+    const statuses = Array.from(document.querySelectorAll(".g-devbox-propose-status"));
+    if (!btns.length)
+      return;
+    const setStatus = (html) => {
+      for (const s of statuses)
+        s.innerHTML = html;
+    };
+    const setBusy = (busy) => {
+      for (const b of btns)
+        b.disabled = busy;
+    };
+    let busy = false;
+    const propose = async () => {
+      if (busy)
+        return;
+      busy = true;
+      setBusy(true);
+      setStatus("Quoting…");
+      const sessionId = document.getElementById("grimm")?.dataset.session || "";
+      try {
+        const p = await proposeDevbox(sessionId ? { sessionId } : {});
+        const parts = [devboxProviderLabel(p.provider)];
+        if (p.cpus)
+          parts.push(`${p.cpus}c`);
+        if (p.ramGiB)
+          parts.push(`${p.ramGiB} GB`);
+        parts.push(`$${Number(p.hourlyUsd || 0).toFixed(2)}/h`);
+        setStatus(esc(`Proposed: ${parts.join(" · ")}. Approve or deny it under Needs you.`));
+      } catch (err) {
+        setStatus(`<span class="g-err">${esc(err instanceof Error ? err.message : String(err))}</span>`);
+      } finally {
+        busy = false;
+        setBusy(false);
+      }
+    };
+    for (const b of btns)
+      b.addEventListener("click", () => void propose());
+  }
+  try {
+    if (typeof document !== "undefined" && typeof document.getElementById === "function") {
+      if (document.readyState === "loading")
+        document.addEventListener("DOMContentLoaded", initDevboxPropose);
+      else
+        initDevboxPropose();
+    }
+  } catch (_) {}
   window.grimmRuns = {
     renderCard,
     renderAskCard,

@@ -1,6 +1,7 @@
 package devbox
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"sync"
@@ -32,6 +33,7 @@ type FakeProvider struct {
 	CreateErr  error
 	StatusErr  error
 	ListErr    error
+	createHook func(ctx context.Context, req CreateReq) error
 	wipeHook   func(providerID string) (WipeResult, error)
 	deleteHook func(providerID string) error
 }
@@ -68,6 +70,14 @@ func (f *FakeProvider) now() time.Time {
 }
 
 func (f *FakeProvider) Name() string { return f.name }
+
+// SetCreateHook installs or clears a hook Create calls first, outside the provider's lock, with
+// Create's own context (e.g. to hold Create open or fail it); its error fails Create.
+func (f *FakeProvider) SetCreateHook(fn func(ctx context.Context, req CreateReq) error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.createHook = fn
+}
 
 // SetWipeHook installs or clears a custom Wipe hook (e.g. to inject transient failures).
 func (f *FakeProvider) SetWipeHook(fn func(providerID string) (WipeResult, error)) {
@@ -136,13 +146,20 @@ func (f *FakeProvider) CreateReqs() []CreateReq {
 	return append([]CreateReq(nil), f.createReqs...)
 }
 
-func (f *FakeProvider) Create(_ context.Context, req CreateReq) (InstanceRef, error) {
+func (f *FakeProvider) Create(ctx context.Context, req CreateReq) (InstanceRef, error) {
+	f.mu.Lock()
+	hook := f.createHook
+	f.mu.Unlock()
+	var hookErr error
+	if hook != nil {
+		hookErr = hook(ctx, req)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.createReqs = append(f.createReqs, req)
-	if f.CreateErr != nil {
+	if err := cmp.Or(hookErr, f.CreateErr); err != nil {
 		f.events = append(f.events, FakeEvent{Op: "create"})
-		return InstanceRef{}, f.CreateErr
+		return InstanceRef{}, err
 	}
 	f.nextID++
 	id := fmt.Sprintf("%s-%d", f.name, f.nextID)

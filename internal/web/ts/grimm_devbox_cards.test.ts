@@ -120,6 +120,7 @@ describe("grimm_runs.js devbox approval cards", () => {
 
       expect(inlineNode.textContent).toContain("Approved · provisioning");
       expect(inlineNode.textContent).toContain("devbox-20261129-a1b2");
+      expect(inlineNode.textContent).toContain("closing this page does not stop it");
       expect(tray.hidden).toBe(true);
       expect(countEl.hidden).toBe(true);
     } finally {
@@ -150,6 +151,73 @@ describe("grimm_runs.js devbox approval cards", () => {
 
       expect(calls).toEqual([{ url: "/api/devbox/proposals/dbp-deny/deny", method: "POST" }]);
       expect(tray.hidden).toBe(true);
+    } finally {
+      await dom.cleanup();
+    }
+  });
+
+  test("Propose devbox posts the session, reports the quote, and shows the server's refusal", async () => {
+    const calls: Array<{ url: string; method: string; body: string }> = [];
+    let reply: { ok: boolean; status: number; body: string } = {
+      ok: true,
+      status: 200,
+      body: JSON.stringify({
+        proposalId: "dbp-hand",
+        sessionId: "sess-1",
+        provider: "hetzner_auction",
+        cpus: 6,
+        ramGiB: 64,
+        hourlyUsd: 0.18,
+        estTotalUsd: 0.72,
+        idleTimeoutMin: 60,
+        hardLifetimeMin: 480,
+        spendCapUsd: 2.5,
+        triggerReason: "Proposed by zach",
+        expiresAt: "2026-11-29T14:30:00Z",
+      }),
+    };
+    const { dom } = loadGrimmRuns(
+      `<body><div id="grimm" data-session="sess-1"></div>
+        <section class="g-devbox-propose" id="wide"><button type="button" class="g-devbox-propose-btn">Propose devbox</button>
+        <span class="g-devbox-propose-status"></span></section>
+        <div class="g-devbox-propose" id="phone"><button type="button" class="g-devbox-propose-btn">Propose devbox</button>
+        <span class="g-devbox-propose-status"></span></div></body>`,
+      {
+        fetch: async (url: string, init?: { method?: string; body?: string }) => {
+          calls.push({ url: String(url), method: String(init?.method || "GET"), body: String(init?.body || "") });
+          return { ok: reply.ok, status: reply.status, statusText: "", text: async () => reply.body };
+        },
+      },
+    );
+    try {
+      const btn = dom.document.querySelector("#wide .g-devbox-propose-btn") as unknown as HTMLButtonElement;
+      const status = dom.document.querySelector("#wide .g-devbox-propose-status") as unknown as HTMLElement;
+      const phoneBtn = dom.document.querySelector("#phone .g-devbox-propose-btn") as unknown as HTMLButtonElement;
+      const phoneStatus = dom.document.querySelector("#phone .g-devbox-propose-status") as unknown as HTMLElement;
+      btn.click();
+      expect(btn.disabled).toBe(true);
+      expect(phoneBtn.disabled).toBe(true);
+      phoneBtn.click(); // one request at a time across both copies
+      await new Promise((r) => setTimeout(r, 10));
+
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.url).toBe("/api/devbox/proposals");
+      expect(calls[0]!.method).toBe("POST");
+      expect(JSON.parse(calls[0]!.body)).toEqual({ sessionId: "sess-1" });
+      expect(btn.disabled).toBe(false);
+      expect(status.textContent).toContain("Hetzner Auction");
+      expect(status.textContent).toContain("64 GB");
+      expect(status.textContent).toContain("$0.18/h");
+      expect(status.textContent).toContain("Needs you");
+      expect(phoneStatus.textContent).toBe(status.textContent);
+      expect(phoneBtn.disabled).toBe(false);
+
+      reply = { ok: false, status: 409, body: "a devbox proposal is already pending" };
+      phoneBtn.click();
+      await new Promise((r) => setTimeout(r, 10));
+      expect(calls).toHaveLength(2);
+      expect(status.textContent).toContain("already pending");
+      expect(status.querySelector(".g-err")).not.toBe(null);
     } finally {
       await dom.cleanup();
     }

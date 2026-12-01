@@ -2818,6 +2818,21 @@ the account and enrollment routes, the host binaries and the streams (with a hos
 - `POST /api/grimm/sessions/{id}/run-links/{lid}/approve` and `.../deny` `{}`: the human decides a
   session's request to steer a run (browser session only; 404 for another session's link, 409 once
   decided).
+- `POST /api/devbox/proposals` `{"sessionId"?}`: quotes a burst devbox now, by hand (Grimm's
+  **Propose devbox**, in the Fleet column). It makes the detector's checks (a quote within the
+  per-box spend cap, monthly budget headroom, the active-box limit, no other pending proposal) but
+  needs no queue pressure, and it posts the card in that session's thread (else the latest active
+  one) and under Needs you, with no Web Push. 200 `{"proposalId", "provider", "cpus", "ramGiB",
+  "hourlyUsd", "estTotalUsd", ...}`; 409 with the check that failed; 503 on a server without
+  devboxes.
+- `POST /api/devbox/proposals/{id}/approve` `{"idleTimeoutMin"?, "hardLifetimeMin"?,
+  "spendCapUsd"?}` and `.../deny` `{}`: the human decides a proposal (browser session only; 404 for
+  another account's, 409 once decided or expired). Approving records the box (`state:
+  "provisioning"`) and answers at once; the order and install (about 20 minutes on a Hetzner auction
+  box) run on the server, so closing the page does not cancel them. `devbox_proposal_status` shows
+  how it goes (`devbox_state`, `devbox_error`), and the Grimm stream's `devbox_proposals` event
+  carries it to the card. A Create that fails marks the box `failed` and removes its ephemeral
+  `hosts` and `host_keys` rows.
 - `GET /api/grimm/sessions/{id}/stream` and `GET .../workers/{name}/stream`: server-sent events
   (`state`, `thread`, `bus`, `activity`; `worker`, `entries`), rows of the `grimm_*` views.
 - `GET /api/grimm/sessions/{id}/thread?before=<cursor>&limit=<turns>` or `?around=<item_id>`: one
@@ -3529,7 +3544,9 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   (`DEVBOXES_SERVER_URL`) on its first boot. Boxes are named `<prefix>-YYYYMMDD-<6 hex>`;
   `DEVBOXES_NAME_PREFIX` sets the prefix (default `devbox`, for example `zrl-devbox`), and in a
   shared account (`DEVBOXES_SHARED_ACCOUNT=1`) the orphan sweep touches only servers named with it.
-  `deploy/devbox/README.md` has the details.
+  `deploy/devbox/README.md` has the details. To try a box without waiting for queue pressure, use
+  **Propose devbox** in Grimm's Fleet column (`POST /api/devbox/proposals`) and approve the card;
+  the box provisions on the server whether or not the page stays open.
 
 ## License
 

@@ -72,6 +72,8 @@ var apiTypeRegistry = []tsNamedType{
 	{tsName: "SubmitRunSecretsRequest", goType: reflect.TypeFor[submitRunSecretsRequest]()},
 
 	// Burst devbox proposal APIs (human-only)
+	{tsName: "ProposeDevboxRequest", goType: reflect.TypeFor[proposeDevboxRequest]()},
+	{tsName: "ProposeDevboxResponse", goType: reflect.TypeFor[proposeDevboxResponse]()},
 	{tsName: "ApproveDevboxProposalRequest", goType: reflect.TypeFor[approveDevboxProposalRequest]()},
 	{tsName: "ApproveDevboxProposalResponse", goType: reflect.TypeFor[approveDevboxProposalResponse]()},
 

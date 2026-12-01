@@ -758,6 +758,9 @@
 .g-fleet { grid-area: main; flex-direction: column; overflow-y: auto; -webkit-overflow-scrolling: touch; background: var(--bg-subtle);
   padding-bottom: env(safe-area-inset-bottom); }
 .g-fl-strips { display: flex; flex-direction: column; gap: .35rem; padding: .5rem .65rem; border-bottom: 1px solid var(--line); background: var(--panel); }
+.g-devbox-propose { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
+.g-right-devbox { padding: .45rem .65rem; flex: none; }
+.g-devbox-propose .g-err { color: var(--red); }
 .g-fl-quota { display: flex; gap: .35rem; overflow-x: auto; scrollbar-width: none; }
 .g-fl-hosts { display: block; } /* chips: grimm_hosts.css */
 .g-fl-hosts[hidden] { display: none; }

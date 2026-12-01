@@ -98,9 +98,10 @@ func TestDevboxProposalApproveDenyHumanOnlyAndCreate(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode approve response: %v", err)
 	}
-	if resp.ProposalID != pid || resp.DevboxID == "" || resp.ProviderInstanceID == "" {
+	if resp.ProposalID != pid || resp.DevboxID == "" || resp.State != "provisioning" {
 		t.Fatalf("unexpected approve response: %+v", resp)
 	}
+	det.Wait() // Create runs in the background, after the response
 	if resp.IdleTimeoutMin != 45 || resp.HardLifetimeMin != 360 || resp.SpendCapUSD != 2.25 {
 		t.Fatalf("edited caps not applied: %+v", resp)
 	}
@@ -132,6 +133,100 @@ func TestDevboxProposalApproveDenyHumanOnlyAndCreate(t *testing.T) {
 	}
 	if len(fake.CreateReqs()) != 1 {
 		t.Fatalf("deny should not call Create; calls = %d", len(fake.CreateReqs()))
+	}
+}
+
+// A person proposes a box by hand with nothing queued: human-only like approve, with the same
+// guards, and the proposal reads back through /api/sql. Approving returns before Create does.
+func TestDevboxProposeByHand(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	clock := &fakeClock{t: time.Now().UTC()} // devbox_proposal_status expires against the database clock
+	fake := devbox.NewFakeProvider(devbox.ProviderHetznerAuction)
+	rec := &devbox.Reconciler{DB: d.Owner, Providers: map[string]devbox.Provider{fake.Name(): fake}, Now: clock.Now}
+	det := &devbox.Detector{DB: d.Owner, Reconciler: rec, ProviderName: fake.Name(), Now: clock.Now}
+	h := newServer(t, d, d.Owner, "v", func(c *Config) {
+		c.Now = clock.Now
+		c.QueueInterval = time.Hour
+		c.DevboxReconciler = rec
+		c.DevboxDetector = det
+	})
+	t.Cleanup(det.Wait)
+	sendReport(t, h, hostReport("primary-1", "/w/app"))
+
+	// Host keys and cross-site requests cannot propose.
+	key := keyOf(t, h, "primary-1")
+	if w := call(t, anon(h), http.MethodPost, "/api/devbox/proposals", `{}`, map[string]string{"Authorization": "Bearer " + key}); w.Code != http.StatusUnauthorized {
+		t.Fatalf("host-key propose = %d %s, want 401", w.Code, w.Body.String())
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/devbox/proposals", strings.NewReader(`{}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "https://evil.example")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("cross-site propose = %d %s, want 403", w.Code, w.Body.String())
+	}
+	if w := call(t, h, http.MethodPost, "/api/devbox/proposals", `{"bogus":1}`, sameOriginFetch); w.Code != http.StatusBadRequest {
+		t.Fatalf("unknown field = %d %s, want 400", w.Code, w.Body.String())
+	}
+
+	// Nothing queued, and a person still gets a quote.
+	w = call(t, h, http.MethodPost, "/api/devbox/proposals", `{}`, sameOriginFetch)
+	if w.Code != http.StatusOK {
+		t.Fatalf("propose = %d %s, want 200", w.Code, w.Body.String())
+	}
+	var prop proposeDevboxResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &prop); err != nil {
+		t.Fatal(err)
+	}
+	if prop.ProposalID == "" || prop.HourlyUSD != fake.DefaultSpec.HourlyUSD || prop.RAMGiB != 64 || !strings.Contains(prop.TriggerReason, "Proposed by") {
+		t.Fatalf("propose response = %+v", prop)
+	}
+	code, sr := sqlPost(t, h, q(`SELECT effective_status FROM devbox_proposal_status WHERE id = '`+prop.ProposalID+`'`))
+	if code != http.StatusOK || len(sr.Rows) != 1 || sr.Rows[0][0] != "pending" {
+		t.Fatalf("devbox_proposal_status SQL = %d %+v", code, sr)
+	}
+
+	// One pending proposal at a time.
+	if w := call(t, h, http.MethodPost, "/api/devbox/proposals", `{}`, sameOriginFetch); w.Code != http.StatusConflict {
+		t.Fatalf("second propose = %d %s, want 409", w.Code, w.Body.String())
+	}
+
+	// Approve answers while Create is still running.
+	release := make(chan struct{})
+	fake.SetCreateHook(func(context.Context, devbox.CreateReq) error { <-release; return nil })
+	w = call(t, h, http.MethodPost, "/api/devbox/proposals/"+prop.ProposalID+"/approve", `{}`, sameOriginFetch)
+	close(release)
+	if w.Code != http.StatusOK {
+		t.Fatalf("approve = %d %s, want 200", w.Code, w.Body.String())
+	}
+	var appr approveDevboxProposalResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &appr); err != nil {
+		t.Fatal(err)
+	}
+	if appr.State != "provisioning" || appr.DevboxID == "" {
+		t.Fatalf("approve response = %+v", appr)
+	}
+	det.Wait()
+	code, sr = sqlPost(t, h, q(`SELECT devbox_state, (SELECT provider_instance_id FROM devbox_instances WHERE id = devbox_id) FROM devbox_proposal_status WHERE id = '`+prop.ProposalID+`'`))
+	if code != http.StatusOK || len(sr.Rows) != 1 || sr.Rows[0][0] != "provisioning" || sr.Rows[0][1] == "" {
+		t.Fatalf("after Create: %d %+v", code, sr)
+	}
+
+	// A box running: the active-box limit.
+	if w := call(t, h, http.MethodPost, "/api/devbox/proposals", `{}`, sameOriginFetch); w.Code != http.StatusConflict ||
+		!strings.Contains(w.Body.String(), "maximum active") {
+		t.Fatalf("propose with a box running = %d %s, want 409", w.Code, w.Body.String())
+	}
+}
+
+func TestDevboxProposeUnconfigured(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	h := newServer(t, d, d.Owner, "v")
+	if w := call(t, h, http.MethodPost, "/api/devbox/proposals", `{}`, sameOriginFetch); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("propose without devboxes = %d %s, want 503", w.Code, w.Body.String())
 	}
 }
 

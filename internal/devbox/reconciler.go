@@ -119,6 +119,7 @@ type Reconciler struct {
 	mu              sync.Mutex
 	lastOrphanSweep time.Time
 	jobs            map[string]*reconcileJob // running wipe jobs, by provider/id
+	provisions      sync.WaitGroup           // background Creates (StartProvision)
 	runCtx          context.Context          // Run's context: jobs end with it
 }
 
@@ -255,18 +256,66 @@ func (r *Reconciler) CheckBudget(ctx context.Context, accountID int64, at time.T
 }
 
 // Provision enforces the monthly budget ceiling and per-box spend cap, orders the server
-// from the configured Provider, and records the host and devbox_instances rows in Postgres.
+// from the configured Provider, and records the host and devbox_instances rows in Postgres. It
+// returns once Create does; StartProvision returns before it.
 func (r *Reconciler) Provision(ctx context.Context, accountID int64, hostName string, spec Spec, opts ProvisionOpts) (Instance, error) {
+	inst, job, err := r.reserve(ctx, accountID, hostName, spec, opts)
+	if err != nil {
+		return Instance{}, err
+	}
+	return r.create(ctx, inst, job)
+}
+
+// StartProvision makes the same checks and rows as Provision, returns the provisioning instance at
+// once, and runs Create in the background under the reconciler's own context (Run's), never ctx:
+// a caller that goes away (a closed browser tab) does not cancel the box. done, if set, gets
+// Create's outcome. WaitProvisions waits for every background Create.
+func (r *Reconciler) StartProvision(ctx context.Context, accountID int64, hostName string, spec Spec, opts ProvisionOpts, done func(Instance, error)) (Instance, error) {
+	inst, job, err := r.reserve(ctx, accountID, hostName, spec, opts)
+	if err != nil {
+		return Instance{}, err
+	}
+	base := r.jobBase(ctx)
+	r.provisions.Add(1)
+	go func() {
+		defer r.provisions.Done()
+		out, err := r.create(base, inst, job)
+		if err != nil && base.Err() == nil {
+			log.Printf("devbox: provisioning %s (%s): %v", inst.HostName, inst.ID, err)
+		}
+		if done != nil {
+			done(out, err)
+		}
+	}()
+	return inst, nil
+}
+
+// WaitProvisions is for tests: a background Create outlives its request, so nothing else knows
+// when it has finished writing its outcome.
+func (r *Reconciler) WaitProvisions() { r.provisions.Wait() }
+
+// createJob is what Create needs beyond the instance row: the provider and the box's host key.
+type createJob struct {
+	prov      Provider
+	spec      Spec
+	hostKey   string
+	spendCap  float64
+	hardUntil time.Time
+}
+
+// reserve checks the budget and spend cap, mints the box's host key and records its hosts,
+// host_keys and devbox_instances rows (state provisioning), all before any order.
+func (r *Reconciler) reserve(ctx context.Context, accountID int64, hostName string, spec Spec, opts ProvisionOpts) (Instance, createJob, error) {
 	now := r.now()
 	if err := r.CheckBudget(ctx, accountID, now); err != nil {
-		return Instance{}, err
+		return Instance{}, createJob{}, err
 	}
 	spendCap := opts.SpendCapUSD
 	if spendCap <= 0 {
 		spendCap = r.boxSpendCap()
 	}
 	if spec.HourlyUSD > spendCap {
-		return Instance{}, fmt.Errorf("%w ($%.2f/h > $%.2f cap)", ErrBoxSpendCapExceeded, spec.HourlyUSD, spendCap)
+		return Instance{}, createJob{}, fmt.Errorf("%w ($%.2f/h > $%.2f cap)", ErrBoxSpendCapExceeded, spec.HourlyUSD, spendCap)
 	}
 	idle := opts.IdleTimeout
 	if idle <= 0 {
@@ -278,7 +327,7 @@ func (r *Reconciler) Provision(ctx context.Context, accountID int64, hostName st
 	}
 	prov, ok := r.Providers[spec.Provider]
 	if !ok {
-		return Instance{}, fmt.Errorf("unknown devbox provider %q", spec.Provider)
+		return Instance{}, createJob{}, fmt.Errorf("unknown devbox provider %q", spec.Provider)
 	}
 	hardExpires := ComputeHardExpiresAt(now, hardLife, spendCap, spec.HourlyUSD)
 	initialAccrued := AccruedCost(now, now, spec.HourlyUSD, spec.MonthlyUSD)
@@ -287,7 +336,7 @@ func (r *Reconciler) Provision(ctx context.Context, accountID int64, hostName st
 	// itself only to the provider, which installs it on the box so the host client signs in with it.
 	var keyBytes [32]byte
 	if _, err := rand.Read(keyBytes[:]); err != nil {
-		return Instance{}, err
+		return Instance{}, createJob{}, err
 	}
 	hostKey := "ibk_" + base64.RawURLEncoding.EncodeToString(keyBytes[:])
 	clear(keyBytes[:])
@@ -338,9 +387,16 @@ func (r *Reconciler) Provision(ctx context.Context, accountID int64, hostName st
 				&inst.State, &inst.CreatedAt, &inst.HardExpiresAt, &inst.SpendCapUSD)
 	})
 	if err != nil {
-		return Instance{}, err
+		return Instance{}, createJob{}, err
 	}
 
+	return inst, createJob{prov: prov, spec: spec, hostKey: hostKey, spendCap: spendCap, hardUntil: hardExpires}, nil
+}
+
+// create orders the box from its provider. If Create fails, the instance is marked failed and its
+// ephemeral hosts and host_keys rows go: no box will ever sign in with that key.
+func (r *Reconciler) create(ctx context.Context, inst Instance, job createJob) (Instance, error) {
+	spec, prov, hostName, hostKey, hardExpires, spendCap := job.spec, job.prov, inst.HostName, job.hostKey, job.hardUntil, job.spendCap
 	// Create must finish before the reconciler's provisioning timeout tears the row down (a real
 	// duration: r.Now may be a test clock).
 	cctx, cancel := context.WithTimeout(ctx, ProvisionTimeout(spec.Provider)-ProvisionMargin)
@@ -365,8 +421,12 @@ func (r *Reconciler) Provision(ctx context.Context, accountID int64, hostName st
 		},
 	})
 	if err != nil {
-		_, _ = r.DB.Exec(ctx, `UPDATE devbox_instances SET state = 'failed', delete_reason = 'provision_failed', last_error = $2 WHERE id = $1`,
-			inst.ID, err.Error())
+		// Recorded even when ctx ended (that may be why Create failed).
+		fctx, fcancel := freshCtx(ctx)
+		defer fcancel()
+		if ferr := r.failProvision(fctx, inst, err); ferr != nil {
+			return Instance{}, fmt.Errorf("%w (recording the failure: %v)", err, ferr)
+		}
 		return Instance{}, err
 	}
 	if _, err := r.DB.Exec(ctx, `UPDATE devbox_instances SET provider_instance_id = $2, provider_ip = $3 WHERE id = $1`,
@@ -376,6 +436,25 @@ func (r *Reconciler) Provision(ctx context.Context, accountID int64, hostName st
 	inst.ProviderInstanceID = ref.ProviderInstanceID
 	inst.ProviderIP = ref.IP
 	return inst, nil
+}
+
+// failProvision marks a box whose Create failed as failed and removes its ephemeral hosts and
+// host_keys rows (reserve made them for the box to sign in with). A box the reconciler already
+// took over (its provisioning timeout started a teardown) is left to that teardown.
+func (r *Reconciler) failProvision(ctx context.Context, inst Instance, cause error) error {
+	return pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE devbox_instances
+			SET state = 'failed', delete_reason = 'provision_failed', last_error = $2
+			WHERE id = $1 AND state IN ('provisioning', 'bootstrapping')`, inst.ID, cause.Error())
+		if err != nil || tag.RowsAffected() == 0 {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM host_keys WHERE host = $1 AND account_id = $2`, inst.HostName, inst.AccountID); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `DELETE FROM hosts WHERE name = $1 AND ephemeral`, inst.HostName)
+		return err
+	})
 }
 
 type pushItem struct {

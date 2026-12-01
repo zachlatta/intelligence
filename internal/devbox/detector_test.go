@@ -247,8 +247,13 @@ func TestDetectorApproveAndDenyProposal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ApproveProposal: %v", err)
 	}
-	if inst.ProviderInstanceID == "" {
-		t.Fatal("expected provider instance ID after Create")
+	if inst.State != "provisioning" {
+		t.Fatalf("state = %q, want provisioning", inst.State)
+	}
+	det.Wait() // Create runs in the background
+	var providerID string
+	if err := f.d.Owner.QueryRow(context.Background(), `SELECT provider_instance_id FROM devbox_instances WHERE id = $1`, inst.ID).Scan(&providerID); err != nil || providerID == "" {
+		t.Fatalf("provider instance id after Create = %q, %v", providerID, err)
 	}
 	if len(fake.CreateReqs()) != 1 {
 		t.Fatalf("Create calls = %d, want 1", len(fake.CreateReqs()))
@@ -311,6 +316,7 @@ func TestDetectorNamesTheBoxWithTheConfiguredPrefix(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ApproveProposal: %v", err)
 	}
+	det.Wait()
 	want := "zrl-devbox-" + now.UTC().Format("20060102") + "-"
 	if !strings.HasPrefix(inst.HostName, want) || len(inst.HostName) != len(want)+6 || !devbox.IsHostName("zrl-devbox", inst.HostName) {
 		t.Errorf("instance host name = %q, want %s<6hex>", inst.HostName, want)
