@@ -405,6 +405,35 @@
 .g-attach-btn:hover, .g-mic-btn:hover { border-color: var(--line-strong); }
 .g-box .dictation { grid-column: 1 / -1; padding-top: .35rem; border-top: 1px solid var(--line); }
 .g-box .dictation[hidden] { display: none; }
+/* Grimm's large dictation bar (dictation.js large: true): Cancel, then the timer and level meter,
+   then Edit and Send, across the whole composer under the live text. */
+.g-box .dictation.large { grid-column: 1 / -1; display: flex; flex-wrap: nowrap; align-items: center; gap: .6rem; min-height: 75px; margin-top: .15rem;
+  padding: .55rem .6rem; border: 0; border-radius: 18px; background: var(--accent); color: var(--panel); }
+.g-box .dictation.large[hidden] { display: none; }
+.g-box .dictation.large[data-state="failed"] { background: var(--red); }
+.g-box .dictation.large .dbtn { flex: none; display: inline-grid; place-items: center; width: 44px; min-width: 44px; height: 44px; min-height: 44px; padding: 0;
+  border: 0; border-radius: 50%; background: color-mix(in srgb, var(--panel) 16%, transparent); color: inherit; font: inherit; cursor: pointer; transition: background .15s, opacity .15s; }
+.g-box .dictation.large .dbtn:hover { background: color-mix(in srgb, var(--panel) 28%, transparent); }
+.g-box .dictation.large .dbtn:focus-visible { outline: 2px solid var(--panel); outline-offset: 2px; }
+.g-box .dictation.large .dbtn[hidden] { display: none; }
+.g-box .dictation.large .dbtn:disabled { opacity: .5; cursor: default; }
+.g-box .dictation.large .dsend { width: 52px; min-width: 52px; height: 52px; background: var(--panel); color: var(--accent); }
+.g-box .dictation.large .dsend:hover { background: color-mix(in srgb, var(--panel) 88%, var(--accent)); }
+.g-box .dictation.large .dretry { width: auto; padding: 0 1.1rem; border-radius: 999px; background: var(--panel); color: var(--red); font-size: 14px; font-weight: 600; }
+.g-box .dictation.large .dstatus { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; justify-content: center; gap: .75rem; color: inherit; font-size: 13px; }
+.g-box .dictation.large .dtime { flex: none; font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: .02em; }
+.g-box .dictation.large .dmeter { flex: 0 1 11rem; min-width: 3rem; height: 28px; display: flex; align-items: center; gap: 2px; overflow: hidden; }
+.g-box .dictation.large .dmeter i { flex: 1 1 0; max-width: 4px; height: 100%; border-radius: 2px; background: currentColor; transform: scaleY(.12); transform-origin: center; transition: transform 60ms linear; }
+.g-box .dictation.large .dtext { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: .85; }
+.g-box .dictation.large .dtext:empty { display: none; }
+.g-box .dictation.large:is([data-state="starting"], [data-state="connecting"], [data-state="finishing"]) .dmeter { opacity: .4; }
+.g-box .dictation.large[data-state="failed"] :is(.dtime, .dmeter) { display: none; }
+.g-box .dictation.large[data-state="failed"] .dstatus { justify-content: flex-start; }
+.g-box .dictation.large .dactions { flex: none; display: flex; align-items: center; gap: .5rem; margin-left: 0; }
+.g-box .dictation.large .dspin { display: none; width: 24px; height: 24px; margin: 0 14px; border: 2.5px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: g-spin .8s linear infinite; }
+.g-box .dictation.large[data-state="finishing"] .dspin { display: inline-block; }
+.g-box .dictation.large[data-state="finishing"] :is(.dedit, .dsend) { display: none; }
+@media (prefers-reduced-motion: reduce) { .g-box .dictation.large .dmeter i { transition: none; } .g-box .dictation.large .dspin { animation-duration: 2s; } }
 .g-attach-drafts { grid-column: 1 / -1; display: flex; gap: .5rem; overflow-x: auto; list-style: none; margin: 0; padding: .2rem .1rem .3rem; }
 .g-attach-drafts[hidden] { display: none; }
 .g-attach-draft { position: relative; flex: none; }
@@ -651,6 +680,9 @@
   .g-actions #g-send, .g-actions #g-stop { height: 2.75rem; min-height: 44px; font-size: 14px; }
   .g-actions #g-stop { padding: 0 .85rem; }
   .g-box .dictation { order: 6; flex-basis: 100%; }
+  .g-box .dictation.large { order: 6; flex-basis: 100%; border-radius: 22px; gap: .45rem; padding: .5rem; }
+  .g-box .dictation.large .dstatus { gap: .5rem; }
+  .g-box .dictation.large .dmeter { flex-basis: 6rem; }
   .g-box .dictation .btn { min-height: 2.75rem; }
   /* keyboard-open compact mode: hide chat tabs so messages own the viewport */
   .grimm-body.g-kbd .grimm[data-tab="chat"] .g-tabs { display: none; }

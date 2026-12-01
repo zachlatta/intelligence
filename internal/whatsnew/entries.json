@@ -1,5 +1,13 @@
 [
   {
+    "id": "grimm-dictation-bar",
+    "released": "2026-12-01",
+    "title": "A bigger dictation bar in Grimm",
+    "summary": "Dictating in Grimm (the mic button or ⌘D) now opens a large bar across the composer while the words keep appearing in the message box above it. Cancel (✕) on the left drops them and puts your earlier draft back; the middle shows how long you have been talking and a live microphone level; Edit (pencil) stops and leaves the text to change, and Send (↑) stops and sends it all at once. Both work even when the box already held a draft. If dictation fails, the bar shows why, with Retry and Cancel, and keeps your text.",
+    "media": "grimm-dictation-bar.gif",
+    "mediaAlt": "A local Grimm session with throwaway data on a desktop: the draft Fix the flaky login test is typed, the mic opens a dark bar across the composer with Cancel, a 00:02 timer and level meter, Edit and Send, while and then run the whole suite again appears in the box above it; Send shows a spinner and Finishing…, then the whole message lands in the chat. Last, a dropped connection turns the bar red with The connection dropped, Retry and Cancel, and the text Draft stays half a thought is kept."
+  },
+  {
     "id": "grimm-rename-session",
     "released": "2026-11-30",
     "title": "Rename a Grimm session after it starts",

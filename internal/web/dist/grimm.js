@@ -5862,6 +5862,7 @@ ${d.text}`))
         mic,
         row: $("#g-actions"),
         label: () => "Send",
+        large: true,
         send: () => send(),
         warn: (msg) => toast(msg, true),
         active: () => !isSending() && ($("#g-cap-pop")?.hidden ?? true) && ($("#g-rename-pop")?.hidden ?? true) && !S.focus && !$(".g-lightbox") && root?.dataset.tab === "chat"

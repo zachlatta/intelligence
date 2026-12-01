@@ -173,7 +173,7 @@
           </button>
           <button type="button" class="btn sm danger" id="g-stop" hidden title="Interrupt Grimm's turn">Stop</button>
           <button type="submit" class="btn sm primary" id="g-send" title="Send (Enter)" aria-label="Send"><span class="g-send-label">Send</span><span class="g-send-ico" aria-hidden="true">↑</span></button>
-          {{if .Dictation}}<button type="button" id="dictate" class="btn sm ghost mic g-mic-btn" title="Dictate (⌘D): into the box if it has text, else to send" aria-label="Dictate">{{template "micicon"}}</button>{{end}}
+          {{if .Dictation}}<button type="button" id="dictate" class="btn sm ghost mic g-mic-btn" title="Dictate (⌘D): then Send it all, or Edit it first" aria-label="Dictate">{{template "micicon"}}</button>{{end}}
         </div>
       </div>
       <p class="g-hint g-attach-status" id="g-attach-status" role="status"></p>

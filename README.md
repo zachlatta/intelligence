@@ -2173,6 +2173,16 @@ updates render as rich Markdown cards (with `system` rows hidden behind a toggle
 Focus uses two tabs (**Updates** and **Log**). Each tab keeps its scroll position (Chat pinned to
 its newest message stays pinned).
 
+With `ASSEMBLYAI_API_KEY` set, the composer's mic (or ⌘D/Ctrl+D) dictates into the message box,
+which stays in view, read-only, as the words come in. A large action bar fills the composer's width
+while it listens: **Cancel** (✕, or Esc) on the left drops the dictated words and puts the earlier
+draft back; the elapsed `mm:ss` time and a microphone level meter in the middle (or
+"Connecting…" / "Finishing…"); **Edit** (pencil) and **Send** (↑, or ⌘D/Enter) on the right. Both
+are there even over a draft: the words go in at the cursor, Edit stops and leaves the whole box to
+change, and Send stops and sends it all at once. A spinner shows while the last words arrive. If
+dictation fails, the bar stays open with the reason, **Retry** and **Cancel**, and the box keeps
+what it had. Other pages keep the small dictation row (Cancel, Edit, Send or Done).
+
 - **Needs you** is the tray, expanded, with its count on the tab.
 - **Fleet** lists every run and worker the session tracks, and Grimm itself, grouped by state:
   needs you, failed or stalled, landing (a running run on its `land` step), running, queued, idle
@@ -2941,7 +2951,8 @@ origin (another site's request is refused with 403), and those with a body must 
 - `GET /install-host`: the standalone host installer (`deploy/install-host`) with `HOST_SERVER` defaulted to this server's origin.
 - `GET /dictation.js`: the dictation engine shared by the chat box, the new agent and workspace forms,
   the new and edit schedule forms, the new task box, the workflow run dialog, the reply to a
-  waiting run and workflow proposal questions.
+  waiting run and workflow proposal questions. Grimm's chat box opts into its large action bar
+  (`large: true`; Grimm, above); the others use the small row.
 - `POST /api/attachments` with `{"name", "data"}` (base64 file bytes, up to 4 MiB): stores one file
   in `attachments` and answers 201 with `{"id", "reference"}` (see Attachments, above).
 - `GET /attachments.js`: the file and image picker shared by the chat box, the new agent and

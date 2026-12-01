@@ -290,3 +290,35 @@ func TestGrimmMobileDictationBrowser(t *testing.T) {
 		t.Fatalf("browser check failed: %v", err)
 	}
 }
+
+// TestGrimmUsesTheLargeDictationBar: Grimm opts into dictation.js's large action bar (Cancel, timer
+// and level meter, Edit and Send, at least 44px targets) and styles it across the composer, on a
+// phone too; the shared engine keeps the small row for every other page.
+func TestGrimmUsesTheLargeDictationBar(t *testing.T) {
+	t.Parallel()
+	js := readWebFile(t, "dist/grimm.js")
+	css := readWebFile(t, "grimm.css")
+	engine := readWebFile(t, "dictation.js")
+	if !strings.Contains(js, "large: true") {
+		t.Error("grimm.js does not ask dictation.js for the large bar")
+	}
+	for _, want := range []string{"large = false", "createAnalyser", `data-act="retry"`, `class="dtime"`, `class="dmeter"`, `class="dspin"`} {
+		if !strings.Contains(engine, want) {
+			t.Errorf("dictation.js misses %q", want)
+		}
+	}
+	for _, want := range []string{
+		`.g-box .dictation.large {`,
+		`min-height: 75px`,
+		`background: var(--accent)`,
+		`.g-box .dictation.large .dbtn {`,
+		`min-width: 44px`,
+		`.g-box .dictation.large[data-state="finishing"] .dspin`,
+		`.g-box .dictation.large[data-state="failed"]`,
+		`.g-box .dictation.large { order: 6;`,
+	} {
+		if !strings.Contains(css, want) {
+			t.Errorf("grimm.css misses %q", want)
+		}
+	}
+}

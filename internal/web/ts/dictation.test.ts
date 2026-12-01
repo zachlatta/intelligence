@@ -291,3 +291,281 @@ describe("dictation.js", () => {
     }
   });
 });
+
+// The large bar (Grimm's): a composer-wide action bar with Cancel, a timer and level meter, and
+// Edit and Send, that always offers both, even when the box already held a draft.
+describe("dictation.js large bar", () => {
+  interface Sock {
+    url: string;
+    readyState: number;
+    sent: unknown[];
+    onopen?: () => void;
+    onmessage?: (ev: { data: string }) => void;
+    onclose?: (ev: { code: number; reason: string }) => void;
+    open(): void;
+    message(obj: Record<string, unknown>): void;
+    closeWith(code: number, reason: string): void;
+  }
+
+  async function setup(opts: { draft?: string; getUserMedia?: () => Promise<unknown>; level?: number } = {}) {
+    const dom = installDom({
+      html: `<body><div id="box"><textarea id="text"></textarea><div id="row"><button id="mic" type="button">Mic</button></div></div></body>`,
+    });
+    URL.createObjectURL = () => "blob:tap";
+    URL.revokeObjectURL = () => {};
+    const g = globalThis as Record<string, unknown>;
+    const w = dom.window as unknown as Record<string, unknown>;
+    const level = opts.level ?? 0;
+    class FakeAudioContext {
+      sampleRate = 16000;
+      state = "running";
+      audioWorklet = { addModule: async () => {} };
+      destination = {};
+      createMediaStreamSource() {
+        return { connect() {} };
+      }
+      createAnalyser() {
+        return {
+          fftSize: 0,
+          getByteTimeDomainData(a: Uint8Array) {
+            for (let i = 0; i < a.length; i++) a[i] = 128 + (i % 2 ? level : -level);
+          },
+        };
+      }
+      close() {
+        return Promise.resolve();
+      }
+    }
+    g.AudioContext = FakeAudioContext;
+    w.AudioContext = FakeAudioContext;
+    g.AudioWorkletNode = class {
+      port = {};
+      connect() {}
+    };
+    let mediaCalls = 0;
+    const gum = opts.getUserMedia ?? (async () => ({ getTracks: () => [{ stop() {} }] }));
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: { mediaDevices: { getUserMedia: () => { mediaCalls++; return gum(); } } },
+    });
+    const sockets: Sock[] = [];
+    class FakeWS implements Sock {
+      static OPEN = 1;
+      url: string;
+      readyState = 0;
+      sent: unknown[] = [];
+      onopen?: () => void;
+      onmessage?: (ev: { data: string }) => void;
+      onclose?: (ev: { code: number; reason: string }) => void;
+      constructor(u: string) {
+        this.url = u;
+        sockets.push(this);
+      }
+      send(d: unknown) {
+        this.sent.push(d);
+      }
+      close() {
+        this.readyState = 3;
+      }
+      open() {
+        this.readyState = 1;
+        this.onopen?.();
+      }
+      message(obj: Record<string, unknown>) {
+        this.onmessage?.({ data: JSON.stringify(obj) });
+      }
+      closeWith(code: number, reason: string) {
+        this.readyState = 3;
+        this.onclose?.({ code, reason });
+      }
+    }
+    g.WebSocket = FakeWS;
+    g.fetch = async () => ({ ok: true, status: 200, json: async () => ({ token: "t", url: "wss://x/?a=1" }) });
+    loadWebScript("dictation.js");
+
+    const text = dom.document.getElementById("text") as unknown as HTMLTextAreaElement;
+    const mic = dom.document.getElementById("mic") as unknown as HTMLButtonElement;
+    const row = dom.document.getElementById("row") as unknown as HTMLElement;
+    text.value = opts.draft ?? "";
+    text.setSelectionRange(text.value.length, text.value.length);
+    const warnings: string[] = [];
+    let sent = 0;
+    getDictation()({
+      text, tokenPath: "/t", mic, row, label: () => "Send",
+      send: () => { sent++; }, warn: (m) => warnings.push(m), large: true,
+    } as DictationOpts & { large: boolean });
+    const bar = () => row.nextElementSibling as HTMLElement;
+    const btn = (act: string) => bar().querySelector(`[data-act=${act}]`) as HTMLButtonElement;
+    return { dom, text, mic, row, bar, btn, sockets, warnings, sent: () => sent, mediaCalls: () => mediaCalls };
+  }
+
+  test("keeps live text visible, offers Edit and Send over a draft, and sends it all at once", async () => {
+    const t = await setup({ draft: "Fix the build" });
+    try {
+      t.mic.click();
+      await tick(15);
+      const bar = t.bar();
+      expect(bar.classList.contains("large")).toBe(true);
+      expect(bar.hidden).toBe(false);
+      expect(t.row.hidden).toBe(true);
+      expect(t.text.hidden).toBe(false);
+      expect(t.text.readOnly).toBe(true);
+      expect(t.btn("cancel").getAttribute("aria-label")).toBe("Cancel dictation");
+      expect(t.btn("edit").hidden).toBe(false);
+      expect(t.btn("send").hidden).toBe(false);
+      expect(t.btn("send").getAttribute("aria-label")).toBe("Send");
+      expect(bar.querySelector(".dtime")?.textContent).toBe("00:00");
+      expect(bar.querySelector(".dmeter")).not.toBeNull();
+
+      t.sockets[0]!.open();
+      expect(bar.dataset.state).toBe("listening");
+      t.sockets[0]!.message({ type: "Begin" });
+      t.sockets[0]!.message({ type: "Turn", turn_order: 0, transcript: "and run the tests." });
+      expect(t.text.value).toBe("Fix the build and run the tests.");
+
+      t.btn("send").click();
+      await tick(5);
+      expect(bar.dataset.state).toBe("finishing");
+      expect(t.btn("send").disabled).toBe(true);
+      expect(bar.querySelector(".dspin")).not.toBeNull();
+      t.sockets[0]!.message({ type: "Termination" });
+      await tick(10);
+      expect(t.sent()).toBe(1);
+      expect(t.text.value).toBe("Fix the build and run the tests.");
+      expect(bar.hidden).toBe(true);
+      expect(t.row.hidden).toBe(false);
+      expect(t.text.readOnly).toBe(false);
+    } finally {
+      await t.dom.cleanup();
+    }
+  });
+
+  test("Edit keeps the words to edit; Cancel restores the prior draft; Enter sends", async () => {
+    const t = await setup({ draft: "Draft" });
+    try {
+      t.mic.click();
+      await tick(15);
+      t.sockets[0]!.open();
+      t.sockets[0]!.message({ type: "Turn", turn_order: 0, transcript: "more words" });
+      t.btn("edit").click();
+      await tick(5);
+      t.sockets[0]!.message({ type: "Termination" });
+      await tick(10);
+      expect(t.sent()).toBe(0);
+      expect(t.text.value).toBe("Draft more words");
+      expect(t.text.readOnly).toBe(false);
+      expect(t.dom.document.activeElement).toBe(t.text as unknown as Element);
+
+      t.mic.click();
+      await tick(15);
+      t.sockets[1]!.open();
+      t.sockets[1]!.message({ type: "Turn", turn_order: 0, transcript: "oops" });
+      expect(t.text.value).toBe("Draft more words oops");
+      t.btn("cancel").click();
+      await tick(10);
+      expect(t.text.value).toBe("Draft more words");
+      expect(t.bar().hidden).toBe(true);
+      expect(t.sent()).toBe(0);
+
+      t.mic.click();
+      await tick(15);
+      t.sockets[2]!.open();
+      t.dom.document.dispatchEvent(new t.dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      await tick(5);
+      t.sockets[2]!.message({ type: "Termination" });
+      await tick(10);
+      // nothing new heard, but the box holds a draft: Send sends it
+      expect(t.sent()).toBe(1);
+    } finally {
+      await t.dom.cleanup();
+    }
+  });
+
+  test("a failure keeps the bar open with Retry and Cancel, and keeps the draft", async () => {
+    let fail = true;
+    const t = await setup({
+      draft: "Keep me",
+      getUserMedia: async () => {
+        if (fail) throw Object.assign(new Error("denied"), { name: "NotAllowedError" });
+        return { getTracks: () => [{ stop() {} }] };
+      },
+    });
+    try {
+      t.mic.click();
+      await tick(15);
+      const bar = t.bar();
+      expect(bar.hidden).toBe(false);
+      expect(bar.dataset.state).toBe("failed");
+      expect(t.btn("retry").hidden).toBe(false);
+      expect(t.btn("cancel").hidden).toBe(false);
+      expect(t.btn("send").hidden).toBe(true);
+      expect(t.text.value).toBe("Keep me");
+      expect(t.warnings[0]).toContain("microphone");
+      expect(bar.querySelector(".dtext")?.textContent?.toLowerCase()).toContain("microphone");
+
+      fail = false;
+      t.btn("retry").click();
+      await tick(15);
+      expect(t.mediaCalls()).toBe(2);
+      expect(bar.dataset.state).not.toBe("failed");
+      t.sockets[0]!.open();
+      t.sockets[0]!.message({ type: "Begin" });
+      t.sockets[0]!.message({ type: "Turn", turn_order: 0, transcript: "partial words" });
+      t.sockets[0]!.closeWith(1006, "dropped");
+      await tick(10);
+      expect(bar.dataset.state).toBe("failed");
+      expect(t.text.value).toBe("Keep me partial words");
+
+      t.btn("cancel").click();
+      await tick(5);
+      expect(bar.hidden).toBe(true);
+      expect(t.row.hidden).toBe(false);
+      expect(t.text.value).toBe("Keep me partial words");
+      expect(t.text.readOnly).toBe(false);
+      expect(t.sent()).toBe(0);
+    } finally {
+      await t.dom.cleanup();
+    }
+  });
+
+  test("the timer counts mm:ss and the meter follows the microphone level", async () => {
+    const t = await setup({ level: 60 });
+    const realNow = Date.now;
+    try {
+      t.mic.click();
+      await tick(15);
+      t.sockets[0]!.open();
+      const start = realNow();
+      Date.now = () => start + 65_000;
+      await tick(300);
+      expect(t.bar().querySelector(".dtime")?.textContent).toBe("01:05");
+      const lvl = parseFloat(t.bar().style.getPropertyValue("--level") || "0");
+      expect(lvl).toBeGreaterThan(0.1);
+    } finally {
+      Date.now = realNow;
+      await t.dom.cleanup();
+    }
+  });
+
+  test("without large, the small bar keeps its append mode", async () => {
+    const dom = installDom({ html: `<body><div id="row"><textarea id="text"></textarea><button id="mic" type="button">Mic</button></div></body>` });
+    try {
+      (globalThis as Record<string, unknown>).fetch = () => new Promise(() => {});
+      Object.defineProperty(globalThis, "navigator", { configurable: true, value: { mediaDevices: { getUserMedia: () => new Promise(() => {}) } } });
+      loadWebScript("dictation.js");
+      const text = dom.document.getElementById("text") as unknown as HTMLTextAreaElement;
+      const mic = dom.document.getElementById("mic") as unknown as HTMLButtonElement;
+      const row = dom.document.getElementById("row") as unknown as HTMLElement;
+      text.value = "x";
+      getDictation()({ text, tokenPath: "/t", mic, row, label: () => "Send", send: () => {}, warn: () => {} });
+      mic.click();
+      await tick(5);
+      const bar = row.nextElementSibling as HTMLElement;
+      expect(bar.classList.contains("large")).toBe(false);
+      expect((bar.querySelector("[data-act=edit]") as HTMLElement).hidden).toBe(true);
+      expect(bar.querySelector(".dmeter")).toBeNull();
+    } finally {
+      await dom.cleanup();
+    }
+  });
+});
