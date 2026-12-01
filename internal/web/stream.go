@@ -144,8 +144,9 @@ func stream(a *app) http.HandlerFunc {
 }
 
 // streamBacklog is how many of a host's frames may wait to be stored while the stream goes on
-// reading. A host has one frame of each kind in flight at a time (it waits for each ack), so the
-// reading never waits for room.
+// reading. A host waits for each frame's ack before its sender sends the next, so it has only a few
+// in flight at a time (one per sender: its report loop, each running command's updates, and so on),
+// and the reading should not have to wait for room.
 const streamBacklog = 64
 
 // streamQueueWait bounds the queue pass a host's frame starts: the frame's ack waits for it, and
