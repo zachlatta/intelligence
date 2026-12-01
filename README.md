@@ -3515,7 +3515,10 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   account (quote, order with a sold-out guard, Rescue LUKS2 install from a presigned image URL,
   RAM-only key unlock, verified wipe, cancellation now); its credentials come only from the
   environment. Each box joins the tailnet (`DEVBOXES_TAILSCALE_AUTH_KEY`) and Intelligence as a host
-  (`DEVBOXES_SERVER_URL`) on its first boot. `deploy/devbox/README.md` has the details.
+  (`DEVBOXES_SERVER_URL`) on its first boot. Boxes are named `<prefix>-YYYYMMDD-<6 hex>`;
+  `DEVBOXES_NAME_PREFIX` sets the prefix (default `devbox`, for example `zrl-devbox`), and in a
+  shared account (`DEVBOXES_SHARED_ACCOUNT=1`) the orphan sweep touches only servers named with it.
+  `deploy/devbox/README.md` has the details.
 
 ## License
 

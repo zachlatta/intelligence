@@ -199,6 +199,13 @@ from the environment (`DEVBOXES_ROBOT_USER`, `DEVBOXES_ROBOT_PASSWORD`, `DEVBOXE
   reusable, ephemeral, pre-approved auth key with a tag (such as `tag:devbox`) whose ACL lets the box
   reach the server's HTTPS port: ephemeral, so a cancelled box leaves the tailnet on its own.
 
+Each box is named `<prefix>-YYYYMMDD-<6 hex>` (the UTC approval date and three random bytes): its
+Robot `server_name`, `/etc/hostname` and fleet host name. `DEVBOXES_NAME_PREFIX` sets the prefix
+(default `devbox`), for example `zrl-devbox` so other people in a shared Hetzner account can tell
+what the server is. It must be lowercase letters, digits and hyphens, start and end with a letter
+or digit, and be at most 47 characters, so the whole name stays one 63-character DNS label; the
+server refuses to start with any other value.
+
 - **Quote** reads the live auction (`GET /order/server_market/product`) and keeps hourly-billed
   NVMe listings without a setup fee, in an allowed location (default `fsn1`, `nbg1`, `hel1`), with
   enough RAM (and a 32 GiB floor) and threads, at or under the price ceiling (default $2.50 / 8 h =
@@ -244,7 +251,9 @@ from the environment (`DEVBOXES_ROBOT_USER`, `DEVBOXES_ROBOT_PASSWORD`, `DEVBOXE
 - **Delete** posts `cancellation_date=now`, `reserve_location=false`; an unknown or already
   cancelled server counts as deleted. **ListActive** lists servers that are not cancelled; on the
   dedicated devboxes account every one is managed, so an order that crashed before it was named is
-  swept too (`DEVBOXES_SHARED_ACCOUNT=1`: only `devbox-*`).
+  swept too (`DEVBOXES_SHARED_ACCOUNT=1`: only servers named `<prefix>-YYYYMMDD-<6 hex>` with this
+  install's `DEVBOXES_NAME_PREFIX`, so other people's servers, other prefixes and hand-named
+  servers are never touched).
 
 ## VM dry run
 

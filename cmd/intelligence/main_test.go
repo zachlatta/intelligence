@@ -562,6 +562,9 @@ func TestServerConfigDevboxAutoscaling(t *testing.T) {
 		c.DevboxDetector.DenyCooldown != 30*time.Minute {
 		t.Errorf("unexpected detector defaults: %+v", c.DevboxDetector)
 	}
+	if c.DevboxDetector.HostNamePrefix != "devbox" {
+		t.Errorf("default detector HostNamePrefix = %q, want devbox", c.DevboxDetector.HostNamePrefix)
+	}
 
 	// Custom env overrides apply cleanly.
 	full["DEVBOXES_MAX_ACTIVE_BOXES"] = "2"
@@ -574,6 +577,7 @@ func TestServerConfigDevboxAutoscaling(t *testing.T) {
 	full["DEVBOXES_BOX_SPEND_CAP_USD"] = "3.00"
 	full["DEVBOXES_MONTHLY_BUDGET_USD"] = "75.00"
 	full["DEVBOXES_PRIMARY_HOSTS"] = "host-1, host-2"
+	full["DEVBOXES_NAME_PREFIX"] = "zrl-devbox"
 	c, err = serverConfig(env(full))
 	if err != nil {
 		t.Fatalf("override devbox serverConfig: %v", err)
@@ -587,6 +591,16 @@ func TestServerConfigDevboxAutoscaling(t *testing.T) {
 		c.DevboxReconciler.BoxSpendCapUSD != 3.00 || c.DevboxReconciler.MonthlyBudgetUSD != 75.00 {
 		t.Errorf("reconciler overrides not applied: %+v", c.DevboxReconciler)
 	}
+	// One prefix names the boxes and scopes the shared-account sweep.
+	prov, ok := c.DevboxReconciler.Providers["hetzner_auction"].(*devbox.RobotProvider)
+	if c.DevboxDetector.HostNamePrefix != "zrl-devbox" || !ok || prov.HostNamePrefix != "zrl-devbox" {
+		t.Errorf("DEVBOXES_NAME_PREFIX not applied: detector %q, provider %+v", c.DevboxDetector.HostNamePrefix, prov)
+	}
+	full["DEVBOXES_NAME_PREFIX"] = "Zrl_Devbox"
+	if _, err := serverConfig(env(full)); err == nil || !strings.Contains(err.Error(), "DEVBOXES_NAME_PREFIX") {
+		t.Fatalf("invalid DEVBOXES_NAME_PREFIX: err = %v", err)
+	}
+	full["DEVBOXES_NAME_PREFIX"] = "zrl-devbox"
 
 	// Bad threshold value fails cleanly.
 	full["DEVBOXES_MAX_ACTIVE_BOXES"] = "0"

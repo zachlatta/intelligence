@@ -2,8 +2,6 @@ package devbox
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -114,6 +112,9 @@ type Detector struct {
 	MinCPUs        int           // default DefaultMinCPUs (4)
 	EstWorkHours   float64       // default DefaultEstWorkHours (3.0)
 	PrimaryHosts   []string      // optional allowlist; empty means all non-ephemeral hosts
+	// HostNamePrefix starts each box's name, <prefix>-YYYYMMDD-<6 hex> (NewHostName); default
+	// DefaultHostNamePrefix. Keep it the same as the provider's, whose shared-account sweep matches it.
+	HostNamePrefix string
 	Now            func() time.Time
 }
 
@@ -689,7 +690,7 @@ func (d *Detector) ApproveProposal(ctx context.Context, accountID int64, proposa
 		return Instance{}, ErrProposalNotPending
 	}
 
-	hostName := generateDevboxHostName(now)
+	hostName := NewHostName(d.HostNamePrefix, now)
 	inst, err := d.Reconciler.Provision(ctx, accountID, hostName, spec, ProvisionOpts{
 		ProposalID:   proposalID,
 		IdleTimeout:  time.Duration(idleMin) * time.Minute,
@@ -763,12 +764,6 @@ func (d *Detector) notifyProposalChanged(ctx context.Context, accountID int64, s
 	if sessionID != nil && *sessionID != "" {
 		_, _ = d.DB.Exec(ctx, fleet.NotifySQL, fleet.GrimmTopic(*sessionID))
 	}
-}
-
-func generateDevboxHostName(now time.Time) string {
-	var b [3]byte
-	_, _ = rand.Read(b[:])
-	return fmt.Sprintf("devbox-%s-%s", now.UTC().Format("20060102"), hex.EncodeToString(b[:]))
 }
 
 func formatTriggerReason(queued []queuedCandidate, now time.Time) string {

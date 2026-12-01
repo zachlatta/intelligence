@@ -256,6 +256,11 @@ func TestDetectorApproveAndDenyProposal(t *testing.T) {
 	if inst.SpendCapUSD != 2.00 {
 		t.Errorf("spend_cap_usd = %v, want 2.00", inst.SpendCapUSD)
 	}
+	// No prefix configured: the default devbox-YYYYMMDD-<6hex>.
+	if got := fake.CreateReqs()[0].HostName; got != inst.HostName || !devbox.IsHostName("devbox", got) ||
+		!strings.HasPrefix(got, "devbox-"+now.UTC().Format("20060102")+"-") {
+		t.Errorf("host name = %q (instance %q), want devbox-%s-<6hex>", got, inst.HostName, now.UTC().Format("20060102"))
+	}
 	wantHard := now.Add(4 * time.Hour)
 	if !inst.HardExpiresAt.Equal(wantHard) {
 		t.Errorf("hard_expires_at = %v, want %v", inst.HardExpiresAt, wantHard)
@@ -286,6 +291,36 @@ func TestDetectorApproveAndDenyProposal(t *testing.T) {
 	now = now.Add(31 * time.Minute)
 	if _, err := det.ApproveProposal(context.Background(), f.accountID, props2[0].ID, "tester", devbox.ApprovalOpts{}); !errors.Is(err, devbox.ErrProposalExpired) {
 		t.Fatalf("ApproveProposal(expired) = %v, want ErrProposalExpired", err)
+	}
+}
+
+func TestDetectorNamesTheBoxWithTheConfiguredPrefix(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	now := t0
+	fake := devbox.NewFakeProvider("hetzner_auction")
+	_, det := newTestDetector(f, fake, &fakePush{}, &now)
+	det.HostNamePrefix = "zrl-devbox"
+
+	f.insertRun("seed-host", "queued", now.Add(-15*time.Minute))
+	props, err := det.Detect(context.Background())
+	if err != nil || len(props) != 1 {
+		t.Fatalf("Detect: %v, len=%d", err, len(props))
+	}
+	inst, err := det.ApproveProposal(context.Background(), f.accountID, props[0].ID, "tester", devbox.ApprovalOpts{})
+	if err != nil {
+		t.Fatalf("ApproveProposal: %v", err)
+	}
+	want := "zrl-devbox-" + now.UTC().Format("20060102") + "-"
+	if !strings.HasPrefix(inst.HostName, want) || len(inst.HostName) != len(want)+6 || !devbox.IsHostName("zrl-devbox", inst.HostName) {
+		t.Errorf("instance host name = %q, want %s<6hex>", inst.HostName, want)
+	}
+	if reqs := fake.CreateReqs(); len(reqs) != 1 || reqs[0].HostName != inst.HostName {
+		t.Errorf("Create got %+v, want host name %q", reqs, inst.HostName)
+	}
+	var hostRow string
+	if err := f.d.Owner.QueryRow(context.Background(), `SELECT host_name FROM devbox_instances WHERE id = $1`, inst.ID).Scan(&hostRow); err != nil || hostRow != inst.HostName {
+		t.Errorf("devbox_instances.host_name = %q, %v; want %q", hostRow, err, inst.HostName)
 	}
 }
 

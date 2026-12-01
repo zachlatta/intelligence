@@ -359,6 +359,7 @@ func devboxConfig(getenv func(string) string) (*devbox.Reconciler, *devbox.Detec
 		MaxActiveBoxes: maxBoxes,
 		DenyCooldown:   denyCooldown,
 		PrimaryHosts:   parseHostOrder(getenv("DEVBOXES_PRIMARY_HOSTS")),
+		HostNamePrefix: prov.HostNamePrefix,
 	}
 	return rec, det, nil
 }

@@ -636,6 +636,60 @@ func TestRobotStatusAndListActive(t *testing.T) {
 	}
 }
 
+func TestRobotSharedAccountSweepsOnlyThisPrefixsServers(t *testing.T) {
+	t.Parallel()
+	box := newFakeBox(t)
+	robot := newFakeRobot(t, box, standardListings()...)
+	p := newRobotProvider(t, robot, box)
+	robot.with(func() {
+		for i, name := range []string{
+			"devbox-20261130-a1b2c3",     // 5000000: the default prefix's name
+			"zrl-devbox-20261130-d4e5f6", // 5000001: this install's custom prefix
+			"amy-devbox-20261130-0a0b0c", // 5000002: another person's prefix
+			"devbox-mine",                // 5000003: hand-named, not a generated name
+			"",                           // 5000004: unnamed
+			"zrl-devbox-x-20261130-a1b2c3",
+		} {
+			robot.servers[5000000+i] = &fakeServer{Number: 5000000 + i, IP: "203.0.113.50", Name: name, Status: "ready"}
+		}
+	})
+	managed := func() []string {
+		t.Helper()
+		list, err := p.ListActive(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, inst := range list {
+			if inst.Managed {
+				out = append(out, inst.HostName)
+			}
+		}
+		slices.Sort(out)
+		return out
+	}
+
+	// Dedicated account (the default): every server is ours, whatever the prefix.
+	p.HostNamePrefix = "zrl-devbox"
+	if got := managed(); len(got) != 6 {
+		t.Errorf("dedicated account managed = %q, want all 6", got)
+	}
+
+	p.SharedAccount = true
+	p.HostNamePrefix = ""
+	if got := managed(); !slices.Equal(got, []string{"devbox-20261130-a1b2c3"}) {
+		t.Errorf("shared account, default prefix managed = %q", got)
+	}
+	p.HostNamePrefix = "devbox"
+	if got := managed(); !slices.Equal(got, []string{"devbox-20261130-a1b2c3"}) {
+		t.Errorf("shared account, prefix devbox managed = %q", got)
+	}
+	p.HostNamePrefix = "zrl-devbox"
+	if got := managed(); !slices.Equal(got, []string{"zrl-devbox-20261130-d4e5f6"}) {
+		t.Errorf("shared account, prefix zrl-devbox managed = %q", got)
+	}
+}
+
 func TestRobotErrorsNeverCarryCredentials(t *testing.T) {
 	t.Parallel()
 	box := newFakeBox(t)
@@ -681,6 +735,29 @@ func TestRobotProviderFromEnv(t *testing.T) {
 		!slices.Equal(p.Locations, []string{"fsn1", "hel1"}) || !p.TestOrders || p.MaxHourlyUSD != 0.25 ||
 		p.MinRAMGiB != 48 || p.Image.SHA256 != imageSHA || p.Image.Store.Bucket != "devboxes-test" || p.AllowRescueTOFU {
 		t.Errorf("provider = %+v", p)
+	}
+	if p.HostNamePrefix != "devbox" {
+		t.Errorf("unset DEVBOXES_NAME_PREFIX: HostNamePrefix = %q, want devbox", p.HostNamePrefix)
+	}
+	for _, tc := range []struct{ raw, want string }{{"zrl-devbox", "zrl-devbox"}, {"  zrl-devbox ", "zrl-devbox"}, {"   ", "devbox"}} {
+		m := map[string]string{"DEVBOXES_NAME_PREFIX": tc.raw}
+		for k, v := range env {
+			m[k] = v
+		}
+		got, err := devbox.RobotProviderFromEnv(func(k string) string { return m[k] }, newFakeBox(t))
+		if err != nil || got.HostNamePrefix != tc.want {
+			t.Errorf("DEVBOXES_NAME_PREFIX=%q: HostNamePrefix = %v, %v; want %q", tc.raw, got, err, tc.want)
+		}
+	}
+	for _, raw := range []string{"ZRL-devbox", "zrl_devbox", "-zrl", "zrl-", "zrl.devbox", strings.Repeat("a", 48)} {
+		m := map[string]string{"DEVBOXES_NAME_PREFIX": raw}
+		for k, v := range env {
+			m[k] = v
+		}
+		if _, err := devbox.RobotProviderFromEnv(func(k string) string { return m[k] }, newFakeBox(t)); err == nil ||
+			!strings.Contains(err.Error(), "DEVBOXES_NAME_PREFIX") {
+			t.Errorf("DEVBOXES_NAME_PREFIX=%q: err = %v, want one naming the setting", raw, err)
+		}
 	}
 
 	defaults := map[string]string{}

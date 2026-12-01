@@ -75,9 +75,12 @@ type RobotProvider struct {
 	RaceTolerance float64  // a sold listing may be replaced by one up to this much dearer; default 0.10
 	TestOrders    bool     // send Robot's test=true: validate the order, buy nothing (ErrTestOrder)
 	// SharedAccount: the Robot account also holds servers that are not devboxes, so only servers
-	// named devbox-* count as ours. Default false: the devboxes account is dedicated, and an
+	// named as this install names its boxes (IsHostName with HostNamePrefix) count as ours. Default false: the devboxes account is dedicated, and an
 	// unnamed server (an order whose naming never happened) is ours too, so sweeps never leak it.
 	SharedAccount bool
+	// HostNamePrefix is the prefix of this install's box names (<prefix>-YYYYMMDD-<6 hex>), so a
+	// shared account's sweep leaves other people's servers alone; default DefaultHostNamePrefix.
+	HostNamePrefix string
 	// AllowRescueTOFU accepts a Rescue host key when Robot reports none. Off: such a Rescue is
 	// refused, since the LUKS passphrase goes to it.
 	AllowRescueTOFU bool
@@ -791,7 +794,7 @@ func (p *RobotProvider) ListActive(ctx context.Context) ([]ProviderInstance, err
 			ProviderInstanceID: strconv.Itoa(s.ServerNumber),
 			HostName:           s.ServerName,
 			IP:                 s.ServerIP,
-			Managed:            strings.HasPrefix(s.ServerName, "devbox-") || !p.SharedAccount,
+			Managed:            !p.SharedAccount || IsHostName(p.HostNamePrefix, s.ServerName),
 		})
 	}
 	return out, nil
@@ -890,7 +893,7 @@ func (p *RobotProvider) wipe(ctx context.Context, providerID string, n int) (Wip
 	}
 	name := s.ServerName
 	if !validHostName(name) {
-		name = "devbox-" + providerID
+		name = hostNamePrefixOrDefault(p.HostNamePrefix) + "-" + providerID
 	}
 	signer, keyFP, removeKey, err := p.tempKey(ctx, name+"-wipe")
 	if err != nil {
@@ -956,7 +959,8 @@ func (p *RobotProvider) wipe(ctx context.Context, providerID string, n int) (Wip
 //	DEVBOXES_MIN_RAM_GIB                             default 32
 //	DEVBOXES_LOCATIONS                               default fsn1,nbg1,hel1
 //	DEVBOXES_ROBOT_TEST_ORDERS=1                     validate orders only
-//	DEVBOXES_SHARED_ACCOUNT=1                        only devbox-* servers are ours
+//	DEVBOXES_NAME_PREFIX                             box names <prefix>-YYYYMMDD-<6 hex>; default devbox
+//	DEVBOXES_SHARED_ACCOUNT=1                        only servers named that way are ours
 //	DEVBOXES_RESCUE_ACCEPT_ANY_HOST_KEY=1            trust an unpinned Rescue (off by default)
 func RobotProviderFromEnv(getenv func(string) string, x Executor) (*RobotProvider, error) {
 	var missing []string
@@ -999,6 +1003,13 @@ func RobotProviderFromEnv(getenv func(string) string, x Executor) (*RobotProvide
 	p.Overlay = func(_ context.Context, req CreateReq) ([]OverlayFile, error) { return enroll.Files(req) }
 	if p.Robot.BaseURL == "" {
 		p.Robot.BaseURL = DefaultRobotURL
+	}
+	p.HostNamePrefix = DefaultHostNamePrefix
+	if v := strings.TrimSpace(getenv("DEVBOXES_NAME_PREFIX")); v != "" {
+		if err := ValidateHostNamePrefix(v); err != nil {
+			return nil, fmt.Errorf("DEVBOXES_NAME_PREFIX: %w", err)
+		}
+		p.HostNamePrefix = v
 	}
 	if !hexSHA.MatchString(p.Image.SHA256) {
 		return nil, errors.New("DEVBOXES_IMAGE_SHA256 must be 64 lowercase hex characters")
