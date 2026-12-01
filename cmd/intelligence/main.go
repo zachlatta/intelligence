@@ -348,6 +348,8 @@ func devboxConfig(getenv func(string) string) (*devbox.Reconciler, *devbox.Detec
 		IdleTimeout:      idleTimeout,
 		HardLifetime:     hardLifetime,
 	}
+	// at teardown, the box's own host client destroys its LUKS header before the Rescue wipe
+	prov.LiveHeaderWipe = rec.HostHeaderWipe(prov.Name())
 	det := &devbox.Detector{
 		Reconciler:     rec,
 		ProviderName:   prov.Name(),
@@ -516,6 +518,9 @@ type hostSettings struct {
 	// HOST_BROKER_SECRETS_DIR: a devbox's RAM-only directory for credentials leased from the
 	// subscription broker; default /run/devbox-secrets ("off": none). Leases sync only when it exists.
 	BrokerDir string
+	// HOST_DEVBOX_WIPE: "on" lets the server's devbox_header_wipe destroy this host's LUKS header at
+	// teardown (devbox-wipe header --live). Only devbox provisioning writes it; default off.
+	DevboxWipe bool
 }
 
 func hostConfig(getenv func(string) string, hostname func() (string, error)) (hostSettings, error) {
@@ -523,6 +528,13 @@ func hostConfig(getenv func(string) string, hostname func() (string, error)) (ho
 	c := hostSettings{Server: getenv("HOST_SERVER"), KeyFile: getenv("HOST_KEY_FILE"), Name: getenv("HOST_NAME"),
 		Interval: 15 * time.Second, PaseoHome: getenv("HOST_PASEO_HOME"), AutoUpdate: getenv("HOST_AUTOUPDATE") != "off",
 		ProbeSocket: getenv("HOST_PROBE_SOCKET"), BrokerDir: getenv("HOST_BROKER_SECRETS_DIR")}
+	switch v := getenv("HOST_DEVBOX_WIPE"); v {
+	case "", "off":
+	case "on":
+		c.DevboxWipe = true
+	default:
+		return c, fmt.Errorf("HOST_DEVBOX_WIPE %q: want on or off", v)
+	}
 	switch c.ProbeSocket {
 	case "":
 		c.ProbeSocket = defaultProbeSocket
@@ -597,6 +609,9 @@ func runHost(ctx context.Context) error {
 		Link: &hostclient.Link{Server: c.Server, Host: c.Name, Keys: &hostclient.Keys{File: c.KeyFile, Server: c.Server, Host: c.Name},
 			// the account's host names, for preflight (cmd/preflight reads the same file)
 			FleetHostsFile: filepath.Join(os.Getenv("HOME"), ".config", "intelligence", hostclient.FleetHostsFileName)}}
+	if c.DevboxWipe {
+		b.Watcher.HeaderWipe = hostclient.LiveHeaderWipe
+	}
 	if c.AutoUpdate {
 		if up, err := newUpdater(c, v); err != nil {
 			log.Printf("self-update off: %v", err)

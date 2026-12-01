@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -110,7 +111,10 @@ type Reconciler struct {
 	// minutes), else DefaultWipeTimeout (120 s). Hard-cap teardowns start one budget early.
 	WipeTimeout time.Duration
 	OrphanEvery time.Duration // default OrphanEvery (10 min)
-	Now         func() time.Time
+	// HeaderWipeWait bounds HostHeaderWipe: how long the box's host client has to run
+	// devbox_header_wipe; default DefaultHeaderWipeWait (2 min).
+	HeaderWipeWait time.Duration
+	Now            func() time.Time
 
 	mu              sync.Mutex
 	lastOrphanSweep time.Time
@@ -279,12 +283,15 @@ func (r *Reconciler) Provision(ctx context.Context, accountID int64, hostName st
 	hardExpires := ComputeHardExpiresAt(now, hardLife, spendCap, spec.HourlyUSD)
 	initialAccrued := AccruedCost(now, now, spec.HourlyUSD, spec.MonthlyUSD)
 
-	// Mint a unique key hash for the ephemeral host so teardown can revoke host_keys cleanly.
+	// Mint the ephemeral host's key: its hash goes in host_keys (teardown revokes it), and the key
+	// itself only to the provider, which installs it on the box so the host client signs in with it.
 	var keyBytes [32]byte
 	if _, err := rand.Read(keyBytes[:]); err != nil {
 		return Instance{}, err
 	}
-	keyHash := sha256.Sum256(keyBytes[:])
+	hostKey := "ibk_" + base64.RawURLEncoding.EncodeToString(keyBytes[:])
+	clear(keyBytes[:])
+	keyHash := sha256.Sum256([]byte(hostKey))
 
 	var inst Instance
 	err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
@@ -344,6 +351,7 @@ func (r *Reconciler) Provision(ctx context.Context, accountID int64, hostName st
 		Spec:          spec,
 		HardExpiresAt: hardExpires,
 		SpendCapUSD:   spendCap,
+		HostKey:       hostKey,
 		OnOrdered: func(ctx context.Context, ref InstanceRef) error {
 			tag, err := r.DB.Exec(ctx, `UPDATE devbox_instances SET provider_instance_id = $2, provider_ip = $3
 				WHERE id = $1 AND state IN ('provisioning', 'bootstrapping')`, inst.ID, ref.ProviderInstanceID, ref.IP)

@@ -934,9 +934,11 @@ func (p *RobotProvider) wipe(ctx context.Context, providerID string, n int) (Wip
 	return WipeResult{Method: res.WipeMethod, VerifiedAt: p.now()}, nil
 }
 
-// RobotProviderFromEnv builds the provider from the devboxes account's settings. The Robot and
-// object storage credentials are never committed: they reach the process environment from a
-// secret store (Coolify, or `intelligence secret env` on a workflow run).
+// RobotProviderFromEnv builds the provider from the devboxes account's settings, with the
+// enrollment overlay (Enrollment) that makes each box join the tailnet and Intelligence as a
+// host. The Robot, object storage and Tailscale credentials are never committed: they reach the
+// process environment from a secret store (Coolify, or `intelligence secret env` on a workflow run).
+// The caller sets LiveHeaderWipe (Reconciler.HostHeaderWipe), which needs the database.
 //
 //	DEVBOXES_ROBOT_USER, DEVBOXES_ROBOT_PASSWORD     Robot webservice login (required)
 //	DEVBOXES_ROBOT_URL                               default DefaultRobotURL
@@ -944,6 +946,11 @@ func (p *RobotProvider) wipe(ctx context.Context, providerID string, n int) (Wip
 //	DEVBOXES_S3_REGION                               default the endpoint's first label
 //	DEVBOXES_S3_ACCESS_KEY_ID, DEVBOXES_S3_SECRET_ACCESS_KEY   (required)
 //	DEVBOXES_IMAGE_KEY, DEVBOXES_IMAGE_SHA256        the image object and its sha256 (required)
+//	DEVBOXES_SERVER_URL                              the server's HTTPS origin on the tailnet, which
+//	                                                 a box's host client and probe use; default PUBLIC_URL
+//	                                                 (one of the two is required)
+//	DEVBOXES_TAILSCALE_AUTH_KEY                      a reusable, ephemeral, pre-approved, tagged
+//	                                                 Tailscale auth key each box joins the tailnet with (required)
 //	DEVBOXES_EUR_USD                                 USD per EUR; default 1.20
 //	DEVBOXES_MAX_HOURLY_USD                          price ceiling; default $2.50 / 8 h
 //	DEVBOXES_MIN_RAM_GIB                             default 32
@@ -974,9 +981,22 @@ func RobotProviderFromEnv(getenv func(string) string, x Executor) (*RobotProvide
 		SharedAccount:   getenv("DEVBOXES_SHARED_ACCOUNT") == "1",
 		AllowRescueTOFU: getenv("DEVBOXES_RESCUE_ACCEPT_ANY_HOST_KEY") == "1",
 	}
+	serverURL := strings.TrimSpace(getenv("DEVBOXES_SERVER_URL"))
+	if serverURL == "" {
+		serverURL = strings.TrimSpace(getenv("PUBLIC_URL"))
+	}
+	if serverURL == "" {
+		missing = append(missing, "DEVBOXES_SERVER_URL")
+	}
+	tsKey := need("DEVBOXES_TAILSCALE_AUTH_KEY")
 	if len(missing) > 0 {
 		return nil, fmt.Errorf("devboxes robot provider: set %s", strings.Join(missing, ", "))
 	}
+	enroll, err := NewEnrollment(serverURL, tsKey)
+	if err != nil {
+		return nil, err
+	}
+	p.Overlay = func(_ context.Context, req CreateReq) ([]OverlayFile, error) { return enroll.Files(req) }
 	if p.Robot.BaseURL == "" {
 		p.Robot.BaseURL = DefaultRobotURL
 	}
@@ -998,7 +1018,6 @@ func RobotProviderFromEnv(getenv func(string) string, x Executor) (*RobotProvide
 		}
 		return f, nil
 	}
-	var err error
 	if p.EURUSD, err = num("DEVBOXES_EUR_USD", 1.20); err != nil {
 		return nil, err
 	}

@@ -85,6 +85,10 @@ func (r *Registry) Enqueue(ctx context.Context, host, kind string, args json.Raw
 		if err != nil {
 			return &BadCommandError{err}
 		}
+		if kind == hostclient.DevboxHeaderWipeKind {
+			// destroys the box's disk: only the devbox reconciler queues it (EnqueueTx), at teardown
+			return &BadCommandError{errors.New("devbox_header_wipe is queued only by devbox teardown")}
+		}
 		if a, ok := parsed.(hostclient.AgentArgs); ok {
 			var archived bool
 			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM archived_workflow_agents WHERE host=$1 AND agent_id=$2)

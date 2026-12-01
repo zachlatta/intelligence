@@ -3455,6 +3455,9 @@ Host (in `~/.config/intelligence/host.env`):
 - `HOST_BROKER_SECRETS_DIR`: a devbox's RAM-only directory for leased credentials; default
   `/run/devbox-secrets`; `off` for none. The host syncs leases only when it exists (Subscription
   broker, above).
+- `HOST_DEVBOX_WIPE`: `on` lets the server's `devbox_header_wipe` command destroy the host's LUKS
+  header at teardown (`devbox-wipe header --live`, through passwordless sudo); default off, and a
+  host without it refuses the command. Only devbox provisioning writes it.
 
 Hosts were called dev boxes until migration `0011`. A host installed then runs the new binary when
 it updates itself, from its old unit, and keeps working: `intelligence devbox` is `intelligence host`,
@@ -3502,7 +3505,8 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   for the image. `internal/devbox/hetzner_robot.go` is the Robot provider for the devboxes Hetzner
   account (quote, order with a sold-out guard, Rescue LUKS2 install from a presigned image URL,
   RAM-only key unlock, verified wipe, cancellation now); its credentials come only from the
-  environment. `deploy/devbox/README.md` has the details.
+  environment. Each box joins the tailnet (`DEVBOXES_TAILSCALE_AUTH_KEY`) and Intelligence as a host
+  (`DEVBOXES_SERVER_URL`) on its first boot. `deploy/devbox/README.md` has the details.
 
 ## License
 

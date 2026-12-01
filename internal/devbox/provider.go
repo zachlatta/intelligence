@@ -41,6 +41,10 @@ type CreateReq struct {
 	// it installs anything (minutes, for a Robot box), so the caller can record it and the orphan
 	// sweep never mistakes the box for a leak. An error stops Create, which then cancels the server.
 	OnOrdered func(ctx context.Context, ref InstanceRef) error
+	// HostKey is the box's Intelligence host key ("ibk_..."), whose hash Provision stored in
+	// host_keys. It exists only in this request: the provider installs it on the box (Enrollment)
+	// and never logs or keeps it.
+	HostKey string
 }
 
 // InstanceRef identifies a newly created server at its provider.

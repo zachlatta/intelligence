@@ -1,0 +1,141 @@
+package devbox
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/hostclient"
+)
+
+// Enrollment is what a devbox needs to join Intelligence as a host, installed by the Robot
+// provider as its overlay (onto the encrypted root, before the first boot):
+//
+//   - ~/.config/intelligence/host.env and host.key for the image's intelligence-host user unit,
+//     which starts once host.env exists. HOST_DEVBOX_WIPE=on lets the host run the teardown's
+//     live header wipe (devbox_header_wipe).
+//   - /etc/intelligence/probe.env for the image's intelligence-probe unit, which starts once it exists.
+//   - A one-time Tailscale join: the server, and the box's own SSH (UFW allows only tailscale0), are
+//     reachable only on the tailnet. The auth key goes in a root-only file that a tailscaled drop-in
+//     feeds to `tailscale up` when tailscaled starts, then deletes once the box has joined.
+//
+// The auth key should be ephemeral (the node leaves the tailnet once the cancelled box goes
+// offline), tagged and pre-approved, and reusable, so one key serves every box.
+type Enrollment struct {
+	ServerURL        string // HOST_SERVER and PROBE_SERVER: the server's origin on the tailnet
+	TailscaleAuthKey string
+	User             string // the image's user; default zrl
+	UID, GID         int    // default 1000
+}
+
+// Paths on the box.
+const (
+	TailscaleAuthKeyPath = "/etc/intelligence/tailscale-authkey"
+	tailscaleJoinDropIn  = "etc/systemd/system/tailscaled.service.d/devbox-join.conf"
+)
+
+var tailscaleAuthKey = regexp.MustCompile(`^tskey-auth-[A-Za-z0-9_-]+$`)
+
+// NewEnrollment checks the settings; an error never contains the auth key.
+func NewEnrollment(serverURL, authKey string) (*Enrollment, error) {
+	u, err := url.Parse(strings.TrimSpace(serverURL))
+	if err != nil || u.Scheme != "https" || u.Host == "" || (u.Path != "" && u.Path != "/") || u.User != nil ||
+		u.RawQuery != "" || u.Fragment != "" {
+		return nil, errors.New("DEVBOXES_SERVER_URL (or PUBLIC_URL) must be the server's HTTPS origin, as the tailnet reaches it")
+	}
+	if !tailscaleAuthKey.MatchString(authKey) {
+		return nil, errors.New("DEVBOXES_TAILSCALE_AUTH_KEY must be a Tailscale auth key (tskey-auth-...)")
+	}
+	return &Enrollment{ServerURL: "https://" + u.Host, TailscaleAuthKey: authKey}, nil
+}
+
+// Files are one box's overlay files; it fails without the box's host key, so no box boots
+// without a way to join.
+func (e *Enrollment) Files(req CreateReq) ([]OverlayFile, error) {
+	if !validHostName(req.HostName) {
+		return nil, fmt.Errorf("host name %q is not a DNS label", req.HostName)
+	}
+	if !strings.HasPrefix(req.HostKey, "ibk_") || strings.ContainsAny(req.HostKey, " \t\r\n") {
+		return nil, errors.New("no host key to enroll the box with")
+	}
+	user, uid, gid := e.User, e.UID, e.GID
+	if user == "" {
+		user, uid, gid = "zrl", 1000, 1000
+	}
+	home := "home/" + user + "/.config/intelligence/"
+	join := fmt.Sprintf(`# Written by devbox provisioning: joins the tailnet once, with the ephemeral auth key, then deletes it.
+[Service]
+ExecStartPost=-/bin/sh -c '[ -s %[1]s ] || exit 0; /usr/bin/tailscale up --auth-key=file:%[1]s --hostname=%[2]s --timeout=60s && rm -f %[1]s'
+`, TailscaleAuthKeyPath, req.HostName)
+	return []OverlayFile{
+		{Path: home + "host.env", Mode: 0o600, UID: uid, GID: gid,
+			Data: []byte("HOST_SERVER=" + e.ServerURL + "\nHOST_NAME=" + req.HostName + "\nHOST_DEVBOX_WIPE=on\n")},
+		{Path: home + "host.key", Mode: 0o600, UID: uid, GID: gid, Data: []byte(req.HostKey + "\n")},
+		{Path: "etc/intelligence/probe.env", Mode: 0o644, Data: []byte("PROBE_SERVER=" + e.ServerURL + "\nPROBE_USER=" + user + "\n")},
+		{Path: strings.TrimPrefix(TailscaleAuthKeyPath, "/"), Mode: 0o600, Data: []byte(e.TailscaleAuthKey + "\n")},
+		{Path: tailscaleJoinDropIn, Mode: 0o644, Data: []byte(join)},
+	}, nil
+}
+
+// DefaultHeaderWipeWait is how long HostHeaderWipe waits for the box's host client.
+const DefaultHeaderWipeWait = 2 * time.Minute
+
+// HostHeaderWipe is a RobotProvider.LiveHeaderWipe for provider's boxes: it queues
+// devbox_header_wipe for the box's host (an ephemeral host with a devbox row for that server) and
+// waits up to HeaderWipeWait for the host client to run `devbox-wipe header --live`. The Rescue
+// wipe follows whatever it returns.
+func (r *Reconciler) HostHeaderWipe(provider string) func(ctx context.Context, providerID string) error {
+	return func(ctx context.Context, providerID string) error {
+		wait := r.HeaderWipeWait
+		if wait <= 0 {
+			wait = DefaultHeaderWipeWait
+		}
+		ctx, cancel := context.WithTimeout(ctx, wait)
+		defer cancel()
+		var host string
+		err := r.DB.QueryRow(ctx, `SELECT d.host_name FROM devbox_instances d JOIN hosts h ON h.name = d.host_name AND h.ephemeral
+			WHERE d.provider = $1 AND d.provider_instance_id = $2 ORDER BY d.created_at DESC LIMIT 1`, provider, providerID).Scan(&host)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("server %s is no devbox host's", providerID)
+		}
+		if err != nil {
+			return err
+		}
+		var id string
+		if err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
+			c, err := fleet.EnqueueTx(ctx, tx, host, hostclient.DevboxHeaderWipeKind, nil, wait, r.now())
+			id = c.ID
+			return err
+		}); err != nil {
+			return fmt.Errorf("queueing the header wipe for %s: %w", host, err)
+		}
+		reg := fleet.New(r.DB)
+		tick := time.NewTicker(250 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			c, err := reg.Command(ctx, id)
+			switch {
+			case err == nil && c.Status == hostclient.CommandSucceeded:
+				return nil
+			case err == nil && c.Status == hostclient.CommandFailed:
+				return fmt.Errorf("%s: %s", host, c.Error)
+			case err == nil && c.Status == hostclient.CommandExpired:
+				return fmt.Errorf("%s did not take the header wipe", host)
+			case err != nil && ctx.Err() == nil:
+				return err
+			}
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("%s: no answer to the header wipe in %s", host, wait)
+			case <-tick.C:
+			}
+		}
+	}
+}

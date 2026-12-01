@@ -669,6 +669,8 @@ func TestRobotProviderFromEnv(t *testing.T) {
 		"DEVBOXES_MAX_HOURLY_USD":             "0.25",
 		"DEVBOXES_MIN_RAM_GIB":                "48",
 		"DEVBOXES_RESCUE_ACCEPT_ANY_HOST_KEY": "",
+		"DEVBOXES_SERVER_URL":                 testServerURL,
+		"DEVBOXES_TAILSCALE_AUTH_KEY":         testTSKey,
 	}
 	getenv := func(k string) string { return env[k] }
 	p, err := devbox.RobotProviderFromEnv(getenv, newFakeBox(t))

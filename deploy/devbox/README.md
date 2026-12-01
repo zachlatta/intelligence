@@ -183,7 +183,21 @@ account. It is tested against a fake Robot webservice and a fake box (`internal/
 it has never placed a real order. `RobotProviderFromEnv` reads its settings, the credentials only
 from the environment (`DEVBOXES_ROBOT_USER`, `DEVBOXES_ROBOT_PASSWORD`, `DEVBOXES_S3_ENDPOINT`,
 `DEVBOXES_S3_BUCKET`, `DEVBOXES_S3_ACCESS_KEY_ID`, `DEVBOXES_S3_SECRET_ACCESS_KEY`,
-`DEVBOXES_IMAGE_KEY`, `DEVBOXES_IMAGE_SHA256`; the function's comment lists the rest).
+`DEVBOXES_IMAGE_KEY`, `DEVBOXES_IMAGE_SHA256`, `DEVBOXES_SERVER_URL` (default `PUBLIC_URL`) and
+`DEVBOXES_TAILSCALE_AUTH_KEY`; the function's comment lists the rest).
+
+- **Enrollment** (`internal/devbox/enroll.go`) is the overlay every box gets. `Provision` mints the
+  box's host key (`ibk_...`), stores only its hash in `host_keys` and hands the key to `Create` in
+  the request, which installs it with the rest and keeps nothing:
+  `~zrl/.config/intelligence/host.env` (`HOST_SERVER`, `HOST_NAME`, `HOST_DEVBOX_WIPE=on`) and
+  `host.key` (0600, `zrl`), which start the `intelligence-host` user unit;
+  `/etc/intelligence/probe.env`, which starts the probe; and the Tailscale join. The server and the
+  box's SSH are reachable only on the tailnet (UFW allows only `tailscale0`), so the auth key goes in
+  `/etc/intelligence/tailscale-authkey` (0600, root), and a `tailscaled` drop-in
+  (`tailscaled.service.d/devbox-join.conf`) runs `tailscale up --auth-key=file:... --hostname=<host>`
+  when `tailscaled` starts and deletes the key file once the box has joined. The key must be a
+  reusable, ephemeral, pre-approved auth key with a tag (such as `tag:devbox`) whose ACL lets the box
+  reach the server's HTTPS port: ephemeral, so a cancelled box leaves the tailnet on its own.
 
 - **Quote** reads the live auction (`GET /order/server_market/product`) and keeps hourly-billed
   NVMe listings without a setup fee, in an allowed location (default `fsn1`, `nbg1`, `hel1`), with
@@ -207,7 +221,11 @@ from the environment (`DEVBOXES_ROBOT_USER`, `DEVBOXES_ROBOT_PASSWORD`, `DEVBOXE
   bounded to finish before the 25 minute provisioning timeout (`CreateTimeout`, default 22 min).
   Any failure after the order cancels the server; the orphan sweep is the backstop. `DEVBOXES_ROBOT_TEST_ORDERS=1` sends `test=true`
   and stops there (`ErrTestOrder`).
-- **Wipe** arms Rescue with a temporary key, hardware-resets, copies `devbox-wipe` and runs `wipe`
+- **Wipe** first asks the box itself to destroy its LUKS header (`LiveHeaderWipe`, wired to
+  `Reconciler.HostHeaderWipe`): it queues `devbox_header_wipe` for the box's host, which the host
+  client (only with `HOST_DEVBOX_WIPE=on`) runs as `sudo -n devbox-wipe header --live`, and waits up
+  to 2 minutes for the answer. Only teardown queues it; the commands API refuses it. Whatever it
+  returns, Wipe then arms Rescue with a temporary key, hardware-resets, copies `devbox-wipe` and runs `wipe`
   over every disk `lsblk` lists. It succeeds only when the JSON result says every disk verified and
   names `nvme_crypto`, `nvme_user` or `blkdiscard`. The wipe takes minutes, longer than one
   reconcile tick, so it runs on its own context: a call that times out returns `ErrWipeInProgress`

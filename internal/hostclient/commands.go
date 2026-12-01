@@ -76,6 +76,9 @@ const (
 	ReadFileKind         = "read_file"
 	SandboxCreateKind    = "sandbox_create"
 	SandboxRemoveKind    = "sandbox_remove"
+	// DevboxHeaderWipeKind: a devbox destroys its own LUKS header before teardown (headerwipe.go).
+	// Only the devbox reconciler queues it, and only a devbox host runs it.
+	DevboxHeaderWipeKind = "devbox_header_wipe"
 )
 
 // SandboxCreateArgs starts a per-session Docker container bind-mounted at WorkspaceID's directory
@@ -425,6 +428,9 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 		return a, nil
 	case CreateScheduleKind, UpdateScheduleKind, PauseScheduleKind, ResumeScheduleKind, DeleteScheduleKind, RunScheduleKind:
 		return parseSchedule(kind, decode) // schedules.go
+	case DevboxHeaderWipeKind:
+		var a HeaderWipeArgs
+		return a, decode(&a)
 	}
 	return nil, fmt.Errorf("unknown command kind %q", kind)
 }
@@ -463,6 +469,9 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 	}
 	if a, ok := parsed.(ReadFileArgs); ok {
 		return ReadFile(ctx, a)
+	}
+	if _, ok := parsed.(HeaderWipeArgs); ok {
+		return CommandResult{}, w.headerWipe(ctx)
 	}
 	if a, ok := parsed.(SandboxCreateArgs); ok {
 		if w.Sandbox == nil {

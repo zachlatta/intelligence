@@ -33,6 +33,9 @@ type Watcher struct {
 	// DiagnoseProvider, when set, runs a provider diagnostic when a provider is in error state;
 	// nil runs `paseo provider diagnostic <provider>`.
 	DiagnoseProvider func(ctx context.Context, provider string) error
+	// HeaderWipe, set only on a devbox (HOST_DEVBOX_WIPE=on), runs devbox_header_wipe: it destroys
+	// the LUKS header under / (LiveHeaderWipe). Nil: the host refuses the command.
+	HeaderWipe func(ctx context.Context) error
 
 	mu          sync.Mutex
 	running     bool

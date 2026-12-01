@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/webpush"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -67,6 +68,22 @@ func TestHostConfigDefaults(t *testing.T) {
 	c, _ = hostConfig(env(map[string]string{"HOST_SERVER": "https://x", "HOST_KEY_FILE": "/etc/host.key"}), func() (string, error) { return "h", nil })
 	if c.KeyFile != "/etc/host.key" {
 		t.Errorf("HOST_KEY_FILE: %q", c.KeyFile)
+	}
+}
+
+// HOST_DEVBOX_WIPE=on, which only devbox provisioning writes, lets the server's devbox_header_wipe
+// destroy the host's LUKS header at teardown; any other host refuses it.
+func TestHostConfigDevboxWipe(t *testing.T) {
+	c, err := hostConfig(env(map[string]string{"HOST_SERVER": "https://x"}), func() (string, error) { return "h", nil })
+	if err != nil || c.DevboxWipe {
+		t.Errorf("default: wipe = %v, %v", c.DevboxWipe, err)
+	}
+	c, err = hostConfig(env(map[string]string{"HOST_SERVER": "https://x", "HOST_DEVBOX_WIPE": "on"}), func() (string, error) { return "h", nil })
+	if err != nil || !c.DevboxWipe {
+		t.Errorf("on: wipe = %v, %v", c.DevboxWipe, err)
+	}
+	if _, err := hostConfig(env(map[string]string{"HOST_SERVER": "https://x", "HOST_DEVBOX_WIPE": "yes"}), func() (string, error) { return "h", nil }); err == nil {
+		t.Error("HOST_DEVBOX_WIPE=yes accepted")
 	}
 }
 
@@ -519,10 +536,17 @@ func TestServerConfigDevboxAutoscaling(t *testing.T) {
 		"DEVBOXES_S3_SECRET_ACCESS_KEY": "sk-test",
 		"DEVBOXES_IMAGE_KEY":            "devbox-ubuntu.tar.zst",
 		"DEVBOXES_IMAGE_SHA256":         strings.Repeat("a", 64),
+		"DEVBOXES_SERVER_URL":           "https://intelligence.example.com",
+		"DEVBOXES_TAILSCALE_AUTH_KEY":   "tskey-auth-test-not-real",
 	}
 	c, err = serverConfig(env(full))
 	if err != nil {
 		t.Fatalf("full devbox serverConfig: %v", err)
+	}
+	// a box joins as a host (enrollment overlay) and destroys its own LUKS header at teardown
+	robot, ok := c.DevboxReconciler.Providers["hetzner_auction"].(*devbox.RobotProvider)
+	if !ok || robot.Overlay == nil || robot.LiveHeaderWipe == nil {
+		t.Fatalf("robot provider not wired: %+v", c.DevboxReconciler.Providers)
 	}
 	if c.DevboxReconciler == nil || c.DevboxDetector == nil {
 		t.Fatalf("expected Reconciler and Detector, got rec=%v det=%v", c.DevboxReconciler, c.DevboxDetector)
