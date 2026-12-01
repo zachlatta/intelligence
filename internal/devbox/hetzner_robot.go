@@ -75,8 +75,9 @@ type RobotProvider struct {
 	RaceTolerance float64  // a sold listing may be replaced by one up to this much dearer; default 0.10
 	TestOrders    bool     // send Robot's test=true: validate the order, buy nothing (ErrTestOrder)
 	// SharedAccount: the Robot account also holds servers that are not devboxes, so only servers
-	// named as this install names its boxes (IsHostName with HostNamePrefix) count as ours. Default false: the devboxes account is dedicated, and an
-	// unnamed server (an order whose naming never happened) is ours too, so sweeps never leak it.
+	// named as this install names its boxes (IsHostName with HostNamePrefix) count as ours.
+	// Default false: the devboxes account is dedicated, and an unnamed server (an order whose
+	// naming never happened) is ours too, so sweeps never leak it.
 	SharedAccount bool
 	// HostNamePrefix is the prefix of this install's box names (<prefix>-YYYYMMDD-<6 hex>), so a
 	// shared account's sweep leaves other people's servers alone; default DefaultHostNamePrefix.
