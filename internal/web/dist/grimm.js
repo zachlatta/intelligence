@@ -2692,7 +2692,7 @@
     if (!t)
       return "Enter a name.";
     if (new TextEncoder().encode(t).length > renameMaxBytes)
-      return `Keep the name under ${renameMaxBytes} characters.`;
+      return `Keep the name to ${renameMaxBytes} bytes or fewer.`;
     return "";
   }
 
@@ -5679,7 +5679,7 @@ ${d.text}`))
     form.setAttribute("autocomplete", "off");
     const input = el("input", "g-sl-input");
     input.type = "text";
-    input.maxLength = 200;
+    input.maxLength = renameMaxBytes;
     input.value = current;
     input.spellcheck = false;
     input.setAttribute("aria-label", `New name for ${current}`);

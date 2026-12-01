@@ -4,7 +4,7 @@
 
 import { updateGrimmSession } from "../api/grimm";
 import { $, $$, el, errMsg } from "./dom";
-import { renameProblem } from "./rename";
+import { renameMaxBytes, renameProblem } from "./rename";
 
 function closeRow(row: HTMLElement, refocus: boolean): void {
   row.querySelector(".g-sl-form")?.remove();
@@ -31,7 +31,7 @@ function openRow(row: HTMLElement): void {
   form.setAttribute("autocomplete", "off");
   const input = el("input", "g-sl-input") as HTMLInputElement;
   input.type = "text";
-  input.maxLength = 200;
+  input.maxLength = renameMaxBytes;
   input.value = current;
   input.spellcheck = false;
   input.setAttribute("aria-label", `New name for ${current}`);

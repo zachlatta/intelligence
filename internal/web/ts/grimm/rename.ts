@@ -7,6 +7,6 @@ export const renameMaxBytes = 200;
 export function renameProblem(raw: string): string {
   const t = raw.trim();
   if (!t) return "Enter a name.";
-  if (new TextEncoder().encode(t).length > renameMaxBytes) return `Keep the name under ${renameMaxBytes} characters.`;
+  if (new TextEncoder().encode(t).length > renameMaxBytes) return `Keep the name to ${renameMaxBytes} bytes or fewer.`;
   return "";
 }

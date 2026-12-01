@@ -69,6 +69,11 @@ describe("Active sessions list rename", () => {
       await submit("s2");
       expect(puts).toEqual([]);
       expect(q('.g-sl-row[data-session="s2"] .g-sl-error').textContent).toBe("Enter a name.");
+      // The server counts bytes: 101 characters that are 203 bytes are refused before any PUT.
+      input.value = "é".repeat(100) + "€";
+      await submit("s2");
+      expect(puts).toEqual([]);
+      expect(q('.g-sl-row[data-session="s2"] .g-sl-error').textContent).toBe("Keep the name to 200 bytes or fewer.");
       input.value = "Something else";
       key("s2", "Escape");
       expect(row("s2").querySelector(".g-sl-form")).toBeNull();
