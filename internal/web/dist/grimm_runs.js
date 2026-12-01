@@ -1241,6 +1241,7 @@ ${nextInput}` : nextInput;
     const r = runsByProposal.get(proposalId);
     return !!(r && isNeedsYou(r));
   }
+  var BATCH_MAX = 10;
   var batchState = new Map;
   var batchBusy = new Set;
   function formOpenFor(pid) {
@@ -1284,8 +1285,9 @@ ${nextInput}` : nextInput;
     const st = batchState.get(scope);
     const { eligible, individual } = batchGroup(items);
     const running = !!(st && st.running);
-    const ids = running && st ? st.ids : eligible.map((r) => r.proposal_id || "");
+    const ids = running && st ? st.ids : eligible.slice(0, BATCH_MAX).map((r) => r.proposal_id || "");
     const n = ids.length;
+    const more = running ? 0 : Math.max(0, eligible.length - BATCH_MAX);
     if (n < 2 && !running && !(st && st.result))
       return "";
     let list = "";
@@ -1293,7 +1295,12 @@ ${nextInput}` : nextInput;
     if (n >= 2 || running) {
       const rows = ids.map((id) => runsByProposal.get(id)).filter((r) => !!r);
       list = `<ul class="gw-batch-list">${rows.map((r) => `<li data-batch-id="${esc(r.proposal_id || "")}"><code class="gw-inline-id">${esc((r.proposal_id || "").slice(0, 8))}</code> <span class="gw-batch-item">${esc(r.summary || r.workflow_name || "Proposal")}</span></li>`).join("")}</ul>`;
-      const note = individual && !running ? `<span class="gw-batch-note">${esc(plural(individual, "needs individual review", "need individual review"))}</span>` : "";
+      const notes = [];
+      if (more)
+        notes.push(`${more} more after these`);
+      if (individual && !running)
+        notes.push(plural(individual, "needs individual review", "need individual review"));
+      const note = notes.length ? `<span class="gw-batch-note">${esc(notes.join(" · "))}</span>` : "";
       let buttons;
       if (running) {
         buttons = `<button type="button" class="btn primary gw-batch-btn" disabled>Approving ${n}…</button>`;
@@ -1355,7 +1362,7 @@ ${nextInput}` : nextInput;
         if (r && r.proposal_id && batchEligible(r))
           out.push(r.proposal_id);
       }
-      return out;
+      return out.slice(0, BATCH_MAX);
     };
     bar.querySelector(".gw-batch-approve")?.addEventListener("click", () => {
       batchState.set(scope, { confirm: true, running: false, ids: [], result: "", failed: false });

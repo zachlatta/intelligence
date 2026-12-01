@@ -2158,7 +2158,9 @@ redeploy or a restart loses nothing.
 - **Approve all**: when a Grimm message holds two or more plain pending proposals (attached in one
   `ctl attach` call or named by ID), a bar under it lists them with **Approve all (N)** and a
   **Review in Needs you** link; the cards themselves stay in the tray. The expanded tray shows the
-  same bar for all of its plain pending proposals. The first click asks to confirm inline; the
+  same bar for all of its plain pending proposals. One click takes at most 10, the batch route's
+  limit: a bigger group offers **Approve all (10)** for the first 10 shown and notes how many more
+  come after them. The first click asks to confirm inline; the
   second sends one `POST /api/workflow-proposals/approve-batch`, marks those proposals busy, and
   then shows what happened (`3 approved`, or `2 approved · 1 failed: <summary>: <reason>`; one that
   was already approved counts as approved). Sign-offs, asks, secrets, steer requests, devboxes, and

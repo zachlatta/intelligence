@@ -334,4 +334,52 @@ describe("grimm_runs.js cross-session items", () => {
       await dom.cleanup();
     }
   });
+
+  test("batch approve caps a group at 10, the most one batch takes", async () => {
+    const calls: { url: string; body: unknown }[] = [];
+    const fetch = async (url: string, init?: RequestInit) => {
+      calls.push({ url, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      const ids = url.includes("approve-batch") ? (JSON.parse(String(init?.body)).ids as string[]) : [];
+      return { ok: true, status: 200, json: async () => ({ rows: [] }), text: async () => JSON.stringify({ rows: [], results: ids.map((id) => ({ id, status: "approved" })) }) };
+    };
+    const { dom, api } = loadGrimmRuns(
+      `<body><div id="grimm" data-session="sess-1"></div><section id="g-needs-tray" class="gw-tray" hidden></section>
+        <div class="g-msg grimm" data-id="t3.1"><div class="gw-msg-actions" hidden></div></div></body>`,
+      { grimmMd: (t) => "<p>" + t + "</p>", fetch },
+    );
+    try {
+      const tray = dom.document.getElementById("g-needs-tray") as unknown as HTMLElement;
+      const msgNode = dom.document.querySelector(".g-msg") as unknown as HTMLElement;
+      const slot = msgNode.querySelector(".gw-msg-actions") as unknown as HTMLElement;
+      const props = Array.from({ length: 12 }, (_, i) => {
+        const id = `${String(i).padStart(2, "0")}00aaaa-1111-4111-8111-111111111111`;
+        return {
+          item_key: id, proposal_id: id, proposal_operation: "run", workflow_name: "Factory Task", host: "host-1",
+          summary: `Task ${i}`, input: `Do task ${i}`, proposal_status: "pending", run_id: null, run_status: "",
+          secret_slot_count: 0, created_at: `2026-11-29T01:${String(i).padStart(2, "0")}:00Z`,
+        };
+      });
+      api.update(props as unknown as GrimmWorkflowItem[]);
+      api.setMessageAttachments("t3.1", props.map((r) => ({ itemKey: r.item_key, proposalId: r.proposal_id, note: "" })));
+      api.syncMessageActions(msgNode, "Twelve tasks.", "t3.1");
+
+      for (const bar of [slot.querySelector(".gw-batch"), tray.querySelector(".gw-tray-head .gw-batch")] as unknown as HTMLElement[]) {
+        expect(bar.textContent).toContain("Approve all (10)");
+        expect(bar.textContent).toContain("2 more after these");
+        expect(bar.querySelectorAll(".gw-batch-list [data-batch-id]").length).toBe(10);
+      }
+      const bar = () => slot.querySelector(".gw-batch") as unknown as HTMLElement;
+      (bar().querySelector(".gw-batch-approve") as unknown as HTMLButtonElement).click();
+      expect(bar().querySelector(".gw-batch-confirm")?.textContent).toContain("Confirm: approve 10");
+      (bar().querySelector(".gw-batch-confirm") as unknown as HTMLButtonElement).click();
+      await new Promise((r) => setTimeout(r, 0));
+      await new Promise((r) => setTimeout(r, 0));
+      const sent = calls.filter((c) => c.url.includes("approve-batch"));
+      expect(sent.length).toBe(1);
+      expect((sent[0]!.body as { ids: string[] }).ids).toEqual(props.slice(0, 10).map((r) => r.proposal_id));
+      expect(bar().textContent).toContain("10 approved");
+    } finally {
+      await dom.cleanup();
+    }
+  });
 });
