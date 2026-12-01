@@ -4,8 +4,13 @@ import { installDom, loadTSModule, tick, type DomEnv } from "./testutil/dom.ts";
 let dom: DomEnv | undefined;
 let origMatchMedia: unknown;
 let origSetInterval: typeof setInterval;
+// Timeouts the page set (a delivered message reloads a page that is not live 1.5s later):
+// cleared before cleanup, so none fires after the DOM is gone, in another file's test.
+let timeouts: ReturnType<typeof setTimeout>[] = [];
 
 afterEach(async () => {
+  for (const id of timeouts) clearTimeout(id);
+  timeouts = [];
   if (origMatchMedia === undefined) delete (globalThis as Record<string, unknown>).matchMedia;
   else (globalThis as Record<string, unknown>).matchMedia = origMatchMedia;
   if (dom) {
@@ -38,6 +43,13 @@ describe("transcript.ts", () => {
         </form>
       </body>`,
     });
+    // After installDom, so its cleanup restores the real setTimeout.
+    const realSetTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = ((fn: () => void, ms?: number) => {
+      const id = realSetTimeout(fn, ms);
+      timeouts.push(id);
+      return id;
+    }) as unknown as typeof setTimeout;
 
     (globalThis as Record<string, unknown>).imageAttachments = () => ({
       hasImages: () => false,
