@@ -6,13 +6,14 @@ let origMatchMedia: unknown;
 let origSetInterval: typeof setInterval;
 
 afterEach(async () => {
-  if (origSetInterval) globalThis.setInterval = origSetInterval;
   if (origMatchMedia === undefined) delete (globalThis as Record<string, unknown>).matchMedia;
   else (globalThis as Record<string, unknown>).matchMedia = origMatchMedia;
   if (dom) {
     await dom.cleanup();
     dom = undefined;
   }
+  // After cleanup: installDom saved the stub (set before it) and cleanup puts that back.
+  if (origSetInterval) globalThis.setInterval = origSetInterval;
 });
 
 describe("transcript.ts", () => {

@@ -5,11 +5,12 @@ let dom: DomEnv | undefined;
 let origSetInterval: typeof setInterval;
 
 afterEach(async () => {
-  if (origSetInterval) globalThis.setInterval = origSetInterval;
   if (dom) {
     await dom.cleanup();
     dom = undefined;
   }
+  // After cleanup: installDom saved the stub (set before it) and cleanup puts that back.
+  if (origSetInterval) globalThis.setInterval = origSetInterval;
 });
 
 describe("workflows_run.ts", () => {
