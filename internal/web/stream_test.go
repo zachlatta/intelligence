@@ -353,3 +353,40 @@ func TestStreamStoresHostMinutes(t *testing.T) {
 		t.Errorf("host minutes = %d, %v", n, err)
 	}
 }
+
+// TestASlowFrameDoesNotStarveTheStreamsPings: the server reads a pong only while it reads the
+// stream, so a frame that takes longer to store than a ping may wait must not stop the reading,
+// or the server drops the stream before it acks, and the host sends the same frames again forever.
+func TestASlowFrameDoesNotStarveTheStreamsPings(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	h := newServer(t, d, d.Owner, "v", func(c *Config) {
+		c.StreamPing, c.StreamPingTimeout = 50*time.Millisecond, 250*time.Millisecond
+	})
+	b := openStream(t, h, "host-1")
+	tx, err := d.Owner.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the host's minute waits on this lock for several ping timeouts, well inside lock_timeout
+	if _, err := tx.Exec(t.Context(), "LOCK TABLE host_minutes IN ACCESS EXCLUSIVE MODE"); err != nil {
+		_ = tx.Rollback(context.Background())
+		t.Fatal(err)
+	}
+	released := make(chan struct{})
+	go func() {
+		defer close(released)
+		time.Sleep(1500 * time.Millisecond)
+		_ = tx.Rollback(context.Background())
+	}()
+	defer func() { <-released }()
+	m := time.Now().UTC().Truncate(time.Minute)
+	rep := resources.Report{Minutes: []resources.Minute{{Minute: m, Samples: 12, MemTotal: 100, MemAvailableMin: 40}}}
+	if ack := b.call(hostclient.Frame{Type: hostclient.HostFrame, Host: &rep}); ack.Error != "" {
+		t.Fatal(ack.Error)
+	}
+	// the stream is still up: the next frame is acked on it too
+	if ack := b.call(hostclient.Frame{Type: hostclient.HostFrame, Host: &rep}); ack.Error != "" {
+		t.Fatal(ack.Error)
+	}
+}
