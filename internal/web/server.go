@@ -78,6 +78,10 @@ type Config struct {
 	// workflow.QueueEvery), on every host minute and whenever a run ends.
 	QueueLimits   *workflow.Limits
 	QueueInterval time.Duration
+	// StreamPing is how often the server pings each host's stream, and StreamPingTimeout how long
+	// it waits for the pong before it drops the stream; defaults streamPing and streamPingTimeout.
+	StreamPing        time.Duration
+	StreamPingTimeout time.Duration
 	// AdmissionLogf overrides the workflow engine's admission decision logger (tests).
 	AdmissionLogf func(format string, args ...any)
 	// VAPID enables Web Push notifications (VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, VAPID_SUBJECT).
@@ -171,6 +175,12 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	}
 	if cfg.SQLTimeout == 0 {
 		cfg.SQLTimeout = 5 * time.Second
+	}
+	if cfg.StreamPing == 0 {
+		cfg.StreamPing = streamPing
+	}
+	if cfg.StreamPingTimeout == 0 {
+		cfg.StreamPingTimeout = streamPingTimeout
 	}
 	if cfg.Context == nil {
 		cfg.Context = context.Background()

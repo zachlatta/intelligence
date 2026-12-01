@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -21,6 +22,9 @@ import (
 // streamPing is how often the server pings each host's stream: it notices a host that went away,
 // and records that the host is still there (it is online while seen within a minute).
 const streamPing = 20 * time.Second
+
+// streamPingTimeout is how long the server waits for a ping's pong before it drops the stream.
+const streamPingTimeout = 15 * time.Second
 
 // stream serves a host's stream: hello, then the host's frames, each acked, while commands go down.
 // The stream takes the host over from any stream it had, on this server instance or another, and
@@ -81,47 +85,79 @@ func stream(a *app) http.HandlerFunc {
 			return
 		}
 		retryReport := make(chan struct{})
-		reportedRetrySupport := false
 		go func() {
 			defer cancel()
 			if err := sendCommands(ctx, cfg, reg, changes, conn, host, id, replaced, retryReport); err != nil && ctx.Err() == nil {
 				log.Printf("stream %s: %v", host, err)
 			}
 		}()
-		// transcript batches are stored on their own, in order, so a large one does not hold up
-		// the host's reports and command updates behind it
+		// The loop below only reads: the frames are stored and acked on their own goroutines. A
+		// pong (to the server's ping, and the server's to the host's) is read only while a read is
+		// running, so a frame that took longer to store than a ping waits would otherwise drop the
+		// stream before its ack, and the host would send the same frames again on every stream.
+		// Transcript batches have their own goroutine, in order, so a large one does not hold up
+		// the host's reports and command updates; the rest are stored one at a time, in order.
+		var workers sync.WaitGroup
+		defer workers.Wait() // after cancel (deferred later, so run first): the frames being stored stop
 		transcripts := make(chan hostclient.Frame, 16)
 		defer close(transcripts)
-		go func() {
+		frames := make(chan hostclient.Frame, streamBacklog)
+		defer close(frames)
+		defer cancel()
+		workers.Go(func() {
 			for f := range transcripts {
 				if err := hostclient.WriteFrame(ctx, conn, receive(ctx, a, host, id, f)); err != nil {
 					cancel()
 				}
 			}
-		}()
+		})
+		workers.Go(func() {
+			reportedRetrySupport := false
+			for f := range frames {
+				ack := receive(ctx, a, host, id, f)
+				if err := hostclient.WriteFrame(ctx, conn, ack); err != nil {
+					cancel()
+					continue
+				}
+				if !reportedRetrySupport && ack.Error == "" && f.Type == hostclient.ReportFrame && f.Report != nil && f.Report.StartRetryKeys {
+					close(retryReport)
+					reportedRetrySupport = true
+				}
+			}
+		})
 		for {
 			f, err := hostclient.ReadFrame(ctx, conn)
 			if err != nil {
 				return // the host went away, or dialed again
 			}
+			queue := frames
 			if f.Type == hostclient.TranscriptFrame {
-				select {
-				case transcripts <- f:
-				case <-ctx.Done():
-					return
-				}
-				continue
+				queue = transcripts
 			}
-			ack := receive(ctx, a, host, id, f)
-			if err := hostclient.WriteFrame(ctx, conn, ack); err != nil {
+			select {
+			case queue <- f:
+			case <-ctx.Done():
 				return
-			}
-			if !reportedRetrySupport && ack.Error == "" && f.Type == hostclient.ReportFrame && f.Report != nil && f.Report.StartRetryKeys {
-				close(retryReport)
-				reportedRetrySupport = true
 			}
 		}
 	}
+}
+
+// streamBacklog is how many of a host's frames may wait to be stored while the stream goes on
+// reading. A host has one frame of each kind in flight at a time (it waits for each ack), so the
+// reading never waits for room.
+const streamBacklog = 64
+
+// streamQueueWait bounds the queue pass a host's frame starts: the frame's ack waits for it, and
+// a host drops a stream whose ack takes longer than its own timeout (30s). What a pass cut short
+// misses, the queue's own ticker picks up.
+const streamQueueWait = 10 * time.Second
+
+// startQueuedFor runs a queue pass for a host's frame, bounded by streamQueueWait.
+func startQueuedFor(ctx context.Context, a *app) {
+	qctx, cancel := context.WithTimeout(ctx, streamQueueWait)
+	defer cancel()
+	a.startQueued(qctx)
 }
 
 // newStreamID is a random (version 4) uuid naming one stream.
@@ -165,13 +201,13 @@ func receive(ctx context.Context, a *app, host, streamID string, f hostclient.Fr
 		} else if err == nil {
 			err = a.wf.CommandUpdated(ctx, f.Update.ID) // a workflow run waiting on it moves on
 			if err == nil {
-				a.startQueued(ctx) // a run that failed to start may make room
+				startQueuedFor(ctx, a) // a run that failed to start may make room
 			}
 		}
 	case f.Type == hostclient.HostFrame && f.Host != nil:
 		err = reg.RecordHost(ctx, host, *f.Host, cfg.Now())
 		if err == nil {
-			a.startQueued(ctx) // a fresh minute may show room for a queued run
+			startQueuedFor(ctx, a) // a fresh minute may show room for a queued run
 		}
 	case f.Type == hostclient.UsageFrame && f.Usage != nil:
 		err = reg.RecordUsage(ctx, host, *f.Usage, cfg.Now())
@@ -208,7 +244,7 @@ func sendCommands(ctx context.Context, cfg Config, reg *fleet.Registry, changes 
 	host, id string, replaced, retryReport <-chan struct{}) error {
 	queued, stop := changes.Subscribe(fleet.CommandsTopic(host))
 	defer stop()
-	ping := time.NewTicker(streamPing)
+	ping := time.NewTicker(cfg.StreamPing)
 	defer ping.Stop()
 	options := fleet.ClaimOptions{StreamID: id, Replay: true}
 	for {
@@ -236,7 +272,7 @@ func sendCommands(ctx context.Context, cfg Config, reg *fleet.Registry, changes 
 			continue
 		case <-replaced:
 		case <-ping.C:
-			pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			pctx, cancel := context.WithTimeout(ctx, cfg.StreamPingTimeout)
 			err := conn.Ping(pctx)
 			cancel()
 			if err != nil {
