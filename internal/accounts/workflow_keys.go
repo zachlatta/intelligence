@@ -156,7 +156,9 @@ func (s *Store) AuthenticateWorkflowAPIKey(ctx context.Context, key string) (Wor
 	if deleted {
 		return WorkflowAPIKeyAuth{}, ErrWorkflowDeleted
 	}
-	if _, err := s.p.Exec(ctx, `UPDATE workflow_api_keys SET last_used_at = $2 WHERE id = $1`, auth.KeyID, s.Now()); err != nil {
+	// A client polling a run authenticates many times a minute: record its use at most once a minute.
+	if _, err := s.p.Exec(ctx, `UPDATE workflow_api_keys SET last_used_at = $2 WHERE id = $1
+		AND (last_used_at IS NULL OR last_used_at <= $2::timestamptz - interval '1 minute')`, auth.KeyID, s.Now()); err != nil {
 		return WorkflowAPIKeyAuth{}, err
 	}
 	return auth, nil

@@ -99,6 +99,23 @@ func TestWorkflowAPIKeysLifecycle(t *testing.T) {
 	if lastUsed == nil || !lastUsed.Equal(now) {
 		t.Fatalf("last_used_at = %v, want %v", lastUsed, now)
 	}
+	// A key polled many times a minute records its use at most once a minute.
+	firstUse := now
+	for _, step := range []struct {
+		after time.Duration
+		want  time.Time
+	}{{30 * time.Second, firstUse}, {59 * time.Second, firstUse}, {61 * time.Second, firstUse.Add(61 * time.Second)}} {
+		now = firstUse.Add(step.after)
+		if _, err := store.AuthenticateWorkflowAPIKey(ctx, k.Key); err != nil {
+			t.Fatalf("auth at +%s: %v", step.after, err)
+		}
+		if err := d.Owner.QueryRow(ctx, `SELECT last_used_at FROM workflow_api_keys WHERE id = $1`, k.ID).Scan(&lastUsed); err != nil {
+			t.Fatal(err)
+		}
+		if lastUsed == nil || !lastUsed.Equal(step.want) {
+			t.Fatalf("at +%s last_used_at = %v, want %v", step.after, lastUsed, step.want)
+		}
+	}
 
 	// Unknown / malformed keys fail with ErrNoSession.
 	for _, bad := range []string{"", "wrong", "iwfk_" + strings.Repeat("x", 43)} {

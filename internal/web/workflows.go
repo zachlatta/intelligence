@@ -822,6 +822,37 @@ type agentRow struct {
 	Depth                                      int
 }
 
+// runAgentsSQL reads a run's agent tree: $1 host, $2 roots, $3 live, $4 run, $5 finished_at.
+//
+// Its members are what recorded_agents holds for the run, read without scanning the view (every
+// snapshot the host has): the host's live agents (all of them while the run is live; for a
+// finished run the ones it remembers, or for a run from before snapshots the ones started before
+// it ended), and the agents the run remembers that are no longer live, each from its newest
+// snapshot in any run and closed, as recorded_agents shows them.
+const runAgentsSQL = `WITH RECURSIVE members AS (
+        SELECT a.id, a.title, a.provider, a.model, a.status, a.parent_id, a.created_at
+        FROM agents a WHERE a.host=$1 AND ($3::boolean OR
+            (NOT EXISTS (SELECT 1 FROM workflow_run_agents h WHERE h.run_id=$4)
+                AND (a.created_at IS NULL OR a.created_at <= $5::timestamptz OR a.id=ANY($2))) OR EXISTS
+            (SELECT 1 FROM workflow_run_agents h WHERE h.run_id=$4 AND h.host=a.host AND h.agent_id=a.id))
+        UNION ALL
+        SELECT s.id, s.title, s.provider, s.model, 'closed', s.parent_id, s.created_at
+        FROM workflow_run_agents m
+        CROSS JOIN LATERAL (SELECT h.agent FROM workflow_run_agents h WHERE h.host=m.host AND h.agent_id=m.agent_id
+            ORDER BY h.captured_at DESC, h.run_id LIMIT 1) newest
+        CROSS JOIN LATERAL jsonb_populate_record(NULL::agents, newest.agent) s
+        WHERE m.run_id=$4 AND m.host=$1
+            AND NOT EXISTS (SELECT 1 FROM agents live WHERE live.host=m.host AND live.id=m.agent_id)
+    ), tree AS (
+		SELECT a.id, a.title, a.provider, a.model, a.status, a.parent_id, 0 AS depth,
+			ARRAY[lpad(array_position($2::text[], a.id)::text, 3, '0')] AS path
+		FROM members a WHERE a.id = ANY($2)
+		UNION ALL
+		SELECT a.id, a.title, a.provider, a.model, a.status, a.parent_id, t.depth + 1,
+			t.path || (coalesce(to_char(a.created_at AT TIME ZONE 'UTC', 'YYYYMMDDHH24MISSUS'), '') || a.id)
+		FROM members a JOIN tree t ON a.parent_id = t.id WHERE t.depth < 6)
+		SELECT id, title, provider, model, status, parent_id, depth FROM tree ORDER BY path`
+
 // runAgents are the run's project finder and orchestrator on its host, and the orchestrator's
 // sub-agents, theirs, and so on, as a tree in order.
 func runAgents(ctx context.Context, p *pgxpool.Pool, r runRow) ([]agentRow, error) {
@@ -835,21 +866,7 @@ func runAgents(ctx context.Context, p *pgxpool.Pool, r runRow) ([]agentRow, erro
 		return nil, nil
 	}
 	// path orders the tree: each agent under its parent, siblings by when they started
-	rows, err := p.Query(ctx, `WITH RECURSIVE members AS (
-        SELECT a.* FROM recorded_agents a WHERE a.host=$1 AND ($3::boolean OR
-            (NOT EXISTS (SELECT 1 FROM workflow_run_agents h WHERE h.run_id=$4)
-                AND EXISTS (SELECT 1 FROM agents live WHERE live.host=a.host AND live.id=a.id)
-                AND (a.created_at IS NULL OR a.created_at <= $5::timestamptz OR a.id=ANY($2))) OR EXISTS
-            (SELECT 1 FROM workflow_run_agents h WHERE h.run_id=$4 AND h.host=a.host AND h.agent_id=a.id))
-    ), tree AS (
-		SELECT a.id, a.title, a.provider, a.model, a.status, a.parent_id, 0 AS depth,
-			ARRAY[lpad(array_position($2::text[], a.id)::text, 3, '0')] AS path
-		FROM members a WHERE a.host = $1 AND a.id = ANY($2)
-		UNION ALL
-		SELECT a.id, a.title, a.provider, a.model, a.status, a.parent_id, t.depth + 1,
-			t.path || (coalesce(to_char(a.created_at AT TIME ZONE 'UTC', 'YYYYMMDDHH24MISSUS'), '') || a.id)
-		FROM members a JOIN tree t ON a.parent_id = t.id WHERE a.host = $1 AND t.depth < 6)
-		SELECT id, title, provider, model, status, parent_id, depth FROM tree ORDER BY path`, r.Host, roots, r.Live(), r.ID, r.FinishedAt)
+	rows, err := p.Query(ctx, runAgentsSQL, r.Host, roots, r.Live(), r.ID, r.FinishedAt)
 	if err != nil {
 		return nil, err
 	}
