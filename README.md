@@ -2819,10 +2819,10 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   session's request to steer a run (browser session only; 404 for another session's link, 409 once
   decided).
 - `POST /api/devbox/proposals` `{"sessionId"?}`: quotes a burst devbox now, by hand (Grimm's
-  **Propose devbox**, in the Fleet column). It makes the detector's checks (a quote within the
-  per-box spend cap, monthly budget headroom, the active-box limit, no other pending proposal) but
-  needs no queue pressure, and it posts the card in that session's thread (else the latest active
-  one) and under Needs you, with no Web Push. 200 `{"proposalId", "provider", "cpus", "ramGiB",
+  **Propose devbox**, atop the Team column, or in Fleet on a phone). It makes the detector's checks
+  (a quote within the per-box spend cap, monthly budget headroom, the active-box limit, no other
+  pending proposal) but needs no queue pressure, and it posts the card in that session's thread
+  (else the latest active one) and under Needs you, with no Web Push. 200 `{"proposalId", "provider", "cpus", "ramGiB",
   "hourlyUsd", "estTotalUsd", ...}`; 409 with the check that failed; 503 on a server without
   devboxes.
 - `POST /api/devbox/proposals/{id}/approve` `{"idleTimeoutMin"?, "hardLifetimeMin"?,
@@ -3545,8 +3545,9 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   `DEVBOXES_NAME_PREFIX` sets the prefix (default `devbox`, for example `zrl-devbox`), and in a
   shared account (`DEVBOXES_SHARED_ACCOUNT=1`) the orphan sweep touches only servers named with it.
   `deploy/devbox/README.md` has the details. To try a box without waiting for queue pressure, use
-  **Propose devbox** in Grimm's Fleet column (`POST /api/devbox/proposals`) and approve the card;
-  the box provisions on the server whether or not the page stays open.
+  **Propose devbox** at the top of Grimm's Team column (in Fleet on a phone;
+  `POST /api/devbox/proposals`) and approve the card; the box provisions on the server whether or
+  not the page stays open.
 
 ## License
 
