@@ -3,7 +3,9 @@
 // one when it reports again, never a repeat while it stays down, and nothing for a host with no
 // active runs or one that comes and goes (hosts.intermittent: a laptop that sleeps). Its state is
 // in Postgres (host_silence_alerts), so every server instance and a restarted server agree on what
-// was sent, and the red banner reads it through the SQL API.
+// was sent, and the red banner reads it through the SQL API. A host that keeps reporting while its
+// Paseo daemon has been disconnected for After (hosts.disconnected_since) alerts the same way, as a
+// 'daemon' alert, and once more when the daemon reconnects.
 package hostwatch
 
 import (
@@ -110,27 +112,31 @@ func (w *Watcher) Check(ctx context.Context) error {
 		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, int64(lockKey)).Scan(&got); err != nil || !got {
 			return err // another instance is checking
 		}
-		// hosts heard from again, and the account each one's Web Push goes to
-		rrows, err := tx.Query(ctx, `UPDATE host_silence_alerts a SET recovered_at = h.last_seen
+		// hosts heard from again, and daemons reconnected, and the account each one's Web Push goes to
+		rrows, err := tx.Query(ctx, `UPDATE host_silence_alerts a
+			SET recovered_at = CASE a.kind WHEN 'silent' THEN h.last_seen ELSE $1::timestamptz END
 			FROM hosts h
 			LEFT JOIN host_keys k ON k.host = h.name
-			WHERE h.name = a.host AND a.recovered_at IS NULL AND h.last_seen > a.last_seen
-			RETURNING coalesce(k.account_id, 0), a.host, a.last_seen, a.recovered_at`)
+			WHERE h.name = a.host AND a.recovered_at IS NULL AND CASE a.kind
+				WHEN 'silent' THEN h.last_seen > a.last_seen
+				ELSE h.connected OR h.disconnected_since IS NULL OR h.disconnected_since > a.last_seen END
+			RETURNING coalesce(k.account_id, 0), a.kind, a.host, a.last_seen, a.recovered_at`, now)
 		if err != nil {
 			return err
 		}
 		for rrows.Next() {
 			var acctID int64
-			var host string
-			var lastSeen, recovered time.Time
-			if err := rrows.Scan(&acctID, &host, &lastSeen, &recovered); err != nil {
+			var a alert
+			var recovered time.Time
+			if err := rrows.Scan(&acctID, &a.kind, &a.host, &a.lastSeen, &recovered); err != nil {
 				rrows.Close()
 				return err
 			}
+			a.recovered = &recovered
 			if w.Push != nil && acctID > 0 {
-				n := w.recoveryNotice(alert{host: host, lastSeen: lastSeen, recovered: &recovered})
+				n := w.recoveryNotice(a)
 				pushes = append(pushes, pushItem{acctID, webpush.Message{
-					Title: n.Title, Body: n.Body, URL: "/resources", Tag: "host-silent-" + host,
+					Title: n.Title, Body: n.Body, URL: "/resources", Tag: a.tag(),
 				}})
 			}
 		}
@@ -138,13 +144,22 @@ func (w *Watcher) Check(ctx context.Context) error {
 		if err := rrows.Err(); err != nil {
 			return err
 		}
-		// newly silent hosts with active runs, and the account each one's Web Push goes to
-		arows, err := tx.Query(ctx, `WITH inserted AS (
-			INSERT INTO host_silence_alerts (host, last_seen, opened_at, active_runs, running_runs, waiting_runs,
+		// newly silent hosts with active runs, and hosts still reporting whose Paseo daemon has been
+		// disconnected as long (a silent host's alert covers its daemon too), and the account each
+		// one's Web Push goes to
+		arows, err := tx.Query(ctx, `WITH due AS (
+			SELECT h.name, 'silent' AS kind, h.last_seen AS since, h.intermittent FROM hosts h
+			WHERE greatest(h.last_seen, $4::timestamptz) < $1::timestamptz - make_interval(secs => $2::float8)
+			UNION ALL
+			SELECT h.name, 'daemon', h.disconnected_since, h.intermittent FROM hosts h
+			WHERE NOT h.connected AND h.disconnected_since < $1::timestamptz - make_interval(secs => $2::float8)
+			  AND greatest(h.last_seen, $4::timestamptz) >= $1::timestamptz - make_interval(secs => $2::float8)
+		), inserted AS (
+			INSERT INTO host_silence_alerts (host, kind, last_seen, opened_at, active_runs, running_runs, waiting_runs,
 				queued_runs, oom_kills, last_oom_at, oom_comms, notify)
-			SELECT h.name, h.last_seen, $1::timestamptz, r.active, r.running, r.waiting, r.queued, coalesce(o.kills, 0), o.last_at, coalesce(o.comms, ''),
+			SELECT h.name, h.kind, h.since, $1::timestamptz, r.active, r.running, r.waiting, r.queued, coalesce(o.kills, 0), o.last_at, coalesce(o.comms, ''),
 			       EXISTS (SELECT 1 FROM host_keys k JOIN accounts acc ON acc.id = k.account_id WHERE k.host = h.name AND acc.username = $3::text AND $3::text <> '')
-			FROM hosts h
+			FROM due h
 			CROSS JOIN LATERAL (SELECT count(*)::int AS active,
 			         count(*) FILTER (WHERE status IN ('finding_project','starting','running','stalled'))::int AS running,
 			         count(*) FILTER (WHERE status = 'waiting')::int AS waiting,
@@ -154,13 +169,13 @@ func (w *Watcher) Check(ctx context.Context) error {
 			         string_agg(DISTINCT nullif(comm, ''), ', ') AS comms
 			       FROM oom_kills WHERE host = h.name
 			         AND at > (SELECT max(at) FROM oom_kills WHERE host = h.name) - interval '1 hour') o ON true
-			WHERE greatest(h.last_seen, $4::timestamptz) < $1::timestamptz - make_interval(secs => $2::float8) AND r.active > 0
+			WHERE r.active > 0
 			  AND NOT h.intermittent -- a host that comes and goes sleeps: its runs wait for it, unalarmed
-			  AND NOT EXISTS (SELECT 1 FROM host_silence_alerts a WHERE a.host = h.name AND a.recovered_at IS NULL)
+			  AND NOT EXISTS (SELECT 1 FROM host_silence_alerts a WHERE a.host = h.name AND a.kind = h.kind AND a.recovered_at IS NULL)
 			ON CONFLICT DO NOTHING
-			RETURNING host, last_seen, opened_at, active_runs, running_runs, waiting_runs, queued_runs, oom_kills, last_oom_at, oom_comms
+			RETURNING host, kind, last_seen, opened_at, active_runs, running_runs, waiting_runs, queued_runs, oom_kills, last_oom_at, oom_comms
 		)
-		SELECT coalesce(k.account_id, 0), i.host, i.last_seen, i.opened_at, i.active_runs, i.running_runs, i.waiting_runs, i.queued_runs, i.oom_kills, i.last_oom_at, i.oom_comms
+		SELECT coalesce(k.account_id, 0), i.host, i.kind, i.last_seen, i.opened_at, i.active_runs, i.running_runs, i.waiting_runs, i.queued_runs, i.oom_kills, i.last_oom_at, i.oom_comms
 		FROM inserted i LEFT JOIN host_keys k ON k.host = i.host`, now, after.Seconds(), w.Account, w.Started)
 		if err != nil {
 			return err
@@ -168,14 +183,14 @@ func (w *Watcher) Check(ctx context.Context) error {
 		for arows.Next() {
 			var acctID int64
 			var a alert
-			if err := arows.Scan(&acctID, &a.host, &a.lastSeen, &a.opened, &a.active, &a.running, &a.waiting, &a.queued, &a.oom, &a.lastOOM, &a.comms); err != nil {
+			if err := arows.Scan(&acctID, &a.host, &a.kind, &a.lastSeen, &a.opened, &a.active, &a.running, &a.waiting, &a.queued, &a.oom, &a.lastOOM, &a.comms); err != nil {
 				arows.Close()
 				return err
 			}
 			if w.Push != nil && acctID > 0 {
 				n := w.alertNotice(a, now)
 				pushes = append(pushes, pushItem{acctID, webpush.Message{
-					Title: n.Title, Body: n.Body, URL: "/resources", Tag: "host-silent-" + a.host,
+					Title: n.Title, Body: n.Body, URL: "/resources", Tag: a.tag(),
 				}})
 			}
 		}
@@ -202,6 +217,7 @@ func (w *Watcher) Check(ctx context.Context) error {
 
 type alert struct {
 	id                                    int64
+	kind                                  string // silent, or daemon: still reporting, its Paseo daemon disconnected since lastSeen
 	host                                  string
 	lastSeen, opened                      time.Time
 	active, running, waiting, queued, oom int
@@ -211,7 +227,7 @@ type alert struct {
 }
 
 func (w *Watcher) send(ctx context.Context, tx pgx.Tx, now time.Time) error {
-	rows, err := tx.Query(ctx, `SELECT id, host, last_seen, opened_at, active_runs, running_runs, waiting_runs, queued_runs,
+	rows, err := tx.Query(ctx, `SELECT id, kind, host, last_seen, opened_at, active_runs, running_runs, waiting_runs, queued_runs,
 		oom_kills, last_oom_at, oom_comms, recovered_at
 		FROM host_silence_alerts
 		WHERE notify AND ((recovered_at IS NULL AND alert_sent_at IS NULL AND alert_attempts < $1)
@@ -222,7 +238,7 @@ func (w *Watcher) send(ctx context.Context, tx pgx.Tx, now time.Time) error {
 	}
 	alerts, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (alert, error) {
 		var a alert
-		err := r.Scan(&a.id, &a.host, &a.lastSeen, &a.opened, &a.active, &a.running, &a.waiting, &a.queued, &a.oom, &a.lastOOM, &a.comms, &a.recovered)
+		err := r.Scan(&a.id, &a.kind, &a.host, &a.lastSeen, &a.opened, &a.active, &a.running, &a.waiting, &a.queued, &a.oom, &a.lastOOM, &a.comms, &a.recovered)
 		return a, err
 	})
 	if err != nil {
@@ -261,9 +277,21 @@ func (w *Watcher) clock(t time.Time) string {
 	return t.In(w.loc()).Format("15:04 MST")
 }
 
+// tag is the alert's Web Push tag: a later push for the same alert replaces the earlier one.
+func (a alert) tag() string {
+	if a.kind == "daemon" {
+		return "host-daemon-" + a.host
+	}
+	return "host-silent-" + a.host
+}
+
 func (w *Watcher) alertNotice(a alert, now time.Time) Notice {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Silent %s (last heard %s). %s affected:", Span(now.Sub(a.lastSeen)), w.clock(a.lastSeen), plural(a.active, "run", "runs"))
+	if a.kind == "daemon" {
+		fmt.Fprintf(&b, "Paseo daemon disconnected %s (since %s), the host still reporting. %s affected:", Span(now.Sub(a.lastSeen)), w.clock(a.lastSeen), plural(a.active, "run", "runs"))
+	} else {
+		fmt.Fprintf(&b, "Silent %s (last heard %s). %s affected:", Span(now.Sub(a.lastSeen)), w.clock(a.lastSeen), plural(a.active, "run", "runs"))
+	}
 	var parts []string
 	for _, p := range []struct {
 		n    int
@@ -274,6 +302,10 @@ func (w *Watcher) alertNotice(a alert, now time.Time) Notice {
 		}
 	}
 	b.WriteString(" " + strings.Join(parts, ", ") + ".")
+	if a.kind == "daemon" {
+		b.WriteString(" Runs not yet started wait for it to reconnect, up to an hour past their retry.")
+		return Notice{Title: Clip(a.host+"'s Paseo daemon is disconnected", 60), Body: b.String(), ThreadID: "intelligence-hosts", Level: "time-sensitive"}
+	}
 	switch {
 	case a.oom > 0 && a.lastOOM != nil:
 		at := w.clock(*a.lastOOM)
@@ -292,6 +324,10 @@ func (w *Watcher) alertNotice(a alert, now time.Time) Notice {
 }
 
 func (w *Watcher) recoveryNotice(a alert) Notice {
+	if a.kind == "daemon" {
+		body := fmt.Sprintf("Back at %s after %s disconnected. Its runs can move again.", w.clock(*a.recovered), Span(a.recovered.Sub(a.lastSeen)))
+		return Notice{Title: Clip(a.host+"'s Paseo daemon reconnected", 60), Body: body, ThreadID: "intelligence-hosts", Level: "active"}
+	}
 	body := fmt.Sprintf("Back at %s after %s silent. Its runs can move again.", w.clock(*a.recovered), Span(a.recovered.Sub(a.lastSeen)))
 	return Notice{Title: Clip(a.host+" is reporting again", 60), Body: body, ThreadID: "intelligence-hosts", Level: "active"}
 }

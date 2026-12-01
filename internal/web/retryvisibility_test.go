@@ -53,13 +53,14 @@ func TestRetryPageShowsProgressAndRecoveryWait(t *testing.T) {
 	if ack := b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 		t.Fatal(ack.Error)
 	}
-	check("Waiting for the Paseo daemon to reconnect", "it is sent then if the host is ready and has room, or the run fails")
+	// Nothing has started: the retry waits up to ReconnectWaitLimit for the daemon to reconnect.
+	check("Waiting for the Paseo daemon to reconnect", "If host-1 has not reconnected by", string(localTime(due.Add(workflow.ReconnectWaitLimit), "full")))
 	rep.Paseo.Connected = true
 	rep.StartRetryKeys = false
 	if ack := b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 		t.Fatal(ack.Error)
 	}
-	check("Waiting for the host to support retry keys")
+	check("Waiting for the host to support retry keys", "it is sent then if the host is ready and has room, or the run fails")
 	rep.StartRetryKeys = true
 	if ack := b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 		t.Fatal(ack.Error)

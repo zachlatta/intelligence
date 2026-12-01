@@ -271,7 +271,7 @@ func TestGrimmSeesAnAwayIntermittentHostAsUnavailable(t *testing.T) {
 
 // TestAStartRetryWaitsForAnIntermittentHostToComeBack: a run whose start failed just before its
 // intermittent host went to sleep keeps its retry, unspent, however long the host sleeps (an
-// ordinary host that stays offline fails the run after RetryWaitLimit, as before), and sends it
+// ordinary host that stays offline fails the run after ReconnectWaitLimit), and sends it
 // once the host is back and reporting.
 func TestAStartRetryWaitsForAnIntermittentHostToComeBack(t *testing.T) {
 	t.Parallel()

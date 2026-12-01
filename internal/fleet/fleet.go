@@ -76,10 +76,11 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
 			}
 		}
 		_, err := tx.Exec(ctx, `INSERT INTO hosts (name, client_version, collected_at, last_seen, connected, paseo_error,
-			status_error, paseo_version, hostname, listen, pid, started_at, providers, providers_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+			status_error, paseo_version, hostname, listen, pid, started_at, providers, providers_at, disconnected_since)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, CASE WHEN $5 THEN NULL ELSE $4::timestamptz END)
 			ON CONFLICT (name) DO UPDATE SET client_version = EXCLUDED.client_version, collected_at = EXCLUDED.collected_at,
 			last_seen = EXCLUDED.last_seen, connected = EXCLUDED.connected, paseo_error = EXCLUDED.paseo_error,
+			disconnected_since = CASE WHEN EXCLUDED.connected THEN NULL ELSE coalesce(hosts.disconnected_since, EXCLUDED.disconnected_since) END,
 			status_error = EXCLUDED.status_error, paseo_version = EXCLUDED.paseo_version, hostname = EXCLUDED.hostname,
 			listen = EXCLUDED.listen, pid = EXCLUDED.pid, started_at = EXCLUDED.started_at,
 			providers = CASE WHEN EXCLUDED.connected AND (EXCLUDED.providers_at IS NOT NULL OR jsonb_array_length(EXCLUDED.providers) > 0) THEN EXCLUDED.providers ELSE hosts.providers END,
