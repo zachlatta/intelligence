@@ -12,6 +12,7 @@ interface DictationOpts {
   send: () => void;
   warn: (m: string) => void;
   insertOnly?: boolean;
+  large?: boolean;
 }
 
 function getDictation(): (opts: DictationOpts) => void {
@@ -393,7 +394,7 @@ describe("dictation.js large bar", () => {
     getDictation()({
       text, tokenPath: "/t", mic, row, label: () => "Send",
       send: () => { sent++; }, warn: (m) => warnings.push(m), large: true,
-    } as DictationOpts & { large: boolean });
+    });
     const bar = () => row.nextElementSibling as HTMLElement;
     const btn = (act: string) => bar().querySelector(`[data-act=${act}]`) as HTMLButtonElement;
     return { dom, text, mic, row, bar, btn, sockets, warnings, sent: () => sent, mediaCalls: () => mediaCalls };
