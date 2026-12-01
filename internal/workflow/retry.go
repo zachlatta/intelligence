@@ -25,7 +25,8 @@ const (
 	// ReconnectWaitLimit is how long past due a start retry may wait for its host to reconnect
 	// (online, with a connected Paseo daemon) when the run has started no agent. It waits in its
 	// place in the queue, its retry unspent, and the run fails only if the host has not reconnected
-	// by then. hostwatch alerts on a host that stays silent through it.
+	// by then. hostwatch alerts through it after 10 minutes: on a host that stops reporting
+	// (silent), and on one that keeps reporting with its Paseo daemon disconnected (daemon).
 	ReconnectWaitLimit = 60 * time.Minute
 )
 

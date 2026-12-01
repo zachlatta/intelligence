@@ -79,6 +79,10 @@ func TestAStartRetryWaitsInTheQueueForItsHostToReconnect(t *testing.T) {
 		}
 	}
 	check()
+	// hostwatch alerts on a daemon disconnected for long: the reports record since when
+	if code, r := sqlPost(t, h, q(`SELECT disconnected_since IS NOT NULL FROM hosts WHERE name = 'host-1'`)); code != http.StatusOK || len(r.Rows) != 1 || r.Rows[0][0] != true {
+		t.Fatalf("disconnected_since not recorded: %d %+v", code, r)
+	}
 	page := get(t, h, "/workflow-runs/"+run, nil).Body.String()
 	if !strings.Contains(page, "waiting for host-1 to reconnect") || !strings.Contains(page, "If host-1 has not reconnected by") {
 		t.Fatal("run page does not say it waits for host-1 to reconnect")
@@ -90,6 +94,9 @@ func TestAStartRetryWaitsInTheQueueForItsHostToReconnect(t *testing.T) {
 	rep.Paseo.Connected = true
 	if ack := b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 		t.Fatal(ack.Error)
+	}
+	if code, r := sqlPost(t, h, q(`SELECT disconnected_since IS NULL FROM hosts WHERE name = 'host-1'`)); code != http.StatusOK || len(r.Rows) != 1 || r.Rows[0][0] != true {
+		t.Fatalf("disconnected_since not cleared on reconnect: %d %+v", code, r)
 	}
 	hostMinute(t, b, clock.Now().Truncate(time.Minute), 10, 0.2)
 	clock.Add(5 * time.Second)

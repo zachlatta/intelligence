@@ -1410,9 +1410,10 @@ original place (`workflow_run_queue`), with the queue reason `waiting for <host>
 no retry is used up by the wait. It is due afresh while it waits, so once the host reconnects it is
 sent with the whole `RetryWaitLimit` for room. The run fails only if the host has not reconnected
 `workflow.ReconnectWaitLimit` (60 minutes) after the retry was first due
-(`workflow_runs.reconnect_wait_due_at`), saying so. The host's silent-host alert covers a host that
-stops reporting through the wait. A host without retry keys still fails the run
-after `RetryWaitLimit`.
+(`workflow_runs.reconnect_wait_due_at`), saying so. A host alert covers the wait (Silent hosts,
+below): a host that stops reporting alerts as silent, and one that keeps reporting while its Paseo
+daemon stays disconnected alerts as disconnected, both after 10 minutes. A host without retry keys
+still fails the run after `RetryWaitLimit`.
 
 A retry waiting only for capacity (due, its host ready, in the queue) has a **Start retry now**
 button: the same `POST /api/workflow-runs/{id}/start` as **Start now**, which sends that retry at
@@ -2569,6 +2570,17 @@ alerts, nor does one that comes and goes (`hosts.intermittent`, above): its slee
 There is one open row per host (a unique index), so the alert never repeats while the host stays
 down, on any instance or after a restart. When the host is heard from again the row
 gets `recovered_at`.
+
+A host can also keep reporting while its Paseo daemon is disconnected, so it is not silent, yet no
+run can start or move there. Its reports record since when (`hosts.disconnected_since`, the first
+report saying the daemon is not connected; NULL once connected). A host with active runs whose
+daemon has been disconnected for the same 10 minutes, while it still reports, gets a row of kind
+`daemon` (`host_silence_alerts.kind`; silent ones are `silent`), whose `last_seen` is when the daemon
+disconnected, with the same phone notification and Web Push ("'s Paseo daemon is disconnected",
+tag `host-daemon-<host>`) and one more when it reconnects (`recovered_at` is when the check saw
+it connected). One open row per host and kind. A silent host's alert covers its daemon too, and the
+red note below shows silent hosts only. Start retries of runs that have started no agent wait for
+such a host to reconnect, up to `workflow.ReconnectWaitLimit` (see start retries, above).
 
 - **On the phone.** With `PDW_NOTIFY_KEY` set, each alert on a host of `PDW_INTELLIGENCE_ACCOUNT`'s
   sends one push through PDW's `notify` tool (`POST <PDW_URL>/api/tools/notify`,
