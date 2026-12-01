@@ -262,8 +262,22 @@ func (s *Service) UpdateSession(ctx context.Context, account int64, id string, u
 			if t == "" || len(t) > 200 {
 				return badRequest("a title is 1 to 200 bytes")
 			}
-			if _, err := tx.Exec(ctx, `UPDATE grimm_sessions SET title = $2 WHERE id = $1`, id, t); err != nil {
-				return err
+			if t != sess.Title {
+				if _, err := tx.Exec(ctx, `UPDATE grimm_sessions SET title = $2 WHERE id = $1`, id, t); err != nil {
+					return err
+				}
+				if err := event(ctx, tx, sess, "human", "rename", "info", fmt.Sprintf("Renamed the session to %q", t), map[string]string{"from": sess.Title, "to": t}); err != nil {
+					return err
+				}
+				// The Paseo workspace was created as "Grimm: <title>"; keep it in step. A session
+				// whose worktree is not made yet has no workspace to rename.
+				if sess.WorkspaceID != "" {
+					if _, err := enqueue(ctx, tx, sess.Host, hostclient.RenameWorkspaceKind, hostclient.WorkspaceArgs{
+						WorkspaceID: sess.WorkspaceID, Title: cut("Grimm: "+t, 120),
+					}, commandTTL, s.now()); err != nil {
+						return err
+					}
+				}
 			}
 		}
 		if u.ManagerProvider != nil || u.ManagerModel != nil || u.ManagerThinking != nil {

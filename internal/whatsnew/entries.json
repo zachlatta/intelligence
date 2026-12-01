@@ -1,5 +1,13 @@
 [
   {
+    "id": "grimm-rename-session",
+    "released": "2026-11-30",
+    "title": "Rename a Grimm session after it starts",
+    "summary": "A Grimm session can now be renamed at any point while it is active. In the chat, choose Rename session… in the ⋯ menu or Rename this session… in the session picker; on the start page, use Rename on a row of Active sessions. Type the new name and press Enter (Esc cancels). The new name shows at once in the header, the picker, the list and the browser tab, and stays after a reload.",
+    "media": "grimm-rename-session.gif",
+    "mediaAlt": "A local Grimm session named app with throwaway data: the ⋯ menu's Rename session… opens a Session name box under the session picker, the name is replaced with CSV to Markdown CLI and saved with Enter, the header changes, and after a reload the session picker lists the new name. Then on the start page, the Active sessions row's Rename turns into a name box and is saved as Renamed from the list."
+  },
+  {
     "id": "devbox-burst-approval",
     "released": "2026-11-30",
     "title": "On-demand burst devbox proposals, approval cards and queue re-homing",
