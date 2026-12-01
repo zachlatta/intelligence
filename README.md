@@ -753,6 +753,9 @@ against its daemon and reports `running`, then `succeeded` with a result (`{"wor
   `maxRuns: 0` and `expiresAt: ""` clear them.
 - `pause_schedule`, `resume_schedule`, `delete_schedule` and `run_schedule`: `scheduleId`.
   `run_schedule` succeeds once the run has started, with its `runId`; the run goes on after.
+- `devbox_header_wipe`: no arguments. A devbox host (`HOST_DEVBOX_WIPE=on`) destroys the LUKS
+  header under `/` (`devbox-wipe header --live`); any other host refuses it. Only devbox teardown
+  queues it: the commands API refuses it (`deploy/devbox/README.md`).
 
 Delivery is at least once: a command sent down a stream that dropped before its result arrived is
 sent again when the host reconnects. Creations and messages carry the command id to Paseo as their
