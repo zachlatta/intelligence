@@ -15,7 +15,8 @@ import (
 
 const (
 	testServerURL = "https://intelligence.example.com"
-	testTSKey     = "tskey-auth-kTESTNOTREAL-0123456789abcdef"
+	// split so the devbox image's secret scan (this repository is in the image) does not see a key
+	testTSKey = "tskey-" + "auth-kTESTNOTREAL-0123456789abcdef"
 )
 
 // robotEnv is the production configuration of the Robot provider, with test values.

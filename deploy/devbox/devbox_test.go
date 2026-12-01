@@ -331,6 +331,88 @@ func TestScanSecrets(t *testing.T) {
 	}
 }
 
+// The image carries this repository as a checkout in the devbox user's home (image/build's
+// mirror), so scan-secrets reads every file of it. A test fixture shaped like a real token (a
+// tskey-auth-... or ghp_... literal) fails the image build long after the commit lands; this finds
+// it in make test instead. Split such fixtures ("tskey-" + "auth-..."), as TestScanSecrets does.
+func TestRepositoryPassesImageSecretScan(t *testing.T) {
+	t.Parallel()
+	need(t, "python3")
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the files a mirror holds: the tracked ones when git can list them, else the tree as the
+	// image build's test stage copies it (no .git there; .dockerignore drops the rest)
+	var files []string
+	if out, err := exec.Command("git", "-C", root, "ls-files", "-z").Output(); err == nil {
+		for _, f := range strings.Split(string(out), "\x00") {
+			if f != "" {
+				files = append(files, f)
+			}
+		}
+	} else {
+		skip := map[string]bool{".git": true, ".factory-scratch": true, "work": true, "node_modules": true}
+		err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			rel, _ := filepath.Rel(root, p)
+			if d.IsDir() && skip[rel] {
+				return filepath.SkipDir
+			}
+			if d.Type().IsRegular() {
+				files = append(files, rel)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(files) == 0 {
+		t.Fatal("no repository files found")
+	}
+	p := filepath.Join(t.TempDir(), "repo.tar")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw := tar.NewWriter(f)
+	add := func(name string, body []byte) {
+		if err := tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(body))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("etc/machine-id", nil)
+	mirror := filepath.Join(home, "dev", "zachlatta", "intelligence")
+	for _, rel := range files {
+		fi, err := os.Lstat(filepath.Join(root, rel))
+		if err != nil || !fi.Mode().IsRegular() {
+			continue // a deleted, unstaged file or a symlink
+		}
+		body, err := os.ReadFile(filepath.Join(root, rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		add(filepath.ToSlash(filepath.Join(mirror, rel)), body)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	out, errOut, code := run(t, nil, "", "python3", "image/scan-secrets", p)
+	if code != 0 {
+		t.Fatalf("scan-secrets flags this repository's own files (exit %d); the devbox image build would fail:\n%s%s",
+			code, out, errOut)
+	}
+}
+
 func readTar(t *testing.T, data []byte) []*tar.Header {
 	t.Helper()
 	var hs []*tar.Header

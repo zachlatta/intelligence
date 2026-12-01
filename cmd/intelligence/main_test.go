@@ -537,7 +537,7 @@ func TestServerConfigDevboxAutoscaling(t *testing.T) {
 		"DEVBOXES_IMAGE_KEY":            "devbox-ubuntu.tar.zst",
 		"DEVBOXES_IMAGE_SHA256":         strings.Repeat("a", 64),
 		"DEVBOXES_SERVER_URL":           "https://intelligence.example.com",
-		"DEVBOXES_TAILSCALE_AUTH_KEY":   "tskey-auth-test-not-real",
+		"DEVBOXES_TAILSCALE_AUTH_KEY":   "tskey-" + "auth-test-not-real", // split: the devbox image's secret scan reads this file
 	}
 	c, err = serverConfig(env(full))
 	if err != nil {
