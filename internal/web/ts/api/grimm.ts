@@ -6,8 +6,8 @@ import { openSSEStream, type SSEEventHandlers, type SSEStream } from "./sse";
 import type {
   ApproveDevboxProposalRequest,
   ApproveDevboxProposalResponse,
-  ProposeDevboxRequest,
-  ProposeDevboxResponse,
+  ApproveProposalsBatchRequest,
+  ApproveProposalsBatchResponse,
   DecideProposalRequest,
   DecideProposalResponse,
   GrimmArchiveSessionRequest,
@@ -31,6 +31,8 @@ import type {
   GrimmWorkerSSEEventMap,
   GrimmWorkflowRequestEdit,
   GrimmWorktreeDiffResponse,
+  ProposeDevboxRequest,
+  ProposeDevboxResponse,
   ReplyToRunRequest,
   SubmitRunSecretsRequest,
 } from "./types.gen";
@@ -199,6 +201,17 @@ export function decideWorkflowProposal(
     "POST",
     `/api/workflow-proposals/${encodeURIComponent(proposalId)}/${action}`,
     req,
+    GRIMM_OPTS,
+  );
+}
+
+// approveWorkflowProposalsBatch approves up to 10 pending proposals in one click, each on its own
+// (upstream first); the result says per proposal whether it was approved.
+export function approveWorkflowProposalsBatch(ids: string[]): Promise<ApproveProposalsBatchResponse> {
+  return fetchJSON<ApproveProposalsBatchResponse, ApproveProposalsBatchRequest>(
+    "POST",
+    "/api/workflow-proposals/approve-batch",
+    { ids },
     GRIMM_OPTS,
   );
 }

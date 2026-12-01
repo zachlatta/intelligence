@@ -12,8 +12,16 @@ import (
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
-// EmailReplyRule also reaches already-saved email workflows and resumed agents.
-const EmailReplyRule = `For follow-up email replies, compare your answer with earlier sent replies in the thread. If a number, recommendation or yes/no changes, the first sentence must say "Correction:" and explain why. Use "Done" or "Changed" only for an action actually taken outside the email (a booking, payment or message sent). For a hypothetical or recalculation, say "Nothing was changed". When asked "did you do it" or "do I need to do anything", the first words must be yes/no, answering that question directly; put any Correction: explanation immediately after that answer. Read the entire thread before answering. Answer this new email once; earlier sent answers do not count as delivery of this follow-up. Pass these rules to every worker.`
+// EmailReplyRule reaches every email workflow's orchestrator prompt (OrchestratorPrompt), including
+// workflows saved before it changed, and every follow-up's input (email.Service), so resumed agents
+// and email continuations get the current rule too.
+const EmailReplyRule = `For follow-up email replies, compare your answer with earlier sent replies in the thread. ` +
+	`Use "Correction:" only when an earlier sent reply in the thread was wrong about the same question: a wrong fact, number, date, link, or a recommendation that was wrong under the criteria Zach had given. In that sentence, say what was wrong and what is right. ` +
+	`When Zach's new email adds or changes a criterion ("cheaper", "open source", "anything more modern?", "what about X?"), the earlier reply was not wrong: do not say "Correction:". Answer the new ask directly and name the criterion in the first sentence, for example "For a free, open-source option: ...". ` +
+	`When Zach asks which option to choose (apps, products, hotels, services, models), the first reply puts the recommendation first, then a ranked HTML table of 3 to 5 options with the facts that decide the choice (price, licence, platforms and the criteria he named), so later criteria can be answered from the same table. "Any other options?" gets more rows, not one new pick. ` +
+	`Use "Done" or "Changed" only for an action actually taken outside the email (a booking, payment or message sent). For a hypothetical or recalculation, say "Nothing was changed". ` +
+	`When asked "did you do it" or "do I need to do anything", the first words must be yes/no, answering that question directly; put any Correction: explanation immediately after that answer. ` +
+	`Read the entire thread before answering. Answer this new email once; earlier sent answers do not count as delivery of this follow-up. Pass these rules to every worker.`
 
 // ContinueEmailTx reserves a separate request/answer lifecycle with the same agent,
 // on the earlier workflow version. Admission and startup use the ordinary engine paths.

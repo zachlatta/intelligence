@@ -8,6 +8,14 @@
     "mediaAlt": "A local Grimm session named try a devbox with throwaway data on a desktop: Propose devbox at the top of the right column is clicked, its note reads Proposed: Hetzner Auction · 6c · 64 GB · $0.18/h, and a Burst devbox card appears in the thread and the Needs you tray with Proposed by someone, $0.18/h, est. ~$0.72 (4.0h), cap $2.50, editable caps and Approve & provision and Deny. After Approve the card reads Approved · provisioning, host zrl-devbox-20261201-826b1f, and that provisioning runs on the server and closing the page does not stop it. A second Propose devbox shows maximum active burst devboxes already running in red."
   },
   {
+    "id": "grimm-approve-all",
+    "released": "2026-12-01",
+    "title": "Approve all of Grimm's proposals in one click",
+    "summary": "When Grimm puts two or more pending proposals in one message, a bar under it lists them with Approve all (N). Click it, then Confirm, and each is approved on its own, upstream ones first; the bar then says how many were approved and why any failed. Sign-offs, asks, secrets, and proposals with secret slots, a Grimm suggestion or an open edit stay out and are counted as needing individual review. The open Needs you tray offers the same.",
+    "media": "grimm-approve-all.gif",
+    "mediaAlt": "A local Grimm session with throwaway data: under Grimm's message about four CSV tool tasks, a bar lists three proposals (Parse CSV headers, Render Markdown tables, Add a --stdin flag) with Approve all (3), 1 needs individual review and Review in Needs you; clicking it shows Confirm: approve 3 and Cancel; after confirming the bar reads 3 approved, the three runs start and only Publish a release build, which has a Grimm suggestion, is left in Needs you."
+  },
+  {
     "id": "grimm-dictation-bar",
     "released": "2026-12-01",
     "title": "A bigger dictation bar in Grimm",

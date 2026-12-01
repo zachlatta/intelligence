@@ -68,6 +68,9 @@ var apiTypeRegistry = []tsNamedType{
 	{tsName: "WorkflowSecretSubmission", goType: reflect.TypeFor[workflow.SecretSubmission]()},
 	{tsName: "DecideProposalRequest", goType: reflect.TypeFor[decideProposalRequest]()},
 	{tsName: "DecideProposalResponse", goType: reflect.TypeFor[decideProposalResponse]()},
+	{tsName: "ApproveProposalsBatchRequest", goType: reflect.TypeFor[approveProposalsBatchRequest]()},
+	{tsName: "ApproveProposalsBatchResult", goType: reflect.TypeFor[approveProposalsBatchResult]()},
+	{tsName: "ApproveProposalsBatchResponse", goType: reflect.TypeFor[approveProposalsBatchResponse]()},
 	{tsName: "ReplyToRunRequest", goType: reflect.TypeFor[replyToRunRequest]()},
 	{tsName: "SubmitRunSecretsRequest", goType: reflect.TypeFor[submitRunSecretsRequest]()},
 

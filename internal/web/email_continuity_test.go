@@ -10,6 +10,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/email"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // Full-message and thread reads are quota paced; allow scheduling slack under -race.
@@ -124,7 +125,7 @@ func TestEmailFollowUpContinuity(t *testing.T) {
 						t.Fatalf("old follow-up: %s", cmd.Kind)
 					}
 				} else {
-					if cmd.Kind != "continue_email" || !strings.Contains(string(cmd.Args), "same-orchestrator") || strings.Count(string(cmd.Args), "Correction:") == 0 {
+					if cmd.Kind != "continue_email" || !strings.Contains(string(cmd.Args), "same-orchestrator") || !continuationCarriesReplyRule(cmd.Args) {
 						t.Fatalf("continuation: %s %s", cmd.Kind, cmd.Args)
 					}
 					if goneNow || beforeSendFailure || mode == "transport failure" {
@@ -190,7 +191,7 @@ func TestEmailFollowUpContinuity(t *testing.T) {
 					if err := json.Unmarshal(cmd.Args, &a); err != nil {
 						t.Fatal(err)
 					}
-					for _, want := range []string{"Exact answer $42.03\n\n> quoted history stays verbatim", "Earlier note: exact total $42.03", "Correction:", "Nothing was changed", "yes/no"} {
+					for _, want := range []string{"Exact answer $42.03\n\n> quoted history stays verbatim", "Earlier note: exact total $42.03", workflow.EmailReplyRule} {
 						if a.Agent == nil || !strings.Contains(a.Agent.Prompt, want) {
 							t.Errorf("fallback missing %q: %s", want, cmd.Args)
 						}
@@ -237,4 +238,11 @@ func TestEmailContinuityEventsReadNaturally(t *testing.T) {
 			t.Errorf("%s reads %q", kind, got)
 		}
 	}
+}
+
+// continuationCarriesReplyRule reports whether a resumed orchestrator's message holds the whole,
+// current email reply rule, so a follow-up follows the rule of this build and not an older copy.
+func continuationCarriesReplyRule(raw json.RawMessage) bool {
+	var a hostclient.ContinueEmailArgs
+	return json.Unmarshal(raw, &a) == nil && strings.Contains(a.Text, workflow.EmailReplyRule)
 }

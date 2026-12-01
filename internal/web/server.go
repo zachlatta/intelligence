@@ -405,6 +405,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("POST /api/workflow-proposals/{id}/comments/agent", a.hostWrite(a.agentComment))
 	mux.HandleFunc("POST /api/workflow-proposals/{id}/questions/{question}/retry", a.write(a.retryProposalAnswer))
 	mux.HandleFunc("POST /api/workflow-proposals/{id}/withdraw", a.hostWrite(a.withdrawProposal))
+	mux.HandleFunc("POST /api/workflow-proposals/approve-batch", a.write(a.approveProposalsBatch))
 	for _, action := range []string{"approve", "reject", "undo", "reopen"} {
 		mux.HandleFunc("POST /api/workflow-proposals/{id}/"+action, a.write(a.decideProposal(action)))
 	}

@@ -2,7 +2,11 @@ package web
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
+	"regexp"
+	"strings"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/workflow"
@@ -73,5 +77,86 @@ func (a *app) decideProposal(action string) func(viewer) http.HandlerFunc {
 			a.notifyGrimmProposal(r.Context(), r.PathValue("id"))
 			writeJSON(w, decideProposalResponse{Decision: action})
 		}
+	}
+}
+
+// maxBatchApprove is the most proposals one batch approval takes, as many as Grimm attaches at once.
+const maxBatchApprove = 10
+
+// approveProposalsBatch is POST /api/workflow-proposals/approve-batch {"ids": [...]}: a signed-in
+// human approves several pending proposals in one click. Each is approved as the single approve
+// does, in its own transaction, upstream proposals before their dependents; one that fails leaves
+// the rest. A proposal with secret slots is left for individual review.
+func (a *app) approveProposalsBatch(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		var body approveProposalsBatchRequest
+		if !decodeJSON(w, r, &body) {
+			return
+		}
+		if len(body.IDs) == 0 {
+			http.Error(w, "ids: give at least one proposal id", http.StatusBadRequest)
+			return
+		}
+		if len(body.IDs) > maxBatchApprove {
+			http.Error(w, fmt.Sprintf("ids: at most %d proposals at once", maxBatchApprove), http.StatusBadRequest)
+			return
+		}
+		seen := map[string]bool{}
+		for i, id := range body.IDs {
+			id = strings.ToLower(strings.TrimSpace(id))
+			if !proposalIDRe.MatchString(id) {
+				http.Error(w, fmt.Sprintf("ids[%d]: %q is not a proposal id", i, body.IDs[i]), http.StatusBadRequest)
+				return
+			}
+			if seen[id] {
+				http.Error(w, fmt.Sprintf("ids[%d]: %s is listed twice", i, id), http.StatusBadRequest)
+				return
+			}
+			seen[id] = true
+			body.IDs[i] = id
+		}
+		plan, err := a.wf.PlanBatchApproval(r.Context(), v.acct.ID, body.IDs)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		results := make([]approveProposalsBatchResult, 0, len(plan.Order))
+		for _, id := range plan.Order {
+			if n := plan.SecretSlots[id]; n > 0 {
+				slots := "secret slots"
+				if n == 1 {
+					slots = "a secret slot"
+				}
+				results = append(results, approveProposalsBatchResult{ID: id, Status: "needs_individual",
+					Message: "declares " + slots + "; approve it on its own"})
+				continue
+			}
+			err := a.wf.DecideWithSecrets(r.Context(), v.acct.ID, v.acct.Username, id, "approve", "", nil)
+			res := batchApproveResult(id, err)
+			if res.Status == "approved" || res.Status == "conflict" {
+				a.notifyGrimmProposal(r.Context(), id)
+			}
+			results = append(results, res)
+		}
+		writeJSON(w, approveProposalsBatchResponse{Results: results})
+	}
+}
+
+var proposalIDRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+func batchApproveResult(id string, err error) approveProposalsBatchResult {
+	var ref *workflow.Refusal
+	switch {
+	case err == nil:
+		return approveProposalsBatchResult{ID: id, Status: "approved"}
+	case errors.Is(err, workflow.ErrNotFound):
+		return approveProposalsBatchResult{ID: id, Status: "not_found", Message: "no such proposal in this account"}
+	case errors.As(err, &ref) && ref.Conflict:
+		return approveProposalsBatchResult{ID: id, Status: "conflict", Message: ref.Msg}
+	case errors.As(err, &ref):
+		return approveProposalsBatchResult{ID: id, Status: "error", Message: ref.Msg}
+	default:
+		return approveProposalsBatchResult{ID: id, Status: "error", Message: err.Error()}
 	}
 }

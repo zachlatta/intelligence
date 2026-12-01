@@ -507,6 +507,13 @@ Optional `replacesId` atomically withdraws that host's earlier pending, unexpire
 the reason `Replaced: <new summary>` when the new proposal is created. If the earlier proposal
 has been decided, the entire replacement is refused. Browser-only JSON writes are
 `POST /api/workflow-proposals/{id}/approve`, `/reject` and `/undo`, each with `{}`.
+`POST /api/workflow-proposals/approve-batch` with `{"ids": [...]}` (1 to 10 different proposal
+IDs; anything else is 400) approves several at once, also from the browser only: each in its own
+transaction as the single approve does, upstream proposals before the ones in the batch that
+depend on them, so one refusal leaves the rest. A proposal that declares secret slots is not
+approved there (its slots are filled on its own approval). It answers `200 {"results": [{"id",
+"status", "message"}]}`, one per ID in the order tried, where `status` is `approved`, `conflict`
+(no longer pending: already decided, expired or stale), `not_found`, `needs_individual` or `error`.
 No read endpoints are needed: `workflow_proposals` contains the proposer, snapshots, decision,
 expiry and undo record; `workflow_proposal_status` adds `effective_status`, which shows expiry
 and drift immediately. Both are account-isolated and readable through `/api/sql`.
@@ -2148,6 +2155,18 @@ redeploy or a restart loses nothing.
   buttons and the pinned **Needs you** tray update everywhere as soon as an item is decided in any
   session, tray, or workflow page. Approve, deny, edit, sign-off, answers, and secrets remain
   strictly human-only in the browser and account-scoped.
+- **Approve all**: when a Grimm message holds two or more plain pending proposals (attached in one
+  `ctl attach` call or named by ID), a bar under it lists them with **Approve all (N)** and a
+  **Review in Needs you** link; the cards themselves stay in the tray. The expanded tray shows the
+  same bar for all of its plain pending proposals. One click takes at most 10, the batch route's
+  limit: a bigger group offers **Approve all (10)** for the first 10 shown and notes how many more
+  come after them. The first click asks to confirm inline; the
+  second sends one `POST /api/workflow-proposals/approve-batch`, marks those proposals busy, and
+  then shows what happened (`3 approved`, or `2 approved · 1 failed: <summary>: <reason>`; one that
+  was already approved counts as approved). Sign-offs, asks, secrets, steer requests, devboxes, and
+  proposals with secret slots (`grimm_session_workflow_items.secret_slot_count`), an unapplied
+  Grimm suggestion, or an edit or deny form open stay out and are counted as needing individual
+  review. The bar scrolls with the thread; on a phone its button is full width and 44px tall.
 - **Ending a session** (`POST /api/grimm/sessions/{id}/archive` with `{"deleteWorktree": bool}`,
   or **End session** in the header): opening the confirm dialog inspects the session's worktree
   (`POST /api/grimm/sessions/{id}/worktree-diff`, which enqueues a `worktree_diff` host command
@@ -2833,6 +2852,8 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   how it goes (`devbox_state`, `devbox_error`), and the Grimm stream's `devbox_proposals` event
   carries it to the card. A Create that fails marks the box `failed` and removes its ephemeral
   `hosts` and `host_keys` rows.
+- `POST /api/workflow-proposals/approve-batch` `{"ids": [...]}`: **Approve all** for up to 10
+  pending proposals (browser session only; per-proposal `results`; see Proposed workflow mutations).
 - `GET /api/grimm/sessions/{id}/stream` and `GET .../workers/{name}/stream`: server-sent events
   (`state`, `thread`, `bus`, `activity`; `worker`, `entries`), rows of the `grimm_*` views.
 - `GET /api/grimm/sessions/{id}/thread?before=<cursor>&limit=<turns>` or `?around=<item_id>`: one

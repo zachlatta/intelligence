@@ -17,10 +17,81 @@ func TestSavedEmailWorkflowGetsFollowUpReplyRules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"Correction:", "number, recommendation or yes/no", "Done", "Changed", "Nothing was changed", "first words must be yes/no", "earlier sent answers do not count"} {
+	if !strings.Contains(p, EmailReplyRule) {
+		t.Fatal("saved email workflow prompt lacks the whole EmailReplyRule")
+	}
+	for _, want := range []string{
+		`Use "Correction:" only when an earlier sent reply in the thread was wrong about the same question`,
+		`say what was wrong`,
+		`do not say "Correction:"`,
+		`ranked HTML table of 3 to 5 options`,
+		`Use "Done" or "Changed" only for an action actually taken outside the email`,
+		`say "Nothing was changed"`,
+		"the first words must be yes/no",
+		"Read the entire thread before answering",
+		"earlier sent answers do not count as delivery of this follow-up",
+		"Pass these rules to every worker",
+	} {
 		if !strings.Contains(p, want) {
 			t.Errorf("missing %q", want)
 		}
+	}
+}
+
+// A wrong earlier answer gets "Correction:"; a new or changed criterion does not.
+func TestEmailReplyRuleSeparatesWrongAnswersFromNewCriteria(t *testing.T) {
+	t.Parallel()
+	rule := EmailReplyRule
+	if strings.Contains(rule, "If a number, recommendation or yes/no changes") {
+		t.Error(`rule still asks for "Correction:" whenever an answer changes, even for a new criterion`)
+	}
+	wrong := strings.Index(rule, `Use "Correction:" only when`)
+	if wrong < 0 {
+		t.Fatal(`rule does not limit "Correction:" to wrong earlier answers`)
+	}
+	for _, want := range []string{"a wrong fact, number, date, link", "a recommendation that was wrong under the criteria Zach had given", "In that sentence, say what was wrong"} {
+		if !strings.Contains(rule[wrong:], want) {
+			t.Errorf("wrong-answer clause missing %q", want)
+		}
+	}
+	changed := strings.Index(rule, "adds or changes a criterion")
+	if changed < 0 {
+		t.Fatal("rule says nothing about a new or changed criterion")
+	}
+	clause := rule[changed:]
+	if end := strings.Index(clause, "which option to choose"); end > 0 {
+		clause = clause[:end]
+	}
+	for _, want := range []string{`"cheaper"`, `"open source"`, `"anything more modern?"`, `"what about X?"`, `do not say "Correction:"`, "name the criterion in the first sentence", `"For a free, open-source option: ..."`} {
+		if !strings.Contains(clause, want) {
+			t.Errorf("changed-criterion clause missing %q", want)
+		}
+	}
+}
+
+func TestEmailReplyRuleAsksForARankedOptionTable(t *testing.T) {
+	t.Parallel()
+	for _, want := range []string{
+		"which option to choose (apps, products, hotels, services, models)",
+		"recommendation first",
+		"ranked HTML table of 3 to 5 options",
+		"price, licence, platforms",
+		"criteria he named",
+		"later criteria can be answered from the same table",
+		`"Any other options?" gets more rows, not one new pick`,
+	} {
+		if !strings.Contains(EmailReplyRule, want) {
+			t.Errorf("option-table guidance missing %q", want)
+		}
+	}
+}
+
+// Workflows that email does not start do not get the email reply rule.
+func TestNonEmailWorkflowLacksEmailReplyRule(t *testing.T) {
+	t.Parallel()
+	p := mustOrchestratorPrompt(t, "Manual", Starting, Vars{Run: "run-1", Input: "a task"})
+	if strings.Contains(p, EmailReplyRule) {
+		t.Error("manual workflow prompt carries the email reply rule")
 	}
 }
 
