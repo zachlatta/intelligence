@@ -13,6 +13,7 @@ import {
   uploadAttachment,
 } from "./client";
 import {
+  approveWorkflowProposalsBatch,
   archiveGrimmSession,
   createGrimmSession,
   decideGrimmRunLink,
@@ -217,6 +218,26 @@ describe("typed API fetch client", () => {
       ]);
       expect(seen[0]?.keepalive).toBe(true);
       expect(seen[8]?.keepalive).toBe(true);
+    } finally {
+      await dom.cleanup();
+    }
+  });
+
+  test("approveWorkflowProposalsBatch posts the ids and returns each proposal's result", async () => {
+    const dom = installDom();
+    try {
+      const seen: Array<{ method: string; url: string; body?: unknown }> = [];
+      (globalThis as Record<string, unknown>).fetch = async (url: string, init?: RequestInit) => {
+        seen.push({ method: String(init?.method ?? "GET"), url, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ results: [{ id: "p1", status: "approved" }, { id: "p2", status: "conflict", message: "proposal is applied" }] }),
+        };
+      };
+      const res = await approveWorkflowProposalsBatch(["p1", "p2"]);
+      expect(seen).toEqual([{ method: "POST", url: "/api/workflow-proposals/approve-batch", body: { ids: ["p1", "p2"] } }]);
+      expect(res.results.map((r) => r.status)).toEqual(["approved", "conflict"]);
     } finally {
       await dom.cleanup();
     }

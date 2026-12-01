@@ -87,6 +87,8 @@ export interface GrimmWorkflowItem {
   pending_secrets?: GrimmPendingSecret[];
   ask_prefill?: GrimmAskPrefill | null;
   proposal_prefill?: GrimmProposalPrefill | null;
+  /** How many secret slots the proposal declares; such a proposal is approved on its own. */
+  secret_slot_count?: number;
   dependencies?: GrimmWorkflowDep[];
   dependents?: GrimmWorkflowDep[];
   mode?: string;

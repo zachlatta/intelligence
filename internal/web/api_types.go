@@ -118,6 +118,25 @@ type decideProposalResponse struct {
 	Decision string `json:"decision"`
 }
 
+// approveProposalsBatchRequest is POST /api/workflow-proposals/approve-batch: up to
+// maxBatchApprove proposal IDs, each different.
+type approveProposalsBatchRequest struct {
+	IDs []string `json:"ids"`
+}
+
+// approveProposalsBatchResult is one proposal's outcome: "approved", "conflict" (no longer
+// pending: already decided, expired or stale), "not_found", "needs_individual" (it declares
+// secret slots, filled one proposal at a time) or "error".
+type approveProposalsBatchResult struct {
+	ID      string `json:"id"`
+	Status  string `json:"status"`
+	Message string `json:"message,omitempty"`
+}
+
+type approveProposalsBatchResponse struct {
+	Results []approveProposalsBatchResult `json:"results"`
+}
+
 type replyToRunRequest struct {
 	Text    string `json:"text"`
 	Approve bool   `json:"approve,omitempty"`

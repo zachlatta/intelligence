@@ -188,6 +188,20 @@ export interface DecideProposalResponse {
   decision: string;
 }
 
+export interface ApproveProposalsBatchRequest {
+  ids: string[];
+}
+
+export interface ApproveProposalsBatchResult {
+  id: string;
+  status: string;
+  message?: string;
+}
+
+export interface ApproveProposalsBatchResponse {
+  results: ApproveProposalsBatchResult[];
+}
+
 export interface ReplyToRunRequest {
   text: string;
   approve?: boolean;

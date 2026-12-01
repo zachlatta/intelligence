@@ -669,6 +669,40 @@
   .gw-edit-grid { grid-template-columns: 1fr; }
 }
 
+/* "Approve all (N)": a group of plain pending proposals under a Grimm message, or in the open tray.
+   It scrolls with the thread (never pinned over the composer); on a phone its button is full width. */
+.gw-batch {
+  display: flex;
+  flex-direction: column;
+  gap: .35rem;
+  padding: .5rem .6rem;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--link);
+  border-radius: 8px;
+  background: var(--panel);
+  min-width: 0;
+}
+.gw-batch-head { font-size: 12.5px; font-weight: 600; color: var(--fg); }
+.gw-batch-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: .12rem; font-size: 12.5px; color: var(--fg-2); }
+.gw-batch-list li { display: flex; gap: .35rem; align-items: baseline; min-width: 0; }
+.gw-batch-item { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.gw-batch-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem .6rem; }
+.gw-batch-btn { min-height: 2.25rem; }
+.gw-batch-note { font-size: 12px; color: var(--muted); }
+.gw-batch-review { font-size: 12.5px; color: var(--link); }
+.gw-batch-result { font-size: 12.5px; color: var(--fg-2); }
+.gw-batch-result.gw-err { color: var(--red); }
+.gw-tray-head { flex-wrap: wrap; }
+.gw-tray-head .gw-batch { flex: 0 0 calc(100% - 1.2rem); box-sizing: border-box; margin: 0 .6rem .45rem; border-radius: 7px; }
+
+@media (max-width: 720px) {
+  .gw-batch-actions { flex-direction: column; align-items: stretch; }
+  .gw-batch-btn { width: 100%; min-height: 44px; }
+  .gw-batch-note, .gw-batch-review { text-align: center; }
+  .gw-batch-review { display: block; padding: .5rem 0; min-height: 44px; box-sizing: border-box; }
+  .gw-tray-head .gw-batch { flex-basis: calc(100% - .96rem); margin: 0 .48rem .32rem; }
+}
+
 /* ---------- workflow map (workflow_dag.ts) over the session ---------- */
 .g-map-btn { display: inline-flex; align-items: center; gap: .35rem; height: 1.65rem; padding: 0 .5rem; border: 1px solid var(--line);
   border-radius: 7px; background: var(--panel); color: var(--fg-2); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer;

@@ -85,6 +85,9 @@
   function decideWorkflowProposal(proposalId, action, req = {}) {
     return fetchJSON("POST", `/api/workflow-proposals/${encodeURIComponent(proposalId)}/${action}`, req, GRIMM_OPTS);
   }
+  function approveWorkflowProposalsBatch(ids) {
+    return fetchJSON("POST", "/api/workflow-proposals/approve-batch", { ids }, GRIMM_OPTS);
+  }
   async function replyToWorkflowRun(runId, req) {
     await fetchJSON("POST", `/api/workflow-runs/${encodeURIComponent(runId)}/reply`, req, GRIMM_OPTS);
   }
@@ -1238,6 +1241,171 @@ ${nextInput}` : nextInput;
     const r = runsByProposal.get(proposalId);
     return !!(r && isNeedsYou(r));
   }
+  var batchState = new Map;
+  var batchBusy = new Set;
+  function formOpenFor(pid) {
+    for (const m of [editState, denyState]) {
+      for (const [k, st] of m) {
+        if (st && st.open && (k === pid || k.endsWith(":" + pid)))
+          return true;
+      }
+    }
+    return false;
+  }
+  function batchEligible(r) {
+    const pid = r.proposal_id || "";
+    if (!pid || r.run_id || r.proposal_status !== "pending" || isSteerPending(r) || isReleased(r))
+      return false;
+    if (r.proposal_prefill && r.proposal_prefill.id)
+      return false;
+    if (Number(r.secret_slot_count || 0) > 0)
+      return false;
+    if (busyState.get(pid) && !batchBusy.has(pid))
+      return false;
+    return !formOpenFor(pid);
+  }
+  function plural(n, one, many) {
+    return `${n} ${n === 1 ? one : many}`;
+  }
+  function batchGroup(items) {
+    const eligible = [];
+    let individual = 0;
+    for (const r of items) {
+      if (!isNeedsYou(r))
+        continue;
+      if (batchEligible(r))
+        eligible.push(r);
+      else
+        individual++;
+    }
+    return { eligible, individual };
+  }
+  function renderBatchBar(scope, items, opts) {
+    const st = batchState.get(scope);
+    const { eligible, individual } = batchGroup(items);
+    const running = !!(st && st.running);
+    const ids = running && st ? st.ids : eligible.map((r) => r.proposal_id || "");
+    const n = ids.length;
+    if (n < 2 && !running && !(st && st.result))
+      return "";
+    let list = "";
+    let actions = "";
+    if (n >= 2 || running) {
+      const rows = ids.map((id) => runsByProposal.get(id)).filter((r) => !!r);
+      list = `<ul class="gw-batch-list">${rows.map((r) => `<li data-batch-id="${esc(r.proposal_id || "")}"><code class="gw-inline-id">${esc((r.proposal_id || "").slice(0, 8))}</code> <span class="gw-batch-item">${esc(r.summary || r.workflow_name || "Proposal")}</span></li>`).join("")}</ul>`;
+      const note = individual && !running ? `<span class="gw-batch-note">${esc(plural(individual, "needs individual review", "need individual review"))}</span>` : "";
+      let buttons;
+      if (running) {
+        buttons = `<button type="button" class="btn primary gw-batch-btn" disabled>Approving ${n}…</button>`;
+      } else if (st && st.confirm) {
+        buttons = `<button type="button" class="btn primary gw-batch-btn gw-batch-confirm">Confirm: approve ${n}</button>
+        <button type="button" class="btn ghost gw-batch-cancel">Cancel</button>`;
+      } else {
+        buttons = `<button type="button" class="btn primary gw-batch-btn gw-batch-approve">Approve all (${n})</button>`;
+      }
+      actions = `<div class="gw-batch-actions">${buttons}${note}${opts.reviewLink ? `<a class="gw-batch-review" href="#g-needs-tray">Review in Needs you</a>` : ""}</div>`;
+    }
+    const result = st && st.result && !running ? `<div class="gw-batch-result${st.failed ? " gw-err" : ""}" role="status">${esc(st.result)}</div>` : "";
+    const head = n >= 2 || running ? `<div class="gw-batch-head">${esc(plural(n, "proposal", "proposals"))} ready to approve together</div>` : "";
+    return `<div class="gw-batch" data-batch-scope="${esc(scope)}">${head}${list}${actions}${result}</div>`;
+  }
+  function summarizeBatch(results) {
+    let approved = 0;
+    const failures = [];
+    for (const res of results) {
+      const msg = res.message || "";
+      if (res.status === "approved" || res.status === "conflict" && /^proposal is (applied|approved)\b/.test(msg)) {
+        approved++;
+        continue;
+      }
+      const r = runsByProposal.get(res.id);
+      const name = r && r.summary || res.id.slice(0, 8);
+      failures.push(`${name}: ${msg || res.status.replace(/_/g, " ")}`);
+    }
+    let text = `${approved} approved`;
+    if (failures.length)
+      text += ` · ${failures.length} failed: ${failures.join("; ")}`;
+    return { text, failed: failures.length > 0 };
+  }
+  function openNeedsYou() {
+    const tab = isPhoneViewport() ? document.querySelector('#g-tabs [data-tab="needs"]') : null;
+    if (tab) {
+      tab.click();
+      return;
+    }
+    trayUserToggled = true;
+    trayCollapsed = false;
+    renderTray();
+    const trayEl = document.getElementById("g-needs-tray");
+    if (trayEl && typeof trayEl.scrollIntoView === "function")
+      trayEl.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }
+  function rerenderBatchViews() {
+    syncAllMessageActions();
+    renderTray();
+  }
+  function wireBatchBar(container, scope) {
+    const bar = container ? container.querySelector(`.gw-batch[data-batch-scope="${CSS.escape(scope)}"]`) : null;
+    if (!bar)
+      return;
+    const ids = () => {
+      const out = [];
+      for (const li of bar.querySelectorAll(".gw-batch-list [data-batch-id]")) {
+        const r = runsByProposal.get(li.dataset.batchId || "");
+        if (r && r.proposal_id && batchEligible(r))
+          out.push(r.proposal_id);
+      }
+      return out;
+    };
+    bar.querySelector(".gw-batch-approve")?.addEventListener("click", () => {
+      batchState.set(scope, { confirm: true, running: false, ids: [], result: "", failed: false });
+      rerenderBatchViews();
+    });
+    bar.querySelector(".gw-batch-cancel")?.addEventListener("click", () => {
+      batchState.delete(scope);
+      rerenderBatchViews();
+    });
+    bar.querySelector(".gw-batch-review")?.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      openNeedsYou();
+    });
+    bar.querySelector(".gw-batch-confirm")?.addEventListener("click", async () => {
+      const sent = ids();
+      if (sent.length < 2) {
+        batchState.delete(scope);
+        rerenderBatchViews();
+        return;
+      }
+      batchState.set(scope, { confirm: false, running: true, ids: sent, result: "", failed: false });
+      for (const id of sent) {
+        batchBusy.add(id);
+        busyState.set(id, "Approving…");
+      }
+      rerenderBatchViews();
+      let summary;
+      try {
+        const res = await approveWorkflowProposalsBatch(sent);
+        summary = summarizeBatch(res.results || []);
+      } catch (e) {
+        summary = { text: `Approve all failed: ${errMsg(e)}`, failed: true };
+      }
+      for (const id of sent) {
+        batchBusy.delete(id);
+        busyState.delete(id);
+      }
+      batchState.set(scope, { confirm: false, running: false, ids: [], result: summary.text, failed: summary.failed });
+      rerenderBatchViews();
+    });
+  }
+  function syncAllMessageActions() {
+    const msgNodes = typeof document.querySelectorAll === "function" ? document.querySelectorAll(".g-msg.grimm[data-id]") : [];
+    for (const msgNode of msgNodes) {
+      const id = msgNode.dataset.id || "";
+      if (!id || !msgTextById.has(id))
+        continue;
+      syncMessageActions(msgNode, msgTextById.get(id), id);
+    }
+  }
   function syncMessageActions(msgNode, text, itemId) {
     if (!msgNode)
       return;
@@ -1247,8 +1415,11 @@ ${nextInput}` : nextInput;
     if (!slot)
       return;
     const idPart = itemId || msgNode.dataset.id || "msg";
-    const entries = resolveMessagePendingEntries(text || "", idPart).filter((e) => !trayShowsProposal(e.r.proposal_id));
-    if (!entries.length || isSessionArchived()) {
+    const all = resolveMessagePendingEntries(text || "", idPart);
+    const batchScope = `msg:${idPart}`;
+    const barHTML = isSessionArchived() ? "" : renderBatchBar(batchScope, all.map((e) => e.r), { reviewLink: !!document.getElementById("g-needs-tray") });
+    const entries = all.filter((e) => !trayShowsProposal(e.r.proposal_id));
+    if (!entries.length && !barHTML || isSessionArchived()) {
       slot.innerHTML = "";
       slot.hidden = true;
       return;
@@ -1256,8 +1427,9 @@ ${nextInput}` : nextInput;
     const activeKeys = new Set(entries.map((e) => itemKey(e.r)));
     if (isEditingActiveItemInside(slot, activeKeys))
       return;
-    slot.innerHTML = entries.map((e) => renderInlineItemHTML(e.r, `msg:${idPart}:${itemKey(e.r)}`, { compact: true, note: e.note })).join("");
+    slot.innerHTML = barHTML + entries.map((e) => renderInlineItemHTML(e.r, `msg:${idPart}:${itemKey(e.r)}`, { compact: true, note: e.note })).join("");
     slot.hidden = false;
+    wireBatchBar(slot, batchScope);
     for (const e of entries) {
       const scopeKey = `msg:${idPart}:${itemKey(e.r)}`;
       const card = slot.querySelector(`[data-scope-key="${CSS.escape(scopeKey)}"]`);
@@ -1401,6 +1573,7 @@ ${nextInput}` : nextInput;
     const collapsed = needsTabOpen() ? false : trayUserToggled ? trayCollapsed : isPhoneViewport();
     trayEl.hidden = false;
     trayEl.classList.toggle("is-collapsed", collapsed);
+    const trayBatch = collapsed ? "" : renderBatchBar("tray", items, { reviewLink: false });
     trayEl.innerHTML = `<div class="gw-tray-head">
       <button type="button" class="gw-tray-toggle" aria-expanded="${collapsed ? "false" : "true"}">
         <span class="gw-tray-dot" aria-hidden="true"></span>
@@ -1408,6 +1581,7 @@ ${nextInput}` : nextInput;
         <span class="gw-tray-summary">${esc(parts.join(" · "))}</span>
         <span class="gw-tray-caret" aria-hidden="true">${collapsed ? "▸" : "▾"}</span>
       </button>
+      ${trayBatch}
     </div>
     <div class="gw-tray-body"${collapsed ? " hidden" : ""}>
       ${pendingDevboxes.map((p) => renderDevboxCardHTML(p, `tray:devbox:${p.id}`, true)).join("")}
@@ -1422,6 +1596,7 @@ ${nextInput}` : nextInput;
       });
     }
     if (!collapsed) {
+      wireBatchBar(trayEl, "tray");
       for (const p of pendingDevboxes) {
         const scopeKey = `tray:devbox:${p.id}`;
         const itemNode = trayEl.querySelector(`[data-scope-key="${CSS.escape(scopeKey)}"]`);
@@ -1740,13 +1915,7 @@ ${nextInput}` : nextInput;
         populateAttachCard(attachNode, attachItemsByKey.get(key), r);
       }
     }
-    const msgNodes = typeof document.querySelectorAll === "function" ? document.querySelectorAll(".g-msg.grimm[data-id]") : [];
-    for (const msgNode of msgNodes) {
-      const id = msgNode.dataset.id || "";
-      if (!id || !msgTextById.has(id))
-        continue;
-      syncMessageActions(msgNode, msgTextById.get(id), id);
-    }
+    syncAllMessageActions();
     renderTray();
     renderPanel(list);
     scheduleMapRefresh();

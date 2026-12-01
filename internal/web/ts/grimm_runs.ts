@@ -2,6 +2,7 @@
 // State comes from the Grimm SSE stream's `workflow_runs` event (rows of grimm_workflow_run_status).
 // All human decisions use browser-session-only JSON routes:
 // - Approve & Deny (with reason): POST /api/workflow-proposals/{id}/approve|reject
+// - Approve all (a group of plain pending proposals): POST /api/workflow-proposals/approve-batch
 // - Edit proposal (brief/summary/repo/host): PUT /api/grimm/sessions/{id}/workflow-requests/{pid}
 // - Dismiss Grimm prefill: POST /api/grimm/sessions/{id}/workflow-prefills/{prefillId}/dismiss
 // - Answer clarification / Approve sign-off / Send back: POST /api/workflow-runs/{run_id}/reply
@@ -12,6 +13,7 @@
 import { querySQLRows } from "./api/client";
 import {
   approveDevboxProposal,
+  approveWorkflowProposalsBatch,
   decideGrimmRunLink,
   decideWorkflowProposal,
   denyDevboxProposal,
@@ -1241,23 +1243,215 @@ function trayShowsProposal(proposalId: string | undefined): boolean {
   return !!(r && isNeedsYou(r));
 }
 
+// ---------- Approve all ----------
+// A Grimm message (or the expanded Needs you tray) holding two or more plain pending proposals
+// shows one "Approve all (N)" bar: a two-step inline confirm, then one batch call that approves
+// each on its own (POST /api/workflow-proposals/approve-batch). Anything that deserves a look of
+// its own stays out and is counted as needing individual review: sign-offs, asks, secrets, steer
+// requests, proposals with secret slots or an unapplied Grimm suggestion, and any with an edit or
+// deny form open or another action in flight.
+
+interface BatchState {
+  confirm: boolean;
+  running: boolean;
+  ids: string[];   // the proposals sent, frozen while running
+  result: string;  // the last run's summary
+  failed: boolean;
+}
+
+const batchState = new Map<string, BatchState>(); // bar scope ("msg:<id>" or "tray") -> state
+const batchBusy = new Set<string>();              // proposal ids an Approve all is approving
+
+function formOpenFor(pid: string): boolean {
+  for (const m of [editState, denyState] as Map<string, { open?: boolean }>[]) {
+    for (const [k, st] of m) {
+      if (st && st.open && (k === pid || k.endsWith(":" + pid))) return true;
+    }
+  }
+  return false;
+}
+
+// batchEligible: a pending proposal that one click may approve with others.
+function batchEligible(r: GrimmWorkflowItem): boolean {
+  const pid = r.proposal_id || "";
+  if (!pid || r.run_id || r.proposal_status !== "pending" || isSteerPending(r) || isReleased(r)) return false;
+  if (r.proposal_prefill && r.proposal_prefill.id) return false;
+  if (Number(r.secret_slot_count || 0) > 0) return false;
+  if (busyState.get(pid) && !batchBusy.has(pid)) return false;
+  return !formOpenFor(pid);
+}
+
+function plural(n: number, one: string, many: string): string {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+// batchGroup splits items waiting on Zach into those one click may approve and the rest.
+function batchGroup(items: GrimmWorkflowItem[]): { eligible: GrimmWorkflowItem[]; individual: number } {
+  const eligible: GrimmWorkflowItem[] = [];
+  let individual = 0;
+  for (const r of items) {
+    if (!isNeedsYou(r)) continue;
+    if (batchEligible(r)) eligible.push(r);
+    else individual++;
+  }
+  return { eligible, individual };
+}
+
+// renderBatchBar is the bar's HTML for scope, or "" when there is no group and no result to show.
+function renderBatchBar(scope: string, items: GrimmWorkflowItem[], opts: { reviewLink: boolean }): string {
+  const st = batchState.get(scope);
+  const { eligible, individual } = batchGroup(items);
+  const running = !!(st && st.running);
+  const ids = running && st ? st.ids : eligible.map((r) => r.proposal_id || "");
+  const n = ids.length;
+  if (n < 2 && !running && !(st && st.result)) return "";
+  let list = "";
+  let actions = "";
+  if (n >= 2 || running) {
+    const rows = ids.map((id) => runsByProposal.get(id)).filter((r): r is GrimmWorkflowItem => !!r);
+    list = `<ul class="gw-batch-list">${rows.map((r) => `<li data-batch-id="${esc(r.proposal_id || "")}"><code class="gw-inline-id">${esc((r.proposal_id || "").slice(0, 8))}</code> <span class="gw-batch-item">${esc(r.summary || r.workflow_name || "Proposal")}</span></li>`).join("")}</ul>`;
+    const note = individual && !running ? `<span class="gw-batch-note">${esc(plural(individual, "needs individual review", "need individual review"))}</span>` : "";
+    let buttons: string;
+    if (running) {
+      buttons = `<button type="button" class="btn primary gw-batch-btn" disabled>Approving ${n}…</button>`;
+    } else if (st && st.confirm) {
+      buttons = `<button type="button" class="btn primary gw-batch-btn gw-batch-confirm">Confirm: approve ${n}</button>
+        <button type="button" class="btn ghost gw-batch-cancel">Cancel</button>`;
+    } else {
+      buttons = `<button type="button" class="btn primary gw-batch-btn gw-batch-approve">Approve all (${n})</button>`;
+    }
+    actions = `<div class="gw-batch-actions">${buttons}${note}${opts.reviewLink ? `<a class="gw-batch-review" href="#g-needs-tray">Review in Needs you</a>` : ""}</div>`;
+  }
+  const result = st && st.result && !running
+    ? `<div class="gw-batch-result${st.failed ? " gw-err" : ""}" role="status">${esc(st.result)}</div>`
+    : "";
+  const head = n >= 2 || running ? `<div class="gw-batch-head">${esc(plural(n, "proposal", "proposals"))} ready to approve together</div>` : "";
+  return `<div class="gw-batch" data-batch-scope="${esc(scope)}">${head}${list}${actions}${result}</div>`;
+}
+
+// summarizeBatch reads the batch's results: a proposal that was already approved counts as approved.
+function summarizeBatch(results: { id: string; status: string; message?: string }[]): { text: string; failed: boolean } {
+  let approved = 0;
+  const failures: string[] = [];
+  for (const res of results) {
+    const msg = res.message || "";
+    if (res.status === "approved" || (res.status === "conflict" && /^proposal is (applied|approved)\b/.test(msg))) {
+      approved++;
+      continue;
+    }
+    const r = runsByProposal.get(res.id);
+    const name = (r && r.summary) || res.id.slice(0, 8);
+    failures.push(`${name}: ${msg || res.status.replace(/_/g, " ")}`);
+  }
+  let text = `${approved} approved`;
+  if (failures.length) text += ` · ${failures.length} failed: ${failures.join("; ")}`;
+  return { text, failed: failures.length > 0 };
+}
+
+function openNeedsYou(): void {
+  const tab = isPhoneViewport() ? document.querySelector<HTMLElement>('#g-tabs [data-tab="needs"]') : null;
+  if (tab) {
+    tab.click();
+    return;
+  }
+  trayUserToggled = true;
+  trayCollapsed = false;
+  renderTray();
+  const trayEl = document.getElementById("g-needs-tray");
+  if (trayEl && typeof trayEl.scrollIntoView === "function") trayEl.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
+// rerenderBatchViews redraws every place an Approve all bar or a busy proposal shows.
+function rerenderBatchViews(): void {
+  syncAllMessageActions();
+  renderTray();
+}
+
+function wireBatchBar(container: Element | null, scope: string): void {
+  const bar = container ? container.querySelector(`.gw-batch[data-batch-scope="${CSS.escape(scope)}"]`) : null;
+  if (!bar) return;
+  const ids = (): string[] => {
+    const out: string[] = [];
+    for (const li of bar.querySelectorAll<HTMLElement>(".gw-batch-list [data-batch-id]")) {
+      const r = runsByProposal.get(li.dataset.batchId || "");
+      if (r && r.proposal_id && batchEligible(r)) out.push(r.proposal_id);
+    }
+    return out;
+  };
+  bar.querySelector(".gw-batch-approve")?.addEventListener("click", () => {
+    batchState.set(scope, { confirm: true, running: false, ids: [], result: "", failed: false });
+    rerenderBatchViews();
+  });
+  bar.querySelector(".gw-batch-cancel")?.addEventListener("click", () => {
+    batchState.delete(scope);
+    rerenderBatchViews();
+  });
+  bar.querySelector(".gw-batch-review")?.addEventListener("click", (ev) => {
+    ev.preventDefault();
+    openNeedsYou();
+  });
+  bar.querySelector(".gw-batch-confirm")?.addEventListener("click", async () => {
+    const sent = ids();
+    if (sent.length < 2) {
+      batchState.delete(scope);
+      rerenderBatchViews();
+      return;
+    }
+    batchState.set(scope, { confirm: false, running: true, ids: sent, result: "", failed: false });
+    for (const id of sent) {
+      batchBusy.add(id);
+      busyState.set(id, "Approving…");
+    }
+    rerenderBatchViews();
+    let summary: { text: string; failed: boolean };
+    try {
+      const res = await approveWorkflowProposalsBatch(sent);
+      summary = summarizeBatch(res.results || []);
+    } catch (e) {
+      summary = { text: `Approve all failed: ${errMsg(e)}`, failed: true };
+    }
+    for (const id of sent) {
+      batchBusy.delete(id);
+      busyState.delete(id);
+    }
+    batchState.set(scope, { confirm: false, running: false, ids: [], result: summary.text, failed: summary.failed });
+    rerenderBatchViews();
+  });
+}
+
+function syncAllMessageActions(): void {
+  const msgNodes = typeof document.querySelectorAll === "function"
+    ? document.querySelectorAll<HTMLElement>(".g-msg.grimm[data-id]")
+    : [];
+  for (const msgNode of msgNodes) {
+    const id = msgNode.dataset.id || "";
+    if (!id || !msgTextById.has(id)) continue;
+    syncMessageActions(msgNode, msgTextById.get(id), id);
+  }
+}
+
 function syncMessageActions(msgNode: HTMLElement | null, text?: string, itemId?: string): void {
   if (!msgNode) return;
   if (itemId) msgTextById.set(itemId, text || "");
   const slot = msgNode.querySelector<HTMLElement>(".gw-msg-actions");
   if (!slot) return;
   const idPart = itemId || msgNode.dataset.id || "msg";
+  const all = resolveMessagePendingEntries(text || "", idPart);
+  // The group's Approve all bar shows under the message even though each card is in the tray.
+  const batchScope = `msg:${idPart}`;
+  const barHTML = isSessionArchived() ? "" : renderBatchBar(batchScope, all.map((e) => e.r), { reviewLink: !!document.getElementById("g-needs-tray") });
   // De-duplicate against #g-needs-tray: each pending action shows once in the always-reachable dock.
-  const entries = resolveMessagePendingEntries(text || "", idPart).filter((e) => !trayShowsProposal(e.r.proposal_id));
-  if (!entries.length || isSessionArchived()) {
+  const entries = all.filter((e) => !trayShowsProposal(e.r.proposal_id));
+  if ((!entries.length && !barHTML) || isSessionArchived()) {
     slot.innerHTML = "";
     slot.hidden = true;
     return;
   }
   const activeKeys = new Set(entries.map((e) => itemKey(e.r)));
   if (isEditingActiveItemInside(slot, activeKeys)) return;
-  slot.innerHTML = entries.map((e) => renderInlineItemHTML(e.r, `msg:${idPart}:${itemKey(e.r)}`, { compact: true, note: e.note })).join("");
+  slot.innerHTML = barHTML + entries.map((e) => renderInlineItemHTML(e.r, `msg:${idPart}:${itemKey(e.r)}`, { compact: true, note: e.note })).join("");
   slot.hidden = false;
+  wireBatchBar(slot, batchScope);
   for (const e of entries) {
     const scopeKey = `msg:${idPart}:${itemKey(e.r)}`;
     const card = slot.querySelector(`[data-scope-key="${CSS.escape(scopeKey)}"]`);
@@ -1395,6 +1589,8 @@ function renderTray(): void {
   const collapsed = needsTabOpen() ? false : trayUserToggled ? trayCollapsed : isPhoneViewport();
   trayEl.hidden = false;
   trayEl.classList.toggle("is-collapsed", collapsed);
+  // Expanded, the tray offers Approve all for its plain pending proposals; collapsed, it stays a bar.
+  const trayBatch = collapsed ? "" : renderBatchBar("tray", items, { reviewLink: false });
   trayEl.innerHTML = `<div class="gw-tray-head">
       <button type="button" class="gw-tray-toggle" aria-expanded="${collapsed ? "false" : "true"}">
         <span class="gw-tray-dot" aria-hidden="true"></span>
@@ -1402,6 +1598,7 @@ function renderTray(): void {
         <span class="gw-tray-summary">${esc(parts.join(" · "))}</span>
         <span class="gw-tray-caret" aria-hidden="true">${collapsed ? "▸" : "▾"}</span>
       </button>
+      ${trayBatch}
     </div>
     <div class="gw-tray-body"${collapsed ? " hidden" : ""}>
       ${pendingDevboxes.map((p) => renderDevboxCardHTML(p, `tray:devbox:${p.id}`, true)).join("")}
@@ -1417,6 +1614,7 @@ function renderTray(): void {
     });
   }
   if (!collapsed) {
+    wireBatchBar(trayEl, "tray");
     for (const p of pendingDevboxes) {
       const scopeKey = `tray:devbox:${p.id}`;
       const itemNode = trayEl.querySelector<HTMLElement>(`[data-scope-key="${CSS.escape(scopeKey)}"]`);
@@ -1752,14 +1950,7 @@ function update(items?: GrimmWorkflowItem[] | null): void {
       populateAttachCard(attachNode, attachItemsByKey.get(key), r);
     }
   }
-  const msgNodes = typeof document.querySelectorAll === "function"
-    ? document.querySelectorAll<HTMLElement>(".g-msg.grimm[data-id]")
-    : [];
-  for (const msgNode of msgNodes) {
-    const id = msgNode.dataset.id || "";
-    if (!id || !msgTextById.has(id)) continue;
-    syncMessageActions(msgNode, msgTextById.get(id), id);
-  }
+  syncAllMessageActions();
   renderTray();
   renderPanel(list);
   scheduleMapRefresh();

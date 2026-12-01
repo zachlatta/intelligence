@@ -49,15 +49,17 @@ describe("grimm_runs.js cross-session items", () => {
       api.syncMessageActions(msgNode, "Attached three external items for you.", "t1.1");
 
       expect(slot.hidden).toBe(false);
-      // Pending proposals show once, in the Needs you tray; the inline slot defers to it.
-      expect(slot.innerHTML).not.toContain(extProp.proposal_id);
-      expect(slot.innerHTML).not.toContain(defProp.proposal_id);
+      // Pending proposals' cards show once, in the Needs you tray; the inline slot defers to it
+      // and offers only the group's Approve all.
+      expect(slot.innerHTML).not.toContain(`data-scope-key="msg:t1.1:${extProp.proposal_id}"`);
+      expect(slot.innerHTML).not.toContain(`data-scope-key="msg:t1.1:${defProp.proposal_id}"`);
+      expect(slot.querySelector(".gw-batch-approve")?.textContent).toBe("Approve all (2)");
       expect(tray.innerHTML).toContain("Approve &amp; start");
       expect(slot.innerHTML).toContain("Approve sign-off"); // a direct run without proposal_id
       expect(slot.innerHTML).toContain("Ship it"); // its ask_prefill
 
       // A non-run workflow definition proposal shows Approve and Deny, without Edit.
-      const defCardStart = tray.innerHTML.indexOf(defProp.proposal_id);
+      const defCardStart = tray.innerHTML.indexOf(`data-scope-key="tray:${defProp.proposal_id}"`);
       expect(defCardStart).toBeGreaterThanOrEqual(0);
       const defRest = tray.innerHTML.slice(defCardStart);
       const nextCard = [extProp.proposal_id, directRun.run_id].map((id) => defRest.indexOf(id, 1)).filter((i) => i > 0);
@@ -210,6 +212,124 @@ describe("grimm_runs.js cross-session items", () => {
       expect(actionsSlot.hidden).toBe(true);
       expect(attSignNode.className).toContain("gw-st-muted");
       expect(attSignNode.innerHTML).not.toContain("Approve sign-off");
+    } finally {
+      await dom.cleanup();
+    }
+  });
+
+  test("batch approve: one click approves a message's group of plain pending proposals", async () => {
+    type Fetched = { url: string; method: string; body: unknown };
+    const calls: Fetched[] = [];
+    let answer: (v: unknown) => void = () => {};
+    const fetch = async (url: string, init?: RequestInit) => {
+      calls.push({ url, method: String(init?.method ?? "GET"), body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      if (url !== "/api/workflow-proposals/approve-batch") {
+        return { ok: true, status: 200, json: async () => ({ rows: [] }), text: async () => JSON.stringify({ rows: [] }) };
+      }
+      const results = await new Promise((resolve) => { answer = resolve; });
+      return { ok: true, status: 200, text: async () => JSON.stringify({ results }) };
+    };
+    const { dom, api } = loadGrimmRuns(
+      `<body><div id="grimm" data-session="sess-1"></div><section id="g-needs-tray" class="gw-tray" hidden></section>
+        <div class="g-msg grimm" data-id="t2.1"><div class="gw-msg-actions" hidden></div></div></body>`,
+      { grimmMd: (t) => "<p>" + t + "</p>", fetch },
+    );
+    try {
+      const tray = dom.document.getElementById("g-needs-tray") as unknown as HTMLElement;
+      const msgNode = dom.document.querySelector(".g-msg") as unknown as HTMLElement;
+      const slot = msgNode.querySelector(".gw-msg-actions") as unknown as HTMLElement;
+      const prop = (n: number, extra: object = {}) => ({
+        item_key: `${n}${n}${n}${n}aaaa-1111-4111-8111-11111111111${n}`, proposal_id: `${n}${n}${n}${n}aaaa-1111-4111-8111-11111111111${n}`,
+        proposal_operation: "run", workflow_name: "Factory Task", host: "host-1", summary: `Task ${n}`, input: `Do task ${n}`,
+        proposal_status: "pending", run_id: null, run_status: "", secret_slot_count: 0, created_at: `2026-11-29T01:0${n}:00Z`, ...extra,
+      });
+      const p1 = prop(1), p2 = prop(2), p3 = prop(3);
+      const withPrefill = prop(4, { proposal_prefill: { id: "pf-4", summary: "Better title", recommendation: "edit", note: "Tighten it" } });
+      const withSecrets = prop(5, { secret_slot_count: 1 });
+      const signoff = {
+        item_key: "66666666-aaaa-4aaa-8aaa-aaaaaaaaaaaa", proposal_id: "66666666-aaaa-4aaa-8aaa-aaaaaaaaaaaa", proposal_status: "applied",
+        workflow_name: "Factory Task", run_id: "66666666-3333-4333-8333-333333333333", run_status: "waiting", ask_kind: "signoff",
+        require_human_signoff: true, step_kind: "signoff", run_note: "Ready to ship?", created_at: "2026-11-29T01:09:00Z",
+      };
+      const rows = (...items: object[]) => items as unknown as GrimmWorkflowItem[];
+      const all = [p1, p2, p3, withPrefill, withSecrets, signoff];
+      api.update(rows(...all));
+      api.setMessageAttachments("t2.1", all.map((r) => ({ itemKey: r.item_key, proposalId: r.proposal_id, note: "" })));
+      api.syncMessageActions(msgNode, "Six things for you.", "t2.1");
+
+      // The message shows the group bar; the cards themselves stay in the tray only.
+      expect(slot.hidden).toBe(false);
+      const bar = () => slot.querySelector(".gw-batch") as unknown as HTMLElement;
+      expect(bar()).toBeTruthy();
+      expect(bar().textContent).toContain("Approve all (3)");
+      expect(bar().textContent).toContain("3 need individual review");
+      for (const r of [p1, p2, p3]) expect(bar().innerHTML).toContain(r.summary);
+      expect(bar().innerHTML).not.toContain(withPrefill.summary);
+      expect(bar().textContent).toContain("Review in Needs you");
+      expect(slot.innerHTML).not.toContain('data-scope-key="msg:');
+      const btn = bar().querySelector(".gw-batch-approve") as unknown as HTMLButtonElement;
+      expect(btn.className).toContain("gw-batch-btn");
+      // The expanded tray offers the same group approval.
+      expect(tray.querySelector(".gw-tray-head .gw-batch")?.textContent).toContain("Approve all (3)");
+
+      // An open deny form takes its proposal out of the group.
+      (tray.querySelector(`.gw-tray-item[data-item-key="${p3.item_key}"] .gw-reject`) as unknown as HTMLButtonElement).click();
+      api.syncMessageActions(msgNode, "Six things for you.", "t2.1");
+      expect(bar().textContent).toContain("Approve all (2)");
+      expect(bar().textContent).toContain("4 need individual review");
+      (tray.querySelector(`.gw-tray-item[data-item-key="${p3.item_key}"] .gw-cancel-deny`) as unknown as HTMLButtonElement).click();
+      api.syncMessageActions(msgNode, "Six things for you.", "t2.1");
+      expect(bar().textContent).toContain("Approve all (3)");
+
+      // Two steps, inline: the first click asks to confirm, Cancel goes back, nothing is sent.
+      (bar().querySelector(".gw-batch-approve") as unknown as HTMLButtonElement).click();
+      expect(bar().querySelector(".gw-batch-confirm")?.textContent).toContain("Confirm: approve 3");
+      (bar().querySelector(".gw-batch-cancel") as unknown as HTMLButtonElement).click();
+      expect(bar().querySelector(".gw-batch-confirm")).toBeNull();
+      expect(calls.filter((c) => c.url.includes("approve-batch"))).toEqual([]);
+
+      (bar().querySelector(".gw-batch-approve") as unknown as HTMLButtonElement).click();
+      (bar().querySelector(".gw-batch-confirm") as unknown as HTMLButtonElement).click();
+      await new Promise((r) => setTimeout(r, 0));
+      expect(calls.filter((c) => c.url.includes("approve-batch"))).toEqual([
+        { url: "/api/workflow-proposals/approve-batch", method: "POST", body: { ids: [p1.proposal_id, p2.proposal_id, p3.proposal_id] } },
+      ]);
+      // While it runs, the included proposals are busy everywhere.
+      expect(bar().textContent).toContain("Approving 3…");
+      expect((tray.querySelector(`.gw-tray-item[data-item-key="${p1.item_key}"] .gw-approve`) as unknown as HTMLButtonElement).disabled).toBe(true);
+      expect((tray.querySelector(`.gw-tray-item[data-item-key="${withPrefill.item_key}"] .gw-approve`) as unknown as HTMLButtonElement).disabled).toBe(false);
+
+      answer([
+        { id: p1.proposal_id, status: "approved" },
+        { id: p2.proposal_id, status: "conflict", message: "proposal is applied" },
+        { id: p3.proposal_id, status: "error", message: "host-1 is not connected" },
+      ]);
+      await new Promise((r) => setTimeout(r, 0));
+      await new Promise((r) => setTimeout(r, 0));
+      expect(bar().textContent).toContain("2 approved · 1 failed: Task 3: host-1 is not connected");
+      expect((tray.querySelector(`.gw-tray-item[data-item-key="${p1.item_key}"] .gw-approve`) as unknown as HTMLButtonElement).disabled).toBe(false);
+
+      // The stream's update recomputes the group: one plain proposal left is no group.
+      api.update(rows({ ...p1, proposal_status: "applied", run_id: "r1", run_status: "queued" }, { ...p2, proposal_status: "applied" }, p3, withPrefill, withSecrets, signoff));
+      expect(bar().textContent).toContain("2 approved · 1 failed");
+      expect(bar().querySelector(".gw-batch-approve")).toBeNull();
+      expect(tray.querySelector(".gw-tray-head .gw-batch")).toBeNull();
+
+      // All approved reads as one count.
+      const q1 = prop(7), q2 = prop(8);
+      api.update(rows(q1, q2));
+      api.setMessageAttachments("t2.1", [q1, q2].map((r) => ({ itemKey: r.item_key, proposalId: r.proposal_id, note: "" })));
+      api.syncMessageActions(msgNode, "Two more.", "t2.1");
+      expect(bar().textContent).toContain("Approve all (2)");
+      expect(bar().textContent).not.toContain("individual review");
+      (bar().querySelector(".gw-batch-approve") as unknown as HTMLButtonElement).click();
+      (bar().querySelector(".gw-batch-confirm") as unknown as HTMLButtonElement).click();
+      await new Promise((r) => setTimeout(r, 0));
+      answer([{ id: q1.proposal_id, status: "approved" }, { id: q2.proposal_id, status: "approved" }]);
+      await new Promise((r) => setTimeout(r, 0));
+      await new Promise((r) => setTimeout(r, 0));
+      expect(bar().textContent).toContain("2 approved");
+      expect(bar().textContent).not.toContain("failed");
     } finally {
       await dom.cleanup();
     }
