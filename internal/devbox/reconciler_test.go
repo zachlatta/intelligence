@@ -1203,3 +1203,58 @@ func TestReconcilePromotesProvisioningOnceTheHostConnects(t *testing.T) {
 		t.Fatalf("state = %s ready_at = %v once the host connected, want ready at %v", state, readyAt, now)
 	}
 }
+
+// A devbox that turns ready is one the subscription broker leases every provider to on its own;
+// its teardown, as it starts, revokes those leases and stops the leasing, so the box's next sync
+// wipes its RAM credentials before the disk is wiped.
+func TestDevboxBrokerLeasesFollowTheBox(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := context.Background()
+	now := t0
+	fp := devbox.NewFakeProvider("hetzner_auction")
+	fp.Now = func() time.Time { return now }
+	rec := &devbox.Reconciler{DB: f.d.Owner, Providers: map[string]devbox.Provider{"hetzner_auction": fp}, Now: func() time.Time { return now }}
+	spec, err := fp.Quote(ctx, 64, 6, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, err := rec.Provision(ctx, f.accountID, "devbox-lease-1", spec, devbox.ProvisionOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`UPDATE hosts SET stream_id = gen_random_uuid(), last_seen = $2, connected = true WHERE name = $1`, inst.HostName, now)
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var kind string
+	var providers []string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT kind, providers FROM broker_lease_hosts WHERE host = $1 AND account_id = $2`, inst.HostName, f.accountID).
+		Scan(&kind, &providers); err != nil || kind != "devbox" || len(providers) != 3 {
+		t.Fatalf("ready devbox lease host %q %v %v", kind, providers, err)
+	}
+	// a lease the broker issued it
+	var login string
+	if err := f.d.Owner.QueryRow(ctx, `INSERT INTO broker_provider_logins (account_id, provider, login, sealed, access_expires_at, enrolled_at, updated_at)
+		VALUES ($1, 'claude', 'a@example.com', '\x00', $2, $2, $2) RETURNING id::text`, f.accountID, now).Scan(&login); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`INSERT INTO devbox_credential_leases (account_id, host, login_id, provider, login, slot, issued_at, expires_at)
+		VALUES ($1, $2, $3, 'claude', 'a@example.com', 1, $4, $5)`, f.accountID, inst.HostName, login, now, now.Add(24*time.Hour))
+	// past its hard lifetime: teardown starts
+	now = now.Add(9 * time.Hour)
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rec.WaitJobs()
+	var live, hosts int
+	var reason string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FILTER (WHERE revoked_at IS NULL), max(revoke_reason) FROM devbox_credential_leases WHERE host = $1`, inst.HostName).
+		Scan(&live, &reason); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM broker_lease_hosts WHERE host = $1`, inst.HostName).Scan(&hosts)
+	if live != 0 || reason != "teardown" || hosts != 0 {
+		t.Fatalf("after teardown: %d live leases (%q), %d lease hosts", live, reason, hosts)
+	}
+}
