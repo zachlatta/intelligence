@@ -46,13 +46,15 @@ type Capability struct {
 
 // Meta is the on-disk record for an active sandbox on the host.
 type Meta struct {
-	SessionID     string    `json:"sessionId"`
-	ContainerName string    `json:"containerName"`
-	ContainerID   string    `json:"containerId"`
-	Image         string    `json:"image"`
-	WorkDir       string    `json:"workDir"`
-	GitCommonDir  string    `json:"gitCommonDir,omitempty"`
-	CreatedAt     time.Time `json:"createdAt"`
+	SessionID     string `json:"sessionId"`
+	ContainerName string `json:"containerName"`
+	ContainerID   string `json:"containerId"`
+	Image         string `json:"image"`
+	WorkDir       string `json:"workDir"`
+	GitCommonDir  string `json:"gitCommonDir,omitempty"`
+	// CredentialsDir is the host's broker lease directory, mounted at the same path ("" if none)
+	CredentialsDir string    `json:"credentialsDir,omitempty"`
+	CreatedAt      time.Time `json:"createdAt"`
 }
 
 // CreateOpts configures a new per-session sandbox container.
@@ -113,8 +115,11 @@ type Manager struct {
 	DefaultImage    string // default DefaultImage
 	AuthProxyURL    string // optional host credential proxy URL (ANTHROPIC_BASE_URL)
 	IntelligenceBin string // optional path to host intelligence binary to bind-mount at /usr/local/bin/intelligence
-	Runner          Runner // default osRunner{}
-	Now             func() time.Time
+	// CredentialsDir is the host's RAM directory of broker-leased logins: a new sandbox mounts it at
+	// the same path, so an agent bound to a login reads its lease there.
+	CredentialsDir string
+	Runner         Runner // default osRunner{}
+	Now            func() time.Time
 }
 
 func (m *Manager) runner() Runner {
@@ -363,11 +368,15 @@ func (m *Manager) Create(ctx context.Context, opts CreateOpts) (Meta, error) {
 	gitCommon := FindGitCommonDir(workDir)
 
 	var containerID string
+	credsMounted := "" // the lease directory the container mounts
 	// Idempotency: reuse if container already exists (start it if stopped).
 	if out, err := m.runner().Run(ctx, "docker", "inspect", "--format", "{{.Id}} {{.State.Running}}", name); err == nil {
 		fields := strings.Fields(strings.TrimSpace(string(out)))
 		if len(fields) >= 2 {
 			containerID = fields[0]
+			if old, err := m.readMeta(opts.SessionID); err == nil {
+				credsMounted = old.CredentialsDir
+			}
 			if fields[1] != "true" {
 				if sout, serr := m.runner().Run(ctx, "docker", "start", name); serr != nil {
 					return Meta{}, fmt.Errorf("start existing sandbox %s: %s: %w", name, strings.TrimSpace(string(sout)), serr)
@@ -415,6 +424,12 @@ func (m *Manager) Create(ctx context.Context, opts CreateOpts) (Meta, error) {
 				args = append(args, "-v", intelCfg+":"+intelCfg+":ro")
 			}
 		}
+		if m.CredentialsDir != "" {
+			if st, err := os.Lstat(m.CredentialsDir); err == nil && st.IsDir() {
+				args = append(args, "-v", m.CredentialsDir+":"+m.CredentialsDir+":rw")
+				credsMounted = m.CredentialsDir
+			}
+		}
 		if strings.TrimSpace(m.AuthProxyURL) != "" {
 			args = append(args,
 				"-e", "ANTHROPIC_BASE_URL="+strings.TrimSpace(m.AuthProxyURL),
@@ -442,13 +457,14 @@ func (m *Manager) Create(ctx context.Context, opts CreateOpts) (Meta, error) {
 	}
 
 	meta := Meta{
-		SessionID:     opts.SessionID,
-		ContainerName: name,
-		ContainerID:   containerID,
-		Image:         image,
-		WorkDir:       workDir,
-		GitCommonDir:  gitCommon,
-		CreatedAt:     m.now().UTC(),
+		SessionID:      opts.SessionID,
+		ContainerName:  name,
+		ContainerID:    containerID,
+		Image:          image,
+		WorkDir:        workDir,
+		GitCommonDir:   gitCommon,
+		CredentialsDir: credsMounted,
+		CreatedAt:      m.now().UTC(),
 	}
 	if err := m.writeMeta(meta); err != nil {
 		return Meta{}, err
@@ -565,14 +581,17 @@ func (m *Manager) readMeta(sessionID string) (Meta, error) {
 
 // forwardEnvExact are environment variables safe to forward into a sandboxed provider CLI.
 var forwardEnvExact = map[string]bool{
-	"PASEO_AGENT_ID":  true,
-	"TERM":            true,
-	"COLORTERM":       true,
-	"NO_COLOR":        true,
-	"FORCE_COLOR":     true,
-	"LANG":            true,
-	"LC_ALL":          true,
-	"ANTHROPIC_MODEL": true,
+	"PASEO_AGENT_ID": true,
+	// a broker login's credential directory (a path; the sandbox mounts the lease directory)
+	"CLAUDE_SECURESTORAGE_CONFIG_DIR": true,
+	"CODEX_HOME":                      true,
+	"TERM":                            true,
+	"COLORTERM":                       true,
+	"NO_COLOR":                        true,
+	"FORCE_COLOR":                     true,
+	"LANG":                            true,
+	"LC_ALL":                          true,
+	"ANTHROPIC_MODEL":                 true,
 }
 
 func shouldForwardEnv(key string) bool {
@@ -599,6 +618,9 @@ func (m *Manager) Exec(ctx context.Context, cwd, binary string, args, env []stri
 				return 1, fmt.Errorf("restart stopped sandbox %s: %s: %w", meta.ContainerName, strings.TrimSpace(string(sout)), serr)
 			}
 		}
+	}
+	if err := checkCredentialsMounted(meta, env); err != nil {
+		return 1, err
 	}
 	dockerArgs := []string{"exec", "-i", "-w", filepath.Clean(cwd)}
 	for _, kv := range env {

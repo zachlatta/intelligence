@@ -665,6 +665,9 @@ func runHost(ctx context.Context) error {
 		DefaultImage:    os.Getenv("HOST_SANDBOX_IMAGE"),
 		AuthProxyURL:    os.Getenv("HOST_SANDBOX_ANTHROPIC_BASE_URL"),
 	}
+	if b.Watcher.Credentials != nil {
+		b.Sandbox.CredentialsDir = b.Watcher.Credentials.Path // each new sandbox mounts the leased logins
+	}
 	log.Printf("intelligence host %s streaming as %s to %s (self-update %v)", v, c.Name, c.Server, b.Update != nil)
 	return b.Run(ctx)
 }

@@ -79,13 +79,25 @@ func cliExec(ctx context.Context, mgr *Manager, args []string, stdin io.Reader, 
 		return 1
 	}
 	binary, binArgs := args[0], args[1:]
+	// an agent bound to a broker login: wait out the boot race for its lease, fail loudly if it
+	// never comes, and drop anything that would run it on another credential
+	env, err := PrepareCredentials(os.Environ(), LeaseWait)
+	if err != nil {
+		fmt.Fprintf(stderr, "sandbox exec: %v\n", err)
+		return 1
+	}
+	for _, k := range OverrideEnv {
+		if envValue(env, k) == "" {
+			_ = os.Unsetenv(k) // the host path runs with this process's environment
+		}
+	}
 	// Fast path: when cwd is not in a sandbox, execve directly into the host binary with zero overhead.
 	if _, ok, err := mgr.LookupByCwd(cwd); err == nil && !ok {
 		if path, lerr := exec.LookPath(binary); lerr == nil {
-			_ = syscall.Exec(path, append([]string{binary}, binArgs...), os.Environ())
+			_ = syscall.Exec(path, append([]string{binary}, binArgs...), env)
 		}
 	}
-	code, err := mgr.Exec(ctx, cwd, binary, binArgs, os.Environ(), stdin, stdout, stderr)
+	code, err := mgr.Exec(ctx, cwd, binary, binArgs, env, stdin, stdout, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "sandbox exec: %v\n", err)
 	}
