@@ -52,6 +52,8 @@ RUN set -eu; \
 
 # alpine, not distroless: Coolify's health check runs through /bin/sh and wget in the container
 FROM alpine:3
+# Patch the base's OS packages: alpine images lag Alpine's security fixes (OpenSSL CVE-2026-124709, CVE-2026-107494).
+RUN apk upgrade --no-cache
 RUN adduser -D -H -u 65532 app
 COPY --from=test /tests-passed /usr/local/share/intelligence/tests-passed
 COPY --from=build /out/host /usr/local/share/intelligence/host
