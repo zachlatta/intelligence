@@ -505,7 +505,7 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 	case "ctl devbox":
 		c.Verb = verb
 		if len(pos) == 0 {
-			pos = []string{"propose"}
+			return c, errors.New("devbox propose")
 		}
 		switch pos[0] {
 		case "propose":

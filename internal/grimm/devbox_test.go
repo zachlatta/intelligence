@@ -50,9 +50,9 @@ func TestParseCLIDevbox(t *testing.T) {
 	if err != nil || c.Verb != "devbox" || len(c.Args) != 1 || c.Args[0] != "propose" {
 		t.Fatalf("propose = %+v, %v", c, err)
 	}
-	c, err = ParseCLI([]string{"ctl", "devbox"}, nil)
-	if err != nil || c.Verb != "devbox" || len(c.Args) != 1 || c.Args[0] != "propose" {
-		t.Fatalf("bare devbox = %+v, %v, want propose", c, err)
+	// Proposing quotes a provider and posts a card: never the default of a bare `ctl devbox`.
+	if _, err := ParseCLI([]string{"ctl", "devbox"}, nil); err == nil {
+		t.Fatal("bare ctl devbox parsed, want an error naming propose")
 	}
 	for _, verb := range []string{"approve", "deny"} {
 		c, err = ParseCLI([]string{"ctl", "devbox", verb, "abc"}, nil)
@@ -117,6 +117,8 @@ func TestDevboxProposeIsManagerOnlyAndHumanApproves(t *testing.T) {
 	if _, err := r.as("stranger", Call{Verb: "devbox", Args: []string{"propose"}}); err == nil {
 		t.Fatal("an agent outside any session proposed a devbox")
 	}
+	_, err = r.as("mgr", Call{Verb: "devbox"})
+	wantStatus(t, err, 400, "devbox propose")
 	if len(fake.calls) != 1 {
 		t.Fatalf("Propose calls = %d, want 1", len(fake.calls))
 	}

@@ -21,7 +21,7 @@ type DevboxProposer interface {
 // devboxCall runs `ctl devbox`: the manager may propose a burst devbox for its session; approving
 // and denying one is the human's alone, in the browser.
 func (s *Service) devboxCall(ctx context.Context, account int64, host, agent string, c Call) (string, error) {
-	action := "propose"
+	action := ""
 	if len(c.Args) > 0 {
 		action = c.Args[0]
 	}
@@ -63,8 +63,7 @@ func devboxError(err error) error {
 		return conflict("%v: the human approves or denies it on its card in the browser", err)
 	case errors.Is(err, devbox.ErrMaxActiveBoxes),
 		errors.Is(err, devbox.ErrMonthlyBudgetExceeded),
-		errors.Is(err, devbox.ErrBoxSpendCapExceeded),
-		errors.Is(err, devbox.ErrInvalidCaps):
+		errors.Is(err, devbox.ErrBoxSpendCapExceeded):
 		return conflict("%v", err)
 	}
 	return err
