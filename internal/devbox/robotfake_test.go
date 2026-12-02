@@ -506,7 +506,12 @@ type fakeBox struct {
 	// notPrompting: cryptroot-unlock's stderr for each early attempt that reaches dropbear before
 	// cryptsetup asks for the passphrase (it exits 1 with these)
 	notPrompting []string
+	// answerLate: cryptroot-unlock's stderr for each attempt that reached the prompt and sent the
+	// passphrase but gave up waiting for cryptsetup's answer (it exits 1 with these)
+	answerLate   []string
 	refuseUnlock bool // cryptroot-unlock rejects every passphrase
+	// refuseStderr replaces cryptroot-unlock's stderr when it refuses ("" keeps "bad password")
+	refuseStderr string
 
 	installFail    bool
 	installStarted chan struct{} // closed when the installer starts, if set
@@ -735,10 +740,18 @@ func (b *fakeBox) dropbear(ip string, t devbox.SSHTarget, cmd string, stdin []by
 		b.notPrompting = b.notPrompting[1:]
 		return nil, &devbox.ExitError{Status: 1, Stderr: msg}
 	}
+	if len(b.answerLate) > 0 {
+		msg := b.answerLate[0]
+		b.answerLate = b.answerLate[1:]
+		return []byte("Please unlock disk cryptroot\n"), &devbox.ExitError{Status: 1, Stderr: msg}
+	}
 	b.unlocks++
 	if b.refuseUnlock {
-		return []byte("Please unlock disk cryptroot\n"), &devbox.ExitError{Status: 1,
-			Stderr: "cryptsetup: cryptsetup failed, bad password or options?\n"}
+		stderr := b.refuseStderr
+		if stderr == "" {
+			stderr = "cryptsetup: cryptsetup failed, bad password or options?\n"
+		}
+		return []byte("Please unlock disk cryptroot\n"), &devbox.ExitError{Status: 1, Stderr: stderr}
 	}
 	if !bytes.Equal(stdin, b.passphrase) {
 		return []byte("cryptsetup: cryptroot: bad passphrase"), &devbox.ExitError{Status: 1}
