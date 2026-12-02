@@ -95,6 +95,7 @@ type Service struct {
 	Now       func() time.Time
 	Workflows *workflow.Engine
 	Push      PushSender
+	Devbox    DevboxProposer // nil: burst devboxes are not configured on this server
 
 	// Optional overrides for manager prompt versioning (defaults to CurrentPromptVersion,
 	// ManagerPromptFingerprint and PromptUpdateSummary).

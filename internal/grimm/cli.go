@@ -64,6 +64,8 @@ A message, task or rule is the rest of the line, - for stdin, or --file PATH.
   ctl workflow move <run> --host <H|auto>
                                          move a queued run that has not started to host H (one with its repository), or to auto:
                                          wherever the queue finds room; the same run and approval, never a second one
+  ctl devbox propose                     quote a burst devbox and post its Approve/Deny card in this chat
+                                         (manager only; only the human approves or denies it, in the browser)
   bus read [--limit N] [--mine] [--unread]
                                          the shared message board (unread first, marks read)
   bus show <id>                          one bus message in full (#N from a wakeup)
@@ -500,6 +502,22 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 		default:
 			return c, errors.New("workflow catalog | request | withdraw | prefill | attach | list | status | events | peek | input | track | untrack | steer | cancel | move")
 		}
+	case "ctl devbox":
+		c.Verb = verb
+		if len(pos) == 0 {
+			pos = []string{"propose"}
+		}
+		switch pos[0] {
+		case "propose":
+			if len(pos) != 1 {
+				return c, errors.New("devbox propose takes no arguments")
+			}
+		case "approve", "deny":
+			// parsed so the server can say why not: only the human decides, in the browser
+		default:
+			return c, errors.New("devbox propose")
+		}
+		c.Args = pos
 	case "bus read":
 		c.Verb = "bus-read"
 		c.Unread = unread

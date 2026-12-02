@@ -249,6 +249,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		if a.devboxDet.Now == nil {
 			a.devboxDet.Now = cfg.Now
 		}
+		a.grimm.Devbox = a.devboxDet // set only when configured: a nil *Detector is a non-nil interface
 	}
 	if cfg.QueueLimits != nil {
 		a.wf.Limits = *cfg.QueueLimits
