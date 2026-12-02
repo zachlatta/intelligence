@@ -243,3 +243,178 @@ func TestGrimmExplicitRepoNotReportedOnHostIsRefused(t *testing.T) {
 		t.Fatalf("err = %v, want refusal naming /w/does-not-exist", err)
 	}
 }
+
+// proseRepoInput starts with a "Repo:" line whose value is prose, not a reported directory
+// (as on 2026-12-01, when such a line failed approvals and released runs).
+const proseRepoInput = "Repo: example/notes (extra prose)\n\nFix the backup job."
+
+func latestProposal(t *testing.T, r *rig, sid string) string {
+	t.Helper()
+	var propID string
+	if err := r.d.Owner.QueryRow(t.Context(), `SELECT proposal_id::text FROM grimm_workflow_run_status WHERE session_id = $1 ORDER BY created_at DESC LIMIT 1`, sid).Scan(&propID); err != nil {
+		t.Fatalf("read proposal: %v", err)
+	}
+	return propID
+}
+
+func startedRun(t *testing.T, r *rig, propID string) (id, status, repo, errText string) {
+	t.Helper()
+	if err := r.d.Owner.QueryRow(t.Context(), `SELECT r.id::text, r.status, r.repo, coalesce(r.error, '')
+		FROM workflow_proposals p JOIN workflow_runs r ON r.id = p.started_run_id WHERE p.id = $1`, propID).Scan(&id, &status, &repo, &errText); err != nil {
+		t.Fatalf("query started run: %v", err)
+	}
+	return id, status, repo, errText
+}
+
+func TestGrimmProseRepoLineIsNotStoredAndApprovalUsesFinder(t *testing.T) {
+	t.Parallel()
+	r, wf, _, sid := matchModeTwoRepoRig(t)
+	ctx := t.Context()
+	if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{
+		Verb: "workflow", Args: []string{"request"}, Workflow: "Factory Task",
+		Summary: "Prose repo line", Text: proseRepoInput,
+	}); err != nil {
+		t.Fatalf("AgentCall request: %v", err)
+	}
+	propID := latestProposal(t, r, sid)
+	var grimmRepo, propRepo string
+	if err := r.d.Owner.QueryRow(ctx, `SELECT coalesce(g.repo, ''), p.repo FROM grimm_workflow_runs g JOIN workflow_proposals p ON p.id = g.proposal_id
+		WHERE g.proposal_id = $1`, propID).Scan(&grimmRepo, &propRepo); err != nil {
+		t.Fatalf("read stored repo: %v", err)
+	}
+	if grimmRepo != "" || propRepo != "" {
+		t.Fatalf("stored repo grimm=%q proposal=%q, want both empty for an unreported Repo: line", grimmRepo, propRepo)
+	}
+	if err := wf.Decide(ctx, r.acct, propID, "approve"); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	if _, status, _, _ := startedRun(t, r, propID); status != workflow.FindingProject {
+		t.Fatalf("status = %q, want %q", status, workflow.FindingProject)
+	}
+}
+
+func TestGrimmReportedRepoLineIsStillStored(t *testing.T) {
+	t.Parallel()
+	r, _, _, sid := matchModeTwoRepoRig(t)
+	ctx := t.Context()
+	if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{
+		Verb: "workflow", Args: []string{"request"}, Workflow: "Factory Task",
+		Summary: "Reported repo line", Text: "Repo: /w/intel\n\nFix it.",
+	}); err != nil {
+		t.Fatalf("AgentCall request: %v", err)
+	}
+	propID := latestProposal(t, r, sid)
+	var grimmRepo string
+	if err := r.d.Owner.QueryRow(ctx, `SELECT coalesce(repo, '') FROM grimm_workflow_runs WHERE proposal_id = $1`, propID).Scan(&grimmRepo); err != nil {
+		t.Fatalf("read stored repo: %v", err)
+	}
+	if grimmRepo != "/w/intel" {
+		t.Fatalf("grimm repo = %q, want /w/intel", grimmRepo)
+	}
+}
+
+func TestGrimmStoredProseRepoIsNotPromotedOnApproval(t *testing.T) {
+	t.Parallel()
+	r, wf, _, sid := matchModeTwoRepoRig(t)
+	ctx := t.Context()
+	if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{
+		Verb: "workflow", Args: []string{"request"}, Workflow: "Factory Task",
+		Summary: "Legacy prose repo", Text: proseRepoInput,
+	}); err != nil {
+		t.Fatalf("AgentCall request: %v", err)
+	}
+	propID := latestProposal(t, r, sid)
+	// A row stored before the fix still carries the prose.
+	r.exec(`UPDATE grimm_workflow_runs SET repo = 'example/notes (extra prose)' WHERE proposal_id = $1`, propID)
+	if err := wf.Decide(ctx, r.acct, propID, "approve"); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	if _, status, _, _ := startedRun(t, r, propID); status != workflow.FindingProject {
+		t.Fatalf("status = %q, want %q", status, workflow.FindingProject)
+	}
+}
+
+// releaseAfterUpstream approves propID (which waits on upstream), marks upstream succeeded and
+// reconciles dependencies, returning the released run's status and error.
+func releaseAfterUpstream(t *testing.T, r *rig, wf *workflow.Engine, propID, upstream string) (status, errText string) {
+	t.Helper()
+	ctx := t.Context()
+	if err := wf.Decide(ctx, r.acct, propID, "approve"); err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	id, status, _, _ := startedRun(t, r, propID)
+	if status != workflow.WaitingDependency {
+		t.Fatalf("status before release = %q, want %q", status, workflow.WaitingDependency)
+	}
+	r.exec(`UPDATE workflow_runs SET status = 'succeeded', finished_at = now() WHERE id = $1`, upstream)
+	if err := wf.ReconcileDependencies(ctx); err != nil {
+		t.Fatalf("ReconcileDependencies: %v", err)
+	}
+	_, status, _, errText = startedRun(t, r, propID)
+	_ = id
+	return status, errText
+}
+
+func TestGrimmProseRepoLineAfterDependencyFallsThroughToFinder(t *testing.T) {
+	t.Parallel()
+	r, wf, wfID, sid := matchModeTwoRepoRig(t)
+	ctx := t.Context()
+	upstream, err := wf.StartRun(ctx, r.acct, wfID, "Upstream work", "")
+	if err != nil {
+		t.Fatalf("start upstream: %v", err)
+	}
+	if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{
+		Verb: "workflow", Args: []string{"request"}, Workflow: "Factory Task",
+		Summary: "Prose repo after", Text: proseRepoInput, After: []string{upstream},
+	}); err != nil {
+		t.Fatalf("AgentCall request: %v", err)
+	}
+	propID := latestProposal(t, r, sid)
+	status, errText := releaseAfterUpstream(t, r, wf, propID, upstream)
+	if status != workflow.FindingProject {
+		t.Fatalf("released status = %q (error %q), want %q", status, errText, workflow.FindingProject)
+	}
+}
+
+func TestGrimmExplicitMissingRepoListsReportedRepos(t *testing.T) {
+	t.Parallel()
+	r, _, _, _ := matchModeTwoRepoRig(t)
+	_, err := r.s.AgentCall(t.Context(), nil, r.acct, "host-1", "mgr", Call{
+		Verb: "workflow", Args: []string{"request"}, Workflow: "Factory Task",
+		Repo: "/missing", Summary: "Bad repo", Text: "Do something",
+	})
+	if err == nil {
+		t.Fatal("request with an unreported --repo succeeded, want refusal")
+	}
+	for _, want := range []string{"/missing", "/w/desk", "/w/intel"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("err = %v, want it to name %s", err, want)
+		}
+	}
+}
+
+func TestGrimmExplicitMissingRepoAfterDependencyFailsWithReportedRepos(t *testing.T) {
+	t.Parallel()
+	r, wf, wfID, sid := matchModeTwoRepoRig(t)
+	ctx := t.Context()
+	upstream, err := wf.StartRun(ctx, r.acct, wfID, "Upstream work", "")
+	if err != nil {
+		t.Fatalf("start upstream: %v", err)
+	}
+	if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{
+		Verb: "workflow", Args: []string{"request"}, Workflow: "Factory Task",
+		Repo: "/missing", Summary: "Bad repo after", Text: "Do something", After: []string{upstream},
+	}); err != nil {
+		t.Fatalf("AgentCall request: %v", err)
+	}
+	propID := latestProposal(t, r, sid)
+	status, errText := releaseAfterUpstream(t, r, wf, propID, upstream)
+	if status != workflow.Failed {
+		t.Fatalf("released status = %q, want %q", status, workflow.Failed)
+	}
+	for _, want := range []string{"start-time validation failed", "/missing", "/w/desk", "/w/intel"} {
+		if !strings.Contains(errText, want) {
+			t.Fatalf("error = %q, want it to name %s", errText, want)
+		}
+	}
+}

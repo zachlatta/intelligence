@@ -118,9 +118,8 @@ func chooseRunHostFor(ctx context.Context, tx pgx.Tx, account int64, wfName, def
 	if hostFlag == workflow.HostAuto {
 		// Placed when approved, on a connected, available host with the repository and room.
 		if repo = strings.TrimSpace(repo); repo != "" && !hasDeps {
-			var has bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM host_repositories hr JOIN host_keys k ON k.host = hr.host
-				WHERE k.account_id = $1 AND hr.directory = $2)`, account, repo).Scan(&has); err != nil {
+			has, err := workflow.RepoReportedFor(ctx, tx, account, workflow.HostAuto, repo)
+			if err != nil {
 				return "", err
 			}
 			if !has {
@@ -145,12 +144,16 @@ func chooseRunHostFor(ctx context.Context, tx pgx.Tx, account int64, wfName, def
 		return "", badRequest("unknown host %s: workflow %q can run on one of this account's hosts (%s)", hostFlag, wfName, strings.Join(known, ", "))
 	}
 	if repo = strings.TrimSpace(repo); repo != "" && !hasDeps {
-		var has bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM host_repositories WHERE host = $1 AND directory = $2)`, hostFlag, repo).Scan(&has); err != nil {
+		has, err := workflow.RepoReportedFor(ctx, tx, account, hostFlag, repo)
+		if err != nil {
 			return "", err
 		}
 		if !has {
-			return "", badRequest("host %s has not reported the repository %s: pass --repo with that repository's path on %s (host_repositories lists them)", hostFlag, repo, hostFlag)
+			hint, err := workflow.ReportedReposHint(ctx, tx, hostFlag, repo)
+			if err != nil {
+				return "", err
+			}
+			return "", badRequest("host %s has not reported the repository %s%s: pass --repo with that repository's path on %s", hostFlag, repo, hint, hostFlag)
 		}
 	}
 	return hostFlag, nil
@@ -377,7 +380,10 @@ func (s *Service) requestWorkflow(ctx context.Context, account int64, host, agen
 		}
 		storedRepo := strings.TrimSpace(c.Repo)
 		if storedRepo == "" {
-			storedRepo = extractRepoPrefix(input)
+			storedRepo, err = reportedRepoPrefix(ctx, tx, locked.Account, wfHost, input)
+			if err != nil {
+				return err
+			}
 		}
 		if storedRepo != "" {
 			cardData["repo"] = storedRepo
@@ -1212,6 +1218,21 @@ func extractRepoPrefix(input string) string {
 	return ""
 }
 
+// reportedRepoPrefix is input's leading "Repo: <path>" line's path when host (or, for host auto,
+// one of account's hosts) reports that repository, else "": the line may be prose, which must not
+// become the run's explicit repository and fail it.
+func reportedRepoPrefix(ctx context.Context, tx pgx.Tx, account int64, host, input string) (string, error) {
+	prefix := extractRepoPrefix(input)
+	if prefix == "" || host == "" {
+		return "", nil
+	}
+	ok, err := workflow.RepoReportedFor(ctx, tx, account, host, prefix)
+	if err != nil || !ok {
+		return "", err
+	}
+	return prefix, nil
+}
+
 // stripRepoPrefix removes a leading "Repo: <path>" line from input so re-applying or clearing
 // a repo stays consistent with the stored repo field.
 func stripRepoPrefix(input string) string {
@@ -1303,7 +1324,13 @@ func (s *Service) UpdateWorkflowRequest(ctx context.Context, account int64, sess
 				finalInput = body
 			}
 		} else if nextRepo == "" {
-			nextRepo = extractRepoPrefix(finalInput)
+			target := curHost
+			if target == "" {
+				target = defHost
+			}
+			if nextRepo, err = reportedRepoPrefix(ctx, tx, sess.Account, target, finalInput); err != nil {
+				return err
+			}
 		}
 		if len(finalInput) > workflow.MaxAPITextBytes {
 			return badRequest("run input must contain 1 to 1048576 bytes")
