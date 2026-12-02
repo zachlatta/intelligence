@@ -21,6 +21,14 @@ export interface GrimmPendingSecret {
   multiline?: boolean;
 }
 
+/** A secret slot a run proposal declares: metadata only, never a value. */
+export interface GrimmSecretSlot {
+  name: string;
+  purpose?: string;
+  username?: string;
+  multiline?: boolean;
+}
+
 export interface GrimmAskPrefill {
   id: string;
   recommendation?: string;
@@ -89,6 +97,8 @@ export interface GrimmWorkflowItem {
   proposal_prefill?: GrimmProposalPrefill | null;
   /** How many secret slots the proposal declares; such a proposal is approved on its own. */
   secret_slot_count?: number;
+  /** The proposal's declared secret slots, filled inline on its card when approving. */
+  secret_slots?: GrimmSecretSlot[] | null;
   dependencies?: GrimmWorkflowDep[];
   dependents?: GrimmWorkflowDep[];
   mode?: string;

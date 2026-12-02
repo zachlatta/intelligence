@@ -262,7 +262,8 @@ describe("grimm_runs.js cross-session items", () => {
       const bar = () => slot.querySelector(".gw-batch") as unknown as HTMLElement;
       expect(bar()).toBeTruthy();
       expect(bar().textContent).toContain("Approve all (3)");
-      expect(bar().textContent).toContain("3 need individual review");
+      expect(bar().textContent).toContain("2 need individual review");
+      expect(bar().textContent).toContain("1 asks for secrets: approve on its own card");
       for (const r of [p1, p2, p3]) expect(bar().innerHTML).toContain(r.summary);
       expect(bar().innerHTML).not.toContain(withPrefill.summary);
       expect(bar().textContent).toContain("Review in Needs you");
@@ -276,7 +277,7 @@ describe("grimm_runs.js cross-session items", () => {
       (tray.querySelector(`.gw-tray-item[data-item-key="${p3.item_key}"] .gw-reject`) as unknown as HTMLButtonElement).click();
       api.syncMessageActions(msgNode, "Six things for you.", "t2.1");
       expect(bar().textContent).toContain("Approve all (2)");
-      expect(bar().textContent).toContain("4 need individual review");
+      expect(bar().textContent).toContain("3 need individual review");
       (tray.querySelector(`.gw-tray-item[data-item-key="${p3.item_key}"] .gw-cancel-deny`) as unknown as HTMLButtonElement).click();
       api.syncMessageActions(msgNode, "Six things for you.", "t2.1");
       expect(bar().textContent).toContain("Approve all (3)");

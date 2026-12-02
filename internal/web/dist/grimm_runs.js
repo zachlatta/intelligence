@@ -125,6 +125,7 @@
   var denyState = new Map;
   var replyState = new Map;
   var busyState = new Map;
+  var launchSecretDrafts = new Map;
   var expandedInputs = new Set;
   var hostCatalog = null;
   var hostCatalogPromise = null;
@@ -444,22 +445,7 @@
         rerender();
       });
     }
-    for (const toggleBtn of container.querySelectorAll(".gw-toggle-secret")) {
-      toggleBtn.addEventListener("click", () => {
-        const target = document.getElementById(toggleBtn.dataset.secretTarget || "");
-        if (!target)
-          return;
-        if (target.tagName === "TEXTAREA") {
-          const masked = target.classList.toggle("masked");
-          toggleBtn.textContent = masked ? "Show" : "Hide";
-        } else {
-          const inputEl = target;
-          const hidden = inputEl.type === "password";
-          inputEl.type = hidden ? "text" : "password";
-          toggleBtn.textContent = hidden ? "Hide" : "Show";
-        }
-      });
-    }
+    wireSecretToggles(container);
     for (const secBtn of container.querySelectorAll(".gw-secret-submit")) {
       secBtn.addEventListener("click", async () => {
         const approve = secBtn.dataset.approve === "true";
@@ -530,7 +516,16 @@
     const ed = editState.get(pid);
     const isPending = !r || r.proposal_status === "pending";
     const pf = isPending && r && r.proposal_prefill && r.proposal_prefill.id ? r.proposal_prefill : null;
-    const propModel = { proposal_id: pid, host, repo, summary, input, proposal_prefill: pf };
+    const propModel = {
+      proposal_id: pid,
+      host,
+      repo,
+      summary,
+      input,
+      proposal_prefill: pf,
+      proposal_operation: r ? r.proposal_operation : undefined,
+      secret_slots: r ? r.secret_slots : null
+    };
     node.className = `gw-card gw-st-${st.cls}`;
     node.dataset.proposalId = pid;
     const headRight = `<span class="gw-badge gw-badge-${st.cls}"><i></i>${esc(st.label)}</span>`;
@@ -746,6 +741,64 @@
     }
     return matched;
   }
+  function proposalSecretSlots(r) {
+    if (!r || r.proposal_operation && r.proposal_operation !== "run")
+      return [];
+    const list = Array.isArray(r.secret_slots) ? r.secret_slots : [];
+    return list.filter((sl) => !!sl && typeof sl.name === "string" && sl.name.trim() !== "");
+  }
+  function filledLaunchSecrets(pid) {
+    return (launchSecretDrafts.get(pid) || []).filter((v) => !!v).length;
+  }
+  function approveLabel(isRunOp, pid) {
+    if (!isRunOp)
+      return "Approve";
+    const n = filledLaunchSecrets(pid);
+    return n ? `Approve &amp; start (${esc(plural(n, "secret", "secrets"))})` : "Approve &amp; start";
+  }
+  function renderLaunchSecretsBlock(slots, scopeKey, busy) {
+    const secOK = secretsConfigured();
+    const dis = !secOK || busy ? " disabled" : "";
+    const fields = slots.map((sl, i) => {
+      const fid = `gw-lsec-${esc(scopeKey)}-${i}`;
+      const common = `id="${fid}" class="gw-secret-input gw-launch-secret-input${sl.multiline ? " gw-secret-multiline masked" : ""}" data-slot-index="${i}" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Optional — leave blank to let the run ask later"${dis}`;
+      return `<div class="gw-secret-field">
+      <label for="${fid}"><b>${esc(sl.name)}</b>${sl.username ? ` <span class="gw-meta">(username: <code>${esc(sl.username)}</code>)</span>` : ""}${sl.multiline ? ` <span class="gw-meta">· several lines</span>` : ""}</label>
+      ${sl.purpose ? `<div class="gw-secret-purpose">${esc(sl.purpose)}</div>` : ""}
+      <div class="gw-secret-row">
+        ${sl.multiline ? `<textarea ${common} autocomplete="off" rows="3"></textarea>` : `<input type="password" ${common} autocomplete="new-password">`}
+        <button type="button" class="btn sm ghost gw-toggle-secret" data-secret-target="${fid}"${!secOK ? " disabled" : ""}>Show</button>
+      </div>
+    </div>`;
+    }).join("");
+    return `<div class="gw-secret-box gw-launch-secrets">
+    <div class="gw-launch-secrets-head">
+      <b>${esc(slots.length === 1 ? "1 secret requested" : `${slots.length} secrets requested`)}</b>
+      <span class="gw-launch-secrets-opt">Optional</span>
+    </div>
+    <div class="gw-secret-meta">Paste here to send with Approve &amp; start. Encrypted by Intelligence, scoped to this run, never saved in chat transcripts or run events.</div>
+    ${!secOK ? `<div class="gw-err" role="alert">Secret storage is not configured on this server (<code>INTELLIGENCE_SECRETS_KEY</code>). You can still approve and start without secrets.</div>` : ""}
+    ${fields}
+  </div>`;
+  }
+  function wireSecretToggles(container) {
+    for (const toggleBtn of container.querySelectorAll(".gw-toggle-secret")) {
+      toggleBtn.addEventListener("click", () => {
+        const target = document.getElementById(toggleBtn.dataset.secretTarget || "");
+        if (!target)
+          return;
+        if (target.tagName === "TEXTAREA") {
+          const masked = target.classList.toggle("masked");
+          toggleBtn.textContent = masked ? "Show" : "Hide";
+        } else {
+          const inputEl = target;
+          const hidden = inputEl.type === "password";
+          inputEl.type = hidden ? "text" : "password";
+          toggleBtn.textContent = hidden ? "Hide" : "Show";
+        }
+      });
+    }
+  }
   function renderProposalInlineBlock(r, scopeKey, opts) {
     const pid = r.proposal_id || "";
     const host = r.host || "";
@@ -837,8 +890,11 @@
           </div>
         </div>`;
         } else {
+          const slots = proposalSecretSlots(r);
+          if (slots.length)
+            html += renderLaunchSecretsBlock(slots, scopeKey, !!busy);
           html += `<div class="gw-actions">
-          <button type="button" class="btn sm primary gw-approve" ${busy ? "disabled" : ""}>${busy === "Approving…" ? "Approving…" : isRunOp ? "Approve &amp; start" : "Approve"}</button>
+          <button type="button" class="btn sm primary gw-approve" ${busy ? "disabled" : ""}>${busy === "Approving…" ? "Approving…" : approveLabel(isRunOp, pid)}</button>
           ${isRunOp ? `<button type="button" class="btn sm ghost gw-edit-btn" ${busy ? "disabled" : ""}>Edit</button>` : ""}
           <button type="button" class="btn sm danger gw-reject" ${busy ? "disabled" : ""}>${busy === "Denying…" ? "Denying…" : "Deny"}</button>
         </div>`;
@@ -859,15 +915,46 @@
     const repo = r.repo || extractRepoPrefix(input);
     const summary = r.summary || "";
     const pf = r.proposal_prefill && r.proposal_prefill.id ? r.proposal_prefill : null;
+    const slots = proposalSecretSlots(r);
+    const secretFields = [...container.querySelectorAll(".gw-launch-secret-input")];
+    if (slots.length) {
+      wireSecretToggles(container);
+      const drafts = launchSecretDrafts.get(pid) || [];
+      for (const f of secretFields) {
+        const i = Number(f.dataset.slotIndex);
+        f.value = drafts[i] || "";
+        f.addEventListener("input", () => {
+          const cur = launchSecretDrafts.get(pid) || [];
+          cur[i] = f.value;
+          if (cur.some((v) => !!v))
+            launchSecretDrafts.set(pid, cur);
+          else
+            launchSecretDrafts.delete(pid);
+          const btn = container.querySelector(".gw-approve");
+          if (btn && !busyState.get(pid))
+            btn.innerHTML = approveLabel(true, pid);
+        });
+      }
+    }
     const appBtn = container.querySelector(".gw-approve");
     if (appBtn) {
       appBtn.addEventListener("click", async () => {
+        const drafts = launchSecretDrafts.get(pid) || [];
+        const secrets = [];
+        slots.forEach((sl, i) => {
+          const field = secretFields.find((f) => Number(f.dataset.slotIndex) === i);
+          const value = field && field.value || drafts[i] || "";
+          if (!value)
+            return;
+          secrets.push(sl.multiline ? { name: sl.name, value, multiline: true } : { name: sl.name, value });
+        });
         busyState.set(pid, "Approving…");
         editState.delete(scopeKey);
         denyState.delete(scopeKey);
         rerender();
         try {
-          await decideWorkflowProposal(pid, "approve", {});
+          await decideWorkflowProposal(pid, "approve", secrets.length ? { secrets } : {});
+          launchSecretDrafts.delete(pid);
         } catch (e) {
           editState.set(scopeKey, { open: false, actionError: errMsg(e) });
         } finally {
@@ -909,6 +996,7 @@
         try {
           await decideWorkflowProposal(pid, "reject", reason ? { reason } : {});
           denyState.delete(scopeKey);
+          launchSecretDrafts.delete(pid);
         } catch (e) {
           denyState.set(scopeKey, { open: true, reason, sending: false, error: errMsg(e) });
         }
@@ -1179,6 +1267,7 @@ ${nextInput}` : nextInput;
     const isTray = !!(opts && opts.tray);
     const attachNote = opts && opts.note ? String(opts.note).trim() : "";
     const needsBrowserTag = km.cls === "signoff" || km.cls === "secret";
+    const secretSlotCount = !r.run_id && r.proposal_status === "pending" ? proposalSecretSlots(r).length : 0;
     const noteHTML = attachNote ? `<div class="gw-attach-note">${esc(attachNote)}</div>` : "";
     const inner = isSteerPending(r) ? renderSteerBlock(r, scopeKey) : !r.run_id ? renderProposalInlineBlock(r, scopeKey) : renderAskBlock(r, scopeKey, { compact: true, tray: isTray });
     return `<div class="${isTray ? "gw-tray-item" : "gw-inline-card"} gw-inline-${esc(km.cls)}" data-scope-key="${esc(scopeKey)}" data-item-key="${esc(itemKey(r))}" data-proposal-id="${esc(r.proposal_id || "")}">
@@ -1187,6 +1276,7 @@ ${nextInput}` : nextInput;
         <span class="gw-kind-pill gw-kind-${esc(km.cls)}">${esc(km.label)}</span>
         <span class="gw-inline-title" title="${esc(wfName + stepSuffix)}">${esc(wfName)}${esc(stepSuffix)}</span>
         ${needsBrowserTag ? `<span class="gw-tag-browser">Zach only</span>` : ""}
+        ${secretSlotCount ? `<span class="gw-tag-secret" title="Asks for secrets: fill them below before approving">${esc(plural(secretSlotCount, "secret", "secrets"))}</span>` : ""}
         ${km.id ? `<code class="gw-inline-id">${esc(km.id)}</code>` : ""}
         ${!isTray && !r.run_id && r.host ? `<code class="gw-host">${esc(r.host)}</code>` : ""}
         ${!isTray && !r.run_id && repo ? `<code class="gw-repo" title="${esc(repo)}">${esc(shortRepo(repo))}</code>` : ""}
@@ -1278,19 +1368,22 @@ ${nextInput}` : nextInput;
   function batchGroup(items) {
     const eligible = [];
     let individual = 0;
+    let secrets = 0;
     for (const r of items) {
       if (!isNeedsYou(r))
         continue;
       if (batchEligible(r))
         eligible.push(r);
+      else if (!r.run_id && r.proposal_status === "pending" && Number(r.secret_slot_count || 0) > 0)
+        secrets++;
       else
         individual++;
     }
-    return { eligible, individual };
+    return { eligible, individual, secrets };
   }
   function renderBatchBar(scope, items, opts) {
     const st = batchState.get(scope);
-    const { eligible, individual } = batchGroup(items);
+    const { eligible, individual, secrets } = batchGroup(items);
     const running = !!(st && st.running);
     const ids = running && st ? st.ids : eligible.slice(0, BATCH_MAX).map((r) => r.proposal_id || "");
     const n = ids.length;
@@ -1307,6 +1400,8 @@ ${nextInput}` : nextInput;
         notes.push(`${more} more after these`);
       if (individual && !running)
         notes.push(plural(individual, "needs individual review", "need individual review"));
+      if (secrets && !running)
+        notes.push(`${secrets} ${secrets === 1 ? "asks" : "ask"} for secrets: approve on ${secrets === 1 ? "its" : "their"} own card`);
       const note = notes.length ? `<span class="gw-batch-note">${esc(notes.join(" · "))}</span>` : "";
       let buttons;
       if (running) {
@@ -1894,6 +1989,11 @@ ${nextInput}` : nextInput;
   function update(items) {
     const list = items || [];
     runsByProposal.clear();
+    const stillPending = new Set(list.filter((r) => r && r.proposal_id && !r.run_id && r.proposal_status === "pending").map((r) => r.proposal_id || ""));
+    for (const pid of [...launchSecretDrafts.keys()]) {
+      if (!stillPending.has(pid))
+        launchSecretDrafts.delete(pid);
+    }
     for (const r of list) {
       const k = itemKey(r);
       if (!k)
@@ -1909,7 +2009,7 @@ ${nextInput}` : nextInput;
         if (node) {
           const ed = editState.get(r.proposal_id);
           const dn = denyState.get(r.proposal_id);
-          if (ed && ed.open && r.proposal_status === "pending" || dn && dn.open && r.proposal_status === "pending") {} else if (isEditingInside(node) && r.run_status === "waiting") {} else {
+          if (ed && ed.open && r.proposal_status === "pending" || dn && dn.open && r.proposal_status === "pending") {} else if (isEditingInside(node) && (r.run_status === "waiting" || !r.run_id && r.proposal_status === "pending")) {} else {
             populateCard(node, threadItemsByProposal.get(r.proposal_id), r);
           }
         }

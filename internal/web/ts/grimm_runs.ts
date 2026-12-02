@@ -1,7 +1,8 @@
 // Live workflow run approval, inline ask & prefill cards in the Grimm thread and Workflows panel.
 // State comes from the Grimm SSE stream's `workflow_runs` event (rows of grimm_workflow_run_status).
 // All human decisions use browser-session-only JSON routes:
-// - Approve & Deny (with reason): POST /api/workflow-proposals/{id}/approve|reject
+// - Approve & Deny (with reason): POST /api/workflow-proposals/{id}/approve|reject; a run proposal's
+//   declared secret slots are filled on its card and sent with the approval (never in transcript)
 // - Approve all (a group of plain pending proposals): POST /api/workflow-proposals/approve-batch
 // - Edit proposal (brief/summary/repo/host): PUT /api/grimm/sessions/{id}/workflow-requests/{pid}
 // - Dismiss Grimm prefill: POST /api/grimm/sessions/{id}/workflow-prefills/{prefillId}/dismiss
@@ -23,11 +24,12 @@ import {
   replyToWorkflowRun,
   submitWorkflowRunSecrets,
 } from "./api/grimm";
-import type { WorkflowSecretSubmission } from "./api/types.gen";
+import type { WorkflowLaunchSecretSubmission, WorkflowSecretSubmission } from "./api/types.gen";
 import type {
   DevboxProposal,
   GrimmMessageAttachment,
   GrimmProposalPrefill,
+  GrimmSecretSlot,
   GrimmThreadItem,
   GrimmThreadItemData,
   GrimmWorkflowItem,
@@ -113,6 +115,11 @@ const editState = new Map<string, EditState>();   // proposal_id -> { open, summ
 const denyState = new Map<string, DenyState>();   // proposal_id -> { open, reason, sending, error }
 const replyState = new Map<string, ReplyState>(); // key -> { draft, touched, prefillId, sending, error } (NEVER holds secret values)
 const busyState = new Map<string, string>();      // proposal_id -> string ("Approving…", "Denying…", "Applying…")
+// launchSecretDrafts is what Zach has typed into a pending proposal's launch secret fields, by
+// proposal id and slot index, kept only so a live rerender of the card (or its other copy in the
+// tray) does not wipe it. Values live in memory and in field values only, never in markup or
+// attributes, and are dropped once the proposal is approved, denied or no longer pending.
+const launchSecretDrafts = new Map<string, string[]>();
 const expandedInputs = new Set<string>();
 
 let hostCatalog: HostCatalog | null = null;       // { hosts: string[], reposByHost: Map<string, string[]> }
@@ -449,21 +456,7 @@ function wireAskBlock(container: Element | null, r: GrimmWorkflowItem | null | u
     });
   }
 
-  for (const toggleBtn of container.querySelectorAll<HTMLButtonElement>(".gw-toggle-secret")) {
-    toggleBtn.addEventListener("click", () => {
-      const target = document.getElementById(toggleBtn.dataset.secretTarget || "");
-      if (!target) return;
-      if (target.tagName === "TEXTAREA") {
-        const masked = target.classList.toggle("masked");
-        toggleBtn.textContent = masked ? "Show" : "Hide";
-      } else {
-        const inputEl = target as HTMLInputElement;
-        const hidden = inputEl.type === "password";
-        inputEl.type = hidden ? "text" : "password";
-        toggleBtn.textContent = hidden ? "Hide" : "Show";
-      }
-    });
-  }
+  wireSecretToggles(container);
 
   for (const secBtn of container.querySelectorAll<HTMLButtonElement>(".gw-secret-submit")) {
     secBtn.addEventListener("click", async () => {
@@ -537,7 +530,10 @@ function populateCard(node: HTMLElement, it: GrimmThreadItem | null | undefined,
   const ed = editState.get(pid);
   const isPending = !r || r.proposal_status === "pending";
   const pf = isPending && r && r.proposal_prefill && r.proposal_prefill.id ? r.proposal_prefill : null;
-  const propModel: GrimmWorkflowItem = { proposal_id: pid, host, repo, summary, input, proposal_prefill: pf };
+  const propModel: GrimmWorkflowItem = {
+    proposal_id: pid, host, repo, summary, input, proposal_prefill: pf,
+    proposal_operation: r ? r.proposal_operation : undefined, secret_slots: r ? r.secret_slots : null,
+  };
 
   node.className = `gw-card gw-st-${st.cls}`;
   node.dataset.proposalId = pid;
@@ -756,6 +752,72 @@ function findMentionedPending(text?: string): GrimmWorkflowItem[] {
   return matched;
 }
 
+// proposalSecretSlots is a pending run proposal's declared secret slots (metadata, never values).
+function proposalSecretSlots(r: GrimmWorkflowItem | null | undefined): GrimmSecretSlot[] {
+  if (!r || (r.proposal_operation && r.proposal_operation !== "run")) return [];
+  const list = Array.isArray(r.secret_slots) ? r.secret_slots : [];
+  return list.filter((sl): sl is GrimmSecretSlot => !!sl && typeof sl.name === "string" && sl.name.trim() !== "");
+}
+
+function filledLaunchSecrets(pid: string): number {
+  return (launchSecretDrafts.get(pid) || []).filter((v) => !!v).length;
+}
+
+function approveLabel(isRunOp: boolean, pid: string): string {
+  if (!isRunOp) return "Approve";
+  const n = filledLaunchSecrets(pid);
+  return n ? `Approve &amp; start (${esc(plural(n, "secret", "secrets"))})` : "Approve &amp; start";
+}
+
+// renderLaunchSecretsBlock shows each secret slot a run proposal declares, with a masked field to
+// fill before Approve & start. Every slot is optional: a blank one lets the run ask later.
+function renderLaunchSecretsBlock(slots: GrimmSecretSlot[], scopeKey: string, busy: boolean): string {
+  const secOK = secretsConfigured();
+  const dis = !secOK || busy ? " disabled" : "";
+  const fields = slots.map((sl, i) => {
+    const fid = `gw-lsec-${esc(scopeKey)}-${i}`;
+    const common = `id="${fid}" class="gw-secret-input gw-launch-secret-input${sl.multiline ? " gw-secret-multiline masked" : ""}" data-slot-index="${i}" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Optional — leave blank to let the run ask later"${dis}`;
+    return `<div class="gw-secret-field">
+      <label for="${fid}"><b>${esc(sl.name)}</b>${sl.username ? ` <span class="gw-meta">(username: <code>${esc(sl.username)}</code>)</span>` : ""}${sl.multiline ? ` <span class="gw-meta">· several lines</span>` : ""}</label>
+      ${sl.purpose ? `<div class="gw-secret-purpose">${esc(sl.purpose)}</div>` : ""}
+      <div class="gw-secret-row">
+        ${sl.multiline
+          ? `<textarea ${common} autocomplete="off" rows="3"></textarea>`
+          : `<input type="password" ${common} autocomplete="new-password">`}
+        <button type="button" class="btn sm ghost gw-toggle-secret" data-secret-target="${fid}"${!secOK ? " disabled" : ""}>Show</button>
+      </div>
+    </div>`;
+  }).join("");
+  return `<div class="gw-secret-box gw-launch-secrets">
+    <div class="gw-launch-secrets-head">
+      <b>${esc(slots.length === 1 ? "1 secret requested" : `${slots.length} secrets requested`)}</b>
+      <span class="gw-launch-secrets-opt">Optional</span>
+    </div>
+    <div class="gw-secret-meta">Paste here to send with Approve &amp; start. Encrypted by Intelligence, scoped to this run, never saved in chat transcripts or run events.</div>
+    ${!secOK ? `<div class="gw-err" role="alert">Secret storage is not configured on this server (<code>INTELLIGENCE_SECRETS_KEY</code>). You can still approve and start without secrets.</div>` : ""}
+    ${fields}
+  </div>`;
+}
+
+// wireSecretToggles makes each Show/Hide button unmask or mask its secret field.
+function wireSecretToggles(container: Element): void {
+  for (const toggleBtn of container.querySelectorAll<HTMLButtonElement>(".gw-toggle-secret")) {
+    toggleBtn.addEventListener("click", () => {
+      const target = document.getElementById(toggleBtn.dataset.secretTarget || "");
+      if (!target) return;
+      if (target.tagName === "TEXTAREA") {
+        const masked = target.classList.toggle("masked");
+        toggleBtn.textContent = masked ? "Show" : "Hide";
+      } else {
+        const inputEl = target as HTMLInputElement;
+        const hidden = inputEl.type === "password";
+        inputEl.type = hidden ? "text" : "password";
+        toggleBtn.textContent = hidden ? "Hide" : "Show";
+      }
+    });
+  }
+}
+
 function renderProposalInlineBlock(r: GrimmWorkflowItem, scopeKey: string, opts?: ProposalRenderOptions): string {
   const pid = r.proposal_id || "";
   const host = r.host || "";
@@ -844,8 +906,10 @@ function renderProposalInlineBlock(r: GrimmWorkflowItem, scopeKey: string, opts?
           </div>
         </div>`;
       } else {
+        const slots = proposalSecretSlots(r);
+        if (slots.length) html += renderLaunchSecretsBlock(slots, scopeKey, !!busy);
         html += `<div class="gw-actions">
-          <button type="button" class="btn sm primary gw-approve" ${busy ? "disabled" : ""}>${busy === "Approving…" ? "Approving…" : (isRunOp ? "Approve &amp; start" : "Approve")}</button>
+          <button type="button" class="btn sm primary gw-approve" ${busy ? "disabled" : ""}>${busy === "Approving…" ? "Approving…" : approveLabel(isRunOp, pid)}</button>
           ${isRunOp ? `<button type="button" class="btn sm ghost gw-edit-btn" ${busy ? "disabled" : ""}>Edit</button>` : ""}
           <button type="button" class="btn sm danger gw-reject" ${busy ? "disabled" : ""}>${busy === "Denying…" ? "Denying…" : "Deny"}</button>
         </div>`;
@@ -867,15 +931,44 @@ function wireProposalInlineBlock(container: Element | null, r: GrimmWorkflowItem
   const summary = r.summary || "";
   const pf = r.proposal_prefill && r.proposal_prefill.id ? r.proposal_prefill : null;
 
+  const slots = proposalSecretSlots(r);
+  const secretFields = [...container.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(".gw-launch-secret-input")];
+  if (slots.length) {
+    wireSecretToggles(container);
+    const drafts = launchSecretDrafts.get(pid) || [];
+    for (const f of secretFields) {
+      const i = Number(f.dataset.slotIndex);
+      f.value = drafts[i] || "";
+      f.addEventListener("input", () => {
+        const cur = launchSecretDrafts.get(pid) || [];
+        cur[i] = f.value;
+        if (cur.some((v) => !!v)) launchSecretDrafts.set(pid, cur);
+        else launchSecretDrafts.delete(pid);
+        const btn = container.querySelector(".gw-approve");
+        if (btn && !busyState.get(pid)) btn.innerHTML = approveLabel(true, pid);
+      });
+    }
+  }
+
   const appBtn = container.querySelector(".gw-approve");
   if (appBtn) {
     appBtn.addEventListener("click", async () => {
+      // Read the secrets before the busy rerender rebuilds the fields.
+      const drafts = launchSecretDrafts.get(pid) || [];
+      const secrets: WorkflowLaunchSecretSubmission[] = [];
+      slots.forEach((sl, i) => {
+        const field = secretFields.find((f) => Number(f.dataset.slotIndex) === i);
+        const value = (field && field.value) || drafts[i] || "";
+        if (!value) return;
+        secrets.push(sl.multiline ? { name: sl.name, value, multiline: true } : { name: sl.name, value });
+      });
       busyState.set(pid, "Approving…");
       editState.delete(scopeKey);
       denyState.delete(scopeKey);
       rerender();
       try {
-        await decideWorkflowProposal(pid, "approve", {});
+        await decideWorkflowProposal(pid, "approve", secrets.length ? { secrets } : {});
+        launchSecretDrafts.delete(pid);
       } catch (e) {
         editState.set(scopeKey, { open: false, actionError: errMsg(e) });
       } finally {
@@ -920,6 +1013,7 @@ function wireProposalInlineBlock(container: Element | null, r: GrimmWorkflowItem
       try {
         await decideWorkflowProposal(pid, "reject", reason ? { reason } : {});
         denyState.delete(scopeKey);
+        launchSecretDrafts.delete(pid);
       } catch (e) {
         denyState.set(scopeKey, { open: true, reason, sending: false, error: errMsg(e) });
       }
@@ -1176,6 +1270,7 @@ function renderInlineItemHTML(r: GrimmWorkflowItem, scopeKey: string, opts?: Inl
   const isTray = !!(opts && opts.tray);
   const attachNote = (opts && opts.note) ? String(opts.note).trim() : "";
   const needsBrowserTag = km.cls === "signoff" || km.cls === "secret";
+  const secretSlotCount = !r.run_id && r.proposal_status === "pending" ? proposalSecretSlots(r).length : 0;
 
   const noteHTML = attachNote ? `<div class="gw-attach-note">${esc(attachNote)}</div>` : "";
   const inner = isSteerPending(r)
@@ -1190,6 +1285,7 @@ function renderInlineItemHTML(r: GrimmWorkflowItem, scopeKey: string, opts?: Inl
         <span class="gw-kind-pill gw-kind-${esc(km.cls)}">${esc(km.label)}</span>
         <span class="gw-inline-title" title="${esc(wfName + stepSuffix)}">${esc(wfName)}${esc(stepSuffix)}</span>
         ${needsBrowserTag ? `<span class="gw-tag-browser">Zach only</span>` : ""}
+        ${secretSlotCount ? `<span class="gw-tag-secret" title="Asks for secrets: fill them below before approving">${esc(plural(secretSlotCount, "secret", "secrets"))}</span>` : ""}
         ${km.id ? `<code class="gw-inline-id">${esc(km.id)}</code>` : ""}
         ${!isTray && !r.run_id && r.host ? `<code class="gw-host">${esc(r.host)}</code>` : ""}
         ${!isTray && !r.run_id && repo ? `<code class="gw-repo" title="${esc(repo)}">${esc(shortRepo(repo))}</code>` : ""}
@@ -1296,21 +1392,24 @@ function plural(n: number, one: string, many: string): string {
 }
 
 // batchGroup splits items waiting on Zach into those one click may approve and the rest.
-function batchGroup(items: GrimmWorkflowItem[]): { eligible: GrimmWorkflowItem[]; individual: number } {
+// Those asking for secrets are counted on their own, so the bar can say why they wait.
+function batchGroup(items: GrimmWorkflowItem[]): { eligible: GrimmWorkflowItem[]; individual: number; secrets: number } {
   const eligible: GrimmWorkflowItem[] = [];
   let individual = 0;
+  let secrets = 0;
   for (const r of items) {
     if (!isNeedsYou(r)) continue;
     if (batchEligible(r)) eligible.push(r);
+    else if (!r.run_id && r.proposal_status === "pending" && Number(r.secret_slot_count || 0) > 0) secrets++;
     else individual++;
   }
-  return { eligible, individual };
+  return { eligible, individual, secrets };
 }
 
 // renderBatchBar is the bar's HTML for scope, or "" when there is no group and no result to show.
 function renderBatchBar(scope: string, items: GrimmWorkflowItem[], opts: { reviewLink: boolean }): string {
   const st = batchState.get(scope);
-  const { eligible, individual } = batchGroup(items);
+  const { eligible, individual, secrets } = batchGroup(items);
   const running = !!(st && st.running);
   const ids = running && st ? st.ids : eligible.slice(0, BATCH_MAX).map((r) => r.proposal_id || "");
   const n = ids.length;
@@ -1324,6 +1423,7 @@ function renderBatchBar(scope: string, items: GrimmWorkflowItem[], opts: { revie
     const notes: string[] = [];
     if (more) notes.push(`${more} more after these`);
     if (individual && !running) notes.push(plural(individual, "needs individual review", "need individual review"));
+    if (secrets && !running) notes.push(`${secrets} ${secrets === 1 ? "asks" : "ask"} for secrets: approve on ${secrets === 1 ? "its" : "their"} own card`);
     const note = notes.length ? `<span class="gw-batch-note">${esc(notes.join(" · "))}</span>` : "";
     let buttons: string;
     if (running) {
@@ -1922,6 +2022,11 @@ function update(items?: GrimmWorkflowItem[] | null): void {
   const list = items || [];
   // Each update is the session's whole list: a run it no longer shows (untracked) drops out.
   runsByProposal.clear();
+  // Typed launch secrets outlive a rerender, not their proposal: drop them once it is decided.
+  const stillPending = new Set(list.filter((r) => r && r.proposal_id && !r.run_id && r.proposal_status === "pending").map((r) => r.proposal_id || ""));
+  for (const pid of [...launchSecretDrafts.keys()]) {
+    if (!stillPending.has(pid)) launchSecretDrafts.delete(pid);
+  }
   for (const r of list) {
     const k = itemKey(r);
     if (!k) continue;
@@ -1939,7 +2044,7 @@ function update(items?: GrimmWorkflowItem[] | null): void {
         const dn = denyState.get(r.proposal_id);
         if ((ed && ed.open && r.proposal_status === "pending") || (dn && dn.open && r.proposal_status === "pending")) {
           // Keep active proposal editor / deny box untouched while pending.
-        } else if (isEditingInside(node) && r.run_status === "waiting") {
+        } else if (isEditingInside(node) && (r.run_status === "waiting" || (!r.run_id && r.proposal_status === "pending"))) {
           // Do not clobber active typing in reply/secret fields.
         } else {
           populateCard(node, threadItemsByProposal.get(r.proposal_id), r);
