@@ -26,16 +26,19 @@ function modelGroupPools(windows, provider, login) {
     .map((w) => w.window_id);
 }
 
-const HOST_DOWN = "Host not connected to Paseo";
+// Whether every candidate on host reports its Paseo daemon down. A host with no candidates is not.
+function modelGroupHostDown(host, candidates) {
+  const cs = candidates.filter((c) => c.host === host);
+  return cs.length > 0 && cs.every((c) => c.reason === "Host not connected to Paseo");
+}
 
 // The host to preview when the reader has not picked one: the one with the most eligible
 // candidates, then one whose Paseo daemon is up, in catalog order. Name order alone picked a
 // host whose daemon was down, and every group read "No eligible model".
 function modelGroupHost(hosts, candidates) {
   const rank = (h) => {
-    const cs = candidates.filter((c) => c.host === h);
-    const up = cs.length && cs.every((c) => c.reason === HOST_DOWN) ? 0 : 1;
-    return [cs.filter((c) => c.eligible).length, up];
+    const eligible = candidates.filter((c) => c.host === h && c.eligible).length;
+    return [eligible, modelGroupHostDown(h, candidates) ? 0 : 1];
   };
   let best = hosts[0] || "";
   let bestRank = best ? rank(best) : [0, 0];
@@ -194,11 +197,10 @@ function modelGroupHost(hosts, candidates) {
   function render() {
     options(
       at(root, "host"),
-      [...new Set(catalog.map((c) => c.host))].map((h) => {
-        const cs = candidates.filter((c) => c.host === h);
-        const down = cs.length && cs.every((c) => c.reason === HOST_DOWN);
-        return [h, down ? h + " (not connected to Paseo)" : h];
-      }),
+      [...new Set(catalog.map((c) => c.host))].map((h) => [
+        h,
+        modelGroupHostDown(h, candidates) ? h + " (not connected to Paseo)" : h,
+      ]),
       host,
     );
     const cards = at(root, "group-cards");
