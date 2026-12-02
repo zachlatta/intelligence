@@ -1,5 +1,13 @@
 [
   {
+    "id": "grimm-devbox-propose",
+    "released": "2026-12-02",
+    "title": "Ask Grimm for a burst devbox in chat",
+    "summary": "Ask Grimm for a burst devbox and it quotes one for you (intelligence grimm ctl devbox propose): the usual Burst devbox card, marked Proposed by grimm, appears in the thread and under Needs you at once, with the quote, the estimated cost and editable caps. Grimm can only propose. Approve & provision and Deny stay yours, on the card; Grimm's own approve or deny is refused. The same limits apply as the Propose devbox button: one pending proposal at a time, the active-box limit, the per-box spend cap and the monthly budget.",
+    "media": "grimm-devbox-propose.png",
+    "mediaAlt": "A local Grimm session named test backlog with throwaway data on a desktop: the person asks The test backlog is long. Can you get me a burst devbox? Below it a Burst devbox card marked Needs you reads Hetzner Auction · 6c · 64 GB RAM · 1024 GB NVMe · FSN1 · ~10m boot, Proposed by grimm, $0.18/h · est. ~$0.72 (4.0h) · cap $2.50, with editable Idle, Hard cap and Spend cap fields and Approve & provision and Deny buttons; the same card is in the Needs you (1) tray above the composer."
+  },
+  {
     "id": "devboxes-live",
     "released": "2026-12-02",
     "title": "Watch burst devboxes live on Hosts",

@@ -3,7 +3,10 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -118,5 +121,53 @@ func TestGrimmDevboxProposeUnconfigured(t *testing.T) {
 	w := call(t, anon(h), http.MethodPost, grimm.AgentPath, string(b), map[string]string{"Authorization": "Bearer " + keyOf(t, h, "host-1"), grimm.AgentHeader: "mgr-ready"})
 	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "not configured") {
 		t.Fatalf("propose = %d %s, want 503", w.Code, w.Body.String())
+	}
+}
+
+// TestGrimmDevboxProposeBrowser serves a throwaway Grimm session where the person asks for a burst
+// devbox and the manager proposes one with `ctl devbox propose` (the fake provider: nothing is
+// ordered), then runs GRIMM_DEVBOX_SCRIPT (a browser driver) against it, for the What's New demo:
+// GRIMM_DEVBOX_SCRIPT=driver.py GRIMM_DEVBOX_OUT=dir go test -run TestGrimmDevboxProposeBrowser
+// ./internal/web. The script gets the URL, the session id, the cookie's name and value, and the
+// output directory.
+func TestGrimmDevboxProposeBrowser(t *testing.T) {
+	t.Parallel()
+	script := os.Getenv("GRIMM_DEVBOX_SCRIPT")
+	if script == "" {
+		t.Skip("GRIMM_DEVBOX_SCRIPT not set")
+	}
+	d := dbtest.New(t)
+	fake := devbox.NewFakeProvider(devbox.ProviderHetznerAuction)
+	rec := &devbox.Reconciler{DB: d.Owner, Providers: map[string]devbox.Provider{fake.Name(): fake}}
+	det := &devbox.Detector{DB: d.Owner, Reconciler: rec, ProviderName: fake.Name(), HostNamePrefix: "zrl-devbox"}
+	h := newServer(t, d, d.Owner, "v", func(c *Config) {
+		c.DevboxReconciler = rec
+		c.DevboxDetector = det
+	})
+	ensureChanges(h)
+	session, _ := readySession(t, h)
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE grimm_sessions SET title = 'test backlog' WHERE id = $1`, session); err != nil {
+		t.Fatal(err)
+	}
+	if w := call(t, h, http.MethodPost, "/api/grimm/sessions/"+session+"/messages", `{"text":"The test backlog is long. Can you get me a burst devbox?"}`, sameOriginFetch); w.Code/100 != 2 {
+		t.Fatalf("message = %d %s", w.Code, w.Body.String())
+	}
+	b, _ := json.Marshal(grimm.Call{Verb: "devbox", Args: []string{"propose"}})
+	if w := call(t, anon(h), http.MethodPost, grimm.AgentPath, string(b), map[string]string{"Authorization": "Bearer " + keyOf(t, h, "host-1"), grimm.AgentHeader: "mgr-ready"}); w.Code != http.StatusOK {
+		t.Fatalf("propose = %d %s", w.Code, w.Body.String())
+	}
+
+	srv := serve(t, h)
+	out := os.Getenv("GRIMM_DEVBOX_OUT")
+	if out == "" {
+		out = t.TempDir()
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "python3", script, srv.URL, session, h.cookie.Name, h.cookie.Value, out)
+	got, err := cmd.CombinedOutput()
+	fmt.Println(string(got))
+	if err != nil {
+		t.Fatalf("browser capture failed: %v", err)
 	}
 }
