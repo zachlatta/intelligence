@@ -117,7 +117,7 @@ func TestModelTokensInApprovedQueuedRunSummaryAndStartRetry(t *testing.T) {
 		if err := json.Unmarshal(cmd.Args, &ws); err != nil || ws.Agent == nil {
 			t.Fatalf("workspace: %s %v", cmd.Args, err)
 		}
-		if !strings.Contains(ws.Agent.Prompt, "Build with GPT Sol (High) via codex/sol --thinking high on Test plan.") || !strings.Contains(ws.Agent.Prompt, "Keep {{frontier_model}} literal") || !strings.Contains(ws.Agent.Prompt, "workflow summarize") {
+		if !strings.Contains(ws.Agent.Prompt, "Build with GPT Sol (High) via codex/sol --thinking high on Test plan.") || !strings.Contains(ws.Agent.Prompt, "Keep {{frontier_model}} literal") || !strings.Contains(ws.Agent.Prompt, "intelligence workflow next") || strings.Contains(ws.Agent.Prompt, "workflow summarize") {
 			t.Fatalf("unexpanded or incomplete prompt: %s", ws.Agent.Prompt)
 		}
 	}

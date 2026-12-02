@@ -105,6 +105,21 @@ func TestOrchestratorSummarizesTheTaskBeforeStartingWork(t *testing.T) {
 	}
 }
 
+func TestOrchestratorOmitsSummarizeInstructionWhenSummaryAlreadySet(t *testing.T) {
+	t.Parallel()
+	p := mustOrchestratorPrompt(t, "Saved workflow", Starting, Vars{
+		Run:         "run-1",
+		Input:       "a long task",
+		TaskSummary: "Add readable summaries across workflows and DAG cards",
+	})
+	if strings.Contains(p, "intelligence workflow summarize") {
+		t.Errorf("orchestrator prompt should omit summarize command when TaskSummary is already set:\n%s", p)
+	}
+	if !strings.Contains(p, "In summaries, run titles and email subjects, keep people's names as Zach said or wrote them") {
+		t.Error("orchestrator prompt must still include the names rule when TaskSummary is already set")
+	}
+}
+
 func TestSavedOrchestratorPreservesNamesBeforeSummarizing(t *testing.T) {
 	t.Parallel()
 	d := clone(Starting)

@@ -312,3 +312,75 @@ func TestRunCreationAcceptsOptionalSummary(t *testing.T) {
 		t.Fatalf("conflicting summary idempotency = %d %s, want 409", conflictRec.Code, conflictRec.Body)
 	}
 }
+
+func TestOrchestratorPreservesExplicitSummaryAndSummarizesWhenMissing(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+
+	def := workflow.Starting
+	def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	wfID := createWorkflow(t, h, def)
+
+	// 1. Run started WITH an explicit summary: orchestrator prompt omits summarize command,
+	// and a late summarize move does not overwrite the caller-supplied summary.
+	const explicitSummary = "Propagate proposal summaries onto workflow runs and wrap DAG map cards"
+	withSummaryBody, _ := json.Marshal(map[string]any{
+		"workflowId": wfID,
+		"input":      "Long raw prompt text for run with explicit summary",
+		"summary":    explicitSummary,
+	})
+	rec := call(t, h, http.MethodPost, "/api/workflow-runs", string(withSummaryBody), sameOriginFetch)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/workflow-runs (with summary) = %d %s", rec.Code, rec.Body)
+	}
+	var withRun struct{ ID string }
+	_ = json.Unmarshal(rec.Body.Bytes(), &withRun)
+
+	code, promptRes := sqlPost(t, h, q("SELECT args->'agent'->>'prompt' FROM commands WHERE args->'agent'->'labels'->>'intelligence.run' = '"+withRun.ID+"' ORDER BY created_at DESC LIMIT 1"))
+	if code != http.StatusOK || len(promptRes.Rows) != 1 || promptRes.Rows[0][0] == nil {
+		t.Fatalf("orchestrator prompt lookup (with summary) = %d %+v", code, promptRes)
+	}
+	prompt := promptRes.Rows[0][0].(string)
+	if strings.Contains(prompt, "intelligence workflow summarize") {
+		t.Fatalf("orchestrator prompt should omit summarize command when summary was supplied")
+	}
+	if !strings.Contains(prompt, "In summaries, run titles and email subjects, keep people's names as Zach said or wrote them") {
+		t.Fatalf("orchestrator prompt must still carry the names rule when summary was supplied")
+	}
+	code, sumRes := sqlPost(t, h, q("SELECT task_summary FROM workflow_runs WHERE id = '"+withRun.ID+"'"))
+	if code != http.StatusOK || len(sumRes.Rows) != 1 || sumRes.Rows[0][0] != explicitSummary {
+		t.Fatalf("explicit task_summary = %d %+v, want %q", code, sumRes, explicitSummary)
+	}
+
+	// 2. Run started WITHOUT an explicit summary: orchestrator prompt includes summarize command,
+	// and calling summarize saves the summary.
+	withoutSummaryBody, _ := json.Marshal(map[string]any{
+		"workflowId": wfID,
+		"input":      "Long raw prompt text for run without explicit summary",
+	})
+	rec = call(t, h, http.MethodPost, "/api/workflow-runs", string(withoutSummaryBody), sameOriginFetch)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/workflow-runs (without summary) = %d %s", rec.Code, rec.Body)
+	}
+	var withoutRun struct{ ID string }
+	_ = json.Unmarshal(rec.Body.Bytes(), &withoutRun)
+
+	code, promptRes2 := sqlPost(t, h, q("SELECT args->'agent'->>'prompt' FROM commands WHERE args->'agent'->'labels'->>'intelligence.run' = '"+withoutRun.ID+"' ORDER BY created_at DESC LIMIT 1"))
+	if code != http.StatusOK || len(promptRes2.Rows) != 1 || promptRes2.Rows[0][0] == nil {
+		t.Fatalf("orchestrator prompt lookup (without summary) = %d %+v", code, promptRes2)
+	}
+	if prompt := promptRes2.Rows[0][0].(string); !strings.Contains(prompt, "intelligence workflow summarize --run "+withoutRun.ID+" --summary") {
+		t.Fatalf("orchestrator prompt missing summarize command for run without summary")
+	}
+
+	const agentSummary = "Crisp orchestrator summary for unsummarized run"
+	if code, msg := move(t, h, key, withoutRun.ID, map[string]string{"move": "summarize", "summary": agentSummary}); code != http.StatusOK {
+		t.Fatalf("summarize on unsummarized run = %d %s", code, msg)
+	}
+	code, sumRes2 := sqlPost(t, h, q("SELECT task_summary FROM workflow_runs WHERE id = '"+withoutRun.ID+"'"))
+	if code != http.StatusOK || len(sumRes2.Rows) != 1 || sumRes2.Rows[0][0] != agentSummary {
+		t.Fatalf("unsummarized run task_summary = %d %+v, want %q", code, sumRes2, agentSummary)
+	}
+}

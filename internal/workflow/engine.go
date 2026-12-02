@@ -470,6 +470,7 @@ func hasFixedDirectory(ctx context.Context, tx pgx.Tx, d Definition, host string
 type run struct {
 	ContinuedRun                                 string
 	ID, Host, Title, Input, Status, Repo, Branch string
+	TaskSummary                                  string
 	RequestedRepo                                string // explicit repo requested for the run; preserved across retries
 	WorkflowID                                   string
 	Account                                      int64
@@ -512,9 +513,11 @@ func (r run) skipReason() string {
 	return "immediate priority"
 }
 
-func (r run) vars() Vars { return Vars{Run: r.ID, Input: r.Input, Repo: r.Repo, Branch: r.Branch} }
+func (r run) vars() Vars {
+	return Vars{Run: r.ID, Input: r.Input, Repo: r.Repo, Branch: r.Branch, TaskSummary: r.TaskSummary}
+}
 
-const runSelect = `SELECT r.id::text, r.host, r.title, r.input, r.status, r.repo, r.branch, r.requested_repo, r.account_id, r.step, r.workspace_id,
+const runSelect = `SELECT r.id::text, r.host, r.title, r.task_summary, r.input, r.status, r.repo, r.branch, r.requested_repo, r.account_id, r.step, r.workspace_id,
 	r.project_agent_id, r.orchestrator_id, r.project_command::text, w.name, v.definition, r.start_retry_at, r.start_retries,
 	r.estimated_memory_bytes, r.estimated_memory_source, r.project_selected, r.started_by_hand, r.answer_expected, r.priority, r.workflow_id::text, coalesce(r.continued_run_id::text,''), r.host_chosen,
 	r.park_command::text, r.resume_queued_at, r.resume_prompt, r.resume_event_id, r.host_auto, r.reconnect_wait_due_at
@@ -523,7 +526,7 @@ const runSelect = `SELECT r.id::text, r.host, r.title, r.input, r.status, r.repo
 func scanRun(row pgx.Row) (run, error) {
 	var r run
 	var def []byte
-	err := row.Scan(&r.ID, &r.Host, &r.Title, &r.Input, &r.Status, &r.Repo, &r.Branch, &r.RequestedRepo, &r.Account, &r.Step, &r.WorkspaceID,
+	err := row.Scan(&r.ID, &r.Host, &r.Title, &r.TaskSummary, &r.Input, &r.Status, &r.Repo, &r.Branch, &r.RequestedRepo, &r.Account, &r.Step, &r.WorkspaceID,
 		&r.ProjectAgent, &r.Orchestrator, &r.ProjectCommand, &r.Name, &def, &r.StartRetryAt, &r.StartRetries, &r.EstimatedMemory, &r.EstimatedMemorySource, &r.ProjectSelected, &r.StartedByHand, &r.AnswerExpected, &r.Priority, &r.WorkflowID, &r.ContinuedRun, &r.HostChosen,
 		&r.ParkCommand, &r.ResumeQueuedAt, &r.ResumePrompt, &r.ResumeEventID, &r.HostAuto, &r.ReconnectWaitDueAt)
 	if errors.Is(err, pgx.ErrNoRows) {
