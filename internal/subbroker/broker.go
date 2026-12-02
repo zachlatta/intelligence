@@ -143,7 +143,7 @@ func (b *Broker) Enroll(ctx context.Context, account int64, host, provider, logi
 	return l, err
 }
 
-// loginColumns are what scanLogin reads, in order.
+// loginColumns must match scanLogin's targets one for one: every query that scans a Login selects them.
 const loginColumns = `id::text, provider, login, plan, status, access_expires_at, login_expires_at, next_refresh_at, enabled, last_refreshed_at, last_error`
 
 func scanLogin(l *Login) []any {

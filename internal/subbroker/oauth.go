@@ -43,7 +43,8 @@ const (
 // meter) and Claude Code's sessions.
 var claudeEnrollScopes = []string{"user:profile", "user:inference", "user:sessions:claude_code", "user:mcp_servers"}
 
-// EnrollStart is a started browser sign-in.
+// EnrollStart is what the browser needs to finish a sign-in: the page to open, and the ticket that
+// alone ties the pasted code back to its PKCE verifier (the server keeps no state between steps).
 type EnrollStart struct {
 	Provider     string `json:"provider"`
 	Login        string `json:"login,omitempty"`
