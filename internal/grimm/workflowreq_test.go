@@ -168,3 +168,104 @@ func TestWorkflowRequestApprovalAndSupervisorWakeups(t *testing.T) {
 		t.Fatalf("updateBody = %q", updateBody)
 	}
 }
+
+func TestResolveWorkflowUUIDPrefixAndAmbiguity(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	ctx := t.Context()
+	wf := workflow.NewEngine(r.d.Owner, r.s.now)
+	r.s.Workflows = wf
+
+	def := workflow.Starting
+	def.Host = "host-1"
+	def.Orchestrator.Provider = "antigravity"
+	def.Orchestrator.Model = "gemini-4-neon-medium"
+	def.Orchestrator.Thinking = ""
+	def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	def.Steps = []workflow.Step{
+		{ID: "build", Kind: workflow.KindStep, Title: "Build", Instructions: "Build it"},
+	}
+
+	wfID, err := wf.CreateWorkflow(ctx, r.acct, "Ship feature", "Ships a feature", def)
+	if err != nil {
+		t.Fatalf("CreateWorkflow: %v", err)
+	}
+	// Create a workflow whose name looks like hex to verify fallback to name match.
+	hexNameID, err := wf.CreateWorkflow(ctx, r.acct, "deadbeef", "Hex-named workflow", def)
+	if err != nil {
+		t.Fatalf("CreateWorkflow hex name: %v", err)
+	}
+
+	// Insert two workflows with a shared 8-char UUID prefix so we can test 409 ambiguity
+	// and unambiguous longer prefix resolution.
+	const (
+		dupID1 = "d909ea83-1111-4000-8000-000000000001"
+		dupID2 = "d909ea83-2222-4000-8000-000000000002"
+	)
+	var defJSON []byte
+	if err := r.d.Owner.QueryRow(ctx, `SELECT definition FROM workflow_versions WHERE workflow_id = $1 AND version = 1`, wfID).Scan(&defJSON); err != nil {
+		t.Fatalf("read definition json: %v", err)
+	}
+	for _, row := range []struct{ id, name string }{{dupID1, "Alpha Task"}, {dupID2, "Beta Task"}} {
+		r.exec(`INSERT INTO workflows (id, account_id, name, description, version, created_at, updated_at) VALUES ($1, $2, $3, '', 1, now(), now())`, row.id, r.acct, row.name)
+		r.exec(`INSERT INTO workflow_versions (workflow_id, account_id, version, definition, created_at) VALUES ($1, $2, 1, $3, now())`, row.id, r.acct, defJSON)
+	}
+
+	_ = r.ready()
+	r.setAgent("mgr", "idle")
+
+	// 1. Unambiguous 8-char prefix (as printed by `ctl workflow catalog`) succeeds.
+	out, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{
+		Verb: "workflow", Args: []string{"request"}, Workflow: shortID(wfID), Summary: "By 8-char prefix", Text: "Do thing 1",
+	})
+	if err != nil {
+		t.Fatalf("8-char prefix request failed: %v", err)
+	}
+	if !strings.Contains(out, "pending") {
+		t.Fatalf("unexpected output: %s", out)
+	}
+
+	// 2. Uppercase 8-char prefix also resolves.
+	out, err = r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{
+		Verb: "workflow", Args: []string{"request"}, Workflow: strings.ToUpper(shortID(wfID)), Summary: "By upper prefix", Text: "Do thing 2",
+	})
+	if err != nil {
+		t.Fatalf("uppercase 8-char prefix request failed: %v", err)
+	}
+	if !strings.Contains(out, "pending") {
+		t.Fatalf("unexpected output: %s", out)
+	}
+
+	// 3. Ambiguous 8-char prefix matching two workflows returns 409 Conflict.
+	_, err = r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{
+		Verb: "workflow", Args: []string{"request"}, Workflow: "d909ea83", Summary: "Ambiguous", Text: "Do thing 3",
+	})
+	if err == nil {
+		t.Fatal("expected 409 for ambiguous prefix, got nil")
+	}
+	if gerr, ok := err.(*Error); !ok || gerr.Status != 409 {
+		t.Fatalf("ambiguous prefix err = %v, want 409", err)
+	}
+
+	// 4. Longer unambiguous prefix resolves the right workflow.
+	out, err = r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{
+		Verb: "workflow", Args: []string{"request"}, Workflow: "d909ea83-1111", Summary: "Unambiguous longer", Text: "Do thing 4",
+	})
+	if err != nil {
+		t.Fatalf("longer prefix request failed: %v", err)
+	}
+	if !strings.Contains(out, "pending") {
+		t.Fatalf("unexpected output: %s", out)
+	}
+
+	// 5. Hex-like string that matches no UUID prefix still falls back to exact name match.
+	out, err = r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{
+		Verb: "workflow", Args: []string{"request"}, Workflow: "deadbeef", Summary: "Hex name fallback", Text: "Do thing 5",
+	})
+	if err != nil {
+		t.Fatalf("hex name fallback failed (wf %s): %v", hexNameID, err)
+	}
+	if !strings.Contains(out, "pending") {
+		t.Fatalf("unexpected output: %s", out)
+	}
+}

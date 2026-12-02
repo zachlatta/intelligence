@@ -194,3 +194,69 @@ func TestCLIWorkflowMove(t *testing.T) {
 		t.Error("usage does not document workflow move")
 	}
 }
+
+func TestCLIHelpFlags(t *testing.T) {
+	t.Parallel()
+	cases := [][]string{
+		{"--help"},
+		{"-h"},
+		{"ctl", "--help"},
+		{"ctl", "-h"},
+		{"bus", "--help"},
+		{"ctl", "workflow", "--help"},
+		{"ctl", "workflow", "request", "--help"},
+		{"ctl", "workflow", "request", "--workflow", "Factory Task", "-h"},
+		{"ctl", "archive", "-h"},
+	}
+	for _, args := range cases {
+		var out, errb bytes.Buffer
+		// Help must succeed without PASEO_AGENT_ID, HOST_SERVER, or any HTTP call.
+		code := CLI(t.Context(), args, func(string) string { return "" }, strings.NewReader(""), &out, &errb, nil)
+		if code != 0 {
+			t.Errorf("CLI(%v) exit = %d, want 0 (stderr=%q)", args, code, errb.String())
+		}
+		if errb.Len() != 0 {
+			t.Errorf("CLI(%v) stderr = %q, want empty", args, errb.String())
+		}
+		if !strings.Contains(out.String(), CLIUsage) {
+			t.Errorf("CLI(%v) stdout missing CLIUsage: %q", args, out.String())
+		}
+	}
+}
+
+func TestCLIMultiArgArchive(t *testing.T) {
+	t.Parallel()
+	c, err := ParseCLI([]string{"ctl", "archive", "athena"}, strings.NewReader(""))
+	if err != nil || c.Verb != "archive" || len(c.Args) != 1 || c.Args[0] != "athena" {
+		t.Fatalf("single archive = %+v, %v", c, err)
+	}
+	c, err = ParseCLI([]string{"ctl", "archive", "athena", "iris", "wren"}, strings.NewReader(""))
+	if err != nil || c.Verb != "archive" || len(c.Args) != 3 || c.Args[0] != "athena" || c.Args[1] != "iris" || c.Args[2] != "wren" {
+		t.Fatalf("multi archive = %+v, %v", c, err)
+	}
+	c, err = ParseCLI([]string{"ctl", "archive", "all"}, strings.NewReader(""))
+	if err != nil || c.Verb != "archive" || len(c.Args) != 1 || c.Args[0] != "all" {
+		t.Fatalf("archive all = %+v, %v", c, err)
+	}
+	if _, err := ParseCLI([]string{"ctl", "archive"}, strings.NewReader("")); err == nil {
+		t.Fatal("archive with no args was accepted")
+	}
+	if !strings.Contains(CLIUsage, "ctl archive <name...|all>") {
+		t.Error("CLIUsage does not document multi-arg ctl archive")
+	}
+}
+
+func TestManagerPromptDocumentsWorkflowRequestFlags(t *testing.T) {
+	t.Parallel()
+	p := managerPrompt(Session{Host: "host-1", Repo: "/w/app", Branch: "grimm/test", MaxWorkers: 8}, nil, nil)
+	for _, want := range []string{
+		"--after <run-or-proposal-id>",
+		"--after-condition on_success|on_any_finish",
+		"--secret-slot",
+		"--multiline-secret-slot",
+	} {
+		if !strings.Contains(p, want) {
+			t.Errorf("managerPrompt missing %q", want)
+		}
+	}
+}

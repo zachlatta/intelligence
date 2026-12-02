@@ -26,8 +26,20 @@ func shortID(id string) string {
 	return id
 }
 
-// resolveWorkflow finds an active (non-deleted) workflow for account by UUID or exact
-// case-insensitive name, and returns its configured host.
+func isUUIDPrefix(s string) bool {
+	if len(s) < 6 || len(s) > 36 {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F') || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// resolveWorkflow finds an active (non-deleted) workflow for account by full UUID, unambiguous
+// UUID prefix (>=6 hex/hyphen chars), or exact case-insensitive name, and returns its configured host.
 func resolveWorkflow(ctx context.Context, tx pgx.Tx, account int64, ref string) (id, name, host string, err error) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
@@ -44,33 +56,57 @@ func resolveWorkflow(ctx context.Context, tx pgx.Tx, account int64, ref string) 
 		if err != nil {
 			return "", "", "", err
 		}
-	} else {
+		return id, name, host, nil
+	}
+	type match struct{ id, name, host string }
+	collect := func(rows pgx.Rows) ([]match, error) {
+		return pgx.CollectRows(rows, func(r pgx.CollectableRow) (match, error) {
+			var m match
+			return m, r.Scan(&m.id, &m.name, &m.host)
+		})
+	}
+	if isUUIDPrefix(ref) {
 		rows, qerr := tx.Query(ctx, `SELECT w.id::text, w.name, coalesce(v.definition->>'host', '')
 			FROM workflows w
 			JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
-			WHERE w.account_id = $1 AND lower(w.name) = lower($2) AND w.deleted_at IS NULL
+			WHERE w.account_id = $1 AND w.id::text LIKE lower($2) || '%' AND w.deleted_at IS NULL
 			ORDER BY w.updated_at DESC LIMIT 2`, account, ref)
 		if qerr != nil {
 			return "", "", "", qerr
 		}
-		type match struct{ id, name, host string }
-		ms, cerr := pgx.CollectRows(rows, func(r pgx.CollectableRow) (match, error) {
-			var m match
-			return m, r.Scan(&m.id, &m.name, &m.host)
-		})
+		ms, cerr := collect(rows)
 		if cerr != nil {
 			return "", "", "", cerr
 		}
 		switch len(ms) {
-		case 0:
-			return "", "", "", refuse(404, "no active workflow named %q", ref)
 		case 1:
-			id, name, host = ms[0].id, ms[0].name, ms[0].host
+			return ms[0].id, ms[0].name, ms[0].host, nil
+		case 0:
+			// Fall back to exact case-insensitive name match.
 		default:
-			return "", "", "", conflict("multiple workflows are named %q; pass the workflow UUID instead", ref)
+			return "", "", "", conflict("multiple workflows match id prefix %q; pass a longer id or full UUID", ref)
 		}
 	}
-	return id, name, host, nil
+	rows, qerr := tx.Query(ctx, `SELECT w.id::text, w.name, coalesce(v.definition->>'host', '')
+		FROM workflows w
+		JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
+		WHERE w.account_id = $1 AND lower(w.name) = lower($2) AND w.deleted_at IS NULL
+		ORDER BY w.updated_at DESC LIMIT 2`, account, ref)
+	if qerr != nil {
+		return "", "", "", qerr
+	}
+	ms, cerr := collect(rows)
+	if cerr != nil {
+		return "", "", "", cerr
+	}
+	switch len(ms) {
+	case 0:
+		return "", "", "", refuse(404, "no active workflow named %q", ref)
+	case 1:
+		return ms[0].id, ms[0].name, ms[0].host, nil
+	default:
+		return "", "", "", conflict("multiple workflows are named %q; pass the workflow UUID instead", ref)
+	}
 }
 
 // chooseRunHost is the host a requested run starts on: hostFlag, one of account's hosts, or

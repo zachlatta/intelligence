@@ -436,9 +436,10 @@ func (s *Service) archiveTree(ctx context.Context, tx pgx.Tx, sess Session, root
 		}
 		if w.Status != "archived" {
 			list = append(list, wa{name: w.Name, agent: w.AgentID, cancel: stopFirst})
-		} else if len(list) == 0 {
-			return nil, conflict("%s is already archived", w.Name)
 		}
+	}
+	if len(list) == 0 {
+		return nil, nil
 	}
 	var names []string
 	for _, x := range list {

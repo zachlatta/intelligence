@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -37,7 +38,7 @@ A message, task or rule is the rest of the line, - for stdin, or --file PATH.
   ctl result <name>                      a worker's newest bus result (summary, artifacts, body), else its last reply
   ctl wait <name...> [--timeout S]       block until they finish (at most 10 minutes)
   ctl stop <name> [--tree]               interrupt a worker's turn (--tree: its sub-workers' too)
-  ctl archive <name|all>                 archive finished workers and their sub-workers (files stay)
+  ctl archive <name...|all>              archive finished workers and their sub-workers (files stay)
   ctl directive list | add <rule>|- | remove <n>
   ctl workflow catalog                   list saved workflows (name, trigger, host, steps)
   ctl workflow request --workflow <id|name> [--summary S] [--host H] [--replaces <proposal-id>] [--repo <path>] [--after <run-or-proposal-id>]... [--after-condition on_success|on_any_finish] [--secret-slot "<name>[: <purpose>]"]... [--multiline-secret-slot "<name>[: <purpose>]"]... <input>|-
@@ -77,6 +78,10 @@ It reaches the server with this host's key (HOST_SERVER and the key, as the host
 // CLI runs `intelligence grimm args...` and returns its exit code.
 func CLI(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer, client *http.Client) int {
 	call, err := ParseCLI(args, stdin)
+	if errors.Is(err, flag.ErrHelp) {
+		fmt.Fprintln(stdout, CLIUsage)
+		return 0
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "%v\n\n%s\n", err, CLIUsage)
 		return 2
@@ -130,6 +135,11 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 // ParseCLI reads a command line into the call the server runs.
 func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 	var c Call
+	for _, a := range args {
+		if a == "-h" || a == "--help" {
+			return c, flag.ErrHelp
+		}
+	}
 	if len(args) < 2 || (args[0] != "ctl" && args[0] != "bus") {
 		return c, errors.New("want ctl or bus, then a command")
 	}
@@ -345,10 +355,16 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 		if c.Text, err = text(1); err == nil && c.Text == "" {
 			err = errors.New("say needs a message")
 		}
-	case "ctl peek", "ctl result", "ctl stop", "ctl archive":
+	case "ctl peek", "ctl result", "ctl stop":
 		c.Verb = verb
 		if len(pos) != 1 {
 			return c, fmt.Errorf("%s needs one worker's name", verb)
+		}
+		c.Args = pos
+	case "ctl archive":
+		c.Verb = verb
+		if len(pos) == 0 {
+			return c, errors.New("archive needs at least one worker's name, or all")
 		}
 		c.Args = pos
 	case "ctl wait":
