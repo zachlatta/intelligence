@@ -39,9 +39,49 @@ const (
 	codexRedirectURL   = "http://localhost:1455/auth/callback"
 )
 
-// claudeEnrollScopes are what Claude Code asks for at sign-in: inference, the profile (its usage
-// meter) and Claude Code's sessions.
-var claudeEnrollScopes = []string{"user:profile", "user:inference", "user:sessions:claude_code", "user:mcp_servers"}
+// claudeEnrollScopes are exactly what Claude Code 2.1.332 asks for at a claude.ai sign-in: the
+// profile (its usage meter), inference, its sessions, MCP servers and file uploads.
+var claudeEnrollScopes = []string{"user:profile", "user:inference", "user:sessions:claude_code", "user:mcp_servers", "user:file_upload"}
+
+// claudePlans are Claude Code's names for a profile's organization_type.
+var claudePlans = map[string]string{"claude_max": "max", "claude_pro": "pro", "claude_enterprise": "enterprise", "claude_team": "team"}
+
+// claudeProfile reads a fresh sign-in's plan and rate-limit tier, as Claude Code does after
+// signing in (it never learns them later from a leased copy). A failed read leaves them empty.
+func claudeProfile(ctx context.Context, client *http.Client, e Endpoints, token string) (plan, tier, email string) {
+	if e.ClaudeProfileURL == "" {
+		return "", "", ""
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, e.ClaudeProfileURL, nil)
+	if err != nil {
+		return "", "", ""
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("anthropic-beta", "oauth-2025-04-20")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", e.userAgent(Claude))
+	res, err := client.Do(req)
+	if err != nil {
+		return "", "", ""
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return "", "", ""
+	}
+	var p struct {
+		Account struct {
+			Email string `json:"email"`
+		} `json:"account"`
+		Organization struct {
+			Type string `json:"organization_type"`
+			Tier string `json:"rate_limit_tier"`
+		} `json:"organization"`
+	}
+	if json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&p) != nil {
+		return "", "", ""
+	}
+	return claudePlans[p.Organization.Type], p.Organization.Tier, NormalizeLogin(p.Account.Email)
+}
 
 // EnrollStart is what the browser needs to finish a sign-in: the page to open, and the ticket that
 // alone ties the pasted code back to its PKCE verifier (the server keeps no state between steps).
@@ -198,6 +238,7 @@ func FinishEnroll(ctx context.Context, client *http.Client, box *secretbox.Box, 
 		RefreshToken string          `json:"refresh_token"`
 		IDToken      string          `json:"id_token"`
 		ExpiresIn    int64           `json:"expires_in"`
+		RefreshIn    int64           `json:"refresh_token_expires_in"`
 		Scope        string          `json:"scope"`
 		Error        json.RawMessage `json:"error"`
 		Account      struct {
@@ -224,8 +265,17 @@ func FinishEnroll(ctx context.Context, client *http.Client, box *secretbox.Box, 
 		if out.ExpiresIn <= 0 {
 			exp = now.Add(8 * time.Hour)
 		}
-		file = map[string]any{"claudeAiOauth": map[string]any{"accessToken": out.AccessToken, "refreshToken": out.RefreshToken,
-			"expiresAt": exp.UnixMilli(), "scopes": scopes}}
+		oauth := map[string]any{"accessToken": out.AccessToken, "refreshToken": out.RefreshToken, "expiresAt": exp.UnixMilli(), "scopes": scopes}
+		if out.RefreshIn > 0 {
+			oauth["refreshTokenExpiresAt"] = now.Add(time.Duration(out.RefreshIn) * time.Second).UnixMilli()
+		}
+		plan, tier, profileEmail := claudeProfile(ctx, client, e, out.AccessToken)
+		setIf(oauth, "subscriptionType", plan)
+		setIf(oauth, "rateLimitTier", tier)
+		if email == "" {
+			email = profileEmail
+		}
+		file = map[string]any{"claudeAiOauth": oauth}
 	case Codex:
 		var claims struct {
 			Email string `json:"email"`

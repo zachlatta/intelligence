@@ -17,7 +17,9 @@ import (
 // with. Each is the CLI's own, so a refreshed grant is exactly what the CLI would hold.
 type Endpoints struct {
 	ClaudeTokenURL, ClaudeClientID string
-	CodexTokenURL, CodexClientID   string
+	// ClaudeProfileURL is where Claude Code reads a login's plan and rate-limit tier after sign-in.
+	ClaudeProfileURL             string
+	CodexTokenURL, CodexClientID string
 	// Antigravity signs in with Google. Its CLI's OAuth client is not in the credential file, so
 	// the server is given it (BROKER_ANTIGRAVITY_CLIENT_ID and BROKER_ANTIGRAVITY_CLIENT_SECRET).
 	GoogleTokenURL, GoogleClientID, GoogleClientSecret string
@@ -56,12 +58,13 @@ func DefaultEndpoints(getenv func(string) string) Endpoints {
 		return def
 	}
 	return Endpoints{
-		ClaudeTokenURL: or("BROKER_CLAUDE_TOKEN_URL", "https://platform.claude.com/v1/oauth/token"),
-		ClaudeClientID: or("BROKER_CLAUDE_CLIENT_ID", "9d1c250a-e61b-44d9-88ed-5944d1962f5e"),
-		CodexTokenURL:  or("BROKER_CODEX_TOKEN_URL", "https://auth.openai.com/oauth/token"),
-		CodexClientID:  or("BROKER_CODEX_CLIENT_ID", "app_EMoamEEZ73f0CkXaXp7hrann"),
-		GoogleTokenURL: or("BROKER_GOOGLE_TOKEN_URL", "https://oauth2.googleapis.com/token"),
-		GoogleClientID: or("BROKER_ANTIGRAVITY_CLIENT_ID", ""), GoogleClientSecret: or("BROKER_ANTIGRAVITY_CLIENT_SECRET", ""),
+		ClaudeTokenURL:   or("BROKER_CLAUDE_TOKEN_URL", "https://platform.claude.com/v1/oauth/token"),
+		ClaudeClientID:   or("BROKER_CLAUDE_CLIENT_ID", "9d1c250a-e61b-44d9-88ed-5944d1962f5e"),
+		ClaudeProfileURL: or("BROKER_CLAUDE_PROFILE_URL", "https://api.anthropic.com/api/oauth/profile"),
+		CodexTokenURL:    or("BROKER_CODEX_TOKEN_URL", "https://auth.openai.com/oauth/token"),
+		CodexClientID:    or("BROKER_CODEX_CLIENT_ID", "app_EMoamEEZ73f0CkXaXp7hrann"),
+		GoogleTokenURL:   or("BROKER_GOOGLE_TOKEN_URL", "https://oauth2.googleapis.com/token"),
+		GoogleClientID:   or("BROKER_ANTIGRAVITY_CLIENT_ID", ""), GoogleClientSecret: or("BROKER_ANTIGRAVITY_CLIENT_SECRET", ""),
 		ClaudeUserAgent:      or("BROKER_CLAUDE_USER_AGENT", DefaultUserAgents[Claude]),
 		CodexUserAgent:       or("BROKER_CODEX_USER_AGENT", DefaultUserAgents[Codex]),
 		AntigravityUserAgent: or("BROKER_ANTIGRAVITY_USER_AGENT", DefaultUserAgents[Antigravity]),

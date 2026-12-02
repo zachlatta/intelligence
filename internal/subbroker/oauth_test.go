@@ -172,3 +172,51 @@ func TestBrowserEnrollAntigravityIsCLIOnly(t *testing.T) {
 		t.Fatalf("no key: %v", err)
 	}
 }
+
+// A browser-enrolled Claude login's file is what Claude Code itself writes after sign-in: the
+// CLI's scopes, the plan and rate-limit tier from the profile (api/oauth/profile), and the sign-in's
+// end from refresh_token_expires_in, so leases carry a plan and the Credentials page shows one.
+func TestBrowserEnrollClaudeReadsTheProfile(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 2, 20, 0, 0, 0, time.UTC)
+	fake := newFakeAuthServer(t, map[string]any{"access_token": "sk-ant-oat01-p", "refresh_token": "sk-ant-ort01-p", "expires_in": 28800,
+		"refresh_token_expires_in": 29 * 24 * 3600, "scope": strings.Join(claudeEnrollScopes, " "),
+		"account": map[string]any{"email_address": "someone@example.com"}})
+	var gotAuth, gotBeta string
+	profile := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth, gotBeta = r.Header.Get("Authorization"), r.Header.Get("anthropic-beta")
+		_, _ = w.Write([]byte(`{"account":{"uuid":"u","email":"someone@example.com"},
+			"organization":{"uuid":"o","organization_type":"claude_max","rate_limit_tier":"default_claude_max_20x"}}`))
+	}))
+	t.Cleanup(profile.Close)
+	e := Endpoints{ClaudeTokenURL: fake.srv.URL, ClaudeClientID: "c", ClaudeProfileURL: profile.URL}
+	box := newBox(t)
+	start, _ := StartEnroll(box, e, 1, Claude, "someone@example.com", now)
+	u, _ := url.Parse(start.AuthorizeURL)
+	if got := u.Query().Get("scope"); got != "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload" {
+		t.Fatalf("scopes %q", got)
+	}
+	state := fake.read(t, start.AuthorizeURL)
+	res, err := FinishEnroll(t.Context(), nil, box, e, 1, start.Ticket, "the-code#"+state, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotAuth != "Bearer sk-ant-oat01-p" || gotBeta != "oauth-2025-04-20" {
+		t.Fatalf("profile request %q %q", gotAuth, gotBeta)
+	}
+	c, err := ParseFile(Claude, res.File)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.SubscriptionType != "max" || c.RateLimitTier != "default_claude_max_20x" || !c.LoginExpiresAt.Equal(now.Add(29*24*time.Hour)) {
+		t.Fatalf("file %+v", c)
+	}
+	// and its lease carries them
+	lease, _ := LeaseFile(Claude, c)
+	if !strings.Contains(string(lease), `"subscriptionType": "max"`) || !strings.Contains(string(lease), "default_claude_max_20x") {
+		t.Fatalf("lease %s", lease)
+	}
+	if DefaultEndpoints(func(string) string { return "" }).ClaudeProfileURL != "https://api.anthropic.com/api/oauth/profile" {
+		t.Fatal("default profile endpoint")
+	}
+}
