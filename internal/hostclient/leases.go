@@ -119,3 +119,46 @@ func SwitchWithLeases(dir devboxsecrets.Dir, fallback func(ctx context.Context, 
 		return fallback(ctx, provider, login)
 	}
 }
+
+// LoginEnv is the env (Paseo's agent.create.request env, kept as the agent's launchEnv and
+// replayed on resume) that starts provider's agent on login: pointers only, never a token.
+//
+//   - no login: nothing; the agent runs on the host's own login, as before.
+//   - a provider dir leases nothing of (or no lease directory): INTELLIGENCE_LOGIN only; the host's
+//     own login.
+//   - a leased provider: the login's own RAM directory, which must hold its lease now, else the
+//     spawn is refused (never another account): Claude's CLAUDE_SECURESTORAGE_CONFIG_DIR (only
+//     the credential store moves; ~/.claude stays shared), Codex's CODEX_HOME when the host holds
+//     more than one Codex login (one: ~/.codex, whose auth.json a devbox links to the lease), and
+//     INTELLIGENCE_CREDENTIALS_DIR for the sandbox wrapper.
+func LoginEnv(dir *devboxsecrets.Dir, provider, login string) (map[string]string, error) {
+	login = strings.ToLower(strings.TrimSpace(login))
+	if login == "" {
+		return map[string]string{}, nil
+	}
+	env := map[string]string{"INTELLIGENCE_LOGIN": provider + ":" + login}
+	if dir == nil || devboxsecrets.ProviderDir(provider) == "" {
+		return env, nil
+	}
+	n, err := dir.Leased(provider)
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return env, nil
+	}
+	path, err := dir.LoginDir(provider, login)
+	if err != nil {
+		return nil, fmt.Errorf("cannot start a %s agent on %s: %w", provider, login, err)
+	}
+	switch provider {
+	case "claude":
+		env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] = path
+	case "codex":
+		if n > 1 {
+			env["CODEX_HOME"] = path
+		}
+	}
+	env["INTELLIGENCE_CREDENTIALS_DIR"] = path
+	return env, nil
+}

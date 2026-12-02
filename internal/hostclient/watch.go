@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/devboxsecrets"
 	"github.com/zachlatta/intelligence/internal/paseo"
 	"github.com/zachlatta/intelligence/internal/sandbox"
 )
@@ -28,6 +29,9 @@ type Watcher struct {
 	// Tags, when set, gives a workspace's tags (tags.go). It is asked once per workspace, and again
 	// only after it fails.
 	Tags func(workspaceID string) ([]string, error)
+	// Credentials, when set, is the host's RAM directory of broker-leased logins: create_agent
+	// starts an agent on its login's own directory there (LoginEnv).
+	Credentials *devboxsecrets.Dir
 	// Sandbox, when set, runs sandbox_create and sandbox_remove commands on this host.
 	Sandbox *sandbox.Manager
 	// DiagnoseProvider, when set, runs a provider diagnostic when a provider is in error state;
