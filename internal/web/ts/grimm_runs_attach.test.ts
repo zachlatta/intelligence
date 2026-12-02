@@ -424,6 +424,77 @@ describe("grimm.js turn merging of workflow cards", () => {
     }
   });
 
+  const runsEvent = (...items: object[]) => sessionStream().emit("workflow_runs", { items });
+  const turn = (p: { proposal_id: string }, withAttach = false) => sessionStream().emit("thread", {
+    reset: true, more: false, items: [
+      { item_id: "m1", at: at(0), kind: "human", body: "Queue it" },
+      { item_id: "m2", at: at(1), kind: "workflow_request", body: "Task", data: { proposalId: p.proposal_id, workflowName: "Factory Task" } },
+      ...(withAttach ? [{ item_id: "m3", at: at(2), kind: "workflow_attach", body: "Approve this", data: { itemKey: p.proposal_id, proposalId: p.proposal_id, targetKind: "proposal" } }] : []),
+      { item_id: "t1.1", at: at(3), kind: "assistant_message", body: "Requested it." },
+    ],
+  });
+
+  test("a request that no longer needs the human keeps its status card in the turn", async () => {
+    const { dom } = load();
+    try {
+      const box = dom.document.getElementById("g-items") as unknown as HTMLElement;
+      // Approved into a running run.
+      const running = { ...prop(4), proposal_status: "applied", run_id: "44440000-1111-4111-8111-111111111111", run_status: "running" };
+      runsEvent(running);
+      turn(running, true);
+      const card = box.querySelector('[data-id="m2"]') as unknown as HTMLElement;
+      expect(card).not.toBeNull();
+      expect(card.textContent).not.toContain("Approve & start");
+      expect(card.textContent?.toLowerCase()).toContain("running");
+      expect(box.querySelectorAll(".gw-card").length).toBe(1); // the attach stays merged: one card
+      expect(box.querySelector('[data-id="m3"]')).toBeNull();
+      expect(box.querySelector('[data-id="t1.1"] .gw-batch-approve')).toBeNull();
+
+      // Denied.
+      const denied = { ...prop(5), proposal_status: "denied" };
+      runsEvent(denied);
+      turn(denied);
+      const deniedCard = box.querySelector('[data-id="m2"]') as unknown as HTMLElement;
+      expect(deniedCard).not.toBeNull();
+      expect(deniedCard.textContent?.toLowerCase()).toContain("denied");
+    } finally {
+      await dom.cleanup();
+    }
+  });
+
+  test("a merged request comes back as its status card once it is approved", async () => {
+    const { dom } = load();
+    try {
+      const box = dom.document.getElementById("g-items") as unknown as HTMLElement;
+      const p1 = prop(6), p2 = prop(7);
+      runsEvent(p1, p2);
+      sessionStream().emit("thread", {
+        reset: true, more: false, items: [
+          { item_id: "m1", at: at(0), kind: "human", body: "Queue both" },
+          { item_id: "m2", at: at(1), kind: "workflow_request", body: "Task 6", data: { proposalId: p1.proposal_id, workflowName: "Factory Task" } },
+          { item_id: "m3", at: at(2), kind: "workflow_request", body: "Task 7", data: { proposalId: p2.proposal_id, workflowName: "Factory Task" } },
+          { item_id: "t1.1", at: at(3), kind: "assistant_message", body: "Requested both." },
+        ],
+      });
+      expect(box.querySelector('[data-id="m2"]')).toBeNull();
+      expect(box.querySelector('[data-id="t1.1"] .gw-batch-approve')?.textContent).toBe("Approve all (2)");
+
+      runsEvent({ ...p1, proposal_status: "applied", run_id: "66660000-1111-4111-8111-111111111111", run_status: "running" }, p2);
+      const card = box.querySelector('[data-id="m2"]') as unknown as HTMLElement;
+      expect(card).not.toBeNull();
+      expect(card.textContent).not.toContain("Approve & start");
+      expect(card.textContent?.toLowerCase()).toContain("running");
+      expect(box.querySelector('[data-id="m3"]')).toBeNull(); // still pending: still in the reply
+      expect(box.querySelector('[data-id="t1.1"] .gw-batch-approve')).toBeNull(); // one pending left is no group
+      // The status card sits in the turn, before the reply.
+      const order = [...box.querySelectorAll("[data-id]")].map((n) => (n as unknown as HTMLElement).dataset.id);
+      expect(order.indexOf("m2") < order.indexOf("t1.1")).toBe(true);
+      expect(order.indexOf("m1") < order.indexOf("m2")).toBe(true);
+    } finally {
+      await dom.cleanup();
+    }
+  });
+
   test("a workflow request and an attach of the same proposal in one turn show one card", async () => {
     const { dom, runs } = load();
     try {

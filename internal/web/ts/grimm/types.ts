@@ -348,6 +348,8 @@ export interface GrimmRunsAPI {
   renderDevboxCard?: (it?: GrimmThreadItem | null) => HTMLDivElement;
   updateDevboxProposals?: (items: DevboxProposal[]) => void;
   setMessageAttachments: (itemId: string, list: GrimmMessageAttachment[]) => void;
+  /** Whether the item (proposal, run or itemKey) is a proposal still waiting for the human's decision. */
+  isPendingProposal?: (key: string) => boolean;
   syncMessageActions: (msgNode: HTMLElement | null, text?: string, itemId?: string) => void;
   findMentionedPending: (text?: string) => GrimmWorkflowItem[];
   renderTray: () => void;

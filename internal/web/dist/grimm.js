@@ -1809,6 +1809,8 @@
   function reconcileWorkflowAttachments() {
     const mergedAttachIds = new Set;
     const byMsg = new Map;
+    const runs = window.grimmRuns;
+    const requestPending = (key) => !!(runs && typeof runs.isPendingProposal === "function" && runs.isPendingProposal(key));
     let turnStart = 0;
     const flushTurn = (from, to) => {
       const msgs = [];
@@ -1832,6 +1834,8 @@
         const d = c.it.data || {};
         const key = d.itemKey || d.proposalId || d.runId || "";
         if (!key)
+          continue;
+        if (c.it.kind === "workflow_request" && !requestPending(key))
           continue;
         const nextMsg = msgs.find((m) => m.idx > c.idx) || msgs[msgs.length - 1];
         if (!nextMsg)
@@ -2151,11 +2155,34 @@
     return true;
   }
   function refilterChat() {
+    if (!relayoutRows())
+      return;
+    if (S.ready && S.pinned)
+      scrollBottom(true);
+  }
+  function refreshWorkflowCards() {
+    const stick = nearBottom() && !loadingOlder;
+    const byMsg = relayoutRows();
+    if (!byMsg)
+      return;
+    const runs = window.grimmRuns;
+    if (runs && typeof runs.syncMessageActions === "function") {
+      for (const id of S.order) {
+        const it = S.items.get(id);
+        const node = S.nodes.get(id);
+        if (it && node && it.kind === "assistant_message")
+          runs.syncMessageActions(node, it.body || "", id);
+      }
+    }
+    if (S.ready && stick)
+      scrollBottom(true);
+  }
+  function relayoutRows() {
     const box = $("#g-items");
     if (!box)
-      return;
+      return null;
     const last = lastAssistantID();
-    const { mergedAttachIds } = reconcileWorkflowAttachments();
+    const { mergedAttachIds, byMsg } = reconcileWorkflowAttachments();
     for (const id of S.order) {
       const it = S.items.get(id);
       if (!it)
@@ -2173,8 +2200,7 @@
     }
     groupWorkedRuns();
     markSupersededReasoning();
-    if (S.ready && S.pinned)
-      scrollBottom(true);
+    return byMsg;
   }
   function rerenderNamedItems() {
     for (const it of S.items.values()) {
@@ -5479,6 +5505,7 @@ ${d.text}`))
           const runs = d.items || [];
           if (window.grimmRuns)
             window.grimmRuns.update(runs);
+          refreshWorkflowCards();
           fleetSetRuns(runs);
         },
         devbox_proposals: (d, lastEventId) => {

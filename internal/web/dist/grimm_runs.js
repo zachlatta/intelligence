@@ -676,6 +676,10 @@
     else
       msgAttachmentsById.delete(itemId);
   }
+  function isPendingProposal(key) {
+    const r = key ? runsByProposal.get(key) : undefined;
+    return !!(r && !r.run_id && !isReleased(r) && r.proposal_status === "pending");
+  }
   function isSessionArchived() {
     const root = document.getElementById("grimm");
     return !!(root && root.dataset.status === "archived");
@@ -2398,6 +2402,7 @@ ${nextInput}` : nextInput;
     renderDevboxCard,
     updateDevboxProposals,
     setMessageAttachments,
+    isPendingProposal,
     syncMessageActions,
     findMentionedPending,
     renderTray,

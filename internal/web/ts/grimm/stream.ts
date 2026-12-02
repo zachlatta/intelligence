@@ -3,7 +3,7 @@
 
 import { $ } from "./dom";
 import { S, knownNames, managerWorking } from "./state";
-import { applyDeltas, applyResetKeepingPlace, captureThreadAnchor, compareThreadItem, finishInitialPin, flushAllMarkdown, reconcileThread, rerenderNamedItems, restoreThreadAnchor, syncNewPill, upsertItems } from "./thread";
+import { applyDeltas, applyResetKeepingPlace, captureThreadAnchor, compareThreadItem, finishInitialPin, flushAllMarkdown, reconcileThread, refreshWorkflowCards, rerenderNamedItems, restoreThreadAnchor, syncNewPill, upsertItems } from "./thread";
 import { renderSession } from "./header";
 import { renderTeam } from "./team";
 import { renderDirectives, renderQuota } from "./panels";
@@ -142,6 +142,7 @@ export function connect(resumeId?: string): void {
         track(lastEventId);
         const runs = d.items || [];
         if (window.grimmRuns) window.grimmRuns.update(runs);
+        refreshWorkflowCards();
         fleetSetRuns(runs);
       },
       devbox_proposals: (d, lastEventId) => {

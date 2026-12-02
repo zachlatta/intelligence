@@ -689,6 +689,11 @@ function setMessageAttachments(itemId: string, list: GrimmMessageAttachment[]): 
   else msgAttachmentsById.delete(itemId);
 }
 
+function isPendingProposal(key: string): boolean {
+  const r = key ? runsByProposal.get(key) : undefined;
+  return !!(r && !r.run_id && !isReleased(r) && r.proposal_status === "pending");
+}
+
 function isSessionArchived(): boolean {
   const root = document.getElementById("grimm");
   return !!(root && root.dataset.status === "archived");
@@ -2421,6 +2426,7 @@ window.grimmRuns = {
   renderDevboxCard,
   updateDevboxProposals,
   setMessageAttachments,
+  isPendingProposal,
   syncMessageActions,
   findMentionedPending,
   renderTray,

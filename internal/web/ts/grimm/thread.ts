@@ -334,7 +334,12 @@ export function reconcileWorkflowAttachments(): { mergedAttachIds: Set<string>; 
   const byMsg = new Map<string, GrimmMessageAttachment[]>(); // msgItemId -> [{ proposalId, note }]
   // Partition S.order into manager turns separated by human messages or dividers. A turn's
   // workflow cards (workflow_request from `ctl workflow request`, workflow_attach from `ctl attach`)
-  // merge into its reply, once per item, so several requests share one Approve all.
+  // merge into its reply, once per item, so several requests share one Approve all. A request
+  // merges only while its proposal waits for the human; after that (approved, running, denied,
+  // stale) it shows as its own status card, as it does before the runs data arrives.
+  const runs = window.grimmRuns;
+  const requestPending = (key: string): boolean =>
+    !!(runs && typeof runs.isPendingProposal === "function" && runs.isPendingProposal(key));
   let turnStart = 0;
   const flushTurn = (from: number, to: number): void => {
     const msgs: { idx: number; it: GrimmThreadItem }[] = [];
@@ -355,6 +360,7 @@ export function reconcileWorkflowAttachments(): { mergedAttachIds: Set<string>; 
       const d = c.it.data || {};
       const key = d.itemKey || d.proposalId || d.runId || "";
       if (!key) continue;
+      if (c.it.kind === "workflow_request" && !requestPending(key)) continue;
       // Attach to the next manager message in this turn, or else the last one before it.
       const nextMsg = msgs.find((m) => m.idx > c.idx) || msgs[msgs.length - 1];
       if (!nextMsg) continue;
@@ -616,10 +622,34 @@ export function chatShows(it: GrimmThreadItem | undefined): boolean {
 // refilterChat renders the rows the filter now shows and drops the ones it hides, after the
 // viewport crosses the phone breakpoint.
 export function refilterChat(): void {
+  if (!relayoutRows()) return;
+  if (S.ready && S.pinned) scrollBottom(true);
+}
+
+// refreshWorkflowCards re-merges the turns' workflow cards after the runs data changed: a request
+// approved, denied or gone stale leaves its reply's actions and shows as its own status card.
+export function refreshWorkflowCards(): void {
+  const stick = nearBottom() && !loadingOlder;
+  const byMsg = relayoutRows();
+  if (!byMsg) return;
+  const runs = window.grimmRuns;
+  if (runs && typeof runs.syncMessageActions === "function") {
+    for (const id of S.order) {
+      const it = S.items.get(id);
+      const node = S.nodes.get(id);
+      if (it && node && it.kind === "assistant_message") runs.syncMessageActions(node, it.body || "", id);
+    }
+  }
+  if (S.ready && stick) scrollBottom(true);
+}
+
+// relayoutRows renders the rows the chat now shows and drops the ones it hides (filtered out, or
+// merged into a reply), in thread order; it returns the replies' merged workflow cards.
+function relayoutRows(): Map<string, GrimmMessageAttachment[]> | null {
   const box = $("#g-items");
-  if (!box) return;
+  if (!box) return null;
   const last = lastAssistantID();
-  const { mergedAttachIds } = reconcileWorkflowAttachments();
+  const { mergedAttachIds, byMsg } = reconcileWorkflowAttachments();
   for (const id of S.order) {
     const it = S.items.get(id);
     if (!it) continue;
@@ -630,7 +660,7 @@ export function refilterChat(): void {
   }
   groupWorkedRuns();
   markSupersededReasoning();
-  if (S.ready && S.pinned) scrollBottom(true);
+  return byMsg;
 }
 
 // rerenderNamedItems redraws the rows whose Markdown links worker names or worktree paths, after
