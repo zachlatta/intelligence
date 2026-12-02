@@ -112,17 +112,21 @@ func TestWorkflowQueueWakeupFilteringAndFolding(t *testing.T) {
 	// Clear workflow launch commands from Decide so we only observe manager wakeups.
 	r.exec(`UPDATE commands SET status = 'succeeded' WHERE kind = 'create_workspace'`)
 
-	// Run starts queued for memory -> wakes manager once (approved & started).
+	// Run starts queued for memory -> folded (approved & started does not wake manager).
 	r.exec(`UPDATE workflow_runs SET status = 'queued', queue_reason = 'host-1 is near capacity: memory 78% used now, about 85% with this one (queues at 80%)' WHERE id = $1`, runID)
 	r.reconcile(sid)
 	r.later(5 * time.Second)
 	r.reconcile(sid)
-	up := r.take("send_message")
-	if text, _ := up.Args["text"].(string); !strings.Contains(text, "approved and started") || !strings.Contains(text, "memory 78%") {
-		t.Fatalf("initial started+queued wakeup = %q", text)
+	if cmds := r.commands(); len(cmds) != 0 {
+		t.Fatalf("initial approved+queued start woke manager: %+v", cmds)
 	}
-	// Clear delivered send_message command so manager is idle again.
-	r.exec(`UPDATE commands SET status = 'succeeded' WHERE kind = 'send_message'`)
+	var startFold string
+	if err := r.d.Owner.QueryRow(ctx, `SELECT detail FROM grimm_wakeups WHERE session_id = $1 AND delivered_at IS NULL AND NOT wakes_manager`, sid).Scan(&startFold); err != nil {
+		t.Fatalf("expected folded approved+queued row: %v", err)
+	}
+	if !strings.Contains(startFold, "approved & started") || !strings.Contains(startFold, "memory 78%") {
+		t.Fatalf("initial started+queued foldLine = %q", startFold)
+	}
 
 	// Repeated queue re-checks with different memory percentages must NOT wake the manager.
 	for _, reason := range []string{
@@ -158,7 +162,7 @@ func TestWorkflowQueueWakeupFilteringAndFolding(t *testing.T) {
 	r.reconcile(sid)
 	r.later(5 * time.Second)
 	r.reconcile(sid)
-	up = r.take("send_message")
+	up := r.take("send_message")
 	if text, _ := up.Args["text"].(string); !strings.Contains(text, "2 runs queued on host-1 ahead of it") {
 		t.Fatalf("category change wakeup = %q", text)
 	}
@@ -185,19 +189,27 @@ func TestWorkflowQueueWakeupFilteringAndFolding(t *testing.T) {
 	}
 	r.exec(`UPDATE commands SET status = 'succeeded' WHERE kind = 'send_message'`)
 
-	// Dequeue -> MUST wake manager once, and not include stale "still queued" folded line.
+	// Dequeue -> folds silently (does not wake manager) and replaces any stale queued fold line.
 	r.later(1 * time.Minute)
 	r.exec(`UPDATE workflow_runs SET status = 'running', step = 0, queue_reason = '' WHERE id = $1`, runID)
 	r.reconcile(sid)
 	r.later(5 * time.Second)
 	r.reconcile(sid)
-	up = r.take("send_message")
-	text, _ := up.Args["text"].(string)
-	if !strings.Contains(text, "dequeued") {
-		t.Fatalf("dequeue wakeup = %q", text)
+	if cmds := r.commands(); len(cmds) != 0 {
+		t.Fatalf("dequeue woke manager: %+v", cmds)
 	}
-	if strings.Contains(text, "still queued") {
-		t.Fatalf("dequeue wakeup leaked stale folded queue line: %q", text)
+	var dequeueFold string
+	if err := r.d.Owner.QueryRow(ctx, `SELECT detail FROM grimm_wakeups WHERE session_id = $1 AND delivered_at IS NULL AND NOT wakes_manager`, sid).Scan(&dequeueFold); err != nil {
+		t.Fatalf("expected folded dequeue row: %v", err)
+	}
+	if !strings.Contains(dequeueFold, "dequeued") {
+		t.Fatalf("dequeue foldLine = %q", dequeueFold)
+	}
+	if strings.Contains(dequeueFold, "still queued") {
+		t.Fatalf("dequeue foldLine leaked stale queued text: %q", dequeueFold)
+	}
+	if got := r.one(`SELECT count(*) FROM grimm_events WHERE session_id = $1 AND event = 'workflow_dequeued'`, sid); got != int64(1) {
+		t.Fatalf("grimm_events workflow_dequeued = %v, want 1", got)
 	}
 }
 
@@ -258,14 +270,15 @@ func TestWorkflowRoutineTransitionsFoldedAndSignoffWakes(t *testing.T) {
 	// Clear workflow launch commands from Decide so we only observe manager wakeups.
 	r.exec(`UPDATE commands SET status = 'succeeded' WHERE kind = 'create_workspace'`)
 
-	// Initial start: runA is starting, runB is queued for memory.
+	// Initial start: runA is starting, runB is queued for memory -> both fold (no wakeup).
 	r.exec(`UPDATE workflow_runs SET status = 'starting', step = 0 WHERE id = $1`, runA)
 	r.exec(`UPDATE workflow_runs SET status = 'queued', step = 0, queue_reason = 'host-1 is near capacity: memory 80% used now' WHERE id = $1`, runB)
 	r.reconcile(sid)
 	r.later(5 * time.Second)
 	r.reconcile(sid)
-	_ = r.take("send_message")
-	r.exec(`UPDATE commands SET status = 'succeeded' WHERE kind = 'send_message'`)
+	if cmds := r.commands(); len(cmds) != 0 {
+		t.Fatalf("initial approved+started runs woke manager: %+v", cmds)
+	}
 
 	// 1. runA transitions starting -> running -> MUST NOT wake manager.
 	r.later(10 * time.Second)
@@ -301,16 +314,26 @@ func TestWorkflowRoutineTransitionsFoldedAndSignoffWakes(t *testing.T) {
 		t.Fatalf("repeated queue re-check woke manager: %+v", cmds)
 	}
 
-	// 4. runA reaches step 3/3 (signoff) -> MUST wake manager AND fold runB's queued status into the wakeup!
+	// 4. runA enters step 3/3 (signoff) while still running -> MUST NOT wake manager (folds).
 	r.later(10 * time.Second)
 	r.exec(`UPDATE workflow_runs SET status = 'running', step = 2 WHERE id = $1`, runA)
 	r.reconcile(sid)
 	r.later(5 * time.Second)
 	r.reconcile(sid)
+	if cmds := r.commands(); len(cmds) != 0 {
+		t.Fatalf("signoff step entry while running woke manager: %+v", cmds)
+	}
+
+	// 5. runA actually asks for human sign-off (status = waiting) -> MUST wake manager AND fold runB's queued status!
+	r.later(10 * time.Second)
+	r.exec(`UPDATE workflow_runs SET status = 'waiting', step = 2, note = 'Ready for sign-off?' WHERE id = $1`, runA)
+	r.reconcile(sid)
+	r.later(5 * time.Second)
+	r.reconcile(sid)
 	up := r.take("send_message")
 	text, _ := up.Args["text"].(string)
-	if !strings.Contains(text, "Human sign-off") {
-		t.Fatalf("signoff step wakeup missing step title: %q", text)
+	if !strings.Contains(text, "Human sign-off") || !strings.Contains(text, "ask_kind=signoff") {
+		t.Fatalf("waiting signoff wakeup missing step title or ask_kind: %q", text)
 	}
 	if !strings.Contains(text, shortID(runB)) || !strings.Contains(text, "still queued for memory") {
 		t.Fatalf("signoff wakeup did not fold runB's queued summary: %q", text)
@@ -401,11 +424,10 @@ func TestWakeupRateBoundedUnderSustainedQueueSpam(t *testing.T) {
 	r, wf, sid := setupWakeupWorkflowRig(t)
 	runID := requestAndApproveRun(t, r, wf, sid, "Long queued task")
 
-	// Initial approved+queued state wakes the manager once.
+	// Initial approved+queued state folds (does not wake manager).
 	r.exec(`UPDATE workflow_runs SET status = 'queued', queue_reason = 'host-1 is near capacity: memory 80% used now, about 86% with this one (queues at 80%)' WHERE id = $1`, runID)
-	initial := flushWakeups(t, r, sid)
-	if len(initial) != 1 {
-		t.Fatalf("initial wakeups = %d, want 1", len(initial))
+	if initial := flushWakeups(t, r, sid); len(initial) != 0 {
+		t.Fatalf("initial approved+queued wakeups = %d, want 0", len(initial))
 	}
 
 	// Simulate 6 hours of 1-minute queue re-checks (360 ticks) with fluctuating memory/GiB values.
@@ -455,8 +477,8 @@ func TestWakeupRateBoundedUnderSustainedQueueSpam(t *testing.T) {
 	run3 := requestAndApproveRun(t, r, wf, sid, "Queued task 3")
 	r.exec(`UPDATE workflow_runs SET status = 'queued', queue_reason = 'host-1 is near capacity: concurrency 4 of 4 active runs' WHERE id = $1`, run2)
 	r.exec(`UPDATE workflow_runs SET status = 'queued', queue_reason = 'host-1 is near capacity: load 1.60 per CPU now (queues at 1.50)' WHERE id = $1`, run3)
-	if wakes := flushWakeups(t, r, sid); len(wakes) != 1 {
-		t.Fatalf("multi-run initial start wakeups = %d, want 1 batched wakeup", len(wakes))
+	if wakes := flushWakeups(t, r, sid); len(wakes) != 0 {
+		t.Fatalf("multi-run initial start wakeups = %d, want 0 (folded)", len(wakes))
 	}
 
 	for tick := 1; tick <= 30; tick++ {
@@ -482,10 +504,10 @@ func TestRepeatedQueueDequeueAndStatusFoldIntoOneWakeup(t *testing.T) {
 	r, wf, sid := setupWakeupWorkflowRig(t)
 	runID := requestAndApproveRun(t, r, wf, sid, "Churning task")
 
-	// Initial start.
+	// Initial start folds.
 	r.exec(`UPDATE workflow_runs SET status = 'queued', step = 0, queue_reason = 'host-1 is near capacity: memory 82% used now' WHERE id = $1`, runID)
-	if wakes := flushWakeups(t, r, sid); len(wakes) != 1 {
-		t.Fatalf("initial wakeups = %d, want 1", len(wakes))
+	if wakes := flushWakeups(t, r, sid); len(wakes) != 0 {
+		t.Fatalf("initial wakeups = %d, want 0", len(wakes))
 	}
 
 	// Part A: Manager is mid-turn (busy). Run goes through repeated queue -> re-check -> dequeue ->
@@ -534,8 +556,8 @@ func TestRepeatedQueueDequeueAndStatusFoldIntoOneWakeup(t *testing.T) {
 	// produce 0 wakeups and fold in place to a single row containing only the latest transition.
 	run2 := requestAndApproveRun(t, r, wf, sid, "Routine status task")
 	r.exec(`UPDATE workflow_runs SET status = 'starting', step = 0 WHERE id = $1`, run2)
-	if wakes := flushWakeups(t, r, sid); len(wakes) != 1 {
-		t.Fatalf("run2 initial wakeups = %d, want 1", len(wakes))
+	if wakes := flushWakeups(t, r, sid); len(wakes) != 0 {
+		t.Fatalf("run2 initial wakeups = %d, want 0", len(wakes))
 	}
 
 	for _, tr := range []struct {
@@ -640,8 +662,8 @@ func TestResultsQuestionsAndAsksNeverFoldAway(t *testing.T) {
 	//    even immediately after folded routine transitions on the same run.
 	runID := requestAndApproveRun(t, r, wf, sid, "Ask lifecycle task")
 	r.exec(`UPDATE workflow_runs SET status = 'running', step = 0, orchestrator_id = 'orch-1' WHERE id = $1`, runID)
-	if wakes := flushWakeups(t, r, sid); len(wakes) != 1 {
-		t.Fatalf("run initial wakeups = %d, want 1", len(wakes))
+	if wakes := flushWakeups(t, r, sid); len(wakes) != 0 {
+		t.Fatalf("run initial wakeups = %d, want 0", len(wakes))
 	}
 
 	// Routine step advance folds silently first.
@@ -690,10 +712,12 @@ func TestResultsQuestionsAndAsksNeverFoldAway(t *testing.T) {
 		t.Fatalf("secret ask wakeup = %+v", wakes)
 	}
 
-	// 2d. Sign-off ask -> must wake with ask_kind=signoff.
+	// 2d. Sign-off step entry while running folds silently; sign-off ask wakes with ask_kind=signoff.
 	r.later(10 * time.Second)
 	r.exec(`UPDATE workflow_runs SET status = 'running', step = 3, note = '' WHERE id = $1`, runID)
-	_ = flushWakeups(t, r, sid) // entering signoff step wakes
+	if wakes := flushWakeups(t, r, sid); len(wakes) != 0 {
+		t.Fatalf("entering signoff step while running woke manager: %+v", wakes)
+	}
 	r.later(10 * time.Second)
 	if _, err := wf.MoveRun(ctx, "host-1", runID, workflow.Move{Move: "ask", Note: "SIGNOFF_ASK_1: ready to merge?"}); err != nil {
 		t.Fatalf("signoff ask: %v", err)
@@ -734,8 +758,8 @@ func TestInterleavedFoldableAndNonFoldableOrderingAndDeliveryInvariants(t *testi
 	r.exec(`UPDATE workflow_runs SET status = 'queued', step = 0, queue_reason = 'host-1 is near capacity: memory 81% used now' WHERE id = $1`, runA)
 	r.exec(`UPDATE workflow_runs SET status = 'starting', step = 0 WHERE id = $1`, runB)
 	r.exec(`UPDATE workflow_runs SET status = 'queued', step = 0, queue_reason = 'host-1 is near capacity: memory 81% used now', orchestrator_id = 'orch-c' WHERE id = $1`, runC)
-	if wakes := flushWakeups(t, r, sid); len(wakes) != 1 {
-		t.Fatalf("initial start wakeups = %d, want 1", len(wakes))
+	if wakes := flushWakeups(t, r, sid); len(wakes) != 0 {
+		t.Fatalf("initial start wakeups = %d, want 0", len(wakes))
 	}
 
 	// Hold manager busy while interleaved foldable and non-foldable events arrive.
@@ -847,5 +871,135 @@ func TestInterleavedFoldableAndNonFoldableOrderingAndDeliveryInvariants(t *testi
 	r.later(1 * time.Minute)
 	if wakes := flushWakeups(t, r, sid); len(wakes) != 0 {
 		t.Fatalf("idempotent reconcile produced unexpected wakeup: %+v", wakes)
+	}
+}
+
+func TestWorkflowBackLoopFoldingAndThirdWakeup(t *testing.T) {
+	t.Parallel()
+	r, wf, sid := setupWakeupWorkflowRig(t)
+	ctx := t.Context()
+
+	runID := requestAndApproveRun(t, r, wf, sid, "Review loop task")
+	r.exec(`UPDATE workflow_runs SET status = 'running', step = 0 WHERE id = $1`, runID)
+	if wakes := flushWakeups(t, r, sid); len(wakes) != 0 {
+		t.Fatalf("initial start wakeups = %d, want 0", len(wakes))
+	}
+
+	// 1st send-back -> folds silently (wakes_manager = false, 0 manager wakeups).
+	r.later(10 * time.Second)
+	r.exec(`INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, to_step, text) VALUES ($1, $2, $3, 'back', 2, 1, 'First review nit')`, runID, r.acct, r.s.now())
+	r.exec(`UPDATE workflow_runs SET status = 'running', step = 1 WHERE id = $1`, runID)
+	if wakes := flushWakeups(t, r, sid); len(wakes) != 0 {
+		t.Fatalf("1st send-back woke manager: %+v", wakes)
+	}
+	var fold1 string
+	if err := r.d.Owner.QueryRow(ctx, `SELECT detail FROM grimm_wakeups WHERE session_id = $1 AND delivered_at IS NULL AND NOT wakes_manager`, sid).Scan(&fold1); err != nil {
+		t.Fatalf("1st send-back missing folded row: %v", err)
+	}
+	if !strings.Contains(fold1, "sent back") || !strings.Contains(fold1, "First review nit") {
+		t.Fatalf("1st send-back foldLine = %q", fold1)
+	}
+
+	// 2nd send-back -> still folds silently.
+	r.later(10 * time.Second)
+	r.exec(`INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, to_step, text) VALUES ($1, $2, $3, 'back', 2, 1, 'Second review fix')`, runID, r.acct, r.s.now())
+	r.exec(`UPDATE workflow_runs SET status = 'running', step = 1 WHERE id = $1`, runID)
+	if wakes := flushWakeups(t, r, sid); len(wakes) != 0 {
+		t.Fatalf("2nd send-back woke manager: %+v", wakes)
+	}
+	var fold2 string
+	if err := r.d.Owner.QueryRow(ctx, `SELECT detail FROM grimm_wakeups WHERE session_id = $1 AND delivered_at IS NULL AND NOT wakes_manager`, sid).Scan(&fold2); err != nil {
+		t.Fatalf("2nd send-back missing folded row: %v", err)
+	}
+	if !strings.Contains(fold2, "sent back") || !strings.Contains(fold2, "Second review fix") {
+		t.Fatalf("2nd send-back foldLine = %q", fold2)
+	}
+
+	// 3rd send-back (>=3) -> possible stuck loop, MUST wake manager!
+	r.later(10 * time.Second)
+	r.exec(`INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, to_step, text) VALUES ($1, $2, $3, 'back', 2, 1, 'Third review failure')`, runID, r.acct, r.s.now())
+	r.exec(`UPDATE workflow_runs SET status = 'running', step = 1 WHERE id = $1`, runID)
+	wakes := flushWakeups(t, r, sid)
+	if len(wakes) != 1 {
+		t.Fatalf("3rd send-back wakeups = %d, want 1", len(wakes))
+	}
+	if !strings.Contains(wakes[0], "sent back") || !strings.Contains(wakes[0], "Third review failure") {
+		t.Fatalf("3rd send-back wakeup = %q", wakes[0])
+	}
+	// Activity feed must record all 3 send-backs.
+	if got := r.one(`SELECT count(*) FROM grimm_events WHERE session_id = $1 AND event = 'workflow_back'`, sid); got != int64(3) {
+		t.Fatalf("grimm_events workflow_back = %v, want 3", got)
+	}
+}
+
+func TestWorkflowApproveStartAndDequeueFoldWhileActionableWakes(t *testing.T) {
+	t.Parallel()
+	r, wf, sid := setupWakeupWorkflowRig(t)
+	ctx := t.Context()
+
+	// Every routine start status on approval must fold without waking manager.
+	for _, status := range []string{"starting", "running", "queued", "finding_project", "waiting_dependency"} {
+		runID := requestAndApproveRun(t, r, wf, sid, "Routine start "+status)
+		r.exec(`UPDATE workflow_runs SET status = $2, step = 0 WHERE id = $1`, runID, status)
+		if wakes := flushWakeups(t, r, sid); len(wakes) != 0 {
+			t.Fatalf("approved & started (%s) woke manager: %+v", status, wakes)
+		}
+		if status == "queued" {
+			// Dequeue from queued -> running must also fold.
+			r.later(10 * time.Second)
+			r.exec(`UPDATE workflow_runs SET status = 'running', step = 0, queue_reason = '' WHERE id = $1`, runID)
+			if wakes := flushWakeups(t, r, sid); len(wakes) != 0 {
+				t.Fatalf("dequeue (%s -> running) woke manager: %+v", status, wakes)
+			}
+		}
+	}
+
+	// Proposal approved whose run is ALREADY failed on first reconcile MUST wake (not fold).
+	failedOnStart := requestAndApproveRun(t, r, wf, sid, "Immediate fail")
+	r.exec(`UPDATE workflow_runs SET status = 'failed', error = 'missing workspace' WHERE id = $1`, failedOnStart)
+	wakes := flushWakeups(t, r, sid)
+	if len(wakes) != 1 || !strings.Contains(wakes[0], "**failed**") || !strings.Contains(wakes[0], "missing workspace") {
+		t.Fatalf("approved straight-to-failed wakeup = %+v", wakes)
+	}
+
+	// Rejected proposal MUST still wake.
+	if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{
+		Verb: "workflow", Args: []string{"request"}, Workflow: "Factory", Text: "To reject",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var rejProp string
+	if err := r.d.Owner.QueryRow(ctx, `SELECT proposal_id::text FROM grimm_workflow_runs WHERE session_id = $1 ORDER BY created_at DESC LIMIT 1`, sid).Scan(&rejProp); err != nil {
+		t.Fatal(err)
+	}
+	if err := wf.DecideWithReason(ctx, r.acct, rejProp, "reject", "Out of scope"); err != nil {
+		t.Fatal(err)
+	}
+	wakes = flushWakeups(t, r, sid)
+	if len(wakes) != 1 || !strings.Contains(wakes[0], "rejected") || !strings.Contains(wakes[0], "Out of scope") {
+		t.Fatalf("rejected proposal wakeup = %+v", wakes)
+	}
+
+	// Terminal/actionable states (failed, stalled, canceled, succeeded) MUST wake.
+	for _, tc := range []struct {
+		status string
+		needle string
+	}{
+		{"failed", "**failed**"},
+		{"stalled", "**stalled**"},
+		{"canceled", "**canceled**"},
+		{"succeeded", "**succeeded**"},
+	} {
+		runID := requestAndApproveRun(t, r, wf, sid, "Actionable "+tc.status)
+		r.exec(`UPDATE workflow_runs SET status = 'running', step = 0 WHERE id = $1`, runID)
+		if w := flushWakeups(t, r, sid); len(w) != 0 {
+			t.Fatalf("start for %s woke manager: %+v", tc.status, w)
+		}
+		r.later(10 * time.Second)
+		r.exec(`UPDATE workflow_runs SET status = $2 WHERE id = $1`, runID, tc.status)
+		w := flushWakeups(t, r, sid)
+		if len(w) != 1 || !strings.Contains(w[0], tc.needle) {
+			t.Fatalf("status %s wakeup = %+v, want %q", tc.status, w, tc.needle)
+		}
 	}
 }

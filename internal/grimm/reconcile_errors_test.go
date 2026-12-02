@@ -95,12 +95,12 @@ func failEachStatement(t *testing.T, r *rig, step func(context.Context, *Service
 
 // A reconcile that fails part way, at any of its statements, returns that failure and changes
 // nothing: the next one finds the session as it was and does the whole job, here delivering a
-// queued workflow run's wakeup to the manager.
+// waiting workflow run's wakeup to the manager.
 func TestAReconcileFailingAtAnyStatementReturnsItsErrorAndChangesNothing(t *testing.T) {
 	t.Parallel()
 	r, wf, sid := setupWakeupWorkflowRig(t)
-	runID := requestAndApproveRun(t, r, wf, sid, "Queued task")
-	r.exec(`UPDATE workflow_runs SET status = 'queued', queue_reason = 'host-1 is near capacity: memory 80% used now, about 86% with this one (queues at 80%)' WHERE id = $1`, runID)
+	runID := requestAndApproveRun(t, r, wf, sid, "Waiting task")
+	r.exec(`UPDATE workflow_runs SET status = 'waiting', note = 'Need clarification on target' WHERE id = $1`, runID)
 	r.reconcile(sid) // records the wakeup; the one after the debounce delivers it
 	r.later(5 * time.Second)
 	if err := failEachStatement(t, r, func(ctx context.Context, s *Service) error { return s.Reconcile(ctx, sid) }); err != nil {

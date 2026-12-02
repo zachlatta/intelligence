@@ -411,63 +411,93 @@ func TestRicherWorkflowWakeups(t *testing.T) {
 	var runID string
 	_ = r.d.Owner.QueryRow(ctx, `SELECT run_id::text FROM grimm_workflow_run_status WHERE proposal_id = $1`, propID).Scan(&runID)
 
-	// 1. Queued with reason
+	// 1. Queued with reason (approved & started queued folds silently)
 	r.exec(`UPDATE workflow_runs SET status = 'queued', queue_reason = 'Waiting for memory headroom on host-1' WHERE id = $1`, runID)
 	r.reconcile(sid)
 	var detail string
-	_ = r.d.Owner.QueryRow(ctx, `SELECT detail FROM grimm_wakeups WHERE session_id = $1 ORDER BY id DESC LIMIT 1`, sid).Scan(&detail)
+	var wakesMgr bool
+	_ = r.d.Owner.QueryRow(ctx, `SELECT detail, wakes_manager FROM grimm_wakeups WHERE session_id = $1 ORDER BY id DESC LIMIT 1`, sid).Scan(&detail, &wakesMgr)
+	if wakesMgr {
+		t.Fatalf("approved & started queued should fold (wakes_manager=false), got true: %q", detail)
+	}
 	if !strings.Contains(detail, "Waiting for memory headroom on host-1") {
-		t.Fatalf("queued wakeup missing queue_reason: %q", detail)
+		t.Fatalf("queued fold missing queue_reason: %q", detail)
 	}
 	if strings.Contains(detail, "Zach") {
 		t.Fatalf("wakeup should not hardcode personal name: %q", detail)
 	}
 
-	// 2. Dequeued -> running
+	// 2. Dequeued -> running (folds silently)
 	r.exec(`UPDATE workflow_runs SET status = 'running', step = 0, queue_reason = '' WHERE id = $1`, runID)
 	r.reconcile(sid)
-	_ = r.d.Owner.QueryRow(ctx, `SELECT detail FROM grimm_wakeups WHERE session_id = $1 ORDER BY id DESC LIMIT 1`, sid).Scan(&detail)
+	_ = r.d.Owner.QueryRow(ctx, `SELECT detail, wakes_manager FROM grimm_wakeups WHERE session_id = $1 ORDER BY id DESC LIMIT 1`, sid).Scan(&detail, &wakesMgr)
+	if wakesMgr {
+		t.Fatalf("dequeued should fold (wakes_manager=false), got true: %q", detail)
+	}
 	if !strings.Contains(detail, "dequeued") {
-		t.Fatalf("expected dequeued wakeup, got: %q", detail)
+		t.Fatalf("expected dequeued fold, got: %q", detail)
 	}
 
-	// 3. Gate send-back (back event)
+	// 3. Gate send-back (1st and 2nd fold; 3rd wakes)
 	r.exec(`UPDATE workflow_runs SET status = 'running', step = 0 WHERE id = $1`, runID)
 	r.exec(`INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, to_step, text) VALUES ($1, $2, now(), 'back', 1, 0, 'Unit test TestFoo failed with race')`, runID, r.acct)
 	r.reconcile(sid)
-	_ = r.d.Owner.QueryRow(ctx, `SELECT detail FROM grimm_wakeups WHERE session_id = $1 ORDER BY id DESC LIMIT 1`, sid).Scan(&detail)
+	_ = r.d.Owner.QueryRow(ctx, `SELECT detail, wakes_manager FROM grimm_wakeups WHERE session_id = $1 ORDER BY id DESC LIMIT 1`, sid).Scan(&detail, &wakesMgr)
+	if wakesMgr {
+		t.Fatalf("1st send-back should fold (wakes_manager=false), got true: %q", detail)
+	}
 	if !strings.Contains(detail, "sent back") || !strings.Contains(detail, "Unit test TestFoo failed with race") {
-		t.Fatalf("back wakeup = %q", detail)
+		t.Fatalf("1st back fold = %q", detail)
+	}
+	r.exec(`INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, to_step, text) VALUES ($1, $2, now(), 'back', 1, 0, '2nd review loop')`, runID, r.acct)
+	r.reconcile(sid)
+	_ = r.d.Owner.QueryRow(ctx, `SELECT detail, wakes_manager FROM grimm_wakeups WHERE session_id = $1 ORDER BY id DESC LIMIT 1`, sid).Scan(&detail, &wakesMgr)
+	if wakesMgr {
+		t.Fatalf("2nd send-back should fold (wakes_manager=false), got true: %q", detail)
+	}
+	r.exec(`INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, to_step, text) VALUES ($1, $2, now(), 'back', 1, 0, '3rd review loop stuck')`, runID, r.acct)
+	r.reconcile(sid)
+	_ = r.d.Owner.QueryRow(ctx, `SELECT detail, wakes_manager FROM grimm_wakeups WHERE session_id = $1 ORDER BY id DESC LIMIT 1`, sid).Scan(&detail, &wakesMgr)
+	if !wakesMgr || !strings.Contains(detail, "sent back") || !strings.Contains(detail, "3rd review loop stuck") {
+		t.Fatalf("3rd back wakeup (wakes=%v) = %q", wakesMgr, detail)
 	}
 
 	// 4. Waiting clarification with > 800-char question (must NOT be truncated at 600 chars!)
 	longQ := "Question prefix: " + strings.Repeat("detail ", 120) + "TAIL_MARKER_999"
 	r.exec(`UPDATE workflow_runs SET status = 'waiting', step = 0, note = $2 WHERE id = $1`, runID, longQ)
 	r.reconcile(sid)
-	_ = r.d.Owner.QueryRow(ctx, `SELECT detail FROM grimm_wakeups WHERE session_id = $1 ORDER BY id DESC LIMIT 1`, sid).Scan(&detail)
-	if !strings.Contains(detail, "TAIL_MARKER_999") || !strings.Contains(detail, "ask_kind=clarification") {
-		t.Fatalf("clarification wakeup truncated or missing ask_kind: %q", detail)
+	_ = r.d.Owner.QueryRow(ctx, `SELECT detail, wakes_manager FROM grimm_wakeups WHERE session_id = $1 ORDER BY id DESC LIMIT 1`, sid).Scan(&detail, &wakesMgr)
+	if !wakesMgr || !strings.Contains(detail, "TAIL_MARKER_999") || !strings.Contains(detail, "ask_kind=clarification") {
+		t.Fatalf("clarification wakeup (wakes=%v) truncated or missing ask_kind: %q", wakesMgr, detail)
 	}
 	if strings.Contains(detail, "Zach") {
 		t.Fatalf("wakeup should not hardcode personal name: %q", detail)
 	}
 
-	// 5. Waiting signoff
-	r.exec(`UPDATE workflow_runs SET status = 'waiting', step = 2, note = 'Ready to land?' WHERE id = $1`, runID)
+	// 5a. Entering signoff step while running folds silently
+	r.exec(`UPDATE workflow_runs SET status = 'running', step = 2, note = '' WHERE id = $1`, runID)
 	r.reconcile(sid)
-	_ = r.d.Owner.QueryRow(ctx, `SELECT detail FROM grimm_wakeups WHERE session_id = $1 ORDER BY id DESC LIMIT 1`, sid).Scan(&detail)
-	if !strings.Contains(detail, "ask_kind=signoff") {
-		t.Fatalf("signoff wakeup = %q", detail)
+	_ = r.d.Owner.QueryRow(ctx, `SELECT detail, wakes_manager FROM grimm_wakeups WHERE session_id = $1 ORDER BY id DESC LIMIT 1`, sid).Scan(&detail, &wakesMgr)
+	if wakesMgr {
+		t.Fatalf("signoff step entry while running should fold (wakes_manager=false), got true: %q", detail)
 	}
 
-	// 6. Succeeded with summary + deliverables
+	// 5b. Waiting signoff wakes manager
+	r.exec(`UPDATE workflow_runs SET status = 'waiting', step = 2, note = 'Ready to land?' WHERE id = $1`, runID)
+	r.reconcile(sid)
+	_ = r.d.Owner.QueryRow(ctx, `SELECT detail, wakes_manager FROM grimm_wakeups WHERE session_id = $1 ORDER BY id DESC LIMIT 1`, sid).Scan(&detail, &wakesMgr)
+	if !wakesMgr || !strings.Contains(detail, "ask_kind=signoff") {
+		t.Fatalf("signoff wakeup (wakes=%v) = %q", wakesMgr, detail)
+	}
+
+	// 6. Succeeded with summary + deliverables wakes manager
 	r.exec(`INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text) VALUES ($1, $2, now(), 'claim', 0, 'pr/42')`, runID, r.acct)
 	r.exec(`INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text) VALUES ($1, $2, now(), 'done', 2, 'Shipped v3 cleanly')`, runID, r.acct)
 	r.exec(`UPDATE workflow_runs SET status = 'succeeded' WHERE id = $1`, runID)
 	r.reconcile(sid)
-	_ = r.d.Owner.QueryRow(ctx, `SELECT detail FROM grimm_wakeups WHERE session_id = $1 ORDER BY id DESC LIMIT 1`, sid).Scan(&detail)
-	if !strings.Contains(detail, "Shipped v3 cleanly") || !strings.Contains(detail, "pr/42") {
-		t.Fatalf("succeeded wakeup missing summary/deliverables: %q", detail)
+	_ = r.d.Owner.QueryRow(ctx, `SELECT detail, wakes_manager FROM grimm_wakeups WHERE session_id = $1 ORDER BY id DESC LIMIT 1`, sid).Scan(&detail, &wakesMgr)
+	if !wakesMgr || !strings.Contains(detail, "Shipped v3 cleanly") || !strings.Contains(detail, "pr/42") {
+		t.Fatalf("succeeded wakeup (wakes=%v) missing summary/deliverables: %q", wakesMgr, detail)
 	}
 }
 

@@ -1902,13 +1902,26 @@ func formatWaitDuration(d time.Duration) string {
 	return fmt.Sprintf("%dm", m)
 }
 
+// backWakeThreshold is the number of send-back events on a run at or above which
+// Grimm wakes the manager (possible stuck review loop). Normal 1st/2nd send-backs fold.
+const backWakeThreshold = 3
+
+func isRoutineStartStatus(status string) bool {
+	switch status {
+	case "starting", "running", "queued", "finding_project", "waiting_dependency":
+		return true
+	default:
+		return false
+	}
+}
+
 // reconcileWorkflowRuns checks every workflow request in sess for proposal decisions and run
 // milestones, updating grimm_workflow_runs and queueing debounced "[Grimm update]" wakeups for
 // actionable events while folding routine transitions into the next real wakeup.
 func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Session) (bool, error) {
 	rows, err := tx.Query(ctx, `SELECT g.id, g.run_id IS NULL, coalesce(g.proposal_id::text, ''), g.last_proposal_status, g.last_run_status, g.last_run_step, g.last_run_note,
 		g.last_queue_reason, g.last_queue_category, g.queued_since, g.last_queue_notified_at, g.last_back_event_id, g.last_ask_event_id,
-		s.workflow_name, s.proposal_status, s.reject_reason, coalesce(s.run_id::text, ''), s.run_status, s.run_step, s.step_count, s.step_title, s.step_kind, s.require_human_signoff,
+		s.workflow_name, s.proposal_status, s.reject_reason, coalesce(s.run_id::text, ''), s.run_status, s.run_step, s.step_count, s.step_title,
 		s.run_note, s.run_error, s.waiting_on,
 		s.queue_reason, s.ask_kind, s.ask_event_id, s.last_back_event_id, s.last_back_reason, s.last_back_step, s.last_back_to_step,
 		s.done_summary, s.deliverables
@@ -1934,8 +1947,7 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 		runID                               string
 		runStatus                           string
 		runStep, stepCount                  int
-		stepTitle, stepKind                 string
-		requireHumanSignoff                 bool
+		stepTitle                           string
 		runNote, runError, waitingOn        string
 		queueReason, askKind                string
 		askEventID                          int64
@@ -1949,7 +1961,7 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 		var x row
 		return x, r.Scan(&x.linkID, &x.noRunID, &x.propID, &x.lastProp, &x.lastRun, &x.lastStep, &x.lastNote,
 			&x.lastQueueReason, &x.lastQueueCategory, &x.queuedSince, &x.lastQueueNotifiedAt, &x.lastBackEventID, &x.lastAskEventID,
-			&x.wfName, &x.propStatus, &x.rejectReason, &x.runID, &x.runStatus, &x.runStep, &x.stepCount, &x.stepTitle, &x.stepKind, &x.requireHumanSignoff,
+			&x.wfName, &x.propStatus, &x.rejectReason, &x.runID, &x.runStatus, &x.runStep, &x.stepCount, &x.stepTitle,
 			&x.runNote, &x.runError, &x.waitingOn,
 			&x.queueReason, &x.askKind, &x.askEventID, &x.backEventID, &x.backReason, &x.backStep, &x.backToStep,
 			&x.doneSummary, &x.deliverablesRaw)
@@ -2095,17 +2107,18 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 		evLevel = "info"
 		wakes := true
 		switch {
-		case propChanged && x.propStatus == "applied":
+		case propChanged && x.propStatus == "applied" && isRoutineStartStatus(x.runStatus):
 			evKind = "workflow_started"
 			sum = fmt.Sprintf("workflow %s approved & started (%s)", x.wfName, x.runStatus)
-			detail = fmt.Sprintf("Workflow **%s** was approved and started (run `%s`, status: `%s`", x.wfName, shortRun, x.runStatus)
+			wakes = false
+			foldLine = fmt.Sprintf("`%s` (%s) approved & started (`%s`", shortRun, x.wfName, x.runStatus)
 			if stepLabel != "" {
-				detail += ", " + stepLabel
+				foldLine += ", " + stepLabel
 			}
 			if x.runStatus == "queued" && x.queueReason != "" {
-				detail += ", queue reason: " + x.queueReason
+				foldLine += ", queue reason: " + x.queueReason
 			}
-			detail += ")."
+			foldLine += ")"
 		case x.runStatus == "queued":
 			evKind = "workflow_queued"
 			sum = fmt.Sprintf("workflow %s queued", x.wfName)
@@ -2138,20 +2151,33 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 		case dequeued && x.runStatus != "waiting" && x.runStatus != "succeeded" && x.runStatus != "failed" && x.runStatus != "canceled" && x.runStatus != "stalled":
 			evKind = "workflow_dequeued"
 			sum = fmt.Sprintf("workflow %s dequeued (%s)", x.wfName, x.runStatus)
-			detail = fmt.Sprintf("Workflow **%s** (run `%s`) **dequeued** and is now `%s`", x.wfName, shortRun, x.runStatus)
+			wakes = false
+			foldLine = fmt.Sprintf("`%s` (%s) dequeued (`%s`", shortRun, x.wfName, x.runStatus)
 			if stepLabel != "" {
-				detail += " at " + stepLabel
+				foldLine += ", " + stepLabel
 			}
-			detail += "."
+			foldLine += ")"
 		case backChanged && x.runStatus != "waiting" && x.runStatus != "failed" && x.runStatus != "canceled":
+			var backCount int
+			if err := tx.QueryRow(ctx, `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind = 'back'`, x.runID).Scan(&backCount); err != nil {
+				return false, err
+			}
 			evKind = "workflow_back"
 			evLevel = "warn"
 			sum = fmt.Sprintf("workflow %s sent back to %s", x.wfName, stepLabel)
-			detail = fmt.Sprintf("Workflow **%s** (run `%s`) was **sent back** to **%s**", x.wfName, shortRun, stepLabel)
-			if x.backReason != "" {
-				detail += ": " + x.backReason
+			if backCount >= backWakeThreshold {
+				detail = fmt.Sprintf("Workflow **%s** (run `%s`) was **sent back** to **%s** (%d send-backs — possible stuck loop)", x.wfName, shortRun, stepLabel, backCount)
+				if x.backReason != "" {
+					detail += ": " + x.backReason
+				} else {
+					detail += "."
+				}
 			} else {
-				detail += "."
+				wakes = false
+				foldLine = fmt.Sprintf("`%s` (%s) sent back to %s", shortRun, x.wfName, stepLabel)
+				if x.backReason != "" {
+					foldLine += ": " + x.backReason
+				}
 			}
 		case x.runStatus == "waiting":
 			evKind = "workflow_waiting"
@@ -2245,12 +2271,8 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 		case x.runStep != x.lastStep && x.runStep >= 0:
 			evKind = "workflow_step"
 			sum = fmt.Sprintf("workflow %s -> %s", x.wfName, stepLabel)
-			if x.stepKind == "signoff" || x.requireHumanSignoff {
-				detail = fmt.Sprintf("Workflow **%s** (run `%s`) reached **%s** (status: `%s`).", x.wfName, shortRun, stepLabel, x.runStatus)
-			} else {
-				wakes = false
-				foldLine = fmt.Sprintf("`%s` (%s) moved to %s (`%s`)", shortRun, x.wfName, stepLabel, x.runStatus)
-			}
+			wakes = false
+			foldLine = fmt.Sprintf("`%s` (%s) moved to %s (`%s`)", shortRun, x.wfName, stepLabel, x.runStatus)
 		case x.runStatus != x.lastRun:
 			evKind = "workflow_status"
 			sum = fmt.Sprintf("workflow %s is %s", x.wfName, x.runStatus)
