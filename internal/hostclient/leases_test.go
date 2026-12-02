@@ -114,8 +114,20 @@ func TestSwitchLoginPrefersLeases(t *testing.T) {
 	if !strings.Contains(string(b), "x-g") {
 		t.Fatalf("active %s", b)
 	}
-	if _, err := sw(t.Context(), "claude", "nobody@example.com"); err == nil {
-		t.Fatal("switched to an unleased login")
+	// a host with both: its own cswap login is switched by cswap, never refused for want of a lease
+	if slot, err := sw(t.Context(), "claude", "own@example.com"); err != nil || slot != 7 {
+		t.Fatalf("own login on a host with leases: %d %v", slot, err)
+	}
+	if b2, _ := os.ReadFile(filepath.Join(dir.Path, devboxsecrets.ClaudeFile)); string(b2) != string(b) {
+		t.Fatal("a cswap switch changed the leased active file")
+	}
+	// with no cswap (a devbox), a login it has no lease of still fails
+	none := SwitchWithLeases(dir, func(context.Context, string, string) (int, error) { return 0, errors.New("cswap: not installed") })
+	if _, err := none(t.Context(), "claude", "nobody@example.com"); err == nil {
+		t.Fatal("switched to an unleased login with no cswap")
+	}
+	if slot, err := none(t.Context(), "claude", "Grace@Example.com"); err != nil || slot != 2 {
+		t.Fatalf("leased login, any case: %d %v", slot, err)
 	}
 }
 

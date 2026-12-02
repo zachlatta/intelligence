@@ -104,15 +104,16 @@ func FetchLeases(client *http.Client, server string, keys *Keys) func(context.Co
 	}
 }
 
-// SwitchWithLeases is switch_login for a host that may hold leases: a leased Claude login is
-// switched in its RAM directory; anything else goes to fallback (cswap).
+// SwitchWithLeases is switch_login for a host that may hold leases: a Claude login it holds a
+// lease of is switched in its RAM directory; any other (the host's own cswap login, on a host
+// with both) goes to fallback (cswap), which fails where there is none.
 func SwitchWithLeases(dir devboxsecrets.Dir, fallback func(ctx context.Context, provider, login string) (int, error)) func(ctx context.Context, provider, login string) (int, error) {
 	return func(ctx context.Context, provider, login string) (int, error) {
 		if provider == "claude" {
 			if st, ok, err := dir.State(); err == nil && ok {
 				for _, l := range st.Leases {
-					if l.Provider == "claude" {
-						return dir.SwitchClaude(login)
+					if l.Provider == "claude" && strings.EqualFold(l.Login, login) {
+						return dir.SwitchClaude(l.Login)
 					}
 				}
 			}
