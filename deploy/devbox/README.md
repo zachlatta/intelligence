@@ -216,8 +216,11 @@ server refuses to start with any other value.
   expiry stays under its spend cap, trying at most three, else fails with `ErrSoldOut` and buys
   nothing. The order (`addon[]=primary_ipv4`) and Rescue authorize a temporary ed25519 key that is
   removed from Robot when Create returns. Once the order is ready it names the server after the
-  host, arms Rescue, hardware-resets into it (SSH pinned to the host keys Robot reports; a Rescue
-  without them is refused), copies `devbox-install` and the optional overlay (enrollment files),
+  host, arms Rescue, hardware-resets into it (SSH pinned to the host keys Robot reports; Robot's
+  activation answers `"host_key": []`, so the provider reads `GET /boot/{n}/rescue/last` and
+  `GET /boot/{n}/rescue` until Robot reports the keys of the Rescue its key booted, reads again on a
+  host key mismatch, and connects to nothing before then; a Rescue Robot never reports keys for is
+  refused), copies `devbox-install` and the optional overlay (enrollment files),
   and runs the installer with a presigned image URL (1 hour), the image sha256 and a fresh unlock
   key. The LUKS passphrase is 32 random bytes as 64 hex characters, in this process's memory only,
   sent on stdin; after the reboot it goes once to the dropbear pinned from the installer's output,

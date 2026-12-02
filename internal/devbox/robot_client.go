@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -258,28 +259,115 @@ type RobotKeyRef struct {
 	} `json:"key"`
 }
 
+// RobotRescue is a Rescue activation as Robot reports it.
+type RobotRescue struct {
+	Active bool
+	// AuthorizedKeys are the Robot fingerprints of the keys the activation authorized.
+	AuthorizedKeys []string
+	// HostKeys pins the Rescue's SSH host keys (CheckHostKey's forms: Robot's MD5 or an OpenSSH
+	// SHA256 fingerprint, or an OpenSSH public key line). Robot documents activation with
+	// "host_key": []: the keys exist once Rescue has booted, and GET /boot/{n}/rescue/last
+	// reports them then.
+	HostKeys []string
+}
+
+// For returns whether r is the activation that authorized keyFingerprint (Robot's MD5 form). One
+// that lists no authorized keys at all is taken as unattributed, not as another activation.
+func (r RobotRescue) For(keyFingerprint string) bool {
+	if len(r.AuthorizedKeys) == 0 {
+		return true
+	}
+	for _, fp := range r.AuthorizedKeys {
+		if strings.EqualFold(fp, keyFingerprint) {
+			return true
+		}
+	}
+	return false
+}
+
+// robotRescueJSON is the rescue object of Robot's /boot/{n}/rescue responses. Keys are parsed
+// loosely: each entry is normally {"key": {"fingerprint", ...}}, but a bare object or string is
+// read too, so an unexpected shape pins what it carries instead of silently pinning nothing.
+type robotRescueJSON struct {
+	Rescue struct {
+		Active        bool              `json:"active"`
+		AuthorizedKey []json.RawMessage `json:"authorized_key"`
+		HostKey       []json.RawMessage `json:"host_key"`
+	} `json:"rescue"`
+}
+
+func (v robotRescueJSON) parse() RobotRescue {
+	r := RobotRescue{Active: v.Rescue.Active}
+	for _, raw := range v.Rescue.AuthorizedKey {
+		if fp, _ := robotKeyEntry(raw); fp != "" {
+			r.AuthorizedKeys = append(r.AuthorizedKeys, fp)
+		}
+	}
+	for _, raw := range v.Rescue.HostKey {
+		fp, data := robotKeyEntry(raw)
+		for _, pin := range []string{data, fp} {
+			if pin != "" && !slices.Contains(r.HostKeys, pin) {
+				r.HostKeys = append(r.HostKeys, pin)
+			}
+		}
+	}
+	return r
+}
+
+// robotKeyEntry reads one key entry: {"key": {...}}, {...} or a string (a fingerprint, or an
+// OpenSSH public key line). It returns the fingerprint and the public key line, either "".
+func robotKeyEntry(raw json.RawMessage) (fingerprint, data string) {
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		s = strings.TrimSpace(s)
+		if strings.Contains(s, " ") {
+			return "", s
+		}
+		return s, ""
+	}
+	type key struct {
+		Fingerprint string `json:"fingerprint"`
+		Data        string `json:"data"`
+	}
+	var v struct {
+		Key *key `json:"key"`
+		key
+	}
+	if json.Unmarshal(raw, &v) != nil {
+		return "", ""
+	}
+	k := v.key
+	if v.Key != nil {
+		k = *v.Key
+	}
+	return strings.TrimSpace(k.Fingerprint), strings.TrimSpace(k.Data)
+}
+
 // ActivateRescue arms the Linux Rescue system for the next boot with the given authorized keys.
-// It returns the fingerprints of the Rescue system's SSH host keys.
-func (c *RobotClient) ActivateRescue(ctx context.Context, number int, keyFingerprints []string) ([]string, error) {
+func (c *RobotClient) ActivateRescue(ctx context.Context, number int, keyFingerprints []string) (RobotRescue, error) {
 	form := url.Values{"os": {"linux"}}
 	for _, fp := range keyFingerprints {
 		form.Add("authorized_key[]", fp)
 	}
-	var v struct {
-		Rescue struct {
-			HostKey []RobotKeyRef `json:"host_key"`
-		} `json:"rescue"`
-	}
+	var v robotRescueJSON
 	if err := c.do(ctx, http.MethodPost, "/boot/"+strconv.Itoa(number)+"/rescue", form, &v); err != nil {
-		return nil, err
+		return RobotRescue{}, err
 	}
-	var fps []string
-	for _, k := range v.Rescue.HostKey {
-		if k.Key.Fingerprint != "" {
-			fps = append(fps, k.Key.Fingerprint)
-		}
-	}
-	return fps, nil
+	return v.parse(), nil
+}
+
+// Rescue reads the armed Rescue activation (GET /boot/{n}/rescue).
+func (c *RobotClient) Rescue(ctx context.Context, number int) (RobotRescue, error) {
+	var v robotRescueJSON
+	err := c.do(ctx, http.MethodGet, "/boot/"+strconv.Itoa(number)+"/rescue", nil, &v)
+	return v.parse(), err
+}
+
+// LastRescue reads the last Rescue activation, the one that booted (GET /boot/{n}/rescue/last).
+func (c *RobotClient) LastRescue(ctx context.Context, number int) (RobotRescue, error) {
+	var v robotRescueJSON
+	err := c.do(ctx, http.MethodGet, "/boot/"+strconv.Itoa(number)+"/rescue/last", nil, &v)
+	return v.parse(), err
 }
 
 // Reset resets a server; "hw" is a hardware reset, which also boots an armed Rescue.

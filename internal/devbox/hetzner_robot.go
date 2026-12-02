@@ -455,26 +455,88 @@ func (p *RobotProvider) waitReady(ctx context.Context, txID string) (int, string
 }
 
 // rescue arms Rescue with signer's Robot key, hardware-resets the server into it and waits until
-// Rescue answers SSH with a pinned host key.
+// Rescue answers SSH with a pinned host key. Robot documents activation with "host_key": [] (the
+// Rescue makes its host keys when it boots), so when activation names none the pins come from
+// Robot once Rescue has booted, and no SSH connection is made to the box before then. A host key
+// mismatch reads Robot again: until the reset lands, its last activation may still be the Rescue
+// booted before (the one the auction server was delivered in authorizes the same key).
 func (p *RobotProvider) rescue(ctx context.Context, number int, ip string, signer ssh.Signer, keyFP string) (SSHTarget, error) {
-	hostKeys, err := p.Robot.ActivateRescue(ctx, number, []string{keyFP})
+	armed, err := p.Robot.ActivateRescue(ctx, number, []string{keyFP})
 	if err != nil {
 		return SSHTarget{}, err
 	}
-	t := SSHTarget{Addr: sshAddr(ip), User: "root", Signer: signer, HostKeys: hostKeys}
-	if len(hostKeys) == 0 {
-		if !p.AllowRescueTOFU {
-			return SSHTarget{}, fmt.Errorf("server %d: Robot reported no Rescue host key to pin; refusing to send a key to it", number)
-		}
-		t.AcceptAnyHostKey = true
-	}
+	t := SSHTarget{Addr: sshAddr(ip), User: "root", Signer: signer, HostKeys: armed.HostKeys}
 	if err := p.Robot.Reset(ctx, number, "hw"); err != nil {
 		return SSHTarget{}, err
 	}
+	// One budget for the boot: Robot reporting the host keys, then SSH answering.
+	bctx, cancel := context.WithTimeout(ctx, orDefault(p.BootTimeout, 8*time.Minute))
+	defer cancel()
+	if len(t.HostKeys) > 0 {
+		if err := p.waitSSH(bctx, t, "true"); err != nil {
+			return SSHTarget{}, fmt.Errorf("server %d: waiting for Rescue: %w", number, err)
+		}
+		return t, nil
+	}
+	var last error
+	for {
+		pins, err := p.rescueHostKeys(bctx, number, keyFP)
+		if err != nil {
+			if last != nil || ctx.Err() != nil {
+				return SSHTarget{}, fmt.Errorf("server %d: waiting for Rescue: %w (last: %v)", number, err, last)
+			}
+			break // Robot never reported a host key for this activation
+		}
+		t.HostKeys = pins
+		_, err = p.ssh().Run(bctx, t, "true", nil)
+		if err == nil {
+			return t, nil
+		}
+		var ee *ExitError
+		if errors.As(err, &ee) {
+			return SSHTarget{}, fmt.Errorf("server %d: waiting for Rescue: %w", number, err)
+		}
+		last = err
+		if err := sleepCtx(bctx, p.poll()); err != nil {
+			return SSHTarget{}, fmt.Errorf("server %d: waiting for Rescue: %w (last: %v)", number, err, last)
+		}
+	}
+	if !p.AllowRescueTOFU {
+		return SSHTarget{}, fmt.Errorf("server %d: Robot reported no Rescue host key to pin after activation or boot; refusing to send a key to it", number)
+	}
+	p.logf("devbox: server %d: Robot reported no Rescue host key; trusting the first one (DEVBOXES_RESCUE_ACCEPT_ANY_HOST_KEY)", number)
+	t.HostKeys, t.AcceptAnyHostKey = nil, true
 	if err := p.waitSSH(ctx, t, "true"); err != nil {
 		return SSHTarget{}, fmt.Errorf("server %d: waiting for Rescue: %w", number, err)
 	}
 	return t, nil
+}
+
+// rescueHostKeys polls Robot until it reports the host keys of the Rescue that keyFP's activation
+// booted: GET /boot/{n}/rescue/last once it has booted, GET /boot/{n}/rescue while it is armed.
+// Keys reported for an activation that authorized other keys are ignored.
+func (p *RobotProvider) rescueHostKeys(ctx context.Context, number int, keyFP string) ([]string, error) {
+	var last error
+	for {
+		for _, read := range []func(context.Context, int) (RobotRescue, error){p.Robot.LastRescue, p.Robot.Rescue} {
+			r, err := read(ctx, number)
+			switch {
+			case err != nil:
+				if ctx.Err() == nil {
+					last = err
+					p.logf("devbox: reading server %d's Rescue host keys: %v", number, err)
+				}
+			case len(r.HostKeys) > 0 && r.For(keyFP):
+				return r.HostKeys, nil
+			}
+		}
+		if err := sleepCtx(ctx, p.poll()); err != nil {
+			if last != nil {
+				return nil, fmt.Errorf("%w (last: %v)", err, last)
+			}
+			return nil, err
+		}
+	}
 }
 
 func sshAddr(ip string) string {

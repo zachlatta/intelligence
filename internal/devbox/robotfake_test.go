@@ -84,19 +84,36 @@ type fakeRobot struct {
 	srv *httptest.Server
 	box *fakeBox
 
-	mu            sync.Mutex
-	products      map[int]product
-	soldOnOrder   map[int]bool // listed, but the order finds it gone
-	reqs          []robotReq
-	keys          map[string]string // fingerprint -> public key line
-	txs           map[string]*fakeTx
-	servers       map[int]*fakeServer
-	nextServer    int
-	readyAfter    int // transaction polls before ready
-	rescueActive  map[int][]string
-	noRescueHost  bool           // rescue activation returns no host keys
+	mu           sync.Mutex
+	products     map[int]product
+	soldOnOrder  map[int]bool // listed, but the order finds it gone
+	reqs         []robotReq
+	keys         map[string]string // fingerprint -> public key line
+	txs          map[string]*fakeTx
+	servers      map[int]*fakeServer
+	nextServer   int
+	readyAfter   int // transaction polls before ready
+	rescueActive map[int][]string
+	noRescueHost bool // Robot never reports the Rescue's host keys
+	// rescueHostAfterBoot: as documented, activation returns "host_key": [] and Robot reports the
+	// host keys only once Rescue has booted, in GET /boot/{n}/rescue/last.
+	rescueHostAfterBoot bool
+	rescueHostShape     string               // how one host_key entry is shaped; see hostKeyJSON
+	staleLastRescue     bool                 // GET /boot/{n}/rescue/last describes another activation
+	rescueBooted        map[int]bootedRescue // server -> the Rescue last booted
+	prevBooted          map[int]bootedRescue // server -> the Rescue booted before it
+	// lastRescueLag: for this many reads after a reset, GET /boot/{n}/rescue/last still describes
+	// the Rescue booted before it (the reset has not landed yet).
+	lastRescueLag int
+	lagLeft       map[int]int
 	cancelErr     map[int]string // server -> error code on cancellation
 	productGetErr int            // status for GET product/{id}
+}
+
+// bootedRescue is one Rescue boot: the keys its activation authorized and its host key.
+type bootedRescue struct {
+	keys []string
+	host ssh.PublicKey
 }
 
 type fakeTx struct {
@@ -114,7 +131,7 @@ type fakeTx struct {
 func newFakeRobot(t *testing.T, box *fakeBox, products ...product) *fakeRobot {
 	f := &fakeRobot{t: t, box: box, products: map[int]product{}, soldOnOrder: map[int]bool{},
 		keys: map[string]string{}, txs: map[string]*fakeTx{}, servers: map[int]*fakeServer{},
-		nextServer: 2300100, readyAfter: 2, rescueActive: map[int][]string{}, cancelErr: map[int]string{}}
+		nextServer: 2300100, readyAfter: 2, rescueActive: map[int][]string{}, rescueBooted: map[int]bootedRescue{}, prevBooted: map[int]bootedRescue{}, lagLeft: map[int]int{}, cancelErr: map[int]string{}}
 	for _, p := range products {
 		f.products[p.ID] = p
 	}
@@ -251,6 +268,7 @@ func (f *fakeRobot) serve(w http.ResponseWriter, r *http.Request) {
 			f.servers[n] = &fakeServer{Number: n, IP: ip, Status: "ready", ProductID: tx.product.ID}
 			tx.server, tx.Status = n, "ready"
 			f.box.deliver(ip, tx.keys)
+			f.rescueBooted[n] = bootedRescue{tx.keys, f.box.hostKey()}
 		}
 		writeJSON(w, 200, map[string]any{"transaction": f.txJSON(tx)})
 	case r.Method == http.MethodPost && r.URL.Path == "/key":
@@ -320,12 +338,42 @@ func (f *fakeRobot) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		f.rescueActive[s.Number] = r.PostForm["authorized_key[]"]
-		var hostKeys []map[string]any
-		if !f.noRescueHost {
-			hostKeys = append(hostKeys, map[string]any{"key": map[string]any{"fingerprint": ssh.FingerprintLegacyMD5(f.box.rescueKey.PublicKey()), "type": "ED25519", "size": 256}})
+		var hostKeys []any
+		if !f.noRescueHost && !f.rescueHostAfterBoot {
+			hostKeys = f.hostKeyJSON(f.box.hostKey())
 		}
-		writeJSON(w, 200, map[string]any{"rescue": map[string]any{"server_ip": s.IP, "server_number": s.Number, "os": "linux",
-			"active": true, "password": nil, "host_key": hostKeys}})
+		writeJSON(w, 200, f.rescueJSON(s, true, r.PostForm["authorized_key[]"], hostKeys))
+	case len(parts) == 3 && parts[0] == "boot" && parts[2] == "rescue" && r.Method == http.MethodGet:
+		s := f.server(parts[1])
+		if s == nil || s.Cancelled {
+			robotErr(w, 404, "SERVER_NOT_FOUND")
+			return
+		}
+		keys, active := f.rescueActive[s.Number]
+		var hostKeys []any
+		if active && !f.noRescueHost && !f.rescueHostAfterBoot {
+			hostKeys = f.hostKeyJSON(f.box.hostKey())
+		}
+		writeJSON(w, 200, f.rescueJSON(s, active, keys, hostKeys))
+	case len(parts) == 4 && parts[0] == "boot" && parts[2] == "rescue" && parts[3] == "last" && r.Method == http.MethodGet:
+		s := f.server(parts[1])
+		if s == nil || s.Cancelled {
+			robotErr(w, 404, "SERVER_NOT_FOUND")
+			return
+		}
+		last, booted := f.rescueBooted[s.Number]
+		if f.lagLeft[s.Number] > 0 {
+			f.lagLeft[s.Number]--
+			last, booted = f.prevBooted[s.Number]
+		}
+		if f.staleLastRescue {
+			last.keys = []string{"00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff"}
+		}
+		var hostKeys []any
+		if booted && !f.noRescueHost {
+			hostKeys = f.hostKeyJSON(last.host)
+		}
+		writeJSON(w, 200, f.rescueJSON(s, false, last.keys, hostKeys))
 	case len(parts) == 2 && parts[0] == "reset" && r.Method == http.MethodPost:
 		s := f.server(parts[1])
 		if s == nil {
@@ -338,7 +386,9 @@ func (f *fakeRobot) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		if keys, ok := f.rescueActive[s.Number]; ok {
 			delete(f.rescueActive, s.Number)
+			f.prevBooted[s.Number], f.lagLeft[s.Number] = f.rescueBooted[s.Number], f.lastRescueLag
 			f.box.bootRescue(s.IP, keys)
+			f.rescueBooted[s.Number] = bootedRescue{keys, f.box.hostKey()}
 		} else {
 			f.box.power(s.IP, "os")
 		}
@@ -346,6 +396,36 @@ func (f *fakeRobot) serve(w http.ResponseWriter, r *http.Request) {
 	default:
 		robotErr(w, 404, "NOT_FOUND")
 	}
+}
+
+// rescueJSON is a Rescue response in the documented shape: password null when keys are authorized,
+// each authorized and host key a {"key": {...}} object.
+func (f *fakeRobot) rescueJSON(s *fakeServer, active bool, authorized []string, hostKeys []any) map[string]any {
+	auth := []any{}
+	for _, fp := range authorized {
+		auth = append(auth, map[string]any{"key": map[string]any{"name": "devbox-rescue", "fingerprint": fp, "type": "ED25519", "size": 256}})
+	}
+	if hostKeys == nil {
+		hostKeys = []any{}
+	}
+	return map[string]any{"rescue": map[string]any{"server_ip": s.IP, "server_ipv6_net": "2001:db8::", "server_number": s.Number,
+		"os": "linux", "arch": 64, "active": active, "password": nil, "authorized_key": auth, "host_key": hostKeys, "boot_time": nil}}
+}
+
+// hostKeyJSON is the Rescue's host keys as Robot reports them, in f.rescueHostShape: "" is
+// {"key": {"fingerprint": MD5}}; "flat" drops the wrapper; "data" carries the OpenSSH public key;
+// "sha256" carries an OpenSSH SHA256 fingerprint.
+func (f *fakeRobot) hostKeyJSON(pub ssh.PublicKey) []any {
+	md5 := ssh.FingerprintLegacyMD5(pub)
+	switch f.rescueHostShape {
+	case "flat":
+		return []any{map[string]any{"fingerprint": md5, "type": "ED25519", "size": 256}}
+	case "data":
+		return []any{map[string]any{"key": map[string]any{"type": "ED25519", "size": 256, "data": authLine(pub)}}}
+	case "sha256":
+		return []any{map[string]any{"key": map[string]any{"fingerprint": ssh.FingerprintSHA256(pub), "type": "ED25519", "size": 256}}}
+	}
+	return []any{map[string]any{"key": map[string]any{"fingerprint": md5, "type": "ED25519", "size": 256}}}
 }
 
 func (f *fakeRobot) server(num string) *fakeServer {
@@ -389,7 +469,9 @@ type fakeBox struct {
 	passphrase []byte
 	stdins     [][]byte // every stdin buffer the provider passed, kept to check it was zeroed
 	unlocks    int
-	failUnlock int // refuse this many unlock attempts (box still booting)
+	unpinned   int  // SSH attempts on Rescue with no pinned host key
+	rotate     bool // every Rescue boot makes new host keys, as Hetzner's does
+	failUnlock int  // refuse this many unlock attempts (box still booting)
 
 	installFail    bool
 	installStarted chan struct{} // closed when the installer starts, if set
@@ -426,6 +508,9 @@ func (b *fakeBox) deliver(ip string, keys []string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.state[ip] = "rescue" // auction servers arrive in Rescue
+	if b.rotate {
+		b.rescueKey = newSigner(b.t)
+	}
 	b.rescueAuth[ip] = keys
 }
 
@@ -434,6 +519,16 @@ func (b *fakeBox) bootRescue(ip string, keys []string) {
 	defer b.mu.Unlock()
 	b.state[ip] = "rescue"
 	b.rescueAuth[ip] = keys
+	if b.rotate {
+		b.rescueKey = newSigner(b.t)
+	}
+}
+
+// hostKey is the running Rescue's host key.
+func (b *fakeBox) hostKey() ssh.PublicKey {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.rescueKey.PublicKey()
 }
 
 func (b *fakeBox) power(ip, state string) {
@@ -464,7 +559,12 @@ func (b *fakeBox) Run(ctx context.Context, t devbox.SSHTarget, cmd string, stdin
 }
 
 func (b *fakeBox) rescue(ctx context.Context, ip string, t devbox.SSHTarget, cmd string, stdin []byte) ([]byte, error) {
-	if err := devbox.CheckHostKey(t.HostKeys, b.rescueKey.PublicKey()); err != nil && !t.AcceptAnyHostKey {
+	if len(t.HostKeys) == 0 {
+		b.mu.Lock()
+		b.unpinned++
+		b.mu.Unlock()
+	}
+	if err := devbox.CheckHostKey(t.HostKeys, b.hostKey()); err != nil && !t.AcceptAnyHostKey {
 		return nil, err
 	}
 	b.mu.Lock()
