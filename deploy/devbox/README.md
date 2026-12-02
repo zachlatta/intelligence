@@ -216,11 +216,11 @@ server refuses to start with any other value.
   expiry stays under its spend cap, trying at most three, else fails with `ErrSoldOut` and buys
   nothing. The order (`addon[]=primary_ipv4`) and Rescue authorize a temporary ed25519 key that is
   removed from Robot when Create returns. Once the order is ready it names the server after the
-  host, arms Rescue, hardware-resets into it (SSH pinned to the host keys Robot reports; Robot's
-  activation answers `"host_key": []`, so the provider reads `GET /boot/{n}/rescue/last` and
-  `GET /boot/{n}/rescue` until Robot reports the keys of the Rescue its key booted, reads again on a
-  host key mismatch, and connects to nothing before then; a Rescue Robot never reports keys for is
-  refused), copies `devbox-install` and the optional overlay (enrollment files),
+  host and logs in to the Rescue the server was delivered in, which the order's key is authorized
+  in, pinned to the host keys the ready order reports (`host_key`: OpenSSH SHA256 fingerprints as
+  unpadded base64, without `SHA256:`). Without them, or if that Rescue does not answer with them, it
+  arms a fresh Rescue and hardware-resets into it (see Rescue host keys below). It copies
+  `devbox-install` and the optional overlay (enrollment files),
   and runs the installer with a presigned image URL (1 hour), the image sha256 and a fresh unlock
   key. The LUKS passphrase is 32 random bytes as 64 hex characters, in this process's memory only,
   sent on stdin; after the reboot it goes once to the dropbear pinned from the installer's output,
@@ -235,7 +235,7 @@ server refuses to start with any other value.
   `Reconciler.HostHeaderWipe`): it queues `devbox_header_wipe` for the box's host, which the host
   client (only with `HOST_DEVBOX_WIPE=on`) runs as `sudo -n devbox-wipe header --live`, and waits up
   to 2 minutes for the answer. Only teardown queues it; the commands API refuses it. Whatever it
-  returns, Wipe then arms Rescue with a temporary key, hardware-resets, copies `devbox-wipe` and runs `wipe`
+  returns, Wipe then arms Rescue with a temporary key, hardware-resets (see Rescue host keys below), copies `devbox-wipe` and runs `wipe`
   over every disk `lsblk` lists. It succeeds only when the JSON result says every disk verified and
   names `nvme_crypto`, `nvme_user` or `blkdiscard`. The wipe takes minutes, longer than one
   reconcile tick, so it runs on its own context: a call that times out returns `ErrWipeInProgress`
@@ -257,6 +257,15 @@ server refuses to start with any other value.
   swept too (`DEVBOXES_SHARED_ACCOUNT=1`: only servers named `<prefix>-YYYYMMDD-<6 hex>` with this
   install's `DEVBOXES_NAME_PREFIX`, so other people's servers, other prefixes and hand-named
   servers are never touched).
+- **Rescue host keys** for a freshly armed Rescue: Robot's docs show every `/boot/{n}/rescue`
+  response with `"host_key": []`, and a live activation (2026-12-02) returned none. When activation
+  reports none, the provider polls `GET /boot/{n}/rescue` until the activation is consumed (`active`
+  false: the reset landed and Rescue booted), then takes the host keys `GET /boot/{n}/rescue/last`
+  reports, only for an activation that authorized its own temporary key. Nothing connects to the
+  box before then, so the system still running before the reset never gets the installer. Whether
+  Robot fills `host_key` there has not been seen on a live server. If it never reports keys, the
+  Rescue is refused, and the error carries the last Robot API error.
+  `DEVBOXES_RESCUE_ACCEPT_ANY_HOST_KEY=1` trusts the first key instead (off by default).
 
 ## VM dry run
 

@@ -3,12 +3,14 @@ package devbox_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -129,8 +131,6 @@ func TestRobotCreateOrdersInstallsAndUnlocks(t *testing.T) {
 		"POST /order/server_market/transaction",
 		"GET /order/server_market/transaction/B20261129-1",
 		"POST /server/2300101",
-		"POST /boot/2300101/rescue",
-		"POST /reset/2300101",
 		"DELETE /key/" + robotKeyFingerprint(t, robot),
 	}
 	if got := robot.calls(); !slices.Equal(got, want) {
@@ -145,8 +145,8 @@ func TestRobotCreateOrdersInstallsAndUnlocks(t *testing.T) {
 	if n := findReq(robot, "POST", "/server/2300101"); n.Form.Get("server_name") != "devbox-20261129-a1b2" {
 		t.Errorf("server name form = %v", n.Form)
 	}
-	if r := findReq(robot, "POST", "/reset/2300101"); r.Form.Get("type") != "hw" {
-		t.Errorf("reset form = %v", r.Form)
+	if box.installOn != 1 || box.unpinned != 0 {
+		t.Errorf("installed on Rescue boot %d (want the delivered one), unpinned %d", box.installOn, box.unpinned)
 	}
 	if n := robot.keyCount(); n != 0 {
 		t.Errorf("the provider left %d SSH keys in Robot", n)
@@ -353,133 +353,177 @@ func TestRobotCreateRetriesUnlockUntilDropbearAnswers(t *testing.T) {
 	}
 }
 
-func TestRobotCreateRefusesAnUnpinnedRescue(t *testing.T) {
-	t.Parallel()
+// createOn runs one Create against a fresh fake, with set adjusting the fake Robot, box and
+// provider first.
+func createOn(t *testing.T, name string, set func(*fakeRobot, *fakeBox, *devbox.RobotProvider)) (*fakeRobot, *fakeBox, error) {
+	t.Helper()
 	box := newFakeBox(t)
 	robot := newFakeRobot(t, box, standardListings()...)
-	robot.with(func() { robot.noRescueHost = true })
 	p := newRobotProvider(t, robot, box)
-	p.BootTimeout = 200 * time.Millisecond
-	_, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-pin-1", Spec: approved(t, p),
+	p.BootTimeout = 2 * time.Second
+	if set != nil {
+		robot.with(func() { set(robot, box, p) })
+	}
+	_, err := p.Create(context.Background(), devbox.CreateReq{HostName: name, Spec: approved(t, p),
 		HardExpiresAt: testNow.Add(8 * time.Hour)})
-	if err == nil || !strings.Contains(err.Error(), "host key") {
-		t.Fatalf("err = %v, want a host key refusal", err)
-	}
-	if box.installCmd != "" || box.unpinned != 0 || len(box.commands) != 0 {
-		t.Errorf("an unpinned Rescue got SSH: install %q, unpinned %d, commands %q", box.installCmd, box.unpinned, box.commands)
-	}
-	if !robot.cancelled(2300101) {
-		t.Error("server not cancelled")
-	}
+	return robot, box, err
 }
 
-// Robot's documented activation response carries "host_key": []: the Rescue's host keys exist only
-// once it has booted, and Robot reports them in GET /boot/{n}/rescue/last (live on 2026-12-02, an
-// auction server failed with "Robot reported no Rescue host key to pin").
-func TestRobotCreatePinsTheHostKeyRobotReportsOnceRescueBoots(t *testing.T) {
+// A ready auction order carries the host keys of the Rescue the server is delivered in, with the
+// order's key authorized (live, 2026-12-02, as unpadded base64 SHA256 fingerprints): Create pins
+// them and installs there, with no Rescue activation and no reset. Every shape Robot might use pins.
+func TestRobotCreateInstallsInTheDeliveredRescuePinnedToTheOrdersHostKeys(t *testing.T) {
 	t.Parallel()
-	box := newFakeBox(t)
-	robot := newFakeRobot(t, box, standardListings()...)
-	robot.with(func() { robot.rescueHostAfterBoot = true })
-	p := newRobotProvider(t, robot, box)
-	if _, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-late-1", Spec: approved(t, p),
-		HardExpiresAt: testNow.Add(8 * time.Hour)}); err != nil {
-		t.Fatal(err)
-	}
-	if box.installCmd == "" || box.unlocks != 1 {
-		t.Fatalf("install %q, unlocks %d", box.installCmd, box.unlocks)
-	}
-	if box.unpinned != 0 {
-		t.Errorf("%d SSH attempts on Rescue had no pinned host key", box.unpinned)
-	}
-	calls := strings.Join(robot.calls(), "\n")
-	if !strings.Contains(calls, "GET /boot/2300101/rescue/last") {
-		t.Errorf("never read the booted Rescue's host keys:\n%s", calls)
-	}
-}
-
-// Hetzner's Rescue makes new host keys on every boot, and until the reset lands Robot's last
-// activation is still the Rescue the auction server was delivered in, which authorized the same
-// key: the provider pins it, meets the new Rescue's key, and reads Robot again.
-func TestRobotCreateRepinsWhenTheBootedRescueHasNewHostKeys(t *testing.T) {
-	t.Parallel()
-	box := newFakeBox(t)
-	box.rotate = true
-	robot := newFakeRobot(t, box, standardListings()...)
-	robot.with(func() { robot.rescueHostAfterBoot, robot.lastRescueLag = true, 3 })
-	p := newRobotProvider(t, robot, box)
-	if _, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-rotate-1", Spec: approved(t, p),
-		HardExpiresAt: testNow.Add(8 * time.Hour)}); err != nil {
-		t.Fatal(err)
-	}
-	if box.installCmd == "" || box.unpinned != 0 {
-		t.Errorf("install %q, unpinned %d", box.installCmd, box.unpinned)
-	}
-}
-
-func TestRobotCreateTrustsAnUnreportedRescueOnlyWhenTOFUIsOn(t *testing.T) {
-	t.Parallel()
-	box := newFakeBox(t)
-	robot := newFakeRobot(t, box, standardListings()...)
-	robot.with(func() { robot.noRescueHost = true })
-	p := newRobotProvider(t, robot, box)
-	p.BootTimeout = 200 * time.Millisecond
-	p.AllowRescueTOFU = true
-	if _, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-tofu-1", Spec: approved(t, p),
-		HardExpiresAt: testNow.Add(8 * time.Hour)}); err != nil {
-		t.Fatal(err)
-	}
-	if box.installCmd == "" {
-		t.Error("the installer did not run")
-	}
-}
-
-func TestRobotCreateIgnoresHostKeysOfAnotherRescueActivation(t *testing.T) {
-	t.Parallel()
-	box := newFakeBox(t)
-	robot := newFakeRobot(t, box, standardListings()...)
-	robot.with(func() { robot.rescueHostAfterBoot, robot.staleLastRescue = true, true })
-	p := newRobotProvider(t, robot, box)
-	p.BootTimeout = 200 * time.Millisecond
-	_, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-stale-1", Spec: approved(t, p),
-		HardExpiresAt: testNow.Add(8 * time.Hour)})
-	if err == nil || !strings.Contains(err.Error(), "host key") {
-		t.Fatalf("err = %v, want a host key refusal", err)
-	}
-	if box.installCmd != "" || box.unpinned != 0 || len(box.commands) != 0 {
-		t.Errorf("Rescue got SSH on another activation's keys: install %q, commands %q", box.installCmd, box.commands)
-	}
-}
-
-func TestRobotCreatePinsEveryHostKeyShapeRobotReports(t *testing.T) {
-	t.Parallel()
-	for _, shape := range []string{"", "flat", "data", "sha256"} {
+	for _, shape := range []string{"", "md5", "flat", "data", "prefixed"} {
 		t.Run("shape="+shape, func(t *testing.T) {
 			t.Parallel()
-			box := newFakeBox(t)
-			robot := newFakeRobot(t, box, standardListings()...)
-			robot.with(func() { robot.rescueHostShape = shape })
-			p := newRobotProvider(t, robot, box)
-			if _, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-shape-1", Spec: approved(t, p),
-				HardExpiresAt: testNow.Add(8 * time.Hour)}); err != nil {
+			robot, box, err := createOn(t, "devbox-order-1", func(r *fakeRobot, _ *fakeBox, _ *devbox.RobotProvider) {
+				r.rescueHostShape = shape
+			})
+			if err != nil {
 				t.Fatal(err)
 			}
-			if box.unpinned != 0 {
-				t.Errorf("%d unpinned Rescue SSH attempts", box.unpinned)
+			if box.installOn != 1 || box.unpinned != 0 || box.unlocks != 1 {
+				t.Errorf("install on boot %d, unpinned %d, unlocks %d", box.installOn, box.unpinned, box.unlocks)
+			}
+			for _, c := range robot.calls() {
+				if strings.Contains(c, "/boot/") || strings.Contains(c, "/reset/") {
+					t.Errorf("Create called %s; the delivered Rescue needs no activation or reset", c)
+				}
 			}
 		})
 	}
 }
 
-func TestRobotWipePinsTheHostKeyRobotReportsOnceRescueBoots(t *testing.T) {
+// With no host keys on the order, Create arms Rescue and resets into it. Until the reset lands
+// the delivered Rescue (same key authorized; same host key unless rotate) keeps answering and
+// Robot's last activation still describes it: nothing may be installed there.
+func TestRobotCreateWithoutOrderHostKeysInstallsOnlyInTheNewRescue(t *testing.T) {
+	t.Parallel()
+	for _, rotate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rotate=%v", rotate), func(t *testing.T) {
+			t.Parallel()
+			_, box, err := createOn(t, "devbox-fallback-1", func(r *fakeRobot, b *fakeBox, _ *devbox.RobotProvider) {
+				r.noOrderHostKeys, r.resetLag = true, 4
+				b.rotate = rotate
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if box.installOn != 2 || box.unpinned != 0 {
+				t.Errorf("installed on Rescue boot %d (want 2, the one after the reset), unpinned %d", box.installOn, box.unpinned)
+			}
+		})
+	}
+}
+
+func TestRobotCreateRefusesAnUnpinnedRescue(t *testing.T) {
+	t.Parallel()
+	for name, set := range map[string]func(*fakeRobot){
+		"never reported":   func(r *fakeRobot) { r.noOrderHostKeys, r.noRescueHost = true, true },
+		"other activation": func(r *fakeRobot) { r.noOrderHostKeys, r.staleLastRescue = true, true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			robot, box, err := createOn(t, "devbox-pin-1", func(r *fakeRobot, _ *fakeBox, p *devbox.RobotProvider) {
+				set(r)
+				p.BootTimeout = 200 * time.Millisecond
+			})
+			if err == nil || !strings.Contains(err.Error(), "no Rescue host key to pin") {
+				t.Fatalf("err = %v, want a host key refusal", err)
+			}
+			if box.installCmd != "" || box.unpinned != 0 || len(box.commands) != 0 {
+				t.Errorf("an unpinned Rescue got SSH: install %q, unpinned %d, commands %q", box.installCmd, box.unpinned, box.commands)
+			}
+			if !robot.cancelled(2300101) {
+				t.Error("server not cancelled")
+			}
+		})
+	}
+}
+
+// A Robot API error while reading the Rescue's host keys is in the refusal and in the TOFU log,
+// not hidden behind "Robot reported no host key".
+func TestRobotCreateSurfacesRobotErrorsReadingRescueHostKeys(t *testing.T) {
+	t.Parallel()
+	_, _, err := createOn(t, "devbox-ratelimit-1", func(r *fakeRobot, _ *fakeBox, p *devbox.RobotProvider) {
+		r.noOrderHostKeys, r.rescueReadErr = true, "RATE_LIMIT_EXCEEDED"
+		p.BootTimeout = 200 * time.Millisecond
+	})
+	if err == nil || !strings.Contains(err.Error(), "no Rescue host key to pin") || !strings.Contains(err.Error(), "RATE_LIMIT_EXCEEDED") {
+		t.Fatalf("err = %v, want the refusal with Robot's RATE_LIMIT_EXCEEDED", err)
+	}
+
+	var mu sync.Mutex
+	var logs []string
+	_, box, err := createOn(t, "devbox-ratelimit-2", func(r *fakeRobot, _ *fakeBox, p *devbox.RobotProvider) {
+		r.noOrderHostKeys, r.rescueReadErr = true, "RATE_LIMIT_EXCEEDED"
+		p.BootTimeout = 200 * time.Millisecond
+		p.AllowRescueTOFU = true
+		p.Logf = func(format string, args ...any) {
+			mu.Lock()
+			defer mu.Unlock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+		}
+	})
+	if err != nil || box.installCmd == "" {
+		t.Fatalf("TOFU create: err %v, install %q", err, box.installCmd)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.ContainsFunc(logs, func(l string) bool {
+		return strings.Contains(l, "trusting the first") && strings.Contains(l, "RATE_LIMIT_EXCEEDED")
+	}) {
+		t.Errorf("no TOFU log line with the Robot error in %q", logs)
+	}
+}
+
+func TestRobotCreateTrustsAnUnreportedRescueOnlyWhenTOFUIsOn(t *testing.T) {
+	t.Parallel()
+	_, box, err := createOn(t, "devbox-tofu-1", func(r *fakeRobot, _ *fakeBox, p *devbox.RobotProvider) {
+		r.noOrderHostKeys, r.noRescueHost = true, true
+		p.BootTimeout = 200 * time.Millisecond
+		p.AllowRescueTOFU = true
+	})
+	if err != nil || box.installCmd == "" {
+		t.Fatalf("err %v, install %q", err, box.installCmd)
+	}
+}
+
+// Wipe arms a fresh Rescue (activation answers "host_key": []) and pins the keys Robot reports
+// for it once the activation is consumed, whatever the old system answers meanwhile.
+func TestRobotWipePinsTheHostKeysRobotReportsOnceRescueBoots(t *testing.T) {
+	t.Parallel()
+	for _, lag := range []int{0, 4} {
+		t.Run(fmt.Sprintf("lag=%d", lag), func(t *testing.T) {
+			t.Parallel()
+			p, robot, box, id := provisioned(t)
+			robot.with(func() { robot.resetLag = lag })
+			box.rotate = true
+			if _, err := p.Wipe(context.Background(), id); err != nil {
+				t.Fatal(err)
+			}
+			if box.wipeCmd == "" || box.unpinned != 0 {
+				t.Errorf("wipe %q, unpinned %d", box.wipeCmd, box.unpinned)
+			}
+		})
+	}
+}
+
+func TestRobotWipePinsTheHostKeysOfTheActivation(t *testing.T) {
 	t.Parallel()
 	p, robot, box, id := provisioned(t)
-	robot.with(func() { robot.rescueHostAfterBoot = true })
+	robot.with(func() { robot.rescueHostOnActivation = true })
 	if _, err := p.Wipe(context.Background(), id); err != nil {
 		t.Fatal(err)
 	}
 	if box.wipeCmd == "" || box.unpinned != 0 {
 		t.Errorf("wipe %q, unpinned %d", box.wipeCmd, box.unpinned)
+	}
+	for _, c := range robot.calls() {
+		if strings.HasPrefix(c, "GET /boot/") {
+			t.Errorf("read %s though the activation reported the host keys", c)
+		}
 	}
 }
 
@@ -562,10 +606,15 @@ func TestRobotWipeRunsTheVerifiedWipeInRescue(t *testing.T) {
 		"POST /key",
 		"POST /boot/" + id + "/rescue",
 		"POST /reset/" + id,
+		"GET /boot/" + id + "/rescue",
+		"GET /boot/" + id + "/rescue/last",
 		"DELETE /key/" + robotKeyFingerprint(t, robot),
 	}
 	if got := robot.calls(); !slices.Equal(got, want) {
 		t.Errorf("robot calls:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if r := findReq(robot, "POST", "/reset/"+id); r.Form.Get("type") != "hw" {
+		t.Errorf("reset form = %v", r.Form)
 	}
 	if string(box.files["devbox-wipe"]) != string(deploydevbox.WipeScript) {
 		t.Error("the box did not get the repository's devbox-wipe")

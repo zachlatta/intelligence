@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -179,7 +180,13 @@ type RobotTransaction struct {
 	Status       string `json:"status"` // ready, in process, cancelled
 	ServerNumber *int   `json:"server_number"`
 	ServerIP     string `json:"server_ip"`
+	// HostKey is "Array with servers public host keys": on a ready market order, the keys of the
+	// Rescue the server is delivered in with the order's authorized keys (dist "Rescue system").
+	HostKey []json.RawMessage `json:"host_key"`
 }
+
+// HostKeys pins the delivered server's host keys (see robotHostKeyPins).
+func (t RobotTransaction) HostKeys() []string { return robotHostKeyPins(t.HostKey) }
 
 // OrderMarket orders listing productID with the SSH keys (Robot fingerprints) for its Rescue and
 // a primary IPv4 address. test validates the order without placing it.
@@ -264,19 +271,14 @@ type RobotRescue struct {
 	Active bool
 	// AuthorizedKeys are the Robot fingerprints of the keys the activation authorized.
 	AuthorizedKeys []string
-	// HostKeys pins the Rescue's SSH host keys (CheckHostKey's forms: Robot's MD5 or an OpenSSH
-	// SHA256 fingerprint, or an OpenSSH public key line). Robot documents activation with
-	// "host_key": []: the keys exist once Rescue has booted, and GET /boot/{n}/rescue/last
-	// reports them then.
+	// HostKeys pins the Rescue's SSH host keys in CheckHostKey's forms. Robot's docs show every
+	// /boot/{n}/rescue response with "host_key": [], and a live activation on 2026-12-02 returned
+	// none, so these are often empty.
 	HostKeys []string
 }
 
-// For returns whether r is the activation that authorized keyFingerprint (Robot's MD5 form). One
-// that lists no authorized keys at all is taken as unattributed, not as another activation.
+// For returns whether r is the activation that authorized keyFingerprint (Robot's MD5 form).
 func (r RobotRescue) For(keyFingerprint string) bool {
-	if len(r.AuthorizedKeys) == 0 {
-		return true
-	}
 	for _, fp := range r.AuthorizedKeys {
 		if strings.EqualFold(fp, keyFingerprint) {
 			return true
@@ -285,9 +287,7 @@ func (r RobotRescue) For(keyFingerprint string) bool {
 	return false
 }
 
-// robotRescueJSON is the rescue object of Robot's /boot/{n}/rescue responses. Keys are parsed
-// loosely: each entry is normally {"key": {"fingerprint", ...}}, but a bare object or string is
-// read too, so an unexpected shape pins what it carries instead of silently pinning nothing.
+// robotRescueJSON is the rescue object of Robot's /boot/{n}/rescue responses.
 type robotRescueJSON struct {
 	Rescue struct {
 		Active        bool              `json:"active"`
@@ -297,22 +297,38 @@ type robotRescueJSON struct {
 }
 
 func (v robotRescueJSON) parse() RobotRescue {
-	r := RobotRescue{Active: v.Rescue.Active}
+	r := RobotRescue{Active: v.Rescue.Active, HostKeys: robotHostKeyPins(v.Rescue.HostKey)}
 	for _, raw := range v.Rescue.AuthorizedKey {
 		if fp, _ := robotKeyEntry(raw); fp != "" {
 			r.AuthorizedKeys = append(r.AuthorizedKeys, fp)
 		}
 	}
-	for _, raw := range v.Rescue.HostKey {
+	return r
+}
+
+// robotHostKeyPins turns Robot's host_key entries into CheckHostKey pins. Live entries (a ready
+// market order, 2026-12-02) are {"key": {"fingerprint", "type", "size"}} with the OpenSSH SHA256
+// fingerprint as unpadded base64 and no "SHA256:" prefix; that gets the prefix. Other shapes
+// (colon MD5 as in the docs' example, no {"key"} wrapper, a "data" public key line, a bare
+// string) are read too, so an unexpected shape pins what it carries instead of nothing.
+func robotHostKeyPins(raws []json.RawMessage) []string {
+	var pins []string
+	for _, raw := range raws {
 		fp, data := robotKeyEntry(raw)
+		if bareSHA256.MatchString(fp) {
+			fp = "SHA256:" + strings.TrimRight(fp, "=")
+		}
 		for _, pin := range []string{data, fp} {
-			if pin != "" && !slices.Contains(r.HostKeys, pin) {
-				r.HostKeys = append(r.HostKeys, pin)
+			if pin != "" && !slices.Contains(pins, pin) {
+				pins = append(pins, pin)
 			}
 		}
 	}
-	return r
+	return pins
 }
+
+// bareSHA256 is an OpenSSH SHA256 fingerprint without its "SHA256:" prefix: 32 bytes of base64.
+var bareSHA256 = regexp.MustCompile(`^[A-Za-z0-9+/]{43}=?$`)
 
 // robotKeyEntry reads one key entry: {"key": {...}}, {...} or a string (a fingerprint, or an
 // OpenSSH public key line). It returns the fingerprint and the public key line, either "".

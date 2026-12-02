@@ -435,31 +435,58 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 
 func (p *RobotProvider) poll() time.Duration { return orDefault(p.PollEvery, 15*time.Second) }
 
-func (p *RobotProvider) waitReady(ctx context.Context, txID string) (int, string, error) {
+// delivered is the ready order's view of the server: an auction server arrives booted into Rescue
+// with the order's authorized key, and the order carries that Rescue's host keys.
+type delivered struct {
+	number   int
+	ip       string
+	hostKeys []string
+}
+
+func (p *RobotProvider) waitReady(ctx context.Context, txID string) (delivered, error) {
 	ctx, cancel := context.WithTimeout(ctx, orDefault(p.OrderTimeout, 15*time.Minute))
 	defer cancel()
 	for {
 		tx, err := p.Robot.MarketTransaction(ctx, txID)
 		switch {
 		case err == nil && tx.Status == "ready" && tx.ServerNumber != nil && tx.ServerIP != "":
-			return *tx.ServerNumber, tx.ServerIP, nil
+			return delivered{number: *tx.ServerNumber, ip: tx.ServerIP, hostKeys: tx.HostKeys()}, nil
 		case err == nil && tx.Status == "cancelled":
-			return 0, "", fmt.Errorf("hetzner robot: order %s was cancelled", txID)
+			return delivered{}, fmt.Errorf("hetzner robot: order %s was cancelled", txID)
 		case err != nil && ctx.Err() == nil:
 			p.logf("devbox: polling order %s: %v", txID, err)
 		}
 		if err := sleepCtx(ctx, p.poll()); err != nil {
-			return 0, "", err
+			return delivered{}, err
 		}
 	}
 }
 
-// rescue arms Rescue with signer's Robot key, hardware-resets the server into it and waits until
-// Rescue answers SSH with a pinned host key. Robot documents activation with "host_key": [] (the
-// Rescue makes its host keys when it boots), so when activation names none the pins come from
-// Robot once Rescue has booted, and no SSH connection is made to the box before then. A host key
-// mismatch reads Robot again: until the reset lands, its last activation may still be the Rescue
-// booted before (the one the auction server was delivered in authorizes the same key).
+// deliveredRescue is SSH into the Rescue the server was delivered in, pinned to the host keys
+// its ready order reports; without them, or if that Rescue does not answer with them, it is a
+// fresh Rescue (rescue).
+func (p *RobotProvider) deliveredRescue(ctx context.Context, d delivered, signer ssh.Signer, keyFP string) (SSHTarget, error) {
+	if len(d.hostKeys) > 0 {
+		t := SSHTarget{Addr: sshAddr(d.ip), User: "root", Signer: signer, HostKeys: d.hostKeys}
+		err := p.waitSSH(ctx, t, "true")
+		if err == nil {
+			return t, nil
+		}
+		var ee *ExitError
+		if errors.As(err, &ee) || ctx.Err() != nil {
+			return SSHTarget{}, fmt.Errorf("server %d: the delivered Rescue: %w", d.number, err)
+		}
+		p.logf("devbox: server %d: the delivered Rescue did not answer with the order's host keys (%v); booting a fresh Rescue", d.number, err)
+	} else {
+		p.logf("devbox: server %d: the order reports no host keys; booting a fresh Rescue", d.number)
+	}
+	return p.rescue(ctx, d.number, d.ip, signer, keyFP)
+}
+
+// rescue arms Rescue with signer's Robot key (keyFP), hardware-resets the server into it and
+// waits until Rescue answers SSH with a pinned host key. Robot's docs show activation with
+// "host_key": [] (a live one on 2026-12-02 returned none), so without keys there the pins come
+// from Robot after the boot (rescueHostKeys), and nothing connects to the box before then.
 func (p *RobotProvider) rescue(ctx context.Context, number int, ip string, signer ssh.Signer, keyFP string) (SSHTarget, error) {
 	armed, err := p.Robot.ActivateRescue(ctx, number, []string{keyFP})
 	if err != nil {
@@ -478,63 +505,63 @@ func (p *RobotProvider) rescue(ctx context.Context, number int, ip string, signe
 		}
 		return t, nil
 	}
-	var last error
-	for {
-		pins, err := p.rescueHostKeys(bctx, number, keyFP)
-		if err != nil {
-			if last != nil || ctx.Err() != nil {
-				return SSHTarget{}, fmt.Errorf("server %d: waiting for Rescue: %w (last: %v)", number, err, last)
-			}
-			break // Robot never reported a host key for this activation
-		}
+	pins, robotErr := p.rescueHostKeys(bctx, number, keyFP)
+	if len(pins) > 0 {
 		t.HostKeys = pins
-		_, err = p.ssh().Run(bctx, t, "true", nil)
-		if err == nil {
-			return t, nil
-		}
-		var ee *ExitError
-		if errors.As(err, &ee) {
+		if err := p.waitSSH(bctx, t, "true"); err != nil {
 			return SSHTarget{}, fmt.Errorf("server %d: waiting for Rescue: %w", number, err)
 		}
-		last = err
-		if err := sleepCtx(bctx, p.poll()); err != nil {
-			return SSHTarget{}, fmt.Errorf("server %d: waiting for Rescue: %w (last: %v)", number, err, last)
-		}
+		return t, nil
+	}
+	if ctx.Err() != nil {
+		return SSHTarget{}, ctx.Err()
+	}
+	why := "none for this activation once it booted"
+	if robotErr != nil {
+		why = "last Robot error: " + robotErr.Error()
 	}
 	if !p.AllowRescueTOFU {
-		return SSHTarget{}, fmt.Errorf("server %d: Robot reported no Rescue host key to pin after activation or boot; refusing to send a key to it", number)
+		return SSHTarget{}, fmt.Errorf("server %d: Robot reported no Rescue host key to pin (%s); refusing to send a key to it", number, why)
 	}
-	p.logf("devbox: server %d: Robot reported no Rescue host key; trusting the first one (DEVBOXES_RESCUE_ACCEPT_ANY_HOST_KEY)", number)
-	t.HostKeys, t.AcceptAnyHostKey = nil, true
+	p.logf("devbox: server %d: Robot reported no Rescue host key (%s); trusting the first one (DEVBOXES_RESCUE_ACCEPT_ANY_HOST_KEY)", number, why)
+	t.AcceptAnyHostKey = true
 	if err := p.waitSSH(ctx, t, "true"); err != nil {
 		return SSHTarget{}, fmt.Errorf("server %d: waiting for Rescue: %w", number, err)
 	}
 	return t, nil
 }
 
-// rescueHostKeys polls Robot until it reports the host keys of the Rescue that keyFP's activation
-// booted: GET /boot/{n}/rescue/last once it has booted, GET /boot/{n}/rescue while it is armed.
-// Keys reported for an activation that authorized other keys are ignored.
-func (p *RobotProvider) rescueHostKeys(ctx context.Context, number int, keyFP string) ([]string, error) {
-	var last error
+// rescueHostKeys polls Robot for the host keys of the Rescue that keyFP's activation booted. It
+// trusts GET /boot/{n}/rescue/last only once GET /boot/{n}/rescue shows the activation consumed
+// (active false: the reset has landed and Rescue booted), and only for an activation that
+// authorized keyFP: until then /last can describe an earlier Rescue that may still be answering.
+// Once ctx is done it returns no pins and the last Robot error, if any.
+func (p *RobotProvider) rescueHostKeys(ctx context.Context, number int, keyFP string) (pins []string, lastRobotErr error) {
+	var robotErr error
+	note := func(err error) {
+		if ctx.Err() == nil {
+			robotErr = err
+			p.logf("devbox: reading server %d's Rescue host keys: %v", number, err)
+		}
+	}
 	for {
-		for _, read := range []func(context.Context, int) (RobotRescue, error){p.Robot.LastRescue, p.Robot.Rescue} {
-			r, err := read(ctx, number)
+		armed, err := p.Robot.Rescue(ctx, number)
+		switch {
+		case err != nil:
+			note(err)
+		case armed.Active:
+			// The reset has not landed yet.
+		default:
+			last, err := p.Robot.LastRescue(ctx, number)
 			switch {
 			case err != nil:
-				if ctx.Err() == nil {
-					last = err
-					p.logf("devbox: reading server %d's Rescue host keys: %v", number, err)
-				}
-			case len(r.HostKeys) > 0 && r.For(keyFP):
-				return r.HostKeys, nil
+				note(err)
+			case len(last.HostKeys) > 0 && last.For(keyFP):
+				return last.HostKeys, nil
 			}
 		}
-		if err := sleepCtx(ctx, p.poll()); err != nil {
-			if last != nil {
-				return nil, fmt.Errorf("%w (last: %v)", err, last)
-			}
-			return nil, err
+		if sleepCtx(ctx, p.poll()) != nil {
+			return nil, robotErr
 		}
 	}
 }
@@ -656,18 +683,19 @@ func (p *RobotProvider) Create(ctx context.Context, req CreateReq) (InstanceRef,
 		return InstanceRef{}, fmt.Errorf("%w (listing %d, $%.4f/h)", ErrTestOrder, l.product.ID, l.hourly)
 	}
 	p.logf("devbox: ordered auction listing %d ($%.4f/h) for %s: %s", l.product.ID, l.hourly, req.HostName, tx.ID)
-	number, ip, err := p.waitReady(ctx, tx.ID)
+	d, err := p.waitReady(ctx, tx.ID)
 	if err != nil {
 		return InstanceRef{}, fmt.Errorf("devbox order %s: %w", tx.ID, err)
 	}
-	ref := InstanceRef{ProviderInstanceID: strconv.Itoa(number), IP: ip}
+	number := d.number
+	ref := InstanceRef{ProviderInstanceID: strconv.Itoa(number), IP: d.ip}
 	if req.OnOrdered != nil {
 		if err = req.OnOrdered(ctx, ref); err != nil {
 			err = fmt.Errorf("recording the server: %w", err)
 		}
 	}
 	if err == nil {
-		err = p.provision(ctx, req, number, ip, signer, keyFP)
+		err = p.provision(ctx, req, d, signer, keyFP)
 	}
 	if err != nil {
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
@@ -684,7 +712,8 @@ var dnsLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
 func validHostName(s string) bool { return dnsLabel.MatchString(s) }
 
-func (p *RobotProvider) provision(ctx context.Context, req CreateReq, number int, ip string, signer ssh.Signer, keyFP string) error {
+func (p *RobotProvider) provision(ctx context.Context, req CreateReq, d delivered, signer ssh.Signer, keyFP string) error {
+	number, ip := d.number, d.ip
 	if err := p.Robot.SetServerName(ctx, number, req.HostName); err != nil {
 		return err
 	}
@@ -723,7 +752,7 @@ func (p *RobotProvider) provision(ctx context.Context, req CreateReq, number int
 	copy(line, pass)
 	line[64] = '\n'
 
-	rescue, err := p.rescue(ctx, number, ip, signer, keyFP)
+	rescue, err := p.deliveredRescue(ctx, d, signer, keyFP)
 	if err != nil {
 		return err
 	}
