@@ -54,6 +54,9 @@ type Login struct {
 	AccessExpiresAt time.Time `json:"accessExpiresAt"`
 	LoginExpiresAt  time.Time `json:"loginExpiresAt,omitzero"`
 	NextRefreshAt   time.Time `json:"nextRefreshAt"`
+	Enabled         bool      `json:"enabled"`
+	LastRefreshedAt time.Time `json:"lastRefreshedAt,omitzero"`
+	LastError       string    `json:"lastError,omitempty"` // never a token
 }
 
 func (b *Broker) now() time.Time {
@@ -134,14 +137,18 @@ func (b *Broker) Enroll(ctx context.Context, account int64, host, provider, logi
 		return tx.QueryRow(ctx, `UPDATE broker_provider_logins SET sealed = $2, plan = $3, status = 'active', access_expires_at = $4,
 			login_expires_at = $5, next_refresh_at = $6, refresh_failures = 0, last_error = '', enrolled_at = $7, enrolled_from = $8, updated_at = $7
 			WHERE id = $1
-			RETURNING id::text, provider, login, plan, status, access_expires_at, login_expires_at, next_refresh_at`,
+			RETURNING `+loginColumns+``,
 			id, sealed, c.SubscriptionType, c.ExpiresAt, nullTime(c.LoginExpiresAt), next, now, host).Scan(scanLogin(&l)...)
 	})
 	return l, err
 }
 
+// loginColumns are what scanLogin reads, in order.
+const loginColumns = `id::text, provider, login, plan, status, access_expires_at, login_expires_at, next_refresh_at, enabled, last_refreshed_at, last_error`
+
 func scanLogin(l *Login) []any {
-	return []any{&l.ID, &l.Provider, &l.Login, &l.Plan, &l.Status, &l.AccessExpiresAt, (*nullableTime)(&l.LoginExpiresAt), &l.NextRefreshAt}
+	return []any{&l.ID, &l.Provider, &l.Login, &l.Plan, &l.Status, &l.AccessExpiresAt, (*nullableTime)(&l.LoginExpiresAt),
+		(*nullableTime)(&l.NextRefreshAt), &l.Enabled, (*nullableTime)(&l.LastRefreshedAt), &l.LastError}
 }
 
 func (b *Broker) seal(c Credential, id string, account int64, provider, login string) ([]byte, error) {
@@ -311,6 +318,9 @@ func (b *Broker) Run(ctx context.Context, every time.Duration) {
 		if _, err := b.RefreshDue(ctx); err != nil && ctx.Err() == nil {
 			b.logf("broker: %v", err)
 		}
+		if _, err := b.RenewHosts(ctx); err != nil && ctx.Err() == nil {
+			b.logf("broker: renew host leases: %v", err)
+		}
 		if _, err := b.ExpireLeases(ctx); err != nil && ctx.Err() == nil {
 			b.logf("broker: expire leases: %v", err)
 		}
@@ -346,6 +356,18 @@ type Lease struct {
 func (b *Broker) Issue(ctx context.Context, account int64, host string, until time.Time) ([]Lease, error) {
 	var out []Lease
 	err := pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
+		var err error
+		out, err = b.issueTx(ctx, tx, account, host, until, nil)
+		return err
+	})
+	return out, err
+}
+
+// issueTx is Issue in tx, for the providers given (nil: every provider). A live lease of a login
+// that no longer qualifies (disabled, or its provider not taken) ends.
+func (b *Broker) issueTx(ctx context.Context, tx pgx.Tx, account int64, host string, until time.Time, providers []string) ([]Lease, error) {
+	var out []Lease
+	err := func() error {
 		var owned bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM host_keys WHERE host = $1 AND account_id = $2)`, host, account).Scan(&owned); err != nil {
 			return err
@@ -360,8 +382,8 @@ func (b *Broker) Issue(ctx context.Context, account int64, host string, until ti
 		rows, err := tx.Query(ctx, `SELECT l.id::text, l.provider, l.login,
 				(SELECT min(p.pace) FROM usage_pace p WHERE p.provider = l.provider AND p.account = l.login AND p.window_id IN ('7d', '5h')) AS pace
 			FROM broker_provider_logins l
-			WHERE l.account_id = $1 AND l.status <> 'needs_enroll'
-			ORDER BY array_position(ARRAY['claude','codex','antigravity'], l.provider), l.login`, account)
+			WHERE l.account_id = $1 AND l.status <> 'needs_enroll' AND l.enabled AND ($2::text[] IS NULL OR l.provider = ANY($2))
+			ORDER BY array_position(ARRAY['claude','codex','antigravity'], l.provider), l.login`, account, providers)
 		if err != nil {
 			return err
 		}
@@ -427,9 +449,18 @@ func (b *Broker) Issue(ctx context.Context, account int64, host string, until ti
 				return err
 			}
 		}
+		// a login leased before but no longer qualifying (disabled, or a provider the host no longer
+		// takes) ends now
+		if _, err := tx.Exec(ctx, `UPDATE devbox_credential_leases d SET revoked_at = $3,
+				revoke_reason = CASE WHEN l.enabled THEN 'policy' ELSE 'disabled' END
+			FROM broker_provider_logins l
+			WHERE l.id = d.login_id AND d.account_id = $1 AND d.host = $2 AND d.revoked_at IS NULL
+			  AND (NOT l.enabled OR ($4::text[] IS NOT NULL AND NOT d.provider = ANY($4)))`, account, host, now, providers); err != nil {
+			return err
+		}
 		out, err = leases(ctx, tx, account, host, now)
 		return err
-	})
+	}()
 	return out, err
 }
 
@@ -437,7 +468,7 @@ func leases(ctx context.Context, tx pgx.Tx, account int64, host string, now time
 	rows, err := tx.Query(ctx, `SELECT d.id::text, d.provider, d.login, l.plan, coalesce(d.slot, 0), d.initially_active, d.expires_at,
 			l.access_expires_at, l.login_expires_at
 		FROM devbox_credential_leases d JOIN broker_provider_logins l ON l.id = d.login_id
-		WHERE d.account_id = $1 AND d.host = $2 AND d.revoked_at IS NULL AND d.expires_at > $3
+		WHERE d.account_id = $1 AND d.host = $2 AND d.revoked_at IS NULL AND d.expires_at > $3 AND l.enabled
 		ORDER BY array_position(ARRAY['claude','codex','antigravity'], d.provider), d.slot, d.login`, account, host, now)
 	if err != nil {
 		return nil, err
@@ -458,6 +489,10 @@ func (b *Broker) Sync(ctx context.Context, account int64, host string) ([]Lease,
 	var out []Lease
 	err := pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
 		now := b.now().UTC()
+		// a host the broker leases to on its own gets (or renews) its leases on its first sync
+		if err := b.renewHostTx(ctx, tx, account, host, now); err != nil {
+			return err
+		}
 		ls, err := leases(ctx, tx, account, host, now)
 		if err != nil {
 			return err
@@ -487,7 +522,7 @@ func (b *Broker) Sync(ctx context.Context, account int64, host string) ([]Lease,
 	return out, err
 }
 
-// RevokeReasons are why a lease ends early.
+// RevokeReasons are why a lease ends early by request (disabled and policy are the broker's own).
 var RevokeReasons = []string{"teardown", "manual"}
 
 // Revoke ends every live lease of host: at teardown, or by hand. The host's next sync gets

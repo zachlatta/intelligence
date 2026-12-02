@@ -21,12 +21,33 @@ type Endpoints struct {
 	// Antigravity signs in with Google. Its CLI's OAuth client is not in the credential file, so
 	// the server is given it (BROKER_ANTIGRAVITY_CLIENT_ID and BROKER_ANTIGRAVITY_CLIENT_SECRET).
 	GoogleTokenURL, GoogleClientID, GoogleClientSecret string
+	// The User-Agent each refresh sends: the provider's own CLI's, as that CLI would refresh the
+	// same grant, never Go's default "Go-http-client". "" is the default (DefaultUserAgents).
+	ClaudeUserAgent, CodexUserAgent, AntigravityUserAgent string
+}
+
+// DefaultUserAgents are the CLIs' own User-Agents, as of the versions the fleet runs (Claude Code
+// 2.1.332, codex-cli 0.173.0, agy 1.5.22). BROKER_CLAUDE_USER_AGENT, BROKER_CODEX_USER_AGENT and
+// BROKER_ANTIGRAVITY_USER_AGENT override them without a release.
+var DefaultUserAgents = map[string]string{
+	Claude:      "claude-cli/2.1.332 (external, cli)",
+	Codex:       "codex_cli_rs/0.173.0 (Linux; x86_64) xterm-256color",
+	Antigravity: "antigravity-cli/1.5.22 (linux; amd64)",
+}
+
+// userAgent is the User-Agent a refresh of provider sends.
+func (e Endpoints) userAgent(provider string) string {
+	ua := map[string]string{Claude: e.ClaudeUserAgent, Codex: e.CodexUserAgent, Antigravity: e.AntigravityUserAgent}[provider]
+	if ua == "" {
+		ua = DefaultUserAgents[provider]
+	}
+	return ua
 }
 
 // DefaultEndpoints are the providers' own, each overridable from the environment
 // (BROKER_CLAUDE_TOKEN_URL, BROKER_CLAUDE_CLIENT_ID, BROKER_CODEX_TOKEN_URL,
 // BROKER_CODEX_CLIENT_ID, BROKER_GOOGLE_TOKEN_URL, BROKER_ANTIGRAVITY_CLIENT_ID,
-// BROKER_ANTIGRAVITY_CLIENT_SECRET).
+// BROKER_ANTIGRAVITY_CLIENT_SECRET), and the User-Agents they send (BROKER_*_USER_AGENT).
 func DefaultEndpoints(getenv func(string) string) Endpoints {
 	or := func(k, def string) string {
 		if v := strings.TrimSpace(getenv(k)); v != "" {
@@ -41,6 +62,9 @@ func DefaultEndpoints(getenv func(string) string) Endpoints {
 		CodexClientID:  or("BROKER_CODEX_CLIENT_ID", "app_EMoamEEZ73f0CkXaXp7hrann"),
 		GoogleTokenURL: or("BROKER_GOOGLE_TOKEN_URL", "https://oauth2.googleapis.com/token"),
 		GoogleClientID: or("BROKER_ANTIGRAVITY_CLIENT_ID", ""), GoogleClientSecret: or("BROKER_ANTIGRAVITY_CLIENT_SECRET", ""),
+		ClaudeUserAgent:      or("BROKER_CLAUDE_USER_AGENT", DefaultUserAgents[Claude]),
+		CodexUserAgent:       or("BROKER_CODEX_USER_AGENT", DefaultUserAgents[Codex]),
+		AntigravityUserAgent: or("BROKER_ANTIGRAVITY_USER_AGENT", DefaultUserAgents[Antigravity]),
 	}
 }
 
@@ -96,6 +120,10 @@ func (e Endpoints) Refresh(ctx context.Context, client *http.Client, provider st
 	}
 	req.Header.Set("Content-Type", ct)
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", e.userAgent(provider))
+	if provider == Codex {
+		req.Header.Set("Originator", "codex_cli_rs") // as codex-rs sends with every request
+	}
 	res, err := client.Do(req)
 	if err != nil {
 		return c, fmt.Errorf("%s token endpoint unreachable", provider)
