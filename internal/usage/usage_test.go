@@ -475,7 +475,7 @@ func TestReadBrokerLeases(t *testing.T) {
 		t.Fatalf("claude = %+v", claude)
 	}
 	for _, c := range calls {
-		if c == "cswap" || c == "claude" {
+		if c == "claude" {
 			t.Fatalf("read %s on a broker devbox", c)
 		}
 	}
@@ -486,5 +486,69 @@ func TestReadBrokerLeases(t *testing.T) {
 	r.BrokerDir = t.TempDir()
 	if s := r.readClaude(t.Context()); !s.Missing {
 		t.Fatalf("no leases: %+v", s)
+	}
+}
+
+// On a long-lived host that also holds broker leases, cswap still meters the logins it holds: a
+// leased login it meters keeps its usage and reads as auth_source 'broker'; a leased login it does
+// not hold is listed without usage; its own logins not leased stay as they are.
+func TestReadBrokerClaudeKeepsTheHostsMeter(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if _, err := (devboxsecrets.Dir{Path: dir}).Apply([]devboxsecrets.Lease{
+		{Provider: "claude", Login: "ada@example.com", Slot: 1, File: []byte(`{}`)},
+		{Provider: "claude", Login: "someone@example.com", Slot: 2, File: []byte(`{}`)},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	r := &Reader{Home: t.TempDir(), BrokerDir: dir, Now: func() time.Time { return now }, Run: func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "cswap" {
+			return []byte(cswapJSON), nil
+		}
+		return nil, ErrMissing
+	}}
+	s := r.readClaude(t.Context())
+	got := map[string]Account{}
+	for _, a := range s.Accounts {
+		got[a.ID] = a
+	}
+	if a := got["ada@example.com"]; a.AuthSource != AuthBroker || len(a.Windows) != 3 {
+		t.Fatalf("leased and metered: %+v", a)
+	}
+	if a := got["someone@example.com"]; a.AuthSource != AuthBroker || len(a.Windows) != 0 {
+		t.Fatalf("leased only: %+v", a)
+	}
+	if a := got["grace@example.com"]; a.AuthSource != AuthCswap || len(a.Windows) != 1 {
+		t.Fatalf("own login: %+v", a)
+	}
+}
+
+// Every leased Codex login is metered with its own leased token, not only ~/.codex's.
+func TestReadCodexMetersEveryLeasedLogin(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if _, err := (devboxsecrets.Dir{Path: dir}).Apply([]devboxsecrets.Lease{
+		{Provider: "codex", Login: "ada@example.com", File: []byte(`{"tokens":{"access_token":"tok","account_id":"acct-1"}}`)},
+		{Provider: "codex", Login: "someone@example.com", File: []byte(`{"tokens":{"access_token":"tok2","account_id":"acct-2"}}`)},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	seen := map[string]bool{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen[r.Header.Get("Authorization")] = true
+		mu.Unlock()
+		body := codexJSON
+		if r.Header.Get("Authorization") == "Bearer tok2" {
+			body = strings.Replace(strings.Replace(codexJSON, "Ada@example.com", "someone@example.com", 1), "acct-1", "acct-2", 1)
+		}
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	r := &Reader{Home: writeCodexHome(t), BrokerDir: dir, CodexURL: srv.URL, Now: func() time.Time { return now }}
+	s := r.readCodex(t.Context())
+	if len(s.Accounts) != 2 || !seen["Bearer tok"] || !seen["Bearer tok2"] {
+		t.Fatalf("accounts %+v, tokens sent %v", s.Accounts, seen)
 	}
 }

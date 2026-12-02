@@ -173,6 +173,33 @@ func (r *Reader) brokerState() (devboxsecrets.State, bool) {
 // and the devbox has no cswap, so the hosts with their own sign-in read the shared meter.
 const brokerNote = "leased from the subscription broker; usage is read on the hosts that hold their own sign-in"
 
+// mergeBrokerClaude adds the host's own meter (own: cswap) to its leased logins: a leased login
+// the host meters gets its windows, and the host's own logins not leased are kept as they are.
+func mergeBrokerClaude(leased, own Source) Source {
+	if own.Missing || own.Error != "" {
+		return leased
+	}
+	byID := map[string]Account{}
+	for _, a := range own.Accounts {
+		byID[a.ID] = a
+	}
+	for i, a := range leased.Accounts {
+		if o, ok := byID[a.ID]; ok {
+			leased.Accounts[i].Windows, leased.Accounts[i].ObservedAt, leased.Accounts[i].Note = o.Windows, o.ObservedAt, ""
+			if a.Plan == "" {
+				leased.Accounts[i].Plan = o.Plan
+			}
+			delete(byID, a.ID)
+		}
+	}
+	for _, a := range own.Accounts {
+		if _, ok := byID[a.ID]; ok {
+			leased.Accounts = append(leased.Accounts, a)
+		}
+	}
+	return leased
+}
+
 // readBrokerClaude is the devbox's leased Claude logins, if it has any.
 func (r *Reader) readBrokerClaude() (Source, bool) {
 	st, ok := r.brokerState()
@@ -234,7 +261,9 @@ func (r *Reader) readTool(ctx context.Context, provider string, parse func([]byt
 
 func (r *Reader) readClaude(ctx context.Context) Source {
 	if s, ok := r.readBrokerClaude(); ok {
-		return s
+		// a long-lived host's cswap still meters the logins it holds: a leased one keeps its usage
+		own := r.readTool(ctx, Claude, parseClaude, "cswap", "list", "--json")
+		return mergeBrokerClaude(s, own)
 	}
 	s := r.readTool(ctx, Claude, parseClaude, "cswap", "list", "--json")
 	if !s.Missing {
@@ -415,7 +444,7 @@ func (r *Reader) readCodex(ctx context.Context) Source {
 	}
 	acct, err := r.codexMeter(ctx, auth.Tokens.Access, auth.Tokens.Account)
 	if err == nil {
-		s.Accounts = []Account{acct}
+		s.Accounts = append([]Account{acct}, r.readLeasedCodex(ctx, acct.ID)...)
 		return s
 	}
 	local, ok := newestCodexSessionReading(r.Home)
@@ -428,6 +457,38 @@ func (r *Reader) readCodex(ctx context.Context) Source {
 	local.Note = "live meter unavailable (" + err.Error() + "); last local session reading"
 	s.Accounts = []Account{local}
 	return s
+}
+
+// readLeasedCodex meters every leased Codex login but skip (the one ~/.codex holds), each with its
+// own leased token, sent only to the meter. A login whose meter cannot be read is left out.
+func (r *Reader) readLeasedCodex(ctx context.Context, skip string) []Account {
+	st, ok := r.brokerState()
+	if !ok {
+		return nil
+	}
+	var out []Account
+	for _, l := range st.Leases {
+		if l.Provider != Codex || l.LoginDir == "" || strings.EqualFold(l.Login, skip) {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(r.BrokerDir, l.LoginDir, "auth.json"))
+		if err != nil {
+			continue
+		}
+		var auth struct {
+			Tokens struct {
+				Access  string `json:"access_token"`
+				Account string `json:"account_id"`
+			} `json:"tokens"`
+		}
+		if json.Unmarshal(b, &auth) != nil || auth.Tokens.Access == "" {
+			continue
+		}
+		if a, err := r.codexMeter(ctx, auth.Tokens.Access, auth.Tokens.Account); err == nil && !strings.EqualFold(a.ID, skip) {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 func (r *Reader) codexMeter(ctx context.Context, token, account string) (Account, error) {
