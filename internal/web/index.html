@@ -81,6 +81,8 @@
   .badge.ephemeral { background: var(--accent-bg); border-color: var(--accent-line); color: var(--accent); }
   .badge.ephemeral:hover { text-decoration: none; }
   .devboxes { margin-bottom: 1.2rem; }
+  /* /hosts#devboxes and #host-<name> land below the sticky top bar */
+  .devboxes, details.host { scroll-margin-top: calc(var(--topbar-h) + .75rem); }
   .devboxes .card-head .dbx-month { margin-left: auto; display: inline-flex; align-items: center; gap: .5rem; font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
   .dbx-month .dbx-bar { width: 6rem; }
   .dbx-empty { margin: 0; padding: .8rem 1.1rem; color: var(--muted); font-size: 13px; }

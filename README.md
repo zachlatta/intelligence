@@ -202,8 +202,8 @@ The hierarchy is hosts > workspaces > agents:
   50%/80%/100% monthly Web Push budget alerts): account-isolated by RLS (`internal/devbox`). The
   view `devbox_status` adds each box's host status, newest resource minute, active workflow runs
   and burst-moved runs (the Devboxes section of `/hosts`). The same trigger announces each state
-  change, step and hourly accrual on the account's devbox topic. `hosts.ephemeral` marks an ephemeral burst host and `hosts.draining`
-  stops new runs and start retries from being admitted while active work finishes.
+  change, step and hourly accrual on the account's devbox topic. `hosts.ephemeral` marks an
+  ephemeral burst host and `hosts.draining` stops new runs and start retries from being admitted while active work finishes.
 - `host_provider_refusals`: providers a host's Paseo daemon refused to start (`Provider 'x' is
   disabled`), which the workflow queue does not place or start runs needing there while the
   refusal stands (Host auto, below).
@@ -2973,8 +2973,8 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   (Draining, Wiping, Deleting, Deleted), its CPU, memory and load (linking to `/resources`), its
   active runs, agents and burst-moved runs, its age, idle and hard-cap countdowns, its spend against
   its cap, why it was torn down, its last error, and its history; and the month's devbox spend
-  against the budget. The hard-cap warning and budget alerts open it. Then a collapsible tree of hosts > workspaces (with their project, branch and diff stat) >
-  agents (with their status; sub-agents indented; an ephemeral devbox marked **ephemeral**, and
+  against the budget. The hard-cap warning, budget alerts and orphan-sweep alerts open it. Then a
+  collapsible tree of hosts > workspaces (with their project, branch and diff stat) > agents (with their status; sub-agents indented; an ephemeral devbox marked **ephemeral**, and
   **draining** while it takes no new work ahead of teardown),
   with links to make a workspace on each host and start an agent in each workspace, and an Archive
   button on each workspace (with its agents) and each agent, through the commands API. Archiving
