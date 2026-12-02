@@ -16,6 +16,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/agenttext"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/plans"
 	"github.com/zachlatta/intelligence/internal/hostwatch"
 	"github.com/zachlatta/intelligence/internal/secretbox"
 	"github.com/zachlatta/intelligence/internal/webpush"
@@ -1091,9 +1092,13 @@ func projectStartArgs(ctx context.Context, tx pgx.Tx, r run) (json.RawMessage, e
 		return nil, credentialRefusal(err)
 	}
 	p := r.Def.Project
+	login, err := plans.BrokerLogin(ctx, tx, r.Host, p.Provider)
+	if err != nil {
+		return nil, err
+	}
 	return json.Marshal(hostclient.CreateAgentArgs{Cwd: "~", Provider: p.Provider, Model: p.Model, Thinking: p.Thinking,
 		ServiceTier: p.ServiceTier, Mode: agentMode(p.Provider), Title: agentTitle("Find the project", r.Name, r.Title), Prompt: prompt,
-		Labels: map[string]string{"intelligence.run": r.ID, "intelligence.role": "project"}})
+		Labels: map[string]string{"intelligence.run": r.ID, "intelligence.role": "project"}, Login: login})
 }
 
 func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (json.RawMessage, error) {
@@ -1126,9 +1131,13 @@ func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (j
 		return nil, credentialRefusal(err)
 	}
 	o := r.Def.Orchestrator
+	login, err := plans.BrokerLogin(ctx, tx, r.Host, o.Provider)
+	if err != nil {
+		return nil, err
+	}
 	agent := &hostclient.CreateAgentArgs{Provider: o.Provider, Model: o.Model, Thinking: o.Thinking, ServiceTier: o.ServiceTier, Mode: agentMode(o.Provider),
 		Title: agentTitle("Orchestrator", r.Name, r.Title), Prompt: prompt,
-		Labels: map[string]string{"intelligence.run": r.ID, "intelligence.role": "orchestrator"}}
+		Labels: map[string]string{"intelligence.run": r.ID, "intelligence.role": "orchestrator"}, Login: login}
 	ws := hostclient.CreateWorkspaceArgs{Cwd: "~", Title: wsTitle, Agent: agent}
 	if r.Repo != "" {
 		attempt := worktreeAttemptFromBranch(r.Branch, r.ID)
