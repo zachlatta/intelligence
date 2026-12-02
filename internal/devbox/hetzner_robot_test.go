@@ -353,6 +353,40 @@ func TestRobotCreateRetriesUnlockUntilDropbearAnswers(t *testing.T) {
 	}
 }
 
+// dropbear can answer before cryptsetup asks for the passphrase (the md array or the NVMe disks
+// are still coming up): cryptroot-unlock then exits 1 without reading it. That is a box still
+// booting, not a refused key.
+func TestRobotCreateRetriesUnlockUntilCryptsetupPrompts(t *testing.T) {
+	t.Parallel()
+	box := newFakeBox(t)
+	box.notPrompting = []string{"Try again later\n", "Error: Timeout reached while waiting for askpass.\n"}
+	robot := newFakeRobot(t, box, standardListings()...)
+	p := newRobotProvider(t, robot, box)
+	if _, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-slow-2", Spec: approved(t, p),
+		HardExpiresAt: testNow.Add(8 * time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if box.unlocks != 1 || len(box.notPrompting) != 0 || !box.secretBuffersZeroed() {
+		t.Errorf("unlocks = %d, early attempts left = %d", box.unlocks, len(box.notPrompting))
+	}
+}
+
+func TestRobotCreateStopsWhenTheKeyIsRefused(t *testing.T) {
+	t.Parallel()
+	box := newFakeBox(t)
+	box.refuseUnlock = true
+	robot := newFakeRobot(t, box, standardListings()...)
+	p := newRobotProvider(t, robot, box)
+	_, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-refused-1", Spec: approved(t, p),
+		HardExpiresAt: testNow.Add(8 * time.Hour)})
+	if err == nil || !strings.Contains(err.Error(), "refused the key") {
+		t.Fatalf("err = %v, want a refused key", err)
+	}
+	if box.unlocks != 1 || !robot.cancelled(2300101) || !box.secretBuffersZeroed() {
+		t.Errorf("unlocks = %d, cancelled = %v", box.unlocks, robot.cancelled(2300101))
+	}
+}
+
 // createOn runs one Create against a fresh fake, with set adjusting the fake Robot, box and
 // provider first.
 func createOn(t *testing.T, name string, set func(*fakeRobot, *fakeBox, *devbox.RobotProvider)) (*fakeRobot, *fakeBox, error) {

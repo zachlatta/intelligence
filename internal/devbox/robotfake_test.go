@@ -503,6 +503,10 @@ type fakeBox struct {
 	boots      int  // Rescue boots so far, the delivery included
 	installOn  int  // the Rescue boot the installer ran in
 	failUnlock int  // refuse this many unlock attempts (box still booting)
+	// notPrompting: cryptroot-unlock's stderr for each early attempt that reaches dropbear before
+	// cryptsetup asks for the passphrase (it exits 1 with these)
+	notPrompting []string
+	refuseUnlock bool // cryptroot-unlock rejects every passphrase
 
 	installFail    bool
 	installStarted chan struct{} // closed when the installer starts, if set
@@ -726,7 +730,16 @@ func (b *fakeBox) dropbear(ip string, t devbox.SSHTarget, cmd string, stdin []by
 		b.failUnlock--
 		return nil, errConnRefused
 	}
+	if len(b.notPrompting) > 0 {
+		msg := b.notPrompting[0]
+		b.notPrompting = b.notPrompting[1:]
+		return nil, &devbox.ExitError{Status: 1, Stderr: msg}
+	}
 	b.unlocks++
+	if b.refuseUnlock {
+		return []byte("Please unlock disk cryptroot\n"), &devbox.ExitError{Status: 1,
+			Stderr: "cryptsetup: cryptsetup failed, bad password or options?\n"}
+	}
 	if !bytes.Equal(stdin, b.passphrase) {
 		return []byte("cryptsetup: cryptroot: bad passphrase"), &devbox.ExitError{Status: 1}
 	}

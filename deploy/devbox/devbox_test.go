@@ -550,6 +550,66 @@ func TestInstallValidatesArgumentsBeforeTouchingDisks(t *testing.T) {
 	}
 }
 
+// fakeLsinitramfs puts an lsinitramfs on PATH that behaves like Debian's (Hetzner Rescue's): it
+// lists the entries in $FAKE_ENTRIES first, then thousands more, and when the reader goes away
+// before the end its cpio dies of SIGPIPE and it fails with "cpio failed". $FAKE_FAIL=1 makes it
+// fail with no listing at all.
+func fakeLsinitramfs(t *testing.T) string {
+	t.Helper()
+	bin := t.TempDir()
+	script := `#!/bin/sh
+[ "${FAKE_FAIL:-}" = 1 ] && { echo 'unmkinitramfs: cpio failed' >&2; exit 1; }
+for e in $FAKE_ENTRIES; do printf '%s\n' "$e"; done
+seq 1 200000 | sed 's|^|usr/lib/modules/7.0.0-44-generic/kernel/drivers/padding-|' ||
+  { echo 'unmkinitramfs: cpio failed' >&2; exit 1; }
+`
+	if err := os.WriteFile(filepath.Join(bin, "lsinitramfs"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return "PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH")
+}
+
+// The 2026-12-02 Auction install died at "initramfs 7.0.0-44-generic has no cryptroot-unlock"
+// although the initramfs had it: lsinitramfs piped into grep -q under pipefail fails whenever grep
+// stops reading at its first match. The check reads the whole listing before it searches it.
+func TestInstallInitramfsCheckReadsTheWholeListing(t *testing.T) {
+	t.Parallel()
+	need(t, "bash", "seq", "sed", "grep")
+	path := fakeLsinitramfs(t)
+	both := "FAKE_ENTRIES=usr/bin/cryptroot-unlock etc/dropbear/dropbear_ed25519_host_key"
+	for i := 0; i < 5; i++ {
+		if _, errOut, code := run(t, []string{path, both}, "", "install/devbox-install", "check-initramfs", "7.0.0-44-generic", "/boot/initrd.img"); code != 0 {
+			t.Fatalf("an initramfs with both files: exit %d: %s", code, errOut)
+		}
+	}
+	cases := map[string][]string{
+		"initramfs 7.0.0-44-generic has no cryptroot-unlock":  {path, "FAKE_ENTRIES=etc/dropbear/dropbear_ed25519_host_key"},
+		"initramfs 7.0.0-44-generic has no dropbear host key": {path, "FAKE_ENTRIES=usr/bin/cryptroot-unlock"},
+		"cannot list initramfs 7.0.0-44-generic":              {path, both, "FAKE_FAIL=1"},
+	}
+	for want, env := range cases {
+		_, errOut, code := run(t, env, "", "install/devbox-install", "check-initramfs", "7.0.0-44-generic", "/boot/initrd.img")
+		if code != 1 || !strings.Contains(errOut, want) {
+			t.Errorf("%s: exit %d: %s", want, code, errOut)
+		}
+	}
+}
+
+// A producer piped into grep -q under pipefail fails whenever grep exits before the producer is
+// done: the producer dies of SIGPIPE and the pipeline reads as false. The devbox scripts read the
+// whole output first.
+func TestScriptsNeverPipeIntoGrepQ(t *testing.T) {
+	t.Parallel()
+	for _, s := range []string{"install/devbox-install", "wipe/devbox-wipe", "image/build", "upload", "bucket",
+		"vm/dryrun", "vm/inside", "vm/scenario", "image/rootfs/usr/local/sbin/devbox-firstboot"} {
+		for i, line := range strings.Split(readFile(t, s), "\n") {
+			if l := strings.TrimSpace(line); !strings.HasPrefix(l, "#") && strings.Contains(strings.ReplaceAll(l, " ", ""), "|grep-q") {
+				t.Errorf("%s:%d pipes into grep -q: %s", s, i+1, l)
+			}
+		}
+	}
+}
+
 func replace(args []string, old, new string) []string {
 	out := append([]string{}, args...)
 	for i, a := range out {

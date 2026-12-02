@@ -5,6 +5,9 @@
 #       [--disk /dev/nvme0n1 --disk /dev/nvme1n1] [--hostname NAME] [--ip dhcp|IP-SPEC] \
 #       [--overlay DIR] [--json FILE] < passphrase
 #   devbox-install fetch URL HEX DEST     only download URL to DEST and check its sha256
+#   devbox-install check-initramfs KERNEL FILE
+#                                         only check that the initramfs FILE (lsinitramfs) has
+#                                         cryptroot-unlock and a dropbear host key
 #
 # This is the installimage step for devboxes. Hetzner's installimage cannot put a custom tarball on
 # LUKS2 with a chosen cipher and dropbear remote unlock, so this does the same job directly, with
@@ -63,6 +66,24 @@ fetch() {
   log "image sha256 verified: $got"
 }
 
+# initramfs_check NAME LISTER...: the initramfs must carry the unlock tooling and the box's own
+# dropbear key. LISTER (lsinitramfs FILE) runs to the end before the listing is searched: piped
+# into grep -q under pipefail, it dies of SIGPIPE when grep stops at its first match (Debian's
+# unmkinitramfs says "cpio failed") and a present file reads as missing.
+initramfs_check() {
+  local name=$1 listing
+  shift
+  listing=$("$@") || die "cannot list initramfs $name"
+  grep -q 'cryptroot-unlock$' <<<"$listing" || die "initramfs $name has no cryptroot-unlock"
+  grep -q 'dropbear_ed25519_host_key$' <<<"$listing" || die "initramfs $name has no dropbear host key"
+}
+
+if [ "${1:-}" = check-initramfs ]; then
+  [ $# -eq 3 ] || usage
+  initramfs_check "$2" lsinitramfs "$3"
+  exit 0
+fi
+
 if [ "${1:-}" = fetch ]; then
   [ $# -eq 4 ] || usage
   fetch "$2" "$3" "$4" "=https,http,file"
@@ -114,7 +135,8 @@ fi
 [ ${#disks[@]} -gt 0 ] || die "no disks (none named with --disk, no NVMe disks found)"
 for d in "${disks[@]}"; do
   [ -b "$d" ] || die "$d is not a block device"
-  if lsblk -nro MOUNTPOINTS "$d" | grep -q .; then die "$d (or a partition) is mounted"; fi
+  mounts=$(lsblk -nro MOUNTPOINTS "$d")
+  [[ ! "$mounts" =~ [^[:space:]] ]] || die "$d (or a partition) is mounted"
 done
 
 part() { case "$1" in *[0-9]) printf '%sp%s' "$1" "$2" ;; *) printf '%s%s' "$1" "$2" ;; esac; }
@@ -264,11 +286,8 @@ for d in "${disks[@]}"; do in_target grub-install --target=i386-pc --recheck "$d
 in_target grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=ubuntu --removable \
   --no-nvram --recheck >&2
 in_target update-grub >&2
-# the initramfs must carry the unlock tooling and the box's own dropbear key
-for k in "${kernels[@]}"; do
-  lsinitramfs "$mnt/boot/initrd.img-$k" | grep -q 'cryptroot-unlock$' || die "initramfs $k has no cryptroot-unlock"
-  lsinitramfs "$mnt/boot/initrd.img-$k" | grep -q 'dropbear_ed25519_host_key$' || die "initramfs $k has no dropbear host key"
-done
+# listed with the image's own initramfs-tools, which made it (Rescue's may be older, or missing)
+for k in "${kernels[@]}"; do initramfs_check "$k" in_target lsinitramfs "/boot/initrd.img-$k"; done
 sync
 
 result=$(printf '{"ok":true,"hostname":"%s","disks":[%s],"raid":%s,"md_uuid":"%s","luks_uuid":"%s","luks":{"type":"luks2","cipher":"aes-xts-plain64","key_bits":512,"pbkdf":"argon2id"},"image_sha256":"%s","kernels":[%s],"dropbear_host_key":"%s","dropbear_fingerprint":"%s","ssh_host_key":"%s","ssh_fingerprint":"%s","initramfs_ip":"%s"}' \

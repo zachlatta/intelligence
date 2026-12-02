@@ -210,10 +210,11 @@ try_method() { # try_method DEV METHOD
 rank() { case "$1" in nvme_crypto) echo 3 ;; nvme_user) echo 2 ;; blkdiscard) echo 1 ;; *) echo 0 ;; esac; }
 
 cmd_wipe() {
-  local all_ok=true disks_json="" weakest="" dev
+  local all_ok=true disks_json="" weakest="" dev mounts
   for dev in "$@"; do
     [ -b "$dev" ] || { log "$dev is not a block device"; exit 2; }
-    if lsblk -nro MOUNTPOINTS "$dev" 2>/dev/null | grep -q .; then
+    mounts=$(lsblk -nro MOUNTPOINTS "$dev" 2>/dev/null)
+    if [[ "$mounts" =~ [^[:space:]] ]]; then
       log "$dev (or a partition) is mounted: refusing"
       exit 2
     fi

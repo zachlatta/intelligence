@@ -143,6 +143,11 @@ unlock, so this script does that step itself with the tools Rescue has:
 5. fstab, crypttab, mdadm.conf, a fresh machine id, fresh OpenSSH and dropbear host keys, the
    dropbear authorized key (forced to `cryptroot-unlock`, no forwarding), GRUB for BIOS and UEFI,
    and an initramfs that brings up the network (`ip=dhcp`, or a static `--ip`) for dropbear.
+   The image's own `lsinitramfs`, run in the installed root, then checks that every initramfs
+   carries `cryptroot-unlock` and the dropbear host key (`devbox-install check-initramfs` runs
+   that check alone). Rescue's Debian `unmkinitramfs` lists the initramfs too, but the listing is
+   read whole before it is searched: piped into `grep -q` under `pipefail`, it dies of SIGPIPE
+   ("cpio failed") and a file that is there reads as missing.
 
 The passphrase is one line on stdin (send 64 hex characters of a 256-bit random key). It stays in
 the shell's memory: never in a file, an argument or the environment. The script prints JSON with
@@ -154,7 +159,10 @@ printf '%s' "$passphrase" | ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFi
 ```
 
 runs `cryptroot-unlock`, which passes every byte of stdin on as the passphrase (so no trailing
-newline), and the box boots. Argon2id is set to about 1 second: the key is random, so a slow PBKDF
+newline), and the box boots. When dropbear answers before cryptsetup asks for the passphrase,
+`cryptroot-unlock` exits 1 with `Try again later` or `Timeout reached while waiting for askpass`
+without reading it; the provider retries those until the boot timeout, and stops at any other
+failure (a refused key). Argon2id is set to about 1 second: the key is random, so a slow PBKDF
 adds nothing, and `cryptroot-unlock` stops waiting after 10 seconds. A reboot locks it again,
 and nothing on disk can unlock it.
 

@@ -811,8 +811,13 @@ func (p *RobotProvider) provision(ctx context.Context, req CreateReq, d delivere
 	return nil
 }
 
+// cryptrootNotPrompting is what cryptroot-unlock (cryptsetup-initramfs) prints when it exits 1
+// before cryptsetup asked for a passphrase: dropbear came up first, so it read nothing.
+var cryptrootNotPrompting = []string{"Try again later", "Timeout reached while waiting for askpass"}
+
 // unlock sends the passphrase (no newline: cryptroot-unlock takes every byte) to the dropbear
-// pinned by the installer, retrying while the box boots.
+// pinned by the installer, retrying while the box boots, including while cryptsetup is not yet
+// asking for it.
 func (p *RobotProvider) unlock(ctx context.Context, t SSHTarget, pass []byte) error {
 	ctx, cancel := context.WithTimeout(ctx, orDefault(p.BootTimeout, 8*time.Minute))
 	defer cancel()
@@ -823,7 +828,9 @@ func (p *RobotProvider) unlock(ctx context.Context, t SSHTarget, pass []byte) er
 			return nil
 		}
 		var ee *ExitError
-		if errors.As(err, &ee) {
+		if errors.As(err, &ee) && !slices.ContainsFunc(cryptrootNotPrompting, func(s string) bool {
+			return strings.Contains(ee.Stderr, s)
+		}) {
 			return fmt.Errorf("cryptroot-unlock refused the key: %w", err)
 		}
 		last = err
