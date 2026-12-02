@@ -639,7 +639,7 @@ func runHost(ctx context.Context) error {
 	if path, err := leaseDir(c, runtime.GOOS, os.Getenv); err != nil {
 		log.Printf("credential leases off: %v", err)
 	} else if path != "" {
-		dir := devboxsecrets.Dir{Path: path, RequireRAM: runtime.GOOS == "linux", CodexHome: filepath.Join(home, ".codex")}
+		dir := devboxsecrets.Dir{Path: path, RequireRAM: runtime.GOOS == "linux", Home: home}
 		meters.BrokerDir = dir.Path
 		b.SwitchLogin = hostclient.SwitchWithLeases(dir, b.SwitchLogin)
 		b.Leases = &hostclient.LeaseSync{Dir: dir, Fetch: hostclient.FetchLeases(nil, c.Server, b.Link.Keys)}

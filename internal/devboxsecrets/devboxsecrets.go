@@ -5,7 +5,7 @@
 //
 //	claude/<login>/.credentials.json      CLAUDE_SECURESTORAGE_CONFIG_DIR
 //	codex/<login>/auth.json               CODEX_HOME (the rest of ~/.codex linked in)
-//	agy/<login>/antigravity-oauth-token
+//	agy/<login>/home                       HOME: .gemini/antigravity-cli/antigravity-oauth-token, the rest of ~ linked in
 //
 // One file per provider is kept at the top as well, for a devbox's golden image, which symlinks
 // it into place (~/.claude/.credentials.json, ~/.codex/auth.json,
@@ -82,16 +82,26 @@ type Dir struct {
 	// reaches a disk.
 	RequireRAM bool
 	// CodexHome is the user's ~/.codex: each Codex login's directory links in everything there but
-	// auth.json, so a per-login CODEX_HOME shares config, sessions and history. "": no links.
+	// auth.json, so a per-login CODEX_HOME shares config, sessions and history. "": Home's .codex.
 	CodexHome string
-	isRAM     func(path string) (bool, error) // tests; default isRAMFS
+	// Home is the user's home. Each Antigravity login's directory holds a HOME for agy (which has
+	// no config-dir variable): its lease, with everything else of Home, ~/.gemini and
+	// ~/.gemini/antigravity-cli linked in. "": no links.
+	Home  string
+	isRAM func(path string) (bool, error) // tests; default isRAMFS
 }
 
 // providerDirs are the per-login directories' parents, and credFiles the file each holds.
 var (
 	providerDirs = map[string]string{"claude": "claude", "codex": "codex", "antigravity": "agy"}
 	credFiles    = map[string]string{"claude": ".credentials.json", "codex": "auth.json", "antigravity": "antigravity-oauth-token"}
+	// credSubdirs is where, within a login's directory, its credential file is: agy's is under the
+	// HOME the directory holds for it
+	credSubdirs = map[string]string{"antigravity": filepath.Join("home", ".gemini", "antigravity-cli")}
 )
+
+// ErrNotLeased: the directory holds no lease of that login (it is the host's own, if anything's).
+var ErrNotLeased = errors.New("not leased to this host")
 
 // ProviderDir is the directory, under a Dir, that holds provider's per-login directories.
 func ProviderDir(provider string) string { return providerDirs[provider] }
@@ -115,8 +125,9 @@ func LoginDirName(login string) string {
 	return n
 }
 
-// LoginDir is the directory holding login's leased credential file for provider, which must be
-// there now. Every agent on that login reads it: one atomic rewrite updates them all.
+// LoginDir is login's own directory for provider; its credential file must be there now. Every
+// agent on that login reads it: one atomic rewrite updates them all. A login the directory holds
+// no lease of is ErrNotLeased.
 func (d Dir) LoginDir(provider, login string) (string, error) {
 	s, ok, err := d.State()
 	if err != nil {
@@ -128,13 +139,34 @@ func (d Dir) LoginDir(provider, login string) (string, error) {
 				continue
 			}
 			dir := filepath.Join(d.Path, l.LoginDir)
-			if st, err := os.Lstat(filepath.Join(dir, credFiles[provider])); err != nil || !st.Mode().IsRegular() {
+			if st, err := os.Lstat(filepath.Join(dir, credSubdirs[provider], credFiles[provider])); err != nil || !st.Mode().IsRegular() {
 				return "", fmt.Errorf("%s login %s is leased to this host but its file is missing", provider, login)
 			}
 			return dir, nil
 		}
 	}
-	return "", fmt.Errorf("%s login %s is not leased to this host", provider, login)
+	return "", fmt.Errorf("%s login %s: %w", provider, login, ErrNotLeased)
+}
+
+// CredentialDir is the directory holding login's leased credential file itself.
+func (d Dir) CredentialDir(provider, login string) (string, error) {
+	dir, err := d.LoginDir(provider, login)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, credSubdirs[provider]), nil
+}
+
+// HomeDir is the HOME an agy agent on login runs with (Antigravity only).
+func (d Dir) HomeDir(provider, login string) (string, error) {
+	if provider != "antigravity" {
+		return "", fmt.Errorf("%s logins have no home of their own", provider)
+	}
+	dir, err := d.LoginDir(provider, login)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "home"), nil
 }
 
 // Leased is how many of provider's logins the directory holds.
@@ -405,15 +437,22 @@ func (d Dir) applyLogins(logins map[string][]byte) (bool, error) {
 			if err := mkdirPrivate(dir); err != nil {
 				return changed, err
 			}
-			c, err := (Dir{Path: dir}).put(credFiles[provider], file)
+			credDir := dir
+			if sub := credSubdirs[provider]; sub != "" {
+				for _, p := range strings.Split(sub, string(filepath.Separator)) {
+					credDir = filepath.Join(credDir, p)
+					if err := mkdirPrivate(credDir); err != nil {
+						return changed, err
+					}
+				}
+			}
+			c, err := (Dir{Path: credDir}).put(credFiles[provider], file)
 			if err != nil {
 				return changed, err
 			}
 			changed = changed || c
-			if provider == "codex" && d.CodexHome != "" {
-				if err := linkShared(dir, d.CodexHome, credFiles[provider]); err != nil {
-					return changed, err
-				}
+			if err := d.linkLoginDir(provider, dir); err != nil {
+				return changed, err
 			}
 		}
 		es, err := os.ReadDir(root)
@@ -433,6 +472,37 @@ func (d Dir) applyLogins(logins map[string][]byte) (bool, error) {
 	return changed, nil
 }
 
+// linkLoginDir links the user's shared files into a login's directory: the rest of ~/.codex into
+// a Codex login's (its CODEX_HOME), and the rest of the home, ~/.gemini and
+// ~/.gemini/antigravity-cli into an Antigravity login's HOME.
+func (d Dir) linkLoginDir(provider, dir string) error {
+	switch provider {
+	case "codex":
+		shared := d.CodexHome
+		if shared == "" && d.Home != "" {
+			shared = filepath.Join(d.Home, ".codex")
+		}
+		if shared != "" {
+			return linkShared(dir, shared, credFiles[provider], d.Path)
+		}
+	case "antigravity":
+		if d.Home == "" {
+			return nil
+		}
+		home := filepath.Join(dir, "home")
+		for _, step := range []struct{ in, shared, except string }{
+			{home, d.Home, ".gemini"},
+			{filepath.Join(home, ".gemini"), filepath.Join(d.Home, ".gemini"), "antigravity-cli"},
+			{filepath.Join(home, ".gemini", "antigravity-cli"), filepath.Join(d.Home, ".gemini", "antigravity-cli"), credFiles[provider]},
+		} {
+			if err := linkShared(step.in, step.shared, step.except, d.Path); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // mkdirPrivate makes dir (0700) if it is missing, and refuses one that is a symlink or not a
 // directory.
 func mkdirPrivate(dir string) error {
@@ -449,9 +519,9 @@ func mkdirPrivate(dir string) error {
 	return nil
 }
 
-// linkShared links every entry of shared into dir but except (and anything dir already has), so
-// a per-login home shares the rest of the user's.
-func linkShared(dir, shared, except string) error {
+// linkShared links every entry of shared into dir but except (and anything dir already has, and
+// whatever holds the lease directory itself), so a per-login home shares the rest of the user's.
+func linkShared(dir, shared, except, leaseDir string) error {
 	es, err := os.ReadDir(shared)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -465,6 +535,9 @@ func linkShared(dir, shared, except string) error {
 			continue
 		}
 		if _, err := os.Lstat(filepath.Join(dir, n)); err == nil {
+			continue
+		}
+		if p := filepath.Join(shared, n); leaseDir == p || strings.HasPrefix(leaseDir, p+string(filepath.Separator)) {
 			continue
 		}
 		if err := os.Symlink(filepath.Join(shared, n), filepath.Join(dir, n)); err != nil && !errors.Is(err, os.ErrExist) {

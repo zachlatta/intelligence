@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -124,13 +125,13 @@ func SwitchWithLeases(dir devboxsecrets.Dir, fallback func(ctx context.Context, 
 // replayed on resume) that starts provider's agent on login: pointers only, never a token.
 //
 //   - no login: nothing; the agent runs on the host's own login, as before.
-//   - a provider dir leases nothing of (or no lease directory): INTELLIGENCE_LOGIN only; the host's
-//     own login.
-//   - a leased provider: the login's own RAM directory, which must hold its lease now, else the
-//     spawn is refused (never another account): Claude's CLAUDE_SECURESTORAGE_CONFIG_DIR (only
-//     the credential store moves; ~/.claude stays shared), Codex's CODEX_HOME when the host holds
-//     more than one Codex login (one: ~/.codex, whose auth.json a devbox links to the lease), and
-//     INTELLIGENCE_CREDENTIALS_DIR for the sandbox wrapper.
+//   - a login dir holds no lease of (or no lease directory): INTELLIGENCE_LOGIN only; it is the
+//     host's own sign-in (a cswap slot, ~/.codex's, agy's), as before.
+//   - a leased login: its own RAM directory, which must hold its lease now, else the spawn is
+//     refused (never another account): Claude's CLAUDE_SECURESTORAGE_CONFIG_DIR (only the
+//     credential store moves; ~/.claude stays shared), Codex's CODEX_HOME (the rest of ~/.codex
+//     linked in), agy's HOME (the rest of ~ linked in; agy has no config-dir variable), and
+//     INTELLIGENCE_CREDENTIALS_DIR (the file's directory) for the sandbox wrapper.
 func LoginEnv(dir *devboxsecrets.Dir, provider, login string) (map[string]string, error) {
 	login = strings.ToLower(strings.TrimSpace(login))
 	if login == "" {
@@ -140,25 +141,29 @@ func LoginEnv(dir *devboxsecrets.Dir, provider, login string) (map[string]string
 	if dir == nil || devboxsecrets.ProviderDir(provider) == "" {
 		return env, nil
 	}
-	n, err := dir.Leased(provider)
-	if err != nil {
-		return nil, err
-	}
-	if n == 0 {
+	path, err := dir.LoginDir(provider, login)
+	if errors.Is(err, devboxsecrets.ErrNotLeased) {
 		return env, nil
 	}
-	path, err := dir.LoginDir(provider, login)
 	if err != nil {
 		return nil, fmt.Errorf("cannot start a %s agent on %s: %w", provider, login, err)
+	}
+	creds, err := dir.CredentialDir(provider, login)
+	if err != nil {
+		return nil, err
 	}
 	switch provider {
 	case "claude":
 		env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] = path
 	case "codex":
-		if n > 1 {
-			env["CODEX_HOME"] = path
+		env["CODEX_HOME"] = path
+	case "antigravity":
+		home, err := dir.HomeDir(provider, login)
+		if err != nil {
+			return nil, err
 		}
+		env["HOME"] = home
 	}
-	env["INTELLIGENCE_CREDENTIALS_DIR"] = path
+	env["INTELLIGENCE_CREDENTIALS_DIR"] = creds
 	return env, nil
 }

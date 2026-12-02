@@ -454,6 +454,11 @@ func TestReadBrokerLeases(t *testing.T) {
 			return []byte(`{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0.5,"reset_time":"2026-11-13T11:00:00Z"}]}]}}}`), nil
 		}
 		return nil, ErrMissing
+	}, RunEnv: func(_ context.Context, _ []string, name string, _ ...string) ([]byte, error) {
+		if name != "agy" {
+			t.Errorf("ran %s with a leased login's env", name)
+		}
+		return []byte(`{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0.5,"reset_time":"2026-11-13T11:00:00Z"}]}]}}}`), nil
 	}}
 	rep := r.Read(t.Context())
 	var claude, agy Source
@@ -479,7 +484,7 @@ func TestReadBrokerLeases(t *testing.T) {
 			t.Fatalf("read %s on a broker devbox", c)
 		}
 	}
-	if len(agy.Accounts) != 1 || agy.Accounts[0].AuthSource != AuthBroker {
+	if len(agy.Accounts) != 1 || agy.Accounts[0].AuthSource != AuthBroker || agy.Accounts[0].ID != "agy@example.com" {
 		t.Fatalf("antigravity = %+v", agy)
 	}
 	// with no leases the host reads as before
@@ -550,5 +555,110 @@ func TestReadCodexMetersEveryLeasedLogin(t *testing.T) {
 	s := r.readCodex(t.Context())
 	if len(s.Accounts) != 2 || !seen["Bearer tok"] || !seen["Bearer tok2"] {
 		t.Fatalf("accounts %+v, tokens sent %v", s.Accounts, seen)
+	}
+}
+
+// On a host holding some leases beside its own sign-ins, only the leased logins read as
+// auth_source 'broker' (every one active at once); cswap's and ~/.codex's own logins keep theirs,
+// so balancing never hands an agent a login the host cannot start on a lease.
+func TestReadMarksOnlyLeasedLoginsBroker(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if _, err := (devboxsecrets.Dir{Path: dir}).Apply([]devboxsecrets.Lease{
+		{Provider: "claude", Login: "ada@example.com", Slot: 1, File: []byte(`{}`)},
+		{Provider: "codex", Login: "someone@example.com", File: []byte(`{"tokens":{"access_token":"tok2","account_id":"acct-2"}}`)},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := codexJSON
+		if r.Header.Get("Authorization") == "Bearer tok2" {
+			body = strings.Replace(strings.Replace(codexJSON, "Ada@example.com", "someone@example.com", 1), "acct-1", "acct-2", 1)
+		}
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	r := &Reader{Home: writeCodexHome(t), BrokerDir: dir, CodexURL: srv.URL, Now: func() time.Time { return now },
+		Run: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "cswap" {
+				return []byte(cswapJSON), nil
+			}
+			return nil, ErrMissing
+		}}
+	got := map[string]string{}
+	for _, s := range r.Read(t.Context()).Sources {
+		for _, a := range s.Accounts {
+			got[s.Provider+" "+a.ID] = a.AuthSource
+		}
+	}
+	want := map[string]string{
+		"claude ada@example.com": AuthBroker, "claude grace@example.com": AuthCswap, "claude linus@example.com": AuthCswap,
+		"codex someone@example.com": AuthBroker, "codex ada@example.com": AuthCodex,
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s: %q, want %q (all %v)", k, got[k], v, got)
+		}
+	}
+}
+
+// Each leased Antigravity login is metered under its own name, by agy run with that login's HOME;
+// the host's own agy sign-in stays "default" (agy_cli) when it holds one, and a devbox, whose
+// ~/.gemini token is only a link to its lease, reads no "default" at all.
+func TestReadAntigravityPerLeasedLogin(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	dir := t.TempDir()
+	d := devboxsecrets.Dir{Path: dir, Home: home}
+	if _, err := d.Apply([]devboxsecrets.Lease{
+		{Provider: "antigravity", Login: "first@example.com", File: []byte(`{"access_token":"g1"}`)},
+		{Provider: "antigravity", Login: "second@example.com", File: []byte(`{"access_token":"g2"}`)},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	usageJSON := []byte(`{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0.5,"reset_time":"2026-11-13T11:00:00Z"}]}]}}}`)
+	var mu sync.Mutex
+	homes := map[string]bool{}
+	r := &Reader{Home: home, BrokerDir: dir, Now: func() time.Time { return now },
+		Run: func(context.Context, string, ...string) ([]byte, error) { return usageJSON, nil },
+		RunEnv: func(_ context.Context, env []string, name string, _ ...string) ([]byte, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, kv := range env {
+				if h, ok := strings.CutPrefix(kv, "HOME="); ok {
+					homes[h] = true
+				}
+			}
+			return usageJSON, nil
+		}}
+	ids := func() map[string]string {
+		out := map[string]string{}
+		for _, a := range r.readAntigravity(t.Context()).Accounts {
+			out[a.ID] = a.AuthSource
+			if len(a.Windows) == 0 {
+				t.Errorf("%s: no windows", a.ID)
+			}
+		}
+		return out
+	}
+	// no own sign-in on this host: the two leases only
+	if got := ids(); len(got) != 2 || got["first@example.com"] != AuthBroker || got["second@example.com"] != AuthBroker {
+		t.Fatalf("leased only: %v", got)
+	}
+	if len(homes) != 2 || !homes[filepath.Join(dir, "agy", "first@example.com", "home")] {
+		t.Fatalf("homes %v", homes)
+	}
+	// a long-lived host's own grant reads as before
+	own := filepath.Join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+	_ = os.MkdirAll(filepath.Dir(own), 0o700)
+	_ = os.WriteFile(own, []byte(`{}`), 0o600)
+	if got := ids(); len(got) != 3 || got["default"] != AuthAntigravity {
+		t.Fatalf("with own: %v", got)
+	}
+	// a devbox's link to its lease is no sign-in of its own
+	_ = os.Remove(own)
+	_ = os.Symlink(filepath.Join(dir, devboxsecrets.AntigravityFile), own)
+	if got := ids(); len(got) != 2 {
+		t.Fatalf("devbox link: %v", got)
 	}
 }

@@ -104,6 +104,9 @@ type Reader struct {
 	// Run runs a tool and returns its stdout; ErrMissing when it is not installed. Default: run
 	// it from PATH or ~/.local/bin, in Home.
 	Run func(ctx context.Context, name string, args ...string) ([]byte, error)
+	// RunEnv is Run with env added to the environment (an agy meter with a leased login's HOME).
+	// Default: like Run's.
+	RunEnv func(ctx context.Context, env []string, name string, args ...string) ([]byte, error)
 	// Timeout bounds each provider's read; default 25s.
 	Timeout time.Duration
 	// BrokerDir is a devbox's leased-credentials directory (devboxsecrets): its Claude logins are
@@ -141,14 +144,17 @@ func (r *Reader) Read(ctx context.Context) Report {
 		}()
 	}
 	wg.Wait()
+	// only a login the host holds a lease of is the broker's; the host's own (cswap's, ~/.codex's,
+	// agy's) keep their source, so balancing never takes one for a lease
 	if st, ok := r.brokerState(); ok {
 		leased := map[string]bool{}
 		for _, l := range st.Leases {
-			leased[l.Provider] = true
+			leased[l.Provider+" "+strings.ToLower(l.Login)] = true
 		}
 		for i := range rep.Sources {
-			if s := &rep.Sources[i]; leased[s.Provider] {
-				for j := range s.Accounts {
+			s := &rep.Sources[i]
+			for j := range s.Accounts {
+				if leased[s.Provider+" "+strings.ToLower(s.Accounts[j].ID)] {
 					s.Accounts[j].AuthSource = AuthBroker
 				}
 			}
@@ -344,8 +350,83 @@ func (r *Reader) readMuse(ctx context.Context) Source {
 }
 
 // readAntigravity runs a read-only slash command in print mode: no agent turn, no quota spent.
+var agyUsageArgs = []string{"-p", "/usage", "--output-format", "json"}
+
+// readAntigravity reads agy's meter: the host's own sign-in as "default", and each leased login
+// under its own name, by agy run with that login's HOME (devboxsecrets keeps one per login). A
+// host whose ~/.gemini token is only a link (a devbox's, to its lease) has no sign-in of its own.
 func (r *Reader) readAntigravity(ctx context.Context) Source {
-	return r.readTool(ctx, Antigravity, parseAntigravity, "agy", "-p", "/usage", "--output-format", "json")
+	var leased []devboxsecrets.LeaseInfo
+	if st, ok := r.brokerState(); ok {
+		for _, l := range st.Leases {
+			if l.Provider == Antigravity && l.LoginDir != "" {
+				leased = append(leased, l)
+			}
+		}
+	}
+	if len(leased) == 0 {
+		return r.readTool(ctx, Antigravity, parseAntigravity, "agy", agyUsageArgs...)
+	}
+	s := Source{Provider: Antigravity}
+	own := filepath.Join(r.Home, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+	if st, err := os.Lstat(own); err == nil && st.Mode().IsRegular() {
+		o := r.readTool(ctx, Antigravity, parseAntigravity, "agy", agyUsageArgs...)
+		s.Accounts, s.Error = append(s.Accounts, o.Accounts...), o.Error
+	}
+	for _, l := range leased {
+		login := strings.ToLower(l.Login)
+		home := filepath.Join(r.BrokerDir, l.LoginDir, "home")
+		out, err := r.runEnv(ctx, []string{"HOME=" + home}, "agy", agyUsageArgs...)
+		var accts []Account
+		if err == nil {
+			p := parseAntigravity(out, r.now())
+			accts, err = p.Accounts, errorOf(p.Error)
+		}
+		if err != nil || len(accts) == 0 {
+			msg := "agy: no usage"
+			if err != nil {
+				msg = "agy: " + err.Error()
+			}
+			s.Accounts = append(s.Accounts, Account{ID: login, Label: login, AuthSource: AuthBroker, ObservedAt: r.now(), Error: msg})
+			continue
+		}
+		for _, a := range accts {
+			a.ID, a.Label, a.AuthSource = login, login, AuthBroker
+			s.Accounts = append(s.Accounts, a)
+		}
+	}
+	return s
+}
+
+func errorOf(msg string) error {
+	if msg == "" {
+		return nil
+	}
+	return errors.New(msg)
+}
+
+func (r *Reader) runEnv(ctx context.Context, env []string, name string, args ...string) ([]byte, error) {
+	if r.RunEnv != nil {
+		return r.RunEnv(ctx, env, name, args...)
+	}
+	path, err := exec.LookPath(name)
+	if err != nil && r.Home != "" {
+		path, err = exec.LookPath(filepath.Join(r.Home, ".local/bin", name))
+	}
+	if err != nil {
+		return nil, ErrMissing
+	}
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Dir, cmd.Env = r.Home, append(os.Environ(), env...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			err = fmt.Errorf("%w: %s", err, clip(msg, 300))
+		}
+	}
+	return out, err
 }
 
 func parseClaude(raw []byte, now time.Time) Source {
