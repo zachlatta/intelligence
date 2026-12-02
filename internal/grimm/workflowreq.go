@@ -59,24 +59,25 @@ func resolveWorkflow(ctx context.Context, tx pgx.Tx, account int64, ref string) 
 		return id, name, host, nil
 	}
 	type match struct{ id, name, host string }
-	collect := func(rows pgx.Rows) ([]match, error) {
+	// lookup returns up to two active workflows matching cond, newest first.
+	lookup := func(cond string) ([]match, error) {
+		rows, err := tx.Query(ctx, `SELECT w.id::text, w.name, coalesce(v.definition->>'host', '')
+			FROM workflows w
+			JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
+			WHERE w.account_id = $1 AND `+cond+` AND w.deleted_at IS NULL
+			ORDER BY w.updated_at DESC LIMIT 2`, account, ref)
+		if err != nil {
+			return nil, err
+		}
 		return pgx.CollectRows(rows, func(r pgx.CollectableRow) (match, error) {
 			var m match
 			return m, r.Scan(&m.id, &m.name, &m.host)
 		})
 	}
 	if isUUIDPrefix(ref) {
-		rows, qerr := tx.Query(ctx, `SELECT w.id::text, w.name, coalesce(v.definition->>'host', '')
-			FROM workflows w
-			JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
-			WHERE w.account_id = $1 AND w.id::text LIKE lower($2) || '%' AND w.deleted_at IS NULL
-			ORDER BY w.updated_at DESC LIMIT 2`, account, ref)
-		if qerr != nil {
-			return "", "", "", qerr
-		}
-		ms, cerr := collect(rows)
-		if cerr != nil {
-			return "", "", "", cerr
+		ms, err := lookup(`w.id::text LIKE lower($2) || '%'`)
+		if err != nil {
+			return "", "", "", err
 		}
 		switch len(ms) {
 		case 1:
@@ -87,17 +88,9 @@ func resolveWorkflow(ctx context.Context, tx pgx.Tx, account int64, ref string) 
 			return "", "", "", conflict("multiple workflows match id prefix %q; pass a longer id or full UUID", ref)
 		}
 	}
-	rows, qerr := tx.Query(ctx, `SELECT w.id::text, w.name, coalesce(v.definition->>'host', '')
-		FROM workflows w
-		JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
-		WHERE w.account_id = $1 AND lower(w.name) = lower($2) AND w.deleted_at IS NULL
-		ORDER BY w.updated_at DESC LIMIT 2`, account, ref)
-	if qerr != nil {
-		return "", "", "", qerr
-	}
-	ms, cerr := collect(rows)
-	if cerr != nil {
-		return "", "", "", cerr
+	ms, err := lookup(`lower(w.name) = lower($2)`)
+	if err != nil {
+		return "", "", "", err
 	}
 	switch len(ms) {
 	case 0:

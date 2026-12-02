@@ -207,6 +207,7 @@ func TestCLIHelpFlags(t *testing.T) {
 		{"ctl", "workflow", "request", "--help"},
 		{"ctl", "workflow", "request", "--workflow", "Factory Task", "-h"},
 		{"ctl", "archive", "-h"},
+		{"ctl", "--state-dir", "/s", "--help"},
 	}
 	for _, args := range cases {
 		var out, errb bytes.Buffer
@@ -221,6 +222,14 @@ func TestCLIHelpFlags(t *testing.T) {
 		if !strings.Contains(out.String(), CLIUsage) {
 			t.Errorf("CLI(%v) stdout missing CLIUsage: %q", args, out.String())
 		}
+	}
+}
+
+func TestCLIHelpIsAFlagNotAFlagValue(t *testing.T) {
+	t.Parallel()
+	c, err := ParseCLI([]string{"ctl", "workflow", "request", "--workflow", "Ship", "--summary", "-h", "do it"}, strings.NewReader(""))
+	if err != nil || c.Summary != "-h" || c.Workflow != "Ship" {
+		t.Fatalf("--summary -h = %+v, %v; want -h as the summary", c, err)
 	}
 }
 

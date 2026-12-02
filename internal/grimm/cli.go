@@ -135,10 +135,9 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 // ParseCLI reads a command line into the call the server runs.
 func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 	var c Call
-	for _, a := range args {
-		if a == "-h" || a == "--help" {
-			return c, flag.ErrHelp
-		}
+	isHelp := func(a string) bool { return a == "-h" || a == "--help" }
+	if (len(args) > 0 && isHelp(args[0])) || (len(args) > 1 && isHelp(args[1])) {
+		return c, flag.ErrHelp
 	}
 	if len(args) < 2 || (args[0] != "ctl" && args[0] != "bus") {
 		return c, errors.New("want ctl or bus, then a command")
@@ -183,6 +182,9 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 	rest := args[2:]
 	if group == "ctl" && verb == "--state-dir" && len(args) > 3 {
 		verb, rest = args[3], args[4:]
+	}
+	if isHelp(verb) {
+		return c, flag.ErrHelp
 	}
 	for i := 0; i < len(rest); i++ {
 		a := rest[i]
@@ -295,6 +297,8 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 			continue
 		}
 		switch {
+		case isHelp(a):
+			return c, flag.ErrHelp
 		case a == "--mine":
 			mine = true
 		case a == "--unread":
