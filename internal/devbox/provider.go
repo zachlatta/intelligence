@@ -39,7 +39,8 @@ const (
 	StepConnect    = "connect"     // booted: waiting for the host to join Intelligence
 )
 
-// Steps are the provisioning steps in order.
+// Steps lists the provisioning steps in the order a Provider reports them; the reconciler refuses
+// any other step name, so devbox_instances.step stays within its CHECK constraint.
 var Steps = []string{StepOrder, StepRobotReady, StepRescue, StepInstall, StepReboot, StepUnlock, StepConnect}
 
 // CreateReq carries the parameters needed to order a new server from a Provider.
