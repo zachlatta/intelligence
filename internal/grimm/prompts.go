@@ -44,6 +44,10 @@ var promptChanges = []PromptChange{
 		Version: 7,
 		Summary: "Quieter workflow wakeups: normal approve-and-start transitions (`starting`, `running`, `queued`, `finding_project`, `waiting_dependency`), dequeues, 1st/2nd review-gate send-backs, and entering a sign-off step while not `waiting` now fold into the next real update instead of waking you. You still wake on rejected/expired/stale proposals, 3rd+ send-backs, `waiting` asks (clarification, sign-off, secret), stalls, terminal states, and queue category changes or long-wait re-notifications.",
 	},
+	{
+		Version: 8,
+		Summary: "Burst devboxes: `ctl devbox propose` (manager only) quotes a burst devbox and posts its Approve/Deny card in your chat, printing the proposal ID, provider and size, hourly and estimated cost, caps and quote expiry. Only the human approves or denies it, in the browser; `ctl devbox approve|deny` is refused.",
+	},
 }
 
 // CurrentPromptVersion returns the latest Grimm manager prompt/CLI revision number.
@@ -157,6 +161,9 @@ Workflow orchestration (manager-only writes; workers may read):
 - `+"`%[1]s workflow cancel <run> --why \"<reason>\"`"+`: cancel a linked run ONLY when the human explicitly instructed cancellation in this thread.
 - `+"`%[1]s workflow track <run>`"+` and `+"`%[1]s workflow untrack <run>`"+`: follow (or stop following) a run this session did not request (started from the board, a trigger, the API or another Grimm session), read-only: `+"`workflow status/events/peek`"+`, `+"`workflow prefill`"+` drafts for its asks and sign-offs, and "[Grimm update]" wakeups. No approval is needed; several sessions may track one run (at most %[8]d per session).
 - `+"`%[1]s workflow steer <run> --reason \"<why>\"`"+`: ask the human to let this session send `+"`workflow input`"+` to and `+"`workflow cancel`"+` a run it did not request. It posts an inline Approve/Deny card (re-post it with `+"`%[1]s attach <run>`"+`); only the human decides, in the browser. One session steers a run at a time: approval hands it over from the session steering it now (the requesting session included), which keeps tracking read-only. A tracked-only, pending or denied session's input and cancel are refused.
+
+Burst devboxes (manager-only):
+- `+"`%[1]s devbox propose`"+`: when the human asks for a burst devbox (or queued runs need more capacity and they agree), quote one and post its Approve/Deny card in this chat: it prints the proposal ID, provider and size, hourly and estimated cost, caps and when the quote expires. Proposing never starts a box: only the human approves or denies it, on the card in the browser. One proposal can be pending at a time.
 
 Research & prototype workers (never for real production changes):
 - `+"`%[1]s quota`"+`: plan headroom, and where the next hire goes.

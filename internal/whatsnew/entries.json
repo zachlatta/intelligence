@@ -1,5 +1,21 @@
 [
   {
+    "id": "grimm-proposal-launch-secrets",
+    "released": "2026-12-02",
+    "title": "Fill a proposal's secrets right on its Grimm card",
+    "summary": "When Grimm proposes a run that asks for secrets, its card in the chat and under Needs you says how many, names each with its purpose, and has a masked field for each (a text area for a multi-line key). Paste them and click Approve & start: they are sealed and attached to the run in one step. Blank fields stay optional. Approve all leaves these proposals out and says they ask for secrets. Proposals without secrets look as before.",
+    "media": "grimm-proposal-launch-secrets.gif",
+    "mediaAlt": "A local Grimm session with throwaway data: Needs you holds three proposals. The bar reads Approve all (2) with 1 asks for secrets: approve on its own card. The Sync invoices to the mirror card is tagged 2 secrets and shows 2 secrets requested, Optional, a password field for Billing API key (Read last month's invoices) and a masked text area for Mirror deploy key. Both are filled, the button reads Approve & start (2 secrets), it is clicked, and the run starts while the two plain cards stay compact."
+  },
+  {
+    "id": "grimm-devbox-propose",
+    "released": "2026-12-02",
+    "title": "Ask Grimm for a burst devbox in chat",
+    "summary": "Ask Grimm for a burst devbox and it quotes one for you (intelligence grimm ctl devbox propose): the usual Burst devbox card, marked Proposed by grimm, appears in the thread and under Needs you at once, with the quote, the estimated cost and editable caps. Grimm can only propose. Approve & provision and Deny stay yours, on the card; Grimm's own approve or deny is refused. The same limits apply as the Propose devbox button: one pending proposal at a time, the active-box limit, the per-box spend cap and the monthly budget.",
+    "media": "grimm-devbox-propose.png",
+    "mediaAlt": "A local Grimm session named test backlog with throwaway data on a desktop: the person asks The test backlog is long. Can you get me a burst devbox? Below it a Burst devbox card marked Needs you reads Hetzner Auction · 6c · 64 GB RAM · 1024 GB NVMe · FSN1 · ~10m boot, Proposed by grimm, $0.18/h · est. ~$0.72 (4.0h) · cap $2.50, with editable Idle, Hard cap and Spend cap fields and Approve & provision and Deny buttons; the same card is in the Needs you (1) tray above the composer."
+  },
+  {
     "id": "devboxes-live",
     "released": "2026-12-02",
     "title": "Watch burst devboxes live on Hosts",

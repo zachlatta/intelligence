@@ -1254,7 +1254,16 @@ when the orchestrator asks with `--secret`.
 `purpose`, `username`, `multiline`; never values) via `secretSlots` on `POST /api/workflow-proposals`
 / MCP `propose_mutation` or repeatable `--secret-slot` / `--multiline-secret-slot` on
 `intelligence grimm ctl workflow request` (`workflow_proposals.secret_slots`, projected on
-`workflow_proposal_status` and `grimm_workflow_run_status`). On the proposal review page
+`workflow_proposal_status`, `grimm_workflow_run_status` and `grimm_session_workflow_items`). On
+Grimm, a pending run proposal's card (in the thread and under **Needs you**) shows its declared
+slots inline when it has any: an `N secrets` tag in the card head, an **N secrets requested ·
+Optional** box naming each slot with its purpose and username, and a masked field for each (a
+password input, or a masked text area for a multiline slot, with Show/Hide). **Approve & start**
+(which counts the filled ones, `Approve & start (2 secrets)`) sends the filled values as `secrets`
+on the same approve call; blank slots stay optional. Typed values are held only in field values
+and page memory across live rerenders, never in markup, and are dropped once the proposal is
+approved, denied or decided elsewhere. A proposal without slots keeps its compact card. On the
+proposal review page
 (`/workflow-proposals/{id}`), declared slots render as optional masked fields (`autocomplete="new-password"`,
 with Show/Hide) above **Approve run**, alongside **+ Add secret** for ad-hoc launch secrets; both
 manual start forms (`/workflows` New task composer and `/workflows/{id}` Run modal) also offer
@@ -2253,7 +2262,8 @@ redeploy or a restart loses nothing.
   was already approved counts as approved). Sign-offs, asks, secrets, steer requests, devboxes, and
   proposals with secret slots (`grimm_session_workflow_items.secret_slot_count`), an unapplied
   Grimm suggestion, or an edit or deny form open stay out and are counted as needing individual
-  review. The bar scrolls with the thread; on a phone its button is full width and 44px tall.
+  review, except that proposals with secret slots are counted on their own (`1 asks for secrets:
+  approve on its own card`), where their fields are. The bar scrolls with the thread; on a phone its button is full width and 44px tall.
 - **Ending a session** (`POST /api/grimm/sessions/{id}/archive` with `{"deleteWorktree": bool}`,
   or **End session** in the header): opening the confirm dialog inspects the session's worktree
   (`POST /api/grimm/sessions/{id}/worktree-diff`, which enqueues a `worktree_diff` host command

@@ -84,6 +84,9 @@ func (s *Service) AgentCall(ctx context.Context, changes *fleet.Changes, account
 	if c.Verb == "attach" {
 		return s.attachWorkflow(ctx, account, host, agent, c)
 	}
+	if c.Verb == "devbox" {
+		return s.devboxCall(ctx, account, host, agent, c)
+	}
 	if c.Verb == "workflow" && len(c.Args) > 0 {
 		switch c.Args[0] {
 		case "request":

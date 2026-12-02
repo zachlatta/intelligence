@@ -98,14 +98,22 @@ func TestBatchApproveProposals(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	rows := graphRows(t, h, `SELECT item_key, secret_slot_count FROM grimm_session_workflow_items WHERE session_id = '`+sess+`'`)
+	rows := graphRows(t, h, `SELECT item_key, secret_slot_count, secret_slots FROM grimm_session_workflow_items WHERE session_id = '`+sess+`'`)
 	slots := map[string]float64{}
+	slotMeta := map[string]any{}
 	for _, r := range rows {
 		n, _ := r["secret_slot_count"].(float64)
 		slots[r["item_key"].(string)] = n
+		slotMeta[r["item_key"].(string)] = r["secret_slots"]
 	}
 	if slots[propSecret] != 1 || slots[propA] != 0 || len(slots) != 4 {
 		t.Fatalf("secret_slot_count = %v, want 1 for %s and 0 for the rest", slots, propSecret)
+	}
+	if got, _ := json.Marshal(slotMeta[propSecret]); string(got) != `[{"name":"API key","purpose":"Read invoices"}]` {
+		t.Fatalf("secret_slots for %s = %s", propSecret, got)
+	}
+	if got, _ := json.Marshal(slotMeta[propA]); string(got) != `[]` {
+		t.Fatalf("secret_slots for a proposal without slots = %s, want []", got)
 	}
 
 	// Only a signed-in browser's same-origin JSON request may approve; none of these approves anything.
