@@ -26,6 +26,29 @@ function modelGroupPools(windows, provider, login) {
     .map((w) => w.window_id);
 }
 
+const HOST_DOWN = "Host not connected to Paseo";
+
+// The host to preview when the reader has not picked one: the one with the most eligible
+// candidates, then one whose Paseo daemon is up, in catalog order. Name order alone picked a
+// host whose daemon was down, and every group read "No eligible model".
+function modelGroupHost(hosts, candidates) {
+  const rank = (h) => {
+    const cs = candidates.filter((c) => c.host === h);
+    const up = cs.length && cs.every((c) => c.reason === HOST_DOWN) ? 0 : 1;
+    return [cs.filter((c) => c.eligible).length, up];
+  };
+  let best = hosts[0] || "";
+  let bestRank = best ? rank(best) : [0, 0];
+  for (const h of hosts.slice(1)) {
+    const r = rank(h);
+    if (r[0] > bestRank[0] || (r[0] === bestRank[0] && r[1] > bestRank[1])) {
+      best = h;
+      bestRank = r;
+    }
+  }
+  return best;
+}
+
 // Shared editor behavior. The owning pages supply the controls and templates.
 (() => {
   const root = document.querySelector("#model-groups");
@@ -56,6 +79,8 @@ function modelGroupPools(windows, provider, login) {
     windows = [],
     candidates = [],
     host = "",
+    // Whether the reader chose host; until then each load re-picks the best host.
+    picked = false,
     tokenSignature,
     loading;
   async function sql(query) {
@@ -120,7 +145,10 @@ function modelGroupPools(windows, provider, login) {
       })),
     );
     const hosts = [...new Set(catalog.map((c) => c.host))];
-    if (!hosts.includes(host)) host = hosts[0] || "";
+    if (!picked || !hosts.includes(host)) {
+      picked = false;
+      host = modelGroupHost(hosts, candidates);
+    }
     render();
     const signature = JSON.stringify(
       groups.map((g) => [g.id, g.name, g.token]),
@@ -144,6 +172,7 @@ function modelGroupPools(windows, provider, login) {
   root.querySelector("[data-new]").onclick = () => edit();
   root.querySelector("[data-host]").onchange = (e) => {
     host = e.target.value;
+    picked = true;
     render();
   };
   async function openGroups() {
@@ -165,7 +194,11 @@ function modelGroupPools(windows, provider, login) {
   function render() {
     options(
       at(root, "host"),
-      [...new Set(catalog.map((c) => c.host))].map((h) => [h, h]),
+      [...new Set(catalog.map((c) => c.host))].map((h) => {
+        const cs = candidates.filter((c) => c.host === h);
+        const down = cs.length && cs.every((c) => c.reason === HOST_DOWN);
+        return [h, down ? h + " (not connected to Paseo)" : h];
+      }),
       host,
     );
     const cards = at(root, "group-cards");
