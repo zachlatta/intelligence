@@ -811,9 +811,24 @@ func (p *RobotProvider) provision(ctx context.Context, req CreateReq, d delivere
 	return nil
 }
 
-// cryptrootNotPrompting is what cryptroot-unlock (cryptsetup-initramfs) prints when it exits 1
-// before cryptsetup asked for a passphrase: dropbear came up first, so it read nothing.
-var cryptrootNotPrompting = []string{"Try again later", "Timeout reached while waiting for askpass"}
+// cryptroot-unlock (cryptsetup-initramfs) in non-interactive mode, as run over dropbear:
+//
+//	wait_for_prompt || exit 1
+//	echo "Please unlock disk $CRYPTTAB_NAME"
+//	cat >"$PASSFIFO"
+//	wait_for_answer || exit 1
+//
+// Before the prompt line it has read nothing, so an exit 1 there is a box still booting
+// ("Try again later", "Timeout reached while waiting for askpass", or nothing at all when it
+// finds askpass before /sbin/cryptsetup has started), except for cryptrootUnlockFatal. After it,
+// the passphrase went to cryptsetup and only "Timeout reached while waiting for PID" (no verdict
+// yet) is worth another try; a wrong key ends in "bad password" or "maximum number of tries".
+const cryptrootPrompt = "Please unlock disk"
+
+var (
+	cryptrootUnlockFatal = []string{"Refusing to process unknown device", "bad password", "maximum number of tries"}
+	cryptrootAnswerLate  = "Timeout reached while waiting for PID"
+)
 
 // unlock sends the passphrase (no newline: cryptroot-unlock takes every byte) to the dropbear
 // pinned by the installer, retrying while the box boots, including while cryptsetup is not yet
@@ -823,15 +838,19 @@ func (p *RobotProvider) unlock(ctx context.Context, t SSHTarget, pass []byte) er
 	defer cancel()
 	var last error
 	for {
-		_, err := p.ssh().Run(ctx, t, "cryptroot-unlock", pass)
+		out, err := p.ssh().Run(ctx, t, "cryptroot-unlock", pass)
 		if err == nil {
 			return nil
 		}
 		var ee *ExitError
-		if errors.As(err, &ee) && !slices.ContainsFunc(cryptrootNotPrompting, func(s string) bool {
-			return strings.Contains(ee.Stderr, s)
-		}) {
-			return fmt.Errorf("cryptroot-unlock refused the key: %w", err)
+		if errors.As(err, &ee) {
+			// stdout never holds the passphrase: cryptroot-unlock copies stdin to the FIFO.
+			err = fmt.Errorf("%w (stdout: %q)", err, truncate(bytes.TrimSpace(out), 512))
+			prompted := bytes.Contains(out, []byte(cryptrootPrompt))
+			if slices.ContainsFunc(cryptrootUnlockFatal, func(s string) bool { return strings.Contains(ee.Stderr, s) }) ||
+				prompted && !strings.Contains(ee.Stderr, cryptrootAnswerLate) {
+				return fmt.Errorf("cryptroot-unlock refused the key: %w", err)
+			}
 		}
 		last = err
 		if err := sleepCtx(ctx, p.poll()); err != nil {

@@ -371,19 +371,84 @@ func TestRobotCreateRetriesUnlockUntilCryptsetupPrompts(t *testing.T) {
 	}
 }
 
-func TestRobotCreateStopsWhenTheKeyIsRefused(t *testing.T) {
+// cryptroot-unlock's non-interactive mode runs `wait_for_prompt || exit 1`, and wait_for_prompt
+// returns 1 with nothing on stdout or stderr when it finds askpass before /sbin/cryptsetup has
+// started. The passphrase was never read, so that is a box still booting too.
+func TestRobotCreateRetriesUnlockOnSilentWaitForPromptExit(t *testing.T) {
 	t.Parallel()
 	box := newFakeBox(t)
-	box.refuseUnlock = true
+	box.notPrompting = []string{"", "", ""}
 	robot := newFakeRobot(t, box, standardListings()...)
 	p := newRobotProvider(t, robot, box)
-	_, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-refused-1", Spec: approved(t, p),
-		HardExpiresAt: testNow.Add(8 * time.Hour)})
-	if err == nil || !strings.Contains(err.Error(), "refused the key") {
-		t.Fatalf("err = %v, want a refused key", err)
+	if _, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-slow-3", Spec: approved(t, p),
+		HardExpiresAt: testNow.Add(8 * time.Hour)}); err != nil {
+		t.Fatal(err)
 	}
-	if box.unlocks != 1 || !robot.cancelled(2300101) || !box.secretBuffersZeroed() {
-		t.Errorf("unlocks = %d, cancelled = %v", box.unlocks, robot.cancelled(2300101))
+	if box.unlocks != 1 || len(box.notPrompting) != 0 || !box.secretBuffersZeroed() {
+		t.Errorf("unlocks = %d, early attempts left = %d", box.unlocks, len(box.notPrompting))
+	}
+}
+
+// After the prompt, cryptroot-unlock waits ten seconds for cryptsetup to answer and exits 1 with
+// "Timeout reached while waiting for PID" if it has not: no verdict on the key, so try again (a
+// wrong key then ends in "maximum number of tries exceeded").
+func TestRobotCreateRetriesUnlockWhenCryptsetupAnswersLate(t *testing.T) {
+	t.Parallel()
+	box := newFakeBox(t)
+	box.answerLate = []string{"Error: Timeout reached while waiting for PID 412.\n"}
+	robot := newFakeRobot(t, box, standardListings()...)
+	p := newRobotProvider(t, robot, box)
+	if _, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-slow-4", Spec: approved(t, p),
+		HardExpiresAt: testNow.Add(8 * time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if box.unlocks != 1 || len(box.answerLate) != 0 || !box.secretBuffersZeroed() {
+		t.Errorf("unlocks = %d, late answers left = %d", box.unlocks, len(box.answerLate))
+	}
+}
+
+func TestRobotCreateStopsWhenTheKeyIsRefused(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, stderr string }{
+		{"bad-password", ""},
+		{"max-tries", "cryptsetup: maximum number of tries exceeded for cryptroot\n"},
+		// The prompt was reached and the key sent, whatever went wrong after.
+		{"prompted-silent", "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			box := newFakeBox(t)
+			box.refuseUnlock = true
+			box.refuseStderr = tc.stderr
+			robot := newFakeRobot(t, box, standardListings()...)
+			p := newRobotProvider(t, robot, box)
+			_, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-refused-1", Spec: approved(t, p),
+				HardExpiresAt: testNow.Add(8 * time.Hour)})
+			if err == nil || !strings.Contains(err.Error(), "refused the key") ||
+				!strings.Contains(err.Error(), "Please unlock disk cryptroot") {
+				t.Fatalf("err = %v, want a refused key with cryptroot-unlock's stdout", err)
+			}
+			if box.unlocks != 1 || !robot.cancelled(2300101) || !box.secretBuffersZeroed() {
+				t.Errorf("unlocks = %d, cancelled = %v", box.unlocks, robot.cancelled(2300101))
+			}
+		})
+	}
+}
+
+// A crypttab entry cryptroot-unlock does not know will not fix itself: stop at once.
+func TestRobotCreateStopsWhenCryptrootUnlockRefusesTheDevice(t *testing.T) {
+	t.Parallel()
+	box := newFakeBox(t)
+	box.notPrompting = []string{"Error: Refusing to process unknown device cryptroot\n", "", "", ""}
+	robot := newFakeRobot(t, box, standardListings()...)
+	p := newRobotProvider(t, robot, box)
+	_, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-refused-2", Spec: approved(t, p),
+		HardExpiresAt: testNow.Add(8 * time.Hour)})
+	if err == nil || !strings.Contains(err.Error(), "unknown device") {
+		t.Fatalf("err = %v, want the unknown device", err)
+	}
+	if len(box.notPrompting) != 3 || !robot.cancelled(2300101) || !box.secretBuffersZeroed() {
+		t.Errorf("attempts left = %d, cancelled = %v", len(box.notPrompting), robot.cancelled(2300101))
 	}
 }
 
