@@ -31,8 +31,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-
 	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/devboxsecrets"
@@ -434,7 +432,7 @@ func serve(ctx context.Context) error {
 		return err
 	}
 	v := version(os.Getenv)
-	owner, err := pgxpool.New(ctx, c.DatabaseURL)
+	owner, err := db.OpenPool(ctx, c.DatabaseURL)
 	if err != nil {
 		return fmt.Errorf("DATABASE_URL: %w", err)
 	}
@@ -453,7 +451,7 @@ func serve(ctx context.Context) error {
 	if err := whatsnew.Sync(ctx, owner, entries); err != nil {
 		return fmt.Errorf("what's new: %w", err)
 	}
-	ro, err := pgxpool.New(ctx, c.ReadonlyURL)
+	ro, err := db.OpenPool(ctx, c.ReadonlyURL)
 	if err != nil {
 		return fmt.Errorf("READONLY_DATABASE_URL: %w", err)
 	}

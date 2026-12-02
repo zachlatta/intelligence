@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
@@ -112,5 +113,38 @@ func TestDevboxPagesMovedToHosts(t *testing.T) {
 	rec := get(t, h, "/devboxes/host-1/agents/"+agentA1+"?x=1", nil)
 	if rec.Code != http.StatusMovedPermanently || rec.Header().Get("Location") != "/hosts/host-1/agents/"+agentA1+"?x=1" {
 		t.Fatalf("status %d, Location %q", rec.Code, rec.Header().Get("Location"))
+	}
+}
+
+// An agent's page reads only its own workspace, not every host's agents: production's agent pages
+// read all 6,109 recorded agents (2.6 s) to find one (2026-12-01).
+func TestAgentWorkspaceReadsOnlyTheAgentsWorkspace(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, sampleReport)
+	reg := fleet.New(d.Owner)
+	agent, ws, siblings, err := reg.AgentWorkspace(t.Context(), "host-1", agentA1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if agent == nil || ws == nil || agent.ID != agentA1 || ws.ID != "w-app" || ws.Name != "Login fix" || len(ws.Agents) != 2 {
+		t.Fatalf("agent %+v in workspace %+v", agent, ws)
+	}
+	if len(siblings) != 1 || siblings[0].ID != "a3000000-0000-4000-8000-000000000003" {
+		t.Fatalf("siblings = %+v, want the Audit agent alone", siblings)
+	}
+	for _, missing := range [][2]string{{"host-1", "a9000000-0000-4000-8000-000000000009"}, {"host-2", agentA1}} {
+		agent, ws, _, err := reg.AgentWorkspace(t.Context(), missing[0], missing[1])
+		if err != nil || agent != nil || ws != nil {
+			t.Errorf("%s/%s: agent %+v, workspace %+v, err %v; want none", missing[0], missing[1], agent, ws, err)
+		}
+	}
+	// the page still finds it and its sibling
+	page := get(t, h, "/hosts/host-1/agents/"+agentA1, nil)
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "Audit") {
+		t.Fatalf("agent page: %d", page.Code)
+	}
+	if rec := get(t, h, "/hosts/host-1/agents/a9000000-0000-4000-8000-000000000009", nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown agent page: %d, want 404", rec.Code)
 	}
 }

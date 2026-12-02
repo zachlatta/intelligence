@@ -354,7 +354,7 @@ func (a *app) cancelRun(v viewer) http.HandlerFunc {
 			workflowError(w, err)
 			return
 		}
-		a.startQueued(r.Context()) // a run that ended may make room for a queued one
+		a.kickQueue(r.Context()) // a run that ended may make room for a queued one
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
@@ -388,7 +388,7 @@ func (a *app) moveRunHost(v viewer) http.HandlerFunc {
 			workflowError(w, err)
 			return
 		}
-		a.startQueued(r.Context()) // the run may start on its new host now
+		a.kickQueue(r.Context()) // the run may start on its new host now
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]string{"message": msg})
 	}
@@ -397,9 +397,55 @@ func (a *app) moveRunHost(v viewer) http.HandlerFunc {
 // startQueued starts the queued runs whose hosts have room. It is best effort: what it misses,
 // the queue's own ticker picks up.
 func (a *app) startQueued(ctx context.Context) {
-	if err := a.wf.StartQueued(ctx); err != nil {
+	if err := a.wf.StartQueued(ctx); err != nil && ctx.Err() == nil {
 		log.Printf("workflow queue: %v", err)
 	}
+}
+
+// kickQueue asks for a queue pass (startQueued) after a change that may make room or start a
+// run. With the server's workers running (queueKicks set), the pass runs in the background and
+// the request answers now; kicks that come while one is pending are one pass, which sees all
+// their changes. Without them (a synchronous test driver), the pass runs before kickQueue returns.
+func (a *app) kickQueue(ctx context.Context) {
+	if a.queueKicks == nil {
+		a.startQueued(ctx)
+		return
+	}
+	select {
+	case a.queueKicks <- struct{}{}:
+	default: // a pass is already pending
+	}
+}
+
+// queueKickWait bounds one background queue pass. What a pass cut short misses, the next kick or
+// the queue's ticker picks up.
+const queueKickWait = time.Minute
+
+// runQueueKicks runs pass, one at a time, for each kick (kickQueue), until ctx ends.
+func (a *app) runQueueKicks(ctx context.Context, pass func(context.Context)) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-a.queueKicks:
+			qctx, cancel := context.WithTimeout(ctx, queueKickWait)
+			pass(qctx)
+			cancel()
+		}
+	}
+}
+
+// deferredWorkWait bounds work a request leaves for after its answer (workflow.Engine.Deferred).
+const deferredWorkWait = 2 * time.Minute
+
+// background runs work after the request that left it has answered, until the server stops or
+// deferredWorkWait passes.
+func (a *app) background(work func(context.Context)) {
+	go func() {
+		ctx, cancel := context.WithTimeout(a.cfg.Context, deferredWorkWait)
+		defer cancel()
+		work(ctx)
+	}()
 }
 
 // moveRun: POST /api/workflow-runs/{id}/moves, from a host's agent with the host's key
@@ -416,7 +462,7 @@ func (a *app) moveRun(w http.ResponseWriter, r *http.Request) {
 	ctx := workflow.WithCallerAgentID(r.Context(), r.Header.Get(workflow.AgentHeader))
 	msg, err := a.wf.MoveRun(ctx, host, r.PathValue("id"), m)
 	if err == nil && m.Move != "summarize" { // labeling a run must not start it or another queued run
-		a.startQueued(r.Context()) // a run that ended may make room for a queued one
+		a.kickQueue(r.Context()) // a run that ended may make room for a queued one
 	}
 	workflowResult(w, msg, err)
 }

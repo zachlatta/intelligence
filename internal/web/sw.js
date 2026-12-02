@@ -5,19 +5,25 @@ self.addEventListener("install", () => {
   self.skipWaiting();
 });
 
+// Navigation preload: the browser sends a page's request while this worker starts, rather than
+// after, so a navigation does not wait for the worker to boot before it reaches the server.
 self.addEventListener("activate", (event) => {
-  event.waitUntil(self.clients.claim());
+  const reg = /** @type {any} */ (self).registration;
+  const preload = reg && reg.navigationPreload;
+  event.waitUntil(Promise.all([self.clients.claim(), preload ? preload.enable() : Promise.resolve()]));
 });
 
 self.addEventListener("fetch", (event) => {
   if (event.request.mode !== "navigate") return;
   event.respondWith(
-    fetch(event.request).catch(() =>
-      new Response("Offline — Intelligence could not reach the server.", {
-        status: 503,
-        headers: { "Content-Type": "text/plain; charset=utf-8" },
-      })
-    )
+    Promise.resolve(/** @type {any} */ (event).preloadResponse)
+      .then((preloaded) => preloaded || fetch(event.request))
+      .catch(() =>
+        new Response("Offline — Intelligence could not reach the server.", {
+          status: 503,
+          headers: { "Content-Type": "text/plain; charset=utf-8" },
+        })
+      )
   );
 });
 

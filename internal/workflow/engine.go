@@ -42,6 +42,20 @@ type Engine struct {
 	Push                 webpush.Sender
 	SecretBox            *secretbox.Box // INTELLIGENCE_SECRETS_KEY; nil: asks cannot take secrets
 	ModelQuotaAlertAfter time.Duration
+	// Deferred, when set, runs work that follows a committed change and that its caller need not
+	// wait for (failure alerts through PDW, dependency releases that may read a Git outline from
+	// a host, phone pushes), with its own context, after the caller has its answer. Nil runs it
+	// inline, before the call returns.
+	Deferred func(work func(context.Context))
+}
+
+// afterCommit runs work, which follows a committed change, through Deferred, or inline with ctx.
+func (e *Engine) afterCommit(ctx context.Context, work func(context.Context)) {
+	if e.Deferred == nil {
+		work(ctx)
+		return
+	}
+	e.Deferred(work)
 }
 
 func NewEngine(p *pgxpool.Pool, now func() time.Time) *Engine {
@@ -1401,9 +1415,12 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 	if err != nil {
 		return "", err
 	}
-	e.sendFailureAlertsBestEffort(ctx)
-	e.reconcileDependenciesBestEffort(ctx)
-	flushPushes()
+	// The agent waits for msg; what follows the move does not change it.
+	e.afterCommit(ctx, func(ctx context.Context) {
+		e.sendFailureAlertsBestEffort(ctx)
+		e.reconcileDependenciesBestEffort(ctx)
+		flushPushes()
+	})
 	return msg, nil
 }
 

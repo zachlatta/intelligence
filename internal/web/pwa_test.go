@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/webpush"
@@ -337,10 +338,8 @@ func TestWorkflowAskAndFailSendWebPushNotifications(t *testing.T) {
 	if askRec.Code != http.StatusOK {
 		t.Fatalf("ask move: %d %s", askRec.Code, askRec.Body.String())
 	}
-	mu.Lock()
-	afterAsk := pushCount
-	mu.Unlock()
-	if afterAsk != 1 {
+	// the move answers first; its push follows in the background (workflow.Engine.Deferred)
+	if afterAsk := waitPushCount(t, &mu, &pushCount, 1); afterAsk != 1 {
 		t.Fatalf("pushCount after ask = %d, want 1", afterAsk)
 	}
 
@@ -354,10 +353,7 @@ func TestWorkflowAskAndFailSendWebPushNotifications(t *testing.T) {
 	if failRec.Code != http.StatusOK {
 		t.Fatalf("fail move: %d %s", failRec.Code, failRec.Body.String())
 	}
-	mu.Lock()
-	afterFail := pushCount
-	mu.Unlock()
-	if afterFail != 2 {
+	if afterFail := waitPushCount(t, &mu, &pushCount, 2); afterFail != 2 {
 		t.Fatalf("pushCount after fail = %d, want 2", afterFail)
 	}
 }
@@ -529,10 +525,24 @@ func TestProposalApproveRunDisabledProviderSendsWebPush(t *testing.T) {
 		t.Fatalf("approve proposal: %d %s", approveRec.Code, approveRec.Body.String())
 	}
 
-	mu.Lock()
-	got := pushCount
-	mu.Unlock()
-	if got != 1 {
+	if got := waitPushCount(t, &mu, &pushCount, 1); got != 1 {
 		t.Fatalf("pushCount after proposal-approved disabled-provider failure = %d, want 1", got)
 	}
+}
+
+// waitPushCount waits up to 10 s for *count to reach want (pushes that follow a committed change
+// are sent after the request answers), then gives it a moment more to show any extra push.
+func waitPushCount(t *testing.T, mu *sync.Mutex, count *int, want int) int {
+	t.Helper()
+	read := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return *count
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for read() < want && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	return read()
 }

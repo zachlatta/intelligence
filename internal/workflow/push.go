@@ -44,7 +44,8 @@ func (e *Engine) CollectPushes(ctx context.Context) (context.Context, func()) {
 		}
 	}
 	return childCtx, func() {
-		e.pushBestEffort(ctx, c.items...)
+		// the change they announce has committed: send them even if its caller has gone
+		e.pushBestEffort(context.WithoutCancel(ctx), c.items...)
 	}
 }
 

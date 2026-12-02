@@ -56,3 +56,54 @@ func TestAskAndFailPushDefaultSuppressAndroidBrowserFalse(t *testing.T) {
 		t.Fatalf("failPush defaulted SuppressAndroidBrowserIfSSE=true; must stay false until stream event emission succeeds")
 	}
 }
+
+type ctxCheckingPushSender struct {
+	mu   sync.Mutex
+	errs []error
+}
+
+func (s *ctxCheckingPushSender) SendAccount(ctx context.Context, _ int64, _ webpush.Message) (int, int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.errs = append(s.errs, ctx.Err())
+	return 1, 0, nil
+}
+
+// A move's pushes go out after its answer (Engine.Deferred), when the request that made it may
+// have ended: its context's cancellation must not drop them, since the change they announce has
+// committed.
+func TestCollectedPushesSendAfterTheCallerHasGone(t *testing.T) {
+	t.Parallel()
+	spy := &ctxCheckingPushSender{}
+	e := &Engine{Push: spy}
+	reqCtx, cancel := context.WithCancel(context.Background())
+	ctx, flush := e.CollectPushes(reqCtx)
+	addPush(ctx, failPush(1, "run-1", "Label", "boom"))
+	cancel()
+	flush()
+	if len(spy.errs) != 1 || spy.errs[0] != nil {
+		t.Fatalf("push sends = %v, want one with a live context", spy.errs)
+	}
+}
+
+// Deferred receives what follows a committed change; without it, the work runs before the call
+// returns.
+func TestAfterCommitRunsInlineOrThroughDeferred(t *testing.T) {
+	t.Parallel()
+	ran := 0
+	e := &Engine{}
+	e.afterCommit(context.Background(), func(context.Context) { ran++ })
+	if ran != 1 {
+		t.Fatalf("inline: ran %d times, want 1", ran)
+	}
+	var held []func(context.Context)
+	e.Deferred = func(w func(context.Context)) { held = append(held, w) }
+	e.afterCommit(context.Background(), func(context.Context) { ran++ })
+	if ran != 1 || len(held) != 1 {
+		t.Fatalf("deferred: ran %d, held %d; want 1 and 1", ran, len(held))
+	}
+	held[0](context.Background())
+	if ran != 2 {
+		t.Fatalf("after running the held work: ran %d, want 2", ran)
+	}
+}

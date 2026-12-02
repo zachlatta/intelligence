@@ -63,7 +63,13 @@ and stops the server. Files and directories whose names start with `.` or `_` ar
 embed and are not checked or applied.
 
 Each account reads only its own rows, and Postgres enforces it, not the app: every table has
-row-level security, and every view is `security_invoker`, so it reads as whoever queries it.
+row-level security, and every view is `security_invoker`, so it reads as whoever queries it. A
+policy or view reads the account as `(SELECT current_account_id())`, never a bare
+`current_account_id()`: the function is `SECURITY DEFINER`, so Postgres calls it for every row a
+bare call filters, and the scalar subquery runs once per query (`internal/db`
+`TestPoliciesReadTheAccountOncePerQuery` fails on a bare call). The server's pools run with JIT
+compilation off (`db.OpenPool`): on these small tables Postgres spent far longer compiling queries
+than running them.
 Account *n*'s role is `<read-only role>_a<n>` (`db.AccountRoles`): a member of the read-only role
 (so it can SELECT what that role can), read-only by default, and the only role whose rows
 `current_account_id()` finds. That function reads `session_user`, which a query cannot change, so
@@ -155,6 +161,11 @@ The hierarchy is hosts > workspaces > agents:
   `SELECT route, count(*), percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms) AS p50,
   percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) AS p95 FROM http_requests
   WHERE at > now() - interval '24 hours' GROUP BY route ORDER BY p95 DESC`.
+  `duration_ms` runs from when the server got the request until its handler returned, so for a
+  long-lived stream (`…/stream`) it is how long the stream stayed open, and for a download how long
+  sending it took; a page's own time to first byte in the browser is `page_loads.ttfb_ms`, which
+  also counts the network and the service worker. The service worker turns on navigation preload,
+  so a page's request does not wait for the worker to start.
 - `push_subscriptions`: the account's devices that turned on Web Push notifications (`/account`),
   with each one's push service host, browser, and when it was last sent to or failed. Its endpoint
   and keys are sealed with a key derived from `VAPID_PRIVATE_KEY`, so reading it gives nothing to
@@ -1896,7 +1907,11 @@ the same pass.
 
 The server starts queued runs on a host, in order, each that the projection leaves room for (above;
 its `dequeued` event says when it went ahead of runs that needed more room): every 15
-seconds, on each minute of resources the host sends, and when a run ends or fails to start. Runs
+seconds, on each minute of resources the host sends, and when a run ends or fails to start. Those
+passes run in the background, one at a time, and the request or host frame that asked for one does
+not wait for it (requests made while one is pending share the next). A workflow move or a proposal
+decision answers once its own change commits; what follows it (dependency releases, which may read a
+Git outline from a host, failure alerts through PDW, and phone pushes) runs after the answer. Runs
 already going are never stopped or paused. The queue is rows in Postgres, so it survives restarts.
 
 #### Per-host admission overrides

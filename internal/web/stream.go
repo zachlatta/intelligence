@@ -154,11 +154,13 @@ const streamBacklog = 64
 // misses, the queue's own ticker picks up.
 const streamQueueWait = 10 * time.Second
 
-// startQueuedFor runs a queue pass for a host's frame, bounded by streamQueueWait.
+// startQueuedFor asks for a queue pass for a host's frame: in the background when the server's
+// workers run (kickQueue), so the frame's ack does not wait for it; else inline, bounded by
+// streamQueueWait.
 func startQueuedFor(ctx context.Context, a *app) {
 	qctx, cancel := context.WithTimeout(ctx, streamQueueWait)
 	defer cancel()
-	a.startQueued(qctx)
+	a.kickQueue(qctx)
 }
 
 // newStreamID is a random (version 4) uuid naming one stream.

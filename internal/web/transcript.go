@@ -43,33 +43,10 @@ var transcriptTmpl = template.Must(template.New("transcript").Funcs(localFuncs).
 
 var blocksTmpl = transcriptTmpl
 
-// agentContext finds an agent on host, its workspace and the other agents in that workspace.
+// agentContext finds an agent on host, its workspace and the other agents in that workspace. It
+// reads that workspace alone (fleet.Registry.AgentWorkspace), not the whole fleet.
 func agentContext(r *http.Request, reg *fleet.Registry, host, agentID string) (*fleet.AgentView, *fleet.WorkspaceAgents, []fleet.AgentView, error) {
-	hosts, err := reg.ListWithHistory(r.Context())
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	for _, b := range hosts {
-		if b.Report.Name != host {
-			continue
-		}
-		for i := range b.Workspaces {
-			ws := &b.Workspaces[i]
-			for j := range ws.Agents {
-				if ws.Agents[j].ID != agentID {
-					continue
-				}
-				var sib []fleet.AgentView
-				for _, a := range ws.Agents {
-					if a.ID != agentID {
-						sib = append(sib, a)
-					}
-				}
-				return &ws.Agents[j], ws, sib, nil
-			}
-		}
-	}
-	return nil, nil, nil, nil
+	return reg.AgentWorkspace(r.Context(), host, agentID)
 }
 
 // working: the agent is in a turn (or starting one), so it is doing work right now.

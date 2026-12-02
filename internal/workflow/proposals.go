@@ -536,9 +536,12 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 	if err != nil {
 		return err
 	}
-	e.sendFailureAlertsBestEffort(ctx)
-	e.sendDependencyAlertsBestEffort(ctx)
-	e.reconcileDependenciesBestEffort(ctx)
-	flushPushes()
+	// the decision has committed; Zach's answer need not wait for what follows it
+	e.afterCommit(ctx, func(ctx context.Context) {
+		e.sendFailureAlertsBestEffort(ctx)
+		e.sendDependencyAlertsBestEffort(ctx)
+		e.reconcileDependenciesBestEffort(ctx)
+		flushPushes()
+	})
 	return refusal
 }

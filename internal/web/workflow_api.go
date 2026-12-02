@@ -1302,7 +1302,7 @@ func (a *app) apiCancelRun(c apiCaller) http.HandlerFunc {
 			apiWorkflowError(w, err)
 			return
 		}
-		a.startQueued(r.Context())
+		a.kickQueue(r.Context())
 		writeJSON(w, map[string]string{"id": id, "status": workflow.Canceled})
 	}
 }

@@ -121,6 +121,7 @@ type app struct {
 	push             *webpush.Store // nil when VAPID is unset
 	sseKeepalive     time.Duration  // override for tests; default defaultSSEInterval
 	sseTerminalGrace time.Duration  // override for tests; default defaultSSETerminalGrace
+	queueKicks       chan struct{}  // pending background queue pass (kickQueue); nil: passes run inline
 }
 
 //go:embed index.html
@@ -256,6 +257,11 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		cfg.QueueInterval = workflow.QueueEvery
 	}
 	if workers {
+		// requests leave their queue passes and follow-up work to the background, so they answer
+		// as soon as their own change commits
+		a.queueKicks = make(chan struct{}, 1)
+		go a.runQueueKicks(cfg.Context, a.startQueued)
+		a.wf.Deferred = a.background
 		go a.wf.RunQueue(cfg.Context, cfg.QueueInterval)
 		go a.wf.RunStartRetries(cfg.Context)
 		go a.wf.RunStallWatchdog(cfg.Context)

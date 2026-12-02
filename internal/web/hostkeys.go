@@ -147,7 +147,7 @@ func (a *app) setIntermittent(account int64) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		a.startQueued(r.Context()) // unmarked, an ordinary host may start what waited for it
+		a.kickQueue(r.Context()) // unmarked, an ordinary host may start what waited for it
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
@@ -250,7 +250,7 @@ func (a *app) setAdmissionOverride(account int64) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		a.startQueued(r.Context())
+		a.kickQueue(r.Context())
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
@@ -271,7 +271,7 @@ func (a *app) clearAdmissionOverride(account int64) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		a.startQueued(r.Context())
+		a.kickQueue(r.Context())
 		w.WriteHeader(http.StatusNoContent)
 	}
 }

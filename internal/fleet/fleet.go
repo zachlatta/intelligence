@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -185,16 +187,74 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
 // List returns every host by name. Its workspaces come with running agents first, then with any
 // agents, then the most recently active; agents are running first, then newest.
 func (r *Registry) List(ctx context.Context) ([]Host, error) {
-	return r.list(ctx, false)
+	return r.list(ctx, false, listScope{})
 }
 
 // ListWithHistory includes a run's archived agents for transcript navigation. The live fleet
 // continues to use List, so archived agents do not appear active or offer workspaces to reuse.
 func (r *Registry) ListWithHistory(ctx context.Context) ([]Host, error) {
-	return r.list(ctx, true)
+	return r.list(ctx, true, listScope{})
 }
 
-func (r *Registry) list(ctx context.Context, history bool) ([]Host, error) {
+// AgentWorkspace finds agent agentID on host, with archived agents as ListWithHistory has them:
+// the agent, its workspace (with all its agents, in List's order) and the workspace's other
+// agents. It reads that one workspace, not the fleet. A host or agent it does not know is nil, nil.
+func (r *Registry) AgentWorkspace(ctx context.Context, host, agentID string) (*AgentView, *WorkspaceAgents, []AgentView, error) {
+	var workspaceID string
+	err := r.p.QueryRow(ctx, "SELECT workspace_id FROM recorded_agents WHERE host = $1 AND id = $2 LIMIT 1", host, agentID).Scan(&workspaceID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	hosts, err := r.list(ctx, true, listScope{host: host, workspace: workspaceID})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	for _, h := range hosts {
+		for i := range h.Workspaces {
+			ws := &h.Workspaces[i]
+			for j := range ws.Agents {
+				if ws.Agents[j].ID != agentID {
+					continue
+				}
+				var siblings []AgentView
+				for _, a := range ws.Agents {
+					if a.ID != agentID {
+						siblings = append(siblings, a)
+					}
+				}
+				return &ws.Agents[j], ws, siblings, nil
+			}
+		}
+	}
+	return nil, nil, nil, nil
+}
+
+// listScope narrows list to one host and, within it, one workspace; empty fields do not narrow.
+type listScope struct{ host, workspace string }
+
+// where is the condition list adds for s on columns hostCol and workspaceCol (workspaceCol ""
+// for a relation without one), with its arguments numbered from $1.
+func (s listScope) where(hostCol, workspaceCol string) (string, []any) {
+	var conds []string
+	var args []any
+	if s.host != "" {
+		args = append(args, s.host)
+		conds = append(conds, fmt.Sprintf("%s = $%d", hostCol, len(args)))
+	}
+	if s.workspace != "" && workspaceCol != "" {
+		args = append(args, s.workspace)
+		conds = append(conds, fmt.Sprintf("%s = $%d", workspaceCol, len(args)))
+	}
+	if len(conds) == 0 {
+		return "", nil
+	}
+	return " WHERE " + strings.Join(conds, " AND "), args
+}
+
+func (r *Registry) list(ctx context.Context, history bool, scope listScope) ([]Host, error) {
 	disabled, err := DisabledProviders(ctx, r.p)
 	if err != nil {
 		return nil, err
@@ -203,6 +263,7 @@ func (r *Registry) list(ctx context.Context, history bool) ([]Host, error) {
 	if history {
 		agentTable, workspaceTable = "recorded_agents", "recorded_workspace_status"
 	}
+	hostWhere, hostArgs := scope.where("host_status.name", "")
 	rows, err := r.p.Query(ctx, `SELECT host_status.name, client_version, collected_at, last_seen, online, connected, paseo_error,
 		status_error, paseo_version, hostname, listen, pid, started_at, providers, providers_at,
 		(SELECT projects FROM hosts WHERE hosts.name = host_status.name),
@@ -211,8 +272,8 @@ func (r *Registry) list(ctx context.Context, history bool) ([]Host, error) {
 		ao.host IS NOT NULL, ao.max_concurrent_runs, ao.cpu_pct, ao.mem_pct, ao.mem_peak_pct,
 		ao.load_per_cpu, ao.reserved_memory_bytes, ao.reserved_cpus, coalesce(ao.note, ''), ao.updated_at
 		FROM host_status
-		LEFT JOIN host_admission_overrides ao ON ao.host = host_status.name
-		ORDER BY host_status.name`)
+		LEFT JOIN host_admission_overrides ao ON ao.host = host_status.name`+hostWhere+`
+		ORDER BY host_status.name`, hostArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -264,14 +325,15 @@ func (r *Registry) list(ctx context.Context, history bool) ([]Host, error) {
 
 	type key struct{ host, id string }
 	agents := map[key][]AgentView{}
+	agentWhere, agentArgs := scope.where("a.host", "a.workspace_id")
 	rows, err = r.p.Query(ctx, `SELECT a.host, a.workspace_id, a.id, a.parent_id, a.title, a.provider, a.model, a.thinking,
 		a.status, a.cwd, a.requires_attention, a.attention_reason, a.created_at, a.updated_at, a.last_user_message_at,
 		EXISTS (SELECT 1 FROM permission_resolutions pr WHERE pr.host=a.host AND pr.agent_id=a.id AND pr.status='stuck' AND pr.cleared_at IS NULL),
 		t.agent_id IS NOT NULL, (NOT EXISTS (SELECT 1 FROM agents live WHERE live.host = a.host AND live.id = a.id)
             AND EXISTS (SELECT 1 FROM archived_workflow_agents h WHERE h.host=a.host AND h.agent_id=a.id)),
 		(SELECT count(*) FROM transcript_entries e WHERE e.host = a.host AND e.agent_id = a.id)::int
-		FROM `+agentTable+` a LEFT JOIN transcripts t ON t.host = a.host AND t.agent_id = a.id
-		ORDER BY a.host, a.status <> 'running', a.created_at DESC NULLS LAST, a.id`)
+		FROM `+agentTable+` a LEFT JOIN transcripts t ON t.host = a.host AND t.agent_id = a.id`+agentWhere+`
+		ORDER BY a.host, a.status <> 'running', a.created_at DESC NULLS LAST, a.id`, agentArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -289,11 +351,12 @@ func (r *Registry) list(ctx context.Context, history bool) ([]Host, error) {
 		return nil, err
 	}
 
+	wsWhere, wsArgs := scope.where("host", "id")
 	rows, err = r.p.Query(ctx, `SELECT host, id, listed, name, kind, status, directory, project, branch, dirty, additions,
 		deletions, created_at, activity_at, last_user_message_at, project_root, tags
-		FROM `+workspaceTable+`
+		FROM `+workspaceTable+wsWhere+`
 		ORDER BY host, running_agents > 0 DESC, agents > 0 DESC,
-		         greatest(activity_at, last_user_message_at, created_at) DESC NULLS LAST, name, id`)
+		         greatest(activity_at, last_user_message_at, created_at) DESC NULLS LAST, name, id`, wsArgs...)
 	if err != nil {
 		return nil, err
 	}
