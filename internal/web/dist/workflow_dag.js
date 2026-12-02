@@ -110,7 +110,7 @@
       return o;
     });
   }
-  var NODES_SQL = "SELECT kind, id::text AS id, status, state, title, workflow_name, host, repo, step, step_count, step_title, ask_kind, queue_reason, queue_position, current_activity, note, error, created_at, updated_at, grimm_sessions FROM workflow_graph_nodes ORDER BY created_at, id";
+  var NODES_SQL = "SELECT kind, id::text AS id, status, state, title, summary, workflow_name, host, repo, step, step_count, step_title, ask_kind, queue_reason, queue_position, current_activity, note, error, created_at, updated_at, grimm_sessions FROM workflow_graph_nodes ORDER BY created_at, id";
   var EDGES_SQL = "SELECT from_kind, from_id::text AS from_id, to_kind, to_id::text AS to_id, condition, state, from_status, from_title, from_workflow_name, from_host FROM workflow_graph_edges ORDER BY to_id, from_id";
   var str = (v) => v === null || v === undefined ? "" : String(v);
   var num = (v, d = 0) => {
@@ -166,13 +166,15 @@
         continue;
       const st = str(r.state);
       const key = `${kind}:${id}`;
+      const summary = str(r.summary).trim();
       nodes.set(key, {
         key,
         kind,
         id,
         status: str(r.status),
         state: LIVE_STATES.has(st) ? st : kind === "proposal" ? "proposal" : "running",
-        title: str(r.title) || "Untitled",
+        title: str(r.title) || summary || "Untitled",
+        summary,
         workflowName: str(r.workflow_name),
         host: str(r.host),
         repo: str(r.repo),
@@ -212,6 +214,7 @@
           status,
           state: ghostState(fromKind, status),
           title: str(r.from_title) || "Untitled",
+          summary: "",
           workflowName: str(r.from_workflow_name),
           host: str(r.from_host),
           repo: "",
@@ -341,9 +344,9 @@
   function urgency(n) {
     return STATE_META[n.state].rank;
   }
-  var NODE_W = 248;
-  var NODE_H = 88;
-  var GHOST_H = 52;
+  var NODE_W = 264;
+  var NODE_H = 114;
+  var GHOST_H = 66;
   var GAP_X = 64;
   var GAP_Y = 18;
   var GROUP_GAP = 46;
@@ -496,9 +499,54 @@
     const down = new Map([...g.down].filter(([k]) => keep.has(k)));
     return { nodes, edges, up, down };
   }
+  function nodeSummary(n) {
+    return (n.summary || n.title || "Untitled").replace(/\s+/g, " ").trim();
+  }
   function truncate(s, n) {
     const t = s.replace(/\s+/g, " ").trim();
     return t.length <= n ? t : t.slice(0, Math.max(1, n - 1)).trimEnd() + "…";
+  }
+  function wrapLines(s, maxChars, maxLines) {
+    const clean = s.replace(/\s+/g, " ").trim();
+    if (!clean || maxChars < 1 || maxLines < 1)
+      return [];
+    const words = clean.split(" ");
+    const lines = [];
+    let cur = "";
+    let i = 0;
+    while (i < words.length && lines.length < maxLines) {
+      const word = words[i];
+      const isLast = lines.length === maxLines - 1;
+      if (!cur) {
+        if (word.length <= maxChars) {
+          cur = word;
+          i++;
+        } else if (isLast) {
+          lines.push(word.slice(0, Math.max(1, maxChars - 1)).trimEnd() + "…");
+          return lines;
+        } else {
+          lines.push(word.slice(0, maxChars));
+          words[i] = word.slice(maxChars);
+        }
+        continue;
+      }
+      const candidate = `${cur} ${word}`;
+      if (candidate.length <= maxChars) {
+        cur = candidate;
+        i++;
+        continue;
+      }
+      if (isLast) {
+        const rest = [cur, ...words.slice(i)].join(" ");
+        lines.push(truncate(rest, maxChars));
+        return lines;
+      }
+      lines.push(cur);
+      cur = "";
+    }
+    if (cur)
+      lines.push(cur);
+    return lines;
   }
 
   // internal/web/ts/workflow_dag/view.ts
@@ -654,16 +702,27 @@
       el.setAttribute("tabindex", "0");
       el.setAttribute("role", "button");
       const st = stepText(n);
-      el.setAttribute("aria-label", `${stateLabel(n)}: ${n.title}${n.workflowName ? ", " + n.workflowName : ""}${n.host ? ", on " + n.host : ""}${st ? ", " + st : ""}`);
+      const labelText = nodeSummary(n);
+      el.setAttribute("aria-label", `${stateLabel(n)}: ${labelText}${n.workflowName ? ", " + n.workflowName : ""}${n.host ? ", on " + n.host : ""}${st ? ", " + st : ""}`);
       el.setAttribute("style", `transform: translate(${p.x}px, ${p.y}px)`);
       const { w, h } = p;
       el.append(svg("rect", { class: "dag-card", x: 0, y: 0, width: w, height: h, rx: 10 }));
       el.append(svg("rect", { class: "dag-bar", x: 0, y: 10, width: 3.5, height: h - 20, rx: 1.75 }));
-      el.append(svg("title", {}, `${stateLabel(n)} · ${n.title}`));
+      el.append(svg("title", {}, `${stateLabel(n)} · ${labelText}`));
+      const appendWrappedText = (cls, x, y, lineHeight, lines) => {
+        const txt = svg("text", { class: cls, x, y });
+        lines.forEach((line, idx) => {
+          const attrs = { x };
+          if (idx > 0)
+            attrs.dy = lineHeight;
+          txt.append(svg("tspan", attrs, line));
+        });
+        el.append(txt);
+      };
       if (n.ghost) {
         el.append(svg("circle", { class: "dag-dot", cx: 16, cy: 19, r: 3.5 }));
         el.append(svg("text", { class: "dag-state", x: 26, y: 23 }, `${n.kind === "proposal" ? "Proposal" : "Upstream"} · ${stateLabel(n)}`));
-        el.append(svg("text", { class: "dag-title dag-title-sm", x: 14, y: 41 }, truncate(n.title, 34)));
+        appendWrappedText("dag-title dag-title-sm", 14, 40, 15, wrapLines(labelText, 36, 2));
         return;
       }
       el.append(svg("circle", { class: "dag-dot", cx: 16, cy: 19, r: 4 }));
@@ -676,9 +735,9 @@
         hb.append(svg("text", { x: w - 10 - bw / 2, y: 23, "text-anchor": "middle" }, label));
         el.append(hb);
       }
-      el.append(svg("text", { class: "dag-title", x: 14, y: 46 }, truncate(n.title, 31)));
+      appendWrappedText("dag-title", 14, 44, 16, wrapLines(labelText, 34, 3));
       const sub = [n.workflowName, st].filter(Boolean).join(" · ");
-      el.append(svg("text", { class: "dag-sub", x: 14, y: 64 }, truncate(sub, 40)));
+      el.append(svg("text", { class: "dag-sub", x: 14, y: 94 }, truncate(sub, 42)));
       const segs = n.stepCount;
       if (segs > 0) {
         const bar = svg("g", { class: "dag-steps" });
@@ -687,7 +746,7 @@
         const at = n.kind === "run" && ["running", "ask", "signoff", "secret", "stalled"].includes(n.state) ? n.step : -1;
         for (let i = 0;i < segs; i++) {
           const cls = i < at ? "done" : i === at ? "now" : "todo";
-          bar.append(svg("rect", { class: cls, x: 14 + i * (sw + gap), y: 74, width: Math.max(1, sw), height: 4, rx: 2 }));
+          bar.append(svg("rect", { class: cls, x: 14 + i * (sw + gap), y: 102, width: Math.max(1, sw), height: 4, rx: 2 }));
         }
         el.append(bar);
       }
@@ -783,7 +842,7 @@
       if (!n)
         return "";
       const meta = STATE_META[n.state];
-      return `<li><button type="button" class="dag-rel tone-${meta.tone}" data-dag-select="${esc(k)}"><i aria-hidden="true"></i><span class="dag-rel-title">${esc(truncate(n.title, 60))}</span><span class="dag-rel-meta">${esc(stateLabel(n))}${edgeState ? ` · <span class="dag-edge-chip e-${esc(edgeState)}">${esc(edgeState)}</span>` : ""}${cond === "on_any_finish" ? " · any finish" : ""}</span></button></li>`;
+      return `<li><button type="button" class="dag-rel tone-${meta.tone}" data-dag-select="${esc(k)}"><i aria-hidden="true"></i><span class="dag-rel-title">${esc(truncate(nodeSummary(n), 80))}</span><span class="dag-rel-meta">${esc(stateLabel(n))}${edgeState ? ` · <span class="dag-edge-chip e-${esc(edgeState)}">${esc(edgeState)}</span>` : ""}${cond === "on_any_finish" ? " · any finish" : ""}</span></button></li>`;
     };
     const renderDetail = () => {
       const n = selectedKey ? g.nodes.get(selectedKey) : undefined;
@@ -809,6 +868,9 @@
           continue;
         actions.push({ label: `Open in Grimm · ${truncate(s.title || "session", 24)}`, href: `/grimm/${encodeURIComponent(s.session_id)}` });
       }
+      const fullSummary = n.summary.trim();
+      const titleText = n.title.trim() || fullSummary || "Untitled";
+      const showSeparateSummary = !!fullSummary && fullSummary !== titleText;
       const lines = [];
       if (n.state === "queued" && n.queueReason)
         lines.push(`<p class="dag-d-line"><b>Why queued</b> ${esc(n.queueReason)}</p>`);
@@ -816,7 +878,7 @@
         lines.push(`<p class="dag-d-line"><b>Now</b> ${esc(truncate(n.activity, 220))}</p>`);
       if (["ask", "signoff", "secret"].includes(n.state) && n.note)
         lines.push(`<blockquote class="dag-d-note">${esc(truncate(n.note, 360))}</blockquote>`);
-      if (n.kind === "proposal" && n.note && n.note.trim() !== n.title.trim())
+      if (n.kind === "proposal" && n.note && n.note.trim() !== titleText && n.note.trim() !== fullSummary)
         lines.push(`<blockquote class="dag-d-note">${esc(truncate(n.note, 280))}</blockquote>`);
       if (n.error)
         lines.push(`<p class="dag-d-line dag-d-error">${esc(truncate(n.error, 220))}</p>`);
@@ -825,7 +887,8 @@
         <span class="dag-badge tone-${meta.tone}"><i aria-hidden="true"></i>${esc(stateLabel(n))}</span>
         <button type="button" class="dag-btn dag-d-close" data-dag-close aria-label="Close details" title="Close (Esc)">×</button>
       </div>
-      <h3 class="dag-d-title">${esc(n.title)}</h3>
+      <h3 class="dag-d-title"${fullSummary && !showSeparateSummary ? " data-dag-summary" : ""}>${esc(titleText)}</h3>
+      ${showSeparateSummary ? `<p class="dag-d-summary" data-dag-summary>${esc(fullSummary)}</p>` : ""}
       <p class="dag-d-meta">${[n.workflowName && esc(n.workflowName), n.host && `<code>${esc(n.host)}</code>`, n.repo && `<code title="${esc(n.repo)}">${esc(n.repo.replace(/\/+$/, "").split("/").pop() || "")}</code>`, n.kind === "proposal" ? "proposal" : ""].filter(Boolean).join(" · ")}</p>
       ${st ? `<p class="dag-d-step">${esc(st)}</p>` : ""}
       ${lines.join("")}

@@ -150,6 +150,55 @@ describe("grimm_runs.js", () => {
       await dom.cleanup();
     }
   });
+
+  test("displayTitle prefers readable summary over raw run_title when a proposal has started a run", async () => {
+    const { dom, api } = loadRuns(`<body><div id="grimm"></div><div id="g-right">
+      <span id="g-wf-count" hidden></span>
+      <section id="g-workflows-panel" hidden>
+        <div id="g-workflows-summary"></div>
+        <div id="g-workflows-active"></div>
+        <details id="g-workflows-finished" hidden><summary>Finished <span id="g-workflows-finished-count"></span></summary>
+          <div id="g-workflows-finished-list"></div></details>
+      </section></div></body>`);
+    try {
+      api.update([
+        {
+          proposal_id: "p-sum",
+          run_id: "r-sum",
+          workflow_name: "Factory Task",
+          host: "build-1",
+          summary: "Add readable summaries to workflow DAG cards",
+          run_title: "Repo: /w/acme/intelligence Make workflow runs...",
+          proposal_status: "applied",
+          run_status: "running",
+          run_step: 1,
+          step_count: 7,
+          step_title: "Do the work",
+          run_updated_at: "2026-12-01T20:00:00Z",
+        } as unknown as GrimmWorkflowItem,
+        {
+          proposal_id: "p-fallback",
+          run_id: "r-fallback",
+          workflow_name: "Factory Task",
+          host: "build-1",
+          summary: "",
+          run_title: "Fallback title when summary is empty",
+          proposal_status: "applied",
+          run_status: "queued",
+          run_step: 0,
+          step_count: 7,
+          step_title: "Do the work",
+          run_updated_at: "2026-12-01T20:01:00Z",
+        } as unknown as GrimmWorkflowItem,
+      ]);
+      const active = byId(dom, "g-workflows-active").innerHTML;
+      expect(active).toContain("Add readable summaries to workflow DAG cards");
+      expect(active).not.toContain("Repo: /w/acme/intelligence");
+      expect(active).toContain("Fallback title when summary is empty");
+    } finally {
+      await dom.cleanup();
+    }
+  });
 });
 
 // Rows as the grimm_workflow_runs view returns them, nulls included.

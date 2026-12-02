@@ -31,6 +31,7 @@ export interface DagNode {
   status: string;
   state: DagState;
   title: string;
+  summary: string;
   workflowName: string;
   host: string;
   repo: string;
@@ -79,7 +80,7 @@ export function rowsOf(res: SQLResult | null | undefined): Record<string, unknow
   });
 }
 
-export const NODES_SQL = "SELECT kind, id::text AS id, status, state, title, workflow_name, host, repo, step, step_count, step_title, ask_kind, queue_reason, queue_position, current_activity, note, error, created_at, updated_at, grimm_sessions FROM workflow_graph_nodes ORDER BY created_at, id";
+export const NODES_SQL = "SELECT kind, id::text AS id, status, state, title, summary, workflow_name, host, repo, step, step_count, step_title, ask_kind, queue_reason, queue_position, current_activity, note, error, created_at, updated_at, grimm_sessions FROM workflow_graph_nodes ORDER BY created_at, id";
 export const EDGES_SQL = "SELECT from_kind, from_id::text AS from_id, to_kind, to_id::text AS to_id, condition, state, from_status, from_title, from_workflow_name, from_host FROM workflow_graph_edges ORDER BY to_id, from_id";
 
 const str = (v: unknown): string => (v === null || v === undefined ? "" : String(v));
@@ -124,11 +125,13 @@ export function buildGraph(nodeRows: Record<string, unknown>[], edgeRows: Record
     if (!id) continue;
     const st = str(r.state) as DagState;
     const key = `${kind}:${id}`;
+    const summary = str(r.summary).trim();
     nodes.set(key, {
       key, kind, id,
       status: str(r.status),
       state: LIVE_STATES.has(st) ? st : (kind === "proposal" ? "proposal" : "running"),
-      title: str(r.title) || "Untitled",
+      title: str(r.title) || summary || "Untitled",
+      summary,
       workflowName: str(r.workflow_name),
       host: str(r.host),
       repo: str(r.repo),
@@ -163,6 +166,7 @@ export function buildGraph(nodeRows: Record<string, unknown>[], edgeRows: Record
         key: from, kind: fromKind, id: str(r.from_id), status,
         state: ghostState(fromKind, status),
         title: str(r.from_title) || "Untitled",
+        summary: "",
         workflowName: str(r.from_workflow_name),
         host: str(r.from_host),
         repo: "", step: -1, stepCount: 0, stepTitle: "", askKind: "", queueReason: "", queuePosition: 0,
@@ -281,9 +285,9 @@ export function urgency(n: DagNode): number {
 
 // ---------- layout ----------
 
-export const NODE_W = 248;
-export const NODE_H = 88;
-export const GHOST_H = 52;
+export const NODE_W = 264;
+export const NODE_H = 114;
+export const GHOST_H = 66;
 export const GAP_X = 64;
 export const GAP_Y = 18;
 export const GROUP_GAP = 46;
@@ -450,8 +454,59 @@ export function filterToSession(g: DagGraph, session: string): DagGraph {
   return { nodes, edges, up, down };
 }
 
+/** nodeSummary returns the node's human-readable summary, falling back to its title. */
+export function nodeSummary(n: DagNode): string {
+  return (n.summary || n.title || "Untitled").replace(/\s+/g, " ").trim();
+}
+
 /** truncate cuts s to n characters with an ellipsis. */
 export function truncate(s: string, n: number): string {
   const t = s.replace(/\s+/g, " ").trim();
   return t.length <= n ? t : t.slice(0, Math.max(1, n - 1)).trimEnd() + "…";
+}
+
+/**
+ * wrapLines splits s into at most maxLines lines of at most maxChars characters each,
+ * breaking at word boundaries when possible and adding an ellipsis if text overflows.
+ */
+export function wrapLines(s: string, maxChars: number, maxLines: number): string[] {
+  const clean = s.replace(/\s+/g, " ").trim();
+  if (!clean || maxChars < 1 || maxLines < 1) return [];
+  const words = clean.split(" ");
+  const lines: string[] = [];
+  let cur = "";
+  let i = 0;
+
+  while (i < words.length && lines.length < maxLines) {
+    const word = words[i] as string;
+    const isLast = lines.length === maxLines - 1;
+    if (!cur) {
+      if (word.length <= maxChars) {
+        cur = word;
+        i++;
+      } else if (isLast) {
+        lines.push(word.slice(0, Math.max(1, maxChars - 1)).trimEnd() + "…");
+        return lines;
+      } else {
+        lines.push(word.slice(0, maxChars));
+        words[i] = word.slice(maxChars);
+      }
+      continue;
+    }
+    const candidate = `${cur} ${word}`;
+    if (candidate.length <= maxChars) {
+      cur = candidate;
+      i++;
+      continue;
+    }
+    if (isLast) {
+      const rest = [cur, ...words.slice(i)].join(" ");
+      lines.push(truncate(rest, maxChars));
+      return lines;
+    }
+    lines.push(cur);
+    cur = "";
+  }
+  if (cur) lines.push(cur);
+  return lines;
 }

@@ -1731,7 +1731,7 @@ function itemTime(r: GrimmWorkflowItem): number {
 }
 
 function displayTitle(r: GrimmWorkflowItem): string {
-  return (r.run_title || r.summary || firstLine(r.input) || r.workflow_name || "Workflow").trim();
+  return (r.summary || r.run_title || firstLine(r.input) || r.workflow_name || "Workflow").trim();
 }
 
 function panelDetail(r: GrimmWorkflowItem): { cls: string; text: string } | null {

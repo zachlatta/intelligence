@@ -1362,10 +1362,12 @@ startForm?.addEventListener("submit", async (e) => {
   const button = $<HTMLButtonElement>("#start form .primary");
   if (button) button.disabled = true;
   try {
+    const sSummary = ($<HTMLInputElement>("#s-summary")?.value || "").trim();
     const payload: Record<string, unknown> = {
       workflowId: wf.id,
       input: runImages ? await runImages.prompt(input) : input,
     };
+    if (sSummary) payload.summary = sSummary;
     if (secrets.length > 0) payload.secrets = secrets;
     const res = await fetch("/api/workflow-runs", {
       method: "POST",

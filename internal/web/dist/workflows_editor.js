@@ -1103,10 +1103,13 @@ Otherwise write Zach a note in Markdown with …, ask him, and do what his reply
     if (button)
       button.disabled = true;
     try {
+      const sSummary = ($("#s-summary")?.value || "").trim();
       const payload = {
         workflowId: wf.id,
         input: runImages ? await runImages.prompt(input) : input
       };
+      if (sSummary)
+        payload.summary = sSummary;
       if (secrets.length > 0)
         payload.secrets = secrets;
       const res = await fetch("/api/workflow-runs", {

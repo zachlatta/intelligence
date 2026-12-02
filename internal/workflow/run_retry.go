@@ -121,7 +121,16 @@ func (e *Engine) retryRunLocked(ctx context.Context, tx pgx.Tx, account int64, f
 			return "", err
 		}
 	}
-	newID, err := e.startRunWithDepsTx(ctx, tx, account, failed.WorkflowID, failed.Input, host, explicitRepo, time.Time{}, nil)
+	var failedSummary string
+	if err := tx.QueryRow(ctx, `SELECT coalesce(
+		nullif(r.task_summary, ''),
+		(SELECT p.summary FROM workflow_proposals p WHERE p.started_run_id = r.id ORDER BY p.created_at DESC, p.id DESC LIMIT 1),
+		''
+	) FROM workflow_runs r WHERE r.id = $1`, failed.ID).Scan(&failedSummary); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return "", err
+	}
+	retryCtx := WithInitialSummary(ctx, normalizeProposalSummary(failedSummary))
+	newID, err := e.startRunWithDepsTx(retryCtx, tx, account, failed.WorkflowID, failed.Input, host, explicitRepo, time.Time{}, nil)
 	if err != nil {
 		return "", err
 	}

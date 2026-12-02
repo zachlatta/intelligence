@@ -104,12 +104,17 @@ type APIAttachment struct {
 // APIRunRequest is what an API-key caller sends to trigger a workflow run.
 type APIRunRequest struct {
 	Title          string          `json:"title,omitempty"`
+	Summary        string          `json:"summary,omitempty"`
 	Input          string          `json:"input"`
 	Attachments    []APIAttachment `json:"attachments,omitempty"`
 	IdempotencyKey string          `json:"idempotencyKey,omitempty"`
 }
 
+// MaxTaskSummaryLen is the maximum length (in Unicode runes) of workflow_runs.task_summary.
+const MaxTaskSummaryLen = 280
+
 type explicitTitleKey struct{}
+type initialSummaryKey struct{}
 
 func withExplicitTitle(ctx context.Context, title string) context.Context {
 	if title == "" {
@@ -121,6 +126,65 @@ func withExplicitTitle(ctx context.Context, title string) context.Context {
 func explicitTitleFrom(ctx context.Context) string {
 	t, _ := ctx.Value(explicitTitleKey{}).(string)
 	return t
+}
+
+// WithInitialSummary attaches an initial task_summary to ctx for newly created runs.
+func WithInitialSummary(ctx context.Context, summary string) context.Context {
+	if summary == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, initialSummaryKey{}, summary)
+}
+
+func initialSummaryFrom(ctx context.Context) string {
+	s, _ := ctx.Value(initialSummaryKey{}).(string)
+	return s
+}
+
+func hasDisallowedSummaryRune(s string) bool {
+	return strings.ContainsFunc(s, func(r rune) bool {
+		return unicode.IsControl(r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) || unicode.Is(unicode.Cf, r)
+	})
+}
+
+// CleanOptionalRunSummary validates an optional caller-supplied run summary (0 or 1–280 runes, single line).
+func CleanOptionalRunSummary(raw string) (string, error) {
+	summary := strings.TrimSpace(raw)
+	if summary == "" {
+		return "", nil
+	}
+	if utf8.RuneCountInString(summary) > MaxTaskSummaryLen || hasDisallowedSummaryRune(raw) {
+		return "", bad("summary must be one line of 1–%d characters", MaxTaskSummaryLen)
+	}
+	return summary, nil
+}
+
+// normalizeProposalSummary collapses a multi-line proposal summary into a single clean line
+// fitting within MaxTaskSummaryLen runes for workflow_runs.task_summary.
+func normalizeProposalSummary(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	prevSpace := true
+	for _, r := range raw {
+		if unicode.Is(unicode.Cf, r) {
+			continue
+		}
+		if unicode.IsControl(r) || unicode.IsSpace(r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		prevSpace = false
+	}
+	s := strings.TrimSpace(b.String())
+	if utf8.RuneCountInString(s) <= MaxTaskSummaryLen {
+		return s
+	}
+	runes := []rune(s)
+	return strings.TrimRightFunc(string(runes[:MaxTaskSummaryLen-1]), unicode.IsSpace) + "…"
 }
 
 func cleanAPITitle(raw string) (string, error) {
@@ -160,7 +224,7 @@ func cleanIdempotencyKey(key string) (string, error) {
 	return key, nil
 }
 
-func apiRequestHash(title, input string, atts []APIAttachment) string {
+func apiRequestHash(title, summary, input string, atts []APIAttachment) string {
 	h := sha256.New()
 	_, _ = h.Write([]byte(input))
 	_, _ = h.Write([]byte{0})
@@ -174,6 +238,12 @@ func apiRequestHash(title, input string, atts []APIAttachment) string {
 		_, _ = h.Write([]byte("title"))
 		_, _ = h.Write([]byte{0})
 		_, _ = h.Write([]byte(title))
+		_, _ = h.Write([]byte{0})
+	}
+	if summary != "" {
+		_, _ = h.Write([]byte("summary"))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(summary))
 		_, _ = h.Write([]byte{0})
 	}
 	return hex.EncodeToString(h.Sum(nil))
@@ -225,6 +295,10 @@ func (e *Engine) StartAPIRun(ctx context.Context, account int64, workflowID, key
 	if err != nil {
 		return APIRunResult{}, err
 	}
+	summary, err := CleanOptionalRunSummary(req.Summary)
+	if err != nil {
+		return APIRunResult{}, err
+	}
 	idemKey, err := cleanIdempotencyKey(req.IdempotencyKey)
 	if err != nil {
 		return APIRunResult{}, err
@@ -256,7 +330,7 @@ func (e *Engine) StartAPIRun(ctx context.Context, account int64, workflowID, key
 	}
 	reqHash := ""
 	if idemKey != "" {
-		reqHash = apiRequestHash(title, req.Input, req.Attachments)
+		reqHash = apiRequestHash(title, summary, req.Input, req.Attachments)
 		var existingID, existingHash string
 		if qerr := e.p.QueryRow(ctx, `SELECT id::text, idempotency_hash FROM workflow_runs
 			WHERE workflow_id = $1 AND idempotency_key = $2`, workflowID, idemKey).Scan(&existingID, &existingHash); qerr == nil {
@@ -306,7 +380,7 @@ func (e *Engine) StartAPIRun(ctx context.Context, account int64, workflowID, key
 		if err != nil {
 			return err
 		}
-		runID, err := e.StartRunTx(withExplicitTitle(ctx, title), tx, account, workflowID, fullInput, time.Time{})
+		runID, err := e.StartRunTx(WithInitialSummary(withExplicitTitle(ctx, title), summary), tx, account, workflowID, fullInput, time.Time{})
 		if err != nil {
 			return err
 		}

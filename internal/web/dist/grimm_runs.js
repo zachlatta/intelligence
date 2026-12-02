@@ -1712,7 +1712,7 @@ ${nextInput}` : nextInput;
     return Number.isFinite(ms) ? ms : 0;
   }
   function displayTitle(r) {
-    return (r.run_title || r.summary || firstLine(r.input) || r.workflow_name || "Workflow").trim();
+    return (r.summary || r.run_title || firstLine(r.input) || r.workflow_name || "Workflow").trim();
   }
   function panelDetail(r) {
     if (r.run_id) {

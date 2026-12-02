@@ -12,12 +12,14 @@ import {
   edgePath,
   filterToSession,
   layout,
+  nodeSummary,
   pathOf,
   rowsOf,
   stateLabel,
   stepText,
   truncate,
   urgency,
+  wrapLines,
   type DagGraph,
   type DagNode,
   type Layout,
@@ -218,16 +220,26 @@ export function mountDag(container: HTMLElement, opts: DagOptions = {}): DagCont
     el.setAttribute("tabindex", "0");
     el.setAttribute("role", "button");
     const st = stepText(n);
-    el.setAttribute("aria-label", `${stateLabel(n)}: ${n.title}${n.workflowName ? ", " + n.workflowName : ""}${n.host ? ", on " + n.host : ""}${st ? ", " + st : ""}`);
+    const labelText = nodeSummary(n);
+    el.setAttribute("aria-label", `${stateLabel(n)}: ${labelText}${n.workflowName ? ", " + n.workflowName : ""}${n.host ? ", on " + n.host : ""}${st ? ", " + st : ""}`);
     el.setAttribute("style", `transform: translate(${p.x}px, ${p.y}px)`);
     const w = p.w, h = p.h;
     el.append(svg("rect", { class: "dag-card", x: 0, y: 0, width: w, height: h, rx: 10 }));
     el.append(svg("rect", { class: "dag-bar", x: 0, y: 10, width: 3.5, height: h - 20, rx: 1.75 }));
-    el.append(svg("title", {}, `${stateLabel(n)} · ${n.title}`));
+    el.append(svg("title", {}, `${stateLabel(n)} · ${labelText}`));
+    const appendWrappedText = (cls: string, x: number, y: number, lineHeight: number, lines: string[]): void => {
+      const txt = svg("text", { class: cls, x, y });
+      lines.forEach((line, idx) => {
+        const attrs: Record<string, string | number> = { x };
+        if (idx > 0) attrs.dy = lineHeight;
+        txt.append(svg("tspan", attrs, line));
+      });
+      el.append(txt);
+    };
     if (n.ghost) {
       el.append(svg("circle", { class: "dag-dot", cx: 16, cy: 19, r: 3.5 }));
       el.append(svg("text", { class: "dag-state", x: 26, y: 23 }, `${n.kind === "proposal" ? "Proposal" : "Upstream"} · ${stateLabel(n)}`));
-      el.append(svg("text", { class: "dag-title dag-title-sm", x: 14, y: 41 }, truncate(n.title, 34)));
+      appendWrappedText("dag-title dag-title-sm", 14, 40, 15, wrapLines(labelText, 36, 2));
       return;
     }
     el.append(svg("circle", { class: "dag-dot", cx: 16, cy: 19, r: 4 }));
@@ -240,9 +252,9 @@ export function mountDag(container: HTMLElement, opts: DagOptions = {}): DagCont
       hb.append(svg("text", { x: w - 10 - bw / 2, y: 23, "text-anchor": "middle" }, label));
       el.append(hb);
     }
-    el.append(svg("text", { class: "dag-title", x: 14, y: 46 }, truncate(n.title, 31)));
+    appendWrappedText("dag-title", 14, 44, 16, wrapLines(labelText, 34, 3));
     const sub = [n.workflowName, st].filter(Boolean).join(" · ");
-    el.append(svg("text", { class: "dag-sub", x: 14, y: 64 }, truncate(sub, 40)));
+    el.append(svg("text", { class: "dag-sub", x: 14, y: 94 }, truncate(sub, 42)));
     const segs = n.stepCount;
     if (segs > 0) {
       const bar = svg("g", { class: "dag-steps" });
@@ -251,7 +263,7 @@ export function mountDag(container: HTMLElement, opts: DagOptions = {}): DagCont
       const at = n.kind === "run" && ["running", "ask", "signoff", "secret", "stalled"].includes(n.state) ? n.step : -1;
       for (let i = 0; i < segs; i++) {
         const cls = i < at ? "done" : i === at ? "now" : "todo";
-        bar.append(svg("rect", { class: cls, x: 14 + i * (sw + gap), y: 74, width: Math.max(1, sw), height: 4, rx: 2 }));
+        bar.append(svg("rect", { class: cls, x: 14 + i * (sw + gap), y: 102, width: Math.max(1, sw), height: 4, rx: 2 }));
       }
       el.append(bar);
     }
@@ -344,7 +356,7 @@ export function mountDag(container: HTMLElement, opts: DagOptions = {}): DagCont
     const n = g.nodes.get(k);
     if (!n) return "";
     const meta = STATE_META[n.state];
-    return `<li><button type="button" class="dag-rel tone-${meta.tone}" data-dag-select="${esc(k)}"><i aria-hidden="true"></i><span class="dag-rel-title">${esc(truncate(n.title, 60))}</span><span class="dag-rel-meta">${esc(stateLabel(n))}${edgeState ? ` · <span class="dag-edge-chip e-${esc(edgeState)}">${esc(edgeState)}</span>` : ""}${cond === "on_any_finish" ? " · any finish" : ""}</span></button></li>`;
+    return `<li><button type="button" class="dag-rel tone-${meta.tone}" data-dag-select="${esc(k)}"><i aria-hidden="true"></i><span class="dag-rel-title">${esc(truncate(nodeSummary(n), 80))}</span><span class="dag-rel-meta">${esc(stateLabel(n))}${edgeState ? ` · <span class="dag-edge-chip e-${esc(edgeState)}">${esc(edgeState)}</span>` : ""}${cond === "on_any_finish" ? " · any finish" : ""}</span></button></li>`;
   };
   const renderDetail = (): void => {
     const n = selectedKey ? g.nodes.get(selectedKey) : undefined;
@@ -363,18 +375,22 @@ export function mountDag(container: HTMLElement, opts: DagOptions = {}): DagCont
       if (s.session_id === opts.currentSession) continue;
       actions.push({ label: `Open in Grimm · ${truncate(s.title || "session", 24)}`, href: `/grimm/${encodeURIComponent(s.session_id)}` });
     }
+    const fullSummary = n.summary.trim();
+    const titleText = n.title.trim() || fullSummary || "Untitled";
+    const showSeparateSummary = !!fullSummary && fullSummary !== titleText;
     const lines: string[] = [];
     if (n.state === "queued" && n.queueReason) lines.push(`<p class="dag-d-line"><b>Why queued</b> ${esc(n.queueReason)}</p>`);
     if (n.activity) lines.push(`<p class="dag-d-line"><b>Now</b> ${esc(truncate(n.activity, 220))}</p>`);
     if (["ask", "signoff", "secret"].includes(n.state) && n.note) lines.push(`<blockquote class="dag-d-note">${esc(truncate(n.note, 360))}</blockquote>`);
-    if (n.kind === "proposal" && n.note && n.note.trim() !== n.title.trim()) lines.push(`<blockquote class="dag-d-note">${esc(truncate(n.note, 280))}</blockquote>`);
+    if (n.kind === "proposal" && n.note && n.note.trim() !== titleText && n.note.trim() !== fullSummary) lines.push(`<blockquote class="dag-d-note">${esc(truncate(n.note, 280))}</blockquote>`);
     if (n.error) lines.push(`<p class="dag-d-line dag-d-error">${esc(truncate(n.error, 220))}</p>`);
     detail.innerHTML = `
       <div class="dag-d-head">
         <span class="dag-badge tone-${meta.tone}"><i aria-hidden="true"></i>${esc(stateLabel(n))}</span>
         <button type="button" class="dag-btn dag-d-close" data-dag-close aria-label="Close details" title="Close (Esc)">×</button>
       </div>
-      <h3 class="dag-d-title">${esc(n.title)}</h3>
+      <h3 class="dag-d-title"${fullSummary && !showSeparateSummary ? " data-dag-summary" : ""}>${esc(titleText)}</h3>
+      ${showSeparateSummary ? `<p class="dag-d-summary" data-dag-summary>${esc(fullSummary)}</p>` : ""}
       <p class="dag-d-meta">${[n.workflowName && esc(n.workflowName), n.host && `<code>${esc(n.host)}</code>`, n.repo && `<code title="${esc(n.repo)}">${esc(n.repo.replace(/\/+$/, "").split("/").pop() || "")}</code>`, n.kind === "proposal" ? "proposal" : ""].filter(Boolean).join(" · ")}</p>
       ${st ? `<p class="dag-d-step">${esc(st)}</p>` : ""}
       ${lines.join("")}

@@ -9,11 +9,13 @@ import {
   filterToSession,
   layers,
   layout,
+  nodeSummary,
   pathOf,
   reach,
   rowsOf,
   stateLabel,
   stepText,
+  wrapLines,
   NODE_W,
 } from "./workflow_dag/model.ts";
 import { mountDag, primaryAction } from "./workflow_dag/view.ts";
@@ -365,5 +367,58 @@ describe("workflow_dag view", () => {
       expect(el.querySelector(".dag-live-text")?.textContent).toBe("Could not refresh: timeout");
       expect(el.querySelectorAll(".dag-node").length).toBe(1);
     } finally { ctl.destroy(); await dom.cleanup(); }
+  });
+
+  test("wrapLines wraps long summaries into 2–3 readable lines with ellipsis on overflow", () => {
+    expect(NODES_SQL).toContain("summary");
+    expect(wrapLines("Short title", 34, 3)).toEqual(["Short title"]);
+    const wrapped = wrapLines(
+      "Propagate proposal summaries onto workflow runs and render wrapped multi-line cards on the workflow map",
+      34,
+      3,
+    );
+    expect(wrapped.length).toBe(3);
+    for (const line of wrapped) expect(line.length <= 34).toBe(true);
+    expect(wrapped[0]).toBe("Propagate proposal summaries onto");
+    expect(wrapped[2]?.endsWith("…")).toBe(true);
+    // Single overly long token splits cleanly without hanging
+    const longToken = wrapLines("a".repeat(80), 34, 2);
+    expect(longToken.length).toBe(2);
+    expect(longToken[0]?.length).toBe(34);
+    expect((longToken[1]?.length ?? 99) <= 34).toBe(true);
+    expect(longToken[1]?.endsWith("…")).toBe(true);
+  });
+
+  test("DAG node cards wrap multi-line summaries and detail drawer shows the full summary", async () => {
+    const longSummary = "Propagate proposal summaries onto workflow runs, preserve them on retry, and render readable multi-line cards on the DAG map";
+    const h = await harness([
+      node("a", "running", { title: longSummary, summary: longSummary }),
+      node("b", "queued", { title: "Raw fallback prefix...", summary: "Clear summary that overrides raw fallback title" }),
+    ], [edge("a", "b")]);
+    try {
+      const aNode = h.el.querySelector('.dag-node[data-key="run:a"]');
+      const tspans = [...(aNode?.querySelectorAll(".dag-title tspan") || [])].map((t) => t.textContent || "");
+      expect(tspans.length).toBe(3);
+      expect(tspans.join(" ").length).toBeGreaterThan(50);
+      expect(tspans[2]?.endsWith("…")).toBe(true);
+
+      // Selecting node a shows the full untruncated summary in the drawer
+      click(aNode?.querySelector(".dag-card") || null);
+      const detail = h.el.querySelector(".dag-detail") as HTMLElement;
+      expect(detail.hidden).toBe(false);
+      expect(detail.querySelector("[data-dag-summary]")?.textContent).toBe(longSummary);
+      expect(detail.querySelector(".dag-d-summary")).toBe(null); // not duplicated when title === summary
+
+      // Selecting node b (distinct title & summary) renders the summary on the card and prominently in the drawer
+      const bNode = h.el.querySelector('.dag-node[data-key="run:b"]');
+      const bLines = [...(bNode?.querySelectorAll(".dag-title tspan") || [])].map((t) => t.textContent || "").join(" ");
+      expect(bLines).toContain("Clear summary that overrides");
+      expect(bLines).not.toContain("Raw fallback prefix");
+      expect(nodeSummary(h.ctl.graph().nodes.get("run:b")!)).toBe("Clear summary that overrides raw fallback title");
+
+      click(bNode?.querySelector(".dag-card") || null);
+      expect(detail.querySelector(".dag-d-title")?.textContent).toBe("Raw fallback prefix...");
+      expect(detail.querySelector(".dag-d-summary")?.textContent).toBe("Clear summary that overrides raw fallback title");
+    } finally { await h.cleanup(); }
   });
 });

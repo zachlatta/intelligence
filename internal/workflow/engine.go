@@ -8,7 +8,6 @@ import (
 	"regexp"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -830,6 +829,14 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 		if title == "" {
 			title = taskName(input)
 		}
+		initialSummary := initialSummaryFrom(ctx)
+		if initialSummary != "" {
+			cleaned, err := CleanOptionalRunSummary(initialSummary)
+			if err != nil {
+				return err
+			}
+			initialSummary = cleaned
+		}
 		priority := d.EffectivePriority()
 		answerExpected := apiActorFrom(ctx).KeyID == "" && (d.Trigger == TriggerEmail || d.Trigger == TriggerVoiceMemo)
 
@@ -852,11 +859,11 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 				return err
 			}
 			now := e.Now()
-			if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, queue_reason, created_at, updated_at,
+			if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, task_summary, input, status, queue_reason, created_at, updated_at,
 				repo, requested_repo, project_selected, estimated_memory_bytes, queued_at_creation, requested_at, answer_expected, priority, host_chosen, host_auto,
 				estimated_memory_source)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, '', $8, $8, $9, $10, $11, $12, false, $13, $14, $15, $16, $17, $18) RETURNING id::text`,
-				account, workflowID, version, host, title, input, WaitingDependency, now, repo, explicitRepo, selected, estimate.Bytes, requestedAt, answerExpected, priority, hostChosen, auto,
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '', $9, $9, $10, $11, $12, $13, false, $14, $15, $16, $17, $18, $19) RETURNING id::text`,
+				account, workflowID, version, host, title, initialSummary, input, WaitingDependency, now, repo, explicitRepo, selected, estimate.Bytes, requestedAt, answerExpected, priority, hostChosen, auto,
 				estimate.Source).Scan(&id); err != nil {
 				return err
 			}
@@ -984,10 +991,10 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 		} else if admitReason == "" {
 			admitReason = "normal"
 		}
-		if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, queue_reason, admission_reason, created_at, updated_at,
+		if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, task_summary, input, status, queue_reason, admission_reason, created_at, updated_at,
 			repo, requested_repo, project_selected, estimated_memory_bytes, queued_at_creation, requested_at, answer_expected, priority, host_chosen, host_auto,
 			estimated_memory_source)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21) RETURNING id::text`, account, workflowID, version, host, title, input,
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22) RETURNING id::text`, account, workflowID, version, host, title, initialSummary, input,
 			status, why, admitReason, e.Now(), repo, explicitRepo, selected, estimate.Bytes, why != "", requestedAt, answerExpected, priority, hostChosen, auto, estimate.Source).Scan(&id); err != nil { // now, holding the lock: the queue's order is the order decided
 			return err
 		}
@@ -1398,10 +1405,8 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 	// can be backfilled without restarting agents or advancing a step.
 	if m.Move == "summarize" {
 		summary := strings.TrimSpace(m.Summary)
-		if summary == "" || utf8.RuneCountInString(summary) > 80 || strings.ContainsFunc(m.Summary, func(r rune) bool {
-			return unicode.IsControl(r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) || unicode.Is(unicode.Cf, r)
-		}) {
-			return "", bad("a task summary must be one line of 1–80 characters")
+		if summary == "" || utf8.RuneCountInString(summary) > MaxTaskSummaryLen || hasDisallowedSummaryRune(m.Summary) {
+			return "", bad("a task summary must be one line of 1–%d characters", MaxTaskSummaryLen)
 		}
 		if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET task_summary = $2, updated_at = $3 WHERE id = $1", r.ID, summary, e.Now()); err != nil {
 			return "", err

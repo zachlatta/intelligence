@@ -1,6 +1,7 @@
 package web
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -20,7 +21,7 @@ func TestRunSummaryIsStoredThroughTheAPIAndDisplayed(t *testing.T) {
 	if page := get(t, h, "/workflows", nil).Body.String(); !strings.Contains(page, before["title"].(string)) {
 		t.Fatal("missing fallback title")
 	}
-	for _, invalid := range []string{"", " \n ", "two\nlines", "two\u2028lines", "two\u2029paragraphs", "hidden\u200btext", "spoof\u202etext", strings.Repeat("x", 81)} {
+	for _, invalid := range []string{"", " \n ", "two\nlines", "two\u2028lines", "two\u2029paragraphs", "hidden\u200btext", "spoof\u202etext", strings.Repeat("x", workflow.MaxTaskSummaryLen+1)} {
 		if code, msg := move(t, h, key, run, map[string]string{"move": "summarize", "summary": invalid}); code != http.StatusBadRequest {
 			t.Fatalf("invalid summary: %d %s", code, msg)
 		}
@@ -131,5 +132,183 @@ func TestRunSummaryHeadingRefresh(t *testing.T) {
 	}
 	if !strings.Contains(string(workflowsRunJS), "document.title = next.title") {
 		t.Fatal("refresh must also update the document title")
+	}
+}
+
+func TestProposalApprovalAndRetryPropagateRunSummary(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	h := newServer(t, d, d.Owner, "v")
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	wfID := createWorkflow(t, h, workflow.Starting)
+	bearer := func(k string) map[string]string { return map[string]string{"Authorization": "Bearer " + k} }
+
+	// 1. Propose a run with a multi-line descriptive summary (> 80 chars, <= 280 chars).
+	propBody, _ := json.Marshal(map[string]any{
+		"operation":  "run",
+		"workflowId": wfID,
+		"summary":    "Add readable multi-line summaries to workflow runs and DAG cards\nso users never see truncated prompt prefixes",
+		"input":      "Repo: /w/app\nVery long raw prompt prefix that should not shadow the readable proposal summary on /workflows or the DAG map.",
+	})
+	rec := call(t, anon(h), http.MethodPost, "/api/workflow-proposals", string(propBody), bearer(key))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/workflow-proposals = %d %s", rec.Code, rec.Body)
+	}
+	var propResp struct{ ID string }
+	if err := json.Unmarshal(rec.Body.Bytes(), &propResp); err != nil {
+		t.Fatal(err)
+	}
+	// Approve proposal -> run should immediately carry the normalized summary.
+	rec = call(t, h, http.MethodPost, "/api/workflow-proposals/"+propResp.ID+"/approve", `{}`, sameOriginFetch)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("approve proposal = %d %s", rec.Code, rec.Body)
+	}
+	code, srRes := sqlPost(t, h, q("SELECT started_run_id::text FROM workflow_proposals WHERE id = '"+propResp.ID+"'"))
+	if code != http.StatusOK || len(srRes.Rows) != 1 || srRes.Rows[0][0] == nil {
+		t.Fatalf("started_run_id lookup = %d %+v", code, srRes)
+	}
+	startedRunID := srRes.Rows[0][0].(string)
+	wantSummary := "Add readable multi-line summaries to workflow runs and DAG cards so users never see truncated prompt prefixes"
+	code, res := sqlPost(t, h, q("SELECT task_summary FROM workflow_runs WHERE id = '"+startedRunID+"'"))
+	if code != http.StatusOK || len(res.Rows) != 1 || res.Rows[0][0] != wantSummary {
+		t.Fatalf("approved run task_summary = %d %+v, want %q", code, res, wantSummary)
+	}
+	code, gRes := sqlPost(t, h, q("SELECT title, summary FROM workflow_graph_nodes WHERE kind = 'run' AND id = '"+startedRunID+"'"))
+	if code != http.StatusOK || len(gRes.Rows) != 1 || gRes.Rows[0][0] != wantSummary || gRes.Rows[0][1] != wantSummary {
+		t.Fatalf("workflow_graph_nodes = %d %+v, want %q", code, gRes, wantSummary)
+	}
+	for _, path := range []string{"/workflows", "/workflow-runs/" + startedRunID} {
+		if page := get(t, h, path, nil).Body.String(); !strings.Contains(page, wantSummary) {
+			t.Errorf("%s missing propagated proposal summary", path)
+		}
+	}
+
+	// 2. Propose a dependent run and approve it -> immediately has summary while waiting_dependency.
+	depSummary := "Deploy updated workflow summary UI after upstream build passes"
+	depBody, _ := json.Marshal(map[string]any{
+		"operation":  "run",
+		"workflowId": wfID,
+		"summary":    depSummary,
+		"input":      "Raw downstream prompt prefix...",
+		"dependsOn":  []string{startedRunID},
+	})
+	rec = call(t, anon(h), http.MethodPost, "/api/workflow-proposals", string(depBody), bearer(key))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST dependent proposal = %d %s", rec.Code, rec.Body)
+	}
+	var depProp struct{ ID string }
+	_ = json.Unmarshal(rec.Body.Bytes(), &depProp)
+	rec = call(t, h, http.MethodPost, "/api/workflow-proposals/"+depProp.ID+"/approve", `{}`, sameOriginFetch)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("approve dependent proposal = %d %s", rec.Code, rec.Body)
+	}
+	code, depSR := sqlPost(t, h, q("SELECT started_run_id::text FROM workflow_proposals WHERE id = '"+depProp.ID+"'"))
+	if code != http.StatusOK || len(depSR.Rows) != 1 || depSR.Rows[0][0] == nil {
+		t.Fatalf("dependent started_run_id lookup = %d %+v", code, depSR)
+	}
+	depRunID := depSR.Rows[0][0].(string)
+	code, depRes := sqlPost(t, h, q("SELECT status, task_summary FROM workflow_runs WHERE id = '"+depRunID+"'"))
+	if code != http.StatusOK || len(depRes.Rows) != 1 || depRes.Rows[0][0] != "waiting_dependency" || depRes.Rows[0][1] != depSummary {
+		t.Fatalf("dependent run = %d %+v, want waiting_dependency + %q", code, depRes, depSummary)
+	}
+	code, depTarget := sqlPost(t, h, q("SELECT target_title FROM workflow_run_dependency_status WHERE run_id = '"+depRunID+"'"))
+	if code != http.StatusOK || len(depTarget.Rows) != 1 || depTarget.Rows[0][0] != wantSummary {
+		t.Fatalf("dependency target_title = %d %+v, want %q", code, depTarget, wantSummary)
+	}
+
+	// 3. Fail the first run and retry it -> retried run must preserve task_summary.
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET status = 'failed', error = 'transient error' WHERE id = $1`, startedRunID); err != nil {
+		t.Fatal(err)
+	}
+	rec = call(t, h, http.MethodPost, "/api/workflow-runs/"+startedRunID+"/retry", `{}`, sameOriginFetch)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("retry run = %d %s", rec.Code, rec.Body)
+	}
+	var retryResp struct{ ID string }
+	if err := json.Unmarshal(rec.Body.Bytes(), &retryResp); err != nil || retryResp.ID == "" {
+		t.Fatalf("retry response = %s (%v)", rec.Body.String(), err)
+	}
+	code, retryRes := sqlPost(t, h, q("SELECT task_summary FROM workflow_runs WHERE id = '"+retryResp.ID+"'"))
+	if code != http.StatusOK || len(retryRes.Rows) != 1 || retryRes.Rows[0][0] != wantSummary {
+		t.Fatalf("retried run task_summary = %d %+v, want %q", code, retryRes, wantSummary)
+	}
+}
+
+func TestRunCreationAcceptsOptionalSummary(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	sendReport(t, h, wfReport())
+	def := workflow.Starting
+	def.APITrigger = true
+	wfID := createWorkflow(t, h, def)
+
+	// Browser POST /api/workflow-runs with invalid summary -> 400.
+	badBody, _ := json.Marshal(map[string]any{
+		"workflowId": wfID,
+		"input":      "Run with bad summary",
+		"summary":    "line 1\nline 2",
+	})
+	if rec := call(t, h, http.MethodPost, "/api/workflow-runs", string(badBody), sameOriginFetch); rec.Code != http.StatusBadRequest {
+		t.Fatalf("browser POST invalid summary = %d %s, want 400", rec.Code, rec.Body)
+	}
+
+	// Browser POST /api/workflow-runs with valid summary -> persisted immediately.
+	const browserSummary = "Audit billing webhook retries and add idempotency tests"
+	okBody, _ := json.Marshal(map[string]any{
+		"workflowId": wfID,
+		"input":      "Raw task prompt that starts with boilerplate...",
+		"summary":    browserSummary,
+	})
+	rec := call(t, h, http.MethodPost, "/api/workflow-runs", string(okBody), sameOriginFetch)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("browser POST with summary = %d %s", rec.Code, rec.Body)
+	}
+	var created struct{ ID string }
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+	code, res := sqlPost(t, h, q("SELECT task_summary FROM workflow_runs WHERE id = '"+created.ID+"'"))
+	if code != http.StatusOK || len(res.Rows) != 1 || res.Rows[0][0] != browserSummary {
+		t.Fatalf("browser run task_summary = %d %+v, want %q", code, res, browserSummary)
+	}
+
+	// External API POST /api/workflow-api/runs with optional summary.
+	bearer := func(k string) map[string]string { return map[string]string{"Authorization": "Bearer " + k} }
+	keyRec := call(t, h, http.MethodPost, "/api/workflows/"+wfID+"/api-keys", `{"name":"summary-test"}`, sameOriginFetch)
+	if keyRec.Code != http.StatusCreated {
+		t.Fatalf("create api key = %d %s", keyRec.Code, keyRec.Body)
+	}
+	var apiKey struct{ Key string }
+	_ = json.Unmarshal(keyRec.Body.Bytes(), &apiKey)
+
+	const apiSummary = "Generate weekly invoice digest for finance review"
+	apiBody, _ := json.Marshal(map[string]any{
+		"input":          "Raw API trigger input payload",
+		"summary":        apiSummary,
+		"idempotencyKey": "sum-idem-1",
+	})
+	apiRec := call(t, anon(h), http.MethodPost, "/api/workflow-api/runs", string(apiBody), bearer(apiKey.Key))
+	if apiRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/workflow-api/runs = %d %s", apiRec.Code, apiRec.Body)
+	}
+	var apiResp struct {
+		ID          string `json:"id"`
+		Title       string `json:"title"`
+		TaskSummary string `json:"taskSummary"`
+	}
+	if err := json.Unmarshal(apiRec.Body.Bytes(), &apiResp); err != nil {
+		t.Fatal(err)
+	}
+	if apiResp.TaskSummary != apiSummary || apiResp.Title != apiSummary {
+		t.Fatalf("API run response = %+v, want summary %q", apiResp, apiSummary)
+	}
+
+	// Same idempotency key with different summary -> 409 Conflict.
+	conflictBody, _ := json.Marshal(map[string]any{
+		"input":          "Raw API trigger input payload",
+		"summary":        "Different summary for same idempotency key",
+		"idempotencyKey": "sum-idem-1",
+	})
+	if conflictRec := call(t, anon(h), http.MethodPost, "/api/workflow-api/runs", string(conflictBody), bearer(apiKey.Key)); conflictRec.Code != http.StatusConflict {
+		t.Fatalf("conflicting summary idempotency = %d %s, want 409", conflictRec.Code, conflictRec.Body)
 	}
 }

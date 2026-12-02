@@ -99,17 +99,17 @@ func TestWorkflowMapBrowser(t *testing.T) {
 	}
 
 	// A chain this Grimm session drives: migrate -> backfill -> ship, and docs on any finish.
-	migrate := run("Migrate billing schema to v2", workflow.Running, "host-1", 2, 48, "")
-	backfill := run("Backfill invoice totals", workflow.WaitingDependency, "host-1", 0, 40, "")
+	migrate := run("Migrate billing schema to v2 with zero-downtime dual writes and rollback checks", workflow.Running, "host-1", 2, 48, "")
+	backfill := run("Backfill historical invoice totals across active accounts before enabling v2 reads", workflow.WaitingDependency, "host-1", 0, 40, "")
 	runDep(backfill, migrate, "on_success")
-	ship := proposal("Ship billing v2 behind a flag", 35)
+	ship := proposal("Ship billing v2 behind a gradual rollout flag with latency alerts", 35)
 	propDep(ship, backfill, "", "on_success")
-	docs := proposal("Update the billing API docs", 30)
+	docs := proposal("Update the billing API docs and webhook examples for v2", 30)
 	propDep(docs, migrate, "", "on_any_finish")
 	// Fan-in: a release waits on a sign-off and a finished key rotation.
-	audit := run("Audit auth token lifetimes", workflow.Waiting, "host-2", 3, 70, "Review the token audit and sign off before the release goes out.")
-	rotate := run("Rotate the signing keys", workflow.Succeeded, "host-2", 4, 90, "")
-	release := run("Cut release 4.2", workflow.WaitingDependency, "host-2", 0, 25, "")
+	audit := run("Audit auth token lifetimes and verify refresh rotation before release", workflow.Waiting, "host-2", 3, 70, "Review the token audit and sign off before the release goes out.")
+	rotate := run("Rotate the production signing keys", workflow.Succeeded, "host-2", 4, 90, "")
+	release := run("Cut release 4.2 and publish verified checksums", workflow.WaitingDependency, "host-2", 0, 25, "")
 	runDep(release, audit, "on_success")
 	runDep(release, rotate, "on_success")
 	// Blocked: its upstream failed.

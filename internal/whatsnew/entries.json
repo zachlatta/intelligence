@@ -1,5 +1,13 @@
 [
   {
+    "id": "workflow-run-summaries",
+    "released": "2026-12-01",
+    "title": "Readable summaries on workflow runs and the map",
+    "summary": "Workflow runs now carry clear summaries (up to 280 characters) from the moment they are created: approving a run proposal copies its summary immediately, retries keep it, and both the browser run modal and the workflow API accept an optional summary. On the Workflows page and the Grimm workflow map, each DAG card wraps up to three readable lines instead of cutting off at 31 characters, clicking a node shows the full summary in the detail drawer, and Grimm's workflows panel prefers the summary over raw prompt prefixes.",
+    "media": "workflow-run-summaries.png",
+    "mediaAlt": "A local Workflows page with throwaway data showing the live Workflow map and In progress list: DAG cards display multi-line wrapped summaries such as Migrate billing schema to v2 with zero-downtime dual writes and rollback checks, Backfill historical invoice totals across active accounts before enabling v2 reads, and Ship billing v2 behind a gradual rollout flag with latency alerts, while the right-hand detail drawer shows the full summary, step progress, current activity, and downstream dependencies."
+  },
+  {
     "id": "devbox-propose-by-hand",
     "released": "2026-12-01",
     "title": "Propose a burst devbox yourself",

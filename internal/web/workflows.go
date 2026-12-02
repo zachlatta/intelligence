@@ -183,7 +183,7 @@ func (a *app) deleteWorkflow(v viewer) http.HandlerFunc {
 	}
 }
 
-// startRun: POST /api/workflow-runs {"workflowId", "input", "host", "repo", "dependsOn", "dependencyCondition", "secrets"}:
+// startRun: POST /api/workflow-runs {"workflowId", "input", "summary", "host", "repo", "dependsOn", "dependencyCondition", "secrets"}:
 // on host, one of the account's, or with none, on the host the workflow names.
 func (a *app) startRun(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -191,6 +191,7 @@ func (a *app) startRun(v viewer) http.HandlerFunc {
 		var req struct {
 			WorkflowID          string                            `json:"workflowId"`
 			Input               string                            `json:"input"`
+			Summary             string                            `json:"summary,omitempty"`
 			Host                string                            `json:"host"`
 			Repo                string                            `json:"repo,omitempty"`
 			DependsOn           []string                          `json:"dependsOn,omitempty"`
@@ -200,7 +201,13 @@ func (a *app) startRun(v viewer) http.HandlerFunc {
 		if !decodeJSON(w, r, &req) {
 			return
 		}
-		id, err := a.wf.StartRunWithSecrets(r.Context(), v.acct.ID, v.acct.Username, req.WorkflowID, req.Input, strings.TrimSpace(req.Host), strings.TrimSpace(req.Repo), req.DependsOn, strings.TrimSpace(req.DependencyCondition), req.Secrets)
+		summary, err := workflow.CleanOptionalRunSummary(req.Summary)
+		if err != nil {
+			workflowError(w, err)
+			return
+		}
+		ctx := workflow.WithInitialSummary(r.Context(), summary)
+		id, err := a.wf.StartRunWithSecrets(ctx, v.acct.ID, v.acct.Username, req.WorkflowID, req.Input, strings.TrimSpace(req.Host), strings.TrimSpace(req.Repo), req.DependsOn, strings.TrimSpace(req.DependencyCondition), req.Secrets)
 		if err != nil {
 			workflowError(w, err)
 			return
