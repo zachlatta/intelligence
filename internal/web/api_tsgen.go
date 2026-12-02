@@ -80,6 +80,12 @@ var apiTypeRegistry = []tsNamedType{
 	{tsName: "ApproveDevboxProposalRequest", goType: reflect.TypeFor[approveDevboxProposalRequest]()},
 	{tsName: "ApproveDevboxProposalResponse", goType: reflect.TypeFor[approveDevboxProposalResponse]()},
 
+	// Devbox monitoring (/hosts#devboxes): GET /api/devboxes and its stream
+	{tsName: "DevboxesPayload", goType: reflect.TypeFor[devboxesPayload]()},
+	{tsName: "DevboxView", goType: reflect.TypeFor[devboxView]()},
+	{tsName: "DevboxEventView", goType: reflect.TypeFor[devboxEventView]()},
+	{tsName: "DevboxRunView", goType: reflect.TypeFor[devboxRunView]()},
+
 	// Grimm SSE event payloads
 	{tsName: "GrimmThreadDelta", goType: reflect.TypeFor[grimmThreadDelta]()},
 	{tsName: "GrimmStreamStateEvent", goType: reflect.TypeFor[grimmStreamStateEvent]()},
@@ -113,6 +119,13 @@ var apiSSEStreams = []tsSSEStreamSpec{
 		variants: []tsSSEVariant{
 			{eventName: "worker", dataType: "GrimmWorker"},
 			{eventName: "entries", dataType: "GrimmWorkerStreamEntriesEvent"},
+		},
+	},
+	{
+		unionName: "DevboxesSSEEvent",
+		mapName:   "DevboxesSSEEventMap",
+		variants: []tsSSEVariant{
+			{eventName: "devboxes", dataType: "DevboxesPayload"},
 		},
 	},
 }

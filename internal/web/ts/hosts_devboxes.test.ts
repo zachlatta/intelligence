@@ -1,0 +1,207 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { installDom, type DomEnv } from "./testutil/dom.ts";
+import { FakeEventSource } from "./testutil/grimm.ts";
+import { durationText, mountDevboxes, type DevboxesController } from "./hosts/devboxes.ts";
+import type { DevboxesPayload, DevboxView } from "./api/types.gen.ts";
+
+// hosts/devboxes.ts renders the Devboxes section of /hosts from GET /api/devboxes/stream's
+// `event: devboxes` and keeps its countdowns moving between events.
+
+const NOW = Date.parse("2026-12-02T21:00:00Z");
+const PAGE = `<body><main>
+  <section class="devboxes card" id="devboxes" data-devboxes-configured="true" hidden>
+    <div class="card-head"><h2>Devboxes</h2><span class="dbx-month" data-dbx-month></span></div>
+    <div class="dbx-list" data-dbx-list><p class="dbx-empty">Connecting…</p></div>
+  </section></main></body>`;
+
+function iso(offsetMin: number): string {
+  return new Date(NOW + offsetMin * 60000).toISOString();
+}
+
+function box(over: Partial<DevboxView>): DevboxView {
+  return {
+    id: "11111111-0000-4000-8000-000000000001", host_name: "devbox-20261202-a1b2c3", provider: "hetzner_auction",
+    hourly_usd: 0.25, state: "bootstrapping", step: "install", step_at: iso(-2), created_at: iso(-12),
+    ready_at: null, last_active_at: null, idle_since: null, idle_timeout_min: 60, hard_expires_at: iso(468),
+    spend_cap_usd: 2.5, accrued_usd: 0.25, hard_cap_warned_at: null, wiping_started_at: null, wipe_method: "",
+    wipe_verified_at: null, deleted_at: null, delete_reason: "", last_error: "", active: true, online: false,
+    availability: "", host_draining: false, agents: 0, running_agents: 0, minute: null, cpus: 0, cpu_avg_pct: null,
+    load1: null, mem_total: 0, mem_used_pct: null, active_runs: 0, burst_moves: 0,
+    events: [
+      { at: iso(-12), state: "provisioning", step: "", detail: "", error: "" },
+      { at: iso(-12), state: "provisioning", step: "order", detail: "ordering a 64 GiB auction server", error: "" },
+      { at: iso(-11), state: "provisioning", step: "robot_ready", detail: "ordered listing 1000006", error: "" },
+      { at: iso(-6), state: "bootstrapping", step: "", detail: "", error: "" },
+      { at: iso(-6), state: "bootstrapping", step: "rescue", detail: "server 2300101 delivered", error: "" },
+      { at: iso(-2), state: "bootstrapping", step: "install", detail: "installing image abcdef123456", error: "" },
+    ],
+    runs: [], burst_runs: [],
+    ...over,
+  };
+}
+
+function payload(boxes: DevboxView[], over: Partial<DevboxesPayload> = {}): DevboxesPayload {
+  return { configured: true, month_spent_usd: 3.2, month_budget_usd: 40, boxes, ...over };
+}
+
+let dom: DomEnv;
+let ctl: DevboxesController | null = null;
+let section: HTMLElement;
+
+beforeEach(() => {
+  dom = installDom({ html: PAGE, url: "https://intelligence.test/hosts" });
+  FakeEventSource.sources = [];
+  (globalThis as Record<string, unknown>).EventSource = FakeEventSource;
+  Date.now = () => NOW;
+  section = document.getElementById("devboxes") as HTMLElement;
+  ctl = mountDevboxes(section, { now: () => NOW });
+});
+
+afterEach(async () => {
+  ctl?.stop();
+  ctl = null;
+  await dom.cleanup();
+});
+
+function stream(): FakeEventSource {
+  const es = FakeEventSource.sources[0];
+  if (!es) throw new Error("no stream opened");
+  return es;
+}
+
+function text(sel: string): string {
+  return (section.querySelector(sel)?.textContent ?? "").replace(/\s+/g, " ").trim();
+}
+
+function stepStates(list: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const li of section.querySelectorAll<HTMLElement>(`ol.dbx-steps[data-chain="${list}"] li`)) {
+    out[li.dataset.step ?? ""] = li.dataset.status ?? "";
+  }
+  return out;
+}
+
+describe("hosts/devboxes.ts", () => {
+  test("opens the devboxes stream and stays hidden until it says what to show", () => {
+    expect(stream().url).toBe("/api/devboxes/stream");
+    expect(section.hidden).toBe(true);
+    stream().emit("devboxes", payload([], { configured: false, month_spent_usd: 0, month_budget_usd: 0 }));
+    expect(section.hidden).toBe(true);
+    stream().emit("devboxes", payload([], { month_spent_usd: 0 }));
+    expect(section.hidden).toBe(false);
+    expect(text("[data-dbx-list]")).toContain("No devboxes in the last 24 hours");
+    expect(text("[data-dbx-month]")).toBe("This month: $0.00 of $40.00 budget");
+  });
+
+  test("shows a provisioning box's step timeline, with each step's detail", () => {
+    stream().emit("devboxes", payload([box({})]));
+    expect(section.hidden).toBe(false);
+    expect(text(".dbx-state")).toBe("bootstrapping");
+    expect(text(".dbx-name")).toBe("devbox-20261202-a1b2c3");
+    expect(stepStates("provision")).toEqual({
+      order: "done", robot_ready: "done", rescue: "done", install: "current", reboot: "todo", unlock: "todo", connect: "todo",
+    });
+    expect(section.querySelector('li[data-step="rescue"]')?.getAttribute("title")).toContain("server 2300101 delivered");
+    expect(text('li[data-step="install"]')).toContain("Install");
+    expect(text(".dbx-now")).toBe("Install: installing image abcdef123456 (2m)");
+    expect(section.querySelector('ol.dbx-steps[data-chain="teardown"]')).toBeNull();
+    expect(section.querySelector(".dbx-metrics")).toBeNull();
+    expect(section.querySelector(".dbx-work")).toBeNull();
+    expect(text("[data-dbx-month]")).toBe("This month: $3.20 of $40.00 budget");
+    expect(text(".dbx-cost")).toContain("$0.25 of $2.50 cap · $0.25/h");
+    expect(text(".dbx-age")).toBe("age 12m");
+  });
+
+  test("shows a ready box's load, work, timers and cost", () => {
+    stream().emit("devboxes", payload([box({
+      state: "ready", step: "connect", ready_at: iso(-3), online: true, availability: "available", idle_since: iso(-10),
+      last_active_at: iso(-10), minute: iso(-1), cpus: 16, cpu_avg_pct: 37.6, load1: 3.25, mem_total: 64 * 2 ** 30,
+      mem_used_pct: 25, agents: 3, running_agents: 2, active_runs: 1, burst_moves: 1, accrued_usd: 0.5,
+      runs: [{ id: "run-1", title: "Fix the <flaky> test", status: "running" }],
+      burst_runs: [{ id: "run-1", title: "Fix the <flaky> test", status: "running", from_host: "primary-1" }],
+    })]));
+    expect(stepStates("provision")).toEqual({
+      order: "done", robot_ready: "done", rescue: "done", install: "done", reboot: "done", unlock: "done", connect: "done",
+    });
+    expect(text(".dbx-metrics")).toContain("CPU 38%");
+    expect(text(".dbx-metrics")).toContain("MEM 25% of 64.0 GB");
+    expect(text(".dbx-metrics")).toContain("LD 3.25");
+    expect(section.querySelector<HTMLAnchorElement>(".dbx-metrics a")?.getAttribute("href")).toBe("/resources#devbox-20261202-a1b2c3");
+    expect(text(".dbx-work")).toContain("1 active run");
+    expect(text(".dbx-work")).toContain("2 of 3 agents running");
+    expect(text(".dbx-work")).toContain("1 run burst-moved here");
+    const run = section.querySelector<HTMLAnchorElement>(".dbx-runs a");
+    expect(run?.getAttribute("href")).toBe("/workflow-runs/run-1");
+    expect(run?.textContent).toBe("Fix the <flaky> test");
+    expect(section.innerHTML).not.toContain("<flaky>");
+    expect(text(".dbx-idle")).toBe("idle 10m · tears down in 50m");
+    expect(text(".dbx-hardcap")).toBe("hard cap in 7h 48m");
+    expect(text(".dbx-cost")).toContain("$0.50 of $2.50 cap");
+    expect(section.querySelector<HTMLElement>(".dbx-cost .dbx-bar i")?.style.width).toBe("20%");
+  });
+
+  test("a busy box says so instead of an idle countdown", () => {
+    stream().emit("devboxes", payload([box({ state: "ready", ready_at: iso(-3), last_active_at: iso(0), idle_since: null })]));
+    expect(text(".dbx-idle")).toBe("busy · idle teardown after 1h 00m idle");
+  });
+
+  test("updates live: teardown steps, then the deleted box's reason and lifetime", () => {
+    stream().emit("devboxes", payload([box({ state: "draining", ready_at: iso(-60), idle_since: iso(-56) })]));
+    expect(text(".dbx-state")).toBe("draining");
+    expect(stepStates("teardown")).toEqual({ draining: "current", wiping: "todo", deleting: "todo", deleted: "todo" });
+    expect(text(".dbx-idle")).toBe("idle 56m · tears down in 4m");
+
+    stream().emit("devboxes", payload([box({ state: "wiping", ready_at: iso(-60), wiping_started_at: iso(0), delete_reason: "idle" })]));
+    expect(stepStates("teardown")).toEqual({ draining: "done", wiping: "current", deleting: "todo", deleted: "todo" });
+    expect(text(".dbx-reason")).toBe("teardown: idle");
+
+    stream().emit("devboxes", payload([box({
+      state: "deleted", active: false, created_at: iso(-72), ready_at: iso(-60), deleted_at: iso(-5), delete_reason: "hard_lifetime",
+      wipe_method: "nvme_crypto", accrued_usd: 1.25,
+    })]));
+    expect(stepStates("teardown")).toEqual({ draining: "done", wiping: "done", deleting: "done", deleted: "done" });
+    expect(text(".dbx-reason")).toBe("teardown: hard lifetime · wiped nvme_crypto");
+    expect(text(".dbx-age")).toBe("deleted 5m ago after 1h 07m");
+    expect(section.querySelector(".dbx-idle")).toBeNull();
+    expect(section.querySelector(".dbx-hardcap")).toBeNull();
+    expect(section.querySelector(".dbx-metrics")).toBeNull();
+  });
+
+  test("a failed box shows where it stopped and why", () => {
+    stream().emit("devboxes", payload([box({
+      state: "failed", active: false, step: "unlock", delete_reason: "provision_failed",
+      last_error: "devbox server 2300101 (cancelled): cryptroot-unlock refused the key",
+    })]));
+    expect(text(".dbx-state")).toBe("failed");
+    expect(stepStates("provision").unlock).toBe("failed");
+    expect(stepStates("provision").connect).toBe("todo");
+    expect(stepStates("provision").reboot).toBe("done");
+    expect(text(".dbx-error")).toBe("devbox server 2300101 (cancelled): cryptroot-unlock refused the key");
+  });
+
+  test("keeps the history open across updates and moves countdowns every second", () => {
+    let now = NOW;
+    ctl?.stop();
+    FakeEventSource.sources = [];
+    ctl = mountDevboxes(section, { now: () => now });
+    stream().emit("devboxes", payload([box({ state: "ready", ready_at: iso(-3), idle_since: iso(-10) })]));
+    const hist = section.querySelector<HTMLDetailsElement>("details.dbx-history");
+    expect(hist).not.toBeNull();
+    expect(text("details.dbx-history summary")).toBe("History (6 events)");
+    hist!.open = true;
+    stream().emit("devboxes", payload([box({ state: "ready", ready_at: iso(-3), idle_since: iso(-10), accrued_usd: 0.5 })]));
+    expect(section.querySelector<HTMLDetailsElement>("details.dbx-history")?.open).toBe(true);
+
+    now += 61000;
+    ctl!.tick();
+    expect(text(".dbx-idle")).toBe("idle 11m · tears down in 48m");
+  });
+
+  test("durationText", () => {
+    expect(durationText(45000)).toBe("45s");
+    expect(durationText(12 * 60000)).toBe("12m");
+    expect(durationText(65 * 60000)).toBe("1h 05m");
+    expect(durationText(26 * 3600000)).toBe("1d 2h");
+    expect(durationText(-5)).toBe("0s");
+  });
+});

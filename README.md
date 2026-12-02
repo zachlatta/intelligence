@@ -194,9 +194,15 @@ The hierarchy is hosts > workspaces > agents:
   host's lease of a broker login: slot, the Claude login it starts on, end, syncs, revocation):
   Subscription broker, below.
 - `devbox_proposals`, `devbox_instances` (each ephemeral burst devbox's lifecycle state, timers,
-  accrued spend, `wiping_started_at`, `wipe_method` and `wipe_verified_at` recorded before deletion)
-  and `devbox_budget_alerts` (one-shot 50%/80%/100% monthly Web Push budget alerts): account-isolated
-  by RLS (`internal/devbox`). `hosts.ephemeral` marks an ephemeral burst host and `hosts.draining`
+  accrued spend, `wiping_started_at`, `wipe_method` and `wipe_verified_at` recorded before deletion,
+  and `step`/`step_at`: the provisioning step under way, `order`, `robot_ready`, `rescue`, `install`,
+  `reboot`, `unlock` or `connect`), `devbox_instance_events` (each box's history: one row per
+  provisioning step with its detail, and per state change or new error, which a trigger on
+  `devbox_instances` records whatever made the change) and `devbox_budget_alerts` (one-shot
+  50%/80%/100% monthly Web Push budget alerts): account-isolated by RLS (`internal/devbox`). The
+  view `devbox_status` adds each box's host status, newest resource minute, active workflow runs
+  and burst-moved runs (the Devboxes section of `/hosts`). The same trigger announces each state
+  change, step and hourly accrual on the account's devbox topic. `hosts.ephemeral` marks an ephemeral burst host and `hosts.draining`
   stops new runs and start retries from being admitted while active work finishes.
 - `host_provider_refusals`: providers a host's Paseo daemon refused to start (`Provider 'x' is
   disabled`), which the workflow queue does not place or start runs needing there while the
@@ -2952,8 +2958,24 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   turn-aligned page of `grimm_thread` rows (`limit` 1 to 50 turns, default 12; at most 300 rows),
   `{"items","more","before"}`, plus `"more_after"` for `around` (404 for an unknown item).
 - `POST /api/grimm/agent` (host key, `X-Paseo-Agent-Id`): an `intelligence grimm` command.
-- `GET /hosts`: a collapsible tree of hosts > workspaces (with their project, branch and diff stat) >
-  agents (with their status; sub-agents indented),
+- `GET /api/devboxes`: the account's active burst devboxes and those from the last 24 hours, newest
+  first, as JSON: `{"configured", "month_spent_usd", "month_budget_usd", "boxes": [...]}`, each box
+  a `devbox_status` row with its `events` (history, oldest first), `runs` (active workflow runs) and
+  `burst_runs` (queued runs burst-moved onto it). `GET /api/devboxes/stream`: the same, as
+  server-sent events (`event: devboxes`), sent at once and again whenever it changes: a state
+  change, provisioning step or hourly accrual (the account's devbox topic), a resource report from
+  an active box, and a re-read every 15 seconds (with a keepalive) that catches runs starting and
+  ending. It sends only when the payload differs from the last.
+- `GET /hosts`: at the top, **Devboxes** (`/hosts#devboxes`), shown when the server provisions
+  devboxes or the account had one in the last 24 hours: each box live from
+  `GET /api/devboxes/stream`, with its state, its provisioning steps (Order, Robot delivery,
+  Rescue, Install, Reboot, Unlock, Connect: each step's detail and time on hover) and teardown steps
+  (Draining, Wiping, Deleting, Deleted), its CPU, memory and load (linking to `/resources`), its
+  active runs, agents and burst-moved runs, its age, idle and hard-cap countdowns, its spend against
+  its cap, why it was torn down, its last error, and its history; and the month's devbox spend
+  against the budget. The hard-cap warning and budget alerts open it. Then a collapsible tree of hosts > workspaces (with their project, branch and diff stat) >
+  agents (with their status; sub-agents indented; an ephemeral devbox marked **ephemeral**, and
+  **draining** while it takes no new work ahead of teardown),
   with links to make a workspace on each host and start an agent in each workspace, and an Archive
   button on each workspace (with its agents) and each agent, through the commands API. Archiving
   that would stop a running agent, or remove a worktree with uncommitted changes, asks again: the

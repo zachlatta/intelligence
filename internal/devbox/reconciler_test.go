@@ -316,6 +316,9 @@ func TestHardLifetimeCapUnconditional(t *testing.T) {
 	if got := push.records(); len(got) != 1 || !strings.Contains(got[0].Msg.Body, "hard cap in 15 min") {
 		t.Fatalf("want 1 hard cap warning push saying 15 min, got %+v", got)
 	}
+	if got := push.records()[0].Msg.URL; got != "/hosts#devboxes" {
+		t.Errorf("hard cap warning opens %q, want the Devboxes section", got)
+	}
 	// Next 30s tick must not duplicate the warning.
 	now = now.Add(30 * time.Second)
 	if err := rec.Reconcile(ctx); err != nil {
@@ -480,6 +483,9 @@ func TestMonthlyBudgetCeilingAndWebPushAlerts(t *testing.T) {
 	recs := push.records()
 	if len(recs) != 1 || !strings.Contains(recs[0].Msg.Title, "50%") {
 		t.Fatalf("want 50%% budget alert, got %+v", recs)
+	}
+	if recs[0].Msg.URL != "/hosts#devboxes" {
+		t.Errorf("budget alert opens %q, want the Devboxes section", recs[0].Msg.URL)
 	}
 
 	// Restart reconciler and tick again -> 50% alert must NOT duplicate.
@@ -1075,8 +1081,8 @@ func TestOrphanSweepLeavesAnInFlightRobotCreateAlone(t *testing.T) {
 		Scan(&pid, &state); err != nil {
 		t.Fatal(err)
 	}
-	if pid != "2300101" || state != "provisioning" {
-		t.Fatalf("during install: provider_instance_id = %q, state = %q", pid, state)
+	if pid != "2300101" || state != "bootstrapping" {
+		t.Fatalf("during install: provider_instance_id = %q, state = %q, want bootstrapping once ordered", pid, state)
 	}
 	clock.Lock()
 	now = t0.Add(11 * time.Minute) // an orphan sweep is due

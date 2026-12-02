@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -129,6 +130,9 @@ func (r *Reconciler) now() time.Time {
 	}
 	return time.Now().UTC()
 }
+
+// MonthlyBudget is the monthly devbox spend ceiling every account is held to.
+func (r *Reconciler) MonthlyBudget() float64 { return r.monthlyBudget() }
 
 func (r *Reconciler) monthlyBudget() float64 {
 	if r.MonthlyBudgetUSD > 0 {
@@ -408,8 +412,13 @@ func (r *Reconciler) create(ctx context.Context, inst Instance, job createJob) (
 		HardExpiresAt: hardExpires,
 		SpendCapUSD:   spendCap,
 		HostKey:       hostKey,
+		OnStep: func(ctx context.Context, step, detail string) {
+			if err := r.recordStep(ctx, inst.ID, step, detail); err != nil && ctx.Err() == nil {
+				log.Printf("devbox: recording step %s of %s: %v", step, hostName, err)
+			}
+		},
 		OnOrdered: func(ctx context.Context, ref InstanceRef) error {
-			tag, err := r.DB.Exec(ctx, `UPDATE devbox_instances SET provider_instance_id = $2, provider_ip = $3
+			tag, err := r.DB.Exec(ctx, `UPDATE devbox_instances SET provider_instance_id = $2, provider_ip = $3, state = 'bootstrapping'
 				WHERE id = $1 AND state IN ('provisioning', 'bootstrapping')`, inst.ID, ref.ProviderInstanceID, ref.IP)
 			if err != nil {
 				return err
@@ -436,6 +445,22 @@ func (r *Reconciler) create(ctx context.Context, inst Instance, job createJob) (
 	inst.ProviderInstanceID = ref.ProviderInstanceID
 	inst.ProviderIP = ref.IP
 	return inst, nil
+}
+
+// recordStep sets the box's provisioning step and adds it to its history, in one statement, while
+// the box is still provisioning or bootstrapping (a step reported after its timeout took it over
+// changes nothing). The devbox_instances trigger announces the change (fleet.DevboxTopic).
+func (r *Reconciler) recordStep(ctx context.Context, id, step, detail string) error {
+	if !slices.Contains(Steps, step) {
+		return fmt.Errorf("unknown provisioning step %q", step)
+	}
+	_, err := r.DB.Exec(ctx, `WITH s AS (
+			UPDATE devbox_instances SET step = $2, step_at = $3
+			WHERE id = $1 AND state IN ('provisioning', 'bootstrapping')
+			RETURNING id, account_id, state)
+		INSERT INTO devbox_instance_events (instance_id, account_id, at, state, step, detail)
+		SELECT id, account_id, $3, state, $2, $4 FROM s`, id, step, r.now(), truncate([]byte(detail), 500))
+	return err
 }
 
 // failProvision marks a box whose Create failed as failed and removes its ephemeral hosts and
@@ -670,7 +695,7 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 				msg: webpush.Message{
 					Title: fmt.Sprintf("Devbox %s hits hard cap soon", inst.hostName),
 					Body:  fmt.Sprintf("%s stops for its hard cap in %d min (%d active runs).", inst.hostName, remMin, activeRuns),
-					URL:   "/resources",
+					URL:   "/hosts#devboxes",
 					Tag:   "devbox-hardcap-" + inst.id,
 				},
 			})
@@ -830,7 +855,7 @@ func (r *Reconciler) checkMonthlyBudgetAlertsTx(ctx context.Context, tx pgx.Tx, 
 				msg: webpush.Message{
 					Title: fmt.Sprintf("Devbox budget %d%% reached", pct),
 					Body:  body,
-					URL:   "/resources",
+					URL:   "/hosts#devboxes",
 					Tag:   fmt.Sprintf("devbox-budget-%s-%d", monthKey, pct),
 				},
 			})

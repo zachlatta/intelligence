@@ -23,8 +23,12 @@ type Host struct {
 	Online   bool              `json:"online"`   // it holds a stream to the server
 	// Intermittent: it comes and goes (a laptop). Availability is host_status.availability:
 	// available, returning, away (an intermittent host with no stream) or offline.
-	Intermittent      bool               `json:"intermittent"`
-	Availability      string             `json:"availability"`
+	Intermittent bool   `json:"intermittent"`
+	Availability string `json:"availability"`
+	// Ephemeral: an on-demand burst devbox, torn down automatically; Draining: it takes no new
+	// work while what it runs finishes, ahead of teardown (hosts.ephemeral, hosts.draining).
+	Ephemeral         bool               `json:"ephemeral"`
+	Draining          bool               `json:"draining"`
 	AdmissionOverride *AdmissionOverride `json:"admissionOverride,omitempty"`
 	Workspaces        []WorkspaceAgents  `json:"workspaces"`
 }
@@ -267,7 +271,7 @@ func (r *Registry) list(ctx context.Context, history bool, scope listScope) ([]H
 		status_error, paseo_version, hostname, listen, pid, started_at, providers, providers_at,
 		(SELECT projects FROM hosts WHERE hosts.name = host_status.name),
 		(SELECT start_retry_keys FROM hosts WHERE hosts.name = host_status.name),
-		intermittent, availability,
+		intermittent, availability, ephemeral, draining,
 		ao.host IS NOT NULL, ao.max_concurrent_runs, ao.cpu_pct, ao.mem_pct, ao.mem_peak_pct,
 		ao.load_per_cpu, ao.reserved_memory_bytes, ao.reserved_cpus, coalesce(ao.note, ''), ao.updated_at
 		FROM host_status
@@ -285,7 +289,7 @@ func (r *Registry) list(ctx context.Context, history bool, scope listScope) ([]H
 		p := &b.Report.Paseo
 		if err := row.Scan(&b.Report.Name, &b.Report.Version, &collected, &b.LastSeen, &b.Online, &p.Connected, &p.Error,
 			&p.StatusError, &p.Version, &p.Hostname, &p.Listen, &p.PID, &started, &providers, &providersAt, &projects, &b.Report.StartRetryKeys,
-			&b.Intermittent, &b.Availability,
+			&b.Intermittent, &b.Availability, &b.Ephemeral, &b.Draining,
 			&hasOverride, &ov.MaxConcurrentRuns, &ov.CPUPct, &ov.MemPct, &ov.MemPeakPct,
 			&ov.LoadPerCPU, &ov.ReservedMemoryBytes, &ov.ReservedCPUs, &ov.Note, &ovUpdated); err != nil {
 			return b, err

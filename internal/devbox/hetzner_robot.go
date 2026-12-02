@@ -674,6 +674,7 @@ func (p *RobotProvider) Create(ctx context.Context, req CreateReq) (InstanceRef,
 		return fp, nil
 	}
 
+	req.step(ctx, StepOrder, fmt.Sprintf("ordering a %d GiB auction server near $%.4f/h", req.Spec.RAMGiB, req.Spec.HourlyUSD))
 	tx, l, err := p.order(ctx, req, key)
 	if err != nil {
 		return InstanceRef{}, err
@@ -682,6 +683,7 @@ func (p *RobotProvider) Create(ctx context.Context, req CreateReq) (InstanceRef,
 		return InstanceRef{}, fmt.Errorf("%w (listing %d, $%.4f/h)", ErrTestOrder, l.product.ID, l.hourly)
 	}
 	p.logf("devbox: ordered auction listing %d ($%.4f/h) for %s: %s", l.product.ID, l.hourly, req.HostName, tx.ID)
+	req.step(ctx, StepRobotReady, fmt.Sprintf("ordered listing %d ($%.4f/h); waiting for Robot to deliver it", l.product.ID, l.hourly))
 	d, err := p.waitReady(ctx, tx.ID)
 	if err != nil {
 		return InstanceRef{}, fmt.Errorf("devbox order %s: %w", tx.ID, err)
@@ -751,11 +753,13 @@ func (p *RobotProvider) provision(ctx context.Context, req CreateReq, d delivere
 	copy(line, pass)
 	line[64] = '\n'
 
+	req.step(ctx, StepRescue, fmt.Sprintf("server %d delivered; reaching its Rescue system", number))
 	rescue, err := p.deliveredRescue(ctx, d, signer, keyFP)
 	if err != nil {
 		return err
 	}
 	x := p.ssh()
+	req.step(ctx, StepInstall, "installing image "+p.Image.SHA256[:12])
 	if _, err := x.Run(ctx, rescue, "umask 077 && cat > /root/devbox-install && chmod 700 /root/devbox-install", deploydevbox.InstallScript); err != nil {
 		return fmt.Errorf("copying devbox-install: %w", err)
 	}
@@ -790,6 +794,7 @@ func (p *RobotProvider) provision(ctx context.Context, req CreateReq, d delivere
 	}
 
 	// Out of Rescue (it is armed for one boot only) into the initramfs, then unlock.
+	req.step(ctx, StepReboot, "rebooting out of Rescue")
 	if _, err := x.Run(ctx, rescue, "reboot", nil); err != nil {
 		var ee *ExitError
 		if errors.As(err, &ee) {
@@ -797,10 +802,12 @@ func (p *RobotProvider) provision(ctx context.Context, req CreateReq, d delivere
 		}
 	}
 	unlock := SSHTarget{Addr: sshAddr(ip), User: "root", Signer: unlockSigner, HostKeys: []string{res.DropbearHostKey}}
+	req.step(ctx, StepUnlock, "unlocking the encrypted disk over dropbear")
 	if err := p.unlock(ctx, unlock, pass); err != nil {
 		return err
 	}
 	clear(pass)
+	req.step(ctx, StepConnect, "unlocked; waiting for the host to join")
 	return nil
 }
 

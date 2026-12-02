@@ -361,7 +361,7 @@ func (r *Reconciler) runOrphanJob(ctx, base context.Context, prov Provider, o or
 		r.sendPushes(fctx, []pushItem{{accountID: alertAcct, msg: webpush.Message{
 			Title: fmt.Sprintf("Orphan devbox %s swept", label),
 			Body:  fmt.Sprintf("Deleted %s/%s (%s).", o.provName, o.providerID, o.orphanKind),
-			URL:   "/resources",
+			URL:   "/hosts#devboxes",
 			Tag:   "devbox-orphan-" + o.providerID,
 		}}})
 	}

@@ -1,5 +1,13 @@
 [
   {
+    "id": "devboxes-live",
+    "released": "2026-12-02",
+    "title": "Watch burst devboxes live on Hosts",
+    "summary": "Hosts has a Devboxes section at the top (/hosts#devboxes) that updates as it happens: each burst devbox from the last day with its state, its provisioning steps from Order to Connect and its teardown from Draining to Deleted, its CPU, memory and load, the runs on it (and those moved onto it), its age, idle and hard-cap countdowns, its spend against its cap, why it was torn down and any error, with its full history. It also shows this month's devbox spend. In Machines, devboxes are marked ephemeral, and draining while they finish their work.",
+    "media": "devboxes-live.gif",
+    "mediaAlt": "A local Hosts page with throwaway data: the Devboxes card lists four boxes. The first, bootstrapping, moves live from Install through Reboot, Unlock and Connect to ready, with its CPU and memory appearing; a ready box shows CPU 72%, MEM 41% of 64.0 GB, two running runs (one burst-moved from workstation), busy, hard cap in 6h 11m and $0.50 of $2.50 cap; a draining box, idle 56m and tearing down in 3m, moves through Wiping and Deleting to deleted (teardown: idle, wiped nvme_crypto); a box deleted 2 hours earlier shows every step done."
+  },
+  {
     "id": "workflow-run-summaries",
     "released": "2026-12-01",
     "title": "Readable summaries on workflow runs and the map",

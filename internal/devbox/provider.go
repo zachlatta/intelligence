@@ -28,6 +28,20 @@ type Spec struct {
 	BootEstMin int     `json:"bootEstMin"`
 }
 
+// Provisioning steps a Provider reports through CreateReq.OnStep, in order (devbox_instances.step).
+const (
+	StepOrder      = "order"       // ordering a listing
+	StepRobotReady = "robot_ready" // ordered: waiting for the provider to deliver the server
+	StepRescue     = "rescue"      // delivered: reaching its Rescue system
+	StepInstall    = "install"     // installing the devbox image
+	StepReboot     = "reboot"      // rebooting out of Rescue
+	StepUnlock     = "unlock"      // unlocking the encrypted disk over dropbear
+	StepConnect    = "connect"     // booted: waiting for the host to join Intelligence
+)
+
+// Steps are the provisioning steps in order.
+var Steps = []string{StepOrder, StepRobotReady, StepRescue, StepInstall, StepReboot, StepUnlock, StepConnect}
+
 // CreateReq carries the parameters needed to order a new server from a Provider.
 type CreateReq struct {
 	DevboxID      string
@@ -41,10 +55,21 @@ type CreateReq struct {
 	// it installs anything (minutes, for a Robot box), so the caller can record it and the orphan
 	// sweep never mistakes the box for a leak. An error stops Create, which then cancels the server.
 	OnOrdered func(ctx context.Context, ref InstanceRef) error
+	// OnStep, if set, is called as each provisioning step begins (one of Steps, in order), with a
+	// short human-readable detail, so the caller can show the box's progress live. It records
+	// best-effort: it never fails Create. A provider may skip steps it does not have.
+	OnStep func(ctx context.Context, step, detail string)
 	// HostKey is the box's Intelligence host key ("ibk_..."), whose hash Provision stored in
 	// host_keys. It exists only in this request: the provider installs it on the box (Enrollment)
 	// and never logs or keeps it.
 	HostKey string
+}
+
+// step reports a provisioning step through OnStep, if set.
+func (r CreateReq) step(ctx context.Context, step, detail string) {
+	if r.OnStep != nil {
+		r.OnStep(ctx, step, detail)
+	}
 }
 
 // InstanceRef identifies a newly created server at its provider.

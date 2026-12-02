@@ -16,6 +16,8 @@ func (a *app) devboxRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/devbox/proposals", a.write(a.devboxPropose))
 	mux.HandleFunc("POST /api/devbox/proposals/{id}/approve", a.write(a.devboxProposalApprove))
 	mux.HandleFunc("POST /api/devbox/proposals/{id}/deny", a.write(a.devboxProposalDeny))
+	mux.HandleFunc("GET /api/devboxes", a.read(a.devboxesGet))
+	mux.HandleFunc("GET /api/devboxes/stream", a.read(a.devboxesStream))
 }
 
 // devboxPropose quotes a burst devbox now, for the person asking: the detector's checks without its

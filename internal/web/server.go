@@ -533,6 +533,7 @@ func homePage(cfg Config, v viewer) http.HandlerFunc {
 		_ = indexTmpl.Execute(w, map[string]any{
 			"Version":   cfg.Version,
 			"Short":     short(cfg.Version),
+			"Devboxes":  cfg.DevboxReconciler != nil,
 			"Hosts":     list,
 			"Plans":     plans,
 			"Resources": res,

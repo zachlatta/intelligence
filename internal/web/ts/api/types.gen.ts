@@ -251,6 +251,70 @@ export interface ApproveDevboxProposalResponse {
   spendCapUsd: number;
 }
 
+export interface DevboxesPayload {
+  configured: boolean;
+  month_spent_usd: number;
+  month_budget_usd: number;
+  boxes: DevboxView[];
+}
+
+export interface DevboxView {
+  id: string;
+  host_name: string;
+  provider: string;
+  hourly_usd: number;
+  state: string;
+  step: string;
+  step_at?: string | null;
+  created_at: string;
+  ready_at?: string | null;
+  last_active_at?: string | null;
+  idle_since?: string | null;
+  idle_timeout_min: number;
+  hard_expires_at: string;
+  spend_cap_usd: number;
+  accrued_usd: number;
+  hard_cap_warned_at?: string | null;
+  wiping_started_at?: string | null;
+  wipe_method: string;
+  wipe_verified_at?: string | null;
+  deleted_at?: string | null;
+  delete_reason: string;
+  last_error: string;
+  active: boolean;
+  online: boolean;
+  availability: string;
+  host_draining: boolean;
+  agents: number;
+  running_agents: number;
+  minute?: string | null;
+  cpus: number;
+  cpu_avg_pct?: number | null;
+  load1?: number | null;
+  mem_total: number;
+  mem_used_pct?: number | null;
+  active_runs: number;
+  burst_moves: number;
+  events: DevboxEventView[];
+  runs: DevboxRunView[];
+  burst_runs: DevboxRunView[];
+}
+
+export interface DevboxEventView {
+  at: string;
+  state: string;
+  step: string;
+  detail: string;
+  error: string;
+}
+
+export interface DevboxRunView {
+  id: string;
+  title: string;
+  status: string;
+  from_host?: string;
+}
+
 export interface GrimmThreadDelta {
   item_id: string;
   kind: string;
@@ -327,3 +391,10 @@ export interface GrimmWorkerSSEEventMap {
 export type GrimmWorkerSSEEvent =
   | { type: "worker"; data: GrimmWorker; lastEventId: string }
   | { type: "entries"; data: GrimmWorkerStreamEntriesEvent; lastEventId: string };
+
+export interface DevboxesSSEEventMap {
+  devboxes: DevboxesPayload;
+}
+
+export type DevboxesSSEEvent =
+  | { type: "devboxes"; data: DevboxesPayload; lastEventId: string };

@@ -78,7 +78,60 @@
   .plans .plan + .plan { border-top: 1px solid var(--line); }
   .plans .banner { margin: .6rem 1rem; }
   .plans .card-head a { margin-left: auto; font-size: 13px; font-weight: 500; }
+  .badge.ephemeral { background: var(--accent-bg); border-color: var(--accent-line); color: var(--accent); }
+  .badge.ephemeral:hover { text-decoration: none; }
+  .devboxes { margin-bottom: 1.2rem; }
+  .devboxes .card-head .dbx-month { margin-left: auto; display: inline-flex; align-items: center; gap: .5rem; font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .dbx-month .dbx-bar { width: 6rem; }
+  .dbx-empty { margin: 0; padding: .8rem 1.1rem; color: var(--muted); font-size: 13px; }
+  .dbx { padding: .8rem 1.1rem; display: grid; gap: .5rem; }
+  .dbx + .dbx { border-top: 1px solid var(--line); }
+  .dbx[data-state="deleted"], .dbx[data-state="failed"] { background: var(--bg-subtle); }
+  .dbx p { margin: 0; }
+  .dbx-head { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .65rem; }
+  .dbx-name { font-weight: 600; font-size: 14.5px; color: var(--fg); overflow-wrap: anywhere; }
+  .dbx-age, .dbx-reason { font-size: 12.5px; color: var(--muted); }
+  .dbx-state { display: inline-flex; align-items: center; gap: .32rem; height: 1.35rem; padding: 0 .55rem; border-radius: 999px;
+    border: 1px solid var(--line-strong); background: var(--bg-subtle); color: var(--fg-2); font-size: 11.5px; font-weight: 600; }
+  .dbx-state::before { content: ""; width: .4rem; height: .4rem; border-radius: 50%; background: currentColor; }
+  .dbx-state[data-state="provisioning"], .dbx-state[data-state="bootstrapping"] { background: var(--bg); border-color: var(--link); color: var(--link); }
+  .dbx-state[data-state="provisioning"]::before, .dbx-state[data-state="bootstrapping"]::before { animation: pulse 1.6s infinite; }
+  .dbx-state[data-state="ready"] { background: var(--green-bg); border-color: var(--green-line); color: var(--green); }
+  .dbx-state[data-state="draining"], .dbx-state[data-state="wiping"], .dbx-state[data-state="deleting"] { background: var(--orange-bg); border-color: var(--orange-line); color: var(--orange); }
+  .dbx-state[data-state="draining"]::before, .dbx-state[data-state="wiping"]::before, .dbx-state[data-state="deleting"]::before { animation: pulse 1.6s infinite; }
+  .dbx-state[data-state="failed"] { background: var(--red-bg); border-color: var(--red-line); color: var(--red); }
+  .dbx-steps { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: .25rem; font-size: 12px; }
+  .dbx-steps li { display: inline-flex; align-items: center; gap: .3rem; padding: .12rem .5rem .12rem .4rem; border-radius: 999px;
+    border: 1px solid var(--line); color: var(--faint); background: var(--bg); }
+  .dbx-dot { width: .5rem; height: .5rem; border-radius: 50%; border: 1.5px solid currentColor; box-sizing: border-box; }
+  .dbx-steps li[data-status="done"] { color: var(--green); border-color: var(--green-line); background: var(--green-bg); }
+  .dbx-steps li[data-status="done"] .dbx-dot { background: currentColor; }
+  .dbx-steps li[data-status="current"] { color: var(--link); border-color: var(--link); background: var(--bg); font-weight: 600; }
+  .dbx-steps li[data-status="current"] .dbx-dot { background: currentColor; animation: pulse 1.6s infinite; }
+  .dbx-steps li[data-status="failed"] { color: var(--red); border-color: var(--red-line); background: var(--red-bg); font-weight: 600; }
+  .dbx-steps[data-chain="teardown"] li[data-status="current"] { color: var(--orange); border-color: var(--orange-line); background: var(--orange-bg); }
+  .dbx-now { font-size: 12.5px; color: var(--fg-2); }
+  .dbx-error { font-size: 12.5px; color: var(--red); background: var(--red-bg); border: 1px solid var(--red-line); border-radius: var(--radius); padding: .35rem .6rem; overflow-wrap: anywhere; }
+  .dbx-metrics { display: flex; flex-wrap: wrap; align-items: center; gap: .2rem .6rem; font-size: 12px; color: var(--muted); }
+  .dbx-metrics .dbx-m { font-family: var(--mono); color: var(--fg-2); font-variant-numeric: tabular-nums; }
+  .dbx-metrics a { margin-left: auto; font-size: 12px; }
+  .dbx-work p { font-size: 12.5px; color: var(--fg-2); }
+  .dbx-runs { list-style: none; margin: .3rem 0 0; padding: 0; display: grid; gap: .2rem; font-size: 13px; }
+  .dbx-runs li { display: flex; flex-wrap: wrap; align-items: center; gap: .2rem .5rem; }
+  .dbx-timers { display: flex; flex-wrap: wrap; gap: .2rem 1rem; font-size: 12.5px; color: var(--fg-2); font-variant-numeric: tabular-nums; }
+  .dbx-hardcap.is-warn { color: var(--orange); font-weight: 600; }
+  .dbx-cost { display: flex; align-items: center; gap: .6rem; font-size: 12.5px; color: var(--fg-2); font-variant-numeric: tabular-nums; }
+  .dbx-bar { flex: none; width: 8rem; height: .4rem; border-radius: 999px; background: var(--bg-muted); overflow: hidden; display: inline-block; }
+  .dbx-bar i { display: block; height: 100%; background: var(--green); border-radius: inherit; }
+  .dbx-bar[data-level="near"] i { background: var(--orange); }
+  .dbx-bar[data-level="full"] i { background: var(--red); }
+  .dbx-history summary { font-size: 12.5px; color: var(--muted); }
+  .dbx-history ol { list-style: none; margin: .35rem 0 0; padding: 0; display: grid; gap: .15rem; font-size: 12px; }
+  .dbx-history li { display: flex; flex-wrap: wrap; gap: .1rem .5rem; }
+  .dbx-history time { font-family: var(--mono); color: var(--faint); font-variant-numeric: tabular-nums; }
+  .dbx-ev-err { color: var(--red); overflow-wrap: anywhere; }
   @media (max-width: 40rem) {
+    .dbx-metrics a { margin-left: 0; }
     ul.agents li, .quiet li { padding-left: 1rem; }
     ul.agents li.sub { padding-left: 1.75rem; }
     .host > summary .meta.when, .host .res a::after { display: none; }
@@ -93,6 +146,10 @@
   <div><h1>Hosts</h1><p class="sub">Each host's Paseo daemon, its workspaces and their agents.</p></div>
   <div class="actions"><a class="meta" href="/account" title="Your account and its hosts">{{.Username}}</a><a class="btn sm" href="/account#add">Add a host</a><button class="btn sm" id="sign-out">Sign out</button></div>
 </div>
+<section class="devboxes card" id="devboxes" data-devboxes-configured="{{.Devboxes}}" hidden>
+  <div class="card-head"><h2>Devboxes</h2><span class="dbx-month" data-dbx-month></span></div>
+  <div class="dbx-list" data-dbx-list aria-live="polite"><p class="dbx-empty">Connecting…</p></div>
+</section>
 <div id="tree">
 {{if or .Plans.Plans .Plans.Problems}}
 <section class="plans card">
@@ -109,6 +166,8 @@
     <span class="name">{{$host}}</span>
     {{if .Intermittent}}<span class="badge {{if eq .Availability "available"}}green{{end}}" title="This host comes and goes (a laptop): it gets new work only while it is available"><span class="dot {{if eq .Availability "available"}}online{{else}}offline{{end}}"></span>{{.Availability}}</span><span class="meta">comes and goes</span>
     {{else}}<span class="badge {{if .Online}}green{{end}}"><span class="dot {{if .Online}}online{{else}}offline{{end}}"></span>{{if .Online}}online{{else}}offline{{end}}</span>{{end}}
+    {{if .Ephemeral}}<a class="badge ephemeral" href="#devboxes" title="An on-demand burst devbox, torn down automatically: see Devboxes">ephemeral</a>{{end}}
+    {{if .Draining}}<span class="badge orange draining" title="Draining: it takes no new work while what it runs finishes, ahead of teardown">draining</span>{{end}}
     {{with .AdmissionOverride}}<span class="badge orange" title="{{.Summary}}{{if .Note}} — {{.Note}}{{end}}">admission override</span>{{end}}
     <span class="meta grow">{{agents (allAgents .)}}</span>
     <span class="meta when" title="Paseo {{$p.Version}}{{if $p.Listen}} at {{$p.Listen}}{{end}}; client {{.Report.Version}}">reported {{ago $.Now .LastSeen}}</span>

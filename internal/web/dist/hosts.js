@@ -1,5 +1,323 @@
 (() => {
+  // internal/web/ts/api/sse.ts
+  function openSSEStream(url, opts) {
+    const es = new EventSource(url);
+    if (opts.onOpen) {
+      es.onopen = () => {
+        opts.onOpen?.();
+      };
+    }
+    if (opts.onError) {
+      es.onerror = (ev) => {
+        opts.onError?.(ev);
+      };
+    }
+    for (const eventName of opts.events) {
+      es.addEventListener(eventName, (ev) => {
+        const me = ev;
+        const lastEventId = me?.lastEventId || "";
+        const handler = opts.on?.[eventName];
+        if (!opts.onEvent && !handler)
+          return;
+        const data = JSON.parse(me.data);
+        if (opts.onEvent) {
+          opts.onEvent({ type: eventName, data, lastEventId });
+        }
+        if (handler) {
+          handler(data, lastEventId);
+        }
+      });
+    }
+    return {
+      get raw() {
+        return es;
+      },
+      get readyState() {
+        return es.readyState;
+      },
+      close() {
+        es.close();
+      }
+    };
+  }
+
+  // internal/web/ts/grimm/dom.ts
+  var escMap = {
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;"
+  };
+  function esc(s) {
+    return String(s ?? "").replace(/[&<>"']/g, (c) => escMap[c] ?? c);
+  }
+
+  // internal/web/ts/grimm/hosts.ts
+  var STATES = new Set(["ok", "near", "full", "unavailable"]);
+  function num(v) {
+    return typeof v === "number" && Number.isFinite(v) ? v : null;
+  }
+  function gb(bytes) {
+    const b = num(bytes);
+    if (b === null || b < 0)
+      return "–";
+    if (b >= 1024 ** 4)
+      return `${(b / 1024 ** 4).toFixed(2)} TB`;
+    if (b >= 1024 ** 3)
+      return `${(b / 1024 ** 3).toFixed(1)} GB`;
+    if (b >= 1024 ** 2)
+      return `${Math.round(b / 1024 ** 2)} MB`;
+    return `${Math.round(b / 1024)} KB`;
+  }
+
+  // internal/web/ts/hosts/devboxes.ts
+  var PROVISION = [
+    ["order", "Order"],
+    ["robot_ready", "Robot delivery"],
+    ["rescue", "Rescue"],
+    ["install", "Install"],
+    ["reboot", "Reboot"],
+    ["unlock", "Unlock"],
+    ["connect", "Connect"]
+  ];
+  var TEARDOWN = [
+    ["draining", "Draining"],
+    ["wiping", "Wiping"],
+    ["deleting", "Deleting"],
+    ["deleted", "Deleted"]
+  ];
+  var PROVISIONING = new Set(["provisioning", "bootstrapping"]);
+  var TEARING_DOWN = new Set(["draining", "wiping", "deleting", "deleted"]);
+  function durationText(ms) {
+    const s = Math.max(0, Math.floor(ms / 1000));
+    if (s < 60)
+      return `${s}s`;
+    const m = Math.floor(s / 60);
+    if (m < 60)
+      return `${m}m`;
+    const h = Math.floor(m / 60);
+    if (h < 24)
+      return `${h}h ${String(m % 60).padStart(2, "0")}m`;
+    return `${Math.floor(h / 24)}d ${h % 24}h`;
+  }
+  function t(iso) {
+    if (!iso)
+      return null;
+    const v = Date.parse(iso);
+    return Number.isFinite(v) ? v : null;
+  }
+  function usd(v) {
+    return `$${(Number.isFinite(v) ? v : 0).toFixed(2)}`;
+  }
+  function words(s) {
+    return s.replace(/_/g, " ");
+  }
+  function bar(fraction, level) {
+    const w = Math.round(Math.max(0, Math.min(1, fraction)) * 100);
+    return `<span class="dbx-bar" data-level="${level}"><i style="width:${w}%"></i></span>`;
+  }
+  function live(cls, at, mode, template) {
+    return `<span class="${cls}" data-at="${at}" data-mode="${mode}" data-template="${esc(template)}"></span>`;
+  }
+  function fillLive(root, now) {
+    for (const el of root.querySelectorAll("[data-at][data-mode]")) {
+      const at = Number(el.dataset.at);
+      const ms = el.dataset.mode === "since" ? now - at : at - now;
+      el.textContent = (el.dataset.template ?? "{}").replace("{}", durationText(ms));
+    }
+  }
+  function chain(steps, at, failed, all) {
+    return steps.map((_, i) => {
+      if (all || i < at)
+        return "done";
+      if (i === at)
+        return failed ? "failed" : "current";
+      return "todo";
+    });
+  }
+  function stepsHTML(name, steps, status, events) {
+    const items = steps.map(([key, label], i) => {
+      const ev = [...events].reverse().find((e) => name === "provision" ? e.step === key : e.step === "" && e.state === key);
+      const when = ev ? new Date(ev.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "";
+      const title = [label, when, ev?.detail ?? ""].filter(Boolean).join(" · ");
+      return `<li data-step="${key}" data-status="${status[i]}" title="${esc(title)}"><span class="dbx-dot" aria-hidden="true"></span>${esc(label)}</li>`;
+    });
+    return `<ol class="dbx-steps" data-chain="${name}" aria-label="${name === "provision" ? "Provisioning" : "Teardown"} steps">${items.join("")}</ol>`;
+  }
+  function provisionStatus(b) {
+    const idx = PROVISION.findIndex(([k]) => k === b.step);
+    if (PROVISIONING.has(b.state))
+      return chain(PROVISION, Math.max(idx, 0), false, false);
+    if (b.state === "failed")
+      return chain(PROVISION, Math.max(idx, 0), true, false);
+    return chain(PROVISION, PROVISION.length, false, true);
+  }
+  function teardownStatus(b) {
+    const idx = TEARDOWN.findIndex(([k]) => k === b.state);
+    return chain(TEARDOWN, idx, false, b.state === "deleted");
+  }
+  function metricsHTML(b) {
+    if (PROVISIONING.has(b.state))
+      return "";
+    if (!b.active || !b.minute) {
+      return b.active ? `<p class="dbx-metrics"><span class="meta">no resource reading yet</span></p>` : "";
+    }
+    const parts = [];
+    if (b.cpu_avg_pct != null)
+      parts.push(`CPU ${Math.round(b.cpu_avg_pct)}%`);
+    if (b.mem_used_pct != null)
+      parts.push(`MEM ${Math.round(b.mem_used_pct)}% of ${gb(b.mem_total)}`);
+    if (b.load1 != null)
+      parts.push(`LD ${b.load1.toFixed(2)}`);
+    if (b.cpus > 0)
+      parts.push(`${b.cpus} CPUs`);
+    const minute = t(b.minute);
+    const age = minute === null ? "" : ` · ${live("dbx-reading", minute, "since", "reading {} ago")}`;
+    return `<p class="dbx-metrics"><span class="dbx-m">${esc(parts.join(" · "))}</span>${age}` + `<a href="/resources#${encodeURIComponent(b.host_name)}">Monitoring →</a></p>`;
+  }
+  function plural(n, one, many = one + "s") {
+    return `${n} ${n === 1 ? one : many}`;
+  }
+  function workHTML(b) {
+    if (!b.active || PROVISIONING.has(b.state))
+      return "";
+    const parts = [plural(b.active_runs, "active run")];
+    if (b.agents > 0)
+      parts.push(`${b.running_agents} of ${plural(b.agents, "agent")} running`);
+    if (b.burst_moves > 0)
+      parts.push(`${plural(b.burst_moves, "run")} burst-moved here`);
+    const runs = b.runs.map((r) => {
+      const moved = b.burst_runs.find((m) => m.id === r.id);
+      const from = moved?.from_host ? ` <span class="meta">from ${esc(moved.from_host)}</span>` : "";
+      return `<li><span class="status st-${esc(r.status)}">${esc(r.status)}</span><a href="/workflow-runs/${encodeURIComponent(r.id)}">${esc(r.title || r.id)}</a>${from}</li>`;
+    });
+    return `<div class="dbx-work"><p>${esc(parts.join(" · "))}</p>${runs.length ? `<ul class="dbx-runs">${runs.join("")}</ul>` : ""}</div>`;
+  }
+  function timersHTML(b) {
+    const out = [];
+    if (b.state === "ready" || b.state === "draining") {
+      const idle = t(b.idle_since);
+      if (idle !== null) {
+        const ends = idle + b.idle_timeout_min * 60000;
+        out.push(`<span class="dbx-idle">${live("", idle, "since", "idle {}")} · ${live("", ends, "until", "tears down in {}")}</span>`);
+      } else {
+        out.push(`<span class="dbx-idle">busy · idle teardown after ${esc(durationText(b.idle_timeout_min * 60000))} idle</span>`);
+      }
+    }
+    if (b.active && !TEARING_DOWN.has(b.state) || b.state === "draining") {
+      const hard = t(b.hard_expires_at);
+      if (hard !== null) {
+        const warned = b.hard_cap_warned_at ? " is-warn" : "";
+        out.push(`<span class="dbx-hardcap${warned}">${live("", hard, "until", "hard cap in {}")}</span>`);
+      }
+    }
+    return out.length ? `<p class="dbx-timers">${out.join("")}</p>` : "";
+  }
+  function costHTML(b) {
+    const frac = b.spend_cap_usd > 0 ? b.accrued_usd / b.spend_cap_usd : 0;
+    const level = frac >= 0.9 ? "full" : frac >= 0.6 ? "near" : "ok";
+    return `<p class="dbx-cost">${bar(frac, level)}<span>${usd(b.accrued_usd)} of ${usd(b.spend_cap_usd)} cap · ${usd(b.hourly_usd)}/h</span></p>`;
+  }
+  function ageHTML(b) {
+    const created = t(b.created_at);
+    if (created === null)
+      return "";
+    const deleted = t(b.deleted_at);
+    if (deleted !== null) {
+      return `<span class="dbx-age">${live("", deleted, "since", "deleted {} ago")} after ${esc(durationText(deleted - created))}</span>`;
+    }
+    return `<span class="dbx-age">${live("", created, "since", "age {}")}</span>`;
+  }
+  function nowHTML(b) {
+    if (!PROVISIONING.has(b.state) || !b.step)
+      return "";
+    const label = PROVISION.find(([k]) => k === b.step)?.[1] ?? b.step;
+    const ev = [...b.events].reverse().find((e) => e.step === b.step);
+    const at = t(b.step_at);
+    const detail = ev?.detail ? `: ${ev.detail}` : "";
+    const since = at === null ? "" : ` (${live("", at, "since", "{}")})`;
+    return `<p class="dbx-now">${esc(label + detail)}${since}</p>`;
+  }
+  function reasonHTML(b) {
+    if (!b.delete_reason || b.state === "failed")
+      return "";
+    const wiped = b.wipe_method ? ` · wiped ${b.wipe_method}` : "";
+    return `<span class="dbx-reason">teardown: ${esc(words(b.delete_reason) + wiped)}</span>`;
+  }
+  function historyHTML(b) {
+    if (b.events.length === 0)
+      return "";
+    const rows = [...b.events].reverse().map((e) => {
+      const when = new Date(e.at).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+      const what = e.step ? PROVISION.find(([k]) => k === e.step)?.[1] ?? e.step : words(e.state);
+      const err = e.error ? ` <span class="dbx-ev-err">${esc(e.error)}</span>` : "";
+      return `<li><time datetime="${esc(e.at)}">${esc(when)}</time><b>${esc(what)}</b>${e.detail ? ` <span class="meta">${esc(words(e.detail))}</span>` : ""}${err}</li>`;
+    });
+    return `<details class="dbx-history" data-history="${esc(b.id)}"><summary>History (${plural(b.events.length, "event")})</summary><ol>${rows.join("")}</ol></details>`;
+  }
+  function boxHTML(b) {
+    const teardown = TEARING_DOWN.has(b.state) ? stepsHTML("teardown", TEARDOWN, teardownStatus(b), b.events) : "";
+    const err = b.last_error ? `<p class="dbx-error" role="alert">${esc(b.last_error)}</p>` : "";
+    const hostLink = b.active ? `<a class="dbx-name" href="#host-${encodeURIComponent(b.host_name)}">${esc(b.host_name)}</a>` : `<span class="dbx-name">${esc(b.host_name)}</span>`;
+    return `<article class="dbx" data-devbox="${esc(b.id)}" data-state="${esc(b.state)}">` + `<div class="dbx-head"><span class="dbx-state" data-state="${esc(b.state)}">${esc(b.state)}</span>${hostLink}` + `<span class="meta">${esc(words(b.provider))}</span>${ageHTML(b)}${reasonHTML(b)}</div>` + stepsHTML("provision", PROVISION, provisionStatus(b), b.events) + teardown + nowHTML(b) + err + metricsHTML(b) + workHTML(b) + timersHTML(b) + costHTML(b) + historyHTML(b) + `</article>`;
+  }
+  function monthHTML(p) {
+    if (p.month_budget_usd <= 0)
+      return p.month_spent_usd > 0 ? `This month: ${usd(p.month_spent_usd)}` : "";
+    return `This month: ${usd(p.month_spent_usd)} of ${usd(p.month_budget_usd)} budget`;
+  }
+  function mountDevboxes(section, opts = {}) {
+    const now = opts.now ?? (() => Date.now());
+    const list = section.querySelector("[data-dbx-list]") ?? section;
+    const month = section.querySelector("[data-dbx-month]");
+    const update = (p) => {
+      const boxes = Array.isArray(p.boxes) ? p.boxes : [];
+      section.hidden = !p.configured && boxes.length === 0;
+      if (month) {
+        const frac = p.month_budget_usd > 0 ? p.month_spent_usd / p.month_budget_usd : 0;
+        month.innerHTML = esc(monthHTML(p)) + (p.month_budget_usd > 0 ? bar(frac, frac >= 0.8 ? "full" : frac >= 0.5 ? "near" : "ok") : "");
+      }
+      const open = new Set([...list.querySelectorAll("details[data-history]")].filter((d) => d.open).map((d) => d.dataset.history));
+      const n = now();
+      list.innerHTML = boxes.length ? boxes.map((b) => boxHTML(b)).join("") : `<p class="dbx-empty">No devboxes in the last 24 hours.</p>`;
+      for (const d of list.querySelectorAll("details[data-history]")) {
+        if (open.has(d.dataset.history))
+          d.open = true;
+      }
+      fillLive(list, n);
+    };
+    const tick = () => fillLive(list, now());
+    let stream = openSSEStream(opts.url ?? "/api/devboxes/stream", {
+      events: ["devboxes"],
+      on: { devboxes: update }
+    });
+    const timer = setInterval(tick, 1000);
+    return {
+      update,
+      tick,
+      stop: () => {
+        clearInterval(timer);
+        stream?.close();
+        stream = null;
+      }
+    };
+  }
+
   // internal/web/ts/hosts.ts
+  var devboxes = document.getElementById("devboxes");
+  if (devboxes) {
+    mountDevboxes(devboxes);
+    if (location.hash === "#devboxes") {
+      const seen = new MutationObserver(() => {
+        if (!devboxes.hidden) {
+          seen.disconnect();
+          devboxes.scrollIntoView({ block: "start" });
+        }
+      });
+      seen.observe(devboxes, { attributes: true, attributeFilter: ["hidden"] });
+    }
+  }
   document.getElementById("sign-out")?.addEventListener("click", async () => {
     await fetch("/api/session", { method: "DELETE" });
     location.href = "/login";
