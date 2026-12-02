@@ -99,7 +99,11 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, "UPDATE hosts SET projects = $2, report_received_at = $3 WHERE name = $1", rep.Name, projects, at); err != nil {
+		// A report without its daemon lists no projects because it cannot, not because the host
+		// has none: it keeps the last, as providers do, so host_repositories does not read empty
+		// while the link reconnects (a dependent run released then failed start-time validation).
+		if _, err := tx.Exec(ctx, "UPDATE hosts SET projects = CASE WHEN $4 THEN $2 ELSE projects END, report_received_at = $3 WHERE name = $1",
+			rep.Name, projects, at, ps.Connected); err != nil {
 			return err
 		}
 		if rep.Sandbox != nil {

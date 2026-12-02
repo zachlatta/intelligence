@@ -543,6 +543,7 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, error = $3, queue_reason = '',
+			start_check_wait_since = NULL, start_check_retry_at = NULL, start_check_ready_since = NULL,
 			updated_at = $4, finished_at = $4 WHERE id = $1`, r.ID, Failed, reason, now); err != nil {
 			return err
 		}
@@ -560,6 +561,26 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 	}
 	if err := ownsHost(ctx, tx, r.Account, r.Host); err != nil {
 		return failStart(err.Error())
+	}
+	// notReported refuses a repository the host does not report (want, when given, ranks the
+	// ones it does): at once, unless the host reports none at all, which is a host that is not
+	// ready, not one without the repository, so the check waits and retries (startCheckWait).
+	notReported := func(msg, want string) error {
+		none, err := reportsNoRepositories(ctx, tx, r.Host)
+		if err != nil {
+			return err
+		}
+		if none {
+			return e.startCheckWait(ctx, tx, r, msg+reportedReposHint(want, nil), failStart)
+		}
+		if want != "" {
+			hint, err := ReportedReposHint(ctx, tx, r.Host, want)
+			if err != nil {
+				return err
+			}
+			msg += hint
+		}
+		return failStart("start-time validation failed: " + msg)
 	}
 
 	repo := r.Repo
@@ -580,11 +601,7 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 				selected = true
 				repo = requestedRepo
 			case explicit:
-				hint, err := ReportedReposHint(ctx, tx, r.Host, requestedRepo)
-				if err != nil {
-					return err
-				}
-				return failStart(fmt.Sprintf("start-time validation failed: requested repository %s is not reported on host %s%s", requestedRepo, r.Host, hint))
+				return notReported(fmt.Sprintf("requested repository %s is not reported on host %s", requestedRepo, r.Host), requestedRepo)
 			}
 			// Only hinted at and not reported: the project finder chooses, as for a run with no dependencies.
 		}
@@ -596,12 +613,16 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 			return err
 		}
 		if !has {
-			return failStart(fmt.Sprintf("start-time validation failed: repository %s is not reported on host %s", repo, r.Host))
+			return notReported(fmt.Sprintf("repository %s is not reported on host %s", repo, r.Host), "")
 		}
 	case ProjectMap:
 		var verifiedOutline, verifiedCommit string
 		if d.Project.TreeSource != nil {
 			if verifyErr != nil {
+				var refusal *Refusal
+				if errors.As(verifyErr, &refusal) && refusal.HostNotReady {
+					return e.startCheckWait(ctx, tx, r, verifyErr.Error(), failStart)
+				}
 				return failStart("start-time validation failed: " + verifyErr.Error())
 			}
 			var hasTreeRepo bool
@@ -609,7 +630,7 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 				return err
 			}
 			if !hasTreeRepo {
-				return failStart(fmt.Sprintf("start-time validation failed: treeSource repository %s is not reported on host %s", d.Project.TreeSource.Directory, r.Host))
+				return notReported(fmt.Sprintf("treeSource repository %s is not reported on host %s", d.Project.TreeSource.Directory, r.Host), "")
 			}
 			vt := verifiedTreeFrom(ctx)
 			if vt == nil || vt.host != r.Host || vt.dir != d.Project.TreeSource.Directory || vt.path != d.Project.TreeSource.Path {
@@ -627,7 +648,7 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 			return err
 		}
 		if !has {
-			return failStart(fmt.Sprintf("start-time validation failed: mapped repository %s is not reported on host %s", route.Directory, r.Host))
+			return notReported(fmt.Sprintf("mapped repository %s is not reported on host %s", route.Directory, r.Host), "")
 		}
 		selected = true
 		repo = route.Directory
@@ -672,7 +693,7 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 		status = Queued
 	}
 	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, error = '', queue_reason = $3,
-		repo = $4, project_selected = $5, estimated_memory_bytes = $6, updated_at = $7, admission_reason = $8,
+		start_check_wait_since = NULL, start_check_retry_at = NULL, start_check_ready_since = NULL, repo = $4, project_selected = $5, estimated_memory_bytes = $6, updated_at = $7, admission_reason = $8,
 		estimated_memory_source = $9 WHERE id = $1`,
 		r.ID, status, why, repo, selected, estimate.Bytes, now, admitReason, estimate.Source); err != nil {
 		return err
@@ -718,9 +739,10 @@ func (e *Engine) ReconcileDependencies(ctx context.Context) error {
 			WHERE r.status = $1
 			  AND (
 				EXISTS (SELECT 1 FROM workflow_run_dependency_status ds WHERE ds.run_id = r.id AND ds.state = 'blocked')
-				OR NOT EXISTS (SELECT 1 FROM workflow_run_dependency_status ds WHERE ds.run_id = r.id AND ds.state NOT IN ('satisfied', 'overridden'))
+				OR (NOT EXISTS (SELECT 1 FROM workflow_run_dependency_status ds WHERE ds.run_id = r.id AND ds.state NOT IN ('satisfied', 'overridden'))
+					AND (r.start_check_retry_at IS NULL OR r.start_check_retry_at <= $2))
 			  )
-			ORDER BY r.created_at, r.id`, WaitingDependency)
+			ORDER BY r.created_at, r.id`, WaitingDependency, e.Now())
 		if err != nil {
 			return errors.Join(append(errs, err)...)
 		}

@@ -97,3 +97,12 @@ func RepoReportedFor(ctx context.Context, q repoQuerier, account int64, host, di
 		WHERE k.account_id = $1 AND hr.directory = $2)`, account, dir).Scan(&has)
 	return has, err
 }
+
+// reportsNoRepositories says whether host reports no repositories at all. A host that normally
+// reports dozens has not lost them: it is not ready yet (its Paseo daemon has just restarted, say),
+// so start-time validation waits for it rather than failing the run (startCheckWait).
+func reportsNoRepositories(ctx context.Context, q repoQuerier, host string) (bool, error) {
+	var none bool
+	err := q.QueryRow(ctx, "SELECT NOT EXISTS (SELECT 1 FROM host_repositories WHERE host = $1)", host).Scan(&none)
+	return none, err
+}
