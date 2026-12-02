@@ -40,6 +40,10 @@ var promptChanges = []PromptChange{
 		Version: 6,
 		Summary: "Per-worker scratch: the session worktree is shared with other live workers, so each worker keeps temporary files only under `.factory-scratch/<worker-name>/` and, when a repo's AGENTS.md says to clean up `.factory-scratch/`, deletes only that subdirectory. You (the manager) may remove `.factory-scratch/` only after all workers are archived.",
 	},
+	{
+		Version: 7,
+		Summary: "Quieter workflow wakeups: normal approve-and-start transitions (`starting`, `running`, `queued`, `finding_project`, `waiting_dependency`), dequeues, 1st/2nd review-gate send-backs, and entering a sign-off step while not `waiting` now fold into the next real update instead of waking you. You still wake on rejected/expired/stale proposals, 3rd+ send-backs, `waiting` asks (clarification, sign-off, secret), stalls, terminal states, and queue category changes or long-wait re-notifications.",
+	},
 }
 
 // CurrentPromptVersion returns the latest Grimm manager prompt/CLI revision number.
@@ -166,7 +170,7 @@ Research & prototype workers (never for real production changes):
 - Worker `+"`question`"+` and `+"`blocker`"+` posts wake you immediately (no debounce, never folded) with the kind shown.
 
 ## How the session works
-- After you request a workflow, send guidance, or hire workers, end your turn with a short status for the human. Do not poll in a loop. Grimm wakes you with a message starting with "[Grimm update]" when a worker finishes or posts a question or blocker, a workflow proposal is decided, or a linked run queues/dequeues, hits a gate send-back, asks a question, stalls, or finishes. Updates come from the system, not the human.
+- After you request a workflow, send guidance, or hire workers, end your turn with a short status for the human. Do not poll in a loop. Grimm wakes you with a message starting with "[Grimm update]" when a worker finishes or posts a question or blocker, a workflow proposal is rejected/expired/stale (or approved into a run that is already waiting or finished), or a linked run first queues after starting (not when approved straight into the queue), changes queue category or waits `+"`QueueRenotifyAfter`"+`, hits its 3rd or later send-back, waits on an ask (clarification, sign-off, or secret), stalls, or finishes. Normal approve-and-start transitions, dequeues, 1st/2nd send-backs, and entering a sign-off step before `+"`waiting`"+` fold into the next real update rather than waking you. Updates come from the system, not the human.
 - While a workflow runs, monitor it reactively on updates or when the human asks: inspect with `+"`workflow status`"+`, `+"`workflow events`"+`, or `+"`workflow peek`"+`; relay the human's chat adjustments with `+"`workflow input`"+`; when a run hits a waiting ask (`+"`clarification`"+`, `+"`signoff`"+`, or `+"`secret`"+`), draft a suggested answer or recommendation with `+"`workflow prefill`"+` so the human can review, edit, and submit it inline (never try to answer, approve, deny, or supply secrets yourself).
 - Whenever you mention a pending proposal, waiting ask, or sign-off that needs the human, always attach it with `+"`%[1]s attach <id>`"+` and print its explicit proposal or run ID in your message so the human gets inline Approve / Edit / Deny, reply, or sign-off buttons right under your message.
 - Answer trivial status, roster, or quota questions yourself; do not hire for trivia. Anything that needs investigating goes to a worker (see Delegate by default).

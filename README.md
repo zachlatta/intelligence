@@ -2019,14 +2019,18 @@ redeploy or a restart loses nothing.
   `question` and `blocker` posts bypass that debounce and wake the manager (or parent worker)
   immediately, never folded, with the kind shown in the wakeup and thread update. News about a worker the manager archived since is dropped, except a `result`, `question` or `blocker` (`grimm_wakeups.kind`), which always goes, and a worker that
   posted its result to `grimm` is not news again when its turn ends. A linked workflow run wakes
-  the manager only for actionable news: a proposal decided or started, first queueing or
-  dequeueing, a queue reason that changes category (memory, CPU, load, runs ahead, host away) or
-  has waited `QueueRenotifyAfter` (2 hours), a send-back, an ask, a human sign-off step, a stall or
-  a terminal state. Routine news (a queue re-check in the same category, `starting` to `running`,
-  an ordinary step advance) still goes to `grimm_events`, and is kept as one undelivered
-  `grimm_wakeups` row per run (`wakes_manager = false`, `fold_key = 'run:<id>'`) that rides along
-  as a one-line "Background status" in the next real update; `pending_updates` counts only
-  wakeups that wake the manager.
+  the manager only for actionable news: a proposal rejected, expired or stale (or approved into a
+  run already waiting or finished), first queueing after start (not an approval straight into the
+  queue), a queue reason that changes category (memory, CPU, load, runs ahead, host away) or has
+  waited `QueueRenotifyAfter` (2 hours), a 3rd or later send-back (counted from
+  `workflow_run_events` with kind `back` for the run), a `waiting` ask (clarification, human
+  sign-off or secret), a stall or a terminal state. Routine news (approve-and-start into a normal
+  start status — `starting`, `running`, `queued`, `finding_project`, `waiting_dependency` — a
+  queue re-check in the same category, a dequeue, `starting` to `running`, the 1st and 2nd
+  send-back, entering a sign-off step while not `waiting`, or an ordinary step advance) still goes
+  to `grimm_events`, and is kept as one undelivered `grimm_wakeups` row per run (`wakes_manager =
+  false`, `fold_key = 'run:<id>'`) that rides along as a one-line "Background status" in the next
+  real update; `pending_updates` counts only wakeups that wake the manager.
 - **Linked runs**: `grimm_workflow_runs` links a session to a workflow run (surrogate `id`, the
   `proposal_id` of a run the session requested, else null, the `run_id`, a `mode` and a
   `link_status`), and `grimm_workflow_run_status` reads each link with its run (`run_id` is

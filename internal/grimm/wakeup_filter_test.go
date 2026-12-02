@@ -1003,3 +1003,24 @@ func TestWorkflowApproveStartAndDequeueFoldWhileActionableWakes(t *testing.T) {
 		}
 	}
 }
+
+func TestManagerPromptDocumentsFoldedWakeupRules(t *testing.T) {
+	t.Parallel()
+	sess := Session{ID: "11111111-1111-4111-8111-111111111111", Host: "host-1", Repo: "/w/desk", Branch: "grimm/11111111", MaxWorkers: 10}
+	mp := managerPrompt(sess, []string{SeedDirective}, []string{"Check status"})
+	for _, want := range []string{
+		"rejected/expired/stale",
+		"3rd or later send-back",
+		"Normal approve-and-start transitions, dequeues, 1st/2nd send-backs, and entering a sign-off step before `waiting` fold",
+	} {
+		if !strings.Contains(mp, want) {
+			t.Errorf("managerPrompt missing updated wakeup rule %q", want)
+		}
+	}
+	if strings.Contains(mp, "queues/dequeues, hits a gate send-back") {
+		t.Error("managerPrompt still lists old wake conditions (queues/dequeues, hits a gate send-back)")
+	}
+	if v := CurrentPromptVersion(); v < 7 {
+		t.Errorf("CurrentPromptVersion() = %d, want >= 7 for updated wakeup rules", v)
+	}
+}
