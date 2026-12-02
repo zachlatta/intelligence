@@ -24,6 +24,7 @@
 <main class="container page mid">
 <div class="page-head">
   <div><h1>Plans</h1><p class="sub">How much of each login's windows was used over time, and its weekly peaks.</p></div>
+  <a class="btn sm" href="/credentials" title="The plan logins Intelligence holds and leases to hosts">Credentials</a>
   <nav class="segmented" aria-label="Range">{{range $d := (list 1 7 30 90)}}<a href="/usage?days={{$d}}"{{if eq $d $.Days}} class="on"{{end}}>{{$d}}d</a>{{end}}</nav>
 </div>
 {{range .Problems}}<p class="banner">{{.}}</p>{{end}}

@@ -15,9 +15,9 @@
 <script src="/localtime.js" defer></script>
 <script src="/pageload.js" defer></script>{{end}}
 {{define "navswitcher"}}<div class="nav-sw" id="nav-sw">
-  <button type="button" class="nav-sw-btn" id="nav-sw-btn" aria-expanded="false" aria-controls="nav-menu" aria-haspopup="true" aria-label="Switch page ({{if eq . "/"}}Grimm{{else if eq . "/hosts"}}Hosts{{else if eq . "/workflows"}}Workflows{{else if eq . "/workflow-proposals"}}Proposals{{else if eq . "/schedules"}}Schedules{{else if eq . "/usage"}}Plans{{else if eq . "/resources"}}Host monitoring{{else if eq . "/whats-new"}}What's New{{else if eq . "/account"}}Account{{else}}Intelligence{{end}})">
+  <button type="button" class="nav-sw-btn" id="nav-sw-btn" aria-expanded="false" aria-controls="nav-menu" aria-haspopup="true" aria-label="Switch page ({{if eq . "/"}}Grimm{{else if eq . "/hosts"}}Hosts{{else if eq . "/workflows"}}Workflows{{else if eq . "/workflow-proposals"}}Proposals{{else if eq . "/schedules"}}Schedules{{else if eq . "/usage"}}Plans{{else if eq . "/credentials"}}Credentials{{else if eq . "/resources"}}Host monitoring{{else if eq . "/whats-new"}}What's New{{else if eq . "/account"}}Account{{else}}Intelligence{{end}})">
     <svg class="brand-mark" viewBox="0 0 20 20" aria-hidden="true"><rect width="20" height="20" rx="5" fill="currentColor"/><path d="M6 13.5 10 6l4 7.5" fill="none" stroke="var(--panel)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-    <span class="nav-sw-label">{{if eq . "/"}}Grimm{{else if eq . "/hosts"}}Hosts{{else if eq . "/workflows"}}Workflows{{else if eq . "/workflow-proposals"}}Proposals{{else if eq . "/schedules"}}Schedules{{else if eq . "/usage"}}Plans{{else if eq . "/resources"}}Host monitoring{{else if eq . "/whats-new"}}What's New{{else if eq . "/account"}}Account{{else}}Intelligence{{end}}</span>
+    <span class="nav-sw-label">{{if eq . "/"}}Grimm{{else if eq . "/hosts"}}Hosts{{else if eq . "/workflows"}}Workflows{{else if eq . "/workflow-proposals"}}Proposals{{else if eq . "/schedules"}}Schedules{{else if eq . "/usage"}}Plans{{else if eq . "/credentials"}}Credentials{{else if eq . "/resources"}}Host monitoring{{else if eq . "/whats-new"}}What's New{{else if eq . "/account"}}Account{{else}}Intelligence{{end}}</span>
     <span class="nav-sw-badge" id="nav-sw-proposals" hidden></span>
     <span class="nav-sw-dot" id="nav-sw-whatsnew" hidden aria-hidden="true"></span>
     <span class="nav-sw-caret" aria-hidden="true">▾</span>
@@ -29,6 +29,7 @@
     <a data-shortcut="4" data-kbd="⌘4" href="/workflow-proposals" id="proposals-nav"{{if eq . "/workflow-proposals"}} aria-current="page"{{end}}>Proposals<span id="proposals-count"></span></a>
     <a data-shortcut="5" data-kbd="⌘5" href="/schedules"{{if eq . "/schedules"}} aria-current="page"{{end}}>Schedules</a>
     <a data-shortcut="6" data-kbd="⌘6" href="/usage"{{if eq . "/usage"}} aria-current="page"{{end}}>Plans</a>
+    <a href="/credentials"{{if eq . "/credentials"}} aria-current="page"{{end}}>Credentials</a>
     <a data-shortcut="7" data-kbd="⌘7" href="/resources"{{if eq . "/resources"}} aria-current="page"{{end}}>Host monitoring</a>
     <a data-shortcut="8" data-kbd="⌘8" href="/whats-new" id="nav-whats-new"{{if eq . "/whats-new"}} aria-current="page"{{end}}>What's New<span class="unseen-count" aria-hidden="true" hidden></span></a>
     <hr class="nav-sep">
