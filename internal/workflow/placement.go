@@ -67,9 +67,19 @@ func runPlacementRepos(ctx context.Context, tx pgx.Tx, r run) ([]string, error) 
 	if r.Status == WaitingDependency || r.Status == DependencyBlocked {
 		switch d.Project.Mode {
 		case ProjectMatch:
-			repo, err := requestedRepoForRunTx(ctx, tx, r)
+			repo, explicit, err := requestedRepoForRunTx(ctx, tx, r)
 			if err != nil {
 				return nil, err
+			}
+			if !explicit && repo != "" {
+				// Only a hint (a "Repo:" line): required only if some host of the account's has it.
+				ok, err := RepoReportedFor(ctx, tx, r.Account, HostAuto, repo)
+				if err != nil {
+					return nil, err
+				}
+				if !ok {
+					repo = ""
+				}
 			}
 			add(repo)
 		case ProjectMap:
@@ -419,12 +429,16 @@ func (e *Engine) MoveRunHost(ctx context.Context, account int64, runID, to strin
 				return err
 			}
 			for _, repo := range repos {
-				var has bool
-				if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM host_repositories WHERE host = $1 AND directory = $2)", to, repo).Scan(&has); err != nil {
+				has, err := repoReported(ctx, tx, to, repo)
+				if err != nil {
 					return err
 				}
 				if !has {
-					return bad("host %s has not reported the repository %s, which this run works in", to, repo)
+					hint, err := ReportedReposHint(ctx, tx, to, repo)
+					if err != nil {
+						return err
+					}
+					return bad("host %s has not reported the repository %s, which this run works in%s", to, repo, hint)
 				}
 			}
 			hosts = []string{to}

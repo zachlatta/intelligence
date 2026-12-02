@@ -26,8 +26,20 @@ func shortID(id string) string {
 	return id
 }
 
-// resolveWorkflow finds an active (non-deleted) workflow for account by UUID or exact
-// case-insensitive name, and returns its configured host.
+func isUUIDPrefix(s string) bool {
+	if len(s) < 6 || len(s) > 36 {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F') || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// resolveWorkflow finds an active (non-deleted) workflow for account by full UUID, unambiguous
+// UUID prefix (>=6 hex/hyphen chars), or exact case-insensitive name, and returns its configured host.
 func resolveWorkflow(ctx context.Context, tx pgx.Tx, account int64, ref string) (id, name, host string, err error) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
@@ -44,33 +56,50 @@ func resolveWorkflow(ctx context.Context, tx pgx.Tx, account int64, ref string) 
 		if err != nil {
 			return "", "", "", err
 		}
-	} else {
-		rows, qerr := tx.Query(ctx, `SELECT w.id::text, w.name, coalesce(v.definition->>'host', '')
+		return id, name, host, nil
+	}
+	type match struct{ id, name, host string }
+	// lookup returns up to two active workflows matching cond, newest first.
+	lookup := func(cond string) ([]match, error) {
+		rows, err := tx.Query(ctx, `SELECT w.id::text, w.name, coalesce(v.definition->>'host', '')
 			FROM workflows w
 			JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
-			WHERE w.account_id = $1 AND lower(w.name) = lower($2) AND w.deleted_at IS NULL
+			WHERE w.account_id = $1 AND `+cond+` AND w.deleted_at IS NULL
 			ORDER BY w.updated_at DESC LIMIT 2`, account, ref)
-		if qerr != nil {
-			return "", "", "", qerr
+		if err != nil {
+			return nil, err
 		}
-		type match struct{ id, name, host string }
-		ms, cerr := pgx.CollectRows(rows, func(r pgx.CollectableRow) (match, error) {
+		return pgx.CollectRows(rows, func(r pgx.CollectableRow) (match, error) {
 			var m match
 			return m, r.Scan(&m.id, &m.name, &m.host)
 		})
-		if cerr != nil {
-			return "", "", "", cerr
+	}
+	if isUUIDPrefix(ref) {
+		ms, err := lookup(`w.id::text LIKE lower($2) || '%'`)
+		if err != nil {
+			return "", "", "", err
 		}
 		switch len(ms) {
-		case 0:
-			return "", "", "", refuse(404, "no active workflow named %q", ref)
 		case 1:
-			id, name, host = ms[0].id, ms[0].name, ms[0].host
+			return ms[0].id, ms[0].name, ms[0].host, nil
+		case 0:
+			// Fall back to exact case-insensitive name match.
 		default:
-			return "", "", "", conflict("multiple workflows are named %q; pass the workflow UUID instead", ref)
+			return "", "", "", conflict("multiple workflows match id prefix %q; pass a longer id or full UUID", ref)
 		}
 	}
-	return id, name, host, nil
+	ms, err := lookup(`lower(w.name) = lower($2)`)
+	if err != nil {
+		return "", "", "", err
+	}
+	switch len(ms) {
+	case 0:
+		return "", "", "", refuse(404, "no active workflow named %q", ref)
+	case 1:
+		return ms[0].id, ms[0].name, ms[0].host, nil
+	default:
+		return "", "", "", conflict("multiple workflows are named %q; pass the workflow UUID instead", ref)
+	}
 }
 
 // chooseRunHost is the host a requested run starts on: hostFlag, one of account's hosts, or
@@ -89,9 +118,8 @@ func chooseRunHostFor(ctx context.Context, tx pgx.Tx, account int64, wfName, def
 	if hostFlag == workflow.HostAuto {
 		// Placed when approved, on a connected, available host with the repository and room.
 		if repo = strings.TrimSpace(repo); repo != "" && !hasDeps {
-			var has bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM host_repositories hr JOIN host_keys k ON k.host = hr.host
-				WHERE k.account_id = $1 AND hr.directory = $2)`, account, repo).Scan(&has); err != nil {
+			has, err := workflow.RepoReportedFor(ctx, tx, account, workflow.HostAuto, repo)
+			if err != nil {
 				return "", err
 			}
 			if !has {
@@ -116,12 +144,16 @@ func chooseRunHostFor(ctx context.Context, tx pgx.Tx, account int64, wfName, def
 		return "", badRequest("unknown host %s: workflow %q can run on one of this account's hosts (%s)", hostFlag, wfName, strings.Join(known, ", "))
 	}
 	if repo = strings.TrimSpace(repo); repo != "" && !hasDeps {
-		var has bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM host_repositories WHERE host = $1 AND directory = $2)`, hostFlag, repo).Scan(&has); err != nil {
+		has, err := workflow.RepoReportedFor(ctx, tx, account, hostFlag, repo)
+		if err != nil {
 			return "", err
 		}
 		if !has {
-			return "", badRequest("host %s has not reported the repository %s: pass --repo with that repository's path on %s (host_repositories lists them)", hostFlag, repo, hostFlag)
+			hint, err := workflow.ReportedReposHint(ctx, tx, hostFlag, repo)
+			if err != nil {
+				return "", err
+			}
+			return "", badRequest("host %s has not reported the repository %s%s: pass --repo with that repository's path on %s", hostFlag, repo, hint, hostFlag)
 		}
 	}
 	return hostFlag, nil
@@ -348,7 +380,10 @@ func (s *Service) requestWorkflow(ctx context.Context, account int64, host, agen
 		}
 		storedRepo := strings.TrimSpace(c.Repo)
 		if storedRepo == "" {
-			storedRepo = extractRepoPrefix(input)
+			storedRepo, err = reportedRepoPrefix(ctx, tx, locked.Account, wfHost, input)
+			if err != nil {
+				return err
+			}
 		}
 		if storedRepo != "" {
 			cardData["repo"] = storedRepo
@@ -1183,6 +1218,21 @@ func extractRepoPrefix(input string) string {
 	return ""
 }
 
+// reportedRepoPrefix is input's leading "Repo: <path>" line's path when host (or, for host auto,
+// one of account's hosts) reports that repository, else "": the line may be prose, which must not
+// become the run's explicit repository and fail it.
+func reportedRepoPrefix(ctx context.Context, tx pgx.Tx, account int64, host, input string) (string, error) {
+	prefix := extractRepoPrefix(input)
+	if prefix == "" || host == "" {
+		return "", nil
+	}
+	ok, err := workflow.RepoReportedFor(ctx, tx, account, host, prefix)
+	if err != nil || !ok {
+		return "", err
+	}
+	return prefix, nil
+}
+
 // stripRepoPrefix removes a leading "Repo: <path>" line from input so re-applying or clearing
 // a repo stays consistent with the stored repo field.
 func stripRepoPrefix(input string) string {
@@ -1274,7 +1324,13 @@ func (s *Service) UpdateWorkflowRequest(ctx context.Context, account int64, sess
 				finalInput = body
 			}
 		} else if nextRepo == "" {
-			nextRepo = extractRepoPrefix(finalInput)
+			target := curHost
+			if target == "" {
+				target = defHost
+			}
+			if nextRepo, err = reportedRepoPrefix(ctx, tx, sess.Account, target, finalInput); err != nil {
+				return err
+			}
 		}
 		if len(finalInput) > workflow.MaxAPITextBytes {
 			return badRequest("run input must contain 1 to 1048576 bytes")

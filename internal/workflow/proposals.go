@@ -231,9 +231,8 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 				}
 				if len(r.DependsOn) == 0 {
 					for _, repo := range required {
-						var has bool
-						if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM host_repositories hr JOIN host_keys k ON k.host = hr.host
-							WHERE k.account_id = $1 AND hr.directory = $2)`, account, repo).Scan(&has); err != nil {
+						has, err := RepoReportedFor(ctx, tx, account, HostAuto, repo)
+						if err != nil {
 							return err
 						}
 						if !has {
@@ -261,12 +260,16 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 					if r.Host != "" {
 						targetHost = r.Host
 					}
-					var has bool
-					if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM host_repositories WHERE host = $1 AND directory = $2)", targetHost, r.Repo).Scan(&has); err != nil {
+					has, err := repoReported(ctx, tx, targetHost, r.Repo)
+					if err != nil {
 						return err
 					}
 					if !has {
-						return bad("host %s has not reported the repository %s", targetHost, r.Repo)
+						hint, err := ReportedReposHint(ctx, tx, targetHost, r.Repo)
+						if err != nil {
+							return err
+						}
+						return bad("host %s has not reported the repository %s%s", targetHost, r.Repo, hint)
 					}
 				}
 			}
@@ -462,7 +465,21 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 				if err := tx.QueryRow(ctx, `SELECT coalesce(repo, '') FROM grimm_workflow_runs WHERE proposal_id = $1`, id).Scan(&grimmRepo); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 					return err
 				}
-				repo = strings.TrimSpace(grimmRepo)
+				// Grimm's stored repo may be a "Repo:" line's prose from before it was validated:
+				// use it only when the run's host reports it, else let the project finder choose.
+				if grimmRepo = strings.TrimSpace(grimmRepo); grimmRepo != "" {
+					target := host
+					if target == "" && current != nil {
+						target = current.Definition.Host
+					}
+					ok, err := RepoReportedFor(ctx, tx, account, target, grimmRepo)
+					if err != nil {
+						return err
+					}
+					if ok {
+						repo = grimmRepo
+					}
+				}
 			}
 			var declaredSlots []SecretRequest
 			if len(secretSlotsJSON) > 0 {

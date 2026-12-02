@@ -469,7 +469,7 @@ func TestAWorkerPromptDescribesItsTeamOnlyWhenItHasABudget(t *testing.T) {
 		t.Errorf("a flat worker's prompt changed:\n%s", flat)
 	}
 	lead := workerTreePrompt(s, Spot{Name: "athena", Role: "lead", Task: "do it", Budget: 4}, nil, nil)
-	for _, want := range []string{"## Your team", "hire budget of 4", "ctl hire", "--to athena", "archive"} {
+	for _, want := range []string{"## Your team", "hire budget of 4", "ctl hire", "--to athena", "archive <name...|all>"} {
 		if !strings.Contains(lead, want) {
 			t.Errorf("a lead's prompt lacks %q:\n%s", want, lead)
 		}

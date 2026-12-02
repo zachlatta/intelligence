@@ -59,3 +59,24 @@ func TestExtractCommitSHAsAndFormatDependencyContext(t *testing.T) {
 		t.Errorf("OrchestratorPrompt missing dependency context:\n%s", prompt)
 	}
 }
+
+func TestRankReportedRepos(t *testing.T) {
+	t.Parallel()
+	dirs := []string{"/a/alpha", "/w/infra/notes-archive", "/b/notes", "/c/zeta"}
+	for i := range 20 {
+		dirs = append(dirs, "/z/repo-"+string(rune('a'+i)))
+	}
+	got, more := rankReportedRepos("example/notes", dirs, 15)
+	if len(got) != 15 || more != len(dirs)-15 {
+		t.Fatalf("rankReportedRepos = %d shown, %d more; want 15 shown, %d more", len(got), more, len(dirs)-15)
+	}
+	if got[0] != "/b/notes" || got[1] != "/w/infra/notes-archive" {
+		t.Fatalf("rankReportedRepos order = %v, want the basename match then the substring match first", got[:3])
+	}
+	if s := reportedReposHint("/missing", nil); !strings.Contains(s, "none") {
+		t.Fatalf("hint with no repos = %q, want it to say the host reports none", s)
+	}
+	if s := reportedReposHint("example/notes", dirs); !strings.Contains(s, "/b/notes") || !strings.Contains(s, "9 more") {
+		t.Fatalf("hint = %q, want the best match and the count left out", s)
+	}
+}

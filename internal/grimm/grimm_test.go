@@ -636,3 +636,40 @@ func TestOnlyTheManagerAndTheHumanChangeDirectives(t *testing.T) {
 		t.Errorf("the human could not remove the seed rule: %v", err)
 	}
 }
+
+func TestArchiveIdempotentAndMultiWorker(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	ctx := t.Context()
+	id := r.ready()
+	r.started(id, "athena", "w1")
+	r.started(id, "iris", "w2")
+	r.started(id, "wren", "w3")
+
+	// Multi-worker archive archives all named workers in one call.
+	out, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{Verb: "archive", Args: []string{"athena", "iris"}})
+	if err != nil {
+		t.Fatalf("multi-worker archive: %v", err)
+	}
+	if out != "archived: athena, iris" {
+		t.Fatalf("multi-worker archive out = %q, want %q", out, "archived: athena, iris")
+	}
+
+	// Re-archiving an already-archived worker is an idempotent no-op (not 409).
+	out, err = r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{Verb: "archive", Args: []string{"athena"}})
+	if err != nil {
+		t.Fatalf("re-archive already-archived worker: %v", err)
+	}
+	if out != "archived: (none)" {
+		t.Fatalf("re-archive out = %q, want %q", out, "archived: (none)")
+	}
+
+	// Mixing an already-archived worker with a live worker archives the live one cleanly.
+	out, err = r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{Verb: "archive", Args: []string{"athena", "wren"}})
+	if err != nil {
+		t.Fatalf("mixed archive: %v", err)
+	}
+	if out != "archived: wren" {
+		t.Fatalf("mixed archive out = %q, want %q", out, "archived: wren")
+	}
+}

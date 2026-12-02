@@ -126,7 +126,16 @@ func (s *Service) AgentCall(ctx context.Context, changes *fleet.Changes, account
 		if c.Verb == "directive" && len(c.Args) > 0 && c.Args[0] != "list" && who.Role != "manager" {
 			return refuse(403, "only the Grimm manager changes directives; ask it on the bus (--to grimm)")
 		}
-		if !(c.Verb == "archive" && len(c.Args) > 0 && c.Args[0] == "all") { // a worker's "all" is its own subtree
+		if c.Verb == "archive" {
+			for _, target := range c.Args {
+				if target == "all" {
+					continue // a worker's "all" is its own subtree
+				}
+				if err := authorize(ctx, tx, sess.ID, who, c.Verb, target); err != nil {
+					return err
+				}
+			}
+		} else {
 			if err := authorize(ctx, tx, sess.ID, who, c.Verb, func() string {
 				if len(c.Args) > 0 {
 					return c.Args[0]
@@ -189,25 +198,35 @@ func (s *Service) AgentCall(ctx context.Context, changes *fleet.Changes, account
 			out, err = s.stopTree(ctx, tx, sess, sender, arg(0), c.Tree)
 			return err
 		case "archive":
-			target := arg(0)
-			if target == "" {
+			if len(c.Args) == 0 || (len(c.Args) == 1 && strings.TrimSpace(c.Args[0]) == "") {
 				return badRequest("archive needs a worker's name, or all")
 			}
 			var names []string
-			var err error
-			switch {
-			case target == "all" && who.Role != "manager":
-				names, err = s.archiveTree(ctx, tx, sess, who.Name, false, sender, false)
-			case target == "all":
-				names, err = s.archiveWorkers(ctx, tx, sess, "", sender)
-			default:
-				names, err = s.archiveWorkers(ctx, tx, sess, target, sender)
+			for _, target := range c.Args {
+				target = strings.TrimSpace(target)
+				if target == "" {
+					continue
+				}
+				var batch []string
+				var aerr error
+				switch {
+				case target == "all" && who.Role != "manager":
+					batch, aerr = s.archiveTree(ctx, tx, sess, who.Name, false, sender, false)
+				case target == "all":
+					batch, aerr = s.archiveWorkers(ctx, tx, sess, "", sender)
+				default:
+					batch, aerr = s.archiveWorkers(ctx, tx, sess, target, sender)
+				}
+				if aerr != nil {
+					return aerr
+				}
+				names = append(names, batch...)
 			}
 			out = "archived: " + strings.Join(names, ", ")
 			if len(names) == 0 {
 				out = "archived: (none)"
 			}
-			return err
+			return nil
 		case "directive":
 			switch arg(0) {
 			case "", "list":

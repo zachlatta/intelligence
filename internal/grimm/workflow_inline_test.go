@@ -265,6 +265,9 @@ func TestInlineEditRepoPreservationAndClear(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateWorkflow: %v", err)
 	}
+	// A "Repo:" line is stored only when the host reports that repository.
+	r.projects = []hostclient.Project{{ID: "p1", Name: "app", Kind: "git", Directory: "/w/app"}}
+	r.report()
 	sid := r.ready()
 	r.setAgent("mgr", "idle")
 

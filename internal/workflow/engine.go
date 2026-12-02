@@ -908,18 +908,22 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 		switch d.Project.Mode {
 		case ProjectMatch:
 			if explicitRepo != "" {
-				var has bool
-				if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM host_repositories WHERE host = $1 AND directory = $2)", host, explicitRepo).Scan(&has); err != nil {
+				has, err := repoReported(ctx, tx, host, explicitRepo)
+				if err != nil {
 					return err
 				}
 				if !has {
-					return bad("requested repository %s is not reported on host %s", explicitRepo, host)
+					hint, err := ReportedReposHint(ctx, tx, host, explicitRepo)
+					if err != nil {
+						return err
+					}
+					return bad("requested repository %s is not reported on host %s%s", explicitRepo, host, hint)
 				}
 				selected = true
 				repo = explicitRepo
 			} else if prefixRepo := extractRequestedRepoPrefix(input); prefixRepo != "" {
-				var has bool
-				if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM host_repositories WHERE host = $1 AND directory = $2)", host, prefixRepo).Scan(&has); err != nil {
+				has, err := repoReported(ctx, tx, host, prefixRepo)
+				if err != nil {
 					return err
 				}
 				if has {
@@ -1085,8 +1089,8 @@ func (e *Engine) startFirst(ctx context.Context, tx pgx.Tx, r run) error {
 }
 
 // repositories lists host's git repositories, including registered projects without workspaces and workspace roots as fallback.
-func repositories(ctx context.Context, tx pgx.Tx, host string) ([]string, error) {
-	rows, err := tx.Query(ctx, "SELECT DISTINCT directory FROM host_repositories WHERE host = $1 ORDER BY 1", host)
+func repositories(ctx context.Context, q repoQuerier, host string) ([]string, error) {
+	rows, err := q.Query(ctx, "SELECT DISTINCT directory FROM host_repositories WHERE host = $1 ORDER BY 1", host)
 	if err != nil {
 		return nil, err
 	}

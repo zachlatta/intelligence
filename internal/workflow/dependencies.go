@@ -502,29 +502,33 @@ func extractRequestedRepoPrefix(input string) string {
 	return ""
 }
 
-// requestedRepoForRunTx returns the explicit repository requested for a run (via r.RequestedRepo,
-// r.Repo, workflow_proposals.repo, Grimm's grimm_workflow_runs.repo, or a leading "Repo: <path>"
-// line in input), or "".
-func requestedRepoForRunTx(ctx context.Context, tx pgx.Tx, r run) (string, error) {
+// requestedRepoForRunTx returns the repository requested for a run and whether it was asked for
+// explicitly (r.RequestedRepo, r.Repo or workflow_proposals.repo: a missing one fails the run), or
+// only hinted at (Grimm's grimm_workflow_runs.repo or a leading "Repo: <path>" line in input: a
+// missing one leaves the choice to the project finder, as a run with no dependencies does), or "".
+func requestedRepoForRunTx(ctx context.Context, tx pgx.Tx, r run) (repo string, explicit bool, err error) {
 	if repo := strings.TrimSpace(r.RequestedRepo); repo != "" {
-		return repo, nil
+		return repo, true, nil
 	}
 	if repo := strings.TrimSpace(r.Repo); repo != "" {
-		return repo, nil
+		return repo, true, nil
 	}
-	var propRepo string
-	err := tx.QueryRow(ctx, `SELECT coalesce(nullif(p.repo, ''), coalesce(g.repo, ''))
+	var propRepo, grimmRepo string
+	err = tx.QueryRow(ctx, `SELECT coalesce(p.repo, ''), coalesce(g.repo, '')
 		FROM workflow_proposals p
 		LEFT JOIN grimm_workflow_runs g ON g.proposal_id = p.id
 		WHERE p.started_run_id = $1
-		LIMIT 1`, r.ID).Scan(&propRepo)
+		LIMIT 1`, r.ID).Scan(&propRepo, &grimmRepo)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return "", err
+		return "", false, err
 	}
 	if repo := strings.TrimSpace(propRepo); repo != "" {
-		return repo, nil
+		return repo, true, nil
 	}
-	return extractRequestedRepoPrefix(r.Input), nil
+	if repo := strings.TrimSpace(grimmRepo); repo != "" {
+		return repo, false, nil
+	}
+	return extractRequestedRepoPrefix(r.Input), false, nil
 }
 
 // releaseDependentRunTx re-validates a dependent run at start time (after dependencies are satisfied
@@ -562,20 +566,27 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 	selected := r.ProjectSelected
 	switch d.Project.Mode {
 	case ProjectMatch:
-		requestedRepo, err := requestedRepoForRunTx(ctx, tx, r)
+		requestedRepo, explicit, err := requestedRepoForRunTx(ctx, tx, r)
 		if err != nil {
 			return err
 		}
 		if requestedRepo != "" {
-			var has bool
-			if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM host_repositories WHERE host = $1 AND directory = $2)", r.Host, requestedRepo).Scan(&has); err != nil {
+			has, err := repoReported(ctx, tx, r.Host, requestedRepo)
+			if err != nil {
 				return err
 			}
-			if !has {
-				return failStart(fmt.Sprintf("start-time validation failed: requested repository %s is not reported on host %s", requestedRepo, r.Host))
+			switch {
+			case has:
+				selected = true
+				repo = requestedRepo
+			case explicit:
+				hint, err := ReportedReposHint(ctx, tx, r.Host, requestedRepo)
+				if err != nil {
+					return err
+				}
+				return failStart(fmt.Sprintf("start-time validation failed: requested repository %s is not reported on host %s%s", requestedRepo, r.Host, hint))
 			}
-			selected = true
-			repo = requestedRepo
+			// Only hinted at and not reported: the project finder chooses, as for a run with no dependencies.
 		}
 	case ProjectFixed:
 		selected = true
