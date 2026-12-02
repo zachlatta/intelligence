@@ -537,10 +537,9 @@ func (p *RobotProvider) rescue(ctx context.Context, number int, ip string, signe
 // authorized keyFP: until then /last can describe an earlier Rescue that may still be answering.
 // Once ctx is done it returns no pins and the last Robot error, if any.
 func (p *RobotProvider) rescueHostKeys(ctx context.Context, number int, keyFP string) (pins []string, lastRobotErr error) {
-	var robotErr error
 	note := func(err error) {
 		if ctx.Err() == nil {
-			robotErr = err
+			lastRobotErr = err
 			p.logf("devbox: reading server %d's Rescue host keys: %v", number, err)
 		}
 	}
@@ -561,7 +560,7 @@ func (p *RobotProvider) rescueHostKeys(ctx context.Context, number int, keyFP st
 			}
 		}
 		if sleepCtx(ctx, p.poll()) != nil {
-			return nil, robotErr
+			return nil, lastRobotErr
 		}
 	}
 }

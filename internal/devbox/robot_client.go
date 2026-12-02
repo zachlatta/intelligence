@@ -257,7 +257,7 @@ func (c *RobotClient) SetServerName(ctx context.Context, number int, name string
 	return c.do(ctx, http.MethodPost, "/server/"+strconv.Itoa(number), url.Values{"server_name": {name}}, nil)
 }
 
-// RobotKeyRef is a Robot host or authorized key reference.
+// RobotKeyRef is a stored key as Robot returns it (POST /key).
 type RobotKeyRef struct {
 	Key struct {
 		Name        string `json:"name"`
@@ -279,12 +279,7 @@ type RobotRescue struct {
 
 // For returns whether r is the activation that authorized keyFingerprint (Robot's MD5 form).
 func (r RobotRescue) For(keyFingerprint string) bool {
-	for _, fp := range r.AuthorizedKeys {
-		if strings.EqualFold(fp, keyFingerprint) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(r.AuthorizedKeys, func(fp string) bool { return strings.EqualFold(fp, keyFingerprint) })
 }
 
 // robotRescueJSON is the rescue object of Robot's /boot/{n}/rescue responses.
