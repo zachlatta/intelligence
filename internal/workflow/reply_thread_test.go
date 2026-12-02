@@ -32,6 +32,8 @@ func TestRequestWorkflowsGetTheProposalEmailRule(t *testing.T) {
 		"host names",
 		`"runId"`,
 		"Pass this rule to every worker",
+		"a voice memo has no thread",
+		"with its --thread-id",
 	} {
 		if !strings.Contains(ProposalEmailRule, want) {
 			t.Errorf("ProposalEmailRule missing %q", want)

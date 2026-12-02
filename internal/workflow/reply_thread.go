@@ -81,11 +81,11 @@ func replyThreadStepRule(run string, rt ReplyThread) string {
 // workflow's name and id, the repository's path and host, as plain text with a bare URL.
 const ProposalEmailRule = `When this run files a run proposal for Zach to approve (intelligence workflow propose, or propose_mutation with operation run), ` +
 	`set "runId" to this run's id, so the run he approves knows this email thread and replies in it when it lands. ` +
-	`Then email him about it in the request thread, as the zrl-bot-email skill says: HTML, with one plain sentence on what will change once he approves ` +
+	`Then email him about it, as the zrl-bot-email skill says: in the request's email thread, or a new email when there is none (a voice memo has no thread), and that email's thread is the one the approved run replies in. Make it HTML, with one plain sentence on what will change once he approves ` +
 	`(what he or the requester will see or be able to do, in their words), then an Approve button linking the proposal's approvalURL: ` +
 	`<a href="<approvalURL>" style="display:inline-block;background:#0969da;color:#ffffff;text-decoration:none;font-weight:600;padding:10px 18px;border-radius:6px">Approve</a>. ` +
 	`Nothing more is needed. Never put proposal ids, workflow names (such as Factory Task), run ids, repository names or paths, host names or the task input in its subject or body: ` +
-	`the review page shows them. The subject says the change in plain words. Record the sent email as this run's answer. Pass this rule to every worker.`
+	`the review page shows them. The subject says the change in plain words. Record the sent email as this run's answer, with its --thread-id. Pass this rule to every worker.`
 
 type proposalKey struct{}
 
