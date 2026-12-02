@@ -524,7 +524,7 @@ func (b *fakeBox) bootRescue(ip string, keys []string) {
 	}
 }
 
-// hostKey is the running Rescue's host key.
+// hostKey reads under the lock: a rotating box replaces its key on every Rescue boot.
 func (b *fakeBox) hostKey() ssh.PublicKey {
 	b.mu.Lock()
 	defer b.mu.Unlock()
