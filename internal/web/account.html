@@ -30,11 +30,13 @@
 <h2 class="section-title" id="hosts">Hosts</h2>
 {{if .Hosts}}<div class="card"><div class="table-wrap"><table class="table">
   <thead><tr><th>Host</th><th>Status</th><th title="A host that comes and goes, such as a laptop: it gets new work only while it is up and reporting">Comes and goes</th><th>Joined</th><th>Key last used</th><th></th></tr></thead>
-  <tbody>{{range .Hosts}}<tr><td><b>{{.Host}}</b></td><td>{{if .Intermittent}}<span class="dot-label"><span class="dot {{if eq .Availability "available"}}online{{else}}offline{{end}}"></span>{{if eq .Availability "available"}}available{{else}}<span class="meta">{{.Availability}}</span>{{end}}</span>{{else}}<span class="dot-label"><span class="dot {{if .Online}}online{{else}}offline{{end}}"></span>{{if .Online}}online{{else}}<span class="meta">offline</span>{{end}}</span>{{end}}</td>
+  <tbody>{{range .Hosts}}<tr><td><b>{{.Host}}</b></td><td>{{if .Archived}}<span class="dot-label"><span class="dot offline"></span><span class="meta">archived</span></span>{{else if .Intermittent}}<span class="dot-label"><span class="dot {{if eq .Availability "available"}}online{{else}}offline{{end}}"></span>{{if eq .Availability "available"}}available{{else}}<span class="meta">{{.Availability}}</span>{{end}}</span>{{else}}<span class="dot-label"><span class="dot {{if .Online}}online{{else}}offline{{end}}"></span>{{if .Online}}online{{else}}<span class="meta">offline</span>{{end}}</span>{{end}}</td>
     <td><input type="checkbox" class="intermittent" data-intermittent-host="{{.Host}}"{{if .Intermittent}} checked{{end}} aria-label="{{.Host}} comes and goes" title="Comes and goes (a laptop): new work only while it is up and reporting"></td>
     <td class="meta">{{ago $.Now .Joined}}</td><td class="meta">{{with .Used}}{{ago $.Now .}}{{else}}never{{end}}</td>
-    <td><button class="btn ghost sm remove" data-host="{{.Host}}">Remove</button></td></tr>{{end}}</tbody>
+    <td class="actions">{{if .Archived}}<button class="btn ghost sm" type="button" data-unarchive-host="{{.Host}}">Unarchive</button>{{else}}<button class="btn ghost sm" type="button" data-archive-host="{{.Host}}" title="An old host: leave it out of Host monitoring and give it no new work, keeping its key and history">Archive</button>{{end}}
+      <button class="btn ghost sm remove" data-host="{{.Host}}" title="Delete it and everything it reported; its key stops working">Remove</button></td></tr>{{end}}</tbody>
 </table></div></div>
+<p id="hosts-progress" class="progress" role="status"></p>
 {{else}}<p class="empty-state">No hosts yet.</p>{{end}}
 
 <h2 class="section-title" id="add">Add a host</h2>

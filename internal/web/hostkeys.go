@@ -152,6 +152,62 @@ func (a *app) setIntermittent(account int64) http.HandlerFunc {
 	}
 }
 
+// setArchivedRoute is POST /api/hosts/{host}/archived {"archived": true|false}: archives an old
+// host, or brings it back (fleet.Registry.SetArchived). An archived host keeps its key and history
+// but is left out of Host monitoring, the machines page and the host pickers, and takes no new
+// work. It answers 204; 404 for a host outside the account; 409 for a host with active runs. A
+// signed-in browser session sets it (Host monitoring, the account page), and so does any of the
+// account's host keys as a bearer (`intelligence hosts archive|unarchive`, for unattended agents).
+func (a *app) setArchivedRoute(w http.ResponseWriter, r *http.Request) {
+	if _, ok := bearerOf(r); ok {
+		a.hostWrite(func(acct accounts.Account, _ string) http.HandlerFunc { return a.setArchived(acct.ID) })(w, r)
+		return
+	}
+	a.write(func(v viewer) http.HandlerFunc { return a.setArchived(v.acct.ID) })(w, r)
+}
+
+func (a *app) setArchived(account int64) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		host := r.PathValue("host")
+		owns, err := a.store.Owns(r.Context(), account, host)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if !owns {
+			http.Error(w, "no such host in this account", http.StatusNotFound)
+			return
+		}
+		var req struct {
+			Archived *bool `json:"archived"`
+		}
+		if !decode(w, r, &req) {
+			return
+		}
+		if req.Archived == nil {
+			http.Error(w, `bad request: want {"archived": true} or {"archived": false}`, http.StatusBadRequest)
+			return
+		}
+		err = a.reg.SetArchived(r.Context(), host, *req.Archived, a.cfg.Now())
+		var busy *fleet.ActiveRunsError
+		switch {
+		case errors.Is(err, fleet.ErrUnknownHost):
+			http.Error(w, host+" has not reported yet", http.StatusNotFound)
+			return
+		case errors.As(err, &busy):
+			http.Error(w, busy.Error(), http.StatusConflict)
+			return
+		case err != nil:
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if !*req.Archived {
+			a.kickQueue(r.Context()) // back, it may start what waited for it
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
 // setAdmissionOverrideRoute is PUT /api/hosts/{host}/admission: sets optional per-host workflow
 // queue admission overrides without a redeploy. Accepts a signed-in browser session or any of the
 // account's host keys as a bearer token.

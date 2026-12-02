@@ -1,5 +1,8 @@
 // Login, signup, and account settings pages (/login, /account).
 
+import { wireHostArchiveButtons } from "./lib/hostarchive";
+
+
 const jsonHeaders = { "Content-Type": "application/json" };
 
 // Login & signup forms (/login).
@@ -210,6 +213,8 @@ if (mcpCreate && mcpSecret && mcpValue && mcpOut && mcpTokens && mcpUrl) {
       void send("DELETE", "/api/hosts/" + encodeURIComponent(host), null, null, () => location.reload());
     });
   }
+
+  wireHostArchiveButtons(document, document.getElementById("hosts-progress"));
 
   for (const c of document.querySelectorAll<HTMLInputElement>("input.intermittent")) {
     c.addEventListener("change", () => {

@@ -965,7 +965,8 @@ func readHosts(ctx context.Context, p *pgxpool.Pool) ([]string, error) {
 
 // taskHost is a host the task composer offers to run a task on: a host of the account's that has
 // reported. Unavailable ones (offline, or an intermittent host that is away or only just back) are
-// listed but cannot be picked: a run there would wait for it. Status says which.
+// listed but cannot be picked: a run there would wait for it. Status says which. Archived hosts
+// are not listed.
 type taskHost struct {
 	Name   string
 	Online bool
@@ -973,7 +974,7 @@ type taskHost struct {
 }
 
 func readTaskHosts(ctx context.Context, p *pgxpool.Pool) ([]taskHost, error) {
-	rows, err := p.Query(ctx, "SELECT name, coalesce(available, false), coalesce(availability, 'offline') FROM host_status ORDER BY available DESC, name")
+	rows, err := p.Query(ctx, "SELECT name, coalesce(available, false), coalesce(availability, 'offline') FROM host_status WHERE NOT archived ORDER BY available DESC, name")
 	if err != nil {
 		return nil, err
 	}

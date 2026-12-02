@@ -20,6 +20,9 @@ var hostsJS []byte
 //go:embed dist/account.js
 var accountJS []byte
 
+//go:embed dist/hostresources.js
+var hostResourcesJS []byte
+
 //go:embed dist/proposals.js
 var proposalsJS []byte
 
@@ -46,6 +49,7 @@ var (
 	archiveScript         = asset("archive.js", "text/javascript; charset=utf-8", archiveJS)
 	emailScript           = asset("email.js", "text/javascript; charset=utf-8", emailJS)
 	hostsScript           = asset("hosts.js", "text/javascript; charset=utf-8", hostsJS)
+	hostResourcesScript   = asset("hostresources.js", "text/javascript; charset=utf-8", hostResourcesJS)
 	accountScript         = asset("account.js", "text/javascript; charset=utf-8", accountJS)
 	proposalsScript       = asset("proposals.js", "text/javascript; charset=utf-8", proposalsJS)
 	schedulesScript       = asset("schedules.js", "text/javascript; charset=utf-8", schedulesJS)
@@ -61,6 +65,7 @@ func pageScriptRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /archive.js", archiveScript)
 	mux.HandleFunc("GET /email.js", emailScript)
 	mux.HandleFunc("GET /hosts.js", hostsScript)
+	mux.HandleFunc("GET /hostresources.js", hostResourcesScript)
 	mux.HandleFunc("GET /account.js", accountScript)
 	mux.HandleFunc("GET /proposals.js", proposalsScript)
 	mux.HandleFunc("GET /schedules.js", schedulesScript)

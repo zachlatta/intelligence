@@ -8,6 +8,7 @@
 <style>
   .card-head h2 { white-space: nowrap; }
   .card-head .meta { margin-left: auto; text-align: right; }
+  .card-head .archive-host { margin-left: .5rem; }
   .facts { display: flex; flex-wrap: wrap; gap: .4rem; margin: 0 0 .4rem; }
   .chart-grid { display: grid; gap: .5rem; margin-top: .6rem; }
   .chart-box h3 { margin-top: 0; }
@@ -23,7 +24,7 @@
 </div>
 {{range .Cards}}{{$host := .Host}}
 <section class="card" id="{{.Host}}">
-  <div class="card-head"><h2>{{.Host}}</h2><span class="meta">{{hostLine .Now}}</span></div>
+  <div class="card-head"><h2>{{.Host}}</h2><span class="meta">{{hostLine .Now}}</span>{{if .Archivable}}<button class="btn ghost sm archive-host" type="button" data-archive-host="{{.Host}}" title="An old host: leave it out of Host monitoring and give it no new work. Its history stays, and Unarchive brings it back.">Archive</button>{{end}}</div>
   <div class="card-body">
   <div class="facts">{{with .Now.Minute}}<span class="badge">{{.CPUs}} CPUs</span><span class="badge" title="1, 5 and 15-minute load averages; above 1 per CPU, tasks wait for a CPU">load {{printf "%.1f" .Load1}} · {{printf "%.1f" .Load5}} · {{printf "%.1f" .Load15}}{{with perCPU .}} ({{.}}){{end}}</span>{{if .SwapTotal}}<span class="badge">swap {{gb .SwapUsedMax}}/{{gb .SwapTotal}}</span>{{end}}{{with .PaseoMemMax}}<span class="badge">Paseo {{gb .}}</span>{{end}}
   {{with .DiskReadBps}}<span class="badge">read {{mbps .}}</span>{{end}}{{with .DiskWriteBps}}<span class="badge">write {{mbps .}}</span>{{end}}{{with .DiskIOPS}}<span class="badge">{{whole .}} IOPS</span>{{end}}{{with .DiskBusyAvgPct}}<span class="badge" title="the busiest disk's share of the minute with I/O in flight; near 100% it is saturated">disk busy {{whole .}}%</span>{{end}}{{end}}
@@ -52,9 +53,20 @@
   </div>
 </section>
 {{else}}
-<p class="empty-state">No host has reported its resources yet.</p>
+<p class="empty-state">{{if .Archived}}Every host is archived.{{else}}No host has reported its resources yet.{{end}}</p>
 {{end}}
+{{with .Archived}}
+<section class="card" id="archived">
+  <div class="card-head"><h2>Archived hosts</h2><span class="meta">Old hosts, put away: no charts and no new work. Their history and keys stay.</span></div>
+  <div class="table-wrap"><table class="table"><thead><tr><th>Host</th><th>Archived</th><th>Last reported</th><th></th></tr></thead>
+  <tbody>{{range .}}<tr><td><b>{{.Report.Name}}</b></td><td class="meta">{{with .ArchivedAt}}{{ago $.Now .}}{{end}}</td><td class="meta">{{ago $.Now .LastSeen}}</td>
+    <td><button class="btn ghost sm" type="button" data-unarchive-host="{{.Report.Name}}">Unarchive</button></td></tr>{{end}}</tbody>
+  </table></div>
+</section>
+{{end}}
+<p id="archive-progress" class="progress" role="status"></p>
 <footer title="{{.Version}}">version {{.Short}}</footer>
 </main>
+<script src="/hostresources.js" defer></script>
 </body>
 </html>

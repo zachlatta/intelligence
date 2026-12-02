@@ -29,7 +29,8 @@ One binary, eleven commands:
   message, watch and archive workers and to use the session's bus (Grimm, below). It reaches the
   server with the host's key, as the agent that runs it.
 - `intelligence hosts intermittent <host> on|off`: marks one of the account's hosts as one that
-  comes and goes, or not (Hosts that come and go, below). It reaches the server with the host's
+  comes and goes, or not (Hosts that come and go, below). `intelligence hosts archive <host>` and
+  `unarchive <host>` put an old host away and bring it back (Archived hosts, below). It reaches the server with the host's
   key, so an agent on any enrolled host runs it unattended.
 - `intelligence sandbox exec|probe|list|setup-paseo`: manages per-session Docker sandbox containers
   on a host and provides the Paseo provider-command wrapper (`exec`) that routes provider CLIs into
@@ -282,6 +283,8 @@ answers 204; 404 for a host outside the account; 401 with no session and no vali
 began: a stream that takes over a host still online keeps it), `available`, `availability`,
 `ephemeral` and `draining`, computed by the SQL function `host_availability(host, at)`:
 
+- `archived`: an old host put away (`hosts.archived_at` set; Archived hosts, below). It overrides
+  every other state, `draining` included; `available` is `false`.
 - `draining`: a host with `hosts.draining = true` (overrides `available`, `returning`, `away` and
   `offline`; `available` is `false` and the workflow queue and start retries refuse new work while
   existing runs finish).
@@ -388,6 +391,36 @@ an approved proposal), its runs that failed to start in the last 24 hours
 or answer resolution) are retried the same way in that transaction, the event reading
 “Automatically retried”. A retry the queue or a disabled provider refuses is logged and skipped,
 never blocking the save.
+
+### Archived hosts
+
+An old host that no longer runs anything (retired, replaced or reinstalled under another name)
+can be archived: **Archive** on its Host monitoring card or on the account page,
+`intelligence hosts archive <host>` (and `unarchive <host>`) on any enrolled host, or
+`POST /api/hosts/{host}/archived` with `{"archived": true}` (or `false`), which takes a browser
+session or any of the account's host keys as `Authorization: Bearer <key>`, as the intermittent
+route does. It answers 204; 404 for a host outside the account or one that has never reported; 409,
+saying how many, for a host with active runs (`queued`, `finding_project`, `starting`, `running`,
+`waiting` or `stalled`: archiving would hide the host they wait on). Unarchiving is never refused,
+and archiving an archived host again keeps when it was first archived.
+
+An archived host keeps its key, its row and everything it reported: past runs, transcripts and
+resource history stay readable. `hosts.archived_at` says since when; `host_status` adds `archived`
+and `archived_at`, and its `availability` is `archived` (so `host_current`, Grimm's views and
+`available` say it takes no work). Host monitoring leaves it out of the charts and lists it under
+**Archived hosts** at the end of the page, with when it was archived, when it last reported and
+**Unarchive**; the machines page leaves it out and says how many are archived; the account page
+shows it as archived with **Unarchive**; the task composer and Grimm's host picker do not offer it.
+It takes no new work: a run for it waits in the queue saying why (`queue_reason`: "is archived"),
+also at immediate priority, **Start now** answers 409, a start retry does not go to it, `host auto`
+never picks it, and Grimm refuses a new session on it. It raises no silent-host or daemon alert,
+and an alert left open from before it was archived leaves the red banner (`host_silence_current`).
+
+Archiving is a choice, not something the host reports: an archived host that comes back online
+keeps reporting (so its history is whole if it is unarchived) but stays archived until someone
+unarchives it. To delete a host outright instead, with everything it reported, use **Remove** on
+the account page (`DELETE /api/hosts/{host}`): its key stops working, and its workspaces, agents,
+transcripts and resource history go with it.
 
 ### The stream
 
@@ -2651,7 +2684,8 @@ that was down itself does not alert on every host. A silent host with active run
 `host_silence_alerts`: when it was last heard from, the runs it holds up by kind, and the OOM kills
 its probe last recorded (`oom_kills`: those in the hour up to its latest, however old, since a
 wedged host's probe often cannot upload until it is back). A host with no active runs never
-alerts, nor does one that comes and goes (`hosts.intermittent`, above): its sleep is expected.
+alerts, nor does one that comes and goes (`hosts.intermittent`, above): its sleep is expected;
+nor does an archived host (`hosts.archived_at`, Archived hosts above).
 There is one open row per host (a unique index), so the alert never repeats while the host stays
 down, on any instance or after a restart. When the host is heard from again the row
 gets `recovered_at`.
@@ -3016,6 +3050,8 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   (used, free, total), its OOM kills and its agents ranked by CPU, with their most memory and
   commands started. It lists hosts named in `HOST_MONITORING_ORDER` first in that order, then the
   remaining hosts by name (hosts with resource data but no status report after those, also by name).
+  Each card has **Archive**; archived hosts get no card and are listed under **Archived hosts**
+  (`#archived`), each with **Unarchive** (Archived hosts, above).
   The home page shows each host's CPU, load, memory, disk (and how much is free),
   a busy disk and pressure under its name, and each agent's memory beside it.
 - `GET /api/hosts/resources`: each host's newest minute, probe and agents' memory, as JSON.
@@ -3033,7 +3069,8 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   in an empty prompt starts the agent.
 - `GET /login`: signs a browser in, or makes an account, through the account APIs. Its top bar has
   no tabs, as a signed-out visitor can open none of them.
-- `GET /account`: the account's hosts (online, when each joined and last used its key), how to
+- `GET /account`: the account's hosts (online, archived, when each joined and last used its key,
+  with Archive or Unarchive and Remove), how to
   install one, the form that adds a host by its code, and the password form.
 - `GET /hosts/{host}/agents/{id}`: one agent's transcript as turns: messages rendered as Markdown
   (raw HTML shown as text, unsafe links dropped, file-share images loaded inline and other images named), thinking folded to
@@ -3096,6 +3133,9 @@ the account and enrollment routes, the host binaries and the streams (with a hos
 - `POST /api/hosts/{host}/intermittent` `{"intermittent": true|false}`: marks the host as one that
   comes and goes, or not (204; Hosts that come and go, above). A browser session or a host key of
   the same account.
+- `POST /api/hosts/{host}/archived` `{"archived": true|false}`: archives an old host, or brings it
+  back (204; 409 while it has active runs; Archived hosts, above). A browser session or a host key
+  of the same account.
 
 Writes from a browser (everything but the host's own enrollment calls) must come from this
 origin (another site's request is refused with 403), and those with a body must send JSON (else

@@ -92,7 +92,9 @@ func hostLine(h *fleet.HostNow) template.HTML {
 }
 
 type hostCard struct {
-	Host                       string
+	Host string
+	// Archivable: the host has a status row to archive (not only resource minutes left behind)
+	Archivable                 bool
 	Now                        *fleet.HostNow
 	CPU, Mem, Load, Busy, Rate template.HTML
 	Agents                     []fleet.AgentTotal
@@ -128,6 +130,7 @@ func orderHostMonitoring(hosts, preferred []string) []string {
 }
 
 // hostResourcesPage charts each host over the last ?hours= (default 1) and ranks its agents.
+// Archived hosts get no chart: they are listed at the end, each with Unarchive.
 func hostResourcesPage(cfg Config, reg *fleet.Registry) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		hours := 1
@@ -156,10 +159,16 @@ func hostResourcesPage(cfg Config, reg *fleet.Registry) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		// archived hosts are listed apart, under Archived hosts, with no charts
 		names := map[string]bool{}
 		var order []string
+		var archived []fleet.Host
 		for _, b := range hosts {
 			names[b.Report.Name] = true
+			if b.Archived {
+				archived = append(archived, b)
+				continue
+			}
 			order = append(order, b.Report.Name)
 		}
 		var extra []string
@@ -176,7 +185,7 @@ func hostResourcesPage(cfg Config, reg *fleet.Registry) http.HandlerFunc {
 			if h == nil {
 				continue
 			}
-			c := hostCard{Host: host, Now: h}
+			c := hostCard{Host: host, Archivable: names[host], Now: h}
 			hist, err := reg.HostHistory(r.Context(), host, from)
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -216,7 +225,7 @@ func hostResourcesPage(cfg Config, reg *fleet.Registry) http.HandlerFunc {
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_ = hostResourcesTmpl.Execute(w, map[string]any{"Version": cfg.Version, "Short": short(cfg.Version), "Now": now,
-			"Hours": hours, "Cards": cards})
+			"Hours": hours, "Cards": cards, "Archived": archived})
 	}
 }
 

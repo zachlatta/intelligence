@@ -1,5 +1,13 @@
 [
   {
+    "id": "archived-hosts",
+    "released": "2026-12-02",
+    "title": "Archive an old host",
+    "summary": "Each card on Host monitoring (/resources) has an Archive button, and so does each host on the account page. An archived host leaves the Host monitoring charts, the machines page and the task and Grimm host pickers, gets no new work and raises no silent-host alert, but keeps its key, its past runs and its history. It is listed under Archived hosts at the end of Host monitoring, with Unarchive to bring it back. A host with active runs cannot be archived. Agents can run intelligence hosts archive <host> (or unarchive). Remove on the account page still deletes a host outright.",
+    "media": "archived-hosts.png",
+    "mediaAlt": "A local Host monitoring page with throwaway data: the build-box card shows its CPU, memory and load charts with an Archive button in its header. Below it, an Archived hosts card reads Old hosts, put away: no charts and no new work. Their history and keys stay, and lists old-server and spare-laptop, each with when it was archived, when it last reported and an Unarchive button."
+  },
+  {
     "id": "grimm-proposal-launch-secrets",
     "released": "2026-12-02",
     "title": "Fill a proposal's secrets right on its Grimm card",

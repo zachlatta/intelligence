@@ -358,6 +358,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("POST /api/host-enrollments/claim", a.write(a.claimHost))
 	mux.HandleFunc("DELETE /api/hosts/{host}", a.write(a.removeHost))
 	mux.HandleFunc("POST /api/hosts/{host}/intermittent", a.setIntermittentRoute)
+	mux.HandleFunc("POST /api/hosts/{host}/archived", a.setArchivedRoute)
 	mux.HandleFunc("PUT /api/hosts/{host}/admission", a.setAdmissionOverrideRoute)
 	mux.HandleFunc("DELETE /api/hosts/{host}/admission", a.clearAdmissionOverrideRoute)
 	mux.HandleFunc("GET "+hostclient.StreamPath("{host}"), stream(a))
@@ -511,10 +512,20 @@ func writeJSON(w http.ResponseWriter, v any) {
 // homePage is Hosts (/hosts): the tree of the account's hosts > workspaces > agents, and its plans.
 func homePage(cfg Config, v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		list, err := v.reg.List(r.Context())
+		all, err := v.reg.List(r.Context())
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
+		}
+		// archived hosts are put away: Host monitoring lists them, with Unarchive
+		var list []fleet.Host
+		var archived []string
+		for _, b := range all {
+			if b.Archived {
+				archived = append(archived, b.Report.Name)
+				continue
+			}
+			list = append(list, b)
 		}
 		plans, err := v.reg.Plans(r.Context())
 		if err != nil {
@@ -536,6 +547,7 @@ func homePage(cfg Config, v viewer) http.HandlerFunc {
 			"Short":     short(cfg.Version),
 			"Devboxes":  cfg.DevboxReconciler != nil,
 			"Hosts":     list,
+			"Archived":  archived,
 			"Plans":     plans,
 			"Resources": res,
 			"Limits":    limits,
