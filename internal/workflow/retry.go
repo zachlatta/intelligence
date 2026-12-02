@@ -361,3 +361,67 @@ func runStallWatchdog(ctx context.Context, ticks <-chan time.Time, reconcile fun
 		}
 	}
 }
+
+// startCheckRetryEvery is how often a dependent run waiting on its host retries its start-time
+// validation: the first start retry's backoff. The queue worker (QueueEvery) tries it once due.
+const startCheckRetryEvery = 15 * time.Second
+
+// startCheckWait keeps dependent run r, released but refused at start-time validation only for a
+// host state that fixes itself (reason: the host reports no repositories at all, or a Git outline
+// read did not come back), waiting on its dependencies, as a start retry waits: it is tried again
+// every startCheckRetryEvery, says why it waits (its error), and the runs that depend on it keep
+// waiting too. While the host is offline or its Paseo daemon is not connected, fail calls failStart
+// once ReconnectWaitLimit has passed since the check first failed that way
+// (start_check_wait_since), as reconnectWait bounds a start retry; while it is ready, once
+// RetryWaitLimit has passed since this wait first saw it ready again (start_check_ready_since), so
+// a host back from a long time away has the whole RetryWaitLimit, as a fresh start retry has. The caller holds
+// the queue lock and r's row lock.
+func (e *Engine) startCheckWait(ctx context.Context, tx pgx.Tx, r run, reason string, fail func(string) error) error {
+	now := e.Now()
+	var since, readySince *time.Time
+	var connected bool
+	err := tx.QueryRow(ctx, `SELECT r.start_check_wait_since, r.start_check_ready_since,
+		coalesce((SELECT s.online AND s.connected FROM host_status s WHERE s.name = r.host), false)
+		FROM workflow_runs r WHERE r.id = $1`, r.ID).Scan(&since, &readySince, &connected)
+	if err != nil {
+		return err
+	}
+	first := now
+	if since != nil {
+		first = *since
+	}
+	// Away (offline, or its daemon not connected), the host has ReconnectWaitLimit from the first
+	// refusal, however often it comes and goes. Ready, it has the whole RetryWaitLimit from when
+	// this wait first saw it ready again, as a start retry has once its host reconnects.
+	from, limit, after := first, ReconnectWaitLimit, "it was first checked"
+	var ready *time.Time // start_check_ready_since: NULL while the host is away
+	if connected {
+		from, limit = now, RetryWaitLimit
+		if readySince != nil {
+			from = *readySince
+		}
+		ready = &from
+		if from.After(first) {
+			after = r.Host + " was ready again"
+		}
+	}
+	if !now.Before(from.Add(limit)) {
+		return fail(fmt.Sprintf("start-time validation failed: %s; it was still so %d minutes after %s at %s",
+			reason, int(limit.Minutes()), after, from.UTC().Format(time.RFC3339)))
+	}
+	deadline := from.Add(limit)
+	msg := fmt.Sprintf("Start-time validation will retry until %s: %s", deadline.UTC().Format(time.RFC3339), reason)
+	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, error = $3, queue_reason = '',
+		start_check_wait_since = $4, start_check_retry_at = $5, start_check_ready_since = $7, updated_at = $6 WHERE id = $1`,
+		r.ID, WaitingDependency, msg, first, now.Add(startCheckRetryEvery), now, ready); err != nil {
+		return err
+	}
+	if since == nil || r.Status != WaitingDependency {
+		r.Status = WaitingDependency
+		if err := e.event(ctx, tx, r, "start_check_retry", nil, nil, msg); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(r.ID))
+	return err
+}

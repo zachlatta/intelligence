@@ -47,6 +47,9 @@ type Engine struct {
 	// a host, phone pushes), with its own context, after the caller has its answer. Nil runs it
 	// inline, before the call returns.
 	Deferred func(work func(context.Context))
+	// OutlineReadWait is how long a Git outline read waits for its host (0: outlineReadWait).
+	OutlineReadWait time.Duration
+	outlines        outlineReads // Git outline reads in flight, shared and limited per host
 }
 
 // afterCommit runs work, which follows a committed change, through Deferred, or inline with ctx.
@@ -74,7 +77,11 @@ var ErrNotFound = errors.New("not found")
 type Refusal struct {
 	Conflict  bool
 	Forbidden bool
-	Msg       string
+	// HostNotReady: refused only because of a brief host state that fixes itself (the host reports
+	// no repositories yet, or did not read a Git outline in time). A dependent run's start-time
+	// validation retries it (startCheckWait); a caller that asked directly can simply ask again.
+	HostNotReady bool
+	Msg          string
 }
 
 func (r *Refusal) Error() string { return r.Msg }
@@ -596,8 +603,6 @@ func verifiedTreeFrom(ctx context.Context) *verifiedTreeData {
 	return vt
 }
 
-const gitTreeReadTimeout = 15 * time.Second
-
 // prepareVerifiedTree fetches the authoritative Git outline file from the workflow's host before
 // opening the run-creation transaction so no database locks are held during the host round-trip.
 // It returns a Refusal (400) if the workflow uses project.treeSource and the input's commit/tree
@@ -669,11 +674,20 @@ func (e *Engine) verifiedTree(ctx context.Context, account int64, workflowID, in
 		return nil, err
 	}
 	if !hasRepo {
+		none, err := reportsNoRepositories(ctx, e.p, host)
+		if err != nil {
+			return nil, err
+		}
+		if none {
+			return nil, &Refusal{HostNotReady: true, Msg: fmt.Sprintf("treeSource repository %s is not reported on host %s%s",
+				d.Project.TreeSource.Directory, host, reportedReposHint("", nil))}
+		}
 		return nil, bad("treeSource repository %s is not reported on host %s", d.Project.TreeSource.Directory, host)
 	}
 	content, err := e.fetchGitFileFromHost(ctx, host, d.Project.TreeSource.Directory, hdr.commitSHA, d.Project.TreeSource.Path)
 	if err != nil {
-		return nil, bad("could not verify contract_tree against Git (%s@%s): %s", d.Project.TreeSource.Path, hdr.commitSHA, err)
+		return nil, &Refusal{HostNotReady: outlineReadRetryable(err),
+			Msg: fmt.Sprintf("could not verify contract_tree against Git (%s@%s): %s", d.Project.TreeSource.Path, hdr.commitSHA, err)}
 	}
 	return &verifiedTreeData{
 		host:    host,
@@ -682,62 +696,6 @@ func (e *Engine) verifiedTree(ctx context.Context, account int64, workflowID, in
 		commit:  hdr.commitSHA,
 		content: content,
 	}, nil
-}
-
-func (e *Engine) fetchGitFileFromHost(ctx context.Context, host, dir, commit, filePath string) (string, error) {
-	args, err := json.Marshal(hostclient.ReadGitFileArgs{
-		Directory: dir,
-		Commit:    commit,
-		Path:      filePath,
-	})
-	if err != nil {
-		return "", err
-	}
-	cmd, err := e.reg.Enqueue(ctx, host, hostclient.ReadGitFileKind, args, 30*time.Second, e.Now())
-	if err != nil {
-		if errors.Is(err, fleet.ErrUnknownHost) {
-			return "", fmt.Errorf("host %s has not reported yet", host)
-		}
-		return "", err
-	}
-	waitCtx, cancel := context.WithTimeout(ctx, gitTreeReadTimeout)
-	defer cancel()
-
-	var changed <-chan struct{}
-	if e.Changes != nil {
-		var stop func()
-		changed, stop = e.Changes.Subscribe(fleet.CommandTopic(cmd.ID))
-		defer stop()
-	}
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		cur, err := e.reg.Command(ctx, cmd.ID)
-		if err != nil {
-			return "", err
-		}
-		if cur.Finished() {
-			if cur.Status != hostclient.CommandSucceeded {
-				msg := strings.TrimSpace(cur.Error)
-				if msg == "" {
-					msg = cur.Status
-				}
-				return "", errors.New(msg)
-			}
-			var res hostclient.CommandResult
-			if err := json.Unmarshal(cur.Result, &res); err != nil {
-				return "", fmt.Errorf("invalid host result: %w", err)
-			}
-			return res.Content, nil
-		}
-		select {
-		case <-waitCtx.Done():
-			return "", fmt.Errorf("timed out waiting for host %s to read Git outline", host)
-		case <-changed:
-		case <-ticker.C:
-		}
-	}
 }
 
 // StartRun starts account's workflow with input on host, one of the account's ("": the host its

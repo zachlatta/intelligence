@@ -206,7 +206,9 @@ The hierarchy is hosts > workspaces > agents:
   Workflow project matching and the fixed-project picker both read this view.
 
 Each report replaces its host's workspaces and agents. A host that cannot reach its daemon has none,
-so nothing stale reads as current. The `host_status` view adds `online` (the host holds a stream
+so nothing stale reads as current. Its projects (`hosts.projects`) are the exception: like its
+providers, they keep their last value until a report with its daemon connected replaces them, since a
+repository on disk does not go away while the daemon link reconnects. The `host_status` view adds `online` (the host holds a stream
 to the server, `stream_id`, which was seen within the last minute) and counts; `workspace_status`
 adds each workspace's agent counts.
 
@@ -1028,7 +1030,22 @@ are allowed; a cycle is refused (400). The edges are `workflow_run_dependencies`
 `dependents`. An approved dependent run is `waiting_dependency`: it holds no host capacity, and its
 host, repository and tree checks wait until it is released. When every dependency is satisfied the
 engine re-checks them and admits the run like any other (queued or starting), with the upstream
-runs' outcomes, branches and referenced commits added to its prompt. A dependency that fails, is
+runs' outcomes, branches and referenced commits added to its prompt. A check refused only by a host
+state that fixes itself does not fail the run: the host reports no repositories at all (a host that
+normally reports dozens has not lost them), or a Git outline read (`treeSource`) timed out, expired
+or could not fetch origin. The run stays `waiting_dependency`, its `error` saying why and until
+when, and the check is tried again every 15 seconds (`workflow_runs.start_check_retry_at`). It
+fails, saying why, only once the start retry wait has run out: while the host is offline or its
+Paseo daemon is not connected, `ReconnectWaitLimit` (60 minutes) after the check first failed that
+way (`workflow_runs.start_check_wait_since`), however often the host comes and goes; while it is
+ready, `RetryWaitLimit` (5 minutes) after the wait first saw it ready again
+(`workflow_runs.start_check_ready_since`), so a host back from a long time away has the whole five
+minutes, as a start retry has. Runs that depend
+on it keep waiting meanwhile. A host that reports repositories, but not the one asked for, still
+fails the run at once. Outline reads are shared: runs that need the same file at the same commit
+in the same repository on the same host at the same time wait on one `read_git_file`, a host is
+sent at most `workflow.OutlineReadsPerHost` (2) at once, and each waits up to 30 seconds, the
+read's own limit on the host. A dependency that fails, is
 canceled or whose proposal is rejected, withdrawn, expired or stale (under `on_success`) makes the
 run `dependency_blocked`, with a push and a phone alert (`workflow_run_dependency_alerts`); its
 page offers **Start anyway** (human browser session only) or **Cancel run**. Run and proposal pages

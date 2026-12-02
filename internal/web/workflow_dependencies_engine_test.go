@@ -533,10 +533,13 @@ func TestWorkflowDependencyRejectedProposalAndStartTimeValidationFailure(t *test
 
 	depEnrollHost(t, store, acct, "host-2")
 	now := eng.Now()
+	// host-2 reports a repository, but not the one the run needs: that fails at once. (A host that
+	// reports none at all is not ready yet, and is waited for: start_validation_retry_test.go.)
 	if err := fleet.New(d.Owner).Record(ctx, hostclient.Report{
 		Name:        "host-2",
 		CollectedAt: now,
-		Paseo:       hostclient.PaseoStatus{Connected: true, Providers: workflowCatalog()},
+		Paseo: hostclient.PaseoStatus{Connected: true, Providers: workflowCatalog(),
+			Projects: []hostclient.Project{{ID: "p9", Name: "other", Kind: "git", Directory: "/w/other"}}},
 	}, now); err != nil {
 		t.Fatalf("report host-2: %v", err)
 	}
