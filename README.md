@@ -2174,14 +2174,19 @@ redeploy or a restart loses nothing.
   clarification/sign-off/secret ask belonging to the same account—whether created by this session,
   another Grimm session, a direct workflow run, email/voice-memo trigger, or external CLI/MCP.
   `intelligence grimm ctl needs-you` (or `ctl workflow list --all`) lists everything waiting on the
-  human across the account. Attached external items are recorded in `grimm_workflow_attachments`,
+  human across the account. A batch `ctl attach` attaches the ids that still need the human and
+  lists the rest (already approved, running or finished) as skipped; it answers 409 only when none
+  does. Attached external items are recorded in `grimm_workflow_attachments`,
   exposed alongside session requests in `grimm_session_workflow_items`, and streamed live so inline
   buttons and the pinned **Needs you** tray update everywhere as soon as an item is decided in any
   session, tray, or workflow page. Approve, deny, edit, sign-off, answers, and secrets remain
   strictly human-only in the browser and account-scoped.
-- **Approve all**: when a Grimm message holds two or more plain pending proposals (attached in one
-  `ctl attach` call or named by ID), a bar under it lists them with **Approve all (N)** and a
-  **Review in Needs you** link; the cards themselves stay in the tray. The expanded tray shows the
+- **Approve all**: when a Grimm message holds two or more plain pending proposals (requested with
+  `ctl workflow request` or attached with `ctl attach` in the manager's turn, or named by ID), a
+  bar under it lists them with **Approve all (N)** and a
+  **Review in Needs you** link; the cards themselves stay in the tray. A requested proposal joins
+  its turn's reply only while it waits for the human; once decided it shows as its own status card
+  in the turn. The expanded tray shows the
   same bar for all of its plain pending proposals. One click takes at most 10, the batch route's
   limit: a bigger group offers **Approve all (10)** for the first 10 shown and notes how many more
   come after them. The first click asks to confirm inline; the
