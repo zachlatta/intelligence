@@ -129,7 +129,7 @@ func (e *Engine) retryRunLocked(ctx context.Context, tx pgx.Tx, account int64, f
 	) FROM workflow_runs r WHERE r.id = $1`, failed.ID).Scan(&failedSummary); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return "", err
 	}
-	retryCtx := WithInitialSummary(ctx, normalizeProposalSummary(failedSummary))
+	retryCtx := withRetryOf(WithInitialSummary(ctx, normalizeProposalSummary(failedSummary)), failed.ID)
 	newID, err := e.startRunWithDepsTx(retryCtx, tx, account, failed.WorkflowID, failed.Input, host, explicitRepo, time.Time{}, nil)
 	if err != nil {
 		return "", err

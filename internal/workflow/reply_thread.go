@@ -89,20 +89,34 @@ const ProposalEmailRule = `When this run files a run proposal for Zach to approv
 
 type proposalKey struct{}
 
+type retryOfKey struct{}
+
 // withProposal marks ctx as approving run proposal id, so the run it starts is linked to it
-// (linkProposalTx) before its orchestrator's prompt is written in the same transaction.
+// (linkOriginTx) before its orchestrator's prompt is written in the same transaction.
 func withProposal(ctx context.Context, id string) context.Context {
 	return context.WithValue(ctx, proposalKey{}, id)
 }
 
-// linkProposalTx records that r was started by the proposal ctx approves, as soon as r exists:
-// a fixed-project run's orchestrator prompt is written before the approval finishes, and it reads
-// the proposal (workflow_run_reply_threads) to find the thread its last step replies in.
-func linkProposalTx(ctx context.Context, tx pgx.Tx, r run) error {
-	id, _ := ctx.Value(proposalKey{}).(string)
-	if id == "" {
-		return nil
+// withRetryOf marks ctx as retrying failed run id, so the retry is linked to it (linkOriginTx)
+// before its orchestrator's prompt is written in the same transaction.
+func withRetryOf(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, retryOfKey{}, id)
+}
+
+// linkOriginTx records where r came from as soon as r exists: the proposal ctx approves
+// (started_run_id) or the failed run ctx retries (retried_from_run_id). A fixed-project run's
+// orchestrator prompt is written before the approval or retry finishes, and it reads them
+// (workflow_run_reply_threads) to find the thread its last step replies in.
+func linkOriginTx(ctx context.Context, tx pgx.Tx, r run) error {
+	if id, _ := ctx.Value(proposalKey{}).(string); id != "" {
+		if _, err := tx.Exec(ctx, "UPDATE workflow_proposals SET started_run_id = $2 WHERE id = $1 AND account_id = $3 AND started_run_id IS NULL", id, r.ID, r.Account); err != nil {
+			return err
+		}
 	}
-	_, err := tx.Exec(ctx, "UPDATE workflow_proposals SET started_run_id = $2 WHERE id = $1 AND account_id = $3 AND started_run_id IS NULL", id, r.ID, r.Account)
-	return err
+	if id, _ := ctx.Value(retryOfKey{}).(string); id != "" {
+		if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET retried_from_run_id = $2 WHERE id = $1 AND account_id = $3", r.ID, id, r.Account); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -897,7 +897,7 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 			if err := e.insertLaunchSecretsTx(ctx, tx, r, launch); err != nil {
 				return err
 			}
-			if err := linkProposalTx(ctx, tx, r); err != nil {
+			if err := linkOriginTx(ctx, tx, r); err != nil {
 				return err
 			}
 			ev, err := evaluateRunDependenciesTx(ctx, tx, id)
@@ -1032,7 +1032,7 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 		if err := e.insertLaunchSecretsTx(ctx, tx, r, launch); err != nil {
 			return err
 		}
-		if err := linkProposalTx(ctx, tx, r); err != nil {
+		if err := linkOriginTx(ctx, tx, r); err != nil {
 			return err
 		}
 		if selected {

@@ -1573,8 +1573,9 @@ last step's instructions tell it to reply there with `reply_to_message`, in plai
 now live, then anything Zach or the original requester still has to do (or "Nothing needed from
 you"), and to record that reply as the run's answer with `--thread-id`. The view is read when the
 prompt is written, not copied at approval, so an answer recorded seconds after Zach approves still
-counts. Approval links the proposal to its run (`started_run_id`) as soon as the run exists, in the
-same transaction, so a fixed-project run's first prompt already has the thread. Email and voice memo
+counts. Approval links the proposal to its run (`started_run_id`), and a retry links itself to the
+failed run (`retried_from_run_id`), as soon as the new run exists, in the same transaction, so a
+fixed-project run's first prompt already has the thread. Email and voice memo
 orchestrators also get `workflow.ProposalEmailRule`: the proposal email is HTML, one plain sentence
 on what will change, an Approve button to the approval URL, and no proposal ids, workflow names,
 run ids, repository paths or host names.

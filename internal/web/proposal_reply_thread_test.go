@@ -98,6 +98,26 @@ func TestProposedRunRepliesInItsProposersEmailThread(t *testing.T) {
 		}
 	}
 
+	// A retry of the proposed run keeps the thread, in its first prompt too: that prompt is written
+	// while the retry starts, before the retry finishes.
+	failed := propose(memo)
+	if _, err := d.Owner.Exec(ctx, `UPDATE workflow_runs SET status = 'failed', error = 'transient', finished_at = now() WHERE id = $1`, failed); err != nil {
+		t.Fatal(err)
+	}
+	rec := call(t, h, http.MethodPost, "/api/workflow-runs/"+failed+"/retry", `{}`, sameOriginFetch)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("retry = %d %s", rec.Code, rec.Body)
+	}
+	var retried struct{ ID string }
+	_ = json.Unmarshal(rec.Body.Bytes(), &retried)
+	code, res = sqlPost(t, h, q("SELECT thread_id FROM workflow_run_reply_threads WHERE run_id = '"+retried.ID+"'"))
+	if code != http.StatusOK || len(res.Rows) != 1 || res.Rows[0][0] != "T-memo" {
+		t.Fatalf("retried run's reply thread = %d %+v", code, res)
+	}
+	if p := startPrompt(retried.ID); !strings.Contains(p, "T-memo") {
+		t.Errorf("retried run's first prompt lacks the proposer's thread:\n%s", p)
+	}
+
 	// A proposer that had not recorded its answer when Zach approved (he can click Approve seconds
 	// after the email arrives) still gives the run its thread once the answer is recorded.
 	late := startRun(t, h, wfID, "Email: make taps open the right app")
