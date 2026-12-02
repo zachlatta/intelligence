@@ -57,8 +57,10 @@ func TestApplyWritesEachProvidersFile(t *testing.T) {
 	}
 	want := []string{ClaudeFile, "claude-1.json", "claude-2.json", CodexFile, AntigravityFile, StateFile}
 	sort.Strings(want)
-	if got := names(t, d.Path); strings.Join(got, " ") != strings.Join(want, " ") {
-		t.Fatalf("files %v, want %v", got, want)
+	withDirs := append([]string{"agy", "claude", "codex"}, want...)
+	sort.Strings(withDirs)
+	if got := names(t, d.Path); strings.Join(got, " ") != strings.Join(withDirs, " ") {
+		t.Fatalf("files %v, want %v", got, withDirs)
 	}
 	for _, n := range want {
 		st, err := os.Stat(filepath.Join(d.Path, n))
@@ -199,5 +201,131 @@ func TestLeaseJSON(t *testing.T) {
 	var l Lease
 	if err := json.Unmarshal([]byte(`{"provider":"codex","login":"x@example.com","file":"e30="}`), &l); err != nil || string(l.File) != "{}" {
 		t.Fatalf("%+v %v", l, err)
+	}
+}
+
+// Each leased login gets its own directory, named for the login, holding the file its CLI reads
+// there: claude/<login>/.credentials.json (CLAUDE_SECURESTORAGE_CONFIG_DIR), codex/<login>/auth.json
+// (CODEX_HOME), agy/<login>/antigravity-oauth-token. Any number of logins per provider, all at once.
+func TestApplyWritesPerLoginDirs(t *testing.T) {
+	t.Parallel()
+	d := Dir{Path: t.TempDir()}
+	ls := append(leases("claude"),
+		Lease{Provider: "codex", Login: "Second@Example.com", File: []byte(`{"tokens":{"access_token":"codex-2"}}`)},
+		Lease{Provider: "antigravity", Login: "agy2@example.com", File: []byte(`{"access_token":"agy-2"}`)})
+	if _, err := d.Apply(ls, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for path, token := range map[string]string{
+		"claude/first@example.com/.credentials.json":   "claude-tok1",
+		"claude/second@example.com/.credentials.json":  "claude-tok2",
+		"codex/first@example.com/auth.json":            "codex-access",
+		"codex/second@example.com/auth.json":           "codex-2",
+		"agy/agy@example.com/antigravity-oauth-token":  "agy-access",
+		"agy/agy2@example.com/antigravity-oauth-token": "agy-2",
+	} {
+		full := filepath.Join(d.Path, path)
+		if !strings.Contains(read(t, full), token) {
+			t.Fatalf("%s lacks %s", path, token)
+		}
+		st, _ := os.Stat(full)
+		dst, _ := os.Stat(filepath.Dir(full))
+		if st.Mode().Perm() != 0o600 || dst.Mode().Perm() != 0o700 {
+			t.Fatalf("%s modes %v %v", path, st.Mode(), dst.Mode())
+		}
+	}
+	// the legacy single-slot files stay for a devbox image's symlinks: the first codex login's
+	if !strings.Contains(read(t, filepath.Join(d.Path, CodexFile)), "codex-access") {
+		t.Fatal("legacy codex file")
+	}
+	// the login's directory, as a spawn looks it up
+	dir, err := d.LoginDir("codex", "second@example.com")
+	if err != nil || dir != filepath.Join(d.Path, "codex", "second@example.com") {
+		t.Fatalf("login dir %q %v", dir, err)
+	}
+	if _, err := d.LoginDir("claude", "nobody@example.com"); err == nil {
+		t.Fatal("found a login not leased")
+	}
+	if n, err := d.Leased("codex"); err != nil || n != 2 {
+		t.Fatalf("leased codex %d %v", n, err)
+	}
+	// a login no longer leased loses its directory; the others keep theirs, unchanged
+	before, _ := os.Stat(filepath.Join(d.Path, "claude/second@example.com/.credentials.json"))
+	if _, err := d.Apply(ls[1:], time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(d.Path, "claude/first@example.com")); !os.IsNotExist(err) {
+		t.Fatalf("revoked login dir kept: %v", err)
+	}
+	after, _ := os.Stat(filepath.Join(d.Path, "claude/second@example.com/.credentials.json"))
+	if !os.SameFile(before, after) {
+		t.Fatal("an unchanged lease was rewritten (a CLI reloads on every mtime change)")
+	}
+	// nothing leased: everything goes, directories too
+	if _, err := d.Apply(nil, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if got := names(t, d.Path); len(got) != 0 {
+		t.Fatalf("left %v", got)
+	}
+}
+
+// A login's directory name is the login made safe for a path: never a separator, never hidden,
+// never empty.
+func TestLoginDirName(t *testing.T) {
+	t.Parallel()
+	for in, want := range map[string]string{
+		"Zach@Example.com":        "zach@example.com",
+		"../../etc":               "_.._.._etc",
+		".hidden":                 "_.hidden",
+		"":                        "_",
+		"a b/c":                   "a_b_c",
+		"Someone+Tag@Example.com": "someone+tag@example.com",
+	} {
+		if got := LoginDirName(in); got != want {
+			t.Errorf("LoginDirName(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// A per-login CODEX_HOME shares everything in ~/.codex but auth.json, by symlink, so sessions,
+// config and history are the same for every login.
+func TestCodexHomeOverlay(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	for _, n := range []string{"config.toml", "sessions", "auth.json", "AGENTS.md"} {
+		if n == "sessions" {
+			_ = os.Mkdir(filepath.Join(home, n), 0o700)
+			continue
+		}
+		_ = os.WriteFile(filepath.Join(home, n), []byte(n), 0o600)
+	}
+	d := Dir{Path: t.TempDir(), CodexHome: home}
+	if _, err := d.Apply(leases("claude"), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	login := filepath.Join(d.Path, "codex", "first@example.com")
+	for _, n := range []string{"config.toml", "sessions", "AGENTS.md"} {
+		target, err := os.Readlink(filepath.Join(login, n))
+		if err != nil || target != filepath.Join(home, n) {
+			t.Fatalf("%s -> %q %v", n, target, err)
+		}
+	}
+	if st, err := os.Lstat(filepath.Join(login, "auth.json")); err != nil || !st.Mode().IsRegular() {
+		t.Fatalf("auth.json is not the lease: %v %v", st, err)
+	}
+	if !strings.Contains(read(t, filepath.Join(login, "auth.json")), "codex-access") {
+		t.Fatal("auth.json")
+	}
+	// syncing again leaves the links alone
+	if changed, err := d.Apply(leases("claude"), time.Now()); err != nil || changed {
+		t.Fatalf("again: %v %v", changed, err)
+	}
+	// the shared files are never wiped with the lease
+	if _, err := d.Apply(nil, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if read(t, filepath.Join(home, "config.toml")) != "config.toml" {
+		t.Fatal("wiping the lease touched ~/.codex")
 	}
 }
