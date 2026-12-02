@@ -514,9 +514,12 @@ type hostSettings struct {
 	AutoUpdate bool          // HOST_AUTOUPDATE: "off" keeps this binary; default on
 	// HOST_PROBE_SOCKET: the eBPF probe's socket; default /run/intelligence/probe.sock ("off": none)
 	ProbeSocket string
-	// HOST_BROKER_SECRETS_DIR: a devbox's RAM-only directory for credentials leased from the
-	// subscription broker; default /run/devbox-secrets ("off": none). Leases sync only when it exists.
+	// HOST_BROKER_SECRETS_DIR: the RAM-only directory for credentials leased from the
+	// subscription broker ("off": none). Default: /run/devbox-secrets on a devbox, else
+	// $XDG_RUNTIME_DIR/intelligence-creds on Linux, else none (macOS keeps one login per provider).
 	BrokerDir string
+	// brokerDirNamed: HOST_BROKER_SECRETS_DIR named a directory (made if missing)
+	brokerDirNamed bool
 	// HOST_DEVBOX_WIPE: "on" lets the server's devbox_header_wipe destroy this host's LUKS header at
 	// teardown (devbox-wipe header --live). Only devbox provisioning writes it; default off.
 	DevboxWipe bool
@@ -549,6 +552,7 @@ func hostConfig(getenv func(string) string, hostname func() (string, error)) (ho
 		if !filepath.IsAbs(c.BrokerDir) {
 			return c, fmt.Errorf("HOST_BROKER_SECRETS_DIR %q: want an absolute path or off", c.BrokerDir)
 		}
+		c.brokerDirNamed = true
 	}
 	if c.PaseoHome == "" {
 		c.PaseoHome = filepath.Join(getenv("HOME"), ".paseo")
@@ -629,13 +633,17 @@ func runHost(ctx context.Context) error {
 		}
 		return meters.SwitchClaude(ctx, login)
 	}
-	// a devbox (its RAM-only directory exists): credentials leased from the server's subscription
-	// broker, every minute; its logins read as auth_source 'broker' and switch in RAM
-	if st, err := os.Lstat(c.BrokerDir); c.BrokerDir != "" && err == nil && st.IsDir() {
-		dir := devboxsecrets.Dir{Path: c.BrokerDir, RequireRAM: runtime.GOOS == "linux"}
+	// credentials leased from the server's subscription broker, every minute, into RAM (a devbox's
+	// /run/devbox-secrets, any other Linux host's $XDG_RUNTIME_DIR/intelligence-creds): one
+	// directory per login, each agent started on its own; its logins read as auth_source 'broker'
+	if path, err := leaseDir(c, runtime.GOOS, os.Getenv); err != nil {
+		log.Printf("credential leases off: %v", err)
+	} else if path != "" {
+		dir := devboxsecrets.Dir{Path: path, RequireRAM: runtime.GOOS == "linux", CodexHome: filepath.Join(home, ".codex")}
 		meters.BrokerDir = dir.Path
 		b.SwitchLogin = hostclient.SwitchWithLeases(dir, b.SwitchLogin)
 		b.Leases = &hostclient.LeaseSync{Dir: dir, Fetch: hostclient.FetchLeases(nil, c.Server, b.Link.Keys)}
+		b.Watcher.Credentials = &dir
 		log.Printf("credential leases: syncing into %s", dir.Path)
 	}
 	// every minute: the host, each agent's processes, and the eBPF probe's CPU and OOM kills
@@ -847,4 +855,41 @@ func runVAPIDKeys(args []string, out io.Writer) error {
 	}
 	_, err = fmt.Fprintf(out, "VAPID_PUBLIC_KEY=%s\nVAPID_PRIVATE_KEY=%s\nVAPID_SUBJECT=%s\n", pub, priv, *subject)
 	return err
+}
+
+// leaseDir is the RAM directory the host syncs its broker leases into, or "" for none: the one
+// HOST_BROKER_SECRETS_DIR names (made 0700 if missing); a devbox's /run/devbox-secrets when it
+// exists; on any other Linux host $XDG_RUNTIME_DIR/intelligence-creds (the user's tmpfs, made
+// 0700). macOS keeps one login per provider in its Keychain, so it leases nothing by default.
+func leaseDir(c hostSettings, goos string, getenv func(string) string) (string, error) {
+	if c.BrokerDir == "" {
+		return "", nil
+	}
+	if c.brokerDirNamed {
+		return c.BrokerDir, mkdirPrivate(c.BrokerDir)
+	}
+	if st, err := os.Lstat(c.BrokerDir); err == nil && st.IsDir() {
+		return c.BrokerDir, nil
+	}
+	run := getenv("XDG_RUNTIME_DIR")
+	if goos != "linux" || run == "" || !filepath.IsAbs(run) {
+		return "", nil
+	}
+	dir := filepath.Join(run, "intelligence-creds")
+	return dir, mkdirPrivate(dir)
+}
+
+// mkdirPrivate makes dir 0700 if it is missing, and refuses a symlink or a file in its place.
+func mkdirPrivate(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	st, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+		return fmt.Errorf("%s is not a directory", dir)
+	}
+	return nil
 }
