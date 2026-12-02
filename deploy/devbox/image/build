@@ -73,7 +73,9 @@ mirror() { # mirror <org/repo> <source> <ref>
   git -C "$dest" checkout -q -B main FETCH_HEAD
   git -C "$dest" remote add origin "https://github.com/$1.git"
   git -C "$dest" -c pack.threads=1 gc -q --aggressive --prune=now
-  if git -C "$dest" config --local --get-regexp '.*' | grep -Eiq '://[^/]*@|extraheader|credential'; then
+  local config
+  config=$(git -C "$dest" config --local --get-regexp '.*')
+  if grep -Eiq '://[^/]*@|extraheader|credential' <<<"$config"; then
     echo "build: $1 has credentials in its git config" >&2
     exit 1
   fi

@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -597,13 +598,24 @@ func TestInstallInitramfsCheckReadsTheWholeListing(t *testing.T) {
 
 // A producer piped into grep -q under pipefail fails whenever grep exits before the producer is
 // done: the producer dies of SIGPIPE and the pipeline reads as false. The devbox scripts read the
-// whole output first.
+// whole output first. Any quiet grep counts: -q, -Eiq, -q -x, --quiet, --silent.
 func TestScriptsNeverPipeIntoGrepQ(t *testing.T) {
 	t.Parallel()
+	quiet := regexp.MustCompile(`\|\s*grep(\s+-[^\s-]*)*\s+(-[^\s-]*q|--quiet\b|--silent\b)`)
+	for _, bad := range []string{"a | grep -q x", "a|grep -Eiq x", "a | grep -E -q x", "a |\tgrep --quiet x", "a | grep -qx y"} {
+		if !quiet.MatchString(bad) {
+			t.Fatalf("the check misses %q", bad)
+		}
+	}
+	for _, ok := range []string{"a | grep -c x", "grep -q x <<<\"$a\"", "a | grep -E 'q'"} {
+		if quiet.MatchString(ok) {
+			t.Fatalf("the check flags %q", ok)
+		}
+	}
 	for _, s := range []string{"install/devbox-install", "wipe/devbox-wipe", "image/build", "upload", "bucket",
 		"vm/dryrun", "vm/inside", "vm/scenario", "image/rootfs/usr/local/sbin/devbox-firstboot"} {
 		for i, line := range strings.Split(readFile(t, s), "\n") {
-			if l := strings.TrimSpace(line); !strings.HasPrefix(l, "#") && strings.Contains(strings.ReplaceAll(l, " ", ""), "|grep-q") {
+			if l := strings.TrimSpace(line); !strings.HasPrefix(l, "#") && quiet.MatchString(l) {
 				t.Errorf("%s:%d pipes into grep -q: %s", s, i+1, l)
 			}
 		}
