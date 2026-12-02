@@ -190,15 +190,10 @@ func (r *Registry) List(ctx context.Context) ([]Host, error) {
 	return r.list(ctx, false, listScope{})
 }
 
-// ListWithHistory includes a run's archived agents for transcript navigation. The live fleet
-// continues to use List, so archived agents do not appear active or offer workspaces to reuse.
-func (r *Registry) ListWithHistory(ctx context.Context) ([]Host, error) {
-	return r.list(ctx, true, listScope{})
-}
-
-// AgentWorkspace finds agent agentID on host, with archived agents as ListWithHistory has them:
-// the agent, its workspace (with all its agents, in List's order) and the workspace's other
-// agents. It reads that one workspace, not the fleet. A host or agent it does not know is nil, nil.
+// AgentWorkspace finds agent agentID on host, including a run's archived agents, for transcript
+// navigation (List, the live fleet, leaves them out, so they do not appear active or offer
+// workspaces to reuse): the agent, its workspace (with all its agents, in List's order) and the
+// workspace's other agents. It reads that one workspace, not the fleet. A host or agent it does not know is nil, nil.
 func (r *Registry) AgentWorkspace(ctx context.Context, host, agentID string) (*AgentView, *WorkspaceAgents, []AgentView, error) {
 	var workspaceID string
 	err := r.p.QueryRow(ctx, "SELECT workspace_id FROM recorded_agents WHERE host = $1 AND id = $2 LIMIT 1", host, agentID).Scan(&workspaceID)
