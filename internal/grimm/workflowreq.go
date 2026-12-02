@@ -918,7 +918,9 @@ func (s *Service) prefillWorkflow(ctx context.Context, account int64, host, agen
 // attachWorkflow posts structured inline action cards in the Grimm thread for one or more
 // pending proposals or waiting workflow asks belonging to the same account (whatever session
 // or workflow created them). Strictly manager-only; never mutates proposals or runs (all
-// approvals/replies/sign-offs/secrets stay human-only).
+// approvals/replies/sign-offs/secrets stay human-only). In a batch, ids that no longer need the
+// human (approved, running, finished) are skipped and reported; the call fails with 409 only when
+// none of its ids is actionable.
 func (s *Service) attachWorkflow(ctx context.Context, account int64, host, agent string, c Call) (string, error) {
 	if len(c.Args) == 0 {
 		return "", badRequest("attach needs at least one proposal, run or steer link id")
@@ -936,6 +938,8 @@ func (s *Service) attachWorkflow(ctx context.Context, account int64, host, agent
 
 	var lines []string
 	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		lines = nil
+		var skipped []string
 		who, err := whoIs(ctx, tx, account, host, agent)
 		if err != nil {
 			return err
@@ -1012,7 +1016,8 @@ func (s *Service) attachWorkflow(ctx context.Context, account int64, host, agent
 				}
 				desc = fmt.Sprintf("waiting %s on run %s (%s)", kindLabel, shortID(m.runID), m.wfName)
 			default:
-				return conflict("workflow %s (%s) does not currently need human action (proposal=%s, run=%s)", shortID(key), m.wfName, m.pStatus, m.rStatus)
+				skipped = append(skipped, fmt.Sprintf("%s (%s) does not currently need human action (proposal=%s, run=%s)", shortID(key), m.wfName, m.pStatus, m.rStatus))
+				continue
 			}
 
 			if err := ensureSessionAttachment(ctx, tx, sess, agent, m.propID, m.runID); err != nil {
@@ -1044,8 +1049,14 @@ func (s *Service) attachWorkflow(ctx context.Context, account int64, host, agent
 			}
 			lines = append(lines, fmt.Sprintf("attached inline action for %s", desc))
 		}
+		if len(lines) == 0 && len(skipped) > 0 {
+			return conflict("workflow %s", strings.Join(skipped, "; "))
+		}
 		if len(lines) == 0 {
 			return badRequest("attach needs at least one proposal or run id")
+		}
+		for _, sk := range skipped {
+			lines = append(lines, "skipped: "+sk)
 		}
 		return notify(ctx, tx, sess.ID)
 	})

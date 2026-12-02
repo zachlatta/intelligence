@@ -252,3 +252,103 @@ func TestAttachWorkflowItemsAndEnforcements(t *testing.T) {
 		t.Fatalf("signoff attach data = %v", data)
 	}
 }
+
+// A batch attach with one pending proposal and one already-running run attaches the pending one
+// and reports the other as skipped instead of failing the whole call with 409; a batch with no
+// actionable id still fails with 409.
+func TestAttachWorkflowBatchSkipsNonActionable(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	ctx := context.Background()
+	wf := workflow.NewEngine(r.d.Owner, r.s.now)
+	r.s.Workflows = wf
+
+	def := workflow.Starting
+	def.Host = "host-1"
+	def.Orchestrator.Provider = "antigravity"
+	def.Orchestrator.Model = "gemini-4-neon-medium"
+	def.Orchestrator.Thinking = ""
+	def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	def.Steps = []workflow.Step{{ID: "build", Title: "Build", Kind: workflow.KindStep, Instructions: "Build it"}}
+	wfID, err := wf.CreateWorkflow(ctx, r.acct, "Factory Task", "Build", def)
+	if err != nil {
+		t.Fatalf("CreateWorkflow: %v", err)
+	}
+	sid := r.ready()
+	r.setAgent("mgr", "idle")
+
+	request := func(summary string) string {
+		t.Helper()
+		if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{
+			Verb: "workflow", Args: []string{"request"}, Workflow: wfID, Summary: summary, Repo: "/w/app", Text: summary,
+		}); err != nil {
+			t.Fatalf("request %s: %v", summary, err)
+		}
+		var id string
+		if err := r.d.Owner.QueryRow(ctx, `SELECT g.proposal_id::text FROM grimm_workflow_runs g JOIN grimm_messages m ON m.id = g.message_id
+			WHERE g.session_id = $1 AND m.body = $2`, sid, summary).Scan(&id); err != nil {
+			t.Fatalf("proposal id: %v", err)
+		}
+		return id
+	}
+	running := request("Already started")
+	pending := request("Still pending")
+	if running == pending {
+		t.Fatalf("both requests resolved to proposal %s", running)
+	}
+	if err := wf.Decide(ctx, r.acct, running, "approve"); err != nil {
+		t.Fatalf("Decide approve: %v", err)
+	}
+	var runID string
+	_ = r.d.Owner.QueryRow(ctx, `SELECT run_id::text FROM grimm_workflow_run_status WHERE proposal_id = $1`, running).Scan(&runID)
+	r.exec(`UPDATE workflow_runs SET status = 'running', step = 0, orchestrator_id = 'orch-a' WHERE id = $1`, runID)
+
+	countAttach := func() int {
+		t.Helper()
+		var n int
+		if err := r.d.Owner.QueryRow(ctx, `SELECT count(*) FROM grimm_messages WHERE session_id = $1 AND kind = 'workflow_attach'`, sid).Scan(&n); err != nil {
+			t.Fatalf("count workflow_attach: %v", err)
+		}
+		return n
+	}
+
+	out, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{
+		Verb: "attach", Args: []string{shortID(running), shortID(pending)}, Note: "Both from earlier",
+	})
+	if err != nil {
+		t.Fatalf("batch attach with one actionable id: %v", err)
+	}
+	if !strings.Contains(out, "attached inline action for pending proposal "+shortID(pending)) {
+		t.Fatalf("attach output = %q, want the pending proposal attached", out)
+	}
+	if !strings.Contains(out, "skipped: ") || !strings.Contains(out, shortID(running)) {
+		t.Fatalf("attach output = %q, want a skipped line for %s", out, shortID(running))
+	}
+	if n := countAttach(); n != 1 {
+		t.Fatalf("workflow_attach count = %d, want 1", n)
+	}
+	var dataRaw []byte
+	if err := r.d.Owner.QueryRow(ctx, `SELECT data FROM grimm_messages WHERE session_id = $1 AND kind = 'workflow_attach'`, sid).Scan(&dataRaw); err != nil {
+		t.Fatalf("read workflow_attach: %v", err)
+	}
+	var data map[string]any
+	_ = json.Unmarshal(dataRaw, &data)
+	if data["proposalId"] != pending {
+		t.Fatalf("workflow_attach data = %v, want proposal %s", data, pending)
+	}
+
+	// Nothing actionable in the batch: 409, and no card.
+	if _, err := r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{
+		Verb: "attach", Args: []string{shortID(running), runID},
+	}); err == nil {
+		t.Fatal("attach with no actionable id succeeded, want 409")
+	} else {
+		var ge *Error
+		if !errors.As(err, &ge) || ge.Status != 409 {
+			t.Fatalf("attach with no actionable id err = %v, want 409", err)
+		}
+	}
+	if n := countAttach(); n != 1 {
+		t.Fatalf("workflow_attach count after refused attach = %d, want 1", n)
+	}
+}

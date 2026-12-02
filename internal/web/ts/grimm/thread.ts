@@ -332,34 +332,53 @@ export function applyDeltas(deltas: GrimmThreadDelta[]): void {
 export function reconcileWorkflowAttachments(): { mergedAttachIds: Set<string>; byMsg: Map<string, GrimmMessageAttachment[]> } {
   const mergedAttachIds = new Set<string>();
   const byMsg = new Map<string, GrimmMessageAttachment[]>(); // msgItemId -> [{ proposalId, note }]
-  // Partition S.order into manager turns separated by human messages or dividers.
+  // Partition S.order into manager turns separated by human messages or dividers. A turn's
+  // workflow cards (workflow_request from `ctl workflow request`, workflow_attach from `ctl attach`)
+  // merge into its reply, once per item, so several requests share one Approve all.
   let turnStart = 0;
   const flushTurn = (from: number, to: number): void => {
     const msgs: { idx: number; it: GrimmThreadItem }[] = [];
-    const attaches: { idx: number; it: GrimmThreadItem }[] = [];
+    const cards: { idx: number; it: GrimmThreadItem }[] = [];
     for (let i = from; i < to; i++) {
       const id = S.order[i];
       if (!id) continue;
       const it = S.items.get(id);
       if (!it) continue;
       if (it.kind === "assistant_message") msgs.push({ idx: i, it });
-      else if (it.kind === "workflow_attach") attaches.push({ idx: i, it });
+      else if (it.kind === "workflow_attach" || it.kind === "workflow_request") cards.push({ idx: i, it });
     }
-    if (!msgs.length || !attaches.length) return;
-    for (const a of attaches) {
-      const d = a.it.data || {};
+    if (!msgs.length || !cards.length) return;
+    // One entry per item in the turn: an attach's note (the manager's words for the human) wins
+    // over a request's summary, which the card shows anyway.
+    const byKey = new Map<string, { entry: GrimmMessageAttachment; fromAttach: boolean }>();
+    for (const c of cards) {
+      const d = c.it.data || {};
       const key = d.itemKey || d.proposalId || d.runId || "";
       if (!key) continue;
       // Attach to the next manager message in this turn, or else the last one before it.
-      const nextMsg = msgs.find((m) => m.idx > a.idx) || msgs[msgs.length - 1];
+      const nextMsg = msgs.find((m) => m.idx > c.idx) || msgs[msgs.length - 1];
       if (!nextMsg) continue;
-      mergedAttachIds.add(a.it.item_id);
+      mergedAttachIds.add(c.it.item_id);
+      const fromAttach = c.it.kind === "workflow_attach";
+      const note = fromAttach ? (c.it.body || "") : "";
+      const prev = byKey.get(key);
+      if (prev) {
+        if (fromAttach && !prev.fromAttach) {
+          prev.entry.note = note;
+          prev.fromAttach = true;
+        }
+        if (!prev.entry.proposalId && d.proposalId) prev.entry.proposalId = d.proposalId;
+        if (!prev.entry.runId && d.runId) prev.entry.runId = d.runId;
+        continue;
+      }
+      const entry: GrimmMessageAttachment = { itemKey: key, proposalId: d.proposalId || "", runId: d.runId || "", note };
+      byKey.set(key, { entry, fromAttach });
       let list = byMsg.get(nextMsg.it.item_id);
       if (!list) {
         list = [];
         byMsg.set(nextMsg.it.item_id, list);
       }
-      list.push({ itemKey: key, proposalId: d.proposalId || "", runId: d.runId || "", note: a.it.body || "" });
+      list.push(entry);
     }
   };
   for (let i = 0; i < S.order.length; i++) {

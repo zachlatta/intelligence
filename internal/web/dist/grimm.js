@@ -1812,7 +1812,7 @@
     let turnStart = 0;
     const flushTurn = (from, to) => {
       const msgs = [];
-      const attaches = [];
+      const cards = [];
       for (let i = from;i < to; i++) {
         const id = S.order[i];
         if (!id)
@@ -1822,26 +1822,43 @@
           continue;
         if (it.kind === "assistant_message")
           msgs.push({ idx: i, it });
-        else if (it.kind === "workflow_attach")
-          attaches.push({ idx: i, it });
+        else if (it.kind === "workflow_attach" || it.kind === "workflow_request")
+          cards.push({ idx: i, it });
       }
-      if (!msgs.length || !attaches.length)
+      if (!msgs.length || !cards.length)
         return;
-      for (const a of attaches) {
-        const d = a.it.data || {};
+      const byKey = new Map;
+      for (const c of cards) {
+        const d = c.it.data || {};
         const key = d.itemKey || d.proposalId || d.runId || "";
         if (!key)
           continue;
-        const nextMsg = msgs.find((m) => m.idx > a.idx) || msgs[msgs.length - 1];
+        const nextMsg = msgs.find((m) => m.idx > c.idx) || msgs[msgs.length - 1];
         if (!nextMsg)
           continue;
-        mergedAttachIds.add(a.it.item_id);
+        mergedAttachIds.add(c.it.item_id);
+        const fromAttach = c.it.kind === "workflow_attach";
+        const note = fromAttach ? c.it.body || "" : "";
+        const prev = byKey.get(key);
+        if (prev) {
+          if (fromAttach && !prev.fromAttach) {
+            prev.entry.note = note;
+            prev.fromAttach = true;
+          }
+          if (!prev.entry.proposalId && d.proposalId)
+            prev.entry.proposalId = d.proposalId;
+          if (!prev.entry.runId && d.runId)
+            prev.entry.runId = d.runId;
+          continue;
+        }
+        const entry = { itemKey: key, proposalId: d.proposalId || "", runId: d.runId || "", note };
+        byKey.set(key, { entry, fromAttach });
         let list = byMsg.get(nextMsg.it.item_id);
         if (!list) {
           list = [];
           byMsg.set(nextMsg.it.item_id, list);
         }
-        list.push({ itemKey: key, proposalId: d.proposalId || "", runId: d.runId || "", note: a.it.body || "" });
+        list.push(entry);
       }
     };
     for (let i = 0;i < S.order.length; i++) {

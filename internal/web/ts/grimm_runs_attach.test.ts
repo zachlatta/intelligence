@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { GrimmWorkflowItem } from "./grimm/types.ts";
-import { loadGrimmRuns } from "./testutil/grimm.ts";
+import { grimmPageHTML, loadGrimm, loadGrimmRuns, sessionStream } from "./testutil/grimm.ts";
 
 // grimm_runs.js with items attached from other sessions: external proposals (including non-run
 // workflow edits) and direct waiting runs with no proposal, kept current in every inline copy and
@@ -378,6 +378,76 @@ describe("grimm_runs.js cross-session items", () => {
       expect(sent.length).toBe(1);
       expect((sent[0]!.body as { ids: string[] }).ids).toEqual(props.slice(0, 10).map((r) => r.proposal_id));
       expect(bar().textContent).toContain("10 approved");
+    } finally {
+      await dom.cleanup();
+    }
+  });
+});
+
+// grimm.js merges a manager turn's workflow cards (workflow_request and workflow_attach rows) into
+// the turn's reply, once per item, so the reply carries the cards and their Approve all.
+describe("grimm.js turn merging of workflow cards", () => {
+  const prop = (n: number) => {
+    const id = `${n}${n}${n}${n}aaaa-1111-4111-8111-111111111111`;
+    return {
+      item_key: id, proposal_id: id, proposal_operation: "run", workflow_name: "Factory Task", host: "host-1",
+      summary: `Task ${n}`, input: `Do task ${n}`, proposal_status: "pending", run_id: null, run_status: "",
+      secret_slot_count: 0, created_at: `2026-11-29T01:0${n}:00Z`,
+    };
+  };
+  const at = (s: number) => `2026-11-29T02:00:${String(s).padStart(2, "0")}Z`;
+  const load = () => loadGrimm(grimmPageHTML({ dataset: { session: "sess-1", capLimit: "100" } }), { withRuns: true });
+
+  test("two workflow requests in one turn merge into the reply with Approve all (2)", async () => {
+    const { dom, runs } = load();
+    try {
+      if (!runs) throw new Error("grimm_runs.js did not load");
+      const p1 = prop(1), p2 = prop(2);
+      runs.update([p1, p2] as unknown as GrimmWorkflowItem[]);
+      sessionStream().emit("thread", {
+        reset: true, more: false, items: [
+          { item_id: "m1", at: at(0), kind: "human", body: "Queue both tasks" },
+          { item_id: "m2", at: at(1), kind: "workflow_request", body: "Task 1", data: { proposalId: p1.proposal_id, workflowName: "Factory Task" } },
+          { item_id: "m3", at: at(2), kind: "workflow_request", body: "Task 2", data: { proposalId: p2.proposal_id, workflowName: "Factory Task" } },
+          { item_id: "t1.1", at: at(3), kind: "assistant_message", body: "Requested both." },
+        ],
+      });
+      const box = dom.document.getElementById("g-items") as unknown as HTMLElement;
+      const msg = box.querySelector('[data-id="t1.1"]') as unknown as HTMLElement;
+      expect(msg).not.toBeNull();
+      expect(msg.querySelector(".gw-batch-approve")?.textContent).toBe("Approve all (2)");
+      // The request rows render only through the reply, not as cards of their own.
+      expect(box.querySelector('[data-id="m2"]')).toBeNull();
+      expect(box.querySelector('[data-id="m3"]')).toBeNull();
+    } finally {
+      await dom.cleanup();
+    }
+  });
+
+  test("a workflow request and an attach of the same proposal in one turn show one card", async () => {
+    const { dom, runs } = load();
+    try {
+      if (!runs) throw new Error("grimm_runs.js did not load");
+      const p1 = prop(3);
+      runs.update([p1] as unknown as GrimmWorkflowItem[]);
+      const attached: { id: string; list: { itemKey?: string; note?: string }[] }[] = [];
+      const orig = runs.setMessageAttachments.bind(runs);
+      runs.setMessageAttachments = (id, list) => { attached.push({ id, list: [...list] }); orig(id, list); };
+      sessionStream().emit("thread", {
+        reset: true, more: false, items: [
+          { item_id: "m1", at: at(0), kind: "human", body: "Queue it" },
+          { item_id: "m2", at: at(1), kind: "workflow_request", body: "Task 3", data: { proposalId: p1.proposal_id, workflowName: "Factory Task" } },
+          { item_id: "m3", at: at(2), kind: "workflow_attach", body: "Needs your Approve & start", data: { itemKey: p1.proposal_id, proposalId: p1.proposal_id, targetKind: "proposal" } },
+          { item_id: "t1.1", at: at(3), kind: "assistant_message", body: "Requested it." },
+        ],
+      });
+      const box = dom.document.getElementById("g-items") as unknown as HTMLElement;
+      expect(box.querySelector('[data-id="m2"]')).toBeNull();
+      expect(box.querySelector('[data-id="m3"]')).toBeNull();
+      const last = attached.filter((a) => a.id === "t1.1").at(-1);
+      expect(last?.list.length).toBe(1);
+      expect(last?.list[0]?.itemKey).toBe(p1.proposal_id);
+      expect(last?.list[0]?.note).toBe("Needs your Approve & start");
     } finally {
       await dom.cleanup();
     }
