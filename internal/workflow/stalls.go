@@ -168,7 +168,11 @@ func (e *Engine) continueRun(ctx context.Context, tx pgx.Tx, r run, event int64,
 	if err != nil {
 		return err
 	}
-	step, err := StepMessage(d, r.Step, r.vars())
+	v, err := e.runVars(ctx, tx, r)
+	if err != nil {
+		return err
+	}
+	step, err := StepMessage(d, r.Step, v)
 	if err != nil {
 		return credentialRefusal(err)
 	}

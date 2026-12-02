@@ -133,7 +133,8 @@ The hierarchy is hosts > workspaces > agents:
   `workflow_run_events` (what happened in each run, in order, including `api_key_id` when an API key
   acted), `workflow_proposals` (including `secret_slots`: metadata-only optional secret slot
   declarations on run proposals, never values; exposed by `workflow_proposal_status` and
-  `grimm_workflow_run_status`), `workflow_run_secrets` (temporary secrets for a run, either requested
+  `grimm_workflow_run_status`), `workflow_run_reply_threads` (the email thread a run started from
+  another run's proposal replies in), `workflow_run_secrets` (temporary secrets for a run, either requested
   on an `ask` with `source = 'ask'` and `ask_event_id` set, or attached at launch with
   `source = 'launch'` and `ask_event_id` NULL: name, purpose, username, status, who stored each and
   when, when it expires or was wiped and why, and its value only as AES-256-GCM ciphertext sealed
@@ -515,6 +516,8 @@ The response is `201 {"id", "approvalURL"}`. `POST /api/workflow-proposals/{id}/
 `{"reason":"Why this is no longer needed"}` and the same host's bearer key withdraws a pending
 proposal. The reason is required and remains visible on its review page. Optional `proposedBy`
 (Paseo agent id or label) and `runId` record agent/run context alongside the authenticated host.
+A run of the account named by `runId` that answered in an email thread gives the approved run that
+thread to reply in when it lands (Request and answer tracking, below).
 Optional `replacesId` atomically withdraws that host's earlier pending, unexpired proposal with
 the reason `Replaced: <new summary>` when the new proposal is created. If the earlier proposal
 has been decided, the entire replacement is refused. Browser-only JSON writes are
@@ -1559,6 +1562,22 @@ These post `{"kind":"steered","steeredTo","reason","at"}` or `{"kind":"not_neede
 reads each run's `answered_at` (its own first checked answer or one through a steer), `answered_via`
 (the run that sent it) and its resolution; the Workflows and run pages use it, so a steered run
 shows the answer it got, and a not-needed or legacy run is not flagged as unanswered.
+
+**Proposed runs reply in their proposer's thread.** A voice memo or email run that asks for
+software work files a run proposal (with `runId` set to itself) and answers Zach in an email
+thread. The run Zach approves then knows that thread: view `workflow_run_reply_threads` follows
+`workflow_proposals.run_id` from the started run (or a retry of it) to the proposing run's latest
+email answer with a thread id, checked answers first, in the same account
+(`workflow.ReplyThreadOf`). The orchestrator's prompt names the thread and how to read it, and the
+last step's instructions tell it to reply there with `reply_to_message`, in plain words: what is
+now live, then anything Zach or the original requester still has to do (or "Nothing needed from
+you"), and to record that reply as the run's answer with `--thread-id`. The view is read when the
+prompt is written, not copied at approval, so an answer recorded seconds after Zach approves still
+counts. Approval links the proposal to its run (`started_run_id`) as soon as the run exists, in the
+same transaction, so a fixed-project run's first prompt already has the thread. Email and voice memo
+orchestrators also get `workflow.ProposalEmailRule`: the proposal email is HTML, one plain sentence
+on what will change, an Approve button to the approval URL, and no proposal ids, workflow names,
+run ids, repository paths or host names.
 
 #### One deliverable, one run
 

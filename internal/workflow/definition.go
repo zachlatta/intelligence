@@ -297,6 +297,7 @@ type Vars struct {
 	Live                     *LiveRuns
 	Dependencies             string
 	LaunchSecrets            string
+	ReplyThread              *ReplyThread // where the run's last step replies, if it came from a proposal another run answered
 }
 
 func (v Vars) fill(s string) string {
@@ -382,6 +383,9 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 	if d.Trigger == TriggerEmail {
 		b.WriteString(EmailReplyRule + "\n\n")
 	}
+	if d.Trigger == TriggerEmail || d.Trigger == TriggerVoiceMemo {
+		b.WriteString(ProposalEmailRule + "\n\n")
+	}
 	fmt.Fprintf(&b, "%s\n\n%s\n\nThis is run %s of the workflow “%s”. You are its orchestrator", strings.TrimSpace(d.Orchestrator.Instructions), subAgentModes(), v.Run, name)
 	if v.Repo != "" {
 		fmt.Fprintf(&b, ", in a worktree of %s on branch %s", v.Repo, v.Branch)
@@ -393,6 +397,9 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 	}
 	if strings.TrimSpace(v.LaunchSecrets) != "" {
 		b.WriteString(strings.TrimSpace(v.LaunchSecrets) + "\n\n")
+	}
+	if v.ReplyThread != nil {
+		b.WriteString(replyThreadSection(*v.ReplyThread) + "\n\n")
 	}
 	if v.Live != nil {
 		b.WriteString(liveRunsSection(v.Run, *v.Live) + "\n\n")
@@ -443,7 +450,11 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 // StepMessage is step i's title and filled instructions, as the orchestrator gets them.
 func StepMessage(d Definition, i int, v Vars) (string, error) {
 	s := d.Steps[i]
-	return agenttext.Checked(fmt.Sprintf("Step %d of %d: %s\n\n%s", i+1, len(d.Steps), s.Title, strings.TrimSpace(v.fill(s.Instructions))+"\n\n"+NoPullRequestRule+"\n\n"+CredentialHandoffRule+"\n\n"+UnattendedShellRule+"\n\n"+v.fill(SharedDeliverableRule)+"\n\n"+FileDeliveryRule+"\n\n"+DeliverableEmailRule+"\n\n"+v.fill(RunAnswerRule)))
+	text := strings.TrimSpace(v.fill(s.Instructions)) + "\n\n" + NoPullRequestRule + "\n\n" + CredentialHandoffRule + "\n\n" + UnattendedShellRule + "\n\n" + v.fill(SharedDeliverableRule) + "\n\n" + FileDeliveryRule + "\n\n" + DeliverableEmailRule + "\n\n" + v.fill(RunAnswerRule)
+	if v.ReplyThread != nil && i == len(d.Steps)-1 {
+		text += "\n\n" + replyThreadStepRule(v.Run, *v.ReplyThread)
+	}
+	return agenttext.Checked(fmt.Sprintf("Step %d of %d: %s\n\n%s", i+1, len(d.Steps), s.Title, text))
 }
 
 // NoPullRequestRule is appended to every step (the first is in the orchestrator's prompt), so

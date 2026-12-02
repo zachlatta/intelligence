@@ -496,7 +496,7 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 					Submissions: secrets,
 				}
 			}
-			runCtx := WithInitialSummary(ctx, normalizeProposalSummary(summary))
+			runCtx := withProposal(WithInitialSummary(ctx, normalizeProposalSummary(summary)), id)
 			run, err := e.startRunWithDepsAndSecretsTx(runCtx, tx, account, *wid, input, host, repo, time.Time{}, deps, launch)
 			if err != nil {
 				return err

@@ -110,9 +110,10 @@ func TestRequestTimeMigrationBackfillsAndToleratesBadDates(t *testing.T) {
 	// later migrations build on 0047's answers: they are undone and run again too
 	if _, err := d.Owner.Exec(t.Context(), `DROP VIEW workflow_runs_unanswered;
  DROP VIEW workflow_run_answer_status;
+ DROP VIEW workflow_run_reply_threads;
  DROP TABLE workflow_run_answer_resolutions;
  DROP TABLE workflow_run_claims;
- DELETE FROM schema_migrations WHERE version IN ('0050_workflow_answer_resolutions', '20261113T1617_workflow_run_claims');
+ DELETE FROM schema_migrations WHERE version IN ('0050_workflow_answer_resolutions', '20261113T1617_workflow_run_claims', '20261202T1853_workflow_run_reply_threads');
  DROP TABLE workflow_run_answers;
  ALTER TABLE workflow_runs DROP COLUMN requested_at;
  ALTER TABLE workflow_runs DROP COLUMN answer_expected;

@@ -897,6 +897,9 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 			if err := e.insertLaunchSecretsTx(ctx, tx, r, launch); err != nil {
 				return err
 			}
+			if err := linkProposalTx(ctx, tx, r); err != nil {
+				return err
+			}
 			ev, err := evaluateRunDependenciesTx(ctx, tx, id)
 			if err != nil {
 				return err
@@ -1029,6 +1032,9 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 		if err := e.insertLaunchSecretsTx(ctx, tx, r, launch); err != nil {
 			return err
 		}
+		if err := linkProposalTx(ctx, tx, r); err != nil {
+			return err
+		}
 		if selected {
 			if err := e.recordProject(ctx, tx, r, repo); err != nil {
 				return err
@@ -1138,7 +1144,10 @@ func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (j
 		return nil, err
 	}
 	wsTitle, _ := runNames(r.ID, r.Name, r.Title)
-	v := r.vars()
+	v, err := e.runVars(ctx, tx, r)
+	if err != nil {
+		return nil, err
+	}
 	if outcomes, oerr := loadDependencyOutcomes(ctx, tx, r.ID); oerr == nil && len(outcomes) > 0 {
 		v.Dependencies = formatDependencyContext(outcomes)
 	}
@@ -1683,7 +1692,11 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 		if err != nil {
 			return "", err
 		}
-		step, err := StepMessage(d, r.Step+1, r.vars())
+		v, err := e.runVars(ctx, tx, r)
+		if err != nil {
+			return "", err
+		}
+		step, err := StepMessage(d, r.Step+1, v)
 		if err != nil {
 			return "", bad("%s", err)
 		}
@@ -1710,7 +1723,11 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 		if err != nil {
 			return "", err
 		}
-		step, err := StepMessage(d, to, r.vars())
+		v, err := e.runVars(ctx, tx, r)
+		if err != nil {
+			return "", err
+		}
+		step, err := StepMessage(d, to, v)
 		if err != nil {
 			return "", bad("%s", err)
 		}
