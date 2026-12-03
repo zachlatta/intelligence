@@ -855,7 +855,7 @@ func (p *RobotProvider) unlock(ctx context.Context, name string, t SSHTarget, pa
 	for attempt := 1; ; attempt++ {
 		out, err := p.ssh().Run(ctx, t, "devbox-unlock", pass)
 		if err == nil {
-			p.logf("devbox: %s: unlocked over dropbear after %d attempts", name, attempt)
+			p.logf("devbox: %s: unlocked over dropbear after %d attempts: %q", name, attempt, truncate(bytes.TrimSpace(out), 512))
 			return nil
 		}
 		if ctx.Err() != nil {

@@ -450,6 +450,9 @@ func TestRobotCreateLogsUnlockAttempts(t *testing.T) {
 			t.Errorf("unlock log line %d = %q, want %q and the host name", i, unlockLines[i], w)
 		}
 	}
+	if !strings.Contains(unlockLines[2], "cryptroot set up successfully") {
+		t.Errorf("success logged without the box's answer: %q", unlockLines[2])
+	}
 	if !strings.Contains(unlockLines[1], "Try again later") {
 		t.Errorf("changed answer not logged: %q", unlockLines[1])
 	}

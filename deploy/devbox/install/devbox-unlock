@@ -138,5 +138,6 @@ for p in $asked; do
   fi
   kill -KILL "$p" 2>/dev/null
 done
+echo "devbox-unlock: opened $NAME itself: cryptroot's cryptsetup had exited without reading a key"
 echo "cryptsetup: $NAME set up successfully"
 exit 0

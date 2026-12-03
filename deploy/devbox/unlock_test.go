@@ -194,6 +194,7 @@ func TestUnlockOpensTheVolumeWhenCryptsetupIsGone(t *testing.T) {
 	stuck := b.start(false)
 	out, errOut, code := b.unlock("FAKE_UNLOCK_RC=1")
 	if code != 0 || !strings.Contains(out, "cryptsetup: cryptroot set up successfully") ||
+		!strings.Contains(out, "devbox-unlock: opened cryptroot itself") ||
 		!strings.Contains(errOut, "cryptsetup exited without reading a key") {
 		t.Fatalf("exit %d, stdout %q, stderr %q", code, out, errOut)
 	}
