@@ -16,8 +16,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -525,6 +527,64 @@ func TestInstallFetchChecksSHA256(t *testing.T) {
 	for _, p := range []string{dest, dest + ".part"} {
 		if _, err := os.Stat(p); !os.IsNotExist(err) {
 			t.Errorf("%s left behind after a mismatch", p)
+		}
+	}
+}
+
+// cutOff answers the first n requests with a partial body and drops the connection, as the object
+// store did on 2026-12-03 (curl: (92) HTTP/2 stream 1 was not closed cleanly: CANCEL); curl's
+// plain --retry treats that as fatal. Later requests get the whole body.
+func cutOff(t *testing.T, body []byte, n int) (*httptest.Server, *atomic.Int32) {
+	var reqs atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if int(reqs.Add(1)) <= n {
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			w.Write(body[:len(body)/2])
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			conn.Close()
+			return
+		}
+		w.Write(body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &reqs
+}
+
+func TestInstallFetchRetriesADroppedDownload(t *testing.T) {
+	t.Parallel()
+	need(t, "bash", "curl", "sha256sum")
+	body := bytes.Repeat([]byte("pretend this is a rootfs tarball\n"), 4096)
+	env := []string{"DEVBOX_INSTALL_RETRY_DELAY=0"}
+
+	srv, reqs := cutOff(t, body, 2)
+	dest := filepath.Join(t.TempDir(), "image.tar.zst")
+	if _, errOut, code := run(t, env, "", "install/devbox-install", "fetch", srv.URL+"/img", sha(body), dest); code != 0 {
+		t.Fatalf("exit %d after %d requests: %s", code, reqs.Load(), errOut)
+	}
+	if got, _ := os.ReadFile(dest); !bytes.Equal(got, body) {
+		t.Fatalf("downloaded %d bytes, want %d: the cut-off attempts' bytes must not stay", len(got), len(body))
+	}
+	if n := reqs.Load(); n != 3 {
+		t.Errorf("%d requests, want 3", n)
+	}
+
+	// A download that never completes still fails, after a bounded number of tries, leaving nothing.
+	srv, reqs = cutOff(t, body, 1000)
+	dest = filepath.Join(t.TempDir(), "image.tar.zst")
+	_, errOut, code := run(t, env, "", "install/devbox-install", "fetch", srv.URL+"/img", sha(body), dest)
+	if code == 0 || !strings.Contains(errOut, "download failed") {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	if n := reqs.Load(); n < 3 || n > 10 {
+		t.Errorf("%d requests, want a few bounded tries", n)
+	}
+	for _, p := range []string{dest, dest + ".part"} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("%s left behind after a failed download", p)
 		}
 	}
 }

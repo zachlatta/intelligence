@@ -51,15 +51,24 @@ usage() { sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "$0" >&2; exit 2
 
 # fetch URL HEX DEST: download to DEST.part, check sha256, rename to DEST. Nothing is left at DEST
 # when the hash does not match.
+#
+# Any failed attempt is retried from the start, up to 5 attempts, $DEVBOX_INSTALL_RETRY_DELAY
+# seconds apart (default 5; the tests set 0). curl's own --retry gives up at once on a dropped
+# connection (curl: (92) HTTP/2 stream 1 was not closed cleanly, or (18) a short body), which
+# failed a box on 2026-12-03 after its disks were already set up.
 fetch() {
-  local url=$1 want=$2 dest=$3 protos=${4:-=https} got
+  local url=$1 want=$2 dest=$3 protos=${4:-=https} got try=1 tries=5 delay=${DEVBOX_INSTALL_RETRY_DELAY:-5}
   [[ "$want" =~ ^[0-9a-f]{64}$ ]] || die "image sha256 must be 64 lowercase hex characters"
+  [[ "$delay" =~ ^[0-9]+$ ]] || die "DEVBOX_INSTALL_RETRY_DELAY must be whole seconds"
   rm -f "$dest" "$dest.part"
   log "downloading the image"
-  curl -fsSL --proto "$protos" --retry 3 --retry-delay 2 -o "$dest.part" "$url" || {
+  until curl -fsSL --proto "$protos" --retry 3 --retry-delay 2 -o "$dest.part" "$url"; do
     rm -f "$dest.part"
-    die "download failed"
-  }
+    [ "$try" -lt "$tries" ] || die "download failed after $tries attempts"
+    log "download attempt $try of $tries failed; retrying in ${delay}s"
+    try=$((try + 1))
+    sleep "$delay"
+  done
   got=$(sha256sum "$dest.part" | cut -d' ' -f1)
   if [ "$got" != "$want" ]; then
     rm -f "$dest.part"
