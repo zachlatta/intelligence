@@ -128,6 +128,11 @@ func TestExplicitFable52HireSucceedsAndRespectsRolePolicy(t *testing.T) {
 	if cmd.Args["provider"] != "claude" || cmd.Args["model"] != "claude-fable-5-2" {
 		t.Fatalf("create_agent args = %+v, want claude/claude-fable-5-2", cmd.Args)
 	}
+	// the hire runs on the login the balancer picked: on a broker host, that login's own credentials
+	var login string
+	if err := r.d.Owner.QueryRow(ctx, `SELECT login FROM grimm_workers WHERE name = 'fable-analyst'`).Scan(&login); err != nil || login == "" || cmd.Args["login"] != login {
+		t.Fatalf("create_agent login %v, hired on %q (%v)", cmd.Args["login"], login, err)
+	}
 
 	// 2. Explicit --provider claude/claude-fable-5-2 on researcher.
 	out, err = r.s.AgentCall(ctx, nil, r.acct, "host-1", "mgr", Call{

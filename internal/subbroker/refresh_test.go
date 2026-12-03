@@ -26,6 +26,7 @@ type fakeOAuth struct {
 	used   map[string]bool // refresh tokens it rotated away
 	calls  int
 	reqs   []map[string]string
+	hdrs   []http.Header
 	fail   int // answer 503 this many times first
 	extra  map[string]any
 	srv    *httptest.Server
@@ -56,6 +57,7 @@ func (f *fakeOAuth) serve(w http.ResponseWriter, r *http.Request) {
 		f.t.Errorf("body %q: %v", body, err)
 	}
 	f.reqs = append(f.reqs, req)
+	f.hdrs = append(f.hdrs, r.Header.Clone())
 	if f.fail > 0 {
 		f.fail--
 		http.Error(w, "busy", http.StatusServiceUnavailable)
@@ -198,5 +200,45 @@ func TestDefaultEndpoints(t *testing.T) {
 	})
 	if e.GoogleClientID != "id" || e.GoogleClientSecret != "s" {
 		t.Fatalf("google client %+v", e)
+	}
+}
+
+// Each refresh says it is the provider's own CLI, never Go's default client: a token endpoint that
+// sees "Go-http-client" refresh a CLI's grant is a fingerprint mismatch.
+func TestRefreshSendsCLIUserAgent(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	cases := []struct {
+		provider, rt string
+		form, rotate bool
+		wantUA       string
+		wantHeader   map[string]string
+	}{
+		{Claude, "c0", false, true, "claude-cli/", nil},
+		{Codex, "x0", false, true, "codex_cli_rs/", map[string]string{"Originator": "codex_cli_rs"}},
+		{Antigravity, "g0", true, false, "antigravity-cli/", nil},
+	}
+	for _, c := range cases {
+		f := newFakeOAuth(t, c.rt, c.rotate, c.form, time.Hour)
+		e := Endpoints{ClaudeTokenURL: f.srv.URL, CodexTokenURL: f.srv.URL, GoogleTokenURL: f.srv.URL, GoogleClientID: "id", GoogleClientSecret: "s"}
+		if _, err := e.Refresh(t.Context(), f.srv.Client(), c.provider, Credential{RefreshToken: c.rt}, now); err != nil {
+			t.Fatalf("%s: %v", c.provider, err)
+		}
+		ua := f.hdrs[0].Get("User-Agent")
+		if !strings.HasPrefix(ua, c.wantUA) || strings.Contains(ua, "Go-http-client") {
+			t.Errorf("%s user agent %q, want %s...", c.provider, ua, c.wantUA)
+		}
+		for k, v := range c.wantHeader {
+			if got := f.hdrs[0].Get(k); got != v {
+				t.Errorf("%s header %s = %q, want %q", c.provider, k, got, v)
+			}
+		}
+	}
+	// the versions follow the installed CLIs: overridable without a release
+	e := DefaultEndpoints(func(k string) string {
+		return map[string]string{"BROKER_CLAUDE_USER_AGENT": "claude-cli/9.9.9 (external, cli)"}[k]
+	})
+	if e.ClaudeUserAgent != "claude-cli/9.9.9 (external, cli)" || !strings.HasPrefix(e.CodexUserAgent, "codex_cli_rs/") {
+		t.Fatalf("user agents %q %q", e.ClaudeUserAgent, e.CodexUserAgent)
 	}
 }

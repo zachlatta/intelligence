@@ -18,6 +18,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/agenttext"
 	"github.com/zachlatta/intelligence/internal/attachment"
+	"github.com/zachlatta/intelligence/internal/devboxsecrets"
 	"github.com/zachlatta/intelligence/internal/paseo"
 	"github.com/zachlatta/intelligence/internal/sandbox"
 )
@@ -155,6 +156,10 @@ type CreateAgentArgs struct {
 	Title       string             `json:"title,omitempty"`
 	Prompt      string             `json:"prompt,omitempty"`
 	Labels      map[string]string  `json:"labels,omitempty"`
+	// Login is the plan login the agent runs on (the balancer's pick). On a host holding broker
+	// leases of Provider it picks the login's own RAM credential directory (LoginEnv); elsewhere
+	// it only names it.
+	Login string `json:"login,omitempty"`
 }
 
 // WorkspaceArgs name a workspace: archive_workspace, worktree_diff, and rename_workspace with Title ("" resets it).
@@ -627,7 +632,7 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 		}
 		ag.Model, ag.Thinking = w.startModel(ag.Provider, ag.Model, ag.Thinking)
 		// its own idempotency key: a repeat returns the same agent, never the workspace
-		res, err := createAgent(ctx, c, ag, key, key+":agent", key+":agent:retry:"+cmd.ID)
+		res, err := createAgent(ctx, c, w.Credentials, ag, key, key+":agent", key+":agent:retry:"+cmd.ID)
 		res.WorkspaceID = ws.ID
 		res.WorktreeBaseFallback = fallback
 		if err != nil {
@@ -651,7 +656,7 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 			return CommandResult{}, err
 		}
 		a.Model, a.Thinking = w.startModel(a.Provider, a.Model, a.Thinking)
-		return createAgent(ctx, c, a, key, key, key+":retry:"+cmd.ID)
+		return createAgent(ctx, c, w.Credentials, a, key, key, key+":retry:"+cmd.ID)
 	case ParkAgentsArgs:
 		return w.parkAgents(ctx, c, a)
 	case WorkspaceArgs:
@@ -966,7 +971,11 @@ func expandHome(path, home string) string {
 }
 
 // createAgent starts a in a.Cwd, labelled with the command that asked for it.
-func createAgent(ctx context.Context, c *paseo.Client, a CreateAgentArgs, cmdID, key, freshKey string) (CommandResult, error) {
+func createAgent(ctx context.Context, c *paseo.Client, creds *devboxsecrets.Dir, a CreateAgentArgs, cmdID, key, freshKey string) (CommandResult, error) {
+	env, err := LoginEnv(creds, a.Provider, a.Login)
+	if err != nil {
+		return CommandResult{}, err
+	}
 	if err := materializeImages(a.Cwd, a.Attachments); err != nil {
 		return CommandResult{}, err
 	}
@@ -975,7 +984,7 @@ func createAgent(ctx context.Context, c *paseo.Client, a CreateAgentArgs, cmdID,
 		labels[k] = v
 	}
 	req := paseo.CreateAgent{WorkspaceID: a.WorkspaceID, Cwd: a.Cwd, Provider: a.Provider, Model: a.Model,
-		Thinking: a.Thinking, Mode: a.Mode, ServiceTier: a.ServiceTier, Title: a.Title, Prompt: a.Prompt, Labels: labels, IdempotencyKey: key}
+		Thinking: a.Thinking, Mode: a.Mode, ServiceTier: a.ServiceTier, Title: a.Title, Prompt: a.Prompt, Labels: labels, Env: env, IdempotencyKey: key}
 	ag, err := c.CreateAgent(ctx, req)
 	if err != nil && strings.Contains(err.Error(), keyConflict) {
 		// A start retry after a lost connection rebuilds its request (an orchestrator's prompt lists

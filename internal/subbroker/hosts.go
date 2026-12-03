@@ -1,0 +1,284 @@
+package subbroker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// ErrNoLogin: no such broker login in the account.
+var ErrNoLogin = errors.New("no such broker login in this account")
+
+// ErrNoLease: no such live lease in the account.
+var ErrNoLease = errors.New("no such live lease in this account")
+
+// Host kinds the broker leases to on its own.
+const (
+	KindHost   = "host"   // a long-lived host, added by hand from the Credentials page
+	KindDevbox = "devbox" // an ephemeral devbox, added when it turns ready
+)
+
+// DefaultHostProviders are what a long-lived host takes by default: not Antigravity, whose Google
+// refresh token does not rotate, so a trusted host keeps its own grant (and agy's reload of a
+// leased file mid-run is unverified). A devbox takes every provider.
+var DefaultHostProviders = []string{Claude, Codex}
+
+// LeaseHost is a host the broker leases to on its own (broker_lease_hosts), renewing each lease
+// before it ends.
+type LeaseHost struct {
+	Host       string    `json:"host"`
+	Kind       string    `json:"kind"`
+	Providers  []string  `json:"providers"`
+	LeaseHours int       `json:"leaseHours"`
+	Enabled    bool      `json:"enabled"`
+	UpdatedAt  time.Time `json:"updatedAt,omitzero"`
+}
+
+func (b *Broker) loginByID(ctx context.Context, q querier, account int64, id string) (Login, error) {
+	var l Login
+	err := q.QueryRow(ctx, `SELECT `+loginColumns+` FROM broker_provider_logins WHERE account_id = $1 AND id::text = $2`, account, id).
+		Scan(scanLogin(&l)...)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return l, ErrNoLogin
+	}
+	return l, err
+}
+
+// SetEnabled turns a broker login on or off. Off, it is leased to no host (its live leases end at
+// once, so each host wipes its files on its next sync) but keeps refreshing, so turning it back on
+// needs no new sign-in.
+func (b *Broker) SetEnabled(ctx context.Context, account int64, id string, enabled bool) (Login, error) {
+	var l Login
+	err := pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
+		now := b.now().UTC()
+		tag, err := tx.Exec(ctx, `UPDATE broker_provider_logins SET enabled = $3, updated_at = $4 WHERE account_id = $1 AND id::text = $2`,
+			account, id, enabled, now)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrNoLogin
+		}
+		if !enabled {
+			if _, err := tx.Exec(ctx, `UPDATE devbox_credential_leases SET revoked_at = $3, revoke_reason = 'disabled'
+				WHERE account_id = $1 AND login_id::text = $2 AND revoked_at IS NULL`, account, id, now); err != nil {
+				return err
+			}
+		}
+		l, err = b.loginByID(ctx, tx, account, id)
+		return err
+	})
+	return l, err
+}
+
+// Remove deletes a broker login with its leases and refresh records. Each host that held it wipes
+// its files on its next sync. The provider's grant is not revoked: sign it out at the provider.
+func (b *Broker) Remove(ctx context.Context, account int64, id string) error {
+	tag, err := b.DB.Exec(ctx, `DELETE FROM broker_provider_logins WHERE account_id = $1 AND id::text = $2`, account, id)
+	if err == nil && tag.RowsAffected() == 0 {
+		err = ErrNoLogin
+	}
+	return err
+}
+
+// RefreshNow refreshes a login at once, under the broker's lock like every refresh, and returns
+// it as it stands after. A refresh the provider refuses or that fails is an error (and recorded).
+func (b *Broker) RefreshNow(ctx context.Context, account int64, id string) (Login, error) {
+	if b.Box == nil {
+		return Login{}, ErrNotConfigured
+	}
+	l, err := b.loginByID(ctx, b.DB, account, id)
+	if err != nil {
+		return l, err
+	}
+	if l.Status == "needs_enroll" {
+		return l, invalid(fmt.Errorf("%s %s needs a new sign-in: the provider refused its grant", l.Provider, l.Login))
+	}
+	if _, err := b.DB.Exec(ctx, `UPDATE broker_provider_logins SET next_refresh_at = $2 WHERE id::text = $1 AND status <> 'needs_enroll'`,
+		id, b.now().UTC()); err != nil {
+		return l, err
+	}
+	if _, err := b.refreshOne(ctx, l.ID); err != nil {
+		return l, err
+	}
+	if l, err = b.loginByID(ctx, b.DB, account, id); err != nil {
+		return l, err
+	}
+	if l.LastError != "" {
+		return l, invalid(fmt.Errorf("%s %s: %s", l.Provider, l.Login, l.LastError))
+	}
+	return l, nil
+}
+
+// RevokeLease ends one live lease by hand.
+func (b *Broker) RevokeLease(ctx context.Context, account int64, id string) error {
+	tag, err := b.DB.Exec(ctx, `UPDATE devbox_credential_leases SET revoked_at = $3, revoke_reason = 'manual'
+		WHERE account_id = $1 AND id::text = $2 AND revoked_at IS NULL`, account, id, b.now().UTC())
+	if err == nil && tag.RowsAffected() == 0 {
+		err = ErrNoLease
+	}
+	return err
+}
+
+func validProviders(ps []string) error {
+	for _, p := range ps {
+		if !slices.Contains(Providers, p) {
+			return invalid(fmt.Errorf("provider %q: want claude, codex or antigravity", p))
+		}
+	}
+	return nil
+}
+
+// SetLeaseHost makes h.Host one the broker leases to on its own (or changes how), and leases to
+// it at once. Defaults: kind host, DefaultHostProviders (every provider for a devbox), 24-hour
+// leases, enabled. The host must be the account's; a host never adds itself (this is a signed-in
+// write, or the devbox reconciler's).
+func (b *Broker) SetLeaseHost(ctx context.Context, account int64, h LeaseHost) (LeaseHost, error) {
+	if h.Kind == "" {
+		h.Kind = KindHost
+	}
+	if h.Kind != KindHost && h.Kind != KindDevbox {
+		return h, invalid(fmt.Errorf("kind %q: want host or devbox", h.Kind))
+	}
+	if h.Providers == nil {
+		h.Providers = DefaultHostProviders
+		if h.Kind == KindDevbox {
+			h.Providers = Providers
+		}
+	}
+	if err := validProviders(h.Providers); err != nil {
+		return h, err
+	}
+	if h.LeaseHours == 0 {
+		h.LeaseHours = 24
+	}
+	if h.LeaseHours < 1 || h.LeaseHours > 24 {
+		return h, invalid(errors.New("leaseHours: want 1 to 24"))
+	}
+	err := pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
+		var owned bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM host_keys WHERE host = $1 AND account_id = $2)`, h.Host, account).Scan(&owned); err != nil {
+			return err
+		}
+		if !owned {
+			return ErrNotYours
+		}
+		now := b.now().UTC()
+		h.UpdatedAt = now
+		if _, err := tx.Exec(ctx, `INSERT INTO broker_lease_hosts (account_id, host, kind, providers, lease_hours, enabled, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, $5, true, $6, $6)
+			ON CONFLICT (account_id, host) DO UPDATE SET kind = EXCLUDED.kind, providers = EXCLUDED.providers,
+				lease_hours = EXCLUDED.lease_hours, enabled = true, updated_at = EXCLUDED.updated_at`,
+			account, h.Host, h.Kind, h.Providers, h.LeaseHours, now); err != nil {
+			return err
+		}
+		h.Enabled = true
+		return b.renewHostTx(ctx, tx, account, h.Host, now)
+	})
+	return h, err
+}
+
+// RemoveLeaseHost stops leasing to host on its own and ends its live leases ('policy').
+func (b *Broker) RemoveLeaseHost(ctx context.Context, account int64, host string) error {
+	return pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `DELETE FROM broker_lease_hosts WHERE account_id = $1 AND host = $2`, account, host); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE devbox_credential_leases SET revoked_at = $3, revoke_reason = 'policy'
+			WHERE account_id = $1 AND host = $2 AND revoked_at IS NULL`, account, host, b.now().UTC())
+		return err
+	})
+}
+
+// renewHostTx leases host its providers' logins if the broker leases to it on its own: a new
+// lease for a login it lacks, and a lease past half its life extended to a full one. A host not
+// in broker_lease_hosts (or whose key is gone) is left as it is.
+func (b *Broker) renewHostTx(ctx context.Context, tx pgx.Tx, account int64, host string, now time.Time) error {
+	var providers []string
+	var hours int
+	err := tx.QueryRow(ctx, `SELECT h.providers, h.lease_hours FROM broker_lease_hosts h
+		WHERE h.account_id = $1 AND h.host = $2 AND h.enabled
+		  AND EXISTS (SELECT 1 FROM host_keys k WHERE k.host = h.host AND k.account_id = h.account_id)`, account, host).Scan(&providers, &hours)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if providers == nil {
+		providers = []string{}
+	}
+	life := time.Duration(hours) * time.Hour
+	var due bool
+	if err := tx.QueryRow(ctx, `SELECT
+			EXISTS (SELECT 1 FROM broker_provider_logins l
+				WHERE l.account_id = $1 AND l.enabled AND l.status <> 'needs_enroll' AND l.provider = ANY($3)
+				  AND NOT EXISTS (SELECT 1 FROM devbox_credential_leases d WHERE d.login_id = l.id AND d.host = $2
+				                  AND d.revoked_at IS NULL AND d.expires_at > $4::timestamptz + $5::float8 * interval '1 second'))
+			OR EXISTS (SELECT 1 FROM devbox_credential_leases d JOIN broker_provider_logins l ON l.id = d.login_id
+				WHERE d.account_id = $1 AND d.host = $2 AND d.revoked_at IS NULL
+				  AND (NOT l.enabled OR NOT d.provider = ANY($3)))`,
+		account, host, providers, now, (life / 2).Seconds()).Scan(&due); err != nil {
+		return err
+	}
+	if !due {
+		return nil
+	}
+	_, err = b.issueTx(ctx, tx, account, host, now.Add(life), providers)
+	return err
+}
+
+// RenewHosts renews the leases of every host the broker leases to on its own; Run calls it every
+// minute. It returns how many hosts it looked at.
+func (b *Broker) RenewHosts(ctx context.Context) (int, error) {
+	rows, err := b.DB.Query(ctx, `SELECT account_id, host FROM broker_lease_hosts WHERE enabled ORDER BY account_id, host`)
+	if err != nil {
+		return 0, err
+	}
+	type ah struct {
+		account int64
+		host    string
+	}
+	hs, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (ah, error) {
+		var x ah
+		return x, r.Scan(&x.account, &x.host)
+	})
+	if err != nil {
+		return 0, err
+	}
+	var errs []error
+	for _, h := range hs {
+		errs = append(errs, pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
+			return b.renewHostTx(ctx, tx, h.account, h.host, b.now().UTC())
+		}))
+	}
+	return len(hs), errors.Join(errs...)
+}
+
+// EnableDevboxTx makes a devbox that just turned ready one the broker leases every provider to on
+// its own; its first lease sync (within a minute) gets them. In the reconciler's transaction.
+func EnableDevboxTx(ctx context.Context, tx pgx.Tx, account int64, host string, now time.Time) error {
+	_, err := tx.Exec(ctx, `INSERT INTO broker_lease_hosts (account_id, host, kind, providers, lease_hours, enabled, created_at, updated_at)
+		VALUES ($1, $2, 'devbox', $3, 24, true, $4, $4)
+		ON CONFLICT (account_id, host) DO UPDATE SET kind = 'devbox', providers = EXCLUDED.providers, enabled = true, updated_at = EXCLUDED.updated_at`,
+		account, host, Providers, now)
+	return err
+}
+
+// RevokeHostTx ends every live lease of host and stops leasing to it (a devbox's teardown), in
+// the caller's transaction. The host's next sync (if it still has a key) wipes its files.
+func RevokeHostTx(ctx context.Context, tx pgx.Tx, host, reason string, now time.Time) (int, error) {
+	if !slices.Contains(RevokeReasons, reason) {
+		return 0, invalid(fmt.Errorf("revoke reason %q: want teardown or manual", reason))
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM broker_lease_hosts WHERE host = $1`, host); err != nil {
+		return 0, err
+	}
+	tag, err := tx.Exec(ctx, `UPDATE devbox_credential_leases SET revoked_at = $3, revoke_reason = $2
+		WHERE host = $1 AND revoked_at IS NULL`, host, reason, now)
+	return int(tag.RowsAffected()), err
+}

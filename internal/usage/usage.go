@@ -104,6 +104,9 @@ type Reader struct {
 	// Run runs a tool and returns its stdout; ErrMissing when it is not installed. Default: run
 	// it from PATH or ~/.local/bin, in Home.
 	Run func(ctx context.Context, name string, args ...string) ([]byte, error)
+	// RunEnv is Run with env added to the environment (an agy meter with a leased login's HOME).
+	// Default: like Run's.
+	RunEnv func(ctx context.Context, env []string, name string, args ...string) ([]byte, error)
 	// Timeout bounds each provider's read; default 25s.
 	Timeout time.Duration
 	// BrokerDir is a devbox's leased-credentials directory (devboxsecrets): its Claude logins are
@@ -141,14 +144,17 @@ func (r *Reader) Read(ctx context.Context) Report {
 		}()
 	}
 	wg.Wait()
+	// only a login the host holds a lease of is the broker's; the host's own (cswap's, ~/.codex's,
+	// agy's) keep their source, so balancing never takes one for a lease
 	if st, ok := r.brokerState(); ok {
 		leased := map[string]bool{}
 		for _, l := range st.Leases {
-			leased[l.Provider] = true
+			leased[l.Provider+" "+strings.ToLower(l.Login)] = true
 		}
 		for i := range rep.Sources {
-			if s := &rep.Sources[i]; leased[s.Provider] {
-				for j := range s.Accounts {
+			s := &rep.Sources[i]
+			for j := range s.Accounts {
+				if leased[s.Provider+" "+strings.ToLower(s.Accounts[j].ID)] {
 					s.Accounts[j].AuthSource = AuthBroker
 				}
 			}
@@ -172,6 +178,33 @@ func (r *Reader) brokerState() (devboxsecrets.State, bool) {
 // brokerNote says where a leased Claude login's usage comes from: a lease holds no refresh token
 // and the devbox has no cswap, so the hosts with their own sign-in read the shared meter.
 const brokerNote = "leased from the subscription broker; usage is read on the hosts that hold their own sign-in"
+
+// mergeBrokerClaude adds the host's own meter (own: cswap) to its leased logins: a leased login
+// the host meters gets its windows, and the host's own logins not leased are kept as they are.
+func mergeBrokerClaude(leased, own Source) Source {
+	if own.Missing || own.Error != "" {
+		return leased
+	}
+	byID := map[string]Account{}
+	for _, a := range own.Accounts {
+		byID[a.ID] = a
+	}
+	for i, a := range leased.Accounts {
+		if o, ok := byID[a.ID]; ok {
+			leased.Accounts[i].Windows, leased.Accounts[i].ObservedAt, leased.Accounts[i].Note = o.Windows, o.ObservedAt, ""
+			if a.Plan == "" {
+				leased.Accounts[i].Plan = o.Plan
+			}
+			delete(byID, a.ID)
+		}
+	}
+	for _, a := range own.Accounts {
+		if _, ok := byID[a.ID]; ok {
+			leased.Accounts = append(leased.Accounts, a)
+		}
+	}
+	return leased
+}
 
 // readBrokerClaude is the devbox's leased Claude logins, if it has any.
 func (r *Reader) readBrokerClaude() (Source, bool) {
@@ -234,7 +267,9 @@ func (r *Reader) readTool(ctx context.Context, provider string, parse func([]byt
 
 func (r *Reader) readClaude(ctx context.Context) Source {
 	if s, ok := r.readBrokerClaude(); ok {
-		return s
+		// a long-lived host's cswap still meters the logins it holds: a leased one keeps its usage
+		own := r.readTool(ctx, Claude, parseClaude, "cswap", "list", "--json")
+		return mergeBrokerClaude(s, own)
 	}
 	s := r.readTool(ctx, Claude, parseClaude, "cswap", "list", "--json")
 	if !s.Missing {
@@ -315,8 +350,83 @@ func (r *Reader) readMuse(ctx context.Context) Source {
 }
 
 // readAntigravity runs a read-only slash command in print mode: no agent turn, no quota spent.
+var agyUsageArgs = []string{"-p", "/usage", "--output-format", "json"}
+
+// readAntigravity reads agy's meter: the host's own sign-in as "default", and each leased login
+// under its own name, by agy run with that login's HOME (devboxsecrets keeps one per login). A
+// host whose ~/.gemini token is only a link (a devbox's, to its lease) has no sign-in of its own.
 func (r *Reader) readAntigravity(ctx context.Context) Source {
-	return r.readTool(ctx, Antigravity, parseAntigravity, "agy", "-p", "/usage", "--output-format", "json")
+	var leased []devboxsecrets.LeaseInfo
+	if st, ok := r.brokerState(); ok {
+		for _, l := range st.Leases {
+			if l.Provider == Antigravity && l.LoginDir != "" {
+				leased = append(leased, l)
+			}
+		}
+	}
+	if len(leased) == 0 {
+		return r.readTool(ctx, Antigravity, parseAntigravity, "agy", agyUsageArgs...)
+	}
+	s := Source{Provider: Antigravity}
+	own := filepath.Join(r.Home, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+	if st, err := os.Lstat(own); err == nil && st.Mode().IsRegular() {
+		o := r.readTool(ctx, Antigravity, parseAntigravity, "agy", agyUsageArgs...)
+		s.Accounts, s.Error = append(s.Accounts, o.Accounts...), o.Error
+	}
+	for _, l := range leased {
+		login := strings.ToLower(l.Login)
+		home := filepath.Join(r.BrokerDir, l.LoginDir, "home")
+		out, err := r.runEnv(ctx, []string{"HOME=" + home}, "agy", agyUsageArgs...)
+		var accts []Account
+		if err == nil {
+			p := parseAntigravity(out, r.now())
+			accts, err = p.Accounts, errorOf(p.Error)
+		}
+		if err != nil || len(accts) == 0 {
+			msg := "agy: no usage"
+			if err != nil {
+				msg = "agy: " + err.Error()
+			}
+			s.Accounts = append(s.Accounts, Account{ID: login, Label: login, AuthSource: AuthBroker, ObservedAt: r.now(), Error: msg})
+			continue
+		}
+		for _, a := range accts {
+			a.ID, a.Label, a.AuthSource = login, login, AuthBroker
+			s.Accounts = append(s.Accounts, a)
+		}
+	}
+	return s
+}
+
+func errorOf(msg string) error {
+	if msg == "" {
+		return nil
+	}
+	return errors.New(msg)
+}
+
+func (r *Reader) runEnv(ctx context.Context, env []string, name string, args ...string) ([]byte, error) {
+	if r.RunEnv != nil {
+		return r.RunEnv(ctx, env, name, args...)
+	}
+	path, err := exec.LookPath(name)
+	if err != nil && r.Home != "" {
+		path, err = exec.LookPath(filepath.Join(r.Home, ".local/bin", name))
+	}
+	if err != nil {
+		return nil, ErrMissing
+	}
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Dir, cmd.Env = r.Home, append(os.Environ(), env...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			err = fmt.Errorf("%w: %s", err, clip(msg, 300))
+		}
+	}
+	return out, err
 }
 
 func parseClaude(raw []byte, now time.Time) Source {
@@ -415,7 +525,7 @@ func (r *Reader) readCodex(ctx context.Context) Source {
 	}
 	acct, err := r.codexMeter(ctx, auth.Tokens.Access, auth.Tokens.Account)
 	if err == nil {
-		s.Accounts = []Account{acct}
+		s.Accounts = append([]Account{acct}, r.readLeasedCodex(ctx, acct.ID)...)
 		return s
 	}
 	local, ok := newestCodexSessionReading(r.Home)
@@ -428,6 +538,38 @@ func (r *Reader) readCodex(ctx context.Context) Source {
 	local.Note = "live meter unavailable (" + err.Error() + "); last local session reading"
 	s.Accounts = []Account{local}
 	return s
+}
+
+// readLeasedCodex meters every leased Codex login but skip (the one ~/.codex holds), each with its
+// own leased token, sent only to the meter. A login whose meter cannot be read is left out.
+func (r *Reader) readLeasedCodex(ctx context.Context, skip string) []Account {
+	st, ok := r.brokerState()
+	if !ok {
+		return nil
+	}
+	var out []Account
+	for _, l := range st.Leases {
+		if l.Provider != Codex || l.LoginDir == "" || strings.EqualFold(l.Login, skip) {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(r.BrokerDir, l.LoginDir, "auth.json"))
+		if err != nil {
+			continue
+		}
+		var auth struct {
+			Tokens struct {
+				Access  string `json:"access_token"`
+				Account string `json:"account_id"`
+			} `json:"tokens"`
+		}
+		if json.Unmarshal(b, &auth) != nil || auth.Tokens.Access == "" {
+			continue
+		}
+		if a, err := r.codexMeter(ctx, auth.Tokens.Access, auth.Tokens.Account); err == nil && !strings.EqualFold(a.ID, skip) {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 func (r *Reader) codexMeter(ctx context.Context, token, account string) (Account, error) {

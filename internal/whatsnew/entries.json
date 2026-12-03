@@ -8,6 +8,14 @@
     "mediaAlt": "A local Host monitoring page with throwaway data: the build-box card shows its CPU, memory and load charts with an Archive button in its header. Below it, an Archived hosts card reads Old hosts, put away: no charts and no new work. Their history and keys stay, and lists old-server and spare-laptop, each with when it was archived, when it last reported and an Unarchive button."
   },
   {
+    "id": "broker-credentials",
+    "released": "2026-12-02",
+    "title": "Manage plan logins on the Credentials page",
+    "summary": "Credentials (/credentials, linked from Plans and the page switcher) lists every plan login Intelligence holds, any number per provider for Claude, Codex and Antigravity, with its health, token and sign-in ends, last refresh and the hosts it is leased to. Add or re-sign a login from the browser (Claude, Codex), the shown enroll command or a pasted credential file; refresh it now, turn it off or remove it; choose which hosts get leases; revoke any lease. Hosts get access tokens only, in RAM, one directory per login, so several logins work at once. Tokens are never shown.",
+    "media": "broker-credentials.png",
+    "mediaAlt": "A local Credentials page with throwaway data: Claude with two logins (ada@example.com ok, grace@example.com expiring), its Add a login panel open with a browser sign-in for linus@example.com and the intelligence broker enroll command; Codex with two logins, one refresh_failing with a 503 error; Antigravity with one; a Hosts table where a devbox and workstation are leased (Claude and Codex ticked) and a laptop is off; and a Live leases table with a Revoke button on each."
+  },
+  {
     "id": "grimm-proposal-launch-secrets",
     "released": "2026-12-02",
     "title": "Fill a proposal's secrets right on its Grimm card",

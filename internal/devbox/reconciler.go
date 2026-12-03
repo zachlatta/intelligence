@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/zachlatta/intelligence/internal/subbroker"
 	"github.com/zachlatta/intelligence/internal/webpush"
 )
 
@@ -477,6 +478,9 @@ func (r *Reconciler) failProvision(ctx context.Context, inst Instance, cause err
 		if _, err := tx.Exec(ctx, `DELETE FROM host_keys WHERE host = $1 AND account_id = $2`, inst.HostName, inst.AccountID); err != nil {
 			return err
 		}
+		if _, err := subbroker.RevokeHostTx(ctx, tx, inst.HostName, "teardown", r.now()); err != nil {
+			return err
+		}
 		_, err = tx.Exec(ctx, `DELETE FROM hosts WHERE name = $1 AND ephemeral`, inst.HostName)
 		return err
 	})
@@ -646,6 +650,11 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 					WHERE id = $1`, inst.id, now); err != nil {
 					return nil, nil, err
 				}
+				// the broker leases a ready box every provider's logins on its own; its first lease
+				// sync (within a minute) writes them into its RAM directory
+				if err := subbroker.EnableDevboxTx(ctx, tx, inst.accountID, inst.hostName, now); err != nil {
+					return nil, nil, err
+				}
 				continue
 			}
 			if now.Sub(inst.createdAt) >= ProvisionTimeout(inst.provider) {
@@ -772,6 +781,10 @@ func hostActivityTx(ctx context.Context, tx pgx.Tx, hostName string) (activeRuns
 
 func startTeardownTx(ctx context.Context, tx pgx.Tx, id, hostName, reason string, endStartedRuns bool, now time.Time) ([]runToEnd, error) {
 	if _, err := tx.Exec(ctx, `UPDATE hosts SET draining = true WHERE name = $1`, hostName); err != nil {
+		return nil, err
+	}
+	// its broker leases end as the teardown starts: the box's next sync wipes its RAM credentials
+	if _, err := subbroker.RevokeHostTx(ctx, tx, hostName, "teardown", now); err != nil {
 		return nil, err
 	}
 	var ended []runToEnd
@@ -910,6 +923,9 @@ func (r *Reconciler) markDeleted(ctx context.Context, id, hostName string, now t
 			return err
 		}
 		if _, err := tx.Exec(ctx, `DELETE FROM host_keys WHERE host = $1`, hostName); err != nil {
+			return err
+		}
+		if _, err := subbroker.RevokeHostTx(ctx, tx, hostName, "teardown", now); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE hosts SET draining = true WHERE name = $1`, hostName); err != nil {

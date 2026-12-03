@@ -400,6 +400,7 @@ func (s *Service) startManagerWithContext(ctx context.Context, tx pgx.Tx, sess S
 		WorkspaceID: sess.WorkspaceID, Provider: c.Provider, Model: c.Model, Thinking: c.Thinking, Mode: c.Mode(),
 		Title: "Grimm manager", Prompt: managerPromptWithContext(sess, texts, first, rebuilt),
 		Labels: map[string]string{SessionLabel: sess.ID, RoleLabel: "manager", NameLabel: ManagerName, LiveLabel: hostclient.LiveFast},
+		Login:  c.Login, // the balancer's pick: on a broker host, its own RAM credentials
 	}, commandTTL, s.now())
 	if err != nil {
 		return "", err
