@@ -279,8 +279,12 @@ server refuses to start with any other value.
   and every buffer holding it is zeroed before Create returns. Once the order is ready, before
   anything is installed, Create reports the server through `CreateReq.OnOrdered`, and `Provision`
   records it in `devbox_instances`, so the orphan sweep (which also leaves untracked servers alone
-  while an order is still in flight) never wipes or cancels a box mid-install. The whole Create is
-  bounded to finish before the 25 minute provisioning timeout (`CreateTimeout`, default 22 min).
+  while an order is still in flight) never wipes or cancels a box mid-install. Create waits for
+  delivery for `OrderDeadline` (`OrderTimeout`, default the Create budget less
+  `RobotPostDeliveryReserve`, 30 min): Robot usually delivers in 3 to 7 minutes but has taken over
+  15. An order still undelivered then fails the box, and the orphan sweep cancels the server if
+  Robot delivers it later. The whole Create is bounded to finish before the 45 minute provisioning
+  timeout (`CreateTimeout`, default 42 min).
   Any failure after the order cancels the server; the orphan sweep is the backstop. `DEVBOXES_ROBOT_TEST_ORDERS=1` sends `test=true`
   and stops there (`ErrTestOrder`).
 - **Wipe** first asks the box itself to destroy its LUKS header (`LiveHeaderWipe`, wired to

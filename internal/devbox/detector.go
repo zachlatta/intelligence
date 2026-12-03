@@ -814,8 +814,8 @@ func (d *Detector) ApproveProposal(ctx context.Context, accountID int64, proposa
 	}
 
 	hostName := NewHostName(d.HostNamePrefix, now)
-	// Create (a Robot install is ~20 min) runs on in the background, outside ctx: the caller is
-	// an HTTP request, and closing its tab must not cancel an approved box.
+	// Create (a Robot order and install, usually 5 to 10 min) runs on in the background, outside
+	// ctx: the caller is an HTTP request, and closing its tab must not cancel an approved box.
 	inst, err := d.Reconciler.StartProvision(ctx, accountID, hostName, spec, ProvisionOpts{
 		ProposalID:   proposalID,
 		IdleTimeout:  time.Duration(idleMin) * time.Minute,
