@@ -60,16 +60,19 @@ func TestHelloSendsPrivateReposAndRecentIDs(t *testing.T) {
 		VALUES ($1, 1, $2, '{"trigger":"task"}', now())`, wf, h.acct.ID); err != nil {
 		t.Fatal(err)
 	}
-	newRun := func(age string) string {
+	runWith := func(status, age string) string {
 		t.Helper()
 		var id string
 		if err := d.Owner.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, created_at, updated_at)
-			VALUES ($1, $2, 1, 'host-1', 'Task', 'x', 'succeeded', now() - $3::interval, now()) RETURNING id::text`, h.acct.ID, wf, age).Scan(&id); err != nil {
+			VALUES ($1, $2, 1, 'host-1', 'Task', 'x', $3, now() - $4::interval, now()) RETURNING id::text`, h.acct.ID, wf, status, age).Scan(&id); err != nil {
 			t.Fatal(err)
 		}
 		return id
 	}
+	newRun := func(age string) string { t.Helper(); return runWith("succeeded", age) }
 	recent, old := newRun("1 day"), newRun("90 days")
+	// an unfinished run is sent whatever its age, queued or stalled as much as running
+	stalled, queued := runWith("stalled", "90 days"), runWith("queued", "90 days")
 	var proposal, session string
 	if err := d.Owner.QueryRow(ctx, `INSERT INTO workflow_proposals (account_id, proposer, operation, workflow_id, summary, input, status, host, created_at, expires_at)
 		VALUES ($1, 'host:host-1', 'run', $2, 'next', 'work', 'pending', 'host-1', now(), now() + interval '7 days') RETURNING id::text`,
@@ -92,7 +95,8 @@ func TestHelloSendsPrivateReposAndRecentIDs(t *testing.T) {
 	has := func(p *hostclient.FleetPrivate, kind, id string) bool {
 		return slices.Contains(p.IDs, hostclient.RecentID{Kind: kind, ID: id})
 	}
-	for _, want := range []hostclient.RecentID{{Kind: "run", ID: recent}, {Kind: "proposal", ID: proposal}, {Kind: "session", ID: session}} {
+	for _, want := range []hostclient.RecentID{{Kind: "run", ID: recent}, {Kind: "proposal", ID: proposal}, {Kind: "session", ID: session},
+		{Kind: "run", ID: stalled}, {Kind: "run", ID: queued}} {
 		if !has(p, want.Kind, want.ID) {
 			t.Errorf("hello ids %+v lack %+v", p.IDs, want)
 		}
