@@ -763,6 +763,10 @@ func (p *RobotProvider) provision(ctx context.Context, req CreateReq, d delivere
 	if _, err := x.Run(ctx, rescue, "umask 077 && cat > /root/devbox-install && chmod 700 /root/devbox-install", deploydevbox.InstallScript); err != nil {
 		return fmt.Errorf("copying devbox-install: %w", err)
 	}
+	// devbox-install puts devbox-unlock (beside it) in the initramfs as dropbear's forced command.
+	if _, err := x.Run(ctx, rescue, "umask 077 && cat > /root/devbox-unlock && chmod 700 /root/devbox-unlock", deploydevbox.UnlockScript); err != nil {
+		return fmt.Errorf("copying devbox-unlock: %w", err)
+	}
 	cmd := []string{"/root/devbox-install", "--yes", "--image-url", shq(imageURL), "--image-sha256", p.Image.SHA256,
 		"--unlock-key", shq(unlockPub + " intelligence-unlock"), "--hostname", req.HostName,
 		"--json", "/root/devbox-install.json"}
@@ -803,7 +807,7 @@ func (p *RobotProvider) provision(ctx context.Context, req CreateReq, d delivere
 	}
 	unlock := SSHTarget{Addr: sshAddr(ip), User: "root", Signer: unlockSigner, HostKeys: []string{res.DropbearHostKey}}
 	req.step(ctx, StepUnlock, "unlocking the encrypted disk over dropbear")
-	if err := p.unlock(ctx, unlock, pass); err != nil {
+	if err := p.unlock(ctx, req.HostName, unlock, pass); err != nil {
 		return err
 	}
 	clear(pass)
@@ -811,7 +815,9 @@ func (p *RobotProvider) provision(ctx context.Context, req CreateReq, d delivere
 	return nil
 }
 
-// cryptroot-unlock (cryptsetup-initramfs) in non-interactive mode, as run over dropbear:
+// The unlock command is devbox-unlock (deploy/devbox/install/devbox-unlock), dropbear's forced
+// command in the initramfs. It hands stdin to cryptroot-unlock (cryptsetup-initramfs), which in
+// non-interactive mode runs:
 //
 //	wait_for_prompt || exit 1
 //	echo "Please unlock disk $CRYPTTAB_NAME"
@@ -823,40 +829,65 @@ func (p *RobotProvider) provision(ctx context.Context, req CreateReq, d delivere
 // finds askpass before /sbin/cryptsetup has started), except for cryptrootUnlockFatal. After it,
 // the passphrase went to cryptsetup and only "Timeout reached while waiting for PID" (no verdict
 // yet) is worth another try; a wrong key ends in "bad password" or "maximum number of tries".
+//
+// When cryptroot's cryptsetup exited before reading a key, askpass waits forever and
+// cryptroot-unlock exits 1 silently on every attempt; devbox-unlock then opens the volume itself,
+// and a wrong key reads as cryptsetup's own "No key available with this passphrase". On any
+// failure devbox-unlock adds a "state:" line about the box to stderr.
 const cryptrootPrompt = "Please unlock disk"
 
 var (
-	cryptrootUnlockFatal = []string{"Refusing to process unknown device", "bad password", "maximum number of tries"}
-	cryptrootAnswerLate  = "Timeout reached while waiting for PID"
+	cryptrootUnlockFatal = []string{"Refusing to process unknown device", "bad password", "maximum number of tries",
+		"No key available with this passphrase"}
+	cryptrootAnswerLate = "Timeout reached while waiting for PID"
 )
 
 // unlock sends the passphrase (no newline: cryptroot-unlock takes every byte) to the dropbear
 // pinned by the installer, retrying while the box boots, including while cryptsetup is not yet
-// asking for it.
-func (p *RobotProvider) unlock(ctx context.Context, t SSHTarget, pass []byte) error {
+// asking for it. It logs the first answer and every changed one (never the passphrase: neither
+// stdout nor stderr holds it), and when the boot timeout ends it, the error carries the last
+// answer the box gave, not the deadline that cut the final attempt short.
+func (p *RobotProvider) unlock(ctx context.Context, name string, t SSHTarget, pass []byte) error {
 	ctx, cancel := context.WithTimeout(ctx, orDefault(p.BootTimeout, 8*time.Minute))
 	defer cancel()
 	var last error
-	for {
-		out, err := p.ssh().Run(ctx, t, "cryptroot-unlock", pass)
+	var lastLogged string
+	for attempt := 1; ; attempt++ {
+		out, err := p.ssh().Run(ctx, t, "devbox-unlock", pass)
 		if err == nil {
+			p.logf("devbox: %s: unlocked over dropbear after %d attempts", name, attempt)
 			return nil
+		}
+		if ctx.Err() != nil {
+			return unlockGaveUp(ctx.Err(), attempt, last)
 		}
 		var ee *ExitError
 		if errors.As(err, &ee) {
-			// stdout never holds the passphrase: cryptroot-unlock copies stdin to the FIFO.
+			// stdout never holds the passphrase: it goes to askpass's FIFO or cryptsetup's stdin.
 			err = fmt.Errorf("%w (stdout: %q)", err, truncate(bytes.TrimSpace(out), 512))
 			prompted := bytes.Contains(out, []byte(cryptrootPrompt))
 			if slices.ContainsFunc(cryptrootUnlockFatal, func(s string) bool { return strings.Contains(ee.Stderr, s) }) ||
 				prompted && !strings.Contains(ee.Stderr, cryptrootAnswerLate) {
-				return fmt.Errorf("cryptroot-unlock refused the key: %w", err)
+				p.logf("devbox: %s: unlock attempt %d refused: %v", name, attempt, err)
+				return fmt.Errorf("devbox-unlock refused the key (attempt %d): %w", attempt, err)
 			}
+		}
+		if msg := err.Error(); msg != lastLogged {
+			p.logf("devbox: %s: unlock attempt %d over dropbear failed, retrying: %v", name, attempt, err)
+			lastLogged = msg
 		}
 		last = err
 		if err := sleepCtx(ctx, p.poll()); err != nil {
-			return fmt.Errorf("unlocking over dropbear: %w (last: %v)", err, last)
+			return unlockGaveUp(err, attempt, last)
 		}
 	}
+}
+
+func unlockGaveUp(err error, attempts int, last error) error {
+	if last == nil {
+		return fmt.Errorf("unlocking over dropbear: %w after %d attempts (no answer from the box before that)", err, attempts)
+	}
+	return fmt.Errorf("unlocking over dropbear: %w after %d attempts (last answer: %v)", err, attempts, last)
 }
 
 func lastLine(b []byte) []byte {

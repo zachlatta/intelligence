@@ -54,7 +54,7 @@ func run(t *testing.T, env []string, stdin string, name string, args ...string) 
 func TestShellScriptsPassShellcheck(t *testing.T) {
 	t.Parallel()
 	need(t, "shellcheck")
-	scripts := []string{"image/build", "install/devbox-install", "wipe/devbox-wipe", "upload", "bucket", "vm/dryrun",
+	scripts := []string{"image/build", "install/devbox-install", "install/devbox-unlock", "wipe/devbox-wipe", "upload", "bucket", "vm/dryrun",
 		"vm/inside", "vm/scenario", "image/rootfs/usr/local/sbin/devbox-firstboot"}
 	args := []string{"-x"}
 	for _, s := range scripts {
@@ -542,6 +542,8 @@ func TestInstallValidatesArgumentsBeforeTouchingDisks(t *testing.T) {
 		"--hostname must be a DNS":  append(append([]string{}, good...), "--hostname", "Bad_Name"),
 		"--image-url is required":   append([]string{"--yes"}, good[3:]...),
 		"unknown argument: --bogus": append(append([]string{}, good...), "--bogus"),
+		"--unlock-script /nonexistent/devbox-unlock is not a file": append(append([]string{}, good...),
+			"--unlock-script", "/nonexistent/devbox-unlock"),
 	}
 	for want, args := range cases {
 		_, errOut, code := run(t, nil, "", "install/devbox-install", args...)
@@ -577,16 +579,17 @@ func TestInstallInitramfsCheckReadsTheWholeListing(t *testing.T) {
 	t.Parallel()
 	need(t, "bash", "seq", "sed", "grep")
 	path := fakeLsinitramfs(t)
-	both := "FAKE_ENTRIES=usr/bin/cryptroot-unlock etc/dropbear/dropbear_ed25519_host_key"
+	all := "FAKE_ENTRIES=usr/bin/cryptroot-unlock usr/bin/devbox-unlock etc/dropbear/dropbear_ed25519_host_key"
 	for i := 0; i < 5; i++ {
-		if _, errOut, code := run(t, []string{path, both}, "", "install/devbox-install", "check-initramfs", "7.0.0-44-generic", "/boot/initrd.img"); code != 0 {
-			t.Fatalf("an initramfs with both files: exit %d: %s", code, errOut)
+		if _, errOut, code := run(t, []string{path, all}, "", "install/devbox-install", "check-initramfs", "7.0.0-44-generic", "/boot/initrd.img"); code != 0 {
+			t.Fatalf("an initramfs with every file: exit %d: %s", code, errOut)
 		}
 	}
 	cases := map[string][]string{
-		"initramfs 7.0.0-44-generic has no cryptroot-unlock":  {path, "FAKE_ENTRIES=etc/dropbear/dropbear_ed25519_host_key"},
-		"initramfs 7.0.0-44-generic has no dropbear host key": {path, "FAKE_ENTRIES=usr/bin/cryptroot-unlock"},
-		"cannot list initramfs 7.0.0-44-generic":              {path, both, "FAKE_FAIL=1"},
+		"initramfs 7.0.0-44-generic has no cryptroot-unlock":  {path, "FAKE_ENTRIES=usr/bin/devbox-unlock etc/dropbear/dropbear_ed25519_host_key"},
+		"initramfs 7.0.0-44-generic has no devbox-unlock":     {path, "FAKE_ENTRIES=usr/bin/cryptroot-unlock etc/dropbear/dropbear_ed25519_host_key"},
+		"initramfs 7.0.0-44-generic has no dropbear host key": {path, "FAKE_ENTRIES=usr/bin/cryptroot-unlock usr/bin/devbox-unlock"},
+		"cannot list initramfs 7.0.0-44-generic":              {path, all, "FAKE_FAIL=1"},
 	}
 	for want, env := range cases {
 		_, errOut, code := run(t, env, "", "install/devbox-install", "check-initramfs", "7.0.0-44-generic", "/boot/initrd.img")
@@ -612,7 +615,7 @@ func TestScriptsNeverPipeIntoGrepQ(t *testing.T) {
 			t.Fatalf("the check flags %q", ok)
 		}
 	}
-	for _, s := range []string{"install/devbox-install", "wipe/devbox-wipe", "image/build", "upload", "bucket",
+	for _, s := range []string{"install/devbox-install", "install/devbox-unlock", "wipe/devbox-wipe", "image/build", "upload", "bucket",
 		"vm/dryrun", "vm/inside", "vm/scenario", "image/rootfs/usr/local/sbin/devbox-firstboot"} {
 		for i, line := range strings.Split(readFile(t, s), "\n") {
 			if l := strings.TrimSpace(line); !strings.HasPrefix(l, "#") && quiet.MatchString(l) {

@@ -3,11 +3,11 @@
 #
 #   devbox-install --yes --image-url URL --image-sha256 HEX --unlock-key 'ssh-ed25519 AAAA...' \
 #       [--disk /dev/nvme0n1 --disk /dev/nvme1n1] [--hostname NAME] [--ip dhcp|IP-SPEC] \
-#       [--overlay DIR] [--json FILE] < passphrase
+#       [--overlay DIR] [--unlock-script FILE] [--json FILE] < passphrase
 #   devbox-install fetch URL HEX DEST     only download URL to DEST and check its sha256
 #   devbox-install check-initramfs KERNEL FILE
 #                                         only check that the initramfs FILE (lsinitramfs) has
-#                                         cryptroot-unlock and a dropbear host key
+#                                         cryptroot-unlock, devbox-unlock and a dropbear host key
 #
 # This is the installimage step for devboxes. Hetzner's installimage cannot put a custom tarball on
 # LUKS2 with a chosen cipher and dropbear remote unlock, so this does the same job directly, with
@@ -21,7 +21,7 @@
 #   4. the image is downloaded into the new encrypted filesystem, its sha256 checked against
 #      --image-sha256, and only then extracted; a mismatch stops the install with nothing extracted
 #   5. fstab, crypttab, mdadm.conf, hostname, a fresh machine id, fresh OpenSSH and dropbear host
-#      keys, the dropbear authorized key (forced to cryptroot-unlock), zram swap (in the image), GRUB
+#      keys, the dropbear authorized key (forced to devbox-unlock), zram swap (in the image), GRUB
 #      for BIOS and UEFI, and an initramfs that brings up the network for dropbear
 #
 # The passphrase is one line on stdin (at least 32 characters of [A-Za-z0-9+/=_.-]; send 64 hex
@@ -29,10 +29,13 @@
 # argument or the environment. At boot the box waits in its initramfs; the unlocker SSHes in on
 # port 22 (pinning the dropbear host key this prints) and sends the passphrase on stdin:
 #
-#   printf '%s' "$passphrase" | ssh -o StrictHostKeyChecking=yes root@<box>   (cryptroot-unlock)
+#   printf '%s' "$passphrase" | ssh -o StrictHostKeyChecking=yes root@<box>   (devbox-unlock)
 #
-# cryptroot-unlock passes every byte of stdin on as the passphrase: send it without a newline.
-# The PBKDF is Argon2id at 1 s: the key is random, and cryptroot-unlock gives up after 10 s.
+# devbox-unlock (--unlock-script, default: beside this script) is dropbear's forced command: it
+# hands stdin to cryptroot-unlock, or, when cryptroot's cryptsetup exited before reading a key and
+# left askpass waiting for good, opens the volume itself (see that script). Every byte of stdin is
+# the passphrase: send it without a newline. The PBKDF is Argon2id at 1 s: the key is random, and
+# cryptroot-unlock gives up after 10 s.
 #
 # Prints one JSON object (also to --json FILE): the disks, RAID and LUKS UUIDs, the image sha256,
 # and the dropbear and OpenSSH host public keys and fingerprints. Diagnostics go to stderr.
@@ -75,6 +78,7 @@ initramfs_check() {
   shift
   listing=$("$@") || die "cannot list initramfs $name"
   grep -q 'cryptroot-unlock$' <<<"$listing" || die "initramfs $name has no cryptroot-unlock"
+  grep -q 'bin/devbox-unlock$' <<<"$listing" || die "initramfs $name has no devbox-unlock"
   grep -q 'dropbear_ed25519_host_key$' <<<"$listing" || die "initramfs $name has no dropbear host key"
 }
 
@@ -91,7 +95,7 @@ if [ "${1:-}" = fetch ]; then
 fi
 
 disks=() image_url="" image_sha="" unlock_key="" host_name=devbox ip_cfg=dhcp overlay="" json_file=""
-yes=0 protos="=https"
+yes=0 protos="=https" unlock_script="$(dirname "$0")/devbox-unlock"
 while [ $# -gt 0 ]; do
   case "$1" in
     --disk) disks+=("${2:?}"); shift 2 ;;
@@ -101,6 +105,7 @@ while [ $# -gt 0 ]; do
     --hostname) host_name=${2:?}; shift 2 ;;
     --ip) ip_cfg=${2:?}; shift 2 ;;
     --overlay) overlay=${2:?}; shift 2 ;;
+    --unlock-script) unlock_script=${2:?}; shift 2 ;;
     --json) json_file=${2:?}; shift 2 ;;
     --allow-http) protos="=https,http,file"; shift ;;
     --yes) yes=1; shift ;;
@@ -117,6 +122,7 @@ done
 [[ "$host_name" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { log "--hostname must be a DNS label"; exit 2; }
 [[ "$ip_cfg" =~ ^[A-Za-z0-9.:_-]+$ ]] || { log "--ip has unexpected characters"; exit 2; }
 [ -z "$overlay" ] || [ -d "$overlay" ] || { log "--overlay $overlay is not a directory"; exit 2; }
+[ -f "$unlock_script" ] || { log "--unlock-script $unlock_script is not a file"; exit 2; }
 [ "$(id -u)" = 0 ] || die "run as root (in Rescue)"
 
 IFS= read -r pass || true
@@ -255,9 +261,26 @@ echo >> "$mnt/etc/machine-id"
 printf 'GRUB_CMDLINE_LINUX="ip=%s"\n' "$ip_cfg" > "$mnt/etc/default/grub.d/60-devbox-ip.cfg"
 
 install -d -m 700 "$mnt/etc/dropbear/initramfs"
-printf 'no-port-forwarding,no-agent-forwarding,no-X11-forwarding,command="/usr/bin/cryptroot-unlock" %s\n' \
+printf 'no-port-forwarding,no-agent-forwarding,no-X11-forwarding,command="/usr/bin/devbox-unlock" %s\n' \
   "$unlock_key" > "$mnt/etc/dropbear/initramfs/authorized_keys"
 chmod 600 "$mnt/etc/dropbear/initramfs/authorized_keys"
+# devbox-unlock in the initramfs, with dropbear's own forced command (images before it ran
+# cryptroot-unlock directly) pointed at it
+install -d -m 755 "$mnt/usr/local/lib/devbox"
+install -m 755 "$unlock_script" "$mnt/usr/local/lib/devbox/devbox-unlock"
+cat > "$mnt/etc/initramfs-tools/hooks/devbox-unlock" <<'HOOK'
+#!/bin/sh
+# devbox-unlock, dropbear's forced command (deploy/devbox/install/devbox-unlock, from devbox-install)
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "$1" in prereqs) prereqs; exit 0 ;; esac
+. /usr/share/initramfs-tools/hook-functions
+copy_file script /usr/local/lib/devbox/devbox-unlock /usr/bin/devbox-unlock
+HOOK
+chmod 755 "$mnt/etc/initramfs-tools/hooks/devbox-unlock"
+sed -i 's|-c /usr/bin/cryptroot-unlock|-c /usr/bin/devbox-unlock|' "$mnt/etc/dropbear/initramfs/dropbear.conf"
+dropbear_conf=$(cat "$mnt/etc/dropbear/initramfs/dropbear.conf")
+grep -q -e '-c /usr/bin/devbox-unlock' <<<"$dropbear_conf" || die "the image's dropbear.conf does not run devbox-unlock"
 
 if [ -n "$overlay" ]; then
   log "overlay $overlay"

@@ -84,7 +84,7 @@ rm -rf "$rr"
 
 # the payload disk: scripts, the test credentials, the overlay with the boot report unit
 P="$W/payload"
-install -m 755 "$D/install/devbox-install" "$D/wipe/devbox-wipe" "$D/vm/scenario" "$P/"
+install -m 755 "$D/install/devbox-install" "$D/install/devbox-unlock" "$D/wipe/devbox-wipe" "$D/vm/scenario" "$P/"
 cp -a "$D/vm/overlay" "$P/overlay"
 chown -R 0:0 "$P/overlay"
 install -m 755 "$D/wipe/devbox-wipe" "$P/overlay/usr/local/sbin/devbox-wipe"
@@ -171,8 +171,9 @@ done
 printf '%s\n' "$seen" > "$W/results/boot-dropbear-scanned-key.txt"
 if [ "$seen" = "$dropbear_key" ]; then echo true; else echo false; fi > "$W/results/boot-dropbear-key-pinned.txt"
 
-# a wrong passphrase first: the initramfs must refuse it and stay locked. cryptroot-unlock reads
-# stdin to the end and passes every byte on, so the passphrase goes without a trailing newline.
+# a wrong passphrase first: the initramfs must refuse it and stay locked. devbox-unlock (through
+# cryptroot-unlock) reads stdin to the end and passes every byte on, so the passphrase goes without
+# a trailing newline.
 set +e
 printf '%064d' 0 | ssh "${ssh_opts[@]}" root@127.0.0.1 > "$W/results/unlock-wrong.out" 2>&1
 echo $? > "$W/results/unlock-wrong.rc"

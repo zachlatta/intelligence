@@ -1,0 +1,142 @@
+#!/bin/sh
+# devbox-unlock: dropbear's forced command in the devbox initramfs. devbox-install puts it there
+# (with an initramfs hook) and points the unlock key at it. The passphrase arrives on stdin, never in
+# an argument, the environment or a file.
+#
+# Normally it hands stdin to cryptroot-unlock, which writes it to the FIFO of the askpass that
+# cryptroot (local-top or local-block) runs in front of cryptsetup:
+#
+#   askpass "Please unlock disk cryptroot: " | cryptsetup open --key-file=- SOURCE cryptroot
+#
+# When that cryptsetup exits before it reads a key (it cannot open or load the device yet), its
+# error goes only to the console, and askpass, which blocks every signal and reads the console and
+# its FIFO, waits forever: cryptroot never tries again, and cryptroot-unlock, finding askpass but no
+# cryptsetup, exits 1 with no output on every attempt. In that state this opens the volume itself,
+# so cryptsetup's own error (if any) reaches the unlocker, then ends the stuck cryptroot script so
+# the boot goes on to mount the root.
+#
+# On any failure it adds one line to stderr describing the box: the crypttab, askpass, cryptsetup,
+# the source device and /proc/mdstat. Nothing here reads or prints the passphrase except cryptsetup.
+# DEVBOX_UNLOCK_* are for tests only: dropbear passes no client environment to a session.
+PATH=${DEVBOX_UNLOCK_PATH:+$DEVBOX_UNLOCK_PATH:}/sbin:/bin:/usr/sbin:/usr/bin
+NAME=cryptroot
+TABFILE=${DEVBOX_UNLOCK_TABFILE:-/cryptroot/crypttab}
+ASKPASS=${DEVBOX_UNLOCK_ASKPASS:-/lib/cryptsetup/askpass}
+CRYPTSETUP_EXE=${DEVBOX_UNLOCK_CRYPTSETUP_EXE:-/sbin/cryptsetup}
+SETTLE=${DEVBOX_UNLOCK_SETTLE:-1}
+NL='
+'
+
+say() { printf 'devbox-unlock: %s\n' "$*" >&2; }
+
+# pids_of EXE: the processes running EXE, one PID per line
+pids_of() {
+  [ -e "$1" ] || return 0
+  for d in /proc/[0-9]*; do
+    [ ! "$d/exe" -ef "$1" ] || printf '%s\n' "${d#/proc/}"
+  done
+  return 0
+}
+
+# cryptsetups: the cryptsetup processes cryptroot started for $NAME
+cryptsetups() {
+  for p in $(pids_of "$CRYPTSETUP_EXE"); do
+    env=$(tr '\0' '\n' <"/proc/$p/environ" 2>/dev/null) || continue
+    case "$NL$env$NL" in *"${NL}CRYPTTAB_NAME=$NAME$NL"*) printf '%s\n' "$p" ;; esac
+  done
+  return 0
+}
+
+unlocked() {
+  dev=$(dmsetup info -c --noheadings -o blkdevname -- "$NAME" 2>/dev/null) && [ -n "$dev" ] && [ -b "/dev/$dev" ]
+}
+
+# entry: SRC and OPTS from $NAME's crypttab line
+entry() {
+  SRC="" OPTS=""
+  [ -f "$TABFILE" ] || return 1
+  while read -r n s _ o; do
+    if [ "$n" = "$NAME" ]; then
+      SRC=$s OPTS=$o
+      return 0
+    fi
+  done <"$TABFILE"
+  return 1
+}
+
+# source_dev: the block device (or, as cryptroot allows, the file) $SRC names, or nothing
+source_dev() {
+  case "$SRC" in
+    UUID=* | LABEL=* | PARTUUID=* | PARTLABEL=*) d=$(blkid -l -t "$SRC" -o device 2>/dev/null) || d="" ;;
+    *) d=$SRC ;;
+  esac
+  [ -n "$d" ] && { [ -b "$d" ] || [ -f "$d" ]; } && printf '%s\n' "$d"
+  return 0
+}
+
+state() {
+  if [ ! -f "$TABFILE" ]; then tab=missing
+  elif [ "$TABFILE" -ot /proc/1 ]; then tab="not yet set up"
+  elif entry; then tab="$NAME $SRC $OPTS"
+  else tab="no $NAME entry"
+  fi
+  dev=$(source_dev)
+  md=$(tr -s '\n ' '  ' </proc/mdstat 2>/dev/null | cut -c1-300)
+  printf 'state: crypttab: %s; source: %s; askpass: %s; cryptsetup: %s; mdstat: %s' "$tab" "${dev:-not found}" \
+    "$(pids_of "$ASKPASS" | tr '\n' ' ')" "$(cryptsetups | tr '\n' ' ')" "${md:-none}"
+}
+
+if unlocked; then
+  echo "cryptsetup: $NAME set up successfully"
+  exit 0
+fi
+
+# Stuck: askpass waits for a key while no cryptsetup for $NAME runs, twice $SETTLE seconds apart with
+# the same askpass (between the two halves of the pipeline starting, the first look can see this).
+stuck=""
+asked=$(pids_of "$ASKPASS")
+if [ -n "$asked" ] && [ -z "$(cryptsetups)" ] && [ -f "$TABFILE" ] && [ ! "$TABFILE" -ot /proc/1 ]; then
+  sleep "$SETTLE"
+  if [ "$(pids_of "$ASKPASS")" = "$asked" ] && [ -z "$(cryptsetups)" ] && ! unlocked; then
+    stuck=1
+  fi
+fi
+
+if [ -z "$stuck" ]; then
+  cryptroot-unlock
+  rc=$?
+  [ "$rc" -eq 0 ] || say "cryptroot-unlock exited $rc; $(state)"
+  exit "$rc"
+fi
+
+say "askpass is waiting but cryptsetup exited without reading a key (its error went to the console); opening $NAME here"
+if ! entry; then
+  say "no $NAME entry in $TABFILE; $(state)"
+  exit 1
+fi
+dev=$(source_dev)
+if [ -z "$dev" ]; then
+  say "source $SRC is not a block device yet; $(state)"
+  exit 1
+fi
+discard=""
+case ",$OPTS," in *,discard,*) discard=--allow-discards ;; esac
+# shellcheck disable=SC2086 # $discard is one option or nothing
+cryptsetup -v --type luks $discard --key-file=- open -- "$dev" "$NAME"
+rc=$?
+if [ "$rc" -ne 0 ]; then
+  say "cryptsetup open $dev exited $rc; $(state)"
+  exit "$rc"
+fi
+
+# Unstick the boot: end each waiting askpass and the cryptroot script that started it (the
+# pipeline's parent), so init goes on and finds the root on /dev/mapper/$NAME.
+for p in $asked; do
+  if read -r _ _ _ parent _ <"/proc/$p/stat" 2>/dev/null && [ "$parent" -gt 1 ]; then
+    cmd=$(tr '\0' ' ' <"/proc/$parent/cmdline" 2>/dev/null)
+    case "$cmd" in *cryptroot*) kill -KILL "$parent" 2>/dev/null ;; esac
+  fi
+  kill -KILL "$p" 2>/dev/null
+done
+echo "cryptsetup: $NAME set up successfully"
+exit 0

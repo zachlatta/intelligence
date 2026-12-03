@@ -508,7 +508,10 @@ type fakeBox struct {
 	notPrompting []string
 	// answerLate: cryptroot-unlock's stderr for each attempt that reached the prompt and sent the
 	// passphrase but gave up waiting for cryptsetup's answer (it exits 1 with these)
-	answerLate   []string
+	answerLate []string
+	// hangUnlock: once notPrompting is used up, every unlock attempt hangs until the caller's
+	// context ends and returns its error, as SSHExecutor does when the deadline cuts a session
+	hangUnlock   bool
 	refuseUnlock bool // cryptroot-unlock rejects every passphrase
 	// refuseStderr replaces cryptroot-unlock's stderr when it refuses ("" keeps "bad password")
 	refuseStderr string
@@ -594,7 +597,7 @@ func (b *fakeBox) Run(ctx context.Context, t devbox.SSHTarget, cmd string, stdin
 	case "rescue":
 		return b.rescue(ctx, ip, t, cmd, stdin)
 	case "dropbear":
-		return b.dropbear(ip, t, cmd, stdin)
+		return b.dropbear(ctx, ip, t, cmd, stdin)
 	default:
 		return nil, errConnRefused
 	}
@@ -624,6 +627,9 @@ func (b *fakeBox) rescue(ctx context.Context, ip string, t devbox.SSHTarget, cmd
 	switch {
 	case strings.HasPrefix(cmd, "umask 077 && cat > /root/devbox-install "):
 		b.write("devbox-install", stdin)
+		return nil, nil
+	case strings.HasPrefix(cmd, "umask 077 && cat > /root/devbox-unlock "):
+		b.write("devbox-unlock", stdin)
 		return nil, nil
 	case strings.HasPrefix(cmd, "umask 077 && cat > /root/devbox-wipe "):
 		b.write("devbox-wipe", stdin)
@@ -700,7 +706,8 @@ func (b *fakeBox) install(ip, cmd string, stdin []byte) ([]byte, error) {
 	defer b.mu.Unlock()
 	b.installCmd = cmd
 	b.installOn = b.boots
-	if !bytes.Equal(b.files["devbox-install"], deploydevbox.InstallScript) {
+	if !bytes.Equal(b.files["devbox-install"], deploydevbox.InstallScript) ||
+		!bytes.Equal(b.files["devbox-unlock"], deploydevbox.UnlockScript) {
 		return nil, &devbox.ExitError{Status: 127}
 	}
 	pass := bytes.TrimSuffix(stdin, []byte("\n"))
@@ -721,11 +728,16 @@ func (b *fakeBox) install(ip, cmd string, stdin []byte) ([]byte, error) {
 	return []byte(out + "\n"), nil
 }
 
-func (b *fakeBox) dropbear(ip string, t devbox.SSHTarget, cmd string, stdin []byte) ([]byte, error) {
+func (b *fakeBox) dropbear(ctx context.Context, ip string, t devbox.SSHTarget, cmd string, stdin []byte) ([]byte, error) {
 	if err := devbox.CheckHostKey(t.HostKeys, b.dropbearKey.PublicKey()); err != nil {
 		return nil, err
 	}
 	b.mu.Lock()
+	if b.hangUnlock && len(b.notPrompting) == 0 {
+		b.mu.Unlock()
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	defer b.mu.Unlock()
 	b.commands = append(b.commands, "dropbear: "+cmd)
 	if t.User != "root" || t.Signer == nil || authLine(t.Signer.PublicKey()) != strings.Join(strings.Fields(b.unlockKey)[:2], " ") {

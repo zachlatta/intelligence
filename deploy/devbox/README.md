@@ -127,7 +127,8 @@ Run as root in Hetzner Rescue (the provider copies the script over SSH):
 ```
 devbox-install --yes --image-url '<presigned URL>' --image-sha256 <sha256> \
   --unlock-key 'ssh-ed25519 AAAA... intelligence-unlock' --hostname devbox-<id> \
-  [--disk /dev/nvme0n1 --disk /dev/nvme1n1] [--ip dhcp] [--overlay DIR] < passphrase
+  [--disk /dev/nvme0n1 --disk /dev/nvme1n1] [--ip dhcp] [--overlay DIR] \
+  [--unlock-script /root/devbox-unlock] < passphrase
 ```
 
 Hetzner's `installimage` cannot put a custom tarball on LUKS2 with a chosen cipher and a dropbear
@@ -141,10 +142,12 @@ unlock, so this script does that step itself with the tools Rescue has:
 4. The image is downloaded into the new encrypted filesystem and its sha256 checked before
    anything is extracted. A mismatch stops the install with nothing installed.
 5. fstab, crypttab, mdadm.conf, a fresh machine id, fresh OpenSSH and dropbear host keys, the
-   dropbear authorized key (forced to `cryptroot-unlock`, no forwarding), GRUB for BIOS and UEFI,
+   dropbear authorized key (forced to `devbox-unlock`, no forwarding), GRUB for BIOS and UEFI,
    and an initramfs that brings up the network (`ip=dhcp`, or a static `--ip`) for dropbear.
+   `install/devbox-unlock` (beside the installer, or `--unlock-script`) goes into the initramfs
+   through a hook, as dropbear's forced command.
    The image's own `lsinitramfs`, run in the installed root, then checks that every initramfs
-   carries `cryptroot-unlock` and the dropbear host key (`devbox-install check-initramfs` runs
+   carries `cryptroot-unlock`, `devbox-unlock` and the dropbear host key (`devbox-install check-initramfs` runs
    that check alone). Rescue's Debian `unmkinitramfs` lists the initramfs too, but the listing is
    read whole before it is searched: piped into `grep -q` under `pipefail`, it dies of SIGPIPE
    ("cpio failed") and a file that is there reads as missing.
@@ -158,11 +161,18 @@ unlocker pins. After the reboot out of Rescue, the box waits in its initramfs:
 printf '%s' "$passphrase" | ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile=<pinned> root@<box>
 ```
 
-runs `cryptroot-unlock`, which passes every byte of stdin on as the passphrase (so no trailing
-newline), and the box boots. When dropbear answers before cryptsetup asks for the passphrase,
-`cryptroot-unlock` exits 1 with `Try again later` or `Timeout reached while waiting for askpass`
-without reading it; the provider retries those until the boot timeout, and stops at any other
-failure (a refused key). Argon2id is set to about 1 second: the key is random, so a slow PBKDF
+runs `devbox-unlock`, which hands stdin to `cryptroot-unlock`; that passes every byte on as the
+passphrase (so no trailing newline), and the box boots. When dropbear answers before cryptsetup
+asks for the passphrase, `cryptroot-unlock` exits 1 with `Try again later`, `Timeout reached while
+waiting for askpass` or nothing at all, without reading it; the provider retries those until the
+boot timeout, and stops at a refused key. cryptroot runs `askpass | cryptsetup open`; if that
+cryptsetup exits before it reads a key (its error goes only to the console), askpass, which blocks
+every signal, waits forever, cryptroot never tries again and `cryptroot-unlock` exits 1 silently on
+every attempt (the first live Auction tests ended this way). `devbox-unlock` notices askpass
+waiting with no cryptsetup, opens the volume itself with stdin, so cryptsetup's own error comes
+back if it fails, and on success ends the stuck askpass and cryptroot script so the boot goes on.
+On any failure it adds a `state:` line (crypttab, source device, askpass, cryptsetup, mdstat) to
+stderr, which the provider logs and keeps in the error. Argon2id is set to about 1 second: the key is random, so a slow PBKDF
 adds nothing, and `cryptroot-unlock` stops waiting after 10 seconds. A reboot locks it again,
 and nothing on disk can unlock it.
 

@@ -1,6 +1,7 @@
 package devbox_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -389,6 +390,71 @@ func TestRobotCreateRetriesUnlockOnSilentWaitForPromptExit(t *testing.T) {
 	}
 }
 
+// When the boot timeout cuts an unlock attempt short, the error still names what the box last
+// answered: "context deadline exceeded" twice over says nothing about why it never unlocked.
+func TestRobotCreateUnlockTimeoutKeepsTheLastAnswer(t *testing.T) {
+	t.Parallel()
+	box := newFakeBox(t)
+	box.notPrompting = []string{"", "Error: Timeout reached while waiting for askpass.\n"}
+	box.hangUnlock = true
+	robot := newFakeRobot(t, box, standardListings()...)
+	p := newRobotProvider(t, robot, box)
+	p.BootTimeout = 300 * time.Millisecond
+	_, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-stuck-1", Spec: approved(t, p),
+		HardExpiresAt: testNow.Add(8 * time.Hour)})
+	if err == nil || !strings.Contains(err.Error(), "Timeout reached while waiting for askpass") ||
+		!strings.Contains(err.Error(), "3 attempts") || strings.Contains(err.Error(), "last: context deadline exceeded") {
+		t.Fatalf("err = %v, want the deadline, the attempt count and the last answer from the box", err)
+	}
+	if !robot.cancelled(2300101) || !box.secretBuffersZeroed() {
+		t.Errorf("cancelled = %v", robot.cancelled(2300101))
+	}
+}
+
+// Unlock attempts are logged when the answer changes (not every poll), and the success with its
+// attempt count; the passphrase is never in a log line.
+func TestRobotCreateLogsUnlockAttempts(t *testing.T) {
+	t.Parallel()
+	box := newFakeBox(t)
+	box.notPrompting = []string{"", "", "Try again later\n", "Try again later\n"}
+	robot := newFakeRobot(t, box, standardListings()...)
+	p := newRobotProvider(t, robot, box)
+	var mu sync.Mutex
+	var lines []string
+	p.Logf = func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		lines = append(lines, fmt.Sprintf(format, args...))
+	}
+	if _, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-log-1", Spec: approved(t, p),
+		HardExpiresAt: testNow.Add(8 * time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	var unlockLines []string
+	for _, l := range lines {
+		if bytes.Contains([]byte(l), box.passphrase) {
+			t.Fatalf("log line holds the passphrase: %q", l)
+		}
+		if strings.Contains(l, "unlock") {
+			unlockLines = append(unlockLines, l)
+		}
+	}
+	want := []string{"attempt 1", "attempt 3", "after 5 attempts"}
+	if len(unlockLines) != len(want) {
+		t.Fatalf("unlock log lines = %q, want %d lines like %q", unlockLines, len(want), want)
+	}
+	for i, w := range want {
+		if !strings.Contains(unlockLines[i], w) || !strings.Contains(unlockLines[i], "devbox-log-1") {
+			t.Errorf("unlock log line %d = %q, want %q and the host name", i, unlockLines[i], w)
+		}
+	}
+	if !strings.Contains(unlockLines[1], "Try again later") {
+		t.Errorf("changed answer not logged: %q", unlockLines[1])
+	}
+}
+
 // After the prompt, cryptroot-unlock waits ten seconds for cryptsetup to answer and exits 1 with
 // "Timeout reached while waiting for PID" if it has not: no verdict on the key, so try again (a
 // wrong key then ends in "maximum number of tries exceeded").
@@ -448,6 +514,25 @@ func TestRobotCreateStopsWhenCryptrootUnlockRefusesTheDevice(t *testing.T) {
 		t.Fatalf("err = %v, want the unknown device", err)
 	}
 	if len(box.notPrompting) != 3 || !robot.cancelled(2300101) || !box.secretBuffersZeroed() {
+		t.Errorf("attempts left = %d, cancelled = %v", len(box.notPrompting), robot.cancelled(2300101))
+	}
+}
+
+// When cryptroot's cryptsetup is gone, devbox-unlock opens the volume itself, and a wrong key then
+// reads as cryptsetup's own "No key available": that will not fix itself either.
+func TestRobotCreateStopsWhenDevboxUnlockOpensWithAWrongKey(t *testing.T) {
+	t.Parallel()
+	box := newFakeBox(t)
+	box.notPrompting = []string{"devbox-unlock: askpass is waiting but cryptsetup exited without reading a key (its error went to the console); opening cryptroot here\n" +
+		"No key available with this passphrase.\ndevbox-unlock: cryptsetup open /dev/md127 exited 2; state: ...\n", "", ""}
+	robot := newFakeRobot(t, box, standardListings()...)
+	p := newRobotProvider(t, robot, box)
+	_, err := p.Create(context.Background(), devbox.CreateReq{HostName: "devbox-refused-3", Spec: approved(t, p),
+		HardExpiresAt: testNow.Add(8 * time.Hour)})
+	if err == nil || !strings.Contains(err.Error(), "refused the key") || !strings.Contains(err.Error(), "No key available") {
+		t.Fatalf("err = %v, want the refused key", err)
+	}
+	if len(box.notPrompting) != 2 || !robot.cancelled(2300101) || !box.secretBuffersZeroed() {
 		t.Errorf("attempts left = %d, cancelled = %v", len(box.notPrompting), robot.cancelled(2300101))
 	}
 }
