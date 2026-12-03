@@ -404,3 +404,43 @@ func TestLoginDirNotLeased(t *testing.T) {
 func agyToken(login string) string {
 	return filepath.Join("agy", login, "home", ".gemini", "antigravity-cli", "antigravity-oauth-token")
 }
+
+// A devbox's enrollment seeds one installation_id for Codex and one for agy (the account's synthetic
+// device); an agent on a leased login reads the same through its own CODEX_HOME or HOME, never a new
+// one, even when the box's sync ran before the file was there.
+func TestLoginDirsShareTheBoxsInstallationIDs(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	d := Dir{Path: t.TempDir(), Home: home}
+	leases := []Lease{
+		{Provider: "codex", Login: "a@example.com", File: []byte(`{"tokens":{"access_token":"c1"}}`)},
+		{Provider: "antigravity", Login: "a@example.com", File: []byte(`{"token":{"access_token":"g1"}}`)},
+	}
+	if _, err := d.Apply(leases, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{filepath.Join(home, ".codex"), filepath.Join(home, ".gemini", "antigravity-cli")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "installation_id"), []byte(filepath.Base(dir)+"-id"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := d.Apply(leases, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{
+		filepath.Join(d.Path, "codex", "a@example.com", "installation_id"):                                     ".codex-id",
+		filepath.Join(d.Path, "agy", "a@example.com", "home", ".gemini", "antigravity-cli", "installation_id"): "antigravity-cli-id",
+	} {
+		st, err := os.Lstat(path)
+		if err != nil || st.Mode()&os.ModeSymlink == 0 {
+			t.Errorf("%s is not a link to the box's own: %v", path, err)
+			continue
+		}
+		if b, err := os.ReadFile(path); err != nil || string(b) != want {
+			t.Errorf("%s = %q, %v; want %q", path, b, err, want)
+		}
+	}
+}

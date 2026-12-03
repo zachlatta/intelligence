@@ -3686,6 +3686,18 @@ Host (in `~/.config/intelligence/host.env`):
 - `HOST_DEVBOX_WIPE`: `on` lets the server's `devbox_header_wipe` command destroy the host's LUKS
   header at teardown (`devbox-wipe header --live`, through passwordless sudo); default off, and a
   host without it refuses the command. Only devbox provisioning writes it.
+- `HOST_AGENT_PROXY`: an HTTP CONNECT proxy, `http://<host>:<port>` (no credentials or path), that
+  every agent the host starts reaches its provider through; default none. Only devbox provisioning
+  writes it (from the server's `DEVBOXES_AGENT_PROXY_URL`). The host client adds `HTTPS_PROXY`,
+  `HTTP_PROXY`, `grpc_proxy` (and their lowercase forms), `NODE_USE_ENV_PROXY=1` and `NO_PROXY` to
+  each agent's Paseo env (its `launchEnv`, so a resumed agent keeps them), and a sandboxed agent's
+  `docker exec`. The box's own services (git, Docker, apt, uv) never get them. `NO_PROXY` sends
+  what an agent's tools fetch directly: loopback (agy's language server), link-local, the tailnet,
+  this server, git hosts, package registries and toolchains, Docker, apt and Hetzner
+  (`hostclient.AgentProxyEnv`). The proxy refuses any other host, so an agent's `curl` to a site off
+  both lists fails.
+- `HOST_AGENT_NO_PROXY`: extra hosts (comma-separated names, addresses or CIDR ranges) those agents
+  reach directly; from the server's `DEVBOXES_AGENT_NO_PROXY`.
 
 Hosts were called dev boxes until migration `0011`. A host installed then runs the new binary when
 it updates itself, from its old unit, and keeps working: `intelligence devbox` is `intelligence host`,
@@ -3734,7 +3746,13 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   account (quote, order with a sold-out guard, Rescue LUKS2 install from a presigned image URL,
   RAM-only key unlock, verified wipe, cancellation now); its credentials come only from the
   environment. Each box joins the tailnet (`DEVBOXES_TAILSCALE_AUTH_KEY`) and Intelligence as a host
-  (`DEVBOXES_SERVER_URL`) on its first boot. Boxes are named `<prefix>-YYYYMMDD-<6 hex>`;
+  (`DEVBOXES_SERVER_URL`) on its first boot. With `DEVBOXES_AGENT_PROXY_URL` (an HTTP CONNECT
+  proxy on the tailnet, on a US network) its agents reach Claude, OpenAI and Google through it
+  (`HOST_AGENT_PROXY`, above), so the plans see one US network rather than a European datacenter;
+  `DEVBOXES_AGENT_NO_PROXY` adds hosts they reach directly. Every box of an account also presents
+  one synthetic device to each provider (`ephemeral_host_device_ids`: Claude's `machineID` and `userID`,
+  Codex's and agy's `installation_id`, written into the box before its first boot), not a new
+  machine per box. Boxes are named `<prefix>-YYYYMMDD-<6 hex>`;
   `DEVBOXES_NAME_PREFIX` sets the prefix (default `devbox`, for example `zrl-devbox`), and in a
   shared account (`DEVBOXES_SHARED_ACCOUNT=1`) the orphan sweep touches only servers named with it.
   `deploy/devbox/README.md` has the details. To try a box without waiting for queue pressure, use

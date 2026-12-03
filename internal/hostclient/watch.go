@@ -32,6 +32,9 @@ type Watcher struct {
 	// Credentials, when set, is the host's RAM directory of broker-leased logins: create_agent
 	// starts an agent on its login's own directory there (LoginEnv).
 	Credentials *devboxsecrets.Dir
+	// AgentEnv, when set, is added to every agent create_agent starts (LoginEnv's pointers win): on
+	// a devbox, AgentProxyEnv, so its agents reach their providers through the US proxy.
+	AgentEnv map[string]string
 	// Sandbox, when set, runs sandbox_create and sandbox_remove commands on this host.
 	Sandbox *sandbox.Manager
 	// DiagnoseProvider, when set, runs a provider diagnostic when a provider is in error state;

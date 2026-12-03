@@ -2,6 +2,7 @@ package devbox
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -25,6 +26,12 @@ import (
 //   - A one-time Tailscale join: the server, and the box's own SSH (UFW allows only tailscale0), are
 //     reachable only on the tailnet. The auth key goes in a root-only file that a tailscaled drop-in
 //     feeds to `tailscale up` when tailscaled starts, then deletes once the box has joined.
+//   - With AgentProxy, HOST_AGENT_PROXY (and HOST_AGENT_NO_PROXY) in host.env: the host client
+//     starts every agent with the proxy env (hostclient.AgentProxyEnv), so the agents' provider
+//     traffic leaves from the proxy's US network while the box's own traffic stays direct.
+//   - The account's synthetic device (CreateReq.DeviceIDs): ~/.claude.json with Claude's machineID
+//     and userID, ~/.codex/installation_id and ~/.gemini/antigravity-cli/installation_id, so every
+//     box presents the same device to each provider and no CLI makes a new one.
 //
 // The auth key should be ephemeral (the node leaves the tailnet once the cancelled box goes
 // offline), tagged and pre-approved, and reusable, so one key serves every box.
@@ -33,6 +40,10 @@ type Enrollment struct {
 	TailscaleAuthKey string
 	User             string // the image's user; default zrl
 	UID, GID         int    // default 1000
+	// AgentProxy is the HTTP CONNECT proxy (http://<host>:<port>, on the tailnet) the box's agents
+	// reach their providers through, and AgentNoProxy extra hosts they reach directly. "": none.
+	AgentProxy   string
+	AgentNoProxy []string
 }
 
 // Paths on the box.
@@ -69,19 +80,41 @@ func (e *Enrollment) Files(req CreateReq) ([]OverlayFile, error) {
 	if user == "" {
 		user, uid, gid = "zrl", 1000, 1000
 	}
-	home := "home/" + user + "/.config/intelligence/"
+	userHome := "home/" + user + "/"
+	home := userHome + ".config/intelligence/"
 	join := fmt.Sprintf(`# Written by devbox provisioning: joins the tailnet once, with the ephemeral auth key, then deletes it.
 [Service]
 ExecStartPost=-/bin/sh -c '[ -s %[1]s ] || exit 0; /usr/bin/tailscale up --auth-key=file:%[1]s --hostname=%[2]s --timeout=60s && rm -f %[1]s'
 `, TailscaleAuthKeyPath, req.HostName)
-	return []OverlayFile{
-		{Path: home + "host.env", Mode: 0o600, UID: uid, GID: gid,
-			Data: []byte("HOST_SERVER=" + e.ServerURL + "\nHOST_NAME=" + req.HostName + "\nHOST_DEVBOX_WIPE=on\n")},
+	hostEnv := "HOST_SERVER=" + e.ServerURL + "\nHOST_NAME=" + req.HostName + "\nHOST_DEVBOX_WIPE=on\n"
+	if e.AgentProxy != "" {
+		hostEnv += "HOST_AGENT_PROXY=" + e.AgentProxy + "\n"
+		if len(e.AgentNoProxy) > 0 {
+			hostEnv += "HOST_AGENT_NO_PROXY=" + strings.Join(e.AgentNoProxy, ",") + "\n"
+		}
+	}
+	files := []OverlayFile{
+		{Path: home + "host.env", Mode: 0o600, UID: uid, GID: gid, Data: []byte(hostEnv)},
 		{Path: home + "host.key", Mode: 0o600, UID: uid, GID: gid, Data: []byte(req.HostKey + "\n")},
 		{Path: "etc/intelligence/probe.env", Mode: 0o644, Data: []byte("PROBE_SERVER=" + e.ServerURL + "\nPROBE_USER=" + user + "\n")},
 		{Path: strings.TrimPrefix(TailscaleAuthKeyPath, "/"), Mode: 0o600, Data: []byte(e.TailscaleAuthKey + "\n")},
 		{Path: tailscaleJoinDropIn, Mode: 0o644, Data: []byte(join)},
-	}, nil
+	}
+	if ids := req.DeviceIDs; !ids.IsZero() {
+		// Claude keeps a 64-hex machineID and userID it finds here (and writes the rest of its
+		// config around them); Codex and agy keep an installation_id file, with no newline, as
+		// they write it. A per-login CODEX_HOME or agy HOME (devboxsecrets) links these in.
+		claude, err := json.Marshal(map[string]string{"machineID": ids.ClaudeMachineID, "userID": ids.ClaudeUserID})
+		if err != nil {
+			return nil, err
+		}
+		files = append(files,
+			OverlayFile{Path: userHome + ".claude.json", Mode: 0o600, UID: uid, GID: gid, Data: claude},
+			OverlayFile{Path: userHome + ".codex/installation_id", Mode: 0o644, UID: uid, GID: gid, Data: []byte(ids.CodexInstallationID)},
+			OverlayFile{Path: userHome + ".gemini/antigravity-cli/installation_id", Mode: 0o644, UID: uid, GID: gid,
+				Data: []byte(ids.AntigravityInstallationID)})
+	}
+	return files, nil
 }
 
 // DefaultHeaderWipeWait is how long HostHeaderWipe waits for the box's host client.

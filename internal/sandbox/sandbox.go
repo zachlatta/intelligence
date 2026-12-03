@@ -592,6 +592,15 @@ var forwardEnvExact = map[string]bool{
 	"LANG":                            true,
 	"LC_ALL":                          true,
 	"ANTHROPIC_MODEL":                 true,
+	// a devbox agent's US proxy (hostclient.AgentProxyEnv): the sandbox shares the host's network
+	"HTTPS_PROXY":        true,
+	"https_proxy":        true,
+	"HTTP_PROXY":         true,
+	"http_proxy":         true,
+	"grpc_proxy":         true,
+	"NO_PROXY":           true,
+	"no_proxy":           true,
+	"NODE_USE_ENV_PROXY": true,
 }
 
 func shouldForwardEnv(key string) bool {

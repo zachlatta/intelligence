@@ -406,30 +406,23 @@ func (r *Reconciler) create(ctx context.Context, inst Instance, job createJob) (
 	// duration: r.Now may be a test clock).
 	cctx, cancel := context.WithTimeout(ctx, ProvisionTimeout(spec.Provider)-ProvisionMargin)
 	defer cancel()
-	ref, err := prov.Create(cctx, CreateReq{
-		DevboxID:      inst.ID,
-		HostName:      hostName,
-		Spec:          spec,
-		HardExpiresAt: hardExpires,
-		SpendCapUSD:   spendCap,
-		HostKey:       hostKey,
-		OnStep: func(ctx context.Context, step, detail string) {
-			if err := r.recordStep(ctx, inst.ID, step, detail); err != nil && ctx.Err() == nil {
-				log.Printf("devbox: recording step %s of %s: %v", step, hostName, err)
-			}
-		},
-		OnOrdered: func(ctx context.Context, ref InstanceRef) error {
-			tag, err := r.DB.Exec(ctx, `UPDATE devbox_instances SET provider_instance_id = $2, provider_ip = $3, state = 'bootstrapping'
-				WHERE id = $1 AND state IN ('provisioning', 'bootstrapping')`, inst.ID, ref.ProviderInstanceID, ref.IP)
-			if err != nil {
-				return err
-			}
-			if tag.RowsAffected() != 1 {
-				return fmt.Errorf("devbox %s is no longer provisioning", inst.ID)
-			}
-			return nil
-		},
-	})
+	// every box of the account presents the same synthetic device to the providers
+	ids, err := r.DeviceIDs(cctx, inst.AccountID)
+	if err != nil {
+		err = fmt.Errorf("the account's devbox device ids: %w", err)
+	}
+	var ref InstanceRef
+	if err == nil {
+		ref, err = r.createAt(cctx, prov, inst, CreateReq{
+			DevboxID:      inst.ID,
+			HostName:      hostName,
+			Spec:          spec,
+			HardExpiresAt: hardExpires,
+			SpendCapUSD:   spendCap,
+			HostKey:       hostKey,
+			DeviceIDs:     ids,
+		})
+	}
 	if err != nil {
 		// Recorded even when ctx ended (that may be why Create failed).
 		fctx, fcancel := freshCtx(ctx)
@@ -446,6 +439,28 @@ func (r *Reconciler) create(ctx context.Context, inst Instance, job createJob) (
 	inst.ProviderInstanceID = ref.ProviderInstanceID
 	inst.ProviderIP = ref.IP
 	return inst, nil
+}
+
+// createAt asks prov to create the box req describes, recording its steps and, once ordered, its
+// server on inst's row.
+func (r *Reconciler) createAt(ctx context.Context, prov Provider, inst Instance, req CreateReq) (InstanceRef, error) {
+	req.OnStep = func(ctx context.Context, step, detail string) {
+		if err := r.recordStep(ctx, inst.ID, step, detail); err != nil && ctx.Err() == nil {
+			log.Printf("devbox: recording step %s of %s: %v", step, inst.HostName, err)
+		}
+	}
+	req.OnOrdered = func(ctx context.Context, ref InstanceRef) error {
+		tag, err := r.DB.Exec(ctx, `UPDATE devbox_instances SET provider_instance_id = $2, provider_ip = $3, state = 'bootstrapping'
+			WHERE id = $1 AND state IN ('provisioning', 'bootstrapping')`, inst.ID, ref.ProviderInstanceID, ref.IP)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return fmt.Errorf("devbox %s is no longer provisioning", inst.ID)
+		}
+		return nil
+	}
+	return prov.Create(ctx, req)
 }
 
 // recordStep sets the box's provisioning step and adds it to its history, in one statement, while

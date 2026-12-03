@@ -632,7 +632,7 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 		}
 		ag.Model, ag.Thinking = w.startModel(ag.Provider, ag.Model, ag.Thinking)
 		// its own idempotency key: a repeat returns the same agent, never the workspace
-		res, err := createAgent(ctx, c, w.Credentials, ag, key, key+":agent", key+":agent:retry:"+cmd.ID)
+		res, err := createAgent(ctx, c, w.Credentials, w.AgentEnv, ag, key, key+":agent", key+":agent:retry:"+cmd.ID)
 		res.WorkspaceID = ws.ID
 		res.WorktreeBaseFallback = fallback
 		if err != nil {
@@ -656,7 +656,7 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 			return CommandResult{}, err
 		}
 		a.Model, a.Thinking = w.startModel(a.Provider, a.Model, a.Thinking)
-		return createAgent(ctx, c, w.Credentials, a, key, key, key+":retry:"+cmd.ID)
+		return createAgent(ctx, c, w.Credentials, w.AgentEnv, a, key, key, key+":retry:"+cmd.ID)
 	case ParkAgentsArgs:
 		return w.parkAgents(ctx, c, a)
 	case WorkspaceArgs:
@@ -970,12 +970,14 @@ func expandHome(path, home string) string {
 	return path
 }
 
-// createAgent starts a in a.Cwd, labelled with the command that asked for it.
-func createAgent(ctx context.Context, c *paseo.Client, creds *devboxsecrets.Dir, a CreateAgentArgs, cmdID, key, freshKey string) (CommandResult, error) {
+// createAgent starts a in a.Cwd, labelled with the command that asked for it, with base (the
+// host's env for every agent) and its login's pointers as its env.
+func createAgent(ctx context.Context, c *paseo.Client, creds *devboxsecrets.Dir, base map[string]string, a CreateAgentArgs, cmdID, key, freshKey string) (CommandResult, error) {
 	env, err := LoginEnv(creds, a.Provider, a.Login)
 	if err != nil {
 		return CommandResult{}, err
 	}
+	env = withAgentEnv(base, env)
 	if err := materializeImages(a.Cwd, a.Attachments); err != nil {
 		return CommandResult{}, err
 	}
