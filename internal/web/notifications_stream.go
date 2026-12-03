@@ -99,7 +99,7 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 		}
 
 		flushNew := func() error {
-			rows, err := v.pool.Query(ctx, `SELECT id, kind, conversation_id, conversation_title, title, body, url, tag, created_at
+			rows, err := v.pool.Query(ctx, `SELECT id, kind, conversation_id, conversation_title, title, body, url, tag, created_at, actions
 				FROM notification_events
 				WHERE id > $1
 				ORDER BY id ASC
@@ -111,7 +111,7 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 			var events []webpush.NotificationEvent
 			for rows.Next() {
 				var ev webpush.NotificationEvent
-				if err := rows.Scan(&ev.ID, &ev.Kind, &ev.ConversationID, &ev.ConversationTitle, &ev.Title, &ev.Body, &ev.URL, &ev.Tag, &ev.CreatedAt); err != nil {
+				if err := rows.Scan(&ev.ID, &ev.Kind, &ev.ConversationID, &ev.ConversationTitle, &ev.Title, &ev.Body, &ev.URL, &ev.Tag, &ev.CreatedAt, &ev.Actions); err != nil {
 					return err
 				}
 				events = append(events, ev)

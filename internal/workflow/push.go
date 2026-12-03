@@ -182,6 +182,7 @@ func (e *Engine) recordRunNotificationIn(ctx context.Context, tx pgx.Tx, account
 		Body:              msg.Body,
 		URL:               msg.URL,
 		Tag:               msg.Tag,
+		Actions:           msg.Actions,
 		CreatedAt:         e.Now(),
 	}); err != nil {
 		return false, err
