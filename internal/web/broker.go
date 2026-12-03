@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
@@ -127,5 +128,193 @@ func (a *app) revokeBrokerLeases(v viewer) http.HandlerFunc {
 			return
 		}
 		writeJSON(w, map[string]int{"revoked": n})
+	}
+}
+
+// The Credentials page's writes (signed in). Its reads are SQL: broker_login_health,
+// devbox_credential_leases and broker_lease_hosts. No answer carries a token.
+
+// brokerLoginAnswer answers a broker login: 200, or the error.
+func brokerLoginAnswer(w http.ResponseWriter, l subbroker.Login, err error) {
+	if errors.Is(err, subbroker.ErrNoLogin) {
+		workflowMessage(w, http.StatusNotFound, err.Error())
+		return
+	}
+	if err != nil {
+		brokerError(w, err)
+		return
+	}
+	writeJSON(w, l)
+}
+
+// enrollBrokerFile: POST /api/broker/enroll/file {"provider", "login", "file"}: seals a credential
+// file from a fresh, dedicated sign-in (pasted on the page) as a broker login. 201 with it.
+func (a *app) enrollBrokerFile(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		var req struct {
+			Provider string `json:"provider"`
+			Login    string `json:"login"`
+			File     string `json:"file"`
+		}
+		if !decodeJSON(w, r, &req) {
+			return
+		}
+		l, err := a.broker.Enroll(r.Context(), v.acct.ID, "web", req.Provider, req.Login, []byte(req.File))
+		if err != nil {
+			brokerError(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		writeJSON(w, l)
+	}
+}
+
+// startBrokerEnroll: POST /api/broker/enroll/start {"provider", "login"}: a browser sign-in of a
+// Claude or Codex login: {"authorizeUrl", "ticket", "paste"}. Open the URL, sign in as the login,
+// and finish with what the provider shows.
+func (a *app) startBrokerEnroll(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		var req struct {
+			Provider string `json:"provider"`
+			Login    string `json:"login"`
+		}
+		if !decodeJSON(w, r, &req) {
+			return
+		}
+		s, err := subbroker.StartEnroll(a.broker.Box, a.broker.Endpoints, v.acct.ID, req.Provider, req.Login, a.cfg.Now())
+		if err != nil {
+			brokerError(w, err)
+			return
+		}
+		writeJSON(w, s)
+	}
+}
+
+// finishBrokerEnroll: POST /api/broker/enroll/finish {"ticket", "code"}: exchanges what the
+// provider showed for the sign-in's grant and enrolls it. 201 with the login.
+func (a *app) finishBrokerEnroll(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		var req struct {
+			Ticket string `json:"ticket"`
+			Code   string `json:"code"`
+		}
+		if !decodeJSON(w, r, &req) {
+			return
+		}
+		res, err := subbroker.FinishEnroll(r.Context(), a.broker.HTTP, a.broker.Box, a.broker.Endpoints, v.acct.ID, req.Ticket, req.Code, a.cfg.Now())
+		if err != nil {
+			brokerError(w, err)
+			return
+		}
+		l, err := a.broker.Enroll(r.Context(), v.acct.ID, "web", res.Provider, res.Login, res.File)
+		if err != nil {
+			brokerError(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		writeJSON(w, l)
+	}
+}
+
+// refreshBrokerLogin: POST /api/broker/logins/{id}/refresh: refreshes the login now (under the
+// broker's lock). 200 with it, or why the provider refused.
+func (a *app) refreshBrokerLogin(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		l, err := a.broker.RefreshNow(r.Context(), v.acct.ID, r.PathValue("id"))
+		brokerLoginAnswer(w, l, err)
+	}
+}
+
+// setBrokerLoginEnabled: POST /api/broker/logins/{id}/enabled {"enabled"}: off, the login is
+// leased to no host (its leases end now) but keeps refreshing.
+func (a *app) setBrokerLoginEnabled(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Enabled *bool `json:"enabled"`
+		}
+		if !decodeJSON(w, r, &req) {
+			return
+		}
+		if req.Enabled == nil {
+			workflowMessage(w, http.StatusBadRequest, `send {"enabled": true} or {"enabled": false}`)
+			return
+		}
+		l, err := a.broker.SetEnabled(r.Context(), v.acct.ID, r.PathValue("id"), *req.Enabled)
+		brokerLoginAnswer(w, l, err)
+	}
+}
+
+// removeBrokerLogin: DELETE /api/broker/logins/{id}: deletes the login and its leases. Sign it
+// out at the provider too.
+func (a *app) removeBrokerLogin(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		err := a.broker.Remove(r.Context(), v.acct.ID, r.PathValue("id"))
+		if errors.Is(err, subbroker.ErrNoLogin) {
+			workflowMessage(w, http.StatusNotFound, err.Error())
+			return
+		}
+		if err != nil {
+			brokerError(w, err)
+			return
+		}
+		writeJSON(w, map[string]bool{"removed": true})
+	}
+}
+
+// revokeBrokerLease: POST /api/broker/leases/{id}/revoke: ends one lease. If its host is leased
+// to on its own, the broker leases that login to it again within a minute: turn the host or the
+// login off to keep it off.
+func (a *app) revokeBrokerLease(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		err := a.broker.RevokeLease(r.Context(), v.acct.ID, r.PathValue("id"))
+		if errors.Is(err, subbroker.ErrNoLease) {
+			workflowMessage(w, http.StatusNotFound, err.Error())
+			return
+		}
+		if err != nil {
+			brokerError(w, err)
+			return
+		}
+		writeJSON(w, map[string]int{"revoked": 1})
+	}
+}
+
+// setBrokerLeaseHost: POST /api/broker/hosts {"host", "providers", "leaseHours"}: the broker
+// leases host those providers' logins on its own, renewing each lease (default Claude and Codex,
+// 24 hours). Answers the host's lease settings.
+func (a *app) setBrokerLeaseHost(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req subbroker.LeaseHost
+		if !decodeJSON(w, r, &req) {
+			return
+		}
+		req.Kind = subbroker.KindHost
+		if strings.TrimSpace(req.Host) == "" {
+			workflowMessage(w, http.StatusBadRequest, "name the host")
+			return
+		}
+		h, err := a.broker.SetLeaseHost(r.Context(), v.acct.ID, req)
+		if err != nil {
+			brokerError(w, err)
+			return
+		}
+		writeJSON(w, h)
+	}
+}
+
+// removeBrokerLeaseHost: DELETE /api/broker/hosts/{host}: stops leasing to host and ends its
+// leases; its next sync wipes its files.
+func (a *app) removeBrokerLeaseHost(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if err := a.broker.RemoveLeaseHost(r.Context(), v.acct.ID, r.PathValue("host")); err != nil {
+			brokerError(w, err)
+			return
+		}
+		writeJSON(w, map[string]bool{"removed": true})
 	}
 }

@@ -430,6 +430,9 @@ const (
 	switchTTL      = 5 * time.Minute
 )
 
+// Broker-leased logins are all active at once (plan_host_auth), never needs_switch, so a host
+// holding leases is never asked to switch.
+//
 // switchLogin requests a switch when it helps, and says what is pending for the group's best
 // held login, or "" when nothing is.
 func (e *Engine) switchLogin(ctx context.Context, tx pgx.Tx, r run, candidates []json.RawMessage, exclude []string) (string, error) {

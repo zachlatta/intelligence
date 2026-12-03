@@ -358,6 +358,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("POST /api/host-enrollments/claim", a.write(a.claimHost))
 	mux.HandleFunc("DELETE /api/hosts/{host}", a.write(a.removeHost))
 	mux.HandleFunc("POST /api/hosts/{host}/intermittent", a.setIntermittentRoute)
+	mux.HandleFunc("POST /api/hosts/{host}/archived", a.setArchivedRoute)
 	mux.HandleFunc("PUT /api/hosts/{host}/admission", a.setAdmissionOverrideRoute)
 	mux.HandleFunc("DELETE /api/hosts/{host}/admission", a.clearAdmissionOverrideRoute)
 	mux.HandleFunc("GET "+hostclient.StreamPath("{host}"), stream(a))
@@ -452,6 +453,18 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("POST /api/broker/leases/sync", a.syncBrokerLeases)
 	mux.HandleFunc("POST /api/broker/leases", a.write(a.issueBrokerLeases))
 	mux.HandleFunc("POST /api/broker/leases/revoke", a.write(a.revokeBrokerLeases))
+	mux.HandleFunc("POST /api/broker/enroll/file", a.write(a.enrollBrokerFile))
+	mux.HandleFunc("POST /api/broker/enroll/start", a.write(a.startBrokerEnroll))
+	mux.HandleFunc("POST /api/broker/enroll/finish", a.write(a.finishBrokerEnroll))
+	mux.HandleFunc("POST /api/broker/logins/{id}/refresh", a.write(a.refreshBrokerLogin))
+	mux.HandleFunc("POST /api/broker/logins/{id}/enabled", a.write(a.setBrokerLoginEnabled))
+	mux.HandleFunc("DELETE /api/broker/logins/{id}", a.write(a.removeBrokerLogin))
+	mux.HandleFunc("POST /api/broker/leases/{id}/revoke", a.write(a.revokeBrokerLease))
+	mux.HandleFunc("POST /api/broker/hosts", a.write(a.setBrokerLeaseHost))
+	mux.HandleFunc("DELETE /api/broker/hosts/{host}", a.write(a.removeBrokerLeaseHost))
+	// the Credentials page: every broker login, its health and leases (reads are SQL)
+	mux.HandleFunc("GET /credentials.js", credentialsScript)
+	mux.HandleFunc("GET /credentials", a.page(func(v viewer) http.HandlerFunc { return credentialsPage(cfg, v) }))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/secrets/{secret}/delete", a.write(a.deleteRunSecret))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/input", a.write(a.addRunInput))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/cancel", a.write(a.cancelRun))
@@ -511,10 +524,20 @@ func writeJSON(w http.ResponseWriter, v any) {
 // homePage is Hosts (/hosts): the tree of the account's hosts > workspaces > agents, and its plans.
 func homePage(cfg Config, v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		list, err := v.reg.List(r.Context())
+		all, err := v.reg.List(r.Context())
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
+		}
+		// archived hosts are put away: Host monitoring lists them, with Unarchive
+		var list []fleet.Host
+		var archived []string
+		for _, b := range all {
+			if b.Archived {
+				archived = append(archived, b.Report.Name)
+				continue
+			}
+			list = append(list, b)
 		}
 		plans, err := v.reg.Plans(r.Context())
 		if err != nil {
@@ -536,6 +559,7 @@ func homePage(cfg Config, v viewer) http.HandlerFunc {
 			"Short":     short(cfg.Version),
 			"Devboxes":  cfg.DevboxReconciler != nil,
 			"Hosts":     list,
+			"Archived":  archived,
 			"Plans":     plans,
 			"Resources": res,
 			"Limits":    limits,

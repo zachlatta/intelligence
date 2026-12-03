@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 )
 
 // The requests below change the daemon: they create, rename and archive workspaces and agents, and
@@ -93,13 +95,46 @@ type CreateAgent struct {
 	Title       string
 	Prompt      string // the first message, sent once it starts
 	Labels      map[string]string
+	// Env is the agent's own environment (agent.create.request's env), which Paseo keeps as its
+	// launchEnv, in plain text on disk, and replays on every resume: pointers only (a credential
+	// directory, a login's name), never a token. CheckEnv refuses one that looks like a secret.
+	Env map[string]string
 
 	IdempotencyKey string
+}
+
+// secretEnvKeys are variables that carry a credential themselves: never set through Paseo.
+var secretEnvKeys = []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+	"OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY"}
+
+// tokenPrefixes start the providers' tokens and keys: Anthropic and OpenAI keys and OAuth tokens
+// (sk-, sk-ant-), JWTs (eyJ, OpenAI's access and id tokens), Google access tokens (ya29.).
+var tokenPrefixes = []string{"sk-", "eyJ", "ya29."}
+
+// CheckEnv refuses an agent environment that would put a credential in Paseo's launchEnv: a key
+// that is a credential variable, or a value that looks like a token. The error never quotes it.
+func CheckEnv(env map[string]string) error {
+	for k, v := range env {
+		if slices.Contains(secretEnvKeys, strings.ToUpper(k)) {
+			return fmt.Errorf("agent env %s would carry a credential: Paseo keeps env on disk", k)
+		}
+		for _, f := range strings.FieldsFunc(v, func(r rune) bool { return r == ' ' || r == '=' || r == ':' || r == ',' || r == '"' }) {
+			for _, p := range tokenPrefixes {
+				if strings.HasPrefix(f, p) && len(f) > len(p) {
+					return fmt.Errorf("agent env %s looks like a token: Paseo keeps env on disk, so it takes pointers only", k)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (c *Client) CreateAgent(ctx context.Context, a CreateAgent) (Agent, error) {
 	if a.Cwd == "" || a.Provider == "" {
 		return Agent{}, errors.New("create agent: a directory and a provider are needed")
+	}
+	if err := CheckEnv(a.Env); err != nil {
+		return Agent{}, err
 	}
 	cfg := map[string]any{"provider": a.Provider, "cwd": a.Cwd}
 	for k, v := range map[string]string{"model": a.Model, "thinkingOptionId": a.Thinking, "modeId": a.Mode, "title": a.Title} {
@@ -124,6 +159,9 @@ func (c *Client) CreateAgent(ctx context.Context, a CreateAgent) (Agent, error) 
 	}
 	if a.IdempotencyKey != "" {
 		req["idempotencyKey"] = a.IdempotencyKey
+	}
+	if len(a.Env) > 0 {
+		req["env"] = a.Env
 	}
 	var p struct {
 		Agent *Agent `json:"agent"`

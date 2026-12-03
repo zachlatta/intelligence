@@ -442,9 +442,10 @@ func TestLeases(t *testing.T) {
 	}
 }
 
-// A devbox reporting its leased Claude logins with auth_source 'broker' joins plan balancing as a
-// cswap host does: the standby login is switchable, so model groups rank it 'Needs login switch'.
-func TestBrokerHostIsSwitchable(t *testing.T) {
+// A host reporting its leased Claude logins with auth_source 'broker' has every one of them active
+// at once (each agent picks its login at spawn, in its own credential directory) and none
+// switchable, so model groups never rank a broker login 'Needs login switch'.
+func TestBrokerLoginsAreAllActive(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
 	ctx := t.Context()
@@ -470,9 +471,13 @@ func TestBrokerHostIsSwitchable(t *testing.T) {
 		}
 		got = append(got, account+" "+status+" "+source+" "+map[bool]string{true: "switchable", false: "fixed"}[switchable])
 	}
-	want := []string{claudeA + " active broker switchable", claudeB + " standby broker switchable"}
+	want := []string{claudeA + " active broker fixed", claudeB + " active broker fixed"}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("plan_host_auth %q", got)
+	}
+	var active int
+	if err := f.reader.QueryRow(ctx, `SELECT count(*) FROM plan_host_auth WHERE host='devbox-1' AND active`).Scan(&active); err != nil || active != 2 {
+		t.Fatalf("%d active %v", active, err)
 	}
 }
 

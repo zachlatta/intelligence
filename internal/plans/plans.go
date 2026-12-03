@@ -384,3 +384,22 @@ func deref(t *time.Time) time.Time {
 	}
 	return t.UTC()
 }
+
+// BrokerLogin is the broker-leased login of provider on host to start an agent on when nothing
+// else chose one (a workflow's orchestrator, a proposal answer): of the logins the host reports
+// as leased, fresh and working, the one with the most headroom (usage_pace), or "" when the host
+// holds no lease of provider, so the agent runs on the host's own login.
+func BrokerLogin(ctx context.Context, q Querier, host, provider string) (string, error) {
+	rows, err := q.Query(ctx, `SELECT a.account FROM plan_host_auth a
+		WHERE a.host = $1 AND a.provider = $2 AND a.auth_source = 'broker' AND a.status = 'active'
+		ORDER BY (SELECT min(p.pace) FROM usage_pace p WHERE p.provider = a.provider AND p.account = a.account) DESC NULLS LAST, a.account
+		LIMIT 1`, host, provider)
+	if err != nil {
+		return "", err
+	}
+	logins, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil || len(logins) == 0 {
+		return "", err
+	}
+	return logins[0], nil
+}

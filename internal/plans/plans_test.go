@@ -94,3 +94,38 @@ func TestListAndDisabledProviders(t *testing.T) {
 		t.Errorf("standby host-1 = %+v, want active=false switchable=true", standby.Hosts[1])
 	}
 }
+
+// A spawn on a host holding broker leases runs on the leased login with the most headroom; a host
+// with none (its own login) gets "".
+func TestBrokerLogin(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	ctx := t.Context()
+	for _, q := range []string{
+		`INSERT INTO hosts (name, last_seen) VALUES ('host-1', now()), ('host-2', now())`,
+		`INSERT INTO usage_accounts (provider, account, label, first_seen, last_seen) VALUES
+			('claude', 'tight@example.com', '', now(), now()), ('claude', 'roomy@example.com', '', now(), now()),
+			('claude', 'stale@example.com', '', now(), now()), ('claude', 'own@example.com', '', now(), now())`,
+		`INSERT INTO usage_sources (host, provider, account, ok, auth_source, observed_at, received_at) VALUES
+			('host-1', 'claude', 'tight@example.com', true, 'broker', now(), now()),
+			('host-1', 'claude', 'roomy@example.com', true, 'broker', now(), now()),
+			('host-1', 'claude', 'stale@example.com', true, 'broker', now(), now() - interval '1 hour'),
+			('host-2', 'claude', 'own@example.com', true, 'cswap', now(), now())`,
+		`INSERT INTO usage_readings (provider, account, window_id, window_seconds, used_pct, resets_at, first_observed, last_observed) VALUES
+			('claude', 'tight@example.com', '7d', 604800, 90, now() + interval '3 days', now(), now()),
+			('claude', 'roomy@example.com', '7d', 604800, 10, now() + interval '3 days', now(), now())`,
+	} {
+		if _, err := d.Owner.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := plans.BrokerLogin(ctx, d.Owner, "host-1", "claude"); err != nil || got != "roomy@example.com" {
+		t.Fatalf("host-1: %q %v", got, err)
+	}
+	if got, err := plans.BrokerLogin(ctx, d.Owner, "host-2", "claude"); err != nil || got != "" {
+		t.Fatalf("host-2: %q %v", got, err)
+	}
+	if got, err := plans.BrokerLogin(ctx, d.Owner, "host-1", "codex"); err != nil || got != "" {
+		t.Fatalf("codex: %q %v", got, err)
+	}
+}

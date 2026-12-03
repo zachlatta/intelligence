@@ -19,7 +19,9 @@ import (
 // workflows). grimm_quota adds Grimm's spread penalty for the session's live workers on the same
 // login and window, and Grimm's role policy below decides which entries a role may use.
 // Grimm intentionally skips needs_switch (cswap standby) entries rather than switching the host's
-// shared Claude login during a hire.
+// shared Claude login during a hire. On a host holding broker leases every leased login is active
+// at once (plan_host_auth), so none is needs_switch: each hire runs on its login's own RAM
+// credentials (CreateAgentArgs.Login).
 
 // Candidate is one plan entry the balancer can hire on: a grimm_quota row (via internal/plans),
 // judged for a role.

@@ -200,3 +200,42 @@ func TestTheDaemonStartsATurnForAMessage(t *testing.T) {
 		t.Errorf("status after a message = %q, want running", st)
 	}
 }
+
+// An agent's env goes out as agent.create.request's top-level env, which Paseo keeps as the
+// agent's launchEnv, on disk, and replays on every resume: so it carries pointers (a credential
+// directory, a login's name) and never a token. One that looks like a token is refused before
+// anything is sent.
+func TestCreateAgentEnvIsPointersOnly(t *testing.T) {
+	t.Parallel()
+	f := paseotest.New(t, token)
+	c := dial(t, f)
+	env := map[string]string{"CLAUDE_SECURESTORAGE_CONFIG_DIR": "/run/user/1000/intelligence-creds/claude/someone@example.com",
+		"INTELLIGENCE_LOGIN": "claude:someone@example.com"}
+	if _, err := c.CreateAgent(ctx5(t), CreateAgent{Cwd: "/w/wks_1", Provider: "claude", Env: env, IdempotencyKey: "cmd-6"}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := f.Requests("agent.create.request")[0]["env"].(map[string]any)
+	if len(got) != 2 || got["INTELLIGENCE_LOGIN"] != "claude:someone@example.com" {
+		t.Fatalf("env = %v", got)
+	}
+	for _, bad := range []string{"sk-ant-oat01-abc", "sk-proj-abc", "eyJhbGciOiJIUzI1NiJ9.e30.x", "ya29.a0abc", "Bearer sk-ant-x"} {
+		_, err := c.CreateAgent(ctx5(t), CreateAgent{Cwd: "/w/wks_1", Provider: "claude", Env: map[string]string{"X": bad}, IdempotencyKey: "cmd-7"})
+		if err == nil || strings.Contains(err.Error(), bad) {
+			t.Fatalf("env value %q: %v", bad, err)
+		}
+	}
+	for _, key := range []string{"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY"} {
+		if _, err := c.CreateAgent(ctx5(t), CreateAgent{Cwd: "/w/wks_1", Provider: "claude", Env: map[string]string{key: "/x"}, IdempotencyKey: "cmd-8"}); err == nil {
+			t.Fatalf("env key %s sent", key)
+		}
+	}
+	if n := len(f.Requests("agent.create.request")); n != 1 {
+		t.Fatalf("%d requests sent", n)
+	}
+	if _, err := c.CreateAgent(ctx5(t), CreateAgent{Cwd: "/w/wks_1", Provider: "claude", IdempotencyKey: "cmd-9"}); err != nil {
+		t.Fatal(err)
+	}
+	if e := f.Requests("agent.create.request")[1]["env"]; e != nil {
+		t.Fatalf("no env, but sent %v", e)
+	}
+}

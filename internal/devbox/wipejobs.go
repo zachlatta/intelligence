@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/subbroker"
 	"github.com/zachlatta/intelligence/internal/webpush"
 )
 
@@ -329,6 +330,9 @@ func (r *Reconciler) runOrphanJob(ctx, base context.Context, prov Provider, o or
 					return err
 				}
 				if _, err := tx.Exec(fctx, `DELETE FROM host_keys WHERE host = $1`, o.hostName); err != nil {
+					return err
+				}
+				if _, err := subbroker.RevokeHostTx(fctx, tx, o.hostName, "teardown", r.now()); err != nil {
 					return err
 				}
 				if _, err := tx.Exec(fctx, `UPDATE hosts SET draining = true WHERE name = $1`, o.hostName); err != nil {

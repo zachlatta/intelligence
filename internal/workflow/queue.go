@@ -1313,7 +1313,8 @@ func (e *Engine) startRetryNow(ctx context.Context, tx pgx.Tx, r run) error {
 	return nil
 }
 
-// hostAway says why host takes no new work now ("" when it can): it is draining ahead of teardown
+// hostAway says why host takes no new work now ("" when it can): it is archived (hosts.archived_at,
+// an old host put away), it is draining ahead of teardown
 // (hosts.draining), or it comes and goes (hosts.intermittent) and is not available at the engine's
 // clock (host_availability, the function host_status.available reads): away while it holds no
 // stream, returning while it has been back under a minute or has not measured itself in the last
@@ -1329,6 +1330,9 @@ func (e *Engine) hostAway(ctx context.Context, tx pgx.Tx, host string) (string, 
 	}
 	if err != nil {
 		return "", err
+	}
+	if availability == "archived" {
+		return fmt.Sprintf("%s is archived and takes no new work: unarchive it on Host monitoring or the account page", host), nil
 	}
 	if draining {
 		return fmt.Sprintf("%s is draining ahead of teardown and takes no new work", host), nil

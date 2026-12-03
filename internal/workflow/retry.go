@@ -137,7 +137,7 @@ func reconnectWait(ctx context.Context, tx pgx.Tx, r run, due, at time.Time, msg
 		return false, "", nil
 	}
 	var reconnecting bool
-	err := tx.QueryRow(ctx, `SELECT NOT h.draining AND h.start_retry_keys AND NOT (coalesce(s.online, false) AND coalesce(s.connected, false))
+	err := tx.QueryRow(ctx, `SELECT NOT h.draining AND h.archived_at IS NULL AND h.start_retry_keys AND NOT (coalesce(s.online, false) AND coalesce(s.connected, false))
 		FROM hosts h LEFT JOIN host_status s USING (name) WHERE h.name=$1`, r.Host).Scan(&reconnecting)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && !reconnecting {
 		return false, "", nil
@@ -159,11 +159,11 @@ func reconnectWait(ctx context.Context, tx pgx.Tx, r run, due, at time.Time, msg
 	return err == nil, "", err
 }
 
-// A draining host takes no retries, and an intermittent host is ready only while available at at
+// A draining or archived host takes no retries, and an intermittent host is ready only while available at at
 // (host_availability), so a retry does not go to a draining devbox or a laptop on a dark wake.
 func retryHostReady(ctx context.Context, tx pgx.Tx, host string, at time.Time) (bool, error) {
 	var ready bool
-	err := tx.QueryRow(ctx, `SELECT NOT h.draining
+	err := tx.QueryRow(ctx, `SELECT NOT h.draining AND h.archived_at IS NULL
 			AND CASE WHEN h.intermittent THEN host_availability(h, $2) = 'available' ELSE s.online END
 			AND s.connected AND h.start_retry_keys
 		FROM host_status s JOIN hosts h USING (name) WHERE name=$1`, host, at).Scan(&ready)
@@ -174,15 +174,17 @@ func retryHostReady(ctx context.Context, tx pgx.Tx, host string, at time.Time) (
 // "host-1 was still offline", "host-1's Paseo daemon was still not connected", or "host-1 still
 // did not support retry keys".
 func retryHostNotReady(ctx context.Context, tx pgx.Tx, host string) (string, error) {
-	var draining, online, connected, keys bool
-	err := tx.QueryRow(ctx, `SELECT coalesce(h.draining, false), coalesce(s.online, false), coalesce(s.connected, false), coalesce(h.start_retry_keys, false)
-		FROM hosts h LEFT JOIN host_status s USING (name) WHERE h.name=$1`, host).Scan(&draining, &online, &connected, &keys)
+	var archived, draining, online, connected, keys bool
+	err := tx.QueryRow(ctx, `SELECT h.archived_at IS NOT NULL, coalesce(h.draining, false), coalesce(s.online, false), coalesce(s.connected, false), coalesce(h.start_retry_keys, false)
+		FROM hosts h LEFT JOIN host_status s USING (name) WHERE h.name=$1`, host).Scan(&archived, &draining, &online, &connected, &keys)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return host + " was still unknown", nil
 	}
 	switch {
 	case err != nil:
 		return "", err
+	case archived:
+		return host + " was archived", nil
 	case draining:
 		return host + " was draining", nil
 	case !online:

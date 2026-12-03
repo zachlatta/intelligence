@@ -476,7 +476,8 @@ func (a *app) grimmPage(v viewer) http.HandlerFunc {
 	}
 }
 
-// grimmHosts are the account's hosts, available first, with the repositories each has registered.
+// grimmHosts are the account's hosts but archived ones, available first, with the repositories
+// each has registered.
 func grimmHosts(ctx context.Context, p *pgxpool.Pool) ([]grimmHost, error) {
 	rows, err := p.Query(ctx, `SELECT h.name, coalesce(h.available, false), coalesce(h.availability, 'offline'),
 		coalesce((SELECT array_agg(DISTINCT r.directory ORDER BY r.directory) FROM host_repositories r WHERE r.host = h.name), '{}'),
@@ -484,6 +485,7 @@ func grimmHosts(ctx context.Context, p *pgxpool.Pool) ([]grimmHost, error) {
 		coalesce(hs.container_default_image, ''), coalesce(hs.container_error, '')
 		FROM host_status h
 		LEFT JOIN hosts hs ON hs.name = h.name
+		WHERE NOT h.archived
 		ORDER BY coalesce(h.available, false) DESC, h.name`)
 	if err != nil {
 		return nil, err

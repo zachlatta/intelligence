@@ -608,3 +608,51 @@ func TestServerConfigDevboxAutoscaling(t *testing.T) {
 		t.Fatal("DEVBOXES_MAX_ACTIVE_BOXES=0 should fail")
 	}
 }
+
+// Every Linux host syncs its broker leases into RAM: a devbox into /run/devbox-secrets, any other
+// into $XDG_RUNTIME_DIR/intelligence-creds (a tmpfs, made 0700). macOS keeps its one login per
+// provider (Keychain) and syncs nothing unless HOST_BROKER_SECRETS_DIR names a directory.
+func TestLeaseDirPerPlatform(t *testing.T) {
+	h := func() (string, error) { return "h", nil }
+	run := t.TempDir()
+	devbox := filepath.Join(t.TempDir(), "devbox-secrets")
+	cfg := func(extra map[string]string) hostSettings {
+		m := map[string]string{"HOST_SERVER": "https://x", "XDG_RUNTIME_DIR": run}
+		for k, v := range extra {
+			m[k] = v
+		}
+		c, err := hostConfig(env(m), h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if extra["HOST_BROKER_SECRETS_DIR"] == "" {
+			c.BrokerDir = devbox // the devbox default, absent on this host
+		}
+		return c
+	}
+	getenv := func(k string) string { return map[string]string{"XDG_RUNTIME_DIR": run}[k] }
+	dir, err := leaseDir(cfg(nil), "linux", getenv)
+	if err != nil || dir != filepath.Join(run, "intelligence-creds") {
+		t.Fatalf("linux host: %q %v", dir, err)
+	}
+	if st, err := os.Stat(dir); err != nil || st.Mode().Perm() != 0o700 {
+		t.Fatalf("made %v %v", st, err)
+	}
+	if dir, _ := leaseDir(cfg(nil), "darwin", getenv); dir != "" {
+		t.Fatalf("macOS: %q", dir)
+	}
+	_ = os.Mkdir(devbox, 0o700)
+	if dir, _ := leaseDir(cfg(nil), "linux", getenv); dir != devbox {
+		t.Fatalf("devbox: %q", dir)
+	}
+	if dir, _ := leaseDir(cfg(map[string]string{"HOST_BROKER_SECRETS_DIR": "off"}), "linux", getenv); dir != "" {
+		t.Fatalf("off: %q", dir)
+	}
+	named := filepath.Join(t.TempDir(), "creds")
+	if dir, err := leaseDir(cfg(map[string]string{"HOST_BROKER_SECRETS_DIR": named}), "darwin", getenv); err != nil || dir != named {
+		t.Fatalf("named: %q %v", dir, err)
+	}
+	if dir, _ := leaseDir(cfg(nil), "linux", func(string) string { return "" }); dir != devbox {
+		t.Fatalf("no XDG_RUNTIME_DIR, devbox dir present: %q", dir)
+	}
+}

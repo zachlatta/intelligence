@@ -1,7 +1,8 @@
 // Package hostwatch notices a host that stopped reporting while workflow runs depend on it, and
 // tells the account holder: one phone notification when it has been silent for After (10 minutes),
 // one when it reports again, never a repeat while it stays down, and nothing for a host with no
-// active runs or one that comes and goes (hosts.intermittent: a laptop that sleeps). Its state is
+// active runs, one that comes and goes (hosts.intermittent: a laptop that sleeps) or an archived one
+// (hosts.archived_at: an old host put away). Its state is
 // in Postgres (host_silence_alerts), so every server instance and a restarted server agree on what
 // was sent, and the red banner reads it through the SQL API. A host that keeps reporting while its
 // Paseo daemon has been disconnected for After (hosts.disconnected_since) alerts the same way, as a
@@ -149,10 +150,11 @@ func (w *Watcher) Check(ctx context.Context) error {
 		// one's Web Push goes to
 		arows, err := tx.Query(ctx, `WITH due AS (
 			SELECT h.name, 'silent' AS kind, h.last_seen AS since, h.intermittent FROM hosts h
-			WHERE greatest(h.last_seen, $4::timestamptz) < $1::timestamptz - make_interval(secs => $2::float8)
+			WHERE h.archived_at IS NULL -- an archived host is put away on purpose: no alert
+			  AND greatest(h.last_seen, $4::timestamptz) < $1::timestamptz - make_interval(secs => $2::float8)
 			UNION ALL
 			SELECT h.name, 'daemon', h.disconnected_since, h.intermittent FROM hosts h
-			WHERE NOT h.connected AND h.disconnected_since < $1::timestamptz - make_interval(secs => $2::float8)
+			WHERE h.archived_at IS NULL AND NOT h.connected AND h.disconnected_since < $1::timestamptz - make_interval(secs => $2::float8)
 			  AND greatest(h.last_seen, $4::timestamptz) >= $1::timestamptz - make_interval(secs => $2::float8)
 		), inserted AS (
 			INSERT INTO host_silence_alerts (host, kind, last_seen, opened_at, active_runs, running_runs, waiting_runs,

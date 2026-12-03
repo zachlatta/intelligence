@@ -432,6 +432,31 @@ func TestAnIntermittentHostThatSleepsDoesNotAlert(t *testing.T) {
 	}
 }
 
+// TestAnArchivedHostDoesNotAlert: an archived host is an old one put away on purpose: it takes no
+// new work, so its silence (even with runs queued for it) opens no alert, and an alert left open
+// from before it was archived shows no banner.
+func TestAnArchivedHostDoesNotAlert(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	f.exec(`INSERT INTO host_silence_alerts (host, last_seen, opened_at, active_runs, notify) VALUES ('box-idle', $1, $1, 1, false)`, t0)
+	f.exec(`UPDATE hosts SET archived_at = $1 WHERE name IN ('box-busy', 'box-idle')`, t0)
+	rec := &recorder{}
+	now := t0.Add(3 * time.Hour)
+	if err := f.watcher(rec, &now).Check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := rec.notices(); len(got) != 0 {
+		t.Fatalf("an archived host's silence alerted: %+v", got)
+	}
+	var opened, shown int
+	if err := f.d.Owner.QueryRow(context.Background(), `SELECT count(*) FROM host_silence_alerts WHERE host = 'box-busy'`).Scan(&opened); err != nil || opened != 0 {
+		t.Fatalf("alerts opened: %d %v", opened, err)
+	}
+	if err := f.d.Owner.QueryRow(context.Background(), `SELECT count(*) FROM host_silence_current`).Scan(&shown); err != nil || shown != 0 {
+		t.Fatalf("banners for archived hosts: %d %v", shown, err)
+	}
+}
+
 func TestCheckSkipsWhenAdvisoryLockHeldAndHandlesCancel(t *testing.T) {
 	t.Parallel()
 	f := setup(t)

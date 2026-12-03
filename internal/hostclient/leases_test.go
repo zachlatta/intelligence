@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/devboxsecrets"
+	"github.com/zachlatta/intelligence/internal/paseo"
 )
 
 func testLeases(token string) []devboxsecrets.Lease {
@@ -113,7 +114,150 @@ func TestSwitchLoginPrefersLeases(t *testing.T) {
 	if !strings.Contains(string(b), "x-g") {
 		t.Fatalf("active %s", b)
 	}
-	if _, err := sw(t.Context(), "claude", "nobody@example.com"); err == nil {
-		t.Fatal("switched to an unleased login")
+	// a host with both: its own cswap login is switched by cswap, never refused for want of a lease
+	if slot, err := sw(t.Context(), "claude", "own@example.com"); err != nil || slot != 7 {
+		t.Fatalf("own login on a host with leases: %d %v", slot, err)
+	}
+	if b2, _ := os.ReadFile(filepath.Join(dir.Path, devboxsecrets.ClaudeFile)); string(b2) != string(b) {
+		t.Fatal("a cswap switch changed the leased active file")
+	}
+	// with no cswap (a devbox), a login it has no lease of still fails
+	none := SwitchWithLeases(dir, func(context.Context, string, string) (int, error) { return 0, errors.New("cswap: not installed") })
+	if _, err := none(t.Context(), "claude", "nobody@example.com"); err == nil {
+		t.Fatal("switched to an unleased login with no cswap")
+	}
+	if slot, err := none(t.Context(), "claude", "Grace@Example.com"); err != nil || slot != 2 {
+		t.Fatalf("leased login, any case: %d %v", slot, err)
+	}
+}
+
+func leasedDir(t *testing.T) devboxsecrets.Dir {
+	t.Helper()
+	d := devboxsecrets.Dir{Path: t.TempDir()}
+	if _, err := d.Apply([]devboxsecrets.Lease{
+		{Provider: "claude", Login: "first@example.com", Slot: 1, File: []byte(`{"claudeAiOauth":{"accessToken":"a1"}}`)},
+		{Provider: "claude", Login: "second@example.com", Slot: 2, File: []byte(`{"claudeAiOauth":{"accessToken":"a2"}}`)},
+		{Provider: "codex", Login: "first@example.com", File: []byte(`{"tokens":{"access_token":"c1"}}`)},
+		{Provider: "codex", Login: "second@example.com", File: []byte(`{"tokens":{"access_token":"c2"}}`)},
+	}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+// A spawn's login becomes pointers in the agent's env: Claude's credential directory
+// (CLAUDE_SECURESTORAGE_CONFIG_DIR, so ~/.claude stays shared), Codex's home (CODEX_HOME, even
+// for one Codex login: ~/.codex/auth.json is the host's own grant), agy's HOME, and the login's
+// name. A leased login whose lease is gone refuses the spawn rather than falling back to another
+// account; a login the host does not lease is its own sign-in, as before.
+func TestLoginEnv(t *testing.T) {
+	t.Parallel()
+	d := leasedDir(t)
+	env, err := LoginEnv(&d, "claude", "Second@Example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] != filepath.Join(d.Path, "claude", "second@example.com") ||
+		env["INTELLIGENCE_LOGIN"] != "claude:second@example.com" || env["INTELLIGENCE_CREDENTIALS_DIR"] != env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] {
+		t.Fatalf("claude env %v", env)
+	}
+	env, err = LoginEnv(&d, "codex", "first@example.com")
+	if err != nil || env["CODEX_HOME"] != filepath.Join(d.Path, "codex", "first@example.com") {
+		t.Fatalf("codex env %v %v", env, err)
+	}
+	// the host's own login (a cswap slot, ~/.codex's), not leased here: no pointers, as before
+	if env, err := LoginEnv(&d, "claude", "own@example.com"); err != nil || len(env) != 1 || env["INTELLIGENCE_LOGIN"] != "claude:own@example.com" {
+		t.Fatalf("own login: %v %v", env, err)
+	}
+	// a leased login whose file is gone refuses the spawn, naming it
+	_ = os.Remove(filepath.Join(d.Path, "claude", "first@example.com", ".credentials.json"))
+	if _, err := LoginEnv(&d, "claude", "first@example.com"); err == nil || !strings.Contains(err.Error(), "first@example.com") {
+		t.Fatalf("lease gone: %v", err)
+	}
+	// no login, or no lease directory at all: nothing changes
+	if env, err := LoginEnv(&d, "claude", ""); err != nil || len(env) != 0 {
+		t.Fatalf("no login: %v %v", env, err)
+	}
+	if env, err := LoginEnv(nil, "claude", "first@example.com"); err != nil || env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] != "" {
+		t.Fatalf("no lease dir: %v %v", env, err)
+	}
+	// one Codex login on a long-lived host: its own CODEX_HOME, never ~/.codex's grant
+	one := devboxsecrets.Dir{Path: t.TempDir()}
+	_, _ = one.Apply([]devboxsecrets.Lease{{Provider: "codex", Login: "first@example.com", File: []byte(`{}`)}}, time.Now())
+	if env, err := LoginEnv(&one, "codex", "first@example.com"); err != nil || env["CODEX_HOME"] != filepath.Join(one.Path, "codex", "first@example.com") {
+		t.Fatalf("one codex login: %v %v", env, err)
+	}
+}
+
+// Two Antigravity logins on one devbox each start agy with their own HOME, whose
+// .gemini/antigravity-cli holds that login's lease.
+func TestLoginEnvAntigravityHomes(t *testing.T) {
+	t.Parallel()
+	d := devboxsecrets.Dir{Path: t.TempDir(), Home: t.TempDir()}
+	if _, err := d.Apply([]devboxsecrets.Lease{
+		{Provider: "antigravity", Login: "first@example.com", File: []byte(`{"access_token":"g1"}`)},
+		{Provider: "antigravity", Login: "second@example.com", File: []byte(`{"access_token":"g2"}`)},
+	}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	homes := map[string]bool{}
+	for _, login := range []string{"first@example.com", "second@example.com"} {
+		env, err := LoginEnv(&d, "antigravity", login)
+		if err != nil {
+			t.Fatal(err)
+		}
+		home := env["HOME"]
+		if home != filepath.Join(d.Path, "agy", login, "home") || env["INTELLIGENCE_CREDENTIALS_DIR"] != filepath.Join(home, ".gemini", "antigravity-cli") {
+			t.Fatalf("%s env %v", login, env)
+		}
+		b, err := os.ReadFile(filepath.Join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"))
+		if err != nil || !strings.Contains(string(b), map[string]string{"first@example.com": "g1", "second@example.com": "g2"}[login]) {
+			t.Fatalf("%s token %s %v", login, b, err)
+		}
+		homes[home] = true
+	}
+	if len(homes) != 2 {
+		t.Fatalf("homes %v", homes)
+	}
+}
+
+// create_agent with a login starts the agent with its login's pointers in Paseo's env.
+func TestCreateAgentPassesTheLoginsDir(t *testing.T) {
+	t.Parallel()
+	d := daemon(t)
+	dir := leasedDir(t)
+	w := &Watcher{
+		Dial: func(ctx context.Context) (*paseo.Client, error) {
+			return paseo.Dial(ctx, paseo.Target{URL: d.URL(), Token: tok, ClientID: "test"})
+		},
+		RetryEvery: 50 * time.Millisecond, TurnPoll: 20 * time.Millisecond, Credentials: &dir,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go w.Run(ctx)
+	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
+	raw, _ := json.Marshal(CreateAgentArgs{Cwd: t.TempDir(), Provider: "claude", Login: "first@example.com"})
+	if _, err := execute(t, w, CreateAgentKind, string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	reqs := d.Requests("agent.create.request")
+	env, _ := reqs[len(reqs)-1]["env"].(map[string]any)
+	if env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] != filepath.Join(dir.Path, "claude", "first@example.com") {
+		t.Fatalf("env %v", env)
+	}
+	// the host's own login (not leased): no pointers, as before this host leased anything
+	raw, _ = json.Marshal(CreateAgentArgs{Cwd: t.TempDir(), Provider: "claude", Login: "own@example.com"})
+	if _, err := execute(t, w, CreateAgentKind, string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	reqs = d.Requests("agent.create.request")
+	if env, _ := reqs[len(reqs)-1]["env"].(map[string]any); env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] != nil || env["INTELLIGENCE_LOGIN"] != "claude:own@example.com" {
+		t.Fatalf("own login env %v", env)
+	}
+	// a leased login whose lease is gone: refused, never run on another account
+	_ = os.Remove(filepath.Join(dir.Path, "claude", "second@example.com", ".credentials.json"))
+	raw, _ = json.Marshal(CreateAgentArgs{Cwd: t.TempDir(), Provider: "claude", Login: "second@example.com"})
+	if _, err := execute(t, w, CreateAgentKind, string(raw)); err == nil {
+		t.Fatal("started an agent on a leased login with no lease file")
 	}
 }

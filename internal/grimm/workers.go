@@ -222,6 +222,7 @@ func (s *Service) hire(ctx context.Context, tx pgx.Tx, sess Session, h Hire, act
 		WorkspaceID: sess.WorkspaceID, Provider: c.Provider, Model: c.Model, Thinking: c.Thinking, Mode: c.Mode(),
 		Title: fmt.Sprintf("Grimm/%s (%s)", name, role), Prompt: workerTreePrompt(sess, spot, peers, texts),
 		Labels: map[string]string{SessionLabel: sess.ID, RoleLabel: role, NameLabel: name, LiveLabel: hostclient.LiveSteady},
+		Login:  c.Login, // the balancer's pick: on a broker host, its own RAM credentials
 	}, commandTTL, s.now())
 	if err != nil {
 		return Worker{}, Candidate{}, err

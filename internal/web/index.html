@@ -161,6 +161,7 @@
 </section>
 {{end}}
 <h2 class="section-title">Machines</h2>
+{{with .Archived}}<p class="meta archived-hosts">{{len .}} archived {{if eq (len .) 1}}host{{else}}hosts{{end}} ({{range $i, $h := .}}{{if $i}}, {{end}}{{$h}}{{end}}) not shown: <a href="/resources#archived">see Host monitoring</a>.</p>{{end}}
 {{range .Hosts}}{{$p := .Report.Paseo}}{{$host := .Report.Name}}
 <details class="host card" id="host-{{$host}}" open>
   <summary>
