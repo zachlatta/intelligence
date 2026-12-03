@@ -1070,6 +1070,10 @@ for a reported directory is treated the same way. The choice is kept in `workflo
 `workflow_runs.requested_repo`, so approval, dependent starts and Retry keep it. An unreported
 directory is refused (400), or fails a dependent run at start; mapped-project workflows refuse a repo.
 
+**Brief length.** `intelligence grimm ctl workflow request` files a brief of any length, but when the
+task input runs over 1,500 characters its output adds a warning: keep the brief to the goal, `Repo:`
+and the human's constraints, and link report files rather than pasting specs.
+
 **Dependencies.** A run or run proposal can wait on other runs or run proposals of the account:
 `"dependsOn"` (UUIDs) and `"dependencyCondition"` (`on_success`, the default, or `on_any_finish`)
 on `POST /api/workflow-runs` or `POST /api/workflow-proposals`, or repeatable `--after <id or

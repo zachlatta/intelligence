@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 
@@ -291,6 +292,20 @@ func defaultWorkflowSummary(wfName, input string) string {
 	return cut("Run "+wfName+": "+first, 180)
 }
 
+// maxCrispBriefChars is the brief length past which `ctl workflow request` warns Grimm (without
+// refusing) that the brief should be crisp, with report files linked rather than pasted.
+const maxCrispBriefChars = 1500
+
+// briefLengthWarning is the non-blocking warning for a workflow request brief longer than
+// maxCrispBriefChars characters, or "" when the brief is short enough.
+func briefLengthWarning(input string) string {
+	n := utf8.RuneCountInString(input)
+	if n <= maxCrispBriefChars {
+		return ""
+	}
+	return fmt.Sprintf("warning: this brief is %d characters, over the 1,500 a crisp brief needs. Keep the next one to the human's goal in their words, `Repo:` and the constraints they gave (300–1,000 characters), and link report files (for example a desk report path) instead of pasting specs or checklists. The request was filed anyway.", n)
+}
+
 // chosenHost is host when it is not the workflow's own host, defHost; otherwise empty.
 func chosenHost(host, defHost string) string {
 	if host == defHost {
@@ -459,10 +474,16 @@ func (s *Service) requestWorkflow(ctx context.Context, account int64, host, agen
 		}
 		afterNote = fmt.Sprintf("; waits on %s (%s) after approval", strings.Join(shorts, ", "), cond)
 	}
+	var out string
 	if replacesID != "" {
-		return fmt.Sprintf("requested workflow %s (%s): proposal %s is pending approval in the web UI (replaced %s%s; no run started yet)", wfName, wfHost, propID, shortID(replacesID), afterNote), nil
+		out = fmt.Sprintf("requested workflow %s (%s): proposal %s is pending approval in the web UI (replaced %s%s; no run started yet)", wfName, wfHost, propID, shortID(replacesID), afterNote)
+	} else {
+		out = fmt.Sprintf("requested workflow %s (%s): proposal %s is pending approval in the web UI (no run started yet%s)", wfName, wfHost, propID, afterNote)
 	}
-	return fmt.Sprintf("requested workflow %s (%s): proposal %s is pending approval in the web UI (no run started yet%s)", wfName, wfHost, propID, afterNote), nil
+	if w := briefLengthWarning(strings.TrimSpace(c.Text)); w != "" {
+		out += "\n" + w
+	}
+	return out, nil
 }
 
 // withdrawWorkflow withdraws a pending workflow proposal created by this session.
