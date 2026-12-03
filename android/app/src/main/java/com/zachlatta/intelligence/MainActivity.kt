@@ -5,10 +5,12 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.webkit.CookieManager
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 
 class MainActivity : AppCompatActivity() {
@@ -23,6 +25,10 @@ class MainActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_TARGET_URL = "target_url"
         const val EXTRA_SERVER_URL = "server_url"
+        /** A notification button's tap: POST [EXTRA_ACTION_URL], then open the page it names. */
+        const val ACTION_NOTIFICATION_BUTTON = "com.zachlatta.intelligence.NOTIFICATION_BUTTON"
+        const val EXTRA_ACTION_URL = "action_url"
+        const val EXTRA_NOTIFICATION_ID = "notification_id"
         private const val REQ_INITIAL_PERMS = 4101
         private const val ACTIVITY_KEY = "main"
     }
@@ -88,6 +94,7 @@ class MainActivity : AppCompatActivity() {
         }
         val server = prefs.serverUrl
         if (server.isBlank()) return
+        if (performNotificationButton(server, intent)) return
         val safeTarget = UrlNormalizer.validatedTargetUrl(server, intent.getStringExtra(EXTRA_TARGET_URL))
         if (safeTarget != null) {
             configurator.loadUrl(safeTarget)
@@ -142,9 +149,36 @@ class MainActivity : AppCompatActivity() {
             return
         }
         loadedServerUrl = server
-        val safeTarget = UrlNormalizer.validatedTargetUrl(server, intent?.getStringExtra(EXTRA_TARGET_URL))
-        configurator.loadUrl(safeTarget ?: server)
+        if (!performNotificationButton(server, intent)) {
+            val safeTarget = UrlNormalizer.validatedTargetUrl(server, intent?.getStringExtra(EXTRA_TARGET_URL))
+            configurator.loadUrl(safeTarget ?: server)
+        }
         NotificationStreamService.start(this)
+    }
+
+    /**
+     * Handles a notification button's tap (Retry): clears the notice, POSTs the button's route with
+     * the session cookie off the main thread, then loads the page it names (the new run) or the
+     * notice's page. Returns false when [intent] is not a button tap. The tap is handled once: the
+     * intent loses its action URL, so a recreated activity does not retry again.
+     */
+    private fun performNotificationButton(server: String, intent: Intent?): Boolean {
+        if (intent?.action != ACTION_NOTIFICATION_BUTTON) return false
+        val actionUrl = intent.getStringExtra(EXTRA_ACTION_URL) ?: return false
+        intent.removeExtra(EXTRA_ACTION_URL)
+        val fallback = intent.getStringExtra(EXTRA_TARGET_URL)
+        val notificationId = intent.getIntExtra(EXTRA_NOTIFICATION_ID, -1)
+        if (notificationId >= 0) {
+            NotificationManagerCompat.from(this).cancel(notificationId)
+        }
+        val cookie = CookieManager.getInstance().getCookie(server).orEmpty()
+        Thread {
+            val page = NotificationActions.perform(server, actionUrl, cookie, fallback)
+            runOnUiThread {
+                if (!isDestroyed) configurator.loadUrl(page)
+            }
+        }.start()
+        return true
     }
 
     private fun requestNeededPermissions() {

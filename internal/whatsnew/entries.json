@@ -1,5 +1,13 @@
 [
   {
+    "id": "nothing-ran-retry",
+    "released": "2026-12-03",
+    "title": "Nothing ran? Retry in one tap",
+    "summary": "When a run fails before any agent started, its page now says in plain words that nothing ran and no work was done, with a Retry button right there, and the phone notice says the same, without CPU or memory figures, with a Retry button that starts it again in one tap. A run that has started no agent also no longer fails just because its host stayed busy: it waits in its place in the queue, its retry unspent, and starts when the host has room.",
+    "media": "nothing-ran-retry.png",
+    "mediaAlt": "A local workflow run page with throwaway data: a red banner reads Nothing ran. This run stopped before any agent started, so no work was done and nothing changed, with a blue Retry button, and below it why it stopped: the project finder's Paseo connection closed."
+  },
+  {
     "id": "devbox-readiness-repos",
     "released": "2026-12-03",
     "title": "Devbox readiness gate, repository picker and SSH trust",

@@ -120,7 +120,7 @@ class ConversationNotifier(private val context: Context) {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val notification = NotificationCompat.Builder(context, CHANNEL_CONVERSATIONS)
+        val builder = NotificationCompat.Builder(context, CHANNEL_CONVERSATIONS)
             .setSmallIcon(R.drawable.ic_intelligence_notif)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setContentTitle(titleFor(event))
@@ -129,7 +129,26 @@ class ConversationNotifier(private val context: Context) {
             .setContentIntent(contentIntent)
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .build()
+        // Buttons (Retry on a run where nothing ran) open MainActivity directly, which POSTs the
+        // action's route and opens the page it names: Android 12+ blocks starting an activity from a
+        // receiver a notification started, so a button must not go through one.
+        event.actions.take(3).forEachIndexed { i, action ->
+            val actionIntent = Intent(context, MainActivity::class.java).apply {
+                this.action = MainActivity.ACTION_NOTIFICATION_BUTTON
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(MainActivity.EXTRA_TARGET_URL, UrlNormalizer.resolveTargetUrl(serverUrl, event.url))
+                putExtra(MainActivity.EXTRA_ACTION_URL, action.url)
+                putExtra(MainActivity.EXTRA_NOTIFICATION_ID, id)
+            }
+            val pi = PendingIntent.getActivity(
+                context,
+                id + 1 + i,
+                actionIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            builder.addAction(NotificationCompat.Action.Builder(0, action.title, pi).build())
+        }
+        val notification = builder.build()
 
         NotificationManagerCompat.from(context).notify(id, notification)
     }

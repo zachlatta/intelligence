@@ -1,5 +1,6 @@
 package com.zachlatta.intelligence
 
+import org.json.JSONArray
 import org.json.JSONObject
 
 data class SseEvent(
@@ -17,6 +18,18 @@ data class NotificationEvent(
     val body: String,
     val url: String,
     val tag: String,
+    /** The notice's buttons (Retry on a run where nothing ran); empty for most events. */
+    val actions: List<NotificationAction> = emptyList(),
+)
+
+/**
+ * One button on a notification: [url] is a same-origin JSON route under /api/ that a tap POSTs to
+ * (e.g. Retry: /api/workflow-runs/<id>/retry).
+ */
+data class NotificationAction(
+    val action: String,
+    val title: String,
+    val url: String,
 )
 
 /**
@@ -66,6 +79,21 @@ class SseParser {
     }
 
     companion object {
+        /** Keeps the actions whose URL is a root-relative /api/ route, with a name and a label. */
+        fun parseActions(arr: JSONArray?): List<NotificationAction> {
+            if (arr == null) return emptyList()
+            val out = mutableListOf<NotificationAction>()
+            for (i in 0 until arr.length()) {
+                val a = arr.optJSONObject(i) ?: continue
+                val action = a.optString("action", "").trim()
+                val title = a.optString("title", "").trim()
+                val url = a.optString("url", "").trim()
+                if (action.isEmpty() || title.isEmpty() || !NotificationActions.isApiPath(url)) continue
+                out.add(NotificationAction(action, title.take(40), url))
+            }
+            return out
+        }
+
         fun parseNotificationEvent(json: String): NotificationEvent? {
             if (json.isBlank()) return null
             return try {
@@ -84,6 +112,7 @@ class SseParser {
                     body = body.ifEmpty { "New update" },
                     url = url,
                     tag = obj.optString("tag", convId).trim(),
+                    actions = parseActions(obj.optJSONArray("actions")),
                 )
             } catch (_: Exception) {
                 null

@@ -27,6 +27,9 @@ func (e *Engine) recordFailureAlert(ctx context.Context, tx pgx.Tx, r run, errMs
 	_ = tx.QueryRow(ctx, "SELECT task_summary FROM workflow_runs WHERE id = $1", r.ID).Scan(&summary)
 	label := runPushLabel(summary, r.Title)
 	p := failPush(r.Account, r.ID, label, errMsg)
+	if r.nothingRan() {
+		p = nothingRanPush(r.Account, r.ID, label, errMsg)
+	}
 	p.msg.SuppressAndroidBrowserIfSSE = e.recordRunNotification(ctx, tx, r.Account, r.ID, "workflow_failed", label, p.msg)
 	if e.Push != nil {
 		p.excludeSubs = grimmPhonePushSubs(ctx, tx, r.ID)
@@ -64,6 +67,8 @@ type pendingFailureAlert struct {
 	errMsg   string
 	workflow string
 	trigger  string
+	// nothingRan: the run failed before any agent started (no project finder, no orchestrator).
+	nothingRan bool
 }
 
 // SendFailureAlerts pushes pending phone notifications for failed answer-expected runs through
@@ -78,7 +83,8 @@ func (e *Engine) SendFailureAlerts(ctx context.Context) error {
 		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, int64(failureAlertLockKey)).Scan(&got); err != nil || !got {
 			return err
 		}
-		rows, err := tx.Query(ctx, `SELECT a.run_id::text, a.title, a.error, w.name, coalesce(v.definition->>'trigger', '')
+		rows, err := tx.Query(ctx, `SELECT a.run_id::text, a.title, a.error, w.name, coalesce(v.definition->>'trigger', ''),
+			r.orchestrator_id = '' AND r.project_agent_id = ''
 			FROM workflow_run_failure_alerts a
 			JOIN workflow_runs r ON r.id = a.run_id
 			JOIN workflows w ON w.id = a.workflow_id
@@ -90,7 +96,7 @@ func (e *Engine) SendFailureAlerts(ctx context.Context) error {
 		}
 		alerts, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (pendingFailureAlert, error) {
 			var a pendingFailureAlert
-			err := r.Scan(&a.runID, &a.title, &a.errMsg, &a.workflow, &a.trigger)
+			err := r.Scan(&a.runID, &a.title, &a.errMsg, &a.workflow, &a.trigger, &a.nothingRan)
 			return a, err
 		})
 		if err != nil {
@@ -158,17 +164,62 @@ func failureNotice(a pendingFailureAlert) hostwatch.Notice {
 		noun = "Email"
 	}
 	title := noun + " failed"
+	if a.nothingRan {
+		title = "Nothing ran"
+		if noun != "Workflow run" {
+			title = noun + ": nothing ran"
+		}
+	}
 	if t := strings.TrimSpace(a.title); t != "" {
 		title += ": " + t
 	}
 	body := fmt.Sprintf("%s: %s Fix the workflow to re-run it automatically, or open the run to retry.",
 		a.workflow, plainFailureError(a.errMsg))
+	if a.nothingRan {
+		body = fmt.Sprintf("%s: %s Open the run and tap Retry to start it again.", a.workflow, nothingRanText(a.errMsg))
+	}
 	return hostwatch.Notice{
 		Title:    clipRunes(title, 60),
 		Body:     clipRunes(body, 400),
 		ThreadID: "intelligence-workflow-failures",
 		Level:    "time-sensitive",
 	}
+}
+
+var (
+	// percentAside is a parenthetical that gives a figure in percent: "(host-1 is near capacity: CPU 97%)".
+	percentAside = regexp.MustCompile(`\s*\([^()]*%[^()]*\)`)
+	// percentFigure is a figure in percent, with what it measures: "CPU 97%", "memory: 91%", "85%".
+	percentFigure    = regexp.MustCompile(`(?i)(?:\b(?:cpu|memory|ram|load)\b\s*:?\s*)?\d+(?:\.\d+)?\s*%`)
+	spaceBeforePunct = regexp.MustCompile(`\s+([.,;:])`)
+)
+
+// nothingRanText says in plain words that a run failed before any agent started, and why.
+func nothingRanText(errMsg string) string {
+	return "It stopped before any agent started, so nothing ran and no work was done. " + nothingRanCause(errMsg)
+}
+
+// nothingRanCause is why a run failed before any agent started, in plain words, without the
+// host's CPU or memory figures: a notice says what happened, the run page has the detail.
+func nothingRanCause(errMsg string) string {
+	lower := strings.ToLower(errMsg)
+	switch {
+	case strings.Contains(lower, "no room") || strings.Contains(lower, "near capacity"):
+		return "Its host was too busy to start it."
+	case strings.Contains(lower, "not connected") || strings.Contains(lower, "offline") || strings.Contains(lower, "to reconnect"):
+		return "Its host was not connected."
+	}
+	s := errMsg
+	for {
+		next := percentAside.ReplaceAllString(s, "")
+		if next == s {
+			break
+		}
+		s = next
+	}
+	s = percentFigure.ReplaceAllString(s, "")
+	s = spaceBeforePunct.ReplaceAllString(strings.Join(strings.Fields(s), " "), "$1")
+	return clipRunes(plainFailureError(s), 120)
 }
 
 func clipRunes(s string, n int) string {

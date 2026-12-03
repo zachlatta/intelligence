@@ -18,15 +18,17 @@ const StreamClientFreshTTL = 2 * time.Minute
 // NotificationEvent is a single event written to notification_events and streamed over SSE to
 // native clients such as the Intelligence Android app (shown as standard Android notifications).
 type NotificationEvent struct {
-	ID                int64     `json:"id"`
-	Kind              string    `json:"kind"`
-	ConversationID    string    `json:"conversationId"`
-	ConversationTitle string    `json:"conversationTitle"`
-	Title             string    `json:"title"`
-	Body              string    `json:"body"`
-	URL               string    `json:"url"`
-	Tag               string    `json:"tag,omitempty"`
-	CreatedAt         time.Time `json:"createdAt"`
+	ID                int64  `json:"id"`
+	Kind              string `json:"kind"`
+	ConversationID    string `json:"conversationId"`
+	ConversationTitle string `json:"conversationTitle"`
+	Title             string `json:"title"`
+	Body              string `json:"body"`
+	URL               string `json:"url"`
+	Tag               string `json:"tag,omitempty"`
+	// Actions are the notice's buttons (notification_events.actions), as on a Web Push Message.
+	Actions   []Action  `json:"actions,omitempty"`
+	CreatedAt time.Time `json:"createdAt"`
 }
 
 // RowQuerier is satisfied by both *pgxpool.Pool and pgx.Tx.
@@ -44,12 +46,16 @@ func RecordEvent(ctx context.Context, q RowQuerier, accountID int64, ev Notifica
 	if createdAt.IsZero() {
 		createdAt = time.Now().UTC()
 	}
+	actions := ev.Actions
+	if actions == nil {
+		actions = []Action{}
+	}
 	var id int64
 	var ignored string
 	err := q.QueryRow(ctx, `WITH ins AS (
 		INSERT INTO notification_events
-			(account_id, kind, conversation_id, conversation_title, title, body, url, tag, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			(account_id, kind, conversation_id, conversation_title, title, body, url, tag, created_at, actions)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $11)
 		RETURNING id
 	)
 	SELECT ins.id, pg_notify('fleet', $10)::text FROM ins`,
@@ -63,6 +69,7 @@ func RecordEvent(ctx context.Context, q RowQuerier, accountID int64, ev Notifica
 		strings.TrimSpace(ev.Tag),
 		createdAt,
 		fleet.NotificationsTopic(accountID),
+		actions,
 	).Scan(&id, &ignored)
 	return id, err
 }

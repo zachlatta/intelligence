@@ -183,7 +183,9 @@ The hierarchy is hosts > workspaces > agents:
 - `notification_events` and `notification_stream_clients`: per-account notification feed streamed
   over Server-Sent Events (`GET /api/notifications/stream`) to native clients such as the minimal
   Kotlin Android app in `android/`, which shows them as standard Android notifications for Grimm
-  chats and standalone workflow asks and opens the chat in its WebView. While an Android
+  chats and standalone workflow asks and opens the chat in its WebView. An event's `actions` are its
+  buttons (`{action, title, url}`, `url` a same-origin `/api/` route): a run that failed before any
+  agent started carries Retry, which the app POSTs, then opens the new run. While an Android
   SSE client is connected with `suppress_phone_web_push = true` and a fresh heartbeat, Android
   browser Web Push subscriptions for the same account are automatically skipped to prevent duplicate
   notifications while desktop and iPhone Web Push keep working.

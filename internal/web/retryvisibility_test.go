@@ -60,7 +60,7 @@ func TestRetryPageShowsProgressAndRecoveryWait(t *testing.T) {
 	if ack := b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 		t.Fatal(ack.Error)
 	}
-	check("Waiting for the host to support retry keys", "it is sent then if the host is ready and has room, or the run fails")
+	check("Waiting for the host to support retry keys", "it is sent then if the host is ready and has room; if the host is ready but busy, it waits on in its place in the queue without using up a retry")
 	rep.StartRetryKeys = true
 	if ack := b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 		t.Fatal(ack.Error)
