@@ -13,6 +13,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/devbox"
+	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
 // devboxMonitorFixture is a server with devboxes on and one box of the fixture's account,
@@ -52,6 +53,30 @@ func (f *devboxMonitorFixture) exec(t *testing.T, sql string, args ...any) {
 	t.Helper()
 	if _, err := f.d.Owner.Exec(context.Background(), sql, args...); err != nil {
 		t.Fatalf("exec %q: %v", sql, err)
+	}
+}
+
+func (f *devboxMonitorFixture) passReadiness(t *testing.T) {
+	t.Helper()
+	provs := `[{"name":"claude","available":true,"models":[{"id":"claude-opus-5-5"}]},{"name":"antigravity","available":true,"models":[{"id":"gemini-4-neon"}]}]`
+	projs := `[{"id":"p-1","name":"app","kind":"git","directory":"/w/app"}]`
+	f.exec(t, `UPDATE hosts SET providers = $2::jsonb, projects = $3::jsonb WHERE name = $1`, f.inst.HostName, provs, projs)
+	rep, _ := json.Marshal(hostclient.CommandResult{
+		Readiness: &hostclient.ReadinessReport{
+			OK:        true,
+			CheckedAt: time.Now().UTC(),
+			Checks: []hostclient.ReadinessCheck{
+				{Name: "paseo", OK: true},
+				{Name: "providers", OK: true},
+				{Name: "repositories", OK: true},
+				{Name: "git", OK: true},
+			},
+		},
+	})
+	f.exec(t, `UPDATE commands SET status = 'succeeded', result = $2::jsonb, finished_at = now()
+		WHERE host = $1 AND kind = 'devbox_check_readiness' AND status IN ('queued', 'sent', 'running')`, f.inst.HostName, string(rep))
+	if err := f.rec.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -117,9 +142,11 @@ func TestDevboxesAPIShowsTheBoxLive(t *testing.T) {
 	if err := f.rec.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	// First reconcile transitions bootstrapping -> verifying and queues readiness check.
+	f.passReadiness(t)
 
 	b = decodeDevboxes(t, get(t, h, "/api/devboxes", nil).Body.Bytes()).Boxes[0]
-	if b.State != "ready" || !b.Online || b.ReadyAt == nil || b.CPUs != 16 || b.CPUAvgPct == nil || *b.CPUAvgPct != 37.5 ||
+	if b.State != "ready" || !b.Online || b.ReadyAt == nil || b.ReadinessJSON == nil || !b.ReadinessJSON.OK || b.CPUs != 16 || b.CPUAvgPct == nil || *b.CPUAvgPct != 37.5 ||
 		b.Load1 == nil || *b.Load1 != 3.25 || b.MemUsedPct == nil || *b.MemUsedPct != 25 || b.MemTotal != 68719476736 {
 		t.Fatalf("ready box = %+v", b)
 	}
@@ -193,12 +220,14 @@ func TestDevboxesStreamPushesEachChange(t *testing.T) {
 		t.Fatalf("first event step %q", b.Step)
 	}
 
-	// The reconciler marks it ready once it joins: pushed at once, not at the next keepalive.
+	// The reconciler moves it to verifying once it joins, then ready once readiness passes.
 	f.exec(t, `UPDATE hosts SET stream_id = gen_random_uuid(), connected = true, last_seen = now() WHERE name = $1`, host)
 	start := time.Now()
 	if err := f.rec.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	next("verifying")
+	f.passReadiness(t)
 	next("ready")
 	if d := time.Since(start); d > 10*time.Second {
 		t.Errorf("ready took %s to arrive", d)

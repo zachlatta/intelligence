@@ -9,7 +9,9 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
 // The Devboxes section of /hosts: each active burst devbox and each one from the last 24 hours,
@@ -30,42 +32,48 @@ type devboxesPayload struct {
 
 // devboxView is one devbox_status row with its history and the runs on it.
 type devboxView struct {
-	ID              string   `json:"id"`
-	HostName        string   `json:"host_name"`
-	Provider        string   `json:"provider"`
-	HourlyUSD       float64  `json:"hourly_usd"`
-	State           string   `json:"state"`
-	Step            string   `json:"step"`
-	StepAt          *string  `json:"step_at"`
-	CreatedAt       string   `json:"created_at"`
-	ReadyAt         *string  `json:"ready_at"`
-	LastActiveAt    *string  `json:"last_active_at"`
-	IdleSince       *string  `json:"idle_since"`
-	IdleTimeoutMin  int      `json:"idle_timeout_min"`
-	HardExpiresAt   string   `json:"hard_expires_at"`
-	SpendCapUSD     float64  `json:"spend_cap_usd"`
-	AccruedUSD      float64  `json:"accrued_usd"`
-	HardCapWarnedAt *string  `json:"hard_cap_warned_at"`
-	WipingStartedAt *string  `json:"wiping_started_at"`
-	WipeMethod      string   `json:"wipe_method"`
-	WipeVerifiedAt  *string  `json:"wipe_verified_at"`
-	DeletedAt       *string  `json:"deleted_at"`
-	DeleteReason    string   `json:"delete_reason"`
-	LastError       string   `json:"last_error"`
-	Active          bool     `json:"active"`
-	Online          bool     `json:"online"`
-	Availability    string   `json:"availability"`
-	HostDraining    bool     `json:"host_draining"`
-	Agents          int      `json:"agents"`
-	RunningAgents   int      `json:"running_agents"`
-	Minute          *string  `json:"minute"`
-	CPUs            int      `json:"cpus"`
-	CPUAvgPct       *float64 `json:"cpu_avg_pct"`
-	Load1           *float64 `json:"load1"`
-	MemTotal        int64    `json:"mem_total"`
-	MemUsedPct      *float64 `json:"mem_used_pct"`
-	ActiveRuns      int      `json:"active_runs"`
-	BurstMoves      int      `json:"burst_moves"`
+	ID                 string                      `json:"id"`
+	HostName           string                      `json:"host_name"`
+	Provider           string                      `json:"provider"`
+	HourlyUSD          float64                     `json:"hourly_usd"`
+	State              string                      `json:"state"`
+	Step               string                      `json:"step"`
+	StepAt             *string                     `json:"step_at"`
+	CreatedAt          string                      `json:"created_at"`
+	ReadyAt            *string                     `json:"ready_at"`
+	LastActiveAt       *string                     `json:"last_active_at"`
+	IdleSince          *string                     `json:"idle_since"`
+	IdleTimeoutMin     int                         `json:"idle_timeout_min"`
+	HardExpiresAt      string                      `json:"hard_expires_at"`
+	SpendCapUSD        float64                     `json:"spend_cap_usd"`
+	AccruedUSD         float64                     `json:"accrued_usd"`
+	HardCapWarnedAt    *string                     `json:"hard_cap_warned_at"`
+	WipingStartedAt    *string                     `json:"wiping_started_at"`
+	WipeMethod         string                      `json:"wipe_method"`
+	WipeVerifiedAt     *string                     `json:"wipe_verified_at"`
+	DeletedAt          *string                     `json:"deleted_at"`
+	DeleteReason       string                      `json:"delete_reason"`
+	LastError          string                      `json:"last_error"`
+	Active             bool                        `json:"active"`
+	Online             bool                        `json:"online"`
+	Availability       string                      `json:"availability"`
+	HostDraining       bool                        `json:"host_draining"`
+	Agents             int                         `json:"agents"`
+	RunningAgents      int                         `json:"running_agents"`
+	Minute             *string                     `json:"minute"`
+	CPUs               int                         `json:"cpus"`
+	CPUAvgPct          *float64                    `json:"cpu_avg_pct"`
+	Load1              *float64                    `json:"load1"`
+	MemTotal           int64                       `json:"mem_total"`
+	MemUsedPct         *float64                    `json:"mem_used_pct"`
+	ActiveRuns         int                         `json:"active_runs"`
+	BurstMoves         int                         `json:"burst_moves"`
+	Repos              []devbox.RepoSpec           `json:"repos"`
+	ReportedRepos      []string                    `json:"reported_repos"`
+	SSHHostKey         string                      `json:"ssh_host_key"`
+	SSHFingerprint     string                      `json:"ssh_fingerprint"`
+	ReadinessJSON      *hostclient.ReadinessReport `json:"readiness_json"`
+	ReadinessCheckedAt *string                     `json:"readiness_checked_at"`
 	// Events is the box's history, oldest first (the newest 60).
 	Events []devboxEventView `json:"events"`
 	// Runs are its active workflow runs; BurstRuns the queued runs burst-moved onto it.

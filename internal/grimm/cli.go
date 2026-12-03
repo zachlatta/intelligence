@@ -64,7 +64,7 @@ A message, task or rule is the rest of the line, - for stdin, or --file PATH.
   ctl workflow move <run> --host <H|auto>
                                          move a queued run that has not started to host H (one with its repository), or to auto:
                                          wherever the queue finds room; the same run and approval, never a second one
-  ctl devbox propose                     quote a burst devbox and post its Approve/Deny card in this chat
+  ctl devbox propose [--repo <spec>]...  quote a burst devbox and post its Approve/Deny card in this chat
                                          (manager only; only the human approves or denies it, in the browser)
   bus read [--limit N] [--mine] [--unread]
                                          the shared message board (unread first, marks read)
@@ -159,7 +159,6 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 		"--summary":         &c.Summary,
 		"--host":            &c.Host,
 		"--replaces":        &c.Replaces,
-		"--repo":            &c.Repo,
 		"--reason":          &c.Reason,
 		"--why":             &c.Reason,
 		"--agent":           &c.Agent,
@@ -178,6 +177,7 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 	var afterIDs []string
 	var secretSlots []workflow.SecretRequest
 	var artifacts []string
+	var repos []string
 	mine := false
 	unread := false
 	allFlag := false
@@ -211,6 +211,18 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 				val = rest[i]
 			}
 			artifacts = append(artifacts, val)
+			continue
+		}
+		if name == "--repo" && strings.HasPrefix(a, "--") {
+			if !hasVal {
+				if i+1 >= len(rest) {
+					return c, fmt.Errorf("%s needs a value", name)
+				}
+				i++
+				val = rest[i]
+			}
+			c.Repo = val
+			repos = append(repos, val)
 			continue
 		}
 		if name == "--after" && strings.HasPrefix(a, "--") {
@@ -512,6 +524,7 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 			if len(pos) != 1 {
 				return c, errors.New("devbox propose takes no arguments")
 			}
+			c.Repos = repos
 		case "approve", "deny":
 			// parsed so the server can say why not: only the human decides, in the browser
 		default:

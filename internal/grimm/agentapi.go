@@ -38,6 +38,7 @@ type Call struct {
 	Host           string                   `json:"host"`                  // workflow request
 	Replaces       string                   `json:"replaces"`              // workflow request --replaces
 	Repo           string                   `json:"repo"`                  // workflow request --repo
+	Repos          []string                 `json:"repos,omitempty"`       // devbox propose --repo (repeatable)
 	Reason         string                   `json:"reason"`                // workflow withdraw --reason / cancel --why / steer --reason
 	Since          int64                    `json:"since"`                 // workflow events --since
 	Agent          string                   `json:"agent"`                 // workflow peek --agent

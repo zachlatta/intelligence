@@ -43,6 +43,9 @@ type Watcher struct {
 	// HeaderWipe, set only on a devbox (HOST_DEVBOX_WIPE=on), runs devbox_header_wipe: it destroys
 	// the LUKS header under / (LiveHeaderWipe). Nil: the host refuses the command.
 	HeaderWipe func(ctx context.Context) error
+	// DevboxOps, set only on a devbox (HOST_DEVBOX_WIPE=on), enables devbox_sync_ssh,
+	// devbox_ensure_repo, and devbox_check_readiness. Nil: the host refuses those commands.
+	DevboxOps *DevboxOps
 
 	mu          sync.Mutex
 	running     bool
@@ -370,6 +373,22 @@ func (w *Watcher) RefreshStatus(ctx context.Context) {
 	if changed {
 		w.signal()
 	}
+}
+
+// RefreshProviderCatalog asks the local Paseo daemon to re-probe providers (for example after
+// fresh broker credentials arrive) and refreshes the watcher's cached status.
+func (w *Watcher) RefreshProviderCatalog(ctx context.Context, providers []string) {
+	w.init()
+	w.mu.Lock()
+	c := w.client
+	w.mu.Unlock()
+	if c == nil {
+		return
+	}
+	rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	_ = c.RefreshProviderCatalog(rctx, providers)
+	w.RefreshStatus(rctx)
 }
 
 // mergeCatalogLocked takes each ready provider's entry from entries and drops a provider the

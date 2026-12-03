@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -35,11 +36,21 @@ const DefaultDir = "/run/devbox-secrets"
 
 // File names in the directory.
 const (
-	ClaudeFile      = "claude-credentials.json" // the active Claude login's
-	CodexFile       = "codex-auth.json"
-	AntigravityFile = "agy-oauth-token"
-	StateFile       = "leases.json" // which logins are leased and which Claude login is active; no token
+	ClaudeFile         = "claude-credentials.json" // the active Claude login's
+	CodexFile          = "codex-auth.json"
+	AntigravityFile    = "agy-oauth-token"
+	GitCredentialsFile = "git-credentials" // RAM-only git-credential-store file
+	StateFile          = "leases.json"     // which logins are leased and which Claude login is active; no token
 )
+
+// GitCredentials is the short-lived or scoped Git HTTPS credential synced into RAM for a devbox.
+type GitCredentials struct {
+	Token     string `json:"token,omitempty"`
+	Host      string `json:"host,omitempty"`
+	Username  string `json:"username,omitempty"`
+	UserName  string `json:"userName,omitempty"`
+	UserEmail string `json:"userEmail,omitempty"`
+}
 
 // Lease is one leased login as the server sends it (subbroker.Lease's JSON).
 type Lease struct {
@@ -239,21 +250,45 @@ func (d Dir) State() (State, bool, error) {
 	return s, true, nil
 }
 
+// GitCredentialsPath returns the absolute path of the RAM-backed git-credentials file.
+func (d Dir) GitCredentialsPath() string {
+	return filepath.Join(d.Path, GitCredentialsFile)
+}
+
 // Apply makes the directory hold exactly leases: each lease's file, the active Claude login's in
 // ClaudeFile (the one already active if it is still leased, else the server's pick, else the
 // lowest slot), and the state. Files no longer leased are wiped; no leases at all (revoked or
 // expired) wipes the directory. It reports whether anything changed.
 func (d Dir) Apply(leases []Lease, now time.Time) (bool, error) {
+	return d.ApplyWithGit(leases, nil, now)
+}
+
+// ApplyWithGit is Apply plus an optional RAM-only git-credentials file for git fetch and push.
+// When git is nil or has an empty token, any existing git-credentials file is wiped.
+func (d Dir) ApplyWithGit(leases []Lease, git *GitCredentials, now time.Time) (bool, error) {
 	if err := d.check(); err != nil {
 		return false, err
 	}
-	if len(leases) == 0 {
+	hasGit := git != nil && strings.TrimSpace(git.Token) != ""
+	if len(leases) == 0 && !hasGit {
 		return d.wipeAll()
 	}
 	prev, _, _ := d.State()
 	want := map[string][]byte{}
 	logins := map[string][]byte{} // per-login directory (relative) -> its credential file
 	state := State{UpdatedAt: now.UTC()}
+	if hasGit {
+		host := strings.TrimSpace(git.Host)
+		if host == "" {
+			host = "github.com"
+		}
+		user := strings.TrimSpace(git.Username)
+		if user == "" {
+			user = "x-access-token"
+		}
+		u := url.URL{Scheme: "https", User: url.UserPassword(user, strings.TrimSpace(git.Token)), Host: host}
+		want[GitCredentialsFile] = []byte(u.String() + "\n")
+	}
 	var claude []Lease
 	for _, l := range leases {
 		name, err := fileFor(l)

@@ -16,6 +16,8 @@ import (
 const HostsCLIUsage = `usage: intelligence hosts intermittent <host> on|off
        intelligence hosts archive <host>
        intelligence hosts unarchive <host>
+       intelligence hosts add-repo <host> <repo> [--dir <path>]
+       intelligence hosts verify <host>
 
 intermittent marks <host>, one of this host's account's hosts, as one that comes and goes (on: a
 laptop that sleeps or leaves the network) or as an ordinary host (off). An intermittent host gets
@@ -26,16 +28,25 @@ archive puts away <host>, an old host: it keeps its key and everything it report
 Host monitoring, the machines page and the host pickers and takes no new work, even if it reports
 again (host_status.archived). A host with active runs is not archived. unarchive brings it back.
 
+add-repo adds <repo> (owner/name, GitHub URL, or owner/name:/path) to an active burst devbox and
+queues cloning and Paseo project registration immediately. Pass --dir <path> when the checkout path
+differs from ~/dev/<owner>/<name>.
+
+verify requests an immediate end-to-end readiness re-check on a burst devbox.
+
 It reaches the server with this host's key (HOST_SERVER and the key, as the host client has them),
 so it runs on any enrolled host, unattended.
 `
 
 // HostsCLI is `intelligence hosts`: account settings of the account's hosts, set with this host's
-// key (POST /api/hosts/{host}/intermittent and POST /api/hosts/{host}/archived).
+// key (POST /api/hosts/{host}/intermittent, /archived, and /api/devboxes/{host}/repos, /verify).
 func HostsCLI(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer, client *http.Client) int {
 	usage := func(err error) int {
 		fmt.Fprintf(stderr, "%v\n\n%s", err, HostsCLIUsage)
 		return 2
+	}
+	if len(args) >= 1 && (args[0] == "add-repo" || args[0] == "verify") {
+		return hostsDevboxCLI(ctx, args, getenv, stdout, stderr, client, usage)
 	}
 	var host, setting, done string
 	var on bool
@@ -58,7 +69,7 @@ func HostsCLI(ctx context.Context, args []string, getenv func(string) string, st
 		host, setting = args[1], "archived"
 		done = host + " is no longer archived"
 	default:
-		return usage(errors.New("want: intermittent <host> on|off, archive <host> or unarchive <host>"))
+		return usage(errors.New("want: intermittent <host> on|off, archive <host>, unarchive <host>, add-repo <host> <repo> [--dir <path>] or verify <host>"))
 	}
 	server, key, err := hostConfig(getenv)
 	if err != nil {
@@ -86,5 +97,66 @@ func HostsCLI(ctx context.Context, args []string, getenv func(string) string, st
 		return 1
 	}
 	fmt.Fprintln(stdout, done)
+	return 0
+}
+
+func hostsDevboxCLI(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer, client *http.Client, usage func(error) int) int {
+	var host, pathSuffix string
+	var payload any
+	switch args[0] {
+	case "add-repo":
+		if len(args) < 3 {
+			return usage(errors.New("add-repo needs <host> <repo> [--dir <path>]"))
+		}
+		host = args[1]
+		repo := args[2]
+		dir := ""
+		for i := 3; i < len(args); i++ {
+			switch {
+			case args[i] == "--dir" && i+1 < len(args):
+				i++
+				dir = args[i]
+			case strings.HasPrefix(args[i], "--dir="):
+				dir = strings.TrimPrefix(args[i], "--dir=")
+			default:
+				return usage(fmt.Errorf("unexpected argument %q", args[i]))
+			}
+		}
+		pathSuffix = "/repos"
+		payload = map[string]string{"repo": repo, "directory": dir}
+	case "verify":
+		if len(args) != 2 {
+			return usage(errors.New("verify needs <host>"))
+		}
+		host = args[1]
+		pathSuffix = "/verify"
+		payload = map[string]any{}
+	}
+	server, key, err := hostConfig(getenv)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	body, _ := json.Marshal(payload)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		strings.TrimRight(server, "/")+"/api/devboxes/"+url.PathEscape(host)+pathSuffix, bytes.NewReader(body))
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+key)
+	res, err := client.Do(req)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	defer res.Body.Close()
+	msg, _ := io.ReadAll(io.LimitReader(res.Body, 8192))
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		fmt.Fprintf(stderr, "%s: %s\n", res.Status, strings.TrimSpace(string(msg)))
+		return 1
+	}
+	fmt.Fprintln(stdout, strings.TrimSpace(string(msg)))
 	return 0
 }

@@ -221,3 +221,40 @@ func (r *Registry) AccountHostNames(ctx context.Context, host string) ([]string,
 	}
 	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
+
+// AccountIDForHost returns the account ID owning host, or 0 if not found.
+func (r *Registry) AccountIDForHost(ctx context.Context, host string) (int64, error) {
+	var acct int64
+	err := r.p.QueryRow(ctx, `SELECT account_id FROM host_keys WHERE host = $1`, host).Scan(&acct)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil
+	}
+	return acct, err
+}
+
+// AccountDevboxHostKeys returns the pinned SSH host keys of all active burst devboxes belonging
+// to host's account so fleet hosts can update their known_hosts without disabling host-key checks.
+func (r *Registry) AccountDevboxHostKeys(ctx context.Context, host, tailnetDomain string) ([]hostclient.KnownHost, error) {
+	rows, err := r.p.Query(ctx, `SELECT d.host_name,
+		coalesce(nullif(d.ssh_host_key, ''), coalesce(h.ssh_host_key, '')),
+		coalesce(h.tailscale_ip, '')
+		FROM host_keys me
+		JOIN devbox_instances d ON d.account_id = me.account_id
+		LEFT JOIN hosts h ON h.name = d.host_name
+		WHERE me.host = $1
+		  AND d.state IN ('provisioning', 'bootstrapping', 'verifying', 'ready', 'draining')
+		  AND coalesce(nullif(d.ssh_host_key, ''), coalesce(h.ssh_host_key, '')) <> ''
+		ORDER BY d.host_name`, host)
+	if err != nil {
+		return nil, err
+	}
+	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (hostclient.KnownHost, error) {
+		var kh hostclient.KnownHost
+		kh.Domain = tailnetDomain
+		return kh, row.Scan(&kh.Host, &kh.PublicKey, &kh.IP)
+	})
+	if out == nil {
+		out = []hostclient.KnownHost{}
+	}
+	return out, err
+}

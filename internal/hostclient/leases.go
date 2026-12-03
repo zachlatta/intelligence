@@ -15,14 +15,26 @@ import (
 	"github.com/zachlatta/intelligence/internal/devboxsecrets"
 )
 
+// LeaseBundle is the full credential payload returned by POST /api/broker/leases/sync: subscription
+// leases plus optional RAM-only Git HTTPS credentials for active ephemeral devboxes.
+type LeaseBundle struct {
+	Leases []devboxsecrets.Lease         `json:"leases"`
+	Git    *devboxsecrets.GitCredentials `json:"git,omitempty"`
+}
+
 // LeaseSync keeps a devbox's leased subscription credentials (internal/subbroker) current in its
 // RAM-only directory: every interval it asks the server what it may hold and writes exactly that,
 // so a refreshed token arrives within a minute and a revoked lease is wiped. It never refreshes.
 type LeaseSync struct {
 	Dir   devboxsecrets.Dir
 	Fetch func(context.Context) ([]devboxsecrets.Lease, error)
+	// FetchBundle, when set, is used instead of Fetch and may also carry RAM-only Git credentials.
+	FetchBundle func(context.Context) (LeaseBundle, error)
+	// GitHome, when set, configures ~/.gitconfig's credential helper and user.name/email whenever
+	// Git credentials arrive.
+	GitHome string
 	// Changed runs after the files change (a new token, a lease added or ended), to send a fresh
-	// usage read so the server knows the devbox's logins.
+	// usage read and refresh Paseo's provider catalog.
 	Changed func(context.Context)
 	Every   time.Duration // default 1m
 	Logf    func(format string, args ...any)
@@ -31,13 +43,28 @@ type LeaseSync struct {
 // SyncOnce fetches the leases and applies them. A failed fetch changes nothing: the files the
 // devbox holds stay good until their tokens end.
 func (s *LeaseSync) SyncOnce(ctx context.Context) error {
-	ls, err := s.Fetch(ctx)
+	var bundle LeaseBundle
+	var err error
+	if s.FetchBundle != nil {
+		bundle, err = s.FetchBundle(ctx)
+	} else if s.Fetch != nil {
+		bundle.Leases, err = s.Fetch(ctx)
+	}
 	if err != nil {
 		return err
 	}
-	changed, err := s.Dir.Apply(ls, time.Now())
+	changed, err := s.Dir.ApplyWithGit(bundle.Leases, bundle.Git, time.Now())
 	if err != nil {
 		return err
+	}
+	if bundle.Git != nil && strings.TrimSpace(bundle.Git.Token) != "" && s.GitHome != "" {
+		if gerr := ConfigureDevboxGit(ctx, s.GitHome, s.Dir.GitCredentialsPath(), bundle.Git.UserName, bundle.Git.UserEmail); gerr != nil {
+			logf := s.Logf
+			if logf == nil {
+				logf = log.Printf
+			}
+			logf("devbox git config: %v", gerr)
+		}
 	}
 	if changed && s.Changed != nil {
 		s.Changed(ctx)
@@ -70,37 +97,47 @@ func (s *LeaseSync) Run(ctx context.Context) {
 
 // FetchLeases asks the server for this host's leases (POST /api/broker/leases/sync) with its key.
 func FetchLeases(client *http.Client, server string, keys *Keys) func(context.Context) ([]devboxsecrets.Lease, error) {
+	fetch := FetchLeaseBundle(client, server, keys)
+	return func(ctx context.Context) ([]devboxsecrets.Lease, error) {
+		b, err := fetch(ctx)
+		return b.Leases, err
+	}
+}
+
+// FetchLeaseBundle asks the server for this host's leases and optional devbox Git credentials.
+func FetchLeaseBundle(client *http.Client, server string, keys *Keys) func(context.Context) (LeaseBundle, error) {
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	}
-	return func(ctx context.Context) ([]devboxsecrets.Lease, error) {
+	return func(ctx context.Context) (LeaseBundle, error) {
 		key, err := keys.Key(ctx)
 		if err != nil {
-			return nil, err
+			return LeaseBundle{}, err
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(server, "/")+"/api/broker/leases/sync", bytes.NewReader([]byte("{}")))
 		if err != nil {
-			return nil, err
+			return LeaseBundle{}, err
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+key)
 		res, err := client.Do(req)
 		if err != nil {
-			return nil, err
+			return LeaseBundle{}, err
 		}
 		defer res.Body.Close()
 		body, _ := io.ReadAll(io.LimitReader(res.Body, 4<<20))
 		if res.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("lease sync: %s", res.Status)
+			return LeaseBundle{}, fmt.Errorf("lease sync: %s", res.Status)
 		}
 		var out struct {
-			Leases *[]devboxsecrets.Lease `json:"leases"`
+			Leases *[]devboxsecrets.Lease        `json:"leases"`
+			Git    *devboxsecrets.GitCredentials `json:"git,omitempty"`
 		}
 		if err := json.Unmarshal(body, &out); err != nil || out.Leases == nil {
-			return nil, fmt.Errorf("lease sync: unreadable answer")
+			return LeaseBundle{}, fmt.Errorf("lease sync: unreadable answer")
 		}
-		return *out.Leases, nil
+		return LeaseBundle{Leases: *out.Leases, Git: out.Git}, nil
 	}
 }
 

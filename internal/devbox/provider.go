@@ -37,11 +37,13 @@ const (
 	StepReboot     = "reboot"      // rebooting out of Rescue
 	StepUnlock     = "unlock"      // unlocking the encrypted disk over dropbear
 	StepConnect    = "connect"     // booted: waiting for the host to join Intelligence
+	StepRepos      = "repos"       // cloning and registering requested repositories
+	StepVerify     = "verify"      // running automatic end-to-end readiness gate checks
 )
 
 // Steps lists the provisioning steps in the order a Provider reports them; the reconciler refuses
 // any other step name, so devbox_instances.step stays within its CHECK constraint.
-var Steps = []string{StepOrder, StepRobotReady, StepRescue, StepInstall, StepReboot, StepUnlock, StepConnect}
+var Steps = []string{StepOrder, StepRobotReady, StepRescue, StepInstall, StepReboot, StepUnlock, StepConnect, StepRepos, StepVerify}
 
 // CreateReq carries the parameters needed to order a new server from a Provider.
 type CreateReq struct {
@@ -67,6 +69,13 @@ type CreateReq struct {
 	// DeviceIDs is the account's synthetic device (Reconciler.DeviceIDs), which the provider
 	// installs on the box (Enrollment) before its first boot. Zero: none.
 	DeviceIDs DeviceIDs
+	// SSHAuthorizedKeys are validated OpenSSH public keys (fleet hosts + configured keys) to write
+	// into the devbox user's ~/.ssh/authorized_keys during provisioning.
+	SSHAuthorizedKeys []string
+	// OnInstalled, if set, is called as soon as devbox-install prints the box's OpenSSH host key
+	// and SHA256 fingerprint, before reboot/unlock, so Intelligence records and distributes it to
+	// fleet hosts' known_hosts right away.
+	OnInstalled func(ctx context.Context, sshHostKey, sshFingerprint string)
 }
 
 // step reports a provisioning step through OnStep, if set.
@@ -80,6 +89,8 @@ func (r CreateReq) step(ctx context.Context, step, detail string) {
 type InstanceRef struct {
 	ProviderInstanceID string
 	IP                 string
+	SSHHostKey         string
+	SSHFingerprint     string
 }
 
 // ProviderStatus reports the provider-side status of a server.

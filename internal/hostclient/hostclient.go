@@ -19,6 +19,7 @@ type Report struct {
 	Paseo          PaseoStatus         `json:"paseo"`
 	StartRetryKeys bool                `json:"startRetryKeys"` // understands stable creation keys on retry deliveries
 	Sandbox        *sandbox.Capability `json:"sandbox,omitempty"`
+	Identity       *HostIdentity       `json:"identity,omitempty"`
 }
 
 // PaseoStatus is the host's Paseo daemon: its status, workspaces and agents.

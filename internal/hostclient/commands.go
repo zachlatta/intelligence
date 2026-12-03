@@ -79,7 +79,10 @@ const (
 	SandboxRemoveKind    = "sandbox_remove"
 	// DevboxHeaderWipeKind: a devbox destroys its own LUKS header before teardown (headerwipe.go).
 	// Only the devbox reconciler queues it, and only a devbox host runs it.
-	DevboxHeaderWipeKind = "devbox_header_wipe"
+	DevboxHeaderWipeKind     = "devbox_header_wipe"
+	DevboxSyncSSHKind        = "devbox_sync_ssh"
+	DevboxEnsureRepoKind     = "devbox_ensure_repo"
+	DevboxCheckReadinessKind = "devbox_check_readiness"
 )
 
 // SandboxCreateArgs starts a per-session Docker container bind-mounted at WorkspaceID's directory
@@ -227,15 +230,20 @@ type CommandResult struct {
 	ParkedAgents         *[]string           `json:"parkedAgents,omitempty"`   // park_agents: IDs of agents actually archived
 	WorktreeDiff         *WorktreeDiffResult `json:"worktreeDiff,omitempty"`   // worktree_diff: uncommitted changes snapshot
 	WorktreeBaseFallback bool                `json:"worktreeBaseFallback,omitempty"`
-	Login                string              `json:"login,omitempty"`        // switch_login: the login now active
-	Slot                 int                 `json:"slot,omitempty"`         // switch_login: its cswap slot when switched
-	Content              string              `json:"content,omitempty"`      // read_git_file / read_file: UTF-8 or base64 contents
-	MediaType            string              `json:"mediaType,omitempty"`    // read_file: detected MIME type
-	Encoding             string              `json:"encoding,omitempty"`     // read_file: "utf-8" or "base64"
-	Size                 int64               `json:"size,omitempty"`         // read_file: file size in bytes
-	SandboxID            string              `json:"sandboxId,omitempty"`    // sandbox_create/remove: container name
-	ContainerID          string              `json:"containerId,omitempty"`  // sandbox_create: full container ID
-	SandboxImage         string              `json:"sandboxImage,omitempty"` // sandbox_create: resolved image
+	Login                string              `json:"login,omitempty"`          // switch_login: the login now active
+	Slot                 int                 `json:"slot,omitempty"`           // switch_login: its cswap slot when switched
+	Content              string              `json:"content,omitempty"`        // read_git_file / read_file: UTF-8 or base64 contents
+	MediaType            string              `json:"mediaType,omitempty"`      // read_file: detected MIME type
+	Encoding             string              `json:"encoding,omitempty"`       // read_file: "utf-8" or "base64"
+	Size                 int64               `json:"size,omitempty"`           // read_file: file size in bytes
+	SandboxID            string              `json:"sandboxId,omitempty"`      // sandbox_create/remove: container name
+	ContainerID          string              `json:"containerId,omitempty"`    // sandbox_create: full container ID
+	SandboxImage         string              `json:"sandboxImage,omitempty"`   // sandbox_create: resolved image
+	SSHHostKey           string              `json:"sshHostKey,omitempty"`     // devbox_sync_ssh: host's OpenSSH ed25519 public key
+	SSHFingerprint       string              `json:"sshFingerprint,omitempty"` // devbox_sync_ssh: SHA256 fingerprint
+	Directory            string              `json:"directory,omitempty"`      // devbox_ensure_repo: checkout directory
+	ProjectID            string              `json:"projectId,omitempty"`      // devbox_ensure_repo: registered Paseo project id
+	Readiness            *ReadinessReport    `json:"readiness,omitempty"`      // devbox_check_readiness: structured gate report
 }
 
 // ParseCommand decodes args for kind strictly (no unknown fields) and checks what it needs. The
@@ -436,6 +444,35 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 	case DevboxHeaderWipeKind:
 		var a HeaderWipeArgs
 		return a, decode(&a)
+	case DevboxSyncSSHKind:
+		var a DevboxSyncSSHArgs
+		if err := decode(&a); err != nil {
+			return nil, err
+		}
+		for _, k := range a.AuthorizedKeys {
+			if _, _, err := NormalizeSSHPublicKey(k); err != nil {
+				return nil, fmt.Errorf("devbox_sync_ssh: %w", err)
+			}
+		}
+		return a, nil
+	case DevboxEnsureRepoKind:
+		var a DevboxEnsureRepoArgs
+		if err := decode(&a); err != nil {
+			return nil, err
+		}
+		a.Repo = strings.TrimSpace(a.Repo)
+		a.Directory = strings.TrimSpace(a.Directory)
+		a.Branch = strings.TrimSpace(a.Branch)
+		if a.Repo == "" {
+			return nil, errors.New("devbox_ensure_repo needs repo")
+		}
+		return a, nil
+	case DevboxCheckReadinessKind:
+		var a DevboxCheckReadinessArgs
+		if err := decode(&a); err != nil {
+			return nil, err
+		}
+		return a, nil
 	}
 	return nil, fmt.Errorf("unknown command kind %q", kind)
 }
@@ -477,6 +514,9 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 	}
 	if _, ok := parsed.(HeaderWipeArgs); ok {
 		return CommandResult{}, w.headerWipe(ctx)
+	}
+	if a, ok := parsed.(DevboxSyncSSHArgs); ok {
+		return w.devboxSyncSSH(a)
 	}
 	if a, ok := parsed.(SandboxCreateArgs); ok {
 		if w.Sandbox == nil {
@@ -545,6 +585,10 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 		key = cmd.ID
 	}
 	switch a := parsed.(type) {
+	case DevboxEnsureRepoArgs:
+		return w.devboxEnsureRepo(ctx, c, a)
+	case DevboxCheckReadinessArgs:
+		return w.devboxCheckReadiness(ctx, c, a)
 	case ContinueEmailArgs:
 		result := CommandResult{AgentID: a.AgentID}
 		beforeSend := func(stage string, err error) (CommandResult, error) {

@@ -7,7 +7,9 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/grimm"
+	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -74,11 +76,17 @@ var apiTypeRegistry = []tsNamedType{
 	{tsName: "ReplyToRunRequest", goType: reflect.TypeFor[replyToRunRequest]()},
 	{tsName: "SubmitRunSecretsRequest", goType: reflect.TypeFor[submitRunSecretsRequest]()},
 
-	// Burst devbox proposal APIs (human-only)
+	// Burst devbox proposal & management APIs
+	{tsName: "DevboxRepoSpec", goType: reflect.TypeFor[devbox.RepoSpec]()},
+	{tsName: "DevboxReadinessCheck", goType: reflect.TypeFor[hostclient.ReadinessCheck]()},
+	{tsName: "DevboxReadinessReport", goType: reflect.TypeFor[hostclient.ReadinessReport]()},
 	{tsName: "ProposeDevboxRequest", goType: reflect.TypeFor[proposeDevboxRequest]()},
 	{tsName: "ProposeDevboxResponse", goType: reflect.TypeFor[proposeDevboxResponse]()},
 	{tsName: "ApproveDevboxProposalRequest", goType: reflect.TypeFor[approveDevboxProposalRequest]()},
 	{tsName: "ApproveDevboxProposalResponse", goType: reflect.TypeFor[approveDevboxProposalResponse]()},
+	{tsName: "AddDevboxRepoRequest", goType: reflect.TypeFor[addDevboxRepoRequest]()},
+	{tsName: "AddDevboxRepoResponse", goType: reflect.TypeFor[addDevboxRepoResponse]()},
+	{tsName: "VerifyDevboxResponse", goType: reflect.TypeFor[verifyDevboxResponse]()},
 
 	// Devbox monitoring (/hosts#devboxes): GET /api/devboxes and its stream
 	{tsName: "DevboxesPayload", goType: reflect.TypeFor[devboxesPayload]()},

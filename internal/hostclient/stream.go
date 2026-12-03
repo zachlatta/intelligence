@@ -30,17 +30,18 @@ type Frame struct {
 	Permission        *PermissionResolution `json:"permission,omitempty"`
 	Type              string                `json:"type"`
 	ID                uint64                `json:"id,omitempty"`
-	Hello             *Hello                `json:"hello,omitempty"`      // hello: server -> host, first
-	Report            *Report               `json:"report,omitempty"`     // report: host -> server
-	Transcript        *TranscriptBatch      `json:"transcript,omitempty"` // transcript: host -> server
-	Update            *CommandUpdate        `json:"update,omitempty"`     // command_update: host -> server
-	Usage             *usage.Report         `json:"usage,omitempty"`      // usage: host -> server
-	Host              *resources.Report     `json:"host,omitempty"`       // host: host -> server
-	Schedules         *ScheduleReport       `json:"schedules,omitempty"`  // schedules: host -> server
-	Diff              *WorkspaceDiff        `json:"diff,omitempty"`       // diff: host -> server
-	Command           *Command              `json:"command,omitempty"`    // command: server -> host
-	Error             string                `json:"error,omitempty"`      // ack: refused, and why
-	Code              string                `json:"code,omitempty"`       // ack: AckResend or AckNotYet
+	Hello             *Hello                `json:"hello,omitempty"`          // hello: server -> host, first
+	Report            *Report               `json:"report,omitempty"`         // report: host -> server
+	Transcript        *TranscriptBatch      `json:"transcript,omitempty"`     // transcript: host -> server
+	Update            *CommandUpdate        `json:"update,omitempty"`         // command_update: host -> server
+	Usage             *usage.Report         `json:"usage,omitempty"`          // usage: host -> server
+	Host              *resources.Report     `json:"host,omitempty"`           // host: host -> server
+	Schedules         *ScheduleReport       `json:"schedules,omitempty"`      // schedules: host -> server
+	Diff              *WorkspaceDiff        `json:"diff,omitempty"`           // diff: host -> server
+	Command           *Command              `json:"command,omitempty"`        // command: server -> host
+	DevboxHostKeys    []KnownHost           `json:"devboxHostKeys,omitempty"` // devbox_host_keys: server -> host
+	Error             string                `json:"error,omitempty"`          // ack: refused, and why
+	Code              string                `json:"code,omitempty"`           // ack: AckResend or AckNotYet
 }
 
 // Frame types.
@@ -56,6 +57,7 @@ const (
 	SchedulesFrame         = "schedules"
 	DiffFrame              = "diff"
 	CommandFrame           = "command"
+	DevboxHostKeysFrame    = "devbox_host_keys"
 	AckFrame               = "ack"
 )
 
@@ -72,6 +74,8 @@ type Hello struct {
 	// Hosts are the names of the hosts in this host's account, fleet names and machine hostnames,
 	// for preflight's private strings (FleetHostsFileName). An older server sends none.
 	Hosts []string `json:"hosts,omitempty"`
+	// DevboxHostKeys are the pinned SSH host keys of active burst devboxes in this account.
+	DevboxHostKeys []KnownHost `json:"devboxHostKeys,omitempty"`
 }
 
 var (
@@ -103,6 +107,10 @@ type Link struct {
 	ServerVersion func(v string)
 	// FleetHostsFile, when set, gets each hello's account hosts (WriteFleetHosts).
 	FleetHostsFile string
+	// DevboxKnownHostsFile and SSHKnownHostsFile, when set, receive pinned SSH host keys of active
+	// burst devboxes on hello and devbox_host_keys stream updates (WriteDevboxKnownHosts).
+	DevboxKnownHostsFile string
+	SSHKnownHostsFile    string
 
 	once      sync.Once
 	commands  chan Command
@@ -223,6 +231,11 @@ func (l *Link) session(ctx context.Context) error {
 			log.Printf("fleet hosts: %v", err)
 		}
 	}
+	if l.DevboxKnownHostsFile != "" || l.SSHKnownHostsFile != "" {
+		if err := WriteDevboxKnownHosts(l.DevboxKnownHostsFile, l.SSHKnownHostsFile, hello.Hello.DevboxHostKeys); err != nil {
+			log.Printf("devbox known_hosts: %v", err)
+		}
+	}
 	l.mu.Lock()
 	l.conn, l.hello, l.err = conn, *hello.Hello, ""
 	l.generation++
@@ -262,6 +275,12 @@ func (l *Link) session(ctx context.Context) error {
 				case l.commands <- *f.Command:
 				case <-ctx.Done():
 					return ctx.Err()
+				}
+			}
+		case DevboxHostKeysFrame:
+			if l.DevboxKnownHostsFile != "" || l.SSHKnownHostsFile != "" {
+				if err := WriteDevboxKnownHosts(l.DevboxKnownHostsFile, l.SSHKnownHostsFile, f.DevboxHostKeys); err != nil {
+					log.Printf("devbox known_hosts: %v", err)
 				}
 			}
 		}

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/devboxsecrets"
 	"github.com/zachlatta/intelligence/internal/subbroker"
 )
 
@@ -73,7 +74,26 @@ func (a *app) syncBrokerLeases(w http.ResponseWriter, r *http.Request) {
 	if ls == nil {
 		ls = []subbroker.Lease{}
 	}
-	writeJSON(w, map[string]any{"leases": ls})
+	resp := map[string]any{"leases": ls}
+	if a.cfg.DevboxGitToken != "" {
+		var isActiveDevbox bool
+		if err := a.cfg.DB.QueryRow(r.Context(), `SELECT EXISTS(
+			SELECT 1 FROM devbox_instances d
+			JOIN hosts h ON h.name = d.host_name
+			WHERE d.account_id = $1 AND d.host_name = $2
+			  AND h.ephemeral
+			  AND d.state IN ('provisioning', 'bootstrapping', 'verifying', 'ready', 'draining')
+		)`, acct.ID, host).Scan(&isActiveDevbox); err == nil && isActiveDevbox {
+			resp["git"] = devboxsecrets.GitCredentials{
+				Token:     a.cfg.DevboxGitToken,
+				Host:      "github.com",
+				Username:  "x-access-token",
+				UserName:  a.cfg.DevboxGitUserName,
+				UserEmail: a.cfg.DevboxGitUserEmail,
+			}
+		}
+	}
+	writeJSON(w, resp)
 }
 
 // issueBrokerLeases: POST /api/broker/leases {"host", "hours"} (default 8, at most 24), signed in:

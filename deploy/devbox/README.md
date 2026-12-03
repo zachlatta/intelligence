@@ -232,6 +232,24 @@ from the environment (`DEVBOXES_ROBOT_USER`, `DEVBOXES_ROBOT_PASSWORD`, `DEVBOXE
   `~zrl/.claude.json` (`machineID`, `userID`; 0600), `~zrl/.codex/installation_id` and
   `~zrl/.gemini/antigravity-cli/installation_id` (0644) before the first boot. Each CLI keeps the
   ones it finds, and a leased login's own `CODEX_HOME` or agy `HOME` links them in.
+- **Readiness gate, repositories & git credentials.** Once a box connects to Intelligence, it moves
+  to `verifying` (hidden from host pickers and workflow admission) until all four checks pass:
+  Paseo connected, required providers (`claude`, `antigravity` including `gemini-4-neon`) available,
+  requested repositories cloned and reported in `host_repositories`, and git credentials able to
+  fetch and push. Set `DEVBOXES_GITHUB_TOKEN` (delivered to RAM tmpfs via `/api/broker/leases/sync`
+  only for active ephemeral devboxes), plus optional `DEVBOXES_GIT_USER_NAME` and
+  `DEVBOXES_GIT_USER_EMAIL`. Repositories can be chosen at proposal/approval time (defaulting to
+  queued runs and pending run proposals) or added on a running box via `POST /api/devboxes/{id}/repos`,
+  `/hosts#devboxes`, or `intelligence hosts add-repo <host> <repo> [--dir <path>]` (and re-checked
+  with `intelligence hosts verify <host>`).
+- **SSH trust material.** `devbox-install` reports the box's Ed25519 host public key and SHA256
+  fingerprint, which Intelligence stores on `devbox_instances` and distributes to enrolled fleet
+  hosts over their stream (written to `~/.config/intelligence/devbox_known_hosts` and a managed
+  block in `~/.ssh/known_hosts`; set `HOST_SYNC_KNOWN_HOSTS=off` to opt out of `~/.ssh/known_hosts`).
+  Set `DEVBOXES_TAILNET_DOMAIN` to include MagicDNS FQDNs alongside short names and Tailscale IPs.
+  Fleet hosts' public keys (reported in `hosts.ssh_public_key`) plus any extra keys in
+  `DEVBOXES_SSH_AUTHORIZED_KEYS` are written to the box's `authorized_keys` during enrollment and
+  synced on boot.
 
 Each box is named `<prefix>-YYYYMMDD-<6 hex>` (the UTC approval date and three random bytes): its
 Robot `server_name`, `/etc/hostname` and fleet host name. `DEVBOXES_NAME_PREFIX` sets the prefix

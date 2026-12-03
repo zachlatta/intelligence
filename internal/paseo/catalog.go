@@ -62,3 +62,16 @@ func (c *Client) ProviderCatalog(ctx context.Context) ([]ProviderEntry, error) {
 	}
 	return p.Entries, nil
 }
+
+// RefreshProviderCatalog asks the daemon to re-probe providers (or all providers when empty)
+// so newly synced credentials become visible immediately.
+func (c *Client) RefreshProviderCatalog(ctx context.Context, providers []string) error {
+	req := map[string]any{"type": "refresh_providers_snapshot_request"}
+	if len(providers) > 0 {
+		req["providers"] = providers
+	}
+	var out struct {
+		Acknowledged bool `json:"acknowledged"`
+	}
+	return c.request(ctx, req, &out)
+}

@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/devbox"
 )
 
@@ -18,6 +19,8 @@ func (a *app) devboxRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/devbox/proposals/{id}/deny", a.write(a.devboxProposalDeny))
 	mux.HandleFunc("GET /api/devboxes", a.read(a.devboxesGet))
 	mux.HandleFunc("GET /api/devboxes/stream", a.read(a.devboxesStream))
+	mux.HandleFunc("POST /api/devboxes/{id}/repos", a.devboxAddRepoRoute)
+	mux.HandleFunc("POST /api/devboxes/{id}/verify", a.devboxVerifyRoute)
 }
 
 // devboxPropose quotes a burst devbox now, for the person asking: the detector's checks without its
@@ -29,13 +32,15 @@ func (a *app) devboxPropose(v viewer) http.HandlerFunc {
 			return
 		}
 		var req proposeDevboxRequest
-		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&req); err != nil {
 			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		p, err := a.devboxDet.Propose(r.Context(), v.acct.ID, v.acct.Username, req.SessionID)
+		p, err := a.devboxDet.ProposeWithOpts(r.Context(), v.acct.ID, v.acct.Username, req.SessionID, devbox.ProposeOpts{
+			Repos: req.Repos,
+		})
 		if err != nil {
 			devboxHTTPError(w, err)
 			return
@@ -53,6 +58,7 @@ func (a *app) devboxPropose(v viewer) http.HandlerFunc {
 			HardLifetimeMin: p.HardLifetimeMin,
 			SpendCapUSD:     p.SpendCapUSD,
 			TriggerReason:   p.TriggerReason,
+			Repos:           p.Repos,
 			ExpiresAt:       p.ExpiresAt.UTC().Format(time.RFC3339),
 		})
 	}
@@ -67,7 +73,7 @@ func (a *app) devboxProposalApprove(v viewer) http.HandlerFunc {
 			return
 		}
 		var req approveDevboxProposalRequest
-		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&req); err != nil {
 			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
@@ -78,6 +84,7 @@ func (a *app) devboxProposalApprove(v viewer) http.HandlerFunc {
 			IdleTimeoutMin:  req.IdleTimeoutMin,
 			HardLifetimeMin: req.HardLifetimeMin,
 			SpendCapUSD:     req.SpendCapUSD,
+			Repos:           req.Repos,
 		})
 		if err != nil {
 			devboxHTTPError(w, err)
@@ -123,18 +130,93 @@ func (a *app) devboxProposalDeny(v viewer) http.HandlerFunc {
 	}
 }
 
+func (a *app) devboxAddRepoRoute(w http.ResponseWriter, r *http.Request) {
+	if _, ok := bearerOf(r); ok {
+		a.hostWrite(func(acct accounts.Account, _ string) http.HandlerFunc { return a.devboxAddRepo(acct.ID) })(w, r)
+		return
+	}
+	a.write(func(v viewer) http.HandlerFunc { return a.devboxAddRepo(v.acct.ID) })(w, r)
+}
+
+func (a *app) devboxAddRepo(accountID int64) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if a.devboxRec == nil {
+			http.Error(w, "devbox autoscaling is not configured on this server", http.StatusServiceUnavailable)
+			return
+		}
+		var req addDevboxRepoRequest
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		spec, err := devbox.ParseRepoSpecString(req.Repo)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if req.Directory != "" {
+			spec.Directory = req.Directory
+		}
+		res, err := a.devboxRec.AddRepo(r.Context(), accountID, r.PathValue("id"), spec)
+		if err != nil {
+			devboxHTTPError(w, err)
+			return
+		}
+		writeJSON(w, addDevboxRepoResponse{
+			DevboxID:  res.DevboxID,
+			HostName:  res.HostName,
+			Repo:      res.Repo,
+			Directory: res.Directory,
+			Repos:     res.Repos,
+			CommandID: res.CommandID,
+		})
+	}
+}
+
+func (a *app) devboxVerifyRoute(w http.ResponseWriter, r *http.Request) {
+	if _, ok := bearerOf(r); ok {
+		a.hostWrite(func(acct accounts.Account, _ string) http.HandlerFunc { return a.devboxVerify(acct.ID) })(w, r)
+		return
+	}
+	a.write(func(v viewer) http.HandlerFunc { return a.devboxVerify(v.acct.ID) })(w, r)
+}
+
+func (a *app) devboxVerify(accountID int64) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if a.devboxRec == nil {
+			http.Error(w, "devbox autoscaling is not configured on this server", http.StatusServiceUnavailable)
+			return
+		}
+		inst, err := a.devboxRec.RequestVerify(r.Context(), accountID, r.PathValue("id"))
+		if err != nil {
+			devboxHTTPError(w, err)
+			return
+		}
+		writeJSON(w, verifyDevboxResponse{
+			DevboxID: inst.ID,
+			HostName: inst.HostName,
+			State:    inst.State,
+		})
+	}
+}
+
 func devboxHTTPError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, devbox.ErrProposalNotFound):
+	case errors.Is(err, devbox.ErrProposalNotFound),
+		errors.Is(err, devbox.ErrDevboxNotFound):
 		http.Error(w, err.Error(), http.StatusNotFound)
-	case errors.Is(err, devbox.ErrInvalidCaps):
+	case errors.Is(err, devbox.ErrInvalidCaps),
+		errors.Is(err, devbox.ErrInvalidRepo):
 		http.Error(w, err.Error(), http.StatusBadRequest)
 	case errors.Is(err, devbox.ErrProposalNotPending),
 		errors.Is(err, devbox.ErrProposalPending),
 		errors.Is(err, devbox.ErrProposalExpired),
 		errors.Is(err, devbox.ErrMaxActiveBoxes),
 		errors.Is(err, devbox.ErrMonthlyBudgetExceeded),
-		errors.Is(err, devbox.ErrBoxSpendCapExceeded):
+		errors.Is(err, devbox.ErrBoxSpendCapExceeded),
+		errors.Is(err, devbox.ErrDevboxNotActive):
 		http.Error(w, err.Error(), http.StatusConflict)
 	default:
 		http.Error(w, err.Error(), http.StatusInternalServerError)

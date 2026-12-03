@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/devboxsecrets"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
@@ -44,6 +46,12 @@ type Enrollment struct {
 	// reach their providers through, and AgentNoProxy extra hosts they reach directly. "": none.
 	AgentProxy   string
 	AgentNoProxy []string
+	// SSHAuthorizedKeys are extra OpenSSH public keys authorized for the devbox user (combined
+	// with req.SSHAuthorizedKeys from fleet hosts).
+	SSHAuthorizedKeys []string
+	// GitUserName and GitUserEmail configure ~/.gitconfig's [user] section on the box.
+	GitUserName  string
+	GitUserEmail string
 }
 
 // Paths on the box.
@@ -99,6 +107,55 @@ ExecStartPost=-/bin/sh -c '[ -s %[1]s ] || exit 0; /usr/bin/tailscale up --auth-
 		{Path: "etc/intelligence/probe.env", Mode: 0o644, Data: []byte("PROBE_SERVER=" + e.ServerURL + "\nPROBE_USER=" + user + "\n")},
 		{Path: strings.TrimPrefix(TailscaleAuthKeyPath, "/"), Mode: 0o600, Data: []byte(e.TailscaleAuthKey + "\n")},
 		{Path: tailscaleJoinDropIn, Mode: 0o644, Data: []byte(join)},
+	}
+	// Configure ~/.gitconfig to read GitHub HTTPS credentials from RAM-only /run/devbox-secrets/git-credentials.
+	var gitCfg strings.Builder
+	gitCfg.WriteString("[credential \"https://github.com\"]\n\thelper =\n\thelper = store --file=" + devboxsecrets.DefaultDir + "/" + devboxsecrets.GitCredentialsFile + "\n[init]\n\tdefaultBranch = main\n")
+	if strings.TrimSpace(e.GitUserName) != "" || strings.TrimSpace(e.GitUserEmail) != "" {
+		gitCfg.WriteString("[user]\n")
+		if u := strings.TrimSpace(e.GitUserName); u != "" {
+			gitCfg.WriteString("\tname = " + u + "\n")
+		}
+		if em := strings.TrimSpace(e.GitUserEmail); em != "" {
+			gitCfg.WriteString("\temail = " + em + "\n")
+		}
+	}
+	files = append(files, OverlayFile{Path: userHome + ".gitconfig", Mode: 0o644, UID: uid, GID: gid, Data: []byte(gitCfg.String())})
+
+	// Configure ~/.paseo/config.json: disable unused providers and pass the US agent proxy to
+	// provider probes (claude, codex, antigravity) when AgentProxy is configured.
+	paseoProviders := map[string]any{
+		"copilot":  map[string]any{"enabled": false},
+		"muse":     map[string]any{"enabled": false},
+		"opencode": map[string]any{"enabled": false},
+		"pi":       map[string]any{"enabled": false},
+	}
+	if e.AgentProxy != "" {
+		if proxyEnv, err := hostclient.AgentProxyEnv(e.AgentProxy, e.ServerURL, e.AgentNoProxy); err == nil && len(proxyEnv) > 0 {
+			for _, prov := range []string{"claude", "codex", "antigravity"} {
+				paseoProviders[prov] = map[string]any{"env": proxyEnv}
+			}
+		}
+	}
+	if paseoCfg, err := json.MarshalIndent(map[string]any{"agents": map[string]any{"providers": paseoProviders}}, "", "  "); err == nil {
+		files = append(files, OverlayFile{Path: userHome + ".paseo/config.json", Mode: 0o600, UID: uid, GID: gid, Data: append(paseoCfg, '\n')})
+	}
+
+	// Authorize fleet SSH keys for the devbox user so fleet hosts can SSH in without passwords.
+	var authKeys []string
+	for _, raw := range append(slices.Clone(e.SSHAuthorizedKeys), req.SSHAuthorizedKeys...) {
+		line, _, err := hostclient.NormalizeSSHPublicKey(raw)
+		if err != nil {
+			return nil, fmt.Errorf("ssh authorized key: %w", err)
+		}
+		if !slices.Contains(authKeys, line) {
+			authKeys = append(authKeys, line)
+		}
+	}
+	if len(authKeys) > 0 {
+		slices.Sort(authKeys)
+		body := "# BEGIN intelligence-devbox-authorized-keys\n" + strings.Join(authKeys, "\n") + "\n# END intelligence-devbox-authorized-keys\n"
+		files = append(files, OverlayFile{Path: userHome + ".ssh/authorized_keys", Mode: 0o600, UID: uid, GID: gid, Data: []byte(body)})
 	}
 	if ids := req.DeviceIDs; !ids.IsZero() {
 		// Claude keeps a 64-hex machineID and userID it finds here (and writes the rest of its

@@ -222,4 +222,63 @@ describe("grimm_runs.js devbox approval cards", () => {
       await dom.cleanup();
     }
   });
+
+  test("proposal card pre-fills default repos and sends edited repos on approve", async () => {
+    const calls: Array<{ url: string; method: string; body: string }> = [];
+    const { dom, api } = loadGrimmRuns(
+      `<body><div id="grimm" data-session="sess-1"></div>
+        <span id="g-needs-count" hidden></span>
+        <section id="g-needs-tray" hidden></section>
+        <div id="g-thread"></div></body>`,
+      {
+        fetch: async (url: string, init?: { method?: string; body?: string }) => {
+          calls.push({ url: String(url), method: String(init?.method || "GET"), body: String(init?.body || "") });
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+              proposalId: "dbp-repos",
+              devboxId: "devbox-uuid-2",
+              hostName: "devbox-20261202-r1",
+              provider: "hetzner_auction",
+              providerInstanceId: "hetzner_auction-2",
+              state: "provisioning",
+              hourlyUsd: 0.18,
+              idleTimeoutMin: 60,
+              hardLifetimeMin: 480,
+              spendCapUsd: 2.5,
+            }),
+          };
+        },
+      },
+    );
+    try {
+      const tray = dom.document.getElementById("g-needs-tray") as unknown as HTMLElement;
+      api.updateDevboxProposals?.([sampleProposal({
+        id: "dbp-repos",
+        repos: [{ repo: "acme/default-repo" }],
+      })]);
+      const reposInput = tray.querySelector(".gw-devbox-repos") as HTMLTextAreaElement | null;
+      if (!reposInput) throw new Error("missing repos textarea");
+      expect(reposInput.value).toBe("acme/default-repo");
+
+      reposInput.value = "acme/app:/w/app\nacme/tools";
+      reposInput.dispatchEvent(new Event("input"));
+      (tray.querySelector(".gw-devbox-approve") as HTMLButtonElement).click();
+      await new Promise((r) => setTimeout(r, 10));
+
+      expect(calls).toHaveLength(1);
+      expect(JSON.parse(calls[0]!.body)).toEqual({
+        idleTimeoutMin: 60,
+        hardLifetimeMin: 480,
+        spendCapUsd: 2.5,
+        repos: [
+          { repo: "acme/app", directory: "/w/app" },
+          { repo: "acme/tools" },
+        ],
+      });
+    } finally {
+      await dom.cleanup();
+    }
+  });
 });

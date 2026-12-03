@@ -143,6 +143,22 @@ func chooseRunHostFor(ctx context.Context, tx pgx.Tx, account int64, wfName, def
 	if !slices.Contains(known, hostFlag) {
 		return "", badRequest("unknown host %s: workflow %q can run on one of this account's hosts (%s)", hostFlag, wfName, strings.Join(known, ", "))
 	}
+	var devState, devErr string
+	if err := tx.QueryRow(ctx, `SELECT state, last_error FROM devbox_instances WHERE account_id = $1 AND host_name = $2`, account, hostFlag).
+		Scan(&devState, &devErr); err == nil {
+		switch devState {
+		case "provisioning", "bootstrapping", "verifying":
+			why := ""
+			if strings.TrimSpace(devErr) != "" {
+				why = ": " + strings.TrimSpace(devErr)
+			}
+			return "", badRequest("host %s is not ready yet (%s%s)", hostFlag, devState, why)
+		case "failed", "deleted", "wiping", "deleting":
+			return "", badRequest("host %s is no longer available (%s)", hostFlag, devState)
+		}
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return "", err
+	}
 	if repo = strings.TrimSpace(repo); repo != "" && !hasDeps {
 		has, err := workflow.RepoReportedFor(ctx, tx, account, hostFlag, repo)
 		if err != nil {

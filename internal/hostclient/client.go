@@ -38,6 +38,8 @@ type Client struct {
 	Sandbox *sandbox.Manager
 	// DirExists, when set, checks whether an agent's cwd exists before syncing its timeline.
 	DirExists func(path string) bool
+	// Identity, when set, reads this host's non-secret SSH and tailnet identity for reports.
+	Identity func() HostIdentity
 
 	ReportEvery time.Duration // periodic full snapshot; default 30s
 	StatusEvery time.Duration // re-read the daemon's status (a change is reported); default 15s
@@ -125,12 +127,17 @@ func (b *Client) Run(ctx context.Context) error {
 		runs = append(runs, b.Usage.Run)
 	}
 	if b.Leases != nil {
-		if b.Leases.Changed == nil && b.Usage != nil {
+		if b.Leases.Changed == nil {
 			b.Leases.Changed = func(ctx context.Context) {
-				sendCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-				defer cancel()
-				if err := b.Usage.Send(sendCtx, b.Usage.Read(sendCtx)); err != nil && !errors.Is(err, ErrNotConnected) {
-					b.Logf("usage after a lease change: %v", err)
+				if b.Watcher != nil {
+					b.Watcher.RefreshProviderCatalog(ctx, []string{"claude", "codex", "antigravity"})
+				}
+				if b.Usage != nil {
+					sendCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+					defer cancel()
+					if err := b.Usage.Send(sendCtx, b.Usage.Read(sendCtx)); err != nil && !errors.Is(err, ErrNotConnected) {
+						b.Logf("usage after a lease change: %v", err)
+					}
 				}
 			}
 		}
@@ -222,8 +229,15 @@ func (b *Client) report(ctx context.Context, reported ...*latest) {
 			pcancel()
 			sbxCap = &capability
 		}
+		var idPtr *HostIdentity
+		if b.Identity != nil {
+			id := b.Identity()
+			if id.SSHPublicKey != "" || id.SSHHostKey != "" || id.TailscaleIP != "" {
+				idPtr = &id
+			}
+		}
 		sendCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		err := b.Link.Report(sendCtx, Report{Name: b.Name, Version: b.Version, Paseo: snap, CollectedAt: time.Now(), StartRetryKeys: true, Sandbox: sbxCap})
+		err := b.Link.Report(sendCtx, Report{Name: b.Name, Version: b.Version, Paseo: snap, CollectedAt: time.Now(), StartRetryKeys: true, Sandbox: sbxCap, Identity: idPtr})
 		cancel()
 		if err != nil {
 			if msg := err.Error(); msg != lastErr && ctx.Err() == nil {

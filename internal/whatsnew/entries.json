@@ -1,5 +1,13 @@
 [
   {
+    "id": "devbox-readiness-repos",
+    "released": "2026-12-03",
+    "title": "Devbox readiness gate, repository picker and SSH trust",
+    "summary": "Burst devboxes now enter a verifying stage and become ready only after Paseo, agent providers (Claude and Antigravity), git credentials, and requested repositories all pass end-to-end checks. Pick repositories to clone when proposing or approving a devbox, or add a repository and re-check readiness on any running box from /hosts#devboxes or with intelligence hosts add-repo and verify. Provisioning also records each box's SSH host key and syncs fleet access so fleet hosts can SSH in without disabling host-key checks, while unready or failed devboxes stay hidden from host pickers.",
+    "media": "devbox-readiness-repos.png",
+    "mediaAlt": "A local Hosts page Devboxes section with throwaway data: burst-20261203-demo01 is in verifying state at the Verify step with four readiness checks (paseo, repositories and git green; providers red explaining antigravity unavailable), a Re-check readiness button, its SSH host key fingerprint, requested and reported repositories, and an inline Add repo form; below it, burst-20261203-demo02 is ready with all four checks green, two reported repositories, live CPU and memory metrics, and an active burst-moved workflow run."
+  },
+  {
     "id": "archived-hosts",
     "released": "2026-12-02",
     "title": "Archive an old host",

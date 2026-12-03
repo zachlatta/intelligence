@@ -463,3 +463,57 @@ func TestPermissionAuditIsAccountScopedAndReadOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestDevboxReadinessReposSSHAndAvailability(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	_, ann, _ := twoAccounts(t, d)
+	var acct int64
+	if err := d.Owner.QueryRow(ctx, `SELECT id FROM accounts WHERE username = 'ann'`).Scan(&acct); err != nil {
+		t.Fatal(err)
+	}
+
+	// Insert an ephemeral host in verifying state: host_status must report availability='provisioning', available=false.
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO hosts (name, last_seen, stream_id, connected, ephemeral, ssh_public_key, ssh_host_key, ssh_fingerprint, tailscale_ip)
+		VALUES ('ephem-verify', now(), gen_random_uuid(), true, true, 'ssh-ed25519 AAAA', 'ssh-ed25519 BBBB', 'SHA256:abc', '192.0.2.1')`); err != nil {
+		t.Fatalf("insert ephemeral host: %v", err)
+	}
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO host_keys (host, account_id, key_hash, created_at) VALUES ('ephem-verify', $1, 'h1', now())`, acct); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO devbox_instances
+		(account_id, host_name, provider, hourly_usd, state, step, repos, ssh_host_key, ssh_fingerprint, readiness_json, hard_expires_at)
+		VALUES ($1, 'ephem-verify', 'hetzner_auction', 0.2, 'verifying', 'verify', '[{"repo":"org/app"}]'::jsonb, 'ssh-ed25519 BBBB', 'SHA256:abc', '{"ok":false}'::jsonb, now() + interval '8 hours')`, acct); err != nil {
+		t.Fatalf("insert verifying devbox: %v", err)
+	}
+	var avail bool
+	var availability string
+	if err := ann.QueryRow(ctx, `SELECT available, availability FROM host_status WHERE name = 'ephem-verify'`).Scan(&avail, &availability); err != nil {
+		t.Fatalf("query host_status: %v", err)
+	}
+	if avail || availability != "provisioning" {
+		t.Fatalf("verifying ephemeral host: available=%v availability=%q, want false provisioning", avail, availability)
+	}
+
+	// Once ready, host_status reports available=true, availability='available'.
+	if _, err := d.Owner.Exec(ctx, `UPDATE devbox_instances SET state = 'ready', ready_at = now() WHERE host_name = 'ephem-verify'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := ann.QueryRow(ctx, `SELECT available, availability FROM host_status WHERE name = 'ephem-verify'`).Scan(&avail, &availability); err != nil {
+		t.Fatal(err)
+	}
+	if !avail || availability != "available" {
+		t.Fatalf("ready ephemeral host: available=%v availability=%q, want true available", avail, availability)
+	}
+
+	// Failed/deleted ephemeral devbox reports archived, not available.
+	if _, err := d.Owner.Exec(ctx, `UPDATE devbox_instances SET state = 'failed' WHERE host_name = 'ephem-verify'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := ann.QueryRow(ctx, `SELECT available, availability FROM host_status WHERE name = 'ephem-verify'`).Scan(&avail, &availability); err != nil {
+		t.Fatal(err)
+	}
+	if avail || availability != "archived" {
+		t.Fatalf("failed ephemeral host: available=%v availability=%q, want false archived", avail, availability)
+	}
+}

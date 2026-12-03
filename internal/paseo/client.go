@@ -355,6 +355,25 @@ func (c *Client) Projects(ctx context.Context) ([]Project, error) {
 	return out.Projects, err
 }
 
+// AddProject registers cwd with the Paseo daemon so it appears in project.list.
+func (c *Client) AddProject(ctx context.Context, cwd string) (Project, error) {
+	var out struct {
+		Project   *Project `json:"project"`
+		Error     string   `json:"error"`
+		ErrorCode string   `json:"errorCode"`
+	}
+	if err := c.request(ctx, map[string]any{"type": "project.add.request", "cwd": cwd}, &out); err != nil {
+		return Project{}, err
+	}
+	if out.Error != "" {
+		return Project{}, errors.New(out.Error)
+	}
+	if out.Project == nil {
+		return Project{}, errors.New("project.add returned no project")
+	}
+	return *out.Project, nil
+}
+
 func (c *Client) Workspaces(ctx context.Context) ([]Workspace, error) {
 	var out []Workspace
 	err := c.fetchAll(ctx, "fetch_workspaces_request", "name", func(raw json.RawMessage) (pageInfo, error) {

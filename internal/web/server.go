@@ -102,6 +102,12 @@ type Config struct {
 	// queue-pressure proposals. Nil disables burst devbox autoscaling cleanly.
 	DevboxReconciler *devbox.Reconciler
 	DevboxDetector   *devbox.Detector
+	// DevboxGitToken, DevboxGitUserName, DevboxGitUserEmail provide RAM-only HTTPS GitHub
+	// credentials synced to active ephemeral devboxes through POST /api/broker/leases/sync.
+	DevboxGitToken      string
+	DevboxGitUserName   string
+	DevboxGitUserEmail  string
+	DevboxTailnetDomain string
 }
 
 type app struct {

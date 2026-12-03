@@ -444,3 +444,35 @@ func TestLoginDirsShareTheBoxsInstallationIDs(t *testing.T) {
 		}
 	}
 }
+
+func TestApplyWithGitWritesAndWipesCredentials(t *testing.T) {
+	t.Parallel()
+	d := Dir{Path: t.TempDir()}
+	leases := []Lease{{Provider: "claude", Login: "a@example.com", Slot: 1, Active: true, File: []byte(`{"t":"1"}`)}}
+	git := &GitCredentials{Token: "tok_example_value", Host: "example.com", Username: "x-access-token"}
+
+	changed, err := d.ApplyWithGit(leases, git, time.Now())
+	if err != nil || !changed {
+		t.Fatalf("ApplyWithGit = %v, %v; want true, nil", changed, err)
+	}
+	raw, err := os.ReadFile(d.GitCredentialsPath())
+	if err != nil {
+		t.Fatalf("read git-credentials: %v", err)
+	}
+	if got, want := string(raw), "https://x-access-token:tok_example_value@example.com\n"; got != want {
+		t.Fatalf("git-credentials = %q, want %q", got, want)
+	}
+	// Re-applying identical state reports no change.
+	changed, err = d.ApplyWithGit(leases, git, time.Now())
+	if err != nil || changed {
+		t.Fatalf("second ApplyWithGit = %v, %v; want false, nil", changed, err)
+	}
+	// Dropping git credentials wipes the file while keeping provider leases.
+	changed, err = d.ApplyWithGit(leases, nil, time.Now())
+	if err != nil || !changed {
+		t.Fatalf("ApplyWithGit(nil) = %v, %v; want true, nil", changed, err)
+	}
+	if _, err := os.Lstat(d.GitCredentialsPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("git-credentials still exists after nil: %v", err)
+	}
+}

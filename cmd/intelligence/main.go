@@ -166,8 +166,12 @@ type serverSettings struct {
 	// DEVBOXES_ROBOT_USER (plus Robot/S3 image settings in devbox.RobotProviderFromEnv) turns on
 	// on-demand burst devbox proposals, approvals, lifecycle reconciliation and orphan sweeps;
 	// unset turns burst devboxes off cleanly.
-	DevboxReconciler *devbox.Reconciler
-	DevboxDetector   *devbox.Detector
+	DevboxReconciler    *devbox.Reconciler
+	DevboxDetector      *devbox.Detector
+	DevboxGitToken      string
+	DevboxGitUserName   string
+	DevboxGitUserEmail  string
+	DevboxTailnetDomain string
 }
 
 func serverConfig(getenv func(string) string) (serverSettings, error) {
@@ -257,6 +261,21 @@ func serverConfig(getenv func(string) string) (serverSettings, error) {
 	if c.DevboxReconciler, c.DevboxDetector, err = devboxConfig(getenv); err != nil {
 		return c, err
 	}
+	c.DevboxGitToken = strings.TrimSpace(getenv("DEVBOXES_GITHUB_TOKEN"))
+	c.DevboxGitUserName = strings.TrimSpace(getenv("DEVBOXES_GIT_USER_NAME"))
+	c.DevboxGitUserEmail = strings.TrimSpace(getenv("DEVBOXES_GIT_USER_EMAIL"))
+	c.DevboxTailnetDomain = strings.TrimSpace(getenv("DEVBOXES_TAILNET_DOMAIN"))
+	if c.DevboxTailnetDomain == "" {
+		serverOrigin := strings.TrimSpace(getenv("DEVBOXES_SERVER_URL"))
+		if serverOrigin == "" {
+			serverOrigin = c.PublicURL
+		}
+		if u, perr := url.Parse(serverOrigin); perr == nil {
+			if _, dom, ok := strings.Cut(u.Hostname(), "."); ok && dom != "" {
+				c.DevboxTailnetDomain = strings.ToLower(dom)
+			}
+		}
+	}
 	return c, nil
 }
 
@@ -339,12 +358,21 @@ func devboxConfig(getenv func(string) string) (*devbox.Reconciler, *devbox.Detec
 		return nil, nil, err
 	}
 
+	var sshKeys []string
+	if raw := strings.TrimSpace(getenv("DEVBOXES_SSH_AUTHORIZED_KEYS")); raw != "" {
+		sshKeys, err = devbox.ParseAuthorizedKeys(raw)
+		if err != nil {
+			return nil, nil, fmt.Errorf("DEVBOXES_SSH_AUTHORIZED_KEYS: %w", err)
+		}
+	}
+
 	rec := &devbox.Reconciler{
-		Providers:        map[string]devbox.Provider{prov.Name(): prov},
-		MonthlyBudgetUSD: monthlyBudget,
-		BoxSpendCapUSD:   boxCap,
-		IdleTimeout:      idleTimeout,
-		HardLifetime:     hardLifetime,
+		Providers:         map[string]devbox.Provider{prov.Name(): prov},
+		MonthlyBudgetUSD:  monthlyBudget,
+		BoxSpendCapUSD:    boxCap,
+		IdleTimeout:       idleTimeout,
+		HardLifetime:      hardLifetime,
+		SSHAuthorizedKeys: sshKeys,
 	}
 	// at teardown, the box's own host client destroys its LUKS header before the Rescue wipe
 	prov.LiveHeaderWipe = rec.HostHeaderWipe(prov.Name())
@@ -480,7 +508,9 @@ func serve(ctx context.Context) error {
 			HostAlerts: hostAlerts(c), NotifyLocation: c.NotifyLocation, VAPID: c.VAPID, SecretBox: c.SecretBox, Timing: timed,
 			BrokerEndpoints:  subbroker.DefaultEndpoints(os.Getenv),
 			GrimmDefaultHost: c.GrimmHost, HostMonitoringOrder: c.HostMonitoringOrder,
-			DevboxReconciler: c.DevboxReconciler, DevboxDetector: c.DevboxDetector}),
+			DevboxReconciler: c.DevboxReconciler, DevboxDetector: c.DevboxDetector,
+			DevboxGitToken: c.DevboxGitToken, DevboxGitUserName: c.DevboxGitUserName,
+			DevboxGitUserEmail: c.DevboxGitUserEmail, DevboxTailnetDomain: c.DevboxTailnetDomain}),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go pruneHosts(ctx, fleet.New(owner))
@@ -523,6 +553,9 @@ type hostSettings struct {
 	// HOST_DEVBOX_WIPE: "on" lets the server's devbox_header_wipe destroy this host's LUKS header at
 	// teardown (devbox-wipe header --live). Only devbox provisioning writes it; default off.
 	DevboxWipe bool
+	// SyncKnownHosts syncs active burst devbox SSH host keys into ~/.ssh/known_hosts (default on;
+	// set HOST_SYNC_KNOWN_HOSTS=off to disable).
+	SyncKnownHosts bool
 	// AgentEnv is added to every agent the host starts: on a devbox, the US agent proxy's env
 	// (hostclient.AgentProxyEnv) from HOST_AGENT_PROXY (http://<host>:<port>, a CONNECT proxy on the
 	// tailnet) and HOST_AGENT_NO_PROXY (extra hosts its agents reach directly, comma-separated).
@@ -534,7 +567,8 @@ func hostConfig(getenv func(string) string, hostname func() (string, error)) (ho
 	getenv = withDevboxNames(getenv)
 	c := hostSettings{Server: getenv("HOST_SERVER"), KeyFile: getenv("HOST_KEY_FILE"), Name: getenv("HOST_NAME"),
 		Interval: 15 * time.Second, PaseoHome: getenv("HOST_PASEO_HOME"), AutoUpdate: getenv("HOST_AUTOUPDATE") != "off",
-		ProbeSocket: getenv("HOST_PROBE_SOCKET"), BrokerDir: getenv("HOST_BROKER_SECRETS_DIR")}
+		ProbeSocket: getenv("HOST_PROBE_SOCKET"), BrokerDir: getenv("HOST_BROKER_SECRETS_DIR"),
+		SyncKnownHosts: getenv("HOST_SYNC_KNOWN_HOSTS") != "off"}
 	switch v := getenv("HOST_DEVBOX_WIPE"); v {
 	case "", "off":
 	case "on":
@@ -611,7 +645,9 @@ func runHost(ctx context.Context) error {
 		return err
 	}
 	v := version(os.Getenv)
+	home, _ := os.UserHomeDir()
 	b := &hostclient.Client{Name: c.Name, Version: v, StatusEvery: c.Interval, DirExists: hostclient.DirExists,
+		Identity: func() hostclient.HostIdentity { return hostclient.ReadHostIdentity(home) },
 		Watcher: &hostclient.Watcher{Dial: func(ctx context.Context) (*paseo.Client, error) {
 			// re-read each time: the daemon's listen address and credential change when it restarts
 			t, err := paseo.LocalTarget(c.PaseoHome, "intelligence-host")
@@ -623,9 +659,14 @@ func runHost(ctx context.Context) error {
 		// with no key yet, the host joins an account: it logs a code to enter on the server's account page
 		Link: &hostclient.Link{Server: c.Server, Host: c.Name, Keys: &hostclient.Keys{File: c.KeyFile, Server: c.Server, Host: c.Name},
 			// the account's host names, for preflight (cmd/preflight reads the same file)
-			FleetHostsFile: filepath.Join(os.Getenv("HOME"), ".config", "intelligence", hostclient.FleetHostsFileName)}}
+			FleetHostsFile:       filepath.Join(home, ".config", "intelligence", hostclient.FleetHostsFileName),
+			DevboxKnownHostsFile: filepath.Join(home, ".config", "intelligence", hostclient.DevboxKnownHostsFileName)}}
+	if c.SyncKnownHosts && home != "" {
+		b.Link.SSHKnownHostsFile = filepath.Join(home, ".ssh", "known_hosts")
+	}
 	if c.DevboxWipe {
 		b.Watcher.HeaderWipe = hostclient.LiveHeaderWipe
+		b.Watcher.DevboxOps = &hostclient.DevboxOps{Home: home}
 	}
 	if c.AgentEnv != nil {
 		b.Watcher.AgentEnv = c.AgentEnv
@@ -639,7 +680,6 @@ func runHost(ctx context.Context) error {
 		}
 	}
 	// every 5 minutes: each plan's usage, per login, from each provider's own meter
-	home, _ := os.UserHomeDir()
 	meters := &usage.Reader{Home: home}
 	meters.ProxyEnv = c.AgentEnv // on a devbox the meters reach the providers through the agent proxy too
 	b.Usage = &hostclient.UsageSync{Read: meters.Read}
@@ -659,7 +699,11 @@ func runHost(ctx context.Context) error {
 		dir := devboxsecrets.Dir{Path: path, RequireRAM: runtime.GOOS == "linux", Home: home}
 		meters.BrokerDir = dir.Path
 		b.SwitchLogin = hostclient.SwitchWithLeases(dir, b.SwitchLogin)
-		b.Leases = &hostclient.LeaseSync{Dir: dir, Fetch: hostclient.FetchLeases(nil, c.Server, b.Link.Keys)}
+		b.Leases = &hostclient.LeaseSync{
+			Dir:         dir,
+			FetchBundle: hostclient.FetchLeaseBundle(nil, c.Server, b.Link.Keys),
+			GitHome:     home,
+		}
 		b.Watcher.Credentials = &dir
 		log.Printf("credential leases: syncing into %s", dir.Path)
 	}

@@ -85,15 +85,22 @@ type Proposal struct {
 	SpendCapUSD     float64
 	TriggerReason   string
 	QueuedRunIDs    []string
+	Repos           []RepoSpec
 	CreatedAt       time.Time
 	ExpiresAt       time.Time
 }
 
-// ApprovalOpts carries optional human-edited guardrails submitted when approving a proposal.
+// ProposeOpts carries optional caller-specified fields when proposing a devbox by hand.
+type ProposeOpts struct {
+	Repos []RepoSpec
+}
+
+// ApprovalOpts carries optional human-edited guardrails and repositories submitted when approving a proposal.
 type ApprovalOpts struct {
 	IdleTimeoutMin  *int
 	HardLifetimeMin *int
 	SpendCapUSD     *float64
+	Repos           []RepoSpec // nil keeps proposal's repos; non-nil replaces them
 }
 
 // Detector watches primary-host workflow queues and proposes an on-demand auction devbox when
@@ -328,6 +335,7 @@ func (d *Detector) detectAccount(ctx context.Context, prov Provider, accountID i
 type byHand struct {
 	by        string
 	sessionID string
+	repos     []RepoSpec
 }
 
 // Propose quotes and records a pending proposal now, for a person (by) who asked for one: the
@@ -336,11 +344,23 @@ type byHand struct {
 // ErrMonthlyBudgetExceeded, ErrMaxActiveBoxes, ErrProposalPending). The card goes in sessionID's
 // thread when that is the account's active session, else in its latest active one; no Web Push.
 func (d *Detector) Propose(ctx context.Context, accountID int64, by, sessionID string) (Proposal, error) {
+	return d.ProposeWithOpts(ctx, accountID, by, sessionID, ProposeOpts{})
+}
+
+// ProposeWithOpts is Propose with optional explicit repositories to clone on the devbox.
+func (d *Detector) ProposeWithOpts(ctx context.Context, accountID int64, by, sessionID string, opts ProposeOpts) (Proposal, error) {
 	prov, err := d.provider()
 	if err != nil {
 		return Proposal{}, err
 	}
-	p, _, err := d.propose(ctx, prov, accountID, d.now(), &byHand{by: by, sessionID: sessionID})
+	var repos []RepoSpec
+	if len(opts.Repos) > 0 {
+		repos, err = NormalizeRepoSpecs(opts.Repos)
+		if err != nil {
+			return Proposal{}, err
+		}
+	}
+	p, _, err := d.propose(ctx, prov, accountID, d.now(), &byHand{by: by, sessionID: sessionID, repos: repos})
 	return p, err
 }
 
@@ -439,14 +459,30 @@ func (d *Detector) propose(ctx context.Context, prov Provider, accountID int64, 
 			sessID = &sid
 		}
 
+		// Default repos: explicit repos passed on proposal, else the repositories of the queued runs
+		// and pending run proposals that triggered the box.
+		var propRepos []RepoSpec
+		if hand != nil && len(hand.repos) > 0 {
+			propRepos = hand.repos
+		} else {
+			propRepos, err = defaultProposalReposTx(ctx, tx, accountID, runIDs, sid, now)
+			if err != nil {
+				return err
+			}
+		}
+		reposJSON, err := json.Marshal(propRepos)
+		if err != nil {
+			return err
+		}
+
 		expiresAt := now.Add(d.proposalTTL())
 		if err := tx.QueryRow(ctx, `INSERT INTO devbox_proposals
 			(account_id, session_id, status, provider, spec_json, hourly_usd, est_hours, est_total_usd,
-			 idle_timeout_min, hard_lifetime_min, spend_cap_usd, trigger_reason, queued_run_ids, created_at, expires_at)
-			VALUES ($1, $2, 'pending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+			 idle_timeout_min, hard_lifetime_min, spend_cap_usd, trigger_reason, queued_run_ids, repos, created_at, expires_at)
+			VALUES ($1, $2, 'pending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
 			RETURNING id::text`,
 			accountID, sessID, spec.Provider, specJSON, spec.HourlyUSD, estHours, estTotal,
-			idleMin, hardMin, spendCap, reason, runIDs, now, expiresAt).Scan(&prop.ID); err != nil {
+			idleMin, hardMin, spendCap, reason, runIDs, reposJSON, now, expiresAt).Scan(&prop.ID); err != nil {
 			return err
 		}
 
@@ -465,6 +501,7 @@ func (d *Detector) propose(ctx context.Context, prov Provider, accountID int64, 
 			SpendCapUSD:     spendCap,
 			TriggerReason:   reason,
 			QueuedRunIDs:    runIDs,
+			Repos:           propRepos,
 			CreatedAt:       now,
 			ExpiresAt:       expiresAt,
 		}
@@ -526,7 +563,7 @@ func (d *Detector) checkGuards(ctx context.Context, q queryRunner, accountID int
 	// 1. Active box cap (provisioning, bootstrapping, ready, draining).
 	var activeBoxes int
 	if err := q.QueryRow(ctx, `SELECT count(*)::int FROM devbox_instances
-		WHERE account_id = $1 AND state IN ('provisioning', 'bootstrapping', 'ready', 'draining')`,
+		WHERE account_id = $1 AND state IN ('provisioning', 'bootstrapping', 'verifying', 'ready', 'draining')`,
 		accountID).Scan(&activeBoxes); err != nil {
 		return err
 	}
@@ -653,6 +690,7 @@ func (d *Detector) ApproveProposal(ctx context.Context, accountID int64, proposa
 	var sessionID *string
 	var idleMin, hardMin int
 	var spendCap float64
+	var finalRepos []RepoSpec
 	var approved bool
 
 	err := pgx.BeginFunc(ctx, d.DB, func(tx pgx.Tx) error {
@@ -660,12 +698,12 @@ func (d *Detector) ApproveProposal(ctx context.Context, accountID int64, proposa
 			return err
 		}
 		var status string
-		var specRaw []byte
+		var specRaw, reposRaw []byte
 		var expiresAt time.Time
-		err := tx.QueryRow(ctx, `SELECT status, session_id::text, spec_json, idle_timeout_min, hard_lifetime_min, spend_cap_usd, expires_at
+		err := tx.QueryRow(ctx, `SELECT status, session_id::text, spec_json, repos, idle_timeout_min, hard_lifetime_min, spend_cap_usd, expires_at
 			FROM devbox_proposals
 			WHERE id = $1 AND account_id = $2 FOR UPDATE`, proposalID, accountID).
-			Scan(&status, &sessionID, &specRaw, &idleMin, &hardMin, &spendCap, &expiresAt)
+			Scan(&status, &sessionID, &specRaw, &reposRaw, &idleMin, &hardMin, &spendCap, &expiresAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrProposalNotFound
 		}
@@ -683,6 +721,18 @@ func (d *Detector) ApproveProposal(ctx context.Context, accountID int64, proposa
 		}
 		if err := json.Unmarshal(specRaw, &spec); err != nil {
 			return fmt.Errorf("decode proposal spec: %w", err)
+		}
+		_ = json.Unmarshal(reposRaw, &finalRepos)
+		if opts.Repos != nil {
+			finalRepos, err = NormalizeRepoSpecs(opts.Repos)
+			if err != nil {
+				return err
+			}
+		} else {
+			finalRepos, err = NormalizeRepoSpecs(finalRepos)
+			if err != nil {
+				return err
+			}
 		}
 
 		if opts.IdleTimeoutMin != nil {
@@ -706,7 +756,7 @@ func (d *Detector) ApproveProposal(ctx context.Context, accountID int64, proposa
 
 		var activeBoxes int
 		if err := tx.QueryRow(ctx, `SELECT count(*)::int FROM devbox_instances
-			WHERE account_id = $1 AND state IN ('provisioning', 'bootstrapping', 'ready', 'draining')`,
+			WHERE account_id = $1 AND state IN ('provisioning', 'bootstrapping', 'verifying', 'ready', 'draining')`,
 			accountID).Scan(&activeBoxes); err != nil {
 			return err
 		}
@@ -735,11 +785,15 @@ func (d *Detector) ApproveProposal(ctx context.Context, accountID int64, proposa
 			estTotal = spec.MonthlyUSD
 		}
 
+		finalReposJSON, err := json.Marshal(finalRepos)
+		if err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `UPDATE devbox_proposals
 			SET status = 'approved', idle_timeout_min = $2, hard_lifetime_min = $3, spend_cap_usd = $4,
-			    est_hours = $5, est_total_usd = $6, decided_at = $7, decided_by = $8
+			    est_hours = $5, est_total_usd = $6, decided_at = $7, decided_by = $8, repos = $9
 			WHERE id = $1`,
-			proposalID, idleMin, hardMin, spendCap, estHours, estTotal, now, decidedBy); err != nil {
+			proposalID, idleMin, hardMin, spendCap, estHours, estTotal, now, decidedBy, finalReposJSON); err != nil {
 			return err
 		}
 		approved = true
@@ -765,6 +819,7 @@ func (d *Detector) ApproveProposal(ctx context.Context, accountID int64, proposa
 		IdleTimeout:  time.Duration(idleMin) * time.Minute,
 		HardLifetime: time.Duration(hardMin) * time.Minute,
 		SpendCapUSD:  spendCap,
+		Repos:        finalRepos,
 	}, func(_ Instance, _ error) {
 		// Provision recorded the outcome (provider id, or failed with last_error); show it.
 		nctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -892,4 +947,104 @@ func providerLabel(name string) string {
 	default:
 		return name
 	}
+}
+
+// defaultProposalReposTx gathers the repositories of the queued runs and pending run proposals
+// that triggered a burst devbox proposal so approval pre-selects them automatically.
+func defaultProposalReposTx(ctx context.Context, tx pgx.Tx, accountID int64, runIDs []string, sessionID string, now time.Time) ([]RepoSpec, error) {
+	var raw []RepoSpec
+	addCandidate := func(cand string) {
+		cand = strings.TrimSpace(cand)
+		if cand == "" {
+			return
+		}
+		if spec, err := ParseRepoSpecString(cand); err == nil {
+			raw = append(raw, spec)
+		}
+	}
+
+	if len(runIDs) > 0 {
+		rows, err := tx.Query(ctx, `SELECT coalesce(r.requested_repo, ''), coalesce(r.repo, ''), coalesce(r.input, ''),
+			coalesce(CASE WHEN v.definition->'project'->>'mode' = 'fixed' THEN v.definition->'project'->>'directory' ELSE '' END, '')
+			FROM workflow_runs r
+			LEFT JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
+			WHERE r.account_id = $1 AND r.id = ANY($2::uuid[])
+			ORDER BY r.created_at ASC, r.id ASC`, accountID, runIDs)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var reqRepo, repo, input, fixedDir string
+			if err := rows.Scan(&reqRepo, &repo, &input, &fixedDir); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			switch {
+			case reqRepo != "":
+				addCandidate(reqRepo)
+			case repo != "":
+				addCandidate(repo)
+			case fixedDir != "":
+				addCandidate(fixedDir)
+			default:
+				addCandidate(extractInputRepoPrefix(input))
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+
+	// Also include pending run proposals (session's own first, then any other pending run proposals in the account).
+	rows, err := tx.Query(ctx, `SELECT coalesce(p.repo, ''), coalesce(p.input, ''),
+		coalesce(CASE WHEN v.definition->'project'->>'mode' = 'fixed' THEN v.definition->'project'->>'directory' ELSE '' END, '')
+		FROM workflow_proposals p
+		LEFT JOIN workflows w ON w.id = p.workflow_id
+		LEFT JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
+		LEFT JOIN grimm_workflow_runs g ON g.proposal_id = p.id
+		WHERE p.account_id = $1 AND p.operation = 'run' AND p.status = 'pending' AND p.expires_at > $2
+		ORDER BY (g.session_id::text = $3) DESC NULLS LAST, p.created_at ASC, p.id ASC`, accountID, now, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var repo, input, fixedDir string
+		if err := rows.Scan(&repo, &input, &fixedDir); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		switch {
+		case repo != "":
+			addCandidate(repo)
+		case fixedDir != "":
+			addCandidate(fixedDir)
+		default:
+			addCandidate(extractInputRepoPrefix(input))
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return NormalizeRepoSpecs(raw)
+}
+
+func extractInputRepoPrefix(input string) string {
+	for _, line := range strings.Split(strings.TrimSpace(input), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if len(line) >= 5 && strings.EqualFold(line[:5], "repo:") {
+			rest := strings.TrimSpace(line[5:])
+			// Trim trailing parenthetical notes like "Repo: /path/org/repo (burst devbox)".
+			if idx := strings.IndexAny(rest, " \t("); idx > 0 {
+				rest = strings.TrimSpace(rest[:idx])
+			}
+			return rest
+		}
+		break
+	}
+	return ""
 }

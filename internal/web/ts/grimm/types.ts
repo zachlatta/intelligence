@@ -348,6 +348,7 @@ export interface DevboxProposal {
   devbox_host_name?: string;
   devbox_state?: string;
   devbox_error?: string;
+  repos?: { repo: string; directory?: string }[] | null;
 }
 
 export interface GrimmRunsAPI {

@@ -19,10 +19,15 @@ type fakeProposeCall struct {
 	account   int64
 	by        string
 	sessionID string
+	repos     []devbox.RepoSpec
 }
 
-func (f *fakeProposer) Propose(_ context.Context, accountID int64, by, sessionID string) (devbox.Proposal, error) {
-	f.calls = append(f.calls, fakeProposeCall{accountID, by, sessionID})
+func (f *fakeProposer) Propose(ctx context.Context, accountID int64, by, sessionID string) (devbox.Proposal, error) {
+	return f.ProposeWithOpts(ctx, accountID, by, sessionID, devbox.ProposeOpts{})
+}
+
+func (f *fakeProposer) ProposeWithOpts(_ context.Context, accountID int64, by, sessionID string, opts devbox.ProposeOpts) (devbox.Proposal, error) {
+	f.calls = append(f.calls, fakeProposeCall{accountID, by, sessionID, opts.Repos})
 	if f.err != nil {
 		return devbox.Proposal{}, f.err
 	}
@@ -40,6 +45,7 @@ func (f *fakeProposer) Propose(_ context.Context, accountID int64, by, sessionID
 		HardLifetimeMin: 360,
 		SpendCapUSD:     5,
 		TriggerReason:   "Proposed by grimm",
+		Repos:           opts.Repos,
 		ExpiresAt:       time.Date(2026, 12, 2, 15, 0, 0, 0, time.UTC),
 	}, nil
 }
@@ -93,7 +99,7 @@ func TestDevboxProposeIsManagerOnlyAndHumanApproves(t *testing.T) {
 	if err != nil {
 		t.Fatalf("propose: %q, %v", out, err)
 	}
-	if len(fake.calls) != 1 || fake.calls[0] != (fakeProposeCall{r.acct, "grimm", id}) {
+	if len(fake.calls) != 1 || fake.calls[0].account != r.acct || fake.calls[0].by != "grimm" || fake.calls[0].sessionID != id || len(fake.calls[0].repos) != 0 {
 		t.Fatalf("Propose calls = %+v, want one for account %d by grimm in session %s", fake.calls, r.acct, id)
 	}
 	for _, want := range []string{"6f1c2d3e-0000-4000-8000-000000000001", "hetzner-auction", "16 CPUs", "64 GB", "$0.25/h", "$1.00", "$5.00", "2026-12-02T15:00:00Z", "Approve"} {
@@ -138,4 +144,34 @@ func TestDevboxProposeUnconfiguredIsUnavailable(t *testing.T) {
 	r.readyAs("mgr")
 	_, err := r.as("mgr", Call{Verb: "devbox", Args: []string{"propose"}})
 	wantStatus(t, err, 503, "not configured")
+}
+
+func TestDevboxProposeWithReposPassesNormalizedSpecs(t *testing.T) {
+	t.Parallel()
+	c, err := ParseCLI([]string{"ctl", "devbox", "propose", "--repo", "acme/app:/w/app", "--repo", "acme/tools"}, nil)
+	if err != nil {
+		t.Fatalf("ParseCLI: %v", err)
+	}
+	if len(c.Repos) != 2 || c.Repos[0] != "acme/app:/w/app" || c.Repos[1] != "acme/tools" {
+		t.Fatalf("Repos = %+v", c.Repos)
+	}
+
+	r := newRig(t)
+	fake := &fakeProposer{}
+	r.s.Devbox = fake
+	r.readyAs("mgr")
+
+	out, err := r.as("mgr", c)
+	if err != nil {
+		t.Fatalf("propose with repos: %v", err)
+	}
+	if len(fake.calls) != 1 || len(fake.calls[0].repos) != 2 {
+		t.Fatalf("calls = %+v", fake.calls)
+	}
+	if fake.calls[0].repos[0].Repo != "acme/app" || fake.calls[0].repos[0].Directory != "/w/app" || fake.calls[0].repos[1].Repo != "acme/tools" {
+		t.Fatalf("normalized repos = %+v", fake.calls[0].repos)
+	}
+	if !strings.Contains(out, "acme/app (/w/app)") || !strings.Contains(out, "acme/tools") {
+		t.Fatalf("output missing repos:\n%s", out)
+	}
 }

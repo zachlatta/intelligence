@@ -243,3 +243,40 @@ func TestGrimmPlacesAutoRunsAndMovesQueuedRunsInPlace(t *testing.T) {
 		t.Fatalf("move of a started run: %v, want refused", err)
 	}
 }
+
+func TestWorkflowRequestRefusesUnreadyAndGoneDevboxes(t *testing.T) {
+	t.Parallel()
+	r, _, _, sid := hostRig(t)
+	ctx := t.Context()
+
+	// Ephemeral devbox still verifying readiness must be refused with its reason.
+	r.exec(`INSERT INTO host_keys (host, account_id, key_hash, created_at) VALUES ('burst-verifying', $1, 'hash-v', now())`, r.acct)
+	if err := r.reg.Record(ctx, hostclient.Report{Name: "burst-verifying", Version: "v", Paseo: hostclient.PaseoStatus{
+		Connected:  true,
+		Workspaces: []hostclient.Workspace{{ID: "ws-v", Name: "app", Kind: "worktree", Status: "running", Directory: "/w/app", ProjectRoot: "/w/app"}},
+	}}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	r.exec(`UPDATE hosts SET ephemeral = true, stream_id = gen_random_uuid(), last_seen = now() WHERE name = 'burst-verifying'`)
+	r.exec(`INSERT INTO devbox_instances (account_id, host_name, provider, hourly_usd, idle_timeout_min, hard_expires_at, spend_cap_usd, state, step, last_error)
+		VALUES ($1, 'burst-verifying', 'hetzner-auction', 0.25, 30, now() + interval '6 hours', 5, 'verifying', 'verify', 'providers: antigravity unavailable')`, r.acct)
+
+	_, _, _, err := requestCard(t, r, sid, Call{Host: "burst-verifying", Repo: "/w/app", Text: "Ship it"})
+	if err == nil || !strings.Contains(err.Error(), "not ready") || !strings.Contains(err.Error(), "antigravity unavailable") {
+		t.Fatalf("verifying devbox err = %v, want not ready with reason", err)
+	}
+
+	// Failed/gone devbox must be treated as unavailable/unknown (not selectable).
+	r.exec(`INSERT INTO host_keys (host, account_id, key_hash, created_at) VALUES ('burst-failed', $1, 'hash-f', now())`, r.acct)
+	if err := r.reg.Record(ctx, hostclient.Report{Name: "burst-failed", Version: "v"}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	r.exec(`UPDATE hosts SET ephemeral = true WHERE name = 'burst-failed'`)
+	r.exec(`INSERT INTO devbox_instances (account_id, host_name, provider, hourly_usd, idle_timeout_min, hard_expires_at, spend_cap_usd, state, step, last_error)
+		VALUES ($1, 'burst-failed', 'hetzner-auction', 0.25, 30, now() + interval '6 hours', 5, 'failed', 'order', 'boot failed')`, r.acct)
+
+	_, _, _, err = requestCard(t, r, sid, Call{Host: "burst-failed", Repo: "/w/app", Text: "Ship it"})
+	if err == nil || !strings.Contains(err.Error(), "no longer available (failed)") {
+		t.Fatalf("failed devbox err = %v, want no longer available (failed)", err)
+	}
+}

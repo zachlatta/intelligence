@@ -120,6 +120,17 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
 				return err
 			}
 		}
+		if rep.Identity != nil {
+			if _, err := tx.Exec(ctx, `UPDATE hosts SET
+				ssh_public_key = CASE WHEN $2 <> '' THEN $2 ELSE ssh_public_key END,
+				ssh_host_key = CASE WHEN $3 <> '' THEN $3 ELSE ssh_host_key END,
+				ssh_fingerprint = CASE WHEN $4 <> '' THEN $4 ELSE ssh_fingerprint END,
+				tailscale_ip = CASE WHEN $5 <> '' THEN $5 ELSE tailscale_ip END
+				WHERE name = $1`,
+				rep.Name, rep.Identity.SSHPublicKey, rep.Identity.SSHHostKey, rep.Identity.SSHFingerprint, rep.Identity.TailscaleIP); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.Exec(ctx, "DELETE FROM workspaces WHERE host = $1", rep.Name); err != nil { // and their agents
 			return err
 		}

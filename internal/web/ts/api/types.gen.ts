@@ -213,8 +213,28 @@ export interface SubmitRunSecretsRequest {
   approve?: boolean;
 }
 
+export interface DevboxRepoSpec {
+  repo: string;
+  directory?: string;
+}
+
+export interface DevboxReadinessCheck {
+  name: string;
+  ok: boolean;
+  detail?: string;
+  error?: string;
+}
+
+export interface DevboxReadinessReport {
+  ok: boolean;
+  checkedAt: string;
+  checks: DevboxReadinessCheck[];
+  summary?: string;
+}
+
 export interface ProposeDevboxRequest {
   sessionId?: string;
+  repos?: DevboxRepoSpec[];
 }
 
 export interface ProposeDevboxResponse {
@@ -229,6 +249,7 @@ export interface ProposeDevboxResponse {
   hardLifetimeMin: number;
   spendCapUsd: number;
   triggerReason: string;
+  repos?: DevboxRepoSpec[];
   expiresAt: string;
 }
 
@@ -236,6 +257,7 @@ export interface ApproveDevboxProposalRequest {
   idleTimeoutMin?: number | null;
   hardLifetimeMin?: number | null;
   spendCapUsd?: number | null;
+  repos?: DevboxRepoSpec[];
 }
 
 export interface ApproveDevboxProposalResponse {
@@ -249,6 +271,26 @@ export interface ApproveDevboxProposalResponse {
   idleTimeoutMin: number;
   hardLifetimeMin: number;
   spendCapUsd: number;
+}
+
+export interface AddDevboxRepoRequest {
+  repo: string;
+  directory?: string;
+}
+
+export interface AddDevboxRepoResponse {
+  devboxId: string;
+  hostName: string;
+  repo: string;
+  directory?: string;
+  repos: DevboxRepoSpec[];
+  commandId?: string;
+}
+
+export interface VerifyDevboxResponse {
+  devboxId: string;
+  hostName: string;
+  state: string;
 }
 
 export interface DevboxesPayload {
@@ -295,6 +337,12 @@ export interface DevboxView {
   mem_used_pct?: number | null;
   active_runs: number;
   burst_moves: number;
+  repos: DevboxRepoSpec[];
+  reported_repos: string[];
+  ssh_host_key: string;
+  ssh_fingerprint: string;
+  readiness_json?: DevboxReadinessReport | null;
+  readiness_checked_at?: string | null;
   events: DevboxEventView[];
   runs: DevboxRunView[];
   burst_runs: DevboxRunView[];

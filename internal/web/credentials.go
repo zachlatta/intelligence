@@ -108,7 +108,8 @@ func credentialsPage(cfg Config, v viewer) http.HandlerFunc {
 		rows, err = v.pool.Query(ctx, `SELECT h.name, coalesce(b.kind, ''), h.ephemeral, h.online, b.host IS NOT NULL AND b.enabled,
 				coalesce(b.providers, ARRAY[]::text[]), coalesce(b.lease_hours, 24)
 			FROM host_status h LEFT JOIN broker_lease_hosts b ON b.host = h.name
-			WHERE NOT h.ephemeral OR b.host IS NOT NULL
+			WHERE NOT h.archived AND coalesce(h.availability, 'offline') <> 'archived'
+			  AND (NOT h.ephemeral OR b.host IS NOT NULL)
 			ORDER BY h.name`)
 		if err != nil {
 			fail(err)

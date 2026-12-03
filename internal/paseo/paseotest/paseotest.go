@@ -53,9 +53,10 @@ type Daemon struct {
 	noSchedules bool              // every schedule request fails, as on a daemon without them
 	runOnce     map[string]waiter // run-once requests waiting for their run to end, by run id
 
-	catalog         []map[string]any // catalog.go
-	catalogSet      bool
-	statusProviders []any // catalog.go: the providers the status lists, once set
+	catalog          []map[string]any // catalog.go
+	catalogSet       bool
+	statusProviders  []any // catalog.go: the providers the status lists, once set
+	onRefreshCatalog func(providers []string)
 
 	diffs map[string]diff // diff.go, by checkout directory
 
@@ -103,6 +104,13 @@ func (f *Daemon) SetProjects(projects ...map[string]any) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.projects = projects
+}
+
+// OnRefreshCatalog registers a callback fired on refresh_providers_snapshot_request.
+func (f *Daemon) OnRefreshCatalog(fn func(providers []string)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.onRefreshCatalog = fn
 }
 
 type timeline struct {
@@ -327,6 +335,49 @@ func (f *Daemon) answer(c *websocket.Conn, msg map[string]any) {
 			return
 		}
 		f.write(c, session("project.list.response", map[string]any{"requestId": id, "projects": f.projects}))
+	case "project.add.request":
+		if msgErr := f.rpcErrors["project.add.request"]; msgErr != "" {
+			f.write(c, session("project.add.response", map[string]any{"requestId": id, "project": nil, "error": msgErr}))
+			return
+		}
+		cwd := str("cwd")
+		var existing map[string]any
+		for _, p := range f.projects {
+			if p["projectRootPath"] == cwd {
+				existing = p
+				break
+			}
+		}
+		if existing == nil {
+			f.nextID++
+			name := cwd
+			if i := strings.LastIndex(cwd, "/"); i >= 0 && i+1 < len(cwd) {
+				name = cwd[i+1:]
+			}
+			existing = map[string]any{
+				"projectId":          fmt.Sprintf("prj_%d", f.nextID),
+				"projectDisplayName": name,
+				"projectKind":        "git",
+				"projectRootPath":    cwd,
+			}
+			f.projects = append(f.projects, existing)
+		}
+		f.write(c, session("project.add.response", map[string]any{"requestId": id, "project": existing, "error": nil}))
+	case "refresh_providers_snapshot_request":
+		var provs []string
+		if raw, ok := msg["providers"].([]any); ok {
+			for _, v := range raw {
+				if s, ok := v.(string); ok {
+					provs = append(provs, s)
+				}
+			}
+		}
+		if fn := f.onRefreshCatalog; fn != nil {
+			f.mu.Unlock()
+			fn(provs)
+			f.mu.Lock()
+		}
+		f.write(c, session("refresh_providers_snapshot_response", map[string]any{"requestId": id, "acknowledged": true}))
 	case "daemon.get_status.request":
 		if f.statusErr != "" {
 			f.write(c, session("rpc_error", map[string]any{"requestId": id, "error": f.statusErr, "code": "boom"}))

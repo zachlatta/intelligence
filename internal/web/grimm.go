@@ -486,6 +486,8 @@ func grimmHosts(ctx context.Context, p *pgxpool.Pool) ([]grimmHost, error) {
 		FROM host_status h
 		LEFT JOIN hosts hs ON hs.name = h.name
 		WHERE NOT h.archived
+		  AND coalesce(h.availability, 'offline') <> 'archived'
+		  AND NOT (h.ephemeral AND coalesce(h.availability, 'offline') = 'provisioning')
 		ORDER BY coalesce(h.available, false) DESC, h.name`)
 	if err != nil {
 		return nil, err

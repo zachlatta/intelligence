@@ -58,6 +58,16 @@ func stream(a *app) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		devboxKeys, err := reg.AccountDevboxHostKeys(r.Context(), host, cfg.DevboxTailnetDomain)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		accountID, err := reg.AccountIDForHost(r.Context(), host)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			return
@@ -81,13 +91,13 @@ func stream(a *app) http.HandlerFunc {
 				log.Printf("stream %s: %v", host, err)
 			}
 		}()
-		if err := hostclient.WriteFrame(ctx, conn, hostclient.Frame{Type: hostclient.HelloFrame, Hello: &hostclient.Hello{Cursors: cursors, Hosts: hosts}}); err != nil {
+		if err := hostclient.WriteFrame(ctx, conn, hostclient.Frame{Type: hostclient.HelloFrame, Hello: &hostclient.Hello{Cursors: cursors, Hosts: hosts, DevboxHostKeys: devboxKeys}}); err != nil {
 			return
 		}
 		retryReport := make(chan struct{})
 		go func() {
 			defer cancel()
-			if err := sendCommands(ctx, cfg, reg, changes, conn, host, id, replaced, retryReport); err != nil && ctx.Err() == nil {
+			if err := sendCommands(ctx, cfg, reg, changes, conn, host, id, accountID, devboxKeys, replaced, retryReport); err != nil && ctx.Err() == nil {
 				log.Printf("stream %s: %v", host, err)
 			}
 		}()
@@ -244,9 +254,16 @@ func receive(ctx context.Context, a *app, host, streamID string, f hostclient.Fr
 // It pings, so a stream whose host went away ends, and it ends the stream once a newer one has
 // taken the host (replaced).
 func sendCommands(ctx context.Context, cfg Config, reg *fleet.Registry, changes *fleet.Changes, conn *websocket.Conn,
-	host, id string, replaced, retryReport <-chan struct{}) error {
+	host, id string, accountID int64, initialKeys []hostclient.KnownHost, replaced, retryReport <-chan struct{}) error {
 	queued, stop := changes.Subscribe(fleet.CommandsTopic(host))
 	defer stop()
+	var devboxChanged <-chan struct{}
+	if accountID > 0 {
+		var stopDevbox func()
+		devboxChanged, stopDevbox = changes.Subscribe(fleet.DevboxTopic(accountID))
+		defer stopDevbox()
+	}
+	lastKeysJSON, _ := json.Marshal(initialKeys)
 	ping := time.NewTicker(cfg.StreamPing)
 	defer ping.Stop()
 	options := fleet.ClaimOptions{StreamID: id, Replay: true}
@@ -267,6 +284,19 @@ func sendCommands(ctx context.Context, cfg Config, reg *fleet.Registry, changes 
 		case <-ctx.Done():
 			return nil
 		case <-queued:
+			continue
+		case <-devboxChanged:
+			keys, err := reg.AccountDevboxHostKeys(ctx, host, cfg.DevboxTailnetDomain)
+			if err != nil {
+				return err
+			}
+			raw, _ := json.Marshal(keys)
+			if string(raw) != string(lastKeysJSON) {
+				lastKeysJSON = raw
+				if err := hostclient.WriteFrame(ctx, conn, hostclient.Frame{Type: hostclient.DevboxHostKeysFrame, DevboxHostKeys: keys}); err != nil {
+					return err
+				}
+			}
 			continue
 		case <-retryReport:
 			retryReport = nil

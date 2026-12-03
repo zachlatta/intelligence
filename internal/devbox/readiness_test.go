@@ -1,0 +1,232 @@
+package devbox_test
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"github.com/zachlatta/intelligence/internal/devbox"
+	"github.com/zachlatta/intelligence/internal/hostclient"
+)
+
+func genPubKey(t *testing.T) string {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(spub)))
+}
+
+func TestReadinessGateBlocksUntilProvidersGitAndReposPass(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	fp := devbox.NewFakeProvider("hetzner_auction")
+	fp.Now = func() time.Time { return now }
+	fleetKey := genPubKey(t)
+	rec := &devbox.Reconciler{
+		DB:                f.d.Owner,
+		Providers:         map[string]devbox.Provider{"hetzner_auction": fp},
+		SSHAuthorizedKeys: []string{fleetKey},
+		Now:               func() time.Time { return now },
+	}
+	spec, err := fp.Quote(ctx, 64, 6, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, err := rec.Provision(ctx, f.accountID, "devbox-gate-1", spec, devbox.ProvisionOpts{
+		Repos: []devbox.RepoSpec{{Repo: "org/app", Directory: "/home/someone/dev/alias/app"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Host connects with Paseo online, but no repos reported and antigravity unavailable.
+	f.exec(`UPDATE hosts SET stream_id = gen_random_uuid(), last_seen = $2, connected = true,
+		providers = '[{"name":"claude","available":true,"models":[{"id":"claude-opus-5-5"}]},{"name":"antigravity","available":false}]'::jsonb
+		WHERE name = $1`, inst.HostName, now)
+
+	// Reconcile 1: moves provisioning -> verifying, queues devbox_ensure_repo (ssh already synced at provision).
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var state, step string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT state, step FROM devbox_instances WHERE id = $1`, inst.ID).Scan(&state, &step); err != nil {
+		t.Fatal(err)
+	}
+	if state != "verifying" || step != devbox.StepRepos {
+		t.Fatalf("after connect: state=%q step=%q, want verifying repos", state, step)
+	}
+	// host_status must report provisioning (not available) while verifying.
+	var avail bool
+	var availability string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT available, availability FROM host_status WHERE name = $1`, inst.HostName).Scan(&avail, &availability); err != nil {
+		t.Fatal(err)
+	}
+	if avail || availability != "provisioning" {
+		t.Fatalf("host_status while verifying: available=%v availability=%q, want false provisioning", avail, availability)
+	}
+
+	// Simulate devbox_ensure_repo succeeding and host reporting the project in hosts.projects.
+	var repoCmdID string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT id::text FROM commands WHERE host = $1 AND kind = $2`, inst.HostName, hostclient.DevboxEnsureRepoKind).Scan(&repoCmdID); err != nil {
+		t.Fatalf("expected devbox_ensure_repo command: %v", err)
+	}
+	f.exec(`UPDATE commands SET status = 'succeeded', finished_at = $2 WHERE id = $1`, repoCmdID, now)
+	f.exec(`UPDATE hosts SET projects = '[{"id":"p1","name":"app","kind":"git","directory":"/home/someone/dev/alias/app"}]'::jsonb WHERE name = $1`, inst.HostName)
+
+	// Reconcile 2: repo is now in host_repositories -> queues devbox_check_readiness.
+	now = now.Add(20 * time.Second)
+	f.exec(`UPDATE hosts SET last_seen = $2 WHERE name = $1`, inst.HostName, now)
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var chkCmdID string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT id::text FROM commands WHERE host = $1 AND kind = $2`, inst.HostName, hostclient.DevboxCheckReadinessKind).Scan(&chkCmdID); err != nil {
+		t.Fatalf("expected devbox_check_readiness command: %v", err)
+	}
+
+	// Simulate readiness command failing because antigravity is missing gemini-4-neon.
+	failRes, _ := json.Marshal(hostclient.CommandResult{
+		Readiness: &hostclient.ReadinessReport{
+			OK:        false,
+			CheckedAt: now,
+			Checks: []hostclient.ReadinessCheck{
+				{Name: "paseo", OK: true},
+				{Name: "providers", OK: false, Error: "antigravity missing required model gemini-4-neon"},
+				{Name: "repositories", OK: true},
+				{Name: "git", OK: true},
+			},
+			Summary: "providers: antigravity missing required model gemini-4-neon",
+		},
+	})
+	f.exec(`UPDATE commands SET status = 'succeeded', result = $2, finished_at = $3 WHERE id = $1`, chkCmdID, failRes, now)
+
+	// Reconcile 3: evaluates failure -> stays verifying, records readiness_json and last_error.
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var lastErr string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT state, last_error FROM devbox_instances WHERE id = $1`, inst.ID).Scan(&state, &lastErr); err != nil {
+		t.Fatal(err)
+	}
+	if state != "verifying" || !strings.Contains(lastErr, "gemini-4-neon") {
+		t.Fatalf("after failed check: state=%q last_error=%q", state, lastErr)
+	}
+
+	// Now fix antigravity on host and advance 35s -> queues a fresh readiness check.
+	now = now.Add(35 * time.Second)
+	f.exec(`UPDATE hosts SET last_seen = $2,
+		providers = '[{"name":"claude","available":true,"models":[{"id":"claude-opus-5-5"}]},{"name":"antigravity","available":true,"models":[{"id":"gemini-4-neon"}]}]'::jsonb
+		WHERE name = $1`, inst.HostName, now)
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var chkCmdID2 string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT id::text FROM commands WHERE host = $1 AND kind = $2 ORDER BY created_at DESC LIMIT 1`, inst.HostName, hostclient.DevboxCheckReadinessKind).Scan(&chkCmdID2); err != nil {
+		t.Fatal(err)
+	}
+	if chkCmdID2 == chkCmdID {
+		t.Fatal("expected a second readiness check command after 35s")
+	}
+	okRes, _ := json.Marshal(hostclient.CommandResult{
+		Readiness: &hostclient.ReadinessReport{
+			OK:        true,
+			CheckedAt: now,
+			Checks: []hostclient.ReadinessCheck{
+				{Name: "paseo", OK: true},
+				{Name: "providers", OK: true},
+				{Name: "repositories", OK: true},
+				{Name: "git", OK: true},
+			},
+		},
+	})
+	f.exec(`UPDATE commands SET status = 'succeeded', result = $2, finished_at = $3 WHERE id = $1`, chkCmdID2, okRes, now)
+
+	// Reconcile 4: all checks pass -> promotes to ready!
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var readyAt *time.Time
+	if err := f.d.Owner.QueryRow(ctx, `SELECT state, ready_at, last_error FROM devbox_instances WHERE id = $1`, inst.ID).Scan(&state, &readyAt, &lastErr); err != nil {
+		t.Fatal(err)
+	}
+	if state != "ready" || readyAt == nil || lastErr != "" {
+		t.Fatalf("after passing check: state=%q ready_at=%v last_error=%q", state, readyAt, lastErr)
+	}
+	if err := f.d.Owner.QueryRow(ctx, `SELECT available, availability FROM host_status WHERE name = $1`, inst.HostName).Scan(&avail, &availability); err != nil {
+		t.Fatal(err)
+	}
+	if !avail || availability != "available" {
+		t.Fatalf("host_status once ready: available=%v availability=%q, want true available", avail, availability)
+	}
+
+	// AddRepo on a running box appends to repos and queues devbox_ensure_repo.
+	addRes, err := rec.AddRepo(ctx, f.accountID, inst.HostName, devbox.RepoSpec{Repo: "org/extra", Directory: "/home/someone/dev/org/extra"})
+	if err != nil {
+		t.Fatalf("AddRepo: %v", err)
+	}
+	if addRes.CommandID == "" || len(addRes.Repos) != 2 {
+		t.Fatalf("AddRepo result = %+v, want commandId and 2 repos", addRes)
+	}
+}
+
+func TestDetectorDefaultReposFromQueuedRunsAndApprovalOverride(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := context.Background()
+	now := t0
+	fp := devbox.NewFakeProvider("hetzner_auction")
+	fp.Now = func() time.Time { return now }
+	rec := &devbox.Reconciler{DB: f.d.Owner, Providers: map[string]devbox.Provider{"hetzner_auction": fp}, Now: func() time.Time { return now }}
+	det := &devbox.Detector{DB: f.d.Owner, Reconciler: rec, Now: func() time.Time { return now }}
+
+	// Seed a queued run with requested_repo on primary host.
+	f.exec(`INSERT INTO hosts (name, last_seen, ephemeral) VALUES ('primary-1', $1, false)`, now)
+	var wfID string
+	if err := f.d.Owner.QueryRow(ctx, `INSERT INTO workflows (account_id, name, version, created_at, updated_at)
+		VALUES ($1, 'Factory Task', 1, $2, $2) RETURNING id::text`, f.accountID, now).Scan(&wfID); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`INSERT INTO workflow_versions (workflow_id, account_id, version, definition, created_at)
+		VALUES ($1, $2, 1, '{}'::jsonb, $3)`, wfID, f.accountID, now)
+	f.exec(`INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, requested_repo, created_at, updated_at)
+		VALUES ($1, $2, 1, 'primary-1', 'Fix bug', 'Repo: /home/someone/dev/org/service', 'queued', '/home/someone/dev/org/service', $3, $3)`,
+		f.accountID, wfID, now.Add(-15*time.Minute))
+
+	props, err := det.Detect(ctx)
+	if err != nil || len(props) != 1 {
+		t.Fatalf("Detect = %v, %v; want 1 proposal", len(props), err)
+	}
+	if len(props[0].Repos) != 1 || props[0].Repos[0].Repo != "org/service" || props[0].Repos[0].Directory != "/home/someone/dev/org/service" {
+		t.Fatalf("default proposal repos = %+v, want org/service at /home/someone/dev/org/service", props[0].Repos)
+	}
+
+	// Approve with overridden repo list.
+	override := []devbox.RepoSpec{{Repo: "owner/custom", Directory: "/home/someone/dev/alias/custom"}}
+	inst, err := det.ApproveProposal(ctx, f.accountID, props[0].ID, "tester", devbox.ApprovalOpts{Repos: override})
+	if err != nil {
+		t.Fatalf("ApproveProposal: %v", err)
+	}
+	det.Wait()
+	var rawRepos []byte
+	if err := f.d.Owner.QueryRow(ctx, `SELECT repos FROM devbox_instances WHERE id = $1`, inst.ID).Scan(&rawRepos); err != nil {
+		t.Fatal(err)
+	}
+	var gotRepos []devbox.RepoSpec
+	if err := json.Unmarshal(rawRepos, &gotRepos); err != nil || len(gotRepos) != 1 || gotRepos[0].Repo != "owner/custom" || gotRepos[0].Directory != "/home/someone/dev/alias/custom" {
+		t.Fatalf("instance repos = %s, want owner/custom at /home/someone/dev/alias/custom", rawRepos)
+	}
+}

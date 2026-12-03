@@ -27,6 +27,8 @@ function box(over: Partial<DevboxView>): DevboxView {
     wipe_verified_at: null, deleted_at: null, delete_reason: "", last_error: "", active: true, online: false,
     availability: "", host_draining: false, agents: 0, running_agents: 0, minute: null, cpus: 0, cpu_avg_pct: null,
     load1: null, mem_total: 0, mem_used_pct: null, active_runs: 0, burst_moves: 0,
+    repos: [], reported_repos: [], ssh_host_key: "", ssh_fingerprint: "",
+    readiness_json: null, readiness_checked_at: null,
     events: [
       { at: iso(-12), state: "provisioning", step: "", detail: "", error: "" },
       { at: iso(-12), state: "provisioning", step: "order", detail: "ordering a 64 GiB auction server", error: "" },
@@ -99,7 +101,7 @@ describe("hosts/devboxes.ts", () => {
     expect(text(".dbx-state")).toBe("bootstrapping");
     expect(text(".dbx-name")).toBe("devbox-20261202-a1b2c3");
     expect(stepStates("provision")).toEqual({
-      order: "done", robot_ready: "done", rescue: "done", install: "current", reboot: "todo", unlock: "todo", connect: "todo",
+      order: "done", robot_ready: "done", rescue: "done", install: "current", reboot: "todo", unlock: "todo", connect: "todo", repos: "todo", verify: "todo",
     });
     expect(section.querySelector('li[data-step="rescue"]')?.getAttribute("title")).toContain("server 2300101 delivered");
     expect(text('li[data-step="install"]')).toContain("Install");
@@ -121,7 +123,7 @@ describe("hosts/devboxes.ts", () => {
       burst_runs: [{ id: "run-1", title: "Fix the <flaky> test", status: "running", from_host: "primary-1" }],
     })]));
     expect(stepStates("provision")).toEqual({
-      order: "done", robot_ready: "done", rescue: "done", install: "done", reboot: "done", unlock: "done", connect: "done",
+      order: "done", robot_ready: "done", rescue: "done", install: "done", reboot: "done", unlock: "done", connect: "done", repos: "done", verify: "done",
     });
     expect(text(".dbx-metrics")).toContain("CPU 38%");
     expect(text(".dbx-metrics")).toContain("MEM 25% of 64.0 GB");
@@ -195,6 +197,59 @@ describe("hosts/devboxes.ts", () => {
     now += 61000;
     ctl!.tick();
     expect(text(".dbx-idle")).toBe("idle 11m · tears down in 48m");
+  });
+
+  test("shows readiness checks, SSH fingerprint, repos, and posts add-repo and verify", async () => {
+    const calls: Array<{ url: string; method: string; body: string }> = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      calls.push({ url: String(url), method: String(init?.method || "GET"), body: String(init?.body || "") });
+      if (String(url).endsWith("/repos")) {
+        return new Response(JSON.stringify({ devboxId: "11111111-0000-4000-8000-000000000001", hostName: "devbox-20261202-a1b2c3", repo: "acme/tools", repos: [{ repo: "acme/tools" }], commandId: "cmd-1" }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ devboxId: "11111111-0000-4000-8000-000000000001", hostName: "devbox-20261202-a1b2c3", state: "verifying" }), { status: 200 });
+    }) as typeof fetch;
+    try {
+      stream().emit("devboxes", payload([box({
+        state: "verifying", step: "verify", ssh_fingerprint: "SHA256:testfp",
+        repos: [{ repo: "acme/app", directory: "/w/app" }],
+        reported_repos: ["/w/app"],
+        readiness_checked_at: iso(-1),
+        readiness_json: {
+          ok: false,
+          checkedAt: iso(-1),
+          checks: [
+            { name: "paseo", ok: true, detail: "connected" },
+            { name: "providers", ok: false, error: "antigravity unavailable" },
+            { name: "repositories", ok: true, detail: "/w/app" },
+            { name: "git", ok: true, detail: "fetch and push ok" },
+          ],
+        },
+      })]));
+      expect(text(".dbx-state")).toBe("verifying");
+      expect(stepStates("provision").verify).toBe("current");
+      expect(text(".dbx-ssh")).toContain("SHA256:testfp");
+      expect(text(".dbx-readiness")).toContain("antigravity unavailable");
+      expect(section.querySelectorAll('.dbx-check[data-ok="true"]')).toHaveLength(3);
+      expect(section.querySelectorAll('.dbx-check[data-ok="false"]')).toHaveLength(1);
+      expect(text(".dbx-repos")).toContain("acme/app (/w/app)");
+
+      const repoInput = section.querySelector<HTMLInputElement>('form.dbx-add-repo input[name="repo"]')!;
+      const dirInput = section.querySelector<HTMLInputElement>('form.dbx-add-repo input[name="directory"]')!;
+      repoInput.value = "acme/tools";
+      dirInput.value = "/w/tools";
+      section.querySelector<HTMLFormElement>("form.dbx-add-repo")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 10));
+      expect(calls[0]!.url).toBe("/api/devboxes/11111111-0000-4000-8000-000000000001/repos");
+      expect(JSON.parse(calls[0]!.body)).toEqual({ repo: "acme/tools", directory: "/w/tools" });
+      expect(text(".dbx-repo-msg")).toContain("Queued clone for acme/tools");
+
+      section.querySelector<HTMLButtonElement>(".dbx-verify-btn")!.click();
+      await new Promise((r) => setTimeout(r, 10));
+      expect(calls[1]!.url).toBe("/api/devboxes/11111111-0000-4000-8000-000000000001/verify");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 
   test("durationText", () => {

@@ -4,6 +4,7 @@
 // provisioning step, an hourly accrual, a resource report from a box, or a run starting or ending.
 // Between events a one-second timer only moves the countdowns; nothing here polls.
 
+import { addDevboxRepo, verifyDevbox } from "../api/grimm";
 import { openSSEStream, type SSEStream } from "../api/sse";
 import type { DevboxesPayload, DevboxesSSEEventMap, DevboxEventView, DevboxView } from "../api/types.gen";
 import { esc } from "../grimm/dom";
@@ -32,6 +33,8 @@ const PROVISION: readonly [string, string][] = [
   ["reboot", "Reboot"],
   ["unlock", "Unlock"],
   ["connect", "Connect"],
+  ["repos", "Repos"],
+  ["verify", "Verify"],
 ];
 const TEARDOWN: readonly [string, string][] = [
   ["draining", "Draining"],
@@ -39,7 +42,7 @@ const TEARDOWN: readonly [string, string][] = [
   ["deleting", "Deleting"],
   ["deleted", "Deleted"],
 ];
-const PROVISIONING = new Set(["provisioning", "bootstrapping"]);
+const PROVISIONING = new Set(["provisioning", "bootstrapping", "verifying"]);
 const TEARING_DOWN = new Set(["draining", "wiping", "deleting", "deleted"]);
 
 /** A duration as the section shows it: 45s, 12m, 1h 05m, 1d 2h. Negative is 0s. */
@@ -203,6 +206,57 @@ function reasonHTML(b: DevboxView): string {
   return `<span class="dbx-reason">teardown: ${esc(words(b.delete_reason) + wiped)}</span>`;
 }
 
+function readinessHTML(b: DevboxView): string {
+  const report = b.readiness_json;
+  const canVerify = b.active && (b.state === "verifying" || b.state === "ready" || b.state === "draining");
+  if (!report && !canVerify) return "";
+  const checks = report?.checks ?? [];
+  const items = checks.map((c) => {
+    const status = c.ok ? "ok" : "fail";
+    const info = c.error || c.detail || (c.ok ? "ok" : "failed");
+    return `<li class="dbx-check" data-ok="${c.ok ? "true" : "false"}" title="${esc(info)}">` +
+      `<span class="dbx-check-mark" aria-hidden="true">${c.ok ? "✓" : "✕"}</span>` +
+      `<b>${esc(c.name)}</b>` +
+      `<span class="dbx-check-detail">${esc(status === "ok" && !c.detail ? "ok" : info)}</span></li>`;
+  });
+  const checkedAt = t(b.readiness_checked_at);
+  const age = checkedAt === null ? "" : ` <span class="meta">${live("", checkedAt, "since", "checked {} ago")}</span>`;
+  const btn = canVerify ? `<button type="button" class="dbx-verify-btn" data-devbox-id="${esc(b.id)}">Re-check readiness</button>` : "";
+  const heading = `<div class="dbx-subhead"><span>Readiness${age}</span>${btn}</div>`;
+  const list = items.length ? `<ul class="dbx-checks">${items.join("")}</ul>` : `<p class="meta">Waiting for first readiness check…</p>`;
+  return `<div class="dbx-readiness">${heading}${list}</div>`;
+}
+
+function sshHTML(b: DevboxView): string {
+  if (!b.ssh_fingerprint) return "";
+  return `<p class="dbx-ssh"><span class="meta">SSH host key</span> <code>${esc(b.ssh_fingerprint)}</code></p>`;
+}
+
+function reposHTML(b: DevboxView): string {
+  const requested = Array.isArray(b.repos) ? b.repos : [];
+  const reported = Array.isArray(b.reported_repos) ? b.reported_repos : [];
+  const canAdd = b.active && b.state !== "wiping" && b.state !== "deleting";
+  if (requested.length === 0 && reported.length === 0 && !canAdd) return "";
+  const reqBadges = requested.map((r) => {
+    const label = r.directory ? `${r.repo} (${r.directory})` : r.repo;
+    return `<li class="dbx-repo-item"><code>${esc(label)}</code></li>`;
+  });
+  const repBadges = reported.map((dir) => `<li class="dbx-repo-item is-reported"><code>${esc(dir)}</code></li>`);
+  const listHTML = [
+    reqBadges.length ? `<div class="dbx-repo-group"><span class="meta">Requested:</span><ul class="dbx-repo-list">${reqBadges.join("")}</ul></div>` : "",
+    repBadges.length ? `<div class="dbx-repo-group"><span class="meta">Reported:</span><ul class="dbx-repo-list">${repBadges.join("")}</ul></div>` : "",
+  ].filter(Boolean).join("");
+  const formHTML = canAdd
+    ? `<form class="dbx-add-repo" data-devbox-id="${esc(b.id)}">` +
+      `<input type="text" name="repo" placeholder="owner/repo" aria-label="Repository to clone" required>` +
+      `<input type="text" name="directory" placeholder="optional /path" aria-label="Target directory (optional)">` +
+      `<button type="submit">Add repo</button>` +
+      `<span class="dbx-repo-msg" role="status"></span>` +
+      `</form>`
+    : "";
+  return `<div class="dbx-repos">${listHTML}${formHTML}</div>`;
+}
+
 function historyHTML(b: DevboxView): string {
   if (b.events.length === 0) return "";
   const rows = [...b.events].reverse().map((e) => {
@@ -222,6 +276,7 @@ export function boxHTML(b: DevboxView): string {
     `<div class="dbx-head"><span class="dbx-state" data-state="${esc(b.state)}">${esc(b.state)}</span>${hostLink}` +
     `<span class="meta">${esc(words(b.provider))}</span>${ageHTML(b)}${reasonHTML(b)}</div>` +
     stepsHTML("provision", PROVISION, provisionStatus(b), b.events) + teardown + nowHTML(b) + err +
+    readinessHTML(b) + sshHTML(b) + reposHTML(b) +
     metricsHTML(b) + workHTML(b) + timersHTML(b) + costHTML(b) + historyHTML(b) +
     `</article>`;
 }
@@ -236,7 +291,101 @@ export function mountDevboxes(section: HTMLElement, opts: DevboxesOptions = {}):
   const list = section.querySelector<HTMLElement>("[data-dbx-list]") ?? section;
   const month = section.querySelector<HTMLElement>("[data-dbx-month]");
 
+  const repoDrafts = new Map<string, { repo: string; directory: string; msg?: string; err?: boolean }>();
+
+  const captureDrafts = (): void => {
+    for (const form of list.querySelectorAll<HTMLFormElement>("form.dbx-add-repo")) {
+      const id = form.dataset.devboxId;
+      if (!id) continue;
+      const repo = form.querySelector<HTMLInputElement>('input[name="repo"]')?.value ?? "";
+      const directory = form.querySelector<HTMLInputElement>('input[name="directory"]')?.value ?? "";
+      const prev = repoDrafts.get(id);
+      if (repo || directory || prev?.msg) {
+        repoDrafts.set(id, { repo, directory, msg: prev?.msg, err: prev?.err });
+      }
+    }
+  };
+
+  const restoreDrafts = (): void => {
+    for (const form of list.querySelectorAll<HTMLFormElement>("form.dbx-add-repo")) {
+      const id = form.dataset.devboxId;
+      if (!id) continue;
+      const d = repoDrafts.get(id);
+      if (!d) continue;
+      const repoIn = form.querySelector<HTMLInputElement>('input[name="repo"]');
+      const dirIn = form.querySelector<HTMLInputElement>('input[name="directory"]');
+      const msgEl = form.querySelector<HTMLElement>(".dbx-repo-msg");
+      if (repoIn) repoIn.value = d.repo;
+      if (dirIn) dirIn.value = d.directory;
+      if (msgEl && d.msg) {
+        msgEl.textContent = d.msg;
+        msgEl.classList.toggle("is-err", Boolean(d.err));
+      }
+    }
+  };
+
+  const onSubmit = async (ev: Event): Promise<void> => {
+    const form = (ev.target as HTMLElement | null)?.closest<HTMLFormElement>("form.dbx-add-repo");
+    if (!form) return;
+    ev.preventDefault();
+    const id = form.dataset.devboxId ?? "";
+    const repoIn = form.querySelector<HTMLInputElement>('input[name="repo"]');
+    const dirIn = form.querySelector<HTMLInputElement>('input[name="directory"]');
+    const btn = form.querySelector<HTMLButtonElement>('button[type="submit"]');
+    const msgEl = form.querySelector<HTMLElement>(".dbx-repo-msg");
+    const repo = (repoIn?.value ?? "").trim();
+    const directory = (dirIn?.value ?? "").trim();
+    if (!id || !repo) return;
+    if (btn) btn.disabled = true;
+    if (msgEl) {
+      msgEl.textContent = "Adding…";
+      msgEl.classList.remove("is-err");
+    }
+    try {
+      const resp = await addDevboxRepo(id, directory ? { repo, directory } : { repo });
+      const msg = resp.commandId ? `Queued clone for ${resp.repo}` : `Added ${resp.repo}`;
+      repoDrafts.set(id, { repo: "", directory: "", msg, err: false });
+      if (repoIn) repoIn.value = "";
+      if (dirIn) dirIn.value = "";
+      if (msgEl) {
+        msgEl.textContent = msg;
+        msgEl.classList.remove("is-err");
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      repoDrafts.set(id, { repo, directory, msg, err: true });
+      if (msgEl) {
+        msgEl.textContent = msg;
+        msgEl.classList.add("is-err");
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  };
+
+  const onClick = async (ev: Event): Promise<void> => {
+    const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>("button.dbx-verify-btn");
+    if (!btn) return;
+    const id = btn.dataset.devboxId ?? "";
+    if (!id) return;
+    btn.disabled = true;
+    const orig = btn.textContent ?? "Re-check readiness";
+    btn.textContent = "Checking…";
+    try {
+      await verifyDevbox(id);
+    } catch (err) {
+      btn.title = err instanceof Error ? err.message : String(err);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  };
+
+  list.addEventListener("submit", onSubmit);
+  list.addEventListener("click", onClick);
+
   const update = (p: DevboxesPayload): void => {
+    captureDrafts();
     const boxes = Array.isArray(p.boxes) ? p.boxes : [];
     section.hidden = !p.configured && boxes.length === 0;
     if (month) {
@@ -251,6 +400,7 @@ export function mountDevboxes(section: HTMLElement, opts: DevboxesOptions = {}):
     for (const d of list.querySelectorAll<HTMLDetailsElement>("details[data-history]")) {
       if (open.has(d.dataset.history)) d.open = true;
     }
+    restoreDrafts();
     fillLive(list, n);
   };
   const tick = (): void => fillLive(list, now());
@@ -265,6 +415,8 @@ export function mountDevboxes(section: HTMLElement, opts: DevboxesOptions = {}):
     tick,
     stop: () => {
       clearInterval(timer);
+      list.removeEventListener("submit", onSubmit);
+      list.removeEventListener("click", onClick);
       stream?.close();
       stream = null;
     },

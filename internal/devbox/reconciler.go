@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -78,6 +79,7 @@ type ProvisionOpts struct {
 	IdleTimeout  time.Duration // default DefaultIdleTimeout (1 h)
 	HardLifetime time.Duration // default DefaultHardLifetime (8 h)
 	SpendCapUSD  float64       // default DefaultBoxSpendCapUSD ($2.50)
+	Repos        []RepoSpec    // repositories to clone and register before ready
 }
 
 // Instance is a provisioned devbox row returned by Provision.
@@ -116,7 +118,10 @@ type Reconciler struct {
 	// HeaderWipeWait bounds HostHeaderWipe: how long the box's host client has to run
 	// devbox_header_wipe; default DefaultHeaderWipeWait (2 min).
 	HeaderWipeWait time.Duration
-	Now            func() time.Time
+	// SSHAuthorizedKeys are extra OpenSSH public keys authorized on every provisioned/verified
+	// devbox in addition to fleet hosts' reported ssh_public_key values.
+	SSHAuthorizedKeys []string
+	Now               func() time.Time
 
 	mu              sync.Mutex
 	lastOrphanSweep time.Time
@@ -347,8 +352,17 @@ func (r *Reconciler) reserve(ctx context.Context, accountID int64, hostName stri
 	clear(keyBytes[:])
 	keyHash := sha256.Sum256([]byte(hostKey))
 
+	normRepos, err := NormalizeRepoSpecs(opts.Repos)
+	if err != nil {
+		return Instance{}, createJob{}, err
+	}
+	reposJSON, err := json.Marshal(normRepos)
+	if err != nil {
+		return Instance{}, createJob{}, err
+	}
+
 	var inst Instance
-	err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
+	err = pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
 		// Re-check monthly budget under advisory lock to serialize concurrent provisions.
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, LockKey); err != nil {
 			return err
@@ -383,11 +397,11 @@ func (r *Reconciler) reserve(ctx context.Context, accountID int64, hostName stri
 		}
 		return tx.QueryRow(ctx, `INSERT INTO devbox_instances
 			(account_id, proposal_id, host_name, provider, hourly_usd, monthly_usd, state, created_at,
-			 idle_timeout_min, hard_expires_at, spend_cap_usd, accrued_usd)
-			VALUES ($1, $2, $3, $4, $5, $6, 'provisioning', $7, $8, $9, $10, $11)
+			 idle_timeout_min, hard_expires_at, spend_cap_usd, accrued_usd, repos)
+			VALUES ($1, $2, $3, $4, $5, $6, 'provisioning', $7, $8, $9, $10, $11, $12)
 			RETURNING id, account_id, host_name, provider, hourly_usd, monthly_usd, state, created_at, hard_expires_at, spend_cap_usd`,
 			accountID, propID, hostName, spec.Provider, spec.HourlyUSD, spec.MonthlyUSD, now,
-			int(idle/time.Minute), hardExpires, spendCap, initialAccrued).
+			int(idle/time.Minute), hardExpires, spendCap, initialAccrued, reposJSON).
 			Scan(&inst.ID, &inst.AccountID, &inst.HostName, &inst.Provider, &inst.HourlyUSD, &inst.MonthlyUSD,
 				&inst.State, &inst.CreatedAt, &inst.HardExpiresAt, &inst.SpendCapUSD)
 	})
@@ -411,16 +425,24 @@ func (r *Reconciler) create(ctx context.Context, inst Instance, job createJob) (
 	if err != nil {
 		err = fmt.Errorf("the account's devbox device ids: %w", err)
 	}
+	var authKeys []string
+	if err == nil {
+		authKeys, err = r.fleetAuthorizedKeys(cctx, inst.AccountID)
+		if err != nil {
+			err = fmt.Errorf("fleet ssh authorized keys: %w", err)
+		}
+	}
 	var ref InstanceRef
 	if err == nil {
 		ref, err = r.createAt(cctx, prov, inst, CreateReq{
-			DevboxID:      inst.ID,
-			HostName:      hostName,
-			Spec:          spec,
-			HardExpiresAt: hardExpires,
-			SpendCapUSD:   spendCap,
-			HostKey:       hostKey,
-			DeviceIDs:     ids,
+			DevboxID:          inst.ID,
+			HostName:          hostName,
+			Spec:              spec,
+			HardExpiresAt:     hardExpires,
+			SpendCapUSD:       spendCap,
+			HostKey:           hostKey,
+			DeviceIDs:         ids,
+			SSHAuthorizedKeys: authKeys,
 		})
 	}
 	if err != nil {
@@ -432,8 +454,14 @@ func (r *Reconciler) create(ctx context.Context, inst Instance, job createJob) (
 		}
 		return Instance{}, err
 	}
-	if _, err := r.DB.Exec(ctx, `UPDATE devbox_instances SET provider_instance_id = $2, provider_ip = $3 WHERE id = $1`,
-		inst.ID, ref.ProviderInstanceID, ref.IP); err != nil {
+	if _, err := r.DB.Exec(ctx, `UPDATE devbox_instances
+		SET provider_instance_id = $2,
+		    provider_ip = $3,
+		    ssh_host_key = CASE WHEN $4 <> '' THEN $4 ELSE ssh_host_key END,
+		    ssh_fingerprint = CASE WHEN $5 <> '' THEN $5 ELSE ssh_fingerprint END,
+		    ssh_authorized_keys_synced_at = CASE WHEN $6 THEN coalesce(ssh_authorized_keys_synced_at, $7) ELSE ssh_authorized_keys_synced_at END
+		WHERE id = $1`,
+		inst.ID, ref.ProviderInstanceID, ref.IP, ref.SSHHostKey, ref.SSHFingerprint, len(authKeys) > 0, r.now()); err != nil {
 		return Instance{}, err
 	}
 	inst.ProviderInstanceID = ref.ProviderInstanceID
@@ -459,6 +487,17 @@ func (r *Reconciler) createAt(ctx context.Context, prov Provider, inst Instance,
 			return fmt.Errorf("devbox %s is no longer provisioning", inst.ID)
 		}
 		return nil
+	}
+	req.OnInstalled = func(ctx context.Context, sshHostKey, sshFingerprint string) {
+		if sshHostKey == "" {
+			return
+		}
+		if _, err := r.DB.Exec(ctx, `UPDATE devbox_instances
+			SET ssh_host_key = $2, ssh_fingerprint = $3
+			WHERE id = $1 AND state IN ('provisioning', 'bootstrapping', 'verifying', 'ready')`,
+			inst.ID, sshHostKey, sshFingerprint); err != nil && ctx.Err() == nil {
+			log.Printf("devbox: recording ssh host key of %s: %v", inst.HostName, err)
+		}
 	}
 	return prov.Create(ctx, req)
 }
@@ -574,6 +613,11 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 		}
 	}
 
+	// Phase 1.5: automatic readiness verification (SSH trust sync, requested repo clones, readiness checks).
+	if err := r.processVerifications(ctx, now); err != nil {
+		return err
+	}
+
 	// Phase 2: restart-safe teardown (wiping -> deleting -> deleted), each wipe in its own job.
 	if err := r.processTeardowns(ctx, now); err != nil {
 		return err
@@ -603,8 +647,8 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 
 	// Load all non-terminal instances.
 	rows, err := tx.Query(ctx, `SELECT id, account_id, host_name, provider, provider_instance_id,
-		hourly_usd, monthly_usd, state, created_at, idle_since, idle_timeout_min,
-		hard_expires_at, spend_cap_usd, hard_cap_warned_at
+		hourly_usd, monthly_usd, state, created_at, ready_at, idle_since, idle_timeout_min,
+		hard_expires_at, spend_cap_usd, hard_cap_warned_at, jsonb_array_length(repos)
 		FROM devbox_instances
 		WHERE state NOT IN ('deleted', 'failed')
 		ORDER BY created_at`)
@@ -621,17 +665,19 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 		monthlyUSD         float64
 		state              string
 		createdAt          time.Time
+		readyAt            *time.Time
 		idleSince          *time.Time
 		idleTimeoutMin     int
 		hardExpiresAt      time.Time
 		spendCapUSD        float64
 		hardCapWarnedAt    *time.Time
+		repoCount          int
 	}
 	instances, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (instRow, error) {
 		var v instRow
 		err := row.Scan(&v.id, &v.accountID, &v.hostName, &v.provider, &v.providerInstanceID,
-			&v.hourlyUSD, &v.monthlyUSD, &v.state, &v.createdAt, &v.idleSince, &v.idleTimeoutMin,
-			&v.hardExpiresAt, &v.spendCapUSD, &v.hardCapWarnedAt)
+			&v.hourlyUSD, &v.monthlyUSD, &v.state, &v.createdAt, &v.readyAt, &v.idleSince, &v.idleTimeoutMin,
+			&v.hardExpiresAt, &v.spendCapUSD, &v.hardCapWarnedAt, &v.repoCount)
 		return v, err
 	})
 	if err != nil {
@@ -650,7 +696,9 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 			continue
 		}
 
-		// Provisioning / bootstrapping: promote to ready once the host connects, or cancel on timeout.
+		// Provisioning / bootstrapping: once the host connects, enable broker leases immediately
+		// and enter 'verifying' so the automatic readiness gate (providers, git, repos) runs
+		// before the box can be marked 'ready'.
 		if inst.state == "provisioning" || inst.state == "bootstrapping" {
 			var connected bool
 			if err := tx.QueryRow(ctx, `SELECT EXISTS (
@@ -660,19 +708,51 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 				return nil, nil, err
 			}
 			if connected {
+				nextStep := StepVerify
+				if inst.repoCount > 0 {
+					nextStep = StepRepos
+				}
 				if _, err := tx.Exec(ctx, `UPDATE devbox_instances
-					SET state = 'ready', ready_at = coalesce(ready_at, $2), last_active_at = $2
-					WHERE id = $1`, inst.id, now); err != nil {
+					SET state = 'verifying', step = $2, step_at = $3
+					WHERE id = $1`, inst.id, nextStep, now); err != nil {
 					return nil, nil, err
 				}
-				// the broker leases a ready box every provider's logins on its own; its first lease
-				// sync (within a minute) writes them into its RAM directory
+				// Enable broker credential leasing immediately so the box receives provider tokens
+				// and RAM-backed git credentials before readiness checks run.
 				if err := subbroker.EnableDevboxTx(ctx, tx, inst.accountID, inst.hostName, now); err != nil {
 					return nil, nil, err
 				}
 				continue
 			}
 			if now.Sub(inst.createdAt) >= ProvisionTimeout(inst.provider) {
+				if _, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "provision_failed", false, now); err != nil {
+					return nil, nil, err
+				}
+			}
+			continue
+		}
+
+		// Verifying: readiness gate runs in Phase 1.5; enforce initial provisioning timeout (for boxes
+		// that have never reached ready) plus spend/hard caps so an unready box cannot burn money.
+		if inst.state == "verifying" {
+			if accrued >= inst.spendCapUSD {
+				ended, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "spend_cap", true, now)
+				if err != nil {
+					return nil, nil, err
+				}
+				runsToEnd = append(runsToEnd, ended...)
+				continue
+			}
+			teardownAt := inst.hardExpiresAt.Add(-r.wipeBudget(r.Providers[inst.provider]))
+			if !now.Before(teardownAt) {
+				ended, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "hard_lifetime", true, now)
+				if err != nil {
+					return nil, nil, err
+				}
+				runsToEnd = append(runsToEnd, ended...)
+				continue
+			}
+			if inst.readyAt == nil && now.Sub(inst.createdAt) >= ProvisionTimeout(inst.provider) {
 				if _, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "provision_failed", false, now); err != nil {
 					return nil, nil, err
 				}
@@ -943,7 +1023,7 @@ func (r *Reconciler) markDeleted(ctx context.Context, id, hostName string, now t
 		if _, err := subbroker.RevokeHostTx(ctx, tx, hostName, "teardown", now); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE hosts SET draining = true WHERE name = $1`, hostName); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE hosts SET draining = true, archived_at = coalesce(archived_at, $2) WHERE name = $1`, hostName, now); err != nil {
 			return err
 		}
 		tag, err := tx.Exec(ctx, `UPDATE devbox_instances

@@ -1165,8 +1165,11 @@ func TestRobotCreateReportsTheServerBeforeInstallingAndCancelsIfThatFails(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(got, []devbox.InstanceRef{ref}) {
-		t.Errorf("OnOrdered got %v, want [%v]", got, ref)
+	if len(got) != 1 || got[0].ProviderInstanceID != ref.ProviderInstanceID || got[0].IP != ref.IP {
+		t.Errorf("OnOrdered got %v, want provider/ip matching %v", got, ref)
+	}
+	if !strings.HasPrefix(ref.SSHHostKey, "ssh-ed25519 ") || !strings.HasPrefix(ref.SSHFingerprint, "SHA256:") {
+		t.Errorf("Create did not record SSH host key and fingerprint: %+v", ref)
 	}
 
 	box2 := newFakeBox(t)

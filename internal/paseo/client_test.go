@@ -467,3 +467,29 @@ func TestRequestsGivenUpOnWhileTheDaemonIsSlowLeaveTheConnectionUp(t *testing.T)
 	default:
 	}
 }
+
+func TestAddProjectAndRefreshProviderCatalog(t *testing.T) {
+	t.Parallel()
+	f := paseotest.New(t, token)
+	var refreshed []string
+	f.OnRefreshCatalog(func(provs []string) { refreshed = append(refreshed, provs...) })
+	c := dial(t, f)
+
+	p, err := c.AddProject(ctx5(t), "/home/someone/dev/org/app")
+	if err != nil {
+		t.Fatalf("AddProject: %v", err)
+	}
+	if p.Directory != "/home/someone/dev/org/app" || p.Name != "app" || p.Kind != "git" || p.ID == "" {
+		t.Fatalf("project = %+v", p)
+	}
+	list, err := c.Projects(ctx5(t))
+	if err != nil || len(list) != 1 || list[0].Directory != "/home/someone/dev/org/app" {
+		t.Fatalf("Projects = %+v, %v", list, err)
+	}
+	if err := c.RefreshProviderCatalog(ctx5(t), []string{"claude", "antigravity"}); err != nil {
+		t.Fatalf("RefreshProviderCatalog: %v", err)
+	}
+	if strings.Join(refreshed, ",") != "claude,antigravity" {
+		t.Fatalf("refreshed = %v", refreshed)
+	}
+}

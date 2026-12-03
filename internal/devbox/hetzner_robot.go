@@ -642,6 +642,8 @@ type installOutput struct {
 	OK              bool   `json:"ok"`
 	ImageSHA256     string `json:"image_sha256"`
 	DropbearHostKey string `json:"dropbear_host_key"`
+	SSHHostKey      string `json:"ssh_host_key"`
+	SSHFingerprint  string `json:"ssh_fingerprint"`
 }
 
 // Create orders the server (with the race guard), names it after the host, installs the image on
@@ -697,7 +699,10 @@ func (p *RobotProvider) Create(ctx context.Context, req CreateReq) (InstanceRef,
 		}
 	}
 	if err == nil {
-		err = p.provision(ctx, req, d, signer, keyFP)
+		var sshHostKey, sshFP string
+		sshHostKey, sshFP, err = p.provision(ctx, req, d, signer, keyFP)
+		ref.SSHHostKey = sshHostKey
+		ref.SSHFingerprint = sshFP
 	}
 	if err != nil {
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
@@ -714,31 +719,31 @@ var dnsLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
 func validHostName(s string) bool { return dnsLabel.MatchString(s) }
 
-func (p *RobotProvider) provision(ctx context.Context, req CreateReq, d delivered, signer ssh.Signer, keyFP string) error {
+func (p *RobotProvider) provision(ctx context.Context, req CreateReq, d delivered, signer ssh.Signer, keyFP string) (string, string, error) {
 	number, ip := d.number, d.ip
 	if err := p.Robot.SetServerName(ctx, number, req.HostName); err != nil {
-		return err
+		return "", "", err
 	}
 	var overlay []byte
 	if p.Overlay != nil {
 		files, err := p.Overlay(ctx, req)
 		if err != nil {
-			return fmt.Errorf("overlay: %w", err)
+			return "", "", fmt.Errorf("overlay: %w", err)
 		}
 		if len(files) > 0 {
 			if overlay, err = overlayTar(files); err != nil {
-				return err
+				return "", "", err
 			}
 			defer clear(overlay)
 		}
 	}
 	imageURL, err := p.Image.Store.PresignGet(p.Image.Key, orDefault(p.Image.URLTTL, time.Hour))
 	if err != nil {
-		return err
+		return "", "", err
 	}
 	unlockSigner, unlockPub, err := newEd25519()
 	if err != nil {
-		return err
+		return "", "", err
 	}
 
 	// The LUKS passphrase: 64 hex characters of 32 random bytes, zeroed on every path out.
@@ -747,7 +752,7 @@ func (p *RobotProvider) provision(ctx context.Context, req CreateReq, d delivere
 	line := make([]byte, 65)
 	defer func() { clear(raw); clear(pass); clear(line) }()
 	if _, err := rand.Read(raw); err != nil {
-		return err
+		return "", "", err
 	}
 	hex.Encode(pass, raw)
 	clear(raw)
@@ -757,16 +762,16 @@ func (p *RobotProvider) provision(ctx context.Context, req CreateReq, d delivere
 	req.step(ctx, StepRescue, fmt.Sprintf("server %d delivered; reaching its Rescue system", number))
 	rescue, err := p.deliveredRescue(ctx, d, signer, keyFP)
 	if err != nil {
-		return err
+		return "", "", err
 	}
 	x := p.ssh()
 	req.step(ctx, StepInstall, "installing image "+p.Image.SHA256[:12])
 	if _, err := x.Run(ctx, rescue, "umask 077 && cat > /root/devbox-install && chmod 700 /root/devbox-install", deploydevbox.InstallScript); err != nil {
-		return fmt.Errorf("copying devbox-install: %w", err)
+		return "", "", fmt.Errorf("copying devbox-install: %w", err)
 	}
 	// devbox-install puts devbox-unlock (beside it) in the initramfs as dropbear's forced command.
 	if _, err := x.Run(ctx, rescue, "umask 077 && cat > /root/devbox-unlock && chmod 700 /root/devbox-unlock", deploydevbox.UnlockScript); err != nil {
-		return fmt.Errorf("copying devbox-unlock: %w", err)
+		return "", "", fmt.Errorf("copying devbox-unlock: %w", err)
 	}
 	cmd := []string{"/root/devbox-install", "--yes", "--image-url", shq(imageURL), "--image-sha256", p.Image.SHA256,
 		"--unlock-key", shq(unlockPub + " intelligence-unlock"), "--hostname", req.HostName,
@@ -776,7 +781,7 @@ func (p *RobotProvider) provision(ctx context.Context, req CreateReq, d delivere
 	}
 	if overlay != nil {
 		if _, err := x.Run(ctx, rescue, "rm -rf /root/devbox-overlay && mkdir -m 700 /root/devbox-overlay && tar -x --numeric-owner -p -C /root/devbox-overlay", overlay); err != nil {
-			return fmt.Errorf("copying the overlay: %w", err)
+			return "", "", fmt.Errorf("copying the overlay: %w", err)
 		}
 		cmd = append(cmd, "--overlay", "/root/devbox-overlay")
 	}
@@ -785,17 +790,28 @@ func (p *RobotProvider) provision(ctx context.Context, req CreateReq, d delivere
 	cancel()
 	clear(line)
 	if err != nil {
-		return fmt.Errorf("devbox-install: %w", err)
+		return "", "", fmt.Errorf("devbox-install: %w", err)
 	}
 	var res installOutput
 	if err := json.Unmarshal(lastLine(out), &res); err != nil || !res.OK {
-		return fmt.Errorf("devbox-install did not report success: %q", truncate(out, 500))
+		return "", "", fmt.Errorf("devbox-install did not report success: %q", truncate(out, 500))
 	}
 	if res.ImageSHA256 != p.Image.SHA256 {
-		return fmt.Errorf("devbox-install installed image %s, want %s", res.ImageSHA256, p.Image.SHA256)
+		return "", "", fmt.Errorf("devbox-install installed image %s, want %s", res.ImageSHA256, p.Image.SHA256)
 	}
 	if _, _, _, _, err := ssh.ParseAuthorizedKey([]byte(res.DropbearHostKey)); err != nil {
-		return errors.New("devbox-install printed no dropbear host key to pin")
+		return "", "", errors.New("devbox-install printed no dropbear host key to pin")
+	}
+	var sshHostKey, sshFP string
+	if strings.TrimSpace(res.SSHHostKey) != "" {
+		k, fp, err := hostclient.NormalizeSSHPublicKey(res.SSHHostKey)
+		if err != nil {
+			return "", "", fmt.Errorf("devbox-install printed invalid ssh host key: %w", err)
+		}
+		sshHostKey, sshFP = k, fp
+		if req.OnInstalled != nil {
+			req.OnInstalled(ctx, sshHostKey, sshFP)
+		}
 	}
 
 	// Out of Rescue (it is armed for one boot only) into the initramfs, then unlock.
@@ -803,17 +819,17 @@ func (p *RobotProvider) provision(ctx context.Context, req CreateReq, d delivere
 	if _, err := x.Run(ctx, rescue, "reboot", nil); err != nil {
 		var ee *ExitError
 		if errors.As(err, &ee) {
-			return fmt.Errorf("reboot: %w", err)
+			return "", "", fmt.Errorf("reboot: %w", err)
 		}
 	}
 	unlock := SSHTarget{Addr: sshAddr(ip), User: "root", Signer: unlockSigner, HostKeys: []string{res.DropbearHostKey}}
 	req.step(ctx, StepUnlock, "unlocking the encrypted disk over dropbear")
 	if err := p.unlock(ctx, req.HostName, unlock, pass); err != nil {
-		return err
+		return "", "", err
 	}
 	clear(pass)
 	req.step(ctx, StepConnect, "unlocked; waiting for the host to join")
-	return nil
+	return sshHostKey, sshFP, nil
 }
 
 // The unlock command is devbox-unlock (deploy/devbox/install/devbox-unlock), dropbear's forced
@@ -1170,6 +1186,15 @@ func RobotProviderFromEnv(getenv func(string) string, x Executor) (*RobotProvide
 	if enroll.AgentProxy == "" && len(enroll.AgentNoProxy) > 0 {
 		return nil, errors.New("DEVBOXES_AGENT_NO_PROXY is set without DEVBOXES_AGENT_PROXY_URL")
 	}
+	if raw := strings.TrimSpace(getenv("DEVBOXES_SSH_AUTHORIZED_KEYS")); raw != "" {
+		keys, err := ParseAuthorizedKeys(raw)
+		if err != nil {
+			return nil, fmt.Errorf("DEVBOXES_SSH_AUTHORIZED_KEYS: %w", err)
+		}
+		enroll.SSHAuthorizedKeys = keys
+	}
+	enroll.GitUserName = strings.TrimSpace(getenv("DEVBOXES_GIT_USER_NAME"))
+	enroll.GitUserEmail = strings.TrimSpace(getenv("DEVBOXES_GIT_USER_EMAIL"))
 	p.Overlay = func(_ context.Context, req CreateReq) ([]OverlayFile, error) { return enroll.Files(req) }
 	if p.Robot.BaseURL == "" {
 		p.Robot.BaseURL = DefaultRobotURL

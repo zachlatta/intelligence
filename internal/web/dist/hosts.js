@@ -1,4 +1,65 @@
 (() => {
+  // internal/web/ts/api/client.ts
+  class APIError extends Error {
+    status;
+    statusText;
+    body;
+    constructor(message, status, statusText, body) {
+      super(message);
+      this.name = "APIError";
+      this.status = status;
+      this.statusText = statusText;
+      this.body = body;
+    }
+  }
+  async function fetchJSON(method, path, body, opts = {}) {
+    const headers = {};
+    const init = { method, headers };
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(body);
+    }
+    if (opts.keepalive !== undefined)
+      init.keepalive = opts.keepalive;
+    if (opts.credentials !== undefined)
+      init.credentials = opts.credentials;
+    if (opts.signal !== undefined)
+      init.signal = opts.signal;
+    const r = await fetch(path, init);
+    if (r.status === 401 && opts.redirectOnUnauthorized) {
+      if (location.pathname !== "/login") {
+        location.href = "/login?next=" + encodeURIComponent(location.pathname);
+      }
+      throw new APIError("signed out", 401, r.statusText ?? "", null);
+    }
+    let rawText = "";
+    let parsed = undefined;
+    if (r.status !== 204) {
+      if (typeof r.text === "function") {
+        rawText = await r.text();
+        if (rawText) {
+          try {
+            parsed = JSON.parse(rawText);
+          } catch {
+            parsed = { error: rawText };
+          }
+        }
+      } else if (typeof r.json === "function") {
+        try {
+          parsed = await r.json();
+        } catch {
+          parsed = undefined;
+        }
+      }
+    }
+    if (!r.ok) {
+      const obj = parsed && typeof parsed === "object" ? parsed : null;
+      const msg = obj && typeof obj.error === "string" && obj.error || obj && typeof obj.message === "string" && obj.message || rawText || `${r.status} ${r.statusText ?? ""}`.trim();
+      throw new APIError(msg, r.status, r.statusText ?? "", parsed ?? rawText);
+    }
+    return parsed === undefined ? {} : parsed;
+  }
+
   // internal/web/ts/api/sse.ts
   function openSSEStream(url, opts) {
     const es = new EventSource(url);
@@ -41,6 +102,15 @@
     };
   }
 
+  // internal/web/ts/api/grimm.ts
+  var GRIMM_OPTS = { redirectOnUnauthorized: true };
+  function addDevboxRepo(idOrHost, req) {
+    return fetchJSON("POST", `/api/devboxes/${encodeURIComponent(idOrHost)}/repos`, req, GRIMM_OPTS);
+  }
+  function verifyDevbox(idOrHost) {
+    return fetchJSON("POST", `/api/devboxes/${encodeURIComponent(idOrHost)}/verify`, {}, GRIMM_OPTS);
+  }
+
   // internal/web/ts/grimm/dom.ts
   var escMap = {
     "&": "&amp;",
@@ -79,7 +149,9 @@
     ["install", "Install"],
     ["reboot", "Reboot"],
     ["unlock", "Unlock"],
-    ["connect", "Connect"]
+    ["connect", "Connect"],
+    ["repos", "Repos"],
+    ["verify", "Verify"]
   ];
   var TEARDOWN = [
     ["draining", "Draining"],
@@ -87,7 +159,7 @@
     ["deleting", "Deleting"],
     ["deleted", "Deleted"]
   ];
-  var PROVISIONING = new Set(["provisioning", "bootstrapping"]);
+  var PROVISIONING = new Set(["provisioning", "bootstrapping", "verifying"]);
   var TEARING_DOWN = new Set(["draining", "wiping", "deleting", "deleted"]);
   function durationText(ms) {
     const s = Math.max(0, Math.floor(ms / 1000));
@@ -245,6 +317,47 @@
     const wiped = b.wipe_method ? ` · wiped ${b.wipe_method}` : "";
     return `<span class="dbx-reason">teardown: ${esc(words(b.delete_reason) + wiped)}</span>`;
   }
+  function readinessHTML(b) {
+    const report = b.readiness_json;
+    const canVerify = b.active && (b.state === "verifying" || b.state === "ready" || b.state === "draining");
+    if (!report && !canVerify)
+      return "";
+    const checks = report?.checks ?? [];
+    const items = checks.map((c) => {
+      const status = c.ok ? "ok" : "fail";
+      const info = c.error || c.detail || (c.ok ? "ok" : "failed");
+      return `<li class="dbx-check" data-ok="${c.ok ? "true" : "false"}" title="${esc(info)}">` + `<span class="dbx-check-mark" aria-hidden="true">${c.ok ? "✓" : "✕"}</span>` + `<b>${esc(c.name)}</b>` + `<span class="dbx-check-detail">${esc(status === "ok" && !c.detail ? "ok" : info)}</span></li>`;
+    });
+    const checkedAt = t(b.readiness_checked_at);
+    const age = checkedAt === null ? "" : ` <span class="meta">${live("", checkedAt, "since", "checked {} ago")}</span>`;
+    const btn = canVerify ? `<button type="button" class="dbx-verify-btn" data-devbox-id="${esc(b.id)}">Re-check readiness</button>` : "";
+    const heading = `<div class="dbx-subhead"><span>Readiness${age}</span>${btn}</div>`;
+    const list = items.length ? `<ul class="dbx-checks">${items.join("")}</ul>` : `<p class="meta">Waiting for first readiness check…</p>`;
+    return `<div class="dbx-readiness">${heading}${list}</div>`;
+  }
+  function sshHTML(b) {
+    if (!b.ssh_fingerprint)
+      return "";
+    return `<p class="dbx-ssh"><span class="meta">SSH host key</span> <code>${esc(b.ssh_fingerprint)}</code></p>`;
+  }
+  function reposHTML(b) {
+    const requested = Array.isArray(b.repos) ? b.repos : [];
+    const reported = Array.isArray(b.reported_repos) ? b.reported_repos : [];
+    const canAdd = b.active && b.state !== "wiping" && b.state !== "deleting";
+    if (requested.length === 0 && reported.length === 0 && !canAdd)
+      return "";
+    const reqBadges = requested.map((r) => {
+      const label = r.directory ? `${r.repo} (${r.directory})` : r.repo;
+      return `<li class="dbx-repo-item"><code>${esc(label)}</code></li>`;
+    });
+    const repBadges = reported.map((dir) => `<li class="dbx-repo-item is-reported"><code>${esc(dir)}</code></li>`);
+    const listHTML = [
+      reqBadges.length ? `<div class="dbx-repo-group"><span class="meta">Requested:</span><ul class="dbx-repo-list">${reqBadges.join("")}</ul></div>` : "",
+      repBadges.length ? `<div class="dbx-repo-group"><span class="meta">Reported:</span><ul class="dbx-repo-list">${repBadges.join("")}</ul></div>` : ""
+    ].filter(Boolean).join("");
+    const formHTML = canAdd ? `<form class="dbx-add-repo" data-devbox-id="${esc(b.id)}">` + `<input type="text" name="repo" placeholder="owner/repo" aria-label="Repository to clone" required>` + `<input type="text" name="directory" placeholder="optional /path" aria-label="Target directory (optional)">` + `<button type="submit">Add repo</button>` + `<span class="dbx-repo-msg" role="status"></span>` + `</form>` : "";
+    return `<div class="dbx-repos">${listHTML}${formHTML}</div>`;
+  }
   function historyHTML(b) {
     if (b.events.length === 0)
       return "";
@@ -260,7 +373,7 @@
     const teardown = TEARING_DOWN.has(b.state) ? stepsHTML("teardown", TEARDOWN, teardownStatus(b), b.events) : "";
     const err = b.last_error ? `<p class="dbx-error" role="alert">${esc(b.last_error)}</p>` : "";
     const hostLink = b.active ? `<a class="dbx-name" href="#host-${encodeURIComponent(b.host_name)}">${esc(b.host_name)}</a>` : `<span class="dbx-name">${esc(b.host_name)}</span>`;
-    return `<article class="dbx" data-devbox="${esc(b.id)}" data-state="${esc(b.state)}">` + `<div class="dbx-head"><span class="dbx-state" data-state="${esc(b.state)}">${esc(b.state)}</span>${hostLink}` + `<span class="meta">${esc(words(b.provider))}</span>${ageHTML(b)}${reasonHTML(b)}</div>` + stepsHTML("provision", PROVISION, provisionStatus(b), b.events) + teardown + nowHTML(b) + err + metricsHTML(b) + workHTML(b) + timersHTML(b) + costHTML(b) + historyHTML(b) + `</article>`;
+    return `<article class="dbx" data-devbox="${esc(b.id)}" data-state="${esc(b.state)}">` + `<div class="dbx-head"><span class="dbx-state" data-state="${esc(b.state)}">${esc(b.state)}</span>${hostLink}` + `<span class="meta">${esc(words(b.provider))}</span>${ageHTML(b)}${reasonHTML(b)}</div>` + stepsHTML("provision", PROVISION, provisionStatus(b), b.events) + teardown + nowHTML(b) + err + readinessHTML(b) + sshHTML(b) + reposHTML(b) + metricsHTML(b) + workHTML(b) + timersHTML(b) + costHTML(b) + historyHTML(b) + `</article>`;
   }
   function monthHTML(p) {
     if (p.month_budget_usd <= 0)
@@ -271,7 +384,108 @@
     const now = opts.now ?? (() => Date.now());
     const list = section.querySelector("[data-dbx-list]") ?? section;
     const month = section.querySelector("[data-dbx-month]");
+    const repoDrafts = new Map;
+    const captureDrafts = () => {
+      for (const form of list.querySelectorAll("form.dbx-add-repo")) {
+        const id = form.dataset.devboxId;
+        if (!id)
+          continue;
+        const repo = form.querySelector('input[name="repo"]')?.value ?? "";
+        const directory = form.querySelector('input[name="directory"]')?.value ?? "";
+        const prev = repoDrafts.get(id);
+        if (repo || directory || prev?.msg) {
+          repoDrafts.set(id, { repo, directory, msg: prev?.msg, err: prev?.err });
+        }
+      }
+    };
+    const restoreDrafts = () => {
+      for (const form of list.querySelectorAll("form.dbx-add-repo")) {
+        const id = form.dataset.devboxId;
+        if (!id)
+          continue;
+        const d = repoDrafts.get(id);
+        if (!d)
+          continue;
+        const repoIn = form.querySelector('input[name="repo"]');
+        const dirIn = form.querySelector('input[name="directory"]');
+        const msgEl = form.querySelector(".dbx-repo-msg");
+        if (repoIn)
+          repoIn.value = d.repo;
+        if (dirIn)
+          dirIn.value = d.directory;
+        if (msgEl && d.msg) {
+          msgEl.textContent = d.msg;
+          msgEl.classList.toggle("is-err", Boolean(d.err));
+        }
+      }
+    };
+    const onSubmit = async (ev) => {
+      const form = ev.target?.closest("form.dbx-add-repo");
+      if (!form)
+        return;
+      ev.preventDefault();
+      const id = form.dataset.devboxId ?? "";
+      const repoIn = form.querySelector('input[name="repo"]');
+      const dirIn = form.querySelector('input[name="directory"]');
+      const btn = form.querySelector('button[type="submit"]');
+      const msgEl = form.querySelector(".dbx-repo-msg");
+      const repo = (repoIn?.value ?? "").trim();
+      const directory = (dirIn?.value ?? "").trim();
+      if (!id || !repo)
+        return;
+      if (btn)
+        btn.disabled = true;
+      if (msgEl) {
+        msgEl.textContent = "Adding…";
+        msgEl.classList.remove("is-err");
+      }
+      try {
+        const resp = await addDevboxRepo(id, directory ? { repo, directory } : { repo });
+        const msg = resp.commandId ? `Queued clone for ${resp.repo}` : `Added ${resp.repo}`;
+        repoDrafts.set(id, { repo: "", directory: "", msg, err: false });
+        if (repoIn)
+          repoIn.value = "";
+        if (dirIn)
+          dirIn.value = "";
+        if (msgEl) {
+          msgEl.textContent = msg;
+          msgEl.classList.remove("is-err");
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        repoDrafts.set(id, { repo, directory, msg, err: true });
+        if (msgEl) {
+          msgEl.textContent = msg;
+          msgEl.classList.add("is-err");
+        }
+      } finally {
+        if (btn)
+          btn.disabled = false;
+      }
+    };
+    const onClick = async (ev) => {
+      const btn = ev.target?.closest("button.dbx-verify-btn");
+      if (!btn)
+        return;
+      const id = btn.dataset.devboxId ?? "";
+      if (!id)
+        return;
+      btn.disabled = true;
+      const orig = btn.textContent ?? "Re-check readiness";
+      btn.textContent = "Checking…";
+      try {
+        await verifyDevbox(id);
+      } catch (err) {
+        btn.title = err instanceof Error ? err.message : String(err);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    };
+    list.addEventListener("submit", onSubmit);
+    list.addEventListener("click", onClick);
     const update = (p) => {
+      captureDrafts();
       const boxes = Array.isArray(p.boxes) ? p.boxes : [];
       section.hidden = !p.configured && boxes.length === 0;
       if (month) {
@@ -285,6 +499,7 @@
         if (open.has(d.dataset.history))
           d.open = true;
       }
+      restoreDrafts();
       fillLive(list, n);
     };
     const tick = () => fillLive(list, now());
@@ -298,6 +513,8 @@
       tick,
       stop: () => {
         clearInterval(timer);
+        list.removeEventListener("submit", onSubmit);
+        list.removeEventListener("click", onClick);
         stream?.close();
         stream = null;
       }

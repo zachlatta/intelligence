@@ -1199,8 +1199,8 @@ func TestReconcilePromotesProvisioningOnceTheHostConnects(t *testing.T) {
 		t.Fatal(err)
 	}
 	state, readyAt := stateOf()
-	if state != "ready" || readyAt == nil || !readyAt.Equal(now) {
-		t.Fatalf("state = %s ready_at = %v once the host connected, want ready at %v", state, readyAt, now)
+	if state != "verifying" || readyAt != nil {
+		t.Fatalf("state = %s ready_at = %v once the host connected, want verifying before readiness gate passes", state, readyAt)
 	}
 }
 

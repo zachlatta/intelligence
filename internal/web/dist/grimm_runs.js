@@ -194,7 +194,7 @@
       const reposByHost = new Map;
       try {
         const [hRows, rRows] = await Promise.all([
-          querySQL2("SELECT name FROM host_status ORDER BY name"),
+          querySQL2("SELECT name FROM host_status WHERE NOT archived AND coalesce(availability, 'offline') <> 'archived' AND NOT (ephemeral AND coalesce(availability, 'offline') = 'provisioning') ORDER BY name"),
           querySQL2("SELECT host, directory FROM host_repositories ORDER BY host, directory")
         ]);
         for (const row of hRows) {
@@ -2234,13 +2234,38 @@ ${nextInput}` : nextInput;
       return "Hetzner Cloud";
     return name || "Burst devbox";
   }
+  function formatDevboxReposText(repos) {
+    if (!Array.isArray(repos) || repos.length === 0)
+      return "";
+    return repos.map((r) => r.directory ? `${r.repo}:${r.directory}` : r.repo).join(`
+`);
+  }
+  function parseDevboxReposText(raw) {
+    const out = [];
+    for (const part of raw.split(/[\n,]+/)) {
+      const trimmed = part.trim();
+      if (!trimmed)
+        continue;
+      const colon = trimmed.indexOf(":");
+      if (colon > 0 && !trimmed.startsWith("https://") && !trimmed.startsWith("http://") && !trimmed.startsWith("git@")) {
+        const repo = trimmed.slice(0, colon).trim();
+        const directory = trimmed.slice(colon + 1).trim();
+        if (repo)
+          out.push(directory ? { repo, directory } : { repo });
+      } else {
+        out.push({ repo: trimmed });
+      }
+    }
+    return out;
+  }
   function devboxDraftFor(p) {
     let d = devboxDrafts.get(p.id);
     if (!d) {
       d = {
         idleTimeoutMin: p.idle_timeout_min || 60,
         hardLifetimeMin: p.hard_lifetime_min || 480,
-        spendCapUsd: p.spend_cap_usd || 2.5
+        spendCapUsd: p.spend_cap_usd || 2.5,
+        reposText: formatDevboxReposText(p.repos)
       };
       devboxDrafts.set(p.id, d);
     }
@@ -2287,19 +2312,23 @@ ${nextInput}` : nextInput;
     if (spec.bootEstMin)
       specParts.push(`~${spec.bootEstMin}m boot`);
     const costText = devboxCostSummary(p, idleMin, hardMin, spendCap);
-    const provisioning = eff === "approved" && (p.devbox_state === "provisioning" || p.devbox_state === "bootstrapping");
+    const provisioning = eff === "approved" && (p.devbox_state === "provisioning" || p.devbox_state === "bootstrapping" || p.devbox_state === "verifying");
     const hostInfo = p.devbox_host_name ? `<div class="gw-devbox-meta">Host: <code>${esc(p.devbox_host_name)}</code>${p.devbox_error ? ` · <span class="gw-err">${esc(p.devbox_error)}</span>` : ""}</div>` : "";
-    const provisionNote = provisioning ? `<div class="gw-devbox-meta">Provisioning runs on the server (a Hetzner auction box takes about 20 minutes); closing this page does not stop it.</div>` : "";
+    const provisionNote = provisioning ? p.devbox_state === "verifying" ? `<div class="gw-devbox-meta">Verifying end-to-end readiness (Paseo, providers, git credentials, repositories) before marking ready.</div>` : `<div class="gw-devbox-meta">Provisioning runs on the server (a Hetzner auction box takes about 20 minutes); closing this page does not stop it.</div>` : "";
+    const decidedRepos = !pending && Array.isArray(p.repos) && p.repos.length > 0 ? `<div class="gw-devbox-meta">Repos: ${p.repos.map((r) => `<code>${esc(r.directory ? `${r.repo} (${r.directory})` : r.repo)}</code>`).join(", ")}</div>` : "";
     const controls = pending ? `<div class="gw-devbox-caps">
         <label class="gw-devbox-field"><span>Idle (min)</span><input type="number" class="gw-devbox-idle" min="5" max="1440" step="5" value="${esc(String(idleMin))}"${draft.busy ? " disabled" : ""}></label>
         <label class="gw-devbox-field"><span>Hard cap (min)</span><input type="number" class="gw-devbox-hard" min="15" max="2880" step="15" value="${esc(String(hardMin))}"${draft.busy ? " disabled" : ""}></label>
         <label class="gw-devbox-field"><span>Spend cap ($)</span><input type="number" class="gw-devbox-cap" min="0.5" max="50" step="0.25" value="${esc(spendCap.toFixed(2))}"${draft.busy ? " disabled" : ""}></label>
       </div>
+      <label class="gw-devbox-repos-field"><span>Repositories to clone (optional, one per line: <code>owner/repo</code> or <code>owner/repo:/path</code>)</span>
+        <textarea class="gw-devbox-repos" rows="2" placeholder="owner/repo or owner/repo:/path"${draft.busy ? " disabled" : ""}>${esc(draft.reposText)}</textarea>
+      </label>
       ${draft.error ? `<div class="gw-err">${esc(draft.error)}</div>` : ""}
       <div class="gw-actions">
         <button type="button" class="gw-btn gw-btn-primary gw-devbox-approve"${draft.busy ? " disabled" : ""}>${draft.busy === "approve" ? "Approving…" : "Approve &amp; provision"}</button>
         <button type="button" class="gw-btn gw-devbox-deny"${draft.busy ? " disabled" : ""}>${draft.busy === "deny" ? "Denying…" : "Deny"}</button>
-      </div>` : `<div class="gw-devbox-meta">Caps: ${esc(String(idleMin))}m idle · ${esc(String(hardMin))}m hard · $${esc(spendCap.toFixed(2))} max${p.decided_by ? ` · by ${esc(p.decided_by)}` : ""}</div>`;
+      </div>` : `${decidedRepos}<div class="gw-devbox-meta">Caps: ${esc(String(idleMin))}m idle · ${esc(String(hardMin))}m hard · $${esc(spendCap.toFixed(2))} max${p.decided_by ? ` · by ${esc(p.decided_by)}` : ""}</div>`;
     return `<div class="gw-card gw-devbox-card${compact ? " gw-tray-item" : ""}" data-devbox-proposal-id="${esc(p.id)}" data-scope-key="${esc(scopeKey)}" data-item-key="devbox:${esc(p.id)}">
     <div class="gw-head">
       <span class="gw-badge gw-badge-${badgeCls}"><i></i>${esc(badge)}</span>
@@ -2318,6 +2347,7 @@ ${nextInput}` : nextInput;
     const idleInput = node.querySelector(".gw-devbox-idle");
     const hardInput = node.querySelector(".gw-devbox-hard");
     const capInput = node.querySelector(".gw-devbox-cap");
+    const reposInput = node.querySelector(".gw-devbox-repos");
     const costEl = node.querySelector(".gw-devbox-cost");
     const syncCost = () => {
       if (idleInput) {
@@ -2341,18 +2371,29 @@ ${nextInput}` : nextInput;
     idleInput?.addEventListener("input", syncCost);
     hardInput?.addEventListener("input", syncCost);
     capInput?.addEventListener("input", syncCost);
+    reposInput?.addEventListener("input", () => {
+      draft.reposText = reposInput.value;
+      draft.reposTouched = true;
+    });
     const approveBtn = node.querySelector(".gw-devbox-approve");
     approveBtn?.addEventListener("click", async () => {
       syncCost();
+      if (reposInput && draft.reposTouched) {
+        draft.reposText = reposInput.value;
+      }
       draft.busy = "approve";
       draft.error = "";
       refreshAllDevboxCards();
       try {
-        const resp = await approveDevboxProposal(p.id, {
+        const approvePayload = {
           idleTimeoutMin: draft.idleTimeoutMin,
           hardLifetimeMin: draft.hardLifetimeMin,
           spendCapUsd: draft.spendCapUsd
-        });
+        };
+        if (draft.reposTouched) {
+          approvePayload.repos = parseDevboxReposText(draft.reposText);
+        }
+        const resp = await approveDevboxProposal(p.id, approvePayload);
         devboxProposalsById.set(p.id, {
           ...p,
           status: "approved",
@@ -2362,7 +2403,8 @@ ${nextInput}` : nextInput;
           spend_cap_usd: resp.spendCapUsd,
           devbox_id: resp.devboxId,
           devbox_host_name: resp.hostName,
-          devbox_state: resp.state
+          devbox_state: resp.state,
+          repos: draft.reposTouched ? approvePayload.repos : p.repos
         });
         draft.busy = undefined;
         draft.error = "";

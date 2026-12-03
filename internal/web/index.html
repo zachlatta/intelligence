@@ -96,8 +96,8 @@
   .dbx-state { display: inline-flex; align-items: center; gap: .32rem; height: 1.35rem; padding: 0 .55rem; border-radius: 999px;
     border: 1px solid var(--line-strong); background: var(--bg-subtle); color: var(--fg-2); font-size: 11.5px; font-weight: 600; }
   .dbx-state::before { content: ""; width: .4rem; height: .4rem; border-radius: 50%; background: currentColor; }
-  .dbx-state[data-state="provisioning"], .dbx-state[data-state="bootstrapping"] { background: var(--bg); border-color: var(--link); color: var(--link); }
-  .dbx-state[data-state="provisioning"]::before, .dbx-state[data-state="bootstrapping"]::before { animation: pulse 1.6s infinite; }
+  .dbx-state[data-state="provisioning"], .dbx-state[data-state="bootstrapping"], .dbx-state[data-state="verifying"] { background: var(--bg); border-color: var(--link); color: var(--link); }
+  .dbx-state[data-state="provisioning"]::before, .dbx-state[data-state="bootstrapping"]::before, .dbx-state[data-state="verifying"]::before { animation: pulse 1.6s infinite; }
   .dbx-state[data-state="ready"] { background: var(--green-bg); border-color: var(--green-line); color: var(--green); }
   .dbx-state[data-state="draining"], .dbx-state[data-state="wiping"], .dbx-state[data-state="deleting"] { background: var(--orange-bg); border-color: var(--orange-line); color: var(--orange); }
   .dbx-state[data-state="draining"]::before, .dbx-state[data-state="wiping"]::before, .dbx-state[data-state="deleting"]::before { animation: pulse 1.6s infinite; }
@@ -114,6 +114,32 @@
   .dbx-steps[data-chain="teardown"] li[data-status="current"] { color: var(--orange); border-color: var(--orange-line); background: var(--orange-bg); }
   .dbx-now { font-size: 12.5px; color: var(--fg-2); }
   .dbx-error { font-size: 12.5px; color: var(--red); background: var(--red-bg); border: 1px solid var(--red-line); border-radius: var(--radius); padding: .35rem .6rem; overflow-wrap: anywhere; }
+  .dbx-readiness { display: grid; gap: .3rem; font-size: 12px; }
+  .dbx-subhead { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .4rem; font-size: 12px; color: var(--fg-2); font-weight: 600; }
+  .dbx-verify-btn { font: inherit; font-size: 11.5px; font-weight: 500; padding: .18rem .55rem; border-radius: var(--control-radius); border: 1px solid var(--line-strong); background: var(--bg); color: var(--fg); cursor: pointer; }
+  .dbx-verify-btn:hover { background: var(--bg-subtle); }
+  .dbx-verify-btn:disabled { opacity: .6; cursor: default; }
+  .dbx-checks { list-style: none; margin: 0; padding: 0; display: grid; gap: .2rem; }
+  .dbx-check { display: flex; flex-wrap: wrap; align-items: baseline; gap: .35rem; padding: .2rem .45rem; border-radius: var(--radius); border: 1px solid var(--line); background: var(--bg-subtle); }
+  .dbx-check[data-ok="true"] { border-color: var(--green-line); background: var(--green-bg); }
+  .dbx-check[data-ok="true"] .dbx-check-mark { color: var(--green); }
+  .dbx-check[data-ok="false"] { border-color: var(--red-line); background: var(--red-bg); }
+  .dbx-check[data-ok="false"] .dbx-check-mark, .dbx-check[data-ok="false"] .dbx-check-detail { color: var(--red); }
+  .dbx-check-mark { font-weight: 700; }
+  .dbx-check-detail { color: var(--fg-2); overflow-wrap: anywhere; }
+  .dbx-ssh { font-size: 12px; color: var(--fg-2); }
+  .dbx-ssh code { font-family: var(--mono); font-size: 11.5px; }
+  .dbx-repos { display: grid; gap: .35rem; font-size: 12px; }
+  .dbx-repo-group { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .45rem; }
+  .dbx-repo-list { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: .25rem; }
+  .dbx-repo-item code { font-family: var(--mono); font-size: 11.5px; padding: .08rem .38rem; border-radius: 4px; border: 1px solid var(--line); background: var(--bg-subtle); }
+  .dbx-repo-item.is-reported code { border-color: var(--green-line); background: var(--green-bg); color: var(--green); }
+  .dbx-add-repo { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; }
+  .dbx-add-repo input { font: inherit; font-size: 12px; padding: .22rem .45rem; border: 1px solid var(--line-strong); border-radius: var(--control-radius); background: var(--bg); color: var(--fg); width: auto; flex: 0 1 13rem; min-width: 0; }
+  .dbx-add-repo button { font: inherit; font-size: 12px; padding: .22rem .6rem; border: 1px solid var(--line-strong); border-radius: var(--control-radius); background: var(--bg-subtle); color: var(--fg); cursor: pointer; width: auto; flex: none; }
+  .dbx-add-repo button:hover { background: var(--bg-muted); }
+  .dbx-repo-msg { font-size: 11.5px; color: var(--green); }
+  .dbx-repo-msg.is-err { color: var(--red); }
   .dbx-metrics { display: flex; flex-wrap: wrap; align-items: center; gap: .2rem .6rem; font-size: 12px; color: var(--muted); }
   .dbx-metrics .dbx-m { font-family: var(--mono); color: var(--fg-2); font-variant-numeric: tabular-nums; }
   .dbx-metrics a { margin-left: auto; font-size: 12px; }

@@ -4,6 +4,8 @@
 import { fetchJSON } from "./client";
 import { openSSEStream, type SSEEventHandlers, type SSEStream } from "./sse";
 import type {
+  AddDevboxRepoRequest,
+  AddDevboxRepoResponse,
   ApproveDevboxProposalRequest,
   ApproveDevboxProposalResponse,
   ApproveProposalsBatchRequest,
@@ -35,6 +37,7 @@ import type {
   ProposeDevboxResponse,
   ReplyToRunRequest,
   SubmitRunSecretsRequest,
+  VerifyDevboxResponse,
 } from "./types.gen";
 
 const GRIMM_OPTS = { redirectOnUnauthorized: true } as const;
@@ -254,6 +257,27 @@ export async function denyDevboxProposal(proposalId: string): Promise<void> {
   await fetchJSON<void, Record<string, never>>(
     "POST",
     `/api/devbox/proposals/${encodeURIComponent(proposalId)}/deny`,
+    {},
+    GRIMM_OPTS,
+  );
+}
+
+export function addDevboxRepo(
+  idOrHost: string,
+  req: AddDevboxRepoRequest,
+): Promise<AddDevboxRepoResponse> {
+  return fetchJSON<AddDevboxRepoResponse, AddDevboxRepoRequest>(
+    "POST",
+    `/api/devboxes/${encodeURIComponent(idOrHost)}/repos`,
+    req,
+    GRIMM_OPTS,
+  );
+}
+
+export function verifyDevbox(idOrHost: string): Promise<VerifyDevboxResponse> {
+  return fetchJSON<VerifyDevboxResponse, Record<string, never>>(
+    "POST",
+    `/api/devboxes/${encodeURIComponent(idOrHost)}/verify`,
     {},
     GRIMM_OPTS,
   );

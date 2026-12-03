@@ -3,6 +3,7 @@ package web
 import (
 	"encoding/json"
 
+	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -191,28 +192,31 @@ type grimmStreamDevboxProposalsEvent struct {
 
 type proposeDevboxRequest struct {
 	// SessionID is the Grimm session to post the card in; default: the latest active one.
-	SessionID string `json:"sessionId,omitempty"`
+	SessionID string            `json:"sessionId,omitempty"`
+	Repos     []devbox.RepoSpec `json:"repos,omitempty"`
 }
 
 type proposeDevboxResponse struct {
-	ProposalID      string  `json:"proposalId"`
-	SessionID       string  `json:"sessionId"`
-	Provider        string  `json:"provider"`
-	CPUs            int     `json:"cpus"`
-	RAMGiB          int     `json:"ramGiB"`
-	HourlyUSD       float64 `json:"hourlyUsd"`
-	EstTotalUSD     float64 `json:"estTotalUsd"`
-	IdleTimeoutMin  int     `json:"idleTimeoutMin"`
-	HardLifetimeMin int     `json:"hardLifetimeMin"`
-	SpendCapUSD     float64 `json:"spendCapUsd"`
-	TriggerReason   string  `json:"triggerReason"`
-	ExpiresAt       string  `json:"expiresAt"`
+	ProposalID      string            `json:"proposalId"`
+	SessionID       string            `json:"sessionId"`
+	Provider        string            `json:"provider"`
+	CPUs            int               `json:"cpus"`
+	RAMGiB          int               `json:"ramGiB"`
+	HourlyUSD       float64           `json:"hourlyUsd"`
+	EstTotalUSD     float64           `json:"estTotalUsd"`
+	IdleTimeoutMin  int               `json:"idleTimeoutMin"`
+	HardLifetimeMin int               `json:"hardLifetimeMin"`
+	SpendCapUSD     float64           `json:"spendCapUsd"`
+	TriggerReason   string            `json:"triggerReason"`
+	Repos           []devbox.RepoSpec `json:"repos,omitempty"`
+	ExpiresAt       string            `json:"expiresAt"`
 }
 
 type approveDevboxProposalRequest struct {
-	IdleTimeoutMin  *int     `json:"idleTimeoutMin,omitempty"`
-	HardLifetimeMin *int     `json:"hardLifetimeMin,omitempty"`
-	SpendCapUSD     *float64 `json:"spendCapUsd,omitempty"`
+	IdleTimeoutMin  *int              `json:"idleTimeoutMin,omitempty"`
+	HardLifetimeMin *int              `json:"hardLifetimeMin,omitempty"`
+	SpendCapUSD     *float64          `json:"spendCapUsd,omitempty"`
+	Repos           []devbox.RepoSpec `json:"repos,omitempty"`
 }
 
 type approveDevboxProposalResponse struct {
@@ -226,6 +230,26 @@ type approveDevboxProposalResponse struct {
 	IdleTimeoutMin     int     `json:"idleTimeoutMin"`
 	HardLifetimeMin    int     `json:"hardLifetimeMin"`
 	SpendCapUSD        float64 `json:"spendCapUsd"`
+}
+
+type addDevboxRepoRequest struct {
+	Repo      string `json:"repo"`
+	Directory string `json:"directory,omitempty"`
+}
+
+type addDevboxRepoResponse struct {
+	DevboxID  string            `json:"devboxId"`
+	HostName  string            `json:"hostName"`
+	Repo      string            `json:"repo"`
+	Directory string            `json:"directory,omitempty"`
+	Repos     []devbox.RepoSpec `json:"repos"`
+	CommandID string            `json:"commandId,omitempty"`
+}
+
+type verifyDevboxResponse struct {
+	DevboxID string `json:"devboxId"`
+	HostName string `json:"hostName"`
+	State    string `json:"state"`
 }
 
 type grimmStreamHostResourcesEvent struct {
