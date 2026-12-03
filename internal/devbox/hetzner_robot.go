@@ -98,8 +98,10 @@ type RobotProvider struct {
 	// CreateTimeout bounds a whole Create; default AuctionProvisionTimeout less ProvisionMargin
 	// and a minute, so Create gives up (and cancels its server) before the reconciler's
 	// provisioning timeout. Each step timeout below is also cut short by it.
-	CreateTimeout  time.Duration
-	OrderTimeout   time.Duration // order to ready; default 15 min
+	CreateTimeout time.Duration
+	// OrderTimeout bounds the wait from the order to Robot delivering the server; default the
+	// Create deadline less RobotPostDeliveryReserve (OrderDeadline).
+	OrderTimeout   time.Duration
 	BootTimeout    time.Duration // reset to SSH answering (Rescue or dropbear); default 8 min
 	InstallTimeout time.Duration // the installer run; default 15 min
 	WipeTimeout    time.Duration // one whole wipe job, and its WipeBudget; default DefaultRobotWipeTimeout
@@ -121,9 +123,29 @@ var _ Provider = (*RobotProvider)(nil)
 
 func (p *RobotProvider) Name() string { return ProviderHetznerAuction }
 
+// RobotPostDeliveryReserve is how much of the Create deadline the order wait leaves for the work
+// after delivery: Rescue, the install, the reboot and the unlock (4 to 5 minutes when nothing
+// is retried; the unlock alone may retry for a BootTimeout).
+const RobotPostDeliveryReserve = 12 * time.Minute
+
 // CreateDeadline is the longest one Create may take.
 func (p *RobotProvider) CreateDeadline() time.Duration {
 	return orDefault(p.CreateTimeout, AuctionProvisionTimeout-ProvisionMargin-time.Minute)
+}
+
+// OrderDeadline is the longest Create waits for Robot to deliver an ordered server: OrderTimeout,
+// or the Create deadline less RobotPostDeliveryReserve (half the deadline if that is shorter).
+// Nothing is billed before delivery, so the wait is as long as the budget allows: Robot usually
+// delivers in 3 to 7 minutes, but has taken more than 15.
+func (p *RobotProvider) OrderDeadline() time.Duration {
+	if p.OrderTimeout > 0 {
+		return p.OrderTimeout
+	}
+	create := p.CreateDeadline()
+	if create-RobotPostDeliveryReserve < create/2 {
+		return create / 2
+	}
+	return create - RobotPostDeliveryReserve
 }
 
 func (p *RobotProvider) now() time.Time {
@@ -444,9 +466,16 @@ type delivered struct {
 	hostKeys []string
 }
 
+// waitReady polls the order until Robot delivers its server, for at most OrderDeadline. An
+// order still undelivered when the wait ends cannot be cancelled (Robot cancels servers, and
+// there is none yet), so the error says so: if Robot delivers it later, the server is unnamed and
+// untracked, and the orphan sweep wipes and cancels it.
 func (p *RobotProvider) waitReady(ctx context.Context, txID string) (delivered, error) {
-	ctx, cancel := context.WithTimeout(ctx, orDefault(p.OrderTimeout, 15*time.Minute))
+	wait := p.OrderDeadline()
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
+	status := "unknown"
 	for {
 		tx, err := p.Robot.MarketTransaction(ctx, txID)
 		switch {
@@ -454,11 +483,16 @@ func (p *RobotProvider) waitReady(ctx context.Context, txID string) (delivered, 
 			return delivered{number: *tx.ServerNumber, ip: tx.ServerIP, hostKeys: tx.HostKeys()}, nil
 		case err == nil && tx.Status == "cancelled":
 			return delivered{}, fmt.Errorf("hetzner robot: order %s was cancelled", txID)
-		case err != nil && ctx.Err() == nil:
+		case err == nil:
+			status = tx.Status
+		case ctx.Err() == nil:
 			p.logf("devbox: polling order %s: %v", txID, err)
 		}
 		if err := sleepCtx(ctx, p.poll()); err != nil {
-			return delivered{}, err
+			waited := time.Since(start).Round(time.Second)
+			p.logf("devbox: order %s not delivered after %s (status %q)", txID, waited, status)
+			return delivered{}, fmt.Errorf("not delivered after %s (Robot's last status %q; "+
+				"if it is delivered later, the orphan sweep cancels it): %w", waited, status, err)
 		}
 	}
 }

@@ -46,8 +46,10 @@ const (
 	// DefaultWipeTimeout is the Rescue hardware-wipe budget before falling back to crypto_erase_only (120 s).
 	DefaultWipeTimeout = 120 * time.Second
 
-	// Provisioning timeouts before an unready box is auto-canceled.
-	AuctionProvisionTimeout = 25 * time.Minute
+	// Provisioning timeouts before an unready box is auto-canceled. An auction box's covers a
+	// Robot delivery that can take over 15 minutes (nothing is billed until it lands), the install
+	// and unlock after it, and the readiness checks once the host connects.
+	AuctionProvisionTimeout = 45 * time.Minute
 	CloudProvisionTimeout   = 10 * time.Minute
 	// ProvisionMargin is how long before the provisioning timeout Provision gives up on Create,
 	// so the provider cancels its own server before the reconciler tears the row down.

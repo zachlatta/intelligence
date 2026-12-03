@@ -669,7 +669,7 @@ func TestOrphanSweep(t *testing.T) {
 		Managed:            true,
 	})
 	// 3) Managed instance stuck in bootstrapping past hard_expires_at + 10 min (not yet past
-	// the 25m provisioning timeout, so only the orphan sweep catches it) when Wipe fails:
+	// the 45m provisioning timeout, so only the orphan sweep catches it) when Wipe fails:
 	// orphan sweep must still cancel it with crypto_erase_only so billing never leaks.
 	f.exec(`INSERT INTO devbox_instances (account_id, host_name, provider, provider_instance_id, hourly_usd, state, created_at, hard_expires_at)
 		VALUES ($1, 'devbox-past-hard', 'hetzner_auction', 'orphan-past-hard', 0.18, 'bootstrapping', $2, $3)`,
@@ -695,15 +695,15 @@ func TestOrphanSweep(t *testing.T) {
 		CreatedAt:          t0.Add(-24 * time.Hour),
 		Managed:            false,
 	})
-	// 5) Provisioning timeout (>25 min for auction) -> auto-canceled and deleted.
+	// 5) Provisioning timeout (>45 min for auction) -> auto-canceled and deleted.
 	f.exec(`INSERT INTO devbox_instances (account_id, host_name, provider, provider_instance_id, hourly_usd, state, created_at, hard_expires_at)
 		VALUES ($1, 'devbox-stuck-prov', 'hetzner_auction', 'stuck-prov-1', 0.18, 'provisioning', $2, $3)`,
-		f.accountID, t0.Add(-30*time.Minute), t0.Add(8*time.Hour))
+		f.accountID, t0.Add(-50*time.Minute), t0.Add(8*time.Hour))
 	fp.InjectOrphan(devbox.ProviderInstance{
 		ProviderInstanceID: "stuck-prov-1",
 		HostName:           "devbox-stuck-prov",
 		IP:                 "192.0.2.13",
-		CreatedAt:          t0.Add(-30 * time.Minute),
+		CreatedAt:          t0.Add(-50 * time.Minute),
 		Managed:            true,
 	})
 

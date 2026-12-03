@@ -3042,8 +3042,12 @@ the account and enrollment routes, the host binaries and the streams (with a hos
 - `POST /api/devbox/proposals/{id}/approve` `{"idleTimeoutMin"?, "hardLifetimeMin"?,
   "spendCapUsd"?}` and `.../deny` `{}`: the human decides a proposal (browser session only; 404 for
   another account's, 409 once decided or expired). Approving records the box (`state:
-  "provisioning"`) and answers at once; the order and install (about 20 minutes on a Hetzner auction
-  box) run on the server, so closing the page does not cancel them. `devbox_proposal_status` shows
+  "provisioning"`) and answers at once; the order and install (usually 5 to 10 minutes on a Hetzner
+  auction box) run on the server, so closing the page does not cancel them. An auction box has 45
+  minutes to become ready: Create waits up to 30 for Robot to deliver the server, which usually
+  takes 3 to 7 but has taken over 15, and keeps the rest for the install, unlock and readiness
+  checks. An order still undelivered then fails the box; if Robot delivers it later, the orphan
+  sweep wipes and cancels it. `devbox_proposal_status` shows
   how it goes (`devbox_state`, `devbox_error`), and the Grimm stream's `devbox_proposals` event
   carries it to the card. A Create that fails marks the box `failed` and removes its ephemeral
   `hosts` and `host_keys` rows.

@@ -1191,3 +1191,65 @@ func TestRobotCreateFitsInsideTheAuctionProvisionTimeout(t *testing.T) {
 		t.Errorf("create deadline %s, want under %s", d, devbox.AuctionProvisionTimeout)
 	}
 }
+
+// Robot usually delivers an auction server in 3 to 7 minutes, but one order on 2026-12-03 was
+// still "in process" when the old fixed 15-minute wait ran out, and the box failed with a bare
+// "context deadline exceeded". The wait now takes the Create budget less what the work after
+// delivery needs, so a slow delivery still gets a box.
+func TestRobotOrderWaitCoversASlowDelivery(t *testing.T) {
+	t.Parallel()
+	p := &devbox.RobotProvider{}
+	wait := p.OrderDeadline()
+	if wait < 25*time.Minute {
+		t.Errorf("order wait %s, want at least 25m: a delivery past 15m must still succeed", wait)
+	}
+	if rest := p.CreateDeadline() - wait; rest < devbox.RobotPostDeliveryReserve {
+		t.Errorf("after the order wait, Create has %s left, want at least %s to install and unlock",
+			rest, devbox.RobotPostDeliveryReserve)
+	}
+	// The reconciler's provisioning timeout also covers the readiness checks after Create.
+	if rest := devbox.AuctionProvisionTimeout - wait; rest < 15*time.Minute {
+		t.Errorf("after the order wait, provisioning has %s left, want at least 15m", rest)
+	}
+
+	// An explicit OrderTimeout still wins, and never runs past the Create deadline.
+	p.OrderTimeout = 5 * time.Minute
+	if got := p.OrderDeadline(); got != 5*time.Minute {
+		t.Errorf("explicit order wait = %s, want 5m", got)
+	}
+	short := &devbox.RobotProvider{CreateTimeout: 4 * time.Minute}
+	if got := short.OrderDeadline(); got <= 0 || got >= 4*time.Minute {
+		t.Errorf("order wait under a 4m Create = %s, want positive and shorter", got)
+	}
+}
+
+// An order Robot never delivers fails with what happened (the order, how long it waited and its
+// last status) and says the orphan sweep cancels the server if it is delivered later.
+func TestRobotCreateNamesAnUndeliveredOrder(t *testing.T) {
+	t.Parallel()
+	box := newFakeBox(t)
+	robot := newFakeRobot(t, box, standardListings()...)
+	robot.with(func() { robot.readyAfter = math.MaxInt })
+	p := newRobotProvider(t, robot, box)
+	p.OrderTimeout = 50 * time.Millisecond
+	spec, err := p.Quote(context.Background(), 48, 8, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = p.Create(context.Background(), devbox.CreateReq{DevboxID: "11111111-2222-3333-4444-555555555555",
+		HostName: "devbox-20261129-a1b2", Spec: spec, HardExpiresAt: testNow.Add(8 * time.Hour), SpendCapUSD: 2.50})
+	if err == nil {
+		t.Fatal("Create succeeded for an order Robot never delivered")
+	}
+	for _, want := range []string{"devbox order B20261129-1", "not delivered", `"in process"`, "orphan sweep"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %q, want it to contain %q", err, want)
+		}
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("err = %v, want it to wrap context.DeadlineExceeded", err)
+	}
+	if robot.keyCount() != 0 {
+		t.Errorf("the temporary Robot key was left behind")
+	}
+}
