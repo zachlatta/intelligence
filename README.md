@@ -859,9 +859,10 @@ Each git workspace's diff goes up the stream when it changed, one `diff` frame p
 the workspace's work changed against its base branch (from the merge base), with uncommitted and
 untracked files, as the daemon parses it for its own diff view (`checkout.diff.get`, mode `all`).
 Reading a diff runs git, so the host reads a workspace's again only when its diff stat, branch or
-directory moved, when an agent's transcript shows a tool call that may write files (an edit, a write
-or a shell command), every 30 seconds while an agent in it is working, once after the agent stops (for
-its last edits), and on each new stream; it sends it only when it differs from what it last sent. A
+directory moved, when the transcript of an agent in it shows a tool call that may write files (an
+edit, a write or a shell command), every 30 seconds while an agent in it is working, once after the
+agent stops (for its last edits), and on each new stream; not after every report, which comes about
+once a second while agents work. It sends it only when it differs from what it last sent. A
 line is cut after 4 KB, and past 2 MB of a workspace's files the biggest lose their hunks (status
 `too_large`, counts kept). A diff the daemon cannot read is sent with its reason. The server keeps
 each workspace's newest, and drops it when a host connected to its daemon no longer lists the

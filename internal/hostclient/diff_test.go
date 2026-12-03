@@ -255,3 +255,108 @@ func TestDiffSyncStopsWhenItsPassRunsOutOfTime(t *testing.T) {
 		t.Errorf("reads = %v, want only the first", reads)
 	}
 }
+
+// TestDiffSyncAfterAReportOrAnEditReadsOnlyWhatMayHaveChanged: the host stores a report about once
+// a second while agents work, and reading every busy workspace's diff after each one (git, in the
+// daemon) was nearly half of all the daemon's requests: 440,000 diffs a day on one host, enough to
+// slow every other request until callers gave up. After a report, a diff is read only when its
+// stat moved or its agent just stopped; after a file edit, only the editing agent's; every busy one
+// only on the fallback tick (Sync).
+func TestDiffSyncAfterAReportOrAnEditReadsOnlyWhatMayHaveChanged(t *testing.T) {
+	t.Parallel()
+	f := &fakeDiffs{diffs: map[string]paseo.CheckoutDiff{}}
+	f.set("/w/a", diffFile("a.go", "one"))
+	f.set("/w/b", diffFile("b.go", "one"))
+	s := f.sync()
+	snap := PaseoStatus{Connected: true, Workspaces: []Workspace{gitWorkspace("a", "/w/a", 1), gitWorkspace("b", "/w/b", 1)},
+		Agents: []Agent{{ID: "ag-a", WorkspaceID: "a", Status: "idle"}, {ID: "ag-b", WorkspaceID: "b", Status: "idle"}}}
+	ctx := context.Background()
+	_ = s.SyncChanged(ctx, snap, nil)
+	if reads, _ := f.take(); len(reads) != 2 {
+		t.Fatalf("first pass: reads %v, want both", reads)
+	}
+
+	// both agents start working; nothing moved yet
+	snap.Agents[0].Status, snap.Agents[1].Status = "running", "running"
+	_ = s.SyncChanged(ctx, snap, nil)
+	if reads, _ := f.take(); len(reads) != 0 {
+		t.Errorf("report, nothing moved: reads %v, want none", reads)
+	}
+
+	// one agent edits a file: only its workspace is read
+	_ = s.SyncChanged(ctx, snap, map[string]bool{"ag-b": true})
+	if reads, _ := f.take(); len(reads) != 1 || reads[0] != "/w/b" {
+		t.Errorf("edit by ag-b: reads %v, want /w/b alone", reads)
+	}
+
+	// the daemon's diff stat of a moves: a is read
+	snap.Workspaces[0].Additions = 2
+	_ = s.SyncChanged(ctx, snap, nil)
+	if reads, _ := f.take(); len(reads) != 1 || reads[0] != "/w/a" {
+		t.Errorf("stat moved: reads %v, want /w/a alone", reads)
+	}
+
+	// the fallback tick reads every busy workspace
+	_ = s.Sync(ctx, snap)
+	if reads, _ := f.take(); len(reads) != 2 {
+		t.Errorf("tick: reads %v, want both", reads)
+	}
+
+	// both stop: one more read each catches their last edits, then none
+	snap.Agents[0].Status, snap.Agents[1].Status = "idle", "idle"
+	_ = s.SyncChanged(ctx, snap, nil)
+	if reads, _ := f.take(); len(reads) != 2 {
+		t.Errorf("just stopped: reads %v, want both", reads)
+	}
+	_ = s.SyncChanged(ctx, snap, nil)
+	if reads, _ := f.take(); len(reads) != 0 {
+		t.Errorf("idle: reads %v", reads)
+	}
+}
+
+// TestDiffSyncReadsOnceAfterAnAgentStopsThatWasNeverReadWhileItWorked: an agent that worked
+// between ticks and changed nothing the daemon's stat shows still gets its last read.
+func TestDiffSyncReadsOnceAfterAnAgentStopsThatWasNeverReadWhileItWorked(t *testing.T) {
+	t.Parallel()
+	f := &fakeDiffs{diffs: map[string]paseo.CheckoutDiff{}}
+	f.set("/w/a", diffFile("a.go", "one"))
+	s := f.sync()
+	snap := PaseoStatus{Connected: true, Workspaces: []Workspace{gitWorkspace("a", "/w/a", 1)},
+		Agents: []Agent{{ID: "ag", WorkspaceID: "a", Status: "idle"}}}
+	ctx := context.Background()
+	_ = s.SyncChanged(ctx, snap, nil)
+	f.take()
+	snap.Agents[0].Status = "running"
+	_ = s.SyncChanged(ctx, snap, nil)
+	snap.Agents[0].Status = "idle"
+	_ = s.SyncChanged(ctx, snap, nil)
+	if reads, _ := f.take(); len(reads) != 1 {
+		t.Errorf("reads %v, want the one after it stopped", reads)
+	}
+}
+
+// TestEditsGatherTheEditingAgentsUntilTheNextDiffPass: edits between two passes wake the diff
+// loop once and name every agent that edited.
+func TestEditsGatherTheEditingAgentsUntilTheNextDiffPass(t *testing.T) {
+	t.Parallel()
+	e := &edits{wake: make(chan struct{}, 1)}
+	e.add("a1")
+	e.add("a2")
+	e.add("a1")
+	select {
+	case <-e.wake:
+	default:
+		t.Fatal("no wake after an edit")
+	}
+	select {
+	case <-e.wake:
+		t.Fatal("woke twice for one pass")
+	default:
+	}
+	if got := e.take(); len(got) != 2 || !got["a1"] || !got["a2"] {
+		t.Errorf("take = %v", got)
+	}
+	if got := e.take(); len(got) != 0 {
+		t.Errorf("second take = %v, want none", got)
+	}
+}

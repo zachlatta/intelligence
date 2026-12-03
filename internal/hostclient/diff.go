@@ -57,9 +57,32 @@ func (s *DiffSync) Reset() {
 	s.mu.Unlock()
 }
 
-// Sync reads the diffs of snap's git workspaces that may have changed and sends those that did. A
-// read that fails for want of the daemon is returned, and that workspace is read again next time.
+// Sync reads the diffs of snap's git workspaces that may have changed, every one an agent works in
+// among them, and sends those that did: the fallback that catches what the daemon's diff stat
+// missed. A read that fails for want of the daemon is returned, and that workspace is read again
+// next time.
 func (s *DiffSync) Sync(ctx context.Context, snap PaseoStatus) error {
+	return s.sync(ctx, snap, func(string) bool { return true })
+}
+
+// SyncChanged is Sync for what a report or an edit shows: it reads a workspace an agent works in
+// only when the agent's transcript showed it editing (edited, by agent id). The rest are read as
+// Sync reads them: when their diff stat, branch or directory moved, and once after their agent
+// stops. A host stores a report about once a second while agents work, and a diff runs git in the
+// daemon: reading every busy workspace after each report kept the daemon busy with diffs.
+func (s *DiffSync) SyncChanged(ctx context.Context, snap PaseoStatus, edited map[string]bool) error {
+	editing := map[string]bool{}
+	for _, a := range snap.Agents {
+		if edited[a.ID] {
+			editing[a.WorkspaceID] = true
+		}
+	}
+	return s.sync(ctx, snap, func(workspaceID string) bool { return editing[workspaceID] })
+}
+
+// sync reads each git workspace whose diff may have changed: one never sent, one whose stat moved,
+// one whose agent just stopped, and one an agent works in when reread says so.
+func (s *DiffSync) sync(ctx context.Context, snap PaseoStatus, reread func(workspaceID string) bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !snap.Connected {
@@ -91,7 +114,11 @@ func (s *DiffSync) Sync(ctx context.Context, snap PaseoStatus) error {
 		}
 		present[w.ID] = true
 		stat := fmt.Sprint(w.Directory, "\x00", w.Branch, "\x00", w.Dirty, w.Additions, w.Deletions)
-		if _, ok := s.sent[w.ID]; ok && s.stat[w.ID] == stat && !busy[w.ID] && !s.working[w.ID] {
+		stopped := s.working[w.ID] && !busy[w.ID] // one more read catches the agent's last edits
+		if _, ok := s.sent[w.ID]; ok && s.stat[w.ID] == stat && !stopped && !(busy[w.ID] && reread(w.ID)) {
+			if busy[w.ID] {
+				s.working[w.ID] = true // so it is read once after its agent stops
+			}
 			continue
 		}
 		d, err := s.Read(ctx, w.Directory)

@@ -106,7 +106,7 @@ func (b *Client) Run(ctx context.Context) error {
 	}
 	reported := &latest{wake: make(chan struct{}, 1)}
 	diffed := &latest{wake: make(chan struct{}, 1)}
-	diffDirty := make(chan struct{}, 1)
+	edited := &edits{wake: make(chan struct{}, 1)}
 	if b.Sandbox != nil && b.Watcher != nil && b.Watcher.Sandbox == nil {
 		b.Watcher.Sandbox = b.Sandbox
 	}
@@ -116,8 +116,8 @@ func (b *Client) Run(ctx context.Context) error {
 		b.Link.Run,
 		b.runCommands,
 		b.watchPermissions,
-		func(ctx context.Context) { b.syncTranscripts(ctx, reported, diffDirty) },
-		func(ctx context.Context) { b.syncDiffs(ctx, diffed, diffDirty) },
+		func(ctx context.Context) { b.syncTranscripts(ctx, reported, edited) },
+		func(ctx context.Context) { b.syncDiffs(ctx, diffed, edited) },
 		func(ctx context.Context) { b.update(ctx, versions) },
 	}
 	if b.Usage != nil {
@@ -265,18 +265,11 @@ func (b *Client) syncSchedules(ctx context.Context) {
 // knows the agents) and, while one is running, every LiveEvery. A live agent's (LiveLabel) is
 // copied as the daemon pushes each change to its timeline, paced by livePace, so a page that
 // streams it sees its words as they come.
-func (b *Client) syncTranscripts(ctx context.Context, reported *latest, diffDirty chan<- struct{}) {
+func (b *Client) syncTranscripts(ctx context.Context, reported *latest, edited *edits) {
 	ts := &TranscriptSync{
 		Host: b.Name, Timeline: b.Watcher.Timeline, Cursors: b.Link.TranscriptCursors, Send: b.Link.Transcript,
-		DirExists: b.DirExists,
-		OnFileEdit: func(string) {
-			if diffDirty != nil {
-				select {
-				case diffDirty <- struct{}{}:
-				default:
-				}
-			}
-		},
+		DirExists:  b.DirExists,
+		OnFileEdit: edited.add,
 	}
 	live := time.NewTicker(b.LiveEvery)
 	defer live.Stop()
@@ -425,15 +418,18 @@ func (p *livePace) take(agents []Agent, now time.Time) ([]Agent, time.Duration) 
 	return ready, wait
 }
 
-// syncDiffs sends the git workspaces' diffs that changed after each stored report, when a
-// transcript shows a file write/edit, and on a DiffEvery (default 30s) fallback while an agent works.
-func (b *Client) syncDiffs(ctx context.Context, reported *latest, diffDirty <-chan struct{}) {
+// syncDiffs sends the git workspaces' diffs that changed: after each stored report those whose
+// diff stat moved, when a transcript shows an agent editing its workspace's, and every busy one on
+// a DiffEvery (default 30s) fallback while an agent works.
+func (b *Client) syncDiffs(ctx context.Context, reported *latest, edited *edits) {
 	ds := &DiffSync{Read: b.Watcher.CheckoutDiff, Send: b.Link.Diff}
 	tick := time.NewTicker(b.DiffEvery)
 	defer tick.Stop()
 	lastErr := ""
 	for {
 		var snap PaseoStatus
+		var changed map[string]bool // the agents that edited, when not every busy workspace is read
+		all := false
 		select {
 		case <-ctx.Done():
 			return
@@ -443,15 +439,21 @@ func (b *Client) syncDiffs(ctx context.Context, reported *latest, diffDirty <-ch
 			if fresh {
 				ds.Reset() // the server may have lost them while the stream was down
 			}
-		case <-diffDirty:
-			snap = b.Watcher.Snapshot()
+		case <-edited.wake:
+			snap, changed = b.Watcher.Snapshot(), edited.take()
 		case <-tick.C:
 			if snap = b.Watcher.Snapshot(); !anyRunning(snap.Agents) {
 				continue
 			}
+			all = true
 		}
 		syncCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		err := ds.Sync(syncCtx, snap)
+		var err error
+		if all {
+			err = ds.Sync(syncCtx, snap)
+		} else {
+			err = ds.SyncChanged(syncCtx, snap, changed)
+		}
 		cancel()
 		if msg := fmt.Sprint(err); err != nil && msg != lastErr && !errors.Is(err, ErrNotConnected) &&
 			!errors.Is(err, errNoDaemon) && ctx.Err() == nil {
@@ -461,6 +463,34 @@ func (b *Client) syncDiffs(ctx context.Context, reported *latest, diffDirty <-ch
 			lastErr = ""
 		}
 	}
+}
+
+// edits gathers the agents whose transcripts showed a file edit since the last diff pass.
+type edits struct {
+	mu   sync.Mutex
+	ids  map[string]bool
+	wake chan struct{}
+}
+
+func (e *edits) add(agentID string) {
+	e.mu.Lock()
+	if e.ids == nil {
+		e.ids = map[string]bool{}
+	}
+	e.ids[agentID] = true
+	e.mu.Unlock()
+	select {
+	case e.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (e *edits) take() map[string]bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	ids := e.ids
+	e.ids = nil
+	return ids
 }
 
 func (b *Client) runCommands(ctx context.Context) {
