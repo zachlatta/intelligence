@@ -523,6 +523,11 @@ type hostSettings struct {
 	// HOST_DEVBOX_WIPE: "on" lets the server's devbox_header_wipe destroy this host's LUKS header at
 	// teardown (devbox-wipe header --live). Only devbox provisioning writes it; default off.
 	DevboxWipe bool
+	// AgentEnv is added to every agent the host starts: on a devbox, the US agent proxy's env
+	// (hostclient.AgentProxyEnv) from HOST_AGENT_PROXY (http://<host>:<port>, a CONNECT proxy on the
+	// tailnet) and HOST_AGENT_NO_PROXY (extra hosts its agents reach directly, comma-separated).
+	// Only devbox provisioning writes them; default none.
+	AgentEnv map[string]string
 }
 
 func hostConfig(getenv func(string) string, hostname func() (string, error)) (hostSettings, error) {
@@ -536,6 +541,13 @@ func hostConfig(getenv func(string) string, hostname func() (string, error)) (ho
 		c.DevboxWipe = true
 	default:
 		return c, fmt.Errorf("HOST_DEVBOX_WIPE %q: want on or off", v)
+	}
+	noProxy, err := hostclient.ParseNoProxy(getenv("HOST_AGENT_NO_PROXY"))
+	if err != nil {
+		return c, fmt.Errorf("HOST_AGENT_NO_PROXY: %w", err)
+	}
+	if c.AgentEnv, err = hostclient.AgentProxyEnv(getenv("HOST_AGENT_PROXY"), c.Server, noProxy); err != nil {
+		return c, fmt.Errorf("HOST_AGENT_PROXY: %w", err)
 	}
 	switch c.ProbeSocket {
 	case "":
@@ -614,6 +626,10 @@ func runHost(ctx context.Context) error {
 			FleetHostsFile: filepath.Join(os.Getenv("HOME"), ".config", "intelligence", hostclient.FleetHostsFileName)}}
 	if c.DevboxWipe {
 		b.Watcher.HeaderWipe = hostclient.LiveHeaderWipe
+	}
+	if c.AgentEnv != nil {
+		b.Watcher.AgentEnv = c.AgentEnv
+		log.Printf("agents reach their providers through %s", c.AgentEnv["HTTPS_PROXY"])
 	}
 	if c.AutoUpdate {
 		if up, err := newUpdater(c, v); err != nil {

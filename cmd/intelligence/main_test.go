@@ -501,6 +501,40 @@ func TestHostConfigBrokerDir(t *testing.T) {
 	}
 }
 
+// A devbox's host.env names the US agent proxy (HOST_AGENT_PROXY, with HOST_AGENT_NO_PROXY's extra
+// direct hosts): every agent the host starts gets the proxy env, with the server's host direct.
+// Any other host has none, and its agents run as before.
+func TestHostConfigAgentProxy(t *testing.T) {
+	h := func() (string, error) { return "h", nil }
+	c, err := hostConfig(env(map[string]string{"HOST_SERVER": "https://x.example.com"}), h)
+	if err != nil || c.AgentEnv != nil {
+		t.Errorf("default: %v, %v", c.AgentEnv, err)
+	}
+	c, err = hostConfig(env(map[string]string{"HOST_SERVER": "https://intelligence.example.com",
+		"HOST_AGENT_PROXY": "http://192.0.2.10:3128", "HOST_AGENT_NO_PROXY": "pdw.example.org,198.51.100.0/24"}), h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.AgentEnv["HTTPS_PROXY"] != "http://192.0.2.10:3128" || c.AgentEnv["NODE_USE_ENV_PROXY"] != "1" {
+		t.Errorf("env %v", c.AgentEnv)
+	}
+	for _, want := range []string{",intelligence.example.com,", ",pdw.example.org,", ",198.51.100.0/24"} {
+		if !strings.Contains(c.AgentEnv["NO_PROXY"]+",", want) {
+			t.Errorf("NO_PROXY %q lacks %q", c.AgentEnv["NO_PROXY"], want)
+		}
+	}
+	for _, bad := range []map[string]string{
+		{"HOST_AGENT_PROXY": "https://192.0.2.10:3128"},
+		{"HOST_AGENT_PROXY": "http://user:pw@192.0.2.10:3128"},
+		{"HOST_AGENT_PROXY": "http://192.0.2.10:3128", "HOST_AGENT_NO_PROXY": "bad host"},
+	} {
+		bad["HOST_SERVER"] = "https://x"
+		if _, err := hostConfig(env(bad), h); err == nil {
+			t.Errorf("%v accepted", bad)
+		}
+	}
+}
+
 func TestServerConfigDevboxAutoscaling(t *testing.T) {
 	base := map[string]string{
 		"DATABASE_URL":          "postgres://app:p@db/app",

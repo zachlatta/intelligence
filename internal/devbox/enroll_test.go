@@ -2,12 +2,15 @@ package devbox_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
@@ -260,5 +263,132 @@ func TestEnqueueRefusesHeaderWipe(t *testing.T) {
 	var bad *fleet.BadCommandError
 	if !errors.As(err, &bad) {
 		t.Errorf("enqueue devbox_header_wipe: err = %v", err)
+	}
+}
+
+// DEVBOXES_AGENT_PROXY_URL (the US CONNECT proxy on the tailnet) and DEVBOXES_AGENT_NO_PROXY reach
+// each box's host.env, so its host client starts every agent through the proxy (and nothing else:
+// the box's own git, Docker, apt and uv stay direct). Without them host.env is as before.
+func TestEnrollmentNamesTheAgentProxy(t *testing.T) {
+	t.Parallel()
+	env := robotEnv()
+	env["DEVBOXES_AGENT_PROXY_URL"] = " http://192.0.2.10:3128/ "
+	env["DEVBOXES_AGENT_NO_PROXY"] = "pdw.example.org, 198.51.100.0/24"
+	p, err := devbox.RobotProviderFromEnv(func(k string) string { return env[k] }, newFakeBox(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := p.Overlay(context.Background(), devbox.CreateReq{HostName: "devbox-x", HostKey: "ibk_test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "HOST_SERVER=" + testServerURL + "\nHOST_NAME=devbox-x\nHOST_DEVBOX_WIPE=on\n" +
+		"HOST_AGENT_PROXY=http://192.0.2.10:3128\nHOST_AGENT_NO_PROXY=pdw.example.org,198.51.100.0/24\n"
+	if got := string(files[0].Data); files[0].Path != "home/zrl/.config/intelligence/host.env" || got != want {
+		t.Errorf("host.env %s = %q, want %q", files[0].Path, got, want)
+	}
+	for name, bad := range map[string]map[string]string{
+		"https proxy":      {"DEVBOXES_AGENT_PROXY_URL": "https://192.0.2.10:3128"},
+		"proxy with creds": {"DEVBOXES_AGENT_PROXY_URL": "http://u:p@192.0.2.10:3128"},
+		"proxy no port":    {"DEVBOXES_AGENT_PROXY_URL": "http://192.0.2.10"},
+		"bad no_proxy":     {"DEVBOXES_AGENT_PROXY_URL": "http://192.0.2.10:3128", "DEVBOXES_AGENT_NO_PROXY": "a b"},
+		"no_proxy alone":   {"DEVBOXES_AGENT_NO_PROXY": "pdw.example.org"},
+	} {
+		env := robotEnv()
+		for k, v := range bad {
+			env[k] = v
+		}
+		if _, err := devbox.RobotProviderFromEnv(func(k string) string { return env[k] }, newFakeBox(t)); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+}
+
+var (
+	hex64  = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	uuidV4 = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+)
+
+// Every box an account provisions presents one stable synthetic device to each provider (one
+// "burst workstation"), not a new machine per box: the same Claude machineID and userID
+// (~/.claude.json), Codex installation_id and Antigravity installation_id, in each box's overlay
+// before its first boot, so no CLI makes its own. They are made once per account, kept in
+// ephemeral_host_device_ids, and differ from any other host's (they are random) and other accounts'.
+func TestProvisionedRobotBoxesShareOneDeviceIdentity(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := context.Background()
+	box := newFakeBox(t)
+	robot := newFakeRobot(t, box, standardListings()...)
+	env := robotEnv()
+	p, err := devbox.RobotProviderFromEnv(func(k string) string { return env[k] }, box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Robot = robot.client()
+	p.PollEvery, p.Now, p.Logf = time.Millisecond, func() time.Time { return testNow }, func(string, ...any) {}
+	rec := &devbox.Reconciler{DB: f.d.Owner, Providers: map[string]devbox.Provider{p.Name(): p},
+		Now: func() time.Time { return testNow }}
+
+	ids, err := rec.DeviceIDs(ctx, f.accountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hex64.MatchString(ids.ClaudeMachineID) || !hex64.MatchString(ids.ClaudeUserID) || ids.ClaudeMachineID == ids.ClaudeUserID ||
+		!uuidV4.MatchString(ids.CodexInstallationID) || !uuidV4.MatchString(ids.AntigravityInstallationID) ||
+		ids.CodexInstallationID == ids.AntigravityInstallationID {
+		t.Fatalf("ids %+v", ids)
+	}
+	again, err := rec.DeviceIDs(ctx, f.accountID)
+	if err != nil || again != ids {
+		t.Fatalf("second read %+v, %v; want %+v", again, err, ids)
+	}
+	var other int64
+	if err := f.d.Owner.QueryRow(ctx, `INSERT INTO accounts (username, password_hash, role_name) VALUES ('other', '-', 'other_devbox_ids_role') RETURNING id`).Scan(&other); err != nil {
+		t.Fatal(err)
+	}
+	if o, err := rec.DeviceIDs(ctx, other); err != nil || o == ids || o.ClaudeMachineID == ids.ClaudeMachineID ||
+		o.CodexInstallationID == ids.CodexInstallationID || o.AntigravityInstallationID == ids.AntigravityInstallationID {
+		t.Errorf("another account's ids %+v, %v", o, err)
+	}
+
+	if _, err := rec.Provision(ctx, f.accountID, "devbox-20261130-ids", approved(t, p), devbox.ProvisionOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	file := func(path string, mode int64) string {
+		t.Helper()
+		h := box.overlayHdr[path]
+		if h == nil {
+			t.Fatalf("overlay has no %s (has %v)", path, keys(box.overlay))
+		}
+		if h.Mode != mode || h.Uid != 1000 || h.Gid != 1000 {
+			t.Errorf("%s: mode %o owner %d:%d, want %o 1000:1000", path, h.Mode, h.Uid, h.Gid, mode)
+		}
+		return string(box.overlay[path])
+	}
+	var claude map[string]any
+	if err := json.Unmarshal([]byte(file("home/zrl/.claude.json", 0o600)), &claude); err != nil {
+		t.Fatal(err)
+	}
+	if len(claude) != 2 || claude["machineID"] != ids.ClaudeMachineID || claude["userID"] != ids.ClaudeUserID {
+		t.Errorf(".claude.json = %v, want %+v", claude, ids)
+	}
+	// the CLIs write theirs with no newline; a per-login CODEX_HOME and agy HOME link these in
+	if got := file("home/zrl/.codex/installation_id", 0o644); got != ids.CodexInstallationID {
+		t.Errorf("codex installation_id = %q, want %q", got, ids.CodexInstallationID)
+	}
+	if got := file("home/zrl/.gemini/antigravity-cli/installation_id", 0o644); got != ids.AntigravityInstallationID {
+		t.Errorf("agy installation_id = %q, want %q", got, ids.AntigravityInstallationID)
+	}
+
+	// the account reads its own (read-only SQL), and no other account's
+	var n int
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM ephemeral_host_device_ids WHERE account_id = $1 AND claude_machine_id = $2`,
+		f.accountID, ids.ClaudeMachineID).Scan(&n); err != nil || n != 1 {
+		t.Errorf("ephemeral_host_device_ids rows %d, %v", n, err)
+	}
+	reader := dbtest.Reader(t, f.d, "seed-host")
+	if err := reader.QueryRow(ctx, `SELECT count(*) FROM ephemeral_host_device_ids`).Scan(&n); err != nil || n != 1 {
+		t.Errorf("the account's reader sees %d rows, %v; want its own 1", n, err)
 	}
 }

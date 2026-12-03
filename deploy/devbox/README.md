@@ -206,6 +206,22 @@ from the environment (`DEVBOXES_ROBOT_USER`, `DEVBOXES_ROBOT_PASSWORD`, `DEVBOXE
   when `tailscaled` starts and deletes the key file once the box has joined. The key must be a
   reusable, ephemeral, pre-approved auth key with a tag (such as `tag:devbox`) whose ACL lets the box
   reach the server's HTTPS port: ephemeral, so a cancelled box leaves the tailnet on its own.
+- **Agent egress.** With `DEVBOXES_AGENT_PROXY_URL` (`http://<host>:<port>`, an HTTP CONNECT proxy
+  on the tailnet, on a US network), `host.env` also has `HOST_AGENT_PROXY` (and
+  `HOST_AGENT_NO_PROXY` from `DEVBOXES_AGENT_NO_PROXY`). The host client then starts every agent with
+  the proxy variables in its Paseo env (`hostclient.AgentProxyEnv`), so `claude`, `codex` and `agy`
+  reach their providers from the proxy's network, through a plain TCP tunnel that keeps each CLI's own
+  TLS. Nothing else on the box gets them: git, Docker, apt and uv stay direct, and `NO_PROXY` keeps
+  an agent's own tools direct for the hosts they fetch from. The tag's ACL must also let the box
+  reach the proxy's port. Checked offline (a recording proxy, `docker run --network none`): all three
+  CLIs send every request through `HTTPS_PROXY` and resolve no provider name themselves; agy's
+  language server runs inside the agy process (on loopback), and agy reads `HTTPS_PROXY`, not
+  `grpc_proxy`.
+- **Device.** Every box of an account presents the same synthetic device to each provider: the
+  reconciler makes it once per account (`ephemeral_host_device_ids`, random) and the overlay writes
+  `~zrl/.claude.json` (`machineID`, `userID`; 0600), `~zrl/.codex/installation_id` and
+  `~zrl/.gemini/antigravity-cli/installation_id` (0644) before the first boot. Each CLI keeps the
+  ones it finds, and a leased login's own `CODEX_HOME` or agy `HOME` links them in.
 
 Each box is named `<prefix>-YYYYMMDD-<6 hex>` (the UTC approval date and three random bytes): its
 Robot `server_name`, `/etc/hostname` and fleet host name. `DEVBOXES_NAME_PREFIX` sets the prefix

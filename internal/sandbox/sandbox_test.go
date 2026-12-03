@@ -534,3 +534,20 @@ func TestExecRecoversStoppedContainerAndForwardsIntelligenceEnv(t *testing.T) {
 		t.Fatalf("unexpected secret leaked in %s", joined)
 	}
 }
+
+// An agent on a devbox carries the US agent proxy's env (hostclient.AgentProxyEnv); in a sandbox
+// (host network) its CLI gets the same, so its provider traffic never leaves the box directly.
+func TestShouldForwardEnvForwardsTheAgentProxy(t *testing.T) {
+	t.Parallel()
+	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "grpc_proxy",
+		"NO_PROXY", "no_proxy", "NODE_USE_ENV_PROXY"} {
+		if !shouldForwardEnv(k) {
+			t.Errorf("%s is not forwarded into the sandbox", k)
+		}
+	}
+	for _, k := range []string{"ALL_PROXY", "SSH_AUTH_SOCK", "UNRELATED_SECRET"} {
+		if shouldForwardEnv(k) {
+			t.Errorf("%s is forwarded", k)
+		}
+	}
+}

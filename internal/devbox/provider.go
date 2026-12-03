@@ -64,6 +64,9 @@ type CreateReq struct {
 	// host_keys. It exists only in this request: the provider installs it on the box (Enrollment)
 	// and never logs or keeps it.
 	HostKey string
+	// DeviceIDs is the account's synthetic device (Reconciler.DeviceIDs), which the provider
+	// installs on the box (Enrollment) before its first boot. Zero: none.
+	DeviceIDs DeviceIDs
 }
 
 // step reports a provisioning step through OnStep, if set.

@@ -25,6 +25,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	deploydevbox "github.com/zachlatta/intelligence/deploy/devbox"
+	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
 // ProviderHetznerAuction is the Robot provider's name (devbox_instances.provider).
@@ -1078,6 +1079,11 @@ func (p *RobotProvider) wipe(ctx context.Context, providerID string, n int) (Wip
 //	                                                 (one of the two is required)
 //	DEVBOXES_TAILSCALE_AUTH_KEY                      a reusable, ephemeral, pre-approved, tagged
 //	                                                 Tailscale auth key each box joins the tailnet with (required)
+//	DEVBOXES_AGENT_PROXY_URL                         the HTTP CONNECT proxy (http://<host>:<port>, on the
+//	                                                 tailnet, on a US network) each box's agents reach
+//	                                                 their providers through; default none (direct)
+//	DEVBOXES_AGENT_NO_PROXY                          extra hosts (comma-separated) the agents reach
+//	                                                 directly, beyond hostclient.AgentProxyEnv's
 //	DEVBOXES_EUR_USD                                 USD per EUR; default 1.20
 //	DEVBOXES_MAX_HOURLY_USD                          price ceiling; default $2.50 / 8 h
 //	DEVBOXES_MIN_RAM_GIB                             default 32
@@ -1123,6 +1129,15 @@ func RobotProviderFromEnv(getenv func(string) string, x Executor) (*RobotProvide
 	enroll, err := NewEnrollment(serverURL, tsKey)
 	if err != nil {
 		return nil, err
+	}
+	if enroll.AgentProxy, err = hostclient.ParseAgentProxy(getenv("DEVBOXES_AGENT_PROXY_URL")); err != nil {
+		return nil, fmt.Errorf("DEVBOXES_AGENT_PROXY_URL: %w", err)
+	}
+	if enroll.AgentNoProxy, err = hostclient.ParseNoProxy(getenv("DEVBOXES_AGENT_NO_PROXY")); err != nil {
+		return nil, fmt.Errorf("DEVBOXES_AGENT_NO_PROXY: %w", err)
+	}
+	if enroll.AgentProxy == "" && len(enroll.AgentNoProxy) > 0 {
+		return nil, errors.New("DEVBOXES_AGENT_NO_PROXY is set without DEVBOXES_AGENT_PROXY_URL")
 	}
 	p.Overlay = func(_ context.Context, req CreateReq) ([]OverlayFile, error) { return enroll.Files(req) }
 	if p.Robot.BaseURL == "" {
