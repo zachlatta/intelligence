@@ -731,15 +731,15 @@ func (r runRow) RetryInQueue() bool {
 	return r.Position > 0 && r.StartRetryAt != nil && r.Status != workflow.Queued
 }
 
-// WaitsForReconnect says r's start retry waits up to workflow.ReconnectWaitLimit for its host to
-// reconnect rather than workflow.RetryWaitLimit: the host is offline or its Paseo daemon is not
-// connected, and r has started no agent.
 // NothingRan says whether r has started no agent: no project finder and no orchestrator. A run
 // that fails so did no work, and its page says so in plain words.
 func (r runRow) NothingRan() bool { return r.Orchestrator == "" && r.ProjectAgent == "" }
 
+// WaitsForReconnect says r's start retry waits up to workflow.ReconnectWaitLimit for its host to
+// reconnect rather than workflow.RetryWaitLimit: the host is offline or its Paseo daemon is not
+// connected, and r has started no agent.
 func (r runRow) WaitsForReconnect() bool {
-	return r.StartRetryAt != nil && r.Orchestrator == "" && r.ProjectAgent == "" && r.RetryKeys && !r.DaemonConnected
+	return r.StartRetryAt != nil && r.NothingRan() && r.RetryKeys && !r.DaemonConnected
 }
 
 // ReconnectDeadline is when r fails if its host has not reconnected: ReconnectWaitLimit after its
