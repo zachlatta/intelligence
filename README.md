@@ -9,7 +9,7 @@ hosts and everything they report.
 
 ## How it fits together
 
-One binary, eleven commands:
+One binary, twelve commands:
 
 - `intelligence` (or `intelligence server`): the web app. It runs in Coolify with a Postgres
   database, reachable only on the tailnet.
@@ -45,6 +45,9 @@ One binary, eleven commands:
 - `intelligence broker enroll|wipe`: enrolls a dedicated subscription login with the server's
   subscription broker, for devboxes to lease, and wipes a devbox's leased credentials at teardown
   (Subscription broker, below). It reaches the server with the host's key.
+- `intelligence commit-check pre-commit|commit-msg`: what the commit hooks a host installs in a
+  public repository's workflow worktree run (Preflight, below). It refuses a commit that names one
+  of the account's runs, private repositories or hosts, and says what to write instead.
 - `intelligence vapid-keys`: generates a P-256 VAPID key pair and prints `VAPID_PUBLIC_KEY`,
   `VAPID_PRIVATE_KEY` and `VAPID_SUBJECT` for Web Push notifications (`-subject mailto:you@example.com`).
 - `intelligence version`: prints the commit the binary was built from.
@@ -2933,9 +2936,11 @@ that ref. The commit hooks never fetch.
   hostname's first label), which the server sends in each stream's hello and the host client
   writes to `~/.config/intelligence/fleet-hosts`, so a host that has connected needs no setup
   (a host name under four characters, or a machine's default such as `localhost` or `ubuntu`,
-  would flag ordinary words, so it is skipped); and each line of `~/.config/intelligence/private-strings` (or the file
-  `PREFLIGHT_PRIVATE_STRINGS` names), a person's own, which nothing writes. Both files stay
-  outside the repository. A merge counts only lines neither parent had, so lines merged from `main` are not
+  would flag ordinary words, so it is skipped); the account's recent run, proposal and session
+  ids and its private repositories, from `recent-ids` and `private-repos` beside it (below); a
+  date and time from the last 30 days in a message or comment; and each line of
+  `~/.config/intelligence/private-strings` (or the file `PREFLIGHT_PRIVATE_STRINGS` names), a
+  person's own, which nothing writes. These files stay outside the repository. A merge counts only lines neither parent had, so lines merged from `main` are not
   flagged again. It also flags agent output or data files that an outgoing commit adds.
   A line that a later commit removes is still published by the push, so the fix is to rewrite the
   commit.
@@ -2965,6 +2970,34 @@ on the message, so a private string never enters history. Concluding a merge che
 lines that neither side had. When a host makes a workflow run's worktree of a repository that
 ships `.githooks`, it sets that worktree's own `core.hooksPath` to it (`extensions.worktreeConfig`,
 `git config --worktree`), so the main checkout and other worktrees keep their own hooks.
+
+Every public repository a workflow worktree is made for gets the host's own commit hooks too, so
+what the Public repo check gate would send back is refused at commit time, in repositories that
+ship no hooks of their own as well:
+
+- **Which repositories.** The host asks GitHub, signed out, whether a worktree's origin is public
+  (a private repository is not found). A private repository, one not on GitHub, or one GitHub did
+  not answer for keeps its own hooks as before. The host keeps each answer for 12 hours and
+  reports it with its projects, so `host_repositories.visibility` says which are private.
+- **What they refuse.** `intelligence commit-check` checks the staged lines and the message for the
+  account's own data, never a committed list: the ids of its runs and proposals of the last 30 days
+  and its Grimm sessions (any prefix of 8 hex digits or more, dashed or not, in a branch name too),
+  and the worktree's own run (`intelligence.run` in its config); the names of the private
+  repositories its hosts report (owner/name, or the name alone); its hosts' names; and, in a
+  message or comment, a date and time from the last 30 days, a production timestamp. The server
+  sends the ids and repositories in each stream's hello, and again within a minute when they
+  change; the host client writes them to `~/.config/intelligence/recent-ids` and `private-repos`,
+  beside `fleet-hosts`. Preflight reads the same files, so `make preflight` checks them too.
+- **What to write instead.** Each refusal names the line and the placeholder: "a run", "a
+  proposal", "a session", "a private repo", "a host", or a made-up time such as
+  2024-01-02T03:04:05Z in a test.
+- **How.** The hooks are scripts in `~/.config/intelligence/commit-hooks`, the worktree's
+  `core.hooksPath`. Each runs the check, then the repository's own hook of the same name, from its
+  `.githooks` if it ships them, else from its hooks directory. They do not apply this repository's
+  hygiene rules to other repositories; `.githooks` still does here.
+
+The hooks are a first layer: the workflow's Public repo check gate still reviews every outgoing
+commit before it lands.
 
 `intelligence workflow next` and `skip` run the worktree's `scripts/preflight`, if its repository
 has one, and send the result with the move. A run whose preflight failed does not enter its

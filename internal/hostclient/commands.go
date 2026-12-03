@@ -662,7 +662,7 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 		}
 		if err == nil && workflowWorktree && ws.Directory != "" {
 			// before the orchestrator starts, so no commit in the run skips the repository's hooks
-			if herr := installWorktreeHooks(ctx, ws.Directory); herr != nil {
+			if herr := w.installWorktreeHooks(ctx, ws.Directory, a.Agent.Labels["intelligence.run"]); herr != nil {
 				log.Printf("workspace %s: commit hooks not installed: %v", ws.ID, herr)
 			}
 		}

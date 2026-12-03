@@ -40,6 +40,7 @@ type Frame struct {
 	Diff              *WorkspaceDiff        `json:"diff,omitempty"`           // diff: host -> server
 	Command           *Command              `json:"command,omitempty"`        // command: server -> host
 	DevboxHostKeys    []KnownHost           `json:"devboxHostKeys,omitempty"` // devbox_host_keys: server -> host
+	Private           *FleetPrivate         `json:"private,omitempty"`        // private_strings: server -> host
 	Error             string                `json:"error,omitempty"`          // ack: refused, and why
 	Code              string                `json:"code,omitempty"`           // ack: AckResend or AckNotYet
 }
@@ -58,6 +59,7 @@ const (
 	DiffFrame              = "diff"
 	CommandFrame           = "command"
 	DevboxHostKeysFrame    = "devbox_host_keys"
+	PrivateStringsFrame    = "private_strings"
 	AckFrame               = "ack"
 )
 
@@ -76,6 +78,9 @@ type Hello struct {
 	Hosts []string `json:"hosts,omitempty"`
 	// DevboxHostKeys are the pinned SSH host keys of active burst devboxes in this account.
 	DevboxHostKeys []KnownHost `json:"devboxHostKeys,omitempty"`
+	// Private are the account's private repositories and recent ids, for the commit hooks in a
+	// public repository's workflow worktree (WritePrivate). An older server sends none.
+	Private *FleetPrivate `json:"private,omitempty"`
 }
 
 var (
@@ -107,6 +112,10 @@ type Link struct {
 	ServerVersion func(v string)
 	// FleetHostsFile, when set, gets each hello's account hosts (WriteFleetHosts).
 	FleetHostsFile string
+	// PrivateReposFile and RecentIDsFile, when set, get the hello's and each private_strings
+	// frame's private repositories and recent ids (WritePrivate).
+	PrivateReposFile string
+	RecentIDsFile    string
 	// DevboxKnownHostsFile and SSHKnownHostsFile, when set, receive pinned SSH host keys of active
 	// burst devboxes on hello and devbox_host_keys stream updates (WriteDevboxKnownHosts).
 	DevboxKnownHostsFile string
@@ -231,6 +240,9 @@ func (l *Link) session(ctx context.Context) error {
 			log.Printf("fleet hosts: %v", err)
 		}
 	}
+	if err := WritePrivate(l.PrivateReposFile, l.RecentIDsFile, hello.Hello.Private); err != nil {
+		log.Printf("private repos and recent ids: %v", err)
+	}
 	if l.DevboxKnownHostsFile != "" || l.SSHKnownHostsFile != "" {
 		if err := WriteDevboxKnownHosts(l.DevboxKnownHostsFile, l.SSHKnownHostsFile, hello.Hello.DevboxHostKeys); err != nil {
 			log.Printf("devbox known_hosts: %v", err)
@@ -282,6 +294,10 @@ func (l *Link) session(ctx context.Context) error {
 				if err := WriteDevboxKnownHosts(l.DevboxKnownHostsFile, l.SSHKnownHostsFile, f.DevboxHostKeys); err != nil {
 					log.Printf("devbox known_hosts: %v", err)
 				}
+			}
+		case PrivateStringsFrame:
+			if err := WritePrivate(l.PrivateReposFile, l.RecentIDsFile, f.Private); err != nil {
+				log.Printf("private repos and recent ids: %v", err)
 			}
 		}
 	}

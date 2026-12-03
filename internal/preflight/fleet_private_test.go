@@ -1,0 +1,177 @@
+package preflight
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// Synthetic ids and names: no real run, repository or host is in this file.
+const (
+	sampleRunID      = "a1b2c3d4-e5f6-4a0b-8c9d-0e1f2a3b4c5d"
+	sampleProposalID = "b2c3d4e5-f6a7-4b1c-9d0e-1f2a3b4c5d6e"
+	sampleSessionID  = "c3d4e5f6-a7b8-4c2d-8e1f-2a3b4c5d6e7f"
+)
+
+func fleetOpts(r *repo) Options {
+	o := r.opts()
+	o.Hosts = []string{"host-b"}
+	o.Repos = []string{"example-org/example-private"}
+	o.IDs = []string{"run " + sampleRunID, "proposal " + sampleProposalID, "session " + sampleSessionID}
+	return o
+}
+
+func hookMsg(t *testing.T, o Options, msg string) []Result {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "COMMIT_EDITMSG")
+	if err := os.WriteFile(file, []byte(msg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Hook(context.Background(), o, HookCommitMsg, file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+// A commit message that names a run, proposal or session by any prefix of its id (8 hex digits
+// or more, with or without dashes, inside a branch or worktree name too) is refused, and the fix
+// says what to write instead.
+func TestHookRefusesRecentIDsByPrefix(t *testing.T) {
+	r := newRepo(t)
+	o := fleetOpts(r)
+	for _, c := range []struct{ msg, reason, fix string }{
+		{"Fix the gate for run a1b2c3d4\n", `run id "a1b2c3d4"`, `"a run"`},
+		{"Seen in wf-factory-task-a1b2c3d4e5f6\n", `run id "a1b2c3d4e5f6"`, `"a run"`},
+		{"Answer proposal " + sampleProposalID + "\n", "proposal id", `"a proposal"`},
+		{"From session C3D4E5F6-A7B8\n", "session id", `"a session"`},
+	} {
+		p := wantProblem(t, hookMsg(t, o, c.msg), CheckPrivate, "commit message:1", c.reason)
+		if !strings.Contains(p.Fix, c.fix) {
+			t.Errorf("%q: fix %q lacks %s", c.msg, p.Fix, c.fix)
+		}
+	}
+	// fewer than 8 digits, another id, or a longer hex word that only starts the same: no problem
+	for _, msg := range []string{"Bump to a1b2c3d\n", "Revert 0123456789ab\n", "x" + "a1b2c3d4 is part of a word\n"} {
+		wantOK(t, hookMsg(t, o, msg), CheckPrivate)
+	}
+}
+
+// A private repository's name, by owner/name or name alone, and a fleet host's name are refused
+// with what to write instead.
+func TestHookRefusesPrivateRepoAndHostNames(t *testing.T) {
+	r := newRepo(t)
+	o := fleetOpts(r)
+	p := wantProblem(t, hookMsg(t, o, "Port the job from example-private\n"), CheckPrivate, "commit message:1", `private repository "example-private"`)
+	if !strings.Contains(p.Fix, `"a private repo"`) {
+		t.Errorf("fix %q lacks \"a private repo\"", p.Fix)
+	}
+	wantProblem(t, hookMsg(t, o, "See example-org/example-private#3\n"), CheckPrivate, "commit message:1", "private repository")
+	p = wantProblem(t, hookMsg(t, o, "Deployed from HOST-B today\n"), CheckPrivate, "commit message:1", `host "HOST-B"`)
+	if !strings.Contains(p.Fix, `"a host"`) {
+		t.Errorf("fix %q lacks \"a host\"", p.Fix)
+	}
+	wantOK(t, hookMsg(t, o, "Make example-private-ish names fine\n"), CheckPrivate)
+}
+
+// A date and time from the last 30 days in a commit message or a comment is a production
+// timestamp; an old or made-up one, and one in test data (not a comment), is not.
+func TestHookRefusesRecentProductionTimestamps(t *testing.T) {
+	r := newRepo(t)
+	o := fleetOpts(r) // now is the fixture's, late in November 2026
+	for _, msg := range []string{
+		"The gate failed at 2026-11-28T09:15:02Z\n",
+		"Seen 2026-11-20 14:05 UTC in production\n",
+	} {
+		p := wantProblem(t, hookMsg(t, o, msg), CheckPrivate, "commit message:1", "timestamp")
+		if !strings.Contains(p.Fix, "2024-01-02T03:04:05Z") {
+			t.Errorf("fix %q lacks a made-up time to use", p.Fix)
+		}
+	}
+	for _, msg := range []string{"Use 2024-01-02T03:04:05Z in tests\n", "Ship it 2026-11-28\n", "Migration 20261128T0915\n", "Far off 2027-03-01T00:00:00Z\n"} {
+		wantOK(t, hookMsg(t, o, msg), CheckPrivate)
+	}
+
+	r.write("internal/x/x_test.go", "package x\n\n// Copied from the 2026-11-27 08:00 UTC run\nvar at = \"2026-11-27T08:00:00Z\"\n")
+	r.git("add", ".")
+	res, err := Hook(context.Background(), o, HookPreCommit, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantProblem(t, res, CheckPrivate, "internal/x/x_test.go:3", "timestamp")
+	for _, p := range check(t, res, CheckPrivate).Problems {
+		if p.Where == "internal/x/x_test.go:4" {
+			t.Errorf("test data flagged as a production timestamp: %+v", p)
+		}
+	}
+}
+
+// A staged line that names a run id or a private repository is refused before it enters history.
+func TestPreCommitRefusesIDsAndRepos(t *testing.T) {
+	r := newRepo(t)
+	r.write("internal/x/x_test.go", "package x\n\n// Reproduces run "+sampleRunID[:8]+" in example-private\n")
+	r.git("add", ".")
+	res, err := Hook(context.Background(), fleetOpts(r), HookPreCommit, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantProblem(t, res, CheckPrivate, "internal/x/x_test.go:3", "run id")
+	wantProblem(t, res, CheckPrivate, "internal/x/x_test.go:3", "private repository")
+}
+
+// The host's commit hooks in another public repository check only these fleet strings, not this
+// repository's own hygiene rules (NoHygiene), which other repositories do not follow.
+func TestNoHygieneChecksOnlyFleetStrings(t *testing.T) {
+	r := newRepo(t)
+	o := fleetOpts(r)
+	o.NoHygiene = true
+	wantOK(t, hookMsg(t, o, "Reach it at "+privateIP+" from "+homeLeak+"\n"), CheckPrivate)
+	wantProblem(t, hookMsg(t, o, "Run a1b2c3d4 on "+privateIP+"\n"), CheckPrivate, "commit message:1", "run id")
+	r.write("data/x.csv", "a,b\n")
+	r.git("add", ".")
+	res, err := Hook(context.Background(), o, HookPreCommit, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantOK(t, res, CheckPrivate)
+}
+
+// make preflight finds them in outgoing commits too: the second layer before the gate.
+func TestRunFindsIDsInOutgoingCommits(t *testing.T) {
+	r := newRepo(t)
+	r.write("README.md", "# fixture\n\nFixed in example-private.\n")
+	r.commit("Follow up on run a1b2c3d4")
+	res := run(t, fleetOpts(r))
+	wantProblem(t, res, CheckPrivate, "commit message:1", "run id")
+	wantProblem(t, res, CheckPrivate, "README.md:3", "private repository")
+}
+
+// LoadPrivate reads what the host client writes under ~/.config/intelligence, so a host that has
+// connected needs no setup, plus this host's name and a person's own private strings.
+func TestLoadPrivateReadsTheHostClientsFiles(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(home, ".config", "intelligence")
+	os.MkdirAll(dir, 0o700)
+	os.WriteFile(filepath.Join(dir, FleetHostsFile), []byte("# hosts\nhost-b\nab\nlocalhost\n"), 0o600)
+	os.WriteFile(filepath.Join(dir, PrivateReposFile), []byte("# repos\nexample-org/example-private\n"), 0o600)
+	os.WriteFile(filepath.Join(dir, RecentIDsFile), []byte("# ids\nrun "+sampleRunID+"\n"), 0o600)
+	os.WriteFile(filepath.Join(dir, "private-strings"), []byte("xy\n"), 0o600)
+	env := map[string]string{"HOME": home}
+	var o Options
+	o.LoadPrivate(func(k string) string { return env[k] }, func() (string, error) { return "host-a.local", nil })
+	if want := []string{"host-a", "host-b"}; !slices.Equal(o.Hosts, want) {
+		t.Errorf("hosts = %q, want %q", o.Hosts, want)
+	}
+	if want := []string{"example-org/example-private"}; !slices.Equal(o.Repos, want) {
+		t.Errorf("repos = %q, want %q", o.Repos, want)
+	}
+	if want := []string{"run " + sampleRunID}; !slices.Equal(o.IDs, want) {
+		t.Errorf("ids = %q, want %q", o.IDs, want)
+	}
+	if want := []string{"xy"}; !slices.Equal(o.Private, want) {
+		t.Errorf("private = %q, want %q", o.Private, want)
+	}
+}

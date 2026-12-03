@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -220,6 +222,64 @@ func (r *Registry) AccountHostNames(ctx context.Context, host string) ([]string,
 		return nil, err
 	}
 	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+// RecentIDsWindow is how far back AccountPrivate's runs, proposals and sessions go (unfinished
+// runs and active sessions are sent whatever their age): the ids a commit is likely to name.
+const RecentIDsWindow = 30 * 24 * time.Hour
+
+// maxRecentIDs bounds the ids sent to a host.
+const maxRecentIDs = 20000
+
+// AccountPrivate is what a public repository on host must not name, from its account's own data:
+// the private repositories (owner/name) its hosts report, and its recent runs, proposals and
+// sessions. The host's commit hooks refuse them (hostclient.HostHooks).
+func (r *Registry) AccountPrivate(ctx context.Context, host string) (*hostclient.FleetPrivate, error) {
+	rows, err := r.p.Query(ctx, `SELECT DISTINCT p ->> 'originUrl'
+		FROM host_keys me
+		JOIN host_keys k ON k.account_id = me.account_id
+		JOIN hosts h ON h.name = k.host
+		CROSS JOIN LATERAL jsonb_array_elements(h.projects) p
+		WHERE me.host = $1 AND p ->> 'visibility' = 'private' AND coalesce(p ->> 'originUrl', '') <> ''`, host)
+	if err != nil {
+		return nil, err
+	}
+	origins, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, err
+	}
+	out := &hostclient.FleetPrivate{Repos: []string{}, IDs: []hostclient.RecentID{}}
+	for _, o := range origins {
+		if slug := strings.ToLower(hostclient.RepoSlug(o)); slug != "" && !slices.Contains(out.Repos, slug) {
+			out.Repos = append(out.Repos, slug)
+		}
+	}
+	slices.Sort(out.Repos)
+	rows, err = r.p.Query(ctx, `WITH me AS (SELECT account_id FROM host_keys WHERE host = $1)
+		SELECT kind, id FROM (
+			SELECT 'run' AS kind, w.id::text AS id, w.created_at FROM workflow_runs w, me
+			WHERE w.account_id = me.account_id
+			  AND (w.created_at > now() - $2::interval OR w.status IN ('finding_project', 'starting', 'running', 'waiting'))
+			UNION ALL
+			SELECT 'proposal', p.id::text, p.created_at FROM workflow_proposals p, me
+			WHERE p.account_id = me.account_id AND p.created_at > now() - $2::interval
+			UNION ALL
+			SELECT 'session', g.id::text, g.created_at FROM grimm_sessions g, me
+			WHERE g.account_id = me.account_id AND (g.created_at > now() - $2::interval OR g.status = 'active')
+		) ids
+		ORDER BY created_at DESC, kind, id
+		LIMIT $3`, host, fmt.Sprintf("%d seconds", int64(RecentIDsWindow/time.Second)), maxRecentIDs)
+	if err != nil {
+		return nil, err
+	}
+	out.IDs, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (hostclient.RecentID, error) {
+		var id hostclient.RecentID
+		return id, row.Scan(&id.Kind, &id.ID)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // AccountIDForHost returns the account ID owning host, or 0 if not found.

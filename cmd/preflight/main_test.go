@@ -13,6 +13,12 @@ import (
 	"github.com/zachlatta/intelligence/internal/preflight"
 )
 
+func load(env map[string]string, hostname string) preflight.Options {
+	var o preflight.Options
+	o.LoadPrivate(func(k string) string { return env[k] }, func() (string, error) { return hostname, nil })
+	return o
+}
+
 // On a host whose client has connected, another host in the account is flagged by name with no
 // setup: the client wrote the account's hosts to fleet-hosts, and preflight reads them.
 func TestAnotherFleetHostsNameIsFlaggedWithNoSetup(t *testing.T) {
@@ -24,11 +30,10 @@ func TestAnotherFleetHostsNameIsFlaggedWithNoSetup(t *testing.T) {
 		[]string{"host-a", "host-b.local"}); err != nil {
 		t.Fatal(err)
 	}
-	env := map[string]string{"HOME": home}
-	private := privateStrings(func(k string) string { return env[k] }, func() (string, error) { return "host-a", nil })
+	o := load(map[string]string{"HOME": home}, "host-a")
 	for _, want := range []string{"host-a", "host-b"} {
-		if !slices.Contains(private, want) {
-			t.Fatalf("private strings %q lack %q", private, want)
+		if !slices.Contains(o.Hosts, want) {
+			t.Fatalf("hosts %q lack %q", o.Hosts, want)
 		}
 	}
 
@@ -49,7 +54,8 @@ func TestAnotherFleetHostsNameIsFlaggedWithNoSetup(t *testing.T) {
 	os.WriteFile(filepath.Join(repo, "README.md"), []byte("# fixture\n\nDeployed from host-b.\n"), 0o644)
 	git("commit", "-q", "-am", "docs")
 
-	res, err := preflight.Run(context.Background(), preflight.Options{Root: repo, Base: "origin/main", Bun: "-", Private: private, NoFetch: true})
+	o.Root, o.Base, o.Bun, o.NoFetch = repo, "origin/main", "-", true
+	res, err := preflight.Run(context.Background(), o)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +64,7 @@ func TestAnotherFleetHostsNameIsFlaggedWithNoSetup(t *testing.T) {
 			continue
 		}
 		for _, p := range r.Problems {
-			if p.Where == "README.md:3" && strings.Contains(p.Reason, `private-string "host-b"`) {
+			if p.Where == "README.md:3" && strings.Contains(p.Reason, `host "host-b"`) {
 				return
 			}
 		}
@@ -69,10 +75,9 @@ func TestAnotherFleetHostsNameIsFlaggedWithNoSetup(t *testing.T) {
 
 // With no host client set up (a laptop, CI), preflight still runs on the hostname alone.
 func TestPrivateStringsWithNothingConfigured(t *testing.T) {
-	env := map[string]string{"HOME": t.TempDir()}
-	got := privateStrings(func(k string) string { return env[k] }, func() (string, error) { return "localhost", nil })
-	if len(got) != 0 {
-		t.Errorf("private strings = %q, want none", got)
+	o := load(map[string]string{"HOME": t.TempDir()}, "localhost")
+	if len(o.Hosts)+len(o.Private)+len(o.Repos)+len(o.IDs) != 0 {
+		t.Errorf("private strings = %+v, want none", o)
 	}
 }
 
@@ -90,16 +95,23 @@ func TestShortAndGenericFleetHostNamesAreSkipped(t *testing.T) {
 	if err := os.WriteFile(own, []byte("xy\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	env := map[string]string{"HOME": home, "PREFLIGHT_PRIVATE_STRINGS": own}
-	got := privateStrings(func(k string) string { return env[k] }, func() (string, error) { return "localhost", nil })
+	o := load(map[string]string{"HOME": home, "PREFLIGHT_PRIVATE_STRINGS": own}, "localhost")
+	got := append(slices.Clone(o.Hosts), o.Private...)
 	slices.Sort(got)
 	if want := []string{"host-a", "ubuntu.local", "xy"}; !slices.Equal(got, want) {
 		t.Errorf("private strings = %q, want %q", got, want)
 	}
 }
 
-func TestFleetHostsFileIsTheHostClients(t *testing.T) {
-	if fleetHostsFile != hostclient.FleetHostsFileName {
-		t.Errorf("fleetHostsFile = %q, hostclient writes %q", fleetHostsFile, hostclient.FleetHostsFileName)
+// The files preflight reads are the ones the host client writes.
+func TestPrivateFilesAreTheHostClients(t *testing.T) {
+	for _, c := range [][2]string{
+		{preflight.FleetHostsFile, hostclient.FleetHostsFileName},
+		{preflight.PrivateReposFile, hostclient.PrivateReposFileName},
+		{preflight.RecentIDsFile, hostclient.RecentIDsFileName},
+	} {
+		if c[0] != c[1] {
+			t.Errorf("preflight reads %q, hostclient writes %q", c[0], c[1])
+		}
 	}
 }

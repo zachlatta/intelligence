@@ -59,3 +59,36 @@ func TestADisconnectedReportKeepsTheHostsRepositories(t *testing.T) {
 		t.Fatalf("host_repositories = %d after a connected report of 1, want 1", got)
 	}
 }
+
+// host_repositories says which repositories are private, as the hosts report them, so the
+// account's private repositories are readable with SQL like the rest of its state.
+func TestHostRepositoriesShowsVisibility(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	r := New(d.Owner)
+	now := time.Now().UTC().Truncate(time.Second)
+	rep := hostclient.Report{Name: "host-1", CollectedAt: now, Paseo: hostclient.PaseoStatus{Connected: true,
+		Projects: []hostclient.Project{
+			{ID: "p1", Name: "app", Kind: "git", Directory: "/w/app", OriginURL: "https://github.com/example-org/app.git", Visibility: "private"},
+			{ID: "p2", Name: "site", Kind: "git", Directory: "/w/site"},
+		}}}
+	if err := r.Record(ctx, rep, now); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	rows, err := d.Owner.Query(ctx, "SELECT directory, visibility FROM host_repositories WHERE host = 'host-1'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var dir, v string
+		if err := rows.Scan(&dir, &v); err != nil {
+			t.Fatal(err)
+		}
+		got[dir] = v
+	}
+	if got["/w/app"] != "private" || got["/w/site"] != "" {
+		t.Errorf("visibility = %v, want /w/app private and /w/site unknown", got)
+	}
+}

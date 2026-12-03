@@ -59,8 +59,16 @@ const (
 type Options struct {
 	Root    string   // the repository's top level
 	Base    string   // what the branch is pushed onto; default origin/main
-	Private []string // literal strings that must not be published, matched as whole words, any case
-	Bun     string   // bun's path for the bundle check: "" looks it up on PATH, "-" has none
+	Private []string // a person's own strings that must not be published, matched as whole words, any case
+	// Hosts, Repos and IDs are the account's own, from the host client (LoadPrivate): host names,
+	// private repositories (owner/name) and recent runs, proposals and sessions ("<kind> <id>").
+	Hosts []string
+	Repos []string
+	IDs   []string
+	// NoHygiene checks only the strings above and production timestamps, not internal/hygiene's
+	// rules: the host's commit hooks in another public repository, which does not follow them.
+	NoHygiene bool
+	Bun       string // bun's path for the bundle check: "" looks it up on PATH, "-" has none
 	// NoFetch compares with the local base ref as it is. By default Run first fetches the base
 	// (origin/main from origin's main), since a migration only goes out of order against one that
 	// landed after the branch last fetched.
@@ -241,7 +249,10 @@ func Hook(ctx context.Context, o Options, kind, msgFile string) ([]Result, error
 			}
 			lines = own
 		}
-		res.Problems = append(res.Problems, scanLines(lines, o.Private, "hook")...)
+		res.Problems = append(res.Problems, scanLines(lines, o.scanner(), "hook")...)
+		if o.NoHygiene {
+			break
+		}
 		names, err := g.run("diff", "--cached", "--name-only", "--diff-filter=A", "--no-renames", "-z")
 		if err != nil {
 			return nil, err
@@ -252,7 +263,7 @@ func Hook(ctx context.Context, o Options, kind, msgFile string) ([]Result, error
 		if err != nil {
 			return nil, err
 		}
-		res.Problems = scanMessage("", commitMessage(string(b)), o.Private, "hook")
+		res.Problems = scanMessage("", commitMessage(string(b)), o.scanner(), "hook")
 	default:
 		return nil, fmt.Errorf("unknown hook %q: want %s or %s", kind, HookPreCommit, HookCommitMsg)
 	}
@@ -315,21 +326,22 @@ func plural(n int) string {
 
 func checkPrivate(g gitRunner, o Options, mergeBase string, messages []message) (Result, error) {
 	res := Result{Check: CheckPrivate}
+	sc := o.scanner()
 	// Every outgoing commit's own lines: a merge's combined diff keeps only lines neither parent had.
 	patch, err := g.run(append([]string{"log", "--diff-merges=dense-combined", "--format=\x01%h"}, append(patchFlags, o.Base+"..HEAD")...)...)
 	if err != nil {
 		return res, err
 	}
-	res.Problems = append(res.Problems, scanLines(parsePatch(patch), o.Private, mergeBase)...)
+	res.Problems = append(res.Problems, scanLines(parsePatch(patch), sc, mergeBase)...)
 	for _, m := range messages {
-		res.Problems = append(res.Problems, scanMessage(m.commit, m.body, o.Private, mergeBase)...)
+		res.Problems = append(res.Problems, scanMessage(m.commit, m.body, sc, mergeBase)...)
 	}
 	if _, err := g.run("rev-parse", "--verify", "-q", "HEAD"); err == nil {
 		wt, err := g.run(append([]string{"diff", "HEAD"}, patchFlags...)...)
 		if err != nil {
 			return res, err
 		}
-		res.Problems = append(res.Problems, scanLines(parsePatch(wt), o.Private, mergeBase)...)
+		res.Problems = append(res.Problems, scanLines(parsePatch(wt), sc, mergeBase)...)
 	}
 	untracked, err := g.untracked()
 	if err != nil {
@@ -344,7 +356,7 @@ func checkPrivate(g gitRunner, o Options, mergeBase string, messages []message) 
 		for i, text := range strings.Split(string(data), "\n") {
 			lines = append(lines, addedLine{path: p, line: i + 1, text: text})
 		}
-		res.Problems = append(res.Problems, scanLines(lines, o.Private, mergeBase)...)
+		res.Problems = append(res.Problems, scanLines(lines, sc, mergeBase)...)
 	}
 	outgoing, err := hygiene.OutgoingOutput(o.Root, o.Base)
 	if err != nil {
@@ -369,6 +381,24 @@ var ruleFix = map[string]string{
 	"private-key":    "remove the key, and rotate it if it was ever real",
 	"token":          "remove the credential, and rotate it if it was ever real",
 	"private-string": "replace it with a synthetic name such as host-a",
+	"private-host":   `write "a host" (or a placeholder such as host-a)`,
+	"private-repo":   `write "a private repo"`,
+	"run-id":         `write "a run"`,
+	"proposal-id":    `write "a proposal"`,
+	"session-id":     `write "a session"`,
+	"production-time": `say what happened without when it happened ("recently", "in production"), ` +
+		"or use a made-up time such as 2024-01-02T03:04:05Z in a test",
+}
+
+// ruleFixFor says how to fix a finding of rule.
+func ruleFixFor(rule string) string {
+	if f, ok := ruleFix[rule]; ok {
+		return f
+	}
+	if kind, ok := strings.CutSuffix(rule, "-id"); ok {
+		return fmt.Sprintf("write %q", "a "+kind) // an id of a kind with no entry above
+	}
+	return "remove it"
 }
 
 // where says how to get rid of a problem in a commit, the working tree or (base "hook") the commit
@@ -392,24 +422,24 @@ func short(sha string) string {
 	return sha
 }
 
-func scanLines(lines []addedLine, private []string, base string) []Problem {
+func scanLines(lines []addedLine, sc scanner, base string) []Problem {
 	var out []Problem
 	for _, l := range lines {
-		for _, f := range scanText(l.text, private) {
+		for _, f := range sc.scan(l.text, comment(l.path, l.text)) {
 			out = append(out, Problem{Check: CheckPrivate, Where: fmt.Sprintf("%s:%d", l.path, l.line), Commit: l.commit,
-				Reason: f.reason, Fix: ruleFix[f.rule] + locationFix(l.commit, base)})
+				Reason: f.reason, Fix: ruleFixFor(f.rule) + locationFix(l.commit, base)})
 		}
 	}
 	return out
 }
 
-func scanMessage(commit, body string, private []string, base string) []Problem {
+func scanMessage(commit, body string, sc scanner, base string) []Problem {
 	var out []Problem
 	for i, text := range strings.Split(body, "\n") {
-		for _, f := range scanText(text, private) {
-			fix := ruleFix[f.rule] + " in the commit message before committing."
+		for _, f := range sc.scan(text, true) {
+			fix := ruleFixFor(f.rule) + " in the commit message before committing."
 			if base != "hook" {
-				fix = ruleFix[f.rule] + fmt.Sprintf(", and reword the message of commit %s (`git commit --amend` for the last commit; "+
+				fix = ruleFixFor(f.rule) + fmt.Sprintf(", and reword the message of commit %s (`git commit --amend` for the last commit; "+
 					"otherwise rewrite the branch, for example `git reset --soft %s` and commit again).", commit, short(base))
 			}
 			out = append(out, Problem{Check: CheckPrivate, Where: fmt.Sprintf("commit message:%d", i+1), Commit: commit,
@@ -446,36 +476,28 @@ func outputProblems(paths []string, what, base string) []Problem {
 
 type finding struct{ rule, reason string }
 
-func scanText(text string, private []string) []finding {
+// scan finds what text must not publish; prose (a message or comment) is checked for production
+// timestamps too.
+func (sc scanner) scan(text string, prose bool) []finding {
 	var out []finding
-	for _, f := range hygiene.Scan("", []byte(text)) {
-		if f.Rule == "email" && noReply(f.Match) {
-			continue // no one's address: Co-Authored-By trailers use them
+	if sc.hygiene {
+		for _, f := range hygiene.Scan("", []byte(text)) {
+			if f.Rule == "email" && noReply(f.Match) {
+				continue // no one's address: Co-Authored-By trailers use them
+			}
+			match := f.Match
+			if f.Rule == "token" || f.Rule == "private-key" {
+				match = redact(match)
+			}
+			out = append(out, finding{f.Rule, fmt.Sprintf("%s %q", f.Rule, match)})
 		}
-		match := f.Match
-		if f.Rule == "token" || f.Rule == "private-key" {
-			match = redact(match)
-		}
-		out = append(out, finding{f.Rule, fmt.Sprintf("%s %q", f.Rule, match)})
 	}
-	lower := strings.ToLower(text)
-	for _, s := range private {
-		s = strings.ToLower(strings.TrimSpace(s))
-		if s == "" {
-			continue
-		}
-		for i := 0; ; {
-			j := strings.Index(lower[i:], s)
-			if j < 0 {
-				break
-			}
-			at := i + j
-			end := at + len(s)
-			if (at == 0 || !wordByte(lower[at-1])) && (end == len(lower) || !wordByte(lower[end])) {
-				out = append(out, finding{"private-string", fmt.Sprintf("private-string %q", text[at:end])})
-			}
-			i = at + 1
-		}
+	out = append(out, wordFindings(text, "private-string", "private-string", sc.private)...)
+	out = append(out, wordFindings(text, "private-host", "host", sc.hosts)...)
+	out = append(out, wordFindings(text, "private-repo", "private repository", sc.repos)...)
+	out = append(out, sc.idFindings(text)...)
+	if prose {
+		out = append(out, sc.timeFindings(text)...)
 	}
 	return out
 }

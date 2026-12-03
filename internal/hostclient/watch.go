@@ -47,6 +47,15 @@ type Watcher struct {
 	// DevboxOps, set only on a devbox (HOST_DEVBOX_WIPE=on), enables devbox_sync_ssh,
 	// devbox_ensure_repo, and devbox_check_readiness. Nil: the host refuses those commands.
 	DevboxOps *DevboxOps
+	// Visibility, when set, says whether a git origin is public or private ("" for unknown; for
+	// example GitHubVisibility). Reported projects carry it, so the server knows the account's
+	// private repositories, and a public repository's workflow worktrees get HostHooks.
+	Visibility func(ctx context.Context, origin string) string
+	// HostHooks, when set, are the commit hooks a public repository's workflow worktrees get.
+	HostHooks *HostHooks
+
+	visOnce    sync.Once
+	visibility *visibilityCache
 
 	mu          sync.Mutex
 	running     bool
@@ -622,6 +631,9 @@ func (w *Watcher) enrichProjects(ctx context.Context, raw []paseo.Project) []Pro
 				cancel()
 				if origin != "" {
 					proj.OriginURL = origin
+					if w.Visibility != nil {
+						proj.Visibility = w.visibilities().peek(origin, w.Visibility)
+					}
 				}
 			}
 		}

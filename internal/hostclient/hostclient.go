@@ -46,6 +46,8 @@ type Project struct {
 	Kind      string `json:"kind"`
 	Directory string `json:"directory"`
 	OriginURL string `json:"originUrl,omitempty"`
+	// Visibility is its origin's, once known: public or private (Watcher.Visibility).
+	Visibility string `json:"visibility,omitempty"`
 }
 
 // Provider is one agent provider, whether the daemon can run it, and its catalog: the models

@@ -32,13 +32,74 @@ func WriteFleetHosts(file string, hosts []string) error {
 	}
 	slices.Sort(names)
 	names = slices.Compact(names)
-	body := "# Written by the Intelligence host client from the server: the hosts in this host's account.\n" +
-		"# Rewritten on every connection; put your own private strings in private-strings.\n" +
-		strings.Join(names, "\n") + "\n"
+	return writeConfigFile(file, "# Written by the Intelligence host client from the server: the hosts in this host's account.\n"+
+		"# Rewritten on every connection; put your own private strings in private-strings.\n", names)
+}
+
+// PrivateReposFileName and RecentIDsFileName are the files, beside FleetHostsFileName, that hold the
+// private repositories the account's hosts report (owner/name) and its recent runs, proposals and
+// sessions ("<kind> <id>"), from the server's hello and private_strings frames. The commit hooks a
+// host installs in a public repository's workflow worktree (HostHooks) and preflight read them.
+const (
+	PrivateReposFileName = "private-repos"
+	RecentIDsFileName    = "recent-ids"
+)
+
+// FleetPrivate is what a public repository must not name, from the account's own data.
+type FleetPrivate struct {
+	Repos []string   `json:"repos,omitempty"` // private repositories the account's hosts report, owner/name
+	IDs   []RecentID `json:"ids,omitempty"`   // the account's recent runs, proposals and sessions
+}
+
+// RecentID names a run, proposal or session by its full id; the hooks refuse any 8-digit prefix.
+type RecentID struct {
+	Kind string `json:"kind"` // run, proposal or session
+	ID   string `json:"id"`
+}
+
+// WritePrivate replaces reposFile and idsFile (either may be "") with p. A nil p, from a server
+// that sends none, keeps the last.
+func WritePrivate(reposFile, idsFile string, p *FleetPrivate) error {
+	if p == nil {
+		return nil
+	}
+	if reposFile != "" {
+		var repos []string
+		for _, r := range p.Repos {
+			if r = strings.ToLower(strings.TrimSpace(r)); r != "" && !strings.ContainsAny(r, "\n\r") {
+				repos = append(repos, r)
+			}
+		}
+		slices.Sort(repos)
+		if err := writeConfigFile(reposFile, "# Written by the Intelligence host client from the server: the private repositories\n"+
+			"# this account's hosts report. Commit hooks in public repositories refuse their names.\n", slices.Compact(repos)); err != nil {
+			return err
+		}
+	}
+	if idsFile != "" {
+		var ids []string
+		for _, id := range p.IDs {
+			kind, v := strings.TrimSpace(id.Kind), strings.TrimSpace(id.ID)
+			if kind == "" || v == "" || strings.ContainsAny(kind+v, " \n\r") {
+				continue
+			}
+			ids = append(ids, kind+" "+v)
+		}
+		if err := writeConfigFile(idsFile, "# Written by the Intelligence host client from the server: this account's recent runs,\n"+
+			"# proposals and sessions. Commit hooks in public repositories refuse their ids.\n", ids); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// writeConfigFile replaces file with header and lines, one a line, all at once.
+func writeConfigFile(file, header string, lines []string) error {
+	body := header + strings.Join(lines, "\n") + "\n"
 	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(file), "."+FleetHostsFileName+"-*")
+	tmp, err := os.CreateTemp(filepath.Dir(file), "."+filepath.Base(file)+"-*")
 	if err != nil {
 		return err
 	}

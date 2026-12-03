@@ -63,6 +63,11 @@ func stream(a *app) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		private, err := reg.AccountPrivate(r.Context(), host)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		accountID, err := reg.AccountIDForHost(r.Context(), host)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -91,13 +96,13 @@ func stream(a *app) http.HandlerFunc {
 				log.Printf("stream %s: %v", host, err)
 			}
 		}()
-		if err := hostclient.WriteFrame(ctx, conn, hostclient.Frame{Type: hostclient.HelloFrame, Hello: &hostclient.Hello{Cursors: cursors, Hosts: hosts, DevboxHostKeys: devboxKeys}}); err != nil {
+		if err := hostclient.WriteFrame(ctx, conn, hostclient.Frame{Type: hostclient.HelloFrame, Hello: &hostclient.Hello{Cursors: cursors, Hosts: hosts, DevboxHostKeys: devboxKeys, Private: private}}); err != nil {
 			return
 		}
 		retryReport := make(chan struct{})
 		go func() {
 			defer cancel()
-			if err := sendCommands(ctx, cfg, reg, changes, conn, host, id, accountID, devboxKeys, replaced, retryReport); err != nil && ctx.Err() == nil {
+			if err := sendCommands(ctx, cfg, reg, changes, conn, host, id, accountID, devboxKeys, private, replaced, retryReport); err != nil && ctx.Err() == nil {
 				log.Printf("stream %s: %v", host, err)
 			}
 		}()
@@ -254,7 +259,8 @@ func receive(ctx context.Context, a *app, host, streamID string, f hostclient.Fr
 // It pings, so a stream whose host went away ends, and it ends the stream once a newer one has
 // taken the host (replaced).
 func sendCommands(ctx context.Context, cfg Config, reg *fleet.Registry, changes *fleet.Changes, conn *websocket.Conn,
-	host, id string, accountID int64, initialKeys []hostclient.KnownHost, replaced, retryReport <-chan struct{}) error {
+	host, id string, accountID int64, initialKeys []hostclient.KnownHost, initialPrivate *hostclient.FleetPrivate,
+	replaced, retryReport <-chan struct{}) error {
 	queued, stop := changes.Subscribe(fleet.CommandsTopic(host))
 	defer stop()
 	var devboxChanged <-chan struct{}
@@ -264,6 +270,7 @@ func sendCommands(ctx context.Context, cfg Config, reg *fleet.Registry, changes 
 		defer stopDevbox()
 	}
 	lastKeysJSON, _ := json.Marshal(initialKeys)
+	lastPrivateJSON, _ := json.Marshal(initialPrivate)
 	ping := time.NewTicker(cfg.StreamPing)
 	defer ping.Stop()
 	options := fleet.ClaimOptions{StreamID: id, Replay: true}
@@ -310,6 +317,18 @@ func sendCommands(ctx context.Context, cfg Config, reg *fleet.Registry, changes 
 			cancel()
 			if err != nil {
 				return fmt.Errorf("ping: %w", err)
+			}
+			// the account's private repositories and recent ids, again when they changed (a run
+			// made since the hello), for the host's commit hooks
+			private, err := reg.AccountPrivate(ctx, host)
+			if err != nil {
+				return err
+			}
+			if raw, _ := json.Marshal(private); string(raw) != string(lastPrivateJSON) {
+				lastPrivateJSON = raw
+				if err := hostclient.WriteFrame(ctx, conn, hostclient.Frame{Type: hostclient.PrivateStringsFrame, Private: private}); err != nil {
+					return err
+				}
 			}
 		}
 		// seen: and still the host's stream?

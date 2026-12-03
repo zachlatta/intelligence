@@ -87,12 +87,14 @@ func main() {
 	case "broker":
 		// nil client: one that never follows a redirect, so a credential goes only to the server named
 		os.Exit(subbroker.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, nil, nil))
+	case "commit-check":
+		os.Exit(runCommitCheck(ctx, os.Args[2:], os.Getenv, os.Hostname, os.Stderr))
 	case "vapid-keys":
 		err = runVAPIDKeys(os.Args[2:], os.Stdout)
 	case "version":
 		fmt.Println(version(os.Getenv))
 	default:
-		err = fmt.Errorf("unknown command %q: want server, host, probe, workflow, grimm, hosts, sandbox, secret, broker, vapid-keys or version", cmd)
+		err = fmt.Errorf("unknown command %q: want server, host, probe, workflow, grimm, hosts, sandbox, secret, broker, commit-check, vapid-keys or version", cmd)
 	}
 	if err != nil {
 		log.Fatal(err)
@@ -659,8 +661,17 @@ func runHost(ctx context.Context) error {
 		// with no key yet, the host joins an account: it logs a code to enter on the server's account page
 		Link: &hostclient.Link{Server: c.Server, Host: c.Name, Keys: &hostclient.Keys{File: c.KeyFile, Server: c.Server, Host: c.Name},
 			// the account's host names, for preflight (cmd/preflight reads the same file)
-			FleetHostsFile:       filepath.Join(home, ".config", "intelligence", hostclient.FleetHostsFileName),
+			FleetHostsFile: filepath.Join(home, ".config", "intelligence", hostclient.FleetHostsFileName),
+			// the account's private repositories and recent ids, for the commit hooks below
+			PrivateReposFile:     filepath.Join(home, ".config", "intelligence", hostclient.PrivateReposFileName),
+			RecentIDsFile:        filepath.Join(home, ".config", "intelligence", hostclient.RecentIDsFileName),
 			DevboxKnownHostsFile: filepath.Join(home, ".config", "intelligence", hostclient.DevboxKnownHostsFileName)}}
+	// a public repository's workflow worktrees get commit hooks that run `intelligence commit-check`
+	b.Watcher.Visibility = hostclient.GitHubVisibility(&http.Client{Timeout: 15 * time.Second}, "https://github.com")
+	if exe, err := os.Executable(); err == nil && home != "" {
+		b.Watcher.HostHooks = &hostclient.HostHooks{Dir: filepath.Join(home, ".config", "intelligence", "commit-hooks"),
+			Command: shellQuote(exe) + " commit-check"}
+	}
 	if c.SyncKnownHosts && home != "" {
 		b.Link.SSHKnownHostsFile = filepath.Join(home, ".ssh", "known_hosts")
 	}
@@ -956,4 +967,9 @@ func mkdirPrivate(dir string) error {
 		return fmt.Errorf("%s is not a directory", dir)
 	}
 	return nil
+}
+
+// shellQuote quotes s for sh, so a binary path with spaces or quotes runs as written.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

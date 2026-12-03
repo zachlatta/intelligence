@@ -49,3 +49,45 @@ func TestWriteFleetHostsKeepsTheLastListWhenTheServerSendsNone(t *testing.T) {
 		t.Errorf("file = %q, want host-a kept", b)
 	}
 }
+
+// The hello's private repositories and recent ids land in their files, where the commit hooks and
+// preflight read them, and a private_strings frame replaces them while the stream is up (a run made
+// since the hello). A hello with none, from an older server, keeps the last.
+func TestLinkWritesPrivateReposAndRecentIDs(t *testing.T) {
+	s := newStreamServer(t)
+	s.priv = &FleetPrivate{Repos: []string{"example-org/example-private"},
+		IDs: []RecentID{{Kind: "run", ID: "a1b2c3d4-e5f6-4a0b-8c9d-0e1f2a3b4c5d"}}}
+	dir := filepath.Join(t.TempDir(), "intelligence")
+	repos, ids := filepath.Join(dir, PrivateReposFileName), filepath.Join(dir, RecentIDsFileName)
+	l := &Link{Server: s.srv.URL, Token: "tok", Host: "host", RetryEvery: 20 * time.Millisecond, AckTimeout: 300 * time.Millisecond,
+		PrivateReposFile: repos, RecentIDsFile: ids}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go l.Run(ctx)
+	connected(t, l)
+	has := func(file, want string) bool {
+		b, _ := os.ReadFile(file)
+		return strings.Contains(string(b), "\n"+want+"\n")
+	}
+	if !has(repos, "example-org/example-private") {
+		t.Errorf("private repos file lacks the repository")
+	}
+	if !has(ids, "run a1b2c3d4-e5f6-4a0b-8c9d-0e1f2a3b4c5d") {
+		t.Errorf("recent ids file lacks the run")
+	}
+	s.push(Frame{Type: PrivateStringsFrame, Private: &FleetPrivate{Repos: []string{"example-org/example-private"},
+		IDs: []RecentID{{Kind: "proposal", ID: "b2c3d4e5-f6a7-4b1c-9d0e-1f2a3b4c5d6e"}}}})
+	deadline := time.Now().Add(5 * time.Second)
+	for !has(ids, "proposal b2c3d4e5-f6a7-4b1c-9d0e-1f2a3b4c5d6e") {
+		if time.Now().After(deadline) {
+			t.Fatal("private_strings frame not written")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := WritePrivate(repos, ids, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !has(repos, "example-org/example-private") {
+		t.Errorf("a hello with none emptied the private repos file")
+	}
+}

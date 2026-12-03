@@ -341,6 +341,9 @@ func parseProjectPrompt(prompt string) (task string, repos []string, listEnd int
 	return task, repos, listEnd
 }
 
+// RepoSlug is owner/name of a git remote URL (HTTPS, SSH or scp-like), or "".
+func RepoSlug(remoteURL string) string { return parseRepoSlug(remoteURL) }
+
 func parseRepoSlug(remoteURL string) string {
 	u := strings.TrimSpace(remoteURL)
 	u = strings.TrimSuffix(u, ".git")

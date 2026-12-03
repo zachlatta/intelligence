@@ -29,6 +29,7 @@ type streamServer struct {
 	async  bool                // answer each frame on its own goroutine, so a slow answer holds up no other
 	answer func(f Frame) Frame // the ack for a host frame; nil never acks
 	hosts  []string            // the hello's account hosts
+	priv   *FleetPrivate       // the hello's private repositories and recent ids
 }
 
 func newStreamServer(t *testing.T) *streamServer {
@@ -62,7 +63,7 @@ func newStreamServer(t *testing.T) *streamServer {
 		s.mu.Unlock()
 		ctx := r.Context()
 		WriteFrame(ctx, c, Frame{Type: HelloFrame, Hello: &Hello{
-			Cursors: map[string]TranscriptCursor{"a1": {Epoch: "e1", LastSeqStart: 4, LastSeqEnd: 5}}, Hosts: s.hosts}})
+			Cursors: map[string]TranscriptCursor{"a1": {Epoch: "e1", LastSeqStart: 4, LastSeqEnd: 5}}, Hosts: s.hosts, Private: s.priv}})
 		s.mu.Lock()
 		stall := s.stall
 		s.mu.Unlock()
