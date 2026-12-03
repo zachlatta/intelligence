@@ -8,7 +8,7 @@
 --   codex_installation_id               ~/.codex/installation_id (UUID v4)
 --   antigravity_installation_id         ~/.gemini/antigravity-cli/installation_id (UUID v4)
 --
--- They identify a client installation to its provider; they are no credential.
+-- They identify a client installation to its provider; they are not credentials.
 CREATE TABLE ephemeral_host_device_ids (
     account_id                  bigint PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
     claude_machine_id           text NOT NULL CHECK (claude_machine_id ~ '^[0-9a-f]{64}$'),
