@@ -2,6 +2,7 @@ package hostclient
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -289,5 +290,37 @@ func TestProvidersCarryTheirCatalog(t *testing.T) {
 	}
 	if got := w.Snapshot().Providers[0].Models; len(got) != 1 || got[0].ID != "claude-sonnet-5-5" {
 		t.Errorf("models = %+v", got)
+	}
+}
+
+// TestABurstOfUpdatesDuringASlowSubscriptionKeepsTheConnection: the watcher resubscribes to live
+// timelines when its agents change. That round trip waits on the daemon, and a busy daemon keeps
+// pushing updates meanwhile; they must still be read, not pile up until the connection is dropped
+// as a reader that fell behind (eight times on one busy host in four days).
+func TestABurstOfUpdatesDuringASlowSubscriptionKeepsTheConnection(t *testing.T) {
+	t.Parallel()
+	d := daemon(t)
+	w := watcher(t, d)
+	eventually(t, w, "agents", func(s PaseoStatus) bool { return len(s.Agents) == 2 })
+	const burst = 600
+	d.Delay("agent.timeline.set_subscription.request", time.Second)
+	live := paseotest.Agent("a1", "w1", "running")
+	live["labels"] = map[string]any{LiveLabel: LiveSteady}
+	d.Push("agent_update", map[string]any{"kind": "upsert", "agent": live})
+	for i := 0; i < burst; i++ {
+		a := paseotest.Agent("a2", "w1", "running")
+		a["title"] = fmt.Sprintf("burst %d", i)
+		d.Push("agent_update", map[string]any{"kind": "upsert", "agent": a})
+	}
+	eventually(t, w, "the burst's last update", func(s PaseoStatus) bool {
+		for _, a := range s.Agents {
+			if a.ID == "a2" && a.Title == fmt.Sprintf("burst %d", burst-1) {
+				return true
+			}
+		}
+		return false
+	})
+	if n := d.Connections(); n != 1 {
+		t.Errorf("%d connections, want the first kept through the burst", n)
 	}
 }

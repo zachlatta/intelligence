@@ -334,3 +334,26 @@ func TestPermissionRestoreReadsAllPages(t *testing.T) {
 		t.Fatal(got, err)
 	}
 }
+
+// TestLinkKeepsTheStreamWhenACallersContextEnded: a caller that gave up (a sync pass past its
+// deadline) fails its own frame; the stream every other report shares stays up. Before, the
+// websocket library or exchange itself closed it, and the host went dark until it dialed again.
+func TestLinkKeepsTheStreamWhenACallersContextEnded(t *testing.T) {
+	t.Parallel()
+	s := newStreamServer(t)
+	l, _ := link(t, s)
+	connected(t, l)
+	spent, cancel := context.WithCancel(context.Background())
+	cancel()
+	for i := 0; i < 100; i++ {
+		if err := l.Report(spent, Report{}); err == nil {
+			t.Fatalf("call %d with an ended context succeeded", i)
+		}
+	}
+	if err := l.Report(context.Background(), Report{}); err != nil {
+		t.Fatalf("next report: %v", err)
+	}
+	if n := s.connections(); n != 1 {
+		t.Errorf("%d connections, want the first kept", n)
+	}
+}

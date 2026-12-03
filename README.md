@@ -20,6 +20,11 @@ One binary, eleven commands:
   WebSocket stream to the server (below) for its reports, its agents' transcripts, its plans' usage
   and the server's commands, each handled on its own (`hostclient.Client`), so a slow transcript upload
   holds up no report. The host dials out, so it needs no inbound port, and the server never dials a host.
+  Both connections are shared, so a caller giving up never drops one: each waits its turn to write
+  under its own context, but the write itself runs under a fixed timeout of its own (the websocket
+  library closes the whole connection when a write's context ends mid-write), a sync pass out of
+  time stops instead of sending more, and the timeline subscription is renewed off the loop that
+  reads the daemon's pushed updates, so a burst of them is never left unread.
 - `intelligence probe`: runs as root on each Linux host (a systemd system service): the eBPF
   probe (`internal/probe`) that charges every process's CPU to its Paseo agent and records OOM kills.
   The host client reads it over a Unix socket.

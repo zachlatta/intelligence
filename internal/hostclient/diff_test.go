@@ -228,3 +228,30 @@ func TestDiffSyncForgetsWorkspacesThatAreGone(t *testing.T) {
 		t.Errorf("sent = %+v", sent)
 	}
 }
+
+// TestDiffSyncStopsWhenItsPassRunsOutOfTime: a pass whose deadline passed reads no more diffs.
+// Each read after it would only fail (one busy host logged 241 such failures in four days), and every
+// one was another chance for the connection to be dropped.
+func TestDiffSyncStopsWhenItsPassRunsOutOfTime(t *testing.T) {
+	t.Parallel()
+	f := &fakeDiffs{diffs: map[string]paseo.CheckoutDiff{}}
+	ds := f.sync()
+	ctx, cancel := context.WithCancel(context.Background())
+	read := ds.Read
+	ds.Read = func(c context.Context, cwd string) (paseo.CheckoutDiff, error) {
+		cancel() // the pass runs out of time during its first read
+		return read(c, cwd)
+	}
+	var ws []Workspace
+	for _, id := range []string{"w1", "w2", "w3", "w4"} {
+		f.set("/w/"+id, diffFile("a.go", "x"))
+		ws = append(ws, gitWorkspace(id, "/w/"+id, 1))
+	}
+	err := ds.Sync(ctx, PaseoStatus{Connected: true, Workspaces: ws})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v, want the pass's own context error", err)
+	}
+	if reads, _ := f.take(); len(reads) != 1 {
+		t.Errorf("reads = %v, want only the first", reads)
+	}
+}

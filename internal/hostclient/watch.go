@@ -254,7 +254,24 @@ func (w *Watcher) session(ctx context.Context) error {
 	w.mu.Unlock()
 	cancel()
 	w.signal()
-	w.subscribe(ctx, c)
+	// The subscription follows the agents on its own goroutine: its round trip waits on the daemon,
+	// and the updates the daemon pushes meanwhile must still be read, or they pile up until the
+	// connection is dropped as a reader that fell behind.
+	subCtx, stopSub := context.WithCancel(ctx)
+	resubscribe := make(chan struct{}, 1)
+	subDone := make(chan struct{})
+	go func() {
+		defer close(subDone)
+		for {
+			w.subscribe(subCtx, c)
+			select {
+			case <-subCtx.Done():
+				return
+			case <-resubscribe:
+			}
+		}
+	}()
+	defer func() { stopSub(); <-subDone }()
 	for {
 		select {
 		case <-ctx.Done():
@@ -264,7 +281,10 @@ func (w *Watcher) session(ctx context.Context) error {
 		case e := <-c.Events():
 			w.apply(e)
 			if e.Agent != nil || e.AgentRemoved != "" {
-				w.subscribe(ctx, c)
+				select {
+				case resubscribe <- struct{}{}:
+				default: // one is pending already; it reads the agents when it runs
+				}
 			}
 		case ev := <-c.TimelineStreamEvents():
 			select {

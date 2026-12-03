@@ -81,6 +81,11 @@ func (s *DiffSync) Sync(ctx context.Context, snap PaseoStatus) error {
 	present := map[string]bool{}
 	var errs []error
 	for _, w := range snap.Workspaces {
+		if err := ctx.Err(); err != nil {
+			// the pass is out of time: the rest wait for the next one (and what is gone is not
+			// forgotten from a pass that did not see every workspace)
+			return errors.Join(append(errs, err)...)
+		}
 		if w.Branch == "" || w.Directory == "" {
 			continue // not a git checkout
 		}

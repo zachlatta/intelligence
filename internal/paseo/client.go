@@ -182,6 +182,11 @@ type Client struct {
 	info          ServerInfo
 	events        chan Event
 	nextID        atomic.Uint64
+	// writing is held by the one request writing to the connection. A request waits for it under
+	// its own context, then writes under writeTimeout alone: the websocket library closes the whole
+	// connection when a write's context ends during the write, so a caller's context must never
+	// reach it.
+	writing chan struct{}
 
 	mu      sync.Mutex
 	pending map[string]chan reply
@@ -212,7 +217,7 @@ func Dial(ctx context.Context, t Target) (*Client, error) {
 		conn.CloseNow()
 		return nil, fmt.Errorf("hello: %w", err)
 	}
-	c := &Client{conn: conn, events: make(chan Event, 256), streamEvents: make(chan TimelineStreamEvent, 1024), streamDropped: make(chan struct{}, 1), pending: map[string]chan reply{}, done: make(chan struct{})}
+	c := &Client{conn: conn, writing: make(chan struct{}, 1), events: make(chan Event, 256), streamEvents: make(chan TimelineStreamEvent, 1024), streamDropped: make(chan struct{}, 1), pending: map[string]chan reply{}, done: make(chan struct{})}
 	for {
 		_, b, err := conn.Read(ctx)
 		if err != nil {
@@ -402,6 +407,9 @@ func (c *Client) request(ctx context.Context, msg map[string]any, out any) error
 		id = "i" + strconv.FormatUint(c.nextID.Add(1), 10)
 	}
 	msg["requestId"] = id
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%s: %w", msg["type"], err)
+	}
 	ch := make(chan reply, 1)
 	c.mu.Lock()
 	if c.err != nil {
@@ -416,7 +424,7 @@ func (c *Client) request(ctx context.Context, msg map[string]any, out any) error
 		delete(c.pending, id)
 		c.mu.Unlock()
 	}()
-	if err := writeJSON(ctx, c.conn, map[string]any{"type": "session", "message": msg}); err != nil {
+	if err := c.write(ctx, map[string]any{"type": "session", "message": msg}); err != nil {
 		return fmt.Errorf("%s: %w", msg["type"], err)
 	}
 	select {
@@ -557,6 +565,38 @@ func (c *Client) fail(err error) {
 	}
 	c.err = err
 	close(c.done)
+}
+
+// writeTimeout bounds one write to the daemon. The daemon is on the same host: a write that has
+// not gone out in this long means it stopped reading, and the connection is dropped.
+const writeTimeout = 30 * time.Second
+
+// write sends v on the connection. Waiting for the connection is bounded by ctx; the write itself
+// only by writeTimeout, and a write that fails ends the connection.
+func (c *Client) write(ctx context.Context, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	select {
+	case c.writing <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.done:
+		return fmt.Errorf("paseo connection closed: %w", c.Err())
+	}
+	defer func() { <-c.writing }()
+	if err := ctx.Err(); err != nil {
+		return err // given up on while it waited: not sent
+	}
+	wctx, cancel := context.WithTimeout(context.Background(), writeTimeout)
+	defer cancel()
+	if err := c.conn.Write(wctx, websocket.MessageText, b); err != nil {
+		c.fail(fmt.Errorf("write: %w", err))
+		c.conn.CloseNow()
+		return err
+	}
+	return nil
 }
 
 func writeJSON(ctx context.Context, conn *websocket.Conn, v any) error {

@@ -108,6 +108,10 @@ type Link struct {
 	commands  chan Command
 	connected chan struct{}
 	nextID    atomic.Uint64
+	// writing is held by the one frame being written. A call waits for it under its own context,
+	// then writes under AckTimeout alone: the websocket library closes the whole stream when a
+	// write's context ends during the write, so a caller's context must never reach it.
+	writing chan struct{}
 
 	mu         sync.Mutex
 	conn       *websocket.Conn
@@ -120,6 +124,7 @@ type Link struct {
 func (l *Link) init() {
 	l.once.Do(func() {
 		l.commands, l.connected = make(chan Command, 64), make(chan struct{}, 1)
+		l.writing = make(chan struct{}, 1)
 		l.pending = map[uint64]chan Frame{}
 		if l.RetryEvery == 0 {
 			l.RetryEvery = 5 * time.Second
@@ -351,13 +356,12 @@ func (l *Link) exchange(ctx context.Context, f Frame, receive func(Frame)) error
 		drop()
 		return err
 	}
-	wctx, cancel := context.WithTimeout(ctx, l.AckTimeout)
-	defer cancel()
-	if err := conn.Write(wctx, websocket.MessageText, b); err != nil {
+	if err := l.write(ctx, conn, b); err != nil {
 		drop()
-		conn.CloseNow()
-		return fmt.Errorf("stream: %w", err)
+		return err
 	}
+	wait := time.NewTimer(l.AckTimeout)
+	defer wait.Stop()
 	select {
 	case ack, ok := <-ch:
 		if !ok {
@@ -375,14 +379,38 @@ func (l *Link) exchange(ctx context.Context, f Frame, receive func(Frame)) error
 			receive(ack)
 		}
 		return nil
-	case <-wctx.Done():
+	case <-ctx.Done():
+		drop() // the caller gave up; the stream is not at fault
+		return ctx.Err()
+	case <-wait.C:
 		drop()
-		if ctx.Err() == nil {
-			conn.CloseNow() // the server is not answering: dial again
-			return fmt.Errorf("server did not acknowledge a %s in %s", f.Type, l.AckTimeout)
-		}
+		conn.CloseNow() // the server is not answering: dial again
+		return fmt.Errorf("server did not acknowledge a %s in %s", f.Type, l.AckTimeout)
+	}
+}
+
+// write sends b on conn. Waiting for conn is bounded by ctx, which fails only this frame; the
+// write itself only by AckTimeout, and one that fails drops the stream.
+func (l *Link) write(ctx context.Context, conn *websocket.Conn, b []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case l.writing <- struct{}{}:
+	case <-ctx.Done():
 		return ctx.Err()
 	}
+	defer func() { <-l.writing }()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	wctx, cancel := context.WithTimeout(context.Background(), l.AckTimeout)
+	defer cancel()
+	if err := conn.Write(wctx, websocket.MessageText, b); err != nil {
+		conn.CloseNow()
+		return fmt.Errorf("stream: %w", err)
+	}
+	return nil
 }
 
 func readFrame(ctx context.Context, conn *websocket.Conn, f *Frame) error {

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -404,5 +405,65 @@ func TestProviderCatalog(t *testing.T) {
 	}
 	if r := f.Requests("get_providers_snapshot_request"); len(r) != 1 {
 		t.Errorf("requests = %v", r)
+	}
+}
+
+// TestARequestWhoseContextEndedLeavesTheConnectionUp: the connection is shared by every reader on
+// the host, so one caller's spent context (a sync pass past its deadline, a command given up on)
+// fails that caller's request and nothing else. The websocket library closes the whole connection
+// when a write's context ends while it holds the write lock, which dropped a busy host's connection
+// hundreds of times a day.
+func TestARequestWhoseContextEndedLeavesTheConnectionUp(t *testing.T) {
+	t.Parallel()
+	f := paseotest.New(t, token)
+	c := dial(t, f)
+	spent, cancel := context.WithCancel(context.Background())
+	cancel()
+	expired, cancel2 := context.WithTimeout(context.Background(), -time.Second)
+	defer cancel2()
+	for i := 0; i < 200; i++ {
+		ctx := spent
+		if i%2 == 1 {
+			ctx = expired
+		}
+		if _, err := c.DaemonStatus(ctx); err == nil {
+			t.Fatalf("request %d with an ended context succeeded", i)
+		}
+	}
+	select {
+	case <-c.Done():
+		t.Fatalf("connection closed by a caller's ended context: %v", c.Err())
+	default:
+	}
+	if _, err := c.DaemonStatus(ctx5(t)); err != nil {
+		t.Fatalf("next request: %v", err)
+	}
+	if n := f.Connections(); n != 1 {
+		t.Errorf("%d connections, want 1", n)
+	}
+}
+
+// TestRequestsGivenUpOnWhileTheDaemonIsSlowLeaveTheConnectionUp: a daemon too busy to answer in
+// time makes its callers give up, one by one, without dropping the connection the others share.
+func TestRequestsGivenUpOnWhileTheDaemonIsSlowLeaveTheConnectionUp(t *testing.T) {
+	t.Parallel()
+	f := paseotest.New(t, token)
+	c := dial(t, f)
+	f.Silence()
+	var wg sync.WaitGroup
+	for i := 0; i < 64; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(i%8)*time.Millisecond)
+			defer cancel()
+			_, _ = c.CheckoutDiff(ctx, "/work/x")
+		}()
+	}
+	wg.Wait()
+	select {
+	case <-c.Done():
+		t.Fatalf("connection closed by callers giving up: %v", c.Err())
+	default:
 	}
 }

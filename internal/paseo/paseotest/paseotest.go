@@ -38,9 +38,10 @@ type Daemon struct {
 	unrecoverable      map[string]string
 	workspaces         []map[string]any
 	projects           []map[string]any
-	projectsErr        string // project.list answers rpc_error with this
-	statusErr          string // daemon.get_status answers rpc_error with this
-	silent             bool   // never answers requests
+	projectsErr        string                   // project.list answers rpc_error with this
+	statusErr          string                   // daemon.get_status answers rpc_error with this
+	silent             bool                     // never answers requests
+	delays             map[string]time.Duration // how long to wait before answering each request type, as a busy daemon does
 	accepted           int
 	timelines          map[string]timeline
 	created            map[string]map[string]any // what each creation idempotency key made
@@ -155,6 +156,17 @@ func (f *Daemon) FailStatus(msg string) { f.mu.Lock(); f.statusErr = msg; f.mu.U
 // Silence makes the daemon read requests and never answer them.
 func (f *Daemon) Silence() { f.mu.Lock(); f.silent = true; f.mu.Unlock() }
 
+// Delay makes the daemon wait d before answering each request of type kind, holding up the
+// requests after it on the same connection as a busy daemon does. Pushes still go out.
+func (f *Daemon) Delay(kind string, d time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.delays == nil {
+		f.delays = map[string]time.Duration{}
+	}
+	f.delays[kind] = d
+}
+
 func (f *Daemon) Hellos() []map[string]any {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -222,9 +234,18 @@ func (f *Daemon) serve(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.requests = append(f.requests, msg)
 		silent := f.silent
+		kind, _ := msg["type"].(string)
+		delay := f.delays[kind]
 		f.mu.Unlock()
 		if silent {
 			continue
+		}
+		if delay > 0 {
+			select {
+			case <-time.After(delay):
+			case <-ctx.Done():
+				return
+			}
 		}
 		f.answer(c, msg)
 	}

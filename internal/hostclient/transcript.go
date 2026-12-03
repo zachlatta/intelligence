@@ -352,6 +352,9 @@ func (s *TranscriptSync) Sync(ctx context.Context, agents []Agent) error {
 	}
 	var first error
 	for _, a := range agents {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(first, err) // the pass is out of time: the rest wait for the next one
+		}
 		if !loaded[a.Status] {
 			continue
 		}

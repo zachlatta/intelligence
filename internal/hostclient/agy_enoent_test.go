@@ -3,6 +3,7 @@ package hostclient
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -89,5 +90,34 @@ func TestWatcherRunsProviderDiagnosticWhenProviderInError(t *testing.T) {
 	}
 	if got := diagCalls.Load(); got != 1 {
 		t.Fatalf("DiagnoseProvider calls = %d, want 1", got)
+	}
+}
+
+// TestTranscriptSyncStopsWhenItsPassRunsOutOfTime: a pass whose deadline passed reads no more
+// timelines; the agents left wait for the next pass.
+func TestTranscriptSyncStopsWhenItsPassRunsOutOfTime(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	var read []string
+	ts := &TranscriptSync{
+		Host:    "host-1",
+		Cursors: func(context.Context) (map[string]TranscriptCursor, error) { return map[string]TranscriptCursor{}, nil },
+		Timeline: func(_ context.Context, agentID string, _ *paseo.Cursor) (paseo.Timeline, error) {
+			read = append(read, agentID)
+			cancel()
+			return paseo.Timeline{Epoch: "e1"}, nil
+		},
+		Send: func(context.Context, TranscriptBatch) error { return nil },
+	}
+	agents := []Agent{
+		{ID: "a1", Status: "idle", UpdatedAt: time.Now()},
+		{ID: "a2", Status: "idle", UpdatedAt: time.Now()},
+		{ID: "a3", Status: "idle", UpdatedAt: time.Now()},
+	}
+	if err := ts.Sync(ctx, agents); !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v, want the pass's own context error", err)
+	}
+	if len(read) != 1 {
+		t.Errorf("timelines read = %v, want only the first", read)
 	}
 }
