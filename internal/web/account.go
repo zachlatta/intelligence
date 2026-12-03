@@ -66,14 +66,16 @@ type accountHost struct {
 	Joined time.Time
 	Used   *time.Time // when its key was last used; nil if never
 	Online bool
-	// Intermittent: it comes and goes (a laptop); Availability is available, returning, away or offline.
+	// Intermittent: it comes and goes (a laptop); Availability is available, returning, away, offline,
+	// draining or archived.
 	Intermittent bool
 	Availability string
+	Archived     bool // an old host put away (hosts.archived_at): Unarchive brings it back
 }
 
 // accountHostsSQL is the account's hosts, read through its own role (so only its own).
 const accountHostsSQL = `SELECT k.host, k.created_at, k.last_used_at, coalesce(s.online, false),
-	coalesce(s.intermittent, false), coalesce(s.availability, 'offline')
+	coalesce(s.intermittent, false), coalesce(s.availability, 'offline'), coalesce(s.archived, false)
 	FROM host_keys k LEFT JOIN host_status s ON s.name = k.host ORDER BY k.host`
 
 type accountMCPToken struct {
@@ -119,7 +121,7 @@ func accountPage(cfg Config, v viewer) http.HandlerFunc {
 		}
 		hosts, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (accountHost, error) {
 			var b accountHost
-			return b, row.Scan(&b.Host, &b.Joined, &b.Used, &b.Online, &b.Intermittent, &b.Availability)
+			return b, row.Scan(&b.Host, &b.Joined, &b.Used, &b.Online, &b.Intermittent, &b.Availability, &b.Archived)
 		})
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)

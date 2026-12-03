@@ -14,6 +14,19 @@ if (typeof Bun === "undefined") {
   process.exit(2);
 }
 
+// The bundles are built with this Bun, as the image build (the Dockerfile's oven/bun image) and
+// CI (setup-bun) run it; internal/preflight's TestBunPinIsTheDockerfilesAndCIs keeps them equal.
+// Another version's bundler names variables differently, so it would rewrite or call stale bundles
+// whose sources did not change: refuse (exit 3) and say which version to install.
+const PINNED_BUN = "1.4.5";
+if (Bun.version !== PINNED_BUN) {
+  console.error(
+    `build-web: wrong bun: this is Bun ${Bun.version}, and internal/web/dist is built with Bun ${PINNED_BUN} ` +
+      `(install it: curl -fsSL https://bun.sh/install | bash -s bun-v${PINNED_BUN}, or run it in oven/bun:${PINNED_BUN}-alpine)`,
+  );
+  process.exit(3);
+}
+
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 process.chdir(root);
 

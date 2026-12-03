@@ -1,6 +1,7 @@
 package web
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -61,6 +62,12 @@ func TestWebDistMatchesTS(t *testing.T) {
 
 	script := filepath.Join("..", "..", "scripts", "build-web.mjs")
 	out, err := exec.Command(bun, script, "--check").CombinedOutput()
+	// another Bun than the one build-web.mjs pins (exit 3) cannot tell a stale bundle; CI and the
+	// image build run the pinned one, where this must pass
+	if exit := (*exec.ExitError)(nil); errors.As(err, &exit) && exit.ExitCode() == 3 &&
+		os.Getenv("CI") == "" && os.Getenv("INTELLIGENCE_REQUIRE_BUN") == "" {
+		t.Skipf("skipping bundle drift check: %s", strings.TrimSpace(string(out)))
+	}
 	if err != nil {
 		t.Fatalf("internal/web/dist is out of date with internal/web/ts (run `make build-web`): %v\n%s", err, out)
 	}

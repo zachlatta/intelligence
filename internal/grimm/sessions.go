@@ -135,6 +135,8 @@ func (s *Service) CreateSession(ctx context.Context, account int64, n NewSession
 			return err
 		}
 		switch {
+		case availability == "archived":
+			return conflict("%s is archived: unarchive it to start a session there", n.Host)
 		case availability == "away":
 			return conflict("%s comes and goes and is away: start the session once it is back", n.Host)
 		case availability == "returning":
