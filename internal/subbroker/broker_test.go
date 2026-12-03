@@ -158,6 +158,39 @@ func TestEnrollSealsTheLogin(t *testing.T) {
 	}
 }
 
+// A server without agy's Google OAuth client cannot refresh an Antigravity login, so it refuses
+// to enroll one, saying what to set, rather than take the upload and fail at its first refresh
+// (at once, when the access token has under 15 minutes left). Claude and Codex need no client.
+func TestEnrollAntigravityNeedsTheGoogleClient(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	ctx := t.Context()
+	f.broker.Endpoints.GoogleClientID, f.broker.Endpoints.GoogleClientSecret = "", ""
+	now := f.clock.Now()
+	file := `{"token":{"access_token":"agy-access-9","refresh_token":"agy-refresh-9","expiry":"` + now.Add(10*time.Minute).Format(time.RFC3339) + `"}}`
+	_, err := f.broker.Enroll(ctx, f.acct, "h", Antigravity, "new@example.com", []byte(file))
+	if !errors.As(err, new(*InvalidError)) || !strings.Contains(err.Error(), "BROKER_ANTIGRAVITY_CLIENT_ID") {
+		t.Fatalf("enroll without the client: %v", err)
+	}
+	var n int
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM broker_provider_logins WHERE login = 'new@example.com'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("stored %d (%v)", n, err)
+	}
+	if err := f.broker.Endpoints.CanRefresh(Antigravity); err == nil {
+		t.Fatal("CanRefresh(antigravity) without the client")
+	}
+	for _, p := range []string{Claude, Codex} {
+		if err := f.broker.Endpoints.CanRefresh(p); err != nil {
+			t.Fatalf("CanRefresh(%s): %v", p, err)
+		}
+	}
+	f.broker.Endpoints.GoogleClientID, f.broker.Endpoints.GoogleClientSecret = "g", "s"
+	if err := f.broker.Endpoints.CanRefresh(Antigravity); err != nil {
+		t.Fatalf("CanRefresh(antigravity) with the client: %v", err)
+	}
+	f.enroll(t, Antigravity, "new@example.com", file)
+}
+
 // Each provider refreshes on its own cadence: Claude every 6 h, Codex every 7 d, Antigravity
 // every 40 min.
 func TestRefreshCadence(t *testing.T) {

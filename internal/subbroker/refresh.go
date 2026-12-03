@@ -71,6 +71,20 @@ func DefaultEndpoints(getenv func(string) string) Endpoints {
 	}
 }
 
+// errNoGoogleClient: the server was not given agy's Google OAuth client, so it cannot refresh an
+// Antigravity login.
+var errNoGoogleClient = errors.New("this server cannot refresh Antigravity logins: it needs the agy CLI's Google OAuth client " +
+	"(set BROKER_ANTIGRAVITY_CLIENT_ID and BROKER_ANTIGRAVITY_CLIENT_SECRET in its environment)")
+
+// CanRefresh says whether the server can refresh provider's logins: Claude's and Codex's clients
+// are public defaults; Antigravity's must be configured.
+func (e Endpoints) CanRefresh(provider string) error {
+	if provider == Antigravity && (e.GoogleClientID == "" || e.GoogleClientSecret == "") {
+		return errNoGoogleClient
+	}
+	return nil
+}
+
 // claudeDefaultScopes are asked for when an enrolled Claude file names none: a claude.ai
 // sign-in's (Claude Code's own credential files list them).
 var claudeDefaultScopes = []string{"user:inference", "user:profile", "user:sessions:claude_code"}
@@ -105,8 +119,8 @@ func (e Endpoints) Refresh(ctx context.Context, client *http.Client, provider st
 		body = jsonBody(map[string]string{"grant_type": "refresh_token", "refresh_token": c.RefreshToken, "client_id": e.CodexClientID,
 			"scope": "openid profile email"})
 	case Antigravity:
-		if e.GoogleClientID == "" || e.GoogleClientSecret == "" {
-			return c, errors.New("antigravity refresh needs the CLI's Google OAuth client: set BROKER_ANTIGRAVITY_CLIENT_ID and BROKER_ANTIGRAVITY_CLIENT_SECRET")
+		if err := e.CanRefresh(Antigravity); err != nil {
+			return c, err
 		}
 		u, ct = e.GoogleTokenURL, "application/x-www-form-urlencoded"
 		body = strings.NewReader(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {c.RefreshToken},

@@ -62,8 +62,10 @@ type credHost struct {
 
 type credProvider struct {
 	ID, Name, Command, Note string
-	Browser                 bool // a browser sign-in is offered
-	Logins                  []credLogin
+	// Warning: why the server cannot keep this provider's logins (it would refuse to enroll one)
+	Warning string
+	Browser bool // a browser sign-in is offered
+	Logins  []credLogin
 }
 
 var providerNames = map[string]string{subbroker.Claude: "Claude", subbroker.Codex: "Codex", subbroker.Antigravity: "Antigravity"}
@@ -125,6 +127,9 @@ func credentialsPage(cfg Config, v viewer) http.HandlerFunc {
 			cp := credProvider{ID: p, Name: providerNames[p], Command: "intelligence broker enroll " + p + " --login <email>", Browser: p != subbroker.Antigravity}
 			if p == subbroker.Antigravity {
 				cp.Note = "Signs in only with agy. Long-lived hosts keep their own Google grant by default (it does not rotate); devboxes lease it."
+			}
+			if err := cfg.BrokerEndpoints.CanRefresh(p); err != nil {
+				cp.Warning = err.Error()
 			}
 			for _, l := range logins {
 				if l.Provider == p {

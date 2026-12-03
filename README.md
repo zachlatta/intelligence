@@ -249,7 +249,10 @@ own, and is the only thing that ever refreshes it (`internal/subbroker`).
   minutes, doubling to an hour (`status = 'refresh_failing'`); a refused grant (revoked, past its
   limit, or replayed) stops refreshing (`needs_enroll`). The token endpoints are the CLIs' own
   (Configuration, below); Antigravity's needs its CLI's Google OAuth client, which the
-  credential file does not hold.
+  credential file does not hold. A server without it (`BROKER_ANTIGRAVITY_CLIENT_ID` and
+  `BROKER_ANTIGRAVITY_CLIENT_SECRET`) refuses to enroll an Antigravity login, whether from the
+  enroll command or a file pasted on the Credentials page, and that page says what to set: such a
+  login would fail at its first refresh, at once when its access token had under 15 minutes left.
 - **Alerts.** `login_alerts` shows a broker login (host `broker`) as broken when it needs enrolling
   again, or is failing with its access token gone, and as expiring when its sign-in ends within 5
   days (Claude's refresh token lasts about 30 days: `refreshTokenExpiresAt`, else 30 days from
@@ -3659,8 +3662,8 @@ Server:
   stored secrets unreadable; they expire within 7 days anyway. It also seals the subscription
   broker's logins (unset, the broker is off); changing it means enrolling them again.
 - `BROKER_ANTIGRAVITY_CLIENT_ID`, `BROKER_ANTIGRAVITY_CLIENT_SECRET`: the `agy` CLI's Google OAuth
-  client, which the subscription broker refreshes its Antigravity login with; unset, that login
-  shows as failing. `BROKER_CLAUDE_TOKEN_URL`, `BROKER_CLAUDE_CLIENT_ID`,
+  client, which the subscription broker refreshes its Antigravity login with; unset, the server
+  refuses to enroll one, and one enrolled before shows as failing. `BROKER_CLAUDE_TOKEN_URL`, `BROKER_CLAUDE_CLIENT_ID`,
   `BROKER_CODEX_TOKEN_URL`, `BROKER_CODEX_CLIENT_ID` and `BROKER_GOOGLE_TOKEN_URL` override the
   CLIs' own token endpoints and client IDs, which are the defaults.
 - `WORKFLOW_QUEUE_CPU_PCT`, `WORKFLOW_QUEUE_MEM_PCT`, `WORKFLOW_QUEUE_MEM_PEAK_PCT`,

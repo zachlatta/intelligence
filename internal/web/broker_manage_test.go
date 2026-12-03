@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/dbtest"
 )
 
 // The Credentials page's writes, signed in: enroll a login from a pasted credential file, refresh
@@ -147,6 +149,36 @@ func TestCredentialsPage(t *testing.T) {
 	}
 }
 
+// A server without agy's Google OAuth client refuses an Antigravity upload (it would fail at its
+// first refresh) and its Credentials page says what to set; with the client, it takes it.
+func TestAntigravityUploadNeedsTheGoogleClient(t *testing.T) {
+	t.Parallel()
+	agy := `{"token":{"access_token":"up-agy","refresh_token":"up-agy-refresh","expiry":"` + time.Now().Add(50*time.Minute).Format(time.RFC3339) + `"}}`
+	body, _ := json.Marshal(map[string]string{"provider": "antigravity", "login": "ada@example.com", "file": agy})
+
+	h, _ := dbServerWithSecrets(t, testSecretBox(t))
+	rec := call(t, h, http.MethodPost, "/api/broker/enroll/file", string(body), sameOriginFetch)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "BROKER_ANTIGRAVITY_CLIENT_ID") || strings.Contains(rec.Body.String(), "up-agy") {
+		t.Fatalf("upload without the client: %d %s", rec.Code, rec.Body)
+	}
+	page := call(t, h, http.MethodGet, "/credentials", "", nil).Body.String()
+	if !strings.Contains(page, "cannot refresh Antigravity logins") {
+		t.Errorf("page does not say the server cannot refresh Antigravity")
+	}
+
+	d := dbtest.New(t)
+	h = newServer(t, d, d.Owner, "test", func(c *Config) {
+		c.SecretBox = testSecretBox(t)
+		c.BrokerEndpoints.GoogleClientID, c.BrokerEndpoints.GoogleClientSecret = "gid", "gsecret"
+	})
+	if rec := call(t, h, http.MethodPost, "/api/broker/enroll/file", string(body), sameOriginFetch); rec.Code != http.StatusCreated {
+		t.Fatalf("upload with the client: %d %s", rec.Code, rec.Body)
+	}
+	if page := call(t, h, http.MethodGet, "/credentials", "", nil).Body.String(); strings.Contains(page, "cannot refresh Antigravity logins") {
+		t.Errorf("page says the server cannot refresh Antigravity, with the client set")
+	}
+}
+
 // TestCredentialsPageBrowser serves the Credentials page with throwaway logins (two Claude, two
 // Codex, one Antigravity, one of them failing to refresh), a long-lived host leased to on its own
 // and a devbox, then runs CREDENTIALS_SCRIPT (a browser driver) against it, for the What's New
@@ -158,7 +190,11 @@ func TestCredentialsPageBrowser(t *testing.T) {
 	if script == "" {
 		t.Skip("CREDENTIALS_SCRIPT not set")
 	}
-	h, d := dbServerWithSecrets(t, testSecretBox(t))
+	d := dbtest.New(t)
+	var h http.Handler = newServer(t, d, d.Owner, "test", func(c *Config) {
+		c.SecretBox = testSecretBox(t)
+		c.BrokerEndpoints.GoogleClientID, c.BrokerEndpoints.GoogleClientSecret = "demo-gid", "demo-gsecret"
+	})
 	keyOf(t, h, "workstation")
 	keyOf(t, h, "devbox-20261202-a1b2c3")
 	keyOf(t, h, "laptop")

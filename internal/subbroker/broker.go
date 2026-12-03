@@ -109,6 +109,10 @@ func (b *Broker) Enroll(ctx context.Context, account int64, host, provider, logi
 	if err != nil {
 		return Login{}, invalid(err)
 	}
+	// a login the server cannot refresh would fail at its first refresh, within the hour
+	if err := b.Endpoints.CanRefresh(provider); err != nil {
+		return Login{}, invalid(err)
+	}
 	now := b.now().UTC()
 	if c.ExpiresAt.IsZero() {
 		c.ExpiresAt = now // unknown: refresh it at once
