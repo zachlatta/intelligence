@@ -110,9 +110,79 @@ var (
 	gitBranchRefRe = regexp.MustCompile(`^[A-Za-z0-9._/-]{1,128}$`)
 )
 
-// ValidateDevboxRepo parses repo ("owner/name" or "https://github.com/owner/name(.git)") into its
-// canonical slug and HTTPS clone URL. Credentials, flags and non-GitHub URLs are rejected unless
-// allowLocal permits a local path or file:// remote (tests only).
+// SanitizeRemoteURL strips embedded HTTP(S)/SSH user credentials from a git remote URL before
+// reporting it to the server. SCP-style SSH remotes have no password component and are kept
+// verbatim.
+func SanitizeRemoteURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsAny(s, "\r\n\x00") {
+		return ""
+	}
+	if strings.Contains(s, "://") {
+		u, err := url.Parse(s)
+		if err != nil {
+			return ""
+		}
+		if u.User != nil {
+			switch strings.ToLower(u.Scheme) {
+			case "http", "https":
+				u.User = nil
+			case "ssh":
+				if _, hasPass := u.User.Password(); hasPass {
+					u.User = url.User(u.User.Username())
+				}
+			default:
+				u.User = nil
+			}
+		}
+		return u.String()
+	}
+	return s
+}
+
+// ParseGitHubOriginSlug extracts a canonical "owner/repo" slug from a GitHub remote URL
+// (HTTPS, HTTP, SCP-style SSH, or ssh:// URLs pointing at github.com).
+func ParseGitHubOriginSlug(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsAny(s, " \t\r\n\x00") {
+		return "", false
+	}
+	var repoPath string
+	switch {
+	case strings.HasPrefix(s, "git@"):
+		rest := strings.TrimPrefix(s, "git@")
+		host, p, ok := strings.Cut(rest, ":")
+		if !ok || !strings.EqualFold(host, "github.com") {
+			return "", false
+		}
+		repoPath = p
+	case strings.Contains(s, "://"):
+		u, err := url.Parse(s)
+		if err != nil || u.RawQuery != "" || u.Fragment != "" {
+			return "", false
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if scheme != "https" && scheme != "http" && scheme != "ssh" {
+			return "", false
+		}
+		if !strings.EqualFold(u.Hostname(), "github.com") {
+			return "", false
+		}
+		repoPath = u.Path
+	default:
+		return "", false
+	}
+	p := strings.TrimPrefix(path.Clean("/"+strings.TrimSpace(repoPath)), "/")
+	p = strings.TrimSuffix(p, ".git")
+	if !githubSlugRe.MatchString(p) || strings.Contains(p, "..") {
+		return "", false
+	}
+	return p, true
+}
+
+// ValidateDevboxRepo parses repo ("owner/name", "https://github.com/owner/name(.git)", or
+// GitHub SSH remote URLs) into its canonical slug and HTTPS clone URL. Credentials, flags and
+// non-GitHub URLs are rejected unless allowLocal permits a local path or file:// remote (tests only).
 func ValidateDevboxRepo(repo string, allowLocal bool) (slug, cloneURL string, err error) {
 	repo = strings.TrimSpace(repo)
 	if repo == "" || strings.HasPrefix(repo, "-") || strings.ContainsAny(repo, " \t\r\n") {
@@ -135,6 +205,18 @@ func ValidateDevboxRepo(repo string, allowLocal bool) (slug, cloneURL string, er
 			return "", "", fmt.Errorf("invalid repository slug %q", repo)
 		}
 		return slug, "https://github.com/" + slug + ".git", nil
+	}
+	if strings.HasPrefix(repo, "git@") || strings.HasPrefix(repo, "ssh://") {
+		if strings.HasPrefix(repo, "ssh://") {
+			u, err := url.Parse(repo)
+			if err != nil || (u.User != nil && func() bool { _, hasPass := u.User.Password(); return hasPass }()) {
+				return "", "", fmt.Errorf("repository %q must not embed credentials", repo)
+			}
+		}
+		if slug, ok := ParseGitHubOriginSlug(repo); ok {
+			return slug, "https://github.com/" + slug + ".git", nil
+		}
+		return "", "", fmt.Errorf("repository %q must name github.com/owner/name", repo)
 	}
 	u, err := url.Parse(repo)
 	if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Host, "github.com") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {

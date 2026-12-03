@@ -230,3 +230,66 @@ func TestDetectorDefaultReposFromQueuedRunsAndApprovalOverride(t *testing.T) {
 		t.Fatalf("instance repos = %s, want owner/custom at /home/someone/dev/alias/custom", rawRepos)
 	}
 }
+
+func TestDetectorDefaultReposResolvesGitHubOriginWhenLocalFolderOwnerDiffers(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := context.Background()
+	now := t0
+	fp := devbox.NewFakeProvider("hetzner_auction")
+	fp.Now = func() time.Time { return now }
+	rec := &devbox.Reconciler{DB: f.d.Owner, Providers: map[string]devbox.Provider{"hetzner_auction": fp}, Now: func() time.Time { return now }}
+	det := &devbox.Detector{DB: f.d.Owner, Reconciler: rec, Now: func() time.Time { return now }}
+
+	// Host primary-1 reports local folders whose parent directory names differ from their GitHub
+	// origin owners (one SCP SSH remote, one HTTPS remote) plus one checkout with no originUrl.
+	sshOrigin := "git@" + "github.com:org-b/my-repo.git"
+	httpsOrigin := "https://github.com/org-d/other-repo.git"
+	f.exec(`INSERT INTO host_keys (host, account_id, key_hash, created_at) VALUES ('primary-1', $1, 'hk-primary-1', $2)`, f.accountID, now)
+	f.exec(`INSERT INTO hosts (name, last_seen, ephemeral, projects) VALUES (
+		'primary-1', $1, false,
+		jsonb_build_array(
+			jsonb_build_object('id', 'p1', 'name', 'my-repo', 'kind', 'git', 'directory', '/home/someone/dev/org-a/my-repo', 'originUrl', $2::text),
+			jsonb_build_object('id', 'p2', 'name', 'other-repo', 'kind', 'git', 'directory', '/home/someone/dev/org-c/other-repo', 'originUrl', $3::text),
+			jsonb_build_object('id', 'p3', 'name', 'fallback-repo', 'kind', 'git', 'directory', '/home/someone/dev/org-e/fallback-repo')
+		)
+	)`, now, sshOrigin, httpsOrigin)
+
+	var wfID string
+	if err := f.d.Owner.QueryRow(ctx, `INSERT INTO workflows (account_id, name, version, created_at, updated_at)
+		VALUES ($1, 'Factory Task', 1, $2, $2) RETURNING id::text`, f.accountID, now).Scan(&wfID); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`INSERT INTO workflow_versions (workflow_id, account_id, version, definition, created_at)
+		VALUES ($1, $2, 1, '{"host":"primary-1"}'::jsonb, $3)`, wfID, f.accountID, now)
+
+	// Queued run on /home/someone/dev/org-a/my-repo (local folder owner org-a, GitHub origin org-b).
+	f.exec(`INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, requested_repo, created_at, updated_at)
+		VALUES ($1, $2, 1, 'primary-1', 'Work on my-repo', 'Task', 'queued', '/home/someone/dev/org-a/my-repo', $3, $3)`,
+		f.accountID, wfID, now.Add(-15*time.Minute))
+
+	// Pending run proposals on /home/someone/dev/org-c/other-repo (HTTPS origin org-d) and
+	// /home/someone/dev/org-e/fallback-repo (no originUrl -> falls back to path guess org-e/fallback-repo).
+	f.exec(`INSERT INTO workflow_proposals (account_id, workflow_id, operation, status, proposer, host, repo, input, summary, created_at, expires_at)
+		VALUES ($1, $2, 'run', 'pending', 'grimm', 'primary-1', '/home/someone/dev/org-c/other-repo', 'Task 2', 'Work on other-repo', $3, $4),
+		       ($1, $2, 'run', 'pending', 'grimm', 'primary-1', '/home/someone/dev/org-e/fallback-repo', 'Task 3', 'Work on fallback-repo', $5, $4)`,
+		f.accountID, wfID, now.Add(-5*time.Minute), now.Add(30*time.Minute), now.Add(-4*time.Minute))
+
+	props, err := det.Detect(ctx)
+	if err != nil || len(props) != 1 {
+		t.Fatalf("Detect = %d proposals, err=%v; want 1", len(props), err)
+	}
+	want := []devbox.RepoSpec{
+		{Repo: "org-b/my-repo", Directory: "/home/someone/dev/org-a/my-repo"},
+		{Repo: "org-d/other-repo", Directory: "/home/someone/dev/org-c/other-repo"},
+		{Repo: "org-e/fallback-repo", Directory: "/home/someone/dev/org-e/fallback-repo"},
+	}
+	if len(props[0].Repos) != len(want) {
+		t.Fatalf("default repos = %+v, want %+v", props[0].Repos, want)
+	}
+	for i := range want {
+		if props[0].Repos[i] != want[i] {
+			t.Errorf("repo[%d] = %+v, want %+v", i, props[0].Repos[i], want[i])
+		}
+	}
+}

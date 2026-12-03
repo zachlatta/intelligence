@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"reflect"
 	"slices"
@@ -57,7 +58,7 @@ type Watcher struct {
 	statusAt    time.Time
 	statusErr   string
 	catalog     map[string]paseo.ProviderEntry // each provider's last ready entry, kept across connections
-	projects    []paseo.Project
+	projects    []Project
 	workspaces  map[string]paseo.Workspace
 	agents      map[string]paseo.Agent
 	tags        map[string][]string // each workspace's, kept across connections: they do not change
@@ -229,6 +230,10 @@ func (w *Watcher) session(ctx context.Context) error {
 	status, statusErr := c.DaemonStatus(readCtx)
 	catalog, _ := c.ProviderCatalog(readCtx)     // a failure keeps the last; the next status read tries again
 	projects, projectsErr := c.Projects(readCtx) // a failure keeps the last, like the catalog
+	var enrichedProjects []Project
+	if projectsErr == nil {
+		enrichedProjects = w.enrichProjects(readCtx, projects)
+	}
 	ids := make([]string, len(workspaces))
 	for i, x := range workspaces {
 		ids[i] = x.ID
@@ -242,7 +247,7 @@ func (w *Watcher) session(ctx context.Context) error {
 	}
 	w.mergeCatalogLocked(catalog)
 	if projectsErr == nil {
-		w.projects = projects
+		w.projects = enrichedProjects
 	}
 	w.client, w.err, w.info = c, "", c.Info()
 	w.workspaces = make(map[string]paseo.Workspace, len(workspaces))
@@ -356,6 +361,10 @@ func (w *Watcher) RefreshStatus(ctx context.Context) {
 	s, err := c.DaemonStatus(ctx)
 	catalog, _ := c.ProviderCatalog(ctx) // a failure keeps the last
 	projects, projectsErr := c.Projects(ctx)
+	var enrichedProjects []Project
+	if projectsErr == nil {
+		enrichedProjects = w.enrichProjects(ctx, projects)
+	}
 	w.mu.Lock()
 	before, beforeErr := w.status, w.statusErr
 	if err != nil {
@@ -364,9 +373,9 @@ func (w *Watcher) RefreshStatus(ctx context.Context) {
 		w.status, w.statusAt, w.statusErr = s, w.Now(), ""
 	}
 	catalogChanged := w.mergeCatalogLocked(catalog)
-	projectsChanged := projectsErr == nil && !reflect.DeepEqual(w.projects, projects)
+	projectsChanged := projectsErr == nil && !reflect.DeepEqual(w.projects, enrichedProjects)
 	if projectsErr == nil {
-		w.projects = projects
+		w.projects = enrichedProjects
 	}
 	changed := projectsChanged || catalogChanged || w.statusErr != beforeErr || !sameStatus(w.status, before)
 	w.mu.Unlock()
@@ -439,9 +448,7 @@ func (w *Watcher) Snapshot() PaseoStatus {
 		pr.Models = withFlatModels(pr.Name, pr.Models)
 		s.Providers = append(s.Providers, pr)
 	}
-	for _, p := range w.projects {
-		s.Projects = append(s.Projects, Project{ID: p.ID, Name: p.Name, Kind: p.Kind, Directory: p.Directory})
-	}
+	s.Projects = append(s.Projects, w.projects...)
 	for _, x := range w.workspaces {
 		s.Workspaces = append(s.Workspaces, Workspace{ID: x.ID, Name: cmp.Or(x.Title, x.Name), Kind: x.Kind, Status: x.Status,
 			Directory: x.Directory, Project: x.Project, ProjectRoot: x.ProjectRoot, Branch: x.Branch(), Dirty: x.Dirty(), Additions: x.Additions(),
@@ -595,4 +602,30 @@ func (w *Watcher) Timeline(ctx context.Context, agentID string, after *paseo.Cur
 		return paseo.Timeline{}, errors.New("not connected to the Paseo daemon")
 	}
 	return c.Timeline(ctx, agentID, after)
+}
+
+func (w *Watcher) enrichProjects(ctx context.Context, raw []paseo.Project) []Project {
+	home := ""
+	if w.DevboxOps != nil {
+		home = w.DevboxOps.Home
+	}
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	out := make([]Project, 0, len(raw))
+	for _, p := range raw {
+		proj := Project{ID: p.ID, Name: p.Name, Kind: p.Kind, Directory: p.Directory}
+		if p.Kind == "git" && p.Directory != "" {
+			if _, err := os.Stat(p.Directory); err == nil {
+				gctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				origin := SanitizeRemoteURL(gitRemoteOrigin(gctx, home, p.Directory))
+				cancel()
+				if origin != "" {
+					proj.OriginURL = origin
+				}
+			}
+		}
+		out = append(out, proj)
+	}
+	return out
 }

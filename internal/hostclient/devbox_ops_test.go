@@ -18,6 +18,8 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/zachlatta/intelligence/internal/devboxsecrets"
+	"github.com/zachlatta/intelligence/internal/paseo"
+	"github.com/zachlatta/intelligence/internal/paseo/paseotest"
 )
 
 func genSSHPubKey(t *testing.T) (keyLine, fingerprint string) {
@@ -314,4 +316,88 @@ func TestGitHubPushPermissionCheck(t *testing.T) {
 	if err := w.checkGitHubPushPermission(context.Background(), home, "org/repo"); err != nil {
 		t.Fatalf("push-capable token err = %v, want nil", err)
 	}
+}
+
+func TestOriginURLParsingSanitizationAndProjectReporting(t *testing.T) {
+	t.Parallel()
+
+	// SanitizeRemoteURL strips embedded HTTP(S) credentials and SSH passwords.
+	if got := SanitizeRemoteURL("https://user:secret@example.com/org/repo.git"); got != "https://example.com/org/repo.git" {
+		t.Fatalf("SanitizeRemoteURL(https creds) = %q", got)
+	}
+	scpRemote := "git@" + "github.com:org-b/my-repo.git"
+	if got := SanitizeRemoteURL(scpRemote); got != scpRemote {
+		t.Fatalf("SanitizeRemoteURL(scp) = %q, want %q", got, scpRemote)
+	}
+
+	// ParseGitHubOriginSlug handles HTTPS, HTTP, SCP SSH, and ssh:// remotes.
+	cases := []struct {
+		in   string
+		want string
+		ok   bool
+	}{
+		{"https://github.com/org-b/my-repo.git", "org-b/my-repo", true},
+		{"https://github.com/org-b/my-repo", "org-b/my-repo", true},
+		{"http://github.com/org-b/my-repo.git", "org-b/my-repo", true},
+		{scpRemote, "org-b/my-repo", true},
+		{"ssh://git@" + "github.com/org-b/my-repo.git", "org-b/my-repo", true},
+		{"ssh://git@" + "github.com:22/org-b/my-repo", "org-b/my-repo", true},
+		{"https://gitlab.example.com/org-b/my-repo.git", "", false},
+		{"not-a-url", "", false},
+	}
+	for _, tc := range cases {
+		got, ok := ParseGitHubOriginSlug(tc.in)
+		if ok != tc.ok || got != tc.want {
+			t.Errorf("ParseGitHubOriginSlug(%q) = (%q, %v), want (%q, %v)", tc.in, got, ok, tc.want, tc.ok)
+		}
+	}
+
+	// Watcher reports sanitized originUrl from local git repos even when folder owner != remote owner.
+	repoDir := filepath.Join(t.TempDir(), "dev", "org-a", "my-repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	run("init")
+	run("remote", "add", "origin", scpRemote)
+
+	d := paseotest.New(t, "tok")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	target := paseo.Target{URL: d.URL(), Token: "tok"}
+	c, err := paseo.Dial(ctx, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.AddProject(ctx, repoDir); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.Close()
+
+	w := &Watcher{Dial: func(ctx context.Context) (*paseo.Client, error) { return paseo.Dial(ctx, target) }}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.Run(ctx)
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		st := w.Snapshot()
+		if st.Connected && len(st.Projects) == 1 && st.Projects[0].OriginURL == scpRemote {
+			cancel()
+			<-done
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	st := w.Snapshot()
+	cancel()
+	<-done
+	t.Fatalf("Watcher did not report originUrl %q; got projects=%+v", scpRemote, st.Projects)
 }

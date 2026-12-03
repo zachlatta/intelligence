@@ -516,4 +516,24 @@ func TestDevboxReadinessReposSSHAndAvailability(t *testing.T) {
 	if avail || availability != "archived" {
 		t.Fatalf("failed ephemeral host: available=%v availability=%q, want false archived", avail, availability)
 	}
+
+	// host_repositories exposes origin_url from hosts.projects and deduplicates with workspaces.
+	wantOrigin := "git@" + "github.com:org-b/my-repo.git"
+	if _, err := d.Owner.Exec(ctx, `UPDATE hosts SET projects = jsonb_build_array(jsonb_build_object(
+		'id','p1','name','my-repo','kind','git','directory','/home/someone/dev/org-a/my-repo','originUrl',$1::text
+	)) WHERE name = 'ephem-verify'`, wantOrigin); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO workspaces (host, id, name, kind, status, directory, project, project_root)
+		VALUES ('ephem-verify', 'ws-1', 'my-repo', 'worktree', 'running', '/home/someone/dev/org-a/my-repo-wt', 'my-repo', '/home/someone/dev/org-a/my-repo')`); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	var originURL string
+	if err := ann.QueryRow(ctx, `SELECT count(*), coalesce(max(origin_url), '') FROM host_repositories WHERE host = 'ephem-verify' AND directory = '/home/someone/dev/org-a/my-repo'`).Scan(&count, &originURL); err != nil {
+		t.Fatalf("query host_repositories: %v", err)
+	}
+	if count != 1 || originURL != wantOrigin {
+		t.Fatalf("host_repositories: count=%d origin_url=%q, want 1 and %q", count, originURL, wantOrigin)
+	}
 }

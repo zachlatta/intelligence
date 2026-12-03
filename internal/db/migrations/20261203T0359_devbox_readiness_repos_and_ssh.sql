@@ -259,3 +259,22 @@ LEFT JOIN LATERAL (
     ORDER BY hm.minute DESC
     LIMIT 1
 ) m ON true;
+
+-- Expose each git repository's sanitized origin remote URL from hosts.projects while keeping
+-- one row per (host, directory, project) when both hosts.projects and workspaces list the checkout.
+CREATE OR REPLACE VIEW host_repositories WITH (security_invoker = true) AS
+SELECT host, directory, project, max(origin_url) AS origin_url
+FROM (
+    SELECT h.name AS host,
+           p ->> 'directory' AS directory,
+           p ->> 'name' AS project,
+           coalesce(p ->> 'originUrl', '') AS origin_url
+    FROM hosts h
+    CROSS JOIN LATERAL jsonb_array_elements(h.projects) p
+    WHERE p ->> 'kind' = 'git' AND coalesce(p ->> 'directory', '') <> ''
+    UNION ALL
+    SELECT host, project_root AS directory, project, '' AS origin_url
+    FROM workspaces
+    WHERE project_root <> '' AND kind <> 'directory'
+) r
+GROUP BY host, directory, project;

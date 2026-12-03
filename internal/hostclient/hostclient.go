@@ -45,6 +45,7 @@ type Project struct {
 	Name      string `json:"name"`
 	Kind      string `json:"kind"`
 	Directory string `json:"directory"`
+	OriginURL string `json:"originUrl,omitempty"`
 }
 
 // Provider is one agent provider, whether the daemon can run it, and its catalog: the models

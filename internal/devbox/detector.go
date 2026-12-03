@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/webpush"
 )
 
@@ -951,12 +953,64 @@ func providerLabel(name string) string {
 
 // defaultProposalReposTx gathers the repositories of the queued runs and pending run proposals
 // that triggered a burst devbox proposal so approval pre-selects them automatically.
+// When a triggering run or proposal names a local checkout path, it resolves the GitHub
+// owner/name slug from the source host's reported origin_url in host_repositories (handling
+// HTTPS and SSH remotes) and falls back to path-based inference only when no origin_url is known.
 func defaultProposalReposTx(ctx context.Context, tx pgx.Tx, accountID int64, runIDs []string, sessionID string, now time.Time) ([]RepoSpec, error) {
+	byHostDir := map[string]string{}
+	byDir := map[string]string{}
+	originRows, err := tx.Query(ctx, `SELECT hr.host, hr.directory, hr.origin_url
+		FROM host_repositories hr
+		JOIN host_keys hk ON hk.host = hr.host
+		LEFT JOIN hosts h ON h.name = hr.host
+		WHERE hk.account_id = $1 AND hr.origin_url <> ''
+		ORDER BY coalesce(h.ephemeral, false) ASC, hr.host ASC, hr.directory ASC`, accountID)
+	if err != nil {
+		return nil, err
+	}
+	for originRows.Next() {
+		var host, dir, origin string
+		if err := originRows.Scan(&host, &dir, &origin); err != nil {
+			originRows.Close()
+			return nil, err
+		}
+		cleanDir := cleanRepoPath(dir)
+		if cleanDir == "" {
+			continue
+		}
+		key := host + "\x00" + cleanDir
+		if _, exists := byHostDir[key]; !exists {
+			byHostDir[key] = origin
+		}
+		if _, exists := byDir[cleanDir]; !exists {
+			byDir[cleanDir] = origin
+		}
+	}
+	originRows.Close()
+	if err := originRows.Err(); err != nil {
+		return nil, err
+	}
+
 	var raw []RepoSpec
-	addCandidate := func(cand string) {
+	addCandidate := func(host, cand string) {
 		cand = strings.TrimSpace(cand)
 		if cand == "" {
 			return
+		}
+		if strings.HasPrefix(cand, "/") || strings.HasPrefix(cand, "~/") {
+			cleanDir := cleanRepoPath(cand)
+			origin := byHostDir[host+"\x00"+cleanDir]
+			if origin == "" {
+				origin = byDir[cleanDir]
+			}
+			if origin != "" {
+				if slug, ok := hostclient.ParseGitHubOriginSlug(origin); ok {
+					if spec, err := NormalizeRepoSpec(RepoSpec{Repo: slug, Directory: cleanDir}); err == nil {
+						raw = append(raw, spec)
+						return
+					}
+				}
+			}
 		}
 		if spec, err := ParseRepoSpecString(cand); err == nil {
 			raw = append(raw, spec)
@@ -964,7 +1018,7 @@ func defaultProposalReposTx(ctx context.Context, tx pgx.Tx, accountID int64, run
 	}
 
 	if len(runIDs) > 0 {
-		rows, err := tx.Query(ctx, `SELECT coalesce(r.requested_repo, ''), coalesce(r.repo, ''), coalesce(r.input, ''),
+		rows, err := tx.Query(ctx, `SELECT coalesce(r.host, ''), coalesce(r.requested_repo, ''), coalesce(r.repo, ''), coalesce(r.input, ''),
 			coalesce(CASE WHEN v.definition->'project'->>'mode' = 'fixed' THEN v.definition->'project'->>'directory' ELSE '' END, '')
 			FROM workflow_runs r
 			LEFT JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
@@ -974,20 +1028,20 @@ func defaultProposalReposTx(ctx context.Context, tx pgx.Tx, accountID int64, run
 			return nil, err
 		}
 		for rows.Next() {
-			var reqRepo, repo, input, fixedDir string
-			if err := rows.Scan(&reqRepo, &repo, &input, &fixedDir); err != nil {
+			var host, reqRepo, repo, input, fixedDir string
+			if err := rows.Scan(&host, &reqRepo, &repo, &input, &fixedDir); err != nil {
 				rows.Close()
 				return nil, err
 			}
 			switch {
 			case reqRepo != "":
-				addCandidate(reqRepo)
+				addCandidate(host, reqRepo)
 			case repo != "":
-				addCandidate(repo)
+				addCandidate(host, repo)
 			case fixedDir != "":
-				addCandidate(fixedDir)
+				addCandidate(host, fixedDir)
 			default:
-				addCandidate(extractInputRepoPrefix(input))
+				addCandidate(host, extractInputRepoPrefix(input))
 			}
 		}
 		rows.Close()
@@ -997,7 +1051,8 @@ func defaultProposalReposTx(ctx context.Context, tx pgx.Tx, accountID int64, run
 	}
 
 	// Also include pending run proposals (session's own first, then any other pending run proposals in the account).
-	rows, err := tx.Query(ctx, `SELECT coalesce(p.repo, ''), coalesce(p.input, ''),
+	rows, err := tx.Query(ctx, `SELECT coalesce(nullif(p.host, ''), coalesce(v.definition->>'host', '')),
+		coalesce(p.repo, ''), coalesce(p.input, ''),
 		coalesce(CASE WHEN v.definition->'project'->>'mode' = 'fixed' THEN v.definition->'project'->>'directory' ELSE '' END, '')
 		FROM workflow_proposals p
 		LEFT JOIN workflows w ON w.id = p.workflow_id
@@ -1009,18 +1064,18 @@ func defaultProposalReposTx(ctx context.Context, tx pgx.Tx, accountID int64, run
 		return nil, err
 	}
 	for rows.Next() {
-		var repo, input, fixedDir string
-		if err := rows.Scan(&repo, &input, &fixedDir); err != nil {
+		var host, repo, input, fixedDir string
+		if err := rows.Scan(&host, &repo, &input, &fixedDir); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		switch {
 		case repo != "":
-			addCandidate(repo)
+			addCandidate(host, repo)
 		case fixedDir != "":
-			addCandidate(fixedDir)
+			addCandidate(host, fixedDir)
 		default:
-			addCandidate(extractInputRepoPrefix(input))
+			addCandidate(host, extractInputRepoPrefix(input))
 		}
 	}
 	rows.Close()
@@ -1028,6 +1083,17 @@ func defaultProposalReposTx(ctx context.Context, tx pgx.Tx, accountID int64, run
 		return nil, err
 	}
 	return NormalizeRepoSpecs(raw)
+}
+
+func cleanRepoPath(dir string) string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return ""
+	}
+	if strings.HasPrefix(dir, "~/") {
+		return "~/" + strings.TrimPrefix(path.Clean(strings.TrimPrefix(dir, "~/")), "/")
+	}
+	return path.Clean(dir)
 }
 
 func extractInputRepoPrefix(input string) string {

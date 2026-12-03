@@ -62,10 +62,33 @@ func ParseRepoSpecString(raw string) (RepoSpec, error) {
 	if s == "" {
 		return RepoSpec{}, fmt.Errorf("%w: empty repository", ErrInvalidRepo)
 	}
-	if strings.HasPrefix(s, "https://") {
-		rest := strings.TrimPrefix(s, "https://")
-		if repoPart, dirPart, ok := strings.Cut(rest, ":"); ok {
-			return NormalizeRepoSpec(RepoSpec{Repo: "https://" + repoPart, Directory: dirPart})
+	if strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "ssh://") {
+		schemeIdx := strings.Index(s, "://")
+		rest := s[schemeIdx+3:]
+		if slash := strings.Index(rest, "/"); slash > 0 {
+			afterHost := rest[slash:]
+			if idx := strings.Index(afterHost, ":/"); idx >= 0 {
+				split := schemeIdx + 3 + slash + idx
+				return NormalizeRepoSpec(RepoSpec{Repo: s[:split], Directory: s[split+1:]})
+			}
+			if idx := strings.Index(afterHost, ":~/"); idx >= 0 {
+				split := schemeIdx + 3 + slash + idx
+				return NormalizeRepoSpec(RepoSpec{Repo: s[:split], Directory: s[split+1:]})
+			}
+		}
+		return NormalizeRepoSpec(RepoSpec{Repo: s})
+	}
+	if strings.HasPrefix(s, "git@") {
+		if firstColon := strings.Index(s, ":"); firstColon > 0 {
+			afterHost := s[firstColon+1:]
+			if idx := strings.Index(afterHost, ":/"); idx >= 0 {
+				split := firstColon + 1 + idx
+				return NormalizeRepoSpec(RepoSpec{Repo: s[:split], Directory: s[split+1:]})
+			}
+			if idx := strings.Index(afterHost, ":~/"); idx >= 0 {
+				split := firstColon + 1 + idx
+				return NormalizeRepoSpec(RepoSpec{Repo: s[:split], Directory: s[split+1:]})
+			}
 		}
 		return NormalizeRepoSpec(RepoSpec{Repo: s})
 	}
