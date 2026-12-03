@@ -2983,8 +2983,11 @@ ship no hooks of their own as well:
   account's own data, never a committed list: the ids of its runs and proposals of the last 30 days
   and its Grimm sessions (any prefix of 8 hex digits or more, dashed or not, in a branch name too),
   and the worktree's own run (`intelligence.run` in its config); the names of the private
-  repositories its hosts report (owner/name, or the name alone); its hosts' names; and, in a
-  message or comment, a date and time from the last 30 days, a production timestamp. The server
+  repositories its hosts report (owner/name, or the name alone unless the repository as published
+  already holds it as a word: the base for preflight, HEAD for a hook); its hosts' names; and, in a
+  message or comment, a date and time from the last 30 days, a production timestamp. The branch
+  names in git's own merge subject (`Merge branch 'main' into wf-…`) are not checked, since a
+  workflow branch's name holds its run's id; the rest of a merge message is. The server
   sends the ids and repositories in each stream's hello, and again within a minute when they
   change; the host client writes them to `~/.config/intelligence/recent-ids` and `private-repos`,
   beside `fleet-hosts`. Preflight reads the same files, so `make preflight` checks them too.

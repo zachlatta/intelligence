@@ -68,6 +68,20 @@ func TestCommitCheckRefusesAccountStrings(t *testing.T) {
 			t.Errorf("%q: exit %d, want 1 with %s:\n%s", msg, code, want, out)
 		}
 	}
+	// git's merge subject naming a workflow branch (which holds its run's id) is git's, not the author's
+	if code, out := check("commit-msg", "Merge remote-tracking branch 'origin/main' into wf-task-a1b2c3d4e5f6\n"); code != 0 {
+		t.Errorf("a merge of main refused: exit %d\n%s", code, out)
+	}
+	// a private repository's bare name this public repository already holds is an ordinary word here
+	os.WriteFile(filepath.Join(repo, "README.md"), []byte("# Example private things\n\nSee example-private docs.\n"), 0o644)
+	git("add", "README.md")
+	git("-c", "user.name=someone", "-c", "user.email=someone@example.com", "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "base")
+	if code, out := check("commit-msg", "Reword the example-private docs\n"); code != 0 {
+		t.Errorf("a published word refused: exit %d\n%s", code, out)
+	}
+	if code, _ := check("commit-msg", "Port example-org/example-private\n"); code != 1 {
+		t.Errorf("owner/name not refused: exit %d", code)
+	}
 	// this repository's hygiene rules are its own hooks' to apply
 	if code, out := check("commit-msg", "Write to someone"+"@example.org about it\n"); code != 0 {
 		t.Errorf("a clean message refused: exit %d\n%s", code, out)

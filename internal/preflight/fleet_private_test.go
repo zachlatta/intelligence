@@ -175,3 +175,68 @@ func TestLoadPrivateReadsTheHostClientsFiles(t *testing.T) {
 		t.Errorf("private = %q, want %q", o.Private, want)
 	}
 }
+
+// A private repository's bare name that the public repository already publishes (an ordinary word,
+// or a public repository sharing a private fork's name) is not refused: editing a line that holds
+// it would otherwise fail every time. Its owner/name, and a bare name the repository does not
+// already hold, still are.
+func TestPublishedBareRepoNameIsNotRefused(t *testing.T) {
+	r := newRepo(t)
+	r.write("docs/widgets.md", "# Widgets\n\nThe widgets page lists them.\n")
+	r.commit("widgets docs")
+	r.git("update-ref", "refs/remotes/origin/main", "HEAD")
+	o := fleetOpts(r)
+	o.Repos = append(o.Repos, "example-org/widgets")
+
+	// commit-msg and pre-commit
+	wantOK(t, hookMsg(t, o, "Rename the widgets page\n"), CheckPrivate)
+	wantProblem(t, hookMsg(t, o, "Port example-org/widgets here\n"), CheckPrivate, "commit message:1", "private repository")
+	wantProblem(t, hookMsg(t, o, "Port example-private here\n"), CheckPrivate, "commit message:1", "private repository")
+	r.write("docs/widgets.md", "# Widgets\n\nThe widgets page lists all of them.\n")
+	r.git("add", ".")
+	res, err := Hook(context.Background(), o, HookPreCommit, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantOK(t, res, CheckPrivate)
+
+	// make preflight on the outgoing commit
+	r.commit("Reword the widgets page")
+	wantOK(t, run(t, o), CheckPrivate)
+	r.write("docs/widgets.md", "# Widgets\n\nThe widgets page lists all of them, as in example-private.\n")
+	r.commit("Compare")
+	wantProblem(t, run(t, o), CheckPrivate, "docs/widgets.md:3", "private repository")
+}
+
+// git's own merge subject names the branches merged, and a workflow branch holds its run's id:
+// merging main into it is not refused, by commit-msg or preflight. A run id written in the merge's
+// body, or in an ordinary message, still is.
+func TestGitMergeSubjectNamingAWorkflowBranchIsNotRefused(t *testing.T) {
+	r := newRepo(t)
+	o := fleetOpts(r)
+	branch := "wf-factory-task-" + strings.ReplaceAll(sampleRunID, "-", "")[:12]
+	for _, msg := range []string{
+		"Merge branch 'main' into " + branch + "\n",
+		"Merge remote-tracking branch 'origin/main' into " + branch + "\n",
+		"Merge branch '" + branch + "'\n",
+	} {
+		wantOK(t, hookMsg(t, o, msg), CheckPrivate)
+	}
+	wantProblem(t, hookMsg(t, o, "Merge branch 'main' into "+branch+"\n\nAlso for run a1b2c3d4\n"), CheckPrivate, "commit message:3", "run id")
+	wantProblem(t, hookMsg(t, o, "Work on "+branch+"\n"), CheckPrivate, "commit message:1", "run id")
+	wantProblem(t, hookMsg(t, o, "Merge branch 'main' of example-private into "+branch+"\n"), CheckPrivate, "commit message:1", "private repository")
+
+	// a real merge, checked by make preflight
+	r.git("checkout", "-q", "-b", branch)
+	r.write("internal/x/x.go", "package x\n")
+	r.commit("Add x")
+	r.git("checkout", "-q", "main")
+	r.write("README.md", "# fixture\n\nmore\n")
+	r.commit("main moves")
+	r.git("checkout", "-q", branch)
+	r.git("merge", "-q", "--no-edit", "main")
+	if subject := r.git("log", "-1", "--format=%s"); !strings.Contains(subject, branch) {
+		t.Fatalf("merge subject %q does not name the branch", subject)
+	}
+	wantOK(t, run(t, o), CheckPrivate)
+}

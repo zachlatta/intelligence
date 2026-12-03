@@ -112,7 +112,11 @@ const idMin = 8
 // production rather than made up for a test.
 const productionWindow = 30 * 24 * time.Hour
 
-func (o Options) scanner() scanner {
+// scanner is what o says must not be published. A private repository's bare name that tree
+// (the public repository as published: the base, or HEAD for a hook; "" for none) already holds is
+// left out: an ordinary word, or a public repository sharing a private fork's name, that every edit
+// of a line holding it would otherwise trip. Its owner/name is always in.
+func (o Options) scanner(g gitRunner, tree string) scanner {
 	s := scanner{hygiene: !o.NoHygiene, private: o.Private, hosts: o.Hosts, ids: map[string][]recentID{}}
 	for _, r := range o.Repos {
 		r = strings.ToLower(strings.TrimSpace(r))
@@ -120,7 +124,7 @@ func (o Options) scanner() scanner {
 			continue
 		}
 		s.repos = append(s.repos, r)
-		if _, name, ok := strings.Cut(r, "/"); ok && distinctive(name) {
+		if _, name, ok := strings.Cut(r, "/"); ok && distinctive(name) && !published(g, tree, name) {
 			s.repos = append(s.repos, name)
 		}
 	}
@@ -140,6 +144,39 @@ func (o Options) scanner() scanner {
 		s.since, s.until = now.Add(-productionWindow), now.Add(24*time.Hour)
 	}
 	return s
+}
+
+// published reports whether tree already holds word, as a whole word in any case.
+func published(g gitRunner, tree, word string) bool {
+	if tree == "" {
+		return false
+	}
+	_, err := g.run("grep", "-q", "-w", "-i", "-F", "-e", word, tree, "--")
+	return err == nil
+}
+
+// mergeSubject is git's own subject for a merge: the branches, tag or commit merged, where from,
+// and the branch merged into. A workflow branch's name holds its run's id, so the names are git's,
+// not the author's.
+var mergeSubject = regexp.MustCompile(`^Merge (?:remote-tracking )?(?:branch(?:es)?|tags?|commit) ` +
+	`('[^']*'(?:(?:, | and )'[^']*')*)( of \S+)?( into \S+)?\s*$`)
+
+// ownWords is the subject line with the branch names git wrote in a merge subject left out (kept
+// as spaces, so positions do not move); any other line is returned as is.
+func ownWords(line string) string {
+	m := mergeSubject.FindStringSubmatchIndex(line)
+	if m == nil {
+		return line
+	}
+	b := []byte(line)
+	for _, g := range []int{1, 3} { // the names merged and the branch merged into; " of <where>" stays checked
+		if m[2*g] >= 0 {
+			for i := m[2*g]; i < m[2*g+1]; i++ {
+				b[i] = ' '
+			}
+		}
+	}
+	return string(b)
 }
 
 func isHex(s string) bool {

@@ -249,7 +249,7 @@ func Hook(ctx context.Context, o Options, kind, msgFile string) ([]Result, error
 			}
 			lines = own
 		}
-		res.Problems = append(res.Problems, scanLines(lines, o.scanner(), "hook")...)
+		res.Problems = append(res.Problems, scanLines(lines, o.scanner(g, headTree(g)), "hook")...)
 		if o.NoHygiene {
 			break
 		}
@@ -263,11 +263,20 @@ func Hook(ctx context.Context, o Options, kind, msgFile string) ([]Result, error
 		if err != nil {
 			return nil, err
 		}
-		res.Problems = scanMessage("", commitMessage(string(b)), o.scanner(), "hook")
+		res.Problems = scanMessage("", commitMessage(string(b)), o.scanner(g, headTree(g)), "hook")
 	default:
 		return nil, fmt.Errorf("unknown hook %q: want %s or %s", kind, HookPreCommit, HookCommitMsg)
 	}
 	return []Result{finish(res)}, nil
+}
+
+// headTree is what the repository has published so far as a hook sees it: HEAD, or "" before the
+// first commit.
+func headTree(g gitRunner) string {
+	if _, err := g.run("rev-parse", "--verify", "-q", "HEAD"); err != nil {
+		return ""
+	}
+	return "HEAD"
 }
 
 func finish(r Result) Result {
@@ -326,7 +335,7 @@ func plural(n int) string {
 
 func checkPrivate(g gitRunner, o Options, mergeBase string, messages []message) (Result, error) {
 	res := Result{Check: CheckPrivate}
-	sc := o.scanner()
+	sc := o.scanner(g, mergeBase)
 	// Every outgoing commit's own lines: a merge's combined diff keeps only lines neither parent had.
 	patch, err := g.run(append([]string{"log", "--diff-merges=dense-combined", "--format=\x01%h"}, append(patchFlags, o.Base+"..HEAD")...)...)
 	if err != nil {
@@ -436,6 +445,9 @@ func scanLines(lines []addedLine, sc scanner, base string) []Problem {
 func scanMessage(commit, body string, sc scanner, base string) []Problem {
 	var out []Problem
 	for i, text := range strings.Split(body, "\n") {
+		if i == 0 {
+			text = ownWords(text)
+		}
 		for _, f := range sc.scan(text, true) {
 			fix := ruleFixFor(f.rule) + " in the commit message before committing."
 			if base != "hook" {
