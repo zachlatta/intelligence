@@ -27,8 +27,48 @@ self.addEventListener("fetch", (event) => {
   );
 });
 
+// pushActions keeps a payload's buttons whose URL is a same-origin API route: each is
+// { action, title, url }.
+function pushActions(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter(
+      (a) =>
+        a &&
+        typeof a.action === "string" &&
+        a.action &&
+        typeof a.title === "string" &&
+        a.title &&
+        typeof a.url === "string" &&
+        a.url.startsWith("/api/")
+    )
+    .map((a) => ({ action: a.action, title: a.title, url: a.url }));
+}
+
+// openPath focuses an open Intelligence window on path, or opens one.
+function openPath(raw) {
+  const path = typeof raw === "string" && raw.startsWith("/") && !raw.startsWith("//") ? raw : "/";
+  const target = new URL(path, self.location.origin).href;
+  return self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((list) => {
+    for (const client of list) {
+      if (client.url.startsWith(self.location.origin) && "focus" in client) {
+        return client.focus().then((focused) => {
+          if (focused && "navigate" in focused && focused.url !== target) {
+            return focused.navigate(target);
+          }
+          return focused;
+        });
+      }
+    }
+    if (self.clients.openWindow) {
+      return self.clients.openWindow(target);
+    }
+  });
+}
+
 self.addEventListener("push", (event) => {
-  let payload = { title: "Intelligence", body: "", url: "/" };
+  /** @type {{title: string, body: string, url: string, tag?: string, actions: {action: string, title: string, url: string}[]}} */
+  let payload = { title: "Intelligence", body: "", url: "/", actions: [] };
   if (event.data) {
     try {
       const parsed = event.data.json();
@@ -38,6 +78,7 @@ self.addEventListener("push", (event) => {
           body: typeof parsed.body === "string" ? parsed.body : "",
           url: typeof parsed.url === "string" && parsed.url ? parsed.url : "/",
           tag: typeof parsed.tag === "string" ? parsed.tag : undefined,
+          actions: pushActions(parsed.actions),
         };
       }
     } catch {
@@ -51,32 +92,32 @@ self.addEventListener("push", (event) => {
       icon: "/icon-192.png",
       badge: "/notification-badge.png",
       tag: payload.tag,
-      data: { url: payload.url },
+      actions: payload.actions.map((a) => ({ action: a.action, title: a.title })),
+      data: { url: payload.url, actions: payload.actions },
     })
   );
 });
 
-self.addEventListener("notificationclick", (event) => {
+self.addEventListener("notificationclick", (e) => {
+  const event = /** @type {any} */ (e);
   event.notification.close();
-  const raw = event.notification.data && typeof event.notification.data.url === "string" ? event.notification.data.url : "/";
-  const path = raw.startsWith("/") && !raw.startsWith("//") ? raw : "/";
-  const target = new URL(path, self.location.origin).href;
-
+  const data = event.notification.data || {};
+  const url = typeof data.url === "string" ? data.url : "/";
+  const picked = event.action ? pushActions(data.actions).find((a) => a.action === event.action) : undefined;
+  if (!picked) {
+    event.waitUntil(openPath(url));
+    return;
+  }
+  // An action (Retry) is a same-origin JSON route under "/api/": POST it, then open the page it
+  // names (Location: the new run), or the notice's own page should it be refused.
   event.waitUntil(
-    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((list) => {
-      for (const client of list) {
-        if (client.url.startsWith(self.location.origin) && "focus" in client) {
-          return client.focus().then((focused) => {
-            if (focused && "navigate" in focused && focused.url !== target) {
-              return focused.navigate(target);
-            }
-            return focused;
-          });
-        }
-      }
-      if (self.clients.openWindow) {
-        return self.clients.openWindow(target);
-      }
+    fetch(picked.url, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
     })
+      .then((res) => openPath(res.ok ? res.headers.get("Location") || url : url))
+      .catch(() => openPath(url))
   );
 });

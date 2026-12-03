@@ -1265,13 +1265,13 @@ func (e *Engine) StartNow(ctx context.Context, account int64, runID string) erro
 }
 
 // retryHeld says why r's start retry cannot be sent yet, whatever its host's load ("" when it can):
-// it is still in its backoff, it is RetryWaitLimit overdue (reconciliation sends it with room or
-// fails the run), or its host is not ready
+// it is still in its backoff, it is RetryWaitLimit overdue (reconciliation sends it with room, puts
+// it back in the queue if nothing has run, or fails the run), or its host is not ready
 // (online, with a connected Paseo daemon that supports retry keys).
 func (e *Engine) retryHeld(ctx context.Context, tx pgx.Tx, r run) (string, error) {
 	now := e.Now()
 	if !now.Before(r.StartRetryAt.Add(RetryWaitLimit)) {
-		return "this retry is " + waitLimitWords() + " overdue: it is sent if its host has room, or the run fails", nil
+		return "this retry is " + waitLimitWords() + " overdue: it is sent if its host has room, waits on in the queue if nothing has run, or the run fails", nil
 	}
 	if now.Before(*r.StartRetryAt) {
 		return "this retry is not due until " + r.StartRetryAt.UTC().Format(time.RFC3339), nil

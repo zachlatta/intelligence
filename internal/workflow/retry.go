@@ -20,7 +20,8 @@ const (
 	StartRetryLimit = 3
 	// RetryWaitLimit is how long past due a start retry may wait, for its host to be ready or for
 	// room in its host's queue. Then it is sent if the host is ready and has room (its run kept
-	// its reservation), and the run fails, saying why, if not.
+	// its reservation). A run that has started no agent goes back in the queue, unspent, if the host
+	// is ready without room (roomWait); otherwise the run fails, saying why.
 	RetryWaitLimit = 5 * time.Minute
 	// ReconnectWaitLimit is how long past due a start retry may wait for its host to reconnect
 	// (online, with a connected Paseo daemon) when the run has started no agent. It waits in its
@@ -96,8 +97,9 @@ func (e *Engine) retryStart(ctx context.Context, tx pgx.Tx, r run, c fleet.Comma
 	}
 	if overdue {
 		// The retry has waited RetryWaitLimit past its time. Send it if the host is ready and
-		// has room (its own reservation was kept), and otherwise fail the run saying why: it
-		// must not sit in starting for hours, nor start beyond the host's capacity.
+		// has room (its own reservation was kept). Ready without room, a run that has started no
+		// agent goes back in the queue at its place (roomWait); otherwise fail the run saying why:
+		// it must not start beyond the host's capacity.
 		var why, admitReason string
 		if ready {
 			if why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.Repo, r.estimate(), false); err != nil {
@@ -106,6 +108,9 @@ func (e *Engine) retryStart(ctx context.Context, tx pgx.Tx, r run, c fleet.Comma
 			if why == "" {
 				_, err := e.dequeueRetry(ctx, tx, r, "retry", r.Host+" has room for the retry ("+admitReason+")", admitReason)
 				return true, msg, err
+			}
+			if r.nothingRan() {
+				return true, msg, e.roomWait(ctx, tx, r, at, why)
 			}
 			why = r.Host + " still had no room (" + why + ")"
 		} else if why, err = retryHostNotReady(ctx, tx, r.Host); err != nil {
@@ -121,6 +126,36 @@ func (e *Engine) retryStart(ctx context.Context, tx pgx.Tx, r run, c fleet.Comma
 	return true, msg, err
 }
 
+// nothingRan says whether r has started no agent: no project finder and no orchestrator.
+func (r run) nothingRan() bool { return r.ProjectAgent == "" && r.Orchestrator == "" }
+
+// roomEvent is the kind of the event that says a start retry went back in the queue for room.
+const roomEvent = "start_retry_room_wait"
+
+// roomWait puts r's overdue start retry back in its host's queue, when its host is ready but has
+// no room (why, the queue's reason) and r has started no agent: nothing has run, so the run must
+// not fail for a busy host and have to be filed again by hand (2026-12-02). It goes back at its
+// original place (the queue orders it by when the run was made), unspent, and due again at: the
+// queue sends it when room returns, and should the host still be full RetryWaitLimit from now,
+// reconciliation puts it back again, however long that takes. The first time, it says so.
+func (e *Engine) roomWait(ctx context.Context, tx pgx.Tx, r run, at time.Time, why string) error {
+	var last string
+	err := tx.QueryRow(ctx, "SELECT kind FROM workflow_run_events WHERE run_id=$1 ORDER BY id DESC LIMIT 1", r.ID).Scan(&last)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if last != roomEvent {
+		text := fmt.Sprintf("Retry %d of %d is waiting in the queue for room on %s: nothing has run yet, so it waits rather than fail. It starts when %s has room.",
+			r.StartRetries+1, StartRetryLimit, r.Host, r.Host)
+		if err := e.event(ctx, tx, r, roomEvent, nil, nil, text); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec(ctx, `UPDATE workflow_runs SET start_retry_queued=true, queue_reason=$3, start_retry_at=$2, updated_at=$2
+		WHERE id=$1`, r.ID, at, why)
+	return err
+}
+
 // reconnectReason is the queue reason of a start retry waiting for host to reconnect.
 func reconnectReason(host string) string { return "waiting for " + host + " to reconnect" }
 
@@ -133,7 +168,7 @@ func reconnectReason(host string) string { return "waiting for " + host + " to r
 // when the retry was first due (reconnect_wait_due_at), and once ReconnectWaitLimit has passed
 // the run fails, saying why (failure). waiting is false and failure empty when it does not apply.
 func reconnectWait(ctx context.Context, tx pgx.Tx, r run, due, at time.Time, msg string) (waiting bool, failure string, _ error) {
-	if r.ProjectAgent != "" || r.Orchestrator != "" {
+	if !r.nothingRan() {
 		return false, "", nil
 	}
 	var reconnecting bool

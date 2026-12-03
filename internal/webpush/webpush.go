@@ -39,11 +39,22 @@ type Message struct {
 	Body  string `json:"body,omitempty"`
 	URL   string `json:"url,omitempty"`
 	Tag   string `json:"tag,omitempty"`
+	// Actions are the notification's buttons: the service worker shows them and, when one is
+	// tapped, POSTs to its URL, a same-origin API route, then opens the page that route names.
+	Actions []Action `json:"actions,omitempty"`
 	// SuppressAndroidBrowserIfSSE suppresses delivery to Android browser Web Push subscriptions
 	// when an Android native SSE client is actively connected with suppression enabled.
 	// Only notifications also emitted to notification_events set this to true; other alerts
 	// (such as hostwatch alerts or account Web Push tests) leave it false.
 	SuppressAndroidBrowserIfSSE bool `json:"-"`
+}
+
+// Action is one button on a push notification: Action names it, Title labels it, and URL is the
+// same-origin JSON route (under /api/) the service worker POSTs to when it is tapped.
+type Action struct {
+	Action string `json:"action"`
+	Title  string `json:"title"`
+	URL    string `json:"url"`
 }
 
 // Sender delivers push notifications to all of an account's subscribed devices.

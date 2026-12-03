@@ -72,8 +72,12 @@ func TestFailedAnswerExpectedRunNotifiesPhone(t *testing.T) {
 	if len(notices) != 1 {
 		t.Fatalf("notices = %d (%+v), want 1 right after failure", len(notices), notices)
 	}
-	if !strings.Contains(notices[0].Title, "Voice memo failed") {
-		t.Errorf("title = %q, want Voice memo failed", notices[0].Title)
+	// No agent started, so the notice says nothing ran, and offers Retry.
+	if !strings.Contains(notices[0].Title, "Voice memo: nothing ran") {
+		t.Errorf("title = %q, want Voice memo: nothing ran", notices[0].Title)
+	}
+	if !strings.Contains(notices[0].Body, "before any agent started") || !strings.Contains(notices[0].Body, "Retry") {
+		t.Errorf("body = %q, want it to say nothing ran and offer Retry", notices[0].Body)
 	}
 	if !strings.Contains(notices[0].Body, "Antigravity effort is selected through the model ID") {
 		t.Errorf("body = %q, want plain error reason", notices[0].Body)

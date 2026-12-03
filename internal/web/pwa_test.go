@@ -81,7 +81,9 @@ func TestPWAManifestServiceWorkerAndIcons(t *testing.T) {
 	if sw.Header().Get("Service-Worker-Allowed") != "/" {
 		t.Errorf("Service-Worker-Allowed = %q, want /", sw.Header().Get("Service-Worker-Allowed"))
 	}
-	for _, want := range []string{"addEventListener(\"push\"", "showNotification", "notificationclick"} {
+	// A notice's actions (Retry on a run where nothing ran) are buttons: a tap POSTs to the action's
+	// same-origin /api/ route, then opens the page it names (Location).
+	for _, want := range []string{"addEventListener(\"push\"", "showNotification", "notificationclick", "actions:", "event.action", `method: "POST"`, `"/api/"`, "Location"} {
 		if !strings.Contains(sw.Body.String(), want) {
 			t.Errorf("sw.js misses %q", want)
 		}
