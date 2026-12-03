@@ -46,17 +46,25 @@ func (s *slowWipeProvider) wipeCalls(id string) int {
 	return s.calls[id]
 }
 
-// tick runs one Reconcile bounded like Run's 25 s (scaled down) and checks it returns in time.
+// tickBudget bounds one tick like Run's 25 s. The tick must finish well inside it: a wipe that
+// held the tick (one run inline on the tick's context) would block until the deadline. It is
+// not scaled down, because Postgres in a loaded build (the image's test stage) can take whole
+// seconds per tick, and a tick cut off by its deadline does none of the work these tests check.
+const tickBudget = 25 * time.Second
+
+// tick runs one Reconcile bounded like Run's and fails if it errs or reaches its deadline, so
+// a slow wipe cannot stall it and a slow database cannot silently skip its work.
 func tick(t *testing.T, rec *devbox.Reconciler) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), tickBudget)
 	defer cancel()
 	start := time.Now()
-	if err := rec.Reconcile(ctx); err != nil && ctx.Err() == nil {
-		t.Fatal(err)
+	err := rec.Reconcile(ctx)
+	if ctx.Err() != nil {
+		t.Fatalf("Reconcile reached its %s deadline after %s: a slow wipe stalled the tick (err %v)", tickBudget, time.Since(start), err)
 	}
-	if d := time.Since(start); d > time.Second {
-		t.Fatalf("Reconcile took %s: a slow wipe stalled the tick", d)
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -176,14 +184,16 @@ func TestSlowOrphanWipe(t *testing.T) {
 		IP: "192.0.2.30", Managed: true})
 
 	for range 3 {
-		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), tickBudget)
 		start := time.Now()
-		if err := rec.SweepOrphansNow(ctx); err != nil {
-			t.Fatal(err)
-		}
+		err := rec.SweepOrphansNow(ctx)
+		reached := ctx.Err() != nil
 		cancel()
-		if d := time.Since(start); d > time.Second {
-			t.Fatalf("sweep took %s", d)
+		if reached {
+			t.Fatalf("sweep reached its %s deadline after %s: the orphan wipe stalled it (err %v)", tickBudget, time.Since(start), err)
+		}
+		if err != nil {
+			t.Fatal(err)
 		}
 	}
 	if n := prov.wipeCalls("orphan-slow"); n != 1 {
