@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,6 +26,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/net/http/httpproxy"
 
 	"github.com/zachlatta/intelligence/internal/devboxsecrets"
 )
@@ -113,6 +116,10 @@ type Reader struct {
 	// the leased ones, and every leased login reads as auth_source 'broker'. "" or no leases:
 	// the host's own logins.
 	BrokerDir string
+	// ProxyEnv is a devbox's agent proxy env (hostclient.AgentProxyEnv): when set, the meters reach
+	// the providers through it as the agents do. The Codex meter's default client proxies by it
+	// (HTTPS_PROXY, HTTP_PROXY, NO_PROXY), and every tool the reader runs gets it in its env.
+	ProxyEnv map[string]string
 }
 
 const codexMeter = "https://chatgpt.com/backend-api/wham/usage"
@@ -228,7 +235,21 @@ func (r *Reader) readBrokerClaude() (Source, bool) {
 	return s, true
 }
 
+// proxyEnv is ProxyEnv as KEY=value pairs, in a fixed order.
+func (r *Reader) proxyEnv() []string {
+	out := make([]string, 0, len(r.ProxyEnv))
+	for k, v := range r.ProxyEnv {
+		out = append(out, k+"="+v)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// run runs a tool (runEnv, with the proxy env, when the host has one).
 func (r *Reader) run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if len(r.ProxyEnv) > 0 {
+		return r.runEnv(ctx, nil, name, args...)
+	}
 	if r.Run != nil {
 		return r.Run(ctx, name, args...)
 	}
@@ -405,7 +426,9 @@ func errorOf(msg string) error {
 	return errors.New(msg)
 }
 
+// runEnv runs a tool with env (and the proxy env, if any) added to its environment.
 func (r *Reader) runEnv(ctx context.Context, env []string, name string, args ...string) ([]byte, error) {
+	env = append(r.proxyEnv(), env...)
 	if r.RunEnv != nil {
 		return r.RunEnv(ctx, env, name, args...)
 	}
@@ -572,6 +595,19 @@ func (r *Reader) readLeasedCodex(ctx context.Context, skip string) []Account {
 	return out
 }
 
+// transport is the meters' HTTP transport: through the proxy ProxyEnv names, if any (by its
+// NO_PROXY), else the default (the process's own proxy settings).
+func (r *Reader) transport() http.RoundTripper {
+	if len(r.ProxyEnv) == 0 {
+		return http.DefaultTransport
+	}
+	proxy := (&httpproxy.Config{HTTPSProxy: r.ProxyEnv["HTTPS_PROXY"], HTTPProxy: r.ProxyEnv["HTTP_PROXY"],
+		NoProxy: r.ProxyEnv["NO_PROXY"]}).ProxyFunc()
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.Proxy = func(req *http.Request) (*url.URL, error) { return proxy(req.URL) }
+	return t
+}
+
 func (r *Reader) codexMeter(ctx context.Context, token, account string) (Account, error) {
 	url := r.CodexURL
 	if url == "" {
@@ -579,7 +615,7 @@ func (r *Reader) codexMeter(ctx context.Context, token, account string) (Account
 	}
 	client := r.HTTP
 	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second,
+		client = &http.Client{Timeout: 10 * time.Second, Transport: r.transport(),
 			// never send the token anywhere but the meter
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	}

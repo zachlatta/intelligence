@@ -641,6 +641,7 @@ func runHost(ctx context.Context) error {
 	// every 5 minutes: each plan's usage, per login, from each provider's own meter
 	home, _ := os.UserHomeDir()
 	meters := &usage.Reader{Home: home}
+	meters.ProxyEnv = c.AgentEnv // on a devbox the meters reach the providers through the agent proxy too
 	b.Usage = &hostclient.UsageSync{Read: meters.Read}
 	// on the server's switch_login: the Claude login every Claude agent on this host uses
 	b.SwitchLogin = func(ctx context.Context, provider, login string) (int, error) {

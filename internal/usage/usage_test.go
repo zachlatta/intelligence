@@ -662,3 +662,110 @@ func TestReadAntigravityPerLeasedLogin(t *testing.T) {
 		t.Fatalf("devbox link: %v", got)
 	}
 }
+
+// proxyEnvFor is a devbox's agent proxy env (hostclient.AgentProxyEnv's shape), proxy at addr.
+func proxyEnvFor(addr string) map[string]string {
+	return map[string]string{"HTTPS_PROXY": addr, "https_proxy": addr, "HTTP_PROXY": addr, "http_proxy": addr,
+		"grpc_proxy": addr, "NODE_USE_ENV_PROXY": "1", "NO_PROXY": "localhost,github.com", "no_proxy": "localhost,github.com"}
+}
+
+// On a devbox the host's own meters reach the providers through the agent proxy too: the Codex
+// meter, for the host's login and every leased one, is sent through it, never direct.
+func TestReadCodexMeterGoesThroughTheProxy(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if _, err := (devboxsecrets.Dir{Path: dir}).Apply([]devboxsecrets.Lease{
+		{Provider: "codex", Login: "someone@example.com", File: []byte(`{"tokens":{"access_token":"tok2","account_id":"acct-2"}}`)},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var via []string
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		via = append(via, r.Host+" "+r.Header.Get("Authorization"))
+		mu.Unlock()
+		body := codexJSON
+		if r.Header.Get("Authorization") == "Bearer tok2" {
+			body = strings.Replace(strings.Replace(codexJSON, "Ada@example.com", "someone@example.com", 1), "acct-1", "acct-2", 1)
+		}
+		_, _ = w.Write([]byte(body))
+	}))
+	defer proxy.Close()
+	r := &Reader{Home: writeCodexHome(t), BrokerDir: dir, CodexURL: "http://meter.example.com/backend-api/wham/usage",
+		Now: func() time.Time { return now }, ProxyEnv: proxyEnvFor(proxy.URL)}
+	s := r.readCodex(t.Context())
+	mu.Lock()
+	defer mu.Unlock()
+	if len(s.Accounts) != 2 || len(via) != 2 {
+		t.Fatalf("accounts %+v (%s), through the proxy %v", s.Accounts, s.Error, via)
+	}
+	for _, v := range via {
+		if !strings.HasPrefix(v, "meter.example.com Bearer ") {
+			t.Errorf("proxied request %q", v)
+		}
+	}
+}
+
+// ...and every tool the reader runs (agy for the host's own sign-in and each leased login, cswap,
+// claude, muse) runs with the proxy env, beside a leased login's HOME.
+func TestReadRunsEveryToolWithTheProxyEnv(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	dir := t.TempDir()
+	if _, err := (devboxsecrets.Dir{Path: dir, Home: home}).Apply([]devboxsecrets.Lease{
+		{Provider: "antigravity", Login: "first@example.com", File: []byte(`{"access_token":"g1"}`)},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	// the host's own agy sign-in as well
+	own := filepath.Join(home, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(own, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(own, "antigravity-oauth-token"), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const proxy = "http://192.0.2.10:3128"
+	var mu sync.Mutex
+	ran := map[string][]string{}
+	r := &Reader{Home: home, BrokerDir: dir, Now: func() time.Time { return now }, ProxyEnv: proxyEnvFor(proxy),
+		Run: func(_ context.Context, name string, _ ...string) ([]byte, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			ran[name] = append(ran[name], "no env")
+			return nil, ErrMissing
+		},
+		RunEnv: func(_ context.Context, env []string, name string, args ...string) ([]byte, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			ran[name] = append(ran[name], strings.Join(env, " "))
+			return nil, ErrMissing
+		}}
+	r.Read(t.Context())
+	_, _ = r.SwitchClaude(t.Context(), "ada@example.com")
+	mu.Lock()
+	defer mu.Unlock()
+	for _, tool := range []string{"agy", "cswap", "claude", "muse"} {
+		if len(ran[tool]) == 0 {
+			t.Errorf("%s never ran: %v", tool, ran)
+		}
+		for _, env := range ran[tool] {
+			for _, want := range []string{"HTTPS_PROXY=" + proxy, "https_proxy=" + proxy, "NO_PROXY=localhost,github.com", "NODE_USE_ENV_PROXY=1"} {
+				if !strings.Contains(" "+env+" ", " "+want+" ") {
+					t.Errorf("%s ran without %s: %q", tool, want, env)
+				}
+			}
+		}
+	}
+	if n := len(ran["agy"]); n != 2 {
+		t.Errorf("agy ran %d times, want the host's own and the leased login's: %v", n, ran["agy"])
+	}
+	leased := false
+	for _, env := range ran["agy"] {
+		leased = leased || strings.Contains(env, "HOME="+filepath.Join(dir, "agy", "first@example.com", "home"))
+	}
+	if !leased {
+		t.Errorf("the leased agy login lost its HOME: %v", ran["agy"])
+	}
+}
