@@ -2831,7 +2831,12 @@ keep passing) into committed `internal/web/dist/*.js` files with the same served
 remaining scripts in `internal/web/*.js` are still plain JavaScript served as written. Committed
 `dist/` bundles keep `go build`, `go run` and the Docker `build` stage working with no Bun;
 `TestWebDistMatchesTS`, CI (`make check-web-dist`) and the Docker `typecheck` stage fail if `dist/`
-drifts from `ts/`.
+drifts from `ts/`. The bundles are built with one Bun, `PINNED_BUN` in `scripts/build-web.mjs`
+(1.4.5: the Dockerfile's `oven/bun` image and CI's `setup-bun` run the same, which
+`TestBunPinIsTheDockerfilesAndCIs` checks). Another version's bundler names variables differently,
+so on it `build-web.mjs` refuses with exit 3 and says which to install, rather than rewriting or
+calling stale bundles whose sources did not change; `TestWebDistMatchesTS` then skips, except in CI
+or with `INTELLIGENCE_REQUIRE_BUN` set.
 
 TypeScript 7 (`tsc`, the native Go compiler) checks `internal/web/ts/**/*.ts` under
 `tsconfig.strict.json` (`strict`, `noUncheckedIndexedAccess`, `noImplicitOverride`,
@@ -2936,7 +2941,8 @@ that ref. The commit hooks never fetch.
   `git mv` to the current UTC time, which is safe because it has not landed.
 - **bundle**: when `internal/web/ts/`, `internal/web/dist/`, `scripts/build-web.mjs`,
   `package.json` or `bun.lock` changes, `bun scripts/build-web.mjs --check` passes. It is skipped
-  when Bun is not installed (CI's `make check-web-dist` still runs it).
+  when Bun is not installed, or is not the pinned version (`build-web.mjs` exits 3; the note says
+  which to install), since CI's `make check-web-dist` and the image build still run it.
 - **busybox**: the lines the branch adds (committed, uncommitted or in a new file) to a shell
   script that a Go test names use no GNU-only option that BusyBox, the image build's test stage's
   toolset, rejects: `sha256sum -c --quiet`, `grep -P`, `sed -z`, `xargs -d`, `find -printf`,

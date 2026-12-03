@@ -715,6 +715,9 @@ func bundleInput(p string) bool {
 		p == "scripts/build-web.mjs" || p == "package.json" || p == "bun.lock"
 }
 
+// wrongBunExit is scripts/build-web.mjs's exit code on a Bun other than its pinned one.
+const wrongBunExit = 3
+
 var bundleProblem = regexp.MustCompile(`^(stale|missing|orphaned|unexpected) `)
 
 func checkBundle(ctx context.Context, o Options, changed []string) Result {
@@ -745,6 +748,12 @@ func checkBundle(ctx context.Context, o Options, changed []string) Result {
 	out, err := cmd.CombinedOutput()
 	if err == nil {
 		res.Status, res.Note = OK, "internal/web/dist matches a fresh build"
+		return res
+	}
+	// another Bun than the pinned one (scripts/build-web.mjs exits 3): its bundles differ in
+	// naming only, so it cannot tell a stale bundle here; CI and the image build run the pinned one
+	if exit := (*exec.ExitError)(nil); errors.As(err, &exit) && exit.ExitCode() == wrongBunExit {
+		res.Status, res.Note = Skip, strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(out)), "build-web:"))+"; CI's and the image build's check-web-dist check it"
 		return res
 	}
 	fix := "run `make build-web` and commit internal/web/dist/ with the change to internal/web/ts/."
