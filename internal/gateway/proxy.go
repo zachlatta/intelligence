@@ -66,6 +66,8 @@ const (
 	errNoLogin             = "intelligence_no_login"
 	errUnavailable         = "intelligence_gateway_unavailable"
 	errUpstreamUnreachable = "intelligence_upstream_unreachable"
+	errRunBusy             = "intelligence_run_busy"
+	errThrottled           = "intelligence_throttled"
 )
 
 // Proxy is the gateway's provider reverse proxy (mode A): auth → policy → inject → stream →
@@ -82,7 +84,10 @@ type Proxy struct {
 	Verifier  TokenVerifier
 	WhoIs     HostResolver
 	Logins    LoginSource
-	Recorder  RequestRecorder // nil: no records
+	// Router, if set, picks the login instead of Logins: session affinity, headroom, cooling and
+	// failover, the 401 refresh, and the per-run cap and token buckets (doc 04 §1.6).
+	Router   *Router
+	Recorder RequestRecorder // nil: no records
 	// Transport carries upstream requests; nil is a shared one with no proxy and no automatic
 	// compression, so responses pass through as the provider encoded them.
 	Transport http.RoundTripper
@@ -295,6 +300,10 @@ func (p *Proxy) serveGranted(w http.ResponseWriter, r *http.Request, prov *Provi
 		refuseRecorded(http.StatusForbidden, errForbidden, "the gateway does not relay WebSockets yet: use HTTP streaming (SSE)")
 		return
 	}
+	if p.Router != nil {
+		p.serveRouted(w, r, prov, rest, grant, &rec, start)
+		return
+	}
 	up, err := p.Logins.Current(ctx, grant.AccountID, prov.Name)
 	if errors.Is(err, ErrNoLogin) {
 		refuseRecorded(http.StatusServiceUnavailable, errNoLogin, "no subscription login can serve "+prov.Name+" right now")
@@ -306,7 +315,7 @@ func (p *Proxy) serveGranted(w http.ResponseWriter, r *http.Request, prov *Provi
 		return
 	}
 	rec.LoginID = up.LoginID
-	p.forward(w, r, prov, rest, up, &rec, start)
+	p.forward(w, r, prov, rest, up, &rec, start, nil)
 }
 
 // errIdle cuts an upstream that went quiet for longer than the idle timeout.
@@ -316,8 +325,22 @@ var errIdle = errors.New("upstream idle")
 // open after response.completed, and nothing after it matters to the client.
 var errCompleted = errors.New("upstream stream complete")
 
-// forward streams the request to the provider and the response back.
-func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, prov *Provider, rest string, up Upstream, rec *Record, start time.Time) {
+// errRetry: the response is dropped unseen, for the request to be tried again.
+var errRetry = errors.New("retry on another attempt")
+
+// attempt is how one forward ended: the upstream status and headers (0 and nil if none came), and
+// whether the response was dropped, unseen by the client, to be tried again.
+type attempt struct {
+	status  int
+	header  http.Header
+	retried bool
+}
+
+// forward streams the request to the provider and the response back. head, if not nil, sees the
+// response's head before any byte reaches the client; if it says retry, the response is dropped.
+func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, prov *Provider, rest string, up Upstream, rec *Record, start time.Time,
+	head func(*http.Response) (retry bool)) attempt {
+	var res attempt
 	ctx, cancel := context.WithCancelCause(r.Context())
 	defer cancel(nil)
 	idle := p.idleTimeout()
@@ -373,6 +396,11 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, prov *Provider, 
 			rec.Status = resp.StatusCode
 			resp.Header.Del("Set-Cookie")
 			rec.Quota = prov.quota(resp.Header)
+			res.status, res.header = resp.StatusCode, resp.Header.Clone()
+			if head != nil && head(resp) {
+				res.retried = true
+				return errRetry // ReverseProxy closes the body and calls ErrorHandler, which writes nothing
+			}
 			body = &meteredBody{ReadCloser: resp.Body, timer: timer, idle: idle, completed: &completed,
 				tap: newTap(prov.newParser(), resp.Header.Get("Content-Type"), resp.Header.Get("Content-Encoding"), func() {
 					completed.Store(true)
@@ -383,6 +411,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, prov *Provider, 
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
 			switch {
+			case errors.Is(err, errRetry):
 			case r.Context().Err() != nil:
 				rec.ErrorType = "client_closed"
 			case errors.Is(context.Cause(ctx), errIdle):
@@ -399,6 +428,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, prov *Provider, 
 		ErrorLog: log.New(logWriter{p.logf}, "gateway: ", 0),
 	}
 	rp.ServeHTTP(w, in)
+	return res
 }
 
 // finish records the request and logs one line for it: never a header, body or token.

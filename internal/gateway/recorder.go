@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -37,6 +38,9 @@ type Record struct {
 	Duration  *int      `json:"duration_ms,omitempty"` // milliseconds to the end
 	// Quota is the login's quota headers from the response, which become gateway_login_state.
 	Quota map[string]string `json:"quota,omitempty"`
+	// FailoverFrom is the attempt this request retried on another login after a rate limit: it is
+	// written first, and this row's failover_from names it.
+	FailoverFrom *Record `json:"failover_from,omitempty"`
 }
 
 // Store writes a batch of records. It drops (and counts) records the database refuses as they
@@ -286,11 +290,44 @@ type DBStore struct {
 	DB *pgxpool.Pool
 }
 
-const insertRequest = `INSERT INTO gateway_requests (account_id, run_id, credential_id, host, provider, login_id, model, path,
+const requestColumns = `account_id, run_id, credential_id, host, provider, login_id, model, path,
 	status, error_type, input_tokens, cache_write_tokens, cache_read_tokens, output_tokens, reasoning_tokens, bytes_up, bytes_down,
-	started_at, ttfb_ms, duration_ms)
-	VALUES ($1, nullif($2, '')::uuid, nullif($3, '')::uuid, $4, $5, nullif($6, '')::uuid, $7, $8, $9, $10, $11, $12, $13, $14, $15,
-	$16, $17, $18, $19, $20)`
+	started_at, ttfb_ms, duration_ms`
+
+// requestValues lists placeholders for requestArgs' 20 values, numbered from n+1, so a statement can
+// carry two rows' arguments (insertFailover).
+func requestValues(n int) string {
+	return fmt.Sprintf(`$%d, nullif($%d, '')::uuid, nullif($%d, '')::uuid, $%d, $%d, nullif($%d, '')::uuid, $%d, $%d, $%d, $%d, $%d, $%d,
+	$%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d`, n+1, n+2, n+3, n+4, n+5, n+6, n+7, n+8, n+9, n+10, n+11, n+12, n+13, n+14, n+15, n+16,
+		n+17, n+18, n+19, n+20)
+}
+
+var insertRequest = `INSERT INTO gateway_requests (` + requestColumns + `) VALUES (` + requestValues(0) + `)`
+
+// insertFailover writes the attempt a request failed over from, then the request, whose
+// failover_from names it.
+var insertFailover = `WITH f AS (INSERT INTO gateway_requests (` + requestColumns + `) VALUES (` + requestValues(0) + `) RETURNING id)
+	INSERT INTO gateway_requests (` + requestColumns + `, failover_from) SELECT ` + requestValues(20) + `, f.id FROM f`
+
+// insertStatement writes rec, and the attempt it failed over from if any.
+func insertStatement(rec Record) statement {
+	if rec.FailoverFrom == nil {
+		return statement{insertRequest, requestArgs(rec)}
+	}
+	return statement{insertFailover, append(requestArgs(*rec.FailoverFrom), requestArgs(rec)...)}
+}
+
+// attempts is recs with each failed-over attempt beside the request that retried it.
+func attempts(recs []Record) []Record {
+	out := make([]Record, 0, len(recs))
+	for _, rec := range recs {
+		if rec.FailoverFrom != nil {
+			out = append(out, *rec.FailoverFrom)
+		}
+		out = append(out, rec)
+	}
+	return out
+}
 
 // upsertLoginState keeps the newest state: a replayed older record never overwrites it, and a
 // response with no quota headers keeps the last ones.
@@ -403,9 +440,10 @@ func (s *DBStore) Write(ctx context.Context, recs []Record) (int, error) {
 	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		b := &pgx.Batch{}
 		for _, rec := range recs {
-			b.Queue(insertRequest, requestArgs(rec)...)
+			st := insertStatement(rec)
+			b.Queue(st.sql, st.args...)
 		}
-		for _, rec := range latestPerLogin(recs) {
+		for _, rec := range latestPerLogin(attempts(recs)) {
 			for _, st := range loginStatements(rec) {
 				b.Queue(st.sql, st.args...)
 			}
@@ -430,7 +468,8 @@ func (s *DBStore) Write(ctx context.Context, recs []Record) (int, error) {
 			return err == nil, err
 		}
 		for _, rec := range recs {
-			ok, err := each(insertRequest, requestArgs(rec))
+			st := insertStatement(rec)
+			ok, err := each(st.sql, st.args)
 			if err != nil {
 				return err
 			}
@@ -438,7 +477,7 @@ func (s *DBStore) Write(ctx context.Context, recs []Record) (int, error) {
 				dropped++
 			}
 		}
-		for _, rec := range latestPerLogin(recs) {
+		for _, rec := range latestPerLogin(attempts(recs)) {
 			for _, st := range loginStatements(rec) {
 				if _, err := each(st.sql, st.args); err != nil {
 					return err

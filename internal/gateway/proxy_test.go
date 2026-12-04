@@ -42,11 +42,20 @@ func newAccessToken(t *testing.T) string {
 
 // fakeVerifier knows a fixed set of tokens.
 type fakeVerifier struct {
+	mu     sync.Mutex // grants may be added while requests are served
 	grants map[string]gatewayauth.Grant
 	errs   map[string]error
 }
 
+func (f *fakeVerifier) add(tok string, g gatewayauth.Grant) {
+	f.mu.Lock()
+	f.grants[tok] = g
+	f.mu.Unlock()
+}
+
 func (f *fakeVerifier) Verify(_ context.Context, tok, host string) (gatewayauth.Grant, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if err, ok := f.errs[tok]; ok {
 		return gatewayauth.Grant{}, err
 	}

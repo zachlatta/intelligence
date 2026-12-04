@@ -36,6 +36,9 @@ One binary, fourteen commands:
   -name NAME`: the secret broker (V2), its own process and container beside the server (Secret
   broker (V2), below; deploy/secret-broker). It reads the Vaultwarden broker account and hands
   catalog secrets to runs by policy, over a local Unix socket only.
+- `intelligence git-credential get|store|erase`: git's credential helper inside a V2 run's
+  container. It asks the container's agent socket for a repository-scoped GitHub read token and
+  caches it until ten minutes before it expires (GitHub App engine, below).
 - `intelligence workflow`: what a workflow run's agents run on their host to move the run
   (Workflows, below). It reaches the server with the host's key.
 - `intelligence grimm ctl|bus`: what a Grimm session's manager and workers run on their host to hire,
@@ -245,6 +248,15 @@ The hierarchy is hosts > workspaces > agents:
   hour: errors, rate limits, TTFB p50/p95, cooling). Their `est_cost_usd` prices each request at
   the list price in effect when it started, and is NULL when one has no price: an estimate, as
   subscriptions are not billed per token. No row holds a token, a secret's value or a body.
+- The secret broker's GitHub App engine (V2; nothing in V1 writes or reads them):
+  `workflow_runs.repo_url` (a V2 run's canonical repository, `github.com/<owner>/<repo>`; NULL for
+  V1 runs, whose `repo` stays the checkout's directory), `repo_land_leases` (the per-repository
+  land lease: the run that holds it, when it was taken, its expiry and its release; at most one
+  unreleased lease per repository; the land service will write it) and `secret_github_tokens` (each
+  installation token the broker minted, beside its `derived_credentials` row: repository, profile
+  `read` or `land`, installation, permissions, land lease and expiry, and the token itself only
+  sealed with `BROKER_SEALING_KEY` until it is deleted upstream, then NULL; a check refuses the
+  `workflows`, `administration` and `secrets` permissions and `actions:write`).
 - `devbox_proposals`, `devbox_instances` (each ephemeral burst devbox's lifecycle state, timers,
   accrued spend, `wiping_started_at`, `wipe_method` and `wipe_verified_at` recorded before deletion,
   and `step`/`step_at`: the provisioning step under way, `order`, `robot_ready`, `rescue`, `install`,
@@ -378,9 +390,10 @@ session on the `paseo` runtime is refused, and only the routes below write them.
 ### Secret broker (V2)
 
 `intelligence secret-broker` (`internal/secretbroker`) is the one process that holds the upstream
-roots for run secrets: the dedicated Vaultwarden broker account now, a GitHub App key and a PDW
-issuer token later. Nothing calls it yet: V2 admission, the container socket and the gateway's
-secret routes will (`secretbroker.Client`). It is kept apart from the server three ways:
+roots for run secrets: the dedicated Vaultwarden broker account, the PDW issuer token (the pdw
+engine, below) and the GitHub App's private key (GitHub App engine, below). Nothing calls it yet:
+V2 admission, the container socket and the gateway's secret, `/pdw/` and `/git/` routes will
+(`secretbroker.Client`). It is kept apart from the server three ways:
 
 - **Its own database role.** The migration makes the group role `intelligence_secret_broker`; with
   `SECRET_BROKER_DATABASE_URL` set, the server creates or updates that URL's login role as a member
@@ -408,8 +421,9 @@ Policy is `requested ∩ granted`:
   `per_run`, `low` `none`) and the lease length (8 hours by default, 24 at most). Never a value:
   the routes refuse anything that looks like a credential, and a `value` field.
 - `secret_grants` gives an entry to a workflow (its id), a repository (the run's checkout directory
-  or its last element, `acme`) or the whole account (`account_default`), optionally pinning a
-  delivery, raising the approval (a grant never lowers it) and expiring. The most specific live
+  or its last element, `acme`, or a V2 run's `repo_url`, `github.com/acme/app`) or the whole
+  account (`account_default`), optionally pinning a delivery, raising the approval (a grant never
+  lowers it), narrowing a minting engine's `access` to `read` and expiring. The most specific live
   grant applies: workflow, then repository, then account.
 - `secret_requests` is what a run or Grimm session asked for, from its workflow, its repository or
   itself: the server will send them at admission (`POST /v1/evaluate` on the socket) once V2
@@ -422,7 +436,7 @@ Policy is `requested ∩ granted`:
 
 These change only from a signed-in browser session (same-origin JSON; a host key or API key gets
 401): `POST /api/secret-catalog`, `PUT` and `DELETE /api/secret-catalog/{id}`,
-`POST /api/secret-grants` (`{"catalog","principal_kind","principal","delivery","approval","expires_at"}`),
+`POST /api/secret-grants` (`{"catalog","principal_kind","principal","delivery","approval","access","expires_at"}`),
 `DELETE /api/secret-grants/{id}` (the row stays, revoked) and
 `POST /api/secret-approvals/{id}/approve|deny`. All of it reads through `/api/sql`.
 
@@ -446,12 +460,101 @@ lease expires, the broker, woken by `NOTIFY run_credential_revoked` and every 30
 each lease: one the gateway held is `ok`; a static value that was in a container (`exec_env`,
 `tmpfs_file`) cannot be recalled, so it is `exposed`, with an `expose` event for the rotation report.
 
+**The pdw engine** gives each run its own PDW identity (`internal/secretbroker/pdw.go`),
+through PDW's delegated issuer (`POST /api/tokens/children`, `DELETE
+/api/tokens/children/{id}`; PDW's `docs/agents/access-tokens.md`). Zach mints the issuer once with
+PDW's master secret and seals it in the broker: `intelligence secret-broker put-root -account N
+-name pdw_issuer`; `BROKER_PDW_URL` is PDW's origin. Unset, or with no root, PDW calls answer 503.
+
+- **Policy.** PDW is a catalog entry with `"engine": "pdw"` (one per account, no vault item or proxy
+  rule, delivered by `proxy` only, approval `none` or `per_run`), requested and granted like any
+  other. A workflow that declares `pdw: read` requests it with `"access": "read"`, and a grant may
+  pin `read`; either one makes the run's access read (`Decision.access`). Without either it is
+  `write`: PDW's own review gate still decides every mutation.
+- **`POST /v1/pdw {gateway_token, host, method, path, rejected_credential_id}`**, for the gateway's
+  `/pdw/` route, once per request: the `igt_` must be live, from its host, derived from a live run
+  credential and allow the route `pdw`, and the run must have requested and been granted PDW. The
+  request must be PDW's tools API (`GET /api/tools`, `POST /api/tools/<tool>`, all an agent token
+  reaches); with read access only PDW's read tools (`sql`, `search`, `context`, `query`, `run`,
+  `feed_list` and the rest of `secretbroker.PDWAllows`'s list), so `propose_mutation`, `feed_push`,
+  `feed_update`, `notify`, `connection_call` and any tool not yet listed are refused (403, a `deny`
+  event). It answers `{token, client_name, base_url, access, derived_credential_id, token_id,
+  expires_at}`: the gateway sends `Authorization: Bearer <client_name>:<token>` to `base_url`.
+- **Minting.** Lazily, on the run's first call: scope `agent`, TTL the run credential's remaining
+  life or 8 hours if sooner, idle 30 minutes, named `intelligence-run-<run>-<generation>`, labelled
+  `run_id`, `workflow_id` and `host`, asserting `parent_principal: workflow:<id>` (when Zach has not
+  let the issuer assert it, the child is minted without one and its proposals go to review; a Grimm
+  session asserts none). The token lives in the broker's memory only; the child is a
+  `derived_credentials` row (`pdw_token`, `upstream_ref` PDW's token id) with a `mint` event.
+- **Agents never see an expiry.** The broker replaces the child ten minutes before its end, or
+  once it has gone 25 minutes unused (PDW's idle clock is a minute coarse), and at once when the
+  gateway reports PDW refused it (`rejected_credential_id`, then retry). A broker that restarts
+  mints a new child and retires the one it no longer holds.
+- **Revocation.** A replaced or expired child, and every child of a revoked run credential (the
+  cascade), is revoked through the issuer by the sweep (`DELETE`), retried with backoff (30 seconds
+  doubling, at most 10 minutes) while PDW or the issuer fails, and settled `already_expired` once
+  past its own expiry, when PDW refuses it anyway. Revoking the issuer in PDW kills every child.
+
 The static engine reads Vaultwarden through `bw serve` (the Vault Management API) on loopback,
 signed in as the broker's own account: `BROKER_VAULTWARDEN_URL` (`http://127.0.0.1:8087`),
 `BROKER_VAULTWARDEN_ACCOUNT` (the address bw must be signed in as; any other is refused),
 `BROKER_VAULTWARDEN_PASSWORD` or `BROKER_VAULTWARDEN_PASSWORD_FILE` (to unlock) and, optionally,
 `BROKER_VAULTWARDEN_COLLECTION` (only items in that collection are read). It unlocks when bw is
 locked and syncs hourly. Unset, the broker runs without it and such fetches answer 503.
+
+#### GitHub App engine
+
+The `github_app` engine mints GitHub App installation tokens: each scoped to exactly
+one repository and to a profile's least permissions, never `workflows`, `administration`,
+`secrets` or `actions:write`.
+
+- **The App.** `BROKER_GITHUB_APP_ID` (its numeric id) and, for GitHub Enterprise,
+  `BROKER_GITHUB_API_URL` (default `https://api.github.com`; https only). Its private key is the
+  account's sealed root `github_app_key` (`put-root -name github_app_key < app.pem`, PKCS#1 or
+  PKCS#8 RSA). For each mint the broker signs the App's JWT (RS256, nine minutes), looks up the
+  repository's installation and calls `POST /app/installations/{id}/access_tokens` with that one
+  repository and the profile's permissions. A token GitHub returns with more (another permission,
+  a higher level, another repository) is deleted at once and refused.
+- **Profiles.** `read`: `contents:read`, `metadata:read`. `land`: `contents:write`,
+  `metadata:read`, only while the run holds the repository's live land lease
+  (`repo_land_leases`: unreleased and before its expiry).
+- **Which repositories.** The run's own (`workflow_runs.repo_url`), or a catalog entry with engine
+  `github_app` named after the repository (`github.com/acme/lib`; no vault item or proxy rule;
+  approval `none` or `per_run`) that the run requested and was granted, like any catalog entry.
+  Anything else is refused with the reason: `<repo> is not granted to this run`.
+- **Two routes on the broker's socket.** `POST /v1/github/credential {run_token, host,
+  container_id, repo}` gives a container a `read` token (delivery `credential_helper`); it takes no
+  other profile, so a write token never reaches a container. `POST /v1/github/proxy
+  {gateway_token, host, repo, profile}` serves the gateway's `/git/` route: `read` with the `git`
+  route on the `igt_`, `land` with the `git` and `land` routes and the lease.
+- **Reuse.** A run asking again gets the same token while it has more than ten minutes left, then a
+  new one.
+- **Records and revocation.** Each token is a `derived_credentials` row (kind
+  `github_installation`, the repository as `upstream_ref`) and a `secret_github_tokens` row with the
+  token sealed. When its run credential is revoked (the cascade), its land lease ends, or it
+  expires, the broker's sweep calls `DELETE /installation/token` with the token, records `ok` (or
+  `already_expired`) and clears the sealed copy. A failed delete is `failed:<why>`, keeps the sealed
+  token and is tried again every sweep until the token expires on its own (one hour at most).
+
+`intelligence git-credential` is the container's side. The host agent's git config for the
+container names it, with `useHttpPath` so git says which repository:
+
+```
+[credential "https://github.com"]
+	helper = !intelligence git-credential
+	useHttpPath = true
+```
+
+`get` sends `POST /v2/git-credential {"host": "github.com", "path": "<owner>/<repo>"}` to the agent
+socket (`INTELLIGENCE_AGENT_SOCK`, default `/run/intelligence/agent.sock`), where the host agent adds
+the run credential, its host and the container's id and forwards it to `/v1/github/credential`.
+It answers git with `x-access-token` and the token, and caches the token in a private directory
+(`INTELLIGENCE_GIT_CREDENTIAL_CACHE`, else `$XDG_RUNTIME_DIR/intelligence-git-credential`, else
+`~/.cache/intelligence/git-credential`; a directory others can write is not used) until ten minutes
+before it expires. `erase` (git's answer to a refused token) drops the cached one; `store` keeps
+nothing. A refusal is printed with its reason and stops git (`quit=1`) rather than prompting; a host
+other than github.com gets no answer, so git tries its other helpers. The V2 agent socket that
+serves `/v2/git-credential` is not built yet; a V1 sandbox's socket refuses the route.
 
 ### Agent API gateway (V2)
 
@@ -523,16 +626,37 @@ each CLI behaves behind it.
   does not allow the provider is 403; a caller that is not a tailnet node is 401. Errors from the
   gateway itself use the provider's error JSON with an `intelligence_*` type
   (`intelligence_unauthorized`, `intelligence_forbidden`, `intelligence_no_login`,
-  `intelligence_gateway_unavailable`, `intelligence_upstream_unreachable`).
+  `intelligence_run_busy`, `intelligence_throttled`, `intelligence_gateway_unavailable`,
+  `intelligence_upstream_unreachable`).
 - **Credentials.** Every client credential and forwarding header (`Authorization`, `x-api-key`,
   `Proxy-Authorization`, `Cookie`, `Forwarded`, `X-Forwarded-*`, `X-Real-Ip`, `Tailscale-*`) is
   stripped, and the account's broker login's access token is injected as the bearer, with
   `anthropic-beta: oauth-2025-04-20` merged in if missing (Anthropic) or `chatgpt-account-id` set
-  (Codex). The gateway reads the token from the
-  login's sealed `broker_provider_logins` row (`INTELLIGENCE_SECRETS_KEY`) and caches it only while
-  its `LISTEN broker_login_refreshed` connection is up; the broker in the server is still the only
-  refresher. For now the login is the account's enabled one with the longest-lived token; with
-  none, 503 `intelligence_no_login`.
+  (Codex). The gateway reads the token from the login's sealed `broker_provider_logins` row
+  (`INTELLIGENCE_SECRETS_KEY`), picked as below; the broker is still the only code that spends a
+  refresh token.
+- **Which login (quota-aware routing).** Each session (provider, run (or a host-scoped token's
+  host), and the CLI's session id: Claude Code's `x-claude-code-session-id`, Codex's `session-id`,
+  else the token's) stays on the login its first request was given, in `gateway_affinity` until
+  the token ends, so its prompt cache and server-side state stay on one account. An unbound session
+  gets the eligible login with the most headroom, the lower of its 5-hour and 7-day remaining
+  percent from its newest quota headers (`gateway_login_state.last_headers`), else from
+  `usage_pace`, else taken as unused. Eligible: enabled, not `needs_enroll`, a live access token,
+  and not cooling. A rate-limit or overload answer (429, 529, or a quota marked `rejected`) cools
+  the login until the provider's reset (`retry-after`, else the exhausted window's reset, else a
+  minute; 30 s for an overload), in `gateway_login_state.cooling_until`. If it comes before any
+  byte reached the client, the session is rebound to the next best login and the request is sent
+  there once (requests over 32 MiB are not kept to send again); the client never sees it, and the
+  `gateway_requests` row names the attempt it failed over from. After bytes have streamed (an error
+  event inside the stream), it passes through and the CLI's own retry lands on the rebound login.
+  A 401 asks the broker to refresh the login if the refused token is still its current one (under
+  the broker's advisory lock, so racing requests refresh it once) and is sent once more. With no
+  eligible login, the client gets 429 `intelligence_no_login` with `retry-after` the soonest a
+  cooling login comes back (503 if none will by itself). Fairness: each run (or host-scoped token)
+  has at most 8 requests in flight (a ninth waits up to a minute, then 429
+  `intelligence_run_busy`), and a token bucket on each login (2 requests a second, bursts of 60;
+  a request held up to 30 s, then 429 `intelligence_throttled`), so one runaway run cannot drain a
+  shared login for every other.
 - **Pass-through.** Every other request header and the body go upstream byte for byte; the
   response streams back as it comes (each chunk flushed) with its status, headers and encoding,
   but no `Set-Cookie`. An upstream that sends nothing for 10 minutes is cut.

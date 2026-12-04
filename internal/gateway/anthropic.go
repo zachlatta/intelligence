@@ -22,6 +22,8 @@ type Provider struct {
 	newParser func() usageParser
 	// quota picks the response headers that report the login's quota (never identifiers or auth).
 	quota func(h http.Header) map[string]string
+	// sessionHeaders name the client's session id, for affinity, in the order they are read.
+	sessionHeaders []string
 	// errorBody is a gateway-made error in the provider's own JSON shape, so the CLI shows it.
 	errorBody func(typ, msg string) []byte
 }
@@ -61,8 +63,9 @@ func Anthropic(upstream *url.URL) *Provider {
 			h.Set("Authorization", "Bearer "+up.AccessToken)
 			h.Set("Anthropic-Beta", mergeBeta(h.Values("Anthropic-Beta"), anthropicOAuthBeta))
 		},
-		newParser: func() usageParser { return &anthropicParser{} },
-		quota:     headersWithPrefix("anthropic-ratelimit-unified-"),
+		newParser:      func() usageParser { return &anthropicParser{} },
+		sessionHeaders: []string{"X-Claude-Code-Session-Id"},
+		quota:          headersWithPrefix("anthropic-ratelimit-unified-"),
 		errorBody: func(typ, msg string) []byte {
 			b, _ := json.Marshal(map[string]any{"type": "error", "error": map[string]string{"type": typ, "message": msg}})
 			return b
@@ -159,6 +162,15 @@ func (p *anthropicParser) event(name string, data []byte) {
 		}
 		if json.Unmarshal(data, &e) == nil {
 			p.add(e.Usage)
+		}
+	case "error":
+		var e struct {
+			Error struct {
+				Type string `json:"type"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(data, &e) == nil && e.Error.Type != "" {
+			p.u.StreamError = e.Error.Type
 		}
 	}
 }

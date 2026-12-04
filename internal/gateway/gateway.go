@@ -4,7 +4,8 @@
 // Its HTTP port serves /healthz and the provider reverse proxies (Proxy): /anthropic/* for Claude
 // Code, /openai/* for Codex and /google/* for Antigravity. Each request carries a run's igt_
 // gateway token, checked by gatewayauth against the tailnet host it came from; the gateway swaps
-// it for the broker login's access token, read from its sealed row (Logins), streams the response
+// it for the access token of the broker login the Router picks for the session (sticky, most
+// headroom first, failing over on rate limits), read from its sealed row, streams the response
 // back as it comes, and records usage in gateway_requests (Recorder). Its proxy port is the CONNECT
 // proxy (ConnectProxy): general egress for git, npm and the rest, with the same token check,
 // counted per run and destination in gateway_egress (Egress); with a CA (INTELLIGENCE_GATEWAY_CA)
@@ -30,6 +31,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/gatewayauth"
 	"github.com/zachlatta/intelligence/internal/secretbox"
+	"github.com/zachlatta/intelligence/internal/subbroker"
 )
 
 // DefaultDrainTimeout is how long a stopping gateway waits for requests in flight: the longest
@@ -189,6 +191,10 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 	defer pool.Close()
 	verifier := &gatewayauth.Verifier{DB: pool}
 	logins := &Logins{DB: pool, Box: box}
+	// A 401 asks the broker's own refresh (under its advisory lock) for the login, never the
+	// gateway's: the broker library is the only code that spends a refresh token.
+	router := &Router{DB: pool, Box: box,
+		Refresher: &subbroker.Broker{DB: pool, Box: box, Endpoints: subbroker.DefaultEndpoints(getenv)}}
 	recorder := &Recorder{Store: &DBStore{DB: pool}, SpoolDir: c.SpoolDir, SpoolMax: c.SpoolMax}
 	egress := &Egress{Store: &EgressDBStore{DB: pool}, SpoolDir: c.SpoolDir}
 	whois := &TailscaleWhoIs{Socket: c.TailscaleSocket}
@@ -197,6 +203,7 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		Verifier:                   verifier,
 		WhoIs:                      whois,
 		Logins:                     logins,
+		Router:                     router,
 		Recorder:                   recorder,
 		TrustForwardedFromLoopback: c.TrustForwarded,
 	}
@@ -222,6 +229,7 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 	for _, run := range []func(context.Context){
 		func(c context.Context) { _ = verifier.Run(c) },
 		func(c context.Context) { _ = logins.Run(c) },
+		router.Run,
 		recorder.Run,
 		egress.Run,
 	} {
