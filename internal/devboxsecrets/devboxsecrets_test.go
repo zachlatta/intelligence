@@ -445,15 +445,15 @@ func TestLoginDirsShareTheBoxsInstallationIDs(t *testing.T) {
 	}
 }
 
-func TestApplyWithGitWritesAndWipesCredentials(t *testing.T) {
+func TestApplyBundleWritesAndWipesGitCredentials(t *testing.T) {
 	t.Parallel()
 	d := Dir{Path: t.TempDir()}
 	leases := []Lease{{Provider: "claude", Login: "a@example.com", Slot: 1, Active: true, File: []byte(`{"t":"1"}`)}}
 	git := &GitCredentials{Token: "tok_example_value", Host: "example.com", Username: "x-access-token"}
 
-	changed, err := d.ApplyWithGit(leases, git, time.Now())
+	changed, err := d.ApplyBundle(leases, git, nil, time.Now())
 	if err != nil || !changed {
-		t.Fatalf("ApplyWithGit = %v, %v; want true, nil", changed, err)
+		t.Fatalf("ApplyBundle = %v, %v; want true, nil", changed, err)
 	}
 	raw, err := os.ReadFile(d.GitCredentialsPath())
 	if err != nil {
@@ -463,14 +463,14 @@ func TestApplyWithGitWritesAndWipesCredentials(t *testing.T) {
 		t.Fatalf("git-credentials = %q, want %q", got, want)
 	}
 	// Re-applying identical state reports no change.
-	changed, err = d.ApplyWithGit(leases, git, time.Now())
+	changed, err = d.ApplyBundle(leases, git, nil, time.Now())
 	if err != nil || changed {
-		t.Fatalf("second ApplyWithGit = %v, %v; want false, nil", changed, err)
+		t.Fatalf("second ApplyBundle = %v, %v; want false, nil", changed, err)
 	}
 	// Dropping git credentials wipes the file while keeping provider leases.
-	changed, err = d.ApplyWithGit(leases, nil, time.Now())
+	changed, err = d.ApplyBundle(leases, nil, nil, time.Now())
 	if err != nil || !changed {
-		t.Fatalf("ApplyWithGit(nil) = %v, %v; want true, nil", changed, err)
+		t.Fatalf("ApplyBundle(nil) = %v, %v; want true, nil", changed, err)
 	}
 	if _, err := os.Lstat(d.GitCredentialsPath()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("git-credentials still exists after nil: %v", err)
@@ -550,5 +550,42 @@ func TestSandboxLoginMirror(t *testing.T) {
 	}
 	if err := d.RemoveMirror(filepath.Join(d.Path, "codex")); err == nil {
 		t.Fatal("removed something that is not a mirror")
+	}
+}
+
+// An ephemeral PDW token is kept as the pdw CLI's config.json in RAM: written with nothing else
+// leased, kept as is when it does not change, and wiped when the server stops sending it.
+func TestApplyBundleWritesAndWipesPDWConfig(t *testing.T) {
+	t.Parallel()
+	d := Dir{Path: t.TempDir()}
+	exp := time.Date(2026, 12, 5, 1, 0, 0, 0, time.UTC)
+	pdw := &PDWCredentials{BaseURL: "https://pdw.example.com", ClientName: "devbox-1", Token: "pdw_tok_secret", TokenID: "tok", ExpiresAt: exp}
+	changed, err := d.ApplyBundle(nil, nil, pdw, time.Now())
+	if err != nil || !changed {
+		t.Fatalf("ApplyBundle = %v, %v", changed, err)
+	}
+	raw, err := os.ReadFile(d.PDWConfigPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg map[string]string
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg["base_url"] != "https://pdw.example.com" || cfg["token"] != "pdw_tok_secret" || cfg["client_name"] != "devbox-1" ||
+		cfg["token_expires_at"] != "2026-12-05T01:00:00Z" {
+		t.Fatalf("config.json = %s", raw)
+	}
+	if st, err := os.Stat(d.PDWConfigPath()); err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("mode %v %v", st.Mode(), err)
+	}
+	if changed, err := d.ApplyBundle(nil, nil, pdw, time.Now()); err != nil || changed {
+		t.Fatalf("same token again = %v, %v; want no change", changed, err)
+	}
+	if changed, err := d.ApplyBundle(nil, nil, nil, time.Now()); err != nil || !changed {
+		t.Fatalf("no token = %v, %v", changed, err)
+	}
+	if _, err := os.Lstat(d.PDWConfigPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("pdw config kept after the server stopped sending it: %v", err)
 	}
 }

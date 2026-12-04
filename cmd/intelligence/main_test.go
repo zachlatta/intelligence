@@ -690,3 +690,21 @@ func TestLeaseDirPerPlatform(t *testing.T) {
 		t.Fatalf("no XDG_RUNTIME_DIR, devbox dir present: %q", dir)
 	}
 }
+
+func TestServerConfigReadsDevboxPDW(t *testing.T) {
+	base := map[string]string{"DATABASE_URL": "postgres://app:p@db/app", "READONLY_DATABASE_URL": "postgres://ro:p@db/app"}
+	c, err := serverConfig(env(base))
+	if err != nil || c.DevboxPDW != nil {
+		t.Fatalf("unset: %+v %v", c.DevboxPDW, err)
+	}
+	base["DEVBOXES_PDW_ADMIN_TOKEN"] = "pdw-admin-secret"
+	base["DEVBOXES_PDW_URL"] = "https://pdw.example.com"
+	if _, err := serverConfig(env(base)); err == nil || !strings.Contains(err.Error(), "INTELLIGENCE_SECRETS_KEY") || strings.Contains(err.Error(), "pdw-admin-secret") {
+		t.Fatalf("without a secrets key: %v", err)
+	}
+	base["INTELLIGENCE_SECRETS_KEY"] = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	c, err = serverConfig(env(base))
+	if err != nil || c.DevboxPDW == nil || c.DevboxPDW.BaseURL != "https://pdw.example.com" {
+		t.Fatalf("set: %+v %v", c.DevboxPDW, err)
+	}
+}

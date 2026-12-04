@@ -15,7 +15,8 @@ import (
 
 // Startup retries and admission own their states. Recheck this predicate under
 // the row lock so another reconciler cannot change eligibility between the scan and delivery.
-const stallEligible = `r.status='running' AND r.pending_command IS NULL
+// The watchdog reads Paseo agents, so it watches only paseo runs.
+const stallEligible = `r.runtime='paseo' AND r.status='running' AND r.pending_command IS NULL
  AND r.start_retry_at IS NULL AND NOT r.start_retry_queued`
 
 // ReconcileStalls follows RetryStarts: isolate each run and report all failures after
@@ -215,6 +216,9 @@ func (e *Engine) Resume(ctx context.Context, account int64, id string) error {
 		}
 		if r.Status != Stalled {
 			return conflict("this run is not stalled (%s)", r.Status)
+		}
+		if r.Runtime != RuntimePaseo {
+			return conflict("this run is on the %s runtime: Resume continues a Paseo orchestrator", r.Runtime)
 		}
 		var fresh, idle, blocked, pending bool
 		var observation string

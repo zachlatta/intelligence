@@ -59,7 +59,10 @@ func (a *app) enrollBrokerLogin(acct accounts.Account, host string) http.Handler
 }
 
 // syncBrokerLeases: POST /api/broker/leases/sync {}, with a host's key: {"leases": [...]}, each
-// live lease of that host with its credential file (access token, no refresh token).
+// live lease of that host with its credential file (access token, no refresh token); "git", an
+// active devbox's GitHub credentials; and "pdw", its ephemeral PDW token when the broker gives it
+// PDW access (internal/pdwtokens). A PDW failure is logged and leaves "pdw" out, never failing the
+// sync: the host keeps the token it holds until that ends.
 func (a *app) syncBrokerLeases(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	acct, host, ok := a.hostCaller(w, r)
@@ -91,6 +94,13 @@ func (a *app) syncBrokerLeases(w http.ResponseWriter, r *http.Request) {
 				UserName:  a.cfg.DevboxGitUserName,
 				UserEmail: a.cfg.DevboxGitUserEmail,
 			}
+		}
+	}
+	if a.pdwTokens != nil {
+		if d, err := a.pdwTokens.Deliver(r.Context(), acct.ID, host); err != nil {
+			log.Printf("pdw tokens: %s: %v", host, err)
+		} else if d != nil {
+			resp["pdw"] = d
 		}
 	}
 	writeJSON(w, resp)
@@ -304,9 +314,10 @@ func (a *app) revokeBrokerLease(v viewer) http.HandlerFunc {
 	}
 }
 
-// setBrokerLeaseHost: POST /api/broker/hosts {"host", "providers", "leaseHours"}: the broker
-// leases host those providers' logins on its own, renewing each lease (default Claude and Codex,
-// 24 hours). Answers the host's lease settings.
+// setBrokerLeaseHost: POST /api/broker/hosts {"host", "providers", "leaseHours", "pdw"}: the
+// broker leases host those providers' logins on its own, renewing each lease (default Claude and
+// Codex, 24 hours), and with "pdw" an ephemeral PDW token (default off). On a host already there,
+// omitted "providers" or "pdw" keep what it has. Answers the host's lease settings.
 func (a *app) setBrokerLeaseHost(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req subbroker.LeaseHost

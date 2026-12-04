@@ -14,6 +14,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/plans"
 	"github.com/zachlatta/intelligence/internal/sandbox"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // SeedDirective is every new session's first standing rule. Landing the session's own desk notes
@@ -39,6 +40,9 @@ type NewSession struct {
 	ManagerServiceTier string `json:"managerServiceTier,omitempty"`
 	Sandbox            bool   `json:"sandbox"`
 	SandboxImage       string `json:"sandboxImage"`
+	// Runtime is what the session's manager and workers run on: "" or paseo (V1, the host's Paseo
+	// daemon). container (V2) is refused until that runtime is enabled.
+	Runtime string `json:"runtime,omitempty"`
 }
 
 // managerSpeed checks a manager provider and speed together: the default manager is Claude,
@@ -85,6 +89,11 @@ func (s *Service) CreateSession(ctx context.Context, account int64, n NewSession
 	n.ManagerThinking = strings.TrimSpace(n.ManagerThinking)
 	n.ManagerServiceTier = strings.ToLower(strings.TrimSpace(n.ManagerServiceTier))
 	n.SandboxImage = strings.TrimSpace(n.SandboxImage)
+	n.Runtime = strings.ToLower(strings.TrimSpace(n.Runtime))
+	if err := workflow.CheckRuntime(n.Runtime); err != nil {
+		return "", badRequest("%v", err)
+	}
+	n.Runtime = workflow.RuntimePaseo
 	if !n.Sandbox {
 		n.SandboxImage = ""
 	}
@@ -197,9 +206,9 @@ func (s *Service) CreateSession(ctx context.Context, account int64, n NewSession
 			return err
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO grimm_sessions (id, account_id, host, repo, title, branch, base, max_workers, workspace_command_id, created_at,
-			requested_manager_provider, requested_manager_model, requested_manager_thinking, container, container_image, container_status, requested_manager_service_tier)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`, id, account, n.Host, n.Repo, sess.Title, sess.Branch, n.Base, n.MaxWorkers, c.ID, s.now(),
-			n.ManagerProvider, n.ManagerModel, n.ManagerThinking, n.Sandbox, n.SandboxImage, sandboxStatus, n.ManagerServiceTier); err != nil {
+			requested_manager_provider, requested_manager_model, requested_manager_thinking, container, container_image, container_status, requested_manager_service_tier, runtime)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`, id, account, n.Host, n.Repo, sess.Title, sess.Branch, n.Base, n.MaxWorkers, c.ID, s.now(),
+			n.ManagerProvider, n.ManagerModel, n.ManagerThinking, n.Sandbox, n.SandboxImage, sandboxStatus, n.ManagerServiceTier, n.Runtime); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO grimm_directives (session_id, account_id, seq, text, added_by) VALUES ($1, $2, 1, $3, $4)`,

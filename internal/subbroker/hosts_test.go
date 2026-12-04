@@ -255,3 +255,106 @@ func TestRevokeOneLease(t *testing.T) {
 		t.Fatalf("revoked twice: %v", err)
 	}
 }
+
+// A devbox takes PDW access (broker_lease_hosts.pdw) when it turns ready; a long-lived host only
+// when asked. Teardown, or a host leaving the broker, revokes its PDW token with its leases.
+func TestLeaseHostPDWAccess(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	ctx := t.Context()
+	now := f.clock.Now()
+	f.addHost(t, "linux-1")
+	pdwOf := func(host string) bool {
+		t.Helper()
+		var on bool
+		if err := f.reader.QueryRow(ctx, `SELECT pdw FROM broker_lease_hosts WHERE host = $1`, host).Scan(&on); err != nil {
+			t.Fatal(err)
+		}
+		return on
+	}
+	if err := pgx.BeginFunc(ctx, f.d.Owner, func(tx pgx.Tx) error { return EnableDevboxTx(ctx, tx, f.acct, "devbox-1", now) }); err != nil {
+		t.Fatal(err)
+	}
+	if !pdwOf("devbox-1") {
+		t.Fatal("a ready devbox does not take PDW access")
+	}
+	h, err := f.broker.SetLeaseHost(ctx, f.acct, LeaseHost{Host: "linux-1", Kind: "host"})
+	if err != nil || h.PDW == nil || *h.PDW || pdwOf("linux-1") {
+		t.Fatalf("a long-lived host took PDW access by default: %+v %v", h, err)
+	}
+	on := true
+	if h, err = f.broker.SetLeaseHost(ctx, f.acct, LeaseHost{Host: "linux-1", Kind: "host", PDW: &on}); err != nil || h.PDW == nil || !*h.PDW || !pdwOf("linux-1") {
+		t.Fatalf("turning PDW access on: %+v %v", h, err)
+	}
+	token := func(host string) {
+		t.Helper()
+		if _, err := f.d.Owner.Exec(ctx, `INSERT INTO host_pdw_tokens (account_id, host, token_id, client_name, sealed, issued_at, expires_at, idle_timeout_s)
+			VALUES ($1, $2, $2 || '-tok', $2, '\x00', $3, $3::timestamptz + interval '1 day', 3600)`, f.acct, host, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reason := func(host string) string {
+		t.Helper()
+		var r string
+		if err := f.reader.QueryRow(ctx, `SELECT revoke_reason FROM host_pdw_tokens WHERE host = $1`, host).Scan(&r); err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	token("devbox-1")
+	token("linux-1")
+	if err := pgx.BeginFunc(ctx, f.d.Owner, func(tx pgx.Tx) error {
+		_, err := RevokeHostTx(ctx, tx, "devbox-1", "teardown", now)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if r := reason("devbox-1"); r != "teardown" {
+		t.Fatalf("teardown left the PDW token %q", r)
+	}
+	if err := f.broker.RemoveLeaseHost(ctx, f.acct, "linux-1"); err != nil {
+		t.Fatal(err)
+	}
+	if r := reason("linux-1"); r != "policy" {
+		t.Fatalf("removing the host left the PDW token %q", r)
+	}
+}
+
+// The Credentials page sends only {host, providers}: editing them keeps the host's PDW access.
+// Turning PDW access on with only {host, pdw} keeps the host's providers (its Antigravity lease
+// stays). A new host still gets the defaults.
+func TestSetLeaseHostKeepsWhatIsOmitted(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	ctx := t.Context()
+	f.addHost(t, "linux-1")
+	var providers []string
+	var pdw bool
+	read := func() {
+		t.Helper()
+		if err := f.reader.QueryRow(ctx, `SELECT providers, pdw FROM broker_lease_hosts WHERE host = 'linux-1'`).Scan(&providers, &pdw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	on := true
+	all := []string{Claude, Codex, Antigravity}
+	if _, err := f.broker.SetLeaseHost(ctx, f.acct, LeaseHost{Host: "linux-1", Kind: "host", Providers: all, PDW: &on}); err != nil {
+		t.Fatal(err)
+	}
+	// the Credentials page edits providers, sending no pdw
+	h, err := f.broker.SetLeaseHost(ctx, f.acct, LeaseHost{Host: "linux-1", Kind: "host", Providers: []string{Claude, Antigravity}})
+	read()
+	if err != nil || !pdw || h.PDW == nil || !*h.PDW {
+		t.Fatalf("editing providers turned PDW access off: pdw %v, answer %+v, %v", pdw, h, err)
+	}
+	// turning PDW access on (or off) alone keeps the providers
+	off := false
+	h, err = f.broker.SetLeaseHost(ctx, f.acct, LeaseHost{Host: "linux-1", Kind: "host", PDW: &off})
+	read()
+	if err != nil || pdw || !slices.Equal(providers, []string{Claude, Antigravity}) || !slices.Equal(h.Providers, providers) {
+		t.Fatalf("pdw alone reset the providers: %v (answer %v), pdw %v, %v", providers, h.Providers, pdw, err)
+	}
+	if f.liveLeases(t, "linux-1")[0] != Antigravity+" "+agyL {
+		t.Fatalf("leases after pdw alone: %v", f.liveLeases(t, "linux-1"))
+	}
+}

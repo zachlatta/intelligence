@@ -189,6 +189,7 @@ func (e *Engine) resumeModelWaits(ctx context.Context) error {
 		FROM workflow_model_waits w
 		JOIN workflow_runs r ON r.id = w.run_id
 		WHERE w.resolved_at IS NULL
+		  AND r.runtime = 'paseo'
 		  AND r.status = 'running'
 		  AND r.orchestrator_id <> ''
 		  AND EXISTS (
@@ -268,7 +269,8 @@ func (e *Engine) resumeModelWaits(ctx context.Context) error {
 func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 	rows, err := e.p.Query(ctx, `SELECT r.id::text, r.host
 		FROM workflow_runs r
-		WHERE r.status = 'waiting'
+		WHERE r.runtime = 'paseo'
+		  AND r.status = 'waiting'
 		  AND r.orchestrator_id <> ''
 		  AND r.note <> ''
 		  AND EXISTS (

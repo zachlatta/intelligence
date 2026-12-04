@@ -550,18 +550,28 @@ export function mountDag(container: HTMLElement, opts: DagOptions = {}): DagCont
     const r = stage.getBoundingClientRect();
     return { x: e.clientX - r.left, y: e.clientY - r.top };
   };
+  // Whenever the set of fingers changes, measure the gesture afresh from where the view is now:
+  // one finger pans from its current spot, two pinch from their current spread. Without this, the
+  // finger left after a pinch would pan from where the first finger landed before the pinch, and
+  // the zoomed view would jump on release.
+  const rebase = (): void => {
+    const ps = [...pointers.values()];
+    start = null;
+    pinch = null;
+    if (ps.length === 1) {
+      const [p] = ps as [{ x: number; y: number }];
+      start = { x: p.x, y: p.y, tx: t.x, ty: t.y };
+    } else if (ps.length >= 2) {
+      const [a, b] = ps as [{ x: number; y: number }, { x: number; y: number }];
+      pinch = { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, k: t.k };
+    }
+  };
   stage.addEventListener("pointerdown", (e) => {
     if ((e.target as Element).closest(".dag-detail, .dag-empty button")) return;
     if (e.button !== undefined && e.button !== 0) return;
     pointers.set(e.pointerId, local(e));
-    dragMoved = false;
-    if (pointers.size === 1) {
-      const p = local(e);
-      start = { x: p.x, y: p.y, tx: t.x, ty: t.y };
-    } else if (pointers.size === 2) {
-      const [a, b] = [...pointers.values()] as [{ x: number; y: number }, { x: number; y: number }];
-      pinch = { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, k: t.k };
-    }
+    if (pointers.size === 1) dragMoved = false;
+    rebase();
   });
   stage.addEventListener("pointermove", (e) => {
     if (!pointers.has(e.pointerId)) return;
@@ -589,11 +599,10 @@ export function mountDag(container: HTMLElement, opts: DagOptions = {}): DagCont
   const end = (e: PointerEvent): void => {
     if (!pointers.has(e.pointerId)) return;
     pointers.delete(e.pointerId);
-    if (pointers.size < 2) pinch = null;
+    rebase();
     if (!pointers.size) {
       const wasDrag = dragMoved;
       stage.classList.remove("is-panning");
-      start = null;
       if (!wasDrag && e.type === "pointerup" && !keyOfTarget(e.target) && !(e.target as Element).closest?.(".dag-detail, .dag-empty")) {
         if (selectedKey || legendFocus) { selectedKey = null; legendFocus = null; renderDetail(); applyHighlight(); }
       }

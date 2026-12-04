@@ -392,3 +392,38 @@ func TestProvisionedRobotBoxesShareOneDeviceIdentity(t *testing.T) {
 		t.Errorf("the account's reader sees %d rows, %v; want its own 1", n, err)
 	}
 }
+
+// PDW is not a provider: the agent proxy refuses it (CONNECT 403), so a box's agents reach the
+// warehouse the server knows (DEVBOXES_PDW_URL, else PDW_URL) directly, with no NO_PROXY entry
+// set by hand, and only once.
+func TestEnrollmentSendsPDWDirect(t *testing.T) {
+	t.Parallel()
+	hostEnv := func(extra map[string]string) string {
+		t.Helper()
+		env := robotEnv()
+		env["DEVBOXES_AGENT_PROXY_URL"] = "http://192.0.2.10:3128"
+		for k, v := range extra {
+			env[k] = v
+		}
+		p, err := devbox.RobotProviderFromEnv(func(k string) string { return env[k] }, newFakeBox(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		files, err := p.Overlay(context.Background(), devbox.CreateReq{HostName: "devbox-x", HostKey: "ibk_test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(files[0].Data)
+	}
+	base := "HOST_SERVER=" + testServerURL + "\nHOST_NAME=devbox-x\nHOST_DEVBOX_WIPE=on\nHOST_AGENT_PROXY=http://192.0.2.10:3128\n"
+	if got, want := hostEnv(map[string]string{"PDW_URL": "https://pdw.example.org"}), base+"HOST_AGENT_NO_PROXY=pdw.example.org\n"; got != want {
+		t.Errorf("PDW_URL: host.env %q, want %q", got, want)
+	}
+	if got, want := hostEnv(map[string]string{"DEVBOXES_PDW_URL": "https://wh.example.org/", "PDW_URL": "https://pdw.example.org",
+		"DEVBOXES_AGENT_NO_PROXY": "198.51.100.0/24,wh.example.org"}), base+"HOST_AGENT_NO_PROXY=198.51.100.0/24,wh.example.org\n"; got != want {
+		t.Errorf("DEVBOXES_PDW_URL: host.env %q, want %q", got, want)
+	}
+	if got := hostEnv(nil); got != base {
+		t.Errorf("no PDW: host.env %q", got)
+	}
+}
