@@ -390,8 +390,9 @@ session on the `paseo` runtime is refused, and only the routes below write them.
 
 `intelligence secret-broker` (`internal/secretbroker`) is the one process that holds the upstream
 roots for run secrets: the dedicated Vaultwarden broker account, the GitHub App's private key
-(GitHub App engine, below) and, later, a PDW issuer token. Nothing calls it yet: V2 admission, the container socket and the gateway's
-secret routes will (`secretbroker.Client`). It is kept apart from the server three ways:
+(GitHub App engine, below) and, later, a PDW issuer token. Nothing calls it yet: V2 admission,
+the container socket and the gateway's secret routes will (`secretbroker.Client`). It is kept
+apart from the server three ways:
 
 - **Its own database role.** The migration makes the group role `intelligence_secret_broker`; with
   `SECRET_BROKER_DATABASE_URL` set, the server creates or updates that URL's login role as a member
@@ -419,9 +420,10 @@ Policy is `requested ∩ granted`:
   `per_run`, `low` `none`) and the lease length (8 hours by default, 24 at most). Never a value:
   the routes refuse anything that looks like a credential, and a `value` field.
 - `secret_grants` gives an entry to a workflow (its id), a repository (the run's checkout directory
-  or its last element, `acme`, or a V2 run's `repo_url`, `github.com/acme/app`) or the whole account (`account_default`), optionally pinning a
-  delivery, raising the approval (a grant never lowers it) and expiring. The most specific live
-  grant applies: workflow, then repository, then account.
+  or its last element, `acme`, or a V2 run's `repo_url`, `github.com/acme/app`) or the whole
+  account (`account_default`), optionally pinning a delivery, raising the approval (a grant never
+  lowers it) and expiring. The most specific live grant applies: workflow, then repository, then
+  account.
 - `secret_requests` is what a run or Grimm session asked for, from its workflow, its repository or
   itself: the server will send them at admission (`POST /v1/evaluate` on the socket) once V2
   admission exists, and each comes back `granted`, `awaiting_approval`, `per_use`, `denied`,
