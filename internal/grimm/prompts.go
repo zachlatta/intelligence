@@ -331,9 +331,9 @@ You have a hire budget of %[1]d: you may hire sub-workers to split your assignme
 - This worktree is shared with other live workers. Put temporary files only under `+"`.factory-scratch/%[1]s/`"+` and, when a repo's AGENTS.md says to clean up `+"`.factory-scratch/`"+`, delete only that subdirectory — never the whole `+"`.factory-scratch/`"+` or a peer's files.
 - Keep work read-only for production repositories and systems: real software or system changes go through human-approved Intelligence workflows, not direct Grimm worker edits. Throwaway prototypes stay in this session worktree; research notes go in its `+"`work/YYYY-MM-DD-*`"+` folder (see Rules for landing them).
 - You may read linked workflow runs (`+"`%[8]s workflow catalog|list|status|events|peek`"+`), but only the Grimm manager can request or guide workflows.
+- Peer workers on this task: %[5]s
 
 %[16]s
-- Peer workers on this task: %[5]s
 
 ## Standing directives
 %[6]s

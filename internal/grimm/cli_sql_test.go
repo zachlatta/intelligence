@@ -89,6 +89,10 @@ func TestPromptsMakeSQLTheDefaultForAdHocReads(t *testing.T) {
 			t.Errorf("worker prompt is missing %q", want)
 		}
 	}
+	// The SQL section follows Scope & Workspace's bullet list rather than splitting it.
+	if !strings.Contains(wk, "guide workflows.\n- Peer workers on this task: (none yet)\n\nReading Intelligence state") {
+		t.Errorf("worker prompt splits Scope & Workspace with the SQL section:\n%s", wk)
+	}
 	if v := CurrentPromptVersion(); v < 12 {
 		t.Errorf("CurrentPromptVersion() = %d, want >= 12 for the SQL surface (11 is nudges)", v)
 	}
