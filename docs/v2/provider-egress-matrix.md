@@ -9,7 +9,7 @@ and quota values a correct parser must extract from each recording.
 ## Method
 
 - **CLI versions:** the versions on the fleet's agent host: `claude` 2.1.332, `codex` 0.173.0
-  (`codex-cli`, musl build) and `agy` 1.5.23 (Paseo 0.18.2).
+  (`codex-cli`, musl build) and `agy` 1.5.23.
 - **Proxy:** a throwaway Go recording proxy, kept out of Git. It has three modes:
   - **A (base URL):** a reverse proxy behind a path prefix (`/anthropic/…`, `/chatgpt/…`,
     `/google/<host>/…`).
@@ -203,6 +203,9 @@ needs mode C for the account endpoints, so it saves nothing.
    - **Request ids and metadata:** `x-client-request-id`, `x-codex-window-id` and
      `x-codex-turn-metadata`. The last is a JSON blob with installation, session and thread ids
      plus workspace paths and git remotes; never log it.
+   - **Turn state:** `x-codex-turn-state`. The server sets it on a response, and the CLI sends it
+     back as a request header on its next `/responses` request (custom provider, `A-codex-tool`).
+     The gateway must pass it through unchanged. It is opaque; never log it.
    - **Client identity:**
      - `originator` (`codex_exec` or `codex-tui`)
      - `version` (built-in provider only)
