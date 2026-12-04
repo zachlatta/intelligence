@@ -78,8 +78,8 @@ type Hello struct {
 	Hosts []string `json:"hosts,omitempty"`
 	// DevboxHostKeys are the pinned SSH host keys of active burst devboxes in this account.
 	DevboxHostKeys []KnownHost `json:"devboxHostKeys,omitempty"`
-	// Private are the account's private repositories, recent ids and secret names, for the commit hooks in a
-	// public repository's workflow worktree (WritePrivate). An older server sends none.
+	// Private are the account's private repositories, recent ids and secret names, for the commit
+	// hooks in a public repository's workflow worktree (WritePrivate). An older server sends none.
 	Private *FleetPrivate `json:"private,omitempty"`
 }
 

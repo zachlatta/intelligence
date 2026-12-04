@@ -3168,15 +3168,13 @@ ship no hooks of their own as well:
   and the worktree's own run (`intelligence.run` in its config); the names of the private
   repositories its hosts report (owner/name, or the name alone unless the repository as published
   already holds it as a word in a text file: the base for preflight, HEAD for a hook); its hosts'
-  names, and a
-  hyphenated host's first label of 3 characters or more (for `quokka-dev`, `quokka` as a word and
-  `quokka-` prefixes such as `quokka-hash`) unless the repository as published already holds that
-  word; the names in its secret
-  catalog, never their values: each `--secret` ask's and launch secret's name, each proposal's
-  secret slot's and each secret broker entry's (`secret_events.secret_name`), a `<group>/<NAME>`
-  pair always and a bare name (one word, 4 characters or more) unless the repository as published
-  already holds it; and, in a message or comment, a date and time from the last 30 days, a
-  production timestamp. A private repository's name the published repository holds as a word is
+  names, and a hyphenated host's first label of 3 characters or more (for `quokka-dev`, `quokka` as
+  a word and `quokka-` prefixes such as `quokka-hash`) unless the repository as published already
+  holds that word; the names in its secret catalog, never their values: each `--secret` ask's and
+  launch secret's name, each proposal's secret slot's and each secret broker entry's
+  (`secret_events.secret_name`), a `<group>/<NAME>` pair always and a bare name (one word, 4
+  characters or more) unless the repository as published already holds it; and, in a message or
+  comment, a date and time from the last 30 days, a production timestamp. A private repository's name the published repository holds as a word is
   still refused where it is used as a reference: in backticks, joined to a path (`<repo>/docs`), or
   followed by a path (`<repo> work/`), a section mark (`<repo> §2`) or a number (`<repo> 03`). The
   branch names in git's own merge subject (`Merge branch 'main' into wf-…`) are not checked, since

@@ -73,8 +73,7 @@ func WritePrivate(files PrivateFiles, p *FleetPrivate) error {
 	if p == nil {
 		return nil
 	}
-	reposFile, idsFile := files.Repos, files.IDs
-	if reposFile != "" {
+	if files.Repos != "" {
 		var repos []string
 		for _, r := range p.Repos {
 			if r = strings.ToLower(strings.TrimSpace(r)); r != "" && !strings.ContainsAny(r, "\n\r") {
@@ -82,12 +81,12 @@ func WritePrivate(files PrivateFiles, p *FleetPrivate) error {
 			}
 		}
 		slices.Sort(repos)
-		if err := writeConfigFile(reposFile, "# Written by the Intelligence host client from the server: the private repositories\n"+
+		if err := writeConfigFile(files.Repos, "# Written by the Intelligence host client from the server: the private repositories\n"+
 			"# this account's hosts report. Commit hooks in public repositories refuse their names.\n", slices.Compact(repos)); err != nil {
 			return err
 		}
 	}
-	if idsFile != "" {
+	if files.IDs != "" {
 		var ids []string
 		for _, id := range p.IDs {
 			kind, v := strings.TrimSpace(id.Kind), strings.TrimSpace(id.ID)
@@ -96,7 +95,7 @@ func WritePrivate(files PrivateFiles, p *FleetPrivate) error {
 			}
 			ids = append(ids, kind+" "+v)
 		}
-		if err := writeConfigFile(idsFile, "# Written by the Intelligence host client from the server: this account's recent runs,\n"+
+		if err := writeConfigFile(files.IDs, "# Written by the Intelligence host client from the server: this account's recent runs,\n"+
 			"# proposals and sessions. Commit hooks in public repositories refuse their ids.\n", ids); err != nil {
 			return err
 		}
