@@ -249,9 +249,10 @@ func (h *host) score(req Request, sticky string, w Weights) (float64, map[string
 	if sticky != "" && sticky == h.name {
 		terms["sticky"] = w.Sticky
 	}
+	// Add in one order: a map's varies, and so would the float sum and the tie-break by name.
 	total := 0.0
-	for _, v := range terms {
-		total += v
+	for _, k := range []string{"fit", "owned", "pressure", "gpu_hoarding", "sticky"} {
+		total += terms[k]
 	}
 	return total, terms
 }
