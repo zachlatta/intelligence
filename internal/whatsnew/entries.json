@@ -1,5 +1,13 @@
 [
   {
+    "id": "preapproved-asks-blocked-by",
+    "released": "2026-12-04",
+    "title": "Pre-approved runs ask only when truly blocked",
+    "summary": "When you pre-approve a run or tell it not to stop to ask unless it truly can't go on, it no longer asks you to confirm its own recommendation. It decides, notes the decision as made under your pre-approval in its summary and report, and keeps going. It still asks when something truly blocks it: a destructive step, a missing credential, a security risk, money or a change from the brief. The reason then heads the question on the run page as a Blocked by line.",
+    "media": "preapproved-asks-blocked-by.png",
+    "mediaAlt": "A local run page with throwaway data: the run Add a weekly restore drill needs you. Under The orchestrator is asking you, at Do the work, the first line reads Blocked by: money (spending money), then: The full restore needs a 200 GB volume for an hour each week, about $40 a month. Approve the larger restore volume? A reply box and Send button follow."
+  },
+  {
     "id": "grimm-worker-tree-team",
     "released": "2026-12-03",
     "title": "See a Grimm worker's whole team at a glance",
