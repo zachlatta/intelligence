@@ -1351,6 +1351,25 @@ with. A run:
      adds a password field on the ask; `--multiline-secret` a masked text area, for a PEM key
      (Temporary secrets, below).
 
+     **Pre-approved runs ask only when blocked.** When one of the run's `input` events (from the
+     run page, the API or Grimm) carries Zach's pre-approval or a low-interruption instruction
+     (“Zach pre-approves landing and deploying this task as briefed”, “Ask Zach only if you're
+     absolutely blocked”, “Don't stop to ask unless…”; `workflow.PreApproves`), an ask must say
+     what blocks the run: `--blocked-by destructive|credential|security|money|scope-change|other`,
+     and `other` takes `--why "<one line>"` (at most 300 characters). The reason is the first line
+     of the question Zach sees (`**Blocked by:** money (spending money)`), in the ask event's text
+     and the run's note. A `--secret` ask counts as `credential`. Without a reason the ask is
+     refused (400) and the run keeps going: the refusal tells the orchestrator to take its own
+     recommendation, record it in the run summary and the final report as “decided under Zach's
+     pre-approval”, and continue; every step's instructions say the same (`PreApprovalAskRule`).
+     The pre-approval is read from the input events at ask time rather than stored as a flag: inputs
+     come by several paths, the events are already the record (readable with SQL), and runs whose
+     input predates the rule are covered with no migration. Only `input` events count, not the
+     run's first input, which can quote such words without granting them. A step that requires a
+     human sign-off (`requireHumanSignoff`) can always ask, since only his browser approval moves it
+     on. A run on 2026-12-03 is why: after two such inputs it asked three times whether to do
+     what it already recommended, and about 8.5 of its 21 hours went to waiting for his yes.
+
 #### Model variants
 
 A workflow can be a **model variant** of another, its source (`workflows.variant_of`): the same

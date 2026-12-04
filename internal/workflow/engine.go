@@ -1318,6 +1318,8 @@ type Move struct {
 	Deliverable string          `json:"deliverable,omitempty"`
 	Into        string          `json:"into,omitempty"`    // steer: the live run on the same deliverable
 	Secrets     []SecretRequest `json:"secrets,omitempty"` // ask: secrets requested from Zach (stored encrypted by Intelligence)
+	// ask: what truly blocks the run (BlockedByReasons), required when Zach pre-approved it; other takes Why
+	BlockedBy string `json:"blockedBy,omitempty"`
 	// next, skip: the worktree's scripts/preflight result, run by the CLI; nil when it has none
 	Preflight *Preflight `json:"preflight,omitempty"`
 }
@@ -1326,7 +1328,7 @@ type Move struct {
 // returns what the agent should read next.
 func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (string, error) {
 	for _, text := range []string{m.Move, m.Directory, m.Step, m.Summary, m.Why, m.Note, m.Token, m.Exclude,
-		m.Now, m.WaitingOn, m.ETA, m.Deliverable, m.Into, preflightOutput(m.Preflight)} {
+		m.Now, m.WaitingOn, m.ETA, m.Deliverable, m.Into, m.BlockedBy, preflightOutput(m.Preflight)} {
 		if err := agenttext.Validate(text); err != nil {
 			return "", bad("%s", err)
 		}
@@ -1728,7 +1730,11 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 				return fmt.Sprintf("Not asked: this run is waiting on model quota for %s. Do not ask Zach and do not launch a worker without an eligible suggestion. Poll %s every minute, or end your turn and Intelligence will resume this run automatically when an eligible model returns.", token, suggestPollCommand(r.ID, token, exclude)), nil
 			}
 		}
-		askEventID, err := e.eventID(ctx, tx, r, "ask", ptr(r.Step), nil, m.Note)
+		note, err := askBlockedBy(ctx, tx, r, m)
+		if err != nil {
+			return "", err
+		}
+		askEventID, err := e.eventID(ctx, tx, r, "ask", ptr(r.Step), nil, note)
 		if err != nil {
 			return "", err
 		}
@@ -1739,7 +1745,7 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 		if len(m.Secrets) > 0 && e.SecretBox == nil {
 			asked = "Asked Zach, but secret storage is not configured on this server (INTELLIGENCE_SECRETS_KEY), so he cannot give the secrets on the page; he can still reply. End your turn now: his reply comes as your next message."
 		}
-		if err := set(Waiting, r.Step, m.Note); err != nil {
+		if err := set(Waiting, r.Step, note); err != nil {
 			return "", err
 		}
 		return asked, e.parkRun(ctx, tx, r)

@@ -457,7 +457,7 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 		"  intelligence workflow next --run %[1]s --summary \"<one line>\"    this step is done; prints the next one\n"+
 		"  intelligence workflow back --run %[1]s <step id> --why \"<what is missing>\"    send the work back to an earlier step\n"+
 		"  intelligence workflow skip --run %[1]s --why \"<why>\"    skip a step its instructions let you skip\n"+
-		"  intelligence workflow ask --run %[1]s --note note.md [--secret \"<name>[: <purpose>]\"]    ask Zach (Markdown); add --secret when you need a password or API key (Zach gets a password field; Intelligence keeps the value encrypted, fetchable only with this run's host key, never in events or transcripts, and tells you how to fetch it with `intelligence secret env` or `intelligence secret get --to-file`, never a command that prints it; repeat --secret for each, or --multiline-secret for a PEM key); then end your turn: his reply comes as your next message\n"+
+		"  intelligence workflow ask --run %[1]s --note note.md [--secret \"<name>[: <purpose>]\"] [--blocked-by destructive|credential|security|money|scope-change|other [--why \"<one line>\"]]    ask Zach (Markdown); add --secret when you need a password or API key (Zach gets a password field; Intelligence keeps the value encrypted, fetchable only with this run's host key, never in events or transcripts, and tells you how to fetch it with `intelligence secret env` or `intelligence secret get --to-file`, never a command that prints it; repeat --secret for each, or --multiline-secret for a PEM key); then end your turn: his reply comes as your next message\n"+
 		"  intelligence workflow fail --run %[1]s --why \"<why>\"    the run cannot be done\n\n"+
 		"next after the last step finishes the run.\n\n", v.Run)
 	b.WriteString("Workflow instructions take precedence over conflicting shared skill defaults (including start-here, agent-factory and paseo-cli); " +
@@ -484,7 +484,7 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 // StepMessage is step i's title and filled instructions, as the orchestrator gets them.
 func StepMessage(d Definition, i int, v Vars) (string, error) {
 	s := d.Steps[i]
-	text := strings.TrimSpace(v.fill(s.Instructions)) + "\n\n" + NoPullRequestRule + "\n\n" + CredentialHandoffRule + "\n\n" + UnattendedShellRule + "\n\n" + v.fill(SharedDeliverableRule) + "\n\n" + FileDeliveryRule + "\n\n" + DeliverableEmailRule + "\n\n" + v.fill(RunAnswerRule)
+	text := strings.TrimSpace(v.fill(s.Instructions)) + "\n\n" + NoPullRequestRule + "\n\n" + CredentialHandoffRule + "\n\n" + UnattendedShellRule + "\n\n" + v.fill(SharedDeliverableRule) + "\n\n" + FileDeliveryRule + "\n\n" + DeliverableEmailRule + "\n\n" + v.fill(RunAnswerRule) + "\n\n" + PreApprovalAskRule
 	if v.ReplyThread != nil && i == len(d.Steps)-1 {
 		text += "\n\n" + replyThreadStepRule(v.Run, *v.ReplyThread)
 	}

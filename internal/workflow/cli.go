@@ -34,10 +34,13 @@ The agents of a workflow run move it with these, on the run's host:
   back      --run <id> <step id> --why <text>
   skip      --run <id> --why <text>
   ask       --run <id> --note <file>|- [--secret "<name>[: <purpose>]"]... [--multiline-secret "<name>[: <purpose>]"]...
+            [--blocked-by destructive|credential|security|money|scope-change|other [--why <one line>]]
                                        ask Zach (Markdown); each --secret is a password field on the ask: Intelligence keeps
                                        the value encrypted, fetchable with the run's host key (never in events or
                                        transcripts); fetch it with intelligence secret env or get --to-file (multiline:
-                                       a text area, for a PEM key)
+                                       a text area, for a PEM key). When an input pre-approved the run, an ask needs
+                                       --blocked-by (a --secret counts as credential), shown to Zach above the note;
+                                       without it the ask is refused: decide, record it, and continue
   done      --run <id> [--summary <text>]  finish the run now
   fail      --run <id> --why <text>
   suggest   --run <id> <group_token> [--exclude <provider/model>]  record a fresh suggestion without moving
@@ -223,6 +226,7 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, error) {
 	fs.StringVar(&m.Exclude, "exclude", "", "comma-separated provider/model routes to skip")
 	fs.StringVar(&m.Into, "into", "", "steer: the live run on the same deliverable")
 	fs.StringVar(&m.Deliverable, "deliverable", "", "steer: what the two runs share")
+	fs.StringVar(&m.BlockedBy, "blocked-by", "", "ask: what truly blocks the run, required when Zach pre-approved it")
 	var secretFlags secretFlagSlice
 	fs.Var(secretFlag{&secretFlags, false}, "secret", "ask: request a secret (\"Name: Purpose\" or JSON); repeatable")
 	fs.Var(secretFlag{&secretFlags, true}, "multiline-secret", "ask: request a multi-line secret (a PEM key); repeatable")
@@ -278,6 +282,9 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, error) {
 		default:
 			b, rerr := os.ReadFile(*note)
 			m.Note, err = string(b), rerr
+		}
+		if err == nil && m.Move == "ask" && m.BlockedBy != "" {
+			_, err = blockedByLine(m.BlockedBy, m.Why)
 		}
 	case "next", "skip", "done", "fail":
 	default:
