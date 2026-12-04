@@ -3,6 +3,7 @@ package web
 import (
 	"errors"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
@@ -25,6 +26,37 @@ func (a *app) runCredentialRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v2/run-credentials/revoke", a.hostWrite(a.revokeRunCredential))
 	mux.HandleFunc("POST /api/v2/run-credentials/gateway-tokens", a.hostWrite(a.mintRunGatewayToken))
 	mux.HandleFunc("POST /api/v2/hosts/gateway-tokens", a.hostWrite(a.mintHostGatewayToken))
+	// The run page's gateway kill switch: a signed-in browser session only (a.write), never a host
+	// key or an agent.
+	mux.HandleFunc("POST /api/workflow-runs/{id}/gateway/revoke", a.write(a.revokeRunGateway))
+}
+
+// revokeRunGateway is POST /api/workflow-runs/{id}/gateway/revoke {} (?hard=1): every live gateway
+// token of the run is revoked, so the gateway refuses the run's new requests within seconds, and
+// no new one is minted for it. Streams in flight finish, unless hard, which cuts them. 200
+// {"revoked": <live tokens revoked>, "hard"}; 404 for a run outside the account.
+func (a *app) revokeRunGateway(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in struct{}
+		if !decodeJSON(w, r, &in) {
+			return
+		}
+		hard := false
+		if q := r.URL.Query().Get("hard"); q != "" {
+			b, err := strconv.ParseBool(q)
+			if err != nil {
+				workflowMessage(w, http.StatusBadRequest, "hard: want 1 or 0")
+				return
+			}
+			hard = b
+		}
+		n, err := a.runCreds.RevokeRunGateway(r.Context(), v.acct.ID, r.PathValue("id"), hard)
+		if err != nil {
+			runCredentialError(w, err)
+			return
+		}
+		writeJSON(w, map[string]any{"revoked": n, "hard": hard})
+	}
 }
 
 type credentialJSON struct {
@@ -42,6 +74,8 @@ type gatewayTokenJSON struct {
 	Providers    []string  `json:"providers"`
 	Routes       []string  `json:"routes"`
 	BudgetUSD    *float64  `json:"budget_usd"`
+	CapTokens    int64     `json:"cap_tokens"`
+	CapSource    string    `json:"cap_source"`
 	ExpiresAt    time.Time `json:"expires_at"`
 }
 
@@ -49,11 +83,12 @@ type gatewaySpecJSON struct {
 	Providers  []string `json:"providers"`
 	Routes     []string `json:"routes"`
 	BudgetUSD  *float64 `json:"budget_usd"`
+	CapTokens  int64    `json:"cap_tokens"`
 	TTLSeconds int64    `json:"ttl_seconds"`
 }
 
 func (s gatewaySpecJSON) spec() runcreds.GatewaySpec {
-	return runcreds.GatewaySpec{Providers: s.Providers, Routes: s.Routes, BudgetUSD: s.BudgetUSD,
+	return runcreds.GatewaySpec{Providers: s.Providers, Routes: s.Routes, BudgetUSD: s.BudgetUSD, CapTokens: s.CapTokens,
 		TTL: time.Duration(s.TTLSeconds) * time.Second}
 }
 
@@ -134,7 +169,8 @@ func (a *app) revokeRunCredential(_ accounts.Account, host string) http.HandlerF
 }
 
 // mintRunGatewayToken is POST /api/v2/run-credentials/gateway-tokens {"container_id",
-// "providers", "routes", "budget_usd", "ttl_seconds"} → an igt_ derived from the root.
+// "providers", "routes", "budget_usd", "cap_tokens", "ttl_seconds"} → an igt_ derived from the
+// root, with its token cap (cap_tokens, and cap_source: requested, workflow_median or default).
 func (a *app) mintRunGatewayToken(_ accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -155,7 +191,7 @@ func (a *app) mintRunGatewayToken(_ accounts.Account, host string) http.HandlerF
 }
 
 // mintHostGatewayToken is POST /api/v2/hosts/gateway-tokens {"providers", "routes",
-// "budget_usd", "ttl_seconds"} → a host-scoped igt_ for the calling host (no run): the V1 canary's
+// "budget_usd", "cap_tokens", "ttl_seconds"} → a host-scoped igt_ for the calling host (no run): the V1 canary's
 // gateway bearer.
 func (a *app) mintHostGatewayToken(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -175,7 +211,8 @@ func (a *app) mintHostGatewayToken(acct accounts.Account, host string) http.Hand
 func writeGatewayToken(w http.ResponseWriter, sec runcreds.Secret, g runcreds.Gateway) {
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSONStatus(w, http.StatusCreated, gatewayTokenJSON{CredentialID: g.ID, Token: sec.Reveal(), Host: g.Host,
-		Providers: g.Providers, Routes: g.Routes, BudgetUSD: g.BudgetUSD, ExpiresAt: g.ExpiresAt})
+		Providers: g.Providers, Routes: g.Routes, BudgetUSD: g.BudgetUSD, CapTokens: g.CapTokens, CapSource: g.CapSource,
+		ExpiresAt: g.ExpiresAt})
 }
 
 // runCredentialError answers a refusal with its fixed message: none carries a token.
@@ -200,6 +237,7 @@ func runCredentialError(w http.ResponseWriter, err error) {
 		{runcreds.ErrNotContainer, http.StatusConflict},
 		{runcreds.ErrStaleGeneration, http.StatusConflict},
 		{runcreds.ErrKilled, http.StatusConflict},
+		{runcreds.ErrGatewayRevoked, http.StatusConflict},
 	} {
 		if errors.Is(err, c.err) {
 			code, msg = c.code, c.err.Error()

@@ -19,13 +19,14 @@ import (
 
 var gatewayTables = []string{
 	"run_credentials", "derived_credentials", "secret_events", "gateway_requests",
-	"gateway_login_state", "gateway_affinity", "gateway_egress",
+	"gateway_login_state", "gateway_affinity", "gateway_egress", "gateway_budget_events", "gateway_revocations",
 }
 
-var gatewayViews = []string{"run_llm_usage", "workflow_llm_usage", "login_llm_usage_hourly", "gateway_health"}
+var gatewayViews = []string{"run_llm_usage", "workflow_llm_usage", "login_llm_usage_hourly", "gateway_health",
+	"gateway_token_budgets", "run_gateway_budgets"}
 
 type gatewayRows struct {
-	run, login, credential string
+	run, login, credential, gateway string
 }
 
 // seedGateway writes one row in every V2 table for account id (hosts are name-host), as the owner.
@@ -55,9 +56,11 @@ func seedGateway(t *testing.T, d dbtest.DB, id int64, name string) gatewayRows {
 	one(`INSERT INTO run_credentials (account_id, run_id, host, container_id, generation, token_hash, scopes, hard_expires_at)
 		VALUES ($1, $2, $3, 'c-' || $4, 1, sha256(convert_to('irt-' || $4, 'UTF8')), '{workflow,secret}', now() + interval '24 hours') RETURNING id::text`,
 		&r.credential, id, r.run, host, name)
-	one(`INSERT INTO derived_credentials (account_id, run_credential_id, kind, host, token_hash, delivery, providers, routes, expires_at)
-		VALUES ($1, $2, 'gateway', $3, sha256(convert_to('igt-' || $4, 'UTF8')), 'exec_env', '{claude}', '{pdw}', now() + interval '1 hour')`,
-		nil, id, r.credential, host, name)
+	one(`INSERT INTO derived_credentials (account_id, run_credential_id, kind, host, token_hash, delivery, providers, routes, expires_at,
+		cap_tokens, cap_source)
+		VALUES ($1, $2, 'gateway', $3, sha256(convert_to('igt-' || $4, 'UTF8')), 'exec_env', '{claude}', '{pdw}', now() + interval '1 hour',
+		5000000, 'default') RETURNING id::text`,
+		&r.gateway, id, r.credential, host, name)
 	one(`INSERT INTO secret_events (account_id, kind, run_id, run_credential_id, host, container_id, secret_name, delivery)
 		VALUES ($1, 'fetch', $2, $3, $4, 'c-' || $5, 'example/API_KEY', 'tmpfs_file')`, nil, id, r.run, r.credential, host, name)
 	one(`INSERT INTO gateway_requests (account_id, run_id, agent_id, host, provider, login_id, model, path, status,
@@ -70,6 +73,9 @@ func seedGateway(t *testing.T, d dbtest.DB, id int64, name string) gatewayRows {
 		VALUES ($1, 'claude', $2, 'session-1', $3, now() + interval '1 day')`, nil, id, r.run, r.login)
 	one(`INSERT INTO gateway_egress (account_id, run_id, host, host_sni, minute, bytes_up, bytes_down, connections)
 		VALUES ($1, $2, $3, 'registry.npmjs.org', date_trunc('minute', now()), 5, 50, 1)`, nil, id, r.run, host)
+	one(`INSERT INTO gateway_budget_events (account_id, credential_id, run_id, host, provider, action, used_tokens, cap_tokens)
+		VALUES ($1, $2, $3, $4, 'claude', 'waiting_budget', 2000000, 5000000)`, nil, id, r.gateway, r.run, host)
+	one(`INSERT INTO gateway_revocations (account_id, run_id, hard, credentials) VALUES ($1, $2, false, 1)`, nil, id, r.run)
 	return r
 }
 

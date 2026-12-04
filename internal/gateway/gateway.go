@@ -6,7 +6,8 @@
 // gatewayauth against the tailnet host it came from; the gateway swaps it for the access token of
 // the broker login the Router picks for the session (sticky, most headroom first, failing over on
 // rate limits), read from its sealed row, streams the response back as it comes, and records usage
-// in gateway_requests (Recorder). Its proxy port is the CONNECT proxy (ConnectProxy): general
+// in gateway_requests (Recorder). A token whose scope has used its token cap is refused (Budgets),
+// and a hard revoke of a run's gateway access cuts its streams in flight (Proxy.Cut). Its proxy port is the CONNECT proxy (ConnectProxy): general
 // egress for git, npm and the rest, with the same token check, counted per run and destination in
 // gateway_egress (Egress). Without a database the proxy port accepts and at once closes
 // connections. On SIGTERM it drains both.
@@ -186,15 +187,19 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 	recorder := &Recorder{Store: &DBStore{DB: pool}, SpoolDir: c.SpoolDir, SpoolMax: c.SpoolMax}
 	egress := &Egress{Store: &EgressDBStore{DB: pool}, SpoolDir: c.SpoolDir}
 	whois := &TailscaleWhoIs{Socket: c.TailscaleSocket}
-	c.Routes = &Proxy{
+	proxy := &Proxy{
 		Providers:                  []*Provider{Anthropic(nil), OpenAI(nil)},
 		Verifier:                   verifier,
 		WhoIs:                      whois,
 		Logins:                     logins,
 		Router:                     router,
 		Recorder:                   recorder,
+		Budgets:                    &Budgets{DB: pool},
 		TrustForwardedFromLoopback: c.TrustForwarded,
 	}
+	// A hard revoke of a run's gateway access cuts its streams in flight.
+	verifier.OnCut = func(id string) { proxy.Cut(id) }
+	c.Routes = proxy
 	c.Connect = &ConnectProxy{
 		Verifier:                       verifier,
 		WhoIs:                          whois,

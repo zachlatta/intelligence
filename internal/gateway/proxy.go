@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -55,6 +56,16 @@ type RequestRecorder interface {
 	Record(Record)
 }
 
+// BudgetGuard knows how many tokens a grant's scope has used through the gateway (the whole run
+// for a run's token, the token itself otherwise), and takes the signal that it went over its cap
+// (Budgets).
+type BudgetGuard interface {
+	Used(ctx context.Context, g gatewayauth.Grant) (int64, error)
+	// Exceeded is called for each request refused over the cap; it signals once per scope and
+	// cap, and logs its own failures.
+	Exceeded(ctx context.Context, g gatewayauth.Grant, provider string, used int64)
+}
+
 // DefaultIdleTimeout cuts an upstream response that sends nothing for this long. Streams send
 // pings well within it.
 const DefaultIdleTimeout = 10 * time.Minute
@@ -68,7 +79,11 @@ const (
 	errUpstreamUnreachable = "intelligence_upstream_unreachable"
 	errRunBusy             = "intelligence_run_busy"
 	errThrottled           = "intelligence_throttled"
+	errBudgetExceeded      = "intelligence_budget_exceeded"
 )
+
+// errCut cuts a stream whose gateway token a hard revoke ended (Proxy.Cut).
+var errCut = errors.New("gateway token revoked: stream cut")
 
 // Proxy is the gateway's provider reverse proxy (mode A): auth → policy → inject → stream →
 // account, for each provider under its path prefix.
@@ -88,6 +103,9 @@ type Proxy struct {
 	// failover, the 401 refresh, and the per-run cap and token buckets (doc 04 §1.6).
 	Router   *Router
 	Recorder RequestRecorder // nil: no records
+	// Budgets, if set, enforces each token's cap (gatewayauth.Grant.CapTokens): a request whose
+	// scope has used it is refused with intelligence_budget_exceeded, and signalled.
+	Budgets BudgetGuard
 	// Transport carries upstream requests; nil is a shared one with no proxy and no automatic
 	// compression, so responses pass through as the provider encoded them.
 	Transport http.RoundTripper
@@ -102,6 +120,46 @@ type Proxy struct {
 
 	transportOnce sync.Once
 	transport     http.RoundTripper
+
+	flightsMu sync.Mutex
+	flights   map[string]map[*flight]struct{} // requests in flight by gateway token id
+}
+
+type flight struct{ cancel context.CancelCauseFunc }
+
+// track registers a request in flight for the token id until the returned func is called.
+func (p *Proxy) track(id string, cancel context.CancelCauseFunc) func() {
+	f := &flight{cancel: cancel}
+	p.flightsMu.Lock()
+	if p.flights == nil {
+		p.flights = map[string]map[*flight]struct{}{}
+	}
+	if p.flights[id] == nil {
+		p.flights[id] = map[*flight]struct{}{}
+	}
+	p.flights[id][f] = struct{}{}
+	p.flightsMu.Unlock()
+	return func() {
+		p.flightsMu.Lock()
+		delete(p.flights[id], f)
+		if len(p.flights[id]) == 0 {
+			delete(p.flights, id)
+		}
+		p.flightsMu.Unlock()
+	}
+}
+
+// Cut ends every request in flight on the gateway token id at once (a hard revoke:
+// gatewayauth.Verifier.OnCut), and returns how many it cut. Their records say "revoked".
+func (p *Proxy) Cut(id string) int {
+	p.flightsMu.Lock()
+	fs := p.flights[id]
+	delete(p.flights, id)
+	p.flightsMu.Unlock()
+	for f := range fs {
+		f.cancel(errCut)
+	}
+	return len(fs)
 }
 
 func (p *Proxy) now() time.Time {
@@ -268,6 +326,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A hard revoke of the token cuts the request wherever it is (Cut).
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	r = r.WithContext(ctx)
+	defer p.track(grant.CredentialID, cancel)()
+
 	rec := Record{AccountID: grant.AccountID, RunID: grant.RunID, CredentialID: grant.CredentialID, Host: host,
 		Provider: prov.Name, Path: rest, StartedAt: start}
 	defer func() { p.finish(&rec, start) }()
@@ -291,6 +355,24 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// carries. Codex falls back to SSE.
 		refuseRecorded(http.StatusForbidden, errForbidden, "the gateway does not relay WebSockets yet: use HTTP streaming (SSE)")
 		return
+	}
+	if p.Budgets != nil && grant.CapTokens > 0 {
+		used, err := p.Budgets.Used(ctx, grant)
+		if err != nil {
+			p.logf("gateway: token budget: %v", err)
+			refuseRecorded(http.StatusServiceUnavailable, errUnavailable, "the gateway cannot check this token budget right now")
+			return
+		}
+		if used >= grant.CapTokens {
+			p.Budgets.Exceeded(context.WithoutCancel(ctx), grant, prov.Name, used)
+			scope, next := "this run", "raise the run's cap or cancel the run"
+			if grant.RunID == "" {
+				scope, next = "this gateway token", "raise its cap or mint a new token"
+			}
+			refuseRecorded(http.StatusForbidden, errBudgetExceeded, fmt.Sprintf(
+				"%s has used %d of its %d-token gateway budget: %s", scope, used, grant.CapTokens, next))
+			return
+		}
 	}
 	if p.Router != nil {
 		p.serveRouted(w, r, prov, rest, grant, &rec, start)
@@ -357,6 +439,8 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, prov *Provider, 
 		rec.BytesDown = body.n
 		if !body.eof && rec.ErrorType == "" {
 			switch {
+			case errors.Is(context.Cause(ctx), errCut):
+				rec.ErrorType = "revoked"
 			case errors.Is(context.Cause(ctx), errIdle):
 				rec.ErrorType = "upstream_idle"
 			case r.Context().Err() != nil:
@@ -404,6 +488,10 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, prov *Provider, 
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
 			switch {
 			case errors.Is(err, errRetry):
+			case errors.Is(context.Cause(ctx), errCut):
+				rec.ErrorType = "revoked"
+				writeError(w, prov, http.StatusUnauthorized, errUnauthorized, "the gateway token was revoked")
+				rec.Status = http.StatusUnauthorized
 			case r.Context().Err() != nil:
 				rec.ErrorType = "client_closed"
 			case errors.Is(context.Cause(ctx), errIdle):

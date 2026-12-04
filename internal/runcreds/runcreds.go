@@ -34,6 +34,10 @@ const (
 	maxContainerIDLen  = 128
 )
 
+// DefaultCapTokens is a gateway token's cap when none is asked for, the workflow has no baseline
+// yet, and the Store sets none: tokens of every kind (cache reads included).
+const DefaultCapTokens int64 = 100_000_000
+
 // Refusals. None carries a token or a hash.
 var (
 	ErrInvalid         = errors.New("run credential not recognised")
@@ -50,6 +54,7 @@ var (
 	ErrStaleGeneration = errors.New("a newer container generation holds this run's credential")
 	ErrKilled          = errors.New("this container's credential was revoked; start a new generation")
 	ErrBadRequest      = errors.New("bad credential request")
+	ErrGatewayRevoked  = errors.New("the run's gateway access was revoked: no new gateway token")
 )
 
 // Owner is what a root credential belongs to: one workflow run or one Grimm session.
@@ -118,12 +123,14 @@ type MintRequest struct {
 }
 
 // GatewaySpec is what an igt_ may do: call these providers, use these secret-injection routes,
-// and spend up to BudgetUSD (nil: no budget set). TTL zero: until its root's hard expiry (derived)
-// or DefaultHostTTL (host-scoped).
+// and spend up to BudgetUSD (nil: no budget set) and CapTokens tokens through the gateway (zero:
+// the default, see MintGateway). TTL zero: until its root's hard expiry (derived) or
+// DefaultHostTTL (host-scoped).
 type GatewaySpec struct {
 	Providers []string
 	Routes    []string
 	BudgetUSD *float64
+	CapTokens int64
 	TTL       time.Duration
 }
 
@@ -136,13 +143,32 @@ type Gateway struct {
 	Providers       []string
 	Routes          []string
 	BudgetUSD       *float64
+	CapTokens       int64  // the most tokens its scope may use through the gateway
+	CapSource       string // requested, workflow_median or default
 	ExpiresAt       time.Time
 }
+
+// Cap sources: where a gateway token's cap came from.
+const (
+	CapRequested      = "requested"
+	CapWorkflowMedian = "workflow_median"
+	CapDefault        = "default"
+)
 
 // Store mints, checks and revokes run credentials, as the database owner.
 type Store struct {
 	DB  *pgxpool.Pool
 	Now func() time.Time // nil: time.Now
+	// DefaultCapTokens is a gateway token's cap when none is asked for and its workflow has no
+	// baseline (zero: the package's DefaultCapTokens).
+	DefaultCapTokens int64
+}
+
+func (s *Store) defaultCap() int64 {
+	if s.DefaultCapTokens > 0 {
+		return s.DefaultCapTokens
+	}
+	return DefaultCapTokens
 }
 
 // now is the time to the microsecond, as Postgres keeps it, so what Mint returns equals what is
@@ -426,7 +452,10 @@ func (s *Store) Run(ctx context.Context, every time.Duration, logf func(format s
 }
 
 // MintGateway derives an igt_ from the root presented with b. It is bound to the root's host,
-// expires no later than the root, and is revoked with it.
+// expires no later than the root, and is revoked with it. Its token cap covers the whole run: the
+// one asked for, else three times the median tokens of the workflow's succeeded runs (once it has
+// three: workflow_token_baselines), else the Store's default. A run whose gateway access was
+// revoked (RevokeRunGateway) gets none.
 func (s *Store) MintGateway(ctx context.Context, tok string, b Binding, spec GatewaySpec) (Secret, Gateway, error) {
 	spec, err := spec.clean()
 	if err != nil {
@@ -442,7 +471,28 @@ func (s *Store) MintGateway(ctx context.Context, tok string, b Binding, spec Gat
 		exp = now.Add(spec.TTL)
 	}
 	g := Gateway{AccountID: root.AccountID, RunCredentialID: root.ID, Host: root.Host,
-		Providers: spec.Providers, Routes: spec.Routes, BudgetUSD: spec.BudgetUSD, ExpiresAt: exp}
+		Providers: spec.Providers, Routes: spec.Routes, BudgetUSD: spec.BudgetUSD, ExpiresAt: exp,
+		CapTokens: spec.CapTokens, CapSource: CapRequested}
+	if root.Owner.RunID != "" {
+		var revoked bool
+		var baseline *int64
+		if err := s.DB.QueryRow(ctx, `SELECT
+				EXISTS (SELECT 1 FROM gateway_revocations WHERE run_id = $1::uuid),
+				(SELECT b.default_cap_tokens FROM workflow_runs r
+				   JOIN workflow_token_baselines b ON b.account_id = r.account_id AND b.workflow_id = r.workflow_id
+				  WHERE r.id = $1::uuid)`, root.Owner.RunID).Scan(&revoked, &baseline); err != nil {
+			return Secret{}, Gateway{}, err
+		}
+		if revoked {
+			return Secret{}, Gateway{}, ErrGatewayRevoked
+		}
+		if g.CapTokens == 0 && baseline != nil && *baseline > 0 {
+			g.CapTokens, g.CapSource = *baseline, CapWorkflowMedian
+		}
+	}
+	if g.CapTokens == 0 {
+		g.CapTokens, g.CapSource = s.defaultCap(), CapDefault
+	}
 	sec, err := s.insertGateway(ctx, &g, now, root.Owner.RunID, root.ContainerID)
 	if err != nil {
 		return Secret{}, Gateway{}, err
@@ -451,7 +501,8 @@ func (s *Store) MintGateway(ctx context.Context, tok string, b Binding, spec Gat
 }
 
 // MintHostGateway issues a host-scoped igt_ (no run): usable only from host, within its own
-// budget, until its expiry. It is the V1 canary's gateway bearer.
+// budget and token cap (the one asked for, else the Store's default), until its expiry. It is the
+// V1 canary's gateway bearer.
 func (s *Store) MintHostGateway(ctx context.Context, accountID int64, host string, spec GatewaySpec) (Secret, Gateway, error) {
 	spec, err := spec.clean()
 	if err != nil {
@@ -466,7 +517,10 @@ func (s *Store) MintHostGateway(ctx context.Context, accountID int64, host strin
 	}
 	now := s.now()
 	g := Gateway{AccountID: accountID, Host: host, Providers: spec.Providers, Routes: spec.Routes,
-		BudgetUSD: spec.BudgetUSD, ExpiresAt: now.Add(ttl)}
+		BudgetUSD: spec.BudgetUSD, ExpiresAt: now.Add(ttl), CapTokens: spec.CapTokens, CapSource: CapRequested}
+	if g.CapTokens == 0 {
+		g.CapTokens, g.CapSource = s.defaultCap(), CapDefault
+	}
 	sec, err := s.insertGateway(ctx, &g, now, "", "")
 	if err != nil {
 		return Secret{}, Gateway{}, err
@@ -487,14 +541,76 @@ func (s *Store) RevokeGateway(ctx context.Context, accountID int64, id string) e
 	return err
 }
 
+// RevokeRunGateway is the account's gateway kill switch for a run: every live gateway token of
+// the run is revoked (the gateway refuses new requests within a second or so, by NOTIFY
+// run_credential_revoked), the revocation is recorded in gateway_revocations, and no new gateway
+// token is minted for the run after it. hard also tells the gateway (NOTIFY cut:<id>, for every
+// gateway token the run ever had) to cut the run's streams in flight; otherwise they finish. It
+// returns how many live tokens it revoked. The run's root is untouched.
+func (s *Store) RevokeRunGateway(ctx context.Context, accountID int64, runID string, hard bool) (int, error) {
+	if !isUUID(runID) {
+		return 0, ErrNotFound
+	}
+	var n int
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		var found bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflow_runs WHERE id = $1::uuid AND account_id = $2)`,
+			runID, accountID).Scan(&found); err != nil {
+			return err
+		}
+		if !found {
+			return ErrNotFound
+		}
+		now := s.now()
+		rows, err := tx.Query(ctx, `UPDATE derived_credentials d SET revoked_at = $3, revoke_result = 'ok'
+			FROM run_credentials r
+			WHERE d.run_credential_id = r.id AND r.run_id = $1::uuid AND r.account_id = $2
+			  AND d.kind = 'gateway' AND d.revoked_at IS NULL
+			RETURNING d.id::text, d.host`, runID, accountID, now)
+		if err != nil {
+			return err
+		}
+		type revoked struct{ id, host string }
+		ids, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (revoked, error) {
+			var v revoked
+			return v, r.Scan(&v.id, &v.host)
+		})
+		if err != nil {
+			return err
+		}
+		n = len(ids)
+		for _, v := range ids {
+			if err := audit(ctx, tx, accountID, "revoke", runID, "", v.id, v.host, "", "", "gateway token: run gateway revoke"); err != nil {
+				return err
+			}
+		}
+		if hard {
+			if _, err := tx.Exec(ctx, `SELECT pg_notify('run_credential_revoked', 'cut:' || d.id::text)
+				FROM derived_credentials d JOIN run_credentials r ON r.id = d.run_credential_id
+				WHERE r.run_id = $1::uuid AND d.kind = 'gateway'`, runID); err != nil {
+				return err
+			}
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO gateway_revocations (account_id, run_id, hard, credentials, revoked_at)
+			VALUES ($1, $2::uuid, $3, $4, $5)`, accountID, runID, hard, n, now)
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
 func (s *Store) insertGateway(ctx context.Context, g *Gateway, now time.Time, runID, container string) (Secret, error) {
 	sec, hash := newToken(GatewayPrefix)
 	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		if err := tx.QueryRow(ctx, `INSERT INTO derived_credentials
-			(account_id, run_credential_id, kind, host, token_hash, delivery, providers, routes, budget_usd, minted_at, expires_at)
-			VALUES ($1, nullif($2, '')::uuid, 'gateway', $3, $4, 'exec_env', $5, $6, $7, $8, $9)
+			(account_id, run_credential_id, kind, host, token_hash, delivery, providers, routes, budget_usd, minted_at, expires_at,
+			 cap_tokens, cap_source)
+			VALUES ($1, nullif($2, '')::uuid, 'gateway', $3, $4, 'exec_env', $5, $6, $7, $8, $9, $10, $11)
 			RETURNING id::text`,
-			g.AccountID, g.RunCredentialID, g.Host, hash, g.Providers, g.Routes, g.BudgetUSD, now, g.ExpiresAt).Scan(&g.ID); err != nil {
+			g.AccountID, g.RunCredentialID, g.Host, hash, g.Providers, g.Routes, g.BudgetUSD, now, g.ExpiresAt,
+			g.CapTokens, g.CapSource).Scan(&g.ID); err != nil {
 			return err
 		}
 		return audit(ctx, tx, g.AccountID, "mint", runID, g.RunCredentialID, g.ID, g.Host, container, "exec_env", "gateway token")
@@ -513,7 +629,7 @@ func (spec GatewaySpec) clean() (GatewaySpec, error) {
 	if spec.Routes, err = names(spec.Routes); err != nil {
 		return spec, err
 	}
-	if len(spec.Providers)+len(spec.Routes) == 0 || spec.TTL < 0 || spec.BudgetUSD != nil && *spec.BudgetUSD < 0 {
+	if len(spec.Providers)+len(spec.Routes) == 0 || spec.TTL < 0 || spec.BudgetUSD != nil && *spec.BudgetUSD < 0 || spec.CapTokens < 0 {
 		return spec, ErrBadRequest
 	}
 	return spec, nil
