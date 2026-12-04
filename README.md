@@ -801,6 +801,23 @@ each CLI behaves behind it.
   `intelligence_not_configured` when the broker has no engine for it yet); git gets plain text and,
   with no token, a Basic challenge.
 
+### Runtime image (V2)
+
+`Dockerfile.runner` builds `intelligence-runtime`, the image V2 run containers will start from
+(`deploy/runtime/README.md`). It is built from the devbox rootfs's pins (`deploy/devbox/versions.env`),
+so both run the same CLIs; it holds no credentials, only placeholder logins that its entrypoint
+(`intelligence-runtime-env`) fills with the run's `igt_` token and gateway as the Agent API gateway
+section above describes; and it trusts the gateway's interception CA. `deploy/runtime/build`
+builds it, runs the devbox secret scan on it, and captures its **provider model catalog** by
+running its own Paseo daemon with no login and no network. With `RUNTIME_PUSH=1` it pushes it to a
+private GHCR package (`ghcr.io/zachlatta/intelligence-runtime`), and `intelligence runtime-image
+publish` records it in `runtime_images` by registry digest, with its pins, the CA's sha256 and the
+catalog in the `hosts.providers` shape. `runtime_image_models` reads that catalog with
+`provider_models`' columns, by `digest`, so a run's models become a property of its image rather
+than of a host's daemon. Claude Code and Codex list their models offline; Antigravity's list comes
+from its backend, so it is recorded unavailable. Nothing runs the image yet: V1 hosts, sandboxes
+and devboxes are unchanged.
+
 ### Hosts that come and go
 
 A laptop sleeps, closes its lid and leaves the network. Mark such a host as one that comes and
@@ -3695,6 +3712,11 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   how it goes (`devbox_state`, `devbox_error`), and the Grimm stream's `devbox_proposals` event
   carries it to the card. A Create that fails marks the box `failed` and removes its ephemeral
   `hosts` and `host_keys` rows.
+- `POST /api/runtime-images` (the build's manifest.json): host key only, from a permanent host
+  named in `RUNTIME_IMAGE_PUBLISHERS` (else 403). Records a pushed runtime image and its catalog in
+  `runtime_images` (Runtime image (V2)): 201 `{"digest", "ref", "version", "created": true}`, 200
+  for the same manifest again, 400 for one that cannot be published (says why), 409 for another
+  manifest under a published digest.
 - `POST /api/workflow-proposals/approve-batch` `{"ids": [...]}`: **Approve all** for up to 10
   pending proposals (browser session only; per-proposal `results`; see Proposed workflow mutations).
 - `GET /api/grimm/sessions/{id}/stream` and `GET .../workers/{name}/stream`: server-sent events
@@ -4350,6 +4372,8 @@ Server:
 - `HOST_MONITORING_ORDER`: optional; comma-separated host names to list first on Host monitoring
   (`/resources`), in that order (for example `host-a,host-b,host-c`). Remaining hosts follow by
   name. Unset, all hosts are listed by name.
+- `RUNTIME_IMAGE_PUBLISHERS`: optional (V2); comma-separated permanent hosts that may publish
+  runtime images (`intelligence runtime-image publish`, Runtime image (V2)). Unset, none may.
 - `ASSEMBLYAI_API_KEY`: optional; turns on dictation everywhere a task or agent work starts (the
   pages `/dictation.js` lists). Unset, there is none.
 - `DICTATION_KEYTERMS`: optional; comma-separated extra words (host names, people, products) for

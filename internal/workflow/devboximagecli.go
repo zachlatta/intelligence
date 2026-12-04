@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -235,6 +236,12 @@ func (a imageAPI) activate(ctx context.Context, version string) (devboxImageActi
 }
 
 func (a imageAPI) post(ctx context.Context, path string, body []byte, want int, out any) error {
+	return a.postStatus(ctx, path, body, []int{want}, out)
+}
+
+// postStatus posts body with the host key and decodes the answer into out if its status is one
+// of want.
+func (a imageAPI) postStatus(ctx context.Context, path string, body []byte, want []int, out any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.server+path, bytes.NewReader(body))
 	if err != nil {
 		return err
@@ -250,7 +257,7 @@ func (a imageAPI) post(ctx context.Context, path string, body []byte, want int, 
 	if err != nil {
 		return err
 	}
-	if res.StatusCode != want {
+	if !slices.Contains(want, res.StatusCode) {
 		return fmt.Errorf("%s: %s", res.Status, strings.TrimSpace(string(msg)))
 	}
 	return json.Unmarshal(msg, out)

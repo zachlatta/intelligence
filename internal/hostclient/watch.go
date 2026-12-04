@@ -641,3 +641,13 @@ func (w *Watcher) enrichProjects(ctx context.Context, raw []paseo.Project) []Pro
 	}
 	return out
 }
+
+// CatalogProvider is the provider a daemon's catalog entry describes, as the host reports it in
+// hosts.providers (models with Antigravity's flat thinking models added), and available when the
+// daemon says it is ready and enabled. The V2 runtime image's build-time catalog is made of these.
+func CatalogProvider(e paseo.ProviderEntry) Provider {
+	ready := e.Status == "ready" && (e.Enabled == nil || *e.Enabled)
+	pr := withCatalog(Provider{Name: e.Provider, Available: ready, Error: e.Error}, e)
+	pr.Models = withFlatModels(pr.Name, withBaseModels(pr.Name, pr.Models))
+	return pr
+}

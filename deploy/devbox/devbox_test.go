@@ -334,6 +334,37 @@ func TestScanSecrets(t *testing.T) {
 	}
 }
 
+// TestScanSecretsPlaceholders: the runtime image (deploy/runtime) carries placeholder CLI logins
+// in its run user's home. With SCAN_ALLOW_PLACEHOLDERS=1 a secret-only path may hold one: a small
+// file naming the placeholder with no token-like string besides it. Without it, or with anything
+// that looks like a credential, it is still a finding.
+func TestScanSecretsPlaceholders(t *testing.T) {
+	t.Parallel()
+	need(t, "python3")
+	agy := "home/runner/.gemini/antigravity-cli/antigravity-oauth-token"
+	placeholder := `{"token":{"access_token":"intelligence-runtime-placeholder","token_type":"Bearer","refresh_token":"intelligence-runtime-placeholder","expiry":"1970-01-01T00:00:00Z","expires_in":0},"auth_method":"consumer","id_token_email":"someone@example.com"}`
+	scanWith := func(env []string, body string) (string, int) {
+		p := filepath.Join(t.TempDir(), "rootfs.tar")
+		writeTar(t, p, []tarEntry{{name: "etc/machine-id", body: ""}, {name: agy, body: body}})
+		out, errOut, code := run(t, env, "", "python3", "image/scan-secrets", p)
+		return out + errOut, code
+	}
+	allow := []string{"SCAN_ALLOW_PLACEHOLDERS=1"}
+	if out, code := scanWith(allow, placeholder); code != 0 {
+		t.Fatalf("placeholder login flagged (exit %d):\n%s", code, out)
+	}
+	if out, code := scanWith(nil, placeholder); code != 1 || !strings.Contains(out, agy) {
+		t.Errorf("placeholder login without SCAN_ALLOW_PLACEHOLDERS: exit %d:\n%s", code, out)
+	}
+	real := strings.Replace(placeholder, `"refresh_token":"intelligence-runtime-placeholder"`, `"refresh_token":"1//0`+strings.Repeat("Ab3", 20)+`"`, 1)
+	if out, code := scanWith(allow, real); code != 1 || !strings.Contains(out, agy) {
+		t.Errorf("a real-looking refresh token beside the placeholder: exit %d:\n%s", code, out)
+	}
+	if out, code := scanWith(allow, `{"access_token":"ya29.`+strings.Repeat("a", 30)+`"}`); code != 1 {
+		t.Errorf("a token without the placeholder: exit %d:\n%s", code, out)
+	}
+}
+
 // The image carries this repository as a checkout in the devbox user's home (image/build's
 // mirror), so scan-secrets reads every file of it. A test fixture shaped like a real token (a
 // tskey-auth-... or ghp_... literal) fails the image build long after the commit lands; this finds

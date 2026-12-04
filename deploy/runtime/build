@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# Build the intelligence-runtime image (Dockerfile.runner), check it, capture its provider model
+# catalog and write its manifest:
+#
+#   <out>/intelligence-runtime-<version>.manifest.json   pins, inputs, gateway CA, digest, catalog
+#
+# Run from a checkout on a Linux amd64 host with Docker, Go, git and python3 (README.md). Pins come
+# from deploy/devbox/versions.env, the devbox rootfs's own; agy (no public pinned download) is
+# taken from this host's PATH, or RUNTIME_AGY, and its sha256 is recorded.
+#
+# Environment:
+#   RUNTIME_VERSIONS    the pinned inputs (default: deploy/devbox/versions.env); another file names
+#                       itself in the version (-v<hash of its pins>), as the devbox build does
+#   RUNTIME_GATEWAY_CA  PEM file with the gateway's interception CA certificate (no key); the
+#                       image trusts it. Unset builds an image without one, which the server refuses
+#                       to publish
+#   RUNTIME_REGISTRY    the repository pushed to (default: ghcr.io/zachlatta/intelligence-runtime,
+#                       a private GHCR package)
+#   RUNTIME_PUSH=1      push the image (after `docker login ghcr.io` with a token that can write
+#                       packages) and record the registry's manifest digest; without it the
+#                       manifest records the local image id and pushed=false
+#   RUNTIME_OUT         output directory (default: .factory-scratch/runtime/out in the checkout)
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(git -C "$here" rev-parse --show-toplevel)
+versions_file=${RUNTIME_VERSIONS:-$repo/deploy/devbox/versions.env}
+# shellcheck source=deploy/devbox/versions.env
+. "$versions_file"
+registry=${RUNTIME_REGISTRY:-ghcr.io/zachlatta/intelligence-runtime}
+
+for c in docker go git python3 sha256sum; do
+  command -v "$c" >/dev/null || { echo "build: $c is required" >&2; exit 1; }
+done
+
+commit=$(git -C "$repo" rev-parse HEAD)
+short=${commit:0:12}
+dirty=""
+if [ -n "$(git -C "$repo" status --porcelain -- Dockerfile.runner deploy/runtime deploy/devbox/versions.env cmd internal go.mod go.sum)" ]; then
+  dirty="-dirty"
+fi
+pins=""
+if [ "$versions_file" != "$repo/deploy/devbox/versions.env" ]; then
+  pins="-v$(grep -v '^#' "$versions_file" | sha256sum | cut -c1-8)"
+fi
+version="${APT_SNAPSHOT%%T*}-${short}${dirty}${pins}"
+scratch="$repo/.factory-scratch/runtime"
+out=${RUNTIME_OUT:-$scratch/out}
+ctx="$scratch/context"
+mkdir -p "$out" "$scratch"
+
+echo "build: intelligence-runtime $version"
+rm -rf "$ctx"
+mkdir -p "$ctx/inputs"
+cp "$repo/Dockerfile.runner" "$ctx/Dockerfile"
+cp "$versions_file" "$ctx/versions.env"
+cp -a "$here/rootfs" "$ctx/rootfs"
+
+# The intelligence binary is not baked (hosts bind-mount their own); this build uses one to check
+# the CA, capture the catalog and write the manifest.
+bin="$scratch/intelligence"
+(cd "$repo" && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.buildCommit=$commit" \
+  -o "$bin" ./cmd/intelligence)
+
+src=${RUNTIME_AGY:-$(command -v agy || true)}
+[ -n "$src" ] && [ -f "$src" ] || { echo "build: no agy binary (set RUNTIME_AGY)" >&2; exit 1; }
+install -m 755 "$(readlink -f "$src")" "$ctx/inputs/agy"
+(cd "$ctx/inputs" && sha256sum agy > inputs.sha256)
+
+: > "$ctx/gateway-ca.crt"
+if [ -n "${RUNTIME_GATEWAY_CA:-}" ]; then
+  "$bin" runtime-image check-ca "$RUNTIME_GATEWAY_CA"
+  cp "$RUNTIME_GATEWAY_CA" "$ctx/gateway-ca.crt"
+else
+  echo "build: RUNTIME_GATEWAY_CA is not set: the image trusts no gateway CA and cannot be published" >&2
+fi
+
+tag="intelligence-runtime:${version}"
+docker build --provenance=false --platform linux/amd64 --build-arg "BASE_IMAGE=$BASE_IMAGE" -t "$tag" "$ctx"
+
+# No secrets: the exported filesystem passes the devbox scan, where the CLI login files may only be
+# the image's placeholders.
+raw="$scratch/runtime-export.tar"
+cid=$(docker create "$tag" true)
+trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+docker export -o "$raw" "$cid"
+SCAN_ALLOW_PLACEHOLDERS=1 DEVBOX_USER=runner python3 "$repo/deploy/devbox/image/scan-secrets" "$raw"
+rm -f "$raw"
+
+# The CLIs run, at the pinned versions.
+docker run --rm --network none "$tag" sh -c 'claude --version; codex --version; paseo --version; agy --version' \
+  > "$scratch/versions.txt" 2>&1 || { cat "$scratch/versions.txt" >&2; echo "build: a CLI does not run" >&2; exit 1; }
+for want in "$CLAUDE_VERSION" "$CODEX_VERSION" "$PASEO_VERSION"; do
+  grep -qF "$want" "$scratch/versions.txt" || { cat "$scratch/versions.txt" >&2; echo "build: no $want in the CLIs' versions" >&2; exit 1; }
+done
+
+# The provider catalog: what the image's own Paseo daemon lists, with no logins and no network.
+catalog="$scratch/catalog.json"
+rm -f "$catalog"
+docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp/home \
+  -v "$bin:/usr/local/bin/intelligence:ro" -v "$scratch:/out" "$tag" \
+  intelligence runtime-image catalog -start-paseo -o /out/catalog.json
+
+digest=$(docker image inspect --format '{{.Id}}' "$tag")
+pushed=false
+ref="$tag"
+if [ "${RUNTIME_PUSH:-}" = 1 ]; then
+  docker tag "$tag" "$registry:$version"
+  docker push "$registry:$version"
+  ref=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$tag" | grep -F "$registry@" | head -n 1)
+  [ -n "$ref" ] || { echo "build: no registry digest for $registry after the push" >&2; exit 1; }
+  digest=${ref#*@}
+  pushed=true
+fi
+
+manifest="$out/intelligence-runtime-$version.manifest.json"
+ca_args=()
+if [ -s "$ctx/gateway-ca.crt" ]; then
+  ca_args=(-ca "$ctx/gateway-ca.crt")
+fi
+"$bin" runtime-image manifest -version "$version" -image "$registry" -digest "$digest" -pushed="$pushed" \
+  -commit "$commit$dirty" -versions "$ctx/versions.env" -inputs "$ctx/inputs/inputs.sha256" \
+  -catalog "$catalog" "${ca_args[@]}" -o "$manifest"
+echo "build: $ref"
+echo "build: digest $digest"
+echo "build: $manifest"

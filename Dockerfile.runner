@@ -1,0 +1,103 @@
+# intelligence-runtime: the V2 run container image (V2 roadmap T2.1, the successor to
+# Dockerfile.sandbox). deploy/runtime/build builds it from a small context it assembles, captures
+# its provider model catalog and writes a manifest keyed by the image digest; see
+# deploy/runtime/README.md. Its pins are deploy/devbox/versions.env, the same file the devbox
+# rootfs builds from, copied into the image as /usr/share/intelligence-runtime/versions.env.
+#
+# No credentials: the agent CLIs' login files are placeholders, rendered per run by
+# intelligence-runtime-env from the run's gateway token. The gateway's interception CA certificate
+# (never its key) is in the system trust store when the build is given one.
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+
+ENV DEBIAN_FRONTEND=noninteractive
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+COPY versions.env /usr/share/intelligence-runtime/versions.env
+
+# Packages from the fixed archive snapshot. The snapshot server is HTTPS-only and the base image
+# has no CA bundle yet, so the first fetch (ca-certificates itself) skips TLS peer checks; apt still
+# verifies the archive's signed InRelease and every package's hash.
+RUN . /usr/share/intelligence-runtime/versions.env \
+ && rm -f /etc/apt/apt.conf.d/docker-clean \
+ && printf 'APT::Snapshot "%s";\n' "$APT_SNAPSHOT" > /etc/apt/apt.conf.d/50runtime-snapshot \
+ && printf 'APT::Install-Recommends "false";\nAPT::Install-Suggests "false";\n' > /etc/apt/apt.conf.d/50runtime-norecommends \
+ && apt-get -o Acquire::https::Verify-Peer=false update \
+ && apt-get -o Acquire::https::Verify-Peer=false install -y ca-certificates \
+ && apt-get update \
+ && apt-get install -y \
+      curl git git-lfs gh openssh-client build-essential pkg-config jq ripgrep unzip zstd xz-utils \
+      file procps less locales tzdata python3 python3-venv poppler-utils postgresql-client \
+ && locale-gen en_US.UTF-8 \
+ && apt-get clean && rm -rf /var/lib/apt/lists/* /var/cache/apt/*.bin
+
+# Language toolchains and agent CLIs, from upstream release artifacts checked against the pins.
+# The CLIs are baked and pinned so a run is reproducible; none updates itself (env below).
+RUN . /usr/share/intelligence-runtime/versions.env \
+ && cd /tmp \
+ && curl -fsSLo go.tgz "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
+ && echo "$GO_SHA256  go.tgz" | sha256sum -c - && tar -C /usr/local -xzf go.tgz \
+ && ln -s /usr/local/go/bin/go /usr/local/go/bin/gofmt /usr/local/bin/ \
+ && curl -fsSLo node.txz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" \
+ && echo "$NODE_SHA256  node.txz" | sha256sum -c - \
+ && tar -C /usr/local --strip-components=1 --no-same-owner -xJf node.txz --exclude='*/CHANGELOG.md' --exclude='*/README.md' --exclude='*/LICENSE' \
+ && curl -fsSLo bun.zip "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-x64.zip" \
+ && echo "$BUN_SHA256  bun.zip" | sha256sum -c - && unzip -q bun.zip \
+ && install -m 755 bun-linux-x64/bun /usr/local/bin/bun && ln -s bun /usr/local/bin/bunx \
+ && curl -fsSLo uv.tgz "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz" \
+ && echo "$UV_SHA256  uv.tgz" | sha256sum -c - && tar -xzf uv.tgz \
+ && install -m 755 uv-x86_64-unknown-linux-gnu/uv uv-x86_64-unknown-linux-gnu/uvx /usr/local/bin/ \
+ && curl -fsSLo claude "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/${CLAUDE_VERSION}/linux-x64/claude" \
+ && echo "$CLAUDE_SHA256  claude" | sha256sum -c - && install -m 755 claude /usr/local/bin/claude \
+ && npm install -g --no-fund --no-audit --before="$NPM_BEFORE" \
+      "@openai/codex@${CODEX_VERSION}" "@getpaseo/cli@${PASEO_VERSION}" \
+ && rm -rf /tmp/* /root/.npm
+
+# agy has no public pinned download: the build copies it from the build host and checks it
+# against inputs.sha256, which the manifest records. pdw is not baked (it comes with the tools
+# volume), and neither is intelligence (the host bind-mounts its own verified binary).
+COPY inputs/ /tmp/inputs/
+RUN cd /tmp/inputs && sha256sum -c inputs.sha256 \
+ && install -m 755 agy /usr/local/bin/agy \
+ && cp inputs.sha256 /usr/share/intelligence-runtime/inputs.sha256 \
+ && rm -rf /tmp/inputs
+
+# The gateway's interception CA (certificate only), into the system bundle every client reads:
+# SSL_CERT_FILE for codex, agy and git, NODE_EXTRA_CA_CERTS for claude and Node. An empty file
+# means the build was given none.
+COPY gateway-ca.crt /tmp/gateway-ca.crt
+RUN if [ -s /tmp/gateway-ca.crt ]; then \
+      install -m 644 /tmp/gateway-ca.crt /usr/local/share/ca-certificates/intelligence-gateway-ca.crt; \
+    fi \
+ && update-ca-certificates \
+ && rm -f /tmp/gateway-ca.crt
+
+# The run user, at uid 1000 as `docker run --user 1000:1000` starts it (the base image's ubuntu
+# user is removed first), and the placeholder logins and config templates.
+COPY rootfs/ /
+RUN userdel -r ubuntu 2>/dev/null || true \
+ && useradd -m -u 1000 -U -s /bin/bash runner \
+ && passwd -l runner \
+ && chmod 755 /usr/local/bin/intelligence-runtime-env \
+ && HOME=/home/runner INTELLIGENCE_RUNTIME_PLACEHOLDERS=1 /usr/local/bin/intelligence-runtime-env true \
+ && chown -R 1000:1000 /home/runner \
+ && : > /etc/machine-id \
+ && rm -rf /root/.cache /root/.npm /tmp/* /var/tmp/* \
+ && find /var/log -type f -delete
+
+# Nothing nonessential, no updaters (Codex's update check is off in its config.toml; agy's update
+# check fails closed behind the egress firewall). NO_PROXY keeps Codex's local MCP traffic local.
+ENV LANG=en_US.UTF-8 \
+    DISABLE_AUTOUPDATER=1 \
+    DISABLE_TELEMETRY=1 \
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
+    NO_PROXY=localhost,127.0.0.1,::1 \
+    no_proxy=localhost,127.0.0.1,::1 \
+    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+    NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt \
+    PATH=/opt/intelligence/tools/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+USER 1000:1000
+WORKDIR /home/runner
+ENTRYPOINT ["/usr/local/bin/intelligence-runtime-env"]
+CMD ["sleep", "infinity"]

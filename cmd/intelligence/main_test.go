@@ -856,3 +856,17 @@ func TestHostConfigGateway(t *testing.T) {
 		}
 	}
 }
+
+func TestServerConfigParsesRuntimeImagePublishers(t *testing.T) {
+	c, err := serverConfig(env(map[string]string{
+		"DATABASE_URL":             "postgres://app:p@db/app",
+		"READONLY_DATABASE_URL":    "postgres://ro:p@db/app",
+		"RUNTIME_IMAGE_PUBLISHERS": " builder-1 , , builder-2 ",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(c.RuntimeImagePublishers, []string{"builder-1", "builder-2"}) {
+		t.Errorf("RuntimeImagePublishers = %v", c.RuntimeImagePublishers)
+	}
+}

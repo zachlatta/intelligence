@@ -5,6 +5,7 @@
 //	intelligence probe      run as root on a Linux host: the eBPF probe that charges each agent's CPU and OOM kills
 //	intelligence workflow   move a workflow run, from its agents on a host (intelligence workflow -h)
 //	intelligence broker     enroll a subscription login for devboxes to lease, or wipe a devbox's leased credentials
+//	intelligence runtime-image build, check and publish the V2 run container image (deploy/runtime)
 //	intelligence vapid-keys generate a VAPID key pair and print VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY and VAPID_SUBJECT
 //	intelligence version    print this binary's version
 package main
@@ -95,6 +96,8 @@ func main() {
 	case "devbox-image":
 		// uploads take minutes: no client timeout, the context bounds them
 		os.Exit(workflow.DevboxImageCLI(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr, http.DefaultClient))
+	case "runtime-image":
+		os.Exit(workflow.RuntimeImageCLI(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr, http.DefaultClient))
 	case "sandbox":
 		os.Exit(sandbox.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr))
 	case "secret":
@@ -200,14 +203,18 @@ type serverSettings struct {
 	// INTELLIGENCE_GATEWAY_DEFAULT_CAP_TOKENS (V2): a gateway token's token cap when none is asked
 	// for and its workflow has no baseline yet; unset: runcreds.DefaultCapTokens.
 	GatewayDefaultCapTokens int64
+	// RUNTIME_IMAGE_PUBLISHERS (V2): comma-separated permanent hosts that may publish runtime images
+	// (intelligence runtime-image publish); unset: none may.
+	RuntimeImagePublishers []string
 }
 
 func serverConfig(getenv func(string) string) (serverSettings, error) {
 	getenv = withDevboxNames(getenv)
 	c := serverSettings{DatabaseURL: getenv("DATABASE_URL"), ReadonlyURL: getenv("READONLY_DATABASE_URL"), BinDir: getenv("HOST_BINARIES"),
 		AssemblyAIKey: getenv("ASSEMBLYAI_API_KEY"), DictationKeyterms: parseHostOrder(getenv("DICTATION_KEYTERMS")),
-		GrimmHost:           getenv("GRIMM_DEFAULT_HOST"),
-		HostMonitoringOrder: parseHostOrder(getenv("HOST_MONITORING_ORDER"))}
+		GrimmHost:              getenv("GRIMM_DEFAULT_HOST"),
+		HostMonitoringOrder:    parseHostOrder(getenv("HOST_MONITORING_ORDER")),
+		RuntimeImagePublishers: parseHostOrder(getenv("RUNTIME_IMAGE_PUBLISHERS"))}
 	if c.BinDir == "" {
 		c.BinDir = "/usr/local/share/intelligence/host"
 	}
@@ -586,7 +593,7 @@ func serve(ctx context.Context) error {
 			DevboxReconciler: c.DevboxReconciler, DevboxDetector: c.DevboxDetector,
 			DevboxGitToken: c.DevboxGitToken, DevboxGitUserName: c.DevboxGitUserName,
 			DevboxGitUserEmail: c.DevboxGitUserEmail, DevboxTailnetDomain: c.DevboxTailnetDomain, DevboxPDW: c.DevboxPDW,
-			GatewayDefaultCapTokens: c.GatewayDefaultCapTokens}),
+			GatewayDefaultCapTokens: c.GatewayDefaultCapTokens, RuntimeImagePublishers: c.RuntimeImagePublishers}),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go pruneHosts(ctx, fleet.New(owner))

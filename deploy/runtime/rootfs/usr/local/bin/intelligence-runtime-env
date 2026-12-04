@@ -1,0 +1,107 @@
+#!/bin/sh
+# intelligence-runtime-env [command [args...]]
+#
+# The intelligence-runtime image's entrypoint: points the agent CLIs at the Intelligence gateway
+# for this run, then runs the command (default: a shell). The CLIs never hold a provider login: the
+# gateway swaps the run's gateway token for the real credential (README, Agent API gateway).
+#
+# Environment:
+#   INTELLIGENCE_GATEWAY_URL     the gateway's provider routes, e.g. https://gateway.example:8443
+#   INTELLIGENCE_GATEWAY_PROXY   its CONNECT proxy, host:port (optional; agy's hard-coded Google
+#                                hosts and other egress go through it)
+#   INTELLIGENCE_RUN_TOKEN       the run's igt_ gateway token
+#   INTELLIGENCE_RUN_TOKEN_EXPIRES_AT  when the token expires, in Unix seconds (default: 8 hours
+#                                from now); the placeholder logins expire then, so neither CLI
+#                                refreshes before it
+#   INTELLIGENCE_RUNTIME_PLACEHOLDERS=1  write the image's placeholder logins instead (image build)
+#
+# With neither the gateway URL nor the token set, nothing is written and the command runs as is.
+# Otherwise it writes, in $HOME, placeholder logins whose access token is the run token:
+#   .claude/.credentials.json   Claude Code's OAuth shape, so it keeps its plan behaviour
+#   .gemini/antigravity-cli/antigravity-oauth-token   agy's login
+#   .codex/config.toml          a custom model provider at the gateway, token from the environment
+# and exports ANTHROPIC_BASE_URL (Claude Code), CLOUD_CODE_URL (agy), INTELLIGENCE_RUN_TOKEN (Codex)
+# and, with a proxy, HTTPS_PROXY. Only POSIX sh, printf and date: it also runs under BusyBox.
+set -eu
+
+placeholder=intelligence-runtime-placeholder
+placeholder_gateway=http://gateway.invalid
+
+die() {
+	printf 'intelligence-runtime-env: %s\n' "$*" >&2
+	exit 2
+}
+
+# safe <name> <value> <allowed characters>: values go into TOML and JSON unquoted by any escaping
+safe() {
+	case $2 in
+	'' | *[!$3]*) die "$1 has characters outside [$3]" ;;
+	esac
+}
+
+# put <file> <content>: written whole, readable by the run user only
+put() {
+	printf '%s\n' "$2" >"$1.tmp"
+	mv "$1.tmp" "$1"
+}
+
+write_logins() { # write_logins <gateway url> <token> <expiry, Unix seconds> <expiry, RFC 3339>
+	umask 077
+	mkdir -p "$HOME/.claude" "$HOME/.codex" "$HOME/.gemini/antigravity-cli"
+	put "$HOME/.claude/.credentials.json" \
+		"{\"claudeAiOauth\":{\"accessToken\":\"$2\",\"refreshToken\":\"$placeholder\",\"expiresAt\":${3}000,\"scopes\":[\"user:inference\",\"user:profile\"],\"subscriptionType\":\"max\",\"rateLimitTier\":\"default_claude_max_20x\"}}"
+	put "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" \
+		"{\"token\":{\"access_token\":\"$2\",\"token_type\":\"Bearer\",\"refresh_token\":\"$placeholder\",\"expiry\":\"$4\"},\"auth_method\":\"consumer\",\"id_token_email\":\"someone@example.com\"}"
+	put "$HOME/.codex/config.toml" "# Written by intelligence-runtime-env: Codex talks only to the Intelligence gateway, which
+# holds the ChatGPT login. Its bearer is the run token in the environment; no auth.json.
+model_provider = \"intelligence\"
+check_for_update_on_startup = false
+
+[model_providers.intelligence]
+name = \"Intelligence gateway\"
+base_url = \"$1/openai/backend-api/codex\"
+wire_api = \"responses\"
+env_key = \"INTELLIGENCE_RUN_TOKEN\""
+}
+
+[ -n "${HOME:-}" ] || die "HOME is not set"
+
+if [ "${INTELLIGENCE_RUNTIME_PLACEHOLDERS:-}" = 1 ]; then
+	write_logins "$placeholder_gateway" "$placeholder" 0 1970-01-01T00:00:00Z
+elif [ -n "${INTELLIGENCE_GATEWAY_URL:-}${INTELLIGENCE_RUN_TOKEN:-}" ]; then
+	gw=${INTELLIGENCE_GATEWAY_URL:-}
+	tok=${INTELLIGENCE_RUN_TOKEN:-}
+	[ -n "$gw" ] || die "INTELLIGENCE_RUN_TOKEN is set without INTELLIGENCE_GATEWAY_URL"
+	[ -n "$tok" ] || die "INTELLIGENCE_GATEWAY_URL is set without INTELLIGENCE_RUN_TOKEN"
+	gw=${gw%/}
+	case $gw in
+	http://?* | https://?*) ;;
+	*) die "INTELLIGENCE_GATEWAY_URL must be an http or https URL" ;;
+	esac
+	safe INTELLIGENCE_GATEWAY_URL "$gw" 'A-Za-z0-9._:/-'
+	case $tok in
+	igt_?*) ;;
+	*) die "INTELLIGENCE_RUN_TOKEN is not a gateway token (igt_...)" ;;
+	esac
+	safe INTELLIGENCE_RUN_TOKEN "$tok" 'A-Za-z0-9_-'
+	exp=${INTELLIGENCE_RUN_TOKEN_EXPIRES_AT:-$(($(date +%s) + 28800))}
+	safe INTELLIGENCE_RUN_TOKEN_EXPIRES_AT "$exp" '0-9'
+	proxy=${INTELLIGENCE_GATEWAY_PROXY:-}
+	[ -z "$proxy" ] || safe INTELLIGENCE_GATEWAY_PROXY "$proxy" 'A-Za-z0-9.:_-'
+	# GNU and BusyBox date both read @<Unix seconds>
+	expiry=$(date -u -d "@$exp" +%Y-%m-%dT%H:%M:%SZ) || die "INTELLIGENCE_RUN_TOKEN_EXPIRES_AT is not a time"
+	write_logins "$gw" "$tok" "$exp" "$expiry"
+	ANTHROPIC_BASE_URL=$gw/anthropic
+	CLOUD_CODE_URL=$gw/google
+	export ANTHROPIC_BASE_URL CLOUD_CODE_URL INTELLIGENCE_RUN_TOKEN
+	if [ -n "$proxy" ]; then
+		HTTPS_PROXY=http://run:$tok@$proxy
+		https_proxy=$HTTPS_PROXY
+		HTTP_PROXY=$HTTPS_PROXY
+		http_proxy=$HTTPS_PROXY
+		export HTTPS_PROXY https_proxy HTTP_PROXY http_proxy
+	fi
+fi
+
+[ "$#" -gt 0 ] || set -- /bin/bash
+exec "$@"

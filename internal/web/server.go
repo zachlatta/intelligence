@@ -120,6 +120,9 @@ type Config struct {
 	// GatewayDefaultCapTokens is a V2 gateway token's token cap when none is asked for and its
 	// workflow has no baseline yet (zero: runcreds.DefaultCapTokens).
 	GatewayDefaultCapTokens int64
+	// RuntimeImagePublishers are the permanent hosts that may publish V2 runtime images
+	// (RUNTIME_IMAGE_PUBLISHERS, POST /api/runtime-images); none: nobody may.
+	RuntimeImagePublishers []string
 }
 
 type app struct {
@@ -547,6 +550,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	})
 	a.grimmRoutes(mux)
 	a.devboxRoutes(mux)
+	a.runtimeImageRoutes(mux)
 	mux.HandleFunc("GET /{$}", a.page(func(v viewer) http.HandlerFunc { return a.grimmPage(v) }))
 	// every request is timed (http_requests)
 	served := timed(cfg.Timing, time.Now, mux)
