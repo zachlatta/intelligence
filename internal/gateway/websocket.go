@@ -569,8 +569,7 @@ func (s *wsSession) run(clientR, upstreamR io.Reader) {
 	idle := s.p.idleTimeout()
 	var timerMu sync.Mutex
 	var timer *time.Timer
-	var check func()
-	check = func() {
+	check := func() {
 		since := time.Since(time.Unix(0, s.last.Load()))
 		if since >= idle {
 			s.cut("idle")
@@ -825,8 +824,27 @@ func (a *wsAccount) handle(m wsMsg) {
 		}
 		return
 	}
-	if a.cur == nil || (a.curDone && head.Type == "response.created") {
-		// The server started a response the reader did not see asked for.
+	if head.Type == "codex.rate_limits" {
+		// Sent before each response: the login's quota, kept for this response and the next.
+		if q := codexRateLimitQuota(data); q != nil {
+			a.quota = q
+			if a.cur != nil && !a.curDone {
+				a.cur.Quota = q
+			}
+		}
+		if a.cur == nil || a.curDone {
+			return
+		}
+	}
+	if a.cur == nil || a.curDone {
+		if !strings.HasPrefix(head.Type, "response.") && head.Type != "error" {
+			return // not part of a response (codex.response.metadata, ...)
+		}
+		// The server started a response the reader did not see asked for (its client side
+		// could not be read), or speaks of one after it ended.
+		if a.curDone && head.Type != "response.created" {
+			return
+		}
 		a.emit(a.up.Load())
 		a.begin(m.at)
 	}
@@ -836,10 +854,6 @@ func (a *wsAccount) handle(m wsMsg) {
 	}
 	switch head.Type {
 	case "codex.rate_limits":
-		if q := codexRateLimitQuota(data); q != nil {
-			a.quota = q
-			a.cur.Quota = q
-		}
 	case "error":
 		// The server refused or ended the response (a WebSocket's error status): it is over.
 		a.cur.ErrorType = "upstream_error"
@@ -849,7 +863,7 @@ func (a *wsAccount) handle(m wsMsg) {
 		a.complete(m.at)
 	default:
 		a.parser.event(head.Type, data)
-		if c, ok := a.parser.(completer); ok && c.complete() && !a.curDone {
+		if c, ok := a.parser.(completer); ok && c.complete() {
 			a.complete(m.at)
 		}
 	}

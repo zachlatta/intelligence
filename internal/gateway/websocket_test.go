@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -717,5 +718,40 @@ func TestDrainWaitsForWebSocketSessions(t *testing.T) {
 	}
 	if err := h.proxy.Drain(context.Background()); err != nil {
 		t.Fatalf("drain with no sessions: %v", err)
+	}
+}
+
+// The reader's responses: frames outside a response (rate limits, metadata) make no row, an
+// error frame ends its response, and a response the session cuts is recorded with the cause.
+func TestWebSocketAccountingBoundaries(t *testing.T) {
+	t.Parallel()
+	rec := &memRecorder{}
+	p := &Proxy{Recorder: rec, Logf: func(string, ...any) {}}
+	var up, down atomic.Int64
+	t0 := time.Unix(1796351494, 0)
+	a := &wsAccount{p: p, prov: OpenAI(nil), base: Record{AccountID: 1, Provider: "codex", Status: 101, Path: "/backend-api/codex/responses"},
+		sessionStart: t0, up: &up, down: &down, ch: make(chan wsMsg, 16), done: make(chan struct{})}
+	a.inflaters[0], a.inflaters[1] = &wsInflater{}, &wsInflater{}
+	go a.run()
+	at := func(s int) time.Time { return t0.Add(time.Duration(s) * time.Second) }
+	send := func(s int, fromClient bool, msg string) {
+		a.submit(wsMsg{at: at(s), fromClient: fromClient, op: wsText, payload: []byte(msg), mark: up.Load()})
+	}
+	send(0, false, `{"type":"codex.rate_limits","plan_type":"pro","rate_limits":{"primary":{"used_percent":20,"window_minutes":300}}}`)
+	send(0, false, `{"type":"codex.response.metadata","headers":{}}`)
+	send(1, true, `{"type":"response.create"}`)
+	send(2, false, `{"type":"error","status":429,"error":{"type":"usage_limit_reached"}}`)
+	send(3, true, `{"type":"response.create"}`)
+	send(4, false, `{"type":"response.created","response":{"model":"gpt-6.2-sol"}}`)
+	a.end("client_closed", at(9))
+	recs := rec.all()
+	if len(recs) != 2 {
+		t.Fatalf("%d records %+v, want two responses", len(recs), recs)
+	}
+	if r := recs[0]; r.ErrorType != "rate_limited" || !r.StartedAt.Equal(at(1)) || *r.Duration != 1000 || r.Quota["x-codex-primary-used-percent"] != "20" {
+		t.Errorf("first %+v, want the rate-limited response with the quota sent before it", r)
+	}
+	if r := recs[1]; r.ErrorType != "client_closed" || r.Model != "gpt-6.2-sol" || *r.Duration != 6000 || *r.TTFB != 1000 {
+		t.Errorf("second %+v, want the cut response", r)
 	}
 }
