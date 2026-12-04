@@ -29,7 +29,7 @@ import (
 // is set on GitHub; deploy/runtime/README.md says how to check it stays private.
 const DefaultRegistry = "ghcr.io/zachlatta/intelligence-runtime"
 
-// Name is every manifest's name.
+// Name is the only name a manifest may carry: the server refuses any other image's manifest.
 const Name = "intelligence-runtime"
 
 // RequiredProviders must each be available in an image's catalog, with at least one model, for
@@ -70,7 +70,7 @@ type Manifest struct {
 	CatalogCapturedAt time.Time             `json:"catalog_captured_at"`
 }
 
-// Ref is the image's pinned reference, repository@digest.
+// Ref pins the image by digest (repository@digest), never by tag: hosts pull exactly what was published.
 func (m Manifest) Ref() string { return m.Image + "@" + m.Digest }
 
 // ValidateForPublish checks that m can be recorded as a runtime image: pushed to its registry
