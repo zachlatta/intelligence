@@ -3167,8 +3167,9 @@ ship no hooks of their own as well:
   and its Grimm sessions (any prefix of 8 hex digits or more, dashed or not, in a branch name too),
   and the worktree's own run (`intelligence.run` in its config); the names of the private
   repositories its hosts report (owner/name, or the name alone unless the repository as published
-  already holds it as a word: the base for preflight, HEAD for a hook); its hosts' names, and a
-  hyphenated host's first label of 4 characters or more (for `quokka-dev`, `quokka` as a word and
+  already holds it as a word in a text file: the base for preflight, HEAD for a hook); its hosts'
+  names, and a
+  hyphenated host's first label of 3 characters or more (for `quokka-dev`, `quokka` as a word and
   `quokka-` prefixes such as `quokka-hash`) unless the repository as published already holds that
   word; the names in its secret
   catalog, never their values: each `--secret` ask's and launch secret's name, each proposal's

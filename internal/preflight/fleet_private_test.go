@@ -342,3 +342,18 @@ func TestPublishedRepoNameUsedAsAReferenceIsRefused(t *testing.T) {
 	}
 	wantProblem(t, res, CheckPrivate, "docs/widgets.md:3", "private repository")
 }
+
+// A 3-letter stem is a host name too (fox of fox-dev), and a stem found only inside a binary file
+// (bytes of a compressed image) is not published as a word.
+func TestHookRefusesShortHostStemsAndIgnoresBinaryFiles(t *testing.T) {
+	r := newRepo(t)
+	r.write("internal/whatsnew/media/demo.gif", "GIF89a\x00\x01\x02 fox \x00\xff\xfe fox-hash \x00")
+	r.commit("demo")
+	r.git("update-ref", "refs/remotes/origin/main", "HEAD")
+	o := fleetOpts(r)
+	o.Hosts = []string{"fox-dev"}
+	for _, msg := range []string{"Deployed on fox today\n", "Name it fox-hash\n"} {
+		wantProblem(t, hookMsg(t, o, msg), CheckPrivate, "commit message:1", `host "fox`)
+	}
+	wantOK(t, hookMsg(t, o, "Foxes are fine\n"), CheckPrivate)
+}

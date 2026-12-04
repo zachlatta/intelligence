@@ -80,6 +80,15 @@ func distinctive(h string) bool {
 	return len(h) >= 4 && !genericNames[strings.ToLower(h)]
 }
 
+// stemMin is the shortest hyphenated host's first label refused: fleet names are often short
+// (fox of fox-dev), and the hyphen already marks the label as a name.
+const stemMin = 3
+
+// distinctiveStem reports whether a hyphenated host's first label is worth flagging.
+func distinctiveStem(stem string) bool {
+	return len(stem) >= stemMin && !genericNames[strings.ToLower(stem)]
+}
+
 // ReadLines are file's lines but blank ones and # comments; nothing for a file that is not there.
 func ReadLines(file string) []string {
 	f, err := os.Open(file)
@@ -131,7 +140,7 @@ func (o Options) scanner(g gitRunner, tree string) scanner {
 	s := scanner{hygiene: !o.NoHygiene, private: o.Private, hosts: o.Hosts, ids: map[string][]recentID{}}
 	for _, h := range o.Hosts {
 		stem, _, ok := strings.Cut(strings.ToLower(strings.TrimSpace(h)), "-")
-		if ok && distinctive(stem) && !containsFold(o.Hosts, stem) && !containsFold(s.stems, stem) && !published(g, tree, stem) {
+		if ok && distinctiveStem(stem) && !containsFold(o.Hosts, stem) && !containsFold(s.stems, stem) && !published(g, tree, stem) {
 			s.stems = append(s.stems, stem)
 		}
 	}
@@ -177,12 +186,13 @@ func (o Options) scanner(g gitRunner, tree string) scanner {
 	return s
 }
 
-// published reports whether tree already holds word, as a whole word in any case.
+// published reports whether tree already holds word, as a whole word in any case, in a text file:
+// a short word turns up by chance in an image's compressed bytes (-I skips binary files).
 func published(g gitRunner, tree, word string) bool {
 	if tree == "" {
 		return false
 	}
-	_, err := g.run("grep", "-q", "-w", "-i", "-F", "-e", word, tree, "--")
+	_, err := g.run("grep", "-q", "-I", "-w", "-i", "-F", "-e", word, tree, "--")
 	return err == nil
 }
 
