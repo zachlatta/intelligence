@@ -265,6 +265,23 @@ func TestParseFlags(t *testing.T) {
 		delete(env, k)
 	}
 
+	// The secret routes' values come from the broker's socket: its default path unless set.
+	c, err = ParseConfig(nil, getenv, &stderr)
+	if err != nil || c.BrokerSocket != "/run/intelligence-secret-broker/broker.sock" {
+		t.Fatalf("broker socket default %+v %v", c, err)
+	}
+	env["INTELLIGENCE_GATEWAY_BROKER_SOCKET"] = "/run/b/broker.sock"
+	if c, err = ParseConfig(nil, getenv, &stderr); err != nil || c.BrokerSocket != "/run/b/broker.sock" {
+		t.Fatalf("broker socket env %+v %v", c, err)
+	}
+	if c, err = ParseConfig([]string{"-broker-socket", "/s.sock"}, getenv, &stderr); err != nil || c.BrokerSocket != "/s.sock" {
+		t.Fatalf("broker socket flag %+v %v", c, err)
+	}
+	if _, err := ParseConfig([]string{"-broker-socket", "relative.sock"}, getenv, &stderr); err == nil {
+		t.Error("ParseConfig accepted a relative broker socket")
+	}
+	delete(env, "INTELLIGENCE_GATEWAY_BROKER_SOCKET")
+
 	for _, bad := range [][]string{{"-drain-timeout", "-1s"}, {"-drain-timeout", "soon"}, {"extra"}} {
 		if _, err := ParseConfig(bad, getenv, &stderr); err == nil {
 			t.Errorf("ParseConfig(%q) accepted", bad)
@@ -348,5 +365,26 @@ func TestServeRunsTheConnectProxyAndDrainsIt(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Serve outlived its drain timeout")
+	}
+}
+
+func TestParseGatewayCAPath(t *testing.T) {
+	t.Parallel()
+	env := map[string]string{}
+	getenv := func(k string) string { return env[k] }
+	var stderr bytes.Buffer
+	c, err := ParseConfig(nil, getenv, &stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.CAPath != "" {
+		t.Errorf("default CA path %q, want none (no interception)", c.CAPath)
+	}
+	env["INTELLIGENCE_GATEWAY_CA"] = "/run/secrets/gateway-ca.pem"
+	if c, err = ParseConfig(nil, getenv, &stderr); err != nil || c.CAPath != "/run/secrets/gateway-ca.pem" {
+		t.Errorf("env: %q, %v", c.CAPath, err)
+	}
+	if c, err = ParseConfig([]string{"-ca", "/other.pem"}, getenv, &stderr); err != nil || c.CAPath != "/other.pem" {
+		t.Errorf("flag: %q, %v", c.CAPath, err)
 	}
 }

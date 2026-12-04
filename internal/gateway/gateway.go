@@ -1,16 +1,21 @@
 // Package gateway is `intelligence gateway`, the agent API gateway that runs as its own deployment
 // beside the server (deploy/gateway): the one place agents' model API traffic leaves from.
 //
-// Its HTTP port serves /healthz and the provider reverse proxies (Proxy): /anthropic/* for Claude
-// Code and /openai/* for Codex. Each request carries a run's igt_ gateway token, checked by
+// Its HTTP port serves /healthz, the provider reverse proxies (Proxy): /anthropic/* for Claude
+// Code, /openai/* for Codex and /google/* for Antigravity, and the secret-injection routes
+// (SecretRoutes): /pdw/, /git/<owner>/<repo> and /secrets/<name>/, whose values come from the
+// secret broker over its Unix socket. Each request carries a run's igt_ gateway token, checked by
 // gatewayauth against the tailnet host it came from; the gateway swaps it for the access token of
 // the broker login the Router picks for the session (sticky, most headroom first, failing over on
-// rate limits), read from its sealed row, streams the response back as it comes, and records usage
-// in gateway_requests (Recorder). A token whose scope has used its token cap is refused (Budgets),
-// and a hard revoke of a run's gateway access cuts its streams in flight (Proxy.Cut). Its proxy port is the CONNECT proxy (ConnectProxy): general
-// egress for git, npm and the rest, with the same token check, counted per run and destination in
-// gateway_egress (Egress). Without a database the proxy port accepts and at once closes
-// connections. On SIGTERM it drains both.
+// rate limits), read from its sealed row, or for the secret, streams the response back as it
+// comes, and records each request in gateway_requests (Recorder). A token whose scope has used
+// its token cap is refused on the provider routes and the intercepted hosts (Budgets), and a hard
+// revoke of a run's gateway access cuts its streams in flight on every route (Proxy.Cut,
+// SecretRoutes.Cut). Its proxy port is the CONNECT proxy (ConnectProxy): general egress for git,
+// npm and the rest, with the same token check, counted per run and destination in gateway_egress
+// (Egress); with a CA (INTELLIGENCE_GATEWAY_CA) it intercepts TLS for Antigravity's few
+// hard-coded Google hosts (Intercept). Without a database the proxy port accepts and at once
+// closes connections. On SIGTERM it drains both.
 package gateway
 
 import (
@@ -31,6 +36,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/gatewayauth"
 	"github.com/zachlatta/intelligence/internal/secretbox"
+	"github.com/zachlatta/intelligence/internal/secretbroker"
 	"github.com/zachlatta/intelligence/internal/subbroker"
 )
 
@@ -50,12 +56,16 @@ type Config struct {
 	DrainTimeout time.Duration
 	// Version is reported by /healthz.
 	Version string
-	// Routes serves every path but /healthz; nil answers 404. Run sets it to the provider proxy.
+	// Routes serves every path but /healthz; nil answers 404. Run sets it to the secret routes,
+	// which pass everything else to the provider proxy.
 	Routes http.Handler
 	// Connect serves the proxy port; nil accepts and closes each connection. Run sets it.
 	Connect *ConnectProxy
 	// ConnectDeny is the CONNECT proxy's deny list.
 	ConnectDeny DenyList
+	// CAPath (INTELLIGENCE_GATEWAY_CA) is the interception CA's certificate and key, PEM, read at
+	// start. Empty: the CONNECT proxy intercepts nothing.
+	CAPath string
 
 	// DatabaseURL (DATABASE_URL) is the server's database, as its owner. Empty: no provider routes,
 	// only /healthz.
@@ -69,15 +79,21 @@ type Config struct {
 	// SpoolDir holds request records while the database is unreachable; SpoolMax bounds it in bytes.
 	SpoolDir string
 	SpoolMax int64
+	// BrokerSocket is the secret broker's Unix socket, where the secret routes' values come from.
+	BrokerSocket string
 }
 
 // ParseConfig reads the gateway's flags; each falls back to its INTELLIGENCE_GATEWAY_ variable,
 // then to its default.
 func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (Config, error) {
 	c := Config{HTTPAddr: ":8443", ProxyAddr: ":3128", DrainTimeout: DefaultDrainTimeout,
-		DatabaseURL: getenv("DATABASE_URL"), SecretsKey: getenv("INTELLIGENCE_SECRETS_KEY"),
+		DatabaseURL: getenv("DATABASE_URL"), SecretsKey: getenv("INTELLIGENCE_SECRETS_KEY"), CAPath: getenv("INTELLIGENCE_GATEWAY_CA"),
 		TailscaleSocket: DefaultTailscaleSocket, TrustForwarded: true,
-		SpoolDir: filepath.Join(os.TempDir(), "intelligence-gateway-spool"), SpoolMax: DefaultSpoolMax}
+		SpoolDir: filepath.Join(os.TempDir(), "intelligence-gateway-spool"), SpoolMax: DefaultSpoolMax,
+		BrokerSocket: secretbroker.DefaultSocket}
+	if v := getenv("INTELLIGENCE_GATEWAY_BROKER_SOCKET"); v != "" {
+		c.BrokerSocket = v
+	}
 	if v := getenv("INTELLIGENCE_GATEWAY_TAILSCALE_SOCKET"); v != "" {
 		c.TailscaleSocket = v
 	}
@@ -121,6 +137,8 @@ func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (C
 	fs.BoolVar(&c.TrustForwarded, "trust-forwarded", c.TrustForwarded, "on loopback connections (tailscale serve), take the caller from X-Forwarded-For; env INTELLIGENCE_GATEWAY_TRUST_FORWARDED")
 	fs.StringVar(&c.SpoolDir, "spool-dir", c.SpoolDir, "where request records wait while the database is unreachable; env INTELLIGENCE_GATEWAY_SPOOL_DIR")
 	fs.Int64Var(&c.SpoolMax, "spool-max-bytes", c.SpoolMax, "the spool's bound; env INTELLIGENCE_GATEWAY_SPOOL_MAX_BYTES")
+	fs.StringVar(&c.CAPath, "ca", c.CAPath, "PEM file with the interception CA's certificate and key; empty intercepts nothing; env INTELLIGENCE_GATEWAY_CA")
+	fs.StringVar(&c.BrokerSocket, "broker-socket", c.BrokerSocket, "the secret broker's Unix socket, for the secret routes; env INTELLIGENCE_GATEWAY_BROKER_SOCKET")
 	fs.StringVar(&deny, "connect-deny", deny, "comma-separated hosts (with their subdomains), IPs and CIDRs the CONNECT proxy refuses; env INTELLIGENCE_GATEWAY_CONNECT_DENY")
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
@@ -133,6 +151,9 @@ func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (C
 	}
 	if c.SpoolMax <= 0 {
 		return Config{}, fmt.Errorf("spool bound %d is not positive", c.SpoolMax)
+	}
+	if !filepath.IsAbs(c.BrokerSocket) {
+		return Config{}, errors.New("the broker socket must be an absolute path")
 	}
 	denyList, err := ParseDenyList(deny)
 	if err != nil {
@@ -167,6 +188,13 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		log.Printf("intelligence gateway: no DATABASE_URL, so no provider routes: /healthz only")
 		return Serve(ctx, c, httpLn, proxyLn)
 	}
+	var ca *CA
+	if c.CAPath != "" {
+		if ca, err = LoadCA(c.CAPath); err != nil {
+			_, _ = httpLn.Close(), proxyLn.Close()
+			return err
+		}
+	}
 	box, err := secretbox.New(c.SecretsKey)
 	if err != nil {
 		_, _ = httpLn.Close(), proxyLn.Close()
@@ -187,25 +215,48 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 	recorder := &Recorder{Store: &DBStore{DB: pool}, SpoolDir: c.SpoolDir, SpoolMax: c.SpoolMax}
 	egress := &Egress{Store: &EgressDBStore{DB: pool}, SpoolDir: c.SpoolDir}
 	whois := &TailscaleWhoIs{Socket: c.TailscaleSocket}
+	budgets := &Budgets{DB: pool}
 	proxy := &Proxy{
-		Providers:                  []*Provider{Anthropic(nil), OpenAI(nil)},
+		Providers:                  []*Provider{Anthropic(nil), OpenAI(nil), Google(nil)},
 		Verifier:                   verifier,
 		WhoIs:                      whois,
 		Logins:                     logins,
 		Router:                     router,
 		Recorder:                   recorder,
-		Budgets:                    &Budgets{DB: pool},
+		Budgets:                    budgets,
 		TrustForwardedFromLoopback: c.TrustForwarded,
 	}
-	// A hard revoke of a run's gateway access cuts its streams in flight.
-	verifier.OnCut = func(id string) { proxy.Cut(id) }
-	c.Routes = proxy
+	secrets := &SecretRoutes{
+		Verifier:                   verifier,
+		WhoIs:                      whois,
+		Source:                     BrokerSecrets{Client: secretbroker.NewClient(c.BrokerSocket)},
+		Leases:                     &DBLandLeases{DB: pool},
+		Recorder:                   recorder,
+		TrustForwardedFromLoopback: c.TrustForwarded,
+		Next:                       proxy,
+	}
+	c.Routes = secrets
+	// Intercepted requests are served like the provider routes', with their own upstream
+	// connections (verified against the system's roots), never the client's tunnel.
+	intercepted := &Proxy{Verifier: verifier, Logins: logins, Recorder: recorder, Budgets: budgets}
+	// A hard revoke of a run's gateway access cuts its streams in flight, on every route.
+	verifier.OnCut = func(id string) {
+		proxy.Cut(id)
+		secrets.Cut(id)
+		intercepted.Cut(id)
+	}
 	c.Connect = &ConnectProxy{
 		Verifier:                       verifier,
 		WhoIs:                          whois,
 		Egress:                         egress,
 		Deny:                           c.ConnectDeny,
 		TrustProxyProtocolFromLoopback: c.TrustForwarded,
+	}
+	if ca != nil {
+		c.Connect.Local = (&Intercept{CA: ca, Proxy: intercepted}).Local
+		log.Printf("intelligence gateway: intercepting TLS for antigravity's hard-coded Google hosts with %v", ca)
+	} else {
+		log.Printf("intelligence gateway: no INTELLIGENCE_GATEWAY_CA, so the CONNECT proxy intercepts nothing")
 	}
 	// The listeners and the recorder outlive ctx (SIGTERM) until the drain is over, so the last
 	// streams are still checked against revocations and recorded.

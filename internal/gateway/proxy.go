@@ -82,9 +82,6 @@ const (
 	errBudgetExceeded      = "intelligence_budget_exceeded"
 )
 
-// errCut cuts a stream whose gateway token a hard revoke ended (Proxy.Cut).
-var errCut = errors.New("gateway token revoked: stream cut")
-
 // Proxy is the gateway's provider reverse proxy (mode A): auth → policy → inject → stream →
 // account, for each provider under its path prefix.
 //
@@ -121,46 +118,12 @@ type Proxy struct {
 	transportOnce sync.Once
 	transport     http.RoundTripper
 
-	flightsMu sync.Mutex
-	flights   map[string]map[*flight]struct{} // requests in flight by gateway token id
-}
-
-type flight struct{ cancel context.CancelCauseFunc }
-
-// track registers a request in flight for the token id until the returned func is called.
-func (p *Proxy) track(id string, cancel context.CancelCauseFunc) func() {
-	f := &flight{cancel: cancel}
-	p.flightsMu.Lock()
-	if p.flights == nil {
-		p.flights = map[string]map[*flight]struct{}{}
-	}
-	if p.flights[id] == nil {
-		p.flights[id] = map[*flight]struct{}{}
-	}
-	p.flights[id][f] = struct{}{}
-	p.flightsMu.Unlock()
-	return func() {
-		p.flightsMu.Lock()
-		delete(p.flights[id], f)
-		if len(p.flights[id]) == 0 {
-			delete(p.flights, id)
-		}
-		p.flightsMu.Unlock()
-	}
+	flights inFlight // requests in flight by gateway token id (Cut)
 }
 
 // Cut ends every request in flight on the gateway token id at once (a hard revoke:
 // gatewayauth.Verifier.OnCut), and returns how many it cut. Their records say "revoked".
-func (p *Proxy) Cut(id string) int {
-	p.flightsMu.Lock()
-	fs := p.flights[id]
-	delete(p.flights, id)
-	p.flightsMu.Unlock()
-	for f := range fs {
-		f.cancel(errCut)
-	}
-	return len(fs)
-}
+func (p *Proxy) Cut(id string) int { return p.flights.cut(id) }
 
 func (p *Proxy) now() time.Time {
 	if p.Now != nil {
@@ -223,14 +186,15 @@ func clientToken(r *http.Request) string {
 	return strings.TrimSpace(r.Header.Get("X-Api-Key"))
 }
 
-// callerIP is the tailnet address the request came from.
-func (p *Proxy) callerIP(r *http.Request) (netip.Addr, bool) {
+// callerIP is the tailnet address the request came from: the connection's, or, on a loopback
+// connection when trustForwarded is set (tailscale serve), the last X-Forwarded-For entry.
+func callerIP(r *http.Request, trustForwarded bool) (netip.Addr, bool) {
 	ap, err := netip.ParseAddrPort(r.RemoteAddr)
 	if err != nil {
 		return netip.Addr{}, false
 	}
 	ip := ap.Addr().Unmap()
-	if !p.TrustForwardedFromLoopback || !ip.IsLoopback() {
+	if !trustForwarded || !ip.IsLoopback() {
 		return ip, true
 	}
 	vals := r.Header.Values("X-Forwarded-For")
@@ -243,6 +207,44 @@ func (p *Proxy) callerIP(r *http.Request) (netip.Addr, bool) {
 		return netip.Addr{}, false
 	}
 	return fwd.Unmap(), true
+}
+
+// httpRefusal is how an HTTP request is refused: status, error type and message, none with a token.
+type httpRefusal struct {
+	status   int
+	typ, msg string
+}
+
+// authenticate checks the gateway token tok against the tailnet host the request came from
+// (WhoIs) and returns its grant and that host, or why it is refused.
+func authenticate(ctx context.Context, r *http.Request, tok string, whois HostResolver, v TokenVerifier, trustForwarded bool,
+	logf func(string, ...any)) (gatewayauth.Grant, string, *httpRefusal) {
+	if tok == "" {
+		return gatewayauth.Grant{}, "", &httpRefusal{http.StatusUnauthorized, errUnauthorized, "no gateway token: send the run's igt_ token as the bearer"}
+	}
+	ip, ok := callerIP(r, trustForwarded)
+	if !ok {
+		return gatewayauth.Grant{}, "", &httpRefusal{http.StatusUnauthorized, errUnauthorized, "the gateway cannot tell which host this request came from"}
+	}
+	host, err := whois.WhoIs(ctx, ip)
+	switch {
+	case errors.Is(err, ErrUnknownPeer):
+		return gatewayauth.Grant{}, "", &httpRefusal{http.StatusUnauthorized, errUnauthorized, "the request did not come from a known tailnet host"}
+	case err != nil:
+		logf("gateway: whois %v: %v", ip, err)
+		return gatewayauth.Grant{}, "", &httpRefusal{http.StatusServiceUnavailable, errUnavailable, "the gateway cannot identify the calling host right now"}
+	}
+	grant, err := v.Verify(ctx, tok, host)
+	if err != nil {
+		for known, msg := range refusals {
+			if errors.Is(err, known) {
+				return gatewayauth.Grant{}, host, &httpRefusal{http.StatusUnauthorized, errUnauthorized, msg}
+			}
+		}
+		logf("gateway: verify: %v", err)
+		return gatewayauth.Grant{}, host, &httpRefusal{http.StatusServiceUnavailable, errUnavailable, "the gateway cannot check tokens right now"}
+	}
+	return grant, host, nil
 }
 
 // clientOnlyHeaders never reach a provider: the client's credentials and anything that says the
@@ -293,47 +295,28 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.logf("gateway: %s %s %s host=%q refused %d: %s", prov.Name, r.Method, rest, host, status, msg)
 	}
 
-	tok := clientToken(r)
-	if tok == "" {
-		refuse("", http.StatusUnauthorized, errUnauthorized, "no gateway token: send the run's igt_ token as the bearer")
-		return
-	}
-	ip, ok := p.callerIP(r)
-	if !ok {
-		refuse("", http.StatusUnauthorized, errUnauthorized, "the gateway cannot tell which host this request came from")
-		return
-	}
-	host, err := p.WhoIs.WhoIs(ctx, ip)
-	switch {
-	case errors.Is(err, ErrUnknownPeer):
-		refuse("", http.StatusUnauthorized, errUnauthorized, "the request did not come from a known tailnet host")
-		return
-	case err != nil:
-		p.logf("gateway: whois %v: %v", ip, err)
-		refuse("", http.StatusServiceUnavailable, errUnavailable, "the gateway cannot identify the calling host right now")
-		return
-	}
-	grant, err := p.Verifier.Verify(ctx, tok, host)
-	if err != nil {
-		for known, msg := range refusals {
-			if errors.Is(err, known) {
-				refuse(host, http.StatusUnauthorized, errUnauthorized, msg)
-				return
-			}
-		}
-		p.logf("gateway: verify: %v", err)
-		refuse(host, http.StatusServiceUnavailable, errUnavailable, "the gateway cannot check tokens right now")
+	grant, host, ref := authenticate(ctx, r, clientToken(r), p.WhoIs, p.Verifier, p.TrustForwardedFromLoopback, p.logf)
+	if ref != nil {
+		refuse(host, ref.status, ref.typ, ref.msg)
 		return
 	}
 
+	p.serveGranted(w, r, prov, rest, rest, grant, host, start)
+}
+
+// serveGranted serves a request whose gateway token is verified, from host: the provider and
+// path policy, the token budget, the login, the injection, the stream and its record (with
+// recPath as its path). The provider routes and the CONNECT interception both end here, so both
+// are capped (Budgets) and cut by a hard revoke (Cut).
+func (p *Proxy) serveGranted(w http.ResponseWriter, r *http.Request, prov *Provider, rest, recPath string, grant gatewayauth.Grant, host string, start time.Time) {
 	// A hard revoke of the token cuts the request wherever it is (Cut).
-	ctx, cancel := context.WithCancelCause(ctx)
+	ctx, cancel := context.WithCancelCause(r.Context())
 	defer cancel(nil)
 	r = r.WithContext(ctx)
-	defer p.track(grant.CredentialID, cancel)()
+	defer p.flights.track(grant.CredentialID, cancel)()
 
 	rec := Record{AccountID: grant.AccountID, RunID: grant.RunID, CredentialID: grant.CredentialID, Host: host,
-		Provider: prov.Name, Path: rest, StartedAt: start}
+		Provider: prov.Name, Path: recPath, StartedAt: start}
 	defer func() { p.finish(&rec, start) }()
 	refuseRecorded := func(status int, typ, msg string) {
 		rec.Status, rec.ErrorType = status, typ
@@ -513,16 +496,22 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, prov *Provider, 
 
 // finish records the request and logs one line for it: never a header, body or token.
 func (p *Proxy) finish(rec *Record, start time.Time) {
-	dur := int(p.now().Sub(start).Milliseconds())
+	finishRecord(p.Recorder, p.logf, rec, start, p.now())
+}
+
+// finishRecord sets the request's duration, records it, and logs one line for it: never a
+// header, body, token or value.
+func finishRecord(recorder RequestRecorder, logf func(string, ...any), rec *Record, start, now time.Time) {
+	dur := int(now.Sub(start).Milliseconds())
 	rec.Duration = &dur
-	if p.Recorder != nil {
-		p.Recorder.Record(*rec)
+	if recorder != nil {
+		recorder.Record(*rec)
 	}
 	suffix := ""
 	if rec.ErrorType != "" {
 		suffix = " " + rec.ErrorType
 	}
-	p.logf("gateway: %s %s host=%q status=%d %dms in=%d out=%d%s", rec.Provider, rec.Path, rec.Host, rec.Status, dur,
+	logf("gateway: %s %s host=%q status=%d %dms in=%d out=%d%s", rec.Provider, rec.Path, rec.Host, rec.Status, dur,
 		rec.InputTokens+rec.CacheReadTokens+rec.CacheWriteTokens, rec.OutputTokens, suffix)
 }
 

@@ -198,3 +198,105 @@ func TestCutEndsOneTokensStreamsInFlight(t *testing.T) {
 		t.Errorf("a second Cut found %d streams", n)
 	}
 }
+
+// The CONNECT interception of Antigravity's Google hosts is capped like the provider routes: a
+// run over its token budget is refused there too, before the login's bearer goes anywhere.
+func TestInterceptRefusesARunOverItsBudget(t *testing.T) {
+	t.Parallel()
+	budgets := &fakeBudgets{used: map[string]int64{}}
+	ih := newInterceptHarness(t, nil, func(i *Intercept) { i.Proxy.Budgets = budgets })
+	g := ih.verifier.grants[ih.token]
+	g.CapTokens = 1000
+	ih.refusal.regrant(g)
+	c := ih.agyClient(t, ih.ca.pool)
+
+	budgets.set(g.CredentialID, 999)
+	if resp, b := do(t, c, "POST", "https://aicode.googleapis.com/v1alpha:fetchConfig", ih.token, strings.NewReader(`{}`)); resp.StatusCode != 200 {
+		t.Fatalf("under the cap: %d %s", resp.StatusCode, b)
+	}
+	budgets.set(g.CredentialID, 1000)
+	resp, b := do(t, c, "POST", "https://aicode.googleapis.com/v1alpha:fetchConfig", ih.token, strings.NewReader(`{}`))
+	if resp.StatusCode != http.StatusForbidden || !strings.Contains(string(b), "intelligence_budget_exceeded") {
+		t.Fatalf("at the cap: %d %s", resp.StatusCode, b)
+	}
+	if n := len(ih.up.requests()); n != 1 {
+		t.Errorf("upstream saw %d requests, want 1 (the refusal never reaches it)", n)
+	}
+	budgets.mu.Lock()
+	if len(budgets.exceeded) != 1 || budgets.exceeded[0].CredentialID != g.CredentialID {
+		t.Errorf("exceeded signalled %+v", budgets.exceeded)
+	}
+	budgets.mu.Unlock()
+}
+
+// A hard revoke cuts a secret route's stream in flight (a git fetch, a PDW call) too, and its
+// record says "revoked"; another token's stream goes on.
+func TestSecretRoutesCutEndsOneTokensStreams(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	entered := make(chan struct{}, 2)
+	h, toks := newSecretHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "part1\n")
+		w.(http.Flusher).Flush()
+		entered <- struct{}{}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = io.WriteString(w, "done\n")
+	}, [][]string{{"pdw"}, {"pdw"}})
+	defer close(release)
+
+	open := func(tok string) (<-chan string, func()) {
+		t.Helper()
+		req, err := http.NewRequest("GET", h.gw.URL+"/pdw/api/tools", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := rawClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-entered
+		done := make(chan string, 1)
+		go func() { b, _ := io.ReadAll(resp.Body); done <- string(b) }()
+		return done, func() { _ = resp.Body.Close() }
+	}
+	cutDone, close1 := open(toks[0])
+	defer close1()
+	otherDone, close2 := open(toks[1])
+	defer close2()
+
+	const cutID = "00000000-0000-4000-8000-000000000001"
+	if n := h.routes.Cut(cutID); n != 1 {
+		t.Fatalf("Cut cut %d streams, want 1", n)
+	}
+	select {
+	case b := <-cutDone:
+		if strings.Contains(b, "done") {
+			t.Fatalf("the cut stream finished: %q", b)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Cut did not end the stream")
+	}
+	release <- struct{}{}
+	select {
+	case b := <-otherDone:
+		if b != "part1\ndone\n" {
+			t.Fatalf("the other stream: %q", b)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the other stream did not finish")
+	}
+	var cut *Record
+	for _, r := range h.rec.wait(t, 2) {
+		if r.CredentialID == cutID {
+			cut = &r
+		}
+	}
+	if cut == nil || cut.ErrorType != "revoked" {
+		t.Fatalf("cut record %+v", cut)
+	}
+}

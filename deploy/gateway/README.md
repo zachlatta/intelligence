@@ -10,10 +10,12 @@ server, run as a **separate Coolify resource** so the two deploy on their own sc
 - A gateway bug must not take down the UI and workflow engine, nor the reverse.
 
 It answers `GET /healthz` and serves the Anthropic and OpenAI (Codex) reverse proxies
-(`/anthropic/*` and `/openai/*`, with run-token checks; the main README's Agent API gateway
-section) on its HTTP port and the CONNECT egress proxy (the same token, in `Proxy-Authorization`)
-on its proxy port, and drains both on SIGTERM. The other providers, WebSockets and TLS
-interception come later, into this same deployment.
+(`/anthropic/*` and `/openai/*`, with run-token checks) and the secret-injection routes (`/pdw/`,
+`/git/<owner>/<repo>`, `/secrets/<name>/`, also under the host names `pdw.internal`,
+`git.internal` and `secrets.internal`; the main README's Agent API gateway section) on its HTTP
+port and the CONNECT egress proxy (the same token, in `Proxy-Authorization`) on its proxy port,
+and drains both on SIGTERM. The other providers, WebSockets and TLS interception come later, into
+this same deployment.
 
 ## The Coolify resource
 
@@ -78,6 +80,13 @@ Each flag falls back to its environment variable, then its default. Set them in 
 | `-connect-deny` | `INTELLIGENCE_GATEWAY_CONNECT_DENY` | empty | Host names (with subdomains), IPs and CIDRs the CONNECT proxy refuses, comma-separated |
 | `-spool-dir` | `INTELLIGENCE_GATEWAY_SPOOL_DIR` | the temp dir's `intelligence-gateway-spool` | Where request records and egress counts wait while the database is down |
 | `-spool-max-bytes` | `INTELLIGENCE_GATEWAY_SPOOL_MAX_BYTES` | `67108864` | The spool's bound in bytes |
+| `-ca` | `INTELLIGENCE_GATEWAY_CA` | empty | PEM file with the interception CA's certificate and key; empty intercepts nothing |
+| `-broker-socket` | `INTELLIGENCE_GATEWAY_BROKER_SOCKET` | `/run/intelligence-secret-broker/broker.sock` | The secret broker's Unix socket, where the secret routes' values come from |
+
+The secret routes need the secret broker's socket volume mounted at
+`/run/intelligence-secret-broker` (deploy/secret-broker), in the group that may use it. Without
+it, they answer 503; the provider proxies do not use it. Secret values stay in the gateway's
+memory: nothing here writes one to disk, including the spool, which holds only counts.
 
 The gateway also reads the server's `DATABASE_URL` (owner) and `INTELLIGENCE_SECRETS_KEY`, to check
 run tokens, open the broker's sealed logins and write `gateway_requests` and `gateway_egress`. Without `DATABASE_URL` it
@@ -87,9 +96,11 @@ port) or a PROXY protocol header (proxy port). Mount
 a volume at the spool directory to keep spooled records across a restart.
 
 `INTELLIGENCE_GATEWAY_CA` is the **path** inside the container to the gateway's CA certificate and
-key (PEM), which the CONNECT proxy will use to intercept TLS for an allowlist of provider hosts.
-Generate the CA outside this repository and mount it from Coolify's secret storage; the CA, its
-key and its path's contents are never committed. The gateway does not read it yet.
+key (PEM, one file), which the CONNECT proxy uses to intercept TLS for antigravity's hard-coded
+Google hosts (README, Agent API gateway). Generate the CA outside this repository and mount it from
+Coolify's secret storage; the CA, its key and its path's contents are never committed. The gateway
+reads it once at start and refuses to start if it is missing, unparsable, not a CA or not matched by
+its key; unset, it intercepts nothing. Only V2 run containers trust its certificate (never hosts).
 
 There is no signing key for run tokens: they are opaque random values the gateway looks up by
 hash in Postgres, so no `INTELLIGENCE_RUN_TOKEN_KEY` exists to set or leak.

@@ -48,11 +48,20 @@ type Tunnel struct {
 	Port       string
 	Addr       netip.AddrPort // the address the gateway resolved and connected to
 	SNI        string         // the ClientHello's server name; empty when the client sent none or no TLS
+
+	token string // the gateway token the CONNECT carried, for answers that hand it back; never printed
 }
+
+// String names the tunnel without its token or grant, so a logged or printed Tunnel is safe.
+func (t Tunnel) String() string {
+	return fmt.Sprintf("tunnel %s:%s sni=%s host=%q", t.TargetHost, t.Port, t.SNI, t.CallerHost)
+}
+func (t Tunnel) GoString() string { return t.String() }
 
 // TunnelHandler serves an open tunnel once the client has its 200. client reads from the
 // client's first byte (any ClientHello included) and upstream is connected to t.Addr; both are
 // metered, so whatever the handler moves is accounted. The proxy closes both when it returns.
+// A handler from ConnectProxy.Local gets a nil upstream: the gateway connected nowhere.
 type TunnelHandler interface {
 	ServeTunnel(ctx context.Context, t *Tunnel, client, upstream net.Conn) error
 }
@@ -104,7 +113,11 @@ type ConnectProxy struct {
 	// Resolve looks a target name up; nil is the system resolver. The client never resolves.
 	Resolve func(ctx context.Context, host string) ([]netip.Addr, error)
 	// Route picks the handler for a tunnel once its SNI is known; nil, or a nil answer, is Opaque.
-	Route       func(t *Tunnel) TunnelHandler
+	Route func(t *Tunnel) TunnelHandler
+	// Local picks, from the CONNECT target alone, a handler that serves the tunnel itself (TLS
+	// interception, Intercept.Local): the gateway then never resolves or connects to the target,
+	// and the handler gets no upstream. nil, or a nil answer, dials the target as usual.
+	Local       func(t *Tunnel) TunnelHandler
 	DialTimeout time.Duration // zero: DefaultDialTimeout
 	IdleTimeout time.Duration // zero: DefaultTunnelIdleTimeout
 	DrainIdle   time.Duration // zero: DefaultDrainIdle
@@ -486,7 +499,7 @@ func (p *ConnectProxy) authorize(req *http.Request, ip netip.Addr) (*Tunnel, err
 		p.logf("gateway: verify: %v", err)
 		return nil, &refusal{http.StatusServiceUnavailable, "the gateway cannot check tokens right now"}
 	}
-	t := &Tunnel{Grant: grant, CallerHost: caller, TargetHost: host, Port: port}
+	t := &Tunnel{Grant: grant, CallerHost: caller, TargetHost: host, Port: port, token: tok}
 	if p.Deny.DeniesHost(host) || (!p.AllowPrivate && localName(host)) {
 		p.logf("gateway: CONNECT %s host=%q refused 403: denied", host, caller)
 		return nil, &refusal{http.StatusForbidden, "the gateway does not tunnel to " + host}
@@ -498,14 +511,21 @@ func (p *ConnectProxy) authorize(req *http.Request, ip netip.Addr) (*Tunnel, err
 func (p *ConnectProxy) open(ctx context.Context, pc *proxyConn, t *Tunnel, client *bufio.Reader) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	up, err := p.dial(ctx, t)
-	if err != nil {
-		p.answer(pc.conn, &http.Request{Method: http.MethodConnect, Close: true}, asRefusal(err))
-		return
+	var local TunnelHandler
+	if p.Local != nil {
+		local = p.Local(t)
 	}
-	if !pc.setUpstream(up) {
-		_ = up.Close()
-		return
+	var up net.Conn
+	if local == nil {
+		var err error
+		if up, err = p.dial(ctx, t); err != nil {
+			p.answer(pc.conn, &http.Request{Method: http.MethodConnect, Close: true}, asRefusal(err))
+			return
+		}
+		if !pc.setUpstream(up) {
+			_ = up.Close()
+			return
+		}
 	}
 	if _, err := io.WriteString(pc.conn, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
 		return
@@ -539,16 +559,21 @@ func (p *ConnectProxy) open(ctx context.Context, pc *proxyConn, t *Tunnel, clien
 		p.Egress.Add(key, 0, 0, 1)
 	}
 	clientConn := &meteredConn{conn: pc.conn, r: io.MultiReader(bytes.NewReader(clientPrefix), client), pc: pc, onRead: count(&sentUp, true)}
-	upConn := &meteredConn{conn: up, r: io.MultiReader(bytes.NewReader(upPrefix), up), pc: pc, onRead: count(&sentDown, false)}
-
-	var h TunnelHandler = Opaque{}
-	if p.Route != nil {
-		if r := p.Route(t); r != nil {
-			h = r
-		}
-	}
 	start := time.Now()
-	_ = h.ServeTunnel(ctx, t, clientConn, upConn)
+	if local != nil {
+		// Nothing upstream: what the gateway answers is what goes down.
+		clientConn.onWrite = count(&sentDown, false)
+		_ = local.ServeTunnel(ctx, t, clientConn, nil)
+	} else {
+		upConn := &meteredConn{conn: up, r: io.MultiReader(bytes.NewReader(upPrefix), up), pc: pc, onRead: count(&sentDown, false)}
+		var h TunnelHandler = Opaque{}
+		if p.Route != nil {
+			if r := p.Route(t); r != nil {
+				h = r
+			}
+		}
+		_ = h.ServeTunnel(ctx, t, clientConn, upConn)
+	}
 	p.logf("gateway: CONNECT %s:%s sni=%s host=%q up=%d down=%d %dms", t.TargetHost, t.Port, key.SNI, t.CallerHost,
 		sentUp.Load(), sentDown.Load(), time.Since(start).Milliseconds())
 }
@@ -605,9 +630,15 @@ func (p *ConnectProxy) dial(ctx context.Context, t *Tunnel) (net.Conn, error) {
 
 // peek waits for whichever side speaks first. If the client does, with a TLS ClientHello, it
 // sets t.SNI. If the server does (an SSH banner), it is not TLS and nothing is held back. It
-// returns the bytes it read from each side, to be passed on first.
+// returns the bytes it read from each side, to be passed on first. With no upstream (a Local
+// tunnel) it waits for the client alone.
 func (p *ConnectProxy) peek(pc *proxyConn, t *Tunnel, client *bufio.Reader, up net.Conn) (clientPrefix, upPrefix []byte) {
 	rec := &recordingReader{r: client}
+	if up == nil {
+		t.SNI = strings.TrimSuffix(strings.ToLower(clientHelloSNI(rec)), ".")
+		pc.touch()
+		return rec.buf.Bytes(), nil
+	}
 	hello := make(chan string, 1)
 	go func() { hello <- clientHelloSNI(rec) }()
 	type read struct {
@@ -680,10 +711,11 @@ func (h *helloConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
 // out while bytes move either way. It hides the TCP conn's ReadFrom and WriteTo, so io.Copy
 // cannot splice around the count or the bytes already peeked.
 type meteredConn struct {
-	conn   net.Conn
-	r      io.Reader
-	pc     *proxyConn
-	onRead func(int)
+	conn    net.Conn
+	r       io.Reader
+	pc      *proxyConn
+	onRead  func(int)
+	onWrite func(int) // nil: writes are counted as the other side's reads
 }
 
 func (m *meteredConn) Read(b []byte) (int, error) {
@@ -699,6 +731,9 @@ func (m *meteredConn) Write(b []byte) (int, error) {
 	n, err := m.conn.Write(b)
 	if n > 0 {
 		m.pc.touch()
+		if m.onWrite != nil {
+			m.onWrite(n)
+		}
 	}
 	return n, err
 }
