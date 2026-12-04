@@ -333,22 +333,26 @@ describe("workflow_dag view", () => {
       }
     }
 
-    test("a third finger lifting mid-pinch does not jump the view", async () => {
+    test("a pinching finger lifting while a third is down does not jump the view", async () => {
       const h = await harness([node("a", "running"), node("b", "queued")], [edge("a", "b")]);
       try {
         const stage = h.el.querySelector(".dag-stage") as Element;
-        const c = { id: 3, x: 150, y: 300 };
-        fire(stage, "pointerdown", c);
         const { a, b } = pinchOut(stage);
-        const before = h.ctl.transform();
-        fire(stage, "pointerup", c);
-        close(h.ctl.transform(), before);
-        // the two left keep pinching from where they are
-        fire(stage, "pointermove", a);
-        close(h.ctl.transform(), before);
-        fire(stage, "pointerup", b);
+        const zoomed = h.ctl.transform();
+        const c = { id: 3, x: 200, y: 200 };
+        fire(stage, "pointerdown", c);
         fire(stage, "pointerup", a);
-        close(h.ctl.transform(), before);
+        close(h.ctl.transform(), zoomed);
+        // b and c pinch from their own spread, not from the a-b pair that is gone
+        fire(stage, "pointermove", b);
+        close(h.ctl.transform(), zoomed);
+        c.x = 250; c.y = 150;
+        fire(stage, "pointermove", c);
+        expect(h.ctl.transform().k).toBeCloseTo(zoomed.k / 2, 6);
+        const halved = h.ctl.transform();
+        fire(stage, "pointerup", b);
+        fire(stage, "pointerup", c);
+        close(h.ctl.transform(), halved);
       } finally { await h.cleanup(); }
     });
 
