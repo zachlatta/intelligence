@@ -246,7 +246,10 @@ The hierarchy is hosts > workspaces > agents:
   `gateway_budget_events` (each time a run, or a host-scoped or session token, went over its token
   cap: used and cap, `waiting_budget` or `alert`, and when the server pushed it),
   `gateway_revocations` (each use of a run's gateway kill switch: soft or hard, how many tokens it
-  ended) and `model_prices` (list API prices per million tokens from a date, the same for every
+  ended), `gateway_heartbeats` (each gateway process's version, start and last beat, every 30
+  seconds, the same for every account), `gateway_health_alerts` (each time the newest heartbeat
+  went stale while the account held live gateway tokens: the last beat, how many tokens, when the
+  server noticed and when the gateway beat again) and `model_prices` (list API prices per million tokens from a date, the same for every
   account). `derived_credentials` also keeps a gateway token's `cap_tokens`, `cap_source`
   (`requested`, `workflow_median` or `default`) and `cap_exceeded_at`, and `workflow_runs.status`
   may be `waiting_budget` (V2 runs only). Views: `run_llm_usage` (per run, provider and model),
@@ -403,6 +406,12 @@ session on the `paseo` runtime is refused, and only the routes below write them.
   (409). Streams in flight finish; with `?hard=1` the gateway cuts them too (`NOTIFY
   run_credential_revoked` `cut:<id>` for each of the run's gateway tokens). The run's root is
   untouched. Each use is a `gateway_revocations` row.
+- **Revoking one token.** `POST /api/v2/hosts/gateway-tokens/{id}/revoke` `{}` (the host key) ends
+  one of the calling host's own gateway tokens, such as the V1 canary's bearer at teardown;
+  another host's is 404. `POST /api/gateway-tokens/{id}/revoke` `{}` (signed-in browser session
+  only) ends any of the account's. Both answer `{"credential_id","revoked":true}`, 404 for a token
+  that is not live, and the gateway refuses it within a second or so (the same `NOTIFY`); streams in
+  flight finish.
 - **Revocation.** Revoking a root revokes everything derived from it in the same transaction
   (gateway tokens `ok`; other kinds wait for the secret broker's upstream revocation). A run that
   ends (`run_ended`) or a session that is archived (`session_ended`) revokes its roots. Every
@@ -647,7 +656,15 @@ each CLI behaves behind it.
   `promptTokenCount` less `cachedContentTokenCount` is the input, the cached part the cache read,
   and `candidatesTokenCount` plus `thoughtsTokenCount` the output (the thoughts its reasoning), so
   the classes add up to `totalTokenCount`. Intercepted requests are recorded too, their path
-  prefixed with the host. Google sends no quota headers.
+  prefixed with the host, and routed like the routes' (the same Router: session affinity,
+  failover on a rate limit, the in-flight cap and token buckets, and token caps). Google sends no
+  quota headers.
+- **Health.** With a database, each gateway process writes its `gateway_heartbeats` row every 30
+  seconds, draining included (`internal/gatewayhealth`). The server checks the newest every
+  minute: once it is over 3 minutes old, each account holding a live gateway token gets one
+  `gateway_health_alerts` row, one notification event (`gateway_health`) and one push, never
+  repeated while the gateway stays down, and one more of each when it beats again. Nothing alerts
+  before a gateway has ever beaten.
 - **WebSockets, off by default.** With `-websockets` (`INTELLIGENCE_GATEWAY_WEBSOCKETS=true`) the
   gateway relays Codex's Responses over WebSocket: only `GET /backend-api/codex/responses` with an
   Upgrade (what the built-in ChatGPT provider, or a custom one with `supports_websockets = true`,
@@ -817,6 +834,60 @@ catalog in the `hosts.providers` shape. `runtime_image_models` reads that catalo
 than of a host's daemon. Claude Code and Codex list their models offline; Antigravity's list comes
 from its backend, so it is recorded unavailable. Nothing runs the image yet: V1 hosts, sandboxes
 and devboxes are unchanged.
+
+### Run network isolation (V2)
+
+`internal/runner/netfw` gives each V2 run its own Docker bridge network and fences it with host
+nftables, so a run container (and the services that share its network) reaches the gateway and
+nothing else: not the host's own ports, the LAN, the tailnet, the cloud metadata address, another
+run's network or the internet directly. Nothing calls it yet: the run container lifecycle (T2.3)
+will, and V1's `--network host` sandboxes are untouched.
+
+- **Names.** Run `<id>` gets network `ir-<first 12 hex digits>` on bridge interface
+  `br-ir<first 10>`, labelled `intelligence.managed`, `intelligence.run` and
+  `intelligence.netfw.policy` (the policy as JSON). The `br-` prefix matters: the devbox image's
+  `DOCKER-USER` chain lets new connections out only from `docker0`, `br-*` and `tailscale0`.
+- **Policy.** Gateway endpoints (single addresses, default ports 8443 and 3128, anywhere: the
+  tailnet, or the host itself in host gateway mode) and an optional bypass list of public endpoints
+  (private, CGNAT, loopback, link-local, multicast and ULA ranges are refused). TCP only, matched on
+  the connection's original destination, so a port published on the host counts as its address.
+- **Rules.** One table, `inet intelligence_runner`. Its `forward` and `input` base chains look the
+  input interface up in a verdict map and jump to the run's chain, which accepts traffic between the
+  run's own containers and TCP to its endpoints (the host only for gateway endpoints) and rejects
+  the rest (`admin-prohibited`, so a client fails at once). Any `br-ir*` bridge with no entry is
+  rejected, so a run network whose rules are missing has no egress rather than all of it. A drop in
+  any nftables table is final, so the table only narrows what Docker and the host firewall allow.
+  Each change is one `nft -f` transaction.
+- **Lifecycle.** `Create` writes the base rules, makes the network, writes the run's rules and only
+  then returns (attach containers after it, with `ContainerArgs`); if the rules fail, the network
+  it made is removed. `Remove` deletes the network first: while a container is attached Docker
+  refuses and the rules stay; then it removes the run's rules, whether or not they were there.
+  `Reconcile` (for host start, since nftables rules do not survive a reboot and Docker networks do)
+  rewrites every labelled network's rules from its label and removes rules whose network is gone.
+  `Probe` checks Docker and runs the base rules through `nft -c`.
+- **Privilege.** nft needs `CAP_NET_ADMIN`; `Manager.NFT` is the command with any prefix that
+  grants it (`["sudo", "-n", "nft"]` on a host whose client runs as a user).
+- **Acceptance test.** `INTELLIGENCE_NETFW_TEST=1 INTELLIGENCE_NETFW_NFT="sudo -n nft" go test -run
+  Isolation -v ./internal/runner/netfw` fences real networks on the host and probes from `alpine:3`
+  containers: the gateway (played by a public endpoint, `INTELLIGENCE_NETFW_TEST_GATEWAY`, default
+  `one.one.one.one:80`) and the run's own service answer; the gateway's other ports, another
+  internet address, the metadata address, a host listener and a sibling run's service do not; a
+  `--network host` container keeps its egress; a `br-ir*` bridge without rules has none; under
+  `ContainerArgs` the run's service resolves by name while an internet name, a sibling run's service
+  and the host's own name under each of its search domains (its tailnet name, on a tailnet host,
+  found at run time and never printed) do not; and after `Remove` neither network nor rules remain.
+  It skips without Docker egress to the stand-in.
+- **DNS.** Every container on a run network (the run container and its services) must be started
+  with `netfw.ContainerArgs(runID)`: `--network ir-<id> --dns 192.0.2.1 --dns-search .`. Docker's
+  embedded resolver (`127.0.0.11`) still answers the names of containers on the run's network, so
+  services resolve by name, and forwards everything else to its upstream. With the host's resolvers
+  as upstream (a loopback stub such as systemd-resolved's `127.0.0.53`) it forwards from the host's
+  network namespace, where the run's rules never see the query, so a run could resolve internet and
+  tailnet names and carry data out in them. `192.0.2.1` (`netfw.DNSServer`, in TEST-NET-1) makes it
+  forward from the container's namespace instead, where the run's chain rejects the query; no
+  policy may admit TEST-NET-1 or make the sinkhole a gateway. `--dns-search .` drops the host's
+  search domains, which name the tailnet. Containers reach the gateway by address (or an
+  `/etc/hosts` entry), and proxied clients send hostnames for the gateway to resolve.
 
 ### Hosts that come and go
 

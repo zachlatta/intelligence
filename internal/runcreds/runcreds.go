@@ -530,11 +530,28 @@ func (s *Store) MintHostGateway(ctx context.Context, accountID int64, host strin
 
 // RevokeGateway ends the account's gateway token id.
 func (s *Store) RevokeGateway(ctx context.Context, accountID int64, id string) error {
+	return s.revokeGateway(ctx, accountID, "", id)
+}
+
+// RevokeHostGateway ends the account's gateway token id only if it is bound to host: a host's own
+// teardown of its gateway bearer (host-scoped, or derived from one of its runs' roots). Another
+// host's token is ErrNotFound.
+func (s *Store) RevokeHostGateway(ctx context.Context, accountID int64, host, id string) error {
+	if host == "" {
+		return ErrNotFound
+	}
+	return s.revokeGateway(ctx, accountID, host, id)
+}
+
+// revokeGateway revokes a live gateway token of the account; host, if not empty, must be its host.
+// The run_credential_revoked trigger tells the gateway.
+func (s *Store) revokeGateway(ctx context.Context, accountID int64, host, id string) error {
 	if !isUUID(id) {
 		return ErrNotFound
 	}
 	tag, err := s.DB.Exec(ctx, `UPDATE derived_credentials SET revoked_at = $3, revoke_result = 'ok'
-		WHERE id = $1::uuid AND account_id = $2 AND kind = 'gateway' AND revoked_at IS NULL`, id, accountID, s.now())
+		WHERE id = $1::uuid AND account_id = $2 AND kind = 'gateway' AND revoked_at IS NULL
+		  AND ($4 = '' OR host = $4)`, id, accountID, s.now(), host)
 	if err == nil && tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}

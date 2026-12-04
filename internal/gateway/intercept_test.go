@@ -104,6 +104,8 @@ type interceptHarness struct {
 	intercep *Intercept
 	plogs    *lockedBuffer // the intercepted requests' log
 	refusal  *refusingVerifier
+	// answer, if set, answers upstream requests instead of the default echo (after they are seen).
+	answer atomic.Pointer[http.HandlerFunc]
 }
 
 // refusingVerifier is the CONNECT proxy's verifier, until refuse makes every check fail with err:
@@ -141,6 +143,10 @@ func newInterceptHarness(t *testing.T, recorder RequestRecorder, mod func(*Inter
 		ih.up.mu.Lock()
 		ih.up.seen = append(ih.up.seen, interceptSeen{r.Host, r.Method, r.URL.RequestURI(), r.Header.Clone(), b})
 		ih.up.mu.Unlock()
+		if a := ih.answer.Load(); a != nil {
+			(*a)(w, r)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Set-Cookie", "NID=1; Domain=.googleapis.com")
 		_, _ = io.WriteString(w, `{"from":"`+r.Host+`"}`)
