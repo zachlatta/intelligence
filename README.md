@@ -212,6 +212,28 @@ The hierarchy is hosts > workspaces > agents:
   an ephemeral PDW token) and `host_pdw_tokens` (each PDW token minted for a host: PDW's token id,
   its end and idle timeout, syncs, why and when it was revoked here and in PDW, and the token only
   as ciphertext sealed with `INTELLIGENCE_SECRETS_KEY`): Subscription broker, below.
+- Run credentials and the agent API gateway (V2 schema; nothing writes these yet):
+  `run_credentials` (each run container's root credential: run, host, container id, generation,
+  scopes, the token's SHA-256 only, last heartbeat, idle timeout, hard expiry, suspension, and
+  revocation in `revoked_at` with `revoke_reason`; at most one live credential per run),
+  `derived_credentials` (every credential minted from one, `kind` `gateway`, `pdw_token`,
+  `github_installation`, `vault_secret`, `human_secret`, `provider_access`, `pg_role` or
+  `ssh_cert`, with its delivery, upstream reference, a gateway token's hash, providers, routes and
+  budget, expiry, and `revoked_at` with `revoke_result` (`ok`, `already_expired`, `exposed` for a
+  secret that cannot be recalled, or `failed:<why>`); a `gateway` row with no run credential is a
+  host-scoped token), `secret_events` (the secret broker's audit of each mint, fetch, proxied use,
+  revocation, exposure and refusal, by secret name; append-only: a trigger refuses every update,
+  delete and truncate except the cascade of a deleted account), `gateway_requests` (each request
+  through the gateway: run, host, provider, login, model, path, status, token and byte counts,
+  time to first byte and duration, and the request it failed over from), `gateway_login_state`
+  (each subscription login's cooling and newest quota headers), `gateway_affinity` (the login each
+  session is bound to), `gateway_egress` (CONNECT bytes per run or host, destination and minute)
+  and `model_prices` (list API prices per million tokens from a date, the same for every account).
+  Views: `run_llm_usage` (per run, provider and model), `workflow_llm_usage` (per workflow),
+  `login_llm_usage_hourly` (per login and hour) and `gateway_health` (per login over the last
+  hour: errors, rate limits, TTFB p50/p95, cooling). Their `est_cost_usd` prices each request at
+  the list price in effect when it started, and is NULL when one has no price: an estimate, as
+  subscriptions are not billed per token. No row holds a token, a secret's value or a body.
 - `devbox_proposals`, `devbox_instances` (each ephemeral burst devbox's lifecycle state, timers,
   accrued spend, `wiping_started_at`, `wipe_method` and `wipe_verified_at` recorded before deletion,
   and `step`/`step_at`: the provisioning step under way, `order`, `robot_ready`, `rescue`, `install`,
