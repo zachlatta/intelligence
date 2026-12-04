@@ -4430,7 +4430,10 @@ Host (in `~/.config/intelligence/host.env`):
   whichever broker login the gateway picks. A sandbox gets the same base URL unless
   `HOST_SANDBOX_ANTHROPIC_BASE_URL` names another or `HOST_SANDBOX_AGENT_SOCK=1` puts it on a
   bridge network. The usage meters use the relay as their proxy. A relay that cannot listen stops
-  the host client.
+  the host client. The relay lives in the host client's process, so whenever that restarts (a
+  self-update after each server deploy, unless `HOST_AUTOUPDATE=off`; a crash; a manual restart)
+  the agents' streams and tunnels through it are cut and their requests are refused until it is
+  back, a few seconds later.
 - `HOST_GATEWAY_PROXY`: the gateway's CONNECT port, `<host>:<port>`; default `HOST_GATEWAY_URL`'s
   host, port 3128.
 - `HOST_GATEWAY_RELAY`: the relay's loopback address and port; default `127.0.0.1:13128`. It is kept
@@ -4440,8 +4443,10 @@ Host (in `~/.config/intelligence/host.env`):
   CONNECT port intercept TLS for agy's Google hosts, which a host does not trust. The CONNECT port
   tunnels every provider's traffic whatever this says.
 - `HOST_GATEWAY_BUDGET_USD`, `HOST_GATEWAY_CAP_TOKENS`: each host token's budget and token cap
-  (Run credentials, above); default none and the server's default cap. Each new token starts its
-  own cap, so with tokens renewed every 12 hours the cap is per half day.
+  (Run credentials, above); default none and the server's default cap. They bound each minted
+  token, not the host: a token is renewed past half its life (12 hours) and, since it is kept only
+  in memory, minted anew on every start of the host client (a restart, a crash, a self-update), and
+  each new token starts with the whole budget and cap again.
 - `HOST_GATEWAY_AGENTS`: `off` starts new agents as without gateway mode (`HOST_AGENT_PROXY`, the
   leased logins) while the relay keeps serving the agents already pointed at it; default `on`.
 

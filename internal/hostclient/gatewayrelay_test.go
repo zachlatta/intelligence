@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -324,5 +326,108 @@ func TestGatewayAgentEnv(t *testing.T) {
 		if _, err := GatewayAgentEnv(bad, "https://s", nil); err == nil {
 			t.Errorf("relay %q: no error; want a loopback host:port", bad)
 		}
+	}
+}
+
+// The host mints its gateway token with its key: POST /api/v2/hosts/gateway-tokens, JSON spec,
+// 201 with the token. Any other answer is an error that never repeats the server's body, and a
+// redirect is not followed (the host key never goes to another origin).
+func TestMintHostGatewayToken(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var gotPath, gotMethod, gotAuth, gotType string
+	var gotBody map[string]any
+	redirected := false
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		redirected = true
+		mu.Unlock()
+	}))
+	defer other.Close()
+	expires := time.Date(2026, 12, 5, 20, 0, 0, 0, time.UTC)
+	answer := func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"credential_id": "c1", "token": relayTestToken, "host": "host-1",
+			"providers": []string{"claude"}, "cap_tokens": 5_000_000, "expires_at": expires})
+	}
+	var handler http.HandlerFunc
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { handler(w, r) }))
+	defer srv.Close()
+	handler = func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotPath, gotMethod, gotAuth, gotType = r.URL.Path, r.Method, r.Header.Get("Authorization"), r.Header.Get("Content-Type")
+		gotBody = nil
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		mu.Unlock()
+		answer(w)
+	}
+	keyFile := filepath.Join(t.TempDir(), "host.key")
+	if err := os.WriteFile(keyFile, []byte("hk_test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keys := &Keys{File: keyFile, Server: srv.URL, Host: "host-1"}
+	mint := MintHostGatewayToken(nil, srv.URL+"/", keys)
+	budget := 25.5
+	tok, exp, err := mint(t.Context(), GatewayTokenSpec{Providers: []string{"claude"}, BudgetUSD: &budget, CapTokens: 5_000_000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tok != relayTestToken || !exp.Equal(expires) {
+		t.Errorf("minted %q %v", tok, exp)
+	}
+	mu.Lock()
+	if gotMethod != http.MethodPost || gotPath != "/api/v2/hosts/gateway-tokens" || gotAuth != "Bearer hk_test" || gotType != "application/json" {
+		t.Errorf("request %s %s auth %q type %q", gotMethod, gotPath, gotAuth, gotType)
+	}
+	if ps, _ := gotBody["providers"].([]any); len(ps) != 1 || ps[0] != "claude" || gotBody["budget_usd"] != 25.5 || gotBody["cap_tokens"] != 5e6 {
+		t.Errorf("body %v", gotBody)
+	}
+	mu.Unlock()
+
+	// no budget or cap: left out, so the server's defaults apply
+	if _, _, err := mint(t.Context(), GatewayTokenSpec{Providers: []string{"claude"}}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	if _, ok := gotBody["budget_usd"]; ok {
+		t.Errorf("budget_usd sent unset: %v", gotBody)
+	}
+	if _, ok := gotBody["cap_tokens"]; ok {
+		t.Errorf("cap_tokens sent unset: %v", gotBody)
+	}
+	mu.Unlock()
+
+	for name, h := range map[string]http.HandlerFunc{
+		"refused": func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "refused: "+relayTestToken, http.StatusForbidden)
+		},
+		"200 not 201": func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, `{"token":"`+relayTestToken+`"}`)
+		},
+		"redirect": func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, other.URL+"/api/v2/hosts/gateway-tokens", http.StatusTemporaryRedirect)
+		},
+		"unreadable": func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, "not json "+relayTestToken)
+		},
+	} {
+		mu.Lock()
+		handler = h
+		mu.Unlock()
+		tok, _, err := mint(t.Context(), GatewayTokenSpec{Providers: []string{"claude"}})
+		if err == nil || tok != "" {
+			t.Errorf("%s: %q, %v; want an error", name, tok, err)
+			continue
+		}
+		if strings.Contains(err.Error(), relayTestToken) || strings.Contains(err.Error(), "refused:") {
+			t.Errorf("%s: the error repeats the server's body: %v", name, err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if redirected {
+		t.Error("a redirect was followed with the host key")
 	}
 }

@@ -147,13 +147,25 @@ What the gateway needs first:
 Cut over, in this order:
 
 1. Add the `HOST_GATEWAY_` variables to the host's `host.env` (`HOST_GATEWAY_URL`, a budget and
-   cap) and restart `intelligence-host`. Its log says `gateway mode: relay on …` and
+   cap) and restart `intelligence-host`. The budget and cap bound each minted token, not the host:
+   a new token, with the whole budget and cap again, is minted past half the old one's life and on
+   every start of the host client, since the token is kept only in memory. Its log says `gateway mode: relay on …` and
    `gateway token: minted`. Agents started from now on use the gateway; agents already running keep
    their leased logins and the old proxy.
 2. Once the agents started before the cutover have ended, stop leasing the host Claude logins:
    `POST /api/broker/hosts` with the host's other providers only (record the current list first,
    from `broker_lease_hosts`). Its lease files are wiped on its next sync. Codex and agy keep
    their leases: on a V1 host they reach the gateway only through its CONNECT port.
+
+**Host client restarts cut the canary's traffic.** The relay runs inside `intelligence host`.
+Every restart of it closes the relay: a self-update (the host client re-executes itself after each
+server deploy to `main`), a crash (systemd restarts it) or a manual restart. Claude streams in
+progress, CONNECT tunnels (a `git push`, a long download) and requests made in the few seconds
+until it is back all fail, where on V1 the agents talked to their proxy directly and a host client
+restart never touched them. For a measured canary, either set `HOST_AUTOUPDATE=off` on the host for
+the window (updating it once, by hand, at the start), or count the errors at each restart (the
+host client's journal gives the times) apart from the gateway's own. Moving the relay into a
+process of its own is the lasting fix.
 
 Acceptance:
 
