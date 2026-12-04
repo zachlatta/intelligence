@@ -23,6 +23,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/email"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/gatewaybudget"
+	"github.com/zachlatta/intelligence/internal/gatewayhealth"
 	"github.com/zachlatta/intelligence/internal/grimm"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/hostwatch"
@@ -308,6 +309,12 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 			budgets.Push = a.push
 		}
 		go budgets.Run(cfg.Context, time.Minute)
+		// one alert per dependent account when the gateway's heartbeat goes stale, one when it is back
+		gwHealth := &gatewayhealth.Watcher{DB: cfg.DB, Now: cfg.Now}
+		if a.push != nil {
+			gwHealth.Push = a.push
+		}
+		go gwHealth.Run(cfg.Context, time.Minute)
 		if a.pdwTokens != nil {
 			go a.pdwTokens.Run(cfg.Context, time.Minute) // expires and revokes hosts' PDW tokens
 		}

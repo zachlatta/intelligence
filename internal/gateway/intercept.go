@@ -181,7 +181,8 @@ func (c *CA) Leaf(host string) (*tls.Certificate, error) {
 type Intercept struct {
 	CA *CA
 	// Proxy serves intercepted requests: its Verifier checks the run token again on every one (nil
-	// refuses them all), and its Logins, Recorder, Transport and Logf serve them.
+	// refuses them all), and its Router (else Logins), Budgets, Recorder, Transport and Logf serve
+	// them: the gateway gives it the provider routes' own (interceptedProxy).
 	Proxy *Proxy
 
 	hostsOnce sync.Once
