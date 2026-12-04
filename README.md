@@ -32,7 +32,8 @@ One binary, twelve commands:
   (Workflows, below). It reaches the server with the host's key.
 - `intelligence grimm ctl|bus`: what a Grimm session's manager and workers run on their host to hire,
   message, watch and archive workers and to use the session's bus (Grimm, below). It reaches the
-  server with the host's key, as the agent that runs it.
+  server with the host's key, as the agent that runs it. `intelligence grimm sql|schema|describe`
+  is its read-only SQL surface (Grimm's read-only SQL, below).
 - `intelligence hosts intermittent <host> on|off`: marks one of the account's hosts as one that
   comes and goes, or not (Hosts that come and go, below). `intelligence hosts archive <host>` and
   `unarchive <host>` put an old host away and bring it back (Archived hosts, below). It reaches the server with the host's
@@ -2202,6 +2203,16 @@ redeploy or a restart loses nothing.
   (rate-limited, refused at a sign-off) and cancel need the active steer; Grimm never approves,
   denies, answers asks or signs off. A Grimm session's phone gets one push for a linked or
   steered run's ask (Grimm's own); the board's push leaves that phone out until the link is released.
+- **Grimm's read-only SQL**: `intelligence grimm sql "<query>"` (or `-` for stdin, `--file PATH`;
+  `--limit N`, default 100, at most 10000; `--json` prints `/api/sql`'s `{"columns","rows",
+  "rowCount","truncated"}`), `intelligence grimm schema` and `intelligence grimm describe <table>`
+  are the default way a Grimm agent reads Intelligence: the MCP `query`, `schema_overview` and
+  `describe_table` tools, reached with the host's key through `POST /api/grimm/agent`. The caller
+  must be an agent of an active Grimm session on that host and account (as for every `ctl` and
+  `bus` command); the query runs through the same `runReadonly` as `/api/sql`, in a read-only
+  transaction with the same statement timeout, as the host's account's own read-only role, so it
+  sees only that account's rows and cannot write. Without `--json` it prints tab-separated rows
+  with a header and a row count. Changes stay explicit `ctl` and `bus` commands.
 - **The bus**: `intelligence grimm bus post [--to <name|grimm|all>] [--reply <id>] [--kind chat|handoff|question|blocker|result]`
   posts as the calling agent (its `PASEO_AGENT_ID`, which must be an agent of an active session of
   the account on the host whose key made the call). `--reply <id>` links a post to a parent bus
@@ -3110,7 +3121,8 @@ the account and enrollment routes, the host binaries and the streams (with a hos
 - `GET /api/grimm/sessions/{id}/thread?before=<cursor>&limit=<turns>` or `?around=<item_id>`: one
   turn-aligned page of `grimm_thread` rows (`limit` 1 to 50 turns, default 12; at most 300 rows),
   `{"items","more","before"}`, plus `"more_after"` for `around` (404 for an unknown item).
-- `POST /api/grimm/agent` (host key, `X-Paseo-Agent-Id`): an `intelligence grimm` command.
+- `POST /api/grimm/agent` (host key, `X-Paseo-Agent-Id`): an `intelligence grimm` command; `sql`,
+  `schema` and `describe` run one read-only query as the account's read-only role.
 - `GET /api/devboxes`: the account's active burst devboxes and those from the last 24 hours, newest
   first, as JSON: `{"configured", "month_spent_usd", "month_budget_usd", "boxes": [...]}`, each box
   a `devbox_status` row with its `events` (history, oldest first), `runs` (active workflow runs) and

@@ -60,6 +60,10 @@ var promptChanges = []PromptChange{
 		Version: 11,
 		Summary: "Proactive nudges: you now wake once when a linked run has not moved for 45 minutes (queued, waiting on a dependency, or on one step) and once per turn when a worker has had no new activity for 6 minutes; look, then fix it or give the human an updated ETA. A finished run of a multi-run batch carries a one-line rollup (e.g. `3/5 landed; 2 running (~20m ETA)`). The human's chat header now shows live workers, runs, ETAs and reconnect status, so short replies are enough.",
 	},
+	{
+		Version: 12,
+		Summary: "Read-only SQL: `intelligence grimm sql \"SELECT ...\"` (or `-` for stdin; `--limit N`, `--json`) runs one read-only query over Intelligence's public tables and views as this account, and `intelligence grimm schema` / `intelligence grimm describe <table>` find relations and columns. Use it as the default for ad-hoc reads across workflows, runs, events, proposals, the queue, hosts and repositories, Grimm sessions, workers, bus and quota; mutations stay the explicit ctl and bus commands.",
+	},
 }
 
 // CurrentPromptVersion returns the latest Grimm manager prompt/CLI revision number.
@@ -117,7 +121,19 @@ type RebuiltContext struct {
 const (
 	ctlCmd = "intelligence grimm ctl"
 	busCmd = "intelligence grimm bus"
+	sqlCmd = "intelligence grimm sql"
 )
+
+// sqlSection is the read-only SQL surface, in the manager's and workers' prompts: the default for
+// ad-hoc reads of Intelligence's state, while writes stay explicit commands.
+const sqlSection = "Reading Intelligence state (read-only SQL; the default for ad-hoc inspection):\n" +
+	"- `" + sqlCmd + " \"SELECT ...\"` (or `- <<'EOF'` for a long query; `--limit N`, default 100, at most 10000; `--json` for raw columns and rows): " +
+	"one read-only query as this account, with a 5-second timeout. Writes are refused and other accounts' rows are invisible. " +
+	"`intelligence grimm schema` lists every public table and view; `intelligence grimm describe <table>` gives its exact columns: describe before you write a query.\n" +
+	"- Reach for it first for anything the narrow commands do not print, or to filter, join or count: `workflows`, `workflow_runs`, `workflow_run_events`, " +
+	"`workflow_proposals` and `workflow_proposal_status`, `workflow_run_queue`, `hosts`, `host_status` and `host_repositories`, `grimm_sessions`, " +
+	"`grimm_workers` (the roster), `grimm_messages` (the bus), `grimm_directives`, `grimm_workflow_runs` and `grimm_quota`. " +
+	"Every change still goes through an explicit command (`hire`, `say`, `workflow request`, `bus post`, ...), never SQL."
 
 func bullets(directives []string) string {
 	if len(directives) == 0 {
@@ -164,9 +180,11 @@ Before calling `+"`%[1]s workflow request`"+`:
 ## Session
 - Your working directory is the session's git worktree of `+"`%[2]s`"+` on branch `+"`%[3]s`"+`, on host %[4]s. Workers share it for research notes and throwaway prototypes.
 - This worktree is shared with other live workers. Each worker puts temporary files only under `+"`.factory-scratch/<worker-name>/`"+` and, when a repo's AGENTS.md says to clean up `+"`.factory-scratch/`"+`, deletes only that subdirectory. Never delete the whole `+"`.factory-scratch/`"+` or a worker's files while workers are live: remove `+"`.factory-scratch/`"+` only after all workers are archived.
-- Everything about the session (thread, roster, bus, directives, linked workflow runs) is kept by Intelligence; `+"`%[1]s roster`"+`, `+"`%[1]s workflow list`"+`, and `+"`%[5]s read`"+` show it.
+- Everything about the session (thread, roster, bus, directives, linked workflow runs) is kept by Intelligence; `+"`%[1]s roster`"+`, `+"`%[1]s workflow list`"+`, and `+"`%[5]s read`"+` show it, and `+"`%[9]s`"+` reads any of it (see Tools).
 
 ## Tools: the `+"`intelligence grimm`"+` CLI is on your PATH and already bound to this session
+%[10]s
+
 Workflow orchestration (manager-only writes; workers may read):
 - `+"`%[1]s workflow catalog`"+`: list saved workflows (name, trigger, host, steps, description).
 - `+"`%[1]s workflow request --workflow <id|name> [--summary \"<why>\"] [--host H] [--replaces <proposal-id>] [--repo <path>] [--after <run-or-proposal-id>]... [--after-condition on_success|on_any_finish] [--secret-slot \"<name>[: <purpose>]\"]... [--multiline-secret-slot \"<name>[: <purpose>]\"]... - <<'EOF'`"+`: propose starting a saved workflow run (never starts a run itself). It already attaches its own approval card to your reply in this turn, and several requests in one turn share one **Approve all (N)** button, so do not also `+"`%[1]s attach`"+` a proposal you just requested. Use `+"`--replaces`"+` to supersede an earlier pending proposal. Use `+"`--after`"+` (repeatable) with optional `+"`--after-condition on_success|on_any_finish`"+` to wait for upstream run/proposal(s), and `+"`--secret-slot`"+` / `+"`--multiline-secret-slot`"+` to declare optional secret slots the human may fill at launch (metadata only, never values). The run starts on the workflow's host (the catalog's `+"`host=`"+`) unless you pass `+"`--host H`"+`, one of the account's hosts: use it when the workflow's host is short of memory or busy, or the work needs another host. With `+"`--host`"+`, `+"`--repo`"+` must be the repository's path on that host (Intelligence's `+"`host_repositories`"+` lists each host's repositories); the card shows the chosen host, and an unknown host or a repository that host has not reported is refused.
@@ -207,7 +225,7 @@ Research & prototype workers (never for real production changes):
 
 ## Standing directives (at session start; `+"`%[1]s directive list`"+` has the current ones)
 %[7]s
-`, ctlCmd, s.Repo, s.Branch, s.Host, busCmd, s.MaxWorkers, bullets(directives), MaxTrackedRunsPerSession)
+`, ctlCmd, s.Repo, s.Branch, s.Host, busCmd, s.MaxWorkers, bullets(directives), MaxTrackedRunsPerSession, sqlCmd, sqlSection)
 	if s.Sandbox {
 		fmt.Fprintf(&b, "\n## Sandbox\n- This session runs inside an isolated Docker sandbox container on %s (image `%s`), with the session worktree bind-mounted at the same path.\n", s.Host, s.SandboxImage)
 	}
@@ -313,6 +331,8 @@ You have a hire budget of %[1]d: you may hire sub-workers to split your assignme
 - This worktree is shared with other live workers. Put temporary files only under `+"`.factory-scratch/%[1]s/`"+` and, when a repo's AGENTS.md says to clean up `+"`.factory-scratch/`"+`, delete only that subdirectory — never the whole `+"`.factory-scratch/`"+` or a peer's files.
 - Keep work read-only for production repositories and systems: real software or system changes go through human-approved Intelligence workflows, not direct Grimm worker edits. Throwaway prototypes stay in this session worktree; research notes go in its `+"`work/YYYY-MM-DD-*`"+` folder (see Rules for landing them).
 - You may read linked workflow runs (`+"`%[8]s workflow catalog|list|status|events|peek`"+`), but only the Grimm manager can request or guide workflows.
+
+%[16]s
 - Peer workers on this task: %[5]s
 
 ## Standing directives
@@ -351,7 +371,7 @@ One exception: in desk, land your own `+"`work/YYYY-MM-DD-*`"+` notes on desk ma
 
 Do your assignment thoroughly in your working directory and post your result once on the bus as above. Posting a plan or coordinating with peers on the bus is optional — only post when it helps, and use `+"`--kind question`"+` or `+"`--kind blocker`"+` if you are stuck. Do not write your result out again: your final reply can be one line (for example "Posted my result as bus #N.").`,
 		name, role, s.Repo, s.Branch, peerList, bullets(directives), busCmd, ctlCmd, strings.TrimSpace(task),
-		hiredBy, resultTo, readsIt, askLine, agentsRule, team)
+		hiredBy, resultTo, readsIt, askLine, agentsRule, team, sqlSection)
 }
 
 // subUpdateText is the batched message that wakes a parent worker with its sub-workers' news.

@@ -24,11 +24,19 @@ const (
 )
 
 // CLIUsage is `intelligence grimm`'s help.
-const CLIUsage = `usage: intelligence grimm ctl|bus <command> [...]
+const CLIUsage = `usage: intelligence grimm sql|schema|describe|ctl|bus <command> [...]
 
 Grimm's agents run these on their host; each acts as the agent that runs it (PASEO_AGENT_ID).
-A message, task or rule is the rest of the line, - for stdin, or --file PATH.
+A message, task, rule or query is the rest of the line, - for stdin, or --file PATH.
 
+Read with SQL first: every read below is also a read-only SQL query over Intelligence's public
+tables and views (workflows, runs, events, proposals, queue, hosts and repositories, Grimm
+sessions, workers, bus, quota). Mutations stay the explicit ctl and bus commands.
+
+  sql <query>|- [--limit N] [--json]     one read-only SQL query as this account (default 100 rows, at most 10000;
+                                         5-second timeout; writes and other accounts' rows are refused). Quote the query.
+  schema [--json]                        every public table and view, with its description
+  describe <table> [--json]              one table's or view's columns and types
   ctl quota                              plan headroom and where the next hire goes
   ctl roster                             who is hired, their tasks, statuses and last replies
   ctl hire --role <role> [--name <name>] [--provider <provider|provider/model>] [--model <provider/model|model>] [--speed priority|ultrafast] [--budget N] <task>|-
@@ -77,6 +85,9 @@ A message, task or rule is the rest of the line, - for stdin, or --file PATH.
                                          to grimm: over 1500 characters needs --summary (at most 400); the full body is kept
 
 It reaches the server with this host's key (HOST_SERVER and the key, as the host client has them).`
+
+// sqlVerbs are the read-only SQL commands: top-level (`intelligence grimm sql`) or under ctl.
+var sqlVerbs = map[string]bool{"sql": true, "schema": true, "describe": true}
 
 // CLI runs `intelligence grimm args...` and returns its exit code.
 func CLI(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer, client *http.Client) int {
@@ -142,10 +153,16 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 	if (len(args) > 0 && isHelp(args[0])) || (len(args) > 1 && isHelp(args[1])) {
 		return c, flag.ErrHelp
 	}
-	if len(args) < 2 || (args[0] != "ctl" && args[0] != "bus") {
-		return c, errors.New("want ctl or bus, then a command")
+	var group, verb string
+	var rest []string
+	switch {
+	case len(args) > 0 && sqlVerbs[args[0]]:
+		group, verb, rest = "ctl", args[0], args[1:]
+	case len(args) < 2 || (args[0] != "ctl" && args[0] != "bus"):
+		return c, errors.New("want sql, schema, describe, ctl or bus, then a command")
+	default:
+		group, verb, rest = args[0], args[1], args[2:]
 	}
-	group, verb := args[0], args[1]
 	var pos []string
 	file, dash := "", false
 	flags := map[string]*string{
@@ -184,7 +201,7 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 	mine := false
 	unread := false
 	allFlag := false
-	rest := args[2:]
+	jsonFlag := false
 	if group == "ctl" && verb == "--state-dir" && len(args) > 3 {
 		verb, rest = args[3], args[4:]
 	}
@@ -324,6 +341,8 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 			allFlag = true
 		case a == "--tree":
 			c.Tree = true
+		case a == "--json":
+			jsonFlag = true
 		case a == "-":
 			dash = true
 		case strings.HasPrefix(a, "--"):
@@ -339,6 +358,12 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 		return c, errors.New("--secret-slot and --multiline-secret-slot are only valid on ctl workflow request")
 	}
 	c.SecretSlots = secretSlots
+	if jsonFlag {
+		if group != "ctl" || !sqlVerbs[verb] {
+			return c, errors.New("--json is only valid on sql, schema and describe")
+		}
+		c.Format = "json"
+	}
 	readText := func(from int, maxBytes int64) (string, error) {
 		switch {
 		case file != "":
@@ -360,6 +385,25 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 	}
 	var err error
 	switch group + " " + verb {
+	case "ctl sql":
+		c.Verb = verb
+		if dash && len(pos) > 0 {
+			return c, errors.New("sql takes the query as one quoted argument, or on stdin with - alone")
+		}
+		if c.Text, err = text(0); err == nil && strings.TrimSpace(c.Text) == "" {
+			err = errors.New("sql needs a query: intelligence grimm sql \"SELECT ...\" (or - for stdin)")
+		}
+	case "ctl schema":
+		c.Verb = verb
+		if len(pos) != 0 {
+			return c, errors.New("schema takes no arguments; describe <table> lists one relation's columns")
+		}
+	case "ctl describe":
+		c.Verb = verb
+		if len(pos) != 1 {
+			return c, errors.New("describe needs one table or view name, such as grimm_workers")
+		}
+		c.Args = pos
 	case "ctl quota", "ctl roster":
 		c.Verb = verb
 	case "ctl hire":
