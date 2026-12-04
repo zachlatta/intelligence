@@ -28,8 +28,9 @@ const loginMargin = time.Minute
 // connection is up; every change to a login notifies it and the cache is dropped, so a refreshed
 // token is in use within moments. While not listening, every call reads the row.
 //
-// Choice of login is simple for now: the account's enabled login for the provider, not waiting for
-// re-enrollment, whose access token lasts longest. Quota-aware routing and affinity come later.
+// Its choice of login is simple: the account's enabled login for the provider, not waiting for
+// re-enrollment, whose access token lasts longest. The gateway itself routes with a Router
+// (quota-aware, with session affinity); Logins serves a Proxy without one.
 type Logins struct {
 	DB       *pgxpool.Pool
 	Box      *secretbox.Box   // INTELLIGENCE_SECRETS_KEY, as the server's

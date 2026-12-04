@@ -21,6 +21,10 @@ type Usage struct {
 	CacheReadTokens  int64  `json:"cache_read_tokens,omitempty"`
 	OutputTokens     int64  `json:"output_tokens,omitempty"`
 	ReasoningTokens  int64  `json:"reasoning_tokens,omitempty"`
+	// StreamError is the type (or code) of an error event the provider sent inside a stream that
+	// had begun, such as overloaded_error: the routing treats a rate-limit one as a 429 that came
+	// after bytes reached the client. Not stored.
+	StreamError string `json:"-"`
 }
 
 // usageParser reads one provider's response: each SSE event of a stream, or a whole JSON body.

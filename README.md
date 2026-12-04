@@ -491,16 +491,37 @@ each CLI behaves behind it.
   does not allow the provider is 403; a caller that is not a tailnet node is 401. Errors from the
   gateway itself use the provider's error JSON with an `intelligence_*` type
   (`intelligence_unauthorized`, `intelligence_forbidden`, `intelligence_no_login`,
-  `intelligence_gateway_unavailable`, `intelligence_upstream_unreachable`).
+  `intelligence_run_busy`, `intelligence_throttled`, `intelligence_gateway_unavailable`,
+  `intelligence_upstream_unreachable`).
 - **Credentials.** Every client credential and forwarding header (`Authorization`, `x-api-key`,
   `Proxy-Authorization`, `Cookie`, `Forwarded`, `X-Forwarded-*`, `X-Real-Ip`, `Tailscale-*`) is
   stripped, and the account's broker login's access token is injected as the bearer, with
   `anthropic-beta: oauth-2025-04-20` merged in if missing (Anthropic) or `chatgpt-account-id` set
-  (Codex). The gateway reads the token from the
-  login's sealed `broker_provider_logins` row (`INTELLIGENCE_SECRETS_KEY`) and caches it only while
-  its `LISTEN broker_login_refreshed` connection is up; the broker in the server is still the only
-  refresher. For now the login is the account's enabled one with the longest-lived token; with
-  none, 503 `intelligence_no_login`.
+  (Codex). The gateway reads the token from the login's sealed `broker_provider_logins` row
+  (`INTELLIGENCE_SECRETS_KEY`), picked as below; the broker is still the only code that spends a
+  refresh token.
+- **Which login (quota-aware routing).** Each session (provider, run (or a host-scoped token's
+  host), and the CLI's session id: Claude Code's `x-claude-code-session-id`, Codex's `session-id`,
+  else the token's) stays on the login its first request was given, in `gateway_affinity` until
+  the token ends, so its prompt cache and server-side state stay on one account. An unbound session
+  gets the eligible login with the most headroom, the lower of its 5-hour and 7-day remaining
+  percent from its newest quota headers (`gateway_login_state.last_headers`), else from
+  `usage_pace`, else taken as unused. Eligible: enabled, not `needs_enroll`, a live access token,
+  and not cooling. A rate-limit or overload answer (429, 529, or a quota marked `rejected`) cools
+  the login until the provider's reset (`retry-after`, else the exhausted window's reset, else a
+  minute; 30 s for an overload), in `gateway_login_state.cooling_until`. If it comes before any
+  byte reached the client, the session is rebound to the next best login and the request is sent
+  there once (requests over 32 MiB are not kept to send again); the client never sees it, and the
+  `gateway_requests` row names the attempt it failed over from. After bytes have streamed (an error
+  event inside the stream), it passes through and the CLI's own retry lands on the rebound login.
+  A 401 asks the broker to refresh the login if the refused token is still its current one (under
+  the broker's advisory lock, so racing requests refresh it once) and is sent once more. With no
+  eligible login, the client gets 429 `intelligence_no_login` with `retry-after` the soonest a
+  cooling login comes back (503 if none will by itself). Fairness: each run (or host-scoped token)
+  has at most 8 requests in flight (a ninth waits up to a minute, then 429
+  `intelligence_run_busy`), and a token bucket on each login (2 requests a second, bursts of 60;
+  a request held up to 30 s, then 429 `intelligence_throttled`), so one runaway run cannot drain a
+  shared login for every other.
 - **Pass-through.** Every other request header and the body go upstream byte for byte; the
   response streams back as it comes (each chunk flushed) with its status, headers and encoding,
   but no `Set-Cookie`. An upstream that sends nothing for 10 minutes is cut.
