@@ -246,7 +246,10 @@ The hierarchy is hosts > workspaces > agents:
   `gateway_budget_events` (each time a run, or a host-scoped or session token, went over its token
   cap: used and cap, `waiting_budget` or `alert`, and when the server pushed it),
   `gateway_revocations` (each use of a run's gateway kill switch: soft or hard, how many tokens it
-  ended) and `model_prices` (list API prices per million tokens from a date, the same for every
+  ended), `gateway_heartbeats` (each gateway process's version, start and last beat, every 30
+  seconds, the same for every account), `gateway_health_alerts` (each time the newest heartbeat
+  went stale while the account held live gateway tokens: the last beat, how many tokens, when the
+  server noticed and when the gateway beat again) and `model_prices` (list API prices per million tokens from a date, the same for every
   account). `derived_credentials` also keeps a gateway token's `cap_tokens`, `cap_source`
   (`requested`, `workflow_median` or `default`) and `cap_exceeded_at`, and `workflow_runs.status`
   may be `waiting_budget` (V2 runs only). Views: `run_llm_usage` (per run, provider and model),
@@ -656,6 +659,12 @@ each CLI behaves behind it.
   prefixed with the host, and routed like the routes' (the same Router: session affinity,
   failover on a rate limit, the in-flight cap and token buckets, and token caps). Google sends no
   quota headers.
+- **Health.** With a database, each gateway process writes its `gateway_heartbeats` row every 30
+  seconds, draining included (`internal/gatewayhealth`). The server checks the newest every
+  minute: once it is over 3 minutes old, each account holding a live gateway token gets one
+  `gateway_health_alerts` row, one notification event (`gateway_health`) and one push, never
+  repeated while the gateway stays down, and one more of each when it beats again. Nothing alerts
+  before a gateway has ever beaten.
 - **WebSockets, off by default.** With `-websockets` (`INTELLIGENCE_GATEWAY_WEBSOCKETS=true`) the
   gateway relays Codex's Responses over WebSocket: only `GET /backend-api/codex/responses` with an
   Upgrade (what the built-in ChatGPT provider, or a custom one with `supports_websockets = true`,

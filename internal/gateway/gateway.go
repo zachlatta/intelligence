@@ -14,8 +14,9 @@
 // SecretRoutes.Cut). Its proxy port is the CONNECT proxy (ConnectProxy): general egress for git,
 // npm and the rest, with the same token check, counted per run and destination in gateway_egress
 // (Egress); with a CA (INTELLIGENCE_GATEWAY_CA) it intercepts TLS for Antigravity's few
-// hard-coded Google hosts (Intercept). Without a database the proxy port accepts and at once
-// closes connections. On SIGTERM it drains both.
+// hard-coded Google hosts (Intercept), through the same Router. With a database it beats in
+// gateway_heartbeats, and the server alerts when that goes stale (gatewayhealth). Without one the
+// proxy port accepts and at once closes connections. On SIGTERM it drains both.
 package gateway
 
 import (
@@ -35,6 +36,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/gatewayauth"
+	"github.com/zachlatta/intelligence/internal/gatewayhealth"
 	"github.com/zachlatta/intelligence/internal/secretbox"
 	"github.com/zachlatta/intelligence/internal/secretbroker"
 	"github.com/zachlatta/intelligence/internal/subbroker"
@@ -321,6 +323,8 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		router.Run,
 		recorder.Run,
 		egress.Run,
+		// The server alerts when this beat goes stale (gatewayhealth.Watcher).
+		func(c context.Context) { gatewayhealth.RunHeartbeat(c, pool, instanceName(), version, nil) },
 	} {
 		wg.Add(1)
 		go func() { defer wg.Done(); run(bg) }()
@@ -340,6 +344,14 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 func interceptedProxy(p *Proxy) *Proxy {
 	return &Proxy{Verifier: p.Verifier, Logins: p.Logins, Router: p.Router, Recorder: p.Recorder, Budgets: p.Budgets,
 		Transport: p.Transport, IdleTimeout: p.IdleTimeout, Logf: p.Logf, Now: p.Now}
+}
+
+// instanceName names this gateway process in gateway_heartbeats: its hostname (the container's).
+func instanceName() string {
+	if h, err := os.Hostname(); err == nil && h != "" {
+		return h
+	}
+	return "gateway"
 }
 
 // Serve serves on the two listeners until ctx ends. Then it stops accepting on both and waits up
