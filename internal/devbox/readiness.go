@@ -587,8 +587,9 @@ func (r *Reconciler) latestDevboxCommand(ctx context.Context, hostName, kind str
 // model group member of the account names and a permanent (non-ephemeral, unarchived) host of the
 // account offers, but hostName does not. Only permanent hosts that could take a hire now count:
 // online (a stream, connected to Paseo, seen in the last minute, as verifyOne asks of the box),
-// since hosts.providers keeps an offline host's last catalog and eligibility refuses it anyway. It is the same test eligibility applies ("Model or
-// thinking unavailable"), so a box with drift would refuse hires the rest of the fleet takes.
+// since hosts.providers keeps an offline host's last catalog and eligibility refuses it anyway.
+// It is the same test eligibility applies ("Model or thinking unavailable"), so a box with drift
+// would refuse hires the rest of the fleet takes.
 // Each pair reads "provider model (thinking)", or "provider model" without a thinking level.
 func (r *Reconciler) modelCatalogDrift(ctx context.Context, accountID int64, hostName string, providers []string, now time.Time) ([]string, error) {
 	rows, err := r.DB.Query(ctx, `WITH wanted AS (

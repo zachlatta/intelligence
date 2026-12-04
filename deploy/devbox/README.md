@@ -134,7 +134,8 @@ with `rebuild`:
 1. `refreshversions` writes a copy of `versions.env` to `.factory-scratch/devbox/` with every input at
    its newest release that is at least a day old: the apt snapshot and npm cutoff (that day's
    midnight), Paseo, Codex, Claude Code's stable channel, Go, Node (same major), Bun, uv, Docker CE,
-   Tailscale and the `ubuntu` base digest, each sha256 from its vendor. A source it cannot read
+   Tailscale and the `ubuntu` base digest, each sha256 from its vendor (Go, Docker CE, Tailscale
+   and the base digest have no release time to read, so they take the newest). A source it cannot read
    keeps its pin, with a warning. The committed `versions.env` stays the baseline.
 2. `image/build` builds from that copy (`DEVBOX_VERSIONS`); the version ends in `-v<hash of its
    pins>`, and the manifest records every version.
@@ -293,9 +294,10 @@ none active), `DEVBOXES_IMAGE_PUBLISHERS`, `DEVBOXES_IMAGE_KEEP`, `DEVBOXES_SERV
   listed under exactly that ID with its thinking levels (the flat `gemini-4-neon-high` of Paseo
   before 0.17 does not count), the box's Paseo must be at least `MinDevboxPaseoVersion` (0.17.0),
   and every (provider, model, thinking) an enabled model group member names for `claude` or
-  `antigravity` that a permanent host of the account offers must be on the box too, the same test
-  hire eligibility applies; `last_error` names each missing pair. Set `DEVBOXES_GITHUB_TOKEN` (delivered to RAM tmpfs via `/api/broker/leases/sync`
-  only for active ephemeral devboxes), plus optional `DEVBOXES_GIT_USER_NAME` and
+  `antigravity` that a permanent host of the account online now offers must be on the box too, the
+  same test hire eligibility applies; `last_error` names each missing pair. Set
+  `DEVBOXES_GITHUB_TOKEN` (delivered to RAM tmpfs via `/api/broker/leases/sync` only for active
+  ephemeral devboxes), plus optional `DEVBOXES_GIT_USER_NAME` and
   `DEVBOXES_GIT_USER_EMAIL`. Repositories can be chosen at proposal/approval time (defaulting to
   queued runs and pending run proposals) or added on a running box via `POST /api/devboxes/{id}/repos`,
   `/hosts#devboxes`, or `intelligence hosts add-repo <host> <repo> [--dir <path>]` (and re-checked

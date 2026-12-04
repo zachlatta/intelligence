@@ -2,7 +2,9 @@
 // newest release that is at least a day old (the cooldown keeps a just-published, possibly pulled
 // release out of the image): the apt snapshot and npm cutoff, Paseo, Codex, Claude Code, Go,
 // Node (same major), Bun, uv, Docker CE, Tailscale and the base image digest, each download's
-// sha256 from its vendor. A source that cannot be read keeps its current pin, with a warning.
+// sha256 from its vendor. Go, Docker CE, Tailscale and the base image publish no release time in
+// the indexes read here, so they take the newest release without the cooldown. A source that
+// cannot be read keeps its current pin, with a warning.
 //
 //	go run ./deploy/devbox/refreshversions -in deploy/devbox/versions.env -out <file>
 //
