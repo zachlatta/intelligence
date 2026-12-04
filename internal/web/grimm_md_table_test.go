@@ -62,8 +62,11 @@ func TestGrimmMarkdownTablesScrollInTheirOwnWrapper(t *testing.T) {
 
 	for _, sel := range []string{".g-md th", ".g-md td"} {
 		cell := cssDecls(css, sel)
-		if cell["overflow-wrap"] != "normal" || cell["word-break"] != "normal" {
-			t.Errorf("%s needs overflow-wrap: normal and word-break: normal (got %q, %q) so cells never break mid-word", sel, cell["overflow-wrap"], cell["word-break"])
+		// break-word, not anywhere: anywhere lowers a column's min-content to one letter, which
+		// squeezed every column on a phone; break-word only breaks a string too long for the
+		// cell's 22rem cap (a URL, an identifier), so it wraps instead of spilling into the next cell.
+		if cell["overflow-wrap"] != "break-word" || cell["word-break"] != "normal" {
+			t.Errorf("%s needs overflow-wrap: break-word and word-break: normal (got %q, %q)", sel, cell["overflow-wrap"], cell["word-break"])
 		}
 		if cell["padding"] == "" {
 			t.Errorf("%s has no padding", sel)

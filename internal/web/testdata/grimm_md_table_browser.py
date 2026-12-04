@@ -2,7 +2,8 @@
 
 At 390x844 (phone) and 1280x860 (desktop): every rendered table sits in a .g-table-wrap that
 scrolls sideways (overflow-x: auto); the wide table's columns keep readable widths (no column
-squeezed to a letter or two, header words never broken) and padded cells; on the phone the wide
+squeezed to a letter or two, header words never broken) and padded cells, and no cell's text (a
+long URL, inline code, an unbroken word) spills past its cell; on the phone the wide
 table is wider than its wrapper and scrolls inside it, while the page, the message and the
 wrapper stay inside the viewport. The narrow table never scrolls. Writes PNG frames to out_dir.
 Exit 77 skips.
@@ -61,7 +62,7 @@ MEASURE = """() => {
       const cells = [...t.querySelectorAll('th, td')].map((c) => {
         const s = getComputedStyle(c);
         const r = c.getBoundingClientRect();
-        return { text: c.textContent, w: r.width, h: r.height, padL: parseFloat(s.paddingLeft), padT: parseFloat(s.paddingTop),
+        return { text: c.textContent, w: r.width, h: r.height, scrollW: c.scrollWidth, clientW: c.clientWidth, padL: parseFloat(s.paddingLeft), padT: parseFloat(s.paddingTop),
                  lineH: parseFloat(s.lineHeight) || parseFloat(s.fontSize) * 1.4 };
       });
       return { overflowX: cs.overflowX, touch: cs.webkitOverflowScrolling || '', left: wr.left, right: wr.right,
@@ -91,6 +92,7 @@ def verify(page, name):
         for c in w["cells"]:
             check(c["padL"] >= 6 and c["padT"] >= 3, f"{name}: {label} cell {c['text']!r} padding {c['padL']}/{c['padT']}")
             check(c["w"] >= 40, f"{name}: {label} cell {c['text']!r} squeezed to {c['w']:.0f}px")
+            check(c["scrollW"] <= c["clientW"] + 1, f"{name}: {label} cell {c['text'][:40]!r} text overflows its cell ({c['scrollW']} > {c['clientW']})")
     # Headers and short values stay on one line: a squeezed column breaks them across lines.
     for c in wide["cells"][:7]:
         check(c["h"] <= c["lineH"] + 2 * c["padT"] + 4, f"{name}: header {c['text']!r} wraps ({c['h']:.0f}px tall)")
