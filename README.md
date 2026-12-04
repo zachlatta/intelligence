@@ -1597,11 +1597,49 @@ now (`cpus_free` and `mem_free` from its newest minute, null without one in the 
 override's `max_concurrent_runs`; null when neither limits), `active_runs` and `slots_free`.
 
 `hosts.runtime` (`paseo`, the default; `container`; `both`) and `hosts.lifecycle` (`enrolling`,
-`ready`, the default, `draining`, `drained`, `retired`, `lost`) are for V2's container runs and its
-pool scheduler, which are not enabled yet. A trigger keeps `hosts.draining`, which the queue, start
-retries and the devbox reconciler use, in step with `lifecycle`: setting either sets the other
+`ready`, the default, `draining`, `drained`, `retired`, `lost`) are for V2's container runs (not
+enabled yet) and its pool scheduler (below). A trigger keeps `hosts.draining`, which the queue,
+start retries and the devbox reconciler use, in step with `lifecycle`: setting either sets the other
 (`draining` is `lifecycle` `draining` or `drained`). An `enrolling` host becomes `ready` when its first
 capacity frame arrives. Nothing in V1's queue reads the capacity: it still admits by host minutes.
+
+### Pool scheduler (V2)
+
+`internal/scheduler` places V2 container runs (`workflow_runs.runtime = 'container'`, not enabled
+yet) on hosts. V1 (`paseo`) runs and hosts are never its business: the queue above still places
+them. The server runs a pass every 15 seconds.
+
+A container run waits in its account's pool, not on a host: `scheduler.Enqueue` keeps what it
+needs in `run_placements` (CPUs, memory and disk to book, whole GPUs with a least VRAM and a model
+glob, labels, architecture, OCI runtime, and a host when the definition pins one), sets the run
+`queued` with `workflow_runs.pool`, and refuses a run that no host of the pool could take however
+idle. Each pass, per account and pool under one advisory lock, takes the waiting runs in the queue's
+order (started by hand, immediate, runs whose host was lost, answered, oldest), and for each:
+
+- **Filters** the pool's hosts with runtime `container` or `both`: lifecycle `ready`, `available`,
+  a container engine, a capacity frame, the run's labels, architecture, OCI runtime and free GPUs,
+  a free run slot, and room. Room is the tighter of the host's book (`host_capacity`'s allocatable
+  less what its placed, room-holding container runs booked) and its newest minute (memory available
+  less the reserves, less what runs still starting will take, less 5% of allocatable).
+- **Scores** the hosts that fit: 25 × fit (free memory left after it, of allocatable: spread on
+  owned hosts, pack on ephemeral ones), 15 for an owned host, −20 × the newest minute's CPU or
+  memory pressure, −30 for a host with free GPUs when the run needs none, +5 for the host of the
+  workflow's last succeeded container run. The highest wins; ties go by name.
+- **Places** the run there: `run_placements.host` and its GPUs, the run `starting` on that host.
+  A run no host fits stays queued and says why in `queue_reason` (the binding constraint on the
+  roomiest host that could take it), and lighter runs behind it may still go.
+
+Every decision is in `scheduler_decisions`: `placed`, `queued` (once per new reason), `lost` or
+`failed`, with each host weighed (`candidates`: eligible or why not, score and terms, free memory
+and CPUs) and the weights used.
+
+A `ready` container host that is not intermittent and whose stream has been gone 5 minutes becomes
+`lost`, and `ready` again once it is available. Every room-holding run on a host that is gone (lost,
+retired, archived, or silent 5 minutes whatever its lifecycle, so a draining host's runs too) has
+its run credentials revoked (`host_lost`), a `host_lost` event, and waits in its pool again, ahead
+of the others, to go on from its current step on another host: once. That placement is a
+`reschedule` in `workflow_run_host_moves`. A run that loses a second host fails. An intermittent
+host that is away keeps its runs.
 
 ### The eBPF probe
 

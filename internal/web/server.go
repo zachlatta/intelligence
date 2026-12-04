@@ -29,6 +29,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/hostwatch"
 	"github.com/zachlatta/intelligence/internal/pdwtokens"
 	"github.com/zachlatta/intelligence/internal/runcreds"
+	"github.com/zachlatta/intelligence/internal/scheduler"
 	"github.com/zachlatta/intelligence/internal/secretbox"
 	"github.com/zachlatta/intelligence/internal/secretbroker"
 	"github.com/zachlatta/intelligence/internal/subbroker"
@@ -84,6 +85,9 @@ type Config struct {
 	// workflow.QueueEvery), on every host minute and whenever a run ends.
 	QueueLimits   *workflow.Limits
 	QueueInterval time.Duration
+	// SchedulerInterval is how often V2's pool scheduler places container runs and takes back the
+	// runs of lost hosts (default scheduler.Every).
+	SchedulerInterval time.Duration
 	// StreamPing is how often the server pings each host's stream, and StreamPingTimeout how long
 	// it waits for the pong before it drops the stream; defaults streamPing and streamPingTimeout.
 	StreamPing        time.Duration
@@ -297,6 +301,9 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		go a.runQueueKicks(cfg.Context, a.startQueued)
 		a.wf.Deferred = a.background
 		go a.wf.RunQueue(cfg.Context, cfg.QueueInterval)
+		// V2 container runs: placed on their pool's hosts, and again when a host is lost. V1 runs
+		// and paseo hosts are the queue's.
+		go (&scheduler.Scheduler{DB: cfg.DB, Now: cfg.Now}).Run(cfg.Context, cfg.SchedulerInterval)
 		go a.wf.RunStartRetries(cfg.Context)
 		go a.wf.RunStallWatchdog(cfg.Context)
 		go a.wf.RunInterruptionRecovery(cfg.Context)
