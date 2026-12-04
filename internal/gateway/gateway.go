@@ -122,7 +122,6 @@ func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (C
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
 	}
-	var err error
 	if fs.NArg() > 0 {
 		return Config{}, fmt.Errorf("intelligence gateway takes no arguments, got %q", fs.Args())
 	}
@@ -132,9 +131,11 @@ func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (C
 	if c.SpoolMax <= 0 {
 		return Config{}, fmt.Errorf("spool bound %d is not positive", c.SpoolMax)
 	}
-	if c.ConnectDeny, err = ParseDenyList(deny); err != nil {
+	denyList, err := ParseDenyList(deny)
+	if err != nil {
 		return Config{}, err
 	}
+	c.ConnectDeny = denyList
 	return c, nil
 }
 
