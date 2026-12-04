@@ -60,6 +60,9 @@ type Config struct {
 	// SpoolDir holds request records while the database is unreachable; SpoolMax bounds it in bytes.
 	SpoolDir string
 	SpoolMax int64
+	// WebSockets relays Codex's Responses over WebSocket (Proxy.WebSockets). Off by default:
+	// upgrades are refused and Codex uses HTTP streaming.
+	WebSockets bool
 }
 
 // ParseConfig reads the gateway's flags; each falls back to its INTELLIGENCE_GATEWAY_ variable,
@@ -78,6 +81,13 @@ func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (C
 			return Config{}, fmt.Errorf("INTELLIGENCE_GATEWAY_TRUST_FORWARDED: %w", err)
 		}
 		c.TrustForwarded = b
+	}
+	if v := getenv("INTELLIGENCE_GATEWAY_WEBSOCKETS"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("INTELLIGENCE_GATEWAY_WEBSOCKETS: %w", err)
+		}
+		c.WebSockets = b
 	}
 	if v := getenv("INTELLIGENCE_GATEWAY_SPOOL_DIR"); v != "" {
 		c.SpoolDir = v
@@ -110,6 +120,7 @@ func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (C
 	fs.StringVar(&c.TailscaleSocket, "tailscale-socket", c.TailscaleSocket, "tailscaled's local API socket, for WhoIs; env INTELLIGENCE_GATEWAY_TAILSCALE_SOCKET")
 	fs.BoolVar(&c.TrustForwarded, "trust-forwarded", c.TrustForwarded, "on loopback connections (tailscale serve), take the caller from X-Forwarded-For; env INTELLIGENCE_GATEWAY_TRUST_FORWARDED")
 	fs.StringVar(&c.SpoolDir, "spool-dir", c.SpoolDir, "where request records wait while the database is unreachable; env INTELLIGENCE_GATEWAY_SPOOL_DIR")
+	fs.BoolVar(&c.WebSockets, "websockets", c.WebSockets, "relay Codex's Responses over WebSocket frame by frame (off: upgrades are refused with 403); env INTELLIGENCE_GATEWAY_WEBSOCKETS")
 	fs.Int64Var(&c.SpoolMax, "spool-max-bytes", c.SpoolMax, "the spool's bound; env INTELLIGENCE_GATEWAY_SPOOL_MAX_BYTES")
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
@@ -172,6 +183,7 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		Logins:                     logins,
 		Recorder:                   recorder,
 		TrustForwardedFromLoopback: c.TrustForwarded,
+		WebSockets:                 c.WebSockets,
 	}
 	// The listeners and the recorder outlive ctx (SIGTERM) until the drain is over, so the last
 	// streams are still checked against revocations and recorded.
@@ -218,12 +230,23 @@ func Serve(ctx context.Context, c Config, httpLn, proxyLn net.Listener) error {
 	log.Printf("intelligence gateway draining: waiting up to %v for requests in flight", c.DrainTimeout)
 	drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.DrainTimeout)
 	defer cancel()
+	// Shutdown does not wait for hijacked connections (WebSocket sessions): the routes' Drain
+	// does, within the same timeout, and cuts what is left after it.
+	sessions, _ := c.Routes.(interface{ Drain(context.Context) error })
 	if err := srv.Shutdown(drain); err != nil {
 		_ = srv.Close()
+		if sessions != nil {
+			_ = sessions.Drain(drain)
+		}
 		if errors.Is(err, context.DeadlineExceeded) {
 			return ErrDrainTimeout
 		}
 		return err
+	}
+	if sessions != nil {
+		if err := sessions.Drain(drain); err != nil {
+			return ErrDrainTimeout
+		}
 	}
 	if err := <-served; err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err

@@ -16,6 +16,9 @@ type Provider struct {
 
 	// allow is the path allowlist: "METHOD /escaped/path", matched exactly. Anything else is 403.
 	allow map[string]bool
+	// webSocket is the allowlist, in the same form, of the routes that may upgrade to a WebSocket
+	// when the proxy relays them (Proxy.WebSockets).
+	webSocket map[string]bool
 	// inject sets the login's credentials (and the headers they need) on the upstream request,
 	// after every client credential is gone.
 	inject    func(h http.Header, up Upstream)
@@ -27,6 +30,8 @@ type Provider struct {
 }
 
 func (p *Provider) allows(method, path string) bool { return p.allow[method+" "+path] }
+
+func (p *Provider) allowsWebSocket(method, path string) bool { return p.webSocket[method+" "+path] }
 
 // AnthropicUpstream is where the Anthropic adapter sends requests.
 const AnthropicUpstream = "https://api.anthropic.com"

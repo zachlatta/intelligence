@@ -23,8 +23,10 @@ const OpenAIUpstream = "https://chatgpt.com"
 // from the broker's credential: the client's is dropped, so a run can never pick the account.
 // Codex's own headers (originator, version, session-id, thread-id, x-codex-turn-state, ...) and the
 // body pass through. Allowed: the Responses stream, its remote compaction and the model list,
-// which are all a custom provider sends to its base URL (T0.1). WebSockets are refused, as for
-// every provider, until the frame relay (T1.8); a custom provider leaves them off by default.
+// which are all a custom provider sends to its base URL (T0.1). The Responses stream over a
+// WebSocket (GET /backend-api/codex/responses with an Upgrade, what the built-in provider and a
+// custom one with supports_websockets = true send) is relayed only when the proxy's WebSockets
+// flag is on (webSocket in websocket.go); otherwise it is refused with 403 and Codex uses SSE.
 func OpenAI(upstream *url.URL) *Provider {
 	if upstream == nil {
 		upstream, _ = url.Parse(OpenAIUpstream)
@@ -37,6 +39,9 @@ func OpenAI(upstream *url.URL) *Provider {
 			"POST /backend-api/codex/responses":         true,
 			"POST /backend-api/codex/responses/compact": true,
 			"GET /backend-api/codex/models":             true,
+		},
+		webSocket: map[string]bool{
+			"GET /backend-api/codex/responses": true,
 		},
 		inject: func(h http.Header, up Upstream) {
 			h.Set("Authorization", "Bearer "+up.AccessToken)

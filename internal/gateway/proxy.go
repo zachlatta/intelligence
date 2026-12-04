@@ -62,6 +62,7 @@ const DefaultIdleTimeout = 10 * time.Minute
 // Gateway-made error types, in the provider's error shape, so the agent's transcript says why.
 const (
 	errUnauthorized        = "intelligence_unauthorized"
+	errBadRequest          = "intelligence_bad_request"
 	errForbidden           = "intelligence_forbidden"
 	errNoLogin             = "intelligence_no_login"
 	errUnavailable         = "intelligence_gateway_unavailable"
@@ -94,9 +95,17 @@ type Proxy struct {
 	IdleTimeout                time.Duration // zero: DefaultIdleTimeout
 	Logf                       func(format string, args ...any)
 	Now                        func() time.Time
+	// WebSockets relays upgrades on a provider's WebSocket routes (Codex's Responses over
+	// WebSocket) frame by frame, reading usage from the frames. Off, every upgrade is refused
+	// with 403, and Codex uses HTTP streaming.
+	WebSockets bool
 
 	transportOnce sync.Once
 	transport     http.RoundTripper
+
+	wsMu       sync.Mutex
+	wsSessions map[*wsSession]struct{}
+	wsCut      bool // a drain is cutting the sessions: no new ones
 }
 
 func (p *Proxy) now() time.Time {
@@ -265,7 +274,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	rec := Record{AccountID: grant.AccountID, RunID: grant.RunID, CredentialID: grant.CredentialID, Host: host,
 		Provider: prov.Name, Path: rest, StartedAt: start}
-	defer func() { p.finish(&rec, start) }()
+	session := false // a WebSocket session records each of its responses itself
+	defer func() {
+		if !session {
+			p.finish(&rec, start)
+		}
+	}()
 	refuseRecorded := func(status int, typ, msg string) {
 		rec.Status, rec.ErrorType = status, typ
 		if status == http.StatusServiceUnavailable {
@@ -277,13 +291,15 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		refuseRecorded(http.StatusForbidden, errForbidden, "this gateway token does not allow "+prov.Name)
 		return
 	}
-	if !prov.allows(r.Method, rest) {
+	ws := p.WebSockets && isWebSocketUpgrade(r) && prov.allowsWebSocket(r.Method, rest)
+	if !ws && !prov.allows(r.Method, rest) {
 		refuseRecorded(http.StatusForbidden, errForbidden, "the gateway does not forward "+r.Method+" "+rest+" to "+prov.Name)
 		return
 	}
-	if r.Header.Get("Upgrade") != "" {
-		// No frame relay yet (T1.8), so nothing could count or check what an upgraded connection
-		// carries. Codex falls back to SSE.
+	if !ws && r.Header.Get("Upgrade") != "" {
+		// Only a WebSocket route, with WebSockets on, is relayed (frame by frame, so usage is
+		// counted); any other upgrade would carry what nothing counts or checks. Codex falls
+		// back to SSE.
 		refuseRecorded(http.StatusForbidden, errForbidden, "the gateway does not relay WebSockets yet: use HTTP streaming (SSE)")
 		return
 	}
@@ -298,6 +314,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rec.LoginID = up.LoginID
+	if ws {
+		session = p.webSocket(w, r, prov, rest, up, &rec, start)
+		return
+	}
 	p.forward(w, r, prov, rest, up, &rec, start)
 }
 
@@ -395,8 +415,11 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, prov *Provider, 
 
 // finish records the request and logs one line for it: never a header, body or token.
 func (p *Proxy) finish(rec *Record, start time.Time) {
-	dur := int(p.now().Sub(start).Milliseconds())
-	rec.Duration = &dur
+	if rec.Duration == nil {
+		dur := int(p.now().Sub(start).Milliseconds())
+		rec.Duration = &dur
+	}
+	dur := *rec.Duration
 	if p.Recorder != nil {
 		p.Recorder.Record(*rec)
 	}

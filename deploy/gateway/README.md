@@ -12,8 +12,8 @@ server, run as a **separate Coolify resource** so the two deploy on their own sc
 It answers `GET /healthz` and serves the Anthropic and OpenAI (Codex) reverse proxies
 (`/anthropic/*` and `/openai/*`, with run-token checks; the main README's Agent API gateway
 section) on its HTTP port, accepts connections on its proxy port and closes them at once, and
-drains on SIGTERM. The other providers, WebSockets and the CONNECT proxy come later, into this
-same deployment.
+drains on SIGTERM. Codex's Responses over WebSocket is relayed only with `-websockets` (off by
+default). The other providers and the CONNECT proxy come later, into this same deployment.
 
 ## The Coolify resource
 
@@ -74,6 +74,7 @@ Each flag falls back to its environment variable, then its default. Set them in 
 | `-trust-forwarded` | `INTELLIGENCE_GATEWAY_TRUST_FORWARDED` | `true` | On loopback connections, the caller is the last `X-Forwarded-For` entry |
 | `-spool-dir` | `INTELLIGENCE_GATEWAY_SPOOL_DIR` | the temp dir's `intelligence-gateway-spool` | Where request records wait while the database is down |
 | `-spool-max-bytes` | `INTELLIGENCE_GATEWAY_SPOOL_MAX_BYTES` | `67108864` | The spool's bound in bytes |
+| `-websockets` | `INTELLIGENCE_GATEWAY_WEBSOCKETS` | `false` | Relay Codex's Responses over WebSocket; off, upgrades are refused with 403 |
 
 The gateway also reads the server's `DATABASE_URL` (owner) and `INTELLIGENCE_SECRETS_KEY`, to check
 run tokens, open the broker's sealed logins and write `gateway_requests`. Without `DATABASE_URL` it
