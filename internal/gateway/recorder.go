@@ -1,0 +1,392 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// Record is one request through the gateway, as gateway_requests stores it: counts and timings,
+// never a body, a header or a token.
+type Record struct {
+	AccountID    int64  `json:"account_id"`
+	RunID        string `json:"run_id,omitempty"`
+	CredentialID string `json:"credential_id,omitempty"`
+	Host         string `json:"host"`
+	Provider     string `json:"provider"`
+	LoginID      string `json:"login_id,omitempty"`
+	Path         string `json:"path"`
+	Status       int    `json:"status"` // 0: no response
+	ErrorType    string `json:"error_type,omitempty"`
+	Usage
+	BytesUp   int64     `json:"bytes_up"`
+	BytesDown int64     `json:"bytes_down"`
+	StartedAt time.Time `json:"started_at"`
+	TTFB      *int      `json:"ttfb_ms,omitempty"`     // milliseconds to the response's headers
+	Duration  *int      `json:"duration_ms,omitempty"` // milliseconds to the end
+	// Quota is the login's quota headers from the response, which become gateway_login_state.
+	Quota map[string]string `json:"quota,omitempty"`
+}
+
+// Store writes a batch of records. It drops (and counts) records the database refuses as they
+// are, such as one whose account was deleted meanwhile, and fails only when the batch should be
+// tried again.
+type Store interface {
+	Write(ctx context.Context, recs []Record) (dropped int, err error)
+}
+
+// Defaults for a Recorder's zero fields.
+const (
+	DefaultSpoolMax   = 64 << 20
+	DefaultFlushEvery = time.Second
+	recorderBuffer    = 4096
+	replayChunk       = 500
+)
+
+// spoolFile holds records not yet written, one JSON object a line, in the spool directory.
+const spoolFile = "gateway_requests.jsonl"
+
+// Recorder writes request records asynchronously: Record never blocks a request. A background
+// loop writes what has queued every FlushEvery, in one transaction. While the database is
+// unreachable, records go to a spool file on local disk, bounded by SpoolMax (past it, new records
+// are dropped and counted in the log), and the spool is replayed, oldest first, once the database
+// is back, including by the next process if this one stops first.
+type Recorder struct {
+	Store      Store
+	SpoolDir   string
+	SpoolMax   int64         // zero: DefaultSpoolMax
+	FlushEvery time.Duration // zero: DefaultFlushEvery
+	Logf       func(format string, args ...any)
+
+	once    sync.Once
+	ch      chan Record
+	spoolMu sync.Mutex
+	failing bool // the last write failed; logged once until one succeeds
+}
+
+func (r *Recorder) init() { r.once.Do(func() { r.ch = make(chan Record, recorderBuffer) }) }
+
+func (r *Recorder) logf(format string, args ...any) {
+	if r.Logf != nil {
+		r.Logf(format, args...)
+		return
+	}
+	log.Printf(format, args...)
+}
+
+// Record queues rec, or spools it at once if the queue is full.
+func (r *Recorder) Record(rec Record) {
+	r.init()
+	select {
+	case r.ch <- rec:
+	default:
+		r.spool([]Record{rec})
+	}
+}
+
+// Run writes queued records until ctx ends, then writes (or spools) what is left and returns.
+func (r *Recorder) Run(ctx context.Context) {
+	r.init()
+	every := r.FlushEvery
+	if every <= 0 {
+		every = DefaultFlushEvery
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			final, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			r.flush(final, r.drain())
+			cancel()
+			return
+		case <-t.C:
+			r.flush(ctx, r.drain())
+		}
+	}
+}
+
+func (r *Recorder) drain() []Record {
+	var batch []Record
+	for {
+		select {
+		case rec := <-r.ch:
+			batch = append(batch, rec)
+		default:
+			return batch
+		}
+	}
+}
+
+// flush replays the spool first, so records land in order, then writes batch; whatever cannot
+// be written is spooled.
+func (r *Recorder) flush(ctx context.Context, batch []Record) {
+	if err := r.replay(ctx); err != nil {
+		r.fail(err)
+		r.spool(batch)
+		return
+	}
+	if len(batch) == 0 {
+		return
+	}
+	dropped, err := r.Store.Write(ctx, batch)
+	if err != nil {
+		r.fail(err)
+		r.spool(batch)
+		return
+	}
+	r.ok()
+	if dropped > 0 {
+		r.logf("gateway: dropped %d request records the database refused", dropped)
+	}
+}
+
+func (r *Recorder) fail(err error) {
+	if !r.failing {
+		r.logf("gateway: cannot write request records, spooling to disk until the database is back: %v", err)
+	}
+	r.failing = true
+}
+
+func (r *Recorder) ok() {
+	if r.failing {
+		r.logf("gateway: writing request records again")
+	}
+	r.failing = false
+}
+
+func (r *Recorder) spoolPath() string { return filepath.Join(r.SpoolDir, spoolFile) }
+
+func (r *Recorder) spoolMax() int64 {
+	if r.SpoolMax > 0 {
+		return r.SpoolMax
+	}
+	return DefaultSpoolMax
+}
+
+// spool appends recs to the spool file, dropping (and logging) those past its bound.
+func (r *Recorder) spool(recs []Record) {
+	if len(recs) == 0 {
+		return
+	}
+	r.spoolMu.Lock()
+	defer r.spoolMu.Unlock()
+	if err := os.MkdirAll(r.SpoolDir, 0o700); err != nil {
+		r.logf("gateway: dropped %d request records: spool: %v", len(recs), err)
+		return
+	}
+	f, err := os.OpenFile(r.spoolPath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		r.logf("gateway: dropped %d request records: spool: %v", len(recs), err)
+		return
+	}
+	defer func() { _ = f.Close() }()
+	size := int64(0)
+	if info, err := f.Stat(); err == nil {
+		size = info.Size()
+	}
+	var buf bytes.Buffer
+	dropped := 0
+	for _, rec := range recs {
+		line, err := json.Marshal(rec)
+		if err != nil || size+int64(buf.Len()+len(line)+1) > r.spoolMax() {
+			dropped++
+			continue
+		}
+		buf.Write(line)
+		buf.WriteByte('\n')
+	}
+	if _, err := f.Write(buf.Bytes()); err != nil {
+		r.logf("gateway: spool write: %v", err)
+	}
+	if dropped > 0 {
+		r.logf("gateway: request spool is full (%d bytes): dropped %d request records", r.spoolMax(), dropped)
+	}
+}
+
+// replay writes the spooled records, in chunks, and removes each written chunk from the spool.
+// It returns an error if the database still refuses, leaving the rest spooled.
+func (r *Recorder) replay(ctx context.Context) error {
+	r.spoolMu.Lock()
+	data, err := os.ReadFile(r.spoolPath())
+	r.spoolMu.Unlock()
+	if errors.Is(err, os.ErrNotExist) || err == nil && len(data) == 0 {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	lines := bytes.SplitAfter(data, []byte("\n"))
+	if n := len(lines); n > 0 && len(lines[n-1]) == 0 {
+		lines = lines[:n-1]
+	}
+	done := 0 // lines written (or unreadable and skipped)
+	var werr error
+	for done < len(lines) {
+		end := min(done+replayChunk, len(lines))
+		var recs []Record
+		for _, line := range lines[done:end] {
+			var rec Record
+			if err := json.Unmarshal(line, &rec); err != nil {
+				r.logf("gateway: dropped an unreadable spooled request record")
+				continue
+			}
+			recs = append(recs, rec)
+		}
+		if len(recs) > 0 {
+			dropped, err := r.Store.Write(ctx, recs)
+			if err != nil {
+				werr = err
+				break
+			}
+			if dropped > 0 {
+				r.logf("gateway: dropped %d spooled request records the database refused", dropped)
+			}
+		}
+		done = end
+	}
+	if done > 0 {
+		r.spoolMu.Lock()
+		defer r.spoolMu.Unlock()
+		// Keep what was not written, and whatever was spooled while this replay ran.
+		cur, err := os.ReadFile(r.spoolPath())
+		if err != nil {
+			return errors.Join(werr, err)
+		}
+		rest := append(bytes.Join(lines[done:], nil), cur[min(len(data), len(cur)):]...)
+		tmp := r.spoolPath() + ".tmp"
+		if err := os.WriteFile(tmp, rest, 0o600); err != nil {
+			return errors.Join(werr, err)
+		}
+		if err := os.Rename(tmp, r.spoolPath()); err != nil {
+			return errors.Join(werr, err)
+		}
+		if werr == nil {
+			r.logf("gateway: replayed %d spooled request records", done)
+		}
+	}
+	return werr
+}
+
+// DBStore writes records to gateway_requests, and each login's newest quota headers and status
+// to gateway_login_state, as the database owner.
+type DBStore struct {
+	DB *pgxpool.Pool
+}
+
+const insertRequest = `INSERT INTO gateway_requests (account_id, run_id, credential_id, host, provider, login_id, model, path,
+	status, error_type, input_tokens, cache_write_tokens, cache_read_tokens, output_tokens, reasoning_tokens, bytes_up, bytes_down,
+	started_at, ttfb_ms, duration_ms)
+	VALUES ($1, nullif($2, '')::uuid, nullif($3, '')::uuid, $4, $5, nullif($6, '')::uuid, $7, $8, $9, $10, $11, $12, $13, $14, $15,
+	$16, $17, $18, $19, $20)`
+
+// upsertLoginState keeps the newest state: a replayed older record never overwrites it, and a
+// response with no quota headers keeps the last ones.
+const upsertLoginState = `INSERT INTO gateway_login_state (login_id, account_id, last_status, last_headers, last_seen_at, updated_at)
+	VALUES ($1::uuid, $2, $3, $4, $5, now())
+	ON CONFLICT (login_id) DO UPDATE SET last_status = EXCLUDED.last_status,
+		last_headers = CASE WHEN EXCLUDED.last_headers = '{}'::jsonb THEN gateway_login_state.last_headers ELSE EXCLUDED.last_headers END,
+		last_seen_at = EXCLUDED.last_seen_at, updated_at = now()
+	WHERE gateway_login_state.last_seen_at IS NULL OR gateway_login_state.last_seen_at <= EXCLUDED.last_seen_at`
+
+func requestArgs(rec Record) []any {
+	nonNeg := func(n int64) int64 { return max(n, 0) }
+	return []any{rec.AccountID, rec.RunID, rec.CredentialID, rec.Host, rec.Provider, rec.LoginID, rec.Model, rec.Path,
+		rec.Status, rec.ErrorType, nonNeg(rec.InputTokens), nonNeg(rec.CacheWriteTokens), nonNeg(rec.CacheReadTokens),
+		nonNeg(rec.OutputTokens), nonNeg(rec.ReasoningTokens), nonNeg(rec.BytesUp), nonNeg(rec.BytesDown), rec.StartedAt,
+		rec.TTFB, rec.Duration}
+}
+
+// latestPerLogin is each login's newest answered record in recs.
+func latestPerLogin(recs []Record) []Record {
+	latest := map[string]Record{}
+	for _, rec := range recs {
+		if rec.LoginID == "" || rec.Status == 0 {
+			continue
+		}
+		if cur, ok := latest[rec.LoginID]; !ok || !rec.StartedAt.Before(cur.StartedAt) {
+			latest[rec.LoginID] = rec
+		}
+	}
+	out := make([]Record, 0, len(latest))
+	for _, rec := range latest {
+		out = append(out, rec)
+	}
+	return out
+}
+
+func loginStateArgs(rec Record) []any {
+	quota := rec.Quota
+	if quota == nil {
+		quota = map[string]string{}
+	}
+	seen := rec.StartedAt
+	if rec.Duration != nil {
+		seen = seen.Add(time.Duration(*rec.Duration) * time.Millisecond)
+	}
+	return []any{rec.LoginID, rec.AccountID, rec.Status, quota, seen}
+}
+
+// refused: the database refuses this row as it is (a constraint), so retrying cannot help.
+func refused(err error) bool {
+	var pg *pgconn.PgError
+	return errors.As(err, &pg) && strings.HasPrefix(pg.Code, "23")
+}
+
+func (s *DBStore) Write(ctx context.Context, recs []Record) (int, error) {
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		b := &pgx.Batch{}
+		for _, rec := range recs {
+			b.Queue(insertRequest, requestArgs(rec)...)
+		}
+		for _, rec := range latestPerLogin(recs) {
+			b.Queue(upsertLoginState, loginStateArgs(rec)...)
+		}
+		return tx.SendBatch(ctx, b).Close()
+	})
+	if err == nil || !refused(err) {
+		return 0, err
+	}
+	// Some row is refused: write row by row, each under a savepoint, and drop the refused ones.
+	dropped := 0
+	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		dropped = 0
+		each := func(sql string, args []any) (bool, error) {
+			err := pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error {
+				_, err := sp.Exec(ctx, sql, args...)
+				return err
+			})
+			if refused(err) {
+				return false, nil
+			}
+			return err == nil, err
+		}
+		for _, rec := range recs {
+			ok, err := each(insertRequest, requestArgs(rec))
+			if err != nil {
+				return err
+			}
+			if !ok {
+				dropped++
+			}
+		}
+		for _, rec := range latestPerLogin(recs) {
+			if _, err := each(upsertLoginState, loginStateArgs(rec)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return dropped, err
+}

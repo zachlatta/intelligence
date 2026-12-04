@@ -179,10 +179,17 @@ func (b *Broker) open(ctx context.Context, q querier, provider, login string, ac
 }
 
 func (b *Broker) openSealed(sealed []byte, id string, account int64, provider, login string) (Credential, error) {
-	if b.Box == nil {
+	return Open(b.Box, sealed, id, account, provider, login)
+}
+
+// Open opens a broker_provider_logins row's sealed grant (columns id, account_id, provider, login
+// and sealed) without a Broker, for a reader such as the agent API gateway that uses access tokens
+// and never refreshes them.
+func Open(box *secretbox.Box, sealed []byte, id string, account int64, provider, login string) (Credential, error) {
+	if box == nil {
 		return Credential{}, ErrNotConfigured
 	}
-	plain, err := b.Box.Open(sealed, aad(id, account, provider, login))
+	plain, err := box.Open(sealed, aad(id, account, provider, login))
 	if err != nil {
 		return Credential{}, err
 	}
