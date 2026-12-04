@@ -24,7 +24,7 @@ COMMENT ON COLUMN runtime_images.digest IS 'the registry manifest digest (sha256
 COMMENT ON COLUMN runtime_images.image IS 'the registry repository, a private GHCR package by default';
 COMMENT ON COLUMN runtime_images.image_ref IS 'image@digest';
 COMMENT ON COLUMN runtime_images.version IS 'the build''s version: <apt snapshot date>-<commit>[-dirty][-v<versions hash>]';
-COMMENT ON COLUMN runtime_images.versions IS 'every pin (deploy/devbox/versions.env) the image was built from: CLAUDE_VERSION, CODEX_VERSION, PASEO_VERSION, ...';
+COMMENT ON COLUMN runtime_images.versions IS 'every pin the image was built from (the versions.env burst hosts'' image shares): CLAUDE_VERSION, CODEX_VERSION, PASEO_VERSION, ...';
 COMMENT ON COLUMN runtime_images.gateway_ca_sha256 IS 'sha256 of the DER of the gateway interception CA certificate the image trusts';
 COMMENT ON COLUMN runtime_images.catalog IS 'the providers the image''s Paseo daemon listed, in the hosts.providers shape ([{"name","available","models":[{"id","thinking",...}],...}])';
 COMMENT ON COLUMN runtime_images.manifest IS 'the build''s whole manifest.json';
