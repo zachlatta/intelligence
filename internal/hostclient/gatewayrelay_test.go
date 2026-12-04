@@ -80,6 +80,17 @@ func TestGatewayTokenRenewsPastHalfItsLife(t *testing.T) {
 	if s := got(); s != "igt_minted2" {
 		t.Fatalf("mint failing, token still good: %q", s)
 	}
+	// Every request does not wait on another mint while the server is away: the next try is a
+	// pause later.
+	tries := len(m.specs)
+	now = now.Add(gatewayTokenRetry / 2)
+	if s := got(); s != "igt_minted2" || len(m.specs) != tries {
+		t.Fatalf("within the retry pause: %q, %d mints, want the held token and no new try", s, len(m.specs)-tries)
+	}
+	now = now.Add(gatewayTokenRetry)
+	if s := got(); s != "igt_minted2" || len(m.specs) != tries+1 {
+		t.Fatalf("past the retry pause: %q, %d mints, want one new try", s, len(m.specs)-tries)
+	}
 	now = now.Add(11 * time.Hour)
 	if _, err := tok.Token(ctx); err == nil {
 		t.Fatal("mint failing and the token about to expire: no error")

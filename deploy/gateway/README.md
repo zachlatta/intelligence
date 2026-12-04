@@ -149,9 +149,9 @@ Cut over, in this order:
 1. Add the `HOST_GATEWAY_` variables to the host's `host.env` (`HOST_GATEWAY_URL`, a budget and
    cap) and restart `intelligence-host`. The budget and cap bound each minted token, not the host:
    a new token, with the whole budget and cap again, is minted past half the old one's life and on
-   every start of the host client, since the token is kept only in memory. Its log says `gateway mode: relay on …` and
-   `gateway token: minted`. Agents started from now on use the gateway; agents already running keep
-   their leased logins and the old proxy.
+   every start of the host client, since the token is kept only in memory. Its log says
+   `gateway mode: relay on …` and `gateway token: minted`. Agents started from now on use the
+   gateway; agents already running keep their leased logins and the old proxy.
 2. Once the agents started before the cutover have ended, stop leasing the host Claude logins:
    `POST /api/broker/hosts` with the host's other providers only (record the current list first,
    from `broker_lease_hosts`). Its lease files are wiped on its next sync. Codex and agy keep

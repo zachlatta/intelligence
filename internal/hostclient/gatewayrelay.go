@@ -54,10 +54,15 @@ type GatewayToken struct {
 	token   string
 	minted  time.Time
 	expires time.Time
+	failed  time.Time // the last failed renewal, so the next waits gatewayTokenRetry
 }
 
 // gatewayTokenMargin is how long before its expiry a token is no longer handed out.
 const gatewayTokenMargin = 5 * time.Minute
+
+// gatewayTokenRetry is how long after a failed renewal the held token is handed out without
+// another try, so requests do not each wait on a mint (under the lock) while the server is away.
+const gatewayTokenRetry = time.Minute
 
 func (g *GatewayToken) now() time.Time {
 	if g.Now != nil {
@@ -83,12 +88,17 @@ func (g *GatewayToken) Token(ctx context.Context) (string, error) {
 	if g.token != "" && now.Before(g.minted.Add(g.expires.Sub(g.minted)/2)) {
 		return g.token, nil
 	}
+	good := g.token != "" && now.Before(g.expires.Add(-gatewayTokenMargin))
+	if good && !g.failed.IsZero() && now.Before(g.failed.Add(gatewayTokenRetry)) {
+		return g.token, nil
+	}
 	tok, exp, err := g.Mint(ctx, g.Spec)
 	if err == nil && (!strings.HasPrefix(tok, "igt_") || !exp.After(now)) {
 		err = errors.New("the server's answer holds no usable gateway token")
 	}
 	if err != nil {
-		if g.token != "" && now.Before(g.expires.Add(-gatewayTokenMargin)) {
+		g.failed = now
+		if good {
 			g.logf("gateway token: renewing: %v; the current one serves until %s", err, g.expires.Format(time.RFC3339))
 			return g.token, nil
 		}
@@ -99,7 +109,7 @@ func (g *GatewayToken) Token(ctx context.Context) (string, error) {
 	} else {
 		g.logf("gateway token: renewed, good until %s", exp.Format(time.RFC3339))
 	}
-	g.token, g.minted, g.expires = tok, now, exp
+	g.token, g.minted, g.expires, g.failed = tok, now, exp, time.Time{}
 	return tok, nil
 }
 
