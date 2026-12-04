@@ -12,6 +12,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/zachlatta/intelligence/internal/capacity"
 	"github.com/zachlatta/intelligence/internal/resources"
 	"github.com/zachlatta/intelligence/internal/usage"
 )
@@ -296,6 +297,23 @@ func TestLinkSendsHostMinutes(t *testing.T) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.got) != 1 || s.got[0].Type != HostFrame || s.got[0].Host == nil || s.got[0].Host.Minutes[0].Samples != 12 {
+		t.Fatalf("got %+v", s.got)
+	}
+}
+
+func TestLinkSendsCapacity(t *testing.T) {
+	t.Parallel()
+	s := newStreamServer(t)
+	l, _ := link(t, s)
+	connected(t, l)
+	rep := capacity.Report{Arch: "amd64", CPUs: 16, GPUs: []capacity.GPU{{UUID: "GPU-a", Model: "m", VRAMBytes: 1 << 30}}}
+	if err := l.Capacity(context.Background(), rep); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.got) != 1 || s.got[0].Type != CapacityFrame || s.got[0].Capacity == nil || s.got[0].Capacity.CPUs != 16 ||
+		len(s.got[0].Capacity.GPUs) != 1 {
 		t.Fatalf("got %+v", s.got)
 	}
 }

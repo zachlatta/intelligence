@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/capacity"
 	"github.com/zachlatta/intelligence/internal/resources"
 	"github.com/zachlatta/intelligence/internal/sandbox"
 )
@@ -28,6 +29,9 @@ type Client struct {
 	// Resources samples the host and its agents' processes and sends each minute up the stream (Run
 	// sets its Send, and its Reader's PaseoPID from the Watcher); nil sends none.
 	Resources *resources.Collector
+	// Capacity sends the host's capacity on each stream and when it changes (Run sets its Send,
+	// Generation and Logf); nil sends none.
+	Capacity *capacity.Loop
 	// Leases keeps a devbox's leased subscription credentials current (Run sets its Changed to
 	// send a fresh usage read); nil on a host that holds its own logins.
 	Leases *LeaseSync
@@ -149,6 +153,13 @@ func (b *Client) Run(ctx context.Context) error {
 			b.Resources.Reader.PaseoPID = func() int { return b.Watcher.Snapshot().PID }
 		}
 		runs = append(runs, b.Resources.Run)
+	}
+	if b.Capacity != nil {
+		b.Capacity.Send, b.Capacity.Generation = b.Link.Capacity, b.Link.Generation
+		if b.Capacity.Logf == nil {
+			b.Capacity.Logf = b.Logf
+		}
+		runs = append(runs, b.Capacity.Run)
 	}
 	var wg sync.WaitGroup
 	for _, run := range runs {

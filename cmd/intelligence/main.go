@@ -32,6 +32,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/capacity"
 	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/devboxsecrets"
@@ -644,6 +645,8 @@ type hostSettings struct {
 	SandboxAnthropicBaseURL string
 	// Gateway (HOST_GATEWAY_URL and the other HOST_GATEWAY_ variables): gateway mode, nil off.
 	Gateway *hostGateway
+	// Capacity (HOST_POOL, HOST_LABELS, HOST_RUN_SLOTS): how the host's capacity frame places it.
+	Capacity capacity.Settings
 }
 
 // hostGateway is gateway mode, the V2 canary on a V1 host (hostclient.GatewayRelay): the host
@@ -752,6 +755,9 @@ func hostConfig(getenv func(string) string, hostname func() (string, error)) (ho
 	}
 	if c.AgentEnv, err = hostclient.AgentProxyEnv(getenv("HOST_AGENT_PROXY"), c.Server, noProxy); err != nil {
 		return c, fmt.Errorf("HOST_AGENT_PROXY: %w", err)
+	}
+	if c.Capacity, err = capacity.SettingsFromEnv(getenv); err != nil {
+		return c, err
 	}
 	c.SandboxAnthropicBaseURL = strings.TrimSpace(getenv("HOST_SANDBOX_ANTHROPIC_BASE_URL"))
 	if c.Gateway, err = gatewayConfig(getenv); err != nil {
@@ -929,6 +935,12 @@ func runHost(ctx context.Context) error {
 		ProbeSocket:      probeSocket,
 		ProbeUnsupported: probeUnsupported,
 	}
+	// on each stream and when it changes: CPUs, memory, disk, GPUs (nvidia-smi), the Docker engine,
+	// pool, labels and run slots, for V2's scheduler (V1's queue does not read it)
+	capReader := &resources.Reader{Home: home}
+	discover := capacity.Discoverer{Home: home, Arch: runtime.GOARCH, CPUs: runtime.NumCPU(), Settings: c.Capacity,
+		MemTotal: func() uint64 { return capReader.Sample(time.Now()).MemTotal }}
+	b.Capacity = &capacity.Loop{Discover: discover.Discover}
 	b.Sandbox = &sandbox.Manager{
 		StateDir:        os.Getenv("HOST_SANDBOX_STATE_DIR"),
 		HomeDir:         home,

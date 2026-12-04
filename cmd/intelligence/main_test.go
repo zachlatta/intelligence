@@ -103,6 +103,25 @@ func TestHostConfigOverrides(t *testing.T) {
 	}
 }
 
+// HOST_POOL, HOST_LABELS and HOST_RUN_SLOTS go into the host's capacity frame; a bad one stops the
+// host at start, not at its first frame.
+func TestHostConfigCapacity(t *testing.T) {
+	hostname := func() (string, error) { return "h", nil }
+	c, err := hostConfig(env(map[string]string{"HOST_SERVER": "https://x"}), hostname)
+	if err != nil || c.Capacity.Pool != "default" || c.Capacity.Slots != 0 || len(c.Capacity.Labels) != 0 {
+		t.Errorf("default: %+v, %v", c.Capacity, err)
+	}
+	c, err = hostConfig(env(map[string]string{"HOST_SERVER": "https://x", "HOST_POOL": "gpu", "HOST_LABELS": "gpu=rtx4090",
+		"HOST_RUN_SLOTS": "2"}), hostname)
+	if err != nil || c.Capacity.Pool != "gpu" || c.Capacity.Slots != 2 || c.Capacity.Labels["gpu"] != "rtx4090" {
+		t.Errorf("set: %+v, %v", c.Capacity, err)
+	}
+	if _, err := hostConfig(env(map[string]string{"HOST_SERVER": "https://x", "HOST_RUN_SLOTS": "lots"}), hostname); err == nil ||
+		!strings.Contains(err.Error(), "HOST_RUN_SLOTS") {
+		t.Errorf("bad HOST_RUN_SLOTS: %v", err)
+	}
+}
+
 func TestServerConfigNeedsBothDatabaseURLs(t *testing.T) {
 	if _, err := serverConfig(env(map[string]string{"READONLY_DATABASE_URL": "postgres://ro:p@db/app"})); err == nil || !strings.Contains(err.Error(), "DATABASE_URL") {
 		t.Errorf("err = %v, want DATABASE_URL missing", err)
