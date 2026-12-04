@@ -11,7 +11,7 @@
 // Approval none delivers at once, per_run waits for one approval per run, per_use for one per
 // delivery; spend secrets are per_use unless the catalog says otherwise.
 //
-// Nothing here logs, and no error carries a value or a token.
+// Nothing here logs a value or a token, and no error carries one.
 package secretbroker
 
 import (
@@ -83,11 +83,12 @@ func (o Owner) ok() bool {
 	return (o.RunID == "") != (o.SessionID == "") && (isUUID(o.RunID) || isUUID(o.SessionID))
 }
 
-// where is the SQL condition (on columns run_id, grimm_session_id) and its two arguments.
+// args are the owner as the run_id and grimm_session_id columns take it: one id, the other NULL.
 func (o Owner) args() (any, any) {
 	return nullable(o.RunID), nullable(o.SessionID)
 }
 
+// nullable is s, or NULL when s is empty.
 func nullable(s string) any {
 	if s == "" {
 		return nil

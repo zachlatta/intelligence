@@ -155,13 +155,6 @@ func (e *CatalogEntry) clean() error {
 	return nil
 }
 
-func nullIfEmpty(s string) any {
-	if s == "" {
-		return nil
-	}
-	return s
-}
-
 func isUnique(err error) bool {
 	var pg *pgconn.PgError
 	return errors.As(err, &pg) && pg.Code == "23505"
@@ -177,7 +170,7 @@ func (a *Admin) CreateCatalog(ctx context.Context, account int64, by string, e C
 	err := a.DB.QueryRow(ctx, `INSERT INTO secret_catalog (account_id, name, vault_item_id, field, kind, delivery_default,
 			proxy_rule, sensitivity, approval, max_lease, created_by, notes, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, make_interval(secs => $10), $11, $12, $13, $13) RETURNING id::text`,
-		account, e.Name, e.VaultItemID, e.Field, e.Kind, e.DeliveryDefault, e.ProxyRule, e.Sensitivity, nullIfEmpty(e.Approval),
+		account, e.Name, e.VaultItemID, e.Field, e.Kind, e.DeliveryDefault, e.ProxyRule, e.Sensitivity, nullable(e.Approval),
 		e.MaxLeaseSeconds, by, e.Notes, now).Scan(&id)
 	if isUnique(err) {
 		return "", ErrConflict
@@ -198,7 +191,7 @@ func (a *Admin) UpdateCatalog(ctx context.Context, account int64, id string, e C
 			delivery_default = $7, proxy_rule = $8, sensitivity = $9, approval = $10, max_lease = make_interval(secs => $11),
 			notes = $12, updated_at = $13
 		WHERE id = $1::uuid AND account_id = $2`,
-		id, account, e.Name, e.VaultItemID, e.Field, e.Kind, e.DeliveryDefault, e.ProxyRule, e.Sensitivity, nullIfEmpty(e.Approval),
+		id, account, e.Name, e.VaultItemID, e.Field, e.Kind, e.DeliveryDefault, e.ProxyRule, e.Sensitivity, nullable(e.Approval),
 		e.MaxLeaseSeconds, e.Notes, a.now())
 	if isUnique(err) {
 		return ErrConflict
@@ -262,7 +255,7 @@ func (a *Admin) Grant(ctx context.Context, account int64, by string, g GrantSpec
 			expires_at, granted_by, granted_at)
 		SELECT $1, c.id, $3, $4, $5, $6, $7, $8, $9 FROM secret_catalog c WHERE c.account_id = $1 AND c.name = $2
 		RETURNING id::text`,
-		account, g.Catalog, g.PrincipalKind, g.Principal, nullIfEmpty(g.Delivery), nullIfEmpty(g.Approval), g.ExpiresAt, by, a.now()).Scan(&id)
+		account, g.Catalog, g.PrincipalKind, g.Principal, nullable(g.Delivery), nullable(g.Approval), g.ExpiresAt, by, a.now()).Scan(&id)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return "", ErrNotFound
