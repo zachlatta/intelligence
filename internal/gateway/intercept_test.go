@@ -71,11 +71,11 @@ func newGatewayCA(t *testing.T, dir string) *gatewayCA {
 type googleUpstream struct {
 	mu    sync.Mutex
 	dials map[string]int
-	seen  []seenRequest
+	seen  []interceptSeen
 	addr  string
 }
 
-type seenRequest struct {
+type interceptSeen struct {
 	host, method, uri string
 	header            http.Header
 	body              []byte
@@ -87,10 +87,10 @@ func (g *googleUpstream) dialed(host string) int {
 	return g.dials[host]
 }
 
-func (g *googleUpstream) requests() []seenRequest {
+func (g *googleUpstream) requests() []interceptSeen {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return append([]seenRequest(nil), g.seen...)
+	return append([]interceptSeen(nil), g.seen...)
 }
 
 type interceptHarness struct {
@@ -139,7 +139,7 @@ func newInterceptHarness(t *testing.T, recorder RequestRecorder, mod func(*Inter
 	_, port := ih.upCA.tlsServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		ih.up.mu.Lock()
-		ih.up.seen = append(ih.up.seen, seenRequest{r.Host, r.Method, r.URL.RequestURI(), r.Header.Clone(), b})
+		ih.up.seen = append(ih.up.seen, interceptSeen{r.Host, r.Method, r.URL.RequestURI(), r.Header.Clone(), b})
 		ih.up.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Set-Cookie", "NID=1; Domain=.googleapis.com")

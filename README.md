@@ -28,9 +28,10 @@ One binary, fourteen commands:
 - `intelligence probe`: runs as root on each Linux host (a systemd system service): the eBPF
   probe (`internal/probe`) that charges every process's CPU to its Paseo agent and records OOM kills.
   The host client reads it over a Unix socket.
-- `intelligence gateway [-http-addr :8443] [-proxy-addr :3128] [-drain-timeout 45m]`: the agent
-  API gateway, its own Coolify resource from the same image (Deploy, below): `/healthz`, the
-  Anthropic and OpenAI (Codex) reverse proxies at `/anthropic/*` and `/openai/*` and the CONNECT
+- `intelligence gateway [-http-addr :8443] [-proxy-addr :3128] [-drain-timeout 45m]
+  [-broker-socket path]`: the agent API gateway, its own Coolify resource from the same image
+  (Deploy, below): `/healthz`, the Anthropic and OpenAI (Codex) reverse proxies at `/anthropic/*`
+  and `/openai/*`, the secret-injection routes `/pdw/`, `/git/` and `/secrets/`, and the CONNECT
   egress proxy on `:3128` (Agent API gateway, below), and a drain on SIGTERM.
 - `intelligence secret-broker [-socket path]` and `intelligence secret-broker put-root -account N
   -name NAME`: the secret broker (V2), its own process and container beside the server (Secret
@@ -391,9 +392,9 @@ session on the `paseo` runtime is refused, and only the routes below write them.
 
 `intelligence secret-broker` (`internal/secretbroker`) is the one process that holds the upstream
 roots for run secrets: the dedicated Vaultwarden broker account, the PDW issuer token (the pdw
-engine, below) and the GitHub App's private key (GitHub App engine, below). Nothing calls it yet:
-V2 admission, the container socket and the gateway's secret, `/pdw/` and `/git/` routes will
-(`secretbroker.Client`). It is kept apart from the server three ways:
+engine, below) and the GitHub App's private key (GitHub App engine, below). The gateway's secret,
+`/pdw/` and `/git/` routes call it (`secretbroker.Client`); V2 admission and the container socket
+will. It is kept apart from the server three ways:
 
 - **Its own database role.** The migration makes the group role `intelligence_secret_broker`; with
   `SECRET_BROKER_DATABASE_URL` set, the server creates or updates that URL's login role as a member
@@ -440,15 +441,16 @@ These change only from a signed-in browser session (same-origin JSON; a host key
 `DELETE /api/secret-grants/{id}` (the row stays, revoked) and
 `POST /api/secret-approvals/{id}/approve|deny`. All of it reads through `/api/sql`.
 
-Delivery, on the broker's socket (routes the server and gateway will use; nothing calls them yet):
+Delivery, on the broker's socket (the gateway calls `/v1/proxy`, `/v1/pdw` and
+`/v1/github/proxy`; the server will call the rest):
 
 - `POST /v1/fetch {run_token, host, container_id, name, delivery, approval_id, why, cost_estimate}`:
   the server will forward it from a container's agent socket once that socket exists. The broker
   checks the `irt_` itself (live, this host and container) and delivers `exec_env` and
   `tmpfs_file` secrets; a proxy secret is refused, since it must never enter the container.
-- `POST /v1/proxy {gateway_token, host, name}`: for the gateway's secret routes, once they exist,
-  with the catalog's proxy rule. The `igt_` must be derived from a live run credential, used from its host, and allow
-  the route `secrets` or `secrets/<name>`.
+- `POST /v1/proxy {gateway_token, host, name, approval_id}`: for the gateway's `/secrets/<name>/`
+  route, with the catalog's proxy rule. The `igt_` must be derived from a live run credential,
+  used from its host, and allow the route `secrets` or `secrets/<name>`.
 - A delivery is a lease: a `derived_credentials` row (kind `vault_secret`, the catalog entry's id
   as `upstream_ref`) lasting the catalog's lease or until the run credential's hard expiry, if
   sooner. A run fetching the same entry again gets the same lease. Refusals are 401 (credential),
@@ -558,9 +560,10 @@ serves `/v2/git-credential` is not built yet; a V1 sandbox's socket refuses the 
 
 ### Agent API gateway (V2)
 
-`intelligence gateway` (`internal/gateway`) is the one place agents' model API traffic leaves
-from, so a provider sees every container on every host as one network, and a container never holds
-a provider token. Nothing routes traffic to it yet. `docs/v2/provider-egress-matrix.md` records how
+`intelligence gateway` (`internal/gateway`) is the one place agents' model API traffic (and the
+PDW, GitHub and API-key traffic that needs a secret) leaves from, so a provider sees every
+container on every host as one network, and a container never holds a provider token or one of
+those secrets. Nothing routes traffic to it yet. `docs/v2/provider-egress-matrix.md` records how
 each CLI behaves behind it.
 
 - **Anthropic (base-URL mode).** Claude Code runs with `ANTHROPIC_BASE_URL=<gateway>/anthropic` and
@@ -701,6 +704,43 @@ each CLI behaves behind it.
   added to `gateway_egress` every second. While the database is unreachable the sums stay in memory
   (up to 100,000 rows; past it new rows are dropped and logged), and what is left at exit is
   written to a file in the spool directory, which the next flush of a gateway sharing it adds back.
+- **Secret-injection routes.** The same pipeline serves non-LLM secrets, so their values never
+  reach a host or a container: they come from the secret broker over its Unix socket
+  (`-broker-socket`, `INTELLIGENCE_GATEWAY_BROKER_SOCKET`, by default the broker's own path) and
+  stay in the gateway's memory: `/git/` and `/secrets/` values are cached at most 5 minutes (never
+  one a `per_use` approval paid for), `/pdw/` ones not at all. The container authenticates with
+  its `igt_` as the bearer, `x-api-key` or a Basic password (what git's credential helper sends),
+  and each route must be in the token's routes, else 403 (the broker checks again):
+  - `/pdw/<path>` (route `pdw`): to PDW, at the origin the broker names, with the run's PDW child
+    token (`Authorization: Bearer <client>:<token>`). The broker is asked on every request, with
+    its method and path, so a run's PDW access holds (only PDW's tools API, and with read access
+    only its read tools; secret broker's pdw engine, below). When PDW answers 401 the gateway
+    names the refused token to the broker, which mints another, and sends the request again once
+    (a body is held for that, up to 1 MiB).
+  - `/git/<owner>/<repo>[.git]/...` (route `git`): git smart HTTP only (`info/refs` and
+    `git-upload-pack` to fetch, `git-receive-pack` to push) to `github.com` with an installation
+    token as Basic auth (`/v1/github/proxy`: a read token, or a land token to push); anything else
+    is 403. A push also needs the route `land` and the run must hold the repository's live land
+    lease (`repo_land_leases`), or it is refused before a land token is asked for; the broker
+    checks both again.
+  - `/secrets/<name>/<path>` (route `secrets` or `secrets/<name>`; a `/` in the name is `%2F`): a
+    catalog proxy secret, filled into its `proxy_rule` header template (the container's own copy
+    of that header is dropped) and sent only to the rule's host over HTTPS, under its path prefix
+    (by segment) and with its methods; a path with dot segments or escaped slashes is refused. A
+    `per_use` secret answers 403 `intelligence_approval_pending` with the approval's id; once
+    Zach approves, send it back as `X-Intelligence-Approval`, which never goes upstream.
+
+  The hosts `pdw.internal`, `git.internal` and `secrets.internal` are aliases of the three (a
+  container's `/etc/hosts` may point them at the gateway): `http://pdw.internal/<path>` is
+  `/pdw/<path>`. Client credentials and forwarding headers are stripped as on the provider routes,
+  and upstream gzip is decoded so every response can be checked: each occurrence of the value (as
+  is, base64, URL-escaped, or as the injected header) in a response header or body is masked with
+  `*` before the container sees it, even split across reads; an encoding the gateway cannot read is
+  502. Each request is a `gateway_requests` row with provider `secret:pdw`, `secret:git` or
+  `secret:<name>`, its path (`/acme/widgets/git-upload-pack`), status and byte counts, and never a
+  body. Gateway-made errors use the JSON shape above (`intelligence_approval_pending`,
+  `intelligence_not_configured` when the broker has no engine for it yet); git gets plain text and,
+  with no token, a Basic challenge.
 
 ### Hosts that come and go
 
