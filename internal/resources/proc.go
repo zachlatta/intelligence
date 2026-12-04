@@ -68,7 +68,7 @@ func (r *Reader) linuxFilesystems() []Filesystem {
 	}
 	out := []Filesystem{}
 	for _, m := range parseMounts(text) {
-		total, avail := diskSpace(m.path)
+		total, avail := DiskSpace(m.path)
 		if total == 0 {
 			continue
 		}
@@ -133,7 +133,7 @@ func (r *Reader) sampleLinux(now time.Time) Sample {
 			s.OOMKills = &n
 		}
 	}
-	s.DiskTotal, s.DiskAvailable = diskSpace(r.Home)
+	s.DiskTotal, s.DiskAvailable = DiskSpace(r.Home)
 	if text, ok := readString(r.proc("diskstats")); ok {
 		r.setDiskIO(now, parseDiskstats(text, r.wholeDisk), &s)
 	}
@@ -191,7 +191,9 @@ func (r *Reader) paseoCgroup(pid int, s *Sample) {
 	}
 }
 
-func diskSpace(path string) (total, available uint64) {
+// DiskSpace is the filesystem at path's size and the space an ordinary user may use; 0, 0 when it
+// cannot be read.
+func DiskSpace(path string) (total, available uint64) {
 	if path == "" {
 		return 0, 0
 	}

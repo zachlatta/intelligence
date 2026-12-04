@@ -14,6 +14,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/zachlatta/intelligence/internal/capacity"
 	"github.com/zachlatta/intelligence/internal/resources"
 	"github.com/zachlatta/intelligence/internal/usage"
 )
@@ -36,6 +37,7 @@ type Frame struct {
 	Update            *CommandUpdate        `json:"update,omitempty"`         // command_update: host -> server
 	Usage             *usage.Report         `json:"usage,omitempty"`          // usage: host -> server
 	Host              *resources.Report     `json:"host,omitempty"`           // host: host -> server
+	Capacity          *capacity.Report      `json:"capacity,omitempty"`       // capacity: host -> server
 	Schedules         *ScheduleReport       `json:"schedules,omitempty"`      // schedules: host -> server
 	Diff              *WorkspaceDiff        `json:"diff,omitempty"`           // diff: host -> server
 	Command           *Command              `json:"command,omitempty"`        // command: server -> host
@@ -55,6 +57,7 @@ const (
 	CommandUpdateFrame     = "command_update"
 	UsageFrame             = "usage"
 	HostFrame              = "host"
+	CapacityFrame          = "capacity" // on each stream and when it changes; an older server refuses it
 	SchedulesFrame         = "schedules"
 	DiffFrame              = "diff"
 	CommandFrame           = "command"
@@ -345,6 +348,11 @@ func (l *Link) Usage(ctx context.Context, r usage.Report) error {
 
 func (l *Link) Resources(ctx context.Context, r resources.Report) error {
 	return l.call(ctx, Frame{Type: HostFrame, Host: &r})
+}
+
+// Capacity sends the host's capacity (capacity.Loop).
+func (l *Link) Capacity(ctx context.Context, r capacity.Report) error {
+	return l.call(ctx, Frame{Type: CapacityFrame, Capacity: &r})
 }
 
 func (l *Link) Schedules(ctx context.Context, r ScheduleReport) error {

@@ -33,7 +33,7 @@ func (r *Reader) Sample(now time.Time) Sample {
 	if p, ok := parseIostatCPU(run("iostat", "-c", "2", "-w", "1", "-n", "0")); ok {
 		s.CPUPct = &p
 	}
-	s.DiskTotal, s.DiskAvailable = diskSpace(r.Home)
+	s.DiskTotal, s.DiskAvailable = DiskSpace(r.Home)
 	if text := run("ioreg", "-r", "-c", "IOBlockStorageDriver", "-w", "0"); text != "" {
 		r.setDiskIO(now, parseDarwinIoreg(text), &s)
 	}

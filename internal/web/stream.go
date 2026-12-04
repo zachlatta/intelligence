@@ -227,6 +227,8 @@ func receive(ctx context.Context, a *app, host, streamID string, f hostclient.Fr
 		if err == nil {
 			startQueuedFor(ctx, a) // a fresh minute may show room for a queued run
 		}
+	case f.Type == hostclient.CapacityFrame && f.Capacity != nil:
+		err = reg.RecordCapacity(ctx, host, *f.Capacity, cfg.Now())
 	case f.Type == hostclient.UsageFrame && f.Usage != nil:
 		err = reg.RecordUsage(ctx, host, *f.Usage, cfg.Now())
 	case f.Type == hostclient.SchedulesFrame && f.Schedules != nil:

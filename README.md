@@ -143,6 +143,10 @@ The hierarchy is hosts > workspaces > agents:
   floors, readable by the host's account via RLS): each host's resources over time, its filesystems
   now (below), and any per-host admission overrides, with the views `host_current`, `host_days` and
   `agent_days`.
+- `host_gpus` and the capacity columns of `hosts` (`runtime`, `lifecycle`, `pool`, `labels`, `arch`,
+  `cpus`, `mem_total`, `disk_*`, `docker_version`, `runtimes`, `gpu_error`, `run_slots`,
+  `system_reserved`, `capacity_at`): what each host has to give, from its `capacity` frame, with the
+  view `host_capacity` (what of it is free now). Host capacity, below.
 - `usage_accounts`, `usage_readings`, `usage_active` and `usage_sources`: subscription plans' usage
   over time (below), with the views `usage_current`, `usage_pace`, `usage_cycles` and `usage_totals`.
 - `accounts` (username, argon2id password hash, its role), `sessions` (signed-in browsers; a hash
@@ -1050,7 +1054,8 @@ open, dialing again 5 seconds after it drops. Each frame is a JSON `hostclient.F
   version is in the dial's `X-Intelligence-Version` header.
 - host to server: `report` (on each new stream, and within a second of a change; the host re-reads
   the daemon's status every 15 seconds and sends a full snapshot every 30 seconds), `transcript`
-  batches, `usage` (every 5 minutes), `host` (every minute), `schedules` (when they changed, below), `diff` (a workspace's diff, when it
+  batches, `usage` (every 5 minutes), `host` (every minute), `capacity` (on each new stream and when
+  it changed, Host capacity below), `schedules` (when they changed, below), `diff` (a workspace's diff, when it
   changed, below) and `command_update`s. Each carries an `id`, and the server answers each with an
   `ack` once it is stored (or with why not), transcript batches on their own so a large one holds up
   nothing else.
@@ -1570,6 +1575,33 @@ Every host measures itself (`internal/resources`) and sends each finished minute
 The server keeps 90 days of minutes (OOM kills are kept). `host_current` is each host's newest
 minute (with `load1_per_cpu`); `host_days` and `agent_days` sum days (`host_days` has the day's
 highest load, fullest home filesystem, busiest disk and bytes read and written).
+
+### Host capacity
+
+A host also says what it has to give, in a `capacity` frame (`internal/capacity`), on each new stream
+and when it changes (it reads itself every 5 minutes; free disk counts as a change once it moved
+1 GiB): its architecture, CPUs and memory; the size and free space of Docker's data root (`disk_of =
+'docker'`), or of its home without a Docker engine it can use (`'home'`); the engine's version and
+OCI runtimes (`docker info`); its NVIDIA GPUs (`nvidia-smi --query-gpu`: index, uuid, model, memory,
+MIG mode; `hosts.gpu_error` says why they could not be read, and a host without NVIDIA tools has
+none); its pool and labels (`HOST_POOL`, `HOST_LABELS`); how many runs it takes at once
+(`HOST_RUN_SLOTS`); and what it keeps for itself (`system_reserved`: 1 CPU, 2 GiB and 20 GiB). The
+server keeps it on the host's row (`capacity_at` is when) and its GPUs in `host_gpus`, replaced
+whole, and refuses a frame with a bad pool, label, runtime or GPU. An older server refuses the frame
+too; the host then does not send it again on that stream.
+
+`host_capacity` reads, per host, its `allocatable_cpus`, `allocatable_mem` and `allocatable_disk`
+(capacity less `system_reserved` and the host's `host_admission_overrides` reserves), what is free
+now (`cpus_free` and `mem_free` from its newest minute, null without one in the last 3 minutes;
+`disk_free`), `gpus` and `gpu_vram_bytes`, and `slots` (the smaller of `run_slots` and the
+override's `max_concurrent_runs`; null when neither limits), `active_runs` and `slots_free`.
+
+`hosts.runtime` (`paseo`, the default; `container`; `both`) and `hosts.lifecycle` (`enrolling`,
+`ready`, the default, `draining`, `drained`, `retired`, `lost`) are for V2's container runs and its
+pool scheduler, which are not enabled yet. A trigger keeps `hosts.draining`, which the queue, start
+retries and the devbox reconciler use, in step with `lifecycle`: setting either sets the other
+(`draining` is `lifecycle` `draining` or `drained`). An `enrolling` host becomes `ready` when its first
+capacity frame arrives. Nothing in V1's queue reads the capacity: it still admits by host minutes.
 
 ### The eBPF probe
 
@@ -4508,6 +4540,11 @@ Host (in `~/.config/intelligence/host.env`):
 - `HOST_PASEO_HOME`: optional Paseo home; default `~/.paseo`.
 - `HOST_AUTOUPDATE`: `off` keeps the installed binary; default on.
 - `HOST_PROBE_SOCKET`: the eBPF probe's socket; default `/run/intelligence/probe.sock`; `off` for none.
+- `HOST_POOL`: the pool the host's capacity frame places it in (lowercase letters, digits and
+  `. _ - /`); default `default`.
+- `HOST_LABELS`: its placement labels, `key=value,key=value` (keys as pools); default none.
+- `HOST_RUN_SLOTS`: how many runs it takes at once, for V2's scheduler (`hosts.run_slots`); default
+  none (`0`). V1's queue uses `host_admission_overrides.max_concurrent_runs` instead.
 - `HOST_BROKER_SECRETS_DIR`: a devbox's RAM-only directory for leased credentials; default
   `/run/devbox-secrets`; `off` for none. The host syncs leases only when it exists (Subscription
   broker, above).
