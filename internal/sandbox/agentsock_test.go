@@ -296,7 +296,6 @@ func TestCreateWithAgentSockHidesTheHostKey(t *testing.T) {
 		t.Fatalf("other route via socket = %d (server saw %d)", code, s.count())
 	}
 
-
 	// a restarted host client serves the socket again; removing the sandbox stops it
 	m2 := &Manager{StateDir: stateDir, HomeDir: home, Runner: r, AgentSock: true, Server: srv.URL, KeyFile: keyFile}
 	t.Cleanup(m2.Close)
