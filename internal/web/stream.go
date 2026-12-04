@@ -318,7 +318,7 @@ func sendCommands(ctx context.Context, cfg Config, reg *fleet.Registry, changes 
 			if err != nil {
 				return fmt.Errorf("ping: %w", err)
 			}
-			// the account's private repositories and recent ids, again when they changed (a run
+			// the account's private repositories, recent ids and secret names, again when they changed (a run
 			// made since the hello), for the host's commit hooks
 			private, err := reg.AccountPrivate(ctx, host)
 			if err != nil {

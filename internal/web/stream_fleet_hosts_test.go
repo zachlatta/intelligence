@@ -74,9 +74,19 @@ func TestHelloSendsPrivateReposAndRecentIDs(t *testing.T) {
 	// an unfinished run is sent whatever its age, queued or stalled as much as running
 	stalled, queued := runWith("stalled", "90 days"), runWith("queued", "90 days")
 	var proposal, session string
-	if err := d.Owner.QueryRow(ctx, `INSERT INTO workflow_proposals (account_id, proposer, operation, workflow_id, summary, input, status, host, created_at, expires_at)
-		VALUES ($1, 'host:host-1', 'run', $2, 'next', 'work', 'pending', 'host-1', now(), now() + interval '7 days') RETURNING id::text`,
+	if err := d.Owner.QueryRow(ctx, `INSERT INTO workflow_proposals (account_id, proposer, operation, workflow_id, summary, input, status, host, created_at, expires_at, secret_slots)
+		VALUES ($1, 'host:host-1', 'run', $2, 'next', 'work', 'pending', 'host-1', now(), now() + interval '7 days',
+		'[{"name":"ledger/SLOT_KEY","purpose":"x"}]') RETURNING id::text`,
 		h.acct.ID, wf).Scan(&proposal); err != nil {
+		t.Fatal(err)
+	}
+	// the secret catalog's names: an ask's or launch secret's, a slot's (above), a broker entry's
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO workflow_run_secrets (run_id, account_id, name, source) VALUES ($1, $2, 'billing/API_KEY', 'launch')`,
+		recent, h.acct.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO secret_events (account_id, kind, secret_name) VALUES ($1, 'fetch', 'vault/BROKER_TOKEN'), ($1, 'fetch', '')`,
+		h.acct.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.Owner.QueryRow(ctx, `INSERT INTO grimm_sessions (account_id, host, repo, title, branch)
@@ -104,6 +114,9 @@ func TestHelloSendsPrivateReposAndRecentIDs(t *testing.T) {
 	if has(p, "run", old) {
 		t.Errorf("hello ids name a 90-day-old run")
 	}
+	if want := []string{"billing/API_KEY", "ledger/SLOT_KEY", "vault/BROKER_TOKEN"}; !slices.Equal(p.Secrets, want) {
+		t.Errorf("hello secret names = %q, want %q", p.Secrets, want)
+	}
 
 	// a run made since the hello reaches the host on the stream
 	later := newRun("0 seconds")
@@ -126,7 +139,7 @@ func TestHelloSendsPrivateReposAndRecentIDs(t *testing.T) {
 		t.Fatal(err)
 	}
 	o := ob.hello.Private
-	if o != nil && (len(o.Repos) > 0 || has(o, "run", recent)) {
+	if o != nil && (len(o.Repos) > 0 || has(o, "run", recent) || len(o.Secrets) > 0) {
 		t.Errorf("another account's hello = %+v", o)
 	}
 }

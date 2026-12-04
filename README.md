@@ -3167,16 +3167,26 @@ ship no hooks of their own as well:
   and its Grimm sessions (any prefix of 8 hex digits or more, dashed or not, in a branch name too),
   and the worktree's own run (`intelligence.run` in its config); the names of the private
   repositories its hosts report (owner/name, or the name alone unless the repository as published
-  already holds it as a word: the base for preflight, HEAD for a hook); its hosts' names; and, in a
-  message or comment, a date and time from the last 30 days, a production timestamp. The branch
-  names in git's own merge subject (`Merge branch 'main' into wf-…`) are not checked, since a
-  workflow branch's name holds its run's id; the rest of a merge message is. The server
-  sends the ids and repositories in each stream's hello, and again within a minute when they
-  change; the host client writes them to `~/.config/intelligence/recent-ids` and `private-repos`,
-  beside `fleet-hosts`. Preflight reads the same files, so `make preflight` checks them too.
+  already holds it as a word: the base for preflight, HEAD for a hook); its hosts' names, and a
+  hyphenated host's first label of 4 characters or more (for `quokka-dev`, `quokka` as a word and
+  `quokka-` prefixes such as `quokka-hash`) unless the repository as published already holds that
+  word; the names in its secret
+  catalog, never their values: each `--secret` ask's and launch secret's name, each proposal's
+  secret slot's and each secret broker entry's (`secret_events.secret_name`), a `<group>/<NAME>`
+  pair always and a bare name (one word, 4 characters or more) unless the repository as published
+  already holds it; and, in a message or comment, a date and time from the last 30 days, a
+  production timestamp. A private repository's name the published repository holds as a word is
+  still refused where it is used as a reference: in backticks, joined to a path (`<repo>/docs`), or
+  followed by a path (`<repo> work/`), a section mark (`<repo> §2`) or a number (`<repo> 03`). The
+  branch names in git's own merge subject (`Merge branch 'main' into wf-…`) are not checked, since
+  a workflow branch's name holds its run's id; the rest of a merge message is. The server sends the
+  ids, repositories and secret names in each stream's hello, and again within a minute when they
+  change; the host client writes them to `~/.config/intelligence/recent-ids`, `private-repos` and
+  `secret-names`, beside `fleet-hosts`. Preflight reads the same files, so `make preflight` checks
+  them too.
 - **What to write instead.** Each refusal names the line and the placeholder: "a run", "a
-  proposal", "a session", "a private repo", "a host", or a made-up time such as
-  2024-01-02T03:04:05Z in a test.
+  proposal", "a session", "a private repo", "a host", "a secret" (or a placeholder such as
+  `example/API_KEY`), or a made-up time such as 2024-01-02T03:04:05Z in a test.
 - **How.** The hooks are scripts in `~/.config/intelligence/commit-hooks`, the worktree's
   `core.hooksPath`. Each runs the check, then the repository's own hook of the same name, from its
   `.githooks` if it ships them, else from its hooks directory. They do not apply this repository's

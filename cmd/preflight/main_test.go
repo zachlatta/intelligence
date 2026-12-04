@@ -109,6 +109,7 @@ func TestPrivateFilesAreTheHostClients(t *testing.T) {
 		{preflight.FleetHostsFile, hostclient.FleetHostsFileName},
 		{preflight.PrivateReposFile, hostclient.PrivateReposFileName},
 		{preflight.RecentIDsFile, hostclient.RecentIDsFileName},
+		{preflight.SecretNamesFile, hostclient.SecretNamesFileName},
 	} {
 		if c[0] != c[1] {
 			t.Errorf("preflight reads %q, hostclient writes %q", c[0], c[1])

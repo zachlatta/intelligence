@@ -21,13 +21,17 @@ const (
 	PrivateReposFile = "private-repos"
 	// RecentIDsFile holds the account's recent runs, proposals and sessions, a "<kind> <id>" a line.
 	RecentIDsFile = "recent-ids"
+	// SecretNamesFile holds the names in the account's secret catalog (a --secret ask's, a secret
+	// slot's, a broker entry's such as group/NAME), never a value.
+	SecretNamesFile = "secret-names"
 	// PrivateStringsFile is a person's own private strings, which nothing writes.
 	PrivateStringsFile = "private-strings"
 )
 
 // LoadPrivate fills o's private strings: this host's name and the account's hosts, the private
-// repositories and recent ids the host client keeps in ~/.config/intelligence, and the lines of the
-// file PREFLIGHT_PRIVATE_STRINGS names (default ~/.config/intelligence/private-strings).
+// repositories, recent ids and secret names the host client keeps in ~/.config/intelligence, and
+// the lines of the file PREFLIGHT_PRIVATE_STRINGS names (default
+// ~/.config/intelligence/private-strings).
 // Host names too short or too generic to be anyone's in particular are skipped (distinctive).
 func (o *Options) LoadPrivate(getenv func(string) string, hostname func() (string, error)) {
 	if h, err := hostname(); err == nil {
@@ -44,6 +48,7 @@ func (o *Options) LoadPrivate(getenv func(string) string, hostname func() (strin
 	}
 	o.Repos = append(o.Repos, ReadLines(filepath.Join(dir, PrivateReposFile))...)
 	o.IDs = append(o.IDs, ReadLines(filepath.Join(dir, RecentIDsFile))...)
+	o.Secrets = append(o.Secrets, ReadLines(filepath.Join(dir, SecretNamesFile))...)
 	file := getenv("PREFLIGHT_PRIVATE_STRINGS")
 	if file == "" {
 		file = filepath.Join(dir, PrivateStringsFile)
@@ -97,7 +102,10 @@ type scanner struct {
 	hygiene bool
 	private []string // a person's own: private-string
 	hosts   []string // private-host
+	stems   []string // a hyphenated host's first label, as a word or a prefix (stem-x): private-host
 	repos   []string // owner/name and name: private-repo
+	refs    []string // a published private repository name, refused only as a reference (refFindings): private-repo
+	secrets []string // secret catalog names: secret-name
 	ids     map[string][]recentID
 	since   time.Time // a date and time after since (and before until) is a production timestamp
 	until   time.Time
@@ -112,20 +120,43 @@ const idMin = 8
 // production rather than made up for a test.
 const productionWindow = 30 * 24 * time.Hour
 
-// scanner is what o says must not be published. A private repository's bare name that tree
-// (the public repository as published: the base, or HEAD for a hook; "" for none) already holds is
-// left out: an ordinary word, or a public repository sharing a private fork's name, that every edit
-// of a line holding it would otherwise trip. Its owner/name is always in.
+// scanner is what o says must not be published. A word that tree (the public repository as
+// published: the base, or HEAD for a hook; "" for none) already holds is an ordinary word there, or
+// a public repository sharing a private fork's name, that every edit of a line holding it would
+// otherwise trip, so it is left out: a hyphenated host's first label (quokka of quokka-dev), a bare
+// secret name, and a private repository's bare name, which is still refused where it is used as a
+// reference to the repository (refFindings). A private repository's owner/name, a host's whole
+// name and a group/NAME secret name are always in.
 func (o Options) scanner(g gitRunner, tree string) scanner {
 	s := scanner{hygiene: !o.NoHygiene, private: o.Private, hosts: o.Hosts, ids: map[string][]recentID{}}
+	for _, h := range o.Hosts {
+		stem, _, ok := strings.Cut(strings.ToLower(strings.TrimSpace(h)), "-")
+		if ok && distinctive(stem) && !containsFold(o.Hosts, stem) && !containsFold(s.stems, stem) && !published(g, tree, stem) {
+			s.stems = append(s.stems, stem)
+		}
+	}
 	for _, r := range o.Repos {
 		r = strings.ToLower(strings.TrimSpace(r))
 		if r == "" {
 			continue
 		}
 		s.repos = append(s.repos, r)
-		if _, name, ok := strings.Cut(r, "/"); ok && distinctive(name) && !published(g, tree, name) {
-			s.repos = append(s.repos, name)
+		if _, name, ok := strings.Cut(r, "/"); ok && distinctive(name) {
+			if published(g, tree, name) {
+				s.refs = append(s.refs, name)
+			} else {
+				s.repos = append(s.repos, name)
+			}
+		}
+	}
+	for _, n := range o.Secrets {
+		n = strings.TrimSpace(n)
+		// a name with spaces ("Stripe key") is prose, not a catalog entry's name
+		if n == "" || strings.ContainsAny(n, " \t") || containsFold(s.secrets, n) {
+			continue
+		}
+		if group, name, ok := strings.Cut(n, "/"); ok && group != "" && name != "" || distinctive(n) && !published(g, tree, n) {
+			s.secrets = append(s.secrets, n)
 		}
 	}
 	for _, line := range o.IDs {
@@ -267,27 +298,108 @@ func (sc scanner) timeFindings(text string) []finding {
 
 // wordFindings are the whole-word, any-case matches of each of list in text, as rule.
 func wordFindings(text, rule, what string, list []string) []finding {
-	lower := strings.ToLower(text)
 	var out []finding
 	for _, s := range list {
-		s = strings.ToLower(strings.TrimSpace(s))
-		if s == "" {
-			continue
-		}
-		for i := 0; ; {
-			j := strings.Index(lower[i:], s)
-			if j < 0 {
-				break
-			}
-			at := i + j
-			end := at + len(s)
-			if (at == 0 || !wordByte(lower[at-1])) && (end == len(lower) || !wordByte(lower[end])) {
-				out = append(out, finding{rule, fmt.Sprintf("%s %q", what, text[at:end])})
-			}
-			i = at + 1
+		for _, m := range wordMatches(text, s, false) {
+			out = append(out, finding{rule, fmt.Sprintf("%s %q", what, text[m[0]:m[1]])})
 		}
 	}
 	return out
+}
+
+// wordMatches are where s is in text as a whole word, any case: [start, end) pairs. With prefix, a
+// match may also run on into a hyphen (s-x).
+func wordMatches(text, s string, prefix bool) [][2]int {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "" {
+		return nil
+	}
+	lower := strings.ToLower(text)
+	if len(lower) != len(text) {
+		lower = text // a case change that moves bytes: match as written
+	}
+	var out [][2]int
+	for i := 0; ; {
+		j := strings.Index(lower[i:], s)
+		if j < 0 {
+			return out
+		}
+		at := i + j
+		end := at + len(s)
+		if (at == 0 || !wordByte(lower[at-1])) && (end == len(lower) || !wordByte(lower[end]) || prefix && lower[end] == '-') {
+			out = append(out, [2]int{at, end})
+		}
+		i = at + 1
+	}
+}
+
+// stemFindings are a hyphenated host's first label in text: as a word (quokka) or the start of a
+// hyphenated one (quokka-hash), but not where a whole host's name already matched (quokka-dev).
+func (sc scanner) stemFindings(text string) []finding {
+	var out []finding
+	for _, stem := range sc.stems {
+		for _, m := range wordMatches(text, stem, true) {
+			end := m[1]
+			for end < len(text) && wordByte(text[end]) {
+				end++
+			}
+			if !sc.hostAt(text, m[0]) {
+				out = append(out, finding{"private-host", fmt.Sprintf("host %q", text[m[0]:end])})
+			}
+		}
+	}
+	return out
+}
+
+// hostAt reports whether one of the hosts' whole names is in text as a word starting at at.
+func (sc scanner) hostAt(text string, at int) bool {
+	for _, h := range sc.hosts {
+		for _, m := range wordMatches(text, h, false) {
+			if m[0] == at {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// refFindings are the published private repository names in text used as references to the
+// repository: in backticks (`name`), joined to a path (name/docs), or followed by a path (name
+// work/), a section mark (name §2) or a number (name 03).
+func (sc scanner) refFindings(text string) []finding {
+	var out []finding
+	for _, name := range sc.refs {
+		for _, m := range wordMatches(text, name, false) {
+			if repoReference(text, m[0], m[1]) {
+				out = append(out, finding{"private-repo", fmt.Sprintf("private repository %q used as a reference", text[m[0]:m[1]])})
+			}
+		}
+	}
+	return out
+}
+
+func repoReference(text string, at, end int) bool {
+	if at > 0 && text[at-1] == '`' {
+		return true
+	}
+	rest := text[end:]
+	if strings.HasPrefix(rest, "`") || strings.HasPrefix(rest, "/") || strings.HasPrefix(rest, "§") {
+		return true
+	}
+	next := strings.TrimLeft(rest, " \t")
+	if len(next) == len(rest) || next == "" {
+		return false // not followed by a space and a word
+	}
+	if f := strings.Fields(next); len(f) > 0 {
+		next = strings.TrimRight(f[0], ".,;:)]`'\"")
+	}
+	return strings.HasPrefix(next, "§") || next != "" && '0' <= next[0] && next[0] <= '9' || pathLike(next)
+}
+
+// pathLike reports whether word reads as a path: work/, docs/plan.md, a/b/c; not and/or.
+func pathLike(word string) bool {
+	i := strings.LastIndexByte(word, '/')
+	return i >= 0 && (i == len(word)-1 || strings.Count(word, "/") >= 2 || strings.Contains(word[i+1:], "."))
 }
 
 // comment reports whether a line of a file at path is prose a person wrote, where a date and time

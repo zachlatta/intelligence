@@ -22,12 +22,14 @@ func TestCommitCheckRefusesAccountStrings(t *testing.T) {
 	}
 	home := t.TempDir()
 	dir := filepath.Join(home, ".config", "intelligence")
-	if err := hostclient.WritePrivate(filepath.Join(dir, hostclient.PrivateReposFileName), filepath.Join(dir, hostclient.RecentIDsFileName),
-		&hostclient.FleetPrivate{Repos: []string{"example-org/example-private"},
-			IDs: []hostclient.RecentID{{Kind: "run", ID: "a1b2c3d4-e5f6-4a0b-8c9d-0e1f2a3b4c5d"}}}); err != nil {
+	files := hostclient.PrivateFiles{Repos: filepath.Join(dir, hostclient.PrivateReposFileName),
+		IDs: filepath.Join(dir, hostclient.RecentIDsFileName), Secrets: filepath.Join(dir, hostclient.SecretNamesFileName)}
+	if err := hostclient.WritePrivate(files, &hostclient.FleetPrivate{Repos: []string{"example-org/example-private"},
+		IDs:     []hostclient.RecentID{{Kind: "run", ID: "a1b2c3d4-e5f6-4a0b-8c9d-0e1f2a3b4c5d"}},
+		Secrets: []string{"billing/API_KEY"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := hostclient.WriteFleetHosts(filepath.Join(dir, hostclient.FleetHostsFileName), []string{"host-b"}); err != nil {
+	if err := hostclient.WriteFleetHosts(filepath.Join(dir, hostclient.FleetHostsFileName), []string{"host-b", "quokka-dev"}); err != nil {
 		t.Fatal(err)
 	}
 	repo := t.TempDir()
@@ -62,6 +64,8 @@ func TestCommitCheckRefusesAccountStrings(t *testing.T) {
 		"Port it from example-private\n":     `write "a private repo"`,
 		"Deployed from host-b\n":             `write "a host"`,
 		"From example-org/example-private\n": `write "a private repo"`,
+		"Read billing/API_KEY\n":             `write "a secret"`,
+		"Name it quokka-hash\n":              `write "a host"`,
 	} {
 		code, out := check("commit-msg", msg)
 		if code != 1 || !strings.Contains(out, want) || !strings.Contains(out, "Public repo check") {
@@ -81,6 +85,9 @@ func TestCommitCheckRefusesAccountStrings(t *testing.T) {
 	}
 	if code, _ := check("commit-msg", "Port example-org/example-private\n"); code != 1 {
 		t.Errorf("owner/name not refused: exit %d", code)
+	}
+	if code, _ := check("commit-msg", "As in example-private 03 §3\n"); code != 1 {
+		t.Errorf("a published name used as a reference not refused: exit %d", code)
 	}
 	// this repository's hygiene rules are its own hooks' to apply
 	if code, out := check("commit-msg", "Write to someone"+"@example.org about it\n"); code != 0 {

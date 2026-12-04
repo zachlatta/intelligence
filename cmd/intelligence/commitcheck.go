@@ -16,8 +16,9 @@ import (
 // in the repository's top level. It refuses a commit whose staged lines or message name one of the
 // account's recent runs, proposals or sessions (the host client's recent-ids file, and the
 // worktree's own run, intelligence.run), a private repository its hosts report (private-repos), one
-// of its hosts (fleet-hosts and this host's name), a person's own private strings, or a dated
-// production timestamp, and says what to write instead. It exits 1 for problems and 2 when it
+// of its hosts or a hyphenated host's first label (fleet-hosts and this host's name), a name in its
+// secret catalog (secret-names), a person's own private strings, or a dated production timestamp,
+// and says what to write instead. It exits 1 for problems and 2 when it
 // cannot run. The repository's own rules are its own hooks' (which run after this), and the
 // workflow's Public repo check gate still reviews every outgoing commit.
 func runCommitCheck(ctx context.Context, args []string, getenv func(string) string, hostname func() (string, error), stderr io.Writer) int {

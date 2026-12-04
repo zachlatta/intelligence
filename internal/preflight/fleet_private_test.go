@@ -158,6 +158,7 @@ func TestLoadPrivateReadsTheHostClientsFiles(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, FleetHostsFile), []byte("# hosts\nhost-b\nab\nlocalhost\n"), 0o600)
 	os.WriteFile(filepath.Join(dir, PrivateReposFile), []byte("# repos\nexample-org/example-private\n"), 0o600)
 	os.WriteFile(filepath.Join(dir, RecentIDsFile), []byte("# ids\nrun "+sampleRunID+"\n"), 0o600)
+	os.WriteFile(filepath.Join(dir, SecretNamesFile), []byte("# secrets\nbilling/API_KEY\n"), 0o600)
 	os.WriteFile(filepath.Join(dir, "private-strings"), []byte("xy\n"), 0o600)
 	env := map[string]string{"HOME": home}
 	var o Options
@@ -170,6 +171,9 @@ func TestLoadPrivateReadsTheHostClientsFiles(t *testing.T) {
 	}
 	if want := []string{"run " + sampleRunID}; !slices.Equal(o.IDs, want) {
 		t.Errorf("ids = %q, want %q", o.IDs, want)
+	}
+	if want := []string{"billing/API_KEY"}; !slices.Equal(o.Secrets, want) {
+		t.Errorf("secrets = %q, want %q", o.Secrets, want)
 	}
 	if want := []string{"xy"}; !slices.Equal(o.Private, want) {
 		t.Errorf("private = %q, want %q", o.Private, want)
@@ -239,4 +243,102 @@ func TestGitMergeSubjectNamingAWorkflowBranchIsNotRefused(t *testing.T) {
 		t.Fatalf("merge subject %q does not name the branch", subject)
 	}
 	wantOK(t, run(t, o), CheckPrivate)
+}
+
+// A name in the account's secret catalog (a --secret ask's or a secret slot's, such as a
+// group/NAME pair) is refused, never its value, which no one here has: a group/NAME pair always,
+// a bare name unless the published repository already holds it. A name with spaces is prose.
+func TestHookRefusesSecretCatalogNames(t *testing.T) {
+	r := newRepo(t)
+	r.write("docs/keys.md", "# Keys\n\nSet API_KEY first.\n")
+	r.commit("keys docs")
+	r.git("update-ref", "refs/remotes/origin/main", "HEAD")
+	o := fleetOpts(r)
+	o.Secrets = []string{"billing/API_KEY", "LEDGER_TOKEN", "API_KEY", "Stripe key", "ab"}
+	for msg, reason := range map[string]string{
+		"Read billing/API_KEY from the broker\n": `secret name "billing/API_KEY"`,
+		"Fetch BILLING/api_key\n":                `secret name "BILLING/api_key"`,
+		"Pass ledger_token to the job\n":         `secret name "ledger_token"`,
+	} {
+		p := wantProblem(t, hookMsg(t, o, msg), CheckPrivate, "commit message:1", reason)
+		if !strings.Contains(p.Fix, `"a secret"`) {
+			t.Errorf("%q: fix %q lacks \"a secret\"", msg, p.Fix)
+		}
+	}
+	for _, msg := range []string{"Set API_KEY in the test\n", "Rotate the Stripe key\n", "ab cd\n", "Use LEDGER_TOKENS\n"} {
+		wantOK(t, hookMsg(t, o, msg), CheckPrivate)
+	}
+	r.write("internal/x/x_test.go", "package x\n\nvar name = \"billing/API_KEY\"\n")
+	r.git("add", ".")
+	res, err := Hook(context.Background(), o, HookPreCommit, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantProblem(t, res, CheckPrivate, "internal/x/x_test.go:3", "secret name")
+}
+
+// A hyphenated host's first label is a host name too: for quokka-dev, quokka as a word and
+// quokka- prefixes (quokka-hash) are refused, unless the published repository already holds
+// quokka as a word. A stem too short or generic to be anyone's is not.
+func TestHookRefusesHostNameStems(t *testing.T) {
+	r := newRepo(t)
+	o := fleetOpts(r)
+	o.Hosts = []string{"quokka-dev", "ab-dev", "ubuntu-box"}
+	for _, msg := range []string{"Deployed on quokka today\n", "Name it quokka-hash\n", "Seen on QUOKKA-ci\n"} {
+		p := wantProblem(t, hookMsg(t, o, msg), CheckPrivate, "commit message:1", `host "`)
+		if !strings.Contains(p.Fix, `"a host"`) {
+			t.Errorf("%q: fix %q lacks \"a host\"", msg, p.Fix)
+		}
+	}
+	// the host itself is one problem, not one for it and one for its stem
+	if ps := check(t, hookMsg(t, o, "Deployed on quokka-dev\n"), CheckPrivate).Problems; len(ps) != 1 {
+		t.Errorf("quokka-dev: %d problems, want 1: %+v", len(ps), ps)
+	}
+	for _, msg := range []string{"Quokkas are fine\n", "ab cd\n", "Run it on ubuntu\n", "A not-quokka name\n"} {
+		wantOK(t, hookMsg(t, o, msg), CheckPrivate)
+	}
+
+	// a stem the published repository already holds is an ordinary word there; the host is not
+	r.write("docs/animals.md", "# Animals\n\nThe quokka smiles.\n")
+	r.commit("animals")
+	r.git("update-ref", "refs/remotes/origin/main", "HEAD")
+	wantOK(t, hookMsg(t, o, "Draw a quokka\n"), CheckPrivate)
+	wantOK(t, hookMsg(t, o, "Name it quokka-hash\n"), CheckPrivate)
+	wantProblem(t, hookMsg(t, o, "Deployed on quokka-dev\n"), CheckPrivate, "commit message:1", `host "quokka-dev"`)
+}
+
+// A private repository's bare name that the published repository holds as an ordinary word is
+// still refused where it is used as a reference to the repository: followed by a path, a section
+// mark or a number, joined to a path, or in backticks.
+func TestPublishedRepoNameUsedAsAReferenceIsRefused(t *testing.T) {
+	r := newRepo(t)
+	r.write("docs/widgets.md", "# Widgets\n\nThe widgets page lists them.\n")
+	r.commit("widgets docs")
+	r.git("update-ref", "refs/remotes/origin/main", "HEAD")
+	o := fleetOpts(r)
+	o.Repos = append(o.Repos, "example-org/widgets")
+	for _, msg := range []string{
+		"As in widgets work/2024-01-02-x/notes.md\n",
+		"See widgets 03 §3\n",
+		"Per Widgets §2\n",
+		"From widgets/docs/plan.md\n",
+		"Ported from `widgets`\n",
+		"Ported from `widgets docs/x.md`\n",
+		"See widgets 3.2 for why\n",
+	} {
+		p := wantProblem(t, hookMsg(t, o, msg), CheckPrivate, "commit message:1", "private repository")
+		if !strings.Contains(p.Fix, `"a private repo"`) {
+			t.Errorf("%q: fix %q lacks \"a private repo\"", msg, p.Fix)
+		}
+	}
+	for _, msg := range []string{"Rename the widgets page\n", "Show 3 widgets\n", "The widgets, 3 of them\n", "Widgets and/or gadgets\n"} {
+		wantOK(t, hookMsg(t, o, msg), CheckPrivate)
+	}
+	r.write("docs/widgets.md", "# Widgets\n\nThe widgets page lists them (widgets 03 §3).\n")
+	r.git("add", ".")
+	res, err := Hook(context.Background(), o, HookPreCommit, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantProblem(t, res, CheckPrivate, "docs/widgets.md:3", "private repository")
 }

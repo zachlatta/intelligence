@@ -78,7 +78,7 @@ type Hello struct {
 	Hosts []string `json:"hosts,omitempty"`
 	// DevboxHostKeys are the pinned SSH host keys of active burst devboxes in this account.
 	DevboxHostKeys []KnownHost `json:"devboxHostKeys,omitempty"`
-	// Private are the account's private repositories and recent ids, for the commit hooks in a
+	// Private are the account's private repositories, recent ids and secret names, for the commit hooks in a
 	// public repository's workflow worktree (WritePrivate). An older server sends none.
 	Private *FleetPrivate `json:"private,omitempty"`
 }
@@ -112,10 +112,11 @@ type Link struct {
 	ServerVersion func(v string)
 	// FleetHostsFile, when set, gets each hello's account hosts (WriteFleetHosts).
 	FleetHostsFile string
-	// PrivateReposFile and RecentIDsFile, when set, get the hello's and each private_strings
-	// frame's private repositories and recent ids (WritePrivate).
+	// PrivateReposFile, RecentIDsFile and SecretNamesFile, when set, get the hello's and each
+	// private_strings frame's private repositories, recent ids and secret names (WritePrivate).
 	PrivateReposFile string
 	RecentIDsFile    string
+	SecretNamesFile  string
 	// DevboxKnownHostsFile and SSHKnownHostsFile, when set, receive pinned SSH host keys of active
 	// burst devboxes on hello and devbox_host_keys stream updates (WriteDevboxKnownHosts).
 	DevboxKnownHostsFile string
@@ -240,8 +241,8 @@ func (l *Link) session(ctx context.Context) error {
 			log.Printf("fleet hosts: %v", err)
 		}
 	}
-	if err := WritePrivate(l.PrivateReposFile, l.RecentIDsFile, hello.Hello.Private); err != nil {
-		log.Printf("private repos and recent ids: %v", err)
+	if err := WritePrivate(l.privateFiles(), hello.Hello.Private); err != nil {
+		log.Printf("private repos, recent ids and secret names: %v", err)
 	}
 	if l.DevboxKnownHostsFile != "" || l.SSHKnownHostsFile != "" {
 		if err := WriteDevboxKnownHosts(l.DevboxKnownHostsFile, l.SSHKnownHostsFile, hello.Hello.DevboxHostKeys); err != nil {
@@ -296,8 +297,8 @@ func (l *Link) session(ctx context.Context) error {
 				}
 			}
 		case PrivateStringsFrame:
-			if err := WritePrivate(l.PrivateReposFile, l.RecentIDsFile, f.Private); err != nil {
-				log.Printf("private repos and recent ids: %v", err)
+			if err := WritePrivate(l.privateFiles(), f.Private); err != nil {
+				log.Printf("private repos, recent ids and secret names: %v", err)
 			}
 		}
 	}
@@ -517,4 +518,8 @@ func (l *Link) PermissionRecords(ctx context.Context) ([]PermissionResolution, e
 		}
 		cursor.AfterAgentID, cursor.AfterPermissionID = last.AgentID, last.PermissionID
 	}
+}
+
+func (l *Link) privateFiles() PrivateFiles {
+	return PrivateFiles{Repos: l.PrivateReposFile, IDs: l.RecentIDsFile, Secrets: l.SecretNamesFile}
 }

@@ -36,19 +36,24 @@ func WriteFleetHosts(file string, hosts []string) error {
 		"# Rewritten on every connection; put your own private strings in private-strings.\n", names)
 }
 
-// PrivateReposFileName and RecentIDsFileName are the files, beside FleetHostsFileName, that hold the
-// private repositories the account's hosts report (owner/name) and its recent runs, proposals and
-// sessions ("<kind> <id>"), from the server's hello and private_strings frames. The commit hooks a
-// host installs in a public repository's workflow worktree (HostHooks) and preflight read them.
+// PrivateReposFileName, RecentIDsFileName and SecretNamesFileName are the files, beside
+// FleetHostsFileName, that hold the private repositories the account's hosts report (owner/name),
+// its recent runs, proposals and sessions ("<kind> <id>") and its secret catalog's names, from the
+// server's hello and private_strings frames. The commit hooks a host installs in a public
+// repository's workflow worktree (HostHooks) and preflight read them.
 const (
 	PrivateReposFileName = "private-repos"
 	RecentIDsFileName    = "recent-ids"
+	SecretNamesFileName  = "secret-names"
 )
 
 // FleetPrivate is what a public repository must not name, from the account's own data.
 type FleetPrivate struct {
 	Repos []string   `json:"repos,omitempty"` // private repositories the account's hosts report, owner/name
 	IDs   []RecentID `json:"ids,omitempty"`   // the account's recent runs, proposals and sessions
+	// Secrets are the names in the account's secret catalog: a --secret ask's, a secret slot's, a
+	// broker entry's (group/NAME). Never a value.
+	Secrets []string `json:"secrets,omitempty"`
 }
 
 // RecentID names a run, proposal or session by its full id; the hooks refuse any 8-digit prefix.
@@ -57,12 +62,18 @@ type RecentID struct {
 	ID   string `json:"id"`
 }
 
-// WritePrivate replaces reposFile and idsFile (either may be "") with p. A nil p, from a server
-// that sends none, keeps the last.
-func WritePrivate(reposFile, idsFile string, p *FleetPrivate) error {
+// PrivateFiles are where WritePrivate writes each part of a FleetPrivate; "" skips that part.
+type PrivateFiles struct {
+	Repos, IDs, Secrets string
+}
+
+// WritePrivate replaces files with p. A nil p, from a server that sends none, keeps the last, as
+// does a hello with no secret names from a server older than them.
+func WritePrivate(files PrivateFiles, p *FleetPrivate) error {
 	if p == nil {
 		return nil
 	}
+	reposFile, idsFile := files.Repos, files.IDs
 	if reposFile != "" {
 		var repos []string
 		for _, r := range p.Repos {
@@ -87,6 +98,19 @@ func WritePrivate(reposFile, idsFile string, p *FleetPrivate) error {
 		}
 		if err := writeConfigFile(idsFile, "# Written by the Intelligence host client from the server: this account's recent runs,\n"+
 			"# proposals and sessions. Commit hooks in public repositories refuse their ids.\n", ids); err != nil {
+			return err
+		}
+	}
+	if files.Secrets != "" && p.Secrets != nil {
+		var names []string
+		for _, n := range p.Secrets {
+			if n = strings.TrimSpace(n); n != "" && !strings.ContainsAny(n, "\n\r") {
+				names = append(names, n)
+			}
+		}
+		slices.Sort(names)
+		if err := writeConfigFile(files.Secrets, "# Written by the Intelligence host client from the server: the names in this account's\n"+
+			"# secret catalog (never a value). Commit hooks in public repositories refuse them.\n", slices.Compact(names)); err != nil {
 			return err
 		}
 	}

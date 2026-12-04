@@ -228,12 +228,16 @@ func (r *Registry) AccountHostNames(ctx context.Context, host string) ([]string,
 // runs and active sessions are sent whatever their age): the ids a commit is likely to name.
 const RecentIDsWindow = 30 * 24 * time.Hour
 
-// maxRecentIDs bounds the ids sent to a host.
-const maxRecentIDs = 20000
+// maxRecentIDs bounds the ids sent to a host, and maxSecretNames the secret names.
+const (
+	maxRecentIDs   = 20000
+	maxSecretNames = 5000
+)
 
 // AccountPrivate is what a public repository on host must not name, from its account's own data:
-// the private repositories (owner/name) its hosts report, and its recent runs, proposals and
-// sessions. The host's commit hooks refuse them (hostclient.HostHooks).
+// the private repositories (owner/name) its hosts report, its recent runs, proposals and sessions,
+// and its secret catalog's names (an ask's or launch secret's, a proposal's secret slot's, a broker
+// entry's; never a value). The host's commit hooks refuse them (hostclient.HostHooks).
 func (r *Registry) AccountPrivate(ctx context.Context, host string) (*hostclient.FleetPrivate, error) {
 	rows, err := r.p.Query(ctx, `SELECT DISTINCT p ->> 'originUrl'
 		FROM host_keys me
@@ -278,6 +282,28 @@ func (r *Registry) AccountPrivate(ctx context.Context, host string) (*hostclient
 	})
 	if err != nil {
 		return nil, err
+	}
+	rows, err = r.p.Query(ctx, `WITH me AS (SELECT account_id FROM host_keys WHERE host = $1)
+		SELECT DISTINCT name FROM (
+			SELECT s.name FROM workflow_run_secrets s, me WHERE s.account_id = me.account_id
+			UNION ALL
+			SELECT slot ->> 'name' FROM workflow_proposals p, me,
+				jsonb_array_elements(CASE jsonb_typeof(p.secret_slots) WHEN 'array' THEN p.secret_slots ELSE '[]' END) slot
+			WHERE p.account_id = me.account_id
+			UNION ALL
+			SELECT e.secret_name FROM secret_events e, me WHERE e.account_id = me.account_id
+		) names
+		WHERE btrim(coalesce(name, '')) <> ''
+		ORDER BY name
+		LIMIT $2`, host, maxSecretNames)
+	if err != nil {
+		return nil, err
+	}
+	if out.Secrets, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
+		return nil, err
+	}
+	if out.Secrets == nil {
+		out.Secrets = []string{}
 	}
 	return out, nil
 }

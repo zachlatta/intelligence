@@ -60,11 +60,13 @@ type Options struct {
 	Root    string   // the repository's top level
 	Base    string   // what the branch is pushed onto; default origin/main
 	Private []string // a person's own strings that must not be published, matched as whole words, any case
-	// Hosts, Repos and IDs are the account's own, from the host client (LoadPrivate): host names,
-	// private repositories (owner/name) and recent runs, proposals and sessions ("<kind> <id>").
-	Hosts []string
-	Repos []string
-	IDs   []string
+	// Hosts, Repos, IDs and Secrets are the account's own, from the host client (LoadPrivate): host
+	// names, private repositories (owner/name), recent runs, proposals and sessions ("<kind> <id>")
+	// and its secret catalog's names (never a value).
+	Hosts   []string
+	Repos   []string
+	IDs     []string
+	Secrets []string
 	// NoHygiene checks only the strings above and production timestamps, not internal/hygiene's
 	// rules: the host's commit hooks in another public repository, which does not follow them.
 	NoHygiene bool
@@ -392,6 +394,7 @@ var ruleFix = map[string]string{
 	"private-string": "replace it with a synthetic name such as host-a",
 	"private-host":   `write "a host" (or a placeholder such as host-a)`,
 	"private-repo":   `write "a private repo"`,
+	"secret-name":    `write "a secret" (or a placeholder such as example/API_KEY)`,
 	"run-id":         `write "a run"`,
 	"proposal-id":    `write "a proposal"`,
 	"session-id":     `write "a session"`,
@@ -506,7 +509,10 @@ func (sc scanner) scan(text string, prose bool) []finding {
 	}
 	out = append(out, wordFindings(text, "private-string", "private-string", sc.private)...)
 	out = append(out, wordFindings(text, "private-host", "host", sc.hosts)...)
+	out = append(out, sc.stemFindings(text)...)
 	out = append(out, wordFindings(text, "private-repo", "private repository", sc.repos)...)
+	out = append(out, sc.refFindings(text)...)
+	out = append(out, wordFindings(text, "secret-name", "secret name", sc.secrets)...)
 	out = append(out, sc.idFindings(text)...)
 	if prose {
 		out = append(out, sc.timeFindings(text)...)

@@ -692,9 +692,10 @@ func runHost(ctx context.Context) error {
 		Link: &hostclient.Link{Server: c.Server, Host: c.Name, Keys: &hostclient.Keys{File: c.KeyFile, Server: c.Server, Host: c.Name},
 			// the account's host names, for preflight (cmd/preflight reads the same file)
 			FleetHostsFile: filepath.Join(home, ".config", "intelligence", hostclient.FleetHostsFileName),
-			// the account's private repositories and recent ids, for the commit hooks below
+			// the account's private repositories, recent ids and secret names, for the commit hooks below
 			PrivateReposFile:     filepath.Join(home, ".config", "intelligence", hostclient.PrivateReposFileName),
 			RecentIDsFile:        filepath.Join(home, ".config", "intelligence", hostclient.RecentIDsFileName),
+			SecretNamesFile:      filepath.Join(home, ".config", "intelligence", hostclient.SecretNamesFileName),
 			DevboxKnownHostsFile: filepath.Join(home, ".config", "intelligence", hostclient.DevboxKnownHostsFileName)}}
 	// a public repository's workflow worktrees get commit hooks that run `intelligence commit-check`
 	b.Watcher.Visibility = hostclient.GitHubVisibility(&http.Client{Timeout: 15 * time.Second}, "https://github.com")

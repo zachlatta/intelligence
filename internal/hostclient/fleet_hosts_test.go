@@ -56,11 +56,13 @@ func TestWriteFleetHostsKeepsTheLastListWhenTheServerSendsNone(t *testing.T) {
 func TestLinkWritesPrivateReposAndRecentIDs(t *testing.T) {
 	s := newStreamServer(t)
 	s.priv = &FleetPrivate{Repos: []string{"example-org/example-private"},
-		IDs: []RecentID{{Kind: "run", ID: "a1b2c3d4-e5f6-4a0b-8c9d-0e1f2a3b4c5d"}}}
+		IDs:     []RecentID{{Kind: "run", ID: "a1b2c3d4-e5f6-4a0b-8c9d-0e1f2a3b4c5d"}},
+		Secrets: []string{"billing/API_KEY", "bad\nname"}}
 	dir := filepath.Join(t.TempDir(), "intelligence")
 	repos, ids := filepath.Join(dir, PrivateReposFileName), filepath.Join(dir, RecentIDsFileName)
+	secrets := filepath.Join(dir, SecretNamesFileName)
 	l := &Link{Server: s.srv.URL, Token: "tok", Host: "host", RetryEvery: 20 * time.Millisecond, AckTimeout: 300 * time.Millisecond,
-		PrivateReposFile: repos, RecentIDsFile: ids}
+		PrivateReposFile: repos, RecentIDsFile: ids, SecretNamesFile: secrets}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go l.Run(ctx)
@@ -75,6 +77,12 @@ func TestLinkWritesPrivateReposAndRecentIDs(t *testing.T) {
 	if !has(ids, "run a1b2c3d4-e5f6-4a0b-8c9d-0e1f2a3b4c5d") {
 		t.Errorf("recent ids file lacks the run")
 	}
+	if !has(secrets, "billing/API_KEY") {
+		t.Errorf("secret names file lacks the name")
+	}
+	if b, _ := os.ReadFile(secrets); strings.Contains(string(b), "bad") {
+		t.Errorf("secret names file holds a name with a newline:\n%s", b)
+	}
 	s.push(Frame{Type: PrivateStringsFrame, Private: &FleetPrivate{Repos: []string{"example-org/example-private"},
 		IDs: []RecentID{{Kind: "proposal", ID: "b2c3d4e5-f6a7-4b1c-9d0e-1f2a3b4c5d6e"}}}})
 	deadline := time.Now().Add(5 * time.Second)
@@ -84,10 +92,10 @@ func TestLinkWritesPrivateReposAndRecentIDs(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if err := WritePrivate(repos, ids, nil); err != nil {
+	if err := WritePrivate(PrivateFiles{Repos: repos, IDs: ids, Secrets: secrets}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if !has(repos, "example-org/example-private") {
-		t.Errorf("a hello with none emptied the private repos file")
+	if !has(repos, "example-org/example-private") || !has(secrets, "billing/API_KEY") {
+		t.Errorf("a hello with none emptied the private files")
 	}
 }
