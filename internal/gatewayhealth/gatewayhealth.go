@@ -23,7 +23,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/webpush"
 )
 
-// HeartbeatEvery is how often a gateway beats.
+// HeartbeatEvery is well under DefaultStaleAfter, so a few missed beats never alert.
 const HeartbeatEvery = 30 * time.Second
 
 // DefaultStaleAfter is how old the newest heartbeat may be before the server alerts: six missed
@@ -33,7 +33,7 @@ const DefaultStaleAfter = 3 * time.Minute
 // lockKey serializes Check across server instances (pg_advisory_xact_lock).
 const lockKey = 0x67776865616c7468 // "gwhealth"
 
-// Execer is a pool or a transaction.
+// Execer lets the gateway beat on its pool and a test on a transaction.
 type Execer interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 }
@@ -180,8 +180,8 @@ func (w *Watcher) Check(ctx context.Context) error {
 			msg := webpush.Message{URL: "/", Tag: fmt.Sprintf("gateway-health-%d", a.id)}
 			if stale {
 				msg.Title = "Agent gateway is down"
-				msg.Body = fmt.Sprintf("No gateway heartbeat since %s (%s ago): %s cannot reach the model providers until it is back.",
-					a.lastBeat.UTC().Format("15:04 UTC"), now.Sub(a.lastBeat).Round(time.Minute), tokens(a.tokens))
+				msg.Body = fmt.Sprintf("No gateway heartbeat for %s: %s cannot reach the model providers until it is back.",
+					now.Sub(a.lastBeat).Round(time.Minute), tokens(a.tokens))
 			} else {
 				msg.Title = "Agent gateway is back"
 				msg.Body = fmt.Sprintf("The gateway is beating again after %s without a heartbeat.", newest.Sub(a.lastBeat).Round(time.Minute))
