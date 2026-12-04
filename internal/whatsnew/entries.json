@@ -1,5 +1,13 @@
 [
   {
+    "id": "grimm-now-running",
+    "released": "2026-12-03",
+    "title": "See what Grimm is running without asking",
+    "summary": "A Now bar at the top of the Grimm chat shows each working worker and how long it has run, and each linked run's step, elapsed time, ETA and why it waits (queued or on a dependency), with your Needs you count; tap an item to open it. On a phone it folds to one line. When the host or its Paseo connection is down, a banner says so and that your message is queued. Grimm also tells you on its own when a run stops moving for 45 minutes and how a batch of runs is going.",
+    "media": "grimm-now-running.png",
+    "mediaAlt": "A local Grimm session named export feature with throwaway data on a desktop. An orange banner reads Reconnecting to Paseo on host-1, your message is queued, no need to send again. Below it the Now bar reads 2 workers, 3 runs (2 waiting), next ETA about 18m, with a Needs you 1 button, and items: athena builder 4m; hermes reviewer 1m; Add CSV export 2/4 Build 23m ETA about 18m (est.); Write the export docs 12m queued: 2 runs queued on host-1 ahead of it; Ship the export 6m waiting on Add CSV export (running)."
+  },
+  {
     "id": "nothing-ran-retry",
     "released": "2026-12-03",
     "title": "Nothing ran? Retry in one tap",

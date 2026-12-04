@@ -197,7 +197,8 @@ The hierarchy is hosts > workspaces > agents:
   `grimm_directives`, `grimm_directive_deliveries`, `grimm_wakeups`, `grimm_events`,
   `grimm_workflow_runs`, `grimm_workflow_attachments` and `grimm_workflow_prefills`, with the
   views `grimm_agents`, `grimm_session_status`, `grimm_worker_status`, `grimm_thread`,
-  `grimm_workflow_run_status`, `grimm_session_workflow_items` and `grimm_quota`: Grimm, below.
+  `grimm_workflow_run_status`, `grimm_session_workflow_items`, `grimm_quota`, `grimm_now_running`
+  and `grimm_session_connection`: Grimm, below.
 - `broker_provider_logins` (the subscription broker's own logins: provider, login, status, when
   the held access token and the sign-in end, refresh schedule and last error, and the grant only as
   AES-256-GCM ciphertext sealed with `INTELLIGENCE_SECRETS_KEY` and bound to its row),
@@ -2145,6 +2146,22 @@ redeploy or a restart loses nothing.
   to `grimm_events`, and is kept as one undelivered `grimm_wakeups` row per run (`wakes_manager =
   false`, `fold_key = 'run:<id>'`) that rides along as a one-line "Background status" in the next
   real update; `pending_updates` counts only wakeups that wake the manager.
+- **Nudges**: so the human need not keep asking "status?", the supervisor wakes whoever watches
+  something that stopped moving, once. A linked run that has not moved (a change of status or
+  step; `grimm_workflow_runs.moved_at`) for `StallAfter` (45 minutes) while queued, waiting on a
+  dependency (`waiting_dependency`, `dependency_blocked`) or on one step (`starting`,
+  `finding_project`, `running`) wakes the manager once (`workflow_no_movement`,
+  `stall_notified_at`, cleared when it moves), with what it waits on and what to do: move it to
+  another host or propose a devbox, look with `workflow peek`, or give the human a new ETA. For a
+  queued run that wakeup is also the queue's latest notice, so the `QueueRenotifyAfter`
+  re-notifications keep their spacing, and a queue wakeup the manager already got stands in for
+  it. A run waiting on the human (`waiting`) or `stalled` gets no such wakeup. A worker on a turn
+  with no transcript entry or bus post for `QuietWorkerAfter` (6 minutes) wakes its parent (the
+  manager for a top-level worker) once per turn (`worker_quiet`, `grimm_workers.quiet_notified_at`).
+  When a linked run of a batch (two or more of the session's runs, the ones still going and those
+  that finished since the earliest of them started) finishes, its wakeup carries one folded line
+  on the whole batch, such as `Batch: 3/5 landed; 1 failed; 1 running (~20m ETA)` (the latest
+  display-safe ETA; `workflow_batch` in `grimm_events`); a routine step in the batch still folds.
 - **Linked runs**: `grimm_workflow_runs` links a session to a workflow run (surrogate `id`, the
   `proposal_id` of a run the session requested, else null, the `run_id`, a `mode` and a
   `link_status`), and `grimm_workflow_run_status` reads each link with its run (`run_id` is
@@ -2259,6 +2276,20 @@ redeploy or a restart loses nothing.
   fetched on open and again when the stream changes that host's summary (`GET
   /api/grimm/sessions/{id}/hosts/{host}`), its queued runs, filesystems, OOM kills and this
   session's agents there.
+- **Now bar and reconnect banner.** The top of the chat shows, with no manager turn, what the
+  session has under way: each working worker (role and how long its turn has run) and each
+  unfinished linked run (title, step `n/m`, elapsed time, the display-safe ETA of
+  `workflow_run_activity`, and what it waits on: its queue reason or the unfinished runs it depends
+  on), from `grimm_now_running`, with the Needs you count, which opens the tray. A worker opens its
+  Worker Focus, a run its page. One summary line heads it (`2 workers · 3 runs (1 waiting) · next
+  ETA ~20m`); the toggle folds it to that line, which a phone does by default (the choice is kept
+  in the browser), and it hides when nothing runs and nothing needs the human. Above it a banner
+  shows while a message cannot reach Grimm (`grimm_session_connection.state`): the host holds no
+  stream (`host_offline`), its Paseo daemon is down (`paseo_down`), the manager's agent is being
+  resumed (`reconnecting`), or a start or delivery is being retried (`retrying`), saying the
+  human's message is queued (`queued_messages`: not sent yet, or in a `send_message` the host has
+  not run) so they do not send it again; the page's own stream dropping shows it too. Both arrive
+  as the stream's `now` event, sent when either view changes.
 - **Workflow map.** **Map** in the top bar (also in ⋯ and the Workflows panel) opens the workflow
   map (Workflows, above) over the session, with the account's unfinished count on the button
   (orange when one needs you). It shows **All workflows** or **This session** (the groups holding
@@ -3054,7 +3085,8 @@ the account and enrollment routes, the host binaries and the streams (with a hos
 - `POST /api/workflow-proposals/approve-batch` `{"ids": [...]}`: **Approve all** for up to 10
   pending proposals (browser session only; per-proposal `results`; see Proposed workflow mutations).
 - `GET /api/grimm/sessions/{id}/stream` and `GET .../workers/{name}/stream`: server-sent events
-  (`state`, `thread`, `bus`, `activity`; `worker`, `entries`), rows of the `grimm_*` views.
+  (`state`, `thread`, `bus`, `activity`, `workflow_runs`, `devbox_proposals`, `hosts`,
+  `host_resources`, `now`; `worker`, `entries`), rows of the `grimm_*` views.
 - `GET /api/grimm/sessions/{id}/thread?before=<cursor>&limit=<turns>` or `?around=<item_id>`: one
   turn-aligned page of `grimm_thread` rows (`limit` 1 to 50 turns, default 12; at most 300 rows),
   `{"items","more","before"}`, plus `"more_after"` for `around` (404 for an unknown item).

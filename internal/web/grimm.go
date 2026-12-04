@@ -759,7 +759,7 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 			return formatGrimmCursor(lastMsg, lastEpoch, lastSeq, lastBus, lastEvent)
 		}
 
-		var lastState, lastWFRuns, lastDevboxProps, lastHosts, lastManagerState string
+		var lastState, lastWFRuns, lastDevboxProps, lastHosts, lastManagerState, lastNow string
 		var quota []json.RawMessage
 		var quotaAt time.Time
 		var quotaHasHostErr bool
@@ -812,11 +812,14 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 			}
 			payload := grimmStreamStateEvent{Session: session[0], Workers: workers, Directives: directives, Quota: quota}
 			b, _ := json.Marshal(payload)
-			if string(b) == lastState {
-				return nil
+			if string(b) != lastState {
+				lastState = string(b)
+				if err := writeSSE(w, flusher, "state", cursorID(), payload); err != nil {
+					return err
+				}
 			}
-			lastState = string(b)
-			return writeSSE(w, flusher, "state", cursorID(), payload)
+			// Host reports (connection, workers' agents) and Grimm changes both move the Now running bar.
+			return grimmSendNow(ctx, v.pool, w, flusher, id, cursorID(), &lastNow)
 		}
 		sent := map[string]string{}     // item_id -> what was sent, for items that can still grow
 		sentBody := map[string]string{} // item_id -> last body sent, for incremental append deltas
@@ -1015,6 +1018,9 @@ func (a *app) grimmStream(v viewer) http.HandlerFunc {
 				what = readThread
 			case <-wfRuns:
 				if err := grimmSendWorkflowRuns(ctx, v.pool, w, flusher, id, cursorID(), &lastWFRuns); err != nil {
+					return
+				}
+				if err := grimmSendNow(ctx, v.pool, w, flusher, id, cursorID(), &lastNow); err != nil {
 					return
 				}
 				if err := follow(); err != nil {

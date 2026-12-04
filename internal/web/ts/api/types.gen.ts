@@ -401,6 +401,38 @@ export interface GrimmStreamDevboxProposalsEvent {
   items: DevboxProposal[] | null;
 }
 
+export interface GrimmNowRunningItem {
+  kind: string;
+  item_key: string;
+  title: string;
+  role: string;
+  status: string;
+  host: string;
+  run_id: string;
+  since?: string | null;
+  step?: number | null;
+  step_count?: number | null;
+  step_title: string;
+  step_since?: string | null;
+  eta?: string | null;
+  eta_estimated: boolean;
+  wait_kind: string;
+  wait_reason: string;
+}
+
+export interface GrimmSessionConnection {
+  state: string;
+  host: string;
+  host_availability: string;
+  paseo_error: string;
+  queued_messages: number;
+}
+
+export interface GrimmStreamNowEvent {
+  items: GrimmNowRunningItem[];
+  connection: GrimmSessionConnection;
+}
+
 export interface GrimmStreamHostResourcesEvent {
   host: string;
 }
@@ -419,6 +451,7 @@ export interface GrimmSessionSSEEventMap {
   devbox_proposals: GrimmStreamDevboxProposalsEvent;
   hosts: GrimmHostsPayload;
   host_resources: GrimmStreamHostResourcesEvent;
+  now: GrimmStreamNowEvent;
 }
 
 export type GrimmSessionSSEEvent =
@@ -429,7 +462,8 @@ export type GrimmSessionSSEEvent =
   | { type: "workflow_runs"; data: GrimmStreamWorkflowRunsEvent; lastEventId: string }
   | { type: "devbox_proposals"; data: GrimmStreamDevboxProposalsEvent; lastEventId: string }
   | { type: "hosts"; data: GrimmHostsPayload; lastEventId: string }
-  | { type: "host_resources"; data: GrimmStreamHostResourcesEvent; lastEventId: string };
+  | { type: "host_resources"; data: GrimmStreamHostResourcesEvent; lastEventId: string }
+  | { type: "now"; data: GrimmStreamNowEvent; lastEventId: string };
 
 export interface GrimmWorkerSSEEventMap {
   worker: GrimmWorker;

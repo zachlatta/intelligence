@@ -12,6 +12,7 @@ import { fleetSetRuns, renderFleet } from "./fleetpanel";
 import { isSending } from "./composer";
 import { openGrimmSessionStream } from "../api/grimm";
 import { hostsUpdate } from "./hosts";
+import { nowSetStreamDown, nowUpdate } from "./nowbar";
 import type { GrimmThreadItem } from "./types";
 
 // ---------- the stream ----------
@@ -38,6 +39,7 @@ export function connect(resumeId?: string): void {
     onOpen: () => {
       S.reconnectDelay = 1000;
       if (hdrBar) hdrBar.classList.remove("is-disconnected");
+      nowSetStreamDown(false);
       if (openedOnce || (resumeId && S.items.size > 0)) {
         void reconcileThread();
       }
@@ -46,6 +48,7 @@ export function connect(resumeId?: string): void {
     onError: () => {
       if (S.es !== es) return;
       if (hdrBar) hdrBar.classList.add("is-disconnected");
+      nowSetStreamDown(true);
       // EventSource permanently closes (readyState === 2) on 502/503/504 during a deploy;
       // reconnect automatically with backoff, preserving S.lastEventId so nothing is duplicated or lost.
       if (es.readyState === 2) {
@@ -155,6 +158,11 @@ export function connect(resumeId?: string): void {
       hosts: (d, lastEventId) => {
         track(lastEventId);
         hostsUpdate(d);
+      },
+      // The chat header's Now running bar and reconnect banner.
+      now: (d, lastEventId) => {
+        track(lastEventId);
+        nowUpdate(d);
       },
       // The legacy single-host event still arrives; its ids only need tracking.
       host_resources: (_d, lastEventId) => {

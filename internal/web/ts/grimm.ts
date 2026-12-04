@@ -28,6 +28,7 @@ import { connect } from "./grimm/stream";
 import { bindHosts, hostsTick } from "./grimm/hosts";
 import { bindNew } from "./grimm/newsession";
 import { bindSessionList } from "./grimm/sessionlist";
+import { bindNow, nowTick } from "./grimm/nowbar";
 
 window.grimmMd = md;
 
@@ -35,6 +36,7 @@ window.grimmMd = md;
 function tickTimes(): void {
   renderSession();
   fleetTick();
+  nowTick();
   const roster = $("#g-roster");
   if (!roster) return;
   for (const span of $$(".g-since[data-since]", roster)) {
@@ -58,6 +60,7 @@ function bindSession(): void {
   bindBus();
   bindTabs();
   bindFleet(() => openSheet("quota"));
+  bindNow({ openWorker: (name) => openFocus(name), openNeeds: () => window.grimmRuns?.openNeedsYou?.() });
   // Crossing the phone breakpoint changes what the chat shows (update rows move to Fleet).
   const phoneMQ = matchMedia(PHONE_MQ);
   if (phoneMQ && typeof phoneMQ.addEventListener === "function") phoneMQ.addEventListener("change", () => refilterChat());

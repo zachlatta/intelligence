@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 
@@ -182,4 +183,47 @@ func grimmSendWorkflowRuns(ctx context.Context, p *pgxpool.Pool, w http.Response
 	}
 	*last = string(b)
 	return writeSSE(w, flusher, "workflow_runs", eventID, json.RawMessage(b))
+}
+
+// grimmSendNow sends the session's `now` event (the chat header's Now running bar and reconnect
+// banner) when it changed: grimm_now_running and grimm_session_connection, read as the viewer.
+func grimmSendNow(ctx context.Context, p *pgxpool.Pool, w http.ResponseWriter, flusher http.Flusher, sessionID, eventID string, last *string) error {
+	now, err := grimmNow(ctx, p, sessionID)
+	if err != nil {
+		return err
+	}
+	b, _ := json.Marshal(now)
+	if string(b) == *last {
+		return nil
+	}
+	*last = string(b)
+	return writeSSE(w, flusher, "now", eventID, json.RawMessage(b))
+}
+
+func grimmNow(ctx context.Context, p *pgxpool.Pool, sessionID string) (grimmStreamNowEvent, error) {
+	out := grimmStreamNowEvent{Items: []grimmNowRunningItem{}}
+	rows, err := p.Query(ctx, `SELECT kind, item_key, title, role, status, host, coalesce(run_id::text, ''), since, step, step_count,
+		step_title, step_since, eta, eta_estimated, wait_kind, coalesce(wait_reason, '')
+		FROM grimm_now_running WHERE session_id = $1 ORDER BY kind DESC, since, item_key`, sessionID)
+	if err != nil {
+		return out, err
+	}
+	items, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (grimmNowRunningItem, error) {
+		var it grimmNowRunningItem
+		err := r.Scan(&it.Kind, &it.ItemKey, &it.Title, &it.Role, &it.Status, &it.Host, &it.RunID, &it.Since, &it.Step, &it.StepCount,
+			&it.StepTitle, &it.StepSince, &it.ETA, &it.ETAEstimated, &it.WaitKind, &it.WaitReason)
+		return it, err
+	})
+	if err != nil {
+		return out, err
+	}
+	out.Items = append(out.Items, items...)
+	err = p.QueryRow(ctx, `SELECT state, host, host_availability, paseo_error, queued_messages
+		FROM grimm_session_connection WHERE session_id = $1`, sessionID).Scan(
+		&out.Connection.State, &out.Connection.Host, &out.Connection.HostAvailability, &out.Connection.PaseoError, &out.Connection.QueuedMessages)
+	if errors.Is(err, pgx.ErrNoRows) { // an ended session: nothing to reconnect
+		out.Connection.State = "ok"
+		err = nil
+	}
+	return out, err
 }

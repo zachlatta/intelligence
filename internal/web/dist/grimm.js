@@ -2627,7 +2627,8 @@
     "workflow_runs",
     "devbox_proposals",
     "hosts",
-    "host_resources"
+    "host_resources",
+    "now"
   ];
   var GRIMM_WORKER_EVENTS = [
     "worker",
@@ -5358,6 +5359,231 @@ ${d.text}`))
     };
   }
 
+  // internal/web/ts/grimm/nowbar.ts
+  var COLLAPSE_KEY = "grimm-now-collapsed";
+  var N = { items: [], connection: null, needs: 0, streamDown: false, bound: false };
+  var escMap2 = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+  function esc2(s) {
+    return String(s ?? "").replace(/[&<>"']/g, (c) => escMap2[c] || c);
+  }
+  function shortElapsed(fromIso, nowMs) {
+    if (!fromIso)
+      return "";
+    const s = Math.max(0, Math.floor((nowMs - new Date(fromIso).getTime()) / 1000));
+    if (s < 60)
+      return `${s}s`;
+    const m = Math.floor(s / 60);
+    if (m < 60)
+      return `${m}m`;
+    const h = Math.floor(m / 60);
+    return m % 60 ? `${h}h ${m % 60}m` : `${h}h`;
+  }
+  function etaIn(etaIso, nowMs) {
+    if (!etaIso)
+      return "";
+    const ms = new Date(etaIso).getTime() - nowMs;
+    if (!(ms > 0))
+      return "";
+    const m = Math.max(1, Math.round(ms / 60000));
+    if (m < 60)
+      return `~${m}m`;
+    const h = Math.floor(m / 60);
+    return m % 60 ? `~${h}h ${m % 60}m` : `~${h}h`;
+  }
+  var WAIT_LABEL = {
+    queued: "queued",
+    waiting_dependency: "waiting on a dependency",
+    dependency_blocked: "dependency blocked",
+    waiting: "waiting on you",
+    stalled: "stalled",
+    finding_project: "finding its project"
+  };
+  function itemParts(it, nowMs) {
+    const meta = [];
+    if (it.kind === "worker") {
+      if (it.role && it.role !== "worker")
+        meta.push(it.role);
+      meta.push(it.status === "starting" ? "starting" : shortElapsed(it.since, nowMs));
+      return { title: it.title, meta: meta.filter(Boolean), wait: "" };
+    }
+    if (it.step && it.step_count && (it.step_since || !it.wait_kind))
+      meta.push(`${it.step}/${it.step_count}` + (it.step_title ? ` ${it.step_title}` : ""));
+    const elapsed = shortElapsed(it.since, nowMs);
+    if (elapsed)
+      meta.push(elapsed);
+    const eta = etaIn(it.eta, nowMs);
+    if (eta)
+      meta.push(`ETA ${eta}${it.eta_estimated ? " (est.)" : ""}`);
+    let wait = "";
+    if (it.wait_kind) {
+      wait = WAIT_LABEL[it.wait_kind] || it.wait_kind.replace(/_/g, " ");
+      if (it.wait_reason && it.wait_kind !== "waiting") {
+        wait = /^waiting on /i.test(it.wait_reason) ? it.wait_reason : wait + ": " + it.wait_reason;
+      }
+    } else if (it.wait_reason) {
+      wait = "waiting on " + it.wait_reason;
+    }
+    return { title: it.title, meta, wait };
+  }
+  function nowSummary(items, nowMs) {
+    const workers = items.filter((i) => i.kind === "worker").length;
+    const runs = items.filter((i) => i.kind === "run");
+    const parts = [];
+    if (workers)
+      parts.push(`${workers} worker${workers === 1 ? "" : "s"}`);
+    if (runs.length) {
+      const waiting = runs.filter((r) => ["queued", "waiting_dependency", "dependency_blocked"].includes(r.wait_kind)).length;
+      parts.push(`${runs.length} run${runs.length === 1 ? "" : "s"}` + (waiting ? ` (${waiting} waiting)` : ""));
+      let soonest = "";
+      let soonestMs = Infinity;
+      for (const r of runs) {
+        const ms = r.eta ? new Date(r.eta).getTime() : NaN;
+        if (ms > nowMs && ms < soonestMs) {
+          soonestMs = ms;
+          soonest = r.eta || "";
+        }
+      }
+      const eta = etaIn(soonest, nowMs);
+      if (eta)
+        parts.push(`next ETA ${eta}`);
+    }
+    return parts.join(" · ");
+  }
+  function connectionText(c, streamDown) {
+    if (streamDown)
+      return "Reconnecting to Intelligence… what you send now is kept and sent when it is back.";
+    if (!c || !c.state || c.state === "ok")
+      return "";
+    const queued = c.queued_messages > 0;
+    const tail = queued ? ` — your message${c.queued_messages > 1 ? "s are" : " is"} queued, no need to send again.` : " — anything you send now is queued until it is back.";
+    const host = c.host || "the host";
+    switch (c.state) {
+      case "host_offline":
+        return `Reconnecting to ${host}` + tail;
+      case "paseo_down":
+        return `Reconnecting to Paseo on ${host}` + tail;
+      case "reconnecting":
+        return "Reconnecting to Grimm" + tail;
+      case "retrying":
+        return "Grimm is retrying after a hiccup" + tail;
+      default:
+        return "";
+    }
+  }
+  function phone() {
+    return typeof matchMedia === "function" && matchMedia("(max-width: 780px)").matches;
+  }
+  function collapsed() {
+    try {
+      const v = localStorage.getItem(COLLAPSE_KEY);
+      if (v === "1")
+        return true;
+      if (v === "0")
+        return false;
+    } catch {}
+    return phone();
+  }
+  function setCollapsed(on) {
+    try {
+      localStorage.setItem(COLLAPSE_KEY, on ? "1" : "0");
+    } catch {}
+    render();
+  }
+  function itemHTML(it, nowMs) {
+    const p = itemParts(it, nowMs);
+    const attr = it.kind === "worker" ? `data-worker="${esc2(it.title)}"` : `data-run="${esc2(it.run_id)}"`;
+    const cls = "g-now-item g-now-" + esc2(it.kind) + (it.wait_kind ? " is-" + esc2(it.wait_kind) : "");
+    const label = it.kind === "worker" ? `Open ${it.title}` : `Open run ${it.title}`;
+    return `<li class="${cls}"><button type="button" ${attr} title="${esc2(label)}"><span class="g-now-dot" aria-hidden="true"></span>` + `<span class="g-now-title">${esc2(p.title)}</span>` + (p.meta.length ? `<span class="g-now-meta" data-since="${esc2(it.since || "")}">${esc2(p.meta.join(" · "))}</span>` : "") + (p.wait ? `<span class="g-now-wait">${esc2(p.wait)}</span>` : "") + `</button></li>`;
+  }
+  function render(nowMs = Date.now()) {
+    const conn = document.getElementById("g-conn");
+    if (conn) {
+      const text = connectionText(N.connection, N.streamDown);
+      if (conn.textContent !== text)
+        conn.textContent = text;
+      conn.hidden = !text;
+      conn.dataset.state = N.streamDown ? "stream" : N.connection?.state || "ok";
+    }
+    const bar = document.getElementById("g-now");
+    if (!bar)
+      return;
+    const empty = N.items.length === 0 && N.needs === 0;
+    bar.hidden = empty;
+    if (empty)
+      return;
+    const fold = collapsed();
+    bar.classList.toggle("is-collapsed", fold);
+    const toggle = document.getElementById("g-now-toggle");
+    if (toggle)
+      toggle.setAttribute("aria-expanded", fold ? "false" : "true");
+    const summary = document.getElementById("g-now-summary");
+    if (summary) {
+      const s = nowSummary(N.items, nowMs) || "Nothing running";
+      if (summary.textContent !== s)
+        summary.textContent = s;
+    }
+    const needs = document.getElementById("g-now-needs");
+    if (needs) {
+      needs.hidden = N.needs === 0;
+      const n = document.getElementById("g-now-needs-n");
+      if (n && n.textContent !== String(N.needs))
+        n.textContent = String(N.needs);
+      needs.setAttribute("aria-label", `Needs you: ${N.needs}`);
+    }
+    const list = document.getElementById("g-now-list");
+    if (list) {
+      list.hidden = fold || N.items.length === 0;
+      const html = N.items.map((it) => itemHTML(it, nowMs)).join("");
+      if (list.dataset.html !== html) {
+        list.innerHTML = html;
+        list.dataset.html = html;
+      }
+    }
+  }
+  function nowUpdate(d) {
+    N.items = d.items || [];
+    N.connection = d.connection || null;
+    render();
+  }
+  function nowSetNeeds(n) {
+    if (N.needs === n)
+      return;
+    N.needs = n;
+    render();
+  }
+  function nowSetStreamDown(down) {
+    if (N.streamDown === down)
+      return;
+    N.streamDown = down;
+    render();
+  }
+  function nowTick() {
+    if (N.items.length)
+      render();
+  }
+  function bindNow(handlers) {
+    if (N.bound)
+      return;
+    N.bound = true;
+    document.getElementById("g-now-toggle")?.addEventListener("click", () => setCollapsed(!collapsed()));
+    document.getElementById("g-now-needs")?.addEventListener("click", () => handlers.openNeeds());
+    document.getElementById("g-now-list")?.addEventListener("click", (e) => {
+      const target = e.target;
+      const btn = target && typeof target.closest === "function" ? target.closest("button") : null;
+      if (!btn)
+        return;
+      if (btn.dataset.worker)
+        handlers.openWorker(btn.dataset.worker);
+      else if (btn.dataset.run)
+        window.location.assign("/workflow-runs/" + encodeURIComponent(btn.dataset.run));
+    });
+    document.addEventListener("grimm-needs", (e) => {
+      const n = e.detail;
+      nowSetNeeds(typeof n === "number" ? n : 0);
+    });
+  }
+
   // internal/web/ts/grimm/stream.ts
   function scheduleReconnect() {
     if (S.reconnectTimer)
@@ -5390,6 +5616,7 @@ ${d.text}`))
         S.reconnectDelay = 1000;
         if (hdrBar)
           hdrBar.classList.remove("is-disconnected");
+        nowSetStreamDown(false);
         if (openedOnce || resumeId && S.items.size > 0) {
           reconcileThread();
         }
@@ -5400,6 +5627,7 @@ ${d.text}`))
           return;
         if (hdrBar)
           hdrBar.classList.add("is-disconnected");
+        nowSetStreamDown(true);
         if (es.readyState === 2) {
           scheduleReconnect();
         }
@@ -5517,6 +5745,10 @@ ${d.text}`))
         hosts: (d, lastEventId) => {
           track(lastEventId);
           hostsUpdate(d);
+        },
+        now: (d, lastEventId) => {
+          track(lastEventId);
+          nowUpdate(d);
         },
         host_resources: (_d, lastEventId) => {
           track(lastEventId);
@@ -5796,6 +6028,7 @@ ${d.text}`))
   function tickTimes() {
     renderSession();
     fleetTick();
+    nowTick();
     const roster = $("#g-roster");
     if (!roster)
       return;
@@ -5820,6 +6053,7 @@ ${d.text}`))
     bindBus();
     bindTabs();
     bindFleet(() => openSheet("quota"));
+    bindNow({ openWorker: (name) => openFocus(name), openNeeds: () => window.grimmRuns?.openNeedsYou?.() });
     const phoneMQ = matchMedia(PHONE_MQ);
     if (phoneMQ && typeof phoneMQ.addEventListener === "function")
       phoneMQ.addEventListener("change", () => refilterChat());

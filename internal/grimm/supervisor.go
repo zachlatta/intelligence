@@ -237,6 +237,9 @@ func (s *Service) reconcileWithNextWake(ctx context.Context, id string) (time.Du
 		if err := mark(s.reconcileWorkers(ctx, tx, sess)); err != nil {
 			return err
 		}
+		if err := mark(s.reconcileQuietWorkers(ctx, tx, sess)); err != nil {
+			return err
+		}
 		if err := mark(s.reconcileWorkflowRuns(ctx, tx, sess)); err != nil {
 			return err
 		}

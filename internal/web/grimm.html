@@ -126,6 +126,16 @@
   </aside>
 
   <main class="g-col g-center" id="g-center">
+    <p class="g-conn" id="g-conn" role="status" aria-live="polite" hidden></p>
+    <section class="g-now" id="g-now" aria-label="Now running" hidden>
+      <div class="g-now-head">
+        <button type="button" class="g-now-toggle" id="g-now-toggle" aria-expanded="true" aria-controls="g-now-list" title="Show or hide what is running">
+          <span class="g-now-live" aria-hidden="true"></span><span class="g-now-label">Now</span><span class="g-now-summary" id="g-now-summary"></span><span class="g-now-caret" aria-hidden="true">▾</span>
+        </button>
+        <button type="button" class="g-now-needs" id="g-now-needs" hidden>Needs you <b id="g-now-needs-n">0</b></button>
+      </div>
+      <ul class="g-now-list" id="g-now-list"></ul>
+    </section>
     <div class="g-thread" id="g-thread">
       <div class="g-empty" id="g-empty">
         <div class="g-empty-mark" aria-hidden="true">

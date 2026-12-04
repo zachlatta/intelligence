@@ -292,7 +292,12 @@ const GRIMM_SESSION_EVENTS = [
   "devbox_proposals",
   "hosts",
   "host_resources",
+  "now",
 ] as const satisfies readonly (keyof GrimmSessionSSEEventMap)[];
+
+// Every event the server sends must be listened for: a new one missing here fails the type check.
+type MissingGrimmSessionEvent = Exclude<keyof GrimmSessionSSEEventMap, (typeof GRIMM_SESSION_EVENTS)[number]>;
+export const grimmSessionEventsComplete: [MissingGrimmSessionEvent] extends [never] ? true : MissingGrimmSessionEvent = true;
 
 const GRIMM_WORKER_EVENTS = [
   "worker",

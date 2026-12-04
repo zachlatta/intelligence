@@ -102,6 +102,9 @@ var apiTypeRegistry = []tsNamedType{
 	{tsName: "GrimmStreamActivityEvent", goType: reflect.TypeFor[grimmStreamActivityEvent]()},
 	{tsName: "GrimmStreamWorkflowRunsEvent", goType: reflect.TypeFor[grimmStreamWorkflowRunsEvent]()},
 	{tsName: "GrimmStreamDevboxProposalsEvent", goType: reflect.TypeFor[grimmStreamDevboxProposalsEvent]()},
+	{tsName: "GrimmNowRunningItem", goType: reflect.TypeFor[grimmNowRunningItem]()},
+	{tsName: "GrimmSessionConnection", goType: reflect.TypeFor[grimmSessionConnection]()},
+	{tsName: "GrimmStreamNowEvent", goType: reflect.TypeFor[grimmStreamNowEvent]()},
 	{tsName: "GrimmStreamHostResourcesEvent", goType: reflect.TypeFor[grimmStreamHostResourcesEvent]()},
 	{tsName: "GrimmWorkerStreamEntriesEvent", goType: reflect.TypeFor[grimmWorkerStreamEntriesEvent]()},
 }
@@ -119,6 +122,7 @@ var apiSSEStreams = []tsSSEStreamSpec{
 			{eventName: "devbox_proposals", dataType: "GrimmStreamDevboxProposalsEvent"},
 			{eventName: "hosts", dataType: "GrimmHostsPayload"},
 			{eventName: "host_resources", dataType: "GrimmStreamHostResourcesEvent"},
+			{eventName: "now", dataType: "GrimmStreamNowEvent"},
 		},
 	},
 	{

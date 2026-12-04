@@ -364,6 +364,8 @@ export interface GrimmRunsAPI {
   syncMessageActions: (msgNode: HTMLElement | null, text?: string, itemId?: string) => void;
   findMentionedPending: (text?: string) => GrimmWorkflowItem[];
   renderTray: () => void;
+  /** Opens the Needs you tray (the tab on a phone). */
+  openNeedsYou?: () => void;
   update: (items?: GrimmWorkflowItem[] | null) => void;
   renderPanel: (items?: (GrimmWorkflowItem | null | undefined)[] | null) => void;
   /** Opens and closes the workflow map over the session (workflow_dag.ts). */

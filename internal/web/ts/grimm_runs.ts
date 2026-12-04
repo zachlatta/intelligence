@@ -1649,6 +1649,8 @@ function syncNeedsCount(n: number): void {
   const text = n ? String(n) : "";
   if (countEl.textContent !== text) countEl.textContent = text;
   countEl.hidden = !n;
+  // The chat header's Now running bar shows the same count (nowbar.ts).
+  document.dispatchEvent(new CustomEvent("grimm-needs", { detail: n }));
 }
 
 function renderTray(): void {
@@ -2592,6 +2594,7 @@ window.grimmRuns = {
   syncMessageActions,
   findMentionedPending,
   renderTray,
+  openNeedsYou,
   update,
   renderPanel,
   openMap,

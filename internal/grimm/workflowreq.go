@@ -1948,6 +1948,7 @@ func isRoutineStartStatus(status string) bool {
 func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Session) (bool, error) {
 	rows, err := tx.Query(ctx, `SELECT g.id, g.run_id IS NULL, coalesce(g.proposal_id::text, ''), g.last_proposal_status, g.last_run_status, g.last_run_step, g.last_run_note,
 		g.last_queue_reason, g.last_queue_category, g.queued_since, g.last_queue_notified_at, g.last_back_event_id, g.last_ask_event_id,
+		g.moved_at, g.stall_notified_at,
 		s.workflow_name, s.proposal_status, s.reject_reason, coalesce(s.run_id::text, ''), s.run_status, s.run_step, s.step_count, s.step_title,
 		s.run_note, s.run_error, s.waiting_on,
 		s.queue_reason, s.ask_kind, s.ask_event_id, s.last_back_event_id, s.last_back_reason, s.last_back_step, s.last_back_to_step,
@@ -1970,6 +1971,7 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 		lastQueueNotifiedAt                 *time.Time
 		lastBackEventID                     int64
 		lastAskEventID                      int64
+		movedAt, stallNotifiedAt            *time.Time
 		wfName, propStatus, rejectReason    string
 		runID                               string
 		runStatus                           string
@@ -1988,6 +1990,7 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 		var x row
 		return x, r.Scan(&x.linkID, &x.noRunID, &x.propID, &x.lastProp, &x.lastRun, &x.lastStep, &x.lastNote,
 			&x.lastQueueReason, &x.lastQueueCategory, &x.queuedSince, &x.lastQueueNotifiedAt, &x.lastBackEventID, &x.lastAskEventID,
+			&x.movedAt, &x.stallNotifiedAt,
 			&x.wfName, &x.propStatus, &x.rejectReason, &x.runID, &x.runStatus, &x.runStep, &x.stepCount, &x.stepTitle,
 			&x.runNote, &x.runError, &x.waitingOn,
 			&x.queueReason, &x.askKind, &x.askEventID, &x.backEventID, &x.backReason, &x.backStep, &x.backToStep,
@@ -1998,6 +2001,22 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 	}
 	changed := false
 	now := s.now()
+	var finishedNow []string // linked runs that reached a terminal state in this pass
+	woke := map[int64]bool{} // links whose run woke the manager in this pass
+	for i := range list {
+		x := &list[i]
+		// Movement is a change of status or step; it restarts the stall clock.
+		if x.runID != "" && (x.movedAt == nil || x.runStatus != x.lastRun || x.runStep != x.lastStep) {
+			t := now
+			x.movedAt, x.stallNotifiedAt = &t, nil
+			if _, err := tx.Exec(ctx, `UPDATE grimm_workflow_runs SET moved_at = $2, stall_notified_at = NULL WHERE id = $1`, x.linkID, now); err != nil {
+				return false, err
+			}
+		}
+		if x.runID != "" && terminalRunStatus(x.runStatus) && x.lastRun != "" && !terminalRunStatus(x.lastRun) {
+			finishedNow = append(finishedNow, x.runID)
+		}
+	}
 	for _, x := range list {
 		if x.noRunID && x.runID != "" {
 			// The session's own request started a run: record it on the link, so the run's one
@@ -2315,6 +2334,13 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 				if err := s.wakeForRun(ctx, tx, sess, x.runID, sum, detail); err != nil {
 					return false, err
 				}
+				woke[x.linkID] = true
+				if x.runStatus == "queued" {
+					// The manager has heard about this wait: no stall wakeup for it on top.
+					if _, err := tx.Exec(ctx, `UPDATE grimm_workflow_runs SET stall_notified_at = $2 WHERE id = $1`, x.linkID, now); err != nil {
+						return false, err
+					}
+				}
 			} else if foldLine != "" {
 				if err := s.foldUpdate(ctx, tx, sess, "run:"+x.runID, sum, foldLine); err != nil {
 					return false, err
@@ -2324,6 +2350,21 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 				map[string]any{"proposalId": x.propID, "runId": x.runID, "linkId": x.linkID}); err != nil {
 				return false, err
 			}
+		}
+	}
+	for _, x := range list {
+		if x.runID == "" || woke[x.linkID] || !stallEligibleStatus(x.runStatus) || x.movedAt == nil || x.stallNotifiedAt != nil || now.Sub(*x.movedAt) < StallAfter {
+			continue
+		}
+		if err := s.wakeForStalledRun(ctx, tx, sess, x.linkID, x.runID, x.wfName, x.runStatus, x.runStep, x.stepCount, x.stepTitle,
+			x.queueReason, now.Sub(*x.movedAt)); err != nil {
+			return false, err
+		}
+		changed = true
+	}
+	if len(finishedNow) > 0 {
+		if err := s.foldBatchRollup(ctx, tx, sess, finishedNow); err != nil {
+			return false, err
 		}
 	}
 	return changed, nil

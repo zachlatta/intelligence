@@ -44,6 +44,7 @@ describe("typed SSE stream client", () => {
     try {
       const events: GrimmSessionSSEEvent[] = [];
       let hostSeen = "";
+      let nowState = "";
       let opened = false;
       let errored = false;
 
@@ -54,6 +55,7 @@ describe("typed SSE stream client", () => {
         onEvent: (ev) => { events.push(ev); },
         on: {
           host_resources: (d) => { hostSeen = d.host; },
+          now: (d) => { nowState = d.connection.state; },
         },
       });
 
@@ -66,11 +68,13 @@ describe("typed SSE stream client", () => {
 
       fake.emit("thread", { items: [{ item_id: "m1", body: "hi" }], reset: true, more: false }, "1:0:0:0:0");
       fake.emit("host_resources", { host: "h-alpha" }, "1:0:0:0:1");
+      fake.emit("now", { items: [], connection: { state: "paseo_down", host: "h-alpha", host_availability: "available", paseo_error: "", queued_messages: 1 } }, "1:0:0:0:2");
       fake.onerror?.(new Event("error"));
 
       expect(errored).toBe(true);
       expect(hostSeen).toBe("h-alpha");
-      expect(events).toHaveLength(2);
+      expect(nowState).toBe("paseo_down");
+      expect(events).toHaveLength(3);
       expect(events[0]?.type).toBe("thread");
       expect(events[0]?.lastEventId).toBe("1:0:0:0:0");
       if (events[0]?.type === "thread") {

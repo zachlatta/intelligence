@@ -2,6 +2,7 @@ package web
 
 import (
 	"encoding/json"
+	"time"
 
 	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/workflow"
@@ -184,6 +185,40 @@ type grimmStreamActivityEvent struct {
 
 type grimmStreamWorkflowRunsEvent struct {
 	Items []json.RawMessage `json:"items" tstype:"GrimmWorkflowItem[] | null"`
+}
+
+// grimmNowRunningItem is one grimm_now_running row: a working worker or an unfinished linked run.
+type grimmNowRunningItem struct {
+	Kind         string     `json:"kind"` // worker or run
+	ItemKey      string     `json:"item_key"`
+	Title        string     `json:"title"`
+	Role         string     `json:"role"`
+	Status       string     `json:"status"`
+	Host         string     `json:"host"`
+	RunID        string     `json:"run_id"`
+	Since        *time.Time `json:"since" tstype:"string | null"`
+	Step         *int       `json:"step"`
+	StepCount    *int       `json:"step_count"`
+	StepTitle    string     `json:"step_title"`
+	StepSince    *time.Time `json:"step_since" tstype:"string | null"`
+	ETA          *time.Time `json:"eta" tstype:"string | null"`
+	ETAEstimated bool       `json:"eta_estimated"`
+	WaitKind     string     `json:"wait_kind"`
+	WaitReason   string     `json:"wait_reason"`
+}
+
+// grimmSessionConnection is the session's grimm_session_connection row, for the reconnect banner.
+type grimmSessionConnection struct {
+	State            string `json:"state"` // ok, host_offline, paseo_down, reconnecting or retrying
+	Host             string `json:"host"`
+	HostAvailability string `json:"host_availability"`
+	PaseoError       string `json:"paseo_error"`
+	QueuedMessages   int    `json:"queued_messages"`
+}
+
+type grimmStreamNowEvent struct {
+	Items      []grimmNowRunningItem  `json:"items"`
+	Connection grimmSessionConnection `json:"connection"`
 }
 
 type grimmStreamDevboxProposalsEvent struct {

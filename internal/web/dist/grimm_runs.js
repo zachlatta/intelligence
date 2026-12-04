@@ -1609,6 +1609,7 @@ ${nextInput}` : nextInput;
     if (countEl.textContent !== text)
       countEl.textContent = text;
     countEl.hidden = !n;
+    document.dispatchEvent(new CustomEvent("grimm-needs", { detail: n }));
   }
   function renderTray() {
     const trayEl = document.getElementById("g-needs-tray");
@@ -2548,6 +2549,7 @@ ${nextInput}` : nextInput;
     syncMessageActions,
     findMentionedPending,
     renderTray,
+    openNeedsYou,
     update,
     renderPanel,
     openMap,
