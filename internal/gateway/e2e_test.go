@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -104,7 +105,14 @@ func TestEndToEnd(t *testing.T) {
 	if err := store.RevokeGateway(ctx, 1, goodID); err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, "the revocation", func() bool { s, _ := send(good); return s == 401 })
+	// Wait for the NOTIFY to reach the verifier without sending requests, which would be recorded.
+	eventually(t, "the revocation", func() bool {
+		_, err := verifier.Verify(ctx, good, "host-a")
+		return errors.Is(err, gatewayauth.ErrRevoked)
+	})
+	if s, _ := send(good); s != 401 {
+		t.Fatalf("revoked good token: %d, want 401", s)
+	}
 
 	m := readManifest(t)
 	want := m.Fixtures["anthropic/messages-text.sse"].Expect

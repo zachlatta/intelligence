@@ -378,7 +378,11 @@ a provider token. Nothing routes traffic to it yet. `docs/v2/provider-egress-mat
 each CLI behaves behind it.
 
 - **Anthropic (base-URL mode).** Claude Code runs with `ANTHROPIC_BASE_URL=<gateway>/anthropic` and
-  its `igt_` token as the bearer (`ANTHROPIC_AUTH_TOKEN`; `x-api-key` works too). Only
+  a placeholder `.credentials.json` in the OAuth shape whose access token is the run's `igt_`
+  token, so it sends that token as its bearer and keeps its plan, `/usage`, connectors and skills
+  (`docs/v2/provider-egress-matrix.md`). The gateway also accepts the token from
+  `ANTHROPIC_AUTH_TOKEN` or `x-api-key`, but those are not recommended for Claude Code: they make it
+  act as an API-key user with no plan. Only
   `POST /v1/messages`, `POST /v1/messages/count_tokens`, `GET /api/oauth/usage` and
   `GET /api/oauth/profile` are forwarded, to `api.anthropic.com`, matched exactly as sent; any other
   path or method is refused with 403. An unknown prefix is 404.
