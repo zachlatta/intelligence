@@ -162,7 +162,7 @@ function itemHTML(it: GrimmNowRunningItem, nowMs: number): string {
 
 /** Draws the banner and the bar from the last `now` event and Needs you count. */
 export function render(nowMs: number = Date.now()): void {
-  const conn = document.getElementById("g-conn");
+  const conn = document.getElementById("g-reconnect");
   if (conn) {
     const text = connectionText(N.connection, N.streamDown);
     if (conn.textContent !== text) conn.textContent = text;

@@ -188,11 +188,12 @@ func TestGrimmEndToEndServerRestartContinuity(t *testing.T) {
 	ch1, cancel1 := openSSE(h1, "")
 	firstThread := <-ch1
 	firstState := <-ch1
+	firstNow := <-ch1
 	firstBus := <-ch1
 	firstWF := <-ch1
 	cancel1()
-	if firstThread.event != "thread" || firstState.event != "state" || firstBus.event != "bus" || firstWF.event != "workflow_runs" {
-		t.Fatalf("initial SSE = %q, %q, %q, %q; want thread, state, bus, workflow_runs", firstThread.event, firstState.event, firstBus.event, firstWF.event)
+	if firstThread.event != "thread" || firstState.event != "state" || firstNow.event != "now" || firstBus.event != "bus" || firstWF.event != "workflow_runs" {
+		t.Fatalf("initial SSE = %q, %q, %q, %q, %q; want thread, state, now, bus, workflow_runs", firstThread.event, firstState.event, firstNow.event, firstBus.event, firstWF.event)
 	}
 	if firstWF.id == "" {
 		t.Fatalf("workflow_runs event missing SSE cursor id")
@@ -237,10 +238,11 @@ func TestGrimmEndToEndServerRestartContinuity(t *testing.T) {
 	defer cancel2()
 	resumedThread := <-ch2
 	resumedState := <-ch2
+	resumedNow := <-ch2
 	resumedBus := <-ch2
 	resumedWF := <-ch2
-	if resumedThread.event != "thread" || resumedState.event != "state" || resumedBus.event != "bus" || resumedWF.event != "workflow_runs" {
-		t.Fatalf("resumed SSE = %q, %q, %q, %q; want thread, state, bus, workflow_runs", resumedThread.event, resumedState.event, resumedBus.event, resumedWF.event)
+	if resumedThread.event != "thread" || resumedState.event != "state" || resumedNow.event != "now" || resumedBus.event != "bus" || resumedWF.event != "workflow_runs" {
+		t.Fatalf("resumed SSE = %q, %q, %q, %q, %q; want thread, state, now, bus, workflow_runs", resumedThread.event, resumedState.event, resumedNow.event, resumedBus.event, resumedWF.event)
 	}
 	if strings.Contains(resumedThread.data, `"reset":true`) {
 		t.Fatalf("resumed thread should not reset: %s", resumedThread.data)

@@ -120,7 +120,7 @@ func TestGrimmNowBarBunSuite(t *testing.T) {
 func TestGrimmPageHasTheNowBarAndBanner(t *testing.T) {
 	t.Parallel()
 	page := grimmHTML
-	conn, now, thread := strings.Index(page, `id="g-conn"`), strings.Index(page, `id="g-now"`), strings.Index(page, `id="g-thread"`)
+	conn, now, thread := strings.Index(page, `id="g-reconnect"`), strings.Index(page, `id="g-now"`), strings.Index(page, `id="g-thread"`)
 	if conn < 0 || now < 0 || thread < 0 || conn > now || now > thread {
 		t.Fatalf("grimm.html: banner at %d, bar at %d, thread at %d; want the banner, then the bar, above the thread", conn, now, thread)
 	}

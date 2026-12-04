@@ -72,7 +72,7 @@ describe("now bar on the page", () => {
   let needsOpened = 0;
   beforeEach(() => {
     dom = installDom({
-      html: `<body><main id="g-center"><p id="g-conn" hidden></p><section id="g-now" hidden><div>
+      html: `<body><main id="g-center"><p id="g-reconnect" hidden></p><section id="g-now" hidden><div>
         <button id="g-now-toggle" aria-expanded="true"></button><span id="g-now-summary"></span>
         <button id="g-now-needs" hidden>Needs you <b id="g-now-needs-n">0</b></button></div>
         <ul id="g-now-list"></ul></section></main></body>`,
@@ -90,7 +90,7 @@ describe("now bar on the page", () => {
   test("hides when nothing runs and nothing needs the human, and shows what runs", () => {
     nowUpdate({ items: [], connection: conn("ok") });
     expect($("g-now").hidden).toBe(true);
-    expect($("g-conn").hidden).toBe(true);
+    expect($("g-reconnect").hidden).toBe(true);
     nowUpdate({ items: [worker("athena"), run("r1")], connection: conn("ok") });
     expect($("g-now").hidden).toBe(false);
     expect($("g-now-summary").textContent).toContain("1 worker · 1 run");
@@ -126,13 +126,13 @@ describe("now bar on the page", () => {
 
   test("the banner shows while a message cannot reach Grimm", () => {
     nowUpdate({ items: [], connection: conn("host_offline", 1) });
-    expect($("g-conn").hidden).toBe(false);
-    expect($("g-conn").textContent).toContain("your message is queued");
+    expect($("g-reconnect").hidden).toBe(false);
+    expect($("g-reconnect").textContent).toContain("your message is queued");
     nowUpdate({ items: [], connection: conn("ok") });
-    expect($("g-conn").hidden).toBe(true);
+    expect($("g-reconnect").hidden).toBe(true);
     nowSetStreamDown(true);
-    expect($("g-conn").hidden).toBe(false);
+    expect($("g-reconnect").hidden).toBe(false);
     nowSetStreamDown(false);
-    expect($("g-conn").hidden).toBe(true);
+    expect($("g-reconnect").hidden).toBe(true);
   });
 });

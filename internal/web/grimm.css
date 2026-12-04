@@ -811,10 +811,10 @@
 .g-fl-acts .btn { min-height: 2rem; }
 
 /* Now running bar and reconnect banner (nowbar.ts): pinned at the top of the chat. */
-.g-conn { flex: none; margin: 0; padding: .45rem 1.1rem; border-bottom: 1px solid var(--orange-line); background: var(--orange-bg);
+.g-reconnect { flex: none; margin: 0; padding: .45rem 1.1rem; border-bottom: 1px solid var(--orange-line); background: var(--orange-bg);
   color: var(--orange); font-size: 13px; line-height: 1.35; }
-.g-conn[hidden] { display: none; }
-.g-conn::before { content: ""; display: inline-block; width: .5rem; height: .5rem; margin-right: .45rem; border-radius: 50%;
+.g-reconnect[hidden] { display: none; }
+.g-reconnect::before { content: ""; display: inline-block; width: .5rem; height: .5rem; margin-right: .45rem; border-radius: 50%;
   background: currentColor; vertical-align: .05rem; animation: g-now-pulse 1.4s ease-in-out infinite; }
 .g-now { flex: none; border-bottom: 1px solid var(--line); background: var(--bg-subtle); font-size: 12.5px; }
 .g-now[hidden] { display: none; }
@@ -843,7 +843,7 @@
 .g-now-meta { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .g-now-wait { color: var(--orange); max-width: 22rem; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 @keyframes g-now-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
-@media (prefers-reduced-motion: reduce) { .g-now-live, .g-conn::before { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .g-now-live, .g-reconnect::before { animation: none; } }
 @media (max-width: 780px) {
   .grimm[data-tab="needs"] .g-now { display: none; }
   .g-now-head { padding: .3rem .7rem; }

@@ -5497,7 +5497,7 @@ ${d.text}`))
     return `<li class="${cls}"><button type="button" ${attr} title="${esc2(label)}"><span class="g-now-dot" aria-hidden="true"></span>` + `<span class="g-now-title">${esc2(p.title)}</span>` + (p.meta.length ? `<span class="g-now-meta" data-since="${esc2(it.since || "")}">${esc2(p.meta.join(" · "))}</span>` : "") + (p.wait ? `<span class="g-now-wait">${esc2(p.wait)}</span>` : "") + `</button></li>`;
   }
   function render(nowMs = Date.now()) {
-    const conn = document.getElementById("g-conn");
+    const conn = document.getElementById("g-reconnect");
     if (conn) {
       const text = connectionText(N.connection, N.streamDown);
       if (conn.textContent !== text)
