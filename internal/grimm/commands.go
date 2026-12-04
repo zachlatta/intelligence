@@ -321,41 +321,146 @@ func directivesText(ctx context.Context, tx pgx.Tx, session string) (string, err
 	return strings.TrimRight(b.String(), "\n"), nil
 }
 
+// rosterWorker is one worker as the roster shows it.
+type rosterWorker struct {
+	name, role, prov, model, login, status, agent, task, last, parent string
+	budget, granted                                                   int
+}
+
+// teamCounts rolls up a set of workers' statuses.
+type teamCounts struct{ working, idle, failed, archived int }
+
+func (c *teamCounts) add(status string) {
+	switch status {
+	case "starting", "running":
+		c.working++
+	case "idle":
+		c.idle++
+	case "archived":
+		c.archived++
+	default:
+		c.failed++
+	}
+}
+
+func (c teamCounts) live() int { return c.working + c.idle }
+
+// liveText is "N live (W working, I idle, F failed)", leaving out the parts that are 0.
+func (c teamCounts) liveText() string {
+	var parts []string
+	if c.working > 0 {
+		parts = append(parts, fmt.Sprintf("%d working", c.working))
+	}
+	if c.idle > 0 {
+		parts = append(parts, fmt.Sprintf("%d idle", c.idle))
+	}
+	if c.failed > 0 {
+		parts = append(parts, fmt.Sprintf("%d failed", c.failed))
+	}
+	out := fmt.Sprintf("%d live", c.live())
+	if len(parts) > 0 {
+		out += " (" + strings.Join(parts, ", ") + ")"
+	}
+	return out
+}
+
+// roster is the session's team as a tree: a headline with the whole team's rollup, each worker
+// with its sub-workers indented under it (a parent with a hire budget shows it as used and left,
+// and its subtree's live and archived counts), then the archived workers.
 func roster(ctx context.Context, tx pgx.Tx, session string) (string, error) {
-	rows, err := tx.Query(ctx, `SELECT name, role, provider, model, login, status, agent_status, task, last_response, coalesce(parent, ''), hire_budget
-		FROM grimm_worker_status WHERE session_id = $1 ORDER BY status = 'archived', created_at`, session)
+	rows, err := tx.Query(ctx, `SELECT name, role, provider, model, login, status, agent_status, task, last_response, coalesce(parent, ''),
+		hire_budget, hire_budget_granted FROM grimm_worker_status WHERE session_id = $1 ORDER BY created_at, name`, session)
 	if err != nil {
 		return "", err
 	}
-	defer rows.Close()
+	all, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (rosterWorker, error) {
+		var w rosterWorker
+		return w, r.Scan(&w.name, &w.role, &w.prov, &w.model, &w.login, &w.status, &w.agent, &w.task, &w.last, &w.parent, &w.budget, &w.granted)
+	})
+	if err != nil {
+		return "", err
+	}
+	if len(all) == 0 {
+		return "No workers yet.", nil
+	}
+	shown := map[string]bool{} // the tree holds every worker that is not archived
+	var team teamCounts
+	children := map[string][]rosterWorker{} // by parent, every status
+	for _, w := range all {
+		team.add(w.status)
+		if w.status != "archived" {
+			shown[w.name] = true
+		}
+		if w.parent != "" {
+			children[w.parent] = append(children[w.parent], w)
+		}
+	}
+	// subtree counts a worker's descendants (a guard stops a cycle)
+	var subtree func(name string, c *teamCounts, lvl int)
+	subtree = func(name string, c *teamCounts, lvl int) {
+		if lvl > 16 {
+			return
+		}
+		for _, k := range children[name] {
+			c.add(k.status)
+			subtree(k.name, c, lvl+1)
+		}
+	}
 	var b strings.Builder
-	n := 0
-	for rows.Next() {
-		var name, role, prov, model, login, status, agent, task, last, parent string
-		var budget int
-		if err := rows.Scan(&name, &role, &prov, &model, &login, &status, &agent, &task, &last, &parent, &budget); err != nil {
-			return "", err
+	fmt.Fprintf(&b, "Team: %s, %d archived\n", team.liveText(), team.archived)
+	line := func(w rosterWorker, indent string, underShown bool) {
+		fmt.Fprintf(&b, "%s- %s (%s) %s/%s [%s] %s", indent, w.name, w.role, w.prov, w.model, w.login, w.status)
+		if w.agent != "" && w.agent != w.status {
+			fmt.Fprintf(&b, " (agent %s)", w.agent)
 		}
-		n++
-		fmt.Fprintf(&b, "%s (%s) %s/%s [%s] %s", name, role, prov, model, login, status)
-		if agent != "" && agent != status {
-			fmt.Fprintf(&b, " (agent %s)", agent)
+		if w.parent != "" && !underShown {
+			fmt.Fprintf(&b, " · under %s", w.parent)
 		}
-		if parent != "" {
-			fmt.Fprintf(&b, " under %s", parent)
+		if granted := max(w.granted, w.budget); granted > 0 {
+			fmt.Fprintf(&b, " · budget %d/%d used, %d left", granted-w.budget, granted, w.budget)
 		}
-		if budget > 0 {
-			fmt.Fprintf(&b, " (hire budget %d)", budget)
+		if len(children[w.name]) > 0 {
+			var c teamCounts
+			subtree(w.name, &c, 1)
+			fmt.Fprintf(&b, " · sub-workers: %s", c.liveText())
+			if c.archived > 0 {
+				fmt.Fprintf(&b, ", %d archived", c.archived)
+			}
 		}
-		fmt.Fprintf(&b, "\n  task: %s\n", cut(oneLine(task), 160))
-		if last != "" {
-			fmt.Fprintf(&b, "  last reply: %s\n", cut(oneLine(last), 240))
+		fmt.Fprintf(&b, "\n%s  task: %s\n", indent, cut(oneLine(w.task), 160))
+		if w.last != "" {
+			fmt.Fprintf(&b, "%s  last reply: %s\n", indent, cut(oneLine(w.last), 240))
 		}
 	}
-	if n == 0 {
-		return "No workers yet.", rows.Err()
+	var walk func(w rosterWorker, indent string, underShown bool, lvl int)
+	walk = func(w rosterWorker, indent string, underShown bool, lvl int) {
+		line(w, indent, underShown)
+		if lvl > 16 {
+			return
+		}
+		for _, k := range children[w.name] {
+			if shown[k.name] {
+				walk(k, indent+"  ", true, lvl+1)
+			}
+		}
 	}
-	return strings.TrimRight(b.String(), "\n"), rows.Err()
+	for _, w := range all {
+		if shown[w.name] && !shown[w.parent] { // a root: hired by the manager, or its parent is archived
+			walk(w, "", false, 0)
+		}
+	}
+	if team.live()+team.failed == 0 {
+		b.WriteString("(no active workers)\n")
+	}
+	if team.archived > 0 {
+		b.WriteString("Archived:\n")
+		for _, w := range all {
+			if w.status == "archived" {
+				line(w, "", false)
+			}
+		}
+	}
+	return strings.TrimRight(b.String(), "\n"), nil
 }
 
 func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
@@ -405,6 +510,86 @@ func peek(ctx context.Context, tx pgx.Tx, w Worker, n int) (string, error) {
 		return "(no activity yet)", rows.Err()
 	}
 	return strings.TrimRight(b.String(), "\n"), rows.Err()
+}
+
+// peekTeam is the tail of each live worker under root (root "": every live worker), each under a
+// "== name (role, status) ==" header indented by its level, so a parent sees its whole subtree at
+// once. self puts root itself first. Only this session's workers are read.
+func peekTeam(ctx context.Context, tx pgx.Tx, session, root string, self bool, n int) (string, error) {
+	if n <= 0 {
+		n = 8
+	}
+	n = min(n, 40)
+	rows, err := tx.Query(ctx, `SELECT name, coalesce(parent, ''), status FROM grimm_workers
+		WHERE session_id = $1 AND status <> 'archived' ORDER BY created_at, name`, session)
+	if err != nil {
+		return "", err
+	}
+	type node struct{ name, parent, status string }
+	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (node, error) {
+		var x node
+		return x, r.Scan(&x.name, &x.parent, &x.status)
+	})
+	if err != nil {
+		return "", err
+	}
+	shown, kids := map[string]bool{}, map[string][]string{}
+	for _, x := range list {
+		shown[x.name] = true
+	}
+	for _, x := range list {
+		p := x.parent
+		if !shown[p] {
+			p = "" // its parent is archived: a root of the live tree
+		}
+		kids[p] = append(kids[p], x.name)
+	}
+	var b strings.Builder
+	var walk func(name, indent string, lvl int) error
+	walk = func(name, indent string, lvl int) error {
+		w, err := worker(ctx, tx, session, name)
+		if err != nil {
+			return err
+		}
+		tail, err := peek(ctx, tx, w, n)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(&b, "%s== %s (%s, %s) ==\n", indent, w.Name, w.Role, w.Status)
+		for l := range strings.SplitSeq(tail, "\n") {
+			b.WriteString(indent + l + "\n")
+		}
+		if lvl > 16 {
+			return nil
+		}
+		for _, k := range kids[name] {
+			if err := walk(k, indent+"  ", lvl+1); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if self {
+		if !shown[strings.ToLower(root)] {
+			return "", refuse(404, "no live worker named %s in this session", root)
+		}
+		if err := walk(strings.ToLower(root), "", 0); err != nil {
+			return "", err
+		}
+	} else {
+		for _, k := range kids[root] {
+			if err := walk(k, "", 0); err != nil {
+				return "", err
+			}
+		}
+	}
+	if b.Len() == 0 {
+		if root == "" {
+			return "(no live workers)", nil
+		}
+		return "(no sub-workers are live under you; peek <name> reads one worker)", nil
+	}
+	return strings.TrimRight(b.String(), "\n"), nil
 }
 
 // EntryLine is a transcript entry as one log line: [Tool] what it ran, or the words.

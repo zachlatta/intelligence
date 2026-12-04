@@ -184,6 +184,14 @@ func (s *Service) AgentCall(ctx context.Context, changes *fleet.Changes, account
 			out, err = s.say(ctx, tx, sess, from, arg(0), c.Text)
 			return err
 		case "peek":
+			if arg(0) == "" || c.Tree {
+				root, self := arg(0), arg(0) != ""
+				if !self && who.Role != "manager" {
+					root = who.Name
+				}
+				out, err = peekTeam(ctx, tx, sess.ID, root, self, c.Lines)
+				return err
+			}
 			w, err := worker(ctx, tx, sess.ID, arg(0))
 			if err != nil {
 				return err

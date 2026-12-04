@@ -244,8 +244,8 @@ func (s *Service) hire(ctx context.Context, tx pgx.Tx, sess Session, h Hire, act
 		return Worker{}, Candidate{}, err
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO grimm_workers (session_id, account_id, name, role, provider, model, thinking, mode, login,
-		long_window, score, remaining_pct, host, command_id, task, directive_seq, turn_at, created_at, parent, depth, hire_budget, service_tier)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $17, nullif($18, ''), $19, $20, $21)`,
+		long_window, score, remaining_pct, host, command_id, task, directive_seq, turn_at, created_at, parent, depth, hire_budget, hire_budget_granted, service_tier)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $17, nullif($18, ''), $19, $20, $20, $21)`,
 		sess.ID, sess.Account, name, role, c.Provider, c.Model, c.Thinking, c.Mode(), c.Login, c.LongWindow, c.Score, c.RemainingPct,
 		sess.Host, cmd.ID, task, maxSeq, s.now(), parentName, depth, h.Budget, tier); err != nil {
 		return Worker{}, Candidate{}, err
@@ -703,6 +703,9 @@ func (s *Service) post(ctx context.Context, tx pgx.Tx, sess Session, sender, to,
 			if _, err := tx.Exec(ctx, `UPDATE grimm_workers SET result_posted = true WHERE session_id = $1 AND name = $2`, sess.ID, sender); err != nil {
 				return "", err
 			}
+			if err := s.dropWaitingLine(ctx, tx, sess, sender); err != nil {
+				return "", err
+			}
 		}
 		if err := s.wakeKind(ctx, tx, sess, sender, kind, sender+" → grimm ("+kind+")",
 			wakeDetail(seq, sender, kind, body, d, replyTo)); err != nil {
@@ -778,6 +781,9 @@ func (s *Service) wakeTo(ctx context.Context, tx pgx.Tx, sess Session, recipient
 func (s *Service) postUp(ctx context.Context, tx pgx.Tx, sess Session, sender string, w Worker, kind, body string, d busData, seq, replyTo int64) (string, error) {
 	if kind == "result" {
 		if _, err := tx.Exec(ctx, `UPDATE grimm_workers SET result_posted = true WHERE session_id = $1 AND name = $2`, sess.ID, sender); err != nil {
+			return "", err
+		}
+		if err := s.dropWaitingLine(ctx, tx, sess, sender); err != nil {
 			return "", err
 		}
 	}

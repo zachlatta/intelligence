@@ -227,6 +227,9 @@ export interface GrimmWorker {
   created_at?: string;
   agent_id?: string;
   parent?: string | null;
+  depth?: number;
+  hire_budget?: number; // hires its subtree may still make
+  hire_budget_granted?: number; // the hire budget it was given (ctl hire --budget)
   last_response?: string;
   activity?: GrimmToolItem | null;
   host?: string;

@@ -7,6 +7,7 @@ import { workerActivity } from "./fleet";
 import { KeyedPool } from "./keyed";
 import { S } from "./state";
 import { renderFocusHead } from "./focus";
+import { allDescendants, countTree, treeLine } from "./tree";
 import type { GrimmWorker } from "./types";
 
 export function activityLine(w: GrimmWorker): string {
@@ -17,14 +18,16 @@ function workerCardHTML(w: GrimmWorker): string {
   const status = w.status;
   const running = status === "running";
   const act = running ? activityLine(w) : "";
+  const tree = treeLine(w, S.workers);
   return `<div class="g-card-top"><span class="g-card-name">${esc(w.name)}</span><span class="g-card-role">${esc(w.role)}</span><span class="g-status ${esc(status)}">${esc(status)}</span></div>
     <div class="g-card-spec"><span class="g-dot ${provClass(w.provider)}"></span>${esc(PROVIDER[w.provider] || w.provider)} · ${esc(w.model)} · ${esc(String(w.login || "").split("@")[0])}${running && w.turn_at ? ` · <span class="g-since" data-since="${esc(w.turn_at)}">${since(w.turn_at)}</span>` : ""}</div>
-    ${act ? `<div class="g-card-act">${esc(act)}</div>` : ""}${w.task ? `<div class="g-card-task">${esc(w.task.replace(/\s+/g, " ").slice(0, 220))}</div>` : ""}`;
+    ${tree ? `<div class="g-card-tree">${esc(tree)}</div>` : ""}${act ? `<div class="g-card-act">${esc(act)}</div>` : ""}${w.task ? `<div class="g-card-task">${esc(w.task.replace(/\s+/g, " ").slice(0, 220))}</div>` : ""}`;
 }
 
-// workerCardSig changes whenever the card's rendering would (its elapsed time ticks in place).
+// workerCardSig changes whenever the card's rendering would (its elapsed time ticks in place), its
+// tree line included: a sub-worker's change re-renders its parent's card.
 function workerCardSig(w: GrimmWorker): string {
-  return JSON.stringify([w.name, w.role, w.status, w.provider, w.model, w.login, w.turn_at, w.task, w.status === "running" ? activityLine(w) : ""]);
+  return JSON.stringify([w.name, w.role, w.status, w.provider, w.model, w.login, w.turn_at, w.task, w.status === "running" ? activityLine(w) : "", treeLine(w, S.workers)]);
 }
 
 function fillWorkerCard(node: HTMLElement, w: GrimmWorker): void {
@@ -69,10 +72,19 @@ export function liveDescendants(name: string): GrimmWorker[] {
   return subtreeOf(liveChildrenOf(S.workers.filter((w) => w.status !== "archived")), name);
 }
 
+// subtreeToggleText is the toggle's live rollup of a subtree: how many live sub-workers, how many
+// working, idle and failed, how many archived and how many need the human, so a collapsed tree
+// still says how it is doing.
 function subtreeToggleText(kids: Map<string, GrimmWorker[]>, name: string, open: boolean): string {
-  const all = subtreeOf(kids, name);
-  const working = all.filter((c) => c.status === "running" || c.status === "starting").length;
-  return `${open ? "▾" : "▸"} ${all.length} sub-worker${all.length === 1 ? "" : "s"} · ${working} working`;
+  const live = subtreeOf(kids, name);
+  const c = countTree(live);
+  const archived = allDescendants(name, S.workers).filter((w) => w.status === "archived").length;
+  const parts = [`${open ? "▾" : "▸"} ${live.length} sub-worker${live.length === 1 ? "" : "s"}`, `${c.working} working`];
+  if (c.idle) parts.push(`${c.idle} idle`);
+  if (c.failed) parts.push(`${c.failed} failed`);
+  if (archived) parts.push(`${archived} archived`);
+  if (c.attention) parts.push(`${c.attention} needs you`);
+  return parts.join(" · ");
 }
 
 function toggleTree(name: string): void {

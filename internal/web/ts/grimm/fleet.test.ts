@@ -25,6 +25,21 @@ const run = (id: string, extra: Partial<GrimmWorkflowItem> = {}): GrimmWorkflowI
 });
 
 describe("fleet model", () => {
+  test("a worker that leads a tree shows its budget and its sub-workers' rollup; a sub-worker its parent", () => {
+    const ws = [
+      worker("lead", { hire_budget: 1, hire_budget_granted: 3 }),
+      worker("k1", { parent: "lead" }),
+      worker("k2", { parent: "lead", status: "archived", archived_at: today(13) }),
+      worker("solo"),
+    ];
+    expect(fleetWorkerRow(ws[0]!, NOW, ws)!.stage).toBe("budget 2/3 used, 1 left · sub-workers: 1 live (1 working), 1 archived");
+    expect(fleetWorkerRow(ws[1]!, NOW, ws)!.stage).toBe("under lead");
+    expect(fleetWorkerRow(ws[2]!, NOW, ws)!.stage).toBe("under lead");
+    expect(fleetWorkerRow(ws[3]!, NOW, ws)!.stage).toBe("");
+    const rows = buildFleet({ session, runs: [], workers: ws, now: NOW }).flatMap((g) => g.rows);
+    expect(rows.find((r) => r.worker === "lead")?.stage).toContain("sub-workers: 1 live");
+  });
+
   test("runs land in the group their state says, with stage n of m, host and what they wait on", () => {
     const r = fleetRunRow(run("a", { waiting_on: "tests to pass" }), NOW)!;
     expect(r.group).toBe("running");

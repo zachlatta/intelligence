@@ -719,6 +719,58 @@
     return typeof matchMedia === "function" && matchMedia(PHONE_MQ).matches;
   }
 
+  // internal/web/ts/grimm/tree.ts
+  function countTree(ws) {
+    const c = { working: 0, idle: 0, failed: 0, archived: 0, attention: 0 };
+    for (const w of ws) {
+      if (w.status === "running" || w.status === "starting")
+        c.working++;
+      else if (w.status === "idle")
+        c.idle++;
+      else if (w.status === "archived")
+        c.archived++;
+      else
+        c.failed++;
+      if (w.requires_attention && w.status !== "archived")
+        c.attention++;
+    }
+    return c;
+  }
+  function allDescendants(name, all) {
+    const out = [];
+    const seen = new Set([name]);
+    const walk = (n) => {
+      for (const w of all) {
+        if (w.parent === n && !seen.has(w.name)) {
+          seen.add(w.name);
+          out.push(w);
+          walk(w.name);
+        }
+      }
+    };
+    walk(name);
+    return out;
+  }
+  function treeLine(w, all) {
+    const parts = [];
+    if (w.status === "archived" && w.parent)
+      parts.push(`under ${w.parent}`);
+    const left = w.hire_budget ?? 0;
+    const granted = Math.max(w.hire_budget_granted ?? 0, left);
+    if (granted > 0)
+      parts.push(`budget ${granted - left}/${granted} used, ${left} left`);
+    const below = allDescendants(w.name, all);
+    if (below.length) {
+      const c = countTree(below);
+      const live = [c.working ? `${c.working} working` : "", c.idle ? `${c.idle} idle` : "", c.failed ? `${c.failed} failed` : ""].filter(Boolean);
+      let text = `sub-workers: ${c.working + c.idle + c.failed} live${live.length ? ` (${live.join(", ")})` : ""}`;
+      if (c.archived)
+        text += `, ${c.archived} archived`;
+      parts.push(text);
+    }
+    return parts.join(" · ");
+  }
+
   // internal/web/ts/grimm/fleet.ts
   var FLEET_GROUPS = [
     { id: "needs", label: "Needs you" },
@@ -862,7 +914,13 @@
     const deps = Array.isArray(r.dependencies) ? r.dependencies : [];
     return deps.map((d) => d.title || String(d.id || "").slice(0, 8)).filter(Boolean).join(", ");
   }
-  function fleetWorkerRow(w, now) {
+  function fleetTreeStage(w, all) {
+    const tree = treeLine(w, all);
+    if (w.status === "archived" || !w.parent)
+      return tree;
+    return tree ? `under ${w.parent} · ${tree}` : `under ${w.parent}`;
+  }
+  function fleetWorkerRow(w, now, all = []) {
     const model = shortModelName(w.model, "");
     const row = {
       key: fleetWorkerKey(w.name),
@@ -870,7 +928,7 @@
       group: "running",
       title: w.name,
       sub: `${w.role || "worker"} · ${PROVIDER[w.provider] || w.provider}${model ? " " + model : ""}`,
-      stage: w.parent ? `under ${w.parent}` : "",
+      stage: fleetTreeStage(w, all),
       host: w.host || "",
       since: w.turn_at || w.created_at || "",
       sinceLabel: "",
@@ -986,7 +1044,7 @@
         rows.push(row);
     }
     for (const w of input.workers) {
-      const row = fleetWorkerRow(w, now);
+      const row = fleetWorkerRow(w, now, input.workers);
       if (row)
         rows.push(row);
     }
@@ -3938,12 +3996,13 @@ worktree failed: ` + s.workspace_error : ""}`;
     const status = w.status;
     const running = status === "running";
     const act = running ? activityLine(w) : "";
+    const tree = treeLine(w, S.workers);
     return `<div class="g-card-top"><span class="g-card-name">${esc(w.name)}</span><span class="g-card-role">${esc(w.role)}</span><span class="g-status ${esc(status)}">${esc(status)}</span></div>
     <div class="g-card-spec"><span class="g-dot ${provClass(w.provider)}"></span>${esc(PROVIDER[w.provider] || w.provider)} · ${esc(w.model)} · ${esc(String(w.login || "").split("@")[0])}${running && w.turn_at ? ` · <span class="g-since" data-since="${esc(w.turn_at)}">${since(w.turn_at)}</span>` : ""}</div>
-    ${act ? `<div class="g-card-act">${esc(act)}</div>` : ""}${w.task ? `<div class="g-card-task">${esc(w.task.replace(/\s+/g, " ").slice(0, 220))}</div>` : ""}`;
+    ${tree ? `<div class="g-card-tree">${esc(tree)}</div>` : ""}${act ? `<div class="g-card-act">${esc(act)}</div>` : ""}${w.task ? `<div class="g-card-task">${esc(w.task.replace(/\s+/g, " ").slice(0, 220))}</div>` : ""}`;
   }
   function workerCardSig(w) {
-    return JSON.stringify([w.name, w.role, w.status, w.provider, w.model, w.login, w.turn_at, w.task, w.status === "running" ? activityLine(w) : ""]);
+    return JSON.stringify([w.name, w.role, w.status, w.provider, w.model, w.login, w.turn_at, w.task, w.status === "running" ? activityLine(w) : "", treeLine(w, S.workers)]);
   }
   function fillWorkerCard(node, w) {
     node.className = `g-card ${provClass(w.provider)}`;
@@ -3988,9 +4047,19 @@ worktree failed: ` + s.workspace_error : ""}`;
     return subtreeOf(liveChildrenOf(S.workers.filter((w) => w.status !== "archived")), name);
   }
   function subtreeToggleText(kids, name, open) {
-    const all = subtreeOf(kids, name);
-    const working = all.filter((c) => c.status === "running" || c.status === "starting").length;
-    return `${open ? "▾" : "▸"} ${all.length} sub-worker${all.length === 1 ? "" : "s"} · ${working} working`;
+    const live = subtreeOf(kids, name);
+    const c = countTree(live);
+    const archived = allDescendants(name, S.workers).filter((w) => w.status === "archived").length;
+    const parts = [`${open ? "▾" : "▸"} ${live.length} sub-worker${live.length === 1 ? "" : "s"}`, `${c.working} working`];
+    if (c.idle)
+      parts.push(`${c.idle} idle`);
+    if (c.failed)
+      parts.push(`${c.failed} failed`);
+    if (archived)
+      parts.push(`${archived} archived`);
+    if (c.attention)
+      parts.push(`${c.attention} needs you`);
+    return parts.join(" · ");
   }
   function toggleTree(name) {
     if (collapsedTrees.has(name))

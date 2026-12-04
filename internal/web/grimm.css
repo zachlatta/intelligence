@@ -474,6 +474,7 @@
 .g-status.failed, .g-status.error { color: var(--red); border-color: var(--red-line); background: var(--red-bg); }
 .g-status.idle { color: var(--link); }
 .g-card-spec { font-size: 11.5px; color: var(--muted); margin-top: .2rem; display: flex; align-items: center; gap: .3rem; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.g-card-tree { font-size: 11.5px; color: var(--fg-2); margin-top: .2rem; overflow-wrap: anywhere; }
 .g-card-act { font-size: 11.5px; color: var(--fg-2); margin-top: .3rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono);
   background: var(--bg-subtle); border: 1px solid var(--line); border-radius: 6px; padding: .15rem .45rem; }
 .g-card-task { font-size: 12px; color: var(--muted); margin-top: .25rem; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }

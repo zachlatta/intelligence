@@ -1058,6 +1058,9 @@ func (s *Service) reconcileWorker(ctx context.Context, tx pgx.Tx, sess Session, 
 			return true, s.foldUpdate(ctx, tx, sess, "tree:"+w.name, w.name+" is waiting on its sub-workers",
 				fmt.Sprintf("%s ended its turn to wait on its sub-workers: %s", w.name, cut(oneLine(reply), 200)))
 		}
+		if err := s.dropWaitingLine(ctx, tx, sess, w.name); err != nil {
+			return false, err
+		}
 		shown := strings.TrimSpace(reply)
 		if shown == "" {
 			shown = "(no text reply)"
@@ -1121,6 +1124,15 @@ func (s *Service) markWorkerGone(ctx context.Context, tx pgx.Tx, sess Session, w
 		return err
 	}
 	return s.reparentChildren(ctx, tx, sess, w.name)
+}
+
+// dropWaitingLine drops a parent's undelivered folded "waiting on its sub-workers" line once it has
+// real news (its result, or a turn end with nothing left to wait for), so the manager never reads
+// the two side by side.
+func (s *Service) dropWaitingLine(ctx context.Context, tx pgx.Tx, sess Session, name string) error {
+	_, err := tx.Exec(ctx, `UPDATE grimm_wakeups SET dropped = true, delivered_at = $3
+		WHERE session_id = $1 AND fold_key = $2 AND delivered_at IS NULL AND NOT wakes_manager`, sess.ID, "tree:"+name, s.now())
+	return err
 }
 
 // waitingOnChildren reports whether a worker that ended its turn will be woken by its sub-workers:

@@ -5,6 +5,7 @@
 
 import { PROVIDER, shortModelName } from "./dom";
 import { describeTool } from "./tools";
+import { treeLine } from "./tree";
 import type {
   GrimmQuotaCandidate,
   GrimmSession,
@@ -177,13 +178,21 @@ function fleetDeps(r: GrimmWorkflowItem): string {
   return deps.map((d) => d.title || String(d.id || "").slice(0, 8)).filter(Boolean).join(", ");
 }
 
+// fleetTreeStage is a worker's place in its tree: the parent it is under, then its hire budget and
+// its sub-workers' rollup when it leads a tree.
+function fleetTreeStage(w: GrimmWorker, all: readonly GrimmWorker[]): string {
+  const tree = treeLine(w, all);
+  if (w.status === "archived" || !w.parent) return tree;
+  return tree ? `under ${w.parent} · ${tree}` : `under ${w.parent}`;
+}
+
 // fleetWorkerRow places a worker in its group; an archived worker shows only on the day it was archived.
-export function fleetWorkerRow(w: GrimmWorker, now: Date): FleetRow | null {
+export function fleetWorkerRow(w: GrimmWorker, now: Date, all: readonly GrimmWorker[] = []): FleetRow | null {
   const model = shortModelName(w.model, "");
   const row: FleetRow = {
     key: fleetWorkerKey(w.name), kind: "worker", group: "running", title: w.name,
     sub: `${w.role || "worker"} · ${PROVIDER[w.provider] || w.provider}${model ? " " + model : ""}`,
-    stage: w.parent ? `under ${w.parent}` : "", host: w.host || "",
+    stage: fleetTreeStage(w, all), host: w.host || "",
     since: w.turn_at || w.created_at || "", sinceLabel: "", status: w.status, statusCls: "running", waitsOn: "",
     href: "", worker: w.name, events: [],
   };
@@ -264,7 +273,7 @@ export function buildFleet(input: FleetInput): { id: FleetGroupId; label: string
     if (row) rows.push(row);
   }
   for (const w of input.workers) {
-    const row = fleetWorkerRow(w, now);
+    const row = fleetWorkerRow(w, now, input.workers);
     if (row) rows.push(row);
   }
   if (input.events) for (const row of rows) row.events = input.events.get(row.key);

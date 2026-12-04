@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { DomEnv } from "./testutil/dom.ts";
-import { FakeEventSource, grimmPageHTML, loadGrimm } from "./testutil/grimm.ts";
+import { FakeEventSource, grimmPageHTML, loadGrimm, sessionStream } from "./testutil/grimm.ts";
 
 // The bundled grimm.js in a fresh happy-dom page; window.grimmLabels exposes the helpers these
 // tests drive.
@@ -68,6 +68,67 @@ describe("grimm.js", () => {
       expect(child(k1, 2).className).toBe("g-subtree");
       expect(child(child(child(k1, 2), 0), 0).dataset.worker).toBe("g1");
       expect(L.workerNode(live[1]!, kids).children.length).toBe(1);
+    } finally {
+      await dom.cleanup();
+    }
+  });
+
+  test("worker tree cards show budgets, subtree counts and a status rollup", async () => {
+    const html = grimmPageHTML({
+      dataset: { session: "sess-1", status: "active", tab: "chat", capLimit: "20" },
+      hidden: ["g-cap-pop", "g-picker-pop", "g-end-dialog", "g-more-pop", "g-focus", "g-focus-more-pop"],
+    });
+    const { dom } = loadGrimmLabels(html);
+    try {
+      const w = (name: string, parent: string | null, status: string, extra: Record<string, unknown> = {}) =>
+        ({ name, parent, status, role: "worker", provider: "claude", model: "m", login: "x", task: name + "'s part", ...extra });
+      sessionStream().emit("state", {
+        session: { id: "sess-1", status: "active", repo: "/w/app", host: "host-1", max_workers: 20, live_workers: 4, manager_state: "idle" },
+        workers: [
+          w("lead", null, "running", { hire_budget: 1, hire_budget_granted: 4 }),
+          w("k1", "lead", "running", { requires_attention: true }),
+          w("k2", "lead", "idle"),
+          w("k3", "lead", "archived"),
+          w("peer", null, "idle"),
+        ],
+        directives: [],
+        quota: [],
+      });
+      const doc = dom.document;
+      const card = (root: string, name: string): HTMLElement => {
+        const n = doc.querySelector(`#${root} .g-card[data-worker="${name}"]`);
+        if (!n) throw new Error(`no card for ${name} in #${root}: ${doc.getElementById(root)?.innerHTML}`);
+        return n as unknown as HTMLElement;
+      };
+      const tree = (c: HTMLElement): string => c.querySelector(".g-card-tree")?.textContent ?? "";
+      expect(tree(card("g-roster", "lead"))).toBe("budget 3/4 used, 1 left · sub-workers: 2 live (1 working, 1 idle), 1 archived");
+      expect(tree(card("g-roster", "k1"))).toBe("");
+      expect(tree(card("g-roster", "peer"))).toBe("");
+      expect(tree(card("g-roster-archived", "k3"))).toBe("under lead");
+
+      const toggle = doc.querySelector("#g-roster .g-subtree-toggle")?.textContent ?? "";
+      expect(toggle).toContain("2 sub-workers");
+      expect(toggle).toContain("1 working");
+      expect(toggle).toContain("1 idle");
+      expect(toggle).toContain("1 archived");
+      expect(toggle).toContain("1 needs you");
+
+      // a budget change re-renders the lead's card in place
+      sessionStream().emit("state", {
+        session: { id: "sess-1", status: "active", repo: "/w/app", host: "host-1", max_workers: 20, live_workers: 4, manager_state: "idle" },
+        workers: [
+          w("lead", null, "running", { hire_budget: 0, hire_budget_granted: 4 }),
+          w("k1", "lead", "idle"),
+          w("k2", "lead", "idle"),
+          w("k3", "lead", "archived"),
+          w("k4", "lead", "running"),
+          w("peer", null, "idle"),
+        ],
+        directives: [],
+        quota: [],
+      });
+      expect(tree(card("g-roster", "lead"))).toBe("budget 4/4 used, 0 left · sub-workers: 3 live (1 working, 2 idle), 1 archived");
+      expect(doc.querySelector("#g-roster .g-subtree-toggle")?.textContent ?? "").not.toContain("needs you");
     } finally {
       await dom.cleanup();
     }

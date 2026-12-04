@@ -43,7 +43,8 @@ sessions, workers, bus, quota). Mutations stay the explicit ctl and bus commands
                                          --budget N lets the new worker hire N sub-workers of its own
                                          --speed runs a codex worker at a faster codex tier (implies codex)
   ctl say <name> <message>|-             a follow-up to a worker (the manager, or a worker to its sub-workers)
-  ctl peek <name> [--lines N]            the tail of a worker's activity
+  ctl peek [<name>] [--tree] [--lines N] the tail of a worker's activity; --tree: and each of its live sub-workers';
+                                         no name: your whole live team (the manager's: every worker; a worker's: its subtree)
   ctl result <name>                      a worker's newest bus result (summary, artifacts, body), else its last reply
   ctl wait <name...> [--timeout S]       block until they finish (at most 10 minutes)
   ctl stop <name> [--tree]               interrupt a worker's turn (--tree: its sub-workers' too)
@@ -422,7 +423,13 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 		if c.Text, err = text(1); err == nil && c.Text == "" {
 			err = errors.New("say needs a message")
 		}
-	case "ctl peek", "ctl result", "ctl stop":
+	case "ctl peek":
+		c.Verb = verb
+		if len(pos) > 1 {
+			return c, errors.New("peek takes one worker's name, or none for your whole team")
+		}
+		c.Args = pos
+	case "ctl result", "ctl stop":
 		c.Verb = verb
 		if len(pos) != 1 {
 			return c, fmt.Errorf("%s needs one worker's name", verb)

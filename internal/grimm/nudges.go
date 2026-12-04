@@ -263,6 +263,18 @@ func (s *Service) reconcileQuietWorkers(ctx context.Context, tx pgx.Tx, sess Ses
 		if idle < QuietWorkerAfter {
 			continue
 		}
+		// a parent blocked on its sub-workers (in `ctl wait`, say) writes nothing while they work:
+		// it is quiet only once its whole working subtree is
+		below, err := subtreeActiveAt(ctx, tx, sess.ID, q.name)
+		if err != nil {
+			return false, err
+		}
+		if below != nil && below.After(q.active) {
+			q.active = *below
+			if idle = now.Sub(q.active); idle < QuietWorkerAfter {
+				continue
+			}
+		}
 		quietFor := formatWaitDuration(idle)
 		sum := fmt.Sprintf("%s: no new activity for %s", q.name, quietFor)
 		detail := fmt.Sprintf("**%s** has been on its turn for %s with no new activity for %s (no transcript entry or bus post). Look at it (`%[4]s peek %[1]s`), nudge it (`%[4]s say %[1]s`) or stop it if it is stuck, and tell the human if this changes the ETA.",
@@ -279,4 +291,23 @@ func (s *Service) reconcileQuietWorkers(ctx context.Context, tx pgx.Tx, sess Ses
 		changed = true
 	}
 	return changed, nil
+}
+
+// subtreeActiveAt is the latest sign of life (turn start, bus post or transcript entry) among
+// name's working descendants, or nil when none is working.
+func subtreeActiveAt(ctx context.Context, tx pgx.Tx, session, name string) (*time.Time, error) {
+	var at *time.Time
+	err := tx.QueryRow(ctx, `WITH RECURSIVE sub(name, lvl) AS (
+			SELECT name, 1 FROM grimm_workers WHERE session_id = $1 AND parent = $2
+			UNION ALL
+			SELECT w.name, sub.lvl + 1 FROM grimm_workers w JOIN sub ON w.parent = sub.name WHERE w.session_id = $1 AND sub.lvl < 16
+		)
+		SELECT max(greatest(w.turn_at, w.seen_at, last.at, last.received_at))
+		FROM sub JOIN grimm_workers w ON w.session_id = $1 AND w.name = sub.name AND w.status IN ('starting', 'running')
+		LEFT JOIN LATERAL (
+			SELECT e.at, e.received_at FROM transcript_entries e
+			WHERE w.agent_id <> '' AND e.host = w.host AND e.agent_id = w.agent_id
+			ORDER BY e.seq_start DESC LIMIT 1
+		) last ON true`, session, name).Scan(&at)
+	return at, err
 }

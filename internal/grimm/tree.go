@@ -117,12 +117,37 @@ func nearestLiveAncestor(ctx context.Context, tx pgx.Tx, session, name string) (
 // subtreeVerbs are what a worker may do to its own descendants (and the manager to anyone).
 var subtreeVerbs = map[string]bool{"hire": true, "say": true, "stop": true, "archive": true, "wait": true, "peek": true, "result": true}
 
+// readVerbs only read a worker's log or result; observerRoles may use them on any worker of their
+// own session (a reviewer reads the work it reviews), and any worker on itself.
+var readVerbs = map[string]bool{"peek": true, "result": true}
+
+// observerRoles are the review roles, which read their session peers' logs and results.
+var observerRoles = map[string]bool{"reviewer": true, "checker": true, "auditor": true, "verifier": true}
+
 // authorize checks that who may do verb to target. The manager may act on every worker. A worker
 // may hire while it has a hire budget, and say, peek, result, wait, stop and archive only its own
-// descendants. Directives and workflow changes stay the manager's (checked where they run).
+// descendants; it may also peek at and read the result of itself, and a reviewer (observerRoles)
+// those of any worker in its session. Every lookup is within session, so no one reaches another
+// session's workers. Directives and workflow changes stay the manager's (checked where they run).
 func authorize(ctx context.Context, tx pgx.Tx, session string, who Caller, verb, target string) error {
 	if who.Role == "manager" || !subtreeVerbs[verb] {
 		return nil
+	}
+	if verb == "peek" && strings.TrimSpace(target) == "" {
+		return nil // its own team (peekTeam reads only the caller's subtree)
+	}
+	if readVerbs[verb] {
+		if strings.EqualFold(strings.TrimSpace(target), who.Name) {
+			return nil
+		}
+		var role string
+		if err := tx.QueryRow(ctx, `SELECT role FROM grimm_workers WHERE session_id = $1 AND name = $2`, session, who.Name).Scan(&role); err != nil &&
+			!errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if observerRoles[role] {
+			return nil // worker() then finds target in this session only
+		}
 	}
 	if verb == "hire" {
 		me, err := treeWorker(ctx, tx, session, who.Name)
@@ -142,6 +167,9 @@ func authorize(ctx context.Context, tx pgx.Tx, session string, who Caller, verb,
 		return err
 	}
 	if !ok {
+		if readVerbs[verb] {
+			return refuse(403, "you can %s only yourself and your own sub-workers (reviewers: any worker in this session), and %s is not one of them; post to grimm on the bus instead", verb, target)
+		}
 		return refuse(403, "you can %s only your own sub-workers, and %s is not one of them; post to grimm on the bus instead", verb, target)
 	}
 	return nil
