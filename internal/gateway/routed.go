@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/zachlatta/intelligence/internal/gatewayauth"
 )
@@ -28,11 +29,17 @@ func (p *Provider) sessionKey(h http.Header, tokenSession string) string {
 	return truncate(tokenSession, maxSessionKey)
 }
 
+// truncate keeps at most n bytes of s as valid UTF-8 (Postgres text refuses anything else): a cut
+// never splits a character, and invalid bytes are dropped.
 func truncate(s string, n int) string {
-	if len(s) > n {
-		return s[:n]
+	s = strings.ToValidUTF8(s, "")
+	if len(s) <= n {
+		return s
 	}
-	return s
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // rateLimitedStream says whether an error event inside a stream is a rate-limit or overload one.
