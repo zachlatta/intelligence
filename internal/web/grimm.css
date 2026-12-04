@@ -324,8 +324,15 @@
 .g-worked-caret { margin-left: auto; font-size: 11px; color: var(--faint); }
 .g-worked-steps { border-top: 1px solid var(--line); padding: .3rem .4rem; display: flex; flex-direction: column; gap: .15rem; }
 .g-worked-steps .g-tool, .g-worked-steps .g-think { margin-left: 0; max-width: none; }
-.g-md table { border-collapse: collapse; font-size: 13px; display: block; overflow-x: auto; }
-.g-md th, .g-md td { border: 1px solid var(--line); padding: .2rem .45rem; text-align: left; }
+/* A Markdown table scrolls sideways in its own wrapper, inside the message's width: the table keeps
+   readable columns (words whole, a floor and a cap per column) instead of squeezing to the screen. */
+.g-md .g-table-wrap { max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain; margin: .35rem 0; }
+.g-md .g-table-wrap:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+.g-md .g-table-wrap > table { margin: 0; }
+.g-md table { border-collapse: collapse; font-size: 13px; width: max-content; max-width: none; }
+.g-md th, .g-md td { border: 1px solid var(--line); padding: .35rem .6rem; text-align: left; vertical-align: top;
+  overflow-wrap: normal; word-break: normal; min-width: 4.5rem; max-width: 22rem; }
+.g-md th { white-space: nowrap; background: var(--bg-muted); font-weight: 600; }
 .g-md blockquote { border-left: 3px solid var(--line-strong); padding-left: .6rem; color: var(--fg-2); }
 .g-md h2, .g-md h3, .g-md h4, .g-md h5 { font-size: 14px; margin: .6rem 0 .25rem; }
 .g-md.cursor > :last-child::after { content: "▍"; animation: g-pulse 1s steps(2) infinite; color: var(--muted); margin-left: .1rem; }

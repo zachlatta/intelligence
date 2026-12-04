@@ -53,6 +53,22 @@ describe("grimm.js markdown and thread", () => {
     }
   });
 
+  test("markdown tables render inside a horizontal scroll wrapper", async () => {
+    const { dom, L } = loadGrimm();
+    try {
+      const md = L.md as (src: string, names?: string[]) => string;
+      const out = md("Before\n\n| Host | Status | Note |\n| --- | --- | --- |\n| host-a | ok | warm |\n\nAfter");
+      // The table sits alone inside a .g-table-wrap scroller, so a wide table scrolls by itself
+      // and never widens the chat message.
+      expect(out).toMatch(/<div class="g-table-wrap" role="region" aria-label="Table" tabindex="0"><table>[\s\S]*<\/table><\/div>/);
+      expect(out.match(/g-table-wrap/g)?.length).toBe(1);
+      expect(out).toContain("<th>Host</th>");
+      expect(out).toContain("<td>host-a</td>");
+    } finally {
+      await dom.cleanup();
+    }
+  });
+
   test("an empty first thread event does not throw", async () => {
     // Regression: a new session's first SSE thread event has items: null (or omits them).
     const { dom } = loadGrimm(grimmPageHTML({ dataset: { session: "sess-1", capLimit: "100" } }));
