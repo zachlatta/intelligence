@@ -633,19 +633,6 @@ func (s *wsSession) pump(src io.Reader, dst io.Writer, fromClient bool) string {
 			// it to inflate the next; otherwise only text (JSON) is read.
 			keep = compressed || msgOp == wsText
 		}
-		// A small frame goes in one write, header and payload together.
-		out := raw
-		if n := uint64(len(raw)); h.length <= uint64(len(buf))-n {
-			copy(buf, raw)
-			if _, err := io.ReadFull(src, buf[n:n+h.length]); err != nil {
-				return srcGone
-			}
-			out = buf[:n+h.length]
-		}
-		if _, err := dst.Write(out); err != nil {
-			return dstGone
-		}
-		count.Add(int64(len(out)))
 		payloadOf := func(b []byte, off uint64) {
 			if control || !keep || tooBig {
 				return
@@ -662,26 +649,44 @@ func (s *wsSession) pump(src io.Reader, dst io.Writer, fromClient bool) string {
 				}
 			}
 		}
-		if len(out) > len(raw) {
-			payloadOf(out[len(raw):], 0)
-		} else {
-			for off := uint64(0); off < h.length; {
-				n := min(h.length-off, uint64(len(buf)))
-				if _, err := io.ReadFull(src, buf[:n]); err != nil {
-					return srcGone
-				}
-				if _, err := dst.Write(buf[:n]); err != nil {
-					return dstGone
-				}
-				count.Add(int64(n))
-				s.touch()
-				payloadOf(buf[:n], off)
-				off += n
+		// A message is queued for the reader, and its bytes counted, before its last byte goes
+		// out: the other side may answer it at once (the client's next response.create after
+		// the server's response.completed), and the reader must see the two in that order.
+		send := func(b []byte, last bool) bool {
+			if last && !control && h.fin && keep {
+				s.acct.submit(wsMsg{at: s.p.now(), fromClient: fromClient, op: msgOp, compressed: compressed, payload: msg, tooBig: tooBig, mark: mark})
+				msg = nil
 			}
+			count.Add(int64(len(b)))
+			_, err := dst.Write(b)
+			return err == nil
 		}
-		if !control && h.fin && keep {
-			s.acct.submit(wsMsg{at: s.p.now(), fromClient: fromClient, op: msgOp, compressed: compressed, payload: msg, tooBig: tooBig, mark: mark})
-			msg = nil
+		// A small frame goes in one write, header and payload together.
+		if n := uint64(len(raw)); h.length <= uint64(len(buf))-n {
+			copy(buf, raw)
+			if _, err := io.ReadFull(src, buf[n:n+h.length]); err != nil {
+				return srcGone
+			}
+			payloadOf(buf[n:n+h.length], 0)
+			if !send(buf[:n+h.length], true) {
+				return dstGone
+			}
+			continue
+		}
+		if !send(raw, false) {
+			return dstGone
+		}
+		for off := uint64(0); off < h.length; {
+			n := min(h.length-off, uint64(len(buf)))
+			if _, err := io.ReadFull(src, buf[:n]); err != nil {
+				return srcGone
+			}
+			s.touch()
+			payloadOf(buf[:n], off)
+			off += n
+			if !send(buf[:n], off == h.length) {
+				return dstGone
+			}
 		}
 	}
 }

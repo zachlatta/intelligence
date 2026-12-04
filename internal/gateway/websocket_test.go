@@ -755,3 +755,61 @@ func TestWebSocketAccountingBoundaries(t *testing.T) {
 		t.Errorf("second %+v, want the cut response", r)
 	}
 }
+
+// queueWatcher is a relay's destination that notes, at each write, how many messages the
+// accounting reader has queued and how many bytes the session has counted.
+type queueWatcher struct {
+	s      *wsSession
+	writes []int
+	counts []int64
+	n      int64
+}
+
+func (q *queueWatcher) Write(b []byte) (int, error) {
+	q.n += int64(len(b))
+	q.writes = append(q.writes, len(q.s.acct.ch))
+	q.counts = append(q.counts, q.s.down.Load())
+	return len(b), nil
+}
+
+// A message reaches the reader before its last byte reaches the other side, and its bytes are
+// counted by then: the client, once it has the server's response.completed, may send its next
+// response.create at once, and the reader must see the completion first or it records the
+// response as abandoned and gives its usage to the next one.
+func TestWebSocketRelayQueuesAMessageBeforeItsLastByteIsSent(t *testing.T) {
+	t.Parallel()
+	p := &Proxy{Logf: func(string, ...any) {}}
+	s := &wsSession{p: p}
+	s.acct = &wsAccount{p: p, prov: OpenAI(nil), up: &s.up, down: &s.down, ch: make(chan wsMsg, 8), done: make(chan struct{})}
+	small := []byte(`{"type":"response.completed","response":{"usage":{"input_tokens":1}}}`)
+	big := []byte(`{"type":"response.completed","pad":"` + strings.Repeat("x", 100<<10) + `"}`)
+	for _, c := range []struct {
+		name string
+		wire []byte
+	}{
+		{"one small frame", wsFrameBytes(true, false, wsText, small, false)},
+		{"one frame bigger than the relay's buffer", wsFrameBytes(true, false, wsText, big, false)},
+		{"fragmented", wsMessageFrames(wsText, false, big, 40<<10, false)},
+	} {
+		s.down.Store(0)
+		for len(s.acct.ch) > 0 {
+			<-s.acct.ch
+		}
+		q := &queueWatcher{s: s}
+		if end := s.pump(bytes.NewReader(c.wire), q, false); end != "upstream_closed" {
+			t.Fatalf("%s: relay ended %q", c.name, end)
+		}
+		if q.n != int64(len(c.wire)) || len(q.writes) == 0 {
+			t.Fatalf("%s: relayed %d bytes of %d", c.name, q.n, len(c.wire))
+		}
+		if last := q.writes[len(q.writes)-1]; last != 1 {
+			t.Errorf("%s: %d messages queued when the last byte went out, want the message", c.name, last)
+		}
+		if last := q.counts[len(q.counts)-1]; last != int64(len(c.wire)) {
+			t.Errorf("%s: %d bytes counted when the last byte went out, want %d", c.name, last, len(c.wire))
+		}
+		if len(s.acct.ch) != 1 {
+			t.Errorf("%s: %d messages queued, want 1", c.name, len(s.acct.ch))
+		}
+	}
+}
