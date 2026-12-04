@@ -1,0 +1,6 @@
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"text": "tool-ok"}]}}],"usageMetadata": {"promptTokenCount": 11544,"candidatesTokenCount": 3,"totalTokenCount": 11558,"cachedContentTokenCount": 9306,"thoughtsTokenCount": 11},"modelVersion": "gemini-4-neon","responseId": "sygSa6yyMrOv5NoPi-_ZiAo"},"traceId": "ecc4417b00cd27c7","metadata": {}}
+
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"thoughtSignature": "REDACTED","text": ""}]},"finishReason": "STOP"}],"usageMetadata": {"promptTokenCount": 11544,"candidatesTokenCount": 4,"totalTokenCount": 11559,"cachedContentTokenCount": 9306,"thoughtsTokenCount": 11},"modelVersion": "gemini-4-neon","responseId": "sygSa6yyMrOv5NoPi-_ZiAo"},"traceId": "ecc4417b00cd27c7","metadata": {}}
+
+data: {"response": {},"traceId": "ecc4417b00cd27c7","metadata": {"safetySignals": {"introspectionVerdicts": {"results": [{"name": "agent_misalignment_response_generation","label": "agent_misalignment_response","verdict": "NON_VIOLATIVE"}]}}}}
+

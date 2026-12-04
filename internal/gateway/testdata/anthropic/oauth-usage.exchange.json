@@ -1,0 +1,30 @@
+{
+  "method": "GET",
+  "path": "/api/oauth/usage",
+  "request_headers": {
+    "accept": "application/json, text/plain, */*",
+    "accept-encoding": "gzip, compress, deflate, br",
+    "anthropic-beta": "oauth-2025-04-20",
+    "authorization": "Bearer <client's OAuth access token>",
+    "connection": "close",
+    "content-type": "application/json",
+    "user-agent": "claude-cli/2.1.332 (external, cli)"
+  },
+  "status": 200,
+  "response_headers": {
+    "anthropic-organization-id": "<redacted>",
+    "anthropic-workspace-id": "<redacted>",
+    "cf-cache-status": "DYNAMIC",
+    "cf-ray": "<redacted>",
+    "content-encoding": "br",
+    "content-security-policy": "default-src 'none'; frame-ancestors 'none'",
+    "content-type": "application/json",
+    "date": "<redacted>",
+    "request-id": "<redacted>",
+    "server": "cloudflare",
+    "server-timing": "<redacted>",
+    "strict-transport-security": "max-age=31536000; includeSubDomains; preload",
+    "vary": "Accept-Encoding",
+    "x-robots-tag": "none"
+  }
+}
