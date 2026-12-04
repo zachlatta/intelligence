@@ -64,3 +64,6 @@ func hashToken(prefix, tok string) ([]byte, bool) {
 
 // HashGatewayToken is the SHA-256 of a well-formed igt_ token, as derived_credentials keeps it.
 func HashGatewayToken(tok string) ([]byte, bool) { return hashToken(GatewayPrefix, tok) }
+
+// HashRunToken is the SHA-256 of a well-formed irt_ token, as run_credentials keeps it.
+func HashRunToken(tok string) ([]byte, bool) { return hashToken(RunPrefix, tok) }

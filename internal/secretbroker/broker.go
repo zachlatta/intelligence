@@ -1,0 +1,822 @@
+// Package secretbroker is `intelligence secret-broker` (V2): the one process that reads the
+// Vaultwarden broker account and hands catalog secrets to runs, by policy, with an audit row for
+// every mint, fetch, revocation and refusal (secret_events).
+//
+// It runs apart from the server, as its own database role (db.SecretBrokerGroup: it writes only
+// derived_credentials and secret_* tables, and cannot grant itself anything), with its own
+// sealing key (BROKER_SEALING_KEY, never INTELLIGENCE_SECRETS_KEY), and answers only on a local
+// Unix socket that the server and the gateway share. A run receives a secret only when the run
+// requested it (its workflow's or repository's declarations, secret_requests) and a browser session
+// granted it to the run's workflow, repository or account (secret_grants): requested ∩ granted.
+// Approval none delivers at once, per_run waits for one approval per run, per_use for one per
+// delivery; spend secrets are per_use unless the catalog says otherwise.
+//
+// Nothing here logs, and no error carries a value or a token.
+package secretbroker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/zachlatta/intelligence/internal/agenttext"
+	"github.com/zachlatta/intelligence/internal/runcreds"
+	"github.com/zachlatta/intelligence/internal/secretbox"
+)
+
+// Refusals. None carries a value or a token.
+var (
+	ErrUnauthorized = errors.New("run or gateway credential not accepted")
+	ErrBadRequest   = errors.New("bad secret request")
+	ErrNotFound     = errors.New("no such run, session or catalog entry for this account")
+	ErrEngine       = errors.New("the catalog entry's engine is not configured in this broker")
+)
+
+// DeniedError is a refusal by policy: not requested, not granted, denied by Zach, the wrong
+// delivery. Its reason names the secret, never its value.
+type DeniedError struct{ Reason string }
+
+func (e *DeniedError) Error() string { return "secret refused: " + e.Reason }
+
+// PendingError is a delivery waiting for Zach's approval (ApprovalID, per_run or per_use). Ask
+// again, with the approval id, once it is decided.
+type PendingError struct {
+	ApprovalID string
+	Scope      string
+}
+
+func (e *PendingError) Error() string {
+	return "secret waits for approval " + e.ApprovalID + " (" + e.Scope + ")"
+}
+
+// Broker hands catalog secrets to runs. DB connects as the broker's role.
+type Broker struct {
+	DB     *pgxpool.Pool
+	Static Engine         // the static (Vaultwarden) engine; nil: not configured
+	Box    *secretbox.Box // BROKER_SEALING_KEY: seals the broker's upstream roots
+	Now    func() time.Time
+}
+
+func (b *Broker) now() time.Time {
+	now := time.Now
+	if b.Now != nil {
+		now = b.Now
+	}
+	return now().UTC().Truncate(time.Microsecond)
+}
+
+// Owner is what a request is for: one workflow run or one Grimm session.
+type Owner struct {
+	RunID     string `json:"run_id,omitempty"`
+	SessionID string `json:"grimm_session_id,omitempty"`
+}
+
+func (o Owner) ok() bool {
+	return (o.RunID == "") != (o.SessionID == "") && (isUUID(o.RunID) || isUUID(o.SessionID))
+}
+
+// where is the SQL condition (on columns run_id, grimm_session_id) and its two arguments.
+func (o Owner) args() (any, any) {
+	return nullable(o.RunID), nullable(o.SessionID)
+}
+
+func nullable(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+func isUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i, c := range s {
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+type querier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+// principals are what a run's grants can name: its workflow and its repository.
+type principals struct {
+	workflowID string
+	repos      []string
+}
+
+func (b *Broker) principals(ctx context.Context, q querier, account int64, o Owner) (principals, error) {
+	var p principals
+	var repo string
+	var err error
+	if o.RunID != "" {
+		err = q.QueryRow(ctx, `SELECT workflow_id::text, repo FROM workflow_runs WHERE id = $1::uuid AND account_id = $2`,
+			o.RunID, account).Scan(&p.workflowID, &repo)
+	} else {
+		err = q.QueryRow(ctx, `SELECT repo FROM grimm_sessions WHERE id = $1::uuid AND account_id = $2`,
+			o.SessionID, account).Scan(&repo)
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return p, ErrNotFound
+	}
+	p.repos = repoPrincipals(repo)
+	return p, err
+}
+
+// entry is a catalog row: where a value is and its policy, never the value.
+type entry struct {
+	ID, Name, Engine, VaultItemID, Field, DeliveryDefault, Sensitivity string
+	Approval                                                           *string
+	ProxyRule                                                          json.RawMessage
+	MaxLease                                                           time.Duration
+}
+
+// resolved is a catalog entry granted to a run, with how it is delivered and what it waits on.
+type resolved struct {
+	entry
+	grant    grant
+	delivery string
+	approval string
+}
+
+// resolve finds name in the account's catalog and the most specific live grant of it to p.
+// It is a DeniedError when there is no such entry or no grant.
+func (b *Broker) resolve(ctx context.Context, q querier, account int64, p principals, name, requested string) (resolved, error) {
+	var r resolved
+	var rule []byte
+	err := q.QueryRow(ctx, `SELECT id::text, name, engine, vault_item_id, field, delivery_default, sensitivity, approval,
+			proxy_rule, max_lease
+		FROM secret_catalog WHERE account_id = $1 AND name = $2`, account, name).
+		Scan(&r.ID, &r.Name, &r.Engine, &r.VaultItemID, &r.Field, &r.DeliveryDefault, &r.Sensitivity, &r.Approval, &rule, &r.MaxLease)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return r, &DeniedError{Reason: name + " is not in the secret catalog"}
+	}
+	if err != nil {
+		return r, err
+	}
+	r.ProxyRule = rule
+	repos := p.repos
+	if repos == nil {
+		repos = []string{}
+	}
+	rows, err := q.Query(ctx, `SELECT id::text, principal_kind, delivery, approval FROM secret_grants
+		WHERE catalog_id = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $2)
+		  AND (principal_kind = 'account_default'
+		       OR (principal_kind = 'workflow' AND principal = $3)
+		       OR (principal_kind = 'repo' AND principal = ANY ($4)))`,
+		r.ID, b.now(), p.workflowID, repos)
+	if err != nil {
+		return r, err
+	}
+	gs, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (grant, error) {
+		var g grant
+		return g, row.Scan(&g.ID, &g.Kind, &g.Delivery, &g.Approval)
+	})
+	if err != nil {
+		return r, err
+	}
+	g, ok := pickGrant(gs)
+	if !ok {
+		return r, &DeniedError{Reason: name + " is not granted to this run's workflow, repository or account"}
+	}
+	r.grant = g
+	r.delivery = effectiveDelivery(g.Delivery, requested, r.DeliveryDefault)
+	r.approval = effectiveApproval(r.Approval, r.Sensitivity, g.Approval)
+	return r, nil
+}
+
+// Requested is one secret a run asks for, from its workflow's or repository's declarations or
+// the run itself (Source), with the delivery it asks for ("" for the catalog's) and why.
+type Requested struct {
+	Name     string `json:"name"`
+	Delivery string `json:"delivery,omitempty"`
+	Source   string `json:"source"`
+	Why      string `json:"why,omitempty"`
+}
+
+// Decision is what a requested secret comes to for a run.
+type Decision struct {
+	Name string `json:"name"`
+	// Status: granted (delivered on fetch), awaiting_approval (per_run, not yet decided), per_use
+	// (each fetch asks), denied (Zach refused it for this run), ungranted (requested, not granted:
+	// an ask for Zach) or unknown (not in the catalog).
+	Status     string `json:"status"`
+	Delivery   string `json:"delivery,omitempty"`
+	Approval   string `json:"approval,omitempty"`
+	ApprovalID string `json:"approval_id,omitempty"`
+}
+
+const maxRequests = 64
+
+// Evaluate records what a run or session requests and says what each comes to: requested ∩
+// granted, and what each granted one waits on. A per_run grant asks for its approval here, once,
+// so it can be shown with the run's own approval. The caller is the server, at admission.
+func (b *Broker) Evaluate(ctx context.Context, account int64, o Owner, reqs []Requested) ([]Decision, error) {
+	if !o.ok() || len(reqs) > maxRequests {
+		return nil, ErrBadRequest
+	}
+	for _, r := range reqs {
+		if !validName(r.Name) || !slices.Contains([]string{"workflow", "repo", "run"}, r.Source) ||
+			!knownDelivery(r.Delivery) ||
+			len(r.Why) > 500 || agenttext.Validate(r.Why) != nil {
+			return nil, ErrBadRequest
+		}
+	}
+	var out []Decision
+	err := pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
+		p, err := b.principals(ctx, tx, account, o)
+		if err != nil {
+			return err
+		}
+		run, session := o.args()
+		out = out[:0]
+		for _, req := range reqs {
+			if _, err := tx.Exec(ctx, `INSERT INTO secret_requests (account_id, run_id, grimm_session_id, name, delivery, source, why)
+				VALUES ($1, $2, $3, $4, nullif($5, ''), $6, $7) ON CONFLICT DO NOTHING`,
+				account, run, session, req.Name, req.Delivery, req.Source, req.Why); err != nil {
+				return err
+			}
+			d := Decision{Name: req.Name}
+			r, err := b.resolve(ctx, tx, account, p, req.Name, req.Delivery)
+			var denied *DeniedError
+			switch {
+			case errors.As(err, &denied):
+				d.Status = "ungranted"
+				if !b.inCatalog(ctx, tx, account, req.Name) {
+					d.Status = "unknown"
+				}
+				out = append(out, d)
+				continue
+			case err != nil:
+				return err
+			}
+			d.Delivery, d.Approval = r.delivery, r.approval
+			switch r.approval {
+			case "none":
+				d.Status = "granted"
+			case "per_use":
+				d.Status = "per_use"
+			default:
+				id, status, err := b.runApproval(ctx, tx, account, o, r.ID, req.Why, "")
+				if err != nil {
+					return err
+				}
+				d.ApprovalID = id
+				d.Status = map[string]string{"approved": "granted", "pending": "awaiting_approval", "denied": "denied"}[status]
+			}
+			out = append(out, d)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (b *Broker) inCatalog(ctx context.Context, q querier, account int64, name string) bool {
+	var n int
+	_ = q.QueryRow(ctx, `SELECT count(*) FROM secret_catalog WHERE account_id = $1 AND name = $2`, account, name).Scan(&n)
+	return n > 0
+}
+
+// runApproval is the run's per_run approval of catalog entry id: asked (pending) when there is
+// none yet. It returns its id and status.
+func (b *Broker) runApproval(ctx context.Context, q querier, account int64, o Owner, catalogID, why, cost string) (string, string, error) {
+	run, session := o.args()
+	if _, err := q.Exec(ctx, `INSERT INTO secret_approvals (account_id, catalog_id, run_id, grimm_session_id, scope, why, cost_estimate)
+		VALUES ($1, $2, $3, $4, 'per_run', $5, $6) ON CONFLICT DO NOTHING`, account, catalogID, run, session, why, cost); err != nil {
+		return "", "", err
+	}
+	var id, status string
+	err := q.QueryRow(ctx, `SELECT id::text, status FROM secret_approvals
+		WHERE catalog_id = $1 AND run_id IS NOT DISTINCT FROM $2::uuid AND grimm_session_id IS NOT DISTINCT FROM $3::uuid
+		  AND scope = 'per_run'`, catalogID, run, session).Scan(&id, &status)
+	return id, status, err
+}
+
+// root is a live run credential, as the broker reads it (it cannot change one).
+type root struct {
+	ID            string
+	AccountID     int64
+	Owner         Owner
+	Host          string
+	ContainerID   string
+	HardExpiresAt time.Time
+}
+
+// liveRoot reads the run credential where cond holds and checks it is live: not revoked,
+// suspended, past its hard expiry or idle. The server's sweep revokes those; the broker only
+// refuses them.
+func (b *Broker) liveRoot(ctx context.Context, cond string, arg any) (root, error) {
+	var (
+		r                  root
+		idleEnd            time.Time
+		revoked, suspended bool
+	)
+	err := b.DB.QueryRow(ctx, `SELECT id::text, account_id, coalesce(run_id::text, ''), coalesce(grimm_session_id::text, ''),
+			host, container_id, hard_expires_at, coalesce(last_used_at, created_at) + idle_timeout,
+			revoked_at IS NOT NULL, suspended_at IS NOT NULL
+		FROM run_credentials WHERE `+cond, arg).
+		Scan(&r.ID, &r.AccountID, &r.Owner.RunID, &r.Owner.SessionID, &r.Host, &r.ContainerID, &r.HardExpiresAt, &idleEnd, &revoked, &suspended)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return r, ErrUnauthorized
+	}
+	if err != nil {
+		return r, err
+	}
+	now := b.now()
+	if revoked || suspended || !now.Before(r.HardExpiresAt) || !now.Before(idleEnd) {
+		return r, ErrUnauthorized
+	}
+	return r, nil
+}
+
+// FetchRequest is a value request from inside a run's container: the server forwards it from the
+// container's agent.sock with the run credential, and the host and container the host agent
+// vouched for.
+type FetchRequest struct {
+	RunToken     string `json:"run_token"`
+	Host         string `json:"host"`
+	ContainerID  string `json:"container_id"`
+	Name         string `json:"name"`
+	Delivery     string `json:"delivery,omitempty"`    // exec_env or tmpfs_file; "": as granted
+	ApprovalID   string `json:"approval_id,omitempty"` // the per_use approval this fetch uses
+	Why          string `json:"why,omitempty"`
+	CostEstimate string `json:"cost_estimate,omitempty"`
+}
+
+// Lease is one delivered secret: its value, how it is delivered and until when. A proxy lease
+// also carries the catalog's proxy rule, for the gateway.
+type Lease struct {
+	Name         string          `json:"name"`
+	Value        Value           `json:"-"`
+	Delivery     string          `json:"delivery"`
+	CredentialID string          `json:"derived_credential_id"`
+	ExpiresAt    time.Time       `json:"expires_at"`
+	ProxyRule    json.RawMessage `json:"proxy_rule,omitempty"`
+}
+
+// Fetch delivers a granted, requested secret to a run's container by exec env or tmpfs file. A
+// proxy-only secret is refused here: only the gateway receives it (Proxy).
+func (b *Broker) Fetch(ctx context.Context, req FetchRequest) (Lease, error) {
+	hash, ok := runcreds.HashRunToken(req.RunToken)
+	if !ok || req.Host == "" || req.ContainerID == "" {
+		return Lease{}, ErrUnauthorized
+	}
+	if !validName(req.Name) || (req.Delivery != "" && req.Delivery != "exec_env" && req.Delivery != "tmpfs_file") ||
+		(req.ApprovalID != "" && !isUUID(req.ApprovalID)) || len(req.Why) > 500 || len(req.CostEstimate) > 200 ||
+		agenttext.Validate(req.Why+" "+req.CostEstimate) != nil {
+		return Lease{}, ErrBadRequest
+	}
+	rt, err := b.liveRoot(ctx, `token_hash = $1`, hash)
+	if err != nil {
+		return Lease{}, err
+	}
+	if rt.Host != req.Host || rt.ContainerID != req.ContainerID {
+		return Lease{}, ErrUnauthorized
+	}
+	return b.deliver(ctx, rt, req.Name, req.Delivery, false, req.ApprovalID, req.Why, req.CostEstimate)
+}
+
+// ProxyRequest is the gateway's request for a proxy-delivered secret, to inject into a run's
+// request on its secrets/<name> route. Host is the gateway token's source host, as the gateway
+// saw it (tailnet WhoIs).
+type ProxyRequest struct {
+	GatewayToken string `json:"gateway_token"`
+	Host         string `json:"host"`
+	Name         string `json:"name"`
+	ApprovalID   string `json:"approval_id,omitempty"`
+}
+
+// Proxy delivers a proxy secret to the gateway, for the run the gateway token was derived from.
+// The token must allow the secrets route (secrets, or secrets/<name>).
+func (b *Broker) Proxy(ctx context.Context, req ProxyRequest) (Lease, error) {
+	hash, ok := runcreds.HashGatewayToken(req.GatewayToken)
+	if !ok || req.Host == "" {
+		return Lease{}, ErrUnauthorized
+	}
+	if !validName(req.Name) || (req.ApprovalID != "" && !isUUID(req.ApprovalID)) {
+		return Lease{}, ErrBadRequest
+	}
+	var (
+		rootID  *string
+		host    string
+		routes  []string
+		expires *time.Time
+		revoked bool
+	)
+	err := b.DB.QueryRow(ctx, `SELECT run_credential_id::text, host, routes, expires_at, revoked_at IS NOT NULL
+		FROM derived_credentials WHERE token_hash = $1 AND kind = 'gateway'`, hash).
+		Scan(&rootID, &host, &routes, &expires, &revoked)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Lease{}, ErrUnauthorized
+	}
+	if err != nil {
+		return Lease{}, err
+	}
+	if rootID == nil || revoked || host != req.Host || (expires != nil && !b.now().Before(*expires)) {
+		return Lease{}, ErrUnauthorized
+	}
+	rt, err := b.liveRoot(ctx, `id = $1::uuid`, *rootID)
+	if err != nil {
+		return Lease{}, err
+	}
+	if rt.Host != req.Host {
+		return Lease{}, ErrUnauthorized
+	}
+	if !slices.Contains(routes, "secrets") && !slices.Contains(routes, "secrets/"+req.Name) {
+		denied := &DeniedError{Reason: "the gateway token does not allow the secrets/" + req.Name + " route"}
+		_ = b.audit(ctx, b.DB, event{account: rt.AccountID, kind: "deny", root: rt, name: req.Name, delivery: "proxy", detail: denied.Reason})
+		return Lease{}, denied
+	}
+	return b.deliver(ctx, rt, req.Name, "proxy", true, req.ApprovalID, "", "")
+}
+
+// deliver is Fetch's and Proxy's policy and lease: requested ∩ granted, the right delivery, the
+// approval, then the value and its lease row, with mint and fetch events. A refusal is a deny
+// event.
+func (b *Broker) deliver(ctx context.Context, rt root, name, want string, gateway bool, approvalID, why, cost string) (Lease, error) {
+	l, err := b.authorize(ctx, rt, name, want, gateway, approvalID, why, cost)
+	var denied *DeniedError
+	if errors.As(err, &denied) {
+		_ = b.audit(ctx, b.DB, event{account: rt.AccountID, kind: "deny", root: rt, name: name, delivery: want, detail: denied.Reason})
+	}
+	return l, err
+}
+
+func (b *Broker) authorize(ctx context.Context, rt root, name, want string, gateway bool, approvalID, why, cost string) (Lease, error) {
+	p, err := b.principals(ctx, b.DB, rt.AccountID, rt.Owner)
+	if err != nil {
+		return Lease{}, err
+	}
+	run, session := rt.Owner.args()
+	var requested *string
+	err = b.DB.QueryRow(ctx, `SELECT delivery FROM secret_requests
+		WHERE run_id IS NOT DISTINCT FROM $1::uuid AND grimm_session_id IS NOT DISTINCT FROM $2::uuid AND name = $3`,
+		run, session, name).Scan(&requested)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Lease{}, &DeniedError{Reason: name + " was not requested by this run's workflow or repository"}
+	}
+	if err != nil {
+		return Lease{}, err
+	}
+	req := ""
+	if requested != nil {
+		req = *requested
+	}
+	r, err := b.resolve(ctx, b.DB, rt.AccountID, p, name, req)
+	if err != nil {
+		return Lease{}, err
+	}
+	switch {
+	case gateway && r.delivery != "proxy":
+		return Lease{}, &DeniedError{Reason: name + " is granted as " + r.delivery + ", not to the gateway"}
+	case !gateway && r.delivery == "proxy":
+		return Lease{}, &DeniedError{Reason: name + " is proxy only: the gateway injects it, and it never enters the container"}
+	case !gateway && want != "" && want != r.delivery:
+		return Lease{}, &DeniedError{Reason: name + " is granted as " + r.delivery + ", not " + want}
+	}
+	useID := ""
+	switch r.approval {
+	case "per_run":
+		id, status, err := b.runApproval(ctx, b.DB, rt.AccountID, rt.Owner, r.ID, why, cost)
+		if err != nil {
+			return Lease{}, err
+		}
+		switch status {
+		case "pending":
+			return Lease{}, &PendingError{ApprovalID: id, Scope: "per_run"}
+		case "denied":
+			return Lease{}, &DeniedError{Reason: name + " was denied for this run"}
+		}
+	case "per_use":
+		useID, err = b.useApproval(ctx, rt, r.ID, approvalID, name, why, cost)
+		if err != nil {
+			return Lease{}, err
+		}
+	}
+	var eng Engine
+	if r.Engine == "static" {
+		eng = b.Static
+	}
+	if eng == nil {
+		return Lease{}, ErrEngine
+	}
+	val, err := eng.Fetch(ctx, Item{Name: r.Name, VaultItemID: r.VaultItemID, Field: r.Field})
+	if err != nil {
+		return Lease{}, err
+	}
+	l := Lease{Name: r.Name, Value: val, Delivery: r.delivery}
+	if gateway {
+		l.ProxyRule = r.ProxyRule
+	}
+	now := b.now()
+	err = pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
+		if useID != "" {
+			tag, err := tx.Exec(ctx, `UPDATE secret_approvals SET used_at = $2
+				WHERE id = $1::uuid AND status = 'approved' AND scope = 'per_use' AND used_at IS NULL`, useID, now)
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() != 1 {
+				return &DeniedError{Reason: "approval " + useID + " was already used"}
+			}
+		} else {
+			// Once per run: a live lease of the same entry and delivery is delivered again.
+			err := tx.QueryRow(ctx, `SELECT id::text, expires_at FROM derived_credentials
+				WHERE run_credential_id = $1::uuid AND kind = 'vault_secret' AND upstream_ref = $2 AND delivery = $3
+				  AND revoked_at IS NULL AND expires_at > $4
+				ORDER BY minted_at DESC LIMIT 1`, rt.ID, r.ID, r.delivery, now).Scan(&l.CredentialID, &l.ExpiresAt)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+		}
+		if l.CredentialID == "" {
+			l.ExpiresAt = now.Add(r.MaxLease)
+			if rt.HardExpiresAt.Before(l.ExpiresAt) {
+				l.ExpiresAt = rt.HardExpiresAt
+			}
+			if err := tx.QueryRow(ctx, `INSERT INTO derived_credentials
+				(account_id, run_credential_id, kind, host, upstream_ref, delivery, minted_at, expires_at)
+				VALUES ($1, $2::uuid, 'vault_secret', $3, $4, $5, $6, $7) RETURNING id::text`,
+				rt.AccountID, rt.ID, rt.Host, r.ID, r.delivery, now, l.ExpiresAt).Scan(&l.CredentialID); err != nil {
+				return err
+			}
+			detail := r.approval + " approval"
+			if useID != "" {
+				detail += " " + useID
+			}
+			if err := b.audit(ctx, tx, event{account: rt.AccountID, kind: "mint", root: rt, derived: l.CredentialID,
+				name: r.Name, delivery: r.delivery, detail: detail}); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(ctx, `UPDATE derived_credentials SET last_used_at = $2 WHERE id = $1::uuid`, l.CredentialID, now); err != nil {
+			return err
+		}
+		detail := "container"
+		if gateway {
+			detail = "gateway"
+		}
+		return b.audit(ctx, tx, event{account: rt.AccountID, kind: "fetch", root: rt, derived: l.CredentialID,
+			name: r.Name, delivery: r.delivery, detail: detail})
+	})
+	if err != nil {
+		return Lease{}, err
+	}
+	return l, nil
+}
+
+// useApproval finds the per_use approval a delivery of catalog entry id uses: the one named, or
+// any approved and unused; else it asks for one (pending). It returns the approved approval's id.
+func (b *Broker) useApproval(ctx context.Context, rt root, catalogID, approvalID, name, why, cost string) (string, error) {
+	run, session := rt.Owner.args()
+	owner := `catalog_id = $1 AND run_id IS NOT DISTINCT FROM $2::uuid AND grimm_session_id IS NOT DISTINCT FROM $3::uuid AND scope = 'per_use'`
+	if approvalID != "" {
+		var status string
+		var used bool
+		err := b.DB.QueryRow(ctx, `SELECT status, used_at IS NOT NULL FROM secret_approvals WHERE `+owner+` AND id = $4::uuid`,
+			catalogID, run, session, approvalID).Scan(&status, &used)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			return "", &DeniedError{Reason: "no such approval of " + name + " for this run"}
+		case err != nil:
+			return "", err
+		case status == "pending":
+			return "", &PendingError{ApprovalID: approvalID, Scope: "per_use"}
+		case status == "denied":
+			return "", &DeniedError{Reason: name + " was denied (approval " + approvalID + ")"}
+		case used:
+			return "", &DeniedError{Reason: "approval " + approvalID + " was already used"}
+		}
+		return approvalID, nil
+	}
+	var id, status string
+	err := b.DB.QueryRow(ctx, `SELECT id::text, status FROM secret_approvals WHERE `+owner+`
+		AND (status = 'pending' OR (status = 'approved' AND used_at IS NULL))
+		ORDER BY status = 'approved' DESC, requested_at LIMIT 1`, catalogID, run, session).Scan(&id, &status)
+	switch {
+	case err == nil && status == "approved":
+		return id, nil
+	case err == nil:
+		return "", &PendingError{ApprovalID: id, Scope: "per_use"}
+	case !errors.Is(err, pgx.ErrNoRows):
+		return "", err
+	}
+	if _, err := b.DB.Exec(ctx, `INSERT INTO secret_approvals (account_id, catalog_id, run_id, grimm_session_id, scope, why, cost_estimate)
+		VALUES ($1, $2, $3, $4, 'per_use', $5, $6) ON CONFLICT DO NOTHING`, rt.AccountID, catalogID, run, session, why, cost); err != nil {
+		return "", err
+	}
+	if err := b.DB.QueryRow(ctx, `SELECT id::text FROM secret_approvals WHERE `+owner+` AND status = 'pending'`,
+		catalogID, run, session).Scan(&id); err != nil {
+		return "", err
+	}
+	return "", &PendingError{ApprovalID: id, Scope: "per_use"}
+}
+
+// event is one secret_events row: by name and id, never a value.
+type event struct {
+	account                         int64
+	kind                            string
+	root                            root
+	derived, name, delivery, detail string
+}
+
+func (b *Broker) audit(ctx context.Context, q querier, e event) error {
+	_, err := q.Exec(ctx, `INSERT INTO secret_events
+		(account_id, at, kind, run_id, run_credential_id, derived_credential_id, host, container_id, secret_name, delivery, detail)
+		VALUES ($1, $2, $3, nullif($4, '')::uuid, nullif($5, '')::uuid, nullif($6, '')::uuid, $7, $8, $9, $10, $11)`,
+		e.account, b.now(), e.kind, e.root.Owner.RunID, e.root.ID, e.derived, e.root.Host, e.root.ContainerID, e.name, e.delivery, e.detail)
+	return err
+}
+
+// Sweep finishes revocations: every lease of a revoked run credential (the cascade revokes them in
+// the database) and every lease past its expiry gets its revoke_result and a revoke event. A
+// static secret delivered into a container (exec_env, tmpfs_file) cannot be recalled: it is
+// exposed, with an expose event, for the rotation report. One the gateway held is ok. It returns
+// how many leases it finished.
+func (b *Broker) Sweep(ctx context.Context) (int, error) {
+	now := b.now()
+	// Leases past their expiry, or of a root revoked while they were minted.
+	if _, err := b.DB.Exec(ctx, `UPDATE derived_credentials SET revoked_at = $1
+		WHERE kind = 'vault_secret' AND revoked_at IS NULL AND expires_at <= $1`, now); err != nil {
+		return 0, err
+	}
+	if _, err := b.DB.Exec(ctx, `UPDATE derived_credentials d SET revoked_at = rc.revoked_at
+		FROM run_credentials rc
+		WHERE rc.id = d.run_credential_id AND rc.revoked_at IS NOT NULL
+		  AND d.kind = 'vault_secret' AND d.revoked_at IS NULL`); err != nil {
+		return 0, err
+	}
+	rows, err := b.DB.Query(ctx, `SELECT d.id::text, d.account_id, d.delivery, rc.id::text,
+			coalesce(rc.run_id::text, ''), coalesce(rc.grimm_session_id::text, ''), rc.host, rc.container_id,
+			coalesce(c.name, ''), coalesce(rc.revoke_reason, '')
+		FROM derived_credentials d
+		JOIN run_credentials rc ON rc.id = d.run_credential_id
+		LEFT JOIN secret_catalog c ON c.id::text = d.upstream_ref
+		WHERE d.kind = 'vault_secret' AND d.revoked_at IS NOT NULL AND d.revoke_result = ''
+		ORDER BY d.revoked_at LIMIT 500`)
+	if err != nil {
+		return 0, err
+	}
+	type done struct {
+		id       string
+		account  int64
+		delivery string
+		root     root
+		name     string
+		reason   string
+	}
+	todo, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (done, error) {
+		var d done
+		return d, row.Scan(&d.id, &d.account, &d.delivery, &d.root.ID, &d.root.Owner.RunID, &d.root.Owner.SessionID,
+			&d.root.Host, &d.root.ContainerID, &d.name, &d.reason)
+	})
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, d := range todo {
+		result := "ok"
+		if d.delivery == "exec_env" || d.delivery == "tmpfs_file" {
+			result = "exposed"
+		}
+		detail := "lease expired"
+		if d.reason != "" {
+			detail = "run credential revoked: " + d.reason
+		}
+		err := pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
+			tag, err := tx.Exec(ctx, `UPDATE derived_credentials SET revoke_result = $2 WHERE id = $1::uuid AND revoke_result = ''`, d.id, result)
+			if err != nil || tag.RowsAffected() == 0 {
+				return err
+			}
+			n++
+			ev := event{account: d.account, kind: "revoke", root: d.root, derived: d.id, name: d.name, delivery: d.delivery, detail: detail}
+			if err := b.audit(ctx, tx, ev); err != nil {
+				return err
+			}
+			if result == "exposed" {
+				ev.kind, ev.detail = "expose", "static value was in the container ("+d.delivery+"): rotate it if the run is suspect"
+				return b.audit(ctx, tx, ev)
+			}
+			return nil
+		})
+		if err != nil {
+			return n, err
+		}
+	}
+	return n, nil
+}
+
+// Run sweeps when a run credential is revoked (LISTEN run_credential_revoked) and every interval
+// (default 30 seconds) until ctx ends. logf gets errors (nil: dropped); they never carry a value.
+func (b *Broker) Run(ctx context.Context, every time.Duration, logf func(format string, args ...any)) {
+	if every <= 0 {
+		every = 30 * time.Second
+	}
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	for ctx.Err() == nil {
+		if err := b.listen(ctx, every); err != nil && ctx.Err() == nil {
+			logf("secret broker: revocation listener: %v", err)
+			select {
+			case <-ctx.Done():
+			case <-time.After(every):
+			}
+		}
+		if _, err := b.Sweep(ctx); err != nil && ctx.Err() == nil {
+			logf("secret broker: sweep: %v", err)
+		}
+	}
+}
+
+func (b *Broker) listen(ctx context.Context, every time.Duration) error {
+	conn, err := b.DB.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, "LISTEN run_credential_revoked"); err != nil {
+		return err
+	}
+	defer func() { _, _ = conn.Exec(context.WithoutCancel(ctx), "UNLISTEN run_credential_revoked") }()
+	for ctx.Err() == nil {
+		if _, err := b.Sweep(ctx); err != nil {
+			return err
+		}
+		wait, cancel := context.WithTimeout(ctx, every)
+		_, err := conn.Conn().WaitForNotification(wait)
+		cancel()
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// rootAAD binds a sealed root to its account and name, so a ciphertext copied to another row
+// does not open.
+func rootAAD(account int64, name string) string {
+	return "secret_broker_roots:" + strconv.FormatInt(account, 10) + ":" + name
+}
+
+// PutRoot seals an upstream root credential (a GitHub App key, a PDW issuer token) with
+// BROKER_SEALING_KEY and stores it as the account's name.
+func (b *Broker) PutRoot(ctx context.Context, account int64, name string, value []byte) error {
+	if b.Box == nil || len(value) == 0 || !rootNameRE.MatchString(name) {
+		return ErrBadRequest
+	}
+	sealed, err := b.Box.Seal(value, rootAAD(account, name))
+	if err != nil {
+		return err
+	}
+	_, err = b.DB.Exec(ctx, `INSERT INTO secret_broker_roots (account_id, name, sealed, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $4)
+		ON CONFLICT (account_id, name) DO UPDATE SET sealed = excluded.sealed, updated_at = excluded.updated_at`,
+		account, name, sealed, b.now())
+	return err
+}
+
+// Root opens the account's sealed root name. It fails, without saying why, when the key is not
+// the one that sealed it or the row was copied from another account or name.
+func (b *Broker) Root(ctx context.Context, account int64, name string) (Value, error) {
+	if b.Box == nil {
+		return Value{}, ErrBadRequest
+	}
+	var sealed []byte
+	err := b.DB.QueryRow(ctx, `SELECT sealed FROM secret_broker_roots WHERE account_id = $1 AND name = $2`, account, name).Scan(&sealed)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Value{}, ErrNotFound
+	}
+	if err != nil {
+		return Value{}, err
+	}
+	plain, err := b.Box.Open(sealed, rootAAD(account, name))
+	if err != nil {
+		return Value{}, fmt.Errorf("root %s: cannot open it with BROKER_SEALING_KEY", name)
+	}
+	return Value{s: string(plain)}, nil
+}
