@@ -63,7 +63,7 @@ func gzipped(t *testing.T, b []byte) []byte {
 
 // tapAll feeds body to a tap in small chunks, as a stream arrives, and returns what it parsed.
 func tapAll(p *Provider, contentType, encoding string, body []byte, chunk int) (Usage, bool) {
-	tp := newTap(p.newParser(), contentType, encoding)
+	tp := newTap(p.newParser(), contentType, encoding, nil)
 	for len(body) > 0 {
 		n := min(chunk, len(body))
 		tp.Write(body[:n])

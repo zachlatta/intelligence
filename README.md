@@ -30,7 +30,8 @@ One binary, thirteen commands:
   The host client reads it over a Unix socket.
 - `intelligence gateway [-http-addr :8443] [-proxy-addr :3128] [-drain-timeout 45m]`: the agent
   API gateway, its own Coolify resource from the same image (Deploy, below): `/healthz`, the
-  Anthropic reverse proxy at `/anthropic/*` (Agent API gateway, below), and a drain on SIGTERM.
+  Anthropic and OpenAI (Codex) reverse proxies at `/anthropic/*` and `/openai/*` (Agent API gateway,
+  below), and a drain on SIGTERM.
 - `intelligence workflow`: what a workflow run's agents run on their host to move the run
   (Workflows, below). It reaches the server with the host's key.
 - `intelligence grimm ctl|bus`: what a Grimm session's manager and workers run on their host to hire,
@@ -386,6 +387,20 @@ each CLI behaves behind it.
   `POST /v1/messages`, `POST /v1/messages/count_tokens`, `GET /api/oauth/usage` and
   `GET /api/oauth/profile` are forwarded, to `api.anthropic.com`, matched exactly as sent; any other
   path or method is refused with 403. An unknown prefix is 404.
+- **OpenAI / Codex (base-URL mode).** Codex runs with a custom `model_provider` in
+  `~/.codex/config.toml` (no `auth.json`): `base_url = "<gateway>/openai/backend-api/codex"`,
+  `wire_api = "responses"` and `env_key` naming the variable that holds the run's `igt_` token,
+  which Codex sends as its bearer. `supports_websockets` stays unset (off). Only
+  `POST /backend-api/codex/responses`, `POST /backend-api/codex/responses/compact` and
+  `GET /backend-api/codex/models` are forwarded, to `chatgpt.com`; anything else is 403. The
+  gateway injects the login's ChatGPT access token and sets `chatgpt-account-id` from the broker's
+  credential; a client's `chatgpt-account-id` is always dropped, so a run cannot choose the account.
+  Codex's `originator`, `version`, `session-id`, `thread-id`, `x-codex-turn-state` and other headers
+  pass through. `Accept-Encoding` is narrowed to what the usage tap reads (Codex offers `zstd`). A
+  stream ends at `response.completed` (or `response.incomplete` / `response.failed`): the gateway
+  closes it to the client then, as Codex streams were seen held open after it.
+- **No WebSockets yet.** A request asking to upgrade is refused with 403 on every provider until the
+  frame relay lands; Codex then uses SSE.
 - **Who may call.** The token is checked with `gatewayauth` against the tailnet host the request
   came from: tailscaled's local API WhoIs of the caller's address, which must name the token's
   host. Behind `tailscale serve` the connection comes from loopback, so the caller is the last
@@ -398,7 +413,8 @@ each CLI behaves behind it.
 - **Credentials.** Every client credential and forwarding header (`Authorization`, `x-api-key`,
   `Proxy-Authorization`, `Cookie`, `Forwarded`, `X-Forwarded-*`, `X-Real-Ip`, `Tailscale-*`) is
   stripped, and the account's broker login's access token is injected as the bearer, with
-  `anthropic-beta: oauth-2025-04-20` merged in if missing. The gateway reads the token from the
+  `anthropic-beta: oauth-2025-04-20` merged in if missing (Anthropic) or `chatgpt-account-id` set
+  (Codex). The gateway reads the token from the
   login's sealed `broker_provider_logins` row (`INTELLIGENCE_SECRETS_KEY`) and caches it only while
   its `LISTEN broker_login_refreshed` connection is up; the broker in the server is still the only
   refresher. For now the login is the account's enabled one with the longest-lived token; with
@@ -407,10 +423,17 @@ each CLI behaves behind it.
   response streams back as it comes (each chunk flushed) with its status, headers and encoding,
   but no `Set-Cookie`. An upstream that sends nothing for 10 minutes is cut.
 - **Accounting.** A tap reads a copy of each response (gzip or deflate decoded; SSE or JSON) for
-  the model and usage: `message_start` and `message_delta` give input, cache write and read,
-  output and thinking tokens. It never holds the stream: past 4 MiB behind, it gives up on the
-  parse. Each request becomes a `gateway_requests` row (refusals of a verified token too), and the
-  `anthropic-ratelimit-unified-*` headers become the login's `gateway_login_state`. Rows are written
+  the model and usage: Anthropic's `message_start` and `message_delta` give input, cache write and
+  read, output and thinking tokens; Codex's `response.completed` gives `input_tokens` (of which
+  `cached_tokens` and `cache_write_tokens`; the row's `input_tokens` is the rest, so the three add
+  up to the provider's input and each is priced once), `output_tokens` and `reasoning_tokens`. It
+  never holds the stream: past 4 MiB behind, it gives up on the parse. Each request becomes a
+  `gateway_requests` row (refusals of a verified token too), and the quota headers
+  (`anthropic-ratelimit-unified-*`, or Codex's `x-codex-*` but the opaque `x-codex-turn-state`)
+  become the login's `gateway_login_state`. Codex's primary and secondary windows
+  (`x-codex-*-used-percent`, `-window-minutes`, `-reset-at`) also become `usage_readings` with
+  `source = 'gateway'`, as runs like hosts' readings, on the plan login hosts name it by (made if
+  no host reads it, and then readable by the account that holds the broker login). Rows are written
   in batches every second; while the database is unreachable they wait in a spool file on local
   disk (`-spool-dir`, bounded by `-spool-max-bytes`; past it, new records are dropped and logged)
   and are replayed once it is back, by this process or the next. A row the database refuses on
@@ -1048,7 +1071,9 @@ reading. The same login read from several hosts is one login. Windows are `7d`, 
 (`fable/7d`); reset times are rounded to the minute, as providers jitter them.
 
 `usage_readings` keeps the history as runs: a row is one window holding one value from
-`first_observed` to `last_observed`, and a new row starts only when the value or reset changes. A
+`first_observed` to `last_observed`, and a new row starts only when the value or reset changes.
+`source` says who read it: `host` (a host's meter) or `gateway` (quota headers the agent API
+gateway relayed). A
 reading older than the newest is ignored (another host's older cswap cache), and a window still at
 0% whose reset keeps moving (not started) stays one run. `usage_active` records which login each
 host's tool used, and when (cswap switches Claude logins).

@@ -124,7 +124,7 @@ func (l *Logins) read(ctx context.Context, account int64, provider string, now t
 	if c.AccessToken == "" {
 		return Upstream{}, time.Time{}, fmt.Errorf("broker login %s holds no access token", id)
 	}
-	return Upstream{LoginID: id, AccessToken: c.AccessToken}, expires, nil
+	return Upstream{LoginID: id, AccessToken: c.AccessToken, AccountID: c.AccountID}, expires, nil
 }
 
 // Listening reports whether login changes are arriving, so cached tokens are in use.

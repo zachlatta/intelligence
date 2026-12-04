@@ -2,7 +2,7 @@
 // beside the server (deploy/gateway): the one place agents' model API traffic leaves from.
 //
 // Its HTTP port serves /healthz and the provider reverse proxies (Proxy): /anthropic/* for Claude
-// Code today. Each request carries a run's igt_ gateway token, checked by gatewayauth against the
+// Code and /openai/* for Codex. Each request carries a run's igt_ gateway token, checked by gatewayauth against the
 // tailnet host it came from; the gateway swaps it for the broker login's access token, read from
 // its sealed row (Logins), streams the response back as it comes, and records usage in
 // gateway_requests (Recorder). The proxy port accepts and at once closes connections until the
@@ -166,7 +166,7 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 	logins := &Logins{DB: pool, Box: box}
 	recorder := &Recorder{Store: &DBStore{DB: pool}, SpoolDir: c.SpoolDir, SpoolMax: c.SpoolMax}
 	c.Routes = &Proxy{
-		Providers:                  []*Provider{Anthropic(nil)},
+		Providers:                  []*Provider{Anthropic(nil), OpenAI(nil)},
 		Verifier:                   verifier,
 		WhoIs:                      &TailscaleWhoIs{Socket: c.TailscaleSocket},
 		Logins:                     logins,

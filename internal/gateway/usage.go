@@ -50,10 +50,35 @@ type tap struct {
 	u       Usage
 }
 
-// newTap starts parsing a response of contentType, encoded with contentEncoding.
-func newTap(p usageParser, contentType, contentEncoding string) *tap {
+// completer is a parser that knows when a stream's final event has come.
+type completer interface {
+	complete() bool
+}
+
+// watched calls onComplete, once, after the event that completes the stream.
+type watched struct {
+	usageParser
+	onComplete func()
+	called     bool
+}
+
+func (w *watched) event(name string, data []byte) {
+	w.usageParser.event(name, data)
+	if c, ok := w.usageParser.(completer); ok && !w.called && c.complete() {
+		w.called = true
+		w.onComplete()
+	}
+}
+
+// newTap starts parsing a response of contentType, encoded with contentEncoding. onComplete, if
+// not nil, is called (from the parser's goroutine) once a parser that is a completer has read the
+// stream's final event.
+func newTap(p usageParser, contentType, contentEncoding string, onComplete func()) *tap {
 	t := &tap{done: make(chan struct{})}
 	t.more = sync.NewCond(&t.mu)
+	if onComplete != nil {
+		p = &watched{usageParser: p, onComplete: onComplete}
+	}
 	go t.run(p, contentType, contentEncoding)
 	return t
 }
