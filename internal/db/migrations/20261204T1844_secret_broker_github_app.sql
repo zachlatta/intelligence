@@ -23,12 +23,12 @@ COMMENT ON COLUMN workflow_runs.repo_url IS
 -- A catalog entry can name a GitHub repository instead of a vault item: granting it lets a run
 -- reach that repository with read tokens (and land tokens under its land lease).
 ALTER TABLE secret_catalog DROP CONSTRAINT secret_catalog_engine_check;
-ALTER TABLE secret_catalog ADD CONSTRAINT secret_catalog_engine_check CHECK (engine IN ('static', 'github_app'));
+ALTER TABLE secret_catalog ADD CONSTRAINT secret_catalog_engine_check CHECK (engine IN ('static', 'pdw', 'github_app'));
 ALTER TABLE secret_catalog ADD CONSTRAINT secret_catalog_github_repo CHECK (engine <> 'github_app' OR (
     name ~ '^github\.com/[a-z0-9-]{1,39}/[a-z0-9._-]{1,100}$' AND vault_item_id = ''));
 
 COMMENT ON COLUMN secret_catalog.engine IS
-    'static: a Vaultwarden item; github_app: the GitHub repository the entry is named after (github.com/<owner>/<repo>), reached with installation tokens';
+    'static: a Vaultwarden item; pdw: a per-run PDW child token minted by the broker, only through the gateway''s /pdw/ route; github_app: the GitHub repository the entry is named after (github.com/<owner>/<repo>), reached with installation tokens';
 
 -- The per-repository land lease. At most one live (unreleased) lease per repository; one past its
 -- expires_at is over even before it is released.

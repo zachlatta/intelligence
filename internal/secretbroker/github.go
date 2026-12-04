@@ -352,7 +352,11 @@ func (b *Broker) GitHubProxy(ctx context.Context, req GitHubProxyRequest) (GitHu
 	if !ok || (req.Profile != "read" && req.Profile != "land") {
 		return GitHubToken{}, ErrBadRequest
 	}
-	rt, routes, err := b.gatewayRoot(ctx, req.GatewayToken, req.Host)
+	hash, ok := runcreds.HashGatewayToken(req.GatewayToken)
+	if !ok || req.Host == "" {
+		return GitHubToken{}, ErrUnauthorized
+	}
+	rt, routes, err := b.gatewayRoot(ctx, hash, req.Host)
 	if err != nil {
 		return GitHubToken{}, err
 	}

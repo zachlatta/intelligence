@@ -44,7 +44,7 @@ var ErrConflict = errors.New("already exists")
 // CatalogEntry is a catalog row as a browser writes it: metadata, never a value.
 type CatalogEntry struct {
 	Name            string          `json:"name"`
-	Engine          string          `json:"engine"` // "": static (a vault item); github_app: the repository it is named after
+	Engine          string          `json:"engine"` // "": static (a Vaultwarden item); pdw: per-run PDW child tokens; github_app: the repository it is named after
 	VaultItemID     string          `json:"vault_item_id"`
 	Field           string          `json:"field"`             // "": password
 	Kind            string          `json:"kind"`              // "": static_api_key
@@ -71,6 +71,8 @@ var (
 	kinds         = []string{"static_api_key", "password", "ssh_key", "db_dsn", "oauth_client", "other"}
 	sensitivities = []string{"low", "high", "spend"}
 	approvals     = []string{"none", "per_run", "per_use"}
+	engines       = []string{"static", "pdw", "github_app"}
+	accesses      = []string{"read", "write"}
 	httpMethods   = []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
 )
 
@@ -89,13 +91,6 @@ func (e *CatalogEntry) clean() error {
 		}
 	}
 	def(&e.Engine, "static")
-	switch e.Engine {
-	case "github_app":
-		return e.cleanGitHub()
-	case "static":
-	default:
-		return &InputError{Msg: "engine: static or github_app"}
-	}
 	def(&e.Field, "password")
 	def(&e.Kind, "static_api_key")
 	def(&e.DeliveryDefault, "proxy")
@@ -104,6 +99,12 @@ func (e *CatalogEntry) clean() error {
 	switch {
 	case !nameRE.MatchString(e.Name):
 		return &InputError{Msg: "name: letters, digits and . _ / -, up to 128, like acme/APIFY_TOKEN"}
+	case !slices.Contains(engines, e.Engine):
+		return &InputError{Msg: "engine: static (a Vaultwarden item), pdw (per-run PDW tokens) or github_app (a GitHub repository)"}
+	case e.Engine == "pdw":
+		return e.cleanPDW()
+	case e.Engine == "github_app":
+		return e.cleanGitHub()
 	case e.VaultItemID == "" || len(e.VaultItemID) > 128:
 		return &InputError{Msg: "vault_item_id: the Vaultwarden item's id"}
 	case len(e.Field) > 128:
@@ -200,6 +201,38 @@ func (e *CatalogEntry) cleanGitHub() error {
 	return nil
 }
 
+// cleanPDW checks a pdw engine entry: no vault item and no proxy rule (the gateway's /pdw/ route
+// is its rule), delivered only by proxy, and an approval the engine can honour (none or per_run:
+// one child token serves many requests, so per_use, and spend's default of it, cannot apply).
+func (e *CatalogEntry) cleanPDW() error {
+	switch {
+	case e.VaultItemID != "":
+		return &InputError{Msg: "vault_item_id: a pdw entry has none; the broker mints a PDW token per run"}
+	case e.DeliveryDefault != "proxy":
+		return &InputError{Msg: "delivery_default: a pdw entry is delivered only by proxy (the gateway's /pdw/ route)"}
+	case len(bytes.TrimSpace(e.ProxyRule)) != 0 && string(bytes.TrimSpace(e.ProxyRule)) != "null":
+		return &InputError{Msg: "proxy_rule: a pdw entry has none; the gateway's /pdw/ route is its rule"}
+	case !slices.Contains(sensitivities, e.Sensitivity) || e.Sensitivity == "spend":
+		return &InputError{Msg: "sensitivity: low or high for a pdw entry"}
+	case e.Approval != "" && e.Approval != "none" && e.Approval != "per_run":
+		return &InputError{Msg: "approval: none or per_run for a pdw entry (or empty: by sensitivity)"}
+	case e.MaxLeaseSeconds < 0 || e.MaxLeaseSeconds > 24*3600:
+		return &InputError{Msg: "max_lease_seconds: up to 86400 (24 hours)"}
+	case len(e.Notes) > 2000 || len(e.Field) > 128 || !slices.Contains(kinds, e.Kind):
+		return &InputError{Msg: "notes: up to 2000 characters; field up to 128; kind one of " + strings.Join(kinds, ", ")}
+	}
+	for _, f := range []struct{ name, v string }{{"name", e.Name}, {"field", e.Field}, {"notes", e.Notes}} {
+		if err := noCredential(f.name, f.v); err != nil {
+			return err
+		}
+	}
+	if e.MaxLeaseSeconds == 0 {
+		e.MaxLeaseSeconds = 8 * 3600
+	}
+	e.ProxyRule = nil
+	return nil
+}
+
 func isUnique(err error) bool {
 	var pg *pgconn.PgError
 	return errors.As(err, &pg) && pg.Code == "23505"
@@ -268,6 +301,7 @@ type GrantSpec struct {
 	Principal     string     `json:"principal"`      // a workflow id, a repository (directory or name); "" for account_default
 	Delivery      string     `json:"delivery"`
 	Approval      string     `json:"approval"`
+	Access        string     `json:"access"` // a minting engine's (pdw): read refuses writes; "": as the engine allows
 	ExpiresAt     *time.Time `json:"expires_at"`
 }
 
@@ -289,6 +323,8 @@ func (a *Admin) Grant(ctx context.Context, account int64, by string, g GrantSpec
 		return "", &InputError{Msg: "delivery: proxy, exec_env or tmpfs_file (or empty)"}
 	case g.Approval != "" && !slices.Contains(approvals, g.Approval):
 		return "", &InputError{Msg: "approval: none, per_run or per_use (or empty: the catalog's)"}
+	case g.Access != "" && !slices.Contains(accesses, g.Access):
+		return "", &InputError{Msg: "access: read or write (or empty: as the engine allows)"}
 	case g.ExpiresAt != nil && !g.ExpiresAt.After(a.now()):
 		return "", &InputError{Msg: "expires_at: in the future"}
 	}
@@ -297,10 +333,11 @@ func (a *Admin) Grant(ctx context.Context, account int64, by string, g GrantSpec
 	}
 	var id string
 	err := a.DB.QueryRow(ctx, `INSERT INTO secret_grants (account_id, catalog_id, principal_kind, principal, delivery, approval,
-			expires_at, granted_by, granted_at)
-		SELECT $1, c.id, $3, $4, $5, $6, $7, $8, $9 FROM secret_catalog c WHERE c.account_id = $1 AND c.name = $2
+			expires_at, granted_by, granted_at, access)
+		SELECT $1, c.id, $3, $4, $5, $6, $7, $8, $9, $10 FROM secret_catalog c WHERE c.account_id = $1 AND c.name = $2
 		RETURNING id::text`,
-		account, g.Catalog, g.PrincipalKind, g.Principal, nullable(g.Delivery), nullable(g.Approval), g.ExpiresAt, by, a.now()).Scan(&id)
+		account, g.Catalog, g.PrincipalKind, g.Principal, nullable(g.Delivery), nullable(g.Approval), g.ExpiresAt, by, a.now(),
+		nullable(g.Access)).Scan(&id)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return "", ErrNotFound

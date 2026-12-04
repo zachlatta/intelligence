@@ -31,7 +31,7 @@ type fakeGitHub struct {
 	mu        sync.Mutex
 	installed map[string]int64            // owner → installation id
 	tokens    map[string]*fakeGitHubToken // token → what it may do
-	mints     []fakeMint
+	mints     []fakeGitHubMint
 	deletes   int
 	extra     map[string]string // permissions added to every token minted (a GitHub that gives more)
 	failNext  int               // DELETE /installation/token fails this many times with 502
@@ -46,7 +46,7 @@ type fakeGitHubToken struct {
 	revoked      bool
 }
 
-type fakeMint struct {
+type fakeGitHubMint struct {
 	Installation int64
 	Repositories []string
 	Permissions  map[string]string
@@ -80,10 +80,10 @@ func (g *fakeGitHub) app(t *testing.T) *GitHubApp {
 	return a
 }
 
-func (g *fakeGitHub) state() (mints []fakeMint, deletes, lookups int) {
+func (g *fakeGitHub) state() (mints []fakeGitHubMint, deletes, lookups int) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return append([]fakeMint(nil), g.mints...), g.deletes, g.lookups
+	return append([]fakeGitHubMint(nil), g.mints...), g.deletes, g.lookups
 }
 
 func (g *fakeGitHub) revoked(token string) bool {
@@ -186,7 +186,7 @@ func (g *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 		token := "ghs_" + hex.EncodeToString(b)
 		exp := g.now().Add(time.Hour).Truncate(time.Second)
 		g.tokens[token] = &fakeGitHubToken{installation: id, repos: in.Repositories, permissions: perms, expiresAt: exp}
-		g.mints = append(g.mints, fakeMint{Installation: id, Repositories: in.Repositories, Permissions: in.Permissions, Token: token})
+		g.mints = append(g.mints, fakeGitHubMint{Installation: id, Repositories: in.Repositories, Permissions: in.Permissions, Token: token})
 		var repos []map[string]string
 		for _, name := range in.Repositories {
 			repos = append(repos, map[string]string{"name": name, "full_name": "acme/" + name})

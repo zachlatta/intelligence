@@ -62,6 +62,7 @@ type Broker struct {
 	DB     *pgxpool.Pool
 	Static Engine         // the static (Vaultwarden) engine; nil: not configured
 	GitHub *GitHubApp     // the github_app engine; nil: not configured
+	PDW    *PDWEngine     // the pdw engine (per-run PDW child tokens); nil: not configured
 	Box    *secretbox.Box // BROKER_SEALING_KEY: seals the broker's upstream roots
 	Now    func() time.Time
 }
@@ -185,7 +186,7 @@ func (b *Broker) resolve(ctx context.Context, q querier, account int64, p princi
 	if repos == nil {
 		repos = []string{}
 	}
-	rows, err := q.Query(ctx, `SELECT id::text, principal_kind, delivery, approval FROM secret_grants
+	rows, err := q.Query(ctx, `SELECT id::text, principal_kind, delivery, approval, access FROM secret_grants
 		WHERE catalog_id = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $2)
 		  AND (principal_kind = 'account_default'
 		       OR (principal_kind = 'workflow' AND principal = $3)
@@ -196,7 +197,7 @@ func (b *Broker) resolve(ctx context.Context, q querier, account int64, p princi
 	}
 	gs, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (grant, error) {
 		var g grant
-		return g, row.Scan(&g.ID, &g.Kind, &g.Delivery, &g.Approval)
+		return g, row.Scan(&g.ID, &g.Kind, &g.Delivery, &g.Approval, &g.Access)
 	})
 	if err != nil {
 		return r, err
@@ -218,6 +219,9 @@ type Requested struct {
 	Delivery string `json:"delivery,omitempty"`
 	Source   string `json:"source"`
 	Why      string `json:"why,omitempty"`
+	// Access narrows a minting engine's credential: read (a workflow that declares pdw: read)
+	// refuses writes. "": as granted.
+	Access string `json:"access,omitempty"`
 }
 
 // Decision is what a requested secret comes to for a run.
@@ -230,6 +234,7 @@ type Decision struct {
 	Delivery   string `json:"delivery,omitempty"`
 	Approval   string `json:"approval,omitempty"`
 	ApprovalID string `json:"approval_id,omitempty"`
+	Access     string `json:"access,omitempty"` // a pdw entry's: read or write
 }
 
 const maxRequests = 64
@@ -243,7 +248,7 @@ func (b *Broker) Evaluate(ctx context.Context, account int64, o Owner, reqs []Re
 	}
 	for _, r := range reqs {
 		if !validName(r.Name) || !slices.Contains([]string{"workflow", "repo", "run"}, r.Source) ||
-			!knownDelivery(r.Delivery) ||
+			!knownDelivery(r.Delivery) || (r.Access != "" && r.Access != "read" && r.Access != "write") ||
 			len(r.Why) > 500 || agenttext.Validate(r.Why) != nil {
 			return nil, ErrBadRequest
 		}
@@ -257,9 +262,9 @@ func (b *Broker) Evaluate(ctx context.Context, account int64, o Owner, reqs []Re
 		run, session := o.args()
 		out = out[:0]
 		for _, req := range reqs {
-			if _, err := tx.Exec(ctx, `INSERT INTO secret_requests (account_id, run_id, grimm_session_id, name, delivery, source, why)
-				VALUES ($1, $2, $3, $4, nullif($5, ''), $6, $7) ON CONFLICT DO NOTHING`,
-				account, run, session, req.Name, req.Delivery, req.Source, req.Why); err != nil {
+			if _, err := tx.Exec(ctx, `INSERT INTO secret_requests (account_id, run_id, grimm_session_id, name, delivery, source, why, access)
+				VALUES ($1, $2, $3, $4, nullif($5, ''), $6, $7, nullif($8, '')) ON CONFLICT DO NOTHING`,
+				account, run, session, req.Name, req.Delivery, req.Source, req.Why, req.Access); err != nil {
 				return err
 			}
 			d := Decision{Name: req.Name}
@@ -277,6 +282,15 @@ func (b *Broker) Evaluate(ctx context.Context, account int64, o Owner, reqs []Re
 				return err
 			}
 			d.Delivery, d.Approval = r.delivery, r.approval
+			if r.Engine == "pdw" {
+				// What the run asked for when it was first recorded: a repeated request changes nothing.
+				var asked *string
+				if err := tx.QueryRow(ctx, `SELECT access FROM secret_requests WHERE run_id IS NOT DISTINCT FROM $1::uuid
+					AND grimm_session_id IS NOT DISTINCT FROM $2::uuid AND name = $3`, run, session, req.Name).Scan(&asked); err != nil {
+					return err
+				}
+				d.Access = effectiveAccess(r.grant.Access, asked)
+			}
 			switch r.approval {
 			case "none":
 				d.Status = "granted"
@@ -328,6 +342,7 @@ type root struct {
 	Owner         Owner
 	Host          string
 	ContainerID   string
+	Generation    int
 	HardExpiresAt time.Time
 }
 
@@ -341,10 +356,10 @@ func (b *Broker) liveRoot(ctx context.Context, cond string, arg any) (root, erro
 		revoked, suspended bool
 	)
 	err := b.DB.QueryRow(ctx, `SELECT id::text, account_id, coalesce(run_id::text, ''), coalesce(grimm_session_id::text, ''),
-			host, container_id, hard_expires_at, coalesce(last_used_at, created_at) + idle_timeout,
+			host, container_id, generation, hard_expires_at, coalesce(last_used_at, created_at) + idle_timeout,
 			revoked_at IS NOT NULL, suspended_at IS NOT NULL
 		FROM run_credentials WHERE `+cond, arg).
-		Scan(&r.ID, &r.AccountID, &r.Owner.RunID, &r.Owner.SessionID, &r.Host, &r.ContainerID, &r.HardExpiresAt, &idleEnd, &revoked, &suspended)
+		Scan(&r.ID, &r.AccountID, &r.Owner.RunID, &r.Owner.SessionID, &r.Host, &r.ContainerID, &r.Generation, &r.HardExpiresAt, &idleEnd, &revoked, &suspended)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrUnauthorized
 	}
@@ -418,13 +433,14 @@ type ProxyRequest struct {
 // Proxy delivers a proxy secret to the gateway, for the run the gateway token was derived from.
 // The token must allow the secrets route (secrets, or secrets/<name>).
 func (b *Broker) Proxy(ctx context.Context, req ProxyRequest) (Lease, error) {
-	if _, ok := runcreds.HashGatewayToken(req.GatewayToken); !ok || req.Host == "" {
+	hash, ok := runcreds.HashGatewayToken(req.GatewayToken)
+	if !ok || req.Host == "" {
 		return Lease{}, ErrUnauthorized
 	}
 	if !validName(req.Name) || (req.ApprovalID != "" && !isUUID(req.ApprovalID)) {
 		return Lease{}, ErrBadRequest
 	}
-	rt, routes, err := b.gatewayRoot(ctx, req.GatewayToken, req.Host)
+	rt, routes, err := b.gatewayRoot(ctx, hash, req.Host)
 	if err != nil {
 		return Lease{}, err
 	}
@@ -436,30 +452,26 @@ func (b *Broker) Proxy(ctx context.Context, req ProxyRequest) (Lease, error) {
 	return b.deliver(ctx, rt, req.Name, "proxy", true, req.ApprovalID, "", "")
 }
 
-// gatewayRoot checks a gateway token the gateway presents from host: live, derived from a live
-// run credential on that host. It returns that root and the routes the token allows.
-func (b *Broker) gatewayRoot(ctx context.Context, token, host string) (root, []string, error) {
-	hash, ok := runcreds.HashGatewayToken(token)
-	if !ok || host == "" {
-		return root{}, nil, ErrUnauthorized
-	}
+// gatewayRoot is the live run credential a gateway token (by its hash) was derived from, used
+// from host, with the token's routes. A host-scoped token has no run, so no root: unauthorized.
+func (b *Broker) gatewayRoot(ctx context.Context, hash []byte, host string) (root, []string, error) {
 	var (
-		rootID  *string
-		tokHost string
-		routes  []string
-		expires *time.Time
-		revoked bool
+		rootID    *string
+		tokenHost string
+		routes    []string
+		expires   *time.Time
+		revoked   bool
 	)
 	err := b.DB.QueryRow(ctx, `SELECT run_credential_id::text, host, routes, expires_at, revoked_at IS NOT NULL
 		FROM derived_credentials WHERE token_hash = $1 AND kind = 'gateway'`, hash).
-		Scan(&rootID, &tokHost, &routes, &expires, &revoked)
+		Scan(&rootID, &tokenHost, &routes, &expires, &revoked)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return root{}, nil, ErrUnauthorized
 	}
 	if err != nil {
 		return root{}, nil, err
 	}
-	if rootID == nil || revoked || tokHost != host || (expires != nil && !b.now().Before(*expires)) {
+	if rootID == nil || revoked || tokenHost != host || (expires != nil && !b.now().Before(*expires)) {
 		return root{}, nil, ErrUnauthorized
 	}
 	rt, err := b.liveRoot(ctx, `id = $1::uuid`, *rootID)
@@ -511,6 +523,8 @@ func (b *Broker) authorize(ctx context.Context, rt root, name, want string, gate
 	switch {
 	case r.Engine == "github_app":
 		return Lease{}, &DeniedError{Reason: name + " is a GitHub repository, not a secret: git reaches it through intelligence git-credential or the gateway's /git/ route"}
+	case r.Engine == "pdw":
+		return Lease{}, &DeniedError{Reason: name + " is PDW: the broker mints a PDW token for the gateway's /pdw/ route, never a value"}
 	case gateway && r.delivery != "proxy":
 		return Lease{}, &DeniedError{Reason: name + " is granted as " + r.delivery + ", not to the gateway"}
 	case !gateway && r.delivery == "proxy":
@@ -681,14 +695,18 @@ func (b *Broker) Sweep(ctx context.Context) (int, error) {
 	now := b.now()
 	// Leases past their expiry, or of a root revoked while they were minted.
 	if _, err := b.DB.Exec(ctx, `UPDATE derived_credentials SET revoked_at = $1
-		WHERE kind = 'vault_secret' AND revoked_at IS NULL AND expires_at <= $1`, now); err != nil {
+		WHERE kind IN ('vault_secret', 'pdw_token') AND revoked_at IS NULL AND expires_at <= $1`, now); err != nil {
 		return 0, err
 	}
 	if _, err := b.DB.Exec(ctx, `UPDATE derived_credentials d SET revoked_at = rc.revoked_at
 		FROM run_credentials rc
 		WHERE rc.id = d.run_credential_id AND rc.revoked_at IS NOT NULL
-		  AND d.kind = 'vault_secret' AND d.revoked_at IS NULL`); err != nil {
+		  AND d.kind IN ('vault_secret', 'pdw_token') AND d.revoked_at IS NULL`); err != nil {
 		return 0, err
+	}
+	n, err := b.sweepPDW(ctx, now)
+	if err != nil {
+		return n, err
 	}
 	rows, err := b.DB.Query(ctx, `SELECT d.id::text, d.account_id, d.delivery, rc.id::text,
 			coalesce(rc.run_id::text, ''), coalesce(rc.grimm_session_id::text, ''), rc.host, rc.container_id,
@@ -699,7 +717,7 @@ func (b *Broker) Sweep(ctx context.Context) (int, error) {
 		WHERE d.kind = 'vault_secret' AND d.revoked_at IS NOT NULL AND d.revoke_result = ''
 		ORDER BY d.revoked_at LIMIT 500`)
 	if err != nil {
-		return 0, err
+		return n, err
 	}
 	type done struct {
 		id       string
@@ -715,9 +733,8 @@ func (b *Broker) Sweep(ctx context.Context) (int, error) {
 			&d.root.Host, &d.root.ContainerID, &d.name, &d.reason)
 	})
 	if err != nil {
-		return 0, err
+		return n, err
 	}
-	n := 0
 	for _, d := range todo {
 		result := "ok"
 		if d.delivery == "exec_env" || d.delivery == "tmpfs_file" {

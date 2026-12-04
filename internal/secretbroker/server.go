@@ -34,6 +34,7 @@ type Config struct {
 	Socket      string        // BROKER_SOCKET: the Unix socket's path
 	Vault       *VaultConfig  // BROKER_VAULTWARDEN_*: the static engine; nil when none is set
 	GitHub      *GitHubConfig // BROKER_GITHUB_*: the github_app engine; nil when no App is set
+	PDW         *PDWConfig    // BROKER_PDW_URL: the pdw engine; nil when unset
 	SweepEvery  time.Duration
 }
 
@@ -80,6 +81,13 @@ func ParseConfig(fs *flag.FlagSet, args []string, getenv func(string) string) (C
 			return c, err
 		}
 		c.GitHub = &g
+	}
+	if raw := getenv("BROKER_PDW_URL"); strings.TrimSpace(raw) != "" {
+		u, err := parsePDWURL(raw)
+		if err != nil {
+			return c, err
+		}
+		c.PDW = &PDWConfig{URL: u}
 	}
 	return c, nil
 }
@@ -143,6 +151,11 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stdin i
 	} else {
 		engine += "; no github_app engine (BROKER_GITHUB_APP_ID unset)"
 	}
+	if c.PDW != nil {
+		engine += "; pdw engine on " + c.PDW.URL + " (issuer: each account's root " + PDWRootName + ")"
+	} else {
+		engine += "; no pdw engine (BROKER_PDW_URL unset)"
+	}
 	log.Printf("intelligence secret-broker %s listening on %s; %s", version, c.Socket, engine)
 	sweep, stop := context.WithCancel(ctx)
 	done := make(chan struct{})
@@ -184,6 +197,9 @@ func Open(ctx context.Context, c Config) (*Broker, func(), error) {
 			return nil, nil, err
 		}
 		b.GitHub = g
+	}
+	if c.PDW != nil {
+		b.PDW = NewPDWEngine(*c.PDW)
 	}
 	return b, p.Close, nil
 }
@@ -239,6 +255,17 @@ type leaseJSON struct {
 	ProxyRule    json.RawMessage `json:"proxy_rule,omitempty"`
 }
 
+// pdwJSON is a PDW token on the wire: the one place a child token is written out.
+type pdwJSON struct {
+	Token        string    `json:"token"`
+	ClientName   string    `json:"client_name"`
+	BaseURL      string    `json:"base_url"`
+	Access       string    `json:"access"`
+	CredentialID string    `json:"derived_credential_id"`
+	TokenID      string    `json:"token_id"`
+	ExpiresAt    time.Time `json:"expires_at"`
+}
+
 type evaluateJSON struct {
 	AccountID int64       `json:"account_id"`
 	Owner     Owner       `json:"owner"`
@@ -260,9 +287,10 @@ type errorJSON struct {
 //	POST /v1/proxy    ProxyRequest → a proxy lease, with its rule, for the gateway
 //	POST /v1/github/credential GitHubCredentialRequest → a read token, for a container (agent.sock)
 //	POST /v1/github/proxy      GitHubProxyRequest → a read or land token, for the gateway's /git/ route
+//	POST /v1/pdw      PDWRequest → the run's PDW child token, for the gateway's /pdw/ route
 //
-// A refusal is 401 (credential), 403 (policy), 202 with approval_id (waiting for approval) or 503
-// (engine not configured).
+// A refusal is 401 (credential), 403 (policy), 202 with approval_id (waiting for approval), 503
+// (engine not configured) or 502 (PDW's issuer failed).
 func Handler(b *Broker, version string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -315,6 +343,19 @@ func Handler(b *Broker, version string) http.Handler {
 		}
 		t, err := b.GitHubProxy(r.Context(), in)
 		writeGitHubToken(w, t, err)
+	})
+	mux.HandleFunc("POST /v1/pdw", func(w http.ResponseWriter, r *http.Request) {
+		var in PDWRequest
+		if !decodeBody(w, r, &in) {
+			return
+		}
+		t, err := b.PDWToken(r.Context(), in)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, pdwJSON{Token: t.Token.Reveal(), ClientName: t.ClientName, BaseURL: t.BaseURL, Access: t.Access,
+			CredentialID: t.CredentialID, TokenID: t.TokenID, ExpiresAt: t.ExpiresAt})
 	})
 	return mux
 }
@@ -383,7 +424,8 @@ func writeError(w http.ResponseWriter, err error) {
 	case errors.Is(err, ErrEngine):
 		writeJSON(w, http.StatusServiceUnavailable, errorJSON{Error: err.Error()})
 	case errors.Is(err, ErrVaultItem), errors.Is(err, ErrVaultAccount), errors.Is(err, ErrVaultLocked), errors.Is(err, ErrVaultSignIn),
-		errors.Is(err, ErrGitHub):
+		errors.Is(err, ErrGitHub),
+		errors.Is(err, ErrPDW):
 		writeJSON(w, http.StatusBadGateway, errorJSON{Error: err.Error()})
 	default:
 		log.Printf("secret broker: %v", err) // database and network errors: never a value
@@ -438,6 +480,10 @@ func (c *Client) post(ctx context.Context, path string, in, out any) error {
 		return ErrNotFound
 	case http.StatusServiceUnavailable:
 		return ErrEngine
+	case http.StatusBadGateway:
+		if path == "/v1/pdw" {
+			return fmt.Errorf("%w (%s)", ErrPDW, e.Error)
+		}
 	}
 	return fmt.Errorf("secret broker: %d %s", resp.StatusCode, e.Error)
 }
@@ -489,6 +535,19 @@ func (c *Client) githubToken(ctx context.Context, path string, req any) (GitHubT
 	}
 	return GitHubToken{Repo: t.Repo, Profile: t.Profile, Delivery: t.Delivery, Token: Value{s: t.Token},
 		CredentialID: t.CredentialID, ExpiresAt: t.ExpiresAt}, nil
+}
+
+// PDW is Broker.PDWToken over the socket, for the gateway's /pdw/ route: call it for each request
+// (it answers from memory once the run's child is minted), with the request's method and path, and
+// again with Rejected set when PDW answers 401, then retry with the token it returns. Keep the
+// token in memory only.
+func (c *Client) PDW(ctx context.Context, req PDWRequest) (PDWToken, error) {
+	var t pdwJSON
+	if err := c.post(ctx, "/v1/pdw", req, &t); err != nil {
+		return PDWToken{}, err
+	}
+	return PDWToken{Token: Value{s: t.Token}, ClientName: t.ClientName, BaseURL: t.BaseURL, Access: t.Access,
+		CredentialID: t.CredentialID, TokenID: t.TokenID, ExpiresAt: t.ExpiresAt}, nil
 }
 
 // Healthy is whether the broker answers its health check.
