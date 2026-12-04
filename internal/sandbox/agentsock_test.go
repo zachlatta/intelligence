@@ -209,9 +209,8 @@ func TestCreateWithAgentSockHidesTheHostKey(t *testing.T) {
 	t.Parallel()
 	home, keyFile := keyedHome(t)
 	leases := t.TempDir()
-	loginDir := filepath.Join(leases, "claude-a")
-	other := filepath.Join(leases, "claude-b")
-	for _, d := range []string{loginDir, other} {
+	other := filepath.Join(leases, "claude", "b@example.com")
+	for _, d := range []string{other} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -238,17 +237,11 @@ func TestCreateWithAgentSockHidesTheHostKey(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(stateDir) })
 	m := &Manager{StateDir: stateDir, HomeDir: home, Runner: r, CredentialsDir: leases,
-		AgentSock: true, Server: srv.URL, KeyFile: keyFile,
-		LoginDir: func(provider, login string) (string, error) {
-			if provider == "claude" && login == "a@example.com" {
-				return loginDir, nil
-			}
-			return "", errors.New("not leased")
-		}}
+		AgentSock: true, Server: srv.URL, KeyFile: keyFile}
 	t.Cleanup(m.Close)
 	workDir := t.TempDir()
 	sid := "11111111-2222-3333-4444-555555555555"
-	meta, err := m.Create(context.Background(), CreateOpts{SessionID: sid, WorkDir: workDir, Login: "claude:a@example.com"})
+	meta, err := m.Create(context.Background(), CreateOpts{SessionID: sid, WorkDir: workDir})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
@@ -275,8 +268,9 @@ func TestCreateWithAgentSockHidesTheHostKey(t *testing.T) {
 			t.Fatalf("env %q carries the host key", kv)
 		}
 	}
-	if !containsArg(mounts, loginDir+":"+loginDir+":ro") {
-		t.Fatalf("mounts %v: want the login's own directory read-only", mounts)
+	mirror := filepath.Join(leases, "sandboxes", sid)
+	if !containsArg(mounts, mirror+":"+leases+":ro") {
+		t.Fatalf("mounts %v: want the session's login mirror read-only at the lease directory's path", mounts)
 	}
 	sockDir := filepath.Join(stateDir, sid, "agent")
 	if !containsArg(mounts, sockDir+":/run/intelligence:rw") {
@@ -285,7 +279,7 @@ func TestCreateWithAgentSockHidesTheHostKey(t *testing.T) {
 	if !containsArg(env, AgentSockEnv+"="+AgentSockPath) {
 		t.Fatalf("env %v: want %s", env, AgentSockEnv)
 	}
-	if !meta.AgentSock || meta.CredentialsDir != loginDir {
+	if !meta.AgentSock || meta.CredentialsDir != leases || meta.LoginMirror != mirror {
 		t.Fatalf("meta = %+v", meta)
 	}
 
@@ -302,13 +296,6 @@ func TestCreateWithAgentSockHidesTheHostKey(t *testing.T) {
 		t.Fatalf("other route via socket = %d (server saw %d)", code, s.count())
 	}
 
-	// a spawn bound to another login cannot run in it
-	if err := checkCredentialsMounted(meta, []string{"INTELLIGENCE_CREDENTIALS_DIR=" + filepath.Join(other, ".claude"), "INTELLIGENCE_LOGIN=claude:b@example.com"}); err == nil {
-		t.Fatal("another login ran in a sandbox that mounts only its own")
-	}
-	if err := checkCredentialsMounted(meta, []string{"INTELLIGENCE_CREDENTIALS_DIR=" + filepath.Join(loginDir, ".claude")}); err != nil {
-		t.Fatalf("own login: %v", err)
-	}
 
 	// a restarted host client serves the socket again; removing the sandbox stops it
 	m2 := &Manager{StateDir: stateDir, HomeDir: home, Runner: r, AgentSock: true, Server: srv.URL, KeyFile: keyFile}
@@ -346,7 +333,7 @@ func TestCreateWithoutAgentSockIsUnchanged(t *testing.T) {
 		return nil, nil
 	}}
 	m := &Manager{StateDir: t.TempDir(), HomeDir: home, Runner: r, CredentialsDir: leases, KeyFile: keyFile}
-	meta, err := m.Create(context.Background(), CreateOpts{SessionID: "abc", WorkDir: t.TempDir(), Login: "claude:a@example.com"})
+	meta, err := m.Create(context.Background(), CreateOpts{SessionID: "abc", WorkDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -360,7 +347,7 @@ func TestCreateWithoutAgentSockIsUnchanged(t *testing.T) {
 			t.Fatalf("env %q with the flag off", kv)
 		}
 	}
-	if meta.AgentSock || meta.CredentialsDir != leases {
+	if meta.AgentSock || meta.CredentialsDir != leases || meta.LoginMirror != "" {
 		t.Fatalf("meta = %+v", meta)
 	}
 }

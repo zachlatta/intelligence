@@ -361,7 +361,7 @@ func (d Dir) ApplyWithGit(leases []Lease, git *GitCredentials, now time.Time) (b
 		return changed, err
 	}
 	for _, e := range es {
-		if _, keep := want[e.Name()]; keep || e.Name() == StateFile || isProviderDir(e.Name()) {
+		if _, keep := want[e.Name()]; keep || e.Name() == StateFile || isProviderDir(e.Name()) || e.Name() == SandboxesDir && e.IsDir() {
 			continue
 		}
 		if err := wipe(filepath.Join(d.Path, e.Name())); err != nil {
@@ -424,10 +424,16 @@ func (d Dir) wipeAll() (bool, error) {
 		return false, err
 	}
 	var errs []error
+	changed := false
 	for _, e := range es {
+		if e.Name() == SandboxesDir && e.IsDir() {
+			errs = append(errs, d.wipeMirrors()) // emptied, never removed: containers mount them
+			continue
+		}
+		changed = true
 		errs = append(errs, wipeTree(filepath.Join(d.Path, e.Name())))
 	}
-	return len(es) > 0, errors.Join(errs...)
+	return changed, errors.Join(errs...)
 }
 
 func isProviderDir(name string) bool {

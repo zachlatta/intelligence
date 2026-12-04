@@ -2469,9 +2469,14 @@ host that has Docker available:
   the host key host-side and naming the session in `X-Intelligence-Sandbox-Session`; it refuses
   every other route. The server then serves only that session: its own agents, and runs linked to
   it in `grimm_workflow_runs` (not released). The CLIs prefer `INTELLIGENCE_AGENT_SOCK` over
-  `host.key`. Such a sandbox mounts neither `~/.config/intelligence` nor the whole lease directory
-  (only the `sandbox_create` `login`'s own directory, read-only, when one is given) and runs on a
-  bridge network. A restarted host client serves the sockets of existing sandboxes again.
+  `host.key`. Such a sandbox mounts neither `~/.config/intelligence` nor the whole lease directory,
+  and runs on a bridge network. Logins are picked per hire, after the sandbox exists, so at the
+  lease directory's path it mounts, read-only, its own login mirror (`sandboxes/<session>` in the
+  lease directory's RAM): each agent's spawn (`intelligence sandbox exec`, on the host) copies its
+  own login, and only it, into the mirror, so no agent sees a login no agent of the session runs
+  on. The host client refreshes the mirrors every 15 seconds (a refreshed token follows, an ended
+  lease is wiped); wiping every lease empties a mirror but keeps its directory, and removing the
+  sandbox wipes it. A restarted host client serves the sockets of existing sandboxes again.
 
 ### Attachments
 

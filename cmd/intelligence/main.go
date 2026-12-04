@@ -744,13 +744,25 @@ func runHost(ctx context.Context) error {
 	// host serves per sandbox, with the key added here, instead of mounting ~/.config/intelligence
 	if os.Getenv("HOST_SANDBOX_AGENT_SOCK") == "1" {
 		b.Sandbox.AgentSock, b.Sandbox.Server, b.Sandbox.KeyFile = true, c.Server, c.KeyFile
-		if creds := b.Watcher.Credentials; creds != nil {
-			b.Sandbox.LoginDir = creds.LoginDir
-		}
 		if err := b.Sandbox.ServeAgentSockets(); err != nil {
 			log.Printf("sandbox agent sockets: %v", err)
 		}
 		defer b.Sandbox.Close()
+		// each sandbox's login mirror follows the leases (a refreshed token, an ended lease)
+		go func() {
+			t := time.NewTicker(15 * time.Second)
+			defer t.Stop()
+			for {
+				if err := b.Sandbox.SyncLoginMirrors(); err != nil {
+					log.Printf("sandbox login mirrors: %v", err)
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+				}
+			}
+		}()
 		log.Printf("sandboxes reach the server through their agent sockets")
 	}
 	log.Printf("intelligence host %s streaming as %s to %s (self-update %v)", v, c.Name, c.Server, b.Update != nil)

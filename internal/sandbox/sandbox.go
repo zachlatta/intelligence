@@ -20,6 +20,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/devboxsecrets"
 )
 
 const (
@@ -55,8 +57,11 @@ type Meta struct {
 	WorkDir       string `json:"workDir"`
 	GitCommonDir  string `json:"gitCommonDir,omitempty"`
 	// CredentialsDir is the host's broker lease directory, mounted at the same path ("" if none)
-	// (with an agent socket: only the bound login's own directory, read-only)
+	// (with an agent socket, the path its login mirror is mounted at, read-only)
 	CredentialsDir string `json:"credentialsDir,omitempty"`
+	// LoginMirror is, with an agent socket, the host directory (in the lease directory's RAM) that
+	// the container sees at CredentialsDir: each agent's spawn copies its own login into it
+	LoginMirror string `json:"loginMirror,omitempty"`
 	// AgentSock: made with HOST_SANDBOX_AGENT_SOCK on; the host serves its agent socket
 	AgentSock bool      `json:"agentSock,omitempty"`
 	CreatedAt time.Time `json:"createdAt"`
@@ -69,9 +74,6 @@ type CreateOpts struct {
 	Image     string
 	MemoryMB  int
 	CPUs      float64
-	// Login ("provider:login") is the broker login the session's agents run on. With an agent
-	// socket, the sandbox mounts only that login's directory, read-only; without one it is unused.
-	Login string
 }
 
 // RemoveOpts identifies a sandbox container to remove.
@@ -132,13 +134,13 @@ type Manager struct {
 	// AgentSock (HOST_SANDBOX_AGENT_SOCK=1; default off) makes each new sandbox reach the server
 	// through its own agent socket instead of the host key: the host serves the socket, adds the
 	// key from KeyFile to that session's routes and refuses the rest. The sandbox then mounts
-	// neither ~/.config/intelligence nor the whole lease directory (only Login's own directory,
-	// read-only, found with LoginDir) and runs on a bridge network.
+	// neither ~/.config/intelligence nor the whole lease directory and runs on a bridge network:
+	// at the lease directory's path it mounts, read-only, its own login mirror, into which each
+	// agent's spawn copies only that agent's login (logins are picked per hire, after the sandbox).
 	AgentSock bool
-	Server    string                                       // the server's base URL
-	KeyFile   string                                       // the host key
-	Client    *http.Client                                 // reaches the server; default http.DefaultClient
-	LoginDir  func(provider, login string) (string, error) // a leased login's own directory
+	Server    string       // the server's base URL
+	KeyFile   string       // the host key
+	Client    *http.Client // reaches the server; default http.DefaultClient
 
 	mu    sync.Mutex
 	socks map[string]*agentSock
@@ -391,6 +393,7 @@ func (m *Manager) Create(ctx context.Context, opts CreateOpts) (Meta, error) {
 
 	var containerID string
 	credsMounted := "" // the lease directory the container mounts
+	mirror := ""       // its login mirror, with an agent socket
 	agentSock := false // the container mounts an agent socket
 	// Idempotency: reuse if container already exists (start it if stopped).
 	if out, err := m.runner().Run(ctx, "docker", "inspect", "--format", "{{.Id}} {{.State.Running}}", name); err == nil {
@@ -400,6 +403,7 @@ func (m *Manager) Create(ctx context.Context, opts CreateOpts) (Meta, error) {
 			if old, err := m.readMeta(opts.SessionID); err == nil {
 				credsMounted = old.CredentialsDir
 				agentSock = old.AgentSock
+				mirror = old.LoginMirror
 			}
 			if fields[1] != "true" {
 				if sout, serr := m.runner().Run(ctx, "docker", "start", name); serr != nil {
@@ -454,9 +458,15 @@ func (m *Manager) Create(ctx context.Context, opts CreateOpts) (Meta, error) {
 				return Meta{}, err
 			}
 			args = append(args, "-v", dir+":"+filepath.Dir(AgentSockPath)+":rw", "-e", AgentSockEnv+"="+AgentSockPath)
-			if loginDir := m.loginDir(opts.Login); loginDir != "" {
-				args = append(args, "-v", loginDir+":"+loginDir+":ro")
-				credsMounted = loginDir
+			if m.CredentialsDir != "" {
+				if st, err := os.Lstat(m.CredentialsDir); err == nil && st.IsDir() {
+					dir, err := devboxsecrets.Dir{Path: m.CredentialsDir}.MirrorDir(opts.SessionID)
+					if err != nil {
+						return Meta{}, fmt.Errorf("sandbox login mirror: %w", err)
+					}
+					args = append(args, "-v", dir+":"+m.CredentialsDir+":ro")
+					credsMounted, mirror = m.CredentialsDir, dir
+				}
 			}
 		} else if home != "" {
 			intelCfg := filepath.Join(home, ".config", "intelligence")
@@ -504,6 +514,7 @@ func (m *Manager) Create(ctx context.Context, opts CreateOpts) (Meta, error) {
 		WorkDir:        workDir,
 		GitCommonDir:   gitCommon,
 		CredentialsDir: credsMounted,
+		LoginMirror:    mirror,
 		AgentSock:      agentSock,
 		CreatedAt:      m.now().UTC(),
 	}
@@ -522,8 +533,13 @@ func (m *Manager) Create(ctx context.Context, opts CreateOpts) (Meta, error) {
 // It is idempotent: removing an already-gone container succeeds.
 func (m *Manager) Remove(ctx context.Context, opts RemoveOpts) error {
 	target := strings.TrimSpace(opts.ContainerID)
+	var mirror, leases string
 	if opts.SessionID != "" {
-		if meta, err := m.readMeta(opts.SessionID); err == nil && meta.ContainerName != "" {
+		meta, err := m.readMeta(opts.SessionID)
+		if err == nil {
+			mirror, leases = meta.LoginMirror, meta.CredentialsDir
+		}
+		if err == nil && meta.ContainerName != "" {
 			target = meta.ContainerName
 		} else if target == "" {
 			target = ContainerName(opts.SessionID)
@@ -540,6 +556,11 @@ func (m *Manager) Remove(ctx context.Context, opts RemoveOpts) error {
 	}
 	if opts.SessionID != "" {
 		m.stopAgentSock(opts.SessionID)
+		if mirror != "" {
+			if err := (devboxsecrets.Dir{Path: leases}).RemoveMirror(mirror); err != nil {
+				return fmt.Errorf("wipe sandbox login mirror: %w", err)
+			}
+		}
 		_ = os.RemoveAll(filepath.Join(m.stateDir(), opts.SessionID))
 	}
 	return nil
@@ -587,22 +608,6 @@ func (m *Manager) LookupByCwd(cwd string) (Meta, bool, error) {
 		}
 	}
 	return best, found, nil
-}
-
-// loginDir is login's ("provider:login") own leased directory, or "" when there is none.
-func (m *Manager) loginDir(login string) string {
-	provider, email, ok := strings.Cut(strings.TrimSpace(login), ":")
-	if !ok || provider == "" || email == "" || m.LoginDir == nil {
-		return ""
-	}
-	dir, err := m.LoginDir(provider, strings.ToLower(email))
-	if err != nil || !filepath.IsAbs(dir) {
-		return ""
-	}
-	if st, err := os.Lstat(dir); err != nil || !st.IsDir() {
-		return ""
-	}
-	return filepath.Clean(dir)
 }
 
 func isSubpath(base, target string) bool {
@@ -690,6 +695,9 @@ func (m *Manager) Exec(ctx context.Context, cwd, binary string, args, env []stri
 				return 1, fmt.Errorf("restart stopped sandbox %s: %s: %w", meta.ContainerName, strings.TrimSpace(string(sout)), serr)
 			}
 		}
+	}
+	if err := mirrorLogin(meta, env); err != nil {
+		return 1, err
 	}
 	if err := checkCredentialsMounted(meta, env); err != nil {
 		return 1, err

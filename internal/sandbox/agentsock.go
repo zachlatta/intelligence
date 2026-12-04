@@ -13,6 +13,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/devboxsecrets"
 )
 
 const (
@@ -202,4 +204,20 @@ func (m *Manager) Close() {
 	for _, s := range socks {
 		_ = s.srv.Close()
 	}
+}
+
+// SyncLoginMirrors refreshes every sandbox's login mirror from the leases: a refreshed token
+// follows, an ended lease's login is wiped. The host client runs it on a timer.
+func (m *Manager) SyncLoginMirrors() error {
+	list, err := m.List()
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, meta := range list {
+		if meta.LoginMirror != "" && meta.CredentialsDir != "" {
+			errs = append(errs, devboxsecrets.Dir{Path: meta.CredentialsDir}.SyncMirror(meta.LoginMirror))
+		}
+	}
+	return errors.Join(errs...)
 }
