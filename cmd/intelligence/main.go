@@ -36,6 +36,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/devboxsecrets"
 	"github.com/zachlatta/intelligence/internal/email"
 	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/gateway"
 	"github.com/zachlatta/intelligence/internal/grimm"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/hostwatch"
@@ -75,6 +76,8 @@ func main() {
 			return
 		}
 		err = runProbe(ctx)
+	case "gateway":
+		err = gateway.Run(ctx, os.Args[2:], os.Getenv, os.Stderr, version(os.Getenv))
 	case "workflow":
 		os.Exit(workflow.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
 	case "grimm":
@@ -95,7 +98,7 @@ func main() {
 	case "version":
 		fmt.Println(version(os.Getenv))
 	default:
-		err = fmt.Errorf("unknown command %q: want server, host, probe, workflow, grimm, hosts, sandbox, secret, broker, commit-check, vapid-keys or version", cmd)
+		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, workflow, grimm, hosts, sandbox, secret, broker, commit-check, vapid-keys or version", cmd)
 	}
 	if err != nil {
 		log.Fatal(err)

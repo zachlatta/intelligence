@@ -28,6 +28,9 @@ One binary, twelve commands:
 - `intelligence probe`: runs as root on each Linux host (a systemd system service): the eBPF
   probe (`internal/probe`) that charges every process's CPU to its Paseo agent and records OOM kills.
   The host client reads it over a Unix socket.
+- `intelligence gateway [-http-addr :8443] [-proxy-addr :3128] [-drain-timeout 45m]`: the agent
+  API gateway, its own Coolify resource from the same image (Deploy, below). For now a stub that
+  answers `/healthz` and drains on SIGTERM.
 - `intelligence workflow`: what a workflow run's agents run on their host to move the run
   (Workflows, below). It reaches the server with the host's key.
 - `intelligence grimm ctl|bus`: what a Grimm session's manager and workers run on their host to hire,
@@ -3867,6 +3870,22 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   every push to `main`. The app has no public domain: its port is bound to loopback on the machine it
   runs on, and `tailscale serve` publishes it over HTTPS to the tailnet only. That machine's details
   are kept outside this repo.
+- Agent API gateway: `intelligence gateway` runs from the same image as a separate Coolify
+  resource, pinned to a `gateway-v<N>` tag that moves only when the gateway changes, so a server
+  deploy never restarts it. For now it is a stub: it answers `GET /healthz` (200, `ok <version>`)
+  on its HTTP port, accepts connections on its proxy port and closes them at once, and on SIGTERM
+  stops accepting, waits for requests in flight, and exits (1 if the drain timeout cut any). Flags,
+  each falling back to its environment variable:
+
+  | Flag | Environment | Default | What it is |
+  | --- | --- | --- | --- |
+  | `-http-addr` | `INTELLIGENCE_GATEWAY_HTTP_ADDR` | `:8443` | HTTP listen address (`tailscale serve` terminates TLS in front) |
+  | `-proxy-addr` | `INTELLIGENCE_GATEWAY_PROXY_ADDR` | `:3128` | Proxy listen address (a tailnet TCP forward in front) |
+  | `-drain-timeout` | `INTELLIGENCE_GATEWAY_DRAIN_TIMEOUT` | `45m` | How long SIGTERM waits for requests in flight |
+
+  `INTELLIGENCE_GATEWAY_CA` is the path to the gateway's CA (never in Git; the stub does not read
+  it yet). Run tokens are opaque and looked up by hash, so there is no signing key to configure.
+  `deploy/gateway/README.md` has the resource's settings, ports, tailnet and release steps.
 - Host: once per host, run `curl -fsSL <server>/install-host | bash` (no repository checkout or Go
   needed: it downloads the host binary from `/api/host/binary/{os}/{arch}`, verifies its SHA-256
   checksum, and installs the service). From a checkout of `main`, `HOST_SERVER=<server>
