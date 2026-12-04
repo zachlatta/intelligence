@@ -2,10 +2,10 @@
 // beside the server (deploy/gateway): the one place agents' model API traffic leaves from.
 //
 // Its HTTP port serves /healthz and the provider reverse proxies (Proxy): /anthropic/* for Claude
-// Code and /openai/* for Codex. Each request carries a run's igt_ gateway token, checked by gatewayauth against the
-// tailnet host it came from; the gateway swaps it for the broker login's access token, read from
-// its sealed row (Logins), streams the response back as it comes, and records usage in
-// gateway_requests (Recorder). The proxy port accepts and at once closes connections until the
+// Code and /openai/* for Codex. Each request carries a run's igt_ gateway token, checked by
+// gatewayauth against the tailnet host it came from; the gateway swaps it for the broker login's
+// access token, read from its sealed row (Logins), streams the response back as it comes, and
+// records usage in gateway_requests (Recorder). The proxy port accepts and at once closes connections until the
 // CONNECT proxy lands. On SIGTERM it drains.
 package gateway
 
