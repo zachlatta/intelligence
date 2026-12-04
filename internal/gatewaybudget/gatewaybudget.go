@@ -51,7 +51,7 @@ func (n *Notifier) logf(format string, args ...any) {
 	log.Printf(format, args...)
 }
 
-// Listening reports whether NOTIFY gateway_budget_exceeded is arriving.
+// Listening: while false, a new event waits for the next poll instead of being sent at once.
 func (n *Notifier) Listening() bool { return n.listening.Load() }
 
 type event struct {
