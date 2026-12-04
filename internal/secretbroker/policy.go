@@ -60,6 +60,16 @@ type grant struct {
 	Kind     string
 	Delivery *string
 	Approval *string
+	Access   *string
+}
+
+// effectiveAccess is what a minting engine's credential may do: read when the grant or the run's
+// request says read (either narrows it), else write. A request never widens a grant.
+func effectiveAccess(grant, requested *string) string {
+	if (grant != nil && *grant == "read") || (requested != nil && *requested == "read") {
+		return "read"
+	}
+	return "write"
 }
 
 var principalRank = map[string]int{"account_default": 0, "repo": 1, "workflow": 2}

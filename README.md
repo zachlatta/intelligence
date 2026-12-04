@@ -377,9 +377,9 @@ session on the `paseo` runtime is refused, and only the routes below write them.
 ### Secret broker (V2)
 
 `intelligence secret-broker` (`internal/secretbroker`) is the one process that holds the upstream
-roots for run secrets: the dedicated Vaultwarden broker account now, a GitHub App key and a PDW
-issuer token later. Nothing calls it yet: V2 admission, the container socket and the gateway's
-secret routes will (`secretbroker.Client`). It is kept apart from the server three ways:
+roots for run secrets: the dedicated Vaultwarden broker account, the PDW issuer token (the pdw
+engine, below) and a GitHub App key later. Nothing calls it yet: V2 admission, the container socket
+and the gateway's secret and `/pdw/` routes will (`secretbroker.Client`). It is kept apart from the server three ways:
 
 - **Its own database role.** The migration makes the group role `intelligence_secret_broker`; with
   `SECRET_BROKER_DATABASE_URL` set, the server creates or updates that URL's login role as a member
@@ -408,7 +408,8 @@ Policy is `requested ∩ granted`:
   the routes refuse anything that looks like a credential, and a `value` field.
 - `secret_grants` gives an entry to a workflow (its id), a repository (the run's checkout directory
   or its last element, `acme`) or the whole account (`account_default`), optionally pinning a
-  delivery, raising the approval (a grant never lowers it) and expiring. The most specific live
+  delivery, raising the approval (a grant never lowers it), narrowing a minting engine's `access`
+  to `read` and expiring. The most specific live
   grant applies: workflow, then repository, then account.
 - `secret_requests` is what a run or Grimm session asked for, from its workflow, its repository or
   itself: the server will send them at admission (`POST /v1/evaluate` on the socket) once V2
@@ -421,7 +422,7 @@ Policy is `requested ∩ granted`:
 
 These change only from a signed-in browser session (same-origin JSON; a host key or API key gets
 401): `POST /api/secret-catalog`, `PUT` and `DELETE /api/secret-catalog/{id}`,
-`POST /api/secret-grants` (`{"catalog","principal_kind","principal","delivery","approval","expires_at"}`),
+`POST /api/secret-grants` (`{"catalog","principal_kind","principal","delivery","approval","access","expires_at"}`),
 `DELETE /api/secret-grants/{id}` (the row stays, revoked) and
 `POST /api/secret-approvals/{id}/approve|deny`. All of it reads through `/api/sql`.
 
@@ -444,6 +445,41 @@ id, never a value. When a run credential is revoked (the cascade marks its lease
 lease expires, the broker, woken by `NOTIFY run_credential_revoked` and every 30 seconds, finishes
 each lease: one the gateway held is `ok`; a static value that was in a container (`exec_env`,
 `tmpfs_file`) cannot be recalled, so it is `exposed`, with an `expose` event for the rotation report.
+
+**The pdw engine** gives each run its own PDW identity (`internal/secretbroker/pdw.go`),
+through PDW's delegated issuer (`POST /api/tokens/children`, `DELETE
+/api/tokens/children/{id}`; PDW's `docs/agents/access-tokens.md`). Zach mints the issuer once with
+PDW's master secret and seals it in the broker: `intelligence secret-broker put-root -account N
+-name pdw_issuer`; `BROKER_PDW_URL` is PDW's origin. Unset, or with no root, PDW calls answer 503.
+
+- **Policy.** PDW is a catalog entry with `"engine": "pdw"` (one per account, no vault item or proxy
+  rule, delivered by `proxy` only, approval `none` or `per_run`), requested and granted like any
+  other. A workflow that declares `pdw: read` requests it with `"access": "read"`, and a grant may
+  pin `read`; either one makes the run's access read (`Decision.access`). Without either it is
+  `write`: PDW's own review gate still decides every mutation.
+- **`POST /v1/pdw {gateway_token, host, method, path, rejected_credential_id}`**, for the gateway's
+  `/pdw/` route, once per request: the `igt_` must be live, from its host, derived from a live run
+  credential and allow the route `pdw`, and the run must have requested and been granted PDW. The
+  request must be PDW's tools API (`GET /api/tools`, `POST /api/tools/<tool>`, all an agent token
+  reaches); with read access only PDW's read tools (`sql`, `search`, `context`, `query`, `run`,
+  `feed_list` and the rest of `secretbroker.PDWAllows`'s list), so `propose_mutation`, `feed_push`,
+  `feed_update`, `notify`, `connection_call` and any tool not yet listed are refused (403, a `deny`
+  event). It answers `{token, client_name, base_url, access, derived_credential_id, token_id,
+  expires_at}`: the gateway sends `Authorization: Bearer <client_name>:<token>` to `base_url`.
+- **Minting.** Lazily, on the run's first call: scope `agent`, TTL the run credential's remaining
+  life or 8 hours if sooner, idle 30 minutes, named `intelligence-run-<run>-<generation>`, labelled
+  `run_id`, `workflow_id` and `host`, asserting `parent_principal: workflow:<id>` (when Zach has not
+  let the issuer assert it, the child is minted without one and its proposals go to review; a Grimm
+  session asserts none). The token lives in the broker's memory only; the child is a
+  `derived_credentials` row (`pdw_token`, `upstream_ref` PDW's token id) with a `mint` event.
+- **Agents never see an expiry.** The broker replaces the child ten minutes before its end, or
+  once it has gone 25 minutes unused (PDW's idle clock is a minute coarse), and at once when the
+  gateway reports PDW refused it (`rejected_credential_id`, then retry). A broker that restarts
+  mints a new child and retires the one it no longer holds.
+- **Revocation.** A replaced or expired child, and every child of a revoked run credential (the
+  cascade), is revoked through the issuer by the sweep (`DELETE`), retried with backoff (30 seconds
+  doubling, at most 10 minutes) while PDW or the issuer fails, and settled `already_expired` once
+  past its own expiry, when PDW refuses it anyway. Revoking the issuer in PDW kills every child.
 
 The static engine reads Vaultwarden through `bw serve` (the Vault Management API) on loopback,
 signed in as the broker's own account: `BROKER_VAULTWARDEN_URL` (`http://127.0.0.1:8087`),
