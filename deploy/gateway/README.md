@@ -81,7 +81,8 @@ Each flag falls back to its environment variable, then its default. Set them in 
 The gateway also reads the server's `DATABASE_URL` (owner) and `INTELLIGENCE_SECRETS_KEY`, to check
 run tokens, open the broker's sealed logins and write `gateway_requests` and `gateway_egress`. Without `DATABASE_URL` it
 serves `/healthz` only. It needs tailscaled's socket mounted (the sidecar's) for WhoIs, and the
-tailnet's `tailscale serve` in front, so the caller arrives in `X-Forwarded-For` on loopback. Mount
+tailnet's `tailscale serve` in front, so the caller arrives on loopback in `X-Forwarded-For` (HTTP
+port) or a PROXY protocol header (proxy port). Mount
 a volume at the spool directory to keep spooled records across a restart.
 
 `INTELLIGENCE_GATEWAY_CA` is the **path** inside the container to the gateway's CA certificate and
