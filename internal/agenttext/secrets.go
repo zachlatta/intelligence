@@ -7,16 +7,18 @@ import (
 	"strings"
 )
 
-// PDW access keys, Intelligence host keys, MCP keys and workflow API keys. The
-// Intelligence keys contain 32 random bytes encoded as unpadded URL-safe base64 (43 characters).
-var secret = regexp.MustCompile(`pdw_[a-z0-9]{12,24}_[A-Za-z0-9_-]{30,}|(?:ibk_|imcp_|iwfk_)[A-Za-z0-9_-]{43,}`)
+// PDW access keys, Intelligence host keys, MCP keys, workflow API keys, and V2 run credentials
+// (irt_) and gateway tokens (igt_). The Intelligence keys contain 32 random bytes encoded as
+// unpadded URL-safe base64 (43 characters). irt_ and igt_ must start a word, so an identifier
+// that merely ends in "irt" or "igt" (shirt_size_...) is not one.
+var secret = regexp.MustCompile(`pdw_[a-z0-9]{12,24}_[A-Za-z0-9_-]{30,}|(?:ibk_|imcp_|iwfk_)[A-Za-z0-9_-]{43,}|\b(?:irt_|igt_)[A-Za-z0-9_-]{43,}`)
 
 // ErrCredential identifies a permanent refusal without exposing the matched text.
 var ErrCredential = errors.New("refusing agent text containing a credential; pass an environment variable name or a 0600 file path instead")
 
 // prefixes are the literals every match of secret starts with. Most text holds none, and checking
 // for them is far cheaper than running secret's repetition counts over the whole text.
-var prefixes = []string{"pdw_", "ibk_", "imcp_", "iwfk_"}
+var prefixes = []string{"pdw_", "ibk_", "imcp_", "iwfk_", "irt_", "igt_"}
 
 func Validate(text string) error {
 	if !containsAny(text, prefixes) {

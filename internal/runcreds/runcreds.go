@@ -1,0 +1,548 @@
+// Package runcreds mints and checks V2 run credentials: the irt_ root a run's (or Grimm
+// session's) container holds, and the igt_ gateway tokens derived from it or scoped to a host.
+//
+// Tokens are opaque: 256 random bits, of which only the SHA-256 is stored (run_credentials,
+// derived_credentials). A root is bound to its account, run or session, host, container and
+// generation, and expires when idle (no heartbeat for its idle timeout) and at a hard expiry (at
+// most 24 hours). Revoking a root revokes everything derived from it, in the database (see the
+// run_credentials_revoke_cascade trigger), which also tells the gateway (NOTIFY
+// run_credential_revoked). A run that ends, or a session that is archived, revokes its roots.
+//
+// Nothing here logs, and no error carries a token.
+package runcreds
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/zachlatta/intelligence/internal/agenttext"
+)
+
+// Limits and defaults.
+const (
+	DefaultIdleTimeout = 30 * time.Minute
+	MaxHardTTL         = 24 * time.Hour
+	DefaultHostTTL     = 24 * time.Hour // a host-scoped igt_
+	maxNames           = 32             // providers or routes on one gateway token
+	maxNameLen         = 128
+	maxContainerIDLen  = 128
+)
+
+// Refusals. None carries a token or a hash.
+var (
+	ErrInvalid         = errors.New("run credential not recognised")
+	ErrRevoked         = errors.New("run credential revoked")
+	ErrSuspended       = errors.New("run credential suspended")
+	ErrExpired         = errors.New("run credential expired")
+	ErrWrongHost       = errors.New("run credential belongs to another host")
+	ErrWrongContainer  = errors.New("run credential belongs to another container")
+	ErrWrongRun        = errors.New("run credential belongs to another run or session")
+	ErrNotFound        = errors.New("no such run or session for this account")
+	ErrNotPlaced       = errors.New("the run or session is not placed on this host")
+	ErrEnded           = errors.New("the run or session has ended")
+	ErrNotContainer    = errors.New("the run or session does not run in a container")
+	ErrStaleGeneration = errors.New("a newer container generation holds this run's credential")
+	ErrKilled          = errors.New("this container's credential was revoked; start a new generation")
+	ErrBadRequest      = errors.New("bad credential request")
+)
+
+// Owner is what a root credential belongs to: one workflow run or one Grimm session.
+type Owner struct {
+	RunID     string
+	SessionID string
+}
+
+func (o Owner) valid() bool { return (o.RunID == "") != (o.SessionID == "") }
+
+// ok is whether o names exactly one well-formed id: a malformed one is no such run, not a cast
+// error.
+func (o Owner) ok() bool { return o.valid() && (isUUID(o.RunID) || isUUID(o.SessionID)) }
+
+func isUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i, c := range s {
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Credential is a run credential's record, never its token.
+type Credential struct {
+	ID            string
+	AccountID     int64
+	Owner         Owner
+	Host          string
+	ContainerID   string
+	Generation    int
+	Scopes        []string
+	CreatedAt     time.Time
+	HardExpiresAt time.Time
+	IdleTimeout   time.Duration
+}
+
+// Binding is who presents a root: the host (from its host key), the container (from the socket
+// it came through) and, when the route names one, the run or session.
+type Binding struct {
+	Host        string
+	ContainerID string
+	Owner       Owner // zero: any
+}
+
+// MintRequest is a host agent's request for a container's root credential.
+type MintRequest struct {
+	AccountID   int64
+	Host        string // the caller's host, from its host key
+	Owner       Owner
+	ContainerID string
+	Generation  int
+	Scopes      []string
+	IdleTimeout time.Duration // zero: DefaultIdleTimeout
+	HardTTL     time.Duration // zero or over MaxHardTTL: MaxHardTTL
+}
+
+// GatewaySpec is what an igt_ may do: call these providers, use these secret-injection routes,
+// and spend up to BudgetUSD (nil: no budget set). TTL zero: until its root's hard expiry (derived)
+// or DefaultHostTTL (host-scoped).
+type GatewaySpec struct {
+	Providers []string
+	Routes    []string
+	BudgetUSD *float64
+	TTL       time.Duration
+}
+
+// Gateway is a gateway token's record, never its token.
+type Gateway struct {
+	ID              string
+	AccountID       int64
+	RunCredentialID string // "": host-scoped
+	Host            string
+	Providers       []string
+	Routes          []string
+	BudgetUSD       *float64
+	ExpiresAt       time.Time
+}
+
+// Store mints, checks and revokes run credentials, as the database owner.
+type Store struct {
+	DB  *pgxpool.Pool
+	Now func() time.Time // nil: time.Now
+}
+
+// now is the time to the microsecond, as Postgres keeps it, so what Mint returns equals what is
+// read back.
+func (s *Store) now() time.Time {
+	now := time.Now
+	if s.Now != nil {
+		now = s.Now
+	}
+	return now().UTC().Truncate(time.Microsecond)
+}
+
+// Mint issues a root for the container in r. The run or session must be the account's, placed on
+// r.Host, not ended, and on the container runtime. A newer generation replaces (revokes) the live
+// credential; the same container and generation renews it; anything older, or another container at
+// the same generation, is refused.
+func (s *Store) Mint(ctx context.Context, r MintRequest) (Secret, Credential, error) {
+	if !r.Owner.valid() || r.Host == "" || r.ContainerID == "" || len(r.ContainerID) > maxContainerIDLen ||
+		strings.ContainsAny(r.ContainerID, " \t\r\n") || r.Generation < 0 || r.IdleTimeout < 0 || r.HardTTL < 0 {
+		return Secret{}, Credential{}, ErrBadRequest
+	}
+	if !r.Owner.ok() {
+		return Secret{}, Credential{}, ErrNotFound
+	}
+	scopes, err := names(r.Scopes)
+	if err != nil {
+		return Secret{}, Credential{}, err
+	}
+	idle := r.IdleTimeout
+	if idle == 0 {
+		idle = DefaultIdleTimeout
+	}
+	ttl := r.HardTTL
+	if ttl == 0 || ttl > MaxHardTTL {
+		ttl = MaxHardTTL
+	}
+	if idle > ttl {
+		idle = ttl
+	}
+	var (
+		tok  Secret
+		cred Credential
+	)
+	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		col, table, owner := "run_id", "workflow_runs", r.Owner.RunID
+		ended := []string{"succeeded", "failed", "canceled"}
+		if r.Owner.SessionID != "" {
+			col, table, owner = "grimm_session_id", "grimm_sessions", r.Owner.SessionID
+			ended = []string{"archived"}
+		}
+		var host, status, runtime string
+		// Locking the run or session serializes mints for it.
+		err := tx.QueryRow(ctx, `SELECT host, status, runtime FROM `+table+` WHERE id = $1::uuid AND account_id = $2 FOR UPDATE`,
+			owner, r.AccountID).Scan(&host, &status, &runtime)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			return ErrNotFound
+		case err != nil:
+			return err
+		case host != r.Host:
+			return ErrNotPlaced
+		case slices.Contains(ended, status):
+			return ErrEnded
+		case runtime != "container":
+			return ErrNotContainer
+		}
+		now := s.now()
+		var (
+			lastID, lastContainer, lastReason string
+			lastGen                           int
+			lastLive                          bool
+		)
+		err = tx.QueryRow(ctx, `SELECT id::text, container_id, generation, revoked_at IS NULL, revoke_reason
+			FROM run_credentials WHERE `+col+` = $1 ORDER BY generation DESC, created_at DESC LIMIT 1`, owner).
+			Scan(&lastID, &lastContainer, &lastGen, &lastLive, &lastReason)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if err == nil {
+			switch {
+			case r.Generation < lastGen:
+				return ErrStaleGeneration
+			case r.Generation == lastGen && r.ContainerID != lastContainer:
+				return ErrStaleGeneration
+			case r.Generation == lastGen && !lastLive && !slices.Contains([]string{"idle", "ttl", "host_lost", "generation"}, lastReason):
+				// Killed (container exit, manual, anomaly): only a new generation gets a credential.
+				return ErrKilled
+			}
+			// Whatever is live for the run or session goes: a newer generation replaces it, the same
+			// container renews it.
+			reason := "generation"
+			if r.Generation == lastGen {
+				reason = "ttl"
+			}
+			if _, err := tx.Exec(ctx, `UPDATE run_credentials SET revoked_at = $2, revoke_reason = $3
+				WHERE `+col+` = $1 AND revoked_at IS NULL`, owner, now, reason); err != nil {
+				return err
+			}
+		}
+		var hash []byte
+		tok, hash = newToken(RunPrefix)
+		cred = Credential{AccountID: r.AccountID, Owner: r.Owner, Host: r.Host, ContainerID: r.ContainerID,
+			Generation: r.Generation, Scopes: scopes, CreatedAt: now, HardExpiresAt: now.Add(ttl), IdleTimeout: idle}
+		if err := tx.QueryRow(ctx, `INSERT INTO run_credentials
+			(account_id, run_id, grimm_session_id, host, container_id, generation, token_hash, scopes,
+			 created_at, last_used_at, idle_timeout, hard_expires_at)
+			VALUES ($1, nullif($2, '')::uuid, nullif($3, '')::uuid, $4, $5, $6, $7, $8, $9, $9, $10, $11)
+			RETURNING id::text`,
+			r.AccountID, r.Owner.RunID, r.Owner.SessionID, r.Host, r.ContainerID, r.Generation, hash, scopes,
+			now, idle, cred.HardExpiresAt).Scan(&cred.ID); err != nil {
+			return err
+		}
+		return audit(ctx, tx, r.AccountID, "mint", r.Owner.RunID, cred.ID, "", r.Host, r.ContainerID, "", "run credential")
+	})
+	if err != nil {
+		return Secret{}, Credential{}, err
+	}
+	return tok, cred, nil
+}
+
+// Authenticate checks a root presented with b. A root past its idle or hard expiry is revoked
+// (idle, ttl) as it is refused.
+func (s *Store) Authenticate(ctx context.Context, tok string, b Binding) (Credential, error) {
+	hash, ok := hashToken(RunPrefix, tok)
+	if !ok {
+		return Credential{}, ErrInvalid
+	}
+	var (
+		c                  Credential
+		lastUsed           time.Time
+		revoked, suspended bool
+	)
+	err := s.DB.QueryRow(ctx, `SELECT id::text, account_id, coalesce(run_id::text, ''), coalesce(grimm_session_id::text, ''),
+			host, container_id, generation, scopes, created_at, hard_expires_at, idle_timeout,
+			coalesce(last_used_at, created_at), revoked_at IS NOT NULL, suspended_at IS NOT NULL
+		FROM run_credentials WHERE token_hash = $1`, hash).
+		Scan(&c.ID, &c.AccountID, &c.Owner.RunID, &c.Owner.SessionID, &c.Host, &c.ContainerID, &c.Generation, &c.Scopes,
+			&c.CreatedAt, &c.HardExpiresAt, &c.IdleTimeout, &lastUsed, &revoked, &suspended)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return Credential{}, ErrInvalid
+	case err != nil:
+		return Credential{}, err
+	case b.Host == "" || c.Host != b.Host:
+		return Credential{}, ErrWrongHost
+	case b.ContainerID == "" || c.ContainerID != b.ContainerID:
+		return Credential{}, ErrWrongContainer
+	case b.Owner.RunID != "" && b.Owner.RunID != c.Owner.RunID,
+		b.Owner.SessionID != "" && b.Owner.SessionID != c.Owner.SessionID:
+		return Credential{}, ErrWrongRun
+	case revoked:
+		return Credential{}, ErrRevoked
+	case suspended:
+		return Credential{}, ErrSuspended
+	}
+	now := s.now()
+	reason := ""
+	switch {
+	case !now.Before(c.HardExpiresAt):
+		reason = "ttl"
+	case !now.Before(lastUsed.Add(c.IdleTimeout)):
+		reason = "idle"
+	}
+	if reason != "" {
+		if err := s.revokeID(ctx, c.ID, reason); err != nil {
+			return Credential{}, err
+		}
+		return Credential{}, ErrExpired
+	}
+	return c, nil
+}
+
+// Heartbeat records that the host agent still sees the container alive: the idle clock restarts.
+func (s *Store) Heartbeat(ctx context.Context, tok string, b Binding) (Credential, error) {
+	c, err := s.Authenticate(ctx, tok, b)
+	if err != nil {
+		return Credential{}, err
+	}
+	if _, err := s.DB.Exec(ctx, `UPDATE run_credentials SET last_used_at = $2 WHERE id = $1 AND revoked_at IS NULL`,
+		c.ID, s.now()); err != nil {
+		return Credential{}, err
+	}
+	return c, nil
+}
+
+// hostReasons are what a host agent may give for revoking a credential it holds.
+var hostReasons = []string{"container_exit", "manual", "anomaly"}
+
+// Revoke ends a root presented with b, for reason (container_exit, manual or anomaly), and with
+// it everything derived from it. A root already revoked or expired is not an error.
+func (s *Store) Revoke(ctx context.Context, tok string, b Binding, reason string) error {
+	if !slices.Contains(hostReasons, reason) {
+		return ErrBadRequest
+	}
+	c, err := s.Authenticate(ctx, tok, b)
+	switch {
+	case errors.Is(err, ErrRevoked), errors.Is(err, ErrExpired):
+		return nil
+	case errors.Is(err, ErrSuspended):
+		// still the holder's: revoke it below
+		hash, _ := hashToken(RunPrefix, tok)
+		_, err = s.DB.Exec(ctx, `UPDATE run_credentials SET revoked_at = $2, revoke_reason = $3
+			WHERE token_hash = $1 AND revoked_at IS NULL`, hash, s.now(), reason)
+		return err
+	case err != nil:
+		return err
+	}
+	return s.revokeID(ctx, c.ID, reason)
+}
+
+// RevokeByID ends the account's root id for reason (manual or anomaly: the run page's "Kill
+// credentials"), with everything derived from it.
+func (s *Store) RevokeByID(ctx context.Context, accountID int64, id, reason string) error {
+	if reason != "manual" && reason != "anomaly" {
+		return ErrBadRequest
+	}
+	if !isUUID(id) {
+		return ErrNotFound
+	}
+	tag, err := s.DB.Exec(ctx, `UPDATE run_credentials SET revoked_at = $3, revoke_reason = $4
+		WHERE id = $1::uuid AND account_id = $2 AND revoked_at IS NULL`, id, accountID, s.now(), reason)
+	if err == nil && tag.RowsAffected() == 0 {
+		var n int
+		if err := s.DB.QueryRow(ctx, `SELECT count(*) FROM run_credentials WHERE id = $1::uuid AND account_id = $2`,
+			id, accountID).Scan(&n); err != nil {
+			return err
+		}
+		if n == 0 {
+			return ErrNotFound
+		}
+	}
+	return err
+}
+
+func (s *Store) revokeID(ctx context.Context, id, reason string) error {
+	_, err := s.DB.Exec(ctx, `UPDATE run_credentials SET revoked_at = $2, revoke_reason = $3
+		WHERE id = $1 AND revoked_at IS NULL`, id, s.now(), reason)
+	return err
+}
+
+// Sweep revokes every live root past its hard expiry (ttl) or idle timeout (idle), and returns
+// how many it revoked. Run calls it every minute in the server; Authenticate does the same per root.
+func (s *Store) Sweep(ctx context.Context) (int64, error) {
+	now := s.now()
+	tag, err := s.DB.Exec(ctx, `UPDATE run_credentials
+		SET revoked_at = $1,
+		    revoke_reason = CASE WHEN hard_expires_at <= $1 THEN 'ttl' ELSE 'idle' END
+		WHERE revoked_at IS NULL
+		  AND (hard_expires_at <= $1 OR coalesce(last_used_at, created_at) + idle_timeout <= $1)`, now)
+	if err != nil {
+		return 0, err
+	}
+	n := tag.RowsAffected()
+	// Host-scoped gateway tokens have no root to cascade from: they end at their own expiry.
+	if _, err := s.DB.Exec(ctx, `UPDATE derived_credentials SET revoked_at = $1, revoke_result = 'already_expired'
+		WHERE run_credential_id IS NULL AND revoked_at IS NULL AND expires_at <= $1`, now); err != nil {
+		return n, err
+	}
+	return n, nil
+}
+
+// Run sweeps every interval (default a minute) until ctx ends, so an idle or hard-expired root is
+// revoked, and its derived credentials with it, even when nobody presents it again. logf gets
+// sweep errors (nil: dropped); they never carry a token.
+func (s *Store) Run(ctx context.Context, every time.Duration, logf func(format string, args ...any)) {
+	if every <= 0 {
+		every = time.Minute
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		if _, err := s.Sweep(ctx); err != nil && ctx.Err() == nil && logf != nil {
+			logf("run credentials: sweep: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// MintGateway derives an igt_ from the root presented with b. It is bound to the root's host,
+// expires no later than the root, and is revoked with it.
+func (s *Store) MintGateway(ctx context.Context, tok string, b Binding, spec GatewaySpec) (Secret, Gateway, error) {
+	spec, err := spec.clean()
+	if err != nil {
+		return Secret{}, Gateway{}, err
+	}
+	root, err := s.Authenticate(ctx, tok, b)
+	if err != nil {
+		return Secret{}, Gateway{}, err
+	}
+	now := s.now()
+	exp := root.HardExpiresAt
+	if spec.TTL > 0 && now.Add(spec.TTL).Before(exp) {
+		exp = now.Add(spec.TTL)
+	}
+	g := Gateway{AccountID: root.AccountID, RunCredentialID: root.ID, Host: root.Host,
+		Providers: spec.Providers, Routes: spec.Routes, BudgetUSD: spec.BudgetUSD, ExpiresAt: exp}
+	sec, err := s.insertGateway(ctx, &g, now, root.Owner.RunID, root.ContainerID)
+	if err != nil {
+		return Secret{}, Gateway{}, err
+	}
+	return sec, g, nil
+}
+
+// MintHostGateway issues a host-scoped igt_ (no run): usable only from host, within its own
+// budget, until its expiry. It is the V1 canary's gateway bearer.
+func (s *Store) MintHostGateway(ctx context.Context, accountID int64, host string, spec GatewaySpec) (Secret, Gateway, error) {
+	spec, err := spec.clean()
+	if err != nil {
+		return Secret{}, Gateway{}, err
+	}
+	if host == "" {
+		return Secret{}, Gateway{}, ErrBadRequest
+	}
+	ttl := spec.TTL
+	if ttl == 0 || ttl > DefaultHostTTL {
+		ttl = DefaultHostTTL
+	}
+	now := s.now()
+	g := Gateway{AccountID: accountID, Host: host, Providers: spec.Providers, Routes: spec.Routes,
+		BudgetUSD: spec.BudgetUSD, ExpiresAt: now.Add(ttl)}
+	sec, err := s.insertGateway(ctx, &g, now, "", "")
+	if err != nil {
+		return Secret{}, Gateway{}, err
+	}
+	return sec, g, nil
+}
+
+// RevokeGateway ends the account's gateway token id.
+func (s *Store) RevokeGateway(ctx context.Context, accountID int64, id string) error {
+	if !isUUID(id) {
+		return ErrNotFound
+	}
+	tag, err := s.DB.Exec(ctx, `UPDATE derived_credentials SET revoked_at = $3, revoke_result = 'ok'
+		WHERE id = $1::uuid AND account_id = $2 AND kind = 'gateway' AND revoked_at IS NULL`, id, accountID, s.now())
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return err
+}
+
+func (s *Store) insertGateway(ctx context.Context, g *Gateway, now time.Time, runID, container string) (Secret, error) {
+	sec, hash := newToken(GatewayPrefix)
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `INSERT INTO derived_credentials
+			(account_id, run_credential_id, kind, host, token_hash, delivery, providers, routes, budget_usd, minted_at, expires_at)
+			VALUES ($1, nullif($2, '')::uuid, 'gateway', $3, $4, 'exec_env', $5, $6, $7, $8, $9)
+			RETURNING id::text`,
+			g.AccountID, g.RunCredentialID, g.Host, hash, g.Providers, g.Routes, g.BudgetUSD, now, g.ExpiresAt).Scan(&g.ID); err != nil {
+			return err
+		}
+		return audit(ctx, tx, g.AccountID, "mint", runID, g.RunCredentialID, g.ID, g.Host, container, "exec_env", "gateway token")
+	})
+	if err != nil {
+		return Secret{}, err
+	}
+	return sec, nil
+}
+
+func (spec GatewaySpec) clean() (GatewaySpec, error) {
+	var err error
+	if spec.Providers, err = names(spec.Providers); err != nil {
+		return spec, err
+	}
+	if spec.Routes, err = names(spec.Routes); err != nil {
+		return spec, err
+	}
+	if len(spec.Providers)+len(spec.Routes) == 0 || spec.TTL < 0 || spec.BudgetUSD != nil && *spec.BudgetUSD < 0 {
+		return spec, ErrBadRequest
+	}
+	return spec, nil
+}
+
+// names is a sorted, de-duplicated copy of in, refusing blank, long or odd names.
+func names(in []string) ([]string, error) {
+	out := make([]string, 0, len(in))
+	for _, n := range in {
+		if n == "" || len(n) > maxNameLen || strings.ContainsFunc(n, func(r rune) bool {
+			return r <= ' ' || r == ',' || r == '{' || r == '}' || r == '"' || r > '~'
+		}) || agenttext.Validate(n) != nil {
+			return nil, ErrBadRequest // the name is not echoed: it may be anything, even a token
+		}
+		out = append(out, n)
+	}
+	slices.Sort(out)
+	out = slices.Compact(out)
+	if len(out) > maxNames {
+		return nil, ErrBadRequest
+	}
+	return out, nil
+}
+
+// audit appends a secret_events row: by id and name, never a value.
+func audit(ctx context.Context, tx pgx.Tx, account int64, kind, runID, rootID, derivedID, host, container, delivery, detail string) error {
+	_, err := tx.Exec(ctx, `INSERT INTO secret_events
+		(account_id, kind, run_id, run_credential_id, derived_credential_id, host, container_id, delivery, detail)
+		VALUES ($1, $2, nullif($3, '')::uuid, nullif($4, '')::uuid, nullif($5, '')::uuid, $6, $7, $8, $9)`,
+		account, kind, runID, rootID, derivedID, host, container, delivery, detail)
+	return err
+}

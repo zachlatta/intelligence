@@ -1,0 +1,155 @@
+package web
+
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+)
+
+// The V2 run-credential routes: a host mints a root for its container run with its host key,
+// heartbeats it, derives a gateway token from it and revokes it; another host, another container
+// or a V1 run is refused; and no token is stored or echoed anywhere but the minting response.
+func TestRunCredentialRoutes(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	acct := h.(*testServer).fixture.acct
+	keyA := keyOf(t, h, "host-a")
+	keyB := keyOf(t, h, "host-b")
+	var wf, run, v1, session string
+	for _, q := range []struct {
+		sql  string
+		dst  *string
+		args []any
+	}{
+		{`INSERT INTO workflows (account_id, name, version, created_at, updated_at) VALUES ($1, 'task', 1, now(), now()) RETURNING id::text`, &wf, []any{acct.ID}},
+		{`INSERT INTO workflow_versions (workflow_id, version, account_id, definition, created_at) VALUES ($1, 1, $2, '{"steps":[]}'::jsonb, now()) RETURNING workflow_id::text`, new(string), nil},
+		{`INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, created_at, updated_at, runtime)
+			VALUES ($1, $2, 1, 'host-a', 'Run', 'in', 'running', now(), now(), 'container') RETURNING id::text`, &run, nil},
+		{`INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, created_at, updated_at)
+			VALUES ($1, $2, 1, 'host-a', 'Run', 'in', 'running', now(), now()) RETURNING id::text`, &v1, nil},
+		{`INSERT INTO grimm_sessions (account_id, host, repo, branch, runtime) VALUES ($1, 'host-a', '/srv/repo', 'grimm-1', 'container') RETURNING id::text`, &session, []any{acct.ID}},
+	} {
+		args := q.args
+		if args == nil {
+			args = []any{acct.ID, wf}
+			if strings.Contains(q.sql, "workflow_versions") {
+				args = []any{wf, acct.ID}
+			}
+		}
+		if err := d.Owner.QueryRow(t.Context(), q.sql, args...).Scan(q.dst); err != nil {
+			t.Fatalf("%s: %v", q.sql, err)
+		}
+	}
+	bearer := func(k string, root ...string) map[string]string {
+		m := map[string]string{"Authorization": "Bearer " + k}
+		if len(root) > 0 {
+			m[runTokenHeader] = root[0]
+		}
+		return m
+	}
+	var bodies strings.Builder
+	post := func(path, body string, hdr map[string]string, want int) []byte {
+		t.Helper()
+		rec := call(t, anon(h), http.MethodPost, path, body, hdr)
+		if rec.Code != want {
+			t.Fatalf("POST %s: %d %s, want %d", path, rec.Code, rec.Body, want)
+		}
+		if want != http.StatusCreated {
+			bodies.Write(rec.Body.Bytes())
+		} else if rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("POST %s: a token response is cacheable", path)
+		}
+		return rec.Body.Bytes()
+	}
+
+	// Refusals before a credential exists.
+	mint := `{"container_id":"c1","generation":0,"image_digest":"sha256:abc"}`
+	post("/api/v2/runs/"+run+"/credentials", mint, nil, http.StatusUnauthorized)
+	post("/api/v2/runs/"+run+"/credentials", mint, bearer(keyB), http.StatusForbidden)
+	post("/api/v2/runs/"+v1+"/credentials", mint, bearer(keyA), http.StatusConflict)
+	post("/api/v2/runs/not-a-run/credentials", mint, bearer(keyA), http.StatusNotFound)
+	post("/api/v2/runs/"+run+"/credentials", `{"container_id":""}`, bearer(keyA), http.StatusBadRequest)
+
+	var c credentialJSON
+	_ = json.Unmarshal(post("/api/v2/runs/"+run+"/credentials", mint, bearer(keyA), http.StatusCreated), &c)
+	if !strings.HasPrefix(c.Token, "irt_") || c.CredentialID == "" || c.IdleTimeoutSeconds != 1800 {
+		t.Fatalf("minted %+v", c.CredentialID)
+	}
+	root := c.Token
+	// The same container at the same generation renews; another container is a stale generation.
+	post("/api/v2/runs/"+run+"/credentials", `{"container_id":"c2","generation":0}`, bearer(keyA), http.StatusConflict)
+	_ = json.Unmarshal(post("/api/v2/runs/"+run+"/credentials", mint, bearer(keyA), http.StatusCreated), &c)
+	post("/api/v2/run-credentials/heartbeat", `{"container_id":"c1"}`, bearer(keyA, root), http.StatusUnauthorized)
+	root = c.Token
+
+	post("/api/v2/run-credentials/heartbeat", `{"container_id":"c1"}`, bearer(keyA, root), http.StatusOK)
+	post("/api/v2/run-credentials/heartbeat", `{"container_id":"c2"}`, bearer(keyA, root), http.StatusForbidden)
+	post("/api/v2/run-credentials/heartbeat", `{"container_id":"c1"}`, bearer(keyB, root), http.StatusForbidden)
+	tampered := root[:len(root)-1] + "x"
+	if strings.HasSuffix(root, "x") {
+		tampered = root[:len(root)-1] + "y"
+	}
+	post("/api/v2/run-credentials/heartbeat", `{"container_id":"c1"}`, bearer(keyA, tampered), http.StatusUnauthorized)
+
+	var g gatewayTokenJSON
+	_ = json.Unmarshal(post("/api/v2/run-credentials/gateway-tokens", `{"container_id":"c1","providers":["claude"],"routes":["pdw"],"budget_usd":2.5}`,
+		bearer(keyA, root), http.StatusCreated), &g)
+	if !strings.HasPrefix(g.Token, "igt_") || g.Host != "host-a" || g.BudgetUSD == nil || *g.BudgetUSD != 2.5 {
+		t.Fatalf("gateway token %+v", g.CredentialID)
+	}
+	post("/api/v2/run-credentials/gateway-tokens", `{"container_id":"c1","providers":["`+root+`"]}`, bearer(keyA, root), http.StatusBadRequest)
+
+	var hg gatewayTokenJSON
+	_ = json.Unmarshal(post("/api/v2/hosts/gateway-tokens", `{"providers":["claude"],"budget_usd":10}`, bearer(keyB), http.StatusCreated), &hg)
+	if !strings.HasPrefix(hg.Token, "igt_") || hg.Host != "host-b" {
+		t.Fatalf("host gateway token for %q", hg.Host)
+	}
+
+	// A session gets its own.
+	var sc credentialJSON
+	_ = json.Unmarshal(post("/api/v2/grimm/sessions/"+session+"/credentials", `{"container_id":"s1"}`, bearer(keyA), http.StatusCreated), &sc)
+
+	post("/api/v2/run-credentials/revoke", `{"container_id":"c1","reason":"idle"}`, bearer(keyA, root), http.StatusBadRequest)
+	post("/api/v2/run-credentials/revoke", `{"container_id":"c1","reason":"container_exit"}`, bearer(keyA, root), http.StatusOK)
+	post("/api/v2/run-credentials/heartbeat", `{"container_id":"c1"}`, bearer(keyA, root), http.StatusUnauthorized)
+	post("/api/v2/runs/"+run+"/credentials", mint, bearer(keyA), http.StatusConflict)
+	var revoked bool
+	if err := d.Owner.QueryRow(t.Context(), `SELECT revoked_at IS NOT NULL FROM derived_credentials WHERE id = $1`, g.CredentialID).Scan(&revoked); err != nil || !revoked {
+		t.Fatalf("gateway token not revoked with its root (%v)", err)
+	}
+
+	// No token is in any error body, nor anywhere in the database.
+	tokens := []string{root, c.Token, g.Token, hg.Token, sc.Token}
+	for _, tok := range tokens {
+		if strings.Contains(bodies.String(), tok) || strings.Contains(bodies.String(), tok[4:]) {
+			t.Fatal("an error response echoed a token")
+		}
+	}
+	rows, err := d.Owner.Query(t.Context(), `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tables []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		tables = append(tables, n)
+	}
+	if len(tables) < 50 {
+		t.Fatalf("only %d tables", len(tables))
+	}
+	for _, tbl := range tables {
+		for _, tok := range tokens {
+			var n int
+			if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM "`+tbl+`" x WHERE strpos(to_jsonb(x)::text, $1) > 0`, tok[4:]).Scan(&n); err != nil {
+				t.Fatalf("%s: %v", tbl, err)
+			}
+			if n != 0 {
+				t.Fatalf("table %s holds a token", tbl)
+			}
+		}
+	}
+}

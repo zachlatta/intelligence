@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html/template"
+	"log"
 	"net/http"
 	"slices"
 	"strconv"
@@ -25,6 +26,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/hostwatch"
 	"github.com/zachlatta/intelligence/internal/pdwtokens"
+	"github.com/zachlatta/intelligence/internal/runcreds"
 	"github.com/zachlatta/intelligence/internal/secretbox"
 	"github.com/zachlatta/intelligence/internal/subbroker"
 	"github.com/zachlatta/intelligence/internal/timing"
@@ -128,6 +130,7 @@ type app struct {
 	mail             *email.Service // reads connected mailboxes; nil when email triggers are off
 	broker           *subbroker.Broker
 	pdwTokens        *pdwtokens.Issuer // nil: hosts get no PDW access
+	runCreds         *runcreds.Store   // V2 run credentials (irt_) and gateway tokens (igt_)
 	devboxRec        *devbox.Reconciler
 	devboxDet        *devbox.Detector
 	push             *webpush.Store // nil when VAPID is unset
@@ -232,6 +235,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	a.wf.SecretBox = cfg.SecretBox
 	a.wf.Logf = cfg.AdmissionLogf
 	a.broker = &subbroker.Broker{DB: cfg.DB, Box: cfg.SecretBox, Endpoints: cfg.BrokerEndpoints, Now: cfg.Now}
+	a.runCreds = &runcreds.Store{DB: cfg.DB, Now: cfg.Now}
 	if a.pdwTokens = pdwtokens.NewIssuer(cfg.DevboxPDW, cfg.DB, cfg.SecretBox); a.pdwTokens != nil {
 		a.pdwTokens.Now = cfg.Now
 	}
@@ -290,6 +294,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		if cfg.SecretBox != nil {
 			go a.broker.Run(cfg.Context, time.Minute) // the only refresher of the broker's logins
 		}
+		go a.runCreds.Run(cfg.Context, time.Minute, log.Printf) // revokes idle and hard-expired run credentials
 		if a.pdwTokens != nil {
 			go a.pdwTokens.Run(cfg.Context, time.Minute) // expires and revokes hosts' PDW tokens
 		}
@@ -470,6 +475,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("POST /api/workflow-runs/{id}/reply", a.write(a.replyToRun))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/secrets", a.write(a.submitRunSecrets))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/secrets/fetch", a.fetchRunSecret)
+	a.runCredentialRoutes(mux)
 	mux.HandleFunc("POST /api/broker/logins", a.hostWrite(a.enrollBrokerLogin))
 	mux.HandleFunc("POST /api/broker/leases/sync", a.syncBrokerLeases)
 	mux.HandleFunc("POST /api/broker/leases", a.write(a.issueBrokerLeases))

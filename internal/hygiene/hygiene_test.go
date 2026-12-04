@@ -27,6 +27,8 @@ func TestScanFlags(t *testing.T) {
 		{"token", "slack xoxb" + "-1234567890-abcdefghij"},
 		{"token", "aws AKIA" + "ABCDEFGHIJKLMNOP"},
 		{"token", "jwt eyJhbGciOiJIUzI1NiJ9" + ".eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghij"},
+		{"token", "run irt" + "_0123456789abcdefghijABCDEFGHIJ0123456789-_x"},
+		{"token", "ANTHROPIC_AUTH_TOKEN=igt" + "_0123456789abcdefghijABCDEFGHIJ0123456789-_x"},
 	} {
 		got := Scan("f", []byte(tc.text))
 		if len(got) != 1 || got[0].Rule != tc.rule {
@@ -46,6 +48,9 @@ func TestScanAllows(t *testing.T) {
 		"go.sum h1:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG=",
 		"postgres://app:p@db:5432/app",
 		"200.100.64.1 is public",
+		"irt_ and igt_ tokens are 43 characters after the prefix",
+		"shirt" + "_size_and_colour_of_the_team_merch_order_for_v2_launch",
+		"irt" + "_0123456789abcdefghijABCDEFGHIJ0123456789-", // one short
 	} {
 		if got := Scan("f", []byte(text)); len(got) != 0 {
 			t.Errorf("Scan(%q) = %v, want none", text, got)

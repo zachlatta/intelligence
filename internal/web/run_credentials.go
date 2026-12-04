@@ -1,0 +1,210 @@
+package web
+
+import (
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/runcreds"
+)
+
+// V2 run-credential routes (README, Run credentials). Nothing in V1 calls them: a host agent calls them for a
+// container run or session. Every route takes the host key as its bearer. Routes that act on a
+// root credential also take it in runTokenHeader and the container it belongs to in the body; the
+// host agent adds both from the container's socket, so a container never names another.
+//
+// Tokens appear only in the 201 response that mints them (no-store), never in a log or an error.
+
+const runTokenHeader = "X-Intelligence-Run-Token"
+
+func (a *app) runCredentialRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("POST /api/v2/runs/{id}/credentials", a.hostWrite(a.mintRunCredential(false)))
+	mux.HandleFunc("POST /api/v2/grimm/sessions/{id}/credentials", a.hostWrite(a.mintRunCredential(true)))
+	mux.HandleFunc("POST /api/v2/run-credentials/heartbeat", a.hostWrite(a.heartbeatRunCredential))
+	mux.HandleFunc("POST /api/v2/run-credentials/revoke", a.hostWrite(a.revokeRunCredential))
+	mux.HandleFunc("POST /api/v2/run-credentials/gateway-tokens", a.hostWrite(a.mintRunGatewayToken))
+	mux.HandleFunc("POST /api/v2/hosts/gateway-tokens", a.hostWrite(a.mintHostGatewayToken))
+}
+
+type credentialJSON struct {
+	CredentialID       string    `json:"credential_id"`
+	Token              string    `json:"token"`
+	Generation         int       `json:"generation"`
+	HardExpiresAt      time.Time `json:"hard_expires_at"`
+	IdleTimeoutSeconds int64     `json:"idle_timeout_seconds"`
+}
+
+type gatewayTokenJSON struct {
+	CredentialID string    `json:"credential_id"`
+	Token        string    `json:"token"`
+	Host         string    `json:"host"`
+	Providers    []string  `json:"providers"`
+	Routes       []string  `json:"routes"`
+	BudgetUSD    *float64  `json:"budget_usd"`
+	ExpiresAt    time.Time `json:"expires_at"`
+}
+
+type gatewaySpecJSON struct {
+	Providers  []string `json:"providers"`
+	Routes     []string `json:"routes"`
+	BudgetUSD  *float64 `json:"budget_usd"`
+	TTLSeconds int64    `json:"ttl_seconds"`
+}
+
+func (s gatewaySpecJSON) spec() runcreds.GatewaySpec {
+	return runcreds.GatewaySpec{Providers: s.Providers, Routes: s.Routes, BudgetUSD: s.BudgetUSD,
+		TTL: time.Duration(s.TTLSeconds) * time.Second}
+}
+
+// mintRunCredential is POST /api/v2/runs/{id}/credentials (or a Grimm session's):
+// {"container_id", "generation", "image_digest"} → a new irt_ for the container. image_digest is
+// accepted for the container-image allowlist, which a later change checks.
+func (a *app) mintRunCredential(session bool) func(accounts.Account, string) http.HandlerFunc {
+	return func(acct accounts.Account, host string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			var in struct {
+				ContainerID string `json:"container_id"`
+				Generation  int    `json:"generation"`
+				ImageDigest string `json:"image_digest"`
+			}
+			if !decodeJSON(w, r, &in) {
+				return
+			}
+			owner := runcreds.Owner{RunID: r.PathValue("id")}
+			if session {
+				owner = runcreds.Owner{SessionID: r.PathValue("id")}
+			}
+			tok, c, err := a.runCreds.Mint(r.Context(), runcreds.MintRequest{AccountID: acct.ID, Host: host, Owner: owner,
+				ContainerID: in.ContainerID, Generation: in.Generation})
+			if err != nil {
+				runCredentialError(w, err)
+				return
+			}
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSONStatus(w, http.StatusCreated, credentialJSON{CredentialID: c.ID, Token: tok.Reveal(), Generation: c.Generation,
+				HardExpiresAt: c.HardExpiresAt, IdleTimeoutSeconds: int64(c.IdleTimeout / time.Second)})
+		}
+	}
+}
+
+// binding is the root presented with the request: its token header and the body's container.
+func runBinding(r *http.Request, host, container string) (string, runcreds.Binding) {
+	return r.Header.Get(runTokenHeader), runcreds.Binding{Host: host, ContainerID: container}
+}
+
+// heartbeatRunCredential is POST /api/v2/run-credentials/heartbeat {"container_id"}: the
+// container is alive, so its root's idle clock restarts.
+func (a *app) heartbeatRunCredential(_ accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			ContainerID string `json:"container_id"`
+		}
+		if !decodeJSON(w, r, &in) {
+			return
+		}
+		tok, b := runBinding(r, host, in.ContainerID)
+		c, err := a.runCreds.Heartbeat(r.Context(), tok, b)
+		if err != nil {
+			runCredentialError(w, err)
+			return
+		}
+		writeJSON(w, map[string]any{"credential_id": c.ID, "hard_expires_at": c.HardExpiresAt})
+	}
+}
+
+// revokeRunCredential is POST /api/v2/run-credentials/revoke {"container_id", "reason"}
+// (container_exit, manual or anomaly): the root and everything derived from it end.
+func (a *app) revokeRunCredential(_ accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			ContainerID string `json:"container_id"`
+			Reason      string `json:"reason"`
+		}
+		if !decodeJSON(w, r, &in) {
+			return
+		}
+		tok, b := runBinding(r, host, in.ContainerID)
+		if err := a.runCreds.Revoke(r.Context(), tok, b, in.Reason); err != nil {
+			runCredentialError(w, err)
+			return
+		}
+		writeJSON(w, map[string]bool{"revoked": true})
+	}
+}
+
+// mintRunGatewayToken is POST /api/v2/run-credentials/gateway-tokens {"container_id",
+// "providers", "routes", "budget_usd", "ttl_seconds"} → an igt_ derived from the root.
+func (a *app) mintRunGatewayToken(_ accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			ContainerID string `json:"container_id"`
+			gatewaySpecJSON
+		}
+		if !decodeJSON(w, r, &in) {
+			return
+		}
+		tok, b := runBinding(r, host, in.ContainerID)
+		sec, g, err := a.runCreds.MintGateway(r.Context(), tok, b, in.spec())
+		if err != nil {
+			runCredentialError(w, err)
+			return
+		}
+		writeGatewayToken(w, sec, g)
+	}
+}
+
+// mintHostGatewayToken is POST /api/v2/hosts/gateway-tokens {"providers", "routes",
+// "budget_usd", "ttl_seconds"} → a host-scoped igt_ for the calling host (no run): the V1 canary's
+// gateway bearer.
+func (a *app) mintHostGatewayToken(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in gatewaySpecJSON
+		if !decodeJSON(w, r, &in) {
+			return
+		}
+		sec, g, err := a.runCreds.MintHostGateway(r.Context(), acct.ID, host, in.spec())
+		if err != nil {
+			runCredentialError(w, err)
+			return
+		}
+		writeGatewayToken(w, sec, g)
+	}
+}
+
+func writeGatewayToken(w http.ResponseWriter, sec runcreds.Secret, g runcreds.Gateway) {
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSONStatus(w, http.StatusCreated, gatewayTokenJSON{CredentialID: g.ID, Token: sec.Reveal(), Host: g.Host,
+		Providers: g.Providers, Routes: g.Routes, BudgetUSD: g.BudgetUSD, ExpiresAt: g.ExpiresAt})
+}
+
+// runCredentialError answers a refusal with its fixed message: none carries a token.
+func runCredentialError(w http.ResponseWriter, err error) {
+	code := http.StatusInternalServerError
+	msg := "internal error"
+	for _, c := range []struct {
+		err  error
+		code int
+	}{
+		{runcreds.ErrBadRequest, http.StatusBadRequest},
+		{runcreds.ErrInvalid, http.StatusUnauthorized},
+		{runcreds.ErrRevoked, http.StatusUnauthorized},
+		{runcreds.ErrSuspended, http.StatusUnauthorized},
+		{runcreds.ErrExpired, http.StatusUnauthorized},
+		{runcreds.ErrWrongHost, http.StatusForbidden},
+		{runcreds.ErrWrongContainer, http.StatusForbidden},
+		{runcreds.ErrWrongRun, http.StatusForbidden},
+		{runcreds.ErrNotPlaced, http.StatusForbidden},
+		{runcreds.ErrNotFound, http.StatusNotFound},
+		{runcreds.ErrEnded, http.StatusConflict},
+		{runcreds.ErrNotContainer, http.StatusConflict},
+		{runcreds.ErrStaleGeneration, http.StatusConflict},
+		{runcreds.ErrKilled, http.StatusConflict},
+	} {
+		if errors.Is(err, c.err) {
+			code, msg = c.code, c.err.Error()
+			break
+		}
+	}
+	workflowMessage(w, code, msg)
+}

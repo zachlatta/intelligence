@@ -204,6 +204,22 @@ func TestPrivateRedactsCredentials(t *testing.T) {
 	}
 }
 
+// Intelligence V2 run credentials (irt_) and gateway tokens (igt_), in a file or a commit message.
+func TestPrivateFlagsRunAndGatewayTokens(t *testing.T) {
+	r := newRepo(t)
+	root := "irt" + "_0123456789abcdefghijABCDEFGHIJ0123456789-_x"
+	gw := "igt" + "_abcdefghij0123456789ABCDEFGHIJ0123456789_-y"
+	r.write("internal/x/x.go", "package x\n\nconst t = \""+root+"\"\n")
+	r.commit("add x\n\nANTHROPIC_AUTH_TOKEN=" + gw)
+	res := run(t, r.opts())
+	for where, tok := range map[string]string{"internal/x/x.go:3": root, "commit message:3": gw} {
+		p := wantProblem(t, res, CheckPrivate, where, "token")
+		if strings.Contains(p.Reason, tok) || strings.Contains(p.Reason, tok[4:]) {
+			t.Errorf("reason %q prints the credential", p.Reason)
+		}
+	}
+}
+
 func TestPrivateFlagsCommittedDataFiles(t *testing.T) {
 	r := newRepo(t)
 	r.write("internal/x/counts.csv", "a,b\n")

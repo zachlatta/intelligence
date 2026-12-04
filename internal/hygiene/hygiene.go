@@ -56,7 +56,7 @@ var (
 		{"email", regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b`),
 			func(m []string) bool { return emailOK.MatchString(m[0]) }},
 		{"private-key", regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`), nil},
-		{"token", regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|sk-ant-[A-Za-z0-9_-]{20,}|xox[abpr]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,})`), nil},
+		{"token", regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|sk-ant-[A-Za-z0-9_-]{20,}|xox[abpr]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}|(?:irt|igt)_[A-Za-z0-9_-]{43,})`), nil},
 	}
 )
 
@@ -115,7 +115,7 @@ var triggers = [][]string{
 	{"/home/", "/Users/"}, // home-path
 	{"@"},                 // email
 	{"-----BEGIN "},       // private-key
-	{"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "sk-ant-", "xoxa-", "xoxb-", "xoxp-", "xoxr-", "AKIA", "eyJ"}, // token
+	{"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "sk-ant-", "xoxa-", "xoxb-", "xoxp-", "xoxr-", "AKIA", "eyJ", "irt_", "igt_"}, // token (irt_, igt_: Intelligence V2 run and gateway tokens)
 }
 
 const tailnetBit = 1 << 2

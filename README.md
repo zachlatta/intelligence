@@ -212,10 +212,14 @@ The hierarchy is hosts > workspaces > agents:
   an ephemeral PDW token) and `host_pdw_tokens` (each PDW token minted for a host: PDW's token id,
   its end and idle timeout, syncs, why and when it was revoked here and in PDW, and the token only
   as ciphertext sealed with `INTELLIGENCE_SECRETS_KEY`): Subscription broker, below.
-- Run credentials and the agent API gateway (V2 schema; nothing writes these yet):
-  `run_credentials` (each run container's root credential: run, host, container id, generation,
-  scopes, the token's SHA-256 only, last heartbeat, idle timeout, hard expiry, suspension, and
-  revocation in `revoked_at` with `revoke_reason`; at most one live credential per run),
+- Run credentials and the agent API gateway (V2; only the run-credential routes below write
+  them, and nothing in V1 calls those):
+  `run_credentials` (each run or Grimm session container's root credential: its run or
+  `grimm_session_id` (exactly one), host, container id, generation, scopes, the token's SHA-256
+  only, last heartbeat, idle timeout, hard expiry, suspension, and revocation in `revoked_at` with
+  `revoke_reason`; at most one live credential per run or session; revoking one revokes everything
+  derived from it, a run that ends or a session that is archived revokes its own, and every
+  revocation, suspension or deletion sends `NOTIFY run_credential_revoked`),
   `derived_credentials` (every credential minted from one, `kind` `gateway`, `pdw_token`,
   `github_installation`, `vault_secret`, `human_secret`, `provider_access`, `pg_role` or
   `ssh_cert`, with its delivery, upstream reference, a gateway token's hash, providers, routes and
@@ -326,6 +330,43 @@ own, and is the only thing that ever refreshes it (`internal/subbroker`).
   leases) or leaving the broker revokes it here at once and in PDW within a minute; a box that dies
   without a teardown holds a token that ends on its own. Each devbox's agents reach PDW directly,
   not through the agent proxy (Ephemeral devboxes, below).
+
+### Run credentials (V2)
+
+A V2 container run or Grimm session gets its own short-lived credentials, like a Tailscale
+ephemeral key (`internal/runcreds`, `internal/gatewayauth`). Nothing in V1 mints them: a run or
+session on the `paseo` runtime is refused, and only the routes below write them.
+
+- **`irt_`, the root.** Before a container's entrypoint starts, the host agent asks for one with
+  its host key: `POST /api/v2/runs/{id}/credentials` (or `/api/v2/grimm/sessions/{id}/credentials`)
+  `{"container_id","generation"}`. The run or session must be the account's, placed on that host,
+  not ended, and on the `container` runtime. The token is `irt_` and 256 random bits (43 URL-safe
+  base64 characters); only its SHA-256 is stored, bound to the account, run or session, host,
+  container and generation. A run or session has one live root: a newer generation revokes the old
+  (`generation`), the same container and generation renews it (`ttl`), and an older generation or
+  another container at the same one is refused (409). After `container_exit`, `manual` or
+  `anomaly` only a new generation gets one. It lasts 24 hours at most and ends after 30 minutes
+  without a heartbeat (`idle`). The server sweeps every minute and revokes an expired one (as
+  does its next use), with everything derived from it.
+- **Using the root.** Every route that takes a root also takes the host key, and the container the
+  host agent knows from the socket the call came through; the root goes in
+  `X-Intelligence-Run-Token`, so a stolen `irt_` is useless off its host and container.
+- **`igt_`, gateway tokens.** `derived_credentials` rows of kind `gateway`: the providers and
+  secret-injection routes they may use and an estimated budget. One derived from a root is bound to
+  its host and ends no later than the root. A host-scoped one (`POST /api/v2/hosts/gateway-tokens`,
+  no run) carries its own budget and lasts up to 24 hours: the V1 canary's gateway bearer.
+- **Revocation.** Revoking a root revokes everything derived from it in the same transaction
+  (gateway tokens `ok`; other kinds wait for the secret broker's upstream revocation). A run that
+  ends (`run_ended`) or a session that is archived (`session_ended`) revokes its roots. Every
+  revocation, suspension and deletion sends `NOTIFY run_credential_revoked` (`rc:<id>` or
+  `dc:<id>`).
+- **Verifying `igt_`.** The gateway calls `gatewayauth.Verifier.Verify(token, host)` with the
+  tailnet host the request came from, and gets the run, account, providers, routes and budget.
+  Grants are cached in memory for up to 30 seconds only while its `LISTEN run_credential_revoked`
+  connection is up, and dropped as each notification arrives, so a revocation reaches the gateway
+  in milliseconds; while not listening it reads the database every time.
+- Tokens never reach a log, an error or a table: `runcreds.Secret` prints as `irt_…`, and agent
+  text, `make preflight` and the repository scan refuse `irt_` and `igt_` tokens.
 
 ### Hosts that come and go
 
@@ -3514,6 +3555,19 @@ origin (another site's request is refused with 403), and those with a body must 
   no-store`) and records the fetch; 404 for a run not of that host and account, 409 when the
   secret is not given yet, wiped, expired or the run has ended, 503 without
   `INTELLIGENCE_SECRETS_KEY`.
+- `POST /api/v2/runs/{id}/credentials` and `POST /api/v2/grimm/sessions/{id}/credentials` with
+  `{"container_id", "generation", "image_digest"}` and `Authorization: Bearer <the host key>`: a
+  container's `irt_` root (Run credentials, above). 201 `{"credential_id", "token", "generation",
+  "hard_expires_at", "idle_timeout_seconds"}` (`Cache-Control: no-store`); 403 for a run or session
+  placed on another host, 404 for none in the account, 409 for one ended, not on the `container`
+  runtime, or held by a newer generation.
+- `POST /api/v2/run-credentials/heartbeat` `{"container_id"}`, `.../revoke` `{"container_id",
+  "reason"}` (`container_exit`, `manual` or `anomaly`) and `.../gateway-tokens` `{"container_id",
+  "providers", "routes", "budget_usd", "ttl_seconds"}`, each with the host key and the root in
+  `X-Intelligence-Run-Token`: 401 for an unknown, revoked or expired root, 403 for another host or
+  container. `POST /api/v2/hosts/gateway-tokens` `{"providers", "routes", "budget_usd",
+  "ttl_seconds"}` with the host key: a host-scoped `igt_`. Both gateway routes answer 201
+  `{"credential_id", "token", "host", "providers", "routes", "budget_usd", "expires_at"}`.
 - `POST /api/broker/logins` with `{"provider", "login", "file"}` and `Authorization: Bearer <a host
   key>`: `intelligence broker enroll`. Seals `file`, the provider's credential file, as the
   account's broker login (Subscription broker, above). 201 with the login (`id`, `provider`,
