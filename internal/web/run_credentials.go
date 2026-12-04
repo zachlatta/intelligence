@@ -26,6 +26,9 @@ func (a *app) runCredentialRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v2/run-credentials/revoke", a.hostWrite(a.revokeRunCredential))
 	mux.HandleFunc("POST /api/v2/run-credentials/gateway-tokens", a.hostWrite(a.mintRunGatewayToken))
 	mux.HandleFunc("POST /api/v2/hosts/gateway-tokens", a.hostWrite(a.mintHostGatewayToken))
+	mux.HandleFunc("POST /api/v2/hosts/gateway-tokens/{id}/revoke", a.hostWrite(a.revokeHostGatewayToken))
+	// One gateway token, from a signed-in browser session only (a.write): any of the account's.
+	mux.HandleFunc("POST /api/gateway-tokens/{id}/revoke", a.write(a.revokeGatewayToken))
 	// The run page's gateway kill switch: a signed-in browser session only (a.write), never a host
 	// key or an agent.
 	mux.HandleFunc("POST /api/workflow-runs/{id}/gateway/revoke", a.write(a.revokeRunGateway))
@@ -56,6 +59,42 @@ func (a *app) revokeRunGateway(v viewer) http.HandlerFunc {
 			return
 		}
 		writeJSON(w, map[string]any{"revoked": n, "hard": hard})
+	}
+}
+
+// revokeHostGatewayToken is POST /api/v2/hosts/gateway-tokens/{id}/revoke {}: the calling host
+// ends one of its own gateway tokens (its host-scoped bearer at teardown, or one derived from a
+// root on it), and the gateway refuses it within a second or so. Streams in flight finish. 200
+// {"credential_id", "revoked": true}; 404 for a token that is not the host's or not live.
+func (a *app) revokeHostGatewayToken(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in struct{}
+		if !decodeJSON(w, r, &in) {
+			return
+		}
+		id := r.PathValue("id")
+		if err := a.runCreds.RevokeHostGateway(r.Context(), acct.ID, host, id); err != nil {
+			runCredentialError(w, err)
+			return
+		}
+		writeJSON(w, map[string]any{"credential_id": id, "revoked": true})
+	}
+}
+
+// revokeGatewayToken is POST /api/gateway-tokens/{id}/revoke {}: the signed-in account ends one
+// of its gateway tokens, from any host. Same answers as revokeHostGatewayToken.
+func (a *app) revokeGatewayToken(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in struct{}
+		if !decodeJSON(w, r, &in) {
+			return
+		}
+		id := r.PathValue("id")
+		if err := a.runCreds.RevokeGateway(r.Context(), v.acct.ID, id); err != nil {
+			runCredentialError(w, err)
+			return
+		}
+		writeJSON(w, map[string]any{"credential_id": id, "revoked": true})
 	}
 }
 

@@ -403,6 +403,12 @@ session on the `paseo` runtime is refused, and only the routes below write them.
   (409). Streams in flight finish; with `?hard=1` the gateway cuts them too (`NOTIFY
   run_credential_revoked` `cut:<id>` for each of the run's gateway tokens). The run's root is
   untouched. Each use is a `gateway_revocations` row.
+- **Revoking one token.** `POST /api/v2/hosts/gateway-tokens/{id}/revoke` `{}` (the host key) ends
+  one of the calling host's own gateway tokens, such as the V1 canary's bearer at teardown;
+  another host's is 404. `POST /api/gateway-tokens/{id}/revoke` `{}` (signed-in browser session
+  only) ends any of the account's. Both answer `{"credential_id","revoked":true}`, 404 for a token
+  that is not live, and the gateway refuses it within a second or so (the same `NOTIFY`); streams in
+  flight finish.
 - **Revocation.** Revoking a root revokes everything derived from it in the same transaction
   (gateway tokens `ok`; other kinds wait for the secret broker's upstream revocation). A run that
   ends (`run_ended`) or a session that is archived (`session_ended`) revokes its roots. Every

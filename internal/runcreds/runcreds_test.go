@@ -455,6 +455,36 @@ func TestHostScopedGateway(t *testing.T) {
 	}
 }
 
+// A host revokes only its own gateway tokens: another host's, another account's or a malformed id
+// is not found, and a revoked token cannot be revoked again.
+func TestRevokeHostGatewayIsHostScoped(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	_, g, err := f.s.MintHostGateway(ctx, 1, "host-a", GatewaySpec{Providers: []string{"claude"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		account int64
+		host    string
+		id      string
+	}{{1, "host-b", g.ID}, {2, "host-a", g.ID}, {1, "host-a", "nope"}, {1, "", g.ID}} {
+		if err := f.s.RevokeHostGateway(ctx, c.account, c.host, c.id); !errors.Is(err, ErrNotFound) {
+			t.Errorf("account %d host %q id %q: %v", c.account, c.host, c.id, err)
+		}
+	}
+	if err := f.s.RevokeHostGateway(ctx, 1, "host-a", g.ID); err != nil {
+		t.Fatal(err)
+	}
+	var result string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT revoke_result FROM derived_credentials WHERE id = $1 AND revoked_at IS NOT NULL`, g.ID).Scan(&result); err != nil || result != "ok" {
+		t.Fatalf("revoked %q (%v)", result, err)
+	}
+	if err := f.s.RevokeHostGateway(ctx, 1, "host-a", g.ID); !errors.Is(err, ErrNotFound) {
+		t.Errorf("again: %v", err)
+	}
+}
+
 func TestManualRevokeIsAccountScoped(t *testing.T) {
 	t.Parallel()
 	f := setup(t)
