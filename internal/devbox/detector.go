@@ -300,7 +300,7 @@ func (d *Detector) Detect(ctx context.Context) ([]Proposal, error) {
 	rows, err := d.DB.Query(ctx, `SELECT DISTINCT r.account_id
 		FROM workflow_runs r
 		JOIN hosts h ON h.name = r.host
-		WHERE r.status = 'queued'
+		WHERE r.status = 'queued' AND r.runtime = 'paseo'
 		  AND NOT r.start_retry_queued AND r.start_retry_at IS NULL
 		  AND r.launched_at IS NULL AND r.resume_queued_at IS NULL
 		  AND r.workspace_id = '' AND NOT r.started_by_hand
@@ -599,13 +599,14 @@ func (d *Detector) checkGuards(ctx context.Context, q queryRunner, accountID int
 	return nil
 }
 
-// queuedRuns is the account's unlaunched queued runs on primary hosts, oldest first.
+// queuedRuns is the account's unlaunched queued paseo runs on primary hosts, oldest first: a V2
+// container run is not Paseo queue pressure.
 func (d *Detector) queuedRuns(ctx context.Context, q queryRunner, accountID int64) ([]queuedCandidate, error) {
 	rows, err := q.Query(ctx, `SELECT r.id::text, r.host, coalesce(r.moved_at, r.created_at)
 		FROM workflow_runs r
 		JOIN hosts h ON h.name = r.host
 		WHERE r.account_id = $1
-		  AND r.status = 'queued'
+		  AND r.status = 'queued' AND r.runtime = 'paseo'
 		  AND NOT r.start_retry_queued AND r.start_retry_at IS NULL
 		  AND r.launched_at IS NULL AND r.resume_queued_at IS NULL
 		  AND r.workspace_id = '' AND NOT r.started_by_hand
