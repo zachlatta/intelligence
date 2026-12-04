@@ -30,7 +30,8 @@ One binary, thirteen commands:
   The host client reads it over a Unix socket.
 - `intelligence gateway [-http-addr :8443] [-proxy-addr :3128] [-drain-timeout 45m]`: the agent
   API gateway, its own Coolify resource from the same image (Deploy, below): `/healthz`, the
-  Anthropic reverse proxy at `/anthropic/*` (Agent API gateway, below), and a drain on SIGTERM.
+  Anthropic reverse proxy at `/anthropic/*` and the CONNECT egress proxy on `:3128` (Agent API
+  gateway, below), and a drain on SIGTERM.
 - `intelligence workflow`: what a workflow run's agents run on their host to move the run
   (Workflows, below). It reaches the server with the host's key.
 - `intelligence grimm ctl|bus`: what a Grimm session's manager and workers run on their host to hire,
@@ -416,6 +417,30 @@ each CLI behaves behind it.
   and are replayed once it is back, by this process or the next. A row the database refuses on
   replay (its account deleted meanwhile) is dropped. No token reaches a log, a row, an error or a
   response header.
+- **CONNECT egress (proxy port, `:3128`).** General egress for everything that is not a provider
+  API (git, npm, Go modules, pip): `HTTPS_PROXY=http://run:<igt_ token>@<gateway>:3128`. Each
+  `CONNECT host:port` carries the token in `Proxy-Authorization`: Basic with the token as the
+  password (or the user), Basic with the bare token, or Bearer. It is checked as for the provider
+  routes, against the caller's tailnet host; a missing, unknown, expired, revoked or other host's
+  token, or a caller that is not a tailnet node, is 407 with a `Basic` challenge, on a connection
+  left open so the client can answer it (curl's and git's `anyauth`). Only `CONNECT` is served
+  (405 otherwise). The gateway resolves the target itself, so clients need no DNS, and refuses
+  with 403 a name or any resolved address on the deny list (`-connect-deny`) and any loopback,
+  private, link-local, tailnet (CGNAT) or `localhost` destination, so a run cannot reach the
+  gateway's own machine or the tailnet through it; it dials the address it checked. An unresolvable
+  or unreachable target is 502 (504 on timeout). After the 200 it reads the client's TLS
+  ClientHello for its SNI without holding up a server that speaks first (an SSH banner); a denied
+  SNI is cut before a byte reaches the destination. It never terminates TLS: the tunnel is opaque
+  (`ConnectProxy.Route` is where allowlisted interception plugs in). Behind
+  `tailscale serve --tcp --proxy-protocol 2` connections come from loopback, so the caller is the
+  PROXY protocol header's source (v1 or v2, `-trust-forwarded`); a loopback connection without one
+  is refused. A tunnel idle for 10 minutes is cut; on SIGTERM, tunnels idle for 5 seconds are
+  closed and busy ones waited for, up to the drain timeout.
+- **Egress accounting.** Bytes each way and tunnels opened are summed in memory per run (or host,
+  for a host-scoped token), caller host, SNI (the CONNECT host when there is none) and minute, and
+  added to `gateway_egress` every second. While the database is unreachable the sums stay in memory
+  (up to 100,000 rows; past it new rows are dropped and logged), and what is left at exit is
+  written to a file in the spool directory, which the next flush of a gateway sharing it adds back.
 
 ### Hosts that come and go
 
@@ -4062,20 +4087,21 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
 - Agent API gateway: `intelligence gateway` runs from the same image as a separate Coolify
   resource, pinned to a `gateway-v<N>` tag that moves only when the gateway changes, so a server
   deploy never restarts it. It answers `GET /healthz` (200, `ok <version>`) and serves the provider
-  proxies (Agent API gateway, above) on its HTTP port, accepts connections on its proxy port and
-  closes them at once (the CONNECT proxy comes later), and on SIGTERM stops accepting, waits for
-  requests in flight, and exits (1 if the drain timeout cut any). It needs the server's
+  proxies (Agent API gateway, above) on its HTTP port and the CONNECT egress proxy on its proxy
+  port (without a database it accepts there and closes at once), and on SIGTERM stops accepting,
+  waits for requests and tunnels in flight, and exits (1 if the drain timeout cut any). It needs the server's
   `DATABASE_URL` and `INTELLIGENCE_SECRETS_KEY`; without `DATABASE_URL` it serves `/healthz` only.
   Flags, each falling back to its environment variable:
 
   | Flag | Environment | Default | What it is |
   | --- | --- | --- | --- |
   | `-http-addr` | `INTELLIGENCE_GATEWAY_HTTP_ADDR` | `:8443` | HTTP listen address (`tailscale serve` terminates TLS in front) |
-  | `-proxy-addr` | `INTELLIGENCE_GATEWAY_PROXY_ADDR` | `:3128` | Proxy listen address (a tailnet TCP forward in front) |
+  | `-proxy-addr` | `INTELLIGENCE_GATEWAY_PROXY_ADDR` | `:3128` | CONNECT proxy listen address (a tailnet TCP forward with the PROXY protocol in front) |
   | `-drain-timeout` | `INTELLIGENCE_GATEWAY_DRAIN_TIMEOUT` | `45m` | How long SIGTERM waits for requests in flight |
   | `-tailscale-socket` | `INTELLIGENCE_GATEWAY_TAILSCALE_SOCKET` | `/var/run/tailscale/tailscaled.sock` | tailscaled's local API, for WhoIs |
-  | `-trust-forwarded` | `INTELLIGENCE_GATEWAY_TRUST_FORWARDED` | `true` | On loopback connections (`tailscale serve`), the caller is the last `X-Forwarded-For` entry |
-  | `-spool-dir` | `INTELLIGENCE_GATEWAY_SPOOL_DIR` | the temp dir's `intelligence-gateway-spool` | Where request records wait while the database is unreachable; mount a volume to keep them across restarts |
+  | `-trust-forwarded` | `INTELLIGENCE_GATEWAY_TRUST_FORWARDED` | `true` | On loopback connections (`tailscale serve`), the caller is the last `X-Forwarded-For` entry, or on the proxy port the PROXY protocol header's source |
+  | `-connect-deny` | `INTELLIGENCE_GATEWAY_CONNECT_DENY` | empty | Comma-separated host names (each with its subdomains), IPs and CIDR prefixes the CONNECT proxy refuses |
+  | `-spool-dir` | `INTELLIGENCE_GATEWAY_SPOOL_DIR` | the temp dir's `intelligence-gateway-spool` | Where request records and unwritten egress counts wait while the database is unreachable; mount a volume to keep them across restarts |
   | `-spool-max-bytes` | `INTELLIGENCE_GATEWAY_SPOOL_MAX_BYTES` | `67108864` (64 MiB) | The spool's bound |
 
   `INTELLIGENCE_GATEWAY_CA` is the path to the gateway's CA (never in Git; the gateway does not read

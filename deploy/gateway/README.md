@@ -10,9 +10,9 @@ server, run as a **separate Coolify resource** so the two deploy on their own sc
 - A gateway bug must not take down the UI and workflow engine, nor the reverse.
 
 It answers `GET /healthz` and serves the Anthropic reverse proxy (`/anthropic/*`, with run-token
-checks; the main README's Agent API gateway section) on its HTTP port, accepts connections on its
-proxy port and closes them at once, and drains on SIGTERM. The other providers and the CONNECT
-proxy come later, into this same deployment.
+checks; the main README's Agent API gateway section) on its HTTP port and the CONNECT egress proxy
+(the same token, in `Proxy-Authorization`) on its proxy port, and drains both on SIGTERM. The
+other providers and TLS interception come later, into this same deployment.
 
 ## The Coolify resource
 
@@ -47,15 +47,18 @@ the container, for example a sidecar sharing its network), never on a public add
 | Port | In the container | On the tailnet |
 | --- | --- | --- |
 | 8443 | Plain HTTP (`/healthz` and the provider proxies) | `tailscale serve --bg --https 8443 http://localhost:8443`: Tailscale terminates TLS |
-| 3128 | TCP (later the CONNECT proxy) | `tailscale serve --bg --tcp 3128 tcp://localhost:3128`: a plain TCP forward |
+| 3128 | The CONNECT proxy | `tailscale serve --bg --tcp 3128 --proxy-protocol 2 tcp://localhost:3128`: a TCP forward that names the caller in a PROXY protocol header |
 
 A Tailscale ACL lets only tagged agent runners reach these two ports. Tailnet membership alone is
-not trust: requests will also carry a run token the gateway checks.
+not trust: requests also carry a run token the gateway checks against the caller's tailnet host.
+The TCP forward connects from localhost, so without `--proxy-protocol` the gateway cannot tell who
+called and refuses every connection on 3128.
 
 ### Graceful drain
 
 On SIGTERM the gateway stops accepting on both ports, waits for requests in flight to finish, and
-exits 0. A request still open when the drain timeout passes is cut, and the gateway exits 1. The
+exits 0. CONNECT tunnels idle for 5 seconds are closed rather than waited for, so kept-alive
+connections do not hold the drain. A request still open when the drain timeout passes is cut, and the gateway exits 1. The
 timeout defaults to 45 minutes, the longest agent turn it must not cut; set it with
 `-drain-timeout` or `INTELLIGENCE_GATEWAY_DRAIN_TIMEOUT`. Docker sends SIGKILL when the stop grace
 period ends, so that period must be longer than the drain timeout, or the drain is cut short.
@@ -70,12 +73,13 @@ Each flag falls back to its environment variable, then its default. Set them in 
 | `-proxy-addr` | `INTELLIGENCE_GATEWAY_PROXY_ADDR` | `:3128` | Proxy listen address |
 | `-drain-timeout` | `INTELLIGENCE_GATEWAY_DRAIN_TIMEOUT` | `45m` | How long SIGTERM waits for requests in flight |
 | `-tailscale-socket` | `INTELLIGENCE_GATEWAY_TAILSCALE_SOCKET` | `/var/run/tailscale/tailscaled.sock` | tailscaled's local API, for WhoIs |
-| `-trust-forwarded` | `INTELLIGENCE_GATEWAY_TRUST_FORWARDED` | `true` | On loopback connections, the caller is the last `X-Forwarded-For` entry |
-| `-spool-dir` | `INTELLIGENCE_GATEWAY_SPOOL_DIR` | the temp dir's `intelligence-gateway-spool` | Where request records wait while the database is down |
+| `-trust-forwarded` | `INTELLIGENCE_GATEWAY_TRUST_FORWARDED` | `true` | On loopback connections, the caller is the last `X-Forwarded-For` entry (HTTP) or the PROXY protocol header's source (3128) |
+| `-connect-deny` | `INTELLIGENCE_GATEWAY_CONNECT_DENY` | empty | Host names (with subdomains), IPs and CIDRs the CONNECT proxy refuses, comma-separated |
+| `-spool-dir` | `INTELLIGENCE_GATEWAY_SPOOL_DIR` | the temp dir's `intelligence-gateway-spool` | Where request records and egress counts wait while the database is down |
 | `-spool-max-bytes` | `INTELLIGENCE_GATEWAY_SPOOL_MAX_BYTES` | `67108864` | The spool's bound in bytes |
 
 The gateway also reads the server's `DATABASE_URL` (owner) and `INTELLIGENCE_SECRETS_KEY`, to check
-run tokens, open the broker's sealed logins and write `gateway_requests`. Without `DATABASE_URL` it
+run tokens, open the broker's sealed logins and write `gateway_requests` and `gateway_egress`. Without `DATABASE_URL` it
 serves `/healthz` only. It needs tailscaled's socket mounted (the sidecar's) for WhoIs, and the
 tailnet's `tailscale serve` in front, so the caller arrives in `X-Forwarded-For` on loopback. Mount
 a volume at the spool directory to keep spooled records across a restart.
