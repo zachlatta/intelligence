@@ -2,13 +2,14 @@
 // beside the server (deploy/gateway): the one place agents' model API traffic leaves from.
 //
 // Its HTTP port serves /healthz and the provider reverse proxies (Proxy): /anthropic/* for Claude
-// Code and /openai/* for Codex. Each request carries a run's igt_ gateway token, checked by
-// gatewayauth against the tailnet host it came from; the gateway swaps it for the broker login's
-// access token, read from its sealed row (Logins), streams the response back as it comes, and
-// records usage in gateway_requests (Recorder). Its proxy port is the CONNECT proxy (ConnectProxy):
-// general egress for git, npm and the rest, with the same token check, counted per run and
-// destination in gateway_egress (Egress). Without a database the proxy port accepts and at once
-// closes connections. On SIGTERM it drains both.
+// Code, /openai/* for Codex and /google/* for Antigravity. Each request carries a run's igt_
+// gateway token, checked by gatewayauth against the tailnet host it came from; the gateway swaps
+// it for the broker login's access token, read from its sealed row (Logins), streams the response
+// back as it comes, and records usage in gateway_requests (Recorder). Its proxy port is the CONNECT
+// proxy (ConnectProxy): general egress for git, npm and the rest, with the same token check,
+// counted per run and destination in gateway_egress (Egress); with a CA (INTELLIGENCE_GATEWAY_CA)
+// it intercepts TLS for Antigravity's few hard-coded Google hosts (Intercept). Without a database
+// the proxy port accepts and at once closes connections. On SIGTERM it drains both.
 package gateway
 
 import (
@@ -53,6 +54,9 @@ type Config struct {
 	Connect *ConnectProxy
 	// ConnectDeny is the CONNECT proxy's deny list.
 	ConnectDeny DenyList
+	// CAPath (INTELLIGENCE_GATEWAY_CA) is the interception CA's certificate and key, PEM, read at
+	// start. Empty: the CONNECT proxy intercepts nothing.
+	CAPath string
 
 	// DatabaseURL (DATABASE_URL) is the server's database, as its owner. Empty: no provider routes,
 	// only /healthz.
@@ -72,7 +76,7 @@ type Config struct {
 // then to its default.
 func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (Config, error) {
 	c := Config{HTTPAddr: ":8443", ProxyAddr: ":3128", DrainTimeout: DefaultDrainTimeout,
-		DatabaseURL: getenv("DATABASE_URL"), SecretsKey: getenv("INTELLIGENCE_SECRETS_KEY"),
+		DatabaseURL: getenv("DATABASE_URL"), SecretsKey: getenv("INTELLIGENCE_SECRETS_KEY"), CAPath: getenv("INTELLIGENCE_GATEWAY_CA"),
 		TailscaleSocket: DefaultTailscaleSocket, TrustForwarded: true,
 		SpoolDir: filepath.Join(os.TempDir(), "intelligence-gateway-spool"), SpoolMax: DefaultSpoolMax}
 	if v := getenv("INTELLIGENCE_GATEWAY_TAILSCALE_SOCKET"); v != "" {
@@ -118,6 +122,7 @@ func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (C
 	fs.BoolVar(&c.TrustForwarded, "trust-forwarded", c.TrustForwarded, "on loopback connections (tailscale serve), take the caller from X-Forwarded-For; env INTELLIGENCE_GATEWAY_TRUST_FORWARDED")
 	fs.StringVar(&c.SpoolDir, "spool-dir", c.SpoolDir, "where request records wait while the database is unreachable; env INTELLIGENCE_GATEWAY_SPOOL_DIR")
 	fs.Int64Var(&c.SpoolMax, "spool-max-bytes", c.SpoolMax, "the spool's bound; env INTELLIGENCE_GATEWAY_SPOOL_MAX_BYTES")
+	fs.StringVar(&c.CAPath, "ca", c.CAPath, "PEM file with the interception CA's certificate and key; empty intercepts nothing; env INTELLIGENCE_GATEWAY_CA")
 	fs.StringVar(&deny, "connect-deny", deny, "comma-separated hosts (with their subdomains), IPs and CIDRs the CONNECT proxy refuses; env INTELLIGENCE_GATEWAY_CONNECT_DENY")
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
@@ -164,6 +169,13 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		log.Printf("intelligence gateway: no DATABASE_URL, so no provider routes: /healthz only")
 		return Serve(ctx, c, httpLn, proxyLn)
 	}
+	var ca *CA
+	if c.CAPath != "" {
+		if ca, err = LoadCA(c.CAPath); err != nil {
+			_, _ = httpLn.Close(), proxyLn.Close()
+			return err
+		}
+	}
 	box, err := secretbox.New(c.SecretsKey)
 	if err != nil {
 		_, _ = httpLn.Close(), proxyLn.Close()
@@ -181,7 +193,7 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 	egress := &Egress{Store: &EgressDBStore{DB: pool}, SpoolDir: c.SpoolDir}
 	whois := &TailscaleWhoIs{Socket: c.TailscaleSocket}
 	c.Routes = &Proxy{
-		Providers:                  []*Provider{Anthropic(nil), OpenAI(nil)},
+		Providers:                  []*Provider{Anthropic(nil), OpenAI(nil), Google(nil)},
 		Verifier:                   verifier,
 		WhoIs:                      whois,
 		Logins:                     logins,
@@ -194,6 +206,14 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		Egress:                         egress,
 		Deny:                           c.ConnectDeny,
 		TrustProxyProtocolFromLoopback: c.TrustForwarded,
+	}
+	if ca != nil {
+		// Intercepted requests are served like the provider routes', with their own upstream
+		// connections (verified against the system's roots), never the client's tunnel.
+		c.Connect.Local = (&Intercept{CA: ca, Proxy: &Proxy{Logins: logins, Recorder: recorder}}).Local
+		log.Printf("intelligence gateway: intercepting TLS for antigravity's hard-coded Google hosts with %v", ca)
+	} else {
+		log.Printf("intelligence gateway: no INTELLIGENCE_GATEWAY_CA, so the CONNECT proxy intercepts nothing")
 	}
 	// The listeners and the recorder outlive ctx (SIGTERM) until the drain is over, so the last
 	// streams are still checked against revocations and recorded.

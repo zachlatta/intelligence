@@ -481,6 +481,34 @@ each CLI behaves behind it.
   pass through. `Accept-Encoding` is narrowed to what the usage tap reads (Codex offers `zstd`). A
   stream ends at `response.completed` (or `response.incomplete` / `response.failed`): the gateway
   closes it to the client then, as Codex streams were seen held open after it.
+- **Antigravity / agy (base-URL mode, plus interception).** agy runs with
+  `CLOUD_CODE_URL=<gateway>/google` and a placeholder `~/.gemini/antigravity-cli/antigravity-oauth-token`
+  whose access token is the run's `igt_` token (its expiry in the future), which it sends as its
+  bearer. Only the Cloud Code RPCs agy makes are forwarded, all `POST /v1internal:<rpc>`
+  (`loadCodeAssist`, `fetchAdminControls`, `fetchUserInfo`, `fetchAvailableModels`,
+  `listExperiments`, `retrieveUserQuotaSummary`, `writeTrajectoryAcls`, `streamGenerateContent`),
+  to `daily-cloudcode-pa.googleapis.com`, with the login's Google access token as the bearer;
+  anything else is 403 in Google's error shape (`{"error": {"message", "status"}}`). What does not
+  follow `CLOUD_CODE_URL` reaches the gateway through the CONNECT proxy
+  (`HTTPS_PROXY=http://run:<igt_ token>@<gateway>:3128`, with `SSL_CERT_FILE` holding the system
+  roots plus the gateway CA), which intercepts TLS for four hosts only, by name, on port 443, and
+  only for a token that allows `antigravity`: `www.googleapis.com` (`GET /oauth2/v2/userinfo`) and
+  `aicode.googleapis.com` (`/v1alpha:fetchConfig`) get the login's bearer like the route above;
+  `play.googleapis.com` (telemetry) is refused, so the run token is never sent there; and agy's
+  refresh, `POST oauth2.googleapis.com/token` with `grant_type=refresh_token`, is answered by the
+  gateway with the run token as the access token and `expires_in` the run token's remaining
+  seconds, with no refresh token, and never forwarded (any other request there is refused). The
+  gateway never connects to `play` or `oauth2`; it answers the client's TLS with a leaf
+  certificate for the host minted from its CA (`INTELLIGENCE_GATEWAY_CA`, cached in memory a day
+  at a time), cuts a ClientHello that names another server, and sends allowed requests to the
+  real host over its own TLS connection, verified against the system roots. Every other CONNECT,
+  including these hosts on another port or by address, and every tunnel of a token without
+  `antigravity`, is untouched: the client sees the real certificate. Usage is `usageMetadata`,
+  which each `streamGenerateContent` chunk carries cumulatively, so the last one counts:
+  `promptTokenCount` less `cachedContentTokenCount` is the input, the cached part the cache read,
+  and `candidatesTokenCount` plus `thoughtsTokenCount` the output (the thoughts its reasoning), so
+  the classes add up to `totalTokenCount`. Intercepted requests are recorded too, their path
+  prefixed with the host. Google sends no quota headers.
 - **No WebSockets yet.** A request asking to upgrade is refused with 403 on every provider until the
   frame relay lands; Codex then uses SSE.
 - **Who may call.** The token is checked with `gatewayauth` against the tailnet host the request
@@ -534,8 +562,8 @@ each CLI behaves behind it.
   gateway's own machine or the tailnet through it; it dials the address it checked. An unresolvable
   or unreachable target is 502 (504 on timeout). After the 200 it reads the client's TLS
   ClientHello for its SNI without holding up a server that speaks first (an SSH banner); a denied
-  SNI is cut before a byte reaches the destination. It never terminates TLS: the tunnel is opaque
-  (`ConnectProxy.Route` is where allowlisted interception plugs in). Behind
+  SNI is cut before a byte reaches the destination. It terminates TLS only for antigravity's
+  intercepted hosts (above); every other tunnel is opaque. Behind
   `tailscale serve --tcp --proxy-protocol 2` connections come from loopback, so the caller is the
   PROXY protocol header's source (v1 or v2, `-trust-forwarded`); a loopback connection without one
   is refused. A tunnel idle for 10 minutes is cut; on SIGTERM, tunnels idle for 5 seconds are
@@ -4212,9 +4240,10 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   | `-connect-deny` | `INTELLIGENCE_GATEWAY_CONNECT_DENY` | empty | Comma-separated host names (each with its subdomains), IPs and CIDR prefixes the CONNECT proxy refuses |
   | `-spool-dir` | `INTELLIGENCE_GATEWAY_SPOOL_DIR` | the temp dir's `intelligence-gateway-spool` | Where request records and unwritten egress counts wait while the database is unreachable; mount a volume to keep them across restarts |
   | `-spool-max-bytes` | `INTELLIGENCE_GATEWAY_SPOOL_MAX_BYTES` | `67108864` (64 MiB) | The spool's bound |
+  | `-ca` | `INTELLIGENCE_GATEWAY_CA` | empty | Path to a PEM file with the interception CA's certificate and private key; empty intercepts nothing |
 
-  `INTELLIGENCE_GATEWAY_CA` is the path to the gateway's CA (never in Git; the gateway does not read
-  it yet). Run tokens are opaque and looked up by hash, so there is no signing key to configure.
+  The CA file is never in Git: the gateway reads it once at start (a missing, unparsable, non-CA
+  or mismatched file stops it) and never writes it or its key anywhere. Run tokens are opaque and looked up by hash, so there is no signing key to configure.
   `deploy/gateway/README.md` has the resource's settings, ports, tailnet and release steps.
 - Host: once per host, run `curl -fsSL <server>/install-host | bash` (no repository checkout or Go
   needed: it downloads the host binary from `/api/host/binary/{os}/{arch}`, verifies its SHA-256

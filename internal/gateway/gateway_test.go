@@ -350,3 +350,24 @@ func TestServeRunsTheConnectProxyAndDrainsIt(t *testing.T) {
 		t.Fatal("Serve outlived its drain timeout")
 	}
 }
+
+func TestParseGatewayCAPath(t *testing.T) {
+	t.Parallel()
+	env := map[string]string{}
+	getenv := func(k string) string { return env[k] }
+	var stderr bytes.Buffer
+	c, err := ParseConfig(nil, getenv, &stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.CAPath != "" {
+		t.Errorf("default CA path %q, want none (no interception)", c.CAPath)
+	}
+	env["INTELLIGENCE_GATEWAY_CA"] = "/run/secrets/gateway-ca.pem"
+	if c, err = ParseConfig(nil, getenv, &stderr); err != nil || c.CAPath != "/run/secrets/gateway-ca.pem" {
+		t.Errorf("env: %q, %v", c.CAPath, err)
+	}
+	if c, err = ParseConfig([]string{"-ca", "/other.pem"}, getenv, &stderr); err != nil || c.CAPath != "/other.pem" {
+		t.Errorf("flag: %q, %v", c.CAPath, err)
+	}
+}

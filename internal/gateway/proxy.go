@@ -263,8 +263,16 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	p.serveGranted(w, r, prov, rest, rest, grant, host, start)
+}
+
+// serveGranted serves a request whose gateway token is verified, from host: the provider and
+// path policy, the login, the injection, the stream and its record (with recPath as its path).
+// The provider routes and the CONNECT interception both end here.
+func (p *Proxy) serveGranted(w http.ResponseWriter, r *http.Request, prov *Provider, rest, recPath string, grant gatewayauth.Grant, host string, start time.Time) {
+	ctx := r.Context()
 	rec := Record{AccountID: grant.AccountID, RunID: grant.RunID, CredentialID: grant.CredentialID, Host: host,
-		Provider: prov.Name, Path: rest, StartedAt: start}
+		Provider: prov.Name, Path: recPath, StartedAt: start}
 	defer func() { p.finish(&rec, start) }()
 	refuseRecorded := func(status int, typ, msg string) {
 		rec.Status, rec.ErrorType = status, typ

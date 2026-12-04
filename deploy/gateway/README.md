@@ -78,6 +78,7 @@ Each flag falls back to its environment variable, then its default. Set them in 
 | `-connect-deny` | `INTELLIGENCE_GATEWAY_CONNECT_DENY` | empty | Host names (with subdomains), IPs and CIDRs the CONNECT proxy refuses, comma-separated |
 | `-spool-dir` | `INTELLIGENCE_GATEWAY_SPOOL_DIR` | the temp dir's `intelligence-gateway-spool` | Where request records and egress counts wait while the database is down |
 | `-spool-max-bytes` | `INTELLIGENCE_GATEWAY_SPOOL_MAX_BYTES` | `67108864` | The spool's bound in bytes |
+| `-ca` | `INTELLIGENCE_GATEWAY_CA` | empty | PEM file with the interception CA's certificate and key; empty intercepts nothing |
 
 The gateway also reads the server's `DATABASE_URL` (owner) and `INTELLIGENCE_SECRETS_KEY`, to check
 run tokens, open the broker's sealed logins and write `gateway_requests` and `gateway_egress`. Without `DATABASE_URL` it
@@ -87,9 +88,11 @@ port) or a PROXY protocol header (proxy port). Mount
 a volume at the spool directory to keep spooled records across a restart.
 
 `INTELLIGENCE_GATEWAY_CA` is the **path** inside the container to the gateway's CA certificate and
-key (PEM), which the CONNECT proxy will use to intercept TLS for an allowlist of provider hosts.
-Generate the CA outside this repository and mount it from Coolify's secret storage; the CA, its
-key and its path's contents are never committed. The gateway does not read it yet.
+key (PEM, one file), which the CONNECT proxy uses to intercept TLS for antigravity's hard-coded
+Google hosts (README, Agent API gateway). Generate the CA outside this repository and mount it from
+Coolify's secret storage; the CA, its key and its path's contents are never committed. The gateway
+reads it once at start and refuses to start if it is missing, unparsable, not a CA or not matched by
+its key; unset, it intercepts nothing. Only V2 run containers trust its certificate (never hosts).
 
 There is no signing key for run tokens: they are opaque random values the gateway looks up by
 hash in Postgres, so no `INTELLIGENCE_RUN_TOKEN_KEY` exists to set or leak.
