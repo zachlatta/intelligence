@@ -26,6 +26,10 @@ COMMENT ON COLUMN derived_credentials.cap_source IS
 COMMENT ON COLUMN derived_credentials.cap_exceeded_at IS
     'When the gateway first refused a request of this token for being over its cap';
 
+-- The gateway sums a host-scoped or session token's use by credential on every request it checks
+-- against the cap (a run's token sums by run_id, already indexed).
+CREATE INDEX gateway_requests_credential ON gateway_requests (credential_id) WHERE credential_id IS NOT NULL;
+
 -- A V2 run the gateway stopped for its token cap waits here until its cap is raised or it is
 -- canceled (doc 04 §2.3 a). Only container runs ever enter it.
 ALTER TABLE workflow_runs DROP CONSTRAINT workflow_runs_status_check;
@@ -178,3 +182,5 @@ LEFT JOIN LATERAL (
 
 COMMENT ON VIEW run_gateway_budgets IS
     'Each V2 run''s gateway token use against the cap of its newest gateway token, its live gateway tokens, and its newest gateway revocation (security_invoker: account rows only)';
+
+COMMENT ON COLUMN notification_events.kind IS 'Notification category: grimm_reply, grimm_proposal, grimm_ask, grimm_run_failed, workflow_ask, workflow_failed, gateway_budget (test: retired test events)';

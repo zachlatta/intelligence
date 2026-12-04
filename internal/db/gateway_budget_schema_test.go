@@ -105,6 +105,22 @@ func TestGatewayBudgetViews(t *testing.T) {
 	}
 }
 
+// The gateway sums a host-scoped or session token's use by credential_id on every request it
+// checks against a cap, so gateway_requests has an index that leads with it.
+func TestGatewayRequestsIndexedByCredential(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	var n int
+	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM pg_index i
+		JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+		WHERE i.indrelid = 'gateway_requests'::regclass AND a.attname = 'credential_id'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n == 0 {
+		t.Error("no index on gateway_requests leads with credential_id")
+	}
+}
+
 func TestGatewayBudgetConstraints(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
