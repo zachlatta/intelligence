@@ -1,0 +1,46 @@
+{
+  "method": "POST",
+  "path": "/backend-api/codex/responses",
+  "request_headers": {
+    "accept": "text/event-stream",
+    "accept-encoding": "zstd,gzip",
+    "authorization": "Bearer <env_key value>",
+    "content-length": "55941",
+    "content-type": "application/json",
+    "originator": "codex-tui",
+    "session-id": "00000000-0000-4000-8000-000000000021",
+    "thread-id": "00000000-0000-4000-8000-000000000021",
+    "user-agent": "codex-tui/0.173.0 (Ubuntu 26.4.0; x86_64) xterm-256color (codex-tui; 0.173.0)",
+    "x-client-request-id": "<redacted>",
+    "x-codex-beta-features": "remote_compaction_v2",
+    "x-codex-turn-metadata": "{\"installation_id\":\"<redacted>\",\"session_id\":\"<redacted>\",\"thread_id\":\"<redacted>\",\"agent_name\":\"/root\",\"turn_id\":\"<redacted>\",\"window_id\":\"<redacted>\",\"window_number\":0,\"context_window_id\":\"<redacted>\",\"request_kind\":\"turn\",\"history_initialization\":\"new\",\"root_turn_id\":\"<redacted>\",\"thread_source\":\"thread_title\",\"sandbox\":\"seccomp\",\"sandbox_mode\":\"read-only\",\"auto_review_enabled\":false,\"node_repl_auto_review_required\":true,\"node_repl_disabled\":false,\"workspaces\":\"<redacted>\",\"turn_started_at_unix_ms\":1796351721048,\"analytics_enabled\":true,\"model\":\"gpt-6.2-sol\",\"reasoning_effort\":\"low\"}",
+    "x-codex-window-id": "00000000-0000-4000-8000-000000000021:0",
+    "x-openai-internal-codex-responses-lite": "true"
+  },
+  "status": 429,
+  "response_headers": {
+    "cf-cache-status": "DYNAMIC",
+    "cf-ray": "<redacted>",
+    "content-length": "128",
+    "content-type": "application/json",
+    "cross-origin-opener-policy": "same-origin-allow-popups",
+    "date": "<redacted>",
+    "nel": "<redacted>",
+    "referrer-policy": "strict-origin-when-cross-origin",
+    "report-to": "<redacted>",
+    "retry-after": "75",
+    "server": "cloudflare",
+    "set-cookie": "<redacted>",
+    "strict-transport-security": "max-age=31536000; includeSubDomains; preload",
+    "x-content-type-options": "nosniff",
+    "x-oai-request-id": "<redacted>",
+    "x-openai-proxy-wasm": "v0.1"
+  },
+  "response_body": {
+    "error": {
+      "type": "rate_limit_error",
+      "code": "turn_rate_limit_exceeded",
+      "message": "Codex is at capacity, please try again later"
+    }
+  }
+}

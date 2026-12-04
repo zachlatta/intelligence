@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Rebuild the devbox image with current tools and publish it, unattended:
+#
+#   1. refresh every pinned input to releases at least a day old (refreshversions), into a copy
+#      of versions.env under .factory-scratch (the committed file is the baseline, not changed);
+#   2. build the image from this checkout with that copy (image/build);
+#   3. smoke-test the built image: Paseo, Codex and Claude Code run and are the pinned versions,
+#      and Paseo is at least the devbox minimum (older ones list flat Antigravity models only);
+#   4. publish it (intelligence devbox-image publish): the server hands out presigned upload URLs,
+#      checks the upload, makes it the active image new boxes install, retires the one before and
+#      prunes old ones. The object storage keys never reach this host.
+#
+# Run it on a permanent host that is named in the server's DEVBOXES_IMAGE_PUBLISHERS, from a clean
+# checkout of main (deploy/devbox/systemd/devbox-image-rebuild.service updates its own checkout
+# before each run, then runs this). It needs what image/build needs, plus this host's Intelligence
+# host key (~/.config/intelligence/host.env and host.key).
+#
+# Environment:
+#   DEVBOX_REBUILD_NO_ACTIVATE=1   upload, but leave the active image as it is
+#   DEVBOX_REBUILD_SKIP_REFRESH=1  build from the committed versions.env
+#   DEVBOX_MIRRORS                 passed to image/build
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(git -C "$here" rev-parse --show-toplevel)
+scratch="$repo/.factory-scratch/devbox"
+mkdir -p "$scratch"
+
+die() { echo "rebuild: $*" >&2; exit 1; }
+
+# One rebuild at a time on this checkout.
+exec 9>"$scratch/rebuild.lock"
+flock -n 9 || die "another rebuild holds $scratch/rebuild.lock"
+
+[ -z "$(git -C "$repo" status --porcelain -- deploy cmd internal go.mod go.sum)" ] ||
+  die "the checkout has local changes; rebuild publishes only committed code"
+echo "rebuild: $(git -C "$repo" rev-parse HEAD) ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
+
+versions="$scratch/versions.rebuild.env"
+if [ "${DEVBOX_REBUILD_SKIP_REFRESH:-}" = 1 ]; then
+  cp "$here/versions.env" "$versions"
+else
+  (cd "$repo" && go run ./deploy/devbox/refreshversions -in deploy/devbox/versions.env -out "$versions")
+fi
+
+# The CLI that publishes, from this checkout (the host's installed one may predate devbox-image).
+cli="$scratch/intelligence-rebuild"
+(cd "$repo" && CGO_ENABLED=0 go build -trimpath -o "$cli" ./cmd/intelligence)
+
+out="$scratch/rebuild-out"
+rm -rf "$out"
+mkdir -p "$out"
+log="$scratch/rebuild-build.log"
+DEVBOX_VERSIONS="$versions" DEVBOX_OUT="$out" "$here/image/build" 2>&1 | tee "$log"
+tag=$(sed -n 's/^build: docker image //p' "$log" | tail -n 1)
+[ -n "$tag" ] || die "image/build did not name its docker image"
+set -- "$out"/*.manifest.json
+[ "$#" -eq 1 ] && [ -f "$1" ] || die "want exactly one manifest in $out"
+manifest=$1
+
+# shellcheck source=deploy/devbox/versions.env
+. "$versions"
+smoke() { # smoke <command...>: run it in the built image, offline
+  docker run --rm --network none --entrypoint /bin/sh "$tag" -c "$*" 2>&1
+}
+paseo_got=$(smoke paseo --version | tail -n 1)
+codex_got=$(smoke codex --version | tail -n 1)
+claude_got=$(smoke claude --version | tail -n 1)
+echo "rebuild: smoke: paseo $paseo_got, codex $codex_got, claude $claude_got"
+case "$paseo_got" in *"$PASEO_VERSION"*) ;; *) die "paseo --version said '$paseo_got', want $PASEO_VERSION" ;; esac
+case "$codex_got" in *"$CODEX_VERSION"*) ;; *) die "codex --version said '$codex_got', want $CODEX_VERSION" ;; esac
+case "$claude_got" in *"$CLAUDE_VERSION"*) ;; *) die "claude --version said '$claude_got', want $CLAUDE_VERSION" ;; esac
+min=$(sed -n 's/^const MinDevboxPaseoVersion = "\(.*\)"$/\1/p' "$repo/internal/hostclient/paseoversion.go")
+[ -n "$min" ] || die "no MinDevboxPaseoVersion in internal/hostclient/paseoversion.go"
+lowest=$(printf '%s\n%s\n' "$min" "$PASEO_VERSION" | sort -t. -k1,1n -k2,2n -k3,3n | head -n 1)
+[ "$lowest" = "$min" ] || die "Paseo $PASEO_VERSION is older than the devbox minimum $min"
+
+publish=(publish)
+if [ "${DEVBOX_REBUILD_NO_ACTIVATE:-}" = 1 ]; then
+  publish+=(--no-activate)
+fi
+"$cli" devbox-image "${publish[@]}" "$manifest"
+
+# Keep the build host's disk: the tarball is in object storage now, the manifest stays for the record.
+cp "$manifest" "$scratch/"
+rm -f "$out"/*.tar.zst
+docker image rm "$tag" >/dev/null 2>&1 || true
+echo "rebuild: done"

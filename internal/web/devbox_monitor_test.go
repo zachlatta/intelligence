@@ -58,7 +58,7 @@ func (f *devboxMonitorFixture) exec(t *testing.T, sql string, args ...any) {
 
 func (f *devboxMonitorFixture) passReadiness(t *testing.T) {
 	t.Helper()
-	provs := `[{"name":"claude","available":true,"models":[{"id":"claude-opus-5-5"}]},{"name":"antigravity","available":true,"models":[{"id":"gemini-4-neon"}]}]`
+	provs := `[{"name":"claude","available":true,"models":[{"id":"claude-opus-5-5"}]},{"name":"antigravity","available":true,"models":[{"id":"gemini-4-neon","thinking":["medium","high"]}]}]`
 	projs := `[{"id":"p-1","name":"app","kind":"git","directory":"/w/app"}]`
 	f.exec(t, `UPDATE hosts SET providers = $2::jsonb, projects = $3::jsonb WHERE name = $1`, f.inst.HostName, provs, projs)
 	rep, _ := json.Marshal(hostclient.CommandResult{

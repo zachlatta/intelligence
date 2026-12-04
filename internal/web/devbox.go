@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"time"
 
@@ -21,6 +22,86 @@ func (a *app) devboxRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/devboxes/stream", a.read(a.devboxesStream))
 	mux.HandleFunc("POST /api/devboxes/{id}/repos", a.devboxAddRepoRoute)
 	mux.HandleFunc("POST /api/devboxes/{id}/verify", a.devboxVerifyRoute)
+	mux.HandleFunc("POST /api/devbox-images", a.hostWrite(a.devboxImageRegister))
+	mux.HandleFunc("POST /api/devbox-images/{version}/activate", a.hostWrite(a.devboxImageActivate))
+}
+
+// devboxImagePublisher is the image catalog if host may publish to it; otherwise it has answered.
+// Only a permanent host named in DEVBOXES_IMAGE_PUBLISHERS may: a devbox never picks its image.
+func (a *app) devboxImagePublisher(w http.ResponseWriter, r *http.Request, host string) *devbox.Images {
+	if a.devboxRec == nil || a.devboxRec.Images == nil {
+		http.Error(w, "devbox images are not configured on this server", http.StatusServiceUnavailable)
+		return nil
+	}
+	imgs := a.devboxRec.Images
+	var ephemeral bool
+	// A burst devbox always has its hosts row (Provision makes it); a host that has not reported
+	// yet has none and is not ephemeral.
+	if err := a.devboxRec.DB.QueryRow(r.Context(), `SELECT coalesce((SELECT ephemeral FROM hosts WHERE name = $1), false)`,
+		host).Scan(&ephemeral); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return nil
+	}
+	if ephemeral || !imgs.MayPublish(host) {
+		http.Error(w, host+" may not publish devbox images (DEVBOXES_IMAGE_PUBLISHERS)", http.StatusForbidden)
+		return nil
+	}
+	return imgs
+}
+
+// devboxImageRegister records a build from its manifest.json (the body) and answers presigned PUT
+// URLs for its tarball, manifest and .sha256.
+func (a *app) devboxImageRegister(_ accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		imgs := a.devboxImagePublisher(w, r, host)
+		if imgs == nil {
+			return
+		}
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+		if err != nil {
+			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		up, err := imgs.Register(r.Context(), raw, host)
+		if err != nil {
+			devboxImageHTTPError(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(up)
+	}
+}
+
+// devboxImageActivate checks an uploaded build and makes it the image new boxes install (or rolls
+// back to a retired one), then prunes old images.
+func (a *app) devboxImageActivate(_ accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		imgs := a.devboxImagePublisher(w, r, host)
+		if imgs == nil {
+			return
+		}
+		res, err := imgs.Activate(r.Context(), r.PathValue("version"), host)
+		if err != nil {
+			devboxImageHTTPError(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(res)
+	}
+}
+
+func devboxImageHTTPError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, devbox.ErrImageNotFound):
+		http.Error(w, err.Error(), http.StatusNotFound)
+	case errors.Is(err, devbox.ErrImageManifest):
+		http.Error(w, err.Error(), http.StatusBadRequest)
+	case errors.Is(err, devbox.ErrImageExists), errors.Is(err, devbox.ErrImagePruned), errors.Is(err, devbox.ErrImageNotUploaded):
+		http.Error(w, err.Error(), http.StatusConflict)
+	default:
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	}
 }
 
 // devboxPropose quotes a burst devbox now, for the person asking: the detector's checks without its

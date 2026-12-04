@@ -105,6 +105,7 @@ type Instance struct {
 type Reconciler struct {
 	DB               *pgxpool.Pool
 	Providers        map[string]Provider
+	Images           *Images // the devbox image catalog; nil: images come from the env only
 	Runs             RunCanceler
 	Push             webpush.Sender
 	AlertAccountID   int64         // fallback account for Web Push alerts on orphans with no DB row

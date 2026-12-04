@@ -196,10 +196,7 @@ func TestDevboxCheckReadinessGateCoversAllChecks(t *testing.T) {
 			"provider": "claude", "status": "ready", "label": "Claude",
 			"models": []map[string]any{{"id": "claude-opus-5-5", "label": "Opus 5.5"}},
 		},
-		{
-			"provider": "antigravity", "status": "ready", "label": "Antigravity",
-			"models": []map[string]any{{"id": "gemini-4-neon", "label": "Gemini 4 Neon"}},
-		},
+		antigravityEntry(),
 	}
 	d.SetCatalog(
 		map[string]any{"provider": "claude", "status": "ready", "models": []map[string]any{{"id": "claude-opus-5-5"}}},
@@ -400,4 +397,67 @@ func TestOriginURLParsingSanitizationAndProjectReporting(t *testing.T) {
 	cancel()
 	<-done
 	t.Fatalf("Watcher did not report originUrl %q; got projects=%+v", scpRemote, st.Projects)
+}
+
+// TestDevboxCheckReadinessRefusesFlatOnlyAntigravityCatalog: a daemon that lists Antigravity only
+// as flat per-level models ("gemini-4-neon-medium", as Paseo before 0.17 does) cannot start a hire
+// that names gemini-4-neon with a thinking level, so the providers check fails and says why rather
+// than matching the flat models by prefix.
+func TestDevboxCheckReadinessRefusesFlatOnlyAntigravityCatalog(t *testing.T) {
+	t.Parallel()
+	d := daemon(t)
+	d.SetCatalog(
+		map[string]any{"provider": "claude", "status": "ready", "models": []map[string]any{{"id": "claude-opus-5-5"}}},
+		map[string]any{"provider": "antigravity", "status": "ready", "models": []map[string]any{
+			{"id": "gemini-4-neon-low"}, {"id": "gemini-4-neon-medium"}, {"id": "gemini-4-neon-high"},
+		}},
+	)
+	w := watcher(t, d)
+	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
+	w.DevboxOps = &DevboxOps{Home: t.TempDir(), AllowLocalRemotes: true, RefreshWait: time.Millisecond}
+
+	res, err := w.Execute(t.Context(), Command{ID: "chk-flat", Kind: DevboxCheckReadinessKind, Args: []byte(`{}`)})
+	if err != nil {
+		t.Fatalf("devbox_check_readiness: %v", err)
+	}
+	if res.Readiness == nil {
+		t.Fatal("no readiness report")
+	}
+	var prov *ReadinessCheck
+	for i := range res.Readiness.Checks {
+		if res.Readiness.Checks[i].Name == "providers" {
+			prov = &res.Readiness.Checks[i]
+		}
+	}
+	if prov == nil || prov.OK {
+		t.Fatalf("providers check = %+v, want failure on a flat-only catalog", prov)
+	}
+	for _, want := range []string{"gemini-4-neon", "thinking levels", "gemini-4-neon-medium"} {
+		if !strings.Contains(prov.Error, want) {
+			t.Errorf("providers error %q missing %q", prov.Error, want)
+		}
+	}
+}
+
+func TestHasRequiredModel(t *testing.T) {
+	t.Parallel()
+	levels := []paseo.Option{{ID: "low"}, {ID: "high"}}
+	cases := []struct {
+		name     string
+		provider string
+		models   []paseo.Model
+		want     string
+		ok       bool
+	}{
+		{"structured", "antigravity", []paseo.Model{{ID: "gemini-4-neon", ThinkingOptions: levels}}, "gemini-4-neon", true},
+		{"flat only", "antigravity", []paseo.Model{{ID: "gemini-4-neon-high"}}, "gemini-4-neon", false},
+		{"no thinking", "antigravity", []paseo.Model{{ID: "gemini-4-neon"}}, "gemini-4-neon", false},
+		{"other provider exact", "claude", []paseo.Model{{ID: "claude-opus-5-5"}}, "claude-opus-5-5", true},
+		{"other provider prefix is not enough", "claude", []paseo.Model{{ID: "claude-opus-5-5-preview"}}, "claude-opus-5-5", false},
+	}
+	for _, c := range cases {
+		if got := requiredModelProblem(c.provider, c.models, c.want) == ""; got != c.ok {
+			t.Errorf("%s: ok = %v, want %v (problem %q)", c.name, got, c.ok, requiredModelProblem(c.provider, c.models, c.want))
+		}
+	}
 }

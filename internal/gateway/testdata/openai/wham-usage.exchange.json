@@ -1,0 +1,30 @@
+{
+  "method": "GET",
+  "path": "/backend-api/wham/usage",
+  "request_headers": {
+    "accept": "*/*",
+    "accept-encoding": "zstd,gzip",
+    "authorization": "Bearer <ChatGPT access token from auth.json>",
+    "chatgpt-account-id": "<redacted>",
+    "cookie": "<redacted>",
+    "user-agent": "codex-tui/0.173.0 (Ubuntu 26.4.0; x86_64) xterm-256color (codex-tui; 0.173.0)",
+    "x-openai-codex-luna-reserve": "1"
+  },
+  "status": 200,
+  "response_headers": {
+    "cf-cache-status": "DYNAMIC",
+    "cf-ray": "<redacted>",
+    "content-encoding": "gzip",
+    "content-type": "application/json",
+    "cross-origin-opener-policy": "same-origin-allow-popups",
+    "date": "<redacted>",
+    "nel": "<redacted>",
+    "referrer-policy": "strict-origin-when-cross-origin",
+    "report-to": "<redacted>",
+    "server": "cloudflare",
+    "strict-transport-security": "max-age=31536000; includeSubDomains; preload",
+    "x-content-type-options": "nosniff",
+    "x-oai-request-id": "<redacted>",
+    "x-openai-proxy-wasm": "v0.1"
+  }
+}

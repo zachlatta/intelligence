@@ -10,6 +10,8 @@
 # host's PATH, or from DEVBOX_AGY / DEVBOX_PDW, and their sha256 is recorded.
 #
 # Environment:
+#   DEVBOX_VERSIONS  the pinned inputs (default: deploy/devbox/versions.env); deploy/devbox/rebuild
+#                    passes a refreshed copy, and the version then ends in -v<hash of its pins>
 #   DEVBOX_OUT       output directory (default: .factory-scratch/devbox/out in the checkout)
 #   DEVBOX_MIRRORS   extra "org/repo[@ref]" checkouts for ~/dev, space separated, cloned with this
 #                    host's git credentials; the credentials are not copied
@@ -22,8 +24,9 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 devbox=$(dirname "$here")
 repo=$(git -C "$devbox" rev-parse --show-toplevel)
+versions_file=${DEVBOX_VERSIONS:-$devbox/versions.env}
 # shellcheck source=deploy/devbox/versions.env
-. "$devbox/versions.env"
+. "$versions_file"
 
 commit=$(git -C "$repo" rev-parse HEAD)
 short=${commit:0:12}
@@ -33,7 +36,12 @@ if [ -n "$(git -C "$repo" status --porcelain -- deploy/devbox cmd internal go.mo
 fi
 SOURCE_DATE_EPOCH=$(git -C "$repo" log -1 --format=%ct "$commit")
 export SOURCE_DATE_EPOCH
-version="ubuntu-${UBUNTU_RELEASE}-${APT_SNAPSHOT%%T*}-${short}${dirty}"
+# Pins other than the committed ones name themselves: the hash of their non-comment lines.
+pins=""
+if [ "$versions_file" != "$devbox/versions.env" ]; then
+  pins="-v$(grep -v '^#' "$versions_file" | sha256sum | cut -c1-8)"
+fi
+version="ubuntu-${UBUNTU_RELEASE}-${APT_SNAPSHOT%%T*}-${short}${dirty}${pins}"
 name="devbox-${version}"
 scratch="$repo/.factory-scratch/devbox"
 out=${DEVBOX_OUT:-$scratch/out}
@@ -95,7 +103,7 @@ for v in BASE_IMAGE APT_SNAPSHOT NPM_BEFORE DOCKER_CE_VERSION DOCKER_KEY_SHA256 
   BUN_SHA256 UV_VERSION UV_SHA256 CLAUDE_VERSION CLAUDE_SHA256 CODEX_VERSION PASEO_VERSION; do
   build_args+=(--build-arg "$v=${!v}")
 done
-tag="devbox-rootfs:${short}${dirty}"
+tag="devbox-rootfs:${short}${dirty}${pins}"
 docker build --provenance=false "${build_args[@]}" -t "$tag" "$ctx"
 
 raw="$scratch/rootfs-export.tar"
@@ -147,4 +155,5 @@ json.dump(manifest, open(sys.argv[1], "w"), indent=2, sort_keys=True)
 open(sys.argv[1], "a").write("\n")
 EOF
 echo "build: $artifact"
+echo "build: docker image $tag"
 echo "build: sha256 $sha, $size bytes ($(numfmt --to=iec-i --suffix=B "$size"))"

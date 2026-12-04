@@ -500,8 +500,8 @@ func (w *Watcher) checkProvidersReadiness(ctx context.Context, c *paseo.Client, 
 				continue
 			}
 			for _, want := range reqModels[p] {
-				if !hasModelOrVariant(e.Models, want) {
-					problems = append(problems, fmt.Sprintf("%s missing required model %s", p, want))
+				if why := requiredModelProblem(p, e.Models, want); why != "" {
+					problems = append(problems, why)
 				}
 			}
 			details = append(details, fmt.Sprintf("%s (%d models)", p, len(e.Models)))
@@ -543,13 +543,29 @@ func (w *Watcher) checkProvidersReadiness(ctx context.Context, c *paseo.Client, 
 	return check
 }
 
-func hasModelOrVariant(models []paseo.Model, want string) bool {
+// requiredModelProblem is why provider's catalog cannot run the required model want, or "" when
+// it can. The model must be listed under exactly that ID. For a flat-thinking provider it must also
+// carry its thinking levels: hires name the model with a level ("gemini-4-neon", "high"), which a
+// daemon that lists only flat per-level models ("gemini-4-neon-high", as Paseo before 0.17 does)
+// refuses, so a box on such a daemon would pass a prefix match and then fail every hire.
+func requiredModelProblem(provider string, models []paseo.Model, want string) string {
+	var flat []string
 	for _, m := range models {
-		if m.ID == want || strings.HasPrefix(m.ID, want+"-") {
-			return true
+		if m.ID == want {
+			if flatThinkingProviders[provider] && len(m.ThinkingOptions) == 0 {
+				return fmt.Sprintf("%s lists %s without thinking levels (Paseo too old?)", provider, want)
+			}
+			return ""
+		}
+		if strings.HasPrefix(m.ID, want+"-") {
+			flat = append(flat, m.ID)
 		}
 	}
-	return false
+	if len(flat) > 0 && flatThinkingProviders[provider] {
+		return fmt.Sprintf("%s lists %s only as flat models without thinking levels (%s): Paseo older than %s?",
+			provider, want, strings.Join(flat, ", "), MinDevboxPaseoVersion)
+	}
+	return fmt.Sprintf("%s missing required model %s", provider, want)
 }
 
 func (w *Watcher) checkReposReadiness(ctx context.Context, c *paseo.Client, home string, reqRepos []DevboxReadinessRepo) (ReadinessCheck, string, string) {

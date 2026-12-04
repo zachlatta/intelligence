@@ -84,6 +84,9 @@ func main() {
 		os.Exit(grimm.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
 	case "hosts":
 		os.Exit(workflow.HostsCLI(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr, http.DefaultClient))
+	case "devbox-image":
+		// uploads take minutes: no client timeout, the context bounds them
+		os.Exit(workflow.DevboxImageCLI(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr, http.DefaultClient))
 	case "sandbox":
 		os.Exit(sandbox.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr))
 	case "secret":
@@ -381,7 +384,21 @@ func devboxConfig(getenv func(string) string) (*devbox.Reconciler, *devbox.Detec
 		}
 	}
 
+	imageKeep, err := posInt("DEVBOXES_IMAGE_KEEP", devbox.DefaultImageKeep)
+	if err != nil {
+		return nil, nil, err
+	}
+	// The image catalog (devbox_images): the image builder publishes through it with presigned
+	// URLs, and new boxes install its active image (the env image while none is active).
+	images := &devbox.Images{
+		Store:      prov.Image.Store,
+		Keep:       imageKeep,
+		Publishers: parseHostOrder(getenv("DEVBOXES_IMAGE_PUBLISHERS")),
+	}
+	prov.ActiveImage = images.Active
+
 	rec := &devbox.Reconciler{
+		Images:            images,
 		Providers:         map[string]devbox.Provider{prov.Name(): prov},
 		MonthlyBudgetUSD:  monthlyBudget,
 		BoxSpendCapUSD:    boxCap,

@@ -1,0 +1,12 @@
+{
+  "host": "platform.claude.com",
+  "method": "POST",
+  "path": "/v1/oauth/token",
+  "content_type": "application/json",
+  "body": {
+    "grant_type": "refresh_token",
+    "refresh_token": "<redacted: the placeholder refresh token>",
+    "client_id": "<redacted: Claude Code OAuth client id>",
+    "scope": "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins"
+  }
+}

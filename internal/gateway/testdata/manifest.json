@@ -1,0 +1,602 @@
+{
+  "_about": "Recorded by the T0.1 egress spike (docs/v2/provider-egress-matrix.md). Expected values are what a correct parser extracts from each fixture.",
+  "cli_versions": {
+    "claude": "2.1.332",
+    "codex": "0.173.0",
+    "agy": "1.5.23"
+  },
+  "fixtures": {
+    "anthropic/messages-tool-use.sse": {
+      "transport": "sse",
+      "expect": {
+        "model": "claude-opus-5-5",
+        "stop_reason": "tool_use",
+        "usage": {
+          "input_tokens": 2,
+          "cache_creation_input_tokens": 7156,
+          "cache_read_input_tokens": 11837,
+          "output_tokens": 244
+        }
+      }
+    },
+    "anthropic/messages-text.sse": {
+      "transport": "sse",
+      "expect": {
+        "model": "claude-opus-5-5",
+        "stop_reason": "end_turn",
+        "usage": {
+          "input_tokens": 2,
+          "cache_creation_input_tokens": 7487,
+          "cache_read_input_tokens": 18993,
+          "output_tokens": 7
+        }
+      }
+    },
+    "anthropic/messages-oauth.exchange.json": {
+      "expect_quota_headers": {
+        "anthropic-ratelimit-unified-7d-reset": "1796382000",
+        "anthropic-ratelimit-unified-7d-status": "allowed_warning",
+        "anthropic-ratelimit-unified-7d-surpassed-threshold": "0.75",
+        "anthropic-ratelimit-unified-7d-utilization": "0.79",
+        "anthropic-ratelimit-unified-fallback-percentage": "0.5",
+        "anthropic-ratelimit-unified-overage-disabled-reason": "org_level_disabled",
+        "anthropic-ratelimit-unified-overage-status": "rejected",
+        "anthropic-ratelimit-unified-representative-claim": "seven_day",
+        "anthropic-ratelimit-unified-reset": "1796382000",
+        "anthropic-ratelimit-unified-status": "allowed_warning",
+        "anthropic-ratelimit-unified-upgrade-paths": "overage"
+      }
+    },
+    "openai/responses-tool-call.sse": {
+      "transport": "sse",
+      "expect": {
+        "model": "gpt-6.2-sol",
+        "usage": {
+          "input_tokens": 13349,
+          "input_tokens_details": {
+            "cached_tokens": 10368,
+            "cache_write_tokens": 0,
+            "cache_write_tokens_details": {
+              "ttl_30m_tokens": 0,
+              "ttl_12h_tokens": 0
+            }
+          },
+          "output_tokens": 51,
+          "output_tokens_details": {
+            "reasoning_tokens": 0
+          },
+          "total_tokens": 13400,
+          "attribution": {
+            "items": {
+              "at_00000000-0000-4000-8000-000000000011": {
+                "input_tokens": 5344,
+                "cached_tokens": 5344,
+                "cache_write_tokens": 0,
+                "output_tokens": 0
+              },
+              "ctc_REDACTED": {
+                "input_tokens": 0,
+                "cached_tokens": 0,
+                "cache_write_tokens": 0,
+                "output_tokens": 40
+              },
+              "msg_00000000-0000-4000-8000-000000000012": {
+                "input_tokens": 5063,
+                "cached_tokens": 5024,
+                "cache_write_tokens": 0,
+                "output_tokens": 0,
+                "content": [
+                  {
+                    "input_tokens": 5063,
+                    "cached_tokens": 5024,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0
+                  }
+                ]
+              },
+              "msg_00000000-0000-4000-8000-000000000013": {
+                "input_tokens": 590,
+                "cached_tokens": 0,
+                "cache_write_tokens": 0,
+                "output_tokens": 0,
+                "content": [
+                  {
+                    "input_tokens": 522,
+                    "cached_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0
+                  },
+                  {
+                    "input_tokens": 68,
+                    "cached_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0
+                  }
+                ]
+              },
+              "msg_00000000-0000-4000-8000-000000000014": {
+                "input_tokens": 534,
+                "cached_tokens": 0,
+                "cache_write_tokens": 0,
+                "output_tokens": 0,
+                "content": [
+                  {
+                    "input_tokens": 534,
+                    "cached_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0
+                  }
+                ]
+              },
+              "msg_00000000-0000-4000-8000-000000000015": {
+                "input_tokens": 56,
+                "cached_tokens": 0,
+                "cache_write_tokens": 0,
+                "output_tokens": 0,
+                "content": [
+                  {
+                    "input_tokens": 56,
+                    "cached_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0
+                  }
+                ]
+              },
+              "msg_00000000-0000-4000-8000-000000000016": {
+                "input_tokens": 1740,
+                "cached_tokens": 0,
+                "cache_write_tokens": 0,
+                "output_tokens": 0,
+                "content": [
+                  {
+                    "input_tokens": 1570,
+                    "cached_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0
+                  },
+                  {
+                    "input_tokens": 170,
+                    "cached_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0
+                  }
+                ]
+              },
+              "msg_00000000-0000-4000-8000-000000000017": {
+                "input_tokens": 20,
+                "cached_tokens": 0,
+                "cache_write_tokens": 0,
+                "output_tokens": 0,
+                "content": [
+                  {
+                    "input_tokens": 20,
+                    "cached_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0
+                  }
+                ]
+              },
+              "msg_REDACTED": {
+                "input_tokens": 2,
+                "cached_tokens": 0,
+                "cache_write_tokens": 0,
+                "output_tokens": 11,
+                "content": [
+                  {
+                    "input_tokens": 2,
+                    "cached_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 11
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "openai/responses-text.sse": {
+      "transport": "sse",
+      "expect": {
+        "model": "gpt-6.2-sol",
+        "usage": {
+          "input_tokens": 13426,
+          "input_tokens_details": {
+            "cached_tokens": 13184,
+            "cache_write_tokens": 0,
+            "cache_write_tokens_details": {
+              "ttl_30m_tokens": 0,
+              "ttl_12h_tokens": 0
+            }
+          },
+          "output_tokens": 6,
+          "output_tokens_details": {
+            "reasoning_tokens": 0
+          },
+          "total_tokens": 13432,
+          "attribution": {
+            "items": {
+              "at_00000000-0000-4000-8000-000000000011": {
+                "input_tokens": 5344,
+                "cached_tokens": 5344,
+                "cache_write_tokens": 0,
+                "output_tokens": 0
+              },
+              "ctc_REDACTED": {
+                "input_tokens": 40,
+                "cached_tokens": 0,
+                "cache_write_tokens": 0,
+                "output_tokens": 0
+              },
+              "ctco_00000000-0000-4000-8000-000000000018": {
+                "input_tokens": 24,
+                "cached_tokens": 0,
+                "cache_write_tokens": 0,
+                "output_tokens": 0,
+                "content": [
+                  {
+                    "input_tokens": 20,
+                    "cached_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0
+                  },
+                  {
+                    "input_tokens": 4,
+                    "cached_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0
+                  }
+                ]
+              },
+              "msg_00000000-0000-4000-8000-000000000012": {
+                "input_tokens": 5063,
+                "cached_tokens": 5063,
+                "cache_write_tokens": 0,
+                "output_tokens": 0,
+                "content": [
+                  {
+                    "input_tokens": 5063,
+                    "cached_tokens": 5063,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0
+                  }
+                ]
+              },
+              "msg_00000000-0000-4000-8000-000000000013": {
+                "input_tokens": 590,
+                "cached_tokens": 590,
+                "cache_write_tokens": 0,
+                "output_tokens": 0,
+                "content": [
+                  {
+                    "input_tokens": 522,
+                    "cached_tokens": 522,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0
+                  },
+                  {
+                    "input_tokens": 68,
+                    "cached_tokens": 68,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0
+                  }
+                ]
+              },
+              "msg_00000000-0000-4000-8000-000000000014": {
+                "input_tokens": 534,
+                "cached_tokens": 534,
+                "cache_write_tokens": 0,
+                "output_tokens": 0,
+                "content": [
+                  {
+                    "input_tokens": 534,
+                    "cached_tokens": 534,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0
+                  }
+                ]
+              },
+              "msg_00000000-0000-4000-8000-000000000015": {
+                "input_tokens": 56,
+                "cached_tokens": 56,
+                "cache_write_tokens": 0,
+                "output_tokens": 0,
+                "content": [
+                  {
+                    "input_tokens": 56,
+                    "cached_tokens": 56,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0
+                  }
+                ]
+              },
+              "msg_00000000-0000-4000-8000-000000000016": {
+                "input_tokens": 1740,
+                "cached_tokens": 1597,
+                "cache_write_tokens": 0,
+                "output_tokens": 0,
+                "content": [
+                  {
+                    "input_tokens": 1570,
+                    "cached_tokens": 1570,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0
+                  },
+                  {
+                    "input_tokens": 170,
+                    "cached_tokens": 27,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0
+                  }
+                ]
+              },
+              "msg_00000000-0000-4000-8000-000000000017": {
+                "input_tokens": 20,
+                "cached_tokens": 0,
+                "cache_write_tokens": 0,
+                "output_tokens": 0,
+                "content": [
+                  {
+                    "input_tokens": 20,
+                    "cached_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0
+                  }
+                ]
+              },
+              "msg_REDACTED": {
+                "input_tokens": 2,
+                "cached_tokens": 0,
+                "cache_write_tokens": 0,
+                "output_tokens": 6,
+                "content": [
+                  {
+                    "input_tokens": 2,
+                    "cached_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 6
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "openai/responses-base-url-env-key.exchange.json": {
+      "expect_quota_headers": {
+        "x-codex-active-limit": "premium",
+        "x-codex-credits-balance": "62500.0000000000",
+        "x-codex-credits-has-credits": "True",
+        "x-codex-credits-unlimited": "False",
+        "x-codex-plan-type": "pro",
+        "x-codex-primary-over-secondary-limit-percent": "0",
+        "x-codex-primary-reset-after-seconds": "536661",
+        "x-codex-primary-reset-at": "1796888245",
+        "x-codex-primary-used-percent": "14",
+        "x-codex-primary-window-minutes": "10080",
+        "x-codex-safety-buffering-enabled": "true",
+        "x-codex-safety-buffering-faster-model": "gpt-6-luna",
+        "x-codex-secondary-reset-after-seconds": "0",
+        "x-codex-secondary-reset-at": "",
+        "x-codex-secondary-used-percent": "0",
+        "x-codex-secondary-window-minutes": "0",
+        "x-codex-turn-state": "<redacted>"
+      }
+    },
+    "openai/responses-websocket.frames.json": {
+      "transport": "websocket (permessage-deflate negotiated; frames stored decompressed in server_frames)",
+      "expect": {
+        "responses": [
+          {
+            "model": "gpt-6.2-sol",
+            "usage": {
+              "input_tokens": 2,
+              "input_tokens_details": {
+                "cached_tokens": 0,
+                "cache_write_tokens": 0,
+                "cache_write_tokens_details": {
+                  "ttl_30m_tokens": 0,
+                  "ttl_12h_tokens": 0
+                }
+              },
+              "output_tokens": 0,
+              "output_tokens_details": {
+                "reasoning_tokens": 0
+              },
+              "total_tokens": 2
+            }
+          },
+          {
+            "model": "gpt-6.2-sol",
+            "usage": {
+              "input_tokens": 19305,
+              "input_tokens_details": {
+                "cached_tokens": 13696,
+                "cache_write_tokens": 0,
+                "cache_write_tokens_details": {
+                  "ttl_30m_tokens": 0,
+                  "ttl_12h_tokens": 0
+                }
+              },
+              "output_tokens": 5,
+              "output_tokens_details": {
+                "reasoning_tokens": 0
+              },
+              "total_tokens": 19310,
+              "attribution": {
+                "items": {
+                  "at_00000000-0000-4000-8000-000000000025": {
+                    "input_tokens": 8495,
+                    "cached_tokens": 8495,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0
+                  },
+                  "msg_00000000-0000-4000-8000-000000000026": {
+                    "input_tokens": 5414,
+                    "cached_tokens": 5201,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0,
+                    "content": [
+                      {
+                        "input_tokens": 5414,
+                        "cached_tokens": 5201,
+                        "cache_write_tokens": 0,
+                        "output_tokens": 0
+                      }
+                    ]
+                  },
+                  "msg_00000000-0000-4000-8000-000000000027": {
+                    "input_tokens": 2794,
+                    "cached_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0,
+                    "content": [
+                      {
+                        "input_tokens": 1825,
+                        "cached_tokens": 0,
+                        "cache_write_tokens": 0,
+                        "output_tokens": 0
+                      },
+                      {
+                        "input_tokens": 135,
+                        "cached_tokens": 0,
+                        "cache_write_tokens": 0,
+                        "output_tokens": 0
+                      },
+                      {
+                        "input_tokens": 559,
+                        "cached_tokens": 0,
+                        "cache_write_tokens": 0,
+                        "output_tokens": 0
+                      },
+                      {
+                        "input_tokens": 275,
+                        "cached_tokens": 0,
+                        "cache_write_tokens": 0,
+                        "output_tokens": 0
+                      }
+                    ]
+                  },
+                  "msg_00000000-0000-4000-8000-000000000028": {
+                    "input_tokens": 474,
+                    "cached_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0,
+                    "content": [
+                      {
+                        "input_tokens": 474,
+                        "cached_tokens": 0,
+                        "cache_write_tokens": 0,
+                        "output_tokens": 0
+                      }
+                    ]
+                  },
+                  "msg_00000000-0000-4000-8000-000000000029": {
+                    "input_tokens": 56,
+                    "cached_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0,
+                    "content": [
+                      {
+                        "input_tokens": 56,
+                        "cached_tokens": 0,
+                        "cache_write_tokens": 0,
+                        "output_tokens": 0
+                      }
+                    ]
+                  },
+                  "msg_00000000-0000-4000-8000-000000000030": {
+                    "input_tokens": 2061,
+                    "cached_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0,
+                    "content": [
+                      {
+                        "input_tokens": 1570,
+                        "cached_tokens": 0,
+                        "cache_write_tokens": 0,
+                        "output_tokens": 0
+                      },
+                      {
+                        "input_tokens": 491,
+                        "cached_tokens": 0,
+                        "cache_write_tokens": 0,
+                        "output_tokens": 0
+                      }
+                    ]
+                  },
+                  "msg_00000000-0000-4000-8000-000000000031": {
+                    "input_tokens": 9,
+                    "cached_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 0,
+                    "content": [
+                      {
+                        "input_tokens": 9,
+                        "cached_tokens": 0,
+                        "cache_write_tokens": 0,
+                        "output_tokens": 0
+                      }
+                    ]
+                  },
+                  "msg_REDACTED": {
+                    "input_tokens": 2,
+                    "cached_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 5,
+                    "content": [
+                      {
+                        "input_tokens": 2,
+                        "cached_tokens": 0,
+                        "cache_write_tokens": 0,
+                        "output_tokens": 5
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "rate_limits_events": 2,
+        "last_rate_limits": {
+          "allowed": true,
+          "limit_reached": false,
+          "primary": {
+            "used_percent": 14,
+            "window_minutes": 10080,
+            "reset_after_seconds": 536750,
+            "reset_at": 1796888245
+          },
+          "secondary": null
+        }
+      }
+    },
+    "google/stream-generate-content-tool-call.sse": {
+      "transport": "sse",
+      "expect": {
+        "model": "gemini-4-neon",
+        "usage": {
+          "promptTokenCount": 11363,
+          "candidatesTokenCount": 44,
+          "totalTokenCount": 11448,
+          "thoughtsTokenCount": 41
+        }
+      }
+    },
+    "google/stream-generate-content-text.sse": {
+      "transport": "sse",
+      "expect": {
+        "model": "gemini-4-neon",
+        "usage": {
+          "promptTokenCount": 11544,
+          "candidatesTokenCount": 4,
+          "totalTokenCount": 11559,
+          "cachedContentTokenCount": 9306,
+          "thoughtsTokenCount": 11
+        }
+      }
+    }
+  }
+}

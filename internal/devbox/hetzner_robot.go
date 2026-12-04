@@ -68,8 +68,11 @@ type OverlayFile struct {
 // and zeroes the key. Wipe runs the repository's devbox-wipe in Rescue; Delete cancels now.
 type RobotProvider struct {
 	Robot *RobotClient
-	Image RobotImage
-	SSH   Executor // default SSHExecutor{}
+	Image RobotImage // the store, and the env image (DEVBOXES_IMAGE_KEY/SHA256) used when ActiveImage has none
+	// ActiveImage is the image catalog's active image (Images.Active): its object key and sha256,
+	// and false when none is active. Create installs it in place of Image's key and sha256.
+	ActiveImage func(ctx context.Context) (key, sha256 string, ok bool, err error)
+	SSH         Executor // default SSHExecutor{}
 
 	Locations     []string // allowed datacenter locations; default fsn1, nbg1, hel1 (EU)
 	MinRAMGiB     int      // floor under every quote; default 32
@@ -688,8 +691,9 @@ type installOutput struct {
 // any failure after the order, the server is cancelled (crypto-erased: its key is gone) and the
 // error names it; the orphan sweep is the backstop if that cancellation fails too.
 func (p *RobotProvider) Create(ctx context.Context, req CreateReq) (InstanceRef, error) {
-	if !hexSHA.MatchString(p.Image.SHA256) || p.Image.Key == "" {
-		return InstanceRef{}, errors.New("devbox image key and sha256 are not configured")
+	img, err := p.image(ctx)
+	if err != nil {
+		return InstanceRef{}, err
 	}
 	if !validHostName(req.HostName) {
 		return InstanceRef{}, fmt.Errorf("host name %q is not a DNS label", req.HostName)
@@ -736,7 +740,7 @@ func (p *RobotProvider) Create(ctx context.Context, req CreateReq) (InstanceRef,
 	}
 	if err == nil {
 		var sshHostKey, sshFP string
-		sshHostKey, sshFP, err = p.provision(ctx, req, d, signer, keyFP)
+		sshHostKey, sshFP, err = p.provision(ctx, req, img, d, signer, keyFP)
 		ref.SSHHostKey = sshHostKey
 		ref.SSHFingerprint = sshFP
 	}
@@ -755,7 +759,25 @@ var dnsLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
 func validHostName(s string) bool { return dnsLabel.MatchString(s) }
 
-func (p *RobotProvider) provision(ctx context.Context, req CreateReq, d delivered, signer ssh.Signer, keyFP string) (string, string, error) {
+// image is the image Create installs: the catalog's active one, else the env one.
+func (p *RobotProvider) image(ctx context.Context) (RobotImage, error) {
+	img := p.Image
+	if p.ActiveImage != nil {
+		key, sha, ok, err := p.ActiveImage(ctx)
+		if err != nil {
+			return RobotImage{}, fmt.Errorf("reading the active devbox image: %w", err)
+		}
+		if ok {
+			img.Key, img.SHA256 = key, sha
+		}
+	}
+	if !hexSHA.MatchString(img.SHA256) || img.Key == "" {
+		return RobotImage{}, errors.New("no devbox image: none is active in devbox_images and DEVBOXES_IMAGE_KEY/DEVBOXES_IMAGE_SHA256 are not set")
+	}
+	return img, nil
+}
+
+func (p *RobotProvider) provision(ctx context.Context, req CreateReq, img RobotImage, d delivered, signer ssh.Signer, keyFP string) (string, string, error) {
 	number, ip := d.number, d.ip
 	if err := p.Robot.SetServerName(ctx, number, req.HostName); err != nil {
 		return "", "", err
@@ -773,7 +795,7 @@ func (p *RobotProvider) provision(ctx context.Context, req CreateReq, d delivere
 			defer clear(overlay)
 		}
 	}
-	imageURL, err := p.Image.Store.PresignGet(p.Image.Key, orDefault(p.Image.URLTTL, time.Hour))
+	imageURL, err := img.Store.PresignGet(img.Key, orDefault(img.URLTTL, time.Hour))
 	if err != nil {
 		return "", "", err
 	}
@@ -801,7 +823,7 @@ func (p *RobotProvider) provision(ctx context.Context, req CreateReq, d delivere
 		return "", "", err
 	}
 	x := p.ssh()
-	req.step(ctx, StepInstall, "installing image "+p.Image.SHA256[:12])
+	req.step(ctx, StepInstall, "installing image "+img.SHA256[:12])
 	if _, err := x.Run(ctx, rescue, "umask 077 && cat > /root/devbox-install && chmod 700 /root/devbox-install", deploydevbox.InstallScript); err != nil {
 		return "", "", fmt.Errorf("copying devbox-install: %w", err)
 	}
@@ -809,7 +831,7 @@ func (p *RobotProvider) provision(ctx context.Context, req CreateReq, d delivere
 	if _, err := x.Run(ctx, rescue, "umask 077 && cat > /root/devbox-unlock && chmod 700 /root/devbox-unlock", deploydevbox.UnlockScript); err != nil {
 		return "", "", fmt.Errorf("copying devbox-unlock: %w", err)
 	}
-	cmd := []string{"/root/devbox-install", "--yes", "--image-url", shq(imageURL), "--image-sha256", p.Image.SHA256,
+	cmd := []string{"/root/devbox-install", "--yes", "--image-url", shq(imageURL), "--image-sha256", img.SHA256,
 		"--unlock-key", shq(unlockPub + " intelligence-unlock"), "--hostname", req.HostName,
 		"--json", "/root/devbox-install.json"}
 	if p.InitramfsIP != "" {
@@ -832,8 +854,8 @@ func (p *RobotProvider) provision(ctx context.Context, req CreateReq, d delivere
 	if err := json.Unmarshal(lastLine(out), &res); err != nil || !res.OK {
 		return "", "", fmt.Errorf("devbox-install did not report success: %q", truncate(out, 500))
 	}
-	if res.ImageSHA256 != p.Image.SHA256 {
-		return "", "", fmt.Errorf("devbox-install installed image %s, want %s", res.ImageSHA256, p.Image.SHA256)
+	if res.ImageSHA256 != img.SHA256 {
+		return "", "", fmt.Errorf("devbox-install installed image %s, want %s", res.ImageSHA256, img.SHA256)
 	}
 	if _, _, _, _, err := ssh.ParseAuthorizedKey([]byte(res.DropbearHostKey)); err != nil {
 		return "", "", errors.New("devbox-install printed no dropbear host key to pin")
@@ -1156,7 +1178,8 @@ func (p *RobotProvider) wipe(ctx context.Context, providerID string, n int) (Wip
 //	DEVBOXES_S3_ENDPOINT, DEVBOXES_S3_BUCKET         object storage holding the image (required)
 //	DEVBOXES_S3_REGION                               default the endpoint's first label
 //	DEVBOXES_S3_ACCESS_KEY_ID, DEVBOXES_S3_SECRET_ACCESS_KEY   (required)
-//	DEVBOXES_IMAGE_KEY, DEVBOXES_IMAGE_SHA256        the image object and its sha256 (required)
+//	DEVBOXES_IMAGE_KEY, DEVBOXES_IMAGE_SHA256        the image object and its sha256, used while no image
+//	                                                 is active in devbox_images (both or neither)
 //	DEVBOXES_SERVER_URL                              the server's HTTPS origin on the tailnet, which
 //	                                                 a box's host client and probe use; default PUBLIC_URL
 //	                                                 (one of the two is required)
@@ -1192,7 +1215,7 @@ func RobotProviderFromEnv(getenv func(string) string, x Executor) (*RobotProvide
 			Store: ObjectStore{Endpoint: need("DEVBOXES_S3_ENDPOINT"), Bucket: need("DEVBOXES_S3_BUCKET"),
 				Region: getenv("DEVBOXES_S3_REGION"), AccessKeyID: need("DEVBOXES_S3_ACCESS_KEY_ID"),
 				SecretAccessKey: need("DEVBOXES_S3_SECRET_ACCESS_KEY")},
-			Key: need("DEVBOXES_IMAGE_KEY"), SHA256: need("DEVBOXES_IMAGE_SHA256"),
+			Key: strings.TrimSpace(getenv("DEVBOXES_IMAGE_KEY")), SHA256: strings.TrimSpace(getenv("DEVBOXES_IMAGE_SHA256")),
 		},
 		SSH:             x,
 		TestOrders:      getenv("DEVBOXES_ROBOT_TEST_ORDERS") == "1",
@@ -1248,7 +1271,14 @@ func RobotProviderFromEnv(getenv func(string) string, x Executor) (*RobotProvide
 		}
 		p.HostNamePrefix = v
 	}
-	if !hexSHA.MatchString(p.Image.SHA256) {
+	// The env image is optional (the image catalog's active one wins); set both or neither.
+	switch {
+	case p.Image.Key == "" && p.Image.SHA256 == "":
+	case p.Image.Key == "":
+		return nil, errors.New("devboxes robot provider: set DEVBOXES_IMAGE_KEY (with DEVBOXES_IMAGE_SHA256), or neither")
+	case p.Image.SHA256 == "":
+		return nil, errors.New("devboxes robot provider: set DEVBOXES_IMAGE_SHA256 (with DEVBOXES_IMAGE_KEY), or neither")
+	case !hexSHA.MatchString(p.Image.SHA256):
 		return nil, errors.New("DEVBOXES_IMAGE_SHA256 must be 64 lowercase hex characters")
 	}
 	if _, err := (ObjectStore{Endpoint: p.Image.Store.Endpoint, Bucket: p.Image.Store.Bucket, AccessKeyID: "x",
