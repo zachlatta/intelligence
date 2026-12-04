@@ -6,8 +6,10 @@
 // gatewayauth against the tailnet host it came from; the gateway swaps it for the access token of
 // the broker login the Router picks for the session (sticky, most headroom first, failing over on
 // rate limits), read from its sealed row, streams the response back as it comes, and records usage
-// in gateway_requests (Recorder). The proxy port accepts and at once closes connections until the
-// CONNECT proxy lands. On SIGTERM it drains.
+// in gateway_requests (Recorder). Its proxy port is the CONNECT proxy (ConnectProxy): general
+// egress for git, npm and the rest, with the same token check, counted per run and destination in
+// gateway_egress (Egress). Without a database the proxy port accepts and at once closes
+// connections. On SIGTERM it drains both.
 package gateway
 
 import (
@@ -49,6 +51,10 @@ type Config struct {
 	Version string
 	// Routes serves every path but /healthz; nil answers 404. Run sets it to the provider proxy.
 	Routes http.Handler
+	// Connect serves the proxy port; nil accepts and closes each connection. Run sets it.
+	Connect *ConnectProxy
+	// ConnectDeny is the CONNECT proxy's deny list.
+	ConnectDeny DenyList
 
 	// DatabaseURL (DATABASE_URL) is the server's database, as its owner. Empty: no provider routes,
 	// only /healthz.
@@ -104,6 +110,7 @@ func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (C
 		}
 		c.DrainTimeout = d
 	}
+	deny := getenv("INTELLIGENCE_GATEWAY_CONNECT_DENY")
 	fs := flag.NewFlagSet("intelligence gateway", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.StringVar(&c.HTTPAddr, "http-addr", c.HTTPAddr, "HTTP listen address (/healthz); env INTELLIGENCE_GATEWAY_HTTP_ADDR")
@@ -113,6 +120,7 @@ func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (C
 	fs.BoolVar(&c.TrustForwarded, "trust-forwarded", c.TrustForwarded, "on loopback connections (tailscale serve), take the caller from X-Forwarded-For; env INTELLIGENCE_GATEWAY_TRUST_FORWARDED")
 	fs.StringVar(&c.SpoolDir, "spool-dir", c.SpoolDir, "where request records wait while the database is unreachable; env INTELLIGENCE_GATEWAY_SPOOL_DIR")
 	fs.Int64Var(&c.SpoolMax, "spool-max-bytes", c.SpoolMax, "the spool's bound; env INTELLIGENCE_GATEWAY_SPOOL_MAX_BYTES")
+	fs.StringVar(&deny, "connect-deny", deny, "comma-separated hosts (with their subdomains), IPs and CIDRs the CONNECT proxy refuses; env INTELLIGENCE_GATEWAY_CONNECT_DENY")
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
 	}
@@ -125,6 +133,11 @@ func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (C
 	if c.SpoolMax <= 0 {
 		return Config{}, fmt.Errorf("spool bound %d is not positive", c.SpoolMax)
 	}
+	denyList, err := ParseDenyList(deny)
+	if err != nil {
+		return Config{}, err
+	}
+	c.ConnectDeny = denyList
 	return c, nil
 }
 
@@ -171,14 +184,23 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 	router := &Router{DB: pool, Box: box,
 		Refresher: &subbroker.Broker{DB: pool, Box: box, Endpoints: subbroker.DefaultEndpoints(getenv)}}
 	recorder := &Recorder{Store: &DBStore{DB: pool}, SpoolDir: c.SpoolDir, SpoolMax: c.SpoolMax}
+	egress := &Egress{Store: &EgressDBStore{DB: pool}, SpoolDir: c.SpoolDir}
+	whois := &TailscaleWhoIs{Socket: c.TailscaleSocket}
 	c.Routes = &Proxy{
 		Providers:                  []*Provider{Anthropic(nil), OpenAI(nil)},
 		Verifier:                   verifier,
-		WhoIs:                      &TailscaleWhoIs{Socket: c.TailscaleSocket},
+		WhoIs:                      whois,
 		Logins:                     logins,
 		Router:                     router,
 		Recorder:                   recorder,
 		TrustForwardedFromLoopback: c.TrustForwarded,
+	}
+	c.Connect = &ConnectProxy{
+		Verifier:                       verifier,
+		WhoIs:                          whois,
+		Egress:                         egress,
+		Deny:                           c.ConnectDeny,
+		TrustProxyProtocolFromLoopback: c.TrustForwarded,
 	}
 	// The listeners and the recorder outlive ctx (SIGTERM) until the drain is over, so the last
 	// streams are still checked against revocations and recorded.
@@ -189,6 +211,7 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		func(c context.Context) { _ = logins.Run(c) },
 		router.Run,
 		recorder.Run,
+		egress.Run,
 	} {
 		wg.Add(1)
 		go func() { defer wg.Done(); run(bg) }()
@@ -200,8 +223,8 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 }
 
 // Serve serves on the two listeners until ctx ends. Then it stops accepting on both and waits up
-// to c.DrainTimeout for requests in flight; any still open then are cut, and it returns
-// ErrDrainTimeout. It takes ownership of both listeners.
+// to c.DrainTimeout for requests and tunnels in flight; any still open then are cut, and it
+// returns ErrDrainTimeout. It takes ownership of both listeners.
 func Serve(ctx context.Context, c Config, httpLn, proxyLn net.Listener) error {
 	srv := &http.Server{Handler: handler(c), ReadHeaderTimeout: 10 * time.Second}
 	served := make(chan error, 1)
@@ -209,7 +232,14 @@ func Serve(ctx context.Context, c Config, httpLn, proxyLn net.Listener) error {
 
 	var proxyWG sync.WaitGroup
 	proxyWG.Add(1)
-	go func() { defer proxyWG.Done(); closeEach(ctx, proxyLn) }()
+	go func() {
+		defer proxyWG.Done()
+		if c.Connect != nil {
+			_ = c.Connect.Serve(proxyLn)
+			return
+		}
+		closeEach(ctx, proxyLn)
+	}()
 
 	var err error
 	select {
@@ -217,24 +247,40 @@ func Serve(ctx context.Context, c Config, httpLn, proxyLn net.Listener) error {
 	case err = <-served:
 		// the HTTP listener failed on its own: stop the proxy port too
 	}
-	_ = proxyLn.Close()
-	proxyWG.Wait()
-	if err != nil {
-		return err
-	}
-
 	log.Printf("intelligence gateway draining: waiting up to %v for requests in flight", c.DrainTimeout)
 	drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.DrainTimeout)
 	defer cancel()
-	if err := srv.Shutdown(drain); err != nil {
-		_ = srv.Close()
-		if errors.Is(err, context.DeadlineExceeded) {
-			return ErrDrainTimeout
+	// The proxy port drains beside the HTTP port, under the same deadline.
+	connectDone := make(chan error, 1)
+	go func() {
+		var cerr error
+		if c.Connect != nil {
+			cerr = c.Connect.Shutdown(drain) // closes the listener, so its Serve returns
+		}
+		_ = proxyLn.Close()
+		proxyWG.Wait()
+		connectDone <- cerr
+	}()
+	if err != nil {
+		cancel() // the HTTP port failed: cut the tunnels rather than drain them
+		if cerr := <-connectDone; cerr != nil && !errors.Is(cerr, context.Canceled) {
+			return errors.Join(err, cerr)
 		}
 		return err
 	}
-	if err := <-served; err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return err
+
+	httpErr := srv.Shutdown(drain)
+	if httpErr != nil {
+		_ = srv.Close()
+	} else if serr := <-served; serr != nil && !errors.Is(serr, http.ErrServerClosed) {
+		httpErr = serr
+	}
+	connectErr := <-connectDone
+	switch {
+	case errors.Is(httpErr, context.DeadlineExceeded), errors.Is(connectErr, context.DeadlineExceeded):
+		return ErrDrainTimeout
+	case httpErr != nil:
+		return httpErr
 	}
 	log.Printf("intelligence gateway drained")
 	return nil
@@ -254,8 +300,8 @@ func handler(c Config) http.Handler {
 	return mux
 }
 
-// closeEach accepts connections on the proxy port and closes each at once: the CONNECT proxy is
-// not built yet. It returns when ln is closed.
+// closeEach accepts connections on the proxy port and closes each at once: with no database the
+// CONNECT proxy cannot check tokens. It returns when ln is closed.
 func closeEach(ctx context.Context, ln net.Listener) {
 	for {
 		conn, err := ln.Accept()
