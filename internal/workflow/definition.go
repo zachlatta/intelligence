@@ -33,6 +33,37 @@ type Definition struct {
 	Project      Project          `json:"project"`
 	Orchestrator Orchestrator     `json:"orchestrator"`
 	Steps        []Step           `json:"steps"`
+	// Runtime is what runs the workflow's agents, snapshotted onto each run: "" or paseo (V1, the
+	// host's Paseo daemon). container (V2) is refused until that runtime is enabled.
+	Runtime string `json:"runtime,omitempty"`
+}
+
+// Runtimes a run or Grimm session can be on (workflow_runs.runtime, grimm_sessions.runtime).
+const (
+	RuntimePaseo     = "paseo"
+	RuntimeContainer = "container"
+)
+
+// ErrContainerRuntime refuses the V2 container runtime until it is enabled.
+var ErrContainerRuntime = errors.New("container runtime not enabled yet")
+
+// CheckRuntime says whether runtime ("" is paseo) can run now.
+func CheckRuntime(runtime string) error {
+	switch runtime {
+	case "", RuntimePaseo:
+		return nil
+	case RuntimeContainer:
+		return ErrContainerRuntime
+	}
+	return fmt.Errorf("runtime %q: want %s (or leave it empty)", runtime, RuntimePaseo)
+}
+
+// EffectiveRuntime is the runtime a run of d is on: paseo unless d names another.
+func (d Definition) EffectiveRuntime() string {
+	if d.Runtime == "" {
+		return RuntimePaseo
+	}
+	return d.Runtime
 }
 
 // Project is how a run's project is found, before the orchestrator starts in its worktree: an
@@ -232,6 +263,9 @@ func (d Definition) Validate() error {
 		return errors.New("the orchestrator needs instructions")
 	case len(d.Steps) == 0:
 		return errors.New("a workflow needs at least one step")
+	}
+	if err := CheckRuntime(d.Runtime); err != nil {
+		return err
 	}
 	if d.Project.Mode == ProjectMatch {
 		if err := checkServiceTier("project finder", d.Project.Provider, d.Project.ServiceTier); err != nil {

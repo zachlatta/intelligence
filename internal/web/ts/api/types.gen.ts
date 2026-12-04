@@ -84,6 +84,7 @@ export interface GrimmCreateSessionRequest {
   managerServiceTier?: string;
   sandbox: boolean;
   sandboxImage: string;
+  runtime?: string;
 }
 
 export interface GrimmCreateSessionResponse {

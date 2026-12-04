@@ -524,7 +524,7 @@ func (e *Engine) replaceQueued(ctx context.Context) error {
 	wait := e.Limits.ReplaceAfter
 	now := e.Now()
 	rows, err := e.p.Query(ctx, `SELECT r.id::text FROM workflow_runs r
-		WHERE r.status = $1 AND NOT r.start_retry_queued AND r.start_retry_at IS NULL AND r.launched_at IS NULL
+		WHERE r.status = $1 AND r.runtime = 'paseo' AND NOT r.start_retry_queued AND r.start_retry_at IS NULL AND r.launched_at IS NULL
 		  AND r.resume_queued_at IS NULL AND r.workspace_id = '' AND (NOT r.started_by_hand OR r.host_auto)
 		  AND (
 			r.host_auto

@@ -13,6 +13,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // The supervisor moves each active session along: it picks up the host's answers to the session's
@@ -144,7 +145,8 @@ func (s *Service) Pass(ctx context.Context) ([]string, error) {
 }
 
 func (s *Service) passWithNextWake(ctx context.Context) ([]string, time.Duration, error) {
-	rows, err := s.DB.Query(ctx, `SELECT id::text, host FROM grimm_sessions WHERE status = 'active' ORDER BY created_at`)
+	// The supervisor drives sessions through the host's Paseo daemon: V2 container sessions are not its.
+	rows, err := s.DB.Query(ctx, `SELECT id::text, host FROM grimm_sessions WHERE status = 'active' AND runtime = 'paseo' ORDER BY created_at`)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -217,7 +219,7 @@ func (s *Service) reconcileWithNextWake(ctx context.Context, id string) (time.Du
 	var due *duePush
 	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		sess, err := session(ctx, tx, 0, id)
-		if err != nil || sess.Status != "active" {
+		if err != nil || sess.Status != "active" || sess.Runtime != workflow.RuntimePaseo {
 			return err
 		}
 		changed := false
@@ -392,7 +394,7 @@ func (s *Service) reconcileSandbox(ctx context.Context, tx pgx.Tx, sess *Session
 // reconcileRemovingSandboxes tracks sandbox_remove commands for archived sessions so container_status
 // transitions cleanly from 'removing' to 'removed' (or 'remove_failed').
 func (s *Service) reconcileRemovingSandboxes(ctx context.Context) error {
-	rows, err := s.DB.Query(ctx, `SELECT id::text FROM grimm_sessions WHERE container_status = 'removing' ORDER BY archived_at NULLS LAST LIMIT 50`)
+	rows, err := s.DB.Query(ctx, `SELECT id::text FROM grimm_sessions WHERE container_status = 'removing' AND runtime = 'paseo' ORDER BY archived_at NULLS LAST LIMIT 50`)
 	if err != nil {
 		return err
 	}
@@ -403,7 +405,7 @@ func (s *Service) reconcileRemovingSandboxes(ctx context.Context) error {
 	for _, id := range ids {
 		err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 			sess, err := session(ctx, tx, 0, id)
-			if err != nil || sess.SandboxStatus != "removing" {
+			if err != nil || sess.SandboxStatus != "removing" || sess.Runtime != workflow.RuntimePaseo {
 				return err
 			}
 			var cmd *string

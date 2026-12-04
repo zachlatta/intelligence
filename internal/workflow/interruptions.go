@@ -36,7 +36,9 @@ type interruption struct {
 // to resume or replace it. Each interruption is acted on once, under its row lock, so several
 // servers can run this; every decision is recorded on the row and on the run.
 func (e *Engine) RecoverInterruptions(ctx context.Context) error {
-	rows, err := e.p.Query(ctx, `SELECT host, agent_id, seq FROM agent_interruptions WHERE status = 'waiting'
+	// An interruption of a V2 container run's agent is not a Paseo agent's to resume.
+	rows, err := e.p.Query(ctx, `SELECT host, agent_id, seq FROM agent_interruptions x WHERE status = 'waiting'
+		AND NOT EXISTS (SELECT 1 FROM workflow_runs r WHERE r.id = x.run_id AND r.runtime <> 'paseo')
 		ORDER BY at, host, agent_id, seq LIMIT 200`)
 	if err != nil {
 		return err
@@ -57,7 +59,8 @@ func (e *Engine) RecoverInterruptions(ctx context.Context) error {
 			err := tx.QueryRow(ctx, `SELECT x.host, x.agent_id, x.seq, x.at, x.provider, x.model, x.title, x.message, x.reason,
 				x.run_id::text, coalesce(i.login, '')
 				FROM agent_interruptions x LEFT JOIN login_incidents i ON i.id = x.incident_id
-				WHERE x.host = $1 AND x.agent_id = $2 AND x.seq = $3 AND x.status = 'waiting' FOR UPDATE OF x SKIP LOCKED`,
+				WHERE x.host = $1 AND x.agent_id = $2 AND x.seq = $3 AND x.status = 'waiting'
+				AND NOT EXISTS (SELECT 1 FROM workflow_runs r WHERE r.id = x.run_id AND r.runtime <> 'paseo') FOR UPDATE OF x SKIP LOCKED`,
 				k.host, k.agent, k.seq).Scan(&x.Host, &x.Agent, &x.Seq, &x.At, &x.Provider, &x.Model, &x.Title, &x.Message, &x.Reason, &x.Run, &x.Login)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil

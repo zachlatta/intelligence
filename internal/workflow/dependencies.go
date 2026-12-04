@@ -736,7 +736,7 @@ func (e *Engine) ReconcileDependencies(ctx context.Context) error {
 		rows, err := e.p.Query(ctx, `SELECT r.id::text, r.host, r.account_id, r.workflow_id::text, r.input,
 				EXISTS (SELECT 1 FROM workflow_run_dependency_status ds WHERE ds.run_id = r.id AND ds.state = 'blocked')
 			FROM workflow_runs r
-			WHERE r.status = $1
+			WHERE r.status = $1 AND r.runtime = 'paseo'
 			  AND (
 				EXISTS (SELECT 1 FROM workflow_run_dependency_status ds WHERE ds.run_id = r.id AND ds.state = 'blocked')
 				OR (NOT EXISTS (SELECT 1 FROM workflow_run_dependency_status ds WHERE ds.run_id = r.id AND ds.state NOT IN ('satisfied', 'overridden'))
