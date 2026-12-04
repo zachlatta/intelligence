@@ -149,6 +149,7 @@ func TestRuntimeEnvRefusesBadValues(t *testing.T) {
 		"a space in the proxy":     {gw, tok, "INTELLIGENCE_GATEWAY_PROXY=gw 3128"},
 		"an expiry not in seconds": {gw, tok, "INTELLIGENCE_RUN_TOKEN_EXPIRES_AT=2026-12-05T01:02:03Z"},
 		"a newline in the token":   {gw, "INTELLIGENCE_RUN_TOKEN=igt_a\nb"},
+		"an expiry not JSON takes": {gw, tok, "INTELLIGENCE_RUN_TOKEN_EXPIRES_AT=01796432523"},
 		"userinfo in the gateway":  {"INTELLIGENCE_GATEWAY_URL=https://u:p@gw", tok},
 	} {
 		home, _, errOut, code := runEnv(t, env...)
@@ -187,6 +188,10 @@ func TestRuntimePlaceholdersPassTheSecretScan(t *testing.T) {
 		body := read(t, filepath.Join(home, f))
 		if !strings.Contains(body, "intelligence-runtime-placeholder") && f != codexConfig {
 			t.Errorf("%s is not a placeholder: %s", f, body)
+		}
+		// the CLIs read these logins at start, so the placeholders must parse
+		if f != codexConfig && !json.Valid([]byte(body)) {
+			t.Errorf("%s is not valid JSON: %s", f, body)
 		}
 		add("home/runner/"+f, body)
 	}

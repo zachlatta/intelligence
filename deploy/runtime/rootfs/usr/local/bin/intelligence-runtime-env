@@ -47,9 +47,12 @@ put() {
 
 write_logins() { # write_logins <gateway url> <token> <expiry, Unix seconds> <expiry, RFC 3339>
 	umask 077
+	# expiresAt is in milliseconds: seconds and three zeros, but 0 stays 0 (JSON has no 0000)
+	ms=${3}000
+	[ "$3" != 0 ] || ms=0
 	mkdir -p "$HOME/.claude" "$HOME/.codex" "$HOME/.gemini/antigravity-cli"
 	put "$HOME/.claude/.credentials.json" \
-		"{\"claudeAiOauth\":{\"accessToken\":\"$2\",\"refreshToken\":\"$placeholder\",\"expiresAt\":${3}000,\"scopes\":[\"user:inference\",\"user:profile\"],\"subscriptionType\":\"max\",\"rateLimitTier\":\"default_claude_max_20x\"}}"
+		"{\"claudeAiOauth\":{\"accessToken\":\"$2\",\"refreshToken\":\"$placeholder\",\"expiresAt\":$ms,\"scopes\":[\"user:inference\",\"user:profile\"],\"subscriptionType\":\"max\",\"rateLimitTier\":\"default_claude_max_20x\"}}"
 	put "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" \
 		"{\"token\":{\"access_token\":\"$2\",\"token_type\":\"Bearer\",\"refresh_token\":\"$placeholder\",\"expiry\":\"$4\"},\"auth_method\":\"consumer\",\"id_token_email\":\"someone@example.com\"}"
 	put "$HOME/.codex/config.toml" "# Written by intelligence-runtime-env: Codex talks only to the Intelligence gateway, which
@@ -86,6 +89,9 @@ elif [ -n "${INTELLIGENCE_GATEWAY_URL:-}${INTELLIGENCE_RUN_TOKEN:-}" ]; then
 	safe INTELLIGENCE_RUN_TOKEN "$tok" 'A-Za-z0-9_-'
 	exp=${INTELLIGENCE_RUN_TOKEN_EXPIRES_AT:-$(($(date +%s) + 28800))}
 	safe INTELLIGENCE_RUN_TOKEN_EXPIRES_AT "$exp" '0-9'
+	case $exp in
+	0*) die "INTELLIGENCE_RUN_TOKEN_EXPIRES_AT has a leading zero" ;;
+	esac
 	proxy=${INTELLIGENCE_GATEWAY_PROXY:-}
 	[ -z "$proxy" ] || safe INTELLIGENCE_GATEWAY_PROXY "$proxy" 'A-Za-z0-9.:_-'
 	# GNU and BusyBox date both read @<Unix seconds>
