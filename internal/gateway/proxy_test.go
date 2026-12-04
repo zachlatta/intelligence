@@ -107,7 +107,7 @@ func (m *memRecorder) all() []Record {
 	return append([]Record(nil), m.recs...)
 }
 
-// lockedBuffer collects log lines from concurrent requests.
+// lockedBuffer is safe for the log lines of requests served side by side.
 type lockedBuffer struct {
 	mu sync.Mutex
 	b  bytes.Buffer

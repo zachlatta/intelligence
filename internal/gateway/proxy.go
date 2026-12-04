@@ -399,7 +399,7 @@ func (l logWriter) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-// countingBody counts the request bytes sent upstream.
+// countingBody counts atomically: the transport reads the request body in its own goroutine.
 type countingBody struct {
 	io.ReadCloser
 	n *atomic.Int64
