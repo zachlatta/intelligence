@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
@@ -320,7 +321,9 @@ func TestReadinessGateCatchesModelCatalogDrift(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The account's permanent host runs a current Paseo with structured Antigravity thinking.
+	// The account's permanent host runs a current Paseo with structured Antigravity thinking, and is
+	// online (connected to Paseo, seen this minute).
+	f.exec(`UPDATE hosts SET stream_id = gen_random_uuid(), connected = true, last_seen = $1 WHERE name = 'seed-host'`, now)
 	f.exec(`UPDATE hosts SET paseo_version = '0.18.2', providers =
 		'[{"name":"claude","available":true,"models":[{"id":"claude-opus-5-5","thinking":["high"]}]},
 		  {"name":"antigravity","available":true,"models":[{"id":"gemini-4-neon","thinking":["medium","high"]},{"id":"gemini-4-neon-medium"}]}]'::jsonb
@@ -333,11 +336,27 @@ func TestReadinessGateCatchesModelCatalogDrift(t *testing.T) {
 	f.exec(`INSERT INTO model_group_members (account_id, group_id, position, provider, model, thinking, login, long_window, enabled)
 		SELECT account_id, id, p, prov, model, th, 'default', 'w', en FROM model_groups,
 		(VALUES (1, 'antigravity', 'gemini-4-neon', 'high', true),
+		        (6, 'antigravity', 'gemini-5-stale', '', true),
 		        (2, 'antigravity', 'gemini-4-neon-medium', '', true),
 		        (3, 'antigravity', 'gemini-4-neon', 'low', false),
 		        (4, 'antigravity', 'gemini-9-imaginary', '', true),
 		        (5, 'claude', 'claude-opus-5-5', 'high', true)) AS v(p, prov, model, th, en)
 		WHERE token = 'frontier_drift_model'`)
+
+	// An offline permanent host's last catalog offers gemini-5-stale; hires cannot go there, so a
+	// box without it is not drifted. One host offline because its stream is gone, one connected but
+	// not seen for two minutes.
+	for _, h := range []struct{ name, set string }{
+		{"offline-host", `stream_id = NULL, connected = false, last_seen = $2`},
+		{"stale-host", `stream_id = gen_random_uuid(), connected = true, last_seen = $2::timestamptz - interval '2 minutes'`},
+	} {
+		f.exec(`INSERT INTO hosts (name, last_seen) VALUES ($1, $2)`, h.name, now)
+		dbtest.Reader(t, f.d, h.name)
+		f.exec(`UPDATE hosts SET `+h.set+`, paseo_version = '0.18.2', providers =
+			'[{"name":"antigravity","available":true,"models":[{"id":"gemini-5-stale"}]}]'::jsonb WHERE name = $1`, h.name, now)
+	}
+	// dbtest.Reader made each a host of its own account; move them into this one.
+	f.exec(`UPDATE host_keys SET account_id = $1 WHERE host IN ('offline-host', 'stale-host')`, f.accountID)
 
 	// The devbox runs Paseo 0.15.4: a flat-only Antigravity catalog.
 	f.exec(`UPDATE hosts SET stream_id = gen_random_uuid(), last_seen = $2, connected = true, paseo_version = '0.15.4',
@@ -382,7 +401,7 @@ func TestReadinessGateCatchesModelCatalogDrift(t *testing.T) {
 			t.Errorf("last_error %q missing %q", lastErr, want)
 		}
 	}
-	for _, notWant := range []string{"gemini-4-neon-medium", "gemini-9-imaginary", "(low)", "claude-opus-5-5"} {
+	for _, notWant := range []string{"gemini-4-neon-medium", "gemini-9-imaginary", "(low)", "claude-opus-5-5", "gemini-5-stale"} {
 		if strings.Contains(lastErr, notWant) {
 			t.Errorf("last_error %q names %q, which is not drift", lastErr, notWant)
 		}
@@ -392,6 +411,7 @@ func TestReadinessGateCatchesModelCatalogDrift(t *testing.T) {
 	now = now.Add(35 * time.Second)
 	f.exec(`UPDATE hosts SET last_seen = $2, paseo_version = '0.18.2', providers = (SELECT providers FROM hosts WHERE name = 'seed-host')
 		WHERE name = $1`, inst.HostName, now)
+	f.exec(`UPDATE hosts SET last_seen = $1 WHERE name = 'seed-host'`, now)
 	passCheck()
 	if err := f.d.Owner.QueryRow(ctx, `SELECT state, last_error FROM devbox_instances WHERE id = $1`, inst.ID).Scan(&state, &lastErr); err != nil {
 		t.Fatal(err)

@@ -350,7 +350,7 @@ func (r *Reconciler) verifyOne(ctx context.Context, v verifyRow, now time.Time) 
 			}
 		}
 		// Apply server-side checks (hosts.providers + host_repositories + online + catalog drift).
-		drift, err := r.modelCatalogDrift(ctx, v.accountID, v.hostName, hostclient.DefaultDevboxProviders)
+		drift, err := r.modelCatalogDrift(ctx, v.accountID, v.hostName, hostclient.DefaultDevboxProviders, now)
 		if err != nil {
 			return err
 		}
@@ -585,10 +585,12 @@ func (r *Reconciler) latestDevboxCommand(ctx context.Context, hostName, kind str
 
 // modelCatalogDrift lists the (provider, model, thinking) pairs, among providers, that an enabled
 // model group member of the account names and a permanent (non-ephemeral, unarchived) host of the
-// account offers, but hostName does not. It is the same test eligibility applies ("Model or
+// account offers, but hostName does not. Only permanent hosts that could take a hire now count:
+// online (a stream, connected to Paseo, seen in the last minute, as verifyOne asks of the box),
+// since hosts.providers keeps an offline host's last catalog and eligibility refuses it anyway. It is the same test eligibility applies ("Model or
 // thinking unavailable"), so a box with drift would refuse hires the rest of the fleet takes.
 // Each pair reads "provider model (thinking)", or "provider model" without a thinking level.
-func (r *Reconciler) modelCatalogDrift(ctx context.Context, accountID int64, hostName string, providers []string) ([]string, error) {
+func (r *Reconciler) modelCatalogDrift(ctx context.Context, accountID int64, hostName string, providers []string, now time.Time) ([]string, error) {
 	rows, err := r.DB.Query(ctx, `WITH wanted AS (
 			SELECT DISTINCT m.provider, m.model, m.thinking
 			FROM model_group_members m
@@ -600,13 +602,14 @@ func (r *Reconciler) modelCatalogDrift(ctx context.Context, accountID int64, hos
 				JOIN hosts h ON h.name = p.host
 				JOIN host_keys k ON k.host = h.name
 				WHERE k.account_id = $1 AND NOT h.ephemeral AND h.archived_at IS NULL AND h.name <> $2
+				  AND h.stream_id IS NOT NULL AND h.connected AND h.last_seen > $4
 				  AND p.provider = w.provider AND p.id = w.model
 				  AND ((cardinality(p.thinking) = 0 AND w.thinking = '') OR w.thinking = ANY(p.thinking)))
 		  AND NOT EXISTS (
 				SELECT 1 FROM provider_models p
 				WHERE p.host = $2 AND p.provider = w.provider AND p.id = w.model
 				  AND ((cardinality(p.thinking) = 0 AND w.thinking = '') OR w.thinking = ANY(p.thinking)))
-		ORDER BY 1, 2, 3`, accountID, hostName, providers)
+		ORDER BY 1, 2, 3`, accountID, hostName, providers, now.Add(-time.Minute))
 	if err != nil {
 		return nil, err
 	}
