@@ -483,9 +483,7 @@ func (s *SecretRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			refuse(http.StatusForbidden, errForbidden, "this gateway token does not allow the secrets/"+rt.name+" route")
 			return
 		}
-		if a := strings.TrimSpace(r.Header.Get(approvalHeader)); a != "" {
-			req.ApprovalID = a
-		}
+		req.ApprovalID = strings.TrimSpace(r.Header.Get(approvalHeader))
 	}
 
 	// A PDW request is replayed once if PDW refuses the token (401): the broker replaces it.
@@ -564,7 +562,6 @@ func (s *SecretRoutes) upstreamFor(r *http.Request, rt secretRoute, sec Secret) 
 			up = s.SecretUpstream(rule.Host)
 		}
 		u.target = joinUpstream(up, rt)
-		u.target.Host = up.Host
 		name, tmpl, _ := strings.Cut(rule.Header, ":")
 		name = strings.TrimSpace(name)
 		filled := strings.Replace(strings.TrimSpace(tmpl), "{{value}}", sec.value, 1)
