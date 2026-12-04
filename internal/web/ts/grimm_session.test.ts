@@ -112,11 +112,75 @@ describe("grimm.js session controls", () => {
       await fire(form, "submit");
       expect([posted[2]?.managerProvider, posted[2]?.managerModel, posted[2]?.managerThinking]).toEqual(["antigravity", "gemini-4-neon-medium", ""]);
 
+      // 4b. Speed is codex-only: hidden here, so no managerServiceTier is sent.
+      expect(posted[2]?.managerServiceTier).toBe("");
+
       // 5. A host with an empty catalog still offers fallback levels for the default model.
       host.value = "host-2";
       await fire(host, "change");
       expect(thinkWrap.hidden).toBe(false);
       expect(levels()).toContain("high");
+    } finally {
+      await dom.cleanup();
+    }
+  });
+
+  test("the new-session form offers a Codex manager a speed, ultrafast included", async () => {
+    const attr = (v: string) => v.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("\n", "&#10;");
+    const models = JSON.stringify([
+      { provider: "claude", model: "claude-opus-5-5", label: "Claude Opus 5.5", thinking: ["low", "medium", "high"], defaultThinking: "medium" },
+      { provider: "codex", model: "gpt-6.2-sol", label: "GPT-6.2 Sol", thinking: ["medium", "high", "xhigh"], defaultThinking: "high" },
+    ]);
+    const posted: Record<string, unknown>[] = [];
+    const { dom } = loadGrimm(
+      `<body><form id="g-new">
+        <select id="g-new-host">
+          <option value="host-1" selected data-desk="/w/desk" data-repos="/w/desk" data-models="${attr(models)}">host-1</option>
+        </select>
+        <datalist id="g-new-repos"></datalist><input id="g-new-repo">
+        <select id="g-new-model"></select>
+        <label id="g-new-thinking-wrap" hidden><select id="g-new-thinking"></select></label>
+        <label id="g-new-speed-wrap" hidden><select id="g-new-speed">
+          <option value="">Default</option><option value="priority">Fast</option><option value="ultrafast">Ultrafast</option>
+        </select></label>
+        <input id="g-new-title"><input id="g-new-base"><input id="g-new-cap" value="20">
+        <p id="g-new-error"></p><button id="g-new-start">Start</button>
+      </form></body>`,
+      {
+        fetch: async (_url: string, opts: { body: string }) => {
+          posted.push(JSON.parse(opts.body) as Record<string, unknown>);
+          return { ok: true, status: 201, text: async () => JSON.stringify({ id: "s1", url: "/grimm/s1" }) };
+        },
+      },
+    );
+    try {
+      const $ = <T extends HTMLElement>(id: string) => dom.document.getElementById(id) as unknown as T;
+      const form = $<HTMLFormElement>("g-new");
+      const modelSel = $<HTMLSelectElement>("g-new-model"), speedWrap = $("g-new-speed-wrap"), speedSel = $<HTMLSelectElement>("g-new-speed");
+      const fire = async (n: HTMLElement, type: string) => {
+        n.dispatchEvent(new dom.window.Event(type, { cancelable: true }) as unknown as Event);
+        await tick(0);
+      };
+
+      // The default (Claude) manager takes no speed.
+      expect(speedWrap.hidden).toBe(true);
+
+      // A Codex manager shows Speed; Ultrafast submits managerServiceTier "ultrafast".
+      modelSel.value = "codex/gpt-6.2-sol";
+      await fire(modelSel, "change");
+      expect(speedWrap.hidden).toBe(false);
+      expect(Array.from(speedSel.options).map((o) => o.value)).toEqual(["", "priority", "ultrafast"]);
+      speedSel.value = "ultrafast";
+      await fire(form, "submit");
+      expect([posted[0]?.managerProvider, posted[0]?.managerServiceTier]).toEqual(["codex", "ultrafast"]);
+
+      // Back to Claude: Speed hides and resets, and nothing is sent.
+      modelSel.value = "claude/claude-opus-5-5";
+      await fire(modelSel, "change");
+      expect(speedWrap.hidden).toBe(true);
+      expect(speedSel.value).toBe("");
+      await fire(form, "submit");
+      expect(posted[1]?.managerServiceTier).toBe("");
     } finally {
       await dom.cleanup();
     }

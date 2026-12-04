@@ -84,3 +84,21 @@ func TestGrimmStartPageThinkingEndToEndHTTP(t *testing.T) {
 		t.Fatalf("manager command = %s %s, want claude/claude-opus-5-5 thinking=high", mgr.Kind, mgr.Args)
 	}
 }
+
+// The new-session form offers a Codex manager a speed (Ultrafast included), and the API reads
+// managerServiceTier: a speed on the default Claude manager is refused with a 400.
+func TestGrimmStartPageCodexSpeed(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	grimmRig(t, h)
+	home := get(t, h, "/", nil).Body.String()
+	for _, want := range []string{`id="g-new-speed-wrap" hidden`, `id="g-new-speed"`, `<option value="ultrafast">Ultrafast</option>`, `<option value="priority">Fast</option>`} {
+		if !strings.Contains(home, want) {
+			t.Errorf("new session page missing %q", want)
+		}
+	}
+	bad := call(t, h, "POST", "/api/grimm/sessions", `{"host":"host-1","repo":"/w/app","managerServiceTier":"ultrafast"}`, sameOriginFetch)
+	if bad.Code != http.StatusBadRequest || !strings.Contains(bad.Body.String(), "codex") {
+		t.Fatalf("a speed on the Claude manager: %d %s, want 400 naming codex", bad.Code, bad.Body)
+	}
+}

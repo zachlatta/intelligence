@@ -31,8 +31,9 @@ A message, task or rule is the rest of the line, - for stdin, or --file PATH.
 
   ctl quota                              plan headroom and where the next hire goes
   ctl roster                             who is hired, their tasks, statuses and last replies
-  ctl hire --role <role> [--name <name>] [--provider <provider|provider/model>] [--model <provider/model|model>] [--budget N] <task>|-
+  ctl hire --role <role> [--name <name>] [--provider <provider|provider/model>] [--model <provider/model|model>] [--speed priority|ultrafast] [--budget N] <task>|-
                                          --budget N lets the new worker hire N sub-workers of its own
+                                         --speed runs a codex worker at a faster codex tier (implies codex)
   ctl say <name> <message>|-             a follow-up to a worker (the manager, or a worker to its sub-workers)
   ctl peek <name> [--lines N]            the tail of a worker's activity
   ctl result <name>                      a worker's newest bus result (summary, artifacts, body), else its last reply
@@ -152,6 +153,8 @@ func ParseCLI(args []string, stdin io.Reader) (Call, error) {
 		"--name":            &c.Name,
 		"--provider":        &c.Provider,
 		"--model":           &c.Model,
+		"--speed":           &c.ServiceTier,
+		"--service-tier":    &c.ServiceTier,
 		"--to":              &c.To,
 		"--kind":            &c.Kind,
 		"--file":            &file,

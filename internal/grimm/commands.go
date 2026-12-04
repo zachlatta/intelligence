@@ -19,7 +19,7 @@ const Help = `Talk to Grimm in plain words; it plans, hires and reports back. Po
 @name <message>        message a worker directly
 /quota                 plan headroom and where the next hire goes
 /roster                who is hired
-/spawn [name] [--role R] [--provider P] [--model M] <task>   hire one worker yourself
+/spawn [name] [--role R] [--provider P] [--model M] [--speed S] <task>   hire one worker yourself
 /fanout <N> [--review] <task>   hire N workers on the same task (and a reviewer)
 /remember <rule>       add a standing directive
 /forget <n>            remove directive n
@@ -202,7 +202,7 @@ func parseSpawn(args []string) (Hire, error) {
 	var task []string
 	for i := 0; i < len(args); i++ {
 		switch a := args[i]; {
-		case (a == "--role" || a == "--provider" || a == "--model" || a == "--name") && i+1 < len(args):
+		case (a == "--role" || a == "--provider" || a == "--model" || a == "--speed" || a == "--name") && i+1 < len(args):
 			v := args[i+1]
 			i++
 			switch a {
@@ -212,6 +212,8 @@ func parseSpawn(args []string) (Hire, error) {
 				h.Provider = v
 			case "--model":
 				h.Model = v
+			case "--speed":
+				h.ServiceTier = v
 			default:
 				h.Name = v
 			}
@@ -225,7 +227,7 @@ func parseSpawn(args []string) (Hire, error) {
 	}
 	h.Task = strings.Join(task, " ")
 	if strings.TrimSpace(h.Task) == "" {
-		return h, badRequest("usage: /spawn [name] [--role R] [--provider P] [--model M] <task>")
+		return h, badRequest("usage: /spawn [name] [--role R] [--provider P] [--model M] [--speed S] <task>")
 	}
 	return h, nil
 }

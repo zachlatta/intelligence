@@ -63,6 +63,7 @@ type manager struct {
 	Provider       string
 	Model          string
 	Thinking       string
+	ServiceTier    string
 	Status         string
 	PromptHash     string
 	PromptVersion  int
@@ -73,11 +74,11 @@ type manager struct {
 
 func currentManager(ctx context.Context, tx pgx.Tx, id string) (manager, bool, error) {
 	var m manager
-	err := tx.QueryRow(ctx, `SELECT epoch, host, agent_id, command_id::text, provider, model, thinking, status,
+	err := tx.QueryRow(ctx, `SELECT epoch, host, agent_id, command_id::text, provider, model, thinking, service_tier, status,
 		prompt_hash, prompt_version, resume_command_id::text, resume_attempts, created_at
 		FROM grimm_managers WHERE session_id = $1
 		ORDER BY epoch DESC LIMIT 1`, id).Scan(
-		&m.Epoch, &m.Host, &m.AgentID, &m.Command, &m.Provider, &m.Model, &m.Thinking, &m.Status,
+		&m.Epoch, &m.Host, &m.AgentID, &m.Command, &m.Provider, &m.Model, &m.Thinking, &m.ServiceTier, &m.Status,
 		&m.PromptHash, &m.PromptVersion, &m.ResumeCommand, &m.ResumeAttempts, &m.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return m, false, nil
@@ -396,8 +397,12 @@ func (s *Service) startManagerWithContext(ctx context.Context, tx pgx.Tx, sess S
 	}
 	pHash := s.promptHash()
 	pVer := s.promptVersion()
+	tier := ""
+	if c.Provider == "codex" {
+		tier = sess.ManagerServiceTier
+	}
 	cmd, err := enqueue(ctx, tx, sess.Host, hostclient.CreateAgentKind, hostclient.CreateAgentArgs{
-		WorkspaceID: sess.WorkspaceID, Provider: c.Provider, Model: c.Model, Thinking: c.Thinking, Mode: c.Mode(),
+		WorkspaceID: sess.WorkspaceID, Provider: c.Provider, Model: c.Model, Thinking: c.Thinking, ServiceTier: tier, Mode: c.Mode(),
 		Title: "Grimm manager", Prompt: managerPromptWithContext(sess, texts, first, rebuilt),
 		Labels: map[string]string{SessionLabel: sess.ID, RoleLabel: "manager", NameLabel: ManagerName, LiveLabel: hostclient.LiveFast},
 		Login:  c.Login, // the balancer's pick: on a broker host, its own RAM credentials
@@ -405,22 +410,26 @@ func (s *Service) startManagerWithContext(ctx context.Context, tx pgx.Tx, sess S
 	if err != nil {
 		return "", err
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO grimm_managers (session_id, account_id, epoch, host, command_id, provider, model, thinking, login, long_window, score, status, prestarted, prompt_hash, prompt_version, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'starting', $12, $13, $14, $15)`, sess.ID, sess.Account, epoch, sess.Host, cmd.ID,
-		c.Provider, c.Model, c.Thinking, c.Login, c.LongWindow, c.Score, len(first) == 0 && rebuilt == nil, pHash, pVer, s.now()); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO grimm_managers (session_id, account_id, epoch, host, command_id, provider, model, thinking, login, long_window, score, status, prestarted, prompt_hash, prompt_version, created_at, service_tier)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'starting', $12, $13, $14, $15, $16)`, sess.ID, sess.Account, epoch, sess.Host, cmd.ID,
+		c.Provider, c.Model, c.Thinking, c.Login, c.LongWindow, c.Score, len(first) == 0 && rebuilt == nil, pHash, pVer, s.now(), tier); err != nil {
 		return "", err
 	}
-	msg := "Starting Grimm on " + c.Spec()
+	spec := c.Spec()
+	if tier != "" {
+		spec += " at " + tier
+	}
+	msg := "Starting Grimm on " + spec
 	if c.Login != "" {
 		msg += " (" + c.Login + ")"
 	}
 	if rebuilt != nil {
-		msg = "Rebuilding Grimm on " + c.Spec()
+		msg = "Rebuilding Grimm on " + spec
 		if c.Login != "" {
 			msg += " (" + c.Login + ")"
 		}
 	} else if len(first) == 0 {
-		msg = "Warming up Grimm on " + c.Spec()
+		msg = "Warming up Grimm on " + spec
 		if c.Login != "" {
 			msg += " (" + c.Login + ")"
 		}

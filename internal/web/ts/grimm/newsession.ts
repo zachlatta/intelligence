@@ -13,6 +13,16 @@ export function bindNew(): void {
   const modelSel = $<HTMLSelectElement>("#g-new-model");
   const thinkWrap = $("#g-new-thinking-wrap");
   const thinkSel = $<HTMLSelectElement>("#g-new-thinking");
+  // Speed: a Codex manager's service tier (Default, Fast = priority, Ultrafast), as in the
+  // workflow editor; other providers take none.
+  const speedWrap = $("#g-new-speed-wrap");
+  const speedSel = $<HTMLSelectElement>("#g-new-speed");
+  const syncSpeed = (): void => {
+    if (!speedWrap || !speedSel) return;
+    const codex = !!modelSel && modelSel.value.startsWith("codex/");
+    if (!codex) speedSel.value = "";
+    speedWrap.hidden = !codex;
+  };
   const sbxCheck = $<HTMLInputElement>("#g-new-sandbox");
   const sbxHint = $("#g-new-sandbox-hint");
   const sbxImgWrap = $("#g-new-sandbox-image-wrap");
@@ -95,10 +105,11 @@ export function bindNew(): void {
       }
       fillThinking();
     }
+    syncSpeed();
     syncSandbox();
   };
   host.addEventListener("change", fill);
-  if (modelSel) modelSel.addEventListener("change", fillThinking);
+  if (modelSel) modelSel.addEventListener("change", () => { fillThinking(); syncSpeed(); });
   fill();
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -116,6 +127,7 @@ export function bindNew(): void {
         }
       }
       if (thinkWrap && !thinkWrap.hidden && thinkSel) managerThinking = thinkSel.value;
+      const managerServiceTier = speedWrap && !speedWrap.hidden && speedSel ? speedSel.value : "";
       const sandbox = !!(sbxCheck && sbxCheck.checked);
       const sandboxImage = sandbox && sbxImg ? sbxImg.value.trim() : "";
       const titleInput = $<HTMLInputElement>("#g-new-title");
@@ -124,7 +136,7 @@ export function bindNew(): void {
       const r = await createGrimmSession({
         host: host.value, repo: repo.value.trim(), title: titleInput ? titleInput.value.trim() : "",
         base: baseInput ? baseInput.value.trim() : "", maxWorkers: capInput ? (parseInt(capInput.value, 10) || 0) : 0,
-        managerProvider, managerModel, managerThinking, sandbox, sandboxImage,
+        managerProvider, managerModel, managerThinking, managerServiceTier, sandbox, sandboxImage,
       });
       if (r.url) location.href = r.url;
     } catch (err) {

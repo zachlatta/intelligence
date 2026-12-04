@@ -34,8 +34,20 @@ type NewSession struct {
 	ManagerProvider string `json:"managerProvider"`
 	ManagerModel    string `json:"managerModel"`
 	ManagerThinking string `json:"managerThinking"`
-	Sandbox         bool   `json:"sandbox"`
-	SandboxImage    string `json:"sandboxImage"`
+	// ManagerServiceTier is a codex manager's speed: "" (Paseo's default), priority (Fast) or
+	// ultrafast, passed to Paseo as the service_tier feature value, as for a workflow's orchestrator.
+	ManagerServiceTier string `json:"managerServiceTier,omitempty"`
+	Sandbox            bool   `json:"sandbox"`
+	SandboxImage       string `json:"sandboxImage"`
+}
+
+// managerSpeed checks a manager provider and speed together: the default manager is Claude,
+// which takes no speed.
+func managerSpeed(prov, tier string) error {
+	if prov == "" {
+		prov = ManagerProvider
+	}
+	return checkServiceTier("the manager's", prov, tier)
 }
 
 var branchRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$`)
@@ -71,6 +83,7 @@ func (s *Service) CreateSession(ctx context.Context, account int64, n NewSession
 	n.ManagerProvider = strings.ToLower(strings.TrimSpace(n.ManagerProvider))
 	n.ManagerModel = strings.TrimSpace(n.ManagerModel)
 	n.ManagerThinking = strings.TrimSpace(n.ManagerThinking)
+	n.ManagerServiceTier = strings.ToLower(strings.TrimSpace(n.ManagerServiceTier))
 	n.SandboxImage = strings.TrimSpace(n.SandboxImage)
 	if !n.Sandbox {
 		n.SandboxImage = ""
@@ -88,6 +101,9 @@ func (s *Service) CreateSession(ctx context.Context, account int64, n NewSession
 	}
 	if n.ManagerProvider == "antigravity" {
 		n.ManagerThinking = ""
+	}
+	if err := managerSpeed(n.ManagerProvider, n.ManagerServiceTier); err != nil {
+		return "", err
 	}
 	if n.MaxWorkers == 0 {
 		n.MaxWorkers = DefaultMaxWorkers
@@ -169,7 +185,7 @@ func (s *Service) CreateSession(ctx context.Context, account int64, n NewSession
 			sandboxStatus = "pending"
 		}
 		sess := Session{ID: id, Account: account, Host: n.Host, Repo: n.Repo, Title: n.Title, Branch: "grimm/" + id[:8], MaxWorkers: n.MaxWorkers, MaxDepth: DefaultMaxDepth, Status: "active",
-			ManagerProvider: n.ManagerProvider, ManagerModel: n.ManagerModel, ManagerThinking: n.ManagerThinking,
+			ManagerProvider: n.ManagerProvider, ManagerModel: n.ManagerModel, ManagerThinking: n.ManagerThinking, ManagerServiceTier: n.ManagerServiceTier,
 			Sandbox: n.Sandbox, SandboxImage: n.SandboxImage, SandboxStatus: sandboxStatus}
 		if sess.Title == "" {
 			sess.Title = path.Base(n.Repo)
@@ -181,9 +197,9 @@ func (s *Service) CreateSession(ctx context.Context, account int64, n NewSession
 			return err
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO grimm_sessions (id, account_id, host, repo, title, branch, base, max_workers, workspace_command_id, created_at,
-			requested_manager_provider, requested_manager_model, requested_manager_thinking, container, container_image, container_status)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`, id, account, n.Host, n.Repo, sess.Title, sess.Branch, n.Base, n.MaxWorkers, c.ID, s.now(),
-			n.ManagerProvider, n.ManagerModel, n.ManagerThinking, n.Sandbox, n.SandboxImage, sandboxStatus); err != nil {
+			requested_manager_provider, requested_manager_model, requested_manager_thinking, container, container_image, container_status, requested_manager_service_tier)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`, id, account, n.Host, n.Repo, sess.Title, sess.Branch, n.Base, n.MaxWorkers, c.ID, s.now(),
+			n.ManagerProvider, n.ManagerModel, n.ManagerThinking, n.Sandbox, n.SandboxImage, sandboxStatus, n.ManagerServiceTier); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO grimm_directives (session_id, account_id, seq, text, added_by) VALUES ($1, $2, 1, $3, $4)`,
@@ -235,6 +251,9 @@ type SessionUpdate struct {
 	ManagerProvider *string `json:"managerProvider"`
 	ManagerModel    *string `json:"managerModel"`
 	ManagerThinking *string `json:"managerThinking"`
+	// ManagerServiceTier is the codex manager's speed ("" for the default). Switching the manager
+	// off codex without naming one drops it.
+	ManagerServiceTier *string `json:"managerServiceTier"`
 }
 
 func (s *Service) UpdateSession(ctx context.Context, account int64, id string, u SessionUpdate) error {
@@ -282,8 +301,8 @@ func (s *Service) UpdateSession(ctx context.Context, account int64, id string, u
 				}
 			}
 		}
-		if u.ManagerProvider != nil || u.ManagerModel != nil || u.ManagerThinking != nil {
-			prov, model, think := sess.ManagerProvider, sess.ManagerModel, sess.ManagerThinking
+		if u.ManagerProvider != nil || u.ManagerModel != nil || u.ManagerThinking != nil || u.ManagerServiceTier != nil {
+			prov, model, think, tier := sess.ManagerProvider, sess.ManagerModel, sess.ManagerThinking, sess.ManagerServiceTier
 			if u.ManagerProvider != nil {
 				prov = strings.ToLower(strings.TrimSpace(*u.ManagerProvider))
 			}
@@ -301,6 +320,14 @@ func (s *Service) UpdateSession(ctx context.Context, account int64, id string, u
 			}
 			if prov == "antigravity" {
 				think = ""
+			}
+			if u.ManagerServiceTier != nil {
+				tier = strings.ToLower(strings.TrimSpace(*u.ManagerServiceTier))
+			} else if prov != "codex" {
+				tier = "" // a codex speed does not carry over to another provider
+			}
+			if err := managerSpeed(prov, tier); err != nil {
+				return err
 			}
 			if prov != "" {
 				disabled, err := plans.GrimmDisabledProviders(ctx, tx)
@@ -321,8 +348,8 @@ func (s *Service) UpdateSession(ctx context.Context, account int64, id string, u
 				return err
 			}
 			if _, err := tx.Exec(ctx, `UPDATE grimm_sessions
-				SET requested_manager_provider = $2, requested_manager_model = $3, requested_manager_thinking = $4
-				WHERE id = $1`, id, prov, model, think); err != nil {
+				SET requested_manager_provider = $2, requested_manager_model = $3, requested_manager_thinking = $4, requested_manager_service_tier = $5
+				WHERE id = $1`, id, prov, model, think, tier); err != nil {
 				return err
 			}
 		}

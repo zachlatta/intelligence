@@ -203,6 +203,7 @@ export interface GrimmSession {
   manager_provider?: string;
   manager_model?: string;
   manager_thinking?: string;
+  manager_service_tier?: string; // a codex manager's speed (priority, ultrafast); "" is the default
   manager_login?: string;
   manager_state?: string;
   manager_error?: string;

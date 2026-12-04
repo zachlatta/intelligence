@@ -26,6 +26,7 @@ type Call struct {
 	Name           string                   `json:"name"`                  // hire
 	Provider       string                   `json:"provider"`              // hire
 	Model          string                   `json:"model,omitempty"`       // hire --model
+	ServiceTier    string                   `json:"serviceTier,omitempty"` // hire --speed: a codex speed (priority, ultrafast)
 	To             string                   `json:"to"`                    // bus post
 	Kind           string                   `json:"kind"`                  // bus post
 	ReplyTo        int64                    `json:"replyTo,omitempty"`     // bus post --reply <id>
@@ -164,7 +165,7 @@ func (s *Service) AgentCall(ctx context.Context, changes *fleet.Changes, account
 			out, err = roster(ctx, tx, sess.ID)
 			return err
 		case "hire":
-			h := Hire{Role: c.Role, Name: c.Name, Provider: c.Provider, Model: c.Model, Task: c.Text, Budget: c.Budget}
+			h := Hire{Role: c.Role, Name: c.Name, Provider: c.Provider, Model: c.Model, ServiceTier: c.ServiceTier, Task: c.Text, Budget: c.Budget}
 			if who.Role != "manager" {
 				h.Parent = who.Name
 			}

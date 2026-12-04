@@ -87,8 +87,9 @@ export function renderSession(): void {
   const mgrProv = s.manager_provider || "claude";
   const mgrModel = s.manager_model || "claude-opus-5-5";
   const mgrThinking = s.manager_thinking ? ` (${s.manager_thinking})` : "";
+  const mgrSpeed = s.manager_service_tier ? ` · ${s.manager_service_tier}` : "";
   const moreModelVal = $("#g-more-model-val");
-  if (moreModelVal) moreModelVal.textContent = `${mgrModel}${mgrThinking}`;
+  if (moreModelVal) moreModelVal.textContent = `${mgrModel}${mgrThinking}${mgrSpeed}`;
   const modelEl = $("#g-model");
   const pickerDot = $("#g-picker-dot");
   const pickerBtn = $("#g-picker-btn");
@@ -120,7 +121,7 @@ export function renderSession(): void {
   if (pickerDot) pickerDot.dataset.state = st;
   const working = st === "working" || st === "starting";
   if (modelEl) {
-    modelEl.textContent = ` · ${shortModelName(mgrModel, s.manager_thinking)}`;
+    modelEl.textContent = ` · ${shortModelName(mgrModel, s.manager_thinking)}${mgrSpeed}`;
   }
   const stateLabels: Record<string, string> = {
     idle: "Idle",
@@ -140,7 +141,7 @@ export function renderSession(): void {
   if (pickerBtn) pickerBtn.title = `Switch session · ${label}`;
   const mgrAgent = s.manager_agent_id ? " · agent " + String(s.manager_agent_id).slice(0, 8) : "";
   const mgrTurns = s.manager_turns != null ? ` · ${s.manager_turns} turns` : "";
-  if (pill) pill.title = `Manager: ${mgrProv}/${mgrModel}${mgrThinking}${s.manager_login ? " on " + s.manager_login : ""}${mgrAgent}${mgrTurns}${s.manager_error ? "\n" + s.manager_error : ""}`;
+  if (pill) pill.title = `Manager: ${mgrProv}/${mgrModel}${mgrThinking}${mgrSpeed}${s.manager_login ? " on " + s.manager_login : ""}${mgrAgent}${mgrTurns}${s.manager_error ? "\n" + s.manager_error : ""}`;
   if (typingEl) typingEl.hidden = !working;
   const typingLabel = $("#g-typing-label");
   if (typingLabel) typingLabel.textContent = st === "starting" ? "Warming up Grimm…" : "Grimm is working" + (s.manager_turn_at ? " · " + since(s.manager_turn_at) : "");

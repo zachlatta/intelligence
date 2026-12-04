@@ -1,5 +1,13 @@
 [
   {
+    "id": "grimm-codex-ultrafast",
+    "released": "2026-12-03",
+    "title": "Run Grimm on Codex at Ultrafast",
+    "summary": "When you start a Grimm session with a Codex manager, Options now has a Speed choice: Default, Fast or Ultrafast, as workflows have. The session header shows the speed beside the model. The manager can also hire a Codex worker at a speed with ctl hire --speed ultrafast, and you can do the same with /spawn --speed. Faster speeds use more of the plan.",
+    "media": "grimm-codex-ultrafast.gif",
+    "mediaAlt": "A local Grimm start page with throwaway data: under Options the manager model is Claude Opus 5.5 and there is no Speed choice. After GPT-6.2 Sol (Codex) is picked, a Speed menu appears and is set to Ultrafast. The started session's header then reads gpt-6.2-sol xhigh · ultrafast."
+  },
+  {
     "id": "nothing-ran-retry",
     "released": "2026-12-03",
     "title": "Nothing ran? Retry in one tap",
