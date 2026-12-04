@@ -190,6 +190,7 @@ type SecretRoutes struct {
 	// and decodes it, so every response body can be checked for values.
 	Transport                  http.RoundTripper
 	TrustForwardedFromLoopback bool
+	TrustedForwarders          *Forwarders   // as Proxy's
 	IdleTimeout                time.Duration // zero: DefaultIdleTimeout
 	CacheTTL                   time.Duration // zero: DefaultSecretCacheTTL
 	Logf                       func(format string, args ...any)
@@ -435,7 +436,7 @@ func (s *SecretRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	tok := secretClientToken(r)
-	grant, host, ref := authenticate(ctx, r, tok, s.WhoIs, s.Verifier, s.TrustForwardedFromLoopback, s.logf)
+	grant, host, ref := authenticate(ctx, r, tok, s.WhoIs, s.Verifier, s.TrustForwardedFromLoopback, s.TrustedForwarders, s.logf)
 	if ref != nil {
 		secretError(w, kind, ref.status, ref.typ, ref.msg)
 		s.logf("gateway: %s %s %s host=%q refused %d: %s", rt.provider(), r.Method, rt.record, host, ref.status, ref.msg)

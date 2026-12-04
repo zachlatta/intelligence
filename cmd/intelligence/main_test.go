@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/devbox"
+	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/webpush"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -761,6 +762,97 @@ func TestServerConfigReadsTheGatewayDefaultCap(t *testing.T) {
 	for _, bad := range []string{"0", "-5", "lots"} {
 		if _, err := serverConfig(env(with(bad))); err == nil || !strings.Contains(err.Error(), "INTELLIGENCE_GATEWAY_DEFAULT_CAP_TOKENS") {
 			t.Errorf("%q: %v", bad, err)
+		}
+	}
+}
+
+// Gateway mode (the V2 canary on a V1 host): HOST_GATEWAY_URL turns on the loopback relay, and
+// every new agent is pointed at it (its proxy, and Claude Code's base URL with a placeholder
+// credential) instead of HOST_AGENT_PROXY; HOST_GATEWAY_AGENTS=off keeps the relay for the agents
+// already pointed at it but starts new ones as before. Without HOST_GATEWAY_URL nothing changes.
+func TestHostConfigGateway(t *testing.T) {
+	h := func() (string, error) { return "h", nil }
+	base := map[string]string{"HOST_SERVER": "https://intelligence.example.com",
+		"HOST_AGENT_PROXY": "http://192.0.2.10:3128", "HOST_AGENT_NO_PROXY": "pdw.example.org"}
+	c, err := hostConfig(env(base), h)
+	if err != nil || c.Gateway != nil || c.AgentEnv["ANTHROPIC_BASE_URL"] != "" {
+		t.Fatalf("no gateway: %+v %v %v", c.Gateway, c.AgentEnv, err)
+	}
+	with := func(kv ...string) map[string]string {
+		m := map[string]string{}
+		for k, v := range base {
+			m[k] = v
+		}
+		for i := 0; i+1 < len(kv); i += 2 {
+			m[kv[i]] = kv[i+1]
+		}
+		return m
+	}
+	c, err = hostConfig(env(with("HOST_GATEWAY_URL", "https://gw.example.com:8443")), h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := c.Gateway
+	if g == nil || g.URL.String() != "https://gw.example.com:8443" || g.Proxy != "gw.example.com:3128" || g.Relay != "127.0.0.1:13128" || !g.Agents {
+		t.Fatalf("defaults: %+v", g)
+	}
+	if len(g.Spec.Providers) != 1 || g.Spec.Providers[0] != "claude" || g.Spec.BudgetUSD != nil || g.Spec.CapTokens != 0 {
+		t.Fatalf("default spec: %+v", g.Spec)
+	}
+	if c.AgentEnv["HTTPS_PROXY"] != "http://127.0.0.1:13128" || c.AgentEnv["ANTHROPIC_BASE_URL"] != "http://127.0.0.1:13128/anthropic" ||
+		c.AgentEnv["ANTHROPIC_AUTH_TOKEN"] != hostclient.GatewayRelayPlaceholder {
+		t.Errorf("agent env %v", c.AgentEnv)
+	}
+	if !strings.Contains(c.AgentEnv["NO_PROXY"], "pdw.example.org") {
+		t.Errorf("NO_PROXY %q lacks HOST_AGENT_NO_PROXY's", c.AgentEnv["NO_PROXY"])
+	}
+	if c.SandboxAnthropicBaseURL != "http://127.0.0.1:13128/anthropic" {
+		t.Errorf("sandbox base URL %q, want the relay's", c.SandboxAnthropicBaseURL)
+	}
+	if _, ok := c.MeterEnv["ANTHROPIC_AUTH_TOKEN"]; ok || c.MeterEnv["HTTPS_PROXY"] != "http://127.0.0.1:13128" {
+		t.Errorf("meter env %v: want the proxy only", c.MeterEnv)
+	}
+
+	c, err = hostConfig(env(with("HOST_GATEWAY_URL", "https://gw.example.com:8443", "HOST_GATEWAY_PROXY", "gw2.example.com:4128",
+		"HOST_GATEWAY_RELAY", "127.0.0.1:14000", "HOST_GATEWAY_PROVIDERS", "claude, codex", "HOST_GATEWAY_BUDGET_USD", "40",
+		"HOST_GATEWAY_CAP_TOKENS", "20000000", "HOST_SANDBOX_ANTHROPIC_BASE_URL", "http://127.0.0.1:9/x")), h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g = c.Gateway
+	if g.Proxy != "gw2.example.com:4128" || g.Relay != "127.0.0.1:14000" || strings.Join(g.Spec.Providers, ",") != "claude,codex" ||
+		g.Spec.BudgetUSD == nil || *g.Spec.BudgetUSD != 40 || g.Spec.CapTokens != 20_000_000 {
+		t.Fatalf("overrides: %+v %+v", g, g.Spec)
+	}
+	if c.AgentEnv["HTTPS_PROXY"] != "http://127.0.0.1:14000" || c.SandboxAnthropicBaseURL != "http://127.0.0.1:9/x" {
+		t.Errorf("overrides: %v %q", c.AgentEnv["HTTPS_PROXY"], c.SandboxAnthropicBaseURL)
+	}
+
+	// soft rollback: the relay stays, new agents start as before
+	c, err = hostConfig(env(with("HOST_GATEWAY_URL", "https://gw.example.com:8443", "HOST_GATEWAY_AGENTS", "off")), h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Gateway == nil || c.Gateway.Agents || c.AgentEnv["HTTPS_PROXY"] != "http://192.0.2.10:3128" || c.AgentEnv["ANTHROPIC_BASE_URL"] != "" ||
+		c.SandboxAnthropicBaseURL != "" {
+		t.Errorf("agents off: %+v %v %q", c.Gateway, c.AgentEnv, c.SandboxAnthropicBaseURL)
+	}
+
+	for _, bad := range [][]string{
+		{"HOST_GATEWAY_URL", "gw.example.com:8443"},
+		{"HOST_GATEWAY_URL", "https://someone@example.com:8443"},
+		{"HOST_GATEWAY_URL", "https://gw.example.com:8443/anthropic"},
+		{"HOST_GATEWAY_URL", "ftp://gw.example.com"},
+		{"HOST_GATEWAY_URL", "https://gw.example.com", "HOST_GATEWAY_RELAY", "0.0.0.0:13128"},
+		{"HOST_GATEWAY_URL", "https://gw.example.com", "HOST_GATEWAY_PROXY", "gw.example.com"},
+		{"HOST_GATEWAY_URL", "https://gw.example.com", "HOST_GATEWAY_PROVIDERS", "claude,nope"},
+		{"HOST_GATEWAY_URL", "https://gw.example.com", "HOST_GATEWAY_BUDGET_USD", "-1"},
+		{"HOST_GATEWAY_URL", "https://gw.example.com", "HOST_GATEWAY_CAP_TOKENS", "lots"},
+		{"HOST_GATEWAY_URL", "https://gw.example.com", "HOST_GATEWAY_AGENTS", "maybe"},
+		{"HOST_GATEWAY_PROXY", "gw.example.com:3128"}, // a gateway setting with no gateway
+	} {
+		if _, err := hostConfig(env(with(bad...)), h); err == nil {
+			t.Errorf("%v accepted", bad)
 		}
 	}
 }

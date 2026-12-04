@@ -110,6 +110,9 @@ type ConnectProxy struct {
 	// loopback connections: `tailscale serve --tcp --proxy-protocol` forwards the tailnet port from
 	// localhost. A loopback connection with no header is refused, never taken as loopback.
 	TrustProxyProtocolFromLoopback bool
+	// TrustedForwarders are peers besides loopback read the same way (tailscale serve in a sidecar
+	// container), when TrustProxyProtocolFromLoopback is set; one with no header is refused too.
+	TrustedForwarders *Forwarders
 	// Resolve looks a target name up; nil is the system resolver. The client never resolves.
 	Resolve func(ctx context.Context, host string) ([]netip.Addr, error)
 	// Route picks the handler for a tunnel once its SNI is known; nil, or a nil answer, is Opaque.
@@ -332,7 +335,7 @@ func (p *ConnectProxy) serveConn(pc *proxyConn) {
 	_ = conn.SetReadDeadline(time.Now().Add(connectHeaderTimeout))
 	ip, ok := p.callerIP(conn, br)
 	if !ok {
-		p.logf("gateway: CONNECT from %v refused: no PROXY protocol header on a loopback connection", conn.RemoteAddr())
+		p.logf("gateway: CONNECT from %v refused: no PROXY protocol header from a trusted forwarder", conn.RemoteAddr())
 		return
 	}
 	for {
@@ -387,7 +390,7 @@ func (p *ConnectProxy) callerIP(conn net.Conn, br *bufio.Reader) (netip.Addr, bo
 		return netip.Addr{}, false
 	}
 	ip := ap.Addr().Unmap()
-	if !p.TrustProxyProtocolFromLoopback || !ip.IsLoopback() {
+	if !forwardedBy(context.Background(), ip, p.TrustProxyProtocolFromLoopback, p.TrustedForwarders) {
 		return ip, true
 	}
 	src, err := readProxyHeader(br)

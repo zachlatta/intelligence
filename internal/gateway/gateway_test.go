@@ -388,3 +388,46 @@ func TestParseGatewayCAPath(t *testing.T) {
 		t.Errorf("flag: %q, %v", c.CAPath, err)
 	}
 }
+
+// The deployment flags: tailscale serve in a sidecar container (trusted forwarders) and a V1
+// host's shared token (the host scope's in-flight cap and token bucket).
+func TestParseForwardersAndHostScopeFlags(t *testing.T) {
+	t.Parallel()
+	env := map[string]string{}
+	getenv := func(k string) string { return env[k] }
+	var stderr bytes.Buffer
+	c, err := ParseConfig(nil, getenv, &stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.TrustedForwarders != nil || c.HostRunCap != 0 || c.HostBucketRate != 0 {
+		t.Fatalf("defaults: %v %d %v, want none (loopback only, the run's limits)", c.TrustedForwarders, c.HostRunCap, c.HostBucketRate)
+	}
+	env["INTELLIGENCE_GATEWAY_TRUSTED_FORWARDERS"] = "gw-sidecar, 198.51.100.0/24"
+	env["INTELLIGENCE_GATEWAY_HOST_RUN_CAP"] = "32"
+	env["INTELLIGENCE_GATEWAY_HOST_BUCKET_RATE"] = "8.5"
+	c, err = ParseConfig(nil, getenv, &stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.TrustedForwarders.String() != "gw-sidecar,198.51.100.0/24" || c.HostRunCap != 32 || c.HostBucketRate != 8.5 {
+		t.Fatalf("env: %v %d %v", c.TrustedForwarders, c.HostRunCap, c.HostBucketRate)
+	}
+	c, err = ParseConfig([]string{"-trusted-forwarders", "192.0.2.4", "-host-run-cap", "16", "-host-bucket-rate", "4"}, getenv, &stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.TrustedForwarders.String() != "192.0.2.4/32" || c.HostRunCap != 16 || c.HostBucketRate != 4 {
+		t.Fatalf("flags: %v %d %v", c.TrustedForwarders, c.HostRunCap, c.HostBucketRate)
+	}
+	for k, v := range map[string]string{
+		"INTELLIGENCE_GATEWAY_TRUSTED_FORWARDERS": "http://gw",
+		"INTELLIGENCE_GATEWAY_HOST_RUN_CAP":       "0",
+		"INTELLIGENCE_GATEWAY_HOST_BUCKET_RATE":   "-1",
+	} {
+		env := map[string]string{k: v}
+		if _, err := ParseConfig(nil, func(k string) string { return env[k] }, &stderr); err == nil {
+			t.Errorf("%s=%q: no error", k, v)
+		}
+	}
+}

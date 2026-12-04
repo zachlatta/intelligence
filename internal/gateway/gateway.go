@@ -76,6 +76,14 @@ type Config struct {
 	TailscaleSocket string
 	// TrustForwarded takes the caller from tailscale serve's X-Forwarded-For on loopback connections.
 	TrustForwarded bool
+	// TrustedForwarders (INTELLIGENCE_GATEWAY_TRUSTED_FORWARDERS) are peers besides loopback read
+	// the same way: tailscale serve running in a sidecar container. Nil: loopback only.
+	TrustedForwarders *Forwarders
+	// HostRunCap and HostBucketRate (INTELLIGENCE_GATEWAY_HOST_RUN_CAP, _HOST_BUCKET_RATE) are the
+	// in-flight cap and each login's requests a second for a host-scoped token's host, which every
+	// agent on a V1 host shares. Zero: a run's (DefaultRunCap, DefaultBucketRate).
+	HostRunCap     int
+	HostBucketRate float64
 	// SpoolDir holds request records while the database is unreachable; SpoolMax bounds it in bytes.
 	SpoolDir string
 	SpoolMax int64
@@ -127,7 +135,22 @@ func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (C
 		}
 		c.DrainTimeout = d
 	}
+	if v := getenv("INTELLIGENCE_GATEWAY_HOST_RUN_CAP"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("INTELLIGENCE_GATEWAY_HOST_RUN_CAP %q: want a positive number of requests", v)
+		}
+		c.HostRunCap = n
+	}
+	if v := getenv("INTELLIGENCE_GATEWAY_HOST_BUCKET_RATE"); v != "" {
+		f, err := strconv.ParseFloat(v, 64)
+		if err != nil {
+			return Config{}, fmt.Errorf("INTELLIGENCE_GATEWAY_HOST_BUCKET_RATE %q: want a positive number of requests a second", v)
+		}
+		c.HostBucketRate = f
+	}
 	deny := getenv("INTELLIGENCE_GATEWAY_CONNECT_DENY")
+	forwarders := getenv("INTELLIGENCE_GATEWAY_TRUSTED_FORWARDERS")
 	fs := flag.NewFlagSet("intelligence gateway", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.StringVar(&c.HTTPAddr, "http-addr", c.HTTPAddr, "HTTP listen address (/healthz); env INTELLIGENCE_GATEWAY_HTTP_ADDR")
@@ -140,6 +163,9 @@ func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (C
 	fs.StringVar(&c.CAPath, "ca", c.CAPath, "PEM file with the interception CA's certificate and key; empty intercepts nothing; env INTELLIGENCE_GATEWAY_CA")
 	fs.StringVar(&c.BrokerSocket, "broker-socket", c.BrokerSocket, "the secret broker's Unix socket, for the secret routes; env INTELLIGENCE_GATEWAY_BROKER_SOCKET")
 	fs.StringVar(&deny, "connect-deny", deny, "comma-separated hosts (with their subdomains), IPs and CIDRs the CONNECT proxy refuses; env INTELLIGENCE_GATEWAY_CONNECT_DENY")
+	fs.StringVar(&forwarders, "trusted-forwarders", forwarders, "comma-separated addresses, CIDRs and names of tailscale serve sidecars whose X-Forwarded-For and PROXY headers name the caller, besides loopback; env INTELLIGENCE_GATEWAY_TRUSTED_FORWARDERS")
+	fs.IntVar(&c.HostRunCap, "host-run-cap", c.HostRunCap, "requests in flight for a host-scoped token's host (0: the run cap); env INTELLIGENCE_GATEWAY_HOST_RUN_CAP")
+	fs.Float64Var(&c.HostBucketRate, "host-bucket-rate", c.HostBucketRate, "requests a second on each login for a host-scoped token's host (0: a run's); env INTELLIGENCE_GATEWAY_HOST_BUCKET_RATE")
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
 	}
@@ -155,6 +181,17 @@ func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (C
 	if !filepath.IsAbs(c.BrokerSocket) {
 		return Config{}, errors.New("the broker socket must be an absolute path")
 	}
+	if c.HostRunCap < 0 || (c.HostRunCap == 0 && getenv("INTELLIGENCE_GATEWAY_HOST_RUN_CAP") != "") {
+		return Config{}, fmt.Errorf("host run cap %d: want a positive number of requests", c.HostRunCap)
+	}
+	if c.HostBucketRate < 0 || (c.HostBucketRate == 0 && getenv("INTELLIGENCE_GATEWAY_HOST_BUCKET_RATE") != "") {
+		return Config{}, fmt.Errorf("host bucket rate %v: want a positive number of requests a second", c.HostBucketRate)
+	}
+	fw, err := ParseForwarders(forwarders)
+	if err != nil {
+		return Config{}, err
+	}
+	c.TrustedForwarders = fw
 	denyList, err := ParseDenyList(deny)
 	if err != nil {
 		return Config{}, err
@@ -210,7 +247,7 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 	logins := &Logins{DB: pool, Box: box}
 	// A 401 asks the broker's own refresh (under its advisory lock) for the login, never the
 	// gateway's: the broker library is the only code that spends a refresh token.
-	router := &Router{DB: pool, Box: box,
+	router := &Router{DB: pool, Box: box, HostRunCap: c.HostRunCap, HostBucketRate: c.HostBucketRate,
 		Refresher: &subbroker.Broker{DB: pool, Box: box, Endpoints: subbroker.DefaultEndpoints(getenv)}}
 	recorder := &Recorder{Store: &DBStore{DB: pool}, SpoolDir: c.SpoolDir, SpoolMax: c.SpoolMax}
 	egress := &Egress{Store: &EgressDBStore{DB: pool}, SpoolDir: c.SpoolDir}
@@ -225,6 +262,7 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		Recorder:                   recorder,
 		Budgets:                    budgets,
 		TrustForwardedFromLoopback: c.TrustForwarded,
+		TrustedForwarders:          c.TrustedForwarders,
 	}
 	secrets := &SecretRoutes{
 		Verifier:                   verifier,
@@ -233,6 +271,7 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		Leases:                     &DBLandLeases{DB: pool},
 		Recorder:                   recorder,
 		TrustForwardedFromLoopback: c.TrustForwarded,
+		TrustedForwarders:          c.TrustedForwarders,
 		Next:                       proxy,
 	}
 	c.Routes = secrets
@@ -245,12 +284,16 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		secrets.Cut(id)
 		intercepted.Cut(id)
 	}
+	if c.TrustForwarded && c.TrustedForwarders != nil {
+		log.Printf("intelligence gateway: callers named by tailscale serve on loopback and on %v", c.TrustedForwarders)
+	}
 	c.Connect = &ConnectProxy{
 		Verifier:                       verifier,
 		WhoIs:                          whois,
 		Egress:                         egress,
 		Deny:                           c.ConnectDeny,
 		TrustProxyProtocolFromLoopback: c.TrustForwarded,
+		TrustedForwarders:              c.TrustedForwarders,
 	}
 	if ca != nil {
 		c.Connect.Local = (&Intercept{CA: ca, Proxy: intercepted}).Local

@@ -111,9 +111,12 @@ type Proxy struct {
 	// gateway, connects from localhost and appends the real peer. Anything else is taken from the
 	// connection itself.
 	TrustForwardedFromLoopback bool
-	IdleTimeout                time.Duration // zero: DefaultIdleTimeout
-	Logf                       func(format string, args ...any)
-	Now                        func() time.Time
+	// TrustedForwarders are peers besides loopback read the same way (tailscale serve in a sidecar
+	// container), when TrustForwardedFromLoopback is set.
+	TrustedForwarders *Forwarders
+	IdleTimeout       time.Duration // zero: DefaultIdleTimeout
+	Logf              func(format string, args ...any)
+	Now               func() time.Time
 
 	transportOnce sync.Once
 	transport     http.RoundTripper
@@ -186,15 +189,16 @@ func clientToken(r *http.Request) string {
 	return strings.TrimSpace(r.Header.Get("X-Api-Key"))
 }
 
-// callerIP is the tailnet address the request came from: the connection's, or, on a loopback
-// connection when trustForwarded is set (tailscale serve), the last X-Forwarded-For entry.
-func callerIP(r *http.Request, trustForwarded bool) (netip.Addr, bool) {
+// callerIP is the tailnet address the request came from: the connection's, or, when trustForwarded
+// is set and the connection comes from loopback or one of fw (tailscale serve), the last
+// X-Forwarded-For entry.
+func callerIP(r *http.Request, trustForwarded bool, fw *Forwarders) (netip.Addr, bool) {
 	ap, err := netip.ParseAddrPort(r.RemoteAddr)
 	if err != nil {
 		return netip.Addr{}, false
 	}
 	ip := ap.Addr().Unmap()
-	if !trustForwarded || !ip.IsLoopback() {
+	if !forwardedBy(r.Context(), ip, trustForwarded, fw) {
 		return ip, true
 	}
 	vals := r.Header.Values("X-Forwarded-For")
@@ -218,11 +222,11 @@ type httpRefusal struct {
 // authenticate checks the gateway token tok against the tailnet host the request came from
 // (WhoIs) and returns its grant and that host, or why it is refused.
 func authenticate(ctx context.Context, r *http.Request, tok string, whois HostResolver, v TokenVerifier, trustForwarded bool,
-	logf func(string, ...any)) (gatewayauth.Grant, string, *httpRefusal) {
+	fw *Forwarders, logf func(string, ...any)) (gatewayauth.Grant, string, *httpRefusal) {
 	if tok == "" {
 		return gatewayauth.Grant{}, "", &httpRefusal{http.StatusUnauthorized, errUnauthorized, "no gateway token: send the run's igt_ token as the bearer"}
 	}
-	ip, ok := callerIP(r, trustForwarded)
+	ip, ok := callerIP(r, trustForwarded, fw)
 	if !ok {
 		return gatewayauth.Grant{}, "", &httpRefusal{http.StatusUnauthorized, errUnauthorized, "the gateway cannot tell which host this request came from"}
 	}
@@ -295,7 +299,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.logf("gateway: %s %s %s host=%q refused %d: %s", prov.Name, r.Method, rest, host, status, msg)
 	}
 
-	grant, host, ref := authenticate(ctx, r, clientToken(r), p.WhoIs, p.Verifier, p.TrustForwardedFromLoopback, p.logf)
+	grant, host, ref := authenticate(ctx, r, clientToken(r), p.WhoIs, p.Verifier, p.TrustForwardedFromLoopback, p.TrustedForwarders, p.logf)
 	if ref != nil {
 		refuse(host, ref.status, ref.typ, ref.msg)
 		return

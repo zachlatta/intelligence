@@ -591,7 +591,8 @@ serves `/v2/git-credential` is not built yet; a V1 sandbox's socket refuses the 
 `intelligence gateway` (`internal/gateway`) is the one place agents' model API traffic (and the
 PDW, GitHub and API-key traffic that needs a secret) leaves from, so a provider sees every
 container on every host as one network, and a container never holds a provider token or one of
-those secrets. Nothing routes traffic to it yet. `docs/v2/provider-egress-matrix.md` records how
+those secrets. Only a V1 host in gateway mode (`HOST_GATEWAY_URL`, Configuration) routes traffic
+to it yet. `docs/v2/provider-egress-matrix.md` records how
 each CLI behaves behind it.
 
 - **Anthropic (base-URL mode).** Claude Code runs with `ANTHROPIC_BASE_URL=<gateway>/anthropic` and
@@ -653,7 +654,8 @@ each CLI behaves behind it.
   came from: tailscaled's local API WhoIs of the caller's address, which must name the token's
   host. Behind `tailscale serve` the connection comes from loopback, so the caller is the last
   `X-Forwarded-For` entry (`-trust-forwarded`, on by default; only loopback connections are
-  read that way). A missing, unknown, expired, revoked or other host's token is 401; a token that
+  read that way, and connections from `-trusted-forwarders`, for `tailscale serve` in a sidecar
+  container on a Docker network). A missing, unknown, expired, revoked or other host's token is 401; a token that
   does not allow the provider is 403; a caller that is not a tailnet node is 401. Errors from the
   gateway itself use the provider's error JSON with an `intelligence_*` type
   (`intelligence_unauthorized`, `intelligence_forbidden`, `intelligence_no_login`,
@@ -694,7 +696,8 @@ each CLI behaves behind it.
   has at most 8 requests in flight (a ninth waits up to a minute, then 429
   `intelligence_run_busy`), and a token bucket on each login (2 requests a second, bursts of 60;
   a request held up to 30 s, then 429 `intelligence_throttled`), so one runaway run cannot drain a
-  shared login for every other.
+  shared login for every other. A host-scoped token is a whole V1 host's, so its host's in-flight
+  cap and requests a second are set apart (`-host-run-cap`, `-host-bucket-rate`; default a run's).
 - **Pass-through.** Every other request header and the body go upstream byte for byte; the
   response streams back as it comes (each chunk flushed) with its status, headers and encoding,
   but no `Set-Cookie`. An upstream that sends nothing for 10 minutes is cut.
@@ -4409,6 +4412,38 @@ Host (in `~/.config/intelligence/host.env`):
   reach directly; from the server's `DEVBOXES_AGENT_NO_PROXY` and its PDW's host
   (`DEVBOXES_PDW_URL`, else `PDW_URL`), which the proxy refuses. On a host enrolled by hand that
   sets `HOST_AGENT_PROXY`, add PDW's host here too, or its agents' `pdw` gets `CONNECT Forbidden`.
+- `HOST_SANDBOX_ANTHROPIC_BASE_URL`: the `ANTHROPIC_BASE_URL` a new sandbox gets, with a
+  placeholder `ANTHROPIC_AUTH_TOKEN` (a host credential proxy adds the real one); default none (the
+  sandbox mounts the host's own logins), or in gateway mode the relay's `/anthropic`.
+- `HOST_GATEWAY_URL`: gateway mode, the V2 canary on a V1 host (`deploy/gateway/README.md`, Canary
+  on a V1 host): the agent API gateway's HTTP port, `https://<gateway>:<port>`; default none (off).
+  The host client then mints a host-scoped gateway token with its key (`POST
+  /api/v2/hosts/gateway-tokens`), keeps it in memory only and mints a new one once it is past half
+  its life (a day at most), and serves a relay on loopback that adds it: a `CONNECT` goes on to the
+  gateway's CONNECT port with the token as `Proxy-Authorization`, and a request for a path (the
+  gateway's `/anthropic/` route) goes to the gateway with the token as its bearer, streamed back as
+  it comes. Every agent it starts gets the relay as its proxy (in place of `HOST_AGENT_PROXY`, the
+  same variables and `NO_PROXY`), `ANTHROPIC_BASE_URL=http://<relay>/anthropic` and
+  `ANTHROPIC_AUTH_TOKEN=intelligence-gateway-relay` (a placeholder: the relay replaces it), so no
+  agent's env, and nothing on disk, holds the token, and an agent that outlives a token keeps
+  working. Claude Code then runs as an API-key user (no claude.ai connectors or org skills) on
+  whichever broker login the gateway picks. A sandbox gets the same base URL unless
+  `HOST_SANDBOX_ANTHROPIC_BASE_URL` names another or `HOST_SANDBOX_AGENT_SOCK=1` puts it on a
+  bridge network. The usage meters use the relay as their proxy. A relay that cannot listen stops
+  the host client.
+- `HOST_GATEWAY_PROXY`: the gateway's CONNECT port, `<host>:<port>`; default `HOST_GATEWAY_URL`'s
+  host, port 3128.
+- `HOST_GATEWAY_RELAY`: the relay's loopback address and port; default `127.0.0.1:13128`. It is kept
+  in agents' env, so change it only with no agent started in gateway mode left.
+- `HOST_GATEWAY_PROVIDERS`: the providers the host token allows on the gateway's routes,
+  comma-separated; default `claude`. Leave out `antigravity`: a token that allows it has the
+  CONNECT port intercept TLS for agy's Google hosts, which a host does not trust. The CONNECT port
+  tunnels every provider's traffic whatever this says.
+- `HOST_GATEWAY_BUDGET_USD`, `HOST_GATEWAY_CAP_TOKENS`: each host token's budget and token cap
+  (Run credentials, above); default none and the server's default cap. Each new token starts its
+  own cap, so with tokens renewed every 12 hours the cap is per half day.
+- `HOST_GATEWAY_AGENTS`: `off` starts new agents as without gateway mode (`HOST_AGENT_PROXY`, the
+  leased logins) while the relay keeps serving the agents already pointed at it; default `on`.
 
 Hosts were called dev boxes until migration `0011`. A host installed then runs the new binary when
 it updates itself, from its old unit, and keeps working: `intelligence devbox` is `intelligence host`,

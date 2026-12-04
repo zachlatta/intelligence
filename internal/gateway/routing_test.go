@@ -707,3 +707,61 @@ func TestStreamErrorsAreRead(t *testing.T) {
 		t.Errorf("openai error event: %q", o.usage().StreamError)
 	}
 }
+
+// A host-scoped token is a whole V1 host's (every agent on it shares it), so its in-flight cap
+// and token buckets are set apart from a run's.
+func TestHostScopeHasItsOwnCapAndBucket(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	r := &Router{RunCap: 1, RunCapWait: time.Millisecond, HostRunCap: 3,
+		BucketRate: 0.001, BucketBurst: 1, BucketWait: time.Millisecond, HostBucketRate: 0.001, HostBucketBurst: 4}
+	host := RouteKey{AccountID: 1, Provider: "claude", Host: "canary-host"}
+	run := RouteKey{AccountID: 1, Provider: "claude", RunID: "run-1"}
+	var releases []func()
+	for i := range 3 {
+		rel, err := r.Admit(ctx, host)
+		if err != nil {
+			t.Fatalf("host request %d: %v, want a slot (HostRunCap 3)", i, err)
+		}
+		releases = append(releases, rel)
+	}
+	if _, err := r.Admit(ctx, host); !errors.Is(err, ErrRunBusy) {
+		t.Fatalf("host's fourth request: %v, want ErrRunBusy", err)
+	}
+	rel, err := r.Admit(ctx, run)
+	if err != nil {
+		t.Fatalf("run's first: %v", err)
+	}
+	if _, err := r.Admit(ctx, run); !errors.Is(err, ErrRunBusy) {
+		t.Fatalf("run's second: %v, want ErrRunBusy (RunCap 1)", err)
+	}
+	rel()
+	for _, rel := range releases {
+		rel()
+	}
+	for i := range 4 {
+		if err := r.Throttle(ctx, host, "login"); err != nil {
+			t.Fatalf("host token %d: %v, want the host burst of 4", i, err)
+		}
+	}
+	if err := r.Throttle(ctx, host, "login"); err == nil {
+		t.Fatal("past the host burst: no throttle")
+	}
+	if err := r.Throttle(ctx, run, "login"); err != nil {
+		t.Fatalf("run's first token: %v", err)
+	}
+	if err := r.Throttle(ctx, run, "login"); err == nil {
+		t.Fatal("past the run burst of 1: no throttle")
+	}
+
+	// Unset, a host scope gets the run defaults.
+	r = &Router{RunCap: 1, RunCapWait: time.Millisecond}
+	rel, err = r.Admit(ctx, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rel()
+	if _, err := r.Admit(ctx, host); !errors.Is(err, ErrRunBusy) {
+		t.Fatalf("unset HostRunCap: %v, want RunCap's 1", err)
+	}
+}

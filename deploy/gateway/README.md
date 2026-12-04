@@ -57,6 +57,22 @@ not trust: requests also carry a run token the gateway checks against the caller
 The TCP forward connects from localhost, so without `--proxy-protocol` the gateway cannot tell who
 called and refuses every connection on 3128.
 
+### `tailscale serve` in a sidecar container
+
+When the tailnet node is a sidecar container beside the gateway (on a shared Docker network, so the
+gateway's own deploys can overlap old and new containers) rather than `tailscale serve` on the
+gateway's loopback, the forwarded connections come from the sidecar's address. Then:
+
+- Name the sidecar in `INTELLIGENCE_GATEWAY_TRUSTED_FORWARDERS` (its container name on the shared
+  network, or that network's range if nothing else on it is untrusted). Without it the gateway
+  takes the sidecar itself as the caller, which WhoIs does not know, and refuses everything with
+  401 (HTTP) or 407 (3128). Only these peers' headers are read; anyone else's are ignored.
+- Forward 3128 with the PROXY protocol (`"ProxyProtocol": 2` on the TCP handler in the serve
+  config, or `--proxy-protocol 2`). A trusted forwarder's connection with no header is refused.
+- Share the sidecar's tailscaled socket with the gateway (its `TS_SOCKET` on a volume both mount)
+  and point `INTELLIGENCE_GATEWAY_TAILSCALE_SOCKET` at it: WhoIs is the sidecar's tailnet view.
+  WhoIs needs only read access to the local API, which a non-root client has.
+
 ### Graceful drain
 
 On SIGTERM the gateway stops accepting on both ports, waits for requests in flight to finish, and
@@ -82,6 +98,9 @@ Each flag falls back to its environment variable, then its default. Set them in 
 | `-spool-max-bytes` | `INTELLIGENCE_GATEWAY_SPOOL_MAX_BYTES` | `67108864` | The spool's bound in bytes |
 | `-ca` | `INTELLIGENCE_GATEWAY_CA` | empty | PEM file with the interception CA's certificate and key; empty intercepts nothing |
 | `-broker-socket` | `INTELLIGENCE_GATEWAY_BROKER_SOCKET` | `/run/intelligence-secret-broker/broker.sock` | The secret broker's Unix socket, where the secret routes' values come from |
+| `-trusted-forwarders` | `INTELLIGENCE_GATEWAY_TRUSTED_FORWARDERS` | empty | Besides loopback, the peers whose `X-Forwarded-For` (HTTP) and PROXY protocol header (3128) name the caller: comma-separated addresses, CIDRs and names (looked up every 30 s), for `tailscale serve` in a sidecar container |
+| `-host-run-cap` | `INTELLIGENCE_GATEWAY_HOST_RUN_CAP` | a run's (8) | Requests in flight for a host-scoped token's host, which every agent on a V1 host in gateway mode shares |
+| `-host-bucket-rate` | `INTELLIGENCE_GATEWAY_HOST_BUCKET_RATE` | a run's (2) | Requests a second on each login for a host-scoped token's host |
 
 The secret routes need the secret broker's socket volume mounted at
 `/run/intelligence-secret-broker` (deploy/secret-broker), in the group that may use it. Without
@@ -104,3 +123,61 @@ its key; unset, it intercepts nothing. Only V2 run containers trust its certific
 
 There is no signing key for run tokens: they are opaque random values the gateway looks up by
 hash in Postgres, so no `INTELLIGENCE_RUN_TOKEN_KEY` exists to set or leak.
+
+## Canary on a V1 host
+
+The first traffic is one V1 host's agents (V2 roadmap T1.7), in **gateway mode**
+(`HOST_GATEWAY_URL` and the other `HOST_GATEWAY_` variables; the main README's host
+Configuration): the host client mints a host-scoped gateway token with its own key, keeps it in
+memory, and serves a loopback relay that adds it. New agents on the host get the relay as their
+CONNECT proxy and as Claude Code's `ANTHROPIC_BASE_URL` (`/anthropic`), with a placeholder
+credential, so providers see the gateway's network and Claude turns use the broker's logins
+through the gateway. Every other host is unchanged: gateway mode is off unless its variable is set.
+
+What the gateway needs first:
+
+- The deployment above at a tag with the gateway's routes, `DATABASE_URL` (owner) and
+  `INTELLIGENCE_SECRETS_KEY` (the server's), the tailscaled socket and, for a sidecar, the trusted
+  forwarder and PROXY protocol (above). Raise `-host-run-cap` (and `-host-bucket-rate`) to what the
+  host runs at once: all its agents share the host token's 8 slots otherwise.
+- The tailnet policy lets the canary host reach the gateway's ports 8443 and 3128.
+- `INTELLIGENCE_GATEWAY_CA` may stay set: a token that does not allow `antigravity` (the host
+  default allows only `claude`) is never intercepted, so the host need not trust the CA, and must not.
+
+Cut over, in this order:
+
+1. Add the `HOST_GATEWAY_` variables to the host's `host.env` (`HOST_GATEWAY_URL`, a budget and
+   cap) and restart `intelligence-host`. Its log says `gateway mode: relay on …` and
+   `gateway token: minted`. Agents started from now on use the gateway; agents already running keep
+   their leased logins and the old proxy.
+2. Once the agents started before the cutover have ended, stop leasing the host Claude logins:
+   `POST /api/broker/hosts` with the host's other providers only (record the current list first,
+   from `broker_lease_hosts`). Its lease files are wiped on its next sync. Codex and agy keep
+   their leases: on a V1 host they reach the gateway only through its CONNECT port.
+
+Acceptance:
+
+- **Egress IP.** From the host, `curl -x http://127.0.0.1:13128 https://<an IP-echo service>`
+  prints the gateway's public address, not the host's.
+- **Real turns.** `gateway_requests` has rows with the host's name, `provider = 'claude'`, status
+  200 and token counts, and `gateway_egress` has the host's tunnels.
+- **Added time to first byte.** Before step 2, send the same small request (`POST
+  /v1/messages/count_tokens`) repeatedly through the relay and directly with the host's own leased
+  token through its old proxy, and compare the p95 of `curl`'s `time_starttransfer`: the
+  difference is the gateway's cost, and must be under 150 ms.
+- **48 hours.** No run on the host fails because of the gateway: watch `gateway_requests` for
+  `error_type` values that are the gateway's own (`intelligence_*` other than a provider's quota)
+  and 5xx statuses, `gateway_health`, and the host's failed runs.
+
+Rollback, newest step first:
+
+- **Soft** (the gateway works, but the canary should stop): put the host's Claude logins back
+  (`POST /api/broker/hosts` with the recorded provider list), wait for the lease files, then set
+  `HOST_GATEWAY_AGENTS=off` and restart `intelligence-host`. New agents start as before, on the
+  leases and `HOST_AGENT_PROXY`, while the relay keeps serving the agents already pointed at it.
+  Remove the `HOST_GATEWAY_` variables once those have ended.
+- **Hard** (the gateway is failing): put the leases back as above, remove every `HOST_GATEWAY_`
+  variable and restart `intelligence-host`. Agents started in gateway mode lose their way to their
+  providers (the relay is gone) and must be restarted; new ones start as before.
+- Neither revokes the host's gateway tokens: they end at their expiry (a day at most), and work only
+  from that host.

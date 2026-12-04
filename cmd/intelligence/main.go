@@ -17,6 +17,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -636,6 +637,100 @@ type hostSettings struct {
 	// tailnet) and HOST_AGENT_NO_PROXY (extra hosts its agents reach directly, comma-separated).
 	// Only devbox provisioning writes them; default none.
 	AgentEnv map[string]string
+	// MeterEnv is the proxy part of AgentEnv, for the usage meters (never a provider credential).
+	MeterEnv map[string]string
+	// SandboxAnthropicBaseURL (HOST_SANDBOX_ANTHROPIC_BASE_URL): the ANTHROPIC_BASE_URL new
+	// sandboxes get, with a placeholder credential; in gateway mode it defaults to the relay's.
+	SandboxAnthropicBaseURL string
+	// Gateway (HOST_GATEWAY_URL and the other HOST_GATEWAY_ variables): gateway mode, nil off.
+	Gateway *hostGateway
+}
+
+// hostGateway is gateway mode, the V2 canary on a V1 host (hostclient.GatewayRelay): the host
+// keeps a host-scoped gateway token in memory and serves a loopback relay that adds it.
+type hostGateway struct {
+	URL   *url.URL // HOST_GATEWAY_URL: the gateway's HTTP port, https://<gateway>:<port>
+	Proxy string   // HOST_GATEWAY_PROXY: its CONNECT port, host:port; default the URL's host, 3128
+	Relay string   // HOST_GATEWAY_RELAY: the relay's loopback address; default 127.0.0.1:13128
+	// HOST_GATEWAY_PROVIDERS (default claude), HOST_GATEWAY_BUDGET_USD and HOST_GATEWAY_CAP_TOKENS
+	// (default the server's): what each host token may do and spend
+	Spec hostclient.GatewayTokenSpec
+	// HOST_GATEWAY_AGENTS (default on): new agents are pointed at the relay. Off, they start as
+	// without gateway mode, while the relay keeps serving the agents already pointed at it.
+	Agents bool
+}
+
+// defaultGatewayRelay is the relay's address unless HOST_GATEWAY_RELAY names another. It is kept
+// in agents' env, so it stays the same across restarts.
+const defaultGatewayRelay = "127.0.0.1:13128"
+
+// gatewayConfig reads gateway mode's variables: nil when HOST_GATEWAY_URL is unset (and no other
+// HOST_GATEWAY_ variable is set).
+func gatewayConfig(getenv func(string) string) (*hostGateway, error) {
+	raw := strings.TrimSpace(getenv("HOST_GATEWAY_URL"))
+	if raw == "" {
+		for _, k := range []string{"HOST_GATEWAY_PROXY", "HOST_GATEWAY_RELAY", "HOST_GATEWAY_PROVIDERS", "HOST_GATEWAY_BUDGET_USD",
+			"HOST_GATEWAY_CAP_TOKENS", "HOST_GATEWAY_AGENTS"} {
+			if getenv(k) != "" {
+				return nil, fmt.Errorf("%s is set but HOST_GATEWAY_URL is not", k)
+			}
+		}
+		return nil, nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil ||
+		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return nil, fmt.Errorf("HOST_GATEWAY_URL %q: want https://<gateway>:<port>, with no credentials or path", raw)
+	}
+	u.Path = ""
+	g := &hostGateway{URL: u, Proxy: net.JoinHostPort(u.Hostname(), "3128"), Relay: defaultGatewayRelay, Agents: true,
+		Spec: hostclient.GatewayTokenSpec{Providers: []string{"claude"}}}
+	if v := strings.TrimSpace(getenv("HOST_GATEWAY_PROXY")); v != "" {
+		host, port, err := net.SplitHostPort(v)
+		if n, perr := strconv.Atoi(port); err != nil || perr != nil || host == "" || n < 1 || n > 65535 {
+			return nil, fmt.Errorf("HOST_GATEWAY_PROXY %q: want <host>:<port>", v)
+		}
+		g.Proxy = v
+	}
+	if v := strings.TrimSpace(getenv("HOST_GATEWAY_RELAY")); v != "" {
+		if g.Relay, err = hostclient.ParseGatewayRelayAddr(v); err != nil {
+			return nil, fmt.Errorf("HOST_GATEWAY_RELAY: %w", err)
+		}
+	}
+	if v := strings.TrimSpace(getenv("HOST_GATEWAY_PROVIDERS")); v != "" {
+		g.Spec.Providers = nil
+		for _, p := range strings.Split(v, ",") {
+			switch p = strings.TrimSpace(p); p {
+			case "":
+			case "claude", "codex", "antigravity":
+				g.Spec.Providers = append(g.Spec.Providers, p)
+			default:
+				return nil, fmt.Errorf("HOST_GATEWAY_PROVIDERS: %q: want claude, codex or antigravity", p)
+			}
+		}
+	}
+	if v := strings.TrimSpace(getenv("HOST_GATEWAY_BUDGET_USD")); v != "" {
+		f, err := strconv.ParseFloat(v, 64)
+		if err != nil || f <= 0 {
+			return nil, fmt.Errorf("HOST_GATEWAY_BUDGET_USD %q: want a positive amount", v)
+		}
+		g.Spec.BudgetUSD = &f
+	}
+	if v := strings.TrimSpace(getenv("HOST_GATEWAY_CAP_TOKENS")); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n <= 0 {
+			return nil, fmt.Errorf("HOST_GATEWAY_CAP_TOKENS %q: want a positive number of tokens", v)
+		}
+		g.Spec.CapTokens = n
+	}
+	switch v := getenv("HOST_GATEWAY_AGENTS"); v {
+	case "", "on":
+	case "off":
+		g.Agents = false
+	default:
+		return nil, fmt.Errorf("HOST_GATEWAY_AGENTS %q: want on or off", v)
+	}
+	return g, nil
 }
 
 func hostConfig(getenv func(string) string, hostname func() (string, error)) (hostSettings, error) {
@@ -657,6 +752,28 @@ func hostConfig(getenv func(string) string, hostname func() (string, error)) (ho
 	}
 	if c.AgentEnv, err = hostclient.AgentProxyEnv(getenv("HOST_AGENT_PROXY"), c.Server, noProxy); err != nil {
 		return c, fmt.Errorf("HOST_AGENT_PROXY: %w", err)
+	}
+	c.SandboxAnthropicBaseURL = strings.TrimSpace(getenv("HOST_SANDBOX_ANTHROPIC_BASE_URL"))
+	if c.Gateway, err = gatewayConfig(getenv); err != nil {
+		return c, err
+	}
+	if c.Gateway != nil && c.Gateway.Agents {
+		if c.AgentEnv, err = hostclient.GatewayAgentEnv(c.Gateway.Relay, c.Server, noProxy); err != nil {
+			return c, err
+		}
+		// a sandbox shares the host's network (and so reaches the relay on loopback) unless it
+		// reaches the server through an agent socket, on a bridge network
+		if c.SandboxAnthropicBaseURL == "" && getenv("HOST_SANDBOX_AGENT_SOCK") != "1" {
+			c.SandboxAnthropicBaseURL = c.AgentEnv["ANTHROPIC_BASE_URL"]
+		}
+	}
+	for k, v := range c.AgentEnv {
+		if !strings.HasPrefix(k, "ANTHROPIC_") {
+			if c.MeterEnv == nil {
+				c.MeterEnv = map[string]string{}
+			}
+			c.MeterEnv[k] = v
+		}
 	}
 	switch c.ProbeSocket {
 	case "":
@@ -757,6 +874,13 @@ func runHost(ctx context.Context) error {
 		b.Watcher.AgentEnv = c.AgentEnv
 		log.Printf("agents reach their providers through %s", c.AgentEnv["HTTPS_PROXY"])
 	}
+	if c.Gateway != nil {
+		stop, err := serveGatewayRelay(ctx, c, b.Link.Keys)
+		if err != nil {
+			return err
+		}
+		defer stop()
+	}
 	if c.AutoUpdate {
 		if up, err := newUpdater(c, v); err != nil {
 			log.Printf("self-update off: %v", err)
@@ -766,7 +890,7 @@ func runHost(ctx context.Context) error {
 	}
 	// every 5 minutes: each plan's usage, per login, from each provider's own meter
 	meters := &usage.Reader{Home: home}
-	meters.ProxyEnv = c.AgentEnv // on a devbox the meters reach the providers through the agent proxy too
+	meters.ProxyEnv = c.MeterEnv // on a devbox the meters reach the providers through the agent proxy too
 	b.Usage = &hostclient.UsageSync{Read: meters.Read}
 	// on the server's switch_login: the Claude login every Claude agent on this host uses
 	b.SwitchLogin = func(ctx context.Context, provider, login string) (int, error) {
@@ -810,7 +934,7 @@ func runHost(ctx context.Context) error {
 		HomeDir:         home,
 		PaseoConfigPath: filepath.Join(c.PaseoHome, "config.json"),
 		DefaultImage:    os.Getenv("HOST_SANDBOX_IMAGE"),
-		AuthProxyURL:    os.Getenv("HOST_SANDBOX_ANTHROPIC_BASE_URL"),
+		AuthProxyURL:    c.SandboxAnthropicBaseURL,
 	}
 	if b.Watcher.Credentials != nil {
 		b.Sandbox.CredentialsDir = b.Watcher.Credentials.Path // each new sandbox mounts the leased logins
@@ -842,6 +966,37 @@ func runHost(ctx context.Context) error {
 	}
 	log.Printf("intelligence host %s streaming as %s to %s (self-update %v)", v, c.Name, c.Server, b.Update != nil)
 	return b.Run(ctx)
+}
+
+// serveGatewayRelay serves gateway mode's loopback relay (hostclient.GatewayRelay) until ctx
+// ends, with a host-scoped gateway token minted with keys and kept in memory. A relay that cannot
+// listen stops the host client: in gateway mode its agents would have no way to their providers.
+func serveGatewayRelay(ctx context.Context, c hostSettings, keys *hostclient.Keys) (stop func(), err error) {
+	g := c.Gateway
+	tok := &hostclient.GatewayToken{Spec: g.Spec, Mint: hostclient.MintHostGatewayToken(nil, c.Server, keys)}
+	relay := &hostclient.GatewayRelay{Gateway: g.URL, Proxy: g.Proxy, Token: tok.Token}
+	ln, err := net.Listen("tcp", g.Relay)
+	if err != nil {
+		return nil, fmt.Errorf("gateway relay: %w", err)
+	}
+	srv := &http.Server{Handler: relay, ReadHeaderTimeout: 30 * time.Second}
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("gateway relay: %v", err)
+		}
+	}()
+	go func() {
+		// mint now, so a refusal shows in the log at start rather than at the first agent's turn
+		if _, err := tok.Token(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("gateway relay: %v", err)
+		}
+	}()
+	log.Printf("gateway mode: relay on %s to %s and %s (providers %s; new agents pointed at it: %v)", g.Relay, g.URL, g.Proxy,
+		strings.Join(g.Spec.Providers, ","), g.Agents)
+	return func() {
+		// tunnels and streams in flight belong to agents that outlive this process: close at once
+		_ = srv.Close()
+	}, nil
 }
 
 // hostRetention is how long host and agent minutes are kept (OOM kills are kept).

@@ -122,8 +122,13 @@ type Router struct {
 	BucketRate  float64       // zero: DefaultBucketRate
 	BucketBurst int           // zero: DefaultBucketBurst
 	BucketWait  time.Duration // zero: DefaultBucketWait
-	Now         func() time.Time
-	Logf        func(format string, args ...any)
+	// HostRunCap, HostBucketRate and HostBucketBurst are RunCap, BucketRate and BucketBurst for a
+	// host-scoped token's host, which every agent on a V1 host shares (zero: the run's).
+	HostRunCap      int
+	HostBucketRate  float64
+	HostBucketBurst int
+	Now             func() time.Time
+	Logf            func(format string, args ...any)
 
 	mu      sync.Mutex
 	runs    map[string]*runSlots
@@ -413,6 +418,9 @@ type runSlots struct {
 // gives it back. ErrRunBusy: none came free in time.
 func (r *Router) Admit(ctx context.Context, key RouteKey) (release func(), err error) {
 	capacity := cmp.Or(r.RunCap, DefaultRunCap)
+	if key.RunID == "" {
+		capacity = cmp.Or(r.HostRunCap, capacity)
+	}
 	scope := key.scope()
 	r.mu.Lock()
 	if r.runs == nil {
@@ -466,6 +474,12 @@ func (r *Router) Throttle(ctx context.Context, key RouteKey, login string) error
 		rate = DefaultBucketRate
 	}
 	burst := float64(cmp.Or(r.BucketBurst, DefaultBucketBurst))
+	if key.RunID == "" {
+		if r.HostBucketRate > 0 {
+			rate = r.HostBucketRate
+		}
+		burst = float64(cmp.Or(r.HostBucketBurst, int(burst)))
+	}
 	maxWait := cmp.Or(r.BucketWait, DefaultBucketWait)
 	now := r.now()
 	k := bucketKey{login, key.scope()}
