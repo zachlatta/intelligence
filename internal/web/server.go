@@ -28,6 +28,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/pdwtokens"
 	"github.com/zachlatta/intelligence/internal/runcreds"
 	"github.com/zachlatta/intelligence/internal/secretbox"
+	"github.com/zachlatta/intelligence/internal/secretbroker"
 	"github.com/zachlatta/intelligence/internal/subbroker"
 	"github.com/zachlatta/intelligence/internal/timing"
 	"github.com/zachlatta/intelligence/internal/voicememo"
@@ -129,8 +130,9 @@ type app struct {
 	grimmWatching    map[string]int // open worker live logs, by session/worker: the first and last flip its pace
 	mail             *email.Service // reads connected mailboxes; nil when email triggers are off
 	broker           *subbroker.Broker
-	pdwTokens        *pdwtokens.Issuer // nil: hosts get no PDW access
-	runCreds         *runcreds.Store   // V2 run credentials (irt_) and gateway tokens (igt_)
+	pdwTokens        *pdwtokens.Issuer   // nil: hosts get no PDW access
+	runCreds         *runcreds.Store     // V2 run credentials (irt_) and gateway tokens (igt_)
+	secretAdmin      *secretbroker.Admin // V2 secret broker policy: catalog, grants, approval decisions
 	devboxRec        *devbox.Reconciler
 	devboxDet        *devbox.Detector
 	push             *webpush.Store // nil when VAPID is unset
@@ -236,6 +238,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	a.wf.Logf = cfg.AdmissionLogf
 	a.broker = &subbroker.Broker{DB: cfg.DB, Box: cfg.SecretBox, Endpoints: cfg.BrokerEndpoints, Now: cfg.Now}
 	a.runCreds = &runcreds.Store{DB: cfg.DB, Now: cfg.Now}
+	a.secretAdmin = &secretbroker.Admin{DB: cfg.DB, Now: cfg.Now}
 	if a.pdwTokens = pdwtokens.NewIssuer(cfg.DevboxPDW, cfg.DB, cfg.SecretBox); a.pdwTokens != nil {
 		a.pdwTokens.Now = cfg.Now
 	}
@@ -476,6 +479,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("POST /api/workflow-runs/{id}/secrets", a.write(a.submitRunSecrets))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/secrets/fetch", a.fetchRunSecret)
 	a.runCredentialRoutes(mux)
+	a.secretBrokerRoutes(mux)
 	mux.HandleFunc("POST /api/broker/logins", a.hostWrite(a.enrollBrokerLogin))
 	mux.HandleFunc("POST /api/broker/leases/sync", a.syncBrokerLeases)
 	mux.HandleFunc("POST /api/broker/leases", a.write(a.issueBrokerLeases))

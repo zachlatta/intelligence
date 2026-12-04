@@ -61,7 +61,8 @@ func newDBFixture(t *testing.T) dbFixture {
 	}
 	f := dbFixture{d: d, box: newBox(t), clk: &clock{t: time.Now().UTC().Truncate(time.Second)}}
 	f.broker = &subbroker.Broker{DB: d.Owner, Box: f.box, Now: f.clk.now, Logf: t.Logf,
-		Endpoints: subbroker.Endpoints{ClaudeTokenURL: "http://127.0.0.1:1/never", ClaudeClientID: "c"}}
+		Endpoints: subbroker.Endpoints{ClaudeTokenURL: "http://127.0.0.1:1/never", ClaudeClientID: "c",
+			CodexTokenURL: "http://127.0.0.1:1/never", CodexClientID: "c"}}
 	return f
 }
 
@@ -75,6 +76,22 @@ func (f dbFixture) enrollClaude(t *testing.T, login, access string, exp time.Tim
 		t.Fatal(err)
 	}
 	return l
+}
+
+// enrollCodex seals a Codex (ChatGPT) login whose access token, an unsigned JWT made at run time,
+// ends at exp, for the ChatGPT account chatgptAccount. It returns the login and its access token.
+func (f dbFixture) enrollCodex(t *testing.T, login, chatgptAccount string, exp time.Time) (subbroker.Login, string) {
+	t.Helper()
+	enc := base64.RawURLEncoding.EncodeToString
+	nonce := make([]byte, 12)
+	_, _ = rand.Read(nonce)
+	access := enc([]byte(`{"alg":"none"}`)) + "." + enc([]byte(`{"exp":`+strconv.FormatInt(exp.Unix(), 10)+`,"n":"`+enc(nonce)+`"}`)) + ".sig"
+	file := `{"auth_mode":"chatgpt","tokens":{"access_token":"` + access + `","refresh_token":"refresh-x","account_id":"` + chatgptAccount + `"}}`
+	l, err := f.broker.Enroll(context.Background(), 1, "enrolling-host", subbroker.Codex, login, []byte(file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l, access
 }
 
 // pool is a separate owner pool, as the gateway's own process has.

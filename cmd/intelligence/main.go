@@ -46,6 +46,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/resources"
 	"github.com/zachlatta/intelligence/internal/sandbox"
 	"github.com/zachlatta/intelligence/internal/secretbox"
+	"github.com/zachlatta/intelligence/internal/secretbroker"
 	"github.com/zachlatta/intelligence/internal/subbroker"
 	"github.com/zachlatta/intelligence/internal/timing"
 	"github.com/zachlatta/intelligence/internal/usage"
@@ -78,6 +79,8 @@ func main() {
 		err = runProbe(ctx)
 	case "gateway":
 		err = gateway.Run(ctx, os.Args[2:], os.Getenv, os.Stderr, version(os.Getenv))
+	case "secret-broker":
+		err = secretbroker.Run(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stderr, version(os.Getenv))
 	case "workflow":
 		os.Exit(workflow.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
 	case "grimm":
@@ -101,7 +104,7 @@ func main() {
 	case "version":
 		fmt.Println(version(os.Getenv))
 	default:
-		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, workflow, grimm, hosts, sandbox, secret, broker, commit-check, vapid-keys or version", cmd)
+		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, secret-broker, workflow, grimm, hosts, sandbox, secret, broker, commit-check, vapid-keys or version", cmd)
 	}
 	if err != nil {
 		log.Fatal(err)
@@ -133,15 +136,20 @@ func withDevboxNames(getenv func(string) string) func(string) string {
 
 // serverSettings configure `intelligence server`, from the environment.
 type serverSettings struct {
-	DatabaseURL         string // DATABASE_URL: the app's database, as a role that owns its tables and can create roles
-	ReadonlyURL         string // READONLY_DATABASE_URL: the same database as the read-only role the SQL API uses
-	ReadonlyRole        string // the user in ReadonlyURL; the server creates or updates it
-	ReadonlyPassword    string
-	BinDir              string   // HOST_BINARIES: host binaries to serve; default /usr/local/share/intelligence/host
-	AssemblyAIKey       string   // ASSEMBLYAI_API_KEY: for the chat box's dictation; unset turns it off
-	DictationKeyterms   []string // DICTATION_KEYTERMS: extra comma-separated keyterms appended to defaults
-	GrimmHost           string   // GRIMM_DEFAULT_HOST: the host a new Grimm session starts on unless another is picked
-	HostMonitoringOrder []string // HOST_MONITORING_ORDER: comma-separated hosts to list first on /resources
+	DatabaseURL      string // DATABASE_URL: the app's database, as a role that owns its tables and can create roles
+	ReadonlyURL      string // READONLY_DATABASE_URL: the same database as the read-only role the SQL API uses
+	ReadonlyRole     string // the user in ReadonlyURL; the server creates or updates it
+	ReadonlyPassword string
+	// SECRET_BROKER_DATABASE_URL (optional, V2): the secret broker's own database role. The server
+	// creates or updates it (db.EnsureSecretBrokerRole); `intelligence secret-broker` connects with
+	// the same URL as BROKER_DATABASE_URL. Unset: no broker role.
+	SecretBrokerRole     string
+	SecretBrokerPassword string
+	BinDir               string   // HOST_BINARIES: host binaries to serve; default /usr/local/share/intelligence/host
+	AssemblyAIKey        string   // ASSEMBLYAI_API_KEY: for the chat box's dictation; unset turns it off
+	DictationKeyterms    []string // DICTATION_KEYTERMS: extra comma-separated keyterms appended to defaults
+	GrimmHost            string   // GRIMM_DEFAULT_HOST: the host a new Grimm session starts on unless another is picked
+	HostMonitoringOrder  []string // HOST_MONITORING_ORDER: comma-separated hosts to list first on /resources
 	// PDW_URL (an HTTPS origin), PDW_API_KEY (a feed:voice-memos key) and PDW_INTELLIGENCE_ACCOUNT
 	// (the username whose workflows its voice memos start) turn voice memo triggers on; unset, they are off.
 	PDWURL, PDWKey, PDWAccount string
@@ -209,6 +217,21 @@ func serverConfig(getenv func(string) string) (serverSettings, error) {
 	c.ReadonlyPassword, _ = u.User.Password()
 	if c.ReadonlyRole == "" || c.ReadonlyPassword == "" {
 		return c, errors.New("READONLY_DATABASE_URL needs a user and a password")
+	}
+	if raw := getenv("SECRET_BROKER_DATABASE_URL"); raw != "" {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return c, errors.New("SECRET_BROKER_DATABASE_URL: cannot parse it")
+		}
+		c.SecretBrokerRole = u.User.Username()
+		c.SecretBrokerPassword, _ = u.User.Password()
+		owner, _ := url.Parse(c.DatabaseURL)
+		switch {
+		case c.SecretBrokerRole == "" || c.SecretBrokerPassword == "":
+			return c, errors.New("SECRET_BROKER_DATABASE_URL needs a user and a password")
+		case c.SecretBrokerRole == c.ReadonlyRole || owner != nil && c.SecretBrokerRole == owner.User.Username():
+			return c, errors.New("SECRET_BROKER_DATABASE_URL needs its own role, not the owner's or the read-only one")
+		}
 	}
 	c.EmailInterval = email.Interval
 	if raw := getenv("EMAIL_POLL_INTERVAL"); raw != "" {
@@ -502,6 +525,11 @@ func serve(ctx context.Context) error {
 	}
 	if err := db.EnsureReadonlyRole(ctx, owner, c.ReadonlyRole, c.ReadonlyPassword); err != nil {
 		return err
+	}
+	if c.SecretBrokerRole != "" {
+		if err := db.EnsureSecretBrokerRole(ctx, owner, c.SecretBrokerRole, c.SecretBrokerPassword); err != nil {
+			return err
+		}
 	}
 	// the release notes this build ships, into whats_new for the What's New tab
 	entries, err := whatsnew.Entries()

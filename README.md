@@ -9,7 +9,7 @@ hosts and everything they report.
 
 ## How it fits together
 
-One binary, thirteen commands:
+One binary, fourteen commands:
 
 - `intelligence` (or `intelligence server`): the web app. It runs in Coolify with a Postgres
   database, reachable only on the tailnet.
@@ -30,8 +30,12 @@ One binary, thirteen commands:
   The host client reads it over a Unix socket.
 - `intelligence gateway [-http-addr :8443] [-proxy-addr :3128] [-drain-timeout 45m]`: the agent
   API gateway, its own Coolify resource from the same image (Deploy, below): `/healthz`, the
-  Anthropic reverse proxy at `/anthropic/*` and the CONNECT egress proxy on `:3128` (Agent API
-  gateway, below), and a drain on SIGTERM.
+  Anthropic and OpenAI (Codex) reverse proxies at `/anthropic/*` and `/openai/*` and the CONNECT
+  egress proxy on `:3128` (Agent API gateway, below), and a drain on SIGTERM.
+- `intelligence secret-broker [-socket path]` and `intelligence secret-broker put-root -account N
+  -name NAME`: the secret broker (V2), its own process and container beside the server (Secret
+  broker (V2), below; deploy/secret-broker). It reads the Vaultwarden broker account and hands
+  catalog secrets to runs by policy, over a local Unix socket only.
 - `intelligence workflow`: what a workflow run's agents run on their host to move the run
   (Workflows, below). It reaches the server with the host's key.
 - `intelligence grimm ctl|bus`: what a Grimm session's manager and workers run on their host to hire,
@@ -371,6 +375,84 @@ session on the `paseo` runtime is refused, and only the routes below write them.
 - Tokens never reach a log, an error or a table: `runcreds.Secret` prints as `irt_…`, and agent
   text, `make preflight` and the repository scan refuse `irt_` and `igt_` tokens.
 
+### Secret broker (V2)
+
+`intelligence secret-broker` (`internal/secretbroker`) is the one process that holds the upstream
+roots for run secrets: the dedicated Vaultwarden broker account now, a GitHub App key and a PDW
+issuer token later. Nothing calls it yet: V2 admission, the container socket and the gateway's
+secret routes will (`secretbroker.Client`). It is kept apart from the server three ways:
+
+- **Its own database role.** The migration makes the group role `intelligence_secret_broker`; with
+  `SECRET_BROKER_DATABASE_URL` set, the server creates or updates that URL's login role as a member
+  of it (`db.EnsureSecretBrokerRole`), and the broker connects with the same URL as
+  `BROKER_DATABASE_URL`. The role reads the catalog, grants, requests, approvals, run credentials
+  and a few columns of `workflow_runs` and `grimm_sessions`, and writes only `derived_credentials`
+  (never a gateway token) and `secret_*` tables, column by column: it can ask for an approval and
+  mark one used, never decide one, and it cannot write `secret_grants` or `secret_catalog` at all.
+  The broker refuses to start as any other role (`db.CheckSecretBrokerRole`: a superuser, a role
+  that can create roles or bypass row-level security, or one that can write any other table).
+- **Its own key.** `BROKER_SEALING_KEY` seals its upstream roots (`secret_broker_roots`, bound to
+  account and name; `put-root` reads one on stdin). It refuses to start with
+  `INTELLIGENCE_SECRETS_KEY` in its environment, so neither process holds the other's key.
+- **A Unix socket only.** It listens on `BROKER_SOCKET` (default
+  `/run/intelligence-secret-broker/broker.sock`, mode 0660), shared with the server and the
+  gateway, and on no network port.
+
+Policy is `requested ∩ granted`:
+
+- `secret_catalog` lists what a run may be given: a name (`acme/APIFY_TOKEN`), the Vaultwarden item
+  and field (`password`, `username`, `notes` or a custom field's name), the default delivery
+  (`proxy`, `exec_env` or `tmpfs_file`; a proxy entry needs a `proxy_rule`: host, optional path
+  prefix and methods, and a header template with `{{value}}`), the sensitivity (`low`, `high`,
+  `spend`), the approval (`none`, `per_run`, `per_use`; unset: `spend` is `per_use`, `high`
+  `per_run`, `low` `none`) and the lease length (8 hours by default, 24 at most). Never a value:
+  the routes refuse anything that looks like a credential, and a `value` field.
+- `secret_grants` gives an entry to a workflow (its id), a repository (the run's checkout directory
+  or its last element, `acme`) or the whole account (`account_default`), optionally pinning a
+  delivery, raising the approval (a grant never lowers it) and expiring. The most specific live
+  grant applies: workflow, then repository, then account.
+- `secret_requests` is what a run or Grimm session asked for, from its workflow, its repository or
+  itself: the server will send them at admission (`POST /v1/evaluate` on the socket) once V2
+  admission exists, and each comes back `granted`, `awaiting_approval`, `per_use`, `denied`,
+  `ungranted` (an ask for Zach) or `unknown`. A request grants nothing, so a repository file or an injected commit cannot pull a
+  secret into a run. A request may strengthen the delivery, never weaken it below the catalog's.
+- `secret_approvals`: a `per_run` grant asks once per run (shown with the run's own approval);
+  a `per_use` grant asks for every delivery, with the agent's reason and cost estimate, and the
+  fetch answers 202 with the approval's id until it is decided. One approval is one delivery.
+
+These change only from a signed-in browser session (same-origin JSON; a host key or API key gets
+401): `POST /api/secret-catalog`, `PUT` and `DELETE /api/secret-catalog/{id}`,
+`POST /api/secret-grants` (`{"catalog","principal_kind","principal","delivery","approval","expires_at"}`),
+`DELETE /api/secret-grants/{id}` (the row stays, revoked) and
+`POST /api/secret-approvals/{id}/approve|deny`. All of it reads through `/api/sql`.
+
+Delivery, on the broker's socket (routes the server and gateway will use; nothing calls them yet):
+
+- `POST /v1/fetch {run_token, host, container_id, name, delivery, approval_id, why, cost_estimate}`:
+  the server will forward it from a container's agent socket once that socket exists. The broker
+  checks the `irt_` itself (live, this host and container) and delivers `exec_env` and
+  `tmpfs_file` secrets; a proxy secret is refused, since it must never enter the container.
+- `POST /v1/proxy {gateway_token, host, name}`: for the gateway's secret routes, once they exist,
+  with the catalog's proxy rule. The `igt_` must be derived from a live run credential, used from its host, and allow
+  the route `secrets` or `secrets/<name>`.
+- A delivery is a lease: a `derived_credentials` row (kind `vault_secret`, the catalog entry's id
+  as `upstream_ref`) lasting the catalog's lease or until the run credential's hard expiry, if
+  sooner. A run fetching the same entry again gets the same lease. Refusals are 401 (credential),
+  403 (policy, with the reason), 202 (waiting for approval) and 503 (engine not configured).
+
+Every mint, fetch, refusal (`deny`), revocation and exposure is a `secret_events` row, by name and
+id, never a value. When a run credential is revoked (the cascade marks its leases revoked) or a
+lease expires, the broker, woken by `NOTIFY run_credential_revoked` and every 30 seconds, finishes
+each lease: one the gateway held is `ok`; a static value that was in a container (`exec_env`,
+`tmpfs_file`) cannot be recalled, so it is `exposed`, with an `expose` event for the rotation report.
+
+The static engine reads Vaultwarden through `bw serve` (the Vault Management API) on loopback,
+signed in as the broker's own account: `BROKER_VAULTWARDEN_URL` (`http://127.0.0.1:8087`),
+`BROKER_VAULTWARDEN_ACCOUNT` (the address bw must be signed in as; any other is refused),
+`BROKER_VAULTWARDEN_PASSWORD` or `BROKER_VAULTWARDEN_PASSWORD_FILE` (to unlock) and, optionally,
+`BROKER_VAULTWARDEN_COLLECTION` (only items in that collection are read). It unlocks when bw is
+locked and syncs hourly. Unset, the broker runs without it and such fetches answer 503.
+
 ### Agent API gateway (V2)
 
 `intelligence gateway` (`internal/gateway`) is the one place agents' model API traffic leaves
@@ -387,6 +469,20 @@ each CLI behaves behind it.
   `POST /v1/messages`, `POST /v1/messages/count_tokens`, `GET /api/oauth/usage` and
   `GET /api/oauth/profile` are forwarded, to `api.anthropic.com`, matched exactly as sent; any other
   path or method is refused with 403. An unknown prefix is 404.
+- **OpenAI / Codex (base-URL mode).** Codex runs with a custom `model_provider` in
+  `~/.codex/config.toml` (no `auth.json`): `base_url = "<gateway>/openai/backend-api/codex"`,
+  `wire_api = "responses"` and `env_key` naming the variable that holds the run's `igt_` token,
+  which Codex sends as its bearer. `supports_websockets` stays unset (off). Only
+  `POST /backend-api/codex/responses`, `POST /backend-api/codex/responses/compact` and
+  `GET /backend-api/codex/models` are forwarded, to `chatgpt.com`; anything else is 403. The
+  gateway injects the login's ChatGPT access token and sets `chatgpt-account-id` from the broker's
+  credential; a client's `chatgpt-account-id` is always dropped, so a run cannot choose the account.
+  Codex's `originator`, `version`, `session-id`, `thread-id`, `x-codex-turn-state` and other headers
+  pass through. `Accept-Encoding` is narrowed to what the usage tap reads (Codex offers `zstd`). A
+  stream ends at `response.completed` (or `response.incomplete` / `response.failed`): the gateway
+  closes it to the client then, as Codex streams were seen held open after it.
+- **No WebSockets yet.** A request asking to upgrade is refused with 403 on every provider until the
+  frame relay lands; Codex then uses SSE.
 - **Who may call.** The token is checked with `gatewayauth` against the tailnet host the request
   came from: tailscaled's local API WhoIs of the caller's address, which must name the token's
   host. Behind `tailscale serve` the connection comes from loopback, so the caller is the last
@@ -399,7 +495,8 @@ each CLI behaves behind it.
 - **Credentials.** Every client credential and forwarding header (`Authorization`, `x-api-key`,
   `Proxy-Authorization`, `Cookie`, `Forwarded`, `X-Forwarded-*`, `X-Real-Ip`, `Tailscale-*`) is
   stripped, and the account's broker login's access token is injected as the bearer, with
-  `anthropic-beta: oauth-2025-04-20` merged in if missing. The gateway reads the token from the
+  `anthropic-beta: oauth-2025-04-20` merged in if missing (Anthropic) or `chatgpt-account-id` set
+  (Codex). The gateway reads the token from the
   login's sealed `broker_provider_logins` row (`INTELLIGENCE_SECRETS_KEY`) and caches it only while
   its `LISTEN broker_login_refreshed` connection is up; the broker in the server is still the only
   refresher. For now the login is the account's enabled one with the longest-lived token; with
@@ -408,10 +505,17 @@ each CLI behaves behind it.
   response streams back as it comes (each chunk flushed) with its status, headers and encoding,
   but no `Set-Cookie`. An upstream that sends nothing for 10 minutes is cut.
 - **Accounting.** A tap reads a copy of each response (gzip or deflate decoded; SSE or JSON) for
-  the model and usage: `message_start` and `message_delta` give input, cache write and read,
-  output and thinking tokens. It never holds the stream: past 4 MiB behind, it gives up on the
-  parse. Each request becomes a `gateway_requests` row (refusals of a verified token too), and the
-  `anthropic-ratelimit-unified-*` headers become the login's `gateway_login_state`. Rows are written
+  the model and usage: Anthropic's `message_start` and `message_delta` give input, cache write and
+  read, output and thinking tokens; Codex's `response.completed` gives `input_tokens` (of which
+  `cached_tokens` and `cache_write_tokens`; the row's `input_tokens` is the rest, so the three add
+  up to the provider's input and each is priced once), `output_tokens` and `reasoning_tokens`. It
+  never holds the stream: past 4 MiB behind, it gives up on the parse. Each request becomes a
+  `gateway_requests` row (refusals of a verified token too), and the quota headers
+  (`anthropic-ratelimit-unified-*`, or Codex's `x-codex-*` but the opaque `x-codex-turn-state`)
+  become the login's `gateway_login_state`. Codex's primary and secondary windows
+  (`x-codex-*-used-percent`, `-window-minutes`, `-reset-at`) also become `usage_readings` with
+  `source = 'gateway'`, as runs like hosts' readings, on the plan login hosts name it by (made if
+  no host reads it, and then readable by the account that holds the broker login). Rows are written
   in batches every second; while the database is unreachable they wait in a spool file on local
   disk (`-spool-dir`, bounded by `-spool-max-bytes`; past it, new records are dropped and logged)
   and are replayed once it is back, by this process or the next. A row the database refuses on
@@ -1073,7 +1177,9 @@ reading. The same login read from several hosts is one login. Windows are `7d`, 
 (`fable/7d`); reset times are rounded to the minute, as providers jitter them.
 
 `usage_readings` keeps the history as runs: a row is one window holding one value from
-`first_observed` to `last_observed`, and a new row starts only when the value or reset changes. A
+`first_observed` to `last_observed`, and a new row starts only when the value or reset changes.
+`source` says who read it: `host` (a host's meter) or `gateway` (quota headers the agent API
+gateway relayed). A
 reading older than the newest is ignored (another host's older cswap cache), and a window still at
 0% whose reset keeps moving (not started) stays one run. `usage_active` records which login each
 host's tool used, and when (cswap switches Claude logins).
@@ -3973,6 +4079,9 @@ Server:
 - `READONLY_DATABASE_URL`: the same database as the read-only role. The server creates or updates
   that role (name and password from the URL) and its grants on every start. Each account's role
   is named after it, and its password derived from its password (keep the name under 40 characters).
+- `SECRET_BROKER_DATABASE_URL`: optional (V2); the secret broker's own role, as the broker connects
+  (its `BROKER_DATABASE_URL`). The server creates or updates that role (name and password from the
+  URL) as a member of `intelligence_secret_broker` on every start (Secret broker (V2), above).
 - `PORT`: listen port, default `8080`.
 - `HOST_BINARIES`: where the host binaries are; default `/usr/local/share/intelligence/host`.
 - `GRIMM_DEFAULT_HOST`: optional; the host Grimm's new-session form picks first when it is online

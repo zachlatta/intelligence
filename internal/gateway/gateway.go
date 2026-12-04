@@ -2,13 +2,13 @@
 // beside the server (deploy/gateway): the one place agents' model API traffic leaves from.
 //
 // Its HTTP port serves /healthz and the provider reverse proxies (Proxy): /anthropic/* for Claude
-// Code today. Each request carries a run's igt_ gateway token, checked by gatewayauth against the
-// tailnet host it came from; the gateway swaps it for the broker login's access token, read from
-// its sealed row (Logins), streams the response back as it comes, and records usage in
-// gateway_requests (Recorder). Its proxy port is the CONNECT proxy (ConnectProxy): general egress
-// for git, npm and the rest, with the same token check, counted per run and destination in
-// gateway_egress (Egress). Without a database the proxy port accepts and at once closes
-// connections. On SIGTERM it drains both.
+// Code and /openai/* for Codex. Each request carries a run's igt_ gateway token, checked by
+// gatewayauth against the tailnet host it came from; the gateway swaps it for the broker login's
+// access token, read from its sealed row (Logins), streams the response back as it comes, and
+// records usage in gateway_requests (Recorder). Its proxy port is the CONNECT proxy (ConnectProxy):
+// general egress for git, npm and the rest, with the same token check, counted per run and
+// destination in gateway_egress (Egress). Without a database the proxy port accepts and at once
+// closes connections. On SIGTERM it drains both.
 package gateway
 
 import (
@@ -181,7 +181,7 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 	egress := &Egress{Store: &EgressDBStore{DB: pool}, SpoolDir: c.SpoolDir}
 	whois := &TailscaleWhoIs{Socket: c.TailscaleSocket}
 	c.Routes = &Proxy{
-		Providers:                  []*Provider{Anthropic(nil)},
+		Providers:                  []*Provider{Anthropic(nil), OpenAI(nil)},
 		Verifier:                   verifier,
 		WhoIs:                      whois,
 		Logins:                     logins,

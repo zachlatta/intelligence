@@ -9,10 +9,11 @@ server, run as a **separate Coolify resource** so the two deploy on their own sc
   restart the gateway.
 - A gateway bug must not take down the UI and workflow engine, nor the reverse.
 
-It answers `GET /healthz` and serves the Anthropic reverse proxy (`/anthropic/*`, with run-token
-checks; the main README's Agent API gateway section) on its HTTP port and the CONNECT egress proxy
-(the same token, in `Proxy-Authorization`) on its proxy port, and drains both on SIGTERM. The
-other providers and TLS interception come later, into this same deployment.
+It answers `GET /healthz` and serves the Anthropic and OpenAI (Codex) reverse proxies
+(`/anthropic/*` and `/openai/*`, with run-token checks; the main README's Agent API gateway
+section) on its HTTP port and the CONNECT egress proxy (the same token, in `Proxy-Authorization`)
+on its proxy port, and drains both on SIGTERM. The other providers, WebSockets and TLS
+interception come later, into this same deployment.
 
 ## The Coolify resource
 
