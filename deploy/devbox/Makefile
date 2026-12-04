@@ -1,9 +1,18 @@
 # Devbox image, installer and wipe. See README.md. Outputs go to .factory-scratch/devbox (ignored).
-.PHONY: image bucket upload dryrun test lint
+.PHONY: image rebuild refresh-versions bucket upload dryrun test lint
 
 # the rootfs .tar.zst, its .sha256 and its manifest.json in .factory-scratch/devbox/out
 image:
 	image/build
+
+# refresh every pin to releases a day old, build, smoke-test and publish (deploy/devbox/rebuild);
+# what the builder's devbox-image-rebuild.timer runs
+rebuild:
+	./rebuild
+
+# a refreshed copy of versions.env in .factory-scratch/devbox (the committed file is unchanged)
+refresh-versions:
+	cd ../.. && go run ./deploy/devbox/refreshversions -in deploy/devbox/versions.env -out .factory-scratch/devbox/versions.refreshed.env
 
 # the private image bucket: created if missing, then checked (reachable, unsigned listing refused).
 # Same environment as upload.
@@ -24,7 +33,7 @@ test:
 	go test -count=1 .
 
 lint:
-	cd ../.. && shellcheck -x deploy/devbox/image/build deploy/devbox/install/devbox-install \
+	cd ../.. && shellcheck -x deploy/devbox/image/build deploy/devbox/rebuild deploy/devbox/install/devbox-install \
 		deploy/devbox/wipe/devbox-wipe deploy/devbox/upload deploy/devbox/bucket deploy/devbox/vm/dryrun \
 		deploy/devbox/vm/inside deploy/devbox/vm/scenario \
 		deploy/devbox/image/rootfs/usr/local/sbin/devbox-firstboot

@@ -129,7 +129,7 @@ func TestReadinessGateBlocksUntilProvidersGitAndReposPass(t *testing.T) {
 	// Now fix antigravity on host and advance 35s -> queues a fresh readiness check.
 	now = now.Add(35 * time.Second)
 	f.exec(`UPDATE hosts SET last_seen = $2,
-		providers = '[{"name":"claude","available":true,"models":[{"id":"claude-opus-5-5"}]},{"name":"antigravity","available":true,"models":[{"id":"gemini-4-neon"}]}]'::jsonb
+		providers = '[{"name":"claude","available":true,"models":[{"id":"claude-opus-5-5"}]},{"name":"antigravity","available":true,"models":[{"id":"gemini-4-neon","thinking":["medium","high"]}]}]'::jsonb
 		WHERE name = $1`, inst.HostName, now)
 	if err := rec.Reconcile(ctx); err != nil {
 		t.Fatal(err)
@@ -291,5 +291,112 @@ func TestDetectorDefaultReposResolvesGitHubOriginWhenLocalFolderOwnerDiffers(t *
 		if props[0].Repos[i] != want[i] {
 			t.Errorf("repo[%d] = %+v, want %+v", i, props[0].Repos[i], want[i])
 		}
+	}
+}
+
+// TestReadinessGateCatchesModelCatalogDrift: a box whose host check passes, but whose Paseo is
+// older than the devbox minimum and whose Antigravity catalog lacks a (model, thinking) pair that
+// an enabled plan member names and a permanent host of the account offers, stays verifying with
+// the drift named; hires there would fail with "Model or thinking unavailable". Once the box
+// offers the same pairs on a current Paseo, it becomes ready.
+func TestReadinessGateCatchesModelCatalogDrift(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	fp := devbox.NewFakeProvider("hetzner_auction")
+	fp.Now = func() time.Time { return now }
+	rec := &devbox.Reconciler{
+		DB:        f.d.Owner,
+		Providers: map[string]devbox.Provider{"hetzner_auction": fp},
+		Now:       func() time.Time { return now },
+	}
+	spec, err := fp.Quote(ctx, 64, 6, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, err := rec.Provision(ctx, f.accountID, "devbox-drift-1", spec, devbox.ProvisionOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The account's permanent host runs a current Paseo with structured Antigravity thinking.
+	f.exec(`UPDATE hosts SET paseo_version = '0.18.2', providers =
+		'[{"name":"claude","available":true,"models":[{"id":"claude-opus-5-5","thinking":["high"]}]},
+		  {"name":"antigravity","available":true,"models":[{"id":"gemini-4-neon","thinking":["medium","high"]},{"id":"gemini-4-neon-medium"}]}]'::jsonb
+		WHERE name = 'seed-host'`)
+	// Plans name gemini-4-neon at high and the flat gemini-4-neon-medium; a disabled member and a
+	// pair no permanent host offers are not drift.
+	f.exec(`INSERT INTO usage_accounts (provider, account, first_seen, last_seen)
+		VALUES ('antigravity', 'default', now(), now()), ('claude', 'default', now(), now()) ON CONFLICT DO NOTHING`)
+	f.exec(`INSERT INTO model_groups (account_id, name, token) VALUES ($1, 'Frontier', 'frontier_drift_model')`, f.accountID)
+	f.exec(`INSERT INTO model_group_members (account_id, group_id, position, provider, model, thinking, login, long_window, enabled)
+		SELECT account_id, id, p, prov, model, th, 'default', 'w', en FROM model_groups,
+		(VALUES (1, 'antigravity', 'gemini-4-neon', 'high', true),
+		        (2, 'antigravity', 'gemini-4-neon-medium', '', true),
+		        (3, 'antigravity', 'gemini-4-neon', 'low', false),
+		        (4, 'antigravity', 'gemini-9-imaginary', '', true),
+		        (5, 'claude', 'claude-opus-5-5', 'high', true)) AS v(p, prov, model, th, en)
+		WHERE token = 'frontier_drift_model'`)
+
+	// The devbox runs Paseo 0.15.4: a flat-only Antigravity catalog.
+	f.exec(`UPDATE hosts SET stream_id = gen_random_uuid(), last_seen = $2, connected = true, paseo_version = '0.15.4',
+		providers = '[{"name":"claude","available":true,"models":[{"id":"claude-opus-5-5","thinking":["high"]}]},
+		  {"name":"antigravity","available":true,"models":[{"id":"gemini-4-neon-medium"},{"id":"gemini-4-neon-high"}]}]'::jsonb,
+		projects = '[{"id":"p1","name":"app","kind":"git","directory":"/home/someone/dev/org/app"}]'::jsonb
+		WHERE name = $1`, inst.HostName, now)
+
+	okRes, _ := json.Marshal(hostclient.CommandResult{Readiness: &hostclient.ReadinessReport{
+		OK: true, CheckedAt: now,
+		Checks: []hostclient.ReadinessCheck{{Name: "paseo", OK: true}, {Name: "providers", OK: true}, {Name: "repositories", OK: true}, {Name: "git", OK: true}},
+	}})
+	// passCheck reconciles until a readiness command is queued, answers it with okRes, and
+	// reconciles once more so the server evaluates it.
+	passCheck := func() {
+		t.Helper()
+		for range 3 {
+			if err := rec.Reconcile(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var cmdID string
+		if err := f.d.Owner.QueryRow(ctx, `SELECT id::text FROM commands WHERE host = $1 AND kind = $2 AND status = 'queued'
+			ORDER BY created_at DESC LIMIT 1`, inst.HostName, hostclient.DevboxCheckReadinessKind).Scan(&cmdID); err != nil {
+			t.Fatalf("expected a queued readiness check: %v", err)
+		}
+		f.exec(`UPDATE commands SET status = 'succeeded', result = $2, finished_at = $3 WHERE id = $1`, cmdID, okRes, now)
+		if err := rec.Reconcile(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	passCheck()
+	var state, lastErr string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT state, last_error FROM devbox_instances WHERE id = $1`, inst.ID).Scan(&state, &lastErr); err != nil {
+		t.Fatal(err)
+	}
+	if state != "verifying" {
+		t.Fatalf("state = %q, want verifying on a drifted catalog (last_error %q)", state, lastErr)
+	}
+	for _, want := range []string{"paseo 0.15.4", "0.17.0", "antigravity gemini-4-neon (high)"} {
+		if !strings.Contains(lastErr, want) {
+			t.Errorf("last_error %q missing %q", lastErr, want)
+		}
+	}
+	for _, notWant := range []string{"gemini-4-neon-medium", "gemini-9-imaginary", "(low)", "claude-opus-5-5"} {
+		if strings.Contains(lastErr, notWant) {
+			t.Errorf("last_error %q names %q, which is not drift", lastErr, notWant)
+		}
+	}
+
+	// The box moves to the same catalog on a current Paseo -> ready.
+	now = now.Add(35 * time.Second)
+	f.exec(`UPDATE hosts SET last_seen = $2, paseo_version = '0.18.2', providers = (SELECT providers FROM hosts WHERE name = 'seed-host')
+		WHERE name = $1`, inst.HostName, now)
+	passCheck()
+	if err := f.d.Owner.QueryRow(ctx, `SELECT state, last_error FROM devbox_instances WHERE id = $1`, inst.ID).Scan(&state, &lastErr); err != nil {
+		t.Fatal(err)
+	}
+	if state != "ready" || lastErr != "" {
+		t.Fatalf("after matching catalog: state=%q last_error=%q, want ready", state, lastErr)
 	}
 }

@@ -56,7 +56,7 @@ func run(t *testing.T, env []string, stdin string, name string, args ...string) 
 func TestShellScriptsPassShellcheck(t *testing.T) {
 	t.Parallel()
 	need(t, "shellcheck")
-	scripts := []string{"image/build", "install/devbox-install", "install/devbox-unlock", "wipe/devbox-wipe", "upload", "bucket", "vm/dryrun",
+	scripts := []string{"image/build", "rebuild", "install/devbox-install", "install/devbox-unlock", "wipe/devbox-wipe", "upload", "bucket", "vm/dryrun",
 		"vm/inside", "vm/scenario", "image/rootfs/usr/local/sbin/devbox-firstboot"}
 	args := []string{"-x"}
 	for _, s := range scripts {
@@ -675,7 +675,7 @@ func TestScriptsNeverPipeIntoGrepQ(t *testing.T) {
 			t.Fatalf("the check flags %q", ok)
 		}
 	}
-	for _, s := range []string{"install/devbox-install", "install/devbox-unlock", "wipe/devbox-wipe", "image/build", "upload", "bucket",
+	for _, s := range []string{"install/devbox-install", "install/devbox-unlock", "wipe/devbox-wipe", "image/build", "rebuild", "upload", "bucket",
 		"vm/dryrun", "vm/inside", "vm/scenario", "image/rootfs/usr/local/sbin/devbox-firstboot"} {
 		for i, line := range strings.Split(readFile(t, s), "\n") {
 			if l := strings.TrimSpace(line); !strings.HasPrefix(l, "#") && quiet.MatchString(l) {
@@ -1011,5 +1011,36 @@ func TestBucketRefusesPublicForeignAndUnconfigured(t *testing.T) {
 	out, errOut, code := run(t, dry, "", "./bucket", "create")
 	if code != 0 || !strings.Contains(out, "would create") {
 		t.Errorf("dry run: exit %d: %s%s", code, out, errOut)
+	}
+}
+
+// The rebuild units run deploy/devbox/rebuild from their own clone, moved to origin/main before
+// each run, every two or three days, and catch up on a run missed while the host was off.
+func TestRebuildUnitsRunTheRebuildScript(t *testing.T) {
+	t.Parallel()
+	svc := readFile(t, "systemd/devbox-image-rebuild.service")
+	timer := readFile(t, "systemd/devbox-image-rebuild.timer")
+	for _, want := range []string{
+		"ExecStartPre=/usr/bin/git -C %h/.local/share/intelligence-devbox-image fetch --quiet origin main",
+		"ExecStartPre=/usr/bin/git -C %h/.local/share/intelligence-devbox-image checkout --quiet --force --detach origin/main",
+		"ExecStart=%h/.local/share/intelligence-devbox-image/deploy/devbox/rebuild",
+		"Type=oneshot",
+	} {
+		if !strings.Contains(svc, want) {
+			t.Errorf("service lacks %q", want)
+		}
+	}
+	for _, want := range []string{"OnCalendar=Mon,Wed,Fri ", "Persistent=true", "WantedBy=timers.target"} {
+		if !strings.Contains(timer, want) {
+			t.Errorf("timer lacks %q", want)
+		}
+	}
+	st, err := os.Stat("rebuild")
+	if err != nil || st.Mode()&0o111 == 0 {
+		t.Fatalf("rebuild is not an executable file: %v", err)
+	}
+	// the smoke test's minimum is the one the readiness gate enforces
+	if !strings.Contains(readFile(t, "rebuild"), "MinDevboxPaseoVersion") {
+		t.Error("rebuild does not check MinDevboxPaseoVersion")
 	}
 }

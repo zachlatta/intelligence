@@ -241,6 +241,9 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		if a.devboxRec.Now == nil {
 			a.devboxRec.Now = cfg.Now
 		}
+		if a.devboxRec.Images != nil && a.devboxRec.Images.DB == nil {
+			a.devboxRec.Images.DB = cfg.DB
+		}
 	}
 	if a.devboxDet != nil {
 		if a.devboxDet.DB == nil {

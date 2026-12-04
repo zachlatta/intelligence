@@ -1,0 +1,25 @@
+# Rebuild and publish the devbox image (deploy/devbox/rebuild), as a user unit on the image
+# builder: a permanent host named in the server's DEVBOXES_IMAGE_PUBLISHERS, with Docker, Go,
+# zstd, agy and pdw. It builds from its own clone of the repository, moved to origin/main first.
+#
+# Install (see deploy/devbox/README.md, "Rebuilding the image"):
+#   git clone https://github.com/zachlatta/intelligence.git ~/.local/share/intelligence-devbox-image
+#   install -D -m 644 deploy/devbox/systemd/devbox-image-rebuild.{service,timer} -t ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now devbox-image-rebuild.timer
+#   loginctl enable-linger "$USER"
+[Unit]
+Description=Rebuild and publish the devbox image
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# PATH and any DEVBOX_* settings (DEVBOX_MIRRORS, DEVBOX_AGY, DEVBOX_PDW) for this host
+EnvironmentFile=-%h/.config/intelligence/devbox-image-rebuild.env
+WorkingDirectory=%h/.local/share/intelligence-devbox-image
+ExecStartPre=/usr/bin/git -C %h/.local/share/intelligence-devbox-image fetch --quiet origin main
+ExecStartPre=/usr/bin/git -C %h/.local/share/intelligence-devbox-image checkout --quiet --force --detach origin/main
+ExecStart=%h/.local/share/intelligence-devbox-image/deploy/devbox/rebuild
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=3h

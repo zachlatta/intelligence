@@ -1,0 +1,170 @@
+package workflow
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// fakeImageServer is the two image routes plus presigned PUT targets on one test server.
+type fakeImageServer struct {
+	mu        sync.Mutex
+	puts      map[string][]byte
+	calls     []string
+	activated string
+	auth      string
+}
+
+func newFakeImageServer(t *testing.T) (*fakeImageServer, *httptest.Server) {
+	t.Helper()
+	f := &fakeImageServer{puts: map[string][]byte{}}
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.calls = append(f.calls, r.Method+" "+r.URL.Path)
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/devbox-images":
+			f.auth = r.Header.Get("Authorization")
+			var man struct{ Version, Artifact string }
+			_ = json.NewDecoder(r.Body).Decode(&man)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"version": man.Version, "key": "devbox/" + man.Artifact,
+				"uploads": []map[string]string{
+					{"name": "artifact", "key": "devbox/" + man.Artifact, "url": srv.URL + "/s3/artifact?X-Amz-Signature=x"},
+					{"name": "manifest", "key": "devbox/m.json", "url": srv.URL + "/s3/manifest?X-Amz-Signature=x"},
+					{"name": "sha256", "key": "devbox/" + man.Artifact + ".sha256", "url": srv.URL + "/s3/sha256?X-Amz-Signature=x"},
+				},
+			})
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/s3/"):
+			if r.ContentLength < 0 {
+				http.Error(w, "S3 wants a Content-Length", http.StatusLengthRequired)
+				return
+			}
+			b, _ := io.ReadAll(r.Body)
+			f.puts[strings.TrimPrefix(r.URL.Path, "/s3/")] = b
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/activate"):
+			f.activated = strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/devbox-images/"), "/activate")
+			_ = json.NewEncoder(w).Encode(map[string]any{"version": f.activated, "sha256": "x", "pruned": []string{"old-1"}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return f, srv
+}
+
+func writeBuild(t *testing.T, dir, version string, tarball []byte, shaOverride string) string {
+	t.Helper()
+	sum := sha256.Sum256(tarball)
+	sha := hex.EncodeToString(sum[:])
+	artifact := "devbox-" + version + ".tar.zst"
+	if err := os.WriteFile(filepath.Join(dir, artifact), tarball, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	line := sha
+	if shaOverride != "" {
+		line = shaOverride
+	}
+	if err := os.WriteFile(filepath.Join(dir, artifact+".sha256"), []byte(line+"  "+artifact+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	man, _ := json.Marshal(map[string]any{"version": version, "artifact": artifact, "sha256": sha, "compressed_bytes": len(tarball)})
+	p := filepath.Join(dir, "devbox-"+version+".manifest.json")
+	if err := os.WriteFile(p, man, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestDevboxImagePublishUploadsAndActivates(t *testing.T) {
+	t.Parallel()
+	f, srv := newFakeImageServer(t)
+	dir := t.TempDir()
+	env := map[string]string{"HOST_SERVER": srv.URL, "HOST_KEY_FILE": keyFile(t), "HOME": t.TempDir()}
+	getenv := func(k string) string { return env[k] }
+	man := writeBuild(t, dir, "ubuntu-26.04-20261204-0123456789ab", []byte("rootfs bytes"), "")
+
+	var out, errb bytes.Buffer
+	if code := DevboxImageCLI(context.Background(), []string{"publish", man}, getenv, &out, &errb, srv.Client()); code != 0 {
+		t.Fatalf("publish exit %d: %s", code, errb.String())
+	}
+	if f.auth != "Bearer ibk_test" {
+		t.Errorf("auth = %q", f.auth)
+	}
+	if string(f.puts["artifact"]) != "rootfs bytes" || !strings.Contains(string(f.puts["sha256"]), "devbox-ubuntu-26.04") ||
+		!strings.Contains(string(f.puts["manifest"]), `"compressed_bytes"`) {
+		t.Errorf("uploads = %q", f.puts)
+	}
+	// the .sha256 goes last: its object means the upload finished
+	var order []string
+	for _, c := range f.calls {
+		if strings.HasPrefix(c, "PUT ") {
+			order = append(order, strings.TrimPrefix(c, "PUT /s3/"))
+		}
+	}
+	if strings.Join(order, ",") != "artifact,manifest,sha256" {
+		t.Errorf("upload order = %v", order)
+	}
+	if f.activated != "ubuntu-26.04-20261204-0123456789ab" {
+		t.Errorf("activated = %q", f.activated)
+	}
+	if !strings.Contains(out.String(), "active") || !strings.Contains(out.String(), "old-1") {
+		t.Errorf("stdout = %q", out.String())
+	}
+
+	// --no-activate uploads only; activate <version> is the rollback.
+	f2, srv2 := newFakeImageServer(t)
+	env["HOST_SERVER"] = srv2.URL
+	out.Reset()
+	if code := DevboxImageCLI(context.Background(), []string{"publish", "--no-activate", man}, getenv, &out, &errb, srv2.Client()); code != 0 {
+		t.Fatalf("publish --no-activate exit %d: %s", code, errb.String())
+	}
+	if f2.activated != "" {
+		t.Errorf("--no-activate activated %q", f2.activated)
+	}
+	if code := DevboxImageCLI(context.Background(), []string{"activate", "ubuntu-26.04-20261202-aaaaaaaaaaaa"}, getenv, &out, &errb, srv2.Client()); code != 0 {
+		t.Fatalf("activate exit %d: %s", code, errb.String())
+	}
+	if f2.activated != "ubuntu-26.04-20261202-aaaaaaaaaaaa" {
+		t.Errorf("rollback activated %q", f2.activated)
+	}
+}
+
+func TestDevboxImagePublishRefusesAMismatchedBuild(t *testing.T) {
+	t.Parallel()
+	f, srv := newFakeImageServer(t)
+	dir := t.TempDir()
+	env := map[string]string{"HOST_SERVER": srv.URL, "HOST_KEY_FILE": keyFile(t), "HOME": t.TempDir()}
+	man := writeBuild(t, dir, "ubuntu-26.04-20261204-0123456789ab", []byte("rootfs bytes"), strings.Repeat("0", 64))
+	var out, errb bytes.Buffer
+	if code := DevboxImageCLI(context.Background(), []string{"publish", man}, func(k string) string { return env[k] }, &out, &errb, srv.Client()); code == 0 {
+		t.Fatal("published a build whose .sha256 does not match")
+	}
+	if len(f.calls) != 0 {
+		t.Errorf("server calls for a bad build: %v", f.calls)
+	}
+	if !strings.Contains(errb.String(), "sha256") {
+		t.Errorf("stderr = %q", errb.String())
+	}
+}
+
+func keyFile(t *testing.T) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "host.key")
+	if err := os.WriteFile(p, []byte("ibk_test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}

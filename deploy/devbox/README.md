@@ -14,6 +14,8 @@ the wipe from here (`scripts.go`), so a box always runs the scripts these tests 
 | `image/build` | Builds the image and writes the artifact, its `.sha256` and its manifest |
 | `image/repack.py` | Turns `docker export` into a deterministic tarball |
 | `image/scan-secrets` | Fails the build if the rootfs carries a key, token or login |
+| `refreshversions/` | Moves every pin in a copy of `versions.env` to releases at least a day old |
+| `rebuild`, `systemd/` | Refresh, build, smoke-test and publish; the builder's every-two-or-three-days timer |
 | `install/devbox-install` | The Rescue installer (LUKS2 over NVMe RAID0, dropbear unlock) |
 | `wipe/devbox-wipe` | Header destruction, disk wipe and verification, with a JSON result |
 | `upload` | Puts an artifact in S3-compatible object storage |
@@ -22,7 +24,7 @@ the wipe from here (`scripts.go`), so a box always runs the scripts these tests 
 | `vm/` | The QEMU/KVM dry run of install, encrypted boot, unlock and wipe |
 | `devbox_test.go` | Unit tests for the scripts (part of the repository's `make test`) |
 
-`make -C deploy/devbox image|bucket|upload|dryrun|test|lint` runs each step.
+`make -C deploy/devbox image|rebuild|refresh-versions|bucket|upload|dryrun|test|lint` runs each step.
 
 ## The image
 
@@ -120,6 +122,56 @@ there (`FORCE=1` replaces it), and puts the tarball, then the manifest, then the
 from the environment only and reach curl on stdin, never as arguments. `DRY_RUN=1` prints the plan.
 It signs with curl's SigV4 in a single PUT, so an artifact must be under 5 GiB.
 
+## Rebuilding the image
+
+The image goes stale: the box's Paseo, agent CLIs and packages fall behind the primary agent
+host's, and a box whose Paseo lists a different model catalog refuses hires the rest of the fleet
+takes (Paseo before 0.17 lists Antigravity models only as flat `gemini-4-neon-medium`; hires that
+name `gemini-4-neon` with a thinking level then fail with "Model or thinking unavailable"). So a
+permanent host rebuilds it every Monday, Wednesday and Friday (`systemd/devbox-image-rebuild.timer`)
+with `rebuild`:
+
+1. `refreshversions` writes a copy of `versions.env` to `.factory-scratch/devbox/` with every input at
+   its newest release that is at least a day old: the apt snapshot and npm cutoff (that day's
+   midnight), Paseo, Codex, Claude Code's stable channel, Go, Node (same major), Bun, uv, Docker CE,
+   Tailscale and the `ubuntu` base digest, each sha256 from its vendor. A source it cannot read
+   keeps its pin, with a warning. The committed `versions.env` stays the baseline.
+2. `image/build` builds from that copy (`DEVBOX_VERSIONS`); the version ends in `-v<hash of its
+   pins>`, and the manifest records every version.
+3. The built image must run `paseo`, `codex` and `claude` at the pinned versions, with Paseo at
+   least `MinDevboxPaseoVersion` (`internal/hostclient/paseoversion.go`).
+4. `intelligence devbox-image publish <manifest>` publishes it through the image catalog (below).
+
+To set up a builder: the host must be enrolled (`~/.config/intelligence/host.env` and `host.key`),
+have Docker, Go, git, python3, zstd, `agy` and `pdw`, and be named in the server's
+`DEVBOXES_IMAGE_PUBLISHERS`. Clone the repository to `~/.local/share/intelligence-devbox-image`, put
+the host's `PATH` (and any `DEVBOX_MIRRORS`, `DEVBOX_AGY`, `DEVBOX_PDW`) in
+`~/.config/intelligence/devbox-image-rebuild.env`, install the two units from `systemd/` as user
+units, enable the timer and enable lingering. `systemctl --user start devbox-image-rebuild` runs one
+now; `journalctl --user -u devbox-image-rebuild` has its log.
+
+## The image catalog
+
+`devbox_images` (readable with `/api/sql`) holds every published build and which one is active;
+new boxes install the active image, and `DEVBOXES_IMAGE_KEY`/`DEVBOXES_IMAGE_SHA256` only while none
+is. Publishing never moves the pointer before the upload checks out:
+
+- `POST /api/devbox-images` (the build's `manifest.json` as the body) records the build as
+  `uploading` and answers presigned PUT URLs (2 hours) for the tarball, the manifest and the
+  `.sha256`, so the builder never holds the object storage keys. A version that is or was active is
+  never overwritten (409).
+- `POST /api/devbox-images/{version}/activate` checks the bucket (the tarball's size is the
+  manifest's, the `.sha256` object names the manifest's hash), then, in one transaction, retires
+  the active image and activates this one. A retired image activates again as a rollback
+  (`intelligence devbox-image activate <version>`).
+- Then it prunes: retired images beyond the newest `DEVBOXES_IMAGE_KEEP` (default 2), retired at
+  least 3 hours ago (past a presigned image URL's hour and a whole Create), and builds registered a
+  day ago and never activated, lose their objects (`.sha256` first) and become `pruned`.
+
+Both routes take only a host key, and only from a permanent (not ephemeral) host named in
+`DEVBOXES_IMAGE_PUBLISHERS` (comma-separated; empty: nobody may publish), so a devbox can never pick
+the image boxes install.
+
 ## Installing from Rescue
 
 Run as root in Hetzner Rescue (the provider copies the script over SSH):
@@ -201,7 +253,8 @@ account. It is tested against a fake Robot webservice and a fake box (`internal/
 it has never placed a real order. `RobotProviderFromEnv` reads its settings, the credentials only
 from the environment (`DEVBOXES_ROBOT_USER`, `DEVBOXES_ROBOT_PASSWORD`, `DEVBOXES_S3_ENDPOINT`,
 `DEVBOXES_S3_BUCKET`, `DEVBOXES_S3_ACCESS_KEY_ID`, `DEVBOXES_S3_SECRET_ACCESS_KEY`,
-`DEVBOXES_IMAGE_KEY`, `DEVBOXES_IMAGE_SHA256`, `DEVBOXES_SERVER_URL` (default `PUBLIC_URL`) and
+`DEVBOXES_IMAGE_KEY` and `DEVBOXES_IMAGE_SHA256` (both or neither: the image while the catalog has
+none active), `DEVBOXES_IMAGE_PUBLISHERS`, `DEVBOXES_IMAGE_KEEP`, `DEVBOXES_SERVER_URL` (default `PUBLIC_URL`) and
 `DEVBOXES_TAILSCALE_AUTH_KEY`; the function's comment lists the rest).
 
 - **Enrollment** (`internal/devbox/enroll.go`) is the overlay every box gets. `Provision` mints the
@@ -236,7 +289,12 @@ from the environment (`DEVBOXES_ROBOT_USER`, `DEVBOXES_ROBOT_PASSWORD`, `DEVBOXE
   to `verifying` (hidden from host pickers and workflow admission) until all four checks pass:
   Paseo connected, required providers (`claude`, `antigravity` including `gemini-4-neon`) available,
   requested repositories cloned and reported in `host_repositories`, and git credentials able to
-  fetch and push. Set `DEVBOXES_GITHUB_TOKEN` (delivered to RAM tmpfs via `/api/broker/leases/sync`
+  fetch and push. The model checks catch catalog drift rather than hide it: `gemini-4-neon` must be
+  listed under exactly that ID with its thinking levels (the flat `gemini-4-neon-high` of Paseo
+  before 0.17 does not count), the box's Paseo must be at least `MinDevboxPaseoVersion` (0.17.0),
+  and every (provider, model, thinking) an enabled model group member names for `claude` or
+  `antigravity` that a permanent host of the account offers must be on the box too, the same test
+  hire eligibility applies; `last_error` names each missing pair. Set `DEVBOXES_GITHUB_TOKEN` (delivered to RAM tmpfs via `/api/broker/leases/sync`
   only for active ephemeral devboxes), plus optional `DEVBOXES_GIT_USER_NAME` and
   `DEVBOXES_GIT_USER_EMAIL`. Repositories can be chosen at proposal/approval time (defaulting to
   queued runs and pending run proposals) or added on a running box via `POST /api/devboxes/{id}/repos`,

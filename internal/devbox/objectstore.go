@@ -1,19 +1,23 @@
 package devbox
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"strings"
 	"time"
 )
 
 // ObjectStore is a private bucket in S3-compatible object storage (Hetzner Object Storage on the
-// devboxes account) that holds the devbox image. It only presigns: a box in Rescue fetches the
-// image with a short-lived URL, so the keys never leave Intelligence.
+// devboxes account) that holds the devbox image. It presigns: a box in Rescue fetches the image,
+// and the image builder uploads one, with short-lived URLs, so the keys never leave Intelligence.
+// Intelligence itself checks (Head, GetSmall) and prunes (Delete) images the same way.
 type ObjectStore struct {
 	Endpoint        string // https://<location>.your-objectstorage.com
 	Region          string // SigV4 region; default the endpoint's first label (fsn1)
@@ -22,6 +26,7 @@ type ObjectStore struct {
 	SecretAccessKey string
 	VirtualHosted   bool // https://<bucket>.<endpoint host>/<key>; default path style, as deploy/devbox/upload
 	Now             func() time.Time
+	HTTP            *http.Client // for Head, GetSmall and Delete; default a client with a 60 s timeout
 }
 
 // MaxPresignTTL: S3 rejects a SigV4 query-string signature valid for longer than 7 days.
@@ -30,6 +35,18 @@ const MaxPresignTTL = 7 * 24 * time.Hour
 // PresignGet returns a GET URL for key valid for ttl (SigV4 query-string authentication,
 // UNSIGNED-PAYLOAD, signed header host only).
 func (s ObjectStore) PresignGet(key string, ttl time.Duration) (string, error) {
+	return s.Presign(http.MethodGet, key, ttl)
+}
+
+// PresignPut returns a PUT URL for key valid for ttl: the holder can write that one object (a
+// single PUT, so under 5 GiB) and nothing else.
+func (s ObjectStore) PresignPut(key string, ttl time.Duration) (string, error) {
+	return s.Presign(http.MethodPut, key, ttl)
+}
+
+// Presign returns a URL for method on key valid for ttl (SigV4 query-string authentication,
+// UNSIGNED-PAYLOAD, signed header host only).
+func (s ObjectStore) Presign(method, key string, ttl time.Duration) (string, error) {
 	if ttl <= 0 || ttl > MaxPresignTTL {
 		return "", fmt.Errorf("presign lifetime %s is outside (0, 7 days]", ttl)
 	}
@@ -70,7 +87,7 @@ func (s ObjectStore) PresignGet(key string, ttl time.Duration) (string, error) {
 		"X-Amz-SignedHeaders=host",
 	}
 	query := strings.Join(q, "&") // already in byte order
-	canonical := strings.Join([]string{"GET", path, query, "host:" + host + "\n", "host", "UNSIGNED-PAYLOAD"}, "\n")
+	canonical := strings.Join([]string{method, path, query, "host:" + host + "\n", "host", "UNSIGNED-PAYLOAD"}, "\n")
 	sum := sha256.Sum256([]byte(canonical))
 	toSign := "AWS4-HMAC-SHA256\n" + amzDate + "\n" + scope + "\n" + hex.EncodeToString(sum[:])
 
@@ -109,4 +126,77 @@ func s3EscapePath(key string) string {
 		parts[i] = s3Escape(p)
 	}
 	return strings.Join(parts, "/")
+}
+
+func (s ObjectStore) client() *http.Client {
+	if s.HTTP != nil {
+		return s.HTTP
+	}
+	return &http.Client{Timeout: 60 * time.Second}
+}
+
+func (s ObjectStore) do(ctx context.Context, method, key string) (*http.Response, error) {
+	u, err := s.Presign(method, key, 15*time.Minute)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	res, err := s.client().Do(req)
+	if err != nil {
+		// The error names the presigned URL; keep only the method and key.
+		return nil, fmt.Errorf("%s %s: request failed", method, key)
+	}
+	return res, nil
+}
+
+// Head returns the size of the object at key, and false (no error) when there is none.
+func (s ObjectStore) Head(ctx context.Context, key string) (int64, bool, error) {
+	res, err := s.do(ctx, http.MethodHead, key)
+	if err != nil {
+		return 0, false, err
+	}
+	_ = res.Body.Close()
+	switch {
+	case res.StatusCode == http.StatusNotFound:
+		return 0, false, nil
+	case res.StatusCode/100 != 2:
+		return 0, false, fmt.Errorf("HEAD %s: %s", key, res.Status)
+	}
+	return res.ContentLength, true, nil
+}
+
+// GetSmall returns the object at key, refusing one larger than max bytes.
+func (s ObjectStore) GetSmall(ctx context.Context, key string, max int64) ([]byte, error) {
+	res, err := s.do(ctx, http.MethodGet, key)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode/100 != 2 {
+		return nil, fmt.Errorf("GET %s: %s", key, res.Status)
+	}
+	b, err := io.ReadAll(io.LimitReader(res.Body, max+1))
+	if err != nil {
+		return nil, fmt.Errorf("GET %s: %w", key, err)
+	}
+	if int64(len(b)) > max {
+		return nil, fmt.Errorf("GET %s: larger than %d bytes", key, max)
+	}
+	return b, nil
+}
+
+// Delete removes the object at key; one that is not there counts as deleted.
+func (s ObjectStore) Delete(ctx context.Context, key string) error {
+	res, err := s.do(ctx, http.MethodDelete, key)
+	if err != nil {
+		return err
+	}
+	_ = res.Body.Close()
+	if res.StatusCode/100 != 2 && res.StatusCode != http.StatusNotFound {
+		return fmt.Errorf("DELETE %s: %s", key, res.Status)
+	}
+	return nil
 }

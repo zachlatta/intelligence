@@ -1123,6 +1123,17 @@ func TestRobotProviderFromEnv(t *testing.T) {
 		t.Errorf("defaults = %+v", p)
 	}
 
+	// The image may come from the catalog (devbox_images) alone: both image settings may be
+	// left out, but not just one.
+	noImage := map[string]string{}
+	for k, v := range env {
+		noImage[k] = v
+	}
+	delete(noImage, "DEVBOXES_IMAGE_KEY")
+	delete(noImage, "DEVBOXES_IMAGE_SHA256")
+	if _, err := devbox.RobotProviderFromEnv(func(k string) string { return noImage[k] }, newFakeBox(t)); err != nil {
+		t.Errorf("without an env image (the catalog's active one): %v", err)
+	}
 	for _, missing := range []string{"DEVBOXES_ROBOT_USER", "DEVBOXES_ROBOT_PASSWORD", "DEVBOXES_S3_SECRET_ACCESS_KEY", "DEVBOXES_IMAGE_SHA256"} {
 		m := map[string]string{}
 		for k, v := range env {
@@ -1251,5 +1262,67 @@ func TestRobotCreateNamesAnUndeliveredOrder(t *testing.T) {
 	}
 	if robot.keyCount() != 0 {
 		t.Errorf("the temporary Robot key was left behind")
+	}
+}
+
+// TestRobotCreateInstallsTheCatalogsActiveImage: with ActiveImage set (the devbox_images
+// catalog), Create installs the active image, not the env one; with none active it falls back to
+// the env image, and with neither it fails before ordering anything.
+func TestRobotCreateInstallsTheCatalogsActiveImage(t *testing.T) {
+	t.Parallel()
+	const activeSHA = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	for _, tc := range []struct {
+		name     string
+		active   bool
+		envImage bool
+		wantSHA  string
+		wantPath string
+	}{
+		{"active wins", true, true, activeSHA, "/devboxes-test/devbox/devbox-ubuntu-26.04-20261204-0123456789ab.tar.zst"},
+		{"env fallback", false, true, imageSHA, "/devboxes-test/devbox/devbox-ubuntu-26.04-20261128-abcdef123456.tar.zst"},
+		{"neither", false, false, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			box := newFakeBox(t)
+			robot := newFakeRobot(t, box, standardListings()...)
+			p := newRobotProvider(t, robot, box)
+			if !tc.envImage {
+				p.Image.Key, p.Image.SHA256 = "", ""
+			}
+			p.ActiveImage = func(context.Context) (string, string, bool, error) {
+				if !tc.active {
+					return "", "", false, nil
+				}
+				return "devbox/devbox-ubuntu-26.04-20261204-0123456789ab.tar.zst", activeSHA, true, nil
+			}
+			spec, err := p.Quote(context.Background(), 48, 8, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			robot.with(func() { robot.reqs = nil })
+			_, err = p.Create(context.Background(), devbox.CreateReq{DevboxID: "11111111-2222-3333-4444-555555555555",
+				HostName: "devbox-20261204-c0ffee", Spec: spec, HardExpiresAt: testNow.Add(8 * time.Hour), SpendCapUSD: 2.50})
+			if tc.wantSHA == "" {
+				if err == nil || !strings.Contains(err.Error(), "image") {
+					t.Fatalf("Create with no image = %v, want an image error", err)
+				}
+				if len(robot.calls()) != 0 {
+					t.Errorf("robot calls with no image: %v", robot.calls())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			args := shellWords(box.installCmd)
+			if got := flagValue(args, "--image-sha256"); got != tc.wantSHA {
+				t.Errorf("--image-sha256 = %s, want %s", got, tc.wantSHA)
+			}
+			img, err := url.Parse(flagValue(args, "--image-url"))
+			if err != nil || img.Path != tc.wantPath {
+				t.Errorf("image url path = %v (%v), want %s", img, err, tc.wantPath)
+			}
+		})
 	}
 }

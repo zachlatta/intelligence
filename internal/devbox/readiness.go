@@ -241,12 +241,12 @@ func (r *Reconciler) processVerifications(ctx context.Context, now time.Time) er
 func (r *Reconciler) verifyOne(ctx context.Context, v verifyRow, now time.Time) error {
 	// Only act while the host has an online, connected stream.
 	var connected bool
-	var hostSSHKey, hostSSHFP string
+	var hostSSHKey, hostSSHFP, paseoVersion string
 	var providersRaw []byte
 	err := r.DB.QueryRow(ctx, `SELECT stream_id IS NOT NULL AND connected AND last_seen > $2,
-		ssh_host_key, ssh_fingerprint, providers
+		ssh_host_key, ssh_fingerprint, providers, paseo_version
 		FROM hosts WHERE name = $1`, v.hostName, now.Add(-time.Minute)).
-		Scan(&connected, &hostSSHKey, &hostSSHFP, &providersRaw)
+		Scan(&connected, &hostSSHKey, &hostSSHFP, &providersRaw, &paseoVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -349,8 +349,15 @@ func (r *Reconciler) verifyOne(ctx context.Context, v verifyRow, now time.Time) 
 				Summary:   "readiness: " + why,
 			}
 		}
-		// Apply server-side checks (hosts.providers + host_repositories + online).
-		rep = applyServerReadinessChecks(rep, connected, providersRaw, v.repos, reportedDirs, now)
+		// Apply server-side checks (hosts.providers + host_repositories + online + catalog drift).
+		drift, err := r.modelCatalogDrift(ctx, v.accountID, v.hostName, hostclient.DefaultDevboxProviders)
+		if err != nil {
+			return err
+		}
+		rep = applyServerReadinessChecks(rep, serverReadiness{
+			connected: connected, paseoVersion: paseoVersion, providersRaw: providersRaw,
+			wantRepos: v.repos, reportedDirs: reportedDirs, drift: drift,
+		}, now)
 		return r.recordReadiness(ctx, v.id, rep, cmd.ID, true, now)
 	}
 
@@ -576,10 +583,66 @@ func (r *Reconciler) latestDevboxCommand(ctx context.Context, hostName, kind str
 	return c, true, nil
 }
 
+// modelCatalogDrift lists the (provider, model, thinking) pairs, among providers, that an enabled
+// model group member of the account names and a permanent (non-ephemeral, unarchived) host of the
+// account offers, but hostName does not. It is the same test eligibility applies ("Model or
+// thinking unavailable"), so a box with drift would refuse hires the rest of the fleet takes.
+// Each pair reads "provider model (thinking)", or "provider model" without a thinking level.
+func (r *Reconciler) modelCatalogDrift(ctx context.Context, accountID int64, hostName string, providers []string) ([]string, error) {
+	rows, err := r.DB.Query(ctx, `WITH wanted AS (
+			SELECT DISTINCT m.provider, m.model, m.thinking
+			FROM model_group_members m
+			WHERE m.account_id = $1 AND m.enabled AND m.provider = ANY($3)
+		)
+		SELECT w.provider, w.model, w.thinking FROM wanted w
+		WHERE EXISTS (
+				SELECT 1 FROM provider_models p
+				JOIN hosts h ON h.name = p.host
+				JOIN host_keys k ON k.host = h.name
+				WHERE k.account_id = $1 AND NOT h.ephemeral AND h.archived_at IS NULL AND h.name <> $2
+				  AND p.provider = w.provider AND p.id = w.model
+				  AND ((cardinality(p.thinking) = 0 AND w.thinking = '') OR w.thinking = ANY(p.thinking)))
+		  AND NOT EXISTS (
+				SELECT 1 FROM provider_models p
+				WHERE p.host = $2 AND p.provider = w.provider AND p.id = w.model
+				  AND ((cardinality(p.thinking) = 0 AND w.thinking = '') OR w.thinking = ANY(p.thinking)))
+		ORDER BY 1, 2, 3`, accountID, hostName, providers)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var provider, model, thinking string
+		if err := rows.Scan(&provider, &model, &thinking); err != nil {
+			return nil, err
+		}
+		pair := provider + " " + model
+		if thinking != "" {
+			pair += " (" + thinking + ")"
+		}
+		out = append(out, pair)
+	}
+	return out, rows.Err()
+}
+
+// serverReadiness is what Intelligence's own database says about a box, for
+// applyServerReadinessChecks.
+type serverReadiness struct {
+	connected    bool
+	paseoVersion string // hosts.paseo_version; empty when not reported yet
+	providersRaw []byte
+	wantRepos    []RepoSpec
+	reportedDirs []string
+	drift        []string // modelCatalogDrift
+}
+
 // applyServerReadinessChecks cross-checks the host's ReadinessReport against what Intelligence's
-// own database currently sees in hosts.connected, hosts.providers, and host_repositories so a box
-// never becomes ready until workflow routing can actually use it.
-func applyServerReadinessChecks(rep hostclient.ReadinessReport, connected bool, providersRaw []byte, wantRepos []RepoSpec, reportedDirs []string, now time.Time) hostclient.ReadinessReport {
+// own database currently sees in hosts.connected, hosts.paseo_version, hosts.providers,
+// host_repositories and the fleet's model catalog, so a box never becomes ready until workflow
+// routing can actually use it.
+func applyServerReadinessChecks(rep hostclient.ReadinessReport, s serverReadiness, now time.Time) hostclient.ReadinessReport {
+	connected, providersRaw, wantRepos, reportedDirs := s.connected, s.providersRaw, s.wantRepos, s.reportedDirs
 	if rep.CheckedAt.IsZero() {
 		rep.CheckedAt = now
 	}
@@ -601,6 +664,10 @@ func applyServerReadinessChecks(rep hostclient.ReadinessReport, connected bool, 
 	if !connected {
 		setErr("paseo", "host stream is offline or Paseo is disconnected")
 	}
+	if s.paseoVersion != "" && !hostclient.PaseoVersionAtLeast(s.paseoVersion, hostclient.MinDevboxPaseoVersion) {
+		setErr("paseo", fmt.Sprintf("paseo %s is older than the devbox minimum %s (rebuild the devbox image)",
+			s.paseoVersion, hostclient.MinDevboxPaseoVersion))
+	}
 
 	// Verify hosts.providers in Postgres reports claude and antigravity (with gemini-4-neon).
 	var provs []hostclient.Provider
@@ -615,16 +682,22 @@ func applyServerReadinessChecks(rep hostclient.ReadinessReport, connected bool, 
 	if p, ok := provByName["antigravity"]; !ok || !p.Available {
 		setErr("providers", "antigravity is not reported available on host")
 	} else {
+		// Exactly gemini-4-neon with its thinking levels: a daemon that lists only the flat
+		// per-level models (gemini-4-neon-high, Paseo before 0.17) refuses hires that name the
+		// model and a level, so a prefix match would hide the drift.
 		hasNeon := false
 		for _, m := range p.Models {
-			if m.ID == "gemini-4-neon" || strings.HasPrefix(m.ID, "gemini-4-neon-") {
+			if m.ID == "gemini-4-neon" && len(m.Thinking) > 0 {
 				hasNeon = true
 				break
 			}
 		}
 		if !hasNeon {
-			setErr("providers", "antigravity model gemini-4-neon is not reported on host")
+			setErr("providers", "antigravity model gemini-4-neon with thinking levels is not reported on host")
 		}
+	}
+	if len(s.drift) > 0 {
+		setErr("providers", "model catalog drift: offered on the fleet's permanent hosts but not here: "+strings.Join(s.drift, ", "))
 	}
 
 	// Verify host_repositories in Postgres reports every requested repo (and at least one repo).

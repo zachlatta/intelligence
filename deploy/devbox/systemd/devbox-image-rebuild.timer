@@ -1,0 +1,11 @@
+# Every Monday, Wednesday and Friday: a fresh devbox image every two or three days.
+[Unit]
+Description=Rebuild the devbox image every two or three days
+
+[Timer]
+OnCalendar=Mon,Wed,Fri *-*-* 07:00:00 UTC
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

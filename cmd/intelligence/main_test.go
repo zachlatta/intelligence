@@ -585,6 +585,13 @@ func TestServerConfigDevboxAutoscaling(t *testing.T) {
 	if c.DevboxReconciler == nil || c.DevboxDetector == nil {
 		t.Fatalf("expected Reconciler and Detector, got rec=%v det=%v", c.DevboxReconciler, c.DevboxDetector)
 	}
+	// the image catalog: the provider installs its active image; nobody may publish by default
+	if robot.ActiveImage == nil || c.DevboxReconciler.Images == nil || c.DevboxReconciler.Images.MayPublish("host-1") {
+		t.Fatalf("image catalog not wired: ActiveImage %v, Images %+v", robot.ActiveImage != nil, c.DevboxReconciler.Images)
+	}
+	if c.DevboxReconciler.Images.Store.Bucket != "devbox-images" || c.DevboxReconciler.Images.Keep != devbox.DefaultImageKeep {
+		t.Errorf("image catalog store/keep = %+v", c.DevboxReconciler.Images)
+	}
 	if c.DevboxDetector.Reconciler != c.DevboxReconciler {
 		t.Error("Detector.Reconciler does not point to Reconciler")
 	}
@@ -612,6 +619,8 @@ func TestServerConfigDevboxAutoscaling(t *testing.T) {
 	full["DEVBOXES_MONTHLY_BUDGET_USD"] = "75.00"
 	full["DEVBOXES_PRIMARY_HOSTS"] = "host-1, host-2"
 	full["DEVBOXES_NAME_PREFIX"] = "zrl-devbox"
+	full["DEVBOXES_IMAGE_PUBLISHERS"] = "builder-1, builder-2"
+	full["DEVBOXES_IMAGE_KEEP"] = "4"
 	c, err = serverConfig(env(full))
 	if err != nil {
 		t.Fatalf("override devbox serverConfig: %v", err)
@@ -624,6 +633,9 @@ func TestServerConfigDevboxAutoscaling(t *testing.T) {
 	if c.DevboxReconciler.IdleTimeout != 90*time.Minute || c.DevboxReconciler.HardLifetime != 6*time.Hour ||
 		c.DevboxReconciler.BoxSpendCapUSD != 3.00 || c.DevboxReconciler.MonthlyBudgetUSD != 75.00 {
 		t.Errorf("reconciler overrides not applied: %+v", c.DevboxReconciler)
+	}
+	if imgs := c.DevboxReconciler.Images; !imgs.MayPublish("builder-2") || imgs.MayPublish("host-1") || imgs.Keep != 4 {
+		t.Errorf("DEVBOXES_IMAGE_PUBLISHERS/KEEP not applied: %+v", imgs)
 	}
 	// One prefix names the boxes and scopes the shared-account sweep.
 	prov, ok := c.DevboxReconciler.Providers["hetzner_auction"].(*devbox.RobotProvider)
