@@ -261,3 +261,60 @@ func TestCreateAgentPassesTheLoginsDir(t *testing.T) {
 		t.Fatal("started an agent on a leased login with no lease file")
 	}
 }
+
+// A PDW token in the bundle lands in RAM and ~/.config/pdw/config.json points at it, so the pdw
+// CLI (and every agent) is signed in; a host with its own pdw login keeps it.
+func TestLeaseSyncLinksPDWConfig(t *testing.T) {
+	t.Parallel()
+	dir := devboxsecrets.Dir{Path: t.TempDir()}
+	home := t.TempDir()
+	bundle := LeaseBundle{PDW: &devboxsecrets.PDWCredentials{BaseURL: "https://pdw.example.com", ClientName: "box", Token: "pdw_t_s", TokenID: "t"}}
+	s := &LeaseSync{Dir: dir, FetchBundle: func(context.Context) (LeaseBundle, error) { return bundle, nil }, PDWHome: home, Logf: t.Logf}
+	if err := s.SyncOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(home, ".config", "pdw", "config.json")
+	if target, err := os.Readlink(link); err != nil || target != dir.PDWConfigPath() {
+		t.Fatalf("config.json -> %q, %v", target, err)
+	}
+	if b, err := os.ReadFile(link); err != nil || !strings.Contains(string(b), "pdw_t_s") {
+		t.Fatalf("through the link: %s %v", b, err)
+	}
+	// again: nothing to do
+	if err := s.SyncOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// a host's own login (a regular file) is never replaced
+	own := t.TempDir()
+	ownCfg := filepath.Join(own, ".config", "pdw", "config.json")
+	if err := os.MkdirAll(filepath.Dir(ownCfg), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ownCfg, []byte(`{"token":"own"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.PDWHome = own
+	if err := s.SyncOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(ownCfg); string(b) != `{"token":"own"}` {
+		t.Fatalf("the host's own login was replaced: %s", b)
+	}
+}
+
+func TestFetchLeaseBundleReadsPDW(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"leases": []any{},
+			"pdw": map[string]any{"baseUrl": "https://pdw.example.com", "clientName": "box", "token": "pdw_t_s", "tokenId": "t", "expiresAt": "2026-12-05T01:00:00Z"}})
+	}))
+	defer srv.Close()
+	keyFile := filepath.Join(t.TempDir(), "host.key")
+	if err := os.WriteFile(keyFile, []byte("hk_test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b, err := FetchLeaseBundle(srv.Client(), srv.URL, &Keys{File: keyFile, Server: srv.URL, Host: "devbox-1"})(t.Context())
+	if err != nil || b.PDW == nil || b.PDW.Token != "pdw_t_s" || b.PDW.ClientName != "box" || b.PDW.ExpiresAt.IsZero() {
+		t.Fatalf("bundle %+v %v", b.PDW, err)
+	}
+}

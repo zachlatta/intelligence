@@ -454,7 +454,7 @@ func (w *Watcher) Snapshot() PaseoStatus {
 		Workspaces: []Workspace{}, Agents: []Agent{}}
 	for _, p := range w.status.Providers {
 		pr := withCatalog(Provider{Name: p.Provider, Available: p.Available, Error: p.Error}, w.catalog[p.Provider])
-		pr.Models = withFlatModels(pr.Name, pr.Models)
+		pr.Models = withFlatModels(pr.Name, withBaseModels(pr.Name, pr.Models))
 		s.Providers = append(s.Providers, pr)
 	}
 	s.Projects = append(s.Projects, w.projects...)

@@ -242,6 +242,11 @@ from the environment (`DEVBOXES_ROBOT_USER`, `DEVBOXES_ROBOT_PASSWORD`, `DEVBOXE
   queued runs and pending run proposals) or added on a running box via `POST /api/devboxes/{id}/repos`,
   `/hosts#devboxes`, or `intelligence hosts add-repo <host> <repo> [--dir <path>]` (and re-checked
   with `intelligence hosts verify <host>`).
+- **PDW.** With `DEVBOXES_PDW_ADMIN_TOKEN` set on the server, each box gets its own agent-scope,
+  idle-expiring PDW token in its lease sync, written RAM-only and linked from
+  `~/.config/pdw/config.json`, rotated by the server and revoked at teardown (`internal/pdwtokens`;
+  the README's Subscription broker). Its agents reach PDW (`DEVBOXES_PDW_URL`, else `PDW_URL`)
+  directly: the agent proxy refuses any host that is not a provider's.
 - **SSH trust material.** `devbox-install` reports the box's Ed25519 host public key and SHA256
   fingerprint, which Intelligence stores on `devbox_instances` and distributes to enrolled fleet
   hosts over their stream (written to `~/.config/intelligence/devbox_known_hosts` and a managed

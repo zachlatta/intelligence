@@ -24,6 +24,7 @@ declare module "bun:test" {
     toHaveLength(expected: number): void;
     toBeGreaterThan(expected: number): void;
     toBeGreaterThanOrEqual(expected: number): void;
+    toBeCloseTo(expected: number, numDigits?: number): void;
     toThrow(expected?: RegExp | string): void;
     not: Matchers<T>;
     rejects: {
