@@ -279,8 +279,9 @@ func (r *Recorder) replay(ctx context.Context) error {
 	return werr
 }
 
-// DBStore writes records to gateway_requests, and each login's newest quota headers and status
-// to gateway_login_state, as the database owner.
+// DBStore writes records to gateway_requests, each login's newest quota headers and status to
+// gateway_login_state, and the quota windows those headers report to usage_readings (source
+// gateway), as the database owner.
 type DBStore struct {
 	DB *pgxpool.Pool
 }
@@ -299,6 +300,55 @@ const upsertLoginState = `INSERT INTO gateway_login_state (login_id, account_id,
 		last_headers = CASE WHEN EXCLUDED.last_headers = '{}'::jsonb THEN gateway_login_state.last_headers ELSE EXCLUDED.last_headers END,
 		last_seen_at = EXCLUDED.last_seen_at, updated_at = now()
 	WHERE gateway_login_state.last_seen_at IS NULL OR gateway_login_state.last_seen_at <= EXCLUDED.last_seen_at`
+
+// ensureUsageAccount makes the plan login a reading needs (usage_readings' foreign key), named as
+// hosts name it (the broker login is the email usage names it by). A login hosts already read is
+// left as it is.
+const ensureUsageAccount = `INSERT INTO usage_accounts (provider, account, label, plan, first_seen, last_seen)
+	SELECT l.provider, l.login, l.login, $2, $3, $3 FROM broker_provider_logins l WHERE l.id = $1::uuid
+	ON CONFLICT (provider, account) DO NOTHING`
+
+// recordReading keeps a window's readings as runs, as hosts' readings are (fleet.recordWindow):
+// the same value seen later extends the newest run, a new value (or reset) starts the next, and a
+// reading no newer than the newest run, such as a replayed spooled record, changes nothing.
+const recordReading = `WITH l AS (SELECT provider, login FROM broker_provider_logins WHERE id = $1::uuid),
+	cur AS (
+		SELECT r.provider, r.account, r.window_id, r.first_observed, r.last_observed, r.used_pct, r.resets_at
+		FROM usage_readings r JOIN l ON r.provider = l.provider AND r.account = l.login
+		WHERE r.window_id = $2::text ORDER BY r.first_observed DESC LIMIT 1),
+	ext AS (
+		UPDATE usage_readings r SET last_observed = $6::timestamptz, observations = r.observations + 1,
+			resets_at = $5::timestamptz, window_seconds = coalesce($3::integer, r.window_seconds)
+		FROM cur
+		WHERE r.provider = cur.provider AND r.account = cur.account AND r.window_id = cur.window_id
+			AND r.first_observed = cur.first_observed AND $6::timestamptz > cur.last_observed
+			AND cur.used_pct = $4::double precision
+			AND (cur.resets_at IS NOT DISTINCT FROM $5::timestamptz OR $4::double precision = 0) -- at 0% a moving reset is a window not yet started
+		RETURNING 1)
+	INSERT INTO usage_readings (provider, account, window_id, window_seconds, used_pct, resets_at, first_observed, last_observed, source)
+	SELECT l.provider, l.login, $2::text, $3::integer, $4::double precision, $5::timestamptz, $6::timestamptz, $6::timestamptz, 'gateway' FROM l
+	WHERE NOT EXISTS (SELECT 1 FROM ext) AND NOT EXISTS (SELECT 1 FROM cur WHERE cur.last_observed >= $6::timestamptz)
+	ON CONFLICT DO NOTHING`
+
+type statement struct {
+	sql  string
+	args []any
+}
+
+// loginStatements write a login's newest record: its state, and the quota windows it reports.
+func loginStatements(rec Record) []statement {
+	out := []statement{{upsertLoginState, loginStateArgs(rec)}}
+	windows := quotaWindows(rec.Provider, rec.Quota)
+	if len(windows) == 0 {
+		return out
+	}
+	seen := observedAt(rec)
+	out = append(out, statement{ensureUsageAccount, []any{rec.LoginID, rec.Quota["x-codex-plan-type"], seen}})
+	for _, w := range windows {
+		out = append(out, statement{recordReading, []any{rec.LoginID, w.ID, w.Seconds, w.UsedPct, w.ResetsAt, seen}})
+	}
+	return out
+}
 
 func requestArgs(rec Record) []any {
 	nonNeg := func(n int64) int64 { return max(n, 0) }
@@ -331,11 +381,16 @@ func loginStateArgs(rec Record) []any {
 	if quota == nil {
 		quota = map[string]string{}
 	}
+	return []any{rec.LoginID, rec.AccountID, rec.Status, quota, observedAt(rec)}
+}
+
+// observedAt is when a record's response ended, which is when its quota headers were current.
+func observedAt(rec Record) time.Time {
 	seen := rec.StartedAt
 	if rec.Duration != nil {
 		seen = seen.Add(time.Duration(*rec.Duration) * time.Millisecond)
 	}
-	return []any{rec.LoginID, rec.AccountID, rec.Status, quota, seen}
+	return seen
 }
 
 // refused: the database refuses this row as it is (a constraint), so retrying cannot help.
@@ -351,7 +406,9 @@ func (s *DBStore) Write(ctx context.Context, recs []Record) (int, error) {
 			b.Queue(insertRequest, requestArgs(rec)...)
 		}
 		for _, rec := range latestPerLogin(recs) {
-			b.Queue(upsertLoginState, loginStateArgs(rec)...)
+			for _, st := range loginStatements(rec) {
+				b.Queue(st.sql, st.args...)
+			}
 		}
 		return tx.SendBatch(ctx, b).Close()
 	})
@@ -382,8 +439,10 @@ func (s *DBStore) Write(ctx context.Context, recs []Record) (int, error) {
 			}
 		}
 		for _, rec := range latestPerLogin(recs) {
-			if _, err := each(upsertLoginState, loginStateArgs(rec)); err != nil {
-				return err
+			for _, st := range loginStatements(rec) {
+				if _, err := each(st.sql, st.args); err != nil {
+					return err
+				}
 			}
 		}
 		return nil

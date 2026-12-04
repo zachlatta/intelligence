@@ -16,13 +16,15 @@ import (
 	"github.com/zachlatta/intelligence/internal/gatewayauth"
 )
 
-// Upstream is the broker login a request is served by: its id and its current access token.
+// Upstream is the broker login a request is served by: its id, its current access token, and the
+// provider account it signs in to where the provider wants it named (Codex: the ChatGPT account).
 type Upstream struct {
 	LoginID     string
 	AccessToken string
+	AccountID   string
 }
 
-// String never shows the token, so a logged or printed Upstream is safe.
+// String never shows the token or the account, so a logged or printed Upstream is safe.
 func (u Upstream) String() string   { return "login " + u.LoginID }
 func (u Upstream) GoString() string { return u.String() }
 
@@ -279,6 +281,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		refuseRecorded(http.StatusForbidden, errForbidden, "the gateway does not forward "+r.Method+" "+rest+" to "+prov.Name)
 		return
 	}
+	if r.Header.Get("Upgrade") != "" {
+		// No frame relay yet (T1.8), so nothing could count or check what an upgraded connection
+		// carries. Codex falls back to SSE.
+		refuseRecorded(http.StatusForbidden, errForbidden, "the gateway does not relay WebSockets yet: use HTTP streaming (SSE)")
+		return
+	}
 	up, err := p.Logins.Current(ctx, grant.AccountID, prov.Name)
 	if errors.Is(err, ErrNoLogin) {
 		refuseRecorded(http.StatusServiceUnavailable, errNoLogin, "no subscription login can serve "+prov.Name+" right now")
@@ -296,6 +304,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // errIdle cuts an upstream that went quiet for longer than the idle timeout.
 var errIdle = errors.New("upstream idle")
 
+// errCompleted ends an upstream stream whose final event has come: T0.1 saw Codex streams held
+// open after response.completed, and nothing after it matters to the client.
+var errCompleted = errors.New("upstream stream complete")
+
 // forward streams the request to the provider and the response back.
 func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, prov *Provider, rest string, up Upstream, rec *Record, start time.Time) {
 	ctx, cancel := context.WithCancelCause(r.Context())
@@ -310,6 +322,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, prov *Provider, 
 		in.Body = &countingBody{ReadCloser: r.Body, n: &sent}
 	}
 	var body *meteredBody
+	var completed atomic.Bool
 	// Whatever way the response ends (finished, cut, or ReverseProxy's abort panic on a broken
 	// copy), close the tap and say how it ended.
 	defer func() {
@@ -352,8 +365,11 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, prov *Provider, 
 			rec.Status = resp.StatusCode
 			resp.Header.Del("Set-Cookie")
 			rec.Quota = prov.quota(resp.Header)
-			body = &meteredBody{ReadCloser: resp.Body, timer: timer, idle: idle,
-				tap: newTap(prov.newParser(), resp.Header.Get("Content-Type"), resp.Header.Get("Content-Encoding"))}
+			body = &meteredBody{ReadCloser: resp.Body, timer: timer, idle: idle, completed: &completed,
+				tap: newTap(prov.newParser(), resp.Header.Get("Content-Type"), resp.Header.Get("Content-Encoding"), func() {
+					completed.Store(true)
+					cancel(errCompleted)
+				})}
 			resp.Body = body
 			return nil
 		},
@@ -412,14 +428,16 @@ func (c *countingBody) Read(b []byte) (int, error) {
 }
 
 // meteredBody is the upstream response as the client is sent it: it counts bytes, feeds the
-// usage tap, and holds off the idle cut while bytes keep coming.
+// usage tap, and holds off the idle cut while bytes keep coming. Once the tap has read the
+// stream's final event (completed), the upstream is cut and the client's stream ends cleanly.
 type meteredBody struct {
 	io.ReadCloser
-	timer *time.Timer
-	idle  time.Duration
-	tap   *tap
-	n     int64
-	eof   bool
+	timer     *time.Timer
+	idle      time.Duration
+	tap       *tap
+	completed *atomic.Bool
+	n         int64
+	eof       bool
 }
 
 func (m *meteredBody) Read(b []byte) (int, error) {
@@ -428,6 +446,9 @@ func (m *meteredBody) Read(b []byte) (int, error) {
 		m.timer.Reset(m.idle)
 		m.n += int64(n)
 		m.tap.Write(b[:n])
+	}
+	if err != nil && !errors.Is(err, io.EOF) && m.completed.Load() {
+		err = io.EOF
 	}
 	if errors.Is(err, io.EOF) {
 		m.eof = true
