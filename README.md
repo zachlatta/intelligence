@@ -9,7 +9,7 @@ hosts and everything they report.
 
 ## How it fits together
 
-One binary, thirteen commands:
+One binary, fourteen commands:
 
 - `intelligence` (or `intelligence server`): the web app. It runs in Coolify with a Postgres
   database, reachable only on the tailnet.
@@ -32,6 +32,10 @@ One binary, thirteen commands:
   API gateway, its own Coolify resource from the same image (Deploy, below): `/healthz`, the
   Anthropic and OpenAI (Codex) reverse proxies at `/anthropic/*` and `/openai/*` (Agent API gateway,
   below), and a drain on SIGTERM.
+- `intelligence secret-broker [-socket path]` and `intelligence secret-broker put-root -account N
+  -name NAME`: the secret broker (V2), its own process and container beside the server (Secret
+  broker (V2), below; deploy/secret-broker). It reads the Vaultwarden broker account and hands
+  catalog secrets to runs by policy, over a local Unix socket only.
 - `intelligence workflow`: what a workflow run's agents run on their host to move the run
   (Workflows, below). It reaches the server with the host's key.
 - `intelligence grimm ctl|bus`: what a Grimm session's manager and workers run on their host to hire,
@@ -370,6 +374,84 @@ session on the `paseo` runtime is refused, and only the routes below write them.
   in milliseconds; while not listening it reads the database every time.
 - Tokens never reach a log, an error or a table: `runcreds.Secret` prints as `irt_…`, and agent
   text, `make preflight` and the repository scan refuse `irt_` and `igt_` tokens.
+
+### Secret broker (V2)
+
+`intelligence secret-broker` (`internal/secretbroker`) is the one process that holds the upstream
+roots for run secrets: the dedicated Vaultwarden broker account now, a GitHub App key and a PDW
+issuer token later. Nothing calls it yet: V2 admission, the container socket and the gateway's
+secret routes will (`secretbroker.Client`). It is kept apart from the server three ways:
+
+- **Its own database role.** The migration makes the group role `intelligence_secret_broker`; with
+  `SECRET_BROKER_DATABASE_URL` set, the server creates or updates that URL's login role as a member
+  of it (`db.EnsureSecretBrokerRole`), and the broker connects with the same URL as
+  `BROKER_DATABASE_URL`. The role reads the catalog, grants, requests, approvals, run credentials
+  and a few columns of `workflow_runs` and `grimm_sessions`, and writes only `derived_credentials`
+  (never a gateway token) and `secret_*` tables, column by column: it can ask for an approval and
+  mark one used, never decide one, and it cannot write `secret_grants` or `secret_catalog` at all.
+  The broker refuses to start as any other role (`db.CheckSecretBrokerRole`: a superuser, a role
+  that can create roles or bypass row-level security, or one that can write any other table).
+- **Its own key.** `BROKER_SEALING_KEY` seals its upstream roots (`secret_broker_roots`, bound to
+  account and name; `put-root` reads one on stdin). It refuses to start with
+  `INTELLIGENCE_SECRETS_KEY` in its environment, so neither process holds the other's key.
+- **A Unix socket only.** It listens on `BROKER_SOCKET` (default
+  `/run/intelligence-secret-broker/broker.sock`, mode 0660), shared with the server and the
+  gateway, and on no network port.
+
+Policy is `requested ∩ granted`:
+
+- `secret_catalog` lists what a run may be given: a name (`acme/APIFY_TOKEN`), the Vaultwarden item
+  and field (`password`, `username`, `notes` or a custom field's name), the default delivery
+  (`proxy`, `exec_env` or `tmpfs_file`; a proxy entry needs a `proxy_rule`: host, optional path
+  prefix and methods, and a header template with `{{value}}`), the sensitivity (`low`, `high`,
+  `spend`), the approval (`none`, `per_run`, `per_use`; unset: `spend` is `per_use`, `high`
+  `per_run`, `low` `none`) and the lease length (8 hours by default, 24 at most). Never a value:
+  the routes refuse anything that looks like a credential, and a `value` field.
+- `secret_grants` gives an entry to a workflow (its id), a repository (the run's checkout directory
+  or its last element, `acme`) or the whole account (`account_default`), optionally pinning a
+  delivery, raising the approval (a grant never lowers it) and expiring. The most specific live
+  grant applies: workflow, then repository, then account.
+- `secret_requests` is what a run or Grimm session asked for, from its workflow, its repository or
+  itself: the server will send them at admission (`POST /v1/evaluate` on the socket) once V2
+  admission exists, and each comes back `granted`, `awaiting_approval`, `per_use`, `denied`,
+  `ungranted` (an ask for Zach) or `unknown`. A request grants nothing, so a repository file or an injected commit cannot pull a
+  secret into a run. A request may strengthen the delivery, never weaken it below the catalog's.
+- `secret_approvals`: a `per_run` grant asks once per run (shown with the run's own approval);
+  a `per_use` grant asks for every delivery, with the agent's reason and cost estimate, and the
+  fetch answers 202 with the approval's id until it is decided. One approval is one delivery.
+
+These change only from a signed-in browser session (same-origin JSON; a host key or API key gets
+401): `POST /api/secret-catalog`, `PUT` and `DELETE /api/secret-catalog/{id}`,
+`POST /api/secret-grants` (`{"catalog","principal_kind","principal","delivery","approval","expires_at"}`),
+`DELETE /api/secret-grants/{id}` (the row stays, revoked) and
+`POST /api/secret-approvals/{id}/approve|deny`. All of it reads through `/api/sql`.
+
+Delivery, on the broker's socket (routes the server and gateway will use; nothing calls them yet):
+
+- `POST /v1/fetch {run_token, host, container_id, name, delivery, approval_id, why, cost_estimate}`:
+  the server will forward it from a container's agent socket once that socket exists. The broker
+  checks the `irt_` itself (live, this host and container) and delivers `exec_env` and
+  `tmpfs_file` secrets; a proxy secret is refused, since it must never enter the container.
+- `POST /v1/proxy {gateway_token, host, name}`: for the gateway's secret routes, once they exist,
+  with the catalog's proxy rule. The `igt_` must be derived from a live run credential, used from its host, and allow
+  the route `secrets` or `secrets/<name>`.
+- A delivery is a lease: a `derived_credentials` row (kind `vault_secret`, the catalog entry's id
+  as `upstream_ref`) lasting the catalog's lease or until the run credential's hard expiry, if
+  sooner. A run fetching the same entry again gets the same lease. Refusals are 401 (credential),
+  403 (policy, with the reason), 202 (waiting for approval) and 503 (engine not configured).
+
+Every mint, fetch, refusal (`deny`), revocation and exposure is a `secret_events` row, by name and
+id, never a value. When a run credential is revoked (the cascade marks its leases revoked) or a
+lease expires, the broker, woken by `NOTIFY run_credential_revoked` and every 30 seconds, finishes
+each lease: one the gateway held is `ok`; a static value that was in a container (`exec_env`,
+`tmpfs_file`) cannot be recalled, so it is `exposed`, with an `expose` event for the rotation report.
+
+The static engine reads Vaultwarden through `bw serve` (the Vault Management API) on loopback,
+signed in as the broker's own account: `BROKER_VAULTWARDEN_URL` (`http://127.0.0.1:8087`),
+`BROKER_VAULTWARDEN_ACCOUNT` (the address bw must be signed in as; any other is refused),
+`BROKER_VAULTWARDEN_PASSWORD` or `BROKER_VAULTWARDEN_PASSWORD_FILE` (to unlock) and, optionally,
+`BROKER_VAULTWARDEN_COLLECTION` (only items in that collection are read). It unlocks when bw is
+locked and syncs hourly. Unset, the broker runs without it and such fetches answer 503.
 
 ### Agent API gateway (V2)
 
@@ -3973,6 +4055,9 @@ Server:
 - `READONLY_DATABASE_URL`: the same database as the read-only role. The server creates or updates
   that role (name and password from the URL) and its grants on every start. Each account's role
   is named after it, and its password derived from its password (keep the name under 40 characters).
+- `SECRET_BROKER_DATABASE_URL`: optional (V2); the secret broker's own role, as the broker connects
+  (its `BROKER_DATABASE_URL`). The server creates or updates that role (name and password from the
+  URL) as a member of `intelligence_secret_broker` on every start (Secret broker (V2), above).
 - `PORT`: listen port, default `8080`.
 - `HOST_BINARIES`: where the host binaries are; default `/usr/local/share/intelligence/host`.
 - `GRIMM_DEFAULT_HOST`: optional; the host Grimm's new-session form picks first when it is online

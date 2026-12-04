@@ -130,6 +130,30 @@ func TestServerConfigReadsTheReadonlyRoleFromItsURL(t *testing.T) {
 	}
 }
 
+func TestServerConfigReadsTheSecretBrokerRoleFromItsURL(t *testing.T) {
+	base := map[string]string{"DATABASE_URL": "postgres://app:p@db/app", "READONLY_DATABASE_URL": "postgres://ro:p@db/app"}
+	c, err := serverConfig(env(base))
+	if err != nil || c.SecretBrokerRole != "" {
+		t.Fatalf("unset: %+v %v", c.SecretBrokerRole, err)
+	}
+	with := func(u string) map[string]string {
+		m := map[string]string{"SECRET_BROKER_DATABASE_URL": u}
+		for k, v := range base {
+			m[k] = v
+		}
+		return m
+	}
+	c, err = serverConfig(env(with("postgres://intelligence_broker:b%40p@db/app")))
+	if err != nil || c.SecretBrokerRole != "intelligence_broker" || c.SecretBrokerPassword != "b@p" {
+		t.Fatalf("set: %q %v", c.SecretBrokerRole, err)
+	}
+	for _, u := range []string{"postgres://db/app", "postgres://ro:p@db/app", "postgres://app:p@db/app"} {
+		if _, err := serverConfig(env(with(u))); err == nil {
+			t.Errorf("SECRET_BROKER_DATABASE_URL %s accepted", u)
+		}
+	}
+}
+
 func TestServerConfigParsesHostMonitoringOrder(t *testing.T) {
 	base := func(order string) map[string]string {
 		m := map[string]string{

@@ -1235,3 +1235,27 @@ func (sp *slotPool) closeAll() {
 	}
 	sp.adminMu.Unlock()
 }
+
+// SecretBroker makes a login role for the secret broker on d (db.EnsureSecretBrokerRole) and
+// returns a pool that connects as it, as `intelligence secret-broker` does. The role is dropped
+// when the test ends.
+func SecretBroker(t testing.TB, d DB) *pgxpool.Pool {
+	t.Helper()
+	ctx := context.Background()
+	role := d.Role + "_sb"
+	if err := db.EnsureSecretBrokerRole(ctx, d.Owner, role, "broker-pass"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		c := context.Background()
+		_, _ = d.Owner.Exec(c, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1", role)
+		_, _ = d.Owner.Exec(c, "REVOKE CONNECT ON DATABASE "+pgx.Identifier{d.Name}.Sanitize()+" FROM "+pgx.Identifier{role}.Sanitize())
+		_, _ = d.Owner.Exec(c, "DROP ROLE IF EXISTS "+pgx.Identifier{role}.Sanitize())
+	})
+	u, err := url.Parse(d.OwnerURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.User = url.UserPassword(role, "broker-pass")
+	return openPool(t, u.String())
+}
