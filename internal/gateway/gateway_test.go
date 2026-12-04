@@ -32,6 +32,7 @@ func start(t *testing.T, ctx context.Context, c Config) (httpAddr, proxyAddr str
 }
 
 func TestHealthzAnswers(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	httpAddr, _, done := start(t, ctx, Config{DrainTimeout: time.Second, Version: "abc123"})
@@ -62,6 +63,7 @@ func TestHealthzAnswers(t *testing.T) {
 }
 
 func TestProxyPortAcceptsThenCloses(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	_, proxyAddr, done := start(t, ctx, Config{DrainTimeout: time.Second})
@@ -97,6 +99,8 @@ func slowHandler(entered chan<- struct{}, release <-chan struct{}) http.Handler 
 	})
 }
 
+// TestSIGTERMWaitsForAnInFlightRequest sends the test process a real SIGTERM.
+// Not parallel: the signal is process-wide.
 func TestSIGTERMWaitsForAnInFlightRequest(t *testing.T) {
 	// the same wiring as main: SIGTERM cancels the context Serve runs under
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
@@ -158,6 +162,7 @@ func TestSIGTERMWaitsForAnInFlightRequest(t *testing.T) {
 }
 
 func TestDrainTimeoutCutsARequestThatOutlastsIt(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	entered, release := make(chan struct{}, 1), make(chan struct{})
@@ -186,6 +191,7 @@ func TestDrainTimeoutCutsARequestThatOutlastsIt(t *testing.T) {
 }
 
 func TestParseFlags(t *testing.T) {
+	t.Parallel()
 	env := map[string]string{}
 	getenv := func(k string) string { return env[k] }
 	var stderr bytes.Buffer
@@ -196,6 +202,12 @@ func TestParseFlags(t *testing.T) {
 	}
 	if c.HTTPAddr != ":8443" || c.ProxyAddr != ":3128" || c.DrainTimeout != 45*time.Minute {
 		t.Fatalf("defaults %+v: want :8443, :3128, 45m", c)
+	}
+	if c.TailscaleSocket != "/var/run/tailscale/tailscaled.sock" || !c.TrustForwarded || c.SpoolDir == "" || c.SpoolMax != 64<<20 {
+		t.Fatalf("defaults %+v: want tailscaled's socket, trusted forwarding, a spool dir and 64 MiB", c)
+	}
+	if c.DatabaseURL != "" || c.SecretsKey != "" {
+		t.Fatalf("defaults %+v: no database or key without their variables", c)
 	}
 
 	env["INTELLIGENCE_GATEWAY_DRAIN_TIMEOUT"] = "10m"
@@ -215,6 +227,39 @@ func TestParseFlags(t *testing.T) {
 	}
 	if c.DrainTimeout != 90*time.Second || c.HTTPAddr != ":1" || c.ProxyAddr != ":2" {
 		t.Fatalf("flags %+v: want 90s, :1, :2", c)
+	}
+
+	env["DATABASE_URL"] = "postgres://gateway@db/intelligence"
+	env["INTELLIGENCE_SECRETS_KEY"] = "a-key"
+	env["INTELLIGENCE_GATEWAY_TAILSCALE_SOCKET"] = "/run/ts.sock"
+	env["INTELLIGENCE_GATEWAY_TRUST_FORWARDED"] = "false"
+	env["INTELLIGENCE_GATEWAY_SPOOL_DIR"] = "/data/spool"
+	env["INTELLIGENCE_GATEWAY_SPOOL_MAX_BYTES"] = "1048576"
+	c, err = ParseConfig(nil, getenv, &stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.DatabaseURL != env["DATABASE_URL"] || c.SecretsKey != "a-key" || c.TailscaleSocket != "/run/ts.sock" || c.TrustForwarded ||
+		c.SpoolDir != "/data/spool" || c.SpoolMax != 1<<20 {
+		t.Fatalf("env %+v", c)
+	}
+	c, err = ParseConfig([]string{"-trust-forwarded=true", "-spool-dir", "/s", "-tailscale-socket", "/t.sock", "-spool-max-bytes", "10"}, getenv, &stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.TrustForwarded || c.SpoolDir != "/s" || c.TailscaleSocket != "/t.sock" || c.SpoolMax != 10 {
+		t.Fatalf("flags %+v", c)
+	}
+	for _, k := range []string{"DATABASE_URL", "INTELLIGENCE_SECRETS_KEY", "INTELLIGENCE_GATEWAY_TAILSCALE_SOCKET", "INTELLIGENCE_GATEWAY_TRUST_FORWARDED",
+		"INTELLIGENCE_GATEWAY_SPOOL_DIR", "INTELLIGENCE_GATEWAY_SPOOL_MAX_BYTES"} {
+		delete(env, k)
+	}
+	for k, v := range map[string]string{"INTELLIGENCE_GATEWAY_TRUST_FORWARDED": "maybe", "INTELLIGENCE_GATEWAY_SPOOL_MAX_BYTES": "-1"} {
+		env[k] = v
+		if _, err := ParseConfig(nil, getenv, &stderr); err == nil {
+			t.Errorf("ParseConfig accepted %s=%s", k, v)
+		}
+		delete(env, k)
 	}
 
 	for _, bad := range [][]string{{"-drain-timeout", "-1s"}, {"-drain-timeout", "soon"}, {"extra"}} {

@@ -1,7 +1,12 @@
 // Package gateway is `intelligence gateway`, the agent API gateway that runs as its own deployment
-// beside the server (deploy/gateway). For now it is a stub: it answers /healthz on its HTTP port,
-// accepts and at once closes connections on its proxy port, and drains on SIGTERM, so its
-// deployment can land before the provider proxies do.
+// beside the server (deploy/gateway): the one place agents' model API traffic leaves from.
+//
+// Its HTTP port serves /healthz and the provider reverse proxies (Proxy): /anthropic/* for Claude
+// Code today. Each request carries a run's igt_ gateway token, checked by gatewayauth against the
+// tailnet host it came from; the gateway swaps it for the broker login's access token, read from
+// its sealed row (Logins), streams the response back as it comes, and records usage in
+// gateway_requests (Recorder). The proxy port accepts and at once closes connections until the
+// CONNECT proxy lands. On SIGTERM it drains.
 package gateway
 
 import (
@@ -13,8 +18,15 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/db"
+	"github.com/zachlatta/intelligence/internal/gatewayauth"
+	"github.com/zachlatta/intelligence/internal/secretbox"
 )
 
 // DefaultDrainTimeout is how long a stopping gateway waits for requests in flight: the longest
@@ -33,14 +45,50 @@ type Config struct {
 	DrainTimeout time.Duration
 	// Version is reported by /healthz.
 	Version string
-	// Routes serves every path but /healthz; nil answers 404. Tests use it for slow requests.
+	// Routes serves every path but /healthz; nil answers 404. Run sets it to the provider proxy.
 	Routes http.Handler
+
+	// DatabaseURL (DATABASE_URL) is the server's database, as its owner. Empty: no provider routes,
+	// only /healthz.
+	DatabaseURL string
+	// SecretsKey (INTELLIGENCE_SECRETS_KEY) is the server's key, to open the broker's sealed logins.
+	SecretsKey string
+	// TailscaleSocket is tailscaled's local API socket, for WhoIs.
+	TailscaleSocket string
+	// TrustForwarded takes the caller from tailscale serve's X-Forwarded-For on loopback connections.
+	TrustForwarded bool
+	// SpoolDir holds request records while the database is unreachable; SpoolMax bounds it in bytes.
+	SpoolDir string
+	SpoolMax int64
 }
 
 // ParseConfig reads the gateway's flags; each falls back to its INTELLIGENCE_GATEWAY_ variable,
 // then to its default.
 func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (Config, error) {
-	c := Config{HTTPAddr: ":8443", ProxyAddr: ":3128", DrainTimeout: DefaultDrainTimeout}
+	c := Config{HTTPAddr: ":8443", ProxyAddr: ":3128", DrainTimeout: DefaultDrainTimeout,
+		DatabaseURL: getenv("DATABASE_URL"), SecretsKey: getenv("INTELLIGENCE_SECRETS_KEY"),
+		TailscaleSocket: DefaultTailscaleSocket, TrustForwarded: true,
+		SpoolDir: filepath.Join(os.TempDir(), "intelligence-gateway-spool"), SpoolMax: DefaultSpoolMax}
+	if v := getenv("INTELLIGENCE_GATEWAY_TAILSCALE_SOCKET"); v != "" {
+		c.TailscaleSocket = v
+	}
+	if v := getenv("INTELLIGENCE_GATEWAY_TRUST_FORWARDED"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("INTELLIGENCE_GATEWAY_TRUST_FORWARDED: %w", err)
+		}
+		c.TrustForwarded = b
+	}
+	if v := getenv("INTELLIGENCE_GATEWAY_SPOOL_DIR"); v != "" {
+		c.SpoolDir = v
+	}
+	if v := getenv("INTELLIGENCE_GATEWAY_SPOOL_MAX_BYTES"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n <= 0 {
+			return Config{}, fmt.Errorf("INTELLIGENCE_GATEWAY_SPOOL_MAX_BYTES %q: want a positive number of bytes", v)
+		}
+		c.SpoolMax = n
+	}
 	if v := getenv("INTELLIGENCE_GATEWAY_HTTP_ADDR"); v != "" {
 		c.HTTPAddr = v
 	}
@@ -59,6 +107,10 @@ func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (C
 	fs.StringVar(&c.HTTPAddr, "http-addr", c.HTTPAddr, "HTTP listen address (/healthz); env INTELLIGENCE_GATEWAY_HTTP_ADDR")
 	fs.StringVar(&c.ProxyAddr, "proxy-addr", c.ProxyAddr, "proxy listen address; env INTELLIGENCE_GATEWAY_PROXY_ADDR")
 	fs.DurationVar(&c.DrainTimeout, "drain-timeout", c.DrainTimeout, "how long SIGTERM waits for requests in flight; env INTELLIGENCE_GATEWAY_DRAIN_TIMEOUT")
+	fs.StringVar(&c.TailscaleSocket, "tailscale-socket", c.TailscaleSocket, "tailscaled's local API socket, for WhoIs; env INTELLIGENCE_GATEWAY_TAILSCALE_SOCKET")
+	fs.BoolVar(&c.TrustForwarded, "trust-forwarded", c.TrustForwarded, "on loopback connections (tailscale serve), take the caller from X-Forwarded-For; env INTELLIGENCE_GATEWAY_TRUST_FORWARDED")
+	fs.StringVar(&c.SpoolDir, "spool-dir", c.SpoolDir, "where request records wait while the database is unreachable; env INTELLIGENCE_GATEWAY_SPOOL_DIR")
+	fs.Int64Var(&c.SpoolMax, "spool-max-bytes", c.SpoolMax, "the spool's bound; env INTELLIGENCE_GATEWAY_SPOOL_MAX_BYTES")
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
 	}
@@ -67,6 +119,9 @@ func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (C
 	}
 	if c.DrainTimeout < 0 {
 		return Config{}, fmt.Errorf("drain timeout %v is negative", c.DrainTimeout)
+	}
+	if c.SpoolMax <= 0 {
+		return Config{}, fmt.Errorf("spool bound %d is not positive", c.SpoolMax)
 	}
 	return c, nil
 }
@@ -92,7 +147,48 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		return err
 	}
 	log.Printf("intelligence gateway %s listening on %s (HTTP) and %s (proxy); drain timeout %v", version, httpLn.Addr(), proxyLn.Addr(), c.DrainTimeout)
-	return Serve(ctx, c, httpLn, proxyLn)
+	if c.DatabaseURL == "" {
+		log.Printf("intelligence gateway: no DATABASE_URL, so no provider routes: /healthz only")
+		return Serve(ctx, c, httpLn, proxyLn)
+	}
+	box, err := secretbox.New(c.SecretsKey)
+	if err != nil {
+		_, _ = httpLn.Close(), proxyLn.Close()
+		return fmt.Errorf("the gateway opens the broker's logins: %w", err)
+	}
+	pool, err := db.OpenPool(ctx, c.DatabaseURL)
+	if err != nil {
+		_, _ = httpLn.Close(), proxyLn.Close()
+		return err
+	}
+	defer pool.Close()
+	verifier := &gatewayauth.Verifier{DB: pool}
+	logins := &Logins{DB: pool, Box: box}
+	recorder := &Recorder{Store: &DBStore{DB: pool}, SpoolDir: c.SpoolDir, SpoolMax: c.SpoolMax}
+	c.Routes = &Proxy{
+		Providers:                  []*Provider{Anthropic(nil)},
+		Verifier:                   verifier,
+		WhoIs:                      &TailscaleWhoIs{Socket: c.TailscaleSocket},
+		Logins:                     logins,
+		Recorder:                   recorder,
+		TrustForwardedFromLoopback: c.TrustForwarded,
+	}
+	// The listeners and the recorder outlive ctx (SIGTERM) until the drain is over, so the last
+	// streams are still checked against revocations and recorded.
+	bg, stop := context.WithCancel(context.WithoutCancel(ctx))
+	var wg sync.WaitGroup
+	for _, run := range []func(context.Context){
+		func(c context.Context) { _ = verifier.Run(c) },
+		func(c context.Context) { _ = logins.Run(c) },
+		recorder.Run,
+	} {
+		wg.Add(1)
+		go func() { defer wg.Done(); run(bg) }()
+	}
+	err = Serve(ctx, c, httpLn, proxyLn)
+	stop()
+	wg.Wait()
+	return err
 }
 
 // Serve serves on the two listeners until ctx ends. Then it stops accepting on both and waits up
@@ -150,8 +246,8 @@ func handler(c Config) http.Handler {
 	return mux
 }
 
-// closeEach accepts connections on the proxy port and closes each at once: the stub proxies
-// nothing yet. It returns when ln is closed.
+// closeEach accepts connections on the proxy port and closes each at once: the CONNECT proxy is
+// not built yet. It returns when ln is closed.
 func closeEach(ctx context.Context, ln net.Listener) {
 	for {
 		conn, err := ln.Accept()

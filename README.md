@@ -29,8 +29,8 @@ One binary, thirteen commands:
   probe (`internal/probe`) that charges every process's CPU to its Paseo agent and records OOM kills.
   The host client reads it over a Unix socket.
 - `intelligence gateway [-http-addr :8443] [-proxy-addr :3128] [-drain-timeout 45m]`: the agent
-  API gateway, its own Coolify resource from the same image (Deploy, below). For now a stub that
-  answers `/healthz` and drains on SIGTERM.
+  API gateway, its own Coolify resource from the same image (Deploy, below): `/healthz`, the
+  Anthropic reverse proxy at `/anthropic/*` (Agent API gateway, below), and a drain on SIGTERM.
 - `intelligence workflow`: what a workflow run's agents run on their host to move the run
   (Workflows, below). It reaches the server with the host's key.
 - `intelligence grimm ctl|bus`: what a Grimm session's manager and workers run on their host to hire,
@@ -206,7 +206,9 @@ The hierarchy is hosts > workspaces > agents:
 - `broker_provider_logins` (the subscription broker's own logins: provider, login, status, when
   the held access token and the sign-in end, refresh schedule and last error, and the grant only as
   AES-256-GCM ciphertext sealed with `INTELLIGENCE_SECRETS_KEY` and bound to its row),
-  `broker_refreshes` (each refresh it made, never a token) and `devbox_credential_leases` (each
+  `broker_refreshes` (each refresh it made, never a token; every change to a login sends
+  `NOTIFY broker_login_refreshed` with its id, so the gateway drops its cached access token) and
+  `devbox_credential_leases` (each
   host's lease of a broker login: slot, the Claude login it starts on, end, syncs, revocation),
   `broker_lease_hosts` (the hosts the broker leases to on its own; `pdw` marks those that also get
   an ephemeral PDW token) and `host_pdw_tokens` (each PDW token minted for a host: PDW's token id,
@@ -367,6 +369,49 @@ session on the `paseo` runtime is refused, and only the routes below write them.
   in milliseconds; while not listening it reads the database every time.
 - Tokens never reach a log, an error or a table: `runcreds.Secret` prints as `irt_…`, and agent
   text, `make preflight` and the repository scan refuse `irt_` and `igt_` tokens.
+
+### Agent API gateway (V2)
+
+`intelligence gateway` (`internal/gateway`) is the one place agents' model API traffic leaves
+from, so a provider sees every container on every host as one network, and a container never holds
+a provider token. Nothing routes traffic to it yet. `docs/v2/provider-egress-matrix.md` records how
+each CLI behaves behind it.
+
+- **Anthropic (base-URL mode).** Claude Code runs with `ANTHROPIC_BASE_URL=<gateway>/anthropic` and
+  its `igt_` token as the bearer (`ANTHROPIC_AUTH_TOKEN`; `x-api-key` works too). Only
+  `POST /v1/messages`, `POST /v1/messages/count_tokens`, `GET /api/oauth/usage` and
+  `GET /api/oauth/profile` are forwarded, to `api.anthropic.com`, matched exactly as sent; any other
+  path or method is refused with 403. An unknown prefix is 404.
+- **Who may call.** The token is checked with `gatewayauth` against the tailnet host the request
+  came from: tailscaled's local API WhoIs of the caller's address, which must name the token's
+  host. Behind `tailscale serve` the connection comes from loopback, so the caller is the last
+  `X-Forwarded-For` entry (`-trust-forwarded`, on by default; only loopback connections are
+  read that way). A missing, unknown, expired, revoked or other host's token is 401; a token that
+  does not allow the provider is 403; a caller that is not a tailnet node is 401. Errors from the
+  gateway itself use the provider's error JSON with an `intelligence_*` type
+  (`intelligence_unauthorized`, `intelligence_forbidden`, `intelligence_no_login`,
+  `intelligence_gateway_unavailable`, `intelligence_upstream_unreachable`).
+- **Credentials.** Every client credential and forwarding header (`Authorization`, `x-api-key`,
+  `Proxy-Authorization`, `Cookie`, `Forwarded`, `X-Forwarded-*`, `X-Real-Ip`, `Tailscale-*`) is
+  stripped, and the account's broker login's access token is injected as the bearer, with
+  `anthropic-beta: oauth-2025-04-20` merged in if missing. The gateway reads the token from the
+  login's sealed `broker_provider_logins` row (`INTELLIGENCE_SECRETS_KEY`) and caches it only while
+  its `LISTEN broker_login_refreshed` connection is up; the broker in the server is still the only
+  refresher. For now the login is the account's enabled one with the longest-lived token; with
+  none, 503 `intelligence_no_login`.
+- **Pass-through.** Every other request header and the body go upstream byte for byte; the
+  response streams back as it comes (each chunk flushed) with its status, headers and encoding,
+  but no `Set-Cookie`. An upstream that sends nothing for 10 minutes is cut.
+- **Accounting.** A tap reads a copy of each response (gzip or deflate decoded; SSE or JSON) for
+  the model and usage: `message_start` and `message_delta` give input, cache write and read,
+  output and thinking tokens. It never holds the stream: past 4 MiB behind, it gives up on the
+  parse. Each request becomes a `gateway_requests` row (refusals of a verified token too), and the
+  `anthropic-ratelimit-unified-*` headers become the login's `gateway_login_state`. Rows are written
+  in batches every second; while the database is unreachable they wait in a spool file on local
+  disk (`-spool-dir`, bounded by `-spool-max-bytes`; past it, new records are dropped and logged)
+  and are replayed once it is back, by this process or the next. A row the database refuses on
+  replay (its account deleted meanwhile) is dropped. No token reaches a log, a row, an error or a
+  response header.
 
 ### Hosts that come and go
 
@@ -4012,18 +4057,24 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   are kept outside this repo.
 - Agent API gateway: `intelligence gateway` runs from the same image as a separate Coolify
   resource, pinned to a `gateway-v<N>` tag that moves only when the gateway changes, so a server
-  deploy never restarts it. For now it is a stub: it answers `GET /healthz` (200, `ok <version>`)
-  on its HTTP port, accepts connections on its proxy port and closes them at once, and on SIGTERM
-  stops accepting, waits for requests in flight, and exits (1 if the drain timeout cut any). Flags,
-  each falling back to its environment variable:
+  deploy never restarts it. It answers `GET /healthz` (200, `ok <version>`) and serves the provider
+  proxies (Agent API gateway, above) on its HTTP port, accepts connections on its proxy port and
+  closes them at once (the CONNECT proxy comes later), and on SIGTERM stops accepting, waits for
+  requests in flight, and exits (1 if the drain timeout cut any). It needs the server's
+  `DATABASE_URL` and `INTELLIGENCE_SECRETS_KEY`; without `DATABASE_URL` it serves `/healthz` only.
+  Flags, each falling back to its environment variable:
 
   | Flag | Environment | Default | What it is |
   | --- | --- | --- | --- |
   | `-http-addr` | `INTELLIGENCE_GATEWAY_HTTP_ADDR` | `:8443` | HTTP listen address (`tailscale serve` terminates TLS in front) |
   | `-proxy-addr` | `INTELLIGENCE_GATEWAY_PROXY_ADDR` | `:3128` | Proxy listen address (a tailnet TCP forward in front) |
   | `-drain-timeout` | `INTELLIGENCE_GATEWAY_DRAIN_TIMEOUT` | `45m` | How long SIGTERM waits for requests in flight |
+  | `-tailscale-socket` | `INTELLIGENCE_GATEWAY_TAILSCALE_SOCKET` | `/var/run/tailscale/tailscaled.sock` | tailscaled's local API, for WhoIs |
+  | `-trust-forwarded` | `INTELLIGENCE_GATEWAY_TRUST_FORWARDED` | `true` | On loopback connections (`tailscale serve`), the caller is the last `X-Forwarded-For` entry |
+  | `-spool-dir` | `INTELLIGENCE_GATEWAY_SPOOL_DIR` | the temp dir's `intelligence-gateway-spool` | Where request records wait while the database is unreachable; mount a volume to keep them across restarts |
+  | `-spool-max-bytes` | `INTELLIGENCE_GATEWAY_SPOOL_MAX_BYTES` | `67108864` (64 MiB) | The spool's bound |
 
-  `INTELLIGENCE_GATEWAY_CA` is the path to the gateway's CA (never in Git; the stub does not read
+  `INTELLIGENCE_GATEWAY_CA` is the path to the gateway's CA (never in Git; the gateway does not read
   it yet). Run tokens are opaque and looked up by hash, so there is no signing key to configure.
   `deploy/gateway/README.md` has the resource's settings, ports, tailnet and release steps.
 - Host: once per host, run `curl -fsSL <server>/install-host | bash` (no repository checkout or Go

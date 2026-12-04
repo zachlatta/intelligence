@@ -9,9 +9,10 @@ server, run as a **separate Coolify resource** so the two deploy on their own sc
   restart the gateway.
 - A gateway bug must not take down the UI and workflow engine, nor the reverse.
 
-For now the command is a stub. It answers `GET /healthz` on its HTTP port, accepts connections on
-its proxy port and closes them at once, and drains on SIGTERM. The provider proxies, the CONNECT
-proxy and run-token checks come later, into this same deployment.
+It answers `GET /healthz` and serves the Anthropic reverse proxy (`/anthropic/*`, with run-token
+checks; the main README's Agent API gateway section) on its HTTP port, accepts connections on its
+proxy port and closes them at once, and drains on SIGTERM. The other providers and the CONNECT
+proxy come later, into this same deployment.
 
 ## The Coolify resource
 
@@ -45,7 +46,7 @@ the container, for example a sidecar sharing its network), never on a public add
 
 | Port | In the container | On the tailnet |
 | --- | --- | --- |
-| 8443 | Plain HTTP (`/healthz`; later the provider proxies) | `tailscale serve --bg --https 8443 http://localhost:8443`: Tailscale terminates TLS |
+| 8443 | Plain HTTP (`/healthz` and the provider proxies) | `tailscale serve --bg --https 8443 http://localhost:8443`: Tailscale terminates TLS |
 | 3128 | TCP (later the CONNECT proxy) | `tailscale serve --bg --tcp 3128 tcp://localhost:3128`: a plain TCP forward |
 
 A Tailscale ACL lets only tagged agent runners reach these two ports. Tailnet membership alone is
@@ -68,11 +69,21 @@ Each flag falls back to its environment variable, then its default. Set them in 
 | `-http-addr` | `INTELLIGENCE_GATEWAY_HTTP_ADDR` | `:8443` | HTTP listen address |
 | `-proxy-addr` | `INTELLIGENCE_GATEWAY_PROXY_ADDR` | `:3128` | Proxy listen address |
 | `-drain-timeout` | `INTELLIGENCE_GATEWAY_DRAIN_TIMEOUT` | `45m` | How long SIGTERM waits for requests in flight |
+| `-tailscale-socket` | `INTELLIGENCE_GATEWAY_TAILSCALE_SOCKET` | `/var/run/tailscale/tailscaled.sock` | tailscaled's local API, for WhoIs |
+| `-trust-forwarded` | `INTELLIGENCE_GATEWAY_TRUST_FORWARDED` | `true` | On loopback connections, the caller is the last `X-Forwarded-For` entry |
+| `-spool-dir` | `INTELLIGENCE_GATEWAY_SPOOL_DIR` | the temp dir's `intelligence-gateway-spool` | Where request records wait while the database is down |
+| `-spool-max-bytes` | `INTELLIGENCE_GATEWAY_SPOOL_MAX_BYTES` | `67108864` | The spool's bound in bytes |
+
+The gateway also reads the server's `DATABASE_URL` (owner) and `INTELLIGENCE_SECRETS_KEY`, to check
+run tokens, open the broker's sealed logins and write `gateway_requests`. Without `DATABASE_URL` it
+serves `/healthz` only. It needs tailscaled's socket mounted (the sidecar's) for WhoIs, and the
+tailnet's `tailscale serve` in front, so the caller arrives in `X-Forwarded-For` on loopback. Mount
+a volume at the spool directory to keep spooled records across a restart.
 
 `INTELLIGENCE_GATEWAY_CA` is the **path** inside the container to the gateway's CA certificate and
 key (PEM), which the CONNECT proxy will use to intercept TLS for an allowlist of provider hosts.
 Generate the CA outside this repository and mount it from Coolify's secret storage; the CA, its
-key and its path's contents are never committed. The stub does not read it yet.
+key and its path's contents are never committed. The gateway does not read it yet.
 
 There is no signing key for run tokens: they are opaque random values the gateway looks up by
 hash in Postgres, so no `INTELLIGENCE_RUN_TOKEN_KEY` exists to set or leak.
