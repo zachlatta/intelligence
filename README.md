@@ -376,7 +376,8 @@ session on the `paseo` runtime is refused, and only the routes below write them.
 
 `intelligence secret-broker` (`internal/secretbroker`) is the one process that holds the upstream
 roots for run secrets: the dedicated Vaultwarden broker account now, a GitHub App key and a PDW
-issuer token later. Nothing in V1 calls it. It is kept apart from the server three ways:
+issuer token later. Nothing calls it yet: V2 admission, the container socket and the gateway's
+secret routes will (`secretbroker.Client`). It is kept apart from the server three ways:
 
 - **Its own database role.** The migration makes the group role `intelligence_secret_broker`; with
   `SECRET_BROKER_DATABASE_URL` set, the server creates or updates that URL's login role as a member
@@ -408,9 +409,9 @@ Policy is `requested ∩ granted`:
   delivery, raising the approval (a grant never lowers it) and expiring. The most specific live
   grant applies: workflow, then repository, then account.
 - `secret_requests` is what a run or Grimm session asked for, from its workflow, its repository or
-  itself: the server sends them at admission (`POST /v1/evaluate` on the socket), and each comes
-  back `granted`, `awaiting_approval`, `per_use`, `denied`, `ungranted` (an ask for Zach) or
-  `unknown`. A request grants nothing, so a repository file or an injected commit cannot pull a
+  itself: the server will send them at admission (`POST /v1/evaluate` on the socket) once V2
+  admission exists, and each comes back `granted`, `awaiting_approval`, `per_use`, `denied`,
+  `ungranted` (an ask for Zach) or `unknown`. A request grants nothing, so a repository file or an injected commit cannot pull a
   secret into a run. A request may strengthen the delivery, never weaken it below the catalog's.
 - `secret_approvals`: a `per_run` grant asks once per run (shown with the run's own approval);
   a `per_use` grant asks for every delivery, with the agent's reason and cost estimate, and the
@@ -422,14 +423,14 @@ These change only from a signed-in browser session (same-origin JSON; a host key
 `DELETE /api/secret-grants/{id}` (the row stays, revoked) and
 `POST /api/secret-approvals/{id}/approve|deny`. All of it reads through `/api/sql`.
 
-Delivery, on the broker's socket:
+Delivery, on the broker's socket (routes the server and gateway will use; nothing calls them yet):
 
 - `POST /v1/fetch {run_token, host, container_id, name, delivery, approval_id, why, cost_estimate}`:
-  the server forwards it from a container's agent socket. The broker checks the `irt_` itself
-  (live, this host and container) and delivers `exec_env` and `tmpfs_file` secrets; a proxy secret
-  is refused, since it must never enter the container.
-- `POST /v1/proxy {gateway_token, host, name}`: the gateway, for a proxy secret, with the catalog's
-  proxy rule. The `igt_` must be derived from a live run credential, used from its host, and allow
+  the server will forward it from a container's agent socket once that socket exists. The broker
+  checks the `irt_` itself (live, this host and container) and delivers `exec_env` and
+  `tmpfs_file` secrets; a proxy secret is refused, since it must never enter the container.
+- `POST /v1/proxy {gateway_token, host, name}`: for the gateway's secret routes, once they exist,
+  with the catalog's proxy rule. The `igt_` must be derived from a live run credential, used from its host, and allow
   the route `secrets` or `secrets/<name>`.
 - A delivery is a lease: a `derived_credentials` row (kind `vault_secret`, the catalog entry's id
   as `upstream_ref`) lasting the catalog's lease or until the run credential's hard expiry, if
