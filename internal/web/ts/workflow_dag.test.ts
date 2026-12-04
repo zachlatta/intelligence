@@ -285,6 +285,117 @@ describe("workflow_dag view", () => {
     } finally { await h.cleanup(); }
   });
 
+  describe("touch pan and pinch", () => {
+    type Ptr = { id: number; x: number; y: number };
+    const fire = (stage: Element, type: string, p: Ptr, extra: Record<string, unknown> = {}): void => {
+      const Ctor = (window as unknown as { PointerEvent: typeof PointerEvent }).PointerEvent;
+      stage.dispatchEvent(new Ctor(type, { bubbles: true, cancelable: true, pointerId: p.id, pointerType: "touch", isPrimary: p.id === 1, button: type === "pointermove" ? -1 : 0, clientX: p.x, clientY: p.y, ...extra }));
+    };
+    const close = (a: { k: number; x: number; y: number }, b: { k: number; x: number; y: number }): void => {
+      expect(a.k).toBeCloseTo(b.k, 6);
+      expect(a.x).toBeCloseTo(b.x, 6);
+      expect(a.y).toBeCloseTo(b.y, 6);
+    };
+    // Two fingers down at A and B, then B spreads out: a 2x pinch about their midpoint.
+    const pinchOut = (stage: Element): { a: Ptr; b: Ptr } => {
+      const a = { id: 1, x: 100, y: 100 }, b = { id: 2, x: 200, y: 100 };
+      fire(stage, "pointerdown", a);
+      fire(stage, "pointerdown", b);
+      b.x = 300;
+      fire(stage, "pointermove", b);
+      return { a, b };
+    };
+
+    for (const lift of ["second", "first"] as const) {
+      for (const how of ["pointerup", "pointercancel"] as const) {
+        test(`releasing a pinch (${lift} finger ${how}, then the other) keeps the zoomed view where it is`, async () => {
+          const h = await harness([node("a", "running"), node("b", "queued")], [edge("a", "b")]);
+          try {
+            const stage = h.el.querySelector(".dag-stage") as Element;
+            const k0 = h.ctl.transform().k;
+            const { a, b } = pinchOut(stage);
+            const zoomed = h.ctl.transform();
+            expect(zoomed.k).toBeCloseTo(Math.min(2.5, k0 * 2), 6);
+
+            const [gone, kept] = lift === "second" ? [b, a] : [a, b];
+            fire(stage, how, gone);
+            close(h.ctl.transform(), zoomed);
+
+            // the remaining finger drifts a little as it lifts: the view follows it, no jump
+            kept.x += 2; kept.y += 1;
+            fire(stage, "pointermove", kept);
+            close(h.ctl.transform(), { k: zoomed.k, x: zoomed.x + 2, y: zoomed.y + 1 });
+
+            fire(stage, "pointerup", kept);
+            close(h.ctl.transform(), { k: zoomed.k, x: zoomed.x + 2, y: zoomed.y + 1 });
+          } finally { await h.cleanup(); }
+        });
+      }
+    }
+
+    test("a pinching finger lifting while a third is down does not jump the view", async () => {
+      const h = await harness([node("a", "running"), node("b", "queued")], [edge("a", "b")]);
+      try {
+        const stage = h.el.querySelector(".dag-stage") as Element;
+        const { a, b } = pinchOut(stage);
+        const zoomed = h.ctl.transform();
+        const c = { id: 3, x: 200, y: 200 };
+        fire(stage, "pointerdown", c);
+        fire(stage, "pointerup", a);
+        close(h.ctl.transform(), zoomed);
+        // b and c pinch from their own spread, not from the a-b pair that is gone
+        fire(stage, "pointermove", b);
+        close(h.ctl.transform(), zoomed);
+        c.x = 250; c.y = 150;
+        fire(stage, "pointermove", c);
+        expect(h.ctl.transform().k).toBeCloseTo(zoomed.k / 2, 6);
+        const halved = h.ctl.transform();
+        fire(stage, "pointerup", b);
+        fire(stage, "pointerup", c);
+        close(h.ctl.transform(), halved);
+      } finally { await h.cleanup(); }
+    });
+
+    test("a one-finger drag pans and a tap on empty space still clears the selection", async () => {
+      const h = await harness([node("a", "running"), node("b", "queued")], [edge("a", "b")]);
+      try {
+        const stage = h.el.querySelector(".dag-stage") as Element;
+        const t0 = h.ctl.transform();
+        const p = { id: 1, x: 50, y: 50 };
+        fire(stage, "pointerdown", p);
+        p.x = 80; p.y = 70;
+        fire(stage, "pointermove", p);
+        fire(stage, "pointerup", p);
+        close(h.ctl.transform(), { k: t0.k, x: t0.x + 30, y: t0.y + 20 });
+
+        await tick(1);
+        click(h.el.querySelector('.dag-node[data-key="run:a"] .dag-card'));
+        expect(h.ctl.selected()).toBe("run:a");
+        await tick(1);
+        const tap = { id: 2, x: 10, y: 10 };
+        fire(stage, "pointerdown", tap);
+        fire(stage, "pointerup", tap);
+        expect(h.ctl.selected()).toBe(null);
+      } finally { await h.cleanup(); }
+    });
+
+    test("ctrl + wheel zooms about the cursor", async () => {
+      const h = await harness([node("a", "running"), node("b", "queued")], [edge("a", "b")]);
+      try {
+        const stage = h.el.querySelector(".dag-stage") as Element;
+        const t0 = h.ctl.transform();
+        // happy-dom's WheelEvent lacks the mouse fields: a MouseEvent named "wheel" carries them
+        const ev = new MouseEvent("wheel", { bubbles: true, cancelable: true, ctrlKey: true, clientX: 40, clientY: 30 });
+        Object.defineProperty(ev, "deltaY", { value: -20 });
+        stage.dispatchEvent(ev);
+        const f = Math.exp(0.2);
+        const k = Math.max(0.2, Math.min(2.5, t0.k * f));
+        const r = k / t0.k;
+        close(h.ctl.transform(), { k, x: 40 - (40 - t0.x) * r, y: 30 - (30 - t0.y) * r });
+      } finally { await h.cleanup(); }
+    });
+  });
+
   test("a legend chip highlights every node in that state", async () => {
     const h = await harness([node("a", "running"), node("b", "queued"), node("c", "running")], []);
     try {
