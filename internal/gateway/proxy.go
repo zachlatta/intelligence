@@ -73,6 +73,7 @@ const DefaultIdleTimeout = 10 * time.Minute
 // Gateway-made error types, in the provider's error shape, so the agent's transcript says why.
 const (
 	errUnauthorized        = "intelligence_unauthorized"
+	errBadRequest          = "intelligence_bad_request"
 	errForbidden           = "intelligence_forbidden"
 	errNoLogin             = "intelligence_no_login"
 	errUnavailable         = "intelligence_gateway_unavailable"
@@ -117,11 +118,19 @@ type Proxy struct {
 	IdleTimeout       time.Duration // zero: DefaultIdleTimeout
 	Logf              func(format string, args ...any)
 	Now               func() time.Time
+	// WebSockets relays upgrades on a provider's WebSocket routes (Codex's Responses over
+	// WebSocket) frame by frame, reading usage from the frames. Off, every upgrade is refused
+	// with 403, and Codex uses HTTP streaming.
+	WebSockets bool
 
 	transportOnce sync.Once
 	transport     http.RoundTripper
 
 	flights inFlight // requests in flight by gateway token id (Cut)
+
+	wsMu       sync.Mutex
+	wsSessions map[*wsSession]struct{}
+	wsCut      bool // a drain is cutting the sessions: no new ones
 }
 
 // Cut ends every request in flight on the gateway token id at once (a hard revoke:
@@ -321,7 +330,12 @@ func (p *Proxy) serveGranted(w http.ResponseWriter, r *http.Request, prov *Provi
 
 	rec := Record{AccountID: grant.AccountID, RunID: grant.RunID, CredentialID: grant.CredentialID, Host: host,
 		Provider: prov.Name, Path: recPath, StartedAt: start}
-	defer func() { p.finish(&rec, start) }()
+	session := false // a WebSocket session records each of its responses itself
+	defer func() {
+		if !session {
+			p.finish(&rec, start)
+		}
+	}()
 	refuseRecorded := func(status int, typ, msg string) {
 		rec.Status, rec.ErrorType = status, typ
 		if status == http.StatusServiceUnavailable {
@@ -333,13 +347,15 @@ func (p *Proxy) serveGranted(w http.ResponseWriter, r *http.Request, prov *Provi
 		refuseRecorded(http.StatusForbidden, errForbidden, "this gateway token does not allow "+prov.Name)
 		return
 	}
-	if !prov.allows(r.Method, rest) {
+	ws := p.WebSockets && isWebSocketUpgrade(r) && prov.allowsWebSocket(r.Method, rest)
+	if !ws && !prov.allows(r.Method, rest) {
 		refuseRecorded(http.StatusForbidden, errForbidden, "the gateway does not forward "+r.Method+" "+rest+" to "+prov.Name)
 		return
 	}
-	if r.Header.Get("Upgrade") != "" {
-		// No frame relay yet (T1.8), so nothing could count or check what an upgraded connection
-		// carries. Codex falls back to SSE.
+	if !ws && r.Header.Get("Upgrade") != "" {
+		// Only a WebSocket route, with WebSockets on, is relayed (frame by frame, so usage is
+		// counted); any other upgrade would carry what nothing counts or checks. Codex falls
+		// back to SSE.
 		refuseRecorded(http.StatusForbidden, errForbidden, "the gateway does not relay WebSockets yet: use HTTP streaming (SSE)")
 		return
 	}
@@ -361,6 +377,10 @@ func (p *Proxy) serveGranted(w http.ResponseWriter, r *http.Request, prov *Provi
 			return
 		}
 	}
+	if p.Router != nil && ws {
+		session = p.serveRoutedWebSocket(w, r, prov, rest, grant, &rec, start)
+		return
+	}
 	if p.Router != nil {
 		p.serveRouted(w, r, prov, rest, grant, &rec, start)
 		return
@@ -376,6 +396,10 @@ func (p *Proxy) serveGranted(w http.ResponseWriter, r *http.Request, prov *Provi
 		return
 	}
 	rec.LoginID = up.LoginID
+	if ws {
+		session = p.webSocket(w, r, prov, rest, up, &rec, start, nil)
+		return
+	}
 	p.forward(w, r, prov, rest, up, &rec, start, nil)
 }
 
@@ -503,11 +527,14 @@ func (p *Proxy) finish(rec *Record, start time.Time) {
 	finishRecord(p.Recorder, p.logf, rec, start, p.now())
 }
 
-// finishRecord sets the request's duration, records it, and logs one line for it: never a
-// header, body, token or value.
+// finishRecord sets the request's duration unless it is set (a WebSocket response's row has its
+// own), records it, and logs one line for it: never a header, body, token or value.
 func finishRecord(recorder RequestRecorder, logf func(string, ...any), rec *Record, start, now time.Time) {
-	dur := int(now.Sub(start).Milliseconds())
-	rec.Duration = &dur
+	if rec.Duration == nil {
+		dur := int(now.Sub(start).Milliseconds())
+		rec.Duration = &dur
+	}
+	dur := *rec.Duration
 	if recorder != nil {
 		recorder.Record(*rec)
 	}

@@ -648,8 +648,29 @@ each CLI behaves behind it.
   and `candidatesTokenCount` plus `thoughtsTokenCount` the output (the thoughts its reasoning), so
   the classes add up to `totalTokenCount`. Intercepted requests are recorded too, their path
   prefixed with the host. Google sends no quota headers.
-- **No WebSockets yet.** A request asking to upgrade is refused with 403 on every provider until the
-  frame relay lands; Codex then uses SSE.
+- **WebSockets, off by default.** With `-websockets` (`INTELLIGENCE_GATEWAY_WEBSOCKETS=true`) the
+  gateway relays Codex's Responses over WebSocket: only `GET /backend-api/codex/responses` with an
+  Upgrade (what the built-in ChatGPT provider, or a custom one with `supports_websockets = true`,
+  sends). It makes the upstream handshake itself, with the credentials an HTTP request gets
+  (same stripping and injection, client cookies and account id dropped, `Set-Cookie` dropped from
+  the answer), and offers upstream only the client's `permessage-deflate`, the one extension it
+  reads. After the 101 it relays every frame both ways byte for byte, pings, pongs and close frames
+  included, so close codes reach the other side as sent; when either side hangs up, so does the
+  gateway. A refused handshake (401, 429, ...) reaches the client as sent. A copy of each text
+  message is inflated (context takeover kept per direction) and read: each response, from the
+  client's `response.create` to the server's `response.completed` (or `.incomplete`, `.failed`,
+  `error`), is a `gateway_requests` row with status 101 and its usage, and the `codex.rate_limits`
+  frame that a WebSocket gets in place of the `x-codex-*` headers is kept as those headers (quota,
+  `usage_readings`). A response cut short is recorded with what ended it (`client_closed`,
+  `upstream_closed`, `idle`, `drained`, or `revoked` when a hard revoke of the token cuts the
+  session as it cuts an HTTP stream); a session with no response is one row. An upgrade from a
+  token over its budget is refused like any request (403 `intelligence_budget_exceeded`). A session that
+  sends nothing either way for the idle timeout is cut, and a drain waits for sessions as it waits
+  for requests. A session is routed as a request is: it holds one of the run's in-flight slots
+  while it lasts (one response at a time), its login is the one its `session-id` is bound to, and a
+  handshake refused as rate-limited (429, 529), or a rate-limit `error` frame in the session, cools
+  that login; nothing is retried once upgraded, so Codex's own reconnect lands on the next login.
+  Off (the default), every upgrade is refused with 403 and Codex uses SSE.
 - **Who may call.** The token is checked with `gatewayauth` against the tailnet host the request
   came from: tailscaled's local API WhoIs of the caller's address, which must name the token's
   host. Behind `tailscale serve` the connection comes from loopback, so the caller is the last
@@ -4490,6 +4511,7 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   | `-spool-dir` | `INTELLIGENCE_GATEWAY_SPOOL_DIR` | the temp dir's `intelligence-gateway-spool` | Where request records and unwritten egress counts wait while the database is unreachable; mount a volume to keep them across restarts |
   | `-spool-max-bytes` | `INTELLIGENCE_GATEWAY_SPOOL_MAX_BYTES` | `67108864` (64 MiB) | The spool's bound |
   | `-ca` | `INTELLIGENCE_GATEWAY_CA` | empty | Path to a PEM file with the interception CA's certificate and private key; empty intercepts nothing |
+  | `-websockets` | `INTELLIGENCE_GATEWAY_WEBSOCKETS` | `false` | Relay Codex's Responses over WebSocket; off, upgrades are refused with 403 |
 
   The CA file is never in Git: the gateway reads it once at start (a missing, unparsable, non-CA
   or mismatched file stops it) and never writes it or its key anywhere. Run tokens are opaque and looked up by hash, so there is no signing key to configure.

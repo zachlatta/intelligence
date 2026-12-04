@@ -14,8 +14,9 @@ It answers `GET /healthz` and serves the Anthropic and OpenAI (Codex) reverse pr
 `/git/<owner>/<repo>`, `/secrets/<name>/`, also under the host names `pdw.internal`,
 `git.internal` and `secrets.internal`; the main README's Agent API gateway section) on its HTTP
 port and the CONNECT egress proxy (the same token, in `Proxy-Authorization`) on its proxy port,
-and drains both on SIGTERM. The other providers, WebSockets and TLS interception come later, into
-this same deployment.
+and drains both on SIGTERM (WebSocket sessions included). Codex's Responses over WebSocket is
+relayed only with `-websockets` (off by default). The other providers come later, into this same
+deployment.
 
 ## The Coolify resource
 
@@ -101,6 +102,7 @@ Each flag falls back to its environment variable, then its default. Set them in 
 | `-trusted-forwarders` | `INTELLIGENCE_GATEWAY_TRUSTED_FORWARDERS` | empty | Besides loopback, the peers whose `X-Forwarded-For` (HTTP) and PROXY protocol header (3128) name the caller: comma-separated addresses, CIDRs and names (looked up every 30 s), for `tailscale serve` in a sidecar container |
 | `-host-run-cap` | `INTELLIGENCE_GATEWAY_HOST_RUN_CAP` | a run's (8) | Requests in flight for a host-scoped token's host, which every agent on a V1 host in gateway mode shares |
 | `-host-bucket-rate` | `INTELLIGENCE_GATEWAY_HOST_BUCKET_RATE` | a run's (2) | Requests a second on each login for a host-scoped token's host |
+| `-websockets` | `INTELLIGENCE_GATEWAY_WEBSOCKETS` | `false` | Relay Codex's Responses over WebSocket; off, upgrades are refused with 403 |
 
 The secret routes need the secret broker's socket volume mounted at
 `/run/intelligence-secret-broker` (deploy/secret-broker), in the group that may use it. Without

@@ -903,3 +903,11 @@ func (r *redactor) heldTail() int {
 }
 
 func (r *redactor) Close() error { return r.src.Close() }
+
+// Drain waits for Next's WebSocket sessions (SessionDrainer), if it holds any.
+func (s *SecretRoutes) Drain(ctx context.Context) error {
+	if d, ok := s.Next.(SessionDrainer); ok {
+		return d.Drain(ctx)
+	}
+	return nil
+}

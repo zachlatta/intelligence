@@ -87,23 +87,9 @@ func replayBody(r *http.Request) (body func() io.ReadCloser, replayable bool, er
 func (p *Proxy) serveRouted(w http.ResponseWriter, r *http.Request, prov *Provider, rest string, grant gatewayauth.Grant, rec *Record, start time.Time) {
 	ctx := r.Context()
 	rt := p.Router
-	key := RouteKey{AccountID: grant.AccountID, Provider: prov.Name, RunID: grant.RunID, Host: rec.Host,
-		Session: prov.sessionKey(r.Header, grant.SessionID), Expires: grant.ExpiresAt}
-	refuse := func(status int, typ, msg, retryAfter string) {
-		rec.Status, rec.ErrorType = status, typ
-		if retryAfter != "" {
-			w.Header().Set("Retry-After", retryAfter)
-		}
-		writeError(w, prov, status, typ, msg)
-	}
-
-	release, err := rt.Admit(ctx, key)
-	if errors.Is(err, ErrRunBusy) {
-		refuse(http.StatusTooManyRequests, errRunBusy, "this run already has the most "+prov.Name+" requests in flight it may", "5")
-		return
-	}
-	if err != nil {
-		rec.ErrorType = "client_closed"
+	key := routeKey(r, prov, grant, rec)
+	release, ok := p.admit(w, r, prov, key, rec)
+	if !ok {
 		return
 	}
 	defer release()
@@ -118,43 +104,11 @@ func (p *Proxy) serveRouted(w http.ResponseWriter, r *http.Request, prov *Provid
 	refreshed := false
 	for try := 0; ; try++ {
 		final := try > 0 || !replayable
-		up, err := rt.Pick(ctx, key, avoid)
-		var none *NoLoginError
-		switch {
-		case errors.As(err, &none) && !none.RetryAt.IsZero():
-			now := p.now()
-			refuse(http.StatusTooManyRequests, errNoLogin, "every "+prov.Name+" subscription login is rate-limited until "+
-				none.RetryAt.UTC().Format(time.RFC3339), retryAfterSeconds(none.RetryAt, now))
-			return
-		case errors.Is(err, ErrNoLogin):
-			refuse(http.StatusServiceUnavailable, errNoLogin, "no subscription login can serve "+prov.Name+" right now", "60")
-			return
-		case err != nil:
-			if ctx.Err() != nil {
-				rec.ErrorType = "client_closed"
-				return
-			}
-			p.logf("gateway: %s pick a login: %v", prov.Name, err)
-			refuse(http.StatusServiceUnavailable, errUnavailable, "the gateway cannot read the "+prov.Name+" logins right now", "60")
+		up, ok := p.pickAndThrottle(w, r, prov, key, avoid, rec)
+		if !ok {
 			return
 		}
-		rec.LoginID = up.LoginID
-		if err := rt.Throttle(ctx, key, up.LoginID); err != nil {
-			var th *ThrottledError
-			if errors.As(err, &th) {
-				refuse(http.StatusTooManyRequests, errThrottled, "this run is sending "+prov.Name+" requests faster than its share of the login",
-					strconv.FormatInt(max(int64(th.Wait/time.Second), 1), 10))
-				return
-			}
-			rec.ErrorType = "client_closed"
-			return
-		}
-		cool := func(status int, h http.Header, reason string) {
-			until := coolUntil(status, h, p.now())
-			if err := rt.Cool(context.WithoutCancel(ctx), key.AccountID, up.LoginID, until, reason); err != nil {
-				p.logf("gateway: %s cool login %s: %v", prov.Name, up.LoginID, err)
-			}
-		}
+		cool := p.cooler(ctx, prov, key, up)
 		// A rate-limited head cools the login before anything reaches the client, so the CLI's own
 		// retry of a passed-through 429 already lands on another login.
 		head := func(resp *http.Response) bool {
@@ -206,4 +160,108 @@ func (p *Proxy) serveRouted(w http.ResponseWriter, r *http.Request, prov *Provid
 			p.logf("gateway: %s refresh login %s: %v", prov.Name, up.LoginID, err)
 		}
 	}
+}
+
+// routeKey is the session a request belongs to, for the Router.
+func routeKey(r *http.Request, prov *Provider, grant gatewayauth.Grant, rec *Record) RouteKey {
+	return RouteKey{AccountID: grant.AccountID, Provider: prov.Name, RunID: grant.RunID, Host: rec.Host,
+		Session: prov.sessionKey(r.Header, grant.SessionID), Expires: grant.ExpiresAt}
+}
+
+// refuseRouted answers a routed request with a gateway-made error, and records it.
+func refuseRouted(w http.ResponseWriter, prov *Provider, rec *Record, status int, typ, msg, retryAfter string) {
+	rec.Status, rec.ErrorType = status, typ
+	if retryAfter != "" {
+		w.Header().Set("Retry-After", retryAfter)
+	}
+	writeError(w, prov, status, typ, msg)
+}
+
+// admit takes one of the run's in-flight slots, or answers the request (429 when the run is at
+// its cap) and says not to go on.
+func (p *Proxy) admit(w http.ResponseWriter, r *http.Request, prov *Provider, key RouteKey, rec *Record) (release func(), ok bool) {
+	release, err := p.Router.Admit(r.Context(), key)
+	if errors.Is(err, ErrRunBusy) {
+		refuseRouted(w, prov, rec, http.StatusTooManyRequests, errRunBusy, "this run already has the most "+prov.Name+" requests in flight it may", "5")
+		return nil, false
+	}
+	if err != nil {
+		rec.ErrorType = "client_closed"
+		return nil, false
+	}
+	return release, true
+}
+
+// pickAndThrottle picks the session's login (not avoid) and takes a token from the run's bucket on
+// it, setting rec's login; or answers the request (429 or 503) and says not to go on.
+func (p *Proxy) pickAndThrottle(w http.ResponseWriter, r *http.Request, prov *Provider, key RouteKey, avoid string, rec *Record) (Upstream, bool) {
+	ctx := r.Context()
+	rt := p.Router
+	up, err := rt.Pick(ctx, key, avoid)
+	var none *NoLoginError
+	switch {
+	case errors.As(err, &none) && !none.RetryAt.IsZero():
+		now := p.now()
+		refuseRouted(w, prov, rec, http.StatusTooManyRequests, errNoLogin, "every "+prov.Name+" subscription login is rate-limited until "+
+			none.RetryAt.UTC().Format(time.RFC3339), retryAfterSeconds(none.RetryAt, now))
+		return Upstream{}, false
+	case errors.Is(err, ErrNoLogin):
+		refuseRouted(w, prov, rec, http.StatusServiceUnavailable, errNoLogin, "no subscription login can serve "+prov.Name+" right now", "60")
+		return Upstream{}, false
+	case err != nil:
+		if ctx.Err() != nil {
+			rec.ErrorType = "client_closed"
+			return Upstream{}, false
+		}
+		p.logf("gateway: %s pick a login: %v", prov.Name, err)
+		refuseRouted(w, prov, rec, http.StatusServiceUnavailable, errUnavailable, "the gateway cannot read the "+prov.Name+" logins right now", "60")
+		return Upstream{}, false
+	}
+	rec.LoginID = up.LoginID
+	if err := rt.Throttle(ctx, key, up.LoginID); err != nil {
+		var th *ThrottledError
+		if errors.As(err, &th) {
+			refuseRouted(w, prov, rec, http.StatusTooManyRequests, errThrottled, "this run is sending "+prov.Name+" requests faster than its share of the login",
+				strconv.FormatInt(max(int64(th.Wait/time.Second), 1), 10))
+			return Upstream{}, false
+		}
+		rec.ErrorType = "client_closed"
+		return Upstream{}, false
+	}
+	return up, true
+}
+
+// cooler cools up's login until the rate-limited response's reset.
+func (p *Proxy) cooler(ctx context.Context, prov *Provider, key RouteKey, up Upstream) func(status int, h http.Header, reason string) {
+	return func(status int, h http.Header, reason string) {
+		until := coolUntil(status, h, p.now())
+		if err := p.Router.Cool(context.WithoutCancel(ctx), key.AccountID, up.LoginID, until, reason); err != nil {
+			p.logf("gateway: %s cool login %s: %v", prov.Name, up.LoginID, err)
+		}
+	}
+}
+
+// serveRoutedWebSocket serves a WebSocket upgrade on the login the Router picks, as serveRouted
+// serves a request, but for a session:
+//
+//   - It holds one of the run's in-flight slots for the session's life: a session carries one
+//     response at a time, so it counts as one request in flight.
+//   - It picks the login by the session's key (affinity) and takes one token from the run's bucket.
+//   - A handshake refused as rate-limited (429, 529) cools the login and reaches the client as
+//     sent; so does a rate-limit error frame inside the session. Nothing is retried or failed over:
+//     once upgraded, the session is the client's, and its own reconnect is picked afresh.
+//
+// It reports whether it ran a session (which records its own rows).
+func (p *Proxy) serveRoutedWebSocket(w http.ResponseWriter, r *http.Request, prov *Provider, rest string, grant gatewayauth.Grant, rec *Record, start time.Time) bool {
+	key := routeKey(r, prov, grant, rec)
+	release, ok := p.admit(w, r, prov, key, rec)
+	if !ok {
+		return false
+	}
+	defer release()
+	up, ok := p.pickAndThrottle(w, r, prov, key, "", rec)
+	if !ok {
+		return false
+	}
+	return p.webSocket(w, r, prov, rest, up, rec, start, p.cooler(r.Context(), prov, key, up))
 }

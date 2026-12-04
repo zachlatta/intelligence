@@ -89,6 +89,9 @@ type Config struct {
 	SpoolMax int64
 	// BrokerSocket is the secret broker's Unix socket, where the secret routes' values come from.
 	BrokerSocket string
+	// WebSockets relays Codex's Responses over WebSocket (Proxy.WebSockets). Off by default:
+	// upgrades are refused and Codex uses HTTP streaming.
+	WebSockets bool
 }
 
 // ParseConfig reads the gateway's flags; each falls back to its INTELLIGENCE_GATEWAY_ variable,
@@ -111,6 +114,13 @@ func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (C
 			return Config{}, fmt.Errorf("INTELLIGENCE_GATEWAY_TRUST_FORWARDED: %w", err)
 		}
 		c.TrustForwarded = b
+	}
+	if v := getenv("INTELLIGENCE_GATEWAY_WEBSOCKETS"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("INTELLIGENCE_GATEWAY_WEBSOCKETS: %w", err)
+		}
+		c.WebSockets = b
 	}
 	if v := getenv("INTELLIGENCE_GATEWAY_SPOOL_DIR"); v != "" {
 		c.SpoolDir = v
@@ -159,6 +169,7 @@ func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (C
 	fs.StringVar(&c.TailscaleSocket, "tailscale-socket", c.TailscaleSocket, "tailscaled's local API socket, for WhoIs; env INTELLIGENCE_GATEWAY_TAILSCALE_SOCKET")
 	fs.BoolVar(&c.TrustForwarded, "trust-forwarded", c.TrustForwarded, "on loopback connections (tailscale serve), take the caller from X-Forwarded-For; env INTELLIGENCE_GATEWAY_TRUST_FORWARDED")
 	fs.StringVar(&c.SpoolDir, "spool-dir", c.SpoolDir, "where request records wait while the database is unreachable; env INTELLIGENCE_GATEWAY_SPOOL_DIR")
+	fs.BoolVar(&c.WebSockets, "websockets", c.WebSockets, "relay Codex's Responses over WebSocket frame by frame (off: upgrades are refused with 403); env INTELLIGENCE_GATEWAY_WEBSOCKETS")
 	fs.Int64Var(&c.SpoolMax, "spool-max-bytes", c.SpoolMax, "the spool's bound; env INTELLIGENCE_GATEWAY_SPOOL_MAX_BYTES")
 	fs.StringVar(&c.CAPath, "ca", c.CAPath, "PEM file with the interception CA's certificate and key; empty intercepts nothing; env INTELLIGENCE_GATEWAY_CA")
 	fs.StringVar(&c.BrokerSocket, "broker-socket", c.BrokerSocket, "the secret broker's Unix socket, for the secret routes; env INTELLIGENCE_GATEWAY_BROKER_SOCKET")
@@ -263,6 +274,7 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		Budgets:                    budgets,
 		TrustForwardedFromLoopback: c.TrustForwarded,
 		TrustedForwarders:          c.TrustedForwarders,
+		WebSockets:                 c.WebSockets,
 	}
 	secrets := &SecretRoutes{
 		Verifier:                   verifier,
@@ -360,8 +372,14 @@ func Serve(ctx context.Context, c Config, httpLn, proxyLn net.Listener) error {
 		proxyWG.Wait()
 		connectDone <- cerr
 	}()
+	// Shutdown does not wait for hijacked connections (WebSocket sessions): the routes' Drain
+	// does, under the same deadline, and cuts what is left after it.
+	sessions, _ := c.Routes.(SessionDrainer)
 	if err != nil {
 		cancel() // the HTTP port failed: cut the tunnels rather than drain them
+		if sessions != nil {
+			_ = sessions.Drain(drain)
+		}
 		if cerr := <-connectDone; cerr != nil && !errors.Is(cerr, context.Canceled) {
 			return errors.Join(err, cerr)
 		}
@@ -374,15 +392,27 @@ func Serve(ctx context.Context, c Config, httpLn, proxyLn net.Listener) error {
 	} else if serr := <-served; serr != nil && !errors.Is(serr, http.ErrServerClosed) {
 		httpErr = serr
 	}
+	var sessionErr error
+	if sessions != nil {
+		sessionErr = sessions.Drain(drain)
+	}
 	connectErr := <-connectDone
 	switch {
-	case errors.Is(httpErr, context.DeadlineExceeded), errors.Is(connectErr, context.DeadlineExceeded):
+	case errors.Is(httpErr, context.DeadlineExceeded), errors.Is(connectErr, context.DeadlineExceeded),
+		errors.Is(sessionErr, context.DeadlineExceeded):
 		return ErrDrainTimeout
 	case httpErr != nil:
 		return httpErr
 	}
 	log.Printf("intelligence gateway drained")
 	return nil
+}
+
+// SessionDrainer is routes that hold connections http.Server.Shutdown does not wait for
+// (WebSocket sessions, which are hijacked): Drain waits for them until ctx ends, then cuts them
+// and returns ctx's error.
+type SessionDrainer interface {
+	Drain(ctx context.Context) error
 }
 
 func handler(c Config) http.Handler {
