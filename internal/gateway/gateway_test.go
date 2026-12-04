@@ -265,6 +265,23 @@ func TestParseFlags(t *testing.T) {
 		delete(env, k)
 	}
 
+	// The secret routes' values come from the broker's socket: its default path unless set.
+	c, err = ParseConfig(nil, getenv, &stderr)
+	if err != nil || c.BrokerSocket != "/run/intelligence-secret-broker/broker.sock" {
+		t.Fatalf("broker socket default %+v %v", c, err)
+	}
+	env["INTELLIGENCE_GATEWAY_BROKER_SOCKET"] = "/run/b/broker.sock"
+	if c, err = ParseConfig(nil, getenv, &stderr); err != nil || c.BrokerSocket != "/run/b/broker.sock" {
+		t.Fatalf("broker socket env %+v %v", c, err)
+	}
+	if c, err = ParseConfig([]string{"-broker-socket", "/s.sock"}, getenv, &stderr); err != nil || c.BrokerSocket != "/s.sock" {
+		t.Fatalf("broker socket flag %+v %v", c, err)
+	}
+	if _, err := ParseConfig([]string{"-broker-socket", "relative.sock"}, getenv, &stderr); err == nil {
+		t.Error("ParseConfig accepted a relative broker socket")
+	}
+	delete(env, "INTELLIGENCE_GATEWAY_BROKER_SOCKET")
+
 	for _, bad := range [][]string{{"-drain-timeout", "-1s"}, {"-drain-timeout", "soon"}, {"extra"}} {
 		if _, err := ParseConfig(bad, getenv, &stderr); err == nil {
 			t.Errorf("ParseConfig(%q) accepted", bad)
