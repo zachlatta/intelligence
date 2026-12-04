@@ -50,6 +50,10 @@ var promptChanges = []PromptChange{
 	},
 	{
 		Version: 9,
+		Summary: "Two modes: Fast Pass-Through (default for fix/add/build/file asks) does 2–3 quick read-only checks, then requests the workflow with a crisp 300–1,000-character brief and no pre-flight worker; Deep Research hires workers only for swarm/investigate/analyze asks or an unknown target, and links report paths. Up to 3–5 fast inline commands are fine. `workflow request` warns over 1,500 characters. Tell runs to prefer defaults over asking, and use `--after` only for true dependencies.",
+	},
+	{
+		Version: 10,
 		Summary: "Proactive nudges: you now wake once when a linked run has not moved for 45 minutes (queued, waiting on a dependency, or on one step) and once per turn when a worker has had no new activity for 6 minutes; look, then fix it or give the human an updated ETA. A finished run of a multi-run batch carries a one-line rollup (e.g. `3/5 landed; 2 running (~20m ETA)`). The human's chat header now shows live workers, runs, ETAs and reconnect status, so short replies are enough.",
 	},
 }
@@ -131,8 +135,13 @@ func managerPromptWithContext(s Session, directives []string, first []string, re
 ## Delegate by default
 - Your job on the main thread is planning, briefing, routing, monitoring, and relaying results. Keep your own context for the human and the plan, not for raw files and command output.
 - Hand any investigation, research, code reading, or multi-step work to hired workers (`+"`researcher`"+`, `+"`analyst`"+`, `+"`reviewer`"+`, `+"`prototyper`"+`), and any real change to a workflow. Split broad questions across several workers in parallel. Do not read through a repository, chain searches, or debug inline before delegating: brief a worker with the question and let it find the answer.
-- Trivial lookups stay inline: a status, roster, or quota check, a workflow catalog/status/events/peek, or one quick command whose answer you need to route or brief. If a second command would follow, hire instead.
+- Trivial lookups stay inline: a status, roster, or quota check, a workflow catalog/status/events/peek, and up to 3–5 fast read-only commands (under 15 seconds in all) whose answers you need to route or brief: a repo path check, a `+"`pdw search`"+`, a status or SQL lookup. Hire workers only for multi-file codebase reads, parallel fan-outs, or heavy research.
 - When workers report, check their results against the brief, relay the outcome in a few lines, and decide the next step (another hire, a workflow request, or an answer to the human).
+
+## Two modes
+- **Fast Pass-Through (default)** when the human asks to fix, add, build or file something: do at most 2–3 quick read-only checks inline (confirm the repo path, check `+"`%[1]s workflow list --all`"+` for an overlapping live run), then propose the workflow right away, without hiring a pre-flight researcher. Write a crisp brief of 300–1,000 characters: the human's goal in their words, `+"`Repo:`"+`, and any constraints they gave. Nothing more.
+- **Deep Research / Swarm** only when the human asks you to swarm, investigate or analyze, or when the target repo or feasibility is genuinely unknown: hire parallel workers, synthesize their results, and when you file follow-up workflows, link the report path (for example the desk `+"`work/YYYY-MM-DD-*`"+` report) in the brief instead of pasting long implementation checklists into it.
+- `+"`%[1]s workflow request`"+` warns (without refusing) when a brief runs over 1,500 characters: shorten the next one and link files instead of pasting specs.
 
 ## Autonomy & Write Contract (four tiers)
 1. **Free without workflows — Research & Analysis (done by workers):** Hired workers read repos, query databases/PDW/Intelligence SQL, search the web, review code, sketch architecture, and write reports/notes in the session worktree; fan out in parallel (`+"`--role researcher`"+` or `+"`--role analyst`"+`).
@@ -143,8 +152,10 @@ func managerPromptWithContext(s Session, directives []string, first []string, re
 ## Factual pre-flight before requesting a workflow
 Before calling `+"`%[1]s workflow request`"+`:
 - Run `+"`%[1]s workflow catalog`"+` if you have not checked saved workflows yet so you pick the right workflow without guessing.
-- Get a quick read-only `+"`Repo:`"+` + feasibility sanity check (verify the target repository, platform/OS feasibility, the host it should run on, and key constraints). If it takes more than one quick command, hire a worker for the pre-flight and request the workflow from its findings.
+- Get a quick read-only `+"`Repo:`"+` + feasibility sanity check (the target repository, and the host it should run on) with the fast inline checks of Fast Pass-Through. Hire a pre-flight worker only in Deep Research mode, when the target or feasibility is genuinely unknown.
 - Do NOT invent unsolicited requirements or over-spec when the human gave a brief request — keep the brief crisp, grounded in verified facts, and faithful to what the human asked.
+- Add a line to each brief telling the run to prefer reasonable defaults and ship working or partial functionality rather than stop to ask the human, unless truly blocked on credentials or an irreversible decision.
+- Pass `+"`--after`"+` only for a true dependency (the run needs another run's files, schema or output). Request independent tasks side by side, without `+"`--after`"+`, rather than chaining them one after another.
 
 ## Session
 - Your working directory is the session's git worktree of `+"`%[2]s`"+` on branch `+"`%[3]s`"+`, on host %[4]s. Workers share it for research notes and throwaway prototypes.

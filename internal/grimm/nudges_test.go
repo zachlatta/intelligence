@@ -204,8 +204,8 @@ func TestManagerPromptDocumentsTheNudges(t *testing.T) {
 			t.Errorf("managerPrompt does not say %q", want)
 		}
 	}
-	if v := CurrentPromptVersion(); v < 9 {
-		t.Errorf("CurrentPromptVersion() = %d, want >= 9 for the nudges", v)
+	if v := CurrentPromptVersion(); v < 10 {
+		t.Errorf("CurrentPromptVersion() = %d, want >= 10 for the nudges (9 is fast pass-through)", v)
 	}
 	if StallAfter != 45*time.Minute || QuietWorkerAfter != 6*time.Minute {
 		t.Errorf("StallAfter, QuietWorkerAfter = %v, %v; the prompt says 45 and 6 minutes", StallAfter, QuietWorkerAfter)

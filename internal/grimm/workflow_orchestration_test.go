@@ -72,8 +72,8 @@ func TestManagerPromptIsControlPlane(t *testing.T) {
 		"planning, briefing, routing, monitoring, and relaying results",
 		"investigation, research, code reading, or multi-step work",
 		"Trivial lookups stay inline",
-		"one quick command",
-		"hire a worker for the pre-flight",
+		"up to 3–5 fast read-only commands",
+		"Hire a pre-flight worker only in Deep Research mode",
 	} {
 		if !strings.Contains(mp, want) {
 			t.Errorf("managerPrompt missing %q", want)

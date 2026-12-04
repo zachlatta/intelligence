@@ -1071,6 +1071,10 @@ for a reported directory is treated the same way. The choice is kept in `workflo
 `workflow_runs.requested_repo`, so approval, dependent starts and Retry keep it. An unreported
 directory is refused (400), or fails a dependent run at start; mapped-project workflows refuse a repo.
 
+**Brief length.** `intelligence grimm ctl workflow request` files a brief of any length, but when the
+task input runs over 1,500 characters its output adds a warning: keep the brief to the goal, `Repo:`
+and the human's constraints, and link report files rather than pasting specs.
+
 **Dependencies.** A run or run proposal can wait on other runs or run proposals of the account:
 `"dependsOn"` (UUIDs) and `"dependencyCondition"` (`on_success`, the default, or `on_any_finish`)
 on `POST /api/workflow-runs` or `POST /api/workflow-proposals`, or repeatable `--after <id or
@@ -2069,7 +2073,9 @@ Grimm is the home page (`/`): a multi-agent coding session. One **manager** agen
 plans, routes work and questions to them, reviews what they did and reports back. It is a control
 plane: its instructions send any investigation, research, code reading or multi-step work to
 workers (and real changes to workflows), and keep only trivial lookups (a status, roster or quota
-check, or one quick command) on the main thread. The workers
+check, or up to 3–5 fast read-only commands) on the main thread. A plain fix, add or build request
+goes straight to a workflow with a crisp brief (Fast Pass-Through); workers fan out only to swarm,
+investigate or analyze, or when the target is unknown (Deep Research). The workers
 talk to each other and to the manager on the session's **bus**. Every agent is a Paseo agent on
 the session's host, started and steered through the host command queue, so no login or process
 lives on the server, and every bit of a session's state is in the `grimm_*` tables, so a
