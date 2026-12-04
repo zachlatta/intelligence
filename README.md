@@ -653,7 +653,9 @@ each CLI behaves behind it.
   `promptTokenCount` less `cachedContentTokenCount` is the input, the cached part the cache read,
   and `candidatesTokenCount` plus `thoughtsTokenCount` the output (the thoughts its reasoning), so
   the classes add up to `totalTokenCount`. Intercepted requests are recorded too, their path
-  prefixed with the host. Google sends no quota headers.
+  prefixed with the host, and routed like the routes' (the same Router: session affinity,
+  failover on a rate limit, the in-flight cap and token buckets, and token caps). Google sends no
+  quota headers.
 - **WebSockets, off by default.** With `-websockets` (`INTELLIGENCE_GATEWAY_WEBSOCKETS=true`) the
   gateway relays Codex's Responses over WebSocket: only `GET /backend-api/codex/responses` with an
   Upgrade (what the built-in ChatGPT provider, or a custom one with `supports_websockets = true`,
