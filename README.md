@@ -204,8 +204,11 @@ The hierarchy is hosts > workspaces > agents:
   the held access token and the sign-in end, refresh schedule and last error, and the grant only as
   AES-256-GCM ciphertext sealed with `INTELLIGENCE_SECRETS_KEY` and bound to its row),
   `broker_refreshes` (each refresh it made, never a token) and `devbox_credential_leases` (each
-  host's lease of a broker login: slot, the Claude login it starts on, end, syncs, revocation):
-  Subscription broker, below.
+  host's lease of a broker login: slot, the Claude login it starts on, end, syncs, revocation),
+  `broker_lease_hosts` (the hosts the broker leases to on its own; `pdw` marks those that also get
+  an ephemeral PDW token) and `host_pdw_tokens` (each PDW token minted for a host: PDW's token id,
+  its end and idle timeout, syncs, why and when it was revoked here and in PDW, and the token only
+  as ciphertext sealed with `INTELLIGENCE_SECRETS_KEY`): Subscription broker, below.
 - `devbox_proposals`, `devbox_instances` (each ephemeral burst devbox's lifecycle state, timers,
   accrued spend, `wiping_started_at`, `wipe_method` and `wipe_verified_at` recorded before deletion,
   and `step`/`step_at`: the provisioning step under way, `order`, `robot_ready`, `rescue`, `install`,
@@ -284,6 +287,20 @@ own, and is the only thing that ever refreshes it (`internal/subbroker`).
   `intelligence broker wipe` on the devbox. A lease past its end expires (`revoke_reason =
   'expired'`) and wipes the same way. A devbox lost at teardown holds no refresh token: at most
   access tokens that end within an hour (Antigravity), 8 hours (Claude) or 10 days (Codex).
+- **PDW access** (`internal/pdwtokens`). With `DEVBOXES_PDW_ADMIN_TOKEN`, each host the broker
+  leases to with `broker_lease_hosts.pdw` on (every devbox, from when it turns ready; a long-lived
+  host only when set with `"pdw": true` on `POST /api/broker/hosts`, below) gets its own PDW token in its lease sync, like a
+  Tailscale ephemeral key: agent scope (PDW's tools API only, what the `pdw` CLI calls), a hard end
+  (`DEVBOXES_PDW_TOKEN_TTL`, default 24 hours) and an idle timeout (`DEVBOXES_PDW_IDLE_TIMEOUT`,
+  default 4 hours), named after the host in PDW's token list. The host writes it RAM-only as the
+  `pdw` CLI's config (`pdw-config.json` in its leased-credentials directory) and links
+  `~/.config/pdw/config.json` to it unless the host has its own `pdw` login there, so every agent's
+  `pdw` is signed in and no token reaches a disk. The server replaces the token before half its idle
+  timeout (or TTL) has passed, so it never idles out under an agent, and revokes the old one in PDW
+  five minutes later; when PDW cannot mint, the host keeps the one it holds. Teardown (with the
+  leases) or leaving the broker revokes it here at once and in PDW within a minute; a box that dies
+  without a teardown holds a token that ends on its own. Each devbox's agents reach PDW directly,
+  not through the agent proxy (Ephemeral devboxes, below).
 
 ### Hosts that come and go
 
@@ -3467,11 +3484,25 @@ origin (another site's request is refused with 403), and those with a body must 
   leases; `{"leases": [...]}` without files. 404 for a host not in the account.
 - `POST /api/broker/leases/revoke` with `{"host", "reason"}` (`teardown` or `manual`, the
   default): signed-in session only. Ends every live lease of the host; `{"revoked": n}`.
+- `POST /api/broker/hosts` with `{"host", "providers", "leaseHours", "pdw"}`: signed-in session
+  only (the Credentials page's **Lease**). The broker leases the host those providers' logins on
+  its own and renews each lease before it ends (`broker_lease_hosts`); with `"pdw": true` the host
+  also gets an ephemeral PDW token (Subscription broker's PDW access, above). A new host defaults
+  to `["claude", "codex"]`, 24-hour leases and no PDW access; on a host already there, an omitted
+  `providers` or `pdw` keeps what it has, so turning PDW access on is `{"host", "pdw": true}` and
+  editing providers leaves PDW access as it is. Answers the host's settings (`host`, `kind`,
+  `providers`, `leaseHours`, `enabled`, `pdw`). 404 for a host not in the account, 400 for an
+  unknown provider or `leaseHours` outside 1 to 24.
+- `DELETE /api/broker/hosts/{host}`: signed-in session only. Stops leasing to the host and ends
+  its leases and PDW token (`policy`); its next sync wipes its files.
 - `POST /api/broker/leases/sync` with `{}` and `Authorization: Bearer <the host's key>`: the
   devbox's lease sync. `{"leases": [{"provider", "login", "plan", "slot", "active", "expiresAt",
   "accessExpiresAt", "loginExpiresAt", "file"}]}` (`file` is base64 of the access-token-only
-  credential file; `Cache-Control: no-store`); an empty list for a host with no live lease. 503
-  without `INTELLIGENCE_SECRETS_KEY`.
+  credential file; `Cache-Control: no-store`); an empty list for a host with no live lease. An
+  active devbox also gets `"git"` (its GitHub credentials), and a host with PDW access `"pdw"`:
+  `{"baseUrl", "clientName", "token", "tokenId", "expiresAt"}`, its ephemeral PDW token (PDW
+  access, above; a PDW failure leaves it out and is logged, never failing the sync). 503 without
+  `INTELLIGENCE_SECRETS_KEY`.
 - `POST /api/workflow-runs/{id}/cancel` with `{}`: ends the run and
   stops its orchestrator (204).
 - `POST /api/workflow-runs/{id}/moves` with `{"move", "directory", "step", "summary", "why",
@@ -3812,7 +3843,9 @@ Host (in `~/.config/intelligence/host.env`):
   (`hostclient.AgentProxyEnv`). The proxy refuses any other host, so an agent's `curl` to a site off
   both lists fails.
 - `HOST_AGENT_NO_PROXY`: extra hosts (comma-separated names, addresses or CIDR ranges) those agents
-  reach directly; from the server's `DEVBOXES_AGENT_NO_PROXY`.
+  reach directly; from the server's `DEVBOXES_AGENT_NO_PROXY` and its PDW's host
+  (`DEVBOXES_PDW_URL`, else `PDW_URL`), which the proxy refuses. On a host enrolled by hand that
+  sets `HOST_AGENT_PROXY`, add PDW's host here too, or its agents' `pdw` gets `CONNECT Forbidden`.
 
 Hosts were called dev boxes until migration `0011`. A host installed then runs the new binary when
 it updates itself, from its old unit, and keeps working: `intelligence devbox` is `intelligence host`,
@@ -3864,7 +3897,10 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   (`DEVBOXES_SERVER_URL`) on its first boot. With `DEVBOXES_AGENT_PROXY_URL` (an HTTP CONNECT
   proxy on the tailnet, on a US network) its agents reach Claude, OpenAI and Google through it
   (`HOST_AGENT_PROXY`, above), so the plans see one US network rather than a European datacenter;
-  `DEVBOXES_AGENT_NO_PROXY` adds hosts they reach directly. Every box of an account also presents
+  `DEVBOXES_AGENT_NO_PROXY` adds hosts they reach directly, as does PDW's host
+  (`DEVBOXES_PDW_URL`, else `PDW_URL`) on its own. With `DEVBOXES_PDW_ADMIN_TOKEN` (a PDW secret
+  that may mint and revoke tokens; it needs `INTELLIGENCE_SECRETS_KEY`) each box's `pdw` is signed
+  in with its own ephemeral token (Subscription broker's PDW access, above). Every box of an account also presents
   one synthetic device to each provider (`ephemeral_host_device_ids`: Claude's `machineID` and `userID`,
   Codex's and agy's `installation_id`, written into the box before its first boot), not a new
   machine per box. Boxes are named `<prefix>-YYYYMMDD-<6 hex>`;

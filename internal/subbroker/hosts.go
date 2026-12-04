@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/pdwtokens"
 )
 
 // ErrNoLogin: no such broker login in the account.
@@ -30,12 +32,16 @@ var DefaultHostProviders = []string{Claude, Codex}
 // LeaseHost is a host the broker leases to on its own (broker_lease_hosts), renewing each lease
 // before it ends.
 type LeaseHost struct {
-	Host       string    `json:"host"`
-	Kind       string    `json:"kind"`
-	Providers  []string  `json:"providers"`
-	LeaseHours int       `json:"leaseHours"`
-	Enabled    bool      `json:"enabled"`
-	UpdatedAt  time.Time `json:"updatedAt,omitzero"`
+	Host       string   `json:"host"`
+	Kind       string   `json:"kind"`
+	Providers  []string `json:"providers"`
+	LeaseHours int      `json:"leaseHours"`
+	Enabled    bool     `json:"enabled"`
+	// PDW: the host also gets an ephemeral PDW token (internal/pdwtokens). Always on for a
+	// devbox; off by default for a long-lived host, which keeps its own pdw login. Nil in a
+	// request keeps the host's current setting; an answer always sets it.
+	PDW       *bool     `json:"pdw"`
+	UpdatedAt time.Time `json:"updatedAt,omitzero"`
 }
 
 func (b *Broker) loginByID(ctx context.Context, q querier, account int64, id string) (Login, error) {
@@ -134,8 +140,10 @@ func validProviders(ps []string) error {
 }
 
 // SetLeaseHost makes h.Host one the broker leases to on its own (or changes how), and leases to
-// it at once. Defaults: kind host, DefaultHostProviders (every provider for a devbox), 24-hour
-// leases, enabled. The host must be the account's; a host never adds itself (this is a signed-in
+// it at once. Defaults for a new host: kind host, DefaultHostProviders (every provider for a
+// devbox), 24-hour leases, enabled, no PDW access (always on for a devbox). For a host already
+// there, nil Providers and nil PDW keep what it has, so a caller that sets one (the Credentials
+// page sends only providers) never resets the other. The host must be the account's; a host never adds itself (this is a signed-in
 // write, or the devbox reconciler's).
 func (b *Broker) SetLeaseHost(ctx context.Context, account int64, h LeaseHost) (LeaseHost, error) {
 	if h.Kind == "" {
@@ -144,7 +152,8 @@ func (b *Broker) SetLeaseHost(ctx context.Context, account int64, h LeaseHost) (
 	if h.Kind != KindHost && h.Kind != KindDevbox {
 		return h, invalid(fmt.Errorf("kind %q: want host or devbox", h.Kind))
 	}
-	if h.Providers == nil {
+	keepProviders := h.Providers == nil
+	if keepProviders {
 		h.Providers = DefaultHostProviders
 		if h.Kind == KindDevbox {
 			h.Providers = Providers
@@ -155,6 +164,10 @@ func (b *Broker) SetLeaseHost(ctx context.Context, account int64, h LeaseHost) (
 	}
 	if h.LeaseHours == 0 {
 		h.LeaseHours = 24
+	}
+	if h.Kind == KindDevbox {
+		on := true
+		h.PDW = &on
 	}
 	if h.LeaseHours < 1 || h.LeaseHours > 24 {
 		return h, invalid(errors.New("leaseHours: want 1 to 24"))
@@ -169,27 +182,38 @@ func (b *Broker) SetLeaseHost(ctx context.Context, account int64, h LeaseHost) (
 		}
 		now := b.now().UTC()
 		h.UpdatedAt = now
-		if _, err := tx.Exec(ctx, `INSERT INTO broker_lease_hosts (account_id, host, kind, providers, lease_hours, enabled, created_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, true, $6, $6)
-			ON CONFLICT (account_id, host) DO UPDATE SET kind = EXCLUDED.kind, providers = EXCLUDED.providers,
-				lease_hours = EXCLUDED.lease_hours, enabled = true, updated_at = EXCLUDED.updated_at`,
-			account, h.Host, h.Kind, h.Providers, h.LeaseHours, now); err != nil {
+		var pdw bool
+		if err := tx.QueryRow(ctx, `INSERT INTO broker_lease_hosts (account_id, host, kind, providers, lease_hours, enabled, pdw, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, $5, true, coalesce($7::boolean, false), $6, $6)
+			ON CONFLICT (account_id, host) DO UPDATE SET kind = EXCLUDED.kind,
+				providers = CASE WHEN $8::boolean THEN broker_lease_hosts.providers ELSE EXCLUDED.providers END,
+				lease_hours = EXCLUDED.lease_hours, enabled = true,
+				pdw = coalesce($7::boolean, broker_lease_hosts.pdw), updated_at = EXCLUDED.updated_at
+			RETURNING providers, pdw`,
+			account, h.Host, h.Kind, h.Providers, h.LeaseHours, now, h.PDW, keepProviders).Scan(&h.Providers, &pdw); err != nil {
 			return err
 		}
+		h.PDW = &pdw
 		h.Enabled = true
 		return b.renewHostTx(ctx, tx, account, h.Host, now)
 	})
 	return h, err
 }
 
-// RemoveLeaseHost stops leasing to host on its own and ends its live leases ('policy').
+// RemoveLeaseHost stops leasing to host on its own and ends its live leases and PDW token
+// ('policy').
 func (b *Broker) RemoveLeaseHost(ctx context.Context, account int64, host string) error {
 	return pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `DELETE FROM broker_lease_hosts WHERE account_id = $1 AND host = $2`, account, host); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `UPDATE devbox_credential_leases SET revoked_at = $3, revoke_reason = 'policy'
-			WHERE account_id = $1 AND host = $2 AND revoked_at IS NULL`, account, host, b.now().UTC())
+		now := b.now().UTC()
+		if _, err := tx.Exec(ctx, `UPDATE devbox_credential_leases SET revoked_at = $3, revoke_reason = 'policy'
+			WHERE account_id = $1 AND host = $2 AND revoked_at IS NULL`, account, host, now); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE host_pdw_tokens SET revoked_at = $3, revoke_reason = 'policy'
+			WHERE account_id = $1 AND host = $2 AND revoked_at IS NULL`, account, host, now)
 		return err
 	})
 }
@@ -260,17 +284,20 @@ func (b *Broker) RenewHosts(ctx context.Context) (int, error) {
 }
 
 // EnableDevboxTx makes a devbox that just turned ready one the broker leases every provider to on
-// its own; its first lease sync (within a minute) gets them. In the reconciler's transaction.
+// its own, with an ephemeral PDW token (internal/pdwtokens); its first lease sync (within a
+// minute) gets them. In the reconciler's transaction.
 func EnableDevboxTx(ctx context.Context, tx pgx.Tx, account int64, host string, now time.Time) error {
-	_, err := tx.Exec(ctx, `INSERT INTO broker_lease_hosts (account_id, host, kind, providers, lease_hours, enabled, created_at, updated_at)
-		VALUES ($1, $2, 'devbox', $3, 24, true, $4, $4)
-		ON CONFLICT (account_id, host) DO UPDATE SET kind = 'devbox', providers = EXCLUDED.providers, enabled = true, updated_at = EXCLUDED.updated_at`,
+	_, err := tx.Exec(ctx, `INSERT INTO broker_lease_hosts (account_id, host, kind, providers, lease_hours, enabled, pdw, created_at, updated_at)
+		VALUES ($1, $2, 'devbox', $3, 24, true, true, $4, $4)
+		ON CONFLICT (account_id, host) DO UPDATE SET kind = 'devbox', providers = EXCLUDED.providers, enabled = true, pdw = true, updated_at = EXCLUDED.updated_at`,
 		account, host, Providers, now)
 	return err
 }
 
-// RevokeHostTx ends every live lease of host and stops leasing to it (a devbox's teardown), in
-// the caller's transaction. The host's next sync (if it still has a key) wipes its files.
+// RevokeHostTx ends every live lease of host and its PDW token and stops leasing to it (a devbox's
+// teardown), in the caller's transaction. The host's next sync (if it still has a key) wipes its
+// files; the PDW token sweep (pdwtokens.Issuer) revokes the token in PDW. It returns how many
+// leases it ended.
 func RevokeHostTx(ctx context.Context, tx pgx.Tx, host, reason string, now time.Time) (int, error) {
 	if !slices.Contains(RevokeReasons, reason) {
 		return 0, invalid(fmt.Errorf("revoke reason %q: want teardown or manual", reason))
@@ -280,5 +307,11 @@ func RevokeHostTx(ctx context.Context, tx pgx.Tx, host, reason string, now time.
 	}
 	tag, err := tx.Exec(ctx, `UPDATE devbox_credential_leases SET revoked_at = $3, revoke_reason = $2
 		WHERE host = $1 AND revoked_at IS NULL`, host, reason, now)
-	return int(tag.RowsAffected()), err
+	if err != nil {
+		return 0, err
+	}
+	if _, err := pdwtokens.RevokeHostTx(ctx, tx, host, reason, now); err != nil {
+		return 0, err
+	}
+	return int(tag.RowsAffected()), nil
 }
