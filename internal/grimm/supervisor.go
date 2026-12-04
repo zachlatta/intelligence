@@ -533,13 +533,18 @@ func (s *Service) reconcileLiveManager(ctx context.Context, tx pgx.Tx, sess *Ses
 		return false, err
 	}
 
-	// 1. If the session's requested manager provider/model/thinking changed, provider session resume
-	// is impossible: persist the rebuild flag, archive the old manager, and start a new one with
-	// rebuilt context (or defer until worktree/sandbox is ready or the next human message).
+	// 1. If the session's requested manager provider/model/thinking/speed changed, provider session
+	// resume is impossible (a codex speed is fixed when Paseo makes the agent): persist the rebuild
+	// flag, archive the old manager, and start a new one with rebuilt context (or defer until
+	// worktree/sandbox is ready or the next human message).
 	modelChanged := sess.ManagerProvider != "" &&
-		(sess.ManagerProvider != m.Provider || sess.ManagerModel != m.Model || (sess.ManagerThinking != "" && sess.ManagerThinking != m.Thinking))
+		(sess.ManagerProvider != m.Provider || sess.ManagerModel != m.Model || (sess.ManagerThinking != "" && sess.ManagerThinking != m.Thinking) ||
+			(m.Provider == "codex" && sess.ManagerServiceTier != m.ServiceTier))
 	if modelChanged {
 		reason := fmt.Sprintf("manager model changed from %s/%s to %s/%s", m.Provider, m.Model, sess.ManagerProvider, sess.ManagerModel)
+		if sess.ManagerProvider == m.Provider && sess.ManagerModel == m.Model && sess.ManagerServiceTier != m.ServiceTier {
+			reason = fmt.Sprintf("manager speed changed from %s to %s", tierName(m.ServiceTier), tierName(sess.ManagerServiceTier))
+		}
 		if _, err := tx.Exec(ctx, `UPDATE grimm_sessions SET needs_context_rebuild = true, context_rebuild_reason = $2 WHERE id = $1`, sess.ID, reason); err != nil {
 			return false, err
 		}
@@ -557,8 +562,12 @@ func (s *Service) reconcileLiveManager(ctx context.Context, tx pgx.Tx, sess *Ses
 				return false, err
 			}
 		}
+		to := sess.ManagerProvider + "/" + sess.ManagerModel
+		if sess.ManagerServiceTier != "" {
+			to += " at " + sess.ManagerServiceTier
+		}
 		if _, err := s.threadRow(ctx, tx, *sess, "notice", "intelligence",
-			fmt.Sprintf("Switched Grimm to %s/%s with rebuilt session context.", sess.ManagerProvider, sess.ManagerModel), nil); err != nil {
+			fmt.Sprintf("Switched Grimm to %s with rebuilt session context.", to), nil); err != nil {
 			return false, err
 		}
 		return true, event(ctx, tx, *sess, "intelligence", "manager_rebuild", "info", "Rebuilt manager after "+reason, nil)

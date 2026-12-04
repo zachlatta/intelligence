@@ -25,6 +25,7 @@ var reserved = map[string]bool{ManagerName: true, "manager": true, "all": true, 
 // prompt already had.
 type Worker struct {
 	Name, Role, Provider, Model, Thinking, Login, LongWindow, Host, AgentID, Status, Task, LastResponse string
+	ServiceTier                                                                                         string // codex speed ("" is the default)
 	DirectiveSeq                                                                                        int
 }
 
@@ -37,8 +38,11 @@ type Hire struct {
 	Model    string `json:"model,omitempty"` // provider/model or bare model id (opt-in direct model hiring)
 	Task     string `json:"task"`
 	Budget   int    `json:"budget"` // hires its own subtree may make (0: it cannot hire)
-	Peers    []string
-	Parent   string `json:"-"` // the worker hiring it; "" is the manager or the human
+	// ServiceTier is a codex speed (priority or ultrafast; "" is Paseo's default). With no
+	// provider named, a hire with a speed is a codex hire.
+	ServiceTier string `json:"serviceTier,omitempty"`
+	Peers       []string
+	Parent      string `json:"-"` // the worker hiring it; "" is the manager or the human
 }
 
 var nonName = regexp.MustCompile(`[^a-z0-9_-]+`)
@@ -178,6 +182,15 @@ func (s *Service) hire(ctx context.Context, tx pgx.Tx, sess Session, h Hire, act
 	if err != nil {
 		return Worker{}, Candidate{}, err
 	}
+	tier := strings.ToLower(strings.TrimSpace(h.ServiceTier))
+	if tier != "" {
+		if err := checkServiceTier("the hire's", "codex", tier); err != nil {
+			return Worker{}, Candidate{}, err
+		}
+		if prefer == "" {
+			prefer = "codex" // only codex takes a speed
+		}
+	}
 	if bareModel {
 		prov, err := resolveModelProvider(ctx, tx, sess.Host, prefer)
 		if err != nil {
@@ -187,6 +200,9 @@ func (s *Service) hire(ctx context.Context, tx pgx.Tx, sess Session, h Hire, act
 	}
 	c, err := pick(ctx, tx, sess, role, prefer)
 	if err != nil {
+		return Worker{}, Candidate{}, err
+	}
+	if err := checkServiceTier("the hire's", c.Provider, tier); err != nil {
 		return Worker{}, Candidate{}, err
 	}
 	name := nextName(taken, h.Name)
@@ -219,7 +235,7 @@ func (s *Service) hire(ctx context.Context, tx pgx.Tx, sess Session, h Hire, act
 	}
 	spot := Spot{Name: name, Role: role, Task: task, Parent: parentName, Budget: h.Budget, Depth: depth}
 	cmd, err := enqueue(ctx, tx, sess.Host, hostclient.CreateAgentKind, hostclient.CreateAgentArgs{
-		WorkspaceID: sess.WorkspaceID, Provider: c.Provider, Model: c.Model, Thinking: c.Thinking, Mode: c.Mode(),
+		WorkspaceID: sess.WorkspaceID, Provider: c.Provider, Model: c.Model, Thinking: c.Thinking, ServiceTier: tier, Mode: c.Mode(),
 		Title: fmt.Sprintf("Grimm/%s (%s)", name, role), Prompt: workerTreePrompt(sess, spot, peers, texts),
 		Labels: map[string]string{SessionLabel: sess.ID, RoleLabel: role, NameLabel: name, LiveLabel: hostclient.LiveSteady},
 		Login:  c.Login, // the balancer's pick: on a broker host, its own RAM credentials
@@ -228,13 +244,17 @@ func (s *Service) hire(ctx context.Context, tx pgx.Tx, sess Session, h Hire, act
 		return Worker{}, Candidate{}, err
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO grimm_workers (session_id, account_id, name, role, provider, model, thinking, mode, login,
-		long_window, score, remaining_pct, host, command_id, task, directive_seq, turn_at, created_at, parent, depth, hire_budget)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $17, nullif($18, ''), $19, $20)`,
+		long_window, score, remaining_pct, host, command_id, task, directive_seq, turn_at, created_at, parent, depth, hire_budget, service_tier)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $17, nullif($18, ''), $19, $20, $21)`,
 		sess.ID, sess.Account, name, role, c.Provider, c.Model, c.Thinking, c.Mode(), c.Login, c.LongWindow, c.Score, c.RemainingPct,
-		sess.Host, cmd.ID, task, maxSeq, s.now(), parentName, depth, h.Budget); err != nil {
+		sess.Host, cmd.ID, task, maxSeq, s.now(), parentName, depth, h.Budget, tier); err != nil {
 		return Worker{}, Candidate{}, err
 	}
-	line := fmt.Sprintf("Hired %s (%s) on %s [%s %s, rem=%s, score=%s]", name, role, c.Spec(), c.Login, c.LongWindow, pct(c.RemainingPct), signed(c.Score))
+	spec := c.Spec()
+	if tier != "" {
+		spec += " at " + tier
+	}
+	line := fmt.Sprintf("Hired %s (%s) on %s [%s %s, rem=%s, score=%s]", name, role, spec, c.Login, c.LongWindow, pct(c.RemainingPct), signed(c.Score))
 	if h.Budget > 0 {
 		line += fmt.Sprintf(" with a hire budget of %d", h.Budget)
 	}
@@ -259,20 +279,25 @@ func (s *Service) hire(ctx context.Context, tx pgx.Tx, sess Session, h Hire, act
 		return Worker{}, Candidate{}, err
 	}
 	w := Worker{Name: name, Role: role, Provider: c.Provider, Model: c.Model, Thinking: c.Thinking, Login: c.Login, LongWindow: c.LongWindow,
-		Host: sess.Host, Status: "starting", Task: task, DirectiveSeq: maxSeq}
+		Host: sess.Host, Status: "starting", Task: task, DirectiveSeq: maxSeq, ServiceTier: tier}
 	return w, c, notify(ctx, tx, sess.ID)
 }
 
 // HiredLine starts with "hired <name> (<role>) on <provider>/<model>": the page's labeller parses it.
+// A codex speed follows the model ("on codex/gpt-6.2-sol at ultrafast [...]").
 func HiredLine(w Worker) string {
-	return fmt.Sprintf("hired %s (%s) on %s/%s [%s %s]", w.Name, w.Role, w.Provider, w.Model, w.Login, w.LongWindow)
+	speed := ""
+	if w.ServiceTier != "" {
+		speed = " at " + w.ServiceTier
+	}
+	return fmt.Sprintf("hired %s (%s) on %s/%s%s [%s %s]", w.Name, w.Role, w.Provider, w.Model, speed, w.Login, w.LongWindow)
 }
 
 func worker(ctx context.Context, tx pgx.Tx, session, name string) (Worker, error) {
 	var w Worker
-	err := tx.QueryRow(ctx, `SELECT name, role, provider, model, thinking, login, long_window, host, agent_id, status, task, last_response, directive_seq
+	err := tx.QueryRow(ctx, `SELECT name, role, provider, model, thinking, login, long_window, host, agent_id, status, task, last_response, directive_seq, service_tier
 		FROM grimm_workers WHERE session_id = $1 AND name = $2`, session, strings.ToLower(strings.TrimSpace(name))).
-		Scan(&w.Name, &w.Role, &w.Provider, &w.Model, &w.Thinking, &w.Login, &w.LongWindow, &w.Host, &w.AgentID, &w.Status, &w.Task, &w.LastResponse, &w.DirectiveSeq)
+		Scan(&w.Name, &w.Role, &w.Provider, &w.Model, &w.Thinking, &w.Login, &w.LongWindow, &w.Host, &w.AgentID, &w.Status, &w.Task, &w.LastResponse, &w.DirectiveSeq, &w.ServiceTier)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return w, refuse(404, "no worker named %s in this session", name)
 	}

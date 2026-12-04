@@ -81,6 +81,7 @@ export interface GrimmCreateSessionRequest {
   managerProvider: string;
   managerModel: string;
   managerThinking: string;
+  managerServiceTier?: string;
   sandbox: boolean;
   sandboxImage: string;
 }
@@ -97,6 +98,7 @@ export interface GrimmUpdateSessionRequest {
   managerProvider?: string | null;
   managerModel?: string | null;
   managerThinking?: string | null;
+  managerServiceTier?: string | null;
 }
 
 export interface GrimmWorktreeDiffResponse {

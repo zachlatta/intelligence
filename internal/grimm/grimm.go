@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -173,6 +174,7 @@ type Session struct {
 	ManagerProvider      string
 	ManagerModel         string
 	ManagerThinking      string
+	ManagerServiceTier   string // codex speed asked for the manager ("" is Paseo's default)
 	Sandbox              bool
 	SandboxImage         string
 	SandboxStatus        string
@@ -201,12 +203,12 @@ func session(ctx context.Context, tx pgx.Tx, account int64, id string) (Session,
 	}
 	var s Session
 	err := tx.QueryRow(ctx, `SELECT id::text, account_id, host, repo, title, branch, workspace_id, workspace_error, max_workers, max_depth, status,
-		requested_manager_provider, requested_manager_model, requested_manager_thinking,
+		requested_manager_provider, requested_manager_model, requested_manager_thinking, requested_manager_service_tier,
 		container, container_image, container_status, container_id, container_error,
 		needs_context_rebuild, context_rebuild_reason
 		FROM grimm_sessions WHERE id = $1 AND ($2 = 0 OR account_id = $2)`, id, account).
 		Scan(&s.ID, &s.Account, &s.Host, &s.Repo, &s.Title, &s.Branch, &s.WorkspaceID, &s.WorkspaceError, &s.MaxWorkers, &s.MaxDepth, &s.Status,
-			&s.ManagerProvider, &s.ManagerModel, &s.ManagerThinking,
+			&s.ManagerProvider, &s.ManagerModel, &s.ManagerThinking, &s.ManagerServiceTier,
 			&s.Sandbox, &s.SandboxImage, &s.SandboxStatus, &s.SandboxContainerID, &s.SandboxError,
 			&s.NeedsContextRebuild, &s.ContextRebuildReason)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -318,6 +320,30 @@ func cut(s string, n int) string {
 		s = s[:len(s)-1]
 	}
 	return s + " …"
+}
+
+// checkServiceTier says why an agent on provider cannot run at the codex speed tier, if it
+// cannot: only codex takes one, and only Paseo's tiers (workflow.ServiceTiers), as for a
+// workflow's codex orchestrator.
+func checkServiceTier(who, provider, tier string) error {
+	if tier == "" {
+		return nil
+	}
+	if !slices.Contains(workflow.ServiceTiers, tier) {
+		return badRequest("%s speed %q: want %s, or empty for the default", who, tier, strings.Join(workflow.ServiceTiers, " or "))
+	}
+	if provider != "codex" {
+		return badRequest("%s speed %s is for codex only; %s takes no speed", who, tier, provider)
+	}
+	return nil
+}
+
+// tierName is a codex speed as people read it: "" is the default.
+func tierName(tier string) string {
+	if tier == "" {
+		return "the default"
+	}
+	return tier
 }
 
 func utf8Valid(s string) bool { return strings.ToValidUTF8(s, "�") == s }

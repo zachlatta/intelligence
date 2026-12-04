@@ -2858,9 +2858,10 @@ worktree failed: ` + s.workspace_error : ""}`;
     const mgrProv = s.manager_provider || "claude";
     const mgrModel = s.manager_model || "claude-opus-5-5";
     const mgrThinking = s.manager_thinking ? ` (${s.manager_thinking})` : "";
+    const mgrSpeed = s.manager_service_tier ? ` · ${s.manager_service_tier}` : "";
     const moreModelVal = $("#g-more-model-val");
     if (moreModelVal)
-      moreModelVal.textContent = `${mgrModel}${mgrThinking}`;
+      moreModelVal.textContent = `${mgrModel}${mgrThinking}${mgrSpeed}`;
     const modelEl = $("#g-model");
     const pickerDot = $("#g-picker-dot");
     const pickerBtn = $("#g-picker-btn");
@@ -2901,7 +2902,7 @@ worktree failed: ` + s.workspace_error : ""}`;
       pickerDot.dataset.state = st;
     const working = st === "working" || st === "starting";
     if (modelEl) {
-      modelEl.textContent = ` · ${shortModelName(mgrModel, s.manager_thinking)}`;
+      modelEl.textContent = ` · ${shortModelName(mgrModel, s.manager_thinking)}${mgrSpeed}`;
     }
     const stateLabels = {
       idle: "Idle",
@@ -2931,7 +2932,7 @@ worktree failed: ` + s.workspace_error : ""}`;
     const mgrAgent = s.manager_agent_id ? " · agent " + String(s.manager_agent_id).slice(0, 8) : "";
     const mgrTurns = s.manager_turns != null ? ` · ${s.manager_turns} turns` : "";
     if (pill)
-      pill.title = `Manager: ${mgrProv}/${mgrModel}${mgrThinking}${s.manager_login ? " on " + s.manager_login : ""}${mgrAgent}${mgrTurns}${s.manager_error ? `
+      pill.title = `Manager: ${mgrProv}/${mgrModel}${mgrThinking}${mgrSpeed}${s.manager_login ? " on " + s.manager_login : ""}${mgrAgent}${mgrTurns}${s.manager_error ? `
 ` + s.manager_error : ""}`;
     if (typingEl)
       typingEl.hidden = !working;
@@ -5773,6 +5774,16 @@ ${d.text}`))
     const modelSel = $("#g-new-model");
     const thinkWrap = $("#g-new-thinking-wrap");
     const thinkSel = $("#g-new-thinking");
+    const speedWrap = $("#g-new-speed-wrap");
+    const speedSel = $("#g-new-speed");
+    const syncSpeed = () => {
+      if (!speedWrap || !speedSel)
+        return;
+      const codex = !!modelSel && modelSel.value.startsWith("codex/");
+      if (!codex)
+        speedSel.value = "";
+      speedWrap.hidden = !codex;
+    };
     const sbxCheck = $("#g-new-sandbox");
     const sbxHint = $("#g-new-sandbox-hint");
     const sbxImgWrap = $("#g-new-sandbox-image-wrap");
@@ -5876,11 +5887,15 @@ ${d.text}`))
         }
         fillThinking();
       }
+      syncSpeed();
       syncSandbox();
     };
     host.addEventListener("change", fill);
     if (modelSel)
-      modelSel.addEventListener("change", fillThinking);
+      modelSel.addEventListener("change", () => {
+        fillThinking();
+        syncSpeed();
+      });
     fill();
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -5901,6 +5916,7 @@ ${d.text}`))
         }
         if (thinkWrap && !thinkWrap.hidden && thinkSel)
           managerThinking = thinkSel.value;
+        const managerServiceTier = speedWrap && !speedWrap.hidden && speedSel ? speedSel.value : "";
         const sandbox = !!(sbxCheck && sbxCheck.checked);
         const sandboxImage = sandbox && sbxImg ? sbxImg.value.trim() : "";
         const titleInput = $("#g-new-title");
@@ -5915,6 +5931,7 @@ ${d.text}`))
           managerProvider,
           managerModel,
           managerThinking,
+          managerServiceTier,
           sandbox,
           sandboxImage
         });

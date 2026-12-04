@@ -2114,6 +2114,17 @@ redeploy or a restart loses nothing.
   balancer, below), in `bypassPermissions`; the new-session form also lets you choose any
   available non-disabled manager model on the host (such as Antigravity Gemini 4 Neon Medium,
   Sonnet, Codex, etc., with thinking/effort level where applicable), shown in the session header.
+  A Codex manager can also take a **speed** (Speed in the form, `managerServiceTier` in
+  `POST`/`PUT /api/grimm/sessions`): empty for Paseo's default, `priority` (Fast) or `ultrafast`,
+  as a workflow's Codex orchestrator's `serviceTier`. It is passed to Paseo when the manager agent
+  is made, as the `service_tier` feature value Codex gets on every turn; any other provider, or an
+  unknown tier, is refused, and switching the manager off Codex drops it. Changing a live Codex
+  manager's speed starts a new one with rebuilt context, as changing its model does. The session
+  keeps the request (`grimm_sessions.requested_manager_service_tier`), each manager the speed it
+  started at (`grimm_managers.service_tier`), and `grimm_session_status.manager_service_tier` and
+  the header show it. A worker can be hired at a speed too (`ctl hire --speed priority|ultrafast`,
+  `/spawn --speed`, `serviceTier` in a hire): with no provider named that makes it a Codex hire,
+  and it is kept in `grimm_workers.service_tier`.
   A message sent while it works joins the running turn (`send_message` steer); Stop cancels the
   turn; `/new` archives it, and the next message starts a fresh one (the thread keeps its
   history). Its words, live reasoning and tool calls are its transcript, which `grimm_thread`

@@ -332,6 +332,13 @@
             <label id="g-new-thinking-wrap" hidden>Thinking / effort
               <select id="g-new-thinking" aria-label="Manager thinking level"></select>
             </label>
+            <label id="g-new-speed-wrap" hidden title="Codex service tier. Faster tiers use more of the plan.">Speed
+              <select id="g-new-speed" aria-label="Manager speed">
+                <option value="">Default</option>
+                <option value="priority">Fast</option>
+                <option value="ultrafast">Ultrafast</option>
+              </select>
+            </label>
             <label>Base branch <span class="muted">(optional)</span><input id="g-new-base" placeholder="Paseo's default" spellcheck="false"></label>
             <label>Live-worker cap<input id="g-new-cap" type="number" min="1" max="{{.CapLimit}}" value="{{.DefaultCap}}" required></label>
           </div>

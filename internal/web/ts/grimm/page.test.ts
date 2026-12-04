@@ -410,3 +410,17 @@ describe("Renaming a started session", () => {
     expect($("#g-picker-rename").hidden).toBe(true);
   });
 });
+
+describe("The header's manager badge", () => {
+  test("names a Codex manager's speed beside its model", async () => {
+    setPhone(false);
+    await boot([], []);
+    stream().emit("state", { session: { ...session, manager_provider: "codex", manager_model: "gpt-6.2-sol", manager_thinking: "xhigh", manager_service_tier: "ultrafast" }, workers: [], directives: [], quota: [] });
+    await tick(5);
+    expect($("#g-model").textContent).toBe(" · gpt-6.2-sol xhigh · ultrafast");
+
+    stream().emit("state", { session: { ...session, manager_provider: "codex", manager_model: "gpt-6.2-sol", manager_service_tier: "" }, workers: [], directives: [], quota: [] });
+    await tick(5);
+    expect($("#g-model").textContent).toBe(" · gpt-6.2-sol");
+  });
+});
