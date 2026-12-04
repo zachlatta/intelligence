@@ -123,9 +123,11 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 		return 1
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+key)
+	if key != "" { // through a sandbox's agent socket the host adds it
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
 	req.Header.Set(AgentHeader, agent)
-	resp, err := client.Do(req)
+	resp, err := workflow.HostClient(getenv, client).Do(req)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1

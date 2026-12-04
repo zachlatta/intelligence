@@ -14,6 +14,8 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/grimm"
+	"github.com/zachlatta/intelligence/internal/sandbox"
 )
 
 // sessionCookie holds a signed-in browser's session token (accounts.Store.StartSession).
@@ -42,7 +44,33 @@ func (a *app) hostCaller(w http.ResponseWriter, r *http.Request) (accounts.Accou
 		return accounts.Account{}, "", false
 	}
 	signedInAs(r, acct.ID)
+	if session := r.Header.Get(sandbox.SessionHeader); session != "" && !a.sandboxScope(w, r, acct.ID, host, session) {
+		return accounts.Account{}, "", false
+	}
 	return acct, host, true
+}
+
+// sandboxScope holds a request a sandbox's agent socket forwarded (HOST_SANDBOX_AGENT_SOCK) to its
+// session: the socket adds the host key and names the session in sandbox.SessionHeader, so a
+// caller in one session's sandbox cannot use the key for another session's agents or runs, or for
+// any other host-key route.
+func (a *app) sandboxScope(w http.ResponseWriter, r *http.Request, account int64, host, session string) bool {
+	agentRoute := r.URL.Path == grimm.AgentPath
+	run := ""
+	if strings.HasPrefix(r.URL.Path, "/api/workflow-runs/") {
+		run = r.PathValue("id")
+	}
+	err := a.grimm.SandboxAllows(r.Context(), account, host, session, r.Header.Get(grimm.AgentHeader), run, agentRoute)
+	if err == nil {
+		return true
+	}
+	var ge *grimm.Error
+	if errors.As(err, &ge) {
+		workflowMessage(w, ge.Status, "sandbox agent socket: "+ge.Msg)
+		return false
+	}
+	workflowResult(w, "", err)
+	return false
 }
 
 func (a *app) hostWrite(h func(accounts.Account, string) http.HandlerFunc) http.HandlerFunc {

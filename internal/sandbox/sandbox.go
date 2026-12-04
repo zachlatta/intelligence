@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -53,8 +55,11 @@ type Meta struct {
 	WorkDir       string `json:"workDir"`
 	GitCommonDir  string `json:"gitCommonDir,omitempty"`
 	// CredentialsDir is the host's broker lease directory, mounted at the same path ("" if none)
-	CredentialsDir string    `json:"credentialsDir,omitempty"`
-	CreatedAt      time.Time `json:"createdAt"`
+	// (with an agent socket: only the bound login's own directory, read-only)
+	CredentialsDir string `json:"credentialsDir,omitempty"`
+	// AgentSock: made with HOST_SANDBOX_AGENT_SOCK on; the host serves its agent socket
+	AgentSock bool      `json:"agentSock,omitempty"`
+	CreatedAt time.Time `json:"createdAt"`
 }
 
 // CreateOpts configures a new per-session sandbox container.
@@ -64,6 +69,9 @@ type CreateOpts struct {
 	Image     string
 	MemoryMB  int
 	CPUs      float64
+	// Login ("provider:login") is the broker login the session's agents run on. With an agent
+	// socket, the sandbox mounts only that login's directory, read-only; without one it is unused.
+	Login string
 }
 
 // RemoveOpts identifies a sandbox container to remove.
@@ -120,6 +128,20 @@ type Manager struct {
 	CredentialsDir string
 	Runner         Runner // default osRunner{}
 	Now            func() time.Time
+
+	// AgentSock (HOST_SANDBOX_AGENT_SOCK=1; default off) makes each new sandbox reach the server
+	// through its own agent socket instead of the host key: the host serves the socket, adds the
+	// key from KeyFile to that session's routes and refuses the rest. The sandbox then mounts
+	// neither ~/.config/intelligence nor the whole lease directory (only Login's own directory,
+	// read-only, found with LoginDir) and runs on a bridge network.
+	AgentSock bool
+	Server    string                                       // the server's base URL
+	KeyFile   string                                       // the host key
+	Client    *http.Client                                 // reaches the server; default http.DefaultClient
+	LoginDir  func(provider, login string) (string, error) // a leased login's own directory
+
+	mu    sync.Mutex
+	socks map[string]*agentSock
 }
 
 func (m *Manager) runner() Runner {
@@ -369,6 +391,7 @@ func (m *Manager) Create(ctx context.Context, opts CreateOpts) (Meta, error) {
 
 	var containerID string
 	credsMounted := "" // the lease directory the container mounts
+	agentSock := false // the container mounts an agent socket
 	// Idempotency: reuse if container already exists (start it if stopped).
 	if out, err := m.runner().Run(ctx, "docker", "inspect", "--format", "{{.Id}} {{.State.Running}}", name); err == nil {
 		fields := strings.Fields(strings.TrimSpace(string(out)))
@@ -376,6 +399,7 @@ func (m *Manager) Create(ctx context.Context, opts CreateOpts) (Meta, error) {
 			containerID = fields[0]
 			if old, err := m.readMeta(opts.SessionID); err == nil {
 				credsMounted = old.CredentialsDir
+				agentSock = old.AgentSock
 			}
 			if fields[1] != "true" {
 				if sout, serr := m.runner().Run(ctx, "docker", "start", name); serr != nil {
@@ -388,12 +412,17 @@ func (m *Manager) Create(ctx context.Context, opts CreateOpts) (Meta, error) {
 	if containerID == "" {
 		home := m.homeDir()
 		uid, gid := os.Getuid(), os.Getgid()
+		agentSock = m.AgentSock
+		network := "host"
+		if agentSock {
+			network = "bridge" // nothing on the host's loopback, the server's included, without the socket
+		}
 		args := []string{
 			"run", "-d",
 			"--name", name,
 			"--restart", "unless-stopped",
 			"--init",
-			"--network", "host",
+			"--network", network,
 			"--cap-drop", "ALL",
 			"--security-opt", "no-new-privileges",
 			"--pids-limit", strconv.Itoa(DefaultPIDsLimit),
@@ -418,13 +447,24 @@ func (m *Manager) Create(ctx context.Context, opts CreateOpts) (Meta, error) {
 		if bin := m.resolveIntelligenceBin(); bin != "" {
 			args = append(args, "-v", bin+":/usr/local/bin/intelligence:ro")
 		}
-		if home != "" {
+		if agentSock {
+			// the agent socket instead of the host key; the login's own directory, not every login's
+			dir := m.agentSockDir(opts.SessionID)
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				return Meta{}, err
+			}
+			args = append(args, "-v", dir+":"+filepath.Dir(AgentSockPath)+":rw", "-e", AgentSockEnv+"="+AgentSockPath)
+			if loginDir := m.loginDir(opts.Login); loginDir != "" {
+				args = append(args, "-v", loginDir+":"+loginDir+":ro")
+				credsMounted = loginDir
+			}
+		} else if home != "" {
 			intelCfg := filepath.Join(home, ".config", "intelligence")
 			if _, err := os.Stat(intelCfg); err == nil {
 				args = append(args, "-v", intelCfg+":"+intelCfg+":ro")
 			}
 		}
-		if m.CredentialsDir != "" {
+		if m.CredentialsDir != "" && !agentSock {
 			if st, err := os.Lstat(m.CredentialsDir); err == nil && st.IsDir() {
 				args = append(args, "-v", m.CredentialsDir+":"+m.CredentialsDir+":rw")
 				credsMounted = m.CredentialsDir
@@ -464,10 +504,16 @@ func (m *Manager) Create(ctx context.Context, opts CreateOpts) (Meta, error) {
 		WorkDir:        workDir,
 		GitCommonDir:   gitCommon,
 		CredentialsDir: credsMounted,
+		AgentSock:      agentSock,
 		CreatedAt:      m.now().UTC(),
 	}
 	if err := m.writeMeta(meta); err != nil {
 		return Meta{}, err
+	}
+	if agentSock {
+		if err := m.serveAgentSock(opts.SessionID); err != nil {
+			return Meta{}, err
+		}
 	}
 	return meta, nil
 }
@@ -493,6 +539,7 @@ func (m *Manager) Remove(ctx context.Context, opts RemoveOpts) error {
 		}
 	}
 	if opts.SessionID != "" {
+		m.stopAgentSock(opts.SessionID)
 		_ = os.RemoveAll(filepath.Join(m.stateDir(), opts.SessionID))
 	}
 	return nil
@@ -540,6 +587,22 @@ func (m *Manager) LookupByCwd(cwd string) (Meta, bool, error) {
 		}
 	}
 	return best, found, nil
+}
+
+// loginDir is login's ("provider:login") own leased directory, or "" when there is none.
+func (m *Manager) loginDir(login string) string {
+	provider, email, ok := strings.Cut(strings.TrimSpace(login), ":")
+	if !ok || provider == "" || email == "" || m.LoginDir == nil {
+		return ""
+	}
+	dir, err := m.LoginDir(provider, strings.ToLower(email))
+	if err != nil || !filepath.IsAbs(dir) {
+		return ""
+	}
+	if st, err := os.Lstat(dir); err != nil || !st.IsDir() {
+		return ""
+	}
+	return filepath.Clean(dir)
 }
 
 func isSubpath(base, target string) bool {

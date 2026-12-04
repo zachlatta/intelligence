@@ -94,6 +94,9 @@ type SandboxCreateArgs struct {
 	Image       string  `json:"image,omitempty"`
 	MemoryMB    int     `json:"memoryMb,omitempty"`
 	CPUs        float64 `json:"cpus,omitempty"`
+	// Login ("provider:login"): the broker login the session's agents run on; a sandbox made with
+	// an agent socket mounts only its directory, read-only
+	Login string `json:"login,omitempty"`
 }
 
 // SandboxRemoveArgs stops and removes a session's Docker container and host metadata.
@@ -407,6 +410,7 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 		a.WorkspaceID = strings.TrimSpace(a.WorkspaceID)
 		a.WorkDir = strings.TrimSpace(a.WorkDir)
 		a.Image = strings.TrimSpace(a.Image)
+		a.Login = strings.TrimSpace(a.Login)
 		if a.SessionID == "" {
 			return nil, errors.New("sandbox_create needs sessionId")
 		}
@@ -537,6 +541,7 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 			Image:     a.Image,
 			MemoryMB:  a.MemoryMB,
 			CPUs:      a.CPUs,
+			Login:     a.Login,
 		})
 		if err != nil {
 			return CommandResult{}, err

@@ -9,11 +9,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/sandbox"
 )
 
 // CLIUsage is `intelligence workflow`'s help.
@@ -95,11 +98,11 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 		return 1
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+key)
+	setHostKey(req, key)
 	if agent := strings.TrimSpace(getenv("PASEO_AGENT_ID")); agent != "" {
 		req.Header.Set(AgentHeader, agent)
 	}
-	resp, err := client.Do(req)
+	resp, err := HostClient(getenv, client).Do(req)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -326,7 +329,13 @@ func (s secretFlag) Set(v string) error {
 // HOST_KEY_FILE from the environment, else from ~/.config/intelligence/host.env; the key in
 // host.key. A host installed when hosts were called dev boxes has DEVBOX_ names, devbox.env and
 // devbox.key instead.
+//
+// Inside a sandbox with an agent socket (INTELLIGENCE_AGENT_SOCK) the socket wins: the server is
+// agentSockServer, reached through HostClient, and the key is "" (the host adds it host-side).
 func hostConfig(getenv func(string) string) (server, key string, err error) {
+	if agentSock(getenv) != "" {
+		return agentSockServer, "", nil
+	}
 	dir := filepath.Join(getenv("HOME"), ".config", "intelligence")
 	file := map[string]string{}
 	for _, name := range []string{"devbox.env", "host.env"} { // host.env wins
@@ -375,4 +384,39 @@ func hostConfig(getenv func(string) string) (server, key string, err error) {
 // that reach the server as the host, such as `intelligence grimm`).
 func HostConfig(getenv func(string) string) (server, key string, err error) {
 	return hostConfig(getenv)
+}
+
+// agentSockServer is the base URL of requests sent through the agent socket (its host is unused).
+const agentSockServer = "http://intelligence-agent-sock"
+
+func agentSock(getenv func(string) string) string {
+	return strings.TrimSpace(getenv(sandbox.AgentSockEnv))
+}
+
+// HostClient is the client to reach HostConfig's server with: client itself, or inside a sandbox
+// with an agent socket, one that dials the socket.
+func HostClient(getenv func(string) string, client *http.Client) *http.Client {
+	sock := agentSock(getenv)
+	if sock == "" {
+		if client == nil {
+			return http.DefaultClient
+		}
+		return client
+	}
+	c := &http.Client{}
+	if client != nil {
+		c.Timeout = client.Timeout
+	}
+	c.Transport = &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "unix", sock)
+	}}
+	return c
+}
+
+// setHostKey authorizes req with key, the host's key; through the agent socket there is none.
+func setHostKey(req *http.Request, key string) {
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
 }

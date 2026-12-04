@@ -2462,6 +2462,16 @@ host that has Docker available:
   enqueues `sandbox_remove`, stopping and removing the container and its host metadata; the
   supervisor tracks `container_status` (`pending`, `creating`, `running`, `failed`, `removing`,
   `removed`, `remove_failed`) in `grimm_sessions` and `grimm_session_status`.
+- **Agent socket (`HOST_SANDBOX_AGENT_SOCK=1`, default off):** new sandboxes never see the host
+  key. The host serves one Unix socket per sandbox, mounted at `/run/intelligence/agent.sock`
+  (`INTELLIGENCE_AGENT_SOCK` in the container), and forwards only `POST /api/grimm/agent` and a
+  run's `moves`, `suggestions`, `answers`, `answer-resolution` and `secrets/fetch` routes, adding
+  the host key host-side and naming the session in `X-Intelligence-Sandbox-Session`; it refuses
+  every other route. The server then serves only that session: its own agents, and runs linked to
+  it in `grimm_workflow_runs` (not released). The CLIs prefer `INTELLIGENCE_AGENT_SOCK` over
+  `host.key`. Such a sandbox mounts neither `~/.config/intelligence` nor the whole lease directory
+  (only the `sandbox_create` `login`'s own directory, read-only, when one is given) and runs on a
+  bridge network. A restarted host client serves the sockets of existing sandboxes again.
 
 ### Attachments
 

@@ -84,8 +84,8 @@ func HostsCLI(ctx context.Context, args []string, getenv func(string) string, st
 		return 1
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+key)
-	res, err := client.Do(req)
+	setHostKey(req, key)
+	res, err := HostClient(getenv, client).Do(req)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -145,8 +145,8 @@ func hostsDevboxCLI(ctx context.Context, args []string, getenv func(string) stri
 		return 1
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+key)
-	res, err := client.Do(req)
+	setHostKey(req, key)
+	res, err := HostClient(getenv, client).Do(req)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1

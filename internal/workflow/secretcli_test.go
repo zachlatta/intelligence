@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -136,5 +137,66 @@ func TestSecretEnvRunsTheCommandWithTheValue(t *testing.T) {
 		if code, _, _ := runSecretCLI(t, env, false, bad...); code == 0 {
 			t.Errorf("%v succeeded", bad)
 		}
+	}
+}
+
+// Inside a sandbox with an agent socket the CLIs reach the server through it, never with a host
+// key: INTELLIGENCE_AGENT_SOCK wins over host.key and HOST_SERVER.
+func TestCLIsPreferTheAgentSocket(t *testing.T) {
+	t.Parallel()
+	dir, err := os.MkdirTemp("", "sock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "agent.sock")
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var auth []string
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth = append(auth, r.Header.Get("Authorization"))
+		if r.URL.Path != "/api/workflow-runs/r1/secrets/fetch" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"name": "Stripe API key", "value": cliSecretValue})
+	})}
+	go func() { _ = srv.Serve(l) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	// the host's key and server are there too, as on a host with the old mounts: the socket wins
+	hostSrv, asked := secretServer(t)
+	base := secretEnv(t, hostSrv.URL)
+	env := func(k string) string {
+		if k == "INTELLIGENCE_AGENT_SOCK" {
+			return sock
+		}
+		return base(k)
+	}
+	code, out, errs := runSecretCLI(t, env, false, "get", "--run", "r1", "Stripe API key")
+	if code != 0 || out != cliSecretValue {
+		t.Fatalf("get through the socket = %d %q %q", code, out, errs)
+	}
+	if len(*asked) != 0 {
+		t.Fatalf("the host server was asked with the host key: %v", *asked)
+	}
+	if len(auth) != 1 || auth[0] != "" {
+		t.Fatalf("Authorization through the socket = %q, want none (the host adds it)", auth)
+	}
+
+	// with no HOME config and no HOST_SERVER the socket alone is enough
+	only := func(k string) string {
+		if k == "INTELLIGENCE_AGENT_SOCK" {
+			return sock
+		}
+		if k == "HOME" {
+			return dir
+		}
+		return ""
+	}
+	if code, out, errs := runSecretCLI(t, only, false, "get", "--run", "r1", "Stripe API key"); code != 0 || out != cliSecretValue {
+		t.Fatalf("socket only = %d %q %q", code, out, errs)
 	}
 }

@@ -119,7 +119,7 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 		fmt.Fprintf(stderr, "that sign-in is %s, not %s: not enrolling it\n", c.Email, *login)
 		return 1
 	}
-	l, err := postEnroll(ctx, client, server, key, provider, *login, file)
+	l, err := postEnroll(ctx, workflow.HostClient(getenv, client), server, key, provider, *login, file)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1

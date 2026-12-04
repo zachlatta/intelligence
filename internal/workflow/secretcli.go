@@ -190,8 +190,8 @@ func fetchSecret(ctx context.Context, getenv func(string) string, client *http.C
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+key)
-	resp, err := client.Do(req)
+	setHostKey(req, key)
+	resp, err := HostClient(getenv, client).Do(req)
 	if err != nil {
 		return "", err
 	}
