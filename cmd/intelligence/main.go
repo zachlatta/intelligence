@@ -37,6 +37,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/email"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/gateway"
+	"github.com/zachlatta/intelligence/internal/gitcredential"
 	"github.com/zachlatta/intelligence/internal/grimm"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/hostwatch"
@@ -81,6 +82,9 @@ func main() {
 		err = gateway.Run(ctx, os.Args[2:], os.Getenv, os.Stderr, version(os.Getenv))
 	case "secret-broker":
 		err = secretbroker.Run(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stderr, version(os.Getenv))
+	case "git-credential":
+		// git's credential helper inside a V2 run's container: read tokens from agent.sock
+		os.Exit(gitcredential.Run(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, time.Now))
 	case "workflow":
 		os.Exit(workflow.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
 	case "grimm":
@@ -104,7 +108,7 @@ func main() {
 	case "version":
 		fmt.Println(version(os.Getenv))
 	default:
-		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, secret-broker, workflow, grimm, hosts, sandbox, secret, broker, commit-check, vapid-keys or version", cmd)
+		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, secret-broker, git-credential, workflow, grimm, hosts, sandbox, secret, broker, commit-check, vapid-keys or version", cmd)
 	}
 	if err != nil {
 		log.Fatal(err)

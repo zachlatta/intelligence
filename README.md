@@ -28,14 +28,18 @@ One binary, fourteen commands:
 - `intelligence probe`: runs as root on each Linux host (a systemd system service): the eBPF
   probe (`internal/probe`) that charges every process's CPU to its Paseo agent and records OOM kills.
   The host client reads it over a Unix socket.
-- `intelligence gateway [-http-addr :8443] [-proxy-addr :3128] [-drain-timeout 45m]`: the agent
-  API gateway, its own Coolify resource from the same image (Deploy, below): `/healthz`, the
-  Anthropic and OpenAI (Codex) reverse proxies at `/anthropic/*` and `/openai/*` (Agent API gateway,
-  below), and a drain on SIGTERM.
+- `intelligence gateway [-http-addr :8443] [-proxy-addr :3128] [-drain-timeout 45m]
+  [-broker-socket path]`: the agent API gateway, its own Coolify resource from the same image
+  (Deploy, below): `/healthz`, the Anthropic and OpenAI (Codex) reverse proxies at `/anthropic/*`
+  and `/openai/*`, the secret-injection routes `/pdw/`, `/git/` and `/secrets/`, and the CONNECT
+  egress proxy on `:3128` (Agent API gateway, below), and a drain on SIGTERM.
 - `intelligence secret-broker [-socket path]` and `intelligence secret-broker put-root -account N
   -name NAME`: the secret broker (V2), its own process and container beside the server (Secret
   broker (V2), below; deploy/secret-broker). It reads the Vaultwarden broker account and hands
   catalog secrets to runs by policy, over a local Unix socket only.
+- `intelligence git-credential get|store|erase`: git's credential helper inside a V2 run's
+  container. It asks the container's agent socket for a repository-scoped GitHub read token and
+  caches it until ten minutes before it expires (GitHub App engine, below).
 - `intelligence workflow`: what a workflow run's agents run on their host to move the run
   (Workflows, below). It reaches the server with the host's key.
 - `intelligence grimm ctl|bus`: what a Grimm session's manager and workers run on their host to hire,
@@ -245,6 +249,15 @@ The hierarchy is hosts > workspaces > agents:
   hour: errors, rate limits, TTFB p50/p95, cooling). Their `est_cost_usd` prices each request at
   the list price in effect when it started, and is NULL when one has no price: an estimate, as
   subscriptions are not billed per token. No row holds a token, a secret's value or a body.
+- The secret broker's GitHub App engine (V2; nothing in V1 writes or reads them):
+  `workflow_runs.repo_url` (a V2 run's canonical repository, `github.com/<owner>/<repo>`; NULL for
+  V1 runs, whose `repo` stays the checkout's directory), `repo_land_leases` (the per-repository
+  land lease: the run that holds it, when it was taken, its expiry and its release; at most one
+  unreleased lease per repository; the land service will write it) and `secret_github_tokens` (each
+  installation token the broker minted, beside its `derived_credentials` row: repository, profile
+  `read` or `land`, installation, permissions, land lease and expiry, and the token itself only
+  sealed with `BROKER_SEALING_KEY` until it is deleted upstream, then NULL; a check refuses the
+  `workflows`, `administration` and `secrets` permissions and `actions:write`).
 - `devbox_proposals`, `devbox_instances` (each ephemeral burst devbox's lifecycle state, timers,
   accrued spend, `wiping_started_at`, `wipe_method` and `wipe_verified_at` recorded before deletion,
   and `step`/`step_at`: the provisioning step under way, `order`, `robot_ready`, `rescue`, `install`,
@@ -378,9 +391,10 @@ session on the `paseo` runtime is refused, and only the routes below write them.
 ### Secret broker (V2)
 
 `intelligence secret-broker` (`internal/secretbroker`) is the one process that holds the upstream
-roots for run secrets: the dedicated Vaultwarden broker account now, a GitHub App key and a PDW
-issuer token later. Nothing calls it yet: V2 admission, the container socket and the gateway's
-secret routes will (`secretbroker.Client`). It is kept apart from the server three ways:
+roots for run secrets: the dedicated Vaultwarden broker account, the PDW issuer token (the pdw
+engine, below) and the GitHub App's private key (GitHub App engine, below). The gateway's secret,
+`/pdw/` and `/git/` routes call it (`secretbroker.Client`); V2 admission and the container socket
+will. It is kept apart from the server three ways:
 
 - **Its own database role.** The migration makes the group role `intelligence_secret_broker`; with
   `SECRET_BROKER_DATABASE_URL` set, the server creates or updates that URL's login role as a member
@@ -408,8 +422,9 @@ Policy is `requested ∩ granted`:
   `per_run`, `low` `none`) and the lease length (8 hours by default, 24 at most). Never a value:
   the routes refuse anything that looks like a credential, and a `value` field.
 - `secret_grants` gives an entry to a workflow (its id), a repository (the run's checkout directory
-  or its last element, `acme`) or the whole account (`account_default`), optionally pinning a
-  delivery, raising the approval (a grant never lowers it) and expiring. The most specific live
+  or its last element, `acme`, or a V2 run's `repo_url`, `github.com/acme/app`) or the whole
+  account (`account_default`), optionally pinning a delivery, raising the approval (a grant never
+  lowers it), narrowing a minting engine's `access` to `read` and expiring. The most specific live
   grant applies: workflow, then repository, then account.
 - `secret_requests` is what a run or Grimm session asked for, from its workflow, its repository or
   itself: the server will send them at admission (`POST /v1/evaluate` on the socket) once V2
@@ -422,19 +437,20 @@ Policy is `requested ∩ granted`:
 
 These change only from a signed-in browser session (same-origin JSON; a host key or API key gets
 401): `POST /api/secret-catalog`, `PUT` and `DELETE /api/secret-catalog/{id}`,
-`POST /api/secret-grants` (`{"catalog","principal_kind","principal","delivery","approval","expires_at"}`),
+`POST /api/secret-grants` (`{"catalog","principal_kind","principal","delivery","approval","access","expires_at"}`),
 `DELETE /api/secret-grants/{id}` (the row stays, revoked) and
 `POST /api/secret-approvals/{id}/approve|deny`. All of it reads through `/api/sql`.
 
-Delivery, on the broker's socket (routes the server and gateway will use; nothing calls them yet):
+Delivery, on the broker's socket (the gateway calls `/v1/proxy`, `/v1/pdw` and
+`/v1/github/proxy`; the server will call the rest):
 
 - `POST /v1/fetch {run_token, host, container_id, name, delivery, approval_id, why, cost_estimate}`:
   the server will forward it from a container's agent socket once that socket exists. The broker
   checks the `irt_` itself (live, this host and container) and delivers `exec_env` and
   `tmpfs_file` secrets; a proxy secret is refused, since it must never enter the container.
-- `POST /v1/proxy {gateway_token, host, name}`: for the gateway's secret routes, once they exist,
-  with the catalog's proxy rule. The `igt_` must be derived from a live run credential, used from its host, and allow
-  the route `secrets` or `secrets/<name>`.
+- `POST /v1/proxy {gateway_token, host, name, approval_id}`: for the gateway's `/secrets/<name>/`
+  route, with the catalog's proxy rule. The `igt_` must be derived from a live run credential,
+  used from its host, and allow the route `secrets` or `secrets/<name>`.
 - A delivery is a lease: a `derived_credentials` row (kind `vault_secret`, the catalog entry's id
   as `upstream_ref`) lasting the catalog's lease or until the run credential's hard expiry, if
   sooner. A run fetching the same entry again gets the same lease. Refusals are 401 (credential),
@@ -446,6 +462,41 @@ lease expires, the broker, woken by `NOTIFY run_credential_revoked` and every 30
 each lease: one the gateway held is `ok`; a static value that was in a container (`exec_env`,
 `tmpfs_file`) cannot be recalled, so it is `exposed`, with an `expose` event for the rotation report.
 
+**The pdw engine** gives each run its own PDW identity (`internal/secretbroker/pdw.go`),
+through PDW's delegated issuer (`POST /api/tokens/children`, `DELETE
+/api/tokens/children/{id}`; PDW's `docs/agents/access-tokens.md`). Zach mints the issuer once with
+PDW's master secret and seals it in the broker: `intelligence secret-broker put-root -account N
+-name pdw_issuer`; `BROKER_PDW_URL` is PDW's origin. Unset, or with no root, PDW calls answer 503.
+
+- **Policy.** PDW is a catalog entry with `"engine": "pdw"` (one per account, no vault item or proxy
+  rule, delivered by `proxy` only, approval `none` or `per_run`), requested and granted like any
+  other. A workflow that declares `pdw: read` requests it with `"access": "read"`, and a grant may
+  pin `read`; either one makes the run's access read (`Decision.access`). Without either it is
+  `write`: PDW's own review gate still decides every mutation.
+- **`POST /v1/pdw {gateway_token, host, method, path, rejected_credential_id}`**, for the gateway's
+  `/pdw/` route, once per request: the `igt_` must be live, from its host, derived from a live run
+  credential and allow the route `pdw`, and the run must have requested and been granted PDW. The
+  request must be PDW's tools API (`GET /api/tools`, `POST /api/tools/<tool>`, all an agent token
+  reaches); with read access only PDW's read tools (`sql`, `search`, `context`, `query`, `run`,
+  `feed_list` and the rest of `secretbroker.PDWAllows`'s list), so `propose_mutation`, `feed_push`,
+  `feed_update`, `notify`, `connection_call` and any tool not yet listed are refused (403, a `deny`
+  event). It answers `{token, client_name, base_url, access, derived_credential_id, token_id,
+  expires_at}`: the gateway sends `Authorization: Bearer <client_name>:<token>` to `base_url`.
+- **Minting.** Lazily, on the run's first call: scope `agent`, TTL the run credential's remaining
+  life or 8 hours if sooner, idle 30 minutes, named `intelligence-run-<run>-<generation>`, labelled
+  `run_id`, `workflow_id` and `host`, asserting `parent_principal: workflow:<id>` (when Zach has not
+  let the issuer assert it, the child is minted without one and its proposals go to review; a Grimm
+  session asserts none). The token lives in the broker's memory only; the child is a
+  `derived_credentials` row (`pdw_token`, `upstream_ref` PDW's token id) with a `mint` event.
+- **Agents never see an expiry.** The broker replaces the child ten minutes before its end, or
+  once it has gone 25 minutes unused (PDW's idle clock is a minute coarse), and at once when the
+  gateway reports PDW refused it (`rejected_credential_id`, then retry). A broker that restarts
+  mints a new child and retires the one it no longer holds.
+- **Revocation.** A replaced or expired child, and every child of a revoked run credential (the
+  cascade), is revoked through the issuer by the sweep (`DELETE`), retried with backoff (30 seconds
+  doubling, at most 10 minutes) while PDW or the issuer fails, and settled `already_expired` once
+  past its own expiry, when PDW refuses it anyway. Revoking the issuer in PDW kills every child.
+
 The static engine reads Vaultwarden through `bw serve` (the Vault Management API) on loopback,
 signed in as the broker's own account: `BROKER_VAULTWARDEN_URL` (`http://127.0.0.1:8087`),
 `BROKER_VAULTWARDEN_ACCOUNT` (the address bw must be signed in as; any other is refused),
@@ -453,11 +504,66 @@ signed in as the broker's own account: `BROKER_VAULTWARDEN_URL` (`http://127.0.0
 `BROKER_VAULTWARDEN_COLLECTION` (only items in that collection are read). It unlocks when bw is
 locked and syncs hourly. Unset, the broker runs without it and such fetches answer 503.
 
+#### GitHub App engine
+
+The `github_app` engine mints GitHub App installation tokens: each scoped to exactly
+one repository and to a profile's least permissions, never `workflows`, `administration`,
+`secrets` or `actions:write`.
+
+- **The App.** `BROKER_GITHUB_APP_ID` (its numeric id) and, for GitHub Enterprise,
+  `BROKER_GITHUB_API_URL` (default `https://api.github.com`; https only). Its private key is the
+  account's sealed root `github_app_key` (`put-root -name github_app_key < app.pem`, PKCS#1 or
+  PKCS#8 RSA). For each mint the broker signs the App's JWT (RS256, nine minutes), looks up the
+  repository's installation and calls `POST /app/installations/{id}/access_tokens` with that one
+  repository and the profile's permissions. A token GitHub returns with more (another permission,
+  a higher level, another repository) is deleted at once and refused.
+- **Profiles.** `read`: `contents:read`, `metadata:read`. `land`: `contents:write`,
+  `metadata:read`, only while the run holds the repository's live land lease
+  (`repo_land_leases`: unreleased and before its expiry).
+- **Which repositories.** The run's own (`workflow_runs.repo_url`), or a catalog entry with engine
+  `github_app` named after the repository (`github.com/acme/lib`; no vault item or proxy rule;
+  approval `none` or `per_run`) that the run requested and was granted, like any catalog entry.
+  Anything else is refused with the reason: `<repo> is not granted to this run`.
+- **Two routes on the broker's socket.** `POST /v1/github/credential {run_token, host,
+  container_id, repo}` gives a container a `read` token (delivery `credential_helper`); it takes no
+  other profile, so a write token never reaches a container. `POST /v1/github/proxy
+  {gateway_token, host, repo, profile}` serves the gateway's `/git/` route: `read` with the `git`
+  route on the `igt_`, `land` with the `git` and `land` routes and the lease.
+- **Reuse.** A run asking again gets the same token while it has more than ten minutes left, then a
+  new one.
+- **Records and revocation.** Each token is a `derived_credentials` row (kind
+  `github_installation`, the repository as `upstream_ref`) and a `secret_github_tokens` row with the
+  token sealed. When its run credential is revoked (the cascade), its land lease ends, or it
+  expires, the broker's sweep calls `DELETE /installation/token` with the token, records `ok` (or
+  `already_expired`) and clears the sealed copy. A failed delete is `failed:<why>`, keeps the sealed
+  token and is tried again every sweep until the token expires on its own (one hour at most).
+
+`intelligence git-credential` is the container's side. The host agent's git config for the
+container names it, with `useHttpPath` so git says which repository:
+
+```
+[credential "https://github.com"]
+	helper = !intelligence git-credential
+	useHttpPath = true
+```
+
+`get` sends `POST /v2/git-credential {"host": "github.com", "path": "<owner>/<repo>"}` to the agent
+socket (`INTELLIGENCE_AGENT_SOCK`, default `/run/intelligence/agent.sock`), where the host agent adds
+the run credential, its host and the container's id and forwards it to `/v1/github/credential`.
+It answers git with `x-access-token` and the token, and caches the token in a private directory
+(`INTELLIGENCE_GIT_CREDENTIAL_CACHE`, else `$XDG_RUNTIME_DIR/intelligence-git-credential`, else
+`~/.cache/intelligence/git-credential`; a directory others can write is not used) until ten minutes
+before it expires. `erase` (git's answer to a refused token) drops the cached one; `store` keeps
+nothing. A refusal is printed with its reason and stops git (`quit=1`) rather than prompting; a host
+other than github.com gets no answer, so git tries its other helpers. The V2 agent socket that
+serves `/v2/git-credential` is not built yet; a V1 sandbox's socket refuses the route.
+
 ### Agent API gateway (V2)
 
-`intelligence gateway` (`internal/gateway`) is the one place agents' model API traffic leaves
-from, so a provider sees every container on every host as one network, and a container never holds
-a provider token. Nothing routes traffic to it yet. `docs/v2/provider-egress-matrix.md` records how
+`intelligence gateway` (`internal/gateway`) is the one place agents' model API traffic (and the
+PDW, GitHub and API-key traffic that needs a secret) leaves from, so a provider sees every
+container on every host as one network, and a container never holds a provider token or one of
+those secrets. Nothing routes traffic to it yet. `docs/v2/provider-egress-matrix.md` records how
 each CLI behaves behind it.
 
 - **Anthropic (base-URL mode).** Claude Code runs with `ANTHROPIC_BASE_URL=<gateway>/anthropic` and
@@ -481,6 +587,38 @@ each CLI behaves behind it.
   pass through. `Accept-Encoding` is narrowed to what the usage tap reads (Codex offers `zstd`). A
   stream ends at `response.completed` (or `response.incomplete` / `response.failed`): the gateway
   closes it to the client then, as Codex streams were seen held open after it.
+- **Antigravity / agy (base-URL mode, plus interception).** agy runs with
+  `CLOUD_CODE_URL=<gateway>/google` and a placeholder `~/.gemini/antigravity-cli/antigravity-oauth-token`
+  whose access token is the run's `igt_` token (its expiry in the future), which it sends as its
+  bearer. Only the Cloud Code RPCs agy makes are forwarded, all `POST /v1internal:<rpc>`
+  (`loadCodeAssist`, `fetchAdminControls`, `fetchUserInfo`, `fetchAvailableModels`,
+  `listExperiments`, `retrieveUserQuotaSummary`, `writeTrajectoryAcls`, `streamGenerateContent`),
+  to `daily-cloudcode-pa.googleapis.com`, with the login's Google access token as the bearer;
+  anything else is 403 in Google's error shape (`{"error": {"message", "status"}}`). What does not
+  follow `CLOUD_CODE_URL` reaches the gateway through the CONNECT proxy
+  (`HTTPS_PROXY=http://run:<igt_ token>@<gateway>:3128`, with `SSL_CERT_FILE` holding the system
+  roots plus the gateway CA), which intercepts TLS for four hosts only, by name, on port 443, and
+  only for a token that allows `antigravity`: `www.googleapis.com` (`GET /oauth2/v2/userinfo`) and
+  `aicode.googleapis.com` (`/v1alpha:fetchConfig`) get the login's bearer like the route above;
+  `play.googleapis.com` (telemetry) is refused, so the run token is never sent there; and agy's
+  refresh, `POST oauth2.googleapis.com/token` with `grant_type=refresh_token`, is answered by the
+  gateway with the run token as the access token and `expires_in` the run token's remaining
+  seconds, with no refresh token, and never forwarded (any other request there is refused). The
+  gateway never connects to `play` or `oauth2`; it answers the client's TLS with a leaf
+  certificate for the host minted from its CA (`INTELLIGENCE_GATEWAY_CA`, cached in memory a day
+  at a time), cuts a ClientHello that names another server, and sends allowed requests to the
+  real host over its own TLS connection, verified against the system roots. A tunnel is kept
+  alive across requests, so each request checks the run token again (as the routes do): once it is
+  revoked or expires, every request on an open tunnel, the refresh included, is 401 in Google's
+  error shape (403 if it no longer allows `antigravity`), recorded, and nothing is injected,
+  answered or forwarded. Every other CONNECT,
+  including these hosts on another port or by address, and every tunnel of a token without
+  `antigravity`, is untouched: the client sees the real certificate. Usage is `usageMetadata`,
+  which each `streamGenerateContent` chunk carries cumulatively, so the last one counts:
+  `promptTokenCount` less `cachedContentTokenCount` is the input, the cached part the cache read,
+  and `candidatesTokenCount` plus `thoughtsTokenCount` the output (the thoughts its reasoning), so
+  the classes add up to `totalTokenCount`. Intercepted requests are recorded too, their path
+  prefixed with the host. Google sends no quota headers.
 - **WebSockets, off by default.** With `-websockets` (`INTELLIGENCE_GATEWAY_WEBSOCKETS=true`) the
   gateway relays Codex's Responses over WebSocket: only `GET /backend-api/codex/responses` with an
   Upgrade (what the built-in ChatGPT provider, or a custom one with `supports_websockets = true`,
@@ -497,7 +635,11 @@ each CLI behaves behind it.
   `usage_readings`). A response cut short is recorded with what ended it (`client_closed`,
   `upstream_closed`, `idle`, `drained`); a session with no response is one row. A session that
   sends nothing either way for the idle timeout is cut, and a drain waits for sessions as it waits
-  for requests. Off (the default), every upgrade is refused with 403 and Codex uses SSE.
+  for requests. A session is routed as a request is: it holds one of the run's in-flight slots
+  while it lasts (one response at a time), its login is the one its `session-id` is bound to, and a
+  handshake refused as rate-limited (429, 529), or a rate-limit `error` frame in the session, cools
+  that login; nothing is retried once upgraded, so Codex's own reconnect lands on the next login.
+  Off (the default), every upgrade is refused with 403 and Codex uses SSE.
 - **Who may call.** The token is checked with `gatewayauth` against the tailnet host the request
   came from: tailscaled's local API WhoIs of the caller's address, which must name the token's
   host. Behind `tailscale serve` the connection comes from loopback, so the caller is the last
@@ -506,16 +648,37 @@ each CLI behaves behind it.
   does not allow the provider is 403; a caller that is not a tailnet node is 401. Errors from the
   gateway itself use the provider's error JSON with an `intelligence_*` type
   (`intelligence_unauthorized`, `intelligence_forbidden`, `intelligence_no_login`,
-  `intelligence_gateway_unavailable`, `intelligence_upstream_unreachable`).
+  `intelligence_run_busy`, `intelligence_throttled`, `intelligence_gateway_unavailable`,
+  `intelligence_upstream_unreachable`).
 - **Credentials.** Every client credential and forwarding header (`Authorization`, `x-api-key`,
   `Proxy-Authorization`, `Cookie`, `Forwarded`, `X-Forwarded-*`, `X-Real-Ip`, `Tailscale-*`) is
   stripped, and the account's broker login's access token is injected as the bearer, with
   `anthropic-beta: oauth-2025-04-20` merged in if missing (Anthropic) or `chatgpt-account-id` set
-  (Codex). The gateway reads the token from the
-  login's sealed `broker_provider_logins` row (`INTELLIGENCE_SECRETS_KEY`) and caches it only while
-  its `LISTEN broker_login_refreshed` connection is up; the broker in the server is still the only
-  refresher. For now the login is the account's enabled one with the longest-lived token; with
-  none, 503 `intelligence_no_login`.
+  (Codex). The gateway reads the token from the login's sealed `broker_provider_logins` row
+  (`INTELLIGENCE_SECRETS_KEY`), picked as below; the broker is still the only code that spends a
+  refresh token.
+- **Which login (quota-aware routing).** Each session (provider, run (or a host-scoped token's
+  host), and the CLI's session id: Claude Code's `x-claude-code-session-id`, Codex's `session-id`,
+  else the token's) stays on the login its first request was given, in `gateway_affinity` until
+  the token ends, so its prompt cache and server-side state stay on one account. An unbound session
+  gets the eligible login with the most headroom, the lower of its 5-hour and 7-day remaining
+  percent from its newest quota headers (`gateway_login_state.last_headers`), else from
+  `usage_pace`, else taken as unused. Eligible: enabled, not `needs_enroll`, a live access token,
+  and not cooling. A rate-limit or overload answer (429, 529, or a quota marked `rejected`) cools
+  the login until the provider's reset (`retry-after`, else the exhausted window's reset, else a
+  minute; 30 s for an overload), in `gateway_login_state.cooling_until`. If it comes before any
+  byte reached the client, the session is rebound to the next best login and the request is sent
+  there once (requests over 32 MiB are not kept to send again); the client never sees it, and the
+  `gateway_requests` row names the attempt it failed over from. After bytes have streamed (an error
+  event inside the stream), it passes through and the CLI's own retry lands on the rebound login.
+  A 401 asks the broker to refresh the login if the refused token is still its current one (under
+  the broker's advisory lock, so racing requests refresh it once) and is sent once more. With no
+  eligible login, the client gets 429 `intelligence_no_login` with `retry-after` the soonest a
+  cooling login comes back (503 if none will by itself). Fairness: each run (or host-scoped token)
+  has at most 8 requests in flight (a ninth waits up to a minute, then 429
+  `intelligence_run_busy`), and a token bucket on each login (2 requests a second, bursts of 60;
+  a request held up to 30 s, then 429 `intelligence_throttled`), so one runaway run cannot drain a
+  shared login for every other.
 - **Pass-through.** Every other request header and the body go upstream byte for byte; the
   response streams back as it comes (each chunk flushed) with its status, headers and encoding,
   but no `Set-Cookie`. An upstream that sends nothing for 10 minutes is cut.
@@ -536,6 +699,67 @@ each CLI behaves behind it.
   and are replayed once it is back, by this process or the next. A row the database refuses on
   replay (its account deleted meanwhile) is dropped. No token reaches a log, a row, an error or a
   response header.
+- **CONNECT egress (proxy port, `:3128`).** General egress for everything that is not a provider
+  API (git, npm, Go modules, pip): `HTTPS_PROXY=http://run:<igt_ token>@<gateway>:3128`. Each
+  `CONNECT host:port` carries the token in `Proxy-Authorization`: Basic with the token as the
+  password (or the user), Basic with the bare token, or Bearer. It is checked as for the provider
+  routes, against the caller's tailnet host; a missing, unknown, expired, revoked or other host's
+  token, or a caller that is not a tailnet node, is 407 with a `Basic` challenge, on a connection
+  left open so the client can answer it (curl's and git's `anyauth`). Only `CONNECT` is served
+  (405 otherwise). The gateway resolves the target itself, so clients need no DNS, and refuses
+  with 403 a name or any resolved address on the deny list (`-connect-deny`) and any loopback,
+  private, link-local, tailnet (CGNAT) or `localhost` destination, so a run cannot reach the
+  gateway's own machine or the tailnet through it; it dials the address it checked. An unresolvable
+  or unreachable target is 502 (504 on timeout). After the 200 it reads the client's TLS
+  ClientHello for its SNI without holding up a server that speaks first (an SSH banner); a denied
+  SNI is cut before a byte reaches the destination. It terminates TLS only for antigravity's
+  intercepted hosts (above); every other tunnel is opaque. Behind
+  `tailscale serve --tcp --proxy-protocol 2` connections come from loopback, so the caller is the
+  PROXY protocol header's source (v1 or v2, `-trust-forwarded`); a loopback connection without one
+  is refused. A tunnel idle for 10 minutes is cut; on SIGTERM, tunnels idle for 5 seconds are
+  closed and busy ones waited for, up to the drain timeout.
+- **Egress accounting.** Bytes each way and tunnels opened are summed in memory per run (or host,
+  for a host-scoped token), caller host, SNI (the CONNECT host when there is none) and minute, and
+  added to `gateway_egress` every second. While the database is unreachable the sums stay in memory
+  (up to 100,000 rows; past it new rows are dropped and logged), and what is left at exit is
+  written to a file in the spool directory, which the next flush of a gateway sharing it adds back.
+- **Secret-injection routes.** The same pipeline serves non-LLM secrets, so their values never
+  reach a host or a container: they come from the secret broker over its Unix socket
+  (`-broker-socket`, `INTELLIGENCE_GATEWAY_BROKER_SOCKET`, by default the broker's own path) and
+  stay in the gateway's memory: `/git/` and `/secrets/` values are cached at most 5 minutes (never
+  one a `per_use` approval paid for), `/pdw/` ones not at all. The container authenticates with
+  its `igt_` as the bearer, `x-api-key` or a Basic password (what git's credential helper sends),
+  and each route must be in the token's routes, else 403 (the broker checks again):
+  - `/pdw/<path>` (route `pdw`): to PDW, at the origin the broker names, with the run's PDW child
+    token (`Authorization: Bearer <client>:<token>`). The broker is asked on every request, with
+    its method and path, so a run's PDW access holds (only PDW's tools API, and with read access
+    only its read tools; secret broker's pdw engine, below). When PDW answers 401 the gateway
+    names the refused token to the broker, which mints another, and sends the request again once
+    (a body is held for that, up to 1 MiB).
+  - `/git/<owner>/<repo>[.git]/...` (route `git`): git smart HTTP only (`info/refs` and
+    `git-upload-pack` to fetch, `git-receive-pack` to push) to `github.com` with an installation
+    token as Basic auth (`/v1/github/proxy`: a read token, or a land token to push); anything else
+    is 403. A push also needs the route `land` and the run must hold the repository's live land
+    lease (`repo_land_leases`), or it is refused before a land token is asked for; the broker
+    checks both again.
+  - `/secrets/<name>/<path>` (route `secrets` or `secrets/<name>`; a `/` in the name is `%2F`): a
+    catalog proxy secret, filled into its `proxy_rule` header template (the container's own copy
+    of that header is dropped) and sent only to the rule's host over HTTPS, under its path prefix
+    (by segment) and with its methods; a path with dot segments or escaped slashes is refused. A
+    `per_use` secret answers 403 `intelligence_approval_pending` with the approval's id; once
+    Zach approves, send it back as `X-Intelligence-Approval`, which never goes upstream.
+
+  The hosts `pdw.internal`, `git.internal` and `secrets.internal` are aliases of the three (a
+  container's `/etc/hosts` may point them at the gateway): `http://pdw.internal/<path>` is
+  `/pdw/<path>`. Client credentials and forwarding headers are stripped as on the provider routes,
+  and upstream gzip is decoded so every response can be checked: each occurrence of the value (as
+  is, base64, URL-escaped, or as the injected header) in a response header or body is masked with
+  `*` before the container sees it, even split across reads; an encoding the gateway cannot read is
+  502. Each request is a `gateway_requests` row with provider `secret:pdw`, `secret:git` or
+  `secret:<name>`, its path (`/acme/widgets/git-upload-pack`), status and byte counts, and never a
+  body. Gateway-made errors use the JSON shape above (`intelligence_approval_pending`,
+  `intelligence_not_configured` when the broker has no engine for it yet); git gets plain text and,
+  with no token, a Basic challenge.
 
 ### Hosts that come and go
 
@@ -4187,25 +4411,27 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
 - Agent API gateway: `intelligence gateway` runs from the same image as a separate Coolify
   resource, pinned to a `gateway-v<N>` tag that moves only when the gateway changes, so a server
   deploy never restarts it. It answers `GET /healthz` (200, `ok <version>`) and serves the provider
-  proxies (Agent API gateway, above) on its HTTP port, accepts connections on its proxy port and
-  closes them at once (the CONNECT proxy comes later), and on SIGTERM stops accepting, waits for
-  requests in flight, and exits (1 if the drain timeout cut any). It needs the server's
+  proxies (Agent API gateway, above) on its HTTP port and the CONNECT egress proxy on its proxy
+  port (without a database it accepts there and closes at once), and on SIGTERM stops accepting,
+  waits for requests and tunnels in flight, and exits (1 if the drain timeout cut any). It needs the server's
   `DATABASE_URL` and `INTELLIGENCE_SECRETS_KEY`; without `DATABASE_URL` it serves `/healthz` only.
   Flags, each falling back to its environment variable:
 
   | Flag | Environment | Default | What it is |
   | --- | --- | --- | --- |
   | `-http-addr` | `INTELLIGENCE_GATEWAY_HTTP_ADDR` | `:8443` | HTTP listen address (`tailscale serve` terminates TLS in front) |
-  | `-proxy-addr` | `INTELLIGENCE_GATEWAY_PROXY_ADDR` | `:3128` | Proxy listen address (a tailnet TCP forward in front) |
+  | `-proxy-addr` | `INTELLIGENCE_GATEWAY_PROXY_ADDR` | `:3128` | CONNECT proxy listen address (a tailnet TCP forward with the PROXY protocol in front) |
   | `-drain-timeout` | `INTELLIGENCE_GATEWAY_DRAIN_TIMEOUT` | `45m` | How long SIGTERM waits for requests in flight |
   | `-tailscale-socket` | `INTELLIGENCE_GATEWAY_TAILSCALE_SOCKET` | `/var/run/tailscale/tailscaled.sock` | tailscaled's local API, for WhoIs |
-  | `-trust-forwarded` | `INTELLIGENCE_GATEWAY_TRUST_FORWARDED` | `true` | On loopback connections (`tailscale serve`), the caller is the last `X-Forwarded-For` entry |
-  | `-spool-dir` | `INTELLIGENCE_GATEWAY_SPOOL_DIR` | the temp dir's `intelligence-gateway-spool` | Where request records wait while the database is unreachable; mount a volume to keep them across restarts |
+  | `-trust-forwarded` | `INTELLIGENCE_GATEWAY_TRUST_FORWARDED` | `true` | On loopback connections (`tailscale serve`), the caller is the last `X-Forwarded-For` entry, or on the proxy port the PROXY protocol header's source |
+  | `-connect-deny` | `INTELLIGENCE_GATEWAY_CONNECT_DENY` | empty | Comma-separated host names (each with its subdomains), IPs and CIDR prefixes the CONNECT proxy refuses |
+  | `-spool-dir` | `INTELLIGENCE_GATEWAY_SPOOL_DIR` | the temp dir's `intelligence-gateway-spool` | Where request records and unwritten egress counts wait while the database is unreachable; mount a volume to keep them across restarts |
   | `-spool-max-bytes` | `INTELLIGENCE_GATEWAY_SPOOL_MAX_BYTES` | `67108864` (64 MiB) | The spool's bound |
+  | `-ca` | `INTELLIGENCE_GATEWAY_CA` | empty | Path to a PEM file with the interception CA's certificate and private key; empty intercepts nothing |
   | `-websockets` | `INTELLIGENCE_GATEWAY_WEBSOCKETS` | `false` | Relay Codex's Responses over WebSocket; off, upgrades are refused with 403 |
 
-  `INTELLIGENCE_GATEWAY_CA` is the path to the gateway's CA (never in Git; the gateway does not read
-  it yet). Run tokens are opaque and looked up by hash, so there is no signing key to configure.
+  The CA file is never in Git: the gateway reads it once at start (a missing, unparsable, non-CA
+  or mismatched file stops it) and never writes it or its key anywhere. Run tokens are opaque and looked up by hash, so there is no signing key to configure.
   `deploy/gateway/README.md` has the resource's settings, ports, tailnet and release steps.
 - Host: once per host, run `curl -fsSL <server>/install-host | bash` (no repository checkout or Go
   needed: it downloads the host binary from `/api/host/binary/{os}/{arch}`, verifies its SHA-256

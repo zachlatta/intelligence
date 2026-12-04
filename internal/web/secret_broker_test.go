@@ -65,6 +65,19 @@ func TestSecretBrokerPolicyRoutesNeedABrowserSession(t *testing.T) {
 	browser(http.MethodDelete, "/api/secret-grants/"+g.ID, "", http.StatusNoContent)
 	browser(http.MethodDelete, "/api/secret-grants/"+g.ID, "", http.StatusNotFound)
 
+	// PDW in the catalog: the pdw engine mints per-run tokens, so no vault item; a grant may pin
+	// read access.
+	browser(http.MethodPost, "/api/secret-catalog", `{"name":"pdw","engine":"pdw","sensitivity":"low"}`, http.StatusCreated)
+	browser(http.MethodPost, "/api/secret-catalog", `{"name":"pdw-2","engine":"pdw"}`, http.StatusConflict)
+	browser(http.MethodPost, "/api/secret-catalog", `{"name":"pdw-3","engine":"pdw","vault_item_id":"item-1"}`, http.StatusBadRequest)
+	browser(http.MethodPost, "/api/secret-grants", `{"catalog":"pdw","principal_kind":"account_default","access":"read"}`, http.StatusCreated)
+	browser(http.MethodPost, "/api/secret-grants", `{"catalog":"pdw","principal_kind":"repo","principal":"acme","access":"admin"}`, http.StatusBadRequest)
+	var engine, access string
+	if err := d.Owner.QueryRow(t.Context(), `SELECT c.engine, g.access FROM secret_grants g JOIN secret_catalog c ON c.id = g.catalog_id WHERE c.name = 'pdw'`).Scan(&engine, &access); err != nil ||
+		engine != "pdw" || access != "read" {
+		t.Fatalf("pdw entry %q, grant access %q: %v", engine, access, err)
+	}
+
 	// An approval the broker asked for: only a browser session decides it.
 	var wf, run, approval string
 	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflows (account_id, name, version, created_at, updated_at) VALUES ($1, 'task', 1, now(), now()) RETURNING id::text`, acct.ID).Scan(&wf); err != nil {

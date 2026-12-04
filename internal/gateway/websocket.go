@@ -3,6 +3,7 @@ package gateway
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"compress/flate"
 	"context"
 	"crypto/tls"
@@ -14,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -377,8 +379,10 @@ func handshake(r *http.Request, prov *Provider, rest string, up Upstream) ([]byt
 
 // webSocket serves an upgrade on prov's WebSocket route: the upstream handshake, then, once it
 // answers 101, the session (wsSession), which records each response. It reports whether it ran a
-// session; if not, rec is the request's one record, as for HTTP.
-func (p *Proxy) webSocket(w http.ResponseWriter, r *http.Request, prov *Provider, rest string, up Upstream, rec *Record, start time.Time) bool {
+// session; if not, rec is the request's one record, as for HTTP. cool, if not nil (the Router's),
+// is told of a rate-limited answer: a refused handshake, or a rate-limit error frame in the session.
+func (p *Proxy) webSocket(w http.ResponseWriter, r *http.Request, prov *Provider, rest string, up Upstream, rec *Record, start time.Time,
+	cool func(status int, h http.Header, reason string)) bool {
 	if r.Method != http.MethodGet || r.Header.Get("Sec-Websocket-Key") == "" || r.Header.Get("Sec-Websocket-Version") != "13" ||
 		!headerHasToken(r.Header, "Connection", "upgrade") {
 		rec.Status, rec.ErrorType = http.StatusBadRequest, errBadRequest
@@ -427,8 +431,12 @@ func (p *Proxy) webSocket(w http.ResponseWriter, r *http.Request, prov *Provider
 	rec.Quota = prov.quota(resp.Header)
 
 	if resp.StatusCode != http.StatusSwitchingProtocols {
-		// Refused (auth, rate limit, ...): the client gets the answer as sent.
+		// Refused (auth, rate limit, ...): the client gets the answer as sent. Nothing is
+		// retried: the client's own reconnect is routed afresh, after a rate-limited login cools.
 		defer func() { _ = conn.Close() }()
+		if cool != nil && rateLimited(resp.StatusCode, resp.Header) {
+			cool(resp.StatusCode, resp.Header, "websocket handshake "+strconv.Itoa(resp.StatusCode))
+		}
 		stripHopByHop(resp.Header)
 		for k, v := range resp.Header {
 			w.Header()[k] = v
@@ -456,7 +464,7 @@ func (p *Proxy) webSocket(w http.ResponseWriter, r *http.Request, prov *Provider
 	_ = conn.SetDeadline(time.Time{})
 	s := &wsSession{p: p, client: client, upstream: conn, done: make(chan struct{})}
 	s.acct = &wsAccount{p: p, prov: prov, base: *rec, sessionStart: start, up: &s.up, down: &s.down,
-		ch: make(chan wsMsg, wsQueue), done: make(chan struct{}), deflate: deflate.on}
+		ch: make(chan wsMsg, wsQueue), done: make(chan struct{}), deflate: deflate.on, cool: cool}
 	s.acct.inflaters[0] = &wsInflater{noTakeover: deflate.clientNoTakeover}
 	s.acct.inflaters[1] = &wsInflater{noTakeover: deflate.serverNoTakeover}
 	s.acct.base.TTFB, s.acct.base.Duration, s.acct.base.Quota = nil, nil, nil
@@ -727,6 +735,7 @@ type wsAccount struct {
 	lost         [2]atomic.Bool // 0: from the client, 1: from the upstream
 	done         chan struct{}
 	logOnce      sync.Once
+	cool         func(status int, h http.Header, reason string) // nil: no Router
 
 	// the reader's own state
 	inflaters      [2]*wsInflater
@@ -818,6 +827,10 @@ func (a *wsAccount) handle(m wsMsg) {
 	var head struct {
 		Type   string `json:"type"`
 		Status int    `json:"status"`
+		Error  struct {
+			Type string `json:"type"`
+			Code string `json:"code"`
+		} `json:"error"`
 	}
 	if json.Unmarshal(data, &head) != nil {
 		return
@@ -862,8 +875,15 @@ func (a *wsAccount) handle(m wsMsg) {
 	case "error":
 		// The server refused or ended the response (a WebSocket's error status): it is over.
 		a.cur.ErrorType = "upstream_error"
-		if head.Status == http.StatusTooManyRequests {
+		if rateLimited(head.Status, nil) || rateLimitedStream(head.Error.Type) || rateLimitedStream(head.Error.Code) {
 			a.cur.ErrorType = "rate_limited"
+			if a.cool != nil {
+				status := head.Status
+				if status != 529 {
+					status = http.StatusTooManyRequests
+				}
+				a.cool(status, nil, "websocket error "+cmp.Or(head.Error.Code, head.Error.Type, strconv.Itoa(head.Status)))
+			}
 		}
 		a.complete(m.at)
 	default:

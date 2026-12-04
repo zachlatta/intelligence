@@ -1,12 +1,18 @@
 // Package gateway is `intelligence gateway`, the agent API gateway that runs as its own deployment
 // beside the server (deploy/gateway): the one place agents' model API traffic leaves from.
 //
-// Its HTTP port serves /healthz and the provider reverse proxies (Proxy): /anthropic/* for Claude
-// Code and /openai/* for Codex. Each request carries a run's igt_ gateway token, checked by
-// gatewayauth against the tailnet host it came from; the gateway swaps it for the broker login's
-// access token, read from its sealed row (Logins), streams the response back as it comes, and
-// records usage in gateway_requests (Recorder). The proxy port accepts and at once closes connections until the
-// CONNECT proxy lands. On SIGTERM it drains.
+// Its HTTP port serves /healthz, the provider reverse proxies (Proxy): /anthropic/* for Claude
+// Code, /openai/* for Codex and /google/* for Antigravity, and the secret-injection routes
+// (SecretRoutes): /pdw/, /git/<owner>/<repo> and /secrets/<name>/, whose values come from the
+// secret broker over its Unix socket. Each request carries a run's igt_ gateway token, checked by
+// gatewayauth against the tailnet host it came from; the gateway swaps it for the access token of
+// the broker login the Router picks for the session (sticky, most headroom first, failing over on
+// rate limits), read from its sealed row, or for the secret, streams the response back as it
+// comes, and records each request in gateway_requests (Recorder). Its proxy port is the CONNECT
+// proxy (ConnectProxy): general egress for git, npm and the rest, with the same token check,
+// counted per run and destination in gateway_egress (Egress); with a CA (INTELLIGENCE_GATEWAY_CA)
+// it intercepts TLS for Antigravity's few hard-coded Google hosts (Intercept). Without a database
+// the proxy port accepts and at once closes connections. On SIGTERM it drains both.
 package gateway
 
 import (
@@ -27,6 +33,8 @@ import (
 	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/gatewayauth"
 	"github.com/zachlatta/intelligence/internal/secretbox"
+	"github.com/zachlatta/intelligence/internal/secretbroker"
+	"github.com/zachlatta/intelligence/internal/subbroker"
 )
 
 // DefaultDrainTimeout is how long a stopping gateway waits for requests in flight: the longest
@@ -45,8 +53,16 @@ type Config struct {
 	DrainTimeout time.Duration
 	// Version is reported by /healthz.
 	Version string
-	// Routes serves every path but /healthz; nil answers 404. Run sets it to the provider proxy.
+	// Routes serves every path but /healthz; nil answers 404. Run sets it to the secret routes,
+	// which pass everything else to the provider proxy.
 	Routes http.Handler
+	// Connect serves the proxy port; nil accepts and closes each connection. Run sets it.
+	Connect *ConnectProxy
+	// ConnectDeny is the CONNECT proxy's deny list.
+	ConnectDeny DenyList
+	// CAPath (INTELLIGENCE_GATEWAY_CA) is the interception CA's certificate and key, PEM, read at
+	// start. Empty: the CONNECT proxy intercepts nothing.
+	CAPath string
 
 	// DatabaseURL (DATABASE_URL) is the server's database, as its owner. Empty: no provider routes,
 	// only /healthz.
@@ -60,6 +76,8 @@ type Config struct {
 	// SpoolDir holds request records while the database is unreachable; SpoolMax bounds it in bytes.
 	SpoolDir string
 	SpoolMax int64
+	// BrokerSocket is the secret broker's Unix socket, where the secret routes' values come from.
+	BrokerSocket string
 	// WebSockets relays Codex's Responses over WebSocket (Proxy.WebSockets). Off by default:
 	// upgrades are refused and Codex uses HTTP streaming.
 	WebSockets bool
@@ -69,9 +87,13 @@ type Config struct {
 // then to its default.
 func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (Config, error) {
 	c := Config{HTTPAddr: ":8443", ProxyAddr: ":3128", DrainTimeout: DefaultDrainTimeout,
-		DatabaseURL: getenv("DATABASE_URL"), SecretsKey: getenv("INTELLIGENCE_SECRETS_KEY"),
+		DatabaseURL: getenv("DATABASE_URL"), SecretsKey: getenv("INTELLIGENCE_SECRETS_KEY"), CAPath: getenv("INTELLIGENCE_GATEWAY_CA"),
 		TailscaleSocket: DefaultTailscaleSocket, TrustForwarded: true,
-		SpoolDir: filepath.Join(os.TempDir(), "intelligence-gateway-spool"), SpoolMax: DefaultSpoolMax}
+		SpoolDir: filepath.Join(os.TempDir(), "intelligence-gateway-spool"), SpoolMax: DefaultSpoolMax,
+		BrokerSocket: secretbroker.DefaultSocket}
+	if v := getenv("INTELLIGENCE_GATEWAY_BROKER_SOCKET"); v != "" {
+		c.BrokerSocket = v
+	}
 	if v := getenv("INTELLIGENCE_GATEWAY_TAILSCALE_SOCKET"); v != "" {
 		c.TailscaleSocket = v
 	}
@@ -112,6 +134,7 @@ func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (C
 		}
 		c.DrainTimeout = d
 	}
+	deny := getenv("INTELLIGENCE_GATEWAY_CONNECT_DENY")
 	fs := flag.NewFlagSet("intelligence gateway", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.StringVar(&c.HTTPAddr, "http-addr", c.HTTPAddr, "HTTP listen address (/healthz); env INTELLIGENCE_GATEWAY_HTTP_ADDR")
@@ -122,6 +145,9 @@ func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (C
 	fs.StringVar(&c.SpoolDir, "spool-dir", c.SpoolDir, "where request records wait while the database is unreachable; env INTELLIGENCE_GATEWAY_SPOOL_DIR")
 	fs.BoolVar(&c.WebSockets, "websockets", c.WebSockets, "relay Codex's Responses over WebSocket frame by frame (off: upgrades are refused with 403); env INTELLIGENCE_GATEWAY_WEBSOCKETS")
 	fs.Int64Var(&c.SpoolMax, "spool-max-bytes", c.SpoolMax, "the spool's bound; env INTELLIGENCE_GATEWAY_SPOOL_MAX_BYTES")
+	fs.StringVar(&c.CAPath, "ca", c.CAPath, "PEM file with the interception CA's certificate and key; empty intercepts nothing; env INTELLIGENCE_GATEWAY_CA")
+	fs.StringVar(&c.BrokerSocket, "broker-socket", c.BrokerSocket, "the secret broker's Unix socket, for the secret routes; env INTELLIGENCE_GATEWAY_BROKER_SOCKET")
+	fs.StringVar(&deny, "connect-deny", deny, "comma-separated hosts (with their subdomains), IPs and CIDRs the CONNECT proxy refuses; env INTELLIGENCE_GATEWAY_CONNECT_DENY")
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
 	}
@@ -134,6 +160,14 @@ func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (C
 	if c.SpoolMax <= 0 {
 		return Config{}, fmt.Errorf("spool bound %d is not positive", c.SpoolMax)
 	}
+	if !filepath.IsAbs(c.BrokerSocket) {
+		return Config{}, errors.New("the broker socket must be an absolute path")
+	}
+	denyList, err := ParseDenyList(deny)
+	if err != nil {
+		return Config{}, err
+	}
+	c.ConnectDeny = denyList
 	return c, nil
 }
 
@@ -162,6 +196,13 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		log.Printf("intelligence gateway: no DATABASE_URL, so no provider routes: /healthz only")
 		return Serve(ctx, c, httpLn, proxyLn)
 	}
+	var ca *CA
+	if c.CAPath != "" {
+		if ca, err = LoadCA(c.CAPath); err != nil {
+			_, _ = httpLn.Close(), proxyLn.Close()
+			return err
+		}
+	}
 	box, err := secretbox.New(c.SecretsKey)
 	if err != nil {
 		_, _ = httpLn.Close(), proxyLn.Close()
@@ -175,15 +216,45 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 	defer pool.Close()
 	verifier := &gatewayauth.Verifier{DB: pool}
 	logins := &Logins{DB: pool, Box: box}
+	// A 401 asks the broker's own refresh (under its advisory lock) for the login, never the
+	// gateway's: the broker library is the only code that spends a refresh token.
+	router := &Router{DB: pool, Box: box,
+		Refresher: &subbroker.Broker{DB: pool, Box: box, Endpoints: subbroker.DefaultEndpoints(getenv)}}
 	recorder := &Recorder{Store: &DBStore{DB: pool}, SpoolDir: c.SpoolDir, SpoolMax: c.SpoolMax}
-	c.Routes = &Proxy{
-		Providers:                  []*Provider{Anthropic(nil), OpenAI(nil)},
+	egress := &Egress{Store: &EgressDBStore{DB: pool}, SpoolDir: c.SpoolDir}
+	whois := &TailscaleWhoIs{Socket: c.TailscaleSocket}
+	c.Routes = &SecretRoutes{
 		Verifier:                   verifier,
-		WhoIs:                      &TailscaleWhoIs{Socket: c.TailscaleSocket},
-		Logins:                     logins,
+		WhoIs:                      whois,
+		Source:                     BrokerSecrets{Client: secretbroker.NewClient(c.BrokerSocket)},
+		Leases:                     &DBLandLeases{DB: pool},
 		Recorder:                   recorder,
 		TrustForwardedFromLoopback: c.TrustForwarded,
-		WebSockets:                 c.WebSockets,
+		Next: &Proxy{
+			Providers:                  []*Provider{Anthropic(nil), OpenAI(nil), Google(nil)},
+			Verifier:                   verifier,
+			WhoIs:                      whois,
+			Logins:                     logins,
+			Router:                     router,
+			Recorder:                   recorder,
+			TrustForwardedFromLoopback: c.TrustForwarded,
+			WebSockets:                 c.WebSockets,
+		},
+	}
+	c.Connect = &ConnectProxy{
+		Verifier:                       verifier,
+		WhoIs:                          whois,
+		Egress:                         egress,
+		Deny:                           c.ConnectDeny,
+		TrustProxyProtocolFromLoopback: c.TrustForwarded,
+	}
+	if ca != nil {
+		// Intercepted requests are served like the provider routes', with their own upstream
+		// connections (verified against the system's roots), never the client's tunnel.
+		c.Connect.Local = (&Intercept{CA: ca, Proxy: &Proxy{Verifier: verifier, Logins: logins, Recorder: recorder}}).Local
+		log.Printf("intelligence gateway: intercepting TLS for antigravity's hard-coded Google hosts with %v", ca)
+	} else {
+		log.Printf("intelligence gateway: no INTELLIGENCE_GATEWAY_CA, so the CONNECT proxy intercepts nothing")
 	}
 	// The listeners and the recorder outlive ctx (SIGTERM) until the drain is over, so the last
 	// streams are still checked against revocations and recorded.
@@ -192,7 +263,9 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 	for _, run := range []func(context.Context){
 		func(c context.Context) { _ = verifier.Run(c) },
 		func(c context.Context) { _ = logins.Run(c) },
+		router.Run,
 		recorder.Run,
+		egress.Run,
 	} {
 		wg.Add(1)
 		go func() { defer wg.Done(); run(bg) }()
@@ -204,8 +277,8 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 }
 
 // Serve serves on the two listeners until ctx ends. Then it stops accepting on both and waits up
-// to c.DrainTimeout for requests in flight; any still open then are cut, and it returns
-// ErrDrainTimeout. It takes ownership of both listeners.
+// to c.DrainTimeout for requests and tunnels in flight; any still open then are cut, and it
+// returns ErrDrainTimeout. It takes ownership of both listeners.
 func Serve(ctx context.Context, c Config, httpLn, proxyLn net.Listener) error {
 	srv := &http.Server{Handler: handler(c), ReadHeaderTimeout: 10 * time.Second}
 	served := make(chan error, 1)
@@ -213,7 +286,14 @@ func Serve(ctx context.Context, c Config, httpLn, proxyLn net.Listener) error {
 
 	var proxyWG sync.WaitGroup
 	proxyWG.Add(1)
-	go func() { defer proxyWG.Done(); closeEach(ctx, proxyLn) }()
+	go func() {
+		defer proxyWG.Done()
+		if c.Connect != nil {
+			_ = c.Connect.Serve(proxyLn)
+			return
+		}
+		closeEach(ctx, proxyLn)
+	}()
 
 	var err error
 	select {
@@ -221,38 +301,61 @@ func Serve(ctx context.Context, c Config, httpLn, proxyLn net.Listener) error {
 	case err = <-served:
 		// the HTTP listener failed on its own: stop the proxy port too
 	}
-	_ = proxyLn.Close()
-	proxyWG.Wait()
-	if err != nil {
-		return err
-	}
-
 	log.Printf("intelligence gateway draining: waiting up to %v for requests in flight", c.DrainTimeout)
 	drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.DrainTimeout)
 	defer cancel()
+	// The proxy port drains beside the HTTP port, under the same deadline.
+	connectDone := make(chan error, 1)
+	go func() {
+		var cerr error
+		if c.Connect != nil {
+			cerr = c.Connect.Shutdown(drain) // closes the listener, so its Serve returns
+		}
+		_ = proxyLn.Close()
+		proxyWG.Wait()
+		connectDone <- cerr
+	}()
 	// Shutdown does not wait for hijacked connections (WebSocket sessions): the routes' Drain
-	// does, within the same timeout, and cuts what is left after it.
-	sessions, _ := c.Routes.(interface{ Drain(context.Context) error })
-	if err := srv.Shutdown(drain); err != nil {
-		_ = srv.Close()
+	// does, under the same deadline, and cuts what is left after it.
+	sessions, _ := c.Routes.(SessionDrainer)
+	if err != nil {
+		cancel() // the HTTP port failed: cut the tunnels rather than drain them
 		if sessions != nil {
 			_ = sessions.Drain(drain)
 		}
-		if errors.Is(err, context.DeadlineExceeded) {
-			return ErrDrainTimeout
+		if cerr := <-connectDone; cerr != nil && !errors.Is(cerr, context.Canceled) {
+			return errors.Join(err, cerr)
 		}
 		return err
 	}
+
+	httpErr := srv.Shutdown(drain)
+	if httpErr != nil {
+		_ = srv.Close()
+	} else if serr := <-served; serr != nil && !errors.Is(serr, http.ErrServerClosed) {
+		httpErr = serr
+	}
+	var sessionErr error
 	if sessions != nil {
-		if err := sessions.Drain(drain); err != nil {
-			return ErrDrainTimeout
-		}
+		sessionErr = sessions.Drain(drain)
 	}
-	if err := <-served; err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return err
+	connectErr := <-connectDone
+	switch {
+	case errors.Is(httpErr, context.DeadlineExceeded), errors.Is(connectErr, context.DeadlineExceeded),
+		errors.Is(sessionErr, context.DeadlineExceeded):
+		return ErrDrainTimeout
+	case httpErr != nil:
+		return httpErr
 	}
 	log.Printf("intelligence gateway drained")
 	return nil
+}
+
+// SessionDrainer is routes that hold connections http.Server.Shutdown does not wait for
+// (WebSocket sessions, which are hijacked): Drain waits for them until ctx ends, then cuts them
+// and returns ctx's error.
+type SessionDrainer interface {
+	Drain(ctx context.Context) error
 }
 
 func handler(c Config) http.Handler {
@@ -269,8 +372,8 @@ func handler(c Config) http.Handler {
 	return mux
 }
 
-// closeEach accepts connections on the proxy port and closes each at once: the CONNECT proxy is
-// not built yet. It returns when ln is closed.
+// closeEach accepts connections on the proxy port and closes each at once: with no database the
+// CONNECT proxy cannot check tokens. It returns when ln is closed.
 func closeEach(ctx context.Context, ln net.Listener) {
 	for {
 		conn, err := ln.Accept()

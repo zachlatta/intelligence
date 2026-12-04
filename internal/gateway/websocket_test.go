@@ -248,7 +248,13 @@ func newWSHarness(t *testing.T, up *wsUpstream) *harness {
 // positioned after it.
 func dialWS(t *testing.T, h *harness, token string, edit func(http.Header)) (net.Conn, *bufio.Reader, *http.Response) {
 	t.Helper()
-	conn, err := net.Dial("tcp", strings.TrimPrefix(h.gw.URL, "http://"))
+	return dialWSAt(t, h.gw.URL, token, edit)
+}
+
+// dialWSAt is dialWS to the gateway at base (http://host:port).
+func dialWSAt(t *testing.T, base, token string, edit func(http.Header)) (net.Conn, *bufio.Reader, *http.Response) {
+	t.Helper()
+	conn, err := net.Dial("tcp", strings.TrimPrefix(base, "http://"))
 	if err != nil {
 		t.Fatal(err)
 	}

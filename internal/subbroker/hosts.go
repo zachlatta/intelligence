@@ -120,6 +120,51 @@ func (b *Broker) RefreshNow(ctx context.Context, account int64, id string) (Logi
 	return l, nil
 }
 
+// RefreshIfStale refreshes a login at once if held, an access token a caller was given, is still
+// the login's current one: the gateway asks when a provider answers 401 to it. The check and the
+// refresh run under the broker's advisory lock, as every refresh does, so callers racing on the same
+// rejected token refresh it once, and a token already replaced is not refreshed again (false: read
+// the login again). The broker stays the only refresher; the caller never sees a refresh token.
+func (b *Broker) RefreshIfStale(ctx context.Context, account int64, id, held string) (bool, error) {
+	if b.Box == nil {
+		return false, ErrNotConfigured
+	}
+	stale := false
+	err := pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, lockKey); err != nil {
+			return err
+		}
+		var provider, login, status string
+		var sealed []byte
+		err := tx.QueryRow(ctx, `SELECT provider, login, status, sealed FROM broker_provider_logins
+			WHERE id::text = $1 AND account_id = $2 FOR UPDATE`, id, account).Scan(&provider, &login, &status, &sealed)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNoLogin
+		}
+		if err != nil {
+			return err
+		}
+		if status == "needs_enroll" {
+			return invalid(fmt.Errorf("%s %s needs a new sign-in: the provider refused its grant", provider, login))
+		}
+		c, err := b.openSealed(sealed, id, account, provider, login)
+		if err != nil {
+			return fmt.Errorf("broker %s %s: %w", provider, login, err)
+		}
+		if c.AccessToken != held {
+			return nil
+		}
+		stale = true
+		_, err = tx.Exec(ctx, `UPDATE broker_provider_logins SET next_refresh_at = $2 WHERE id::text = $1`, id, b.now().UTC())
+		return err
+	})
+	if err != nil || !stale {
+		return false, err
+	}
+	// The lock is taken again: if another instance refreshed meanwhile, the login is no longer due.
+	return b.refreshOne(ctx, id)
+}
+
 // RevokeLease ends one live lease by hand.
 func (b *Broker) RevokeLease(ctx context.Context, account int64, id string) error {
 	tag, err := b.DB.Exec(ctx, `UPDATE devbox_credential_leases SET revoked_at = $3, revoke_reason = 'manual'

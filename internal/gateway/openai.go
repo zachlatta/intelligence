@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -57,8 +58,9 @@ func OpenAI(upstream *url.URL) *Provider {
 				h.Del("Accept-Encoding")
 			}
 		},
-		newParser: func() usageParser { return &openaiParser{} },
-		quota:     codexQuotaHeaders,
+		newParser:      func() usageParser { return &openaiParser{} },
+		sessionHeaders: []string{"Session-Id", "Session_id"},
+		quota:          codexQuotaHeaders,
 		errorBody: func(typ, msg string) []byte {
 			b, _ := json.Marshal(map[string]any{"error": map[string]any{"type": typ, "code": typ, "message": msg}})
 			return b
@@ -151,10 +153,13 @@ func (p *openaiParser) add(model string, u *openaiUsage) {
 
 func (p *openaiParser) event(name string, data []byte) {
 	var e struct {
-		Type     string `json:"type"`
+		Type     string       `json:"type"`
+		Code     string       `json:"code"`
+		Error    *openaiError `json:"error"`
 		Response struct {
 			Model string       `json:"model"`
 			Usage *openaiUsage `json:"usage"`
+			Error *openaiError `json:"error"`
 		} `json:"response"`
 	}
 	if json.Unmarshal(data, &e) != nil {
@@ -169,7 +174,30 @@ func (p *openaiParser) event(name string, data []byte) {
 	case "response.completed", "response.incomplete", "response.failed":
 		p.add(e.Response.Model, e.Response.Usage)
 		p.done = true
+		if name == "response.failed" {
+			p.u.StreamError = e.Response.Error.kind()
+		}
+	case "error":
+		if k := e.Error.kind(); k != "" {
+			p.u.StreamError = k
+		} else if e.Code != "" {
+			p.u.StreamError = e.Code
+		}
 	}
+}
+
+// openaiError is the error a failed response or an error event carries.
+type openaiError struct {
+	Type string `json:"type"`
+	Code string `json:"code"`
+}
+
+// kind is the error's code, else its type.
+func (e *openaiError) kind() string {
+	if e == nil {
+		return ""
+	}
+	return cmp.Or(e.Code, e.Type)
 }
 
 func (p *openaiParser) json(body []byte) {
