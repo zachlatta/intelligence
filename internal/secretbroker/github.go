@@ -64,7 +64,8 @@ type GitHubConfig struct {
 	HTTP   *http.Client
 }
 
-// GitHubApp is the github_app engine.
+// GitHubApp is the github_app engine. It holds no key: each mint opens the account's sealed
+// github_app_key root, so a key put again takes effect at once.
 type GitHubApp struct {
 	appID string
 	api   *url.URL
