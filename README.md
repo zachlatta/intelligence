@@ -826,12 +826,11 @@ will, and V1's `--network host` sandboxes are untouched.
   Each change is one `nft -f` transaction.
 - **Lifecycle.** `Create` writes the base rules, makes the network, writes the run's rules and only
   then returns (attach containers after it, with `ContainerArgs`); if the rules fail, the network
-  it made is removed.
-  `Remove` deletes the network first: while a container is attached Docker refuses and the rules
-  stay; then it removes the run's rules, whether or not they were there. `Reconcile` (for host
-  start, since nftables rules do not survive a reboot and Docker networks do) rewrites every labelled
-  network's rules from its label and removes rules whose network is gone. `Probe` checks Docker
-  and runs the base rules through `nft -c`.
+  it made is removed. `Remove` deletes the network first: while a container is attached Docker
+  refuses and the rules stay; then it removes the run's rules, whether or not they were there.
+  `Reconcile` (for host start, since nftables rules do not survive a reboot and Docker networks do)
+  rewrites every labelled network's rules from its label and removes rules whose network is gone.
+  `Probe` checks Docker and runs the base rules through `nft -c`.
 - **Privilege.** nft needs `CAP_NET_ADMIN`; `Manager.NFT` is the command with any prefix that
   grants it (`["sudo", "-n", "nft"]` on a host whose client runs as a user).
 - **Acceptance test.** `INTELLIGENCE_NETFW_TEST=1 INTELLIGENCE_NETFW_NFT="sudo -n nft" go test -run
@@ -842,7 +841,8 @@ will, and V1's `--network host` sandboxes are untouched.
   `--network host` container keeps its egress; a `br-ir*` bridge without rules has none; under
   `ContainerArgs` the run's service resolves by name while an internet name, a sibling run's service
   and the host's own name under each of its search domains (its tailnet name, on a tailnet host,
-  found at run time and never printed) do not; and after `Remove` neither network nor rules remain. It skips without Docker egress to the stand-in.
+  found at run time and never printed) do not; and after `Remove` neither network nor rules remain.
+  It skips without Docker egress to the stand-in.
 - **DNS.** Every container on a run network (the run container and its services) must be started
   with `netfw.ContainerArgs(runID)`: `--network ir-<id> --dns 192.0.2.1 --dns-search .`. Docker's
   embedded resolver (`127.0.0.11`) still answers the names of containers on the run's network, so
