@@ -45,7 +45,10 @@ type Grant struct {
 	Providers       []string
 	Routes          []string
 	BudgetUSD       *float64 // nil: no budget set
-	ExpiresAt       time.Time
+	// CapTokens is the most tokens the token's scope may use through the gateway: the whole run
+	// for a run's token, the token itself otherwise (no run). Zero: no cap.
+	CapTokens int64
+	ExpiresAt time.Time
 }
 
 // AllowsProvider is exact: "claude" does not allow "claude-code".
@@ -73,6 +76,9 @@ type Verifier struct {
 	DB       *pgxpool.Pool
 	CacheTTL time.Duration    // zero: 30 s; bounds how long a heartbeat-driven idle expiry can lag
 	Now      func() time.Time // nil: time.Now
+	// OnCut, if set, is called with a gateway token's id when a hard revoke asks for its streams
+	// in flight to be cut (NOTIFY run_credential_revoked 'cut:<id>'). It must not block.
+	OnCut func(credentialID string)
 
 	mu        sync.Mutex
 	cache     map[[32]byte]entry
@@ -158,14 +164,14 @@ func (v *Verifier) lookup(ctx context.Context, hash []byte, now time.Time) (Gran
 	)
 	err := v.DB.QueryRow(ctx, `SELECT d.id::text, coalesce(d.run_credential_id::text, ''), d.account_id,
 			coalesce(r.run_id::text, ''), coalesce(r.grimm_session_id::text, ''), d.host, d.providers, d.routes,
-			d.budget_usd::float8, d.expires_at, d.revoked_at IS NOT NULL,
+			d.budget_usd::float8, coalesce(d.cap_tokens, 0), d.expires_at, d.revoked_at IS NOT NULL,
 			coalesce(r.revoked_at IS NOT NULL OR r.suspended_at IS NOT NULL, false),
 			r.hard_expires_at, coalesce(r.last_used_at, r.created_at) + r.idle_timeout
 		FROM derived_credentials d
 		LEFT JOIN run_credentials r ON r.id = d.run_credential_id
 		WHERE d.token_hash = $1 AND d.kind = 'gateway'`, hash).
 		Scan(&g.CredentialID, &g.RunCredentialID, &g.AccountID, &g.RunID, &g.SessionID, &g.Host, &g.Providers, &g.Routes,
-			&g.BudgetUSD, &expires, &revoked, &rootDead, &rootHard, &idleAt)
+			&g.BudgetUSD, &g.CapTokens, &expires, &revoked, &rootDead, &rootHard, &idleAt)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return Grant{}, time.Time{}, ErrInvalid
@@ -241,20 +247,25 @@ func (v *Verifier) listen(ctx context.Context) error {
 }
 
 // evict drops the grants a notification names: 'rc:<id>' a root (and so every token derived from
-// it), 'dc:<id>' one token. Anything else empties the cache.
+// it), 'dc:<id>' one token, 'cut:<id>' one token whose streams in flight are to be cut (OnCut).
+// Anything else empties the cache.
 func (v *Verifier) evict(payload string) {
 	kind, id, ok := strings.Cut(payload, ":")
 	v.mu.Lock()
-	defer v.mu.Unlock()
 	v.epoch++
-	if !ok || id == "" || kind != "rc" && kind != "dc" {
+	if !ok || id == "" || kind != "rc" && kind != "dc" && kind != "cut" {
 		v.cache = nil
+		v.mu.Unlock()
 		return
 	}
 	for k, e := range v.cache {
-		if kind == "rc" && e.g.RunCredentialID == id || kind == "dc" && e.g.CredentialID == id {
+		if kind == "rc" && e.g.RunCredentialID == id || kind != "rc" && e.g.CredentialID == id {
 			delete(v.cache, k)
 		}
+	}
+	v.mu.Unlock()
+	if kind == "cut" && v.OnCut != nil {
+		v.OnCut(id)
 	}
 }
 

@@ -744,3 +744,23 @@ func TestServerConfigReadsDevboxPDW(t *testing.T) {
 		t.Fatalf("set: %+v %v", c.DevboxPDW, err)
 	}
 }
+
+func TestServerConfigReadsTheGatewayDefaultCap(t *testing.T) {
+	with := func(v string) map[string]string {
+		return map[string]string{"DATABASE_URL": "postgres://app:p@db/app", "READONLY_DATABASE_URL": "postgres://ro:p@db/app",
+			"INTELLIGENCE_GATEWAY_DEFAULT_CAP_TOKENS": v}
+	}
+	c, err := serverConfig(env(with("")))
+	if err != nil || c.GatewayDefaultCapTokens != 0 {
+		t.Fatalf("unset: %d %v", c.GatewayDefaultCapTokens, err)
+	}
+	c, err = serverConfig(env(with("25000000")))
+	if err != nil || c.GatewayDefaultCapTokens != 25_000_000 {
+		t.Fatalf("set: %d %v", c.GatewayDefaultCapTokens, err)
+	}
+	for _, bad := range []string{"0", "-5", "lots"} {
+		if _, err := serverConfig(env(with(bad))); err == nil || !strings.Contains(err.Error(), "INTELLIGENCE_GATEWAY_DEFAULT_CAP_TOKENS") {
+			t.Errorf("%q: %v", bad, err)
+		}
+	}
+}

@@ -22,6 +22,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/email"
 	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/gatewaybudget"
 	"github.com/zachlatta/intelligence/internal/grimm"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/hostwatch"
@@ -116,6 +117,9 @@ type Config struct {
 	// ephemeral, idle-expiring PDW token, synced RAM-only through POST /api/broker/leases/sync
 	// and revoked at teardown (internal/pdwtokens). Needs SecretBox. Nil: off.
 	DevboxPDW *pdwtokens.Config
+	// GatewayDefaultCapTokens is a V2 gateway token's token cap when none is asked for and its
+	// workflow has no baseline yet (zero: runcreds.DefaultCapTokens).
+	GatewayDefaultCapTokens int64
 }
 
 type app struct {
@@ -237,7 +241,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	a.wf.SecretBox = cfg.SecretBox
 	a.wf.Logf = cfg.AdmissionLogf
 	a.broker = &subbroker.Broker{DB: cfg.DB, Box: cfg.SecretBox, Endpoints: cfg.BrokerEndpoints, Now: cfg.Now}
-	a.runCreds = &runcreds.Store{DB: cfg.DB, Now: cfg.Now}
+	a.runCreds = &runcreds.Store{DB: cfg.DB, Now: cfg.Now, DefaultCapTokens: cfg.GatewayDefaultCapTokens}
 	a.secretAdmin = &secretbroker.Admin{DB: cfg.DB, Now: cfg.Now}
 	if a.pdwTokens = pdwtokens.NewIssuer(cfg.DevboxPDW, cfg.DB, cfg.SecretBox); a.pdwTokens != nil {
 		a.pdwTokens.Now = cfg.Now
@@ -298,6 +302,12 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 			go a.broker.Run(cfg.Context, time.Minute) // the only refresher of the broker's logins
 		}
 		go a.runCreds.Run(cfg.Context, time.Minute, log.Printf) // revokes idle and hard-expired run credentials
+		// one push for each scope the gateway refused for being over its token cap
+		budgets := &gatewaybudget.Notifier{DB: cfg.DB, Now: cfg.Now}
+		if a.push != nil {
+			budgets.Push = a.push
+		}
+		go budgets.Run(cfg.Context, time.Minute)
 		if a.pdwTokens != nil {
 			go a.pdwTokens.Run(cfg.Context, time.Minute) // expires and revokes hosts' PDW tokens
 		}

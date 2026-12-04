@@ -8,11 +8,14 @@
 // gatewayauth against the tailnet host it came from; the gateway swaps it for the access token of
 // the broker login the Router picks for the session (sticky, most headroom first, failing over on
 // rate limits), read from its sealed row, or for the secret, streams the response back as it
-// comes, and records each request in gateway_requests (Recorder). Its proxy port is the CONNECT
-// proxy (ConnectProxy): general egress for git, npm and the rest, with the same token check,
-// counted per run and destination in gateway_egress (Egress); with a CA (INTELLIGENCE_GATEWAY_CA)
-// it intercepts TLS for Antigravity's few hard-coded Google hosts (Intercept). Without a database
-// the proxy port accepts and at once closes connections. On SIGTERM it drains both.
+// comes, and records each request in gateway_requests (Recorder). A token whose scope has used
+// its token cap is refused on the provider routes and the intercepted hosts (Budgets), and a hard
+// revoke of a run's gateway access cuts its streams in flight on every route (Proxy.Cut,
+// SecretRoutes.Cut). Its proxy port is the CONNECT proxy (ConnectProxy): general egress for git,
+// npm and the rest, with the same token check, counted per run and destination in gateway_egress
+// (Egress); with a CA (INTELLIGENCE_GATEWAY_CA) it intercepts TLS for Antigravity's few
+// hard-coded Google hosts (Intercept). Without a database the proxy port accepts and at once
+// closes connections. On SIGTERM it drains both.
 package gateway
 
 import (
@@ -223,23 +226,36 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 	recorder := &Recorder{Store: &DBStore{DB: pool}, SpoolDir: c.SpoolDir, SpoolMax: c.SpoolMax}
 	egress := &Egress{Store: &EgressDBStore{DB: pool}, SpoolDir: c.SpoolDir}
 	whois := &TailscaleWhoIs{Socket: c.TailscaleSocket}
-	c.Routes = &SecretRoutes{
+	budgets := &Budgets{DB: pool}
+	proxy := &Proxy{
+		Providers:                  []*Provider{Anthropic(nil), OpenAI(nil), Google(nil)},
+		Verifier:                   verifier,
+		WhoIs:                      whois,
+		Logins:                     logins,
+		Router:                     router,
+		Recorder:                   recorder,
+		Budgets:                    budgets,
+		TrustForwardedFromLoopback: c.TrustForwarded,
+		WebSockets:                 c.WebSockets,
+	}
+	secrets := &SecretRoutes{
 		Verifier:                   verifier,
 		WhoIs:                      whois,
 		Source:                     BrokerSecrets{Client: secretbroker.NewClient(c.BrokerSocket)},
 		Leases:                     &DBLandLeases{DB: pool},
 		Recorder:                   recorder,
 		TrustForwardedFromLoopback: c.TrustForwarded,
-		Next: &Proxy{
-			Providers:                  []*Provider{Anthropic(nil), OpenAI(nil), Google(nil)},
-			Verifier:                   verifier,
-			WhoIs:                      whois,
-			Logins:                     logins,
-			Router:                     router,
-			Recorder:                   recorder,
-			TrustForwardedFromLoopback: c.TrustForwarded,
-			WebSockets:                 c.WebSockets,
-		},
+		Next:                       proxy,
+	}
+	c.Routes = secrets
+	// Intercepted requests are served like the provider routes', with their own upstream
+	// connections (verified against the system's roots), never the client's tunnel.
+	intercepted := &Proxy{Verifier: verifier, Logins: logins, Recorder: recorder, Budgets: budgets}
+	// A hard revoke of a run's gateway access cuts its streams in flight, on every route.
+	verifier.OnCut = func(id string) {
+		proxy.Cut(id)
+		secrets.Cut(id)
+		intercepted.Cut(id)
 	}
 	c.Connect = &ConnectProxy{
 		Verifier:                       verifier,
@@ -249,9 +265,7 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		TrustProxyProtocolFromLoopback: c.TrustForwarded,
 	}
 	if ca != nil {
-		// Intercepted requests are served like the provider routes', with their own upstream
-		// connections (verified against the system's roots), never the client's tunnel.
-		c.Connect.Local = (&Intercept{CA: ca, Proxy: &Proxy{Verifier: verifier, Logins: logins, Recorder: recorder}}).Local
+		c.Connect.Local = (&Intercept{CA: ca, Proxy: intercepted}).Local
 		log.Printf("intelligence gateway: intercepting TLS for antigravity's hard-coded Google hosts with %v", ca)
 	} else {
 		log.Printf("intelligence gateway: no INTELLIGENCE_GATEWAY_CA, so the CONNECT proxy intercepts nothing")

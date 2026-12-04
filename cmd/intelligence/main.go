@@ -196,6 +196,9 @@ type serverSettings struct {
 	// DEVBOXES_PDW_ADMIN_TOKEN (with PDW_URL or DEVBOXES_PDW_URL, and INTELLIGENCE_SECRETS_KEY)
 	// gives each host the broker leases to with PDW access an ephemeral PDW token (pdwtokens).
 	DevboxPDW *pdwtokens.Config
+	// INTELLIGENCE_GATEWAY_DEFAULT_CAP_TOKENS (V2): a gateway token's token cap when none is asked
+	// for and its workflow has no baseline yet; unset: runcreds.DefaultCapTokens.
+	GatewayDefaultCapTokens int64
 }
 
 func serverConfig(getenv func(string) string) (serverSettings, error) {
@@ -296,6 +299,13 @@ func serverConfig(getenv func(string) string) (serverSettings, error) {
 		if c.SecretBox, err = secretbox.New(k); err != nil {
 			return c, err
 		}
+	}
+	if v := strings.TrimSpace(getenv("INTELLIGENCE_GATEWAY_DEFAULT_CAP_TOKENS")); v != "" {
+		n, perr := strconv.ParseInt(v, 10, 64)
+		if perr != nil || n <= 0 {
+			return c, fmt.Errorf("INTELLIGENCE_GATEWAY_DEFAULT_CAP_TOKENS %q: want a positive number of tokens", v)
+		}
+		c.GatewayDefaultCapTokens = n
 	}
 	if c.DevboxReconciler, c.DevboxDetector, err = devboxConfig(getenv); err != nil {
 		return c, err
@@ -574,7 +584,8 @@ func serve(ctx context.Context) error {
 			GrimmDefaultHost: c.GrimmHost, HostMonitoringOrder: c.HostMonitoringOrder,
 			DevboxReconciler: c.DevboxReconciler, DevboxDetector: c.DevboxDetector,
 			DevboxGitToken: c.DevboxGitToken, DevboxGitUserName: c.DevboxGitUserName,
-			DevboxGitUserEmail: c.DevboxGitUserEmail, DevboxTailnetDomain: c.DevboxTailnetDomain, DevboxPDW: c.DevboxPDW}),
+			DevboxGitUserEmail: c.DevboxGitUserEmail, DevboxTailnetDomain: c.DevboxTailnetDomain, DevboxPDW: c.DevboxPDW,
+			GatewayDefaultCapTokens: c.GatewayDefaultCapTokens}),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go pruneHosts(ctx, fleet.New(owner))

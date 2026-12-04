@@ -819,3 +819,34 @@ func TestWebSocketRelayQueuesAMessageBeforeItsLastByteIsSent(t *testing.T) {
 		}
 	}
 }
+
+// A token over its budget cannot open a WebSocket: the upgrade is refused with the budget error
+// before any upstream handshake.
+func TestOverCapTokenCannotOpenAWebSocket(t *testing.T) {
+	t.Parallel()
+	up := &wsUpstream{answer: func(w io.Writer, _ *http.Request) {
+		t.Error("an over-cap token's handshake reached the upstream")
+		_, _ = io.WriteString(w, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+	}}
+	h := newWSHarness(t, up)
+	budgets := &fakeBudgets{used: map[string]int64{}}
+	h.proxy.Budgets = budgets
+	g := h.verifier.grants[h.token]
+	g.CapTokens = 1000
+	h.verifier.add(h.token, g)
+	budgets.set(g.CredentialID, 1000)
+	_, _, resp := dialWS(t, h, h.token, nil)
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<10))
+	var e struct {
+		Error struct {
+			Type string `json:"type"`
+		} `json:"error"`
+	}
+	_ = json.Unmarshal(b, &e)
+	if resp.StatusCode != http.StatusForbidden || e.Error.Type != "intelligence_budget_exceeded" {
+		t.Fatalf("over-cap upgrade: %d %s, want 403 intelligence_budget_exceeded", resp.StatusCode, b)
+	}
+	if recs := h.rec.wait(t, 1); recs[0].ErrorType != "intelligence_budget_exceeded" {
+		t.Errorf("record %+v", recs[0])
+	}
+}

@@ -242,11 +242,22 @@ The hierarchy is hosts > workspaces > agents:
   through the gateway: run, host, provider, login, model, path, status, token and byte counts,
   time to first byte and duration, and the request it failed over from), `gateway_login_state`
   (each subscription login's cooling and newest quota headers), `gateway_affinity` (the login each
-  session is bound to), `gateway_egress` (CONNECT bytes per run or host, destination and minute)
-  and `model_prices` (list API prices per million tokens from a date, the same for every account).
-  Views: `run_llm_usage` (per run, provider and model), `workflow_llm_usage` (per workflow),
-  `login_llm_usage_hourly` (per login and hour) and `gateway_health` (per login over the last
-  hour: errors, rate limits, TTFB p50/p95, cooling). Their `est_cost_usd` prices each request at
+  session is bound to), `gateway_egress` (CONNECT bytes per run or host, destination and minute),
+  `gateway_budget_events` (each time a run, or a host-scoped or session token, went over its token
+  cap: used and cap, `waiting_budget` or `alert`, and when the server pushed it),
+  `gateway_revocations` (each use of a run's gateway kill switch: soft or hard, how many tokens it
+  ended) and `model_prices` (list API prices per million tokens from a date, the same for every
+  account). `derived_credentials` also keeps a gateway token's `cap_tokens`, `cap_source`
+  (`requested`, `workflow_median` or `default`) and `cap_exceeded_at`, and `workflow_runs.status`
+  may be `waiting_budget` (V2 runs only). Views: `run_llm_usage` (per run, provider and model),
+  `workflow_llm_usage` (per workflow), `login_llm_usage_hourly` (per login and hour),
+  `gateway_health` (per login over the last hour: errors, rate limits, TTFB p50/p95, cooling),
+  `gateway_token_budgets` (each gateway token's use against its cap: `scope` `run` or
+  `credential`, `cap_tokens`, `used_tokens`, `remaining_tokens`, `used_fraction`, `over_cap`),
+  `run_gateway_budgets` (each V2 run's use against its newest token's cap, its live gateway tokens
+  and its newest gateway revocation: what the run page reads) and `workflow_token_baselines` (each
+  workflow's median gateway tokens per succeeded run, and the default cap, three times it, once
+  there are three). Their `est_cost_usd` prices each request at
   the list price in effect when it started, and is NULL when one has no price: an estimate, as
   subscriptions are not billed per token. No row holds a token, a secret's value or a body.
 - The secret broker's GitHub App engine (V2; nothing in V1 writes or reads them):
@@ -372,9 +383,26 @@ session on the `paseo` runtime is refused, and only the routes below write them.
   host agent knows from the socket the call came through; the root goes in
   `X-Intelligence-Run-Token`, so a stolen `irt_` is useless off its host and container.
 - **`igt_`, gateway tokens.** `derived_credentials` rows of kind `gateway`: the providers and
-  secret-injection routes they may use and an estimated budget. One derived from a root is bound to
-  its host and ends no later than the root. A host-scoped one (`POST /api/v2/hosts/gateway-tokens`,
-  no run) carries its own budget and lasts up to 24 hours: the V1 canary's gateway bearer.
+  secret-injection routes they may use, an estimated budget and a token cap. One derived from a
+  root is bound to its host and ends no later than the root. A host-scoped one
+  (`POST /api/v2/hosts/gateway-tokens`, no run) carries its own budget and cap and lasts up to 24
+  hours: the V1 canary's gateway bearer.
+- **Token caps.** Each gateway token carries `cap_tokens`, the most tokens (input, cache write,
+  cache read and output) its scope may use through the gateway: the whole run for a run's token
+  (every gateway request of the run counts), the token itself for a host-scoped or session token.
+  It is set at mint: the `cap_tokens` asked for, else three times the median of the workflow's
+  succeeded runs (`workflow_token_baselines`, once it has three), else
+  `INTELLIGENCE_GATEWAY_DEFAULT_CAP_TOKENS` (default 100,000,000); `cap_source` says which. Use
+  against the cap reads from `gateway_token_budgets` and `run_gateway_budgets`. Over the cap, the
+  gateway refuses (below) and signals once per scope and cap: a V2 run that is starting or running
+  goes to `waiting_budget`, anything else is an alert, each as a `gateway_budget_events` row, and
+  the server sends one push for it (`internal/gatewaybudget`).
+- **Kill switch.** `POST /api/workflow-runs/{id}/gateway/revoke` (signed-in browser session only)
+  revokes every live gateway token of the run: the gateway refuses the run's new requests within
+  a second or so (by the same `NOTIFY`), and no new gateway token is minted for the run after it
+  (409). Streams in flight finish; with `?hard=1` the gateway cuts them too (`NOTIFY
+  run_credential_revoked` `cut:<id>` for each of the run's gateway tokens). The run's root is
+  untouched. Each use is a `gateway_revocations` row.
 - **Revocation.** Revoking a root revokes everything derived from it in the same transaction
   (gateway tokens `ok`; other kinds wait for the secret broker's upstream revocation). A run that
   ends (`run_ended`) or a session that is archived (`session_ended`) revokes its roots. Every
@@ -633,7 +661,9 @@ each CLI behaves behind it.
   `error`), is a `gateway_requests` row with status 101 and its usage, and the `codex.rate_limits`
   frame that a WebSocket gets in place of the `x-codex-*` headers is kept as those headers (quota,
   `usage_readings`). A response cut short is recorded with what ended it (`client_closed`,
-  `upstream_closed`, `idle`, `drained`); a session with no response is one row. A session that
+  `upstream_closed`, `idle`, `drained`, or `revoked` when a hard revoke of the token cuts the
+  session as it cuts an HTTP stream); a session with no response is one row. An upgrade from a
+  token over its budget is refused like any request (403 `intelligence_budget_exceeded`). A session that
   sends nothing either way for the idle timeout is cut, and a drain waits for sessions as it waits
   for requests. A session is routed as a request is: it holds one of the run's in-flight slots
   while it lasts (one response at a time), its login is the one its `session-id` is bound to, and a
@@ -648,8 +678,15 @@ each CLI behaves behind it.
   does not allow the provider is 403; a caller that is not a tailnet node is 401. Errors from the
   gateway itself use the provider's error JSON with an `intelligence_*` type
   (`intelligence_unauthorized`, `intelligence_forbidden`, `intelligence_no_login`,
-  `intelligence_run_busy`, `intelligence_throttled`, `intelligence_gateway_unavailable`,
-  `intelligence_upstream_unreachable`).
+  `intelligence_run_busy`, `intelligence_throttled`, `intelligence_budget_exceeded`,
+  `intelligence_gateway_unavailable`, `intelligence_upstream_unreachable`).
+- **Token caps and revocation.** A request whose token's scope (its run, or the token itself) has
+  used its `cap_tokens` (Run credentials, above), as recorded in `gateway_requests`, is refused
+  with 403 `intelligence_budget_exceeded` before any login is touched, and signalled (the run goes
+  to `waiting_budget`, or an alert). The request that crosses the cap is not cut, so a scope can
+  end a turn over it. If the use cannot be read, the request is refused with 503. A revoked token
+  is refused as soon as the revocation's `NOTIFY` arrives; a hard revoke (`cut:<id>`) also cuts
+  that token's requests in flight, recorded with `error_type` `revoked`.
 - **Credentials.** Every client credential and forwarding header (`Authorization`, `x-api-key`,
   `Proxy-Authorization`, `Cookie`, `Forwarded`, `X-Forwarded-*`, `X-Real-Ip`, `Tailscale-*`) is
   stripped, and the account's broker login's access token is injected as the bearer, with
@@ -4007,11 +4044,17 @@ origin (another site's request is refused with 403), and those with a body must 
   runtime, or held by a newer generation.
 - `POST /api/v2/run-credentials/heartbeat` `{"container_id"}`, `.../revoke` `{"container_id",
   "reason"}` (`container_exit`, `manual` or `anomaly`) and `.../gateway-tokens` `{"container_id",
-  "providers", "routes", "budget_usd", "ttl_seconds"}`, each with the host key and the root in
+  "providers", "routes", "budget_usd", "cap_tokens", "ttl_seconds"}`, each with the host key and the root in
   `X-Intelligence-Run-Token`: 401 for an unknown, revoked or expired root, 403 for another host or
-  container. `POST /api/v2/hosts/gateway-tokens` `{"providers", "routes", "budget_usd",
-  "ttl_seconds"}` with the host key: a host-scoped `igt_`. Both gateway routes answer 201
-  `{"credential_id", "token", "host", "providers", "routes", "budget_usd", "expires_at"}`.
+  container, 409 for a run whose gateway access was revoked. `POST /api/v2/hosts/gateway-tokens`
+  `{"providers", "routes", "budget_usd", "cap_tokens", "ttl_seconds"}` with the host key: a
+  host-scoped `igt_`. Both gateway routes take an optional `cap_tokens` and answer 201
+  `{"credential_id", "token", "host", "providers", "routes", "budget_usd", "cap_tokens",
+  "cap_source", "expires_at"}`.
+- `POST /api/workflow-runs/{id}/gateway/revoke` with `{}` (`?hard=1` to cut streams in flight):
+  signed-in browser session only (a host key gets 401). Revokes every live gateway token of the
+  run and stops new ones being minted for it (Run credentials' kill switch, above). 200
+  `{"revoked": <live tokens revoked>, "hard"}`; 404 for a run not in the account.
 - `POST /api/broker/logins` with `{"provider", "login", "file"}` and `Authorization: Bearer <a host
   key>`: `intelligence broker enroll`. Seals `file`, the provider's credential file, as the
   account's broker login (Subscription broker, above). 201 with the login (`id`, `provider`,

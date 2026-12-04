@@ -487,6 +487,15 @@ func (p *Proxy) webSocket(w http.ResponseWriter, r *http.Request, prov *Provider
 		rec.ErrorType = "client_closed"
 		return false
 	}
+	// A hard revoke of the token (Proxy.Cut cancels the request's context with errCut) ends the
+	// session as it ends an HTTP stream: the hijacked connections are not the context's, so the
+	// session watches it.
+	revoked := context.AfterFunc(r.Context(), func() {
+		if errors.Is(context.Cause(r.Context()), errCut) {
+			s.cut("revoked")
+		}
+	})
+	defer revoked()
 	go s.acct.run()
 	s.run(cbuf.Reader, br)
 	return true
@@ -558,7 +567,7 @@ type wsSession struct {
 	acct             *wsAccount
 	up, down         atomic.Int64 // frame bytes from the client, and to it
 	last             atomic.Int64 // unix nanoseconds of the last frame either way
-	cause            atomic.Value // string: why the session was cut from outside (idle, drained)
+	cause            atomic.Value // string: why the session was cut from outside (idle, drained, revoked)
 	done             chan struct{}
 }
 
@@ -720,9 +729,9 @@ type wsMsg struct {
 //     between (pings, the close) are counted in it and the records add up to the session.
 //
 // A session with no response is one record. A response still running when the session ends is
-// recorded with what ended it (client_closed, upstream_closed, idle, drained). Like the SSE tap,
-// it never holds the relay: if it falls behind by more than tapPending bytes or wsQueue messages,
-// or a compressed message cannot be inflated, it stops reading that direction.
+// recorded with what ended it (client_closed, upstream_closed, idle, drained, revoked). Like the
+// SSE tap, it never holds the relay: if it falls behind by more than tapPending bytes or wsQueue
+// messages, or a compressed message cannot be inflated, it stops reading that direction.
 type wsAccount struct {
 	p            *Proxy
 	prov         *Provider

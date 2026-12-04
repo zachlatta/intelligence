@@ -198,3 +198,46 @@ func (f *wsRouteFixture) coolingUntilID(t *testing.T, loginID string) time.Time 
 	}
 	return *until
 }
+
+// A hard revoke (Proxy.Cut, as verifier.OnCut calls it) closes an open WebSocket session on the
+// token at once, as it cuts an HTTP stream, and the response it cut is recorded as "revoked".
+func TestCutClosesAnOpenRoutedWebSocket(t *testing.T) {
+	t.Parallel()
+	const credID = "00000000-0000-4000-8000-0000000000d7"
+	release := make(chan struct{})
+	var once sync.Once
+	t.Cleanup(func() { once.Do(func() { close(release) }) })
+	up := &wsUpstream{}
+	up.script = func(conn net.Conn, br *bufio.Reader) {
+		_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+		_, _, _ = readFrame(t, br)
+		_, _ = conn.Write(wsFrameBytes(true, false, wsText, []byte(`{"type":"response.created","response":{"model":"gpt-6.2-sol"}}`), false))
+		<-release // the upstream keeps the session open
+	}
+	f := newWSRouteFixture(t, up)
+	f.verifier.mu.Lock()
+	g := f.verifier.grants[f.tok]
+	f.verifier.mu.Unlock()
+	g.CredentialID = credID
+	f.verifier.add(f.tok, g)
+	conn, br, resp := dialWSAt(t, f.gwURL, f.tok, nil)
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("handshake %d", resp.StatusCode)
+	}
+	_, _ = conn.Write(wsFrameBytes(true, false, wsText, []byte(`{"type":"response.create"}`), true))
+	if _, op, _ := readFrame(t, br); op != wsText {
+		t.Fatalf("op %d", op)
+	}
+	if n := f.proxy.Cut(credID); n != 1 {
+		t.Fatalf("Cut cut %d requests, want the session", n)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if _, err := br.ReadByte(); !errors.Is(err, io.EOF) {
+		t.Fatalf("client connection after the revoke: %v, want it closed", err)
+	}
+	recs := f.rec.wait(t, 1)
+	if r := recs[0]; r.ErrorType != "revoked" || r.Model != "gpt-6.2-sol" || r.LoginID != f.login {
+		t.Errorf("record %+v, want the cut response as revoked", r)
+	}
+	eventually(t, "the session's run slot given back", func() bool { return f.slotsHeld() == 0 })
+}

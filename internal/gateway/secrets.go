@@ -199,7 +199,12 @@ type SecretRoutes struct {
 	transport     http.RoundTripper
 	mu            sync.Mutex
 	cache         map[string]cachedSecret
+	flights       inFlight // requests in flight by gateway token id (Cut)
 }
+
+// Cut ends every secret-route request in flight on the gateway token id at once (a hard revoke:
+// gatewayauth.Verifier.OnCut), and returns how many it cut. Their records say "revoked".
+func (s *SecretRoutes) Cut(id string) int { return s.flights.cut(id) }
 
 type cachedSecret struct {
 	s     Secret
@@ -436,6 +441,12 @@ func (s *SecretRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.logf("gateway: %s %s %s host=%q refused %d: %s", rt.provider(), r.Method, rt.record, host, ref.status, ref.msg)
 		return
 	}
+
+	// A hard revoke of the token cuts the request wherever it is (Cut).
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	r = r.WithContext(ctx)
+	defer s.flights.track(grant.CredentialID, cancel)()
 
 	rec := Record{AccountID: grant.AccountID, RunID: grant.RunID, CredentialID: grant.CredentialID, Host: host,
 		Provider: rt.provider(), Path: rt.record, StartedAt: start}
@@ -718,6 +729,8 @@ func (s *SecretRoutes) forward(w http.ResponseWriter, r *http.Request, kind stri
 		eof := resp.eof.Load()
 		if !eof && rec.ErrorType == "" {
 			switch {
+			case errors.Is(context.Cause(ctx), errCut):
+				rec.ErrorType = "revoked"
 			case errors.Is(context.Cause(ctx), errIdle):
 				rec.ErrorType = "upstream_idle"
 			case r.Context().Err() != nil:
@@ -763,6 +776,9 @@ func (s *SecretRoutes) forward(w http.ResponseWriter, r *http.Request, kind stri
 			switch {
 			case errors.Is(err, errRetryToken):
 				retry = true
+			case errors.Is(context.Cause(ctx), errCut):
+				rec.ErrorType, rec.Status = "revoked", http.StatusUnauthorized
+				secretError(w, kind, http.StatusUnauthorized, errUnauthorized, "the gateway token was revoked")
 			case r.Context().Err() != nil:
 				rec.ErrorType = "client_closed"
 			case errors.Is(context.Cause(ctx), errIdle):
