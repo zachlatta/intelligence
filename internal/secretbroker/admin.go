@@ -44,6 +44,7 @@ var ErrConflict = errors.New("already exists")
 // CatalogEntry is a catalog row as a browser writes it: metadata, never a value.
 type CatalogEntry struct {
 	Name            string          `json:"name"`
+	Engine          string          `json:"engine"` // "": static (a vault item); github_app: the repository it is named after
 	VaultItemID     string          `json:"vault_item_id"`
 	Field           string          `json:"field"`             // "": password
 	Kind            string          `json:"kind"`              // "": static_api_key
@@ -86,6 +87,14 @@ func (e *CatalogEntry) clean() error {
 		if *p == "" {
 			*p = d
 		}
+	}
+	def(&e.Engine, "static")
+	switch e.Engine {
+	case "github_app":
+		return e.cleanGitHub()
+	case "static":
+	default:
+		return &InputError{Msg: "engine: static or github_app"}
 	}
 	def(&e.Field, "password")
 	def(&e.Kind, "static_api_key")
@@ -155,6 +164,42 @@ func (e *CatalogEntry) clean() error {
 	return nil
 }
 
+// cleanGitHub checks a github_app entry: named after the repository it grants
+// (github.com/<owner>/<repo>, kept in lower case), with no vault item or proxy rule. Its approval
+// is none or per_run: a repository is reached many times a run, never per use.
+func (e *CatalogEntry) cleanGitHub() error {
+	name, ok := normalizeRepo(e.Name)
+	switch {
+	case !ok || strings.HasSuffix(strings.ToLower(strings.TrimSpace(e.Name)), ".git"):
+		return &InputError{Msg: "name: a github_app entry is named after its repository, like github.com/acme/app"}
+	case strings.TrimSpace(e.VaultItemID) != "" || len(bytes.TrimSpace(e.ProxyRule)) > 0 && string(bytes.TrimSpace(e.ProxyRule)) != "null":
+		return &InputError{Msg: "a github_app entry has no vault_item_id or proxy_rule: the broker mints its tokens"}
+	}
+	e.Name, e.VaultItemID, e.ProxyRule = name, "", nil
+	e.Field, e.Kind, e.DeliveryDefault = "password", "other", "proxy"
+	e.Sensitivity, e.Approval = strings.TrimSpace(e.Sensitivity), strings.TrimSpace(e.Approval)
+	if e.Sensitivity == "" {
+		e.Sensitivity = "high"
+	}
+	switch {
+	case e.Sensitivity != "low" && e.Sensitivity != "high":
+		return &InputError{Msg: "sensitivity: low or high for a github_app entry"}
+	case e.Approval != "" && e.Approval != "none" && e.Approval != "per_run":
+		return &InputError{Msg: "approval: none or per_run for a github_app entry (or empty: by sensitivity)"}
+	case e.MaxLeaseSeconds < 0 || e.MaxLeaseSeconds > 24*3600:
+		return &InputError{Msg: "max_lease_seconds: up to 86400 (24 hours)"}
+	case len(e.Notes) > 2000:
+		return &InputError{Msg: "notes: up to 2000 characters"}
+	}
+	if err := noCredential("notes", e.Notes); err != nil {
+		return err
+	}
+	if e.MaxLeaseSeconds == 0 {
+		e.MaxLeaseSeconds = 8 * 3600
+	}
+	return nil
+}
+
 func isUnique(err error) bool {
 	var pg *pgconn.PgError
 	return errors.As(err, &pg) && pg.Code == "23505"
@@ -168,10 +213,10 @@ func (a *Admin) CreateCatalog(ctx context.Context, account int64, by string, e C
 	var id string
 	now := a.now()
 	err := a.DB.QueryRow(ctx, `INSERT INTO secret_catalog (account_id, name, vault_item_id, field, kind, delivery_default,
-			proxy_rule, sensitivity, approval, max_lease, created_by, notes, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, make_interval(secs => $10), $11, $12, $13, $13) RETURNING id::text`,
+			proxy_rule, sensitivity, approval, max_lease, created_by, notes, created_at, updated_at, engine)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, make_interval(secs => $10), $11, $12, $13, $13, $14) RETURNING id::text`,
 		account, e.Name, e.VaultItemID, e.Field, e.Kind, e.DeliveryDefault, e.ProxyRule, e.Sensitivity, nullable(e.Approval),
-		e.MaxLeaseSeconds, by, e.Notes, now).Scan(&id)
+		e.MaxLeaseSeconds, by, e.Notes, now, e.Engine).Scan(&id)
 	if isUnique(err) {
 		return "", ErrConflict
 	}
@@ -189,10 +234,10 @@ func (a *Admin) UpdateCatalog(ctx context.Context, account int64, id string, e C
 	}
 	tag, err := a.DB.Exec(ctx, `UPDATE secret_catalog SET name = $3, vault_item_id = $4, field = $5, kind = $6,
 			delivery_default = $7, proxy_rule = $8, sensitivity = $9, approval = $10, max_lease = make_interval(secs => $11),
-			notes = $12, updated_at = $13
+			notes = $12, updated_at = $13, engine = $14
 		WHERE id = $1::uuid AND account_id = $2`,
 		id, account, e.Name, e.VaultItemID, e.Field, e.Kind, e.DeliveryDefault, e.ProxyRule, e.Sensitivity, nullable(e.Approval),
-		e.MaxLeaseSeconds, e.Notes, a.now())
+		e.MaxLeaseSeconds, e.Notes, a.now(), e.Engine)
 	if isUnique(err) {
 		return ErrConflict
 	}

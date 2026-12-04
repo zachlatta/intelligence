@@ -61,6 +61,7 @@ func (e *PendingError) Error() string {
 type Broker struct {
 	DB     *pgxpool.Pool
 	Static Engine         // the static (Vaultwarden) engine; nil: not configured
+	GitHub *GitHubApp     // the github_app engine; nil: not configured
 	Box    *secretbox.Box // BROKER_SEALING_KEY: seals the broker's upstream roots
 	Now    func() time.Time
 }
@@ -129,11 +130,11 @@ type principals struct {
 
 func (b *Broker) principals(ctx context.Context, q querier, account int64, o Owner) (principals, error) {
 	var p principals
-	var repo string
+	var repo, repoURL string
 	var err error
 	if o.RunID != "" {
-		err = q.QueryRow(ctx, `SELECT workflow_id::text, repo FROM workflow_runs WHERE id = $1::uuid AND account_id = $2`,
-			o.RunID, account).Scan(&p.workflowID, &repo)
+		err = q.QueryRow(ctx, `SELECT workflow_id::text, repo, coalesce(repo_url, '') FROM workflow_runs WHERE id = $1::uuid AND account_id = $2`,
+			o.RunID, account).Scan(&p.workflowID, &repo, &repoURL)
 	} else {
 		err = q.QueryRow(ctx, `SELECT repo FROM grimm_sessions WHERE id = $1::uuid AND account_id = $2`,
 			o.SessionID, account).Scan(&repo)
@@ -142,6 +143,9 @@ func (b *Broker) principals(ctx context.Context, q querier, account int64, o Own
 		return p, ErrNotFound
 	}
 	p.repos = repoPrincipals(repo)
+	if u, ok := normalizeRepo(repoURL); ok {
+		p.repos = append(p.repos, u) // a V2 run's repository, as github.com/<owner>/<repo>
+	}
 	return p, err
 }
 
@@ -414,38 +418,15 @@ type ProxyRequest struct {
 // Proxy delivers a proxy secret to the gateway, for the run the gateway token was derived from.
 // The token must allow the secrets route (secrets, or secrets/<name>).
 func (b *Broker) Proxy(ctx context.Context, req ProxyRequest) (Lease, error) {
-	hash, ok := runcreds.HashGatewayToken(req.GatewayToken)
-	if !ok || req.Host == "" {
+	if _, ok := runcreds.HashGatewayToken(req.GatewayToken); !ok || req.Host == "" {
 		return Lease{}, ErrUnauthorized
 	}
 	if !validName(req.Name) || (req.ApprovalID != "" && !isUUID(req.ApprovalID)) {
 		return Lease{}, ErrBadRequest
 	}
-	var (
-		rootID  *string
-		host    string
-		routes  []string
-		expires *time.Time
-		revoked bool
-	)
-	err := b.DB.QueryRow(ctx, `SELECT run_credential_id::text, host, routes, expires_at, revoked_at IS NOT NULL
-		FROM derived_credentials WHERE token_hash = $1 AND kind = 'gateway'`, hash).
-		Scan(&rootID, &host, &routes, &expires, &revoked)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Lease{}, ErrUnauthorized
-	}
+	rt, routes, err := b.gatewayRoot(ctx, req.GatewayToken, req.Host)
 	if err != nil {
 		return Lease{}, err
-	}
-	if rootID == nil || revoked || host != req.Host || (expires != nil && !b.now().Before(*expires)) {
-		return Lease{}, ErrUnauthorized
-	}
-	rt, err := b.liveRoot(ctx, `id = $1::uuid`, *rootID)
-	if err != nil {
-		return Lease{}, err
-	}
-	if rt.Host != req.Host {
-		return Lease{}, ErrUnauthorized
 	}
 	if !slices.Contains(routes, "secrets") && !slices.Contains(routes, "secrets/"+req.Name) {
 		denied := &DeniedError{Reason: "the gateway token does not allow the secrets/" + req.Name + " route"}
@@ -453,6 +434,42 @@ func (b *Broker) Proxy(ctx context.Context, req ProxyRequest) (Lease, error) {
 		return Lease{}, denied
 	}
 	return b.deliver(ctx, rt, req.Name, "proxy", true, req.ApprovalID, "", "")
+}
+
+// gatewayRoot checks a gateway token the gateway presents from host: live, derived from a live
+// run credential on that host. It returns that root and the routes the token allows.
+func (b *Broker) gatewayRoot(ctx context.Context, token, host string) (root, []string, error) {
+	hash, ok := runcreds.HashGatewayToken(token)
+	if !ok || host == "" {
+		return root{}, nil, ErrUnauthorized
+	}
+	var (
+		rootID  *string
+		tokHost string
+		routes  []string
+		expires *time.Time
+		revoked bool
+	)
+	err := b.DB.QueryRow(ctx, `SELECT run_credential_id::text, host, routes, expires_at, revoked_at IS NOT NULL
+		FROM derived_credentials WHERE token_hash = $1 AND kind = 'gateway'`, hash).
+		Scan(&rootID, &tokHost, &routes, &expires, &revoked)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return root{}, nil, ErrUnauthorized
+	}
+	if err != nil {
+		return root{}, nil, err
+	}
+	if rootID == nil || revoked || tokHost != host || (expires != nil && !b.now().Before(*expires)) {
+		return root{}, nil, ErrUnauthorized
+	}
+	rt, err := b.liveRoot(ctx, `id = $1::uuid`, *rootID)
+	if err != nil {
+		return root{}, nil, err
+	}
+	if rt.Host != host {
+		return root{}, nil, ErrUnauthorized
+	}
+	return rt, routes, nil
 }
 
 // deliver is Fetch's and Proxy's policy and lease: requested ∩ granted, the right delivery, the
@@ -492,6 +509,8 @@ func (b *Broker) authorize(ctx context.Context, rt root, name, want string, gate
 		return Lease{}, err
 	}
 	switch {
+	case r.Engine == "github_app":
+		return Lease{}, &DeniedError{Reason: name + " is a GitHub repository, not a secret: git reaches it through intelligence git-credential or the gateway's /git/ route"}
 	case gateway && r.delivery != "proxy":
 		return Lease{}, &DeniedError{Reason: name + " is granted as " + r.delivery + ", not to the gateway"}
 	case !gateway && r.delivery == "proxy":
@@ -656,8 +675,8 @@ func (b *Broker) audit(ctx context.Context, q querier, e event) error {
 // Sweep finishes revocations: every lease of a revoked run credential (the cascade revokes them in
 // the database) and every lease past its expiry gets its revoke_result and a revoke event. A
 // static secret delivered into a container (exec_env, tmpfs_file) cannot be recalled: it is
-// exposed, with an expose event, for the rotation report. One the gateway held is ok. It returns
-// how many leases it finished.
+// exposed, with an expose event, for the rotation report. One the gateway held is ok. GitHub
+// installation tokens are deleted upstream (sweepGitHub). It returns how many leases it finished.
 func (b *Broker) Sweep(ctx context.Context) (int, error) {
 	now := b.now()
 	// Leases past their expiry, or of a root revoked while they were minted.
@@ -728,7 +747,8 @@ func (b *Broker) Sweep(ctx context.Context) (int, error) {
 			return n, err
 		}
 	}
-	return n, nil
+	gh, err := b.sweepGitHub(ctx, now)
+	return n + gh, err
 }
 
 // Run sweeps when a run credential is revoked (LISTEN run_credential_revoked) and every interval

@@ -29,8 +29,11 @@ on the host can connect.
 | `BROKER_VAULTWARDEN_ACCOUNT` | The broker's own Vaultwarden account address. The broker refuses to read when `bw` is signed in as anyone else. |
 | `BROKER_VAULTWARDEN_PASSWORD` or `BROKER_VAULTWARDEN_PASSWORD_FILE` | That account's master password, to unlock `bw serve`. A container secret, never in Git. |
 | `BROKER_VAULTWARDEN_COLLECTION` | Optional; the run-secrets collection's id. Items outside it are refused. |
+| `BROKER_GITHUB_APP_ID` | Optional; the GitHub App's numeric id, for the github_app engine. Its private key is a sealed root (below), never an environment variable. |
+| `BROKER_GITHUB_API_URL` | Optional; default `https://api.github.com`. Only for GitHub Enterprise; https only. |
 
 Without the `BROKER_VAULTWARDEN_*` variables the broker still starts; catalog fetches answer 503.
+Without `BROKER_GITHUB_APP_ID` it starts with no github_app engine; GitHub token requests answer 503.
 
 ## Vaultwarden
 
@@ -50,12 +53,34 @@ Manual steps, once, before the first catalog entry:
 ## Upstream roots
 
 `intelligence secret-broker put-root -account <id> -name <name>` seals the value on stdin with
-`BROKER_SEALING_KEY` into `secret_broker_roots` (for later engines: a GitHub App key, a PDW issuer
-token). Run it in the broker's container, so the value never passes through the server.
+`BROKER_SEALING_KEY` into `secret_broker_roots`: `github_app_key` (the GitHub App's private key,
+PEM) now, a PDW issuer token later. Run it in the broker's container, so the value never passes
+through the server.
+
+## GitHub App
+
+Manual steps, once, before the first run gets a token:
+
+1. Create a GitHub App owned by Zach. Give it only repository permissions **Contents: read and
+   write** and **Metadata: read** (mandatory). Never Workflows, Administration, Secrets or Actions
+   write: the broker asks for less, and GitHub cannot give a token more than the App has.
+2. Install it on the owner (`zachlatta`; `hackclub` needs an org admin) with **Only select
+   repositories**: the installation is the outer bound of what any run can reach.
+3. Generate a private key, seal it in the broker's container
+   (`intelligence secret-broker put-root -account <id> -name github_app_key < app.pem`), then delete
+   the downloaded file. Set `BROKER_GITHUB_APP_ID` and restart the broker.
+4. Protect `main` with a repository ruleset (no force push or deletion; on production repositories,
+   pull requests only). Make the App a bypass actor only where runs land on `main` directly: its land
+   token (`contents:write`) is minted only for the run holding the land lease, and only the gateway
+   holds it; containers get read tokens.
 
 ## Rotation
 
 - `BROKER_SEALING_KEY`: put each root again with the new key (`put-root`), then switch the key.
+  Live GitHub tokens sealed with the old key cannot be deleted early after the switch; they expire
+  within the hour.
+- The GitHub App key: generate a new one on GitHub, `put-root -name github_app_key` it, then delete
+  the old one on GitHub.
 - The Vaultwarden account's password: change it in Vaultwarden, then in the broker's container
   secret, and restart the broker.
 - The database role: change the password in `SECRET_BROKER_DATABASE_URL` and `BROKER_DATABASE_URL`

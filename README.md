@@ -35,6 +35,9 @@ One binary, fourteen commands:
   -name NAME`: the secret broker (V2), its own process and container beside the server (Secret
   broker (V2), below; deploy/secret-broker). It reads the Vaultwarden broker account and hands
   catalog secrets to runs by policy, over a local Unix socket only.
+- `intelligence git-credential get|store|erase`: git's credential helper inside a V2 run's
+  container. It asks the container's agent socket for a repository-scoped GitHub read token and
+  caches it until ten minutes before it expires (GitHub App engine, below).
 - `intelligence workflow`: what a workflow run's agents run on their host to move the run
   (Workflows, below). It reaches the server with the host's key.
 - `intelligence grimm ctl|bus`: what a Grimm session's manager and workers run on their host to hire,
@@ -244,6 +247,15 @@ The hierarchy is hosts > workspaces > agents:
   hour: errors, rate limits, TTFB p50/p95, cooling). Their `est_cost_usd` prices each request at
   the list price in effect when it started, and is NULL when one has no price: an estimate, as
   subscriptions are not billed per token. No row holds a token, a secret's value or a body.
+- The secret broker's GitHub App engine (V2; nothing in V1 writes or reads them):
+  `workflow_runs.repo_url` (a V2 run's canonical repository, `github.com/<owner>/<repo>`; NULL for
+  V1 runs, whose `repo` stays the checkout's directory), `repo_land_leases` (the per-repository
+  land lease: the run that holds it, when it was taken, its expiry and its release; at most one
+  unreleased lease per repository; the land service will write it) and `secret_github_tokens` (each
+  installation token the broker minted, beside its `derived_credentials` row: repository, profile
+  `read` or `land`, installation, permissions, land lease and expiry, and the token itself only
+  sealed with `BROKER_SEALING_KEY` until it is deleted upstream, then NULL; a check refuses the
+  `workflows`, `administration` and `secrets` permissions and `actions:write`).
 - `devbox_proposals`, `devbox_instances` (each ephemeral burst devbox's lifecycle state, timers,
   accrued spend, `wiping_started_at`, `wipe_method` and `wipe_verified_at` recorded before deletion,
   and `step`/`step_at`: the provisioning step under way, `order`, `robot_ready`, `rescue`, `install`,
@@ -377,8 +389,8 @@ session on the `paseo` runtime is refused, and only the routes below write them.
 ### Secret broker (V2)
 
 `intelligence secret-broker` (`internal/secretbroker`) is the one process that holds the upstream
-roots for run secrets: the dedicated Vaultwarden broker account now, a GitHub App key and a PDW
-issuer token later. Nothing calls it yet: V2 admission, the container socket and the gateway's
+roots for run secrets: the dedicated Vaultwarden broker account, the GitHub App's private key
+(GitHub App engine, below) and, later, a PDW issuer token. Nothing calls it yet: V2 admission, the container socket and the gateway's
 secret routes will (`secretbroker.Client`). It is kept apart from the server three ways:
 
 - **Its own database role.** The migration makes the group role `intelligence_secret_broker`; with
@@ -407,7 +419,7 @@ Policy is `requested ∩ granted`:
   `per_run`, `low` `none`) and the lease length (8 hours by default, 24 at most). Never a value:
   the routes refuse anything that looks like a credential, and a `value` field.
 - `secret_grants` gives an entry to a workflow (its id), a repository (the run's checkout directory
-  or its last element, `acme`) or the whole account (`account_default`), optionally pinning a
+  or its last element, `acme`, or a V2 run's `repo_url`, `github.com/acme/app`) or the whole account (`account_default`), optionally pinning a
   delivery, raising the approval (a grant never lowers it) and expiring. The most specific live
   grant applies: workflow, then repository, then account.
 - `secret_requests` is what a run or Grimm session asked for, from its workflow, its repository or
@@ -451,6 +463,60 @@ signed in as the broker's own account: `BROKER_VAULTWARDEN_URL` (`http://127.0.0
 `BROKER_VAULTWARDEN_PASSWORD` or `BROKER_VAULTWARDEN_PASSWORD_FILE` (to unlock) and, optionally,
 `BROKER_VAULTWARDEN_COLLECTION` (only items in that collection are read). It unlocks when bw is
 locked and syncs hourly. Unset, the broker runs without it and such fetches answer 503.
+
+#### GitHub App engine
+
+The `github_app` engine mints GitHub App installation tokens: each scoped to exactly
+one repository and to a profile's least permissions, never `workflows`, `administration`,
+`secrets` or `actions:write`.
+
+- **The App.** `BROKER_GITHUB_APP_ID` (its numeric id) and, for GitHub Enterprise,
+  `BROKER_GITHUB_API_URL` (default `https://api.github.com`; https only). Its private key is the
+  account's sealed root `github_app_key` (`put-root -name github_app_key < app.pem`, PKCS#1 or
+  PKCS#8 RSA). For each mint the broker signs the App's JWT (RS256, nine minutes), looks up the
+  repository's installation and calls `POST /app/installations/{id}/access_tokens` with that one
+  repository and the profile's permissions. A token GitHub returns with more (another permission,
+  a higher level, another repository) is deleted at once and refused.
+- **Profiles.** `read`: `contents:read`, `metadata:read`. `land`: `contents:write`,
+  `metadata:read`, only while the run holds the repository's live land lease
+  (`repo_land_leases`: unreleased and before its expiry).
+- **Which repositories.** The run's own (`workflow_runs.repo_url`), or a catalog entry with engine
+  `github_app` named after the repository (`github.com/acme/lib`; no vault item or proxy rule;
+  approval `none` or `per_run`) that the run requested and was granted, like any catalog entry.
+  Anything else is refused with the reason: `<repo> is not granted to this run`.
+- **Two routes on the broker's socket.** `POST /v1/github/credential {run_token, host,
+  container_id, repo}` gives a container a `read` token (delivery `credential_helper`); it takes no
+  other profile, so a write token never reaches a container. `POST /v1/github/proxy
+  {gateway_token, host, repo, profile}` serves the gateway's `/git/` route: `read` with the `git`
+  route on the `igt_`, `land` with the `git` and `land` routes and the lease.
+- **Reuse.** A run asking again gets the same token while it has more than ten minutes left, then a
+  new one.
+- **Records and revocation.** Each token is a `derived_credentials` row (kind
+  `github_installation`, the repository as `upstream_ref`) and a `secret_github_tokens` row with the
+  token sealed. When its run credential is revoked (the cascade), its land lease ends, or it
+  expires, the broker's sweep calls `DELETE /installation/token` with the token, records `ok` (or
+  `already_expired`) and clears the sealed copy. A failed delete is `failed:<why>`, keeps the sealed
+  token and is tried again every sweep until the token expires on its own (one hour at most).
+
+`intelligence git-credential` is the container's side. The host agent's git config for the
+container names it, with `useHttpPath` so git says which repository:
+
+```
+[credential "https://github.com"]
+	helper = !intelligence git-credential
+	useHttpPath = true
+```
+
+`get` sends `POST /v2/git-credential {"host": "github.com", "path": "<owner>/<repo>"}` to the agent
+socket (`INTELLIGENCE_AGENT_SOCK`, default `/run/intelligence/agent.sock`), where the host agent adds
+the run credential, its host and the container's id and forwards it to `/v1/github/credential`.
+It answers git with `x-access-token` and the token, and caches the token in a private directory
+(`INTELLIGENCE_GIT_CREDENTIAL_CACHE`, else `$XDG_RUNTIME_DIR/intelligence-git-credential`, else
+`~/.cache/intelligence/git-credential`; a directory others can write is not used) until ten minutes
+before it expires. `erase` (git's answer to a refused token) drops the cached one; `store` keeps
+nothing. A refusal is printed with its reason and stops git (`quit=1`) rather than prompting; a host
+other than github.com gets no answer, so git tries its other helpers. The V2 agent socket that
+serves `/v2/git-credential` is not built yet; a V1 sandbox's socket refuses the route.
 
 ### Agent API gateway (V2)
 
