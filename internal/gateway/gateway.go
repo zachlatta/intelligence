@@ -210,7 +210,7 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 	if ca != nil {
 		// Intercepted requests are served like the provider routes', with their own upstream
 		// connections (verified against the system's roots), never the client's tunnel.
-		c.Connect.Local = (&Intercept{CA: ca, Proxy: &Proxy{Logins: logins, Recorder: recorder}}).Local
+		c.Connect.Local = (&Intercept{CA: ca, Proxy: &Proxy{Verifier: verifier, Logins: logins, Recorder: recorder}}).Local
 		log.Printf("intelligence gateway: intercepting TLS for antigravity's hard-coded Google hosts with %v", ca)
 	} else {
 		log.Printf("intelligence gateway: no INTELLIGENCE_GATEWAY_CA, so the CONNECT proxy intercepts nothing")

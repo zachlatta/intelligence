@@ -18,11 +18,13 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -101,6 +103,28 @@ type interceptHarness struct {
 	expires  time.Time
 	intercep *Intercept
 	plogs    *lockedBuffer // the intercepted requests' log
+	refusal  *refusingVerifier
+}
+
+// refusingVerifier is the CONNECT proxy's verifier, until refuse makes every check fail with err:
+// a run token revoked or expired while a tunnel is open.
+type refusingVerifier struct {
+	TokenVerifier
+	err   atomic.Pointer[error]
+	grant atomic.Pointer[gatewayauth.Grant] // set: every check returns it instead
+}
+
+func (r *refusingVerifier) refuse(err error)            { r.err.Store(&err) }
+func (r *refusingVerifier) regrant(g gatewayauth.Grant) { r.grant.Store(&g) }
+
+func (r *refusingVerifier) Verify(ctx context.Context, tok, host string) (gatewayauth.Grant, error) {
+	if e := r.err.Load(); e != nil {
+		return gatewayauth.Grant{}, *e
+	}
+	if g := r.grant.Load(); g != nil {
+		return *g, nil
+	}
+	return r.TokenVerifier.Verify(ctx, tok, host)
 }
 
 var googleHostNames = []string{"www.googleapis.com", "aicode.googleapis.com", "play.googleapis.com", "oauth2.googleapis.com", "example.com"}
@@ -129,9 +153,11 @@ func newInterceptHarness(t *testing.T, recorder RequestRecorder, mod func(*Inter
 	var logs *lockedBuffer
 	ih.connectHarness = newConnectHarness(t, func(p *ConnectProxy) {
 		logs = &lockedBuffer{}
+		ih.refusal = &refusingVerifier{TokenVerifier: p.Verifier}
 		ih.intercep = &Intercept{
 			CA: ca,
 			Proxy: &Proxy{
+				Verifier: ih.refusal,
 				Logins:   &fakeLogins{up: Upstream{LoginID: "00000000-0000-4000-8000-0000000000a1", AccessToken: ih.access}},
 				Recorder: recorder,
 				Transport: &http.Transport{
@@ -570,5 +596,106 @@ func TestTheCAKeyIsNeverWrittenOutsideItsPath(t *testing.T) {
 				t.Error("the CA's key reached the log")
 			}
 		}
+	}
+}
+
+// Each request on an intercepted tunnel checks the run token again: once it is revoked or expires,
+// a tunnel kept alive from before gets 401 in Google's shape, recorded, with no bearer injected,
+// no synthetic token and nothing sent upstream.
+func TestInterceptRechecksTheTokenOnEveryRequest(t *testing.T) {
+	t.Parallel()
+	for _, refusal := range []error{gatewayauth.ErrRevoked, gatewayauth.ErrExpired} {
+		ih := newInterceptHarness(t, nil, nil)
+		c := ih.agyClient(t, ih.ca.pool)
+		reused := func(method, u string, body io.Reader) (*http.Response, []byte, bool) {
+			t.Helper()
+			var again bool
+			req, _ := http.NewRequest(method, u, body)
+			req.Header.Set("Authorization", "Bearer "+ih.token)
+			if strings.HasSuffix(u, "/token") {
+				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			}
+			req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+				GotConn: func(i httptrace.GotConnInfo) { again = i.Reused },
+			}))
+			resp, err := c.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			return resp, b, again
+		}
+		const userinfo = "https://www.googleapis.com/oauth2/v2/userinfo"
+		const token = "https://oauth2.googleapis.com/token"
+		if resp, _, _ := reused("GET", userinfo, nil); resp.StatusCode != 200 {
+			t.Fatalf("before %v: userinfo status %d", refusal, resp.StatusCode)
+		}
+		if resp, _, _ := reused("POST", token, strings.NewReader("grant_type=refresh_token&refresh_token=x")); resp.StatusCode != 200 {
+			t.Fatalf("before %v: refresh status %d", refusal, resp.StatusCode)
+		}
+		ih.refusal.refuse(refusal)
+		for _, tc := range []struct{ method, url, body string }{
+			{"GET", userinfo, ""},
+			{"POST", token, "grant_type=refresh_token&refresh_token=x"},
+			{"POST", "https://play.googleapis.com/log", "{}"},
+		} {
+			resp, b, again := reused(tc.method, tc.url, strings.NewReader(tc.body))
+			if !again && !strings.Contains(tc.url, "play.") { // play's is a new tunnel, refused all the same
+				t.Errorf("%v %s: not on the kept-alive connection, so the test proves nothing", refusal, tc.url)
+			}
+			var e struct {
+				Error struct{ Message, Status string } `json:"error"`
+			}
+			if resp.StatusCode != http.StatusUnauthorized || json.Unmarshal(b, &e) != nil || e.Error.Status != errUnauthorized {
+				t.Errorf("%v %s %s: status %d %q, want 401 in Google's error shape", refusal, tc.method, tc.url, resp.StatusCode, b)
+			}
+			if strings.Contains(string(b), ih.token) {
+				t.Errorf("%v %s: the answer carries the run token", refusal, tc.url)
+			}
+		}
+		if n := len(ih.up.requests()); n != 1 {
+			t.Errorf("%v: upstream saw %d requests, want only the one before", refusal, n)
+		}
+		recs := ih.rec.wait(t, 5)
+		refused := 0
+		for _, r := range recs {
+			if r.Status == http.StatusUnauthorized && r.ErrorType == errUnauthorized && r.Provider == "antigravity" && r.RunID == testRunID {
+				refused++
+			}
+		}
+		if refused != 3 {
+			t.Errorf("%v: %d refusals recorded, want 3: %+v", refusal, refused, recs)
+		}
+	}
+}
+
+// A token whose providers no longer include antigravity is refused on the open tunnel too.
+func TestInterceptRechecksTheProvider(t *testing.T) {
+	t.Parallel()
+	ih := newInterceptHarness(t, nil, nil)
+	c := ih.agyClient(t, ih.ca.pool)
+	if resp, _ := do(t, c, "GET", "https://www.googleapis.com/oauth2/v2/userinfo", ih.token, nil); resp.StatusCode != 200 {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	ih.refusal.regrant(gatewayauth.Grant{AccountID: 1, Host: "host-a", Providers: []string{"claude"}})
+	if resp, _ := do(t, c, "GET", "https://www.googleapis.com/oauth2/v2/userinfo", ih.token, nil); resp.StatusCode != http.StatusForbidden {
+		t.Errorf("a token without antigravity: status %d, want 403", resp.StatusCode)
+	}
+	if n := len(ih.up.requests()); n != 1 {
+		t.Errorf("upstream saw %d requests, want 1", n)
+	}
+}
+
+// With no verifier, an intercepted tunnel serves nothing: it fails closed.
+func TestInterceptWithoutAVerifierFailsClosed(t *testing.T) {
+	t.Parallel()
+	ih := newInterceptHarness(t, nil, func(i *Intercept) { i.Proxy.Verifier = nil })
+	c := ih.agyClient(t, ih.ca.pool)
+	if resp, _ := do(t, c, "GET", "https://www.googleapis.com/oauth2/v2/userinfo", ih.token, nil); resp.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("status %d, want 503", resp.StatusCode)
+	}
+	if n := len(ih.up.requests()); n != 0 {
+		t.Errorf("upstream saw %d requests", n)
 	}
 }

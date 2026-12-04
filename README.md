@@ -501,7 +501,11 @@ each CLI behaves behind it.
   gateway never connects to `play` or `oauth2`; it answers the client's TLS with a leaf
   certificate for the host minted from its CA (`INTELLIGENCE_GATEWAY_CA`, cached in memory a day
   at a time), cuts a ClientHello that names another server, and sends allowed requests to the
-  real host over its own TLS connection, verified against the system roots. Every other CONNECT,
+  real host over its own TLS connection, verified against the system roots. A tunnel is kept
+  alive across requests, so each request checks the run token again (as the routes do): once it is
+  revoked or expires, every request on an open tunnel, the refresh included, is 401 in Google's
+  error shape (403 if it no longer allows `antigravity`), recorded, and nothing is injected,
+  answered or forwarded. Every other CONNECT,
   including these hosts on another port or by address, and every tunnel of a token without
   `antigravity`, is untouched: the client sees the real certificate. Usage is `usageMetadata`,
   which each `streamGenerateContent` chunk carries cumulatively, so the last one counts:

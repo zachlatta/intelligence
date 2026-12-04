@@ -20,6 +20,8 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/gatewayauth"
 )
 
 // Leaf certificates the CA mints last leafLifetime (never past the CA's own end), and are minted
@@ -177,8 +179,10 @@ func (c *CA) Leaf(host string) (*tls.Certificate, error) {
 // TLS connection with the login's bearer (Proxy's policy, injection, streaming and records), the
 // gateway's own answers (agy's token refresh) are made here, and everything else is 403.
 type Intercept struct {
-	CA    *CA
-	Proxy *Proxy // its Logins, Recorder, Transport and Logf serve intercepted requests
+	CA *CA
+	// Proxy serves intercepted requests: its Verifier checks the run token again on every one (nil
+	// refuses them all), and its Logins, Recorder, Transport and Logf serve them.
+	Proxy *Proxy
 
 	hostsOnce sync.Once
 	hosts     map[string]*interceptHost
@@ -232,28 +236,71 @@ func (it *interceptTunnel) ServeTunnel(ctx context.Context, t *Tunnel, client, _
 	return srv.Close()
 }
 
-// serve answers one request on an intercepted tunnel.
+// serve answers one request on an intercepted tunnel. A tunnel is kept alive across requests, so
+// each one checks the run token again, as the provider routes do: once it is revoked or expires
+// (or no longer allows antigravity), the tunnel gets refusals, never the login's bearer or a
+// synthetic token. Without a Verifier it fails closed.
 func (it *interceptTunnel) serve(w http.ResponseWriter, r *http.Request, t *Tunnel) {
 	p := it.i.Proxy
 	start := p.now()
 	rest := r.URL.EscapedPath()
 	recPath := t.TargetHost + rest
+	rec := Record{AccountID: t.Grant.AccountID, RunID: t.Grant.RunID, CredentialID: t.Grant.CredentialID, Host: t.CallerHost,
+		Provider: antigravity, Path: recPath, StartedAt: start}
+	refuse := func(status int, typ, msg string) {
+		w.Header().Set("Content-Type", "application/json")
+		if status == http.StatusServiceUnavailable {
+			w.Header().Set("Retry-After", "60")
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write(googleError(typ, msg))
+		rec.Status, rec.ErrorType = status, typ
+		p.finish(&rec, start)
+	}
+	grant, status, typ, msg := it.verify(r, t)
+	if status != 0 {
+		refuse(status, typ, msg)
+		return
+	}
+	rec.AccountID, rec.RunID, rec.CredentialID = grant.AccountID, grant.RunID, grant.CredentialID
 	if answer := it.host.answers[r.Method+" "+rest]; answer != nil {
+		fresh := *t
+		fresh.Grant = grant
 		sw := &statusWriter{ResponseWriter: w}
-		answer(sw, r, t, start)
-		p.finish(&Record{AccountID: t.Grant.AccountID, RunID: t.Grant.RunID, CredentialID: t.Grant.CredentialID, Host: t.CallerHost,
-			Provider: antigravity, Path: recPath, Status: sw.status, StartedAt: start}, start)
+		answer(sw, r, &fresh, start)
+		rec.Status = sw.status
+		p.finish(&rec, start)
 		return
 	}
 	if it.host.prov == nil || !it.host.prov.allows(r.Method, rest) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write(googleError(errForbidden, "the gateway does not forward "+r.Method+" "+rest+" to "+t.TargetHost))
-		p.finish(&Record{AccountID: t.Grant.AccountID, RunID: t.Grant.RunID, CredentialID: t.Grant.CredentialID, Host: t.CallerHost,
-			Provider: antigravity, Path: recPath, Status: http.StatusForbidden, ErrorType: errForbidden, StartedAt: start}, start)
+		refuse(http.StatusForbidden, errForbidden, "the gateway does not forward "+r.Method+" "+rest+" to "+t.TargetHost)
 		return
 	}
-	p.serveGranted(w, r, it.host.prov, rest, recPath, t.Grant, t.CallerHost, start)
+	p.serveGranted(w, r, it.host.prov, rest, recPath, grant, t.CallerHost, start)
+}
+
+// verify checks the tunnel's run token again, from the host that opened it. A refusal comes back
+// as its status, error type and message; the grant only when status is 0.
+func (it *interceptTunnel) verify(r *http.Request, t *Tunnel) (grant gatewayauth.Grant, status int, typ, msg string) {
+	p := it.i.Proxy
+	if p.Verifier == nil {
+		return grant, http.StatusServiceUnavailable, errUnavailable, "the gateway cannot check tokens right now"
+	}
+	grant, err := p.Verifier.Verify(r.Context(), t.token, t.CallerHost)
+	if err != nil {
+		for known, m := range refusals {
+			if errors.Is(err, known) {
+				p.logf("gateway: CONNECT %s host=%q refused 401: %s", t.TargetHost, t.CallerHost, m)
+				return grant, http.StatusUnauthorized, errUnauthorized, m
+			}
+		}
+		p.logf("gateway: verify: %v", err)
+		return grant, http.StatusServiceUnavailable, errUnavailable, "the gateway cannot check tokens right now"
+	}
+	if !grant.AllowsProvider(antigravity) {
+		return grant, http.StatusForbidden, errForbidden, "this gateway token does not allow " + antigravity
+	}
+	return grant, 0, "", ""
 }
 
 // statusWriter remembers the status a handler wrote.
