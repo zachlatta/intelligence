@@ -780,6 +780,12 @@
 .g-fl-g-failed .g-fl-ghead { color: var(--red); }
 .g-fl-gcount { font-weight: 600; color: var(--faint); }
 .g-fl-rows { display: flex; flex-direction: column; gap: .3rem; }
+/* a sub-worker sits indented under its parent, with a connector back to it */
+.g-fl-row[data-depth] { position: relative; }
+.g-fl-row[data-depth="1"] { margin-left: 1.1rem; }
+.g-fl-row[data-depth="2"] { margin-left: 2.2rem; }
+.g-fl-row[data-depth="3"] { margin-left: 3.3rem; }
+.g-fl-row[data-depth]::before { content: ""; position: absolute; left: -.75rem; top: -.35rem; width: .55rem; height: 1.25rem; border-left: 2px solid var(--line); border-bottom: 2px solid var(--line); border-bottom-left-radius: 6px; }
 .g-fl-row { border: 1px solid var(--line); border-left: 3px solid var(--faint); border-radius: 8px; background: var(--panel); padding: .45rem .6rem;
   display: flex; flex-direction: column; gap: .2rem; min-width: 0; }
 .g-fl-st-waiting, .g-fl-st-pending, .g-fl-st-warn { border-left-color: var(--orange); }

@@ -2357,16 +2357,21 @@ redeploy or a restart loses nothing.
   first, and sends their undelivered `result`, `question` and `blocker` news to the nearest live
   ancestor; `ctl stop <name>` stops only that worker, `--tree` its working descendants too. A
   worker that is gone or failed hands its live children to its nearest live ancestor (the manager
-  if none is), which is told once. The page's Team panel (desktop and phone) shows the team as a
-  tree, each worker's sub-workers indented under it and collapsible; a parent's card shows its
-  hire budget as used and left and its subtree's live and archived counts, and its toggle a live
-  rollup (working, idle, failed, archived, needing you), so a collapsed tree still says how it is
-  doing. `ctl roster` prints the same tree: a headline rollup of the team, each worker indented
-  under its parent with its budget and subtree counts, then the archived ones with the parent each
-  was under. `ctl peek` with no name prints the latest lines of every live worker the caller
-  manages (the manager's: all; a worker's: its subtree) as a tree, and `ctl peek <name> --tree`
-  one worker and its sub-workers. As for the bus, this keeps agents that follow their prompt in
-  their lane; it is not a security boundary.
+  if none is), which is told once. The page's Team panel shows the team as a tree, each worker's
+  sub-workers indented under it and collapsible; a parent's card shows its hire budget as used and
+  left and its subtree's live and archived counts, and its toggle a live rollup (working, idle,
+  failed, archived, needing you), so a collapsed tree still says how it is doing. On a phone,
+  whose Fleet tab stands in for the Team panel, each live sub-worker's row follows its parent's,
+  indented by depth, with the same line; the whole tree sits in the group of its most urgent
+  member (one sub-worker that needs you takes it to Needs you), and each row keeps its own status.
+  A failed worker that is not archived counts as live, on the page and in `ctl roster` alike, and
+  a parent's turn that ends in an error always wakes its parent or the manager, even while its
+  sub-workers work. `ctl roster` prints the same tree: a headline rollup of the team, each worker
+  indented under its parent with its budget and subtree counts, then the archived ones with the
+  parent each was under. `ctl peek` with no name prints the latest lines of every live worker the
+  caller manages (the manager's: all; a worker's: its subtree) as a tree, and `ctl peek <name>
+  --tree` one worker and its sub-workers. As for the bus, this keeps agents that follow their
+  prompt in their lane; it is not a security boundary.
 - **Live streaming**: the page's stream (`GET /api/grimm/sessions/{id}/stream`) is server-sent
   events woken by the change hub (Postgres `NOTIFY`: `grimm:<id>`, the host's reports
   `agents:<host>`, and each manager's transcript topic), never polled; a transcript update reads

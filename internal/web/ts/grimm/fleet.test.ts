@@ -40,6 +40,39 @@ describe("fleet model", () => {
     expect(rows.find((r) => r.worker === "lead")?.stage).toContain("sub-workers: 1 live");
   });
 
+  test("a failed sub-worker counts as live in its parent's line, as ctl roster counts it", () => {
+    const ws = [
+      worker("lead", { hire_budget: 1, hire_budget_granted: 3 }),
+      worker("k1", { parent: "lead" }),
+      worker("k2", { parent: "lead", status: "failed" }),
+    ];
+    expect(fleetWorkerRow(ws[0]!, NOW, ws)!.stage).toBe("budget 2/3 used, 1 left · sub-workers: 2 live (1 working, 1 failed)");
+  });
+
+  test("sub-workers nest under their parent, at any depth, in the group of the tree's most urgent member", () => {
+    const ws = [
+      worker("lead", { hire_budget: 2, hire_budget_granted: 4, created_at: today(9) }),
+      worker("k1", { parent: "lead", status: "idle", created_at: today(10) }),
+      worker("g1", { parent: "k1", created_at: today(11) }),
+      worker("k2", { parent: "lead", created_at: today(12) }),
+      worker("peer", { status: "idle", created_at: today(13) }),
+      worker("gone", { parent: "lead", status: "archived", archived_at: today(13) }),
+    ];
+    const flat = (gs: ReturnType<typeof buildFleet>) =>
+      gs.flatMap((g) => g.rows.filter((r) => r.kind === "worker").map((r) => `${g.id}:${r.worker}@${r.depth ?? 0}`));
+    expect(flat(buildFleet({ session, runs: [], workers: ws, now: NOW }))).toEqual([
+      "running:lead@0", "running:k1@1", "running:g1@2", "running:k2@1", "idle:peer@0", "done:gone@0",
+    ]);
+    // the tree goes where its most urgent member is: one sub-worker needing you takes it to Needs you
+    const needy = ws.map((w) => (w.name === "g1" ? { ...w, requires_attention: true } : w));
+    expect(flat(buildFleet({ session, runs: [], workers: needy, now: NOW }))).toEqual([
+      "needs:lead@0", "needs:k1@1", "needs:g1@2", "needs:k2@1", "idle:peer@0", "done:gone@0",
+    ]);
+    // a sub-worker keeps its own status badge
+    const g1 = buildFleet({ session, runs: [], workers: needy, now: NOW }).flatMap((g) => g.rows).find((r) => r.worker === "g1");
+    expect(g1?.status).toBe("Needs you");
+  });
+
   test("runs land in the group their state says, with stage n of m, host and what they wait on", () => {
     const r = fleetRunRow(run("a", { waiting_on: "tests to pass" }), NOW)!;
     expect(r.group).toBe("running");

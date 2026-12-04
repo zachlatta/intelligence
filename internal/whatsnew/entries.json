@@ -3,7 +3,7 @@
     "id": "grimm-worker-tree-team",
     "released": "2026-12-03",
     "title": "See a Grimm worker's whole team at a glance",
-    "summary": "When a Grimm worker leads its own sub-workers, the Team panel now shows on its card how much of its hire budget is used and left and how many of its sub-workers are live or archived, and the toggle above them says how many are working, idle, failed or need you, even when collapsed. On a phone, the Fleet tab shows the same line. Grimm's roster and peek commands show the team as a tree too, and Grimm is no longer woken each time such a worker stops to wait for its team.",
+    "summary": "When a Grimm worker leads its own sub-workers, the Team panel now shows on its card how much of its hire budget is used and left and how many of its sub-workers are live or archived, and the toggle above them says how many are working, idle, failed or need you, even when collapsed. On a phone, the Fleet tab lists each sub-worker indented under its parent, with the same line. Grimm's roster and peek commands show the team as a tree too, and Grimm is no longer woken each time such a worker stops to wait for its team.",
     "media": "grimm-worker-tree-team.png",
     "mediaAlt": "A local Grimm Team panel with throwaway data. The lead worker atlas is running; its card reads budget 3/4 used, 1 left, sub-workers: 2 live (1 working, 1 idle), 1 archived. Below it a toggle reads 2 sub-workers, 1 working, 1 idle, 1 archived, over the nested cards of parser (running) and writer (idle). A reviewer, vega, is idle at the top level, and Archived (1) is collapsed below."
   },

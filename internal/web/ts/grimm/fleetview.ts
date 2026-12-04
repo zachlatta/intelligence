@@ -91,6 +91,7 @@ export class FleetView {
       update: (node, r) => {
         node.className = `g-fl-row g-fl-k-${r.kind} g-fl-st-${r.statusCls || "muted"}`;
         node.dataset.group = r.group;
+        if (r.depth) node.dataset.depth = String(Math.min(r.depth, 3)); else delete node.dataset.depth;
         node.innerHTML = fleetRowHTML(r, this.open.has(r.key));
       },
     });

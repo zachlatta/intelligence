@@ -50,6 +50,7 @@ export interface FleetRow {
   href: string;
   worker: string;
   events: FleetEvent[];
+  depth?: number; // a sub-worker's level under the top of its tree (1: a child), shown indented
 }
 
 export interface FleetInput {
@@ -261,8 +262,13 @@ function fleetSinceMs(row: FleetRow): number {
 
 const KIND_ORDER: Record<FleetRow["kind"], number> = { manager: 0, run: 1, worker: 2 };
 
+const GROUP_ORDER = new Map(FLEET_GROUPS.map((g, i) => [g.id, i]));
+
 // buildFleet returns every row, grouped in FLEET_GROUPS order; within a group the manager comes
-// first, then runs, then workers, each newest first.
+// first, then runs, then workers, each newest first. A live worker's live sub-workers follow it,
+// oldest first and indented by depth, at any depth: the whole tree sits in the group of its most
+// urgent member (so a sub-worker that needs you takes its tree to Needs you), and each row keeps
+// its own status. Archived workers stay flat in Done today.
 export function buildFleet(input: FleetInput): { id: FleetGroupId; label: string; rows: FleetRow[] }[] {
   const now = input.now || new Date();
   const rows: FleetRow[] = [];
@@ -272,21 +278,61 @@ export function buildFleet(input: FleetInput): { id: FleetGroupId; label: string
     const row = fleetRunRow(r, now);
     if (row) rows.push(row);
   }
+  const live = new Map<string, { w: GrimmWorker; row: FleetRow }>();
   for (const w of input.workers) {
     const row = fleetWorkerRow(w, now, input.workers);
-    if (row) rows.push(row);
+    if (!row) continue;
+    rows.push(row);
+    if (w.status !== "archived") live.set(w.name, { w, row });
   }
   if (input.events) for (const row of rows) row.events = input.events.get(row.key);
+
+  // the live tree: children by parent, oldest first; a row is nested when its parent has a live row
+  const kids = new Map<string, FleetRow[]>();
+  const nested = new Set<FleetRow>();
+  for (const { w, row } of live.values()) {
+    if (!w.parent || w.parent === w.name || !live.has(w.parent)) continue;
+    nested.add(row);
+    const arr = kids.get(w.parent) || [];
+    arr.push(row);
+    kids.set(w.parent, arr);
+  }
+  const created = (r: FleetRow): number => {
+    const t = Date.parse(live.get(r.worker)?.w.created_at || "");
+    return Number.isNaN(t) ? 0 : t;
+  };
+  for (const arr of kids.values()) arr.sort((a, b) => (created(a) - created(b)) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  const below = (row: FleetRow, depth: number, seen: Set<string>): FleetRow[] => {
+    const out: FleetRow[] = [];
+    for (const k of kids.get(row.worker) || []) {
+      if (seen.has(k.worker) || depth > 16) continue;
+      seen.add(k.worker);
+      k.depth = depth;
+      out.push(k, ...below(k, depth + 1, seen));
+    }
+    return out;
+  };
+  const trees = new Map<FleetRow, FleetRow[]>();
+  for (const row of rows) {
+    if (nested.has(row) || row.kind !== "worker" || !kids.has(row.worker)) continue;
+    const sub = below(row, 1, new Set([row.worker]));
+    let group = row.group;
+    for (const k of sub) if ((GROUP_ORDER.get(k.group) ?? 99) < (GROUP_ORDER.get(group) ?? 99)) group = k.group;
+    row.group = group;
+    for (const k of sub) k.group = group;
+    trees.set(row, sub);
+  }
   return FLEET_GROUPS.map((g) => ({
     ...g,
-    rows: rows.filter((r) => r.group === g.id).sort((a, b) =>
-      (KIND_ORDER[a.kind] - KIND_ORDER[b.kind]) || (fleetSinceMs(b) - fleetSinceMs(a)) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)),
+    rows: rows.filter((r) => r.group === g.id && !nested.has(r)).sort((a, b) =>
+      (KIND_ORDER[a.kind] - KIND_ORDER[b.kind]) || (fleetSinceMs(b) - fleetSinceMs(a)) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+      .flatMap((r) => [r, ...(trees.get(r) || [])]),
   })).filter((g) => g.rows.length > 0);
 }
 
 // fleetRowSig changes whenever a row's rendering would (elapsed time ticks in place, not here).
 export function fleetRowSig(row: FleetRow): string {
-  return JSON.stringify([row.group, row.title, row.sub, row.stage, row.host, row.since, row.sinceLabel, row.status, row.statusCls,
+  return JSON.stringify([row.group, row.depth ?? 0, row.title, row.sub, row.stage, row.host, row.since, row.sinceLabel, row.status, row.statusCls,
     row.waitsOn, row.href, row.worker, row.events.length, row.events.map((e) => e.id + "\u0000" + e.text + "\u0000" + e.level)]);
 }
 

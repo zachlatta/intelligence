@@ -343,7 +343,8 @@ func (c *teamCounts) add(status string) {
 	}
 }
 
-func (c teamCounts) live() int { return c.working + c.idle }
+// live counts every worker that is not archived, a failed one too: the page counts the same.
+func (c teamCounts) live() int { return c.working + c.idle + c.failed }
 
 // liveText is "N live (W working, I idle, F failed)", leaving out the parts that are 0.
 func (c teamCounts) liveText() string {
@@ -449,7 +450,7 @@ func roster(ctx context.Context, tx pgx.Tx, session string) (string, error) {
 			walk(w, "", false, 0)
 		}
 	}
-	if team.live()+team.failed == 0 {
+	if team.live() == 0 {
 		b.WriteString("(no active workers)\n")
 	}
 	if team.archived > 0 {

@@ -12,11 +12,12 @@ import (
 )
 
 // TestGrimmWorkerTreeBrowser serves a throwaway Grimm session with a worker tree (a lead with a
-// hire budget, two live sub-workers and an archived one, and a reviewer) and runs
+// hire budget, two live sub-workers, one of which has its own, an archived one, and a reviewer)
+// and runs
 // testdata/grimm_worker_tree_browser.py against it in headless Chromium: on a desktop the Team
 // panel nests the sub-workers under the lead, whose card shows its budget used and left and its
-// subtree's counts, and whose toggle rolls up their statuses; on a phone the Fleet tab shows the
-// same line on the lead's row and "under atlas" on its sub-workers'. It writes screenshots to
+// subtree's counts, and whose toggle rolls up their statuses; on a phone the Fleet tab lists each
+// sub-worker right under its parent, indented by depth, with the same line on the lead's row. It writes screenshots to
 // GRIMM_WORKER_TREE_BROWSER_OUT (What's New captures them) and is skipped unless that is set, or
 // when Playwright or Chromium is missing.
 func TestGrimmWorkerTreeBrowser(t *testing.T) {
@@ -51,6 +52,8 @@ func TestGrimmWorkerTreeBrowser(t *testing.T) {
 		 VALUES ($1, $2, 'atlas', 'lead', 'claude', 'claude-opus-5-5', 'one', 'host-1', 'ag-atlas', 'running', 'Lead the CSV export: split the parser, the writer and the docs across a small team', 1, 4, now() - interval '20 minutes', now() - interval '12 minutes')`,
 		`INSERT INTO grimm_workers (session_id, account_id, name, role, provider, model, login, host, agent_id, status, task, parent, depth, created_at, turn_at)
 		 VALUES ($1, $2, 'parser', 'builder', 'antigravity', 'gemini-4-neon-medium', 'one', 'host-1', 'ag-parser', 'running', 'Parse quoted fields and embedded newlines in the CSV reader', 'atlas', 1, now() - interval '18 minutes', now() - interval '6 minutes')`,
+		`INSERT INTO grimm_workers (session_id, account_id, name, role, provider, model, login, host, agent_id, status, task, parent, depth, created_at, turn_at)
+		 VALUES ($1, $2, 'fuzz', 'checker', 'claude', 'claude-opus-5-5', 'one', 'host-1', 'ag-fuzz', 'running', 'Fuzz the reader with malformed rows', 'parser', 2, now() - interval '17 minutes 30 seconds', now() - interval '5 minutes')`,
 		`INSERT INTO grimm_workers (session_id, account_id, name, role, provider, model, login, host, agent_id, status, task, parent, depth, created_at, turn_at, finished_at)
 		 VALUES ($1, $2, 'writer', 'builder', 'claude', 'claude-opus-5-5', 'one', 'host-1', 'ag-writer', 'idle', 'Write rows out with a header and RFC 4180 quoting', 'atlas', 1, now() - interval '17 minutes', now() - interval '15 minutes', now() - interval '3 minutes')`,
 		`INSERT INTO grimm_workers (session_id, account_id, name, role, provider, model, login, host, agent_id, status, task, parent, depth, created_at, archived_at)

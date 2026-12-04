@@ -358,3 +358,51 @@ func TestThePromptsDescribeTreeAwarePeekAndQuietWaits(t *testing.T) {
 		t.Errorf("CurrentPromptVersion() = %d, want >= 13 for tree-aware teams (12 is SQL)", v)
 	}
 }
+
+// A waiting parent whose turn ends in an error is a failure, not a wait: it wakes the manager even
+// while its sub-workers still work.
+func TestAWaitingParentsFailedTurnWakesTheManager(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	id := r.ready()
+	r.setAgent("mgr", "idle")
+	r.lead(id, "lead", "w1", 3)
+	r.subHire(id, "w1", "k1", "c1", 0)
+	mgrBefore := len(r.sendsTo("mgr"))
+	r.setAgent("w1", "error") // k1 still works
+	r.reconcile(id)
+	if got := r.one(`SELECT count(*) FROM grimm_wakeups WHERE fold_key = 'tree:lead' AND delivered_at IS NULL`); got != int64(0) {
+		t.Errorf("lead's failed turn was folded as a wait (%v lines)", got)
+	}
+	r.later(5 * time.Second)
+	r.reconcile(id)
+	got := r.sendsTo("mgr")[mgrBefore:]
+	if len(got) != 1 || !strings.Contains(got[0], "Worker **lead**") || !strings.Contains(got[0], "status: error") {
+		t.Fatalf("the manager's wakeups after lead's failed turn = %q, want one about lead", got)
+	}
+}
+
+// A failed worker that is not archived counts as live, so the headline and a parent's line agree
+// with their breakdown (and with the page).
+func TestRosterCountsAFailedWorkerAsLive(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	id := r.ready()
+	r.lead(id, "lead", "w1", 3)
+	r.subHire(id, "w1", "k1", "c1", 0)
+	r.subHire(id, "w1", "k2", "c2", 0)
+	r.exec(`UPDATE grimm_workers SET status = 'failed' WHERE name = 'k2'`)
+	out, err := r.as("mgr", Call{Verb: "roster"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first, _, _ := strings.Cut(out, "\n"); first != "Team: 3 live (2 working, 1 failed), 0 archived" {
+		t.Errorf("headline = %q\n%s", first, out)
+	}
+	if lead := lineWith(out, "lead (worker)"); !strings.Contains(lead, "sub-workers: 2 live (1 working, 1 failed)") {
+		t.Errorf("lead's line = %q", lead)
+	}
+	if k2 := lineWith(out, "k2 (worker)"); !strings.HasPrefix(k2, "  - k2 (worker)") {
+		t.Errorf("failed k2 is not in the tree under lead: %q\n%s", k2, out)
+	}
+}

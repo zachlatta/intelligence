@@ -1032,6 +1032,7 @@
     return Number.isFinite(ms) ? ms : 0;
   }
   var KIND_ORDER = { manager: 0, run: 1, worker: 2 };
+  var GROUP_ORDER = new Map(FLEET_GROUPS.map((g, i) => [g.id, i]));
   function buildFleet(input) {
     const now = input.now || new Date;
     const rows = [];
@@ -1043,22 +1044,68 @@
       if (row)
         rows.push(row);
     }
+    const live = new Map;
     for (const w of input.workers) {
       const row = fleetWorkerRow(w, now, input.workers);
-      if (row)
-        rows.push(row);
+      if (!row)
+        continue;
+      rows.push(row);
+      if (w.status !== "archived")
+        live.set(w.name, { w, row });
     }
     if (input.events)
       for (const row of rows)
         row.events = input.events.get(row.key);
+    const kids = new Map;
+    const nested = new Set;
+    for (const { w, row } of live.values()) {
+      if (!w.parent || w.parent === w.name || !live.has(w.parent))
+        continue;
+      nested.add(row);
+      const arr = kids.get(w.parent) || [];
+      arr.push(row);
+      kids.set(w.parent, arr);
+    }
+    const created = (r) => {
+      const t = Date.parse(live.get(r.worker)?.w.created_at || "");
+      return Number.isNaN(t) ? 0 : t;
+    };
+    for (const arr of kids.values())
+      arr.sort((a, b) => created(a) - created(b) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    const below = (row, depth, seen) => {
+      const out = [];
+      for (const k of kids.get(row.worker) || []) {
+        if (seen.has(k.worker) || depth > 16)
+          continue;
+        seen.add(k.worker);
+        k.depth = depth;
+        out.push(k, ...below(k, depth + 1, seen));
+      }
+      return out;
+    };
+    const trees = new Map;
+    for (const row of rows) {
+      if (nested.has(row) || row.kind !== "worker" || !kids.has(row.worker))
+        continue;
+      const sub = below(row, 1, new Set([row.worker]));
+      let group = row.group;
+      for (const k of sub)
+        if ((GROUP_ORDER.get(k.group) ?? 99) < (GROUP_ORDER.get(group) ?? 99))
+          group = k.group;
+      row.group = group;
+      for (const k of sub)
+        k.group = group;
+      trees.set(row, sub);
+    }
     return FLEET_GROUPS.map((g) => ({
       ...g,
-      rows: rows.filter((r) => r.group === g.id).sort((a, b) => KIND_ORDER[a.kind] - KIND_ORDER[b.kind] || fleetSinceMs(b) - fleetSinceMs(a) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+      rows: rows.filter((r) => r.group === g.id && !nested.has(r)).sort((a, b) => KIND_ORDER[a.kind] - KIND_ORDER[b.kind] || fleetSinceMs(b) - fleetSinceMs(a) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)).flatMap((r) => [r, ...trees.get(r) || []])
     })).filter((g) => g.rows.length > 0);
   }
   function fleetRowSig(row) {
     return JSON.stringify([
       row.group,
+      row.depth ?? 0,
       row.title,
       row.sub,
       row.stage,
@@ -1297,6 +1344,10 @@
         update: (node, r) => {
           node.className = `g-fl-row g-fl-k-${r.kind} g-fl-st-${r.statusCls || "muted"}`;
           node.dataset.group = r.group;
+          if (r.depth)
+            node.dataset.depth = String(Math.min(r.depth, 3));
+          else
+            delete node.dataset.depth;
           node.innerHTML = fleetRowHTML(r, this.open.has(r.key));
         }
       });

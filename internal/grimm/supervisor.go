@@ -1049,10 +1049,14 @@ func (s *Service) reconcileWorker(ctx context.Context, tx pgx.Tx, sess Session, 
 		if w.resultPosted {
 			return true, set(`result_posted = false`) // it already reported to the manager on the bus
 		}
-		// a parent that ends its turn to wait for its sub-workers is not news: they will wake it
-		waiting, err := s.waitingOnChildren(ctx, tx, sess, w.name)
-		if err != nil {
-			return false, err
+		// a parent that ends its turn to wait for its sub-workers is not news: they will wake it.
+		// A turn that ended in an error is a failure, which always is.
+		waiting := false
+		if w.agentStatus != "error" {
+			var err error
+			if waiting, err = s.waitingOnChildren(ctx, tx, sess, w.name); err != nil {
+				return false, err
+			}
 		}
 		if waiting {
 			return true, s.foldUpdate(ctx, tx, sess, "tree:"+w.name, w.name+" is waiting on its sub-workers",
