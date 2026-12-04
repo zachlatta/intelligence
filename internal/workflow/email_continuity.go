@@ -54,7 +54,8 @@ func (e *Engine) ContinueEmailTx(ctx context.Context, tx pgx.Tx, account int64, 
 	if err = tx.QueryRow(ctx, "SELECT finished_at FROM workflow_runs WHERE id=$1", r.ID).Scan(&finished); err != nil {
 		return "", false, err
 	}
-	if finished == nil || !finished.After(e.Now().Add(-24*time.Hour)) || r.Orchestrator == "" || (r.Status != Succeeded && r.Status != Failed && r.Status != Canceled) {
+	// Only a paseo run's orchestrator can be continued here; a container run's follow-up starts cold.
+	if r.Runtime != RuntimePaseo || finished == nil || !finished.After(e.Now().Add(-24*time.Hour)) || r.Orchestrator == "" || (r.Status != Succeeded && r.Status != Failed && r.Status != Canceled) {
 		return "", false, nil
 	}
 	estimate, err := repositoryMemory(ctx, tx, account, r.Host, r.WorkflowID, r.Repo, true)

@@ -40,6 +40,7 @@ const (
 	CodexFile          = "codex-auth.json"
 	AntigravityFile    = "agy-oauth-token"
 	GitCredentialsFile = "git-credentials" // RAM-only git-credential-store file
+	PDWConfigFile      = "pdw-config.json" // the pdw CLI's config.json, for an ephemeral PDW token
 	StateFile          = "leases.json"     // which logins are leased and which Claude login is active; no token
 )
 
@@ -50,6 +51,16 @@ type GitCredentials struct {
 	Username  string `json:"username,omitempty"`
 	UserName  string `json:"userName,omitempty"`
 	UserEmail string `json:"userEmail,omitempty"`
+}
+
+// PDWCredentials is a host's ephemeral PDW token as the server sends it (pdwtokens.Delivery):
+// agent scope, idle-expiring, revoked at teardown.
+type PDWCredentials struct {
+	BaseURL    string    `json:"baseUrl"`
+	ClientName string    `json:"clientName"`
+	Token      string    `json:"token"`
+	TokenID    string    `json:"tokenId,omitempty"`
+	ExpiresAt  time.Time `json:"expiresAt,omitzero"`
 }
 
 // Lease is one leased login as the server sends it (subbroker.Lease's JSON).
@@ -255,22 +266,30 @@ func (d Dir) GitCredentialsPath() string {
 	return filepath.Join(d.Path, GitCredentialsFile)
 }
 
+// PDWConfigPath returns the absolute path of the RAM-backed pdw config.json.
+func (d Dir) PDWConfigPath() string {
+	return filepath.Join(d.Path, PDWConfigFile)
+}
+
 // Apply makes the directory hold exactly leases: each lease's file, the active Claude login's in
 // ClaudeFile (the one already active if it is still leased, else the server's pick, else the
 // lowest slot), and the state. Files no longer leased are wiped; no leases at all (revoked or
 // expired) wipes the directory. It reports whether anything changed.
 func (d Dir) Apply(leases []Lease, now time.Time) (bool, error) {
-	return d.ApplyWithGit(leases, nil, now)
+	return d.ApplyBundle(leases, nil, nil, now)
 }
 
-// ApplyWithGit is Apply plus an optional RAM-only git-credentials file for git fetch and push.
-// When git is nil or has an empty token, any existing git-credentials file is wiped.
-func (d Dir) ApplyWithGit(leases []Lease, git *GitCredentials, now time.Time) (bool, error) {
+// ApplyBundle is Apply plus an optional RAM-only git-credentials file for git fetch and push and
+// an optional ephemeral PDW token, kept as the pdw CLI's config.json (PDWConfigFile) for
+// ~/.config/pdw/config.json to link to. When git or pdw is nil or has an empty token, any
+// existing file for it is wiped.
+func (d Dir) ApplyBundle(leases []Lease, git *GitCredentials, pdw *PDWCredentials, now time.Time) (bool, error) {
 	if err := d.check(); err != nil {
 		return false, err
 	}
 	hasGit := git != nil && strings.TrimSpace(git.Token) != ""
-	if len(leases) == 0 && !hasGit {
+	hasPDW := pdw != nil && strings.TrimSpace(pdw.Token) != "" && strings.TrimSpace(pdw.BaseURL) != ""
+	if len(leases) == 0 && !hasGit && !hasPDW {
 		return d.wipeAll()
 	}
 	prev, _, _ := d.State()
@@ -288,6 +307,22 @@ func (d Dir) ApplyWithGit(leases []Lease, git *GitCredentials, now time.Time) (b
 		}
 		u := url.URL{Scheme: "https", User: url.UserPassword(user, strings.TrimSpace(git.Token)), Host: host}
 		want[GitCredentialsFile] = []byte(u.String() + "\n")
+	}
+	if hasPDW {
+		cfg := struct {
+			BaseURL        string `json:"base_url"`
+			Token          string `json:"token"`
+			ClientName     string `json:"client_name,omitempty"`
+			TokenExpiresAt string `json:"token_expires_at,omitempty"`
+		}{BaseURL: strings.TrimSpace(pdw.BaseURL), Token: strings.TrimSpace(pdw.Token), ClientName: strings.TrimSpace(pdw.ClientName)}
+		if !pdw.ExpiresAt.IsZero() {
+			cfg.TokenExpiresAt = pdw.ExpiresAt.UTC().Format(time.RFC3339)
+		}
+		b, err := json.MarshalIndent(cfg, "", "  ")
+		if err != nil {
+			return false, err
+		}
+		want[PDWConfigFile] = append(b, '\n')
 	}
 	var claude []Lease
 	for _, l := range leases {

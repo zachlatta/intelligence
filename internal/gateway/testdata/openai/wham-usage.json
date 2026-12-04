@@ -1,0 +1,50 @@
+{
+  "user_id": "user-REDACTED",
+  "account_id": "REDACTED",
+  "email": "user@example.com",
+  "plan_type": "pro",
+  "rate_limit": {
+    "allowed": true,
+    "limit_reached": false,
+    "primary_window": {
+      "used_percent": 14,
+      "limit_window_seconds": 604800,
+      "reset_after_seconds": 536562,
+      "reset_at": 1796888245
+    },
+    "secondary_window": null
+  },
+  "code_review_rate_limit": null,
+  "additional_rate_limits": null,
+  "model_usage": {
+    "gpt-6-astra": {
+      "available": true,
+      "available_at": null,
+      "credits_would_enable": false
+    }
+  },
+  "credits": {
+    "has_credits": true,
+    "unlimited": false,
+    "overage_limit_reached": false,
+    "balance": "62500.0000000000",
+    "approx_local_messages": [
+      15625,
+      81250
+    ],
+    "approx_cloud_messages": [
+      2500,
+      15625
+    ]
+  },
+  "spend_control": {
+    "reached": false,
+    "individual_limit": null
+  },
+  "rate_limit_reached_type": null,
+  "promo": null,
+  "rate_limit_reset_credits": {
+    "available_count": 2,
+    "applicable_available_count": 0
+  }
+}

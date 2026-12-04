@@ -299,7 +299,7 @@ func TestGitHubPushPermissionCheck(t *testing.T) {
 
 	home := t.TempDir()
 	credDir := devboxsecrets.Dir{Path: t.TempDir()}
-	if _, err := credDir.ApplyWithGit(nil, &devboxsecrets.GitCredentials{Token: "tok_push_test"}, time.Now()); err != nil {
+	if _, err := credDir.ApplyBundle(nil, &devboxsecrets.GitCredentials{Token: "tok_push_test"}, nil, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if err := ConfigureDevboxGit(t.Context(), home, credDir.GitCredentialsPath(), "Tester", "test@example.com"); err != nil {

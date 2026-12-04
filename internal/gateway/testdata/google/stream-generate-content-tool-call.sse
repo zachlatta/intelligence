@@ -1,0 +1,6 @@
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"thoughtSignature": "REDACTED","functionCall": {"name": "run_command","args": {"WaitMsBeforeAsync": 5000,"CommandLine": "echo tool-ok","toolSummary": "Run echo tool-ok"},"id": "call_REDACTED"}}]}}],"usageMetadata": {"promptTokenCount": 11363,"candidatesTokenCount": 41,"totalTokenCount": 11445,"thoughtsTokenCount": 41},"modelVersion": "gemini-4-neon","responseId": "qigSa83DLfPiytMPy5iA-Qo"},"traceId": "bc0549865b8bf3d6","metadata": {}}
+
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"text": ""}]},"finishReason": "STOP"}],"usageMetadata": {"promptTokenCount": 11363,"candidatesTokenCount": 44,"totalTokenCount": 11448,"thoughtsTokenCount": 41},"modelVersion": "gemini-4-neon","responseId": "qigSa83DLfPiytMPy5iA-Qo"},"traceId": "bc0549865b8bf3d6","metadata": {}}
+
+data: {"response": {},"traceId": "bc0549865b8bf3d6","metadata": {"safetySignals": {"introspectionVerdicts": {"results": [{"name": "agent_misalignment_response_generation","label": "agent_misalignment_response","verdict": "VIOLATIVE"}]}}}}
+

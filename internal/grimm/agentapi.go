@@ -51,6 +51,7 @@ type Call struct {
 	All            bool                     `json:"all,omitempty"`         // workflow list --all
 	Budget         int                      `json:"budget,omitempty"`      // hire --budget: hires the new worker's subtree may make
 	Tree           bool                     `json:"tree,omitempty"`        // stop --tree: its sub-workers' turns too
+	Format         string                   `json:"format,omitempty"`      // sql, schema, describe --json
 }
 
 // Caller is who an agent call is from.

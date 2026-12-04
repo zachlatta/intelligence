@@ -2399,7 +2399,7 @@ func (s *Service) activeWorkflowRunIDs(ctx context.Context) ([]string, error) {
 		JOIN grimm_sessions s ON s.id = g.session_id
 		LEFT JOIN workflow_proposals p ON p.id = g.proposal_id
 		JOIN workflow_runs r ON r.id = coalesce(g.run_id, p.started_run_id)
-		WHERE s.status = 'active' AND g.link_status <> 'released' AND r.status NOT IN ('succeeded', 'failed', 'canceled')`)
+		WHERE s.status = 'active' AND s.runtime = 'paseo' AND g.link_status <> 'released' AND r.status NOT IN ('succeeded', 'failed', 'canceled')`)
 	if err != nil {
 		return nil, err
 	}

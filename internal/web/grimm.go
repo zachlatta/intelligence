@@ -350,6 +350,10 @@ func (a *app) grimmAgent(acct accounts.Account, host string) http.HandlerFunc {
 			grimmError(w, &grimm.Error{Status: http.StatusBadRequest, Msg: "bad request: " + err.Error()})
 			return
 		}
+		if grimm.IsSQLVerb(c.Verb) {
+			a.grimmSQL(w, r, acct, host, c)
+			return
+		}
 		out, err := a.grimm.AgentCall(r.Context(), a.changes, acct.ID, host, r.Header.Get(grimm.AgentHeader), c)
 		if err != nil {
 			grimmError(w, err)

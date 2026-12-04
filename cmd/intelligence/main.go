@@ -36,10 +36,12 @@ import (
 	"github.com/zachlatta/intelligence/internal/devboxsecrets"
 	"github.com/zachlatta/intelligence/internal/email"
 	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/gateway"
 	"github.com/zachlatta/intelligence/internal/grimm"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/hostwatch"
 	"github.com/zachlatta/intelligence/internal/paseo"
+	"github.com/zachlatta/intelligence/internal/pdwtokens"
 	"github.com/zachlatta/intelligence/internal/probe"
 	"github.com/zachlatta/intelligence/internal/resources"
 	"github.com/zachlatta/intelligence/internal/sandbox"
@@ -74,6 +76,8 @@ func main() {
 			return
 		}
 		err = runProbe(ctx)
+	case "gateway":
+		err = gateway.Run(ctx, os.Args[2:], os.Getenv, os.Stderr, version(os.Getenv))
 	case "workflow":
 		os.Exit(workflow.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
 	case "grimm":
@@ -97,7 +101,7 @@ func main() {
 	case "version":
 		fmt.Println(version(os.Getenv))
 	default:
-		err = fmt.Errorf("unknown command %q: want server, host, probe, workflow, grimm, hosts, sandbox, secret, broker, commit-check, vapid-keys or version", cmd)
+		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, workflow, grimm, hosts, sandbox, secret, broker, commit-check, vapid-keys or version", cmd)
 	}
 	if err != nil {
 		log.Fatal(err)
@@ -177,6 +181,9 @@ type serverSettings struct {
 	DevboxGitUserName   string
 	DevboxGitUserEmail  string
 	DevboxTailnetDomain string
+	// DEVBOXES_PDW_ADMIN_TOKEN (with PDW_URL or DEVBOXES_PDW_URL, and INTELLIGENCE_SECRETS_KEY)
+	// gives each host the broker leases to with PDW access an ephemeral PDW token (pdwtokens).
+	DevboxPDW *pdwtokens.Config
 }
 
 func serverConfig(getenv func(string) string) (serverSettings, error) {
@@ -265,6 +272,12 @@ func serverConfig(getenv func(string) string) (serverSettings, error) {
 	}
 	if c.DevboxReconciler, c.DevboxDetector, err = devboxConfig(getenv); err != nil {
 		return c, err
+	}
+	if c.DevboxPDW, err = pdwtokens.ParseConfig(getenv); err != nil {
+		return c, err
+	}
+	if c.DevboxPDW != nil && c.SecretBox == nil {
+		return c, errors.New("DEVBOXES_PDW_ADMIN_TOKEN needs INTELLIGENCE_SECRETS_KEY to seal the tokens it mints")
 	}
 	c.DevboxGitToken = strings.TrimSpace(getenv("DEVBOXES_GITHUB_TOKEN"))
 	c.DevboxGitUserName = strings.TrimSpace(getenv("DEVBOXES_GIT_USER_NAME"))
@@ -529,7 +542,7 @@ func serve(ctx context.Context) error {
 			GrimmDefaultHost: c.GrimmHost, HostMonitoringOrder: c.HostMonitoringOrder,
 			DevboxReconciler: c.DevboxReconciler, DevboxDetector: c.DevboxDetector,
 			DevboxGitToken: c.DevboxGitToken, DevboxGitUserName: c.DevboxGitUserName,
-			DevboxGitUserEmail: c.DevboxGitUserEmail, DevboxTailnetDomain: c.DevboxTailnetDomain}),
+			DevboxGitUserEmail: c.DevboxGitUserEmail, DevboxTailnetDomain: c.DevboxTailnetDomain, DevboxPDW: c.DevboxPDW}),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go pruneHosts(ctx, fleet.New(owner))
@@ -731,6 +744,7 @@ func runHost(ctx context.Context) error {
 			Dir:         dir,
 			FetchBundle: hostclient.FetchLeaseBundle(nil, c.Server, b.Link.Keys),
 			GitHome:     home,
+			PDWHome:     home, // an ephemeral PDW token signs in ~/.config/pdw (pdwtokens)
 		}
 		b.Watcher.Credentials = &dir
 		log.Printf("credential leases: syncing into %s", dir.Path)

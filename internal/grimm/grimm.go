@@ -182,6 +182,7 @@ type Session struct {
 	SandboxError         string
 	NeedsContextRebuild  bool
 	ContextRebuildReason string
+	Runtime              string // paseo (V1) or container (V2): grimm_sessions.runtime
 }
 
 func (s Session) sandboxReady() bool {
@@ -205,12 +206,12 @@ func session(ctx context.Context, tx pgx.Tx, account int64, id string) (Session,
 	err := tx.QueryRow(ctx, `SELECT id::text, account_id, host, repo, title, branch, workspace_id, workspace_error, max_workers, max_depth, status,
 		requested_manager_provider, requested_manager_model, requested_manager_thinking, requested_manager_service_tier,
 		container, container_image, container_status, container_id, container_error,
-		needs_context_rebuild, context_rebuild_reason
+		needs_context_rebuild, context_rebuild_reason, runtime
 		FROM grimm_sessions WHERE id = $1 AND ($2 = 0 OR account_id = $2)`, id, account).
 		Scan(&s.ID, &s.Account, &s.Host, &s.Repo, &s.Title, &s.Branch, &s.WorkspaceID, &s.WorkspaceError, &s.MaxWorkers, &s.MaxDepth, &s.Status,
 			&s.ManagerProvider, &s.ManagerModel, &s.ManagerThinking, &s.ManagerServiceTier,
 			&s.Sandbox, &s.SandboxImage, &s.SandboxStatus, &s.SandboxContainerID, &s.SandboxError,
-			&s.NeedsContextRebuild, &s.ContextRebuildReason)
+			&s.NeedsContextRebuild, &s.ContextRebuildReason, &s.Runtime)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return s, ErrNotFound
 	}

@@ -1,0 +1,229 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// start runs the gateway on loopback ephemeral ports and returns its addresses and its result.
+func start(t *testing.T, ctx context.Context, c Config) (httpAddr, proxyAddr string, done <-chan error) {
+	t.Helper()
+	httpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := make(chan error, 1)
+	go func() { ch <- Serve(ctx, c, httpLn, proxyLn) }()
+	return httpLn.Addr().String(), proxyLn.Addr().String(), ch
+}
+
+func TestHealthzAnswers(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	httpAddr, _, done := start(t, ctx, Config{DrainTimeout: time.Second, Version: "abc123"})
+	resp, err := http.Get("http://" + httpAddr + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(string(body), "ok") || !strings.Contains(string(body), "abc123") {
+		t.Fatalf("body %q: want ok and the version", body)
+	}
+	resp, err = http.Get("http://" + httpAddr + "/anthropic/v1/messages")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("stub served %d for a provider path, want 404", resp.StatusCode)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+}
+
+func TestProxyPortAcceptsThenCloses(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, proxyAddr, done := start(t, ctx, Config{DrainTimeout: time.Second})
+	conn, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	n, err := conn.Read(make([]byte, 1))
+	if n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("read %d, %v: want the gateway to close the connection (EOF)", n, err)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	if _, err := net.DialTimeout("tcp", proxyAddr, time.Second); err == nil {
+		t.Fatal("proxy port still accepts after shutdown")
+	}
+}
+
+// slowHandler answers /slow only once release is closed, and says on entered when a request is in.
+func slowHandler(entered chan<- struct{}, release <-chan struct{}) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/slow" {
+			http.NotFound(w, r)
+			return
+		}
+		entered <- struct{}{}
+		<-release
+		_, _ = io.WriteString(w, "finished")
+	})
+}
+
+func TestSIGTERMWaitsForAnInFlightRequest(t *testing.T) {
+	// the same wiring as main: SIGTERM cancels the context Serve runs under
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+	defer stop()
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	httpAddr, _, done := start(t, ctx, Config{DrainTimeout: time.Minute, Routes: slowHandler(entered, release)})
+
+	type result struct {
+		body string
+		err  error
+	}
+	got := make(chan result, 1)
+	go func() {
+		resp, err := http.Get("http://" + httpAddr + "/slow")
+		if err != nil {
+			got <- result{err: err}
+			return
+		}
+		b, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		got <- result{string(b), err}
+	}()
+	<-entered
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	<-ctx.Done()
+	// draining: new connections are refused, the in-flight request and Serve both wait
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		c, err := net.DialTimeout("tcp", httpAddr, time.Second)
+		if err != nil {
+			break
+		}
+		_ = c.Close()
+		if time.Now().After(deadline) {
+			t.Fatal("gateway still accepts new connections while draining")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("Serve returned (%v) with a request in flight", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	r := <-got
+	if r.err != nil || r.body != "finished" {
+		t.Fatalf("in-flight request got %q, %v: want it to finish", r.body, r.err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Serve: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return after the in-flight request finished")
+	}
+}
+
+func TestDrainTimeoutCutsARequestThatOutlastsIt(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	defer close(release)
+	httpAddr, _, done := start(t, ctx, Config{DrainTimeout: 100 * time.Millisecond, Routes: slowHandler(entered, release)})
+	go func() {
+		resp, err := http.Get("http://" + httpAddr + "/slow")
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	<-entered
+	began := time.Now()
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrDrainTimeout) {
+			t.Fatalf("Serve: %v, want ErrDrainTimeout", err)
+		}
+		if waited := time.Since(began); waited < 100*time.Millisecond {
+			t.Fatalf("returned after %v, before the drain timeout", waited)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve outlived its drain timeout")
+	}
+}
+
+func TestParseFlags(t *testing.T) {
+	env := map[string]string{}
+	getenv := func(k string) string { return env[k] }
+	var stderr bytes.Buffer
+
+	c, err := ParseConfig(nil, getenv, &stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.HTTPAddr != ":8443" || c.ProxyAddr != ":3128" || c.DrainTimeout != 45*time.Minute {
+		t.Fatalf("defaults %+v: want :8443, :3128, 45m", c)
+	}
+
+	env["INTELLIGENCE_GATEWAY_DRAIN_TIMEOUT"] = "10m"
+	env["INTELLIGENCE_GATEWAY_HTTP_ADDR"] = "127.0.0.1:9000"
+	c, err = ParseConfig(nil, getenv, &stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.DrainTimeout != 10*time.Minute || c.HTTPAddr != "127.0.0.1:9000" {
+		t.Fatalf("env %+v: want 10m and 127.0.0.1:9000", c)
+	}
+
+	// a flag wins over its env variable
+	c, err = ParseConfig([]string{"-drain-timeout", "90s", "-http-addr", ":1", "-proxy-addr", ":2"}, getenv, &stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.DrainTimeout != 90*time.Second || c.HTTPAddr != ":1" || c.ProxyAddr != ":2" {
+		t.Fatalf("flags %+v: want 90s, :1, :2", c)
+	}
+
+	for _, bad := range [][]string{{"-drain-timeout", "-1s"}, {"-drain-timeout", "soon"}, {"extra"}} {
+		if _, err := ParseConfig(bad, getenv, &stderr); err == nil {
+			t.Errorf("ParseConfig(%q) accepted", bad)
+		}
+	}
+	env["INTELLIGENCE_GATEWAY_DRAIN_TIMEOUT"] = "never"
+	if _, err := ParseConfig(nil, getenv, &stderr); err == nil {
+		t.Error("ParseConfig accepted a bad INTELLIGENCE_GATEWAY_DRAIN_TIMEOUT")
+	}
+}

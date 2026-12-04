@@ -1,0 +1,24 @@
+{
+  "method": "POST",
+  "path": "/v1internal:streamGenerateContent?alt=sse",
+  "request_headers": {
+    "accept-encoding": "gzip",
+    "authorization": "Bearer <Google OAuth access token from antigravity-oauth-token>",
+    "content-length": "47164",
+    "content-type": "application/json",
+    "user-agent": "antigravity/cli/1.5.23 (aidev_client; os_type=linux; arch=amd64; cl=1035033525; auth_method=consumer)"
+  },
+  "status": 200,
+  "response_headers": {
+    "alt-svc": "h3=\":443\"; ma=2592000,h3-29=\":443\"; ma=2592000",
+    "content-disposition": "attachment",
+    "content-type": "text/event-stream",
+    "date": "<redacted>",
+    "server": "ESF",
+    "server-timing": "<redacted>",
+    "vary": "Origin, X-Origin, Referer",
+    "x-content-type-options": "nosniff",
+    "x-frame-options": "SAMEORIGIN",
+    "x-xss-protection": "0"
+  }
+}

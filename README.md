@@ -9,7 +9,7 @@ hosts and everything they report.
 
 ## How it fits together
 
-One binary, twelve commands:
+One binary, thirteen commands:
 
 - `intelligence` (or `intelligence server`): the web app. It runs in Coolify with a Postgres
   database, reachable only on the tailnet.
@@ -28,11 +28,15 @@ One binary, twelve commands:
 - `intelligence probe`: runs as root on each Linux host (a systemd system service): the eBPF
   probe (`internal/probe`) that charges every process's CPU to its Paseo agent and records OOM kills.
   The host client reads it over a Unix socket.
+- `intelligence gateway [-http-addr :8443] [-proxy-addr :3128] [-drain-timeout 45m]`: the agent
+  API gateway, its own Coolify resource from the same image (Deploy, below). For now a stub that
+  answers `/healthz` and drains on SIGTERM.
 - `intelligence workflow`: what a workflow run's agents run on their host to move the run
   (Workflows, below). It reaches the server with the host's key.
 - `intelligence grimm ctl|bus`: what a Grimm session's manager and workers run on their host to hire,
   message, watch and archive workers and to use the session's bus (Grimm, below). It reaches the
-  server with the host's key, as the agent that runs it.
+  server with the host's key, as the agent that runs it. `intelligence grimm sql|schema|describe`
+  is its read-only SQL surface (Grimm's read-only SQL, below).
 - `intelligence hosts intermittent <host> on|off`: marks one of the account's hosts as one that
   comes and goes, or not (Hosts that come and go, below). `intelligence hosts archive <host>` and
   `unarchive <host>` put an old host away and bring it back (Archived hosts, below). It reaches the server with the host's
@@ -203,8 +207,33 @@ The hierarchy is hosts > workspaces > agents:
   the held access token and the sign-in end, refresh schedule and last error, and the grant only as
   AES-256-GCM ciphertext sealed with `INTELLIGENCE_SECRETS_KEY` and bound to its row),
   `broker_refreshes` (each refresh it made, never a token) and `devbox_credential_leases` (each
-  host's lease of a broker login: slot, the Claude login it starts on, end, syncs, revocation):
-  Subscription broker, below.
+  host's lease of a broker login: slot, the Claude login it starts on, end, syncs, revocation),
+  `broker_lease_hosts` (the hosts the broker leases to on its own; `pdw` marks those that also get
+  an ephemeral PDW token) and `host_pdw_tokens` (each PDW token minted for a host: PDW's token id,
+  its end and idle timeout, syncs, why and when it was revoked here and in PDW, and the token only
+  as ciphertext sealed with `INTELLIGENCE_SECRETS_KEY`): Subscription broker, below.
+- Run credentials and the agent API gateway (V2 schema; nothing writes these yet):
+  `run_credentials` (each run container's root credential: run, host, container id, generation,
+  scopes, the token's SHA-256 only, last heartbeat, idle timeout, hard expiry, suspension, and
+  revocation in `revoked_at` with `revoke_reason`; at most one live credential per run),
+  `derived_credentials` (every credential minted from one, `kind` `gateway`, `pdw_token`,
+  `github_installation`, `vault_secret`, `human_secret`, `provider_access`, `pg_role` or
+  `ssh_cert`, with its delivery, upstream reference, a gateway token's hash, providers, routes and
+  budget, expiry, and `revoked_at` with `revoke_result` (`ok`, `already_expired`, `exposed` for a
+  secret that cannot be recalled, or `failed:<why>`); a `gateway` row with no run credential is a
+  host-scoped token), `secret_events` (the secret broker's audit of each mint, fetch, proxied use,
+  revocation, exposure and refusal, by secret name; append-only: a trigger refuses every update,
+  delete and truncate except the cascade of a deleted account), `gateway_requests` (each request
+  through the gateway: run, host, provider, login, model, path, status, token and byte counts,
+  time to first byte and duration, and the request it failed over from), `gateway_login_state`
+  (each subscription login's cooling and newest quota headers), `gateway_affinity` (the login each
+  session is bound to), `gateway_egress` (CONNECT bytes per run or host, destination and minute)
+  and `model_prices` (list API prices per million tokens from a date, the same for every account).
+  Views: `run_llm_usage` (per run, provider and model), `workflow_llm_usage` (per workflow),
+  `login_llm_usage_hourly` (per login and hour) and `gateway_health` (per login over the last
+  hour: errors, rate limits, TTFB p50/p95, cooling). Their `est_cost_usd` prices each request at
+  the list price in effect when it started, and is NULL when one has no price: an estimate, as
+  subscriptions are not billed per token. No row holds a token, a secret's value or a body.
 - `devbox_proposals`, `devbox_instances` (each ephemeral burst devbox's lifecycle state, timers,
   accrued spend, `wiping_started_at`, `wipe_method` and `wipe_verified_at` recorded before deletion,
   and `step`/`step_at`: the provisioning step under way, `order`, `robot_ready`, `rescue`, `install`,
@@ -283,6 +312,20 @@ own, and is the only thing that ever refreshes it (`internal/subbroker`).
   `intelligence broker wipe` on the devbox. A lease past its end expires (`revoke_reason =
   'expired'`) and wipes the same way. A devbox lost at teardown holds no refresh token: at most
   access tokens that end within an hour (Antigravity), 8 hours (Claude) or 10 days (Codex).
+- **PDW access** (`internal/pdwtokens`). With `DEVBOXES_PDW_ADMIN_TOKEN`, each host the broker
+  leases to with `broker_lease_hosts.pdw` on (every devbox, from when it turns ready; a long-lived
+  host only when set with `"pdw": true` on `POST /api/broker/hosts`, below) gets its own PDW token in its lease sync, like a
+  Tailscale ephemeral key: agent scope (PDW's tools API only, what the `pdw` CLI calls), a hard end
+  (`DEVBOXES_PDW_TOKEN_TTL`, default 24 hours) and an idle timeout (`DEVBOXES_PDW_IDLE_TIMEOUT`,
+  default 4 hours), named after the host in PDW's token list. The host writes it RAM-only as the
+  `pdw` CLI's config (`pdw-config.json` in its leased-credentials directory) and links
+  `~/.config/pdw/config.json` to it unless the host has its own `pdw` login there, so every agent's
+  `pdw` is signed in and no token reaches a disk. The server replaces the token before half its idle
+  timeout (or TTL) has passed, so it never idles out under an agent, and revokes the old one in PDW
+  five minutes later; when PDW cannot mint, the host keeps the one it holds. Teardown (with the
+  leases) or leaving the broker revokes it here at once and in PDW within a minute; a box that dies
+  without a teardown holds a token that ends on its own. Each devbox's agents reach PDW directly,
+  not through the agent proxy (Ephemeral devboxes, below).
 
 ### Hosts that come and go
 
@@ -2202,6 +2245,16 @@ redeploy or a restart loses nothing.
   (rate-limited, refused at a sign-off) and cancel need the active steer; Grimm never approves,
   denies, answers asks or signs off. A Grimm session's phone gets one push for a linked or
   steered run's ask (Grimm's own); the board's push leaves that phone out until the link is released.
+- **Grimm's read-only SQL**: `intelligence grimm sql "<query>"` (or `-` for stdin, `--file PATH`;
+  `--limit N`, default 100, at most 10000; `--json` prints `/api/sql`'s `{"columns","rows",
+  "rowCount","truncated"}`), `intelligence grimm schema` and `intelligence grimm describe <table>`
+  are the default way a Grimm agent reads Intelligence: the MCP `query`, `schema_overview` and
+  `describe_table` tools, reached with the host's key through `POST /api/grimm/agent`. The caller
+  must be an agent of an active Grimm session on that host and account (as for every `ctl` and
+  `bus` command); the query runs through the same `runReadonly` as `/api/sql`, in a read-only
+  transaction with the same statement timeout, as the host's account's own read-only role, so it
+  sees only that account's rows and cannot write. Without `--json` it prints tab-separated rows
+  with a header and a row count. Changes stay explicit `ctl` and `bus` commands.
 - **The bus**: `intelligence grimm bus post [--to <name|grimm|all>] [--reply <id>] [--kind chat|handoff|question|blocker|result]`
   posts as the calling agent (its `PASEO_AGENT_ID`, which must be an agent of an active session of
   the account on the host whose key made the call). `--reply <id>` links a post to a parent bus
@@ -3110,7 +3163,8 @@ the account and enrollment routes, the host binaries and the streams (with a hos
 - `GET /api/grimm/sessions/{id}/thread?before=<cursor>&limit=<turns>` or `?around=<item_id>`: one
   turn-aligned page of `grimm_thread` rows (`limit` 1 to 50 turns, default 12; at most 300 rows),
   `{"items","more","before"}`, plus `"more_after"` for `around` (404 for an unknown item).
-- `POST /api/grimm/agent` (host key, `X-Paseo-Agent-Id`): an `intelligence grimm` command.
+- `POST /api/grimm/agent` (host key, `X-Paseo-Agent-Id`): an `intelligence grimm` command; `sql`,
+  `schema` and `describe` run one read-only query as the account's read-only role.
 - `GET /api/devboxes`: the account's active burst devboxes and those from the last 24 hours, newest
   first, as JSON: `{"configured", "month_spent_usd", "month_budget_usd", "boxes": [...]}`, each box
   a `devbox_status` row with its `events` (history, oldest first), `runs` (active workflow runs) and
@@ -3455,11 +3509,25 @@ origin (another site's request is refused with 403), and those with a body must 
   leases; `{"leases": [...]}` without files. 404 for a host not in the account.
 - `POST /api/broker/leases/revoke` with `{"host", "reason"}` (`teardown` or `manual`, the
   default): signed-in session only. Ends every live lease of the host; `{"revoked": n}`.
+- `POST /api/broker/hosts` with `{"host", "providers", "leaseHours", "pdw"}`: signed-in session
+  only (the Credentials page's **Lease**). The broker leases the host those providers' logins on
+  its own and renews each lease before it ends (`broker_lease_hosts`); with `"pdw": true` the host
+  also gets an ephemeral PDW token (Subscription broker's PDW access, above). A new host defaults
+  to `["claude", "codex"]`, 24-hour leases and no PDW access; on a host already there, an omitted
+  `providers` or `pdw` keeps what it has, so turning PDW access on is `{"host", "pdw": true}` and
+  editing providers leaves PDW access as it is. Answers the host's settings (`host`, `kind`,
+  `providers`, `leaseHours`, `enabled`, `pdw`). 404 for a host not in the account, 400 for an
+  unknown provider or `leaseHours` outside 1 to 24.
+- `DELETE /api/broker/hosts/{host}`: signed-in session only. Stops leasing to the host and ends
+  its leases and PDW token (`policy`); its next sync wipes its files.
 - `POST /api/broker/leases/sync` with `{}` and `Authorization: Bearer <the host's key>`: the
   devbox's lease sync. `{"leases": [{"provider", "login", "plan", "slot", "active", "expiresAt",
   "accessExpiresAt", "loginExpiresAt", "file"}]}` (`file` is base64 of the access-token-only
-  credential file; `Cache-Control: no-store`); an empty list for a host with no live lease. 503
-  without `INTELLIGENCE_SECRETS_KEY`.
+  credential file; `Cache-Control: no-store`); an empty list for a host with no live lease. An
+  active devbox also gets `"git"` (its GitHub credentials), and a host with PDW access `"pdw"`:
+  `{"baseUrl", "clientName", "token", "tokenId", "expiresAt"}`, its ephemeral PDW token (PDW
+  access, above; a PDW failure leaves it out and is logged, never failing the sync). 503 without
+  `INTELLIGENCE_SECRETS_KEY`.
 - `POST /api/workflow-runs/{id}/cancel` with `{}`: ends the run and
   stops its orchestrator (204).
 - `POST /api/workflow-runs/{id}/moves` with `{"move", "directory", "step", "summary", "why",
@@ -3800,7 +3868,9 @@ Host (in `~/.config/intelligence/host.env`):
   (`hostclient.AgentProxyEnv`). The proxy refuses any other host, so an agent's `curl` to a site off
   both lists fails.
 - `HOST_AGENT_NO_PROXY`: extra hosts (comma-separated names, addresses or CIDR ranges) those agents
-  reach directly; from the server's `DEVBOXES_AGENT_NO_PROXY`.
+  reach directly; from the server's `DEVBOXES_AGENT_NO_PROXY` and its PDW's host
+  (`DEVBOXES_PDW_URL`, else `PDW_URL`), which the proxy refuses. On a host enrolled by hand that
+  sets `HOST_AGENT_PROXY`, add PDW's host here too, or its agents' `pdw` gets `CONNECT Forbidden`.
 
 Hosts were called dev boxes until migration `0011`. A host installed then runs the new binary when
 it updates itself, from its old unit, and keeps working: `intelligence devbox` is `intelligence host`,
@@ -3822,6 +3892,22 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   every push to `main`. The app has no public domain: its port is bound to loopback on the machine it
   runs on, and `tailscale serve` publishes it over HTTPS to the tailnet only. That machine's details
   are kept outside this repo.
+- Agent API gateway: `intelligence gateway` runs from the same image as a separate Coolify
+  resource, pinned to a `gateway-v<N>` tag that moves only when the gateway changes, so a server
+  deploy never restarts it. For now it is a stub: it answers `GET /healthz` (200, `ok <version>`)
+  on its HTTP port, accepts connections on its proxy port and closes them at once, and on SIGTERM
+  stops accepting, waits for requests in flight, and exits (1 if the drain timeout cut any). Flags,
+  each falling back to its environment variable:
+
+  | Flag | Environment | Default | What it is |
+  | --- | --- | --- | --- |
+  | `-http-addr` | `INTELLIGENCE_GATEWAY_HTTP_ADDR` | `:8443` | HTTP listen address (`tailscale serve` terminates TLS in front) |
+  | `-proxy-addr` | `INTELLIGENCE_GATEWAY_PROXY_ADDR` | `:3128` | Proxy listen address (a tailnet TCP forward in front) |
+  | `-drain-timeout` | `INTELLIGENCE_GATEWAY_DRAIN_TIMEOUT` | `45m` | How long SIGTERM waits for requests in flight |
+
+  `INTELLIGENCE_GATEWAY_CA` is the path to the gateway's CA (never in Git; the stub does not read
+  it yet). Run tokens are opaque and looked up by hash, so there is no signing key to configure.
+  `deploy/gateway/README.md` has the resource's settings, ports, tailnet and release steps.
 - Host: once per host, run `curl -fsSL <server>/install-host | bash` (no repository checkout or Go
   needed: it downloads the host binary from `/api/host/binary/{os}/{arch}`, verifies its SHA-256
   checksum, and installs the service). From a checkout of `main`, `HOST_SERVER=<server>
@@ -3852,7 +3938,10 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   (`DEVBOXES_SERVER_URL`) on its first boot. With `DEVBOXES_AGENT_PROXY_URL` (an HTTP CONNECT
   proxy on the tailnet, on a US network) its agents reach Claude, OpenAI and Google through it
   (`HOST_AGENT_PROXY`, above), so the plans see one US network rather than a European datacenter;
-  `DEVBOXES_AGENT_NO_PROXY` adds hosts they reach directly. Every box of an account also presents
+  `DEVBOXES_AGENT_NO_PROXY` adds hosts they reach directly, as does PDW's host
+  (`DEVBOXES_PDW_URL`, else `PDW_URL`) on its own. With `DEVBOXES_PDW_ADMIN_TOKEN` (a PDW secret
+  that may mint and revoke tokens; it needs `INTELLIGENCE_SECRETS_KEY`) each box's `pdw` is signed
+  in with its own ephemeral token (Subscription broker's PDW access, above). Every box of an account also presents
   one synthetic device to each provider (`ephemeral_host_device_ids`: Claude's `machineID` and `userID`,
   Codex's and agy's `installation_id`, written into the box before its first boot), not a new
   machine per box. Boxes are named `<prefix>-YYYYMMDD-<6 hex>`;

@@ -1,0 +1,26 @@
+{
+  "method": "POST",
+  "path": "/v1internal:retrieveUserQuotaSummary",
+  "request_headers": {
+    "accept-encoding": "gzip",
+    "authorization": "Bearer <Google OAuth access token>",
+    "content-length": "30",
+    "content-type": "application/json",
+    "user-agent": "antigravity/cli/1.5.23 (aidev_client; os_type=linux; arch=amd64; cl=1035033525; auth_method=consumer)"
+  },
+  "status": 200,
+  "response_headers": {
+    "alt-svc": "h3=\":443\"; ma=2592000,h3-29=\":443\"; ma=2592000",
+    "content-encoding": "gzip",
+    "content-length": "665",
+    "content-type": "application/json; charset=UTF-8",
+    "date": "<redacted>",
+    "server": "ESF",
+    "server-timing": "<redacted>",
+    "vary": "Origin, X-Origin, Referer",
+    "x-cloudaicompanion-trace-id": "3f2f7ecb6be55a2b",
+    "x-content-type-options": "nosniff",
+    "x-frame-options": "SAMEORIGIN",
+    "x-xss-protection": "0"
+  }
+}

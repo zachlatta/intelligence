@@ -743,12 +743,12 @@ func runsWord(n int) string {
 	return fmt.Sprintf("%d runs", n)
 }
 
-// queuedRuns are host's queued runs and ready retries, in the order the queue starts them: runs
-// started by hand, then immediate ones, then answered waiting runs (front of queue), then by when
-// they were made.
+// queuedRuns are host's queued paseo runs and ready retries (V2 container runs start elsewhere), in
+// the order the queue starts them: runs started by hand, then immediate ones, then answered waiting
+// runs (front of queue), then by when they were made.
 func queuedRuns(ctx context.Context, tx pgx.Tx, host string) ([]run, []time.Time, error) {
 	rows, err := tx.Query(ctx, `SELECT id::text, coalesce(r.resume_queued_at, r.created_at) FROM workflow_runs r
-		WHERE r.host = $1 AND (r.status = $2 OR r.start_retry_queued)
+		WHERE r.host = $1 AND r.runtime = 'paseo' AND (r.status = $2 OR r.start_retry_queued)
 		ORDER BY (r.status = $2 AND r.started_by_hand) DESC, (r.priority = $3) DESC,
 			(r.resume_queued_at IS NOT NULL) DESC, coalesce(r.resume_queued_at, r.created_at), r.id`, host, Queued, PriorityImmediate)
 	if err != nil {

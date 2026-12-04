@@ -24,6 +24,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/grimm"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/hostwatch"
+	"github.com/zachlatta/intelligence/internal/pdwtokens"
 	"github.com/zachlatta/intelligence/internal/secretbox"
 	"github.com/zachlatta/intelligence/internal/subbroker"
 	"github.com/zachlatta/intelligence/internal/timing"
@@ -108,6 +109,10 @@ type Config struct {
 	DevboxGitUserName   string
 	DevboxGitUserEmail  string
 	DevboxTailnetDomain string
+	// DevboxPDW mints each host the broker leases to with PDW access (broker_lease_hosts.pdw) an
+	// ephemeral, idle-expiring PDW token, synced RAM-only through POST /api/broker/leases/sync
+	// and revoked at teardown (internal/pdwtokens). Needs SecretBox. Nil: off.
+	DevboxPDW *pdwtokens.Config
 }
 
 type app struct {
@@ -122,6 +127,7 @@ type app struct {
 	grimmWatching    map[string]int // open worker live logs, by session/worker: the first and last flip its pace
 	mail             *email.Service // reads connected mailboxes; nil when email triggers are off
 	broker           *subbroker.Broker
+	pdwTokens        *pdwtokens.Issuer // nil: hosts get no PDW access
 	devboxRec        *devbox.Reconciler
 	devboxDet        *devbox.Detector
 	push             *webpush.Store // nil when VAPID is unset
@@ -226,6 +232,9 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	a.wf.SecretBox = cfg.SecretBox
 	a.wf.Logf = cfg.AdmissionLogf
 	a.broker = &subbroker.Broker{DB: cfg.DB, Box: cfg.SecretBox, Endpoints: cfg.BrokerEndpoints, Now: cfg.Now}
+	if a.pdwTokens = pdwtokens.NewIssuer(cfg.DevboxPDW, cfg.DB, cfg.SecretBox); a.pdwTokens != nil {
+		a.pdwTokens.Now = cfg.Now
+	}
 	a.devboxRec = cfg.DevboxReconciler
 	a.devboxDet = cfg.DevboxDetector
 	if a.devboxRec != nil {
@@ -280,6 +289,9 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		go a.wf.RunSecretPurge(cfg.Context)
 		if cfg.SecretBox != nil {
 			go a.broker.Run(cfg.Context, time.Minute) // the only refresher of the broker's logins
+		}
+		if a.pdwTokens != nil {
+			go a.pdwTokens.Run(cfg.Context, time.Minute) // expires and revokes hosts' PDW tokens
 		}
 		if a.devboxRec != nil {
 			go a.devboxRec.Run(cfg.Context)

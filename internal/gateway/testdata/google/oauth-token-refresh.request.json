@@ -1,0 +1,12 @@
+{
+  "host": "oauth2.googleapis.com",
+  "method": "POST",
+  "path": "/token",
+  "content_type": "application/x-www-form-urlencoded",
+  "form_fields": {
+    "client_id": "<redacted>",
+    "client_secret": "<redacted>",
+    "grant_type": "refresh_token",
+    "refresh_token": "<redacted>"
+  }
+}

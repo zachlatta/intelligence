@@ -1,0 +1,7 @@
+{
+  "access_token": "<igt_ run token>",
+  "refresh_token": "<igt_ run token>",
+  "expires_in": 28800,
+  "token_type": "Bearer",
+  "scope": "user:inference user:profile user:sessions:claude_code user:mcp_servers user:file_upload"
+}

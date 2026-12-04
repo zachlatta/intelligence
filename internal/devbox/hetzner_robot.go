@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"log"
 	"math"
+	"net/url"
 	"path"
 	"regexp"
 	"slices"
@@ -26,6 +27,7 @@ import (
 
 	deploydevbox "github.com/zachlatta/intelligence/deploy/devbox"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/pdwtokens"
 )
 
 // ProviderHetznerAuction is the Robot provider's name (devbox_instances.provider).
@@ -1187,7 +1189,8 @@ func (p *RobotProvider) wipe(ctx context.Context, providerID string, n int) (Wip
 //	                                                 tailnet, on a US network) each box's agents reach
 //	                                                 their providers through; default none (direct)
 //	DEVBOXES_AGENT_NO_PROXY                          extra hosts (comma-separated) the agents reach
-//	                                                 directly, beyond hostclient.AgentProxyEnv's
+//	                                                 directly, beyond hostclient.AgentProxyEnv's and
+//	                                                 PDW's (DEVBOXES_PDW_URL, else PDW_URL), always direct
 //	DEVBOXES_EUR_USD                                 USD per EUR; default 1.20
 //	DEVBOXES_MAX_HOURLY_USD                          price ceiling; default $2.50 / 8 h
 //	DEVBOXES_MIN_RAM_GIB                             default 32
@@ -1242,6 +1245,11 @@ func RobotProviderFromEnv(getenv func(string) string, x Executor) (*RobotProvide
 	}
 	if enroll.AgentProxy == "" && len(enroll.AgentNoProxy) > 0 {
 		return nil, errors.New("DEVBOXES_AGENT_NO_PROXY is set without DEVBOXES_AGENT_PROXY_URL")
+	}
+	// PDW is not a provider, so the agent proxy refuses it (CONNECT 403): agents reach the
+	// warehouse the server knows (DEVBOXES_PDW_URL, else PDW_URL) directly
+	if pdw := pdwHost(getenv); enroll.AgentProxy != "" && pdw != "" && !slices.Contains(enroll.AgentNoProxy, pdw) {
+		enroll.AgentNoProxy = append(enroll.AgentNoProxy, pdw)
 	}
 	if raw := strings.TrimSpace(getenv("DEVBOXES_SSH_AUTHORIZED_KEYS")); raw != "" {
 		keys, err := ParseAuthorizedKeys(raw)
@@ -1320,4 +1328,12 @@ const DefaultRobotWipeTimeout = 20 * time.Minute
 // wipe could have run, and starts hard-cap teardowns that long before the cap.
 func (p *RobotProvider) WipeBudget() time.Duration {
 	return orDefault(p.WipeTimeout, DefaultRobotWipeTimeout)
+}
+
+// pdwHost is the host name of the PDW the server knows (DEVBOXES_PDW_URL, else PDW_URL), or "".
+func pdwHost(getenv func(string) string) string {
+	if u, err := url.Parse(pdwtokens.URL(getenv)); err == nil && u.Scheme == "https" {
+		return u.Hostname()
+	}
+	return ""
 }

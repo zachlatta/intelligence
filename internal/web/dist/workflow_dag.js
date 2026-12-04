@@ -1124,20 +1124,27 @@
       const r = stage.getBoundingClientRect();
       return { x: e.clientX - r.left, y: e.clientY - r.top };
     };
+    const rebase = () => {
+      const ps = [...pointers.values()];
+      start = null;
+      pinch = null;
+      if (ps.length === 1) {
+        const [p] = ps;
+        start = { x: p.x, y: p.y, tx: t.x, ty: t.y };
+      } else if (ps.length >= 2) {
+        const [a, b] = ps;
+        pinch = { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, k: t.k };
+      }
+    };
     stage.addEventListener("pointerdown", (e) => {
       if (e.target.closest(".dag-detail, .dag-empty button"))
         return;
       if (e.button !== undefined && e.button !== 0)
         return;
       pointers.set(e.pointerId, local(e));
-      dragMoved = false;
-      if (pointers.size === 1) {
-        const p = local(e);
-        start = { x: p.x, y: p.y, tx: t.x, ty: t.y };
-      } else if (pointers.size === 2) {
-        const [a, b] = [...pointers.values()];
-        pinch = { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, k: t.k };
-      }
+      if (pointers.size === 1)
+        dragMoved = false;
+      rebase();
     });
     stage.addEventListener("pointermove", (e) => {
       if (!pointers.has(e.pointerId))
@@ -1171,12 +1178,10 @@
       if (!pointers.has(e.pointerId))
         return;
       pointers.delete(e.pointerId);
-      if (pointers.size < 2)
-        pinch = null;
+      rebase();
       if (!pointers.size) {
         const wasDrag = dragMoved;
         stage.classList.remove("is-panning");
-        start = null;
         if (!wasDrag && e.type === "pointerup" && !keyOfTarget(e.target) && !e.target.closest?.(".dag-detail, .dag-empty")) {
           if (selectedKey || legendFocus) {
             selectedKey = null;

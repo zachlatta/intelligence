@@ -9,6 +9,8 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -20,6 +22,7 @@ import (
 type LeaseBundle struct {
 	Leases []devboxsecrets.Lease         `json:"leases"`
 	Git    *devboxsecrets.GitCredentials `json:"git,omitempty"`
+	PDW    *devboxsecrets.PDWCredentials `json:"pdw,omitempty"`
 }
 
 // LeaseSync keeps a devbox's leased subscription credentials (internal/subbroker) current in its
@@ -33,6 +36,9 @@ type LeaseSync struct {
 	// GitHome, when set, configures ~/.gitconfig's credential helper and user.name/email whenever
 	// Git credentials arrive.
 	GitHome string
+	// PDWHome, when set, links PDWHome/.config/pdw/config.json to the RAM-only PDW config
+	// whenever an ephemeral PDW token arrives, unless the host has its own pdw login there.
+	PDWHome string
 	// Changed runs after the files change (a new token, a lease added or ended), to send a fresh
 	// usage read and refresh Paseo's provider catalog.
 	Changed func(context.Context)
@@ -53,9 +59,18 @@ func (s *LeaseSync) SyncOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	changed, err := s.Dir.ApplyWithGit(bundle.Leases, bundle.Git, time.Now())
+	changed, err := s.Dir.ApplyBundle(bundle.Leases, bundle.Git, bundle.PDW, time.Now())
 	if err != nil {
 		return err
+	}
+	if bundle.PDW != nil && strings.TrimSpace(bundle.PDW.Token) != "" && s.PDWHome != "" {
+		if perr := LinkDevboxPDW(s.PDWHome, s.Dir.PDWConfigPath()); perr != nil {
+			logf := s.Logf
+			if logf == nil {
+				logf = log.Printf
+			}
+			logf("devbox pdw config: %v", perr)
+		}
 	}
 	if bundle.Git != nil && strings.TrimSpace(bundle.Git.Token) != "" && s.GitHome != "" {
 		if gerr := ConfigureDevboxGit(ctx, s.GitHome, s.Dir.GitCredentialsPath(), bundle.Git.UserName, bundle.Git.UserEmail); gerr != nil {
@@ -133,12 +148,47 @@ func FetchLeaseBundle(client *http.Client, server string, keys *Keys) func(conte
 		var out struct {
 			Leases *[]devboxsecrets.Lease        `json:"leases"`
 			Git    *devboxsecrets.GitCredentials `json:"git,omitempty"`
+			PDW    *devboxsecrets.PDWCredentials `json:"pdw,omitempty"`
 		}
 		if err := json.Unmarshal(body, &out); err != nil || out.Leases == nil {
 			return LeaseBundle{}, fmt.Errorf("lease sync: unreadable answer")
 		}
-		return LeaseBundle{Leases: *out.Leases, Git: out.Git}, nil
+		return LeaseBundle{Leases: *out.Leases, Git: out.Git, PDW: out.PDW}, nil
 	}
+}
+
+// LinkDevboxPDW points home's ~/.config/pdw/config.json (where `pdw login` writes and the pdw
+// CLI reads) at ramConfig, the RAM-only config holding the host's ephemeral PDW token, so every
+// agent's pdw is signed in with no token on disk. A config that is already there and is not a
+// link into ramConfig's directory is the host's own login, and stays.
+func LinkDevboxPDW(home, ramConfig string) error {
+	dir := filepath.Join(home, ".config", "pdw")
+	link := filepath.Join(dir, "config.json")
+	st, err := os.Lstat(link)
+	switch {
+	case err == nil && st.Mode()&os.ModeSymlink != 0:
+		target, rerr := os.Readlink(link)
+		if rerr != nil {
+			return rerr
+		}
+		if target == ramConfig {
+			return nil
+		}
+		if filepath.Dir(target) != filepath.Dir(ramConfig) {
+			return nil // someone else's link
+		}
+		if err := os.Remove(link); err != nil {
+			return err
+		}
+	case err == nil:
+		return nil // the host's own pdw login
+	case !errors.Is(err, os.ErrNotExist):
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	return os.Symlink(ramConfig, link)
 }
 
 // SwitchWithLeases is switch_login for a host that may hold leases: a Claude login it holds a
