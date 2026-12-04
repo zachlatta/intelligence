@@ -209,7 +209,7 @@ type grimmNowRunningItem struct {
 
 // grimmSessionConnection is the session's grimm_session_connection row, for the reconnect banner.
 type grimmSessionConnection struct {
-	State            string `json:"state"` // ok, host_offline, paseo_down, reconnecting or retrying
+	State            string `json:"state"` // ok, host_offline, paseo_down, reconnecting, restarting or retrying
 	Host             string `json:"host"`
 	HostAvailability string `json:"host_availability"`
 	PaseoError       string `json:"paseo_error"`

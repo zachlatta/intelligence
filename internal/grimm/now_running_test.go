@@ -2,7 +2,6 @@ package grimm
 
 import (
 	"testing"
-	"time"
 )
 
 // TestNowRunningListsWorkingWorkersAndUnfinishedRuns: grimm_now_running, the chat header's bar,
@@ -80,56 +79,115 @@ func TestNowRunningListsWorkingWorkersAndUnfinishedRuns(t *testing.T) {
 	}
 }
 
-// TestSessionConnectionSaysWhyAMessageWaits: grimm_session_connection, the chat's reconnect
-// banner, names what keeps a message from Grimm and counts the human's queued messages.
+// TestSessionConnectionSaysWhyAMessageWaits drives the real paths: the human posts with Post, the
+// manager's start and a delivery fail on the host, and grimm_session_connection (the chat's
+// reconnect banner) must say Grimm is restarting or resending, and count the message as queued,
+// through the backoff, the retried start, Paseo dropping and the resend.
 func TestSessionConnectionSaysWhyAMessageWaits(t *testing.T) {
 	t.Parallel()
 	r := newRig(t)
-	sid := r.ready()
-	r.setAgent("mgr", "idle")
-	r.reconcile(sid)
-	state := func() (string, int32) {
+	r.freeze()
+	ctx := t.Context()
+	var id string
+	state := func(want string, wantQueued int32) {
 		t.Helper()
 		var s string
 		var n int32
-		if err := r.d.Owner.QueryRow(t.Context(), `SELECT state, queued_messages FROM grimm_session_connection WHERE session_id = $1`, sid).Scan(&s, &n); err != nil {
+		if err := r.d.Owner.QueryRow(ctx, `SELECT state, queued_messages FROM grimm_session_connection WHERE session_id = $1`, id).Scan(&s, &n); err != nil {
 			t.Fatal(err)
 		}
-		return s, n
+		if s != want || n != wantQueued {
+			t.Fatalf("connection = %s with %d queued; want %s with %d", s, n, want, wantQueued)
+		}
 	}
-	if s, n := state(); s != "ok" || n != 0 {
-		t.Fatalf("healthy session = %s, %d queued", s, n)
+	post := func(text string) {
+		t.Helper()
+		if _, err := r.s.Post(ctx, r.acct, id, text); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fail := func(c cmd, why string) {
+		t.Helper()
+		r.exec(`UPDATE commands SET status = 'failed', error = $2, finished_at = now() WHERE id = $1`, c.ID, why)
 	}
 
-	// The host loses its Paseo daemon; a message sent now waits in a queued command.
-	r.exec(`UPDATE hosts SET connected = false WHERE name = 'host-1'`)
-	if _, err := r.s.Post(t.Context(), r.acct, sid, "status?"); err != nil {
+	sid, err := r.s.CreateSession(ctx, r.acct, NewSession{Host: "host-1", Repo: "/w/app"})
+	if err != nil {
 		t.Fatal(err)
 	}
-	r.reconcile(sid)
-	if s, n := state(); s != "paseo_down" || n != 1 {
-		t.Fatalf("Paseo down = %s, %d queued; want paseo_down, 1", s, n)
-	}
+	id = sid
+	r.succeed(r.take("create_workspace"), `{"workspaceId":"ws-1"}`)
+	r.reconcile(id) // the manager pre-starts
+	prestart := r.take("create_agent")
+	state("ok", 0)
 
-	// The host's stream drops altogether.
-	r.exec(`UPDATE hosts SET stream_id = NULL WHERE name = 'host-1'`)
-	if s, _ := state(); s != "host_offline" {
-		t.Fatalf("host gone = %s, want host_offline", s)
-	}
+	// The human writes while the first start is in flight: an ordinary start, nothing to report.
+	post("Build the CSV tool")
+	state("ok", 1)
 
-	// Back, with the manager's agent being resumed.
-	r.exec(`UPDATE hosts SET stream_id = gen_random_uuid(), last_seen = now(), connected = true WHERE name = 'host-1'`)
-	r.exec(`UPDATE commands SET status = 'succeeded' WHERE kind = 'send_message'`)
-	r.exec(`UPDATE grimm_managers SET resume_command_id = gen_random_uuid() WHERE session_id = $1`, sid)
-	if s, n := state(); s != "reconnecting" || n != 0 {
-		t.Fatalf("resuming = %s, %d queued; want reconnecting, 0", s, n)
+	// The start fails on the host. The message waits out the backoff before the next start.
+	fail(prestart, "provider busy")
+	r.reconcile(id)
+	if got := r.one(`SELECT status FROM grimm_managers WHERE session_id = $1 ORDER BY epoch DESC LIMIT 1`, id); got != "failed" {
+		t.Fatalf("manager after a failed start = %v", got)
 	}
+	if n := len(r.commands()); n != 0 {
+		t.Fatalf("started again inside the backoff: %+v", r.commands())
+	}
+	state("restarting", 1)
 
-	// The manager failed to start and a message waits for the retry.
-	r.exec(`UPDATE grimm_managers SET resume_command_id = NULL, status = 'failed', error = 'provider busy', ended_at = $2 WHERE session_id = $1`, sid, r.clock())
-	r.later(time.Second)
-	r.exec(`INSERT INTO grimm_messages (session_id, account_id, channel, kind, sender, body, created_at) VALUES ($1, $2, 'thread', 'human', 'zach', 'still there?', now())`, sid, r.acct)
-	if s, n := state(); s != "retrying" || n != 1 {
-		t.Fatalf("start retry = %s, %d queued; want retrying, 1", s, n)
+	// A second message starts the manager again at once (Post skips the backoff); while that start
+	// is in flight, both messages wait in it.
+	post("Are you there?")
+	retry := r.take("create_agent")
+	if got := r.one(`SELECT status FROM grimm_managers WHERE session_id = $1 ORDER BY epoch DESC LIMIT 1`, id); got != "starting" {
+		t.Fatalf("manager after the second message = %v", got)
+	}
+	state("restarting", 2)
+
+	// It starts: nothing waits any more.
+	r.succeed(retry, `{"agentId":"mgr"}`)
+	r.reconcile(id)
+	r.setAgent("mgr", "idle")
+	r.reconcile(id)
+	state("ok", 0)
+
+	// A message goes out as send_message; Paseo drops and the send fails. The supervisor holds the
+	// retry until Paseo is back, and the message is still the human's queued one.
+	post("Status?")
+	send := r.take("send_message")
+	state("ok", 1)
+	r.exec(`UPDATE hosts SET connected = false WHERE name = 'host-1'`)
+	fail(send, "Paseo is not connected")
+	r.reconcile(id)
+	if n := len(r.commands()); n != 0 {
+		t.Fatalf("resent while Paseo is down: %+v", r.commands())
+	}
+	state("paseo_down", 1)
+
+	// Paseo is back: the failed send waits for the supervisor, then goes again.
+	r.exec(`UPDATE hosts SET connected = true WHERE name = 'host-1'`)
+	state("retrying", 1)
+	r.reconcile(id)
+	resend := r.take("send_message")
+	if resend.Args["text"] != "Status?" {
+		t.Fatalf("resent %+v", resend.Args)
+	}
+	state("retrying", 1)
+	r.succeed(resend, `{}`)
+	state("ok", 0)
+
+	// A message given up on is not queued: the thread already says it did not reach Grimm.
+	post("One more")
+	last := r.take("send_message")
+	r.exec(`UPDATE grimm_messages SET data = data || '{"delivery_attempts": 3}' WHERE body = 'One more'`)
+	fail(last, "agent busy")
+	r.reconcile(id)
+	state("ok", 0)
+	if got := r.one(`SELECT count(*) FROM grimm_messages WHERE session_id = $1 AND kind = 'notice' AND body LIKE 'That message did not reach Grimm%'`, id); got != int64(1) {
+		t.Fatalf("give-up notices = %v, want 1", got)
+	}
+	if maxHumanDeliveryRetries != 3 {
+		t.Fatalf("maxHumanDeliveryRetries = %d; grimm_session_connection counts a failed send as queued below 3 attempts", maxHumanDeliveryRetries)
 	}
 }

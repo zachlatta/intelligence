@@ -60,7 +60,8 @@ describe("now bar text", () => {
     expect(connectionText(conn("host_offline", 1), false)).toBe("Reconnecting to demo-host — your message is queued, no need to send again.");
     expect(connectionText(conn("paseo_down", 2), false)).toBe("Reconnecting to Paseo on demo-host — your messages are queued, no need to send again.");
     expect(connectionText(conn("paseo_down"), false)).toBe("Reconnecting to Paseo on demo-host — anything you send now is queued until it is back.");
-    expect(connectionText(conn("retrying", 1), false)).toContain("Grimm is retrying");
+    expect(connectionText(conn("restarting", 1), false)).toBe("Grimm failed to start and is starting again — your message is queued, no need to send again.");
+    expect(connectionText(conn("retrying", 1), false)).toBe("A message did not reach Grimm, resending it — your message is queued, no need to send again.");
     expect(connectionText(conn("reconnecting"), false)).toContain("Reconnecting to Grimm");
     expect(connectionText(conn("ok"), true)).toContain("Reconnecting to Intelligence");
   });

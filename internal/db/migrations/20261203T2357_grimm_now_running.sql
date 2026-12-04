@@ -87,11 +87,21 @@ WHERE s.link_status <> 'released'
 COMMENT ON VIEW grimm_now_running IS 'Per active Grimm session: its working workers and unfinished linked workflow runs (step, elapsed, display-safe ETA, queue or dependency wait), for the chat header''s Now running bar';
 
 -- Whether a message sent to an active Grimm session reaches its manager now, for the chat's
--- reconnect banner: host_offline (the host holds no stream to the server), paseo_down (the host is
--- up but not connected to its Paseo daemon), reconnecting (the manager's Paseo agent is being
--- resumed), retrying (a start or a delivery failed and Grimm is trying again), else ok.
--- queued_messages counts the human's messages that have not reached the manager yet (not sent, or
--- in a send_message the host has not run).
+-- reconnect banner, first match wins:
+--   host_offline  the host holds no stream to the server;
+--   paseo_down    the host is up but not connected to its Paseo daemon;
+--   reconnecting  the manager's Paseo agent is being resumed (refresh_agent in flight);
+--   restarting    the manager failed to start and Grimm is starting it again: a new start is in
+--                 flight after a failed one (a message starts one at once), or the latest start
+--                 failed and a message waits out the backoff for the next;
+--   retrying      a send_message to the manager failed and waits to be sent again (the supervisor
+--                 resends it, at most maxHumanDeliveryRetries times, once Paseo is connected), or
+--                 is being sent again;
+--   ok            otherwise.
+-- queued_messages counts the human's messages that have not reached the manager yet: not sent, in
+-- a command the host has not run (queued or sent), or in a send_message that failed and will be
+-- sent again (fewer than 3 attempts, grimm.maxHumanDeliveryRetries). One given up on
+-- (data.undelivered) is not queued: the thread says it did not reach Grimm.
 CREATE VIEW grimm_session_connection WITH (security_invoker = true) AS
 SELECT s.id AS session_id,
        s.account_id,
@@ -100,8 +110,9 @@ SELECT s.id AS session_id,
            WHEN h.name IS NULL OR NOT h.online THEN 'host_offline'
            WHEN NOT h.connected THEN 'paseo_down'
            WHEN m.status = 'live' AND m.resume_command_id IS NOT NULL THEN 'reconnecting'
-           WHEN m.status = 'failed' AND q.waiting > 0 THEN 'retrying'
-           WHEN q.retrying > 0 THEN 'retrying'
+           WHEN m.status IN ('pending', 'starting') AND prev.status = 'failed' THEN 'restarting'
+           WHEN m.status = 'failed' AND q.unsent > 0 THEN 'restarting'
+           WHEN q.redelivering > 0 THEN 'retrying'
            ELSE 'ok'
        END AS state,
        coalesce(h.availability, 'offline') AS host_availability,
@@ -110,17 +121,28 @@ SELECT s.id AS session_id,
 FROM grimm_sessions s
 LEFT JOIN host_status h ON h.name = s.host
 LEFT JOIN LATERAL (
-    SELECT gm.status, gm.resume_command_id FROM grimm_managers gm
+    SELECT gm.epoch, gm.status, gm.resume_command_id FROM grimm_managers gm
     WHERE gm.session_id = s.id ORDER BY gm.epoch DESC LIMIT 1
 ) m ON true
+LEFT JOIN LATERAL (
+    SELECT gm.status FROM grimm_managers gm
+    WHERE gm.session_id = s.id AND gm.epoch < m.epoch ORDER BY gm.epoch DESC LIMIT 1
+) prev ON true
 CROSS JOIN LATERAL (
-    SELECT count(*) FILTER (WHERE hm.delivered_at IS NULL
-                               OR EXISTS (SELECT 1 FROM commands c WHERE c.id = hm.command_id AND c.status IN ('queued', 'sent')))::int AS waiting,
-           count(*) FILTER (WHERE hm.delivered_at IS NULL
-                               AND coalesce((hm.data->>'delivery_attempts')::int, 0) > 0)::int AS retrying
-    FROM grimm_messages hm
-    WHERE hm.session_id = s.id AND hm.kind = 'human'
-      AND coalesce((hm.data->>'undelivered')::boolean, false) = false
+    SELECT count(*) FILTER (WHERE d.unsent OR d.in_flight OR d.awaiting_retry)::int AS waiting,
+           count(*) FILTER (WHERE d.unsent)::int AS unsent,
+           count(*) FILTER (WHERE d.awaiting_retry OR (d.attempts > 0 AND (d.unsent OR d.in_flight)))::int AS redelivering
+    FROM (
+        SELECT hm.delivered_at IS NULL AS unsent,
+               hm.delivered_at IS NOT NULL AND c.status IN ('queued', 'sent') AS in_flight,
+               hm.delivered_at IS NOT NULL AND c.kind = 'send_message' AND c.status IN ('failed', 'expired')
+                   AND coalesce((hm.data->>'delivery_attempts')::int, 0) < 3 AS awaiting_retry,
+               coalesce((hm.data->>'delivery_attempts')::int, 0) AS attempts
+        FROM grimm_messages hm
+        LEFT JOIN commands c ON c.id = hm.command_id
+        WHERE hm.session_id = s.id AND hm.kind = 'human'
+          AND coalesce((hm.data->>'undelivered')::boolean, false) = false
+    ) d
 ) q
 WHERE s.status = 'active';
-COMMENT ON VIEW grimm_session_connection IS 'Per active Grimm session: whether its host, Paseo and manager can take a message now (host_offline, paseo_down, reconnecting, retrying or ok) and how many of the human''s messages are queued, for the chat''s reconnect banner';
+COMMENT ON VIEW grimm_session_connection IS 'Per active Grimm session: whether its host, Paseo and manager can take a message now (host_offline, paseo_down, reconnecting, restarting, retrying or ok) and how many of the human''s messages are queued, for the chat''s reconnect banner';

@@ -5464,8 +5464,10 @@ ${d.text}`))
         return `Reconnecting to Paseo on ${host}` + tail;
       case "reconnecting":
         return "Reconnecting to Grimm" + tail;
+      case "restarting":
+        return "Grimm failed to start and is starting again" + tail;
       case "retrying":
-        return "Grimm is retrying after a hiccup" + tail;
+        return "A message did not reach Grimm, resending it" + tail;
       default:
         return "";
     }

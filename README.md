@@ -2286,9 +2286,12 @@ redeploy or a restart loses nothing.
   in the browser), and it hides when nothing runs and nothing needs the human. Above it a banner
   shows while a message cannot reach Grimm (`grimm_session_connection.state`): the host holds no
   stream (`host_offline`), its Paseo daemon is down (`paseo_down`), the manager's agent is being
-  resumed (`reconnecting`), or a start or delivery is being retried (`retrying`), saying the
-  human's message is queued (`queued_messages`: not sent yet, or in a `send_message` the host has
-  not run) so they do not send it again; the page's own stream dropping shows it too. Both arrive
+  resumed (`reconnecting`), the manager failed to start and is being started again, or waits out
+  the backoff before that with a message waiting (`restarting`), or a failed `send_message` waits
+  to be or is being sent again (`retrying`). It says the human's message is queued
+  (`queued_messages`: not sent yet, in a command the host has not run, or in a failed
+  `send_message` that will be sent again) so they do not send it again; the page's own stream
+  dropping shows it too. Both arrive
   as the stream's `now` event, sent when either view changes.
 - **Workflow map.** **Map** in the top bar (also in ⋯ and the Workflows panel) opens the workflow
   map (Workflows, above) over the session, with the account's unfinished count on the button
