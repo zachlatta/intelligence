@@ -101,7 +101,7 @@ func (p *AgentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.Copy(w, resp.Body)
 }
 
-// agentSock is a served socket.
+// agentSock is a socket the host serves until its sandbox is removed or the host client stops.
 type agentSock struct {
 	srv  *http.Server
 	path string
