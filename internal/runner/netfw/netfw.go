@@ -46,6 +46,28 @@ const (
 	reject       = "counter reject with icmpx admin-prohibited"
 )
 
+// DNSServer is the upstream resolver every run container is given (ContainerArgs): an address in
+// TEST-NET-1 (RFC 5737) that no policy may admit, so it is a sinkhole. Docker's embedded resolver
+// (127.0.0.11 in the container) still answers the names of containers on the run's network, and
+// forwards every other query to its upstream. With the host's resolvers as upstream (a loopback
+// stub such as systemd-resolved's), it forwards from the host's network namespace, where this
+// package's rules never see the query, so a run could resolve internet and tailnet names and carry
+// data out in them. With DNSServer as upstream, it forwards from the container's namespace, and the
+// run's chain rejects the query.
+var DNSServer = netip.AddrFrom4([4]byte{192, 0, 2, 1})
+
+// ContainerArgs are the docker run (or create) arguments that put a container on the run's network
+// under its DNS contract: the run network, DNSServer as the only upstream resolver, and no search
+// domains (the host's would name the tailnet). Every container on a run network, the run container
+// and its services, must be started with them.
+func ContainerArgs(runID string) ([]string, error) {
+	n, err := NamesFor(runID)
+	if err != nil {
+		return nil, err
+	}
+	return []string{"--network", n.Network, "--dns", DNSServer.String(), "--dns-search", "."}, nil
+}
+
 // DefaultGatewayPorts are the gateway's HTTPS (base-URL routes) and CONNECT proxy ports.
 var DefaultGatewayPorts = []uint16{8443, 3128}
 
@@ -80,6 +102,7 @@ var notAllowed = []netip.Prefix{
 	netip.PrefixFrom(netip.AddrFrom4([4]byte{100, 64, 0, 0}), 10), // CGNAT, the tailnet's range
 	netip.MustParsePrefix("127.0.0.0/8"),
 	netip.MustParsePrefix("169.254.0.0/16"), // link-local, the cloud metadata address
+	netip.MustParsePrefix("192.0.2.0/24"),   // TEST-NET-1, which holds DNSServer
 	netip.PrefixFrom(netip.AddrFrom4([4]byte{172, 16, 0, 0}), 12),
 	netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 0, 0}), 16),
 	netip.MustParsePrefix("224.0.0.0/3"), // multicast, reserved and broadcast
@@ -103,6 +126,8 @@ func (p Policy) Validate() error {
 			return fmt.Errorf("gateway %s: must be a single address", e.Prefix)
 		case a.Is4In6():
 			return fmt.Errorf("gateway %s: write an IPv4 address as IPv4", e.Prefix)
+		case a == DNSServer:
+			return fmt.Errorf("gateway %s: the DNS sinkhole", e.Prefix)
 		case a.IsUnspecified() || a.IsLoopback() || a.IsMulticast():
 			return fmt.Errorf("gateway %s: not an address a container can reach", e.Prefix)
 		}

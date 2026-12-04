@@ -825,7 +825,8 @@ will, and V1's `--network host` sandboxes are untouched.
   any nftables table is final, so the table only narrows what Docker and the host firewall allow.
   Each change is one `nft -f` transaction.
 - **Lifecycle.** `Create` writes the base rules, makes the network, writes the run's rules and only
-  then returns (attach containers after it); if the rules fail, the network it made is removed.
+  then returns (attach containers after it, with `ContainerArgs`); if the rules fail, the network
+  it made is removed.
   `Remove` deletes the network first: while a container is attached Docker refuses and the rules
   stay; then it removes the run's rules, whether or not they were there. `Reconcile` (for host
   start, since nftables rules do not survive a reboot and Docker networks do) rewrites every labelled
@@ -838,11 +839,21 @@ will, and V1's `--network host` sandboxes are untouched.
   containers: the gateway (played by a public endpoint, `INTELLIGENCE_NETFW_TEST_GATEWAY`, default
   `one.one.one.one:80`) and the run's own service answer; the gateway's other ports, another
   internet address, the metadata address, a host listener and a sibling run's service do not; a
-  `--network host` container keeps its egress; a `br-ir*` bridge without rules has none; and after
-  `Remove` neither network nor rules remain. It skips without Docker egress to the stand-in.
-- **Not covered yet.** DNS: Docker's embedded resolver answers inside the container and forwards
-  from the host, so name lookups still work (and could carry data out); the runner's containers are
-  meant to resolve only through the gateway, which is left to the container lifecycle (T2.3).
+  `--network host` container keeps its egress; a `br-ir*` bridge without rules has none; under
+  `ContainerArgs` the run's service resolves by name while an internet name, a sibling run's service
+  and the host's own name under each of its search domains (its tailnet name, on a tailnet host,
+  found at run time and never printed) do not; and after `Remove` neither network nor rules remain. It skips without Docker egress to the stand-in.
+- **DNS.** Every container on a run network (the run container and its services) must be started
+  with `netfw.ContainerArgs(runID)`: `--network ir-<id> --dns 192.0.2.1 --dns-search .`. Docker's
+  embedded resolver (`127.0.0.11`) still answers the names of containers on the run's network, so
+  services resolve by name, and forwards everything else to its upstream. With the host's resolvers
+  as upstream (a loopback stub such as systemd-resolved's `127.0.0.53`) it forwards from the host's
+  network namespace, where the run's rules never see the query, so a run could resolve internet and
+  tailnet names and carry data out in them. `192.0.2.1` (`netfw.DNSServer`, in TEST-NET-1) makes it
+  forward from the container's namespace instead, where the run's chain rejects the query; no
+  policy may admit TEST-NET-1 or make the sinkhole a gateway. `--dns-search .` drops the host's
+  search domains, which name the tailnet. Containers reach the gateway by address (or an
+  `/etc/hosts` entry), and proxied clients send hostnames for the gateway to resolve.
 
 ### Hosts that come and go
 

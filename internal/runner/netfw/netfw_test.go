@@ -544,3 +544,30 @@ func TestProbeReportsWhatIsMissing(t *testing.T) {
 		t.Fatalf("Probe = %+v", ok)
 	}
 }
+
+func TestContainerArgsJoinTheRunNetworkWithDNSSinkholed(t *testing.T) {
+	got, err := ContainerArgs(testRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"--network", "ir-0f1e2d3c4b5a", "--dns", "192.0.2.1", "--dns-search", "."}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ContainerArgs = %v, want %v", got, want)
+	}
+	if _, err := ContainerArgs("nope"); err == nil {
+		t.Fatal("ContainerArgs accepted a bad run id")
+	}
+}
+
+func TestPolicyNeverAdmitsTheDNSSinkhole(t *testing.T) {
+	for name, p := range map[string]Policy{
+		"allow the sinkhole":        {Allow: []Endpoint{{Prefix: netip.PrefixFrom(DNSServer, 32), Ports: []uint16{53}}}},
+		"allow its /24":             {Allow: []Endpoint{{Prefix: netip.MustParsePrefix("192.0.2.0/24"), Ports: []uint16{443}}}},
+		"allow a range covering it": {Allow: []Endpoint{{Prefix: netip.MustParsePrefix("192.0.0.0/22"), Ports: []uint16{443}}}},
+		"gateway on the sinkhole":   GatewayPolicy(DNSServer),
+	} {
+		if err := p.Validate(); err == nil {
+			t.Errorf("%s: Validate accepted %+v", name, p)
+		}
+	}
+}

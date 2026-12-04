@@ -55,12 +55,20 @@ func TestIsolationOnThisHost(t *testing.T) {
 	port := mustPort(t, gwPort)
 	policy := Policy{Gateway: []Endpoint{{Prefix: netip.PrefixFrom(gwAddr, 32), Ports: []uint16{port}}}}
 
-	probe := func(network, host string, port uint16) bool {
+	// on is a network to start a container on; a run network's comes from ContainerArgs
+	on := func(network string) []string { return []string{"--network", network} }
+	probe := func(netArgs []string, host string, port uint16) bool {
 		t.Helper()
-		args := []string{"run", "--rm", "--network", network, image, "nc", "-z", "-w", "3", host, strconv.Itoa(int(port))}
+		args := append(append([]string{"run", "--rm"}, netArgs...), image, "nc", "-z", "-w", "3", host, strconv.Itoa(int(port)))
 		return exec.CommandContext(ctx, "docker", args...).Run() == nil
 	}
-	if !probe("bridge", gwAddr.String(), port) {
+	resolves := func(netArgs []string, name string) bool {
+		t.Helper()
+		args := append(append([]string{"run", "--rm"}, netArgs...), image, "nslookup", name)
+		out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput()
+		return err == nil && strings.Contains(string(out), "Name:")
+	}
+	if !probe(on("bridge"), gwAddr.String(), port) {
 		t.Skipf("Docker's default bridge cannot reach %s:%d, so the gateway check would prove nothing", gwAddr, port)
 	}
 
@@ -96,10 +104,18 @@ func TestIsolationOnThisHost(t *testing.T) {
 	if _, err := m.Create(ctx, runB, policy); err != nil {
 		t.Fatal(err)
 	}
-	service := func(network, name string) string {
+	argsA, err := ContainerArgs(runA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	argsB, err := ContainerArgs(runB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := func(netArgs []string, name string) string {
 		t.Helper()
-		out, err := exec.CommandContext(ctx, "docker", "run", "-d", "--name", name, "--network", network,
-			image, "nc", "-lk", "-p", "5432", "-e", "true").CombinedOutput()
+		args := append(append([]string{"run", "-d", "--name", name}, netArgs...), image, "nc", "-lk", "-p", "5432", "-e", "true")
+		out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput()
 		if err != nil {
 			t.Fatalf("start %s: %v: %s", name, err, out)
 		}
@@ -111,8 +127,8 @@ func TestIsolationOnThisHost(t *testing.T) {
 		return strings.TrimSpace(string(ip))
 	}
 	svcA := "netfw-test-svc-" + nA.Short
-	service(netA.Name, svcA)
-	sibling := service(nB.Network, "netfw-test-svc-"+nB.Short)
+	service(argsA, svcA)
+	sibling := service(argsB, "netfw-test-svc-"+nB.Short)
 
 	host, err := net.Listen("tcp", ":0")
 	if err != nil {
@@ -154,17 +170,46 @@ func TestIsolationOnThisHost(t *testing.T) {
 		}{"a host service on its LAN address", src.String(), hostPort, false})
 	}
 	for _, c := range cases {
-		if got := probe(netA.Name, c.host, c.port); got != c.reach {
+		if got := probe(argsA, c.host, c.port); got != c.reach {
 			t.Errorf("from run A, %s (%s:%d): reached = %v, want %v", c.name, c.host, c.port, got, c.reach)
 		}
 	}
 	// the controls: off the run networks, the same endpoints answer, so the fence is what refused
-	if !probe("bridge", gwAddr.String(), 443) || !probe("bridge", other.String(), port) {
+	if !probe(on("bridge"), gwAddr.String(), 443) || !probe(on("bridge"), other.String(), port) {
 		t.Logf("a control endpoint did not answer from the default bridge; those refusals prove less")
 	}
 	// V1's --network host sandboxes and the default bridge are untouched
-	if !probe("host", gwAddr.String(), 443) {
+	if !probe(on("host"), gwAddr.String(), 443) {
 		t.Errorf("a --network host container lost egress")
+	}
+
+	// DNS: under ContainerArgs, the run's own containers resolve by name and nothing else does
+	if !resolves(argsA, svcA) {
+		t.Errorf("from run A, the run's own service does not resolve by name")
+	}
+	if resolves(argsA, "netfw-test-svc-"+nB.Short) {
+		t.Errorf("from run A, a sibling run's service resolves")
+	}
+	external := envOr("INTELLIGENCE_NETFW_TEST_OTHER", "example.com")
+	if !resolves(on("bridge"), external) {
+		t.Logf("the default bridge cannot resolve %s; the DNS refusal below proves less", external)
+	}
+	if resolves(argsA, external) {
+		t.Errorf("from run A, %s resolves: DNS leaves the run", external)
+	}
+	if resolves(on(netA.Name), external) {
+		t.Logf("without ContainerArgs' resolver, a run container resolves %s: the leak ContainerArgs closes", external)
+	}
+	// the host's own name under each of its search domains (on a tailnet host, its tailnet name),
+	// found at run time and never printed
+	names := hostNames(t)
+	for i, name := range names {
+		if resolves(argsA, name) {
+			t.Errorf("from run A, the host's name under search domain #%d resolves", i)
+		}
+	}
+	if len(names) == 0 {
+		t.Logf("this host's name resolves under none of its search domains; no tailnet lookup to refuse")
 	}
 
 	// a run bridge without rules (its rules lost, or not yet written) has no egress at all
@@ -173,7 +218,7 @@ func TestIsolationOnThisHost(t *testing.T) {
 	if out, err := exec.CommandContext(ctx, "docker", "network", "create", "-o", bridgeNameOption+"="+bare, bareNet).CombinedOutput(); err != nil {
 		t.Fatalf("create unfenced network: %v: %s", err, out)
 	}
-	if probe(bareNet, gwAddr.String(), port) {
+	if probe(on(bareNet), gwAddr.String(), port) {
 		t.Errorf("a br-ir bridge with no run rules reached the internet")
 	}
 	_ = exec.Command("docker", "network", "rm", bareNet).Run()
@@ -250,6 +295,35 @@ func mustOutput(ctx context.Context, t *testing.T, name string, args ...string) 
 		t.Fatalf("%s %v: %v", name, args, err)
 	}
 	return string(out)
+}
+
+// hostNames are the host's short name joined to each search domain in /etc/resolv.conf, keeping
+// those the host itself resolves.
+func hostNames(t *testing.T) []string {
+	t.Helper()
+	h, err := os.Hostname()
+	if err != nil {
+		return nil
+	}
+	short, _, _ := strings.Cut(h, ".")
+	conf, err := os.ReadFile("/etc/resolv.conf")
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for _, line := range strings.Split(string(conf), "\n") {
+		f := strings.Fields(line)
+		if len(f) == 0 || (f[0] != "search" && f[0] != "domain") {
+			continue
+		}
+		for _, d := range f[1:] {
+			name := short + "." + strings.TrimSuffix(d, ".")
+			if _, err := net.LookupHost(name); err == nil {
+				names = append(names, name)
+			}
+		}
+	}
+	return names
 }
 
 // hostSource is the address this host sends from on its default route (a LAN or cloud address).
