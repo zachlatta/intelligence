@@ -801,6 +801,49 @@ each CLI behaves behind it.
   `intelligence_not_configured` when the broker has no engine for it yet); git gets plain text and,
   with no token, a Basic challenge.
 
+### Run network isolation (V2)
+
+`internal/runner/netfw` gives each V2 run its own Docker bridge network and fences it with host
+nftables, so a run container (and the services that share its network) reaches the gateway and
+nothing else: not the host's own ports, the LAN, the tailnet, the cloud metadata address, another
+run's network or the internet directly. Nothing calls it yet: the run container lifecycle (T2.3)
+will, and V1's `--network host` sandboxes are untouched.
+
+- **Names.** Run `<id>` gets network `ir-<first 12 hex digits>` on bridge interface
+  `br-ir<first 10>`, labelled `intelligence.managed`, `intelligence.run` and
+  `intelligence.netfw.policy` (the policy as JSON). The `br-` prefix matters: the devbox image's
+  `DOCKER-USER` chain lets new connections out only from `docker0`, `br-*` and `tailscale0`.
+- **Policy.** Gateway endpoints (single addresses, default ports 8443 and 3128, anywhere: the
+  tailnet, or the host itself in host gateway mode) and an optional bypass list of public endpoints
+  (private, CGNAT, loopback, link-local, multicast and ULA ranges are refused). TCP only, matched on
+  the connection's original destination, so a port published on the host counts as its address.
+- **Rules.** One table, `inet intelligence_runner`. Its `forward` and `input` base chains look the
+  input interface up in a verdict map and jump to the run's chain, which accepts traffic between the
+  run's own containers and TCP to its endpoints (the host only for gateway endpoints) and rejects
+  the rest (`admin-prohibited`, so a client fails at once). Any `br-ir*` bridge with no entry is
+  rejected, so a run network whose rules are missing has no egress rather than all of it. A drop in
+  any nftables table is final, so the table only narrows what Docker and the host firewall allow.
+  Each change is one `nft -f` transaction.
+- **Lifecycle.** `Create` writes the base rules, makes the network, writes the run's rules and only
+  then returns (attach containers after it); if the rules fail, the network it made is removed.
+  `Remove` deletes the network first: while a container is attached Docker refuses and the rules
+  stay; then it removes the run's rules, whether or not they were there. `Reconcile` (for host
+  start, since nftables rules do not survive a reboot and Docker networks do) rewrites every labelled
+  network's rules from its label and removes rules whose network is gone. `Probe` checks Docker
+  and runs the base rules through `nft -c`.
+- **Privilege.** nft needs `CAP_NET_ADMIN`; `Manager.NFT` is the command with any prefix that
+  grants it (`["sudo", "-n", "nft"]` on a host whose client runs as a user).
+- **Acceptance test.** `INTELLIGENCE_NETFW_TEST=1 INTELLIGENCE_NETFW_NFT="sudo -n nft" go test -run
+  Isolation -v ./internal/runner/netfw` fences real networks on the host and probes from `alpine:3`
+  containers: the gateway (played by a public endpoint, `INTELLIGENCE_NETFW_TEST_GATEWAY`, default
+  `one.one.one.one:80`) and the run's own service answer; the gateway's other ports, another
+  internet address, the metadata address, a host listener and a sibling run's service do not; a
+  `--network host` container keeps its egress; a `br-ir*` bridge without rules has none; and after
+  `Remove` neither network nor rules remain. It skips without Docker egress to the stand-in.
+- **Not covered yet.** DNS: Docker's embedded resolver answers inside the container and forwards
+  from the host, so name lookups still work (and could carry data out); the runner's containers are
+  meant to resolve only through the gateway, which is left to the container lifecycle (T2.3).
+
 ### Hosts that come and go
 
 A laptop sleeps, closes its lid and leaves the network. Mark such a host as one that comes and
