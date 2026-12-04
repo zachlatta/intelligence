@@ -7,12 +7,15 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/gatewayauth"
 )
 
 // start runs the gateway on loopback ephemeral ports and returns its addresses and its result.
@@ -270,5 +273,80 @@ func TestParseFlags(t *testing.T) {
 	env["INTELLIGENCE_GATEWAY_DRAIN_TIMEOUT"] = "never"
 	if _, err := ParseConfig(nil, getenv, &stderr); err == nil {
 		t.Error("ParseConfig accepted a bad INTELLIGENCE_GATEWAY_DRAIN_TIMEOUT")
+	}
+	delete(env, "INTELLIGENCE_GATEWAY_DRAIN_TIMEOUT")
+}
+
+func TestParseConnectDenyList(t *testing.T) {
+	t.Parallel()
+	env := map[string]string{"INTELLIGENCE_GATEWAY_CONNECT_DENY": "blocked.example.com,198.51.100.0/24"}
+	getenv := func(k string) string { return env[k] }
+	var stderr bytes.Buffer
+	c, err := ParseConfig(nil, getenv, &stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.ConnectDeny.DeniesHost("x.blocked.example.com") || !c.ConnectDeny.DeniesAddr(netip.MustParseAddr("198.51.100.4")) {
+		t.Errorf("deny list from env: %v", c.ConnectDeny)
+	}
+	c, err = ParseConfig([]string{"-connect-deny", "other.example.com"}, getenv, &stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ConnectDeny.DeniesHost("blocked.example.com") || !c.ConnectDeny.DeniesHost("other.example.com") {
+		t.Errorf("a flag wins over its env variable: %v", c.ConnectDeny)
+	}
+	if _, err := ParseConfig([]string{"-connect-deny", "not a host"}, getenv, &stderr); err == nil {
+		t.Error("ParseConfig accepted a bad deny list")
+	}
+	if c, _ := ParseConfig(nil, func(string) string { return "" }, &stderr); !c.ConnectDeny.Empty() {
+		t.Errorf("default deny list %v, want empty", c.ConnectDeny)
+	}
+}
+
+// With a CONNECT proxy configured, the proxy port serves it, and a stop drains its tunnels too.
+func TestServeRunsTheConnectProxyAndDrainsIt(t *testing.T) {
+	t.Parallel()
+	h := &connectHarness{dns: newFakeDNS("example.com"), whois: &fakeWhoIs{host: "host-a"}, token: newGatewayToken(t)}
+	verifier := &fakeVerifier{grants: map[string]gatewayauth.Grant{h.token: {AccountID: 1, Host: "host-a"}}}
+	cp := &ConnectProxy{Verifier: verifier, WhoIs: h.whois, Resolve: h.dns.resolve, AllowPrivate: true, Logf: t.Logf}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, proxyAddr, done := start(t, ctx, Config{DrainTimeout: 200 * time.Millisecond, Connect: cp})
+	h.addr = proxyAddr
+	if resp, _, _ := h.connect(t, "example.com:443", ""); resp.StatusCode != http.StatusProxyAuthRequired {
+		t.Fatalf("unauthenticated CONNECT: %d, want 407", resp.StatusCode)
+	}
+	// A tunnel that keeps sending outlasts the drain timeout and is cut.
+	up, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = up.Close() }()
+	go func() {
+		c, err := up.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		for {
+			if _, err := c.Write([]byte("x")); err != nil {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+	_, port, _ := net.SplitHostPort(up.Addr().String())
+	if resp, _, _ := h.connect(t, "example.com:"+port, basic("run", h.token)); resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT: %d", resp.StatusCode)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrDrainTimeout) {
+			t.Fatalf("Serve: %v, want ErrDrainTimeout for the tunnel it cut", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve outlived its drain timeout")
 	}
 }
