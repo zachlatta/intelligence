@@ -3649,7 +3649,7 @@ origin (another site's request is refused with 403), and those with a body must 
 - `POST /api/workflow-runs/{id}/cancel` with `{}`: ends the run and
   stops its orchestrator (204).
 - `POST /api/workflow-runs/{id}/moves` with `{"move", "directory", "step", "summary", "why",
-  "note", "deliverable", "into", "secrets"}` and `Authorization: Bearer <the run's host's key>`: `intelligence workflow`. Answers
+  "note", "deliverable", "into", "secrets", "blockedBy"}` and `Authorization: Bearer <the run's host's key>`: `intelligence workflow`. Answers
   `{"message"}`, what the agent reads next; 400 or 409 (with the reason as the message) for a move
   that cannot be made, 404 for a run not on that host.
 - `GET /workflows/email`: the mailbox (connect, the account holder's own addresses, disconnect) and
