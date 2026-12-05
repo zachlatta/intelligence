@@ -347,6 +347,12 @@
     <p class="hint">Automatic uses Immediate for email and voice memos, Normal otherwise. Immediate starts ahead of waiting runs, even when the host is busy. It can increase host load. Startup retries still wait for a ready host. Save to apply to future runs.</p>
     <label style="display:flex;align-items:center;gap:.45rem;margin-top:.7rem;font-weight:500"><input type="checkbox" id="runtime-v2-toggle"${isV2(d) ? " checked" : ""}> Run in a V2 container (runtime v2)</label>
     <p class="hint">Each run gets its own container on a container host of the pool, from the published runtime image, and its project finder, orchestrator and sub-agents all run in it, with model calls through the Agent API gateway. The host below pins it; leave it empty for any container host. The server must have WORKFLOW_CONTAINER_RUNTIME on. Off: runs use the host's Paseo (V1).</p>
+    ${isV2(d) ? `<label>Sign-off</label><select data-d="signoff">${opts([
+        ["", "Risk — Zach signs off only risky changes"],
+        ["none", "None — approve every sign-off step"],
+        ["always", "Always — Zach signs off every run"]
+      ], d.signoff || "")}</select>
+    <p class="hint">At a sign-off step, Risk reads the run's change: migrations, auth, session or crypto code, deploy config, dependencies, CI, AGENTS.md and files that decide what a public repository shows need Zach, as does anything the content check finds risky; the rest is approved automatically and the run goes on. A run waiting for Zach holds no room, and he gets one digest of them at most every 2 hours. A step's Require explicit browser sign-off approval always needs him.</p>` : ""}
     <label>Runs on</label><select data-d="host">${d.host || isV2(d) ? "" : `<option value="" selected disabled>Pick a host</option>`}${opts(hostOpts, d.host || "")}</select>
     <p class="hint">${isV2(d) ? "A V2 run's container goes on this host, or on any container host of the pool when none is picked." : "Every run of this workflow happens on this host: its project is found among the host's repositories, and its worktree and agents are made there."}</p>
     ${d.apiTrigger || apiKeys.length > 0 ? apiKeysPanel(!!d.apiTrigger) : ""}`);
@@ -471,8 +477,10 @@ Otherwise write Zach a note in Markdown with …, ask him, and do what his reply
     toggle.onchange = () => {
       if (toggle.checked)
         def().runtime = "v2";
-      else
+      else {
         delete def().runtime;
+        delete def().signoff;
+      }
       markDirty(true);
     };
   }

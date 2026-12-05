@@ -20,6 +20,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/paseo"
 	"github.com/zachlatta/intelligence/internal/runner/netfw"
+	"github.com/zachlatta/intelligence/internal/signoff"
 )
 
 // Network makes and removes a run's fenced network (netfw.Manager).
@@ -92,6 +93,8 @@ type CheckpointResult struct {
 	CheckpointID string `json:"checkpointId,omitempty"` // "" when there was nothing to keep
 	Head         string `json:"head"`
 	Files        int    `json:"files"`
+	// Change is the run's change against its base when taken, for a V2 sign-off (Meta.Change).
+	Change *signoff.Diff `json:"change,omitempty"`
 }
 
 // RemoveResult says whether the last checkpoint was kept: removal goes on when it fails.
@@ -630,7 +633,7 @@ func (m *Manager) uploadCheckpoint(ctx context.Context, r *run, dir, reason stri
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 	if meta.Bundle == nil && meta.Diff == nil {
-		return CheckpointResult{Head: meta.Head}, nil
+		return CheckpointResult{Head: meta.Head, Change: meta.Change}, nil
 	}
 	rec, err := m.api.createCheckpoint(ctx, r.st.RunID, r.st.Root, r.st.Container, reason, step, meta)
 	if err != nil {
@@ -648,7 +651,7 @@ func (m *Manager) uploadCheckpoint(ctx context.Context, r *run, dir, reason stri
 	if err := m.api.completeCheckpoint(ctx, r.st.RunID, r.st.Root, r.st.Container, rec.CheckpointID); err != nil {
 		return CheckpointResult{}, err
 	}
-	return CheckpointResult{CheckpointID: rec.CheckpointID, Head: meta.Head, Files: len(rec.Files)}, nil
+	return CheckpointResult{CheckpointID: rec.CheckpointID, Head: meta.Head, Files: len(rec.Files), Change: meta.Change}, nil
 }
 
 func lastLines(s string, n int) string {

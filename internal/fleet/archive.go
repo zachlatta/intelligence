@@ -25,7 +25,7 @@ func (e *ActiveRunsError) Error() string {
 }
 
 // activeRunStatuses are the workflow_runs statuses a host is still needed for.
-const activeRunStatuses = `('queued','finding_project','starting','running','waiting','stalled')`
+const activeRunStatuses = `('queued','finding_project','starting','running','waiting','parked_signoff','stalled')`
 
 // SetArchived archives host at at, or brings it back (archived false). An archived host
 // (hosts.archived_at, host_status.availability = 'archived') keeps its key and all it reported,

@@ -369,7 +369,7 @@ func runSummaryFromRow(r runRow) apiRunSummary {
 		UpdatedAt:         r.UpdatedAt.UTC(),
 		FinishedAt:        r.FinishedAt,
 	}
-	if r.Step >= 0 && r.Step < len(r.Steps) && (r.Status == workflow.Running || r.Status == workflow.Waiting || r.Status == workflow.Stalled) {
+	if r.Step >= 0 && r.Step < len(r.Steps) && (r.Status == workflow.Running || r.Status == workflow.Waiting || r.Status == workflow.ParkedSignoff || r.Status == workflow.Stalled) {
 		s.CurrentStepID = r.Steps[r.Step].ID
 		s.CurrentStepTitle = r.Steps[r.Step].Title
 	}
@@ -523,11 +523,12 @@ func parseAPIStatusFilter(raw string) ([]string, error) {
 		workflow.StartingOrchestrator: {workflow.StartingOrchestrator},
 		workflow.Running:              {workflow.Running},
 		workflow.Waiting:              {workflow.Waiting},
+		workflow.ParkedSignoff:        {workflow.ParkedSignoff},
 		workflow.Stalled:              {workflow.Stalled},
 		workflow.Succeeded:            {workflow.Succeeded},
 		workflow.Failed:               {workflow.Failed},
 		workflow.Canceled:             {workflow.Canceled},
-		"active":                      {workflow.WaitingDependency, workflow.DependencyBlocked, workflow.Queued, workflow.FindingProject, workflow.StartingOrchestrator, workflow.Running, workflow.Waiting, workflow.Stalled},
+		"active":                      {workflow.WaitingDependency, workflow.DependencyBlocked, workflow.Queued, workflow.FindingProject, workflow.StartingOrchestrator, workflow.Running, workflow.Waiting, workflow.ParkedSignoff, workflow.Stalled},
 		"completed":                   {workflow.Succeeded},
 	}
 	seen := map[string]bool{}

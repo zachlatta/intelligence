@@ -32,6 +32,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/signoff"
 )
 
 // Paths and names inside a run container.
@@ -100,6 +102,9 @@ type Meta struct {
 	BaseCommit string `json:"base_commit"` // origin/<base> when written: the bundle's prerequisite
 	Bundle     *File  `json:"bundle,omitempty"`
 	Diff       *File  `json:"diff,omitempty"`
+	// Change is what the run would land against BaseCommit (its commits and uncommitted work), as
+	// a V2 sign-off classifies it; nil when there is no base commit to compare with.
+	Change *signoff.Diff `json:"change,omitempty"`
 }
 
 // File is one checkpoint file's size and SHA-256.
@@ -552,6 +557,9 @@ func WriteCheckpoint(ctx context.Context, env []string, repo, base, out string) 
 		return m, err
 	}
 	diff, err := gitBytes(ctx, ienv, repo, "diff", "--cached", "--binary", "--no-color", "--no-ext-diff", "HEAD")
+	if err == nil && m.BaseCommit != "" {
+		m.Change, err = readChange(ctx, ienv, repo, m.BaseCommit)
+	}
 	_ = os.Remove(idx)
 	if err != nil {
 		return m, err
@@ -570,6 +578,80 @@ func WriteCheckpoint(ctx context.Context, env []string, repo, base, out string) 
 		return m, err
 	}
 	return m, writeFileAtomic(filepath.Join(out, MetaName), b, 0o600)
+}
+
+// readChange reads the change from base to the index env names (the checkout's commits and its
+// uncommitted work): each changed file, with renames found, and the added lines, within
+// signoff's limits.
+func readChange(ctx context.Context, env []string, repo, base string) (*signoff.Diff, error) {
+	d := &signoff.Diff{Files: []signoff.File{}}
+	status, err := gitBytes(ctx, env, repo, "diff", "--cached", "-z", "-M", "--name-status", "--no-ext-diff", base)
+	if err != nil {
+		return nil, err
+	}
+	byPath := map[string]int{}
+	for f := strings.Split(strings.TrimSuffix(string(status), "\x00"), "\x00"); len(f) >= 2; {
+		file := signoff.File{Status: f[0][:1], Path: f[1]}
+		f = f[2:]
+		if (file.Status == "R" || file.Status == "C") && len(f) >= 1 {
+			file.OldPath, file.Path, f = file.Path, f[0], f[1:]
+		}
+		if len(d.Files) == signoff.MaxFiles {
+			d.Truncated = true
+			break
+		}
+		byPath[file.Path] = len(d.Files)
+		d.Files = append(d.Files, file)
+	}
+	numstat, err := gitBytes(ctx, env, repo, "diff", "--cached", "-z", "-M", "--numstat", "--no-ext-diff", base)
+	if err != nil {
+		return nil, err
+	}
+	for rest := string(numstat); rest != ""; {
+		var rec string
+		rec, rest, _ = strings.Cut(rest, "\x00")
+		counts := strings.SplitN(rec, "\t", 3)
+		if len(counts) != 3 {
+			continue
+		}
+		name := counts[2]
+		if name == "" { // a rename: its old path, then its new one
+			_, rest, _ = strings.Cut(rest, "\x00")
+			name, rest, _ = strings.Cut(rest, "\x00")
+		}
+		i, ok := byPath[name]
+		if !ok {
+			continue
+		}
+		if counts[0] == "-" {
+			d.Files[i].Binary = true
+			continue
+		}
+		_, _ = fmt.Sscan(counts[0], &d.Files[i].Added)
+		_, _ = fmt.Sscan(counts[1], &d.Files[i].Deleted)
+	}
+	patch, err := gitBytes(ctx, env, repo, "diff", "--cached", "-M", "-U0", "--no-color", "--no-ext-diff", base)
+	if err != nil {
+		return nil, err
+	}
+	var added strings.Builder
+	for line := range strings.SplitSeq(string(patch), "\n") {
+		keep := strings.HasPrefix(line, "+")
+		if strings.HasPrefix(line, "+++ ") && strings.HasSuffix(line, "/dev/null") {
+			keep = false
+		}
+		if !keep {
+			continue
+		}
+		if added.Len()+len(line)+1 > signoff.MaxAddedBytes {
+			d.Truncated = true
+			break
+		}
+		added.WriteString(line)
+		added.WriteByte('\n')
+	}
+	d.Added = added.String()
+	return d, nil
 }
 
 func gitBytes(ctx context.Context, env []string, dir string, args ...string) ([]byte, error) {

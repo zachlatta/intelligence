@@ -263,7 +263,7 @@ func (r *Registry) AccountPrivate(ctx context.Context, host string) (*hostclient
 		SELECT kind, id FROM (
 			SELECT 'run' AS kind, w.id::text AS id, w.created_at FROM workflow_runs w, me
 			WHERE w.account_id = me.account_id
-			  AND (w.created_at > now() - $2::interval OR w.status IN ('queued', 'finding_project', 'starting', 'running', 'waiting', 'stalled'))
+			  AND (w.created_at > now() - $2::interval OR w.status IN ('queued', 'finding_project', 'starting', 'running', 'waiting', 'parked_signoff', 'stalled'))
 			UNION ALL
 			SELECT 'proposal', p.id::text, p.created_at FROM workflow_proposals p, me
 			WHERE p.account_id = me.account_id AND p.created_at > now() - $2::interval

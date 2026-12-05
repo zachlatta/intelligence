@@ -651,7 +651,7 @@ func (r runRow) Where() string {
 		return "finding the project"
 	case workflow.StartingOrchestrator:
 		return "starting the orchestrator"
-	case workflow.Running, workflow.Waiting, workflow.Stalled:
+	case workflow.Running, workflow.Waiting, workflow.ParkedSignoff, workflow.Stalled:
 		if r.Step < len(r.Steps) {
 			return r.Steps[r.Step].Title
 		}
@@ -710,6 +710,8 @@ func (r runRow) StatusLabel() string {
 		return "Stalled"
 	case workflow.Waiting:
 		return "needs you"
+	case workflow.ParkedSignoff:
+		return "needs your sign-off"
 	}
 	return r.Status
 }
@@ -766,7 +768,7 @@ func (r runRow) StatusClass() string {
 	switch r.Status {
 	case workflow.FindingProject, workflow.StartingOrchestrator, workflow.Running:
 		return "st-running"
-	case workflow.Waiting:
+	case workflow.Waiting, workflow.ParkedSignoff:
 		return "st-needs"
 	case workflow.Queued, workflow.WaitingDependency:
 		return "st-queued"
@@ -867,13 +869,13 @@ func stepViews(r runRow, events []runEvent, visits []stepVisit, now time.Time) [
 			v.State, v.Label = "failed", "failed"
 		}
 	}
-	if (r.Status == workflow.Running || r.Status == workflow.Waiting || r.Status == workflow.Stalled) && r.Step >= 0 && r.Step < len(out) {
+	if (r.Status == workflow.Running || r.Status == workflow.Waiting || r.Status == workflow.ParkedSignoff || r.Status == workflow.Stalled) && r.Step >= 0 && r.Step < len(out) {
 		v := &out[r.Step]
 		v.State, v.Label = "running", "running"
 		if r.Status == workflow.Stalled {
 			v.State, v.Label = "stalled", "stalled"
 		}
-		if r.Status == workflow.Waiting {
+		if r.Status == workflow.Waiting || r.Status == workflow.ParkedSignoff {
 			v.State, v.Label = "asking", "asking you"
 		}
 	}
@@ -1046,7 +1048,7 @@ func runStatusTabs(selected string) []runStatusTab {
 		{Key: "waiting_dependency", Label: "Waiting on dep", Statuses: []string{workflow.WaitingDependency}},
 		{Key: "dependency_blocked", Label: "Blocked", Statuses: []string{workflow.DependencyBlocked}},
 		{Key: "queued", Label: "Queued", Statuses: []string{workflow.Queued}},
-		{Key: "waiting", Label: "Needs you", Statuses: []string{workflow.Waiting}},
+		{Key: "waiting", Label: "Needs you", Statuses: []string{workflow.Waiting, workflow.ParkedSignoff}},
 		{Key: "stalled", Label: "Stalled", Statuses: []string{workflow.Stalled}},
 		{Key: "completed", Label: "Completed", Statuses: []string{workflow.Succeeded}},
 		{Key: "failed", Label: "Failed", Statuses: []string{workflow.Failed}},
@@ -1497,6 +1499,12 @@ func (e runEvent) Line() string {
 		return "Zach replied: " + e.Text
 	case "signoff_approved":
 		return "Zach explicitly approved sign-off: " + e.Text
+	case "signoff_review":
+		return "Sign-off policy: " + e.Text
+	case "signoff_required":
+		return "Sign-off needs Zach: " + e.Text
+	case "signoff_auto":
+		return "Sign-off approved automatically: " + e.Text
 	case "input":
 		if e.GrimmSessionID != "" {
 			return "Grimm (" + short(e.GrimmSessionID) + ") sent input: " + e.Text

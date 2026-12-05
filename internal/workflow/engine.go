@@ -19,6 +19,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/hostwatch"
 	"github.com/zachlatta/intelligence/internal/plans"
 	"github.com/zachlatta/intelligence/internal/secretbox"
+	"github.com/zachlatta/intelligence/internal/signoff"
 	"github.com/zachlatta/intelligence/internal/webpush"
 )
 
@@ -54,6 +55,9 @@ type Engine struct {
 	// ContainerRuntime lets a workflow with runtime v2 start runs, each in its own container placed
 	// by the pool scheduler (WORKFLOW_CONTAINER_RUNTIME; container_runs.go). Off, they are refused.
 	ContainerRuntime bool
+	// SignoffClassifier is the independent half of a V2 run's risk sign-off policy (signoff.go); nil
+	// is signoff.ContentClassifier.
+	SignoffClassifier signoff.Classifier
 }
 
 // afterCommit runs work, which follows a committed change, through Deferred, or inline with ctx.
@@ -1239,6 +1243,16 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 	if len(c.Result) > 0 {
 		_ = json.Unmarshal(c.Result, &res)
 	}
+	if c.Kind == hostclient.RunContainerCheckpointKind {
+		// A V2 run's sign-off may wait on the change this checkpoint read.
+		handled, err := e.signoffChangeRead(ctx, c, res)
+		if handled && err == nil {
+			e.reconcileDependenciesBestEffort(ctx)
+		}
+		if handled || err != nil {
+			return err
+		}
+	}
 	ctx, flushPushes := e.CollectPushes(ctx)
 	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		// Queue admission and retry eligibility share this lock. Take it
@@ -1485,7 +1499,7 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 		}
 		at := e.Now()
 		waiting := strings.TrimSpace(m.WaitingOn)
-		if r.Status == Waiting || (r.Step >= 0 && r.Step < len(r.Def.Steps) && r.Def.Steps[r.Step].Kind == KindSignoff) {
+		if r.Status == Waiting || r.Status == ParkedSignoff || (r.Step >= 0 && r.Step < len(r.Def.Steps) && r.Def.Steps[r.Step].Kind == KindSignoff) {
 			waiting = "Zach"
 		} else if waiting == "" {
 			modelWait, err := hasOpenModelWait(ctx, tx, r.ID)
@@ -1615,8 +1629,20 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 	switch r.Status {
 	case FindingProject, StartingOrchestrator:
 		return "", conflict("This run has no orchestrator yet (%s).", strings.ReplaceAll(r.Status, "_", " "))
-	case Waiting:
+	case Waiting, ParkedSignoff:
 		return "", conflict("Zach has not replied yet. End your turn: his reply comes as your next message.")
+	}
+	if v2Signoff(r) {
+		switch m.Move {
+		case "next", "skip", "done", "back", "ask":
+			decision, err := latestReview(ctx, tx, r)
+			if err != nil {
+				return "", err
+			}
+			if decision == reviewPending {
+				return "", conflict("Intelligence is still reading the change to decide whether this sign-off needs Zach. End your turn: a message will say how to go on.")
+			}
+		}
 	}
 	last := len(r.Def.Steps) - 1
 	set := func(status string, step int, note string) error {
@@ -1674,7 +1700,14 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 		return "Steered: run " + into + " has this request now, and it delivers and answers it. This run is finished: send nothing more for it. " +
 			"Archive any sub-agents you started outside this workspace, then end your turn.", set(Succeeded, r.Step, "")
 	case "next", "skip", "done":
-		if stepRequiresHumanSignoff(r) {
+		auto := false
+		if v2Signoff(r) && !r.Def.Steps[r.Step].RequireHumanSignoff {
+			var err error
+			if auto, err = autoApproved(ctx, tx, r); err != nil {
+				return "", err
+			}
+		}
+		if stepRequiresHumanSignoff(r) && !auto {
 			if m.Move == "skip" {
 				return "", conflict("this sign-off step requires an explicit human browser approval in Intelligence and cannot be skipped")
 			}
@@ -1722,6 +1755,14 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 		if enteringGate && m.Preflight != nil {
 			done += " Preflight passed: the mechanical checks found nothing to fix."
 		}
+		if r.Runtime == RuntimeContainer && r.Def.Steps[r.Step+1].Kind == KindSignoff {
+			if err := set(Running, r.Step+1, ""); err != nil {
+				return "", err
+			}
+			entered := r
+			entered.Status, entered.Step = Running, r.Step+1
+			return e.enterSignoff(ctx, tx, entered, m.Move, done)
+		}
 		return done + "\n\n" + step + sameTurnReminder, set(Running, r.Step+1, "")
 	case "back":
 		to := r.Def.Index(m.Step)
@@ -1748,6 +1789,14 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 		step, err := StepMessage(d, to, v)
 		if err != nil {
 			return "", bad("%s", err)
+		}
+		if r.Runtime == RuntimeContainer && r.Def.Steps[to].Kind == KindSignoff {
+			if err := set(Running, to, ""); err != nil {
+				return "", err
+			}
+			entered := r
+			entered.Status, entered.Step = Running, to
+			return e.enterSignoff(ctx, tx, entered, m.Move, fmt.Sprintf("Back to step %d. What is missing, as you said: %s", to+1, m.Why))
 		}
 		return fmt.Sprintf("Back to step %d. What is missing, as you said: %s\n\n%s", to+1, m.Why, step+sameTurnReminder), set(Running, to, "")
 	case "ask":
@@ -1788,6 +1837,11 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 		asked := "Asked Zach. End your turn now: his reply comes as your next message."
 		if len(m.Secrets) > 0 && e.SecretBox == nil {
 			asked = "Asked Zach, but secret storage is not configured on this server (INTELLIGENCE_SECRETS_KEY), so he cannot give the secrets on the page; he can still reply. End your turn now: his reply comes as your next message."
+		}
+		if v2Signoff(r) {
+			// A V2 run waiting on Zach's sign-off holds no room; a digest tells him (signoff.go).
+			asked = "Asked Zach for his sign-off: the run is parked until he answers. End your turn now: his reply comes as your next message."
+			return asked, set(ParkedSignoff, r.Step, note)
 		}
 		if err := set(Waiting, r.Step, note); err != nil {
 			return "", err
@@ -1841,6 +1895,11 @@ func (e *Engine) checkpointContainer(ctx context.Context, tx pgx.Tx, r run, move
 	}
 	if status == Succeeded || status == Failed || status == Canceled {
 		return nil
+	}
+	// Entering a sign-off step under the risk policy already queued this checkpoint (signoff.go).
+	var reviewing bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM signoff_reviews WHERE run_id = $1 AND decision = 'pending')`, r.ID).Scan(&reviewing); err != nil || reviewing {
+		return err
 	}
 	step := r.Step
 	args, _ := json.Marshal(hostclient.RunContainerCheckpointArgs{RunID: r.ID, Reason: move, Step: &step})
@@ -2005,7 +2064,7 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 	if err != nil {
 		return err
 	}
-	if r.Status != Waiting && r.Status != Stalled {
+	if r.Status != Waiting && r.Status != Stalled && r.Status != ParkedSignoff {
 		return conflict("this run is not waiting for a reply (%s)", r.Status)
 	}
 	onSignoff := r.Step >= 0 && r.Step < len(r.Def.Steps) && r.Def.Steps[r.Step].Kind == KindSignoff
@@ -2286,7 +2345,7 @@ func (e *Engine) MessageTx(ctx context.Context, tx pgx.Tx, account int64, runID,
 		}
 	}
 	waiting := ""
-	if r.Status == Waiting {
+	if r.Status == Waiting || r.Status == ParkedSignoff {
 		waiting = "\n\nYou are still waiting on Zach's reply to your note: this is not it."
 	}
 	prompt := fmt.Sprintf("%s:\n\n%s%s\n\nDecide what it means for the run, and carry on.", what, text, waiting)
@@ -2313,7 +2372,7 @@ func (e *Engine) addInputLocked(ctx context.Context, tx pgx.Tx, account int64, r
 	if err := agenttext.Validate(text); err != nil {
 		return bad("%s", err)
 	}
-	if r.Status == Waiting {
+	if r.Status == Waiting || r.Status == ParkedSignoff {
 		return conflict("the orchestrator is asking you a question; use the reply box")
 	}
 	switch r.Status {
@@ -2389,10 +2448,13 @@ func (e *Engine) lockRun(ctx context.Context, tx pgx.Tx, account int64, runID st
 	return scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1 AND r.account_id = $2 FOR UPDATE OF r", runID, account))
 }
 
+// stepRequiresHumanSignoff says only Zach's browser approval moves r past its step: a sign-off
+// step with requireHumanSignoff, or any sign-off step of a V2 run (one the policy approved has
+// moved on by itself; see autoApproved).
 func stepRequiresHumanSignoff(r run) bool {
 	return r.Step >= 0 && r.Step < len(r.Def.Steps) &&
 		r.Def.Steps[r.Step].Kind == KindSignoff &&
-		r.Def.Steps[r.Step].RequireHumanSignoff
+		(r.Def.Steps[r.Step].RequireHumanSignoff || r.Runtime == RuntimeContainer)
 }
 
 // hasHumanSignoffApproval reports whether the current visit to step has an ask followed by an

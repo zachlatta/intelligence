@@ -113,9 +113,9 @@ func (e *Engine) refreshActivity(ctx context.Context, tx pgx.Tx, r run) error {
 	if err := tx.QueryRow(ctx, `SELECT activity_eta,activity_eta_estimated,current_activity FROM workflow_runs WHERE id=$1`, r.ID).Scan(&eta, &estimated, &line); err != nil {
 		return err
 	}
-	live := r.Status == Running || r.Status == Waiting || r.Status == Stalled
+	live := r.Status == Running || r.Status == Waiting || r.Status == ParkedSignoff || r.Status == Stalled
 	waiting := ""
-	if live && (r.Status == Waiting || (r.Step >= 0 && r.Step < len(r.Def.Steps) && r.Def.Steps[r.Step].Kind == KindSignoff)) {
+	if live && (r.Status == Waiting || r.Status == ParkedSignoff || (r.Step >= 0 && r.Step < len(r.Def.Steps) && r.Def.Steps[r.Step].Kind == KindSignoff)) {
 		waiting = "Zach"
 	} else if live {
 		modelWait, err := hasOpenModelWait(ctx, tx, r.ID)

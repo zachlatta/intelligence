@@ -66,8 +66,8 @@ var (
 )
 
 const (
-	activeRunStatuses  = `('queued','finding_project','starting','running','waiting','stalled')`
-	startedRunStatuses = `('finding_project','starting','running','waiting','stalled')`
+	activeRunStatuses  = `('queued','finding_project','starting','running','waiting','parked_signoff','stalled')`
+	startedRunStatuses = `('finding_project','starting','running','waiting','parked_signoff','stalled')`
 )
 
 // RunCanceler ends an active workflow run through the workflow engine (satisfied by *workflow.Engine).

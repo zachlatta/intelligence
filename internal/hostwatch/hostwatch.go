@@ -31,7 +31,7 @@ const Every = time.Minute
 // maxAttempts bounds sends of one notice that PDW refused.
 const maxAttempts = 10
 
-const activeStatuses = `('queued','finding_project','starting','running','waiting','stalled')`
+const activeStatuses = `('queued','finding_project','starting','running','waiting','parked_signoff','stalled')`
 
 // lockKey serializes Check across server instances (pg_advisory_xact_lock).
 const lockKey = 0x686f737477617463 // "hostwatc"

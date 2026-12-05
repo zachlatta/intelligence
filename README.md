@@ -1854,8 +1854,47 @@ a V2 container toggle in the Trigger panel. A V2 workflow's runs start only when
   refused it for want of a login (`gateway_requests.error_type = 'intelligence_no_login'`), and
   back to `running` when that clears (a `resumed` event) or the orchestrator moves.
 
-Not yet: gate attestations, the land service and sign-off policy (T3.2 to T3.4); a run's agents'
-transcripts are not copied from its container; a mapped project.
+#### Sign-off policy
+
+A V2 workflow names its sign-off policy, `"signoff"`: `"risk"` (also absent, the default), `"none"`
+or `"always"` (the editor's Sign-off menu, shown for a V2 workflow; a V1 workflow naming one is
+refused, and its sign-off steps work as before). `internal/signoff` decides, and
+`internal/workflow/signoff.go` applies it each time a V2 run enters a sign-off step (`next`, `skip`
+or `back`):
+
+- **Who decides.** A step's `requireHumanSignoff` always needs Zach, whatever the policy; `always`
+  needs him; `none` approves at once. `risk` has the runner read the change at the checkpoint it
+  takes there (`run_container_checkpoint`: its commits past its base and its uncommitted work, with
+  the files, their line counts and the added lines, never the agents' own account of it). Until
+  that checkpoint's command finishes the orchestrator's moves there are refused with a 409, and
+  then it is told the outcome.
+- **Risk.** Deterministic path rules need Zach for a migration (`migrations/`, `*.sql`), auth,
+  session or crypto code, deploy configuration (Dockerfile, compose, `deploy/`, Terraform),
+  a dependency manifest or lock file, CI and build configuration (`.github/`, `.githooks/`,
+  Makefile), agent instructions (`AGENTS.md`, `CLAUDE.md`) or a file that decides what a public
+  repository shows (`.gitignore`, `.gitleaks*`, `hygiene/`, `.intelligence/`). When none match, an
+  independent content classifier (`signoff.Classifier`; the default is deterministic) needs him for
+  more than 50 files or 2,000 changed lines, more than 10 deletions, a non-image binary, a change
+  too large to read, or an added line that looks like a private key or credential, a schema change,
+  a program run, a download piped into a shell or TLS checks turned off. A change that could not
+  be read needs him; an empty one is approved.
+- **Approved.** A `signoff_auto` event records the reasons and the run moves on to its next step
+  by itself, as by `next`.
+- **Needs Zach.** A `signoff_required` event records the reasons; the run stays on the step, and
+  only his Approve sign-off in a signed-in browser moves it past (as `requireHumanSignoff` does:
+  `skip`, API-key and email answers are refused). The orchestrator's `ask` there parks the run in
+  `parked_signoff`: like `waiting` it holds no host room (the scheduler and `host_capacity` leave
+  it out), so other runs are placed; only its own `on_success` dependents wait on it. The run page
+  shows it as needs your sign-off, under Needs you, with Approve sign-off.
+- **Digest.** Instead of a push per ask, the minute stall worker (`SendSignoffDigests`) sends each
+  account one push listing its parked runs, at most every 2 hours (`signoff_digests`).
+  `ReconcileSignoffReviews` decides a review whose checkpoint command finished or expired unheard.
+- **SQL.** `signoff_reviews` keeps each decision (`pending`, `auto`, `human`, or `stale` when the
+  run moved first), its reasons and the changed files classified.
+
+Not yet: gate attestations and the land service (T3.2, T3.3); a run's agents' transcripts are not
+copied from its container; a mapped project; the reviewer is deterministic, not a model; a
+parked run's container is not hibernated.
 
 ### The eBPF probe
 

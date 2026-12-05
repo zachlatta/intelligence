@@ -20,6 +20,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/paseo"
 	"github.com/zachlatta/intelligence/internal/runner"
+	"github.com/zachlatta/intelligence/internal/signoff"
 )
 
 // Definition is one version of a workflow: the host it runs on, what starts it, how its project
@@ -38,6 +39,21 @@ type Definition struct {
 	// the host's Paseo daemon), or v2 or container (V2: the project finder, orchestrator and
 	// sub-agents all run in the run's own container, placed by the pool scheduler).
 	Runtime string `json:"runtime,omitempty"`
+	// Signoff is a V2 workflow's sign-off policy (internal/signoff): none, risk (also "") or always.
+	// A V1 workflow names none: its sign-off steps work as they always have.
+	Signoff string `json:"signoff,omitempty"`
+}
+
+// SignoffPolicy is the sign-off policy runs of d follow: "" for a V1 workflow, else the one it
+// names, risk when it names none.
+func (d Definition) SignoffPolicy() string {
+	switch {
+	case !d.IsV2():
+		return ""
+	case d.Signoff == "":
+		return signoff.PolicyRisk
+	}
+	return d.Signoff
 }
 
 // Runtimes a run or Grimm session can be on (workflow_runs.runtime, grimm_sessions.runtime).
@@ -298,6 +314,12 @@ func (d Definition) Validate() error {
 	}
 	if err := checkDefinitionRuntime(d.Runtime); err != nil {
 		return err
+	}
+	if err := signoff.CheckPolicy(d.Signoff); err != nil {
+		return err
+	}
+	if d.Signoff != "" && !d.IsV2() {
+		return fmt.Errorf("signoff %q: a sign-off policy needs the V2 runtime (runtime v2)", d.Signoff)
 	}
 	if d.Project.Mode == ProjectMatch {
 		if err := checkServiceTier("project finder", d.Project.Provider, d.Project.ServiceTier); err != nil {

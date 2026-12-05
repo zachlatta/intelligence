@@ -437,6 +437,7 @@
 {{if .Dependents}}<p class="meta"><strong>Depended on by:</strong></p><ul class="events">{{range .Dependents}}<li><a href="{{.URL}}">{{or .Title .ShortID}}</a> <span class="badge">{{.Status}}</span> <span class="meta">{{.Kind}} {{.ShortID}} · {{.Condition}}</span></li>{{end}}</ul>{{end}}
 </div></section>{{end}}
 {{if eq .Run.Status "queued"}}{{if .Run.ResumeQueued}}<p class="banner note" id="resume-queued-note">{{if eq .Run.Position 1}}Answered — first in queue{{else}}Answered — queued at the front{{end}} ({{.Run.InLine}}): {{localText .Run.QueueReason}}. It resumes ahead of normal queued runs once the host has room; <b>Start now</b> resumes it anyway.</p>{{else}}<p class="banner note">Queued, {{.Run.InLine}}: {{localText .Run.QueueReason}}. It starts by itself once the host has room, immediate-priority runs and answered runs first, then oldest first, though a lighter run that fits may go ahead of a heavier one; <b>Start now</b> starts it anyway.</p>{{end}}{{end}}
+{{if eq .Run.Status "parked_signoff"}}<p class="banner note" id="parked-signoff-note">Parked for your sign-off — not holding room on <span class="mono">{{.Run.Host}}</span>. Intelligence's sign-off policy found this change needs you (the reasons are in the events below). Only <b>Approve sign-off</b> moves it past this step; runs that do not depend on it go on meanwhile.</p>{{end}}
 {{if eq .Run.Status "waiting"}}<p class="banner note" id="waiting-queue-note">Waiting on you — not holding the queue on <span class="mono">{{.Run.Host}}</span>. Its agents are parked so other runs can use the host; once you answer, it goes to the front of the queue and resumes when there is room.</p>{{end}}
 {{if and (eq .Run.HostAvailability "away") (or (eq .Run.Status "finding_project") (eq .Run.Status "starting") (eq .Run.Status "running") (eq .Run.Status "waiting") (eq .Run.Status "stalled"))}}<p class="banner note" id="host-away">{{.Run.Host}} comes and goes and is away (asleep or offline). This run's agents are paused there; it carries on by itself when {{.Run.Host}} is back, and no new work starts there meanwhile.</p>{{end}}
 <p class="meta">Estimated run memory: {{memoryGiB .Run.EstimatedMemory}} GiB{{if .Run.Repo}} for <span class="mono">{{.Run.Repo}}</span>{{end}}.</p>
@@ -455,8 +456,8 @@
 {{if .ArchiveStatus}}<p class="banner{{if and (ne .ArchiveStatus "failed") (ne .ArchiveStatus "expired")}} note{{end}}">Workspace archive: {{.ArchiveStatus}}{{if .ArchiveError}} — {{.ArchiveError}}{{end}}</p>{{end}}
 </div>
 <p class="banner" id="error" role="alert" hidden></p>
-<div id="ask">{{if eq .Run.Status "waiting"}}
-{{$cur := index .Run.Steps .Run.Step}}
+<div id="ask">{{if or (eq .Run.Status "waiting") (eq .Run.Status "parked_signoff")}}
+{{$cur := index .Run.Steps .Run.Step}}{{$human := or $cur.RequireHumanSignoff (eq .Run.Status "parked_signoff")}}
 <section class="card note"><div class="card-head"><h2>The orchestrator is asking you</h2><span class="meta grow">at {{$cur.Title}}</span></div>
   <div class="card-body"><div class="md" id="note">{{markdown .Run.Note}}</div>
     {{if $.PendingSecrets}}
@@ -481,7 +482,7 @@
       </div>
       {{end}}
       <div class="secret-actions">
-        {{if $cur.RequireHumanSignoff}}
+        {{if $human}}
         <button type="button" class="btn primary sm" id="store-secrets-approve" data-secret-approve="true"{{if not $.SecretsConfigured}} disabled{{end}}>Store {{if eq (len $.PendingSecrets) 1}}secret{{else}}secrets{{end}} &amp; approve sign-off</button>
         <button type="button" class="btn sm" id="store-secrets"{{if not $.SecretsConfigured}} disabled{{end}}>Store {{if eq (len $.PendingSecrets) 1}}secret{{else}}secrets{{end}} &amp; reply</button>
         {{else}}
@@ -490,9 +491,9 @@
       </div>
     </div>
     {{end}}
-    {{if $cur.RequireHumanSignoff}}<p class="hint" style="margin:.6rem 0 0">Explicit browser approval is required to advance past this sign-off step. Plain replies or rejections are sent to the orchestrator without authorizing landing.</p>{{end}}
-    <div class="reply-host" data-submit="#send"{{if $.Dictation}} data-dictation="{{$.Dictation}}"{{end}}><textarea id="reply" placeholder="{{if $.PendingSecrets}}Optional non-secret note (never paste secret values here), or send a plain reply without storing a secret.{{else if $cur.RequireHumanSignoff}}Optional note with approval, or type requested changes / rejection and click Send reply.{{else}}Reply in your own words. The orchestrator reads it and decides what to do.{{end}}"></textarea>
-      <div class="side">{{if $cur.RequireHumanSignoff}}<button class="btn {{if not $.PendingSecrets}}primary {{end}}sm" id="approve-signoff" data-run-action="reply" data-approve="true">Approve sign-off</button><button class="btn sm" id="send" data-run-action="reply" title="⌘/Ctrl Enter (reply without approving)">Send reply</button>{{else}}<button class="btn {{if not $.PendingSecrets}}primary {{end}}sm" id="send" data-run-action="reply" title="⌘/Ctrl Enter">{{if $.PendingSecrets}}Send plain reply{{else}}Send{{end}}</button>{{end}}{{if $.Dictation}}{{template "dictationbutton"}}{{end}}</div></div>
+    {{if $human}}<p class="hint" style="margin:.6rem 0 0">Explicit browser approval is required to advance past this sign-off step. Plain replies or rejections are sent to the orchestrator without authorizing landing.</p>{{end}}
+    <div class="reply-host" data-submit="#send"{{if $.Dictation}} data-dictation="{{$.Dictation}}"{{end}}><textarea id="reply" placeholder="{{if $.PendingSecrets}}Optional non-secret note (never paste secret values here), or send a plain reply without storing a secret.{{else if $human}}Optional note with approval, or type requested changes / rejection and click Send reply.{{else}}Reply in your own words. The orchestrator reads it and decides what to do.{{end}}"></textarea>
+      <div class="side">{{if $human}}<button class="btn {{if not $.PendingSecrets}}primary {{end}}sm" id="approve-signoff" data-run-action="reply" data-approve="true">Approve sign-off</button><button class="btn sm" id="send" data-run-action="reply" title="⌘/Ctrl Enter (reply without approving)">Send reply</button>{{else}}<button class="btn {{if not $.PendingSecrets}}primary {{end}}sm" id="send" data-run-action="reply" title="⌘/Ctrl Enter">{{if $.PendingSecrets}}Send plain reply{{else}}Send{{end}}</button>{{end}}{{if $.Dictation}}{{template "dictationbutton"}}{{end}}</div></div>
     <div id="reply-attachments"></div>
   </div></section>
 {{else if eq .Run.Status "queued" "finding_project" "starting" "running" "stalled"}}

@@ -335,8 +335,9 @@ func (s *Scheduler) Pass(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// holdsRoom is the SQL condition for a run that holds its host's room (as host_capacity counts it).
-const holdsRoom = `r.status NOT IN ('failed', 'canceled', 'succeeded', 'waiting', 'queued', 'waiting_dependency', 'dependency_blocked')`
+// holdsRoom is the SQL condition for a run that holds its host's room (as host_capacity counts it):
+// a run waiting for Zach (waiting, or parked_signoff for his sign-off) holds none.
+const holdsRoom = `r.status NOT IN ('failed', 'canceled', 'succeeded', 'waiting', 'parked_signoff', 'queued', 'waiting_dependency', 'dependency_blocked')`
 
 // hostGone is the SQL condition for a placement's host (h, left joined) that is gone: deleted, lost,
 // retired, archived, or a non-intermittent host whose stream has been gone since $1.

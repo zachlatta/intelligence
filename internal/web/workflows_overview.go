@@ -31,7 +31,7 @@ type waitingRun struct {
 // readWaitingRuns reads the runs waiting on a reply, oldest ask first, each with the start of its
 // note and the time since its latest ask (its last update when it has no ask event).
 func readWaitingRuns(ctx context.Context, p *pgxpool.Pool, now time.Time) ([]waitingRun, error) {
-	rows, err := p.Query(ctx, runRowSelect+"WHERE r.status = $1 ORDER BY r.created_at, r.id", workflow.Waiting)
+	rows, err := p.Query(ctx, runRowSelect+"WHERE r.status = ANY($1) ORDER BY r.created_at, r.id", []string{workflow.Waiting, workflow.ParkedSignoff})
 	if err != nil {
 		return nil, err
 	}
@@ -143,7 +143,7 @@ type stepMark struct {
 func (r runRow) StepMarks() []stepMark {
 	at := -1
 	switch r.Status {
-	case workflow.Running, workflow.Waiting, workflow.Stalled:
+	case workflow.Running, workflow.Waiting, workflow.ParkedSignoff, workflow.Stalled:
 		at = r.Step
 	}
 	out := make([]stepMark, len(r.Steps))
@@ -163,7 +163,7 @@ func (r runRow) StepMarks() []stepMark {
 // steps (“Finding the project”, “2nd in line for host-1”).
 func (r runRow) StepOf() string {
 	switch r.Status {
-	case workflow.Running, workflow.Waiting, workflow.Stalled:
+	case workflow.Running, workflow.Waiting, workflow.ParkedSignoff, workflow.Stalled:
 		if r.Step < len(r.Steps) {
 			return fmt.Sprintf("Step %d of %d · %s", r.Step+1, len(r.Steps), r.Steps[r.Step].Title)
 		}

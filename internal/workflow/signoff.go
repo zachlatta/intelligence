@@ -1,0 +1,338 @@
+package workflow
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/signoff"
+	"github.com/zachlatta/intelligence/internal/webpush"
+)
+
+// Sign-off policy for V2 runs (README, Sign-off policy; doc 04 §2.3 e). V1 runs are unchanged.
+//
+//   - Entering a sign-off step (next, skip or back), a V2 run's workflow policy decides: a step's
+//     requireHumanSignoff, or policy always, needs Zach now; policy none approves it now; policy
+//     risk (the default) has the runner read the change at the checkpoint it takes there, and the
+//     decision follows when that checkpoint's command finishes (signoffChangeRead).
+//   - An approval records signoff_auto with its reasons, and the run moves on to the next step
+//     by itself. A sign-off that needs Zach records signoff_required with its reasons; the run
+//     stays on the step, and only his Approve sign-off in Intelligence moves it past.
+//   - Its orchestrator's ask there parks the run in parked_signoff: like waiting, it holds no
+//     host room, so other runs start; only its own on_success dependents wait on it.
+//   - SendSignoffDigests pushes one batch digest of an account's parked runs at most every 2 h,
+//     instead of a push per ask.
+//
+// signoff_reviews keeps each decision, readable by SQL.
+
+// ParkedSignoff is a V2 run waiting for Zach's sign-off: it holds no host room.
+const ParkedSignoff = "parked_signoff"
+
+// SignoffDigestEvery is the least time between two sign-off digests of an account.
+const SignoffDigestEvery = 2 * time.Hour
+
+// Review decisions (signoff_reviews.decision).
+const (
+	reviewPending = "pending"
+	reviewAuto    = "auto"
+	reviewHuman   = "human"
+	reviewStale   = "stale"
+)
+
+func onSignoffStep(r run) bool {
+	return r.Step >= 0 && r.Step < len(r.Def.Steps) && r.Def.Steps[r.Step].Kind == KindSignoff
+}
+
+// v2Signoff says r is a V2 run on a sign-off step: its sign-off policy applies.
+func v2Signoff(r run) bool { return r.Runtime == RuntimeContainer && onSignoffStep(r) }
+
+func (e *Engine) classifier() signoff.Classifier {
+	if e.SignoffClassifier != nil {
+		return e.SignoffClassifier
+	}
+	return signoff.ContentClassifier{}
+}
+
+// latestReview is the decision of r's latest review of its current step, "" when it has none.
+func latestReview(ctx context.Context, tx pgx.Tx, r run) (string, error) {
+	var decision string
+	err := tx.QueryRow(ctx, `SELECT decision FROM signoff_reviews WHERE run_id = $1 AND step = $2 ORDER BY id DESC LIMIT 1`,
+		r.ID, r.Step).Scan(&decision)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return decision, err
+}
+
+// autoApproved says the policy approved r's current visit to its sign-off step: every entry to a
+// V2 run's sign-off step records a review, so the visit's is the step's latest.
+func autoApproved(ctx context.Context, tx pgx.Tx, r run) (bool, error) {
+	decision, err := latestReview(ctx, tx, r)
+	return decision == reviewAuto, err
+}
+
+// recordReview records r's review of its current step: a new one when id is 0, else it decides
+// pending review id. d is nil while pending; change is what was classified.
+func (e *Engine) recordReview(ctx context.Context, tx pgx.Tx, r run, id int64, decision string, d *signoff.Decision, change *signoff.Diff, command *string) error {
+	reasons := []string{}
+	at := e.Now()
+	var decided *time.Time
+	if d != nil {
+		reasons, decided = d.Reasons, &at
+	}
+	reasonsJSON, _ := json.Marshal(reasons)
+	var files []byte
+	truncated := false
+	if change != nil {
+		files, _ = json.Marshal(change.Files)
+		truncated = change.Truncated
+	}
+	if id != 0 {
+		_, err := tx.Exec(ctx, `UPDATE signoff_reviews SET decision = $2, reasons = $3, files = $4, truncated = $5, decided_at = $6 WHERE id = $1`,
+			id, decision, reasonsJSON, files, truncated, decided)
+		return err
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO signoff_reviews (account_id, run_id, step, policy, decision, reasons, files, truncated, command_id, created_at, decided_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::uuid, $10, $11)`,
+		r.Account, r.ID, r.Step, r.Def.SignoffPolicy(), decision, reasonsJSON, files, truncated, command, at, decided)
+	return err
+}
+
+// enterSignoff follows V2 run r (already moved onto its sign-off step, running) entering the step
+// by move (next, skip or back). before is what the orchestrator is told first ("Step 2 is done.").
+func (e *Engine) enterSignoff(ctx context.Context, tx pgx.Tx, r run, move, before string) (string, error) {
+	step := r.Def.Steps[r.Step]
+	policy := r.Def.SignoffPolicy()
+	if step.RequireHumanSignoff || policy != signoff.PolicyRisk {
+		d := signoff.Decide(ctx, policy, step.RequireHumanSignoff, nil, e.classifier())
+		return e.decideSignoff(ctx, tx, r, 0, d, nil, before)
+	}
+	// Risk: the runner reads the change at a checkpoint of the step the run left.
+	from := r.Step - 1
+	if move == "back" {
+		from = r.Step
+	}
+	args, _ := json.Marshal(hostclient.RunContainerCheckpointArgs{RunID: r.ID, Reason: move, Step: &from})
+	c, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.RunContainerCheckpointKind, args, replyTTL, e.Now())
+	if err != nil {
+		return "", err
+	}
+	if err := e.recordReview(ctx, tx, r, 0, reviewPending, nil, nil, &c.ID); err != nil {
+		return "", err
+	}
+	if err := e.event(ctx, tx, r, "signoff_review", ptr(r.Step), nil, "Reading the change to decide whether this sign-off needs Zach."); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s\n\nStep %d (%s) is a sign-off. Intelligence is reading the change to decide whether it needs Zach "+
+		"(signoff: risk). End your turn now: a message will say whether it was approved automatically, with the next step, "+
+		"or needs Zach.", before, r.Step+1, step.Title), nil
+}
+
+// decideSignoff applies decision d to V2 run r on its sign-off step (deciding pending review id,
+// or a new review when 0), change being what was classified (nil when nothing was). Approved, the run moves on to its next step (or ends) as by
+// next, and the message says so; else it says to ask Zach.
+func (e *Engine) decideSignoff(ctx context.Context, tx pgx.Tx, r run, id int64, d signoff.Decision, change *signoff.Diff, before string) (string, error) {
+	why := strings.Join(d.Reasons, "; ")
+	if !d.Human {
+		if err := e.recordReview(ctx, tx, r, id, reviewAuto, &d, change, nil); err != nil {
+			return "", err
+		}
+		if err := e.event(ctx, tx, r, "signoff_auto", ptr(r.Step), nil, why); err != nil {
+			return "", err
+		}
+		msg, err := e.move(ctx, tx, r, Move{Move: "next", Summary: "Sign-off approved automatically: " + why})
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimLeft(fmt.Sprintf("%s\n\nStep %d (%s) is a sign-off, approved automatically: %s.\n\n%s",
+			before, r.Step+1, r.Def.Steps[r.Step].Title, why, msg), "\n"), nil
+	}
+	if err := e.recordReview(ctx, tx, r, id, reviewHuman, &d, change, nil); err != nil {
+		return "", err
+	}
+	if err := e.event(ctx, tx, r, "signoff_required", ptr(r.Step), nil, why); err != nil {
+		return "", err
+	}
+	dm, err := e.fillModels(ctx, tx, r, r.Step)
+	if err != nil {
+		return "", err
+	}
+	v, err := e.runVars(ctx, tx, r)
+	if err != nil {
+		return "", err
+	}
+	stepMsg, err := StepMessage(dm, r.Step, v)
+	if err != nil {
+		return "", bad("%s", err)
+	}
+	return strings.TrimLeft(fmt.Sprintf("%s\n\n%s\n\nThis sign-off needs Zach: %s. Ask him with intelligence workflow ask; "+
+		"only his Approve sign-off in Intelligence moves the run past this step.%s", before, stepMsg, why, sameTurnReminder), "\n"), nil
+}
+
+// signoffChangeRead follows a finished checkpoint command that a pending sign-off review waits
+// on: it classifies the change the runner read (none when the command failed, which needs Zach)
+// and tells the run's orchestrator. It says whether the command was a review's.
+func (e *Engine) signoffChangeRead(ctx context.Context, c fleet.Command, res hostclient.CommandResult) (bool, error) {
+	handled := false
+	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		if err := lockQueue(ctx, tx, c.Host); err != nil {
+			return err
+		}
+		var reviewID int64
+		var runID string
+		var step int
+		err := tx.QueryRow(ctx, `SELECT id, run_id::text, step FROM signoff_reviews WHERE command_id = $1 AND decision = 'pending' FOR UPDATE`,
+			c.ID).Scan(&reviewID, &runID, &step)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		handled = true
+		r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1 FOR UPDATE OF r", runID))
+		if err != nil {
+			return err
+		}
+		switch {
+		case r.Step != step || !onSignoffStep(r),
+			r.Status != Running && r.Status != Stalled && r.Status != WaitingGateway && r.Status != WaitingQuota:
+			_, err := tx.Exec(ctx, `UPDATE signoff_reviews SET decision = 'stale', decided_at = $2 WHERE id = $1`, reviewID, e.Now())
+			return err
+		}
+		var change *signoff.Diff
+		if c.Status == hostclient.CommandSucceeded && res.RunContainer != nil && res.RunContainer.Checkpoint != nil {
+			change = res.RunContainer.Checkpoint.Change
+		}
+		d := signoff.Decide(ctx, signoff.PolicyRisk, false, change, e.classifier())
+		if change == nil && c.Error != "" {
+			d.Reasons = append(d.Reasons, "the checkpoint failed: "+c.Error)
+		}
+		if r.Status == Stalled {
+			if err := e.unstall(ctx, tx, r, "Resumed: the sign-off's change was read."); err != nil {
+				return err
+			}
+			r.Status = Running
+		}
+		msg, err := e.decideSignoff(ctx, tx, r, reviewID, d, change, "Intelligence read the change.")
+		if err != nil {
+			return err
+		}
+		what := "Sign-off needs Zach"
+		if !d.Human {
+			what = "Sign-off approved automatically"
+		}
+		if r.Status == WaitingGateway || r.Status == WaitingQuota {
+			r.Status = Running // the approval's move set it running
+		}
+		var status string
+		if err := tx.QueryRow(ctx, `SELECT status FROM workflow_runs WHERE id = $1`, r.ID).Scan(&status); err != nil {
+			return err
+		}
+		if status == Succeeded {
+			return nil // the sign-off was the last step: the run is over
+		}
+		return e.sendInput(ctx, tx, r, "message", what, msg, nil)
+	})
+	return handled, err
+}
+
+// ReconcileSignoffReviews decides the pending sign-off reviews whose checkpoint command finished
+// or expired without the server hearing of it (a restart, a host gone): an expired one needs Zach.
+func (e *Engine) ReconcileSignoffReviews(ctx context.Context) error {
+	at := e.Now()
+	rows, err := e.p.Query(ctx, `SELECT s.command_id::text FROM signoff_reviews s JOIN commands c ON c.id = s.command_id
+		WHERE s.decision = 'pending' AND (c.status IN ('failed', 'expired', 'succeeded') OR c.expires_at <= $1)
+		ORDER BY s.id LIMIT 200`, at)
+	if err != nil {
+		return err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil || len(ids) == 0 {
+		return err
+	}
+	if err := e.reg.ExpireCommands(ctx, ids, at); err != nil {
+		return err
+	}
+	var failures []error
+	for _, id := range ids {
+		if err := e.CommandUpdated(ctx, id); err != nil {
+			failures = append(failures, fmt.Errorf("sign-off review command %s: %w", id, err))
+		}
+	}
+	return errors.Join(failures...)
+}
+
+// SendSignoffDigests pushes, to each account with runs parked for sign-off, one notification
+// listing them, unless it had one in the last SignoffDigestEvery. It records each in
+// signoff_digests.
+func (e *Engine) SendSignoffDigests(ctx context.Context) error {
+	if e.Push == nil {
+		return nil
+	}
+	type digest struct {
+		account int64
+		ids     []string
+		labels  []string
+	}
+	var out []digest
+	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		// One sender at a time: a second server waits, then sees the first one's digest.
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('signoff_digests'))`); err != nil {
+			return err
+		}
+		now := e.Now()
+		rows, err := tx.Query(ctx, `SELECT r.account_id, array_agg(r.id::text ORDER BY r.updated_at, r.id),
+				array_agg(CASE WHEN r.task_summary <> '' THEN r.task_summary ELSE r.title END ORDER BY r.updated_at, r.id)
+			FROM workflow_runs r
+			WHERE r.status = 'parked_signoff'
+			  AND NOT EXISTS (SELECT 1 FROM signoff_digests g WHERE g.account_id = r.account_id AND g.sent_at > $1)
+			GROUP BY r.account_id ORDER BY r.account_id`, now.Add(-SignoffDigestEvery))
+		if err != nil {
+			return err
+		}
+		out, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (digest, error) {
+			var g digest
+			return g, row.Scan(&g.account, &g.ids, &g.labels)
+		})
+		if err != nil {
+			return err
+		}
+		for _, g := range out {
+			if _, err := tx.Exec(ctx, `INSERT INTO signoff_digests (account_id, sent_at, run_ids) VALUES ($1, $2, $3::uuid[])`,
+				g.account, now, g.ids); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for _, g := range out {
+		e.pushBestEffort(ctx, signoffDigestPush(g.account, g.ids, g.labels))
+	}
+	return nil
+}
+
+func signoffDigestPush(account int64, ids, labels []string) pendingPush {
+	title := "1 run waits for your sign-off"
+	url := "/workflow-runs/" + ids[0]
+	if len(ids) > 1 {
+		title = fmt.Sprintf("%d runs wait for your sign-off", len(ids))
+		url = "/workflows?status=waiting" // the Needs you tab
+	}
+	return pendingPush{accountID: account, msg: webpush.Message{
+		Title: clipRunes(title, 60),
+		Body:  clipRunes(strings.Join(labels, " · "), 200),
+		URL:   url,
+		Tag:   "signoff-digest",
+	}}
+}

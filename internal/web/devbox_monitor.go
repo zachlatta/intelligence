@@ -107,7 +107,7 @@ FROM (
 			FROM (SELECT * FROM devbox_instance_events e WHERE e.instance_id = s.id ORDER BY e.id DESC LIMIT 60) e), '[]'::jsonb),
 		'runs', coalesce((SELECT jsonb_agg(jsonb_build_object('id', r.id, 'title', r.title, 'status', r.status) ORDER BY r.created_at)
 			FROM workflow_runs r
-			WHERE r.host = s.host_name AND r.status IN ('queued', 'finding_project', 'starting', 'running', 'waiting', 'stalled')), '[]'::jsonb),
+			WHERE r.host = s.host_name AND r.status IN ('queued', 'finding_project', 'starting', 'running', 'waiting', 'parked_signoff', 'stalled')), '[]'::jsonb),
 		'burst_runs', coalesce((SELECT jsonb_agg(jsonb_build_object('id', r.id, 'title', r.title, 'status', r.status,
 				'from_host', mv.from_host) ORDER BY mv.at)
 			FROM workflow_run_host_moves mv JOIN workflow_runs r ON r.id = mv.run_id

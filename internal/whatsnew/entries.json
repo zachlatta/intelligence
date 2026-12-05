@@ -1,5 +1,13 @@
 [
   {
+    "id": "workflow-signoff-policy",
+    "released": "2026-12-05",
+    "title": "Sign-off policy for V2 workflows",
+    "summary": "A V2 workflow's Trigger panel has a Sign-off menu: Risk (the default), None or Always. With Risk, a run's sign-off step reads its change: migrations, auth or crypto code, deploy config, dependencies, CI and AGENTS.md need you, and the rest is approved automatically and goes on. A run that needs you shows needs your sign-off under Needs you with an Approve sign-off button, holds no room meanwhile, and you get one digest push at most every 2 hours.",
+    "media": "workflow-signoff-policy.png",
+    "mediaAlt": "A local run page with throwaway data: the run Add a widgets table reads needs your sign-off, a banner says it is parked for sign-off and not holding room on host-a, the ask card has an Approve sign-off button, and the sign-off step lists Sign-off needs Zach: migration: internal/db/migrations/20261205T0600_widgets.sql touches a database migration."
+  },
+  {
     "id": "workflow-runtime-v2",
     "released": "2026-12-05",
     "title": "Run a workflow in its own V2 container",

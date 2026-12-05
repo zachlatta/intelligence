@@ -82,6 +82,10 @@ func TestCheckpointRestoresHeadInAFreshContainer(t *testing.T) {
 	if err != nil || empty.Bundle != nil || empty.Diff != nil || empty.Head != st.Head {
 		t.Fatalf("clean checkpoint %+v, %v", empty, err)
 	}
+	// Its change (what sign-off classifies) is read and empty.
+	if empty.Change == nil || len(empty.Change.Files) != 0 || empty.Change.Added != "" {
+		t.Fatalf("clean checkpoint's change %+v", empty.Change)
+	}
 
 	env := append(c.gitEnv(), "GIT_AUTHOR_NAME=a", "GIT_AUTHOR_EMAIL=a@example.com", "GIT_COMMITTER_NAME=a", "GIT_COMMITTER_EMAIL=a@example.com")
 	write := func(name, body string) {
@@ -114,6 +118,21 @@ func TestCheckpointRestoresHeadInAFreshContainer(t *testing.T) {
 	}
 	if got, err := ReadMeta(out); err != nil || got.Head != head {
 		t.Fatalf("ReadMeta %+v, %v", got, err)
+	}
+	// The change against the base: the commit and the uncommitted work, untracked files included.
+	if m.Change == nil || m.Change.Truncated {
+		t.Fatalf("checkpoint change %+v", m.Change)
+	}
+	byPath := map[string]string{}
+	for _, f := range m.Change.Files {
+		byPath[f.Path] = f.Status
+	}
+	if len(byPath) != 3 || byPath["feature.go"] != "A" || byPath["README.md"] != "M" || byPath["notes.txt"] != "A" {
+		t.Fatalf("changed files %+v", m.Change.Files)
+	}
+	if !strings.Contains(m.Change.Added, "+++ b/feature.go\n+package app\n") || !strings.Contains(m.Change.Added, "+hello, edited") ||
+		strings.Contains(m.Change.Added, "\n-") {
+		t.Fatalf("added lines %q", m.Change.Added)
 	}
 
 	// The container dies with its volume. A new one gets the checkpoint in io/restore.
