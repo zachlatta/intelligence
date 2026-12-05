@@ -25,8 +25,11 @@ const (
 )
 
 // DefaultHostProviders are what a long-lived host takes by default: not Antigravity, whose Google
-// refresh token does not rotate, so a trusted host keeps its own grant (and agy's reload of a
-// leased file mid-run is unverified). A devbox takes every provider.
+// refresh token does not rotate, so a trusted host keeps its own grant. A running agy does not
+// reload a leased file: once the token it read runs out (an hour) it tries to renew it with the
+// lease's empty refresh token and fails the turn ("[System Error] Antigravity authentication
+// failed", every 12 to 24 minutes after a broker refresh on 2026-12-04); its next turn works.
+// internal/interrupt and login recovery resume it. A devbox takes every provider.
 var DefaultHostProviders = []string{Claude, Codex}
 
 // LeaseHost is a host the broker leases to on its own (broker_lease_hosts), renewing each lease
