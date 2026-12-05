@@ -211,6 +211,7 @@ func TestRunContainerLifecycle(t *testing.T) {
 	gc := &fakeGitCreds{err: &secretbroker.DeniedError{Reason: "github.com/acme/other is not granted to this run"}}
 	d := dbtest.New(t)
 	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.RunCheckpoints = s3.store(); c.GitCredentials = gc })
+	publishTestImage(t, d, testImageDigest)
 	acct := h.fixture.acct
 	key := keyOf(t, h, "host-a")
 	srv := httptest.NewServer(anon(h))

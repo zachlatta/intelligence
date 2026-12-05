@@ -64,12 +64,14 @@ func TestRunCredentialRoutes(t *testing.T) {
 	}
 
 	// Refusals before a credential exists.
-	mint := `{"container_id":"c1","generation":0,"image_digest":"sha256:abc"}`
+	publishTestImage(t, d, testImageDigest)
+	img := `,"image_digest":"` + testImageDigest + `"`
+	mint := `{"container_id":"c1","generation":0` + img + `}`
 	post("/api/v2/runs/"+run+"/credentials", mint, nil, http.StatusUnauthorized)
 	post("/api/v2/runs/"+run+"/credentials", mint, bearer(keyB), http.StatusForbidden)
 	post("/api/v2/runs/"+v1+"/credentials", mint, bearer(keyA), http.StatusConflict)
 	post("/api/v2/runs/not-a-run/credentials", mint, bearer(keyA), http.StatusNotFound)
-	post("/api/v2/runs/"+run+"/credentials", `{"container_id":""}`, bearer(keyA), http.StatusBadRequest)
+	post("/api/v2/runs/"+run+"/credentials", `{"container_id":""`+img+`}`, bearer(keyA), http.StatusBadRequest)
 
 	var c credentialJSON
 	_ = json.Unmarshal(post("/api/v2/runs/"+run+"/credentials", mint, bearer(keyA), http.StatusCreated), &c)
@@ -78,7 +80,7 @@ func TestRunCredentialRoutes(t *testing.T) {
 	}
 	root := c.Token
 	// The same container at the same generation renews; another container is a stale generation.
-	post("/api/v2/runs/"+run+"/credentials", `{"container_id":"c2","generation":0}`, bearer(keyA), http.StatusConflict)
+	post("/api/v2/runs/"+run+"/credentials", `{"container_id":"c2","generation":0`+img+`}`, bearer(keyA), http.StatusConflict)
 	_ = json.Unmarshal(post("/api/v2/runs/"+run+"/credentials", mint, bearer(keyA), http.StatusCreated), &c)
 	post("/api/v2/run-credentials/heartbeat", `{"container_id":"c1"}`, bearer(keyA, root), http.StatusUnauthorized)
 	root = c.Token
@@ -108,7 +110,7 @@ func TestRunCredentialRoutes(t *testing.T) {
 
 	// A session gets its own.
 	var sc credentialJSON
-	_ = json.Unmarshal(post("/api/v2/grimm/sessions/"+session+"/credentials", `{"container_id":"s1"}`, bearer(keyA), http.StatusCreated), &sc)
+	_ = json.Unmarshal(post("/api/v2/grimm/sessions/"+session+"/credentials", `{"container_id":"s1"`+img+`}`, bearer(keyA), http.StatusCreated), &sc)
 
 	post("/api/v2/run-credentials/revoke", `{"container_id":"c1","reason":"idle"}`, bearer(keyA, root), http.StatusBadRequest)
 	post("/api/v2/run-credentials/revoke", `{"container_id":"c1","reason":"container_exit"}`, bearer(keyA, root), http.StatusOK)

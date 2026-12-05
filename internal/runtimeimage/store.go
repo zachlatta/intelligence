@@ -72,3 +72,14 @@ func (s *Store) Publish(ctx context.Context, raw []byte, host string) (Manifest,
 	}
 	return m, false, nil
 }
+
+// Published says whether digest (sha256:<64 hex>) is a published runtime image: the allowlist a
+// host's container must come from before it gets a run credential. A malformed digest is not.
+func (s *Store) Published(ctx context.Context, digest string) (bool, error) {
+	if !digestRE.MatchString(digest) {
+		return false, nil
+	}
+	var ok bool
+	err := s.DB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM runtime_images WHERE digest = $1)`, digest).Scan(&ok)
+	return ok, err
+}

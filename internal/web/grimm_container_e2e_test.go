@@ -26,6 +26,7 @@ func TestGrimmSessionContainerLifecycle(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
 	h := newServer(t, d, d.Owner, "v", func(*Config) {})
+	publishTestImage(t, d, testImageDigest)
 	acct := h.fixture.acct
 	key := keyOf(t, h, "host-a")
 	srv := httptest.NewServer(anon(h))
@@ -134,6 +135,7 @@ func TestGrimmSessionContainerReportIsRefusedOffItsHost(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
 	h := newServer(t, d, d.Owner, "v", func(*Config) {})
+	publishTestImage(t, d, testImageDigest)
 	acct := h.fixture.acct
 	keyA, keyB := keyOf(t, h, "host-a"), keyOf(t, h, "host-b")
 	var container, paseoSession string

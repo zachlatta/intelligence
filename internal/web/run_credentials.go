@@ -8,6 +8,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/runcreds"
+	"github.com/zachlatta/intelligence/internal/runtimeimage"
 )
 
 // V2 run-credential routes (README, Run credentials). Nothing in V1 calls them: a host agent calls them for a
@@ -133,7 +134,8 @@ func (s gatewaySpecJSON) spec() runcreds.GatewaySpec {
 
 // mintRunCredential is POST /api/v2/runs/{id}/credentials (or a Grimm session's):
 // {"container_id", "generation", "image_digest"} → a new irt_ for the container. image_digest is
-// accepted for the container-image allowlist, which a later change checks.
+// the allowlist: the container must come from a published runtime image (runtime_images), else
+// 403 before anything is minted.
 func (a *app) mintRunCredential(session bool) func(accounts.Account, string) http.HandlerFunc {
 	return func(acct accounts.Account, host string) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
@@ -143,6 +145,15 @@ func (a *app) mintRunCredential(session bool) func(accounts.Account, string) htt
 				ImageDigest string `json:"image_digest"`
 			}
 			if !decodeJSON(w, r, &in) {
+				return
+			}
+			ok, err := (&runtimeimage.Store{DB: a.cfg.DB}).Published(r.Context(), in.ImageDigest)
+			if err != nil {
+				runCredentialError(w, err)
+				return
+			}
+			if !ok {
+				workflowMessage(w, http.StatusForbidden, "image_digest is not a published runtime image")
 				return
 			}
 			owner := runcreds.Owner{RunID: r.PathValue("id")}

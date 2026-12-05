@@ -136,7 +136,7 @@ func TestRunContainerRoutes(t *testing.T) {
 	post("/api/v2/runs/"+run+"/container", `{"container_id":"`+c0+`","generation":0,"phase":"ready","head":"`+head1+`"}`, hdr(keyA), http.StatusOK)
 
 	var cred credentialJSON
-	_ = json.Unmarshal(post("/api/v2/runs/"+run+"/credentials", `{"container_id":"`+c0+`","generation":0}`, hdr(keyA), http.StatusCreated), &cred)
+	_ = json.Unmarshal(post("/api/v2/runs/"+run+"/credentials", `{"container_id":"`+c0+`","generation":0,"image_digest":"`+publishTestImageDigest(t, d)+`"}`, hdr(keyA), http.StatusCreated), &cred)
 	root := cred.Token
 
 	// No checkpoint yet.
@@ -196,7 +196,7 @@ func TestRunContainerRoutes(t *testing.T) {
 	post("/api/v2/run-credentials/revoke", `{"container_id":"`+c0+`","reason":"container_exit"}`, hdr(keyA, root), http.StatusOK)
 	post("/api/v2/runs/"+run+"/checkpoints/latest", `{"container_id":"`+c0+`"}`, hdr(keyA, root), http.StatusUnauthorized)
 	c1 := strings.TrimSuffix(c0, "-g0") + "-g1"
-	_ = json.Unmarshal(post("/api/v2/runs/"+run+"/credentials", `{"container_id":"`+c1+`","generation":1}`, hdr(keyA), http.StatusCreated), &cred)
+	_ = json.Unmarshal(post("/api/v2/runs/"+run+"/credentials", `{"container_id":"`+c1+`","generation":1,"image_digest":"`+publishTestImageDigest(t, d)+`"}`, hdr(keyA), http.StatusCreated), &cred)
 	root = cred.Token
 	post("/api/v2/runs/"+run+"/container", `{"container_id":"`+c1+`","generation":1,"phase":"creating"}`, hdr(keyA), http.StatusOK)
 	post("/api/v2/runs/"+run+"/container", `{"container_id":"`+c0+`","generation":0,"phase":"stopped"}`, hdr(keyA), http.StatusConflict)
