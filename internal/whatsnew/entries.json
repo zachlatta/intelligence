@@ -1,5 +1,13 @@
 [
   {
+    "id": "workflow-runtime-v2",
+    "released": "2026-12-05",
+    "title": "Run a workflow in its own V2 container",
+    "summary": "A workflow's Trigger panel has a Run in a V2 container toggle. On, each run gets its own container on a container host of the pool, and its project finder, orchestrator and sub-agents all run there, with model calls through the Agent API gateway. A fixed project is the repository's URL, and Runs on can be any container host. A run waiting on the gateway or on model quota says so. The server needs WORKFLOW_CONTAINER_RUNTIME on.",
+    "media": "workflow-runtime-v2.png",
+    "mediaAlt": "A local workflow editor with throwaway data: the workflow Factory Task (V2). The Trigger card reads Runs in its own V2 container on any container host, the project card reads Always https://github.com/acme/widgets, and in the Trigger panel the Run in a V2 container (runtime v2) box is checked, with Runs on set to Any container host of the pool."
+  },
+  {
     "id": "preapproved-asks-blocked-by",
     "released": "2026-12-04",
     "title": "Pre-approved runs ask only when truly blocked",

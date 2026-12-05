@@ -93,7 +93,7 @@
     const p = d.project;
     const o = d.orchestrator;
     const card = (id, kind, ttl, body) => `<div class="node fixed click${sel === id ? " sel" : ""}" data-id="${id}"><div class="nh"><div><div class="kind">${kind}</div><div class="ttl">${ttl}</div></div></div><div class="nb">${body}</div></div>`;
-    return card("__trigger", "Trigger", (d.trigger === "task" ? "Task in Intelligence" : d.trigger === "email" ? "Email" : d.trigger === "voice_memo" ? "Voice memo" : "By hand") + (d.apiTrigger ? " + API" : ""), (d.trigger === "task" ? "A task submitted on the Workflows page. It becomes " + V("input") + "." : d.trigger === "email" ? esc(emailSummary(d.email)) + (mailbox ? ` to <b>${esc(mailbox)}</b>` : "") + ". The email becomes " + V("input") + "." : d.trigger === "voice_memo" ? "A new PDW recording matching the filter. The first 1000 transcript characters become " + V("input") + " with instructions for fetching the full transcript." : "Someone presses Run and types what it should do.") + (d.apiTrigger ? " Also starts via <code>POST /api/workflow-api/runs</code>." : "") + ` Runs on <b class="mono">${esc(d.host || "no host yet")}</b>. Priority: <b>${esc(d.priority || "automatic (" + (d.trigger === "email" || d.trigger === "voice_memo" ? "immediate" : "normal") + ")")}</b>.`) + `<div class="link"></div>` + card("__project", "Before the orchestrator", "Find the project", p.mode === "fixed" ? `Always ${esc(allRepos.find((r) => r.directory === p.directory)?.project || "")} <span class="mono">${esc(p.directory)}</span>.` : p.mode === "map" ? `Mapped from input keys (${(p.routes || []).length} ${(p.routes || []).length === 1 ? "route" : "routes"}${p.treeSource?.directory ? " · Git-verified tree" : ""}). Fails closed on unmapped or mixed keys.` : `An agent (${esc(p.provider)}${p.model ? " · " + esc(p.model) : ""}) picks one of the host's repositories, or none. Then the worktree is made.`) + `<div class="link"></div>` + card("__orch", "In the worktree", "Orchestrator", `${esc(o.provider)}${o.model ? " · " + esc(o.model) : ""}${o.thinking ? " · " + esc(o.thinking) : ""}${o.serviceTier ? " · " + esc(o.serviceTier) : ""}. ` + "Does no work itself: it gets the steps one at a time, starts sub-agents, and decides when to move on.") + `<div class="link"><button class="add" data-insert="0" title="Add a step here">+</button></div>`;
+    return card("__trigger", "Trigger", (d.trigger === "task" ? "Task in Intelligence" : d.trigger === "email" ? "Email" : d.trigger === "voice_memo" ? "Voice memo" : "By hand") + (d.apiTrigger ? " + API" : ""), (d.trigger === "task" ? "A task submitted on the Workflows page. It becomes " + V("input") + "." : d.trigger === "email" ? esc(emailSummary(d.email)) + (mailbox ? ` to <b>${esc(mailbox)}</b>` : "") + ". The email becomes " + V("input") + "." : d.trigger === "voice_memo" ? "A new PDW recording matching the filter. The first 1000 transcript characters become " + V("input") + " with instructions for fetching the full transcript." : "Someone presses Run and types what it should do.") + (d.apiTrigger ? " Also starts via <code>POST /api/workflow-api/runs</code>." : "") + (isV2(d) ? ` Runs in its own V2 container on <b class="mono">${esc(d.host || "any container host")}</b>.` : ` Runs on <b class="mono">${esc(d.host || "no host yet")}</b>.`) + ` Priority: <b>${esc(d.priority || "automatic (" + (d.trigger === "email" || d.trigger === "voice_memo" ? "immediate" : "normal") + ")")}</b>.`) + `<div class="link"></div>` + card("__project", "Before the orchestrator", "Find the project", p.mode === "fixed" ? `Always ${esc(allRepos.find((r) => r.directory === p.directory)?.project || "")} <span class="mono">${esc(p.directory)}</span>.` : p.mode === "map" ? `Mapped from input keys (${(p.routes || []).length} ${(p.routes || []).length === 1 ? "route" : "routes"}${p.treeSource?.directory ? " · Git-verified tree" : ""}). Fails closed on unmapped or mixed keys.` : `An agent (${esc(p.provider)}${p.model ? " · " + esc(p.model) : ""}) picks one of the host's repositories, or none. Then the worktree is made.`) + `<div class="link"></div>` + card("__orch", "In the worktree", "Orchestrator", `${esc(o.provider)}${o.model ? " · " + esc(o.model) : ""}${o.thinking ? " · " + esc(o.thinking) : ""}${o.serviceTier ? " · " + esc(o.serviceTier) : ""}. ` + "Does no work itself: it gets the steps one at a time, starts sub-agents, and decides when to move on.") + `<div class="link"><button class="add" data-insert="0" title="Add a step here">+</button></div>`;
   }
   function stepCards() {
     return def().steps.map((s, i) => `<div class="node click k-${s.kind}${sel === s.id ? " sel" : ""}" data-id="${esc(s.id)}" draggable="true">
@@ -103,7 +103,14 @@
     ${i < def().steps.length - 1 ? `<div class="link"><button class="add" data-insert="${i + 1}" title="Add a step here">+</button></div>` : ""}`).join("") + `<p class="hint" style="margin:.8rem 0 0 .2rem">After the last step, <code>next</code> finishes the run.</p>
     <div style="margin-top:.6rem;display:flex;gap:.4rem">${Object.keys(KIND).map((k) => `<button class="btn sm ghost" data-append="${k}">+ ${KIND[k]}</button>`).join("")}</div>`;
   }
+  function isV2(d) {
+    return d.runtime === "v2" || d.runtime === "container";
+  }
   function repoPicker(p) {
+    if (isV2(def())) {
+      return `<label>The repository's URL</label><input data-p="directory" value="${esc(p.directory)}" placeholder="https://github.com/owner/repo">
+    <p class="hint">A V2 run clones it in its own container, on the run's branch.</p>`;
+    }
     const host = def().host ?? "";
     const repos = allRepos.filter((r) => r.hosts.includes(host));
     const known = repos.some((r) => r.directory === p.directory);
@@ -321,6 +328,8 @@
       const hostOpts = hosts.map((h) => [h, h]);
       if (d.host && !hosts.includes(d.host))
         hostOpts.push([d.host, d.host + " (not in this account)"]);
+      if (isV2(d))
+        hostOpts.unshift(["", "Any container host of the pool"]);
       return panel("Trigger", "", `<label>Starts when</label><select data-d="trigger">${opts([
         ["task", "A task is submitted on the Workflows page"],
         ["manual", "Someone presses Run"],
@@ -336,8 +345,10 @@
         ["immediate", "Immediate — skip the queue"]
       ], d.priority || "")}</select>
     <p class="hint">Automatic uses Immediate for email and voice memos, Normal otherwise. Immediate starts ahead of waiting runs, even when the host is busy. It can increase host load. Startup retries still wait for a ready host. Save to apply to future runs.</p>
-    <label>Runs on</label><select data-d="host">${d.host ? "" : `<option value="" selected disabled>Pick a host</option>`}${opts(hostOpts, d.host || "")}</select>
-    <p class="hint">Every run of this workflow happens on this host: its project is found among the host's repositories, and its worktree and agents are made there.</p>
+    <label style="display:flex;align-items:center;gap:.45rem;margin-top:.7rem;font-weight:500"><input type="checkbox" id="runtime-v2-toggle"${isV2(d) ? " checked" : ""}> Run in a V2 container (runtime v2)</label>
+    <p class="hint">Each run gets its own container on a container host of the pool, from the published runtime image, and its project finder, orchestrator and sub-agents all run in it, with model calls through the Agent API gateway. The host below pins it; leave it empty for any container host. The server must have WORKFLOW_CONTAINER_RUNTIME on. Off: runs use the host's Paseo (V1).</p>
+    <label>Runs on</label><select data-d="host">${d.host || isV2(d) ? "" : `<option value="" selected disabled>Pick a host</option>`}${opts(hostOpts, d.host || "")}</select>
+    <p class="hint">${isV2(d) ? "A V2 run's container goes on this host, or on any container host of the pool when none is picked." : "Every run of this workflow happens on this host: its project is found among the host's repositories, and its worktree and agents are made there."}</p>
     ${d.apiTrigger || apiKeys.length > 0 ? apiKeysPanel(!!d.apiTrigger) : ""}`);
     }
     if (sel === "__project") {
@@ -453,6 +464,18 @@ Otherwise write Zach a note in Markdown with …, ask him, and do what his reply
       revokedAt
     }));
   }
+  function bindRuntime() {
+    const toggle = $("#runtime-v2-toggle");
+    if (!toggle)
+      return;
+    toggle.onchange = () => {
+      if (toggle.checked)
+        def().runtime = "v2";
+      else
+        delete def().runtime;
+      markDirty(true);
+    };
+  }
   function bindAPIKeys() {
     const toggle = $("#api-trigger-toggle");
     if (toggle) {
@@ -553,6 +576,7 @@ Otherwise write Zach a note in Markdown with …, ask him, and do what his reply
     if (modelGroupsButton)
       modelGroupsButton.onclick = () => window.modelGroups?.open();
     bindAPIKeys();
+    bindRuntime();
     $$("#pipe .node").forEach((el) => {
       el.onclick = (e) => {
         if (e.target instanceof Element && e.target.closest("[data-del]"))

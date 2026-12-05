@@ -359,7 +359,7 @@ func (e *Engine) applyWorkflowState(ctx context.Context, tx pgx.Tx, account int6
 	if err := validateModelTokens(ctx, tx, account, s.Definition); err != nil {
 		return "", nil, err
 	}
-	if err := ownsHost(ctx, tx, account, s.Definition.Host); err != nil {
+	if err := ownsDefinitionHost(ctx, tx, account, s.Definition); err != nil {
 		return "", nil, err
 	}
 	if err := uniqueEmailTrigger(ctx, tx, account, id, s.Definition); err != nil {

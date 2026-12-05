@@ -399,6 +399,12 @@ func TestV2RunsRefusedWhileTheRuntimeIsOff(t *testing.T) {
 		ID string `json:"id"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &wf)
+	// A V2 workflow may leave its host out: its runs go to any container host of the pool.
+	d.Host = ""
+	anyHost, _ := json.Marshal(map[string]any{"name": "Any host", "definition": d})
+	if rec := call(t, h, http.MethodPost, "/api/workflows", string(anyHost), sameOriginFetch); rec.Code != http.StatusCreated {
+		t.Fatalf("a V2 workflow with no host: %d %s", rec.Code, rec.Body)
+	}
 	rec = call(t, h, http.MethodPost, "/api/workflow-runs", `{"workflowId":"`+wf.ID+`","input":"x"}`, sameOriginFetch)
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "WORKFLOW_CONTAINER_RUNTIME") {
 		t.Fatalf("a V2 run with the runtime off: %d %s", rec.Code, rec.Body)

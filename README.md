@@ -261,7 +261,7 @@ The hierarchy is hosts > workspaces > agents:
   bytes, every 30 seconds; Run container liveness (V2), below) and `model_prices` (list API prices per million tokens from a date, the same for every
   account). `derived_credentials` also keeps a gateway token's `cap_tokens`, `cap_source`
   (`requested`, `workflow_median` or `default`) and `cap_exceeded_at`, and `workflow_runs.status`
-  may be `waiting_budget` (V2 runs only). Views: `run_llm_usage` (per run, provider and model),
+  may be `waiting_budget`, `waiting_gateway` or `waiting_quota` (V2 runs only; V2 workflow runs). Views: `run_llm_usage` (per run, provider and model),
   `workflow_llm_usage` (per workflow), `login_llm_usage_hourly` (per login and hour),
   `gateway_health` (per login over the last hour: errors, rate limits, TTFB p50/p95, cooling),
   `gateway_token_budgets` (each gateway token's use against its cap: `scope` `run` or
@@ -909,9 +909,11 @@ creates and removes them; V1's `--network host` sandboxes are untouched.
 `internal/runner` runs a V2 workflow run (`workflow_runs.runtime = 'container'`) in one container
 per run, from the runtime image, on the run's fenced network, and a V2 Grimm session's container
 the same way, keyed by the session's id (Grimm on containers (V2), below). Nothing in V1 starts
-one: the pool scheduler (below) places container runs on hosts, but nothing yet sends a placed
-run's `run_container_create` (a placed container session's is sent, with
-`GRIMM_CONTAINER_RUNTIME=on`), and a host only runs them with `HOST_RUNNER=on`.
+one: the pool scheduler (below) places container runs on hosts and, with
+`WORKFLOW_CONTAINER_RUNTIME=on`, sends a placed run's `run_container_create` (V2 workflow runs,
+below; a placed container session's is sent with `GRIMM_CONTAINER_RUNTIME=on`), and a host only
+runs them with `HOST_RUNNER=on`. A run with no repository yet (its project finder's) gets a
+container with no checkout: its agents work in `/work/home`, and it keeps no checkpoints.
 
 - **Host commands.** `run_container_create {runId, generation, image (pinned by digest), repo,
   branch, base, cpus, memoryMb, pidsLimit, providers, routes, capTokens, noPaseo, noRestore,
@@ -1724,8 +1726,8 @@ capacity frame arrives. Nothing in V1's queue reads the capacity: it still admit
 
 ### Pool scheduler (V2)
 
-`internal/scheduler` places V2 container runs (`workflow_runs.runtime = 'container'`, not enabled
-yet) and container Grimm sessions (Grimm on containers (V2), below) on hosts. V1 (`paseo`) runs,
+`internal/scheduler` places V2 container runs (`workflow_runs.runtime = 'container'`: V2 workflow
+runs, below) and container Grimm sessions (Grimm on containers (V2), below) on hosts. V1 (`paseo`) runs,
 sessions and hosts are never its business: the queue above still places them. The server runs a
 pass every 15 seconds.
 
@@ -1808,6 +1810,52 @@ are not placed while it is off: they wait in their pool until it is on again.
 Not yet: the supervisor does not yet start the session's manager and workers in the container's
 Paseo daemon (the host reaches it over the session's socket, `runner.Manager.Paseo`), so a
 container session's messages wait; and its workers share its one container.
+
+### V2 workflow runs
+
+A workflow's definition names its runtime: `"runtime"` absent, `"v1"` or `"paseo"` runs on the
+host's Paseo daemon as above (V1, the default, unchanged); `"v2"` (or `"container"`) runs each run
+in its own run container (`workflow_runs.runtime = 'container'`). The editor shows it as the Run in
+a V2 container toggle in the Trigger panel. A V2 workflow's runs start only when the server has
+`WORKFLOW_CONTAINER_RUNTIME=on` (else 400); `internal/workflow/container_runs.go` drives them.
+
+- **Definition.** A fixed project is the repository's URL (`https://github.com/<owner>/<repo>`,
+  which the container clones), not a host directory; a mapped project is refused (its routes are
+  host directories). The host is optional: empty or `auto` is any container host of the pool, a
+  host of the account pins it. A run cannot wait on dependencies yet.
+- **Start.** The run is `queued` in the pool (`scheduler.Enqueue`, with the host as its affinity),
+  with the repository when the project is fixed or the caller named one (an https URL). A pool no
+  host of which could ever take it answers 409.
+- **Launch.** Placing it, the pool scheduler calls `Engine.LaunchContainer`, which queues the run's
+  `run_container_create` on that host: the newest published runtime image, the run's repository
+  and branch (`wf-<workflow>-<task>-<id12>`), the booked CPUs and memory, the providers the
+  definition may use (the enabled ones) and the next container generation. The run is `starting`
+  with the create as its pending command. A failed create fails the run.
+- **Agents.** When the create succeeds (the container is ready), the engine starts the project
+  finder (no repository yet), or the orchestrator, in the container's own Paseo daemon: its
+  `create_agent` or `create_workspace` carries `runContainer` (the run's id), and the host runs it
+  over the run's socket (`runner.Manager.Paseo`), never its own daemon, with no login lease (the
+  container's agents use the gateway's logins), no host worktree (the checkout is already on the
+  run's branch, at `/work/<repo>`) and no provider check. The orchestrator's sub-agents start in
+  the same daemon with `paseo run`, so every agent of the run is in its container. Answers, added
+  input, the finder's archiving and the other agent commands of the run go the same way.
+- **Project.** The finder lists the https origins of the account's hosts' repositories and answers
+  with `intelligence workflow project <url>` (or `none`) through the agent socket. A URL restarts
+  the run in the next container generation, which clones it; `none` starts the orchestrator in the
+  finder's container's home.
+- **Moves and the end.** Moves come through the container's agent socket as in V1. Each `next`,
+  `back` and `skip` checkpoints the container, and the end of the run (succeeded, failed or
+  canceled) removes it after a last checkpoint. A run placed again after its host was lost starts
+  a new orchestrator in the new container, from the last checkpoint, at the step it was on.
+- **Waits.** A V2 run holds its container while it waits. Besides `waiting` (an ask) and
+  `waiting_budget` (over its token cap, set by the gateway), the server's minute stall worker
+  (`ReconcileContainerWaits`) moves a `running` run to `waiting_gateway` while its liveness is
+  `gateway_down`, and to `waiting_quota` while the gateway's last answer to it in ten minutes
+  refused it for want of a login (`gateway_requests.error_type = 'intelligence_no_login'`), and
+  back to `running` when that clears (a `resumed` event) or the orchestrator moves.
+
+Not yet: gate attestations, the land service and sign-off policy (T3.2 to T3.4); a run's agents'
+transcripts are not copied from its container; a mapped project.
 
 ### The eBPF probe
 
@@ -4373,8 +4421,9 @@ origin (another site's request is refused with 403), and those with a body must 
 - `POST /api/v2/runs/{id}/credentials` and `POST /api/v2/grimm/sessions/{id}/credentials` with
   `{"container_id", "generation", "image_digest"}` and `Authorization: Bearer <the host key>`: a
   container's `irt_` root (Run credentials, above). 201 `{"credential_id", "token", "generation",
-  "hard_expires_at", "idle_timeout_seconds"}` (`Cache-Control: no-store`); 403 for a run or session
-  placed on another host, 404 for none in the account, 409 for one ended, not on the `container`
+  "hard_expires_at", "idle_timeout_seconds"}` (`Cache-Control: no-store`); 403 when `image_digest`
+  is not a published runtime image (`runtime_images.digest`: the container-image allowlist, checked
+  before anything is minted) or for a run or session placed on another host, 404 for none in the account, 409 for one ended, not on the `container`
   runtime, or held by a newer generation.
 - `POST /api/v2/run-credentials/heartbeat` `{"container_id"}`, `.../revoke` `{"container_id",
   "reason"}` (`container_exit`, `manual` or `anomaly`) and `.../gateway-tokens` `{"container_id",
@@ -4681,6 +4730,9 @@ Server:
 - `GRIMM_CONTAINER_RUNTIME`: optional (V2); `on` lets a Grimm session run on the container runtime
   (Grimm on containers (V2)); unset or `off`, every session is V1 (Paseo). Anything else stops the
   server.
+- `WORKFLOW_CONTAINER_RUNTIME`: optional (V2); `on` lets a workflow with `"runtime": "v2"` start
+  runs, each in its own run container placed by the pool scheduler (V2 workflow runs); unset or
+  `off`, such a run is refused (400) and V1 is untouched. Anything else stops the server.
 - `HOST_MONITORING_ORDER`: optional; comma-separated host names to list first on Host monitoring
   (`/resources`), in that order (for example `host-a,host-b,host-c`). Remaining hosts follow by
   name. Unset, all hosts are listed by name.

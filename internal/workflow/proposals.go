@@ -189,7 +189,7 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 			if err := validateModelTokens(ctx, tx, account, r.Workflow.Definition); err != nil {
 				return err
 			}
-			if err := ownsHost(ctx, tx, account, r.Workflow.Definition.Host); err != nil {
+			if err := ownsDefinitionHost(ctx, tx, account, r.Workflow.Definition); err != nil {
 				return err
 			}
 			if err := uniqueEmailTrigger(ctx, tx, account, r.WorkflowID, r.Workflow.Definition); err != nil {

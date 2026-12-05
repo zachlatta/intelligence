@@ -64,6 +64,8 @@ interface WorkflowDefinition {
   trigger: string;
   apiTrigger?: boolean;
   priority?: string;
+  // "v2": every run in its own container (finder, orchestrator, sub-agents); absent or "v1": the host's Paseo.
+  runtime?: string;
   host?: string;
   project: ProjectConfig;
   orchestrator: AgentConfig;
@@ -264,7 +266,10 @@ function fixedCards(): string {
               " with instructions for fetching the full transcript."
             : "Someone presses Run and types what it should do.") +
         (d.apiTrigger ? " Also starts via <code>POST /api/workflow-api/runs</code>." : "") +
-        ` Runs on <b class="mono">${esc(d.host || "no host yet")}</b>. Priority: <b>${esc(d.priority || "automatic (" + (d.trigger === "email" || d.trigger === "voice_memo" ? "immediate" : "normal") + ")")}</b>.`,
+        (isV2(d)
+          ? ` Runs in its own V2 container on <b class="mono">${esc(d.host || "any container host")}</b>.`
+          : ` Runs on <b class="mono">${esc(d.host || "no host yet")}</b>.`) +
+        ` Priority: <b>${esc(d.priority || "automatic (" + (d.trigger === "email" || d.trigger === "voice_memo" ? "immediate" : "normal") + ")")}</b>.`,
     ) +
     `<div class="link"></div>` +
     card(
@@ -309,7 +314,16 @@ function stepCards(): string {
 
 // repoPicker is the repositories as a dropdown, with the one saved (if no host reports it) and
 // "Another directory…", which shows a field to type it.
+// isV2 says whether the workflow's runs run in V2 run containers (runtime "v2").
+function isV2(d: WorkflowDefinition): boolean {
+  return d.runtime === "v2" || d.runtime === "container";
+}
+
 function repoPicker(p: ProjectConfig): string {
+  if (isV2(def())) {
+    return `<label>The repository's URL</label><input data-p="directory" value="${esc(p.directory)}" placeholder="https://github.com/owner/repo">
+    <p class="hint">A V2 run clones it in its own container, on the run's branch.</p>`;
+  }
   const host = def().host ?? "";
   const repos = allRepos.filter((r) => r.hosts.includes(host));
   const known = repos.some((r) => r.directory === p.directory);
@@ -568,6 +582,7 @@ function inspector(): string {
   if (sel === "__trigger") {
     const hostOpts: [string, string][] = hosts.map((h) => [h, h]);
     if (d.host && !hosts.includes(d.host)) hostOpts.push([d.host, d.host + " (not in this account)"]);
+    if (isV2(d)) hostOpts.unshift(["", "Any container host of the pool"]);
     return panel(
       "Trigger",
       "",
@@ -592,8 +607,10 @@ function inspector(): string {
       d.priority || "",
     )}</select>
     <p class="hint">Automatic uses Immediate for email and voice memos, Normal otherwise. Immediate starts ahead of waiting runs, even when the host is busy. It can increase host load. Startup retries still wait for a ready host. Save to apply to future runs.</p>
-    <label>Runs on</label><select data-d="host">${d.host ? "" : `<option value="" selected disabled>Pick a host</option>`}${opts(hostOpts, d.host || "")}</select>
-    <p class="hint">Every run of this workflow happens on this host: its project is found among the host's repositories, and its worktree and agents are made there.</p>
+    <label style="display:flex;align-items:center;gap:.45rem;margin-top:.7rem;font-weight:500"><input type="checkbox" id="runtime-v2-toggle"${isV2(d) ? " checked" : ""}> Run in a V2 container (runtime v2)</label>
+    <p class="hint">Each run gets its own container on a container host of the pool, from the published runtime image, and its project finder, orchestrator and sub-agents all run in it, with model calls through the Agent API gateway. The host below pins it; leave it empty for any container host. The server must have WORKFLOW_CONTAINER_RUNTIME on. Off: runs use the host's Paseo (V1).</p>
+    <label>Runs on</label><select data-d="host">${d.host || isV2(d) ? "" : `<option value="" selected disabled>Pick a host</option>`}${opts(hostOpts, d.host || "")}</select>
+    <p class="hint">${isV2(d) ? "A V2 run's container goes on this host, or on any container host of the pool when none is picked." : "Every run of this workflow happens on this host: its project is found among the host's repositories, and its worktree and agents are made there."}</p>
     ${d.apiTrigger || apiKeys.length > 0 ? apiKeysPanel(!!d.apiTrigger) : ""}`,
     );
   }
@@ -725,6 +742,16 @@ async function refreshAPIKeys(): Promise<void> {
   }));
 }
 
+function bindRuntime(): void {
+  const toggle = $<HTMLInputElement>("#runtime-v2-toggle");
+  if (!toggle) return;
+  toggle.onchange = () => {
+    if (toggle.checked) def().runtime = "v2";
+    else delete def().runtime;
+    markDirty(true);
+  };
+}
+
 function bindAPIKeys(): void {
   const toggle = $<HTMLInputElement>("#api-trigger-toggle");
   if (toggle) {
@@ -821,6 +848,7 @@ function bind(): void {
   const modelGroupsButton = $<HTMLButtonElement>("#inspector [data-model-groups-open]");
   if (modelGroupsButton) modelGroupsButton.onclick = () => window.modelGroups?.open();
   bindAPIKeys();
+  bindRuntime();
 
   $$<HTMLElement>("#pipe .node").forEach((el) => {
     el.onclick = (e) => {

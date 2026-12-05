@@ -64,6 +64,15 @@ func (e *Engine) enqueueAgentCmd(ctx context.Context, tx pgx.Tx, r run, kind str
 	return fleet.EnqueueTx(ctx, tx, r.Host, kind, args, ttl, e.Now())
 }
 
+// ownsDefinitionHost refuses a definition whose host is not account's. A V2 workflow may name
+// none (or auto): its runs go to any container host of the pool.
+func ownsDefinitionHost(ctx context.Context, tx pgx.Tx, account int64, d Definition) error {
+	if d.IsV2() && (d.Host == "" || d.Host == HostAuto) {
+		return nil
+	}
+	return ownsHost(ctx, tx, account, d.Host)
+}
+
 // startContainerRunTx makes a V2 run of workflowID (definition d at version) and puts it in its
 // pool for the scheduler to place. chosen is the host the caller picked ("" for the workflow's,
 // auto for any).
