@@ -15,7 +15,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-# PATH, RUNTIME_GATEWAY_CA and any HOST_SERVER/HOST_TOKEN, RUNTIME_AGY for this host
+# PATH, RUNTIME_GATEWAY_CA and any HOST_SERVER/HOST_KEY_FILE, RUNTIME_AGY for this host
 EnvironmentFile=-%h/.config/intelligence/runtime-image-rebuild.env
 WorkingDirectory=%h/.local/share/intelligence-runtime-image
 ExecStartPre=/usr/bin/git -C %h/.local/share/intelligence-runtime-image fetch --quiet origin main

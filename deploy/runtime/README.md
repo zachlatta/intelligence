@@ -168,7 +168,7 @@ changes in the checkout. `RUNTIME_REBUILD_NO_PUBLISH=1` builds and checks withou
 publishing; `RUNTIME_REBUILD_SKIP_REFRESH=1` builds from the committed pins.
 
 To set up a builder: a permanent, enrolled host (`~/.config/intelligence/host.env` and
-`host.key`, or `HOST_SERVER`/`HOST_TOKEN` in the env file) named in the server's
+`host.key`, or `HOST_SERVER`/`HOST_KEY_FILE` in the env file) named in the server's
 `RUNTIME_IMAGE_PUBLISHERS`, with Docker logged in to `ghcr.io` with a `write:packages` token
 (`registry-login` with that token's file), Go, git, python3 and `agy`. Clone the repository to
 `~/.local/share/intelligence-runtime-image`, keep the gateway CA certificate (no key) on the host,

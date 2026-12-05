@@ -13,7 +13,7 @@
 # of main (deploy/runtime/systemd/runtime-image-rebuild.service updates its own checkout before
 # each run, then runs this). It needs what build needs, a `docker login ghcr.io` that may write
 # packages, and this host's Intelligence key (~/.config/intelligence/host.env and host.key, or
-# HOST_SERVER and HOST_TOKEN in the environment).
+# HOST_SERVER and HOST_KEY_FILE in the environment).
 #
 # Environment:
 #   RUNTIME_GATEWAY_CA            required: the gateway CA certificate (no key) the image trusts
