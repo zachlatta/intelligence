@@ -856,8 +856,8 @@ than of a host's daemon. Claude Code and Codex list their models offline; Antigr
 from its backend, so it is recorded unavailable. A host with `HOST_RUNNER=on` runs it as a run
 container (Run containers (V2)), from the newest published image; V1 hosts, sandboxes and devboxes
 are unchanged. The image builder rebuilds and publishes it every Monday, Wednesday and Friday
-(`deploy/runtime/rebuild` and its user timer), after the devbox image, with the same refreshed
-pins. Each container host pulls it with its own Docker login to GHCR, a `read:packages` token
+(`deploy/runtime/rebuild` and its user timer), after the devbox image, normally with the same
+refreshed pins. Each container host pulls it with its own Docker login to GHCR, a `read:packages` token
 that `deploy/runtime/registry-login` hands to `docker login` (`deploy/runtime/README.md`).
 
 ### Run network isolation (V2)

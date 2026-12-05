@@ -158,7 +158,7 @@ Friday at 10:00 UTC (`systemd/runtime-image-rebuild.timer`), after that day's de
 
 1. `deploy/devbox/refreshversions` writes a copy of `versions.env` to `.factory-scratch/runtime/`
    with every input at its newest release at least a day old (the devbox rebuild's rule, so both
-   images run the same CLIs); the version ends in `-v<hash of its pins>`.
+   images normally run the same CLIs); the version ends in `-v<hash of its pins>`.
 2. `build` builds, checks and pushes it (`RUNTIME_PUSH=1`) with the gateway CA.
 3. `intelligence runtime-image publish` records it; then the local tags are removed and the
    manifest is kept in `.factory-scratch/runtime/`.

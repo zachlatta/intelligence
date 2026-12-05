@@ -1,5 +1,5 @@
 # Every Monday, Wednesday and Friday, after the devbox image's rebuild (07:00 UTC) has had time to
-# finish, so a fresh runtime image runs the same refreshed CLIs as that day's devbox image.
+# finish, so a fresh runtime image normally runs the same refreshed CLIs as that day's devbox image.
 [Unit]
 Description=Rebuild the intelligence-runtime image every two or three days
 
