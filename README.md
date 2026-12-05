@@ -911,8 +911,9 @@ creates and removes them; V1's `--network host` sandboxes are untouched.
   tailnet names and carry data out in them. `192.0.2.1` (`netfw.DNSServer`, in TEST-NET-1) makes it
   forward from the container's namespace instead, where the run's chain rejects the query; no
   policy may admit TEST-NET-1 or make the sinkhole a gateway. `--dns-search .` drops the host's
-  search domains, which name the tailnet. Containers reach the gateway by address (or an
-  `/etc/hosts` entry), and proxied clients send hostnames for the gateway to resolve.
+  search domains, which name the tailnet. Containers reach the gateway by address or by the
+  `/etc/hosts` entry the host adds for its name (`HOST_RUNNER_GATEWAY_ADDRS`), and proxied clients
+  send hostnames for the gateway to resolve.
 
 ### Run containers (V2)
 
@@ -5130,7 +5131,11 @@ Host (in `~/.config/intelligence/host.env`):
 - `HOST_RUNNER_GATEWAY_URL`: required with `HOST_RUNNER`; the gateway's provider routes as run
   containers reach them, `https://<gateway>:<port>` (their `INTELLIGENCE_GATEWAY_URL`).
 - `HOST_RUNNER_GATEWAY_ADDRS`: required with `HOST_RUNNER`; the gateway's addresses,
-  comma-separated: the only ones a run network may reach (ports 8443 and 3128).
+  comma-separated: the only ones a run network may reach (ports 8443 and 3128). A run network
+  resolves no names, so the host names in `HOST_RUNNER_GATEWAY_URL` and `HOST_RUNNER_GATEWAY_PROXY`
+  go into each run container's `/etc/hosts` (`--add-host`) at the first of these (IPv4 first), and,
+  with a proxy, its `NO_PROXY` adds the gateway's host, so the CLIs reach the provider routes
+  directly and not through the CONNECT port (which refuses the gateway's own tailnet address).
 - `HOST_RUNNER_GATEWAY_PROXY`: the gateway's CONNECT port as containers reach it, `<host>:<port>`;
   default `HOST_RUNNER_GATEWAY_URL`'s host, port 3128.
 - `HOST_RUNNER_NFT`: the nft command with any prefix that gives it `CAP_NET_ADMIN`, such as

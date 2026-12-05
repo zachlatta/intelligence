@@ -22,6 +22,7 @@ type hostRunner struct {
 	StateDir     string       // HOST_RUNNER_STATE_DIR; default ~/.local/state/intelligence-runs
 	GatewayURL   string       // HOST_RUNNER_GATEWAY_URL: the gateway's provider routes, https://<gateway>:<port>
 	GatewayProxy string       // HOST_RUNNER_GATEWAY_PROXY: its CONNECT port, host:port; default the URL's host, 3128
+	Hosts        []string     // /etc/hosts entries (name:addr) for the URL's and proxy's names, at a HOST_RUNNER_GATEWAY_ADDRS address
 	Policy       netfw.Policy // HOST_RUNNER_GATEWAY_ADDRS: the gateway's addresses, the only ones run networks reach
 	NFT          []string     // HOST_RUNNER_NFT: the nft command, e.g. "sudo -n nft"; default nft
 	Binary       string       // HOST_RUNNER_BINARY: the intelligence binary containers mount; default this one
@@ -102,6 +103,7 @@ func hostRunnerConfig(getenv func(string) string, executable func() (string, err
 	if err := r.Policy.Validate(); err != nil {
 		return nil, fmt.Errorf("HOST_RUNNER_GATEWAY_ADDRS: %w", err)
 	}
+	r.Hosts = gatewayHosts(addrs, u.Hostname(), r.GatewayProxy)
 	r.NFT = strings.Fields(getenv("HOST_RUNNER_NFT"))
 	if r.Binary == "" {
 		if r.Binary, err = executable(); err != nil {
@@ -112,6 +114,37 @@ func hostRunnerConfig(getenv func(string) string, executable func() (string, err
 		return nil, fmt.Errorf("HOST_RUNNER_BINARY %q: want an absolute path", r.Binary)
 	}
 	return r, nil
+}
+
+// gatewayHosts is the /etc/hosts entries for the gateway's names among hostports (a host or
+// host:port; addresses need none), each at the first IPv4 address of addrs, else the first: a run
+// network resolves no names (README, Run network isolation, DNS).
+func gatewayHosts(addrs []netip.Addr, hostports ...string) []string {
+	at := addrs[0]
+	for _, a := range addrs {
+		if a.Unmap().Is4() {
+			at = a.Unmap()
+			break
+		}
+	}
+	addr := at.String()
+	if at.Is6() {
+		addr = "[" + addr + "]"
+	}
+	var hosts []string
+	seen := map[string]bool{}
+	for _, hp := range hostports {
+		h := hp
+		if host, _, err := net.SplitHostPort(hp); err == nil {
+			h = host
+		}
+		if _, err := netip.ParseAddr(h); err == nil || h == "" || seen[h] {
+			continue
+		}
+		seen[h] = true
+		hosts = append(hosts, h+":"+addr)
+	}
+	return hosts
 }
 
 // runCheckpointsConfig reads RUN_CHECKPOINTS_S3_* (V2): the object storage run checkpoints go to.
@@ -138,7 +171,7 @@ func runCheckpointsConfig(getenv func(string) string) (*devbox.ObjectStore, erro
 // runnerManagerConfig is the host's runner.HostConfig, less what needs the running client.
 func (r *hostRunner) managerConfig() runner.HostConfig {
 	return runner.HostConfig{StateDir: r.StateDir, Policy: r.Policy, Binary: r.Binary, GatewayURL: r.GatewayURL,
-		GatewayProxy: r.GatewayProxy, GitName: r.GitName, GitEmail: r.GitEmail, TranscriptDir: r.TranscriptDir, Engine: runner.Docker{},
+		GatewayProxy: r.GatewayProxy, Hosts: r.Hosts, GitName: r.GitName, GitEmail: r.GitEmail, TranscriptDir: r.TranscriptDir, Engine: runner.Docker{},
 		Network: &netfw.Manager{NFT: r.NFT}}
 }
 

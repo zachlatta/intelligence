@@ -36,6 +36,7 @@ type ContainerSpec struct {
 	Mounts    []Mount
 	Tmpfs     []string // target:options
 	Network   []string // netfw.ContainerArgs
+	Hosts     []string // /etc/hosts entries, name:addr (--add-host): the gateway's names, which a run network cannot resolve
 	CPUs      float64
 	MemoryMB  int
 	PidsLimit int
@@ -75,6 +76,9 @@ func DockerRunArgs(s ContainerSpec) []string {
 	}
 	for _, k := range sortedKeys(s.Env) {
 		args = append(args, "-e", k+"="+s.Env[k])
+	}
+	for _, h := range s.Hosts {
+		args = append(args, "--add-host", h)
 	}
 	args = append(args, s.Network...)
 	args = append(args, s.Image)

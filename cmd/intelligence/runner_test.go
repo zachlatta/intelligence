@@ -55,6 +55,36 @@ func TestHostRunnerConfig(t *testing.T) {
 	}
 }
 
+// A run container cannot resolve names (its DNS is a sinkhole), so the gateway's names from
+// HOST_RUNNER_GATEWAY_URL and _PROXY go into its /etc/hosts, at the first gateway address (IPv4
+// first); an address in the URL needs no entry.
+func TestHostRunnerConfigGatewayHosts(t *testing.T) {
+	exe := func() (string, error) { return "/usr/local/bin/intelligence", nil }
+	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+	base := map[string]string{"HOST_RUNNER": "on", "HOME": "/home/someone", "HOST_RUNNER_GATEWAY_URL": "https://gw.example:8443",
+		"HOST_RUNNER_GATEWAY_ADDRS": "2001:db8::9, 203.0.113.9"}
+	r, err := hostRunnerConfig(env(base), exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(r.managerConfig().Hosts, ","); got != "gw.example:203.0.113.9" {
+		t.Fatalf("hosts %q", got)
+	}
+	base["HOST_RUNNER_GATEWAY_PROXY"] = "proxy.example:3128"
+	base["HOST_RUNNER_GATEWAY_ADDRS"] = "2001:db8::9"
+	if r, err = hostRunnerConfig(env(base), exe); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(r.managerConfig().Hosts, ","); got != "gw.example:[2001:db8::9],proxy.example:[2001:db8::9]" {
+		t.Fatalf("hosts %q", got)
+	}
+	base["HOST_RUNNER_GATEWAY_URL"], base["HOST_RUNNER_GATEWAY_ADDRS"] = "https://203.0.113.9:8443", "203.0.113.9"
+	delete(base, "HOST_RUNNER_GATEWAY_PROXY")
+	if r, err = hostRunnerConfig(env(base), exe); err != nil || len(r.managerConfig().Hosts) != 0 {
+		t.Fatalf("an address URL got hosts: %+v %v", r, err)
+	}
+}
+
 func TestRunCheckpointsConfig(t *testing.T) {
 	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
 	if s, err := runCheckpointsConfig(env(nil)); s != nil || err != nil {

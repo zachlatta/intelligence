@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -43,6 +44,9 @@ type HostConfig struct {
 	Binary       string
 	GatewayURL   string // INTELLIGENCE_GATEWAY_URL in the container
 	GatewayProxy string // INTELLIGENCE_GATEWAY_PROXY in the container
+	// Hosts are /etc/hosts entries (name:addr) every run container gets: the gateway's names at its
+	// address, since a run network resolves no names but its own containers' (netfw, DNS).
+	Hosts        []string
 	User         string // uid:gid the container runs as; default this process's, so the io and work directories are its
 	GitName      string
 	GitEmail     string
@@ -339,6 +343,9 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 			env[k] = v
 		}
 	}
+	if v := gatewayNoProxy(m.cfg.GatewayURL); v != "" && m.cfg.GatewayProxy != "" {
+		env["NO_PROXY"], env["no_proxy"] = v, v
+	}
 	if spec.NoPaseo {
 		env[EnvPaseo] = "off"
 	}
@@ -357,7 +364,7 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	cs := ContainerSpec{Name: name, Image: spec.Image, User: m.cfg.User, Env: env, Mounts: mounts,
 		Labels: map[string]string{LabelRun: spec.RunID, LabelGeneration: fmt.Sprint(spec.Generation),
 			LabelExpires: m.now().Add(ttl).UTC().Format(time.RFC3339)},
-		Tmpfs: []string{"/tmp:rw,nosuid,size=2g"}, Network: netArgs, CPUs: spec.CPUs, MemoryMB: spec.MemoryMB, PidsLimit: pids,
+		Tmpfs: []string{"/tmp:rw,nosuid,size=2g"}, Network: netArgs, Hosts: m.cfg.Hosts, CPUs: spec.CPUs, MemoryMB: spec.MemoryMB, PidsLimit: pids,
 		Cmd: []string{"intelligence", "runner"}}
 	if err := m.cfg.Engine.Run(ctx, cs); err != nil {
 		return fail(err)
@@ -1130,4 +1137,19 @@ func (m *Manager) copyTranscripts(runID, dir string) []TranscriptFile {
 		m.cfg.Logf("runner: run %s: copying its agents' transcripts: %v", runID, err)
 	}
 	return files
+}
+
+// imageNoProxy is the runtime image's own NO_PROXY (Dockerfile.runner): loopback, for the CLIs'
+// local traffic.
+const imageNoProxy = "localhost,127.0.0.1,::1"
+
+// gatewayNoProxy is a run container's NO_PROXY: the image's, plus the gateway's host, so the CLIs
+// send their base-URL requests to the gateway's provider routes directly rather than through its
+// CONNECT port, which refuses the gateway's own (tailnet) address. "" for a URL with no host.
+func gatewayNoProxy(gatewayURL string) string {
+	u, err := url.Parse(gatewayURL)
+	if gatewayURL == "" || err != nil || u.Hostname() == "" {
+		return ""
+	}
+	return imageNoProxy + "," + u.Hostname()
 }
