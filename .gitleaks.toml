@@ -21,3 +21,12 @@ description = "S3 documentation SigV4 example secret"
 targetRules = ["generic-api-key"]
 regexTarget = "secret"
 regexes = ['''^wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY$''']
+
+# RFC 6455's sample Sec-WebSocket-Key nonce (base64 of "the sample nonce", section 1.3), the
+# handshake key in internal/gateway's WebSocket tests. A WebSocket key is a public per-handshake
+# nonce, never a credential. Only that exact value is allowed.
+[[allowlists]]
+description = "RFC 6455 sample Sec-WebSocket-Key nonce"
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+regexes = ['''^dGhlIHNhbXBsZSBub25jZQ==$''']
