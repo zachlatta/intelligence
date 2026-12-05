@@ -44,7 +44,7 @@ type gpu struct {
 }
 
 // loadHosts reads account's container hosts of pool (runtime container or both) in name order, with
-// their availability at now, what their room-holding container runs booked, and their GPUs.
+// their availability at now, what their room-holding container runs and sessions booked, and their GPUs.
 func loadHosts(ctx context.Context, tx pgx.Tx, account int64, pool string, now time.Time) ([]*host, error) {
 	rows, err := tx.Query(ctx, `SELECT c.host, c.lifecycle, host_availability(h, $3), coalesce(c.arch, ''), c.docker_version, h.ephemeral,
 			c.labels, c.runtimes, c.capacity_at, coalesce(c.allocatable_cpus, 0), coalesce(c.allocatable_mem, 0),
@@ -83,10 +83,20 @@ func loadHosts(ctx context.Context, tx pgx.Tx, account int64, pool string, now t
 	for i, h := range hosts {
 		byName[h.name], names[i] = h, h.name
 	}
-	booked, err := tx.Query(ctx, `SELECT p.host, sum(p.req_cpus), sum(p.req_mem)::bigint, sum(p.req_disk)::bigint,
-			coalesce(sum(p.req_mem) FILTER (WHERE r.status = 'starting'), 0)::bigint
-		FROM run_placements p JOIN workflow_runs r ON r.id = p.run_id
-		WHERE p.host = ANY($1) AND `+holdsRoom+` GROUP BY p.host`, names)
+	// What placed, room-holding container runs and active container sessions booked; a session
+	// counts as starting until its current container is ready.
+	booked, err := tx.Query(ctx, `SELECT b.host, sum(b.cpus), sum(b.mem)::bigint, sum(b.disk)::bigint,
+			coalesce(sum(b.mem) FILTER (WHERE b.starting), 0)::bigint, count(*) FILTER (WHERE b.session)::int
+		FROM (
+			SELECT p.host, p.req_cpus AS cpus, p.req_mem AS mem, p.req_disk AS disk, r.status = 'starting' AS starting, false AS session
+			FROM run_placements p JOIN workflow_runs r ON r.id = p.run_id
+			WHERE p.host = ANY($1) AND `+holdsRoom+`
+			UNION ALL
+			SELECT p.host, p.req_cpus, p.req_mem, p.req_disk, NOT EXISTS (SELECT 1 FROM grimm_session_containers c
+				WHERE c.session_id = p.session_id AND c.generation = p.generation AND c.phase = 'ready'), true
+			FROM grimm_session_placements p JOIN grimm_sessions s ON s.id = p.session_id
+			WHERE p.host = ANY($1) AND `+sessionHoldsRoom+`
+		) b GROUP BY b.host`, names)
 	if err != nil {
 		return nil, err
 	}
@@ -94,12 +104,15 @@ func loadHosts(ctx context.Context, tx pgx.Tx, account int64, pool string, now t
 		var name string
 		var c float64
 		var m, d, st int64
-		if err := booked.Scan(&name, &c, &m, &d, &st); err != nil {
+		var sessions int
+		if err := booked.Scan(&name, &c, &m, &d, &st, &sessions); err != nil {
 			booked.Close()
 			return nil, err
 		}
 		if h, ok := byName[name]; ok && h != nil {
 			h.bookedCPUs, h.bookedMem, h.bookedDisk, h.startingMem = c, m, d, st
+			// host_capacity's active_runs counts workflow runs only; a session takes a slot too.
+			h.activeRuns += sessions
 		}
 	}
 	booked.Close()
@@ -109,6 +122,8 @@ func loadHosts(ctx context.Context, tx pgx.Tx, account int64, pool string, now t
 	gpus, err := tx.Query(ctx, `SELECT g.host, g.uuid, g.idx, g.model, g.vram_bytes,
 			EXISTS (SELECT 1 FROM run_placements p JOIN workflow_runs r ON r.id = p.run_id
 			        WHERE p.host = g.host AND g.uuid = ANY(p.gpu_uuids) AND `+holdsRoom+`)
+			OR EXISTS (SELECT 1 FROM grimm_session_placements p JOIN grimm_sessions s ON s.id = p.session_id
+			        WHERE p.host = g.host AND g.uuid = ANY(p.gpu_uuids) AND `+sessionHoldsRoom+`)
 		FROM host_gpus g WHERE g.host = ANY($1) ORDER BY g.host, g.idx`, names)
 	if err != nil {
 		return nil, err
