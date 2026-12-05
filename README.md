@@ -4852,6 +4852,7 @@ Each optional field is a case-insensitive substring; all filled fields must matc
 `words` and `without` search the title and full transcript. An empty filter `{}` accepts all.
 One memo starts one run: the matching workflow with the most filled fields wins, with the
 oldest workflow winning ties. Deleted workflows do not match.
+Only the owner's own recorders (PDW sources `apple_voice_memos` and `google_recorder`, a constant in `internal/voicememo`, not a workflow setting) start runs; other sources, such as `android_voicemails` and `android_call_recordings`, are kept as ignored receipts naming the source, so a caller's words never reach an agent as a request.
 
 The server reads PDW's scoped `GET /api/external-feeds/voice-memos` feed every second
 (`VOICE_MEMO_POLL_INTERVAL`), one read at a time. A read PDW takes long to answer is followed
