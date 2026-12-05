@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/webpush"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -61,6 +62,18 @@ func (g *v2Rig) moveCode(run, body string) (int, string) {
 	g.t.Helper()
 	rec := call(g.t, anon(g.h), http.MethodPost, "/api/workflow-runs/"+run+"/moves", body, map[string]string{"Authorization": "Bearer " + g.key})
 	return rec.Code, rec.Body.String()
+}
+
+// workMove is move out of a work step with the agent list the run's agent socket adds: without it
+// a V2 run does not leave a work step.
+func (g *v2Rig) workMove(run, body string) string {
+	g.t.Helper()
+	rec := call(g.t, anon(g.h), http.MethodPost, "/api/workflow-runs/"+run+"/moves", body, map[string]string{"Authorization": "Bearer " + g.key,
+		runner.AgentsHeader: runner.EncodeRunAgents([]runner.RunAgent{{ID: "agent-1"}})})
+	if rec.Code != http.StatusOK {
+		g.t.Fatalf("move %s: %d %s", body, rec.Code, rec.Body)
+	}
+	return rec.Body.String()
 }
 
 // lastMessage is the text of the newest message sent to run's orchestrator.
@@ -133,7 +146,7 @@ func TestV2SignoffMigrationNeedsZachAndParks(t *testing.T) {
 	}
 
 	g.commit(work, "internal/db/migrations/20261205T0600_add_table.sql", "CREATE TABLE t (id int);\n")
-	if out := g.move(run, `{"move":"next","summary":"built it"}`); !strings.Contains(out, "reading the change") {
+	if out := g.workMove(run, `{"move":"next","summary":"built it"}`); !strings.Contains(out, "reading the change") {
 		t.Fatalf("next into the sign-off said %s", out)
 	}
 	// While the change is read, the orchestrator cannot move past or ask.
@@ -239,7 +252,7 @@ func TestV2SignoffDocsOnlyAutoApproves(t *testing.T) {
 	wf := g.workflow("Write docs", signoffDefinition(g.repo, "risk", false))
 	run, work := g.startedRun(wf, "Document it")
 	g.commit(work, "docs/guide.md", "# Guide\n\nRun the tests before you push.\n")
-	g.move(run, `{"move":"next","summary":"wrote the guide"}`)
+	g.workMove(run, `{"move":"next","summary":"wrote the guide"}`)
 	if kinds := g.deliver(); strings.Join(kinds, ",") != "run_container_checkpoint,send_message" {
 		t.Fatalf("after next host-a ran %v", kinds)
 	}
@@ -278,7 +291,7 @@ func TestV2SignoffPolicies(t *testing.T) {
 		wf := g.workflow("Policy "+tc.name, signoffDefinition(g.repo, tc.policy, tc.requireHuman))
 		run, work := g.startedRun(wf, "Policy "+tc.name)
 		g.commit(work, "internal/db/migrations/20261205T0601_x.sql", "SELECT 1;\n")
-		out := g.move(run, `{"move":"next","summary":"built it"}`)
+		out := g.workMove(run, `{"move":"next","summary":"built it"}`)
 		if _, _, step := g.run(run); step != tc.step {
 			t.Fatalf("%s: step %d after next (%s)", tc.name, step, out)
 		}
@@ -310,7 +323,7 @@ func TestV2SignoffBrowser(t *testing.T) {
 	}
 	g.commit(work, "internal/db/migrations/20261205T0600_widgets.sql", "CREATE TABLE widgets (id bigint PRIMARY KEY);\n")
 	g.commit(work, "docs/widgets.md", "# Widgets\n")
-	g.move(run, `{"move":"next","summary":"Added the widgets table and its docs."}`)
+	g.workMove(run, `{"move":"next","summary":"Added the widgets table and its docs."}`)
 	g.deliver()
 	g.move(run, `{"move":"ask","note":"The change adds a migration (the widgets table), so it needs your sign-off. make test and make preflight pass."}`)
 	srv := serve(t, g.h)
