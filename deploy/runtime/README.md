@@ -9,8 +9,10 @@ to T2.4). V1 hosts, sandboxes and devboxes are unchanged.
 | --- | --- |
 | `../../Dockerfile.runner` | The image |
 | `build` | Builds it, checks it, captures its provider model catalog and writes its manifest; pushes with `RUNTIME_PUSH=1` |
+| `rebuild`, `systemd/` | Refresh the pins, build, push and publish; the builder's every-two-or-three-days timer |
+| `registry-login` | Logs a container host's Docker in to the private registry from a token file |
 | `rootfs/usr/local/bin/intelligence-runtime-env` | The entrypoint: points the CLIs at the gateway for one run |
-| `runtime_test.go` | Tests for the entrypoint, the Dockerfile's invariants and the placeholder scan (part of `make test`) |
+| `runtime_test.go`, `rebuild_test.go` | Tests for the entrypoint, the Dockerfile's invariants, the placeholder scan, `rebuild`, its units and `registry-login` (part of `make test`) |
 
 ## What is in it
 
@@ -122,5 +124,55 @@ SELECT provider, id, thinking, default_thinking FROM runtime_image_models
 WHERE digest = 'sha256:...' ORDER BY provider, position;
 ```
 
-Hosts will pull by digest with a read-only pull credential delivered per pull (T2.3/T2.4); none
-is stored on a host.
+New run containers start from the newest published image (`runtime_images` by `published_at`), so
+publishing a build rolls every later run onto it; a running container keeps its own.
+
+## Pull credentials on container hosts
+
+A host with `HOST_RUNNER=on` starts a run container with `docker run <image>@sha256:<digest>`, so
+Docker pulls the image with the credentials of the user that runs `intelligence host` (a user
+unit, so that user's `~/.docker/config.json` or its credential helper). The package is private,
+so every container host logs in to GHCR once, as that user:
+
+1. Make a GitHub personal access token (classic) with only `read:packages`, for an account that
+   can read the package (its owner, or one given read access in the package's settings). GHCR
+   takes no fine-grained tokens. The image builder needs `write:packages` instead, and that one
+   login also pulls, so a host that builds and runs containers needs only the builder's.
+2. Put it in `~/.config/intelligence/ghcr-pull.token`, mode 600, from the secret store, never
+   through a command line or a chat.
+3. Run `RUNTIME_REGISTRY_USER=<github user> deploy/runtime/registry-login`. It refuses a token
+   file anyone else can read and hands the token to `docker login ghcr.io --password-stdin`.
+   With `RUNTIME_REGISTRY_CHECK=ghcr.io/zachlatta/intelligence-runtime@sha256:<digest>` it then
+   pulls that image, to prove the login reads the package.
+
+Without a login, a launch fails at `docker run` with GHCR's `unauthorized` or `denied`, and the
+run rolls back. Rotating the token is the same three steps. Delivering a short-lived pull
+credential per pull, so no host keeps one, is later work.
+
+## Rebuilding on a schedule
+
+The image goes stale the way the devbox image does: its CLIs fall behind the fleet's and its
+catalog with them. So the image builder rebuilds and publishes it every Monday, Wednesday and
+Friday at 10:00 UTC (`systemd/runtime-image-rebuild.timer`), after that day's devbox rebuild
+(07:00 UTC), with `rebuild`:
+
+1. `deploy/devbox/refreshversions` writes a copy of `versions.env` to `.factory-scratch/runtime/`
+   with every input at its newest release at least a day old (the devbox rebuild's rule, so both
+   images run the same CLIs); the version ends in `-v<hash of its pins>`.
+2. `build` builds, checks and pushes it (`RUNTIME_PUSH=1`) with the gateway CA.
+3. `intelligence runtime-image publish` records it; then the local tags are removed and the
+   manifest is kept in `.factory-scratch/runtime/`.
+
+It refuses to start without `RUNTIME_GATEWAY_CA` (the server would refuse the image) or with local
+changes in the checkout. `RUNTIME_REBUILD_NO_PUBLISH=1` builds and checks without pushing or
+publishing; `RUNTIME_REBUILD_SKIP_REFRESH=1` builds from the committed pins.
+
+To set up a builder: a permanent, enrolled host (`~/.config/intelligence/host.env` and
+`host.key`, or `HOST_SERVER`/`HOST_TOKEN` in the env file) named in the server's
+`RUNTIME_IMAGE_PUBLISHERS`, with Docker logged in to `ghcr.io` with a `write:packages` token
+(`registry-login` with that token's file), Go, git, python3 and `agy`. Clone the repository to
+`~/.local/share/intelligence-runtime-image`, keep the gateway CA certificate (no key) on the host,
+put the host's `PATH`, `RUNTIME_GATEWAY_CA=<its path>` and any `RUNTIME_AGY` in
+`~/.config/intelligence/runtime-image-rebuild.env`, install the two units from `systemd/` as user
+units, enable the timer and enable lingering. `systemctl --user start runtime-image-rebuild` runs
+one now; `journalctl --user -u runtime-image-rebuild` has its log.

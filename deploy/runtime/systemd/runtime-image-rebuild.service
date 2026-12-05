@@ -1,0 +1,26 @@
+# Rebuild, push and publish the intelligence-runtime image (deploy/runtime/rebuild), as a user
+# unit on the image builder: a permanent host named in the server's RUNTIME_IMAGE_PUBLISHERS, with
+# Docker (logged in to ghcr.io with a token that may write packages), Go, python3 and agy. It
+# builds from its own clone of the repository, moved to origin/main first.
+#
+# Install (see deploy/runtime/README.md, "Rebuilding on a schedule"):
+#   git clone https://github.com/zachlatta/intelligence.git ~/.local/share/intelligence-runtime-image
+#   install -D -m 644 deploy/runtime/systemd/runtime-image-rebuild.{service,timer} -t ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now runtime-image-rebuild.timer
+#   loginctl enable-linger "$USER"
+[Unit]
+Description=Rebuild, push and publish the intelligence-runtime image
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# PATH, RUNTIME_GATEWAY_CA and any HOST_SERVER/HOST_TOKEN, RUNTIME_AGY for this host
+EnvironmentFile=-%h/.config/intelligence/runtime-image-rebuild.env
+WorkingDirectory=%h/.local/share/intelligence-runtime-image
+ExecStartPre=/usr/bin/git -C %h/.local/share/intelligence-runtime-image fetch --quiet origin main
+ExecStartPre=/usr/bin/git -C %h/.local/share/intelligence-runtime-image checkout --quiet --force --detach origin/main
+ExecStart=%h/.local/share/intelligence-runtime-image/deploy/runtime/rebuild
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=3h

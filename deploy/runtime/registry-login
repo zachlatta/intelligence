@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Log this host's Docker in to the private registry that holds intelligence-runtime, so the host
+# can start V2 run containers (it runs `docker run <image>@sha256:...`, which pulls with the
+# Docker credentials of the user running `intelligence host`). Run it as that user.
+#
+# The token is a GitHub personal access token (classic) with only read:packages for a container
+# host, or write:packages for the image builder (which then also pulls). It is read from a file
+# only its owner can read and reaches `docker login` on stdin, never as an argument; Docker
+# keeps it in that user's credential store (~/.docker/config.json, or its credsStore).
+#
+# Environment:
+#   RUNTIME_REGISTRY_USER        required: the GitHub user the token belongs to
+#   RUNTIME_REGISTRY_TOKEN_FILE  the token file, mode 600 (default
+#                                ~/.config/intelligence/ghcr-pull.token)
+#   RUNTIME_REGISTRY_HOST        default ghcr.io
+#   RUNTIME_REGISTRY_CHECK       an image (repo@sha256:...) to pull after logging in, to prove it
+set -euo pipefail
+
+die() { echo "registry-login: $*" >&2; exit 1; }
+
+registry=${RUNTIME_REGISTRY_HOST:-ghcr.io}
+file=${RUNTIME_REGISTRY_TOKEN_FILE:-$HOME/.config/intelligence/ghcr-pull.token}
+[ -f "$file" ] || die "no token file $file (a GitHub token with read:packages, mode 600)"
+mode=$(stat -c %a "$file" 2>/dev/null || stat -f %Lp "$file")
+case "$mode" in
+  600 | 400) ;;
+  *) die "$file is mode $mode; make it 600 (chmod 600 $file)" ;;
+esac
+[ -n "${RUNTIME_REGISTRY_USER:-}" ] || die "set RUNTIME_REGISTRY_USER to the GitHub user the token belongs to"
+
+tr -d '\r\n' < "$file" | docker login "$registry" --username "$RUNTIME_REGISTRY_USER" --password-stdin
+echo "registry-login: logged in to $registry as $RUNTIME_REGISTRY_USER"
+
+if [ -n "${RUNTIME_REGISTRY_CHECK:-}" ]; then
+  docker pull "$RUNTIME_REGISTRY_CHECK"
+  echo "registry-login: pulled $RUNTIME_REGISTRY_CHECK"
+fi
