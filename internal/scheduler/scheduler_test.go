@@ -34,7 +34,8 @@ func setup(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	f.exec(`INSERT INTO workflow_versions (workflow_id, account_id, version, definition, created_at) VALUES ($1, 1, 1, '{}', $2)`, f.wf, f.now)
-	f.s = &Scheduler{DB: f.d.Owner, Now: func() time.Time { return f.now }, Logf: t.Logf}
+	f.s = &Scheduler{DB: f.d.Owner, Now: func() time.Time { return f.now }, Logf: t.Logf,
+		LaunchSession: func(context.Context, pgx.Tx, SessionPlacement) error { return nil }}
 	return f
 }
 

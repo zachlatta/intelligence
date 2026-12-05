@@ -177,6 +177,11 @@ func (s *Service) archiveContainerSession(ctx context.Context, tx pgx.Tx, sess S
 	if _, err := tx.Exec(ctx, `UPDATE grimm_wakeups SET dropped = true, delivered_at = $2 WHERE session_id = $1 AND delivered_at IS NULL`, sess.ID, s.now()); err != nil {
 		return err
 	}
+	// The host again, under the row lock the scheduler's placing transaction holds: a placement
+	// that committed after sess was read has a container to remove too.
+	if err := tx.QueryRow(ctx, `SELECT host FROM grimm_sessions WHERE id = $1 FOR UPDATE`, sess.ID).Scan(&sess.Host); err != nil {
+		return err
+	}
 	if sess.Host != "" {
 		if _, err := enqueue(ctx, tx, sess.Host, hostclient.RunContainerRemoveKind, hostclient.RunContainerRemoveArgs{RunID: sess.ID},
 			commandTTL, s.now()); err != nil {

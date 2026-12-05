@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/scheduler"
 )
@@ -156,5 +158,31 @@ func TestContainerSessionRefusals(t *testing.T) {
 	}
 	if got := r.one(`SELECT affinity FROM grimm_session_placements WHERE session_id = $1`, id); got != "host-1" {
 		t.Errorf("affinity %v", got)
+	}
+}
+
+// Ending a session whose placement committed after the session was first read still removes the
+// container the placement started: the host is read again under the session's row lock.
+func TestEndingAContainerSessionRemovesAContainerPlacedMeanwhile(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	r.containerHost()
+	r.s.ContainerRuntime = true
+	ctx := t.Context()
+	id, err := r.s.CreateSession(ctx, r.acct, NewSession{Repo: "https://github.com/acme/app", Runtime: "container"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := Session{ID: id, Account: r.acct, Runtime: "container"} // read before the placement: no host
+	sched := &scheduler.Scheduler{DB: r.d.Owner, Now: r.clock, Logf: t.Logf, LaunchSession: r.s.LaunchContainer}
+	if err := sched.Pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	r.take(hostclient.RunContainerCreateKind)
+	if err := pgx.BeginFunc(ctx, r.d.Owner, func(tx pgx.Tx) error { return r.s.archiveContainerSession(ctx, tx, stale) }); err != nil {
+		t.Fatal(err)
+	}
+	if rm := r.take(hostclient.RunContainerRemoveKind); rm.Args["runId"] != id {
+		t.Fatalf("run_container_remove %+v", rm.Args)
 	}
 }

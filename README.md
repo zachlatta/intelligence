@@ -1767,7 +1767,8 @@ A Grimm session can run on the V2 container runtime (`grimm_sessions.runtime = '
 instead of a host's Paseo daemon, only when the server has `GRIMM_CONTAINER_RUNTIME=on`. Off (the
 default), `POST /api/grimm/sessions` with `"runtime": "container"` answers 400 (container runtime
 not enabled yet) and every session is V1 (`paseo`), untouched: the supervisor, sandbox removal and
-workflow-run links read only `runtime = 'paseo'` sessions.
+workflow-run links read only `runtime = 'paseo'` sessions. Container sessions made while it was on
+are not placed while it is off: they wait in their pool until it is on again.
 
 - **Create.** `POST /api/grimm/sessions {"runtime": "container", "repo":
   "https://github.com/<owner>/<repo>", "pool", "host", "base", "title", ...}`. The repository is its

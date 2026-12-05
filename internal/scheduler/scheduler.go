@@ -150,8 +150,9 @@ type Scheduler struct {
 	// container lifecycle's container_create). An error rolls that run's placement back; it waits
 	// for the next pass.
 	Launch func(context.Context, pgx.Tx, Placement) error
-	// LaunchSession, when set, starts a placed container Grimm session's container on its host
-	// inside the placing transaction, as Launch does a run's.
+	// LaunchSession starts a placed container Grimm session's container on its host inside the
+	// placing transaction, as Launch does a run's. Unset (GRIMM_CONTAINER_RUNTIME off), container
+	// sessions are not placed: they wait in their pool.
 	LaunchSession func(context.Context, pgx.Tx, SessionPlacement) error
 	Logf          func(format string, args ...any)
 }
@@ -511,9 +512,13 @@ func (s *Scheduler) placePool(ctx context.Context, tx pgx.Tx, account int64, poo
 	if err != nil {
 		return nil, err
 	}
-	sessions, err := waitingSessions(ctx, tx, account, pool)
-	if err != nil {
-		return nil, err
+	// Without LaunchSession (GRIMM_CONTAINER_RUNTIME off) sessions wait: a placement nothing
+	// launches would hold its host with no container for good.
+	var sessions []waiting
+	if s.LaunchSession != nil {
+		if sessions, err = waitingSessions(ctx, tx, account, pool); err != nil {
+			return nil, err
+		}
 	}
 	// Sessions first: a person is waiting on each.
 	queue = append(sessions, queue...)

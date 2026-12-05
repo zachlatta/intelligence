@@ -172,3 +172,22 @@ func TestEnqueueSessionRefusesWhatNoHostCanTake(t *testing.T) {
 		t.Errorf("%d placements after a refusal", n)
 	}
 }
+
+// With no LaunchSession (GRIMM_CONTAINER_RUNTIME off) a container session waits unplaced: placing
+// it with nothing to start its container would leave it on a host with no container for good.
+func TestASessionWaitsWhileNothingLaunchesIt(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	f.host("only", hostSpec{mem: 16 * gib})
+	f.s.LaunchSession = nil
+	s := f.enqueueSession(Request{CPUs: 1, Mem: 2 * gib}, time.Minute)
+	f.pass()
+	if got := f.sessionOn(s); got != "" {
+		t.Fatalf("session placed on %q with nothing to launch it", got)
+	}
+	f.s.LaunchSession = func(context.Context, pgx.Tx, SessionPlacement) error { return nil }
+	f.pass()
+	if got := f.sessionOn(s); got != "only" {
+		t.Fatalf("session on %q once it can be launched", got)
+	}
+}
