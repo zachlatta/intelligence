@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -16,6 +17,19 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
+
+// ownRecorders are the PDW sources that only ever hold the owner's own recordings. Only these
+// may start a run: PDW also carries other people's speech (android_voicemails, a caller's
+// message; android_call_recordings, both sides of a call), and an agent with the owner's tools
+// must never take a caller's words as the owner's request. The list is deliberately a constant,
+// not a workflow setting, so no single workflow edit can open runs to other speakers. A new
+// source of the owner's own recordings is added here, in a reviewed change.
+var ownRecorders = []string{"apple_voice_memos", "google_recorder"}
+
+// ownRecorder says whether a PDW source holds only the owner's own recordings (exact match).
+func ownRecorder(source string) bool {
+	return slices.Contains(ownRecorders, source)
+}
 
 // Interval is how often PDW's voice memo feed is read when it is healthy. Each read costs PDW
 // one small query over the last 48 hours; see nextPoll for how a slow or failing PDW is read
@@ -222,6 +236,11 @@ func (s *Service) keep(ctx context.Context, account int64, m workflow.VoiceMemo,
 		// A recording with no transcript can start nothing; its receipt keeps it from being retried.
 		if strings.TrimSpace(m.Transcript) == "" {
 			start, reason = false, "No transcript"
+		}
+		// Someone else's recording is kept as an ignored receipt, so it still shows on the voice
+		// memo page, and never matched against a workflow.
+		if start && !ownRecorder(m.Source) {
+			start, reason = false, fmt.Sprintf("Source %q is not one of the owner's own recorders (%s)", m.Source, strings.Join(ownRecorders, ", "))
 		}
 		tag, err := tx.Exec(ctx, `INSERT INTO voice_memos(account_id,source,pdw_account,recording_id,title,preview,transcript_length,decision,recorded_at,reason)
  VALUES($1,$2,$3,$4,$5,$6,$7,'ignored',nullif($8,'')::timestamptz,$9) ON CONFLICT DO NOTHING`, account, m.Source, m.Account, m.ID, m.Title, string([]rune(m.Transcript)[:min(1000, len([]rune(m.Transcript)))]), m.TranscriptLength, m.RecordedAt, reason)
