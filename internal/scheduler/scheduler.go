@@ -1,0 +1,662 @@
+// Package scheduler is V2's pool scheduler: it places container runs (workflow_runs.runtime
+// 'container') on the hosts of their account's pool, and places them again when their host is lost.
+//
+// A run waits in its pool, not on a host (Enqueue). Each pass, per account and pool under one
+// transaction-scoped advisory lock, it filters the pool's container hosts (hosts.runtime container or
+// both, lifecycle ready, available, with a container engine, the run's labels, architecture, OCI
+// runtime and GPUs), books what each placed run asked for against its host's allocatable capacity
+// (host_capacity), takes the tighter of that and what the host's newest minute measured, scores the
+// hosts that fit, and places the run on the best one. Every decision and every host weighed is in
+// scheduler_decisions; a run that waits says why (queue_reason).
+//
+// A non-intermittent container host whose stream has been gone for LostAfter becomes lost. The runs
+// it held are placed again, from the step they were on, on another host of the pool: once. A run that
+// loses a second host fails. Their run credentials are revoked (host_lost) either way.
+//
+// V1 (paseo) runs and hosts are never touched: the V1 queue still places those.
+package scheduler
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"path"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// Defaults for a request that leaves a number out, and for the scheduler's settings.
+const (
+	DefaultPool      = "default"
+	DefaultCPUs      = 1.0
+	DefaultMem       = int64(4) << 30
+	DefaultDisk      = int64(20) << 30
+	DefaultLostAfter = 5 * time.Minute
+	// DefaultMaxLosses is how many lost hosts a run survives: placed again after the first, failed
+	// after the next.
+	DefaultMaxLosses = 1
+	// Every is how often the server runs a pass.
+	Every = 15 * time.Second
+	// safetyShare of a host's allocatable memory is kept free of what its newest minute measured.
+	safetyShare = 0.05
+)
+
+var (
+	// ErrNoEligibleHost refuses a run no host of the pool could ever take, however idle.
+	ErrNoEligibleHost = errors.New("no host in the pool can take this run")
+	// ErrNotContainer refuses a run that is not on the container runtime: V1's queue places those.
+	ErrNotContainer = errors.New("not a container run: the V1 queue places it")
+	// ErrBadRequest refuses a request with a negative number.
+	ErrBadRequest = errors.New("bad placement request")
+)
+
+// Request is what a container run needs of a host. Zero numbers take the defaults.
+type Request struct {
+	Pool string `json:"pool,omitempty"`
+	// Host pins the run to one host of the pool (hard affinity); "" or "auto" is any host.
+	Host       string            `json:"host,omitempty"`
+	CPUs       float64           `json:"cpus,omitempty"`
+	Mem        int64             `json:"mem,omitempty"`
+	Disk       int64             `json:"disk,omitempty"`
+	GPUs       int               `json:"gpus,omitempty"`
+	GPUMinVRAM int64             `json:"gpu_min_vram,omitempty"`
+	GPUModel   string            `json:"gpu_model,omitempty"` // a path.Match glob
+	Labels     map[string]string `json:"labels,omitempty"`
+	Arch       string            `json:"arch,omitempty"`
+	OCIRuntime string            `json:"oci_runtime,omitempty"`
+}
+
+func (r Request) withDefaults() (Request, error) {
+	if r.CPUs < 0 || r.Mem < 0 || r.Disk < 0 || r.GPUs < 0 || r.GPUMinVRAM < 0 {
+		return r, ErrBadRequest
+	}
+	if _, err := path.Match(r.GPUModel, ""); err != nil {
+		return r, fmt.Errorf("%w: gpu model glob: %v", ErrBadRequest, err)
+	}
+	if r.Pool == "" {
+		r.Pool = DefaultPool
+	}
+	if r.Host == "auto" {
+		r.Host = ""
+	}
+	if r.CPUs == 0 {
+		r.CPUs = DefaultCPUs
+	}
+	if r.Mem == 0 {
+		r.Mem = DefaultMem
+	}
+	if r.Disk == 0 {
+		r.Disk = DefaultDisk
+	}
+	if r.Labels == nil {
+		r.Labels = map[string]string{}
+	}
+	return r, nil
+}
+
+// Weights weigh each scoring term; they are recorded with each decision.
+type Weights struct {
+	Fit         float64 `json:"fit"`          // free memory left after placing, of allocatable: spread on owned hosts, pack on ephemeral ones
+	Owned       float64 `json:"owned"`        // an owned host (sunk cost) over a paid burst host
+	Pressure    float64 `json:"pressure"`     // the newest minute's CPU or memory pressure (PSI some), less
+	GPUHoarding float64 `json:"gpu_hoarding"` // a run that needs no GPU on a host with free GPUs, less
+	Sticky      float64 `json:"sticky"`       // the host of the workflow's last succeeded container run
+}
+
+// DefaultWeights are the design's weights for the terms there is a signal for yet.
+var DefaultWeights = Weights{Fit: 25, Owned: 15, Pressure: 20, GPUHoarding: 30, Sticky: 5}
+
+// Candidate is one host weighed for a run, as scheduler_decisions.candidates keeps it.
+type Candidate struct {
+	Host     string             `json:"host"`
+	Eligible bool               `json:"eligible"`
+	Reason   string             `json:"reason,omitempty"`
+	Score    float64            `json:"score,omitempty"`
+	Scores   map[string]float64 `json:"scores,omitempty"`
+	FreeMem  int64              `json:"free_mem"`
+	FreeCPUs float64            `json:"free_cpus"`
+}
+
+// Placement is a run the scheduler just put on a host, as Launch sees it.
+type Placement struct {
+	RunID     string
+	AccountID int64
+	Title     string
+	Pool      string
+	Host      string
+	CPUs      float64
+	Mem, Disk int64
+	GPUs      []string // host_gpus.uuid
+	// LostHost is the host the run was on before it was lost; "" for a first placement. The run
+	// goes on from its current step.
+	LostHost string
+}
+
+// Scheduler places V2 container runs. Only DB is required.
+type Scheduler struct {
+	DB      *pgxpool.Pool
+	Now     func() time.Time
+	Weights *Weights
+	// LostAfter is how long a non-intermittent host's stream may be gone before it is lost.
+	LostAfter time.Duration
+	// MaxLosses is how many lost hosts a run survives (0: DefaultMaxLosses; negative: none).
+	MaxLosses int
+	// Launch, when set, starts a placed run on its host inside the placing transaction (the
+	// container lifecycle's container_create). An error rolls that run's placement back; it waits
+	// for the next pass.
+	Launch func(context.Context, pgx.Tx, Placement) error
+	Logf   func(format string, args ...any)
+}
+
+func (s *Scheduler) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
+}
+
+func (s *Scheduler) weights() Weights {
+	if s.Weights != nil {
+		return *s.Weights
+	}
+	return DefaultWeights
+}
+
+func (s *Scheduler) lostAfter() time.Duration {
+	if s.LostAfter > 0 {
+		return s.LostAfter
+	}
+	return DefaultLostAfter
+}
+
+func (s *Scheduler) maxLosses() int {
+	switch {
+	case s.MaxLosses < 0:
+		return 0
+	case s.MaxLosses == 0:
+		return DefaultMaxLosses
+	}
+	return s.MaxLosses
+}
+
+func (s *Scheduler) logf(format string, args ...any) {
+	if s.Logf != nil {
+		s.Logf(format, args...)
+		return
+	}
+	log.Printf(format, args...)
+}
+
+// Enqueue asks the scheduler to place container run runID, which waits (queued) in req's pool from
+// at until a pass finds it a host. It refuses a run no host of the pool could take however idle
+// (ErrNoEligibleHost) and a run not on the container runtime (ErrNotContainer). Asking again
+// replaces the request.
+func Enqueue(ctx context.Context, tx pgx.Tx, runID string, req Request, at time.Time) error {
+	req, err := req.withDefaults()
+	if err != nil {
+		return err
+	}
+	var account int64
+	var runtime string
+	err = tx.QueryRow(ctx, `SELECT account_id, runtime FROM workflow_runs WHERE id = $1 FOR UPDATE`, runID).Scan(&account, &runtime)
+	if err != nil {
+		return err
+	}
+	if runtime != "container" {
+		return ErrNotContainer
+	}
+	hosts, err := loadHosts(ctx, tx, account, req.Pool, at)
+	if err != nil {
+		return err
+	}
+	var why []string
+	able := false
+	for _, h := range hosts {
+		if req.Host != "" && h.name != req.Host {
+			continue
+		}
+		r := h.staticReason(req)
+		if r == "" && (h.availability == "archived" || h.lifecycle == "retired") {
+			r = "is " + h.lifecycle
+			if h.availability == "archived" {
+				r = "is archived"
+			}
+		}
+		if r == "" {
+			able = true
+			break
+		}
+		why = append(why, h.name+" "+r)
+	}
+	if !able {
+		switch {
+		case len(why) > 0:
+			return fmt.Errorf("%w: %s", ErrNoEligibleHost, strings.Join(why, "; "))
+		case req.Host != "":
+			return fmt.Errorf("%w: %s is not a container host of pool %q", ErrNoEligibleHost, req.Host, req.Pool)
+		}
+		return fmt.Errorf("%w: pool %q has no container hosts", ErrNoEligibleHost, req.Pool)
+	}
+	labels, err := json.Marshal(req.Labels)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO run_placements (run_id, account_id, pool, affinity, req_cpus, req_mem, req_disk, gpus,
+		gpu_min_vram, gpu_model, labels, arch, oci_runtime, queued_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+		ON CONFLICT (run_id) DO UPDATE SET pool = $3, affinity = $4, req_cpus = $5, req_mem = $6, req_disk = $7, gpus = $8,
+			gpu_min_vram = $9, gpu_model = $10, labels = $11, arch = $12, oci_runtime = $13, queued_at = $14,
+			host = NULL, gpu_uuids = '{}', queue_reason = ''`,
+		runID, account, req.Pool, req.Host, req.CPUs, req.Mem, req.Disk, req.GPUs, req.GPUMinVRAM, req.GPUModel, labels,
+		req.Arch, req.OCIRuntime, at); err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE workflow_runs SET status = 'queued', host = '', pool = $2, queue_reason = '', updated_at = $3 WHERE id = $1`,
+		runID, req.Pool, at)
+	return err
+}
+
+// Run passes every interval (Every when 0) until ctx ends.
+func (s *Scheduler) Run(ctx context.Context, every time.Duration) {
+	if every <= 0 {
+		every = Every
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if err := s.Pass(ctx); err != nil && ctx.Err() == nil {
+				s.logf("scheduler: %v", err)
+			}
+		}
+	}
+}
+
+// Pass marks lost hosts lost (and returned ones ready), takes back the runs of hosts that are gone,
+// then places the waiting runs of every account's pools.
+func (s *Scheduler) Pass(ctx context.Context) error {
+	var errs []error
+	if err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error { return s.reapLost(ctx, tx) }); err != nil {
+		errs = append(errs, fmt.Errorf("lost hosts: %w", err))
+	}
+	rows, err := s.DB.Query(ctx, `SELECT DISTINCT p.account_id, p.pool FROM run_placements p
+		JOIN workflow_runs r ON r.id = p.run_id
+		WHERE p.host IS NULL AND r.status = 'queued' AND r.runtime = 'container' ORDER BY 1, 2`)
+	if err != nil {
+		return errors.Join(append(errs, err)...)
+	}
+	type pool struct {
+		account int64
+		name    string
+	}
+	pools, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (pool, error) {
+		var p pool
+		return p, row.Scan(&p.account, &p.name)
+	})
+	if err != nil {
+		return errors.Join(append(errs, err)...)
+	}
+	for _, p := range pools {
+		var launchErrs []error
+		err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+			var err error
+			launchErrs, err = s.placePool(ctx, tx, p.account, p.name)
+			return err
+		})
+		if err != nil {
+			errs = append(errs, fmt.Errorf("pool %q of account %d: %w", p.name, p.account, err))
+		}
+		errs = append(errs, launchErrs...)
+	}
+	return errors.Join(errs...)
+}
+
+// holdsRoom is the SQL condition for a run that holds its host's room (as host_capacity counts it).
+const holdsRoom = `r.status NOT IN ('failed', 'canceled', 'succeeded', 'waiting', 'queued', 'waiting_dependency', 'dependency_blocked')`
+
+// reapLost marks a ready container host lost once its stream has been gone LostAfter (an
+// intermittent host is away, not lost), a lost host ready once it is available again, and takes back
+// every room-holding run placed on a host that is gone: lost, retired, archived, deleted or silent
+// for LostAfter whatever its lifecycle.
+func (s *Scheduler) reapLost(ctx context.Context, tx pgx.Tx) error {
+	now := s.now()
+	cutoff := now.Add(-s.lostAfter())
+	lost, err := tx.Query(ctx, `UPDATE hosts h SET lifecycle = 'lost'
+		WHERE h.lifecycle = 'ready' AND h.runtime IN ('container', 'both') AND NOT h.intermittent AND h.archived_at IS NULL
+		  AND NOT (h.stream_id IS NOT NULL AND h.last_seen > $1) AND h.last_seen <= $1
+		RETURNING h.name`, cutoff)
+	if err != nil {
+		return err
+	}
+	names, err := pgx.CollectRows(lost, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	for _, n := range names {
+		s.logf("scheduler: host %s is lost (no stream for %s)", n, s.lostAfter())
+	}
+	if _, err := tx.Exec(ctx, `UPDATE hosts h SET lifecycle = 'ready' WHERE h.lifecycle = 'lost' AND host_availability(h, $1) = 'available'`, now); err != nil {
+		return err
+	}
+	rows, err := tx.Query(ctx, `SELECT p.run_id::text, p.account_id, p.pool, p.host, p.losses
+		FROM run_placements p
+		JOIN workflow_runs r ON r.id = p.run_id
+		LEFT JOIN hosts h ON h.name = p.host
+		WHERE p.host IS NOT NULL AND r.runtime = 'container' AND `+holdsRoom+`
+		  AND (h.name IS NULL OR h.lifecycle IN ('lost', 'retired') OR h.archived_at IS NOT NULL
+		       OR (NOT h.intermittent AND NOT (h.stream_id IS NOT NULL AND h.last_seen > $1) AND h.last_seen <= $1))
+		ORDER BY p.run_id
+		FOR UPDATE OF p, r`, cutoff)
+	if err != nil {
+		return err
+	}
+	type gone struct {
+		run, pool, host string
+		account         int64
+		losses          int
+	}
+	runs, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (gone, error) {
+		var g gone
+		return g, row.Scan(&g.run, &g.account, &g.pool, &g.host, &g.losses)
+	})
+	if err != nil {
+		return err
+	}
+	for _, g := range runs {
+		if _, err := tx.Exec(ctx, `UPDATE run_credentials SET revoked_at = $2, revoke_reason = 'host_lost'
+			WHERE run_id = $1 AND revoked_at IS NULL`, g.run, now); err != nil {
+			return err
+		}
+		if g.losses >= s.maxLosses() {
+			why := fmt.Sprintf("host %s was lost (no stream for %s), and the run had already been placed again after losing a host", g.host, s.lostAfter())
+			if g.losses == 0 {
+				why = fmt.Sprintf("host %s was lost (no stream for %s)", g.host, s.lostAfter())
+			}
+			if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = 'failed', error = $2, finished_at = $3, updated_at = $3 WHERE id = $1`,
+				g.run, why, now); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `UPDATE run_placements SET losses = losses + 1, lost_host = $2 WHERE run_id = $1`, g.run, g.host); err != nil {
+				return err
+			}
+			if err := event(ctx, tx, g.run, g.account, now, why+": failed"); err != nil {
+				return err
+			}
+			if err := decide(ctx, tx, now, g.account, g.run, g.pool, "failed", g.host, why, nil, s.weights()); err != nil {
+				return err
+			}
+			s.logf("scheduler: run %s failed: %s", g.run, why)
+			continue
+		}
+		why := fmt.Sprintf("host %s was lost (no stream for %s): placing the run again on another host of pool %q, from its current step", g.host, s.lostAfter(), g.pool)
+		if _, err := tx.Exec(ctx, `UPDATE run_placements SET host = NULL, gpu_uuids = '{}', losses = losses + 1, lost_host = $2,
+			queued_at = $3, queue_reason = '' WHERE run_id = $1`, g.run, g.host, now); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = 'queued', host = '', queue_reason = $2, updated_at = $3 WHERE id = $1`,
+			g.run, why, now); err != nil {
+			return err
+		}
+		if err := event(ctx, tx, g.run, g.account, now, why); err != nil {
+			return err
+		}
+		if err := decide(ctx, tx, now, g.account, g.run, g.pool, "lost", g.host, why, nil, s.weights()); err != nil {
+			return err
+		}
+		s.logf("scheduler: run %s: %s", g.run, why)
+	}
+	return nil
+}
+
+func event(ctx context.Context, tx pgx.Tx, run string, account int64, at time.Time, text string) error {
+	var step int
+	if err := tx.QueryRow(ctx, `SELECT step FROM workflow_runs WHERE id = $1`, run).Scan(&step); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text) VALUES ($1, $2, $3, 'host_lost', $4, $5)`,
+		run, account, at, step, text)
+	return err
+}
+
+func decide(ctx context.Context, tx pgx.Tx, at time.Time, account int64, run, pool, outcome, host, reason string, cands []Candidate, w Weights) error {
+	if cands == nil {
+		cands = []Candidate{}
+	}
+	cj, err := json.Marshal(cands)
+	if err != nil {
+		return err
+	}
+	wj, err := json.Marshal(w)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO scheduler_decisions (at, account_id, run_id, pool, outcome, host, reason, candidates, weights)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`, at, account, run, pool, outcome, host, reason, cj, wj)
+	return err
+}
+
+// waiting is a run waiting in its pool for a host.
+type waiting struct {
+	id, title, workflow, lostHost, reason string
+	rescheduled                           bool
+	req                                   Request
+}
+
+// placePool places account's waiting runs of pool in order, each on the best host that fits. A run
+// no host fits waits and says why; later, lighter runs may still go (backfill). It returns the
+// Launch errors (each rolled back alone) apart from the transaction's.
+func (s *Scheduler) placePool(ctx context.Context, tx pgx.Tx, account int64, pool string) ([]error, error) {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('scheduler:' || $1::bigint || ':' || $2::text, 0))`, account, pool); err != nil {
+		return nil, err
+	}
+	now := s.now()
+	rows, err := tx.Query(ctx, `SELECT p.run_id::text, r.title, r.workflow_id::text, p.affinity, p.req_cpus, p.req_mem, p.req_disk,
+			p.gpus, p.gpu_min_vram, p.gpu_model, p.labels, p.arch, p.oci_runtime, p.lost_host,
+			p.lost_host <> '' AND p.placed_at IS NOT NULL AND p.placed_at <= p.queued_at, p.queue_reason
+		FROM run_placements p JOIN workflow_runs r ON r.id = p.run_id
+		WHERE p.account_id = $1 AND p.pool = $2 AND p.host IS NULL AND r.status = 'queued' AND r.runtime = 'container'
+		ORDER BY r.started_by_hand DESC, (r.priority = 'immediate') DESC, (p.lost_host <> '') DESC,
+			(r.resume_queued_at IS NOT NULL) DESC, coalesce(r.resume_queued_at, r.created_at), r.id
+		FOR UPDATE OF p, r`, account, pool)
+	if err != nil {
+		return nil, err
+	}
+	queue, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (waiting, error) {
+		var w waiting
+		var labels []byte
+		err := row.Scan(&w.id, &w.title, &w.workflow, &w.req.Host, &w.req.CPUs, &w.req.Mem, &w.req.Disk, &w.req.GPUs,
+			&w.req.GPUMinVRAM, &w.req.GPUModel, &labels, &w.req.Arch, &w.req.OCIRuntime, &w.lostHost, &w.rescheduled, &w.reason)
+		if err == nil {
+			err = json.Unmarshal(labels, &w.req.Labels)
+		}
+		w.req.Pool = pool
+		return w, err
+	})
+	if err != nil || len(queue) == 0 {
+		return nil, err
+	}
+	hosts, err := loadHosts(ctx, tx, account, pool, now)
+	if err != nil {
+		return nil, err
+	}
+	w := s.weights()
+	var launchErrs []error
+	for _, run := range queue {
+		sticky, err := lastHost(ctx, tx, run.workflow)
+		if err != nil {
+			return launchErrs, err
+		}
+		cands, best := weigh(hosts, run.req, sticky, w)
+		if best == nil {
+			reason := queueReason(run.req, hosts, cands)
+			if reason == run.reason {
+				continue
+			}
+			if _, err := tx.Exec(ctx, `UPDATE run_placements SET queue_reason = $2 WHERE run_id = $1`, run.id, reason); err != nil {
+				return launchErrs, err
+			}
+			if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET queue_reason = $2 WHERE id = $1`, run.id, reason); err != nil {
+				return launchErrs, err
+			}
+			if err := decide(ctx, tx, now, account, run.id, pool, "queued", "", reason, cands, w); err != nil {
+				return launchErrs, err
+			}
+			continue
+		}
+		gpus := best.takeGPUs(run.req)
+		p := Placement{RunID: run.id, AccountID: account, Title: run.title, Pool: pool, Host: best.name, CPUs: run.req.CPUs,
+			Mem: run.req.Mem, Disk: run.req.Disk, GPUs: gpus}
+		if run.rescheduled {
+			p.LostHost = run.lostHost
+		}
+		err = pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error { return s.place(ctx, sp, now, p, cands, w) })
+		var lerr *launchError
+		switch {
+		case errors.As(err, &lerr):
+			launchErrs = append(launchErrs, err)
+			best.giveBack(gpus)
+			continue
+		case err != nil:
+			return launchErrs, err
+		}
+		best.book(run.req)
+		s.logf("scheduler: run %s placed on %s (pool %q)", run.id, best.name, pool)
+	}
+	return launchErrs, nil
+}
+
+type launchError struct {
+	run string
+	err error
+}
+
+func (e *launchError) Error() string { return fmt.Sprintf("launch run %s: %v", e.run, e.err) }
+func (e *launchError) Unwrap() error { return e.err }
+
+func (s *Scheduler) place(ctx context.Context, tx pgx.Tx, now time.Time, p Placement, cands []Candidate, w Weights) error {
+	gpus := p.GPUs
+	if gpus == nil {
+		gpus = []string{}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE run_placements SET host = $2, gpu_uuids = $3, placed_at = $4, queue_reason = '' WHERE run_id = $1`,
+		p.RunID, p.Host, gpus, now); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = 'starting', host = $2, pool = $3, queue_reason = '', updated_at = $4 WHERE id = $1`,
+		p.RunID, p.Host, p.Pool, now); err != nil {
+		return err
+	}
+	reason := fmt.Sprintf("best of %d eligible hosts", eligibleCount(cands))
+	if p.LostHost != "" {
+		reason = fmt.Sprintf("placed again after %s was lost; %s", p.LostHost, reason)
+		if _, err := tx.Exec(ctx, `INSERT INTO workflow_run_host_moves (run_id, account_id, at, from_host, to_host, kind, reason)
+			VALUES ($1, $2, $3, $4, $5, 'reschedule', $6)`, p.RunID, p.AccountID, now, p.LostHost, p.Host,
+			fmt.Sprintf("%s was lost", p.LostHost)); err != nil {
+			return err
+		}
+	}
+	if err := decide(ctx, tx, now, p.AccountID, p.RunID, p.Pool, "placed", p.Host, reason, cands, w); err != nil {
+		return err
+	}
+	if s.Launch != nil {
+		if err := s.Launch(ctx, tx, p); err != nil {
+			return &launchError{run: p.RunID, err: err}
+		}
+	}
+	return nil
+}
+
+func eligibleCount(cands []Candidate) int {
+	n := 0
+	for _, c := range cands {
+		if c.Eligible {
+			n++
+		}
+	}
+	return n
+}
+
+// lastHost is the host of workflow's newest succeeded container run, "" without one.
+func lastHost(ctx context.Context, tx pgx.Tx, workflow string) (string, error) {
+	var h string
+	err := tx.QueryRow(ctx, `SELECT host FROM workflow_runs WHERE workflow_id = $1 AND runtime = 'container' AND status = 'succeeded'
+		ORDER BY finished_at DESC NULLS LAST LIMIT 1`, workflow).Scan(&h)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return h, err
+}
+
+// weigh checks every host for req and scores those it fits on; best is the highest score (ties by
+// name), nil when none fits.
+func weigh(hosts []*host, req Request, sticky string, w Weights) ([]Candidate, *host) {
+	var cands []Candidate
+	var best *host
+	bestScore := 0.0
+	for _, h := range hosts {
+		if req.Host != "" && h.name != req.Host {
+			continue
+		}
+		c := Candidate{Host: h.name, FreeMem: h.freeMem(), FreeCPUs: h.freeCPUs()}
+		if c.Reason = h.reason(req); c.Reason == "" {
+			c.Eligible = true
+			c.Score, c.Scores = h.score(req, sticky, w)
+			if best == nil || c.Score > bestScore {
+				best, bestScore = h, c.Score
+			}
+		}
+		cands = append(cands, c)
+	}
+	return cands, best
+}
+
+// queueReason says why req waits: the binding constraint on the roomiest host that could take it
+// were it free, or why no host of the pool can.
+func queueReason(req Request, hosts []*host, cands []Candidate) string {
+	needs := fmt.Sprintf("needs %s memory and %s CPUs", gibs(req.Mem), cpus(req.CPUs))
+	if req.GPUs > 0 {
+		needs += fmt.Sprintf(" and %d GPU%s", req.GPUs, plural(req.GPUs))
+	}
+	var best *host
+	for _, h := range hosts {
+		if req.Host != "" && h.name != req.Host {
+			continue
+		}
+		if h.staticReason(req) != "" || h.lifecycle != "ready" || h.availability != "available" {
+			continue
+		}
+		if best == nil || h.freeMem() > best.freeMem() {
+			best = h
+		}
+	}
+	if best != nil {
+		return fmt.Sprintf("%s; best host %s %s (%d run%s going)", needs, best.name, best.reason(req), best.activeRuns, plural(best.activeRuns))
+	}
+	var why []string
+	for _, c := range cands {
+		why = append(why, c.Host+" "+c.Reason)
+	}
+	if len(why) == 0 {
+		return fmt.Sprintf("%s; pool %q has no container host for it", needs, req.Pool)
+	}
+	return fmt.Sprintf("%s; no host of pool %q can take it now: %s", needs, req.Pool, strings.Join(why, "; "))
+}
+
+func gibs(b int64) string { return fmt.Sprintf("%.1f GiB", float64(b)/float64(int64(1)<<30)) }
+func cpus(c float64) string {
+	return strings.TrimSuffix(strings.TrimRight(fmt.Sprintf("%.2f", c), "0"), ".")
+}
+func plural(n int) string {
+	if n == 1 {
+		return ""
+	}
+	return "s"
+}
