@@ -129,16 +129,17 @@ func (s *Service) createContainerSession(ctx context.Context, account int64, n N
 // placement's generation, from the newest published runtime image. An error rolls the placement
 // back, and the session waits for the next pass.
 func (s *Service) LaunchContainer(ctx context.Context, tx pgx.Tx, p scheduler.SessionPlacement) error {
-	sess, err := session(ctx, tx, p.AccountID, p.SessionID)
+	// A plain read, not session()'s advisory lock: the scheduler already holds the session's row in
+	// this transaction, and a request holding the advisory lock may be waiting on that row.
+	sess := Session{ID: p.SessionID, Account: p.AccountID}
+	var base, status, runtime string
+	err := tx.QueryRow(ctx, `SELECT repo, branch, base, status, runtime, requested_manager_provider FROM grimm_sessions
+		WHERE id = $1 AND account_id = $2`, p.SessionID, p.AccountID).Scan(&sess.Repo, &sess.Branch, &base, &status, &runtime, &sess.ManagerProvider)
 	if err != nil {
 		return err
 	}
-	if sess.Runtime != workflow.RuntimeContainer || sess.Status != "active" {
+	if runtime != workflow.RuntimeContainer || status != "active" {
 		return fmt.Errorf("session %s is not an active container session", p.SessionID)
-	}
-	var base string
-	if err := tx.QueryRow(ctx, `SELECT base FROM grimm_sessions WHERE id = $1`, sess.ID).Scan(&base); err != nil {
-		return err
 	}
 	var image string
 	err = tx.QueryRow(ctx, `SELECT image_ref FROM runtime_images ORDER BY published_at DESC, digest LIMIT 1`).Scan(&image)
