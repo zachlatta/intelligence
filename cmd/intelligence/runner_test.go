@@ -25,11 +25,22 @@ func TestHostRunnerConfig(t *testing.T) {
 		strings.Join(r.NFT, " ") != "sudo -n nft" || len(r.Policy.Gateway) != 1 {
 		t.Fatalf("%+v", r)
 	}
-	if cfg := r.managerConfig(); cfg.Network == nil || cfg.GatewayURL != "https://gw.example:8443" {
+	// Agent transcripts are copied into the host user's home by default, among its own sessions.
+	if cfg := r.managerConfig(); cfg.Network == nil || cfg.GatewayURL != "https://gw.example:8443" || cfg.TranscriptDir != "/home/someone" {
 		t.Fatalf("manager config %+v", cfg)
 	}
+	for v, want := range map[string]string{"off": "", "/srv/sessions": "/srv/sessions"} {
+		with := map[string]string{"HOST_RUNNER_TRANSCRIPTS_DIR": v}
+		for k2, v2 := range on {
+			with[k2] = v2
+		}
+		if r, err := hostRunnerConfig(env(with), exe); err != nil || r.managerConfig().TranscriptDir != want {
+			t.Fatalf("HOST_RUNNER_TRANSCRIPTS_DIR=%s: %+v %v", v, r, err)
+		}
+	}
 	for k, v := range map[string]string{"HOST_RUNNER": "yes", "HOST_RUNNER_GATEWAY_URL": "ftp://gw", "HOST_RUNNER_GATEWAY_ADDRS": "",
-		"HOST_RUNNER_STATE_DIR": "relative", "HOST_RUNNER_GATEWAY_PROXY": "nope"} {
+		"HOST_RUNNER_STATE_DIR": "relative", "HOST_RUNNER_GATEWAY_PROXY": "nope",
+		"HOST_RUNNER_TRANSCRIPTS_DIR": "relative"} {
 		bad := map[string]string{}
 		for k2, v2 := range on {
 			bad[k2] = v2

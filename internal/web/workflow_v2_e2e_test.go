@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -33,6 +34,7 @@ type v2Rig struct {
 	repo   string
 	daemon *paseotest.Daemon
 	state  string // the runner's state directory: each run's directory under it
+	copies string // the host's transcript directory: its agent session ingest reads it
 	m      *runner.Manager
 	w      *hostclient.Watcher
 	reg    *fleet.Registry
@@ -77,7 +79,8 @@ func newV2Rig(t *testing.T) *v2Rig {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(state) })
-	m, err := runner.NewManager(runner.HostConfig{StateDir: state, Server: srv.URL, Key: func() (string, error) { return key, nil },
+	copies := t.TempDir()
+	m, err := runner.NewManager(runner.HostConfig{StateDir: state, TranscriptDir: copies, Server: srv.URL, Key: func() (string, error) { return key, nil },
 		Client: s3.srv.Client(), Engine: eng, Network: nw, Policy: netfw.GatewayPolicy(netip.AddrFrom4([4]byte{203, 0, 113, 9})),
 		GatewayURL: "https://gateway.invalid:8443", GitName: "Run", GitEmail: "run@example.com", ReadyTimeout: 30 * time.Second,
 		Heartbeat: time.Hour, Logf: t.Logf})
@@ -85,7 +88,7 @@ func newV2Rig(t *testing.T) *v2Rig {
 		t.Fatal(err)
 	}
 	t.Cleanup(m.Close)
-	return &v2Rig{t: t, d: d, h: h, key: key, repo: (&url.URL{Scheme: "file", Path: bare}).String(), daemon: daemon, state: state, m: m,
+	return &v2Rig{t: t, d: d, h: h, key: key, repo: (&url.URL{Scheme: "file", Path: bare}).String(), daemon: daemon, state: state, copies: copies, m: m,
 		w: &hostclient.Watcher{RunContainers: m}, reg: fleet.New(d.Owner),
 		sched: &scheduler.Scheduler{DB: d.Owner, Launch: h.srv.wf.LaunchContainer, Logf: t.Logf}}
 }
@@ -255,6 +258,33 @@ func TestV2WorkflowRunsEndToEnd(t *testing.T) {
 	// The orchestrator's work, and its move through the run's agent socket: a checkpoint of the container.
 	runDir := filepath.Join(g.state, strings.ReplaceAll(run, "-", "")[:12])
 	work := filepath.Join(runDir, "work", "app")
+	// Its CLI writes its session in the container's home, which the container's removal takes away.
+	session := filepath.Join(runDir, "work", "home", ".claude", "projects", "-work-app", "s1.jsonl")
+	if err := os.MkdirAll(filepath.Dir(session), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	transcript := `{"type":"user","message":"Do Add a feature."}` + "\n"
+	if err := os.WriteFile(session, []byte(transcript), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	copied := filepath.Join(g.copies, ".claude", "projects", "intelligence-run-"+run+"-work-app", "s1.jsonl")
+	// transcriptCopied checks the host's copy of the session and the server's record of it.
+	transcriptCopied := func(when string) {
+		t.Helper()
+		if b, err := os.ReadFile(copied); err != nil || string(b) != transcript {
+			t.Fatalf("%s: the host's copy of the session: %q %v", when, b, err)
+		}
+		var provider, sessionID, path string
+		var bytes int64
+		if err := g.d.Owner.QueryRow(ctx, `SELECT provider, session_id, path, bytes FROM run_agent_transcripts WHERE run_id = $1 AND host = 'host-a'`, run).
+			Scan(&provider, &sessionID, &path, &bytes); err != nil {
+			t.Fatalf("%s: the server's record of the session: %v", when, err)
+		}
+		if provider != "claude" || sessionID != "s1" || bytes != int64(len(transcript)) ||
+			path != ".claude/projects/intelligence-run-"+run+"-work-app/s1.jsonl" {
+			t.Fatalf("%s: recorded %s %s %s %d", when, provider, sessionID, path, bytes)
+		}
+	}
 	_ = os.WriteFile(filepath.Join(work, "feature.go"), []byte("package app\n"), 0o644)
 	e2eGit(t, work, "add", "feature.go")
 	e2eGit(t, work, "commit", "-q", "-m", "feature")
@@ -271,6 +301,11 @@ func TestV2WorkflowRunsEndToEnd(t *testing.T) {
 	_ = g.d.Owner.QueryRow(ctx, `SELECT count(DISTINCT checkpoint_id) FROM run_artifacts WHERE run_id = $1 AND uploaded_at IS NOT NULL`, run).Scan(&checkpoints)
 	if checkpoints != 1 {
 		t.Fatalf("%d checkpoints after next", checkpoints)
+	}
+	transcriptCopied("after next")
+	transcript += `{"type":"assistant","message":"Checked it."}` + "\n"
+	if err := os.WriteFile(session, []byte(transcript), 0o600); err != nil {
+		t.Fatal(err)
 	}
 
 	// The gateway goes down (its heartbeat is stale): the run waits for it, holding its container.
@@ -361,6 +396,11 @@ func TestV2WorkflowRunsEndToEnd(t *testing.T) {
 	if err := g.d.Owner.QueryRow(ctx, `SELECT phase FROM run_containers WHERE run_id = $1`, run).Scan(&phase); err != nil || phase != "removed" {
 		t.Fatalf("container phase %q (%v)", phase, err)
 	}
+	// The session as it was when the container went, out of the removed container.
+	if _, err := os.Stat(session); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the container's home is still there: %v", err)
+	}
+	transcriptCopied("after the container's removal")
 	var live int
 	_ = g.d.Owner.QueryRow(ctx, `SELECT count(*) FROM run_credentials WHERE run_id = $1 AND revoked_at IS NULL`, run).Scan(&live)
 	if live != 0 {

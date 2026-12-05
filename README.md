@@ -971,14 +971,26 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   which checks each object's size). `.../checkpoints/latest` gives the newest complete one with
   presigned GETs. They are never pushed to origin.
 - **Remove.** With `collect`, a last checkpoint (if it fails the removal goes on and says why), then
-  `docker stop` (30 s), the container's removal, the credential's revocation, the network and the
-  run's directory.
+  the agents' transcripts (below), `docker stop` (30 s), the container's removal, the credential's
+  revocation, the network and the run's directory.
+- **Agent transcripts.** The run's agents write their CLI sessions in the container's `HOME`
+  (`/work/home`: Claude Code's `.claude/projects`, Codex's `.codex/sessions`), which goes with the
+  container. After each checkpoint and before removal the host copies them
+  (`runner.CopyTranscripts`) into its own session directories, `HOST_RUNNER_TRANSCRIPTS_DIR` (the
+  host user's home by default), as `.claude/projects/intelligence-run-<run>-<project>/...` and
+  `.codex/sessions/intelligence-run-<run>/...`, where the host's agent session ingest (PDW) reads
+  them with every other agent's. It reads the home through an `os.Root` and copies only regular
+  `.jsonl` files (at most 256 MiB each, 1 GiB a copy), so a symlink left in the container cannot take
+  a host file out. Each copy is in the command's result (`transcripts`: provider, session id, path,
+  bytes, sha256), and the server keeps it in `run_agent_transcripts`, the run's audit trail of its
+  agents' sessions: which, where on which host, how large, and which command copied each last. A
+  copy that fails is logged; the move or removal goes on.
 - **State.** `run_containers` (each run's current container: host, container, generation, image,
   phase, head, the checkpoint it restored), `run_container_events` (every phase reported, `POST
-  /api/v2/runs/{id}/container`, refused from an older generation) and `run_artifacts` (each
-  checkpoint file's object key, size, sha256, head, branch, base and expiry, 14 days). A host
-  client that restarts picks its running run containers up again from `run.json` in each run's
-  directory.
+  /api/v2/runs/{id}/container`, refused from an older generation), `run_artifacts` (each
+  checkpoint file's object key, size, sha256, head, branch, base and expiry, 14 days) and
+  `run_agent_transcripts` (above). A host client that restarts picks its running run containers up
+  again from `run.json` in each run's directory.
 
 ### Run container liveness (V2)
 
@@ -1016,9 +1028,23 @@ without a word is working; one that makes no call and burns no CPU is idle.
   transition in `idle_observation`, as in V1), and twelve minutes on, the existing schedule's stall,
   the run becomes **Stalled** with a `stalled` event saying which. Any other state, or an open
   model-quota wait, closes the window. So a run is stalled only after ten minutes without a call
-  and twelve more without a call, a stream or 2% of a CPU. The watchdog sends no continuation: the
-  server cannot yet reach a container's orchestrator, and Resume refuses container runs. V1 runs
-  are untouched, and V1's watchdog still skips container runs.
+  and twelve more without a call, a stream or 2% of a CPU.
+- **Continuation.** An `idle` run's orchestrator is asked to continue on V1's schedule: two
+  minutes into the idle window, and again ten minutes in, two in all for a step's transition
+  (`workflow_run_continuations`, a `continuation` event). The message is a `send_message` with
+  `runContainer`, so the host delivers it to the orchestrator in the container's own Paseo daemon,
+  as it does moves' replies and Zach's input. A continuation that wakes the run makes a gateway call,
+  which closes the window; a run still idle twelve minutes in stalls. A `container_down` run cannot
+  be asked: it stalls twelve minutes in.
+- **Resume.** Resume of a stalled container run (`POST /api/workflow-runs/{id}/resume`, the run
+  page's Resume) reads its liveness now. `idle`: the orchestrator in the container is asked to
+  continue, as Resume does for V1. `calling`, `streaming` or `working_silently`: the run is working
+  again, so it is running with no message. `container_down` or `no_container`: the run goes back
+  to its pool (its `run_placements` row is queued again, as the scheduler does for a lost host's
+  runs); the scheduler places it, its next container generation restores the last checkpoint (or
+  keeps the host's surviving checkout), and a new orchestrator goes on from the current step. Any
+  other state (starting, stopping, gateway down, no signal), a command in flight or a run with no
+  placement is refused (409). V1 runs are untouched, and V1's watchdog still skips container runs.
 
 ### Hosts that come and go
 
@@ -1898,9 +1924,8 @@ or `back`):
 - **SQL.** `signoff_reviews` keeps each decision (`pending`, `auto`, `human`, or `stale` when the
   run moved first), its reasons and the changed files classified.
 
-Not yet: post-land verification (T3.5); a run's agents' transcripts are not copied from its container; a
-mapped project; the reviewer is deterministic, not a model; a parked run's container is not
-hibernated.
+Not yet: post-land verification (T3.5); a mapped project; the reviewer is deterministic, not a
+model; a parked run's container is not hibernated.
 
 #### Gate attestations (V2)
 
@@ -2047,10 +2072,9 @@ it, `internal/runner/verify.go` verifies. A repository that declares none of it 
   and is reported. The stall watchdog's pass follows verifications that finished or expired
   unheard.
 
-Not yet: a run's agents' transcripts are not
-copied from its container; a mapped project. Checks run in the run's own container on a scratch
-checkout of the commit, not yet in a fresh container of their own (doc 04 §2.3 b); a check's full
-log is not kept, only its tail.
+Not yet: a mapped project. Checks run in the run's own container on a scratch checkout of the
+commit, not yet in a fresh container of their own (doc 04 §2.3 b); a check's full log is not kept,
+only its tail.
 
 ### The eBPF probe
 
@@ -5086,6 +5110,9 @@ Host (in `~/.config/intelligence/host.env`):
   `~/.local/state/intelligence-runs`. Keep it short: a run's sockets live under it.
 - `HOST_RUNNER_BINARY`: the `intelligence` binary run containers mount read-only; default this one.
 - `HOST_RUNNER_GIT_NAME`, `HOST_RUNNER_GIT_EMAIL`: optional; the committer run containers' git uses.
+- `HOST_RUNNER_TRANSCRIPTS_DIR`: where the agents' session files are copied out of run containers
+  (Run containers (V2), Agent transcripts), an absolute path; default `HOME`, so they land among the
+  host's own `~/.claude/projects` and `~/.codex/sessions`; `off` copies none.
 
 Hosts were called dev boxes until migration `0011`. A host installed then runs the new binary when
 it updates itself, from its old unit, and keeps working: `intelligence devbox` is `intelligence host`,
