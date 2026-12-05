@@ -88,15 +88,15 @@ func TestOnlyOwnRecorderSourcesStartRuns(t *testing.T) {
 	}
 }
 
-func TestOwnRecorder(t *testing.T) {
+func TestOwnRecorderExactMatch(t *testing.T) {
 	t.Parallel()
 	for source, want := range map[string]bool{
 		"apple_voice_memos": true, "google_recorder": true,
 		"android_voicemails": false, "android_call_recordings": false, "alice_voice_recordings": false,
 		"apple_notes": false, "": false, " google_recorder": false, "GOOGLE_RECORDER": false,
 	} {
-		if got := OwnRecorder(source); got != want {
-			t.Errorf("OwnRecorder(%q) = %v, want %v", source, got, want)
+		if got := ownRecorder(source); got != want {
+			t.Errorf("ownRecorder(%q) = %v, want %v", source, got, want)
 		}
 	}
 }

@@ -26,8 +26,8 @@ import (
 // source of the owner's own recordings is added here, in a reviewed change.
 var ownRecorders = []string{"apple_voice_memos", "google_recorder"}
 
-// OwnRecorder says whether a PDW source holds only the owner's own recordings (exact match).
-func OwnRecorder(source string) bool {
+// ownRecorder says whether a PDW source holds only the owner's own recordings (exact match).
+func ownRecorder(source string) bool {
 	return slices.Contains(ownRecorders, source)
 }
 
@@ -239,7 +239,7 @@ func (s *Service) keep(ctx context.Context, account int64, m workflow.VoiceMemo,
 		}
 		// Someone else's recording is kept as an ignored receipt, so it still shows on the voice
 		// memo page, and never matched against a workflow.
-		if start && !OwnRecorder(m.Source) {
+		if start && !ownRecorder(m.Source) {
 			start, reason = false, fmt.Sprintf("Source %q is not one of the owner's own recorders (%s)", m.Source, strings.Join(ownRecorders, ", "))
 		}
 		tag, err := tx.Exec(ctx, `INSERT INTO voice_memos(account_id,source,pdw_account,recording_id,title,preview,transcript_length,decision,recorded_at,reason)
