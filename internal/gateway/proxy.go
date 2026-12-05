@@ -324,6 +324,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // recPath as its path). The provider routes and the CONNECT interception both end here, so both
 // are capped (Budgets) and cut by a hard revoke (Cut).
 func (p *Proxy) serveGranted(w http.ResponseWriter, r *http.Request, prov *Provider, rest, recPath string, grant gatewayauth.Grant, host string, start time.Time) {
+	enableFullDuplex(w)
 	// A hard revoke of the token cuts the request wherever it is (Cut).
 	ctx, cancel := context.WithCancelCause(r.Context())
 	defer cancel(nil)
@@ -404,6 +405,16 @@ func (p *Proxy) serveGranted(w http.ResponseWriter, r *http.Request, prov *Provi
 		return
 	}
 	p.forward(w, r, prov, rest, up, &rec, start, nil)
+}
+
+// enableFullDuplex lets the request body be read after the response headers are flushed. Go's
+// HTTP/1 server closes an unread request body at the first flush otherwise, and a relayed request
+// streams its body upstream while the upstream's response streams back: an upstream that answers
+// before it has read the whole body (as a streaming one may) then lost the rest of it, and the
+// transport closed its connection, cutting the stream. A writer that cannot (HTTP/2, which is
+// full duplex already, or a hijacked tunnel's) is left as it is.
+func enableFullDuplex(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).EnableFullDuplex()
 }
 
 // errIdle cuts an upstream that went quiet for longer than the idle timeout.

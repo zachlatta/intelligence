@@ -423,6 +423,14 @@ type bufConn struct {
 
 func (b *bufConn) Read(p []byte) (int, error) { return b.r.Read(p) }
 
+// writeOnlyConn writes to the conn and reads nothing: a Read waits for quit, then ends.
+type writeOnlyConn struct {
+	net.Conn
+	quit <-chan struct{}
+}
+
+func (w writeOnlyConn) Read([]byte) (int, error) { <-w.quit; return 0, io.EOF }
+
 // A protocol where the server speaks first (an SSH or SMTP banner) still passes: the gateway does
 // not wait for a TLS ClientHello that never comes, and names the row by the CONNECT host.
 func TestConnectServerFirstProtocolPasses(t *testing.T) {
@@ -594,9 +602,12 @@ func TestConnectRouteIsPluggable(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status %d", resp.StatusCode)
 	}
-	// Only the ClientHello is sent: the interceptor answers in plain text.
+	// Only the ClientHello is sent: the interceptor answers in plain text. The handshake never
+	// reads (writeOnlyConn): br, which the test reads below, is not safe to share.
+	quit := make(chan struct{})
+	defer close(quit)
 	go func() {
-		tc := tls.Client(&bufConn{Conn: conn, r: br}, &tls.Config{ServerName: "api.example.com"})
+		tc := tls.Client(writeOnlyConn{Conn: conn, quit: quit}, &tls.Config{ServerName: "api.example.com"})
 		_ = tc.Handshake()
 	}()
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -685,6 +696,83 @@ func TestConnectTakesTheCallerFromTheProxyProtocolOnLoopback(t *testing.T) {
 	if resp, err := http.ReadResponse(bufio.NewReader(conn), nil); err == nil && resp.StatusCode == http.StatusOK {
 		t.Error("a loopback connection with no PROXY header was let through")
 	}
+}
+
+// A drain that starts the moment the client has its 200 treats the tunnel as a tunnel, not as a
+// connection still waiting for its CONNECT: it is not cut. The 200 went out before the conn was
+// marked a tunnel, so a drain right after it cut the tunnel now and then
+// (TestServeRunsTheConnectProxyAndDrainsIt in CI).
+func TestConnectDrainRightAfterThe200KeepsTheTunnel(t *testing.T) {
+	t.Parallel()
+	up, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = up.Close() }()
+	go func() {
+		c, err := up.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		_, _ = io.Copy(c, c) // echo
+	}()
+	var p *ConnectProxy
+	h := newConnectHarness(t, func(cp *ConnectProxy) { p = cp })
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The drain's first sweep runs as the 200 is written, before the client can read it.
+	hooked := &writeHookListener{Listener: ln, after: func(b []byte) {
+		if bytes.Contains(b, []byte(" 200 ")) {
+			p.mu.Lock()
+			p.draining = true
+			p.mu.Unlock()
+			p.sweep()
+		}
+	}}
+	go func() { _ = p.Serve(hooked) }()
+	h.addr = ln.Addr().String()
+
+	_, port, _ := net.SplitHostPort(up.Addr().String())
+	resp, conn, br := h.connect(t, "example.com:"+port, basic("run", h.token))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT: %d", resp.StatusCode)
+	}
+	if _, err := io.WriteString(conn, "ping\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if line, err := br.ReadString('\n'); line != "ping\n" {
+		t.Fatalf("through the tunnel after a drain began: %q, %v: the drain cut it", line, err)
+	}
+	_ = conn.Close()
+}
+
+// writeHookListener's conns call after with what each Write wrote, once it is written.
+type writeHookListener struct {
+	net.Listener
+	after func([]byte)
+}
+
+func (l *writeHookListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &writeHookConn{Conn: c, after: l.after}, nil
+}
+
+type writeHookConn struct {
+	net.Conn
+	after func([]byte)
+}
+
+func (c *writeHookConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	c.after(b[:n])
+	return n, err
 }
 
 func TestConnectShutdownClosesIdleTunnelsAndWaitsForBusyOnes(t *testing.T) {

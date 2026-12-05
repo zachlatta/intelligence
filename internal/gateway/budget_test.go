@@ -139,7 +139,10 @@ func TestCutEndsOneTokensStreamsInFlight(t *testing.T) {
 		}
 		_, _ = io.WriteString(w, "event: message_stop\ndata: {}\n\n")
 	}))
-	defer close(release)
+	// Released by closing, never by a send: the cut stream's upstream handler may not have seen
+	// its request end yet, and a send could release it instead of the other one.
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 	other := newGatewayToken(t)
 	const otherID = "00000000-0000-4000-8000-0000000000c2"
 	h.verifier.add(other, gatewayauth.Grant{CredentialID: otherID, AccountID: 1, Host: "host-a", Providers: []string{"claude"}})
@@ -176,7 +179,7 @@ func TestCutEndsOneTokensStreamsInFlight(t *testing.T) {
 		t.Fatalf("the other token's stream ended: %q", b)
 	case <-time.After(100 * time.Millisecond):
 	}
-	release <- struct{}{}
+	unblock()
 	select {
 	case b := <-otherDone:
 		if !strings.HasSuffix(b, "event: message_stop\ndata: {}\n\n") {
@@ -246,7 +249,10 @@ func TestSecretRoutesCutEndsOneTokensStreams(t *testing.T) {
 		}
 		_, _ = io.WriteString(w, "done\n")
 	}, [][]string{{"pdw"}, {"pdw"}})
-	defer close(release)
+	// Released by closing, never by a send: the cut stream's upstream handler may not have seen
+	// its request end yet, and a send could release it instead of the other one.
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 
 	open := func(tok string) (<-chan string, func()) {
 		t.Helper()
@@ -281,7 +287,7 @@ func TestSecretRoutesCutEndsOneTokensStreams(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Cut did not end the stream")
 	}
-	release <- struct{}{}
+	unblock()
 	select {
 	case b := <-otherDone:
 		if b != "part1\ndone\n" {

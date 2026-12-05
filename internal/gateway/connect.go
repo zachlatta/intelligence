@@ -533,11 +533,13 @@ func (p *ConnectProxy) open(ctx context.Context, pc *proxyConn, t *Tunnel, clien
 			return
 		}
 	}
+	// A tunnel from before its 200 goes out: a drain may begin the moment the client reads it,
+	// and must wait for the tunnel, not cut it as a connection still waiting for its CONNECT.
+	pc.tunnel.Store(true)
+	pc.touch()
 	if _, err := io.WriteString(pc.conn, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
 		return
 	}
-	pc.tunnel.Store(true)
-	pc.touch()
 
 	clientPrefix, upPrefix := p.peek(pc, t, client, up)
 	if t.SNI != "" && p.Deny.DeniesHost(t.SNI) {

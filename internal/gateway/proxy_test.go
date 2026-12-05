@@ -588,6 +588,54 @@ func TestNoTokenInLogsRecordsOrErrors(t *testing.T) {
 	}
 }
 
+// An upstream that answers before it has read the whole request body still gets the rest of
+// it, and its stream reaches the client whole. Go's HTTP/1 server closes a request body once the
+// response headers are flushed unless the handler is full duplex: the transport then failed to
+// send the rest of the body, closed the upstream connection, and the stream was cut
+// ("stream_cut"), as an upstream that ignores the body did in CI, now and then.
+func TestUpstreamAnsweringBeforeTheBodyEndsGetsAllOfIt(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Streaming, as a provider over HTTP/2 is: an HTTP/1 handler that is not full duplex
+		// reads the rest of the body before its first flush.
+		if err := http.NewResponseController(w).EnableFullDuplex(); err != nil {
+			t.Errorf("upstream full duplex: %v", err)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: ping\ndata: {}\n\n")
+		w.(http.Flusher).Flush()
+		b, err := io.ReadAll(r.Body)
+		if err != nil {
+			return
+		}
+		_, _ = io.WriteString(w, "event: message_stop\ndata: "+string(b)+"\n\n")
+	}))
+	pr, pw := io.Pipe()
+	// A dropped request leaves the client's body writer blocked on the pipe: end it in time.
+	stop := time.AfterFunc(10*time.Second, func() { _ = pw.CloseWithError(errors.New("timed out")) })
+	defer stop.Stop()
+	req := h.request(t, "POST", "/anthropic/v1/messages", h.token, pr)
+	go func() { _, _ = io.WriteString(pw, "{") }()
+	resp, err := rawClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	first := make([]byte, len("event: ping\ndata: {}\n\n"))
+	if _, err := io.ReadFull(resp.Body, first); err != nil {
+		t.Fatalf("the first event: %v", err)
+	}
+	_, _ = io.WriteString(pw, "}")
+	_ = pw.Close()
+	rest, _ := io.ReadAll(resp.Body)
+	if string(rest) != "event: message_stop\ndata: {}\n\n" {
+		t.Fatalf("after the body ended, the client got %q", rest)
+	}
+	if recs := h.rec.wait(t, 1); len(recs) != 1 || recs[0].ErrorType != "" || recs[0].BytesUp != 2 {
+		t.Fatalf("records %+v", recs)
+	}
+}
+
 func TestIdleUpstreamIsCut(t *testing.T) {
 	t.Parallel()
 	stall := make(chan struct{})

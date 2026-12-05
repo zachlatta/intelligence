@@ -444,6 +444,7 @@ func (s *SecretRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	enableFullDuplex(w)
 	// A hard revoke of the token cuts the request wherever it is (Cut).
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
