@@ -977,6 +977,21 @@ func (m *Manager) Runs() []string {
 	return out
 }
 
+// SessionRuns lists the V2 Grimm session containers this host runs (by session id), whose agents
+// the host reports beside its own (hostclient.SessionContainers).
+func (m *Manager) SessionRuns() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []string
+	for id, r := range m.runs {
+		if r.st.Session { // set when the run is made, never changed
+			out = append(out, id)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // startRenewal heartbeats the run's credential and renews it, and its gateway token, before they
 // end, and samples its container's CPU for the stall watchdog, until the run is detached.
 func (m *Manager) startRenewal(r *run) {

@@ -73,7 +73,9 @@ type Watcher struct {
 	projects    []Project
 	workspaces  map[string]paseo.Workspace
 	agents      map[string]paseo.Agent
-	tags        map[string][]string // each workspace's, kept across connections: they do not change
+	boxAgents   map[string]map[string]paseo.Agent // each Grimm session container's agents, by run (session_agents.go)
+	boxRefresh  sync.Mutex                        // one RefreshContainerAgents at a time, so an older read never wins
+	tags        map[string][]string               // each workspace's, kept across connections: they do not change
 	changed     chan struct{}
 	fastChanged chan struct{}
 	once        sync.Once
@@ -450,7 +452,8 @@ func (w *Watcher) Snapshot() PaseoStatus {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.client == nil {
-		return PaseoStatus{Error: cmp.Or(w.err, "connecting to the Paseo daemon")}
+		// The session containers' daemons are their own: their agents are reported regardless.
+		return PaseoStatus{Error: cmp.Or(w.err, "connecting to the Paseo daemon"), Agents: w.containerAgentsLocked()}
 	}
 	s := PaseoStatus{Connected: true, StatusError: w.statusErr, Version: cmp.Or(w.status.Version, w.info.Version),
 		Hostname: w.info.Hostname, Listen: w.status.Listen, PID: w.status.PID, StartedAt: w.status.StartedAt, ProvidersAt: w.statusAt,
@@ -475,6 +478,7 @@ func (w *Watcher) Snapshot() PaseoStatus {
 			RequiresAttention: a.RequiresAttention, AttentionReason: a.AttentionReason, CreatedAt: a.CreatedAt,
 			UpdatedAt: a.UpdatedAt, LastUserMessageAt: a.LastUserMessageAt, Live: a.Labels[LiveLabel]})
 	}
+	s.Agents = append(s.Agents, w.containerAgentsLocked()...)
 	slices.SortFunc(s.Agents, func(a, b Agent) int { return cmp.Or(a.CreatedAt.Compare(b.CreatedAt), cmp.Compare(a.ID, b.ID)) })
 	return s
 }
@@ -605,8 +609,15 @@ func withCatalog(p Provider, e paseo.ProviderEntry) Provider {
 }
 
 // Timeline reads an agent's timeline on the current connection (see paseo.Client.Timeline: only
-// for loaded agents).
+// for loaded agents), or, for an agent of a Grimm session container, from that container's daemon.
 func (w *Watcher) Timeline(ctx context.Context, agentID string, after *paseo.Cursor) (paseo.Timeline, error) {
+	if run := w.containerOf(agentID); run != "" {
+		c, err := w.RunContainers.Paseo(ctx, run)
+		if err != nil {
+			return paseo.Timeline{}, fmt.Errorf("the session container's Paseo daemon: %w", err)
+		}
+		return c.Timeline(ctx, agentID, after)
+	}
 	w.mu.Lock()
 	c := w.client
 	w.mu.Unlock()

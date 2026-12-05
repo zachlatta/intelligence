@@ -1800,9 +1800,10 @@ host that is away keeps its runs.
 A Grimm session can run on the V2 container runtime (`grimm_sessions.runtime = 'container'`)
 instead of a host's Paseo daemon, only when the server has `GRIMM_CONTAINER_RUNTIME=on`. Off (the
 default), `POST /api/grimm/sessions` with `"runtime": "container"` answers 400 (container runtime
-not enabled yet) and every session is V1 (`paseo`), untouched: the supervisor, sandbox removal and
-workflow-run links read only `runtime = 'paseo'` sessions. Container sessions made while it was on
-are not placed while it is off: they wait in their pool until it is on again.
+not enabled yet) and every session is V1 (`paseo`), untouched: the supervisor drives only
+`runtime = 'paseo'` sessions, and sandbox removal and workflow-run links read only those whether it
+is on or off. Container sessions made while it was on are not placed, nor driven, while it is off:
+they wait until it is on again.
 
 - **Create.** `POST /api/grimm/sessions {"runtime": "container", "repo":
   "https://github.com/<owner>/<repo>", "pool", "host", "base", "title", ...}`. The repository is its
@@ -1821,27 +1822,50 @@ are not placed while it is off: they wait in their pool until it is on again.
   then one more each time it is placed again), and `grimm.Service.LaunchContainer` queues a
   `run_container_create` with `session: true` for that host: the session's id as `runId`, the newest
   `runtime_images.image_ref`, the session's repository, its branch `grimm/<id8>` and base, the
-  booked CPUs and memory, and the manager's provider for the gateway token. With no published
-  runtime image the launch fails, the placement rolls back and the session waits. A
-  `container_placed` event says where.
+  booked CPUs and memory, and the providers its gateway token may call (the manager's, and every
+  unattended provider workers may be hired on that is not disabled). With no published runtime
+  image the launch fails, the placement rolls back and the session waits. A `container_placed`
+  event says where.
 - **The container.** The host runs it as a run container keyed by the session's id (Run
   containers (V2), above), with these differences: its run credential is the session's (`POST
   /api/v2/grimm/sessions/{id}/credentials`, `run_credentials.grimm_session_id`), it reports its
   phases to `POST /api/v2/grimm/sessions/{id}/container` (`grimm_session_containers`,
   `grimm_session_container_events`; only from the host it is placed on, never an older
   generation), it keeps no checkpoints (nothing is restored, `run_container_checkpoint` is refused,
-  removal collects nothing), and its agent socket forwards only `/v2/git-credential`, never a
-  workflow run's routes.
+  removal collects nothing), and its agent socket forwards only `/v2/git-credential` and `POST
+  /api/grimm/agent` (the `intelligence grimm` calls of its manager and workers), never a workflow
+  run's routes. The socket adds the host key and names the session in
+  `X-Intelligence-Sandbox-Session`, as a sandbox's socket does (Sandboxed sessions (Docker),
+  below), so the server serves only that session's own agents.
+- **Manager and workers.** The supervisor drives a placed container session as it drives a V1 one
+  (`internal/grimm/container.go`), in the container's own Paseo daemon, which the host reaches over
+  the session's socket (`runner.Manager.Paseo`). Once the host reports the current generation's
+  container ready (its `run_container_create` succeeded), the supervisor makes the session's
+  workspace there, at its checkout (`/work/<repo>`, not a host worktree), and starts the manager in
+  it; human messages wait until then. Every agent command of the session (the manager's and
+  workers' `create_agent`, `send_message`, `cancel_agent`, `archive_agent`, `refresh_agent` and
+  `watch_agent`) carries `runContainer` (the session's id), so the host runs it in that daemon,
+  with no login lease (the container's agents use its gateway's logins). The manager hires workers
+  with `intelligence grimm ctl` through the socket, and they start beside it. The host reads the
+  agents of its session containers' daemons every 2 seconds and after each command it runs there,
+  and reports them with its own (`agents`, each naming its container), and copies their
+  transcripts from the container's daemon, so the supervisor follows their status, turns and
+  replies (the bus, wakeups, results, resume) as for V1. The worktree diff and workspace renames
+  are not offered: the checkout is in the container.
 - **A lost host.** A session whose host is lost (as for runs, above) has its run credentials
   revoked (`host_lost`), a `lost` decision, and waits again ahead of the others; it is placed again
-  on the next generation however many hosts it loses: a conversation does not fail.
+  on the next generation however many hosts it loses: a conversation does not fail. Meanwhile its
+  messages wait. Placed again, its old workspace, manager and workers are gone with the old
+  container: they end on record (workers `archived`, reason `gone`), a notice says so, and the next
+  manager starts in the new container with the session's context rebuilt (thread, roster, bus).
+  A container that fails to start sets `workspace_error` and a notice says why.
 - **End.** Ending the session (`POST /api/grimm/sessions/{id}/archive`) queues a
   `run_container_remove` for its host and archives it, which frees its room and revokes its run
-  credentials.
+  credentials; its manager and workers end on record (removing the container stops them).
 
-Not yet: the supervisor does not yet start the session's manager and workers in the container's
-Paseo daemon (the host reaches it over the session's socket, `runner.Manager.Paseo`), so a
-container session's messages wait; and its workers share its one container.
+Not yet: a container session's workers share its one container; its linked workflow runs are not
+followed (`grimm_workflow_runs` reads only V1 sessions); and a container that fails to start is not
+placed again on its own.
 
 ### V2 workflow runs
 

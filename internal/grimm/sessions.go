@@ -312,8 +312,9 @@ func (s *Service) UpdateSession(ctx context.Context, account int64, id string, u
 					return err
 				}
 				// The Paseo workspace was created as "Grimm: <title>"; keep it in step. A session
-				// whose worktree is not made yet has no workspace to rename.
-				if sess.WorkspaceID != "" {
+				// whose worktree is not made yet has no workspace to rename; a container session's
+				// workspace is in its container, where nobody sees its name.
+				if sess.WorkspaceID != "" && !sess.inContainer() {
 					if _, err := enqueue(ctx, tx, sess.Host, hostclient.RenameWorkspaceKind, hostclient.WorkspaceArgs{
 						WorkspaceID: sess.WorkspaceID, Title: cut("Grimm: "+t, 120),
 					}, commandTTL, s.now()); err != nil {
@@ -401,7 +402,7 @@ func (s *Service) setMaxWorkers(ctx context.Context, tx pgx.Tx, sess Session, n 
 	detail := fmt.Sprintf("The session's live-worker cap changed from %d to %d. You may now have up to %d live workers.", sess.MaxWorkers, n, n)
 	if m.Status == "live" && m.AgentID != "" {
 		text := updateText([]string{detail})
-		c, err := enqueue(ctx, tx, sess.Host, hostclient.SendMessageKind, hostclient.AgentArgs{AgentID: m.AgentID, Text: text, Behavior: hostclient.Steer}, commandTTL, s.now())
+		c, err := s.agentCmd(ctx, tx, sess, hostclient.SendMessageKind, hostclient.AgentArgs{AgentID: m.AgentID, Text: text, Behavior: hostclient.Steer})
 		if err != nil {
 			return err
 		}
@@ -424,7 +425,7 @@ func (s *Service) RequestWorktreeDiff(ctx context.Context, account int64, id str
 		if err != nil {
 			return err
 		}
-		if sess.WorkspaceID == "" {
+		if sess.WorkspaceID == "" || sess.inContainer() { // a container's checkout is not on its host
 			return nil
 		}
 		c, err := enqueue(ctx, tx, sess.Host, hostclient.WorktreeDiffKind, hostclient.WorkspaceArgs{

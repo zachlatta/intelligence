@@ -68,6 +68,8 @@ func TestAgentSocketForwardsOnlyThisRunsRoutes(t *testing.T) {
 		{http.MethodPost, "/api/workflow-runs/" + runID + "/cancel"},
 		{http.MethodPost, "/api/hosts/agents"},
 		{http.MethodPost, "/api/v2/run-credentials/gateway-tokens"},
+		{http.MethodPost, GrimmAgentRoute}, // a workflow run's agents are no Grimm session's
+		{http.MethodGet, GrimmAgentRoute},
 	} {
 		if code := send(c.method, c.target, `{}`); code != http.StatusForbidden {
 			t.Errorf("%s %s: %d, want 403", c.method, c.target, code)
@@ -100,14 +102,21 @@ func TestAgentSocketForwardsOnlyThisRunsRoutes(t *testing.T) {
 }
 
 // A Grimm session's container is keyed by the session's id but is no workflow run: its socket
-// forwards git-credential and refuses even the workflow-run routes of its own id.
-func TestASessionsAgentSocketForwardsOnlyGitCredential(t *testing.T) {
+// forwards git-credential and its agents' `intelligence grimm` calls (naming the session, so the
+// server serves only its own agents), and refuses even the workflow-run routes of its own id.
+func TestASessionsAgentSocketForwardsGitCredentialAndGrimm(t *testing.T) {
 	const sessionID = "11111111-2222-3333-4444-555555555555"
 	var mu sync.Mutex
 	var paths []string
+	var grimm http.Header
+	var grimmBody string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		paths = append(paths, r.URL.Path)
+		if r.URL.Path == GrimmAgentRoute {
+			b, _ := io.ReadAll(r.Body)
+			grimm, grimmBody = r.Header.Clone(), string(b)
+		}
 		mu.Unlock()
 		_, _ = io.WriteString(w, `{}`)
 	}))
@@ -139,6 +148,40 @@ func TestASessionsAgentSocketForwardsOnlyGitCredential(t *testing.T) {
 	}
 	if len(paths) != 1 || paths[0] != "/api/v2/run-credentials/git-credential" {
 		t.Fatalf("forwarded %v", paths)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, sock.URL+GrimmAgentRoute, strings.NewReader(`{"verb":"roster"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Paseo-Agent-Id", "cmgr")
+	req.Header.Set(SessionHeader, "someone-elses-session") // the caller cannot name another session
+	resp, err := sock.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("grimm: %d", resp.StatusCode)
+	}
+	if len(paths) != 2 || paths[1] != GrimmAgentRoute || grimmBody != `{"verb":"roster"}` {
+		t.Fatalf("forwarded %v with %q", paths, grimmBody)
+	}
+	if grimm.Get("Authorization") != "Bearer host-key" || grimm.Get("X-Paseo-Agent-Id") != "cmgr" || grimm.Get(SessionHeader) != sessionID ||
+		grimm.Get(runTokenHeader) != "" {
+		t.Fatalf("grimm forwarded with %v", grimm)
+	}
+}
+
+// SessionRuns lists only the Grimm session containers, whose agents the host reports.
+func TestSessionRunsListsOnlySessionContainers(t *testing.T) {
+	const wf, a, b = "11111111-2222-3333-4444-555555555555", "22222222-2222-3333-4444-555555555555", "33333333-2222-3333-4444-555555555555"
+	m := &Manager{runs: map[string]*run{
+		wf: {st: state{RunID: wf}},
+		b:  {st: state{RunID: b, Session: true}},
+		a:  {st: state{RunID: a, Session: true}},
+	}}
+	if got := m.SessionRuns(); len(got) != 2 || got[0] != a || got[1] != b {
+		t.Fatalf("SessionRuns = %v", got)
 	}
 }
 
