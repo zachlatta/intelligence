@@ -10,6 +10,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -57,6 +58,22 @@ func TestContainerRunMovesCheckpointAndEndRemoves(t *testing.T) {
 
 	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET runtime = 'container' WHERE id = $1`, run); err != nil {
 		t.Fatal(err)
+	}
+	// A container run's moves carry its agents, as the host's agent socket adds them: without them
+	// it does not leave a work step.
+	if code, _ := moveAny(t, h, key, run, map[string]string{"move": "back", "step": "build", "why": "missing tests"}); code != http.StatusConflict {
+		t.Fatalf("back with no agent list: %d", code)
+	}
+	moveAny := func(t *testing.T, h http.Handler, key, run string, m any) (int, string) {
+		t.Helper()
+		body, _ := json.Marshal(m)
+		rec := call(t, anon(h), http.MethodPost, "/api/workflow-runs/"+run+"/moves", string(body), map[string]string{"Authorization": "Bearer " + key,
+			runner.AgentsHeader: runner.EncodeRunAgents([]runner.RunAgent{{ID: "agent-1"}})})
+		var out struct {
+			Message string `json:"message"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out.Message
 	}
 	if code, msg := moveAny(t, h, key, run, map[string]string{"move": "back", "step": "build", "why": "missing tests"}); code != http.StatusOK {
 		t.Fatalf("back: %d %s", code, msg)
