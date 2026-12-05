@@ -187,9 +187,9 @@ func (s *Service) LaunchContainer(ctx context.Context, tx pgx.Tx, p scheduler.Se
 	return notify(ctx, tx, sess.ID)
 }
 
-// archiveContainerSession ends a container session: it has no Paseo manager or workers on a host
-// to stop, so its container (if placed) is removed and it is archived, which frees its room and
-// revokes its run credentials.
+// archiveContainerSession ends a container session: its container (if placed) is removed, which
+// stops its manager and workers (they end on record, with no agent command to send), and it is
+// archived, which frees its room and revokes its run credentials.
 func (s *Service) archiveContainerSession(ctx context.Context, tx pgx.Tx, sess Session) error {
 	if _, err := tx.Exec(ctx, `UPDATE grimm_wakeups SET dropped = true, delivered_at = $2 WHERE session_id = $1 AND delivered_at IS NULL`, sess.ID, s.now()); err != nil {
 		return err
