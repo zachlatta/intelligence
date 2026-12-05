@@ -17,6 +17,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/paseo"
 )
 
 const relayTestToken = "igt_" + "relaytesttoken0123456789abcdefghijklmnopqrstuv"
@@ -332,6 +334,16 @@ func TestGatewayAgentEnv(t *testing.T) {
 	}
 	if !strings.Contains(env["NO_PROXY"], "extra.example") || !strings.Contains(env["NO_PROXY"], "server.example.com") {
 		t.Errorf("NO_PROXY %q", env["NO_PROXY"])
+	}
+	// Paseo keeps an agent's env on disk, so CreateAgent checks it: the relay's env passes.
+	for _, addr := range []string{"127.0.0.1:13128", "[::1]:13128"} {
+		env, err := GatewayAgentEnv(addr, "https://server.example.com:8443", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := paseo.CheckEnv(env); err != nil {
+			t.Errorf("relay %s: the gateway agent env fails paseo.CheckEnv: %v", addr, err)
+		}
 	}
 	for _, bad := range []string{"", "0.0.0.0:13128", "192.0.2.1:13128", "localhost", "127.0.0.1"} {
 		if _, err := GatewayAgentEnv(bad, "https://s", nil); err == nil {

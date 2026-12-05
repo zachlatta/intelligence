@@ -239,3 +239,52 @@ func TestCreateAgentEnvIsPointersOnly(t *testing.T) {
 		t.Fatalf("no env, but sent %v", e)
 	}
 }
+
+// A host in gateway mode points Claude Code at its loopback relay with a fixed placeholder as
+// ANTHROPIC_AUTH_TOKEN: not a credential, so CheckEnv lets it through, but only that exact value
+// and only beside an ANTHROPIC_BASE_URL that is the relay's /anthropic route on loopback.
+func TestCheckEnvAllowsTheGatewayRelayPlaceholderOnly(t *testing.T) {
+	t.Parallel()
+	relay := func(base, tok string) map[string]string {
+		env := map[string]string{"HTTPS_PROXY": "http://127.0.0.1:13128", "ANTHROPIC_AUTH_TOKEN": tok}
+		if base != "" {
+			env["ANTHROPIC_BASE_URL"] = base
+		}
+		return env
+	}
+	for _, base := range []string{"http://127.0.0.1:13128/anthropic", "http://127.0.0.2:9/anthropic", "http://[::1]:13128/anthropic"} {
+		if err := CheckEnv(relay(base, GatewayRelayPlaceholder)); err != nil {
+			t.Errorf("placeholder with ANTHROPIC_BASE_URL %q: %v", base, err)
+		}
+	}
+	for _, tok := range []string{"igt_abc123", "sk-ant-oat01-abc", "sk-abc", "intelligence-gateway-relay2", " intelligence-gateway-relay",
+		"INTELLIGENCE-GATEWAY-RELAY", "anything", ""} {
+		err := CheckEnv(relay("http://127.0.0.1:13128/anthropic", tok))
+		if err == nil {
+			t.Errorf("ANTHROPIC_AUTH_TOKEN %q allowed; want only the placeholder", tok)
+		} else if tok != "" && strings.Contains(err.Error(), tok) {
+			t.Errorf("the error quotes the value: %v", err)
+		}
+	}
+	for _, base := range []string{"", "https://127.0.0.1:13128/anthropic", "ftp://127.0.0.1:13128/anthropic", "http://localhost:13128/anthropic",
+		"http://192.0.2.1:13128/anthropic", "http://0.0.0.0:13128/anthropic", "https://api.anthropic.com", "http://127.0.0.1/anthropic",
+		"http://127.0.0.1:0/anthropic", "http://127.0.0.1:13128", "http://127.0.0.1:13128/", "http://127.0.0.1:13128/anthropic/v1",
+		"http://u:p@127.0.0.1:13128/anthropic", "http://127.0.0.1:13128/anthropic?x=1", "http://127.0.0.1:13128/anthropic#f",
+		"http://127.0.0.1.example.com:13128/anthropic", "127.0.0.1:13128/anthropic"} {
+		if err := CheckEnv(relay(base, GatewayRelayPlaceholder)); err == nil {
+			t.Errorf("placeholder with ANTHROPIC_BASE_URL %q allowed; want only the loopback relay", base)
+		}
+	}
+	// the key is matched as CheckEnv matches the others, whatever its case
+	if err := CheckEnv(map[string]string{"anthropic_auth_token": "igt_x", "ANTHROPIC_BASE_URL": "http://127.0.0.1:13128/anthropic"}); err == nil {
+		t.Error("a lower-case ANTHROPIC_AUTH_TOKEN with a token allowed")
+	}
+	// the placeholder is no pass for the other credential variables
+	for _, key := range []string{"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY"} {
+		env := relay("http://127.0.0.1:13128/anthropic", GatewayRelayPlaceholder)
+		env[key] = GatewayRelayPlaceholder
+		if err := CheckEnv(env); err == nil {
+			t.Errorf("%s set to the placeholder allowed", key)
+		}
+	}
+}
