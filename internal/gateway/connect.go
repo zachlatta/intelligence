@@ -142,7 +142,7 @@ type ConnectProxy struct {
 type proxyConn struct {
 	conn     net.Conn
 	last     atomic.Int64 // unix nanos of the last byte either way
-	tunnel   atomic.Bool  // past the 200
+	tunnel   atomic.Bool  // its CONNECT is answered: set just before the 200 goes out
 	mu       sync.Mutex
 	upstream net.Conn
 	closed   bool
