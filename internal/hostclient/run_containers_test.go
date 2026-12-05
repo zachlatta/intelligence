@@ -116,4 +116,6 @@ func TestRunContainerCreateCarriesASession(t *testing.T) {
 	}
 }
 
-func (f *fakeRunContainers) Paseo(context.Context, string) (*paseo.Client, error) { return nil, runner.ErrNoRun }
+func (f *fakeRunContainers) Paseo(context.Context, string) (*paseo.Client, error) {
+	return nil, runner.ErrNoRun
+}

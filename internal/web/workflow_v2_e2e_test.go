@@ -1,0 +1,415 @@
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/paseo/paseotest"
+	"github.com/zachlatta/intelligence/internal/runner"
+	"github.com/zachlatta/intelligence/internal/runner/netfw"
+	"github.com/zachlatta/intelligence/internal/scheduler"
+	"github.com/zachlatta/intelligence/internal/workflow"
+)
+
+// v2Rig is a server with the V2 runtime on, one container host (host-a) running its run containers
+// in-process (fakeEngine, a fake gateway URL and object storage), and a bare repository to clone.
+type v2Rig struct {
+	t      *testing.T
+	d      dbtest.DB
+	h      *testServer
+	key    string
+	repo   string
+	daemon *paseotest.Daemon
+	state  string // the runner's state directory: each run's directory under it
+	m      *runner.Manager
+	w      *hostclient.Watcher
+	reg    *fleet.Registry
+	sched  *scheduler.Scheduler
+}
+
+func newV2Rig(t *testing.T) *v2Rig {
+	t.Helper()
+	s3 := newFakeS3(t)
+	gc := &fakeGitCreds{}
+	d := dbtest.New(t)
+	h := newServer(t, d, d.Owner, "v", func(c *Config) {
+		c.RunCheckpoints = s3.store()
+		c.GitCredentials = gc
+		c.WorkflowContainerRuntime = true
+	})
+	publishTestImage(t, d, testImageDigest)
+	key := keyOf(t, h, "host-a")
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO hosts (name, last_seen, stream_id, runtime, arch, cpus, mem_total, disk_of, disk_total, disk_free, docker_version, capacity_at)
+		VALUES ('host-a', now(), gen_random_uuid(), 'container', 'amd64', 8, 34359738368, 'docker', 1099511627776, 1099511627776, '27.3.1', now())
+		ON CONFLICT (name) DO UPDATE SET last_seen = now(), stream_id = gen_random_uuid(), runtime = 'container', arch = 'amd64', cpus = 8,
+			mem_total = 34359738368, disk_of = 'docker', disk_total = 1099511627776, disk_free = 1099511627776, docker_version = '27.3.1', capacity_at = now()`); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(anon(h))
+	t.Cleanup(srv.Close)
+
+	root := t.TempDir()
+	src, bare := filepath.Join(root, "src"), filepath.Join(root, "app.git")
+	e2eGit(t, root, "init", "-q", "-b", "main", src)
+	_ = os.WriteFile(filepath.Join(src, "README.md"), []byte("hello\n"), 0o644)
+	e2eGit(t, src, "add", ".")
+	e2eGit(t, src, "commit", "-q", "-m", "first")
+	e2eGit(t, root, "clone", "-q", "--bare", src, bare)
+
+	daemon := paseotest.New(t, e2eDaemonToken)
+	eng := &fakeEngine{t: t, daemon: daemon, specs: map[string]runner.ContainerSpec{},
+		stops: map[string]context.CancelFunc{}, dones: map[string]chan struct{}{}, runs: map[string]string{}}
+	nw := &fakeNetwork{created: map[string]int{}, removed: map[string]int{}}
+	state, err := os.MkdirTemp("", "ir")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(state) })
+	m, err := runner.NewManager(runner.HostConfig{StateDir: state, Server: srv.URL, Key: func() (string, error) { return key, nil },
+		Client: s3.srv.Client(), Engine: eng, Network: nw, Policy: netfw.GatewayPolicy(netip.AddrFrom4([4]byte{203, 0, 113, 9})),
+		GatewayURL: "https://gateway.invalid:8443", GitName: "Run", GitEmail: "run@example.com", ReadyTimeout: 30 * time.Second,
+		Heartbeat: time.Hour, Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+	return &v2Rig{t: t, d: d, h: h, key: key, repo: (&url.URL{Scheme: "file", Path: bare}).String(), daemon: daemon, state: state, m: m,
+		w: &hostclient.Watcher{RunContainers: m}, reg: fleet.New(d.Owner),
+		sched: &scheduler.Scheduler{DB: d.Owner, Launch: h.srv.wf.LaunchContainer, Logf: t.Logf}}
+}
+
+// workflow makes a V2 workflow of definition d and returns its id.
+func (g *v2Rig) workflow(name string, d workflow.Definition) string {
+	g.t.Helper()
+	d.Runtime = workflow.RuntimeV2
+	rec := call(g.t, g.h, http.MethodPost, "/api/workflows", wfBody(g.t, name, d), sameOriginFetch)
+	if rec.Code != http.StatusCreated {
+		g.t.Fatalf("create workflow: %d %s", rec.Code, rec.Body)
+	}
+	var out struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	return out.ID
+}
+
+func (g *v2Rig) start(wf, input string) string {
+	g.t.Helper()
+	body, _ := json.Marshal(map[string]string{"workflowId": wf, "input": input})
+	rec := call(g.t, g.h, http.MethodPost, "/api/workflow-runs", string(body), sameOriginFetch)
+	if rec.Code != http.StatusCreated && rec.Code != http.StatusAccepted {
+		g.t.Fatalf("start run: %d %s", rec.Code, rec.Body)
+	}
+	var out struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	return out.ID
+}
+
+func (g *v2Rig) run(id string) (status, host string, step int) {
+	g.t.Helper()
+	if err := g.d.Owner.QueryRow(g.t.Context(), `SELECT status, host, step FROM workflow_runs WHERE id = $1`, id).Scan(&status, &host, &step); err != nil {
+		g.t.Fatal(err)
+	}
+	return status, host, step
+}
+
+// deliver plays host-a: it takes every queued command, runs it (run containers through the runner,
+// agent commands through the Watcher), reports how it went, and lets the engine follow it, until
+// none is left. It returns the kinds it ran, in order.
+func (g *v2Rig) deliver() []string {
+	g.t.Helper()
+	ctx := g.t.Context()
+	var kinds []string
+	for range 10 {
+		cmds, err := g.reg.Claim(ctx, "host-a", fleet.ClaimOptions{}, time.Now())
+		if err != nil {
+			g.t.Fatal(err)
+		}
+		if len(cmds) == 0 {
+			return kinds
+		}
+		for _, c := range cmds {
+			kinds = append(kinds, c.Kind)
+			res, err := g.w.Execute(ctx, hostclient.Command{ID: c.ID, Kind: c.Kind, Args: c.Args})
+			u := hostclient.CommandUpdate{ID: c.ID, Status: hostclient.CommandSucceeded}
+			u.Result, _ = json.Marshal(res)
+			if err != nil {
+				u.Status, u.Error = hostclient.CommandFailed, err.Error()
+			}
+			if err := g.reg.UpdateCommand(ctx, "host-a", u, time.Now()); err != nil {
+				g.t.Fatal(err)
+			}
+			if err := g.h.srv.wf.CommandUpdated(ctx, c.ID); err != nil {
+				g.t.Fatal(err)
+			}
+		}
+	}
+	g.t.Fatal("host-a never ran out of commands")
+	return nil
+}
+
+// move is the run's orchestrator's (or finder's) `intelligence workflow` call, which reaches the
+// server through the container's agent socket with the host's key.
+func (g *v2Rig) move(run, body string) string {
+	g.t.Helper()
+	rec := call(g.t, anon(g.h), http.MethodPost, "/api/workflow-runs/"+run+"/moves", body, map[string]string{"Authorization": "Bearer " + g.key})
+	if rec.Code != http.StatusOK {
+		g.t.Fatalf("move %s: %d %s", body, rec.Code, rec.Body)
+	}
+	return rec.Body.String()
+}
+
+func (g *v2Rig) pass() {
+	g.t.Helper()
+	if err := g.sched.Pass(g.t.Context()); err != nil {
+		g.t.Fatal(err)
+	}
+}
+
+func v2Definition(project workflow.Project) workflow.Definition {
+	return workflow.Definition{Host: "host-a", Trigger: workflow.TriggerTask, Project: project,
+		Orchestrator: workflow.Orchestrator{Provider: "claude", Model: "claude-opus-5-5", Instructions: "Run the steps."},
+		Steps: []workflow.Step{
+			{ID: "build", Kind: workflow.KindStep, Title: "Do the work", Instructions: "Do {{input}}."},
+			{ID: "check", Kind: workflow.KindStep, Title: "Check it", Instructions: "Check it."},
+		}}
+}
+
+// A workflow with runtime v2 runs end to end against the fake gateway: the run waits in its pool,
+// the scheduler places it on a container host and launches its container from the published
+// runtime image, the orchestrator starts in the container's own Paseo daemon on the checkout of
+// the run's branch, its moves checkpoint the container, and the end of the run removes it.
+func TestV2WorkflowRunsEndToEnd(t *testing.T) {
+	t.Parallel()
+	g := newV2Rig(t)
+	ctx := t.Context()
+	wf := g.workflow("Ship it", v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo}))
+	run := g.start(wf, "Add a feature")
+	if status, host, _ := g.run(run); status != workflow.Queued || host != "" {
+		t.Fatalf("a new V2 run is %s on %q, want queued in its pool", status, host)
+	}
+	var runtime, pool string
+	if err := g.d.Owner.QueryRow(ctx, `SELECT runtime, pool FROM workflow_runs WHERE id = $1`, run).Scan(&runtime, &pool); err != nil || runtime != "container" || pool != "default" {
+		t.Fatalf("runtime %q pool %q (%v)", runtime, pool, err)
+	}
+
+	g.pass()
+	if status, host, _ := g.run(run); status != workflow.StartingOrchestrator || host != "host-a" {
+		t.Fatalf("placed run is %s on %q", status, host)
+	}
+	var create json.RawMessage
+	if err := g.d.Owner.QueryRow(ctx, `SELECT args FROM commands WHERE host = 'host-a' AND kind = 'run_container_create' AND args->>'runId' = $1`, run).Scan(&create); err != nil {
+		t.Fatal(err)
+	}
+	var ca hostclient.RunContainerCreateArgs
+	_ = json.Unmarshal(create, &ca)
+	if ca.Image != "ghcr.io/acme/intelligence-runtime@"+testImageDigest || ca.Repo != g.repo || !strings.HasPrefix(ca.Branch, "wf-ship-it-add-a-feature") ||
+		ca.Generation != 0 || !contains(ca.Providers, "claude") {
+		t.Fatalf("run_container_create %s", create)
+	}
+
+	// The host creates the container, then the orchestrator in it.
+	if kinds := g.deliver(); strings.Join(kinds, ",") != "run_container_create,create_workspace" {
+		t.Fatalf("host-a ran %v", kinds)
+	}
+	status, _, step := g.run(run)
+	var orch, branch string
+	if err := g.d.Owner.QueryRow(ctx, `SELECT orchestrator_id, branch FROM workflow_runs WHERE id = $1`, run).Scan(&orch, &branch); err != nil {
+		t.Fatal(err)
+	}
+	if status != workflow.Running || step != 0 || orch == "" || branch != ca.Branch {
+		t.Fatalf("after its container: %s step %d orchestrator %q branch %q", status, step, orch, branch)
+	}
+	if g.daemon.AgentStatus(orch) == "" {
+		t.Fatal("the orchestrator is not in the run's container's daemon")
+	}
+	var wsArgs json.RawMessage
+	if err := g.d.Owner.QueryRow(ctx, `SELECT args FROM commands WHERE kind = 'create_workspace' AND args->>'runContainer' = $1`, run).Scan(&wsArgs); err != nil {
+		t.Fatalf("the orchestrator was not started in the run's container: %v", err)
+	}
+	var ws hostclient.CreateWorkspaceArgs
+	if err := json.Unmarshal(wsArgs, &struct {
+		*hostclient.CreateWorkspaceArgs
+		RunContainer string `json:"runContainer"`
+	}{CreateWorkspaceArgs: &ws}); err != nil {
+		t.Fatal(err)
+	}
+	if ws.Cwd != "/work/app" || ws.Worktree || ws.Agent == nil || ws.Agent.Login != "" {
+		t.Fatalf("a V2 orchestrator must work in the container's checkout, with no host worktree or login lease: %+v", ws)
+	}
+
+	// The orchestrator's work, and its move: a checkpoint of the container.
+	runDir := filepath.Join(g.state, strings.ReplaceAll(run, "-", "")[:12])
+	work := filepath.Join(runDir, "work", "app")
+	_ = os.WriteFile(filepath.Join(work, "feature.go"), []byte("package app\n"), 0o644)
+	e2eGit(t, work, "add", "feature.go")
+	e2eGit(t, work, "commit", "-q", "-m", "feature")
+	g.move(run, `{"move":"next","summary":"built it"}`)
+	if kinds := g.deliver(); strings.Join(kinds, ",") != "run_container_checkpoint" {
+		t.Fatalf("after next host-a ran %v", kinds)
+	}
+	if _, _, step := g.run(run); step != 1 {
+		t.Fatalf("step %d after next", step)
+	}
+	var checkpoints int
+	_ = g.d.Owner.QueryRow(ctx, `SELECT count(DISTINCT checkpoint_id) FROM run_artifacts WHERE run_id = $1 AND uploaded_at IS NOT NULL`, run).Scan(&checkpoints)
+	if checkpoints != 1 {
+		t.Fatalf("%d checkpoints after next", checkpoints)
+	}
+
+	// Zach adds input: it reaches the orchestrator in the container.
+	if rec := call(t, g.h, http.MethodPost, "/api/workflow-runs/"+run+"/input", `{"text":"Also update the README."}`, sameOriginFetch); rec.Code/100 != 2 {
+		t.Fatalf("add input: %d %s", rec.Code, rec.Body)
+	}
+	if kinds := g.deliver(); strings.Join(kinds, ",") != "send_message" {
+		t.Fatalf("after input host-a ran %v", kinds)
+	}
+
+	// The gateway refuses the run for want of a login: it waits for quota, and goes on by itself.
+	if _, err := g.d.Owner.Exec(ctx, `INSERT INTO gateway_requests (account_id, run_id, host, provider, status, error_type, started_at)
+		SELECT account_id, id, 'host-a', 'claude', 503, 'intelligence_no_login', now() FROM workflow_runs WHERE id = $1`, run); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.h.srv.wf.ReconcileContainerWaits(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if status, _, _ := g.run(run); status != workflow.WaitingQuota {
+		t.Fatalf("refused for want of a login, the run is %s", status)
+	}
+	if _, err := g.d.Owner.Exec(ctx, `INSERT INTO gateway_requests (account_id, run_id, host, provider, status, started_at)
+		SELECT account_id, id, 'host-a', 'claude', 200, now() + interval '1 second' FROM workflow_runs WHERE id = $1`, run); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.h.srv.wf.ReconcileContainerWaits(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if status, _, _ := g.run(run); status != workflow.Running {
+		t.Fatalf("served again, the run is %s", status)
+	}
+
+	// The last step: the run succeeds and its container goes, after a last checkpoint.
+	g.move(run, `{"move":"done","summary":"checked"}`)
+	if status, _, _ := g.run(run); status != workflow.Succeeded {
+		t.Fatalf("after done: %s", status)
+	}
+	if kinds := g.deliver(); strings.Join(kinds, ",") != "run_container_remove" {
+		t.Fatalf("after done host-a ran %v", kinds)
+	}
+	var phase string
+	if err := g.d.Owner.QueryRow(ctx, `SELECT phase FROM run_containers WHERE run_id = $1`, run).Scan(&phase); err != nil || phase != "removed" {
+		t.Fatalf("container phase %q (%v)", phase, err)
+	}
+	var live int
+	_ = g.d.Owner.QueryRow(ctx, `SELECT count(*) FROM run_credentials WHERE run_id = $1 AND revoked_at IS NULL`, run).Scan(&live)
+	if live != 0 {
+		t.Fatalf("%d live run credentials after the run", live)
+	}
+}
+
+// A V2 workflow that matches its project runs its finder in a container with no repository yet;
+// its choice restarts the run in the next container generation with that repository checked out,
+// where the orchestrator starts. Canceling the run removes its container.
+func TestV2WorkflowFinderRunsInTheContainer(t *testing.T) {
+	t.Parallel()
+	g := newV2Rig(t)
+	ctx := t.Context()
+	wf := g.workflow("Find it", v2Definition(workflow.Project{Mode: workflow.ProjectMatch, Provider: "claude", Instructions: "Pick the repository."}))
+	run := g.start(wf, "Fix the README")
+	g.pass()
+	if kinds := g.deliver(); strings.Join(kinds, ",") != "run_container_create,create_agent" {
+		t.Fatalf("host-a ran %v", kinds)
+	}
+	var finder string
+	if err := g.d.Owner.QueryRow(ctx, `SELECT project_agent_id FROM workflow_runs WHERE id = $1`, run).Scan(&finder); err != nil {
+		t.Fatal(err)
+	}
+	if status, _, _ := g.run(run); status != workflow.FindingProject || finder == "" || g.daemon.AgentStatus(finder) == "" {
+		t.Fatalf("finder %q: run %s", finder, status)
+	}
+	var created []json.RawMessage
+	rows, _ := g.d.Owner.Query(ctx, `SELECT args FROM commands WHERE kind = 'run_container_create' AND args->>'runId' = $1 ORDER BY created_at`, run)
+	for rows.Next() {
+		var a json.RawMessage
+		_ = rows.Scan(&a)
+		created = append(created, a)
+	}
+	rows.Close()
+	if len(created) != 1 || strings.Contains(string(created[0]), `"repo":"file`) {
+		t.Fatalf("the finder's container has a repository: %s", created)
+	}
+
+	// A finder must name a repository URL (or none).
+	rec := call(t, anon(g.h), http.MethodPost, "/api/workflow-runs/"+run+"/moves", `{"move":"project","directory":"/srv/app"}`,
+		map[string]string{"Authorization": "Bearer " + g.key})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("a host directory as a V2 project: %d %s", rec.Code, rec.Body)
+	}
+	g.move(run, `{"move":"project","directory":"`+g.repo+`"}`)
+	if kinds := g.deliver(); strings.Join(kinds, ",") != "run_container_create,create_workspace" {
+		t.Fatalf("after the project host-a ran %v", kinds)
+	}
+	var repo string
+	var gen int
+	if err := g.d.Owner.QueryRow(ctx, `SELECT r.repo, c.generation FROM workflow_runs r JOIN run_containers c ON c.run_id = r.id WHERE r.id = $1`, run).Scan(&repo, &gen); err != nil {
+		t.Fatal(err)
+	}
+	if status, _, _ := g.run(run); status != workflow.Running || repo != g.repo || gen != 1 {
+		t.Fatalf("after the project: %s repo %q generation %d", status, repo, gen)
+	}
+	runDir := filepath.Join(g.state, strings.ReplaceAll(run, "-", "")[:12])
+	if _, err := os.Stat(filepath.Join(runDir, "work", "app", "README.md")); err != nil {
+		t.Fatalf("the new generation has no checkout: %v", err)
+	}
+
+	if rec := call(t, g.h, http.MethodPost, "/api/workflow-runs/"+run+"/cancel", `{}`, sameOriginFetch); rec.Code/100 != 2 {
+		t.Fatalf("cancel: %d %s", rec.Code, rec.Body)
+	}
+	if kinds := g.deliver(); strings.Join(kinds, ",") != "run_container_remove" {
+		t.Fatalf("after cancel host-a ran %v", kinds)
+	}
+}
+
+// With the V2 runtime off (the default), a runtime v2 workflow saves, but its runs are refused:
+// nothing would launch their containers.
+func TestV2RunsRefusedWhileTheRuntimeIsOff(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	keyOf(t, h, "host-a")
+	d := v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: "https://github.com/acme/app"})
+	d.Runtime = workflow.RuntimeV2
+	rec := call(t, h, http.MethodPost, "/api/workflows", wfBody(t, "Off", d), sameOriginFetch)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create workflow: %d %s", rec.Code, rec.Body)
+	}
+	var wf struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &wf)
+	rec = call(t, h, http.MethodPost, "/api/workflow-runs", `{"workflowId":"`+wf.ID+`","input":"x"}`, sameOriginFetch)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "WORKFLOW_CONTAINER_RUNTIME") {
+		t.Fatalf("a V2 run with the runtime off: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func contains(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}

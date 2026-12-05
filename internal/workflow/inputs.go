@@ -145,7 +145,7 @@ func (e *Engine) deliverQueuedInputs(ctx context.Context, tx pgx.Tx, r run, afte
 		prompt = b.String()
 	}
 	args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, AfterCommand: afterCommand, Text: prompt})
-	c, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.SendMessageKind, args, replyTTL, e.Now())
+	c, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.SendMessageKind, args, replyTTL)
 	if err != nil {
 		return err
 	}

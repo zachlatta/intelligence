@@ -51,6 +51,9 @@ type Engine struct {
 	// OutlineReadWait is how long a Git outline read waits for its host (0: outlineReadWait).
 	OutlineReadWait time.Duration
 	outlines        outlineReads // Git outline reads in flight, shared and limited per host
+	// ContainerRuntime lets a workflow with runtime v2 start runs, each in its own container placed
+	// by the pool scheduler (WORKFLOW_CONTAINER_RUNTIME; container_runs.go). Off, they are refused.
+	ContainerRuntime bool
 }
 
 // afterCommit runs work, which follows a committed change, through Deferred, or inline with ctx.
@@ -780,10 +783,14 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 			return err
 		}
 		d = d.normalized()
-		if err := CheckRuntime(d.Runtime); err != nil {
+		if err := checkDefinitionRuntime(d.Runtime); err != nil {
 			return bad("%v", err)
 		}
 		runtime := d.EffectiveRuntime()
+		if runtime == RuntimeContainer {
+			id, err = e.startContainerRunTx(ctx, tx, account, workflowID, version, d, input, chosen, explicitRepo, requestedAt, deps, launch)
+			return err
+		}
 		host = d.Host
 		auto := chosen == HostAuto
 		hostChosen := !auto && chosen != "" && chosen != d.Host
@@ -1059,11 +1066,16 @@ func (e *Engine) startFirst(ctx context.Context, tx pgx.Tx, r run) error {
 	if r.ProjectSelected {
 		return e.startOrchestrator(ctx, tx, r, r.Repo)
 	}
+	return e.startFinder(ctx, tx, r)
+}
+
+// startFinder queues r's project finder: on its host, or in its container for a V2 run.
+func (e *Engine) startFinder(ctx context.Context, tx pgx.Tx, r run) error {
 	args, err := projectStartArgs(ctx, tx, r)
 	if err != nil {
 		return err
 	}
-	c, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.CreateAgentKind, args, commandTTL, e.Now())
+	c, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.CreateAgentKind, args, commandTTL)
 	if err != nil {
 		return credentialRefusal(err)
 	}
@@ -1084,7 +1096,14 @@ func repositories(ctx context.Context, q repoQuerier, host string) ([]string, er
 // Rebuild starts from the run's unresolved input. Reusing commands.args would both
 // replay a stale repository catalog and try to resolve already-delivered images twice.
 func projectStartArgs(ctx context.Context, tx pgx.Tx, r run) (json.RawMessage, error) {
-	repos, err := repositories(ctx, tx, r.Host)
+	container := r.Runtime == RuntimeContainer
+	var repos []string
+	var err error
+	if container {
+		repos, err = containerRepos(ctx, tx, r.Account) // repository URLs: the container clones the one it picks
+	} else {
+		repos, err = repositories(ctx, tx, r.Host)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1097,11 +1116,14 @@ func projectStartArgs(ctx context.Context, tx pgx.Tx, r run) (json.RawMessage, e
 		return nil, credentialRefusal(err)
 	}
 	p := r.Def.Project
-	login, err := plans.BrokerLogin(ctx, tx, r.Host, p.Provider)
-	if err != nil {
-		return nil, err
+	login, cwd := "", containerHome // a V2 run's agents use the gateway's logins
+	if !container {
+		cwd = "~"
+		if login, err = plans.BrokerLogin(ctx, tx, r.Host, p.Provider); err != nil {
+			return nil, err
+		}
 	}
-	return json.Marshal(hostclient.CreateAgentArgs{Cwd: "~", Provider: p.Provider, Model: p.Model, Thinking: p.Thinking,
+	return json.Marshal(hostclient.CreateAgentArgs{Cwd: cwd, Provider: p.Provider, Model: p.Model, Thinking: p.Thinking,
 		ServiceTier: p.ServiceTier, Mode: agentMode(p.Provider), Title: agentTitle("Find the project", r.Name, r.Title), Prompt: prompt,
 		Labels: map[string]string{"intelligence.run": r.ID, "intelligence.role": "project"}, Login: login})
 }
@@ -1136,14 +1158,20 @@ func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (j
 		return nil, credentialRefusal(err)
 	}
 	o := r.Def.Orchestrator
-	login, err := plans.BrokerLogin(ctx, tx, r.Host, o.Provider)
-	if err != nil {
-		return nil, err
+	login := "" // a V2 run's agents use the gateway's logins
+	if r.Runtime != RuntimeContainer {
+		if login, err = plans.BrokerLogin(ctx, tx, r.Host, o.Provider); err != nil {
+			return nil, err
+		}
 	}
 	agent := &hostclient.CreateAgentArgs{Provider: o.Provider, Model: o.Model, Thinking: o.Thinking, ServiceTier: o.ServiceTier, Mode: agentMode(o.Provider),
 		Title: agentTitle("Orchestrator", r.Name, r.Title), Prompt: prompt,
 		Labels: map[string]string{"intelligence.run": r.ID, "intelligence.role": "orchestrator"}, Login: login}
 	ws := hostclient.CreateWorkspaceArgs{Cwd: "~", Title: wsTitle, Agent: agent}
+	if r.Runtime == RuntimeContainer {
+		// The container's checkout is already on the run's branch: no worktree.
+		return json.Marshal(hostclient.CreateWorkspaceArgs{Cwd: containerWorkDir(r.Repo), Title: wsTitle, Agent: agent})
+	}
 	if r.Repo != "" {
 		attempt := worktreeAttemptFromBranch(r.Branch, r.ID)
 		slug := worktreeSlug(r.ID, r.Name, r.Title, attempt)
@@ -1169,7 +1197,7 @@ func (e *Engine) startOrchestrator(ctx context.Context, tx pgx.Tx, r run, repo s
 	if err != nil {
 		return err
 	}
-	c, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.CreateWorkspaceKind, args, commandTTL, e.Now())
+	c, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.CreateWorkspaceKind, args, commandTTL)
 	if err != nil {
 		return credentialRefusal(err)
 	}
@@ -1226,6 +1254,9 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 			return err
 		}
 		at := e.Now()
+		if r.Runtime == RuntimeContainer {
+			return e.containerCommandUpdated(ctx, tx, r, c, res)
+		}
 		if c.Kind == hostclient.ContinueEmailKind {
 			return e.emailContinued(ctx, tx, r, c, res)
 		}
@@ -1423,6 +1454,13 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 		}
 		return "Task summary saved. Only the label changed; run status and step are unchanged.", e.event(ctx, tx, r, "summarize", nil, nil, summary)
 	}
+	if r.Status == WaitingGateway || r.Status == WaitingQuota {
+		// Its orchestrator moved: the run is working again.
+		if err := e.setContainerWait(ctx, tx, r, Running); err != nil {
+			return "", err
+		}
+		r.Status = Running
+	}
 	switch r.Status {
 	case Canceled:
 		var cancelKey string
@@ -1486,6 +1524,9 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 	if m.Move == "project" {
 		if r.Status != FindingProject {
 			return "", conflict("The project is already chosen: %s.", orNone(r.Repo))
+		}
+		if r.Runtime == RuntimeContainer {
+			return e.containerProject(ctx, tx, r, m.Directory)
 		}
 		repo := strings.TrimSpace(m.Directory)
 		if repo == "none" {
@@ -1810,7 +1851,8 @@ func (e *Engine) checkpointContainer(ctx context.Context, tx pgx.Tx, r run, move
 // parkRun queues parking all of a waiting run's agents (including known sub-agents in other
 // workspaces) once they end their turns, freeing host memory while keeping workspaces intact.
 func (e *Engine) parkRun(ctx context.Context, tx pgx.Tx, r run) error {
-	if r.WorkspaceID == "" && r.Orchestrator == "" {
+	// A V2 run's agents wait in its container, which holds its own room.
+	if r.Runtime == RuntimeContainer || (r.WorkspaceID == "" && r.Orchestrator == "") {
 		return nil
 	}
 	if err := fleet.CaptureWorkflowAgents(ctx, tx, r.Host, r.ID, e.Now()); err != nil {
@@ -1908,7 +1950,7 @@ func (e *Engine) archiveFinder(ctx context.Context, tx pgx.Tx, r run) error {
 		return nil
 	}
 	args, _ := json.Marshal(hostclient.AgentArgs{AgentID: agent})
-	_, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.ArchiveAgentKind, args, commandTTL, e.Now())
+	_, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.ArchiveAgentKind, args, commandTTL)
 	return err
 }
 
@@ -2083,7 +2125,7 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 			return err
 		}
 		args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, AfterCommand: afterCmd, UnparkAgents: unparkSubs, Text: withRedelivery(lost, prompt)})
-		c, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.SendMessageKind, args, replyTTL, e.Now())
+		c, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.SendMessageKind, args, replyTTL)
 		if err != nil {
 			return err
 		}
@@ -2116,7 +2158,7 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 		return err
 	}
 	args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, Text: withRedelivery(lost, prompt)})
-	c, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.SendMessageKind, args, replyTTL, e.Now())
+	c, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.SendMessageKind, args, replyTTL)
 	if err != nil {
 		return err
 	}
@@ -2157,7 +2199,7 @@ func (e *Engine) resumeAnswered(ctx context.Context, tx pgx.Tx, r run) error {
 		return err
 	}
 	args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, AfterCommand: afterCmd, UnparkAgents: unparkSubs, Text: withRedelivery(lost, r.ResumePrompt)})
-	c, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.SendMessageKind, args, replyTTL, e.Now())
+	c, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.SendMessageKind, args, replyTTL)
 	if err != nil {
 		return err
 	}
@@ -2322,7 +2364,7 @@ func (e *Engine) sendInput(ctx context.Context, tx pgx.Tx, r run, kind, eventTex
 		return err
 	}
 	args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, AfterCommand: continuation, Text: withRedelivery(lost, prompt)})
-	c, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.SendMessageKind, args, replyTTL, e.Now())
+	c, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.SendMessageKind, args, replyTTL)
 	if err != nil {
 		return err
 	}
@@ -2399,12 +2441,20 @@ func (e *Engine) CancelWithReason(ctx context.Context, account int64, runID, rea
 			return conflict("this run is already over (%s)", r.Status)
 		}
 		for _, agent := range []string{r.Orchestrator, r.ProjectAgent} {
+			if r.Runtime == RuntimeContainer {
+				break // its container goes, with every agent in it (below)
+			}
 			if agent != "" {
 				args, _ := json.Marshal(hostclient.AgentArgs{AgentID: agent})
 				if _, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.CancelAgentKind, args, commandTTL, e.Now()); err != nil {
 					return err
 				}
 				break
+			}
+		}
+		if r.Runtime == RuntimeContainer && r.Host != "" {
+			if err := e.archiveRun(ctx, tx, r); err != nil {
+				return err
 			}
 		}
 		if _, err := e.resolveModelWait(ctx, tx, r.ID, "canceled", nil); err != nil {

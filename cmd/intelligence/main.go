@@ -166,7 +166,10 @@ type serverSettings struct {
 	// GRIMM_CONTAINER_RUNTIME=on lets a Grimm session be made on the V2 container runtime (placed by
 	// the pool scheduler, run in a run container); unset or off, every session is V1 (Paseo).
 	GrimmContainerRuntime bool
-	HostMonitoringOrder   []string // HOST_MONITORING_ORDER: comma-separated hosts to list first on /resources
+	// WORKFLOW_CONTAINER_RUNTIME=on lets a workflow with runtime v2 start runs, each in its own run
+	// container placed by the pool scheduler; unset or off, such a run is refused (V1 is untouched).
+	WorkflowContainerRuntime bool
+	HostMonitoringOrder      []string // HOST_MONITORING_ORDER: comma-separated hosts to list first on /resources
 	// PDW_URL (an HTTPS origin), PDW_API_KEY (a feed:voice-memos key) and PDW_INTELLIGENCE_ACCOUNT
 	// (the username whose workflows its voice memos start) turn voice memo triggers on; unset, they are off.
 	PDWURL, PDWKey, PDWAccount string
@@ -238,6 +241,13 @@ func serverConfig(getenv func(string) string) (serverSettings, error) {
 		c.GrimmContainerRuntime = true
 	default:
 		return c, fmt.Errorf("GRIMM_CONTAINER_RUNTIME=%q: want on or off", v)
+	}
+	switch v := strings.TrimSpace(getenv("WORKFLOW_CONTAINER_RUNTIME")); v {
+	case "", "off":
+	case "on":
+		c.WorkflowContainerRuntime = true
+	default:
+		return c, fmt.Errorf("WORKFLOW_CONTAINER_RUNTIME=%q: want on or off", v)
 	}
 	var err error
 	if c.RunCheckpoints, err = runCheckpointsConfig(getenv); err != nil {
@@ -617,7 +627,7 @@ func serve(ctx context.Context) error {
 			PDWURL: c.PDWURL, PDWKey: c.PDWKey, PDWAccount: c.PDWAccount, VoiceMemoInterval: c.VoiceMemoInterval,
 			HostAlerts: hostAlerts(c), NotifyLocation: c.NotifyLocation, VAPID: c.VAPID, SecretBox: c.SecretBox, Timing: timed,
 			BrokerEndpoints:  subbroker.DefaultEndpoints(os.Getenv),
-			GrimmDefaultHost: c.GrimmHost, GrimmContainerRuntime: c.GrimmContainerRuntime, HostMonitoringOrder: c.HostMonitoringOrder,
+			GrimmDefaultHost: c.GrimmHost, GrimmContainerRuntime: c.GrimmContainerRuntime, WorkflowContainerRuntime: c.WorkflowContainerRuntime, HostMonitoringOrder: c.HostMonitoringOrder,
 			DevboxReconciler: c.DevboxReconciler, DevboxDetector: c.DevboxDetector,
 			DevboxGitToken: c.DevboxGitToken, DevboxGitUserName: c.DevboxGitUserName,
 			DevboxGitUserEmail: c.DevboxGitUserEmail, DevboxTailnetDomain: c.DevboxTailnetDomain, DevboxPDW: c.DevboxPDW,

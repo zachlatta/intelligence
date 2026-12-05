@@ -113,3 +113,22 @@ func TestCheckRuntimeStillGuardsGrimmSessions(t *testing.T) {
 		t.Fatalf("CheckRuntime(container) = %v", err)
 	}
 }
+
+// A V2 finder picks among the https origins of the account's repositories: GitHub ssh remotes
+// become https, a trailing .git goes, and remotes a container cannot clone are left out.
+func TestHTTPSOrigin(t *testing.T) {
+	t.Parallel()
+	for in, want := range map[string]string{
+		"https://github.com/acme/app.git":           "https://github.com/acme/app",
+		"https://github.com/acme/app":               "https://github.com/acme/app",
+		"git" + "@github.com:acme/app.git":          "https://github.com/acme/app",
+		"ssh://git" + "@github.com/acme/app.git":    "https://github.com/acme/app",
+		"/srv/app":                                  "",
+		"https://user:pw" + "@example.com/acme/app": "",
+		"": "",
+	} {
+		if got := httpsOrigin(in); got != want {
+			t.Errorf("httpsOrigin(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

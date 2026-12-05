@@ -46,7 +46,10 @@ func launched(t *testing.T, f *stallFixture, b *rawHost, name string) string {
 	return run
 }
 
-func TestRunsSnapshotTheirDefinitionsRuntimeAndContainerIsRefused(t *testing.T) {
+// Runs snapshot their definition's runtime. A V2 (container) workflow needs a repository URL to
+// clone, and with the server's V2 runtime off (the default) its runs are refused, never started on
+// V1, including a container definition that reached the database some other way.
+func TestRunsSnapshotTheirDefinitionsRuntimeAndContainerNeedsTheV2Runtime(t *testing.T) {
 	t.Parallel()
 	f := newStallFixture(t)
 	f.reset(t)
@@ -63,8 +66,14 @@ func TestRunsSnapshotTheirDefinitionsRuntimeAndContainerIsRefused(t *testing.T) 
 
 	def.Runtime = workflow.RuntimeContainer
 	rec := call(t, h, http.MethodPost, "/api/workflows", wfBody(t, "V2", def), sameOriginFetch)
-	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "container runtime not enabled yet") {
-		t.Fatalf("container workflow: %d %s", rec.Code, rec.Body)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "https URL") {
+		t.Fatalf("container workflow on a host directory: %d %s", rec.Code, rec.Body)
+	}
+	v2 := def
+	v2.Project.Directory = "https://github.com/acme/app"
+	rec = call(t, h, http.MethodPost, "/api/workflow-runs", `{"workflowId":"`+createWorkflow(t, h, v2)+`","input":"v2"}`, sameOriginFetch)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "WORKFLOW_CONTAINER_RUNTIME") {
+		t.Fatalf("container run with the V2 runtime off: %d %s", rec.Code, rec.Body)
 	}
 
 	// A container definition that reached the database some other way still starts no V1 run.
@@ -75,8 +84,11 @@ func TestRunsSnapshotTheirDefinitionsRuntimeAndContainerIsRefused(t *testing.T) 
 	}
 	body, _ := json.Marshal(map[string]string{"workflowId": wf, "input": "forged"})
 	rec = call(t, h, http.MethodPost, "/api/workflow-runs", string(body), sameOriginFetch)
-	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "container runtime not enabled yet") {
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "WORKFLOW_CONTAINER_RUNTIME") {
 		t.Fatalf("container run: %d %s", rec.Code, rec.Body)
+	}
+	if n := countRows(t, f.d, `SELECT count(*) FROM workflow_runs WHERE workflow_id = $1`, wf); n != 0 {
+		t.Fatalf("a forged container definition started %d runs", n)
 	}
 }
 

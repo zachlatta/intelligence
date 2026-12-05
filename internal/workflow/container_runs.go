@@ -1,0 +1,484 @@
+package workflow
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/runner"
+	"github.com/zachlatta/intelligence/internal/scheduler"
+)
+
+// V2 workflow runs (README, V2 workflow runs). A workflow with runtime v2 runs each run in its own
+// container, not on a host's Paseo daemon:
+//
+//   - Start: the run waits in its account's pool (scheduler.Enqueue), with the workflow's host as
+//     its affinity when it names one. It has a repository URL when the project is fixed or the
+//     caller named one, else none yet.
+//   - Placement: the pool scheduler places it on a container host and calls LaunchContainer in the
+//     placing transaction, which queues the container's run_container_create there, from the
+//     newest published runtime image.
+//   - Ready: when the host reports the container ready (the create command succeeded), the engine
+//     starts the project finder (no repository yet) or the orchestrator in the container's own
+//     Paseo daemon (hostclient.RunContainerArg). Sub-agents the orchestrator starts with `paseo run`
+//     start in that daemon too, so every agent of the run is in its container.
+//   - Project: the finder's choice restarts the run in a new container generation that clones the
+//     chosen repository, where the orchestrator starts.
+//   - Moves, asks and answers work as in V1, through the container's agent socket; each move that
+//     changes step checkpoints the container, and the end of the run removes it.
+//   - Waits: a running run whose gateway is down waits in waiting_gateway, one the gateway refused
+//     for want of a login waits in waiting_quota (ReconcileContainerWaits), and the gateway itself
+//     moves one over its token cap to waiting_budget.
+
+// Wait states only V2 container runs enter (doc 04 §2.3 a).
+const (
+	WaitingBudget  = "waiting_budget"  // the gateway refused the run: over its token cap
+	WaitingGateway = "waiting_gateway" // the gateway's heartbeat is stale: no model call can go out
+	WaitingQuota   = "waiting_quota"   // the gateway has no subscription login that can serve the run now
+)
+
+// containerHome is where a V2 run's agents work when it has no repository.
+const containerHome = runner.WorkDir + "/home"
+
+// errContainerRuntimeOff refuses a V2 run while the server has the V2 runtime off.
+const errContainerRuntimeOff = "this workflow runs on the V2 runtime (runtime v2), which this server has off (WORKFLOW_CONTAINER_RUNTIME)"
+
+// enqueueAgentCmd queues an agent command of r on r's host: for a V2 run, in r's container's own
+// Paseo daemon.
+func (e *Engine) enqueueAgentCmd(ctx context.Context, tx pgx.Tx, r run, kind string, args json.RawMessage, ttl time.Duration) (fleet.Command, error) {
+	if r.Runtime == RuntimeContainer {
+		var err error
+		if args, err = hostclient.WithRunContainer(args, r.ID); err != nil {
+			return fleet.Command{}, err
+		}
+	}
+	return fleet.EnqueueTx(ctx, tx, r.Host, kind, args, ttl, e.Now())
+}
+
+// startContainerRunTx makes a V2 run of workflowID (definition d at version) and puts it in its
+// pool for the scheduler to place. chosen is the host the caller picked ("" for the workflow's,
+// auto for any).
+func (e *Engine) startContainerRunTx(ctx context.Context, tx pgx.Tx, account int64, workflowID string, version int, d Definition,
+	input, chosen, explicitRepo string, requestedAt time.Time, deps []resolvedDep, launch *launchSecretsContext) (string, error) {
+	if !e.ContainerRuntime {
+		return "", bad("%s", errContainerRuntimeOff)
+	}
+	if len(deps) > 0 {
+		return "", bad("a V2 run cannot wait on other runs yet: start it without dependencies")
+	}
+	affinity := d.Host
+	if chosen != "" {
+		affinity = chosen
+	}
+	if affinity == HostAuto {
+		affinity = ""
+	}
+	if affinity != "" {
+		if err := ownsHost(ctx, tx, account, affinity); err != nil {
+			return "", err
+		}
+	}
+	repo, selected := "", false
+	switch d.Project.Mode {
+	case ProjectFixed:
+		repo, selected = d.Project.Directory, true
+	case ProjectMatch:
+		if explicitRepo != "" {
+			if !v2Repo(explicitRepo) {
+				return "", bad("a V2 run's repository is its https URL (https://github.com/<owner>/<repo>), not %s", explicitRepo)
+			}
+			repo, selected = explicitRepo, true
+		}
+	}
+	title := explicitTitleFrom(ctx)
+	if title == "" {
+		title = taskName(input)
+	}
+	summary := initialSummaryFrom(ctx)
+	if summary != "" {
+		cleaned, err := CleanOptionalRunSummary(summary)
+		if err != nil {
+			return "", err
+		}
+		summary = cleaned
+	}
+	answerExpected := apiActorFrom(ctx).KeyID == "" && (d.Trigger == TriggerEmail || d.Trigger == TriggerVoiceMemo)
+	now := e.Now()
+	var id string
+	if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, task_summary, input, status, queue_reason,
+		created_at, updated_at, repo, requested_repo, project_selected, queued_at_creation, requested_at, answer_expected, priority, host_chosen,
+		host_auto, runtime)
+		VALUES ($1, $2, $3, '', $4, $5, $6, $7, '', $8, $8, $9, $10, $11, true, $12, $13, $14, $15, $16, $17) RETURNING id::text`,
+		account, workflowID, version, title, summary, input, Queued, now, repo, explicitRepo, selected, requestedAt, answerExpected,
+		d.EffectivePriority(), affinity != "" && affinity != d.Host, affinity == "", RuntimeContainer).Scan(&id); err != nil {
+		return "", err
+	}
+	r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", id))
+	if err != nil {
+		return "", err
+	}
+	if err := e.event(ctx, tx, r, "started", nil, nil, input); err != nil {
+		return "", err
+	}
+	if err := e.insertLaunchSecretsTx(ctx, tx, r, launch); err != nil {
+		return "", err
+	}
+	if err := linkOriginTx(ctx, tx, r); err != nil {
+		return "", err
+	}
+	if selected {
+		if err := e.recordProject(ctx, tx, r, repo); err != nil {
+			return "", err
+		}
+	}
+	err = scheduler.Enqueue(ctx, tx, id, scheduler.Request{Host: affinity}, now)
+	switch {
+	case errors.Is(err, scheduler.ErrNoEligibleHost):
+		return "", conflict("%v", err)
+	case errors.Is(err, scheduler.ErrBadRequest):
+		return "", bad("%v", err)
+	case err != nil:
+		return "", err
+	}
+	where := "any container host of pool " + scheduler.DefaultPool
+	if affinity != "" {
+		where = affinity
+	}
+	return id, e.event(ctx, tx, r, "queued", nil, nil, "Waits for "+where+" to run its container (V2)")
+}
+
+// LaunchContainer starts a placed V2 run's container on its host (the pool scheduler's Launch, in
+// its placing transaction). An error rolls the placement back: the run waits for the next pass.
+func (e *Engine) LaunchContainer(ctx context.Context, tx pgx.Tx, p scheduler.Placement) error {
+	r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", p.RunID))
+	if err != nil {
+		return err
+	}
+	if r.Runtime != RuntimeContainer {
+		return fmt.Errorf("run %s is not a V2 run", r.ID)
+	}
+	r.Host = p.Host
+	if p.LostHost != "" {
+		if err := e.event(ctx, tx, r, "error", nil, nil, fmt.Sprintf("%s was lost: the run goes on from its last checkpoint on %s", p.LostHost, p.Host)); err != nil {
+			return err
+		}
+	}
+	return e.createContainer(ctx, tx, r, p.CPUs, p.Mem)
+}
+
+// createContainer queues r's container on r.Host at the run's next generation, from the newest
+// published runtime image, with r's repository (none before its finder chose one). The run
+// starts: its pending command is the create, which CommandUpdated follows.
+func (e *Engine) createContainer(ctx context.Context, tx pgx.Tx, r run, cpus float64, mem int64) error {
+	var image string
+	err := tx.QueryRow(ctx, `SELECT image_ref FROM runtime_images ORDER BY published_at DESC, digest LIMIT 1`).Scan(&image)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errors.New("no runtime image is published yet (intelligence runtime-image publish)")
+	}
+	if err != nil {
+		return err
+	}
+	// One more than any generation the run has asked for or reported: the run credential refuses a
+	// container of an older one.
+	var gen int
+	if err := tx.QueryRow(ctx, `SELECT GREATEST(
+		coalesce((SELECT max((args->>'generation')::int) FROM commands WHERE kind = $2 AND args->>'runId' = $1::text), -1),
+		coalesce((SELECT generation FROM run_containers WHERE run_id = $1::uuid), -1)) + 1`, r.ID, hostclient.RunContainerCreateKind).Scan(&gen); err != nil {
+		return err
+	}
+	_, branch := runNames(r.ID, r.Name, r.Title)
+	if r.Branch != "" {
+		branch = r.Branch
+	}
+	disabled, err := fleet.DisabledProviders(ctx, tx)
+	if err != nil {
+		return err
+	}
+	var providers []string
+	for _, p := range r.Def.containerProviders() {
+		if fleet.CheckProvider(disabled, p) == nil {
+			providers = append(providers, p)
+		}
+	}
+	args, err := json.Marshal(hostclient.RunContainerCreateArgs{RunID: r.ID, Generation: gen, Image: image, Repo: r.Repo, Branch: branch,
+		CPUs: cpus, MemoryMB: int(mem >> 20), Providers: providers})
+	if err != nil {
+		return err
+	}
+	c, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.RunContainerCreateKind, args, commandTTL, e.Now())
+	if err != nil {
+		return err
+	}
+	stored := ""
+	if r.Repo != "" {
+		stored = branch
+	}
+	now := e.Now()
+	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, host = $3, branch = $4, pending_command = $5, launch_command = $5,
+		launched_at = coalesce(launched_at, $6), error = '', updated_at = $6 WHERE id = $1`, r.ID, StartingOrchestrator, r.Host, stored, c.ID, now); err != nil {
+		return err
+	}
+	what := "the run's container"
+	if r.Repo == "" {
+		what = "the run's container (no repository yet: its project finder works there)"
+	}
+	if err := e.event(ctx, tx, r, "container", nil, nil, fmt.Sprintf("Starting %s on %s (generation %d)", what, r.Host, gen)); err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(r.ID))
+	return err
+}
+
+// containerProviders are the providers a V2 run's gateway token may call: the orchestrator's, the
+// finder's, and those the orchestrator may start sub-agents with.
+func (d Definition) containerProviders() []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, p := range append([]string{d.Orchestrator.Provider, d.Project.Provider}, Providers()...) {
+		if p = strings.TrimSpace(p); p != "" && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// containerCommandUpdated follows a V2 run's command that finished: its container is ready (or
+// not), its finder started, or its orchestrator started.
+func (e *Engine) containerCommandUpdated(ctx context.Context, tx pgx.Tx, r run, c fleet.Command, res hostclient.CommandResult) error {
+	at := e.Now()
+	if c.Status != hostclient.CommandSucceeded {
+		what := "could not start the orchestrator in the run's container"
+		switch c.Kind {
+		case hostclient.RunContainerCreateKind:
+			what = "could not start the run's container"
+		case hostclient.CreateAgentKind:
+			what = "could not start the project finder in the run's container"
+		}
+		msg := what + ": " + c.Error
+		if err := e.event(ctx, tx, r, "error", nil, nil, msg); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, error = $3, pending_command = NULL, updated_at = $4, finished_at = $4
+			WHERE id = $1`, r.ID, Failed, msg, at); err != nil {
+			return err
+		}
+		if err := e.recordFailureAlert(ctx, tx, r, msg); err != nil {
+			return err
+		}
+		return e.archiveRun(ctx, tx, r)
+	}
+	switch c.Kind {
+	case hostclient.RunContainerCreateKind:
+		if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET pending_command = NULL, updated_at = $2 WHERE id = $1", r.ID, at); err != nil {
+			return err
+		}
+		// The project finder when the run has no repository yet; else (or after the finder chose
+		// one, or when the run was placed again) the orchestrator.
+		if !r.ProjectSelected {
+			return e.startFinder(ctx, tx, r)
+		}
+		return e.startOrchestrator(ctx, tx, r, r.Repo)
+	case hostclient.CreateAgentKind:
+		if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET project_agent_id = $2, pending_command = NULL, error = '', updated_at = $3 WHERE id = $1`,
+			r.ID, res.AgentID, at); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(r.ID))
+		return err
+	}
+	if err := e.event(ctx, tx, r, "workspace", nil, nil, res.AgentID); err != nil {
+		return err
+	}
+	// A run placed again after its host was lost goes on from the step it was on.
+	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, step = greatest(step, 0), workspace_id = $3, orchestrator_id = $4,
+		pending_command = NULL, error = '', updated_at = $5 WHERE id = $1`, r.ID, Running, res.WorkspaceID, res.AgentID, at); err != nil {
+		return err
+	}
+	r.Status, r.WorkspaceID, r.Orchestrator = Running, res.WorkspaceID, res.AgentID
+	if r.Step < 0 {
+		r.Step = 0
+	}
+	return e.deliverQueuedInputs(ctx, tx, r, nil)
+}
+
+// containerWorkDir is where a V2 run's orchestrator works: its checkout, or its home without one.
+func containerWorkDir(repo string) string {
+	if repo == "" {
+		return containerHome
+	}
+	_, name, err := runner.CloneURL(repo)
+	if err != nil {
+		return containerHome
+	}
+	return path.Join(runner.WorkDir, name)
+}
+
+// containerProject is a V2 finder's choice: the run restarts in a new container generation that
+// clones repo, where the orchestrator starts; none starts it in the finder's container's home.
+func (e *Engine) containerProject(ctx context.Context, tx pgx.Tx, r run, choice string) (string, error) {
+	repo := strings.TrimSpace(choice)
+	if repo == "none" {
+		repo = ""
+	} else if !v2Repo(repo) {
+		return "", bad("%q is not a repository's https URL (https://github.com/<owner>/<repo>), or none.", repo)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET repo = $2, project_selected = true, updated_at = $3 WHERE id = $1`, r.ID, repo, e.Now()); err != nil {
+		return "", err
+	}
+	r.Repo, r.ProjectSelected = repo, true
+	if err := e.recordProject(ctx, tx, r, repo); err != nil {
+		return "", err
+	}
+	if repo == "" {
+		if err := e.archiveFinder(ctx, tx, r); err != nil {
+			return "", err
+		}
+		if err := e.startOrchestrator(ctx, tx, r, ""); err != nil {
+			return "", err
+		}
+		return "Project selected: none. The orchestrator starts in this container. Stop now: end your turn.", nil
+	}
+	// The finder's container goes with the new generation that replaces it.
+	var cpus float64
+	var mem int64
+	if err := tx.QueryRow(ctx, `SELECT req_cpus, req_mem FROM run_placements WHERE run_id = $1`, r.ID).Scan(&cpus, &mem); err != nil {
+		return "", err
+	}
+	if err := e.createContainer(ctx, tx, r, cpus, mem); err != nil {
+		return "", err
+	}
+	return "Project selected. The run's container restarts with " + repo + " checked out, and its orchestrator starts there. Stop now: end your turn.", nil
+}
+
+// containerRepos are the repositories a V2 finder may pick from: the https origins of every
+// repository the account's hosts report.
+func containerRepos(ctx context.Context, tx pgx.Tx, account int64) ([]string, error) {
+	rows, err := tx.Query(ctx, `SELECT DISTINCT r.origin_url FROM host_repositories r JOIN host_keys k ON k.host = r.host
+		WHERE k.account_id = $1 AND r.origin_url <> '' ORDER BY 1`, account)
+	if err != nil {
+		return nil, err
+	}
+	origins, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, o := range origins {
+		u := httpsOrigin(o)
+		if u != "" && !seen[u] {
+			seen[u] = true
+			out = append(out, u)
+		}
+	}
+	return out, nil
+}
+
+// githubSSH is a GitHub remote over ssh, scp-like (user@host:owner/repo) or as an ssh:// URL.
+var githubSSH = regexp.MustCompile(`^(?:ssh://)?[^@/:]+@github[.]com[:/](.+)$`)
+
+// httpsOrigin is a git remote as the https URL a container clones ("" if it has none): GitHub's
+// scp-like ssh form becomes https, and a trailing .git goes.
+func httpsOrigin(remote string) string {
+	remote = strings.TrimSpace(remote)
+	if m := githubSSH.FindStringSubmatch(remote); m != nil {
+		remote = "https://github.com/" + m[1]
+	}
+	remote = strings.TrimSuffix(strings.TrimSuffix(remote, "/"), ".git")
+	if !strings.HasPrefix(remote, "https://") || !v2Repo(remote) {
+		return ""
+	}
+	return remote
+}
+
+// containerWaitEligible are the V2 runs whose wait states the watchdog keeps.
+const containerWaitEligible = `r.runtime='container' AND r.status IN ('running','waiting_gateway','waiting_quota') AND r.pending_command IS NULL`
+
+// gatewayNoLogin is the error the gateway records for a request no subscription login could serve.
+const gatewayNoLogin = "intelligence_no_login"
+
+// containerWaitFor is the status a V2 run in status should have, given its liveness state and
+// whether the gateway's last answer to it in ten minutes refused it for want of a login. A gateway
+// that is down comes first: no model call can go out at all.
+func containerWaitFor(status, state string, noLogin bool) string {
+	switch {
+	case status != Running && status != WaitingGateway && status != WaitingQuota:
+		return status
+	case state == "gateway_down":
+		return WaitingGateway
+	case noLogin:
+		return WaitingQuota
+	}
+	return Running
+}
+
+// ReconcileContainerWaits moves up to 200 V2 runs into waiting_gateway or waiting_quota and back to
+// running, each in its own transaction, as their gateway and quota change. The container stays.
+func (e *Engine) ReconcileContainerWaits(ctx context.Context) error {
+	rows, err := e.p.Query(ctx, `SELECT r.id::text FROM workflow_runs r WHERE `+containerWaitEligible+` ORDER BY r.id LIMIT 200`)
+	if err != nil {
+		return err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for _, id := range ids {
+		if err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+			r, err := scanRun(tx.QueryRow(ctx, runSelect+`WHERE r.id=$1 AND `+containerWaitEligible+` FOR UPDATE OF r SKIP LOCKED`, id))
+			if errors.Is(err, ErrNotFound) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			now := e.Now()
+			var state string
+			var noLogin bool
+			if err := tx.QueryRow(ctx, `SELECT l.state, coalesce((SELECT q.error_type = $3 FROM gateway_requests q
+				WHERE q.run_id = $1 AND q.started_at > $2 - interval '10 minutes' ORDER BY q.started_at DESC, q.id DESC LIMIT 1), false)
+				FROM run_liveness_at($1, $2) l`, r.ID, now, gatewayNoLogin).Scan(&state, &noLogin); err != nil {
+				return err
+			}
+			return e.setContainerWait(ctx, tx, r, containerWaitFor(r.Status, state, noLogin))
+		}); err != nil {
+			failures = append(failures, fmt.Errorf("container run %s: %w", id, err))
+		}
+	}
+	return errors.Join(failures...)
+}
+
+// setContainerWait moves V2 run r to status (running or a wait state), saying why in an event.
+func (e *Engine) setContainerWait(ctx context.Context, tx pgx.Tx, r run, status string) error {
+	if status == r.Status {
+		return nil
+	}
+	text := map[string]string{
+		WaitingGateway: "Waiting for the Agent API gateway: it is down, so no model call can go out. The run goes on when it is back.",
+		WaitingQuota:   "Waiting for model quota: the gateway has no subscription login that can serve this run right now. The run goes on when one can.",
+		Running:        "Running again",
+	}[status]
+	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, updated_at = $3 WHERE id = $1`, r.ID, status, e.Now()); err != nil {
+		return err
+	}
+	kind := status
+	if status == Running {
+		kind = "resumed"
+	}
+	if err := e.event(ctx, tx, r, kind, nil, nil, text); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(r.ID))
+	return err
+}

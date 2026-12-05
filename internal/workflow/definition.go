@@ -197,7 +197,7 @@ func Parse(b []byte) (Definition, error) {
 }
 
 func (d Definition) normalized() Definition {
-	if d.Project.Mode == ProjectFixed && d.Project.Directory != "" {
+	if d.Project.Mode == ProjectFixed && d.Project.Directory != "" && !d.IsV2() { // V2: a URL, kept as written
 		d.Project.Directory = path.Clean(d.Project.Directory)
 	}
 	if d.Project.Mode == ProjectMap && len(d.Project.Routes) > 0 {

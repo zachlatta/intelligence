@@ -67,6 +67,9 @@ type Config struct {
 	// (GRIMM_CONTAINER_RUNTIME): the pool scheduler places them and launches their containers.
 	// Off, a session asking for it is refused and every session is V1 (Paseo).
 	GrimmContainerRuntime bool
+	// WorkflowContainerRuntime lets workflows with runtime v2 start runs (WORKFLOW_CONTAINER_RUNTIME):
+	// the pool scheduler places each and launches its container, where its agents run.
+	WorkflowContainerRuntime bool
 	// HostMonitoringOrder is the hosts Host monitoring (/resources) lists first, in order
 	// (HOST_MONITORING_ORDER); remaining hosts follow in their existing order.
 	HostMonitoringOrder []string
@@ -243,6 +246,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	context.AfterFunc(cfg.Context, roles.Close)
 	store := accounts.New(cfg.DB, roles)
 	a := &app{cfg: cfg, routes: http.NewServeMux(), store: store, reg: reg, changes: changes, wf: workflow.NewEngine(cfg.DB, cfg.Now)}
+	a.wf.ContainerRuntime = cfg.WorkflowContainerRuntime
 	a.wf.Changes = changes
 	a.grimm = &grimm.Service{DB: cfg.DB, Now: cfg.Now, Workflows: a.wf, ContainerRuntime: cfg.GrimmContainerRuntime}
 	if cfg.VAPID != nil {
@@ -316,6 +320,9 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		sched := &scheduler.Scheduler{DB: cfg.DB, Now: cfg.Now}
 		if cfg.GrimmContainerRuntime {
 			sched.LaunchSession = a.grimm.LaunchContainer
+		}
+		if cfg.WorkflowContainerRuntime {
+			sched.Launch = a.wf.LaunchContainer
 		}
 		go sched.Run(cfg.Context, cfg.SchedulerInterval)
 		go a.wf.RunStartRetries(cfg.Context)
