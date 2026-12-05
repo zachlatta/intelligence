@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"regexp"
 	"strings"
@@ -324,6 +325,12 @@ func (e *Engine) ReconcileLand(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+func (e *Engine) reconcileLandBestEffort(ctx context.Context) {
+	if err := e.ReconcileLand(ctx); err != nil && ctx.Err() == nil {
+		log.Printf("workflow land reconcile: %v", err)
+	}
+}
+
 // grantLand gives repo's land lease to its oldest waiting request when the lease is free, and
 // queues the land on that request's run's host. It holds the repository's advisory lock, so two
 // grants never give it twice (repo_land_leases_one_live would refuse the second anyway).
@@ -619,8 +626,11 @@ func (e *Engine) sendBackFromLand(ctx context.Context, tx pgx.Tx, r run, q landR
 type serviceMoveKey struct{}
 
 // withServiceMove marks a move Intelligence makes itself (the land service sending a run back), not
-// an agent through the run's agent socket: there is no host report of its agents.
+// an agent through the run's agent socket: there is no host report of its agents. It drops the
+// report and calling agent ctx carries, which belong to whichever run's move led here.
 func withServiceMove(ctx context.Context) context.Context {
+	ctx = context.WithValue(ctx, runnerReportKey{}, RunnerReport{})
+	ctx = context.WithValue(ctx, callerAgentKey{}, "")
 	return context.WithValue(ctx, serviceMoveKey{}, true)
 }
 

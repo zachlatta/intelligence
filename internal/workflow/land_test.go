@@ -1,6 +1,29 @@
 package workflow
 
-import "testing"
+import (
+	"context"
+	"testing"
+
+	"github.com/zachlatta/intelligence/internal/runner"
+)
+
+// A service move (the land service sending a run back) may follow another run's land move, whose
+// context carries that run's HEAD, agents and calling agent: none of them is this run's.
+func TestServiceMoveDropsTheCallersReport(t *testing.T) {
+	t.Parallel()
+	ctx := WithRunnerReport(context.Background(), RunnerReport{Head: "0123456789012345678901234567890123456789",
+		Agents: []runner.RunAgent{{ID: "other-runs-agent"}}, HasAgents: true})
+	ctx = withServiceMove(WithCallerAgentID(ctx, "other-runs-orchestrator"))
+	if !serviceMoveFrom(ctx) {
+		t.Fatal("not a service move")
+	}
+	if rep := runnerReportFrom(ctx); rep.Head != "" || rep.HasAgents || len(rep.Agents) != 0 {
+		t.Errorf("the service move kept the caller's report: %+v", rep)
+	}
+	if id := callerAgentIDFrom(ctx); id != "" {
+		t.Errorf("the service move kept the calling agent %q", id)
+	}
+}
 
 func TestLandRepoKey(t *testing.T) {
 	t.Parallel()

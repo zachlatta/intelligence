@@ -1458,10 +1458,9 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 	}
 	if m.Move == "land" {
 		// The land lease is given in a transaction of its own (land.go): its grant writes rows that
-		// reference other runs.
-		if err := e.ReconcileLand(ctx); err != nil {
-			return "", err
-		}
+		// reference other runs. The move has committed, and the stall watchdog grants each minute,
+		// so a grant's error (perhaps another repository's) does not fail it.
+		e.reconcileLandBestEffort(ctx)
 	}
 	// The agent waits for msg; what follows the move does not change it.
 	e.afterCommit(ctx, func(ctx context.Context) {
