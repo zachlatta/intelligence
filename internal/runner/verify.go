@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -66,8 +67,10 @@ func deployConfig(top map[string]string, checks []GateCheck) (*DeployConfig, err
 		return nil, nil
 	}
 	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil {
-		return nil, fmt.Errorf("deploy_version_url %q: want an http or https URL", raw)
+	// The run reaches the deploy only through the gateway's CONNECT tunnel, which carries https:
+	// plain http is for a loopback address alone.
+	if err != nil || (u.Scheme != "https" && (u.Scheme != "http" || !loopbackHost(u.Hostname()))) || u.Host == "" || u.User != nil {
+		return nil, fmt.Errorf("deploy_version_url %q: want an https URL (http only on a loopback address)", raw)
 	}
 	d := &DeployConfig{VersionURL: raw, Timeout: DefaultDeployTimeout, OnFailure: DeployReport, SmokeTimeout: smoke}
 	if v := top["deploy_timeout"]; v != "" {
@@ -85,6 +88,15 @@ func deployConfig(top map[string]string, checks []GateCheck) (*DeployConfig, err
 		return nil, fmt.Errorf("deploy_on_failure %q: want report or auto_revert", v)
 	}
 	return d, nil
+}
+
+// loopbackHost says host is localhost or a loopback address.
+func loopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // The outcome of a deploy verification.
@@ -262,7 +274,13 @@ func proxyTransport(env []string) *http.Transport {
 		p = envOf(env, "https_proxy")
 	}
 	if pu, err := url.Parse(p); p != "" && err == nil {
-		t.Proxy = http.ProxyURL(pu)
+		// The gateway's proxy port only tunnels (CONNECT), so only https goes through it.
+		t.Proxy = func(req *http.Request) (*url.URL, error) {
+			if req.URL.Scheme != "https" {
+				return nil, nil
+			}
+			return pu, nil
+		}
 	} else {
 		t.Proxy = nil
 	}

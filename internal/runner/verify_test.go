@@ -38,6 +38,8 @@ func TestParseGatesDeployConfig(t *testing.T) {
 	}
 	for _, bad := range []string{
 		"deploy_version_url: ftp://app.example.com/v\nchecks:\n  - {name: test, run: make test}\n",
+		// The run reaches the deploy only through the gateway's CONNECT tunnel: plain http only on loopback.
+		"deploy_version_url: http://app.example.com/v\nchecks:\n  - {name: test, run: make test}\n",
 		"deploy_version_url: https://app.example.com/v\ndeploy_on_failure: shrug\nchecks:\n  - {name: test, run: make test}\n",
 		"deploy_version_url: https://app.example.com/v\ndeploy_timeout: 9h\nchecks:\n  - {name: test, run: make test}\n",
 		"deploy_timeout: 5m\nchecks:\n  - {name: test, run: make test}\n",

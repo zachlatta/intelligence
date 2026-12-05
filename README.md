@@ -2017,7 +2017,8 @@ it, `internal/runner/verify.go` verifies. A repository that declares none of it 
 
 - **Declaring it.** In `.intelligence/gates.yaml`, besides `checks`:
   `deploy_version_url: https://app.example.com/healthz` (where the deploy says which commit it
-  runs; Intelligence's own `/healthz` answers `{"version": "<commit>"}`), optionally
+  runs; Intelligence's own `/healthz` answers `{"version": "<commit>"}`; https, since the run reaches
+  it only through the gateway's CONNECT tunnel, or http on a loopback address), optionally
   `deploy_timeout: 30m` (the default; at most 2 h) and `deploy_on_failure: report` (the default)
   or `auto_revert`. A check with `smoke: true` runs only after the deploy reports the commit, never
   as a gate or on a land, with `INTELLIGENCE_DEPLOY_SHA` and `INTELLIGENCE_DEPLOY_URL` set; the
