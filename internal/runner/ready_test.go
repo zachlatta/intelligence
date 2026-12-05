@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -15,7 +16,24 @@ type exitedEngine struct {
 
 func (exitedEngine) Running(context.Context, string) (bool, error) { return false, nil }
 
-func (e exitedEngine) Logs(context.Context, string) (string, error) { return e.logs, nil }
+func (e exitedEngine) Logs(ctx context.Context, _ string) (string, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		return "", errors.New("docker logs with no deadline")
+	}
+	return e.logs, nil
+}
+
+// The container's output becomes the run's error, readable with SQL: a token in it is redacted,
+// and reading it is bounded in time even when the caller's context is not.
+func TestWaitReadyRedactsTheContainersOutput(t *testing.T) {
+	tok := "igt_" + strings.Repeat("a", 43)
+	m := &Manager{cfg: HostConfig{Engine: exitedEngine{logs: "proxy http://run:" + tok + "@gw refused\n"}, ReadyTimeout: time.Minute}}
+	r := &run{dir: t.TempDir(), st: state{RunID: "run", Container: "ir-x"}}
+	_, err := m.waitReady(t.Context(), r)
+	if err == nil || !strings.Contains(err.Error(), "refused") || strings.Contains(err.Error(), "aaaaa") {
+		t.Fatalf("err = %v", err)
+	}
+}
 
 // A container that exits before its runner reports says why: the last of its output, so the run's error names the cause rather than only that it exited.
 func TestWaitReadyNamesWhyTheContainerExited(t *testing.T) {

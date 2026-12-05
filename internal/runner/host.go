@@ -436,7 +436,8 @@ func (m *Manager) waitReady(ctx context.Context, r *run) (Status, error) {
 }
 
 // exited is the error for a container that stopped before its runner reported: with the last of
-// its output when the engine keeps it, so the run's error says why.
+// its output when the engine keeps it (redacted, as the run's error is readable with SQL), so the
+// run's error says why. Reading the output takes at most 10s.
 func (m *Manager) exited(ctx context.Context, container string) error {
 	const msg = "the run container exited before it was ready"
 	l, ok := m.cfg.Engine.(interface {
@@ -445,8 +446,10 @@ func (m *Manager) exited(ctx context.Context, container string) error {
 	if !ok {
 		return errors.New(msg)
 	}
-	out, err := l.Logs(context.WithoutCancel(ctx), container)
-	if tail := exitTail(out, 4, 500); err == nil && tail != "" {
+	lctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	out, err := l.Logs(lctx, container)
+	if tail := exitTail(Redact(out), 4, 500); err == nil && tail != "" {
 		return fmt.Errorf("%s: %s", msg, tail)
 	}
 	return errors.New(msg)
