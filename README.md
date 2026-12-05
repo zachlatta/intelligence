@@ -901,8 +901,9 @@ creates and removes them; V1's `--network host` sandboxes are untouched.
 ### Run containers (V2)
 
 `internal/runner` runs a V2 workflow run (`workflow_runs.runtime = 'container'`) in one container
-per run, from the runtime image, on the run's fenced network. Nothing in V1 starts one: the
-scheduler that places container runs comes later, and a host only runs them with `HOST_RUNNER=on`.
+per run, from the runtime image, on the run's fenced network. Nothing in V1 starts one: the pool
+scheduler (below) places container runs on hosts, but nothing yet sends a placed run's
+`run_container_create`, and a host only runs them with `HOST_RUNNER=on`.
 
 - **Host commands.** `run_container_create {runId, generation, image (pinned by digest), repo,
   branch, base, cpus, memoryMb, pidsLimit, providers, routes, capTokens, noPaseo, noRestore,
