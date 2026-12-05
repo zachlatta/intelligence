@@ -32,9 +32,11 @@ const ContainerStallAfter = 12 * time.Minute
 // Liveness states (run_liveness_at). Only these two count toward a stall; every other state
 // either shows work or says nothing about the run (it has no container yet, is starting or
 // stopping, its gateway is down, or its host sends no samples: the scheduler's case).
+// LivenessNoContainer (none yet, or removed) is Resume's: it restarts the run's container.
 const (
 	LivenessIdle          = "idle"
 	LivenessContainerDown = "container_down"
+	LivenessNoContainer   = "no_container"
 )
 
 // livenessCountsIdle reports whether a run in state is idle for the stall schedule.
@@ -243,9 +245,6 @@ func (e *Engine) resumeContainer(ctx context.Context, tx pgx.Tx, r run) error {
 	_, err := tx.Exec(ctx, `UPDATE workflow_runs SET status='running',error='',updated_at=$2,idle_since=NULL,idle_observation='' WHERE id=$1`, r.ID, now)
 	return err
 }
-
-// LivenessNoContainer is the liveness of a run with no container (none yet, or removed).
-const LivenessNoContainer = "no_container"
 
 // restartContainer sends a stalled container run whose container is not running back to its pool,
 // as the scheduler does with a run whose host was lost: the next pass places it again (preferring
