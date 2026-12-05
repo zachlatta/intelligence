@@ -1892,9 +1892,71 @@ or `back`):
 - **SQL.** `signoff_reviews` keeps each decision (`pending`, `auto`, `human`, or `stale` when the
   run moved first), its reasons and the changed files classified.
 
-Not yet: gate attestations and the land service (T3.2, T3.3); a run's agents' transcripts are not
-copied from its container; a mapped project; the reviewer is deterministic, not a model; a
-parked run's container is not hibernated.
+Not yet: the land service (T3.3); a run's agents' transcripts are not copied from its container; a
+mapped project; the reviewer is deterministic, not a model; a parked run's container is not
+hibernated.
+
+#### Gate attestations (V2)
+
+A V2 run with a repository leaves a gate step (`next`, `skip` or `done`) only with the runner's
+mechanical checks passing at its current commit and a passing review recorded there by an agent
+that did not work on the build. An agent's say-so does not move a gate; a new commit, after either,
+blocks the move until both are given again at it. V1 runs and their gates are unchanged.
+`internal/workflow/gates.go` drives it, `internal/runner/gates.go` runs the checks.
+
+- **Declaring checks.** A repository lists its checks in `.intelligence/gates.yaml`:
+
+  ```yaml
+  checks:
+    - name: preflight
+      run: make preflight
+    - {name: test, run: make test, timeout: 45m, heavy: true}
+    - {name: style, run: make lint, required: false}
+  ```
+
+  Each has a `name` (lower case, digits, `.`, `_`, `-`), a `run` command line (`sh -c`, from the
+  top of the checkout), and optionally a `timeout` (default 30 minutes, at most 3 hours; all of them
+  together at most 4), `heavy` (runs after the others, so a quick failure comes back first) and
+  `required` (default true; an optional check's failure is only reported). The file takes block
+  or one-line `{…}` mappings of plain or quoted scalars and nothing else of YAML: unknown keys,
+  nested values, anchors and block scalars are refused, and a bad file fails the checks. With no
+  file, a repository whose `AGENTS.md` runs `make test` gets that one check (45 minutes, heavy); one
+  with neither has none, which passes (an attestation named `none`).
+- **Running them.** Entering a gate step, the server queues `run_container_gate` (`runId`, `sha`,
+  `step`) for the run's host at the run's HEAD, so the checks run while the review does; leaving
+  the step at a commit with no checks yet queues them there. The host runs `intelligence runner gate
+  --sha <sha> --out <io dir>` in the run's container, which reads the checks declared **at that
+  commit**, checks it out to a scratch worktree beside the agents' checkout (`/work/.gates/<sha12>`;
+  so only what is committed counts, and uncommitted edits neither pass nor fail a check), runs each
+  in its own process group with its timeout, stops after the first required failure (the rest are
+  `skipped`), removes the worktree and writes the outcomes (the tail of each check's output, 8 KiB,
+  run tokens redacted). The command may run until it expires (5 hours). Each outcome becomes a
+  `gate_attestations` row (`kind` check: `result` pass, fail, timeout, skipped or error, the command,
+  exit code, duration and output tail); a host that could not run them gives one `runner` row of
+  result error. A `gate_checks` run event sums them up.
+- **The run's HEAD and agents come from the host.** The run's agent socket adds
+  `X-Intelligence-Runner-Head` (`intelligence runner head`, the checkout's HEAD) and
+  `X-Intelligence-Runner-Agents` (the agents in the run's Paseo daemon, with each one's parent, as
+  base64url JSON) to each `next`, `skip`, `done`, `back` and `review` it forwards; it never forwards
+  an agent's own. A gate move without a HEAD is refused (409): make it inside the container.
+- **Reviews.** The gate's reviewer records its verdict:
+  `intelligence workflow review --run <id> pass|fail --summary <text>`, a `gate_attestations` row
+  of `kind` review with its agent id, for the step and the run's HEAD, and a `review` event. It is
+  refused (403) for an agent not in the run's container, for the orchestrator, for any agent that
+  existed when the run left a work step (`kind` step), and for any agent such an agent started,
+  through the parent lineage; the orchestrator starting an agent does not count. Leaving a work
+  step records its agents in `workflow_run_step_agents` (and the orchestrator always). Outside a
+  gate step a review is refused (409); on a V1 run, 400.
+- **Leaving the gate.** `next`, `skip` or `done` out of the gate step answers 409, saying why and
+  not moving the run, until the latest checks at the HEAD all pass (required ones) and the latest
+  review for the step there passes. While checks run it says so; a failure lists the failed checks
+  with their output's tail and sends the run back to build; `next --recheck` runs failed checks
+  again at the same commit, up to three runs per commit.
+
+Not yet: the land service (T3.3); a run's agents' transcripts are not
+copied from its container; a mapped project. Checks run in the run's own container on a scratch
+checkout of the commit, not yet in a fresh container of their own (doc 04 §2.3 b); a check's full
+log is not kept, only its tail.
 
 ### The eBPF probe
 

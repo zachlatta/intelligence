@@ -30,7 +30,13 @@ The agents of a workflow run move it with these, on the run's host:
   project   --run <id> <directory>|none   the project finder's answer
   summarize --run <id> --summary <text>   save a short task summary without moving the run
   status    --run <id> --now <sentence> [--eta <RFC3339>] [--waiting-on <who>]   report current activity without advancing
-  next      --run <id> [--summary <text>]  this step is done; prints the next step (after the last, finishes the run)
+  next      --run <id> [--summary <text>] [--recheck]
+                                       this step is done; prints the next step (after the last, finishes the run).
+                                       Leaving a V2 run's gate needs its mechanical checks and a review passing at the
+                                       current commit; --recheck runs failed checks again at the same commit (a flaky failure)
+  review    --run <id> pass|fail [--summary <text>]
+                                       a V2 gate's reviewer records its verdict at the run's current commit; refused for the
+                                       orchestrator and any agent that worked on a build step
   back      --run <id> <step id> --why <text>
   skip      --run <id> --why <text>
   ask       --run <id> --note <file>|- [--secret "<name>[: <purpose>]"]... [--multiline-secret "<name>[: <purpose>]"]...
@@ -227,6 +233,7 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, error) {
 	fs.StringVar(&m.Into, "into", "", "steer: the live run on the same deliverable")
 	fs.StringVar(&m.Deliverable, "deliverable", "", "steer: what the two runs share")
 	fs.StringVar(&m.BlockedBy, "blocked-by", "", "ask: what truly blocks the run, required when Zach pre-approved it")
+	fs.BoolVar(&m.Recheck, "recheck", false, "next: run a V2 gate's failed checks again at the same commit")
 	var secretFlags secretFlagSlice
 	fs.Var(secretFlag{&secretFlags, false}, "secret", "ask: request a secret (\"Name: Purpose\" or JSON); repeatable")
 	fs.Var(secretFlag{&secretFlags, true}, "multiline-secret", "ask: request a multi-line secret (a PEM key); repeatable")
@@ -268,6 +275,11 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, error) {
 		}
 	case "claim":
 		m.Deliverable, err = one("the deliverable: its public link or folder, or a short name for the work item")
+	case "review":
+		m.Verdict, err = one("a verdict: pass or fail")
+		if err == nil && m.Verdict != "pass" && m.Verdict != "fail" {
+			err = fmt.Errorf("review's verdict is pass or fail, not %q", m.Verdict)
+		}
 	case "ask", "steer":
 		if m.Move == "steer" && m.Into == "" {
 			err = errors.New("steer needs --into <run id>")
@@ -305,7 +317,10 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, error) {
 			m.Secrets, err = validateSecretRequests(m.Move, m.Secrets)
 		}
 	}
-	if err == nil && len(pos) > 0 && m.Move != "project" && m.Move != "back" && m.Move != "suggest" && m.Move != "claim" {
+	if err == nil && m.Recheck && m.Move != "next" {
+		err = errors.New("--recheck goes with next")
+	}
+	if err == nil && len(pos) > 0 && m.Move != "project" && m.Move != "back" && m.Move != "suggest" && m.Move != "claim" && m.Move != "review" {
 		err = fmt.Errorf("%s takes no argument %q", m.Move, pos[0])
 	}
 	return m, *run, err

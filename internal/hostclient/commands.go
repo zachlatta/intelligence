@@ -479,7 +479,7 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 			return nil, err
 		}
 		return a, nil
-	case RunContainerCreateKind, RunContainerExecKind, RunContainerCheckpointKind, RunContainerRemoveKind:
+	case RunContainerCreateKind, RunContainerExecKind, RunContainerCheckpointKind, RunContainerRemoveKind, RunContainerGateKind:
 		return parseRunContainer(kind, decode) // run_containers.go
 	}
 	return nil, fmt.Errorf("unknown command kind %q", kind)
@@ -1154,7 +1154,7 @@ func (r *Runner) run(ctx context.Context, cmd Command) CommandUpdate {
 		timeout = 5 * time.Minute
 	}
 	deadline := now().Add(timeout)
-	if cmd.waitsForTurn() && cmd.ExpiresAt.After(deadline) {
+	if (cmd.waitsForTurn() || cmd.Kind == RunContainerGateKind) && cmd.ExpiresAt.After(deadline) {
 		deadline = cmd.ExpiresAt
 	}
 	ectx, cancel := context.WithDeadline(ctx, deadline)

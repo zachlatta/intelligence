@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -138,5 +139,81 @@ func TestASessionsAgentSocketForwardsOnlyGitCredential(t *testing.T) {
 	}
 	if len(paths) != 1 || paths[0] != "/api/v2/run-credentials/git-credential" {
 		t.Fatalf("forwarded %v", paths)
+	}
+}
+
+// headEngine answers `intelligence runner head` with a fixed commit.
+type headEngine struct {
+	Engine
+	head string
+	mu   sync.Mutex
+	argv [][]string
+}
+
+func (e *headEngine) Exec(_ context.Context, _, _, _ string, argv []string) (ExecResult, error) {
+	e.mu.Lock()
+	e.argv = append(e.argv, argv)
+	e.mu.Unlock()
+	return ExecResult{Output: e.head + "\n"}, nil
+}
+
+// A move that changes step or records a review reaches the server with the run's HEAD as the host
+// reads it, never as the agent says: an agent's own X-Intelligence-Runner-* headers are dropped.
+// Other moves and routes carry none.
+func TestAgentSocketStampsHeadOnGateMoves(t *testing.T) {
+	const runID = "11111111-2222-3333-4444-555555555555"
+	head := strings.Repeat("ab", 20)
+	type hit struct{ move, head, agents string }
+	var mu sync.Mutex
+	var hits []hit
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var body map[string]string
+		_ = json.Unmarshal(b, &body)
+		mu.Lock()
+		hits = append(hits, hit{body["move"], r.Header.Get(HeadHeader), r.Header.Get(AgentsHeader)})
+		mu.Unlock()
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	t.Cleanup(upstream.Close)
+	eng := &headEngine{head: head}
+	m := &Manager{cfg: HostConfig{Server: upstream.URL, Key: func() (string, error) { return "host-key", nil }, Client: upstream.Client(), Engine: eng}}
+	r := &run{st: state{RunID: runID, Container: "ir-111111112222-g0", Repo: "https://github.com/acme/app"}}
+	sock := httptest.NewServer(agentProxy{m: m, r: r})
+	t.Cleanup(sock.Close)
+	for _, mv := range []string{"next", "review", "status"} {
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, sock.URL+"/api/workflow-runs/"+runID+"/moves",
+			strings.NewReader(`{"move":"`+mv+`"}`))
+		req.Header.Set(HeadHeader, strings.Repeat("0", 40))
+		req.Header.Set(AgentsHeader, EncodeRunAgents([]RunAgent{{ID: "forged"}}))
+		resp, err := sock.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+	}
+	if len(hits) != 3 {
+		t.Fatalf("hits %+v", hits)
+	}
+	for _, h := range hits[:2] {
+		if h.head != head || h.agents != "" {
+			t.Errorf("%s reached the server with head %q agents %q", h.move, h.head, h.agents)
+		}
+	}
+	if hits[2].head != "" || hits[2].agents != "" {
+		t.Errorf("status carried %+v", hits[2])
+	}
+	if len(eng.argv) != 2 || strings.Join(eng.argv[0], " ") != "intelligence runner head" {
+		t.Errorf("ran %v", eng.argv)
+	}
+
+	agents, ok := DecodeRunAgents(EncodeRunAgents([]RunAgent{{ID: "a", Parent: "o"}}))
+	if !ok || len(agents) != 1 || agents[0].Parent != "o" {
+		t.Errorf("round trip %+v %v", agents, ok)
+	}
+	for _, bad := range []string{"", "!!", EncodeRunAgents([]RunAgent{{ID: ""}})} {
+		if _, ok := DecodeRunAgents(bad); ok {
+			t.Errorf("decoded %q", bad)
+		}
 	}
 }

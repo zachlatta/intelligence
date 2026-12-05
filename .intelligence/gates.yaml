@@ -1,0 +1,10 @@
+# The mechanical checks a V2 workflow run's gates need at its current commit (README, Gate
+# attestations (V2)). The runner, not an agent, runs them on a scratch checkout of the commit.
+checks:
+  - name: preflight
+    run: make preflight
+    timeout: 10m
+  - name: test
+    run: make test
+    timeout: 45m
+    heavy: true

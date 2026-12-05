@@ -654,6 +654,47 @@ func (m *Manager) uploadCheckpoint(ctx context.Context, r *run, dir, reason stri
 	return CheckpointResult{CheckpointID: rec.CheckpointID, Head: meta.Head, Files: len(rec.Files), Change: meta.Change}, nil
 }
 
+// ErrNoCheckout refuses gate checks of a run with no repository.
+var ErrNoCheckout = errors.New("this run has no repository to check")
+
+// Gate runs the checks the run's repository declares at sha (`intelligence runner gate`, in the
+// container, on a scratch checkout of sha) and returns their outcomes. It does not hold the run's
+// lock: checks may take most of an hour, and moves and checkpoints go on meanwhile.
+func (m *Manager) Gate(ctx context.Context, runID, sha string) (GateResult, error) {
+	r := m.get(runID)
+	if r == nil {
+		return GateResult{}, ErrNoRun
+	}
+	if r.st.Session {
+		return GateResult{}, errors.New("a Grimm session's container has no gates")
+	}
+	if r.st.Repo == "" {
+		return GateResult{}, ErrNoCheckout
+	}
+	if !shaRE.MatchString(sha) {
+		return GateResult{}, fmt.Errorf("%q is not a commit's id", sha)
+	}
+	name := "gate-" + sha[:12]
+	out := filepath.Join(r.dir, "io", name)
+	defer func() { _ = os.RemoveAll(out) }()
+	res, err := m.cfg.Engine.Exec(ctx, r.st.Container, m.cfg.User, WorkDir,
+		[]string{"intelligence", "runner", "gate", "--sha", sha, "--out", filepath.Join(IODir, name)})
+	if err != nil {
+		return GateResult{}, err
+	}
+	if res.ExitCode != 0 {
+		return GateResult{}, fmt.Errorf("the runner could not run the checks (exit %d): %s", res.ExitCode, lastLines(Redact(res.Output), 20))
+	}
+	g, err := ReadGateResult(out)
+	if err != nil {
+		return GateResult{}, err
+	}
+	if g.Head != sha {
+		return GateResult{}, fmt.Errorf("the runner checked %s, not %s", short(g.Head), short(sha))
+	}
+	return g, nil
+}
+
 func lastLines(s string, n int) string {
 	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
 	if len(lines) > n {

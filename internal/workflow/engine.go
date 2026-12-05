@@ -1243,6 +1243,9 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 	if len(c.Result) > 0 {
 		_ = json.Unmarshal(c.Result, &res)
 	}
+	if c.Kind == hostclient.RunContainerGateKind {
+		return e.gateCommandUpdated(ctx, c, res) // gates.go: no run waits on it as its pending command
+	}
 	if c.Kind == hostclient.RunContainerCheckpointKind {
 		// A V2 run's sign-off may wait on the change this checkpoint read.
 		handled, err := e.signoffChangeRead(ctx, c, res)
@@ -1367,13 +1370,17 @@ type Move struct {
 	BlockedBy string `json:"blockedBy,omitempty"`
 	// next, skip: the worktree's scripts/preflight result, run by the CLI; nil when it has none
 	Preflight *Preflight `json:"preflight,omitempty"`
+	// review: a V2 gate's reviewer's verdict, pass or fail (Summary says why)
+	Verdict string `json:"verdict,omitempty"`
+	// next: run a V2 gate's failed mechanical checks again at the same commit (a flaky failure)
+	Recheck bool `json:"recheck,omitempty"`
 }
 
 // MoveRun makes m on run, for host (whose key the caller checked): the run must be on host. It
 // returns what the agent should read next.
 func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (string, error) {
 	for _, text := range []string{m.Move, m.Directory, m.Step, m.Summary, m.Why, m.Note, m.Token, m.Exclude,
-		m.Now, m.WaitingOn, m.ETA, m.Deliverable, m.Into, m.BlockedBy, preflightOutput(m.Preflight)} {
+		m.Now, m.WaitingOn, m.ETA, m.Deliverable, m.Into, m.BlockedBy, m.Verdict, preflightOutput(m.Preflight)} {
 		if err := agenttext.Validate(text); err != nil {
 			return "", bad("%s", err)
 		}
@@ -1401,7 +1408,7 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 		}
 		if callerAgent := callerAgentIDFrom(ctx); callerAgent != "" {
 			switch m.Move {
-			case "next", "back", "skip", "done", "fail", "steer":
+			case "next", "back", "skip", "done", "fail", "steer", "review":
 				var isGrimm bool
 				if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM grimm_agents WHERE host = $1 AND agent_id = $2)`, host, callerAgent).Scan(&isGrimm); err != nil {
 					return err
@@ -1687,6 +1694,15 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 		return nil
 	}
 	switch m.Move {
+	case "next", "skip", "done", "back":
+		// A V2 run's agents as it leaves a work step: none of them may review the work (gates.go).
+		if err := recordStepAgents(ctx, tx, r); err != nil {
+			return "", err
+		}
+	}
+	switch m.Move {
+	case "review":
+		return e.review(ctx, tx, r, m)
 	case "claim":
 		return e.claim(ctx, tx, r, m.Deliverable)
 	case "steer":
@@ -1717,6 +1733,11 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 			}
 			if !approved {
 				return "", conflict("this sign-off step requires an ask followed by an explicit human browser approval in Intelligence before advancing (plain replies, rejections, email replies, and API calls do not authorize advancing)")
+			}
+		}
+		if gatesApply(r) {
+			if err := e.requireAttestations(ctx, tx, r, m); err != nil {
+				return "", err
 			}
 		}
 		text := m.Summary
@@ -1763,7 +1784,11 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 			entered.Status, entered.Step = Running, r.Step+1
 			return e.enterSignoff(ctx, tx, entered, m.Move, done)
 		}
-		return done + "\n\n" + step + sameTurnReminder, set(Running, r.Step+1, "")
+		gateNote, err := e.enteringGate(ctx, tx, r, r.Step+1)
+		if err != nil {
+			return "", err
+		}
+		return done + "\n\n" + step + gateNote + sameTurnReminder, set(Running, r.Step+1, "")
 	case "back":
 		to := r.Def.Index(m.Step)
 		if to < 0 || to >= r.Step {
@@ -1856,7 +1881,7 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 		}
 		return "The run is marked failed. The workspace stays for inspection. Archive any sub-agents you started outside this workspace, then end your turn.", set(Failed, r.Step, "")
 	}
-	return "", bad("unknown move %q: want next, back, skip, ask, done, fail, claim or steer.", m.Move)
+	return "", bad("unknown move %q: want next, back, skip, ask, done, fail, claim, steer or review.", m.Move)
 }
 
 const sameTurnReminder = "\n\nContinue in this same turn. Wait for sub-agents in the foreground; end your turn only after a successful ask or when the run is finished. Leave every gate to its instructions."

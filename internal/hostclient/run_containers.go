@@ -21,6 +21,10 @@ const (
 	RunContainerExecKind       = "run_container_exec"
 	RunContainerCheckpointKind = "run_container_checkpoint"
 	RunContainerRemoveKind     = "run_container_remove"
+	// RunContainerGateKind runs the checks the run's repository declares (.intelligence/gates.yaml)
+	// at one commit, in its container on a scratch checkout of it; the server keeps the outcomes as
+	// that commit's gate attestations. It may run as long as the command lives.
+	RunContainerGateKind = "run_container_gate"
 )
 
 // RunContainers runs a host's V2 run containers (runner.Manager).
@@ -29,6 +33,8 @@ type RunContainers interface {
 	Exec(ctx context.Context, runID string, argv []string) (runner.ExecResult, error)
 	Checkpoint(ctx context.Context, runID, reason string, step *int) (runner.CheckpointResult, error)
 	Remove(ctx context.Context, runID string, collect bool) (runner.RemoveResult, error)
+	// Gate runs the run's declared checks at sha.
+	Gate(ctx context.Context, runID, sha string) (runner.GateResult, error)
 	// Paseo is the run's own Paseo daemon, over the socket its container serves.
 	Paseo(ctx context.Context, runID string) (*paseo.Client, error)
 }
@@ -82,12 +88,22 @@ type RunContainerRemoveArgs struct {
 	Collect bool   `json:"collect,omitempty"`
 }
 
+// RunContainerGateArgs runs the run's checks at Sha, for gate Step.
+type RunContainerGateArgs struct {
+	RunID string `json:"runId"`
+	Sha   string `json:"sha"`
+	Step  int    `json:"step"`
+}
+
+var commitIDPattern = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
+
 // RunContainerResult carries the one outcome its command kind has; the others stay nil.
 type RunContainerResult struct {
 	Create     *runner.CreateResult     `json:"create,omitempty"`
 	Exec       *runner.ExecResult       `json:"exec,omitempty"`
 	Checkpoint *runner.CheckpointResult `json:"checkpoint,omitempty"`
 	Remove     *runner.RemoveResult     `json:"remove,omitempty"`
+	Gate       *runner.GateResult       `json:"gate,omitempty"`
 }
 
 var checkpointReasons = map[string]bool{"next": true, "back": true, "skip": true, "done": true, "manual": true}
@@ -143,13 +159,22 @@ func parseRunContainer(kind string, decode func(any) error) (any, error) {
 			return nil, errors.New("run_container_remove needs runId")
 		}
 		return a, nil
+	case RunContainerGateKind:
+		var a RunContainerGateArgs
+		if err := decode(&a); err != nil {
+			return nil, err
+		}
+		if !runIDOK(a.RunID) || !commitIDPattern.MatchString(a.Sha) || a.Step < 0 {
+			return nil, errors.New("run_container_gate needs runId, a commit's sha and a step")
+		}
+		return a, nil
 	}
 	return nil, fmt.Errorf("unknown command kind %q", kind)
 }
 
 func isRunContainerKind(kind string) bool {
 	switch kind {
-	case RunContainerCreateKind, RunContainerExecKind, RunContainerCheckpointKind, RunContainerRemoveKind:
+	case RunContainerCreateKind, RunContainerExecKind, RunContainerCheckpointKind, RunContainerRemoveKind, RunContainerGateKind:
 		return true
 	}
 	return false
@@ -179,6 +204,13 @@ func executeRunContainer(ctx context.Context, rc RunContainers, parsed any) (Com
 		var r runner.RemoveResult
 		r, err = rc.Remove(ctx, a.RunID, a.Collect)
 		out.Remove = &r
+	case RunContainerGateArgs:
+		var r runner.GateResult
+		r, err = rc.Gate(ctx, a.RunID, a.Sha)
+		if err != nil {
+			return CommandResult{}, err
+		}
+		out.Gate = &r
 	default:
 		return CommandResult{}, errors.New("not a run container command")
 	}

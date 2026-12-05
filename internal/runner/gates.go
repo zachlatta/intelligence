@@ -1,0 +1,548 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// Mechanical gate checks (README, V2 workflow runs, Gate attestations). A repository declares the
+// checks a V2 run's gates need in .intelligence/gates.yaml; the runner, not an agent, runs them on a
+// clean checkout of one commit and reports each one's outcome, which the server keeps as that
+// commit's gate attestations.
+
+// GatesFile is where a repository declares its checks.
+const GatesFile = ".intelligence/gates.yaml"
+
+// GatesNone is a result's Source when the repository declares no checks and its AGENTS.md runs no
+// `make test`: there is nothing to run, so it passes.
+const GatesNone = "none"
+
+const gatesAgents = "AGENTS.md"
+
+// Limits on what a repository may declare.
+const (
+	DefaultGateTimeout = 30 * time.Minute
+	MaxGateTimeout     = 3 * time.Hour
+	MaxGateTotal       = 4 * time.Hour // all of a commit's checks together
+	MaxGateChecks      = 20
+	maxGatesFile       = 64 << 10
+	maxGateOutput      = 8 << 10 // each check keeps the tail of its output
+)
+
+// The outcome of one check.
+const (
+	GatePass    = "pass"
+	GateFail    = "fail"    // it exited non-zero
+	GateTimeout = "timeout" // it ran past its timeout and was stopped
+	GateSkipped = "skipped" // an earlier required check failed
+	GateError   = "error"   // it could not run
+)
+
+// GateCheck is one declared check: a shell command run from the top of the checkout.
+type GateCheck struct {
+	Name     string        `json:"name"`
+	Run      string        `json:"run"`
+	Timeout  time.Duration `json:"timeout"`
+	Heavy    bool          `json:"heavy,omitempty"` // runs after the others, so a quick failure comes back first
+	Required bool          `json:"required"`        // a failure fails the gate; an optional check's is only reported
+}
+
+// GateOutcome is one check's result at a commit; Output keeps only the last 8 KiB, tokens redacted.
+type GateOutcome struct {
+	Name       string `json:"name"`
+	Run        string `json:"run"`
+	Required   bool   `json:"required"`
+	Heavy      bool   `json:"heavy,omitempty"`
+	Result     string `json:"result"`
+	ExitCode   int    `json:"exitCode"`
+	DurationMS int64  `json:"durationMs"`
+	Output     string `json:"output,omitempty"` // the tail of its output, tokens redacted
+}
+
+// GateResult is every check's outcome at one commit.
+type GateResult struct {
+	Head   string        `json:"head"`
+	Source string        `json:"source"` // GatesFile, AGENTS.md (the make test fallback) or GatesNone
+	Checks []GateOutcome `json:"checks"`
+}
+
+// Passed reports whether every required check passed (a commit with no checks passes).
+func (r GateResult) Passed() bool {
+	for _, c := range r.Checks {
+		if c.Required && c.Result != GatePass {
+			return false
+		}
+	}
+	return true
+}
+
+var gateNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,62}$`)
+
+// ParseGates reads a gates.yaml: a list of checks under a top-level checks key (or the list
+// alone), each a block or flow mapping of scalars. It is the small part of YAML such a file needs;
+// anything else (nested values, anchors, block scalars, unknown keys) is refused rather than
+// guessed at.
+func ParseGates(src []byte) ([]GateCheck, error) {
+	if len(src) > maxGatesFile {
+		return nil, fmt.Errorf("%s is over %d KiB", GatesFile, maxGatesFile>>10)
+	}
+	var items []map[string]string
+	var cur map[string]string
+	listIndent, keyIndent := -1, -1
+	sawChecks := false
+	for i, raw := range strings.Split(string(src), "\n") {
+		n := i + 1
+		raw = strings.TrimRight(raw, "\r")
+		body := strings.TrimLeft(raw, " ")
+		if strings.HasPrefix(body, "\t") {
+			return nil, fmt.Errorf("line %d: indent with spaces, not tabs", n)
+		}
+		line := stripComment(body)
+		if line == "" || line == "---" {
+			continue
+		}
+		indent := len(raw) - len(body)
+		switch {
+		case strings.HasPrefix(line, "- ") || line == "-":
+			if listIndent < 0 {
+				if indent == 0 && !sawChecks && len(items) == 0 {
+					sawChecks = true // a list at the top level
+				}
+				if !sawChecks {
+					return nil, fmt.Errorf("line %d: the checks go in a list under the checks key", n)
+				}
+				listIndent = indent
+			}
+			if indent != listIndent {
+				return nil, fmt.Errorf("line %d: a list item at the wrong indent", n)
+			}
+			cur = map[string]string{}
+			items = append(items, cur)
+			keyIndent = -1
+			rest := strings.TrimSpace(strings.TrimPrefix(line, "-"))
+			if rest == "" {
+				continue
+			}
+			if strings.HasPrefix(rest, "{") {
+				if err := parseFlow(rest, cur); err != nil {
+					return nil, fmt.Errorf("line %d: %w", n, err)
+				}
+				keyIndent = -2 // a flow item takes no more keys
+				continue
+			}
+			keyIndent = indent + (len(line) - len(strings.TrimLeft(strings.TrimPrefix(line, "-"), " "))) // the key's column
+			if err := parsePair(rest, cur); err != nil {
+				return nil, fmt.Errorf("line %d: %w", n, err)
+			}
+		case indent == 0:
+			k, v, ok := strings.Cut(line, ":")
+			if !ok || strings.TrimSpace(k) != "checks" || strings.TrimSpace(v) != "" || sawChecks {
+				return nil, fmt.Errorf("line %d: want one top-level key, checks:, holding a list", n)
+			}
+			sawChecks = true
+		default:
+			if cur == nil || keyIndent == -2 || indent <= listIndent {
+				return nil, fmt.Errorf("line %d: a key outside a check", n)
+			}
+			if keyIndent >= 0 && indent != keyIndent {
+				return nil, fmt.Errorf("line %d: a key at the wrong indent", n)
+			}
+			keyIndent = indent
+			if err := parsePair(line, cur); err != nil {
+				return nil, fmt.Errorf("line %d: %w", n, err)
+			}
+		}
+	}
+	if len(items) == 0 {
+		return nil, fmt.Errorf("%s declares no checks", GatesFile)
+	}
+	if len(items) > MaxGateChecks {
+		return nil, fmt.Errorf("%s declares %d checks, more than %d", GatesFile, len(items), MaxGateChecks)
+	}
+	seen := map[string]bool{}
+	var total time.Duration
+	out := make([]GateCheck, 0, len(items))
+	for i, it := range items {
+		c, err := gateCheck(it)
+		if err != nil {
+			return nil, fmt.Errorf("check %d: %w", i+1, err)
+		}
+		if seen[c.Name] {
+			return nil, fmt.Errorf("check %d: the name %q is taken", i+1, c.Name)
+		}
+		seen[c.Name] = true
+		total += c.Timeout
+		out = append(out, c)
+	}
+	if total > MaxGateTotal {
+		return nil, fmt.Errorf("the checks' timeouts add up to %s, more than %s", total, MaxGateTotal)
+	}
+	return out, nil
+}
+
+func gateCheck(it map[string]string) (GateCheck, error) {
+	c := GateCheck{Name: it["name"], Run: it["run"], Timeout: DefaultGateTimeout, Required: true}
+	for k := range it {
+		switch k {
+		case "name", "run", "timeout", "heavy", "required":
+		default:
+			return c, fmt.Errorf("unknown key %q (want name, run, timeout, heavy, required)", k)
+		}
+	}
+	if !gateNameRE.MatchString(c.Name) {
+		return c, fmt.Errorf("name %q: want lower-case letters, digits, '.', '_' or '-'", c.Name)
+	}
+	if strings.TrimSpace(c.Run) == "" || strings.ContainsAny(c.Run, "\n\x00") {
+		return c, fmt.Errorf("%s needs run: one command line", c.Name)
+	}
+	if v, ok := it["timeout"]; ok {
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 || d > MaxGateTimeout {
+			return c, fmt.Errorf("%s: timeout %q: want a duration up to %s, like 45m", c.Name, v, MaxGateTimeout)
+		}
+		c.Timeout = d
+	}
+	for k, dst := range map[string]*bool{"heavy": &c.Heavy, "required": &c.Required} {
+		if v, ok := it[k]; ok {
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				return c, fmt.Errorf("%s: %s %q: want true or false", c.Name, k, v)
+			}
+			*dst = b
+		}
+	}
+	return c, nil
+}
+
+// stripComment cuts a # comment (at the start or after a space, outside quotes) off line.
+func stripComment(line string) string {
+	var quote byte
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		switch {
+		case quote == '"':
+			if ch == '\\' {
+				i++
+			} else if ch == '"' {
+				quote = 0
+			}
+		case quote == '\'':
+			if ch == '\'' {
+				if i+1 < len(line) && line[i+1] == '\'' {
+					i++ // '' is a quote inside single quotes
+				} else {
+					quote = 0
+				}
+			}
+		case ch == '"' || ch == '\'':
+			if i == 0 || strings.IndexByte(" {,:", line[i-1]) >= 0 {
+				quote = ch
+			}
+		case ch == '#' && (i == 0 || line[i-1] == ' '):
+			return strings.TrimSpace(line[:i])
+		}
+	}
+	return strings.TrimSpace(line)
+}
+
+// parsePair reads "key: value" into m.
+func parsePair(s string, m map[string]string) error {
+	k, v, ok := strings.Cut(s, ":")
+	k = strings.TrimSpace(k)
+	if !ok || k == "" || strings.ContainsAny(k, " \"'{}[]") {
+		return fmt.Errorf("want key: value, not %q", s)
+	}
+	if _, dup := m[k]; dup {
+		return fmt.Errorf("%s is given twice", k)
+	}
+	val, err := scalar(strings.TrimSpace(v))
+	if err != nil {
+		return fmt.Errorf("%s: %w", k, err)
+	}
+	m[k] = val
+	return nil
+}
+
+// parseFlow reads a one-line flow mapping, {k: v, k: v}, into m.
+func parseFlow(s string, m map[string]string) error {
+	if !strings.HasSuffix(s, "}") {
+		return errors.New("a {…} check must close on its line")
+	}
+	inner := s[1 : len(s)-1]
+	var parts []string
+	var quote rune
+	start := 0
+	for i, r := range inner {
+		switch {
+		case quote != 0:
+			if r == quote && (quote != '"' || inner[i-1] != '\\') {
+				quote = 0
+			}
+		case r == '"' || r == '\'':
+			quote = r
+		case r == '{' || r == '}' || r == '[' || r == ']':
+			return errors.New("a check's values are plain: no nested {} or []")
+		case r == ',':
+			parts = append(parts, inner[start:i])
+			start = i + 1
+		}
+	}
+	if quote != 0 {
+		return errors.New("an unclosed quote")
+	}
+	parts = append(parts, inner[start:])
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p == "" {
+			continue
+		}
+		if err := parsePair(p, m); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// scalar is a YAML scalar's value: double-quoted (Go escapes), single-quoted (a doubled quote is one) or
+// plain. An empty value would start a nested block, which a check does not have.
+func scalar(v string) (string, error) {
+	switch {
+	case v == "":
+		return "", errors.New("needs a value on the same line")
+	case v[0] == '"':
+		s, err := strconv.Unquote(v)
+		if err != nil {
+			return "", errors.New("a bad double-quoted value")
+		}
+		return s, nil
+	case v[0] == '\'':
+		if len(v) < 2 || v[len(v)-1] != '\'' {
+			return "", errors.New("an unclosed quote")
+		}
+		inner := v[1 : len(v)-1]
+		if strings.Count(inner, "'")%2 != 0 || strings.Contains(strings.ReplaceAll(inner, "''", ""), "'") {
+			return "", errors.New("a bad single-quoted value")
+		}
+		return strings.ReplaceAll(inner, "''", "'"), nil
+	case strings.ContainsRune("[{&*!|>%@`", rune(v[0])):
+		return "", fmt.Errorf("%q: quote a value that starts with %q", v, v[0])
+	}
+	return v, nil
+}
+
+// gateChecks reads the checks declared at sha: its gates.yaml, else a `make test` its AGENTS.md
+// asks for, else none.
+func gateChecks(ctx context.Context, env []string, repo, sha string) ([]GateCheck, string, error) {
+	if _, err := git(ctx, env, repo, "cat-file", "-e", sha+":"+GatesFile); err == nil {
+		src, err := gitBytes(ctx, env, repo, "show", sha+":"+GatesFile)
+		if err != nil {
+			return nil, "", err
+		}
+		checks, err := ParseGates(src)
+		if err != nil {
+			return nil, "", fmt.Errorf("%s at %s: %w", GatesFile, short(sha), err)
+		}
+		return checks, GatesFile, nil
+	}
+	if _, err := git(ctx, env, repo, "cat-file", "-e", sha+":"+gatesAgents); err == nil {
+		src, err := gitBytes(ctx, env, repo, "show", sha+":"+gatesAgents)
+		if err != nil {
+			return nil, "", err
+		}
+		if strings.Contains(string(src), "make test") {
+			return []GateCheck{{Name: "test", Run: "make test", Timeout: 45 * time.Minute, Heavy: true, Required: true}}, gatesAgents, nil
+		}
+	}
+	return nil, GatesNone, nil
+}
+
+// RunGates runs the checks declared at sha in a scratch checkout of it, outside repo's working
+// tree, so only what is committed counts. After a required check fails the rest are skipped.
+func RunGates(ctx context.Context, env []string, repo, sha, scratch string) (GateResult, error) {
+	res := GateResult{Head: sha}
+	if !shaRE.MatchString(sha) {
+		return res, fmt.Errorf("%q is not a commit's id", sha)
+	}
+	if _, err := git(ctx, env, repo, "rev-parse", "--verify", "--quiet", sha+"^{commit}"); err != nil {
+		return res, fmt.Errorf("commit %s is not in the checkout", short(sha))
+	}
+	checks, source, err := gateChecks(ctx, env, repo, sha)
+	if err != nil {
+		return res, err
+	}
+	res.Source = source
+	res.Checks = []GateOutcome{}
+	if len(checks) == 0 {
+		return res, nil
+	}
+	if err := os.RemoveAll(scratch); err != nil {
+		return res, err
+	}
+	if err := os.MkdirAll(filepath.Dir(scratch), 0o700); err != nil {
+		return res, err
+	}
+	_, _ = git(ctx, env, repo, "worktree", "prune")
+	if _, err := git(ctx, env, repo, "worktree", "add", "--detach", "--force", scratch, sha); err != nil {
+		return res, err
+	}
+	defer func() {
+		// The context may be over: cleaning up still has to happen.
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		defer cancel()
+		_, _ = git(cctx, env, repo, "worktree", "remove", "--force", scratch)
+		_ = os.RemoveAll(scratch)
+		_, _ = git(cctx, env, repo, "worktree", "prune")
+	}()
+	ordered := make([]GateCheck, 0, len(checks))
+	for _, heavy := range []bool{false, true} {
+		for _, c := range checks {
+			if c.Heavy == heavy {
+				ordered = append(ordered, c)
+			}
+		}
+	}
+	failed := false
+	for _, c := range ordered {
+		o := GateOutcome{Name: c.Name, Run: c.Run, Required: c.Required, Heavy: c.Heavy, Result: GateSkipped}
+		if !failed {
+			o = runCheck(ctx, withEnv(env, "INTELLIGENCE_GATE_CHECK="+c.Name, "INTELLIGENCE_GATE_SHA="+sha), scratch, c)
+			failed = c.Required && o.Result != GatePass
+		}
+		res.Checks = append(res.Checks, o)
+	}
+	return res, nil
+}
+
+func runCheck(ctx context.Context, env []string, dir string, c GateCheck) GateOutcome {
+	o := GateOutcome{Name: c.Name, Run: c.Run, Required: c.Required, Heavy: c.Heavy}
+	cctx, cancel := context.WithTimeout(ctx, c.Timeout)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, "sh", "-c", c.Run)
+	cmd.Dir, cmd.Env = dir, env
+	// Its own process group, so a timeout stops everything it started.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 5 * time.Second
+	out := &tailBuffer{max: maxGateOutput}
+	cmd.Stdout, cmd.Stderr = out, out
+	start := time.Now()
+	err := cmd.Run()
+	o.DurationMS = time.Since(start).Milliseconds()
+	var ee *exec.ExitError
+	switch {
+	case cctx.Err() != nil && ctx.Err() == nil:
+		o.Result, o.ExitCode = GateTimeout, -1
+		out.WriteString(fmt.Sprintf("\n[stopped after its timeout, %s]", c.Timeout))
+	case err == nil:
+		o.Result = GatePass
+	case errors.As(err, &ee):
+		o.Result, o.ExitCode = GateFail, ee.ExitCode()
+	default:
+		o.Result, o.ExitCode = GateError, -1
+		out.WriteString("\n" + err.Error())
+	}
+	o.Output = cleanOutput(out.String())
+	return o
+}
+
+// cleanOutput is valid UTF-8 with no NUL (Postgres's jsonb takes neither) and no run tokens.
+func cleanOutput(s string) string {
+	return Redact(strings.ReplaceAll(strings.ToValidUTF8(s, "?"), "\x00", ""))
+}
+
+// tailBuffer keeps the last max bytes written to it.
+type tailBuffer struct {
+	mu  sync.Mutex
+	max int
+	b   []byte
+	cut bool
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.b = append(t.b, p...)
+	if len(t.b) > t.max {
+		t.b = append([]byte(nil), t.b[len(t.b)-t.max:]...)
+		t.cut = true
+	}
+	return len(p), nil
+}
+
+func (t *tailBuffer) WriteString(s string) { _, _ = t.Write([]byte(s)) }
+
+func (t *tailBuffer) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.cut {
+		return "…" + string(t.b)
+	}
+	return string(t.b)
+}
+
+// GateResultName is the result `runner gate` writes in its out directory.
+const GateResultName = "result.json"
+
+// ReadGateResult reads a `runner gate` result from dir.
+func ReadGateResult(dir string) (GateResult, error) {
+	var r GateResult
+	b, err := os.ReadFile(filepath.Join(dir, GateResultName))
+	if err != nil {
+		return r, err
+	}
+	if err := json.Unmarshal(b, &r); err != nil || !shaRE.MatchString(r.Head) {
+		return r, errors.New("not a gate result")
+	}
+	return r, nil
+}
+
+// checkoutDir is the run's checkout in the container, or "" when it has no repository.
+func (c *Config) checkoutDir() string {
+	if c.Repo == "" {
+		return ""
+	}
+	_, name, err := CloneURL(c.Repo)
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(c.Work, name)
+}
+
+// mainHead is `intelligence runner head`: the checkout's HEAD.
+func mainHead(ctx context.Context, c *Config) (string, error) {
+	dir := c.checkoutDir()
+	if dir == "" {
+		return "", errors.New("this run has no repository")
+	}
+	return git(ctx, c.gitEnv(), dir, "rev-parse", "HEAD")
+}
+
+// mainGate is `intelligence runner gate --sha SHA --out DIR`: the checks at SHA, written to DIR.
+func mainGate(ctx context.Context, c *Config, sha, out string) (GateResult, error) {
+	dir := c.checkoutDir()
+	if dir == "" {
+		return GateResult{}, errors.New("this run has no repository")
+	}
+	res, err := RunGates(ctx, c.gitEnv(), dir, sha, filepath.Join(c.Work, ".gates", sha[:12]))
+	if err != nil {
+		return res, err
+	}
+	b, err := json.Marshal(res)
+	if err != nil {
+		return res, err
+	}
+	if err := os.MkdirAll(out, 0o700); err != nil {
+		return res, err
+	}
+	return res, writeFileAtomic(filepath.Join(out, GateResultName), b, 0o600)
+}

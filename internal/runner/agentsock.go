@@ -2,6 +2,8 @@ package runner
 
 import (
 	"bytes"
+	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +25,91 @@ const gitCredentialRoute = "/v2/git-credential"
 // runAgentRoute is a server route an agent in the run's container may call through its socket, for
 // its own run only: moves, suggestions, answers and secret fetches.
 var runAgentRoute = regexp.MustCompile(`^/api/workflow-runs/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/(moves|suggestions|answers|answer-resolution|secrets/fetch)$`)
+
+// maxMoveBody bounds a request to a run route through the socket.
+const maxMoveBody = 8 << 20
+
+// Headers the agent socket sets on a move that changes step or records a review, for the server's
+// gate checks (README, V2 workflow runs, Gate attestations). An agent cannot set them: the socket
+// forwards only Accept and X-Paseo-Agent-Id of what it sends.
+const (
+	HeadHeader   = "X-Intelligence-Runner-Head"   // the run's checkout's HEAD
+	AgentsHeader = "X-Intelligence-Runner-Agents" // the run's agents, base64url JSON []RunAgent
+)
+
+// RunAgent is one agent in a run's container, as its Paseo daemon has it.
+type RunAgent struct {
+	ID        string    `json:"id"`
+	Parent    string    `json:"parent,omitempty"`
+	CreatedAt time.Time `json:"createdAt"`
+}
+
+// maxRunAgents bounds the agents a move carries.
+const maxRunAgents = 500
+
+// stampedMoves are the moves the socket adds HEAD and the run's agents to.
+var stampedMoves = map[string]bool{"next": true, "skip": true, "done": true, "back": true, "review": true}
+
+func movesStamped(body []byte) bool {
+	var m struct {
+		Move string `json:"move"`
+	}
+	return json.Unmarshal(body, &m) == nil && stampedMoves[m.Move]
+}
+
+// EncodeRunAgents encodes at most maxRunAgents of agents, as base64url JSON, for AgentsHeader.
+func EncodeRunAgents(agents []RunAgent) string {
+	if len(agents) > maxRunAgents {
+		agents = agents[:maxRunAgents]
+	}
+	b, _ := json.Marshal(agents)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// DecodeRunAgents reads AgentsHeader's value; ok is false when it is missing or malformed.
+func DecodeRunAgents(v string) ([]RunAgent, bool) {
+	if v == "" {
+		return nil, false
+	}
+	b, err := base64.RawURLEncoding.DecodeString(v)
+	if err != nil {
+		return nil, false
+	}
+	var out []RunAgent
+	if json.Unmarshal(b, &out) != nil || len(out) > maxRunAgents {
+		return nil, false
+	}
+	for _, a := range out {
+		if a.ID == "" {
+			return nil, false
+		}
+	}
+	return out, true
+}
+
+// runnerReport is the run's HEAD (none without a checkout) and its agents, encoded (none when its
+// Paseo daemon cannot say), read within a few seconds.
+func (m *Manager) runnerReport(ctx context.Context, r *run) (head, agents string) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if r.st.Repo != "" && m.cfg.Engine != nil {
+		if res, err := m.cfg.Engine.Exec(ctx, r.st.Container, m.cfg.User, WorkDir, []string{"intelligence", "runner", "head"}); err == nil && res.ExitCode == 0 {
+			if h := strings.TrimSpace(res.Output); shaRE.MatchString(h) {
+				head = h
+			}
+		}
+	}
+	if c, err := m.Paseo(ctx, r.st.RunID); err == nil {
+		if list, err := c.Agents(ctx); err == nil {
+			out := make([]RunAgent, 0, len(list))
+			for _, a := range list {
+				out = append(out, RunAgent{ID: a.ID, Parent: a.ParentAgentID(), CreatedAt: a.CreatedAt})
+			}
+			agents = EncodeRunAgents(out)
+		}
+	}
+	return head, agents
+}
 
 // agentProxy serves one run container's agent socket. The container never holds the host key or
 // its run credential: the proxy adds them host-side, so whatever the container sends is bound to
@@ -47,7 +134,7 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	runID, container, root := p.r.st.RunID, p.r.st.Container, p.r.currentRoot()
 	var target string
 	var body io.Reader
-	var withRoot bool
+	var withRoot, stamp bool
 	switch {
 	case r.URL.Path == gitCredentialRoute:
 		var in struct {
@@ -72,7 +159,15 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			sockMessage(w, http.StatusForbidden, "the run's agent socket serves only its git-credential and this run's workflow routes")
 			return
 		}
-		target, body = r.URL.Path, io.LimitReader(r.Body, 8<<20)
+		b, err := io.ReadAll(io.LimitReader(r.Body, maxMoveBody+1))
+		if err != nil || len(b) > maxMoveBody {
+			sockMessage(w, http.StatusRequestEntityTooLarge, "the request is over 8 MiB")
+			return
+		}
+		target, body = r.URL.Path, bytes.NewReader(b)
+		if m[2] == "moves" {
+			stamp = movesStamped(b)
+		}
 	}
 	key, err := p.m.cfg.Key()
 	if err != nil || strings.TrimSpace(key) == "" {
@@ -93,6 +188,17 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(key))
 	if withRoot {
 		req.Header.Set(runTokenHeader, root)
+	}
+	if stamp {
+		// What the run's HEAD and agents are, from the host, never from the agent: the server's gate
+		// attestations and reviewer checks rest on them.
+		head, agents := p.m.runnerReport(r.Context(), p.r)
+		if head != "" {
+			req.Header.Set(HeadHeader, head)
+		}
+		if agents != "" {
+			req.Header.Set(AgentsHeader, agents)
+		}
 	}
 	// No client timeout: a workflow wait can hold its request open.
 	c := &http.Client{Transport: p.m.cfg.Client.Transport}

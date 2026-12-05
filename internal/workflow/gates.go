@@ -1,0 +1,447 @@
+package workflow
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/runner"
+)
+
+// Gate attestations (README, V2 workflow runs; doc 04 §2.3 b). V2 runs only: a V1 run's gates are
+// unchanged.
+//
+//   - Checks: entering a gate step, and leaving one at a commit with no checks yet, queues a
+//     run_container_gate on the run's host: the runner runs the checks the repository declares in
+//     .intelligence/gates.yaml (else the `make test` its AGENTS.md asks for) in the run's container,
+//     on a scratch checkout of that commit, and each outcome becomes a gate_attestations row (kind
+//     check) for the commit.
+//   - Reviews: the gate's reviewer records its verdict with `intelligence workflow review`, a row of
+//     kind review for the commit. The reviewer must be an agent of the run's container that did not
+//     work on a build step: not the orchestrator, not an agent that existed when the run left a work
+//     step (workflow_run_step_agents), and not one such an agent started.
+//   - Leaving a gate step (next, skip or done) needs every required check passing at the run's
+//     current HEAD and its latest review there passing. The run's HEAD and agents come from the
+//     host, which adds them to the move in the run's agent socket (runner.HeadHeader,
+//     runner.AgentsHeader); an agent cannot. A new commit has no attestations, so it blocks the move
+//     until both are given again.
+
+// RunnerReport is what the host's agent socket says about a V2 run on a move: its checkout's HEAD
+// and its agents (HasAgents is false when it could not list them).
+type RunnerReport struct {
+	Head      string
+	Agents    []runner.RunAgent
+	HasAgents bool
+}
+
+type runnerReportKey struct{}
+
+// WithRunnerReport attaches the host's report on a V2 run's move (from the agent socket's headers).
+func WithRunnerReport(ctx context.Context, rep RunnerReport) context.Context {
+	if !commitRe.MatchString(rep.Head) {
+		rep.Head = ""
+	}
+	return context.WithValue(ctx, runnerReportKey{}, rep)
+}
+
+func runnerReportFrom(ctx context.Context) RunnerReport {
+	rep, _ := ctx.Value(runnerReportKey{}).(RunnerReport)
+	return rep
+}
+
+var commitRe = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
+
+// gateTTL bounds a run_container_gate: every check's timeout together (runner.MaxGateTotal), and
+// time to start.
+const gateTTL = runner.MaxGateTotal + time.Hour
+
+// maxGateAttempts is how many times a commit's checks may run (the first and two rechecks).
+const maxGateAttempts = 3
+
+// gatesApply reports whether r's current step is a gate whose leaving needs attestations: a V2 run
+// with a repository (a run with none has no commit to check).
+func gatesApply(r run) bool {
+	return r.Runtime == RuntimeContainer && r.Repo != "" && r.Step >= 0 && r.Step < len(r.Def.Steps) && r.Def.Steps[r.Step].Kind == KindGate
+}
+
+func shortSha(sha string) string {
+	if len(sha) > 12 {
+		return sha[:12]
+	}
+	return sha
+}
+
+// gateRun is the latest run of a commit's checks.
+type gateRun struct {
+	commandID string
+	status    string // the command's: queued, sent, running, succeeded, failed, expired
+	created   time.Time
+	cmdErr    string
+	attempts  int
+	checks    []gateRow // its attestations, once recorded
+}
+
+type gateRow struct {
+	name, result, logTail string
+	required              bool
+}
+
+func (g *gateRun) finished() bool {
+	return g.status == hostclient.CommandSucceeded || g.status == hostclient.CommandFailed || g.status == hostclient.CommandExpired
+}
+
+// passed is false until the outcomes are recorded; an optional check's failure does not count.
+func (g *gateRun) passed() bool {
+	if len(g.checks) == 0 {
+		return false
+	}
+	for _, c := range g.checks {
+		if c.required && c.result != runner.GatePass {
+			return false
+		}
+	}
+	return true
+}
+
+// latestGateRun is the latest run of run's checks at sha, or nil.
+func latestGateRun(ctx context.Context, tx pgx.Tx, runID, sha string) (*gateRun, error) {
+	g := &gateRun{}
+	err := tx.QueryRow(ctx, `SELECT id::text, status, created_at, error,
+		(SELECT count(*) FROM commands c2 WHERE c2.kind = $3 AND c2.args->>'runId' = $1 AND c2.args->>'sha' = $2)::int
+		FROM commands WHERE kind = $3 AND args->>'runId' = $1 AND args->>'sha' = $2
+		ORDER BY created_at DESC, id DESC LIMIT 1`, runID, sha, hostclient.RunContainerGateKind).Scan(&g.commandID, &g.status, &g.created, &g.cmdErr, &g.attempts)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(ctx, `SELECT check_name, result, required, log_tail FROM gate_attestations WHERE command_id = $1 ORDER BY id`, g.commandID)
+	if err != nil {
+		return nil, err
+	}
+	g.checks, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (gateRow, error) {
+		var c gateRow
+		return c, row.Scan(&c.name, &c.result, &c.required, &c.logTail)
+	})
+	return g, err
+}
+
+// queueGate queues the run's checks at sha on its host, for step.
+func (e *Engine) queueGate(ctx context.Context, tx pgx.Tx, r run, sha string, step int) error {
+	args, err := json.Marshal(hostclient.RunContainerGateArgs{RunID: r.ID, Sha: sha, Step: step})
+	if err != nil {
+		return err
+	}
+	_, err = fleet.EnqueueTx(ctx, tx, r.Host, hostclient.RunContainerGateKind, args, gateTTL, e.Now())
+	return err
+}
+
+// queueGateNow queues the checks in a transaction of their own, so they start even though the move
+// that asked for them is refused. It writes nothing that references the run's row, which the
+// move's transaction holds.
+func (e *Engine) queueGateNow(ctx context.Context, r run, sha string, step int) error {
+	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		g, err := latestGateRun(ctx, tx, r.ID, sha)
+		if err != nil {
+			return err
+		}
+		if g != nil && !g.finished() {
+			return nil // another move queued them meanwhile
+		}
+		return e.queueGate(ctx, tx, r, sha, step)
+	})
+}
+
+// enteringGate queues the checks at the run's HEAD as it enters gate step to, so they run while the
+// gate's review does. It returns what the orchestrator should know about the gate.
+func (e *Engine) enteringGate(ctx context.Context, tx pgx.Tx, r run, to int) (string, error) {
+	if r.Runtime != RuntimeContainer || r.Repo == "" || r.Def.Steps[to].Kind != KindGate {
+		return "", nil
+	}
+	note := "\n\nThis is a V2 run: leaving this gate (next, skip or done) needs the runner's mechanical checks " +
+		"(.intelligence/gates.yaml) passing at the run's current commit, and a passing review there recorded by its reviewer, " +
+		"a fresh sub-agent that did not work on a build step (the orchestrator and the build's agents are refused): " +
+		"`intelligence workflow review --run " + r.ID + " pass|fail --summary <text>`. A new commit needs both again."
+	head := runnerReportFrom(ctx).Head
+	if head == "" {
+		return note, nil // they start when the gate is left
+	}
+	g, err := latestGateRun(ctx, tx, r.ID, head)
+	if err != nil {
+		return "", err
+	}
+	if g == nil {
+		if err := e.queueGate(ctx, tx, r, head, to); err != nil {
+			return "", err
+		}
+		if err := e.event(ctx, tx, r, "gate_started", ptr(to), nil, "Mechanical checks started at "+shortSha(head)+"."); err != nil {
+			return "", err
+		}
+	}
+	return note + " The checks have started at " + shortSha(head) + ".", nil
+}
+
+// requireAttestations refuses leaving r's gate step (by m) unless its checks and review pass at its
+// current HEAD.
+func (e *Engine) requireAttestations(ctx context.Context, tx pgx.Tx, r run, m Move) error {
+	head := runnerReportFrom(ctx).Head
+	if head == "" {
+		return conflict("Not moved: Intelligence could not read this V2 run's HEAD from its container, so its gate cannot be checked. " +
+			"Make this move with `intelligence workflow` inside the run's container (through its agent socket), and try again.")
+	}
+	at := shortSha(head)
+	g, err := latestGateRun(ctx, tx, r.ID, head)
+	if err != nil {
+		return err
+	}
+	recheck := g != nil && g.finished() && len(g.checks) > 0 && !g.passed() && m.Recheck
+	switch {
+	case g == nil, recheck, g.finished() && len(g.checks) == 0 && g.status != hostclient.CommandSucceeded:
+		if g != nil && g.attempts >= maxGateAttempts {
+			return conflict("Not moved: the mechanical checks at %s have run %d times and not passed. Fix them in a build step "+
+				"(intelligence workflow back --run %s <step id> --why <what failed>), commit, and come back.", at, g.attempts, r.ID)
+		}
+		if err := e.queueGateNow(ctx, r, head, r.Step); err != nil {
+			return err
+		}
+		what := "have started"
+		if g != nil {
+			what = "run again"
+		}
+		return conflict("Not moved: leaving this gate needs the mechanical checks (.intelligence/gates.yaml) passing at the run's current commit, %s, "+
+			"and they %s there now. Do not end your turn: carry on with the review, and run this move again in a few minutes.", at, what)
+	case !g.finished() || len(g.checks) == 0:
+		return conflict("Not moved: the mechanical checks at %s are still running (since %s). Do not end your turn: run this move again in a few minutes.",
+			at, g.created.UTC().Format(time.RFC3339))
+	case !g.passed():
+		var b strings.Builder
+		fmt.Fprintf(&b, "Not moved: the mechanical checks at %s failed:\n", at)
+		for _, c := range g.checks {
+			if !c.required || c.result == runner.GatePass {
+				continue
+			}
+			fmt.Fprintf(&b, "\n- %s: %s", c.name, c.result)
+			if tail := lastLines(strings.TrimSpace(c.logTail), 15); tail != "" {
+				fmt.Fprintf(&b, "\n\n```\n%s\n```\n", tail)
+			}
+		}
+		fmt.Fprintf(&b, "\nSend the run back to its build step to fix them (intelligence workflow back --run %s <step id> --why <what failed>), "+
+			"commit, and come back: they run again at the new commit.", r.ID)
+		if g.attempts < maxGateAttempts {
+			fmt.Fprintf(&b, " If a check failed for a reason outside the change (a flaky test), run next --recheck to run them again at this commit "+
+				"(%d of %d runs used).", g.attempts, maxGateAttempts)
+		}
+		return conflict("%s", b.String())
+	}
+	var result, summary string
+	err = tx.QueryRow(ctx, `SELECT result, log_tail FROM gate_attestations WHERE run_id = $1 AND step = $2 AND sha = $3 AND kind = 'review'
+		ORDER BY id DESC LIMIT 1`, r.ID, r.Step, head).Scan(&result, &summary)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return conflict("Not moved: the mechanical checks pass at %s, but no review is recorded there for this gate. Have its reviewer, "+
+			"a fresh sub-agent that did not work on a build step, record its verdict: intelligence workflow review --run %s pass|fail --summary <text>.", at, r.ID)
+	case err != nil:
+		return err
+	case result != runner.GatePass:
+		return conflict("Not moved: the review at %s failed: %s\n\nFix what it found in a build step "+
+			"(intelligence workflow back --run %s <step id> --why <what it found>), commit, and come back.", at, strings.TrimSpace(summary), r.ID)
+	}
+	return nil
+}
+
+func lastLines(s string, n int) string {
+	lines := strings.Split(s, "\n")
+	if len(lines) > n {
+		lines = append([]string{"…"}, lines[len(lines)-n:]...)
+	}
+	return strings.Join(lines, "\n")
+}
+
+// recordStepAgents keeps which of r's agents existed as it leaves its work step: none of them may
+// review the work.
+func recordStepAgents(ctx context.Context, tx pgx.Tx, r run) error {
+	if r.Runtime != RuntimeContainer || r.Step < 0 || r.Step >= len(r.Def.Steps) || r.Def.Steps[r.Step].Kind != KindStep {
+		return nil
+	}
+	agents := runnerReportFrom(ctx).Agents
+	if r.Orchestrator != "" {
+		agents = append(agents, runner.RunAgent{ID: r.Orchestrator})
+	}
+	for _, a := range agents {
+		if _, err := tx.Exec(ctx, `INSERT INTO workflow_run_step_agents (run_id, account_id, step, agent_id, parent_id)
+			VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`, r.ID, r.Account, r.Step, a.ID, a.Parent); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// review records a gate's reviewer's verdict at the run's HEAD, refusing a reviewer that worked on
+// a build step.
+func (e *Engine) review(ctx context.Context, tx pgx.Tx, r run, m Move) (string, error) {
+	if r.Runtime != RuntimeContainer {
+		return "", bad("review records a V2 run's gate verdict; this run is not V2: leave its gates to their instructions.")
+	}
+	if r.Step < 0 || r.Step >= len(r.Def.Steps) || r.Def.Steps[r.Step].Kind != KindGate {
+		return "", conflict("A review is recorded during a gate step; this run is not at one.")
+	}
+	if r.Repo == "" {
+		return "", conflict("This run has no repository: its gates need no review attestation.")
+	}
+	verdict := strings.TrimSpace(m.Verdict)
+	if verdict != runner.GatePass && verdict != runner.GateFail {
+		return "", bad("review needs a verdict: pass or fail.")
+	}
+	rep := runnerReportFrom(ctx)
+	if rep.Head == "" || !rep.HasAgents {
+		return "", conflict("Intelligence could not read this run's HEAD and agents from its container. Record the review with " +
+			"`intelligence workflow review` inside the run's container (through its agent socket), and try again.")
+	}
+	reviewer := callerAgentIDFrom(ctx)
+	if reviewer == "" {
+		return "", bad("review needs the reviewing agent's id (PASEO_AGENT_ID): run it as the reviewing agent.")
+	}
+	parents := map[string]string{}
+	for _, a := range rep.Agents {
+		parents[a.ID] = a.Parent
+	}
+	if _, ok := parents[reviewer]; !ok {
+		return "", forbidden("%s is not an agent of this run's container, so it cannot review the run.", reviewer)
+	}
+	if reviewer == r.Orchestrator {
+		return "", forbidden("The orchestrator ran the build, so it cannot review it: start a fresh sub-agent to review the work, and have it record its verdict.")
+	}
+	worked := map[string]int{}
+	rows, err := tx.Query(ctx, `SELECT agent_id, parent_id, min(step) FROM workflow_run_step_agents WHERE run_id = $1 GROUP BY agent_id, parent_id`, r.ID)
+	if err != nil {
+		return "", err
+	}
+	for rows.Next() {
+		var id, parent string
+		var step int
+		if err := rows.Scan(&id, &parent, &step); err != nil {
+			rows.Close()
+			return "", err
+		}
+		worked[id] = step
+		if _, ok := parents[id]; !ok {
+			parents[id] = parent
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	stepTitle := func(i int) string { return fmt.Sprintf("step %d (%s)", i+1, r.Def.Steps[i].Title) }
+	if step, ok := worked[reviewer]; ok {
+		return "", forbidden("%s worked on %s, so it cannot review that work: start a fresh sub-agent to review it, and have it record its verdict.", reviewer, stepTitle(step))
+	}
+	// An agent a build agent started works for the build too; the orchestrator starts every agent,
+	// so it alone does not count.
+	seen := map[string]bool{reviewer: true}
+	for a := parents[reviewer]; a != "" && a != r.Orchestrator && !seen[a]; a = parents[a] {
+		seen[a] = true
+		if step, ok := worked[a]; ok {
+			return "", forbidden("%s was started by %s, which worked on %s, so it cannot review that work: "+
+				"have the orchestrator start a fresh sub-agent to review it.", reviewer, a, stepTitle(step))
+		}
+	}
+	summary := strings.TrimSpace(m.Summary)
+	if _, err := tx.Exec(ctx, `INSERT INTO gate_attestations (account_id, run_id, step, sha, kind, check_name, result, agent_id, log_tail)
+		VALUES ($1, $2, $3, $4, 'review', 'review', $5, $6, $7)`, r.Account, r.ID, r.Step, rep.Head, verdict, reviewer, summary); err != nil {
+		return "", err
+	}
+	text := fmt.Sprintf("Review at %s by %s: %s.", shortSha(rep.Head), reviewer, verdict)
+	if summary != "" {
+		text += " " + summary
+	}
+	if err := e.event(ctx, tx, r, "review", ptr(r.Step), nil, text); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Review recorded at %s: %s. It counts for this gate at this commit only; a new commit needs a new review. "+
+		"Report your verdict to the orchestrator, then end your turn.", shortSha(rep.Head), verdict), nil
+}
+
+// gateCommandUpdated records a finished run_container_gate's outcomes as the commit's attestations.
+func (e *Engine) gateCommandUpdated(ctx context.Context, c fleet.Command, res hostclient.CommandResult) error {
+	var a hostclient.RunContainerGateArgs
+	if err := json.Unmarshal(c.Args, &a); err != nil || !uuidRe.MatchString(a.RunID) || !commitRe.MatchString(a.Sha) {
+		return nil
+	}
+	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1 FOR UPDATE OF r", a.RunID))
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		type row struct {
+			name, result, command, source, log string
+			required                           bool
+			exit                               *int
+			ms                                 *int64
+		}
+		var out []row
+		var g *runner.GateResult
+		if res.RunContainer != nil {
+			g = res.RunContainer.Gate
+		}
+		switch {
+		case c.Status == hostclient.CommandSucceeded && g != nil && g.Head == a.Sha && len(g.Checks) == 0:
+			out = append(out, row{name: "none", result: runner.GatePass, source: g.Source, required: true,
+				log: "The repository declares no checks (" + runner.GatesFile + ") and its AGENTS.md runs no make test."})
+		case c.Status == hostclient.CommandSucceeded && g != nil && g.Head == a.Sha:
+			for _, o := range g.Checks {
+				exit, ms := o.ExitCode, o.DurationMS
+				out = append(out, row{name: o.Name, result: o.Result, command: o.Run, source: g.Source, log: o.Output, required: o.Required, exit: &exit, ms: &ms})
+			}
+		default:
+			why := c.Error
+			if why == "" {
+				why = "the host reported no result"
+			}
+			if c.Status == hostclient.CommandExpired {
+				why = "the host did not run the checks in time: " + why
+			}
+			out = append(out, row{name: "runner", result: runner.GateError, required: true, log: why})
+		}
+		var added int64
+		var summary []string
+		for _, o := range out {
+			tag, err := tx.Exec(ctx, `INSERT INTO gate_attestations (account_id, run_id, step, sha, kind, check_name, result, required, command,
+				source, exit_code, duration_ms, log_tail, command_id)
+				VALUES ($1, $2, $3, $4, 'check', $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT DO NOTHING`,
+				r.Account, r.ID, a.Step, a.Sha, o.name, o.result, o.required, o.command, o.source, o.exit, o.ms, o.log, c.ID)
+			if err != nil {
+				return err
+			}
+			added += tag.RowsAffected()
+			summary = append(summary, o.name+" "+o.result)
+		}
+		if added == 0 {
+			return nil // recorded already
+		}
+		verdict := "passed"
+		for _, o := range out {
+			if o.required && o.result != runner.GatePass {
+				verdict = "failed"
+			}
+		}
+		if err := e.event(ctx, tx, r, "gate_checks", ptr(a.Step), nil,
+			fmt.Sprintf("Mechanical checks at %s %s: %s.", shortSha(a.Sha), verdict, strings.Join(summary, ", "))); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(r.ID))
+		return err
+	})
+}

@@ -331,3 +331,27 @@ func TestAnswerInstructionsCoverRequestersAndEarlyExits(t *testing.T) {
 		t.Error("command list omits answer")
 	}
 }
+
+// `review` takes a verdict (pass or fail) and a summary; `--recheck` goes with next only.
+func TestCLIReviewAndRecheck(t *testing.T) {
+	t.Parallel()
+	run := "11111111-1111-4111-8111-111111111111"
+	m, got, err := parseCLI([]string{"review", "--run", run, "pass", "--summary", "Meets the request."}, nil)
+	if err != nil || got != run || m.Move != "review" || m.Verdict != "pass" || m.Summary != "Meets the request." {
+		t.Fatalf("review: %+v %q %v", m, got, err)
+	}
+	m, _, err = parseCLI([]string{"next", "--run", run, "--recheck"}, nil)
+	if err != nil || !m.Recheck {
+		t.Fatalf("next --recheck: %+v %v", m, err)
+	}
+	for _, args := range [][]string{
+		{"review", "--run", run},
+		{"review", "--run", run, "maybe"},
+		{"review", "--run", run, "pass", "fail"},
+		{"skip", "--run", run, "--why", "x", "--recheck"},
+	} {
+		if _, _, err := parseCLI(args, nil); err == nil {
+			t.Errorf("accepted %v", args)
+		}
+	}
+}

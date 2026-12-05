@@ -637,6 +637,12 @@ func TestRunnerLetsAQueuedMessageWaitUntilItExpires(t *testing.T) {
 	if time.Until(deadlines[1]) > time.Minute {
 		t.Errorf("a steering message's deadline = %v, want the runner's timeout", deadlines[1])
 	}
+	// A V2 run's gate checks may run as long as the command lives: a test suite takes most of an hour.
+	r.run(context.Background(), Command{ID: "gate", Kind: RunContainerGateKind, ExpiresAt: expires,
+		Args: json.RawMessage(`{"runId":"0123abcd-0000-4000-8000-000000000001","sha":"` + strings.Repeat("a", 40) + `","step":1}`)})
+	if !deadlines[3].Equal(expires) {
+		t.Errorf("gate deadline = %v, want its expiry %v", deadlines[3], expires)
+	}
 }
 
 func TestArchivingAWorkspaceArchivesItsAgentsFirst(t *testing.T) {

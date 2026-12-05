@@ -950,7 +950,28 @@ func Main(ctx context.Context, args []string, getenv func(string) string, stdout
 		b, _ := json.Marshal(m)
 		_, _ = fmt.Fprintln(stdout, string(b))
 		return 0
+	case args[0] == "head" && len(args) == 1:
+		head, err := mainHead(ctx, &c)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, "intelligence runner head: "+err.Error())
+			return 1
+		}
+		_, _ = fmt.Fprintln(stdout, head)
+		return 0
+	case args[0] == "gate":
+		if len(args) != 5 || args[1] != "--sha" || !shaRE.MatchString(args[2]) || args[3] != "--out" || !filepath.IsAbs(args[4]) {
+			_, _ = fmt.Fprintln(stderr, "usage: intelligence runner gate --sha COMMIT_ID --out ABSOLUTE_DIR")
+			return 2
+		}
+		res, err := mainGate(ctx, &c, args[2], filepath.Clean(args[4]))
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, "intelligence runner gate: "+Redact(err.Error()))
+			return 1
+		}
+		b, _ := json.Marshal(res)
+		_, _ = fmt.Fprintln(stdout, string(b))
+		return 0
 	}
-	_, _ = fmt.Fprintln(stderr, "usage: intelligence runner [checkpoint [--out ABSOLUTE_DIR]] (a V2 run container's entrypoint command)")
+	_, _ = fmt.Fprintln(stderr, "usage: intelligence runner [checkpoint [--out ABSOLUTE_DIR] | head | gate --sha COMMIT_ID --out ABSOLUTE_DIR] (a V2 run container's entrypoint command)")
 	return 2
 }

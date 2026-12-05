@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -460,6 +461,10 @@ func (a *app) moveRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := workflow.WithCallerAgentID(r.Context(), r.Header.Get(workflow.AgentHeader))
+	// A V2 run's HEAD and agents, which the host's agent socket adds to its moves (the run's agents
+	// cannot): its gates rest on them.
+	agents, hasAgents := runner.DecodeRunAgents(r.Header.Get(runner.AgentsHeader))
+	ctx = workflow.WithRunnerReport(ctx, workflow.RunnerReport{Head: strings.TrimSpace(r.Header.Get(runner.HeadHeader)), Agents: agents, HasAgents: hasAgents})
 	msg, err := a.wf.MoveRun(ctx, host, r.PathValue("id"), m)
 	if err == nil && m.Move != "summarize" { // labeling a run must not start it or another queued run
 		a.kickQueue(r.Context()) // a run that ended may make room for a queued one
