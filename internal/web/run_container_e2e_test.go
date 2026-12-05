@@ -52,8 +52,30 @@ func (f *fakeEngine) hostEnv(s runner.ContainerSpec) map[string]string {
 	return env
 }
 
+// runtimeEntrypoint is the runtime image's ENTRYPOINT (Dockerfile.runner), which a container runs
+// first unless its spec replaces it.
+const runtimeEntrypoint = "../../deploy/runtime/rootfs/usr/local/bin/intelligence-runtime-env"
+
 func (f *fakeEngine) Run(_ context.Context, s runner.ContainerSpec) error {
 	env := f.hostEnv(s)
+	if s.Entrypoint == "" {
+		// The image's entrypoint runs before the command, with the container's environment; a
+		// failure there ends the container before its runner starts.
+		cmd := exec.Command("sh", runtimeEntrypoint, "true")
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + f.t.TempDir()}
+		for k, v := range s.Env {
+			if k != "HOME" {
+				cmd.Env = append(cmd.Env, k+"="+v)
+			}
+		}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			f.t.Logf("container %s exited at the image's entrypoint: %v: %s", s.Name, err, out)
+			f.mu.Lock()
+			f.specs[s.Name], f.runs[s.Name] = s, s.Labels[runner.LabelRun]
+			f.mu.Unlock()
+			return nil
+		}
+	}
 	c, err := runner.ConfigFromEnv(func(k string) string { return env[k] })
 	if err != nil {
 		return err
@@ -248,7 +270,7 @@ func TestRunContainerLifecycle(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(state) })
 	m, err := runner.NewManager(runner.HostConfig{StateDir: state, Server: srv.URL, Key: func() (string, error) { return key, nil },
 		Client: s3.srv.Client(), Engine: eng, Network: nw, Policy: netfw.GatewayPolicy(netip.AddrFrom4([4]byte{203, 0, 113, 9})),
-		GatewayURL: "https://gateway.invalid:8443", GitName: "Run", GitEmail: "run@example.com", ReadyTimeout: 30 * time.Second,
+		GatewayURL: "https://gateway.invalid:8443", GatewayProxy: "gateway.invalid:3128", GitName: "Run", GitEmail: "run@example.com", ReadyTimeout: 30 * time.Second,
 		Heartbeat: time.Hour, Logf: t.Logf})
 	if err != nil {
 		t.Fatal(err)

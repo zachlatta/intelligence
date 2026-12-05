@@ -41,6 +41,11 @@ type ContainerSpec struct {
 	MemoryMB  int
 	PidsLimit int
 	Cmd       []string
+
+	// Entrypoint replaces the image's (--entrypoint) when set. A run container's is the runner
+	// binary: the image's intelligence-runtime-env refuses the gateway URL without a token, and the
+	// runner hands the token to each agent through it instead (Config.RuntimeEnv).
+	Entrypoint string
 }
 
 // DockerRunArgs are the `docker run` arguments for s: detached, hardened as the sandbox is (no
@@ -79,6 +84,9 @@ func DockerRunArgs(s ContainerSpec) []string {
 	}
 	for _, h := range s.Hosts {
 		args = append(args, "--add-host", h)
+	}
+	if s.Entrypoint != "" {
+		args = append(args, "--entrypoint", s.Entrypoint)
 	}
 	args = append(args, s.Network...)
 	args = append(args, s.Image)
@@ -189,6 +197,19 @@ func (d Docker) RemoveRun(ctx context.Context, runID string) error {
 	}
 	_, err = d.cmd(ctx, append([]string{"rm", "-f"}, ids...)...)
 	return err
+}
+
+// Logs is the end of container's output, stdout and stderr together.
+func (d Docker) Logs(ctx context.Context, container string) (string, error) {
+	name := d.Command
+	if name == "" {
+		name = "docker"
+	}
+	out, err := exec.CommandContext(ctx, name, "logs", "--tail", "20", container).CombinedOutput()
+	if len(out) > maxExecOutput {
+		out = out[len(out)-maxExecOutput:]
+	}
+	return string(out), err
 }
 
 func (d Docker) Running(ctx context.Context, container string) (bool, error) {

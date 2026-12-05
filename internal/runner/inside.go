@@ -36,6 +36,10 @@ import (
 	"github.com/zachlatta/intelligence/internal/signoff"
 )
 
+// RunnerBinary is where a run container has the host's intelligence binary (HostConfig.Binary):
+// its entrypoint.
+const RunnerBinary = "/usr/local/bin/intelligence"
+
 // Paths and names inside a run container.
 const (
 	IODir         = "/run/intelligence/sock" // the run's io directory, shared with the host

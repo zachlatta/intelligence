@@ -39,3 +39,20 @@ func TestGatewayNoProxy(t *testing.T) {
 		}
 	}
 }
+
+// The runner replaces the image's entrypoint: intelligence-runtime-env renders the agent CLIs'
+// logins only when a command has the gateway token, which the runner passes to each agent itself.
+func TestDockerRunArgsReplacesTheEntrypoint(t *testing.T) {
+	args := DockerRunArgs(ContainerSpec{Name: "ir-x", Image: "img@sha256:abc", Entrypoint: RunnerBinary, Cmd: []string{"runner"}})
+	i := slices.Index(args, "--entrypoint")
+	if i < 0 || args[i+1] != RunnerBinary {
+		t.Fatalf("no --entrypoint: %s", strings.Join(args, " "))
+	}
+	img := slices.Index(args, "img@sha256:abc")
+	if i > img || !slices.Equal(args[img+1:], []string{"runner"}) {
+		t.Fatalf("--entrypoint after the image, or the command is not runner: %s", strings.Join(args, " "))
+	}
+	if args := DockerRunArgs(ContainerSpec{Name: "ir-x", Image: "img"}); slices.Contains(args, "--entrypoint") {
+		t.Fatalf("--entrypoint with none set: %s", strings.Join(args, " "))
+	}
+}

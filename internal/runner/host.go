@@ -40,7 +40,8 @@ type HostConfig struct {
 	Network  Network                // the run networks; required
 	Policy   netfw.Policy           // what run networks may reach: the gateway
 	// Binary is the host's intelligence binary, mounted read-only at /usr/local/bin/intelligence:
-	// the container runs the host's version, as the server expects. "" mounts none (the image's).
+	// the container runs the host's version, as the server expects, as its entrypoint (RunnerBinary).
+	// "" mounts none (the image must have one there).
 	Binary       string
 	GatewayURL   string // INTELLIGENCE_GATEWAY_URL in the container
 	GatewayProxy string // INTELLIGENCE_GATEWAY_PROXY in the container
@@ -355,7 +356,7 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	}
 	mounts := []Mount{{Source: work, Target: WorkDir}, {Source: ioDir, Target: IODir}}
 	if m.cfg.Binary != "" {
-		mounts = append(mounts, Mount{Source: m.cfg.Binary, Target: "/usr/local/bin/intelligence", ReadOnly: true})
+		mounts = append(mounts, Mount{Source: m.cfg.Binary, Target: RunnerBinary, ReadOnly: true})
 	}
 	pids := spec.PidsLimit
 	if pids == 0 {
@@ -365,7 +366,7 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 		Labels: map[string]string{LabelRun: spec.RunID, LabelGeneration: fmt.Sprint(spec.Generation),
 			LabelExpires: m.now().Add(ttl).UTC().Format(time.RFC3339)},
 		Tmpfs: []string{"/tmp:rw,nosuid,size=2g"}, Network: netArgs, Hosts: m.cfg.Hosts, CPUs: spec.CPUs, MemoryMB: spec.MemoryMB, PidsLimit: pids,
-		Cmd: []string{"intelligence", "runner"}}
+		Entrypoint: RunnerBinary, Cmd: []string{"runner"}}
 	if err := m.cfg.Engine.Run(ctx, cs); err != nil {
 		return fail(err)
 	}
@@ -420,7 +421,7 @@ func (m *Manager) waitReady(ctx context.Context, r *run) (Status, error) {
 				if s, err := ReadStatus(ioDir); err == nil && s.Phase == PhaseFailed {
 					return s, fmt.Errorf("the run container failed: %s", s.Error)
 				}
-				return s, errors.New("the run container exited before it was ready")
+				return s, m.exited(ctx, r.st.Container)
 			}
 		}
 		if m.now().After(deadline) {
@@ -432,6 +433,42 @@ func (m *Manager) waitReady(ctx context.Context, r *run) (Status, error) {
 		case <-time.After(200 * time.Millisecond):
 		}
 	}
+}
+
+// exited is the error for a container that stopped before its runner reported: with the last of
+// its output when the engine keeps it, so the run's error says why.
+func (m *Manager) exited(ctx context.Context, container string) error {
+	const msg = "the run container exited before it was ready"
+	l, ok := m.cfg.Engine.(interface {
+		Logs(ctx context.Context, container string) (string, error)
+	})
+	if !ok {
+		return errors.New(msg)
+	}
+	out, err := l.Logs(context.WithoutCancel(ctx), container)
+	if tail := exitTail(out, 4, 500); err == nil && tail != "" {
+		return fmt.Errorf("%s: %s", msg, tail)
+	}
+	return errors.New(msg)
+}
+
+// exitTail is out's last n non-blank lines, trimmed and joined with " / ", and at most max bytes
+// (its end).
+func exitTail(out string, n, max int) string {
+	var lines []string
+	for _, l := range strings.Split(out, "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			lines = append(lines, l)
+		}
+	}
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	s := strings.Join(lines, " / ")
+	if len(s) > max {
+		s = s[len(s)-max:]
+	}
+	return s
 }
 
 func (r *run) setRoot(c rootCredential) {

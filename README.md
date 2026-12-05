@@ -939,9 +939,13 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   agent socket and starts the container: `--init --cap-drop ALL --security-opt no-new-privileges
   --read-only`, the run's user (the host client's uid), caps, `netfw.ContainerArgs`, `/tmp` on
   tmpfs, and two host directories: `work/` at `/work` (checkouts, `HOME`, the Paseo home) and `io/`
-  at `/run/intelligence/sock`. The host's own `intelligence` binary is mounted read-only, and the
-  command is `intelligence runner`. Neither token is in the container's spec: the run credential
-  never enters the container, and the gateway token is the file `io/gateway.json`.
+  at `/run/intelligence/sock`. The host's own `intelligence` binary is mounted read-only at
+  `/usr/local/bin/intelligence` and replaces the image's entrypoint (`--entrypoint`), with the
+  command `runner`. The image's `intelligence-runtime-env` refuses the gateway URL without a token,
+  and the container's environment has no token, so the runner calls it for the Paseo daemon with
+  the token from `io/gateway.json` instead. Neither token is in the container's spec: the run credential
+  never enters the container, and the gateway token is the file `io/gateway.json`. A container that
+  exits before it is ready fails the run with the last lines of its output (`docker logs`).
 - **`intelligence runner`** (inside). It writes git's global config in `/work/home`
   (`credential.https://github.com.helper = !intelligence git-credential`, `useHttpPath`), clones
   the repository (`--filter=blob:none`) onto the run branch from `origin/<base>` (the default
