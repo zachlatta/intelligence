@@ -64,7 +64,7 @@ func TestContainerRunMovesCheckpointAndEndRemoves(t *testing.T) {
 	if code, _ := moveAny(t, h, key, run, map[string]string{"move": "back", "step": "build", "why": "missing tests"}); code != http.StatusConflict {
 		t.Fatalf("back with no agent list: %d", code)
 	}
-	moveAny := func(t *testing.T, h http.Handler, key, run string, m any) (int, string) {
+	hostMove := func(t *testing.T, h http.Handler, key, run string, m any) (int, string) {
 		t.Helper()
 		body, _ := json.Marshal(m)
 		rec := call(t, anon(h), http.MethodPost, "/api/workflow-runs/"+run+"/moves", string(body), map[string]string{"Authorization": "Bearer " + key,
@@ -75,10 +75,10 @@ func TestContainerRunMovesCheckpointAndEndRemoves(t *testing.T) {
 		_ = json.Unmarshal(rec.Body.Bytes(), &out)
 		return rec.Code, out.Message
 	}
-	if code, msg := moveAny(t, h, key, run, map[string]string{"move": "back", "step": "build", "why": "missing tests"}); code != http.StatusOK {
+	if code, msg := hostMove(t, h, key, run, map[string]string{"move": "back", "step": "build", "why": "missing tests"}); code != http.StatusOK {
 		t.Fatalf("back: %d %s", code, msg)
 	}
-	if code, msg := moveAny(t, h, key, run, map[string]string{"move": "next", "summary": "tests added"}); code != http.StatusOK {
+	if code, msg := hostMove(t, h, key, run, map[string]string{"move": "next", "summary": "tests added"}); code != http.StatusOK {
 		t.Fatalf("next: %d %s", code, msg)
 	}
 	var cps []hostclient.RunContainerCheckpointArgs
@@ -94,7 +94,7 @@ func TestContainerRunMovesCheckpointAndEndRemoves(t *testing.T) {
 		t.Fatalf("checkpoints %+v", cps)
 	}
 	// A refused move queues nothing.
-	if code, _ := moveAny(t, h, key, run, map[string]string{"move": "back", "step": "land", "why": "x"}); code == http.StatusOK {
+	if code, _ := hostMove(t, h, key, run, map[string]string{"move": "back", "step": "land", "why": "x"}); code == http.StatusOK {
 		t.Fatal("back to a later step was accepted")
 	}
 	if n := len(commandsOf(t, d, hostclient.RunContainerCheckpointKind)); n != 2 {
@@ -102,7 +102,7 @@ func TestContainerRunMovesCheckpointAndEndRemoves(t *testing.T) {
 	}
 
 	// The run ends: its container is collected and removed.
-	if code, msg := moveAny(t, h, key, run, map[string]string{"move": "done", "summary": "landed"}); code != http.StatusOK {
+	if code, msg := hostMove(t, h, key, run, map[string]string{"move": "done", "summary": "landed"}); code != http.StatusOK {
 		t.Fatalf("done: %d %s", code, msg)
 	}
 	rm := commandsOf(t, d, hostclient.RunContainerRemoveKind)
