@@ -1243,6 +1243,9 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 	if len(c.Result) > 0 {
 		_ = json.Unmarshal(c.Result, &res)
 	}
+	if err := e.recordContainerTranscripts(ctx, c, res); err != nil { // container_runs.go
+		return err
+	}
 	if c.Kind == hostclient.RunContainerGateKind {
 		return e.gateCommandUpdated(ctx, c, res) // gates.go: no run waits on it as its pending command
 	}

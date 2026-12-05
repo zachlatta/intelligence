@@ -50,8 +50,12 @@ type HostConfig struct {
 	Heartbeat    time.Duration // the run credential's heartbeat and renewal check; default a minute
 	RenewBefore  time.Duration // renew a credential or gateway token this long before it ends; default an hour
 	StopGrace    time.Duration // SIGTERM to SIGKILL at removal; default 30 seconds
-	Logf         func(format string, args ...any)
-	Now          func() time.Time
+	// TranscriptDir is where the agents' session files are copied out of each run's container (at
+	// each checkpoint and before removal), for the host's agent session ingest: the host user's
+	// home, so they land among its own ~/.claude/projects and ~/.codex/sessions. "" copies none.
+	TranscriptDir string
+	Logf          func(format string, args ...any)
+	Now           func() time.Time
 }
 
 // CreateSpec is one run container to create (the run_container_create command).
@@ -95,6 +99,8 @@ type CheckpointResult struct {
 	Files        int    `json:"files"`
 	// Change is the run's change against its base when taken, for a V2 sign-off (Meta.Change).
 	Change *signoff.Diff `json:"change,omitempty"`
+	// Transcripts are the agents' session files copied out of the container with it.
+	Transcripts []TranscriptFile `json:"transcripts,omitempty"`
 }
 
 // RemoveResult says whether the last checkpoint was kept: removal goes on when it fails.
@@ -103,6 +109,8 @@ type RemoveResult struct {
 	Checkpoint *CheckpointResult `json:"checkpoint,omitempty"`
 	// CheckpointError is why the last checkpoint failed; the container was removed anyway.
 	CheckpointError string `json:"checkpointError,omitempty"`
+	// Transcripts are the agents' session files copied out of the container before it went.
+	Transcripts []TranscriptFile `json:"transcripts,omitempty"`
 }
 
 // state is a run's host-side record, in <run dir>/run.json (0600, never mounted).
@@ -610,7 +618,8 @@ func (m *Manager) Checkpoint(ctx context.Context, runID, reason string, step *in
 		return CheckpointResult{}, ErrSessionCheckpoint
 	}
 	if r.st.Repo == "" {
-		return CheckpointResult{}, nil // no checkout: nothing to keep
+		// No checkout: nothing to keep, but its agents' sessions.
+		return CheckpointResult{Transcripts: m.copyTranscripts(runID, r.dir)}, nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -623,7 +632,12 @@ func (m *Manager) Checkpoint(ctx context.Context, runID, reason string, step *in
 	if res.ExitCode != 0 {
 		return CheckpointResult{}, fmt.Errorf("the runner could not write a checkpoint (exit %d): %s", res.ExitCode, lastLines(res.Output, 20))
 	}
-	return m.uploadCheckpoint(ctx, r, out, reason, step)
+	cp, err := m.uploadCheckpoint(ctx, r, out, reason, step)
+	if err != nil {
+		return cp, err
+	}
+	cp.Transcripts = m.copyTranscripts(runID, r.dir)
+	return cp, nil
 }
 
 func (m *Manager) uploadCheckpoint(ctx context.Context, r *run, dir, reason string, step *int) (CheckpointResult, error) {
@@ -822,10 +836,12 @@ func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (Remov
 	if r == nil {
 		// Nothing recorded: still make sure no container or network of the run is left.
 		err := errors.Join(m.cfg.Engine.RemoveRun(ctx, runID), m.cfg.Network.Remove(ctx, runID))
+		var res RemoveResult
 		if dir, derr := m.runDir(runID); derr == nil {
+			res.Transcripts = m.copyTranscripts(runID, dir)
 			_ = os.RemoveAll(dir)
 		}
-		return RemoveResult{}, err
+		return res, err
 	}
 	res := RemoveResult{Container: r.st.Container}
 	report := func(phase, detail string) {
@@ -854,6 +870,8 @@ func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (Remov
 			res.Checkpoint = &cp
 		}
 	}
+	// The container's home goes with it: its agents' sessions are copied out first.
+	res.Transcripts = m.copyTranscripts(runID, r.dir)
 	m.teardown(ctx, r, "container_exit", true)
 	report(PhaseRemoved, res.CheckpointError)
 	return res, nil
@@ -954,6 +972,21 @@ func (m *Manager) Runs() []string {
 	out := make([]string, 0, len(m.runs))
 	for id := range m.runs {
 		out = append(out, id)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// SessionRuns lists the V2 Grimm session containers this host runs (by session id), whose agents
+// the host reports beside its own (hostclient.SessionContainers).
+func (m *Manager) SessionRuns() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []string
+	for id, r := range m.runs {
+		if r.st.Session { // set when the run is made, never changed
+			out = append(out, id)
+		}
 	}
 	slices.Sort(out)
 	return out
@@ -1083,4 +1116,18 @@ func (m *Manager) Close() {
 	for _, id := range m.Runs() {
 		m.detach(id)
 	}
+}
+
+// copyTranscripts copies the agents' session files out of the run's container home (in its work
+// directory, dir/work/home) to the host's transcript directory, and returns what it copied. A
+// failure is logged, never fatal: the move or removal goes on.
+func (m *Manager) copyTranscripts(runID, dir string) []TranscriptFile {
+	if m.cfg.TranscriptDir == "" {
+		return nil
+	}
+	files, err := CopyTranscripts(filepath.Join(dir, "work", "home"), m.cfg.TranscriptDir, runID)
+	if err != nil {
+		m.cfg.Logf("runner: run %s: copying its agents' transcripts: %v", runID, err)
+	}
+	return files
 }

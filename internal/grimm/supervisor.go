@@ -145,8 +145,10 @@ func (s *Service) Pass(ctx context.Context) ([]string, error) {
 }
 
 func (s *Service) passWithNextWake(ctx context.Context) ([]string, time.Duration, error) {
-	// The supervisor drives sessions through the host's Paseo daemon: V2 container sessions are not its.
-	rows, err := s.DB.Query(ctx, `SELECT id::text, host FROM grimm_sessions WHERE status = 'active' AND runtime = 'paseo' ORDER BY created_at`)
+	// The supervisor drives V1 sessions through their host's Paseo daemon, and, while the server has
+	// the container runtime on, placed V2 container sessions through their container's (container.go).
+	rows, err := s.DB.Query(ctx, `SELECT id::text, host FROM grimm_sessions WHERE status = 'active'
+		AND (runtime = 'paseo' OR (runtime = 'container' AND host <> '' AND $1)) ORDER BY created_at`, s.ContainerRuntime)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -208,6 +210,18 @@ func (c cmdState) failed() bool {
 	return c.status == hostclient.CommandFailed || c.status == hostclient.CommandExpired
 }
 
+// drives says whether the supervisor moves sess along: every V1 session, and a container session
+// while it is placed and the server has the container runtime on.
+func (s *Service) drives(sess Session) bool {
+	switch sess.Runtime {
+	case workflow.RuntimePaseo:
+		return true
+	case workflow.RuntimeContainer:
+		return s.ContainerRuntime && sess.Host != ""
+	}
+	return false
+}
+
 // Reconcile moves one session along, in one transaction under its lock.
 func (s *Service) Reconcile(ctx context.Context, id string) error {
 	_, err := s.reconcileWithNextWake(ctx, id)
@@ -219,7 +233,7 @@ func (s *Service) reconcileWithNextWake(ctx context.Context, id string) (time.Du
 	var due *duePush
 	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		sess, err := session(ctx, tx, 0, id)
-		if err != nil || sess.Status != "active" || sess.Runtime != workflow.RuntimePaseo {
+		if err != nil || sess.Status != "active" || !s.drives(sess) {
 			return err
 		}
 		changed := false
@@ -227,7 +241,11 @@ func (s *Service) reconcileWithNextWake(ctx context.Context, id string) (time.Du
 			changed = changed || ok
 			return err
 		}
-		if err := mark(s.reconcileWorkspace(ctx, tx, &sess)); err != nil {
+		reconcileWorkspace := s.reconcileWorkspace
+		if sess.inContainer() {
+			reconcileWorkspace = s.reconcileContainerWorkspace
+		}
+		if err := mark(reconcileWorkspace(ctx, tx, &sess)); err != nil {
 			return err
 		}
 		if err := mark(s.reconcileSandbox(ctx, tx, &sess)); err != nil {
@@ -310,7 +328,11 @@ func (s *Service) reconcileWorkspace(ctx context.Context, tx pgx.Tx, sess *Sessi
 		if _, err := tx.Exec(ctx, `UPDATE grimm_sessions SET workspace_id = $2 WHERE id = $1`, sess.ID, sess.WorkspaceID); err != nil {
 			return false, err
 		}
-		return true, event(ctx, tx, *sess, "intelligence", "workspace", "info", "The session's worktree is ready on "+sess.Host+" (branch "+sess.Branch+")", nil)
+		where := "on " + sess.Host
+		if sess.inContainer() {
+			where = "in its container on " + sess.Host
+		}
+		return true, event(ctx, tx, *sess, "intelligence", "workspace", "info", "The session's worktree is ready "+where+" (branch "+sess.Branch+")", nil)
 	case c.failed():
 		why := c.err
 		if why == "" {
@@ -483,7 +505,7 @@ func (s *Service) reconcileManagers(ctx context.Context, tx pgx.Tx, sess *Sessio
 				if _, err := tx.Exec(ctx, `UPDATE grimm_managers SET agent_id = $3 WHERE session_id = $1 AND epoch = $2`, sess.ID, m.epoch, c.result.AgentID); err != nil {
 					return false, err
 				}
-				if _, err := enqueue(ctx, tx, sess.Host, hostclient.ArchiveAgentKind, hostclient.AgentArgs{AgentID: c.result.AgentID}, commandTTL, s.now()); err != nil {
+				if _, err := s.agentCmd(ctx, tx, *sess, hostclient.ArchiveAgentKind, hostclient.AgentArgs{AgentID: c.result.AgentID}); err != nil {
 					return false, err
 				}
 				continue
@@ -618,7 +640,7 @@ func (s *Service) reconcileLiveManager(ctx context.Context, tx pgx.Tx, sess *Ses
 		}
 		// Manager is missing from a connected host's live agents (e.g., parked or closed in Paseo):
 		// try refresh_agent to resume the same Paseo agent and provider session before rebuilding.
-		cmd, err := enqueue(ctx, tx, sess.Host, hostclient.RefreshAgentKind, hostclient.AgentArgs{AgentID: m.AgentID}, commandTTL, s.now())
+		cmd, err := s.agentCmd(ctx, tx, *sess, hostclient.RefreshAgentKind, hostclient.AgentArgs{AgentID: m.AgentID})
 		if err != nil {
 			return false, err
 		}
@@ -870,9 +892,9 @@ func (s *Service) reconcileWorkerDeliveries(ctx context.Context, tx pgx.Tx, sess
 			if !hostConnected {
 				continue
 			}
-			c, err := enqueue(ctx, tx, sess.Host, hostclient.SendMessageKind, hostclient.AgentArgs{
+			c, err := s.agentCmd(ctx, tx, sess, hostclient.SendMessageKind, hostclient.AgentArgs{
 				AgentID: m.agentID, Text: m.text, Behavior: hostclient.Steer,
-			}, commandTTL, s.now())
+			})
 			if err != nil {
 				return false, err
 			}
@@ -965,7 +987,7 @@ func (s *Service) reconcileWorker(ctx context.Context, tx pgx.Tx, sess Session, 
 		switch {
 		case c.status == hostclient.CommandSucceeded && c.result.AgentID != "":
 			if w.status == "archived" { // archived while it started: do not strand it
-				if _, err := enqueue(ctx, tx, sess.Host, hostclient.ArchiveAgentKind, hostclient.AgentArgs{AgentID: c.result.AgentID}, commandTTL, s.now()); err != nil {
+				if _, err := s.agentCmd(ctx, tx, sess, hostclient.ArchiveAgentKind, hostclient.AgentArgs{AgentID: c.result.AgentID}); err != nil {
 					return false, err
 				}
 				return true, set(`agent_id = $3`, c.result.AgentID)
@@ -1083,7 +1105,7 @@ func (s *Service) reconcileWorker(ctx context.Context, tx pgx.Tx, sess Session, 
 		}
 		// Missing from a connected host (e.g., parked/closed in Paseo after restart): try
 		// refresh_agent first to resume the same Paseo agent before marking it gone.
-		cmd, err := enqueue(ctx, tx, sess.Host, hostclient.RefreshAgentKind, hostclient.AgentArgs{AgentID: w.agentID}, commandTTL, s.now())
+		cmd, err := s.agentCmd(ctx, tx, sess, hostclient.RefreshAgentKind, hostclient.AgentArgs{AgentID: w.agentID})
 		if err != nil {
 			return false, err
 		}
@@ -1104,7 +1126,7 @@ func (s *Service) reconcileWorker(ctx context.Context, tx pgx.Tx, sess Session, 
 			return false, err
 		}
 		if w.agentID != "" {
-			if _, err := enqueue(ctx, tx, sess.Host, hostclient.ArchiveAgentKind, hostclient.AgentArgs{AgentID: w.agentID}, commandTTL, s.now()); err != nil {
+			if _, err := s.agentCmd(ctx, tx, sess, hostclient.ArchiveAgentKind, hostclient.AgentArgs{AgentID: w.agentID}); err != nil {
 				return false, err
 			}
 		}
@@ -1420,7 +1442,7 @@ func (s *Service) flushManagerUpdates(ctx context.Context, tx pgx.Tx, sess Sessi
 		return false, 0, err
 	}
 	text := updateTextWithSections(details, folded, unanswered)
-	c, err := enqueue(ctx, tx, sess.Host, hostclient.SendMessageKind, hostclient.AgentArgs{AgentID: m.AgentID, Text: text, Behavior: hostclient.Steer}, commandTTL, s.now())
+	c, err := s.agentCmd(ctx, tx, sess, hostclient.SendMessageKind, hostclient.AgentArgs{AgentID: m.AgentID, Text: text, Behavior: hostclient.Steer})
 	if err != nil {
 		return false, 0, err
 	}

@@ -27,6 +27,9 @@ type hostRunner struct {
 	Binary       string       // HOST_RUNNER_BINARY: the intelligence binary containers mount; default this one
 	GitName      string       // HOST_RUNNER_GIT_NAME
 	GitEmail     string       // HOST_RUNNER_GIT_EMAIL
+	// TranscriptDir is HOST_RUNNER_TRANSCRIPTS_DIR: where the agents' session files are copied out of
+	// run containers, for the host's agent session ingest; default HOME, off for none.
+	TranscriptDir string
 }
 
 // hostRunnerConfig reads HOST_RUNNER and its variables: nil when it is off (the default).
@@ -34,7 +37,7 @@ func hostRunnerConfig(getenv func(string) string, executable func() (string, err
 	switch v := getenv("HOST_RUNNER"); v {
 	case "", "off":
 		for _, k := range []string{"HOST_RUNNER_STATE_DIR", "HOST_RUNNER_GATEWAY_URL", "HOST_RUNNER_GATEWAY_PROXY", "HOST_RUNNER_GATEWAY_ADDRS",
-			"HOST_RUNNER_NFT", "HOST_RUNNER_BINARY"} {
+			"HOST_RUNNER_NFT", "HOST_RUNNER_BINARY", "HOST_RUNNER_TRANSCRIPTS_DIR"} {
 			if getenv(k) != "" {
 				return nil, fmt.Errorf("%s is set but HOST_RUNNER is not on", k)
 			}
@@ -55,6 +58,16 @@ func hostRunnerConfig(getenv func(string) string, executable func() (string, err
 	}
 	if !filepath.IsAbs(r.StateDir) {
 		return nil, fmt.Errorf("HOST_RUNNER_STATE_DIR %q: want an absolute path", r.StateDir)
+	}
+	switch v := strings.TrimSpace(getenv("HOST_RUNNER_TRANSCRIPTS_DIR")); v {
+	case "off":
+	case "":
+		r.TranscriptDir = getenv("HOME")
+	default:
+		if !filepath.IsAbs(v) {
+			return nil, fmt.Errorf("HOST_RUNNER_TRANSCRIPTS_DIR %q: want an absolute path, or off", v)
+		}
+		r.TranscriptDir = v
 	}
 	raw := strings.TrimSpace(getenv("HOST_RUNNER_GATEWAY_URL"))
 	u, err := url.Parse(raw)
@@ -125,7 +138,7 @@ func runCheckpointsConfig(getenv func(string) string) (*devbox.ObjectStore, erro
 // runnerManagerConfig is the host's runner.HostConfig, less what needs the running client.
 func (r *hostRunner) managerConfig() runner.HostConfig {
 	return runner.HostConfig{StateDir: r.StateDir, Policy: r.Policy, Binary: r.Binary, GatewayURL: r.GatewayURL,
-		GatewayProxy: r.GatewayProxy, GitName: r.GitName, GitEmail: r.GitEmail, Engine: runner.Docker{},
+		GatewayProxy: r.GatewayProxy, GitName: r.GitName, GitEmail: r.GitEmail, TranscriptDir: r.TranscriptDir, Engine: runner.Docker{},
 		Network: &netfw.Manager{NFT: r.NFT}}
 }
 

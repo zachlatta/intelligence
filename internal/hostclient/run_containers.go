@@ -290,7 +290,7 @@ const RunContainerArg = "runContainer"
 // runContainerKinds are the agent commands a V2 run sends into its container.
 var runContainerKinds = map[string]bool{
 	CreateWorkspaceKind: true, ArchiveWorkspaceKind: true, CreateAgentKind: true, ArchiveAgentKind: true,
-	SendMessageKind: true, CancelAgentKind: true, RenameAgentKind: true,
+	SendMessageKind: true, CancelAgentKind: true, RenameAgentKind: true, RefreshAgentKind: true, WatchAgentKind: true,
 }
 
 // splitRunContainer takes runContainer out of args: the run (or "") and the arguments without it.
@@ -377,6 +377,25 @@ func (w *Watcher) executeInRunContainer(ctx context.Context, cmd Command, run st
 			return r, c.CancelAgent(ctx, a.AgentID)
 		case RenameAgentKind:
 			return r, c.RenameAgent(ctx, a.AgentID, a.Title)
+		case RefreshAgentKind:
+			// As on the host's own daemon: resume a parked agent, or say it is gone.
+			ag, err := c.InspectAgent(ctx, a.AgentID)
+			if err != nil {
+				r.AgentGone = strings.Contains(err.Error(), "Agent not found:")
+				return r, err
+			}
+			if ag == nil {
+				r.AgentGone = true
+				return r, fmt.Errorf("Agent not found: %s", a.AgentID)
+			}
+			r.WorkspaceID = ag.WorkspaceID
+			if err := c.RefreshAgent(ctx, a.AgentID); err != nil {
+				r.AgentGone = strings.Contains(err.Error(), "Agent not found:")
+				return r, err
+			}
+			return r, nil
+		case WatchAgentKind:
+			return r, c.SetAgentLabels(ctx, a.AgentID, map[string]string{LiveLabel: a.Live})
 		case SendMessageKind:
 			behavior := paseo.Steer
 			if a.Behavior == Interrupt {

@@ -234,12 +234,12 @@ func (s *Service) hire(ctx context.Context, tx pgx.Tx, sess Session, h Hire, act
 		parentName = par.Name
 	}
 	spot := Spot{Name: name, Role: role, Task: task, Parent: parentName, Budget: h.Budget, Depth: depth}
-	cmd, err := enqueue(ctx, tx, sess.Host, hostclient.CreateAgentKind, hostclient.CreateAgentArgs{
+	cmd, err := s.agentCmd(ctx, tx, sess, hostclient.CreateAgentKind, hostclient.CreateAgentArgs{
 		WorkspaceID: sess.WorkspaceID, Provider: c.Provider, Model: c.Model, Thinking: c.Thinking, ServiceTier: tier, Mode: c.Mode(),
 		Title: fmt.Sprintf("Grimm/%s (%s)", name, role), Prompt: workerTreePrompt(sess, spot, peers, texts),
 		Labels: map[string]string{SessionLabel: sess.ID, RoleLabel: role, NameLabel: name, LiveLabel: hostclient.LiveSteady},
-		Login:  c.Login, // the balancer's pick: on a broker host, its own RAM credentials
-	}, commandTTL, s.now())
+		Login:  agentLogin(sess, c), // the balancer's pick: on a broker host, its own RAM credentials
+	})
 	if err != nil {
 		return Worker{}, Candidate{}, err
 	}
@@ -328,7 +328,7 @@ func (s *Service) tell(ctx context.Context, tx pgx.Tx, sess Session, w Worker, t
 		}
 		text = b.String() + "\n" + text
 	}
-	c, err := enqueue(ctx, tx, sess.Host, hostclient.SendMessageKind, hostclient.AgentArgs{AgentID: w.AgentID, Text: text, Behavior: hostclient.Steer}, commandTTL, s.now())
+	c, err := s.agentCmd(ctx, tx, sess, hostclient.SendMessageKind, hostclient.AgentArgs{AgentID: w.AgentID, Text: text, Behavior: hostclient.Steer})
 	if err != nil {
 		return "", err
 	}
@@ -392,7 +392,7 @@ func (s *Service) stopTree(ctx context.Context, tx pgx.Tx, sess Session, actor, 
 	if w.AgentID == "" || w.Status == "archived" {
 		return "", conflict("%s is not running", w.Name)
 	}
-	if _, err := enqueue(ctx, tx, sess.Host, hostclient.CancelAgentKind, hostclient.AgentArgs{AgentID: w.AgentID}, commandTTL, s.now()); err != nil {
+	if _, err := s.agentCmd(ctx, tx, sess, hostclient.CancelAgentKind, hostclient.AgentArgs{AgentID: w.AgentID}); err != nil {
 		return "", err
 	}
 	stopped := []string{w.Name}
@@ -405,7 +405,7 @@ func (s *Service) stopTree(ctx context.Context, tx pgx.Tx, sess Session, actor, 
 			if n.AgentID == "" || (n.Status != "running" && n.Status != "starting") {
 				continue
 			}
-			if _, err := enqueue(ctx, tx, sess.Host, hostclient.CancelAgentKind, hostclient.AgentArgs{AgentID: n.AgentID}, commandTTL, s.now()); err != nil {
+			if _, err := s.agentCmd(ctx, tx, sess, hostclient.CancelAgentKind, hostclient.AgentArgs{AgentID: n.AgentID}); err != nil {
 				return "", err
 			}
 			stopped = append(stopped, n.Name)
@@ -471,11 +471,11 @@ func (s *Service) archiveTree(ctx context.Context, tx pgx.Tx, sess Session, root
 	for _, x := range list {
 		if x.agent != "" {
 			if x.cancel {
-				if _, err := enqueue(ctx, tx, sess.Host, hostclient.CancelAgentKind, hostclient.AgentArgs{AgentID: x.agent}, commandTTL, s.now()); err != nil {
+				if _, err := s.agentCmd(ctx, tx, sess, hostclient.CancelAgentKind, hostclient.AgentArgs{AgentID: x.agent}); err != nil {
 					return nil, err
 				}
 			}
-			if _, err := enqueue(ctx, tx, sess.Host, hostclient.ArchiveAgentKind, hostclient.AgentArgs{AgentID: x.agent}, commandTTL, s.now()); err != nil {
+			if _, err := s.agentCmd(ctx, tx, sess, hostclient.ArchiveAgentKind, hostclient.AgentArgs{AgentID: x.agent}); err != nil {
 				return nil, err
 			}
 		}
@@ -592,7 +592,7 @@ func (s *Service) addDirective(ctx context.Context, tx pgx.Tx, sess Session, by,
 		if b.Len() == 0 {
 			continue
 		}
-		if _, err := enqueue(ctx, tx, sess.Host, hostclient.SendMessageKind, hostclient.AgentArgs{AgentID: w.AgentID, Text: b.String(), Behavior: hostclient.Steer}, commandTTL, s.now()); err != nil {
+		if _, err := s.agentCmd(ctx, tx, sess, hostclient.SendMessageKind, hostclient.AgentArgs{AgentID: w.AgentID, Text: b.String(), Behavior: hostclient.Steer}); err != nil {
 			return 0, nil, err
 		}
 		for _, d := range pending {

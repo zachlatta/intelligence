@@ -1,7 +1,8 @@
 // Package grimm runs Grimm sessions: one manager agent (Claude Opus 5.5 by default, selectable
 // per session) is the main thread, and it hires named workers on the account's plans, which talk
-// to each other and to it on a shared bus. Every agent is a Paseo agent on the session's host,
-// started and steered through the host command queue (fleet.EnqueueTx), so nothing here holds a
+// to each other and to it on a shared bus. Every agent is a Paseo agent on the session's host (in
+// a V2 container session, of its container's Paseo daemon there: container.go), started and
+// steered through the host command queue (fleet.EnqueueTx), so nothing here holds a
 // process or a login. All state is in the grimm_* tables (readable with read-only SQL); the
 // Supervisor moves sessions along as hosts report, and survives a restart because it keeps nothing
 // in memory.
@@ -190,6 +191,42 @@ type Session struct {
 
 func (s Session) sandboxReady() bool {
 	return !s.Sandbox || s.SandboxStatus == "running"
+}
+
+// inContainer says whether the session runs on the V2 container runtime: its manager and workers
+// are agents of its container's own Paseo daemon, not of its host's.
+func (s Session) inContainer() bool { return s.Runtime == workflow.RuntimeContainer }
+
+// agentCmd queues an agent command of sess on its host (commandTTL).
+func (s *Service) agentCmd(ctx context.Context, tx pgx.Tx, sess Session, kind string, args any) (fleet.Command, error) {
+	return s.agentCmdOn(ctx, tx, sess, sess.Host, kind, args, commandTTL)
+}
+
+// agentCmdOn queues an agent command of sess on host. A container session's goes to its own host
+// and names its container (hostclient.RunContainerArg), so the host runs it in the container's
+// Paseo daemon. While a container session has no host (its host was lost and it waits to be
+// placed again), its agents went with its container: stopping one has nothing to do, and anything
+// else is refused until it is placed again.
+func (s *Service) agentCmdOn(ctx context.Context, tx pgx.Tx, sess Session, host, kind string, args any, ttl time.Duration) (fleet.Command, error) {
+	if !sess.inContainer() {
+		return enqueue(ctx, tx, host, kind, args, ttl, s.now())
+	}
+	if sess.Host == "" {
+		switch kind {
+		case hostclient.ArchiveAgentKind, hostclient.CancelAgentKind, hostclient.WatchAgentKind:
+			return fleet.Command{}, nil
+		}
+		return fleet.Command{}, conflict("the session's container is being placed again on a host: try again in a minute")
+	}
+	b, err := json.Marshal(args)
+	if err != nil {
+		return fleet.Command{}, err
+	}
+	raw, err := hostclient.WithRunContainer(b, sess.ID)
+	if err != nil {
+		return fleet.Command{}, err
+	}
+	return enqueue(ctx, tx, sess.Host, kind, json.RawMessage(raw), ttl, s.now())
 }
 
 func lockSession(ctx context.Context, tx pgx.Tx, id string) error {
