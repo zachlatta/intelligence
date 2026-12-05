@@ -360,7 +360,8 @@ func (s *TranscriptSync) Sync(ctx context.Context, agents []Agent) error {
 		}
 		// Never ask Paseo to read a timeline whose cwd no longer exists (e.g. deleted worktree):
 		// spawning providers like agy in a missing cwd triggers ENOENT and sticks the provider in error.
-		if s.DirExists != nil && a.Cwd != "" && !s.DirExists(a.Cwd) {
+		// A container agent's cwd is in its container, not on this host.
+		if s.DirExists != nil && a.Cwd != "" && a.Container == "" && !s.DirExists(a.Cwd) {
 			continue
 		}
 		if t, ok := s.synced[a.ID]; ok && t.Equal(a.UpdatedAt) && a.Status != "running" && s.syncedStatus[a.ID] == a.Status && !s.streamDirty[a.ID] {

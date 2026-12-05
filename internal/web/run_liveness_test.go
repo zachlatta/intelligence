@@ -186,14 +186,15 @@ func TestContainerWatchdogUsesGatewayAndCPULiveness(t *testing.T) {
 		stallAt   int // the minute it stalls; 0 for never within 40
 		liveness  string
 		errorText string
+		continued int // continuations sent to the container's orchestrator
 	}{
-		{"cpu-busy silent run", cpu(30_000_000), 0, "working_silently", ""},
-		{"idle run", cpu(100_000), 13, "idle", "no gateway call"},
-		{"long stream", both(cpu(1000), stream), 0, "streaming", ""},
-		{"gateway calls", both(cpu(1000), calls), 0, "calling", ""},
-		{"dead container", func(t *testing.T, l *livenessRun, i int) { l.sample(t, 0, false, http.StatusOK) }, 13, "container_down", "not running"},
-		{"no samples", func(*testing.T, *livenessRun, int) {}, 0, "no_signal", ""},
-		{"gateway down", gatewayDown, 0, "gateway_down", ""},
+		{"cpu-busy silent run", cpu(30_000_000), 0, "working_silently", "", 0},
+		{"idle run", cpu(100_000), 13, "idle", "no gateway call", 2},
+		{"long stream", both(cpu(1000), stream), 0, "streaming", "", 0},
+		{"gateway calls", both(cpu(1000), calls), 0, "calling", "", 1}, // its first call comes at minute 5: one nudge before it
+		{"dead container", func(t *testing.T, l *livenessRun, i int) { l.sample(t, 0, false, http.StatusOK) }, 13, "container_down", "not running", 0},
+		{"no samples", func(*testing.T, *livenessRun, int) {}, 0, "no_signal", "", 0},
+		{"gateway down", gatewayDown, 0, "gateway_down", "", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := f.d.Owner.Exec(t.Context(), `DELETE FROM gateway_heartbeats`); err != nil {
@@ -216,6 +217,17 @@ func TestContainerWatchdogUsesGatewayAndCPULiveness(t *testing.T) {
 			status, liveness, errText, _ := l.state(t)
 			if stalledAt != tc.stallAt || liveness != tc.liveness || !strings.Contains(errText, tc.errorText) {
 				t.Fatalf("stalled at minute %d (want %d), status %s, liveness %q (want %q), error %q", stalledAt, tc.stallAt, status, liveness, tc.liveness, errText)
+			}
+			// Each continuation is a message to the orchestrator in the run's own container.
+			var continuations, messages int
+			if err := f.d.Owner.QueryRow(t.Context(), `SELECT
+				(SELECT count(*) FROM workflow_run_continuations WHERE run_id = $1),
+				(SELECT count(*) FROM commands WHERE kind = 'send_message' AND args->>'runContainer' = $1::text AND args->>'agentId' = 'orch-c')`,
+				l.id).Scan(&continuations, &messages); err != nil {
+				t.Fatal(err)
+			}
+			if continuations != tc.continued || messages != tc.continued {
+				t.Fatalf("continuations %d, messages to the container's orchestrator %d, want %d", continuations, messages, tc.continued)
 			}
 			if tc.stallAt != 0 {
 				var events int

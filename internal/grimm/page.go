@@ -107,7 +107,7 @@ func (s *Service) WatchWorker(ctx context.Context, account int64, id, name strin
 		if live {
 			mode = hostclient.LiveFast
 		}
-		_, err = enqueue(ctx, tx, w.Host, hostclient.WatchAgentKind, hostclient.AgentArgs{AgentID: w.AgentID, Live: mode}, time.Minute, s.now())
+		_, err = s.agentCmdOn(ctx, tx, sess, w.Host, hostclient.WatchAgentKind, hostclient.AgentArgs{AgentID: w.AgentID, Live: mode}, time.Minute)
 		return err
 	})
 }

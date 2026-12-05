@@ -531,7 +531,9 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 		return executeRunContainer(ctx, w.RunContainers, parsed)
 	}
 	if run, _, _ := splitRunContainer(cmd.Kind, cmd.Args); run != "" {
-		return w.executeInRunContainer(ctx, cmd, run, parsed)
+		res, err := w.executeInRunContainer(ctx, cmd, run, parsed)
+		w.RefreshContainerAgents(ctx) // a session's new or changed agent is reported at once
+		return res, err
 	}
 	if a, ok := parsed.(SandboxCreateArgs); ok {
 		if w.Sandbox == nil {

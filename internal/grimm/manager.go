@@ -137,6 +137,9 @@ func (s *Service) sendToManagerWithOrigin(ctx context.Context, tx pgx.Tx, sess S
 // there is none and the session's worktree is ready. When immediate is false (supervisor pass),
 // repeated manager start failures back off exponentially so a broken provider cannot cause a retry storm.
 func (s *Service) deliverHuman(ctx context.Context, tx pgx.Tx, sess Session, immediate bool) error {
+	if sess.inContainer() && sess.Host == "" {
+		return nil // its container waits to be placed (again): the messages wait for it
+	}
 	rows, err := tx.Query(ctx, `SELECT id, body FROM grimm_messages WHERE session_id = $1 AND kind = 'human' AND delivered_at IS NULL ORDER BY id`, sess.ID)
 	if err != nil {
 		return err
@@ -161,7 +164,7 @@ func (s *Service) deliverHuman(ctx context.Context, tx pgx.Tx, sess Session, imm
 	}
 	if ok && m.Status == "live" && m.AgentID != "" {
 		for _, p := range pending {
-			c, err := enqueue(ctx, tx, sess.Host, hostclient.SendMessageKind, hostclient.AgentArgs{AgentID: m.AgentID, Text: p.body, Behavior: hostclient.Steer}, commandTTL, s.now())
+			c, err := s.agentCmd(ctx, tx, sess, hostclient.SendMessageKind, hostclient.AgentArgs{AgentID: m.AgentID, Text: p.body, Behavior: hostclient.Steer})
 			if err != nil {
 				return s.undeliverable(ctx, tx, sess, p.id, err)
 			}
@@ -401,12 +404,12 @@ func (s *Service) startManagerWithContext(ctx context.Context, tx pgx.Tx, sess S
 	if c.Provider == "codex" {
 		tier = sess.ManagerServiceTier
 	}
-	cmd, err := enqueue(ctx, tx, sess.Host, hostclient.CreateAgentKind, hostclient.CreateAgentArgs{
+	cmd, err := s.agentCmd(ctx, tx, sess, hostclient.CreateAgentKind, hostclient.CreateAgentArgs{
 		WorkspaceID: sess.WorkspaceID, Provider: c.Provider, Model: c.Model, Thinking: c.Thinking, ServiceTier: tier, Mode: c.Mode(),
 		Title: "Grimm manager", Prompt: managerPromptWithContext(sess, texts, first, rebuilt),
 		Labels: map[string]string{SessionLabel: sess.ID, RoleLabel: "manager", NameLabel: ManagerName, LiveLabel: hostclient.LiveFast},
-		Login:  c.Login, // the balancer's pick: on a broker host, its own RAM credentials
-	}, commandTTL, s.now())
+		Login:  agentLogin(sess, c), // the balancer's pick: on a broker host, its own RAM credentials
+	})
 	if err != nil {
 		return "", err
 	}
@@ -484,7 +487,7 @@ func (s *Service) interrupt(ctx context.Context, tx pgx.Tx, sess Session) error 
 	if !ok || m.Status != "live" || m.AgentID == "" {
 		return conflict("Grimm is not running")
 	}
-	if _, err := enqueue(ctx, tx, sess.Host, hostclient.CancelAgentKind, hostclient.AgentArgs{AgentID: m.AgentID}, commandTTL, s.now()); err != nil {
+	if _, err := s.agentCmd(ctx, tx, sess, hostclient.CancelAgentKind, hostclient.AgentArgs{AgentID: m.AgentID}); err != nil {
 		return err
 	}
 	if _, err := threadRow(ctx, tx, sess, "notice", "intelligence", "Interrupted Grimm's turn.", nil); err != nil {
@@ -532,11 +535,11 @@ func (s *Service) endManager(ctx context.Context, tx pgx.Tx, sess Session, stopF
 	}
 	if m.AgentID != "" {
 		if stopFirst {
-			if _, err := enqueue(ctx, tx, sess.Host, hostclient.CancelAgentKind, hostclient.AgentArgs{AgentID: m.AgentID}, commandTTL, s.now()); err != nil {
+			if _, err := s.agentCmd(ctx, tx, sess, hostclient.CancelAgentKind, hostclient.AgentArgs{AgentID: m.AgentID}); err != nil {
 				return err
 			}
 		}
-		if _, err := enqueue(ctx, tx, sess.Host, hostclient.ArchiveAgentKind, hostclient.AgentArgs{AgentID: m.AgentID}, commandTTL, s.now()); err != nil {
+		if _, err := s.agentCmd(ctx, tx, sess, hostclient.ArchiveAgentKind, hostclient.AgentArgs{AgentID: m.AgentID}); err != nil {
 			return err
 		}
 	}

@@ -114,6 +114,9 @@ type Agent struct {
 	CreatedAt         time.Time `json:"createdAt,omitzero"`
 	UpdatedAt         time.Time `json:"updatedAt,omitzero"`
 	LastUserMessageAt time.Time `json:"lastUserMessageAt,omitzero"`
+	// Container is the run container (a V2 Grimm session's, by the session's id) whose own Paseo
+	// daemon the agent is in; "" for an agent of the host's daemon.
+	Container string `json:"container,omitempty"`
 	// Live is the agent's LiveLabel ("" for none): the daemon pushes its timeline, and the host
 	// copies it as each push arrives. Not reported: the server knows its own agents.
 	Live string `json:"-"`

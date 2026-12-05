@@ -971,14 +971,26 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   which checks each object's size). `.../checkpoints/latest` gives the newest complete one with
   presigned GETs. They are never pushed to origin.
 - **Remove.** With `collect`, a last checkpoint (if it fails the removal goes on and says why), then
-  `docker stop` (30 s), the container's removal, the credential's revocation, the network and the
-  run's directory.
+  the agents' transcripts (below), `docker stop` (30 s), the container's removal, the credential's
+  revocation, the network and the run's directory.
+- **Agent transcripts.** The run's agents write their CLI sessions in the container's `HOME`
+  (`/work/home`: Claude Code's `.claude/projects`, Codex's `.codex/sessions`), which goes with the
+  container. After each checkpoint and before removal the host copies them
+  (`runner.CopyTranscripts`) into its own session directories, `HOST_RUNNER_TRANSCRIPTS_DIR` (the
+  host user's home by default), as `.claude/projects/intelligence-run-<run>-<project>/...` and
+  `.codex/sessions/intelligence-run-<run>/...`, where the host's agent session ingest (PDW) reads
+  them with every other agent's. It reads the home through an `os.Root` and copies only regular
+  `.jsonl` files (at most 256 MiB each, 1 GiB a copy), so a symlink left in the container cannot take
+  a host file out. Each copy is in the command's result (`transcripts`: provider, session id, path,
+  bytes, sha256), and the server keeps it in `run_agent_transcripts`, the run's audit trail of its
+  agents' sessions: which, where on which host, how large, and which command copied each last. A
+  copy that fails is logged; the move or removal goes on.
 - **State.** `run_containers` (each run's current container: host, container, generation, image,
   phase, head, the checkpoint it restored), `run_container_events` (every phase reported, `POST
-  /api/v2/runs/{id}/container`, refused from an older generation) and `run_artifacts` (each
-  checkpoint file's object key, size, sha256, head, branch, base and expiry, 14 days). A host
-  client that restarts picks its running run containers up again from `run.json` in each run's
-  directory.
+  /api/v2/runs/{id}/container`, refused from an older generation), `run_artifacts` (each
+  checkpoint file's object key, size, sha256, head, branch, base and expiry, 14 days) and
+  `run_agent_transcripts` (above). A host client that restarts picks its running run containers up
+  again from `run.json` in each run's directory.
 
 ### Run container liveness (V2)
 
@@ -1016,9 +1028,23 @@ without a word is working; one that makes no call and burns no CPU is idle.
   transition in `idle_observation`, as in V1), and twelve minutes on, the existing schedule's stall,
   the run becomes **Stalled** with a `stalled` event saying which. Any other state, or an open
   model-quota wait, closes the window. So a run is stalled only after ten minutes without a call
-  and twelve more without a call, a stream or 2% of a CPU. The watchdog sends no continuation: the
-  server cannot yet reach a container's orchestrator, and Resume refuses container runs. V1 runs
-  are untouched, and V1's watchdog still skips container runs.
+  and twelve more without a call, a stream or 2% of a CPU.
+- **Continuation.** An `idle` run's orchestrator is asked to continue on V1's schedule: two
+  minutes into the idle window, and again ten minutes in, two in all for a step's transition
+  (`workflow_run_continuations`, a `continuation` event). The message is a `send_message` with
+  `runContainer`, so the host delivers it to the orchestrator in the container's own Paseo daemon,
+  as it does moves' replies and Zach's input. A continuation that wakes the run makes a gateway call,
+  which closes the window; a run still idle twelve minutes in stalls. A `container_down` run cannot
+  be asked: it stalls twelve minutes in.
+- **Resume.** Resume of a stalled container run (`POST /api/workflow-runs/{id}/resume`, the run
+  page's Resume) reads its liveness now. `idle`: the orchestrator in the container is asked to
+  continue, as Resume does for V1. `calling`, `streaming` or `working_silently`: the run is working
+  again, so it is running with no message. `container_down` or `no_container`: the run goes back
+  to its pool (its `run_placements` row is queued again, as the scheduler does for a lost host's
+  runs); the scheduler places it, its next container generation restores the last checkpoint (or
+  keeps the host's surviving checkout), and a new orchestrator goes on from the current step. Any
+  other state (starting, stopping, gateway down, no signal), a command in flight or a run with no
+  placement is refused (409). V1 runs are untouched, and V1's watchdog still skips container runs.
 
 ### Hosts that come and go
 
@@ -1774,9 +1800,10 @@ host that is away keeps its runs.
 A Grimm session can run on the V2 container runtime (`grimm_sessions.runtime = 'container'`)
 instead of a host's Paseo daemon, only when the server has `GRIMM_CONTAINER_RUNTIME=on`. Off (the
 default), `POST /api/grimm/sessions` with `"runtime": "container"` answers 400 (container runtime
-not enabled yet) and every session is V1 (`paseo`), untouched: the supervisor, sandbox removal and
-workflow-run links read only `runtime = 'paseo'` sessions. Container sessions made while it was on
-are not placed while it is off: they wait in their pool until it is on again.
+not enabled yet) and every session is V1 (`paseo`), untouched: the supervisor drives only
+`runtime = 'paseo'` sessions, and sandbox removal and workflow-run links read only those whether it
+is on or off. Container sessions made while it was on are not placed, nor driven, while it is off:
+they wait until it is on again.
 
 - **Create.** `POST /api/grimm/sessions {"runtime": "container", "repo":
   "https://github.com/<owner>/<repo>", "pool", "host", "base", "title", ...}`. The repository is its
@@ -1795,27 +1822,50 @@ are not placed while it is off: they wait in their pool until it is on again.
   then one more each time it is placed again), and `grimm.Service.LaunchContainer` queues a
   `run_container_create` with `session: true` for that host: the session's id as `runId`, the newest
   `runtime_images.image_ref`, the session's repository, its branch `grimm/<id8>` and base, the
-  booked CPUs and memory, and the manager's provider for the gateway token. With no published
-  runtime image the launch fails, the placement rolls back and the session waits. A
-  `container_placed` event says where.
+  booked CPUs and memory, and the providers its gateway token may call (the manager's, and every
+  unattended provider workers may be hired on that is not disabled). With no published runtime
+  image the launch fails, the placement rolls back and the session waits. A `container_placed`
+  event says where.
 - **The container.** The host runs it as a run container keyed by the session's id (Run
   containers (V2), above), with these differences: its run credential is the session's (`POST
   /api/v2/grimm/sessions/{id}/credentials`, `run_credentials.grimm_session_id`), it reports its
   phases to `POST /api/v2/grimm/sessions/{id}/container` (`grimm_session_containers`,
   `grimm_session_container_events`; only from the host it is placed on, never an older
   generation), it keeps no checkpoints (nothing is restored, `run_container_checkpoint` is refused,
-  removal collects nothing), and its agent socket forwards only `/v2/git-credential`, never a
-  workflow run's routes.
+  removal collects nothing), and its agent socket forwards only `/v2/git-credential` and `POST
+  /api/grimm/agent` (the `intelligence grimm` calls of its manager and workers), never a workflow
+  run's routes. The socket adds the host key and names the session in
+  `X-Intelligence-Sandbox-Session`, as a sandbox's socket does (Sandboxed sessions (Docker),
+  below), so the server serves only that session's own agents.
+- **Manager and workers.** The supervisor drives a placed container session as it drives a V1 one
+  (`internal/grimm/container.go`), in the container's own Paseo daemon, which the host reaches over
+  the session's socket (`runner.Manager.Paseo`). Once the host reports the current generation's
+  container ready (its `run_container_create` succeeded), the supervisor makes the session's
+  workspace there, at its checkout (`/work/<repo>`, not a host worktree), and starts the manager in
+  it; human messages wait until then. Every agent command of the session (the manager's and
+  workers' `create_agent`, `send_message`, `cancel_agent`, `archive_agent`, `refresh_agent` and
+  `watch_agent`) carries `runContainer` (the session's id), so the host runs it in that daemon,
+  with no login lease (the container's agents use its gateway's logins). The manager hires workers
+  with `intelligence grimm ctl` through the socket, and they start beside it. The host reads the
+  agents of its session containers' daemons every 2 seconds and after each command it runs there,
+  and reports them with its own (`agents`, each naming its container), and copies their
+  transcripts from the container's daemon, so the supervisor follows their status, turns and
+  replies (the bus, wakeups, results, resume) as for V1. The worktree diff and workspace renames
+  are not offered: the checkout is in the container.
 - **A lost host.** A session whose host is lost (as for runs, above) has its run credentials
   revoked (`host_lost`), a `lost` decision, and waits again ahead of the others; it is placed again
-  on the next generation however many hosts it loses: a conversation does not fail.
+  on the next generation however many hosts it loses: a conversation does not fail. Meanwhile its
+  messages wait. Placed again, its old workspace, manager and workers are gone with the old
+  container: they end on record (workers `archived`, reason `gone`), a notice says so, and the next
+  manager starts in the new container with the session's context rebuilt (thread, roster, bus).
+  A container that fails to start sets `workspace_error` and a notice says why.
 - **End.** Ending the session (`POST /api/grimm/sessions/{id}/archive`) queues a
   `run_container_remove` for its host and archives it, which frees its room and revokes its run
-  credentials.
+  credentials; its manager and workers end on record (removing the container stops them).
 
-Not yet: the supervisor does not yet start the session's manager and workers in the container's
-Paseo daemon (the host reaches it over the session's socket, `runner.Manager.Paseo`), so a
-container session's messages wait; and its workers share its one container.
+Not yet: a container session's workers share its one container; its linked workflow runs are not
+followed (`grimm_workflow_runs` reads only V1 sessions); and a container that fails to start is not
+placed again on its own.
 
 ### V2 workflow runs
 
@@ -1898,9 +1948,8 @@ or `back`):
 - **SQL.** `signoff_reviews` keeps each decision (`pending`, `auto`, `human`, or `stale` when the
   run moved first), its reasons and the changed files classified.
 
-Not yet: post-land verification (T3.5); a run's agents' transcripts are not copied from its container; a
-mapped project; the reviewer is deterministic, not a model; a parked run's container is not
-hibernated.
+Not yet: post-land verification (T3.5); a mapped project; the reviewer is deterministic, not a
+model; a parked run's container is not hibernated.
 
 #### Gate attestations (V2)
 
@@ -2047,10 +2096,9 @@ it, `internal/runner/verify.go` verifies. A repository that declares none of it 
   and is reported. The stall watchdog's pass follows verifications that finished or expired
   unheard.
 
-Not yet: a run's agents' transcripts are not
-copied from its container; a mapped project. Checks run in the run's own container on a scratch
-checkout of the commit, not yet in a fresh container of their own (doc 04 §2.3 b); a check's full
-log is not kept, only its tail.
+Not yet: a mapped project. Checks run in the run's own container on a scratch checkout of the
+commit, not yet in a fresh container of their own (doc 04 §2.3 b); a check's full log is not kept,
+only its tail.
 
 ### The eBPF probe
 
@@ -5086,6 +5134,9 @@ Host (in `~/.config/intelligence/host.env`):
   `~/.local/state/intelligence-runs`. Keep it short: a run's sockets live under it.
 - `HOST_RUNNER_BINARY`: the `intelligence` binary run containers mount read-only; default this one.
 - `HOST_RUNNER_GIT_NAME`, `HOST_RUNNER_GIT_EMAIL`: optional; the committer run containers' git uses.
+- `HOST_RUNNER_TRANSCRIPTS_DIR`: where the agents' session files are copied out of run containers
+  (Run containers (V2), Agent transcripts), an absolute path; default `HOME`, so they land among the
+  host's own `~/.claude/projects` and `~/.codex/sessions`; `off` copies none.
 
 Hosts were called dev boxes until migration `0011`. A host installed then runs the new binary when
 it updates itself, from its old unit, and keeps working: `intelligence devbox` is `intelligence host`,
