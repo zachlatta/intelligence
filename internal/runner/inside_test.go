@@ -318,3 +318,52 @@ func TestGitEnvUsesTheGatewayProxyAndRedacts(t *testing.T) {
 		t.Fatalf("redacted %q", r)
 	}
 }
+
+// A V2 run's project finder works before the run has a repository: its container starts with none,
+// git configured in its home, nothing cloned, and stops with no checkpoint to collect.
+func TestSuperviseWithoutARepository(t *testing.T) {
+	env := map[string]string{EnvRunID: testRun, EnvBranch: "wf-1"}
+	if c, err := ConfigFromEnv(func(k string) string { return env[k] }); err != nil || c.Repo != "" {
+		t.Fatalf("no repository: %+v %v", c, err)
+	}
+	if err := (CreateSpec{RunID: testRun, Image: "ghcr.io/acme/intelligence-runtime@sha256:" + strings.Repeat("1", 64), Branch: "wf-1"}).Validate(); err != nil {
+		t.Fatalf("a spec with no repository: %v", err)
+	}
+	c := testConfig(t, "")
+	var out bytes.Buffer
+	c.Stdout = &out
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- Supervise(ctx, c) }()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		if s, err := ReadStatus(c.IO); err == nil && s.Phase == PhaseReady {
+			if s.Repo != "" {
+				t.Fatalf("ready with a checkout: %+v", s)
+			}
+			break
+		} else if err == nil && s.Phase == PhaseFailed {
+			t.Fatalf("failed: %s", s.Error)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("never ready")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if b, err := os.ReadFile(filepath.Join(c.Work, "home", ".gitconfig")); err != nil || !strings.Contains(string(b), "intelligence git-credential") {
+		t.Fatalf("git is not configured in the run's home: %v", err)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := ReadStatus(c.IO); s.Phase != PhaseStopped {
+		t.Fatalf("final status %+v", s)
+	}
+	if _, err := os.Stat(filepath.Join(c.IO, CollectDir)); !os.IsNotExist(err) {
+		t.Fatal("a checkpoint was collected with no repository")
+	}
+	if strings.Contains(out.String(), `"phase":"cloning"`) {
+		t.Fatal("cloned with no repository")
+	}
+}

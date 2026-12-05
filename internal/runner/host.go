@@ -227,6 +227,10 @@ func (s CreateSpec) Validate() error {
 	case s.CPUs < 0 || s.CPUs > 256 || s.MemoryMB < 0 || s.MemoryMB > 1<<21 || s.PidsLimit < 0:
 		return errors.New("resources out of range")
 	}
+	if s.Repo == "" {
+		// No repository yet: a V2 run's project finder works in its home directory.
+		return nil
+	}
 	_, _, err := CloneURL(s.Repo)
 	return err
 }
@@ -302,7 +306,7 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	if err := m.renewGateway(ctx, r); err != nil {
 		return fail(fmt.Errorf("the gateway token: %w", err))
 	}
-	if _, err := os.Stat(filepath.Join(work, repoName, ".git")); errors.Is(err, os.ErrNotExist) && !spec.NoRestore && !spec.Session {
+	if _, err := os.Stat(filepath.Join(work, repoName, ".git")); errors.Is(err, os.ErrNotExist) && spec.Repo != "" && !spec.NoRestore && !spec.Session {
 		if err := m.fetchRestore(ctx, r, filepath.Join(ioDir, RestoreName)); err != nil {
 			return fail(fmt.Errorf("fetching the run's checkpoint: %w", err))
 		}
@@ -602,6 +606,9 @@ func (m *Manager) Checkpoint(ctx context.Context, runID, reason string, step *in
 	if r.st.Session {
 		return CheckpointResult{}, ErrSessionCheckpoint
 	}
+	if r.st.Repo == "" {
+		return CheckpointResult{}, nil // no checkout: nothing to keep
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	out := filepath.Join(r.dir, "io", CheckpointDir)
@@ -676,7 +683,7 @@ func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (Remov
 		}
 	}
 	// A session's container keeps no checkpoints yet: there is nothing to collect.
-	if collect && !r.st.Session {
+	if collect && !r.st.Session && r.st.Repo != "" {
 		report(PhaseCollecting, "")
 		running, _ := m.cfg.Engine.Running(ctx, r.st.Container)
 		var cp CheckpointResult

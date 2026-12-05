@@ -193,8 +193,10 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 	if !runIDRE.MatchString(c.RunID) {
 		return c, fmt.Errorf("%s must be the run's id", EnvRunID)
 	}
-	if _, _, err := CloneURL(c.Repo); err != nil {
-		return c, fmt.Errorf("%s: %w", EnvRepo, err)
+	if c.Repo != "" { // none: a V2 run's project finder, before it has chosen one
+		if _, _, err := CloneURL(c.Repo); err != nil {
+			return c, fmt.Errorf("%s: %w", EnvRepo, err)
+		}
 	}
 	if !ValidBranch(c.Branch) {
 		return c, fmt.Errorf("%s is not a branch name", EnvBranch)
@@ -341,11 +343,14 @@ func ReadStatus(ioDir string) (Status, error) {
 // has, and restores the checkpoint in IO/restore onto a fresh clone. It configures git to ask the
 // agent socket for credentials and never stores one.
 func Prepare(ctx context.Context, c *Config) (Status, error) {
-	cloneURL, name, err := CloneURL(c.Repo)
-	if err != nil {
-		return Status{}, err
+	var cloneURL, repo string
+	if c.Repo != "" {
+		u, name, err := CloneURL(c.Repo)
+		if err != nil {
+			return Status{}, err
+		}
+		cloneURL, repo = u, filepath.Join(c.Work, name)
 	}
-	repo := filepath.Join(c.Work, name)
 	st := Status{Repo: repo, Branch: c.Branch}
 	if err := os.MkdirAll(c.home(), 0o700); err != nil {
 		return st, err
@@ -370,6 +375,10 @@ func Prepare(ctx context.Context, c *Config) (Status, error) {
 		if _, err := git(ctx, env, c.Work, "config", "--global", k, v); err != nil {
 			return st, err
 		}
+	}
+	if repo == "" {
+		// No repository yet (a V2 run's project finder): git is configured, nothing to check out.
+		return st, nil
 	}
 	if fi, err := os.Stat(filepath.Join(repo, ".git")); err == nil && fi.IsDir() {
 		// The volume outlived its container (a restart): its checkout is at least as new as any
@@ -408,7 +417,8 @@ func Prepare(ctx context.Context, c *Config) (Status, error) {
 	if err := os.Rename(tmp, repo); err != nil {
 		return st, err
 	}
-	st.Head, err = git(ctx, env, repo, "rev-parse", "HEAD")
+	head, err := git(ctx, env, repo, "rev-parse", "HEAD")
+	st.Head = head
 	return st, err
 }
 
@@ -791,11 +801,14 @@ func Supervise(ctx context.Context, c *Config) error {
 		_ = c.stopPaseo(sctx, home, env)
 		scancel()
 	}
-	m, err := WriteCheckpoint(cctx, c.gitEnv(), st.Repo, st.Base, filepath.Join(c.IO, CollectDir))
-	if err != nil {
-		return fail(fmt.Errorf("the last checkpoint: %w", err))
+	if st.Repo != "" {
+		m, err := WriteCheckpoint(cctx, c.gitEnv(), st.Repo, st.Base, filepath.Join(c.IO, CollectDir))
+		if err != nil {
+			return fail(fmt.Errorf("the last checkpoint: %w", err))
+		}
+		st.Head = m.Head
 	}
-	st.Phase, st.Head = PhaseStopped, m.Head
+	st.Phase = PhaseStopped
 	c.report(st)
 	return nil
 }
