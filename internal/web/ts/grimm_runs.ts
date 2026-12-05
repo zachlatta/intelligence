@@ -227,13 +227,19 @@ function loadHostCatalog(): Promise<HostCatalog> {
   return hostCatalogPromise;
 }
 
+// askingZach says a run with status waits on Zach's answer to its ask: waiting, or a V2 run parked
+// for his sign-off (parked_signoff), which reads as a sign-off ask.
+export function askingZach(status: string | null | undefined): boolean {
+  return status === "waiting" || status === "parked_signoff";
+}
+
 function statusMeta(r: GrimmWorkflowItem | null | undefined, compact?: boolean): { cls: string; label: string } {
   if (!r) return { cls: "pending", label: "Pending approval" };
   if (r.run_id && r.run_status) {
     if (r.run_status === "running" && r.sent_back) {
       return { cls: "warn", label: "Sent back" };
     }
-    if (r.run_status === "waiting") {
+    if (askingZach(r.run_status)) {
       const ak = r.ask_kind || (r.require_human_signoff || r.step_kind === "signoff" ? "signoff" : "");
       if (ak === "signoff") return { cls: "waiting", label: "Waiting on Zach · sign-off" };
       if (ak === "secret") return { cls: "waiting", label: "Waiting on Zach · secret" };
@@ -593,7 +599,7 @@ function populateCard(node: HTMLElement, it: GrimmThreadItem | null | undefined,
       if (r.run_status === "queued" && r.queue_reason) {
         bodyHTML += `<div class="gw-callout gw-callout-info"><b>Queued:</b> ${esc(r.queue_reason)}</div>`;
       }
-      if (r.run_status === "waiting") {
+      if (askingZach(r.run_status)) {
         const hasAskCard = askItemsByKey.has(`ask:${pid}:${Number(r.ask_event_id || 0)}`);
         if (hasAskCard) {
           bodyHTML += `<div class="gw-callout gw-callout-wait">
@@ -664,7 +670,7 @@ function populateCard(node: HTMLElement, it: GrimmThreadItem | null | undefined,
     wireProposalInlineBlock(node, propModel, pid, rerender);
   }
 
-  if (r && r.run_id && r.run_status === "waiting") {
+  if (r && r.run_id && askingZach(r.run_status)) {
     wireAskBlock(node.querySelector(`[data-ask-key="card:${CSS.escape(pid)}"]`), r, `card:${pid}`, rerender);
   }
 }
@@ -706,13 +712,13 @@ function isSessionArchived(): boolean {
 function isNeedsYou(r: GrimmWorkflowItem | null | undefined): boolean {
   if (!r || !itemKey(r) || isReleased(r)) return false;
   if (isSteerPending(r)) return true;
-  if (r.run_id) return r.run_status === "waiting";
+  if (r.run_id) return askingZach(r.run_status);
   return r.proposal_status === "pending";
 }
 
 function needsYouRank(r: GrimmWorkflowItem): number {
   if (isSteerPending(r)) return 3;
-  if (r.run_id && r.run_status === "waiting") {
+  if (r.run_id && askingZach(r.run_status)) {
     const ak = r.ask_kind || (r.require_human_signoff || r.step_kind === "signoff" ? "signoff" : "clarification");
     if (ak === "signoff") return 0;
     if (ak === "secret") return 1;
@@ -1310,7 +1316,7 @@ function wireInlineItem(container: Element | null, r: GrimmWorkflowItem | null |
     wireSteerBlock(container, r, scopeKey, rerender);
   } else if (!r.run_id && r.proposal_status === "pending") {
     wireProposalInlineBlock(container, r, scopeKey, rerender);
-  } else if (r.run_id && r.run_status === "waiting") {
+  } else if (r.run_id && askingZach(r.run_status)) {
     wireAskBlock(container.querySelector(`[data-ask-key="${CSS.escape(scopeKey)}"]`), r, scopeKey, rerender);
   }
 }
@@ -1760,7 +1766,7 @@ function populateAskCard(node: HTMLElement, it: GrimmThreadItem | null | undefin
   const wfName = (r && r.workflow_name) || data.workflowName || "Workflow";
   const stepTitle = data.stepTitle || (r && r.step_title) || "";
   const key = `ask:${pid}:${askEventId}`;
-  const isActive = !!(r && !isReleased(r) && r.run_status === "waiting" && (!askEventId || Number(r.ask_event_id) === askEventId));
+  const isActive = !!(r && !isReleased(r) && askingZach(r.run_status) && (!askEventId || Number(r.ask_event_id) === askEventId));
 
   node.className = `gw-card gw-ask-card ${isActive ? "gw-st-waiting" : "gw-st-muted"}`;
   node.dataset.proposalId = pid;
@@ -1830,7 +1836,7 @@ function isFinishedItem(r: GrimmWorkflowItem | null | undefined): boolean {
 
 function activeRank(r: GrimmWorkflowItem): number {
   if (r.run_id) {
-    if (r.run_status === "waiting") return 0;
+    if (askingZach(r.run_status)) return 0;
     if (r.run_status === "stalled" || (r.run_status === "running" && r.sent_back)) return 1;
     if (r.run_status === "running" || r.run_status === "starting" || r.run_status === "finding_project") return 2;
     if (r.run_status === "queued") return 3;
@@ -1858,7 +1864,7 @@ function panelDetail(r: GrimmWorkflowItem): { cls: string; text: string } | null
       const reason = firstLine(r.last_back_reason);
       return { cls: "warn", text: reason ? `Sent back: ${reason}` : "Sent back to earlier step" };
     }
-    if (r.run_status === "waiting") {
+    if (askingZach(r.run_status)) {
       const why = firstLine(r.waiting_on || r.run_note);
       if (why) return { cls: "warn", text: why };
     }
@@ -1980,7 +1986,7 @@ function renderPanel(items?: (GrimmWorkflowItem | null | undefined)[] | null): v
   let waiting = 0, running = 0, queued = 0, pending = 0;
   for (const r of active) {
     if (r.run_id) {
-      if (r.run_status === "waiting") waiting++;
+      if (askingZach(r.run_status)) waiting++;
       else if (r.run_status === "queued") queued++;
       else running++;
     } else if (r.proposal_status === "pending") {
@@ -2054,7 +2060,7 @@ function update(items?: GrimmWorkflowItem[] | null): void {
         const dn = denyState.get(r.proposal_id);
         if ((ed && ed.open && r.proposal_status === "pending") || (dn && dn.open && r.proposal_status === "pending")) {
           // Keep active proposal editor / deny box untouched while pending.
-        } else if (isEditingInside(node) && (r.run_status === "waiting" || (!r.run_id && r.proposal_status === "pending"))) {
+        } else if (isEditingInside(node) && (askingZach(r.run_status) || (!r.run_id && r.proposal_status === "pending"))) {
           // Do not clobber active typing in reply/secret fields.
         } else {
           populateCard(node, threadItemsByProposal.get(r.proposal_id), r);
@@ -2066,7 +2072,7 @@ function update(items?: GrimmWorkflowItem[] | null): void {
       ? document.querySelectorAll<HTMLElement>(`.gw-ask-card[data-proposal-id="${CSS.escape(k)}"]`)
       : [];
     for (const askNode of askNodes) {
-      if (isEditingInside(askNode) && r.run_status === "waiting") continue;
+      if (isEditingInside(askNode) && askingZach(r.run_status)) continue;
       const key = askNode.dataset.askKey || "";
       populateAskCard(askNode, askItemsByKey.get(key), r);
     }

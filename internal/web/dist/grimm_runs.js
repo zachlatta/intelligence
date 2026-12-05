@@ -1,4 +1,48 @@
 (() => {
+  var __defProp = Object.defineProperty;
+  var __getOwnPropNames = Object.getOwnPropertyNames;
+  var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+  var __hasOwnProp = Object.prototype.hasOwnProperty;
+  function __accessProp(key) {
+    return this[key];
+  }
+  var __toCommonJS = (from) => {
+    var entry = (__moduleCache ??= new WeakMap).get(from), desc;
+    if (entry)
+      return entry;
+    entry = __defProp({}, "__esModule", { value: true });
+    if (from && typeof from === "object" || typeof from === "function") {
+      for (var key of __getOwnPropNames(from))
+        if (!__hasOwnProp.call(entry, key))
+          __defProp(entry, key, {
+            get: __accessProp.bind(from, key),
+            enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable
+          });
+    }
+    __moduleCache.set(from, entry);
+    return entry;
+  };
+  var __moduleCache;
+  var __returnValue = (v) => v;
+  function __exportSetter(name, newValue) {
+    this[name] = __returnValue.bind(null, newValue);
+  }
+  var __export = (target, all) => {
+    for (var name in all)
+      __defProp(target, name, {
+        get: all[name],
+        enumerable: true,
+        configurable: true,
+        set: __exportSetter.bind(all, name)
+      });
+  };
+
+  // internal/web/ts/grimm_runs.ts
+  var exports_grimm_runs = {};
+  __export(exports_grimm_runs, {
+    askingZach: () => askingZach
+  });
+
   // internal/web/ts/api/client.ts
   class APIError extends Error {
     status;
@@ -220,6 +264,9 @@
     })();
     return hostCatalogPromise;
   }
+  function askingZach(status) {
+    return status === "waiting" || status === "parked_signoff";
+  }
   function statusMeta(r, compact) {
     if (!r)
       return { cls: "pending", label: "Pending approval" };
@@ -227,7 +274,7 @@
       if (r.run_status === "running" && r.sent_back) {
         return { cls: "warn", label: "Sent back" };
       }
-      if (r.run_status === "waiting") {
+      if (askingZach(r.run_status)) {
         const ak = r.ask_kind || (r.require_human_signoff || r.step_kind === "signoff" ? "signoff" : "");
         if (ak === "signoff")
           return { cls: "waiting", label: "Waiting on Zach · sign-off" };
@@ -574,7 +621,7 @@
         if (r.run_status === "queued" && r.queue_reason) {
           bodyHTML += `<div class="gw-callout gw-callout-info"><b>Queued:</b> ${esc(r.queue_reason)}</div>`;
         }
-        if (r.run_status === "waiting") {
+        if (askingZach(r.run_status)) {
           const hasAskCard = askItemsByKey.has(`ask:${pid}:${Number(r.ask_event_id || 0)}`);
           if (hasAskCard) {
             bodyHTML += `<div class="gw-callout gw-callout-wait">
@@ -643,7 +690,7 @@
     if (isPending && pid) {
       wireProposalInlineBlock(node, propModel, pid, rerender);
     }
-    if (r && r.run_id && r.run_status === "waiting") {
+    if (r && r.run_id && askingZach(r.run_status)) {
       wireAskBlock(node.querySelector(`[data-ask-key="card:${CSS.escape(pid)}"]`), r, `card:${pid}`, rerender);
     }
   }
@@ -685,13 +732,13 @@
     if (isSteerPending(r))
       return true;
     if (r.run_id)
-      return r.run_status === "waiting";
+      return askingZach(r.run_status);
     return r.proposal_status === "pending";
   }
   function needsYouRank(r) {
     if (isSteerPending(r))
       return 3;
-    if (r.run_id && r.run_status === "waiting") {
+    if (r.run_id && askingZach(r.run_status)) {
       const ak = r.ask_kind || (r.require_human_signoff || r.step_kind === "signoff" ? "signoff" : "clarification");
       if (ak === "signoff")
         return 0;
@@ -1293,7 +1340,7 @@ ${nextInput}` : nextInput;
       wireSteerBlock(container, r, scopeKey, rerender);
     } else if (!r.run_id && r.proposal_status === "pending") {
       wireProposalInlineBlock(container, r, scopeKey, rerender);
-    } else if (r.run_id && r.run_status === "waiting") {
+    } else if (r.run_id && askingZach(r.run_status)) {
       wireAskBlock(container.querySelector(`[data-ask-key="${CSS.escape(scopeKey)}"]`), r, scopeKey, rerender);
     }
   }
@@ -1728,7 +1775,7 @@ ${nextInput}` : nextInput;
     const wfName = r && r.workflow_name || data.workflowName || "Workflow";
     const stepTitle = data.stepTitle || r && r.step_title || "";
     const key = `ask:${pid}:${askEventId}`;
-    const isActive = !!(r && !isReleased(r) && r.run_status === "waiting" && (!askEventId || Number(r.ask_event_id) === askEventId));
+    const isActive = !!(r && !isReleased(r) && askingZach(r.run_status) && (!askEventId || Number(r.ask_event_id) === askEventId));
     node.className = `gw-card gw-ask-card ${isActive ? "gw-st-waiting" : "gw-st-muted"}`;
     node.dataset.proposalId = pid;
     node.dataset.askKey = key;
@@ -1794,7 +1841,7 @@ ${nextInput}` : nextInput;
   }
   function activeRank(r) {
     if (r.run_id) {
-      if (r.run_status === "waiting")
+      if (askingZach(r.run_status))
         return 0;
       if (r.run_status === "stalled" || r.run_status === "running" && r.sent_back)
         return 1;
@@ -1823,7 +1870,7 @@ ${nextInput}` : nextInput;
         const reason = firstLine(r.last_back_reason);
         return { cls: "warn", text: reason ? `Sent back: ${reason}` : "Sent back to earlier step" };
       }
-      if (r.run_status === "waiting") {
+      if (askingZach(r.run_status)) {
         const why = firstLine(r.waiting_on || r.run_note);
         if (why)
           return { cls: "warn", text: why };
@@ -1937,7 +1984,7 @@ ${nextInput}` : nextInput;
     let waiting = 0, running = 0, queued = 0, pending = 0;
     for (const r of active) {
       if (r.run_id) {
-        if (r.run_status === "waiting")
+        if (askingZach(r.run_status))
           waiting++;
         else if (r.run_status === "queued")
           queued++;
@@ -2010,14 +2057,14 @@ ${nextInput}` : nextInput;
         if (node) {
           const ed = editState.get(r.proposal_id);
           const dn = denyState.get(r.proposal_id);
-          if (ed && ed.open && r.proposal_status === "pending" || dn && dn.open && r.proposal_status === "pending") {} else if (isEditingInside(node) && (r.run_status === "waiting" || !r.run_id && r.proposal_status === "pending")) {} else {
+          if (ed && ed.open && r.proposal_status === "pending" || dn && dn.open && r.proposal_status === "pending") {} else if (isEditingInside(node) && (askingZach(r.run_status) || !r.run_id && r.proposal_status === "pending")) {} else {
             populateCard(node, threadItemsByProposal.get(r.proposal_id), r);
           }
         }
       }
       const askNodes = typeof document.querySelectorAll === "function" ? document.querySelectorAll(`.gw-ask-card[data-proposal-id="${CSS.escape(k)}"]`) : [];
       for (const askNode of askNodes) {
-        if (isEditingInside(askNode) && r.run_status === "waiting")
+        if (isEditingInside(askNode) && askingZach(r.run_status))
           continue;
         const key = askNode.dataset.askKey || "";
         populateAskCard(askNode, askItemsByKey.get(key), r);

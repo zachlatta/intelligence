@@ -866,6 +866,7 @@
     if (r.run_id) {
       switch (r.run_status) {
         case "waiting":
+        case "parked_signoff":
           return set("needs", "Waiting on you", "waiting", fleetFirstLine(r.waiting_on || r.run_note) || fleetAskLabel(r));
         case "failed":
           row.since = r.run_finished_at || row.since;

@@ -133,6 +133,7 @@ export function fleetRunRow(r: GrimmWorkflowItem, now: Date): FleetRow | null {
   if (r.run_id) {
     switch (r.run_status) {
       case "waiting":
+      case "parked_signoff": // a V2 run parked for Zach's sign-off
         return set("needs", "Waiting on you", "waiting", fleetFirstLine(r.waiting_on || r.run_note) || fleetAskLabel(r));
       case "failed":
         row.since = r.run_finished_at || row.since; row.sinceLabel = "ended";

@@ -665,7 +665,7 @@ func resolveAccountWorkflowItem(ctx context.Context, tx pgx.Tx, account int64, r
 			       coalesce(r.status, '') AS run_status,
 			       coalesce(v.definition->'steps'->r.step->>'title', '') AS step_title,
 			       CASE
-			           WHEN r.id IS NULL OR r.status <> 'waiting' THEN ''
+			           WHEN r.id IS NULL OR r.status NOT IN ('waiting', 'parked_signoff') THEN ''
 			           WHEN coalesce(v.definition->'steps'->r.step->>'kind', '') = 'signoff'
 			                OR coalesce((v.definition->'steps'->r.step->>'requireHumanSignoff')::boolean, false) THEN 'signoff'
 			           WHEN EXISTS (
@@ -698,7 +698,7 @@ func resolveAccountWorkflowItem(ctx context.Context, tx pgx.Tx, account int64, r
 			       r.status AS run_status,
 			       coalesce(v.definition->'steps'->r.step->>'title', '') AS step_title,
 			       CASE
-			           WHEN r.status <> 'waiting' THEN ''
+			           WHEN r.status NOT IN ('waiting', 'parked_signoff') THEN ''
 			           WHEN coalesce(v.definition->'steps'->r.step->>'kind', '') = 'signoff'
 			                OR coalesce((v.definition->'steps'->r.step->>'requireHumanSignoff')::boolean, false) THEN 'signoff'
 			           WHEN EXISTS (
@@ -909,7 +909,7 @@ func (s *Service) prefillWorkflow(ctx context.Context, account int64, host, agen
 		}
 
 		// Case 2: waiting ask prefill
-		if m.runID != "" && m.rStatus == "waiting" {
+		if m.runID != "" && askingZach(m.rStatus) {
 			if text == "" && recommend == "" && note == "" {
 				return badRequest("prefill for a waiting ask needs drafted text, --recommend, or --note")
 			}
@@ -1045,7 +1045,7 @@ func (s *Service) attachWorkflow(ctx context.Context, account int64, host, agent
 			case m.runID == "" && m.pStatus == "pending":
 				targetKind = "proposal"
 				desc = fmt.Sprintf("pending proposal %s (%s)", shortID(m.propID), m.wfName)
-			case m.runID != "" && m.rStatus == "waiting":
+			case m.runID != "" && askingZach(m.rStatus):
 				targetKind = "ask"
 				kindLabel := m.askKind
 				if kindLabel == "" {
@@ -1592,7 +1592,7 @@ func workflowNeedsYouText(ctx context.Context, tx pgx.Tx, account int64, session
 			LEFT JOIN workflow_proposals p ON p.started_run_id = r.id AND p.account_id = r.account_id
 			LEFT JOIN grimm_workflow_runs g ON g.proposal_id = p.id
 			WHERE r.account_id = $1
-			  AND r.status = 'waiting'
+			  AND r.status IN ('waiting', 'parked_signoff')
 		)
 		SELECT id, kind, detail_kind, workflow_name, host, note, origin
 		FROM items
@@ -1704,10 +1704,10 @@ func workflowStatusText(ctx context.Context, tx pgx.Tx, sessionID, target string
 		if waitingOn != "" {
 			fmt.Fprintf(&b, "Waiting:  %s\n", waitingOn)
 		}
-		if askKind != "" && rStatus == "waiting" {
+		if askKind != "" && askingZach(rStatus) {
 			fmt.Fprintf(&b, "AskKind:  %s\n", askKind)
 		}
-		if note != "" && rStatus == "waiting" {
+		if note != "" && askingZach(rStatus) {
 			fmt.Fprintf(&b, "Question: %s\n", note)
 		}
 		if doneSummary != "" && rStatus == "succeeded" {
@@ -2056,8 +2056,8 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 		queueReasonChanged := x.runID != "" && x.runStatus == "queued" && x.queueReason != x.lastQueueReason
 		queueRenotifyDue := x.runID != "" && x.runStatus == "queued" && x.lastQueueNotifiedAt != nil && now.Sub(*x.lastQueueNotifiedAt) >= QueueRenotifyAfter
 		dequeued := x.runID != "" && x.lastRun == "queued" && x.runStatus != "queued" && x.runStatus != ""
-		newAsk := x.runID != "" && x.runStatus == "waiting" && x.askEventID > 0 && x.askEventID > x.lastAskEventID
-		runChanged := x.runID != "" && (x.runStatus != x.lastRun || x.runStep != x.lastStep || (x.runStatus == "waiting" && (x.runNote != x.lastNote || newAsk)) || backChanged || queueReasonChanged || queueRenotifyDue)
+		newAsk := x.runID != "" && askingZach(x.runStatus) && x.askEventID > 0 && x.askEventID > x.lastAskEventID
+		runChanged := x.runID != "" && (x.runStatus != x.lastRun || x.runStep != x.lastStep || (askingZach(x.runStatus) && (x.runNote != x.lastNote || newAsk)) || backChanged || queueReasonChanged || queueRenotifyDue)
 		if !propChanged && !runChanged {
 			continue
 		}
@@ -2215,7 +2215,7 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 				sinceStr := queuedSince.UTC().Format(time.RFC3339)
 				foldLine = fmt.Sprintf("`%s` (%s) still queued for %s since %s", shortRun, x.wfName, queueCategoryLabel(nextQueueCat), sinceStr)
 			}
-		case dequeued && x.runStatus != "waiting" && x.runStatus != "succeeded" && x.runStatus != "failed" && x.runStatus != "canceled" && x.runStatus != "stalled":
+		case dequeued && !askingZach(x.runStatus) && x.runStatus != "succeeded" && x.runStatus != "failed" && x.runStatus != "canceled" && x.runStatus != "stalled":
 			evKind = "workflow_dequeued"
 			sum = fmt.Sprintf("workflow %s dequeued (%s)", x.wfName, x.runStatus)
 			wakes = false
@@ -2224,7 +2224,7 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 				foldLine += ", " + stepLabel
 			}
 			foldLine += ")"
-		case backChanged && x.runStatus != "waiting" && x.runStatus != "failed" && x.runStatus != "canceled":
+		case backChanged && !askingZach(x.runStatus) && x.runStatus != "failed" && x.runStatus != "canceled":
 			var backCount int
 			if err := tx.QueryRow(ctx, `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind = 'back'`, x.runID).Scan(&backCount); err != nil {
 				return false, err
@@ -2246,7 +2246,7 @@ func (s *Service) reconcileWorkflowRuns(ctx context.Context, tx pgx.Tx, sess Ses
 					foldLine += ": " + x.backReason
 				}
 			}
-		case x.runStatus == "waiting":
+		case askingZach(x.runStatus):
 			evKind = "workflow_waiting"
 			evLevel = "warn"
 			askKind := x.askKind
@@ -2404,4 +2404,10 @@ func (s *Service) activeWorkflowRunIDs(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+// askingZach says a run with status is waiting on Zach's answer to its ask: waiting, or a V2 run
+// parked for his sign-off (parked_signoff), which Grimm shows as a sign-off ask.
+func askingZach(status string) bool {
+	return status == "waiting" || status == "parked_signoff"
 }

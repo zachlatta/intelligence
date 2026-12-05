@@ -81,6 +81,8 @@ describe("fleet model", () => {
     expect(r.waitsOn).toBe("tests to pass");
     expect(r.since).toBe(today(10));
     expect(pick(fleetRunRow(run("b", { run_status: "waiting", ask_kind: "signoff" }), NOW)!, { group: "needs", waitsOn: "Your sign-off" })).toEqual({ group: "needs", waitsOn: "Your sign-off" });
+    // A V2 run parked for Zach's sign-off waits on him, as a waiting sign-off ask does.
+    expect(pick(fleetRunRow(run("p", { run_status: "parked_signoff", ask_kind: "signoff" }), NOW)!, { group: "needs", status: "Waiting on you", waitsOn: "Your sign-off" })).toEqual({ group: "needs", status: "Waiting on you", waitsOn: "Your sign-off" });
     expect(pick(fleetRunRow(run("c", { run_status: "failed", run_error: "boom\nstack" }), NOW)!, { group: "failed", waitsOn: "boom" })).toEqual({ group: "failed", waitsOn: "boom" });
     expect(fleetRunRow(run("d", { run_status: "stalled" }), NOW)!.group).toBe("failed");
     expect(fleetRunRow(run("e", { step_id: "land", step_title: "Land and deploy" }), NOW)!.group).toBe("landing");

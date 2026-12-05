@@ -149,7 +149,7 @@ func batchRollup(runs []batchRun, finishedNow []string, now time.Time) string {
 			canceled++
 		case "queued", "waiting_dependency", "dependency_blocked":
 			queued++
-		case "waiting":
+		case "waiting", "parked_signoff":
 			waiting++
 		default:
 			running++
