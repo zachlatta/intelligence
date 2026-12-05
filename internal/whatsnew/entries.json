@@ -1,5 +1,13 @@
 [
   {
+    "id": "v2-land-service",
+    "released": "2026-12-05",
+    "title": "V2 runs land one at a time, and a conflict goes back to Build",
+    "summary": "At its land step a V2 run runs intelligence workflow land. The runs of one repository then land one at a time: the runner rebases each on what the last one pushed, runs the checks again unless the tree is one they passed on, runs the public check on the rebased range and pushes, never with a force. A conflict or a failing check sends the run back to its build step with the text instead of asking you; only the third time for the same reason asks. The land step's card shows each land.",
+    "media": "v2-land-service.png",
+    "mediaAlt": "A local run page with throwaway data: step 2, Land and deploy, lists land_requested and land_started, then land_refused: the rebase on main conflicts, Sent back with README.md and the conflict hunk with its markers, then after the fix land_requested, land_started and land_landed: Landed on main in 1 try; the checks ran again on the result."
+  },
+  {
     "id": "v2-gate-attestations",
     "released": "2026-12-05",
     "title": "V2 runs pass a gate only on checks and a fresh review",

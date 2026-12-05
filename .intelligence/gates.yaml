@@ -4,6 +4,7 @@ checks:
   - name: preflight
     run: make preflight
     timeout: 10m
+    public: true # landing runs it again on the rebased range (private strings in outgoing commits)
   - name: test
     run: make test
     timeout: 45m

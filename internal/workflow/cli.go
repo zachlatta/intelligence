@@ -37,6 +37,8 @@ The agents of a workflow run move it with these, on the run's host:
   review    --run <id> pass|fail [--summary <text>]
                                        a V2 gate's reviewer records its verdict at the run's current commit; refused for the
                                        orchestrator and any agent that worked on a build step
+  land      --run <id>                   a V2 run's land step: the land service lands the run's commit (one run of a
+                                       repository at a time: rebase, recheck, public checks, push); it says where it stands
   back      --run <id> <step id> --why <text>
   skip      --run <id> --why <text>
   ask       --run <id> --note <file>|- [--secret "<name>[: <purpose>]"]... [--multiline-secret "<name>[: <purpose>]"]...
@@ -298,7 +300,7 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, error) {
 		if err == nil && m.Move == "ask" && m.BlockedBy != "" {
 			_, err = blockedByLine(m.BlockedBy, m.Why)
 		}
-	case "next", "skip", "done", "fail":
+	case "next", "skip", "done", "fail", "land":
 	default:
 		err = fmt.Errorf("unknown move %q", m.Move)
 	}

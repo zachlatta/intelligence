@@ -276,11 +276,17 @@ The hierarchy is hosts > workspaces > agents:
   `workflow_runs.repo_url` (a V2 run's canonical repository, `github.com/<owner>/<repo>`; NULL for
   V1 runs, whose `repo` stays the checkout's directory), `repo_land_leases` (the per-repository
   land lease: the run that holds it, when it was taken, its expiry and its release; at most one
-  unreleased lease per repository; the land service will write it) and `secret_github_tokens` (each
+  unreleased lease per repository; the land service writes it) and `secret_github_tokens` (each
   installation token the broker minted, beside its `derived_credentials` row: repository, profile
   `read` or `land`, installation, permissions, land lease and expiry, and the token itself only
   sealed with `BROKER_SEALING_KEY` until it is deleted upstream, then NULL; a check refuses the
   `workflows`, `administration` and `secrets` permissions and `actions:write`).
+- The land service (V2; nothing in V1 writes or reads it): `repo_land_requests` (each V2 run's ask
+  to land a commit: the lease's repository key, the step, the commit and the run's newest attested
+  commit, its status `waiting`, `landing`, `landed`, `conflict`, `checks_failed`, `public_failed`,
+  `failed` or `canceled`, its lease and `run_container_land` command, the tries, whether it
+  rechecked, the base and landed commits, the conflict text or failing checks' output, and whether
+  it sent the run back to Build). At most one open request per run.
 - `devbox_proposals`, `devbox_instances` (each ephemeral burst devbox's lifecycle state, timers,
   accrued spend, `wiping_started_at`, `wipe_method` and `wipe_verified_at` recorded before deletion,
   and `step`/`step_at`: the provisioning step under way, `order`, `robot_ready`, `rescue`, `install`,
@@ -1892,7 +1898,7 @@ or `back`):
 - **SQL.** `signoff_reviews` keeps each decision (`pending`, `auto`, `human`, or `stale` when the
   run moved first), its reasons and the changed files classified.
 
-Not yet: the land service (T3.3); a run's agents' transcripts are not copied from its container; a
+Not yet: post-land verification (T3.5); a run's agents' transcripts are not copied from its container; a
 mapped project; the reviewer is deterministic, not a model; a parked run's container is not
 hibernated.
 
@@ -1917,7 +1923,10 @@ blocks the move until both are given again at it. V1 runs and their gates are un
   Each has a `name` (lower case, digits, `.`, `_`, `-`), a `run` command line (`sh -c`, from the
   top of the checkout), and optionally a `timeout` (default 30 minutes, at most 3 hours; all of them
   together at most 4), `heavy` (runs after the others, so a quick failure comes back first) and
-  `required` (default true; an optional check's failure is only reported). The file takes block
+  `required` (default true; an optional check's failure is only reported) and `public` (the
+  public-repository check: landing runs it again on the rebased range; this repository marks
+  `make preflight`). A top-level `rebase_recheck: disjoint` lets landing skip the recheck when
+  main's new commits touch none of the change's paths (default `always`). The file takes block
   or one-line `{…}` mappings of plain or quoted scalars and nothing else of YAML: unknown keys,
   nested values, anchors and block scalars are refused, and a bad file fails the checks. With no
   file, a repository whose `AGENTS.md` runs `make test` gets that one check (45 minutes, heavy); one
@@ -1937,7 +1946,7 @@ blocks the move until both are given again at it. V1 runs and their gates are un
 - **The run's HEAD and agents come from the host.** The run's agent socket adds
   `X-Intelligence-Runner-Head` (`intelligence runner head`, the checkout's HEAD) and
   `X-Intelligence-Runner-Agents` (the agents in the run's Paseo daemon, with each one's parent, as
-  base64url JSON) to each `next`, `skip`, `done`, `back` and `review` it forwards; it never forwards
+  base64url JSON) to each `next`, `skip`, `done`, `back`, `review` and `land` it forwards; it never forwards
   an agent's own. A gate move without a HEAD is refused (409): make it inside the container.
 - **Reviews.** The gate's reviewer records its verdict:
   `intelligence workflow review --run <id> pass|fail --summary <text>`, a `gate_attestations` row
@@ -1953,7 +1962,52 @@ blocks the move until both are given again at it. V1 runs and their gates are un
   with their output's tail and sends the run back to build; `next --recheck` runs failed checks
   again at the same commit, up to three runs per commit.
 
-Not yet: the land service (T3.3); a run's agents' transcripts are not
+#### Land service (V2)
+
+A V2 run with a repository lands through Intelligence, not by pushing from its container (which
+holds only read tokens): the runs of one repository land one at a time, each rebased on what the
+last one pushed, and a run that cannot land goes back to its build step by itself instead of
+asking Zach. `internal/workflow/land.go` drives it, `internal/runner/land.go` lands. V1 runs and
+their land steps are unchanged.
+
+- **Asking.** At its step with id `land` (the Starting workflow's "Land and deploy"), the
+  orchestrator commits everything and runs `intelligence workflow land --run <id>`. Through the
+  agent socket the move carries the run's HEAD; the server keeps a `repo_land_requests` row for
+  that commit and the run's newest commit whose required checks passed (`attested`), and answers
+  where the land stands: waiting for the lease (how many ahead) or landing. Asking again only says
+  where it stands; once landed at the same HEAD it says so. Entering a land step says this.
+  `next`, `skip`, `done` or `back` out of the land step is refused (409) while its land is waiting
+  or landing. A V1 run's `land` is 400.
+- **The lease.** The requests of a repository (the lease's key: `github.com/<owner>/<repo>` in
+  lower case, or `local/<hash>/<name>` for a file repository) wait in order. In a transaction of its
+  own, holding the repository's advisory lock, the server releases a lease past its expiry (its
+  request becomes `failed`), and when none is live gives one (`repo_land_leases`, 5 hours) to the
+  oldest waiting request whose run is still at that land step (others become `canceled`), queues
+  `run_container_land` (`runId`, `sha`, `attested`, `requestId`) on its host and records a
+  `land_started` event. It runs after each `land` move, after each land finishes, and each minute
+  in the stall watchdog's pass, which also follows land commands that finished or expired unheard.
+- **Landing.** The host derives a gateway token with only the `git` and `land` routes, living at
+  most 30 minutes, for this land alone (an https repository; a file one pushes to origin
+  directly), leaves it in the land's io directory and runs `intelligence runner land --sha <sha>
+  [--attested <sha>] --out <io dir>` in the container. The runner fetches the base branch (its
+  configured base, else origin's default, else `main`), rebases the commit on it in a scratch
+  worktree (`/work/.land/<sha12>`; hooks off), runs the required checks again on the rebased
+  commit unless its tree is the attested one's (or `rebase_recheck: disjoint` applies), runs the
+  `public` checks on the rebased range (`INTELLIGENCE_LAND_BASE`, `INTELLIGENCE_LAND_RANGE`) and
+  pushes `<rebased>:refs/heads/<base>` without a force, through the gateway's `/git/` route, where
+  the broker mints a `land` token only while the run holds the lease. A push rejected because the
+  branch moved fetches, rebases and checks again, up to 5 tries with a jittered backoff. The host
+  removes the token file when the runner ends.
+- **The outcome** ends the request (`landed`, `conflict`, `checks_failed`, `public_failed` or
+  `failed`), releases the lease, records a `land_landed`, `land_refused` or `land_failed` event and
+  gives the lease to the next request. Landed tells the orchestrator to carry on with the step.
+  A conflict (the conflicted files and hunks, with the markers), a failing check or a failing
+  public check (their output's tails) sends the run back to its build step (id `build`, else the
+  first work step) with that text, and messages the orchestrator; the third time for the same
+  reason the run stays and the orchestrator is told to ask Zach. `failed` (the host could not
+  land it, the branch kept moving) tells the orchestrator to run `land` again.
+
+Not yet: post-land verification (T3.5); a run's agents' transcripts are not
 copied from its container; a mapped project. Checks run in the run's own container on a scratch
 checkout of the commit, not yet in a fresh container of their own (doc 04 §2.3 b); a check's full
 log is not kept, only its tail.

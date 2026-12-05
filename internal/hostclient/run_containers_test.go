@@ -18,7 +18,13 @@ type fakeRunContainers struct {
 	cps      []string
 	removed  []bool
 	gates    []string
+	lands    []string
 	failNext error
+}
+
+func (f *fakeRunContainers) Land(_ context.Context, _ string, sha, attested string) (runner.LandResult, error) {
+	f.lands = append(f.lands, sha+"/"+attested)
+	return runner.LandResult{Outcome: runner.LandLanded, Sha: sha, Landed: sha, Attempts: 1}, f.failNext
 }
 
 func (f *fakeRunContainers) Gate(_ context.Context, _ string, sha string) (runner.GateResult, error) {
@@ -54,6 +60,7 @@ func TestRunContainerCommandsParse(t *testing.T) {
 		RunContainerCheckpointKind: `{"runId":"` + rcRun + `","reason":"next","step":2}`,
 		RunContainerRemoveKind:     `{"runId":"` + rcRun + `","collect":true}`,
 		RunContainerGateKind:       `{"runId":"` + rcRun + `","sha":"` + strings.Repeat("a", 40) + `","step":1}`,
+		RunContainerLandKind:       `{"runId":"` + rcRun + `","sha":"` + strings.Repeat("a", 40) + `","attested":"` + strings.Repeat("b", 40) + `","requestId":7}`,
 	}
 	for kind, args := range good {
 		if _, err := ParseCommand(kind, json.RawMessage(args)); err != nil {
@@ -76,6 +83,12 @@ func TestRunContainerCommandsParse(t *testing.T) {
 			`{"runId":"` + rcRun + `","sha":"` + strings.Repeat("a", 40) + `","step":-1}`,
 			`{"sha":"` + strings.Repeat("a", 40) + `","step":1}`,
 			`{"runId":"` + rcRun + `","sha":"` + strings.Repeat("a", 40) + `","step":1,"run":"rm -rf /"}`,
+		},
+		RunContainerLandKind: {
+			`{"runId":"` + rcRun + `","sha":"HEAD","requestId":1}`,
+			`{"runId":"` + rcRun + `","sha":"` + strings.Repeat("a", 40) + `","attested":"main","requestId":1}`,
+			`{"runId":"` + rcRun + `","sha":"` + strings.Repeat("a", 40) + `"}`,
+			`{"runId":"` + rcRun + `","sha":"` + strings.Repeat("a", 40) + `","requestId":1,"force":true}`,
 		},
 	}
 	for kind, list := range bad {
@@ -111,6 +124,10 @@ func TestRunContainerCommandsExecute(t *testing.T) {
 	res, err = w.Execute(t.Context(), Command{ID: "c5", Kind: RunContainerGateKind, Args: json.RawMessage(`{"runId":"` + rcRun + `","sha":"` + sha + `","step":2}`)})
 	if err != nil || res.RunContainer.Gate == nil || res.RunContainer.Gate.Head != sha || !res.RunContainer.Gate.Passed() || f.gates[0] != sha {
 		t.Fatalf("gate: %+v %v", res, err)
+	}
+	res, err = w.Execute(t.Context(), Command{ID: "c6", Kind: RunContainerLandKind, Args: json.RawMessage(`{"runId":"` + rcRun + `","sha":"` + sha + `","requestId":3}`)})
+	if err != nil || res.RunContainer.Land == nil || res.RunContainer.Land.Outcome != runner.LandLanded || f.lands[0] != sha+"/" {
+		t.Fatalf("land: %+v %v", res, err)
 	}
 	img := "ghcr.io/acme/intelligence-runtime@sha256:" + strings.Repeat("1", 64)
 	res, err = w.Execute(t.Context(), Command{ID: "c4", Kind: RunContainerCreateKind, Args: json.RawMessage(`{"runId":"` + rcRun + `","generation":2,"image":"` + img + `","repo":"https://github.com/acme/app","branch":"wf-1","ttlSeconds":3600}`)})

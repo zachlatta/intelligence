@@ -1246,6 +1246,9 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 	if c.Kind == hostclient.RunContainerGateKind {
 		return e.gateCommandUpdated(ctx, c, res) // gates.go: no run waits on it as its pending command
 	}
+	if c.Kind == hostclient.RunContainerLandKind {
+		return e.landCommandUpdated(ctx, c, res) // land.go
+	}
 	if c.Kind == hostclient.RunContainerCheckpointKind {
 		// A V2 run's sign-off may wait on the change this checkpoint read.
 		handled, err := e.signoffChangeRead(ctx, c, res)
@@ -1408,7 +1411,7 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 		}
 		if callerAgent := callerAgentIDFrom(ctx); callerAgent != "" {
 			switch m.Move {
-			case "next", "back", "skip", "done", "fail", "steer", "review":
+			case "next", "back", "skip", "done", "fail", "steer", "review", "land":
 				var isGrimm bool
 				if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM grimm_agents WHERE host = $1 AND agent_id = $2)`, host, callerAgent).Scan(&isGrimm); err != nil {
 					return err
@@ -1452,6 +1455,13 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 	})
 	if err != nil {
 		return "", err
+	}
+	if m.Move == "land" {
+		// The land lease is given in a transaction of its own (land.go): its grant writes rows that
+		// reference other runs.
+		if err := e.ReconcileLand(ctx); err != nil {
+			return "", err
+		}
 	}
 	// The agent waits for msg; what follows the move does not change it.
 	e.afterCommit(ctx, func(ctx context.Context) {
@@ -1695,6 +1705,10 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 	}
 	switch m.Move {
 	case "next", "skip", "done", "back":
+		// A V2 run does not leave its land step while its land is in flight (land.go).
+		if err := refuseLeavingLand(ctx, tx, r); err != nil {
+			return "", err
+		}
 		// A V2 run's agents as it leaves a work step: none of them may review the work (gates.go).
 		if err := recordStepAgents(ctx, tx, r); err != nil {
 			return "", err
@@ -1703,6 +1717,8 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 	switch m.Move {
 	case "review":
 		return e.review(ctx, tx, r, m)
+	case "land":
+		return e.land(ctx, tx, r, m)
 	case "claim":
 		return e.claim(ctx, tx, r, m.Deliverable)
 	case "steer":
@@ -1788,7 +1804,7 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 		if err != nil {
 			return "", err
 		}
-		return done + "\n\n" + step + gateNote + sameTurnReminder, set(Running, r.Step+1, "")
+		return done + "\n\n" + step + gateNote + enteringLand(r, r.Step+1) + sameTurnReminder, set(Running, r.Step+1, "")
 	case "back":
 		to := r.Def.Index(m.Step)
 		if to < 0 || to >= r.Step {
@@ -1881,7 +1897,7 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 		}
 		return "The run is marked failed. The workspace stays for inspection. Archive any sub-agents you started outside this workspace, then end your turn.", set(Failed, r.Step, "")
 	}
-	return "", bad("unknown move %q: want next, back, skip, ask, done, fail, claim, steer or review.", m.Move)
+	return "", bad("unknown move %q: want next, back, skip, ask, done, fail, claim, steer, review or land.", m.Move)
 }
 
 const sameTurnReminder = "\n\nContinue in this same turn. Wait for sub-agents in the foreground; end your turn only after a successful ask or when the run is finished. Leave every gate to its instructions."

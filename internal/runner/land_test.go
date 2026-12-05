@@ -1,0 +1,283 @@
+package runner
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// landRig is a fake remote (a bare repository) and a run's clone of it.
+type landRig struct {
+	t      *testing.T
+	remote string // the bare repository's path
+	clone  string // the run's checkout
+	other  string // someone else's clone, to move main
+}
+
+const landGates = "checks:\n" +
+	"  - {name: readme, run: test -f README.md}\n" +
+	"  - {name: public, run: 'test -n \"$INTELLIGENCE_LAND_RANGE\" || exit 0; ! git log --format=%B \"$INTELLIGENCE_LAND_RANGE\" | grep -q PRIVATE', public: true}\n"
+
+func newLandRig(t *testing.T, gates string) *landRig {
+	t.Helper()
+	root := t.TempDir()
+	src, bare := filepath.Join(root, "src"), filepath.Join(root, "app.git")
+	gitT(t, root, "init", "-q", "-b", "main", src)
+	files := map[string]string{"README.md": "hello\n"}
+	if gates != "" {
+		files[GatesFile] = gates
+	}
+	for name, body := range files {
+		_ = os.MkdirAll(filepath.Dir(filepath.Join(src, name)), 0o755)
+		if err := os.WriteFile(filepath.Join(src, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gitT(t, src, "add", ".")
+	gitT(t, src, "commit", "-q", "-m", "first")
+	gitT(t, root, "clone", "-q", "--bare", src, bare)
+	g := &landRig{t: t, remote: bare, clone: filepath.Join(root, "run"), other: filepath.Join(root, "other")}
+	gitT(t, root, "clone", "-q", bare, g.clone)
+	gitT(t, root, "clone", "-q", bare, g.other)
+	return g
+}
+
+// commit writes files in dir and commits them, returning the commit.
+func (g *landRig) commit(dir, msg string, files map[string]string) string {
+	g.t.Helper()
+	for name, body := range files {
+		_ = os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o755)
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			g.t.Fatal(err)
+		}
+	}
+	gitT(g.t, dir, "add", ".")
+	gitT(g.t, dir, "commit", "-q", "-m", msg)
+	return gitT(g.t, dir, "rev-parse", "HEAD")
+}
+
+// moveMain lands a commit on the remote's main from the other clone.
+func (g *landRig) moveMain(msg string, files map[string]string) string {
+	g.t.Helper()
+	gitT(g.t, g.other, "pull", "-q", "--rebase", "origin", "main")
+	sha := g.commit(g.other, msg, files)
+	gitT(g.t, g.other, "push", "-q", "origin", "HEAD:main")
+	return sha
+}
+
+func (g *landRig) remoteMain() string {
+	g.t.Helper()
+	return gitT(g.t, g.remote, "rev-parse", "refs/heads/main")
+}
+
+func (g *landRig) env() []string {
+	return append(gateEnv(g.t), "GIT_COMMITTER_NAME=Run", "GIT_COMMITTER_EMAIL=run@example.com")
+}
+
+func (g *landRig) land(sha, attested string, tweak func(*LandOptions)) LandResult {
+	g.t.Helper()
+	o := LandOptions{Sha: sha, Attested: attested, Branch: "main", Scratch: filepath.Join(g.t.TempDir(), "land"), Sleep: func(time.Duration) {}}
+	if tweak != nil {
+		tweak(&o)
+	}
+	res, err := RunLand(context.Background(), g.env(), g.clone, o)
+	if err != nil {
+		g.t.Fatalf("RunLand: %v", err)
+	}
+	return res
+}
+
+func checkResults(res LandResult) string {
+	var out []string
+	for _, c := range res.Checks {
+		out = append(out, c.Name+":"+c.Result)
+	}
+	return strings.Join(out, ",")
+}
+
+// Main moved since the run's commit was checked: the runner rebases the commit on the new main,
+// runs the required checks again (the tree is not the one they passed on), runs the public check on
+// the rebased range, and pushes the rebased commit to main without a force.
+func TestRunLandRebasesRechecksAndPushes(t *testing.T) {
+	t.Parallel()
+	g := newLandRig(t, landGates)
+	sha := g.commit(g.clone, "add a", map[string]string{"a.txt": "a\n"})
+	moved := g.moveMain("add b", map[string]string{"b.txt": "b\n"})
+
+	res := g.land(sha, sha, nil)
+	if res.Outcome != LandLanded || res.Attempts != 1 || !res.Rechecked {
+		t.Fatalf("land: %+v", res)
+	}
+	if res.Base != moved || res.Landed == sha || res.Landed != g.remoteMain() {
+		t.Fatalf("landed %s on base %s; remote main %s (asked %s, moved %s)", res.Landed, res.Base, g.remoteMain(), sha, moved)
+	}
+	if got := checkResults(res); got != "readme:pass,public:pass" {
+		t.Fatalf("checks %q", got)
+	}
+	if parent := gitT(t, g.remote, "rev-parse", res.Landed+"^"); parent != moved {
+		t.Fatalf("landed commit's parent %s, want main's %s", parent, moved)
+	}
+	if files := gitT(t, g.remote, "ls-tree", "--name-only", "main"); !strings.Contains(files, "a.txt") || !strings.Contains(files, "b.txt") {
+		t.Fatalf("main has %q", files)
+	}
+	if head := gitT(t, g.clone, "rev-parse", "HEAD"); head != sha {
+		t.Fatalf("the run's checkout moved to %s", head)
+	}
+	if res.Range != moved+".."+res.Landed {
+		t.Fatalf("range %q", res.Range)
+	}
+}
+
+// A commit main already has as its base needs no rebase: with its tree attested it lands as it
+// is, with no recheck; with no attestation the checks run first.
+func TestRunLandFastForward(t *testing.T) {
+	t.Parallel()
+	g := newLandRig(t, landGates)
+	sha := g.commit(g.clone, "add a", map[string]string{"a.txt": "a\n"})
+	res := g.land(sha, sha, nil)
+	if res.Outcome != LandLanded || res.Landed != sha || res.Rechecked || g.remoteMain() != sha {
+		t.Fatalf("land: %+v (remote %s)", res, g.remoteMain())
+	}
+	if got := checkResults(res); got != "public:pass" {
+		t.Fatalf("checks %q: only the public check runs on an attested tree", got)
+	}
+
+	g2 := newLandRig(t, landGates)
+	sha2 := g2.commit(g2.clone, "add a", map[string]string{"a.txt": "a\n"})
+	res = g2.land(sha2, "", nil)
+	if res.Outcome != LandLanded || !res.Rechecked || checkResults(res) != "readme:pass,public:pass" {
+		t.Fatalf("unattested land: %+v", res)
+	}
+}
+
+// A rebase that conflicts lands nothing: the result names the conflicted files and holds the
+// conflict, and the checkout and the remote are as they were.
+func TestRunLandConflict(t *testing.T) {
+	t.Parallel()
+	g := newLandRig(t, landGates)
+	sha := g.commit(g.clone, "reword readme", map[string]string{"README.md": "hello from the run\n"})
+	moved := g.moveMain("reword readme too", map[string]string{"README.md": "hello from main\n"})
+
+	res := g.land(sha, sha, nil)
+	if res.Outcome != LandConflict || res.Landed != "" || g.remoteMain() != moved {
+		t.Fatalf("land: %+v", res)
+	}
+	for _, want := range []string{"README.md", "<<<<<<<", "hello from main", "hello from the run"} {
+		if !strings.Contains(res.Conflict, want) {
+			t.Errorf("conflict text lacks %q:\n%s", want, res.Conflict)
+		}
+	}
+	if head := gitT(t, g.clone, "rev-parse", "HEAD"); head != sha {
+		t.Fatalf("the checkout moved to %s", head)
+	}
+	if st := gitT(t, g.clone, "status", "--porcelain"); st != "" {
+		t.Fatalf("the checkout is dirty: %q", st)
+	}
+}
+
+// Main moving between the rebase and the push rejects the push: the runner fetches, rebases and
+// checks again, and pushes on the next try.
+func TestRunLandRetriesWhenMainMoves(t *testing.T) {
+	t.Parallel()
+	g := newLandRig(t, landGates)
+	sha := g.commit(g.clone, "add a", map[string]string{"a.txt": "a\n"})
+	var sleeps []time.Duration
+	var moved string
+	res := g.land(sha, sha, func(o *LandOptions) {
+		o.Sleep = func(d time.Duration) { sleeps = append(sleeps, d) }
+		o.beforePush = func(attempt int) {
+			if attempt == 1 {
+				moved = g.moveMain("add c", map[string]string{"c.txt": "c\n"})
+			}
+		}
+	})
+	if res.Outcome != LandLanded || res.Attempts != 2 || len(sleeps) != 1 || sleeps[0] <= 0 {
+		t.Fatalf("land: %+v, sleeps %v", res, sleeps)
+	}
+	if res.Base != moved || g.remoteMain() != res.Landed {
+		t.Fatalf("landed %s on %s; remote %s; moved %s", res.Landed, res.Base, g.remoteMain(), moved)
+	}
+
+	// Main moving on every try: it gives up after the tries, with nothing forced.
+	g2 := newLandRig(t, landGates)
+	sha2 := g2.commit(g2.clone, "add a", map[string]string{"a.txt": "a\n"})
+	n := 0
+	res = g2.land(sha2, sha2, func(o *LandOptions) {
+		o.Tries = 3
+		o.beforePush = func(int) { n++; g2.moveMain("busy", map[string]string{"busy.txt": strings.Repeat("x", n)}) }
+	})
+	if res.Outcome != LandPushFailed || res.Attempts != 3 || !strings.Contains(res.Detail, "main moved") {
+		t.Fatalf("busy main: %+v", res)
+	}
+}
+
+// After a rebase, a failing required check or a failing public check on the rebased range lands
+// nothing and says which.
+func TestRunLandFailingChecks(t *testing.T) {
+	t.Parallel()
+	g := newLandRig(t, landGates)
+	sha := g.commit(g.clone, "add a", map[string]string{"a.txt": "a\n"})
+	g.moveMain("drop the readme", map[string]string{"README.md": ""})
+	gitT(t, g.other, "rm", "-q", "README.md")
+	gitT(t, g.other, "commit", "-q", "-m", "really drop it")
+	gitT(t, g.other, "push", "-q", "origin", "HEAD:main")
+	moved := g.remoteMain()
+	res := g.land(sha, sha, nil)
+	if res.Outcome != LandChecksFailed || g.remoteMain() != moved || !strings.Contains(checkResults(res), "readme:fail") {
+		t.Fatalf("land: %+v", res)
+	}
+
+	g2 := newLandRig(t, landGates)
+	sha2 := g2.commit(g2.clone, "PRIVATE note", map[string]string{"a.txt": "a\n"})
+	before := g2.remoteMain()
+	res = g2.land(sha2, sha2, nil)
+	if res.Outcome != LandPublicFailed || g2.remoteMain() != before || checkResults(res) != "public:fail" {
+		t.Fatalf("public: %+v", res)
+	}
+}
+
+// With rebase_recheck: disjoint, a rebase that only brought in commits touching other paths than
+// the change does not run the checks again; one touching the change's paths does.
+func TestRunLandDisjointRecheck(t *testing.T) {
+	t.Parallel()
+	gates := "rebase_recheck: disjoint\n" + landGates
+	g := newLandRig(t, gates)
+	sha := g.commit(g.clone, "add a", map[string]string{"a.txt": "a\n"})
+	g.moveMain("add b", map[string]string{"b.txt": "b\n"})
+	res := g.land(sha, sha, nil)
+	if res.Outcome != LandLanded || res.Rechecked || !strings.Contains(res.RecheckSkipped, "disjoint") {
+		t.Fatalf("disjoint: %+v", res)
+	}
+
+	g2 := newLandRig(t, gates)
+	sha2 := g2.commit(g2.clone, "add a", map[string]string{"a.txt": "a\n", "shared.txt": "1\n"})
+	g2.moveMain("touch shared", map[string]string{"shared.txt": "1\n", "c.txt": "c\n"})
+	res = g2.land(sha2, sha2, nil)
+	if res.Outcome != LandLanded || !res.Rechecked {
+		t.Fatalf("overlapping: %+v", res)
+	}
+}
+
+func TestParseGatesConfig(t *testing.T) {
+	t.Parallel()
+	cfg, err := ParseGatesConfig([]byte("rebase_recheck: disjoint\nchecks:\n  - {name: public, run: make preflight, public: true}\n"))
+	if err != nil || cfg.RebaseRecheck != RecheckDisjoint || len(cfg.Checks) != 1 || !cfg.Checks[0].Public {
+		t.Fatalf("%+v %v", cfg, err)
+	}
+	cfg, err = ParseGatesConfig([]byte("checks:\n  - {name: test, run: make test}\n"))
+	if err != nil || cfg.RebaseRecheck != RecheckAlways || cfg.Checks[0].Public {
+		t.Fatalf("%+v %v", cfg, err)
+	}
+	for _, bad := range []string{
+		"rebase_recheck: sometimes\nchecks:\n  - {name: test, run: make test}\n",
+		"rebase_recheck: disjoint\nrebase_recheck: always\nchecks:\n  - {name: test, run: make test}\n",
+		"checks:\n  - {name: test, run: make test, public: maybe}\n",
+	} {
+		if _, err := ParseGatesConfig([]byte(bad)); err == nil {
+			t.Errorf("parsed %q", bad)
+		}
+	}
+}

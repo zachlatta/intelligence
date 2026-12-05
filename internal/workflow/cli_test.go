@@ -355,3 +355,19 @@ func TestCLIReviewAndRecheck(t *testing.T) {
 		}
 	}
 }
+
+// `land` takes only the run: the land service lands the run's commit.
+func TestCLILand(t *testing.T) {
+	t.Parallel()
+	run := "11111111-1111-4111-8111-111111111111"
+	m, got, err := parseCLI([]string{"land", "--run", run}, nil)
+	if err != nil || got != run || m.Move != "land" {
+		t.Fatalf("land: %+v %q %v", m, got, err)
+	}
+	if _, _, err := parseCLI([]string{"land", "--run", run, "main"}, nil); err == nil {
+		t.Error("land took a branch")
+	}
+	if !strings.Contains(CLIUsage, "land      --run <id>") {
+		t.Error("the usage omits land")
+	}
+}

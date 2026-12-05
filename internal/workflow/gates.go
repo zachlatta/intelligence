@@ -274,7 +274,7 @@ func recordStepAgents(ctx context.Context, tx pgx.Tx, r run) error {
 		return nil
 	}
 	rep := runnerReportFrom(ctx)
-	if r.Repo != "" && !rep.HasAgents {
+	if r.Repo != "" && !rep.HasAgents && !serviceMoveFrom(ctx) {
 		// Without the list no builder would be recorded, and a builder could then review its own work.
 		return conflict("Not moved: Intelligence could not read this V2 run's agents from its container (its Paseo daemon did not answer), " +
 			"so it cannot record who worked on this step. Make this move with `intelligence workflow` inside the run's container " +

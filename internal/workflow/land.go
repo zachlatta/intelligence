@@ -1,0 +1,630 @@
+package workflow
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/runner"
+)
+
+// The land service (README, V2 workflow runs, Land service; doc 04 §2.3 c). V2 runs only: a V1
+// run's land step is unchanged.
+//
+//   - At its land step (id land) a V2 run's orchestrator asks to land with `intelligence workflow
+//     land`: a repo_land_requests row for the run's HEAD (from the host, which adds it to the move)
+//     and the newest commit of the run whose required checks passed (attested).
+//   - A repository's requests wait in order for its land lease (repo_land_leases). The server gives
+//     the lease to the oldest waiting request and queues run_container_land on its run's host,
+//     which lands the commit under it: fetch, rebase on the base branch, the required checks again
+//     unless the rebased tree is the attested one (or, with rebase_recheck: disjoint, main's new
+//     commits touch none of the change's paths), the public-repository checks on the rebased range,
+//     and a push with a token scoped to the repository's land route and minted for this land only.
+//     A push rejected because the branch moved tries again, up to 5 times with a jittered backoff.
+//   - The outcome ends the request and releases the lease, and the next request gets it, so the
+//     runs of one repository land one at a time. Landed tells the orchestrator to carry on; a
+//     conflict, a failing check or a failing public check sends the run back to its build step with
+//     the text, and only the third send-back for the same reason has the orchestrator ask Zach.
+//
+// The grant runs in a transaction of its own, never inside a move's: it writes rows that reference
+// other runs, whose own moves may hold their rows.
+
+// LandStepID is the id of the step whose landing the land service does for a V2 run.
+const LandStepID = "land"
+
+// landTTL bounds a run_container_land, and its lease: every check's timeout, the tries, and time
+// to start.
+const landTTL = runner.MaxGateTotal + time.Hour
+
+// maxLandSendBacks is how many times one reason sends a run back to Build before its orchestrator
+// asks Zach instead.
+const maxLandSendBacks = 2
+
+// Land request statuses (repo_land_requests.status).
+const (
+	landWaiting  = "waiting"
+	landLanding  = "landing"
+	landLanded   = "landed"
+	landFailed   = "failed"
+	landCanceled = "canceled"
+)
+
+func onLandStep(r run) bool {
+	return r.Step >= 0 && r.Step < len(r.Def.Steps) && r.Def.Steps[r.Step].ID == LandStepID
+}
+
+// landApplies says r's step is a land step the land service lands: a V2 run with a repository.
+func landApplies(r run) bool {
+	return r.Runtime == RuntimeContainer && r.Repo != "" && onLandStep(r)
+}
+
+var (
+	landOwnerRe = regexp.MustCompile(`^[a-z0-9-]{1,39}$`)
+	landNameRe  = regexp.MustCompile(`^[a-z0-9._-]{1,100}$`)
+	landHostRe  = regexp.MustCompile(`^[a-z0-9.-]+$`)
+	landBadName = regexp.MustCompile(`[^a-z0-9._-]+`)
+)
+
+// landRepoKey is r's repository as the land lease names it: github.com/<owner>/<repo> in lower case
+// for an https repository, and local/<hash of its path>/<name> for a file one (tests, mirrors).
+func landRepoKey(repo string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(repo))
+	if err != nil {
+		return "", err
+	}
+	switch u.Scheme {
+	case "https":
+		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+		if len(parts) == 2 {
+			host, owner, name := strings.ToLower(u.Hostname()), strings.ToLower(parts[0]), strings.ToLower(strings.TrimSuffix(parts[1], ".git"))
+			if landHostRe.MatchString(host) && landOwnerRe.MatchString(owner) && landNameRe.MatchString(name) {
+				return host + "/" + owner + "/" + name, nil
+			}
+		}
+	case "file":
+		sum := sha256.Sum256([]byte(u.Path))
+		name := landBadName.ReplaceAllString(strings.ToLower(strings.TrimSuffix(u.Path[strings.LastIndex(u.Path, "/")+1:], ".git")), "-")
+		if name == "" {
+			name = "repo"
+		}
+		if len(name) > 100 {
+			name = name[:100]
+		}
+		return "local/" + hex.EncodeToString(sum[:6]) + "/" + name, nil
+	}
+	return "", fmt.Errorf("%s is not a repository the land service can land on", repo)
+}
+
+// landRequest: a run has at most one open (waiting or landing) at a time.
+type landRequest struct {
+	ID                                  int64
+	RunID, Repo, Sha, Attested, Status  string
+	Step, Attempts                      int
+	Rechecked, SentBack                 bool
+	BaseSha, LandedSha, Detail, Command string
+	LeaseID                             *string
+	Requested                           time.Time
+	Started                             *time.Time
+}
+
+const landRequestCols = `id, run_id::text, repo, sha, attested, status, step, attempts, rechecked, sent_back, base_sha, landed_sha, detail,
+	coalesce(command_id::text, ''), lease_id::text, requested_at, started_at`
+
+func scanLandRequest(row pgx.Row) (landRequest, error) {
+	var q landRequest
+	err := row.Scan(&q.ID, &q.RunID, &q.Repo, &q.Sha, &q.Attested, &q.Status, &q.Step, &q.Attempts, &q.Rechecked, &q.SentBack,
+		&q.BaseSha, &q.LandedSha, &q.Detail, &q.Command, &q.LeaseID, &q.Requested, &q.Started)
+	return q, err
+}
+
+// latestLandRequest is r's newest land request, or nil.
+func latestLandRequest(ctx context.Context, tx pgx.Tx, runID string) (*landRequest, error) {
+	q, err := scanLandRequest(tx.QueryRow(ctx, `SELECT `+landRequestCols+` FROM repo_land_requests WHERE run_id = $1 ORDER BY id DESC LIMIT 1`, runID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &q, nil
+}
+
+func (q *landRequest) open() bool { return q.Status == landWaiting || q.Status == landLanding }
+
+// attestedCommit is the newest commit of r whose required checks all passed, preferring head.
+func attestedCommit(ctx context.Context, tx pgx.Tx, runID, head string) (string, error) {
+	var sha string
+	err := tx.QueryRow(ctx, `SELECT sha FROM gate_attestations WHERE run_id = $1 AND kind = 'check' AND command_id IS NOT NULL
+		GROUP BY command_id, sha HAVING bool_and(NOT required OR result = 'pass')
+		ORDER BY (sha = $2) DESC, max(id) DESC LIMIT 1`, runID, head).Scan(&sha)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return sha, err
+}
+
+// land is the land move: it asks the land service to land the run's HEAD, or says where its land
+// stands.
+func (e *Engine) land(ctx context.Context, tx pgx.Tx, r run, m Move) (string, error) {
+	_ = m
+	if r.Runtime != RuntimeContainer {
+		return "", bad("land is the V2 land service; this run is not V2: land it the way its land step says.")
+	}
+	if !onLandStep(r) {
+		return "", conflict("land runs at a step with id %q; this run is at step %d.", LandStepID, r.Step+1)
+	}
+	if r.Repo == "" {
+		return "", conflict("This run has no repository: there is nothing to land.")
+	}
+	key, err := landRepoKey(r.Repo)
+	if err != nil {
+		return "", conflict("%s", err)
+	}
+	q, err := latestLandRequest(ctx, tx, r.ID)
+	if err != nil {
+		return "", err
+	}
+	if q != nil && q.open() {
+		return e.landStanding(ctx, tx, r, *q)
+	}
+	head := runnerReportFrom(ctx).Head
+	if head == "" {
+		return "", conflict("Not landed: Intelligence could not read this V2 run's HEAD from its container. Run land with " +
+			"`intelligence workflow` inside the run's container (through its agent socket), and try again.")
+	}
+	if q != nil && q.Status == landLanded && q.Sha == head && q.Step == r.Step {
+		return landedMessage(r, *q), nil
+	}
+	attested, err := attestedCommit(ctx, tx, r.ID, head)
+	if err != nil {
+		return "", err
+	}
+	nq, err := scanLandRequest(tx.QueryRow(ctx, `INSERT INTO repo_land_requests (account_id, run_id, repo, step, sha, attested, requested_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING `+landRequestCols, r.Account, r.ID, key, r.Step, head, attested, e.Now()))
+	if err != nil {
+		return "", err
+	}
+	text := "Asked to land " + shortSha(head) + " on " + key + "."
+	if attested == "" {
+		text += " No commit of this run has passing checks: they run before the push."
+	} else if attested != head {
+		text += " Its checks passed at " + shortSha(attested) + "."
+	}
+	if err := e.event(ctx, tx, r, "land_requested", ptr(r.Step), nil, text); err != nil {
+		return "", err
+	}
+	return e.landStanding(ctx, tx, r, nq)
+}
+
+// landStanding says where r's open request q stands.
+func (e *Engine) landStanding(ctx context.Context, tx pgx.Tx, r run, q landRequest) (string, error) {
+	tail := "\n\nEnd your turn when you have nothing else to do for this step: a message will say when it lands, or why not " +
+		"(a conflict or a failing check sends the run back to its build step with the text). `intelligence workflow land --run " +
+		r.ID + "` again only says where it stands."
+	if q.Status == landLanding && q.Started != nil {
+		return fmt.Sprintf("Landing %s on %s: under the repository's land lease since %s, the runner fetches the base branch, rebases this "+
+			"commit on it, runs the required checks again unless the tree is one whose checks passed, runs the public-repository checks on "+
+			"the rebased range and pushes, never with a force.%s", shortSha(q.Sha), q.Repo, q.Started.UTC().Format(time.RFC3339), tail), nil
+	}
+	var ahead int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM repo_land_requests WHERE account_id = $1 AND repo = $2 AND status IN ('waiting', 'landing') AND id < $3`,
+		r.Account, q.Repo, q.ID).Scan(&ahead); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Landing %s on %s: waiting for the repository's land lease (%d %s ahead). The runs of one repository land "+
+		"one at a time, each rebased on what the last one pushed.%s", shortSha(q.Sha), q.Repo, ahead, plural(ahead, "land", "lands"), tail), nil
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
+}
+
+func landedMessage(r run, q landRequest) string {
+	how := fmt.Sprintf("as %s, rebased on %s", shortSha(q.LandedSha), shortSha(q.BaseSha))
+	if q.LandedSha == q.Sha {
+		how = "as it was"
+	}
+	return fmt.Sprintf("Landed %s on %s %s (%d %s). Its commits are on the base branch: carry on with the rest of this step "+
+		"(deploy and verify, as its instructions say), then intelligence workflow next --run %s.",
+		shortSha(q.Sha), q.Repo, how, q.Attempts, plural(q.Attempts, "try", "tries"), r.ID)
+}
+
+// refuseLeavingLand refuses leaving r's land step while its land is in flight.
+func refuseLeavingLand(ctx context.Context, tx pgx.Tx, r run) error {
+	if !landApplies(r) {
+		return nil
+	}
+	q, err := latestLandRequest(ctx, tx, r.ID)
+	if err != nil || q == nil || !q.open() {
+		return err
+	}
+	return conflict("Not moved: this run's land of %s is %s. Wait for the message that says how it went.", shortSha(q.Sha), q.Status)
+}
+
+// enteringLand is what the orchestrator should know as r enters its land step.
+func enteringLand(r run, to int) string {
+	if r.Runtime != RuntimeContainer || r.Repo == "" || to < 0 || to >= len(r.Def.Steps) || r.Def.Steps[to].ID != LandStepID {
+		return ""
+	}
+	return "\n\nThis is a V2 run: Intelligence's land service lands it. Commit everything, then run `intelligence workflow land --run " + r.ID +
+		"`: the runs of the repository land one at a time, each rebased on the base branch, rechecked and pushed by the runner with a " +
+		"credential only the land service holds (you cannot push from the container). A conflict or a failing check sends the run back " +
+		"to its build step with the text."
+}
+
+// ReconcileLand gives each repository's free land lease to its oldest waiting request, ends the
+// requests whose lease expired, and follows land commands that finished unheard.
+func (e *Engine) ReconcileLand(ctx context.Context) error {
+	at := e.Now()
+	rows, err := e.p.Query(ctx, `SELECT q.command_id::text FROM repo_land_requests q JOIN commands c ON c.id = q.command_id
+		WHERE q.status = 'landing' AND (c.status IN ('failed', 'expired', 'succeeded') OR c.expires_at <= $1)
+		ORDER BY q.id LIMIT 100`, at)
+	if err != nil {
+		return err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, id := range ids {
+		c, err := e.reg.Command(ctx, id)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if c.Status != hostclient.CommandSucceeded && c.Status != hostclient.CommandFailed {
+			c.Status = hostclient.CommandExpired
+			if c.Error == "" {
+				c.Error = "the host did not land it in time"
+			}
+		}
+		var res hostclient.CommandResult
+		if len(c.Result) > 0 {
+			_ = json.Unmarshal(c.Result, &res)
+		}
+		if err := e.finishLand(ctx, c, res); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	rows, err = e.p.Query(ctx, `SELECT DISTINCT account_id, repo FROM repo_land_requests WHERE status IN ('waiting', 'landing') LIMIT 500`)
+	if err != nil {
+		return errors.Join(append(errs, err)...)
+	}
+	type repoKey struct {
+		account int64
+		repo    string
+	}
+	keys, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (repoKey, error) {
+		var k repoKey
+		return k, row.Scan(&k.account, &k.repo)
+	})
+	if err != nil {
+		return errors.Join(append(errs, err)...)
+	}
+	for _, k := range keys {
+		if err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error { return e.grantLand(ctx, tx, k.account, k.repo) }); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// grantLand gives repo's land lease to its oldest waiting request when the lease is free, and
+// queues the land on that request's run's host. It holds the repository's advisory lock, so two
+// grants never give it twice (repo_land_leases_one_live would refuse the second anyway).
+func (e *Engine) grantLand(ctx context.Context, tx pgx.Tx, account int64, repo string) error {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, fmt.Sprintf("land:%d:%s", account, repo)); err != nil {
+		return err
+	}
+	at := e.Now()
+	// A lease past its expiry is over: its request did not finish in time.
+	expired, err := tx.Query(ctx, `UPDATE repo_land_leases SET released_at = $3
+		WHERE account_id = $1 AND repo = $2 AND released_at IS NULL AND expires_at <= $3 RETURNING id::text`, account, repo, at)
+	if err != nil {
+		return err
+	}
+	ids, err := pgx.CollectRows(expired, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if _, err := tx.Exec(ctx, `UPDATE repo_land_requests SET status = 'failed', finished_at = $2,
+			detail = 'the land lease expired before the host said how the land went: run land again'
+			WHERE lease_id = $1 AND status = 'landing'`, id, at); err != nil {
+			return err
+		}
+	}
+	var held bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM repo_land_leases WHERE account_id = $1 AND repo = $2 AND released_at IS NULL)`,
+		account, repo).Scan(&held); err != nil || held {
+		return err
+	}
+	for {
+		q, err := scanLandRequest(tx.QueryRow(ctx, `SELECT `+landRequestCols+` FROM repo_land_requests
+			WHERE account_id = $1 AND repo = $2 AND status = 'waiting' ORDER BY id LIMIT 1`, account, repo))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		// Read, not locked: the run's own move may hold its row, and never waits on this grant.
+		r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", q.RunID))
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		if err != nil || r.Step != q.Step || !landApplies(r) || (r.Status != Running && r.Status != Stalled && r.Status != WaitingGateway && r.Status != WaitingQuota) {
+			if _, err := tx.Exec(ctx, `UPDATE repo_land_requests SET status = 'canceled', finished_at = $2,
+				detail = 'the run left its land step before the land lease was free' WHERE id = $1`, q.ID, at); err != nil {
+				return err
+			}
+			continue
+		}
+		var lease string
+		if err := tx.QueryRow(ctx, `INSERT INTO repo_land_leases (account_id, repo, run_id, acquired_at, expires_at)
+			VALUES ($1, $2, $3, $4, $5) RETURNING id::text`, account, repo, q.RunID, at, at.Add(landTTL)).Scan(&lease); err != nil {
+			return err
+		}
+		args, err := json.Marshal(hostclient.RunContainerLandArgs{RunID: q.RunID, Sha: q.Sha, Attested: q.Attested, RequestID: q.ID})
+		if err != nil {
+			return err
+		}
+		c, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.RunContainerLandKind, args, landTTL, at)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE repo_land_requests SET status = 'landing', lease_id = $2, command_id = $3, started_at = $4 WHERE id = $1`,
+			q.ID, lease, c.ID, at); err != nil {
+			return err
+		}
+		if err := e.event(ctx, tx, r, "land_started", ptr(q.Step), nil,
+			fmt.Sprintf("Landing %s on %s: the run holds the repository's land lease.", shortSha(q.Sha), repo)); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(r.ID))
+		return err
+	}
+}
+
+// landCommandUpdated follows a finished run_container_land: it ends its request, releases the
+// lease, tells the orchestrator (sending the run back to Build when the land cannot go on) and
+// gives the lease to the next waiting request.
+func (e *Engine) landCommandUpdated(ctx context.Context, c fleet.Command, res hostclient.CommandResult) error {
+	if c.Status != hostclient.CommandSucceeded && c.Status != hostclient.CommandFailed && c.Status != hostclient.CommandExpired {
+		return nil // still running
+	}
+	return e.finishLand(ctx, c, res)
+}
+
+func (e *Engine) finishLand(ctx context.Context, c fleet.Command, res hostclient.CommandResult) error {
+	var account int64
+	var repo string
+	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		if err := lockQueue(ctx, tx, c.Host); err != nil {
+			return err
+		}
+		var runID string
+		if err := tx.QueryRow(ctx, `SELECT run_id::text FROM repo_land_requests WHERE command_id = $1 AND status = 'landing'`, c.ID).Scan(&runID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		// The run's row first, as a move takes it, then the request's.
+		r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1 FOR UPDATE OF r", runID))
+		if err != nil {
+			return err
+		}
+		q, err := scanLandRequest(tx.QueryRow(ctx, `SELECT `+landRequestCols+` FROM repo_land_requests WHERE command_id = $1 AND status = 'landing' FOR UPDATE`, c.ID))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		account, repo = r.Account, q.Repo
+		at := e.Now()
+		if q.LeaseID != nil {
+			if _, err := tx.Exec(ctx, `UPDATE repo_land_leases SET released_at = $2 WHERE id = $1 AND released_at IS NULL`, *q.LeaseID, at); err != nil {
+				return err
+			}
+		}
+		status, detail := landFailed, ""
+		var l *runner.LandResult
+		if c.Status == hostclient.CommandSucceeded && res.RunContainer != nil && res.RunContainer.Land != nil && res.RunContainer.Land.Sha == q.Sha {
+			l = res.RunContainer.Land
+		}
+		switch {
+		case l == nil:
+			detail = c.Error
+			if detail == "" {
+				detail = "the host reported no result"
+			}
+			if c.Status == hostclient.CommandExpired {
+				detail = "the host did not land it in time: " + detail
+			}
+		case l.Outcome == runner.LandLanded && commitRe.MatchString(l.Landed):
+			status, detail = landLanded, l.Detail
+		case l.Outcome == runner.LandConflict:
+			status, detail = runner.LandConflict, l.Conflict
+		case l.Outcome == runner.LandChecksFailed, l.Outcome == runner.LandPublicFailed:
+			status, detail = l.Outcome, failedChecksText(l)
+		default:
+			detail = l.Detail
+		}
+		q.Status, q.Detail = status, detail
+		if l != nil {
+			q.Attempts, q.Rechecked, q.BaseSha = l.Attempts, l.Rechecked, l.Base
+			if status == landLanded {
+				q.LandedSha = l.Landed
+			}
+		}
+		if _, err := tx.Exec(ctx, `UPDATE repo_land_requests SET status = $2, detail = $3, attempts = $4, rechecked = $5, base_sha = $6,
+			landed_sha = $7, finished_at = $8 WHERE id = $1`, q.ID, q.Status, q.Detail, q.Attempts, q.Rechecked, q.BaseSha, q.LandedSha, at); err != nil {
+			return err
+		}
+		if err := e.event(ctx, tx, r, "land_"+landEventKind(status), ptr(q.Step), nil, landEventText(q)); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(r.ID)); err != nil {
+			return err
+		}
+		active := r.Status == Running || r.Status == Stalled || r.Status == WaitingGateway || r.Status == WaitingQuota
+		if !active || r.Step != q.Step {
+			return nil // the run moved on or ended: nothing to tell
+		}
+		if r.Status == Stalled {
+			if err := e.unstall(ctx, tx, r, "Resumed: the land service finished."); err != nil {
+				return err
+			}
+			r.Status = Running
+		}
+		if r.Status == WaitingGateway || r.Status == WaitingQuota {
+			if err := e.setContainerWait(ctx, tx, r, Running); err != nil {
+				return err
+			}
+			r.Status = Running
+		}
+		switch status {
+		case landLanded:
+			return e.sendInput(ctx, tx, r, "message", "Landed", landedMessage(r, q), nil)
+		case landFailed:
+			return e.sendInput(ctx, tx, r, "message", "Land did not finish", fmt.Sprintf("Landing %s did not finish: %s\n\nNothing was "+
+				"pushed by a land that failed this way unless the message says so. Run intelligence workflow land --run %s again to retry it.",
+				shortSha(q.Sha), strings.TrimSpace(detail), r.ID), nil)
+		}
+		return e.sendBackFromLand(ctx, tx, r, q)
+	})
+	if err != nil || repo == "" {
+		return err
+	}
+	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error { return e.grantLand(ctx, tx, account, repo) })
+}
+
+func landEventKind(status string) string {
+	switch status {
+	case landLanded:
+		return "landed"
+	case landFailed:
+		return "failed"
+	}
+	return "refused"
+}
+
+func landEventText(q landRequest) string {
+	switch q.Status {
+	case landLanded:
+		how := "as " + shortSha(q.LandedSha) + ", rebased"
+		if q.LandedSha == q.Sha {
+			how = "as it was"
+		}
+		checks := "the checks ran again on the result"
+		if !q.Rechecked {
+			checks = "its tree was the one whose checks passed"
+		}
+		return fmt.Sprintf("Landed %s on %s %s on %s, in %d %s; %s.", shortSha(q.Sha), q.Repo, how,
+			shortSha(q.BaseSha), q.Attempts, plural(q.Attempts, "try", "tries"), checks)
+	case runner.LandConflict:
+		return fmt.Sprintf("Landing %s on %s conflicts with the base branch: nothing was pushed (repo_land_requests.detail has the conflict).",
+			shortSha(q.Sha), q.Repo)
+	case runner.LandChecksFailed, runner.LandPublicFailed:
+		return fmt.Sprintf("Landing %s on %s: %s, nothing was pushed (repo_land_requests.detail has the output).", shortSha(q.Sha), q.Repo,
+			strings.ReplaceAll(q.Status, "_", " "))
+	}
+	return fmt.Sprintf("Landing %s on %s: %s. %s", shortSha(q.Sha), q.Repo, strings.ReplaceAll(q.Status, "_", " "), lastLines(q.Detail, 30))
+}
+
+// failedChecksText is the failing checks of a land, with the tails of their output.
+func failedChecksText(l *runner.LandResult) string {
+	var b strings.Builder
+	b.WriteString(l.Detail)
+	for _, c := range l.Checks {
+		if c.Result == runner.GatePass || c.Result == runner.GateSkipped {
+			continue
+		}
+		fmt.Fprintf(&b, "\n\n- %s (%s): %s", c.Name, c.Run, c.Result)
+		if tail := lastLines(strings.TrimSpace(c.Output), 20); tail != "" {
+			fmt.Fprintf(&b, "\n\n```\n%s\n```", tail)
+		}
+	}
+	return b.String()
+}
+
+// buildStep is the step a land sends a run back to: the step with id build, else the first work
+// step before the land step; -1 when there is none.
+func buildStep(r run) int {
+	if i := r.Def.Index("build"); i >= 0 && i < r.Step {
+		return i
+	}
+	for i := 0; i < r.Step && i < len(r.Def.Steps); i++ {
+		if r.Def.Steps[i].Kind == KindStep {
+			return i
+		}
+	}
+	return -1
+}
+
+// sendBackFromLand sends r back to its build step with why q did not land, or, the third time for
+// the same reason, has its orchestrator ask Zach.
+func (e *Engine) sendBackFromLand(ctx context.Context, tx pgx.Tx, r run, q landRequest) error {
+	reason := map[string]string{runner.LandConflict: "conflicts with the base branch", runner.LandChecksFailed: "fails its required checks after the rebase",
+		runner.LandPublicFailed: "fails the public-repository check on the rebased range"}[q.Status]
+	var before int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM repo_land_requests WHERE run_id = $1 AND status = $2 AND sent_back`, r.ID, q.Status).Scan(&before); err != nil {
+		return err
+	}
+	to := buildStep(r)
+	detail := strings.TrimSpace(q.Detail)
+	if before >= maxLandSendBacks || to < 0 {
+		why := fmt.Sprintf("it has been sent back to Build %d times for this", before)
+		if to < 0 {
+			why = "the workflow has no build step to send it back to"
+		}
+		return e.sendInput(ctx, tx, r, "message", "Land needs Zach", fmt.Sprintf("Landing %s %s, and %s. Ask Zach with intelligence workflow ask "+
+			"(blocked by: other), with what follows, and what you think should happen.\n\n%s", shortSha(q.Sha), reason, why, detail), nil)
+	}
+	why := fmt.Sprintf("the land service could not land %s: it %s. Fix it on top of the base branch (git fetch origin, then rebase on it "+
+		"and resolve, or fix the check), commit, and bring the run back to its land step.\n\n%s", shortSha(q.Sha), reason, detail)
+	msg, err := e.move(withServiceMove(ctx), tx, r, Move{Move: "back", Step: r.Def.Steps[to].ID, Why: why})
+	if err != nil {
+		return err
+	}
+	if err := e.checkpointContainer(ctx, tx, r, "back"); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE repo_land_requests SET sent_back = true WHERE id = $1`, q.ID); err != nil {
+		return err
+	}
+	r.Step = to
+	return e.sendInput(ctx, tx, r, "message", "Sent back to Build by the land service",
+		fmt.Sprintf("The land service sent this run back to step %d (%s): landing %s %s (%d of %d send-backs before Zach is asked).\n\n%s",
+			to+1, r.Def.Steps[to].Title, shortSha(q.Sha), reason, before+1, maxLandSendBacks+1, msg), nil)
+}
+
+type serviceMoveKey struct{}
+
+// withServiceMove marks a move Intelligence makes itself (the land service sending a run back), not
+// an agent through the run's agent socket: there is no host report of its agents.
+func withServiceMove(ctx context.Context) context.Context {
+	return context.WithValue(ctx, serviceMoveKey{}, true)
+}
+
+func serviceMoveFrom(ctx context.Context) bool {
+	v, _ := ctx.Value(serviceMoveKey{}).(bool)
+	return v
+}

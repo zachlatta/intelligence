@@ -48,7 +48,7 @@ type RunAgent struct {
 const maxRunAgents = 500
 
 // stampedMoves are the moves the socket adds HEAD and the run's agents to.
-var stampedMoves = map[string]bool{"next": true, "skip": true, "done": true, "back": true, "review": true}
+var stampedMoves = map[string]bool{"next": true, "skip": true, "done": true, "back": true, "review": true, "land": true}
 
 func movesStamped(body []byte) bool {
 	var m struct {

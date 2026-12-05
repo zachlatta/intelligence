@@ -25,6 +25,10 @@ const (
 	// at one commit, in its container on a scratch checkout of it; the server keeps the outcomes as
 	// that commit's gate attestations. It may run as long as the command lives.
 	RunContainerGateKind = "run_container_gate"
+	// RunContainerLandKind lands a run's commit while the server holds its repository's land lease:
+	// rebase on the base branch, recheck, public checks on the rebased range, push. It may run as
+	// long as the command lives.
+	RunContainerLandKind = "run_container_land"
 )
 
 // RunContainers runs a host's V2 run containers (runner.Manager).
@@ -35,6 +39,8 @@ type RunContainers interface {
 	Remove(ctx context.Context, runID string, collect bool) (runner.RemoveResult, error)
 	// Gate runs the run's declared checks at sha.
 	Gate(ctx context.Context, runID, sha string) (runner.GateResult, error)
+	// Land lands sha, rechecking unless its rebased tree is attested's.
+	Land(ctx context.Context, runID, sha, attested string) (runner.LandResult, error)
 	// Paseo is the run's own Paseo daemon, over the socket its container serves.
 	Paseo(ctx context.Context, runID string) (*paseo.Client, error)
 }
@@ -95,6 +101,15 @@ type RunContainerGateArgs struct {
 	Step  int    `json:"step"`
 }
 
+// RunContainerLandArgs lands the run's commit Sha under land request RequestID; Attested is a
+// commit whose checks passed ("" none).
+type RunContainerLandArgs struct {
+	RunID     string `json:"runId"`
+	Sha       string `json:"sha"`
+	Attested  string `json:"attested,omitempty"`
+	RequestID int64  `json:"requestId"`
+}
+
 var commitIDPattern = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 
 // RunContainerResult carries the one outcome its command kind has; the others stay nil.
@@ -104,6 +119,7 @@ type RunContainerResult struct {
 	Checkpoint *runner.CheckpointResult `json:"checkpoint,omitempty"`
 	Remove     *runner.RemoveResult     `json:"remove,omitempty"`
 	Gate       *runner.GateResult       `json:"gate,omitempty"`
+	Land       *runner.LandResult       `json:"land,omitempty"`
 }
 
 var checkpointReasons = map[string]bool{"next": true, "back": true, "skip": true, "done": true, "manual": true}
@@ -168,13 +184,22 @@ func parseRunContainer(kind string, decode func(any) error) (any, error) {
 			return nil, errors.New("run_container_gate needs runId, a commit's sha and a step")
 		}
 		return a, nil
+	case RunContainerLandKind:
+		var a RunContainerLandArgs
+		if err := decode(&a); err != nil {
+			return nil, err
+		}
+		if !runIDOK(a.RunID) || !commitIDPattern.MatchString(a.Sha) || (a.Attested != "" && !commitIDPattern.MatchString(a.Attested)) || a.RequestID <= 0 {
+			return nil, errors.New("run_container_land needs runId, a commit's sha and a requestId")
+		}
+		return a, nil
 	}
 	return nil, fmt.Errorf("unknown command kind %q", kind)
 }
 
 func isRunContainerKind(kind string) bool {
 	switch kind {
-	case RunContainerCreateKind, RunContainerExecKind, RunContainerCheckpointKind, RunContainerRemoveKind, RunContainerGateKind:
+	case RunContainerCreateKind, RunContainerExecKind, RunContainerCheckpointKind, RunContainerRemoveKind, RunContainerGateKind, RunContainerLandKind:
 		return true
 	}
 	return false
@@ -211,6 +236,13 @@ func executeRunContainer(ctx context.Context, rc RunContainers, parsed any) (Com
 			return CommandResult{}, err
 		}
 		out.Gate = &r
+	case RunContainerLandArgs:
+		var r runner.LandResult
+		r, err = rc.Land(ctx, a.RunID, a.Sha, a.Attested)
+		if err != nil {
+			return CommandResult{}, err
+		}
+		out.Land = &r
 	default:
 		return CommandResult{}, errors.New("not a run container command")
 	}

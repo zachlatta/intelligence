@@ -695,6 +695,70 @@ func (m *Manager) Gate(ctx context.Context, runID, sha string) (GateResult, erro
 	return g, nil
 }
 
+// LandTokenTTL bounds the gateway token a land pushes with.
+const LandTokenTTL = 30 * time.Minute
+
+// Land lands sha (`intelligence runner land`, in the container): it rebases it on the base branch,
+// rechecks unless the tree is attested's, runs the public checks on the rebased range and pushes.
+// For an https repository the host first derives a gateway token with only the git and land routes,
+// for this land alone, and leaves it in the land's out directory, which is removed afterwards. Like
+// Gate, it does not hold the run's lock.
+func (m *Manager) Land(ctx context.Context, runID, sha, attested string) (LandResult, error) {
+	r := m.get(runID)
+	if r == nil {
+		return LandResult{}, ErrNoRun
+	}
+	if r.st.Session {
+		return LandResult{}, errors.New("a Grimm session's container does not land")
+	}
+	if r.st.Repo == "" {
+		return LandResult{}, ErrNoCheckout
+	}
+	if !shaRE.MatchString(sha) || (attested != "" && !shaRE.MatchString(attested)) {
+		return LandResult{}, fmt.Errorf("%q is not a commit's id", sha)
+	}
+	name := "land-" + sha[:12]
+	out := filepath.Join(r.dir, "io", name)
+	defer func() { _ = os.RemoveAll(out) }()
+	if err := os.MkdirAll(out, 0o700); err != nil {
+		return LandResult{}, err
+	}
+	if strings.HasPrefix(r.st.Repo, "https://") {
+		g, err := m.api.deriveLandToken(ctx, r.st.Root, r.st.Container, LandTokenTTL)
+		if err != nil {
+			return LandResult{}, fmt.Errorf("the land token: %w", err)
+		}
+		b, err := json.Marshal(g)
+		if err != nil {
+			return LandResult{}, err
+		}
+		if err := writeFileAtomic(filepath.Join(out, LandTokenName), b, 0o600); err != nil {
+			return LandResult{}, err
+		}
+	}
+	argv := []string{"intelligence", "runner", "land", "--sha", sha}
+	if attested != "" {
+		argv = append(argv, "--attested", attested)
+	}
+	argv = append(argv, "--out", filepath.Join(IODir, name))
+	res, err := m.cfg.Engine.Exec(ctx, r.st.Container, m.cfg.User, WorkDir, argv)
+	_ = os.Remove(filepath.Join(out, LandTokenName))
+	if err != nil {
+		return LandResult{}, err
+	}
+	if res.ExitCode != 0 {
+		return LandResult{}, fmt.Errorf("the runner could not land (exit %d): %s", res.ExitCode, lastLines(Redact(res.Output), 20))
+	}
+	l, err := ReadLandResult(out)
+	if err != nil {
+		return LandResult{}, err
+	}
+	if l.Sha != sha {
+		return LandResult{}, fmt.Errorf("the runner landed %s, not %s", short(l.Sha), short(sha))
+	}
+	return l, nil
+}
+
 func lastLines(s string, n int) string {
 	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
 	if len(lines) > n {
