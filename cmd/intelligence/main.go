@@ -163,7 +163,10 @@ type serverSettings struct {
 	AssemblyAIKey        string   // ASSEMBLYAI_API_KEY: for the chat box's dictation; unset turns it off
 	DictationKeyterms    []string // DICTATION_KEYTERMS: extra comma-separated keyterms appended to defaults
 	GrimmHost            string   // GRIMM_DEFAULT_HOST: the host a new Grimm session starts on unless another is picked
-	HostMonitoringOrder  []string // HOST_MONITORING_ORDER: comma-separated hosts to list first on /resources
+	// GRIMM_CONTAINER_RUNTIME=on lets a Grimm session be made on the V2 container runtime (placed by
+	// the pool scheduler, run in a run container); unset or off, every session is V1 (Paseo).
+	GrimmContainerRuntime bool
+	HostMonitoringOrder   []string // HOST_MONITORING_ORDER: comma-separated hosts to list first on /resources
 	// PDW_URL (an HTTPS origin), PDW_API_KEY (a feed:voice-memos key) and PDW_INTELLIGENCE_ACCOUNT
 	// (the username whose workflows its voice memos start) turn voice memo triggers on; unset, they are off.
 	PDWURL, PDWKey, PDWAccount string
@@ -228,6 +231,13 @@ func serverConfig(getenv func(string) string) (serverSettings, error) {
 		RuntimeImagePublishers: parseHostOrder(getenv("RUNTIME_IMAGE_PUBLISHERS"))}
 	if c.BinDir == "" {
 		c.BinDir = "/usr/local/share/intelligence/host"
+	}
+	switch v := strings.TrimSpace(getenv("GRIMM_CONTAINER_RUNTIME")); v {
+	case "", "off":
+	case "on":
+		c.GrimmContainerRuntime = true
+	default:
+		return c, fmt.Errorf("GRIMM_CONTAINER_RUNTIME=%q: want on or off", v)
 	}
 	var err error
 	if c.RunCheckpoints, err = runCheckpointsConfig(getenv); err != nil {
@@ -607,7 +617,7 @@ func serve(ctx context.Context) error {
 			PDWURL: c.PDWURL, PDWKey: c.PDWKey, PDWAccount: c.PDWAccount, VoiceMemoInterval: c.VoiceMemoInterval,
 			HostAlerts: hostAlerts(c), NotifyLocation: c.NotifyLocation, VAPID: c.VAPID, SecretBox: c.SecretBox, Timing: timed,
 			BrokerEndpoints:  subbroker.DefaultEndpoints(os.Getenv),
-			GrimmDefaultHost: c.GrimmHost, HostMonitoringOrder: c.HostMonitoringOrder,
+			GrimmDefaultHost: c.GrimmHost, GrimmContainerRuntime: c.GrimmContainerRuntime, HostMonitoringOrder: c.HostMonitoringOrder,
 			DevboxReconciler: c.DevboxReconciler, DevboxDetector: c.DevboxDetector,
 			DevboxGitToken: c.DevboxGitToken, DevboxGitUserName: c.DevboxGitUserName,
 			DevboxGitUserEmail: c.DevboxGitUserEmail, DevboxTailnetDomain: c.DevboxTailnetDomain, DevboxPDW: c.DevboxPDW,

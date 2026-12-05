@@ -63,6 +63,10 @@ type Config struct {
 	// GrimmDefaultHost is the host Grimm's new-session form picks first when it is online
 	// (GRIMM_DEFAULT_HOST); "" picks the first online host.
 	GrimmDefaultHost string
+	// GrimmContainerRuntime lets Grimm sessions run on the V2 container runtime
+	// (GRIMM_CONTAINER_RUNTIME): the pool scheduler places them and launches their containers.
+	// Off, a session asking for it is refused and every session is V1 (Paseo).
+	GrimmContainerRuntime bool
 	// HostMonitoringOrder is the hosts Host monitoring (/resources) lists first, in order
 	// (HOST_MONITORING_ORDER); remaining hosts follow in their existing order.
 	HostMonitoringOrder []string
@@ -240,7 +244,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	store := accounts.New(cfg.DB, roles)
 	a := &app{cfg: cfg, routes: http.NewServeMux(), store: store, reg: reg, changes: changes, wf: workflow.NewEngine(cfg.DB, cfg.Now)}
 	a.wf.Changes = changes
-	a.grimm = &grimm.Service{DB: cfg.DB, Now: cfg.Now, Workflows: a.wf}
+	a.grimm = &grimm.Service{DB: cfg.DB, Now: cfg.Now, Workflows: a.wf, ContainerRuntime: cfg.GrimmContainerRuntime}
 	if cfg.VAPID != nil {
 		a.push = &webpush.Store{
 			DB:     cfg.DB,
@@ -307,9 +311,13 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		go a.runQueueKicks(cfg.Context, a.startQueued)
 		a.wf.Deferred = a.background
 		go a.wf.RunQueue(cfg.Context, cfg.QueueInterval)
-		// V2 container runs: placed on their pool's hosts, and again when a host is lost. V1 runs
-		// and paseo hosts are the queue's.
-		go (&scheduler.Scheduler{DB: cfg.DB, Now: cfg.Now}).Run(cfg.Context, cfg.SchedulerInterval)
+		// V2 container runs and container Grimm sessions: placed on their pool's hosts, and again
+		// when a host is lost. V1 runs, sessions and paseo hosts are the queue's and the supervisor's.
+		sched := &scheduler.Scheduler{DB: cfg.DB, Now: cfg.Now}
+		if cfg.GrimmContainerRuntime {
+			sched.LaunchSession = a.grimm.LaunchContainer
+		}
+		go sched.Run(cfg.Context, cfg.SchedulerInterval)
 		go a.wf.RunStartRetries(cfg.Context)
 		go a.wf.RunStallWatchdog(cfg.Context)
 		go a.wf.RunInterruptionRecovery(cfg.Context)

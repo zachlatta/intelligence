@@ -889,3 +889,26 @@ func TestServerConfigParsesRuntimeImagePublishers(t *testing.T) {
 		t.Errorf("RuntimeImagePublishers = %v", c.RuntimeImagePublishers)
 	}
 }
+
+// GRIMM_CONTAINER_RUNTIME turns V2 container Grimm sessions on; unset (the default) or off keeps
+// every session on V1 Paseo, and anything else is refused.
+func TestServerConfigReadsTheGrimmContainerRuntimeSwitch(t *testing.T) {
+	base := map[string]string{"DATABASE_URL": "postgres://app:p@db/app", "READONLY_DATABASE_URL": "postgres://ro:p@db/app"}
+	for v, want := range map[string]bool{"": false, "off": false, "on": true} {
+		e := map[string]string{"GRIMM_CONTAINER_RUNTIME": v}
+		for k, x := range base {
+			e[k] = x
+		}
+		c, err := serverConfig(env(e))
+		if err != nil || c.GrimmContainerRuntime != want {
+			t.Errorf("GRIMM_CONTAINER_RUNTIME=%q: %v, %v", v, c.GrimmContainerRuntime, err)
+		}
+	}
+	e := map[string]string{"GRIMM_CONTAINER_RUNTIME": "yes"}
+	for k, x := range base {
+		e[k] = x
+	}
+	if _, err := serverConfig(env(e)); err == nil || !strings.Contains(err.Error(), "GRIMM_CONTAINER_RUNTIME") {
+		t.Errorf("GRIMM_CONTAINER_RUNTIME=yes: %v", err)
+	}
+}

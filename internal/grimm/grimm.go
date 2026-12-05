@@ -97,6 +97,9 @@ type Service struct {
 	Workflows *workflow.Engine
 	Push      PushSender
 	Devbox    DevboxProposer // nil: burst devboxes are not configured on this server
+	// ContainerRuntime lets a session be made on the V2 container runtime (GRIMM_CONTAINER_RUNTIME).
+	// Off (the default), runtime container is refused and every session is V1 (paseo).
+	ContainerRuntime bool
 
 	// Optional overrides for manager prompt versioning (defaults to CurrentPromptVersion,
 	// ManagerPromptFingerprint and PromptUpdateSummary).

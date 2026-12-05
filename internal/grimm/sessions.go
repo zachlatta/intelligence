@@ -41,8 +41,13 @@ type NewSession struct {
 	Sandbox            bool   `json:"sandbox"`
 	SandboxImage       string `json:"sandboxImage"`
 	// Runtime is what the session's manager and workers run on: "" or paseo (V1, the host's Paseo
-	// daemon). container (V2) is refused until that runtime is enabled.
+	// daemon), or container (V2: one container the pool scheduler places), which is refused unless
+	// the server has it on (Service.ContainerRuntime, GRIMM_CONTAINER_RUNTIME).
 	Runtime string `json:"runtime,omitempty"`
+	// Pool is the pool a container session waits in for a host ("" is the default pool); a
+	// container session's Host is optional ("" or auto: any host of the pool) and its Repo is the
+	// repository's https URL.
+	Pool string `json:"pool,omitempty"`
 }
 
 // managerSpeed checks a manager provider and speed together: the default manager is Claude,
@@ -90,10 +95,14 @@ func (s *Service) CreateSession(ctx context.Context, account int64, n NewSession
 	n.ManagerServiceTier = strings.ToLower(strings.TrimSpace(n.ManagerServiceTier))
 	n.SandboxImage = strings.TrimSpace(n.SandboxImage)
 	n.Runtime = strings.ToLower(strings.TrimSpace(n.Runtime))
-	if err := workflow.CheckRuntime(n.Runtime); err != nil {
-		return "", badRequest("%v", err)
+	n.Pool = strings.TrimSpace(n.Pool)
+	container := n.Runtime == workflow.RuntimeContainer && s.ContainerRuntime
+	if !container {
+		if err := workflow.CheckRuntime(n.Runtime); err != nil {
+			return "", badRequest("%v", err)
+		}
+		n.Runtime = workflow.RuntimePaseo
 	}
-	n.Runtime = workflow.RuntimePaseo
 	if !n.Sandbox {
 		n.SandboxImage = ""
 	}
@@ -119,6 +128,9 @@ func (s *Service) CreateSession(ctx context.Context, account int64, n NewSession
 	}
 	if n.MaxWorkers < 1 || n.MaxWorkers > MaxWorkersLimit {
 		return "", badRequest("the worker cap must be 1 to %d", MaxWorkersLimit)
+	}
+	if container {
+		return s.createContainerSession(ctx, account, n)
 	}
 	if !hostclient.ValidName(n.Host) {
 		return "", badRequest("pick a host")
@@ -437,6 +449,9 @@ func (s *Service) ArchiveSession(ctx context.Context, account int64, id string, 
 		sess, err := activeSession(ctx, tx, account, id)
 		if err != nil {
 			return err
+		}
+		if sess.Runtime == workflow.RuntimeContainer {
+			return s.archiveContainerSession(ctx, tx, sess)
 		}
 		if _, err := s.archiveWorkersOpts(ctx, tx, sess, "", "human", true); err != nil {
 			return err

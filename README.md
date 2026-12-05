@@ -907,9 +907,11 @@ creates and removes them; V1's `--network host` sandboxes are untouched.
 ### Run containers (V2)
 
 `internal/runner` runs a V2 workflow run (`workflow_runs.runtime = 'container'`) in one container
-per run, from the runtime image, on the run's fenced network. Nothing in V1 starts one: the pool
-scheduler (below) places container runs on hosts, but nothing yet sends a placed run's
-`run_container_create`, and a host only runs them with `HOST_RUNNER=on`.
+per run, from the runtime image, on the run's fenced network, and a V2 Grimm session's container
+the same way, keyed by the session's id (Grimm on containers (V2), below). Nothing in V1 starts
+one: the pool scheduler (below) places container runs on hosts, but nothing yet sends a placed
+run's `run_container_create` (a placed container session's is sent, with
+`GRIMM_CONTAINER_RUNTIME=on`), and a host only runs them with `HOST_RUNNER=on`.
 
 - **Host commands.** `run_container_create {runId, generation, image (pinned by digest), repo,
   branch, base, cpus, memoryMb, pidsLimit, providers, routes, capTokens, noPaseo, noRestore,
@@ -1723,8 +1725,9 @@ capacity frame arrives. Nothing in V1's queue reads the capacity: it still admit
 ### Pool scheduler (V2)
 
 `internal/scheduler` places V2 container runs (`workflow_runs.runtime = 'container'`, not enabled
-yet) on hosts. V1 (`paseo`) runs and hosts are never its business: the queue above still places
-them. The server runs a pass every 15 seconds.
+yet) and container Grimm sessions (Grimm on containers (V2), below) on hosts. V1 (`paseo`) runs,
+sessions and hosts are never its business: the queue above still places them. The server runs a
+pass every 15 seconds.
 
 A container run waits in its account's pool, not on a host: `scheduler.Enqueue` keeps what it
 needs in `run_placements` (CPUs, memory and disk to book, whole GPUs with a least VRAM and a model
@@ -1757,6 +1760,53 @@ its run credentials revoked (`host_lost`), a `host_lost` event, and waits in its
 of the others, to go on from its current step on another host: once. That placement is a
 `reschedule` in `workflow_run_host_moves`. A run that loses a second host fails. An intermittent
 host that is away keeps its runs.
+
+### Grimm on containers (V2)
+
+A Grimm session can run on the V2 container runtime (`grimm_sessions.runtime = 'container'`)
+instead of a host's Paseo daemon, only when the server has `GRIMM_CONTAINER_RUNTIME=on`. Off (the
+default), `POST /api/grimm/sessions` with `"runtime": "container"` answers 400 (container runtime
+not enabled yet) and every session is V1 (`paseo`), untouched: the supervisor, sandbox removal and
+workflow-run links read only `runtime = 'paseo'` sessions.
+
+- **Create.** `POST /api/grimm/sessions {"runtime": "container", "repo":
+  "https://github.com/<owner>/<repo>", "pool", "host", "base", "title", ...}`. The repository is its
+  https URL (the container clones it), not a host directory; `host` is optional (empty or `auto`:
+  any host of the pool; a host of the account pins it there); `pool` defaults to `default`;
+  `sandbox` is refused (the container is the sandbox). The session starts with no host
+  (`grimm_sessions.host` empty, `pool` set), and `scheduler.EnqueueSession` keeps its request in
+  `grimm_session_placements` (the scheduler's defaults: 1 CPU, 4 GiB, 20 GiB disk). A pool no host
+  of which could ever take it answers 409.
+- **Placement.** The pool scheduler places waiting sessions before the pool's runs (a person waits
+  on each), on the same filters and scores, and records each decision in `scheduler_decisions`
+  with `session_id` (exactly one of `run_id` and `session_id`). A placed session books its request
+  against its host while it is active (and a run slot), counted as starting until its container
+  reports `ready`. A session waiting says why in `grimm_session_placements.queue_reason`.
+- **Launch.** Placing sets `grimm_sessions.host` and the placement's container `generation` (0,
+  then one more each time it is placed again), and `grimm.Service.LaunchContainer` queues a
+  `run_container_create` with `session: true` for that host: the session's id as `runId`, the newest
+  `runtime_images.image_ref`, the session's repository, its branch `grimm/<id8>` and base, the
+  booked CPUs and memory, and the manager's provider for the gateway token. With no published
+  runtime image the launch fails, the placement rolls back and the session waits. A
+  `container_placed` event says where.
+- **The container.** The host runs it as a run container keyed by the session's id (Run
+  containers (V2), above), with these differences: its run credential is the session's (`POST
+  /api/v2/grimm/sessions/{id}/credentials`, `run_credentials.grimm_session_id`), it reports its
+  phases to `POST /api/v2/grimm/sessions/{id}/container` (`grimm_session_containers`,
+  `grimm_session_container_events`; only from the host it is placed on, never an older
+  generation), it keeps no checkpoints (nothing is restored, `run_container_checkpoint` is refused,
+  removal collects nothing), and its agent socket forwards only `/v2/git-credential`, never a
+  workflow run's routes.
+- **A lost host.** A session whose host is lost (as for runs, above) has its run credentials
+  revoked (`host_lost`), a `lost` decision, and waits again ahead of the others; it is placed again
+  on the next generation however many hosts it loses: a conversation does not fail.
+- **End.** Ending the session (`POST /api/grimm/sessions/{id}/archive`) queues a
+  `run_container_remove` for its host and archives it, which frees its room and revokes its run
+  credentials.
+
+Not yet: the supervisor does not yet start the session's manager and workers in the container's
+Paseo daemon (the host reaches it over the session's socket, `runner.Manager.Paseo`), so a
+container session's messages wait; and its workers share its one container.
 
 ### The eBPF probe
 
@@ -4627,6 +4677,9 @@ Server:
 - `HOST_BINARIES`: where the host binaries are; default `/usr/local/share/intelligence/host`.
 - `GRIMM_DEFAULT_HOST`: optional; the host Grimm's new-session form picks first when it is online
   (where the manager and its workers run). Unset, the first online host.
+- `GRIMM_CONTAINER_RUNTIME`: optional (V2); `on` lets a Grimm session run on the container runtime
+  (Grimm on containers (V2)); unset or `off`, every session is V1 (Paseo). Anything else stops the
+  server.
 - `HOST_MONITORING_ORDER`: optional; comma-separated host names to list first on Host monitoring
   (`/resources`), in that order (for example `host-a,host-b,host-c`). Remaining hosts follow by
   name. Unset, all hosts are listed by name.
