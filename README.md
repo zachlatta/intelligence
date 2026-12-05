@@ -854,7 +854,11 @@ catalog in the `hosts.providers` shape. `runtime_image_models` reads that catalo
 `provider_models`' columns, by `digest`, so a run's models become a property of its image rather
 than of a host's daemon. Claude Code and Codex list their models offline; Antigravity's list comes
 from its backend, so it is recorded unavailable. A host with `HOST_RUNNER=on` runs it as a run
-container (Run containers (V2)); V1 hosts, sandboxes and devboxes are unchanged.
+container (Run containers (V2)), from the newest published image; V1 hosts, sandboxes and devboxes
+are unchanged. The image builder rebuilds and publishes it every Monday, Wednesday and Friday
+(`deploy/runtime/rebuild` and its user timer), after the devbox image, normally with the same
+refreshed pins. Each container host pulls it with its own Docker login to GHCR, a `read:packages` token
+that `deploy/runtime/registry-login` hands to `docker login` (`deploy/runtime/README.md`).
 
 ### Run network isolation (V2)
 
@@ -5121,7 +5125,8 @@ Host (in `~/.config/intelligence/host.env`):
 - `HOST_GATEWAY_AGENTS`: `off` starts new agents as without gateway mode (`HOST_AGENT_PROXY`, the
   leased logins) while the relay keeps serving the agents already pointed at it; default `on`.
 - `HOST_RUNNER`: `on` lets this host run V2 run containers (Run containers (V2), above: the
-  `run_container_*` commands); default `off`, and the host refuses them. It needs Docker and nft.
+  `run_container_*` commands); default `off`, and the host refuses them. It needs Docker and nft,
+  and a Docker login that can pull the private runtime image (`deploy/runtime/registry-login`).
 - `HOST_RUNNER_GATEWAY_URL`: required with `HOST_RUNNER`; the gateway's provider routes as run
   containers reach them, `https://<gateway>:<port>` (their `INTELLIGENCE_GATEWAY_URL`).
 - `HOST_RUNNER_GATEWAY_ADDRS`: required with `HOST_RUNNER`; the gateway's addresses,

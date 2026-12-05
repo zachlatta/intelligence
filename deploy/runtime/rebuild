@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Rebuild the intelligence-runtime image with current tools, push it and publish it, unattended:
+#
+#   1. refresh every pinned input to releases at least a day old (deploy/devbox/refreshversions,
+#      the devbox rebuild's own), into a copy of versions.env under .factory-scratch (the committed
+#      file is the baseline, not changed);
+#   2. build, check and push the image from this checkout with that copy (build, RUNTIME_PUSH=1);
+#   3. publish it (intelligence runtime-image publish): the server checks the manifest again and
+#      records it in runtime_images, where the newest published image is the one new run
+#      containers start from.
+#
+# Run it on a permanent host named in the server's RUNTIME_IMAGE_PUBLISHERS, from a clean checkout
+# of main (deploy/runtime/systemd/runtime-image-rebuild.service updates its own checkout before
+# each run, then runs this). It needs what build needs, a `docker login ghcr.io` that may write
+# packages, and this host's Intelligence key (~/.config/intelligence/host.env and host.key, or
+# HOST_SERVER and HOST_KEY_FILE in the environment).
+#
+# Environment:
+#   RUNTIME_GATEWAY_CA            required: the gateway CA certificate (no key) the image trusts
+#   RUNTIME_REBUILD_NO_PUBLISH=1  build and check only: no push, no publish, no CA needed
+#   RUNTIME_REBUILD_SKIP_REFRESH=1  build from the committed versions.env
+#   RUNTIME_REBUILD_CLI           the intelligence binary that publishes (default: built from this
+#                                 checkout, since the host's installed one may predate it)
+#   RUNTIME_REGISTRY, RUNTIME_AGY passed to build
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(git -C "$here" rev-parse --show-toplevel)
+scratch="$repo/.factory-scratch/runtime"
+mkdir -p "$scratch"
+registry=${RUNTIME_REGISTRY:-ghcr.io/zachlatta/intelligence-runtime}
+
+die() { echo "rebuild: $*" >&2; exit 1; }
+
+publish=1
+if [ "${RUNTIME_REBUILD_NO_PUBLISH:-}" = 1 ]; then
+  publish=""
+fi
+if [ -n "$publish" ]; then
+  [ -n "${RUNTIME_GATEWAY_CA:-}" ] ||
+    die "RUNTIME_GATEWAY_CA is not set: the server publishes no image without the gateway CA"
+  [ -f "$RUNTIME_GATEWAY_CA" ] || die "RUNTIME_GATEWAY_CA: no file $RUNTIME_GATEWAY_CA"
+fi
+
+# One rebuild at a time on this checkout.
+exec 9>"$scratch/rebuild.lock"
+flock -n 9 || die "another rebuild holds $scratch/rebuild.lock"
+
+[ -z "$(git -C "$repo" status --porcelain -- Dockerfile.runner deploy cmd internal go.mod go.sum)" ] ||
+  die "the checkout has local changes; rebuild publishes only committed code"
+echo "rebuild: $(git -C "$repo" rev-parse HEAD) ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
+
+versions="$scratch/versions.rebuild.env"
+if [ "${RUNTIME_REBUILD_SKIP_REFRESH:-}" = 1 ]; then
+  cp "$repo/deploy/devbox/versions.env" "$versions"
+else
+  (cd "$repo" && go run ./deploy/devbox/refreshversions -in deploy/devbox/versions.env -out "$versions")
+fi
+
+cli=${RUNTIME_REBUILD_CLI:-}
+if [ -n "$publish" ] && [ -z "$cli" ]; then
+  cli="$scratch/intelligence-rebuild"
+  (cd "$repo" && CGO_ENABLED=0 go build -trimpath -o "$cli" ./cmd/intelligence)
+fi
+
+out="$scratch/rebuild-out"
+rm -rf "$out"
+mkdir -p "$out"
+if [ -n "$publish" ]; then
+  RUNTIME_PUSH=1 RUNTIME_VERSIONS="$versions" RUNTIME_OUT="$out" "$here/build"
+else
+  RUNTIME_PUSH="" RUNTIME_VERSIONS="$versions" RUNTIME_OUT="$out" "$here/build"
+fi
+set -- "$out"/*.manifest.json
+[ "$#" -eq 1 ] && [ -f "$1" ] || die "want exactly one manifest in $out"
+manifest=$1
+name=$(basename "$manifest" .manifest.json)
+version=${name#intelligence-runtime-}
+
+if [ -z "$publish" ]; then
+  echo "rebuild: built intelligence-runtime:$version; not pushed or published (RUNTIME_REBUILD_NO_PUBLISH=1)"
+  exit 0
+fi
+"$cli" runtime-image publish "$manifest"
+
+# Keep the build host's disk: the image is in the registry now, the manifest stays for the record.
+cp "$manifest" "$scratch/"
+docker image rm "intelligence-runtime:$version" "$registry:$version" >/dev/null 2>&1 || true
+echo "rebuild: done"

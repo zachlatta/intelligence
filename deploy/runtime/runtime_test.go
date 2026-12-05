@@ -255,7 +255,7 @@ func TestRuntimeScriptsPassShellcheck(t *testing.T) {
 	if _, err := exec.LookPath("shellcheck"); err != nil {
 		t.Skip("no shellcheck")
 	}
-	cmd := exec.Command("shellcheck", "-x", "deploy/runtime/build", "deploy/runtime/"+envScript)
+	cmd := exec.Command("shellcheck", "-x", "deploy/runtime/build", "deploy/runtime/rebuild", "deploy/runtime/registry-login", "deploy/runtime/"+envScript)
 	cmd.Dir = filepath.Join("..", "..")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Errorf("shellcheck: %v\n%s", err, out)
