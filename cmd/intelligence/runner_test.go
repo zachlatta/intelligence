@@ -1,0 +1,64 @@
+package main
+
+import (
+	"errors"
+	"strings"
+	"testing"
+)
+
+func TestHostRunnerConfig(t *testing.T) {
+	exe := func() (string, error) { return "/usr/local/bin/intelligence", nil }
+	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+	if r, err := hostRunnerConfig(env(map[string]string{}), exe); r != nil || err != nil {
+		t.Fatalf("off by default: %v %v", r, err)
+	}
+	if _, err := hostRunnerConfig(env(map[string]string{"HOST_RUNNER_GATEWAY_URL": "https://gw:8443"}), exe); err == nil {
+		t.Fatal("a runner variable without HOST_RUNNER=on was accepted")
+	}
+	on := map[string]string{"HOST_RUNNER": "on", "HOME": "/home/someone", "HOST_RUNNER_GATEWAY_URL": "https://gw.example:8443",
+		"HOST_RUNNER_GATEWAY_ADDRS": "203.0.113.9", "HOST_RUNNER_NFT": "sudo -n nft"}
+	r, err := hostRunnerConfig(env(on), exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.StateDir != "/home/someone/.local/state/intelligence-runs" || r.GatewayProxy != "gw.example:3128" || r.Binary != "/usr/local/bin/intelligence" ||
+		strings.Join(r.NFT, " ") != "sudo -n nft" || len(r.Policy.Gateway) != 1 {
+		t.Fatalf("%+v", r)
+	}
+	if cfg := r.managerConfig(); cfg.Network == nil || cfg.GatewayURL != "https://gw.example:8443" {
+		t.Fatalf("manager config %+v", cfg)
+	}
+	for k, v := range map[string]string{"HOST_RUNNER": "yes", "HOST_RUNNER_GATEWAY_URL": "ftp://gw", "HOST_RUNNER_GATEWAY_ADDRS": "",
+		"HOST_RUNNER_STATE_DIR": "relative", "HOST_RUNNER_GATEWAY_PROXY": "nope"} {
+		bad := map[string]string{}
+		for k2, v2 := range on {
+			bad[k2] = v2
+		}
+		bad[k] = v
+		if _, err := hostRunnerConfig(env(bad), exe); err == nil {
+			t.Errorf("%s=%q accepted", k, v)
+		}
+	}
+	if _, err := hostRunnerConfig(env(on), func() (string, error) { return "", errors.New("no") }); err == nil {
+		t.Fatal("no binary accepted")
+	}
+}
+
+func TestRunCheckpointsConfig(t *testing.T) {
+	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+	if s, err := runCheckpointsConfig(env(nil)); s != nil || err != nil {
+		t.Fatal("off by default")
+	}
+	full := map[string]string{"RUN_CHECKPOINTS_S3_ENDPOINT": "https://fsn1.example.com", "RUN_CHECKPOINTS_S3_BUCKET": "cp",
+		"RUN_CHECKPOINTS_S3_ACCESS_KEY_ID": "AKID", "RUN_CHECKPOINTS_S3_SECRET_ACCESS_KEY": "secret"}
+	if s, err := runCheckpointsConfig(env(full)); err != nil || s == nil || s.Bucket != "cp" {
+		t.Fatalf("%v %v", s, err)
+	}
+	delete(full, "RUN_CHECKPOINTS_S3_ACCESS_KEY_ID")
+	if _, err := runCheckpointsConfig(env(full)); err == nil {
+		t.Fatal("no access key accepted")
+	}
+	if _, err := runCheckpointsConfig(env(map[string]string{"RUN_CHECKPOINTS_S3_ENDPOINT": "https://x"})); err == nil {
+		t.Fatal("an endpoint with no bucket accepted")
+	}
+}

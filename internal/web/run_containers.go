@@ -1,0 +1,438 @@
+package web
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/agenttext"
+	"github.com/zachlatta/intelligence/internal/runcreds"
+	"github.com/zachlatta/intelligence/internal/secretbroker"
+)
+
+// V2 run containers (README, Run containers). A host agent with the runner on calls these with its
+// host key: it reports each run container's phase, records the run's checkpoints and uploads them
+// straight to object storage with presigned URLs (the server never holds a bundle), fetches the
+// latest one to restore into a new container, and forwards its containers' git-credential requests
+// to the secret broker. Routes that act for a container also take its run credential
+// (runTokenHeader) and its container id, as the run-credential routes do.
+
+// GitCredentials mints a container's GitHub read token: the secret broker's client
+// (secretbroker.Client.GitHubCredential).
+type GitCredentials interface {
+	GitHubCredential(ctx context.Context, req secretbroker.GitHubCredentialRequest) (secretbroker.GitHubToken, error)
+}
+
+const (
+	checkpointKeep     = 14 * 24 * time.Hour
+	checkpointURLTTL   = time.Hour
+	maxCheckpointBytes = 4 << 30 // one presigned PUT; S3 takes up to 5 GiB
+)
+
+var (
+	gitSHARE     = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
+	sha256HexRE  = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	gitRefNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$`)
+	runPhases    = map[string]bool{"creating": true, "cloning": true, "restoring": true, "starting": true, "ready": true,
+		"collecting": true, "stopped": true, "failed": true, "removed": true}
+	checkpointReasons = map[string]bool{"next": true, "back": true, "skip": true, "done": true, "collect": true, "manual": true}
+)
+
+func (a *app) runContainerRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("POST /api/v2/runs/{id}/container", a.hostWrite(a.reportRunContainer))
+	mux.HandleFunc("POST /api/v2/runs/{id}/checkpoints", a.hostWrite(a.createCheckpoint))
+	mux.HandleFunc("POST /api/v2/runs/{id}/checkpoints/latest", a.hostWrite(a.latestCheckpoint))
+	mux.HandleFunc("POST /api/v2/runs/{id}/checkpoints/{checkpoint}/complete", a.hostWrite(a.completeCheckpoint))
+	mux.HandleFunc("POST /api/v2/run-credentials/git-credential", a.hostWrite(a.runGitCredential))
+}
+
+// reportRunContainer is POST /api/v2/runs/{id}/container {"container_id", "generation", "image",
+// "phase", "detail", "head", "restored"}: the run's container on the calling host is in phase. The
+// run must be a container run placed on that host; a report from an older generation than the one
+// recorded is refused (409), so a late report from a replaced container cannot overwrite its
+// successor's.
+func (a *app) reportRunContainer(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			ContainerID string `json:"container_id"`
+			Generation  int    `json:"generation"`
+			Image       string `json:"image"`
+			Phase       string `json:"phase"`
+			Detail      string `json:"detail"`
+			Head        string `json:"head"`
+			Restored    string `json:"restored"`
+		}
+		if !decodeJSON(w, r, &in) {
+			return
+		}
+		switch {
+		case !validContainerID(in.ContainerID), in.Generation < 0, !runPhases[in.Phase], len(in.Image) > 512,
+			in.Head != "" && !gitSHARE.MatchString(in.Head), in.Restored != "" && !gitSHARE.MatchString(in.Restored):
+			workflowMessage(w, http.StatusBadRequest, "want a container_id, a generation, a known phase and full commit ids")
+			return
+		}
+		if len(in.Detail) > 4000 {
+			in.Detail = in.Detail[:4000]
+		}
+		if err := agenttext.Validate(in.Detail); err != nil {
+			in.Detail = "(detail withheld: " + err.Error() + ")"
+		}
+		runID := r.PathValue("id")
+		err := pgx.BeginFunc(r.Context(), a.cfg.DB, func(tx pgx.Tx) error {
+			if err := placedContainerRun(r.Context(), tx, acct.ID, runID, host); err != nil {
+				return err
+			}
+			var gen int
+			err := tx.QueryRow(r.Context(), `SELECT generation FROM run_containers WHERE run_id = $1 FOR UPDATE`, runID).Scan(&gen)
+			if err == nil && in.Generation < gen {
+				return runcreds.ErrStaleGeneration
+			}
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+			if _, err := tx.Exec(r.Context(), `INSERT INTO run_containers
+				(run_id, account_id, host, container_id, generation, image, phase, detail, head, restored, created_at, updated_at, ready_at, removed_at)
+				VALUES ($1, $2, $3, $4, $5, $6, $7::text, $8, $9, $10, $11::timestamptz, $11::timestamptz,
+					CASE WHEN $7::text = 'ready' THEN $11::timestamptz END, CASE WHEN $7::text = 'removed' THEN $11::timestamptz END)
+				ON CONFLICT (run_id) DO UPDATE SET host = EXCLUDED.host, container_id = EXCLUDED.container_id,
+					generation = EXCLUDED.generation, image = CASE WHEN EXCLUDED.image <> '' THEN EXCLUDED.image ELSE run_containers.image END,
+					phase = EXCLUDED.phase, detail = EXCLUDED.detail,
+					head = CASE WHEN EXCLUDED.head <> '' THEN EXCLUDED.head ELSE run_containers.head END,
+					restored = CASE WHEN run_containers.generation = EXCLUDED.generation AND EXCLUDED.restored = '' THEN run_containers.restored ELSE EXCLUDED.restored END,
+					updated_at = EXCLUDED.updated_at,
+					ready_at = CASE WHEN EXCLUDED.phase = 'ready' THEN EXCLUDED.updated_at
+						WHEN run_containers.generation = EXCLUDED.generation THEN run_containers.ready_at END,
+					removed_at = CASE WHEN EXCLUDED.phase = 'removed' THEN EXCLUDED.updated_at END`,
+				runID, acct.ID, host, in.ContainerID, in.Generation, in.Image, in.Phase, in.Detail, in.Head, in.Restored, a.now()); err != nil {
+				return err
+			}
+			_, err = tx.Exec(r.Context(), `INSERT INTO run_container_events (run_id, account_id, at, host, container_id, generation, phase, detail)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, runID, acct.ID, a.now(), host, in.ContainerID, in.Generation, in.Phase, in.Detail)
+			return err
+		})
+		if err != nil {
+			runCredentialError(w, err)
+			return
+		}
+		writeJSON(w, map[string]any{"run_id": runID, "phase": in.Phase})
+	}
+}
+
+func (a *app) now() time.Time {
+	if a.cfg.Now != nil {
+		return a.cfg.Now()
+	}
+	return time.Now()
+}
+
+func validContainerID(s string) bool {
+	return s != "" && len(s) <= 128 && !strings.ContainsAny(s, " \t\r\n")
+}
+
+// placedContainerRun checks that runID is acct's container run, placed on host and not ended.
+func placedContainerRun(ctx context.Context, tx pgx.Tx, acct int64, runID, host string) error {
+	if !uuidPattern.MatchString(runID) {
+		return runcreds.ErrNotFound
+	}
+	var runHost, runtime string
+	err := tx.QueryRow(ctx, `SELECT host, runtime FROM workflow_runs WHERE id = $1::uuid AND account_id = $2`, runID, acct).Scan(&runHost, &runtime)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return runcreds.ErrNotFound
+	case err != nil:
+		return err
+	case runtime != "container":
+		return runcreds.ErrNotContainer
+	case runHost != host:
+		return runcreds.ErrNotPlaced
+	}
+	return nil
+}
+
+var uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// runRoot authenticates the run credential presented with r for container on host, and checks it
+// is runID's. It answers the refusal itself.
+func (a *app) runRoot(w http.ResponseWriter, r *http.Request, host, runID, container string) (runcreds.Credential, bool) {
+	tok, b := runBinding(r, host, container)
+	c, err := a.runCreds.Authenticate(r.Context(), tok, b)
+	if err == nil && c.Owner.RunID != runID {
+		err = runcreds.ErrWrongRun
+	}
+	if err != nil {
+		runCredentialError(w, err)
+		return c, false
+	}
+	return c, true
+}
+
+func (a *app) checkpointsConfigured(w http.ResponseWriter) bool {
+	if a.cfg.RunCheckpoints == nil {
+		workflowMessage(w, http.StatusServiceUnavailable, "run checkpoints are not configured on this server (RUN_CHECKPOINTS_S3_*)")
+		return false
+	}
+	return true
+}
+
+type checkpointFileJSON struct {
+	Kind   string `json:"kind"`
+	Bytes  int64  `json:"bytes"`
+	SHA256 string `json:"sha256"`
+	URL    string `json:"url,omitempty"`
+}
+
+// createCheckpoint is POST /api/v2/runs/{id}/checkpoints {"container_id", "reason", "step", "head",
+// "branch", "base", "base_commit", "files": [{"kind": "bundle"|"diff", "bytes", "sha256"}]} with
+// the container's run credential: it records the checkpoint's files and answers 201
+// {"checkpoint_id", "files": [{"kind", "bytes", "sha256", "url"}]}, each url a presigned PUT good
+// for an hour. Complete it once every file is uploaded.
+func (a *app) createCheckpoint(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			ContainerID string               `json:"container_id"`
+			Reason      string               `json:"reason"`
+			Step        *int                 `json:"step"`
+			Head        string               `json:"head"`
+			Branch      string               `json:"branch"`
+			Base        string               `json:"base"`
+			BaseCommit  string               `json:"base_commit"`
+			Files       []checkpointFileJSON `json:"files"`
+		}
+		if !decodeJSON(w, r, &in) || !a.checkpointsConfigured(w) {
+			return
+		}
+		bad := !checkpointReasons[in.Reason] || !gitSHARE.MatchString(in.Head) || len(in.Files) == 0 || len(in.Files) > 2 ||
+			(in.Branch != "" && !gitRefNameRE.MatchString(in.Branch)) || (in.Base != "" && !gitRefNameRE.MatchString(in.Base)) ||
+			(in.BaseCommit != "" && !gitSHARE.MatchString(in.BaseCommit)) || (in.Step != nil && *in.Step < 0)
+		seen := map[string]bool{}
+		for _, f := range in.Files {
+			if (f.Kind != "bundle" && f.Kind != "diff") || seen[f.Kind] || f.Bytes <= 0 || f.Bytes > maxCheckpointBytes ||
+				!sha256HexRE.MatchString(f.SHA256) || f.URL != "" {
+				bad = true
+			}
+			seen[f.Kind] = true
+		}
+		if bad {
+			workflowMessage(w, http.StatusBadRequest, "want a reason, a full head commit and one bundle and/or one diff, each with its bytes and sha256")
+			return
+		}
+		runID := r.PathValue("id")
+		cred, ok := a.runRoot(w, r, host, runID, in.ContainerID)
+		if !ok {
+			return
+		}
+		store := a.cfg.RunCheckpoints
+		var cp string
+		out := make([]checkpointFileJSON, 0, len(in.Files))
+		err := pgx.BeginFunc(r.Context(), a.cfg.DB, func(tx pgx.Tx) error {
+			if err := tx.QueryRow(r.Context(), `SELECT gen_random_uuid()::text`).Scan(&cp); err != nil {
+				return err
+			}
+			now := a.now()
+			for _, f := range in.Files {
+				key := fmt.Sprintf("run-checkpoints/%d/%s/%s/%s", acct.ID, runID, cp, f.Kind)
+				if _, err := tx.Exec(r.Context(), `INSERT INTO run_artifacts
+					(checkpoint_id, account_id, run_id, kind, reason, step, host, container_id, generation, head, branch, base,
+					 base_commit, object_key, bytes, sha256, created_at, expires_at)
+					VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
+					cp, acct.ID, runID, f.Kind, in.Reason, in.Step, host, in.ContainerID, cred.Generation, in.Head, in.Branch, in.Base,
+					in.BaseCommit, key, f.Bytes, f.SHA256, now, now.Add(checkpointKeep)); err != nil {
+					return err
+				}
+				u, err := store.PresignPut(key, checkpointURLTTL)
+				if err != nil {
+					return err
+				}
+				f.URL = u
+				out = append(out, f)
+			}
+			return nil
+		})
+		if err != nil {
+			runCredentialError(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSONStatus(w, http.StatusCreated, map[string]any{"checkpoint_id": cp, "files": out})
+	}
+}
+
+// completeCheckpoint is POST /api/v2/runs/{id}/checkpoints/{checkpoint}/complete {"container_id"}
+// with the container's run credential: every file of the checkpoint is in object storage at its
+// recorded size, so it can be restored. 409 when one is missing or the wrong size.
+func (a *app) completeCheckpoint(_ accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			ContainerID string `json:"container_id"`
+		}
+		if !decodeJSON(w, r, &in) || !a.checkpointsConfigured(w) {
+			return
+		}
+		runID, cp := r.PathValue("id"), r.PathValue("checkpoint")
+		if _, ok := a.runRoot(w, r, host, runID, in.ContainerID); !ok {
+			return
+		}
+		if !uuidPattern.MatchString(cp) {
+			workflowMessage(w, http.StatusNotFound, "no such checkpoint for this run")
+			return
+		}
+		rows, err := a.cfg.DB.Query(r.Context(), `SELECT object_key, bytes, head FROM run_artifacts
+			WHERE run_id = $1 AND checkpoint_id = $2 AND container_id = $3`, runID, cp, in.ContainerID)
+		if err != nil {
+			runCredentialError(w, err)
+			return
+		}
+		type file struct {
+			key, head string
+			bytes     int64
+		}
+		files, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (file, error) {
+			var f file
+			return f, row.Scan(&f.key, &f.bytes, &f.head)
+		})
+		if err != nil {
+			runCredentialError(w, err)
+			return
+		}
+		if len(files) == 0 {
+			workflowMessage(w, http.StatusNotFound, "no such checkpoint for this run")
+			return
+		}
+		store := a.cfg.RunCheckpoints
+		for _, f := range files {
+			n, ok, err := store.Head(r.Context(), f.key)
+			if err != nil {
+				workflowMessage(w, http.StatusBadGateway, "object storage: "+err.Error())
+				return
+			}
+			if !ok || n != f.bytes {
+				workflowMessage(w, http.StatusConflict, "a checkpoint file is not uploaded at its recorded size")
+				return
+			}
+		}
+		if _, err := a.cfg.DB.Exec(r.Context(), `UPDATE run_artifacts SET uploaded_at = $3 WHERE run_id = $1 AND checkpoint_id = $2`,
+			runID, cp, a.now()); err != nil {
+			runCredentialError(w, err)
+			return
+		}
+		writeJSON(w, map[string]any{"checkpoint_id": cp, "head": files[0].head})
+	}
+}
+
+// latestCheckpoint is POST /api/v2/runs/{id}/checkpoints/latest {"container_id"} with the
+// container's run credential: the run's newest complete, unexpired checkpoint, 200
+// {"checkpoint_id", "head", "branch", "base", "base_commit", "files": [{"kind", "bytes",
+// "sha256", "url"}]} with presigned GETs good for an hour, or 404 when it has none.
+func (a *app) latestCheckpoint(_ accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			ContainerID string `json:"container_id"`
+		}
+		if !decodeJSON(w, r, &in) || !a.checkpointsConfigured(w) {
+			return
+		}
+		runID := r.PathValue("id")
+		if _, ok := a.runRoot(w, r, host, runID, in.ContainerID); !ok {
+			return
+		}
+		var cp, head, branch, base, baseCommit string
+		err := a.cfg.DB.QueryRow(r.Context(), `SELECT checkpoint_id::text, head, branch, base, base_commit FROM run_artifacts a
+			WHERE run_id = $1 AND expires_at > $2
+			GROUP BY checkpoint_id, head, branch, base, base_commit
+			HAVING bool_and(uploaded_at IS NOT NULL)
+			ORDER BY max(created_at) DESC LIMIT 1`, runID, a.now()).Scan(&cp, &head, &branch, &base, &baseCommit)
+		if errors.Is(err, pgx.ErrNoRows) {
+			workflowMessage(w, http.StatusNotFound, "this run has no checkpoint")
+			return
+		}
+		if err != nil {
+			runCredentialError(w, err)
+			return
+		}
+		rows, err := a.cfg.DB.Query(r.Context(), `SELECT kind, bytes, sha256, object_key FROM run_artifacts
+			WHERE run_id = $1 AND checkpoint_id = $2 ORDER BY kind`, runID, cp)
+		if err != nil {
+			runCredentialError(w, err)
+			return
+		}
+		store := a.cfg.RunCheckpoints
+		files, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (checkpointFileJSON, error) {
+			var f checkpointFileJSON
+			var key string
+			if err := row.Scan(&f.Kind, &f.Bytes, &f.SHA256, &key); err != nil {
+				return f, err
+			}
+			u, err := store.PresignGet(key, checkpointURLTTL)
+			f.URL = u
+			return f, err
+		})
+		if err != nil {
+			runCredentialError(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, map[string]any{"checkpoint_id": cp, "head": head, "branch": branch, "base": base, "base_commit": baseCommit, "files": files})
+	}
+}
+
+// runGitCredential is POST /api/v2/run-credentials/git-credential {"container_id", "host":
+// "github.com", "path": "<owner>/<repo>"} with the container's run credential: the host agent
+// forwards a container's `intelligence git-credential get` from its agent socket, and the secret
+// broker mints a read token for the repository if it is the run's own or granted to it. 200
+// {"repo", "token", "expires_at"} (no-store); refusals are {"error": "<reason>"}: 401, 403 (with
+// the broker's reason), 404, 503 when no broker is configured.
+func (a *app) runGitCredential(_ accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			ContainerID string `json:"container_id"`
+			Host        string `json:"host"`
+			Path        string `json:"path"`
+		}
+		if !decodeJSON(w, r, &in) {
+			return
+		}
+		fail := func(code int, msg string) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(code)
+			_, _ = fmt.Fprintf(w, "{\"error\":%q}\n", msg)
+		}
+		path := strings.TrimSuffix(strings.Trim(in.Path, "/"), ".git")
+		if in.Host != "github.com" || strings.Count(path, "/") != 1 || !validContainerID(in.ContainerID) {
+			fail(http.StatusBadRequest, "want host github.com and path <owner>/<repo>")
+			return
+		}
+		if a.cfg.GitCredentials == nil {
+			fail(http.StatusServiceUnavailable, "no secret broker is configured on this server (BROKER_SOCKET)")
+			return
+		}
+		t, err := a.cfg.GitCredentials.GitHubCredential(r.Context(), secretbroker.GitHubCredentialRequest{
+			RunToken: r.Header.Get(runTokenHeader), Host: host, ContainerID: in.ContainerID, Repo: "github.com/" + path})
+		if err != nil {
+			var denied *secretbroker.DeniedError
+			switch {
+			case errors.As(err, &denied):
+				fail(http.StatusForbidden, denied.Error())
+			case errors.Is(err, secretbroker.ErrUnauthorized):
+				fail(http.StatusUnauthorized, "run credential not accepted")
+			case errors.Is(err, secretbroker.ErrBadRequest):
+				fail(http.StatusBadRequest, "not a GitHub repository")
+			case errors.Is(err, secretbroker.ErrNotFound):
+				fail(http.StatusNotFound, "no such run")
+			case errors.Is(err, secretbroker.ErrEngine):
+				fail(http.StatusServiceUnavailable, "the secret broker has no GitHub App configured")
+			default:
+				fail(http.StatusBadGateway, "the secret broker is unavailable")
+			}
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, map[string]any{"repo": t.Repo, "token": t.Token.Reveal(), "expires_at": t.ExpiresAt})
+	}
+}

@@ -40,6 +40,9 @@ One binary, fourteen commands:
 - `intelligence git-credential get|store|erase`: git's credential helper inside a V2 run's
   container. It asks the container's agent socket for a repository-scoped GitHub read token and
   caches it until ten minutes before it expires (GitHub App engine, below).
+- `intelligence runner [checkpoint [--out DIR]]`: a V2 run container's command: it clones the run's
+  repository, restores its checkpoint, serves its own Paseo daemon to the host on a socket, and
+  writes checkpoints (Run containers (V2), below).
 - `intelligence workflow`: what a workflow run's agents run on their host to move the run
   (Workflows, below). It reaches the server with the host's key.
 - `intelligence grimm ctl|bus`: what a Grimm session's manager and workers run on their host to hire,
@@ -596,8 +599,10 @@ It answers git with `x-access-token` and the token, and caches the token in a pr
 `~/.cache/intelligence/git-credential`; a directory others can write is not used) until ten minutes
 before it expires. `erase` (git's answer to a refused token) drops the cached one; `store` keeps
 nothing. A refusal is printed with its reason and stops git (`quit=1`) rather than prompting; a host
-other than github.com gets no answer, so git tries its other helpers. The V2 agent socket that
-serves `/v2/git-credential` is not built yet; a V1 sandbox's socket refuses the route.
+other than github.com gets no answer, so git tries its other helpers. A V2 run container's agent
+socket (Run containers (V2)) serves `/v2/git-credential`: the host agent forwards it to the server's
+`POST /api/v2/run-credentials/git-credential`, which calls the broker's `/v1/github/credential`
+(`BROKER_SOCKET`). A V1 sandbox's socket refuses the route.
 
 ### Agent API gateway (V2)
 
@@ -836,16 +841,16 @@ publish` records it in `runtime_images` by registry digest, with its pins, the C
 catalog in the `hosts.providers` shape. `runtime_image_models` reads that catalog with
 `provider_models`' columns, by `digest`, so a run's models become a property of its image rather
 than of a host's daemon. Claude Code and Codex list their models offline; Antigravity's list comes
-from its backend, so it is recorded unavailable. Nothing runs the image yet: V1 hosts, sandboxes
-and devboxes are unchanged.
+from its backend, so it is recorded unavailable. A host with `HOST_RUNNER=on` runs it as a run
+container (Run containers (V2)); V1 hosts, sandboxes and devboxes are unchanged.
 
 ### Run network isolation (V2)
 
 `internal/runner/netfw` gives each V2 run its own Docker bridge network and fences it with host
 nftables, so a run container (and the services that share its network) reaches the gateway and
 nothing else: not the host's own ports, the LAN, the tailnet, the cloud metadata address, another
-run's network or the internet directly. Nothing calls it yet: the run container lifecycle (T2.3)
-will, and V1's `--network host` sandboxes are untouched.
+run's network or the internet directly. The run container lifecycle (Run containers (V2), below)
+creates and removes them; V1's `--network host` sandboxes are untouched.
 
 - **Names.** Run `<id>` gets network `ir-<first 12 hex digits>` on bridge interface
   `br-ir<first 10>`, labelled `intelligence.managed`, `intelligence.run` and
@@ -892,6 +897,69 @@ will, and V1's `--network host` sandboxes are untouched.
   policy may admit TEST-NET-1 or make the sinkhole a gateway. `--dns-search .` drops the host's
   search domains, which name the tailnet. Containers reach the gateway by address (or an
   `/etc/hosts` entry), and proxied clients send hostnames for the gateway to resolve.
+
+### Run containers (V2)
+
+`internal/runner` runs a V2 workflow run (`workflow_runs.runtime = 'container'`) in one container
+per run, from the runtime image, on the run's fenced network. Nothing in V1 starts one: the
+scheduler that places container runs comes later, and a host only runs them with `HOST_RUNNER=on`.
+
+- **Host commands.** `run_container_create {runId, generation, image (pinned by digest), repo,
+  branch, base, cpus, memoryMb, pidsLimit, providers, routes, capTokens, noPaseo, noRestore,
+  ttlSeconds}`, `run_container_exec {runId, argv}`, `run_container_checkpoint {runId, reason, step}`
+  and `run_container_remove {runId, collect}`. The engine queues a checkpoint at every `next`,
+  `back` and `skip` of a container run (for the step it leaves), and when the run ends (succeeded,
+  failed or canceled) a `run_container_remove` with `collect` in place of V1's workspace archive.
+- **Create.** The host (`runner.Manager`) removes any older container of the run, makes the run's
+  network (`netfw`), mints a run credential bound to the container `ir-<run12>-g<generation>`
+  (`POST /api/v2/runs/{id}/credentials`), derives a gateway token from it, and, when the run has
+  no checkout on this host yet, downloads the run's latest checkpoint. It then serves the run's
+  agent socket and starts the container: `--init --cap-drop ALL --security-opt no-new-privileges
+  --read-only`, the run's user (the host client's uid), caps, `netfw.ContainerArgs`, `/tmp` on
+  tmpfs, and two host directories: `work/` at `/work` (checkouts, `HOME`, the Paseo home) and `io/`
+  at `/run/intelligence/sock`. The host's own `intelligence` binary is mounted read-only, and the
+  command is `intelligence runner`. Neither token is in the container's spec: the run credential
+  never enters the container, and the gateway token is the file `io/gateway.json`.
+- **`intelligence runner`** (inside). It writes git's global config in `/work/home`
+  (`credential.https://github.com.helper = !intelligence git-credential`, `useHttpPath`), clones
+  the repository (`--filter=blob:none`) onto the run branch from `origin/<base>` (the default
+  branch unless named), and restores the checkpoint in `io/restore` onto a fresh clone: the bundle
+  (checked against its sha256 and `git bundle verify`), then the diff. A checkout the work
+  directory already has (a restarted container) is kept as is. With a gateway proxy, git's HTTPS goes
+  through its CONNECT port with the gateway token. It then starts the run's own Paseo daemon
+  through `intelligence-runtime-env` (so its agents get the gateway logins) and serves it on
+  `io/paseo.sock`, a Unix socket it bridges to the daemon's loopback port, with the daemon's local
+  credential in `io/paseo-credential`. It reports each phase (`cloning`, `restoring`, `starting`,
+  `ready`, `failed`, ...) in `io/status.json` and as a JSON line on stdout, with any token redacted.
+  On SIGTERM it stops the daemon and writes its last checkpoint to `io/collect`.
+- **Paseo.** The host dials each run's daemon over its socket (`paseo.Target.Socket`), one
+  connection per run (`Manager.Paseo`), so it can serve many runs' daemons beside its own.
+- **Agent socket.** `io/agent.sock`, served by the host, forwards only `/v2/git-credential` (to `POST
+  /api/v2/run-credentials/git-credential`, with the run credential and the container id added) and
+  this run's own `/api/workflow-runs/{id}/(moves|suggestions|answers|answer-resolution|secrets/fetch)`,
+  with the host key added host-side.
+- **Credentials.** Every minute the host heartbeats the run credential, renews it (same container
+  and generation) an hour before its hard expiry, and derives a new gateway token an hour before the
+  current one ends (into `io/gateway.json`). The daemon's agents read the token when they start, so
+  a renewal reaches agents started after it. Removal revokes the credential (`container_exit`),
+  which revokes every gateway token derived from it.
+- **Checkpoints.** `intelligence runner checkpoint` writes a git bundle of `HEAD`'s commits that
+  `origin/<base>` lacks and a binary diff of the uncommitted changes, untracked files included
+  (through a throwaway index, so the agent's own is untouched), with `meta.json`. A clean checkout
+  at its base has nothing to keep. The host records the files (`POST /api/v2/runs/{id}/checkpoints`
+  with the run credential), uploads them straight to object storage with the presigned PUT URLs it
+  gets back (`RUN_CHECKPOINTS_S3_*`), and completes the checkpoint (`.../checkpoints/{cp}/complete`,
+  which checks each object's size). `.../checkpoints/latest` gives the newest complete one with
+  presigned GETs. They are never pushed to origin.
+- **Remove.** With `collect`, a last checkpoint (if it fails the removal goes on and says why), then
+  `docker stop` (30 s), the container's removal, the credential's revocation, the network and the
+  run's directory.
+- **State.** `run_containers` (each run's current container: host, container, generation, image,
+  phase, head, the checkpoint it restored), `run_container_events` (every phase reported, `POST
+  /api/v2/runs/{id}/container`, refused from an older generation) and `run_artifacts` (each
+  checkpoint file's object key, size, sha256, head, branch, base and expiry, 14 days). A host
+  client that restarts picks its running run containers up again from `run.json` in each run's
+  directory.
 
 ### Hosts that come and go
 
@@ -4477,6 +4545,12 @@ Server:
   name. Unset, all hosts are listed by name.
 - `RUNTIME_IMAGE_PUBLISHERS`: optional (V2); comma-separated permanent hosts that may publish
   runtime images (`intelligence runtime-image publish`, Runtime image (V2)). Unset, none may.
+- `RUN_CHECKPOINTS_S3_ENDPOINT`, `RUN_CHECKPOINTS_S3_BUCKET`, `RUN_CHECKPOINTS_S3_ACCESS_KEY_ID`,
+  `RUN_CHECKPOINTS_S3_SECRET_ACCESS_KEY` and optionally `RUN_CHECKPOINTS_S3_REGION` (default the
+  endpoint's first label): optional (V2); the S3-compatible bucket V2 run checkpoints go to, through
+  presigned URLs only (Run containers (V2)). Unset, the checkpoint routes answer 503.
+- `BROKER_SOCKET`: optional (V2); the secret broker's Unix socket, for run containers' GitHub read
+  tokens (`POST /api/v2/run-credentials/git-credential`). Unset, that route answers 503.
 - `ASSEMBLYAI_API_KEY`: optional; turns on dictation everywhere a task or agent work starts (the
   pages `/dictation.js` lists). Unset, there is none.
 - `DICTATION_KEYTERMS`: optional; comma-separated extra words (host names, people, products) for
@@ -4602,6 +4676,20 @@ Host (in `~/.config/intelligence/host.env`):
   each new token starts with the whole budget and cap again.
 - `HOST_GATEWAY_AGENTS`: `off` starts new agents as without gateway mode (`HOST_AGENT_PROXY`, the
   leased logins) while the relay keeps serving the agents already pointed at it; default `on`.
+- `HOST_RUNNER`: `on` lets this host run V2 run containers (Run containers (V2), above: the
+  `run_container_*` commands); default `off`, and the host refuses them. It needs Docker and nft.
+- `HOST_RUNNER_GATEWAY_URL`: required with `HOST_RUNNER`; the gateway's provider routes as run
+  containers reach them, `https://<gateway>:<port>` (their `INTELLIGENCE_GATEWAY_URL`).
+- `HOST_RUNNER_GATEWAY_ADDRS`: required with `HOST_RUNNER`; the gateway's addresses,
+  comma-separated: the only ones a run network may reach (ports 8443 and 3128).
+- `HOST_RUNNER_GATEWAY_PROXY`: the gateway's CONNECT port as containers reach it, `<host>:<port>`;
+  default `HOST_RUNNER_GATEWAY_URL`'s host, port 3128.
+- `HOST_RUNNER_NFT`: the nft command with any prefix that gives it `CAP_NET_ADMIN`, such as
+  `sudo -n nft`; default `nft`.
+- `HOST_RUNNER_STATE_DIR`: each run's directory (`run.json`, `io/`, `work/`); default
+  `~/.local/state/intelligence-runs`. Keep it short: a run's sockets live under it.
+- `HOST_RUNNER_BINARY`: the `intelligence` binary run containers mount read-only; default this one.
+- `HOST_RUNNER_GIT_NAME`, `HOST_RUNNER_GIT_EMAIL`: optional; the committer run containers' git uses.
 
 Hosts were called dev boxes until migration `0011`. A host installed then runs the new binary when
 it updates itself, from its old unit, and keeps working: `intelligence devbox` is `intelligence host`,

@@ -38,6 +38,9 @@ type Watcher struct {
 	AgentEnv map[string]string
 	// Sandbox, when set, runs sandbox_create and sandbox_remove commands on this host.
 	Sandbox *sandbox.Manager
+	// RunContainers, when set (HOST_RUNNER=on), runs the V2 run_container_* commands on this
+	// host. Nil: the host refuses them.
+	RunContainers RunContainers
 	// DiagnoseProvider, when set, runs a provider diagnostic when a provider is in error state;
 	// nil runs `paseo provider diagnostic <provider>`.
 	DiagnoseProvider func(ctx context.Context, provider string) error

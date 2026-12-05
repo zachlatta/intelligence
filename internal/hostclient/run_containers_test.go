@@ -1,0 +1,101 @@
+package hostclient
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/zachlatta/intelligence/internal/runner"
+)
+
+const rcRun = "0123abcd-0000-4000-8000-000000000001"
+
+type fakeRunContainers struct {
+	created  []runner.CreateSpec
+	execs    [][]string
+	cps      []string
+	removed  []bool
+	failNext error
+}
+
+func (f *fakeRunContainers) Create(_ context.Context, s runner.CreateSpec) (runner.CreateResult, error) {
+	f.created = append(f.created, s)
+	return runner.CreateResult{Container: "ir-x-g0", Head: strings.Repeat("a", 40)}, f.failNext
+}
+
+func (f *fakeRunContainers) Exec(_ context.Context, _ string, argv []string) (runner.ExecResult, error) {
+	f.execs = append(f.execs, argv)
+	return runner.ExecResult{Output: "ok"}, nil
+}
+
+func (f *fakeRunContainers) Checkpoint(_ context.Context, _ string, reason string, _ *int) (runner.CheckpointResult, error) {
+	f.cps = append(f.cps, reason)
+	return runner.CheckpointResult{CheckpointID: "cp"}, nil
+}
+
+func (f *fakeRunContainers) Remove(_ context.Context, _ string, collect bool) (runner.RemoveResult, error) {
+	f.removed = append(f.removed, collect)
+	return runner.RemoveResult{Container: "ir-x-g0"}, nil
+}
+
+func TestRunContainerCommandsParse(t *testing.T) {
+	img := "ghcr.io/acme/intelligence-runtime@sha256:" + strings.Repeat("1", 64)
+	good := map[string]string{
+		RunContainerCreateKind:     `{"runId":"` + rcRun + `","generation":1,"image":"` + img + `","repo":"https://github.com/acme/app","branch":"wf-task-1","providers":["claude"],"memoryMb":4096}`,
+		RunContainerExecKind:       `{"runId":"` + rcRun + `","argv":["make","test"]}`,
+		RunContainerCheckpointKind: `{"runId":"` + rcRun + `","reason":"next","step":2}`,
+		RunContainerRemoveKind:     `{"runId":"` + rcRun + `","collect":true}`,
+	}
+	for kind, args := range good {
+		if _, err := ParseCommand(kind, json.RawMessage(args)); err != nil {
+			t.Errorf("%s: %v", kind, err)
+		}
+	}
+	bad := map[string][]string{
+		RunContainerCreateKind: {
+			`{"runId":"` + rcRun + `","image":"ghcr.io/acme/runtime:latest","repo":"https://github.com/acme/app","branch":"b"}`, // not pinned
+			`{"runId":"` + rcRun + `","image":"` + img + `","repo":"https://x:y@example.com/acme/app","branch":"b"}`,            // credentials
+			`{"runId":"` + rcRun + `","image":"` + img + `","repo":"https://github.com/acme/app","branch":"--x"}`,
+			`{"runId":"nope","image":"` + img + `","repo":"https://github.com/acme/app","branch":"b"}`,
+			`{"runId":"` + rcRun + `","image":"` + img + `","repo":"https://github.com/acme/app","branch":"b","privileged":true}`,
+		},
+		RunContainerExecKind:       {`{"runId":"` + rcRun + `","argv":[]}`, `{"argv":["ls"]}`},
+		RunContainerCheckpointKind: {`{"runId":"` + rcRun + `","reason":"whenever"}`, `{"runId":"` + rcRun + `","reason":"collect"}`},
+		RunContainerRemoveKind:     {`{}`},
+	}
+	for kind, list := range bad {
+		for _, args := range list {
+			if _, err := ParseCommand(kind, json.RawMessage(args)); err == nil {
+				t.Errorf("%s accepted %s", kind, args)
+			}
+		}
+	}
+}
+
+func TestRunContainerCommandsExecute(t *testing.T) {
+	w := &Watcher{}
+	cmd := Command{ID: "c1", Kind: RunContainerCheckpointKind, Args: json.RawMessage(`{"runId":"` + rcRun + `","reason":"back"}`)}
+	if _, err := w.Execute(t.Context(), cmd); err == nil || !strings.Contains(err.Error(), "HOST_RUNNER") {
+		t.Fatalf("a host without the runner: %v", err)
+	}
+	f := &fakeRunContainers{}
+	w.RunContainers = f
+	res, err := w.Execute(t.Context(), cmd)
+	if err != nil || res.RunContainer == nil || res.RunContainer.Checkpoint == nil || res.RunContainer.Checkpoint.CheckpointID != "cp" || f.cps[0] != "back" {
+		t.Fatalf("checkpoint: %+v %v", res, err)
+	}
+	res, err = w.Execute(t.Context(), Command{ID: "c2", Kind: RunContainerExecKind, Args: json.RawMessage(`{"runId":"` + rcRun + `","argv":["make","test"]}`)})
+	if err != nil || res.RunContainer.Exec.Output != "ok" || strings.Join(f.execs[0], " ") != "make test" {
+		t.Fatalf("exec: %+v %v", res, err)
+	}
+	res, err = w.Execute(t.Context(), Command{ID: "c3", Kind: RunContainerRemoveKind, Args: json.RawMessage(`{"runId":"` + rcRun + `","collect":true}`)})
+	if err != nil || res.RunContainer.Remove.Container != "ir-x-g0" || !f.removed[0] {
+		t.Fatalf("remove: %+v %v", res, err)
+	}
+	img := "ghcr.io/acme/intelligence-runtime@sha256:" + strings.Repeat("1", 64)
+	res, err = w.Execute(t.Context(), Command{ID: "c4", Kind: RunContainerCreateKind, Args: json.RawMessage(`{"runId":"` + rcRun + `","generation":2,"image":"` + img + `","repo":"https://github.com/acme/app","branch":"wf-1","ttlSeconds":3600}`)})
+	if err != nil || res.RunContainer.Create.Container != "ir-x-g0" || f.created[0].Generation != 2 || f.created[0].TTL.Hours() != 1 {
+		t.Fatalf("create: %+v %v", res, err)
+	}
+}

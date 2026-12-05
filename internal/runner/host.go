@@ -1,0 +1,883 @@
+package runner
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/zachlatta/intelligence/internal/paseo"
+	"github.com/zachlatta/intelligence/internal/runner/netfw"
+)
+
+// Network makes and removes a run's fenced network (netfw.Manager).
+type Network interface {
+	Create(ctx context.Context, runID string, p netfw.Policy) (netfw.Network, error)
+	Remove(ctx context.Context, runID string) error
+}
+
+// HostConfig is a host's run-container setup (HOST_RUNNER_*).
+type HostConfig struct {
+	StateDir string                 // per-run directories: <StateDir>/<run12>/{run.json,io,work}
+	Server   string                 // the Intelligence server's base URL
+	Key      func() (string, error) // the host key, read when needed
+	Client   *http.Client           // to the server and object storage; default a 2-minute timeout
+	Engine   Engine                 // default Docker{}
+	Network  Network                // the run networks; required
+	Policy   netfw.Policy           // what run networks may reach: the gateway
+	// Binary is the host's intelligence binary, mounted read-only at /usr/local/bin/intelligence:
+	// the container runs the host's version, as the server expects. "" mounts none (the image's).
+	Binary       string
+	GatewayURL   string // INTELLIGENCE_GATEWAY_URL in the container
+	GatewayProxy string // INTELLIGENCE_GATEWAY_PROXY in the container
+	User         string // uid:gid the container runs as; default this process's, so the io and work directories are its
+	GitName      string
+	GitEmail     string
+	ReadyTimeout time.Duration // clone, restore and Paseo start; default 30 minutes
+	Heartbeat    time.Duration // the run credential's heartbeat and renewal check; default a minute
+	RenewBefore  time.Duration // renew a credential or gateway token this long before it ends; default an hour
+	StopGrace    time.Duration // SIGTERM to SIGKILL at removal; default 30 seconds
+	Logf         func(format string, args ...any)
+	Now          func() time.Time
+}
+
+// CreateSpec is one run container to create (the run_container_create command).
+type CreateSpec struct {
+	RunID      string
+	Generation int
+	Image      string // image@sha256:<digest>
+	Repo       string // https://github.com/<owner>/<repo>
+	Branch     string
+	Base       string
+	CPUs       float64
+	MemoryMB   int
+	PidsLimit  int
+	Providers  []string // the gateway token's providers
+	Routes     []string // and its secret-injection routes
+	CapTokens  int64
+	NoPaseo    bool          // an exec-only container: no Paseo daemon
+	NoRestore  bool          // start from the base even if the run has a checkpoint
+	TTL        time.Duration // the intelligence.expires_at label; default 48 hours
+}
+
+// CreateResult names the container and where its checkout starts: Restored is set when that
+// is a checkpoint rather than the base branch.
+type CreateResult struct {
+	Container  string `json:"container"`
+	Generation int    `json:"generation"`
+	Head       string `json:"head"`
+	Restored   string `json:"restored,omitempty"`
+	Branch     string `json:"branch"`
+	Base       string `json:"base"`
+}
+
+// CheckpointResult has no CheckpointID when the checkout had nothing past its base to keep.
+type CheckpointResult struct {
+	CheckpointID string `json:"checkpointId,omitempty"` // "" when there was nothing to keep
+	Head         string `json:"head"`
+	Files        int    `json:"files"`
+}
+
+// RemoveResult says whether the last checkpoint was kept: removal goes on when it fails.
+type RemoveResult struct {
+	Container  string            `json:"container"`
+	Checkpoint *CheckpointResult `json:"checkpoint,omitempty"`
+	// CheckpointError is why the last checkpoint failed; the container was removed anyway.
+	CheckpointError string `json:"checkpointError,omitempty"`
+}
+
+// state is a run's host-side record, in <run dir>/run.json (0600, never mounted).
+type state struct {
+	RunID          string    `json:"run_id"`
+	Container      string    `json:"container"`
+	Generation     int       `json:"generation"`
+	Image          string    `json:"image"`
+	Repo           string    `json:"repo"`
+	Branch         string    `json:"branch"`
+	Base           string    `json:"base"`
+	Root           string    `json:"root"`
+	RootExpires    time.Time `json:"root_expires_at"`
+	Providers      []string  `json:"providers"`
+	Routes         []string  `json:"routes"`
+	CapTokens      int64     `json:"cap_tokens"`
+	GatewayExpires time.Time `json:"gateway_expires_at"`
+	Paseo          bool      `json:"paseo"`
+}
+
+// run is a live run on this host. mu serializes what changes it (checkpoints, renewals,
+// teardown); its agent socket reads only root, which never waits on them.
+type run struct {
+	mu     sync.Mutex
+	root   atomic.Pointer[string] // st.Root, as last set
+	st     state
+	dir    string
+	sock   *http.Server
+	paseo  *paseo.Client
+	cancel context.CancelFunc // the renewal loop
+	done   chan struct{}
+}
+
+// Manager keeps one container per run on this host; each run's state is also on disk (run.json),
+// so a restarted host client can Resume, Checkpoint or Remove it.
+type Manager struct {
+	cfg  HostConfig
+	api  api
+	mu   sync.Mutex
+	runs map[string]*run
+}
+
+// NewManager refuses a cfg without the network fence: a run container never starts unfenced.
+func NewManager(cfg HostConfig) (*Manager, error) {
+	if cfg.StateDir == "" || !filepath.IsAbs(cfg.StateDir) || strings.ContainsAny(cfg.StateDir, ",\n") {
+		return nil, errors.New("the runner's state directory must be an absolute path (with no comma: it goes into --mount)")
+	}
+	if cfg.Server == "" || cfg.Key == nil {
+		return nil, errors.New("the runner needs the server and the host key")
+	}
+	if cfg.Network == nil {
+		return nil, errors.New("the runner needs the run network fence (netfw)")
+	}
+	if err := cfg.Policy.Validate(); err != nil {
+		return nil, fmt.Errorf("run network policy: %w", err)
+	}
+	if cfg.Engine == nil {
+		cfg.Engine = Docker{}
+	}
+	if cfg.Client == nil {
+		cfg.Client = &http.Client{Timeout: 2 * time.Minute}
+	}
+	if cfg.User == "" {
+		cfg.User = fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
+	}
+	for _, d := range []struct {
+		v   *time.Duration
+		def time.Duration
+	}{{&cfg.ReadyTimeout, 30 * time.Minute}, {&cfg.Heartbeat, time.Minute}, {&cfg.RenewBefore, time.Hour}, {&cfg.StopGrace, 30 * time.Second}} {
+		if *d.v <= 0 {
+			*d.v = d.def
+		}
+	}
+	if cfg.Logf == nil {
+		cfg.Logf = func(string, ...any) {}
+	}
+	if err := os.MkdirAll(cfg.StateDir, 0o700); err != nil {
+		return nil, err
+	}
+	return &Manager{cfg: cfg, api: api{server: cfg.Server, key: cfg.Key, client: cfg.Client}, runs: map[string]*run{}}, nil
+}
+
+func (m *Manager) now() time.Time {
+	if m.cfg.Now != nil {
+		return m.cfg.Now()
+	}
+	return time.Now()
+}
+
+var imageRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$`)
+
+// ContainerName is a run's container at a generation: ir-<run12>-g<generation>. It is also the
+// container id its run credential is bound to.
+func ContainerName(runID string, gen int) (string, error) {
+	n, err := netfw.NamesFor(runID)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("ir-%s-g%d", n.Short, gen), nil
+}
+
+func (m *Manager) runDir(runID string) (string, error) {
+	n, err := netfw.NamesFor(runID)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(m.cfg.StateDir, n.Short), nil
+}
+
+// Validate checks spec as a host command carries it.
+func (s CreateSpec) Validate() error {
+	switch {
+	case !runIDRE.MatchString(s.RunID):
+		return errors.New("a run container needs the run's id")
+	case s.Generation < 0:
+		return errors.New("a generation is 0 or more")
+	case !imageRE.MatchString(s.Image):
+		return errors.New("a run container's image must be pinned by digest (image@sha256:...)")
+	case !ValidBranch(s.Branch) || (s.Base != "" && !ValidBranch(s.Base)):
+		return errors.New("a run container needs a valid branch (and base)")
+	case s.CPUs < 0 || s.CPUs > 256 || s.MemoryMB < 0 || s.MemoryMB > 1<<21 || s.PidsLimit < 0:
+		return errors.New("resources out of range")
+	}
+	_, _, err := CloneURL(s.Repo)
+	return err
+}
+
+// Create starts the run's container at spec.Generation, replacing whatever older container the
+// run has on this host: its network, a run credential bound to the container, a gateway token
+// derived from it, its agent socket, the run's latest checkpoint when the checkout is new, and the
+// container itself. It returns once the runner reports ready (the checkout prepared and Paseo
+// serving), with the Paseo connection made.
+func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, error) {
+	if err := spec.Validate(); err != nil {
+		return CreateResult{}, err
+	}
+	name, err := ContainerName(spec.RunID, spec.Generation)
+	if err != nil {
+		return CreateResult{}, err
+	}
+	dir, err := m.runDir(spec.RunID)
+	if err != nil {
+		return CreateResult{}, err
+	}
+	// The credential first: a stale generation is refused here, before the run's newer container,
+	// which this host may be running, is touched. Minting a newer one revokes the older's.
+	root, err := m.api.mintRoot(ctx, spec.RunID, name, spec.Generation, spec.Image)
+	if err != nil {
+		return CreateResult{}, fmt.Errorf("the run credential: %w", err)
+	}
+	// One container per run: the run's earlier one (if this host has one) goes.
+	m.detach(spec.RunID)
+	if err := m.cfg.Engine.RemoveRun(ctx, spec.RunID); err != nil {
+		_ = m.api.revoke(ctx, root.Token, name, "container_exit")
+		return CreateResult{}, err
+	}
+	_, repoName, _ := CloneURL(spec.Repo)
+	ioDir, work := filepath.Join(dir, "io"), filepath.Join(dir, "work")
+	dirErr := os.MkdirAll(work, 0o700)
+	if dirErr == nil {
+		dirErr = os.RemoveAll(ioDir)
+	}
+	if dirErr == nil {
+		dirErr = os.MkdirAll(ioDir, 0o700)
+	}
+	if dirErr == nil && len(filepath.Join(ioDir, PaseoSockName)) > 107 {
+		dirErr = fmt.Errorf("the run's socket path under %s is too long for a Unix socket: set a shorter HOST_RUNNER_STATE_DIR", m.cfg.StateDir)
+	}
+	st := state{RunID: spec.RunID, Container: name, Generation: spec.Generation, Image: spec.Image, Repo: spec.Repo,
+		Branch: spec.Branch, Base: spec.Base, Providers: spec.Providers, Routes: spec.Routes, CapTokens: spec.CapTokens, Paseo: !spec.NoPaseo}
+	report := func(phase, detail, head, restored string) {
+		if err := m.api.report(ctx, spec.RunID, phaseReport{ContainerID: name, Generation: spec.Generation, Image: spec.Image,
+			Phase: phase, Detail: detail, Head: head, Restored: restored}); err != nil {
+			m.cfg.Logf("runner: run %s: reporting %s: %v", spec.RunID, phase, err)
+		}
+	}
+	report(PhaseCreating, "", "", "")
+	r := &run{st: st, dir: dir}
+	fail := func(err error) (CreateResult, error) {
+		report(PhaseFailed, err.Error(), "", "")
+		// The work directory stays: it may be a surviving checkout with work no checkpoint has.
+		m.teardown(context.WithoutCancel(ctx), r, "container_exit", false)
+		return CreateResult{}, err
+	}
+	r.setRoot(root)
+	if dirErr != nil {
+		return fail(dirErr)
+	}
+	if _, err := m.cfg.Network.Create(ctx, spec.RunID, m.cfg.Policy); err != nil {
+		return fail(fmt.Errorf("the run network: %w", err))
+	}
+	if err := m.save(r); err != nil {
+		return fail(err)
+	}
+	if err := m.renewGateway(ctx, r); err != nil {
+		return fail(fmt.Errorf("the gateway token: %w", err))
+	}
+	if _, err := os.Stat(filepath.Join(work, repoName, ".git")); errors.Is(err, os.ErrNotExist) && !spec.NoRestore {
+		if err := m.fetchRestore(ctx, r, filepath.Join(ioDir, RestoreName)); err != nil {
+			return fail(fmt.Errorf("fetching the run's checkpoint: %w", err))
+		}
+	}
+	if err := m.serveAgentSock(r); err != nil {
+		return fail(err)
+	}
+	ttl := spec.TTL
+	if ttl <= 0 {
+		ttl = 48 * time.Hour
+	}
+	env := map[string]string{
+		EnvRunID: spec.RunID, EnvRepo: spec.Repo, EnvBranch: spec.Branch, EnvIO: IODir, EnvWork: WorkDir,
+		EnvAgentSock: filepath.Join(IODir, AgentSockName), "HOME": filepath.Join(WorkDir, "home"),
+	}
+	for k, v := range map[string]string{EnvBase: spec.Base, EnvGitName: m.cfg.GitName, EnvGitEmail: m.cfg.GitEmail,
+		"INTELLIGENCE_GATEWAY_URL": m.cfg.GatewayURL, "INTELLIGENCE_GATEWAY_PROXY": m.cfg.GatewayProxy} {
+		if v != "" {
+			env[k] = v
+		}
+	}
+	if spec.NoPaseo {
+		env[EnvPaseo] = "off"
+	}
+	netArgs, err := netfw.ContainerArgs(spec.RunID)
+	if err != nil {
+		return fail(err)
+	}
+	mounts := []Mount{{Source: work, Target: WorkDir}, {Source: ioDir, Target: IODir}}
+	if m.cfg.Binary != "" {
+		mounts = append(mounts, Mount{Source: m.cfg.Binary, Target: "/usr/local/bin/intelligence", ReadOnly: true})
+	}
+	pids := spec.PidsLimit
+	if pids == 0 {
+		pids = 4096
+	}
+	cs := ContainerSpec{Name: name, Image: spec.Image, User: m.cfg.User, Env: env, Mounts: mounts,
+		Labels: map[string]string{LabelRun: spec.RunID, LabelGeneration: fmt.Sprint(spec.Generation),
+			LabelExpires: m.now().Add(ttl).UTC().Format(time.RFC3339)},
+		Tmpfs: []string{"/tmp:rw,nosuid,size=2g"}, Network: netArgs, CPUs: spec.CPUs, MemoryMB: spec.MemoryMB, PidsLimit: pids,
+		Cmd: []string{"intelligence", "runner"}}
+	if err := m.cfg.Engine.Run(ctx, cs); err != nil {
+		return fail(err)
+	}
+	m.mu.Lock()
+	m.runs[spec.RunID] = r
+	m.mu.Unlock()
+	status, err := m.waitReady(ctx, r)
+	if err != nil {
+		m.mu.Lock()
+		delete(m.runs, spec.RunID)
+		m.mu.Unlock()
+		return fail(err)
+	}
+	if r.st.Paseo {
+		if _, err := m.Paseo(ctx, spec.RunID); err != nil {
+			m.mu.Lock()
+			delete(m.runs, spec.RunID)
+			m.mu.Unlock()
+			return fail(fmt.Errorf("connecting to the run's Paseo daemon: %w", err))
+		}
+	}
+	m.startRenewal(r)
+	report(PhaseReady, "", status.Head, status.Restored)
+	return CreateResult{Container: name, Generation: spec.Generation, Head: status.Head, Restored: status.Restored,
+		Branch: spec.Branch, Base: status.Base}, nil
+}
+
+// waitReady waits for the runner's ready (or failed) status, reporting its phases as they come.
+func (m *Manager) waitReady(ctx context.Context, r *run) (Status, error) {
+	ioDir := filepath.Join(r.dir, "io")
+	deadline := m.now().Add(m.cfg.ReadyTimeout)
+	last := ""
+	checks := 0
+	for {
+		s, err := ReadStatus(ioDir)
+		if err == nil && s.Phase != last {
+			last = s.Phase
+			switch s.Phase {
+			case PhaseReady:
+				return s, nil
+			case PhaseFailed:
+				return s, fmt.Errorf("the run container failed: %s", s.Error)
+			default:
+				if rerr := m.api.report(ctx, r.st.RunID, phaseReport{ContainerID: r.st.Container, Generation: r.st.Generation,
+					Phase: s.Phase, Head: s.Head}); rerr != nil {
+					m.cfg.Logf("runner: run %s: reporting %s: %v", r.st.RunID, s.Phase, rerr)
+				}
+			}
+		}
+		if checks++; checks%25 == 0 {
+			if ok, err := m.cfg.Engine.Running(ctx, r.st.Container); err == nil && !ok {
+				if s, err := ReadStatus(ioDir); err == nil && s.Phase == PhaseFailed {
+					return s, fmt.Errorf("the run container failed: %s", s.Error)
+				}
+				return s, errors.New("the run container exited before it was ready")
+			}
+		}
+		if m.now().After(deadline) {
+			return s, fmt.Errorf("the run container was not ready within %s (last phase %q)", m.cfg.ReadyTimeout, last)
+		}
+		select {
+		case <-ctx.Done():
+			return s, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
+func (r *run) setRoot(c rootCredential) {
+	r.st.Root, r.st.RootExpires = c.Token, c.HardExpiresAt
+	tok := c.Token
+	r.root.Store(&tok)
+}
+
+// currentRoot is the run's credential as last set ("" before one is minted).
+func (r *run) currentRoot() string {
+	if p := r.root.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+func (m *Manager) save(r *run) error {
+	b, err := json.Marshal(r.st)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(filepath.Join(r.dir, "run.json"), b, 0o600)
+}
+
+func (m *Manager) load(runID string) (*run, error) {
+	dir, err := m.runDir(runID)
+	if err != nil {
+		return nil, err
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "run.json"))
+	if err != nil {
+		return nil, err
+	}
+	r := &run{dir: dir}
+	if err := json.Unmarshal(b, &r.st); err != nil || r.st.RunID != runID {
+		return nil, errors.New("the run's run.json is not this run's")
+	}
+	tok := r.st.Root
+	r.root.Store(&tok)
+	return r, nil
+}
+
+// get is the live run, or the one on disk (a host client that restarted), or nil.
+func (m *Manager) get(runID string) *run {
+	m.mu.Lock()
+	r := m.runs[runID]
+	m.mu.Unlock()
+	if r != nil {
+		return r
+	}
+	r, err := m.load(runID)
+	if err != nil {
+		return nil
+	}
+	return r
+}
+
+// renewGateway derives a new gateway token from the run's credential and writes it to io.
+func (m *Manager) renewGateway(ctx context.Context, r *run) error {
+	g, err := m.api.deriveGateway(ctx, r.st.Root, r.st.Container, r.st.Providers, r.st.Routes, r.st.CapTokens)
+	if err != nil {
+		return err
+	}
+	b, err := json.Marshal(g)
+	if err != nil {
+		return err
+	}
+	if err := writeFileAtomic(filepath.Join(r.dir, "io", GatewayName), b, 0o600); err != nil {
+		return err
+	}
+	r.st.GatewayExpires = g.ExpiresAt
+	return m.save(r)
+}
+
+// fetchRestore downloads the run's latest checkpoint into dir, checked against its record.
+func (m *Manager) fetchRestore(ctx context.Context, r *run, dir string) error {
+	cp, ok, err := m.api.latestCheckpoint(ctx, r.st.RunID, r.st.Root, r.st.Container)
+	if err != nil || !ok {
+		return err
+	}
+	if !shaRE.MatchString(cp.Head) {
+		return errors.New("the checkpoint has no head")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	meta := Meta{Head: cp.Head, Branch: cp.Branch, Base: cp.Base, BaseCommit: cp.BaseCommit}
+	for _, f := range cp.Files {
+		var file string
+		switch f.Kind {
+		case "bundle":
+			file, meta.Bundle = BundleName, &File{Bytes: f.Bytes, SHA256: f.SHA256}
+		case "diff":
+			file, meta.Diff = DiffName, &File{Bytes: f.Bytes, SHA256: f.SHA256}
+		default:
+			continue
+		}
+		if err := m.download(ctx, f.URL, filepath.Join(dir, file), f.Bytes, f.SHA256); err != nil {
+			return err
+		}
+	}
+	b, err := json.Marshal(meta)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(filepath.Join(dir, MetaName), b, 0o600)
+}
+
+func (m *Manager) download(ctx context.Context, url, to string, size int64, sum string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := m.cfg.Client.Do(req)
+	if err != nil {
+		return errors.New("downloading a checkpoint file failed") // the URL is a credential: not in the error
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("downloading a checkpoint file: object storage answered %d", resp.StatusCode)
+	}
+	f, err := os.OpenFile(to, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, size+1))
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	if n != size || hex.EncodeToString(h.Sum(nil)) != sum {
+		return errors.New("a downloaded checkpoint file does not match its checksum")
+	}
+	return nil
+}
+
+func (m *Manager) upload(ctx context.Context, url, from string, size int64) error {
+	f, err := os.Open(from)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, f)
+	if err != nil {
+		return err
+	}
+	req.ContentLength = size
+	resp, err := m.cfg.Client.Do(req)
+	if err != nil {
+		return errors.New("uploading a checkpoint file failed") // the URL is a credential: not in the error
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	_ = resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		return fmt.Errorf("uploading a checkpoint file: object storage answered %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// ErrNoRun is a command for a run this host has no container for.
+var ErrNoRun = errors.New("no run container for this run on this host")
+
+// Exec runs argv in the run's container as the run user, from its checkout's parent (/work).
+func (m *Manager) Exec(ctx context.Context, runID string, argv []string) (ExecResult, error) {
+	r := m.get(runID)
+	if r == nil {
+		return ExecResult{}, ErrNoRun
+	}
+	if len(argv) == 0 {
+		return ExecResult{}, errors.New("nothing to run")
+	}
+	return m.cfg.Engine.Exec(ctx, r.st.Container, m.cfg.User, WorkDir, argv)
+}
+
+// Checkpoint takes the run's checkpoint now, for reason (next, back, skip, done, manual) at step,
+// and uploads it: the runner writes it in the container, the host uploads its files straight to
+// object storage with the server's presigned URLs. A checkout with nothing past its base and
+// nothing uncommitted has nothing to keep: no checkpoint is recorded.
+func (m *Manager) Checkpoint(ctx context.Context, runID, reason string, step *int) (CheckpointResult, error) {
+	r := m.get(runID)
+	if r == nil {
+		return CheckpointResult{}, ErrNoRun
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := filepath.Join(r.dir, "io", CheckpointDir)
+	res, err := m.cfg.Engine.Exec(ctx, r.st.Container, m.cfg.User, WorkDir,
+		[]string{"intelligence", "runner", "checkpoint", "--out", filepath.Join(IODir, CheckpointDir)})
+	if err != nil {
+		return CheckpointResult{}, err
+	}
+	if res.ExitCode != 0 {
+		return CheckpointResult{}, fmt.Errorf("the runner could not write a checkpoint (exit %d): %s", res.ExitCode, lastLines(res.Output, 20))
+	}
+	return m.uploadCheckpoint(ctx, r, out, reason, step)
+}
+
+func (m *Manager) uploadCheckpoint(ctx context.Context, r *run, dir, reason string, step *int) (CheckpointResult, error) {
+	meta, err := ReadMeta(dir)
+	if err != nil {
+		return CheckpointResult{}, err
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	if meta.Bundle == nil && meta.Diff == nil {
+		return CheckpointResult{Head: meta.Head}, nil
+	}
+	rec, err := m.api.createCheckpoint(ctx, r.st.RunID, r.st.Root, r.st.Container, reason, step, meta)
+	if err != nil {
+		return CheckpointResult{}, err
+	}
+	for _, f := range rec.Files {
+		name := map[string]string{"bundle": BundleName, "diff": DiffName}[f.Kind]
+		if name == "" {
+			continue
+		}
+		if err := m.upload(ctx, f.URL, filepath.Join(dir, name), f.Bytes); err != nil {
+			return CheckpointResult{}, err
+		}
+	}
+	if err := m.api.completeCheckpoint(ctx, r.st.RunID, r.st.Root, r.st.Container, rec.CheckpointID); err != nil {
+		return CheckpointResult{}, err
+	}
+	return CheckpointResult{CheckpointID: rec.CheckpointID, Head: meta.Head, Files: len(rec.Files)}, nil
+}
+
+func lastLines(s string, n int) string {
+	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.Join(lines, "\n")
+}
+
+// Remove ends the run's container: with collect, a last checkpoint first (its failure is reported
+// and does not stop the removal); then SIGTERM, which has the runner stop Paseo and write io/collect
+// (uploaded when collect found the container gone); the container's removal; the revocation of
+// its run credential, which revokes its gateway tokens; the run network; and the run's directory.
+func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (RemoveResult, error) {
+	if !runIDRE.MatchString(runID) {
+		return RemoveResult{}, errors.New("a run container needs the run's id")
+	}
+	r := m.get(runID)
+	if r == nil {
+		// Nothing recorded: still make sure no container or network of the run is left.
+		err := errors.Join(m.cfg.Engine.RemoveRun(ctx, runID), m.cfg.Network.Remove(ctx, runID))
+		if dir, derr := m.runDir(runID); derr == nil {
+			_ = os.RemoveAll(dir)
+		}
+		return RemoveResult{}, err
+	}
+	res := RemoveResult{Container: r.st.Container}
+	report := func(phase, detail string) {
+		if err := m.api.report(ctx, runID, phaseReport{ContainerID: r.st.Container, Generation: r.st.Generation, Phase: phase, Detail: detail}); err != nil {
+			m.cfg.Logf("runner: run %s: reporting %s: %v", runID, phase, err)
+		}
+	}
+	if collect {
+		report(PhaseCollecting, "")
+		running, _ := m.cfg.Engine.Running(ctx, r.st.Container)
+		var cp CheckpointResult
+		var err error
+		if running {
+			cp, err = m.Checkpoint(ctx, runID, "collect", nil)
+		} else if _, serr := os.Stat(filepath.Join(r.dir, "io", CollectDir, MetaName)); serr == nil {
+			// The container already stopped and left its last checkpoint.
+			r.mu.Lock()
+			cp, err = m.uploadCheckpoint(ctx, r, filepath.Join(r.dir, "io", CollectDir), "collect", nil)
+			r.mu.Unlock()
+		}
+		if err != nil {
+			res.CheckpointError = err.Error()
+			m.cfg.Logf("runner: run %s: the last checkpoint failed: %v", runID, err)
+		} else if cp.Head != "" {
+			res.Checkpoint = &cp
+		}
+	}
+	m.teardown(ctx, r, "container_exit", true)
+	report(PhaseRemoved, res.CheckpointError)
+	return res, nil
+}
+
+// teardown stops and removes r's container, revokes its credential and removes its network and
+// its directory (with all, the work directory too; otherwise only what is not the checkout). Each
+// step runs whatever the earlier ones did.
+func (m *Manager) teardown(ctx context.Context, r *run, reason string, all bool) {
+	m.detach(r.st.RunID)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := m.cfg.Engine.Stop(ctx, r.st.Container, m.cfg.StopGrace); err != nil {
+		m.cfg.Logf("runner: run %s: stopping %s: %v", r.st.RunID, r.st.Container, err)
+	}
+	if err := m.cfg.Engine.RemoveRun(ctx, r.st.RunID); err != nil {
+		m.cfg.Logf("runner: run %s: removing its containers: %v", r.st.RunID, err)
+	}
+	if r.st.Root != "" {
+		if err := m.api.revoke(ctx, r.st.Root, r.st.Container, reason); err != nil {
+			var ae *APIError
+			// Already revoked or expired is the outcome wanted.
+			if !errors.As(err, &ae) || (ae.Status != http.StatusUnauthorized && ae.Status != http.StatusConflict) {
+				m.cfg.Logf("runner: run %s: revoking its run credential: %v", r.st.RunID, err)
+			}
+		}
+	}
+	if err := m.cfg.Network.Remove(ctx, r.st.RunID); err != nil {
+		m.cfg.Logf("runner: run %s: removing its network: %v", r.st.RunID, err)
+	}
+	gone := r.dir
+	if !all {
+		gone = filepath.Join(r.dir, "io")
+		_ = os.Remove(filepath.Join(r.dir, "run.json"))
+	}
+	if err := os.RemoveAll(gone); err != nil {
+		m.cfg.Logf("runner: run %s: removing its directory: %v", r.st.RunID, err)
+	}
+}
+
+// detach forgets the run: its renewal loop, agent socket and Paseo connection stop.
+func (m *Manager) detach(runID string) {
+	m.mu.Lock()
+	r := m.runs[runID]
+	delete(m.runs, runID)
+	m.mu.Unlock()
+	if r == nil {
+		return
+	}
+	if r.cancel != nil {
+		r.cancel()
+		<-r.done
+	}
+	if r.sock != nil {
+		_ = r.sock.Close()
+	}
+	if r.paseo != nil {
+		_ = r.paseo.Close()
+	}
+}
+
+// Paseo is the connection to the run's Paseo daemon, through the socket its container serves;
+// it reconnects when the last connection ended.
+func (m *Manager) Paseo(ctx context.Context, runID string) (*paseo.Client, error) {
+	m.mu.Lock()
+	r := m.runs[runID]
+	m.mu.Unlock()
+	if r == nil {
+		return nil, ErrNoRun
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.paseo != nil {
+		select {
+		case <-r.paseo.Done():
+		default:
+			return r.paseo, nil
+		}
+	}
+	ioDir := filepath.Join(r.dir, "io")
+	cred, err := os.ReadFile(filepath.Join(ioDir, PaseoCredName))
+	if err != nil {
+		return nil, err
+	}
+	c, err := paseo.Dial(ctx, paseo.Target{URL: "ws://paseo/ws", Socket: filepath.Join(ioDir, PaseoSockName),
+		Token: strings.TrimSpace(string(cred)), ClientID: "intelligence-host-" + r.st.Container})
+	if err != nil {
+		return nil, err
+	}
+	r.paseo = c
+	return c, nil
+}
+
+// Runs lists the runs this host has live containers for.
+func (m *Manager) Runs() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]string, 0, len(m.runs))
+	for id := range m.runs {
+		out = append(out, id)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// startRenewal heartbeats the run's credential and renews it, and its gateway token, before they
+// end, until the run is detached.
+func (m *Manager) startRenewal(r *run) {
+	ctx, cancel := context.WithCancel(context.Background())
+	r.cancel, r.done = cancel, make(chan struct{})
+	go func() {
+		defer close(r.done)
+		t := time.NewTicker(m.cfg.Heartbeat)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+			if err := m.renew(ctx, r); err != nil {
+				m.cfg.Logf("runner: run %s: renewing its credentials: %v", r.st.RunID, err)
+			}
+		}
+	}()
+}
+
+// renew is one pass: heartbeat, then renew what ends within RenewBefore. A renewed credential
+// (same container and generation) revokes the old one and its gateway tokens, so a new gateway
+// token follows it at once.
+func (m *Manager) renew(ctx context.Context, r *run) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := m.api.heartbeat(ctx, r.st.Root, r.st.Container); err != nil {
+		return err
+	}
+	now := m.now()
+	if r.st.RootExpires.Sub(now) < m.cfg.RenewBefore {
+		root, err := m.api.mintRoot(ctx, r.st.RunID, r.st.Container, r.st.Generation, r.st.Image)
+		if err != nil {
+			return err
+		}
+		r.setRoot(root)
+		if err := m.save(r); err != nil {
+			return err
+		}
+		return m.renewGateway(ctx, r)
+	}
+	if r.st.GatewayExpires.Sub(now) < m.cfg.RenewBefore {
+		return m.renewGateway(ctx, r)
+	}
+	return nil
+}
+
+// Resume picks up the run containers a restarted host client left running: their agent sockets,
+// renewal and Paseo connections. A run whose container is gone is left for the server to remove.
+func (m *Manager) Resume(ctx context.Context) error {
+	entries, err := os.ReadDir(m.cfg.StateDir)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, e := range entries {
+		b, err := os.ReadFile(filepath.Join(m.cfg.StateDir, e.Name(), "run.json"))
+		if err != nil {
+			continue
+		}
+		var st state
+		if json.Unmarshal(b, &st) != nil || !runIDRE.MatchString(st.RunID) {
+			continue
+		}
+		r, err := m.load(st.RunID)
+		if err != nil {
+			continue
+		}
+		if ok, err := m.cfg.Engine.Running(ctx, r.st.Container); err != nil || !ok {
+			continue
+		}
+		if err := m.serveAgentSock(r); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		m.mu.Lock()
+		m.runs[r.st.RunID] = r
+		m.mu.Unlock()
+		if r.st.Paseo {
+			if _, err := m.Paseo(ctx, r.st.RunID); err != nil {
+				m.cfg.Logf("runner: run %s: reconnecting to its Paseo daemon: %v", r.st.RunID, err)
+			}
+		}
+		m.startRenewal(r)
+	}
+	return errors.Join(errs...)
+}
+
+// Close detaches every run (their containers keep running; Resume picks them up again).
+func (m *Manager) Close() {
+	for _, id := range m.Runs() {
+		m.detach(id)
+	}
+}

@@ -48,6 +48,8 @@ import (
 	"github.com/zachlatta/intelligence/internal/pdwtokens"
 	"github.com/zachlatta/intelligence/internal/probe"
 	"github.com/zachlatta/intelligence/internal/resources"
+	"github.com/zachlatta/intelligence/internal/runner"
+	"github.com/zachlatta/intelligence/internal/runner/netfw"
 	"github.com/zachlatta/intelligence/internal/sandbox"
 	"github.com/zachlatta/intelligence/internal/secretbox"
 	"github.com/zachlatta/intelligence/internal/secretbroker"
@@ -88,6 +90,9 @@ func main() {
 	case "git-credential":
 		// git's credential helper inside a V2 run's container: read tokens from agent.sock
 		os.Exit(gitcredential.Run(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, time.Now))
+	case "runner":
+		// a V2 run container's command: prepare the checkout, run its Paseo daemon, checkpoint
+		os.Exit(runner.Main(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr))
 	case "workflow":
 		os.Exit(workflow.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
 	case "grimm":
@@ -113,7 +118,7 @@ func main() {
 	case "version":
 		fmt.Println(version(os.Getenv))
 	default:
-		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, secret-broker, git-credential, workflow, grimm, hosts, sandbox, secret, broker, commit-check, vapid-keys or version", cmd)
+		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, secret-broker, git-credential, runner, workflow, grimm, hosts, sandbox, secret, broker, commit-check, vapid-keys or version", cmd)
 	}
 	if err != nil {
 		log.Fatal(err)
@@ -207,6 +212,11 @@ type serverSettings struct {
 	// RUNTIME_IMAGE_PUBLISHERS (V2): comma-separated permanent hosts that may publish runtime images
 	// (intelligence runtime-image publish); unset: none may.
 	RuntimeImagePublishers []string
+	// RUN_CHECKPOINTS_S3_ENDPOINT, _BUCKET, _REGION, _ACCESS_KEY_ID, _SECRET_ACCESS_KEY (V2): the
+	// object storage run checkpoints are uploaded to with presigned URLs; unset: none.
+	RunCheckpoints *devbox.ObjectStore
+	// BROKER_SOCKET (V2): the secret broker's Unix socket, for run containers' git read tokens.
+	BrokerSocket string
 }
 
 func serverConfig(getenv func(string) string) (serverSettings, error) {
@@ -218,6 +228,13 @@ func serverConfig(getenv func(string) string) (serverSettings, error) {
 		RuntimeImagePublishers: parseHostOrder(getenv("RUNTIME_IMAGE_PUBLISHERS"))}
 	if c.BinDir == "" {
 		c.BinDir = "/usr/local/share/intelligence/host"
+	}
+	var err error
+	if c.RunCheckpoints, err = runCheckpointsConfig(getenv); err != nil {
+		return c, err
+	}
+	if c.BrokerSocket = strings.TrimSpace(getenv("BROKER_SOCKET")); c.BrokerSocket != "" && !filepath.IsAbs(c.BrokerSocket) {
+		return c, errors.New("BROKER_SOCKET must be an absolute path: the secret broker's Unix socket")
 	}
 	switch {
 	case c.DatabaseURL == "":
@@ -594,7 +611,8 @@ func serve(ctx context.Context) error {
 			DevboxReconciler: c.DevboxReconciler, DevboxDetector: c.DevboxDetector,
 			DevboxGitToken: c.DevboxGitToken, DevboxGitUserName: c.DevboxGitUserName,
 			DevboxGitUserEmail: c.DevboxGitUserEmail, DevboxTailnetDomain: c.DevboxTailnetDomain, DevboxPDW: c.DevboxPDW,
-			GatewayDefaultCapTokens: c.GatewayDefaultCapTokens, RuntimeImagePublishers: c.RuntimeImagePublishers}),
+			GatewayDefaultCapTokens: c.GatewayDefaultCapTokens, RuntimeImagePublishers: c.RuntimeImagePublishers,
+			RunCheckpoints: c.RunCheckpoints, GitCredentials: gitCredentials(c.BrokerSocket)}),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go pruneHosts(ctx, fleet.New(owner))
@@ -654,6 +672,8 @@ type hostSettings struct {
 	Gateway *hostGateway
 	// Capacity (HOST_POOL, HOST_LABELS, HOST_RUN_SLOTS): how the host's capacity frame places it.
 	Capacity capacity.Settings
+	// Runner (HOST_RUNNER=on and the HOST_RUNNER_ variables): V2 run containers; nil off.
+	Runner *hostRunner
 }
 
 // hostGateway is gateway mode, the V2 canary on a V1 host (hostclient.GatewayRelay): the host
@@ -764,6 +784,9 @@ func hostConfig(getenv func(string) string, hostname func() (string, error)) (ho
 		return c, fmt.Errorf("HOST_AGENT_PROXY: %w", err)
 	}
 	if c.Capacity, err = capacity.SettingsFromEnv(getenv); err != nil {
+		return c, err
+	}
+	if c.Runner, err = hostRunnerConfig(getenv, os.Executable); err != nil {
 		return c, err
 	}
 	c.SandboxAnthropicBaseURL = strings.TrimSpace(getenv("HOST_SANDBOX_ANTHROPIC_BASE_URL"))
@@ -982,6 +1005,27 @@ func runHost(ctx context.Context) error {
 			}
 		}()
 		log.Printf("sandboxes reach the server through their agent sockets")
+	}
+	// HOST_RUNNER=on: this host runs V2 run containers (run_container_* commands)
+	if c.Runner != nil {
+		cfg := c.Runner.managerConfig()
+		keys := b.Link.Keys
+		cfg.Server, cfg.Key, cfg.Logf = c.Server, func() (string, error) { return keys.Key(ctx) }, log.Printf
+		if n, ok := cfg.Network.(*netfw.Manager); ok {
+			if _, err := n.Reconcile(ctx); err != nil {
+				log.Printf("run networks: %v", err)
+			}
+		}
+		mgr, err := runner.NewManager(cfg)
+		if err != nil {
+			return fmt.Errorf("HOST_RUNNER: %w", err)
+		}
+		if err := mgr.Resume(ctx); err != nil {
+			log.Printf("run containers: %v", err)
+		}
+		defer mgr.Close()
+		b.Watcher.RunContainers = mgr
+		log.Printf("run containers: on, state in %s, gateway %s", c.Runner.StateDir, c.Runner.GatewayURL)
 	}
 	log.Printf("intelligence host %s streaming as %s to %s (self-update %v)", v, c.Name, c.Server, b.Update != nil)
 	return b.Run(ctx)

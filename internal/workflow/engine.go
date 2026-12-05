@@ -1378,6 +1378,9 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 		if err != nil {
 			return err
 		}
+		if err := e.checkpointContainer(ctx, tx, r, m.Move); err != nil {
+			return err
+		}
 		if err := agenttext.Validate(msg); err != nil {
 			return bad("%s", err)
 		}
@@ -1766,6 +1769,12 @@ const sameTurnReminder = "\n\nContinue in this same turn. Wait for sub-agents in
 // archiveRun queues durable cleanup in the same transaction as the terminal move. Its
 // command's outcome is independent of the run's outcome and readable through archive_command.
 func (e *Engine) archiveRun(ctx context.Context, tx pgx.Tx, r run) error {
+	if r.Runtime == RuntimeContainer {
+		// V2: the run's container goes, after a last checkpoint of its work (README, Run containers).
+		args, _ := json.Marshal(hostclient.RunContainerRemoveArgs{RunID: r.ID, Collect: true})
+		_, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.RunContainerRemoveKind, args, replyTTL, e.Now())
+		return err
+	}
 	if r.WorkspaceID == "" {
 		return nil
 	}
@@ -1775,6 +1784,26 @@ func (e *Engine) archiveRun(ctx context.Context, tx pgx.Tx, r run) error {
 		return err
 	}
 	_, err = tx.Exec(ctx, "UPDATE workflow_runs SET archive_command = $2 WHERE id = $1", r.ID, c.ID)
+	return err
+}
+
+// checkpointContainer queues a checkpoint of a V2 container run's work at a move that changes its
+// step (next, back, skip), for the step it leaves, so a lost container restarts from there. A
+// move that ends the run queues none: its container's removal collects the last one.
+func (e *Engine) checkpointContainer(ctx context.Context, tx pgx.Tx, r run, move string) error {
+	if r.Runtime != RuntimeContainer || (move != "next" && move != "back" && move != "skip") {
+		return nil
+	}
+	var status string
+	if err := tx.QueryRow(ctx, "SELECT status FROM workflow_runs WHERE id = $1", r.ID).Scan(&status); err != nil {
+		return err
+	}
+	if status == Succeeded || status == Failed || status == Canceled {
+		return nil
+	}
+	step := r.Step
+	args, _ := json.Marshal(hostclient.RunContainerCheckpointArgs{RunID: r.ID, Reason: move, Step: &step})
+	_, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.RunContainerCheckpointKind, args, replyTTL, e.Now())
 	return err
 }
 

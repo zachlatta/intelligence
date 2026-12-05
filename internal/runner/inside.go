@@ -1,0 +1,861 @@
+// Package runner runs V2 workflow runs in containers (README, Run containers). It has two sides:
+//
+//   - Inside the container, `intelligence runner` (Supervise) is the entrypoint's command: it
+//     clones the run's repository with git's credential helper pointed at the agent socket,
+//     restores the run's last checkpoint, starts the run's own Paseo daemon and serves it on a Unix
+//     socket the host dials, and on SIGTERM stops the daemon and writes a last checkpoint.
+//     `intelligence runner checkpoint` writes one on demand.
+//   - On the host, Manager creates, execs in, checkpoints and removes run containers (the
+//     run_container_* host commands): their network (netfw), their run credential and gateway
+//     token, their agent socket and their Paseo connection.
+//
+// The two meet in the run's io directory, a host directory mounted at IODir: the host writes the
+// gateway token, the restore checkpoint and serves agent.sock there; the container writes its
+// status, its checkpoints and serves paseo.sock there.
+package runner
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/url"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// Paths and names inside a run container.
+const (
+	IODir         = "/run/intelligence/sock" // the run's io directory, shared with the host
+	WorkDir       = "/work"                  // the run's work directory: checkouts, HOME and the Paseo home
+	AgentSockName = "agent.sock"             // the host's agent socket, in IODir
+	PaseoSockName = "paseo.sock"             // the run's Paseo daemon, in IODir
+	PaseoCredName = "paseo-credential"       // the daemon's local credential, in IODir
+	GatewayName   = "gateway.json"           // the run's current gateway token, in IODir (gatewayFile)
+	StatusName    = "status.json"            // the runner's phase, in IODir (Status)
+	RestoreName   = "restore"                // the checkpoint to restore, in IODir (Checkpoint files)
+	CheckpointDir = "checkpoint"             // where `runner checkpoint` writes by default, in IODir
+	CollectDir    = "collect"                // the last checkpoint, written at SIGTERM, in IODir
+	BundleName    = "bundle"                 // a checkpoint's commits: git bundle of HEAD since the base
+	DiffName      = "diff"                   // a checkpoint's uncommitted changes, untracked files too
+	MetaName      = "meta.json"              // a checkpoint's Meta
+)
+
+// The runner's environment, set by the host when it creates the container.
+const (
+	EnvRunID      = "INTELLIGENCE_RUN_ID"
+	EnvRepo       = "INTELLIGENCE_RUNNER_REPO"   // https://github.com/<owner>/<repo>(.git)
+	EnvBranch     = "INTELLIGENCE_RUNNER_BRANCH" // the run's branch
+	EnvBase       = "INTELLIGENCE_RUNNER_BASE"   // the branch it starts from (default: origin's default)
+	EnvIO         = "INTELLIGENCE_RUNNER_IO"     // default IODir
+	EnvWork       = "INTELLIGENCE_RUNNER_WORK"   // default WorkDir
+	EnvPaseo      = "INTELLIGENCE_RUNNER_PASEO"  // "off": no Paseo daemon (tests, exec-only runs)
+	EnvAgentSock  = "INTELLIGENCE_AGENT_SOCK"    // sandbox.AgentSockEnv: the CLIs reach the server through it
+	EnvGitName    = "INTELLIGENCE_RUNNER_GIT_NAME"
+	EnvGitEmail   = "INTELLIGENCE_RUNNER_GIT_EMAIL"
+	EnvRuntimeEnv = "INTELLIGENCE_RUNNER_RUNTIME_ENV" // the image's login renderer (default intelligence-runtime-env)
+)
+
+// Phases a run container reports (run_containers.phase).
+const (
+	PhaseCreating   = "creating"
+	PhaseCloning    = "cloning"
+	PhaseRestoring  = "restoring"
+	PhaseStarting   = "starting" // the Paseo daemon
+	PhaseReady      = "ready"
+	PhaseCollecting = "collecting"
+	PhaseStopped    = "stopped"
+	PhaseFailed     = "failed"
+	PhaseRemoved    = "removed"
+)
+
+// Status is what the runner says about itself, in IODir/status.json and as a JSON line on stdout.
+type Status struct {
+	Phase    string    `json:"phase"`
+	RunID    string    `json:"run_id,omitempty"`
+	Repo     string    `json:"repo,omitempty"` // the checkout directory, inside the container
+	Branch   string    `json:"branch,omitempty"`
+	Base     string    `json:"base,omitempty"`
+	Head     string    `json:"head,omitempty"`
+	Restored string    `json:"restored,omitempty"` // the checkpoint head restored, if one was
+	Error    string    `json:"error,omitempty"`
+	At       time.Time `json:"at"`
+}
+
+// Meta describes a checkpoint: the commit it restores to and the files that hold it.
+type Meta struct {
+	Head       string `json:"head"`
+	Branch     string `json:"branch"`      // the checked-out branch ("" when detached)
+	Base       string `json:"base"`        // the base branch on origin
+	BaseCommit string `json:"base_commit"` // origin/<base> when written: the bundle's prerequisite
+	Bundle     *File  `json:"bundle,omitempty"`
+	Diff       *File  `json:"diff,omitempty"`
+}
+
+// File is one checkpoint file's size and SHA-256.
+type File struct {
+	Bytes  int64  `json:"bytes"`
+	SHA256 string `json:"sha256"`
+}
+
+// Config is what Supervise needs, from the environment (ConfigFromEnv).
+type Config struct {
+	RunID    string
+	Repo     string // clone URL
+	Branch   string
+	Base     string
+	IO       string
+	Work     string
+	Paseo    bool
+	GitName  string
+	GitEmail string
+	// RuntimeEnv renders the agent CLIs' logins from the gateway token and runs a command
+	// (intelligence-runtime-env).
+	RuntimeEnv string
+	// Environ is the environment commands start from (default os.Environ()).
+	Environ []string
+	// StartPaseo starts the daemon in home with env and returns once it runs (default: `paseo
+	// daemon start` through RuntimeEnv). Tests replace it.
+	StartPaseo func(ctx context.Context, home string, env []string) error
+	// StopPaseo stops it (default `paseo daemon stop`).
+	StopPaseo func(ctx context.Context, home string, env []string) error
+	Stdout    io.Writer
+	Now       func() time.Time
+}
+
+var (
+	branchRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$`)
+	runIDRE  = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	shaRE    = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
+	sha256RE = regexp.MustCompile(`^[0-9a-f]{64}$`)
+)
+
+// ValidBranch reports whether b is a branch name the runner accepts: no leading dash, no "..",
+// nothing git or a shell would read as an option or a range.
+func ValidBranch(b string) bool {
+	return branchRE.MatchString(b) && !strings.Contains(b, "..") && !strings.HasSuffix(b, "/") &&
+		!strings.HasSuffix(b, ".lock") && !strings.Contains(b, "//") && !strings.Contains(b, "@{")
+}
+
+// CloneURL checks a run's repository: an https URL with an owner and a repository and nothing
+// else (no credentials, query or fragment), or a file URL (tests and local mirrors). It returns the
+// URL and the checkout's directory name.
+func CloneURL(raw string) (string, string, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
+		return "", "", errors.New("the repository must be an https URL with no credentials, query or fragment")
+	}
+	switch u.Scheme {
+	case "https":
+		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+		if u.Host == "" || len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+			return "", "", errors.New("the repository must be https://<host>/<owner>/<repo>")
+		}
+	case "file":
+		if u.Host != "" || !path.IsAbs(u.Path) {
+			return "", "", errors.New("a file repository must be file:///<absolute path>")
+		}
+	default:
+		return "", "", errors.New("the repository must be an https URL")
+	}
+	name := strings.TrimSuffix(path.Base(u.Path), ".git")
+	if name == "" || name == "." || name == "/" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "-") {
+		return "", "", errors.New("the repository has no usable name")
+	}
+	return u.String(), name, nil
+}
+
+// ConfigFromEnv refuses a run id, repository or branch the host could not have sent: they reach
+// git as arguments.
+func ConfigFromEnv(getenv func(string) string) (Config, error) {
+	c := Config{RunID: getenv(EnvRunID), Repo: getenv(EnvRepo), Branch: getenv(EnvBranch), Base: getenv(EnvBase),
+		IO: getenv(EnvIO), Work: getenv(EnvWork), Paseo: getenv(EnvPaseo) != "off", GitName: getenv(EnvGitName),
+		GitEmail: getenv(EnvGitEmail), RuntimeEnv: getenv(EnvRuntimeEnv)}
+	if c.IO == "" {
+		c.IO = IODir
+	}
+	if c.Work == "" {
+		c.Work = WorkDir
+	}
+	if c.RuntimeEnv == "" {
+		c.RuntimeEnv = "intelligence-runtime-env"
+	}
+	if !runIDRE.MatchString(c.RunID) {
+		return c, fmt.Errorf("%s must be the run's id", EnvRunID)
+	}
+	if _, _, err := CloneURL(c.Repo); err != nil {
+		return c, fmt.Errorf("%s: %w", EnvRepo, err)
+	}
+	if !ValidBranch(c.Branch) {
+		return c, fmt.Errorf("%s is not a branch name", EnvBranch)
+	}
+	if c.Base != "" && !ValidBranch(c.Base) {
+		return c, fmt.Errorf("%s is not a branch name", EnvBase)
+	}
+	return c, nil
+}
+
+func (c *Config) now() time.Time {
+	if c.Now != nil {
+		return c.Now()
+	}
+	return time.Now()
+}
+
+func (c *Config) environ() []string {
+	if c.Environ != nil {
+		return c.Environ
+	}
+	return os.Environ()
+}
+
+// home is the run user's HOME, on the work volume so it survives a restart of the container.
+func (c *Config) home() string { return filepath.Join(c.Work, "home") }
+
+// gitEnv is the environment git runs with: the run's HOME (its global config names the credential
+// helper), the agent socket, and no prompts.
+//
+// The run's network reaches only the gateway, so with a gateway proxy (INTELLIGENCE_GATEWAY_PROXY)
+// git's HTTPS goes through its CONNECT port, authenticated with the run's gateway token as the
+// agents' traffic is.
+func (c *Config) gitEnv() []string {
+	set := []string{"HOME=" + c.home(), EnvAgentSock + "=" + filepath.Join(c.IO, AgentSockName), "GIT_TERMINAL_PROMPT=0"}
+	if proxy := envOf(c.environ(), "INTELLIGENCE_GATEWAY_PROXY"); proxy != "" {
+		if g, err := readGateway(c.IO); err == nil && g.Token != "" {
+			p := "http://run:" + g.Token + "@" + proxy
+			set = append(set, "HTTPS_PROXY="+p, "https_proxy="+p)
+		}
+	}
+	return withEnv(c.environ(), set...)
+}
+
+// envOf is KEY's value in env ("" when unset).
+func envOf(env []string, key string) string {
+	v := ""
+	for _, kv := range env {
+		if k, val, ok := strings.Cut(kv, "="); ok && k == key {
+			v = val
+		}
+	}
+	return v
+}
+
+// withEnv is env with each KEY=VALUE in set replacing any earlier value of KEY.
+func withEnv(env []string, set ...string) []string {
+	out := make([]string, 0, len(env)+len(set))
+	keys := map[string]bool{}
+	for _, kv := range set {
+		k, _, _ := strings.Cut(kv, "=")
+		keys[k] = true
+	}
+	for _, kv := range env {
+		k, _, _ := strings.Cut(kv, "=")
+		if !keys[k] {
+			out = append(out, kv)
+		}
+	}
+	return append(out, set...)
+}
+
+// git runs git in dir with env and returns its trimmed stdout; an error carries stderr's last
+// lines, never stdin.
+func git(ctx context.Context, env []string, dir string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	cmd.Env = env
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(errb.String())
+		if len(msg) > 2000 {
+			msg = "…" + msg[len(msg)-2000:]
+		}
+		return "", fmt.Errorf("git %s: %v: %s", strings.Join(args[:min(1, len(args))], ""), err, Redact(msg))
+	}
+	return strings.TrimSpace(out.String()), nil
+}
+
+var tokenRE = regexp.MustCompile(`(irt|igt)_[A-Za-z0-9_-]{20,}`)
+
+// Redact replaces every run or gateway token in s with its prefix: whatever the runner reports
+// or prints passes through it.
+func Redact(s string) string { return tokenRE.ReplaceAllString(s, "${1}_…") }
+
+// report writes s to the status file and as a JSON line on stdout.
+func (c *Config) report(s Status) Status {
+	s.RunID, s.At, s.Error = c.RunID, c.now().UTC(), Redact(s.Error)
+	b, err := json.Marshal(s)
+	if err != nil {
+		return s
+	}
+	if c.Stdout != nil {
+		_, _ = c.Stdout.Write(append(b, '\n'))
+	}
+	_ = writeFileAtomic(filepath.Join(c.IO, StatusName), b, 0o600)
+	return s
+}
+
+// writeFileAtomic writes b to name through a temporary file in its directory and a rename, so a
+// reader never sees half of it.
+func writeFileAtomic(name string, b []byte, mode os.FileMode) error {
+	f, err := os.CreateTemp(filepath.Dir(name), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	_, werr := f.Write(b)
+	cerr := f.Close()
+	if werr == nil && cerr == nil {
+		werr = os.Chmod(f.Name(), mode)
+	}
+	if werr == nil && cerr == nil {
+		werr = os.Rename(f.Name(), name)
+	}
+	if werr != nil || cerr != nil {
+		_ = os.Remove(f.Name())
+		return errors.Join(werr, cerr)
+	}
+	return nil
+}
+
+// ReadStatus reads a run's status file in its io directory.
+func ReadStatus(ioDir string) (Status, error) {
+	var s Status
+	b, err := os.ReadFile(filepath.Join(ioDir, StatusName))
+	if err != nil {
+		return s, err
+	}
+	return s, json.Unmarshal(b, &s)
+}
+
+// Prepare clones the run's repository on its branch, or keeps the checkout the work volume already
+// has, and restores the checkpoint in IO/restore onto a fresh clone. It configures git to ask the
+// agent socket for credentials and never stores one.
+func Prepare(ctx context.Context, c *Config) (Status, error) {
+	cloneURL, name, err := CloneURL(c.Repo)
+	if err != nil {
+		return Status{}, err
+	}
+	repo := filepath.Join(c.Work, name)
+	st := Status{Repo: repo, Branch: c.Branch}
+	if err := os.MkdirAll(c.home(), 0o700); err != nil {
+		return st, err
+	}
+	env := c.gitEnv()
+	for _, kv := range [][2]string{
+		{"credential.https://github.com.helper", ""}, // clear any helper before ours
+		{"credential.https://github.com.useHttpPath", "true"},
+		{"init.defaultBranch", "main"},
+	} {
+		if _, err := git(ctx, env, c.Work, "config", "--global", "--replace-all", kv[0], kv[1]); err != nil {
+			return st, err
+		}
+	}
+	if _, err := git(ctx, env, c.Work, "config", "--global", "--add", "credential.https://github.com.helper", "!intelligence git-credential"); err != nil {
+		return st, err
+	}
+	for k, v := range map[string]string{"user.name": c.GitName, "user.email": c.GitEmail} {
+		if v == "" {
+			continue
+		}
+		if _, err := git(ctx, env, c.Work, "config", "--global", k, v); err != nil {
+			return st, err
+		}
+	}
+	if fi, err := os.Stat(filepath.Join(repo, ".git")); err == nil && fi.IsDir() {
+		// The volume outlived its container (a restart): its checkout is at least as new as any
+		// checkpoint, so it is kept as it is.
+		st.Head, _ = git(ctx, env, repo, "rev-parse", "HEAD")
+		st.Base = c.Base
+		return st, nil
+	}
+	c.report(Status{Phase: PhaseCloning, Repo: repo, Branch: c.Branch})
+	tmp := repo + ".clone"
+	_ = os.RemoveAll(tmp)
+	if _, err := git(ctx, env, c.Work, "clone", "--filter=blob:none", "--no-checkout", "--", cloneURL, tmp); err != nil {
+		return st, err
+	}
+	base := c.Base
+	if base == "" {
+		ref, err := git(ctx, env, tmp, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+		if err != nil {
+			return st, fmt.Errorf("origin has no default branch: %w", err)
+		}
+		base = strings.TrimPrefix(ref, "origin/")
+	}
+	st.Base = base
+	if _, err := git(ctx, env, tmp, "checkout", "--no-track", "-B", c.Branch, "refs/remotes/origin/"+base); err != nil {
+		return st, err
+	}
+	if m, ok, err := readRestore(c.IO); err != nil {
+		return st, err
+	} else if ok {
+		c.report(Status{Phase: PhaseRestoring, Repo: repo, Branch: c.Branch, Base: base, Head: m.Head})
+		if err := restore(ctx, env, tmp, filepath.Join(c.IO, RestoreName), m); err != nil {
+			return st, fmt.Errorf("restoring checkpoint %s: %w", short(m.Head), err)
+		}
+		st.Restored = m.Head
+	}
+	if err := os.Rename(tmp, repo); err != nil {
+		return st, err
+	}
+	st.Head, err = git(ctx, env, repo, "rev-parse", "HEAD")
+	return st, err
+}
+
+func short(sha string) string {
+	if len(sha) > 12 {
+		return sha[:12]
+	}
+	return sha
+}
+
+// readRestore reads the checkpoint the host left in io/restore, if any.
+func readRestore(ioDir string) (Meta, bool, error) {
+	var m Meta
+	b, err := os.ReadFile(filepath.Join(ioDir, RestoreName, MetaName))
+	if errors.Is(err, os.ErrNotExist) {
+		return m, false, nil
+	}
+	if err != nil {
+		return m, false, err
+	}
+	if err := json.Unmarshal(b, &m); err != nil || !shaRE.MatchString(m.Head) {
+		return m, false, errors.New("the restore checkpoint's meta.json is not a checkpoint")
+	}
+	if m.Branch != "" && !ValidBranch(m.Branch) {
+		return m, false, errors.New("the restore checkpoint names a bad branch")
+	}
+	return m, true, nil
+}
+
+// checkFile checks that name has f's size and SHA-256.
+func checkFile(name string, f *File) error {
+	fh, err := os.Open(name)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = fh.Close() }()
+	h := sha256.New()
+	n, err := io.Copy(h, fh)
+	if err != nil {
+		return err
+	}
+	if n != f.Bytes || hex.EncodeToString(h.Sum(nil)) != f.SHA256 {
+		return fmt.Errorf("%s does not match its checksum", filepath.Base(name))
+	}
+	return nil
+}
+
+// restore moves repo's run branch to the checkpoint's head (from its bundle, or already on origin)
+// and applies its uncommitted changes.
+func restore(ctx context.Context, env []string, repo, dir string, m Meta) error {
+	if m.Bundle != nil {
+		b := filepath.Join(dir, BundleName)
+		if err := checkFile(b, m.Bundle); err != nil {
+			return err
+		}
+		if _, err := git(ctx, env, repo, "bundle", "verify", "--quiet", b); err != nil {
+			return err
+		}
+		if _, err := git(ctx, env, repo, "fetch", "--no-tags", "--", b, "HEAD"); err != nil {
+			return err
+		}
+	} else if _, err := git(ctx, env, repo, "cat-file", "-e", m.Head+"^{commit}"); err != nil {
+		if _, ferr := git(ctx, env, repo, "fetch", "--no-tags", "origin", m.Head); ferr != nil {
+			return fmt.Errorf("the checkpoint's head is not on origin and it has no bundle: %w", ferr)
+		}
+	}
+	if _, err := git(ctx, env, repo, "reset", "--hard", m.Head); err != nil {
+		return err
+	}
+	if m.Diff != nil {
+		d := filepath.Join(dir, DiffName)
+		if err := checkFile(d, m.Diff); err != nil {
+			return err
+		}
+		if _, err := git(ctx, env, repo, "apply", "--binary", "--whitespace=nowarn", d); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// WriteCheckpoint writes repo's checkpoint to out: a bundle of HEAD's commits that origin/<base>
+// lacks (none when there are none), the uncommitted changes including untracked files as a binary
+// diff (none when clean), and meta.json. The checkout and its index are left as they were.
+func WriteCheckpoint(ctx context.Context, env []string, repo, base, out string) (Meta, error) {
+	var m Meta
+	if err := os.RemoveAll(out); err != nil {
+		return m, err
+	}
+	if err := os.MkdirAll(out, 0o700); err != nil {
+		return m, err
+	}
+	head, err := git(ctx, env, repo, "rev-parse", "HEAD")
+	if err != nil {
+		return m, err
+	}
+	m.Head, m.Base = head, base
+	m.Branch, _ = git(ctx, env, repo, "symbolic-ref", "--quiet", "--short", "HEAD")
+	if base == "" {
+		if ref, err := git(ctx, env, repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"); err == nil {
+			m.Base = strings.TrimPrefix(ref, "origin/")
+		}
+	}
+	since := []string{}
+	if m.Base != "" {
+		if bc, err := git(ctx, env, repo, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+m.Base); err == nil {
+			m.BaseCommit = bc
+			since = []string{"--not", bc}
+		}
+	}
+	count, err := git(ctx, env, repo, append([]string{"rev-list", "--count", "HEAD"}, since...)...)
+	if err != nil {
+		return m, err
+	}
+	if count != "0" {
+		b := filepath.Join(out, BundleName)
+		if _, err := git(ctx, env, repo, append([]string{"bundle", "create", b, "HEAD"}, since...)...); err != nil {
+			return m, err
+		}
+		if m.Bundle, err = fileOf(b); err != nil {
+			return m, err
+		}
+	}
+	// The uncommitted changes, through a throwaway index so the agent's own is untouched.
+	idx := filepath.Join(out, ".index")
+	ienv := withEnv(env, "GIT_INDEX_FILE="+idx)
+	if _, err := git(ctx, ienv, repo, "read-tree", "HEAD"); err != nil {
+		return m, err
+	}
+	if _, err := git(ctx, ienv, repo, "add", "--all"); err != nil {
+		return m, err
+	}
+	diff, err := gitBytes(ctx, ienv, repo, "diff", "--cached", "--binary", "--no-color", "--no-ext-diff", "HEAD")
+	_ = os.Remove(idx)
+	if err != nil {
+		return m, err
+	}
+	if len(diff) > 0 {
+		d := filepath.Join(out, DiffName)
+		if err := os.WriteFile(d, diff, 0o600); err != nil {
+			return m, err
+		}
+		if m.Diff, err = fileOf(d); err != nil {
+			return m, err
+		}
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return m, err
+	}
+	return m, writeFileAtomic(filepath.Join(out, MetaName), b, 0o600)
+}
+
+func gitBytes(ctx context.Context, env []string, dir string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir, cmd.Env = dir, env
+	var errb bytes.Buffer
+	cmd.Stderr = &errb
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("git %s: %v: %s", strings.Join(args[:min(1, len(args))], ""), err, Redact(strings.TrimSpace(errb.String())))
+	}
+	return out, nil
+}
+
+func fileOf(name string) (*File, error) {
+	f, err := os.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return nil, err
+	}
+	return &File{Bytes: n, SHA256: hex.EncodeToString(h.Sum(nil))}, nil
+}
+
+// ReadMeta reads a checkpoint's meta.json from dir.
+func ReadMeta(dir string) (Meta, error) {
+	var m Meta
+	b, err := os.ReadFile(filepath.Join(dir, MetaName))
+	if err != nil {
+		return m, err
+	}
+	if err := json.Unmarshal(b, &m); err != nil || !shaRE.MatchString(m.Head) {
+		return m, errors.New("not a checkpoint's meta.json")
+	}
+	for _, f := range []*File{m.Bundle, m.Diff} {
+		if f != nil && (f.Bytes <= 0 || !sha256RE.MatchString(f.SHA256)) {
+			return m, errors.New("a checkpoint file has no size or checksum")
+		}
+	}
+	return m, nil
+}
+
+// bridge serves sock and forwards each connection to the TCP address addr() names at that moment:
+// the host dials the run's Paseo daemon, which listens only on the container's loopback, through
+// it. It stops when ctx ends.
+func bridge(ctx context.Context, sock string, addr func() (string, error)) error {
+	_ = os.Remove(sock)
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		return err
+	}
+	if err := os.Chmod(sock, 0o600); err != nil {
+		_ = l.Close()
+		return err
+	}
+	go func() {
+		<-ctx.Done()
+		_ = l.Close()
+	}()
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer func() { _ = c.Close() }()
+				a, err := addr()
+				if err != nil {
+					return
+				}
+				var d net.Dialer
+				up, err := d.DialContext(ctx, "tcp", a)
+				if err != nil {
+					return
+				}
+				defer func() { _ = up.Close() }()
+				done := make(chan struct{})
+				go func() {
+					_, _ = io.Copy(up, c)
+					if t, ok := up.(*net.TCPConn); ok {
+						_ = t.CloseWrite()
+					}
+					close(done)
+				}()
+				_, _ = io.Copy(c, up)
+				_ = c.Close()
+				<-done
+			}()
+		}
+	}()
+	return nil
+}
+
+// paseoAddr is the TCP address the daemon in home listens on, from its paseo.pid, on loopback.
+func paseoAddr(home string) (string, error) {
+	b, err := os.ReadFile(filepath.Join(home, "paseo.pid"))
+	if err != nil {
+		return "", err
+	}
+	var lock struct {
+		Listen string `json:"listen"`
+	}
+	if err := json.Unmarshal(b, &lock); err != nil || lock.Listen == "" {
+		return "", errors.New("paseo.pid has no listen address")
+	}
+	host, port, err := net.SplitHostPort(lock.Listen)
+	if err != nil {
+		return "", fmt.Errorf("the daemon listens on %q: only TCP is bridged", lock.Listen)
+	}
+	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port), nil
+}
+
+// GatewayToken is the run's current gateway token, as the host writes it to io/gateway.json.
+type GatewayToken struct {
+	Token     string    `json:"token"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// readGateway reads io/gateway.json ("" when the host gave none).
+func readGateway(ioDir string) (GatewayToken, error) {
+	var g GatewayToken
+	b, err := os.ReadFile(filepath.Join(ioDir, GatewayName))
+	if errors.Is(err, os.ErrNotExist) {
+		return g, nil
+	}
+	if err != nil {
+		return g, err
+	}
+	if err := json.Unmarshal(b, &g); err != nil || (g.Token != "" && (!strings.HasPrefix(g.Token, "igt_") ||
+		strings.ContainsAny(g.Token, " \t\r\n\"'\\$`"))) {
+		return GatewayToken{}, errors.New("io/gateway.json holds no gateway token")
+	}
+	return g, nil
+}
+
+// paseoEnv is the environment the Paseo daemon (and so every agent) starts with: the run's HOME,
+// the agent socket, and the gateway token for intelligence-runtime-env to render the logins from.
+func (c *Config) paseoEnv() ([]string, error) {
+	g, err := readGateway(c.IO)
+	if err != nil {
+		return nil, err
+	}
+	set := []string{"HOME=" + c.home(), EnvAgentSock + "=" + filepath.Join(c.IO, AgentSockName), EnvRunID + "=" + c.RunID}
+	if g.Token != "" {
+		set = append(set, "INTELLIGENCE_RUN_TOKEN="+g.Token, fmt.Sprintf("INTELLIGENCE_RUN_TOKEN_EXPIRES_AT=%d", g.ExpiresAt.Unix()))
+	}
+	return withEnv(c.environ(), set...), nil
+}
+
+func (c *Config) startPaseo(ctx context.Context, home string, env []string) error {
+	if c.StartPaseo != nil {
+		return c.StartPaseo(ctx, home, env)
+	}
+	cmd := exec.CommandContext(ctx, c.RuntimeEnv, "paseo", "daemon", "start", "--home", home)
+	cmd.Env, cmd.Dir = env, c.Work
+	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
+	return cmd.Run()
+}
+
+func (c *Config) stopPaseo(ctx context.Context, home string, env []string) error {
+	if c.StopPaseo != nil {
+		return c.StopPaseo(ctx, home, env)
+	}
+	cmd := exec.CommandContext(ctx, "paseo", "daemon", "stop", "--home", home)
+	cmd.Env, cmd.Dir = env, c.Work
+	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
+	return cmd.Run()
+}
+
+// Supervise is the container's life: prepare the checkout, start the Paseo daemon and bridge it to
+// IO/paseo.sock, report ready, and when ctx ends (SIGTERM) stop the daemon and write the last
+// checkpoint to IO/collect. It returns the error that failed the run, after reporting it.
+func Supervise(ctx context.Context, c *Config) error {
+	if err := os.MkdirAll(c.IO, 0o700); err != nil {
+		return err
+	}
+	fail := func(err error) error {
+		c.report(Status{Phase: PhaseFailed, Branch: c.Branch, Error: err.Error()})
+		return err
+	}
+	st, err := Prepare(ctx, c)
+	if err != nil {
+		return fail(err)
+	}
+	home := filepath.Join(c.Work, ".paseo")
+	var env []string
+	if c.Paseo {
+		st.Phase = PhaseStarting
+		c.report(st)
+		if env, err = c.paseoEnv(); err != nil {
+			return fail(err)
+		}
+		if err := os.MkdirAll(home, 0o700); err != nil {
+			return fail(err)
+		}
+		if err := c.startPaseo(ctx, home, env); err != nil {
+			return fail(fmt.Errorf("starting the Paseo daemon: %w", err))
+		}
+		cred, err := waitFile(ctx, filepath.Join(home, "local-credential"), 2*time.Minute)
+		if err != nil {
+			return fail(fmt.Errorf("the Paseo daemon wrote no local credential: %w", err))
+		}
+		if err := writeFileAtomic(filepath.Join(c.IO, PaseoCredName), bytes.TrimSpace(cred), 0o600); err != nil {
+			return fail(err)
+		}
+		if err := bridge(ctx, filepath.Join(c.IO, PaseoSockName), func() (string, error) { return paseoAddr(home) }); err != nil {
+			return fail(fmt.Errorf("serving the Paseo socket: %w", err))
+		}
+	}
+	st.Phase = PhaseReady
+	c.report(st)
+	<-ctx.Done()
+
+	// Collect: at most two minutes, on a context of its own since ctx is done.
+	cctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	st.Phase = PhaseCollecting
+	c.report(st)
+	if c.Paseo {
+		sctx, scancel := context.WithTimeout(cctx, 30*time.Second)
+		_ = c.stopPaseo(sctx, home, env)
+		scancel()
+	}
+	m, err := WriteCheckpoint(cctx, c.gitEnv(), st.Repo, st.Base, filepath.Join(c.IO, CollectDir))
+	if err != nil {
+		return fail(fmt.Errorf("the last checkpoint: %w", err))
+	}
+	st.Phase, st.Head = PhaseStopped, m.Head
+	c.report(st)
+	return nil
+}
+
+func waitFile(ctx context.Context, name string, within time.Duration) ([]byte, error) {
+	deadline := time.Now().Add(within)
+	for {
+		b, err := os.ReadFile(name)
+		if err == nil && len(bytes.TrimSpace(b)) > 0 {
+			return b, nil
+		}
+		if time.Now().After(deadline) {
+			if err == nil {
+				err = errors.New("empty")
+			}
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+// Main is `intelligence runner [checkpoint [--out DIR]]`, with ctx ending on SIGTERM. It returns
+// the exit code.
+func Main(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+	c, err := ConfigFromEnv(getenv)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, "intelligence runner: "+err.Error())
+		return 2
+	}
+	c.Stdout = stdout
+	switch {
+	case len(args) == 0:
+		if err := Supervise(ctx, &c); err != nil {
+			_, _ = fmt.Fprintln(stderr, "intelligence runner: "+err.Error())
+			return 1
+		}
+		return 0
+	case args[0] == "checkpoint":
+		out := filepath.Join(c.IO, CheckpointDir)
+		switch {
+		case len(args) == 3 && args[1] == "--out" && filepath.IsAbs(args[2]):
+			out = filepath.Clean(args[2])
+		case len(args) != 1:
+			_, _ = fmt.Fprintln(stderr, "usage: intelligence runner checkpoint [--out ABSOLUTE_DIR]")
+			return 2
+		}
+		_, name, _ := CloneURL(c.Repo)
+		m, err := WriteCheckpoint(ctx, c.gitEnv(), filepath.Join(c.Work, name), c.Base, out)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, "intelligence runner checkpoint: "+err.Error())
+			return 1
+		}
+		b, _ := json.Marshal(m)
+		_, _ = fmt.Fprintln(stdout, string(b))
+		return 0
+	}
+	_, _ = fmt.Fprintln(stderr, "usage: intelligence runner [checkpoint [--out ABSOLUTE_DIR]] (a V2 run container's entrypoint command)")
+	return 2
+}

@@ -244,6 +244,7 @@ type CommandResult struct {
 	Directory            string              `json:"directory,omitempty"`      // devbox_ensure_repo: checkout directory
 	ProjectID            string              `json:"projectId,omitempty"`      // devbox_ensure_repo: registered Paseo project id
 	Readiness            *ReadinessReport    `json:"readiness,omitempty"`      // devbox_check_readiness: structured gate report
+	RunContainer         *RunContainerResult `json:"runContainer,omitempty"`   // run_container_*: what it did
 }
 
 // ParseCommand decodes args for kind strictly (no unknown fields) and checks what it needs. The
@@ -473,6 +474,8 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 			return nil, err
 		}
 		return a, nil
+	case RunContainerCreateKind, RunContainerExecKind, RunContainerCheckpointKind, RunContainerRemoveKind:
+		return parseRunContainer(kind, decode) // run_containers.go
 	}
 	return nil, fmt.Errorf("unknown command kind %q", kind)
 }
@@ -517,6 +520,9 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 	}
 	if a, ok := parsed.(DevboxSyncSSHArgs); ok {
 		return w.devboxSyncSSH(a)
+	}
+	if isRunContainerKind(cmd.Kind) {
+		return executeRunContainer(ctx, w.RunContainers, parsed)
 	}
 	if a, ok := parsed.(SandboxCreateArgs); ok {
 		if w.Sandbox == nil {

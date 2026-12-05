@@ -124,6 +124,12 @@ type Config struct {
 	// RuntimeImagePublishers are the permanent hosts that may publish V2 runtime images
 	// (RUNTIME_IMAGE_PUBLISHERS, POST /api/runtime-images); none: nobody may.
 	RuntimeImagePublishers []string
+	// RunCheckpoints is the object storage V2 run checkpoints are uploaded to and restored from
+	// (RUN_CHECKPOINTS_S3_*), with presigned URLs; nil answers the checkpoint routes 503.
+	RunCheckpoints *devbox.ObjectStore
+	// GitCredentials is the secret broker's client (BROKER_SOCKET), for V2 containers' git
+	// read tokens; nil answers the route 503.
+	GitCredentials GitCredentials
 }
 
 type app struct {
@@ -499,6 +505,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("POST /api/workflow-runs/{id}/secrets", a.write(a.submitRunSecrets))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/secrets/fetch", a.fetchRunSecret)
 	a.runCredentialRoutes(mux)
+	a.runContainerRoutes(mux)
 	a.secretBrokerRoutes(mux)
 	mux.HandleFunc("POST /api/broker/logins", a.hostWrite(a.enrollBrokerLogin))
 	mux.HandleFunc("POST /api/broker/leases/sync", a.syncBrokerLeases)

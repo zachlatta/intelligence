@@ -11,6 +11,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -25,7 +27,10 @@ const ProtocolVersion = 1
 var ErrRejected = errors.New("paseo daemon rejected the connection")
 
 type Target struct {
-	URL      string // ws://host:port/ws
+	URL string // ws://host:port/ws
+	// Socket, when set, is a Unix socket every connection goes through instead of URL's host: a
+	// V2 run container's daemon, which the host reaches only by the socket its container serves.
+	Socket   string
 	Token    string // the daemon's local credential
 	ClientID string // a stable id for this client
 }
@@ -201,7 +206,16 @@ type reply struct {
 
 // Dial connects, sends the hello and waits for the daemon's server info.
 func Dial(ctx context.Context, t Target) (*Client, error) {
-	conn, _, err := websocket.Dial(ctx, t.URL, nil)
+	var opts *websocket.DialOptions
+	if t.Socket != "" {
+		sock := t.Socket
+		opts = &websocket.DialOptions{HTTPClient: &http.Client{Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", sock)
+			}}}}
+	}
+	conn, _, err := websocket.Dial(ctx, t.URL, opts)
 	if err != nil {
 		return nil, fmt.Errorf("connect %s: %w", t.URL, err)
 	}
