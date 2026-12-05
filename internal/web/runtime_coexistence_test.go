@@ -153,7 +153,8 @@ func TestStallWatchdogAndResumeIgnoreContainerRuns(t *testing.T) {
 		t.Fatalf("the watchdog checked a container run: checked %v, continuations %d", checkedC, continuationsC)
 	}
 
-	// Resume asks the run's Paseo orchestrator to carry on: a container run cannot be resumed so.
+	// Resume does not treat a container run as a Paseo one: this forged run has no container and no
+	// placement to restart one from, so it is refused (container_resume_test.go has the V2 paths).
 	if _, err := f.d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET status = 'stalled' WHERE id = $1`, container); err != nil {
 		t.Fatal(err)
 	}

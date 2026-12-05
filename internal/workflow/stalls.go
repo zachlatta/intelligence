@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
@@ -185,7 +184,8 @@ func (e *Engine) continueRun(ctx context.Context, tx pgx.Tx, r run, event int64,
 	}
 	text := withRedelivery(lost, "Continue this workflow in the same turn. Inspect worker outcomes before moving; follow the current step and all gates. Never skip a gate or repeat an external action without checking its result.\n\n"+step+sameTurnReminder)
 	args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, Text: text, Behavior: "queue"})
-	c, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.SendMessageKind, args, time.Minute, e.Now())
+	// A V2 run's orchestrator is in its container's own Paseo daemon: the command goes there.
+	c, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.SendMessageKind, args, time.Minute)
 	if err != nil {
 		return err
 	}
@@ -217,8 +217,11 @@ func (e *Engine) Resume(ctx context.Context, account int64, id string) error {
 		if r.Status != Stalled {
 			return conflict("this run is not stalled (%s)", r.Status)
 		}
+		if r.Runtime == RuntimeContainer {
+			return e.resumeContainer(ctx, tx, r)
+		}
 		if r.Runtime != RuntimePaseo {
-			return conflict("this run is on the %s runtime: Resume continues a Paseo orchestrator", r.Runtime)
+			return conflict("this run is on the %s runtime, which Resume cannot continue", r.Runtime)
 		}
 		var fresh, idle, blocked, pending bool
 		var observation string
