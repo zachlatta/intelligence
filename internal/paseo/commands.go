@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
+	"net/url"
 	"slices"
 	"strings"
 )
@@ -107,6 +109,11 @@ type CreateAgent struct {
 var secretEnvKeys = []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
 	"OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY"}
 
+// GatewayRelayPlaceholder is the ANTHROPIC_AUTH_TOKEN a host in gateway mode gives its agents
+// (hostclient.GatewayAgentEnv): not a secret, it only makes Claude Code send a bearer, which the
+// host's loopback relay replaces with its gateway token. CheckEnv lets it through.
+const GatewayRelayPlaceholder = "intelligence-gateway-relay"
+
 // tokenPrefixes start the providers' tokens and keys: Anthropic and OpenAI keys and OAuth tokens
 // (sk-, sk-ant-), JWTs (eyJ, OpenAI's access and id tokens), Google access tokens (ya29.).
 var tokenPrefixes = []string{"sk-", "eyJ", "ya29."}
@@ -115,7 +122,7 @@ var tokenPrefixes = []string{"sk-", "eyJ", "ya29."}
 // that is a credential variable, or a value that looks like a token. The error never quotes it.
 func CheckEnv(env map[string]string) error {
 	for k, v := range env {
-		if slices.Contains(secretEnvKeys, strings.ToUpper(k)) {
+		if slices.Contains(secretEnvKeys, strings.ToUpper(k)) && !gatewayRelayCredential(env, k, v) {
 			return fmt.Errorf("agent env %s would carry a credential: Paseo keeps env on disk", k)
 		}
 		for _, f := range strings.FieldsFunc(v, func(r rune) bool { return r == ' ' || r == '=' || r == ':' || r == ',' || r == '"' }) {
@@ -127,6 +134,37 @@ func CheckEnv(env map[string]string) error {
 		}
 	}
 	return nil
+}
+
+// gatewayRelayCredential reports whether k=v is the gateway relay's placeholder credential: the
+// exact GatewayRelayPlaceholder as ANTHROPIC_AUTH_TOKEN, beside an ANTHROPIC_BASE_URL that is the
+// relay's /anthropic route on a loopback address and port, as hostclient.GatewayAgentEnv sets it.
+func gatewayRelayCredential(env map[string]string, k, v string) bool {
+	if !strings.EqualFold(k, "ANTHROPIC_AUTH_TOKEN") || v != GatewayRelayPlaceholder {
+		return false
+	}
+	found := false
+	for bk, base := range env {
+		if !strings.EqualFold(bk, "ANTHROPIC_BASE_URL") {
+			continue
+		}
+		if !gatewayRelayBaseURL(base) {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
+// gatewayRelayBaseURL reports whether base is http://<loopback address>:<port>/anthropic.
+func gatewayRelayBaseURL(base string) bool {
+	u, err := url.Parse(base)
+	if err != nil || u.Scheme != "http" || u.User != nil || u.Path != "/anthropic" || u.RawPath != "" ||
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+		return false
+	}
+	ap, err := netip.ParseAddrPort(u.Host)
+	return err == nil && ap.Addr().IsLoopback() && ap.Port() != 0
 }
 
 func (c *Client) CreateAgent(ctx context.Context, a CreateAgent) (Agent, error) {

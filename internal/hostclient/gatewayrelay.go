@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/paseo"
 )
 
 // Gateway mode (V2's canary on a V1 host). The host's agents reach their providers through the
@@ -32,7 +34,8 @@ import (
 
 // GatewayRelayPlaceholder is the credential agents send the relay (ANTHROPIC_AUTH_TOKEN): not a
 // secret, it only makes Claude Code send a bearer, which the relay replaces with the host token.
-const GatewayRelayPlaceholder = "intelligence-gateway-relay"
+// It is paseo's, so paseo.CheckEnv lets it into an agent's env.
+const GatewayRelayPlaceholder = paseo.GatewayRelayPlaceholder
 
 // GatewayTokenSpec is what the host's gateway token may do (POST /api/v2/hosts/gateway-tokens).
 type GatewayTokenSpec struct {
