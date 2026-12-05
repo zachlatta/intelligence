@@ -6,16 +6,18 @@ import (
 	"testing"
 )
 
-// A definition's runtime is optional: "" and "paseo" run on V1 (Paseo), "container" is refused
-// until V2 is enabled, and anything else is not a runtime.
-func TestDefinitionRuntimeAcceptsOnlyPaseoForNow(t *testing.T) {
+// A definition's runtime is optional: "", "v1" and "paseo" run on V1 (the host's Paseo daemon);
+// "v2" and "container" run in a V2 run container; anything else is not a runtime.
+func TestDefinitionRuntime(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		runtime, want, err string
 	}{
 		{"", RuntimePaseo, ""},
+		{RuntimeV1, RuntimePaseo, ""},
 		{RuntimePaseo, RuntimePaseo, ""},
-		{RuntimeContainer, "", "container runtime not enabled yet"},
+		{RuntimeV2, RuntimeContainer, ""},
+		{RuntimeContainer, RuntimeContainer, ""},
 		{"docker", "", `runtime "docker"`},
 	} {
 		d := Starting
@@ -37,6 +39,55 @@ func TestDefinitionRuntimeAcceptsOnlyPaseoForNow(t *testing.T) {
 	}
 }
 
+// A V2 workflow's runs clone their repository in their own container, so a fixed project names
+// the repository's URL (not a host directory), a mapped project (host directories) is refused,
+// and the host is optional: empty or auto is any host of the pool, a name pins it.
+func TestDefinitionV2Project(t *testing.T) {
+	t.Parallel()
+	v2 := func(f func(*Definition)) Definition {
+		d := Starting
+		d.Host = "host-1"
+		d.Runtime = RuntimeV2
+		f(&d)
+		return d
+	}
+	for _, tc := range []struct {
+		name string
+		d    Definition
+		err  string
+	}{
+		{"match", v2(func(*Definition) {}), ""},
+		{"any host", v2(func(d *Definition) { d.Host = "" }), ""},
+		{"auto host", v2(func(d *Definition) { d.Host = HostAuto }), ""},
+		{"fixed url", v2(func(d *Definition) {
+			d.Project = Project{Mode: ProjectFixed, Directory: "https://github.com/acme/app"}
+		}), ""},
+		{"fixed directory", v2(func(d *Definition) { d.Project = Project{Mode: ProjectFixed, Directory: "/srv/app"} }),
+			"a V2 workflow's fixed project is its repository's https URL"},
+		{"map", v2(func(d *Definition) {
+			d.Project = Project{Mode: ProjectMap, Routes: []ProjectRoute{{Keys: []string{"k"}, Directory: "/srv/app"}}}
+		}), "a V2 workflow cannot map its project"},
+		{"bad host", v2(func(d *Definition) { d.Host = "no such host!" }), "is not a host's name"},
+	} {
+		err := tc.d.Validate()
+		if tc.err == "" {
+			if err != nil {
+				t.Errorf("%s: %v", tc.name, err)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), tc.err) {
+			t.Errorf("%s: error %v, want %q", tc.name, err, tc.err)
+		}
+	}
+	// V1 still needs its host and a host directory.
+	d := Starting
+	d.Host = ""
+	if err := d.Validate(); err == nil {
+		t.Error("a V1 workflow with no host was accepted")
+	}
+}
+
 // A definition saved before runtimes existed has no runtime key, and one that names none still
 // serializes without one: V1 definitions are unchanged byte for byte.
 func TestDefinitionRuntimeIsOmittedWhenUnset(t *testing.T) {
@@ -49,7 +100,16 @@ func TestDefinitionRuntimeIsOmittedWhenUnset(t *testing.T) {
 		t.Fatalf("unset runtime serialized: %s", raw)
 	}
 	var d Definition
-	if err := json.Unmarshal([]byte(`{"runtime":"paseo"}`), &d); err != nil || d.Runtime != RuntimePaseo {
+	if err := json.Unmarshal([]byte(`{"runtime":"v2"}`), &d); err != nil || d.Runtime != RuntimeV2 {
 		t.Fatalf("runtime = %q, %v", d.Runtime, err)
+	}
+}
+
+// Grimm sessions keep their own switch: CheckRuntime still refuses the container runtime for a
+// session made while the server has GRIMM_CONTAINER_RUNTIME off.
+func TestCheckRuntimeStillGuardsGrimmSessions(t *testing.T) {
+	t.Parallel()
+	if err := CheckRuntime(RuntimeContainer); err != ErrContainerRuntime {
+		t.Fatalf("CheckRuntime(container) = %v", err)
 	}
 }

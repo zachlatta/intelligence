@@ -19,6 +19,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/agenttext"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/paseo"
+	"github.com/zachlatta/intelligence/internal/runner"
 )
 
 // Definition is one version of a workflow: the host it runs on, what starts it, how its project
@@ -33,8 +34,9 @@ type Definition struct {
 	Project      Project          `json:"project"`
 	Orchestrator Orchestrator     `json:"orchestrator"`
 	Steps        []Step           `json:"steps"`
-	// Runtime is what runs the workflow's agents, snapshotted onto each run: "" or paseo (V1, the
-	// host's Paseo daemon). container (V2) is refused until that runtime is enabled.
+	// Runtime is what runs the workflow's agents, snapshotted onto each run: "", v1 or paseo (V1,
+	// the host's Paseo daemon), or v2 or container (V2: the project finder, orchestrator and
+	// sub-agents all run in the run's own container, placed by the pool scheduler).
 	Runtime string `json:"runtime,omitempty"`
 }
 
@@ -43,6 +45,30 @@ const (
 	RuntimePaseo     = "paseo"
 	RuntimeContainer = "container"
 )
+
+// The names a definition's runtime goes by in the editor: v1 is paseo, v2 is container.
+const (
+	RuntimeV1 = "v1"
+	RuntimeV2 = "v2"
+)
+
+// checkDefinitionRuntime says whether a workflow may name runtime ("" is V1).
+func checkDefinitionRuntime(runtime string) error {
+	switch runtime {
+	case "", RuntimeV1, RuntimePaseo, RuntimeV2, RuntimeContainer:
+		return nil
+	}
+	return fmt.Errorf("runtime %q: want %s or %s (or leave it empty for %s)", runtime, RuntimeV1, RuntimeV2, RuntimeV1)
+}
+
+// v2Repo says whether repo is a repository a V2 run container can clone (runner.CloneURL).
+func v2Repo(repo string) bool {
+	_, _, err := runner.CloneURL(repo)
+	return err == nil
+}
+
+// IsV2 says whether runs of d run in V2 run containers.
+func (d Definition) IsV2() bool { return d.EffectiveRuntime() == RuntimeContainer }
 
 // ErrContainerRuntime refuses the V2 container runtime until it is enabled.
 var ErrContainerRuntime = errors.New("container runtime not enabled yet")
@@ -58,12 +84,14 @@ func CheckRuntime(runtime string) error {
 	return fmt.Errorf("runtime %q: want %s (or leave it empty)", runtime, RuntimePaseo)
 }
 
-// EffectiveRuntime is the runtime a run of d is on: paseo unless d names another.
+// EffectiveRuntime is the runtime a run of d is on (workflow_runs.runtime): paseo unless d names
+// v2 (container).
 func (d Definition) EffectiveRuntime() string {
-	if d.Runtime == "" {
-		return RuntimePaseo
+	switch d.Runtime {
+	case RuntimeV2, RuntimeContainer:
+		return RuntimeContainer
 	}
-	return d.Runtime
+	return RuntimePaseo
 }
 
 // Project is how a run's project is found, before the orchestrator starts in its worktree: an
@@ -223,10 +251,14 @@ func (d Definition) Validate() error {
 	switch {
 	case d.Priority != "" && d.Priority != PriorityNormal && d.Priority != PriorityImmediate:
 		return errors.New("priority must be normal or immediate")
-	case d.Host == "":
+	case d.Host == "" && !d.IsV2():
 		return errors.New("a workflow needs a host to run on")
-	case !hostclient.ValidName(d.Host):
+	case d.Host != "" && !hostclient.ValidName(d.Host):
 		return fmt.Errorf("host %q is not a host's name", d.Host)
+	case d.IsV2() && d.Project.Mode == ProjectFixed && !v2Repo(d.Project.Directory):
+		return errors.New("a V2 workflow's fixed project is its repository's https URL (https://github.com/<owner>/<repo>): its runs clone it in their own container")
+	case d.IsV2() && d.Project.Mode == ProjectMap:
+		return errors.New("a V2 workflow cannot map its project yet: mapped routes are host directories")
 	case d.Trigger != TriggerTask && d.Trigger != TriggerManual && d.Trigger != TriggerEmail && d.Trigger != TriggerVoiceMemo:
 		return fmt.Errorf("trigger %q: want %s, %s, %s or %s", d.Trigger, TriggerTask, TriggerManual, TriggerEmail, TriggerVoiceMemo)
 	case d.Trigger == TriggerVoiceMemo && d.VoiceMemo == nil:
@@ -237,7 +269,7 @@ func (d Definition) Validate() error {
 		return errors.New("an email trigger needs an email filter: which senders, address or words start a run")
 	case d.Trigger != TriggerEmail && d.Email != nil:
 		return fmt.Errorf("only an email trigger has an email filter, not %s", d.Trigger)
-	case d.Project.Mode == ProjectFixed && (d.Project.Directory == "" || !path.IsAbs(d.Project.Directory)):
+	case !d.IsV2() && d.Project.Mode == ProjectFixed && (d.Project.Directory == "" || !path.IsAbs(d.Project.Directory)):
 		return errors.New("a fixed project needs the absolute directory of its repository on the host")
 	case d.Project.Mode == ProjectMatch && blank(d.Project.Provider):
 		return errors.New("the project finder needs a provider")
@@ -264,7 +296,7 @@ func (d Definition) Validate() error {
 	case len(d.Steps) == 0:
 		return errors.New("a workflow needs at least one step")
 	}
-	if err := CheckRuntime(d.Runtime); err != nil {
+	if err := checkDefinitionRuntime(d.Runtime); err != nil {
 		return err
 	}
 	if d.Project.Mode == ProjectMatch {

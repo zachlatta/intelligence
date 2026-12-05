@@ -1,13 +1,16 @@
 package hostclient
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
 	"strings"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/paseo"
 	"github.com/zachlatta/intelligence/internal/runner"
 )
 
@@ -26,6 +29,8 @@ type RunContainers interface {
 	Exec(ctx context.Context, runID string, argv []string) (runner.ExecResult, error)
 	Checkpoint(ctx context.Context, runID, reason string, step *int) (runner.CheckpointResult, error)
 	Remove(ctx context.Context, runID string, collect bool) (runner.RemoveResult, error)
+	// Paseo is the run's own Paseo daemon, over the socket its container serves.
+	Paseo(ctx context.Context, runID string) (*paseo.Client, error)
 }
 
 // RunContainerCreateArgs starts a run's container at Generation, replacing any older one on this
@@ -178,4 +183,110 @@ func executeRunContainer(ctx context.Context, rc RunContainers, parsed any) (Com
 		return CommandResult{}, errors.New("not a run container command")
 	}
 	return CommandResult{RunContainer: &out}, err
+}
+
+// RunContainerArg is the key a V2 run's agent command carries beside its own arguments: the run
+// whose container's Paseo daemon runs it (README, V2 workflow runs). The host reaches that daemon
+// over the run's socket (RunContainers.Paseo), never its own.
+const RunContainerArg = "runContainer"
+
+// runContainerKinds are the agent commands a V2 run sends into its container.
+var runContainerKinds = map[string]bool{
+	CreateWorkspaceKind: true, ArchiveWorkspaceKind: true, CreateAgentKind: true, ArchiveAgentKind: true,
+	SendMessageKind: true, CancelAgentKind: true, RenameAgentKind: true,
+}
+
+// splitRunContainer takes runContainer out of args: the run (or "") and the arguments without it.
+func splitRunContainer(kind string, args json.RawMessage) (string, json.RawMessage, error) {
+	if !bytes.Contains(args, []byte(`"`+RunContainerArg+`"`)) {
+		return "", args, nil
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(args, &m); err != nil {
+		return "", args, nil // the kind's own decoding says what is wrong
+	}
+	raw, ok := m[RunContainerArg]
+	if !ok {
+		return "", args, nil
+	}
+	var run string
+	if err := json.Unmarshal(raw, &run); err != nil || !runIDOK(run) {
+		return "", nil, fmt.Errorf("%s args: %s must be a run's id", kind, RunContainerArg)
+	}
+	if !runContainerKinds[kind] {
+		return "", nil, fmt.Errorf("%s does not run in a run container", kind)
+	}
+	delete(m, RunContainerArg)
+	rest, err := json.Marshal(m)
+	return run, rest, err
+}
+
+// WithRunContainer adds runContainer to an agent command's args, so its host runs it in run's
+// container.
+func WithRunContainer(args json.RawMessage, run string) (json.RawMessage, error) {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(args, &m); err != nil {
+		return nil, err
+	}
+	v, _ := json.Marshal(run)
+	m[RunContainerArg] = v
+	return json.Marshal(m)
+}
+
+// executeInRunContainer runs a V2 run's agent command in its container's Paseo daemon. The
+// container's daemon has the run's gateway logins and checkout, so no login lease, provider
+// check or host worktree applies.
+func (w *Watcher) executeInRunContainer(ctx context.Context, cmd Command, run string, parsed any) (CommandResult, error) {
+	if w.RunContainers == nil {
+		return CommandResult{}, errors.New("this host does not run V2 run containers (HOST_RUNNER is off)")
+	}
+	c, err := w.RunContainers.Paseo(ctx, run)
+	if err != nil {
+		return CommandResult{}, fmt.Errorf("the run's Paseo daemon: %w", err)
+	}
+	key := cmd.IdempotencyKey
+	if key == "" {
+		key = cmd.ID
+	}
+	switch a := parsed.(type) {
+	case CreateWorkspaceArgs:
+		ws, err := c.CreateWorkspace(ctx, paseo.CreateWorkspace{Cwd: a.Cwd, Title: a.Title, IdempotencyKey: key})
+		if err != nil || a.Agent == nil {
+			return CommandResult{WorkspaceID: ws.ID}, err
+		}
+		ag := *a.Agent
+		ag.WorkspaceID, ag.Cwd = ws.ID, ws.Directory
+		if ag.Cwd == "" {
+			ag.Cwd = a.Cwd
+		}
+		res, err := createAgent(ctx, c, nil, nil, ag, key, key+":agent", key+":agent:retry:"+cmd.ID)
+		res.WorkspaceID = ws.ID
+		if err != nil {
+			err = fmt.Errorf("made workspace %s, but its agent: %w", ws.ID, err)
+		}
+		return res, err
+	case CreateAgentArgs:
+		return createAgent(ctx, c, nil, nil, a, key, key, key+":retry:"+cmd.ID)
+	case WorkspaceArgs:
+		if cmd.Kind == ArchiveWorkspaceKind {
+			return CommandResult{WorkspaceID: a.WorkspaceID}, c.ArchiveWorkspace(ctx, a.WorkspaceID)
+		}
+	case AgentArgs:
+		r := CommandResult{AgentID: a.AgentID}
+		switch cmd.Kind {
+		case ArchiveAgentKind:
+			return r, c.ArchiveAgent(ctx, a.AgentID)
+		case CancelAgentKind:
+			return r, c.CancelAgent(ctx, a.AgentID)
+		case RenameAgentKind:
+			return r, c.RenameAgent(ctx, a.AgentID, a.Title)
+		case SendMessageKind:
+			behavior := paseo.Steer
+			if a.Behavior == Interrupt {
+				behavior = paseo.Interrupt
+			}
+			return r, c.SendMessage(ctx, a.AgentID, a.Text, cmd.ID, behavior)
+		}
+	}
+	return CommandResult{}, fmt.Errorf("%s does not run in a run container", cmd.Kind)
 }

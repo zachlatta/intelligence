@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/zachlatta/intelligence/internal/paseo"
 	"github.com/zachlatta/intelligence/internal/runner"
 )
 
@@ -114,3 +115,5 @@ func TestRunContainerCreateCarriesASession(t *testing.T) {
 		t.Fatalf("created %+v", rc.created)
 	}
 }
+
+func (f *fakeRunContainers) Paseo(context.Context, string) (*paseo.Client, error) { return nil, runner.ErrNoRun }

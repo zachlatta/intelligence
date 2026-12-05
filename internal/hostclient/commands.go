@@ -264,6 +264,11 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 	if len(bytes.TrimSpace(args)) == 0 {
 		args = json.RawMessage("{}")
 	}
+	// A V2 run's agent command names its run's container beside its own arguments.
+	_, args, err := splitRunContainer(kind, args)
+	if err != nil {
+		return nil, err
+	}
 	decode := func(v any) error {
 		d := json.NewDecoder(bytes.NewReader(args))
 		d.DisallowUnknownFields()
@@ -523,6 +528,9 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 	}
 	if isRunContainerKind(cmd.Kind) {
 		return executeRunContainer(ctx, w.RunContainers, parsed)
+	}
+	if run, _, _ := splitRunContainer(cmd.Kind, cmd.Args); run != "" {
+		return w.executeInRunContainer(ctx, cmd, run, parsed)
 	}
 	if a, ok := parsed.(SandboxCreateArgs); ok {
 		if w.Sandbox == nil {
