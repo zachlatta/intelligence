@@ -47,6 +47,7 @@ var (
 
 func (a *app) runContainerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v2/runs/{id}/container", a.hostWrite(a.reportRunContainer))
+	mux.HandleFunc("POST /api/v2/runs/{id}/container/usage", a.hostWrite(a.reportRunContainerUsage))
 	mux.HandleFunc("POST /api/v2/runs/{id}/checkpoints", a.hostWrite(a.createCheckpoint))
 	mux.HandleFunc("POST /api/v2/runs/{id}/checkpoints/latest", a.hostWrite(a.latestCheckpoint))
 	mux.HandleFunc("POST /api/v2/runs/{id}/checkpoints/{checkpoint}/complete", a.hostWrite(a.completeCheckpoint))
@@ -109,7 +110,11 @@ func (a *app) reportRunContainer(acct accounts.Account, host string) http.Handle
 					updated_at = EXCLUDED.updated_at,
 					ready_at = CASE WHEN EXCLUDED.phase = 'ready' THEN EXCLUDED.updated_at
 						WHEN run_containers.generation = EXCLUDED.generation THEN run_containers.ready_at END,
-					removed_at = CASE WHEN EXCLUDED.phase = 'removed' THEN EXCLUDED.updated_at END`,
+					removed_at = CASE WHEN EXCLUDED.phase = 'removed' THEN EXCLUDED.updated_at END,
+					cpu_usage_usec = CASE WHEN run_containers.generation = EXCLUDED.generation THEN run_containers.cpu_usage_usec END,
+					cpu_sampled_at = CASE WHEN run_containers.generation = EXCLUDED.generation THEN run_containers.cpu_sampled_at END,
+					cpu_rate = CASE WHEN run_containers.generation = EXCLUDED.generation THEN run_containers.cpu_rate END,
+					running = CASE WHEN run_containers.generation = EXCLUDED.generation THEN run_containers.running END`,
 				runID, acct.ID, host, in.ContainerID, in.Generation, in.Image, in.Phase, in.Detail, in.Head, in.Restored, a.now()); err != nil {
 				return err
 			}

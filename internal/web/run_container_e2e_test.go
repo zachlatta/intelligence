@@ -34,6 +34,7 @@ type fakeEngine struct {
 	stops map[string]context.CancelFunc
 	dones map[string]chan struct{}
 	runs  map[string]string // container → run id
+	cpu   int64
 }
 
 func (f *fakeEngine) hostEnv(s runner.ContainerSpec) map[string]string {
@@ -156,6 +157,15 @@ func (f *fakeEngine) Running(_ context.Context, container string) (bool, error) 
 	return ok, nil
 }
 
+// Usage is a running container's cgroup CPU time: a second more each time it is read.
+func (f *fakeEngine) Usage(_ context.Context, container string) (runner.Usage, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.stops[container]
+	f.cpu += 1_000_000
+	return runner.Usage{Running: ok, CPUUsageUsec: f.cpu}, nil
+}
+
 type fakeNetwork struct {
 	mu      sync.Mutex
 	created map[string]int
@@ -264,6 +274,14 @@ func TestRunContainerLifecycle(t *testing.T) {
 	}
 	if p, g, _ := phase(); p != "ready" || g != 0 {
 		t.Fatalf("phase %s gen %d", p, g)
+	}
+	// The host samples the container's CPU for the stall watchdog.
+	if err := m.SampleUsage(ctx, runID); err != nil {
+		t.Fatal(err)
+	}
+	var sampled, running bool
+	if err := d.Owner.QueryRow(ctx, `SELECT cpu_sampled_at IS NOT NULL, running FROM run_containers WHERE run_id = $1`, runID).Scan(&sampled, &running); err != nil || !sampled || !running {
+		t.Fatalf("no CPU sample: %v %v %v", sampled, running, err)
 	}
 	// The container got a hardened spec, its own network and the gateway token, never the root.
 	s := eng.specs[res.Container]

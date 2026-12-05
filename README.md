@@ -256,7 +256,9 @@ The hierarchy is hosts > workspaces > agents:
   ended), `gateway_heartbeats` (each gateway process's version, start and last beat, every 30
   seconds, the same for every account), `gateway_health_alerts` (each time the newest heartbeat
   went stale while the account held live gateway tokens: the last beat, how many tokens, when the
-  server noticed and when the gateway beat again) and `model_prices` (list API prices per million tokens from a date, the same for every
+  server noticed and when the gateway beat again), `gateway_run_activity` (each gateway process's
+  requests in flight for each V2 run and when the run last started or finished one or moved tunnel
+  bytes, every 30 seconds; Run container liveness (V2), below) and `model_prices` (list API prices per million tokens from a date, the same for every
   account). `derived_credentials` also keeps a gateway token's `cap_tokens`, `cap_source`
   (`requested`, `workflow_median` or `default`) and `cap_exceeded_at`, and `workflow_runs.status`
   may be `waiting_budget` (V2 runs only). Views: `run_llm_usage` (per run, provider and model),
@@ -674,6 +676,10 @@ each CLI behaves behind it.
   `gateway_health_alerts` row, one notification event (`gateway_health`) and one push, never
   repeated while the gateway stays down, and one more of each when it beats again. Nothing alerts
   before a gateway has ever beaten.
+- **Run activity.** Each gateway process also counts every V2 run's requests in flight (provider
+  streams, WebSocket sessions, secret-route calls) and the last time the run started or finished
+  one or moved bytes through a CONNECT tunnel, and writes `gateway_run_activity` every 30 seconds
+  (`RunActivity`): the stall watchdog's gateway signal (Run container liveness (V2)).
 - **WebSockets, off by default.** With `-websockets` (`INTELLIGENCE_GATEWAY_WEBSOCKETS=true`) the
   gateway relays Codex's Responses over WebSocket: only `GET /backend-api/codex/responses` with an
   Upgrade (what the built-in ChatGPT provider, or a custom one with `supports_websockets = true`,
@@ -939,6 +945,8 @@ scheduler (below) places container runs on hosts, but nothing yet sends a placed
   /api/v2/run-credentials/git-credential`, with the run credential and the container id added) and
   this run's own `/api/workflow-runs/{id}/(moves|suggestions|answers|answer-resolution|secrets/fetch)`,
   with the host key added host-side.
+- **Liveness.** Every minute the host also samples the container's cgroup CPU for the stall
+  watchdog (Run container liveness (V2), below).
 - **Credentials.** Every minute the host heartbeats the run credential, renews it (same container
   and generation) an hour before its hard expiry, and derives a new gateway token an hour before the
   current one ends (into `io/gateway.json`). The daemon's agents read the token when they start, so
@@ -961,6 +969,46 @@ scheduler (below) places container runs on hosts, but nothing yet sends a placed
   checkpoint file's object key, size, sha256, head, branch, base and expiry, 14 days). A host
   client that restarts picks its running run containers up again from `run.json` in each run's
   directory.
+
+### Run container liveness (V2)
+
+V1's stall watchdog (below) reads the agents a host reports; a container run's agents live in
+its container's own Paseo daemon, so the server judges a container run by what it does instead:
+its calls through the gateway and its container's CPU. A run that runs a 20-hour test suite
+without a word is working; one that makes no call and burns no CPU is idle.
+
+- **CPU.** Every minute (the renewal loop's `Heartbeat`) the host samples each run container's
+  cgroup CPU time from the container's init process (`/proc/<pid>/cgroup`, then cgroup v2's
+  `cpu.stat` `usage_usec` or v1's `cpuacct.usage`; never an exec into the container) and sends it
+  with its host key: `POST /api/v2/runs/{id}/container/usage {"container_id", "generation",
+  "running", "cpu_usage_usec"}`. The run must be a container run placed on that host and the sample
+  from the container and generation of its newest phase report (409 otherwise). The server keeps
+  the newest sample in `run_containers` (`cpu_usage_usec`, `cpu_sampled_at`, `running`), the rate
+  since the one before (`cpu_rate`, in CPUs; none for the first sample, after a restart or while
+  stopped) and `cpu_busy_at`, the last sample at 2% of one core or more. A new generation starts
+  its samples afresh. It answers `{"run_id", "cpu_rate", "busy"}`.
+- **Gateway.** `gateway_run_activity` (Agent API gateway (V2), Run activity): a run's requests in
+  flight count only while their row is under 2 minutes old; its last request is the newer of that
+  row's and its newest `gateway_requests` row's end.
+- **State.** `run_liveness_at(run, at)` adds them up, and the view `run_liveness` shows it now for
+  every container run (`in_flight`, `last_request_at`, `cpu_rate`, `cpu_busy_at`, `cpu_sampled_at`,
+  `container_running`, `phase`, `gateway_up`, `state`, and the watchdog's last reading). `state`
+  is the first that holds of: `no_container` (none, or removed), `container_down` (phase `failed`
+  or `stopped`, or a fresh sample says it is not running), `starting` (creating, cloning,
+  restoring, starting), `stopping` (collecting), `streaming` (a request in flight), `calling` (a
+  request in the last 10 minutes), `working_silently` (2% of a core in the last 10 minutes),
+  `gateway_down` (the newest gateway heartbeat is over 3 minutes old), `no_signal` (no CPU sample
+  in 3 minutes: the host is silent, the scheduler's case) and `idle`.
+- **Watchdog.** The server's minute stall worker checks up to 100 running container runs after
+  the V1 ones, oldest checked first, each in its own transaction (`ReconcileContainerStalls`), and
+  records what it read in `workflow_runs.liveness` and `liveness_at`. Only `idle` and
+  `container_down` count: an unchanged one opens the idle window (`idle_since`, with the lifecycle
+  transition in `idle_observation`, as in V1), and twelve minutes on, the existing schedule's stall,
+  the run becomes **Stalled** with a `stalled` event saying which. Any other state, or an open
+  model-quota wait, closes the window. So a run is stalled only after ten minutes without a call
+  and twelve more without a call, a stream or 2% of a CPU. The watchdog sends no continuation: the
+  server cannot yet reach a container's orchestrator, and Resume refuses container runs. V1 runs
+  are untouched, and V1's watchdog still skips container runs.
 
 ### Hosts that come and go
 

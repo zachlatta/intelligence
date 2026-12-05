@@ -376,11 +376,14 @@ func (e *Engine) RunStartRetries(ctx context.Context) {
 	}
 }
 
-// RunStallWatchdog bounds each pass and coordinates through row locks in Postgres.
+// RunStallWatchdog bounds each pass and coordinates through row locks in Postgres. Each pass
+// checks V1 runs (ReconcileStalls), then V2 container runs (ReconcileContainerStalls).
 func (e *Engine) RunStallWatchdog(ctx context.Context) {
 	tick := time.NewTicker(time.Minute)
 	defer tick.Stop()
-	runStallWatchdog(ctx, tick.C, e.ReconcileStalls)
+	runStallWatchdog(ctx, tick.C, func(ctx context.Context) error {
+		return errors.Join(e.ReconcileStalls(ctx), e.ReconcileContainerStalls(ctx))
+	})
 }
 
 func runStallWatchdog(ctx context.Context, ticks <-chan time.Time, reconcile func(context.Context) error) {

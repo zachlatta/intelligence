@@ -102,6 +102,9 @@ type ConnectProxy struct {
 	Verifier TokenVerifier
 	WhoIs    HostResolver
 	Egress   *Egress // nil: no accounting
+	// Activity marks a run active whenever one of its tunnels moves bytes (a tool polling GitHub
+	// is working, not stalled); nil marks none.
+	Activity *RunActivity
 	Deny     DenyList
 	// AllowPrivate lets tunnels reach loopback, private, link-local and tailnet addresses. Off,
 	// a run cannot reach the gateway's own machine or the tailnet through it.
@@ -549,6 +552,7 @@ func (p *ConnectProxy) open(ctx context.Context, pc *proxyConn, t *Tunnel, clien
 	count := func(n *atomic.Int64, up bool) func(int) {
 		return func(b int) {
 			n.Add(int64(b))
+			p.Activity.Touch(key.AccountID, key.RunID)
 			if p.Egress != nil {
 				if up {
 					p.Egress.Add(key, int64(b), 0, 0)
@@ -561,6 +565,7 @@ func (p *ConnectProxy) open(ctx context.Context, pc *proxyConn, t *Tunnel, clien
 	if p.Egress != nil {
 		p.Egress.Add(key, 0, 0, 1)
 	}
+	p.Activity.Touch(key.AccountID, key.RunID)
 	clientConn := &meteredConn{conn: pc.conn, r: io.MultiReader(bytes.NewReader(clientPrefix), client), pc: pc, onRead: count(&sentUp, true)}
 	start := time.Now()
 	if local != nil {

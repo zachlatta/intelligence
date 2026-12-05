@@ -786,7 +786,7 @@ func (m *Manager) Runs() []string {
 }
 
 // startRenewal heartbeats the run's credential and renews it, and its gateway token, before they
-// end, until the run is detached.
+// end, and samples its container's CPU for the stall watchdog, until the run is detached.
 func (m *Manager) startRenewal(r *run) {
 	ctx, cancel := context.WithCancel(context.Background())
 	r.cancel, r.done = cancel, make(chan struct{})
@@ -802,6 +802,9 @@ func (m *Manager) startRenewal(r *run) {
 			}
 			if err := m.renew(ctx, r); err != nil {
 				m.cfg.Logf("runner: run %s: renewing its credentials: %v", r.st.RunID, err)
+			}
+			if err := m.sampleUsage(ctx, r); err != nil {
+				m.cfg.Logf("runner: run %s: sampling its CPU: %v", r.st.RunID, err)
 			}
 		}
 	}()
@@ -832,6 +835,32 @@ func (m *Manager) renew(ctx context.Context, r *run) error {
 		return m.renewGateway(ctx, r)
 	}
 	return nil
+}
+
+// SampleUsage samples the run's container's cgroup CPU once and reports it to the server (POST
+// /api/v2/runs/{id}/container/usage), as the renewal loop does every Heartbeat. An Engine that
+// cannot sample (not a UsageReader) reports nothing.
+func (m *Manager) SampleUsage(ctx context.Context, runID string) error {
+	r := m.get(runID)
+	if r == nil {
+		return fmt.Errorf("no run container for run %s on this host", runID)
+	}
+	return m.sampleUsage(ctx, r)
+}
+
+func (m *Manager) sampleUsage(ctx context.Context, r *run) error {
+	ur, ok := m.cfg.Engine.(UsageReader)
+	if !ok {
+		return nil
+	}
+	r.mu.Lock()
+	runID, container, gen := r.st.RunID, r.st.Container, r.st.Generation
+	r.mu.Unlock()
+	u, err := ur.Usage(ctx, container)
+	if err != nil {
+		return err
+	}
+	return m.api.usage(ctx, runID, usageReport{ContainerID: container, Generation: gen, Running: u.Running, CPUUsageUsec: u.CPUUsageUsec})
 }
 
 // Resume picks up the run containers a restarted host client left running: their agent sockets,

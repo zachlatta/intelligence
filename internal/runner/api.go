@@ -139,6 +139,18 @@ func (a api) report(ctx context.Context, runID string, p phaseReport) error {
 	return a.post(ctx, "/api/v2/runs/"+runID+"/container", "", p, nil)
 }
 
+// usageReport is POST /api/v2/runs/{id}/container/usage: the container's cgroup CPU sample.
+type usageReport struct {
+	ContainerID  string `json:"container_id"`
+	Generation   int    `json:"generation"`
+	Running      bool   `json:"running"`
+	CPUUsageUsec int64  `json:"cpu_usage_usec"`
+}
+
+func (a api) usage(ctx context.Context, runID string, u usageReport) error {
+	return a.post(ctx, "/api/v2/runs/"+runID+"/container/usage", "", u, nil)
+}
+
 type checkpointFile struct {
 	Kind   string `json:"kind"`
 	Bytes  int64  `json:"bytes"`

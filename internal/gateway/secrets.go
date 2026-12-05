@@ -182,6 +182,7 @@ type SecretRoutes struct {
 	Source   SecretSource
 	Leases   LandLeases
 	Recorder RequestRecorder // nil: no records
+	Activity *RunActivity    // each run's requests in flight (the stall watchdog); nil: none
 	Next     http.Handler    // every request that is not a secret route; nil: 404
 
 	GitHubUpstream *url.URL                   // nil: GitHubUpstream
@@ -448,6 +449,7 @@ func (s *SecretRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel(nil)
 	r = r.WithContext(ctx)
 	defer s.flights.track(grant.CredentialID, cancel)()
+	defer s.Activity.Begin(grant.AccountID, grant.RunID)()
 
 	rec := Record{AccountID: grant.AccountID, RunID: grant.RunID, CredentialID: grant.CredentialID, Host: host,
 		Provider: rt.provider(), Path: rt.record, StartedAt: start}

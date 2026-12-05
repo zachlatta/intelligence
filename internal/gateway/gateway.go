@@ -266,6 +266,8 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 	egress := &Egress{Store: &EgressDBStore{DB: pool}, SpoolDir: c.SpoolDir}
 	whois := &TailscaleWhoIs{Socket: c.TailscaleSocket}
 	budgets := &Budgets{DB: pool}
+	// Each run's requests in flight and its last one, for the stall watchdog (gateway_run_activity).
+	activity := &RunActivity{}
 	proxy := &Proxy{
 		Providers:                  []*Provider{Anthropic(nil), OpenAI(nil), Google(nil)},
 		Verifier:                   verifier,
@@ -274,6 +276,7 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		Router:                     router,
 		Recorder:                   recorder,
 		Budgets:                    budgets,
+		Activity:                   activity,
 		TrustForwardedFromLoopback: c.TrustForwarded,
 		TrustedForwarders:          c.TrustedForwarders,
 		WebSockets:                 c.WebSockets,
@@ -284,6 +287,7 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		Source:                     BrokerSecrets{Client: secretbroker.NewClient(c.BrokerSocket)},
 		Leases:                     &DBLandLeases{DB: pool},
 		Recorder:                   recorder,
+		Activity:                   activity,
 		TrustForwardedFromLoopback: c.TrustForwarded,
 		TrustedForwarders:          c.TrustedForwarders,
 		Next:                       proxy,
@@ -303,6 +307,7 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		Verifier:                       verifier,
 		WhoIs:                          whois,
 		Egress:                         egress,
+		Activity:                       activity,
 		Deny:                           c.ConnectDeny,
 		TrustProxyProtocolFromLoopback: c.TrustForwarded,
 		TrustedForwarders:              c.TrustedForwarders,
@@ -325,6 +330,8 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		egress.Run,
 		// The server alerts when this beat goes stale (gatewayhealth.Watcher).
 		func(c context.Context) { gatewayhealth.RunHeartbeat(c, pool, instanceName(), version, nil) },
+		// The stall watchdog reads each run's streams in flight and last call (run_liveness_at).
+		func(c context.Context) { activity.Run(c, pool, instanceName(), nil) },
 	} {
 		wg.Add(1)
 		go func() { defer wg.Done(); run(bg) }()
@@ -342,7 +349,7 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 // and budgets. It has its own requests in flight (Cut) and no providers: Intercept names the
 // host's.
 func interceptedProxy(p *Proxy) *Proxy {
-	return &Proxy{Verifier: p.Verifier, Logins: p.Logins, Router: p.Router, Recorder: p.Recorder, Budgets: p.Budgets,
+	return &Proxy{Verifier: p.Verifier, Logins: p.Logins, Router: p.Router, Recorder: p.Recorder, Budgets: p.Budgets, Activity: p.Activity,
 		Transport: p.Transport, IdleTimeout: p.IdleTimeout, Logf: p.Logf, Now: p.Now}
 }
 

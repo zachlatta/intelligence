@@ -101,6 +101,8 @@ type Proxy struct {
 	// failover, the 401 refresh, and the per-run cap and token buckets (doc 04 §1.6).
 	Router   *Router
 	Recorder RequestRecorder // nil: no records
+	// Activity counts each run's requests in flight for the stall watchdog; nil counts none.
+	Activity *RunActivity
 	// Budgets, if set, enforces each token's cap (gatewayauth.Grant.CapTokens): a request whose
 	// scope has used it is refused with intelligence_budget_exceeded, and signalled.
 	Budgets BudgetGuard
@@ -327,6 +329,7 @@ func (p *Proxy) serveGranted(w http.ResponseWriter, r *http.Request, prov *Provi
 	defer cancel(nil)
 	r = r.WithContext(ctx)
 	defer p.flights.track(grant.CredentialID, cancel)()
+	defer p.Activity.Begin(grant.AccountID, grant.RunID)()
 
 	rec := Record{AccountID: grant.AccountID, RunID: grant.RunID, CredentialID: grant.CredentialID, Host: host,
 		Provider: prov.Name, Path: recPath, StartedAt: start}
