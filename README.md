@@ -3833,7 +3833,8 @@ stopped once a working login is active, and asks for the fix.
   reasoning) of at most 700 characters that opens with the provider's wording (`Failed to
   authenticate` with Claude's follow-up, `API Error: 401`, `OAuth token has expired`, `Invalid API
   key · Please run /login`, `Not logged in · Please run /login`, Codex's `Your access token could
-  not be refreshed` or `unexpected status 401` with its sign-in wording). Agents mention 401s and
+  not be refreshed` or `unexpected status 401` with its sign-in wording, Antigravity's `[System
+  Error] Antigravity authentication failed`). Agents mention 401s and
   logins all the time (every file-share check says “anonymous GET 401”), so a keyword is never
   enough. An entry more than 6 hours older than its arrival (a first sync's history) is not news.
   Each match is one `agent_interruptions` row, keyed by host, agent and entry, so a resend records
@@ -3861,6 +3862,9 @@ stopped once a working login is active, and asks for the fix.
   times in 6 hours and failing again is `gave_up`; one with no working login for 24 hours is
   `expired`. Each outcome is on the row (`status`, `target_agent_id`, `command_id`, `outcome`,
   `acted_at`).
+- **Antigravity.** agy's “[System Error] Antigravity authentication failed” is recorded like a
+  Claude failure, but each resume also waits 2, 5 or 15 minutes from the failure (on a host that
+  does not read its agy login, the waits alone), as a running agy cannot renew a broker-leased token.
 - **Runs.** An interruption of a run's orchestrator, of one of its descendants or of an agent in
   its workspace adds an `interrupted` event to the run, and each recovery a `login_recovery` event,
   both in What happened. While an agent of the run's tree waits for a working login, the stall

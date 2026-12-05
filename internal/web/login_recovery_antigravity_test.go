@@ -1,0 +1,142 @@
+package web
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/usage"
+	"github.com/zachlatta/intelligence/internal/workflow"
+)
+
+// What agy said to agents on a host leased a broker Antigravity login (2026-12-04 and 05): its
+// running process could not renew the leased token, and the agent sat idle until nudged by hand.
+const agyAuthFailedText = "[System Error] Antigravity authentication failed. Run `agy` and sign in, then retry."
+
+// newAgyRig starts a run whose orchestrator (orch-1) is an Antigravity agent. With metered, the
+// host reads its Antigravity login (lease@example.com, leased from the broker) and it works.
+func newAgyRig(t *testing.T, metered bool) *loginRig {
+	t.Helper()
+	f := newStallFixture(t)
+	b := f.reset(t)
+	def := workflow.Starting
+	def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	run := startRun(t, f.h, createWorkflow(t, f.h, def), "recover from an Antigravity sign-in error")
+	succeed(t, b, b.command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
+	rep := wfReport()
+	rep.Paseo.Agents = []hostclient.Agent{{ID: "orch-1", WorkspaceID: "w-run", Title: "Orchestrator", Provider: "antigravity",
+		Model: "gemini-3-pro", Status: "idle", RequiresAttention: true, AttentionReason: "finished"}}
+	g := &loginRig{stallFixture: f, b: b, engine: workflow.NewEngine(f.d.Owner, f.clock.Now), run: run, rep: rep}
+	g.report(t)
+	if metered {
+		agyUsage(t, g)
+	}
+	return g
+}
+
+// agyUsage sends a working read of the host's Antigravity login.
+func agyUsage(t *testing.T, g *loginRig) {
+	t.Helper()
+	g.clock.Add(10 * time.Second)
+	now := g.clock.Now()
+	a := usage.Account{ID: "lease@example.com", Label: "lease@example.com", Active: true, AuthSource: usage.AuthBroker, ObservedAt: now,
+		Windows: []usage.Window{{ID: "pro/7d", Seconds: usage.Week, UsedPct: 10, ResetsAt: now.Add(72 * time.Hour)}}}
+	if ack := g.b.call(hostclient.Frame{Type: hostclient.UsageFrame, Usage: &usage.Report{CollectedAt: now,
+		Sources: []usage.Source{{Provider: usage.Antigravity, Accounts: []usage.Account{a}}}}}); ack.Error != "" {
+		t.Fatal(ack.Error)
+	}
+}
+
+// agyFail sends agent's transcript ending at seq in agy's sign-in error.
+func agyFail(t *testing.T, g *loginRig, agent string, seq int) {
+	t.Helper()
+	at := g.clock.Now()
+	item, _ := json.Marshal(map[string]string{"type": "assistant_message", "text": agyAuthFailedText})
+	user, _ := json.Marshal(map[string]string{"type": "user_message", "text": "carry on"})
+	if ack := g.b.call(hostclient.Frame{Type: hostclient.TranscriptFrame, Transcript: &hostclient.TranscriptBatch{Host: "host-1", AgentID: agent,
+		Epoch: "e", Replace: true, Entries: []hostclient.TranscriptEntry{
+			{SeqStart: seq - 1, SeqEnd: seq - 1, Provider: "antigravity", At: at.Add(-time.Second), Item: user},
+			{SeqStart: seq, SeqEnd: seq, Provider: "antigravity", At: at, Item: item}}}}); ack.Error != "" {
+		t.Fatal(ack.Error)
+	}
+}
+
+// The 2026-12-04 case: agy's error stops the orchestrator; Intelligence records it like a Claude
+// login failure, waits for a working read of the host's Antigravity login, and resumes the same
+// agent, backing off 2, 5 and 15 minutes between tries, and gives up after the third.
+func TestAnAntigravitySignInErrorIsResumedWithBackoff(t *testing.T) {
+	t.Parallel()
+	g := newAgyRig(t, true)
+	agyFail(t, g, "orch-1", 20)
+	if s := g.status(t, "orch-1"); s != "waiting" {
+		t.Fatalf("status %q", s)
+	}
+	rows := g.sql(t, "SELECT x.reason, x.provider, i.login, i.reason FROM agent_interruptions x JOIN login_incidents i ON i.id = x.incident_id")
+	if len(rows) != 1 || rows[0][0] != "auth_rejected" || rows[0][1] != "antigravity" || rows[0][2] != "lease@example.com" {
+		t.Fatalf("interruption: %v", rows)
+	}
+	if ev := g.sql(t, "SELECT count(*) FROM workflow_run_events WHERE run_id = '"+g.run+"' AND kind = 'interrupted'"); ev[0][0] != float64(1) {
+		t.Fatalf("interrupted events: %v", ev)
+	}
+	// no read since it failed: the login is not known to work yet
+	g.clock.Add(3 * time.Minute)
+	g.recover(t)
+	if m := g.messages(t); len(m) != 0 {
+		t.Fatalf("messages before a working read: %+v", m)
+	}
+	// a read that works closes the incident, and the agent is resumed
+	agyUsage(t, g)
+	g.recover(t)
+	m := g.messages(t)
+	if len(m) != 1 || m[0].AgentID != "orch-1" || !strings.Contains(m[0].Text, "did not run") || !strings.Contains(m[0].Text, "Antigravity authentication failed") {
+		t.Fatalf("messages: %+v", m)
+	}
+	if s := g.status(t, "orch-1"); s != "resumed" {
+		t.Fatalf("status %q", s)
+	}
+	// it fails again: the second try waits 5 minutes from the failure, even with a working read
+	for i, wait := range []time.Duration{5 * time.Minute, 15 * time.Minute} {
+		g.clock.Add(time.Minute)
+		agyFail(t, g, "orch-1", 30+2*i)
+		agyUsage(t, g)
+		g.clock.Add(wait - 2*time.Minute)
+		g.recover(t)
+		if n := len(g.messages(t)); n != 1+i {
+			t.Fatalf("try %d: %d messages before %s", i+2, n, wait)
+		}
+		g.clock.Add(2 * time.Minute)
+		g.recover(t)
+		if n := len(g.messages(t)); n != 2+i {
+			t.Fatalf("try %d: %d messages after %s", i+2, n, wait)
+		}
+	}
+	// a fourth failure after three resumes is left for someone to look at
+	g.clock.Add(time.Minute)
+	agyFail(t, g, "orch-1", 40)
+	agyUsage(t, g)
+	g.clock.Add(20 * time.Minute)
+	g.recover(t)
+	if s := g.status(t, "orch-1"); s != "gave_up" || len(g.messages(t)) != 3 {
+		t.Fatalf("status %q, %d messages", s, len(g.messages(t)))
+	}
+}
+
+// A host that does not read its Antigravity login has no check to wait for: the resume is retried
+// on the backoff alone, rather than waiting a day for someone to mark the login fixed.
+func TestAnUnmeteredAntigravityHostIsResumedOnTheBackoff(t *testing.T) {
+	t.Parallel()
+	g := newAgyRig(t, false)
+	agyFail(t, g, "orch-1", 20)
+	g.clock.Add(time.Minute)
+	g.recover(t)
+	if m := g.messages(t); len(m) != 0 {
+		t.Fatalf("messages within the first 2 minutes: %+v", m)
+	}
+	g.clock.Add(time.Minute)
+	g.recover(t)
+	if m := g.messages(t); len(m) != 1 || m[0].AgentID != "orch-1" {
+		t.Fatalf("messages: %+v", m)
+	}
+}

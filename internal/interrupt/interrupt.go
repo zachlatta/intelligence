@@ -1,6 +1,7 @@
 // Package interrupt recognises an agent turn that never ran because the provider rejected the
-// host's login: an expired or revoked Claude or Codex sign-in. The provider's CLI reports it as the
-// whole of the turn's message ("Failed to authenticate: this login reached its time limit…"), and
+// host's login: an expired or revoked Claude or Codex sign-in, or Antigravity's sign-in error. The
+// provider's CLI reports it as the whole of the turn's message ("Failed to authenticate: this login
+// reached its time limit…", "[System Error] Antigravity authentication failed…"), and
 // the agent then sits idle as if it had finished. Agents also talk about logins and 401s all the
 // time, so only that exact shape counts: the provider's own wording, opening a short message of the
 // agent's (never a user's message, a tool call or reasoning).
@@ -49,6 +50,10 @@ var patterns = []pattern{
 	{"codex", regexp.MustCompile(`^Your access token could not be refreshed\b`), nil, LoginExpired},
 	{"codex", regexp.MustCompile(`^(stream error: )?unexpected status 401\b`), regexp.MustCompile(`(?i)token is expired|expired`), LoginExpired},
 	{"codex", regexp.MustCompile(`^(stream error: )?unexpected status 401\b`), regexp.MustCompile(`(?i)sign(ing)? in again|log ?in again|authentication token`), AuthRejected},
+	// Antigravity (agy): "[System Error] Antigravity authentication failed. Run `agy` and sign in,
+	// then retry." A running agy cannot renew a leased login's token (the lease has no refresh
+	// token), so the error is often transient: its next turn reads the token the host synced since.
+	{"antigravity", regexp.MustCompile(`^\[System Error\] Antigravity authentication failed\b`), nil, AuthRejected},
 }
 
 // Classify says whether a transcript entry (its provider, kind and text) is a turn the provider

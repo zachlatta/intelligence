@@ -5,6 +5,9 @@ import (
 	"testing"
 )
 
+// Antigravity's whole message when it cannot renew its token, exactly as agy sent it.
+const antigravityFailed = "[System Error] Antigravity authentication failed. Run `agy` and sign in, then retry."
+
 func TestClassifyRecognisesProviderLoginFailures(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
@@ -20,6 +23,9 @@ func TestClassifyRecognisesProviderLoginFailures(t *testing.T) {
 		{"codex refresh", "codex", "error", "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.", LoginExpired},
 		{"codex 401", "codex", "assistant_message", "unexpected status 401 Unauthorized: Provided authentication token is expired. Please try signing in again.", LoginExpired},
 		{"leading space", "claude", "assistant_message", "  \nNot logged in · Please run /login\n", LoggedOut},
+		// What agy said, 47 times on 2026-12-04 and 05, to agents on a host leased a broker login.
+		{"antigravity", "antigravity", "assistant_message", antigravityFailed, AuthRejected},
+		{"antigravity error", "antigravity", "error", antigravityFailed, AuthRejected},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r, ok := Classify(c.provider, c.kind, c.text)
@@ -48,6 +54,11 @@ func TestClassifyIgnoresAgentsTalkingAboutAuth(t *testing.T) {
 		{"claude", "assistant_message", "Failed to authenticate: " + strings.Repeat("this is a very long message about logins and /login ", 40)},
 		{"codex", "assistant_message", "The endpoint returned unexpected status 401 Unauthorized, so the cookie is stale."},
 		{"muse", "assistant_message", "Not logged in · Please run /login"},
+		// an orchestrator reporting its workers' failure quotes it, after its own words
+		{"antigravity", "assistant_message", "Caught 5 of 6 runs paused on `" + antigravityFailed + "` and nudged them."},
+		{"antigravity", "user_message", antigravityFailed},
+		{"antigravity", "tool_call", antigravityFailed},
+		{"claude", "assistant_message", antigravityFailed},
 	} {
 		if r, ok := Classify(c.provider, c.kind, c.text); ok {
 			t.Errorf("Classify(%q, %q, %q) = %+v; want no match", c.provider, c.kind, c.text, r)

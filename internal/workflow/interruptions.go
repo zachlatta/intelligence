@@ -22,6 +22,13 @@ const (
 	recoveryExpiry = 24 * time.Hour
 )
 
+// antigravityBackoff is how long after an Antigravity sign-in error each resume waits (the first,
+// second and third of an agent's recoveries in recoveryWindow). agy's error is often transient: a
+// running agy cannot renew a leased login's token, but its next turn reads the one the host synced
+// since. So a working read of the login is not enough on its own; the waits keep a resume from
+// landing on the same failure, and after recoveryLimit tries the agent is left for someone.
+var antigravityBackoff = [recoveryLimit]time.Duration{2 * time.Minute, 5 * time.Minute, 15 * time.Minute}
+
 type interruption struct {
 	Host, Agent, Provider, Model, Title, Message, Reason string
 	Seq                                                  int
@@ -133,6 +140,9 @@ func (e *Engine) recoverInterruption(ctx context.Context, tx pgx.Tx, x interrupt
 	if recent >= recoveryLimit {
 		return e.settle(ctx, tx, x, "gave_up", "", nil, fmt.Sprintf("It failed again after %d recoveries in %s, so Intelligence stopped. Check the host's login, then resume the agent by hand.", recent, recoveryWindow))
 	}
+	if x.Provider == antigravity && now.Sub(x.At) < antigravityBackoff[recent] {
+		return nil
+	}
 	who := describe(x)
 	target, text, outcome := x.Agent, resumeText(x), "Resumed "+who+": asked it to carry on where it stopped, now that a working login is active."
 	if parent != "" {
@@ -177,17 +187,22 @@ func (e *Engine) recoverInterruption(ctx context.Context, tx pgx.Tx, x interrupt
 
 // loginHealthy: the host is connected, and the login its tool uses now is not broken: cswap failed
 // over to another login, or the broken one works again (or was marked fixed). A host whose login is
-// unknown has its broken-login incident on ”, which only a working reading or a fix closes.
+// unknown has its broken-login incident on ”, which only a working reading or a fix closes. A host
+// that does not read its Antigravity login at all has no check to wait for: its resumes go on
+// antigravityBackoff alone.
 func loginHealthy(ctx context.Context, tx pgx.Tx, x interruption, now time.Time) (bool, error) {
 	var ok bool
 	err := tx.QueryRow(ctx, `WITH cur AS (
 		SELECT coalesce((SELECT account FROM usage_active WHERE host = $1 AND provider = $2 ORDER BY since DESC LIMIT 1), '') AS login)
 		SELECT EXISTS (SELECT 1 FROM hosts h WHERE h.name = $1 AND h.connected AND h.last_seen > $3::timestamptz - interval '1 minute')
-		AND NOT EXISTS (SELECT 1 FROM login_incidents i, cur WHERE i.host = $1 AND i.provider = $2 AND i.resolved_at IS NULL
+		AND (NOT EXISTS (SELECT 1 FROM login_incidents i, cur WHERE i.host = $1 AND i.provider = $2 AND i.resolved_at IS NULL
 			AND (i.login = cur.login OR i.login = ''))
-		FROM cur`, x.Host, x.Provider, now).Scan(&ok)
+			OR ($2 = $4 AND NOT EXISTS (SELECT 1 FROM usage_sources s WHERE s.host = $1 AND s.provider = $2)))
+		FROM cur`, x.Host, x.Provider, now, antigravity).Scan(&ok)
 	return ok, err
 }
+
+const antigravity = "antigravity"
 
 // settle records what was done about an interruption, and tells its run.
 func (e *Engine) settle(ctx context.Context, tx pgx.Tx, x interruption, status, target string, command *string, outcome string) error {
