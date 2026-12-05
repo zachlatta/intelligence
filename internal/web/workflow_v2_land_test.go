@@ -52,15 +52,20 @@ type landRun struct {
 // declares a required check and a public check (.intelligence/gates.yaml).
 func landRig(t *testing.T, n int) (*v2Rig, []landRun) {
 	t.Helper()
+	return landRigWith(t, n, "checks:\n"+
+		"  - {name: readme, run: test -f README.md}\n"+
+		"  - {name: public, run: '! git log --format=%B \"$INTELLIGENCE_LAND_RANGE\" | grep -q PRIVATE', public: true}\n")
+}
+
+// landRigWith is landRig with main's .intelligence/gates.yaml as given.
+func landRigWith(t *testing.T, n int, gates string) (*v2Rig, []landRun) {
+	t.Helper()
 	g := newV2Rig(t)
 	ctx := t.Context()
 	// The fake remote's main gets its checks.
 	seed := filepath.Join(t.TempDir(), "seed")
 	e2eGit(t, filepath.Dir(seed), "clone", "-q", g.repo, seed)
 	_ = os.MkdirAll(filepath.Join(seed, ".intelligence"), 0o755)
-	gates := "checks:\n" +
-		"  - {name: readme, run: test -f README.md}\n" +
-		"  - {name: public, run: '! git log --format=%B \"$INTELLIGENCE_LAND_RANGE\" | grep -q PRIVATE', public: true}\n"
 	if err := os.WriteFile(filepath.Join(seed, runner.GatesFile), []byte(gates), 0o644); err != nil {
 		t.Fatal(err)
 	}

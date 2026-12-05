@@ -59,6 +59,8 @@ type LandResult struct {
 	Checks         []GateOutcome `json:"checks,omitempty"`         // the last try's rechecks and public checks
 	Conflict       string        `json:"conflict,omitempty"`
 	Detail         string        `json:"detail,omitempty"`
+	// Deploy is how the landed commit's gates.yaml verifies its deploy (landed only; nil: it does not).
+	Deploy *DeployConfig `json:"deploy,omitempty"`
 }
 
 // LandOptions: Attested is what lets a rebase that left the tree unchanged skip the recheck.
@@ -78,6 +80,17 @@ type LandOptions struct {
 // RunLand lands o.Sha from the checkout repo. The error is for a land that could not run at all
 // (a bad commit, a fetch that failed); every other outcome is in the result.
 func RunLand(ctx context.Context, env []string, repo string, o LandOptions) (LandResult, error) {
+	res, err := runLand(ctx, env, repo, o)
+	if err == nil && res.Outcome == LandLanded && shaRE.MatchString(res.Landed) {
+		// The landed commit's gates.yaml says whether its deploy is verified (verify.go).
+		if cfg, _, cerr := gatesConfigAt(ctx, env, repo, res.Landed); cerr == nil {
+			res.Deploy = cfg.Deploy
+		}
+	}
+	return res, err
+}
+
+func runLand(ctx context.Context, env []string, repo string, o LandOptions) (LandResult, error) {
 	res := LandResult{Sha: o.Sha}
 	if !shaRE.MatchString(o.Sha) || (o.Attested != "" && !shaRE.MatchString(o.Attested)) {
 		return res, errors.New("land needs a commit's id")
@@ -195,7 +208,7 @@ func landOnce(ctx context.Context, env, netEnv []string, repo, remote string, o 
 		return false, nil
 	}
 	var required, public []GateCheck
-	for _, c := range cfg.Checks {
+	for _, c := range cfg.gateChecks() {
 		if c.Public {
 			public = append(public, c)
 		} else {

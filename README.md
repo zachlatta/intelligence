@@ -1926,7 +1926,8 @@ blocks the move until both are given again at it. V1 runs and their gates are un
   `required` (default true; an optional check's failure is only reported) and `public` (the
   public-repository check: landing runs it again on the rebased range; this repository marks
   `make preflight`). A top-level `rebase_recheck: disjoint` lets landing skip the recheck when
-  main's new commits touch none of the change's paths (default `always`). The file takes block
+  main's new commits touch none of the change's paths (default `always`). `smoke` and the
+  top-level `deploy_` keys are for a land's deploy (Deploy verification, below). The file takes block
   or one-line `{…}` mappings of plain or quoted scalars and nothing else of YAML: unknown keys,
   nested values, anchors and block scalars are refused, and a bad file fails the checks. With no
   file, a repository whose `AGENTS.md` runs `make test` gets that one check (45 minutes, heavy); one
@@ -2007,7 +2008,45 @@ their land steps are unchanged.
   reason the run stays and the orchestrator is told to ask Zach. `failed` (the host could not
   land it, the branch kept moving) tells the orchestrator to run `land` again.
 
-Not yet: post-land verification (T3.5); a run's agents' transcripts are not
+#### Deploy verification (V2)
+
+A repository that deploys on each push to its base branch can have every V2 land verified: the run
+waits for the deploy to report the landed commit, runs the repository's smoke checks against it,
+and on a failure reports it or, opted in, reverts the land. `internal/workflow/verify.go` drives
+it, `internal/runner/verify.go` verifies. A repository that declares none of it lands as above.
+
+- **Declaring it.** In `.intelligence/gates.yaml`, besides `checks`:
+  `deploy_version_url: https://app.example.com/healthz` (where the deploy says which commit it
+  runs; Intelligence's own `/healthz` answers `{"version": "<commit>"}`), optionally
+  `deploy_timeout: 30m` (the default; at most 2 h) and `deploy_on_failure: report` (the default)
+  or `auto_revert`. A check with `smoke: true` runs only after the deploy reports the commit, never
+  as a gate or on a land, with `INTELLIGENCE_DEPLOY_SHA` and `INTELLIGENCE_DEPLOY_URL` set; the
+  `deploy_` keys and smoke checks need `deploy_version_url`. The landed commit's file counts.
+- **Waiting for the deploy.** When a land lands and its gates.yaml names a URL, the server keeps a
+  `repo_deploy_verifications` row (status `verifying`), records a `deploy_verifying` event, queues
+  `run_container_verify` (`runId`, `sha`, `base`, `verificationId`; it lives the timeout, the smoke
+  checks' timeouts and 30 minutes) and tells the orchestrator to wait. The runner (`intelligence
+  runner verify --sha <landed> --base <base> --out <io dir>`) polls the URL every 15 seconds,
+  through the run's gateway proxy, until its answer names the landed commit (its full id, or at
+  least its first 7 digits) or a later commit that has it (another land deployed on top, fetched
+  from the base branch to tell), then runs the smoke checks on a scratch checkout of it. The land
+  lease is not held meanwhile. `next`, `skip`, `done` or `back` out of the land step is refused
+  while it is verifying, and `land` says where it stands.
+- **The outcome** ends the row (`verified`, `timed_out`, `smoke_failed`, or `failed` when the host
+  could not run it) with what the deploy last reported, the polls and the smoke checks' outcomes,
+  and records `deploy_verified` or `deploy_failed`. Verified tells the orchestrator to carry on. A
+  failure under `report` has the orchestrator ask Zach with the evidence; the change stays on the
+  base branch. Under `auto_revert` the runner also makes a commit, on the landed one, with the tree
+  of the base it landed on (the revert of the whole landed range) and keeps it under
+  `refs/intelligence/reverts/`; the server asks the land service to land it (a `repo_land_requests`
+  row of kind `revert`, so it waits for the lease, is rebased, rechecked, public-checked and pushed
+  like any land). When the revert lands the run fails with the evidence; when it cannot (a
+  conflict with what landed since, a failing check), nothing goes back to Build and the
+  orchestrator is told to ask Zach. A land that pushed nothing of its own has nothing to revert,
+  and is reported. The stall watchdog's pass follows verifications that finished or expired
+  unheard.
+
+Not yet: a run's agents' transcripts are not
 copied from its container; a mapped project. Checks run in the run's own container on a scratch
 checkout of the commit, not yet in a fresh container of their own (doc 04 §2.3 b); a check's full
 log is not kept, only its tail.

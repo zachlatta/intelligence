@@ -57,6 +57,7 @@ type GateCheck struct {
 	Heavy    bool          `json:"heavy,omitempty"`  // runs after the others, so a quick failure comes back first
 	Required bool          `json:"required"`         // a failure fails the gate; an optional check's is only reported
 	Public   bool          `json:"public,omitempty"` // the public-repository check: landing runs it again on the rebased range
+	Smoke    bool          `json:"smoke,omitempty"`  // runs only after a land's deploy reports the landed commit, never as a gate
 }
 
 // How landing treats a rebase that changed the attested tree (gates.yaml's rebase_recheck).
@@ -65,10 +66,12 @@ const (
 	RecheckDisjoint = "disjoint" // skip them when main's new commits touch none of the change's paths
 )
 
-// GatesConfig is a whole gates.yaml: its checks and how landing rechecks.
+// GatesConfig is a whole gates.yaml: its checks, how landing rechecks, and how a land's deploy is
+// verified (nil: it is not).
 type GatesConfig struct {
 	Checks        []GateCheck
 	RebaseRecheck string
+	Deploy        *DeployConfig
 }
 
 // GateOutcome is one check's result at a commit; Output keeps only the last 8 KiB, tokens redacted.
@@ -113,24 +116,32 @@ func ParseGates(src []byte) ([]GateCheck, error) {
 
 // ParseGatesConfig reads a gates.yaml as ParseGates does, with its optional top-level
 // rebase_recheck: always (the default) or disjoint.
+//
+// It also reads the post-land deploy verification keys (README, Deploy verification):
+// deploy_version_url, deploy_timeout and deploy_on_failure (report or auto_revert), and the checks
+// marked smoke: true, which run only once the deploy reports the landed commit.
 func ParseGatesConfig(src []byte) (GatesConfig, error) {
 	cfg := GatesConfig{RebaseRecheck: RecheckAlways}
-	checks, recheck, err := parseGates(src)
+	checks, top, err := parseGates(src)
 	if err != nil {
 		return cfg, err
 	}
 	cfg.Checks = checks
-	if recheck != "" {
-		cfg.RebaseRecheck = recheck
+	if v := top["rebase_recheck"]; v != "" {
+		cfg.RebaseRecheck = v
 	}
-	return cfg, nil
+	cfg.Deploy, err = deployConfig(top, checks)
+	return cfg, err
 }
 
-func parseGates(src []byte) ([]GateCheck, string, error) {
+// The top-level scalar keys a gates.yaml may set besides checks.
+var gatesTopKeys = map[string]bool{"rebase_recheck": true, "deploy_version_url": true, "deploy_timeout": true, "deploy_on_failure": true}
+
+func parseGates(src []byte) ([]GateCheck, map[string]string, error) {
 	if len(src) > maxGatesFile {
-		return nil, "", fmt.Errorf("%s is over %d KiB", GatesFile, maxGatesFile>>10)
+		return nil, nil, fmt.Errorf("%s is over %d KiB", GatesFile, maxGatesFile>>10)
 	}
-	recheck := ""
+	top := map[string]string{}
 	var items []map[string]string
 	var cur map[string]string
 	listIndent, keyIndent := -1, -1
@@ -140,7 +151,7 @@ func parseGates(src []byte) ([]GateCheck, string, error) {
 		raw = strings.TrimRight(raw, "\r")
 		body := strings.TrimLeft(raw, " ")
 		if strings.HasPrefix(body, "\t") {
-			return nil, "", fmt.Errorf("line %d: indent with spaces, not tabs", n)
+			return nil, nil, fmt.Errorf("line %d: indent with spaces, not tabs", n)
 		}
 		line := stripComment(body)
 		if line == "" || line == "---" {
@@ -154,12 +165,12 @@ func parseGates(src []byte) ([]GateCheck, string, error) {
 					sawChecks = true // a list at the top level
 				}
 				if !sawChecks {
-					return nil, "", fmt.Errorf("line %d: the checks go in a list under the checks key", n)
+					return nil, nil, fmt.Errorf("line %d: the checks go in a list under the checks key", n)
 				}
 				listIndent = indent
 			}
 			if indent != listIndent {
-				return nil, "", fmt.Errorf("line %d: a list item at the wrong indent", n)
+				return nil, nil, fmt.Errorf("line %d: a list item at the wrong indent", n)
 			}
 			cur = map[string]string{}
 			items = append(items, cur)
@@ -170,48 +181,51 @@ func parseGates(src []byte) ([]GateCheck, string, error) {
 			}
 			if strings.HasPrefix(rest, "{") {
 				if err := parseFlow(rest, cur); err != nil {
-					return nil, "", fmt.Errorf("line %d: %w", n, err)
+					return nil, nil, fmt.Errorf("line %d: %w", n, err)
 				}
 				keyIndent = -2 // a flow item takes no more keys
 				continue
 			}
 			keyIndent = indent + (len(line) - len(strings.TrimLeft(strings.TrimPrefix(line, "-"), " "))) // the key's column
 			if err := parsePair(rest, cur); err != nil {
-				return nil, "", fmt.Errorf("line %d: %w", n, err)
+				return nil, nil, fmt.Errorf("line %d: %w", n, err)
 			}
 		case indent == 0:
 			k, v, ok := strings.Cut(line, ":")
-			if ok && strings.TrimSpace(k) == "rebase_recheck" {
+			if key := strings.TrimSpace(k); ok && gatesTopKeys[key] {
 				val, err := scalar(strings.TrimSpace(v))
-				if err != nil || (val != RecheckAlways && val != RecheckDisjoint) || recheck != "" {
-					return nil, "", fmt.Errorf("line %d: rebase_recheck is given once, always or disjoint", n)
+				if _, dup := top[key]; err != nil || dup || val == "" {
+					return nil, nil, fmt.Errorf("line %d: %s is given once, with a value", n, key)
 				}
-				recheck = val
+				if key == "rebase_recheck" && val != RecheckAlways && val != RecheckDisjoint {
+					return nil, nil, fmt.Errorf("line %d: rebase_recheck is always or disjoint", n)
+				}
+				top[key] = val
 				listIndent, cur = -1, nil
 				continue
 			}
 			if !ok || strings.TrimSpace(k) != "checks" || strings.TrimSpace(v) != "" || sawChecks {
-				return nil, "", fmt.Errorf("line %d: want the top-level key checks:, holding a list (and optionally rebase_recheck:)", n)
+				return nil, nil, fmt.Errorf("line %d: want the top-level key checks:, holding a list (and optionally rebase_recheck: and the deploy_ keys)", n)
 			}
 			sawChecks = true
 		default:
 			if cur == nil || keyIndent == -2 || indent <= listIndent {
-				return nil, "", fmt.Errorf("line %d: a key outside a check", n)
+				return nil, nil, fmt.Errorf("line %d: a key outside a check", n)
 			}
 			if keyIndent >= 0 && indent != keyIndent {
-				return nil, "", fmt.Errorf("line %d: a key at the wrong indent", n)
+				return nil, nil, fmt.Errorf("line %d: a key at the wrong indent", n)
 			}
 			keyIndent = indent
 			if err := parsePair(line, cur); err != nil {
-				return nil, "", fmt.Errorf("line %d: %w", n, err)
+				return nil, nil, fmt.Errorf("line %d: %w", n, err)
 			}
 		}
 	}
 	if len(items) == 0 {
-		return nil, "", fmt.Errorf("%s declares no checks", GatesFile)
+		return nil, nil, fmt.Errorf("%s declares no checks", GatesFile)
 	}
 	if len(items) > MaxGateChecks {
-		return nil, "", fmt.Errorf("%s declares %d checks, more than %d", GatesFile, len(items), MaxGateChecks)
+		return nil, nil, fmt.Errorf("%s declares %d checks, more than %d", GatesFile, len(items), MaxGateChecks)
 	}
 	seen := map[string]bool{}
 	var total time.Duration
@@ -219,28 +233,28 @@ func parseGates(src []byte) ([]GateCheck, string, error) {
 	for i, it := range items {
 		c, err := gateCheck(it)
 		if err != nil {
-			return nil, "", fmt.Errorf("check %d: %w", i+1, err)
+			return nil, nil, fmt.Errorf("check %d: %w", i+1, err)
 		}
 		if seen[c.Name] {
-			return nil, "", fmt.Errorf("check %d: the name %q is taken", i+1, c.Name)
+			return nil, nil, fmt.Errorf("check %d: the name %q is taken", i+1, c.Name)
 		}
 		seen[c.Name] = true
 		total += c.Timeout
 		out = append(out, c)
 	}
 	if total > MaxGateTotal {
-		return nil, "", fmt.Errorf("the checks' timeouts add up to %s, more than %s", total, MaxGateTotal)
+		return nil, nil, fmt.Errorf("the checks' timeouts add up to %s, more than %s", total, MaxGateTotal)
 	}
-	return out, recheck, nil
+	return out, top, nil
 }
 
 func gateCheck(it map[string]string) (GateCheck, error) {
 	c := GateCheck{Name: it["name"], Run: it["run"], Timeout: DefaultGateTimeout, Required: true}
 	for k := range it {
 		switch k {
-		case "name", "run", "timeout", "heavy", "required", "public":
+		case "name", "run", "timeout", "heavy", "required", "public", "smoke":
 		default:
-			return c, fmt.Errorf("unknown key %q (want name, run, timeout, heavy, required, public)", k)
+			return c, fmt.Errorf("unknown key %q (want name, run, timeout, heavy, required, public, smoke)", k)
 		}
 	}
 	if !gateNameRE.MatchString(c.Name) {
@@ -256,7 +270,7 @@ func gateCheck(it map[string]string) (GateCheck, error) {
 		}
 		c.Timeout = d
 	}
-	for k, dst := range map[string]*bool{"heavy": &c.Heavy, "required": &c.Required, "public": &c.Public} {
+	for k, dst := range map[string]*bool{"heavy": &c.Heavy, "required": &c.Required, "public": &c.Public, "smoke": &c.Smoke} {
 		if v, ok := it[k]; ok {
 			b, err := strconv.ParseBool(v)
 			if err != nil {
@@ -387,7 +401,29 @@ func scalar(v string) (string, error) {
 // asks for, else none.
 func gateChecks(ctx context.Context, env []string, repo, sha string) ([]GateCheck, string, error) {
 	cfg, source, err := gatesConfigAt(ctx, env, repo, sha)
-	return cfg.Checks, source, err
+	return cfg.gateChecks(), source, err
+}
+
+// gateChecks are the checks a gate and a land run: every one but the smoke checks.
+func (cfg GatesConfig) gateChecks() []GateCheck {
+	var out []GateCheck
+	for _, c := range cfg.Checks {
+		if !c.Smoke {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// smokeChecks are the checks a deploy verification runs once the deploy reports the landed commit.
+func (cfg GatesConfig) smokeChecks() []GateCheck {
+	var out []GateCheck
+	for _, c := range cfg.Checks {
+		if c.Smoke {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // gatesConfigAt is the gates configuration declared at sha, and where it came from.

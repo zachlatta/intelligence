@@ -19,12 +19,18 @@ type fakeRunContainers struct {
 	removed  []bool
 	gates    []string
 	lands    []string
+	verifies []string
 	failNext error
 }
 
 func (f *fakeRunContainers) Land(_ context.Context, _ string, sha, attested string) (runner.LandResult, error) {
 	f.lands = append(f.lands, sha+"/"+attested)
 	return runner.LandResult{Outcome: runner.LandLanded, Sha: sha, Landed: sha, Attempts: 1}, f.failNext
+}
+
+func (f *fakeRunContainers) Verify(_ context.Context, _ string, sha, base string) (runner.VerifyResult, error) {
+	f.verifies = append(f.verifies, sha+"/"+base)
+	return runner.VerifyResult{Outcome: runner.VerifyVerified, Sha: sha, Polls: 1}, f.failNext
 }
 
 func (f *fakeRunContainers) Gate(_ context.Context, _ string, sha string) (runner.GateResult, error) {
@@ -61,6 +67,7 @@ func TestRunContainerCommandsParse(t *testing.T) {
 		RunContainerRemoveKind:     `{"runId":"` + rcRun + `","collect":true}`,
 		RunContainerGateKind:       `{"runId":"` + rcRun + `","sha":"` + strings.Repeat("a", 40) + `","step":1}`,
 		RunContainerLandKind:       `{"runId":"` + rcRun + `","sha":"` + strings.Repeat("a", 40) + `","attested":"` + strings.Repeat("b", 40) + `","requestId":7}`,
+		RunContainerVerifyKind:     `{"runId":"` + rcRun + `","sha":"` + strings.Repeat("a", 40) + `","base":"` + strings.Repeat("b", 40) + `","verificationId":3}`,
 	}
 	for kind, args := range good {
 		if _, err := ParseCommand(kind, json.RawMessage(args)); err != nil {
@@ -83,6 +90,12 @@ func TestRunContainerCommandsParse(t *testing.T) {
 			`{"runId":"` + rcRun + `","sha":"` + strings.Repeat("a", 40) + `","step":-1}`,
 			`{"sha":"` + strings.Repeat("a", 40) + `","step":1}`,
 			`{"runId":"` + rcRun + `","sha":"` + strings.Repeat("a", 40) + `","step":1,"run":"rm -rf /"}`,
+		},
+		RunContainerVerifyKind: {
+			`{"runId":"` + rcRun + `","sha":"HEAD","verificationId":1}`,
+			`{"runId":"` + rcRun + `","sha":"` + strings.Repeat("a", 40) + `","base":"main","verificationId":1}`,
+			`{"runId":"` + rcRun + `","sha":"` + strings.Repeat("a", 40) + `"}`,
+			`{"runId":"` + rcRun + `","sha":"` + strings.Repeat("a", 40) + `","verificationId":1,"url":"http://x"}`,
 		},
 		RunContainerLandKind: {
 			`{"runId":"` + rcRun + `","sha":"HEAD","requestId":1}`,
@@ -128,6 +141,10 @@ func TestRunContainerCommandsExecute(t *testing.T) {
 	res, err = w.Execute(t.Context(), Command{ID: "c6", Kind: RunContainerLandKind, Args: json.RawMessage(`{"runId":"` + rcRun + `","sha":"` + sha + `","requestId":3}`)})
 	if err != nil || res.RunContainer.Land == nil || res.RunContainer.Land.Outcome != runner.LandLanded || f.lands[0] != sha+"/" {
 		t.Fatalf("land: %+v %v", res, err)
+	}
+	res, err = w.Execute(t.Context(), Command{ID: "c7", Kind: RunContainerVerifyKind, Args: json.RawMessage(`{"runId":"` + rcRun + `","sha":"` + sha + `","base":"` + strings.Repeat("b", 40) + `","verificationId":4}`)})
+	if err != nil || res.RunContainer.Verify == nil || res.RunContainer.Verify.Outcome != runner.VerifyVerified || f.verifies[0] != sha+"/"+strings.Repeat("b", 40) {
+		t.Fatalf("verify: %+v %v", res, err)
 	}
 	img := "ghcr.io/acme/intelligence-runtime@sha256:" + strings.Repeat("1", 64)
 	res, err = w.Execute(t.Context(), Command{ID: "c4", Kind: RunContainerCreateKind, Args: json.RawMessage(`{"runId":"` + rcRun + `","generation":2,"image":"` + img + `","repo":"https://github.com/acme/app","branch":"wf-1","ttlSeconds":3600}`)})

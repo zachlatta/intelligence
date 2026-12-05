@@ -29,6 +29,10 @@ const (
 	// rebase on the base branch, recheck, public checks on the rebased range, push. It may run as
 	// long as the command lives.
 	RunContainerLandKind = "run_container_land"
+	// RunContainerVerifyKind verifies the deploy of a landed commit: it waits for the deploy to
+	// report it, runs the smoke checks, and under auto_revert leaves a revert commit. It may run as
+	// long as the command lives.
+	RunContainerVerifyKind = "run_container_verify"
 )
 
 // RunContainers runs a host's V2 run containers (runner.Manager).
@@ -41,6 +45,8 @@ type RunContainers interface {
 	Gate(ctx context.Context, runID, sha string) (runner.GateResult, error)
 	// Land lands sha, rechecking unless its rebased tree is attested's.
 	Land(ctx context.Context, runID, sha, attested string) (runner.LandResult, error)
+	// Verify verifies the deploy of the landed commit sha, which landed on base.
+	Verify(ctx context.Context, runID, sha, base string) (runner.VerifyResult, error)
 	// Paseo is the run's own Paseo daemon, over the socket its container serves.
 	Paseo(ctx context.Context, runID string) (*paseo.Client, error)
 }
@@ -110,6 +116,15 @@ type RunContainerLandArgs struct {
 	RequestID int64  `json:"requestId"`
 }
 
+// RunContainerVerifyArgs verifies the deploy of Sha, which land request RequestID landed on Base
+// ("" when unknown), under deploy verification VerificationID.
+type RunContainerVerifyArgs struct {
+	RunID          string `json:"runId"`
+	Sha            string `json:"sha"`
+	Base           string `json:"base,omitempty"`
+	VerificationID int64  `json:"verificationId"`
+}
+
 var commitIDPattern = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 
 // RunContainerResult carries the one outcome its command kind has; the others stay nil.
@@ -120,6 +135,7 @@ type RunContainerResult struct {
 	Remove     *runner.RemoveResult     `json:"remove,omitempty"`
 	Gate       *runner.GateResult       `json:"gate,omitempty"`
 	Land       *runner.LandResult       `json:"land,omitempty"`
+	Verify     *runner.VerifyResult     `json:"verify,omitempty"`
 }
 
 var checkpointReasons = map[string]bool{"next": true, "back": true, "skip": true, "done": true, "manual": true}
@@ -193,13 +209,23 @@ func parseRunContainer(kind string, decode func(any) error) (any, error) {
 			return nil, errors.New("run_container_land needs runId, a commit's sha and a requestId")
 		}
 		return a, nil
+	case RunContainerVerifyKind:
+		var a RunContainerVerifyArgs
+		if err := decode(&a); err != nil {
+			return nil, err
+		}
+		if !runIDOK(a.RunID) || !commitIDPattern.MatchString(a.Sha) || (a.Base != "" && !commitIDPattern.MatchString(a.Base)) || a.VerificationID <= 0 {
+			return nil, errors.New("run_container_verify needs runId, a commit's sha and a verificationId")
+		}
+		return a, nil
 	}
 	return nil, fmt.Errorf("unknown command kind %q", kind)
 }
 
 func isRunContainerKind(kind string) bool {
 	switch kind {
-	case RunContainerCreateKind, RunContainerExecKind, RunContainerCheckpointKind, RunContainerRemoveKind, RunContainerGateKind, RunContainerLandKind:
+	case RunContainerCreateKind, RunContainerExecKind, RunContainerCheckpointKind, RunContainerRemoveKind, RunContainerGateKind, RunContainerLandKind,
+		RunContainerVerifyKind:
 		return true
 	}
 	return false
@@ -243,6 +269,13 @@ func executeRunContainer(ctx context.Context, rc RunContainers, parsed any) (Com
 			return CommandResult{}, err
 		}
 		out.Land = &r
+	case RunContainerVerifyArgs:
+		var r runner.VerifyResult
+		r, err = rc.Verify(ctx, a.RunID, a.Sha, a.Base)
+		if err != nil {
+			return CommandResult{}, err
+		}
+		out.Verify = &r
 	default:
 		return CommandResult{}, errors.New("not a run container command")
 	}

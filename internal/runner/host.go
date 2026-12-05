@@ -759,6 +759,49 @@ func (m *Manager) Land(ctx context.Context, runID, sha, attested string) (LandRe
 	return l, nil
 }
 
+// Verify verifies the deploy of the landed commit sha (`intelligence runner verify`, in the
+// container): it polls the deploy's version URL until it reports sha, runs the smoke checks, and
+// under auto_revert leaves a commit reverting base..sha for the land service. Like Gate, it does not
+// hold the run's lock.
+func (m *Manager) Verify(ctx context.Context, runID, sha, base string) (VerifyResult, error) {
+	r := m.get(runID)
+	if r == nil {
+		return VerifyResult{}, ErrNoRun
+	}
+	if r.st.Session {
+		return VerifyResult{}, errors.New("a Grimm session's container does not land")
+	}
+	if r.st.Repo == "" {
+		return VerifyResult{}, ErrNoCheckout
+	}
+	if !shaRE.MatchString(sha) || (base != "" && !shaRE.MatchString(base)) {
+		return VerifyResult{}, fmt.Errorf("%q is not a commit's id", sha)
+	}
+	name := "verify-" + sha[:12]
+	out := filepath.Join(r.dir, "io", name)
+	defer func() { _ = os.RemoveAll(out) }()
+	argv := []string{"intelligence", "runner", "verify", "--sha", sha}
+	if base != "" {
+		argv = append(argv, "--base", base)
+	}
+	argv = append(argv, "--out", filepath.Join(IODir, name))
+	res, err := m.cfg.Engine.Exec(ctx, r.st.Container, m.cfg.User, WorkDir, argv)
+	if err != nil {
+		return VerifyResult{}, err
+	}
+	if res.ExitCode != 0 {
+		return VerifyResult{}, fmt.Errorf("the runner could not verify the deploy (exit %d): %s", res.ExitCode, lastLines(Redact(res.Output), 20))
+	}
+	v, err := ReadVerifyResult(out)
+	if err != nil {
+		return VerifyResult{}, err
+	}
+	if v.Sha != sha {
+		return VerifyResult{}, fmt.Errorf("the runner verified %s, not %s", short(v.Sha), short(sha))
+	}
+	return v, nil
+}
+
 func lastLines(s string, n int) string {
 	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
 	if len(lines) > n {

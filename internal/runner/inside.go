@@ -985,8 +985,23 @@ func Main(ctx context.Context, args []string, getenv func(string) string, stdout
 		b, _ := json.Marshal(res)
 		_, _ = fmt.Fprintln(stdout, string(b))
 		return 0
+	case args[0] == "verify":
+		sha, base, out, ok := verifyArgs(args[1:])
+		if !ok {
+			_, _ = fmt.Fprintln(stderr, "usage: intelligence runner verify --sha COMMIT_ID [--base COMMIT_ID] --out ABSOLUTE_DIR")
+			return 2
+		}
+		res, err := mainVerify(ctx, &c, sha, base, out)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, "intelligence runner verify: "+Redact(err.Error()))
+			return 1
+		}
+		b, _ := json.Marshal(res)
+		_, _ = fmt.Fprintln(stdout, string(b))
+		return 0
 	}
 	_, _ = fmt.Fprintln(stderr, "usage: intelligence runner [checkpoint [--out ABSOLUTE_DIR] | head | gate --sha COMMIT_ID --out ABSOLUTE_DIR | "+
-		"land --sha COMMIT_ID [--attested COMMIT_ID] --out ABSOLUTE_DIR] (a V2 run container's entrypoint command)")
+		"land --sha COMMIT_ID [--attested COMMIT_ID] --out ABSOLUTE_DIR | verify --sha COMMIT_ID [--base COMMIT_ID] --out ABSOLUTE_DIR] "+
+		"(a V2 run container's entrypoint command)")
 	return 2
 }

@@ -111,6 +111,7 @@ func landRepoKey(repo string) (string, error) {
 type landRequest struct {
 	ID                                  int64
 	RunID, Repo, Sha, Attested, Status  string
+	Kind                                string // land, or revert (verify.go)
 	Step, Attempts                      int
 	Rechecked, SentBack                 bool
 	BaseSha, LandedSha, Detail, Command string
@@ -120,12 +121,12 @@ type landRequest struct {
 }
 
 const landRequestCols = `id, run_id::text, repo, sha, attested, status, step, attempts, rechecked, sent_back, base_sha, landed_sha, detail,
-	coalesce(command_id::text, ''), lease_id::text, requested_at, started_at`
+	coalesce(command_id::text, ''), lease_id::text, requested_at, started_at, kind`
 
 func scanLandRequest(row pgx.Row) (landRequest, error) {
 	var q landRequest
 	err := row.Scan(&q.ID, &q.RunID, &q.Repo, &q.Sha, &q.Attested, &q.Status, &q.Step, &q.Attempts, &q.Rechecked, &q.SentBack,
-		&q.BaseSha, &q.LandedSha, &q.Detail, &q.Command, &q.LeaseID, &q.Requested, &q.Started)
+		&q.BaseSha, &q.LandedSha, &q.Detail, &q.Command, &q.LeaseID, &q.Requested, &q.Started, &q.Kind)
 	return q, err
 }
 
@@ -179,12 +180,22 @@ func (e *Engine) land(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 	if q != nil && q.open() {
 		return e.landStanding(ctx, tx, r, *q)
 	}
+	v, err := latestVerification(ctx, tx, r.ID)
+	if err != nil {
+		return "", err
+	}
+	if v != nil && v.Status == verifyVerifying {
+		return verificationStanding(r, *v), nil
+	}
 	head := runnerReportFrom(ctx).Head
 	if head == "" {
 		return "", conflict("Not landed: Intelligence could not read this V2 run's HEAD from its container. Run land with " +
 			"`intelligence workflow` inside the run's container (through its agent socket), and try again.")
 	}
 	if q != nil && q.Status == landLanded && q.Sha == head && q.Step == r.Step {
+		if v != nil && v.LandRequestID == q.ID {
+			return verificationStanding(r, *v), nil
+		}
 		return landedMessage(r, *q), nil
 	}
 	attested, err := attestedCommit(ctx, tx, r.ID, head)
@@ -213,6 +224,10 @@ func (e *Engine) landStanding(ctx context.Context, tx pgx.Tx, r run, q landReque
 	tail := "\n\nEnd your turn when you have nothing else to do for this step: a message will say when it lands, or why not " +
 		"(a conflict or a failing check sends the run back to its build step with the text). `intelligence workflow land --run " +
 		r.ID + "` again only says where it stands."
+	if q.Kind == landKindRevert {
+		return fmt.Sprintf("Reverting: the deploy failed its verification, and the land service is landing %s, its revert, on %s (%s). "+
+			"End your turn: a message will say how it went.", shortSha(q.Sha), q.Repo, q.Status), nil
+	}
 	if q.Status == landLanding && q.Started != nil {
 		return fmt.Sprintf("Landing %s on %s: under the repository's land lease since %s, the runner fetches the base branch, rebases this "+
 			"commit on it, runs the required checks again unless the tree is one whose checks passed, runs the public-repository checks on "+
@@ -250,10 +265,17 @@ func refuseLeavingLand(ctx context.Context, tx pgx.Tx, r run) error {
 		return nil
 	}
 	q, err := latestLandRequest(ctx, tx, r.ID)
-	if err != nil || q == nil || !q.open() {
+	if err != nil {
 		return err
 	}
-	return conflict("Not moved: this run's land of %s is %s. Wait for the message that says how it went.", shortSha(q.Sha), q.Status)
+	if q != nil && q.open() {
+		return conflict("Not moved: this run's land of %s is %s. Wait for the message that says how it went.", shortSha(q.Sha), q.Status)
+	}
+	v, err := latestVerification(ctx, tx, r.ID)
+	if err != nil || v == nil || v.Status != verifyVerifying {
+		return err
+	}
+	return conflict("Not moved: Intelligence is verifying the deploy of %s. Wait for the message that says how it went.", shortSha(v.Sha))
 }
 
 // enteringLand is what the orchestrator should know as r enters its land step.
@@ -301,6 +323,9 @@ func (e *Engine) ReconcileLand(ctx context.Context) error {
 		if err := e.finishLand(ctx, c, res); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	if err := e.reconcileVerifications(ctx); err != nil {
+		errs = append(errs, err)
 	}
 	rows, err = e.p.Query(ctx, `SELECT DISTINCT account_id, repo FROM repo_land_requests WHERE status IN ('waiting', 'landing') LIMIT 500`)
 	if err != nil {
@@ -485,30 +510,34 @@ func (e *Engine) finishLand(ctx context.Context, c fleet.Command, res hostclient
 			landed_sha = $7, finished_at = $8 WHERE id = $1`, q.ID, q.Status, q.Detail, q.Attempts, q.Rechecked, q.BaseSha, q.LandedSha, at); err != nil {
 			return err
 		}
-		if err := e.event(ctx, tx, r, "land_"+landEventKind(status), ptr(q.Step), nil, landEventText(q)); err != nil {
+		text := landEventText(q)
+		if q.Kind == landKindRevert {
+			text = "Revert (auto_revert): " + text
+		}
+		if err := e.event(ctx, tx, r, "land_"+landEventKind(status), ptr(q.Step), nil, text); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(r.ID)); err != nil {
 			return err
 		}
-		active := r.Status == Running || r.Status == Stalled || r.Status == WaitingGateway || r.Status == WaitingQuota
-		if !active || r.Step != q.Step {
+		if !serviceCanTell(r) || r.Step != q.Step {
 			return nil // the run moved on or ended: nothing to tell
 		}
-		if r.Status == Stalled {
-			if err := e.unstall(ctx, tx, r, "Resumed: the land service finished."); err != nil {
-				return err
-			}
-			r.Status = Running
+		if err := e.wakeForService(ctx, tx, &r, "Resumed: the land service finished."); err != nil {
+			return err
 		}
-		if r.Status == WaitingGateway || r.Status == WaitingQuota {
-			if err := e.setContainerWait(ctx, tx, r, Running); err != nil {
-				return err
-			}
-			r.Status = Running
+		if q.Kind == landKindRevert {
+			return e.finishRevert(ctx, tx, r, q) // verify.go: never a send-back
 		}
 		switch status {
 		case landLanded:
+			if l != nil && l.Deploy != nil && l.Deploy.VersionURL != "" && commitRe.MatchString(q.LandedSha) {
+				// The deploy is verified before the orchestrator carries on (verify.go).
+				if err := e.startVerification(ctx, tx, r, q, *l.Deploy); err != nil {
+					return err
+				}
+				return e.sendInput(ctx, tx, r, "message", "Landed: verifying the deploy", verifyingMessage(r, q, *l.Deploy), nil)
+			}
 			return e.sendInput(ctx, tx, r, "message", "Landed", landedMessage(r, q), nil)
 		case landFailed:
 			return e.sendInput(ctx, tx, r, "message", "Land did not finish", fmt.Sprintf("Landing %s did not finish: %s\n\nNothing was "+

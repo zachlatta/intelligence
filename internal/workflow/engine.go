@@ -1249,6 +1249,9 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 	if c.Kind == hostclient.RunContainerLandKind {
 		return e.landCommandUpdated(ctx, c, res) // land.go
 	}
+	if c.Kind == hostclient.RunContainerVerifyKind {
+		return e.verifyCommandUpdated(ctx, c, res) // verify.go
+	}
 	if c.Kind == hostclient.RunContainerCheckpointKind {
 		// A V2 run's sign-off may wait on the change this checkpoint read.
 		handled, err := e.signoffChangeRead(ctx, c, res)

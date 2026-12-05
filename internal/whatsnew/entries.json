@@ -1,5 +1,13 @@
 [
   {
+    "id": "v2-deploy-verification",
+    "released": "2026-12-05",
+    "title": "V2 lands wait for the deploy, and can revert a bad one",
+    "summary": "A repository's .intelligence/gates.yaml can name deploy_version_url. After a V2 run lands, Intelligence waits up to deploy_timeout (30 minutes) for that URL to report the landed commit, then runs the checks marked smoke: true. A failure is reported to you by default; with deploy_on_failure: auto_revert the land service lands a revert of what landed, rechecked like any land, and the run fails with the evidence. The land step's card shows each step.",
+    "media": "v2-deploy-verification.png",
+    "mediaAlt": "A local run page with throwaway data: step 2, Land and deploy, lists land_landed, then deploy_verifying waiting up to 30m for a localhost healthz URL, deploy_failed with the smoke check's output GET /reports: 500 Internal Server Error, land_requested for the revert (auto_revert), land_landed Revert, and Failed: the deploy failed its verification, and the land service reverted it."
+  },
+  {
     "id": "v2-land-service",
     "released": "2026-12-05",
     "title": "V2 runs land one at a time, and a conflict goes back to Build",
