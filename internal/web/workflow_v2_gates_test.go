@@ -233,3 +233,60 @@ func TestV2GateAttestations(t *testing.T) {
 		t.Fatalf("%d gate_checks events, want one per commit checked", events)
 	}
 }
+
+// A V2 run leaves a work step only when the host can say which agents worked on it: with the run's
+// Paseo daemon not answering, next, skip, done and back are refused (409) rather than recording no
+// builders, so a builder cannot slip past to review its own work once the daemon answers again.
+func TestV2WorkStepNeedsTheRunsAgents(t *testing.T) {
+	t.Parallel()
+	g := newV2Rig(t)
+	ctx := t.Context()
+	d := v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo})
+	d.Steps = []workflow.Step{
+		{ID: "plan", Kind: workflow.KindStep, Title: "Plan it", Instructions: "Plan."},
+		{ID: "build", Kind: workflow.KindStep, Title: "Do the work", Instructions: "Do {{input}}."},
+		{ID: "meets", Kind: workflow.KindGate, Title: "Meets the request", Instructions: "Review it."},
+	}
+	run := g.start(g.workflow("Gated", d), "Add a feature")
+	g.pass()
+	g.deliver()
+	var orch string
+	if err := g.d.Owner.QueryRow(ctx, `SELECT orchestrator_id FROM workflow_runs WHERE id = $1`, run).Scan(&orch); err != nil || orch == "" {
+		t.Fatalf("orchestrator %q (%v)", orch, err)
+	}
+	g.daemon.SetAgents(runAgent(orch, ""))
+	if code, msg := g.sockMove(run, orch, `{"move":"next","summary":"planned"}`); code != http.StatusOK {
+		t.Fatalf("next out of the plan: %d %s", code, msg)
+	}
+	g.deliver()
+	work := filepath.Join(g.state, strings.ReplaceAll(run, "-", "")[:12], "work", "app")
+	_ = os.WriteFile(filepath.Join(work, "feature.go"), []byte("package app\n"), 0o644)
+	e2eGit(t, work, "add", ".")
+	e2eGit(t, work, "commit", "-q", "-m", "feature")
+
+	g.daemon.SetAgents(runAgent(orch, ""), runAgent("builder-1", orch))
+	g.daemon.FailRequest("fetch_agents_request", "the daemon is restarting")
+	for _, mv := range []string{`{"move":"next","summary":"built it"}`, `{"move":"skip","why":"no need"}`, `{"move":"done"}`, `{"move":"back","step":"plan","why":"replan"}`} {
+		code, msg := g.sockMove(run, orch, mv)
+		if code != http.StatusConflict || !strings.Contains(msg, "agents") {
+			t.Fatalf("%s with no agent list: %d %s", mv, code, msg)
+		}
+	}
+	if status, _, step := g.run(run); status != workflow.Running || step != 1 {
+		t.Fatalf("refused moves left the run %s at step %d", status, step)
+	}
+
+	// The daemon answers again: the move records the builder, which cannot review its work.
+	g.daemon.FailRequest("fetch_agents_request", "")
+	if code, msg := g.sockMove(run, orch, `{"move":"next","summary":"built it"}`); code != http.StatusOK {
+		t.Fatalf("next with the agent list: %d %s", code, msg)
+	}
+	g.deliver()
+	g.daemon.SetAgents(runAgent(orch, ""), runAgent("builder-1", orch), runAgent("reviewer-1", orch))
+	if code, msg := g.sockMove(run, "builder-1", `{"move":"review","verdict":"pass"}`); code != http.StatusForbidden {
+		t.Fatalf("review by the builder: %d %s", code, msg)
+	}
+	if code, msg := g.sockMove(run, "reviewer-1", `{"move":"review","verdict":"pass"}`); code != http.StatusOK {
+		t.Fatalf("review by a fresh reviewer: %d %s", code, msg)
+	}
+}

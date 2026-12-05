@@ -252,13 +252,15 @@ func TestV2WorkflowRunsEndToEnd(t *testing.T) {
 		t.Fatalf("a V2 orchestrator must work in the container's checkout, with no host worktree or login lease: %+v", ws)
 	}
 
-	// The orchestrator's work, and its move: a checkpoint of the container.
+	// The orchestrator's work, and its move through the run's agent socket: a checkpoint of the container.
 	runDir := filepath.Join(g.state, strings.ReplaceAll(run, "-", "")[:12])
 	work := filepath.Join(runDir, "work", "app")
 	_ = os.WriteFile(filepath.Join(work, "feature.go"), []byte("package app\n"), 0o644)
 	e2eGit(t, work, "add", "feature.go")
 	e2eGit(t, work, "commit", "-q", "-m", "feature")
-	g.move(run, `{"move":"next","summary":"built it"}`)
+	if code, msg := g.sockMove(run, orch, `{"move":"next","summary":"built it"}`); code != http.StatusOK {
+		t.Fatalf("%d %s", code, msg)
+	}
 	if kinds := g.deliver(); strings.Join(kinds, ",") != "run_container_checkpoint" {
 		t.Fatalf("after next host-a ran %v", kinds)
 	}
@@ -346,7 +348,9 @@ func TestV2WorkflowRunsEndToEnd(t *testing.T) {
 	}
 
 	// The last step: the run succeeds and its container goes, after a last checkpoint.
-	g.move(run, `{"move":"done","summary":"checked"}`)
+	if code, msg := g.sockMove(run, orch, `{"move":"done","summary":"checked"}`); code != http.StatusOK {
+		t.Fatalf("%d %s", code, msg)
+	}
 	if status, _, _ := g.run(run); status != workflow.Succeeded {
 		t.Fatalf("after done: %s", status)
 	}

@@ -1,5 +1,13 @@
 [
   {
+    "id": "v2-gate-attestations",
+    "released": "2026-12-05",
+    "title": "V2 runs pass a gate only on checks and a fresh review",
+    "summary": "A V2 run leaves a gate only when the checks its repository lists in .intelligence/gates.yaml pass at its current commit, run by the host on a clean checkout, and a reviewer that did not work on the build records a pass with intelligence workflow review. A new commit needs both again; next --recheck reruns a flaky check. The run page shows each gate_checks result and review in the gate's card.",
+    "media": "v2-gate-attestations.png",
+    "mediaAlt": "A local run page with throwaway data: the V2 run Add CSV export to the reports page. Its gate Meets the request lists: Mechanical checks at 6d4216d6d828 failed: build pass, todos fail; Sent back: export.go still has a TODO; checks at 62284fab5590 passed; Review at 62284fab5590 by reviewer-vega: pass. Exports every column and quotes commas; Done: Checks and review pass. Step 3, Ship it, is running."
+  },
+  {
     "id": "workflow-signoff-policy",
     "released": "2026-12-05",
     "title": "Sign-off policy for V2 workflows",

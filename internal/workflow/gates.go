@@ -267,12 +267,20 @@ func lastLines(s string, n int) string {
 }
 
 // recordStepAgents keeps which of r's agents existed as it leaves its work step: none of them may
-// review the work.
+// review the work. A V2 run with a repository does not leave the step when the host could not list
+// them.
 func recordStepAgents(ctx context.Context, tx pgx.Tx, r run) error {
 	if r.Runtime != RuntimeContainer || r.Step < 0 || r.Step >= len(r.Def.Steps) || r.Def.Steps[r.Step].Kind != KindStep {
 		return nil
 	}
-	agents := runnerReportFrom(ctx).Agents
+	rep := runnerReportFrom(ctx)
+	if r.Repo != "" && !rep.HasAgents {
+		// Without the list no builder would be recorded, and a builder could then review its own work.
+		return conflict("Not moved: Intelligence could not read this V2 run's agents from its container (its Paseo daemon did not answer), " +
+			"so it cannot record who worked on this step. Make this move with `intelligence workflow` inside the run's container " +
+			"(through its agent socket), and try again in a minute.")
+	}
+	agents := rep.Agents
 	if r.Orchestrator != "" {
 		agents = append(agents, runner.RunAgent{ID: r.Orchestrator})
 	}
