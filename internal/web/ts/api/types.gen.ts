@@ -85,6 +85,7 @@ export interface GrimmCreateSessionRequest {
   sandbox: boolean;
   sandboxImage: string;
   runtime?: string;
+  pool?: string;
 }
 
 export interface GrimmCreateSessionResponse {
