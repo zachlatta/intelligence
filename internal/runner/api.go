@@ -84,13 +84,22 @@ type rootCredential struct {
 	HardExpiresAt time.Time `json:"hard_expires_at"`
 }
 
-func (a api) mintRoot(ctx context.Context, runID, container string, gen int, image string) (rootCredential, error) {
+// ownerPath is the server's V2 path of a run, or of a Grimm session (session) whose container the
+// host runs keyed by the session's id.
+func ownerPath(id string, session bool) string {
+	if session {
+		return "/api/v2/grimm/sessions/" + id
+	}
+	return "/api/v2/runs/" + id
+}
+
+func (a api) mintRoot(ctx context.Context, owner, container string, gen int, image string) (rootCredential, error) {
 	var c rootCredential
 	digest := ""
 	if _, d, ok := strings.Cut(image, "@"); ok {
 		digest = d
 	}
-	err := a.post(ctx, "/api/v2/runs/"+runID+"/credentials", "", map[string]any{"container_id": container, "generation": gen, "image_digest": digest}, &c)
+	err := a.post(ctx, owner+"/credentials", "", map[string]any{"container_id": container, "generation": gen, "image_digest": digest}, &c)
 	if err == nil && !strings.HasPrefix(c.Token, "irt_") {
 		err = errors.New("the server minted no run credential")
 	}
@@ -121,7 +130,7 @@ func (a api) revoke(ctx context.Context, root, container, reason string) error {
 	return a.post(ctx, "/api/v2/run-credentials/revoke", root, map[string]string{"container_id": container, "reason": reason}, nil)
 }
 
-// phaseReport is POST /api/v2/runs/{id}/container.
+// phaseReport is POST /api/v2/runs/{id}/container (or a Grimm session's).
 type phaseReport struct {
 	ContainerID string `json:"container_id"`
 	Generation  int    `json:"generation"`
@@ -132,11 +141,11 @@ type phaseReport struct {
 	Restored    string `json:"restored,omitempty"`
 }
 
-func (a api) report(ctx context.Context, runID string, p phaseReport) error {
+func (a api) report(ctx context.Context, owner string, p phaseReport) error {
 	if len(p.Detail) > 4000 {
 		p.Detail = p.Detail[:4000]
 	}
-	return a.post(ctx, "/api/v2/runs/"+runID+"/container", "", p, nil)
+	return a.post(ctx, owner+"/container", "", p, nil)
 }
 
 // usageReport is POST /api/v2/runs/{id}/container/usage: the container's cgroup CPU sample.

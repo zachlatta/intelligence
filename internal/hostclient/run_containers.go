@@ -46,12 +46,14 @@ type RunContainerCreateArgs struct {
 	NoPaseo    bool     `json:"noPaseo,omitempty"`
 	NoRestore  bool     `json:"noRestore,omitempty"`
 	TTLSeconds int64    `json:"ttlSeconds,omitempty"`
+	// Session makes it a V2 Grimm session's container: RunID is the session's id.
+	Session bool `json:"session,omitempty"`
 }
 
 func (a RunContainerCreateArgs) spec() runner.CreateSpec {
 	return runner.CreateSpec{RunID: a.RunID, Generation: a.Generation, Image: a.Image, Repo: a.Repo, Branch: a.Branch, Base: a.Base,
 		CPUs: a.CPUs, MemoryMB: a.MemoryMB, PidsLimit: a.PidsLimit, Providers: a.Providers, Routes: a.Routes, CapTokens: a.CapTokens,
-		NoPaseo: a.NoPaseo, NoRestore: a.NoRestore, TTL: time.Duration(a.TTLSeconds) * time.Second}
+		NoPaseo: a.NoPaseo, NoRestore: a.NoRestore, TTL: time.Duration(a.TTLSeconds) * time.Second, Session: a.Session}
 }
 
 // RunContainerExecArgs runs Argv in the run's container, as the run user, from /work.

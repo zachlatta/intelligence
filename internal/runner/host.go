@@ -70,6 +70,10 @@ type CreateSpec struct {
 	NoPaseo    bool          // an exec-only container: no Paseo daemon
 	NoRestore  bool          // start from the base even if the run has a checkpoint
 	TTL        time.Duration // the intelligence.expires_at label; default 48 hours
+	// Session makes this a V2 Grimm session's container, keyed by the session's id (RunID): its
+	// credential and phases go to the session's routes, it keeps no checkpoints yet (nothing is
+	// restored or collected), and its agent socket forwards only git-credential.
+	Session bool
 }
 
 // CreateResult names the container and where its checkout starts: Restored is set when that
@@ -114,7 +118,11 @@ type state struct {
 	CapTokens      int64     `json:"cap_tokens"`
 	GatewayExpires time.Time `json:"gateway_expires_at"`
 	Paseo          bool      `json:"paseo"`
+	Session        bool      `json:"session,omitempty"`
 }
+
+// owner is the server path of what the container belongs to: the run or the Grimm session.
+func (s state) owner() string { return ownerPath(s.RunID, s.Session) }
 
 // run is a live run on this host. mu serializes what changes it (checkpoints, renewals,
 // teardown); its agent socket reads only root, which never waits on them.
@@ -242,7 +250,7 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	}
 	// The credential first: a stale generation is refused here, before the run's newer container,
 	// which this host may be running, is touched. Minting a newer one revokes the older's.
-	root, err := m.api.mintRoot(ctx, spec.RunID, name, spec.Generation, spec.Image)
+	root, err := m.api.mintRoot(ctx, ownerPath(spec.RunID, spec.Session), name, spec.Generation, spec.Image)
 	if err != nil {
 		return CreateResult{}, fmt.Errorf("the run credential: %w", err)
 	}
@@ -265,9 +273,10 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 		dirErr = fmt.Errorf("the run's socket path under %s is too long for a Unix socket: set a shorter HOST_RUNNER_STATE_DIR", m.cfg.StateDir)
 	}
 	st := state{RunID: spec.RunID, Container: name, Generation: spec.Generation, Image: spec.Image, Repo: spec.Repo,
-		Branch: spec.Branch, Base: spec.Base, Providers: spec.Providers, Routes: spec.Routes, CapTokens: spec.CapTokens, Paseo: !spec.NoPaseo}
+		Branch: spec.Branch, Base: spec.Base, Providers: spec.Providers, Routes: spec.Routes, CapTokens: spec.CapTokens, Paseo: !spec.NoPaseo,
+		Session: spec.Session}
 	report := func(phase, detail, head, restored string) {
-		if err := m.api.report(ctx, spec.RunID, phaseReport{ContainerID: name, Generation: spec.Generation, Image: spec.Image,
+		if err := m.api.report(ctx, st.owner(), phaseReport{ContainerID: name, Generation: spec.Generation, Image: spec.Image,
 			Phase: phase, Detail: detail, Head: head, Restored: restored}); err != nil {
 			m.cfg.Logf("runner: run %s: reporting %s: %v", spec.RunID, phase, err)
 		}
@@ -293,7 +302,7 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	if err := m.renewGateway(ctx, r); err != nil {
 		return fail(fmt.Errorf("the gateway token: %w", err))
 	}
-	if _, err := os.Stat(filepath.Join(work, repoName, ".git")); errors.Is(err, os.ErrNotExist) && !spec.NoRestore {
+	if _, err := os.Stat(filepath.Join(work, repoName, ".git")); errors.Is(err, os.ErrNotExist) && !spec.NoRestore && !spec.Session {
 		if err := m.fetchRestore(ctx, r, filepath.Join(ioDir, RestoreName)); err != nil {
 			return fail(fmt.Errorf("fetching the run's checkpoint: %w", err))
 		}
@@ -378,7 +387,7 @@ func (m *Manager) waitReady(ctx context.Context, r *run) (Status, error) {
 			case PhaseFailed:
 				return s, fmt.Errorf("the run container failed: %s", s.Error)
 			default:
-				if rerr := m.api.report(ctx, r.st.RunID, phaseReport{ContainerID: r.st.Container, Generation: r.st.Generation,
+				if rerr := m.api.report(ctx, r.st.owner(), phaseReport{ContainerID: r.st.Container, Generation: r.st.Generation,
 					Phase: s.Phase, Head: s.Head}); rerr != nil {
 					m.cfg.Logf("runner: run %s: reporting %s: %v", r.st.RunID, s.Phase, rerr)
 				}
@@ -566,6 +575,9 @@ func (m *Manager) upload(ctx context.Context, url, from string, size int64) erro
 // ErrNoRun is a command for a run this host has no container for.
 var ErrNoRun = errors.New("no run container for this run on this host")
 
+// ErrSessionCheckpoint refuses a checkpoint of a Grimm session's container: it keeps none yet.
+var ErrSessionCheckpoint = errors.New("a Grimm session's container keeps no checkpoints yet")
+
 // Exec runs argv in the run's container as the run user, from its checkout's parent (/work).
 func (m *Manager) Exec(ctx context.Context, runID string, argv []string) (ExecResult, error) {
 	r := m.get(runID)
@@ -586,6 +598,9 @@ func (m *Manager) Checkpoint(ctx context.Context, runID, reason string, step *in
 	r := m.get(runID)
 	if r == nil {
 		return CheckpointResult{}, ErrNoRun
+	}
+	if r.st.Session {
+		return CheckpointResult{}, ErrSessionCheckpoint
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -656,11 +671,12 @@ func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (Remov
 	}
 	res := RemoveResult{Container: r.st.Container}
 	report := func(phase, detail string) {
-		if err := m.api.report(ctx, runID, phaseReport{ContainerID: r.st.Container, Generation: r.st.Generation, Phase: phase, Detail: detail}); err != nil {
+		if err := m.api.report(ctx, r.st.owner(), phaseReport{ContainerID: r.st.Container, Generation: r.st.Generation, Phase: phase, Detail: detail}); err != nil {
 			m.cfg.Logf("runner: run %s: reporting %s: %v", runID, phase, err)
 		}
 	}
-	if collect {
+	// A session's container keeps no checkpoints yet: there is nothing to collect.
+	if collect && !r.st.Session {
 		report(PhaseCollecting, "")
 		running, _ := m.cfg.Engine.Running(ctx, r.st.Container)
 		var cp CheckpointResult
@@ -821,7 +837,7 @@ func (m *Manager) renew(ctx context.Context, r *run) error {
 	}
 	now := m.now()
 	if r.st.RootExpires.Sub(now) < m.cfg.RenewBefore {
-		root, err := m.api.mintRoot(ctx, r.st.RunID, r.st.Container, r.st.Generation, r.st.Image)
+		root, err := m.api.mintRoot(ctx, r.st.owner(), r.st.Container, r.st.Generation, r.st.Image)
 		if err != nil {
 			return err
 		}

@@ -52,6 +52,7 @@ func (a *app) runContainerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v2/runs/{id}/checkpoints/latest", a.hostWrite(a.latestCheckpoint))
 	mux.HandleFunc("POST /api/v2/runs/{id}/checkpoints/{checkpoint}/complete", a.hostWrite(a.completeCheckpoint))
 	mux.HandleFunc("POST /api/v2/run-credentials/git-credential", a.hostWrite(a.runGitCredential))
+	mux.HandleFunc("POST /api/v2/grimm/sessions/{id}/container", a.hostWrite(a.reportSessionContainer))
 }
 
 // reportRunContainer is POST /api/v2/runs/{id}/container {"container_id", "generation", "image",

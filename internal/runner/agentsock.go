@@ -62,6 +62,10 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		b, _ := json.Marshal(map[string]string{"container_id": container, "host": in.Host, "path": in.Path})
 		target, body, withRoot = "/api/v2/run-credentials/git-credential", bytes.NewReader(b), true
+	case p.r.st.Session:
+		// A Grimm session's container is no workflow run: it has no run routes to call.
+		sockMessage(w, http.StatusForbidden, "a Grimm session's agent socket serves only its git-credential route")
+		return
 	default:
 		m := runAgentRoute.FindStringSubmatch(r.URL.Path)
 		if m == nil || m[1] != runID {

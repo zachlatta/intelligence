@@ -97,3 +97,46 @@ func TestAgentSocketForwardsOnlyThisRunsRoutes(t *testing.T) {
 		t.Fatalf("git-credential was forwarded as %+v", gc)
 	}
 }
+
+// A Grimm session's container is keyed by the session's id but is no workflow run: its socket
+// forwards git-credential and refuses even the workflow-run routes of its own id.
+func TestASessionsAgentSocketForwardsOnlyGitCredential(t *testing.T) {
+	const sessionID = "11111111-2222-3333-4444-555555555555"
+	var mu sync.Mutex
+	var paths []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	t.Cleanup(upstream.Close)
+	m := &Manager{cfg: HostConfig{Server: upstream.URL, Key: func() (string, error) { return "host-key", nil }, Client: upstream.Client()}}
+	r := &run{st: state{RunID: sessionID, Container: "ir-111111112222-g0", Session: true}}
+	r.setRoot(rootCredential{Token: "irt_rootcredentialxxxxxxxxxxxx"})
+	sock := httptest.NewServer(agentProxy{m: m, r: r})
+	t.Cleanup(sock.Close)
+	post := func(target, body string) int {
+		t.Helper()
+		resp, err := sock.Client().Post(sock.URL+target, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	for _, route := range []string{"moves", "suggestions", "answers", "secrets/fetch"} {
+		if code := post("/api/workflow-runs/"+sessionID+"/"+route, `{}`); code != http.StatusForbidden {
+			t.Errorf("%s: %d, want 403", route, code)
+		}
+	}
+	if len(paths) != 0 {
+		t.Fatalf("refused requests reached the server: %v", paths)
+	}
+	if code := post(gitCredentialRoute, `{"host":"github.com","path":"acme/app.git"}`); code != http.StatusOK {
+		t.Fatalf("git-credential: %d", code)
+	}
+	if len(paths) != 1 || paths[0] != "/api/v2/run-credentials/git-credential" {
+		t.Fatalf("forwarded %v", paths)
+	}
+}
