@@ -132,3 +132,33 @@ func TestHTTPSOrigin(t *testing.T) {
 		}
 	}
 }
+
+// containerWaitFor: a gateway outage comes first (no call can go out at all), then a quota
+// refusal; either clearing returns the run to running; other statuses are never touched.
+func TestContainerWaitFor(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		status, state string
+		noLogin       bool
+		want          string
+	}{
+		{Running, "calling", false, Running},
+		{Running, "gateway_down", false, WaitingGateway},
+		{Running, "gateway_down", true, WaitingGateway}, // the outage wins over the quota refusal
+		{Running, "calling", true, WaitingQuota},
+		{Running, "idle", true, WaitingQuota},
+		{WaitingGateway, "gateway_down", false, WaitingGateway},
+		{WaitingGateway, "idle", false, Running},
+		{WaitingGateway, "idle", true, WaitingQuota},
+		{WaitingQuota, "streaming", false, Running},
+		{WaitingQuota, "gateway_down", true, WaitingGateway},
+		{Waiting, "gateway_down", true, Waiting},
+		{WaitingBudget, "gateway_down", false, WaitingBudget},
+		{StartingOrchestrator, "gateway_down", true, StartingOrchestrator},
+		{Succeeded, "gateway_down", false, Succeeded},
+	} {
+		if got := containerWaitFor(tc.status, tc.state, tc.noLogin); got != tc.want {
+			t.Errorf("containerWaitFor(%s, %s, noLogin %v) = %s, want %s", tc.status, tc.state, tc.noLogin, got, tc.want)
+		}
+	}
+}

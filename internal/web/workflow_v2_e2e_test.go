@@ -271,6 +271,50 @@ func TestV2WorkflowRunsEndToEnd(t *testing.T) {
 		t.Fatalf("%d checkpoints after next", checkpoints)
 	}
 
+	// The gateway goes down (its heartbeat is stale): the run waits for it, holding its container.
+	reconcile := func() {
+		t.Helper()
+		if err := g.h.srv.wf.ReconcileContainerWaits(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	heartbeat := func(age string) {
+		t.Helper()
+		if _, err := g.d.Owner.Exec(ctx, `INSERT INTO gateway_heartbeats (instance, started_at, last_seen_at)
+			VALUES ('gw-1', now() - interval '1 hour', now() - $1::interval)
+			ON CONFLICT (instance) DO UPDATE SET last_seen_at = excluded.last_seen_at`, age); err != nil {
+			t.Fatal(err)
+		}
+	}
+	heartbeat("10 minutes")
+	reconcile()
+	if status, _, _ := g.run(run); status != workflow.WaitingGateway {
+		t.Fatalf("with the gateway down, the run is %s", status)
+	}
+	reconcile() // unchanged: no second event
+	if n := countRows(t, g.d, `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind = 'waiting_gateway'`, run); n != 1 {
+		t.Fatalf("%d waiting_gateway events", n)
+	}
+	heartbeat("5 seconds")
+	reconcile()
+	if status, _, _ := g.run(run); status != workflow.Running {
+		t.Fatalf("with the gateway back, the run is %s", status)
+	}
+	if n := countRows(t, g.d, `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind = 'resumed'`, run); n != 1 {
+		t.Fatalf("%d resumed events", n)
+	}
+	// A waiting run whose orchestrator moves is working again, before the watchdog notices.
+	heartbeat("10 minutes")
+	reconcile()
+	if status, _, _ := g.run(run); status != workflow.WaitingGateway {
+		t.Fatalf("with the gateway down again, the run is %s", status)
+	}
+	g.move(run, `{"move":"status","now":"Running the tests."}`)
+	if status, _, step := g.run(run); status != workflow.Running || step != 1 {
+		t.Fatalf("after its orchestrator moved, the run is %s at step %d", status, step)
+	}
+	heartbeat("5 seconds")
+
 	// Zach adds input: it reaches the orchestrator in the container.
 	if rec := call(t, g.h, http.MethodPost, "/api/workflow-runs/"+run+"/input", `{"text":"Also update the README."}`, sameOriginFetch); rec.Code/100 != 2 {
 		t.Fatalf("add input: %d %s", rec.Code, rec.Body)
