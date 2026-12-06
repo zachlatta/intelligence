@@ -38,12 +38,12 @@ func roomWaitRun(t *testing.T) (http.Handler, *rawHost, string, string, hostclie
 	return h, b, run, behind, cmd, due, workflow.NewEngine(d.Owner, clock.Now), clock, d
 }
 
-// tickFull runs the start retry worker every 30 seconds of clock until it reaches until, with
-// host-1 near capacity (CPU 97%) all along.
-func tickFull(t *testing.T, e *workflow.Engine, b *rawHost, clock *fakeClock, until time.Time) {
+// tickFull runs the start retry worker every step of clock until it reaches until, with host-1
+// near capacity (CPU 97%) all along: it reports a minute before each run of the worker.
+func tickFull(t *testing.T, e *workflow.Engine, b *rawHost, clock *fakeClock, until time.Time, step time.Duration) {
 	t.Helper()
 	for clock.Now().Before(until) {
-		clock.Add(min(30*time.Second, until.Sub(clock.Now())))
+		clock.Add(min(step, until.Sub(clock.Now())))
 		hostMinute(t, b, clock.Now().Truncate(time.Minute), 97, 0.5)
 		if err := e.RetryStarts(t.Context()); err != nil {
 			t.Fatal(err)
@@ -74,9 +74,11 @@ func TestAnOverdueStartRetryWithNoRoomWaitsInItsPlaceInTheQueue(t *testing.T) {
 			t.Fatalf("queue = %d %+v, want the retry first, at its original place, then %s", code, r, behind)
 		}
 	}
-	tickFull(t, e, b, clock, due.Add(workflow.RetryWaitLimit+time.Minute))
+	tickFull(t, e, b, clock, due.Add(workflow.RetryWaitLimit+time.Minute), 30*time.Second)
 	check()
-	tickFull(t, e, b, clock, due.Add(3*time.Hour)) // however long the host stays full
+	// However long the host stays full: three hours, every ten minutes (every 30 seconds took 360
+	// ticks and 15 s, the web package's slowest test by far).
+	tickFull(t, e, b, clock, due.Add(3*time.Hour), 10*time.Minute)
 	check()
 
 	// Room returns: the retry goes, as retry 1 of 3, ahead of the run behind it, and the run starts.
@@ -106,7 +108,7 @@ func TestAnOverdueStartRetryWithNoRoomStillFailsARunWhoseAgentStarted(t *testing
 	if _, err := d.Owner.Exec(t.Context(), "UPDATE workflow_runs SET project_agent_id='proj-1' WHERE id=$1", run); err != nil {
 		t.Fatal(err)
 	}
-	tickFull(t, e, b, clock, due.Add(workflow.RetryWaitLimit+time.Minute))
+	tickFull(t, e, b, clock, due.Add(workflow.RetryWaitLimit+time.Minute), 30*time.Second)
 	r := readRun(t, h, run)
 	msg, _ := r["error"].(string)
 	for _, w := range []string{"still had no room", "was due at", "paseo connection closed"} {
