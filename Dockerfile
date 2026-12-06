@@ -61,7 +61,7 @@ RUN --mount=type=bind,from=go,source=/usr/local/go,target=/usr/local/go \
     for p in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do \
       GOOS=${p%/*} GOARCH=${p#*/} nice -n 19 go build -trimpath -ldflags="$ldflags" -o /out/host/intelligence-${p%/*}-${p#*/} ./cmd/intelligence & pids="$pids $!"; \
     done; \
-    TEST_DATABASE_URL="postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable" go test -tags=lint -count=1 \
+    TEST_DATABASE_URL="postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable" go test -tags=lint -count=1 -trimpath \
       ./internal/db ./internal/dbtest ./internal/grimm ./internal/web ./internal/preflight ./internal/devbox \
       ./deploy/devbox ./internal/hostwatch ./internal/fleet ./internal/scheduler ./...; \
     echo "test Postgres tmpfs used: $(du -sk /run/pgtest | cut -f1) KiB"; \

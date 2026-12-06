@@ -120,7 +120,7 @@ func TestDockerTestStageRunsTheSlowestPackagesFirst(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := regexp.MustCompile(`go test -tags=lint -count=1 ((?:\./[\w/.-]+ )+)\./\.\.\.`).FindStringSubmatch(joinLines(dockerStage(t, "test")))
+	m := regexp.MustCompile(`go test -tags=lint -count=1 (?:-\S+ )*((?:\./[\w/.-]+ )+)\./\.\.\.`).FindStringSubmatch(joinLines(dockerStage(t, "test")))
 	if m == nil {
 		t.Fatal("the test stage's go test does not name its slowest packages before ./...")
 	}
@@ -169,6 +169,20 @@ func TestDockerTestStageBuildsTheReleaseBinariesBesideTheTests(t *testing.T) {
 		if !strings.Contains(final, want) {
 			t.Errorf("the image does not take its binaries from the test stage (%s)", want)
 		}
+	}
+}
+
+// The tests compile with -trimpath, as the release binaries do (and as make test does), so the
+// linux/amd64 release build reuses the packages the tests compiled: cold, it took about 2
+// CPU-seconds after them instead of about 106.
+func TestDockerTestsCompileLikeTheReleaseBinaries(t *testing.T) {
+	t.Parallel()
+	stage := joinLines(dockerStage(t, "test"))
+	if !regexp.MustCompile(`go test -tags=lint -count=1 (?:-\S+ )*-trimpath `).MatchString(stage) {
+		t.Error("the test stage's go test does not compile with -trimpath, so the release build compiles every package again")
+	}
+	if !regexp.MustCompile(`go build -trimpath `).MatchString(stage) {
+		t.Error("the release builds do not compile with -trimpath")
 	}
 }
 

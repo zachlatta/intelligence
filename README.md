@@ -4059,7 +4059,8 @@ the Go toolchain, the module cache and the source, each from a stage of its own 
 (musl's malloc cost it about a third more CPU). `go test` lists the slowest packages before `./...`,
 since it starts a package's tests only once every package before it on its command line is built.
 The stage also builds the release binaries, in the background at `nice -n 19` so they take only
-the CPU the tests leave, and the image takes them from it; the tests and the builds share a Go
+the CPU the tests leave, and the image takes them from it. The tests compile with `-trimpath`, as
+the release binaries do, so the linux/amd64 build reuses their packages. The tests and the builds share a Go
 build cache that outlives the build (a BuildKit cache mount, `intelligence-gocache`), so a build
 recompiles only what changed while `-count=1` still runs every test. The type check runs beside
 them, and the stage takes its result after the tests. The stage prints how much of its tmpfs
