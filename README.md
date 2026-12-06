@@ -4035,7 +4035,12 @@ The image build runs the suite again in the Dockerfile's `test` stage, on Alpine
 runs a shell script can pass on a GNU host and fail there, and then no image is built and nothing
 deploys. CI runs that stage as its own job (`docker build --target test .`, which `make test-docker`
 runs under the host-wide test lease), so such a failure fails the branch. The stage builds from
-the shared `source` stage, so it does not build the release binaries. `make lint`'s
+the shared `source` stage, so it does not build the release binaries. Its throwaway Postgres is
+tuned like `scripts/with-test-postgres`'s (data on a tmpfs mount, durability off;
+`TestDockerTestStagePostgresIsTunedLikeMakeTest` keeps the two in step), and the build and test
+stages compile into one Go build cache that outlives the build (a BuildKit cache mount,
+`intelligence-gocache`), so a build recompiles only what changed while `-count=1` still runs every
+test. The stage prints how much of its tmpfs Postgres used. `make lint`'s
 `TestScriptsUnderTestUseNoGNUOnlyOptions` reads every shell script a Go test names (a string
 literal that is its path from the test's directory or the repository's top level) and fails on an
 option BusyBox rejects; `make preflight`'s `busybox` check flags the same on the lines a branch adds,
@@ -5172,7 +5177,12 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
 ## Deploy
 
 - Server: Coolify builds the `Dockerfile` (with the commit as `SOURCE_COMMIT`) and redeploys on
-  every push to `main`. The app has no public domain: its port is bound to loopback on the machine it
+  every push to `main`. The test stage is the build's critical path; the release binaries build
+  in parallel beside it, and both reuse the Go build cache of earlier builds (cold again after
+  the builder cache is pruned, or when `go.mod` changes). On SIGTERM the server ends its
+  long-lived streams (browsers' event streams, hosts' WebSocket streams; `internal/streams`) and
+  waits only for ordinary requests, so the old container stops in about a second and hosts and
+  pages reconnect to the new one. The app has no public domain: its port is bound to loopback on the machine it
   runs on, and `tailscale serve` publishes it over HTTPS to the tailnet only. That machine's details
   are kept outside this repo.
 - Agent API gateway: `intelligence gateway` runs from the same image as a separate Coolify
