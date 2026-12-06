@@ -959,7 +959,10 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   `ready`, `failed`, ...) in `io/status.json` and as a JSON line on stdout, with any token redacted.
   On SIGTERM it stops the daemon and writes its last checkpoint to `io/collect`.
 - **Paseo.** The host dials each run's daemon over its socket (`paseo.Target.Socket`), one
-  connection per run (`Manager.Paseo`), so it can serve many runs' daemons beside its own.
+  connection per run (`Manager.Paseo`), so it can serve many runs' daemons beside its own. It dials
+  `ws://localhost/ws` (`runner.PaseoSockURL`): the socket carries the connection, but the daemon
+  sees the URL's host as `Host` and its DNS-rebinding guard answers a non-loopback one with 403.
+  `paseotest` refuses one the same way.
 - **Agent socket.** `io/agent.sock`, served by the host, forwards only `/v2/git-credential` (to `POST
   /api/v2/run-credentials/git-credential`, with the run credential and the container id added) and
   this run's own `/api/workflow-runs/{id}/(moves|suggestions|answers|answer-resolution|secrets/fetch)`,

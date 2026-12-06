@@ -36,6 +36,11 @@ import (
 	"github.com/zachlatta/intelligence/internal/signoff"
 )
 
+// PaseoSockURL is the URL the host dials the run's daemon at over io/paseo.sock. The socket
+// carries the connection whatever host the URL names, but the daemon sees the URL's host as the
+// Host header and its DNS-rebinding guard refuses one that is not loopback with 403.
+const PaseoSockURL = "ws://localhost/ws"
+
 // RunnerBinary is where a run container has the host's intelligence binary (HostConfig.Binary):
 // its entrypoint.
 const RunnerBinary = "/usr/local/bin/intelligence"

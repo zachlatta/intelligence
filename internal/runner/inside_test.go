@@ -243,7 +243,7 @@ func TestSuperviseBridgesPaseoAndCollects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pc, err := paseo.Dial(t.Context(), paseo.Target{URL: "ws://paseo/ws", Socket: filepath.Join(c.IO, PaseoSockName), Token: string(cred), ClientID: "host"})
+	pc, err := paseo.Dial(t.Context(), paseo.Target{URL: PaseoSockURL, Socket: filepath.Join(c.IO, PaseoSockName), Token: string(cred), ClientID: "host"})
 	if err != nil {
 		t.Fatalf("dialing the run's daemon through its socket: %v", err)
 	}

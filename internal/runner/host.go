@@ -1003,7 +1003,7 @@ func (m *Manager) Paseo(ctx context.Context, runID string) (*paseo.Client, error
 	if err != nil {
 		return nil, err
 	}
-	c, err := paseo.Dial(ctx, paseo.Target{URL: "ws://paseo/ws", Socket: filepath.Join(ioDir, PaseoSockName),
+	c, err := paseo.Dial(ctx, paseo.Target{URL: PaseoSockURL, Socket: filepath.Join(ioDir, PaseoSockName),
 		Token: strings.TrimSpace(string(cred)), ClientID: "intelligence-host-" + r.st.Container})
 	if err != nil {
 		return nil, err

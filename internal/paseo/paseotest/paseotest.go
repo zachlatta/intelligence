@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -183,6 +184,17 @@ func (f *Daemon) Hellos() []map[string]any {
 
 func (f *Daemon) Connections() int { f.mu.Lock(); defer f.mu.Unlock(); return f.accepted }
 
+// LocalHost reports whether a request's Host header is one Paseo's default allowlist takes:
+// localhost, 127.0.0.1 or ::1, with any port. Anything else (a Unix-socket dial's made-up host
+// too) gets 403 from a real daemon.
+func LocalHost(host string) bool {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
 func New(t *testing.T, token string) *Daemon {
 	t.Helper()
 	f := &Daemon{t: t, token: token}
@@ -196,6 +208,11 @@ func (f *Daemon) URL() string { return "ws" + strings.TrimPrefix(f.srv.URL, "htt
 func (f *Daemon) serve(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/ws" {
 		http.NotFound(w, r)
+		return
+	}
+	if !LocalHost(r.Host) {
+		// Paseo's DNS-rebinding guard: a Host that is not loopback is refused before the upgrade.
+		http.Error(w, "forbidden host", http.StatusForbidden)
 		return
 	}
 	c, err := websocket.Accept(w, r, nil)

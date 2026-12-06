@@ -12,7 +12,8 @@ import (
 )
 
 // A V2 run's daemon is reached through a Unix socket the run's container serves (Target.Socket):
-// the WebSocket handshake and every frame go over it, whatever host the URL names.
+// the WebSocket handshake and every frame go over it. The URL's host is only the Host header,
+// which the daemon wants loopback (paseotest refuses anything else, as Paseo does).
 func TestDialOverUnixSocket(t *testing.T) {
 	f := paseotest.New(t, token)
 	u, err := url.Parse(f.URL())
@@ -45,7 +46,7 @@ func TestDialOverUnixSocket(t *testing.T) {
 			}()
 		}
 	}()
-	c, err := Dial(ctx5(t), Target{URL: "ws://paseo.invalid/ws", Socket: sock, Token: token, ClientID: "intelligence-test"})
+	c, err := Dial(ctx5(t), Target{URL: "ws://localhost/ws", Socket: sock, Token: token, ClientID: "intelligence-test"})
 	if err != nil {
 		t.Fatal(err)
 	}
