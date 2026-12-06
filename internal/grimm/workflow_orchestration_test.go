@@ -504,6 +504,9 @@ func TestRicherWorkflowWakeups(t *testing.T) {
 func TestManagerStartRetryBackoffAndDeduplicatedNotices(t *testing.T) {
 	t.Parallel()
 	r := newRig(t)
+	// The ten ticks below take 4 s of the 5 s backoff; on the wall clock a loaded machine spent the
+	// other second and the backoff ran out early.
+	r.freeze()
 	ctx := t.Context()
 
 	sid, err := r.s.CreateSession(ctx, r.acct, NewSession{Host: "host-1", Repo: "/w/app"})
