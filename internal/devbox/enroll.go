@@ -187,8 +187,6 @@ func (r *Reconciler) HostHeaderWipe(provider string) func(ctx context.Context, p
 		if wait <= 0 {
 			wait = DefaultHeaderWipeWait
 		}
-		ctx, cancel := context.WithTimeout(ctx, wait)
-		defer cancel()
 		var host string
 		err := r.DB.QueryRow(ctx, `SELECT d.host_name FROM devbox_instances d JOIN hosts h ON h.name = d.host_name AND h.ephemeral
 			WHERE d.provider = $1 AND d.provider_instance_id = $2 ORDER BY d.created_at DESC LIMIT 1`, provider, providerID).Scan(&host)
@@ -206,6 +204,10 @@ func (r *Reconciler) HostHeaderWipe(provider string) func(ctx context.Context, p
 		}); err != nil {
 			return fmt.Errorf("queueing the header wipe for %s: %w", host, err)
 		}
+		// the wait is for the host's answer, from the moment it is queued: a slow lookup or
+		// queueing must not use it up and leave nothing queued
+		ctx, cancel := context.WithTimeout(ctx, wait)
+		defer cancel()
 		reg := fleet.New(r.DB)
 		tick := time.NewTicker(250 * time.Millisecond)
 		defer tick.Stop()

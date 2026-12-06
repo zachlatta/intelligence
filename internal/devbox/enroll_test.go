@@ -230,8 +230,10 @@ func TestHostHeaderWipeAsksTheBoxsHostClient(t *testing.T) {
 		t.Errorf("failed header wipe: err = %v", err)
 	}
 
-	// a host that never answers: the wait ends, and the Rescue wipe goes on without it
-	quiet := &devbox.Reconciler{DB: f.d.Owner, Providers: rec.Providers, Now: rec.Now, HeaderWipeWait: 200 * time.Millisecond}
+	// a host that never answers: the wait ends, and the Rescue wipe goes on without it. The wait
+	// is for the host's answer only: however short, the command is still queued (under load, a
+	// wait that also covered the lookup and the queueing left none, and the count below was 2)
+	quiet := &devbox.Reconciler{DB: f.d.Owner, Providers: rec.Providers, Now: rec.Now, HeaderWipeWait: time.Nanosecond}
 	silent, err := quiet.Provision(ctx, f.accountID, "devbox-hw-silent", devbox.Spec{Provider: "hetzner_auction", HourlyUSD: 0.18}, devbox.ProvisionOpts{})
 	if err != nil {
 		t.Fatal(err)
