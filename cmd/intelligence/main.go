@@ -53,6 +53,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/sandbox"
 	"github.com/zachlatta/intelligence/internal/secretbox"
 	"github.com/zachlatta/intelligence/internal/secretbroker"
+	"github.com/zachlatta/intelligence/internal/streams"
 	"github.com/zachlatta/intelligence/internal/subbroker"
 	"github.com/zachlatta/intelligence/internal/timing"
 	"github.com/zachlatta/intelligence/internal/usage"
@@ -636,19 +637,37 @@ func serve(ctx context.Context) error {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go pruneHosts(ctx, fleet.New(owner))
+	ln, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		return err
+	}
+	log.Printf("intelligence %s listening on %s; read-only SQL contract holds", v, srv.Addr)
+	return serveUntil(ctx, srv, ln, 10*time.Second)
+}
+
+// serveUntil serves srv on ln until ctx ends (SIGTERM), then shuts it down within timeout. The
+// long-lived streams (browsers' event streams, hosts' WebSocket streams) end as shutdown starts,
+// so it waits only for ordinary requests in flight, and a deploy's `docker stop` takes about a
+// second, not the whole timeout. Hosts reconnect to the new server on their own; browsers'
+// EventSources do too.
+func serveUntil(ctx context.Context, srv *http.Server, ln net.Listener, timeout time.Duration) error {
+	var open streams.Tracker
+	srv.Handler = open.Wrap(srv.Handler)
+	srv.RegisterOnShutdown(open.End)
 	drained := make(chan struct{})
 	go func() {
 		defer close(drained)
 		<-ctx.Done()
-		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		shutdown, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		_ = srv.Shutdown(shutdown)
+		// Shutdown never waits for a hijacked connection: wait for the host streams to detach
+		_ = open.Wait(shutdown)
 	}()
-	log.Printf("intelligence %s listening on %s; read-only SQL contract holds", v, srv.Addr)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
-	// ListenAndServe returns as Shutdown starts; wait for open requests, so their timing is written
+	// Serve returns as Shutdown starts; wait for open requests, so their timing is written
 	<-drained
 	return nil
 }
