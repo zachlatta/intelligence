@@ -1,26 +1,16 @@
-# The module and its source, which the build and test stages share: `docker build --target test .`
-# (make test-docker, CI) runs the tests without building the release binaries.
-FROM golang:1.27-alpine AS source
+# The Go toolchain, the module cache and the source, which the test stage bind-mounts, each from a
+# stage of its own: BuildKit checksums what a RUN mounts, and only the source changes with every
+# commit. `docker build --target test .` (make test-docker, CI) runs the tests and builds the
+# release binaries beside them.
+FROM golang:1.27-alpine AS go
+
+FROM go AS modules
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
-COPY . .
 
-FROM source AS build
-# Coolify passes the deployed commit (include_source_commit_in_build); every binary carries it
-ARG SOURCE_COMMIT=dev
-# The Go build cache outlives the build (a BuildKit cache mount, shared with the test stage), so a
-# deploy compiles only what its commit changed. The five binaries build at once; each is waited
-# for by its PID, so a failed one fails the build.
-RUN --mount=type=cache,id=intelligence-gocache,target=/root/.cache/go-build \
-    set -eu; ldflags="-s -w -X main.buildCommit=${SOURCE_COMMIT}"; \
-    mkdir -p /out/host; pids=""; \
-    CGO_ENABLED=0 go build -trimpath -ldflags="$ldflags" -o /out/intelligence ./cmd/intelligence & pids="$pids $!"; \
-    for p in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do \
-      CGO_ENABLED=0 GOOS=${p%/*} GOARCH=${p#*/} go build -trimpath -ldflags="$ldflags" \
-        -o /out/host/intelligence-${p%/*}-${p#*/} ./cmd/intelligence & pids="$pids $!"; \
-    done; \
-    for pid in $pids; do wait "$pid"; done
+FROM scratch AS source
+COPY . /src
 
 # The browser scripts type-check (make typecheck) before the tests run. Bun is pinned by image
 # digest; bun.lock pins TypeScript and its platform binaries by hash; no install scripts run.
@@ -38,33 +28,49 @@ RUN bun scripts/typecheck.mjs && bun scripts/build-web.mjs --check && bun test i
 # Its tools are BusyBox's, not GNU's, so CI runs this stage too (docker build --target test .).
 # That Postgres is tuned as scripts/with-test-postgres tunes make test's: its data on tmpfs and
 # durability off, since it is thrown away with the stage (production's Postgres is not this one).
+# It allocates with jemalloc: under musl's malloc it spent about a third more CPU on the suite.
 # The suite's databases peak at about 4.7 GiB there (measured 2026-12-06), hence the 8 GiB cap.
-# -count=1 runs every test on every build; only compiling reuses the shared Go build cache.
+# -count=1 runs every test on every build; only compiling reuses the Go build cache, which outlives
+# the build (a BuildKit cache mount), so a deploy compiles only what its commit changed.
+# go test starts a package's tests only once every package before it on its command line is
+# built, so the slowest packages come first. The release binaries build beside the tests at the
+# lowest CPU priority, so they take only what the tests leave; each is waited for by its PID, so
+# a failed one fails the build. The toolchain, module cache and source are bind-mounted, not copied.
 FROM postgres:18-alpine AS test
 # git: workflow naming tests check branch names. Browser script behaviour tests run under Bun in the
 # typecheck stage (bun test internal/web/ts); their Go callers skip here, where there is no Bun.
-RUN apk add --no-cache git
-COPY --from=source /usr/local/go /usr/local/go
-COPY --from=source /go/pkg/mod /go/pkg/mod
+RUN apk add --no-cache git jemalloc
 ENV PATH=/usr/local/go/bin:$PATH GOPATH=/go GOCACHE=/root/.cache/go-build GOTOOLCHAIN=local GOFLAGS=-mod=mod CGO_ENABLED=0
-COPY --from=source /src /src
-# the test stage, and so the image, needs the type check to have passed
-COPY --from=typecheck /typecheck-passed /typecheck-passed
+# Coolify passes the deployed commit (include_source_commit_in_build); every binary carries it
+ARG SOURCE_COMMIT=dev
 WORKDIR /src
-RUN --mount=type=cache,id=intelligence-gocache,target=/root/.cache/go-build \
+RUN --mount=type=bind,from=go,source=/usr/local/go,target=/usr/local/go \
+    --mount=type=bind,from=modules,source=/go/pkg/mod,target=/go/pkg/mod,rw \
+    --mount=type=bind,from=source,source=/src,target=/src,rw \
+    --mount=type=cache,id=intelligence-gocache,target=/root/.cache/go-build \
     --mount=type=tmpfs,target=/run/pgtest,size=8g \
     set -eu; \
     chown postgres /run/pgtest; \
     su postgres -c "initdb -D /run/pgtest/data -U postgres --auth=trust >/dev/null"; \
-    su postgres -c "pg_ctl -D /run/pgtest/data -w start >/dev/null -o '-k /run/pgtest \
+    su postgres -c "LD_PRELOAD=/usr/lib/libjemalloc.so.2 pg_ctl -D /run/pgtest/data -w start >/dev/null -o '-k /run/pgtest \
       -c listen_addresses=127.0.0.1 -c max_connections=2000 \
       -c fsync=off -c synchronous_commit=off -c full_page_writes=off \
       -c wal_level=minimal -c max_wal_senders=0 -c checkpoint_timeout=1h -c max_wal_size=2GB \
       -c autovacuum=off -c jit=off -c shared_buffers=256MB -c scram_iterations=1'"; \
-    TEST_DATABASE_URL="postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable" go test -tags=lint -count=1 ./...; \
+    ldflags="-s -w -X main.buildCommit=${SOURCE_COMMIT}"; mkdir -p /out/host; pids=""; \
+    for p in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do \
+      GOOS=${p%/*} GOARCH=${p#*/} nice -n 19 go build -trimpath -ldflags="$ldflags" -o /out/host/intelligence-${p%/*}-${p#*/} ./cmd/intelligence & pids="$pids $!"; \
+    done; \
+    TEST_DATABASE_URL="postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable" go test -tags=lint -count=1 \
+      ./internal/db ./internal/dbtest ./internal/grimm ./internal/web ./internal/preflight ./internal/devbox \
+      ./deploy/devbox ./internal/hostwatch ./internal/fleet ./internal/scheduler ./...; \
     echo "test Postgres tmpfs used: $(du -sk /run/pgtest | cut -f1) KiB"; \
     su postgres -c "pg_ctl -D /run/pgtest/data -m fast stop >/dev/null"; \
+    for pid in $pids; do wait "$pid"; done; \
+    cp "/out/host/intelligence-$(go env GOOS)-$(go env GOARCH)" /out/intelligence; \
     touch /tests-passed
+# the test stage, and so the image, needs the type check to have passed; it ran beside the tests
+COPY --from=typecheck /typecheck-passed /typecheck-passed
 
 # alpine, not distroless: Coolify's health check runs through /bin/sh and wget in the container
 FROM alpine:3
@@ -72,8 +78,8 @@ FROM alpine:3
 RUN apk upgrade --no-cache
 RUN adduser -D -H -u 65532 app
 COPY --from=test /tests-passed /usr/local/share/intelligence/tests-passed
-COPY --from=build /out/host /usr/local/share/intelligence/host
-COPY --from=build /out/intelligence /usr/local/bin/intelligence
+COPY --from=test /out/host /usr/local/share/intelligence/host
+COPY --from=test /out/intelligence /usr/local/bin/intelligence
 USER app
 ENV PORT=8080
 EXPOSE 8080

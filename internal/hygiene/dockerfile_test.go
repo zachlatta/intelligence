@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -56,40 +57,147 @@ func TestDockerTestStagePostgresIsTunedLikeMakeTest(t *testing.T) {
 			t.Errorf("the test stage's Postgres lacks -c %s=%s, which scripts/with-test-postgres sets", s[1], s[2])
 		}
 	}
-	if !strings.Contains(stage, "go test -tags=lint -count=1 ./...") {
-		t.Error("the test stage no longer runs the whole suite uncached (go test -tags=lint -count=1 ./...)")
+	if !regexp.MustCompile(`go test -tags=lint -count=1 [^;]*\./\.\.\.`).MatchString(stage) {
+		t.Error("the test stage no longer runs the whole suite uncached (go test -tags=lint -count=1 ... ./...)")
 	}
 }
 
-// The build and test stages compile into one Go build cache that outlives the build (a BuildKit
-// cache mount), so a deploy recompiles only the packages its commit changed. -count=1 still runs
-// every test.
-func TestDockerBuildAndTestStagesShareTheGoBuildCache(t *testing.T) {
+// The test stage's Postgres allocates with jemalloc: musl's malloc maps and unmaps memory on
+// every large allocation and free, and the suite's Postgres spent about a third more CPU than
+// with jemalloc (373 against 240 CPU-seconds for one run of the suite on 16 CPUs).
+func TestDockerTestStagePostgresAllocatesWithJemalloc(t *testing.T) {
 	t.Parallel()
-	mount := regexp.MustCompile(`RUN --mount=type=cache,id=intelligence-gocache,target=/root/\.cache/go-build\b`)
-	for _, name := range []string{"build", "test"} {
-		stage := dockerStage(t, name)
-		if !mount.MatchString(stage) {
-			t.Errorf("the %s stage's go RUN does not mount the shared Go build cache", name)
+	stage := dockerStage(t, "test")
+	if !regexp.MustCompile(`(?m)^RUN apk add --no-cache [^\n]*\bjemalloc\b`).MatchString(stage) {
+		t.Error("the test stage does not install jemalloc")
+	}
+	if !regexp.MustCompile(`LD_PRELOAD=/usr/lib/libjemalloc\.so\.2 pg_ctl [^\n]*start`).MatchString(stage) {
+		t.Error("the test stage does not start Postgres with jemalloc preloaded")
+	}
+}
+
+// The test stage reads the toolchain, the module cache and the source through bind mounts, not
+// copies: copying them took about 5 s of every deploy before any test ran. Each comes from a stage
+// of its own (go, modules, source): BuildKit checksums what a RUN mounts, and mounting the
+// toolchain and module cache from the stage that holds the source checksummed them again on every
+// commit, about 30 s.
+func TestDockerTestStageMountsTheSource(t *testing.T) {
+	t.Parallel()
+	stage := dockerStage(t, "test")
+	if strings.Contains(stage, "COPY --from=") && !strings.Contains(stage, "COPY --from=typecheck") {
+		t.Error("the test stage copies from another stage; bind-mount it (RUN --mount=type=bind,from=...)")
+	}
+	for stageName, dir := range map[string]string{"go": "/usr/local/go", "modules": "/go/pkg/mod", "source": "/src"} {
+		mount := `--mount=type=bind,from=` + stageName + `,source=` + regexp.QuoteMeta(dir) + `,target=` + regexp.QuoteMeta(dir) + `\b`
+		if !regexp.MustCompile(mount).MatchString(stage) {
+			t.Errorf("the test stage does not bind-mount %s from the %s stage", dir, stageName)
 		}
 	}
-	if !strings.Contains(dockerStage(t, "test"), "GOCACHE=/root/.cache/go-build") {
-		t.Error("the test stage does not set GOCACHE to the mounted cache")
+}
+
+// The type check gates the test stage, and so the image, but runs beside the Go tests rather than
+// before them: the stage takes its marker after the tests' RUN.
+func TestDockerTypeCheckRunsBesideTheTests(t *testing.T) {
+	t.Parallel()
+	stage := dockerStage(t, "test")
+	tests := strings.Index(stage, "go test ")
+	marker := strings.Index(stage, "COPY --from=typecheck /typecheck-passed")
+	if tests < 0 || marker < 0 {
+		t.Fatal("the test stage lacks its go test RUN or the type check's marker")
+	}
+	if marker < tests {
+		t.Error("the test stage waits for the type check before its tests start; take the marker after the tests' RUN")
 	}
 }
 
-// The release binaries build at once, not one after another, and a failed one fails the build:
-// each is waited for by its PID under set -e.
-func TestDockerBuildStageBuildsBinariesInParallel(t *testing.T) {
+// The test stage's go test starts the slowest packages first. go test runs each package's tests
+// only once every package before it on its command line is built, so a slow package listed late
+// (internal/web sorts near the end of ./...) started last and set the stage's length. Each named
+// package must exist, or go test fails.
+func TestDockerTestStageRunsTheSlowestPackagesFirst(t *testing.T) {
 	t.Parallel()
-	stage := dockerStage(t, "build")
-	if !strings.Contains(stage, "set -eu") {
-		t.Error("the build stage's RUN does not set -eu")
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !regexp.MustCompile(`go build [^\n]*&`).MatchString(stage) && !regexp.MustCompile(`\) &`).MatchString(stage) {
-		t.Error("the build stage does not start its go builds in the background")
+	m := regexp.MustCompile(`go test -tags=lint -count=1 ((?:\./[\w/.-]+ )+)\./\.\.\.`).FindStringSubmatch(joinLines(dockerStage(t, "test")))
+	if m == nil {
+		t.Fatal("the test stage's go test does not name its slowest packages before ./...")
+	}
+	pkgs := strings.Fields(m[1])
+	for _, want := range []string{"./internal/web", "./internal/grimm", "./internal/db"} {
+		if !slices.Contains(pkgs, want) {
+			t.Errorf("the test stage's go test does not start %s early", want)
+		}
+	}
+	for _, p := range pkgs {
+		tests, err := filepath.Glob(filepath.Join(root, p, "*_test.go"))
+		if err != nil || len(tests) == 0 {
+			t.Errorf("the test stage names %s, which has no tests", p)
+		}
+	}
+}
+
+// The release binaries build in the test stage, beside the tests and at the lowest CPU priority
+// (nice -n 19), into the Go build cache that outlives the build. A separate stage ran in its own
+// cgroup and took half the CPU while the tests were compiling; at idle priority the builds use what
+// the tests leave. Each build is waited for by its PID under set -e, so a failed one fails the
+// build, and the image takes them from the test stage.
+func TestDockerTestStageBuildsTheReleaseBinariesBesideTheTests(t *testing.T) {
+	t.Parallel()
+	stage := dockerStage(t, "test")
+	if !regexp.MustCompile(`RUN [^\n]*--mount=type=cache,id=intelligence-gocache,target=/root/\.cache/go-build\b`).MatchString(joinLines(stage)) {
+		t.Error("the test stage's RUN does not mount the shared Go build cache")
+	}
+	if !strings.Contains(stage, "GOCACHE=/root/.cache/go-build") {
+		t.Error("the test stage does not set GOCACHE to the mounted cache")
+	}
+	if !strings.Contains(stage, "set -eu") {
+		t.Error("the test stage's RUN does not set -eu")
+	}
+	if !regexp.MustCompile(`nice -n 19 go build [^\n]*&`).MatchString(stage) {
+		t.Error("the test stage does not start the release builds in the background at nice -n 19")
 	}
 	if !regexp.MustCompile(`wait "?\$pid"?`).MatchString(stage) {
-		t.Error("the build stage does not wait for each build by its PID, so a failed one would not fail the build")
+		t.Error("the test stage does not wait for each build by its PID, so a failed one would not fail the build")
 	}
+	if regexp.MustCompile(`(?m)^FROM \S+ AS build$`).MatchString(readDockerfile(t)) {
+		t.Error("the Dockerfile still has a separate build stage")
+	}
+	final := readDockerfile(t)[strings.LastIndex(readDockerfile(t), "\nFROM "):]
+	for _, want := range []string{"COPY --from=test /out/host ", "COPY --from=test /out/intelligence "} {
+		if !strings.Contains(final, want) {
+			t.Errorf("the image does not take its binaries from the test stage (%s)", want)
+		}
+	}
+}
+
+// The linux/amd64 host binary and the image's own are the same build: it runs once.
+func TestDockerReleaseBuildsLinuxAmd64Once(t *testing.T) {
+	t.Parallel()
+	stage := dockerStage(t, "test")
+	if n := len(regexp.MustCompile(`go build `).FindAllString(stage, -1)); n != 1 {
+		t.Errorf("the test stage has %d go build commands; want one, in a loop over the host platforms", n)
+	}
+	if !strings.Contains(stage, "/out/intelligence") || !regexp.MustCompile(`cp [^\n]*/out/host/intelligence-[^\n]* /out/intelligence`).MatchString(stage) {
+		t.Error("the image's own binary is not copied from the host binary for its platform")
+	}
+}
+
+// joinLines joins a Dockerfile's continued lines (a backslash at the end of a line) into one.
+func joinLines(s string) string {
+	return regexp.MustCompile(`\s*\\\n\s*`).ReplaceAllString(s, " ")
+}
+
+func readDockerfile(t *testing.T) string {
+	t.Helper()
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(root, "Dockerfile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }
