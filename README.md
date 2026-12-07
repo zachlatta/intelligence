@@ -2097,7 +2097,8 @@ their land steps are unchanged.
   removes the token file when the runner ends.
 - **The outcome** ends the request (`landed`, `conflict`, `checks_failed`, `public_failed` or
   `failed`), releases the lease, records a `land_landed`, `land_refused` or `land_failed` event and
-  gives the lease to the next request. Landed tells the orchestrator to carry on with the step.
+  gives the lease to the next request. Landed tells the orchestrator to carry on with the step, and
+  tells the other live runs on the repository what landed (Sibling lands and stale branches, below).
   A conflict (the conflicted files and hunks, with the markers), a failing check or a failing
   public check (their output's tails) sends the run back to its build step (id `build`, else the
   first work step) with that text, and messages the orchestrator; the third time for the same
@@ -2886,6 +2887,34 @@ dropped the earlier one's slide, and a map rebuilt under its old name kept showi
 
 Both moves post to `POST /api/workflow-runs/{id}/moves` as `{"move":"claim","deliverable"}` and
 `{"move":"steer","into","note","deliverable"}`.
+
+#### Sibling lands and stale branches
+
+When a run lands on its repository's main, Intelligence tells the other live runs on that repository
+at once, so their builders rebase during the build instead of finding a stale base at a gate
+(`internal/workflow/sibling_lands.go`). On 2026-12-06 a repo-wide rename landed while another run
+kept building on the old tree for 41 minutes; its Meets gate spent 25 minutes on the full test suite
+before sending it back only to rebase.
+
+- **The land.** The V2 land service sees its own lands. A V1 run, which pushes itself, reports the
+  push from its worktree: `intelligence workflow landed --run <id> --range <base>..<pushed>` (the
+  land step's rule says so; `{"move":"landed","landed":{"base","landed","files","renamed"}}`). A
+  run's repository is its origin (an https, ssh or scp-like remote, as the land lease names it), or
+  for a checkout with none its host and directory.
+- **The notice.** Each other live run on that repository with an orchestrator, except runs at their
+  land step (they rebase as they land), gets one message: the landed range, how many files changed,
+  and what was renamed or moved. Its orchestrator passes it to an active builder, which rebases now if
+  the change touches its files or renames paths. The landing run records whom it told (a
+  `land_notice` event).
+- **The gates.** The gates before the one that rebases on main or lands (Meets the request and Fits
+  the codebase in the starting workflow) check the base before any full test run. `intelligence
+  workflow base-check --run <id>`, which their checker runs first, and `next` and `skip`, fetch
+  origin's default branch in the worktree and read (`runner.CheckBase`) whether the branch conflicts
+  with it (`git merge-tree`), lacks a rename or move of a path it changes, or is more than 30 commits
+  behind. A stale branch at such a gate goes back to its build step at once with that text (a
+  `base_check` event, and a message to the orchestrator when its checker found it); `next` or `skip`
+  from a work step into one is refused until it is rebased, and from one such gate into the next
+  sends the run back. Leaving for the gate that rebases does not.
 
 #### Model groups
 

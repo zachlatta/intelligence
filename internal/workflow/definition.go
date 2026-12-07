@@ -525,7 +525,7 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 // StepMessage is step i's title and filled instructions, as the orchestrator gets them.
 func StepMessage(d Definition, i int, v Vars) (string, error) {
 	s := d.Steps[i]
-	text := strings.TrimSpace(v.fill(s.Instructions)) + "\n\n" + NoPullRequestRule + "\n\n" + CredentialHandoffRule + "\n\n" + UnattendedShellRule + "\n\n" + v.fill(SharedDeliverableRule) + "\n\n" + FileDeliveryRule + "\n\n" + DeliverableEmailRule + "\n\n" + v.fill(RunAnswerRule) + "\n\n" + PreApprovalAskRule + "\n\n" + v.fill(EarlyAskRule)
+	text := strings.TrimSpace(v.fill(s.Instructions)) + "\n\n" + NoPullRequestRule + "\n\n" + CredentialHandoffRule + "\n\n" + UnattendedShellRule + "\n\n" + v.fill(SharedDeliverableRule) + "\n\n" + FileDeliveryRule + "\n\n" + DeliverableEmailRule + "\n\n" + v.fill(RunAnswerRule) + "\n\n" + PreApprovalAskRule + "\n\n" + v.fill(EarlyAskRule) + stepRules(d, i, v)
 	if v.ReplyThread != nil && i == len(d.Steps)-1 {
 		text += "\n\n" + replyThreadStepRule(v.Run, *v.ReplyThread)
 	}

@@ -1,0 +1,425 @@
+package workflow
+
+// Sibling lands and stale branches (README, Workflows, Sibling lands and stale branches). On
+// 2026-12-06 five runs worked on one repository at once; one landed a repo-wide rename, and another
+// kept building on the old tree for 41 minutes, then its Meets gate spent 25 minutes on the full
+// test suite before sending it back only to rebase, and the rebase and retest took 38 more: about an
+// hour of a five-hour run. Claims cover shared deliverables, but nothing told a run that a sibling
+// had moved main under it. So:
+//
+//   - when a run lands on its repository's main (the V2 land service lands it, or a V1 run reports
+//     the push it made with `intelligence workflow landed`), Intelligence tells each other live run
+//     on that repository, through its orchestrator, the landed range, how many files changed and
+//     what was renamed or moved, so its builder rebases during the build;
+//   - the gates before the one that rebases (Meets and Fits in the starting workflow) check the
+//     base first (`intelligence workflow base-check`, and next or skip into them): a
+//     branch that conflicts with main, lacks a rename of paths it changes, or is far behind goes
+//     back to its build step for a rebase at once, before any full test run.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"net/url"
+	"os"
+	"os/exec"
+	"path"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/runner"
+)
+
+// LandReport is a push to the base branch a run made itself, as `intelligence workflow landed`
+// reads it in the run's worktree: the range, how many files it changed, and its renames and moves.
+type LandReport struct {
+	Base    string   `json:"base"`
+	Landed  string   `json:"landed"`
+	Files   int      `json:"files"`
+	Renamed []string `json:"renamed,omitempty"` // "old → new"
+}
+
+// maxNoticeRenames bounds the renames a notice lists; the rest are counted.
+const maxNoticeRenames = 20
+
+// BaseCheckRule is appended to each gate that checks the base (baseCheckGate) at runtime, so saved
+// workflows get it too.
+const BaseCheckRule = "Stale branches: before any full test run in this gate, the checker runs intelligence workflow base-check --run {{run}} in the run's worktree. " +
+	"It takes seconds: it fetches origin and reads whether the branch conflicts with the base branch, lacks a rename or move of paths it changes, or is far behind. " +
+	"If the branch is stale, Intelligence sends the run back to its build step for a rebase at once; the checker then runs no tests, reports that, and ends its turn. " +
+	"next and skip into this gate check the same. Pass this rule to the checker."
+
+// LandReportRule is appended to the land step at runtime, so saved workflows get it too.
+const LandReportRule = "Sibling runs: if this run pushes to the base branch itself (not through intelligence workflow land), note the base branch's commit just before the push " +
+	"(git rev-parse origin/main after fetching) and, right after a successful push, report it from the worktree: " +
+	"intelligence workflow landed --run {{run}} --range <that commit>..<the pushed commit>. " +
+	"Intelligence then tells the other live runs on this repository at once, so their builders rebase during the build instead of finding a stale base at a gate. Pass this rule to the worker that pushes."
+
+// rebaseStep says step s is where a run rebases on main itself: the starting workflow's Up to date
+// with main (id main), or its land step.
+func rebaseStep(s Step) bool { return s.ID == "main" || s.ID == LandStepID }
+
+// baseCheckGate says step i of d is a gate that checks the base before a full test run: a gate
+// before the step that rebases on main or lands. That step and the gates after it rebase as their
+// work, so a stale base is not a reason to send them back.
+func baseCheckGate(d Definition, i int) bool {
+	if i < 0 || i >= len(d.Steps) || d.Steps[i].Kind != KindGate {
+		return false
+	}
+	for _, s := range d.Steps[:i+1] {
+		if rebaseStep(s) {
+			return false
+		}
+	}
+	return true
+}
+
+// stepRules are the rules StepMessage appends for what step i of d is.
+func stepRules(d Definition, i int, v Vars) string {
+	switch {
+	case baseCheckGate(d, i):
+		return "\n\n" + v.fill(BaseCheckRule)
+	case d.Steps[i].ID == LandStepID:
+		return "\n\n" + v.fill(LandReportRule)
+	}
+	return ""
+}
+
+// remoteKey is a git remote's repository as the land service names it (landRepoKey): https, ssh
+// and scp-like remotes of one repository are one.
+func remoteKey(remote string) (string, bool) {
+	remote = strings.TrimSpace(remote)
+	if remote == "" {
+		return "", false
+	}
+	if !strings.Contains(remote, "://") {
+		// scp-like: [user@]host:owner/name(.git)
+		host, p, ok := strings.Cut(remote, ":")
+		if !ok || strings.Contains(host, "/") {
+			return "", false
+		}
+		if _, h, ok := strings.Cut(host, "@"); ok {
+			host = h
+		}
+		remote = "https://" + host + "/" + strings.TrimPrefix(p, "/")
+	} else if u, err := url.Parse(remote); err == nil && (u.Scheme == "ssh" || u.Scheme == "git" || u.Scheme == "http" || u.Scheme == "https") {
+		remote = "https://" + u.Hostname() + u.Path
+	}
+	k, err := landRepoKey(remote)
+	return k, err == nil
+}
+
+// repoIdentity is the repository a run works on (its repo, on host, whose origin the host reports),
+// as the runs of one repository are found by, and how to show it. A V2 run's repo is its URL; a
+// V1 run's is a checkout, known by its origin, or else by its host and directory.
+func repoIdentity(repo, host, origin string) (key, shown string) {
+	if k, ok := remoteKey(origin); ok {
+		return k, k
+	}
+	if k, ok := remoteKey(repo); ok {
+		return k, k
+	}
+	dir := path.Clean(repo)
+	return "path:" + host + ":" + dir, dir
+}
+
+// landNotice is a land other live runs on the repository are told of.
+type landNotice struct {
+	account      int64
+	runID, title string
+	repo, host   string
+	base, landed string
+	files        int
+	renamed      []string
+	filesUnknown bool // a runner too old to count them
+	revert       bool
+}
+
+// liveNoticeStatuses are the runs a notice reaches: they have an orchestrator that can act on it.
+const liveNoticeStatuses = "('" + Running + "','" + Waiting + "','" + Stalled + "','" + WaitingGateway + "','" + WaitingQuota + "','" +
+	WaitingBudget + "','" + ParkedSignoff + "')"
+
+// tellSiblings sends n to the orchestrator of each other live run on n's repository, except those
+// at their land step (they rebase as they land), each in a transaction of its own, records on the
+// landing run whom it told, and returns how many it told and on which repository.
+func (e *Engine) tellSiblings(ctx context.Context, n landNotice) (int, string, error) {
+	ctx = withServiceMove(ctx)
+	var origin string
+	if err := e.p.QueryRow(ctx, `SELECT coalesce(max(origin_url), '') FROM host_repositories WHERE host = $1 AND directory = $2`,
+		n.host, n.repo).Scan(&origin); err != nil {
+		return 0, "", err
+	}
+	key, shown := repoIdentity(n.repo, n.host, origin)
+	rows, err := e.p.Query(ctx, `SELECT r.id::text, r.repo, r.host,
+		coalesce((SELECT max(h.origin_url) FROM host_repositories h WHERE h.host = r.host AND h.directory = r.repo), '')
+		FROM workflow_runs r JOIN workflow_versions v USING (workflow_id, version)
+		WHERE r.account_id = $1 AND r.id::text <> $2 AND r.repo <> '' AND r.orchestrator_id <> '' AND r.status IN `+liveNoticeStatuses+`
+		AND (v.definition->'steps'->r.step->>'id') IS DISTINCT FROM $3
+		ORDER BY r.created_at LIMIT 500`, n.account, n.runID, LandStepID)
+	if err != nil {
+		return 0, "", err
+	}
+	type sibling struct{ id, repo, host, origin string }
+	sibs, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (sibling, error) {
+		var s sibling
+		return s, row.Scan(&s.id, &s.repo, &s.host, &s.origin)
+	})
+	if err != nil {
+		return 0, "", err
+	}
+	what, text := noticeText(n, shown)
+	var told []string
+	var errs []error
+	for _, s := range sibs {
+		if k, _ := repoIdentity(s.repo, s.host, s.origin); k != key {
+			continue
+		}
+		err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error { return e.MessageTx(ctx, tx, n.account, s.id, what, text) })
+		var ref *Refusal
+		switch {
+		case err == nil:
+			told = append(told, s.id)
+		case errors.As(err, &ref), errors.Is(err, ErrNotFound):
+			// it ended or moved meanwhile: nothing to tell
+		default:
+			errs = append(errs, err)
+		}
+	}
+	if len(told) > 0 {
+		at := shortSha(n.base) + ".." + shortSha(n.landed)
+		note := fmt.Sprintf("Told %d other live %s on %s about %s: %s.", len(told), plural(len(told), "run", "runs"), shown, at, strings.Join(told, ", "))
+		if err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+			return e.event(ctx, tx, run{ID: n.runID, Account: n.account}, "land_notice", nil, nil, note)
+		}); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return len(told), shown, errors.Join(errs...)
+}
+
+func (e *Engine) tellSiblingsBestEffort(ctx context.Context, n landNotice) (int, string) {
+	told, shown, err := e.tellSiblings(ctx, n)
+	if err != nil && ctx.Err() == nil {
+		log.Printf("workflow land notices (run %s): %v", n.runID, err)
+	}
+	return told, shown
+}
+
+// noticeText is what each other live run's orchestrator is told of n.
+func noticeText(n landNotice, shown string) (what, text string) {
+	what = "Another run landed on this repository's main"
+	at := shortSha(n.base) + ".." + shortSha(n.landed)
+	kind := "landed"
+	if n.revert {
+		kind = "landed a revert,"
+	}
+	changed := fmt.Sprintf("%d %s changed", n.files, plural(n.files, "file", "files"))
+	if n.filesUnknown {
+		changed = "the files it changed were not counted"
+	}
+	moved := "no files renamed or moved"
+	if len(n.renamed) > 0 {
+		moved = "renamed or moved: " + strings.Join(n.renamed[:min(len(n.renamed), maxNoticeRenames)], ", ")
+		if len(n.renamed) > maxNoticeRenames {
+			moved += fmt.Sprintf(" and %d more", len(n.renamed)-maxNoticeRenames)
+		}
+	}
+	text = fmt.Sprintf("Run %s (“%s”) %s %s on %s: %s; %s.\n\n"+
+		"If a builder of this run is working now, pass this on to it (paseo send <its id> \"<this message>\"). It fetches (git fetch origin) and reads what landed "+
+		"(git diff --stat %s %s). If that touches files it changes, or renames or moves paths, it rebases now (git rebase origin/main), resolves, re-runs its tests and commits, "+
+		"rather than building on the old tree until a gate finds a stale base. If nothing it works on changed, it carries on. "+
+		"A run at a gate or later needs nothing now: the gates check the base before any full test run (intelligence workflow base-check).",
+		n.runID, oneLine(n.title), kind, at, shown, changed, moved, n.base, n.landed)
+	return what, text
+}
+
+// landed records the push r made to its base branch itself (a V1 run; a V2 run's land service
+// tells the other runs itself). MoveRun tells the other live runs once it commits.
+func (e *Engine) landed(ctx context.Context, tx pgx.Tx, r run, m Move) (string, error) {
+	l := m.Landed
+	switch {
+	case r.Runtime == RuntimeContainer:
+		return "", bad("This is a V2 run: its land service tells the other runs on the repository when it lands. Land with intelligence workflow land.")
+	case l == nil || !commitRe.MatchString(l.Base) || !commitRe.MatchString(l.Landed) || l.Base == l.Landed:
+		return "", bad("landed needs the range it pushed: --range <base branch's commit before the push>..<the pushed commit>, run in the run's worktree.")
+	case l.Files < 0 || len(l.Renamed) > 500:
+		return "", bad("landed's report is not one the CLI makes: run intelligence workflow landed in the run's worktree.")
+	case r.Repo == "":
+		return "", conflict("This run has no repository: there is no other run on it to tell.")
+	}
+	text := fmt.Sprintf("Pushed %s..%s to the base branch: %d %s changed", shortSha(l.Base), shortSha(l.Landed), l.Files, plural(l.Files, "file", "files"))
+	if len(l.Renamed) > 0 {
+		text += ", " + fmt.Sprint(len(l.Renamed)) + " renamed or moved"
+	}
+	if err := e.event(ctx, tx, r, "landed", ptr(r.Step), nil, text+"."); err != nil {
+		return "", err
+	}
+	return "Recorded: " + text + ".", nil
+}
+
+// reportText is the text a move's land report and base check carry, which MoveRun validates.
+func reportText(m Move) string {
+	var parts []string
+	if m.Landed != nil {
+		parts = append(parts, m.Landed.Base, m.Landed.Landed)
+		parts = append(parts, m.Landed.Renamed...)
+	}
+	if m.Base != nil {
+		parts = append(parts, m.Base.Head, m.Base.Base, m.Base.BaseRef, m.Base.Detail)
+		parts = append(parts, m.Base.Conflicts...)
+		parts = append(parts, m.Base.Renamed...)
+	}
+	return strings.Join(parts, "\n")
+}
+
+// noticeFromReport is the notice of r's reported push.
+func noticeFromReport(r run, l LandReport) landNotice {
+	title := r.TaskSummary
+	if strings.TrimSpace(title) == "" {
+		title = r.Title
+	}
+	return landNotice{account: r.Account, runID: r.ID, title: title, repo: r.Repo, host: r.Host, base: l.Base, landed: l.Landed,
+		files: l.Files, renamed: l.Renamed}
+}
+
+// baseCheck records how r's branch stands against its base (the CLI read it in the worktree). At a
+// gate that checks the base, a stale branch goes back to the build step at once.
+func (e *Engine) baseCheck(ctx context.Context, tx pgx.Tx, r run, m Move) (string, error) {
+	c := m.Base
+	if c == nil {
+		return "", bad("base-check runs in the run's worktree, a git checkout with an origin: run intelligence workflow base-check there.")
+	}
+	if err := validBaseCheck(*c); err != nil {
+		return "", err
+	}
+	if err := e.event(ctx, tx, r, "base_check", ptr(r.Step), nil, baseCheckSummary(*c)); err != nil {
+		return "", err
+	}
+	if !c.Stale {
+		return fmt.Sprintf("Fresh enough: %s is %d %s behind %s, with no conflict and no renamed or moved path it changes. "+
+			"Go on with the full test run.", shortSha(c.Head), c.Behind, plural(c.Behind, "commit", "commits"), c.BaseRef), nil
+	}
+	if baseCheckGate(r.Def, r.Step) {
+		return e.sendBackStale(ctx, tx, r, *c)
+	}
+	return "Stale, but this step is not a gate that sends it back: " + strings.TrimSpace(c.Detail), nil
+}
+
+func validBaseCheck(c runner.BaseCheck) error {
+	if !commitRe.MatchString(c.Head) || !commitRe.MatchString(c.Base) || c.Behind < 0 || (c.Stale && strings.TrimSpace(c.Detail) == "") {
+		return bad("the base check is not one the CLI makes: run intelligence workflow base-check in the run's worktree.")
+	}
+	return nil
+}
+
+func baseCheckSummary(c runner.BaseCheck) string {
+	if c.Stale {
+		return "Stale: " + strings.TrimSpace(c.Detail)
+	}
+	return fmt.Sprintf("Fresh: %s is %d %s behind %s (%s).", shortSha(c.Head), c.Behind, plural(c.Behind, "commit", "commits"), c.BaseRef, shortSha(c.Base))
+}
+
+// sendBackStale sends r, at a gate that checks the base, back to its build step for a rebase, and
+// tells its orchestrator when someone else (the gate's checker) found it.
+func (e *Engine) sendBackStale(ctx context.Context, tx pgx.Tx, r run, c runner.BaseCheck) (string, error) {
+	to := buildStep(r)
+	detail := strings.TrimSpace(c.Detail)
+	if to < 0 {
+		return "", conflict("Not moved: the branch is stale, and this workflow has no build step to send it back to. %s", detail)
+	}
+	why := "Stale base, found before the gate's full test run: " + detail
+	msg, err := e.move(ctx, tx, r, Move{Move: "back", Step: r.Def.Steps[to].ID, Why: why})
+	if err != nil {
+		return "", err
+	}
+	if err := e.checkpointContainer(ctx, tx, r, "back"); err != nil {
+		return "", err
+	}
+	head := fmt.Sprintf("Sent back to step %d (%s) for a rebase: %s", to+1, r.Def.Steps[to].Title, detail)
+	if caller := callerAgentIDFrom(ctx); caller == "" || caller != r.Orchestrator {
+		back := r
+		back.Step = to
+		if err := e.sendInput(ctx, tx, back, "message", "Sent back for a rebase", head+"\n\n"+msg, nil); err != nil {
+			return "", err
+		}
+		return head + "\n\nIf you are the gate's checker: do not run the tests on this branch. Report this to the orchestrator, which has been told, and end your turn.", nil
+	}
+	return head + "\n\n" + msg, nil
+}
+
+// staleRefusal is what next or skip into a gate that checks the base gets on a stale branch.
+func staleRefusal(d Definition, to int, c runner.BaseCheck) error {
+	return conflict("Not moved: step %d (%s) checks the base before any full test run, and this branch is stale. %s "+
+		"Then run this move again.", to+1, d.Steps[to].Title, strings.TrimSpace(c.Detail))
+}
+
+// The CLI's side: what it reads in the worktree.
+
+const baseFetchTimeout = time.Minute
+
+// repoBaseCheck reads how the branch checked out in dir stands against origin's default branch,
+// after fetching it; nil when dir is in no git checkout with that branch.
+func repoBaseCheck(ctx context.Context, dir string) *runner.BaseCheck {
+	top := gitTop(ctx, dir)
+	if top == "" {
+		return nil
+	}
+	branch := "main"
+	if ref, err := exec.CommandContext(ctx, "git", "-C", top, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD").Output(); err == nil {
+		if b := strings.TrimPrefix(strings.TrimSpace(string(ref)), "refs/remotes/origin/"); runner.ValidBranch(b) {
+			branch = b
+		}
+	}
+	fctx, cancel := context.WithTimeout(ctx, baseFetchTimeout)
+	defer cancel()
+	// A fetch that fails leaves the last one: the check then reads what it can.
+	_ = exec.CommandContext(fctx, "git", "-C", top, "fetch", "--quiet", "--no-tags", "origin",
+		"+refs/heads/"+branch+":refs/remotes/origin/"+branch).Run()
+	c, err := runner.CheckBase(ctx, os.Environ(), top, "HEAD", "origin/"+branch)
+	if err != nil {
+		return nil
+	}
+	return &c
+}
+
+// repoLandReport reads the push base..landed (rng) in dir's checkout.
+func repoLandReport(ctx context.Context, dir string, rng *LandReport) (*LandReport, error) {
+	top := gitTop(ctx, dir)
+	if top == "" {
+		return nil, errors.New("landed runs in the run's worktree, a git checkout")
+	}
+	resolve := func(rev string) (string, error) {
+		out, err := exec.CommandContext(ctx, "git", "-C", top, "rev-parse", "--verify", "--quiet", rev+"^{commit}").Output()
+		if err != nil || strings.TrimSpace(rev) == "" || strings.HasPrefix(rev, "-") {
+			return "", fmt.Errorf("%q is not a commit in this checkout: fetch first", rev)
+		}
+		return strings.TrimSpace(string(out)), nil
+	}
+	base, err := resolve(rng.Base)
+	if err != nil {
+		return nil, err
+	}
+	landed, err := resolve(rng.Landed)
+	if err != nil {
+		return nil, err
+	}
+	files, renamed, err := runner.ChangeSummary(ctx, os.Environ(), top, base, landed)
+	if err != nil {
+		return nil, err
+	}
+	return &LandReport{Base: base, Landed: landed, Files: files, Renamed: renamed}, nil
+}
+
+func gitTop(ctx context.Context, dir string) string {
+	if dir == "" {
+		return ""
+	}
+	out, err := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--show-toplevel").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}

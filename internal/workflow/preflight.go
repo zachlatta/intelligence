@@ -30,21 +30,18 @@ const preflightTimeout = 3 * time.Minute
 // repoPreflight runs scripts/preflight at the top of the git repository holding dir, or returns
 // nil when dir is in none or its repository has no executable scripts/preflight.
 func repoPreflight(ctx context.Context, dir string) *Preflight {
-	if dir == "" {
+	top := gitTop(ctx, dir)
+	if top == "" {
 		return nil
 	}
-	top, err := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--show-toplevel").Output()
-	if err != nil {
-		return nil
-	}
-	script := filepath.Join(strings.TrimSpace(string(top)), "scripts", "preflight")
+	script := filepath.Join(top, "scripts", "preflight")
 	if info, err := os.Stat(script); err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, preflightTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, script)
-	cmd.Dir = strings.TrimSpace(string(top))
+	cmd.Dir = top
 	cmd.WaitDelay = time.Second
 	out, err := cmd.CombinedOutput()
 	text := strings.ToValidUTF8(string(out), "?")

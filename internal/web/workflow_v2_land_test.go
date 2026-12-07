@@ -385,3 +385,47 @@ func TestV2LandAsksZachAfterTheThirdSendBack(t *testing.T) {
 		t.Fatalf("the third conflict's message: %q (%v)", told, err)
 	}
 }
+
+// When the land service lands a run, every other live run on the repository is told at once with
+// the landed range and what it changed, so its builder can rebase during the build; runs at their
+// own land step, which the land service rebases as it lands them, are not.
+func TestV2LandTellsTheOtherLiveRunsOnTheRepository(t *testing.T) {
+	t.Parallel()
+	g, runs := landRig(t, 3)
+	ctx := t.Context()
+	a, b, c := runs[0], runs[1], runs[2]
+	a.commit(t, "rename", map[string]string{"one.txt": "1\n", "two.txt": "2\n"})
+	c.commit(t, "queue up", map[string]string{"c.txt": "c\n"})
+	for _, r := range []landRun{a, c} {
+		if code, msg := g.sockMove(r.id, r.orch, `{"move":"next","summary":"built it"}`); code != http.StatusOK {
+			t.Fatalf("into land: %d %s", code, msg)
+		}
+	}
+	if code, msg := g.sockMove(a.id, a.orch, `{"move":"land"}`); code != http.StatusOK {
+		t.Fatalf("a land: %d %s", code, msg)
+	}
+	if code, msg := g.sockMove(c.id, c.orch, `{"move":"land"}`); code != http.StatusOK {
+		t.Fatalf("c land: %d %s", code, msg)
+	}
+	g.deliverUntil("a landed", func() bool { return g.landStatuses()["landed"] >= 1 })
+	var base, landed string
+	if err := g.d.Owner.QueryRow(ctx, `SELECT base_sha, landed_sha FROM repo_land_requests WHERE run_id = $1`, a.id).Scan(&base, &landed); err != nil {
+		t.Fatal(err)
+	}
+	var told string
+	if err := g.d.Owner.QueryRow(ctx, `SELECT args->>'text' FROM commands WHERE kind = 'send_message' AND args->>'agentId' = $1
+		AND args->>'text' LIKE 'Another run landed%'`, b.orch).Scan(&told); err != nil {
+		t.Fatalf("b's orchestrator was not told: %v", err)
+	}
+	for _, want := range []string{a.id, base[:12] + ".." + landed[:12], "2 files changed", "no files renamed or moved"} {
+		if !strings.Contains(told, want) {
+			t.Errorf("b's message lacks %q:\n%s", want, told)
+		}
+	}
+	var others int
+	_ = g.d.Owner.QueryRow(ctx, `SELECT count(*) FROM commands WHERE kind = 'send_message' AND args->>'agentId' IN ($1, $2)
+		AND args->>'text' LIKE 'Another run landed%'`, a.orch, c.orch).Scan(&others)
+	if others != 0 {
+		t.Fatalf("%d notices went to the landing run or the one waiting to land", others)
+	}
+}

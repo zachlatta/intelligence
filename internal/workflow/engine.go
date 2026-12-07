@@ -18,6 +18,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/hostwatch"
 	"github.com/zachlatta/intelligence/internal/plans"
+	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/secretbox"
 	"github.com/zachlatta/intelligence/internal/signoff"
 	"github.com/zachlatta/intelligence/internal/webpush"
@@ -1385,13 +1386,18 @@ type Move struct {
 	Verdict string `json:"verdict,omitempty"`
 	// next: run a V2 gate's failed mechanical checks again at the same commit (a flaky failure)
 	Recheck bool `json:"recheck,omitempty"`
+	// landed: the push to the base branch a V1 run made itself, read by the CLI in its worktree
+	Landed *LandReport `json:"landed,omitempty"`
+	// base-check, next, skip: how the worktree's branch stands against origin's default branch, read
+	// by the CLI after fetching it; nil outside a git checkout
+	Base *runner.BaseCheck `json:"base,omitempty"`
 }
 
 // MoveRun makes m on run, for host (whose key the caller checked): the run must be on host. It
 // returns what the agent should read next.
 func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (string, error) {
 	for _, text := range []string{m.Move, m.Directory, m.Step, m.Summary, m.Why, m.Note, m.ForStep, m.Token, m.Exclude,
-		m.Now, m.WaitingOn, m.ETA, m.Deliverable, m.Into, m.BlockedBy, m.Verdict, preflightOutput(m.Preflight)} {
+		m.Now, m.WaitingOn, m.ETA, m.Deliverable, m.Into, m.BlockedBy, m.Verdict, preflightOutput(m.Preflight), reportText(m)} {
 		if err := agenttext.Validate(text); err != nil {
 			return "", bad("%s", err)
 		}
@@ -1458,6 +1464,14 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 		// reference other runs. The move has committed, and the stall watchdog grants each minute,
 		// so a grant's error (perhaps another repository's) does not fail it.
 		e.reconcileLandBestEffort(ctx)
+	}
+	if m.Move == "landed" && m.Landed != nil {
+		// The other runs are told after the move commits, each in a transaction of its own: a
+		// message locks its run's row, and two runs telling each other at once must not deadlock.
+		if r, err := scanRun(e.p.QueryRow(ctx, runSelect+"WHERE r.id = $1", runID)); err == nil {
+			told, shown := e.tellSiblingsBestEffort(ctx, noticeFromReport(r, *m.Landed))
+			msg += fmt.Sprintf(" Told %d other live %s on %s, whose builders rebase now if it touches their work.", told, plural(told, "run", "runs"), shown)
+		}
 	}
 	// The agent waits for msg; what follows the move does not change it.
 	e.afterCommit(ctx, func(ctx context.Context) {
@@ -1728,6 +1742,10 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		return e.land(ctx, tx, r, m)
 	case "claim":
 		return e.claim(ctx, tx, r, m.Deliverable)
+	case "landed":
+		return e.landed(ctx, tx, r, m)
+	case "base-check":
+		return e.baseCheck(ctx, tx, r, m)
 	case "steer":
 		if err := e.steer(ctx, tx, r, &m); err != nil {
 			return "", err
@@ -1757,6 +1775,17 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 			if !approved {
 				return "", conflict("this sign-off step requires an ask followed by an explicit human browser approval in Intelligence before advancing (plain replies, rejections, email replies, and API calls do not authorize advancing)")
 			}
+		}
+		// A stale branch does not enter a gate that checks the base: from such a gate it goes back for
+		// a rebase, from a work step the move is refused (sibling_lands.go).
+		if m.Move != "done" && r.Step < last && m.Base != nil && m.Base.Stale && baseCheckGate(r.Def, r.Step+1) {
+			if err := validBaseCheck(*m.Base); err != nil {
+				return "", err
+			}
+			if baseCheckGate(r.Def, r.Step) {
+				return e.sendBackStale(ctx, tx, r, *m.Base)
+			}
+			return "", staleRefusal(r.Def, r.Step+1, *m.Base)
 		}
 		if gatesApply(r) {
 			if err := e.requireAttestations(ctx, tx, r, m); err != nil {

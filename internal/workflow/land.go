@@ -446,6 +446,7 @@ func (e *Engine) landCommandUpdated(ctx context.Context, c fleet.Command, res ho
 func (e *Engine) finishLand(ctx context.Context, c fleet.Command, res hostclient.CommandResult) error {
 	var account int64
 	var repo string
+	var notice *landNotice
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		if err := lockQueue(ctx, tx, c.Host); err != nil {
 			return err
@@ -510,6 +511,14 @@ func (e *Engine) finishLand(ctx context.Context, c fleet.Command, res hostclient
 			landed_sha = $7, finished_at = $8 WHERE id = $1`, q.ID, q.Status, q.Detail, q.Attempts, q.Rechecked, q.BaseSha, q.LandedSha, at); err != nil {
 			return err
 		}
+		if status == landLanded && l != nil && commitRe.MatchString(q.BaseSha) && q.LandedSha != q.BaseSha {
+			// main moved: the other live runs on the repository are told once this commits
+			notice = &landNotice{account: r.Account, runID: r.ID, title: r.TaskSummary, repo: r.Repo, host: r.Host, base: q.BaseSha,
+				landed: q.LandedSha, files: l.Files, renamed: l.Renamed, filesUnknown: l.Files == 0, revert: q.Kind == landKindRevert}
+			if strings.TrimSpace(notice.title) == "" {
+				notice.title = r.Title
+			}
+		}
 		text := landEventText(q)
 		if q.Kind == landKindRevert {
 			text = "Revert (auto_revert): " + text
@@ -548,6 +557,9 @@ func (e *Engine) finishLand(ctx context.Context, c fleet.Command, res hostclient
 	})
 	if err != nil || repo == "" {
 		return err
+	}
+	if notice != nil {
+		e.tellSiblingsBestEffort(ctx, *notice)
 	}
 	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error { return e.grantLand(ctx, tx, account, repo) })
 }
