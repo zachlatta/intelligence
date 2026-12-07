@@ -48,11 +48,15 @@ const LandResultName = "land.json"
 
 // LandResult is what the server keeps of a land: only a landed one pushed anything.
 type LandResult struct {
-	Outcome        string        `json:"outcome"`
-	Sha            string        `json:"sha"`              // the commit asked to land
-	Base           string        `json:"base,omitempty"`   // the base branch's commit it rebased on (the last try's)
-	Landed         string        `json:"landed,omitempty"` // the commit pushed (landed only)
-	Range          string        `json:"range,omitempty"`  // base..landed: what the public checks read
+	Outcome string `json:"outcome"`
+	Sha     string `json:"sha"`              // the commit asked to land
+	Base    string `json:"base,omitempty"`   // the base branch's commit it rebased on (the last try's)
+	Landed  string `json:"landed,omitempty"` // the commit pushed (landed only)
+	Range   string `json:"range,omitempty"`  // base..landed: what the public checks read
+	// Files and Renamed are what base..landed changed (landed only): other live runs on the
+	// repository are told, so their builders rebase now when it touches their work.
+	Files          int           `json:"files,omitempty"`
+	Renamed        []string      `json:"renamed,omitempty"` // "old → new"
 	Attempts       int           `json:"attempts"`
 	Rechecked      bool          `json:"rechecked"`
 	RecheckSkipped string        `json:"recheckSkipped,omitempty"` // why the required checks did not run again
@@ -81,6 +85,11 @@ type LandOptions struct {
 // (a bad commit, a fetch that failed); every other outcome is in the result.
 func RunLand(ctx context.Context, env []string, repo string, o LandOptions) (LandResult, error) {
 	res, err := runLand(ctx, env, repo, o)
+	if err == nil && res.Outcome == LandLanded && shaRE.MatchString(res.Landed) && shaRE.MatchString(res.Base) && res.Landed != res.Base {
+		if files, renamed, serr := ChangeSummary(ctx, env, repo, res.Base, res.Landed); serr == nil {
+			res.Files, res.Renamed = files, renamed
+		}
+	}
 	if err == nil && res.Outcome == LandLanded && shaRE.MatchString(res.Landed) {
 		// The landed commit's gates.yaml says whether its deploy is verified (verify.go).
 		if cfg, _, cerr := gatesConfigAt(ctx, env, repo, res.Landed); cerr == nil {

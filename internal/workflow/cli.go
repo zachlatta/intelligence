@@ -57,6 +57,13 @@ The agents of a workflow run move it with these, on the run's host:
   fail      --run <id> --why <text>
   suggest   --run <id> <group_token> [--exclude <provider/model>]  record a fresh suggestion without moving
   claim     --run <id> <link or name>      claim a deliverable before building; refused, naming the run, when a live run holds it
+  base-check --run <id>                  before a gate's full test run, in the run's worktree: fetches origin and checks whether
+                                       the branch conflicts with its base branch, lacks a rename of paths it changes, or is far
+                                       behind; a stale branch at such a gate goes back to the build step for a rebase at once
+                                       (next and skip carry the same check)
+  landed    --run <id> --range <base>..<pushed>
+                                       after this run pushed to the base branch itself (not through land), in its worktree:
+                                       tells the other live runs on the repository what landed, so their builders rebase now
   steer     --run <id> --into <run id> --note <file>|- [--deliverable <link or name>]
                                        hand this request to the live run on the same deliverable; finishes this run
 
@@ -85,6 +92,15 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 		if err == nil && (m.Move == "next" || m.Move == "skip") {
 			// PWD: the shell's directory, the orchestrator's worktree
 			m.Preflight = repoPreflight(ctx, getenv("PWD"))
+		}
+		if err == nil && (m.Move == "next" || m.Move == "skip" || m.Move == "base-check") {
+			m.Base = repoBaseCheck(ctx, getenv("PWD"))
+			if m.Base == nil && m.Move == "base-check" {
+				err = errors.New("base-check runs in the run's worktree: a git checkout whose origin has its base branch")
+			}
+		}
+		if err == nil && m.Move == "landed" {
+			m.Landed, err = repoLandReport(ctx, getenv("PWD"), m.Landed)
 		}
 		body, _ = json.Marshal(m)
 		path = "/api/workflow-runs/" + run + "/moves"
@@ -241,6 +257,7 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, error) {
 	fs.StringVar(&m.BlockedBy, "blocked-by", "", "ask: what truly blocks the run, required when Zach pre-approved it")
 	fs.StringVar(&m.ForStep, "for-step", "", "ask: a later step's id: ask now for what it needs; the run keeps running")
 	fs.BoolVar(&m.Recheck, "recheck", false, "next: run a V2 gate's failed checks again at the same commit")
+	landedRange := fs.String("range", "", "landed: <base>..<pushed commit>")
 	var secretFlags secretFlagSlice
 	fs.Var(secretFlag{&secretFlags, false}, "secret", "ask: request a secret (\"Name: Purpose\" or JSON); repeatable")
 	fs.Var(secretFlag{&secretFlags, true}, "multiline-secret", "ask: request a multi-line secret (a PEM key); repeatable")
@@ -305,7 +322,14 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, error) {
 		if err == nil && m.Move == "ask" && m.BlockedBy != "" {
 			_, err = blockedByLine(m.BlockedBy, m.Why)
 		}
-	case "next", "skip", "done", "fail", "land":
+	case "landed":
+		base, pushed, ok := strings.Cut(*landedRange, "..")
+		if !ok || base == "" || pushed == "" || strings.Contains(pushed, "..") {
+			err = errors.New("landed needs --range <base branch's commit before the push>..<the pushed commit>")
+			break
+		}
+		m.Landed = &LandReport{Base: base, Landed: pushed}
+	case "next", "skip", "done", "fail", "land", "base-check":
 	default:
 		err = fmt.Errorf("unknown move %q", m.Move)
 	}
@@ -329,6 +353,9 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, error) {
 	}
 	if err == nil && m.Recheck && m.Move != "next" {
 		err = errors.New("--recheck goes with next")
+	}
+	if err == nil && *landedRange != "" && m.Move != "landed" {
+		err = errors.New("--range goes with landed")
 	}
 	if err == nil && len(pos) > 0 && m.Move != "project" && m.Move != "back" && m.Move != "suggest" && m.Move != "claim" && m.Move != "review" {
 		err = fmt.Errorf("%s takes no argument %q", m.Move, pos[0])
