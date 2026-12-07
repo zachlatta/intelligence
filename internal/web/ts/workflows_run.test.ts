@@ -63,4 +63,44 @@ describe("workflows_run.ts", () => {
     expect(replacement.textContent).toBe("Resume again");
     expect(typeof replacement.onclick).toBe("function");
   });
+  test("prefill: dismissing a drafted reply clears an untouched draft and keeps an edited one", async () => {
+    origSetInterval = globalThis.setInterval;
+    globalThis.setInterval = (() => 0) as unknown as typeof setInterval;
+    const askHTML = (draft: string): string => `<div id="ask"><section class="card note"><div class="card-head"><h2>The orchestrator is asking you</h2></div>
+      <div class="card-body"><div class="md" id="note"><p>Which region?</p></div>
+      <div id="ask-prefill" data-prefill-id="pf-1" data-prefill-text="us-east-1"><span class="badge">Recommends answer</span>
+        <button type="button" data-dismiss-prefill="pf-1">Dismiss</button></div>
+      <div class="reply-host"><textarea id="reply">${draft}</textarea><div class="side"><button id="send" data-run-action="reply">Send</button></div></div>
+      </div></section></div>`;
+    for (const [edited, want] of [
+      [false, ""],
+      [true, "us-east-1, then eu-west-1"],
+    ] as const) {
+      dom = installDom({
+        url: "https://intelligence.test/workflow-runs/run-1",
+        html: `<body><main data-run-id="run-1"><div id="live"></div><p id="error" hidden></p>${askHTML("us-east-1")}<div id="steps"></div><div id="run-secrets"></div></main></body>`,
+      });
+      const posts: { url: string; body?: string }[] = [];
+      globalThis.fetch = (async (url: string, init?: RequestInit) => {
+        if (init?.method === "POST") {
+          posts.push({ url, body: init?.body ? String(init.body) : undefined });
+          return new Response(null, { status: 204 });
+        }
+        // The server no longer renders the prefill, and has no draft of its own.
+        return new Response(`<html><head><title>Run</title></head><body>${askHTML("").replace(/<div id="ask-prefill"[\s\S]*?<\/div>\n/, "")}</body></html>`, { status: 200 });
+      }) as typeof fetch;
+      loadTSModule("workflows_run.ts");
+      const reply = dom.document.getElementById("reply") as unknown as HTMLTextAreaElement;
+      expect(reply.value).toBe("us-east-1");
+      if (edited) reply.value = "us-east-1, then eu-west-1";
+      (dom.document.querySelector("[data-dismiss-prefill]") as unknown as HTMLButtonElement).click();
+      await tick();
+      await tick();
+      expect(posts).toEqual([{ url: "/api/workflow-prefills/pf-1/dismiss", body: "{}" }]);
+      expect(dom.document.getElementById("ask-prefill")).toBeNull();
+      expect((dom.document.getElementById("reply") as unknown as HTMLTextAreaElement).value).toBe(want);
+      await dom.cleanup();
+      dom = undefined;
+    }
+  });
 });

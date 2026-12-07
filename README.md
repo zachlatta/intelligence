@@ -215,7 +215,8 @@ The hierarchy is hosts > workspaces > agents:
 - `grimm_sessions`, `grimm_managers`, `grimm_workers`, `grimm_messages` (the thread and the bus,
   with `reply_to` for bus threads), `grimm_bus_reads` (per-reader bus read cursors),
   `grimm_directives`, `grimm_directive_deliveries`, `grimm_wakeups`, `grimm_events`,
-  `grimm_workflow_runs`, `grimm_workflow_attachments` and `grimm_workflow_prefills`, with the
+  `grimm_workflow_runs`, `grimm_workflow_attachments` and `grimm_workflow_prefills` (Grimm's
+  prefills, and MCP clients' with no session; the view `workflow_prefills` reads both), with the
   views `grimm_agents`, `grimm_session_status`, `grimm_worker_status`, `grimm_thread`,
   `grimm_workflow_run_status`, `grimm_session_workflow_items`, `grimm_quota`, `grimm_now_running`
   and `grimm_session_connection`: Grimm, below.
@@ -1325,7 +1326,7 @@ To propose a run, use the same route (or MCP `propose_mutation`) with:
 {"operation":"run","workflowId":"<workflow UUID>","input":"The full task to perform","summary":"Why this run is needed"}
 ```
 
-`input` is required for `run` only, up to 1 MiB (MCP requests retain their 64 KiB limit).
+`input` is required for `run` only, up to 1 MiB (an MCP request may be up to 1 MiB plus 64 KiB).
 The server snapshots the current complete workflow; optional `baseVersion` must match if supplied.
 No run or launch command is created by proposing. The review page quotes the full task input and
 shows the saved workflow. Browser approval checks for drift and calls the existing run engine in
@@ -1501,10 +1502,26 @@ returns id and approvalURL, `withdraw_mutation` takes id and a required reason, 
 returns the schema and an example. They also return JSON text and `structuredContent`.
 `comment_proposal` is also a write to review state: it takes `id` and `text` and posts a discussion
 reply under the authenticated MCP token. It cannot approve or resume a workflow.
+`workflow_input` (`runId`, an id or unique prefix, and `text`) sends mid-run guidance to a
+queued, starting, running or stalled run through the same engine path as the run page's
+Additional input. The event records the token in `workflow_run_events.mcp_token_id`, the run page
+reads "Additional input from MCP token", and the orchestrator is told it came from an MCP client.
+It is refused while the run waits on the human (an ask or sign-off), on a step with
+`requireHumanSignoff`, and on a finished run, and MCP clients may send at most 5 inputs to one
+run per hour (`workflow.MaxMCPInputsPerRun`, all tokens together; human input does not count).
+`workflow_prefill` (`target`, plus optional `summary`, `input`, `repo`, `host`, `recommend` and
+`note`) records a suggestion in `grimm_workflow_prefills` with no Grimm session and `created_by`
+`mcp:<token id>`, using Grimm's prefill rules (`internal/grimm/account_prefill.go`). The
+proposal review page shows the newest active prefill (Grimm's or an MCP client's) with its
+recommendation, note and author, an edit form filled with the suggested fields, Apply edits
+(`POST /api/workflow-proposals/{id}/edit`, which edits the pending run proposal and never
+approves it) and Dismiss (`POST /api/workflow-prefills/{id}/dismiss`); the run page shows an ask's
+prefill above the reply box, which holds the drafted reply. Both routes need the browser session.
+The view `workflow_prefills` lists every prefill with `source` and `active`.
 
 The guide returns Markdown text. The three SQL tools return `columns`, `rows`, `rowCount`, `truncated`, as both JSON text and
 MCP `structuredContent`. The default is 1000 rows, maximum 10000, with the SQL timeout (5 seconds
-by default) and a 64 KiB request limit. SQL failures return tool `isError: true`; protocol and
+by default) and a request limit of 1 MiB plus 64 KiB. SQL failures return tool `isError: true`; protocol and
 argument errors return JSON-RPC errors. Call `readme` first, then `schema_overview` to find
 relations and `describe_table` for exact columns before SQL. The embedded
 [SQL guide](internal/web/mcp_readme.md) includes tested examples to list runs, read one run

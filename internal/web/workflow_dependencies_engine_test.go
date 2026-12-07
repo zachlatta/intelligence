@@ -54,7 +54,9 @@ func depEngineFixture(t *testing.T) (*workflow.Engine, dbtest.DB, *accounts.Stor
 	store := accounts.New(d.Owner, roles)
 	acct := extraAccount(t, d, "zach")
 	depEnrollHost(t, store, acct, "host-1")
-	now := time.Date(2026, 11, 29, 18, 0, 0, 0, time.UTC)
+	// Near the real time: proposals expire seven days after the engine's clock, judged by the
+	// database's now(), so a fixed date stops proposals from being pending a week later.
+	now := time.Now().UTC().Truncate(time.Minute)
 	reg := fleet.New(d.Owner)
 	if err := reg.Record(ctx, hostclient.Report{
 		Name:        "host-1",

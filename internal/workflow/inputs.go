@@ -37,7 +37,7 @@ func undeliveredInputs(ctx context.Context, tx pgx.Tx, runID string, now time.Ti
     WHERE d0.command_id=o.command_id AND d0.via='original'
   ) = 1 THEN coalesce(c0.args->>'text', e.text)
   ELSE '' END,
-  e.text, coalesce(e.grimm_session_id::text, ''), coalesce(k.name, '')
+  e.text, coalesce(e.grimm_session_id::text, ''), coalesce(k.name, ''), coalesce(e.mcp_token_id::text, '')
  FROM workflow_run_input_deliveries o
  JOIN workflow_run_events e ON e.id=o.event_id
  LEFT JOIN commands c0 ON c0.id=o.command_id
@@ -52,14 +52,14 @@ func undeliveredInputs(ctx context.Context, tx pgx.Tx, runID string, now time.Ti
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (input, error) {
 		var in input
-		var cmdText, rawText, grimmSession, apiKeyName string
-		if err := row.Scan(&in.Event, &in.At, &in.Kind, &cmdText, &rawText, &grimmSession, &apiKeyName); err != nil {
+		var cmdText, rawText, grimmSession, apiKeyName, mcpToken string
+		if err := row.Scan(&in.Event, &in.At, &in.Kind, &cmdText, &rawText, &grimmSession, &apiKeyName, &mcpToken); err != nil {
 			return in, err
 		}
 		if cmdText != "" {
 			in.Text = cmdText
 		} else if in.Kind == "input" {
-			in.Text = formatInputHeading(grimmSession, apiKeyName) + "\n\n" + rawText
+			in.Text = formatInputHeading(grimmSession, apiKeyName, mcpToken) + "\n\n" + rawText
 		} else {
 			in.Text = rawText
 		}
@@ -67,7 +67,10 @@ func undeliveredInputs(ctx context.Context, tx pgx.Tx, runID string, now time.Ti
 	})
 }
 
-func formatInputHeading(grimmSessionID, apiKeyName string) string {
+func formatInputHeading(grimmSessionID, apiKeyName, mcpTokenID string) string {
+	if mcpTokenID != "" {
+		return fmt.Sprintf("Additional input from MCP token %s (an MCP client, not the human directly) for this run:", shortGrimmSession(mcpTokenID))
+	}
 	if grimmSessionID != "" {
 		return fmt.Sprintf("Additional input from Grimm (session %s — automated manager, not the human directly) for this run:", shortGrimmSession(grimmSessionID))
 	}
@@ -77,8 +80,8 @@ func formatInputHeading(grimmSessionID, apiKeyName string) string {
 	return "Additional input for this run:"
 }
 
-func formatInputPrompt(grimmSessionID, apiKeyName, text string) string {
-	return formatInputHeading(grimmSessionID, apiKeyName) + "\n\n" + text +
+func formatInputPrompt(grimmSessionID, apiKeyName, mcpTokenID, text string) string {
+	return formatInputHeading(grimmSessionID, apiKeyName, mcpTokenID) + "\n\n" + text +
 		"\n\nTake this into account as you continue the run. If the run is waiting on an answer, keep waiting for the reply."
 }
 
@@ -91,9 +94,9 @@ func (e *Engine) recordQueuedInput(ctx context.Context, tx pgx.Tx, r run, text s
 	if r.Orchestrator != "" && r.Step >= 0 {
 		step = ptr(r.Step)
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text, api_key_id, grimm_session_id)
-		VALUES ($1, $2, $3, 'input', $4, $5, $6, $7)`,
-		r.ID, r.Account, e.Now(), step, text, nullUUID(actor.KeyID), nullUUID(grimmActor.SessionID)); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text, api_key_id, grimm_session_id, mcp_token_id)
+		VALUES ($1, $2, $3, 'input', $4, $5, $6, $7, $8)`,
+		r.ID, r.Account, e.Now(), step, text, nullUUID(actor.KeyID), nullUUID(grimmActor.SessionID), nullUUID(mcpActorFrom(ctx).TokenID)); err != nil {
 		return err
 	}
 	_, err := tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(r.ID))
@@ -106,7 +109,7 @@ func (e *Engine) deliverQueuedInputs(ctx context.Context, tx pgx.Tx, r run, afte
 	if r.Orchestrator == "" {
 		return nil
 	}
-	rows, err := tx.Query(ctx, `SELECT e.id, e.at, e.kind, e.text, coalesce(e.grimm_session_id::text, ''), coalesce(k.name, '')
+	rows, err := tx.Query(ctx, `SELECT e.id, e.at, e.kind, e.text, coalesce(e.grimm_session_id::text, ''), coalesce(k.name, ''), coalesce(e.mcp_token_id::text, '')
 		FROM workflow_run_events e
 		LEFT JOIN workflow_api_keys k ON k.id=e.api_key_id
 		WHERE e.run_id=$1 AND e.kind='input'
@@ -119,10 +122,11 @@ func (e *Engine) deliverQueuedInputs(ctx context.Context, tx pgx.Tx, r run, afte
 		in           input
 		grimmSession string
 		apiKeyName   string
+		mcpToken     string
 	}
 	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (queuedItem, error) {
 		var q queuedItem
-		err := row.Scan(&q.in.Event, &q.in.At, &q.in.Kind, &q.in.Text, &q.grimmSession, &q.apiKeyName)
+		err := row.Scan(&q.in.Event, &q.in.At, &q.in.Kind, &q.in.Text, &q.grimmSession, &q.apiKeyName, &q.mcpToken)
 		return q, err
 	})
 	if err != nil || len(items) == 0 {
@@ -130,14 +134,14 @@ func (e *Engine) deliverQueuedInputs(ctx context.Context, tx pgx.Tx, r run, afte
 	}
 	var prompt string
 	if len(items) == 1 {
-		prompt = formatInputPrompt(items[0].grimmSession, items[0].apiKeyName, items[0].in.Text)
+		prompt = formatInputPrompt(items[0].grimmSession, items[0].apiKeyName, items[0].mcpToken, items[0].in.Text)
 	} else {
 		var b strings.Builder
 		for i, q := range items {
 			if i > 0 {
 				b.WriteString("\n\n---\n\n")
 			}
-			b.WriteString(formatInputHeading(q.grimmSession, q.apiKeyName))
+			b.WriteString(formatInputHeading(q.grimmSession, q.apiKeyName, q.mcpToken))
 			b.WriteString("\n\n")
 			b.WriteString(q.in.Text)
 		}
@@ -160,8 +164,8 @@ func (e *Engine) recordInput(ctx context.Context, tx pgx.Tx, r run, kind string,
 	var event int64
 	actor := apiActorFrom(ctx)
 	grimmActor := grimmActorFrom(ctx)
-	if err := tx.QueryRow(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text, api_key_id, grimm_session_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`, r.ID, r.Account, e.Now(), kind, step, eventText, nullUUID(actor.KeyID), nullUUID(grimmActor.SessionID)).Scan(&event); err != nil {
+	if err := tx.QueryRow(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text, api_key_id, grimm_session_id, mcp_token_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`, r.ID, r.Account, e.Now(), kind, step, eventText, nullUUID(actor.KeyID), nullUUID(grimmActor.SessionID), nullUUID(mcpActorFrom(ctx).TokenID)).Scan(&event); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(r.ID)); err != nil {

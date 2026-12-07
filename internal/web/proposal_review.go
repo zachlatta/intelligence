@@ -125,6 +125,7 @@ type proposalView struct {
 	Comments                                                                                    []proposalComment
 	Dependencies                                                                                []dependencyItem
 	Dependents                                                                                  []dependencyItem
+	Prefill                                                                                     *prefillView
 }
 
 func (p proposalView) Headline() string {
@@ -313,6 +314,12 @@ func proposalPage(cfg Config, v viewer) http.HandlerFunc {
 		if err != nil {
 			http.Error(w, err.Error(), 500)
 			return
+		}
+		if ps[0].Pending {
+			if ps[0].Prefill, err = readActivePrefill(r.Context(), v.pool, "proposal", id); err != nil {
+				http.Error(w, err.Error(), 500)
+				return
+			}
 		}
 		ps[0].Dictation = dictationPath(cfg)
 		ps[0].SecretsConfigured = cfg.SecretBox != nil

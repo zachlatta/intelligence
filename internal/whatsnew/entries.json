@@ -1,5 +1,13 @@
 [
   {
+    "id": "mcp-workflow-steering-prefill",
+    "released": "2026-12-07",
+    "title": "MCP clients can steer runs and prefill your reviews",
+    "summary": "Any MCP client signed in with an account token can now send guidance to a running workflow run with workflow_input, at most 5 per run per hour, and leave suggestions with workflow_prefill: edits and a recommendation for a pending proposal, or a drafted reply to a run's question. The proposal review page and the run page show the suggestion with who made it and a Dismiss button, with the edit form or reply box filled in. Nothing is applied, approved or sent until you do it.",
+    "media": "mcp-workflow-steering-prefill.png",
+    "mediaAlt": "A local run page with throwaway data: under The orchestrator is asking you, the question Which region should the reports service deploy to? is followed by a Suggestion card reading Recommends answer, from MCP token 26819e71, with the note Production and its database are in us-east-1 and a Dismiss button. The reply box below holds the drafted reply Use us-east-1, as production does., next to Send."
+  },
+  {
     "id": "v2-deploy-verification",
     "released": "2026-12-05",
     "title": "V2 lands wait for the deploy, and can revert a bad one",

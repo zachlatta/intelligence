@@ -491,6 +491,8 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("POST /api/workflow-proposals/{id}/questions/{question}/retry", a.write(a.retryProposalAnswer))
 	mux.HandleFunc("POST /api/workflow-proposals/{id}/withdraw", a.hostWrite(a.withdrawProposal))
 	mux.HandleFunc("POST /api/workflow-proposals/approve-batch", a.write(a.approveProposalsBatch))
+	mux.HandleFunc("POST /api/workflow-proposals/{id}/edit", a.write(a.editProposal))
+	mux.HandleFunc("POST /api/workflow-prefills/{id}/dismiss", a.write(a.dismissPrefill))
 	for _, action := range []string{"approve", "reject", "undo", "reopen"} {
 		mux.HandleFunc("POST /api/workflow-proposals/{id}/"+action, a.write(a.decideProposal(action)))
 	}

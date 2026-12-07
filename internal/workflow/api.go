@@ -64,6 +64,34 @@ func grimmActorFrom(ctx context.Context) GrimmActor {
 	return actor
 }
 
+// MCPActor identifies the MCP token sending mid-run guidance with the workflow_input tool.
+type MCPActor struct {
+	TokenID string
+}
+
+type mcpActorKey struct{}
+
+// MaxMCPInputsPerRun is how many inputs MCP clients may send one run in MCPInputWindow, all
+// tokens together, so a looping client cannot flood an orchestrator. Human input is not counted.
+const MaxMCPInputsPerRun = 5
+
+// MCPInputWindow is the trailing window MaxMCPInputsPerRun counts over.
+const MCPInputWindow = time.Hour
+
+// WithMCPActor attaches an MCP token to ctx so workflow_run_events record mcp_token_id and the
+// orchestrator reads the input as an MCP client's, not the human's.
+func WithMCPActor(ctx context.Context, actor MCPActor) context.Context {
+	if actor.TokenID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, mcpActorKey{}, actor)
+}
+
+func mcpActorFrom(ctx context.Context) MCPActor {
+	actor, _ := ctx.Value(mcpActorKey{}).(MCPActor)
+	return actor
+}
+
 func shortGrimmSession(id string) string {
 	if len(id) > 8 {
 		return id[:8]

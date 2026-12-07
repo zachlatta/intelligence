@@ -799,6 +799,7 @@ type runEvent struct {
 	APIKeyID       string
 	APIKeyName     string
 	GrimmSessionID string
+	MCPTokenID     string
 }
 
 // stepView is one step of a run as its page shows it.
@@ -1293,7 +1294,7 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
                  WHEN i.pending AND i.command_id IS NULL THEN 'queued'
                  WHEN i.pending THEN 'pending'
                  WHEN i.event_id IS NOT NULL THEN 'failed' ELSE '' END, COALESCE(c.error, ''),
-            COALESCE(e.api_key_id::text, ''), COALESCE(ek.name, ''), COALESCE(e.grimm_session_id::text, '')
+            COALESCE(e.api_key_id::text, ''), COALESCE(ek.name, ''), COALESCE(e.grimm_session_id::text, ''), COALESCE(e.mcp_token_id::text, '')
             FROM workflow_run_events e
             LEFT JOIN workflow_model_suggestions s ON s.id=e.suggestion_id
             LEFT JOIN workflow_run_inputs i ON i.event_id=e.id AND i.run_id=e.run_id AND e.kind='input'
@@ -1308,7 +1309,7 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 			var e runEvent
 			var selected []byte
 			var token *string
-			err := row.Scan(&e.Kind, &e.Step, &e.ToStep, &e.Text, &e.At, &selected, &token, &e.InputStatus, &e.InputError, &e.APIKeyID, &e.APIKeyName, &e.GrimmSessionID)
+			err := row.Scan(&e.Kind, &e.Step, &e.ToStep, &e.Text, &e.At, &selected, &token, &e.InputStatus, &e.InputError, &e.APIKeyID, &e.APIKeyName, &e.GrimmSessionID, &e.MCPTokenID)
 			if err == nil && e.Kind == "model_suggestion" {
 				e.Text = modelSuggestionLine(selected, token)
 			}
@@ -1385,11 +1386,18 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		var askPrefill *prefillView
+		if run.Status == workflow.Waiting || run.Status == workflow.ParkedSignoff {
+			if askPrefill, err = readActivePrefill(ctx, v.pool, "ask", id); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
 		slices.Reverse(emails) // oldest first, as a thread reads
 		renderWorkflows(w, "run", map[string]any{"Version": cfg.Version, "Now": cfg.Now(), "Run": run, "Steps": stepViews(run, events, visits, cfg.Now()),
 			"Agents": agents, "Before": before, "Events": events, "Emails": emails, "VoiceMemos": voiceMemos, "ArchiveStatus": archiveStatus, "ArchiveError": archiveError, "Dictation": dictationPath(cfg),
 			"PendingSecrets": pendingSecrets, "Secrets": secrets, "SecretsConfigured": cfg.SecretBox != nil,
-			"Dependencies": dependencies, "Dependents": dependents})
+			"Dependencies": dependencies, "Dependents": dependents, "AskPrefill": askPrefill})
 	}
 }
 

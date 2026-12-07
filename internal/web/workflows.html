@@ -217,6 +217,10 @@
   .run-tabs a { display: flex; align-items: center; gap: .4rem; padding: .5rem .7rem; border: 1px solid var(--line); border-radius: var(--radius); color: var(--muted); text-decoration: none; }
   .run-tabs a:hover, .run-tabs a[aria-current="page"] { color: var(--fg); background: var(--bg-muted); border-color: var(--line-strong); }
   .run-tabs a[aria-current="page"] { font-weight: 600; }
+  .prefill-card { margin: .85rem 0 0; padding: .7rem .85rem; border: 1px dashed var(--accent-line); border-radius: var(--radius); background: var(--bg-subtle); }
+  .prefill-head { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; }
+  .prefill-head .btn { margin-left: auto; }
+  .prefill-note { margin: .45rem 0 0; font-size: 13px; color: var(--fg-2); white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>
 </head>
 <body>
@@ -492,7 +496,12 @@
     </div>
     {{end}}
     {{if $human}}<p class="hint" style="margin:.6rem 0 0">Explicit browser approval is required to advance past this sign-off step. Plain replies or rejections are sent to the orchestrator without authorizing landing.</p>{{end}}
-    <div class="reply-host" data-submit="#send"{{if $.Dictation}} data-dictation="{{$.Dictation}}"{{end}}><textarea id="reply" placeholder="{{if $.PendingSecrets}}Optional non-secret note (never paste secret values here), or send a plain reply without storing a secret.{{else if $human}}Optional note with approval, or type requested changes / rejection and click Send reply.{{else}}Reply in your own words. The orchestrator reads it and decides what to do.{{end}}"></textarea>
+    {{with $.AskPrefill}}<div class="prefill-card" id="ask-prefill" data-prefill-id="{{.ID}}" data-prefill-text="{{.ReplyText}}">
+      <div class="prefill-head"><span class="badge">Suggestion</span>{{with .RecommendText}}<span class="badge">{{.}}</span>{{end}}<span class="meta">from {{.Author}} · {{at .Created "minute"}}</span><button type="button" class="btn sm ghost" data-dismiss-prefill="{{.ID}}">Dismiss</button></div>
+      {{with .Note}}<p class="prefill-note">{{.}}</p>{{end}}
+      <p class="hint">{{if .ReplyText}}Its drafted reply is in the box below. Edit it, then send it yourself: nothing is sent until you do.{{else}}A suggestion only: nothing is sent until you reply.{{end}}</p>
+    </div>{{end}}
+    <div class="reply-host" data-submit="#send"{{if $.Dictation}} data-dictation="{{$.Dictation}}"{{end}}><textarea id="reply" placeholder="{{if $.PendingSecrets}}Optional non-secret note (never paste secret values here), or send a plain reply without storing a secret.{{else if $human}}Optional note with approval, or type requested changes / rejection and click Send reply.{{else}}Reply in your own words. The orchestrator reads it and decides what to do.{{end}}">{{with $.AskPrefill}}{{.ReplyText}}{{end}}</textarea>
       <div class="side">{{if $human}}<button class="btn {{if not $.PendingSecrets}}primary {{end}}sm" id="approve-signoff" data-run-action="reply" data-approve="true">Approve sign-off</button><button class="btn sm" id="send" data-run-action="reply" title="⌘/Ctrl Enter (reply without approving)">Send reply</button>{{else}}<button class="btn {{if not $.PendingSecrets}}primary {{end}}sm" id="send" data-run-action="reply" title="⌘/Ctrl Enter">{{if $.PendingSecrets}}Send plain reply{{else}}Send{{end}}</button>{{end}}{{if $.Dictation}}{{template "dictationbutton"}}{{end}}</div></div>
     <div id="reply-attachments"></div>
   </div></section>
@@ -545,7 +554,7 @@
 
 {{define "run-event-body" -}}
 {{if eq .Kind "input" -}}
-<div><b>{{if .GrimmSessionID}}Additional input from Grimm (<a href="/grimm/{{.GrimmSessionID}}">{{short .GrimmSessionID}}</a>){{else if .APIKeyName}}Additional input from API key {{.APIKeyName}}{{else}}Additional input{{end}}</b> · <span>
+<div><b>{{if .MCPTokenID}}Additional input from MCP token <span class="mono">{{short .MCPTokenID}}</span>{{else if .GrimmSessionID}}Additional input from Grimm (<a href="/grimm/{{.GrimmSessionID}}">{{short .GrimmSessionID}}</a>){{else if .APIKeyName}}Additional input from API key {{.APIKeyName}}{{else}}Additional input{{end}}</b> · <span>
   {{- if eq .InputStatus "delivered"}}Delivered to orchestrator
   {{- else if eq .InputStatus "queued"}}Queued for orchestrator
   {{- else if eq .InputStatus "pending"}}Delivery pending
