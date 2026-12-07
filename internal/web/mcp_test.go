@@ -696,6 +696,17 @@ func checkMCPAppHTML(t *testing.T, doc string) {
 			t.Errorf("app lacks %s", want)
 		}
 	}
+	// The host's theme variables are optional: every var() the app reads either has a fallback or
+	// is one the app defines itself, so a host that sends none still gets a styled card.
+	defined := map[string]bool{}
+	for _, m := range regexp.MustCompile(`(--[a-zA-Z0-9-]+)\s*:`).FindAllStringSubmatch(doc, -1) {
+		defined[m[1]] = true
+	}
+	for _, m := range regexp.MustCompile(`var\(\s*(--[a-zA-Z0-9-]+)\s*\)`).FindAllStringSubmatch(doc, -1) {
+		if !defined[m[1]] {
+			t.Errorf("app reads var(%s) with no fallback and no definition", m[1])
+		}
+	}
 	for _, banned := range []string{"fetch(", "XMLHttpRequest", "WebSocket", "EventSource", "sendBeacon", "/api/", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function", "localStorage", "document.cookie"} {
 		if strings.Contains(doc, banned) {
 			t.Errorf("app contains %q", banned)

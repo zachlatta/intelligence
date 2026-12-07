@@ -1455,7 +1455,8 @@ renders MCP Apps, such as T3 Code, shows a proposal or a run's waiting ask inlin
   that one resource: a self-contained HTML document of a few tens of KB, with `mimeType:
   "text/html;profile=mcp-app"` and `_meta.ui` asking for no CSP domains, no permissions and a
   border. `resources/templates/list` is empty; any other URI is error `-32002`. Its source is
-  `internal/web/mcp_app.html` plus the bundle of `internal/web/ts/mcp_app.ts`, inlined at startup.
+  `internal/web/mcpapp/review.html` plus the bundle of `internal/web/ts/mcp_app.ts`, inlined at
+  startup.
 - The card speaks the app side of the bridge over `postMessage` (JSON-RPC 2.0): `ui/initialize`
   (theme and the host's CSS variables, such as `--background`, `--foreground`, `--card`,
   `--border`, `--primary`, `--destructive` and `--radius`, with light and dark fallbacks),

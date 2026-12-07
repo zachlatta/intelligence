@@ -27,7 +27,11 @@ const (
 	mcpResourceNotFound = -32002
 )
 
-//go:embed mcp_app.html
+// mcpAppShell lives apart from the page templates: unlike them it must inline its script (the
+// host renders one self-contained document), and it reads the host's theme variables, always
+// with a fallback it defines (checkMCPAppHTML checks both).
+//
+//go:embed mcpapp/review.html
 var mcpAppShell string
 
 //go:embed dist/mcp_app.js
