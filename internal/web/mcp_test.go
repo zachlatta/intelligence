@@ -2,10 +2,16 @@ package web
 
 import (
 	"encoding/json"
+	"errors"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/workflow"
+	"golang.org/x/net/html"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -447,5 +453,455 @@ func TestMCPWorkflowProposals(t *testing.T) {
 	bad := call(t, anon(h), "POST", "/mcp", `{"jsonrpc":"2.0","id":1,"method":"ping"}`, map[string]string{"Authorization": "Bearer " + key, "MCP-Protocol-Version": "unsupported"})
 	if bad.Code != 400 {
 		t.Fatalf("invalid protocol accepted: %d", bad.Code)
+	}
+}
+
+// mcpJSON posts one JSON-RPC request with token and decodes the whole response into out.
+func mcpJSON(t *testing.T, h http.Handler, token, body string, out any) {
+	t.Helper()
+	got := rpc(t, h, token, body)
+	if err := json.Unmarshal([]byte(got), out); err != nil {
+		t.Fatalf("decode %s: %v", got, err)
+	}
+}
+
+func TestMCPAppsInitializeAdvertisesResourcesAndUI(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	_, token := mintMCP(t, h)
+	var out struct {
+		Result struct {
+			Capabilities struct {
+				Tools     map[string]any `json:"tools"`
+				Resources *struct {
+					ListChanged bool `json:"listChanged"`
+					Subscribe   bool `json:"subscribe"`
+				} `json:"resources"`
+				Extensions map[string]struct {
+					MimeTypes []string `json:"mimeTypes"`
+				} `json:"extensions"`
+			} `json:"capabilities"`
+			Instructions string `json:"instructions"`
+		} `json:"result"`
+	}
+	mcpJSON(t, h, token, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"extensions":{"io.modelcontextprotocol/ui":{"mimeTypes":["text/html;profile=mcp-app"]}}},"clientInfo":{"name":"t3code","version":"1"}}}`, &out)
+	c := out.Result.Capabilities
+	if c.Tools == nil || c.Resources == nil {
+		t.Fatalf("capabilities lack tools or resources: %+v", c)
+	}
+	ui, ok := c.Extensions["io.modelcontextprotocol/ui"]
+	if !ok || len(ui.MimeTypes) != 1 || ui.MimeTypes[0] != "text/html;profile=mcp-app" {
+		t.Fatalf("MCP Apps extension not advertised: %+v", c.Extensions)
+	}
+	if !strings.Contains(out.Result.Instructions, "ui://intelligence/review") {
+		t.Errorf("instructions do not mention the review app: %s", out.Result.Instructions)
+	}
+}
+
+func TestMCPAppsToolsListAttachesTheReviewApp(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	_, token := mintMCP(t, h)
+	var out struct {
+		Result struct {
+			Tools []struct {
+				Name string `json:"name"`
+				Meta *struct {
+					UI struct {
+						ResourceURI string   `json:"resourceUri"`
+						Visibility  []string `json:"visibility"`
+					} `json:"ui"`
+				} `json:"_meta"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	mcpJSON(t, h, token, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, &out)
+	withUI := map[string]string{}
+	for _, tool := range out.Result.Tools {
+		for _, banned := range []string{"approve", "reject", "answer", "reply", "signoff", "undo"} {
+			if strings.Contains(tool.Name, banned) {
+				t.Errorf("tool %q looks like a human-only action", tool.Name)
+			}
+		}
+		if tool.Meta != nil {
+			withUI[tool.Name] = tool.Meta.UI.ResourceURI
+			if v := tool.Meta.UI.Visibility; len(v) != 2 || v[0] != "model" || v[1] != "app" {
+				t.Errorf("%s visibility = %v", tool.Name, v)
+			}
+		}
+	}
+	want := map[string]string{"propose_mutation": mcpReviewAppURI, "workflow_prefill": mcpReviewAppURI}
+	if len(withUI) != len(want) {
+		t.Fatalf("tools with a UI = %v, want %v", withUI, want)
+	}
+	for name, uri := range want {
+		if withUI[name] != uri {
+			t.Errorf("%s resourceUri = %q, want %q", name, withUI[name], uri)
+		}
+	}
+	if mcpReviewAppURI != "ui://intelligence/review" {
+		t.Fatalf("review app URI = %q", mcpReviewAppURI)
+	}
+}
+
+func TestMCPAppsResourcesListAndRead(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	_, token := mintMCP(t, h)
+	var list struct {
+		Result struct {
+			Resources []struct {
+				URI, Name, Title, Description, MimeType string
+			} `json:"resources"`
+		} `json:"result"`
+	}
+	mcpJSON(t, h, token, `{"jsonrpc":"2.0","id":1,"method":"resources/list"}`, &list)
+	if len(list.Result.Resources) != 1 {
+		t.Fatalf("resources = %+v", list.Result.Resources)
+	}
+	res := list.Result.Resources[0]
+	if res.URI != mcpReviewAppURI || res.MimeType != "text/html;profile=mcp-app" || res.Name == "" || res.Description == "" {
+		t.Fatalf("resource = %+v", res)
+	}
+	var tmpl struct {
+		Result struct {
+			ResourceTemplates []any `json:"resourceTemplates"`
+		} `json:"result"`
+		Error any `json:"error"`
+	}
+	mcpJSON(t, h, token, `{"jsonrpc":"2.0","id":1,"method":"resources/templates/list"}`, &tmpl)
+	if tmpl.Error != nil || tmpl.Result.ResourceTemplates == nil || len(tmpl.Result.ResourceTemplates) != 0 {
+		t.Fatalf("templates = %+v", tmpl)
+	}
+
+	var read struct {
+		Result struct {
+			Contents []struct {
+				URI      string `json:"uri"`
+				MimeType string `json:"mimeType"`
+				Text     string `json:"text"`
+				Meta     struct {
+					UI struct {
+						CSP           map[string][]string `json:"csp"`
+						Permissions   map[string]any      `json:"permissions"`
+						PrefersBorder bool                `json:"prefersBorder"`
+					} `json:"ui"`
+				} `json:"_meta"`
+			} `json:"contents"`
+		} `json:"result"`
+	}
+	mcpJSON(t, h, token, `{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"ui://intelligence/review"}}`, &read)
+	if len(read.Result.Contents) != 1 {
+		t.Fatalf("contents = %+v", read.Result.Contents)
+	}
+	c := read.Result.Contents[0]
+	if c.URI != mcpReviewAppURI || c.MimeType != "text/html;profile=mcp-app" {
+		t.Fatalf("content uri/mimeType = %q %q", c.URI, c.MimeType)
+	}
+	if len(c.Text) == 0 || len(c.Text) > 5<<20 {
+		t.Fatalf("HTML is %d bytes, want 1 byte to 5 MiB", len(c.Text))
+	}
+	for _, key := range []string{"connectDomains", "resourceDomains", "frameDomains", "baseUriDomains"} {
+		v, ok := c.Meta.UI.CSP[key]
+		if !ok || v == nil || len(v) != 0 {
+			t.Errorf("csp.%s = %v, want an empty list (the app reaches nothing but its host)", key, v)
+		}
+	}
+	if c.Meta.UI.Permissions == nil || len(c.Meta.UI.Permissions) != 0 || !c.Meta.UI.PrefersBorder {
+		t.Errorf("ui meta = %+v", c.Meta.UI)
+	}
+	checkMCPAppHTML(t, c.Text)
+
+	for _, tc := range []struct{ params, code string }{
+		{`{"uri":"ui://intelligence/missing"}`, "-32002"},
+		{`{"uri":"https://example.com/"}`, "-32002"},
+		{`{"uri":""}`, "-32602"},
+		{`{}`, "-32602"},
+		{`[]`, "-32602"},
+	} {
+		got := rpc(t, h, token, `{"jsonrpc":"2.0","id":3,"method":"resources/read","params":`+tc.params+`}`)
+		if !strings.Contains(got, `"code":`+tc.code) {
+			t.Errorf("read %s: %s", tc.params, got)
+		}
+	}
+
+	// The resources are behind the same bearer token and Origin check as the tools.
+	body := `{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"ui://intelligence/review"}}`
+	for name, headers := range map[string]map[string]string{
+		"no token":    {},
+		"bad token":   {"Authorization": "Bearer not-a-token"},
+		"basic auth":  {"Authorization": "Basic " + token},
+		"null origin": {"Authorization": "Bearer " + token, "Origin": "null"},
+		"cross site":  {"Authorization": "Bearer " + token, "Sec-Fetch-Site": "cross-site"},
+	} {
+		r := call(t, anon(h), "POST", "/mcp", body, headers)
+		if r.Code != 401 && r.Code != 403 {
+			t.Errorf("%s: %d %s", name, r.Code, r.Body)
+		}
+		if strings.Contains(r.Body.String(), "<html") {
+			t.Errorf("%s: served the app", name)
+		}
+	}
+}
+
+// checkMCPAppHTML checks the app is one self-contained, well-formed HTML document that speaks the
+// MCP Apps bridge and nothing else: no network access of its own, no remote assets, no way to
+// write HTML from data.
+func checkMCPAppHTML(t *testing.T, doc string) {
+	t.Helper()
+	if !strings.HasPrefix(doc, "<!doctype html>") {
+		t.Errorf("app does not start with a doctype: %.40q", doc)
+	}
+	root, err := html.Parse(strings.NewReader(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := map[string]int{}
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if n.Type == html.ElementNode {
+			counts[n.Data]++
+			for _, attr := range n.Attr {
+				if (attr.Key == "src" || attr.Key == "href" || attr.Key == "action") && attr.Val != "" {
+					t.Errorf("<%s %s=%q> loads or links outside the document", n.Data, attr.Key, attr.Val)
+				}
+				if strings.HasPrefix(attr.Key, "on") {
+					t.Errorf("<%s %s> uses an inline handler", n.Data, attr.Key)
+				}
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(root)
+	for _, tag := range []string{"html", "head", "body", "style", "script"} {
+		if counts[tag] != 1 {
+			t.Errorf("app has %d <%s> elements, want 1", counts[tag], tag)
+		}
+	}
+	for _, tag := range []string{"link", "iframe", "img", "form", "object", "embed", "base"} {
+		if counts[tag] != 0 {
+			t.Errorf("app has a <%s>", tag)
+		}
+	}
+	for _, want := range []string{
+		`"ui/initialize"`, `"ui/notifications/initialized"`, `"ui/notifications/tool-input"`,
+		`"ui/notifications/tool-result"`, `"ui/notifications/size-changed"`,
+		`"ui/notifications/host-context-changed"`, `"tools/call"`, `"ui/open-link"`, `"ui/message"`,
+		`"2026-01-26"`, "--background", "--foreground", "--card", "--border", "--primary", "--destructive", "--radius",
+		"Open in Intelligence",
+	} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("app lacks %s", want)
+		}
+	}
+	for _, banned := range []string{"fetch(", "XMLHttpRequest", "WebSocket", "EventSource", "sendBeacon", "/api/", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function", "localStorage", "document.cookie"} {
+		if strings.Contains(doc, banned) {
+			t.Errorf("app contains %q", banned)
+		}
+	}
+	for _, private := range []string{".ts.net", "zachlatta.com", "hackclub", "/home/"} {
+		if strings.Contains(strings.ToLower(doc), private) {
+			t.Errorf("app contains private-looking %q", private)
+		}
+	}
+}
+
+// TestMCPAppsKeepApprovalInTheBrowser checks the inline review app adds no way around the
+// browser: an MCP token still cannot approve, reject or undo a proposal or answer an ask, and a
+// signed-in session cookie sent from the app's opaque-origin iframe (Origin: null, a cross-site
+// fetch) is refused too. The tool results carry the browser review link the app opens instead.
+func TestMCPAppsKeepApprovalInTheBrowser(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	host := sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	wf := fixedWorkflow(t, h)
+	_, token := mintMCP(t, h)
+
+	got := mcpOK(t, h, token, "propose_mutation", map[string]any{"operation": "run", "workflowId": wf, "input": "Ship the release notes", "summary": "Release notes run"})
+	var proposal struct{ ID, ApprovalURL string }
+	if err := json.Unmarshal([]byte(got), &proposal); err != nil || proposal.ID == "" || !strings.HasSuffix(proposal.ApprovalURL, "/workflow-proposals/"+proposal.ID) {
+		t.Fatalf("proposal result %s: %v", got, err)
+	}
+	got = mcpOK(t, h, token, "workflow_prefill", map[string]any{"target": proposal.ID, "recommend": "approve", "note": "Small and safe"})
+	var pre struct{ Target, ProposalID, ReviewURL string }
+	if err := json.Unmarshal([]byte(got), &pre); err != nil || pre.Target != "proposal" || pre.ReviewURL != proposal.ApprovalURL {
+		t.Fatalf("proposal prefill result %s: %v", got, err)
+	}
+
+	// No tool, however named, approves or answers anything.
+	for _, name := range []string{"approve_mutation", "reject_mutation", "approve_proposal", "undo_mutation", "answer_ask", "workflow_reply", "workflow_answer", "workflow_signoff"} {
+		mcpRefused(t, h, token, name, map[string]any{"id": proposal.ID}, "unknown tool")
+	}
+	// The bridge's resources are not a write path either.
+	if got := rpc(t, h, token, `{"jsonrpc":"2.0","id":9,"method":"resources/read","params":{"uri":"ui://intelligence/review?approve=`+proposal.ID+`"}}`); !strings.Contains(got, `"code":-32002`) {
+		t.Fatalf("parameterized resource read: %s", got)
+	}
+
+	sessionCookie := signInAs(t, h)
+	iframe := map[string]string{"Origin": "null", "Sec-Fetch-Site": "cross-site"}
+	for _, action := range []string{"approve", "reject", "undo"} {
+		if r := call(t, anon(h), "POST", "/api/workflow-proposals/"+proposal.ID+"/"+action, `{}`, map[string]string{"Authorization": "Bearer " + token}); r.Code != 401 {
+			t.Errorf("MCP token can %s: %d", action, r.Code)
+		}
+		withCookie := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { r.AddCookie(sessionCookie); anon(h).ServeHTTP(w, r) })
+		if r := call(t, withCookie, "POST", "/api/workflow-proposals/"+proposal.ID+"/"+action, `{}`, iframe); r.Code != 403 {
+			t.Errorf("opaque-origin iframe with a session cookie can %s: %d", action, r.Code)
+		}
+	}
+	var status string
+	if err := d.Owner.QueryRow(t.Context(), "SELECT status FROM workflow_proposals WHERE id=$1", proposal.ID).Scan(&status); err != nil || status != "pending" {
+		t.Fatalf("proposal status = %q %v", status, err)
+	}
+
+	// A waiting ask: the prefill links to the run page, and only the browser can answer.
+	run := startRun(t, h, wf, "Deploy the app")
+	succeed(t, host, host.command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
+	if code, msg := move(t, h, key, run, map[string]string{"move": "ask", "note": "Which region?"}); code != http.StatusOK {
+		t.Fatalf("ask = %d %s", code, msg)
+	}
+	got = mcpOK(t, h, token, "workflow_prefill", map[string]any{"target": run, "input": "us-east-1", "recommend": "answer"})
+	if err := json.Unmarshal([]byte(got), &pre); err != nil || pre.Target != "ask" || !strings.HasSuffix(pre.ReviewURL, "/workflow-runs/"+run) || !strings.HasPrefix(pre.ReviewURL, "http") {
+		t.Fatalf("ask prefill result %s: %v", got, err)
+	}
+	mcpRefused(t, h, token, "workflow_input", map[string]any{"runId": run, "text": "us-east-1"}, "asking you")
+	if r := call(t, anon(h), "POST", "/api/workflow-runs/"+run+"/reply", `{"text":"us-east-1"}`, map[string]string{"Authorization": "Bearer " + token}); r.Code != 401 {
+		t.Errorf("MCP token answered the ask: %d", r.Code)
+	}
+	withCookie := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { r.AddCookie(sessionCookie); anon(h).ServeHTTP(w, r) })
+	if r := call(t, withCookie, "POST", "/api/workflow-runs/"+run+"/reply", `{"text":"us-east-1"}`, iframe); r.Code != 403 {
+		t.Errorf("opaque-origin iframe answered the ask: %d", r.Code)
+	}
+	if r := readRun(t, h, run); r["status"] != workflow.Waiting {
+		t.Fatalf("ask answered: %v", r)
+	}
+
+	// The app reads live status through the read-only query tool, the same SQL it runs.
+	for _, query := range []string{
+		"SELECT effective_status, started_run_id FROM workflow_proposal_status WHERE id='" + proposal.ID + "'",
+		"SELECT status, note FROM workflow_runs WHERE id='" + run + "'",
+		"SELECT recommendation, active FROM workflow_prefills WHERE run_id='" + run + "'",
+	} {
+		if got := mcpOK(t, h, token, "query", map[string]any{"query": query}); !strings.Contains(got, `"rowCount":1`) {
+			t.Errorf("%s: %s", query, got)
+		}
+	}
+}
+
+// TestMCPReviewAppBehaviour runs ts/mcp_app.test.ts: the review app against a fake MCP Apps host.
+func TestMCPReviewAppBehaviour(t *testing.T) {
+	t.Parallel()
+	runBunTest(t, "ts/mcp_app.test.ts", "")
+}
+
+var mcpAppSQLRe = regexp.MustCompile("`(SELECT /\\* mcp-app:([a-z-]+) \\*/[^`]*)`")
+
+// TestMCPReviewAppQueriesMatchTheSchema runs every read the served review app makes, through the
+// MCP query tool as the app does, against real proposals, a waiting ask and their prefills, so a
+// renamed column fails here rather than in a host's chat.
+func TestMCPReviewAppQueriesMatchTheSchema(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	host := sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	wf := fixedWorkflow(t, h)
+	_, token := mintMCP(t, h)
+
+	var proposal struct{ ID string }
+	_ = json.Unmarshal([]byte(mcpOK(t, h, token, "propose_mutation", map[string]any{"operation": "run", "workflowId": wf, "input": "Ship it", "summary": "Ship"})), &proposal)
+	var proposalPrefill, askPrefill struct{ ID string }
+	_ = json.Unmarshal([]byte(mcpOK(t, h, token, "workflow_prefill", map[string]any{"target": proposal.ID, "recommend": "approve"})), &proposalPrefill)
+	run := startRun(t, h, wf, "Deploy the app")
+	succeed(t, host, host.command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
+	if code, msg := move(t, h, key, run, map[string]string{"move": "ask", "note": "Which region?"}); code != http.StatusOK {
+		t.Fatalf("ask = %d %s", code, msg)
+	}
+	_ = json.Unmarshal([]byte(mcpOK(t, h, token, "workflow_prefill", map[string]any{"target": run, "input": "us-east-1"})), &askPrefill)
+
+	ids := map[string][]string{
+		"proposal-details": {proposal.ID}, "proposal-status": {proposal.ID}, "proposal-prefill": {proposal.ID},
+		"run": {run}, "prefill": {proposalPrefill.ID, askPrefill.ID},
+	}
+	found := map[string]bool{}
+	for _, m := range mcpAppSQLRe.FindAllStringSubmatch(mcpReviewAppHTML, -1) {
+		name := m[2]
+		found[name] = true
+		if len(ids[name]) == 0 {
+			t.Errorf("no fixture for the app's %s query", name)
+		}
+		for _, id := range ids[name] {
+			got := mcpOK(t, h, token, "query", map[string]any{"query": strings.Replace(m[1], "$ID", id, 1), "limit": 5})
+			if !strings.Contains(got, `"rowCount":1`) {
+				t.Errorf("%s for %s: %s", name, id, got)
+			}
+		}
+	}
+	for name := range ids {
+		if !found[name] {
+			t.Errorf("the served app has no %s query", name)
+		}
+	}
+}
+
+// TestMCPAppBrowser runs testdata/mcp_app_browser.py, a minimal MCP Apps host in headless
+// Chromium, against a throwaway server: the review card renders in an opaque-origin sandboxed
+// iframe, reads live status through the bridge, opens the approval page, cannot approve itself,
+// and turns to Approved when the human approves in a signed-in page. It writes screenshots to
+// MCP_APP_BROWSER_OUT (What's New captures them) and is skipped unless that is set, or when
+// Playwright or Chromium is missing.
+func TestMCPAppBrowser(t *testing.T) {
+	t.Parallel()
+	out := os.Getenv("MCP_APP_BROWSER_OUT")
+	if out == "" {
+		t.Skip("MCP_APP_BROWSER_OUT not set")
+	}
+	if _, err := exec.LookPath("uv"); err != nil {
+		t.Skip("uv not available")
+	}
+	h, _ := dbServer(t)
+	host := sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	d := workflow.Starting
+	d.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	rec := call(t, h, http.MethodPost, "/api/workflows", wfBody(t, "Reports app task", d), sameOriginFetch)
+	var wf struct{ ID string }
+	if rec.Code != http.StatusCreated || json.Unmarshal(rec.Body.Bytes(), &wf) != nil {
+		t.Fatalf("workflow: %d %s", rec.Code, rec.Body)
+	}
+	_, token := mintMCP(t, h)
+	var proposed struct{ ID string }
+	if err := json.Unmarshal([]byte(mcpOK(t, h, token, "propose_mutation", map[string]any{
+		"operation": "run", "workflowId": wf.ID, "summary": "Ship the release notes for 4.2",
+		"input": "Write the 4.2 release notes from the merged changes since 4.1.\n\nKeep each entry to one line, group them by area, and link each to its change.",
+	})), &proposed); err != nil {
+		t.Fatal(err)
+	}
+	mcpOK(t, h, token, "workflow_prefill", map[string]any{"target": proposed.ID, "recommend": "approve", "note": "Small and self-contained; the notes are reviewed before release."})
+	run := startRun(t, h, wf.ID, "Deploy the reports service")
+	succeed(t, host, host.command(), `{"workspaceId":"w-run","agentId":"orch-1"}`)
+	if code, msg := move(t, h, key, run, map[string]string{"move": "ask", "note": "Which region should the reports service deploy to?"}); code != http.StatusOK {
+		t.Fatalf("ask = %d %s", code, msg)
+	}
+	mcpOK(t, h, token, "workflow_prefill", map[string]any{
+		"target": run, "input": "Use us-east-1, as production does.", "recommend": "answer", "note": "Production and its database are in us-east-1.",
+	})
+
+	srv := serve(t, h)
+	c := h.(*testServer).cookie
+	cmd := exec.CommandContext(t.Context(), "uv", "run", "--with", "playwright", "python", filepath.Join("testdata", "mcp_app_browser.py"),
+		srv.URL, token, proposed.ID, run, c.Name, c.Value, out)
+	cmd.Env = os.Environ()
+	b, err := cmd.CombinedOutput()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 77 {
+			t.Skipf("playwright/chromium unavailable: %s", strings.TrimSpace(string(b)))
+		}
+		t.Fatalf("MCP app browser check failed: %v\n%s", err, b)
+	}
+	if r := readRun(t, h, run); r["status"] != workflow.Waiting {
+		t.Fatalf("the card answered the ask: %v", r)
 	}
 }

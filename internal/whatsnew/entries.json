@@ -1,5 +1,13 @@
 [
   {
+    "id": "mcp-apps-review-card",
+    "released": "2026-12-07",
+    "title": "Review cards for proposals and asks in MCP Apps chats",
+    "summary": "In a chat app that supports MCP Apps, such as T3 Code, a propose_mutation or workflow_prefill call now shows an inline Intelligence card: the run brief or workflow change, the run's question, the suggestion and drafted reply, and a live status. Open in Intelligence takes you to the review page or run page to approve, reject or answer; the card follows what you do there. The card itself cannot approve or answer anything.",
+    "media": "mcp-apps-review-card.gif",
+    "mediaAlt": "A test MCP Apps host with throwaway data shows two Intelligence cards in a chat. A run proposal for Reports app task, Waiting for your review, with the summary Ship the release notes for 4.2, its task brief, a suggestion Recommends approve and an Open in Intelligence button; then it turns to Approved, run starting, with an Open run button. Below, a Question from a run card asks Which region should the reports service deploy to? with the drafted reply Use us-east-1, as production does."
+  },
+  {
     "id": "mcp-workflow-steering-prefill",
     "released": "2026-12-07",
     "title": "MCP clients can steer runs and prefill your reviews",

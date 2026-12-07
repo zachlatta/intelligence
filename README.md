@@ -1442,6 +1442,44 @@ This is consistent with the [workflow submission and trust design](docs/proposal
 which forbids treating a host key as permission to submit arbitrary runs. Proposal bodies are
 untrusted drafts until the owner approves the exact change in a signed-in browser.
 
+#### Inline review cards in MCP Apps hosts
+
+The MCP endpoint also serves an MCP Apps
+review card (extension `io.modelcontextprotocol/ui`, app protocol `2026-01-26`), so a host that
+renders MCP Apps, such as T3 Code, shows a proposal or a run's waiting ask inline in the chat:
+
+- `initialize` advertises the `resources` capability and the extension (`mimeTypes:
+  ["text/html;profile=mcp-app"]`). `tools/list` gives `propose_mutation` and `workflow_prefill`
+  `_meta.ui.resourceUri: "ui://intelligence/review"` (visible to the model and the app).
+- `resources/list` and `resources/read` (same bearer token and Origin check as the tools) serve
+  that one resource: a self-contained HTML document of a few tens of KB, with `mimeType:
+  "text/html;profile=mcp-app"` and `_meta.ui` asking for no CSP domains, no permissions and a
+  border. `resources/templates/list` is empty; any other URI is error `-32002`. Its source is
+  `internal/web/mcp_app.html` plus the bundle of `internal/web/ts/mcp_app.ts`, inlined at startup.
+- The card speaks the app side of the bridge over `postMessage` (JSON-RPC 2.0): `ui/initialize`
+  (theme and the host's CSS variables, such as `--background`, `--foreground`, `--card`,
+  `--border`, `--primary`, `--destructive` and `--radius`, with light and dark fallbacks),
+  `ui/notifications/tool-input` and `tool-result`, `ui/notifications/size-changed`, `tools/call`,
+  `ui/open-link` and `ui/message`. It shows the summary, operation, workflow, host and repo, the
+  run brief or a line diff of a workflow update, the run's question, the prefill's recommendation,
+  note and drafted reply, and the current status. It reads only with the read-only `query` tool,
+  every few seconds at first and less often for up to an hour (Refresh reads again), so it turns
+  to Approved, Rejected, Running or Answered as soon as the human acts in the browser.
+  `workflow_prefill` results carry `reviewURL`, the page the card opens.
+
+Threat model. Approval stays in the signed-in browser; the card adds no write path. An MCP token
+still authorizes no approval, rejection, undo, sign-off or answer, and no tool does those. The
+card's iframe has an opaque origin (`Origin: null`, cross-site), so even a browser that holds an
+Intelligence session cookie gets 403 from the session routes, which require a same-origin
+request. Inline approval was rejected: the only channel from the card is its host, which also
+runs the model and holds the MCP token, so a button there could be pressed by the host or a
+prompt-injected model, and nothing it sends could prove a human did it. The card's Open in
+Intelligence button asks the host to open the review page or the run page (`ui/open-link`), where
+the human approves or answers. Everything the card shows is set as text, never parsed as HTML; it
+interpolates only checked UUIDs into its SQL; it has no network access of its own. Tests:
+`TestMCPApps*`, `TestMCPReviewApp*`, `ts/mcp_app.test.ts`, and `TestMCPAppBrowser` (set
+`MCP_APP_BROWSER_OUT`) in headless Chromium, as a sandboxed iframe under a strict CSP.
+
 ### Accounts and host keys
 
 An account is a username (lowercase letters, digits, `-` and `_`) and a password of at least 12

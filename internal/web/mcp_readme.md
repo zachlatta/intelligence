@@ -102,6 +102,28 @@ prefills are kept apart. Nothing is applied, approved, signed off or sent until 
 To list the suggestions still waiting on the human, query `workflow_prefills WHERE active`
 (`target_kind`, `proposal_id`, `run_id`, `recommendation`, `note`, `created_by`, `created_at`).
 
+## Inline review cards (MCP Apps)
+
+The server speaks the MCP Apps extension (`io.modelcontextprotocol/ui`, app protocol `2026-01-26`).
+`initialize` advertises `resources` and the extension; `tools/list` gives `propose_mutation` and
+`workflow_prefill` `_meta.ui.resourceUri: "ui://intelligence/review"`; `resources/list` and
+`resources/read` serve that one app as a self-contained HTML document
+(`mimeType: "text/html;profile=mcp-app"`), with `_meta.ui.csp` naming no domains. An unknown URI
+returns error `-32002`. A host such as T3 Code renders it in a sandboxed iframe beside the tool's
+result. Clients without MCP Apps ignore `_meta` and see the same JSON results as before.
+
+The card shows a proposal (operation, workflow, host, repo, summary, run brief, a definition diff
+for updates, the newest active prefill) or a waiting ask (the question, step, drafted reply and
+recommendation), and its live status. It reads only through `query` over the host's bridge, as
+this token, polling for a while (and on Refresh). `workflow_prefill` results include `reviewURL`
+(the proposal's review page or the run page) next to `approvalURL` from `propose_mutation`. The
+card's Open in Intelligence button asks the host to open that page (`ui/open-link`); Send to chat
+posts the human's note into the conversation (`ui/message`).
+
+The card cannot approve, reject, undo, sign off or answer: it calls no such tool (none exists),
+and the browser routes refuse its opaque-origin iframe even with a session cookie. The human acts
+on the page it opens; the card then shows Approved, Rejected, Running or Answered by itself.
+
 ## Example queries
 
 Replace the sample host, agent and run IDs with values from your earlier queries.

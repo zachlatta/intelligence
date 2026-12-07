@@ -33,7 +33,7 @@ func workflowMCPTools() []mcpTool {
 			map[string]any{"type": "object", "additionalProperties": false, "required": []string{"runId", "text"}, "properties": map[string]any{
 				"runId": str("workflow_runs.id, or a unique prefix of it", 36),
 				"text":  map[string]any{"type": "string", "minLength": 1, "maxLength": workflow.MaxAPITextBytes, "description": "The guidance, in plain words"},
-			}}, write},
+			}}, write, nil},
 		{"workflow_prefill", "Suggest edits to a pending workflow proposal, or draft a reply to a run's waiting ask, for the human to review in the browser. It never edits, approves, denies or answers anything: the human applies, sends or dismisses it on the proposal review page or the run page. A new prefill replaces this account's earlier MCP prefill on the same target. summary, input (the run brief), repo and host apply only to pending run proposals; a definition proposal takes recommend and note only. For a waiting ask, input is the drafted reply. Read active prefills from workflow_prefills with query.",
 			map[string]any{"type": "object", "additionalProperties": false, "required": []string{"target"}, "properties": map[string]any{
 				"target":    str("workflow_proposals.id or workflow_runs.id (a waiting run), or a unique prefix of one", 36),
@@ -43,7 +43,7 @@ func workflowMCPTools() []mcpTool {
 				"host":      str("Pending run proposal: suggested host, one of the account's hosts, or auto", 100),
 				"recommend": map[string]any{"type": "string", "enum": []string{"approve", "deny", "send_back", "answer"}, "description": "Pending proposal: approve or deny. Waiting ask: approve, send_back, answer or deny"},
 				"note":      str("Why, for the human", 2000),
-			}}, write},
+			}}, write, nil},
 	}
 }
 
@@ -78,7 +78,9 @@ func (a *app) mcpWorkflowCall(w http.ResponseWriter, r *http.Request, id json.Ra
 			mcpError(w, id, -32602, "target is required: a proposal or run id")
 			return
 		}
-		result, err = a.grimm.PrefillForAccount(r.Context(), acct.ID, "mcp:"+tokenID, req)
+		var res grimm.PrefillResult
+		res, err = a.grimm.PrefillForAccount(r.Context(), acct.ID, "mcp:"+tokenID, req)
+		result = a.withReviewURL(r, res)
 	}
 	if err != nil {
 		var ge *grimm.Error

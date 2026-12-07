@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Intelligence review</title>
+<style>
+/* The host's theme variables (--background, --foreground, --card, --border, --primary,
+   --destructive, --radius and the MCP Apps --color-* names) win; the --i-* values are
+   fallbacks for a host that sends none. */
+:root {
+  color-scheme: light dark;
+  --i-bg: #ffffff; --i-fg: #18181b; --i-card: #ffffff; --i-border: #e4e4e7; --i-muted: #71717a;
+  --i-muted-bg: #f4f4f5; --i-primary: #18181b; --i-primary-fg: #fafafa; --i-bad: #dc2626;
+  --i-ok: #16a34a; --i-warn: #b45309; --i-info: #2563eb;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --i-bg: #09090b; --i-fg: #fafafa; --i-card: #18181b; --i-border: #27272a; --i-muted: #a1a1aa;
+    --i-muted-bg: #27272a; --i-primary: #fafafa; --i-primary-fg: #18181b; --i-bad: #f87171;
+    --i-ok: #4ade80; --i-warn: #fbbf24; --i-info: #60a5fa;
+  }
+}
+:root[data-theme="dark"] {
+  --i-bg: #09090b; --i-fg: #fafafa; --i-card: #18181b; --i-border: #27272a; --i-muted: #a1a1aa;
+  --i-muted-bg: #27272a; --i-primary: #fafafa; --i-primary-fg: #18181b; --i-bad: #f87171;
+  --i-ok: #4ade80; --i-warn: #fbbf24; --i-info: #60a5fa;
+}
+:root {
+  --c-bg: var(--background, var(--color-background-primary, var(--i-bg)));
+  --c-fg: var(--foreground, var(--color-text-primary, var(--i-fg)));
+  --c-card: var(--card, var(--c-bg));
+  --c-card-fg: var(--card-foreground, var(--c-fg));
+  --c-border: var(--border, var(--color-border-primary, var(--i-border)));
+  --c-muted: var(--muted-foreground, var(--color-text-secondary, var(--i-muted)));
+  --c-muted-bg: var(--muted, var(--color-background-secondary, var(--i-muted-bg)));
+  --c-primary: var(--primary, var(--i-primary));
+  --c-primary-fg: var(--primary-foreground, var(--i-primary-fg));
+  --c-bad: var(--destructive, var(--color-text-danger, var(--i-bad)));
+  --c-ok: var(--success, var(--color-text-success, var(--i-ok)));
+  --c-warn: var(--warning, var(--color-text-warning, var(--i-warn)));
+  --c-info: var(--info, var(--color-text-info, var(--i-info)));
+  --c-radius: var(--radius, var(--border-radius-md, 8px));
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; background: transparent; }
+body {
+  color: var(--c-fg);
+  font: 13px/1.45 var(--font-sans, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif);
+}
+.card {
+  background: var(--c-card); color: var(--c-card-fg);
+  border: 1px solid var(--c-border); border-radius: var(--c-radius);
+  padding: 12px 14px; display: flex; flex-direction: column; gap: 8px;
+}
+.card-body { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.chat-slot:empty { display: none; }
+.head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.kind { font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--c-muted); }
+.title { margin: 0; font-size: 15px; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
+.pill {
+  display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 600;
+  padding: 2px 8px; border-radius: 999px; border: 1px solid currentColor; white-space: nowrap;
+}
+.pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.pill.warn { color: var(--c-warn); } .pill.ok { color: var(--c-ok); } .pill.bad { color: var(--c-bad); }
+.pill.info { color: var(--c-info); } .pill.muted { color: var(--c-muted); }
+.meta { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.field { display: flex; gap: 6px; min-width: 0; }
+.label { color: var(--c-muted); font-size: 12px; }
+.value { overflow-wrap: anywhere; font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 12px; }
+.block { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.text {
+  margin: 0; padding: 8px 10px; background: var(--c-muted-bg); border-radius: calc(var(--c-radius) - 2px);
+  white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12px; line-height: 1.45; max-height: 60vh; overflow: auto;
+}
+.text.prose { font-family: inherit; font-size: 13px; }
+.text.clamped { max-height: 11.5em; overflow: hidden; -webkit-mask-image: linear-gradient(180deg, #000 70%, transparent); mask-image: linear-gradient(180deg, #000 70%, transparent); }
+.prefill {
+  border: 1px dashed var(--c-border); border-radius: calc(var(--c-radius) - 2px);
+  padding: 8px 10px; display: flex; flex-direction: column; gap: 6px;
+}
+.prefill-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.note { margin: 0; overflow-wrap: anywhere; }
+.error { margin: 0; color: var(--c-bad); overflow-wrap: anywhere; white-space: pre-wrap; }
+.actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; padding-top: 2px; }
+button {
+  font: inherit; font-weight: 600; cursor: pointer; border-radius: calc(var(--c-radius) - 2px);
+  padding: 6px 12px; border: 1px solid var(--c-border); background: transparent; color: var(--c-fg);
+}
+button:disabled { opacity: .5; cursor: default; }
+button.primary { background: var(--c-primary); color: var(--c-primary-fg); border-color: var(--c-primary); }
+button.link { border: 0; padding: 0; background: none; color: var(--c-info); font-weight: 500; align-self: flex-start; }
+button:focus-visible, textarea:focus-visible { outline: 2px solid var(--ring, var(--c-info)); outline-offset: 1px; }
+.foot { margin: 0; font-size: 11px; color: var(--c-muted); }
+.chat { display: flex; gap: 6px; align-items: flex-start; flex-wrap: wrap; border-top: 1px solid var(--c-border); padding-top: 8px; }
+.chat-input {
+  flex: 1 1 200px; min-height: 30px; resize: vertical; font: inherit; color: var(--c-fg);
+  background: var(--input, transparent); border: 1px solid var(--c-border); border-radius: calc(var(--c-radius) - 2px); padding: 5px 8px;
+}
+.chat-note { font-size: 11px; color: var(--c-muted); align-self: center; }
+.chat-note:empty { display: none; }
+</style>
+</head>
+<body>
+<main id="app"></main>
+<script>
+/*MCP_APP_SCRIPT*/
+</script>
+</body>
+</html>

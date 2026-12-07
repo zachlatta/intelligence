@@ -1,0 +1,237 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { installDom, loadTSModule, type DomEnv } from "./testutil/dom.ts";
+
+// These tests run mcp_app.ts (the ui://intelligence/review MCP App) against a fake MCP Apps host:
+// the app's window.parent records what the app posts and answers the way a host would.
+
+const PROPOSAL = "11111111-2222-4333-8444-555555555555";
+const RUN = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+const PREFILL = "99999999-8888-4777-8666-555555555555";
+const ORIGIN = "https://intelligence.test";
+
+type Msg = { jsonrpc: string; id?: number; method?: string; params?: Record<string, unknown>; result?: unknown };
+
+function sqlResult(row: Record<string, unknown>): unknown {
+  const names = Object.keys(row);
+  return {
+    isError: false,
+    structuredContent: { columns: names.map((name) => ({ name, type: "text" })), rows: [names.map((n) => row[n])], rowCount: 1, truncated: false },
+    content: [{ type: "text", text: "{}" }],
+  };
+}
+
+interface Host {
+  sent: Msg[];
+  queries: string[];
+  answer: (sql: string) => unknown;
+  deliver: (msg: Msg) => void;
+}
+
+let env: DomEnv | undefined;
+let host: Host | undefined;
+
+afterEach(async () => {
+  if (host) host.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
+  host = undefined;
+  await env?.cleanup();
+  env = undefined;
+});
+
+function start(answer: (sql: string) => unknown): Host {
+  env = installDom({ html: `<head></head><body><main id="app"></main></body>` });
+  const win = env.window as unknown as Window;
+  const h: Host = {
+    sent: [],
+    queries: [],
+    answer,
+    deliver(msg) {
+      win.dispatchEvent(new MessageEvent("message", { data: msg, source: parent as unknown as Window }));
+    },
+  };
+  const parent = {
+    postMessage(msg: Msg) {
+      h.sent.push(msg);
+      if (msg.id === undefined || !msg.method) return;
+      let result: unknown = {};
+      if (msg.method === "ui/initialize") {
+        result = {
+          protocolVersion: "2026-01-26",
+          hostInfo: { name: "fake-host", version: "1" },
+          hostCapabilities: { openLinks: {}, serverTools: {} },
+          hostContext: { theme: "dark", styles: { variables: { "--background": "#101010", "--primary": "#5b8def", "bad name": "x" } } },
+        };
+      } else if (msg.method === "tools/call") {
+        const sql = String((msg.params?.arguments as Record<string, unknown>)?.query ?? "");
+        h.queries.push(sql);
+        result = h.answer(sql);
+      }
+      queueMicrotask(() => h.deliver({ jsonrpc: "2.0", id: msg.id, result }));
+    },
+  };
+  Object.defineProperty(win, "parent", { configurable: true, value: parent });
+  host = h;
+  loadTSModule("mcp_app.ts");
+  return h;
+}
+
+async function settle(): Promise<void> {
+  for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0));
+}
+
+function text(): string {
+  return document.getElementById("app")?.textContent ?? "";
+}
+
+function methods(h: Host): string[] {
+  return h.sent.map((m) => m.method ?? "(response)");
+}
+
+function click(action: string): void {
+  const btn = document.querySelector(`[data-action="${action}"]`) as HTMLButtonElement | null;
+  expect(btn).not.toBeNull();
+  btn!.click();
+}
+
+describe("mcp review app", () => {
+  test("initializes with the host, applies its theme and reports its size", async () => {
+    const h = start(() => ({}));
+    await settle();
+    expect(h.sent[0].method).toBe("ui/initialize");
+    expect(h.sent[0].params?.protocolVersion).toBe("2026-01-26");
+    expect(methods(h)).toContain("ui/notifications/initialized");
+    expect(methods(h)).toContain("ui/notifications/size-changed");
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(document.documentElement.style.getPropertyValue("--background")).toBe("#101010");
+    expect(document.documentElement.style.getPropertyValue("bad name")).toBe("");
+    expect(text()).toContain("Waiting for the result");
+  });
+
+  test("a run proposal shows its brief, opens the review page and follows approval live", async () => {
+    let status = "pending";
+    const h = start((sql) => {
+      expect(sql).toContain(`'${PROPOSAL}'`);
+      if (sql.includes("workflow_prefills")) {
+        // The query reads only active prefills: approval ends this one.
+        if (status !== "pending") return { isError: false, structuredContent: { columns: [], rows: [], rowCount: 0, truncated: false }, content: [] };
+        return sqlResult({ id: PREFILL, recommendation: "approve", note: "Small and safe", status: "pending", active: true });
+      }
+      return sqlResult({
+        id: PROPOSAL, operation: "run", effective_status: status, summary: "Release notes run",
+        input: "Ship the release notes", host: "build-box", repo: "/w/app", workflow_name: "Release",
+        started_run_id: status === "applied" ? RUN : null, run_status: status === "applied" ? "running" : null,
+      });
+    });
+    await settle();
+    h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { arguments: { operation: "run", summary: "Release notes run", input: "Ship the release notes" } } });
+    h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { isError: false, structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}` } } });
+    await settle();
+    expect(h.queries.length).toBe(2);
+    expect(h.queries[0]).toContain("FROM workflow_proposal_status");
+    expect(h.queries[1]).toContain("FROM workflow_prefills WHERE proposal_id");
+    for (const want of ["Run proposal", "Waiting for your review", "Release", "Ship the release notes", "build-box", "/w/app", "cannot approve", "Recommends approve", "Small and safe"]) {
+      expect(text()).toContain(want);
+    }
+
+    click("open");
+    await settle();
+    const open = h.sent.find((m) => m.method === "ui/open-link");
+    expect(open?.params?.url).toBe(`${ORIGIN}/workflow-proposals/${PROPOSAL}`);
+
+    const draft = document.querySelector("textarea.chat-input") as HTMLTextAreaElement;
+    draft.value = "half-typed";
+    status = "applied";
+    click("refresh");
+    await settle();
+    expect(text()).toContain("Approved · run running");
+    // The live redraw keeps the chat box, and what the human was typing in it.
+    expect(document.querySelector("textarea.chat-input")).toBe(draft);
+    expect(draft.value).toBe("half-typed");
+    expect(text()).not.toContain("Small and safe");
+    click("open-run");
+    await settle();
+    expect(h.sent.filter((m) => m.method === "ui/open-link").at(-1)?.params?.url).toBe(`${ORIGIN}/workflow-runs/${RUN}`);
+    // Only the read-only query tool is ever called.
+    for (const m of h.sent.filter((m) => m.method === "tools/call")) expect(m.params?.name).toBe("query");
+  });
+
+  test("a prefill on a waiting ask shows the question and the drafted reply", async () => {
+    const h = start((sql) => {
+      if (sql.includes("workflow_prefills")) {
+        expect(sql).toContain(`'${PREFILL}'`);
+        return sqlResult({ id: PREFILL, recommendation: "answer", note: "Matches production", reply_text: "us-east-1", status: "pending", active: true });
+      }
+      expect(sql).toContain(`'${RUN}'`);
+      return sqlResult({ id: RUN, title: "Deploy the app", workflow_name: "Deploys", step_title: "Build", status: "waiting", note: "Which region?", host: "host-1" });
+    });
+    await settle();
+    h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PREFILL, target: "ask", runId: RUN, reviewURL: `${ORIGIN}/workflow-runs/${RUN}` } } });
+    await settle();
+    for (const want of ["Question from a run", "Waiting on you", "Which region?", "Recommends answer", "Matches production", "us-east-1", "Open in Intelligence to answer", "cannot reply"]) {
+      expect(text()).toContain(want);
+    }
+    click("open");
+    await settle();
+    expect(h.sent.find((m) => m.method === "ui/open-link")?.params?.url).toBe(`${ORIGIN}/workflow-runs/${RUN}`);
+
+    const box = document.querySelector("textarea.chat-input") as HTMLTextAreaElement;
+    box.value = "Use eu-west-1 instead";
+    click("message");
+    await settle();
+    const msg = h.sent.find((m) => m.method === "ui/message");
+    expect(msg?.params?.role).toBe("user");
+    expect(JSON.stringify(msg?.params?.content)).toContain("Use eu-west-1 instead");
+    expect(JSON.stringify(msg?.params?.content)).toContain(RUN);
+    expect(text()).toContain("Sent to the chat.");
+  });
+
+  test("tool errors show without reading anything", async () => {
+    const h = start(() => ({}));
+    await settle();
+    h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { isError: true, content: [{ type: "text", text: "no workflow run matching" }] } });
+    await settle();
+    expect(text()).toContain("no workflow run matching");
+    expect(h.queries.length).toBe(0);
+  });
+
+  test("ids that are not UUIDs never reach SQL, and data is shown as text, not HTML", async () => {
+    const h = start(() => sqlResult({ id: PROPOSAL, operation: "run", effective_status: "pending", summary: `<img src=x onerror="alert(1)">`, input: "<script>alert(1)</script>" }));
+    await settle();
+    h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: "x' OR '1'='1", approvalURL: `${ORIGIN}/workflow-proposals/x` } } });
+    await settle();
+    expect(h.queries.length).toBe(0);
+    expect(text()).toContain("no proposal or run");
+
+    h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: "javascript:alert(1)" } } });
+    await settle();
+    expect(h.queries.length).toBe(2);
+    expect(text()).toContain(`<img src=x onerror="alert(1)">`);
+    expect(document.querySelector("#app img")).toBeNull();
+    expect(document.querySelector("#app script")).toBeNull();
+    expect((document.querySelector('[data-action="open"]') as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  test("messages from anything but the host are ignored", async () => {
+    const h = start(() => ({}));
+    await settle();
+    env!.window.dispatchEvent(new MessageEvent("message", {
+      data: { jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/x` } } },
+    }) as never);
+    await settle();
+    expect(h.queries.length).toBe(0);
+    expect(text()).toContain("Waiting for the result");
+  });
+
+  test("a workflow update shows a line diff of the definition", async () => {
+    const before = { name: "Deploys", description: "", definition: { host: "host-1", steps: [{ id: "build", title: "Build" }] } };
+    const after = { name: "Deploys", description: "", definition: { host: "host-1", steps: [{ id: "build", title: "Build and test" }] } };
+    const h = start(() => sqlResult({ id: PROPOSAL, operation: "update", effective_status: "rejected", reject_reason: "Not now", summary: "Rename the step", workflow_name: "Deploys", before_doc: before, proposed_doc: after }));
+    await settle();
+    h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}` } } });
+    await settle();
+    expect(text()).toContain("Workflow change proposal");
+    expect(text()).toContain("Rejected");
+    expect(text()).toContain("Not now");
+    expect(text()).toContain(`-         "title": "Build"`);
+    expect(text()).toContain(`+         "title": "Build and test"`);
+  });
+});
