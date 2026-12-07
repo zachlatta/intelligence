@@ -252,7 +252,8 @@ The hierarchy is hosts > workspaces > agents:
   requests in flight for each V2 run and when the run last started or finished one or moved tunnel
   bytes, every 30 seconds; Run container liveness (V2), below) and `model_prices` (list API prices per million tokens from a date, the same for every
   account). `derived_credentials` also keeps a gateway token's `cap_tokens`, `cap_source`
-  (`requested`, `workflow_median` or `default`) and `cap_exceeded_at`, and `workflow_runs.status`
+  (`requested`, `workflow_median` or `default`; empty with no cap) and `cap_exceeded_at`, and a
+  client gateway token's `client_name`, and `workflow_runs.status`
   may be `waiting_budget`, `waiting_gateway` or `waiting_quota` (V2 runs only; V2 workflow runs). Views: `run_llm_usage` (per run, provider and model),
   `workflow_llm_usage` (per workflow), `login_llm_usage_hourly` (per login and hour),
   `gateway_health` (per login over the last hour: errors, rate limits, TTFB p50/p95, cooling),
@@ -261,7 +262,9 @@ The hierarchy is hosts > workspaces > agents:
   `run_gateway_budgets` (each V2 run's use against its newest token's cap, its live gateway tokens
   and its newest gateway revocation: what the run page reads) and `workflow_token_baselines` (each
   workflow's median gateway tokens per succeeded run, and the default cap, three times it, once
-  there are three). Their `est_cost_usd` prices each request at
+  there are three) and `client_gateway_tokens` (each client gateway token: `name`, `host`,
+  `providers`, `cap_tokens`, `budget_usd`, `minted_at`, `last_used_at`, `used_tokens`,
+  `expires_at`, `revoked_at` and `active`; what the account page lists). Their `est_cost_usd` prices each request at
   the list price in effect when it started, and is NULL when one has no price: an estimate, as
   subscriptions are not billed per token. No row holds a token, a secret's value or a body.
 - The secret broker's GitHub App engine (V2; nothing in V1 writes or reads them):
@@ -397,10 +400,22 @@ runtime is refused, and only the routes below write them.
   root is bound to its host and ends no later than the root. A host-scoped one
   (`POST /api/v2/hosts/gateway-tokens`, no run) carries its own budget and cap and lasts up to 24
   hours: the V1 canary's gateway bearer.
+- **Client gateway tokens.** A long-lived, named host-scoped `igt_` for an interactive client such
+  as T3 Code: `POST /api/gateway-tokens` `{"name", "host", "providers", "ttl_days", "cap_tokens",
+  "budget_usd"}` (signed-in browser session only, never a host key), or **Account -> Client gateway
+  tokens**. `host` must be one of the account's hosts (404 otherwise), `providers` only `claude`,
+  `codex` or `antigravity` (no secret-injection routes; a `routes` field is 400), and it lasts
+  `ttl_days` (default 365, at most 3650). It has **no token cap unless `cap_tokens` is set**: an
+  interactive client has no workflow baseline, and a default cap would cut it off without warning
+  after enough turns. It is stored hashed like any gateway token, shown once in the 201 answer
+  (`{"credential_id", "token", "name", "host", "providers", ...}`), verified only from its host,
+  never accepted on the hub's `/v0/management/*`, and ended at once by
+  `POST /api/gateway-tokens/{id}/revoke` (the account page's Revoke). The host key's
+  `POST /api/v2/hosts/gateway-tokens` stays capped at 24 hours.
 - **Token caps.** Each gateway token carries `cap_tokens`, the most tokens (input, cache write,
   cache read and output) its scope may use through the gateway: the whole run for a run's token
   (every gateway request of the run counts), the token itself for a host-scoped or session token.
-  It is set at mint: the `cap_tokens` asked for, else three times the median of the workflow's
+  It is set at mint (a client gateway token gets one only if asked): the `cap_tokens` asked for, else three times the median of the workflow's
   succeeded runs (`workflow_token_baselines`, once it has three), else
   `INTELLIGENCE_GATEWAY_DEFAULT_CAP_TOKENS` (default 100,000,000); `cap_source` says which. Use
   against the cap reads from `gateway_token_budgets` and `run_gateway_budgets`. Over the cap, the
@@ -803,10 +818,14 @@ each CLI behaves behind it.
   - `GET /v0/management/auth-files/models`: 404, so T3 Code counts each login for every model of
     its provider.
 
-  Set up T3 Code on a tailnet host the gateway's ACL lets reach port 8443, with a host-scoped
-  gateway token (`POST /api/v2/hosts/gateway-tokens`, `{"providers":["claude","codex"],
-  "ttl_seconds":86400}`, with that host's key; it lasts up to 24 hours, so mint the next before it
-  ends):
+  Set up T3 Code on a tailnet host the gateway's ACL lets reach port 8443, with a client gateway
+  token for that host (Run credentials, above): on **Account -> Client gateway tokens**, name it
+  (say "T3 Code"), pick the host T3 Code runs on, keep Claude and Codex, and copy the `igt_` token
+  it shows once (or `POST /api/gateway-tokens` `{"name":"T3 Code","host":"<host>",
+  "providers":["claude","codex"]}` from a signed-in session). It lasts a year by default and has
+  no token cap unless you set one, so T3 Code needs no daily re-mint; revoke it on the same page
+  and T3 Code's turns are refused within a second or so. Both instances below and the hub use the
+  same gateway origin:
   1. Claude instance: `ANTHROPIC_BASE_URL=https://<gateway>:8443/anthropic` and
      `ANTHROPIC_AUTH_TOKEN=<igt_ token>`.
   2. Codex instance, in its `config.toml`: a `model_provider` with
@@ -4317,6 +4336,13 @@ origin (another site's request is refused with 403), and those with a body must 
   host-scoped `igt_`. Both gateway routes take an optional `cap_tokens` and answer 201
   `{"credential_id", "token", "host", "providers", "routes", "budget_usd", "cap_tokens",
   "cap_source", "expires_at"}`.
+- `POST /api/gateway-tokens` `{"name", "host", "providers", "ttl_days", "cap_tokens",
+  "budget_usd"}`: signed-in browser session only (a host key gets 401). A client gateway token
+  (Run credentials, above). 201 `{"credential_id", "token", "name", "host", "providers", "routes",
+  "budget_usd", "cap_tokens", "cap_source", "expires_at"}` (`Cache-Control: no-store`); 400 for a
+  bad name, a provider other than `claude`, `codex` or `antigravity`, `routes`, or `ttl_days` out
+  of 0 to 3650; 404 for a host not in the account. `POST /api/gateway-tokens/{id}/revoke` `{}`
+  ends it (or any of the account's gateway tokens).
 - `POST /api/workflow-runs/{id}/gateway/revoke` with `{}` (`?hard=1` to cut streams in flight):
   signed-in browser session only (a host key gets 401). Revokes every live gateway token of the
   run and stops new ones being minted for it (Run credentials' kill switch, above). 200

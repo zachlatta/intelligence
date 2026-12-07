@@ -1,4 +1,172 @@
 (() => {
+  // internal/web/ts/lib/gatewaytokens.ts
+  var jsonHeaders = { "Content-Type": "application/json" };
+  function timeCell(at, empty) {
+    const cell = document.createElement("td");
+    cell.className = "meta";
+    if (!at) {
+      cell.textContent = empty;
+      return cell;
+    }
+    const t = document.createElement("time");
+    t.dateTime = new Date(at).toISOString();
+    t.dataset.format = "minute";
+    t.textContent = t.dateTime;
+    cell.append(t);
+    globalThis.localTime?.scan(t);
+    return cell;
+  }
+  function renderClientTokens(list, rows) {
+    list.replaceChildren();
+    for (const [id, name, host, providers, capTokens, created, lastUsed, expires] of rows) {
+      const row = document.createElement("tr");
+      row.dataset.tokenId = id;
+      const nameCell = document.createElement("td");
+      const b = document.createElement("b");
+      b.textContent = name;
+      nameCell.append(b);
+      if (capTokens !== null) {
+        const cap = document.createElement("div");
+        cap.className = "meta";
+        cap.textContent = "cap " + capTokens.toLocaleString("en-US") + " tokens";
+        nameCell.append(cap);
+      }
+      const hostCell = document.createElement("td");
+      hostCell.textContent = host;
+      const providersCell = document.createElement("td");
+      providersCell.className = "meta";
+      providersCell.textContent = (providers ?? []).join(", ");
+      const actions = document.createElement("td");
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "btn ghost sm gateway-token-revoke";
+      button.dataset.tokenId = id;
+      button.textContent = "Revoke";
+      actions.append(button);
+      row.append(nameCell, hostCell, providersCell, timeCell(created, ""), timeCell(lastUsed, "never"), timeCell(expires, ""), actions);
+      list.append(row);
+    }
+    if (!rows.length) {
+      const row = document.createElement("tr");
+      const cell = document.createElement("td");
+      cell.colSpan = 7;
+      cell.className = "meta";
+      cell.textContent = "No client gateway tokens yet.";
+      row.append(cell);
+      list.append(row);
+    }
+  }
+  function clientTokenRequest(form) {
+    const value = (name) => form.elements.namedItem(name)?.value.trim() ?? "";
+    const providers = Array.from(form.querySelectorAll('input[name="providers"]:checked')).map((i) => i.value);
+    const body = {
+      name: value("name"),
+      host: value("host"),
+      providers,
+      ttl_days: Number(value("ttl_days") || "365")
+    };
+    const cap = value("cap_tokens");
+    if (cap !== "")
+      body.cap_tokens = Number(cap);
+    return body;
+  }
+  function wireClientGatewayTokens() {
+    const form = document.getElementById("gateway-token-create");
+    const list = document.getElementById("gateway-tokens-list");
+    const out = document.getElementById("gateway-token-progress");
+    const secret = document.getElementById("gateway-token-secret");
+    const value = document.getElementById("gateway-token-value");
+    const submit = document.getElementById("gateway-token-submit");
+    if (!form || !list || !out || !secret || !value || !submit)
+      return;
+    const warn = (err) => {
+      out.className = "progress warn";
+      out.textContent = err instanceof Error ? err.message : String(err);
+    };
+    const note = (text) => {
+      out.className = "progress meta";
+      out.textContent = text;
+    };
+    let shownID = "";
+    const hide = () => {
+      value.value = "";
+      shownID = "";
+      secret.hidden = true;
+      submit.disabled = false;
+    };
+    document.getElementById("gateway-token-dismiss")?.addEventListener("click", hide);
+    window.addEventListener("pagehide", hide);
+    const refresh = async () => {
+      const res = await fetch("/api/sql", {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ query: list.dataset.gatewayTokensSql ?? "", limit: 1000 })
+      });
+      if (!res.ok)
+        throw new Error("Could not refresh gateway tokens: " + await res.text());
+      const data = await res.json();
+      renderClientTokens(list, data.rows);
+    };
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const body = clientTokenRequest(form);
+      if (!body.providers.length) {
+        warn("Pick at least one provider.");
+        return;
+      }
+      submit.disabled = true;
+      note("Creating gateway token…");
+      try {
+        const res = await fetch("/api/gateway-tokens", { method: "POST", headers: jsonHeaders, body: JSON.stringify(body) });
+        if (!res.ok)
+          throw new Error(await res.text());
+        const token = await res.json();
+        shownID = token.credential_id;
+        value.value = token.token;
+        secret.hidden = false;
+        note("Gateway token created for " + token.host + ". Expires " + new Date(token.expires_at).toLocaleString() + ".");
+        value.focus();
+        value.select();
+        for (const field of ["name", "cap_tokens"]) {
+          const input = form.elements.namedItem(field);
+          if (input)
+            input.value = "";
+        }
+        await refresh();
+      } catch (err) {
+        warn(err);
+      } finally {
+        submit.disabled = !secret.hidden;
+      }
+    });
+    list.addEventListener("click", async (e) => {
+      const target = e.target;
+      if (!(target instanceof Element))
+        return;
+      const button = target.closest("button.gateway-token-revoke");
+      if (!button || button.disabled || !confirm("Revoke this gateway token? Clients using it stop working at once."))
+        return;
+      button.disabled = true;
+      try {
+        const id = button.dataset.tokenId ?? "";
+        const res = await fetch("/api/gateway-tokens/" + encodeURIComponent(id) + "/revoke", {
+          method: "POST",
+          headers: jsonHeaders,
+          body: "{}"
+        });
+        if (!res.ok)
+          throw new Error(await res.text());
+        if (shownID === id)
+          hide();
+        note("Gateway token revoked.");
+        await refresh();
+      } catch (err) {
+        warn(err);
+        button.disabled = false;
+      }
+    });
+  }
+
   // internal/web/ts/lib/hostarchive.ts
   var archiveConfirm = (host) => "Archive " + host + "? It leaves Host monitoring, the machines page and the host pickers, and gets no new work, even if it reports again. Its key and history stay, and Unarchive brings it back.";
   async function setHostArchived(host, archived, out, reload = () => location.reload()) {
@@ -36,7 +204,7 @@
   }
 
   // internal/web/ts/account.ts
-  var jsonHeaders = { "Content-Type": "application/json" };
+  var jsonHeaders2 = { "Content-Type": "application/json" };
   for (const [id, path] of [
     ["login", "/api/session"],
     ["signup", "/api/accounts"]
@@ -52,7 +220,7 @@
       const next = form.dataset.next ?? "";
       const res = await fetch(path, {
         method: "POST",
-        headers: jsonHeaders,
+        headers: jsonHeaders2,
         body: JSON.stringify({
           username: usernameEl?.value ?? "",
           password: passwordEl?.value ?? "",
@@ -69,6 +237,7 @@
       }
     });
   }
+  wireClientGatewayTokens();
   var mcpCreate = document.getElementById("mcp-create");
   var mcpSecret = document.getElementById("mcp-secret");
   var mcpValue = document.getElementById("mcp-token-value");
@@ -94,7 +263,7 @@
       const query = mcpTokens?.dataset.mcpTokensSql ?? "";
       const res = await fetch("/api/sql", {
         method: "POST",
-        headers: jsonHeaders,
+        headers: jsonHeaders2,
         body: JSON.stringify({ query, limit: 1e4 })
       });
       if (!res.ok)
@@ -151,7 +320,7 @@
       mcpOut.textContent = "Creating token…";
       mcpOut.className = "progress meta";
       try {
-        const res = await fetch("/api/mcp-tokens", { method: "POST", headers: jsonHeaders, body: "{}" });
+        const res = await fetch("/api/mcp-tokens", { method: "POST", headers: jsonHeaders2, body: "{}" });
         if (!res.ok)
           throw new Error(await res.text());
         const token = await res.json();
@@ -196,7 +365,7 @@
     async function send(method, path, body, out, done) {
       const res = await fetch(path, {
         method,
-        headers: body ? jsonHeaders : {},
+        headers: body ? jsonHeaders2 : {},
         body: body ? JSON.stringify(body) : undefined
       });
       if (res.ok) {
@@ -298,7 +467,7 @@
         const query = panel?.dataset.pushSubsSql ?? "";
         const res = await fetch("/api/sql", {
           method: "POST",
-          headers: jsonHeaders,
+          headers: jsonHeaders2,
           body: JSON.stringify({ query, limit: 1000 })
         });
         if (!res.ok)
@@ -412,7 +581,7 @@
             const ep = currentSub.endpoint;
             await fetch("/api/push-subscriptions", {
               method: "DELETE",
-              headers: jsonHeaders,
+              headers: jsonHeaders2,
               body: JSON.stringify({ endpoint: ep })
             });
             await currentSub.unsubscribe();
@@ -432,7 +601,7 @@
             const payload = sub.toJSON();
             const res = await fetch("/api/push-subscriptions", {
               method: "POST",
-              headers: jsonHeaders,
+              headers: jsonHeaders2,
               body: JSON.stringify({ endpoint: payload.endpoint, keys: payload.keys })
             });
             if (!res.ok) {
@@ -453,7 +622,7 @@
         testBtn.disabled = true;
         setMsg("Sending test notification…", false);
         try {
-          const res = await fetch("/api/push-subscriptions/test", { method: "POST", headers: jsonHeaders, body: "{}" });
+          const res = await fetch("/api/push-subscriptions/test", { method: "POST", headers: jsonHeaders2, body: "{}" });
           if (!res.ok)
             throw new Error(await res.text());
           const r = await res.json();

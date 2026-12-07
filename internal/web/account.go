@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -87,6 +88,36 @@ type accountMCPToken struct {
 const accountMCPTokensSQL = `SELECT id, created_at, expires_at, expires_at > now() AS active
 	FROM mcp_tokens ORDER BY created_at DESC, id`
 
+// accountClientToken is one of the account's live client gateway tokens (client_gateway_tokens),
+// never its token.
+type accountClientToken struct {
+	ID, Name, Host string
+	Providers      []string
+	CapTokens      *int64
+	Created        time.Time
+	LastUsed       *time.Time
+	Expires        time.Time
+}
+
+// CapText is the token's cap with thousands separators ("50,000,000"), or "" with none.
+func (c accountClientToken) CapText() string {
+	if c.CapTokens == nil {
+		return ""
+	}
+	digits := strconv.FormatInt(*c.CapTokens, 10)
+	var b strings.Builder
+	for i, d := range digits {
+		if i > 0 && (len(digits)-i)%3 == 0 {
+			b.WriteByte(',')
+		}
+		b.WriteRune(d)
+	}
+	return b.String()
+}
+
+const accountClientTokensSQL = `SELECT id::text, name, host, providers, cap_tokens, minted_at, last_used_at, expires_at
+	FROM client_gateway_tokens WHERE active ORDER BY minted_at DESC, id`
+
 type accountPushSub struct {
 	ID           string
 	EndpointHost string
@@ -137,6 +168,16 @@ func accountPage(cfg Config, v viewer) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		rows, err = v.pool.Query(r.Context(), accountClientTokensSQL)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		clientTokens, err := pgx.CollectRows(rows, pgx.RowToStructByPos[accountClientToken])
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		rows, err = v.pool.Query(r.Context(), accountPushSubsSQL)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -165,6 +206,7 @@ func accountPage(cfg Config, v viewer) http.HandlerFunc {
 		render(w, "account", map[string]any{
 			"Version": cfg.Version, "Username": v.acct.Username, "Hosts": hosts,
 			"MCPTokens": tokens, "MCPTokensSQL": accountMCPTokensSQL,
+			"ClientTokens": clientTokens, "ClientTokensSQL": accountClientTokensSQL,
 			"PushSubs": pushSubs, "PushSubsSQL": accountPushSubsSQL, "VAPIDPublicKey": vapidPub,
 			"StreamClients": streamClients,
 			"Now":           cfg.Now(), "Server": requestOrigin(cfg, r),

@@ -27,8 +27,11 @@ import (
 const (
 	DefaultIdleTimeout = 30 * time.Minute
 	MaxHardTTL         = 24 * time.Hour
-	DefaultHostTTL     = 24 * time.Hour // a host-scoped igt_
-	maxNames           = 32             // providers or routes on one gateway token
+	DefaultHostTTL     = 24 * time.Hour            // a host-scoped igt_ from a host key
+	DefaultClientTTL   = 365 * 24 * time.Hour      // a client gateway token, unless asked
+	MaxClientTTL       = 10 * 365 * 24 * time.Hour // the longest a client gateway token lasts
+	maxClientNameLen   = 100
+	maxNames           = 32 // providers or routes on one gateway token
 	maxNameLen         = 128
 	maxContainerIDLen  = 128
 )
@@ -141,8 +144,26 @@ type Gateway struct {
 	Routes          []string
 	BudgetUSD       *float64
 	CapTokens       int64  // the most tokens its scope may use through the gateway
-	CapSource       string // requested, workflow_median or default
+	CapSource       string // requested, workflow_median, default, or "" (no cap)
 	ExpiresAt       time.Time
+	Name            string // a client gateway token's name; "" for every other
+}
+
+// ClientProviders are the providers a client gateway token may call: model APIs only, never a
+// secret-injection route.
+var ClientProviders = []string{"antigravity", "claude", "codex"}
+
+// ClientGatewaySpec is a signed-in user's request for a client gateway token: a named, long-lived
+// host-scoped igt_ for an interactive client (T3 Code's Claude and Codex instances) on one of the
+// account's hosts. CapTokens zero is no cap; BudgetUSD nil is none set; TTL zero is
+// DefaultClientTTL, and over MaxClientTTL is MaxClientTTL.
+type ClientGatewaySpec struct {
+	Name      string
+	Host      string
+	Providers []string
+	BudgetUSD *float64
+	CapTokens int64
+	TTL       time.Duration
 }
 
 // Cap sources: where a gateway token's cap came from.
@@ -520,6 +541,52 @@ func (s *Store) MintHostGateway(ctx context.Context, accountID int64, host strin
 	return sec, g, nil
 }
 
+// MintClientGateway issues a client gateway token: a host-scoped igt_ bound to spec.Host, which
+// must be one of the account's hosts (else ErrNotFound), for model providers only (ClientProviders),
+// named, lasting a year unless asked (at most MaxClientTTL), and with no token cap unless one is
+// asked for: an interactive client's use has no workflow baseline, and a default cap would cut it
+// off with no warning. It is revoked like any gateway token (RevokeGateway).
+func (s *Store) MintClientGateway(ctx context.Context, accountID int64, spec ClientGatewaySpec) (Secret, Gateway, error) {
+	name := strings.TrimSpace(spec.Name)
+	if name == "" || len(name) > maxClientNameLen || strings.ContainsFunc(name, func(r rune) bool { return r < ' ' || r == 0x7f }) ||
+		agenttext.Validate(name) != nil || spec.Host == "" {
+		return Secret{}, Gateway{}, ErrBadRequest
+	}
+	gs, err := GatewaySpec{Providers: spec.Providers, BudgetUSD: spec.BudgetUSD, CapTokens: spec.CapTokens, TTL: spec.TTL}.clean()
+	if err != nil {
+		return Secret{}, Gateway{}, err
+	}
+	for _, p := range gs.Providers {
+		if !slices.Contains(ClientProviders, p) {
+			return Secret{}, Gateway{}, ErrBadRequest
+		}
+	}
+	var enrolled bool
+	if err := s.DB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM host_keys WHERE account_id = $1 AND host = $2)`,
+		accountID, spec.Host).Scan(&enrolled); err != nil {
+		return Secret{}, Gateway{}, err
+	}
+	if !enrolled {
+		return Secret{}, Gateway{}, ErrNotFound
+	}
+	ttl := gs.TTL
+	if ttl == 0 {
+		ttl = DefaultClientTTL
+	}
+	ttl = min(ttl, MaxClientTTL)
+	now := s.now()
+	g := Gateway{AccountID: accountID, Host: spec.Host, Providers: gs.Providers, Routes: []string{}, BudgetUSD: gs.BudgetUSD,
+		ExpiresAt: now.Add(ttl), Name: name}
+	if gs.CapTokens > 0 {
+		g.CapTokens, g.CapSource = gs.CapTokens, CapRequested
+	}
+	sec, err := s.insertGateway(ctx, &g, now, "", "")
+	if err != nil {
+		return Secret{}, Gateway{}, err
+	}
+	return sec, g, nil
+}
+
 // RevokeGateway ends the account's gateway token id.
 func (s *Store) RevokeGateway(ctx context.Context, accountID int64, id string) error {
 	return s.revokeGateway(ctx, accountID, "", id)
@@ -615,14 +682,18 @@ func (s *Store) insertGateway(ctx context.Context, g *Gateway, now time.Time, ru
 	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		if err := tx.QueryRow(ctx, `INSERT INTO derived_credentials
 			(account_id, run_credential_id, kind, host, token_hash, delivery, providers, routes, budget_usd, minted_at, expires_at,
-			 cap_tokens, cap_source)
-			VALUES ($1, nullif($2, '')::uuid, 'gateway', $3, $4, 'exec_env', $5, $6, $7, $8, $9, $10, $11)
+			 cap_tokens, cap_source, client_name)
+			VALUES ($1, nullif($2, '')::uuid, 'gateway', $3, $4, 'exec_env', $5, $6, $7, $8, $9, nullif($10::bigint, 0), $11, nullif($12, ''))
 			RETURNING id::text`,
 			g.AccountID, g.RunCredentialID, g.Host, hash, g.Providers, g.Routes, g.BudgetUSD, now, g.ExpiresAt,
-			g.CapTokens, g.CapSource).Scan(&g.ID); err != nil {
+			g.CapTokens, g.CapSource, g.Name).Scan(&g.ID); err != nil {
 			return err
 		}
-		return audit(ctx, tx, g.AccountID, "mint", runID, g.RunCredentialID, g.ID, g.Host, container, "exec_env", "gateway token")
+		detail := "gateway token"
+		if g.Name != "" {
+			detail = "client gateway token"
+		}
+		return audit(ctx, tx, g.AccountID, "mint", runID, g.RunCredentialID, g.ID, g.Host, container, "exec_env", detail)
 	})
 	if err != nil {
 		return Secret{}, err

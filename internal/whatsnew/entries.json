@@ -1,5 +1,13 @@
 [
   {
+    "id": "client-gateway-tokens",
+    "released": "2026-12-07",
+    "title": "Long-lived gateway tokens for T3 Code",
+    "summary": "Account has a new Client gateway tokens section: name a token, pick the host T3 Code runs on and its providers (Claude and Codex), and copy the igt_ token it shows once. It lasts a year by default (up to ten), works only from that host, has no token cap unless you set one, and stops working the moment you press Revoke. T3 Code's Claude and Codex instances no longer need a new token every day.",
+    "media": "client-gateway-tokens.png",
+    "mediaAlt": "The Account page's Client gateway tokens section on a local instance with throwaway data: a create form with name, host, Claude and Codex checked, expiry in days and an empty token cap, a just-created token shown once and blurred, and a table of three tokens with host, providers, created, last used, expires and a Revoke button each."
+  },
+  {
     "id": "runs-told-when-a-sibling-lands",
     "released": "2026-12-07",
     "title": "Runs hear when another run lands, and stale branches go back before the tests",

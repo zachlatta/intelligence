@@ -1,5 +1,6 @@
 // Login, signup, and account settings pages (/login, /account).
 
+import { wireClientGatewayTokens } from "./lib/gatewaytokens";
 import { wireHostArchiveButtons } from "./lib/hostarchive";
 
 
@@ -39,6 +40,8 @@ for (const [id, path] of [
 }
 
 // Account settings (/account).
+wireClientGatewayTokens();
+
 const mcpCreate = document.getElementById("mcp-create") as HTMLButtonElement | null;
 const mcpSecret = document.getElementById("mcp-secret");
 const mcpValue = document.getElementById("mcp-token-value") as HTMLInputElement | null;

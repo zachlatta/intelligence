@@ -27,7 +27,9 @@ func (a *app) runCredentialRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v2/run-credentials/gateway-tokens", a.hostWrite(a.mintRunGatewayToken))
 	mux.HandleFunc("POST /api/v2/hosts/gateway-tokens", a.hostWrite(a.mintHostGatewayToken))
 	mux.HandleFunc("POST /api/v2/hosts/gateway-tokens/{id}/revoke", a.hostWrite(a.revokeHostGatewayToken))
-	// One gateway token, from a signed-in browser session only (a.write): any of the account's.
+	// A client gateway token (long-lived, named, for an interactive client such as T3 Code), and
+	// revoking one gateway token: a signed-in browser session only (a.write), never a host key.
+	mux.HandleFunc("POST /api/gateway-tokens", a.write(a.mintClientGatewayToken))
 	mux.HandleFunc("POST /api/gateway-tokens/{id}/revoke", a.write(a.revokeGatewayToken))
 	// The run page's gateway kill switch: a signed-in browser session only (a.write), never a host
 	// key or an agent.
@@ -98,6 +100,39 @@ func (a *app) revokeGatewayToken(v viewer) http.HandlerFunc {
 	}
 }
 
+// mintClientGatewayToken is POST /api/gateway-tokens {"name", "host", "providers", "ttl_days",
+// "cap_tokens", "budget_usd"}: a client gateway token, a long-lived host-scoped igt_ for an
+// interactive client (T3 Code's Claude and Codex instances) on one of the account's hosts. It
+// takes model providers only (no secret-injection routes), lasts ttl_days (default 365, at most
+// 3650), and has no token cap unless cap_tokens is set. 201 with the token, shown this once; 404
+// for a host not in the account.
+func (a *app) mintClientGatewayToken(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Name      string   `json:"name"`
+			Host      string   `json:"host"`
+			Providers []string `json:"providers"`
+			TTLDays   int64    `json:"ttl_days"`
+			CapTokens int64    `json:"cap_tokens"`
+			BudgetUSD *float64 `json:"budget_usd"`
+		}
+		if !decodeJSON(w, r, &in) {
+			return
+		}
+		if in.TTLDays < 0 || in.TTLDays > int64(runcreds.MaxClientTTL/(24*time.Hour)) {
+			workflowMessage(w, http.StatusBadRequest, "ttl_days: from 1 to 3650 (0: 365)")
+			return
+		}
+		sec, g, err := a.runCreds.MintClientGateway(r.Context(), v.acct.ID, runcreds.ClientGatewaySpec{Name: in.Name, Host: in.Host,
+			Providers: in.Providers, BudgetUSD: in.BudgetUSD, CapTokens: in.CapTokens, TTL: time.Duration(in.TTLDays) * 24 * time.Hour})
+		if err != nil {
+			runCredentialError(w, err)
+			return
+		}
+		writeGatewayToken(w, sec, g)
+	}
+}
+
 type credentialJSON struct {
 	CredentialID       string    `json:"credential_id"`
 	Token              string    `json:"token"`
@@ -116,6 +151,7 @@ type gatewayTokenJSON struct {
 	CapTokens    int64     `json:"cap_tokens"`
 	CapSource    string    `json:"cap_source"`
 	ExpiresAt    time.Time `json:"expires_at"`
+	Name         string    `json:"name,omitempty"` // a client gateway token's
 }
 
 type gatewaySpecJSON struct {
@@ -256,7 +292,7 @@ func writeGatewayToken(w http.ResponseWriter, sec runcreds.Secret, g runcreds.Ga
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSONStatus(w, http.StatusCreated, gatewayTokenJSON{CredentialID: g.ID, Token: sec.Reveal(), Host: g.Host,
 		Providers: g.Providers, Routes: g.Routes, BudgetUSD: g.BudgetUSD, CapTokens: g.CapTokens, CapSource: g.CapSource,
-		ExpiresAt: g.ExpiresAt})
+		ExpiresAt: g.ExpiresAt, Name: g.Name})
 }
 
 // runCredentialError answers a refusal with its fixed message: none carries a token.

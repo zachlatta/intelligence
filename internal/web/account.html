@@ -115,6 +115,43 @@
   </tr>{{else}}<tr><td colspan="5" class="meta">No MCP tokens yet.</td></tr>{{end}}</tbody>
 </table></div></div>
 
+<h2 class="section-title" id="gateway-tokens">Client gateway tokens</h2>
+<form id="gateway-token-create" class="card form">
+  <p class="meta">A long-lived gateway token for an interactive client such as T3 Code: its Claude and Codex instances send their turns through the agent API gateway (<code>/anthropic</code>, <code>/openai</code>) from the host you pick. It works only from that host, never reaches secrets, has no token cap unless you set one, and stops working the moment you revoke it.</p>
+  <label for="gateway-token-name">Name</label>
+  <input id="gateway-token-name" name="name" maxlength="100" placeholder="T3 Code on my laptop" autocomplete="off" required>
+  <label for="gateway-token-host">Host</label>
+  <select id="gateway-token-host" name="host" required>{{range .Hosts}}{{if not .Archived}}<option value="{{.Host}}">{{.Host}}</option>{{end}}{{end}}</select>
+  <fieldset class="gateway-token-providers"><legend>Providers</legend>
+    <label><input type="checkbox" name="providers" value="claude" checked> Claude</label>
+    <label><input type="checkbox" name="providers" value="codex" checked> Codex</label>
+    <label><input type="checkbox" name="providers" value="antigravity"> Antigravity</label>
+  </fieldset>
+  <label for="gateway-token-days">Expires after <span class="meta">(days, up to 3650)</span></label>
+  <input id="gateway-token-days" name="ttl_days" type="number" min="1" max="3650" value="365" required>
+  <label for="gateway-token-cap">Token cap <span class="meta">(optional: the most tokens it may use, cache reads included; empty for none)</span></label>
+  <input id="gateway-token-cap" name="cap_tokens" type="number" min="1" step="1" placeholder="No cap">
+  <div class="form-actions"><button class="btn" id="gateway-token-submit">Create gateway token</button></div>
+  <p id="gateway-token-progress" class="progress" role="status"></p>
+  <div id="gateway-token-secret" hidden>
+    <label for="gateway-token-value">Shown once — copy this token now</label>
+    <input id="gateway-token-value" readonly autocomplete="off" spellcheck="false">
+    <p class="meta">Set it as the Claude instance's <code>ANTHROPIC_AUTH_TOKEN</code> and in the variable the Codex instance's <code>env_key</code> names (README, T3 Code hub).</p>
+    <button type="button" class="btn sm" id="gateway-token-dismiss">Done — hide token</button>
+  </div>
+</form>
+<div class="card"><div class="table-wrap"><table class="table">
+  <thead><tr><th>Name</th><th>Host</th><th>Providers</th><th>Created</th><th>Last used</th><th>Expires</th><th></th></tr></thead>
+  <tbody id="gateway-tokens-list" data-gateway-tokens-sql="{{.ClientTokensSQL}}">{{range .ClientTokens}}<tr data-token-id="{{.ID}}">
+    <td><b>{{.Name}}</b>{{with .CapText}}<div class="meta">cap {{.}} tokens</div>{{end}}</td><td>{{.Host}}</td>
+    <td class="meta">{{range $i, $p := .Providers}}{{if $i}}, {{end}}{{$p}}{{end}}</td>
+    <td class="meta">{{at .Created "minute"}}</td>
+    <td class="meta">{{with .LastUsed}}{{at . "minute"}}{{else}}never{{end}}</td>
+    <td class="meta">{{at .Expires "minute"}}</td>
+    <td><button type="button" class="btn ghost sm gateway-token-revoke" data-token-id="{{.ID}}">Revoke</button></td>
+  </tr>{{else}}<tr><td colspan="7" class="meta">No client gateway tokens yet.</td></tr>{{end}}</tbody>
+</table></div></div>
+
 <h2 class="section-title">Password</h2>
 <form id="password" class="card form">
   <input type="text" name="username" value="{{.Username}}" autocomplete="username" hidden>
@@ -127,6 +164,8 @@
 </form>
 <style>
   .progress.warn { padding: .55rem .8rem; border-radius: var(--radius); border: 1px solid var(--red-line); background: var(--red-bg); white-space: pre-wrap; font-size: 13px; }
+  .gateway-token-providers { border: 0; padding: 0; margin: .4rem 0 0; background: none; display: flex; gap: 1rem; flex-wrap: wrap; }
+  .gateway-token-providers legend { padding: 0; margin-bottom: .3rem; font-weight: 600; }
   pre { overflow-x: auto; padding: .5rem .7rem; border: 1px solid var(--line, #8884); border-radius: var(--radius); font-size: 13px; }
 </style>
 <script src="/account.js" defer></script>
