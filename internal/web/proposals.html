@@ -1,38 +1,142 @@
 {{define "proposal-head"}}<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{.}} · Intelligence</title>{{template "css"}}
 <style>
-.review-meta { display:flex; gap:.6rem 1.4rem; flex-wrap:wrap; color:var(--muted); margin:.75rem 0 1.25rem; font-size:13px; }
-.page-head + .review-meta { margin-top:-.75rem; }
-.review-text { white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; margin:.3rem 0; }
-.review-pair { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:1rem; }
-.review-pair > div { min-width:0; padding:.8rem; background:var(--panel); border:1px solid var(--line); border-radius:var(--radius); }
-.review-change { margin:1.2rem 0; }
-.review-change h3 { margin-bottom:.5rem; font-size:14px; font-weight:600; }
-.review-diff { padding:.7rem; border:1px solid var(--line); border-radius:var(--radius); margin:.7rem 0; font-family:var(--mono); font-size:12px; }
-.review-diff .same { color:var(--muted); }.review-diff .added { background:var(--green-bg);color:var(--green); }.review-diff .removed {background:var(--red-bg);color:var(--red);}
-.proposal-item { padding:.9rem 1.1rem; border:1px solid var(--line);border-radius:var(--radius);margin:.6rem 0;background:var(--panel); box-shadow:var(--shadow); }
-.proposal-item.pending { border-left:3px solid var(--accent); }
-.proposal-item p { margin:.25rem 0 0; color:var(--fg-2); font-size:13px; }
-.proposal-item h2 {font-size:14.5px;font-weight:600;margin:0;} .proposal-item h2 a { color:var(--fg); } .proposal-item h2 a:hover { color:var(--accent); }.proposal-item .review-meta{margin:.5rem 0 0;font-size:12px;}
-.review-actions {display:flex;gap:.6rem;margin:1rem 0;} details.review-full {margin:1rem 0;padding:.75rem 1rem;border:1px solid var(--line);border-radius:var(--radius);background:var(--panel);}
-.review-step {border-top:1px solid var(--line);margin-top:1rem;padding-top:.6rem;} .review-step h4{margin:.3rem 0;}
-.review-summary, .review-discussion {padding:1.2rem 1.4rem;border:1px solid var(--line);border-radius:var(--radius);background:var(--panel);margin:1.5rem 0;overflow-wrap:anywhere;}
-.review-summary {border-left:3px solid var(--accent);}
-.review-summary h2,.review-discussion h2 {font-size:1.1rem;margin:0 0 .8rem;}
-.review-summary p:last-child {margin-bottom:0;}
-.review-toolbar {position:sticky;top:var(--topbar-h);z-index:2;background:var(--bg);border-block:1px solid var(--line);padding:.5rem 0;}
-.review-toolbar .review-actions {margin:.4rem 0;flex-wrap:wrap;}
-.review-toolbar p {margin:.3rem 0;font-size:12px;}
-.review-inline {white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.8;padding:1rem 1.2rem;background:var(--bg-subtle);border:1px solid var(--line);border-radius:var(--radius);}
-.review-inline ins {background:var(--green-bg);color:var(--green);text-decoration:none;border-bottom:2px solid var(--green);}
-.review-inline del {background:var(--red-bg);color:var(--red);text-decoration:line-through;}
-.review-legend {font-size:12px;color:var(--muted);}.review-legend span {margin-right:1rem;}
-.review-change details {margin-top:.5rem;}.review-comment {border-top:1px solid var(--line);padding:1rem 0;overflow-wrap:anywhere;}
-.review-discussion textarea {min-height:6rem;margin:.5rem 0 0;}
-.review-discussion form {margin-top:1rem;}.review-discussion pre {white-space:pre-wrap;}
-.request {padding:.55rem .8rem;border:1px solid var(--line);border-radius:var(--radius);background:var(--bg-subtle);color:var(--fg-2);margin:.6rem 0;font-size:13px;overflow-wrap:anywhere;}
-.review-comment .request, #error, #comment-error {border:1px solid var(--red-line);border-radius:var(--radius);background:var(--red-bg);color:var(--red);}
-#error, #comment-error {padding:.55rem .8rem;margin:.6rem 0;font-size:13px;white-space:pre-wrap;overflow-wrap:anywhere;}
-#error:empty, #comment-error:empty, #thread-update:empty {display:none;}
+/* A proposal reads as a review, not a database record: one hero card, a floating decision dock,
+   then white cards for the task or the changed fields and the discussion. */
+.review-card { margin: 1rem 0; padding: 1.1rem 1.25rem; background: var(--panel); border: 1px solid var(--line);
+  border-radius: var(--radius-lg); box-shadow: var(--shadow); overflow-wrap: anywhere; }
+.review-card h2 { margin: 0; font-size: 15px; font-weight: 600; }
+.review-card-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: .5rem 1rem; margin-bottom: .85rem; }
+.eyebrow { margin: 0 0 .1rem; color: var(--muted); font-size: 12px; font-weight: 500; }
+.chip { display: inline-flex; align-items: center; gap: .35rem; min-height: 1.45rem; padding: 0 .6rem; border-radius: 999px;
+  background: var(--bg-muted); color: var(--fg-2); font-size: 12px; font-weight: 500; white-space: nowrap; max-width: 100%; }
+.chip code { background: none; border: 0; padding: 0; font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; }
+
+/* status as a tinted pill with a dot; the set is open-ended, so an unknown one still looks like a pill */
+.pill { display: inline-flex; align-items: center; gap: .4rem; height: 1.4rem; padding: 0 .6rem; border-radius: 999px;
+  background: var(--bg-muted); color: var(--fg-2); font-size: 12px; font-weight: 500; line-height: 1; white-space: nowrap; flex: none; }
+.pill::before { content: ""; width: .4rem; height: .4rem; border-radius: 50%; background: currentColor; opacity: .85; }
+.pill.s-pending, .pill.s-queued, .pill.s-starting, .pill.s-answering { color: var(--orange); background: var(--orange-bg); }
+.pill.s-applied, .pill.s-answered { color: var(--green); background: var(--green-bg); }
+.pill.s-rejected, .pill.s-failed, .pill.s-timed_out { color: var(--red); background: var(--red-bg); }
+.pill.s-stale { color: var(--link); background: color-mix(in srgb, var(--link) 12%, transparent); }
+.pill.s-withdrawn, .pill.s-expired, .pill.s-undone { color: var(--muted); background: var(--bg-muted); }
+
+/* hero: operation badge, eyebrow, title, summary and a wrapped strip of facts */
+.review-hero { display: grid; grid-template-columns: 2.75rem minmax(0, 1fr); gap: 1rem; align-items: start; padding: 1.25rem;
+  background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-lg); box-shadow: var(--shadow); }
+.review-hero-icon { display: grid; place-items: center; width: 2.75rem; height: 2.75rem; border-radius: 10px; flex: none;
+  font-size: 1.15rem; font-weight: 700; line-height: 1; color: var(--link); background: color-mix(in srgb, var(--link) 12%, transparent); }
+.review-hero-icon.op-create { color: var(--green); background: var(--green-bg); }
+.review-hero-icon.op-update { color: var(--orange); background: var(--orange-bg); }
+.review-hero-icon.op-delete { color: var(--red); background: var(--red-bg); }
+.review-hero-main { min-width: 0; }
+.review-hero-eyebrow { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .5rem; margin-bottom: .4rem; color: var(--muted); font-size: 12.5px; font-weight: 500; }
+.review-hero h1 { margin: 0; font-size: 1.3rem; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
+.review-summary { margin: .45rem 0 .9rem; color: var(--fg-2); font-size: 14px; line-height: 1.55; overflow-wrap: anywhere; max-width: 60rem; }
+.review-facts { display: flex; flex-wrap: wrap; gap: .35rem 1.35rem; margin: 0; padding-top: .8rem; border-top: 1px solid var(--line); font-size: 12.5px; }
+.review-facts > div { display: inline-flex; gap: .4rem; align-items: baseline; min-width: 0; }
+.review-facts dt { color: var(--muted); }
+.review-facts dd { margin: 0; color: var(--fg); font-weight: 500; overflow-wrap: anywhere; min-width: 0; }
+.review-facts code { font-size: 11.5px; }
+.review-notes { margin: .8rem 0 0; display: grid; gap: .4rem; }
+.review-notes p { margin: 0; }
+.review-notes .meta { font-size: 12.5px; }
+
+/* the decision dock floats under the top bar while the page scrolls */
+.decision-dock { position: sticky; top: calc(var(--topbar-h) + .6rem); z-index: 5; display: flex; flex-wrap: wrap; align-items: center;
+  gap: .5rem 1rem; min-height: 3.5rem; margin: .9rem 0 1.1rem; padding: .55rem .65rem .55rem 1.1rem; border: 1px solid var(--line-strong);
+  border-radius: var(--radius-lg); background: color-mix(in srgb, var(--panel) 92%, transparent); box-shadow: var(--shadow-md);
+  backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
+.decision-copy { display: flex; flex-direction: column; min-width: 10rem; flex: 1 1 14rem; }
+.decision-copy strong { font-size: 13.5px; font-weight: 600; }
+.decision-copy span { color: var(--muted); font-size: 12.5px; }
+.decision-controls { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; justify-content: flex-end; }
+.decision-controls .btn { height: 2.25rem; padding: 0 1rem; }
+.decision-dock #error { flex-basis: 100%; margin: 0; }
+
+/* the run's brief, and the parameters it runs with */
+.task-input { padding: 1rem 1.15rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-subtle); line-height: 1.6; }
+.task-input h1, .task-input h2, .task-input h3 { font-size: 14.5px; margin: 1rem 0 .35rem; }
+.task-input h1:first-child, .task-input h2:first-child, .task-input h3:first-child { margin-top: 0; }
+details.review-raw { margin-top: .6rem; }
+details.review-raw > summary, details.review-full > summary { cursor: pointer; color: var(--fg-2); font-size: 13px; font-weight: 500; user-select: none; }
+details.review-raw > summary:hover, details.review-full > summary:hover { color: var(--fg); }
+details.review-raw[open] > summary { margin-bottom: .5rem; }
+details.review-raw > pre.review-text { padding: .75rem .9rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-subtle);
+  font-family: var(--mono); font-size: 12px; max-height: 32rem; overflow: auto; }
+.review-text { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; margin: .3rem 0; }
+.dep-list { list-style: none; margin: .4rem 0 0; padding: 0; display: grid; gap: .4rem; }
+.dep-list li { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .6rem; padding: .55rem .75rem; border: 1px solid var(--line);
+  border-radius: var(--radius); background: var(--bg-subtle); font-size: 13px; }
+.dep-list li a { font-weight: 500; }
+.dep-label { margin: .9rem 0 0; color: var(--muted); font-size: 12.5px; font-weight: 500; }
+.dep-label:first-of-type { margin-top: 0; }
+
+/* changed fields: one card each, the inline diff first, the other views folded away */
+.review-legend { display: flex; flex-wrap: wrap; gap: .3rem 1rem; margin: 0; font-size: 12px; color: var(--muted); }
+.review-legend ins { background: var(--green-bg); color: var(--green); text-decoration: none; border-bottom: 2px solid var(--green); }
+.review-legend del { background: var(--red-bg); color: var(--red); }
+.change-card h3 { margin: 0 0 .6rem; font-size: 13.5px; font-weight: 600; }
+.change-tools { display: flex; flex-wrap: wrap; gap: 0 1.25rem; }
+.change-tools details[open] { flex-basis: 100%; }
+.review-inline { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.8; padding: .85rem 1rem; background: var(--bg-subtle);
+  border: 1px solid var(--line); border-radius: var(--radius); }
+.review-inline ins { background: var(--green-bg); color: var(--green); text-decoration: none; border-bottom: 2px solid var(--green); }
+.review-inline del { background: var(--red-bg); color: var(--red); text-decoration: line-through; }
+.review-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; }
+.review-pair > div { min-width: 0; padding: .75rem .9rem; background: var(--bg-subtle); border: 1px solid var(--line); border-radius: var(--radius); }
+.review-pair > div > strong, .review-pair > div > h2, .review-pair > div > h3:first-child { display: block; margin: 0 0 .35rem; color: var(--muted);
+  font-size: 12px; font-weight: 600; }
+.review-diff { padding: .5rem 0; border: 1px solid var(--line); border-radius: var(--radius); font-family: var(--mono); font-size: 12px; overflow-x: auto; }
+.review-diff > div { margin: 0; padding: 0 .75rem; }
+.review-diff .same { color: var(--muted); }
+.review-diff .added { background: var(--green-bg); color: var(--green); }
+.review-diff .removed { background: var(--red-bg); color: var(--red); }
+details.review-full { padding: .8rem 1.25rem; }
+details.review-full[open] > summary { margin-bottom: .75rem; }
+.review-step { border-top: 1px solid var(--line); margin-top: 1rem; padding-top: .6rem; } .review-step h4 { margin: .3rem 0; }
+
+/* questions and discussion */
+.review-discussion .review-card-head { margin-bottom: .25rem; }
+.review-discussion .review-card-head + .meta { margin: 0 0 .5rem; font-size: 12.5px; }
+.review-comment { display: grid; grid-template-columns: 2rem minmax(0, 1fr); gap: .75rem; padding: .9rem 0; border-top: 1px solid var(--line); }
+.comment-avatar { display: grid; place-items: center; width: 2rem; height: 2rem; border-radius: 50%; font-size: 11.5px; font-weight: 600;
+  color: var(--link); background: color-mix(in srgb, var(--link) 12%, transparent); }
+.review-comment.mine .comment-avatar { color: var(--fg-2); background: var(--bg-muted); }
+.comment-body { min-width: 0; }
+.comment-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: .15rem .5rem; margin: 0 0 .2rem; font-size: 13px; }
+.comment-head strong { font-weight: 600; }
+.comment-head .meta { font-size: 12px; }
+.comment-state { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .6rem; margin: .5rem 0 0; font-size: 12.5px; }
+.comment-body .request, .comment-body .btn { margin-top: .5rem; }
+.review-discussion pre { white-space: pre-wrap; }
+.composer { margin-top: .75rem; padding: .9rem 1rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-subtle); }
+.composer label { display: block; margin: 0 0 .4rem; font-size: 13px; font-weight: 600; }
+.composer textarea { width: 100%; min-height: 6rem; margin: 0; background: var(--panel); }
+.composer .form-actions { margin-top: .6rem; }
+.request { padding: .55rem .8rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-subtle); color: var(--fg-2);
+  margin: .6rem 0; font-size: 13px; overflow-wrap: anywhere; }
+.review-comment .request, #error, #comment-error { border: 1px solid var(--red-line); border-radius: var(--radius); background: var(--red-bg); color: var(--red); }
+#error, #comment-error { padding: .55rem .8rem; margin: .6rem 0; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+#error:empty, #comment-error:empty, #thread-update:empty { display: none; }
+
+/* the list: rows in one card, scannable, the whole row a link */
+.proposal-list { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-lg); box-shadow: var(--shadow); overflow: hidden; }
+.proposal-row { position: relative; display: grid; grid-template-columns: 2.25rem minmax(0, 1fr); gap: .85rem; padding: .9rem 1.1rem;
+  border-top: 1px solid var(--line); transition: background .1s; }
+.proposal-row:first-child { border-top: 0; }
+.proposal-row:hover { background: var(--bg-subtle); }
+.proposal-row.pending { box-shadow: inset 3px 0 0 var(--orange); }
+.proposal-row .review-hero-icon { width: 2.25rem; height: 2.25rem; border-radius: 8px; font-size: .95rem; }
+.proposal-row-main { min-width: 0; }
+.proposal-row h2 { margin: .15rem 0 .1rem; font-size: 14.5px; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
+.proposal-row h2 a { color: var(--fg); }
+.proposal-row h2 a::after { content: ""; position: absolute; inset: 0; }
+.proposal-row h2 a:hover { color: var(--link); text-decoration: none; }
+.proposal-row .review-hero-eyebrow { margin: 0; font-size: 12px; }
+.proposal-row-meta { display: flex; flex-wrap: wrap; gap: .15rem 1rem; margin: .25rem 0 0; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.proposal-row-meta a, .proposal-row .review-hero-eyebrow a { position: relative; z-index: 1; }
+
 .secret-box { margin: 1rem 0; padding: .9rem 1.1rem; border: 1px solid var(--orange-line); border-radius: var(--radius-lg); background: var(--panel); }
 .secret-box-head { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; margin-bottom: .65rem; }
 .secret-box-head h2 { margin: 0; font-size: .95rem; }
@@ -55,7 +159,24 @@
 .prefill-box label { display: block; margin: .6rem 0 .2rem; font-weight: 600; font-size: 13px; }
 .prefill-box input, .prefill-box textarea { width: 100%; }
 #prefill-error { color: var(--red); font-size: 13px; white-space: pre-wrap; } #prefill-error:empty { display: none; }
-@media(max-width:650px){.review-pair{grid-template-columns:minmax(0,1fr);}}
+@media (max-width: 40rem) {
+  .review-hero { grid-template-columns: 2.25rem minmax(0, 1fr); gap: .75rem; padding: 1rem; }
+  .review-hero-icon { width: 2.25rem; height: 2.25rem; border-radius: 9px; font-size: 1rem; }
+  .review-hero h1 { font-size: 1.1rem; }
+  .review-facts { flex-direction: column; gap: .3rem; }
+  .review-card { padding: .95rem 1rem; }
+  .decision-dock { top: calc(var(--topbar-h) + .35rem); padding: .45rem; gap: .45rem; }
+  .decision-copy { display: none; }
+  .decision-controls { flex: 1; display: grid; grid-template-columns: repeat(auto-fit, minmax(6.5rem, 1fr)); }
+  .decision-controls .btn { height: 2.75rem; padding: 0 .6rem; }
+  .review-pair { grid-template-columns: minmax(0, 1fr); }
+  .review-comment { grid-template-columns: 1.75rem minmax(0, 1fr); gap: .6rem; }
+  .comment-avatar { width: 1.75rem; height: 1.75rem; font-size: 10.5px; }
+  details.review-raw > summary, details.review-full > summary { padding: .45rem 0; }
+  .composer .btn { height: 2.75rem; }
+  .proposal-row { grid-template-columns: 1.9rem minmax(0, 1fr); gap: .65rem; padding: .85rem .9rem; }
+  .proposal-row .review-hero-icon { width: 1.9rem; height: 1.9rem; font-size: .85rem; }
+}
 </style></head><body>{{template "top" "/workflow-proposals"}}{{end}}
 
 {{define "workflow-state"}}{{if .}}<h3>{{.Name}} <span class="badge">v{{.Version}}</span></h3><p>{{.Description}}</p>
@@ -66,20 +187,23 @@
 {{else}}<p>No workflow yet.</p>{{end}}{{end}}
 
 {{define "proposal"}}{{template "proposal-head" "Review workflow proposal"}}<main class="container page mid" data-proposal-id="{{.ID}}">
-<div class="crumbs"><a href="/workflow-proposals">Proposals</a><span class="sep">/</span>Review</div><div class="page-head"><div><h1>Review {{.Target}}</h1></div></div>
-<div class="review-meta"><strong>{{.Status}} · {{.Operation}}</strong><span>{{.Target}}{{if .BaseVersion}} · based on v{{.BaseVersion}}{{else}} · new workflow{{end}}</span><span>Created {{at .Created "minute"}}</span>{{if not .Decided}}<span>Expires {{at .Expiry "minute"}}</span>{{end}}
-{{with .Decided}}<span>Decided {{at . "minute"}}</span>{{end}}{{with .Undone}}<span>Undone {{at . "minute"}}</span>{{end}}</div>
-<p class="meta">Proposed from {{.Proposer}}{{with .TokenCreated}} · MCP token created {{at . "minute"}}{{end}}{{with .ProposedBy}} · Agent: {{.}}{{end}}{{with .RunID}} · Run: {{.}}{{end}}</p>
-{{range .Reopens}}<p class="meta">Reopened {{at .Reopened "minute"}} by {{.Actor}} · Previous rejection {{at .Rejected "minute"}}. Returned to review; approval is still required.</p>{{end}}
-{{with .Reason}}<p class="request"><strong>Withdrawal reason:</strong> {{.}}</p>{{end}}{{with .ReplacesID}}<p>Replaces <a href="/workflow-proposals/{{.}}">an earlier proposal</a>, which was withdrawn.</p>{{end}}
-{{with .StartedRunID}}<p>Approved run: <a href="/workflow-runs/{{.}}">View workflow run</a></p>{{end}}
-{{if .ResultVersion}}<p><a href="/workflows/{{.WorkflowID}}/versions/{{.ResultVersion}}">View resulting workflow version v{{.ResultVersion}}</a>{{if .UndoState}} · Undo restored the prior workflow state.{{end}}</p>{{end}}
-{{if eq .Status "stale"}}<p class="request">The workflow changed after this was proposed. Read its latest state and propose again.</p>{{end}}
-<section class="review-summary"><h2>Summary</h2>{{if .Summary}}{{markdown .Summary}}{{else}}<p>Proposed {{.Operation}} to {{.Target}}:</p><ul>{{range .Changes}}<li>{{.Label}}</li>{{else}}<li>No editable fields changed.</li>{{end}}</ul>{{end}}</section>
-{{if or .Dependencies .Dependents}}<section class="review-summary" id="dependencies"><h2>Dependency graph</h2>
-{{if .Dependencies}}<p class="meta"><strong>Waits on</strong> (starts automatically once satisfied after approval):</p><ul>{{range .Dependencies}}<li><a href="{{.URL}}">{{or .Title .ShortID}}</a> <span class="badge">{{.Status}}</span> <span class="meta">{{.Kind}} {{.ShortID}} · {{.Condition}} · {{.State}}</span></li>{{end}}</ul>{{end}}
-{{if .Dependents}}<p class="meta"><strong>Depended on by:</strong></p><ul>{{range .Dependents}}<li><a href="{{.URL}}">{{or .Title .ShortID}}</a> <span class="badge">{{.Status}}</span> <span class="meta">{{.Kind}} {{.ShortID}} · {{.Condition}}</span></li>{{end}}</ul>{{end}}
-</section>{{end}}
+<div class="crumbs"><a href="/workflow-proposals">Proposals</a><span class="sep">/</span>Review</div>
+<section class="review-hero"><span class="review-hero-icon op-{{.Operation}}" aria-hidden="true">{{.OperationIcon}}</span><div class="review-hero-main">
+<div class="review-hero-eyebrow"><span class="pill s-{{.Status}}">{{.Status}}</span><span class="badge">{{.Operation}}</span><span>{{.Target}}{{if .BaseVersion}} · v{{.BaseVersion}}{{else}} · new workflow{{end}}</span></div>
+<h1>Review {{.Target}}</h1>
+<div class="review-summary md">{{if .Summary}}{{markdown .Summary}}{{else}}<p>Proposed {{.Operation}} to {{.Target}}:</p><ul>{{range .Changes}}<li>{{.Label}}</li>{{else}}<li>No editable fields changed.</li>{{end}}</ul>{{end}}</div>
+<dl class="review-facts"><div><dt>Created</dt><dd>{{at .Created "minute"}}</dd></div>{{if not .Decided}}<div><dt>Expires</dt><dd>{{at .Expiry "minute"}}</dd></div>{{end}}{{with .Decided}}<div><dt>Decided</dt><dd>{{at . "minute"}}</dd></div>{{end}}{{with .Undone}}<div><dt>Undone</dt><dd>{{at . "minute"}}</dd></div>{{end}}
+{{with .HostName}}<div><dt>Host</dt><dd>{{.}}</dd></div>{{end}}{{with .Repo}}<div><dt>Repository</dt><dd><code>{{.}}</code></dd></div>{{end}}
+<div><dt>Proposed from</dt><dd>{{.Proposer}}{{with .TokenCreated}} · MCP token created {{at . "minute"}}{{end}}{{with .ProposedBy}} · Agent: {{.}}{{end}}</dd></div>{{with .RunID}}<div><dt>From run</dt><dd><code>{{.}}</code></dd></div>{{end}}
+{{with .ReplacesID}}<div><dt>Replaces</dt><dd><a href="/workflow-proposals/{{.}}">an earlier proposal</a>, which was withdrawn</dd></div>{{end}}
+{{with .StartedRunID}}<div><dt>Approved run</dt><dd><a href="/workflow-runs/{{.}}">View workflow run</a></dd></div>{{end}}
+{{if .ResultVersion}}<div><dt>Result</dt><dd><a href="/workflows/{{.WorkflowID}}/versions/{{.ResultVersion}}">View resulting workflow version v{{.ResultVersion}}</a>{{if .UndoState}} · Undo restored the prior workflow state.{{end}}</dd></div>{{end}}</dl>
+{{if or .Reopens .Reason (eq .Status "stale")}}<div class="review-notes">{{range .Reopens}}<p class="meta">Reopened {{at .Reopened "minute"}} by {{.Actor}} · Previous rejection {{at .Rejected "minute"}}. Returned to review; approval is still required.</p>{{end}}
+{{with .Reason}}<p class="request"><strong>Withdrawal reason:</strong> {{.}}</p>{{end}}{{if eq .Status "stale"}}<p class="request">The workflow changed after this was proposed. Read its latest state and propose again.</p>{{end}}</div>{{end}}
+</div></section>
+<div class="decision-dock" id="decision">{{with .Decision}}<div class="decision-copy"><strong>{{.Title}}</strong><span>{{.Detail}}</span></div>{{end}}
+<div class="decision-controls review-actions">{{if .Pending}}<button class="btn primary" data-action="approve">{{if eq .Operation "run"}}Approve run{{else}}Approve change{{end}}</button><button class="btn" data-action="reject">Reject</button>{{end}}{{if .Reopenable}}<button class="btn" data-action="reopen">Reopen</button>{{end}}{{if .Applied}}<button class="btn" data-action="undo">Undo change</button>{{end}}<a class="btn" href="#discussion">Ask a question</a></div>
+<p id="error" class="decision-error" role="alert"></p></div>
 {{if and .Pending (eq .Operation "run")}}
 <section class="secret-box" id="launch-secrets-box" data-secrets-configured="{{.SecretsConfigured}}">
   <div class="secret-box-head">
@@ -118,28 +242,39 @@
   <div class="review-actions">{{if and .HasEdits (eq $.Operation "run")}}<button type="button" class="btn" data-prefill-apply="{{.ID}}">Apply edits</button>{{end}}<button type="button" class="btn ghost" data-dismiss-prefill="{{.ID}}">Dismiss</button></div>
   <p id="prefill-error" role="alert"></p>
 </section>{{end}}
-<div class="review-toolbar"><div class="review-actions">{{if .Pending}}<button class="btn primary" data-action="approve">{{if eq .Operation "run"}}Approve run{{else}}Approve change{{end}}</button><button class="btn" data-action="reject">Reject</button>{{end}}{{if .Reopenable}}<button class="btn" data-action="reopen">Reopen</button>{{end}}{{if .Applied}}<button class="btn" data-action="undo">Undo change</button>{{end}}<a class="btn" href="#discussion">Ask a question</a></div><p id="error" role="alert"></p><p class="meta">{{if eq .Operation "run"}}Approval starts one run with the full task below. No run starts before approval. Workflow changes require a fresh proposal. A started run cannot be undone here; use its run page to cancel it.{{else}}Approval applies the reviewed change. Undo restores the saved prior workflow state. Later workflow edits prevent approval or undo.{{end}}</p></div>
-{{if eq .Operation "run"}}<section class="review-change"><h2 class="section-title">Full task input</h2><p class="meta">Quoted task data for the proposed run of {{.Target}} · v{{.BaseVersion}}.</p><blockquote><pre class="review-text">{{.Input}}</pre></blockquote></section>
-<details class="review-full"><summary>Workflow to run</summary>{{template "workflow-state" .BeforeState}}</details>
-{{else}}<h2 class="section-title">Changed fields</h2><p class="meta">Review each change below. Unchanged fields and automatic version numbers are omitted. Setting the default workflow is not proposable.</p>
-<p class="review-legend"><span>+ Underlined: added</span><span>− Struck through: removed</span></p>
-{{range .Changes}}<section class="review-change"><h3>{{.Label}}</h3><div class="review-inline">{{inlineDiff .Before .After}}</div><details><summary>Compare before and after</summary><div class="review-pair"><div><strong>Before</strong><pre class="review-text">{{.Before}}</pre></div><div><strong>After</strong><pre class="review-text">{{.After}}</pre></div></div></details>
-<details><summary>Line diff</summary><div class="review-diff">{{range .Lines}}<div class="review-text {{.Kind}}">{{if eq .Kind "added"}}+ {{else if eq .Kind "removed"}}− {{else}}  {{end}}{{.Text}}</div>{{end}}</div></details></section>{{else}}<p>No editable fields changed.</p>{{end}}
-<details class="review-full"><summary>Complete workflow before and after</summary><div class="review-pair"><div><h2>Before</h2>{{template "workflow-state" .BeforeState}}</div><div><h2>After</h2>{{template "workflow-state" .AfterState}}</div></div></details>
-<details class="review-full"><summary>Raw JSON</summary><div class="review-pair"><div><h3>Before</h3><pre class="review-text">{{.RawBefore}}</pre></div><div><h3>After</h3><pre class="review-text">{{.RawAfter}}</pre></div></div></details>
+{{if or .Dependencies .Dependents}}<section class="review-card" id="dependencies"><div class="review-card-head"><div><p class="eyebrow">Order</p><h2>Dependency graph</h2></div></div>
+{{if .Dependencies}}<p class="dep-label">Waits on · starts automatically once satisfied after approval</p><ul class="dep-list">{{range .Dependencies}}<li><span class="pill s-{{.Status}}">{{.Status}}</span><a href="{{.URL}}">{{or .Title .ShortID}}</a><span class="chip">{{.Kind}} <code>{{.ShortID}}</code></span><span class="chip">{{.Condition}}</span><span class="chip">{{.State}}</span></li>{{end}}</ul>{{end}}
+{{if .Dependents}}<p class="dep-label">Depended on by</p><ul class="dep-list">{{range .Dependents}}<li><span class="pill s-{{.Status}}">{{.Status}}</span><a href="{{.URL}}">{{or .Title .ShortID}}</a><span class="chip">{{.Kind}} <code>{{.ShortID}}</code></span><span class="chip">{{.Condition}}</span></li>{{end}}</ul>{{end}}
+</section>{{end}}
+{{if eq .Operation "run"}}<section class="review-card" id="task"><div class="review-card-head"><div><p class="eyebrow">Task</p><h2>Full task input</h2></div><span class="chip">{{.Target}} · v{{.BaseVersion}}</span></div>
+<div class="task-input md">{{markdown .Input}}</div>
+<details class="review-raw"><summary>Plain text</summary><pre class="review-text">{{.Input}}</pre></details></section>
+<details class="review-card review-full"><summary>Workflow to run</summary>{{template "workflow-state" .BeforeState}}</details>
+{{else}}<section class="review-card" id="changes"><div class="review-card-head"><div><p class="eyebrow">Changes</p><h2>Changed fields</h2></div><span class="chip">{{len .Changes}} changed</span></div>
+<p class="meta">Review each change below. Unchanged fields and automatic version numbers are omitted. Setting the default workflow is not proposable.</p>
+<p class="review-legend"><span><ins>Underlined</ins> added</span><span><del>Struck through</del> removed</span></p></section>
+{{range .Changes}}<section class="review-card change-card"><h3>{{.Label}}</h3><div class="review-inline">{{inlineDiff .Before .After}}</div><div class="change-tools">
+<details class="review-raw"><summary>Compare before and after</summary><div class="review-pair"><div><strong>Before</strong><pre class="review-text">{{.Before}}</pre></div><div><strong>After</strong><pre class="review-text">{{.After}}</pre></div></div></details>
+<details class="review-raw"><summary>Line diff</summary><div class="review-diff">{{range .Lines}}<div class="review-text {{.Kind}}">{{if eq .Kind "added"}}+ {{else if eq .Kind "removed"}}− {{else}}  {{end}}{{.Text}}</div>{{end}}</div></details></div></section>{{else}}<p class="empty-state">No editable fields changed.</p>{{end}}
+<details class="review-card review-full"><summary>Complete workflow before and after</summary><div class="review-pair"><div><h2>Before</h2>{{template "workflow-state" .BeforeState}}</div><div><h2>After</h2>{{template "workflow-state" .AfterState}}</div></div></details>
+<details class="review-card review-full"><summary>Raw JSON</summary><div class="review-pair"><div><h3>Before</h3><pre class="review-text">{{.RawBefore}}</pre></div><div><h3>After</h3><pre class="review-text">{{.RawAfter}}</pre></div></div></details>
 {{end}}
-<section class="review-discussion" id="discussion"><h2>Questions &amp; discussion</h2><p class="meta">Posting a question starts an agent in a cataloged desk checkout to answer it. Online hosts with desk are preferred, then the workflow's host. One answer can be in progress at a time per proposal. Replies appear automatically. Discussion never applies the proposal.</p>
-<div id="proposal-thread" data-pending="{{.HasPendingAnswers}}" aria-live="polite">{{range .Comments}}<article class="review-comment"><p class="meta"><strong>{{if eq .Author "reviewer"}}You{{else}}Agent · {{.Author}}{{end}}</strong> · {{at .Created "minute"}}</p>{{markdown .Text}}
-{{if .State}}<p class="meta"><span class="badge">{{.State}}</span> · {{.AnswerHost}}{{with .AnswerAgent}} · Agent: {{.}}{{end}}</p>{{end}}
+<section class="review-card review-discussion" id="discussion"><div class="review-card-head"><div><p class="eyebrow">Discussion</p><h2>Questions &amp; discussion</h2></div></div><p class="meta">Each question starts an agent in a desk checkout (an online host with desk, else the workflow's host), one answer at a time. Replies appear automatically. Discussion never applies the proposal.</p>
+<div id="proposal-thread" data-pending="{{.HasPendingAnswers}}" aria-live="polite">{{range .Comments}}<article class="review-comment{{if eq .Author "reviewer"}} mine{{end}}"><span class="comment-avatar" aria-hidden="true">{{if eq .Author "reviewer"}}You{{else}}AI{{end}}</span><div class="comment-body">
+<p class="comment-head"><strong>{{if eq .Author "reviewer"}}You{{else}}Agent · {{.Author}}{{end}}</strong><span class="meta">{{at .Created "minute"}}</span></p><div class="md">{{markdown .Text}}</div>
+{{if .State}}<p class="comment-state"><span class="pill s-{{.State}}">{{.State}}</span><span class="meta">{{.AnswerHost}}{{with .AnswerAgent}} · Agent: {{.}}{{end}}</span></p>{{end}}
 {{if eq .AnswerLocation "desk"}}<p class="meta">Answer location: desk repository (read-only).</p>{{else if eq .AnswerLocation "home_fallback"}}<p class="request">No desk repository was found in enrolled host catalogs. Using the host's home directory for this answer.</p>{{end}}
 {{if .AnswerPending}}{{if not .AnswerOnline}}<p class="meta">Host offline.{{if eq .State "queued"}} Waiting for it to reconnect before the agent can start.{{end}}</p>{{end}}{{end}}
-{{with .AnswerError}}<p class="request">{{.}}</p>{{end}}{{if .Retryable}}<button type="button" class="btn" data-retry-answer="{{.ID}}">Retry answer</button>{{end}}</article>{{else}}<p class="meta">No questions yet.</p>{{end}}</div><p id="thread-update" class="meta" role="status"></p>
-<form id="proposal-comment"{{if .Dictation}} data-dictation="{{.Dictation}}"{{end}}><label for="comment-text">Ask a question</label><textarea id="comment-text" required maxlength="20000" placeholder="What should I know before approving?"></textarea><div class="form-actions"><button class="btn primary" type="submit">Ask question</button>{{if .Dictation}}{{template "dictationbutton"}}{{end}}</div><p id="comment-error" role="alert"></p></form></section></main>
+{{with .AnswerError}}<p class="request">{{.}}</p>{{end}}{{if .Retryable}}<button type="button" class="btn" data-retry-answer="{{.ID}}">Retry answer</button>{{end}}</div></article>{{else}}<p class="meta">No questions yet.</p>{{end}}</div><p id="thread-update" class="meta" role="status"></p>
+<form id="proposal-comment" class="composer"{{if .Dictation}} data-dictation="{{.Dictation}}"{{end}}><label for="comment-text">Ask a question</label><textarea id="comment-text" required maxlength="20000" placeholder="What should I know before approving?"></textarea><div class="form-actions"><button class="btn primary" type="submit">Ask question</button>{{if .Dictation}}{{template "dictationbutton"}}{{end}}</div><p id="comment-error" role="alert"></p></form></section></main>
 {{if .Dictation}}<script src="/dictation.js" defer></script>{{end}}<script src="/proposals.js" defer></script></body></html>{{end}}
 
 {{define "proposals"}}{{template "proposal-head" "Workflow proposals"}}<main class="container page mid"><div class="page-head"><div><h1>Workflow proposals</h1><p class="sub">Pending proposals appear first. Each link opens a review; no change is applied by opening it.</p></div></div>
-{{range .}}<article class="proposal-item {{if .Pending}}pending{{end}}"><h2><a href="/workflow-proposals/{{.ID}}">{{.Headline}}</a></h2><p>{{.Status}} · {{.Operation}} · {{.Target}}{{if .BaseVersion}} · v{{.BaseVersion}}{{else}} · new workflow{{end}}{{with .StartedRunID}} → <a href="/workflow-runs/{{.}}">Run</a>{{end}}{{if .ResultVersion}} → <a href="/workflows/{{.WorkflowID}}/versions/{{.ResultVersion}}">v{{.ResultVersion}}</a>{{end}}</p>
-{{if or .Dependencies .Dependents}}<p class="meta">{{if .Dependencies}}Waits on: {{range $i, $d := .Dependencies}}{{if $i}}, {{end}}<a href="{{$d.URL}}">{{or $d.Title $d.ShortID}}</a> ({{$d.Status}}){{end}}{{end}}{{if and .Dependencies .Dependents}} · {{end}}{{if .Dependents}}Blocks: {{range $i, $d := .Dependents}}{{if $i}}, {{end}}<a href="{{$d.URL}}">{{or $d.Title $d.ShortID}}</a> ({{$d.Status}}){{end}}{{end}}</p>{{end}}
-<div class="review-meta"><span>Created {{at .Created "minute"}}</span>{{if not .Decided}}<span>Expires {{at .Expiry "minute"}}</span>{{else}}<span>Decided {{at .Decided "minute"}}</span>{{end}}{{with .Undone}}<span>Undone {{at . "minute"}}</span>{{end}}<span>{{.Proposer}}{{with .TokenCreated}} · MCP token created {{at . "minute"}}{{end}}{{with .ProposedBy}} · {{.}}{{end}}{{with .RunID}} · {{.}}{{end}}</span></div></article>{{else}}<p class="empty-state">No proposals yet.</p>{{end}}</main></body></html>{{end}}
+{{if .}}<div class="proposal-list">{{range .}}<article class="proposal-row{{if .Pending}} pending{{end}}"><span class="review-hero-icon op-{{.Operation}}" aria-hidden="true">{{.OperationIcon}}</span><div class="proposal-row-main">
+<div class="review-hero-eyebrow"><span class="pill s-{{.Status}}">{{.Status}}</span><span class="badge">{{.Operation}}</span><span>{{.Target}}{{if .BaseVersion}} · v{{.BaseVersion}}{{else}} · new workflow{{end}}{{with .StartedRunID}} → <a href="/workflow-runs/{{.}}">Run</a>{{end}}{{if .ResultVersion}} → <a href="/workflows/{{.WorkflowID}}/versions/{{.ResultVersion}}">v{{.ResultVersion}}</a>{{end}}</span></div>
+<h2><a href="/workflow-proposals/{{.ID}}">{{.Headline}}</a></h2>
+<p class="proposal-row-meta"><span>Created {{at .Created "minute"}}</span>{{if not .Decided}}<span>Expires {{at .Expiry "minute"}}</span>{{else}}<span>Decided {{at .Decided "minute"}}</span>{{end}}{{with .Undone}}<span>Undone {{at . "minute"}}</span>{{end}}<span>{{.Proposer}}{{with .TokenCreated}} · MCP token created {{at . "minute"}}{{end}}{{with .ProposedBy}} · {{.}}{{end}}{{with .RunID}} · {{.}}{{end}}</span></p>
+{{if or .Dependencies .Dependents}}<p class="proposal-row-meta">{{if .Dependencies}}<span>Waits on: {{range $i, $d := .Dependencies}}{{if $i}}, {{end}}<a href="{{$d.URL}}">{{or $d.Title $d.ShortID}}</a> ({{$d.Status}}){{end}}</span>{{end}}{{if .Dependents}}<span>Blocks: {{range $i, $d := .Dependents}}{{if $i}}, {{end}}<a href="{{$d.URL}}">{{or $d.Title $d.ShortID}}</a> ({{$d.Status}}){{end}}</span>{{end}}</p>{{end}}
+</div></article>{{end}}</div>{{else}}<p class="empty-state">No proposals yet.</p>{{end}}</main></body></html>{{end}}
 
 {{define "workflow-version"}}{{template "proposal-head" "Workflow version"}}<main class="container page mid"><div class="crumbs"><a href="/workflows">Workflows</a><span class="sep">/</span><a href="/workflow-proposals">Proposals</a><span class="sep">/</span>v{{.Version}}</div><div class="page-head"><div><h1>Saved workflow definition · v{{.Version}}</h1></div></div>{{template "workflow-state" .}}</main></body></html>{{end}}

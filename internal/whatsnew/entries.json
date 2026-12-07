@@ -1,5 +1,13 @@
 [
   {
+    "id": "workflow-proposal-review-redesign",
+    "released": "2026-12-07",
+    "title": "A clearer proposal review page",
+    "summary": "Proposals (and each proposal's review page) are redesigned. A review opens with one card: a run or edit badge, a coloured status pill, the summary, and when it was made, where it runs and who proposed it. Approve, Reject and Ask a question sit in a bar that stays in view as you scroll. A run's task shows as formatted text, with the plain text one click away; each changed field of a workflow edit gets its own card.",
+    "media": "workflow-proposal-review-redesign.png",
+    "mediaAlt": "A local review page with throwaway data for a pending run of Ship a feature: a card with a play badge, a pending pill, the title Review Ship a feature and its summary, then a bar reading Ready to approve with Approve run, Reject and Ask a question, the task's Goal, Requirements and Out of scope as formatted text, and a discussion with a question and an agent's answer."
+  },
+  {
     "id": "mcp-workflow-steering-prefill",
     "released": "2026-12-07",
     "title": "MCP clients can steer runs and prefill your reviews",
