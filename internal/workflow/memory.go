@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"errors"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -53,26 +54,28 @@ func repositoryMemory(ctx context.Context, tx pgx.Tx, account int64, host, workf
 		// own estimate again then.
 		return memoryEstimate{finderMemory, sourceFinder}, nil
 	}
-	var est memoryEstimate
-	err := tx.QueryRow(ctx, `SELECT estimated_memory_bytes, source FROM (
-		SELECT 1 AS rank, 0::bigint AS runs, estimated_memory_bytes, $6::text AS source FROM workflow_memory_estimate
-			WHERE account_id=$1 AND host=$2 AND workflow_id::text=$5 AND repo=$3
-		UNION ALL SELECT 2, 0, estimated_memory_bytes, $6::text FROM workflow_memory_estimate_history
-			WHERE account_id=$1 AND host=$2 AND workflow_id::text=$5 AND repo=$3
-		UNION ALL SELECT 3, observed_runs, estimated_memory_bytes, 'from ' || host || ' history' FROM workflow_memory_estimate
-			WHERE account_id=$1 AND host<>$2 AND workflow_id::text=$5 AND $3<>'' AND `+repositoryKey("repo")+`=`+repositoryKey("$3")+`
-		UNION ALL SELECT 4, observed_runs, estimated_memory_bytes, 'from ' || host || ' history' FROM workflow_memory_estimate_history
-			WHERE account_id=$1 AND host<>$2 AND workflow_id::text=$5 AND $3<>'' AND `+repositoryKey("repo")+`=`+repositoryKey("$3")+`
-		UNION ALL SELECT 5, 0, estimated_memory_bytes, $7::text FROM workflow_memory_estimate
-			WHERE account_id=$1 AND host=$2 AND workflow_id::text=$5 AND repo IS NULL
-		UNION ALL SELECT 6, 0, estimated_memory_bytes, $7::text FROM workflow_memory_estimate_history
-			WHERE account_id=$1 AND host=$2 AND workflow_id::text=$5 AND repo IS NULL
-		UNION ALL SELECT 7, 0, estimated_memory_bytes, $8::text FROM workflow_memory_estimate
-			WHERE account_id=$1 AND host=$2 AND workflow_id IS NULL AND repo=$3
-		UNION ALL SELECT 8, 0, estimated_memory_bytes, $8::text FROM workflow_memory_estimate_history
-			WHERE account_id=$1 AND host=$2 AND workflow_id IS NULL AND repo=$3
-		UNION ALL SELECT 9, 0, $4::bigint, $9::text
-	) e ORDER BY rank, runs DESC, estimated_memory_bytes DESC, source LIMIT 1`,
-		account, host, repo, defaultMemory, workflowID, sourceHost, sourceWorkflow, sourceRepository, sourceDefault).Scan(&est.Bytes, &est.Source)
-	return est, err
+	// Each source in order, stopping at the first with an estimate: the later ones (another host's,
+	// the workflow's other repositories) read the most history, and most runs never need them.
+	sameRepo := repositoryKey("e.repo") + "=" + repositoryKey("p.repo")
+	for _, q := range []struct{ from, where, source, order string }{
+		{"workflow_memory_estimate", "e.host=p.host AND e.workflow_id::text=p.workflow AND e.repo=p.repo", sourceHost, ""},
+		{"workflow_memory_estimate_history", "e.host=p.host AND e.workflow_id::text=p.workflow AND e.repo=p.repo", sourceHost, ""},
+		{"workflow_memory_estimate", "e.host<>p.host AND e.workflow_id::text=p.workflow AND p.repo<>'' AND " + sameRepo, "", "e.observed_runs DESC, "},
+		{"workflow_memory_estimate_history", "e.host<>p.host AND e.workflow_id::text=p.workflow AND p.repo<>'' AND " + sameRepo, "", "e.observed_runs DESC, "},
+		{"workflow_memory_estimate", "e.host=p.host AND e.workflow_id::text=p.workflow AND e.repo IS NULL", sourceWorkflow, ""},
+		{"workflow_memory_estimate_history", "e.host=p.host AND e.workflow_id::text=p.workflow AND e.repo IS NULL", sourceWorkflow, ""},
+		{"workflow_memory_estimate", "e.host=p.host AND e.workflow_id IS NULL AND e.repo=p.repo", sourceRepository, ""},
+		{"workflow_memory_estimate_history", "e.host=p.host AND e.workflow_id IS NULL AND e.repo=p.repo", sourceRepository, ""},
+	} {
+		var est memoryEstimate // q.source, or "from <another host> history"
+		err := tx.QueryRow(ctx, `WITH p AS (SELECT $1::bigint AS account, $2::text AS host, $3::text AS workflow, $4::text AS repo, $5::text AS source)
+			SELECT e.estimated_memory_bytes, coalesce(nullif(p.source, ''), 'from ' || e.host || ' history') AS source
+			FROM p, `+q.from+` e WHERE e.account_id=p.account AND `+q.where+`
+			ORDER BY `+q.order+`e.estimated_memory_bytes DESC, source LIMIT 1`,
+			account, host, workflowID, repo, q.source).Scan(&est.Bytes, &est.Source)
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return est, err
+		}
+	}
+	return memoryEstimate{defaultMemory, sourceDefault}, nil
 }
