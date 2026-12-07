@@ -266,18 +266,12 @@ func mcpTools() []mcpTool {
 		}
 		return mcpTool{Name: name, Description: desc, InputSchema: schema, Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}}
 	}
-	tools := append([]mcpTool{
+	return append([]mcpTool{
 		tool("readme", "Start here: Intelligence SQL guide, relation map, example queries for runs, events, agents and transcripts, and reviewed workflow proposals. All app state reads use query; proposals require browser approval to apply.", map[string]any{}),
 		tool("schema_overview", "Find public tables and views with descriptions. Call describe_table for exact columns before writing SQL. Returns columns, rows, rowCount and truncated.", map[string]any{}),
 		tool("describe_table", "Describe exact columns of one public table or view (unqualified name).", map[string]any{"table": str("Public relation name")}, "table"),
 		tool("query", "Run one read-only SQL query as this account. Default 1000, maximum 10000 rows; 5-second default timeout. No writes or multiple statements.", map[string]any{"query": str("SQL; discover schema and columns first")}, "query"),
 	}, append(proposalMCPTools(), workflowMCPTools()...)...)
-	for i := range tools {
-		if tools[i].Name == "propose_mutation" || tools[i].Name == "workflow_prefill" {
-			tools[i].Meta = mcpUIToolMeta()
-		}
-	}
-	return tools
 }
 
 func mcpQuery(name string, raw json.RawMessage) (string, []any, int, error) {

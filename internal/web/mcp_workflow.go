@@ -43,7 +43,7 @@ func workflowMCPTools() []mcpTool {
 				"host":      str("Pending run proposal: suggested host, one of the account's hosts, or auto", 100),
 				"recommend": map[string]any{"type": "string", "enum": []string{"approve", "deny", "send_back", "answer"}, "description": "Pending proposal: approve or deny. Waiting ask: approve, send_back, answer or deny"},
 				"note":      str("Why, for the human", 2000),
-			}}, write, nil},
+			}}, write, mcpUIToolMeta()},
 	}
 }
 
