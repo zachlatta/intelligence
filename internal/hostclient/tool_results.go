@@ -12,7 +12,7 @@ import (
 // Claude Code saves a tool result too large for the conversation under
 // <config dir>/projects/<project slug>/<session id>/tool-results/ and tells the agent to read it
 // there. That read can still raise a prompt in bypassPermissions (a piped shell command does), and
-// an unattended agent's prompts are denied, so the agent lost its own output. OwnToolResultRead
+// an unattended agent's prompts are denied, so the agent lost its own output. ownToolResultRead
 // recognises exactly that read; the permission watchdog allows it and denies everything else.
 
 var (
@@ -40,11 +40,11 @@ func ownToolResultsDir(claudeDir string, a paseo.Agent) string {
 	return filepath.Join(claudeDir, "projects", slug, session, "tool-results")
 }
 
-// OwnToolResultRead reports whether request only reads files in agent a's own tool-results
+// ownToolResultRead reports whether request only reads files in agent a's own tool-results
 // directory under claudeDir: a Read of one of them, or a shell command of read-only filters
 // (toolResultShellReads) whose files are all there. Paths must be absolute, exist, and stay inside
 // the directory once links are resolved.
-func OwnToolResultRead(claudeDir string, a paseo.Agent, request paseo.Permission) bool {
+func ownToolResultRead(claudeDir string, a paseo.Agent, request paseo.Permission) bool {
 	if a.Provider != "claude" {
 		return false
 	}

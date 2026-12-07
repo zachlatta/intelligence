@@ -37,13 +37,14 @@ type PermissionResolution struct {
 	At           time.Time     `json:"at"`
 }
 
-// PermissionSync keeps one audit row per prompt. Failed denials and uploads
-// back off independently, doubling from one second to five minutes.
+// PermissionSync keeps one audit row per denied prompt; a read of the agent's own tool output
+// (ownToolResultRead) is allowed and not audited. Failed denials and uploads back off
+// independently, doubling from one second to five minutes.
 type PermissionSync struct {
 	Send func(context.Context, PermissionResolution) error
 	Deny func(context.Context, string, string) error
 	// Allow answers a prompt with allow: only an unattended agent's read of its own persisted
-	// tool output (OwnToolResultRead).
+	// tool output (ownToolResultRead).
 	Allow func(context.Context, string, string) error
 	// ClaudeDir is the Claude Code configuration directory agents on this host use (~/.claude).
 	ClaudeDir string
@@ -151,7 +152,7 @@ func (s *PermissionSync) Sync(ctx context.Context, agents []paseo.Agent) error {
 			if mode := paseo.UnattendedMode(a.Provider); mode == "" || a.CurrentModeID != mode {
 				continue
 			}
-			if s.prompts[key] == nil && s.Allow != nil && OwnToolResultRead(s.ClaudeDir, a, request) {
+			if s.prompts[key] == nil && s.Allow != nil && ownToolResultRead(s.ClaudeDir, a, request) {
 				// its own persisted tool output: allowed once, never audited as a denial
 				if !s.granted[key] {
 					if err := s.Allow(ctx, a.ID, request.ID); err != nil {
