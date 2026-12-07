@@ -615,6 +615,23 @@ func TestWorkflowPromptsDenyRemovalAndPreserveScratch(t *testing.T) {
 	}
 }
 
+// Monitor, ScheduleWakeup and CronCreate never wake an idle Paseo agent, and the host denies them
+// in workflow worktrees: every prompt says so and says how to wait instead, in the denial's words.
+func TestWorkflowPromptsSayToWaitInTheForeground(t *testing.T) {
+	t.Parallel()
+	p := []string{mustOrchestratorPrompt(t, "task", Starting, Vars{Run: "r"})}
+	for i := range Starting.Steps {
+		p = append(p, mustStepMessage(t, Starting, i, Vars{Run: "r"}))
+	}
+	for i, prompt := range p {
+		for _, want := range []string{hostclient.WakeupRule, "Monitor", "ScheduleWakeup", "CronCreate", "wait in the foreground with one bounded loop"} {
+			if !strings.Contains(prompt, want) {
+				t.Errorf("prompt %d misses %q", i, want)
+			}
+		}
+	}
+}
+
 func TestUnattendedModeGuidanceIsNotDuplicated(t *testing.T) {
 	t.Parallel()
 	p := mustOrchestratorPrompt(t, "task", Starting, Vars{Run: "r"})

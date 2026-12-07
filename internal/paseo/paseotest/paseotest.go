@@ -341,7 +341,8 @@ func (f *Daemon) answer(c *websocket.Conn, msg map[string]any) {
 		f.write(c, session("workspace.recovery.restore.response", map[string]any{"requestId": id, "accepted": true}))
 	case "agent_permission_response":
 		response, _ := msg["response"].(map[string]any)
-		if id == "" || msg["agentId"] == "" || response["behavior"] != "deny" || response["message"] == "" {
+		deny, allow := response["behavior"] == "deny" && response["message"] != "", response["behavior"] == "allow"
+		if id == "" || msg["agentId"] == "" || !deny && !allow {
 			f.write(c, session("rpc_error", map[string]any{"requestId": id, "error": "invalid permission response"}))
 			return
 		}

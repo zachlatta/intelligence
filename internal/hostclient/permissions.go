@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/paseo"
@@ -38,14 +40,20 @@ type PermissionResolution struct {
 // PermissionSync keeps one audit row per prompt. Failed denials and uploads
 // back off independently, doubling from one second to five minutes.
 type PermissionSync struct {
-	Send      func(context.Context, PermissionResolution) error
-	Deny      func(context.Context, string, string) error
+	Send func(context.Context, PermissionResolution) error
+	Deny func(context.Context, string, string) error
+	// Allow answers a prompt with allow: only an unattended agent's read of its own persisted
+	// tool output (OwnToolResultRead).
+	Allow func(context.Context, string, string) error
+	// ClaudeDir is the Claude Code configuration directory agents on this host use (~/.claude).
+	ClaudeDir string
 	Now       func() time.Time
 	Load      func(context.Context) ([]PermissionResolution, error)
 	loaded    bool
 	nextLoad  time.Time
 	loadDelay time.Duration
 	prompts   map[string]*permissionPrompt
+	granted   map[string]bool // prompts Allow answered, until they leave
 }
 
 type permissionPrompt struct {
@@ -92,6 +100,9 @@ func (s *PermissionSync) restore(ctx context.Context) error {
 	if s.prompts == nil {
 		s.prompts = map[string]*permissionPrompt{}
 	}
+	if s.granted == nil {
+		s.granted = map[string]bool{}
+	}
 	if s.loaded || s.Load == nil {
 		return nil
 	}
@@ -126,6 +137,7 @@ func (s *PermissionSync) Sync(ctx context.Context, agents []paseo.Agent) error {
 	now := s.Now()
 	live := map[string]bool{}
 	allowed := map[string]bool{}
+	var grantErrs []error
 	for _, a := range agents {
 		if !a.ArchivedAt.IsZero() {
 			continue
@@ -139,6 +151,17 @@ func (s *PermissionSync) Sync(ctx context.Context, agents []paseo.Agent) error {
 			if mode := paseo.UnattendedMode(a.Provider); mode == "" || a.CurrentModeID != mode {
 				continue
 			}
+			if s.prompts[key] == nil && s.Allow != nil && OwnToolResultRead(s.ClaudeDir, a, request) {
+				// its own persisted tool output: allowed once, never audited as a denial
+				if !s.granted[key] {
+					if err := s.Allow(ctx, a.ID, request.ID); err != nil {
+						grantErrs = append(grantErrs, fmt.Errorf("allowing agent %s its own tool output: %w", a.ID, err))
+					} else {
+						s.granted[key] = true
+					}
+				}
+				continue
+			}
 			allowed[key] = true
 			if s.prompts[key] == nil {
 				s.prompts[key] = &permissionPrompt{dirty: true, record: PermissionResolution{
@@ -147,7 +170,12 @@ func (s *PermissionSync) Sync(ctx context.Context, agents []paseo.Agent) error {
 			}
 		}
 	}
-	var errs []error
+	for key := range s.granted {
+		if !live[key] {
+			delete(s.granted, key)
+		}
+	}
+	errs := grantErrs
 	for key, p := range s.prompts {
 		if err := s.upload(ctx, p, now); err != nil {
 			errs = append(errs, err)
@@ -210,15 +238,30 @@ func (s *PermissionSync) Sync(ctx context.Context, agents []paseo.Agent) error {
 }
 
 func (b *Client) watchPermissions(ctx context.Context) {
-	s := PermissionSync{Load: b.Link.PermissionRecords, Send: b.Link.Permission, Deny: func(ctx context.Context, agent, id string) error {
+	daemon := func() (*paseo.Client, error) {
 		b.Watcher.mu.Lock()
 		c := b.Watcher.client
 		b.Watcher.mu.Unlock()
 		if c == nil {
-			return errNoDaemon
+			return nil, errNoDaemon
 		}
-		return c.DenyPermission(ctx, agent, id, permissionRewrite)
-	}}
+		return c, nil
+	}
+	s := PermissionSync{Load: b.Link.PermissionRecords, Send: b.Link.Permission, ClaudeDir: claudeConfigDir(),
+		Deny: func(ctx context.Context, agent, id string) error {
+			c, err := daemon()
+			if err != nil {
+				return err
+			}
+			return c.DenyPermission(ctx, agent, id, permissionRewrite)
+		},
+		Allow: func(ctx context.Context, agent, id string) error {
+			c, err := daemon()
+			if err != nil {
+				return err
+			}
+			return c.AllowPermission(ctx, agent, id)
+		}}
 	tick := time.NewTicker(b.PermissionEvery)
 	defer tick.Stop()
 	last := ""
@@ -266,4 +309,17 @@ func (b *Client) watchPermissions(ctx context.Context) {
 		}
 		last = fmt.Sprint(err)
 	}
+}
+
+// claudeConfigDir is the Claude Code configuration directory of this host's agents: the host's
+// CLAUDE_CONFIG_DIR, else ~/.claude, or "" when neither is known.
+func claudeConfigDir() string {
+	if d := os.Getenv("CLAUDE_CONFIG_DIR"); filepath.IsAbs(d) {
+		return filepath.Clean(d)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".claude")
 }

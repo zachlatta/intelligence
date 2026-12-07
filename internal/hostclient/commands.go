@@ -561,6 +561,10 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 			if herr := w.installWorktreeHooks(ctx, ws.Directory, a.Agent.Labels["intelligence.run"]); herr != nil {
 				log.Printf("workspace %s: commit hooks not installed: %v", ws.ID, herr)
 			}
+			// and before any Claude agent there can call a wake-up tool that never wakes it
+			if serr := installAgentSettings(ws.Directory); serr != nil {
+				log.Printf("workspace %s: agent settings not installed: %v", ws.ID, serr)
+			}
 		}
 		if err != nil || a.Agent == nil {
 			return CommandResult{WorkspaceID: ws.ID, WorktreeBaseFallback: fallback}, err

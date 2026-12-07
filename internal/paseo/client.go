@@ -59,10 +59,27 @@ type Provider struct {
 	Error     string `json:"error"`
 }
 
-// Permission is the identity of a pending prompt; tool input is deliberately omitted.
+// Permission is the identity of a pending prompt. Of the tool's input it reads only what the host
+// needs to recognise a read of the agent's own persisted tool output (PermissionInput); the rest,
+// which can hold credentials, is never decoded, and none of it leaves the host.
 type Permission struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID    string          `json:"id"`
+	Name  string          `json:"name"`
+	Input PermissionInput `json:"input"`
+}
+
+// PermissionInput is the part of a prompt's tool input the host reads: a Read's file and a Bash
+// command.
+type PermissionInput struct {
+	FilePath string `json:"file_path"`
+	Command  string `json:"command"`
+}
+
+// Persistence is the part of an agent's persistence handle Intelligence reads: the provider's
+// session id (Claude's names its ~/.claude/projects/<project>/<session> directory). Its metadata,
+// which can hold credentials, is never decoded.
+type Persistence struct {
+	SessionID string `json:"sessionId"`
 }
 
 type Agent struct {
@@ -85,6 +102,7 @@ type Agent struct {
 	RequiresAttention  bool                   `json:"requiresAttention"`
 	AttentionReason    string                 `json:"attentionReason"`
 	Labels             map[string]string      `json:"labels"`
+	Persistence        Persistence            `json:"persistence"`
 }
 
 // ModelName is the model the agent runs: what its runtime reports, else what it was started with.
@@ -103,6 +121,9 @@ func (a Agent) Thinking() string {
 }
 
 func (a Agent) ParentAgentID() string { return a.Labels["paseo.parent-agent-id"] }
+
+// SessionID is the provider's session id for the agent, or "" before it has one.
+func (a Agent) SessionID() string { return a.Persistence.SessionID }
 
 // Workspace is the part of a workspace descriptor Intelligence reads. A workspace is a directory, a
 // local checkout or a git worktree that agents run in.

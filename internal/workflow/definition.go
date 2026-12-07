@@ -634,7 +634,7 @@ const ModelQuotaWaitRule = "Model quota waits: if the model suggester returns \"
 
 // UnattendedShellRule is included for saved workflows too, not only Starting.
 const UnattendedShellRule = "Agents run unattended. Pass this shell guidance to each sub-agent. " +
-	"Even bypass mode can ask for permission on shell safety checks. Intelligence denies those prompts and asks for a safer approach. Use Write/Edit tools for prompt files and other multiline content instead of shell heredocs; split compound commands and use git -C instead of cd && git. " + hostclient.RemovalRule + " Do not retry the same blocked command. A denial does not authorize broader actions. If blocked, report why."
+	"Even bypass mode can ask for permission on shell safety checks. Intelligence denies those prompts and asks for a safer approach. Use Write/Edit tools for prompt files and other multiline content instead of shell heredocs; split compound commands and use git -C instead of cd && git. " + hostclient.RemovalRule + " Do not retry the same blocked command. A denial does not authorize broader actions. If blocked, report why. " + hostclient.WakeupRule
 
 // RunAnswerRule applies to saved workflows too, including code and service tasks.
 const RunAnswerRule = "Record every answer sent to the requester, including requesters other than Zach, with intelligence workflow answer --run {{run}} --channel email --message-id <sent message id> [--thread-id <thread id>] [--sent-at <date>] [--checked]. " +

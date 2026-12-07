@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -338,5 +340,145 @@ func TestPermissionRestoreKeepsConfirmedDenialAndOriginalAge(t *testing.T) {
 	}
 	if row.Status != "stuck" {
 		t.Fatal("lost denial age across restart", row)
+	}
+}
+
+// toolResultsFixture is a Claude config directory holding, for an agent working in cwd with
+// session sid, its own persisted tool output, another session's, and files beside its own.
+func toolResultsFixture(t *testing.T) (claudeDir, cwd, sid, own string) {
+	t.Helper()
+	claudeDir = filepath.Join(t.TempDir(), "claude")
+	cwd, sid = "/w/repo.wt/run-1", "11111111-2222-4333-8444-555555555555"
+	project := filepath.Join(claudeDir, "projects", "-w-repo-wt-run-1")
+	own = filepath.Join(project, sid, "tool-results", "b1.txt")
+	for _, f := range []string{own,
+		filepath.Join(project, "99999999-2222-4333-8444-555555555555", "tool-results", "b2.txt"), // another session's
+		filepath.Join(project, sid+".jsonl"),                                                     // its own transcript
+		filepath.Join(project, sid, "subagents", "agent-1.jsonl"),                                // beside tool-results
+		filepath.Join(claudeDir, "projects", "-w-other", sid, "tool-results", "b3.txt"),          // another project's
+	} {
+		if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f, []byte("output\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// a link in its own tool-results that leads out of it
+	if err := os.Symlink(filepath.Join(project, sid+".jsonl"), filepath.Join(project, sid, "tool-results", "link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	return claudeDir, cwd, sid, own
+}
+
+// An unattended Claude agent may read its own persisted tool output (Claude Code saves a large
+// result under ~/.claude/projects/<project>/<session>/tool-results/ and tells the agent to read
+// it), so that prompt is allowed and not audited as a denial. Every other path, another session's
+// output, and any shell command that does more than read are still denied.
+func TestPermissionAllowsOnlyTheAgentsOwnToolResults(t *testing.T) {
+	t.Parallel()
+	claudeDir, cwd, sid, own := toolResultsFixture(t)
+	project := filepath.Join(claudeDir, "projects", "-w-repo-wt-run-1")
+	otherSession := filepath.Join(project, "99999999-2222-4333-8444-555555555555", "tool-results", "b2.txt")
+	read := func(path string) paseo.Permission {
+		return paseo.Permission{ID: "p", Name: "Read", Input: paseo.PermissionInput{FilePath: path}}
+	}
+	bash := func(command string) paseo.Permission {
+		return paseo.Permission{ID: "p", Name: "Bash", Input: paseo.PermissionInput{Command: command}}
+	}
+	for _, tc := range []struct {
+		name    string
+		request paseo.Permission
+		session string
+		allow   bool
+	}{
+		{"own file", read(own), sid, true},
+		{"own file, shell cat", bash("cat " + own), sid, true},
+		{"own file, quoted pipeline", bash("jq -r '.items[] | .name' '" + own + "' | head -n 20"), sid, true},
+		{"own file, grep", bash("grep -n 'error' " + own + " | wc -l"), sid, true},
+		{"own file, tail", bash("tail -c 2000 " + own), sid, true},
+		{"another session's file", read(otherSession), sid, false},
+		{"another session's file, shell", bash("cat " + otherSession), sid, false},
+		{"another project's file", read(filepath.Join(claudeDir, "projects", "-w-other", sid, "tool-results", "b3.txt")), sid, false},
+		{"its own transcript beside it", read(filepath.Join(project, sid+".jsonl")), sid, false},
+		{"a sibling directory", read(filepath.Join(project, sid, "subagents", "agent-1.jsonl")), sid, false},
+		{"a traversal out of tool-results", read(filepath.Join(project, sid, "tool-results") + "/../subagents/agent-1.jsonl"), sid, false},
+		{"the directory itself", read(filepath.Join(project, sid, "tool-results")), sid, false},
+		{"a link out of tool-results", read(filepath.Join(project, sid, "tool-results", "link.txt")), sid, false},
+		{"a relative path", read("tool-results/b1.txt"), sid, false},
+		{"no session known", read(own), "", false},
+		{"a write to its own file", paseo.Permission{ID: "p", Name: "Write", Input: paseo.PermissionInput{FilePath: own}}, sid, false},
+		{"own file and another file", bash("cat " + own + " /etc/passwd"), sid, false},
+		{"own file, then another command", bash("cat " + own + "; rm -rf x"), sid, false},
+		{"own file, redirected", bash("cat " + own + " > out.txt"), sid, false},
+		{"own file, substituted", bash("cat $(echo " + own + ")"), sid, false},
+		{"own file, expanded in double quotes", bash("cat \"" + own + "$HOME\""), sid, false},
+		{"own file, glob", bash("cat " + filepath.Join(project, "*", "tool-results", "b1.txt")), sid, false},
+		{"own file, other command", bash("python3 " + own), sid, false},
+		{"own file, grep patterns from another file", bash("grep -f /etc/passwd " + own), sid, false},
+		{"own file, relative file beside it", bash("cat " + own + " .env"), sid, false},
+		{"own file, jq reading another file", bash("jq --rawfile x /etc/passwd . " + own), sid, false},
+		{"own file, background", bash("cat " + own + " &"), sid, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			a := paseo.Agent{ID: "a", Provider: "claude", CurrentModeID: "bypassPermissions", Cwd: cwd,
+				Persistence: paseo.Persistence{SessionID: tc.session}, PendingPermissions: []paseo.Permission{tc.request}}
+			var events []PermissionResolution
+			allows, denies := 0, 0
+			s := PermissionSync{ClaudeDir: claudeDir,
+				Send: func(_ context.Context, r PermissionResolution) error { events = append(events, r); return nil },
+				Deny: func(context.Context, string, string) error { denies++; return nil },
+				Allow: func(_ context.Context, agent, id string) error {
+					if agent != "a" || id != "p" {
+						t.Fatal(agent, id)
+					}
+					allows++
+					return nil
+				}}
+			for range 2 {
+				if err := s.Sync(context.Background(), []paseo.Agent{a}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.allow {
+				if allows != 1 || denies != 0 || len(events) != 0 {
+					t.Fatalf("allows=%d denies=%d events=%v, want one allow and nothing audited", allows, denies, events)
+				}
+			} else if allows != 0 || denies != 1 {
+				t.Fatalf("allows=%d denies=%d, want a denial", allows, denies)
+			}
+		})
+	}
+}
+
+// An agent that asks with a mode other than its never-ask one is left to Zach, even for its own
+// tool output; a failed allow is retried on the next pass.
+func TestPermissionOwnToolResultsOnlyUnattendedAndRetried(t *testing.T) {
+	t.Parallel()
+	claudeDir, cwd, sid, own := toolResultsFixture(t)
+	request := paseo.Permission{ID: "p", Name: "Read", Input: paseo.PermissionInput{FilePath: own}}
+	a := paseo.Agent{ID: "a", Provider: "claude", CurrentModeID: "default", Cwd: cwd,
+		Persistence: paseo.Persistence{SessionID: sid}, PendingPermissions: []paseo.Permission{request}}
+	allows, fail := 0, true
+	s := PermissionSync{ClaudeDir: claudeDir, Send: func(context.Context, PermissionResolution) error { return nil },
+		Deny: func(context.Context, string, string) error { t.Fatal("denied"); return nil },
+		Allow: func(context.Context, string, string) error {
+			allows++
+			if fail {
+				return errors.New("daemon away")
+			}
+			return nil
+		}}
+	if err := s.Sync(context.Background(), []paseo.Agent{a}); err != nil || allows != 0 {
+		t.Fatalf("attended agent: allows=%d err=%v", allows, err)
+	}
+	a.CurrentModeID = "bypassPermissions"
+	if err := s.Sync(context.Background(), []paseo.Agent{a}); err == nil || allows != 1 {
+		t.Fatalf("failed allow: allows=%d err=%v", allows, err)
+	}
+	fail = false
+	if err := s.Sync(context.Background(), []paseo.Agent{a}); err != nil || allows != 2 {
+		t.Fatalf("retried allow: allows=%d err=%v", allows, err)
 	}
 }

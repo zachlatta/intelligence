@@ -3415,13 +3415,31 @@ No Intelligence label or workflow ownership is required: **every never-ask-mode 
 host is covered**.
 
 A bypass mode can still request permission on shell safety checks. Intelligence denies these
-prompts and never approves them.
+prompts and approves only one kind: a Claude agent reading its own persisted tool output.
+Claude Code saves a result too large for the conversation under
+`<config dir>/projects/<project slug>/<session id>/tool-results/` and tells the agent to read it
+there. The host allows a `Read` of an existing file inside that agent's own directory (its `cwd`
+gives the slug, its persistence handle the session; links are resolved first), or a `Bash`
+pipeline of `cat`, `head`, `tail`, `wc`, `grep` and `jq` whose only files are there. It does not
+allow another session's or project's output, the files beside `tool-results/`, other commands,
+redirections, substitutions, expansions, globs or options that name other files. These allows are
+not audit rows; the host reads only a prompt's file path and command, in memory.
 The denial asks the agent to rewrite the authorized step: Write/Edit for multiline files,
 simple shell commands, and `git -C`. Deleting files or directories with `rm` or `rmdir` is
 denied in never-ask mode; leave git-ignored scratch (`.factory-scratch/`) in place, since
 archiving the workspace removes the worktree. Do not retry the same blocked command.
 Generated workflow instructions carry the same guidance, including for saved definitions.
 This does not expand the agent's task or waive approvals.
+
+Claude Code's `Monitor`, `ScheduleWakeup` and `CronCreate` never wake an idle Paseo agent, so a
+worker that ends its turn waiting on one stops. When a host makes a workflow run's worktree, before
+its orchestrator starts, it adds them to `permissions.deny` in the worktree's
+`.claude/settings.local.json`, keeping any settings already there, and lists that file in the
+repository's `info/exclude`. Paseo starts Claude with user, project and local settings, so the
+orchestrator and every sub-agent it starts there with `paseo run` lose those tools, in
+`bypassPermissions` too. Generated workflow instructions say why and to wait in the foreground with
+one bounded loop instead (`hostclient.WakeupRule`). Antigravity runs through a Paseo plugin whose
+launch has no setting for its background tasks, so its agents get only the instruction.
 
 When investigating a stalled workflow, check the host's `client_version` against the deployed
 server before assuming this recovery is active. Check both the orchestrator and its workers
