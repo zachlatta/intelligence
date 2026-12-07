@@ -24,8 +24,9 @@ func dockerStage(t *testing.T, name string) string {
 // The image build's test stage runs the whole suite against a throwaway Postgres, and that
 // Postgres is as fast as the one make test uses: its data on tmpfs, durability off, with every
 // setting scripts/with-test-postgres gives its container, max_connections with them (a fast
-// Postgres lets more packages overlap, and 500 ran out). Before, each test's CREATE DATABASE forced a checkpoint and fsync on overlayfs,
-// and the stage took 7-10 minutes of every deploy. Nothing here touches production's Postgres.
+// Postgres lets more packages overlap, and 500 ran out). Before, each test's CREATE DATABASE
+// forced a checkpoint and fsync on overlayfs, and the stage took 7-10 minutes of every deploy.
+// Nothing here touches production's Postgres.
 func TestDockerTestStagePostgresIsTunedLikeMakeTest(t *testing.T) {
 	t.Parallel()
 	root, err := filepath.Abs("../..")
