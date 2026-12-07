@@ -39,3 +39,21 @@ WHERE d.kind = 'gateway' AND d.client_name IS NOT NULL;
 
 COMMENT ON VIEW client_gateway_tokens IS
     'Each client gateway token (a long-lived, named, host-scoped igt_ for an interactive client such as T3 Code): name, host, providers, cap (NULL: none), budget, when minted, last used, tokens used, expiry and revocation; never a token or its hash (security_invoker: account rows only)';
+
+-- A host that leaves the account (its host_keys row deleted: Remove on the account page, a devbox
+-- torn down) ends the account's live gateway tokens for it, so a token left on the machine stops
+-- working at once (derived_credentials_revoked_notify tells the gateway). host is host_keys' key,
+-- so a deleted row is the host's only one; re-keying a host updates its row and ends nothing.
+CREATE FUNCTION host_keys_revoke_gateway_tokens() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    UPDATE derived_credentials
+       SET revoked_at = now(), revoke_result = 'ok'
+     WHERE account_id = OLD.account_id AND host = OLD.host AND kind = 'gateway' AND revoked_at IS NULL;
+    RETURN OLD;
+END;
+$$;
+
+CREATE TRIGGER host_keys_revoke_gateway_tokens
+    AFTER DELETE ON host_keys
+    FOR EACH ROW
+    EXECUTE FUNCTION host_keys_revoke_gateway_tokens();

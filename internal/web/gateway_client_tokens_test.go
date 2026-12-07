@@ -146,3 +146,20 @@ func TestAccountPageListsClientGatewayTokens(t *testing.T) {
 	}
 	runBunTest(t, "ts/gatewaytokens.test.ts", "")
 }
+
+// Removing a host from the account page (DELETE /api/hosts/{host}) ends its client gateway tokens.
+func TestRemovingAHostEndsItsClientGatewayTokens(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	keyOf(t, h, "host-a")
+	rec := call(t, h, http.MethodPost, "/api/gateway-tokens", `{"name":"T3 Code","host":"host-a","providers":["claude"]}`, nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("mint: %d %s", rec.Code, rec.Body)
+	}
+	if rec := call(t, h, http.MethodDelete, "/api/hosts/host-a", "", sameOriginFetch); rec.Code != http.StatusNoContent {
+		t.Fatalf("remove host: %d %s", rec.Code, rec.Body)
+	}
+	if out := sqlQuery(t, h, `SELECT count(*) FILTER (WHERE active) || '/' || count(*) AS live FROM client_gateway_tokens`); !strings.Contains(out, `"0/1"`) {
+		t.Fatalf("after removing the host: %s, want 0 of 1 live", out)
+	}
+}

@@ -75,3 +75,45 @@ func TestClientGatewayToken(t *testing.T) {
 		t.Fatalf("past its expiry: %v", err)
 	}
 }
+
+// Removing the host from the account (its host_keys row deleted) makes the gateway refuse its
+// client token at once, through the same NOTIFY a revocation sends.
+func TestClientGatewayTokenEndsWithItsHost(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	if _, err := f.d.Owner.Exec(ctx, `INSERT INTO host_keys (host, account_id, key_hash, created_at) VALUES ('host-a', 1, 'h', now())`); err != nil {
+		t.Fatal(err)
+	}
+	f.listen(t)
+	sec, _, err := f.store.MintClientGateway(ctx, 1, runcreds.ClientGatewaySpec{Name: "T3 Code", Host: "host-a", Providers: []string{"claude"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := sec.Reveal()
+	before := f.v.lookups.Load()
+	for range 2 {
+		if _, err := f.v.Verify(ctx, tok, "host-a"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if f.v.lookups.Load() != before+1 {
+		t.Fatal("the grant was not cached")
+	}
+	start := time.Now()
+	if _, err := f.d.Owner.Exec(ctx, `DELETE FROM host_keys WHERE host = 'host-a'`); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		_, err := f.v.Verify(ctx, tok, "host-a")
+		if errors.Is(err, ErrRevoked) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if time.Since(start) > 2*time.Second {
+			t.Fatal("still verified 2 s after its host was removed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

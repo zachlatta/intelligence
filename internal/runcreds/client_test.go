@@ -163,3 +163,61 @@ func TestClientGatewayTokensView(t *testing.T) {
 		t.Errorf("the view exposes a token column (%d, %v)", cols, err)
 	}
 }
+
+// A host leaving the account (its host_keys row deleted: Remove on the account page, a devbox torn
+// down) revokes the account's live gateway tokens for it, client tokens included, so one left on
+// the machine stops working. Re-keying the same host (an update) does not; other hosts' tokens and
+// other accounts' are untouched.
+func TestRemovingAHostRevokesItsGatewayTokens(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	f.enroll(t, 1, "host-a")
+	f.enroll(t, 1, "host-c")
+	_, onA, err := f.s.MintClientGateway(ctx, 1, ClientGatewaySpec{Name: "T3 Code", Host: "host-a", Providers: []string{"claude"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, hostTok, err := f.s.MintHostGateway(ctx, 1, "host-a", GatewaySpec{Providers: []string{"codex"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, onC, err := f.s.MintClientGateway(ctx, 1, ClientGatewaySpec{Name: "other host", Host: "host-c", Providers: []string{"claude"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, theirs, err := f.s.MintHostGateway(ctx, 2, "host-a", GatewaySpec{Providers: []string{"claude"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	revoked := func(id string) (bool, string) {
+		t.Helper()
+		var r bool
+		var res string
+		if err := f.d.Owner.QueryRow(ctx, `SELECT revoked_at IS NOT NULL, revoke_result FROM derived_credentials WHERE id = $1`, id).Scan(&r, &res); err != nil {
+			t.Fatal(err)
+		}
+		return r, res
+	}
+
+	if _, err := f.d.Owner.Exec(ctx, `UPDATE host_keys SET key_hash = 'rekeyed', last_used_at = now() WHERE host = 'host-a'`); err != nil {
+		t.Fatal(err)
+	}
+	if r, _ := revoked(onA.ID); r {
+		t.Fatal("re-keying the host revoked its token")
+	}
+
+	if _, err := f.d.Owner.Exec(ctx, `DELETE FROM host_keys WHERE host = 'host-a' AND account_id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{onA.ID, hostTok.ID} {
+		if r, res := revoked(id); !r || res != "ok" {
+			t.Errorf("token %s after its host was removed: revoked %v (%q)", id, r, res)
+		}
+	}
+	if r, _ := revoked(onC.ID); r {
+		t.Error("another host's token was revoked")
+	}
+	if r, _ := revoked(theirs.ID); r {
+		t.Error("another account's token was revoked")
+	}
+}
