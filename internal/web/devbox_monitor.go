@@ -33,7 +33,7 @@ type devboxesPayload struct {
 	Boxes     []devboxView         `json:"boxes"`
 }
 
-// devboxProposalView is one pending devbox_proposal_status row.
+// devboxProposalView is a devbox_proposal_status row; spec_json decodes to the quoted Spec.
 type devboxProposalView struct {
 	ID              string            `json:"id"`
 	Provider        string            `json:"provider"`

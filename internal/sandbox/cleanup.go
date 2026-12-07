@@ -17,7 +17,7 @@ const LabelSandbox = "intelligence.sandbox"
 // RunFunc runs an external command and returns its combined output.
 type RunFunc func(ctx context.Context, name string, args ...string) ([]byte, error)
 
-// OSRun runs the command on this host.
+// OSRun is the RunFunc a host uses: the command runs here, its stderr folded into the output.
 func OSRun(ctx context.Context, name string, args ...string) ([]byte, error) {
 	return exec.CommandContext(ctx, name, args...).CombinedOutput()
 }
