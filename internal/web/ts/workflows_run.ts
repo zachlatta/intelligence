@@ -126,6 +126,25 @@ function bind(): void {
   const reply = $<HTMLTextAreaElement>("#ask textarea:not([data-secret-id])");
   const send = $<HTMLButtonElement>("#send");
   const approveBtn = $<HTMLButtonElement>("#approve-signoff");
+
+  // A prefill's Dismiss drops the suggestion, and its drafted reply unless the human edited it.
+  const prefill = $("#ask-prefill");
+  const dismissBtn = prefill?.querySelector<HTMLButtonElement>("[data-dismiss-prefill]");
+  if (prefill && dismissBtn) {
+    dismissBtn.onclick = async () => {
+      dismissBtn.disabled = true;
+      err("");
+      try {
+        await post(`/api/workflow-prefills/${encodeURIComponent(dismissBtn.dataset.dismissPrefill ?? "")}/dismiss`, {});
+        if (reply && reply.value === (prefill.dataset.prefillText ?? "")) reply.value = "";
+        prefill.remove();
+        await refresh();
+      } catch (e) {
+        err(e instanceof Error ? e.message : String(e));
+        dismissBtn.disabled = false;
+      }
+    };
+  }
   if (!reply || !send) {
     replyAttachments = null;
     return;
@@ -289,10 +308,16 @@ async function refresh(all?: boolean): Promise<void> {
     const hasSecretInput = [
       ...document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("#ask [data-secret-id]"),
     ].some((i) => i.value || document.activeElement === i);
-    const writing = hasSecretInput || Boolean(reply && (reply.value || hasFiles || document.activeElement === reply));
+    // A prefill's drafted reply, untouched, is the page's and not the human's: a newer one replaces it.
+    const untouchedDraft = Boolean(
+      reply && reply.value && reply.value === $("#ask-prefill")?.dataset.prefillText && document.activeElement !== reply,
+    );
+    const writing =
+      hasSecretInput || Boolean(reply && ((reply.value && !untouchedDraft) || hasFiles || document.activeElement === reply));
     const sameAsk =
       Boolean(reply && nextReply && reply.id === nextReply.id) &&
       ($("#note")?.innerHTML ?? "") === (next.getElementById("note")?.innerHTML ?? "") &&
+      ($("#ask-prefill")?.outerHTML ?? "") === (next.getElementById("ask-prefill")?.outerHTML ?? "") &&
       ($("#ask .card-head")?.innerHTML ?? "") === (next.querySelector("#ask .card-head")?.innerHTML ?? "");
     const keep =
       listening || (hasSecretInput && !all) || (sameAsk && !all) || (reply?.id === nextReply?.id && writing && !all);
@@ -301,8 +326,9 @@ async function refresh(all?: boolean): Promise<void> {
       const cur = document.getElementById(id);
       if (n && cur && n.innerHTML !== cur.innerHTML) {
         if (id === "ask") {
-          if (reply) drafts.set(reply.id, reply.value);
-          if (nextReply) nextReply.value = drafts.get(nextReply.id) || "";
+          if (reply) drafts.set(reply.id, untouchedDraft ? "" : reply.value);
+          // A draft the human wrote wins; otherwise keep what the page drafted (a prefill's reply).
+          if (nextReply) nextReply.value = drafts.get(nextReply.id) || nextReply.value;
           replyAttachments?.clear();
           replyAttachments = null;
         }

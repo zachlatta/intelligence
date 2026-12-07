@@ -320,8 +320,10 @@ func TestTheEmailPageShowsTheMailboxAndWhatEachEmailDid(t *testing.T) {
 			t.Errorf("page lacks %q", want)
 		}
 	}
-	// a mailbox error's instant shows in the reader's own zone (localtime.js)
-	if _, err := h.d.Owner.Exec(t.Context(), `UPDATE gmail_connections SET error = 'the mailbox was not read for too long: email from before 2026-11-11T23:57:05Z was skipped'`); err != nil {
+	// a mailbox error's instant shows in the reader's own zone (localtime.js). The next read is put
+	// off, or the poller (every 5 ms here) clears the error before the page is fetched.
+	if _, err := h.d.Owner.Exec(t.Context(), `UPDATE gmail_connections SET next_poll_at = now() + interval '1 hour',
+		error = 'the mailbox was not read for too long: email from before 2026-11-11T23:57:05Z was skipped'`); err != nil {
 		t.Fatal(err)
 	}
 	page = get(t, h, "/workflows/email", nil)

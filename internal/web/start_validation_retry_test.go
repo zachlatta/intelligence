@@ -524,7 +524,9 @@ func TestRunsThatStartTogetherShareOneGitOutlineRead(t *testing.T) {
 	t.Parallel()
 	eng, d, _, acct, _, _, _ := depEngineFixture(t)
 	wf, input := mappedWorkflow(t, eng, d, acct.ID)
-	host := newOutlineReadHost(t, d, mappedOutline, 200*time.Millisecond)
+	// The read is held for 2 s, so every run joins it however slowly a loaded machine starts them
+	// (held 200 ms, a run that reached it later started a second read).
+	host := newOutlineReadHost(t, d, mappedOutline, 2*time.Second)
 	const runs = 8
 	errs := make(chan error, runs)
 	for range runs {

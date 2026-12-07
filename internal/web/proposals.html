@@ -48,6 +48,13 @@
 .adhoc-secret-head input[type="text"] { flex: 1; min-width: 10rem; }
 .adhoc-secret-ml { display: inline-flex; align-items: center; gap: .3rem; font-size: 12px; color: var(--muted); margin: 0; font-weight: 400; }
 .secret-box-foot { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-top: .75rem; }
+.prefill-box { margin: 1rem 0; padding: .9rem 1.1rem; border: 1px dashed var(--accent-line); border-radius: var(--radius-lg); background: var(--panel); }
+.prefill-head { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; margin-bottom: .4rem; }
+.prefill-head h2 { margin: 0; font-size: .95rem; }
+.prefill-note { margin: .3rem 0 .6rem; font-size: 13px; color: var(--fg-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+.prefill-box label { display: block; margin: .6rem 0 .2rem; font-weight: 600; font-size: 13px; }
+.prefill-box input, .prefill-box textarea { width: 100%; }
+#prefill-error { color: var(--red); font-size: 13px; white-space: pre-wrap; } #prefill-error:empty { display: none; }
 @media(max-width:650px){.review-pair{grid-template-columns:minmax(0,1fr);}}
 </style></head><body>{{template "top" "/workflow-proposals"}}{{end}}
 
@@ -100,6 +107,17 @@
   </div>
 </section>
 {{end}}
+{{with .Prefill}}<section class="prefill-box" id="prefill" data-prefill-id="{{.ID}}">
+  <div class="prefill-head"><h2>Suggestion</h2>{{with .RecommendText}}<span class="badge">{{.}}</span>{{end}}<span class="meta">from {{.Author}} · {{at .Created "minute"}}</span></div>
+  {{with .Note}}<p class="prefill-note">{{.}}</p>{{end}}
+  {{if and .HasEdits (eq $.Operation "run")}}<p class="meta">The suggested edits are filled in below. Change anything, then Apply edits. Approving stays a separate step.</p>
+  <label for="prefill-summary">Summary</label><input type="text" id="prefill-summary" maxlength="2000" value="{{.FormSummary}}">
+  <label for="prefill-repo">Repository</label><input type="text" id="prefill-repo" maxlength="1000" value="{{.FormRepo}}" placeholder="Found by the workflow">
+  <label for="prefill-host">Host</label><input type="text" id="prefill-host" maxlength="100" value="{{.FormHost}}" placeholder="The workflow's host">
+  <label for="prefill-input">Full task input</label><textarea id="prefill-input" rows="8">{{.FormInput}}</textarea>{{end}}
+  <div class="review-actions">{{if and .HasEdits (eq $.Operation "run")}}<button type="button" class="btn" data-prefill-apply="{{.ID}}">Apply edits</button>{{end}}<button type="button" class="btn ghost" data-dismiss-prefill="{{.ID}}">Dismiss</button></div>
+  <p id="prefill-error" role="alert"></p>
+</section>{{end}}
 <div class="review-toolbar"><div class="review-actions">{{if .Pending}}<button class="btn primary" data-action="approve">{{if eq .Operation "run"}}Approve run{{else}}Approve change{{end}}</button><button class="btn" data-action="reject">Reject</button>{{end}}{{if .Reopenable}}<button class="btn" data-action="reopen">Reopen</button>{{end}}{{if .Applied}}<button class="btn" data-action="undo">Undo change</button>{{end}}<a class="btn" href="#discussion">Ask a question</a></div><p id="error" role="alert"></p><p class="meta">{{if eq .Operation "run"}}Approval starts one run with the full task below. No run starts before approval. Workflow changes require a fresh proposal. A started run cannot be undone here; use its run page to cancel it.{{else}}Approval applies the reviewed change. Undo restores the saved prior workflow state. Later workflow edits prevent approval or undo.{{end}}</p></div>
 {{if eq .Operation "run"}}<section class="review-change"><h2 class="section-title">Full task input</h2><p class="meta">Quoted task data for the proposed run of {{.Target}} · v{{.BaseVersion}}.</p><blockquote><pre class="review-text">{{.Input}}</pre></blockquote></section>
 <details class="review-full"><summary>Workflow to run</summary>{{template "workflow-state" .BeforeState}}</details>

@@ -827,32 +827,12 @@ func (s *Service) prefillWorkflow(ctx context.Context, account int64, host, agen
 	if len(c.Args) < 2 {
 		return "", badRequest("workflow prefill <proposal-or-run-id> [--summary S] [--repo R] [--host H] [--recommend R] [--note why] [<text>|-]")
 	}
-	target := strings.TrimSpace(c.Args[1])
-	if target == "" {
-		return "", badRequest("workflow prefill needs a proposal or run id")
+	f, err := normalizePrefill(PrefillRequest{Target: c.Args[1], Summary: c.Summary, Input: c.Text, Repo: c.Repo, Host: c.Host, Recommend: c.Recommend, Note: c.Note})
+	if err != nil {
+		return "", err
 	}
-	summary := strings.TrimSpace(c.Summary)
-	repo := strings.TrimSpace(c.Repo)
-	hostFlag := strings.TrimSpace(c.Host)
-	note := strings.TrimSpace(c.Note)
-	recommend := strings.ToLower(strings.TrimSpace(c.Recommend))
-	text := strings.TrimSpace(c.Text)
-
-	if len(summary) > 2000 {
-		return "", badRequest("prefill summary is longer than 2000 bytes")
-	}
-	if len(note) > 2000 {
-		return "", badRequest("prefill note is longer than 2000 bytes")
-	}
-	if len(text) > workflow.MaxAPITextBytes {
-		return "", badRequest("prefill text is longer than 1 MiB")
-	}
-	if strings.ContainsRune(summary+repo+hostFlag+note+recommend+text, 0) {
-		return "", badRequest("prefill cannot contain NUL characters")
-	}
-
 	var out string
-	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		who, err := whoIs(ctx, tx, account, host, agent)
 		if err != nil {
 			return err
@@ -864,90 +844,9 @@ func (s *Service) prefillWorkflow(ctx context.Context, account int64, host, agen
 		if err != nil {
 			return err
 		}
-		m, err := resolveAccountWorkflowItem(ctx, tx, sess.Account, target)
-		if err != nil {
-			return err
-		}
-
-		// Case 1: pending proposal prefill
-		if m.runID == "" && m.pStatus == "pending" {
-			if summary == "" && text == "" && repo == "" && hostFlag == "" && note == "" && recommend == "" {
-				return badRequest("prefill needs at least one of --summary, --repo, --host, --note, --recommend, or brief text")
-			}
-			if m.propOp != "run" && (summary != "" || text != "" || repo != "" || hostFlag != "") {
-				return badRequest("can only prefill summary/repo/host/brief edits on a pending workflow run proposal (use --recommend and --note for workflow definition proposals)")
-			}
-			if recommend != "" && recommend != "approve" && recommend != "deny" {
-				return badRequest("for a pending proposal, --recommend must be approve or deny")
-			}
-			if hostFlag != "" {
-				if _, err := chooseRunHost(ctx, tx, sess.Account, m.wfName, m.defHost, hostFlag, repo); err != nil {
-					return err
-				}
-			}
-			if err := ensureSessionAttachment(ctx, tx, sess, agent, m.propID, ""); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(ctx, `UPDATE grimm_workflow_prefills
-				SET status = 'superseded', updated_at = $3
-				WHERE session_id = $1 AND proposal_id = $2 AND target_kind = 'proposal' AND status = 'pending'`, sess.ID, m.propID, s.now()); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(ctx, `INSERT INTO grimm_workflow_prefills
-				(session_id, account_id, proposal_id, run_id, target_kind, ask_event_id, summary, input, repo, host, recommendation, note, created_by)
-				VALUES ($1, $2, $3, NULL, 'proposal', 0, $4, $5, $6, $7, $8, $9, $10)`,
-				sess.ID, sess.Account, m.propID, summary, text, repo, hostFlag, recommend, note, agent); err != nil {
-				return err
-			}
-			if err := event(ctx, tx, sess, ManagerName, "workflow_prefilled", "info",
-				fmt.Sprintf("Prefilled suggestion for proposal %s (%s)", shortID(m.propID), m.wfName),
-				map[string]string{"proposalId": m.propID, "target": "proposal"}); err != nil {
-				return err
-			}
-			out = fmt.Sprintf("prefilled suggestion for proposal %s (%s); the human can review, edit, and approve or deny it in the chat", shortID(m.propID), m.wfName)
-			return notify(ctx, tx, sess.ID)
-		}
-
-		// Case 2: waiting ask prefill
-		if m.runID != "" && askingZach(m.rStatus) {
-			if text == "" && recommend == "" && note == "" {
-				return badRequest("prefill for a waiting ask needs drafted text, --recommend, or --note")
-			}
-			if recommend != "" && recommend != "approve" && recommend != "send_back" && recommend != "answer" {
-				return badRequest("for a waiting ask, --recommend must be approve, send_back, or answer")
-			}
-			if err := ensureSessionAttachment(ctx, tx, sess, agent, m.propID, m.runID); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(ctx, `UPDATE grimm_workflow_prefills
-				SET status = 'superseded', updated_at = $4
-				WHERE session_id = $1 AND run_id = $2 AND target_kind = 'ask' AND ask_event_id = $3 AND status = 'pending'`, sess.ID, m.runID, m.askEventID, s.now()); err != nil {
-				return err
-			}
-			var propArg any
-			if m.propID != "" {
-				propArg = m.propID
-			}
-			if _, err := tx.Exec(ctx, `INSERT INTO grimm_workflow_prefills
-				(session_id, account_id, proposal_id, run_id, target_kind, ask_event_id, reply_text, recommendation, note, created_by)
-				VALUES ($1, $2, $3, $4, 'ask', $5, $6, $7, $8, $9)`,
-				sess.ID, sess.Account, propArg, m.runID, m.askEventID, text, recommend, note, agent); err != nil {
-				return err
-			}
-			evData := map[string]string{"runId": m.runID, "target": "ask"}
-			if m.propID != "" {
-				evData["proposalId"] = m.propID
-			}
-			if err := event(ctx, tx, sess, ManagerName, "workflow_prefilled", "info",
-				fmt.Sprintf("Drafted suggestion for %s ask on %s (%s)", m.askKind, m.wfName, shortID(m.runID)),
-				evData); err != nil {
-				return err
-			}
-			out = fmt.Sprintf("prefilled suggestion for %s (run %s); the human can review, edit, and send it in the chat", m.wfName, shortID(m.runID))
-			return notify(ctx, tx, sess.ID)
-		}
-
-		return conflict("can only prefill a pending proposal or a waiting workflow ask")
+		res, err := s.recordPrefill(ctx, tx, sess.Account, &sess, agent, f)
+		out = res.Message
+		return err
 	})
 	return out, err
 }
@@ -1304,6 +1203,22 @@ func (s *Service) UpdateWorkflowRequest(ctx context.Context, account int64, sess
 	if !ValidID(sessionID) || !ValidID(proposalID) {
 		return ErrNotFound
 	}
+	return s.editRunProposal(ctx, account, sessionID, proposalID, edit)
+}
+
+// EditRunProposal lets the signed-in human edit any pending, unexpired run proposal in the
+// account (the proposal review page), for example to apply an MCP client's prefill. It accepts
+// the proposal's pending prefills; it never approves the proposal.
+func (s *Service) EditRunProposal(ctx context.Context, account int64, proposalID string, edit WorkflowRequestEdit) error {
+	if !ValidID(proposalID) {
+		return refuse(404, "no such workflow proposal")
+	}
+	return s.editRunProposal(ctx, account, "", proposalID, edit)
+}
+
+// editRunProposal edits a pending run proposal; with a sessionID, only one that Grimm session
+// requested or attached.
+func (s *Service) editRunProposal(ctx context.Context, account int64, sessionID, proposalID string, edit WorkflowRequestEdit) error {
 	input := strings.TrimSpace(edit.Input)
 	summary := strings.TrimSpace(edit.Summary)
 	repoVal := ""
@@ -1321,10 +1236,16 @@ func (s *Service) UpdateWorkflowRequest(ctx context.Context, account int64, sess
 		return badRequest("request fields cannot contain NUL characters")
 	}
 	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
-		sess, err := activeSession(ctx, tx, account, sessionID)
-		if err != nil {
-			return err
+		var sess *Session
+		var sessArg any
+		if sessionID != "" {
+			found, err := activeSession(ctx, tx, account, sessionID)
+			if err != nil {
+				return err
+			}
+			sess, sessArg = &found, found.ID
 		}
+		var err error
 		var status, op, curSummary, curHost, curRepo, wfName, defHost string
 		var expired bool
 		err = tx.QueryRow(ctx, `SELECT p.status, p.operation, p.expires_at <= $3,
@@ -1335,13 +1256,17 @@ func (s *Service) UpdateWorkflowRequest(ctx context.Context, account int64, sess
 			LEFT JOIN grimm_workflow_runs g ON g.proposal_id = p.id
 			WHERE p.id = $1 AND p.account_id = $2
 			  AND (
-			      EXISTS (SELECT 1 FROM grimm_workflow_runs gr WHERE gr.session_id = $4 AND gr.proposal_id = p.id)
+			      $4::uuid IS NULL
+			      OR EXISTS (SELECT 1 FROM grimm_workflow_runs gr WHERE gr.session_id = $4 AND gr.proposal_id = p.id)
 			      OR EXISTS (SELECT 1 FROM grimm_workflow_attachments ga WHERE ga.session_id = $4 AND ga.proposal_id = p.id)
 			  )
-			FOR UPDATE OF p`, proposalID, account, s.now(), sess.ID).Scan(
+			FOR UPDATE OF p`, proposalID, account, s.now(), sessArg).Scan(
 			&status, &op, &expired, &curSummary, &curHost, &curRepo, &wfName, &defHost,
 		)
 		if errors.Is(err, pgx.ErrNoRows) {
+			if sess == nil {
+				return refuse(404, "no such workflow proposal")
+			}
 			return refuse(404, "no such workflow request in this session")
 		}
 		if err != nil {
@@ -1376,7 +1301,7 @@ func (s *Service) UpdateWorkflowRequest(ctx context.Context, account int64, sess
 			if target == "" {
 				target = defHost
 			}
-			if nextRepo, err = reportedRepoPrefix(ctx, tx, sess.Account, target, finalInput); err != nil {
+			if nextRepo, err = reportedRepoPrefix(ctx, tx, account, target, finalInput); err != nil {
 				return err
 			}
 		}
@@ -1385,7 +1310,7 @@ func (s *Service) UpdateWorkflowRequest(ctx context.Context, account int64, sess
 		}
 		nextHost := curHost
 		if hostFlag != "" {
-			wfHost, err := chooseRunHost(ctx, tx, sess.Account, wfName, defHost, hostFlag, nextRepo)
+			wfHost, err := chooseRunHost(ctx, tx, account, wfName, defHost, hostFlag, nextRepo)
 			if err != nil {
 				return err
 			}
@@ -1403,7 +1328,10 @@ func (s *Service) UpdateWorkflowRequest(ctx context.Context, account int64, sess
 			WHERE proposal_id = $1 AND target_kind = 'proposal' AND status = 'pending'`, proposalID, s.now()); err != nil {
 			return err
 		}
-		if err := event(ctx, tx, sess, "human", "workflow_input_edited", "info",
+		if sess == nil {
+			return notifyProposalSessions(ctx, tx, proposalID, "")
+		}
+		if err := event(ctx, tx, *sess, "human", "workflow_input_edited", "info",
 			"Edited pending workflow request "+shortID(proposalID),
 			map[string]string{"proposalId": proposalID}); err != nil {
 			return err

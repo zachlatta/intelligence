@@ -349,3 +349,59 @@ document.getElementById("discussion")?.addEventListener("click", async (event) =
     };
   });
 })();
+
+// A prefill (Grimm's or an MCP client's suggestion): Apply edits writes the edited fields to the
+// pending run proposal, Dismiss drops it. Neither approves anything.
+async function errorText(res: Response): Promise<string> {
+  const body = await res.text();
+  try {
+    const parsed = JSON.parse(body) as { error?: string };
+    if (parsed && typeof parsed.error === "string") return parsed.error;
+  } catch {
+    // plain text
+  }
+  return body.trim();
+}
+
+(() => {
+  const box = document.getElementById("prefill");
+  if (!box) return;
+  const errEl = document.getElementById("prefill-error");
+  const field = (id: string): string =>
+    document.querySelector<HTMLInputElement | HTMLTextAreaElement>("#" + id)?.value ?? "";
+  const buttons = (): HTMLButtonElement[] => [
+    ...box.querySelectorAll<HTMLButtonElement>("[data-prefill-apply], [data-dismiss-prefill]"),
+  ];
+  const send = async (path: string, body: unknown): Promise<void> => {
+    if (errEl) errEl.textContent = "";
+    buttons().forEach((b) => {
+      b.disabled = true;
+    });
+    try {
+      const res = await fetch(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) throw new Error(await errorText(res));
+      location.reload();
+    } catch (e) {
+      if (errEl) errEl.textContent = e instanceof Error ? e.message : String(e);
+      buttons().forEach((b) => {
+        b.disabled = false;
+      });
+    }
+  };
+  box.querySelector<HTMLButtonElement>("[data-prefill-apply]")?.addEventListener("click", () => {
+    void send("/api/workflow-proposals/" + proposalID + "/edit", {
+      summary: field("prefill-summary"),
+      input: field("prefill-input"),
+      repo: field("prefill-repo"),
+      host: field("prefill-host"),
+    });
+  });
+  const dismiss = box.querySelector<HTMLButtonElement>("[data-dismiss-prefill]");
+  dismiss?.addEventListener("click", () => {
+    void send("/api/workflow-prefills/" + encodeURIComponent(dismiss.dataset.dismissPrefill ?? "") + "/dismiss", {});
+  });
+})();

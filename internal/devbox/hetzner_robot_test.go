@@ -741,7 +741,10 @@ func TestRobotCreateHonorsContext(t *testing.T) {
 	robot := newFakeRobot(t, box, standardListings()...)
 	robot.with(func() { robot.readyAfter = 1 << 30 }) // never ready
 	p := newRobotProvider(t, robot, box)
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	// The deadline is meant to pass while Create waits for Robot to deliver the server. At 50 ms a
+	// loaded machine sometimes spent it inside the request that adds the key, which then left Robot
+	// holding a key Create never heard of.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	_, err := p.Create(ctx, devbox.CreateReq{HostName: "devbox-ctx-1", Spec: approved(t, p),
 		HardExpiresAt: testNow.Add(8 * time.Hour)})

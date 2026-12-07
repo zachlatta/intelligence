@@ -358,4 +358,58 @@
       };
     });
   })();
+  async function errorText(res) {
+    const body = await res.text();
+    try {
+      const parsed = JSON.parse(body);
+      if (parsed && typeof parsed.error === "string")
+        return parsed.error;
+    } catch {}
+    return body.trim();
+  }
+  (() => {
+    const box = document.getElementById("prefill");
+    if (!box)
+      return;
+    const errEl = document.getElementById("prefill-error");
+    const field = (id) => document.querySelector("#" + id)?.value ?? "";
+    const buttons = () => [
+      ...box.querySelectorAll("[data-prefill-apply], [data-dismiss-prefill]")
+    ];
+    const send = async (path, body) => {
+      if (errEl)
+        errEl.textContent = "";
+      buttons().forEach((b) => {
+        b.disabled = true;
+      });
+      try {
+        const res = await fetch(path, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body)
+        });
+        if (!res.ok)
+          throw new Error(await errorText(res));
+        location.reload();
+      } catch (e) {
+        if (errEl)
+          errEl.textContent = e instanceof Error ? e.message : String(e);
+        buttons().forEach((b) => {
+          b.disabled = false;
+        });
+      }
+    };
+    box.querySelector("[data-prefill-apply]")?.addEventListener("click", () => {
+      send("/api/workflow-proposals/" + proposalID + "/edit", {
+        summary: field("prefill-summary"),
+        input: field("prefill-input"),
+        repo: field("prefill-repo"),
+        host: field("prefill-host")
+      });
+    });
+    const dismiss = box.querySelector("[data-dismiss-prefill]");
+    dismiss?.addEventListener("click", () => {
+      send("/api/workflow-prefills/" + encodeURIComponent(dismiss.dataset.dismissPrefill ?? "") + "/dismiss", {});
+    });
+  })();
 })();

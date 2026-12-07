@@ -132,9 +132,11 @@ func (b *unlockBox) running(exe string) bool {
 	return false
 }
 
+// waitFor polls ok until it holds, for up to 30 s: a loaded machine (the image build compiles
+// while it tests) took more than 5 s to start the box's processes.
 func (b *unlockBox) waitFor(ok func() bool) {
 	b.t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); !ok(); time.Sleep(20 * time.Millisecond) {
+	for deadline := time.Now().Add(30 * time.Second); !ok(); time.Sleep(20 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			b.t.Fatal("timed out")
 		}

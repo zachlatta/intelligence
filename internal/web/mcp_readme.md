@@ -1,9 +1,11 @@
 # Intelligence: the SQL guide
 
 Read app state with `query`. There are no separate list-agents, list-runs, read-run or
-read-transcript tools. MCP credentials can create, withdraw and comment on workflow proposals, but
-cannot apply changes. Workflow edits and run starts require approval in an authenticated browser,
-through the existing JSON `/api/` routes.
+read-transcript tools. MCP credentials can create, withdraw and comment on workflow proposals,
+send rate-limited guidance to a running workflow run (`workflow_input`) and prefill suggestions
+for the human (`workflow_prefill`), but cannot apply changes. Workflow edits, run starts, sign-offs
+and answers to a run's asks require a human in an authenticated browser, through the existing JSON
+`/api/` routes.
 
 1. Use `schema_overview` when you do not know the relation.
 2. Call `describe_table` with `{"table":"workflow_runs"}` (an unqualified public name)
@@ -14,7 +16,8 @@ Queries run as the token account's read-only Postgres role, through the same exe
 `/api/sql`. Row-level security restricts every read to that account. One statement per
 call; no writes. Results contain `columns`, `rows`, `rowCount`, `truncated`, as JSON text
 and `structuredContent`. Default limit 1000, maximum 10000; default timeout 5 seconds;
-request limit 64 KiB. Use explicit columns, filters, ordering and LIMIT. A timeout means
+request limit 1 MiB plus 64 KiB, so a full run brief fits. Use explicit columns, filters,
+ordering and LIMIT. A timeout means
 narrow the query. When truncated, continue with a stable key cursor, not an unbounded retry.
 
 ## Where to look
@@ -35,6 +38,8 @@ narrow the query. When truncated, continue with a stable key cursor, not an unbo
 | Expected requests overdue without a checked answer (excludes canceled, not-needed, legacy) | `workflow_runs_unanswered` (includes has_unchecked_sends, steered_to) |
 | Deliverables a run claimed before changing or publishing them | `workflow_run_claims` |
 | Run events, agents, step durations | `workflow_run_events`, `workflow_run_agents`, `workflow_run_step_times` |
+| Who sent a run's input: an MCP token, Grimm or an API key | `workflow_run_events.mcp_token_id`, `grimm_session_id`, `api_key_id` (kind `input`) |
+| Prefilled suggestions and drafted ask replies, and which still wait on the human | `workflow_prefills` (filter `active`; `source` is `mcp` or `grimm`) |
 | Synced transcript metadata and full entries | `transcripts`, `transcript_entries` |
 | Commands and their results | `commands` |
 | Schedules and their runs | `schedule_status`, `schedule_runs` |
@@ -74,6 +79,28 @@ as quoted data; approval atomically starts one run via the normal engine and rec
 run through SQL. Changed/deleted workflows make proposals stale; expiry, rejection, replacement
 and same-token withdrawal apply as usual. Run proposals have no undo; cancel the approved run
 separately with browser controls. MCP tokens cannot directly start, approve, reject or undo runs.
+
+## Steer a run and prefill reviews
+
+`workflow_input` with `{"runId":"<run UUID or unique prefix>","text":"Guidance"}` sends mid-run
+guidance to a queued, starting, running or stalled run, as this MCP token: the run's events record
+`mcp_token_id`, and the orchestrator reads it as an MCP client's input, not the human's. It is
+refused while the run waits on the human (an ask or a sign-off: never an answer), on a step that
+needs a human sign-off, and on a finished or canceled run. MCP clients may send at most 5 inputs
+to one run per hour, all tokens together; past that the tool returns a rate-limit error. Text is
+1 byte to 1 MiB, without NUL characters.
+
+`workflow_prefill` with `{"target":"<proposal or run id or prefix>", ...}` leaves a suggestion for
+the human, shown with a Dismiss button on the proposal's review page or on the run page under its
+ask. On a pending run proposal it takes `summary`, `input` (the full brief), `repo`, `host`,
+`recommend` (`approve` or `deny`) and `note`; the review page fills an edit form with them, and the
+human applies, changes or dismisses them, then approves separately. A definition proposal takes
+only `recommend` and `note`. On a run waiting on an ask, `input` is the drafted reply (it fills
+the reply box), `recommend` is `approve`, `send_back`, `answer` or `deny`, and `note` says why.
+A new MCP prefill replaces the account's earlier pending MCP prefill on the same target; Grimm's
+prefills are kept apart. Nothing is applied, approved, signed off or sent until the human does it.
+To list the suggestions still waiting on the human, query `workflow_prefills WHERE active`
+(`target_kind`, `proposal_id`, `run_id`, `recommendation`, `note`, `created_by`, `created_at`).
 
 ## Example queries
 

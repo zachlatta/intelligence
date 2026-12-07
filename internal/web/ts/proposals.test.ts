@@ -181,4 +181,41 @@ describe("proposals.ts", () => {
       expect(errEl.textContent).toBe("");
     });
   }
+  test("prefill: applying sends the edited fields and dismissing posts once", async () => {
+    origSetTimeout = globalThis.setTimeout;
+    origClearTimeout = globalThis.clearTimeout;
+    origSetInterval = globalThis.setInterval;
+    dom = installDom({
+      url: "https://example.com/workflow-proposals/demo",
+      html: `<body><main data-proposal-id="demo"><p id="error"></p>
+        <section id="prefill" data-prefill-id="pf-9">
+          <input id="prefill-summary" value="Better title"><input id="prefill-repo" value="/w/app"><input id="prefill-host" value="">
+          <textarea id="prefill-input">Do the work, carefully.</textarea>
+          <button type="button" data-prefill-apply="pf-9">Apply edits</button>
+          <button type="button" data-dismiss-prefill="pf-9">Dismiss</button>
+          <p id="prefill-error"></p>
+        </section></main></body>`,
+    });
+    const posts: { url: string; body: unknown }[] = [];
+    let fail = "";
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      posts.push({ url, body: JSON.parse(String(init?.body ?? "null")) });
+      return fail ? new Response(fail, { status: 409 }) : new Response(null, { status: 204 });
+    }) as typeof fetch;
+    loadTSModule("proposals.ts");
+    (document.getElementById("prefill-input") as unknown as HTMLTextAreaElement).value = "Do the work, carefully, with tests.";
+    fail = "cannot edit input: request is no longer pending";
+    (document.querySelector("[data-prefill-apply]") as unknown as HTMLButtonElement).click();
+    await tick();
+    expect(posts[0]).toEqual({
+      url: "/api/workflow-proposals/demo/edit",
+      body: { summary: "Better title", input: "Do the work, carefully, with tests.", repo: "/w/app", host: "" },
+    });
+    expect(document.getElementById("prefill-error")!.textContent).toBe(fail);
+    expect((document.querySelector("[data-prefill-apply]") as unknown as HTMLButtonElement).disabled).toBe(false);
+    fail = "";
+    (document.querySelector("[data-dismiss-prefill]") as unknown as HTMLButtonElement).click();
+    await tick();
+    expect(posts[1]).toEqual({ url: "/api/workflow-prefills/pf-9/dismiss", body: {} });
+  });
 });

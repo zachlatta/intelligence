@@ -18,7 +18,7 @@ const mcpVersion = "2025-06-18"
 //go:embed mcp_readme.md
 var mcpReadme string
 
-const mcpInstructions = "Intelligence data, scoped to the token's account. Call readme first for the SQL guide and examples. All state reads use query; use schema_overview to find relations and describe_table for exact columns. propose_mutation and withdraw_mutation only queue or withdraw workflow edit/run proposals; call propose_mutation_help for their schema. comment_proposal posts discussion replies; include questionId to complete a dispatched answer job. Applying changes requires authenticated browser approval; there is no approval, undo or direct workflow-write tool."
+const mcpInstructions = "Intelligence data, scoped to the token's account. Call readme first for the SQL guide and examples. All state reads use query; use schema_overview to find relations and describe_table for exact columns. propose_mutation and withdraw_mutation only queue or withdraw workflow edit/run proposals; call propose_mutation_help for their schema. comment_proposal posts discussion replies; include questionId to complete a dispatched answer job. workflow_input sends rate-limited mid-run guidance to a run that is not waiting on the human; workflow_prefill suggests proposal edits or drafts an ask reply for the human to review. Applying changes, approving, signing off and answering asks require authenticated browser action; there is no approval, undo, answer or direct workflow-write tool."
 
 func supportedMCPVersion(v string) bool { return v == mcpVersion || v == "2025-03-26" }
 
@@ -99,7 +99,7 @@ func (a *app) mcp(w http.ResponseWriter, r *http.Request) {
 		Method  string          `json:"method"`
 		Params  json.RawMessage `json:"params"`
 	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxSQLBody))
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxMCPBody))
 	if err := decodeMCP(dec, &msg); err != nil {
 		mcpError(w, nil, -32700, "invalid JSON request")
 		return
@@ -148,6 +148,10 @@ func (a *app) mcp(w http.ResponseWriter, r *http.Request) {
 		}
 		if p.Name == "propose_mutation" || p.Name == "withdraw_mutation" || p.Name == "propose_mutation_help" || p.Name == "comment_proposal" {
 			a.mcpProposalCall(w, r, id, acct, "mcp:"+tokenID, p.Name, p.Arguments)
+			return
+		}
+		if p.Name == "workflow_input" || p.Name == "workflow_prefill" {
+			a.mcpWorkflowCall(w, r, id, acct, tokenID, p.Name, p.Arguments)
 			return
 		}
 		query, args, limit, err := mcpQuery(p.Name, p.Arguments)
@@ -260,7 +264,7 @@ func mcpTools() []mcpTool {
 		tool("schema_overview", "Find public tables and views with descriptions. Call describe_table for exact columns before writing SQL. Returns columns, rows, rowCount and truncated.", map[string]any{}),
 		tool("describe_table", "Describe exact columns of one public table or view (unqualified name).", map[string]any{"table": str("Public relation name")}, "table"),
 		tool("query", "Run one read-only SQL query as this account. Default 1000, maximum 10000 rows; 5-second default timeout. No writes or multiple statements.", map[string]any{"query": str("SQL; discover schema and columns first")}, "query"),
-	}, proposalMCPTools()...)
+	}, append(proposalMCPTools(), workflowMCPTools()...)...)
 }
 
 func mcpQuery(name string, raw json.RawMessage) (string, []any, int, error) {

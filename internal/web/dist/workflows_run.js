@@ -124,6 +124,24 @@
     const reply = $("#ask textarea:not([data-secret-id])");
     const send = $("#send");
     const approveBtn = $("#approve-signoff");
+    const prefill = $("#ask-prefill");
+    const dismissBtn = prefill?.querySelector("[data-dismiss-prefill]");
+    if (prefill && dismissBtn) {
+      dismissBtn.onclick = async () => {
+        dismissBtn.disabled = true;
+        err("");
+        try {
+          await post(`/api/workflow-prefills/${encodeURIComponent(dismissBtn.dataset.dismissPrefill ?? "")}/dismiss`, {});
+          if (reply && reply.value === (prefill.dataset.prefillText ?? ""))
+            reply.value = "";
+          prefill.remove();
+          await refresh();
+        } catch (e) {
+          err(e instanceof Error ? e.message : String(e));
+          dismissBtn.disabled = false;
+        }
+      };
+    }
     if (!reply || !send) {
       replyAttachments = null;
       return;
@@ -297,8 +315,9 @@
       const hasSecretInput = [
         ...document.querySelectorAll("#ask [data-secret-id]")
       ].some((i) => i.value || document.activeElement === i);
-      const writing = hasSecretInput || Boolean(reply && (reply.value || hasFiles || document.activeElement === reply));
-      const sameAsk = Boolean(reply && nextReply && reply.id === nextReply.id) && ($("#note")?.innerHTML ?? "") === (next.getElementById("note")?.innerHTML ?? "") && ($("#ask .card-head")?.innerHTML ?? "") === (next.querySelector("#ask .card-head")?.innerHTML ?? "");
+      const untouchedDraft = Boolean(reply && reply.value && reply.value === $("#ask-prefill")?.dataset.prefillText && document.activeElement !== reply);
+      const writing = hasSecretInput || Boolean(reply && (reply.value && !untouchedDraft || hasFiles || document.activeElement === reply));
+      const sameAsk = Boolean(reply && nextReply && reply.id === nextReply.id) && ($("#note")?.innerHTML ?? "") === (next.getElementById("note")?.innerHTML ?? "") && ($("#ask-prefill")?.outerHTML ?? "") === (next.getElementById("ask-prefill")?.outerHTML ?? "") && ($("#ask .card-head")?.innerHTML ?? "") === (next.querySelector("#ask .card-head")?.innerHTML ?? "");
       const keep = listening || hasSecretInput && !all || sameAsk && !all || reply?.id === nextReply?.id && writing && !all;
       for (const id of ["live", "steps", "run-secrets"].concat(keep ? [] : ["ask"])) {
         const n = next.getElementById(id);
@@ -306,9 +325,9 @@
         if (n && cur && n.innerHTML !== cur.innerHTML) {
           if (id === "ask") {
             if (reply)
-              drafts.set(reply.id, reply.value);
+              drafts.set(reply.id, untouchedDraft ? "" : reply.value);
             if (nextReply)
-              nextReply.value = drafts.get(nextReply.id) || "";
+              nextReply.value = drafts.get(nextReply.id) || nextReply.value;
             replyAttachments?.clear();
             replyAttachments = null;
           }

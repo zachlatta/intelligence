@@ -215,7 +215,8 @@ The hierarchy is hosts > workspaces > agents:
 - `grimm_sessions`, `grimm_managers`, `grimm_workers`, `grimm_messages` (the thread and the bus,
   with `reply_to` for bus threads), `grimm_bus_reads` (per-reader bus read cursors),
   `grimm_directives`, `grimm_directive_deliveries`, `grimm_wakeups`, `grimm_events`,
-  `grimm_workflow_runs`, `grimm_workflow_attachments` and `grimm_workflow_prefills`, with the
+  `grimm_workflow_runs`, `grimm_workflow_attachments` and `grimm_workflow_prefills` (Grimm's
+  prefills, and MCP clients' with no session; the view `workflow_prefills` reads both), with the
   views `grimm_agents`, `grimm_session_status`, `grimm_worker_status`, `grimm_thread`,
   `grimm_workflow_run_status`, `grimm_session_workflow_items`, `grimm_quota`, `grimm_now_running`
   and `grimm_session_connection`: Grimm, below.
@@ -1347,7 +1348,7 @@ To propose a run, use the same route (or MCP `propose_mutation`) with:
 {"operation":"run","workflowId":"<workflow UUID>","input":"The full task to perform","summary":"Why this run is needed"}
 ```
 
-`input` is required for `run` only, up to 1 MiB (MCP requests retain their 64 KiB limit).
+`input` is required for `run` only, up to 1 MiB (an MCP request may be up to 1 MiB plus 64 KiB).
 The server snapshots the current complete workflow; optional `baseVersion` must match if supplied.
 No run or launch command is created by proposing. The review page quotes the full task input and
 shows the saved workflow. Browser approval checks for drift and calls the existing run engine in
@@ -1523,10 +1524,26 @@ returns id and approvalURL, `withdraw_mutation` takes id and a required reason, 
 returns the schema and an example. They also return JSON text and `structuredContent`.
 `comment_proposal` is also a write to review state: it takes `id` and `text` and posts a discussion
 reply under the authenticated MCP token. It cannot approve or resume a workflow.
+`workflow_input` (`runId`, an id or unique prefix, and `text`) sends mid-run guidance to a
+queued, starting, running or stalled run through the same engine path as the run page's
+Additional input. The event records the token in `workflow_run_events.mcp_token_id`, the run page
+reads "Additional input from MCP token", and the orchestrator is told it came from an MCP client.
+It is refused while the run waits on the human (an ask or sign-off), on a step with
+`requireHumanSignoff`, and on a finished run, and MCP clients may send at most 5 inputs to one
+run per hour (`workflow.MaxMCPInputsPerRun`, all tokens together; human input does not count).
+`workflow_prefill` (`target`, plus optional `summary`, `input`, `repo`, `host`, `recommend` and
+`note`) records a suggestion in `grimm_workflow_prefills` with no Grimm session and `created_by`
+`mcp:<token id>`, using Grimm's prefill rules (`internal/grimm/account_prefill.go`). The
+proposal review page shows the newest active prefill (Grimm's or an MCP client's) with its
+recommendation, note and author, an edit form filled with the suggested fields, Apply edits
+(`POST /api/workflow-proposals/{id}/edit`, which edits the pending run proposal and never
+approves it) and Dismiss (`POST /api/workflow-prefills/{id}/dismiss`); the run page shows an ask's
+prefill above the reply box, which holds the drafted reply. Both routes need the browser session.
+The view `workflow_prefills` lists every prefill with `source` and `active`.
 
 The guide returns Markdown text. The three SQL tools return `columns`, `rows`, `rowCount`, `truncated`, as both JSON text and
 MCP `structuredContent`. The default is 1000 rows, maximum 10000, with the SQL timeout (5 seconds
-by default) and a 64 KiB request limit. SQL failures return tool `isError: true`; protocol and
+by default) and a request limit of 1 MiB plus 64 KiB. SQL failures return tool `isError: true`; protocol and
 argument errors return JSON-RPC errors. Call `readme` first, then `schema_overview` to find
 relations and `describe_table` for exact columns before SQL. The embedded
 [SQL guide](internal/web/mcp_readme.md) includes tested examples to list runs, read one run
@@ -4056,13 +4073,20 @@ The image build runs the suite again in the Dockerfile's `test` stage, on Alpine
 `sha256sum`, `sed`, `grep`, `tar`, `find` and the other tools are BusyBox's, not GNU's. A test that
 runs a shell script can pass on a GNU host and fail there, and then no image is built and nothing
 deploys. CI runs that stage as its own job (`docker build --target test .`, which `make test-docker`
-runs under the host-wide test lease), so such a failure fails the branch. The stage builds from
-the shared `source` stage, so it does not build the release binaries. Its throwaway Postgres is
-tuned like `scripts/with-test-postgres`'s (data on a tmpfs mount, durability off;
-`TestDockerTestStagePostgresIsTunedLikeMakeTest` keeps the two in step), and the build and test
-stages compile into one Go build cache that outlives the build (a BuildKit cache mount,
-`intelligence-gocache`), so a build recompiles only what changed while `-count=1` still runs every
-test. The stage prints how much of its tmpfs Postgres used. `make lint`'s
+runs under the host-wide test lease), so such a failure fails the branch. The stage bind-mounts
+the Go toolchain, the module cache and the source, each from a stage of its own (`go`, `modules`,
+`source`), rather than copying them. Its throwaway Postgres is tuned like
+`scripts/with-test-postgres`'s (data on a tmpfs mount, durability off;
+`TestDockerTestStagePostgresIsTunedLikeMakeTest` keeps the two in step) and allocates with jemalloc
+(musl's malloc cost it about a third more CPU). `go test` lists the slowest packages before `./...`,
+since it starts a package's tests only once every package before it on its command line is built.
+The stage also builds the release binaries, in the background at `nice -n 19` so they take only
+the CPU the tests leave, and the image takes them from it. The tests compile with `-trimpath`, as
+the release binaries do, so the linux/amd64 build reuses their packages. The tests and the builds share a Go
+build cache that outlives the build (a BuildKit cache mount, `intelligence-gocache`), so a build
+recompiles only what changed while `-count=1` still runs every test. The type check runs beside
+them, and the stage takes its result after the tests. The stage prints how much of its tmpfs
+Postgres used. `make lint`'s
 `TestScriptsUnderTestUseNoGNUOnlyOptions` reads every shell script a Go test names (a string
 literal that is its path from the test's directory or the repository's top level) and fails on an
 option BusyBox rejects; `make preflight`'s `busybox` check flags the same on the lines a branch adds,
@@ -5199,9 +5223,9 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
 ## Deploy
 
 - Server: Coolify builds the `Dockerfile` (with the commit as `SOURCE_COMMIT`) and redeploys on
-  every push to `main`. The test stage is the build's critical path; the release binaries build
-  in parallel beside it, and both reuse the Go build cache of earlier builds (cold again after
-  the builder cache is pruned, or when `go.mod` changes). On SIGTERM the server ends its
+  every push to `main`. The test stage is the build: the tests, with the release binaries building
+  beside them at idle priority, reuse the Go build cache of earlier builds (cold again after the
+  builder cache is pruned; a `go.mod` change downloads the modules again). On SIGTERM the server ends its
   long-lived streams (browsers' event streams, hosts' WebSocket streams; `internal/streams`) and
   waits only for ordinary requests, so the old container stops in about a second and hosts and
   pages reconnect to the new one. The app has no public domain: its port is bound to loopback on the machine it

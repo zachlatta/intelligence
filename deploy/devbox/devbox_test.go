@@ -651,10 +651,12 @@ func TestInstallValidatesArgumentsBeforeTouchingDisks(t *testing.T) {
 func fakeLsinitramfs(t *testing.T) string {
 	t.Helper()
 	bin := t.TempDir()
+	// 20,000 padding lines (about 1.3 MB) are far more than a pipe holds (64 KiB), so a grep -q
+	// that stops at its first match still kills the lister; 200,000 took 20 s under BusyBox's sed.
 	script := `#!/bin/sh
 [ "${FAKE_FAIL:-}" = 1 ] && { echo 'unmkinitramfs: cpio failed' >&2; exit 1; }
 for e in $FAKE_ENTRIES; do printf '%s\n' "$e"; done
-seq 1 200000 | sed 's|^|usr/lib/modules/7.0.0-44-generic/kernel/drivers/padding-|' ||
+seq 1 20000 | sed 's|^|usr/lib/modules/7.0.0-44-generic/kernel/drivers/padding-|' ||
   { echo 'unmkinitramfs: cpio failed' >&2; exit 1; }
 `
 	if err := os.WriteFile(filepath.Join(bin, "lsinitramfs"), []byte(script), 0o755); err != nil {
