@@ -377,6 +377,32 @@ func (r *Router) Cool(ctx context.Context, account int64, loginID string, until 
 	return err
 }
 
+// ClearCooling ends a login's cooling at once, so picks take it again: after a Codex reset credit
+// is redeemed (the hub's reset-quota). Its quota headers, read before the reset, go too, so its
+// headroom is read afresh. cleared says whether it was cooling. ErrNoLogin: the account has no
+// such login.
+func (r *Router) ClearCooling(ctx context.Context, account int64, loginID string) (cleared bool, err error) {
+	var exists bool
+	err = r.DB.QueryRow(ctx, `SELECT true FROM broker_provider_logins WHERE id::text = $1 AND account_id = $2`, loginID, account).Scan(&exists)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, ErrNoLogin
+	}
+	if err != nil {
+		return false, err
+	}
+	var was *time.Time
+	err = r.DB.QueryRow(ctx, `UPDATE gateway_login_state st SET cooling_until = NULL, cooling_reason = '', last_headers = '{}'::jsonb, updated_at = now()
+		FROM gateway_login_state old WHERE old.login_id = st.login_id AND st.login_id = $1::uuid AND st.account_id = $2
+		RETURNING old.cooling_until`, loginID, account).Scan(&was)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil // never cooled
+	}
+	if err != nil {
+		return false, err
+	}
+	return was != nil && was.After(r.now()), nil
+}
+
 // Refresh asks the broker to refresh up's login if up's access token is still its current one.
 func (r *Router) Refresh(ctx context.Context, account int64, up Upstream) error {
 	if r.Refresher == nil {
