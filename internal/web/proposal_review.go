@@ -116,6 +116,7 @@ type proposalView struct {
 	Input, StartedRunID                                                                         string
 	RawBefore, RawAfter                                                                         string
 	Target, Dictation                                                                           string
+	Host, Repo                                                                                  string
 	BaseVersion, ResultVersion                                                                  int
 	Pending, Applied, Reopenable                                                                bool
 	SecretsConfigured                                                                           bool
@@ -182,6 +183,63 @@ func (p proposalView) Headline() string {
 	return "Proposed " + p.Operation
 }
 
+// OperationIcon is the hero's badge: a run starts something, the rest edit a workflow.
+func (p proposalView) OperationIcon() string {
+	switch p.Operation {
+	case "run":
+		return "▶"
+	case "create":
+		return "+"
+	case "update":
+		return "✎"
+	case "delete":
+		return "−"
+	}
+	return "•"
+}
+
+// HostName is the host a run proposal starts on: the one it names, else its workflow's.
+func (p proposalView) HostName() string {
+	if p.Host != "" || p.Operation != "run" || p.BeforeState == nil {
+		return p.Host
+	}
+	return p.BeforeState.Definition.Host
+}
+
+// proposalDecision is the decision dock's cue: what the proposal waits for, and what acting does.
+type proposalDecision struct{ Title, Detail string }
+
+// Decision says, in a few words, where the proposal stands and what its buttons do.
+func (p proposalView) Decision() proposalDecision {
+	run := p.Operation == "run"
+	switch p.Status {
+	case "pending":
+		if run {
+			return proposalDecision{"Ready to approve", "Starts one run on approval. Nothing runs before then."}
+		}
+		return proposalDecision{"Ready to approve", "Applies this change on approval. Later workflow edits block it."}
+	case "stale":
+		return proposalDecision{"Out of date", "The workflow changed after this was proposed. Propose again."}
+	case "rejected":
+		if p.Reopenable {
+			return proposalDecision{"Rejected", "Reopen returns it to review."}
+		}
+		return proposalDecision{"Rejected", "It can no longer be reopened."}
+	case "applied":
+		if run {
+			return proposalDecision{"Approved", "Its run started. Cancel it from the run page."}
+		}
+		return proposalDecision{"Applied", "Undo restores the prior workflow state unless the workflow changed since."}
+	case "withdrawn":
+		return proposalDecision{"Withdrawn", "The proposer withdrew it."}
+	case "expired":
+		return proposalDecision{"Expired", "Ask for a fresh proposal."}
+	case "undone":
+		return proposalDecision{"Undone", "The prior workflow state is back."}
+	}
+	return proposalDecision{p.Status, ""}
+}
+
 func (p proposalView) HasPendingAnswers() bool {
 	for _, c := range p.Comments {
 		if c.AnswerPending() {
@@ -214,7 +272,7 @@ func (c proposalComment) AnswerPending() bool {
 func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposalView, error) {
 	rows, err := v.pool.Query(ctx, `SELECT id::text,coalesce(workflow_id::text,''),summary,operation,proposer,proposed_by,run_id,effective_status,
  withdraw_reason,coalesce(replaces_id::text,''),created_at,expires_at,decided_at,undone_at,before_state,proposed_state,after_state,undo_state,
- (SELECT t.created_at FROM mcp_tokens t WHERE 'mcp:' || t.id::text = proposer) AS token_created_at,input,coalesce(started_run_id::text,''),secret_slots
+ (SELECT t.created_at FROM mcp_tokens t WHERE 'mcp:' || t.id::text = proposer) AS token_created_at,input,coalesce(started_run_id::text,''),secret_slots,host,repo
  FROM workflow_proposal_status WHERE ($1='' OR id::text=$1) AND ($2='' OR workflow_id::text=$2)
  ORDER BY (effective_status='pending') DESC,created_at DESC,id LIMIT 200`, id, wid)
 	if err != nil {
@@ -223,7 +281,7 @@ func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposa
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (proposalView, error) {
 		var p proposalView
 		var before, after, applied, undo, slotsJSON []byte
-		err := row.Scan(&p.ID, &p.WorkflowID, &p.Summary, &p.Operation, &p.Proposer, &p.ProposedBy, &p.RunID, &p.Status, &p.Reason, &p.ReplacesID, &p.Created, &p.Expiry, &p.Decided, &p.Undone, &before, &after, &applied, &undo, &p.TokenCreated, &p.Input, &p.StartedRunID, &slotsJSON)
+		err := row.Scan(&p.ID, &p.WorkflowID, &p.Summary, &p.Operation, &p.Proposer, &p.ProposedBy, &p.RunID, &p.Status, &p.Reason, &p.ReplacesID, &p.Created, &p.Expiry, &p.Decided, &p.Undone, &before, &after, &applied, &undo, &p.TokenCreated, &p.Input, &p.StartedRunID, &slotsJSON, &p.Host, &p.Repo)
 		if err != nil {
 			return p, err
 		}

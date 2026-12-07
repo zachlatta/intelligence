@@ -15,7 +15,9 @@ It answers `GET /healthz` and serves the Anthropic and OpenAI (Codex) reverse pr
 `git.internal` and `secrets.internal`; the main README's Agent API gateway section) on its HTTP
 port and the CONNECT egress proxy (the same token, in `Proxy-Authorization`) on its proxy port,
 and drains both on SIGTERM (WebSocket sessions included). Codex's Responses over WebSocket is
-relayed only with `-websockets` (off by default). The other providers come later, into this same
+relayed only with `-websockets` (off by default). With `INTELLIGENCE_GATEWAY_HUB_MANAGEMENT_KEY`
+it also serves T3 Code's CLIProxyAPI hub routes (`/v0/management/`) on the HTTP port, so T3 Code
+shows the broker logins' pooled limits; the T3 Code host must be let through the ACL to 8443. The other providers come later, into this same
 deployment.
 
 ## The Coolify resource
@@ -103,6 +105,8 @@ Each flag falls back to its environment variable, then its default. Set them in 
 | `-host-run-cap` | `INTELLIGENCE_GATEWAY_HOST_RUN_CAP` | a run's (8) | Requests in flight for a host-scoped token's host, which every agent on a V1 host in gateway mode shares |
 | `-host-bucket-rate` | `INTELLIGENCE_GATEWAY_HOST_BUCKET_RATE` | a run's (2) | Requests a second on each login for a host-scoped token's host |
 | `-websockets` | `INTELLIGENCE_GATEWAY_WEBSOCKETS` | `false` | Relay Codex's Responses over WebSocket; off, upgrades are refused with 403 |
+| none | `INTELLIGENCE_GATEWAY_HUB_MANAGEMENT_KEY` | empty (off) | The T3 Code hub's management key, at least 32 characters (`openssl rand -hex 32`); set it as a Coolify secret, never in Git. Empty: `/v0/management/` is 404 |
+| none | `INTELLIGENCE_GATEWAY_HUB_ACCOUNT` | empty | The username whose broker logins the hub lists and calls with; the gateway refuses to start with the key and no such account |
 
 The secret routes need the secret broker's socket volume mounted at
 `/run/intelligence-secret-broker` (deploy/secret-broker), in the group that may use it. Without

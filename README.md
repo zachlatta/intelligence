@@ -778,6 +778,55 @@ each CLI behaves behind it.
   and are replayed once it is back, by this process or the next. A row the database refuses on
   replay (its account deleted meanwhile) is dropped. No token reaches a log, a row, an error or a
   response header.
+- **T3 Code hub (CLIProxyAPI management routes).** The gateway's HTTP port also answers the
+  management routes of a CLIProxyAPI hub, so T3 Code (**Settings -> Providers -> Usage providers ->
+  Add hub**) shows the broker logins' pooled limits, and Codex's reset credits, under **Usage ->
+  Limits** and in thread details. They are on the same origin as `/anthropic/*` and `/openai/*`, so
+  T3 Code binds them to the Claude and Codex instances whose endpoints are those routes. Off until
+  `INTELLIGENCE_GATEWAY_HUB_MANAGEMENT_KEY` (at least 32 characters, never an `igt_` or `irt_`
+  token) and `INTELLIGENCE_GATEWAY_HUB_ACCOUNT` (the username whose broker logins it serves) are
+  set; off, every route is 404. Each takes the key as its bearer, compared in constant time over
+  its SHA-256, from a tailnet node (WhoIs, as above); a missing or wrong key, or a run or gateway
+  token, is 401, and the key is never a gateway token on the provider routes.
+  - `GET /v0/management/auth-files`: `{"files": [...]}`, the account's Claude and Codex broker
+    logins, each with `id` and `auth_index` (the login's id), `provider` (`claude` or `codex`),
+    `email` (the login), `status`, `disabled` (disabled, or waiting for a new enrollment) and, for
+    Codex, `id_token: {chatgpt_account_id, plan_type}`. No token.
+  - `POST /v0/management/api-call` `{auth_index, method, url, header, data}`: one call with the
+    login's current access token as the bearer (the client's `Authorization: Bearer $TOKEN$` is
+    replaced, `chatgpt-account-id` is set from the login, and `anthropic-beta: oauth-2025-04-20`
+    added for Claude), answered `{status_code, body}`. Only these, matched byte for byte, with the
+    login's own provider: `GET https://api.anthropic.com/api/oauth/usage` (Claude);
+    `GET https://chatgpt.com/backend-api/wham/usage`,
+    `GET https://chatgpt.com/backend-api/wham/rate-limit-reset-credits` and
+    `POST https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume` (Codex). Any other
+    URL or method, a query, port or escape, another provider's login, another ChatGPT account, a
+    disabled login and an upstream redirect (never followed) are 403, so the key never makes the
+    gateway a general credential-injecting proxy. Only `Accept`, `Content-Type`, `User-Agent`,
+    `anthropic-beta`, `anthropic-version`, `OpenAI-Beta` and `Originator` go upstream from the
+    client's headers; `data` (a JSON string) is the body. A token within a minute of its end, or one
+    the provider refuses with 401, is refreshed by the broker (as for a turn) and the call sent once
+    more. The token is masked in the answer and never logged; an unreachable provider is 502.
+  - `POST /v0/management/reset-quota` `{auth_index}`: ends the login's cooling in
+    `gateway_login_state` and drops its quota headers, so turns are routed to it again at once,
+    after T3 Code redeems a Codex reset credit. `{"status":"ok","cleared":<was cooling>}`.
+  - `GET /v0/management/auth-files/models`: 404, so T3 Code counts each login for every model of
+    its provider.
+
+  Set up T3 Code on a tailnet host the gateway's ACL lets reach port 8443, with a host-scoped
+  gateway token (`POST /api/v2/hosts/gateway-tokens`, `{"providers":["claude","codex"],
+  "ttl_seconds":86400}`, with that host's key; it lasts up to 24 hours, so mint the next before it
+  ends):
+  1. Claude instance: `ANTHROPIC_BASE_URL=https://<gateway>:8443/anthropic` and
+     `ANTHROPIC_AUTH_TOKEN=<igt_ token>`.
+  2. Codex instance, in its `config.toml`: a `model_provider` with
+     `base_url = "https://<gateway>:8443/openai/backend-api/codex"`, `wire_api = "responses"` and
+     `env_key` naming the variable that holds the `igt_` token.
+  3. **Settings -> Providers -> Usage providers -> Add hub**: URL `https://<gateway>:8443`, management
+     key the gateway's `INTELLIGENCE_GATEWAY_HUB_MANAGEMENT_KEY`.
+
+  `TestHubEndToEndAsT3Code` runs T3 Code's exact sequence (auth-files, the usage and credit calls,
+  consume and reset-quota) beside Claude and Codex turns on one gateway origin.
 - **CONNECT egress (proxy port, `:3128`).** General egress for everything that is not a provider
   API (git, npm, Go modules, pip): `HTTPS_PROXY=http://run:<igt_ token>@<gateway>:3128`. Each
   `CONNECT host:port` carries the token in `Proxy-Authorization`: Basic with the token as the
@@ -5291,6 +5340,8 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   | `-spool-max-bytes` | `INTELLIGENCE_GATEWAY_SPOOL_MAX_BYTES` | `67108864` (64 MiB) | The spool's bound |
   | `-ca` | `INTELLIGENCE_GATEWAY_CA` | empty | Path to a PEM file with the interception CA's certificate and private key; empty intercepts nothing |
   | `-websockets` | `INTELLIGENCE_GATEWAY_WEBSOCKETS` | `false` | Relay Codex's Responses over WebSocket; off, upgrades are refused with 403 |
+  | none | `INTELLIGENCE_GATEWAY_HUB_MANAGEMENT_KEY` | empty (off) | The T3 Code hub's management key (`openssl rand -hex 32`); with it, `/v0/management/` serves the broker logins' limits (Agent API gateway, above) |
+  | none | `INTELLIGENCE_GATEWAY_HUB_ACCOUNT` | empty | The username whose broker logins the hub serves; needed with the key |
 
   The CA file is never in Git: the gateway reads it once at start (a missing, unparsable, non-CA
   or mismatched file stops it) and never writes it or its key anywhere. Run tokens are opaque and looked up by hash, so there is no signing key to configure.
