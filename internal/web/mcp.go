@@ -270,7 +270,9 @@ func mcpTools() []mcpTool {
 		tool("readme", "Start here: Intelligence SQL guide, relation map, example queries for runs, events, agents and transcripts, and reviewed workflow proposals. All app state reads use query; proposals require browser approval to apply.", map[string]any{}),
 		tool("schema_overview", "Find public tables and views with descriptions. Call describe_table for exact columns before writing SQL. Returns columns, rows, rowCount and truncated.", map[string]any{}),
 		tool("describe_table", "Describe exact columns of one public table or view (unqualified name).", map[string]any{"table": str("Public relation name")}, "table"),
-		tool("query", "Run one read-only SQL query as this account. Default 1000, maximum 10000 rows; 5-second default timeout. No writes or multiple statements.", map[string]any{"query": str("SQL; discover schema and columns first")}, "query"),
+		// No required list: query takes the SQL as either `query` or its alias `sql` (the name sibling
+		// SQL tools use); mcpQuery requires exactly one of them.
+		tool("query", "Run one read-only SQL query as this account. Pass the SQL as query (or its alias sql, never both). Default 1000, maximum 10000 rows; 5-second default timeout. No writes or multiple statements.", map[string]any{"query": str("SQL; discover schema and columns first"), "sql": str("Alias for query; pass one or the other")}),
 	}, append(proposalMCPTools(), workflowMCPTools()...)...)
 }
 
@@ -326,11 +328,24 @@ func mcpQuery(name string, raw json.RawMessage) (string, []any, int, error) {
 		}
 	}
 	var p struct {
-		Query, Table string
-		Limit        int
+		Query, SQL, Table string
+		Limit             int
 	}
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return bad(err.Error())
+	}
+	if name == "query" {
+		_, hasQuery := fields["query"]
+		_, hasSQL := fields["sql"]
+		if hasQuery && hasSQL {
+			return bad("invalid argument: use either query or sql, not both")
+		}
+		if hasSQL {
+			p.Query = p.SQL
+		}
+		if strings.TrimSpace(p.Query) == "" {
+			return bad("required argument: query (or sql)")
+		}
 	}
 	if p.Limit == 0 {
 		p.Limit = defaultSQLLimit
