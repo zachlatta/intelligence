@@ -69,18 +69,17 @@ func transcriptPage(cfg Config, reg *fleet.Registry, w http.ResponseWriter, r *h
 		http.NotFound(w, r)
 		return
 	}
-	tr, err := reg.Transcript(r.Context(), host, agentID, 0)
+	tr, earlier, err := reg.TranscriptTail(r.Context(), host, agentID, 0, transcriptPageEntries)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	stats := transcriptStats{Entries: len(tr.Entries)}
-	for _, e := range tr.Entries {
-		switch e.Kind {
-		case "user_message":
-			stats.Turns++
-		case "tool_call":
-			stats.Tools++
+	var stats transcriptStats
+	if err == nil {
+		var cerr error
+		if stats.Entries, stats.Turns, stats.Tools, cerr = reg.TranscriptCounts(r.Context(), host, agentID); cerr != nil {
+			http.Error(w, cerr.Error(), http.StatusInternalServerError)
+			return
 		}
 	}
 	base := "/hosts/" + host + "/agents/" + agentID
@@ -94,7 +93,7 @@ func transcriptPage(cfg Config, reg *fleet.Registry, w http.ResponseWriter, r *h
 	_ = transcriptTmpl.Execute(w, map[string]any{
 		"Host": host, "Agent": agent, "Workspace": ws, "Siblings": siblings, "Transcript": tr, "Synced": err == nil,
 		"Now": cfg.Now(), "Base": base, "Stats": stats, "Live": err == nil && live(agent), "Blocks": blocks,
-		"BlocksData": blocksData{Base: base, Blocks: blocks, Now: cfg.Now()}, "Resources": res,
+		"BlocksData": blocksData{Base: base, Blocks: blocks, Now: cfg.Now(), Earlier: earlier}, "Resources": res,
 		"Panels": panelsFor(host, ws),
 		"Chat": map[string]string{"Commands": "/api/hosts/" + host + "/commands", "PendingSQL": pendingMessagesSQL(host, agentID),
 			"QueueTTL": queuedMessageTTL, "Dictation": dictationPath(cfg)},
@@ -131,16 +130,30 @@ func panelsFor(host string, ws *fleet.WorkspaceAgents) panels {
 	}
 }
 
-// transcriptBlocks sends the blocks from seq `from` on, for a live page to replace its tail with.
+// transcriptPageEntries is how many of its latest entries an agent's page renders, and how many
+// more each press of its "Show earlier" button loads: rendering every entry of a long transcript
+// (thousands, megabytes of tool output) held the page's first byte for seconds.
+const transcriptPageEntries = 200
+
+// transcriptBlocks sends the blocks from seq `from` on, for a live page to replace its tail with,
+// or, given `before`, the transcriptPageEntries entries before that seq, for the page to put above
+// its first block (with a button for the next page when there are more).
 func transcriptBlocks(cfg Config, reg *fleet.Registry, w http.ResponseWriter, r *http.Request) {
 	host, agentID := r.PathValue("host"), r.PathValue("agent")
 	from, _ := strconv.Atoi(r.URL.Query().Get("from"))
+	before, _ := strconv.Atoi(r.URL.Query().Get("before"))
 	agent, _, _, err := agentContext(r, reg, host, agentID)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	tr, err := reg.Transcript(r.Context(), host, agentID, from)
+	var tr fleet.Transcript
+	earlier := 0
+	if before > 0 {
+		tr, earlier, err = reg.TranscriptTail(r.Context(), host, agentID, before, transcriptPageEntries)
+	} else {
+		tr, err = reg.Transcript(r.Context(), host, agentID, from)
+	}
 	if agent == nil || errors.Is(err, pgx.ErrNoRows) {
 		http.NotFound(w, r)
 		return
@@ -154,7 +167,7 @@ func transcriptBlocks(cfg Config, reg *fleet.Registry, w http.ResponseWriter, r 
 	w.Header().Set("X-Epoch", tr.Epoch)
 	w.Header().Set("X-Agent-Status", agent.Status)
 	_ = blocksTmpl.ExecuteTemplate(w, "blocks", blocksData{Base: "/hosts/" + host + "/agents/" + agentID,
-		Blocks: buildBlocks(tr.Entries), Now: cfg.Now()})
+		Blocks: buildBlocks(tr.Entries), Now: cfg.Now(), Earlier: earlier})
 }
 
 var entryTmpl = template.Must(template.New("entry").Funcs(template.FuncMap{"short": short}).Parse(`<!doctype html>

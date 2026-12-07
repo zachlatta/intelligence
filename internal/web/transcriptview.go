@@ -385,6 +385,9 @@ type blocksData struct {
 	Base   string // the agent's page, for entry links
 	Blocks []block
 	Now    time.Time
+	// Earlier is the first block's seq when the transcript has entries before it, which a button
+	// above the blocks loads (GET <Base>/blocks?before=Earlier); 0 when it has none.
+	Earlier int
 }
 
 // nodeText is the text of n's children (an image's alt text).

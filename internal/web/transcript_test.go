@@ -2,7 +2,9 @@ package web
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -146,5 +148,59 @@ func TestAgentWorkspaceReadsOnlyTheAgentsWorkspace(t *testing.T) {
 	}
 	if rec := get(t, h, "/hosts/host-1/agents/a9000000-0000-4000-8000-000000000009", nil); rec.Code != http.StatusNotFound {
 		t.Fatalf("unknown agent page: %d, want 404", rec.Code)
+	}
+}
+
+// A long transcript's page renders its latest entries only, so its first byte does not wait on
+// the whole transcript (one of about 4,000 entries took seconds in production): the earlier ones
+// load a page at a time from a button at the top. Its counts are still the whole transcript's.
+func TestTranscriptPageRendersOnlyItsLatestEntries(t *testing.T) {
+	t.Parallel()
+	h := reported(t)
+	total := transcriptPageEntries*2 + 50
+	var es []hostclient.TranscriptEntry
+	for i := 1; i <= total; i++ {
+		kind := "assistant_message"
+		if i%10 == 0 {
+			kind = "user_message"
+		}
+		es = append(es, tentry(i, fmt.Sprintf(`{"type":%q,"text":"message-%04d"}`, kind, i)))
+	}
+	for i := 0; i < len(es); i += 200 {
+		sendBatch(t, h, batch(i == 0, "ep1", es[i:min(i+200, len(es))]...))
+	}
+	msg := func(i int) string { return fmt.Sprintf("message-%04d", i) }
+	first := total - transcriptPageEntries + 1
+	page := get(t, h, "/hosts/host-1/agents/"+agentA1, nil).Body.String()
+	for _, want := range []string{msg(first), msg(total), fmt.Sprintf(`data-before="%d"`, first),
+		fmt.Sprintf("%d entries", total), fmt.Sprintf("%d turns", total/10)} {
+		if !strings.Contains(page, want) {
+			t.Errorf("page misses %q", want)
+		}
+	}
+	if strings.Contains(page, msg(first-1)) || strings.Contains(page, msg(1)) {
+		t.Error("page rendered entries before its latest ones")
+	}
+
+	base := "/hosts/host-1/agents/" + agentA1 + "/blocks?before="
+	earlier := get(t, h, base+strconv.Itoa(first), nil)
+	if earlier.Code != http.StatusOK || earlier.Header().Get("X-Epoch") != "ep1" {
+		t.Fatalf("earlier blocks: %d, epoch %q", earlier.Code, earlier.Header().Get("X-Epoch"))
+	}
+	next := first - transcriptPageEntries
+	body := earlier.Body.String()
+	if !strings.Contains(body, msg(first-1)) || !strings.Contains(body, msg(next)) || strings.Contains(body, msg(first)) ||
+		strings.Contains(body, msg(next-1)) || !strings.Contains(body, fmt.Sprintf(`data-before="%d"`, next)) {
+		t.Errorf("earlier blocks should be the page before seq %d, with a button for the rest", first)
+	}
+	oldest := get(t, h, base+strconv.Itoa(next), nil).Body.String()
+	if !strings.Contains(oldest, msg(1)) || !strings.Contains(oldest, msg(next-1)) || strings.Contains(oldest, msg(next)) ||
+		strings.Contains(oldest, "data-before") {
+		t.Error("the oldest page should hold the rest, with no button")
+	}
+	// a live page's tail is unchanged
+	if tail := get(t, h, "/hosts/host-1/agents/"+agentA1+"/blocks?from="+strconv.Itoa(total-1), nil).Body.String(); !strings.Contains(tail, msg(total)) ||
+		strings.Contains(tail, msg(total-2)) || strings.Contains(tail, "data-before") {
+		t.Error("the live tail changed")
 	}
 }

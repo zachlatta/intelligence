@@ -153,6 +153,47 @@ func (r *Registry) TranscriptPage(ctx context.Context, host, agentID string, fro
 	return t, err
 }
 
+// TranscriptTail is agentID's last limit entries on host before seq before (0: the latest), in
+// seq order, and the first of them when the transcript has entries before it (0 when it has
+// none); pgx.ErrNoRows when none is synced.
+func (r *Registry) TranscriptTail(ctx context.Context, host, agentID string, before, limit int) (Transcript, int, error) {
+	var t Transcript
+	if err := r.p.QueryRow(ctx, "SELECT epoch, synced_at FROM transcripts WHERE host = $1 AND agent_id = $2", host, agentID).
+		Scan(&t.Epoch, &t.SyncedAt); err != nil {
+		return t, 0, err
+	}
+	t.SyncedAt = t.SyncedAt.UTC()
+	// one more than limit, to see whether any come before
+	rows, err := r.p.Query(ctx, `SELECT * FROM (SELECT seq_start, seq_end, turn_id, provider, at, item, kind, tool, status, text
+		FROM transcript_entries WHERE host = $1 AND agent_id = $2 AND ($3 = 0 OR seq_start < $3)
+		ORDER BY seq_start DESC LIMIT $4 + 1) e ORDER BY seq_start`, host, agentID, before, limit)
+	if err != nil {
+		return t, 0, err
+	}
+	var e Entry
+	var at *time.Time
+	var item []byte
+	_, err = pgx.ForEachRow(rows, []any{&e.SeqStart, &e.SeqEnd, &e.TurnID, &e.Provider, &at, &item, &e.Kind, &e.Tool,
+		&e.Status, &e.Text}, func() error {
+		e.At, e.Item = deref(at), json.RawMessage(append([]byte(nil), item...))
+		t.Entries = append(t.Entries, e)
+		return nil
+	})
+	if err != nil || len(t.Entries) <= limit {
+		return t, 0, err
+	}
+	t.Entries = t.Entries[1:]
+	return t, t.Entries[0].SeqStart, nil
+}
+
+// TranscriptCounts are how many entries agentID's transcript on host has, how many of them are
+// user messages (its turns) and how many tool calls.
+func (r *Registry) TranscriptCounts(ctx context.Context, host, agentID string) (entries, turns, tools int, err error) {
+	err = r.p.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE kind = 'user_message'), count(*) FILTER (WHERE kind = 'tool_call')
+		FROM transcript_entries WHERE host = $1 AND agent_id = $2`, host, agentID).Scan(&entries, &turns, &tools)
+	return entries, turns, tools, err
+}
+
 // storable is item ready for a jsonb column. Postgres text cannot hold NUL, which tool output
 // sometimes carries: each NUL in a string becomes U+FFFD.
 func storable(item json.RawMessage) (json.RawMessage, error) {

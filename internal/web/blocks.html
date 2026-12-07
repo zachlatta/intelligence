@@ -1,4 +1,4 @@
-{{define "blocks"}}{{range .Blocks}}{{template "block" (pair $ .)}}{{end}}{{end}}
+{{define "blocks"}}{{if .Earlier}}<button type="button" class="btn ghost sm earlier" data-before="{{.Earlier}}">Show earlier entries</button>{{end}}{{range .Blocks}}{{template "block" (pair $ .)}}{{end}}{{end}}
 
 {{define "block"}}{{$d := .A}}{{$b := .B}}
 <section class="blk blk-{{$b.Kind}}{{if $b.TurnStart}} turn{{end}}" data-seq="{{$b.Seq}}" data-kind="{{$b.Kind}}">

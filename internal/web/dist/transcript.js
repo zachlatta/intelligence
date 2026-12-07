@@ -494,9 +494,60 @@
       });
       return n;
     };
+    let loading;
+    const loadEarlier = () => {
+      loading ??= (async () => {
+        const btn = main.querySelector(":scope > button.earlier");
+        if (!btn)
+          return false;
+        btn.disabled = true;
+        try {
+          const r = await fetch((main.dataset.base ?? "") + "/blocks?before=" + (btn.dataset.before ?? ""), { cache: "no-store" });
+          if (!r.ok)
+            return false;
+          if (r.headers.get("X-Epoch") !== main.dataset.epoch) {
+            location.reload();
+            return false;
+          }
+          const tpl = document.createElement("template");
+          tpl.innerHTML = await r.text();
+          localize(tpl.content);
+          const below = document.body.scrollHeight - window.scrollY;
+          btn.replaceWith(tpl.content);
+          window.scrollTo({ top: document.body.scrollHeight - below });
+          return true;
+        } finally {
+          btn.disabled = false;
+          loading = undefined;
+        }
+      })();
+      return loading;
+    };
+    main.addEventListener("click", (ev) => {
+      if (ev.target instanceof Element && ev.target.closest("button.earlier")?.parentElement === main) {
+        loadEarlier().then((more) => {
+          if (more)
+            filter();
+        });
+      }
+    });
+    let loadingAll = false;
+    const loadAll = async () => {
+      if (loadingAll)
+        return;
+      loadingAll = true;
+      try {
+        while (await loadEarlier()) {}
+        filter();
+      } finally {
+        loadingAll = false;
+      }
+    };
     let timer;
     const filter = () => {
       const q = (search?.value || "").trim().toLowerCase();
+      if (q && !loadingAll && main.querySelector(":scope > button.earlier"))
+        loadAll();
       unmark();
       let blocks = 0;
       let marks = 0;
