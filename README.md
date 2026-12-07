@@ -4271,10 +4271,26 @@ origin (another site's request is refused with 403), and those with a body must 
   A project that is always the same repository is picked from those the workflow's host reported
   (its workspaces' `project_root`s), or typed. The “Run this workflow” dialog takes the run's task;
   with `ASSEMBLYAI_API_KEY` set, its mic button or ⌘D/Ctrl+D uses the shared dictation controls.
-- `GET /workflow-runs/{id}`: a run: its project, the orchestrator and its sub-agents, each step's
-  state, how long the run spent on it (summed over its visits, each visit in the tooltip; the
-  current step so far) and what happened in it, and, while it waits, the orchestrator's note with a reply box,
-  which takes dictation.
+- `GET /workflow-runs/{id}`: a run. At the top, a stepper over the project finder and every step:
+  each step's state (done, skipped, sent back, running, asking you, failed), how long the run
+  spent on it (summed over its visits, each visit in the tooltip; the current step so far), and
+  what the run is doing now. Below it, **Activity**: the live chat of the run's agents (the
+  stream below), with tabs for each agent. Beside it, while the run waits, the orchestrator's note
+  with a reply box (and Approve sign-off on a sign-off), or, while it works, **Additional input**;
+  both take dictation. The side column has the request, the agents, each step's instructions and
+  events, and What happened.
+- `GET /api/workflow-runs/{id}/stream`: Server-Sent Events that keep the run page live, read
+  through the signed-in account's read-only role (401 signed out, 404 for a run it cannot see).
+  `run` (status, step, current activity) first and on every change; `agents` (the run's agents in
+  tree order, each with its role and transcript link) first and on every change; `run_event`, each
+  of `workflow_run_events` rendered as the page shows it, with its step titles and whether it is
+  a move; `blocks`, each agent's transcript as the transcript page's blocks (a message, reasoning,
+  or a run of tool calls folded to one line each), starting from its last 150 entries, then its
+  tail again whenever the transcript changes (`from`: the blocks it replaces start there; `reset`:
+  a new transcript replaces all of them); `ready` once that is sent; and `done` a few seconds
+  after the run finishes. Each event that moves the stream on has an id; reconnecting with it as
+  `Last-Event-ID` sends only what came after. It reads what `/api/sql` can read: a push of it, not
+  a new kind of state.
 - `POST /api/workflows` with `{"name", "description", "definition"}`: 201 `{"id", "version": 1}`;
   400 for a definition that cannot run. `PUT /api/workflows/{id}`, the same body: the next version.
   Either takes an optional `"variantOf"` (a source workflow's id, or `""` for none): Model variants, above.

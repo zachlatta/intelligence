@@ -1,5 +1,8 @@
-// Workflow run detail page (/workflow-runs/{id}): live refresh, resume/retry/start/cancel,
-// reply/additional input with attachments and dictation, and temporary secrets.
+// Workflow run detail page (/workflow-runs/{id}): the live chat of its agents (workflows_run/chat),
+// live refresh of the sections around it, resume/retry/start/cancel, reply/additional input with
+// attachments and dictation, and temporary secrets.
+
+import { mountRunChat, type RunChat } from "./workflows_run/chat";
 
 const mainEl = document.querySelector<HTMLElement>("main[data-run-id]");
 const run = mainEl?.dataset.runId ?? "";
@@ -290,6 +293,18 @@ function bind(): void {
   }
 }
 
+// keepOpen opens and closes next's <details> as the reader left cur's, matched in order, so a
+// refresh keeps the steps and history they unfolded.
+function keepOpen(cur: Element, next: Element): void {
+  const mine = cur.querySelectorAll("details");
+  const theirs = next.querySelectorAll("details");
+  if (mine.length !== theirs.length) return;
+  mine.forEach((d, i) => {
+    const n = theirs[i];
+    if (n) n.open = d.open;
+  });
+}
+
 // Keep the page current and retain drafts when the run switches between input and reply.
 async function refresh(all?: boolean): Promise<void> {
   if (sending && !all) return;
@@ -321,9 +336,11 @@ async function refresh(all?: boolean): Promise<void> {
       ($("#ask .card-head")?.innerHTML ?? "") === (next.querySelector("#ask .card-head")?.innerHTML ?? "");
     const keep =
       listening || (hasSecretInput && !all) || (sameAsk && !all) || (reply?.id === nextReply?.id && writing && !all);
-    for (const id of ["live", "steps", "run-secrets"].concat(keep ? [] : ["ask"])) {
+    // run-side holds steps and run-secrets; a page without it (or a test's) has them alone
+    for (const id of ["live", "run-side", "steps", "run-secrets"].concat(keep ? [] : ["ask"])) {
       const n = next.getElementById(id);
       const cur = document.getElementById(id);
+      if (n && cur) keepOpen(cur, n);
       if (n && cur && n.innerHTML !== cur.innerHTML) {
         if (id === "ask") {
           if (reply) drafts.set(reply.id, untouchedDraft ? "" : reply.value);
@@ -342,4 +359,26 @@ async function refresh(all?: boolean): Promise<void> {
 }
 
 bind();
-setInterval(() => void refresh(), 4000);
+
+// The chat follows the run's stream; a change to the run (its state, or a move) refreshes the
+// sections around it at once. Without the stream (it is reconnecting) the page refreshes every 4
+// seconds; with it, every 20, for the times that age.
+let chat: RunChat | null = null;
+let soon: ReturnType<typeof setTimeout> | undefined;
+const chatSection = $("#chat");
+if (chatSection && run && typeof EventSource !== "undefined") {
+  chat = mountRunChat(chatSection, {
+    run,
+    onRunChange: () => {
+      clearTimeout(soon);
+      soon = setTimeout(() => void refresh(), 250);
+    },
+    formatTime: globalThis.localTime ? (d: Date) => globalThis.localTime?.format("time", d) ?? "" : undefined,
+  });
+}
+let ticks = 0;
+setInterval(() => {
+  ticks++;
+  if (chat?.stream?.readyState === 1 && ticks % 5 !== 0) return;
+  void refresh();
+}, 4000);

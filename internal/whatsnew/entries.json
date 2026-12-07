@@ -1,5 +1,13 @@
 [
   {
+    "id": "run-page-live-chat",
+    "released": "2026-12-07",
+    "title": "Watch a run live on its page",
+    "summary": "A workflow run's page (/workflow-runs/…) now opens with a progress bar of every step: the active one, which are done or skipped, how long each took, and what the run is doing now. Below it, Activity streams what the orchestrator and its sub-agents write and run as it happens, with tool calls folded to one line and step moves, asks and replies in between. Tabs show one agent alone. It follows the newest unless you scroll up; Jump to latest brings you back. An ask, or a sign-off, shows above it.",
+    "media": "run-page-live-chat.gif",
+    "mediaAlt": "A local run page with throwaway data: a stepper over Find the project, Plan the change, Build and test, Independent review, Sign-off and Land on main, then an Activity panel where a builder agent's messages, file edits and test runs stream in, the orchestrator says it is moving on, a divider reads Build and test → Independent review, and the stepper moves to Independent review."
+  },
+  {
     "id": "client-gateway-tokens",
     "released": "2026-12-07",
     "title": "Long-lived gateway tokens for T3 Code",

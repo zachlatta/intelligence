@@ -127,7 +127,7 @@ func TestRunSummaryHeadingRefresh(t *testing.T) {
 	page := get(t, h, "/workflow-runs/"+run, nil).Body.String()
 	live, heading, request := strings.Index(page, `<div id="live">`), strings.Index(page, "<h1>"), strings.Index(page, `<div class="request">`)
 	if live < 0 || heading <= live || heading >= request || !strings.Contains(page, `src="/workflows_run.js"`) ||
-		!strings.Contains(string(workflowsRunJS), `["live", "steps", "run-secrets"]`) {
+		!strings.Contains(string(workflowsRunJS), `["live", "run-side", "steps", "run-secrets"]`) {
 		t.Fatal("heading must be inside the refreshed live block")
 	}
 	if !strings.Contains(string(workflowsRunJS), "document.title = next.title") {

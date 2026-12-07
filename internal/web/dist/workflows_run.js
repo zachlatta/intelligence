@@ -1,4 +1,421 @@
 (() => {
+  // internal/web/ts/api/sse.ts
+  function openSSEStream(url, opts) {
+    const es = new EventSource(url);
+    if (opts.onOpen) {
+      es.onopen = () => {
+        opts.onOpen?.();
+      };
+    }
+    if (opts.onError) {
+      es.onerror = (ev) => {
+        opts.onError?.(ev);
+      };
+    }
+    for (const eventName of opts.events) {
+      es.addEventListener(eventName, (ev) => {
+        const me = ev;
+        const lastEventId = me?.lastEventId || "";
+        const handler = opts.on?.[eventName];
+        if (!opts.onEvent && !handler)
+          return;
+        const data = JSON.parse(me.data);
+        if (opts.onEvent) {
+          opts.onEvent({ type: eventName, data, lastEventId });
+        }
+        if (handler) {
+          handler(data, lastEventId);
+        }
+      });
+    }
+    return {
+      get raw() {
+        return es;
+      },
+      get readyState() {
+        return es.readyState;
+      },
+      close() {
+        es.close();
+      }
+    };
+  }
+
+  // internal/web/ts/workflows_run/chat.ts
+  var NEAR_END = 48;
+  function moveTitle(e) {
+    const step = e.stepTitle ? e.stepTitle : "the step";
+    switch (e.kind) {
+      case "next":
+        return e.toStepTitle ? `✓ ${step} → ${e.toStepTitle}` : `✓ ${step} done`;
+      case "skip":
+        return e.toStepTitle ? `↷ Skipped ${step} → ${e.toStepTitle}` : `↷ Skipped ${step}`;
+      case "back":
+        return `↩ Sent back to ${e.toStepTitle || "an earlier step"}`;
+      case "done":
+        return "✓ Run finished";
+      case "fail":
+        return "✕ Run failed";
+      case "cancel":
+        return "Run canceled";
+      case "ask":
+        return e.toStepTitle ? `? Asked you ahead, for ${e.toStepTitle}` : `? Asking you${e.stepTitle ? ` at ${e.stepTitle}` : ""}`;
+      case "reply":
+        return "↪ Reply sent";
+      case "signoff_approved":
+        return "✓ Sign-off approved";
+      case "signoff_required":
+        return "Sign-off needs you";
+      case "started":
+        return "Run started";
+      case "submitted":
+        return "Submitted";
+      case "workspace":
+        return "Orchestrator started";
+      case "stalled":
+        return "Stalled";
+      case "resume":
+        return "Resumed";
+      default:
+        return e.kind;
+    }
+  }
+  function shortLabel(a) {
+    if (a.role === "orchestrator")
+      return "Orchestrator";
+    if (a.role === "project")
+      return "Project finder";
+    return a.title || a.id;
+  }
+  function at(el) {
+    return Number(el.dataset.at || 0);
+  }
+  function mountRunChat(section, opts) {
+    const scroller = section.querySelector("#chat-scroll");
+    const log = section.querySelector("#chat-log");
+    const tabs = section.querySelector("#agent-tabs");
+    const jump = section.querySelector("#jump-latest");
+    const status = section.querySelector("#stream-status");
+    const dot = section.querySelector("#stream-dot");
+    const activity = section.querySelector("#show-activity");
+    const transcriptLink = section.querySelector("#open-transcript");
+    const fmt = opts.formatTime ?? ((d) => d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }));
+    const agents = new Map;
+    let selected = "";
+    let following = true;
+    let unseen = 0;
+    let stream = null;
+    let finished = false;
+    let lastState = null;
+    let order = 0;
+    const setStatus = (text, live) => {
+      if (status)
+        status.textContent = text;
+      if (dot) {
+        dot.classList.toggle("on", live === true);
+        dot.classList.toggle("off", live === false);
+      }
+    };
+    const atEnd = () => !scroller || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= NEAR_END;
+    const toEnd = () => {
+      if (scroller)
+        scroller.scrollTop = scroller.scrollHeight;
+    };
+    const showJump = () => {
+      if (!jump)
+        return;
+      jump.hidden = following;
+      jump.textContent = unseen > 0 ? `${unseen} new · Jump to latest ↓` : "Jump to latest ↓";
+    };
+    scroller?.addEventListener("scroll", () => {
+      following = atEnd();
+      if (following)
+        unseen = 0;
+      showJump();
+    });
+    jump?.addEventListener("click", () => {
+      following = true;
+      unseen = 0;
+      toEnd();
+      showJump();
+    });
+    activity?.addEventListener("change", () => {
+      section.classList.toggle("show-activity", activity.checked);
+      if (following)
+        toEnd();
+    });
+    const visible = (el) => {
+      if (!selected)
+        return true;
+      if (el.dataset.agent)
+        return el.dataset.agent === selected;
+      return el.classList.contains("ci-move");
+    };
+    const relink = () => {
+      if (!log)
+        return;
+      let prevAgent = "";
+      for (const child of Array.from(log.children)) {
+        const el = child;
+        if (el.hidden)
+          continue;
+        const agent = el.classList.contains("ci-block") ? el.dataset.agent || "" : "";
+        el.classList.toggle("cont", agent !== "" && agent === prevAgent);
+        prevAgent = agent;
+      }
+    };
+    const place = (el) => {
+      if (!log)
+        return;
+      el.dataset.order = String(++order);
+      el.hidden = !visible(el);
+      const t = at(el);
+      let after = log.lastElementChild;
+      while (after && at(after) > t)
+        after = after.previousElementSibling;
+      if (after)
+        after.after(el);
+      else
+        log.prepend(el);
+    };
+    const agentLabel = (id) => {
+      const a = agents.get(id);
+      if (!a)
+        return id;
+      return shortLabel(a);
+    };
+    const header = (agent, when) => {
+      const who = document.createElement("div");
+      who.className = "ci-who";
+      const name = document.createElement("span");
+      name.className = "ci-agent";
+      const a = agents.get(agent);
+      if (a?.role === "orchestrator")
+        name.classList.add("orchestrator");
+      const link = document.createElement("a");
+      link.href = a?.url || "#";
+      link.textContent = agentLabel(agent);
+      name.append(link);
+      who.append(name);
+      if (when) {
+        const t = document.createElement("time");
+        t.dateTime = when.toISOString();
+        t.textContent = fmt(when);
+        who.append(t);
+      }
+      return who;
+    };
+    const added = (n) => {
+      relink();
+      if (n === 0)
+        return;
+      if (following) {
+        toEnd();
+      } else {
+        unseen += n;
+        showJump();
+      }
+    };
+    const onBlocks = (b) => {
+      if (!log)
+        return;
+      for (const el of Array.from(log.querySelectorAll(".ci-block, .ci-earlier"))) {
+        if (el.dataset.agent !== b.agentId)
+          continue;
+        if (b.reset || el.classList.contains("ci-block") && Number(el.dataset.seq) >= b.from)
+          el.remove();
+      }
+      let fresh = 0;
+      let prevAt = 0;
+      for (const blk of b.blocks) {
+        const el = document.createElement("div");
+        el.className = "ci ci-block";
+        el.dataset.agent = b.agentId;
+        el.dataset.seq = String(blk.seq);
+        el.dataset.kind = blk.kind;
+        const when = blk.at ? new Date(blk.at) : null;
+        const t = when ? when.getTime() : prevAt;
+        prevAt = t;
+        el.dataset.at = String(t);
+        el.append(header(b.agentId, when));
+        const body = document.createElement("div");
+        body.innerHTML = blk.html;
+        el.append(...Array.from(body.childNodes));
+        place(el);
+        fresh++;
+      }
+      if (b.truncated && b.blocks.length > 0) {
+        const first = b.blocks[0];
+        const el = document.createElement("p");
+        el.className = "ci ci-earlier";
+        el.dataset.agent = b.agentId;
+        el.dataset.at = String(first?.at ? new Date(first.at).getTime() - 1 : 0);
+        const a = document.createElement("a");
+        a.href = b.url;
+        a.textContent = `Earlier from ${agentLabel(b.agentId)}: open the full transcript ↗`;
+        el.append(a);
+        place(el);
+      }
+      added(b.reset ? 0 : fresh);
+      if (b.reset && following)
+        toEnd();
+    };
+    const onEvent = (e) => {
+      if (!log || log.querySelector(`[data-event-id="${e.id}"]`))
+        return;
+      const el = document.createElement("div");
+      el.dataset.eventId = String(e.id);
+      el.dataset.at = String(new Date(e.at).getTime());
+      const html = document.createElement("div");
+      html.innerHTML = e.html;
+      if (e.transition) {
+        el.className = `ci ci-move mv-${e.kind}`;
+        const mv = document.createElement("div");
+        mv.className = "mv";
+        const title = document.createElement("span");
+        title.className = "mv-title";
+        title.textContent = moveTitle(e);
+        const text = document.createElement("span");
+        text.className = "mv-text";
+        text.append(...Array.from(html.childNodes));
+        const t = document.createElement("time");
+        t.dateTime = e.at;
+        t.className = "ev-time";
+        t.textContent = fmt(new Date(e.at));
+        mv.append(title, text, t);
+        el.append(mv);
+      } else {
+        el.className = `ci ci-event${e.kind === "status" ? " status" : ""}`;
+        const t = document.createElement("time");
+        t.dateTime = e.at;
+        t.className = "ev-time";
+        t.textContent = fmt(new Date(e.at));
+        el.append(t, ...Array.from(html.childNodes));
+      }
+      place(el);
+      added(e.kind === "status" && !section.classList.contains("show-activity") ? 0 : 1);
+      if (e.transition)
+        opts.onRunChange?.(lastState ?? {});
+    };
+    const renderTabs = () => {
+      if (!tabs)
+        return;
+      const make = (id, label, running) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "agent-tab";
+        b.setAttribute("role", "tab");
+        b.dataset.agent = id;
+        b.setAttribute("aria-selected", String(id === selected));
+        if (id) {
+          const d = document.createElement("span");
+          d.className = running ? "ag-dot on" : "ag-dot";
+          b.append(d);
+        }
+        b.append(label);
+        return b;
+      };
+      const list = [make("", "All agents", false)];
+      for (const a of agents.values()) {
+        const b = make(a.id, shortLabel(a), a.status === "running");
+        b.title = `${a.title || a.id} · ${a.provider}${a.model ? ` · ${a.model}` : ""} · ${a.status}`;
+        list.push(b);
+      }
+      tabs.replaceChildren(...list);
+    };
+    const select = (agent) => {
+      selected = agents.has(agent) ? agent : "";
+      for (const b of Array.from(tabs?.querySelectorAll(".agent-tab") ?? [])) {
+        b.setAttribute("aria-selected", String((b.dataset.agent || "") === selected));
+      }
+      for (const child of Array.from(log?.children ?? [])) {
+        const el = child;
+        el.hidden = !visible(el);
+      }
+      const a = agents.get(selected);
+      if (transcriptLink) {
+        const target = a ?? Array.from(agents.values()).find((x) => x.role === "orchestrator");
+        if (target) {
+          transcriptLink.href = target.url;
+          transcriptLink.hidden = false;
+          transcriptLink.textContent = `Open ${a ? `${shortLabel(a)}'s` : "the orchestrator's"} full transcript ↗`;
+        }
+      }
+      relink();
+      following = true;
+      unseen = 0;
+      toEnd();
+      showJump();
+    };
+    tabs?.addEventListener("click", (ev) => {
+      const b = ev.target?.closest(".agent-tab");
+      if (b)
+        select(b.dataset.agent || "");
+    });
+    const onAgents = (list) => {
+      agents.clear();
+      for (const a of list)
+        agents.set(a.id, a);
+      renderTabs();
+      if (selected && !agents.has(selected))
+        select("");
+      for (const el of Array.from(log?.querySelectorAll(".ci-block .ci-agent a") ?? [])) {
+        const id = el.closest(".ci-block")?.dataset.agent || "";
+        if (agents.has(id))
+          el.textContent = agentLabel(id);
+      }
+    };
+    const onRun = (s) => {
+      const changed = lastState !== null && (lastState.status !== s.status || lastState.step !== s.step || lastState.currentActivity !== s.currentActivity);
+      lastState = s;
+      if (changed)
+        opts.onRunChange?.(s);
+    };
+    stream = openSSEStream(`/api/workflow-runs/${encodeURIComponent(opts.run)}/stream`, {
+      events: ["run", "agents", "run_event", "blocks", "ready", "done"],
+      onOpen: () => setStatus("Live", true),
+      onError: () => {
+        if (!finished)
+          setStatus("Reconnecting…", false);
+      },
+      on: {
+        run: onRun,
+        agents: (d) => onAgents(d.agents),
+        run_event: onEvent,
+        blocks: onBlocks,
+        ready: (s) => {
+          onRun(s);
+          setStatus(s.terminal ? "Run finished" : "Live", !s.terminal);
+          following = true;
+          toEnd();
+        },
+        done: (s) => {
+          finished = true;
+          onRun(s);
+          setStatus("Run finished", false);
+          stream?.close();
+        }
+      }
+    });
+    return {
+      get stream() {
+        return stream;
+      },
+      get following() {
+        return following;
+      },
+      get selected() {
+        return selected;
+      },
+      select,
+      jumpToLatest: () => jump?.click(),
+      close: () => {
+        finished = true;
+        stream?.close();
+      }
+    };
+  }
+
   // internal/web/ts/workflows_run.ts
   var mainEl = document.querySelector("main[data-run-id]");
   var run = mainEl?.dataset.runId ?? "";
@@ -295,6 +712,17 @@
       });
     }
   }
+  function keepOpen(cur, next) {
+    const mine = cur.querySelectorAll("details");
+    const theirs = next.querySelectorAll("details");
+    if (mine.length !== theirs.length)
+      return;
+    mine.forEach((d, i) => {
+      const n = theirs[i];
+      if (n)
+        n.open = d.open;
+    });
+  }
   async function refresh(all) {
     if (sending && !all)
       return;
@@ -319,9 +747,11 @@
       const writing = hasSecretInput || Boolean(reply && (reply.value && !untouchedDraft || hasFiles || document.activeElement === reply));
       const sameAsk = Boolean(reply && nextReply && reply.id === nextReply.id) && ($("#note")?.innerHTML ?? "") === (next.getElementById("note")?.innerHTML ?? "") && ($("#ask-prefill")?.outerHTML ?? "") === (next.getElementById("ask-prefill")?.outerHTML ?? "") && ($("#ask .card-head")?.innerHTML ?? "") === (next.querySelector("#ask .card-head")?.innerHTML ?? "");
       const keep = listening || hasSecretInput && !all || sameAsk && !all || reply?.id === nextReply?.id && writing && !all;
-      for (const id of ["live", "steps", "run-secrets"].concat(keep ? [] : ["ask"])) {
+      for (const id of ["live", "run-side", "steps", "run-secrets"].concat(keep ? [] : ["ask"])) {
         const n = next.getElementById(id);
         const cur = document.getElementById(id);
+        if (n && cur)
+          keepOpen(cur, n);
         if (n && cur && n.innerHTML !== cur.innerHTML) {
           if (id === "ask") {
             if (reply)
@@ -338,5 +768,24 @@
     } catch {}
   }
   bind();
-  setInterval(() => void refresh(), 4000);
+  var chat = null;
+  var soon;
+  var chatSection = $("#chat");
+  if (chatSection && run && typeof EventSource !== "undefined") {
+    chat = mountRunChat(chatSection, {
+      run,
+      onRunChange: () => {
+        clearTimeout(soon);
+        soon = setTimeout(() => void refresh(), 250);
+      },
+      formatTime: globalThis.localTime ? (d) => globalThis.localTime?.format("time", d) ?? "" : undefined
+    });
+  }
+  var ticks = 0;
+  setInterval(() => {
+    ticks++;
+    if (chat?.stream?.readyState === 1 && ticks % 5 !== 0)
+      return;
+    refresh();
+  }, 4000);
 })();

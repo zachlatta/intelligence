@@ -43,6 +43,14 @@ var workflowsTmpl = template.Must(template.New("workflows").Funcs(localFuncs).Fu
 		return template.JS(b), err //nolint:gosec // JSON from the server's own values, in a script
 	},
 	"add": func(a, b int) int { return a + b },
+	// stepsFinished and stepsPercent: how many of a run's steps are done or skipped, and what share
+	"stepsFinished": stepsFinished,
+	"stepsPercent": func(steps []stepView) int {
+		if len(steps) == 0 {
+			return 0
+		}
+		return stepsFinished(steps) * 100 / len(steps)
+	},
 	"kind": func(k string) string {
 		return map[string]string{"step": "Step", "gate": "Gate", "signoff": "Sign-off"}[k]
 	},
@@ -790,6 +798,7 @@ func (r runRow) Live() bool {
 }
 
 type runEvent struct {
+	ID           int64
 	Kind         string
 	Step, ToStep *int
 	Text         string
@@ -846,6 +855,16 @@ func (s stepView) SpentDetail() string {
 		parts[len(parts)-1] += " so far"
 	}
 	return fmt.Sprintf("%d visits: %s", len(s.Visits), strings.Join(parts, ", "))
+}
+
+func stepsFinished(steps []stepView) int {
+	n := 0
+	for _, s := range steps {
+		if s.State == "done" || s.State == "skipped" {
+			n++
+		}
+	}
+	return n
 }
 
 func stepViews(r runRow, events []runEvent, visits []stepVisit, now time.Time) []stepView {
@@ -1264,6 +1283,37 @@ func workflowPage(cfg Config, a *app, v viewer) http.HandlerFunc {
 }
 
 // runPage: GET /workflow-runs/{id}: a run's steps, agents and what happened, and the note it waits on.
+// readRunPageEvents are run runID's events after event afterID (0 for all), oldest first, as its
+// page shows them: a model suggestion reads as its saved choice (its full text stays in SQL), and
+// an input carries how far its delivery got.
+func readRunPageEvents(ctx context.Context, p *pgxpool.Pool, runID string, afterID int64) ([]runEvent, error) {
+	rows, err := p.Query(ctx, `SELECT e.id,e.kind,e.step,e.to_step,e.text,e.at,s.snapshot->'selected',s.token,
+            CASE WHEN i.delivered THEN 'delivered'
+                 WHEN i.pending AND i.command_id IS NULL THEN 'queued'
+                 WHEN i.pending THEN 'pending'
+                 WHEN i.event_id IS NOT NULL THEN 'failed' ELSE '' END, COALESCE(c.error, ''),
+            COALESCE(e.api_key_id::text, ''), COALESCE(ek.name, ''), COALESCE(e.mcp_token_id::text, '')
+            FROM workflow_run_events e
+            LEFT JOIN workflow_model_suggestions s ON s.id=e.suggestion_id
+            LEFT JOIN workflow_run_inputs i ON i.event_id=e.id AND i.run_id=e.run_id AND e.kind='input'
+            LEFT JOIN commands c ON c.id=i.command_id
+            LEFT JOIN workflow_api_keys ek ON ek.id=e.api_key_id
+            WHERE e.run_id=$1 AND e.id>$2 ORDER BY e.id`, runID, afterID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (runEvent, error) {
+		var e runEvent
+		var selected []byte
+		var token *string
+		err := row.Scan(&e.ID, &e.Kind, &e.Step, &e.ToStep, &e.Text, &e.At, &selected, &token, &e.InputStatus, &e.InputError, &e.APIKeyID, &e.APIKeyName, &e.MCPTokenID)
+		if err == nil && e.Kind == "model_suggestion" {
+			e.Text = modelSuggestionLine(selected, token)
+		}
+		return e, err
+	})
+}
+
 func runPage(cfg Config, v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
@@ -1287,33 +1337,7 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 			return
 		}
 		run := runs[0]
-		// A model suggestion reads as its saved choice; its full text stays in SQL.
-		rows, err = v.pool.Query(ctx, `SELECT e.kind,e.step,e.to_step,e.text,e.at,s.snapshot->'selected',s.token,
-            CASE WHEN i.delivered THEN 'delivered'
-                 WHEN i.pending AND i.command_id IS NULL THEN 'queued'
-                 WHEN i.pending THEN 'pending'
-                 WHEN i.event_id IS NOT NULL THEN 'failed' ELSE '' END, COALESCE(c.error, ''),
-            COALESCE(e.api_key_id::text, ''), COALESCE(ek.name, ''), COALESCE(e.mcp_token_id::text, '')
-            FROM workflow_run_events e
-            LEFT JOIN workflow_model_suggestions s ON s.id=e.suggestion_id
-            LEFT JOIN workflow_run_inputs i ON i.event_id=e.id AND i.run_id=e.run_id AND e.kind='input'
-            LEFT JOIN commands c ON c.id=i.command_id
-            LEFT JOIN workflow_api_keys ek ON ek.id=e.api_key_id
-            WHERE e.run_id=$1 ORDER BY e.id`, id)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		events, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (runEvent, error) {
-			var e runEvent
-			var selected []byte
-			var token *string
-			err := row.Scan(&e.Kind, &e.Step, &e.ToStep, &e.Text, &e.At, &selected, &token, &e.InputStatus, &e.InputError, &e.APIKeyID, &e.APIKeyName, &e.MCPTokenID)
-			if err == nil && e.Kind == "model_suggestion" {
-				e.Text = modelSuggestionLine(selected, token)
-			}
-			return e, err
-		})
+		events, err := readRunPageEvents(ctx, v.pool, id, 0)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return

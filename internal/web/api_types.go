@@ -1,6 +1,8 @@
 package web
 
 import (
+	"time"
+
 	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -137,4 +139,70 @@ type verifyDevboxResponse struct {
 	DevboxID string `json:"devboxId"`
 	HostName string `json:"hostName"`
 	State    string `json:"state"`
+}
+
+// The run page's stream (GET /api/workflow-runs/{id}/stream): what it sends, by event name.
+
+// runStreamRun is the run's state: "run" when it changes, and "done" when the stream ends.
+type runStreamRun struct {
+	Status          string `json:"status"`
+	StatusLabel     string `json:"statusLabel"`
+	Step            int    `json:"step"`
+	StepTitle       string `json:"stepTitle"`
+	CurrentActivity string `json:"currentActivity"`
+	Terminal        bool   `json:"terminal"`
+}
+
+// runStreamAgent is one of the run's agents: its project finder, its orchestrator, or a sub-agent.
+type runStreamAgent struct {
+	ID       string `json:"id"`
+	Title    string `json:"title"`
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
+	Status   string `json:"status"`
+	ParentID string `json:"parentId"`
+	Depth    int    `json:"depth"`
+	Role     string `json:"role"` // project, orchestrator, sub-agent
+	URL      string `json:"url"`  // its transcript page
+}
+
+// runStreamAgents is "agents": the run's agents, in tree order, whenever they change.
+type runStreamAgents struct {
+	Agents []runStreamAgent `json:"agents"`
+}
+
+// runStreamEvent is "run_event": one of the run's events (a move, an ask, a reply, an activity
+// update), rendered as the page shows it.
+type runStreamEvent struct {
+	ID          int64     `json:"id"`
+	Kind        string    `json:"kind"`
+	Step        *int      `json:"step"`
+	ToStep      *int      `json:"toStep"`
+	StepTitle   string    `json:"stepTitle"`
+	ToStepTitle string    `json:"toStepTitle"`
+	At          time.Time `json:"at" tstype:"string"`
+	HTML        string    `json:"html"`
+	Transition  bool      `json:"transition"` // a move between steps, an ask, a reply, the start or the end
+}
+
+// runStreamBlock is one transcript block (a message, reasoning, or a run of tool calls), rendered
+// as the agent's transcript page shows it.
+type runStreamBlock struct {
+	Seq  int        `json:"seq"`
+	At   *time.Time `json:"at" tstype:"string | null"`
+	Kind string     `json:"kind"`
+	HTML string     `json:"html"`
+}
+
+// runStreamBlocks is "blocks": an agent's blocks from seq From on, which replace the ones the page
+// has from there (all of them when Reset: a new transcript). Truncated: earlier blocks were left
+// out; the whole transcript is at URL.
+type runStreamBlocks struct {
+	AgentID   string           `json:"agentId"`
+	Epoch     string           `json:"epoch"`
+	From      int              `json:"from"`
+	Reset     bool             `json:"reset"`
+	Truncated bool             `json:"truncated"`
+	URL       string           `json:"url"`
+	Blocks    []runStreamBlock `json:"blocks"`
 }

@@ -105,6 +105,60 @@ export interface SubmitRunSecretsRequest {
   approve?: boolean;
 }
 
+export interface RunStreamRun {
+  status: string;
+  statusLabel: string;
+  step: number;
+  stepTitle: string;
+  currentActivity: string;
+  terminal: boolean;
+}
+
+export interface RunStreamAgent {
+  id: string;
+  title: string;
+  provider: string;
+  model: string;
+  status: string;
+  parentId: string;
+  depth: number;
+  role: string;
+  url: string;
+}
+
+export interface RunStreamAgents {
+  agents: RunStreamAgent[];
+}
+
+export interface RunStreamEvent {
+  id: number;
+  kind: string;
+  step?: number | null;
+  toStep?: number | null;
+  stepTitle: string;
+  toStepTitle: string;
+  at: string;
+  html: string;
+  transition: boolean;
+}
+
+export interface RunStreamBlock {
+  seq: number;
+  at?: string | null;
+  kind: string;
+  html: string;
+}
+
+export interface RunStreamBlocks {
+  agentId: string;
+  epoch: string;
+  from: number;
+  reset: boolean;
+  truncated: boolean;
+  url: string;
+  blocks: RunStreamBlock[];
+}
+
 export interface DevboxRepoSpec {
   repo: string;
   directory?: string;
@@ -281,6 +335,23 @@ export interface DevboxRunView {
   status: string;
   from_host?: string;
 }
+
+export interface RunSSEEventMap {
+  run: RunStreamRun;
+  agents: RunStreamAgents;
+  run_event: RunStreamEvent;
+  blocks: RunStreamBlocks;
+  ready: RunStreamRun;
+  done: RunStreamRun;
+}
+
+export type RunSSEEvent =
+  | { type: "run"; data: RunStreamRun; lastEventId: string }
+  | { type: "agents"; data: RunStreamAgents; lastEventId: string }
+  | { type: "run_event"; data: RunStreamEvent; lastEventId: string }
+  | { type: "blocks"; data: RunStreamBlocks; lastEventId: string }
+  | { type: "ready"; data: RunStreamRun; lastEventId: string }
+  | { type: "done"; data: RunStreamRun; lastEventId: string };
 
 export interface DevboxesSSEEventMap {
   devboxes: DevboxesPayload;

@@ -412,11 +412,12 @@
 <span class="meta">{{if .Run.ActivityWaitingOn}}waiting on {{.Run.ActivityWaitingOn}}{{else}}{{if and .Run.ActivityETAEstimated (.Run.ActivityETAAt .Now)}}about {{with .Run.ActivityETAAt .Now}}{{at . "clock"}}{{end}} (estimate){{else}}ETA {{with .Run.ActivityETAAt .Now}}{{at . "minute"}}{{else}}unknown{{end}}{{end}}{{end}}</span>{{end}}
 
 {{define "run"}}{{template "wfhead" .Run.Title}}
-<main class="container page" data-run-id="{{.Run.ID}}">
+<link rel="stylesheet" href="/run_page.css">
+<main class="container page run-page" data-run-id="{{.Run.ID}}" data-host="{{.Run.Host}}" data-orchestrator="{{.Run.Orchestrator}}" data-step="{{.Run.Step}}">
 <div class="crumbs"><a href="/workflows">Workflows</a><span class="sep">/</span>{{if .Run.WorkflowDeleted}}<span>{{.Run.Workflow}} (deleted)</span>{{else}}<a href="/workflows/{{.Run.WorkflowID}}">{{.Run.Workflow}}</a>{{end}}<span class="sep">/</span>run</div>
 <div id="live">
-<div class="page-head">
-  <div><h1>{{.Run.Title}}</h1>
+<div class="page-head run-head">
+  <div class="run-title"><h1>{{.Run.Title}}</h1>
     <div class="run-meta"><span class="status {{.Run.StatusClass}}">{{.Run.StatusLabel}}</span>
       <span><b>{{.Run.Workflow}}</b> v{{.Run.Version}}{{if .Run.WorkflowDeleted}} (deleted){{end}}</span><span>on <b class="mono">{{.Run.Host}}</b></span>
       {{if .Run.Repo}}<span><b class="mono">{{.Run.Repo}}</b>{{if .Run.Branch}} @ <span class="mono">{{.Run.Branch}}</span>{{end}}</span>{{end}}
@@ -426,25 +427,24 @@
       <span>{{plural (len .Agents) "agent"}}</span><span>{{if .Run.ResumeQueued}}answered {{ago .Now .Run.ResumeQueuedAt}}{{else if eq .Run.Status "queued"}}queued {{ago .Now .Run.CreatedAt}}{{else}}started {{ago .Now .Run.CreatedAt}}{{end}}</span></div></div>
   <div class="actions">{{if eq .Run.Status "dependency_blocked"}}<button class="btn sm primary" id="start-anyway">Start anyway</button>{{end}}{{if eq .Run.Status "stalled"}}<button class="btn sm" id="resume">Resume</button>{{end}}{{if and (eq .Run.Status "failed") (not .Run.WorkflowDeleted) (not .Run.RetriedTo) (not .Run.NothingRan)}}<button class="btn sm primary" id="retry">Retry</button>{{end}}{{if eq .Run.Status "queued"}}<button class="btn sm primary" id="start-now">Start now</button>{{else if .Run.RetryInQueue}}<button class="btn sm primary" id="start-now" title="Send this retry now, ahead of the queue, whatever the host's load">Start retry now</button>{{end}}{{if .Run.Live}}<button class="btn sm" id="cancel">Cancel run</button>{{end}}</div>
 </div>
+<nav class="stepper" id="progress" aria-label="Workflow progress">
+  {{with .Steps}}<div class="stepper-bar" role="progressbar" aria-label="Steps finished" aria-valuemin="0" aria-valuemax="{{len .}}" aria-valuenow="{{stepsFinished .}}"><span style="width:{{stepsPercent .}}%"></span></div>{{end}}
+  <ol>
+    <li class="sp {{if .Run.ProjectSelected}}sp-done{{else if eq .Run.Status "finding_project"}}sp-running{{else}}sp-pending{{end}} sp-pre"><span class="sp-dot" aria-hidden="true">{{if .Run.ProjectSelected}}✓{{else}}·{{end}}</span>
+      <span class="sp-text"><span class="sp-kind">Start</span><span class="sp-title">Find the project</span><span class="sp-meta">{{if .Run.ProjectSelected}}{{if .Run.Repo}}<span class="mono">{{.Run.Repo}}</span>{{else}}home directory{{end}}{{else if eq .Run.Status "finding_project"}}choosing…{{else if eq .Run.Status "queued"}}queued{{else}}not found{{end}}</span></span></li>
+    {{range .Steps}}<li class="sp sp-{{.State}} k-{{.Kind}}"{{if or (eq .State "running") (eq .State "asking") (eq .State "stalled")}} aria-current="step"{{end}} data-step="{{add .N -1}}"><span class="sp-dot" aria-hidden="true">{{if eq .State "done"}}✓{{else if eq .State "skipped"}}↷{{else if eq .State "failed"}}✕{{else if eq .State "asking"}}?{{else}}{{.N}}{{end}}</span>
+      <span class="sp-text"><span class="sp-kind">{{kind .Kind}} {{.N}}</span><span class="sp-title">{{.Title}}</span><span class="sp-meta">{{.Label}}{{with .SpentLabel}} · {{.}}{{end}}{{if gt (len .Visits) 1}} · {{len .Visits}}×{{end}}</span></span></li>
+    {{end}}
+  </ol>
+</nav>
+{{if .Run.CurrentActivity}}<section class="run-activity now" aria-label="Current activity"><span class="now-label">{{if .Run.Live}}Now{{else}}Last{{end}}</span>{{template "activity" .}}</section>{{end}}
 {{if .Run.RetriedTo}}<p class="banner note">Retried as <a href="/workflow-runs/{{.Run.RetriedTo}}">run {{runPrefix .Run.RetriedTo}}</a>.</p>{{end}}
-{{if .Run.CurrentActivity}}<section class="card card-body run-activity" aria-label="Current activity">{{template "activity" .}}</section>{{end}}
-<p class="banner {{if not .Run.MissingAnswer}}note{{end}}">{{.Run.AnswerTiming}}{{with .Run.UncheckedTiming}} · {{.}}{{end}} · Asked {{at .Run.RequestedAt "minute"}}</p>
-{{if .Run.Answers}}<section class="card"><div class="card-head"><h2>Answers sent</h2></div><div class="card-body"><ul class="events">{{range .Run.Answers}}<li><b>{{.Channel}}</b> · message <code>{{.MessageID}}</code> · thread <code>{{.ThreadID}}</code> · {{at .SentAt "full"}} · {{if .Checked}}checked{{else}}unchecked{{end}}</li>{{end}}</ul></div></section>{{end}}
-<div class="request">{{.Run.Input}}</div>
-{{if .VoiceMemos}}<section class="card"><div class="card-head"><h2>Voice memo that started this run</h2><span class="grow"></span><a class="btn sm ghost" href="/workflows/voice-memos">All voice memos</a></div><div class="card-body">{{template "voice-memo-rows" .VoiceMemos}}</div></section>{{end}}
-{{if .Emails}}<section class="card"><div class="card-head"><h2>Email thread</h2><span class="meta grow">what each email in it did</span><a class="btn sm ghost" href="/workflows/email">All email</a></div>
-  <div class="card-body"><ul class="events">{{range .Emails}}<li><span class="t">{{at .ReceivedAt "short"}}</span><b>{{.Who}}</b> · {{or .Subject "(no subject)"}} · <span class="badge {{.Badge}}">{{.Label}}</span>{{with .Reason}} <span class="meta">{{.}}</span>{{end}}</li>{{end}}</ul></div></section>{{end}}
 {{if eq .Run.Status "waiting_dependency"}}<p class="banner note" id="waiting-dependency-note">Approved and waiting on upstream dependencies. This run does not consume host capacity while waiting and starts automatically once its dependencies are satisfied.{{with .Run.Error}} <span id="start-check-wait">{{localText .}}</span>{{end}}</p>{{end}}
 {{if eq .Run.Status "dependency_blocked"}}<div class="banner" id="dependency-blocked-note" role="alert"><strong>{{or .Run.Error "Blocked on dependency: an upstream dependency failed or was canceled."}}</strong> Choose <b>Start anyway</b> (human-only) to override and start this run, or <b>Cancel run</b>.</div>{{end}}
-{{if or .Dependencies .Dependents}}<section class="card" id="dependencies"><div class="card-head"><h2>Dependency graph</h2></div><div class="card-body">
-{{if .Dependencies}}<p class="meta"><strong>Waiting on:</strong></p><ul class="events">{{range .Dependencies}}<li><a href="{{.URL}}">{{or .Title .ShortID}}</a> <span class="badge">{{.Status}}</span> <span class="meta">{{.Kind}} {{.ShortID}} · {{.Condition}} · {{.State}}{{with .Host}} · {{.}}{{end}}{{with .Repo}} · <span class="mono">{{.}}</span>{{end}}</span></li>{{end}}</ul>{{end}}
-{{if .Dependents}}<p class="meta"><strong>Depended on by:</strong></p><ul class="events">{{range .Dependents}}<li><a href="{{.URL}}">{{or .Title .ShortID}}</a> <span class="badge">{{.Status}}</span> <span class="meta">{{.Kind}} {{.ShortID}} · {{.Condition}}</span></li>{{end}}</ul>{{end}}
-</div></section>{{end}}
 {{if eq .Run.Status "queued"}}{{if .Run.ResumeQueued}}<p class="banner note" id="resume-queued-note">{{if eq .Run.Position 1}}Answered — first in queue{{else}}Answered — queued at the front{{end}} ({{.Run.InLine}}): {{localText .Run.QueueReason}}. It resumes ahead of normal queued runs once the host has room; <b>Start now</b> resumes it anyway.</p>{{else}}<p class="banner note">Queued, {{.Run.InLine}}: {{localText .Run.QueueReason}}. It starts by itself once the host has room, immediate-priority runs and answered runs first, then oldest first, though a lighter run that fits may go ahead of a heavier one; <b>Start now</b> starts it anyway.</p>{{end}}{{end}}
 {{if eq .Run.Status "parked_signoff"}}<p class="banner note" id="parked-signoff-note">Parked for your sign-off — not holding room on <span class="mono">{{.Run.Host}}</span>. Intelligence's sign-off policy found this change needs you (the reasons are in the events below). Only <b>Approve sign-off</b> moves it past this step; runs that do not depend on it go on meanwhile.</p>{{end}}
 {{if eq .Run.Status "waiting"}}<p class="banner note" id="waiting-queue-note">Waiting on you — not holding the queue on <span class="mono">{{.Run.Host}}</span>. Its agents are parked so other runs can use the host; once you answer, it goes to the front of the queue and resumes when there is room.</p>{{end}}
 {{if and (eq .Run.HostAvailability "away") (or (eq .Run.Status "finding_project") (eq .Run.Status "starting") (eq .Run.Status "running") (eq .Run.Status "waiting") (eq .Run.Status "stalled"))}}<p class="banner note" id="host-away">{{.Run.Host}} comes and goes and is away (asleep or offline). This run's agents are paused there; it carries on by itself when {{.Run.Host}} is back, and no new work starts there meanwhile.</p>{{end}}
-<p class="meta">Estimated run memory: {{memoryGiB .Run.EstimatedMemory}} GiB{{if .Run.Repo}} for <span class="mono">{{.Run.Repo}}</span>{{end}}.</p>
 {{if eq .Run.Status "stalled"}}<p class="banner">{{.Run.Error}}</p>{{end}}
 {{if eq .Run.Status "failed"}}{{if .Run.NothingRan}}<div class="banner" id="nothing-ran" role="alert"><strong>Nothing ran.</strong> This run stopped before any agent started, so no work was done and nothing changed.{{if and (not .Run.WorkflowDeleted) (not .Run.RetriedTo)}} <button class="btn sm primary" id="retry">Retry</button>{{end}}{{with .Run.Error}}<div class="meta">Why it stopped: {{localText .}}</div>{{end}}</div>{{else}}<p class="banner">{{or .Run.Error "The orchestrator marked the run failed."}}</p>{{end}}{{end}}
 {{if .Run.RetryStatus}}<div class="banner note" id="start-retry" role="status">
@@ -460,9 +460,29 @@
 {{if .ArchiveStatus}}<p class="banner{{if and (ne .ArchiveStatus "failed") (ne .ArchiveStatus "expired")}} note{{end}}">Workspace archive: {{.ArchiveStatus}}{{if .ArchiveError}} — {{.ArchiveError}}{{end}}</p>{{end}}
 </div>
 <p class="banner" id="error" role="alert" hidden></p>
+<div class="run-layout">
+<div class="run-main">
+<section class="card chat" id="chat" aria-label="Live activity">
+  <div class="chat-head">
+    <h2>Activity</h2>
+    <span class="stream-state"><span class="live-dot" id="stream-dot" aria-hidden="true"></span><span id="stream-status" role="status">{{if .Run.Live}}Connecting…{{else}}Loading…{{end}}</span></span>
+    <span class="grow"></span>
+    <label class="chat-toggle"><input type="checkbox" id="show-activity"> Activity updates</label>
+  </div>
+  <div class="agent-tabs" id="agent-tabs" role="tablist" aria-label="Whose activity to show">
+    <button type="button" role="tab" class="agent-tab" data-agent="" aria-selected="true">All agents</button>
+    {{range .Agents}}<button type="button" role="tab" class="agent-tab" data-agent="{{.ID}}" aria-selected="false"><span class="ag-dot{{if eq .Status "running"}} on{{end}}"></span>{{or .Title .ID}}</button>{{end}}
+  </div>
+  <div class="chat-scroll" id="chat-scroll" tabindex="0">
+    <div class="chat-log" id="chat-log" aria-live="polite" aria-relevant="additions"></div>
+    <p class="chat-empty" id="chat-empty">{{if .Run.Orchestrator}}Waiting for the agents' first words…{{else if .Run.Live}}The orchestrator's messages and tool calls show here as it works.{{else}}No agent ran.{{end}}</p>
+  </div>
+  <button type="button" class="btn sm jump-latest" id="jump-latest" hidden>Jump to latest ↓</button>
+  <div class="chat-foot" id="chat-foot"><a id="open-transcript" class="meta"{{if .Run.Orchestrator}} href="/hosts/{{.Run.Host}}/agents/{{.Run.Orchestrator}}"{{else}} hidden{{end}}>Open the full transcript ↗</a></div>
+</section>
 <div id="ask">{{if or (eq .Run.Status "waiting") (eq .Run.Status "parked_signoff") .AskAhead}}
 {{$cur := index .Run.Steps .Run.Step}}{{$human := and (not $.AskAhead) (or $cur.RequireHumanSignoff (eq .Run.Status "parked_signoff"))}}
-<section class="card note"><div class="card-head"><h2>The orchestrator is asking you</h2><span class="meta grow">{{if $.AskAhead}}ahead, for {{$.AskAhead}}: the run keeps going meanwhile, and waits there if it gets there first{{else}}at {{$cur.Title}}{{end}}</span></div>
+<section class="card note ask-card"><div class="card-head"><h2>The orchestrator is asking you</h2><span class="meta grow">{{if $.AskAhead}}ahead, for {{$.AskAhead}}: the run keeps going meanwhile, and waits there if it gets there first{{else}}at {{$cur.Title}}{{end}}</span></div>
   <div class="card-body"><div class="md" id="note">{{if $.AskAhead}}{{markdown $.AskAheadNote}}{{else}}{{markdown .Run.Note}}{{end}}</div>
     {{if $.PendingSecrets}}
     <div class="secret-box" id="secret-box">
@@ -506,14 +526,28 @@
     <div id="reply-attachments"></div>
   </div></section>
 {{else if eq .Run.Status "queued" "finding_project" "starting" "running" "stalled"}}
-<section class="card">
-  <div class="card-head"><h2 id="additional-input-heading">Additional input</h2></div>
+<section class="card composer-card">
+  <div class="card-head"><h2 id="additional-input-heading">Additional input</h2><span class="meta grow">steer the run: the orchestrator reads it next</span></div>
   <div class="card-body">
-    <div class="reply-host" data-submit="#send"{{if .Dictation}} data-dictation="{{.Dictation}}"{{end}}><textarea id="additional-input" aria-labelledby="additional-input-heading" placeholder="{{if and (eq .Run.Status "running" "stalled") .Run.Orchestrator}}Send a follow-up to the orchestrator.{{else}}Send guidance now; it will be delivered when the orchestrator starts.{{end}}"></textarea>
+    <div class="reply-host" data-submit="#send"{{if .Dictation}} data-dictation="{{.Dictation}}"{{end}}><textarea id="additional-input" rows="2" aria-labelledby="additional-input-heading" placeholder="{{if and (eq .Run.Status "running" "stalled") .Run.Orchestrator}}Send a follow-up to the orchestrator.{{else}}Send guidance now; it will be delivered when the orchestrator starts.{{end}}"></textarea>
       <div class="side"><button class="btn primary sm" id="send" data-run-action="input" title="⌘/Ctrl Enter">Send</button>{{if .Dictation}}{{template "dictationbutton"}}{{end}}</div></div>
     <div id="reply-attachments"></div>
   </div>
 </section>{{end}}</div>
+<p class="meta" id="input-saved" role="status" hidden>Note saved. See <a href="#run-history">What happened</a> for delivery status.</p>
+</div>
+<aside class="run-side" id="run-side">
+<section class="card side-card"><div class="card-head"><h2>Request</h2></div><div class="card-body"><div class="request">{{.Run.Input}}</div>
+  <p class="meta side-line {{if .Run.MissingAnswer}}missing{{end}}">{{.Run.AnswerTiming}}{{with .Run.UncheckedTiming}} · {{.}}{{end}} · Asked {{at .Run.RequestedAt "minute"}}</p>
+  <p class="meta side-line">Estimated run memory: {{memoryGiB .Run.EstimatedMemory}} GiB{{if .Run.Repo}} for <span class="mono">{{.Run.Repo}}</span>{{end}}.</p></div></section>
+{{if .Run.Answers}}<section class="card"><div class="card-head"><h2>Answers sent</h2></div><div class="card-body"><ul class="events">{{range .Run.Answers}}<li><b>{{.Channel}}</b> · message <code>{{.MessageID}}</code> · thread <code>{{.ThreadID}}</code> · {{at .SentAt "full"}} · {{if .Checked}}checked{{else}}unchecked{{end}}</li>{{end}}</ul></div></section>{{end}}
+{{if .VoiceMemos}}<section class="card"><div class="card-head"><h2>Voice memo that started this run</h2><span class="grow"></span><a class="btn sm ghost" href="/workflows/voice-memos">All voice memos</a></div><div class="card-body">{{template "voice-memo-rows" .VoiceMemos}}</div></section>{{end}}
+{{if .Emails}}<section class="card"><div class="card-head"><h2>Email thread</h2><span class="meta grow">what each email in it did</span><a class="btn sm ghost" href="/workflows/email">All email</a></div>
+  <div class="card-body"><ul class="events">{{range .Emails}}<li><span class="t">{{at .ReceivedAt "short"}}</span><b>{{.Who}}</b> · {{or .Subject "(no subject)"}} · <span class="badge {{.Badge}}">{{.Label}}</span>{{with .Reason}} <span class="meta">{{.}}</span>{{end}}</li>{{end}}</ul></div></section>{{end}}
+{{if or .Dependencies .Dependents}}<section class="card" id="dependencies"><div class="card-head"><h2>Dependency graph</h2></div><div class="card-body">
+{{if .Dependencies}}<p class="meta"><strong>Waiting on:</strong></p><ul class="events">{{range .Dependencies}}<li><a href="{{.URL}}">{{or .Title .ShortID}}</a> <span class="badge">{{.Status}}</span> <span class="meta">{{.Kind}} {{.ShortID}} · {{.Condition}} · {{.State}}{{with .Host}} · {{.}}{{end}}{{with .Repo}} · <span class="mono">{{.}}</span>{{end}}</span></li>{{end}}</ul>{{end}}
+{{if .Dependents}}<p class="meta"><strong>Depended on by:</strong></p><ul class="events">{{range .Dependents}}<li><a href="{{.URL}}">{{or .Title .ShortID}}</a> <span class="badge">{{.Status}}</span> <span class="meta">{{.Kind}} {{.ShortID}} · {{.Condition}}</span></li>{{end}}</ul>{{end}}
+</div></section>{{end}}
 <div id="run-secrets">{{if .Secrets}}{{$stored := false}}{{range .Secrets}}{{if not .Pending}}{{$stored = true}}{{end}}{{end}}{{if $stored}}
 <section class="card"><div class="card-head"><h2>Secrets</h2><span class="meta grow">given to this run; values are encrypted and never shown</span></div>
   <div class="card-body"><ul class="events secret-list">{{range .Secrets}}{{if not .Pending}}<li>
@@ -524,29 +558,27 @@
     {{else if eq .Status "dismissed"}}<span class="badge">not given</span> <span class="meta">{{if eq .Source "launch"}}not provided at launch{{else}}you replied without it{{end}}</span>
     {{else}}<span class="badge">asked</span>{{end}}
   </li>{{end}}{{end}}</ul></div></section>{{end}}{{end}}</div>
-<p class="meta" id="input-saved" role="status" hidden>Note saved. See <a href="#run-history">What happened</a> for delivery status.</p>
-<div id="steps" class="builder">
-  <div class="pipe">
-    <div class="node fixed"><div class="nh"><div><div class="kind">Before the orchestrator</div><div class="ttl">Find the project</div></div>
-      <span class="grow-r">{{if .Run.ProjectSelected}}<span class="status st-done">done</span>{{else if eq .Run.Status "finding_project"}}<span class="status st-running">running</span>{{else if eq .Run.Status "queued"}}<span class="status st-queued">queued</span>{{else}}<span class="status st-done">done</span>{{end}}</span></div>
-      <div class="nb">{{if .Run.ProjectSelected}}{{if .Run.Repo}}<span class="mono">{{.Run.Repo}}</span>{{if .Run.Branch}}, worktree <span class="mono">{{.Run.Branch}}</span>{{end}}{{else}}No repository: the home directory.{{end}}{{else if eq .Run.Status "queued"}}Waits in the queue for room on <span class="mono">{{.Run.Host}}</span>.{{else if eq .Run.Status "finding_project"}}An agent is choosing the repository.{{else}}Project selection did not finish.{{end}}
-        <ul class="events">{{range .Before}}<li><span class="t">{{at .At "time"}}</span>{{template "run-event-body" .}}</li>{{end}}</ul></div></div>
-    <div class="link{{if .Run.Orchestrator}} done{{end}}"></div>
-    <div class="node fixed"><div class="nh"><div><div class="kind">In the worktree</div><div class="ttl">Orchestrator and its sub-agents</div></div></div>
-      <div class="nb">{{if and .Run.ProjectSelected (eq .Run.Status "queued")}}<p>Orchestrator is waiting for host capacity.</p>{{end}}{{if .Agents}}<div class="tree">{{range .Agents}}<div class="ag" style="padding-left:{{.Depth}}.2rem"><span class="status{{if eq .Status "running"}} st-running{{end}}">{{.Status}}</span>
-        <a href="/hosts/{{$.Run.Host}}/agents/{{.ID}}">{{or .Title .ID}}</a><span class="meta">{{.Provider}}{{with .Model}} · {{.}}{{end}}</span></div>{{end}}</div>
-        {{else if .Run.Orchestrator}}Its agents show here once the host reports them.{{else if .Run.ProjectSelected}}{{if ne .Run.Status "queued"}}The project is selected; no orchestrator has been reported.{{end}}{{else}}Starts once the project is found.{{end}}</div></div>
-    <div class="link{{if .Run.Orchestrator}} done{{end}}"></div>
-    {{range $i, $s := .Steps}}
-    <div class="node k-{{.Kind}} r-{{.State}}"><div class="nh"><div style="min-width:0"><div class="kind">{{kind .Kind}} {{.N}}</div><div class="ttl">{{.Title}}</div></div>
-      <span class="grow-r">{{with .SpentLabel}}<span class="spent" title="{{$s.SpentDetail}}">{{.}}</span>{{end}}{{if gt (len .Visits) 1}}<span class="meta">{{len .Visits}} times</span>{{end}}<span class="status st-{{.State}}">{{.Label}}</span></span></div>
-      <div class="nb"><details><summary class="meta">Instructions</summary><div class="instr" style="-webkit-line-clamp:unset">{{.Instructions}}</div></details>
-        {{if .Events}}<ul class="events">{{range .Events}}<li><span class="t">{{at .At "time"}}</span>{{template "run-event-body" .}}</li>{{end}}</ul>{{end}}</div></div>
-    {{if lt (add $i 1) (len $.Steps)}}<div class="link{{if eq .State "done" "skipped"}} done{{end}}"></div>{{end}}
-    {{end}}
-  </div>
-  <aside class="card" id="run-history"><div class="card-head"><h2>What happened</h2></div><div class="card-body">
-    <ul class="events">{{range .Events}}<li><span class="t">{{at .At "short"}}</span>{{with .Step}}<b>{{add . 1}}.</b> {{end}}{{template "run-event-body" .}}</li>{{end}}</ul></div></aside>
+<div id="steps">
+<section class="card side-card" id="run-agents"><div class="card-head"><h2>Agents</h2><span class="meta grow">{{plural (len .Agents) "agent"}}</span></div><div class="card-body">
+  {{if and .Run.ProjectSelected (eq .Run.Status "queued")}}<p class="meta">Orchestrator is waiting for host capacity.</p>{{end}}
+  {{if .Agents}}<div class="tree">{{range .Agents}}<div class="ag" style="padding-left:{{.Depth}}.2rem"><span class="status{{if eq .Status "running"}} st-running{{end}}">{{.Status}}</span>
+    <a href="/hosts/{{$.Run.Host}}/agents/{{.ID}}">{{or .Title .ID}}</a><span class="meta">{{.Provider}}{{with .Model}} · {{.}}{{end}}</span></div>{{end}}</div>
+  {{else if .Run.Orchestrator}}<p class="meta">Its agents show here once the host reports them.</p>{{else if .Run.ProjectSelected}}{{if ne .Run.Status "queued"}}<p class="meta">The project is selected; no orchestrator has been reported.</p>{{end}}{{else}}<p class="meta">Starts once the project is found.</p>{{end}}</div></section>
+<section class="card side-card"><div class="card-head"><h2>Steps</h2></div><div class="card-body step-list">
+  <details class="step-detail"><summary><span class="status {{if .Run.ProjectSelected}}st-done{{else if eq .Run.Status "finding_project"}}st-running{{else if eq .Run.Status "queued"}}st-queued{{else}}st-done{{end}}">{{if .Run.ProjectSelected}}done{{else if eq .Run.Status "finding_project"}}running{{else if eq .Run.Status "queued"}}queued{{else}}done{{end}}</span><span class="sd-title">Find the project</span></summary>
+    <div class="nb">{{if .Run.ProjectSelected}}{{if .Run.Repo}}<span class="mono">{{.Run.Repo}}</span>{{if .Run.Branch}}, worktree <span class="mono">{{.Run.Branch}}</span>{{end}}{{else}}No repository: the home directory.{{end}}{{else if eq .Run.Status "queued"}}Waits in the queue for room on <span class="mono">{{.Run.Host}}</span>.{{else if eq .Run.Status "finding_project"}}An agent is choosing the repository.{{else}}Project selection did not finish.{{end}}
+    <ul class="events">{{range .Before}}<li><span class="t">{{at .At "time"}}</span>{{template "run-event-body" .}}</li>{{end}}</ul></div></details>
+  {{range $i, $s := .Steps}}
+  <details class="step-detail k-{{.Kind}} r-{{.State}}"{{if or (eq .State "running") (eq .State "asking") (eq .State "stalled")}} open{{end}}><summary><span class="status st-{{.State}}">{{.Label}}</span><span class="sd-title"><span class="sd-kind">{{kind .Kind}} {{.N}}</span> {{.Title}}</span>
+    <span class="sd-spent">{{with .SpentLabel}}<span class="spent" title="{{$s.SpentDetail}}">{{.}}</span>{{end}}{{if gt (len .Visits) 1}}<span class="meta">{{len .Visits}} times</span>{{end}}</span></summary>
+    <div class="nb"><div class="instr">{{.Instructions}}</div>
+      {{if .Events}}<ul class="events">{{range .Events}}<li><span class="t">{{at .At "time"}}</span>{{template "run-event-body" .}}</li>{{end}}</ul>{{end}}</div></details>
+  {{end}}
+</div></section>
+<details class="card side-card history" id="run-history"><summary class="card-head"><h2>What happened</h2><span class="meta grow">{{plural (len .Events) "event"}}</span></summary><div class="card-body">
+    <ul class="events">{{range .Events}}<li><span class="t">{{at .At "short"}}</span>{{with .Step}}<b>{{add . 1}}.</b> {{end}}{{template "run-event-body" .}}</li>{{end}}</ul></div></details>
+</div>
+</aside>
 </div>
 {{if .Dictation}}<script src="/dictation.js" defer></script>{{end}}
 <script src="/workflows_run.js" defer></script>

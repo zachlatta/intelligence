@@ -56,6 +56,14 @@ var apiTypeRegistry = []tsNamedType{
 	{tsName: "ReplyToRunRequest", goType: reflect.TypeFor[replyToRunRequest]()},
 	{tsName: "SubmitRunSecretsRequest", goType: reflect.TypeFor[submitRunSecretsRequest]()},
 
+	// The run page's stream (GET /api/workflow-runs/{id}/stream)
+	{tsName: "RunStreamRun", goType: reflect.TypeFor[runStreamRun]()},
+	{tsName: "RunStreamAgent", goType: reflect.TypeFor[runStreamAgent]()},
+	{tsName: "RunStreamAgents", goType: reflect.TypeFor[runStreamAgents]()},
+	{tsName: "RunStreamEvent", goType: reflect.TypeFor[runStreamEvent]()},
+	{tsName: "RunStreamBlock", goType: reflect.TypeFor[runStreamBlock]()},
+	{tsName: "RunStreamBlocks", goType: reflect.TypeFor[runStreamBlocks]()},
+
 	// Burst devbox proposal & management APIs
 	{tsName: "DevboxRepoSpec", goType: reflect.TypeFor[devbox.RepoSpec]()},
 	{tsName: "DevboxReadinessCheck", goType: reflect.TypeFor[hostclient.ReadinessCheck]()},
@@ -78,6 +86,18 @@ var apiTypeRegistry = []tsNamedType{
 }
 
 var apiSSEStreams = []tsSSEStreamSpec{
+	{
+		unionName: "RunSSEEvent",
+		mapName:   "RunSSEEventMap",
+		variants: []tsSSEVariant{
+			{eventName: "run", dataType: "RunStreamRun"},
+			{eventName: "agents", dataType: "RunStreamAgents"},
+			{eventName: "run_event", dataType: "RunStreamEvent"},
+			{eventName: "blocks", dataType: "RunStreamBlocks"},
+			{eventName: "ready", dataType: "RunStreamRun"},
+			{eventName: "done", dataType: "RunStreamRun"},
+		},
+	},
 	{
 		unionName: "DevboxesSSEEvent",
 		mapName:   "DevboxesSSEEventMap",
