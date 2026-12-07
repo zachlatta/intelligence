@@ -1,0 +1,662 @@
+(() => {
+  // internal/web/ts/mcp_app.ts
+  var APP_PROTOCOL = "2026-01-26";
+  var UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+  var FINISHED_RUN = new Set(["succeeded", "failed", "canceled"]);
+  var POLL_STEPS = [[2 * 60000, 3000], [15 * 60000, 1e4], [60 * 60000, 30000]];
+  var state = {
+    args: {},
+    toolError: "",
+    target: null,
+    details: null,
+    prefill: null,
+    status: null,
+    readError: "",
+    checkedAt: null,
+    polling: false
+  };
+  var host = window.parent;
+  var nextID = 1;
+  var pending = new Map;
+  var pollTimer;
+  var pollStarted = 0;
+  var tornDown = false;
+  var lastHeight = -1;
+  var lastRender = "";
+  var expanded = new Set;
+  var footEl = null;
+  var chatFor = "";
+  var initialized = false;
+  function isObj(v) {
+    return typeof v === "object" && v !== null && !Array.isArray(v);
+  }
+  function str(v) {
+    if (v === null || v === undefined)
+      return "";
+    return typeof v === "string" ? v : String(v);
+  }
+  function post(msg) {
+    host.postMessage(msg, "*");
+  }
+  function request(method, params) {
+    const id = nextID++;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      post({ jsonrpc: "2.0", id, method, params });
+    });
+  }
+  function notify(method, params) {
+    post({ jsonrpc: "2.0", method, params });
+  }
+  window.addEventListener("message", (ev) => {
+    if (ev.source !== host)
+      return;
+    const msg = ev.data;
+    if (!isObj(msg) || msg.jsonrpc !== "2.0")
+      return;
+    const id = msg.id;
+    const method = typeof msg.method === "string" ? msg.method : "";
+    if (!method && typeof id === "number") {
+      const p = pending.get(id);
+      if (!p)
+        return;
+      pending.delete(id);
+      if (isObj(msg.error))
+        p.reject(new Error(str(msg.error.message) || "host error"));
+      else
+        p.resolve(msg.result === undefined ? null : msg.result);
+      return;
+    }
+    const params = isObj(msg.params) ? msg.params : {};
+    switch (method) {
+      case "ui/notifications/tool-input":
+        state.args = isObj(params.arguments) ? params.arguments : {};
+        render();
+        return;
+      case "ui/notifications/tool-result":
+        onToolResult(params);
+        return;
+      case "ui/notifications/tool-cancelled":
+        state.toolError = "The tool call was cancelled.";
+        render();
+        return;
+      case "ui/notifications/host-context-changed":
+        applyHostContext(params);
+        return;
+      case "ui/resource-teardown":
+        teardown();
+        if (id !== undefined)
+          post({ jsonrpc: "2.0", id, result: {} });
+        return;
+    }
+    if (id !== undefined && method)
+      post({ jsonrpc: "2.0", id, error: { code: -32601, message: "method not found" } });
+  });
+  function applyHostContext(ctx) {
+    const root = document.documentElement;
+    if (ctx.theme === "dark" || ctx.theme === "light") {
+      root.dataset.theme = ctx.theme;
+      root.style.colorScheme = ctx.theme;
+    }
+    const styles = isObj(ctx.styles) ? ctx.styles : {};
+    const vars = isObj(styles.variables) ? styles.variables : {};
+    for (const [name, value] of Object.entries(vars)) {
+      if (/^--[A-Za-z0-9-]+$/.test(name) && typeof value === "string" && value.length < 500) {
+        root.style.setProperty(name, value);
+      }
+    }
+    reportSize();
+  }
+  function onToolResult(result) {
+    state.target = null;
+    state.toolError = "";
+    if (result.isError === true) {
+      const content = Array.isArray(result.content) ? result.content : [];
+      const text = content.map((c) => isObj(c) && c.type === "text" ? str(c.text) : "").join(`
+`).trim();
+      state.toolError = text || "The tool call failed.";
+      render();
+      return;
+    }
+    const sc = isObj(result.structuredContent) ? result.structuredContent : {};
+    const url = safeURL(str(sc.approvalURL) || str(sc.reviewURL));
+    if (str(sc.approvalURL) && UUID_RE.test(str(sc.id))) {
+      state.target = { kind: "proposal", id: str(sc.id), prefillId: "", url };
+    } else if (sc.target === "proposal" && UUID_RE.test(str(sc.proposalId))) {
+      state.target = { kind: "proposal", id: str(sc.proposalId), prefillId: uuidOr(sc.id), url };
+    } else if (sc.target === "ask" && UUID_RE.test(str(sc.runId))) {
+      state.target = { kind: "ask", id: str(sc.runId), prefillId: uuidOr(sc.id), url };
+    } else {
+      state.toolError = "This result has no proposal or run to show.";
+    }
+    render();
+    if (state.target) {
+      pollStarted = Date.now();
+      loadDetails().then(() => schedulePoll());
+    }
+  }
+  function uuidOr(v) {
+    const s = str(v);
+    return UUID_RE.test(s) ? s : "";
+  }
+  function safeURL(raw) {
+    try {
+      const u = new URL(raw);
+      return u.protocol === "https:" || u.protocol === "http:" ? u.href : "";
+    } catch {
+      return "";
+    }
+  }
+  async function query(sql) {
+    const res = await request("tools/call", { name: "query", arguments: { query: sql, limit: 5 } });
+    if (!isObj(res))
+      throw new Error("no result");
+    if (res.isError === true) {
+      const content = Array.isArray(res.content) ? res.content : [];
+      throw new Error(content.map((c) => isObj(c) ? str(c.text) : "").join(" ").trim() || "query failed");
+    }
+    const sc = isObj(res.structuredContent) ? res.structuredContent : {};
+    const cols = Array.isArray(sc.columns) ? sc.columns.map((c) => isObj(c) ? str(c.name) : "") : [];
+    const rows = Array.isArray(sc.rows) ? sc.rows : [];
+    return rows.map((r) => {
+      const row = {};
+      if (Array.isArray(r))
+        cols.forEach((name, i) => row[name] = r[i] ?? null);
+      return row;
+    });
+  }
+  var PROPOSAL_DETAILS_SQL = `SELECT /* mcp-app:proposal-details */ p.id, p.operation, p.summary, p.input, p.host, p.repo,
+       p.proposer, p.expires_at, p.effective_status, p.reject_reason, p.decided_at, p.started_run_id,
+       r.status AS run_status,
+       coalesce(p.proposed_state->>'name', p.before_state->>'name', w.name) AS workflow_name,
+       p.proposed_state->'definition'->>'host' AS workflow_host,
+       CASE WHEN p.before_state IS NULL THEN NULL ELSE jsonb_build_object('name', p.before_state->'name',
+         'description', p.before_state->'description', 'definition', p.before_state->'definition') END AS before_doc,
+       CASE WHEN p.proposed_state IS NULL THEN NULL ELSE jsonb_build_object('name', p.proposed_state->'name',
+         'description', p.proposed_state->'description', 'definition', p.proposed_state->'definition') END AS proposed_doc
+FROM workflow_proposal_status p
+LEFT JOIN workflows w ON w.id = p.workflow_id
+LEFT JOIN workflow_runs r ON r.id = p.started_run_id
+WHERE p.id = '$ID' LIMIT 1`;
+  var PROPOSAL_STATUS_SQL = `SELECT /* mcp-app:proposal-status */ p.id, p.operation, p.effective_status, p.reject_reason,
+       p.decided_at, p.started_run_id, r.status AS run_status
+FROM workflow_proposal_status p
+LEFT JOIN workflow_runs r ON r.id = p.started_run_id
+WHERE p.id = '$ID' LIMIT 1`;
+  var RUN_SQL = `SELECT /* mcp-app:run */ r.id, coalesce(nullif(r.task_summary, ''), r.title) AS title, r.host,
+       r.requested_repo, w.name AS workflow_name, v.definition->'steps'->r.step->>'title' AS step_title,
+       r.requested_at, r.status, r.note, r.error, r.answer_expected
+FROM workflow_runs r
+LEFT JOIN workflows w ON w.id = r.workflow_id
+LEFT JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
+WHERE r.id = '$ID' LIMIT 1`;
+  var PREFILL_SQL = `SELECT /* mcp-app:prefill */ id, target_kind, recommendation, note, summary, input, reply_text,
+       repo, host, status, active, created_by
+FROM workflow_prefills WHERE id = '$ID' LIMIT 1`;
+  var PROPOSAL_PREFILL_SQL = `SELECT /* mcp-app:proposal-prefill */ id, target_kind, recommendation, note, summary, input,
+       reply_text, repo, host, status, active, created_by
+FROM workflow_prefills WHERE proposal_id = '$ID' AND target_kind = 'proposal' AND active
+ORDER BY created_at DESC, id LIMIT 1`;
+  function sql(template, id) {
+    if (!UUID_RE.test(id))
+      throw new Error("not a UUID: " + id);
+    return template.replace("$ID", id);
+  }
+  function proposalSQL(id, full) {
+    return sql(full ? PROPOSAL_DETAILS_SQL : PROPOSAL_STATUS_SQL, id);
+  }
+  function runSQL(id) {
+    return sql(RUN_SQL, id);
+  }
+  function prefillSQL(t) {
+    return t.prefillId ? sql(PREFILL_SQL, t.prefillId) : sql(PROPOSAL_PREFILL_SQL, t.id);
+  }
+  function wantsPrefill(t) {
+    return t.prefillId !== "" || t.kind === "proposal";
+  }
+  async function loadDetails() {
+    const t = state.target;
+    if (!t)
+      return;
+    try {
+      const rows = await query(t.kind === "proposal" ? proposalSQL(t.id, true) : runSQL(t.id));
+      state.details = rows[0] ?? null;
+      state.status = state.details;
+      if (wantsPrefill(t))
+        state.prefill = (await query(prefillSQL(t)))[0] ?? null;
+      state.readError = state.details ? "" : "Not found in this account.";
+    } catch (e) {
+      state.readError = "Could not read live status: " + (e instanceof Error ? e.message : String(e));
+    }
+    state.checkedAt = new Date;
+    render();
+  }
+  async function refreshStatus() {
+    const t = state.target;
+    if (!t)
+      return;
+    if (!state.details)
+      return loadDetails();
+    try {
+      const rows = await query(t.kind === "proposal" ? proposalSQL(t.id, false) : runSQL(t.id));
+      if (rows[0])
+        state.status = rows[0];
+      if (t.prefillId)
+        state.prefill = (await query(prefillSQL(t)))[0] ?? state.prefill;
+      else if (wantsPrefill(t))
+        state.prefill = (await query(prefillSQL(t)))[0] ?? null;
+      state.readError = "";
+    } catch (e) {
+      state.readError = "Could not read live status: " + (e instanceof Error ? e.message : String(e));
+    }
+    state.checkedAt = new Date;
+    render();
+  }
+  function settled() {
+    const t = state.target;
+    const s = state.status;
+    if (!t || !s)
+      return false;
+    if (t.kind === "proposal") {
+      if (s.effective_status === "pending")
+        return false;
+      return !s.started_run_id || FINISHED_RUN.has(str(s.run_status));
+    }
+    return FINISHED_RUN.has(str(s.status));
+  }
+  function schedulePoll() {
+    clearTimeout(pollTimer);
+    state.polling = false;
+    if (tornDown || !state.target || settled()) {
+      render();
+      return;
+    }
+    const elapsed = Date.now() - pollStarted;
+    const step = POLL_STEPS.find(([until]) => elapsed < until);
+    if (!step) {
+      render();
+      return;
+    }
+    state.polling = true;
+    render();
+    pollTimer = setTimeout(() => {
+      if (document.hidden)
+        return schedulePoll();
+      refreshStatus().then(() => schedulePoll());
+    }, step[1]);
+  }
+  function teardown() {
+    tornDown = true;
+    clearTimeout(pollTimer);
+    state.polling = false;
+  }
+  function statusLabel() {
+    const t = state.target;
+    const s = state.status;
+    if (!t || !s)
+      return ["Loading", "muted"];
+    const run = (st) => {
+      switch (st) {
+        case "waiting":
+          return ["Waiting on you", "warn"];
+        case "parked_signoff":
+          return ["Waiting on your sign-off", "warn"];
+        case "queued":
+          return ["Queued", "info"];
+        case "finding_project":
+          return ["Finding the project", "info"];
+        case "starting":
+          return ["Starting", "info"];
+        case "running":
+          return ["Running", "info"];
+        case "succeeded":
+          return ["Succeeded", "ok"];
+        case "failed":
+          return ["Failed", "bad"];
+        case "canceled":
+          return ["Canceled", "muted"];
+      }
+      return [st || "Unknown", "muted"];
+    };
+    if (t.kind === "ask") {
+      const [label, tone] = run(str(s.status));
+      return str(s.status) === "waiting" ? [label, tone] : ["Answered · " + label, tone];
+    }
+    switch (str(s.effective_status)) {
+      case "pending":
+        return ["Waiting for your review", "warn"];
+      case "applied":
+        if (s.started_run_id)
+          return ["Approved · run " + run(str(s.run_status))[0].toLowerCase(), "ok"];
+        return ["Approved", "ok"];
+      case "rejected":
+        return ["Rejected", "bad"];
+      case "withdrawn":
+        return ["Withdrawn", "muted"];
+      case "expired":
+        return ["Expired", "muted"];
+      case "stale":
+        return ["Stale: the workflow changed", "muted"];
+      case "undone":
+        return ["Undone", "muted"];
+    }
+    return [str(s.effective_status) || "Unknown", "muted"];
+  }
+  var OPERATION = {
+    run: "Run proposal",
+    create: "New workflow proposal",
+    update: "Workflow change proposal",
+    delete: "Workflow deletion proposal"
+  };
+  function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls)
+      node.className = cls;
+    if (text !== undefined)
+      node.textContent = text;
+    return node;
+  }
+  function field(parent, label, value) {
+    if (!value)
+      return;
+    const row = el("div", "field");
+    row.append(el("span", "label", label), el("span", "value", value));
+    parent.append(row);
+  }
+  function block(parent, label, text, cls = "") {
+    if (!text)
+      return;
+    const wrap = el("section", "block");
+    wrap.append(el("div", "label", label));
+    const open = expanded.has(label);
+    const pre = el("pre", "text " + (open ? "" : "clamped ") + cls, text);
+    wrap.append(pre);
+    if (text.split(`
+`).length > 10 || text.length > 900) {
+      const toggle = el("button", "link", open ? "Show less" : "Show all");
+      toggle.type = "button";
+      toggle.addEventListener("click", () => {
+        const clamped = pre.classList.toggle("clamped");
+        if (clamped)
+          expanded.delete(label);
+        else
+          expanded.add(label);
+        toggle.textContent = clamped ? "Show all" : "Show less";
+        reportSize();
+      });
+      wrap.append(toggle);
+    } else {
+      pre.classList.remove("clamped");
+    }
+    parent.append(wrap);
+  }
+  function pretty(v) {
+    if (v === null || v === undefined)
+      return "";
+    if (typeof v === "string") {
+      try {
+        return JSON.stringify(JSON.parse(v), null, 2);
+      } catch {
+        return v;
+      }
+    }
+    return JSON.stringify(v, null, 2);
+  }
+  function lineDiff(before, after) {
+    const a = before.split(`
+`);
+    const b = after.split(`
+`);
+    if (a.length * b.length > 400000)
+      return "(too large to diff here: open it in Intelligence)";
+    const n = a.length;
+    const m = b.length;
+    const lcs = new Int32Array((n + 1) * (m + 1));
+    const at = (i, j) => lcs[i * (m + 1) + j] ?? 0;
+    const line = (xs, k) => xs[k] ?? "";
+    for (let i = n - 1;i >= 0; i--) {
+      for (let j = m - 1;j >= 0; j--) {
+        lcs[i * (m + 1) + j] = line(a, i) === line(b, j) ? at(i + 1, j + 1) + 1 : Math.max(at(i + 1, j), at(i, j + 1));
+      }
+    }
+    const ops = [];
+    let i = 0;
+    let j = 0;
+    while (i < n || j < m) {
+      if (i < n && j < m && line(a, i) === line(b, j)) {
+        ops.push([" ", line(a, i++)]);
+        j++;
+      } else if (i < n && (j === m || at(i + 1, j) >= at(i, j + 1)))
+        ops.push(["-", line(a, i++)]);
+      else
+        ops.push(["+", line(b, j++)]);
+    }
+    const keep = ops.map((op, k) => ops.slice(Math.max(0, k - 2), k + 3).some(([c]) => c !== " "));
+    const out = [];
+    let skipped = false;
+    ops.forEach(([c, line], k) => {
+      if (keep[k]) {
+        out.push(c + " " + line);
+        skipped = false;
+      } else if (!skipped) {
+        out.push("  …");
+        skipped = true;
+      }
+    });
+    return ops.some(([c]) => c !== " ") ? out.join(`
+`) : "(no change to the definition)";
+  }
+  function footText() {
+    const checked = state.checkedAt ? "Checked " + state.checkedAt.toLocaleTimeString() + (state.polling ? " · updating live" : "") + ". " : "";
+    return checked + (state.target?.kind === "ask" ? "Only you can answer, in Intelligence; this card cannot reply for you." : "Approve or reject in Intelligence; this card cannot approve anything.");
+  }
+  function render() {
+    const app = document.getElementById("app");
+    if (!app)
+      return;
+    const sig = JSON.stringify([state.args, state.toolError, state.target, state.details, state.prefill, state.status, state.readError, state.polling]);
+    if (sig === lastRender && footEl) {
+      footEl.textContent = footText();
+      return;
+    }
+    lastRender = sig;
+    let shell = app.querySelector("article.card");
+    let body = app.querySelector(".card-body");
+    let chatSlot = app.querySelector(".chat-slot");
+    if (!shell || !body || !chatSlot) {
+      shell = el("article", "card");
+      body = el("div", "card-body");
+      chatSlot = el("div", "chat-slot");
+      shell.append(body, chatSlot);
+      app.replaceChildren(shell);
+    }
+    const card = el("div", "card-body");
+    const t = state.target;
+    const d = state.details ?? {};
+    const args = state.args;
+    if (state.toolError) {
+      const head = el("header", "head");
+      head.append(el("span", "kind", "Intelligence"), pill("Not queued", "bad"));
+      card.append(head, el("p", "error", state.toolError));
+      body.replaceWith(card);
+      chatSlot.replaceChildren();
+      chatFor = "";
+      footEl = null;
+      reportSize();
+      return;
+    }
+    const op = str(d.operation) || str(args.operation);
+    const kind = t?.kind === "ask" ? "Question from a run" : OPERATION[op] ?? (t ? "Proposal" : "Intelligence review");
+    const head = el("header", "head");
+    const [label, tone] = statusLabel();
+    head.append(el("span", "kind", kind), pill(t ? label : "Waiting for the result", t ? tone : "muted"));
+    card.append(head);
+    const title = str(d.workflow_name) || str(d.title);
+    if (title)
+      card.append(el("h1", "title", title));
+    const meta = el("div", "meta");
+    if (t?.kind === "ask") {
+      field(meta, "Task", str(d.workflow_name) ? str(d.title) : "");
+      field(meta, "Step", str(d.step_title));
+      field(meta, "Host", str(d.host));
+      field(meta, "Repo", str(d.requested_repo));
+    } else {
+      field(meta, "Host", str(d.host) || str(args.host) || str(d.workflow_host));
+      field(meta, "Repo", str(d.repo) || str(args.repo));
+    }
+    if (t)
+      field(meta, t.kind === "ask" ? "Run" : "Proposal", t.id.slice(0, 8));
+    if (meta.childElementCount)
+      card.append(meta);
+    const s = state.status ?? {};
+    if (t?.kind === "ask") {
+      block(card, str(s.status) === "waiting" ? "The run asks" : "The run asked", str(s.note) || str(d.note), "prose");
+    } else {
+      block(card, "Summary", str(d.summary) || str(args.summary), "prose");
+      if (op === "run")
+        block(card, "Task brief", str(d.input) || str(args.input));
+      if (op === "update" && d.before_doc && d.proposed_doc) {
+        block(card, "Change", lineDiff(pretty(d.before_doc), pretty(d.proposed_doc)), "diff");
+      } else if (op === "create") {
+        block(card, "New workflow", pretty(d.proposed_doc));
+      }
+    }
+    if (str(s.reject_reason))
+      block(card, "Rejected because", str(s.reject_reason), "prose");
+    if (str(s.error))
+      block(card, "Error", str(s.error));
+    renderPrefill(card);
+    if (state.readError)
+      card.append(el("p", "error", state.readError));
+    const actions = el("div", "actions");
+    const open = el("button", "primary", t?.kind === "ask" ? "Open in Intelligence to answer" : "Open in Intelligence");
+    open.type = "button";
+    open.dataset.action = "open";
+    open.disabled = !t?.url;
+    open.addEventListener("click", () => openLink(t?.url ?? ""));
+    actions.append(open);
+    const runID = str(s.started_run_id);
+    if (t?.kind === "proposal" && UUID_RE.test(runID) && t.url) {
+      const runURL = safeURL(new URL(t.url).origin + "/workflow-runs/" + runID);
+      const runBtn = el("button", "secondary", "Open run");
+      runBtn.type = "button";
+      runBtn.dataset.action = "open-run";
+      runBtn.addEventListener("click", () => openLink(runURL));
+      actions.append(runBtn);
+    }
+    if (t) {
+      const refresh = el("button", "secondary", "Refresh");
+      refresh.type = "button";
+      refresh.dataset.action = "refresh";
+      refresh.addEventListener("click", () => {
+        pollStarted = Date.now();
+        refreshStatus().then(() => schedulePoll());
+      });
+      actions.append(refresh);
+    }
+    card.append(actions);
+    footEl = el("p", "foot", footText());
+    card.append(footEl);
+    body.replaceWith(card);
+    const chatKey = t ? t.kind + ":" + t.id : "";
+    if (chatKey !== chatFor) {
+      chatFor = chatKey;
+      chatSlot.replaceChildren(...t ? [chatBox(t)] : []);
+    }
+    reportSize();
+  }
+  function renderPrefill(card) {
+    const p = state.prefill;
+    const args = state.args;
+    const own = state.target?.prefillId ?? "";
+    if (!state.target || !own && !p)
+      return;
+    const rec = str(p?.recommendation) || (own ? str(args.recommend) : "");
+    const box = el("section", "prefill");
+    const head = el("div", "prefill-head");
+    head.append(el("span", "label", "Suggestion for you"));
+    if (rec)
+      head.append(pill("Recommends " + rec.replace("_", " "), rec === "deny" ? "bad" : rec === "approve" ? "ok" : "info"));
+    if (p && p.active === false)
+      head.append(pill(str(p.status) === "dismissed" ? "Dismissed" : "No longer waiting", "muted"));
+    box.append(head);
+    const fromArgs = (k) => own ? str(args[k]) : "";
+    const note = str(p?.note) || fromArgs("note");
+    if (note)
+      box.append(el("p", "note", note));
+    if (state.target.kind === "ask") {
+      block(box, "Drafted reply", str(p?.reply_text) || str(p?.input) || fromArgs("input"));
+    } else {
+      field(box, "Summary", str(p?.summary) || fromArgs("summary"));
+      field(box, "Host", str(p?.host) || fromArgs("host"));
+      field(box, "Repo", str(p?.repo) || fromArgs("repo"));
+      block(box, "Suggested brief", str(p?.input) || fromArgs("input"));
+    }
+    card.append(box);
+  }
+  function chatBox(t) {
+    const box = el("div", "chat");
+    const input = el("textarea", "chat-input");
+    input.rows = 1;
+    input.placeholder = t.kind === "ask" ? "Ask the agent to change the draft…" : "Ask the agent to revise this…";
+    input.setAttribute("aria-label", "Message the agent");
+    const send = el("button", "secondary", "Send to chat");
+    send.type = "button";
+    send.dataset.action = "message";
+    send.addEventListener("click", () => {
+      const text = input.value.trim();
+      if (!text)
+        return;
+      const about = t.kind === "ask" ? "Intelligence run " + t.id + " (its waiting ask)" : "Intelligence proposal " + t.id;
+      request("ui/message", { role: "user", content: [{ type: "text", text: text + `
+
+(About ` + about + ".)" }] }).then(() => {
+        note.textContent = "Sent to the chat.";
+        input.value = "";
+      }).catch((e) => {
+        note.textContent = "The host did not send it: " + (e instanceof Error ? e.message : String(e));
+      }).finally(() => reportSize());
+    });
+    const note = el("span", "chat-note");
+    note.setAttribute("role", "status");
+    box.append(input, send, note);
+    return box;
+  }
+  function openLink(url) {
+    if (!url)
+      return;
+    request("ui/open-link", { url }).catch((e) => {
+      state.readError = "The host did not open the link (" + (e instanceof Error ? e.message : String(e)) + "): " + url;
+      render();
+    });
+  }
+  function pill(text, tone) {
+    const p = el("span", "pill " + tone, text);
+    p.dataset.tone = tone;
+    return p;
+  }
+  function reportSize() {
+    if (!initialized)
+      return;
+    const height = Math.ceil(document.documentElement.getBoundingClientRect().height);
+    if (height === lastHeight)
+      return;
+    lastHeight = height;
+    notify("ui/notifications/size-changed", { height });
+  }
+  if (typeof ResizeObserver !== "undefined") {
+    new ResizeObserver(() => reportSize()).observe(document.documentElement);
+  }
+  render();
+  request("ui/initialize", {
+    protocolVersion: APP_PROTOCOL,
+    appInfo: { name: "intelligence-review", version: "1" },
+    appCapabilities: { availableDisplayModes: ["inline"] }
+  }).catch(() => null).then((res) => {
+    initialized = true;
+    notify("ui/notifications/initialized", {});
+    if (isObj(res) && isObj(res.hostContext))
+      applyHostContext(res.hostContext);
+    reportSize();
+  });
+})();

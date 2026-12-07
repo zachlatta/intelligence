@@ -31,12 +31,14 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/gatewayauth"
 	"github.com/zachlatta/intelligence/internal/gatewayhealth"
+	"github.com/zachlatta/intelligence/internal/runcreds"
 	"github.com/zachlatta/intelligence/internal/secretbox"
 	"github.com/zachlatta/intelligence/internal/secretbroker"
 	"github.com/zachlatta/intelligence/internal/subbroker"
@@ -58,6 +60,14 @@ type Config struct {
 	DrainTimeout time.Duration
 	// Version is reported by /healthz.
 	Version string
+	// Hub serves the CLIProxyAPI management routes (/v0/management/) T3 Code reads pooled limits
+	// from; nil leaves them to Routes (404).
+	Hub http.Handler
+	// HubKey (INTELLIGENCE_GATEWAY_HUB_MANAGEMENT_KEY) is the hub's management key; empty turns the
+	// hub off. HubAccount (INTELLIGENCE_GATEWAY_HUB_ACCOUNT) is the username of the account whose
+	// broker logins it serves.
+	HubKey     string
+	HubAccount string
 	// Routes serves every path but /healthz; nil answers 404. Run sets it to the secret routes,
 	// which pass everything else to the provider proxy.
 	Routes http.Handler
@@ -103,7 +113,8 @@ func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (C
 		DatabaseURL: getenv("DATABASE_URL"), SecretsKey: getenv("INTELLIGENCE_SECRETS_KEY"), CAPath: getenv("INTELLIGENCE_GATEWAY_CA"),
 		TailscaleSocket: DefaultTailscaleSocket, TrustForwarded: true,
 		SpoolDir: filepath.Join(os.TempDir(), "intelligence-gateway-spool"), SpoolMax: DefaultSpoolMax,
-		BrokerSocket: secretbroker.DefaultSocket}
+		BrokerSocket: secretbroker.DefaultSocket,
+		HubKey:       strings.TrimSpace(getenv("INTELLIGENCE_GATEWAY_HUB_MANAGEMENT_KEY")), HubAccount: strings.TrimSpace(getenv("INTELLIGENCE_GATEWAY_HUB_ACCOUNT"))}
 	if v := getenv("INTELLIGENCE_GATEWAY_BROKER_SOCKET"); v != "" {
 		c.BrokerSocket = v
 	}
@@ -200,6 +211,9 @@ func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (C
 	if c.HostBucketRate < 0 || (c.HostBucketRate == 0 && getenv("INTELLIGENCE_GATEWAY_HOST_BUCKET_RATE") != "") {
 		return Config{}, fmt.Errorf("host bucket rate %v: want a positive number of requests a second", c.HostBucketRate)
 	}
+	if err := checkHubConfig(c.HubKey, c.HubAccount); err != nil {
+		return Config{}, err
+	}
 	fw, err := ParseForwarders(forwarders)
 	if err != nil {
 		return Config{}, err
@@ -211,6 +225,22 @@ func ParseConfig(args []string, getenv func(string) string, stderr io.Writer) (C
 	}
 	c.ConnectDeny = denyList
 	return c, nil
+}
+
+// checkHubConfig refuses a hub management key that is weak, is a run or gateway token, or names no
+// account. Errors never show the key.
+func checkHubConfig(key, account string) error {
+	switch {
+	case key == "":
+		return nil
+	case strings.HasPrefix(key, runcreds.GatewayPrefix), strings.HasPrefix(key, runcreds.RunPrefix):
+		return errors.New("INTELLIGENCE_GATEWAY_HUB_MANAGEMENT_KEY is a run or gateway token: make a key of its own (openssl rand -hex 32)")
+	case len(key) < MinHubKeyLength:
+		return fmt.Errorf("INTELLIGENCE_GATEWAY_HUB_MANAGEMENT_KEY is %d characters: want at least %d (openssl rand -hex 32)", len(key), MinHubKeyLength)
+	case account == "":
+		return errors.New("INTELLIGENCE_GATEWAY_HUB_MANAGEMENT_KEY is set without INTELLIGENCE_GATEWAY_HUB_ACCOUNT, the username whose broker logins the hub serves")
+	}
+	return nil
 }
 
 // Run is `intelligence gateway`: it listens on the configured addresses and serves until ctx ends
@@ -293,6 +323,16 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		Next:                       proxy,
 	}
 	c.Routes = secrets
+	hub := &Hub{DB: pool, Box: box, Key: c.HubKey, Router: router, Refresher: router.Refresher, WhoIs: whois,
+		TrustForwardedFromLoopback: c.TrustForwarded, TrustedForwarders: c.TrustedForwarders}
+	if c.HubKey != "" {
+		if err := pool.QueryRow(ctx, `SELECT id FROM accounts WHERE username = $1`, c.HubAccount).Scan(&hub.AccountID); err != nil {
+			_, _ = httpLn.Close(), proxyLn.Close()
+			return fmt.Errorf("INTELLIGENCE_GATEWAY_HUB_ACCOUNT %q: %w", c.HubAccount, err)
+		}
+		log.Printf("intelligence gateway: serving the T3 Code hub (/v0/management/) for account %q", c.HubAccount)
+	}
+	c.Hub = hub
 	intercepted := interceptedProxy(proxy)
 	// A hard revoke of a run's gateway access cuts its streams in flight, on every route.
 	verifier.OnCut = func(id string) {
@@ -452,6 +492,9 @@ func handler(c Config) http.Handler {
 	rest := c.Routes
 	if rest == nil {
 		rest = http.NotFoundHandler()
+	}
+	if c.Hub != nil {
+		mux.Handle("/v0/management/", c.Hub)
 	}
 	mux.Handle("/", rest)
 	return mux

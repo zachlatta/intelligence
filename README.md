@@ -766,6 +766,55 @@ each CLI behaves behind it.
   and are replayed once it is back, by this process or the next. A row the database refuses on
   replay (its account deleted meanwhile) is dropped. No token reaches a log, a row, an error or a
   response header.
+- **T3 Code hub (CLIProxyAPI management routes).** The gateway's HTTP port also answers the
+  management routes of a CLIProxyAPI hub, so T3 Code (**Settings -> Providers -> Usage providers ->
+  Add hub**) shows the broker logins' pooled limits, and Codex's reset credits, under **Usage ->
+  Limits** and in thread details. They are on the same origin as `/anthropic/*` and `/openai/*`, so
+  T3 Code binds them to the Claude and Codex instances whose endpoints are those routes. Off until
+  `INTELLIGENCE_GATEWAY_HUB_MANAGEMENT_KEY` (at least 32 characters, never an `igt_` or `irt_`
+  token) and `INTELLIGENCE_GATEWAY_HUB_ACCOUNT` (the username whose broker logins it serves) are
+  set; off, every route is 404. Each takes the key as its bearer, compared in constant time over
+  its SHA-256, from a tailnet node (WhoIs, as above); a missing or wrong key, or a run or gateway
+  token, is 401, and the key is never a gateway token on the provider routes.
+  - `GET /v0/management/auth-files`: `{"files": [...]}`, the account's Claude and Codex broker
+    logins, each with `id` and `auth_index` (the login's id), `provider` (`claude` or `codex`),
+    `email` (the login), `status`, `disabled` (disabled, or waiting for a new enrollment) and, for
+    Codex, `id_token: {chatgpt_account_id, plan_type}`. No token.
+  - `POST /v0/management/api-call` `{auth_index, method, url, header, data}`: one call with the
+    login's current access token as the bearer (the client's `Authorization: Bearer $TOKEN$` is
+    replaced, `chatgpt-account-id` is set from the login, and `anthropic-beta: oauth-2025-04-20`
+    added for Claude), answered `{status_code, body}`. Only these, matched byte for byte, with the
+    login's own provider: `GET https://api.anthropic.com/api/oauth/usage` (Claude);
+    `GET https://chatgpt.com/backend-api/wham/usage`,
+    `GET https://chatgpt.com/backend-api/wham/rate-limit-reset-credits` and
+    `POST https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume` (Codex). Any other
+    URL or method, a query, port or escape, another provider's login, another ChatGPT account, a
+    disabled login and an upstream redirect (never followed) are 403, so the key never makes the
+    gateway a general credential-injecting proxy. Only `Accept`, `Content-Type`, `User-Agent`,
+    `anthropic-beta`, `anthropic-version`, `OpenAI-Beta` and `Originator` go upstream from the
+    client's headers; `data` (a JSON string) is the body. A token within a minute of its end, or one
+    the provider refuses with 401, is refreshed by the broker (as for a turn) and the call sent once
+    more. The token is masked in the answer and never logged; an unreachable provider is 502.
+  - `POST /v0/management/reset-quota` `{auth_index}`: ends the login's cooling in
+    `gateway_login_state` and drops its quota headers, so turns are routed to it again at once,
+    after T3 Code redeems a Codex reset credit. `{"status":"ok","cleared":<was cooling>}`.
+  - `GET /v0/management/auth-files/models`: 404, so T3 Code counts each login for every model of
+    its provider.
+
+  Set up T3 Code on a tailnet host the gateway's ACL lets reach port 8443, with a host-scoped
+  gateway token (`POST /api/v2/hosts/gateway-tokens`, `{"providers":["claude","codex"],
+  "ttl_seconds":86400}`, with that host's key; it lasts up to 24 hours, so mint the next before it
+  ends):
+  1. Claude instance: `ANTHROPIC_BASE_URL=https://<gateway>:8443/anthropic` and
+     `ANTHROPIC_AUTH_TOKEN=<igt_ token>`.
+  2. Codex instance, in its `config.toml`: a `model_provider` with
+     `base_url = "https://<gateway>:8443/openai/backend-api/codex"`, `wire_api = "responses"` and
+     `env_key` naming the variable that holds the `igt_` token.
+  3. **Settings -> Providers -> Usage providers -> Add hub**: URL `https://<gateway>:8443`, management
+     key the gateway's `INTELLIGENCE_GATEWAY_HUB_MANAGEMENT_KEY`.
+
+  `TestHubEndToEndAsT3Code` runs T3 Code's exact sequence (auth-files, the usage and credit calls,
+  consume and reset-quota) beside Claude and Codex turns on one gateway origin.
 - **CONNECT egress (proxy port, `:3128`).** General egress for everything that is not a provider
   API (git, npm, Go modules, pip): `HTTPS_PROXY=http://run:<igt_ token>@<gateway>:3128`. Each
   `CONNECT host:port` carries the token in `Proxy-Authorization`: Basic with the token as the
@@ -1425,6 +1474,45 @@ this authorizes queuing a review request, not applying a workflow edit or starti
 This is consistent with the [workflow submission and trust design](docs/proposals/2026-11-10-workflow-submission-and-trust.md),
 which forbids treating a host key as permission to submit arbitrary runs. Proposal bodies are
 untrusted drafts until the owner approves the exact change in a signed-in browser.
+
+#### Inline review cards in MCP Apps hosts
+
+The MCP endpoint also serves an MCP Apps
+review card (extension `io.modelcontextprotocol/ui`, app protocol `2026-01-26`), so a host that
+renders MCP Apps, such as T3 Code, shows a proposal or a run's waiting ask inline in the chat:
+
+- `initialize` advertises the `resources` capability and the extension (`mimeTypes:
+  ["text/html;profile=mcp-app"]`). `tools/list` gives `propose_mutation` and `workflow_prefill`
+  `_meta.ui.resourceUri: "ui://intelligence/review"` (visible to the model and the app).
+- `resources/list` and `resources/read` (same bearer token and Origin check as the tools) serve
+  that one resource: a self-contained HTML document of a few tens of KB, with `mimeType:
+  "text/html;profile=mcp-app"` and `_meta.ui` asking for no CSP domains, no permissions and a
+  border. `resources/templates/list` is empty; any other URI is error `-32002`. Its source is
+  `internal/web/mcpapp/review.html` plus the bundle of `internal/web/ts/mcp_app.ts`, inlined at
+  startup.
+- The card speaks the app side of the bridge over `postMessage` (JSON-RPC 2.0): `ui/initialize`
+  (theme and the host's CSS variables, such as `--background`, `--foreground`, `--card`,
+  `--border`, `--primary`, `--destructive` and `--radius`, with light and dark fallbacks),
+  `ui/notifications/tool-input` and `tool-result`, `ui/notifications/size-changed`, `tools/call`,
+  `ui/open-link` and `ui/message`. It shows the summary, operation, workflow, host and repo, the
+  run brief or a line diff of a workflow update, the run's question, the prefill's recommendation,
+  note and drafted reply, and the current status. It reads only with the read-only `query` tool,
+  every few seconds at first and less often for up to an hour (Refresh reads again), so it turns
+  to Approved, Rejected, Running or Answered as soon as the human acts in the browser.
+  `workflow_prefill` results carry `reviewURL`, the page the card opens.
+
+Threat model. Approval stays in the signed-in browser; the card adds no write path. An MCP token
+still authorizes no approval, rejection, undo, sign-off or answer, and no tool does those. The
+card's iframe has an opaque origin (`Origin: null`, cross-site), so even a browser that holds an
+Intelligence session cookie gets 403 from the session routes, which require a same-origin
+request. Inline approval was rejected: the only channel from the card is its host, which also
+runs the model and holds the MCP token, so a button there could be pressed by the host or a
+prompt-injected model, and nothing it sends could prove a human did it. The card's Open in
+Intelligence button asks the host to open the review page or the run page (`ui/open-link`), where
+the human approves or answers. Everything the card shows is set as text, never parsed as HTML; it
+interpolates only checked UUIDs into its SQL; it has no network access of its own. Tests:
+`TestMCPApps*`, `TestMCPReviewApp*`, `ts/mcp_app.test.ts`, and `TestMCPAppBrowser` (set
+`MCP_APP_BROWSER_OUT`) in headless Chromium, as a sandboxed iframe under a strict CSP.
 
 ### Accounts and host keys
 
@@ -4669,6 +4757,8 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   | `-spool-max-bytes` | `INTELLIGENCE_GATEWAY_SPOOL_MAX_BYTES` | `67108864` (64 MiB) | The spool's bound |
   | `-ca` | `INTELLIGENCE_GATEWAY_CA` | empty | Path to a PEM file with the interception CA's certificate and private key; empty intercepts nothing |
   | `-websockets` | `INTELLIGENCE_GATEWAY_WEBSOCKETS` | `false` | Relay Codex's Responses over WebSocket; off, upgrades are refused with 403 |
+  | none | `INTELLIGENCE_GATEWAY_HUB_MANAGEMENT_KEY` | empty (off) | The T3 Code hub's management key (`openssl rand -hex 32`); with it, `/v0/management/` serves the broker logins' limits (Agent API gateway, above) |
+  | none | `INTELLIGENCE_GATEWAY_HUB_ACCOUNT` | empty | The username whose broker logins the hub serves; needed with the key |
 
   The CA file is never in Git: the gateway reads it once at start (a missing, unparsable, non-CA
   or mismatched file stops it) and never writes it or its key anywhere. Run tokens are opaque and looked up by hash, so there is no signing key to configure.

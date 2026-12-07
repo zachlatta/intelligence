@@ -18,7 +18,7 @@ const mcpVersion = "2025-06-18"
 //go:embed mcp_readme.md
 var mcpReadme string
 
-const mcpInstructions = "Intelligence data, scoped to the token's account. Call readme first for the SQL guide and examples. All state reads use query; use schema_overview to find relations and describe_table for exact columns. propose_mutation and withdraw_mutation only queue or withdraw workflow edit/run proposals; call propose_mutation_help for their schema. comment_proposal posts discussion replies; include questionId to complete a dispatched answer job. workflow_input sends rate-limited mid-run guidance to a run that is not waiting on the human; workflow_prefill suggests proposal edits or drafts an ask reply for the human to review. Applying changes, approving, signing off and answering asks require authenticated browser action; there is no approval, undo, answer or direct workflow-write tool."
+const mcpInstructions = "Intelligence data, scoped to the token's account. Call readme first for the SQL guide and examples. All state reads use query; use schema_overview to find relations and describe_table for exact columns. propose_mutation and withdraw_mutation only queue or withdraw workflow edit/run proposals; call propose_mutation_help for their schema. comment_proposal posts discussion replies; include questionId to complete a dispatched answer job. workflow_input sends rate-limited mid-run guidance to a run that is not waiting on the human; workflow_prefill suggests proposal edits or drafts an ask reply for the human to review. Applying changes, approving, signing off and answering asks require authenticated browser action; there is no approval, undo, answer or direct workflow-write tool. MCP Apps hosts render the read-only review card ui://intelligence/review (resources/read) beside propose_mutation and workflow_prefill results; it opens the browser page where the human acts."
 
 func supportedMCPVersion(v string) bool { return v == mcpVersion || v == "2025-03-26" }
 
@@ -132,11 +132,17 @@ func (a *app) mcp(w http.ResponseWriter, r *http.Request) {
 		if !supportedMCPVersion(version) {
 			version = mcpVersion
 		}
-		mcpResult(w, id, map[string]any{"protocolVersion": version, "serverInfo": map[string]string{"name": "intelligence", "version": a.cfg.Version}, "capabilities": map[string]any{"tools": map[string]any{}}, "instructions": mcpInstructions})
+		mcpResult(w, id, map[string]any{"protocolVersion": version, "serverInfo": map[string]string{"name": "intelligence", "version": a.cfg.Version}, "capabilities": map[string]any{
+			"tools":      map[string]any{},
+			"resources":  map[string]any{"listChanged": false, "subscribe": false},
+			"extensions": map[string]any{mcpAppsExtension: map[string]any{"mimeTypes": []string{mcpAppMimeType}}},
+		}, "instructions": mcpInstructions})
 	case "ping":
 		mcpResult(w, id, map[string]any{})
 	case "tools/list":
 		mcpResult(w, id, map[string]any{"tools": mcpTools()})
+	case "resources/list", "resources/templates/list", "resources/read":
+		mcpResourceCall(w, id, msg.Method, msg.Params)
 	case "tools/call":
 		var p struct {
 			Name      string          `json:"name"`
@@ -244,6 +250,7 @@ type mcpTool struct {
 	Description string         `json:"description"`
 	InputSchema map[string]any `json:"inputSchema"`
 	Annotations map[string]any `json:"annotations"`
+	Meta        map[string]any `json:"_meta,omitempty"`
 }
 
 func mcpTools() []mcpTool {
@@ -257,7 +264,7 @@ func mcpTools() []mcpTool {
 		if len(required) > 0 {
 			schema["required"] = required
 		}
-		return mcpTool{name, desc, schema, map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}}
+		return mcpTool{Name: name, Description: desc, InputSchema: schema, Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}}
 	}
 	return append([]mcpTool{
 		tool("readme", "Start here: Intelligence SQL guide, relation map, example queries for runs, events, agents and transcripts, and reviewed workflow proposals. All app state reads use query; proposals require browser approval to apply.", map[string]any{}),
