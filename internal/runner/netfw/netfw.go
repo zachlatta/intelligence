@@ -30,7 +30,7 @@ import (
 const (
 	// Table is the nftables table (family inet) the runner owns.
 	Table = "intelligence_runner"
-	// LabelManaged marks Docker objects created by Intelligence (as the V1 sandbox does).
+	// LabelManaged marks Docker objects created by Intelligence.
 	LabelManaged = "intelligence.managed"
 	// LabelRun records the run id on a run network.
 	LabelRun = "intelligence.run"

@@ -1,15 +1,12 @@
 package sandbox
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/zachlatta/intelligence/internal/devboxsecrets"
 )
 
 // OverrideEnv are variables that make a provider CLI use another credential than its login's
@@ -77,41 +74,4 @@ func hasCredentialFile(dir string) bool {
 		}
 	}
 	return false
-}
-
-// checkCredentialsMounted refuses to run a spawn bound to a broker login in a sandbox that does
-// not mount the host's lease directory: inside it the login's files would not exist.
-func checkCredentialsMounted(meta Meta, env []string) error {
-	dir := envValue(env, "INTELLIGENCE_CREDENTIALS_DIR")
-	if dir == "" {
-		return nil
-	}
-	if meta.CredentialsDir == "" || !isSubpath(meta.CredentialsDir, dir) {
-		return errors.New("sandbox " + meta.ContainerName + " was made without this host's broker lease directory, so login " +
-			envValue(env, "INTELLIGENCE_LOGIN") + " cannot reach its credentials in it: remove the sandbox and make it again")
-	}
-	return nil
-}
-
-// mirrorLogin, in a sandbox with a login mirror (HOST_SANDBOX_AGENT_SOCK), copies the login a
-// spawn is bound to, and only it, into the mirror the container sees at the lease directory's
-// path. The spawn is the agent's own (Paseo runs `intelligence sandbox exec` on the host with the
-// env its hire got), so every agent finds its own login and no other.
-func mirrorLogin(meta Meta, env []string) error {
-	dir := envValue(env, "INTELLIGENCE_CREDENTIALS_DIR")
-	if dir == "" || meta.LoginMirror == "" || meta.CredentialsDir == "" {
-		return nil
-	}
-	rel, err := filepath.Rel(meta.CredentialsDir, filepath.Clean(dir))
-	if err != nil || !isSubpath(meta.CredentialsDir, dir) {
-		return nil // checkCredentialsMounted refuses it
-	}
-	parts := strings.Split(rel, string(filepath.Separator))
-	if len(parts) < 2 {
-		return fmt.Errorf("login %s: %s is not a login's directory", envValue(env, "INTELLIGENCE_LOGIN"), dir)
-	}
-	if err := (devboxsecrets.Dir{Path: meta.CredentialsDir}).MirrorLogin(meta.LoginMirror, parts[0]+"/"+parts[1]); err != nil {
-		return fmt.Errorf("login %s cannot reach sandbox %s: %w", envValue(env, "INTELLIGENCE_LOGIN"), meta.ContainerName, err)
-	}
-	return nil
 }

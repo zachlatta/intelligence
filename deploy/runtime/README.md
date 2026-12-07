@@ -1,9 +1,9 @@
 # intelligence-runtime: the V2 run container image
 
 `Dockerfile.runner` (at the repository root) builds `intelligence-runtime`, the image a V2 run's
-container starts from (V2 roadmap T2.1; the successor to `Dockerfile.sandbox`). Nothing runs in it
+container starts from (V2 roadmap T2.1). Nothing runs in it
 yet: the container lifecycle, the egress firewall and the scheduler that pick it come later (T2.2
-to T2.4). V1 hosts, sandboxes and devboxes are unchanged.
+to T2.4). V1 hosts and devboxes are unchanged.
 
 | Path | What it is |
 | --- | --- |

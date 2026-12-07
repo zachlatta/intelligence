@@ -178,7 +178,7 @@ func TestIsolationOnThisHost(t *testing.T) {
 	if !probe(on("bridge"), gwAddr.String(), 443) || !probe(on("bridge"), other.String(), port) {
 		t.Logf("a control endpoint did not answer from the default bridge; those refusals prove less")
 	}
-	// V1's --network host sandboxes and the default bridge are untouched
+	// containers on the host network and the default bridge are untouched
 	if !probe(on("host"), gwAddr.String(), 443) {
 		t.Errorf("a --network host container lost egress")
 	}

@@ -45,6 +45,9 @@ ALTER TABLE scheduler_decisions DROP COLUMN session_id;
 ALTER TABLE workflow_run_events DROP COLUMN grimm_session_id;
 ALTER TABLE devbox_proposals DROP COLUMN session_id;
 ALTER TABLE accounts DROP COLUMN grimm_phone_notifications;
+-- The Docker sandbox capability hosts reported for sandboxed Grimm sessions.
+ALTER TABLE hosts DROP COLUMN container_available, DROP COLUMN container_runtime,
+    DROP COLUMN container_default_image, DROP COLUMN container_providers, DROP COLUMN container_error;
 
 -- Prefills: only MCP clients (and the account) make them now.
 DELETE FROM grimm_workflow_prefills WHERE session_id IS NOT NULL;

@@ -219,7 +219,7 @@ func SwitchWithLeases(dir devboxsecrets.Dir, fallback func(ctx context.Context, 
 //     refused (never another account): Claude's CLAUDE_SECURESTORAGE_CONFIG_DIR (only the
 //     credential store moves; ~/.claude stays shared), Codex's CODEX_HOME (the rest of ~/.codex
 //     linked in), agy's HOME (the rest of ~ linked in; agy has no config-dir variable), and
-//     INTELLIGENCE_CREDENTIALS_DIR (the file's directory) for the sandbox wrapper.
+//     INTELLIGENCE_CREDENTIALS_DIR (the file's directory) for the provider wrapper (`intelligence sandbox exec`).
 func LoginEnv(dir *devboxsecrets.Dir, provider, login string) (map[string]string, error) {
 	login = strings.ToLower(strings.TrimSpace(login))
 	if login == "" {

@@ -477,79 +477,23 @@ func TestApplyBundleWritesAndWipesGitCredentials(t *testing.T) {
 	}
 }
 
-// A sandbox's login mirror (HOST_SANDBOX_AGENT_SOCK) holds copies of only the logins its agents
-// run on, in RAM beside the leases. Syncing follows the leases (a refreshed token, an ended
-// lease); Apply leaves the mirrors alone, and wiping every lease empties them but keeps each
-// mirror's directory, which a running container has mounted. Only provider/login paths copy.
-func TestSandboxLoginMirror(t *testing.T) {
+// A directory nothing leases any more, such as the login mirrors the retired Docker sandboxes kept
+// under sandboxes/, is wiped whole: its files zeroed, then removed.
+func TestApplyWipesAStaleDirectory(t *testing.T) {
 	t.Parallel()
-	home := t.TempDir()
-	_ = os.WriteFile(filepath.Join(home, "config.toml"), []byte("cfg"), 0o600)
-	d := Dir{Path: t.TempDir(), CodexHome: home}
-	if _, err := d.Apply(leases("claude"), time.Now()); err != nil {
+	d := Dir{Path: t.TempDir()}
+	stale := filepath.Join(d.Path, "sandboxes", "11111111-2222-3333-4444-555555555555", "claude", "someone@example.com")
+	if err := os.MkdirAll(stale, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	m, err := d.MirrorDir("11111111-2222-3333-4444-555555555555")
-	if err != nil {
+	if err := os.WriteFile(filepath.Join(stale, ".credentials.json"), []byte(`{"secret":"x"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if filepath.Dir(m) != filepath.Join(d.Path, SandboxesDir) {
-		t.Fatalf("mirror %s", m)
+	if changed, err := d.Apply(nil, time.Now()); err != nil || !changed {
+		t.Fatalf("Apply = %v, %v", changed, err)
 	}
-	for _, bad := range []string{"", "claude", "nope/first@example.com", "claude/../codex", "claude/first@example.com/x", "/claude/a"} {
-		if err := d.MirrorLogin(m, bad); err == nil {
-			t.Errorf("mirrored %q", bad)
-		}
-	}
-	if err := d.MirrorLogin(m, "claude/nobody@example.com"); err == nil {
-		t.Error("mirrored a login with no lease")
-	}
-	if err := d.MirrorLogin(m, "codex/first@example.com"); err != nil {
-		t.Fatal(err)
-	}
-	login := filepath.Join(m, "codex", "first@example.com")
-	if !strings.Contains(read(t, filepath.Join(login, "auth.json")), "codex-access") {
-		t.Fatal("auth.json not mirrored")
-	}
-	if target, err := os.Readlink(filepath.Join(login, "config.toml")); err != nil || target != filepath.Join(home, "config.toml") {
-		t.Fatalf("shared link: %q %v", target, err)
-	}
-	if _, err := os.Stat(filepath.Join(m, "claude")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("an unmirrored login's provider dir: %v", err)
-	}
-	// Apply keeps the mirror
-	if _, err := d.Apply(leases("claude"), time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(login, "auth.json")); err != nil {
-		t.Fatalf("Apply wiped the mirror: %v", err)
-	}
-	// a changed file follows on sync
-	_ = os.WriteFile(filepath.Join(d.Path, "codex", "first@example.com", "auth.json"), []byte("new"), 0o600)
-	if err := d.SyncMirror(m); err != nil {
-		t.Fatal(err)
-	}
-	if read(t, filepath.Join(login, "auth.json")) != "new" {
-		t.Fatal("sync did not refresh")
-	}
-	// every lease ends: the mirror empties, its directory stays
-	if _, err := d.Apply(nil, time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	if es, err := os.ReadDir(m); err != nil || len(es) != 0 {
-		t.Fatalf("mirror after wipe: %v %v", es, err)
-	}
-	if err := d.SyncMirror(m); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.RemoveMirror(m); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(m); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("removed mirror: %v", err)
-	}
-	if err := d.RemoveMirror(filepath.Join(d.Path, "codex")); err == nil {
-		t.Fatal("removed something that is not a mirror")
+	if _, err := os.Lstat(filepath.Join(d.Path, "sandboxes")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale sandboxes directory kept: %v", err)
 	}
 }
 

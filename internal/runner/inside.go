@@ -71,7 +71,7 @@ const (
 	EnvIO         = "INTELLIGENCE_RUNNER_IO"     // default IODir
 	EnvWork       = "INTELLIGENCE_RUNNER_WORK"   // default WorkDir
 	EnvPaseo      = "INTELLIGENCE_RUNNER_PASEO"  // "off": no Paseo daemon (tests, exec-only runs)
-	EnvAgentSock  = "INTELLIGENCE_AGENT_SOCK"    // sandbox.AgentSockEnv: the CLIs reach the server through it
+	EnvAgentSock  = "INTELLIGENCE_AGENT_SOCK"    // the CLIs (git-credential, workflow, secret) reach the server through it
 	EnvGitName    = "INTELLIGENCE_RUNNER_GIT_NAME"
 	EnvGitEmail   = "INTELLIGENCE_RUNNER_GIT_EMAIL"
 	EnvRuntimeEnv = "INTELLIGENCE_RUNNER_RUNTIME_ENV" // the image's login renderer (default intelligence-runtime-env)

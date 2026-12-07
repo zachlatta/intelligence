@@ -396,10 +396,14 @@ func (d Dir) ApplyBundle(leases []Lease, git *GitCredentials, pdw *PDWCredential
 		return changed, err
 	}
 	for _, e := range es {
-		if _, keep := want[e.Name()]; keep || e.Name() == StateFile || isProviderDir(e.Name()) || e.Name() == SandboxesDir && e.IsDir() {
+		if _, keep := want[e.Name()]; keep || e.Name() == StateFile || isProviderDir(e.Name()) {
 			continue
 		}
-		if err := wipe(filepath.Join(d.Path, e.Name())); err != nil {
+		gone := wipe
+		if e.IsDir() {
+			gone = wipeTree // such as the login mirrors the retired Docker sandboxes kept
+		}
+		if err := gone(filepath.Join(d.Path, e.Name())); err != nil {
 			return changed, err
 		}
 		changed = true
@@ -461,10 +465,6 @@ func (d Dir) wipeAll() (bool, error) {
 	var errs []error
 	changed := false
 	for _, e := range es {
-		if e.Name() == SandboxesDir && e.IsDir() {
-			errs = append(errs, d.wipeMirrors()) // emptied, never removed: containers mount them
-			continue
-		}
 		changed = true
 		errs = append(errs, wipeTree(filepath.Join(d.Path, e.Name())))
 	}

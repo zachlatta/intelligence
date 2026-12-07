@@ -114,12 +114,6 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
 			rep.Name, projects, at, ps.Connected); err != nil {
 			return err
 		}
-		if rep.Sandbox != nil {
-			if _, err := tx.Exec(ctx, `UPDATE hosts SET container_available = $2, container_runtime = $3, container_default_image = $4, container_providers = $5, container_error = $6 WHERE name = $1`,
-				rep.Name, rep.Sandbox.Available, rep.Sandbox.Runtime, rep.Sandbox.DefaultImage, nonNil(rep.Sandbox.Providers), rep.Sandbox.Error); err != nil {
-				return err
-			}
-		}
 		if rep.Identity != nil {
 			if _, err := tx.Exec(ctx, `UPDATE hosts SET
 				ssh_public_key = CASE WHEN $2 <> '' THEN $2 ELSE ssh_public_key END,

@@ -48,7 +48,7 @@ type ContainerSpec struct {
 	Entrypoint string
 }
 
-// DockerRunArgs are the `docker run` arguments for s: detached, hardened as the sandbox is (no
+// DockerRunArgs are the `docker run` arguments for s: detached, hardened (no
 // capabilities, no new privileges, init, read-only root) and capped.
 func DockerRunArgs(s ContainerSpec) []string {
 	args := []string{"run", "-d", "--name", s.Name, "--init", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",

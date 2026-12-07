@@ -14,7 +14,6 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/fleet"
-	"github.com/zachlatta/intelligence/internal/sandbox"
 )
 
 // sessionCookie holds a signed-in browser's session token (accounts.Store.StartSession).
@@ -43,12 +42,6 @@ func (a *app) hostCaller(w http.ResponseWriter, r *http.Request) (accounts.Accou
 		return accounts.Account{}, "", false
 	}
 	signedInAs(r, acct.ID)
-	if r.Header.Get(sandbox.SessionHeader) != "" {
-		// A sandbox's agent socket (HOST_SANDBOX_AGENT_SOCK) names its session: no session is
-		// served any more, so nothing it forwards may use the host key.
-		workflowMessage(w, http.StatusForbidden, "sandbox agent socket: no session is served")
-		return accounts.Account{}, "", false
-	}
 	return acct, host, true
 }
 

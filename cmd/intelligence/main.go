@@ -689,9 +689,6 @@ type hostSettings struct {
 	AgentEnv map[string]string
 	// MeterEnv is the proxy part of AgentEnv, for the usage meters (never a provider credential).
 	MeterEnv map[string]string
-	// SandboxAnthropicBaseURL (HOST_SANDBOX_ANTHROPIC_BASE_URL): the ANTHROPIC_BASE_URL new
-	// sandboxes get, with a placeholder credential; in gateway mode it defaults to the relay's.
-	SandboxAnthropicBaseURL string
 	// Gateway (HOST_GATEWAY_URL and the other HOST_GATEWAY_ variables): gateway mode, nil off.
 	Gateway *hostGateway
 	// Capacity (HOST_POOL, HOST_LABELS, HOST_RUN_SLOTS): how the host's capacity frame places it.
@@ -813,18 +810,12 @@ func hostConfig(getenv func(string) string, hostname func() (string, error)) (ho
 	if c.Runner, err = hostRunnerConfig(getenv, os.Executable); err != nil {
 		return c, err
 	}
-	c.SandboxAnthropicBaseURL = strings.TrimSpace(getenv("HOST_SANDBOX_ANTHROPIC_BASE_URL"))
 	if c.Gateway, err = gatewayConfig(getenv); err != nil {
 		return c, err
 	}
 	if c.Gateway != nil && c.Gateway.Agents {
 		if c.AgentEnv, err = hostclient.GatewayAgentEnv(c.Gateway.Relay, c.Server, noProxy); err != nil {
 			return c, err
-		}
-		// a sandbox shares the host's network (and so reaches the relay on loopback) unless it
-		// reaches the server through an agent socket, on a bridge network
-		if c.SandboxAnthropicBaseURL == "" && getenv("HOST_SANDBOX_AGENT_SOCK") != "1" {
-			c.SandboxAnthropicBaseURL = c.AgentEnv["ANTHROPIC_BASE_URL"]
 		}
 	}
 	for k, v := range c.AgentEnv {
@@ -995,41 +986,14 @@ func runHost(ctx context.Context) error {
 	discover := capacity.Discoverer{Home: home, Arch: runtime.GOARCH, CPUs: runtime.NumCPU(), Settings: c.Capacity,
 		MemTotal: func() uint64 { return capReader.Sample(time.Now()).MemTotal }}
 	b.Capacity = &capacity.Loop{Discover: discover.Discover}
-	b.Sandbox = &sandbox.Manager{
-		StateDir:        os.Getenv("HOST_SANDBOX_STATE_DIR"),
-		HomeDir:         home,
-		PaseoConfigPath: filepath.Join(c.PaseoHome, "config.json"),
-		DefaultImage:    os.Getenv("HOST_SANDBOX_IMAGE"),
-		AuthProxyURL:    c.SandboxAnthropicBaseURL,
-	}
-	if b.Watcher.Credentials != nil {
-		b.Sandbox.CredentialsDir = b.Watcher.Credentials.Path // each new sandbox mounts the leased logins
-	}
-	// HOST_SANDBOX_AGENT_SOCK=1 (default off): new sandboxes reach the server through a socket the
-	// host serves per sandbox, with the key added here, instead of mounting ~/.config/intelligence
-	if os.Getenv("HOST_SANDBOX_AGENT_SOCK") == "1" {
-		b.Sandbox.AgentSock, b.Sandbox.Server, b.Sandbox.KeyFile = true, c.Server, c.KeyFile
-		if err := b.Sandbox.ServeAgentSockets(); err != nil {
-			log.Printf("sandbox agent sockets: %v", err)
+	// the retired per-session Docker sandboxes: remove what old sessions left here, once a start
+	go func() {
+		if n, err := sandbox.Cleanup(ctx, sandbox.OSRun, home); err != nil {
+			log.Printf("sandbox cleanup: %v", err)
+		} else if n > 0 {
+			log.Printf("sandbox cleanup: removed %d old sandbox container(s)", n)
 		}
-		defer b.Sandbox.Close()
-		// each sandbox's login mirror follows the leases (a refreshed token, an ended lease)
-		go func() {
-			t := time.NewTicker(15 * time.Second)
-			defer t.Stop()
-			for {
-				if err := b.Sandbox.SyncLoginMirrors(); err != nil {
-					log.Printf("sandbox login mirrors: %v", err)
-				}
-				select {
-				case <-ctx.Done():
-					return
-				case <-t.C:
-				}
-			}
-		}()
-		log.Printf("sandboxes reach the server through their agent sockets")
-	}
+	}()
 	// HOST_RUNNER=on: this host runs V2 run containers (run_container_* commands)
 	if c.Runner != nil {
 		cfg := c.Runner.managerConfig()

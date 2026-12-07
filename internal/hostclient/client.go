@@ -10,7 +10,6 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/capacity"
 	"github.com/zachlatta/intelligence/internal/resources"
-	"github.com/zachlatta/intelligence/internal/sandbox"
 )
 
 // Client is the host client: it follows the host's Paseo daemon (Watcher), holds its stream to the
@@ -38,8 +37,6 @@ type Client struct {
 	// SwitchLogin makes login the one the host's provider tool uses (switch_login) and returns its
 	// slot; nil refuses the command.
 	SwitchLogin func(ctx context.Context, provider, login string) (int, error)
-	// Sandbox probes Docker capability for host reports and executes sandbox commands.
-	Sandbox *sandbox.Manager
 	// DirExists, when set, checks whether an agent's cwd exists before syncing its timeline.
 	DirExists func(path string) bool
 	// Identity, when set, reads this host's non-secret SSH and tailnet identity for reports.
@@ -113,9 +110,6 @@ func (b *Client) Run(ctx context.Context) error {
 	reported := &latest{wake: make(chan struct{}, 1)}
 	diffed := &latest{wake: make(chan struct{}, 1)}
 	edited := &edits{wake: make(chan struct{}, 1)}
-	if b.Sandbox != nil && b.Watcher != nil && b.Watcher.Sandbox == nil {
-		b.Watcher.Sandbox = b.Sandbox
-	}
 	b.schedules = &ScheduleSync{List: b.Watcher.Schedules, Inspect: b.Watcher.InspectSchedule, Send: b.Link.Schedules}
 	runs := []func(context.Context){
 		b.Watcher.Run,
@@ -233,13 +227,6 @@ func (b *Client) report(ctx context.Context, reported ...*latest) {
 		if !due {
 			continue
 		}
-		var sbxCap *sandbox.Capability
-		if b.Sandbox != nil {
-			pctx, pcancel := context.WithTimeout(ctx, 5*time.Second)
-			capability := b.Sandbox.Probe(pctx)
-			pcancel()
-			sbxCap = &capability
-		}
 		var idPtr *HostIdentity
 		if b.Identity != nil {
 			id := b.Identity()
@@ -248,7 +235,7 @@ func (b *Client) report(ctx context.Context, reported ...*latest) {
 			}
 		}
 		sendCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		err := b.Link.Report(sendCtx, Report{Name: b.Name, Version: b.Version, Paseo: snap, CollectedAt: time.Now(), StartRetryKeys: true, Sandbox: sbxCap, Identity: idPtr})
+		err := b.Link.Report(sendCtx, Report{Name: b.Name, Version: b.Version, Paseo: snap, CollectedAt: time.Now(), StartRetryKeys: true, Identity: idPtr})
 		cancel()
 		if err != nil {
 			if msg := err.Error(); msg != lastErr && ctx.Err() == nil {

@@ -1,5 +1,5 @@
 # intelligence-runtime: the V2 run container image (V2 roadmap T2.1, the successor to
-# Dockerfile.sandbox). deploy/runtime/build builds it from a small context it assembles, captures
+# the old sandboxes). deploy/runtime/build builds it from a small context it assembles, captures
 # its provider model catalog and writes a manifest keyed by the image digest; see
 # deploy/runtime/README.md. Its pins are deploy/devbox/versions.env, the same file the devbox
 # rootfs builds from, copied into the image as /usr/share/intelligence-runtime/versions.env.

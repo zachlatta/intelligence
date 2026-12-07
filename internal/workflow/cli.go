@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/zachlatta/intelligence/internal/sandbox"
+	"github.com/zachlatta/intelligence/internal/runner"
 )
 
 // CLIUsage is `intelligence workflow`'s help.
@@ -362,7 +362,7 @@ func (s secretFlag) Set(v string) error {
 // host.key. A host installed when hosts were called dev boxes has DEVBOX_ names, devbox.env and
 // devbox.key instead.
 //
-// Inside a sandbox with an agent socket (INTELLIGENCE_AGENT_SOCK) the socket wins: the server is
+// Inside a V2 run container with an agent socket (INTELLIGENCE_AGENT_SOCK) the socket wins: the server is
 // agentSockServer, reached through HostClient, and the key is "" (the host adds it host-side).
 func hostConfig(getenv func(string) string) (server, key string, err error) {
 	if agentSock(getenv) != "" {
@@ -422,10 +422,10 @@ func HostConfig(getenv func(string) string) (server, key string, err error) {
 const agentSockServer = "http://intelligence-agent-sock"
 
 func agentSock(getenv func(string) string) string {
-	return strings.TrimSpace(getenv(sandbox.AgentSockEnv))
+	return strings.TrimSpace(getenv(runner.EnvAgentSock))
 }
 
-// HostClient is the client to reach HostConfig's server with: client itself, or inside a sandbox
+// HostClient is the client to reach HostConfig's server with: client itself, or inside a run container
 // with an agent socket, one that dials the socket.
 func HostClient(getenv func(string) string, client *http.Client) *http.Client {
 	sock := agentSock(getenv)

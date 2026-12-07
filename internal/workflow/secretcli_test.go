@@ -140,7 +140,7 @@ func TestSecretEnvRunsTheCommandWithTheValue(t *testing.T) {
 	}
 }
 
-// Inside a sandbox with an agent socket the CLIs reach the server through it, never with a host
+// Inside a run container with an agent socket the CLIs reach the server through it, never with a host
 // key: INTELLIGENCE_AGENT_SOCK wins over host.key and HOST_SERVER.
 func TestCLIsPreferTheAgentSocket(t *testing.T) {
 	t.Parallel()

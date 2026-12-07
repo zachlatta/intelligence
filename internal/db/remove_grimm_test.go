@@ -10,7 +10,8 @@ import (
 )
 
 // Grimm is gone: after every migration, no relation, column, function or comment in the public
-// schema names it, and the read-only contract still holds.
+// schema names it, hosts keep no Docker sandbox capability (container_*), and the read-only
+// contract still holds.
 func TestNothingNamesGrimmAfterMigrating(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
@@ -20,7 +21,8 @@ func TestNothingNamesGrimmAfterMigrating(t *testing.T) {
 		UNION ALL
 		SELECT 'column ' || c.relname || '.' || a.attname FROM pg_attribute a
 		JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-		WHERE n.nspname = 'public' AND a.attnum > 0 AND NOT a.attisdropped AND a.attname ILIKE '%grimm%'
+		WHERE n.nspname = 'public' AND a.attnum > 0 AND NOT a.attisdropped
+		  AND (a.attname ILIKE '%grimm%' OR (c.relname = 'hosts' AND a.attname LIKE 'container\_%'))
 		UNION ALL
 		SELECT 'function ' || p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
 		WHERE n.nspname = 'public' AND (p.proname ILIKE '%grimm%' OR p.prosrc ILIKE '%grimm%')

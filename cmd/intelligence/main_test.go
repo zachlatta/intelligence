@@ -825,16 +825,13 @@ func TestHostConfigGateway(t *testing.T) {
 	if !strings.Contains(c.AgentEnv["NO_PROXY"], "pdw.example.org") {
 		t.Errorf("NO_PROXY %q lacks HOST_AGENT_NO_PROXY's", c.AgentEnv["NO_PROXY"])
 	}
-	if c.SandboxAnthropicBaseURL != "http://127.0.0.1:13128/anthropic" {
-		t.Errorf("sandbox base URL %q, want the relay's", c.SandboxAnthropicBaseURL)
-	}
 	if _, ok := c.MeterEnv["ANTHROPIC_AUTH_TOKEN"]; ok || c.MeterEnv["HTTPS_PROXY"] != "http://127.0.0.1:13128" {
 		t.Errorf("meter env %v: want the proxy only", c.MeterEnv)
 	}
 
 	c, err = hostConfig(env(with("HOST_GATEWAY_URL", "https://gw.example.com:8443", "HOST_GATEWAY_PROXY", "gw2.example.com:4128",
 		"HOST_GATEWAY_RELAY", "127.0.0.1:14000", "HOST_GATEWAY_PROVIDERS", "claude, codex", "HOST_GATEWAY_BUDGET_USD", "40",
-		"HOST_GATEWAY_CAP_TOKENS", "20000000", "HOST_SANDBOX_ANTHROPIC_BASE_URL", "http://127.0.0.1:9/x")), h)
+		"HOST_GATEWAY_CAP_TOKENS", "20000000")), h)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -843,8 +840,8 @@ func TestHostConfigGateway(t *testing.T) {
 		g.Spec.BudgetUSD == nil || *g.Spec.BudgetUSD != 40 || g.Spec.CapTokens != 20_000_000 {
 		t.Fatalf("overrides: %+v %+v", g, g.Spec)
 	}
-	if c.AgentEnv["HTTPS_PROXY"] != "http://127.0.0.1:14000" || c.SandboxAnthropicBaseURL != "http://127.0.0.1:9/x" {
-		t.Errorf("overrides: %v %q", c.AgentEnv["HTTPS_PROXY"], c.SandboxAnthropicBaseURL)
+	if c.AgentEnv["HTTPS_PROXY"] != "http://127.0.0.1:14000" {
+		t.Errorf("overrides: %v", c.AgentEnv["HTTPS_PROXY"])
 	}
 
 	// soft rollback: the relay stays, new agents start as before
@@ -852,9 +849,8 @@ func TestHostConfigGateway(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Gateway == nil || c.Gateway.Agents || c.AgentEnv["HTTPS_PROXY"] != "http://192.0.2.10:3128" || c.AgentEnv["ANTHROPIC_BASE_URL"] != "" ||
-		c.SandboxAnthropicBaseURL != "" {
-		t.Errorf("agents off: %+v %v %q", c.Gateway, c.AgentEnv, c.SandboxAnthropicBaseURL)
+	if c.Gateway == nil || c.Gateway.Agents || c.AgentEnv["HTTPS_PROXY"] != "http://192.0.2.10:3128" || c.AgentEnv["ANTHROPIC_BASE_URL"] != "" {
+		t.Errorf("agents off: %+v %v", c.Gateway, c.AgentEnv)
 	}
 
 	for _, bad := range [][]string{

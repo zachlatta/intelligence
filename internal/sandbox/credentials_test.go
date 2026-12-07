@@ -1,9 +1,6 @@
 package sandbox
 
 import (
-	"bytes"
-	"context"
-	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -54,53 +51,5 @@ func TestPrepareCredentialsFailsLoudWhenUnleased(t *testing.T) {
 	env := []string{"ANTHROPIC_API_KEY=x"}
 	if got, err := PrepareCredentials(env, 0); err != nil || !slices.Equal(got, env) {
 		t.Fatalf("unbound: %v %v", got, err)
-	}
-}
-
-// A sandbox made on a host with a lease directory mounts it, and a sandboxed spawn gets its
-// login's pointers; one made without it refuses a spawn bound to a login.
-func TestSandboxMountsTheLeaseDir(t *testing.T) {
-	t.Parallel()
-	creds := t.TempDir()
-	login := filepath.Join(creds, "claude", "someone@example.com")
-	_ = os.MkdirAll(login, 0o700)
-	_ = os.WriteFile(filepath.Join(login, ".credentials.json"), []byte(`{}`), 0o600)
-	r := &fakeRunner{runFunc: func(_ context.Context, _ string, args ...string) ([]byte, error) {
-		if args[0] == "inspect" {
-			return nil, errors.New("not found")
-		}
-		return []byte("cid\n"), nil
-	}}
-	m := &Manager{StateDir: t.TempDir(), HomeDir: t.TempDir(), Runner: r, CredentialsDir: creds}
-	work := t.TempDir()
-	if _, err := m.Create(context.Background(), CreateOpts{SessionID: "11111111-2222-3333-4444-555555555555", WorkDir: work}); err != nil {
-		t.Fatal(err)
-	}
-	run := ""
-	for _, c := range r.calls {
-		if c.args[0] == "run" {
-			run = strings.Join(c.args, " ")
-		}
-	}
-	if !strings.Contains(run, "-v "+creds+":"+creds+":rw") {
-		t.Fatalf("docker run %s", run)
-	}
-	env := []string{"CLAUDE_SECURESTORAGE_CONFIG_DIR=" + login, "INTELLIGENCE_CREDENTIALS_DIR=" + login, "INTELLIGENCE_LOGIN=claude:someone@example.com"}
-	var out, errb bytes.Buffer
-	if _, err := m.Exec(context.Background(), work, "claude", nil, env, nil, &out, &errb); err != nil {
-		t.Fatal(err)
-	}
-	exec := strings.Join(r.execCalls[len(r.execCalls)-1].args, " ")
-	if !strings.Contains(exec, "-e CLAUDE_SECURESTORAGE_CONFIG_DIR="+login) {
-		t.Fatalf("docker exec %s", exec)
-	}
-
-	bare := &Manager{StateDir: t.TempDir(), HomeDir: t.TempDir(), Runner: r}
-	work2 := t.TempDir()
-	if _, err := bare.Create(context.Background(), CreateOpts{SessionID: "66666666-2222-3333-4444-555555555555", WorkDir: work2}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := bare.Exec(context.Background(), work2, "claude", nil, env, nil, &out, &errb); err == nil || !strings.Contains(err.Error(), "lease directory") {
-		t.Fatalf("sandbox without the lease directory: %v", err)
 	}
 }

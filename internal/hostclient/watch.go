@@ -15,7 +15,6 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/devboxsecrets"
 	"github.com/zachlatta/intelligence/internal/paseo"
-	"github.com/zachlatta/intelligence/internal/sandbox"
 )
 
 // Watcher keeps one connection to the host's Paseo daemon and its workspaces and agents current:
@@ -36,8 +35,6 @@ type Watcher struct {
 	// AgentEnv, when set, is added to every agent create_agent starts (LoginEnv's pointers win): on
 	// a devbox, AgentProxyEnv, so its agents reach their providers through the US proxy.
 	AgentEnv map[string]string
-	// Sandbox, when set, runs sandbox_create and sandbox_remove commands on this host.
-	Sandbox *sandbox.Manager
 	// RunContainers, when set (HOST_RUNNER=on), runs the V2 run_container_* commands on this
 	// host. Nil: the host refuses them.
 	RunContainers RunContainers

@@ -30,7 +30,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/zachlatta/intelligence/internal/sandbox"
+	"github.com/zachlatta/intelligence/internal/runner"
 )
 
 // Route is the agent socket's route for a read token: POST {"host", "path"} →
@@ -134,9 +134,9 @@ func writeAnswer(w io.Writer, t token) {
 
 // ask asks the agent socket for a read token to github.com/<path>.
 func ask(ctx context.Context, getenv func(string) string, path string) (token, error) {
-	sock := strings.TrimSpace(getenv(sandbox.AgentSockEnv))
+	sock := strings.TrimSpace(getenv(runner.EnvAgentSock))
 	if sock == "" {
-		sock = sandbox.AgentSockPath
+		sock = runner.IODir + "/" + runner.AgentSockName
 	}
 	c := &http.Client{Timeout: 2 * time.Minute, Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		var d net.Dialer

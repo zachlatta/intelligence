@@ -49,9 +49,11 @@ One binary, fourteen commands:
   comes and goes, or not (Hosts that come and go, below). `intelligence hosts archive <host>` and
   `unarchive <host>` put an old host away and bring it back (Archived hosts, below). It reaches the server with the host's
   key, so an agent on any enrolled host runs it unattended.
-- `intelligence sandbox exec|probe|list|setup-paseo`: manages per-session Docker sandbox containers
-  on a host and provides the Paseo provider-command wrapper (`exec`) that routes provider CLIs into
-  a session's container when their working directory belongs to an active sandbox.
+- `intelligence sandbox exec -- <cli> [args]`: the Paseo provider-command wrapper hosts set up for the
+  retired per-session Docker sandboxes still name; it readies the agent's broker login
+  (`INTELLIGENCE_CREDENTIALS_DIR`) and runs the provider CLI on the host. `intelligence sandbox
+  cleanup` removes the sandbox containers (label `intelligence.sandbox`) and state
+  (`~/.intelligence/sandboxes`) old sessions left; the host client runs it at every start.
 - `intelligence secret`: what agents on a workflow run's host run to fetch a secret Zach
   stored for the run (Temporary secrets, below). It reaches the server with the host's key.
 - `intelligence broker enroll|wipe`: enrolls a dedicated subscription login with the server's
@@ -599,7 +601,7 @@ nothing. A refusal is printed with its reason and stops git (`quit=1`) rather th
 other than github.com gets no answer, so git tries its other helpers. A V2 run container's agent
 socket (Run containers (V2)) serves `/v2/git-credential`: the host agent forwards it to the server's
 `POST /api/v2/run-credentials/git-credential`, which calls the broker's `/v1/github/credential`
-(`BROKER_SOCKET`). A V1 sandbox's socket refuses the route.
+(`BROKER_SOCKET`).
 
 ### Agent API gateway (V2)
 
@@ -892,7 +894,7 @@ catalog in the `hosts.providers` shape. `runtime_image_models` reads that catalo
 `provider_models`' columns, by `digest`, so a run's models become a property of its image rather
 than of a host's daemon. Claude Code and Codex list their models offline; Antigravity's list comes
 from its backend, so it is recorded unavailable. A host with `HOST_RUNNER=on` runs it as a run
-container (Run containers (V2)), from the newest published image; V1 hosts, sandboxes and devboxes
+container (Run containers (V2)), from the newest published image; V1 hosts and devboxes
 are unchanged. The image builder rebuilds and publishes it every Monday, Wednesday and Friday
 (`deploy/runtime/rebuild` and its user timer), after the devbox image, normally with the same
 refreshed pins. Each container host pulls it with its own Docker login to GHCR, a `read:packages` token
@@ -904,7 +906,7 @@ that `deploy/runtime/registry-login` hands to `docker login` (`deploy/runtime/RE
 nftables, so a run container (and the services that share its network) reaches the gateway and
 nothing else: not the host's own ports, the LAN, the tailnet, the cloud metadata address, another
 run's network or the internet directly. The run container lifecycle (Run containers (V2), below)
-creates and removes them; V1's `--network host` sandboxes are untouched.
+creates and removes them; containers on the host network are untouched.
 
 - **Names.** Run `<id>` gets network `ir-<first 12 hex digits>` on bridge interface
   `br-ir<first 10>`, labelled `intelligence.managed`, `intelligence.run` and
@@ -4641,8 +4643,7 @@ Host (in `~/.config/intelligence/host.env`):
   every agent the host starts reaches its provider through; default none. Only devbox provisioning
   writes it (from the server's `DEVBOXES_AGENT_PROXY_URL`). The host client adds `HTTPS_PROXY`,
   `HTTP_PROXY`, `grpc_proxy` (and their lowercase forms), `NODE_USE_ENV_PROXY=1` and `NO_PROXY` to
-  each agent's Paseo env (its `launchEnv`, so a resumed agent keeps them), and a sandboxed agent's
-  `docker exec`. The box's own services (git, Docker, apt, uv) never get them. `NO_PROXY` sends
+  each agent's Paseo env (its `launchEnv`, so a resumed agent keeps them). The box's own services (git, Docker, apt, uv) never get them. `NO_PROXY` sends
   what an agent's tools fetch directly: loopback (agy's language server), link-local, the tailnet,
   this server, git hosts, package registries and toolchains, Docker, apt and Hetzner
   (`hostclient.AgentProxyEnv`). The proxy refuses any other host, so an agent's `curl` to a site off
@@ -4651,9 +4652,6 @@ Host (in `~/.config/intelligence/host.env`):
   reach directly; from the server's `DEVBOXES_AGENT_NO_PROXY` and its PDW's host
   (`DEVBOXES_PDW_URL`, else `PDW_URL`), which the proxy refuses. On a host enrolled by hand that
   sets `HOST_AGENT_PROXY`, add PDW's host here too, or its agents' `pdw` gets `CONNECT Forbidden`.
-- `HOST_SANDBOX_ANTHROPIC_BASE_URL`: the `ANTHROPIC_BASE_URL` a new sandbox gets, with a
-  placeholder `ANTHROPIC_AUTH_TOKEN` (a host credential proxy adds the real one); default none (the
-  sandbox mounts the host's own logins), or in gateway mode the relay's `/anthropic`.
 - `HOST_GATEWAY_URL`: gateway mode, the V2 canary on a V1 host (`deploy/gateway/README.md`, Canary
   on a V1 host): the agent API gateway's HTTP port, `https://<gateway>:<port>`; default none (off).
   The host client then mints a host-scoped gateway token with its key (`POST
@@ -4666,9 +4664,7 @@ Host (in `~/.config/intelligence/host.env`):
   `ANTHROPIC_AUTH_TOKEN=intelligence-gateway-relay` (a placeholder: the relay replaces it), so no
   agent's env, and nothing on disk, holds the token, and an agent that outlives a token keeps
   working. Claude Code then runs as an API-key user (no claude.ai connectors or org skills) on
-  whichever broker login the gateway picks. A sandbox gets the same base URL unless
-  `HOST_SANDBOX_ANTHROPIC_BASE_URL` names another or `HOST_SANDBOX_AGENT_SOCK=1` puts it on a
-  bridge network. The usage meters use the relay as their proxy. A relay that cannot listen stops
+  whichever broker login the gateway picks. The usage meters use the relay as their proxy. A relay that cannot listen stops
   the host client. The relay lives in the host client's process, so whenever that restarts (a
   self-update after each server deploy, unless `HOST_AUTOUPDATE=off`; a crash; a manual restart)
   the agents' streams and tunnels through it are cut and their requests are refused until it is
