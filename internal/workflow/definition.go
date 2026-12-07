@@ -56,7 +56,7 @@ func (d Definition) SignoffPolicy() string {
 	return d.Signoff
 }
 
-// Runtimes a run or Grimm session can be on (workflow_runs.runtime, grimm_sessions.runtime).
+// Runtimes a run can be on (workflow_runs.runtime).
 const (
 	RuntimePaseo     = "paseo"
 	RuntimeContainer = "container"
@@ -85,20 +85,6 @@ func v2Repo(repo string) bool {
 
 // IsV2 says whether runs of d run in V2 run containers.
 func (d Definition) IsV2() bool { return d.EffectiveRuntime() == RuntimeContainer }
-
-// ErrContainerRuntime refuses the V2 container runtime until it is enabled.
-var ErrContainerRuntime = errors.New("container runtime not enabled yet")
-
-// CheckRuntime says whether runtime ("" is paseo) can run now.
-func CheckRuntime(runtime string) error {
-	switch runtime {
-	case "", RuntimePaseo:
-		return nil
-	case RuntimeContainer:
-		return ErrContainerRuntime
-	}
-	return fmt.Errorf("runtime %q: want %s (or leave it empty)", runtime, RuntimePaseo)
-}
 
 // EffectiveRuntime is the runtime a run of d is on (workflow_runs.runtime): paseo unless d names
 // v2 (container).
@@ -417,7 +403,7 @@ const projectRoutingGuidance = `Choose by the requested work product, not by top
 - Reading or querying a warehouse does not make its code repository the task's workspace. For example, a deck about program growth using warehouse data belongs in desk; a fix to the warehouse's pipeline or data models belongs in the warehouse repository.
 - Choose a code repository when the task calls for changes to a repository's code, tests, configuration or maintained documentation, or investigation of that repository's behavior. Do not turn a one-off deliverable into a code change merely because its subject appears in a README or recent commits.
 - Local main checkouts can lag behind origin's default branch (run worktrees branch from fresh origin/main, not the local checkout). Always inspect each candidate's fresh remote default branch: fetch origin first (git -C <dir> fetch --no-tags origin) or use the refreshed origin/<default> ref, and read it with git ls-tree, git show origin/main:README.md, git log -n 10 --oneline origin/main and git grep <term> origin/main (using the repo's default branch if not main). Never rule out a repository or answer none just because a feature is missing from a stale local checkout.
-- Dictated requests may misspell or shorten component names (for example, "Grim" for "Grimm"). When zachlatta/intelligence is among the candidates, Grimm (or "Grim"), Plans, Hosts and Workflows are parts of zachlatta/intelligence. Still apply the work-product and visibility rules above: code, UI or behavior fixes for those parts belong in zachlatta/intelligence, while one-off reports, analyses, decks or metrics about them belong in desk.
+- Dictated requests may misspell or shorten component names. When zachlatta/intelligence is among the candidates, Plans, Hosts and Workflows are parts of zachlatta/intelligence. Still apply the work-product and visibility rules above: code, UI or behavior fixes for those parts belong in zachlatta/intelligence, while one-off reports, analyses, decks or metrics about them belong in desk.
 - If desk is absent, use another candidate only if the requested work belongs there; otherwise answer none. Do not invent a checkout path.`
 
 // ProjectRule is appended to every finder's prompt after the routing guidance, so saved workflows

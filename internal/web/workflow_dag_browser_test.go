@@ -13,10 +13,10 @@ import (
 )
 
 // TestWorkflowMapBrowser seeds throwaway unfinished runs, proposals and dependencies, serves the
-// app and runs WORKFLOW_MAP_SCRIPT (a browser driver) against /workflows and Grimm, for the
-// What's New demo and reviews: WORKFLOW_MAP_SCRIPT=driver.py WORKFLOW_MAP_OUT=dir go test -run
-// TestWorkflowMapBrowser ./internal/web. The script gets the URL, the Grimm session id, the
-// session cookie's name and value, and the output directory.
+// app and runs WORKFLOW_MAP_SCRIPT (a browser driver) against /workflows, for the What's New
+// demo and reviews: WORKFLOW_MAP_SCRIPT=driver.py WORKFLOW_MAP_OUT=dir go test -run
+// TestWorkflowMapBrowser ./internal/web. The script gets the URL, the session cookie's name and
+// value, and the output directory.
 func TestWorkflowMapBrowser(t *testing.T) {
 	t.Parallel()
 	script := os.Getenv("WORKFLOW_MAP_SCRIPT")
@@ -25,7 +25,7 @@ func TestWorkflowMapBrowser(t *testing.T) {
 	}
 	d := dbtest.New(t)
 	h := newServer(t, d, d.Owner, "v")
-	session, stream := readySession(t, h)
+	stream := openStream(t, h, "host-1")
 	rep := wfReport()
 	if ack := stream.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 		t.Fatal(ack.Error)
@@ -98,7 +98,7 @@ func TestWorkflowMapBrowser(t *testing.T) {
 		}
 	}
 
-	// A chain this Grimm session drives: migrate -> backfill -> ship, and docs on any finish.
+	// A chain: migrate -> backfill -> ship, and docs on any finish.
 	migrate := run("Migrate billing schema to v2 with zero-downtime dual writes and rollback checks", workflow.Running, "host-1", 2, 48, "")
 	backfill := run("Backfill historical invoice totals across active accounts before enabling v2 reads", workflow.WaitingDependency, "host-1", 0, 40, "")
 	runDep(backfill, migrate, "on_success")
@@ -125,28 +125,12 @@ func TestWorkflowMapBrowser(t *testing.T) {
 	if _, err := d.Owner.Exec(ctx, `UPDATE workflow_runs SET current_activity = 'Running the migration against a staging copy', activity_updated_at = now() WHERE id = $1`, migrate); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Owner.Exec(ctx, `UPDATE grimm_sessions SET title = 'billing v2' WHERE id = $1`, session); err != nil {
-		t.Fatal(err)
-	}
-	var other string
-	if err := d.Owner.QueryRow(ctx, `INSERT INTO grimm_sessions (account_id, host, repo, title, branch) VALUES ($1, 'host-2', '/w/app', 'release 4.2', 'g-rel') RETURNING id::text`, acct).Scan(&other); err != nil {
-		t.Fatal(err)
-	}
-	for _, l := range []struct{ sess, run, prop, mode string }{
-		{session, migrate, "", "steer"}, {session, backfill, "", "watch"}, {session, "", ship, "requested"},
-		{other, audit, "", "steer"}, {other, release, "", "watch"},
-	} {
-		if _, err := d.Owner.Exec(ctx, `INSERT INTO grimm_workflow_runs (session_id, account_id, run_id, proposal_id, mode) VALUES ($1, $2, nullif($3,'')::uuid, nullif($4,'')::uuid, $5)`, l.sess, acct, l.run, l.prop, l.mode); err != nil {
-			t.Fatal(err)
-		}
-	}
-
 	srv := serve(t, h)
 	out := os.Getenv("WORKFLOW_MAP_OUT")
 	if out == "" {
 		out = t.TempDir()
 	}
-	cmd := exec.CommandContext(ctx, "python3", script, srv.URL, session, h.cookie.Name, h.cookie.Value, out)
+	cmd := exec.CommandContext(ctx, "python3", script, srv.URL, h.cookie.Name, h.cookie.Value, out)
 	b, err := cmd.CombinedOutput()
 	fmt.Println(string(b))
 	if err != nil {

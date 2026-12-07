@@ -19,14 +19,14 @@ import (
 const maxReplayBody = 32 << 20
 
 // sessionKey is the client's session id for affinity: the first of the provider's session headers
-// sent, else the token's own session, else "" (the run's one session).
-func (p *Provider) sessionKey(h http.Header, tokenSession string) string {
+// sent, else "" (the run's one session).
+func (p *Provider) sessionKey(h http.Header) string {
 	for _, name := range p.sessionHeaders {
 		if v := strings.TrimSpace(h.Get(name)); v != "" {
 			return truncate(v, maxSessionKey)
 		}
 	}
-	return truncate(tokenSession, maxSessionKey)
+	return ""
 }
 
 // truncate keeps at most n bytes of s as valid UTF-8 (Postgres text refuses anything else): a cut
@@ -165,7 +165,7 @@ func (p *Proxy) serveRouted(w http.ResponseWriter, r *http.Request, prov *Provid
 // routeKey is the session a request belongs to, for the Router.
 func routeKey(r *http.Request, prov *Provider, grant gatewayauth.Grant, rec *Record) RouteKey {
 	return RouteKey{AccountID: grant.AccountID, Provider: prov.Name, RunID: grant.RunID, Host: rec.Host,
-		Session: prov.sessionKey(r.Header, grant.SessionID), Expires: grant.ExpiresAt}
+		Session: prov.sessionKey(r.Header), Expires: grant.ExpiresAt}
 }
 
 // refuseRouted answers a routed request with a gateway-made error, and records it.

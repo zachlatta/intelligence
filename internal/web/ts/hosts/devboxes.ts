@@ -4,11 +4,10 @@
 // provisioning step, an hourly accrual, a resource report from a box, or a run starting or ending.
 // Between events a one-second timer only moves the countdowns; nothing here polls.
 
-import { addDevboxRepo, verifyDevbox } from "../api/grimm";
+import { addDevboxRepo, verifyDevbox } from "../api/devboxes";
 import { openSSEStream, type SSEStream } from "../api/sse";
 import type { DevboxesPayload, DevboxesSSEEventMap, DevboxEventView, DevboxView } from "../api/types.gen";
-import { esc } from "../grimm/dom";
-import { gb } from "../grimm/hosts";
+import { esc, gb } from "../lib/format";
 
 export interface DevboxesOptions {
   /** The clock, for tests; default Date.now. */

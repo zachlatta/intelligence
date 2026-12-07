@@ -861,14 +861,6 @@ func hostActivityTx(ctx context.Context, tx pgx.Tx, hostName string) (activeRuns
 	if activeRuns > 0 {
 		return activeRuns, true, nil
 	}
-	var activeGrimm int
-	if err = tx.QueryRow(ctx, `SELECT count(*)::int FROM grimm_sessions
-		WHERE host = $1 AND status = 'active'`, hostName).Scan(&activeGrimm); err != nil {
-		return 0, false, err
-	}
-	if activeGrimm > 0 {
-		return 0, true, nil
-	}
 	var busyAgents int
 	if err = tx.QueryRow(ctx, `SELECT count(*)::int FROM agents
 		WHERE host = $1 AND status IN ('running', 'initializing')`, hostName).Scan(&busyAgents); err != nil {

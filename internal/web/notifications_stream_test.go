@@ -184,8 +184,8 @@ func TestNotificationStreamAuthLiveReplayAndClientLifecycle(t *testing.T) {
 	aliceID, bobID := accountID("alice"), accountID("bob")
 	emit := func(acct int64) {
 		if _, err := webpush.RecordEvent(context.Background(), d.Owner, acct, webpush.NotificationEvent{
-			Kind: "grimm_reply", ConversationID: "grimm-abc", ConversationTitle: "Billing fix",
-			Title: "Grimm · Billing fix", Body: "Tests pass.", URL: "/grimm/abc",
+			Kind: "workflow_ask", ConversationID: "workflow-abc", ConversationTitle: "Billing fix",
+			Title: "Billing fix needs you", Body: "Which plan?", URL: "/workflow-runs/abc",
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -202,7 +202,7 @@ func TestNotificationStreamAuthLiveReplayAndClientLifecycle(t *testing.T) {
 	if err := json.Unmarshal([]byte(evFrame.Data), &ev); err != nil {
 		t.Fatalf("unmarshal event: %v (%s)", err, evFrame.Data)
 	}
-	if ev.Kind != "grimm_reply" || ev.ConversationID != "grimm-abc" || ev.URL != "/grimm/abc" {
+	if ev.Kind != "workflow_ask" || ev.ConversationID != "workflow-abc" || ev.URL != "/workflow-runs/abc" {
 		t.Fatalf("unexpected notification payload: %+v", ev)
 	}
 
@@ -268,21 +268,19 @@ func TestNotificationTestRouteIsRetired(t *testing.T) {
 	}
 }
 
-// Old test events and hand-typed links point at the bare "/grimm"; they must reach the Grimm
-// home instead of a 404.
-func TestBareGrimmPathRedirectsHome(t *testing.T) {
+// The home page is the workflows list: / redirects there, signed in or not (/workflows itself
+// asks a visitor to sign in).
+func TestHomeRedirectsToWorkflows(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
 	h := newServer(t, d, d.Owner, "test")
-	for _, path := range []string{"/grimm", "/grimm/"} {
-		for name, handler := range map[string]http.Handler{"signed in": h, "anonymous": anon(h)} {
-			rec := get(t, handler, path, nil)
-			if rec.Code != http.StatusSeeOther && rec.Code != http.StatusMovedPermanently && rec.Code != http.StatusFound {
-				t.Fatalf("%s GET %s = %d, want a redirect", name, path, rec.Code)
-			}
-			if loc := rec.Header().Get("Location"); loc != "/" {
-				t.Fatalf("%s GET %s Location = %q, want %q", name, path, loc, "/")
-			}
+	for name, handler := range map[string]http.Handler{"signed in": h, "anonymous": anon(h)} {
+		rec := get(t, handler, "/", nil)
+		if rec.Code != http.StatusFound {
+			t.Fatalf("%s GET / = %d, want 302", name, rec.Code)
+		}
+		if loc := rec.Header().Get("Location"); loc != "/workflows" {
+			t.Fatalf("%s GET / Location = %q, want /workflows", name, loc)
 		}
 	}
 }

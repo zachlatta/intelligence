@@ -31,7 +31,7 @@ func setupStaleIntelligenceRepo(t *testing.T) (dir, intelCheckout, deskCheckout,
 			"-c", "commit.gpgSign=false", "commit", "-m", msg)
 	}
 
-	// Old commit: before Grimm existed.
+	// Old commit: before the devbox package existed.
 	if err := os.WriteFile(filepath.Join(intelUpstream, "README.md"), []byte("# Intelligence\n\nFleet dashboard for hosts and workflows.\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -41,18 +41,18 @@ func setupStaleIntelligenceRepo(t *testing.T) (dir, intelCheckout, deskCheckout,
 	if err := os.WriteFile(filepath.Join(intelUpstream, "internal", "workflow", "engine.go"), []byte("package workflow\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	commit(intelUpstream, "initial before grimm")
+	commit(intelUpstream, "initial before devbox")
 	worktreeGit(t, intelUpstream, "push", intelOrigin, "main")
 
 	// Clone into local checkout (stays stale at oldCommit).
 	worktreeGit(t, root, "clone", intelOrigin, intelCheckout)
 	oldCommit = worktreeGit(t, intelCheckout, "rev-parse", "HEAD")
 
-	// Advance origin/main with Grimm and Plans without updating intelCheckout.
-	if err := os.WriteFile(filepath.Join(intelUpstream, "README.md"), []byte("# Intelligence\n\nFleet dashboard for Hosts, Plans, Workflows, and Grimm.\n"), 0o644); err != nil {
+	// Advance origin/main with the devbox and plans packages without updating intelCheckout.
+	if err := os.WriteFile(filepath.Join(intelUpstream, "README.md"), []byte("# Intelligence\n\nFleet dashboard for Hosts, Plans, Workflows, and Devboxes.\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	for _, pkg := range []string{"grimm", "plans"} {
+	for _, pkg := range []string{"devbox", "plans"} {
 		pdir := filepath.Join(intelUpstream, "internal", pkg)
 		if err := os.MkdirAll(pdir, 0o755); err != nil {
 			t.Fatal(err)
@@ -61,7 +61,7 @@ func setupStaleIntelligenceRepo(t *testing.T) (dir, intelCheckout, deskCheckout,
 			t.Fatal(err)
 		}
 	}
-	commit(intelUpstream, "add grimm and plans")
+	commit(intelUpstream, "add devbox and plans")
 	newTip = worktreeGit(t, intelUpstream, "rev-parse", "HEAD")
 	worktreeGit(t, intelUpstream, "push", intelOrigin, "main")
 
@@ -78,18 +78,18 @@ func setupStaleIntelligenceRepo(t *testing.T) (dir, intelCheckout, deskCheckout,
 	worktreeGit(t, deskUpstream, "push", deskOrigin, "main")
 	worktreeGit(t, root, "clone", deskOrigin, deskCheckout)
 
-	// Confirm the local intelligence checkout really is behind and lacks internal/grimm.
-	if _, err := os.Stat(filepath.Join(intelCheckout, "internal", "grimm")); !os.IsNotExist(err) {
-		t.Fatalf("expected stale checkout without internal/grimm, got err=%v", err)
+	// Confirm the local intelligence checkout really is behind and lacks internal/devbox.
+	if _, err := os.Stat(filepath.Join(intelCheckout, "internal", "devbox")); !os.IsNotExist(err) {
+		t.Fatalf("expected stale checkout without internal/devbox, got err=%v", err)
 	}
 	return root, intelCheckout, deskCheckout, oldCommit, newTip
 }
 
-func TestProjectFinderPicksIntelligenceForGrimWhenLocalCheckoutIsBehind(t *testing.T) {
+func TestProjectFinderPicksIntelligenceForPlansWhenLocalCheckoutIsBehind(t *testing.T) {
 	t.Parallel()
 	_, intelCheckout, deskCheckout, oldCommit, newTip := setupStaleIntelligenceRepo(t)
 
-	task := "In Grim, on the start page, I can't scroll on mobile"
+	task := "In Plans, on the start page, I can't scroll on mobile"
 	got, reason, snaps := FindProject(t.Context(), task, []string{deskCheckout, intelCheckout})
 	if got != intelCheckout {
 		t.Fatalf("FindProject(%q) = %q (reason %q), want %q", task, got, reason, intelCheckout)
@@ -99,24 +99,24 @@ func TestProjectFinderPicksIntelligenceForGrimWhenLocalCheckoutIsBehind(t *testi
 	if head := worktreeGit(t, intelCheckout, "rev-parse", "HEAD"); head != oldCommit {
 		t.Fatalf("local checkout HEAD changed to %s, want %s", head, oldCommit)
 	}
-	if _, err := os.Stat(filepath.Join(intelCheckout, "internal", "grimm")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(intelCheckout, "internal", "devbox")); !os.IsNotExist(err) {
 		t.Fatalf("local checkout working tree was modified: %v", err)
 	}
 	if remoteTip := worktreeGit(t, intelCheckout, "rev-parse", "refs/remotes/origin/main"); remoteTip != newTip {
 		t.Fatalf("refs/remotes/origin/main = %s, want %s", remoteTip, newTip)
 	}
-	var sawGrimmPath bool
+	var sawDevboxPath bool
 	for _, s := range snaps {
 		if s.Directory == intelCheckout {
 			for _, p := range s.Paths {
-				if p == "internal/grimm" {
-					sawGrimmPath = true
+				if p == "internal/devbox" {
+					sawDevboxPath = true
 				}
 			}
 		}
 	}
-	if !sawGrimmPath {
-		t.Fatalf("fresh origin snapshot for intelligence did not include internal/grimm: %+v", snaps)
+	if !sawDevboxPath {
+		t.Fatalf("fresh origin snapshot for intelligence did not include internal/devbox: %+v", snaps)
 	}
 }
 
@@ -126,8 +126,7 @@ func TestProjectFinderMatchesKnownIntelligenceComponentsAndRespectsDeliverables(
 	repos := []string{deskCheckout, intelCheckout}
 
 	for _, task := range []string{
-		"In Grim, on the start page, I can't scroll on mobile",
-		"In Grimm, fix the mobile drawer layout",
+		"In Plans, on the start page, I can't scroll on mobile",
 		"In Plans, show quota reset times in local time",
 		"In Hosts, filter intermittent machines",
 		"In Workflows, fix the retry button on failed runs",
@@ -140,7 +139,7 @@ func TestProjectFinderMatchesKnownIntelligenceComponentsAndRespectsDeliverables(
 
 	// One-off deliverables for Zach must not be forced into the public intelligence repo.
 	for _, task := range []string{
-		"Write a report on Grimm usage in the last 30 days",
+		"Write a report on Plans usage in the last 30 days",
 		"Build a deck analyzing Workflows metrics for Zach",
 	} {
 		got, reason, _ := FindProject(t.Context(), task, repos)
@@ -158,7 +157,7 @@ func TestProjectFinderCreateAgentRefreshesOriginAndEnrichesPrompt(t *testing.T) 
 	w := watcher(t, d)
 	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
 
-	prompt := "Pick the repository this task belongs in.\n\nThe task:\n\nIn Grim, on the start page, I can't scroll on mobile\n\nThe repositories on this host (their main checkouts):\n\n- " + deskCheckout + "\n- " + intelCheckout + "\n\nChange nothing."
+	prompt := "Pick the repository this task belongs in.\n\nThe task:\n\nIn Plans, on the start page, I can't scroll on mobile\n\nThe repositories on this host (their main checkouts):\n\n- " + deskCheckout + "\n- " + intelCheckout + "\n\nChange nothing."
 	raw, err := json.Marshal(CreateAgentArgs{
 		Cwd:      "~",
 		Provider: "claude",
@@ -190,7 +189,7 @@ func TestProjectFinderCreateAgentRefreshesOriginAndEnrichesPrompt(t *testing.T) 
 		"Fresh origin snapshots",
 		"origin/main",
 		"zachlatta/intelligence",
-		"internal/grimm",
+		"internal/devbox",
 		"Suggested match from fresh origin default branch: " + intelCheckout,
 	} {
 		if !strings.Contains(sentPrompt, want) {
@@ -201,7 +200,7 @@ func TestProjectFinderCreateAgentRefreshesOriginAndEnrichesPrompt(t *testing.T) 
 	if snap, end := strings.Index(sentPrompt, "Fresh origin snapshots"), strings.Index(sentPrompt, "Change nothing."); snap < 0 || end < snap {
 		t.Errorf("snapshots (at %d) should come before the closing instructions (at %d):\n%s", snap, end, sentPrompt)
 	}
-	if !strings.Contains(sentPrompt, "recent: add grimm and plans") {
+	if !strings.Contains(sentPrompt, "recent: add devbox and plans") {
 		t.Errorf("finder prompt lacks origin's recent commits:\n%s", sentPrompt)
 	}
 }

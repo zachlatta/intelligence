@@ -11,6 +11,6 @@
     <string name="grant_permissions">Grant Notification &amp; Mic Permissions</string>
     <string name="channel_service_name">Background Connection</string>
     <string name="channel_service_desc">Keeps Intelligence notifications connected in the background</string>
-    <string name="channel_conversations_name">Grimm Chats &amp; Workflow Asks</string>
-    <string name="channel_conversations_desc">Notifications for Grimm sessions and workflow asks</string>
+    <string name="channel_conversations_name">Workflow Asks</string>
+    <string name="channel_conversations_desc">Notifications for workflow asks</string>
 </resources>

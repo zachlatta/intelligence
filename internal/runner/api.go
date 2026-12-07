@@ -84,12 +84,8 @@ type rootCredential struct {
 	HardExpiresAt time.Time `json:"hard_expires_at"`
 }
 
-// ownerPath is the server's V2 path of a run, or of a Grimm session (session) whose container the
-// host runs keyed by the session's id.
-func ownerPath(id string, session bool) string {
-	if session {
-		return "/api/v2/grimm/sessions/" + id
-	}
+// ownerPath is the server's V2 path of a run.
+func ownerPath(id string) string {
 	return "/api/v2/runs/" + id
 }
 
@@ -146,7 +142,7 @@ func (a api) revoke(ctx context.Context, root, container, reason string) error {
 	return a.post(ctx, "/api/v2/run-credentials/revoke", root, map[string]string{"container_id": container, "reason": reason}, nil)
 }
 
-// phaseReport is POST /api/v2/runs/{id}/container (or a Grimm session's).
+// phaseReport is POST /api/v2/runs/{id}/container.
 type phaseReport struct {
 	ContainerID string `json:"container_id"`
 	Generation  int    `json:"generation"`

@@ -74,7 +74,6 @@ const (
 	ContinueEmailKind    = "continue_email"
 	SwitchLoginKind      = "switch_login"
 	ReadGitFileKind      = "read_git_file"
-	ReadFileKind         = "read_file"
 	SandboxCreateKind    = "sandbox_create"
 	SandboxRemoveKind    = "sandbox_remove"
 	// DevboxHeaderWipeKind: a devbox destroys its own LUKS header before teardown (headerwipe.go).
@@ -398,12 +397,6 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 		a.Commit = commit
 		a.Path = rel
 		return a, nil
-	case ReadFileKind:
-		var a ReadFileArgs
-		if err := decode(&a); err != nil {
-			return nil, err
-		}
-		return validateReadFileArgs(a)
 	case SandboxCreateKind:
 		var a SandboxCreateArgs
 		if err := decode(&a); err != nil {
@@ -518,9 +511,6 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 		content, err := ReadGitFile(ctx, a)
 		return CommandResult{Content: content}, err
 	}
-	if a, ok := parsed.(ReadFileArgs); ok {
-		return ReadFile(ctx, a)
-	}
 	if _, ok := parsed.(HeaderWipeArgs); ok {
 		return CommandResult{}, w.headerWipe(ctx)
 	}
@@ -531,9 +521,7 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 		return executeRunContainer(ctx, w.RunContainers, parsed)
 	}
 	if run, _, _ := splitRunContainer(cmd.Kind, cmd.Args); run != "" {
-		res, err := w.executeInRunContainer(ctx, cmd, run, parsed)
-		w.RefreshContainerAgents(ctx) // a session's new or changed agent is reported at once
-		return res, err
+		return w.executeInRunContainer(ctx, cmd, run, parsed)
 	}
 	if a, ok := parsed.(SandboxCreateArgs); ok {
 		if w.Sandbox == nil {

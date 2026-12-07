@@ -75,7 +75,6 @@ var (
 type Proposal struct {
 	ID              string
 	AccountID       int64
-	SessionID       string
 	Status          string
 	Provider        string
 	Spec            Spec
@@ -332,25 +331,22 @@ func (d *Detector) detectAccount(ctx context.Context, prov Provider, accountID i
 	return d.propose(ctx, prov, accountID, now, nil)
 }
 
-// byHand is a proposal a person asked for: by names them, sessionID is the Grimm session to post
-// its card in (else the account's latest active one).
+// byHand is a proposal a person asked for: by names them.
 type byHand struct {
-	by        string
-	sessionID string
-	repos     []RepoSpec
+	by    string
+	repos []RepoSpec
 }
 
 // Propose quotes and records a pending proposal now, for a person (by) who asked for one: the
 // detector's quote, spend-cap, monthly-budget, active-box and one-pending checks, without its
 // queue threshold or denial cooldown. Each check that fails is an error (ErrBoxSpendCapExceeded,
-// ErrMonthlyBudgetExceeded, ErrMaxActiveBoxes, ErrProposalPending). The card goes in sessionID's
-// thread when that is the account's active session, else in its latest active one; no Web Push.
-func (d *Detector) Propose(ctx context.Context, accountID int64, by, sessionID string) (Proposal, error) {
-	return d.ProposeWithOpts(ctx, accountID, by, sessionID, ProposeOpts{})
+// ErrMonthlyBudgetExceeded, ErrMaxActiveBoxes, ErrProposalPending). No Web Push.
+func (d *Detector) Propose(ctx context.Context, accountID int64, by string) (Proposal, error) {
+	return d.ProposeWithOpts(ctx, accountID, by, ProposeOpts{})
 }
 
 // ProposeWithOpts is Propose with optional explicit repositories to clone on the devbox.
-func (d *Detector) ProposeWithOpts(ctx context.Context, accountID int64, by, sessionID string, opts ProposeOpts) (Proposal, error) {
+func (d *Detector) ProposeWithOpts(ctx context.Context, accountID int64, by string, opts ProposeOpts) (Proposal, error) {
 	prov, err := d.provider()
 	if err != nil {
 		return Proposal{}, err
@@ -362,7 +358,7 @@ func (d *Detector) ProposeWithOpts(ctx context.Context, accountID int64, by, ses
 			return Proposal{}, err
 		}
 	}
-	p, _, err := d.propose(ctx, prov, accountID, d.now(), &byHand{by: by, sessionID: sessionID, repos: repos})
+	p, _, err := d.propose(ctx, prov, accountID, d.now(), &byHand{by: by, repos: repos})
 	return p, err
 }
 
@@ -443,31 +439,13 @@ func (d *Detector) propose(ctx context.Context, prov Provider, accountID int64, 
 			runIDs[i] = q.ID
 		}
 
-		// Attach to the most recently created active Grimm session if one exists.
-		// A proposal by hand prefers the session it was asked from.
-		var sessID *string
-		var sid string
-		want := ""
-		if hand != nil && isUUID(hand.sessionID) {
-			want = hand.sessionID
-		}
-		err = tx.QueryRow(ctx, `SELECT id::text FROM grimm_sessions
-			WHERE account_id = $1 AND status = 'active' AND archived_at IS NULL
-			ORDER BY id::text = $2 DESC, created_at DESC LIMIT 1`, accountID, want).Scan(&sid)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return err
-		}
-		if err == nil && sid != "" {
-			sessID = &sid
-		}
-
 		// Default repos: explicit repos passed on proposal, else the repositories of the queued runs
 		// and pending run proposals that triggered the box.
 		var propRepos []RepoSpec
 		if hand != nil && len(hand.repos) > 0 {
 			propRepos = hand.repos
 		} else {
-			propRepos, err = defaultProposalReposTx(ctx, tx, accountID, runIDs, sid, now)
+			propRepos, err = defaultProposalReposTx(ctx, tx, accountID, runIDs, now)
 			if err != nil {
 				return err
 			}
@@ -479,11 +457,11 @@ func (d *Detector) propose(ctx context.Context, prov Provider, accountID int64, 
 
 		expiresAt := now.Add(d.proposalTTL())
 		if err := tx.QueryRow(ctx, `INSERT INTO devbox_proposals
-			(account_id, session_id, status, provider, spec_json, hourly_usd, est_hours, est_total_usd,
+			(account_id, status, provider, spec_json, hourly_usd, est_hours, est_total_usd,
 			 idle_timeout_min, hard_lifetime_min, spend_cap_usd, trigger_reason, queued_run_ids, repos, created_at, expires_at)
-			VALUES ($1, $2, 'pending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+			VALUES ($1, 'pending', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
 			RETURNING id::text`,
-			accountID, sessID, spec.Provider, specJSON, spec.HourlyUSD, estHours, estTotal,
+			accountID, spec.Provider, specJSON, spec.HourlyUSD, estHours, estTotal,
 			idleMin, hardMin, spendCap, reason, runIDs, reposJSON, now, expiresAt).Scan(&prop.ID); err != nil {
 			return err
 		}
@@ -491,7 +469,6 @@ func (d *Detector) propose(ctx context.Context, prov Provider, accountID int64, 
 		prop = Proposal{
 			ID:              prop.ID,
 			AccountID:       accountID,
-			SessionID:       sid,
 			Status:          "pending",
 			Provider:        spec.Provider,
 			Spec:            spec,
@@ -508,21 +485,6 @@ func (d *Detector) propose(ctx context.Context, prov Provider, accountID int64, 
 			ExpiresAt:       expiresAt,
 		}
 
-		// Post an inline approval card into the active Grimm thread when a session exists.
-		if sid != "" {
-			msgData, _ := json.Marshal(map[string]any{"proposalId": prop.ID})
-			body := fmt.Sprintf("Burst devbox proposed (%s · %d GB · $%.2f/h): %s",
-				spec.Provider, spec.RAMGiB, spec.HourlyUSD, reason)
-			if _, err := tx.Exec(ctx, `INSERT INTO grimm_messages
-				(session_id, account_id, channel, sender, kind, body, data, created_at)
-				VALUES ($1, $2, 'thread', 'system', 'devbox_proposal', $3, $4, $5)`,
-				sid, accountID, body, msgData, now); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.GrimmTopic(sid)); err != nil {
-				return err
-			}
-		}
 		if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.DevboxTopic(accountID)); err != nil {
 			return err
 		}
@@ -534,10 +496,7 @@ func (d *Detector) propose(ctx context.Context, prov Provider, accountID int64, 
 	}
 
 	if d.Push != nil && hand == nil {
-		url := "/grimm"
-		if prop.SessionID != "" {
-			url = "/grimm/" + prop.SessionID
-		}
+		url := "/hosts#devboxes"
 		msg := webpush.Message{
 			Title: "Approve burst devbox?",
 			Body: fmt.Sprintf("%s · %dc · %d GB · $%.2f/h (~$%.2f est.) — %s",
@@ -690,7 +649,6 @@ func (d *Detector) ApproveProposal(ctx context.Context, accountID int64, proposa
 	now := d.now()
 
 	var spec Spec
-	var sessionID *string
 	var idleMin, hardMin int
 	var spendCap float64
 	var finalRepos []RepoSpec
@@ -703,10 +661,10 @@ func (d *Detector) ApproveProposal(ctx context.Context, accountID int64, proposa
 		var status string
 		var specRaw, reposRaw []byte
 		var expiresAt time.Time
-		err := tx.QueryRow(ctx, `SELECT status, session_id::text, spec_json, repos, idle_timeout_min, hard_lifetime_min, spend_cap_usd, expires_at
+		err := tx.QueryRow(ctx, `SELECT status, spec_json, repos, idle_timeout_min, hard_lifetime_min, spend_cap_usd, expires_at
 			FROM devbox_proposals
 			WHERE id = $1 AND account_id = $2 FOR UPDATE`, proposalID, accountID).
-			Scan(&status, &sessionID, &specRaw, &reposRaw, &idleMin, &hardMin, &spendCap, &expiresAt)
+			Scan(&status, &specRaw, &reposRaw, &idleMin, &hardMin, &spendCap, &expiresAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrProposalNotFound
 		}
@@ -806,7 +764,7 @@ func (d *Detector) ApproveProposal(ctx context.Context, accountID int64, proposa
 		// If the proposal just expired, commit the expiry outside the rolled-back tx.
 		if errors.Is(err, ErrProposalExpired) {
 			_, _ = d.DB.Exec(ctx, `UPDATE devbox_proposals SET status = 'expired' WHERE id = $1 AND status = 'pending'`, proposalID)
-			d.notifyProposalChanged(ctx, accountID, sessionID)
+			d.notifyProposalChanged(ctx, accountID)
 		}
 		return Instance{}, err
 	}
@@ -827,16 +785,16 @@ func (d *Detector) ApproveProposal(ctx context.Context, accountID int64, proposa
 		// Provision recorded the outcome (provider id, or failed with last_error); show it.
 		nctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		d.notifyProposalChanged(nctx, accountID, sessionID)
+		d.notifyProposalChanged(nctx, accountID)
 	})
 	if err != nil {
-		d.notifyProposalChanged(ctx, accountID, sessionID)
+		d.notifyProposalChanged(ctx, accountID)
 		return Instance{}, err
 	}
 	if _, err := d.DB.Exec(ctx, `UPDATE devbox_proposals SET devbox_id = $2 WHERE id = $1`, proposalID, inst.ID); err != nil {
 		return inst, err
 	}
-	d.notifyProposalChanged(ctx, accountID, sessionID)
+	d.notifyProposalChanged(ctx, accountID)
 	return inst, nil
 }
 
@@ -850,16 +808,15 @@ func (d *Detector) Wait() {
 // DenyProposal marks a pending devbox proposal as denied without provisioning anything.
 func (d *Detector) DenyProposal(ctx context.Context, accountID int64, proposalID, decidedBy string) error {
 	now := d.now()
-	var sessionID *string
 	err := pgx.BeginFunc(ctx, d.DB, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, LockKey); err != nil {
 			return err
 		}
 		var status string
 		var expiresAt time.Time
-		err := tx.QueryRow(ctx, `SELECT status, session_id::text, expires_at
+		err := tx.QueryRow(ctx, `SELECT status, expires_at
 			FROM devbox_proposals WHERE id = $1 AND account_id = $2 FOR UPDATE`,
-			proposalID, accountID).Scan(&status, &sessionID, &expiresAt)
+			proposalID, accountID).Scan(&status, &expiresAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrProposalNotFound
 		}
@@ -880,25 +837,17 @@ func (d *Detector) DenyProposal(ctx context.Context, accountID int64, proposalID
 		if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.DevboxTopic(accountID)); err != nil {
 			return err
 		}
-		if sessionID != nil && *sessionID != "" {
-			if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.GrimmTopic(*sessionID)); err != nil {
-				return err
-			}
-		}
 		return nil
 	})
 	if errors.Is(err, ErrProposalExpired) {
 		_, _ = d.DB.Exec(ctx, `UPDATE devbox_proposals SET status = 'expired' WHERE id = $1 AND status = 'pending'`, proposalID)
-		d.notifyProposalChanged(ctx, accountID, sessionID)
+		d.notifyProposalChanged(ctx, accountID)
 	}
 	return err
 }
 
-func (d *Detector) notifyProposalChanged(ctx context.Context, accountID int64, sessionID *string) {
+func (d *Detector) notifyProposalChanged(ctx context.Context, accountID int64) {
 	_, _ = d.DB.Exec(ctx, fleet.NotifySQL, fleet.DevboxTopic(accountID))
-	if sessionID != nil && *sessionID != "" {
-		_, _ = d.DB.Exec(ctx, fleet.NotifySQL, fleet.GrimmTopic(*sessionID))
-	}
 }
 
 // triggerReason is the detector's queue summary, or for a proposal by hand who asked for it and
@@ -957,7 +906,7 @@ func providerLabel(name string) string {
 // When a triggering run or proposal names a local checkout path, it resolves the GitHub
 // owner/name slug from the source host's reported origin_url in host_repositories (handling
 // HTTPS and SSH remotes) and falls back to path-based inference only when no origin_url is known.
-func defaultProposalReposTx(ctx context.Context, tx pgx.Tx, accountID int64, runIDs []string, sessionID string, now time.Time) ([]RepoSpec, error) {
+func defaultProposalReposTx(ctx context.Context, tx pgx.Tx, accountID int64, runIDs []string, now time.Time) ([]RepoSpec, error) {
 	byHostDir := map[string]string{}
 	byDir := map[string]string{}
 	originRows, err := tx.Query(ctx, `SELECT hr.host, hr.directory, hr.origin_url
@@ -1051,16 +1000,15 @@ func defaultProposalReposTx(ctx context.Context, tx pgx.Tx, accountID int64, run
 		}
 	}
 
-	// Also include pending run proposals (session's own first, then any other pending run proposals in the account).
+	// Also include the account's pending run proposals, oldest first.
 	rows, err := tx.Query(ctx, `SELECT coalesce(nullif(p.host, ''), coalesce(v.definition->>'host', '')),
 		coalesce(p.repo, ''), coalesce(p.input, ''),
 		coalesce(CASE WHEN v.definition->'project'->>'mode' = 'fixed' THEN v.definition->'project'->>'directory' ELSE '' END, '')
 		FROM workflow_proposals p
 		LEFT JOIN workflows w ON w.id = p.workflow_id
 		LEFT JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
-		LEFT JOIN grimm_workflow_runs g ON g.proposal_id = p.id
 		WHERE p.account_id = $1 AND p.operation = 'run' AND p.status = 'pending' AND p.expires_at > $2
-		ORDER BY (g.session_id::text = $3) DESC NULLS LAST, p.created_at ASC, p.id ASC`, accountID, now, sessionID)
+		ORDER BY p.created_at ASC, p.id ASC`, accountID, now)
 	if err != nil {
 		return nil, err
 	}

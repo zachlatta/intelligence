@@ -130,7 +130,7 @@ func TestProposedRunRepliesInItsProposersEmailThread(t *testing.T) {
 		t.Errorf("last step message missing the late-recorded thread:\n%s", last)
 	}
 
-	// A proposal with no proposing run (Zach's own, Grimm's) changes nothing.
+	// A proposal with no proposing run (Zach's own, an MCP client's) changes nothing.
 	plain := propose("")
 	if p := startPrompt(plain); strings.Contains(p, "what is now live") {
 		t.Errorf("run with no proposer got a reply-thread section:\n%s", p)

@@ -266,25 +266,6 @@ if (mcpCreate && mcpSecret && mcpValue && mcpOut && mcpTokens && mcpUrl) {
     );
   });
 
-  // Per-account Grimm phone notifications toggle.
-  const grimmNotifyToggle = document.getElementById("grimm-phone-notify") as HTMLInputElement | null;
-  if (grimmNotifyToggle) {
-    const gnOut = document.getElementById("grimm-notify-progress");
-    grimmNotifyToggle.addEventListener("change", () => {
-      grimmNotifyToggle.disabled = true;
-      void send("PUT", "/api/account/grimm-notifications", { enabled: grimmNotifyToggle.checked }, gnOut, () => {
-        if (gnOut) {
-          gnOut.className = "progress meta";
-          gnOut.textContent = grimmNotifyToggle.checked
-            ? "Grimm phone notifications enabled."
-            : "Grimm phone notifications paused.";
-        }
-      }).finally(() => {
-        grimmNotifyToggle.disabled = false;
-      });
-    });
-  }
-
   // Web Push notifications on this device (when VAPID is configured on the server).
   (() => {
     const panel = document.getElementById("push-panel");

@@ -241,3 +241,20 @@ func (a *app) devboxesStream(v viewer) http.HandlerFunc {
 		}
 	}
 }
+
+// relay passes each signal from from on to to (dropping it when to is full) until done or ctx ends.
+func relay(ctx context.Context, done <-chan struct{}, from <-chan struct{}, to chan struct{}) {
+	for {
+		select {
+		case <-done:
+			return
+		case <-ctx.Done():
+			return
+		case <-from:
+			select {
+			case to <- struct{}{}:
+			default:
+			}
+		}
+	}
+}

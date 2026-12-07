@@ -45,7 +45,7 @@ func TestEachAccountSeesOnlyItsOwnHosts(t *testing.T) {
 
 	mine := []string{"host-1", "Login fix"}
 	bobs := []string{"bobs-host", "Bob&#39;s secret project", "bob@example.com"}
-	for _, path := range []string{"/", "/hosts", "/api/hosts", "/resources", "/usage", "/api/usage", "/api/hosts/resources",
+	for _, path := range []string{"/hosts", "/api/hosts", "/resources", "/usage", "/api/usage", "/api/hosts/resources",
 		"/api/sql?q=" + "SELECT+name+FROM+hosts+UNION+ALL+SELECT+account+FROM+usage_accounts+UNION+ALL+SELECT+username+FROM+accounts"} {
 		someone := get(t, h, path, nil)
 		other := call(t, h, http.MethodGet, path, "", nil, asBob)
@@ -167,7 +167,7 @@ func TestReadsNeedASignedInAccount(t *testing.T) {
 	t.Parallel()
 	h, _ := dbServer(t)
 	sendReport(t, h, sampleReport)
-	for _, path := range []string{"/", "/hosts", "/usage", "/resources", "/account", "/hosts/host-1/agents/" + agentA1} {
+	for _, path := range []string{"/workflows", "/hosts", "/usage", "/resources", "/account", "/hosts/host-1/agents/" + agentA1} {
 		if rec := get(t, anon(h), path, nil); rec.Code != http.StatusSeeOther || !strings.HasPrefix(rec.Header().Get("Location"), "/login?next=") {
 			t.Errorf("GET %s signed out: %d %q", path, rec.Code, rec.Header().Get("Location"))
 		}

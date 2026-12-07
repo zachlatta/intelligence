@@ -6,7 +6,7 @@ import (
 )
 
 // The workflow map: an interactive graph of every unfinished run and pending run proposal and
-// the dependency edges between them, on /workflows and in Grimm. The browser reads it with
+// the dependency edges between them, on /workflows. The browser reads it with
 // read-only SQL (the workflow_graph_nodes and workflow_graph_edges views) and changes nothing.
 
 //go:embed dist/workflow_dag.js

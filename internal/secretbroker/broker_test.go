@@ -676,7 +676,7 @@ func TestAdminRefusesValuesAndBadEntries(t *testing.T) {
 	for _, g := range []GrantSpec{
 		{Catalog: apiKey.Name, PrincipalKind: "workflow", Principal: "not-a-uuid"},
 		{Catalog: apiKey.Name, PrincipalKind: "account_default", Principal: "x"},
-		{Catalog: apiKey.Name, PrincipalKind: "grimm_role", Principal: "x"},
+		{Catalog: apiKey.Name, PrincipalKind: "team_role", Principal: "x"},
 		{Catalog: apiKey.Name, PrincipalKind: "repo", Principal: token},
 	} {
 		if _, err := f.admin.Grant(ctx, 1, "zach", g); !errors.As(err, &bad) {

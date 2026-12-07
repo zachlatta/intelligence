@@ -32,7 +32,6 @@ type testServer struct {
 	*fixture
 
 	changesOnce sync.Once
-	grimmOnce   sync.Once
 	mailOnce    sync.Once
 }
 
@@ -157,7 +156,7 @@ func (f *fixture) keyFor(t *testing.T, host string) string {
 }
 
 // newServer is a server instance on d's database through p, at version v, with d's account.
-// Background workers are disabled by default; helpers that need LISTEN/NOTIFY, Grimm, or mail
+// Background workers are disabled by default; helpers that need LISTEN/NOTIFY or mail
 // start only those loops on demand, or callers can use newServerWithWorkers.
 func newServer(t *testing.T, d dbtest.DB, p *pgxpool.Pool, v string, mod ...func(*Config)) *testServer {
 	t.Helper()
@@ -178,15 +177,6 @@ func ensureChanges(h http.Handler) {
 	if ts, ok := h.(*testServer); ok && ts.srv != nil {
 		ts.changesOnce.Do(func() {
 			go ts.srv.changes.Run(ts.srv.cfg.Context)
-		})
-	}
-}
-
-func ensureGrimm(h http.Handler) {
-	ensureChanges(h)
-	if ts, ok := h.(*testServer); ok && ts.srv != nil {
-		ts.grimmOnce.Do(func() {
-			go ts.srv.grimm.Run(ts.srv.cfg.Context, ts.srv.changes)
 		})
 	}
 }

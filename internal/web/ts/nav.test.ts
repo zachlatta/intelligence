@@ -8,7 +8,7 @@ async function runForPlatform(platform: "MacIntel" | "Linux x86_64"): Promise<vo
       <div id="nav-sw">
         <button id="nav-sw-btn" aria-expanded="false">Menu</button>
         <div id="nav-menu" hidden>
-          <a href="/grimm" data-shortcut="1" data-kbd="⌘1">Grimm</a>
+          <a href="/usage" data-shortcut="1" data-kbd="⌘1">Plans</a>
           <a href="/hosts" data-shortcut="2" data-kbd="⌘2">Hosts</a>
           <a href="/workflows" data-shortcut="3" data-kbd="⌘3">Workflows</a>
         </div>

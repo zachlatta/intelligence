@@ -119,7 +119,7 @@ func antigravityFlatEntry() map[string]any {
 		}}
 }
 
-// catalogOffers is grimm_quota's catalog predicate ('Model or thinking unavailable' when false)
+// catalogOffers is model_group_candidates' catalog predicate ('Model or thinking unavailable' when false)
 // over a provider's listed models: a model with that id, and either no thinking levels and none
 // asked for, or the level asked for among its levels.
 func catalogOffers(models []Model, id, thinking string) bool {
@@ -133,7 +133,7 @@ func catalogOffers(models []Model, id, thinking string) bool {
 
 // TestFlatDaemonListsBaseModels: a host whose Paseo (0.15) lists only flat Antigravity models also
 // lists a base model for each, with the levels its flat models name, so a plan that names
-// "gemini-4-neon" at "medium" passes grimm_quota's catalog check on it as on a newer daemon. The
+// "gemini-4-neon" at "medium" passes model_group_candidates' catalog check on it as on a newer daemon. The
 // flat models stay as they are.
 func TestFlatDaemonListsBaseModels(t *testing.T) {
 	t.Parallel()

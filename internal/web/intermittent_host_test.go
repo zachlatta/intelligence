@@ -36,8 +36,8 @@ func ownerExec(t *testing.T, d dbtest.DB, sql string, args ...any) {
 	}
 }
 
-// hostAvailability reads host's availability through the account's SQL API, as Grimm and
-// workflows read it.
+// hostAvailability reads host's availability through the account's SQL API, as workflows read
+// it.
 func hostAvailability(t *testing.T, h http.Handler, host string) (string, bool) {
 	t.Helper()
 	code, r := sqlPost(t, h, q("SELECT availability, available FROM host_status WHERE name = '"+host+"'"))
@@ -98,7 +98,7 @@ func TestMarkingAHostIntermittent(t *testing.T) {
 }
 
 // TestAnAwayIntermittentHostReadsUnavailableAndComesBack: the machines page, the account page,
-// the task composer, Grimm's host picker and SQL all say an intermittent host that is asleep is
+// the task composer and SQL all say an intermittent host that is asleep is
 // away, not online, and that it is available again once it is back and reporting.
 func TestAnAwayIntermittentHostReadsUnavailableAndComesBack(t *testing.T) {
 	t.Parallel()
@@ -131,9 +131,6 @@ func TestAnAwayIntermittentHostReadsUnavailableAndComesBack(t *testing.T) {
 	}
 	if page := get(t, h, "/workflows", nil).Body.String(); !strings.Contains(page, `<option value="host-1" disabled>host-1 · away</option>`) {
 		t.Errorf("the task composer should not offer host-1 while it is away")
-	}
-	if page := get(t, h, "/", nil).Body.String(); !strings.Contains(page, "host-1 (away)") {
-		t.Errorf("Grimm's host picker should not offer host-1 while it is away")
 	}
 
 	// it wakes: returning until it has been up a minute, then available, by itself
@@ -221,51 +218,6 @@ func TestAnOrdinaryHostWithAFreshMinuteStartsRunsAsBefore(t *testing.T) {
 	run := startRun(t, h, fixedWorkflow(t, h), "Fix the login page")
 	if s := runField(t, h, run, "status"); s == "queued" {
 		t.Fatalf("an ordinary host's run should not wait for availability: %v", s)
-	}
-}
-
-// TestGrimmSeesAnAwayIntermittentHostAsUnavailable: Grimm reads a session's host as away through
-// SQL (grimm_session_status, grimm_host_resources), refuses a new session on it, and takes one
-// again once the host is back.
-func TestGrimmSeesAnAwayIntermittentHostAsUnavailable(t *testing.T) {
-	t.Parallel()
-	h, d := dbServer(t)
-	b := sendReport(t, h, wfReport())
-	markIntermittent(t, h, "host-1", true)
-	hostMinute(t, b, time.Now().UTC().Truncate(time.Minute).Add(-time.Minute), 10, 0.2)
-	settled(t, d)
-	rec := call(t, h, "POST", "/api/grimm/sessions", `{"host":"host-1","repo":"/w/app","maxWorkers":2}`, sameOriginFetch)
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("a session on an available host = %d %s", rec.Code, rec.Body)
-	}
-	read := func() []any {
-		t.Helper()
-		code, r := sqlPost(t, h, q(`SELECT s.host_available, s.host_availability, r.host_available, r.host_availability, r.host_intermittent
-			FROM grimm_session_status s JOIN grimm_host_resources r ON r.session_id = s.id`))
-		if code != http.StatusOK || len(r.Rows) != 1 {
-			t.Fatalf("grimm views: %d %+v", code, r)
-		}
-		return r.Rows[0]
-	}
-	if got := read(); got[0] != true || got[1] != "available" || got[2] != true || got[3] != "available" || got[4] != true {
-		t.Fatalf("while up: %v", got)
-	}
-	asleep(t, d, b)
-	if got := read(); got[0] != false || got[1] != "away" || got[2] != false || got[3] != "away" {
-		t.Fatalf("while asleep: %v", got)
-	}
-	rec = call(t, h, "POST", "/api/grimm/sessions", `{"host":"host-1","repo":"/w/app","maxWorkers":2}`, sameOriginFetch)
-	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "away") {
-		t.Fatalf("a session on an away host = %d %s", rec.Code, rec.Body)
-	}
-	b = openStream(t, h, "host-1")
-	settled(t, d)
-	hostMinute(t, b, time.Now().UTC().Truncate(time.Minute), 10, 0.2)
-	if got := read(); got[0] != true || got[1] != "available" {
-		t.Fatalf("back: %v", got)
-	}
-	if rec := call(t, h, "POST", "/api/grimm/sessions", `{"host":"host-1","repo":"/w/app","maxWorkers":2}`, sameOriginFetch); rec.Code != http.StatusCreated {
-		t.Fatalf("a session once the host is back = %d %s", rec.Code, rec.Body)
 	}
 }
 

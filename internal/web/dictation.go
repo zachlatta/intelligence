@@ -32,10 +32,10 @@ const (
 // +$0.05/hr beta add-on. Host names stay out of this public list: set DICTATION_KEYTERMS
 // (comma-separated) to add them and any other extra terms.
 var dictationKeyterms = []string{
-	"Grimm", "Intelligence", "Factory Task", "PDW", "Outliner", "Hack Club", "Paseo", "Muse", "HCB", "YSWS", "Hackatime", "Orchard",
+	"Intelligence", "Factory Task", "PDW", "Outliner", "Hack Club", "Paseo", "Muse", "HCB", "YSWS", "Hackatime", "Orchard",
 	"Coolify", "Vaultwarden", "Antigravity", "agy", "Codex", "Claude", "Opus", "Sonnet",
 	"Fable", "Gemini", "Superhuman", "Airtable", "Loops", "Dagster", "Sunbeam", "Tailscale",
-	"worktree", "OpenWhoop", "Hetzner", "AssemblyAI", "Zach Latta", "zrl-bot", "Grimm manager",
+	"worktree", "OpenWhoop", "Hetzner", "AssemblyAI", "Zach Latta", "zrl-bot",
 }
 
 const (

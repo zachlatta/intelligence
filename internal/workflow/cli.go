@@ -413,7 +413,7 @@ func hostConfig(getenv func(string) string) (server, key string, err error) {
 }
 
 // HostConfig is the server and this host's key, as the host client has them (for other CLIs
-// that reach the server as the host, such as `intelligence grimm`).
+// that reach the server as the host, such as `intelligence broker`).
 func HostConfig(getenv func(string) string) (server, key string, err error) {
 	return hostConfig(getenv)
 }

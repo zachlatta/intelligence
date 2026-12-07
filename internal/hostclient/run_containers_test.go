@@ -153,21 +153,6 @@ func TestRunContainerCommandsExecute(t *testing.T) {
 	}
 }
 
-// A Grimm session's container is a run_container_create with session set: the host runs it keyed
-// by the session's id, on the session's routes.
-func TestRunContainerCreateCarriesASession(t *testing.T) {
-	img := "ghcr.io/acme/intelligence-runtime@sha256:" + strings.Repeat("1", 64)
-	rc := &fakeRunContainers{}
-	w := &Watcher{RunContainers: rc}
-	args := `{"runId":"` + rcRun + `","image":"` + img + `","repo":"https://github.com/acme/app","branch":"grimm/0123abcd","session":true}`
-	if _, err := w.Execute(t.Context(), Command{ID: "c1", Kind: RunContainerCreateKind, Args: json.RawMessage(args)}); err != nil {
-		t.Fatal(err)
-	}
-	if len(rc.created) != 1 || !rc.created[0].Session || rc.created[0].RunID != rcRun {
-		t.Fatalf("created %+v", rc.created)
-	}
-}
-
 func (f *fakeRunContainers) Paseo(context.Context, string) (*paseo.Client, error) {
 	return nil, runner.ErrNoRun
 }

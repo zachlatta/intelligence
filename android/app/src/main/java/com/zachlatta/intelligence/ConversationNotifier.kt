@@ -16,8 +16,8 @@ import androidx.core.content.pm.ShortcutManagerCompat
 
 /**
  * Notification channels, the foreground service's status notification, and standard
- * notifications for Grimm chats and workflow asks. Tapping a conversation notification opens
- * that chat (/grimm/<id> or /workflow-runs/<id>) in MainActivity.
+ * notifications for workflow asks. Tapping a conversation notification opens that run
+ * (/workflow-runs/<id>) in MainActivity.
  */
 class ConversationNotifier(private val context: Context) {
 

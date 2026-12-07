@@ -13,7 +13,6 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
-	"github.com/zachlatta/intelligence/internal/grimm"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -69,7 +68,7 @@ func (a *app) mcpWorkflowCall(w http.ResponseWriter, r *http.Request, id json.Ra
 		runID, err = a.mcpWorkflowInput(r.Context(), acct, tokenID, req.RunID, req.Text)
 		result = map[string]string{"runId": runID, "status": "sent"}
 	case "workflow_prefill":
-		var req grimm.PrefillRequest
+		var req workflow.PrefillRequest
 		if err := decodeMCP(dec, &req); err != nil {
 			mcpError(w, id, -32602, err.Error())
 			return
@@ -78,13 +77,13 @@ func (a *app) mcpWorkflowCall(w http.ResponseWriter, r *http.Request, id json.Ra
 			mcpError(w, id, -32602, "target is required: a proposal or run id")
 			return
 		}
-		result, err = a.grimm.PrefillForAccount(r.Context(), acct.ID, "mcp:"+tokenID, req)
+		result, err = a.wf.PrefillForAccount(r.Context(), acct.ID, "mcp:"+tokenID, req)
 	}
 	if err != nil {
-		var ge *grimm.Error
+		var pe *workflow.PrefillError
 		msg := err.Error()
-		if errors.As(err, &ge) {
-			msg = ge.Msg
+		if errors.As(err, &pe) {
+			msg = pe.Msg
 		}
 		mcpResult(w, id, map[string]any{"isError": true, "content": []any{map[string]string{"type": "text", "text": msg}}})
 		return

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/http"
 	"regexp"
-	"strings"
 
 	"github.com/zachlatta/intelligence/internal/webpush"
 )
@@ -163,38 +162,4 @@ func (a *app) testPushNotification(v viewer) http.HandlerFunc {
 		}
 		writeJSON(w, map[string]int{"sent": sent, "expired": expired})
 	}
-}
-
-// setGrimmPhoneNotifications is PUT /api/account/grimm-notifications {"enabled": bool}.
-func (a *app) setGrimmPhoneNotifications(v viewer) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Enabled *bool `json:"enabled"`
-		}
-		if !decode(w, r, &req) {
-			return
-		}
-		if req.Enabled == nil {
-			http.Error(w, "enabled is required", http.StatusBadRequest)
-			return
-		}
-		if _, err := a.cfg.DB.Exec(r.Context(), `UPDATE accounts SET grimm_phone_notifications = $2 WHERE id = $1`,
-			v.acct.ID, *req.Enabled); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	}
-}
-
-// isPhoneUserAgent reports whether a browser User-Agent string looks like a phone (not a desktop or tablet).
-func isPhoneUserAgent(ua string) bool {
-	u := strings.ToLower(ua)
-	if u == "" || strings.Contains(u, "ipad") {
-		return false
-	}
-	if strings.Contains(u, "iphone") || strings.Contains(u, "ipod") {
-		return true
-	}
-	return strings.Contains(u, "android") && strings.Contains(u, "mobile")
 }

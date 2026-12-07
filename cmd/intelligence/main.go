@@ -41,7 +41,6 @@ import (
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/gateway"
 	"github.com/zachlatta/intelligence/internal/gitcredential"
-	"github.com/zachlatta/intelligence/internal/grimm"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/hostwatch"
 	"github.com/zachlatta/intelligence/internal/paseo"
@@ -96,8 +95,6 @@ func main() {
 		os.Exit(runner.Main(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr))
 	case "workflow":
 		os.Exit(workflow.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
-	case "grimm":
-		os.Exit(grimm.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
 	case "hosts":
 		os.Exit(workflow.HostsCLI(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr, http.DefaultClient))
 	case "devbox-image":
@@ -119,7 +116,7 @@ func main() {
 	case "version":
 		fmt.Println(version(os.Getenv))
 	default:
-		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, secret-broker, git-credential, runner, workflow, grimm, hosts, sandbox, secret, broker, commit-check, vapid-keys or version", cmd)
+		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, secret-broker, git-credential, runner, workflow, hosts, sandbox, secret, broker, commit-check, vapid-keys or version", cmd)
 	}
 	if err != nil {
 		log.Fatal(err)
@@ -163,10 +160,6 @@ type serverSettings struct {
 	BinDir               string   // HOST_BINARIES: host binaries to serve; default /usr/local/share/intelligence/host
 	AssemblyAIKey        string   // ASSEMBLYAI_API_KEY: for the chat box's dictation; unset turns it off
 	DictationKeyterms    []string // DICTATION_KEYTERMS: extra comma-separated keyterms appended to defaults
-	GrimmHost            string   // GRIMM_DEFAULT_HOST: the host a new Grimm session starts on unless another is picked
-	// GRIMM_CONTAINER_RUNTIME=on lets a Grimm session be made on the V2 container runtime (placed by
-	// the pool scheduler, run in a run container); unset or off, every session is V1 (Paseo).
-	GrimmContainerRuntime bool
 	// WORKFLOW_CONTAINER_RUNTIME=on lets a workflow with runtime v2 start runs, each in its own run
 	// container placed by the pool scheduler; unset or off, such a run is refused (V1 is untouched).
 	WorkflowContainerRuntime bool
@@ -230,18 +223,10 @@ func serverConfig(getenv func(string) string) (serverSettings, error) {
 	getenv = withDevboxNames(getenv)
 	c := serverSettings{DatabaseURL: getenv("DATABASE_URL"), ReadonlyURL: getenv("READONLY_DATABASE_URL"), BinDir: getenv("HOST_BINARIES"),
 		AssemblyAIKey: getenv("ASSEMBLYAI_API_KEY"), DictationKeyterms: parseHostOrder(getenv("DICTATION_KEYTERMS")),
-		GrimmHost:              getenv("GRIMM_DEFAULT_HOST"),
 		HostMonitoringOrder:    parseHostOrder(getenv("HOST_MONITORING_ORDER")),
 		RuntimeImagePublishers: parseHostOrder(getenv("RUNTIME_IMAGE_PUBLISHERS"))}
 	if c.BinDir == "" {
 		c.BinDir = "/usr/local/share/intelligence/host"
-	}
-	switch v := strings.TrimSpace(getenv("GRIMM_CONTAINER_RUNTIME")); v {
-	case "", "off":
-	case "on":
-		c.GrimmContainerRuntime = true
-	default:
-		return c, fmt.Errorf("GRIMM_CONTAINER_RUNTIME=%q: want on or off", v)
 	}
 	switch v := strings.TrimSpace(getenv("WORKFLOW_CONTAINER_RUNTIME")); v {
 	case "", "off":
@@ -627,8 +612,8 @@ func serve(ctx context.Context) error {
 			AssemblyAIKey: c.AssemblyAIKey, DictationKeyterms: c.DictationKeyterms, Google: c.Google, EmailKey: c.EmailKey, PublicURL: c.PublicURL, EmailInterval: c.EmailInterval, QueueLimits: &c.QueueLimits,
 			PDWURL: c.PDWURL, PDWKey: c.PDWKey, PDWAccount: c.PDWAccount, VoiceMemoInterval: c.VoiceMemoInterval,
 			HostAlerts: hostAlerts(c), NotifyLocation: c.NotifyLocation, VAPID: c.VAPID, SecretBox: c.SecretBox, Timing: timed,
-			BrokerEndpoints:  subbroker.DefaultEndpoints(os.Getenv),
-			GrimmDefaultHost: c.GrimmHost, GrimmContainerRuntime: c.GrimmContainerRuntime, WorkflowContainerRuntime: c.WorkflowContainerRuntime, HostMonitoringOrder: c.HostMonitoringOrder,
+			BrokerEndpoints:          subbroker.DefaultEndpoints(os.Getenv),
+			WorkflowContainerRuntime: c.WorkflowContainerRuntime, HostMonitoringOrder: c.HostMonitoringOrder,
 			DevboxReconciler: c.DevboxReconciler, DevboxDetector: c.DevboxDetector,
 			DevboxGitToken: c.DevboxGitToken, DevboxGitUserName: c.DevboxGitUserName,
 			DevboxGitUserEmail: c.DevboxGitUserEmail, DevboxTailnetDomain: c.DevboxTailnetDomain, DevboxPDW: c.DevboxPDW,

@@ -460,27 +460,6 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 			if len(deps) == 0 && verifyErr != nil {
 				return verifyErr
 			}
-			if strings.TrimSpace(repo) == "" {
-				var grimmRepo string
-				if err := tx.QueryRow(ctx, `SELECT coalesce(repo, '') FROM grimm_workflow_runs WHERE proposal_id = $1`, id).Scan(&grimmRepo); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-					return err
-				}
-				// Grimm's stored repo may be a "Repo:" line's prose from before it was validated:
-				// use it only when the run's host reports it, else let the project finder choose.
-				if grimmRepo = strings.TrimSpace(grimmRepo); grimmRepo != "" {
-					target := host
-					if target == "" && current != nil {
-						target = current.Definition.Host
-					}
-					ok, err := RepoReportedFor(ctx, tx, account, target, grimmRepo)
-					if err != nil {
-						return err
-					}
-					if ok {
-						repo = grimmRepo
-					}
-				}
-			}
 			var declaredSlots []SecretRequest
 			if len(secretSlotsJSON) > 0 {
 				if err := json.Unmarshal(secretSlotsJSON, &declaredSlots); err != nil {

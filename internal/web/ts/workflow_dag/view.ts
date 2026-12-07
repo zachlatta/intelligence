@@ -1,7 +1,7 @@
 // The interactive workflow graph: an SVG of the model's layout with pan, zoom, fit, hover and
 // selection highlighting of upstream and downstream paths, a detail panel with jump actions, and
-// live refresh through /api/sql. mountDag builds it into any element; /workflows and Grimm both
-// use it (through window.workflowDag, set by workflow_dag.ts).
+// live refresh through /api/sql. mountDag builds it into any element, as workflow_dag.ts does on
+// /workflows.
 
 import { querySQL } from "../api/client";
 import {
@@ -10,7 +10,6 @@ import {
   STATE_META,
   buildGraph,
   edgePath,
-  filterToSession,
   layout,
   nodeSummary,
   pathOf,
@@ -36,7 +35,6 @@ export interface DagAction {
 export interface DagUpdate {
   count: number; // unfinished nodes (not settled upstreams)
   needsYou: number;
-  sessionCount: number; // unfinished nodes linked to the current session
   graph: DagGraph;
 }
 
@@ -44,23 +42,18 @@ export interface DagOptions {
   fetchSQL?: (sql: string) => Promise<SQLResult>;
   /** Milliseconds between refreshes (0: never); a function is read before each wait. */
   pollMs?: number | (() => number);
-  currentSession?: string;
-  scope?: "all" | "session";
   /** Plain wheel and two-finger scroll pan (a full-screen map); otherwise they scroll the page. */
   wheelPan?: boolean;
   expandable?: boolean;
   actions?: (n: DagNode) => DagAction[];
   onUpdate?: (u: DagUpdate) => void;
   emptyText?: string;
-  sessionEmptyText?: string;
 }
 
 export interface DagController {
   refresh(): Promise<void>;
   select(key: string | null): void;
   selected(): string | null;
-  setScope(scope: "all" | "session"): void;
-  scope(): "all" | "session";
   fit(animate?: boolean): void;
   zoomBy(f: number): void;
   transform(): { k: number; x: number; y: number };
@@ -101,7 +94,6 @@ const TONE_LEGEND_ORDER = ["Needs you", "Stalled", "Blocked", "Proposal", "Runni
 export function mountDag(container: HTMLElement, opts: DagOptions = {}): DagController {
   const fetchSQL = opts.fetchSQL || defaultFetchSQL;
   const uid = String(++mounts);
-  let scope: "all" | "session" = opts.scope || "all";
   let full: DagGraph = buildGraph([], []);
   let g: DagGraph = full;
   let lay: Layout = layout(g);
@@ -213,8 +205,7 @@ export function mountDag(container: HTMLElement, opts: DagOptions = {}): DagCont
     if (!p) return;
     el.replaceChildren();
     const meta = STATE_META[n.state];
-    const isSession = !!opts.currentSession && n.sessions.some((s) => s.session_id === opts.currentSession);
-    el.setAttribute("class", `dag-node tone-${meta.tone} st-${n.state}${n.ghost ? " is-ghost" : ""}${isSession ? " is-session" : ""}${n.kind === "proposal" ? " is-proposal" : ""}`);
+    el.setAttribute("class", `dag-node tone-${meta.tone} st-${n.state}${n.ghost ? " is-ghost" : ""}${n.kind === "proposal" ? " is-proposal" : ""}`);
     el.dataset.key = n.key;
     el.dataset.state = n.state;
     el.setAttribute("tabindex", "0");
@@ -266,14 +257,6 @@ export function mountDag(container: HTMLElement, opts: DagOptions = {}): DagCont
         bar.append(svg("rect", { class: cls, x: 14 + i * (sw + gap), y: 102, width: Math.max(1, sw), height: 4, rx: 2 }));
       }
       el.append(bar);
-    }
-    if (isSession || n.sessions.length) {
-      const tag = isSession ? "This session" : n.sessions.length === 1 ? "Grimm" : `Grimm ×${n.sessions.length}`;
-      const tw = Math.round(tag.length * 5.9 + 14);
-      const tg = svg("g", { class: `dag-tag${isSession ? " dag-tag-session" : ""}` });
-      tg.append(svg("rect", { x: 12, y: -8, width: tw, height: 16, rx: 8 }));
-      tg.append(svg("text", { x: 12 + tw / 2, y: 3.5, "text-anchor": "middle" }, tag));
-      el.append(tg);
     }
   };
 
@@ -337,9 +320,7 @@ export function mountDag(container: HTMLElement, opts: DagOptions = {}): DagCont
     const none = g.nodes.size === 0;
     empty.hidden = !loaded || !none;
     if (none) {
-      empty.innerHTML = scope === "session" && full.nodes.size
-        ? `<p>${esc(opts.sessionEmptyText || "Nothing unfinished is linked to this session.")}</p><button type="button" class="dag-btn dag-btn-text" data-dag-scope="all">Show all workflows</button>`
-        : `<p>${esc(opts.emptyText || "Nothing unfinished. New runs and proposals appear here as they start.")}</p>`;
+      empty.innerHTML = `<p>${esc(opts.emptyText || "Nothing unfinished. New runs and proposals appear here as they start.")}</p>`;
     }
     stage.classList.toggle("is-empty", none);
     const bounds = `${lay.width}x${lay.height}`;
@@ -371,10 +352,6 @@ export function mountDag(container: HTMLElement, opts: DagOptions = {}): DagCont
     if (actions.some((a) => a.primary)) prim.primary = false;
     actions.push(prim);
     if (n.kind === "run" && prim.href && prim.href.endsWith("#reply")) actions.push({ label: "Open run", href: nodeHref(n) });
-    for (const s of n.sessions) {
-      if (s.session_id === opts.currentSession) continue;
-      actions.push({ label: `Open in Grimm · ${truncate(s.title || "session", 24)}`, href: `/grimm/${encodeURIComponent(s.session_id)}` });
-    }
     const fullSummary = n.summary.trim();
     const titleText = n.title.trim() || fullSummary || "Untitled";
     const showSeparateSummary = !!fullSummary && fullSummary !== titleText;
@@ -427,7 +404,7 @@ export function mountDag(container: HTMLElement, opts: DagOptions = {}): DagCont
 
   // ---------- data ----------
   const project = (): void => {
-    g = scope === "session" && opts.currentSession ? filterToSession(full, opts.currentSession) : full;
+    g = full;
   };
   const refresh = (): Promise<void> => {
     if (inflight) return inflight;
@@ -445,7 +422,6 @@ export function mountDag(container: HTMLElement, opts: DagOptions = {}): DagCont
         opts.onUpdate?.({
           count: nodes.length,
           needsYou: nodes.filter((n) => STATE_META[n.state].legend === "Needs you").length,
-          sessionCount: opts.currentSession ? nodes.filter((n) => n.sessions.some((s) => s.session_id === opts.currentSession)).length : 0,
           graph: full,
         });
       } catch (e) {
@@ -503,8 +479,6 @@ export function mountDag(container: HTMLElement, opts: DagOptions = {}): DagCont
     const rel = target.closest<HTMLElement>("[data-dag-select]");
     if (rel) { select(rel.dataset.dagSelect || null, true); return; }
     if (target.closest("[data-dag-close]")) { select(null); stage.focus(); return; }
-    const sc = target.closest<HTMLElement>("[data-dag-scope]");
-    if (sc) { ctl.setScope(sc.dataset.dagScope === "session" ? "session" : "all"); return; }
     const k = keyOfTarget(target);
     if (k && !dragMoved) select(k === selectedKey ? null : k);
   });
@@ -631,15 +605,6 @@ export function mountDag(container: HTMLElement, opts: DagOptions = {}): DagCont
     refresh,
     select: (k) => select(k, true),
     selected: () => selectedKey,
-    setScope(s) {
-      if (s === scope) return;
-      scope = s;
-      userMoved = false;
-      lastBounds = "";
-      project();
-      render();
-    },
-    scope: () => scope,
     fit: (animate = true) => { userMoved = false; fit(animate); },
     zoomBy,
     transform: () => ({ ...t }),

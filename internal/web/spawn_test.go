@@ -101,10 +101,10 @@ func TestSignUpSignInAndSignOut(t *testing.T) {
 	if out.Code != http.StatusNoContent || out.Result().Cookies()[0].MaxAge >= 0 {
 		t.Errorf("sign out: %d %v", out.Code, out.Result().Cookies())
 	}
-	if rec := call(t, h, http.MethodGet, "/", "", nil, c2); rec.Code != http.StatusSeeOther {
+	if rec := call(t, h, http.MethodGet, "/workflows", "", nil, c2); rec.Code != http.StatusSeeOther {
 		t.Errorf("a signed-out cookie still reads: %d", rec.Code)
 	}
-	if rec := call(t, h, http.MethodGet, "/", "", nil, c); rec.Code != http.StatusOK {
+	if rec := call(t, h, http.MethodGet, "/workflows", "", nil, c); rec.Code != http.StatusOK {
 		t.Errorf("signing one browser out signed out another: %d", rec.Code)
 	}
 }
@@ -122,10 +122,10 @@ func TestChangingThePasswordSignsOutOtherBrowsers(t *testing.T) {
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("change: %d %s", rec.Code, rec.Body)
 	}
-	if got := call(t, anon(h), http.MethodGet, "/", "", nil, cookieOf(t, rec)); got.Code != http.StatusOK {
+	if got := call(t, anon(h), http.MethodGet, "/workflows", "", nil, cookieOf(t, rec)); got.Code != http.StatusOK {
 		t.Errorf("this browser's new session: %d", got.Code)
 	}
-	if got := call(t, anon(h), http.MethodGet, "/", "", nil, other); got.Code != http.StatusSeeOther {
+	if got := call(t, anon(h), http.MethodGet, "/workflows", "", nil, other); got.Code != http.StatusSeeOther {
 		t.Errorf("another browser stayed signed in: %d", got.Code)
 	}
 }

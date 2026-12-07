@@ -95,7 +95,7 @@ object UrlNormalizer {
     }
 
     /**
-     * Resolves a relative notification path (e.g. "/grimm/<id>#item-t1.2") against serverUrl.
+     * Resolves a relative notification path (e.g. "/workflow-runs/<id>#reply") against serverUrl.
      */
     fun resolveTargetUrl(serverUrl: String, relativeOrPath: String): String {
         val base = serverUrl.trimEnd('/')
@@ -108,7 +108,7 @@ object UrlNormalizer {
     }
 
     /**
-     * Extracts a conversation ID from a loaded WebView URL if it points at a Grimm chat or workflow run.
+     * Extracts a conversation ID from a loaded WebView URL if it points at a workflow run.
      */
     fun conversationIdFromUrl(url: String?): String? {
         if (url.isNullOrBlank()) return null
@@ -116,7 +116,6 @@ object UrlNormalizer {
             val path = URI(url).path ?: return null
             val parts = path.trim('/').split('/')
             when {
-                parts.size >= 2 && parts[0] == "grimm" && parts[1].isNotBlank() -> "grimm-${parts[1]}"
                 parts.size >= 2 && parts[0] == "workflow-runs" && parts[1].isNotBlank() -> "workflow-${parts[1]}"
                 else -> null
             }

@@ -790,16 +790,15 @@ func (r runRow) Live() bool {
 }
 
 type runEvent struct {
-	Kind           string
-	Step, ToStep   *int
-	Text           string
-	At             time.Time
-	InputStatus    string
-	InputError     string
-	APIKeyID       string
-	APIKeyName     string
-	GrimmSessionID string
-	MCPTokenID     string
+	Kind         string
+	Step, ToStep *int
+	Text         string
+	At           time.Time
+	InputStatus  string
+	InputError   string
+	APIKeyID     string
+	APIKeyName   string
+	MCPTokenID   string
 }
 
 // stepView is one step of a run as its page shows it.
@@ -1294,7 +1293,7 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
                  WHEN i.pending AND i.command_id IS NULL THEN 'queued'
                  WHEN i.pending THEN 'pending'
                  WHEN i.event_id IS NOT NULL THEN 'failed' ELSE '' END, COALESCE(c.error, ''),
-            COALESCE(e.api_key_id::text, ''), COALESCE(ek.name, ''), COALESCE(e.grimm_session_id::text, ''), COALESCE(e.mcp_token_id::text, '')
+            COALESCE(e.api_key_id::text, ''), COALESCE(ek.name, ''), COALESCE(e.mcp_token_id::text, '')
             FROM workflow_run_events e
             LEFT JOIN workflow_model_suggestions s ON s.id=e.suggestion_id
             LEFT JOIN workflow_run_inputs i ON i.event_id=e.id AND i.run_id=e.run_id AND e.kind='input'
@@ -1309,7 +1308,7 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 			var e runEvent
 			var selected []byte
 			var token *string
-			err := row.Scan(&e.Kind, &e.Step, &e.ToStep, &e.Text, &e.At, &selected, &token, &e.InputStatus, &e.InputError, &e.APIKeyID, &e.APIKeyName, &e.GrimmSessionID, &e.MCPTokenID)
+			err := row.Scan(&e.Kind, &e.Step, &e.ToStep, &e.Text, &e.At, &selected, &token, &e.InputStatus, &e.InputError, &e.APIKeyID, &e.APIKeyName, &e.MCPTokenID)
 			if err == nil && e.Kind == "model_suggestion" {
 				e.Text = modelSuggestionLine(selected, token)
 			}
@@ -1520,9 +1519,6 @@ func (e runEvent) Line() string {
 		}
 		return "Asked Zach"
 	case "reply":
-		if e.GrimmSessionID != "" {
-			return "Grimm (" + short(e.GrimmSessionID) + ") replied: " + e.Text
-		}
 		if e.APIKeyName != "" {
 			return "API key " + e.APIKeyName + " replied: " + e.Text
 		}
@@ -1536,9 +1532,6 @@ func (e runEvent) Line() string {
 	case "signoff_auto":
 		return "Sign-off approved automatically: " + e.Text
 	case "input":
-		if e.GrimmSessionID != "" {
-			return "Grimm (" + short(e.GrimmSessionID) + ") sent input: " + e.Text
-		}
 		if e.APIKeyName != "" {
 			return "API key " + e.APIKeyName + " sent input: " + e.Text
 		}
@@ -1548,12 +1541,6 @@ func (e runEvent) Line() string {
 	case "fail":
 		return "Failed: " + e.Text
 	case "cancel":
-		if e.GrimmSessionID != "" {
-			if e.Text != "" {
-				return e.Text
-			}
-			return "Canceled via Grimm (" + short(e.GrimmSessionID) + ")"
-		}
 		if e.APIKeyName != "" {
 			return "Canceled by API key " + e.APIKeyName
 		}

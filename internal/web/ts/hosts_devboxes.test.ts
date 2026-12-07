@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { installDom, type DomEnv } from "./testutil/dom.ts";
-import { FakeEventSource } from "./testutil/grimm.ts";
+import { FakeEventSource } from "./testutil/eventsource.ts";
 import { durationText, mountDevboxes, type DevboxesController } from "./hosts/devboxes.ts";
 import type { DevboxesPayload, DevboxView } from "./api/types.gen.ts";
 

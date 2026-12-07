@@ -132,7 +132,7 @@ func TestWatchAgentSetsTheLiveLabel(t *testing.T) {
 	d := paseotest.New(t, tok)
 	d.SetWorkspaces(paseotest.Workspace("w1", "worktree", "running"))
 	a := paseotest.Agent("g1", "w1", "running")
-	a["labels"] = map[string]any{LiveLabel: LiveSteady, "intelligence.grimm.name": "athena"}
+	a["labels"] = map[string]any{LiveLabel: LiveSteady, "intelligence.run": "run-1"}
 	d.SetAgents(a)
 	w := watcher(t, d)
 	eventually(t, w, "agents", func(s PaseoStatus) bool { return len(s.Agents) == 1 })

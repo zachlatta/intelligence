@@ -224,8 +224,8 @@ func (r *Registry) AccountHostNames(ctx context.Context, host string) ([]string,
 	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
-// RecentIDsWindow is how far back AccountPrivate's runs, proposals and sessions go (unfinished
-// runs and active sessions are sent whatever their age): the ids a commit is likely to name.
+// RecentIDsWindow is how far back AccountPrivate's runs and proposals go (unfinished runs are
+// sent whatever their age): the ids a commit is likely to name.
 const RecentIDsWindow = 30 * 24 * time.Hour
 
 // maxRecentIDs bounds the ids sent to a host, and maxSecretNames the secret names.
@@ -235,7 +235,7 @@ const (
 )
 
 // AccountPrivate is what a public repository on host must not name, from its account's own data:
-// the private repositories (owner/name) its hosts report, its recent runs, proposals and sessions,
+// the private repositories (owner/name) its hosts report, its recent runs and proposals,
 // and its secret catalog's names (an ask's or launch secret's, a proposal's secret slot's, a broker
 // entry's; never a value). The host's commit hooks refuse them (hostclient.HostHooks).
 func (r *Registry) AccountPrivate(ctx context.Context, host string) (*hostclient.FleetPrivate, error) {
@@ -267,9 +267,6 @@ func (r *Registry) AccountPrivate(ctx context.Context, host string) (*hostclient
 			UNION ALL
 			SELECT 'proposal', p.id::text, p.created_at FROM workflow_proposals p, me
 			WHERE p.account_id = me.account_id AND p.created_at > now() - $2::interval
-			UNION ALL
-			SELECT 'session', g.id::text, g.created_at FROM grimm_sessions g, me
-			WHERE g.account_id = me.account_id AND (g.created_at > now() - $2::interval OR g.status = 'active')
 		) ids
 		ORDER BY created_at DESC, kind, id
 		LIMIT $3`, host, fmt.Sprintf("%d seconds", int64(RecentIDsWindow/time.Second)), maxRecentIDs)

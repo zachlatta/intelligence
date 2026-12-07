@@ -580,33 +580,3 @@ func TestParseConfigPDW(t *testing.T) {
 		}
 	}
 }
-
-func TestPDWForAGrimmSessionAssertsNoWorkflow(t *testing.T) {
-	t.Parallel()
-	f := setupPDW(t, "")
-	var session string
-	if err := f.d.Owner.QueryRow(ctx, `INSERT INTO grimm_sessions (account_id, host, repo, branch, runtime)
-		VALUES (1, 'host-a', '/srv/src/acme', 'grimm-1', 'container') RETURNING id::text`).Scan(&session); err != nil {
-		t.Fatal(err)
-	}
-	f.grant(t, 1, GrantSpec{Catalog: "pdw", PrincipalKind: "repo", Principal: "acme"})
-	if _, err := f.b.Evaluate(ctx, 1, Owner{SessionID: session}, []Requested{{Name: "pdw", Source: "repo"}}); err != nil {
-		t.Fatal(err)
-	}
-	tok, _, err := f.creds.Mint(ctx, runcreds.MintRequest{AccountID: 1, Host: "host-a", Owner: runcreds.Owner{SessionID: session}, ContainerID: "g1"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	gw, _, err := f.creds.MintGateway(ctx, tok.Reveal(), runcreds.Binding{Host: "host-a", ContainerID: "g1"}, runcreds.GatewaySpec{Routes: []string{"pdw"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	child, err := f.b.PDWToken(ctx, sqlCall(gw.Reveal()))
-	if err != nil || !f.pdw.use(child.Authorization()) {
-		t.Fatalf("session child: %v", err)
-	}
-	m := f.pdw.lastMint()
-	if m.Name != "intelligence-run-"+session+"-0" || m.ParentPrincipal != "" || m.Labels["run_id"] != session || m.Labels["workflow_id"] != "grimm" {
-		t.Fatalf("mint %+v", m)
-	}
-}

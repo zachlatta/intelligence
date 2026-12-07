@@ -150,11 +150,7 @@ type Scheduler struct {
 	// container lifecycle's container_create). An error rolls that run's placement back; it waits
 	// for the next pass.
 	Launch func(context.Context, pgx.Tx, Placement) error
-	// LaunchSession starts a placed container Grimm session's container on its host inside the
-	// placing transaction, as Launch does a run's. Unset (GRIMM_CONTAINER_RUNTIME off), container
-	// sessions are not placed: they wait in their pool.
-	LaunchSession func(context.Context, pgx.Tx, SessionPlacement) error
-	Logf          func(format string, args ...any)
+	Logf   func(format string, args ...any)
 }
 
 func (s *Scheduler) now() time.Time {
@@ -302,10 +298,7 @@ func (s *Scheduler) Pass(ctx context.Context) error {
 	rows, err := s.DB.Query(ctx, `SELECT p.account_id, p.pool FROM run_placements p
 		JOIN workflow_runs r ON r.id = p.run_id
 		WHERE p.host IS NULL AND r.status = 'queued' AND r.runtime = 'container'
-		UNION
-		SELECT p.account_id, p.pool FROM grimm_session_placements p
-		JOIN grimm_sessions s ON s.id = p.session_id
-		WHERE p.host IS NULL AND `+sessionHoldsRoom+` ORDER BY 1, 2`)
+		GROUP BY 1, 2 ORDER BY 1, 2`)
 	if err != nil {
 		return errors.Join(append(errs, err)...)
 	}
@@ -433,7 +426,7 @@ func (s *Scheduler) reapLost(ctx context.Context, tx pgx.Tx) error {
 		}
 		s.logf("scheduler: run %s: %s", g.run, why)
 	}
-	return s.reapLostSessions(ctx, tx, now, cutoff)
+	return nil
 }
 
 func event(ctx context.Context, tx pgx.Tx, run string, account int64, at time.Time, text string) error {
@@ -446,8 +439,8 @@ func event(ctx context.Context, tx pgx.Tx, run string, account int64, at time.Ti
 	return err
 }
 
-// subject is what a decision is about: a run or a session.
-type subject struct{ run, session string }
+// subject is what a decision is about: a run.
+type subject struct{ run string }
 
 func decide(ctx context.Context, tx pgx.Tx, at time.Time, account int64, sub subject, pool, outcome, host, reason string, cands []Candidate, w Weights) error {
 	if cands == nil {
@@ -461,24 +454,19 @@ func decide(ctx context.Context, tx pgx.Tx, at time.Time, account int64, sub sub
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO scheduler_decisions (at, account_id, run_id, session_id, pool, outcome, host, reason, candidates, weights)
-		VALUES ($1, $2, nullif($3, '')::uuid, nullif($4, '')::uuid, $5, $6, $7, $8, $9, $10)`, at, account, sub.run, sub.session, pool, outcome, host, reason, cj, wj)
+	_, err = tx.Exec(ctx, `INSERT INTO scheduler_decisions (at, account_id, run_id, pool, outcome, host, reason, candidates, weights)
+		VALUES ($1, $2, nullif($3, '')::uuid, $4, $5, $6, $7, $8, $9)`, at, account, sub.run, pool, outcome, host, reason, cj, wj)
 	return err
 }
 
-// waiting is a run, or a container session (session), waiting in its pool for a host.
+// waiting is a run waiting in its pool for a host.
 type waiting struct {
 	id, title, workflow, lostHost, reason string
-	rescheduled, session                  bool
+	rescheduled                           bool
 	req                                   Request
 }
 
-func (w waiting) subject() subject {
-	if w.session {
-		return subject{session: w.id}
-	}
-	return subject{run: w.id}
-}
+func (w waiting) subject() subject { return subject{run: w.id} }
 
 // placePool places account's waiting runs of pool in order, each on the best host that fits. A run
 // no host fits waits and says why; later, lighter runs may still go (backfill). It returns the
@@ -513,16 +501,6 @@ func (s *Scheduler) placePool(ctx context.Context, tx pgx.Tx, account int64, poo
 	if err != nil {
 		return nil, err
 	}
-	// Without LaunchSession (GRIMM_CONTAINER_RUNTIME off) sessions wait: a placement nothing
-	// launches would hold its host with no container for good.
-	var sessions []waiting
-	if s.LaunchSession != nil {
-		if sessions, err = waitingSessions(ctx, tx, account, pool); err != nil {
-			return nil, err
-		}
-	}
-	// Sessions first: a person is waiting on each.
-	queue = append(sessions, queue...)
 	if len(queue) == 0 {
 		return nil, nil
 	}
@@ -533,11 +511,9 @@ func (s *Scheduler) placePool(ctx context.Context, tx pgx.Tx, account int64, poo
 	w := s.weights()
 	var launchErrs []error
 	for _, run := range queue {
-		sticky := ""
-		if !run.session {
-			if sticky, err = lastHost(ctx, tx, run.workflow); err != nil {
-				return launchErrs, err
-			}
+		sticky, err := lastHost(ctx, tx, run.workflow)
+		if err != nil {
+			return launchErrs, err
 		}
 		cands, best := weigh(hosts, run.req, sticky, w)
 		if best == nil {
@@ -545,17 +521,11 @@ func (s *Scheduler) placePool(ctx context.Context, tx pgx.Tx, account int64, poo
 			if reason == run.reason {
 				continue
 			}
-			if run.session {
-				if _, err := tx.Exec(ctx, `UPDATE grimm_session_placements SET queue_reason = $2 WHERE session_id = $1`, run.id, reason); err != nil {
-					return launchErrs, err
-				}
-			} else {
-				if _, err := tx.Exec(ctx, `UPDATE run_placements SET queue_reason = $2 WHERE run_id = $1`, run.id, reason); err != nil {
-					return launchErrs, err
-				}
-				if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET queue_reason = $2 WHERE id = $1`, run.id, reason); err != nil {
-					return launchErrs, err
-				}
+			if _, err := tx.Exec(ctx, `UPDATE run_placements SET queue_reason = $2 WHERE run_id = $1`, run.id, reason); err != nil {
+				return launchErrs, err
+			}
+			if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET queue_reason = $2 WHERE id = $1`, run.id, reason); err != nil {
+				return launchErrs, err
 			}
 			if err := decide(ctx, tx, now, account, run.subject(), pool, "queued", "", reason, cands, w); err != nil {
 				return launchErrs, err
@@ -567,15 +537,9 @@ func (s *Scheduler) placePool(ctx context.Context, tx pgx.Tx, account int64, poo
 		if run.rescheduled {
 			lost = run.lostHost
 		}
-		if run.session {
-			p := SessionPlacement{SessionID: run.id, AccountID: account, Pool: pool, Host: best.name, CPUs: run.req.CPUs,
-				Mem: run.req.Mem, Disk: run.req.Disk, GPUs: gpus, LostHost: lost}
-			err = pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error { return s.placeSession(ctx, sp, now, p, cands, w) })
-		} else {
-			p := Placement{RunID: run.id, AccountID: account, Title: run.title, Pool: pool, Host: best.name, CPUs: run.req.CPUs,
-				Mem: run.req.Mem, Disk: run.req.Disk, GPUs: gpus, LostHost: lost}
-			err = pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error { return s.place(ctx, sp, now, p, cands, w) })
-		}
+		p := Placement{RunID: run.id, AccountID: account, Title: run.title, Pool: pool, Host: best.name, CPUs: run.req.CPUs,
+			Mem: run.req.Mem, Disk: run.req.Disk, GPUs: gpus, LostHost: lost}
+		err = pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error { return s.place(ctx, sp, now, p, cands, w) })
 		var lerr *launchError
 		switch {
 		case errors.As(err, &lerr):
@@ -586,11 +550,7 @@ func (s *Scheduler) placePool(ctx context.Context, tx pgx.Tx, account int64, poo
 			return launchErrs, err
 		}
 		best.book(run.req)
-		what := "run"
-		if run.session {
-			what = "session"
-		}
-		s.logf("scheduler: %s %s placed on %s (pool %q)", what, run.id, best.name, pool)
+		s.logf("scheduler: run %s placed on %s (pool %q)", run.id, best.name, pool)
 	}
 	return launchErrs, nil
 }

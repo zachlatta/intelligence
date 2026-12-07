@@ -156,26 +156,6 @@ func TestSyncUploadsLoadedAgentsAndNeverWakesClosedOnes(t *testing.T) {
 	}
 }
 
-// An agent whose cwd is gone from the host is not read (reading it would start it again in a
-// missing directory), but a container agent's cwd is in its container, never on the host: it is.
-func TestSyncReadsContainerAgentsWhoseCwdIsNotOnTheHost(t *testing.T) {
-	t.Parallel()
-	r := newSyncRig(t, "a1", "c1")
-	r.ts.DirExists = func(string) bool { return false }
-	r.d.SetTimeline("a1", "ep1", paseotest.Entry(1, 1, paseotest.Message("assistant_message", "host")))
-	r.d.SetTimeline("c1", "ep1", paseotest.Entry(1, 1, paseotest.Message("assistant_message", "in the box")))
-	hostAgent, boxAgent := ag("a1", "idle", t0), ag("c1", "idle", t0)
-	hostAgent.Cwd = "/w/deleted"
-	boxAgent.Cwd, boxAgent.Container = "/work/app", "0123abcd-0000-4000-8000-000000000001"
-	r.sync(t, hostAgent, boxAgent)
-	if n := len(r.timelineReads("a1")); n != 0 {
-		t.Errorf("an agent whose cwd is gone was read %d times", n)
-	}
-	if got := r.srv.texts("c1"); strings.Join(got, "|") != "in the box" {
-		t.Errorf("the container agent's transcript = %v", got)
-	}
-}
-
 func TestSyncSkipsAnIdleAgentThatDidNotChange(t *testing.T) {
 	t.Parallel()
 	r := newSyncRig(t, "a1")

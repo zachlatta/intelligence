@@ -53,12 +53,7 @@
 
 <h2 class="section-title" id="notifications">App &amp; notifications</h2>
 <div class="card form" id="push-panel" data-vapid="{{.VAPIDPublicKey}}" data-push-subs-sql="{{.PushSubsSQL}}">
-  <p class="meta">Install Intelligence to your home screen (on iPhone, tap Share &rarr; <b>Add to Home Screen</b>; on Android Chrome, tap the menu &rarr; <b>Install app</b>) for a standalone app window and native notifications when Grimm replies to a phone chat or a workflow needs you.</p>
-  <label style="display:flex;align-items:center;gap:.55rem;cursor:pointer;margin:.4rem 0">
-    <input type="checkbox" id="grimm-phone-notify"{{if .GrimmPhoneNotifications}} checked{{end}}>
-    <span>Notify my phone for Grimm chats (Web Push for phone-started chats and Android app notifications for active chats)</span>
-  </label>
-  <p id="grimm-notify-progress" class="progress meta" role="status"></p>
+  <p class="meta">Install Intelligence to your home screen (on iPhone, tap Share &rarr; <b>Add to Home Screen</b>; on Android Chrome, tap the menu &rarr; <b>Install app</b>) for a standalone app window and native notifications when a workflow needs you.</p>
   {{if .VAPIDPublicKey}}
   <div class="form-actions">
     <button type="button" class="btn primary" id="push-toggle" disabled>Checking device…</button>

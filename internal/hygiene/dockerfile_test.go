@@ -118,7 +118,7 @@ func TestDockerTestStageRunsTheSlowestPackagesFirst(t *testing.T) {
 		t.Fatal("the test stage's go test does not name its slowest packages before ./...")
 	}
 	pkgs := strings.Fields(m[1])
-	for _, want := range []string{"./internal/web", "./internal/grimm", "./internal/db"} {
+	for _, want := range []string{"./internal/web", "./internal/db"} {
 		if !slices.Contains(pkgs, want) {
 			t.Errorf("the test stage's go test does not start %s early", want)
 		}

@@ -114,15 +114,12 @@ type Agent struct {
 	CreatedAt         time.Time `json:"createdAt,omitzero"`
 	UpdatedAt         time.Time `json:"updatedAt,omitzero"`
 	LastUserMessageAt time.Time `json:"lastUserMessageAt,omitzero"`
-	// Container is the run container (a V2 Grimm session's, by the session's id) whose own Paseo
-	// daemon the agent is in; "" for an agent of the host's daemon.
-	Container string `json:"container,omitempty"`
 	// Live is the agent's LiveLabel ("" for none): the daemon pushes its timeline, and the host
 	// copies it as each push arrives. Not reported: the server knows its own agents.
 	Live string `json:"-"`
 }
 
-// LiveLabel marks an agent whose transcript someone watches as it happens (Grimm's agents). The
+// LiveLabel marks an agent whose transcript someone watches as it happens. The
 // host subscribes to the daemon's pushes of its timeline (agent_stream) and copies the transcript
 // on each: LiveFast at most every FastGap, any other value every SteadyGap, and the steady ones
 // together at most SteadyBudget times a second, so the host's work is bounded whatever the

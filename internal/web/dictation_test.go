@@ -138,14 +138,14 @@ func TestDictationURLConfiguresModelManualModeLanguageAndKeyterms(t *testing.T) 
 			t.Errorf("keyterm %q has invalid length %d", term, len(term))
 		}
 	}
-	for _, want := range []string{"Grimm", "Intelligence", "Factory Task", "PDW", "Outliner", "Hack Club"} {
+	for _, want := range []string{"Intelligence", "Factory Task", "PDW", "Outliner", "Hack Club"} {
 		if !slices.Contains(terms, want) {
 			t.Errorf("keyterms_prompt misses %q", want)
 		}
 	}
 
 	// Extra keyterms merge cleanly: trimmed, deduplicated, >50 chars dropped, capped at 100.
-	extra := []string{"  CustomTerm  ", "Grimm", "", strings.Repeat("x", 51)}
+	extra := []string{"  CustomTerm  ", "Intelligence", "", strings.Repeat("x", 51)}
 	for i := range 120 {
 		extra = append(extra, "Term-"+string(rune('A'+i/26))+string(rune('a'+i%26)))
 	}

@@ -1,32 +1,4 @@
 (() => {
-  var __defProp = Object.defineProperty;
-  var __getOwnPropNames = Object.getOwnPropertyNames;
-  var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
-  var __hasOwnProp = Object.prototype.hasOwnProperty;
-  function __accessProp(key) {
-    return this[key];
-  }
-  var __toCommonJS = (from) => {
-    var entry = (__moduleCache ??= new WeakMap).get(from), desc;
-    if (entry)
-      return entry;
-    entry = __defProp({}, "__esModule", { value: true });
-    if (from && typeof from === "object" || typeof from === "function") {
-      for (var key of __getOwnPropNames(from))
-        if (!__hasOwnProp.call(entry, key))
-          __defProp(entry, key, {
-            get: __accessProp.bind(from, key),
-            enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable
-          });
-    }
-    __moduleCache.set(from, entry);
-    return entry;
-  };
-  var __moduleCache;
-
-  // internal/web/ts/workflow_dag.ts
-  var exports_workflow_dag = {};
-
   // internal/web/ts/api/client.ts
   class APIError extends Error {
     status;
@@ -110,7 +82,7 @@
       return o;
     });
   }
-  var NODES_SQL = "SELECT kind, id::text AS id, status, state, title, summary, workflow_name, host, repo, step, step_count, step_title, ask_kind, queue_reason, queue_position, current_activity, note, error, created_at, updated_at, grimm_sessions FROM workflow_graph_nodes ORDER BY created_at, id";
+  var NODES_SQL = "SELECT kind, id::text AS id, status, state, title, summary, workflow_name, host, repo, step, step_count, step_title, ask_kind, queue_reason, queue_position, current_activity, note, error, created_at, updated_at FROM workflow_graph_nodes ORDER BY created_at, id";
   var EDGES_SQL = "SELECT from_kind, from_id::text AS from_id, to_kind, to_id::text AS to_id, condition, state, from_status, from_title, from_workflow_name, from_host FROM workflow_graph_edges ORDER BY to_id, from_id";
   var str = (v) => v === null || v === undefined ? "" : String(v);
   var num = (v, d = 0) => {
@@ -129,25 +101,6 @@
     "dependency_blocked",
     "proposal"
   ]);
-  function sessionsOf(v) {
-    let list = v;
-    if (typeof list === "string") {
-      try {
-        list = JSON.parse(list);
-      } catch {
-        list = [];
-      }
-    }
-    if (!Array.isArray(list))
-      return [];
-    return list.filter((s) => !!s && typeof s === "object").map((s) => ({
-      session_id: str(s.session_id),
-      title: str(s.title),
-      mode: str(s.mode),
-      link_status: str(s.link_status),
-      session_status: str(s.session_status)
-    })).filter((s) => s.session_id);
-  }
   function ghostState(kind, status) {
     if (kind === "run")
       return status === "succeeded" ? "done" : status === "failed" || status === "canceled" ? "failed" : "running";
@@ -189,7 +142,6 @@
         error: str(r.error),
         createdAt: str(r.created_at),
         updatedAt: str(r.updated_at),
-        sessions: sessionsOf(r.grimm_sessions),
         ghost: false
       });
     }
@@ -229,7 +181,6 @@
           error: "",
           createdAt: "",
           updatedAt: "",
-          sessions: [],
           ghost: true
         });
       }
@@ -486,19 +437,6 @@
     const loop = Math.max(a.y + a.h, b.y + b.h) + 28;
     return `M${x1},${y1} C${x1 + 60},${y1} ${x1 + 60},${loop} ${(x1 + x2) / 2},${loop} S${x2 - 60},${y2} ${x2},${y2}`;
   }
-  function filterToSession(g, session) {
-    const keep = new Set;
-    for (const comp of components(g)) {
-      if (comp.some((k) => g.nodes.get(k)?.sessions.some((s) => s.session_id === session)))
-        for (const k of comp)
-          keep.add(k);
-    }
-    const nodes = new Map([...g.nodes].filter(([k]) => keep.has(k)));
-    const edges = g.edges.filter((e) => keep.has(e.from) && keep.has(e.to));
-    const up = new Map([...g.up].filter(([k]) => keep.has(k)));
-    const down = new Map([...g.down].filter(([k]) => keep.has(k)));
-    return { nodes, edges, up, down };
-  }
   function nodeSummary(n) {
     return (n.summary || n.title || "Untitled").replace(/\s+/g, " ").trim();
   }
@@ -582,7 +520,6 @@
   function mountDag(container, opts = {}) {
     const fetchSQL = opts.fetchSQL || defaultFetchSQL;
     const uid = String(++mounts);
-    let scope = opts.scope || "all";
     let full = buildGraph([], []);
     let g = full;
     let lay = layout(g);
@@ -695,8 +632,7 @@
         return;
       el.replaceChildren();
       const meta = STATE_META[n.state];
-      const isSession = !!opts.currentSession && n.sessions.some((s) => s.session_id === opts.currentSession);
-      el.setAttribute("class", `dag-node tone-${meta.tone} st-${n.state}${n.ghost ? " is-ghost" : ""}${isSession ? " is-session" : ""}${n.kind === "proposal" ? " is-proposal" : ""}`);
+      el.setAttribute("class", `dag-node tone-${meta.tone} st-${n.state}${n.ghost ? " is-ghost" : ""}${n.kind === "proposal" ? " is-proposal" : ""}`);
       el.dataset.key = n.key;
       el.dataset.state = n.state;
       el.setAttribute("tabindex", "0");
@@ -749,14 +685,6 @@
           bar.append(svg("rect", { class: cls, x: 14 + i * (sw + gap), y: 102, width: Math.max(1, sw), height: 4, rx: 2 }));
         }
         el.append(bar);
-      }
-      if (isSession || n.sessions.length) {
-        const tag = isSession ? "This session" : n.sessions.length === 1 ? "Grimm" : `Grimm ×${n.sessions.length}`;
-        const tw = Math.round(tag.length * 5.9 + 14);
-        const tg = svg("g", { class: `dag-tag${isSession ? " dag-tag-session" : ""}` });
-        tg.append(svg("rect", { x: 12, y: -8, width: tw, height: 16, rx: 8 }));
-        tg.append(svg("text", { x: 12 + tw / 2, y: 3.5, "text-anchor": "middle" }, tag));
-        el.append(tg);
       }
     };
     const render = () => {
@@ -821,7 +749,7 @@
       const none = g.nodes.size === 0;
       empty.hidden = !loaded || !none;
       if (none) {
-        empty.innerHTML = scope === "session" && full.nodes.size ? `<p>${esc(opts.sessionEmptyText || "Nothing unfinished is linked to this session.")}</p><button type="button" class="dag-btn dag-btn-text" data-dag-scope="all">Show all workflows</button>` : `<p>${esc(opts.emptyText || "Nothing unfinished. New runs and proposals appear here as they start.")}</p>`;
+        empty.innerHTML = `<p>${esc(opts.emptyText || "Nothing unfinished. New runs and proposals appear here as they start.")}</p>`;
       }
       stage.classList.toggle("is-empty", none);
       const bounds = `${lay.width}x${lay.height}`;
@@ -863,11 +791,6 @@
       actions.push(prim);
       if (n.kind === "run" && prim.href && prim.href.endsWith("#reply"))
         actions.push({ label: "Open run", href: nodeHref(n) });
-      for (const s of n.sessions) {
-        if (s.session_id === opts.currentSession)
-          continue;
-        actions.push({ label: `Open in Grimm · ${truncate(s.title || "session", 24)}`, href: `/grimm/${encodeURIComponent(s.session_id)}` });
-      }
       const fullSummary = n.summary.trim();
       const titleText = n.title.trim() || fullSummary || "Untitled";
       const showSeparateSummary = !!fullSummary && fullSummary !== titleText;
@@ -924,7 +847,7 @@
       }
     };
     const project = () => {
-      g = scope === "session" && opts.currentSession ? filterToSession(full, opts.currentSession) : full;
+      g = full;
     };
     const refresh = () => {
       if (inflight)
@@ -944,7 +867,6 @@
           opts.onUpdate?.({
             count: nodes.length,
             needsYou: nodes.filter((n) => STATE_META[n.state].legend === "Needs you").length,
-            sessionCount: opts.currentSession ? nodes.filter((n) => n.sessions.some((s) => s.session_id === opts.currentSession)).length : 0,
             graph: full
           });
         } catch (e) {
@@ -1014,11 +936,6 @@
       if (target.closest("[data-dag-close]")) {
         select(null);
         stage.focus();
-        return;
-      }
-      const sc = target.closest("[data-dag-scope]");
-      if (sc) {
-        ctl.setScope(sc.dataset.dagScope === "session" ? "session" : "all");
         return;
       }
       const k = keyOfTarget(target);
@@ -1225,16 +1142,6 @@
       refresh,
       select: (k) => select(k, true),
       selected: () => selectedKey,
-      setScope(s) {
-        if (s === scope)
-          return;
-        scope = s;
-        userMoved = false;
-        lastBounds = "";
-        project();
-        render();
-      },
-      scope: () => scope,
       fit: (animate = true) => {
         userMoved = false;
         fit(animate);
@@ -1257,7 +1164,6 @@
   var mounts = 0;
 
   // internal/web/ts/workflow_dag.ts
-  window.workflowDag = { mount: mountDag };
   var COLLAPSE_KEY = "workflow-map-collapsed";
   function autoMount() {
     for (const el of document.querySelectorAll("[data-workflow-dag]")) {

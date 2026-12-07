@@ -554,7 +554,7 @@
 
 {{define "run-event-body" -}}
 {{if eq .Kind "input" -}}
-<div><b>{{if .MCPTokenID}}Additional input from MCP token <span class="mono">{{short .MCPTokenID}}</span>{{else if .GrimmSessionID}}Additional input from Grimm (<a href="/grimm/{{.GrimmSessionID}}">{{short .GrimmSessionID}}</a>){{else if .APIKeyName}}Additional input from API key {{.APIKeyName}}{{else}}Additional input{{end}}</b> · <span>
+<div><b>{{if .MCPTokenID}}Additional input from MCP token <span class="mono">{{short .MCPTokenID}}</span>{{else if .APIKeyName}}Additional input from API key {{.APIKeyName}}{{else}}Additional input{{end}}</b> · <span>
   {{- if eq .InputStatus "delivered"}}Delivered to orchestrator
   {{- else if eq .InputStatus "queued"}}Queued for orchestrator
   {{- else if eq .InputStatus "pending"}}Delivery pending

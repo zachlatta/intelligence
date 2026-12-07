@@ -1,4 +1,4 @@
-// Page switcher menu and ⌘1–8 (Ctrl+1–8 on non-Mac) page navigation shortcuts.
+// Page switcher menu and ⌘1–7 (Ctrl+1–7 on non-Mac) page navigation shortcuts.
 const isMac = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
 
 function isTypingTarget(el: Element | null): boolean {

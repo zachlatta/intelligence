@@ -504,8 +504,7 @@ func extractRequestedRepoPrefix(input string) string {
 
 // requestedRepoForRunTx returns the repository requested for a run and whether it was asked for
 // explicitly (r.RequestedRepo, r.Repo or workflow_proposals.repo: a missing one fails the run), or
-// only hinted at (Grimm's grimm_workflow_runs.repo or a leading "Repo: <path>" line in input: a
-// missing one leaves the choice to the project finder, as a run with no dependencies does), or "".
+// only hinted at (a leading "Repo: <path>" line in input: a missing one leaves the choice to the project finder, as a run with no dependencies does), or "".
 func requestedRepoForRunTx(ctx context.Context, tx pgx.Tx, r run) (repo string, explicit bool, err error) {
 	if repo := strings.TrimSpace(r.RequestedRepo); repo != "" {
 		return repo, true, nil
@@ -513,20 +512,16 @@ func requestedRepoForRunTx(ctx context.Context, tx pgx.Tx, r run) (repo string, 
 	if repo := strings.TrimSpace(r.Repo); repo != "" {
 		return repo, true, nil
 	}
-	var propRepo, grimmRepo string
-	err = tx.QueryRow(ctx, `SELECT coalesce(p.repo, ''), coalesce(g.repo, '')
+	var propRepo string
+	err = tx.QueryRow(ctx, `SELECT coalesce(p.repo, '')
 		FROM workflow_proposals p
-		LEFT JOIN grimm_workflow_runs g ON g.proposal_id = p.id
 		WHERE p.started_run_id = $1
-		LIMIT 1`, r.ID).Scan(&propRepo, &grimmRepo)
+		LIMIT 1`, r.ID).Scan(&propRepo)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return "", false, err
 	}
 	if repo := strings.TrimSpace(propRepo); repo != "" {
 		return repo, true, nil
-	}
-	if repo := strings.TrimSpace(grimmRepo); repo != "" {
-		return repo, false, nil
 	}
 	return extractRequestedRepoPrefix(r.Input), false, nil
 }
@@ -824,9 +819,9 @@ func (e *Engine) reconcileDependenciesBestEffort(ctx context.Context) {
 }
 
 // StartAnywayFromBrowser overrides blocked dependencies on a dependency_blocked run and admits it.
-// Human-only: API keys and Grimm actors are refused.
+// Human-only: API keys are refused.
 func (e *Engine) StartAnywayFromBrowser(ctx context.Context, account int64, runID string) error {
-	if apiActorFrom(ctx).KeyID != "" || grimmActorFrom(ctx).SessionID != "" {
+	if apiActorFrom(ctx).KeyID != "" {
 		return forbidden("starting a dependency-blocked run anyway requires an authenticated human browser session in Intelligence")
 	}
 	if !uuidRe.MatchString(runID) {
@@ -906,7 +901,6 @@ func (e *Engine) recordDependencyAlertTx(ctx context.Context, tx pgx.Tx, r run, 
 		var summary string
 		_ = tx.QueryRow(ctx, "SELECT task_summary FROM workflow_runs WHERE id = $1", r.ID).Scan(&summary)
 		p := dependencyBlockedPush(r.Account, r.ID, runPushLabel(summary, r.Title), reason)
-		p.excludeSubs = grimmPhonePushSubs(ctx, tx, r.ID)
 		addPush(ctx, p)
 	}
 	_, err := tx.Exec(ctx, `INSERT INTO workflow_run_dependency_alerts

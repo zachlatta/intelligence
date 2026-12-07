@@ -1,5 +1,5 @@
-/* The workflow map (workflow_dag.ts): an SVG graph of unfinished runs and proposals on /workflows
-   and in Grimm. Colours come from ui.css; each node's tone sets --dag-tone. */
+/* The workflow map (workflow_dag.ts): an SVG graph of unfinished runs and proposals on
+   /workflows. Colours come from ui.css; each node's tone sets --dag-tone. */
 .dag { --dag-h: 440px; --dag-tone: var(--faint); --dag-tone-bg: var(--bg-subtle); --dag-tone-line: var(--line-strong);
   position: relative; display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: var(--radius-lg);
   background: var(--panel); box-shadow: var(--shadow); overflow: hidden; }
@@ -54,7 +54,6 @@
 .dag-node:hover .dag-card, .dag-node:focus-visible .dag-card { stroke: var(--dag-tone); }
 .dag-node:focus-visible .dag-card { stroke-width: 2; }
 .dag-node.is-selected .dag-card { stroke: var(--dag-tone); stroke-width: 2; fill: var(--dag-tone-bg); }
-.dag-node.is-session .dag-card { stroke: var(--accent); stroke-width: 1.6; }
 .dag-bar { fill: var(--dag-tone); }
 .dag-dot { fill: var(--dag-tone); }
 .dag-node.tone-run .dag-dot, .dag-node.tone-warn .dag-dot { animation: dag-pulse 1.6s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
@@ -72,10 +71,6 @@
 .dag-node.is-proposal .dag-card { stroke-dasharray: 5 3; }
 .dag-node.is-ghost .dag-card { fill: var(--bg-subtle); stroke-dasharray: 3 3; }
 .dag-node.is-ghost { opacity: .85; }
-.dag-tag rect { fill: var(--panel); stroke: var(--line-strong); }
-.dag-tag text { fill: var(--muted); font-size: 10px; font-weight: 600; }
-.dag-tag-session rect { fill: var(--accent); stroke: var(--accent); }
-.dag-tag-session text { fill: var(--panel); }
 
 /* edges */
 .dag-edge-hit { fill: none; stroke: transparent; stroke-width: 12; }

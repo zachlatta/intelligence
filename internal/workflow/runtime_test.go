@@ -105,15 +105,6 @@ func TestDefinitionRuntimeIsOmittedWhenUnset(t *testing.T) {
 	}
 }
 
-// Grimm sessions keep their own switch: CheckRuntime still refuses the container runtime for a
-// session made while the server has GRIMM_CONTAINER_RUNTIME off.
-func TestCheckRuntimeStillGuardsGrimmSessions(t *testing.T) {
-	t.Parallel()
-	if err := CheckRuntime(RuntimeContainer); err != ErrContainerRuntime {
-		t.Fatalf("CheckRuntime(container) = %v", err)
-	}
-}
-
 // A V2 finder picks among the https origins of the account's repositories: GitHub ssh remotes
 // become https, a trailing .git goes, and remotes a container cannot clone are left out.
 func TestHTTPSOrigin(t *testing.T) {

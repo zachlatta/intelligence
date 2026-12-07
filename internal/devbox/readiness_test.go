@@ -272,8 +272,8 @@ func TestDetectorDefaultReposResolvesGitHubOriginWhenLocalFolderOwnerDiffers(t *
 	// Pending run proposals on /home/someone/dev/org-c/other-repo (HTTPS origin org-d) and
 	// /home/someone/dev/org-e/fallback-repo (no originUrl -> falls back to path guess org-e/fallback-repo).
 	f.exec(`INSERT INTO workflow_proposals (account_id, workflow_id, operation, status, proposer, host, repo, input, summary, created_at, expires_at)
-		VALUES ($1, $2, 'run', 'pending', 'grimm', 'primary-1', '/home/someone/dev/org-c/other-repo', 'Task 2', 'Work on other-repo', $3, $4),
-		       ($1, $2, 'run', 'pending', 'grimm', 'primary-1', '/home/someone/dev/org-e/fallback-repo', 'Task 3', 'Work on fallback-repo', $5, $4)`,
+		VALUES ($1, $2, 'run', 'pending', 'mcp', 'primary-1', '/home/someone/dev/org-c/other-repo', 'Task 2', 'Work on other-repo', $3, $4),
+		       ($1, $2, 'run', 'pending', 'mcp', 'primary-1', '/home/someone/dev/org-e/fallback-repo', 'Task 3', 'Work on fallback-repo', $5, $4)`,
 		f.accountID, wfID, now.Add(-5*time.Minute), now.Add(30*time.Minute), now.Add(-4*time.Minute))
 
 	props, err := det.Detect(ctx)

@@ -505,11 +505,8 @@ func (e *Engine) MoveRunHost(ctx context.Context, account int64, runID, to strin
 	return msg, nil
 }
 
-// moverWords says who moved a run: a Grimm session, an API key, or Zach.
+// moverWords says who moved a run: an API key, or Zach.
 func moverWords(ctx context.Context) string {
-	if g := grimmActorFrom(ctx); g.SessionID != "" {
-		return "Grimm"
-	}
 	if a := apiActorFrom(ctx); a.KeyID != "" {
 		return fmt.Sprintf("API key %q", a.KeyName)
 	}

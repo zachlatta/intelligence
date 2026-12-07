@@ -8,7 +8,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
-// preApprovalInput is the shape of the input Grimm relayed to a run on 2026-12-03, after
+// preApprovalInput is the shape of the input relayed to a run on 2026-12-03, after
 // which the run still asked Zach three times to confirm its own recommendation.
 const preApprovalInput = "Update from Zach. Zach pre-approves landing and deploying this task as briefed. " +
 	"Ask Zach only if you're absolutely blocked: something irreversible or destructive beyond the brief, a missing credential or secret, " +

@@ -60,6 +60,15 @@
     return parsed === undefined ? {} : parsed;
   }
 
+  // internal/web/ts/api/devboxes.ts
+  var OPTS = { redirectOnUnauthorized: true };
+  function addDevboxRepo(idOrHost, req) {
+    return fetchJSON("POST", `/api/devboxes/${encodeURIComponent(idOrHost)}/repos`, req, OPTS);
+  }
+  function verifyDevbox(idOrHost) {
+    return fetchJSON("POST", `/api/devboxes/${encodeURIComponent(idOrHost)}/verify`, {}, OPTS);
+  }
+
   // internal/web/ts/api/sse.ts
   function openSSEStream(url, opts) {
     const es = new EventSource(url);
@@ -102,16 +111,7 @@
     };
   }
 
-  // internal/web/ts/api/grimm.ts
-  var GRIMM_OPTS = { redirectOnUnauthorized: true };
-  function addDevboxRepo(idOrHost, req) {
-    return fetchJSON("POST", `/api/devboxes/${encodeURIComponent(idOrHost)}/repos`, req, GRIMM_OPTS);
-  }
-  function verifyDevbox(idOrHost) {
-    return fetchJSON("POST", `/api/devboxes/${encodeURIComponent(idOrHost)}/verify`, {}, GRIMM_OPTS);
-  }
-
-  // internal/web/ts/grimm/dom.ts
+  // internal/web/ts/lib/format.ts
   var escMap = {
     "&": "&amp;",
     "<": "&lt;",
@@ -122,14 +122,8 @@
   function esc(s) {
     return String(s ?? "").replace(/[&<>"']/g, (c) => escMap[c] ?? c);
   }
-
-  // internal/web/ts/grimm/hosts.ts
-  var STATES = new Set(["ok", "near", "full", "unavailable"]);
-  function num(v) {
-    return typeof v === "number" && Number.isFinite(v) ? v : null;
-  }
   function gb(bytes) {
-    const b = num(bytes);
+    const b = typeof bytes === "number" && Number.isFinite(bytes) ? bytes : null;
     if (b === null || b < 0)
       return "–";
     if (b >= 1024 ** 4)

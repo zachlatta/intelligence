@@ -382,7 +382,7 @@ func TestProjectFinderUsesFreshOriginMainAndKnownComponents(t *testing.T) {
 		d := Starting
 		d.Project.Instructions = instructions // Existing saved definitions get the guidance too.
 		p := mustProjectPrompt(t, "run-1", d,
-			"In Grim, on the start page, I can't scroll on mobile",
+			"In Plans, on the start page, I can't scroll on mobile",
 			[]string{"/srv/dev/zachlatta/intelligence", "/srv/dev/desk"})
 		for _, want := range []string{
 			"origin/main",
@@ -390,8 +390,6 @@ func TestProjectFinderUsesFreshOriginMainAndKnownComponents(t *testing.T) {
 			"git grep",
 			"stale local checkout",
 			"zachlatta/intelligence",
-			"Grimm",
-			"Grim",
 			"Plans",
 			"Hosts",
 			"Workflows",

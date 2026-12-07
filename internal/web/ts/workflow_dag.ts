@@ -1,17 +1,11 @@
 // The workflow map: every unfinished run and pending proposal with its dependency edges, as an
-// interactive graph (workflow_dag/view.ts). It publishes window.workflowDag for Grimm and mounts
-// itself into any [data-workflow-dag] element, as on /workflows. State is read with read-only SQL
+// interactive graph (workflow_dag/view.ts). It mounts itself into any [data-workflow-dag] element,
+// as on /workflows. State is read with read-only SQL
 // (workflow_graph_nodes, workflow_graph_edges); the map changes nothing.
 
 import { querySQLRows } from "./api/client";
 import { mountDag, type DagController } from "./workflow_dag/view";
 import { STATE_META } from "./workflow_dag/model";
-
-export interface WorkflowDagAPI {
-  mount: typeof mountDag;
-}
-
-window.workflowDag = { mount: mountDag };
 
 const COLLAPSE_KEY = "workflow-map-collapsed";
 

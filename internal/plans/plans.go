@@ -1,27 +1,23 @@
 // Package plans is the shared query layer for reading subscription plans, per-host login
-// authentication status, disabled providers, and Grimm session quota candidates from Postgres.
+// authentication status and disabled providers from Postgres.
 //
-// The Plans page (internal/fleet, internal/web) and Grimm (internal/grimm, internal/web) both
-// read from the same underlying SQL views: usage_current, usage_pace (single headroom/pace
-// formula including rolling-window detection), plan_host_auth (per-host active/switchable/broken
-// status), model_group_candidates, and grimm_quota.
+// The Plans page (internal/fleet, internal/web) reads from the underlying SQL views:
+// usage_current, usage_pace (single headroom/pace formula including rolling-window detection),
+// plan_host_auth (per-host active/switchable/broken status) and model_group_candidates.
 //
 // Chosen behavior where surfaces previously disagreed:
 //   - Unpaced or stale meters (stale > 15m, elapsed, missing resets_at, or unknown
 //     window_seconds <= 0 such as non-weekly/non-5h Antigravity buckets) have no usage_pace row
 //     (Pace == nil on the Plans page) and are ineligible ("Meter unknown or stale") in
-//     model_group_candidates and grimm_quota.
+//     model_group_candidates.
 //   - A Claude login in a cswap standby slot reports status="standby", switchable=true
 //     ("Needs login switch"); a non-cswap claude_cli host reports switchable=false
-//     ("Inactive login"). Grimm intentionally skips needs_switch logins on hire rather than
-//     switching the host's shared cswap slot.
+//     ("Inactive login").
 package plans
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -30,32 +26,6 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/usage"
 )
-
-// unsupportedGrimmProviders are non-subscription Paseo providers that Grimm never picks or offers,
-// kept separate from provider_plan_settings (which governs subscription plans such as gemini/muse).
-var unsupportedGrimmProviders = []string{"copilot", "opencode", "pi", "omp"}
-
-// IsUnsupportedGrimmProvider reports whether provider is a non-subscription provider Grimm never uses.
-func IsUnsupportedGrimmProvider(provider string) bool {
-	return IsDisabled(unsupportedGrimmProviders, provider)
-}
-
-// GrimmDisabledProviders returns the union of provider_plan_settings disabled providers and
-// non-subscription providers that Grimm never picks or offers.
-func GrimmDisabledProviders(ctx context.Context, q Querier) ([]string, error) {
-	disabled, err := DisabledProviders(ctx, q)
-	if err != nil {
-		return nil, err
-	}
-	out := slices.Clone(disabled)
-	for _, p := range unsupportedGrimmProviders {
-		if !IsDisabled(out, p) {
-			out = append(out, p)
-		}
-	}
-	sort.Strings(out)
-	return out, nil
-}
 
 // Querier is the pgx query interface implemented by *pgxpool.Pool and pgx.Tx.
 type Querier interface {
@@ -283,68 +253,6 @@ func List(ctx context.Context, q Querier) (View, error) {
 	}
 	v.Problems, err = pgx.CollectRows(rows, pgx.RowTo[string])
 	return v, err
-}
-
-// SessionQuotaRow is one plan entry from grimm_quota, backed by model_group_candidates and
-// plan_host_auth.
-type SessionQuotaRow struct {
-	Provider       string     `json:"provider"`
-	Model          string     `json:"model"`
-	Thinking       string     `json:"thinking"`
-	Login          string     `json:"login"`
-	LongWindow     string     `json:"longWindow"`
-	RemainingPct   *float64   `json:"remainingPct"`
-	ExpectedPct    *float64   `json:"expectedRemainingPct"`
-	ResetsAt       *time.Time `json:"resetsAt"`
-	RawScore       *float64   `json:"rawScore"`
-	SpreadPenalty  float64    `json:"spreadPenalty"`
-	Score          *float64   `json:"score"`
-	LiveWorkers    int        `json:"liveWorkers"`
-	Eligible       bool       `json:"eligible"`
-	NeedsSwitch    bool       `json:"needsSwitch"`
-	HostAuthStatus string     `json:"hostAuthStatus"`
-	Reason         string     `json:"reason"`
-}
-
-// SessionQuota reads a Grimm session's auto-balanced quota candidates from grimm_quota, best first.
-func SessionQuota(ctx context.Context, q Querier, sessionID string) ([]SessionQuotaRow, error) {
-	return querySessionQuota(ctx, q, "grimm_quota", sessionID)
-}
-
-// SessionOptInQuota reads a Grimm session's opt-in host-catalog quota candidates (models reported
-// on the session host that are not in a model group) from grimm_opt_in_quota, best first.
-func SessionOptInQuota(ctx context.Context, q Querier, sessionID string) ([]SessionQuotaRow, error) {
-	return querySessionQuota(ctx, q, "grimm_opt_in_quota", sessionID)
-}
-
-func querySessionQuota(ctx context.Context, q Querier, view, sessionID string) ([]SessionQuotaRow, error) {
-	rows, err := q.Query(ctx, `SELECT provider, model, thinking, login, long_window, remaining_pct, expected_remaining_pct,
-		resets_at, raw_score, spread_penalty::float8, score, live_workers, eligible, needs_switch, host_auth_status, reason
-		FROM `+view+` WHERE session_id = $1
-		ORDER BY eligible DESC, score DESC NULLS LAST, provider, model, login`, sessionID)
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (SessionQuotaRow, error) {
-		var c SessionQuotaRow
-		err := r.Scan(&c.Provider, &c.Model, &c.Thinking, &c.Login, &c.LongWindow, &c.RemainingPct, &c.ExpectedPct, &c.ResetsAt,
-			&c.RawScore, &c.SpreadPenalty, &c.Score, &c.LiveWorkers, &c.Eligible, &c.NeedsSwitch, &c.HostAuthStatus, &c.Reason)
-		return c, err
-	})
-}
-
-// SessionQuotaJSON reads a Grimm session's grimm_quota rows as JSON objects, for SSE streaming.
-func SessionQuotaJSON(ctx context.Context, q Querier, sessionID string) ([]json.RawMessage, error) {
-	rows, err := q.Query(ctx, `SELECT to_jsonb(q) FROM grimm_quota q WHERE session_id = $1
-		ORDER BY eligible DESC, score DESC NULLS LAST, provider, model, login`, sessionID)
-	if err != nil {
-		return nil, err
-	}
-	out, err := pgx.CollectRows(rows, pgx.RowTo[json.RawMessage])
-	if out == nil {
-		out = []json.RawMessage{}
-	}
-	return out, err
 }
 
 func sortPlans(ps []Plan) {

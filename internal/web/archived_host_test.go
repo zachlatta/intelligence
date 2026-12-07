@@ -85,9 +85,6 @@ func TestArchivingAnOldHost(t *testing.T) {
 	if page := get(t, h, "/workflows", nil).Body.String(); strings.Contains(page, `<option value="host-1"`) || !strings.Contains(page, `<option value="host-2"`) {
 		t.Errorf("the task composer should not offer an archived host")
 	}
-	if page := get(t, h, "/", nil).Body.String(); strings.Contains(page, `<option value="host-1"`) {
-		t.Errorf("Grimm's host picker should not offer an archived host")
-	}
 
 	setArchived(t, h, "host-1", false)
 	if code, r := sqlPost(t, h, q("SELECT archived, archived_at FROM host_status WHERE name = 'host-1'")); code != http.StatusOK || r.Rows[0][0] != false || r.Rows[0][1] != nil {
@@ -153,7 +150,7 @@ func TestAHostWithActiveRunsCannotBeArchived(t *testing.T) {
 }
 
 // TestAnArchivedHostTakesNoNewWork: a run for an archived host waits in the queue saying why (at
-// immediate priority too), Start now refuses, Grimm refuses a session there, and unarchiving lets
+// immediate priority too), Start now refuses, and unarchiving lets
 // the queue start it.
 func TestAnArchivedHostTakesNoNewWork(t *testing.T) {
 	t.Parallel()
@@ -179,10 +176,6 @@ func TestAnArchivedHostTakesNoNewWork(t *testing.T) {
 	}
 	if rec := call(t, h, http.MethodPost, "/api/workflow-runs/"+run+"/start", `{}`, sameOriginFetch); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "archived") {
 		t.Errorf("start now on an archived host = %d %s", rec.Code, rec.Body)
-	}
-	rec := call(t, h, "POST", "/api/grimm/sessions", `{"host":"host-1","repo":"/w/app","maxWorkers":2}`, sameOriginFetch)
-	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "archived") {
-		t.Errorf("a Grimm session on an archived host = %d %s", rec.Code, rec.Body)
 	}
 
 	setArchived(t, h, "host-1", false)

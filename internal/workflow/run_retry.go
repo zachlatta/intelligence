@@ -113,9 +113,8 @@ func (e *Engine) retryRunLocked(ctx context.Context, tx pgx.Tx, account int64, f
 	}
 	explicitRepo := strings.TrimSpace(failed.RequestedRepo)
 	if explicitRepo == "" {
-		if err := tx.QueryRow(ctx, `SELECT coalesce(nullif(p.repo, ''), coalesce(g.repo, ''))
+		if err := tx.QueryRow(ctx, `SELECT coalesce(p.repo, '')
 			FROM workflow_proposals p
-			LEFT JOIN grimm_workflow_runs g ON g.proposal_id = p.id
 			WHERE p.started_run_id = $1
 			LIMIT 1`, failed.ID).Scan(&explicitRepo); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return "", err

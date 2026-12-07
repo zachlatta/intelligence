@@ -72,7 +72,7 @@ func files(t *testing.T, root string) map[string]string {
 	return out
 }
 
-// With HOST_SANDBOX_AGENT_SOCK on, a Grimm session's sandbox is made before any agent's login is
+// With HOST_SANDBOX_AGENT_SOCK on, a session's sandbox is made before any agent's login is
 // picked (sandbox_create names none). Each hire bound to a leased login still runs in it: its
 // spawn (`intelligence sandbox exec`, with the env LoginEnv gave it) puts that login, and only
 // it, in the session's read-only login mirror, which the container sees at the lease directory's

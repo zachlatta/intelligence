@@ -20,7 +20,7 @@ class IntelligenceAppTest {
         assertNull(parser.feedLine("event: notification"))
         assertNull(
             parser.feedLine(
-                """data: {"id":42,"kind":"grimm_reply","conversationId":"grimm-abc","conversationTitle":"Billing fix","title":"Grimm · Billing fix","body":"Tests pass.","url":"/grimm/abc#item-t1.3"}""",
+                """data: {"id":42,"kind":"workflow_ask","conversationId":"workflow-abc","conversationTitle":"Billing fix","title":"Billing fix needs you","body":"Which plan?","url":"/workflow-runs/abc#item-t1.3"}""",
             ),
         )
         val frame = parser.feedLine("")
@@ -31,29 +31,26 @@ class IntelligenceAppTest {
         val ev = SseParser.parseNotificationEvent(frame.data)
         assertNotNull(ev)
         assertEquals(42L, ev!!.id)
-        assertEquals("grimm_reply", ev.kind)
-        assertEquals("grimm-abc", ev.conversationId)
+        assertEquals("workflow_ask", ev.kind)
+        assertEquals("workflow-abc", ev.conversationId)
         assertEquals("Billing fix", ev.conversationTitle)
-        assertEquals("Tests pass.", ev.body)
-        assertEquals("/grimm/abc#item-t1.3", ev.url)
+        assertEquals("Which plan?", ev.body)
+        assertEquals("/workflow-runs/abc#item-t1.3", ev.url)
     }
 
     @Test
     fun urlNormalizerValidatesAndResolves() {
         assertEquals("https://intelligence.example.com", UrlNormalizer.normalizeServerUrl("intelligence.example.com/"))
-        assertEquals("https://intelligence.example.com:8443", UrlNormalizer.normalizeServerUrl("https://intelligence.example.com:8443/grimm"))
+        assertEquals("https://intelligence.example.com:8443", UrlNormalizer.normalizeServerUrl("https://intelligence.example.com:8443/workflows"))
         assertEquals("http://localhost:8080", UrlNormalizer.normalizeServerUrl("http://localhost:8080/"))
         assertNull(UrlNormalizer.normalizeServerUrl("ftp://example.com"))
         assertNull(UrlNormalizer.normalizeServerUrl(""))
 
         assertEquals(
-            "https://intelligence.example.com/grimm/123#item-t1.2",
-            UrlNormalizer.resolveTargetUrl("https://intelligence.example.com/", "/grimm/123#item-t1.2"),
+            "https://intelligence.example.com/workflow-runs/123#item-t1.2",
+            UrlNormalizer.resolveTargetUrl("https://intelligence.example.com/", "/workflow-runs/123#item-t1.2"),
         )
-        assertEquals(
-            "grimm-123",
-            UrlNormalizer.conversationIdFromUrl("https://intelligence.example.com/grimm/123#item-t1.2"),
-        )
+        assertNull(UrlNormalizer.conversationIdFromUrl("https://intelligence.example.com/workflows#item-t1.2"))
         assertEquals(
             "workflow-456",
             UrlNormalizer.conversationIdFromUrl("https://intelligence.example.com/workflow-runs/456"),
@@ -63,19 +60,19 @@ class IntelligenceAppTest {
 
     @Test
     fun activeConversationTrackerTracksMultipleActivities() {
-        ActiveConversationTracker.setVisible("main", "grimm-1")
-        ActiveConversationTracker.setVisible("main-2", "grimm-2")
+        ActiveConversationTracker.setVisible("main", "workflow-1")
+        ActiveConversationTracker.setVisible("main-2", "workflow-2")
 
-        assertTrue(ActiveConversationTracker.isConversationVisible("grimm-1"))
-        assertTrue(ActiveConversationTracker.isConversationVisible("grimm-2"))
-        assertFalse(ActiveConversationTracker.isConversationVisible("grimm-3"))
+        assertTrue(ActiveConversationTracker.isConversationVisible("workflow-1"))
+        assertTrue(ActiveConversationTracker.isConversationVisible("workflow-2"))
+        assertFalse(ActiveConversationTracker.isConversationVisible("workflow-3"))
 
         ActiveConversationTracker.clearVisible("main")
-        assertFalse(ActiveConversationTracker.isConversationVisible("grimm-1"))
-        assertTrue(ActiveConversationTracker.isConversationVisible("grimm-2"))
+        assertFalse(ActiveConversationTracker.isConversationVisible("workflow-1"))
+        assertTrue(ActiveConversationTracker.isConversationVisible("workflow-2"))
 
         ActiveConversationTracker.clearVisible("main-2")
-        assertFalse(ActiveConversationTracker.isConversationVisible("grimm-2"))
+        assertFalse(ActiveConversationTracker.isConversationVisible("workflow-2"))
     }
 
     @Test
@@ -84,12 +81,12 @@ class IntelligenceAppTest {
 
         // Valid same-origin URLs and root-relative paths
         assertEquals(
-            "https://intelligence.example.com/grimm/abc#item-t1.2",
-            UrlNormalizer.validatedTargetUrl(server, "https://intelligence.example.com/grimm/abc#item-t1.2"),
+            "https://intelligence.example.com/workflow-runs/abc#item-t1.2",
+            UrlNormalizer.validatedTargetUrl(server, "https://intelligence.example.com/workflow-runs/abc#item-t1.2"),
         )
         assertEquals(
-            "https://intelligence.example.com/grimm/abc#item-t1.2",
-            UrlNormalizer.validatedTargetUrl(server, "/grimm/abc#item-t1.2"),
+            "https://intelligence.example.com/workflow-runs/abc#item-t1.2",
+            UrlNormalizer.validatedTargetUrl(server, "/workflow-runs/abc#item-t1.2"),
         )
         assertEquals(
             "https://intelligence.example.com:443/workflow-runs/999",
@@ -102,10 +99,10 @@ class IntelligenceAppTest {
         assertNull(UrlNormalizer.validatedTargetUrl(server, "file:///etc/passwd"))
         assertNull(UrlNormalizer.validatedTargetUrl(server, "data:text/html,<script>alert(1)</script>"))
         assertNull(UrlNormalizer.validatedTargetUrl(server, "//evil.example.com/phish"))
-        assertNull(UrlNormalizer.validatedTargetUrl(server, "https://evil.example.com/grimm/abc"))
-        assertNull(UrlNormalizer.validatedTargetUrl(server, "http://intelligence.example.com/grimm/abc"))
-        assertNull(UrlNormalizer.validatedTargetUrl(server, "https://intelligence.example.com:8443/grimm/abc"))
-        assertNull(UrlNormalizer.validatedTargetUrl("", "/grimm/abc"))
+        assertNull(UrlNormalizer.validatedTargetUrl(server, "https://evil.example.com/workflow-runs/abc"))
+        assertNull(UrlNormalizer.validatedTargetUrl(server, "http://intelligence.example.com/workflow-runs/abc"))
+        assertNull(UrlNormalizer.validatedTargetUrl(server, "https://intelligence.example.com:8443/workflow-runs/abc"))
+        assertNull(UrlNormalizer.validatedTargetUrl("", "/workflow-runs/abc"))
     }
 
     @Test
@@ -113,7 +110,7 @@ class IntelligenceAppTest {
         val server = "https://intelligence.example.com"
 
         assertTrue(UrlNormalizer.isSameOrigin(server, "https://intelligence.example.com"))
-        assertTrue(UrlNormalizer.isSameOrigin(server, "https://intelligence.example.com:443/grimm/123"))
+        assertTrue(UrlNormalizer.isSameOrigin(server, "https://intelligence.example.com:443/workflow-runs/123"))
         assertFalse(UrlNormalizer.isSameOrigin(server, "http://intelligence.example.com"))
         assertFalse(UrlNormalizer.isSameOrigin(server, "https://intelligence.example.com:8443"))
         assertFalse(UrlNormalizer.isSameOrigin(server, "https://evil.example.com"))
@@ -124,8 +121,8 @@ class IntelligenceAppTest {
 
     @Test
     fun conversationNotificationIdsAreStableAndClearOfTheServiceNotification() {
-        val a = ConversationNotifier.notificationIdFor("grimm-abc")
-        assertEquals(a, ConversationNotifier.notificationIdFor("grimm-abc"))
+        val a = ConversationNotifier.notificationIdFor("workflow-abc")
+        assertEquals(a, ConversationNotifier.notificationIdFor("workflow-abc"))
         assertTrue(a >= 2000)
         assertTrue(a != ConversationNotifier.SERVICE_NOTIFICATION_ID)
         assertTrue(a != ConversationNotifier.notificationIdFor("workflow-abc"))
@@ -134,17 +131,17 @@ class IntelligenceAppTest {
     @Test
     fun conversationNotificationTitlePrefersConversationTitle() {
         val ev = NotificationEvent(
-            id = 1, kind = "grimm_reply", conversationId = "grimm-abc",
-            conversationTitle = "Billing fix", title = "Grimm · Billing fix", body = "Tests pass.",
-            url = "/grimm/abc", tag = "",
+            id = 1, kind = "workflow_ask", conversationId = "workflow-abc",
+            conversationTitle = "Billing fix", title = "Billing fix needs you", body = "Which plan?",
+            url = "/workflow-runs/abc", tag = "",
         )
         assertEquals("Billing fix", ConversationNotifier.titleFor(ev))
-        assertEquals("Grimm · Billing fix", ConversationNotifier.titleFor(ev.copy(conversationTitle = " ")))
+        assertEquals("Billing fix needs you", ConversationNotifier.titleFor(ev.copy(conversationTitle = " ")))
     }
 
     @Test
     fun originOfDropsPathAndDefaultPorts() {
-        assertEquals("https://intelligence.example.com", UrlNormalizer.originOf("https://intelligence.example.com/grimm/1"))
+        assertEquals("https://intelligence.example.com", UrlNormalizer.originOf("https://intelligence.example.com/workflow-runs/1"))
         assertEquals("https://intelligence.example.com:8443", UrlNormalizer.originOf("https://intelligence.example.com:8443/"))
         assertEquals("http://localhost:8080", UrlNormalizer.originOf("http://localhost:8080"))
         assertNull(UrlNormalizer.originOf(""))

@@ -47,7 +47,6 @@ func (a *app) withdrawProposal(acct accounts.Account, host string) http.HandlerF
 			workflowError(w, err)
 			return
 		}
-		a.notifyGrimmProposal(r.Context(), r.PathValue("id"))
 		writeJSON(w, map[string]string{"status": "withdrawn"})
 	}
 }
@@ -74,13 +73,12 @@ func (a *app) decideProposal(action string) func(viewer) http.HandlerFunc {
 				workflowError(w, err)
 				return
 			}
-			a.notifyGrimmProposal(r.Context(), r.PathValue("id"))
 			writeJSON(w, decideProposalResponse{Decision: action})
 		}
 	}
 }
 
-// maxBatchApprove is the most proposals one batch approval takes, as many as Grimm attaches at once.
+// maxBatchApprove is the most proposals one batch approval takes.
 const maxBatchApprove = 10
 
 // approveProposalsBatch is POST /api/workflow-proposals/approve-batch {"ids": [...]}: a signed-in
@@ -133,11 +131,7 @@ func (a *app) approveProposalsBatch(v viewer) http.HandlerFunc {
 				continue
 			}
 			err := a.wf.DecideWithSecrets(r.Context(), v.acct.ID, v.acct.Username, id, "approve", "", nil)
-			res := batchApproveResult(id, err)
-			if res.Status == "approved" || res.Status == "conflict" {
-				a.notifyGrimmProposal(r.Context(), id)
-			}
-			results = append(results, res)
+			results = append(results, batchApproveResult(id, err))
 		}
 		writeJSON(w, approveProposalsBatchResponse{Results: results})
 	}

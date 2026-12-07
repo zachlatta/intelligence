@@ -79,7 +79,7 @@ func TestChartLabelsAreLocal(t *testing.T) {
 func TestPagesLoadLocalTimeScript(t *testing.T) {
 	t.Parallel()
 	h, _ := dbServer(t)
-	for _, path := range []string{"/", "/workflows", "/schedules", "/usage", "/resources", "/whats-new", "/account", "/workflow-proposals"} {
+	for _, path := range []string{"/workflows", "/schedules", "/usage", "/resources", "/whats-new", "/account", "/workflow-proposals"} {
 		page := get(t, h, path, nil)
 		if page.Code != 200 || !strings.Contains(page.Body.String(), `<script src="/localtime.js" defer></script>`) {
 			t.Errorf("%s: %d, no localtime.js", path, page.Code)

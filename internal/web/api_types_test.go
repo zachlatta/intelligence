@@ -38,17 +38,8 @@ func TestAPITypesGen(t *testing.T) {
 		"export interface PageLoadReport",
 		"export interface ResolveLoginIncidentRequest",
 		"export interface SavePushSubscriptionRequest",
-		"export interface GrimmCreateSessionRequest",
-		"export interface GrimmCreateSessionResponse",
-		"export interface GrimmUpdateSessionRequest",
-		"export interface GrimmMessageRequest",
-		"export interface GrimmMessageResponse",
-		"export interface GrimmStreamStateEvent",
-		"export interface GrimmStreamThreadEvent",
-		"export interface GrimmThreadDelta",
-		"export interface GrimmWorkerStreamEntriesEvent",
-		"export type GrimmSessionSSEEvent =",
-		"export type GrimmWorkerSSEEvent =",
+		"export interface DevboxesPayload",
+		"export type DevboxesSSEEvent =",
 	} {
 		if !strings.Contains(string(got), want) {
 			t.Errorf("generated types.gen.ts missing %q", want)
@@ -79,31 +70,19 @@ func TestAPITypesGen(t *testing.T) {
 // expected by the browser and existing server tests.
 func TestAPITypesJSONRoundTrip(t *testing.T) {
 	t.Parallel()
-	b, err := json.Marshal(grimmWorktreeDiffResponse{CommandID: "cmd-1", NoWorkspace: false})
+	b, err := json.Marshal(proposeDevboxRequest{})
 	if err != nil {
-		t.Fatalf("marshal grimmWorktreeDiffResponse: %v", err)
+		t.Fatalf("marshal proposeDevboxRequest: %v", err)
 	}
-	if string(b) != `{"commandId":"cmd-1"}` {
-		t.Errorf("grimmWorktreeDiffResponse = %s, want {\"commandId\":\"cmd-1\"}", b)
+	if string(b) != `{}` {
+		t.Errorf("proposeDevboxRequest = %s, want {}", b)
 	}
 
-	b, err = json.Marshal(grimmWorktreeDiffResponse{CommandID: "", NoWorkspace: true})
+	b, err = json.Marshal(approveProposalsBatchResult{ID: "p1", Status: "approved"})
 	if err != nil {
-		t.Fatalf("marshal grimmWorktreeDiffResponse (no workspace): %v", err)
+		t.Fatalf("marshal approveProposalsBatchResult: %v", err)
 	}
-	if string(b) != `{"commandId":"","noWorkspace":true}` {
-		t.Errorf("grimmWorktreeDiffResponse (no workspace) = %s, want {\"commandId\":\"\",\"noWorkspace\":true}", b)
-	}
-
-	b, err = json.Marshal(grimmStreamThreadEvent{
-		Items: []json.RawMessage{json.RawMessage(`{"item_id":"1"}`)},
-		Reset: true,
-		More:  false,
-	})
-	if err != nil {
-		t.Fatalf("marshal grimmStreamThreadEvent: %v", err)
-	}
-	if strings.Contains(string(b), `"deltas"`) {
-		t.Errorf("grimmStreamThreadEvent unexpectedly included empty deltas: %s", b)
+	if string(b) != `{"id":"p1","status":"approved"}` {
+		t.Errorf("approveProposalsBatchResult = %s, want {\"id\":\"p1\",\"status\":\"approved\"}", b)
 	}
 }

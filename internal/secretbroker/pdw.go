@@ -403,11 +403,11 @@ func (b *Broker) pdwPolicy(ctx context.Context, rt root) (pdwPolicy, error) {
 	if err != nil {
 		return pol, err
 	}
-	run, session := rt.Owner.args()
+	run := rt.Owner.args()
 	var asked *string
 	err = b.DB.QueryRow(ctx, `SELECT access FROM secret_requests
-		WHERE run_id IS NOT DISTINCT FROM $1::uuid AND grimm_session_id IS NOT DISTINCT FROM $2::uuid AND name = $3`,
-		run, session, pol.name).Scan(&asked)
+		WHERE run_id = $1::uuid AND name = $2`,
+		run, pol.name).Scan(&asked)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return pol, &DeniedError{Reason: pol.name + " was not requested by this run's workflow or repository"}
 	}
@@ -551,12 +551,8 @@ func (b *Broker) pdwMint(ctx context.Context, rt root, pol pdwPolicy, now time.T
 	if ttl < pdwMinTTL {
 		return nil, ErrUnauthorized
 	}
-	id, workflow, principal := rt.Owner.RunID, pol.workflowID, ""
-	if id == "" {
-		id, workflow = rt.Owner.SessionID, "grimm" // a Grimm session has no workflow to assert
-	} else {
-		principal = "workflow:" + workflow
-	}
+	id, workflow := rt.Owner.RunID, pol.workflowID
+	principal := "workflow:" + workflow
 	req := pdwChildRequest{
 		Name: PDWChildPrefix + id + "-" + strconv.Itoa(rt.Generation), Scope: "agent",
 		TTL: ttl.String(), IdleTimeout: PDWIdle.String(), ParentPrincipal: principal,
@@ -564,7 +560,7 @@ func (b *Broker) pdwMint(ctx context.Context, rt root, pol pdwPolicy, now time.T
 	}
 	child, err := b.PDW.mintChild(ctx, issuer, req)
 	var pe *pdwError
-	if principal != "" && errors.As(err, &pe) && pe.status == http.StatusForbidden {
+	if errors.As(err, &pe) && pe.status == http.StatusForbidden {
 		// The issuer may not assert this workflow: mint a plain agent child, whose proposals PDW reviews.
 		req.ParentPrincipal = ""
 		child, err = b.PDW.mintChild(ctx, issuer, req)
@@ -577,11 +573,8 @@ func (b *Broker) pdwMint(ctx context.Context, rt root, pol pdwPolicy, now time.T
 		expires = now.Add(ttl)
 	}
 	asserted := "no principal (the issuer may not assert workflow:" + workflow + ")"
-	switch {
-	case req.ParentPrincipal != "":
+	if req.ParentPrincipal != "" {
 		asserted = "principal " + req.ParentPrincipal
-	case principal == "":
-		asserted = "no principal (a Grimm session)"
 	}
 	h := &pdwHeld{tokenID: child.ID, clientName: req.Name, token: child.Token, expires: expires, lastUsed: now}
 	err = pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
@@ -614,7 +607,7 @@ func (b *Broker) pdwMint(ctx context.Context, rt root, pol pdwPolicy, now time.T
 // anyway. It returns how many it finished.
 func (b *Broker) sweepPDW(ctx context.Context, now time.Time) (int, error) {
 	rows, err := b.DB.Query(ctx, `SELECT d.id::text, d.account_id, d.upstream_ref, d.expires_at, d.revoked_at >= d.expires_at,
-			rc.id::text, coalesce(rc.run_id::text, ''), coalesce(rc.grimm_session_id::text, ''), rc.host, rc.container_id,
+			rc.id::text, rc.run_id::text, rc.host, rc.container_id,
 			rc.revoke_reason,
 			coalesce((SELECT c.name FROM secret_catalog c WHERE c.account_id = d.account_id AND c.engine = 'pdw'), 'pdw')
 		FROM derived_credentials d
@@ -634,7 +627,7 @@ func (b *Broker) sweepPDW(ctx context.Context, now time.Time) (int, error) {
 	todo, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (child, error) {
 		var c child
 		return c, row.Scan(&c.id, &c.account, &c.ref, &c.expires, &c.expired, &c.root.ID, &c.root.Owner.RunID,
-			&c.root.Owner.SessionID, &c.root.Host, &c.root.ContainerID, &c.reason, &c.name)
+			&c.root.Host, &c.root.ContainerID, &c.reason, &c.name)
 	})
 	if err != nil {
 		return 0, err

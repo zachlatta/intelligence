@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/zachlatta/intelligence/internal/devbox"
-	"github.com/zachlatta/intelligence/internal/grimm"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -46,26 +45,7 @@ var apiTypeRegistry = []tsNamedType{
 	{tsName: "SavePushSubscriptionRequest", goType: reflect.TypeFor[savePushSubscriptionRequest]()},
 	{tsName: "SavePushSubscriptionResponse", goType: reflect.TypeFor[savePushSubscriptionResponse]()},
 
-	// Grimm session & worker APIs
-	{tsName: "GrimmCreateSessionRequest", goType: reflect.TypeFor[grimm.NewSession]()},
-	{tsName: "GrimmCreateSessionResponse", goType: reflect.TypeFor[grimmCreateSessionResponse]()},
-	{tsName: "GrimmUpdateSessionRequest", goType: reflect.TypeFor[grimm.SessionUpdate]()},
-	{tsName: "GrimmWorktreeDiffResponse", goType: reflect.TypeFor[grimmWorktreeDiffResponse]()},
-	{tsName: "GrimmArchiveSessionRequest", goType: reflect.TypeFor[grimmArchiveSessionRequest]()},
-	{tsName: "GrimmArchiveSessionResponse", goType: reflect.TypeFor[grimmArchiveSessionResponse]()},
-	{tsName: "GrimmMessageRequest", goType: reflect.TypeFor[grimmMessageRequest]()},
-	{tsName: "GrimmMessageResponse", goType: reflect.TypeFor[grimmMessageResponse]()},
-	{tsName: "GrimmPresenceRequest", goType: reflect.TypeFor[grimmPresenceRequest]()},
-	{tsName: "GrimmWorkerMessageRequest", goType: reflect.TypeFor[grimmWorkerMessageRequest]()},
-	{tsName: "GrimmMessageTextResponse", goType: reflect.TypeFor[grimmMessageTextResponse]()},
-	{tsName: "GrimmArchiveWorkersResponse", goType: reflect.TypeFor[grimmArchiveWorkersResponse]()},
-	{tsName: "GrimmDirectiveAddRequest", goType: reflect.TypeFor[grimmDirectiveAddRequest]()},
-	{tsName: "GrimmDirectiveAddResponse", goType: reflect.TypeFor[grimmDirectiveAddResponse]()},
-	{tsName: "GrimmReadFileRequest", goType: reflect.TypeFor[grimmReadFileRequest]()},
-	{tsName: "GrimmReadFileResponse", goType: reflect.TypeFor[grimmReadFileResponse]()},
-	{tsName: "GrimmWorkflowRequestEdit", goType: reflect.TypeFor[grimm.WorkflowRequestEdit]()},
-
-	// Workflow proposal & run APIs used by Grimm
+	// Workflow proposal & run APIs
 	{tsName: "WorkflowLaunchSecretSubmission", goType: reflect.TypeFor[workflow.LaunchSecretSubmission]()},
 	{tsName: "WorkflowSecretSubmission", goType: reflect.TypeFor[workflow.SecretSubmission]()},
 	{tsName: "DecideProposalRequest", goType: reflect.TypeFor[decideProposalRequest]()},
@@ -93,46 +73,9 @@ var apiTypeRegistry = []tsNamedType{
 	{tsName: "DevboxView", goType: reflect.TypeFor[devboxView]()},
 	{tsName: "DevboxEventView", goType: reflect.TypeFor[devboxEventView]()},
 	{tsName: "DevboxRunView", goType: reflect.TypeFor[devboxRunView]()},
-
-	// Grimm SSE event payloads
-	{tsName: "GrimmThreadDelta", goType: reflect.TypeFor[grimmThreadDelta]()},
-	{tsName: "GrimmStreamStateEvent", goType: reflect.TypeFor[grimmStreamStateEvent]()},
-	{tsName: "GrimmStreamThreadEvent", goType: reflect.TypeFor[grimmStreamThreadEvent]()},
-	{tsName: "GrimmStreamBusEvent", goType: reflect.TypeFor[grimmStreamBusEvent]()},
-	{tsName: "GrimmStreamActivityEvent", goType: reflect.TypeFor[grimmStreamActivityEvent]()},
-	{tsName: "GrimmStreamWorkflowRunsEvent", goType: reflect.TypeFor[grimmStreamWorkflowRunsEvent]()},
-	{tsName: "GrimmStreamDevboxProposalsEvent", goType: reflect.TypeFor[grimmStreamDevboxProposalsEvent]()},
-	{tsName: "GrimmNowRunningItem", goType: reflect.TypeFor[grimmNowRunningItem]()},
-	{tsName: "GrimmSessionConnection", goType: reflect.TypeFor[grimmSessionConnection]()},
-	{tsName: "GrimmStreamNowEvent", goType: reflect.TypeFor[grimmStreamNowEvent]()},
-	{tsName: "GrimmStreamHostResourcesEvent", goType: reflect.TypeFor[grimmStreamHostResourcesEvent]()},
-	{tsName: "GrimmWorkerStreamEntriesEvent", goType: reflect.TypeFor[grimmWorkerStreamEntriesEvent]()},
 }
 
 var apiSSEStreams = []tsSSEStreamSpec{
-	{
-		unionName: "GrimmSessionSSEEvent",
-		mapName:   "GrimmSessionSSEEventMap",
-		variants: []tsSSEVariant{
-			{eventName: "state", dataType: "GrimmStreamStateEvent"},
-			{eventName: "thread", dataType: "GrimmStreamThreadEvent"},
-			{eventName: "bus", dataType: "GrimmStreamBusEvent"},
-			{eventName: "activity", dataType: "GrimmStreamActivityEvent"},
-			{eventName: "workflow_runs", dataType: "GrimmStreamWorkflowRunsEvent"},
-			{eventName: "devbox_proposals", dataType: "GrimmStreamDevboxProposalsEvent"},
-			{eventName: "hosts", dataType: "GrimmHostsPayload"},
-			{eventName: "host_resources", dataType: "GrimmStreamHostResourcesEvent"},
-			{eventName: "now", dataType: "GrimmStreamNowEvent"},
-		},
-	},
-	{
-		unionName: "GrimmWorkerSSEEvent",
-		mapName:   "GrimmWorkerSSEEventMap",
-		variants: []tsSSEVariant{
-			{eventName: "worker", dataType: "GrimmWorker"},
-			{eventName: "entries", dataType: "GrimmWorkerStreamEntriesEvent"},
-		},
-	},
 	{
 		unionName: "DevboxesSSEEvent",
 		mapName:   "DevboxesSSEEventMap",
@@ -157,20 +100,8 @@ func generateAPITypesTS() ([]byte, error) {
 	}
 
 	var buf bytes.Buffer
-	buf.WriteString("// Code generated from Go structs in internal/web/api_types.go (and internal/grimm, internal/workflow).\n")
+	buf.WriteString("// Code generated from Go structs in internal/web/api_types.go (and internal/workflow).\n")
 	buf.WriteString("// DO NOT EDIT. Regenerate with `make gen-web-types`.\n\n")
-	buf.WriteString("import type {\n")
-	buf.WriteString("  DevboxProposal,\n")
-	buf.WriteString("  GrimmBusMessage,\n")
-	buf.WriteString("  GrimmDirective,\n")
-	buf.WriteString("  GrimmHostsPayload,\n")
-	buf.WriteString("  GrimmLogEntry,\n")
-	buf.WriteString("  GrimmQuotaCandidate,\n")
-	buf.WriteString("  GrimmSession,\n")
-	buf.WriteString("  GrimmThreadItem,\n")
-	buf.WriteString("  GrimmWorker,\n")
-	buf.WriteString("  GrimmWorkflowItem,\n")
-	buf.WriteString("} from \"../grimm/types\";\n")
 
 	for _, entry := range apiTypeRegistry {
 		buf.WriteString("\nexport interface " + entry.tsName + " {\n")

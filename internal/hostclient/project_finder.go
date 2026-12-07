@@ -30,12 +30,7 @@ type ProjectCandidateSnapshot struct {
 // knownRepoComponents maps a normalized repository slug (owner/name) to component names Zach uses
 // when referring to parts of that repository.
 var knownRepoComponents = map[string][]string{
-	"zachlatta/intelligence": {"grimm", "plans", "hosts", "workflows"},
-}
-
-// dictationAliases normalizes common speech-to-text spellings to the canonical component token.
-var dictationAliases = map[string]string{
-	"grim": "grimm",
+	"zachlatta/intelligence": {"plans", "hosts", "workflows"},
 }
 
 // InspectProjectCandidate refreshes origin's default branch tracking ref in dir (without modifying
@@ -195,9 +190,6 @@ func MatchProjectSnapshot(task string, snaps []ProjectCandidateSnapshot) (string
 	tokenSet := make(map[string]bool, len(rawTokens)*2)
 	for _, tok := range rawTokens {
 		tokenSet[tok] = true
-		if canon, ok := dictationAliases[tok]; ok {
-			tokenSet[canon] = true
-		}
 	}
 	lowerTask := strings.ToLower(task)
 
@@ -216,7 +208,7 @@ func MatchProjectSnapshot(task string, snaps []ProjectCandidateSnapshot) (string
 			reasons = append(reasons, "explicit repo "+s.RepoSlug)
 		}
 
-		// Known component names for this repo (e.g. Grimm/Grim, Plans, Hosts, Workflows -> zachlatta/intelligence).
+		// Known component names for this repo (e.g. Plans, Hosts, Workflows -> zachlatta/intelligence).
 		if comps, ok := knownRepoComponents[slug]; ok {
 			for _, comp := range comps {
 				if tokenSet[comp] {
@@ -226,7 +218,7 @@ func MatchProjectSnapshot(task string, snaps []ProjectCandidateSnapshot) (string
 			}
 		}
 
-		// Fresh origin/<default> internal/ package paths (e.g. internal/grimm, internal/plans).
+		// Fresh origin/<default> internal/ package paths (e.g. internal/devbox, internal/plans).
 		for _, p := range s.Paths {
 			if pkg, ok := strings.CutPrefix(p, "internal/"); ok {
 				pkgLower := strings.ToLower(pkg)

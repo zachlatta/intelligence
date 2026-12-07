@@ -48,7 +48,6 @@ func TestSecretBrokerRoleWritesOnlyItsTables(t *testing.T) {
 		`SELECT count(*) FROM secret_grants`,
 		`SELECT count(*) FROM run_credentials`,
 		`SELECT id, account_id, workflow_id, repo, status FROM workflow_runs`,
-		`SELECT id, account_id, repo, status FROM grimm_sessions`,
 		`INSERT INTO secret_events (account_id, kind, secret_name) VALUES (2, 'fetch', 'acme/API_KEY')`,
 		`INSERT INTO secret_requests (account_id, run_id, name, source) VALUES (2, '` + r.run + `', 'acme/API_KEY', 'workflow')`,
 		`INSERT INTO secret_approvals (account_id, catalog_id, run_id, scope) VALUES (2, '` + catalog + `', '` + r.run + `', 'per_use')`,

@@ -1,12 +1,11 @@
-// Package runcreds mints and checks V2 run credentials: the irt_ root a run's (or Grimm
-// session's) container holds, and the igt_ gateway tokens derived from it or scoped to a host.
+// Package runcreds mints and checks V2 run credentials: the irt_ root a run's container holds, and the igt_ gateway tokens derived from it or scoped to a host.
 //
 // Tokens are opaque: 256 random bits, of which only the SHA-256 is stored (run_credentials,
-// derived_credentials). A root is bound to its account, run or session, host, container and
+// derived_credentials). A root is bound to its account, run, host, container and
 // generation, and expires when idle (no heartbeat for its idle timeout) and at a hard expiry (at
 // most 24 hours). Revoking a root revokes everything derived from it, in the database (see the
 // run_credentials_revoke_cascade trigger), which also tells the gateway (NOTIFY
-// run_credential_revoked). A run that ends, or a session that is archived, revokes its roots.
+// run_credential_revoked). A run that ends revokes its roots.
 //
 // Nothing here logs, and no error carries a token.
 package runcreds
@@ -46,28 +45,26 @@ var (
 	ErrExpired         = errors.New("run credential expired")
 	ErrWrongHost       = errors.New("run credential belongs to another host")
 	ErrWrongContainer  = errors.New("run credential belongs to another container")
-	ErrWrongRun        = errors.New("run credential belongs to another run or session")
-	ErrNotFound        = errors.New("no such run or session for this account")
-	ErrNotPlaced       = errors.New("the run or session is not placed on this host")
-	ErrEnded           = errors.New("the run or session has ended")
-	ErrNotContainer    = errors.New("the run or session does not run in a container")
+	ErrWrongRun        = errors.New("run credential belongs to another run")
+	ErrNotFound        = errors.New("no such run for this account")
+	ErrNotPlaced       = errors.New("the run is not placed on this host")
+	ErrEnded           = errors.New("the run has ended")
+	ErrNotContainer    = errors.New("the run does not run in a container")
 	ErrStaleGeneration = errors.New("a newer container generation holds this run's credential")
 	ErrKilled          = errors.New("this container's credential was revoked; start a new generation")
 	ErrBadRequest      = errors.New("bad credential request")
 	ErrGatewayRevoked  = errors.New("the run's gateway access was revoked: no new gateway token")
 )
 
-// Owner is what a root credential belongs to: one workflow run or one Grimm session.
+// Owner is what a root credential belongs to: one workflow run.
 type Owner struct {
-	RunID     string
-	SessionID string
+	RunID string
 }
 
-func (o Owner) valid() bool { return (o.RunID == "") != (o.SessionID == "") }
+func (o Owner) valid() bool { return o.RunID != "" }
 
-// ok is whether o names exactly one well-formed id: a malformed one is no such run, not a cast
-// error.
-func (o Owner) ok() bool { return o.valid() && (isUUID(o.RunID) || isUUID(o.SessionID)) }
+// ok is whether o names a well-formed id: a malformed one is no such run, not a cast error.
+func (o Owner) ok() bool { return isUUID(o.RunID) }
 
 func isUUID(s string) bool {
 	if len(s) != 36 {
@@ -103,7 +100,7 @@ type Credential struct {
 }
 
 // Binding is who presents a root: the host (from its host key), the container (from the socket
-// it came through) and, when the route names one, the run or session.
+// it came through) and, when the route names one, the run.
 type Binding struct {
 	Host        string
 	ContainerID string
@@ -181,7 +178,7 @@ func (s *Store) now() time.Time {
 	return now().UTC().Truncate(time.Microsecond)
 }
 
-// Mint issues a root for the container in r. The run or session must be the account's, placed on
+// Mint issues a root for the container in r. The run must be the account's, placed on
 // r.Host, not ended, and on the container runtime. A newer generation replaces (revokes) the live
 // credential; the same container and generation renews it; anything older, or another container at
 // the same generation, is refused.
@@ -213,15 +210,11 @@ func (s *Store) Mint(ctx context.Context, r MintRequest) (Secret, Credential, er
 		cred Credential
 	)
 	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
-		col, table, owner := "run_id", "workflow_runs", r.Owner.RunID
+		owner := r.Owner.RunID
 		ended := []string{"succeeded", "failed", "canceled"}
-		if r.Owner.SessionID != "" {
-			col, table, owner = "grimm_session_id", "grimm_sessions", r.Owner.SessionID
-			ended = []string{"archived"}
-		}
 		var host, status, runtime string
-		// Locking the run or session serializes mints for it.
-		err := tx.QueryRow(ctx, `SELECT host, status, runtime FROM `+table+` WHERE id = $1::uuid AND account_id = $2 FOR UPDATE`,
+		// Locking the run serializes mints for it.
+		err := tx.QueryRow(ctx, `SELECT host, status, runtime FROM workflow_runs WHERE id = $1::uuid AND account_id = $2 FOR UPDATE`,
 			owner, r.AccountID).Scan(&host, &status, &runtime)
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
@@ -242,7 +235,7 @@ func (s *Store) Mint(ctx context.Context, r MintRequest) (Secret, Credential, er
 			lastLive                          bool
 		)
 		err = tx.QueryRow(ctx, `SELECT id::text, container_id, generation, revoked_at IS NULL, revoke_reason
-			FROM run_credentials WHERE `+col+` = $1 ORDER BY generation DESC, created_at DESC LIMIT 1`, owner).
+			FROM run_credentials WHERE run_id = $1 ORDER BY generation DESC, created_at DESC LIMIT 1`, owner).
 			Scan(&lastID, &lastContainer, &lastGen, &lastLive, &lastReason)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
@@ -257,14 +250,14 @@ func (s *Store) Mint(ctx context.Context, r MintRequest) (Secret, Credential, er
 				// Killed (container exit, manual, anomaly): only a new generation gets a credential.
 				return ErrKilled
 			}
-			// Whatever is live for the run or session goes: a newer generation replaces it, the same
+			// Whatever is live for the run goes: a newer generation replaces it, the same
 			// container renews it.
 			reason := "generation"
 			if r.Generation == lastGen {
 				reason = "ttl"
 			}
 			if _, err := tx.Exec(ctx, `UPDATE run_credentials SET revoked_at = $2, revoke_reason = $3
-				WHERE `+col+` = $1 AND revoked_at IS NULL`, owner, now, reason); err != nil {
+				WHERE run_id = $1 AND revoked_at IS NULL`, owner, now, reason); err != nil {
 				return err
 			}
 		}
@@ -273,11 +266,11 @@ func (s *Store) Mint(ctx context.Context, r MintRequest) (Secret, Credential, er
 		cred = Credential{AccountID: r.AccountID, Owner: r.Owner, Host: r.Host, ContainerID: r.ContainerID,
 			Generation: r.Generation, Scopes: scopes, CreatedAt: now, HardExpiresAt: now.Add(ttl), IdleTimeout: idle}
 		if err := tx.QueryRow(ctx, `INSERT INTO run_credentials
-			(account_id, run_id, grimm_session_id, host, container_id, generation, token_hash, scopes,
+			(account_id, run_id, host, container_id, generation, token_hash, scopes,
 			 created_at, last_used_at, idle_timeout, hard_expires_at)
-			VALUES ($1, nullif($2, '')::uuid, nullif($3, '')::uuid, $4, $5, $6, $7, $8, $9, $9, $10, $11)
+			VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, $8, $9, $10)
 			RETURNING id::text`,
-			r.AccountID, r.Owner.RunID, r.Owner.SessionID, r.Host, r.ContainerID, r.Generation, hash, scopes,
+			r.AccountID, r.Owner.RunID, r.Host, r.ContainerID, r.Generation, hash, scopes,
 			now, idle, cred.HardExpiresAt).Scan(&cred.ID); err != nil {
 			return err
 		}
@@ -301,11 +294,11 @@ func (s *Store) Authenticate(ctx context.Context, tok string, b Binding) (Creden
 		lastUsed           time.Time
 		revoked, suspended bool
 	)
-	err := s.DB.QueryRow(ctx, `SELECT id::text, account_id, coalesce(run_id::text, ''), coalesce(grimm_session_id::text, ''),
+	err := s.DB.QueryRow(ctx, `SELECT id::text, account_id, run_id::text,
 			host, container_id, generation, scopes, created_at, hard_expires_at, idle_timeout,
 			coalesce(last_used_at, created_at), revoked_at IS NOT NULL, suspended_at IS NOT NULL
 		FROM run_credentials WHERE token_hash = $1`, hash).
-		Scan(&c.ID, &c.AccountID, &c.Owner.RunID, &c.Owner.SessionID, &c.Host, &c.ContainerID, &c.Generation, &c.Scopes,
+		Scan(&c.ID, &c.AccountID, &c.Owner.RunID, &c.Host, &c.ContainerID, &c.Generation, &c.Scopes,
 			&c.CreatedAt, &c.HardExpiresAt, &c.IdleTimeout, &lastUsed, &revoked, &suspended)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -316,8 +309,7 @@ func (s *Store) Authenticate(ctx context.Context, tok string, b Binding) (Creden
 		return Credential{}, ErrWrongHost
 	case b.ContainerID == "" || c.ContainerID != b.ContainerID:
 		return Credential{}, ErrWrongContainer
-	case b.Owner.RunID != "" && b.Owner.RunID != c.Owner.RunID,
-		b.Owner.SessionID != "" && b.Owner.SessionID != c.Owner.SessionID:
+	case b.Owner.RunID != "" && b.Owner.RunID != c.Owner.RunID:
 		return Credential{}, ErrWrongRun
 	case revoked:
 		return Credential{}, ErrRevoked

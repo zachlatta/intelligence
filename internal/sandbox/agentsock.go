@@ -18,25 +18,24 @@ import (
 )
 
 const (
-	// AgentSockEnv names the agent socket inside a sandbox. The CLIs (intelligence grimm,
-	// workflow, secret) prefer it over the host key when it is set.
+	// AgentSockEnv names the agent socket inside a sandbox. The CLIs (intelligence workflow,
+	// secret) prefer it over the host key when it is set.
 	AgentSockEnv = "INTELLIGENCE_AGENT_SOCK"
 	// AgentSockPath is where a sandbox's agent socket shows inside its container.
 	AgentSockPath = "/run/intelligence/agent.sock"
-	// SessionHeader names, on a request the agent socket forwards, the Grimm session whose sandbox
-	// it came from. The socket sets it host-side (a caller in the sandbox cannot choose it), and the
-	// server then serves only that session's agents and linked runs.
+	// SessionHeader names, on a request the agent socket forwards, the session whose sandbox it
+	// came from. The socket sets it host-side (a caller in the sandbox cannot choose it).
 	SessionHeader = "X-Intelligence-Sandbox-Session"
 	// agentSockDirName is the directory, in the sandbox's state directory, that holds its socket
 	// and is mounted at the socket's directory in the container.
 	agentSockDirName = "agent"
-	// maxAgentBody caps a forwarded request body (the grimm route takes up to about 1 MiB).
+	// maxAgentBody caps a forwarded request body.
 	maxAgentBody = 8 << 20
 )
 
-// agentRoute is a server route an agent in a sandbox may call through its socket: the grimm agent
-// route, and a run's moves, suggestions, answers and secret fetch.
-var agentRoute = regexp.MustCompile(`^/api/grimm/agent$|^/api/workflow-runs/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/(moves|suggestions|answers|answer-resolution|secrets/fetch)$`)
+// agentRoute is a server route an agent in a sandbox may call through its socket: a run's moves,
+// suggestions, answers and secret fetch.
+var agentRoute = regexp.MustCompile(`^/api/workflow-runs/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/(moves|suggestions|answers|answer-resolution|secrets/fetch)$`)
 
 // agentHeaders are the only request headers the socket passes on.
 var agentHeaders = []string{"Content-Type", "Accept", "X-Paseo-Agent-Id"}
@@ -46,14 +45,13 @@ func AgentRouteAllowed(method, urlPath string) bool {
 	return method == http.MethodPost && path.Clean(urlPath) == urlPath && agentRoute.MatchString(urlPath)
 }
 
-// AgentProxy serves one sandbox's agent socket: it forwards that session's grimm, workflow-run and
-// secret routes to the server with the host key added host-side and the session named in
+// AgentProxy serves one sandbox's agent socket: it forwards the workflow-run and secret routes to the server with the host key added host-side and the session named in
 // SessionHeader, and refuses every other route. The key never enters the sandbox.
 type AgentProxy struct {
 	SessionID string
 	Server    string                 // the server's base URL
 	Key       func() (string, error) // the host key, read when a request comes
-	Client    *http.Client           // default: no timeout (grimm wait holds a request open)
+	Client    *http.Client           // default: no timeout
 }
 
 func agentMessage(w http.ResponseWriter, code int, msg string) {
@@ -64,7 +62,7 @@ func agentMessage(w http.ResponseWriter, code int, msg string) {
 
 func (p *AgentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.RawQuery != "" || r.URL.RawPath != "" || !AgentRouteAllowed(r.Method, r.URL.Path) {
-		agentMessage(w, http.StatusForbidden, fmt.Sprintf("the sandbox agent socket refuses %s %s: it serves only this session's grimm, workflow-run and secret routes", r.Method, r.URL.Path))
+		agentMessage(w, http.StatusForbidden, fmt.Sprintf("the sandbox agent socket refuses %s %s: it serves only workflow-run and secret routes", r.Method, r.URL.Path))
 		return
 	}
 	key, err := p.Key()

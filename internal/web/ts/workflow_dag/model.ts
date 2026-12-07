@@ -1,6 +1,6 @@
 // The workflow graph's model: rows of workflow_graph_nodes and workflow_graph_edges (read through
 // /api/sql) become nodes, edges and a layered left-to-right layout. No DOM here, so it is tested
-// on its own and shared by /workflows and Grimm.
+// on its own.
 
 export type DagState =
   | "running"
@@ -15,14 +15,6 @@ export type DagState =
   | "proposal"
   | "done"
   | "failed";
-
-export interface DagSession {
-  session_id: string;
-  title: string;
-  mode: string;
-  link_status: string;
-  session_status: string;
-}
 
 export interface DagNode {
   key: string; // kind:id
@@ -46,7 +38,6 @@ export interface DagNode {
   error: string;
   createdAt: string;
   updatedAt: string;
-  sessions: DagSession[];
   /** An upstream that has finished (or was decided): drawn small and settled, never polled for. */
   ghost: boolean;
 }
@@ -80,7 +71,7 @@ export function rowsOf(res: SQLResult | null | undefined): Record<string, unknow
   });
 }
 
-export const NODES_SQL = "SELECT kind, id::text AS id, status, state, title, summary, workflow_name, host, repo, step, step_count, step_title, ask_kind, queue_reason, queue_position, current_activity, note, error, created_at, updated_at, grimm_sessions FROM workflow_graph_nodes ORDER BY created_at, id";
+export const NODES_SQL = "SELECT kind, id::text AS id, status, state, title, summary, workflow_name, host, repo, step, step_count, step_title, ask_kind, queue_reason, queue_position, current_activity, note, error, created_at, updated_at FROM workflow_graph_nodes ORDER BY created_at, id";
 export const EDGES_SQL = "SELECT from_kind, from_id::text AS from_id, to_kind, to_id::text AS to_id, condition, state, from_status, from_title, from_workflow_name, from_host FROM workflow_graph_edges ORDER BY to_id, from_id";
 
 const str = (v: unknown): string => (v === null || v === undefined ? "" : String(v));
@@ -92,21 +83,6 @@ const num = (v: unknown, d = 0): number => {
 const LIVE_STATES = new Set<DagState>([
   "running", "starting", "queued", "ask", "signoff", "secret", "stalled", "waiting_dependency", "dependency_blocked", "proposal",
 ]);
-
-function sessionsOf(v: unknown): DagSession[] {
-  let list = v;
-  if (typeof list === "string") {
-    try { list = JSON.parse(list); } catch { list = []; }
-  }
-  if (!Array.isArray(list)) return [];
-  return list.filter((s): s is Record<string, unknown> => !!s && typeof s === "object").map((s) => ({
-    session_id: str(s.session_id),
-    title: str(s.title),
-    mode: str(s.mode),
-    link_status: str(s.link_status),
-    session_status: str(s.session_status),
-  })).filter((s) => s.session_id);
-}
 
 /** ghostState is how a settled upstream reads: done when it succeeded, failed when it did not. */
 function ghostState(kind: string, status: string): DagState {
@@ -146,7 +122,6 @@ export function buildGraph(nodeRows: Record<string, unknown>[], edgeRows: Record
       error: str(r.error),
       createdAt: str(r.created_at),
       updatedAt: str(r.updated_at),
-      sessions: sessionsOf(r.grimm_sessions),
       ghost: false,
     });
   }
@@ -170,7 +145,7 @@ export function buildGraph(nodeRows: Record<string, unknown>[], edgeRows: Record
         workflowName: str(r.from_workflow_name),
         host: str(r.from_host),
         repo: "", step: -1, stepCount: 0, stepTitle: "", askKind: "", queueReason: "", queuePosition: 0,
-        activity: "", note: "", error: "", createdAt: "", updatedAt: "", sessions: [],
+        activity: "", note: "", error: "", createdAt: "", updatedAt: "",
         ghost: true,
       });
     }
@@ -439,19 +414,6 @@ export function edgePath(a: { x: number; y: number; w: number; h: number }, b: {
   // A back or same-column edge loops around beneath.
   const loop = Math.max(a.y + a.h, b.y + b.h) + 28;
   return `M${x1},${y1} C${x1 + 60},${y1} ${x1 + 60},${loop} ${(x1 + x2) / 2},${loop} S${x2 - 60},${y2} ${x2},${y2}`;
-}
-
-/** filterToSessions keeps the groups that hold a node linked to the session, whole. */
-export function filterToSession(g: DagGraph, session: string): DagGraph {
-  const keep = new Set<string>();
-  for (const comp of components(g)) {
-    if (comp.some((k) => g.nodes.get(k)?.sessions.some((s) => s.session_id === session))) for (const k of comp) keep.add(k);
-  }
-  const nodes = new Map([...g.nodes].filter(([k]) => keep.has(k)));
-  const edges = g.edges.filter((e) => keep.has(e.from) && keep.has(e.to));
-  const up = new Map([...g.up].filter(([k]) => keep.has(k)));
-  const down = new Map([...g.down].filter(([k]) => keep.has(k)));
-  return { nodes, edges, up, down };
 }
 
 /** nodeSummary returns the node's human-readable summary, falling back to its title. */

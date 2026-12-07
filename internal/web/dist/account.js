@@ -264,21 +264,6 @@
         refreshMCPTokens().catch(mcpWarning);
       });
     });
-    const grimmNotifyToggle = document.getElementById("grimm-phone-notify");
-    if (grimmNotifyToggle) {
-      const gnOut = document.getElementById("grimm-notify-progress");
-      grimmNotifyToggle.addEventListener("change", () => {
-        grimmNotifyToggle.disabled = true;
-        send("PUT", "/api/account/grimm-notifications", { enabled: grimmNotifyToggle.checked }, gnOut, () => {
-          if (gnOut) {
-            gnOut.className = "progress meta";
-            gnOut.textContent = grimmNotifyToggle.checked ? "Grimm phone notifications enabled." : "Grimm phone notifications paused.";
-          }
-        }).finally(() => {
-          grimmNotifyToggle.disabled = false;
-        });
-      });
-    }
     (() => {
       const panel = document.getElementById("push-panel");
       const vapidKey = panel?.dataset.vapid || "";

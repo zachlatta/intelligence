@@ -39,7 +39,7 @@ func TestWhatsNew(t *testing.T) {
 	}
 
 	// every page's top bar links to it, and loads the script that marks it when something is unseen
-	home := call(t, h, "GET", "/", "", nil)
+	home := call(t, h, "GET", "/workflows", "", nil)
 	if !strings.Contains(home.Body.String(), `href="/whats-new"`) || !strings.Contains(home.Body.String(), `/whatsnew.js`) ||
 		!strings.Contains(home.Body.String(), `<span class="unseen-count" aria-hidden="true" hidden></span>`) {
 		t.Fatalf("home page has no What's New link or script:\n%s", home.Body)

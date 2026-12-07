@@ -498,8 +498,7 @@ var transcriptSHA = regexp.MustCompile(`^[0-9a-f]{64}$`)
 // recordContainerTranscripts keeps, in run_agent_transcripts, the agents' session files a V2 run's
 // host copied out of its container with a checkpoint or the container's removal (runner
 // CopyTranscripts). A file the host reports oddly (another provider, a path out of its transcript
-// directory) is left out. A command of a Grimm session's container, or one with nothing copied,
-// records nothing.
+// directory) is left out. A command with nothing copied records nothing.
 func (e *Engine) recordContainerTranscripts(ctx context.Context, c fleet.Command, res hostclient.CommandResult) error {
 	if c.Status != hostclient.CommandSucceeded || res.RunContainer == nil {
 		return nil

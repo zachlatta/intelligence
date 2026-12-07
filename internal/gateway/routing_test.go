@@ -660,11 +660,11 @@ func TestCoolUntil(t *testing.T) {
 func TestSessionKeys(t *testing.T) {
 	t.Parallel()
 	h := http.Header{}
-	if got := Anthropic(nil).sessionKey(h, "tok-session"); got != "tok-session" {
+	if got := Anthropic(nil).sessionKey(h); got != "" {
 		t.Errorf("no header: %q", got)
 	}
 	h.Set("X-Claude-Code-Session-Id", "claude-s")
-	if got := Anthropic(nil).sessionKey(h, ""); got != "claude-s" {
+	if got := Anthropic(nil).sessionKey(h); got != "claude-s" {
 		t.Errorf("claude: %q", got)
 	}
 	for _, name := range []string{"session-id", "session_id"} {
@@ -673,18 +673,18 @@ func TestSessionKeys(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := OpenAI(nil).sessionKey(r.Header, ""); got != "codex-s" {
+		if got := OpenAI(nil).sessionKey(r.Header); got != "codex-s" {
 			t.Errorf("codex %s: %q", name, got)
 		}
 	}
-	if got := Anthropic(nil).sessionKey(http.Header{"X-Claude-Code-Session-Id": {strings.Repeat("x", 500)}}, ""); len(got) != maxSessionKey {
+	if got := Anthropic(nil).sessionKey(http.Header{"X-Claude-Code-Session-Id": {strings.Repeat("x", 500)}}); len(got) != maxSessionKey {
 		t.Errorf("long session id kept at %d", len(got))
 	}
 	// Postgres text takes only valid UTF-8: a cut never splits a character, and stray bytes go.
-	if got := Anthropic(nil).sessionKey(http.Header{"X-Claude-Code-Session-Id": {"x" + strings.Repeat("é", 150)}}, ""); !utf8.ValidString(got) || len(got) > maxSessionKey {
+	if got := Anthropic(nil).sessionKey(http.Header{"X-Claude-Code-Session-Id": {"x" + strings.Repeat("é", 150)}}); !utf8.ValidString(got) || len(got) > maxSessionKey {
 		t.Errorf("long non-ASCII session id: %d bytes, valid %v", len(got), utf8.ValidString(got))
 	}
-	if got := Anthropic(nil).sessionKey(http.Header{"X-Claude-Code-Session-Id": {"a\xffb"}}, ""); got != "ab" {
+	if got := Anthropic(nil).sessionKey(http.Header{"X-Claude-Code-Session-Id": {"a\xffb"}}); got != "ab" {
 		t.Errorf("invalid UTF-8 session id: %q", got)
 	}
 }

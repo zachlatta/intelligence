@@ -34,8 +34,7 @@ func setup(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	f.exec(`INSERT INTO workflow_versions (workflow_id, account_id, version, definition, created_at) VALUES ($1, 1, 1, '{}', $2)`, f.wf, f.now)
-	f.s = &Scheduler{DB: f.d.Owner, Now: func() time.Time { return f.now }, Logf: t.Logf,
-		LaunchSession: func(context.Context, pgx.Tx, SessionPlacement) error { return nil }}
+	f.s = &Scheduler{DB: f.d.Owner, Now: func() time.Time { return f.now }, Logf: t.Logf}
 	return f
 }
 
@@ -491,11 +490,9 @@ func TestTheReadOnlyRoleReadsOnlyItsAccountsPlacements(t *testing.T) {
 	f.host("h", hostSpec{})
 	f.host("theirs", hostSpec{account: 2})
 	f.enqueue("mine", Request{CPUs: 1, Mem: gib}, time.Minute)
-	f.enqueueSession(Request{CPUs: 1, Mem: gib}, time.Minute)
 	f.pass()
 	mine, other := dbtest.Reader(t, f.d, "h"), dbtest.Reader(t, f.d, "theirs")
-	for _, q := range []string{`SELECT count(*) FROM run_placements`, `SELECT count(*) FROM scheduler_decisions WHERE run_id IS NOT NULL`,
-		`SELECT count(*) FROM grimm_session_placements`, `SELECT count(*) FROM scheduler_decisions WHERE session_id IS NOT NULL`} {
+	for _, q := range []string{`SELECT count(*) FROM run_placements`, `SELECT count(*) FROM scheduler_decisions WHERE run_id IS NOT NULL`} {
 		for _, c := range []struct {
 			name string
 			r    interface {

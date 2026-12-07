@@ -136,7 +136,7 @@ func (d *DBLandLeases) Holds(ctx context.Context, account int64, run, repo strin
 		now = d.Now()
 	}
 	if run == "" {
-		return false, nil // a Grimm session or a host-scoped token never lands
+		return false, nil // a host-scoped token never lands
 	}
 	var held bool
 	err := d.DB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM repo_land_leases

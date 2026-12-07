@@ -36,8 +36,7 @@ import java.util.concurrent.Executors
  * - Bridges WebChromeClient.onPermissionRequest(RESOURCE_AUDIO_CAPTURE) to Android RECORD_AUDIO permission
  * - Keeps same-origin navigation inside the WebView and wakes NotificationStreamService once signed in
  * - Opens the system picker for <input type="file"> (photos and files, single or multiple)
- * - Saves <a download> links: same-origin URLs through DownloadManager, blob: URLs (the Grimm
- *   file viewer) by reading them in the page and writing them to Downloads
+ * - Saves <a download> links: same-origin URLs through DownloadManager, blob: URLs by reading them in the page and writing them to Downloads
  *
  * Construct it in onCreate: it registers an activity result launcher, which must happen before
  * the activity is STARTED.

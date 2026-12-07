@@ -70,7 +70,7 @@ func post(t *testing.T, c *http.Client, path string, header map[string]string) (
 	return resp.StatusCode, string(b)
 }
 
-// The agent socket forwards a session's grimm, workflow-run and secret routes to the server with
+// The agent socket forwards a session's workflow-run and secret routes to the server with
 // the host key added host-side and the session named, and refuses every other route without
 // reaching the server.
 func TestAgentProxyForwardsOnlyTheSessionsRoutes(t *testing.T) {
@@ -86,7 +86,6 @@ func TestAgentProxyForwardsOnlyTheSessionsRoutes(t *testing.T) {
 	run := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 
 	for _, path := range []string{
-		"/api/grimm/agent",
 		"/api/workflow-runs/" + run + "/secrets/fetch",
 		"/api/workflow-runs/" + run + "/moves",
 		"/api/workflow-runs/" + run + "/suggestions",
@@ -136,8 +135,7 @@ func TestAgentProxyForwardsOnlyTheSessionsRoutes(t *testing.T) {
 		{http.MethodPost, "/api/workflow-runs/not-a-uuid/moves"},
 		{http.MethodPost, "/api/workflow-runs/" + run + "/../../hosts/x/secrets/fetch"},
 		{http.MethodPost, "/api/workflow-runs/" + run + "%2fsecrets/fetch"},
-		{http.MethodPost, "/api/grimm/sessions/" + run + "/run-links/1/approve"},
-		{http.MethodGet, "/api/grimm/agent"},
+		{http.MethodGet, "/api/workflow-runs/" + run + "/moves"},
 		{http.MethodPost, "/api/sql"},
 		{http.MethodPost, "/"},
 	} {
@@ -162,7 +160,7 @@ func TestAgentProxyForwardsOnlyTheSessionsRoutes(t *testing.T) {
 
 	// no key, no forwarding
 	p.Key = func() (string, error) { return "", errors.New("no key") }
-	req, _ := http.NewRequest(http.MethodPost, h.URL+"/api/grimm/agent", strings.NewReader(`{}`))
+	req, _ := http.NewRequest(http.MethodPost, h.URL+"/api/workflow-runs/"+run+"/moves", strings.NewReader(`{}`))
 	resp, err := c.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -285,8 +283,8 @@ func TestCreateWithAgentSockHidesTheHostKey(t *testing.T) {
 
 	// the socket is served host-side and adds the key and the session
 	c := unixClient(filepath.Join(sockDir, "agent.sock"))
-	if code, body := post(t, c, "/api/grimm/agent", map[string]string{"X-Paseo-Agent-Id": "mgr"}); code != http.StatusOK {
-		t.Fatalf("grimm via socket = %d %s", code, body)
+	if code, body := post(t, c, "/api/workflow-runs/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/moves", map[string]string{"X-Paseo-Agent-Id": "mgr"}); code != http.StatusOK {
+		t.Fatalf("a run route via socket = %d %s", code, body)
 	}
 	got, _ := s.last()
 	if got.Header.Get("Authorization") != "Bearer host-secret-key" || got.Header.Get(SessionHeader) != sid {
@@ -303,7 +301,7 @@ func TestCreateWithAgentSockHidesTheHostKey(t *testing.T) {
 	if err := m2.ServeAgentSockets(); err != nil {
 		t.Fatal(err)
 	}
-	if code, body := post(t, c, "/api/grimm/agent", nil); code != http.StatusOK {
+	if code, body := post(t, c, "/api/workflow-runs/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/moves", nil); code != http.StatusOK {
 		t.Fatalf("after restart = %d %s", code, body)
 	}
 	if err := m2.Remove(context.Background(), RemoveOpts{SessionID: sid}); err != nil {

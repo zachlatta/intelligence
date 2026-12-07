@@ -27,14 +27,14 @@ func publishTestImage(t *testing.T, d dbtest.DB, digest string) string {
 }
 
 // A host mints a run credential only for a container started from a published runtime image
-// (runtime_images): an unpublished, malformed or missing image_digest is refused (403), for runs
-// and Grimm sessions alike, before any credential exists.
+// (runtime_images): an unpublished, malformed or missing image_digest is refused (403) before any
+// credential exists.
 func TestMintRunCredentialRequiresAPublishedImage(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
 	acct := h.(*testServer).fixture.acct
 	key := keyOf(t, h, "host-a")
-	var wf, run, session string
+	var wf, run string
 	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflows (account_id, name, version, created_at, updated_at) VALUES ($1, 'task', 1, now(), now()) RETURNING id::text`, acct.ID).Scan(&wf); err != nil {
 		t.Fatal(err)
 	}
@@ -45,13 +45,10 @@ func TestMintRunCredentialRequiresAPublishedImage(t *testing.T) {
 		VALUES ($1, $2, 1, 'host-a', 'Run', 'in', 'running', now(), now(), 'container') RETURNING id::text`, acct.ID, wf).Scan(&run); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO grimm_sessions (account_id, host, repo, branch, runtime) VALUES ($1, 'host-a', '/srv/repo', 'grimm-1', 'container') RETURNING id::text`, acct.ID).Scan(&session); err != nil {
-		t.Fatal(err)
-	}
 	publishTestImage(t, d, testImageDigest)
 	hdr := map[string]string{"Authorization": "Bearer " + key}
 	unpublished := "sha256:" + strings.Repeat("2", 64)
-	for _, path := range []string{"/api/v2/runs/" + run + "/credentials", "/api/v2/grimm/sessions/" + session + "/credentials"} {
+	for _, path := range []string{"/api/v2/runs/" + run + "/credentials"} {
 		for _, body := range []string{
 			`{"container_id":"c1","generation":0}`,
 			`{"container_id":"c1","generation":0,"image_digest":""}`,
@@ -68,7 +65,7 @@ func TestMintRunCredentialRequiresAPublishedImage(t *testing.T) {
 			t.Fatalf("%d credentials minted for refused images (%v)", n, err)
 		}
 	}
-	for _, path := range []string{"/api/v2/runs/" + run + "/credentials", "/api/v2/grimm/sessions/" + session + "/credentials"} {
+	for _, path := range []string{"/api/v2/runs/" + run + "/credentials"} {
 		rec := call(t, anon(h), http.MethodPost, path, `{"container_id":"c1","generation":0,"image_digest":"`+testImageDigest+`"}`, hdr)
 		if rec.Code != http.StatusCreated {
 			t.Fatalf("POST %s with a published image: %d %s", path, rec.Code, rec.Body)

@@ -350,7 +350,7 @@ document.getElementById("discussion")?.addEventListener("click", async (event) =
   });
 })();
 
-// A prefill (Grimm's or an MCP client's suggestion): Apply edits writes the edited fields to the
+// A prefill (an MCP client's suggestion): Apply edits writes the edited fields to the
 // pending run proposal, Dismiss drops it. Neither approves anything.
 async function errorText(res: Response): Promise<string> {
   const body = await res.text();

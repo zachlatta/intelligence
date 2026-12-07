@@ -2,7 +2,6 @@ package devbox_test
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -62,21 +61,13 @@ func TestDetectorDoesNotProposeBelowThreshold(t *testing.T) {
 	}
 }
 
-func TestDetectorProposesOnTwoRunsFiveMinAndPostsToGrimm(t *testing.T) {
+func TestDetectorProposesOnTwoRunsFiveMinAndPushes(t *testing.T) {
 	t.Parallel()
 	f := setup(t)
 	now := t0
 	fake := devbox.NewFakeProvider("hetzner_auction")
 	push := &fakePush{}
 	_, det := newTestDetector(f, fake, push, &now)
-
-	// Create an active Grimm session so Detector attaches the proposal inline.
-	var sessID string
-	if err := f.d.Owner.QueryRow(context.Background(), `INSERT INTO grimm_sessions
-		(account_id, host, repo, title, branch, created_at)
-		VALUES ($1, 'seed-host', '/srv/repos/app', 'main', 'grimm-main', $2) RETURNING id`, f.accountID, now).Scan(&sessID); err != nil {
-		t.Fatalf("insert grimm_session: %v", err)
-	}
 
 	r1 := f.insertRun("seed-host", "queued", now.Add(-6*time.Minute))
 	r2 := f.insertRun("seed-host", "queued", now.Add(-5*time.Minute))
@@ -98,9 +89,6 @@ func TestDetectorProposesOnTwoRunsFiveMinAndPostsToGrimm(t *testing.T) {
 	if p.IdleTimeoutMin != 60 || p.HardLifetimeMin != 480 || p.SpendCapUSD != 2.50 {
 		t.Errorf("defaults = idle %dm hard %dm cap $%.2f, want 60m / 480m / $2.50", p.IdleTimeoutMin, p.HardLifetimeMin, p.SpendCapUSD)
 	}
-	if p.SessionID != sessID {
-		t.Errorf("session_id = %q, want %q", p.SessionID, sessID)
-	}
 	if len(p.QueuedRunIDs) != 2 || p.QueuedRunIDs[0] != r1 || p.QueuedRunIDs[1] != r2 {
 		t.Errorf("queued_run_ids = %v, want [%s %s]", p.QueuedRunIDs, r1, r2)
 	}
@@ -108,28 +96,13 @@ func TestDetectorProposesOnTwoRunsFiveMinAndPostsToGrimm(t *testing.T) {
 		t.Errorf("trigger_reason = %q, want mention of 2 runs queued", p.TriggerReason)
 	}
 
-	// Verify inline Grimm thread message was posted.
-	var kind string
-	var dataRaw []byte
-	if err := f.d.Owner.QueryRow(context.Background(), `SELECT kind, data FROM grimm_messages
-		WHERE session_id = $1 AND kind = 'devbox_proposal'`, sessID).Scan(&kind, &dataRaw); err != nil {
-		t.Fatalf("query grimm_messages: %v", err)
-	}
-	var data map[string]any
-	if err := json.Unmarshal(dataRaw, &data); err != nil {
-		t.Fatalf("unmarshal data: %v", err)
-	}
-	if data["proposalId"] != p.ID {
-		t.Errorf("grimm message proposalId = %v, want %s", data["proposalId"], p.ID)
-	}
-
 	// Verify Web Push was sent.
 	pushes := push.records()
 	if len(pushes) != 1 || pushes[0].AccountID != f.accountID {
 		t.Fatalf("pushes = %+v, want 1 for account %d", pushes, f.accountID)
 	}
-	if !strings.Contains(pushes[0].Msg.URL, sessID) {
-		t.Errorf("push URL = %q, want session %s", pushes[0].Msg.URL, sessID)
+	if pushes[0].Msg.URL != "/hosts#devboxes" {
+		t.Errorf("push URL = %q, want /hosts#devboxes", pushes[0].Msg.URL)
 	}
 
 	// Second Detect while proposal is still pending must not create a duplicate.

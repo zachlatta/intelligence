@@ -37,7 +37,7 @@ class NotificationActionsTest {
         assertNotNull(ev)
         assertTrue(ev!!.actions.isEmpty())
         // An event without actions (every older one) has none.
-        val plain = SseParser.parseNotificationEvent("""{"conversationId":"grimm-a","url":"/grimm/a"}""")
+        val plain = SseParser.parseNotificationEvent("""{"conversationId":"workflow-a","url":"/workflow-runs/a"}""")
         assertTrue(plain!!.actions.isEmpty())
     }
 

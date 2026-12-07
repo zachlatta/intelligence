@@ -3,13 +3,15 @@ package db_test
 import (
 	"strings"
 	"testing"
-	"unicode/utf8"
 
 	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 )
 
-func TestWorkflowRunSummariesMigrationAndViews(t *testing.T) {
+// The workflow views show a run's readable summary (task_summary) ahead of its raw title. (The
+// migration that added them also backfilled task_summary once; it is not re-run here, since it
+// rebuilt views of relations a later migration dropped.)
+func TestWorkflowRunSummaryViews(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
 	_, ann, _ := twoAccounts(t, d)
@@ -68,37 +70,10 @@ func TestWorkflowRunSummariesMigrationAndViews(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Link run1 to a Grimm session so grimm_workflow_run_status is exercised.
-	var sessID string
-	if err := d.Owner.QueryRow(ctx, `INSERT INTO grimm_sessions(account_id, title, host, repo, branch, status, created_at)
-		VALUES(1, 'Summary test session', 'ann-host', '/w/app', 'grimm/summary-test', 'active', now()) RETURNING id::text`).Scan(&sessID); err != nil {
+	// run1's readable summary, as the backfill set it from its proposal.
+	got1 := "Add readable summaries across workflows and DAG map cards " + strings.Repeat("x", 200) + "…"
+	if _, err := d.Owner.Exec(ctx, `UPDATE workflow_runs SET task_summary = $2 WHERE id = $1`, run1, got1); err != nil {
 		t.Fatal(err)
-	}
-	if _, err := d.Owner.Exec(ctx, `INSERT INTO grimm_workflow_runs(account_id, session_id, proposal_id, run_id, requested_by, created_at)
-		VALUES(1, $1, $2, $3, 'grimm', now())`, sessID, prop1, run1); err != nil {
-		t.Fatal(err)
-	}
-
-	// Re-run our migration to verify the backfill runs cleanly and idempotently.
-	if _, err := d.Owner.Exec(ctx, `DELETE FROM schema_migrations WHERE version = '20261202T0226_workflow_run_summaries'`); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Migrate(ctx, d.Owner); err != nil {
-		t.Fatal(err)
-	}
-
-	var got1, got2 string
-	if err := ann.QueryRow(ctx, `SELECT task_summary FROM workflow_runs WHERE id = $1`, run1).Scan(&got1); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasPrefix(got1, "Add readable summaries across workflows and DAG map cards") || utf8.RuneCountInString(got1) != 280 || !strings.HasSuffix(got1, "…") {
-		t.Fatalf("backfilled run1 task_summary = %q (len %d), want normalized 280-rune summary ending with ellipsis", got1, utf8.RuneCountInString(got1))
-	}
-	if err := ann.QueryRow(ctx, `SELECT task_summary FROM workflow_runs WHERE id = $1`, run2).Scan(&got2); err != nil {
-		t.Fatal(err)
-	}
-	if got2 != "Keep existing summary" {
-		t.Fatalf("run2 task_summary = %q, want existing summary preserved", got2)
 	}
 
 	// Verify all updated views expose the readable summary ahead of raw title.
@@ -130,14 +105,6 @@ func TestWorkflowRunSummariesMigrationAndViews(t *testing.T) {
 	}
 	if depPropTitle != got1 {
 		t.Fatalf("workflow_proposal_dependency_status.target_title = %q, want %q", depPropTitle, got1)
-	}
-
-	var grimmSummary, grimmRunTitle string
-	if err := ann.QueryRow(ctx, `SELECT summary, run_title FROM grimm_workflow_run_status WHERE run_id = $1`, run1).Scan(&grimmSummary, &grimmRunTitle); err != nil {
-		t.Fatal(err)
-	}
-	if grimmSummary != got1 || grimmRunTitle != got1 {
-		t.Fatalf("grimm_workflow_run_status = (%q, %q), want (%q, %q)", grimmSummary, grimmRunTitle, got1, got1)
 	}
 
 	if err := db.CheckContract(ctx, d.Owner, d.Readonly); err != nil {

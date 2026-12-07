@@ -58,7 +58,7 @@ type FleetPrivate struct {
 
 // RecentID names a run, proposal or session by its full id; the hooks refuse any 8-digit prefix.
 type RecentID struct {
-	Kind string `json:"kind"` // run, proposal or session
+	Kind string `json:"kind"` // run or proposal
 	ID   string `json:"id"`
 }
 

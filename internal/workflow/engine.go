@@ -576,10 +576,9 @@ func (e *Engine) event(ctx context.Context, tx pgx.Tx, r run, kind string, step,
 // eventID is event, returning the new event's id (an ask's secret requests point at it).
 func (e *Engine) eventID(ctx context.Context, tx pgx.Tx, r run, kind string, step, to *int, text string) (int64, error) {
 	actor := apiActorFrom(ctx)
-	grimmActor := grimmActorFrom(ctx)
 	var id int64
-	if err := tx.QueryRow(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, to_step, text, api_key_id, grimm_session_id, mcp_token_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`, r.ID, r.Account, e.Now(), kind, step, to, text, nullUUID(actor.KeyID), nullUUID(grimmActor.SessionID), nullUUID(mcpActorFrom(ctx).TokenID)).Scan(&id); err != nil {
+	if err := tx.QueryRow(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, to_step, text, api_key_id, mcp_token_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`, r.ID, r.Account, e.Now(), kind, step, to, text, nullUUID(actor.KeyID), nullUUID(mcpActorFrom(ctx).TokenID)).Scan(&id); err != nil {
 		return 0, err
 	}
 	if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(r.ID)); err != nil {
@@ -1418,18 +1417,6 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 		if r.Host != host {
 			return ErrNotFound
 		}
-		if callerAgent := callerAgentIDFrom(ctx); callerAgent != "" {
-			switch m.Move {
-			case "next", "back", "skip", "done", "fail", "steer", "review", "land":
-				var isGrimm bool
-				if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM grimm_agents WHERE host = $1 AND agent_id = $2)`, host, callerAgent).Scan(&isGrimm); err != nil {
-					return err
-				}
-				if isGrimm {
-					return forbidden("Grimm agents cannot move workflow runs directly (%s); use intelligence grimm ctl workflow input or reply instead", m.Move)
-				}
-			}
-		}
 		if r.Status == Stalled {
 			// Move validation below shares this transaction: an invalid move rolls
 			// back both the recovery event and the state change.
@@ -1457,7 +1444,6 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 				p := askPush(r.Account, r.ID, label, m.Note)
 				p.msg.SuppressAndroidBrowserIfSSE = e.recordRunNotification(ctx, tx, r.Account, r.ID, "workflow_ask", label, p.msg)
 				if e.Push != nil {
-					p.excludeSubs = grimmPhonePushSubs(ctx, tx, r.ID)
 					addPush(ctx, p)
 				}
 			}
@@ -2122,9 +2108,6 @@ func (e *Engine) replyTx(ctx context.Context, tx pgx.Tx, account int64, runID, t
 // (a secret reply keeps its summary, not the orchestrator's fetch instructions).
 func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64, runID, text, recorded string, fromBrowser, approve bool) error {
 	actor := apiActorFrom(ctx)
-	if grimmActorFrom(ctx).SessionID != "" {
-		return forbidden("Grimm cannot send answers to workflow asks directly; use prefill to draft a suggestion for the human to review and send in the browser")
-	}
 	if approve && (!fromBrowser || actor.KeyID != "") {
 		return forbidden("explicit sign-off approval requires an authenticated human browser session in Intelligence")
 	}
@@ -2490,12 +2473,8 @@ func (e *Engine) addInputLocked(ctx context.Context, tx pgx.Tx, account int64, r
 		return err
 	}
 	actor := apiActorFrom(ctx)
-	grimmActor := grimmActorFrom(ctx)
 	if actor.KeyID != "" && stepRequiresHumanSignoff(r) {
 		return forbidden("API-key steering input is refused during human sign-off; reply in Intelligence")
-	}
-	if grimmActor.SessionID != "" && stepRequiresHumanSignoff(r) {
-		return forbidden("Grimm steering input is refused during human sign-off; the human must respond in Intelligence")
 	}
 	mcpActor := mcpActorFrom(ctx)
 	if mcpActor.TokenID != "" {
@@ -2516,19 +2495,16 @@ func (e *Engine) addInputLocked(ctx context.Context, tx pgx.Tx, account int64, r
 	if (r.Status != Running && r.Status != Stalled) || r.Orchestrator == "" {
 		return e.recordQueuedInput(ctx, tx, r, text)
 	}
-	prompt := formatInputPrompt(grimmActor.SessionID, actor.KeyName, mcpActor.TokenID, text)
+	prompt := formatInputPrompt(actor.KeyName, mcpActor.TokenID, text)
 	return e.sendInput(ctx, tx, r, "input", text, prompt, nil)
 }
 
 // sendInput records the new input and any redeliveries with their shared command.
 func (e *Engine) sendInput(ctx context.Context, tx pgx.Tx, r run, kind, eventText, prompt string, continuation *string) error {
 	actor := apiActorFrom(ctx)
-	grimmActor := grimmActorFrom(ctx)
 	why := "Resumed: new input arrived for the existing orchestrator."
 	if mcp := mcpActorFrom(ctx); mcp.TokenID != "" {
-		why = fmt.Sprintf("Resumed: new input from MCP token %s arrived for the existing orchestrator.", shortGrimmSession(mcp.TokenID))
-	} else if grimmActor.SessionID != "" {
-		why = fmt.Sprintf("Resumed: new input from Grimm (session %s) arrived for the existing orchestrator.", shortGrimmSession(grimmActor.SessionID))
+		why = fmt.Sprintf("Resumed: new input from MCP token %s arrived for the existing orchestrator.", shortRef(mcp.TokenID))
 	} else if actor.KeyID != "" {
 		why = fmt.Sprintf("Resumed: new input from API key %q arrived for the existing orchestrator.", actor.KeyName)
 	}
@@ -2594,7 +2570,7 @@ func hasHumanSignoffApproval(ctx context.Context, tx pgx.Tx, runID string, step 
 	}
 	var approved bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflow_run_events
-		WHERE run_id = $1 AND kind = 'signoff_approved' AND step = $2 AND api_key_id IS NULL AND grimm_session_id IS NULL AND mcp_token_id IS NULL AND id > $3)`,
+		WHERE run_id = $1 AND kind = 'signoff_approved' AND step = $2 AND api_key_id IS NULL AND mcp_token_id IS NULL AND id > $3)`,
 		runID, step, askID).Scan(&approved); err != nil {
 		return false, err
 	}
@@ -2643,13 +2619,7 @@ func (e *Engine) CancelWithReason(ctx context.Context, account int64, runID, rea
 			return err
 		}
 		cancelText := reason
-		if grimmActor := grimmActorFrom(ctx); grimmActor.SessionID != "" {
-			if reason != "" {
-				cancelText = fmt.Sprintf("Canceled via Grimm (session %s): %s", shortGrimmSession(grimmActor.SessionID), reason)
-			} else {
-				cancelText = fmt.Sprintf("Canceled via Grimm (session %s)", shortGrimmSession(grimmActor.SessionID))
-			}
-		} else if actor := apiActorFrom(ctx); actor.KeyID != "" {
+		if actor := apiActorFrom(ctx); actor.KeyID != "" {
 			cancelText = fmt.Sprintf("Canceled by API key %q", actor.KeyName)
 		}
 		if err := e.event(ctx, tx, r, "cancel", nil, nil, cancelText); err != nil {

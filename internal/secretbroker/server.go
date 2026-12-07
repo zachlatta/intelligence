@@ -282,7 +282,7 @@ type errorJSON struct {
 // Handler is the broker's API. Only the server and the gateway reach it, over the socket:
 //
 //	GET  /healthz
-//	POST /v1/evaluate {account_id, owner: {run_id | grimm_session_id}, requested: [{name, delivery, source, why}]}
+//	POST /v1/evaluate {account_id, owner: {run_id}, requested: [{name, delivery, source, why}]}
 //	POST /v1/fetch    FetchRequest → a lease (exec_env, tmpfs_file)
 //	POST /v1/proxy    ProxyRequest → a proxy lease, with its rule, for the gateway
 //	POST /v1/github/credential GitHubCredentialRequest → a read token, for a container (agent.sock)

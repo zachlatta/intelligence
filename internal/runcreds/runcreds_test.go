@@ -37,13 +37,13 @@ func (c *clock) add(d time.Duration) {
 }
 
 type fixture struct {
-	d       dbtest.DB
-	s       *Store
-	clk     *clock
-	run     string // account 1's container run on host-a
-	v1Run   string // account 1's paseo run on host-a
-	session string // account 1's container Grimm session on host-a
-	other   string // account 2's container run on host-a
+	d     dbtest.DB
+	s     *Store
+	clk   *clock
+	run   string // account 1's container run on host-a
+	v1Run string // account 1's paseo run on host-a
+	run2  string // account 1's second container run on host-a
+	other string // account 2's container run on host-a
 }
 
 func setup(t *testing.T) fixture {
@@ -77,7 +77,7 @@ func setup(t *testing.T) fixture {
 	f.run = run(1, "container")
 	f.v1Run = run(1, "paseo")
 	f.other = run(2, "container")
-	exec(`INSERT INTO grimm_sessions (account_id, host, repo, branch, runtime) VALUES (1, 'host-a', '/srv/repo', 'grimm-1', 'container') RETURNING id::text`, &f.session)
+	f.run2 = run(1, "container")
 	return f
 }
 
@@ -190,7 +190,7 @@ func TestWrongHostContainerOrRunIsRefused(t *testing.T) {
 		{"no host", Binding{ContainerID: "c1"}, ErrWrongHost},
 		{"other container", Binding{Host: "host-a", ContainerID: "c2"}, ErrWrongContainer},
 		{"other run", Binding{Host: "host-a", ContainerID: "c1", Owner: Owner{RunID: f.v1Run}}, ErrWrongRun},
-		{"a session", Binding{Host: "host-a", ContainerID: "c1", Owner: Owner{SessionID: f.session}}, ErrWrongRun},
+		{"another container run", Binding{Host: "host-a", ContainerID: "c1", Owner: Owner{RunID: f.run2}}, ErrWrongRun},
 		{"its run", Binding{Host: "host-a", ContainerID: "c1", Owner: Owner{RunID: f.run}}, nil},
 	} {
 		if _, err := f.s.Authenticate(ctx, raw, tc.b); !errors.Is(err, tc.want) {
@@ -222,7 +222,7 @@ func TestMintRefusals(t *testing.T) {
 		{"unknown run", func(r *MintRequest) { r.Owner.RunID = "00000000-0000-0000-0000-000000000000" }, ErrNotFound},
 		{"malformed run id", func(r *MintRequest) { r.Owner.RunID = "not-a-uuid" }, ErrNotFound},
 		{"V1 paseo run", func(r *MintRequest) { r.Owner.RunID = f.v1Run }, ErrNotContainer},
-		{"run and session", func(r *MintRequest) { r.Owner.SessionID = f.session }, ErrBadRequest},
+		{"no run", func(r *MintRequest) { r.Owner.RunID = "" }, ErrBadRequest},
 		{"no container", func(r *MintRequest) { r.ContainerID = "" }, ErrBadRequest},
 		{"negative generation", func(r *MintRequest) { r.Generation = -1 }, ErrBadRequest},
 		{"odd scope", func(r *MintRequest) { r.Scopes = []string{"a b"} }, ErrBadRequest},
@@ -397,30 +397,6 @@ func TestRunEndCascades(t *testing.T) {
 	}
 }
 
-func TestSessionCredentials(t *testing.T) {
-	t.Parallel()
-	f := setup(t)
-	owner := Owner{SessionID: f.session}
-	tok, c := f.mint(t, owner, "s1", 0)
-	if _, err := f.s.Authenticate(ctx, tok.Reveal(), Binding{Host: "host-a", ContainerID: "s1", Owner: owner}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.s.Authenticate(ctx, tok.Reveal(), Binding{Host: "host-a", ContainerID: "s1", Owner: Owner{RunID: f.run}}); !errors.Is(err, ErrWrongRun) {
-		t.Errorf("as a run: %v", err)
-	}
-	// A run and a session each hold their own live credential.
-	f.mint(t, Owner{RunID: f.run}, "c1", 0)
-	if _, err := f.d.Owner.Exec(ctx, `UPDATE grimm_sessions SET status = 'archived', archived_at = now() WHERE id = $1`, f.session); err != nil {
-		t.Fatal(err)
-	}
-	if got := f.reason(t, c.ID); got != "session_ended" {
-		t.Errorf("reason %q", got)
-	}
-	if _, _, err := f.s.Mint(ctx, MintRequest{AccountID: 1, Host: "host-a", Owner: owner, ContainerID: "s1", Generation: 1}); !errors.Is(err, ErrEnded) {
-		t.Errorf("archived session: %v", err)
-	}
-}
-
 func TestHostScopedGateway(t *testing.T) {
 	t.Parallel()
 	f := setup(t)
@@ -562,15 +538,15 @@ func TestRunSweepsExpiredRootsUnused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sessTok, hard, err := f.s.Mint(ctx, MintRequest{AccountID: 1, Host: "host-a", Owner: Owner{SessionID: f.session},
+	hardTok, hard, err := f.s.Mint(ctx, MintRequest{AccountID: 1, Host: "host-a", Owner: Owner{RunID: f.run2},
 		ContainerID: "s1", HardTTL: 40 * time.Minute, IdleTimeout: 40 * time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The session's root is heartbeated (never idle) but passes its hard expiry; the run's root
-	// gets no heartbeat and idles out.
+	// The second run's root is heartbeated (never idle) but passes its hard expiry; the first
+	// run's root gets no heartbeat and idles out.
 	f.clk.add(25 * time.Minute)
-	if _, err := f.s.Heartbeat(ctx, sessTok.Reveal(), Binding{Host: "host-a", ContainerID: "s1"}); err != nil {
+	if _, err := f.s.Heartbeat(ctx, hardTok.Reveal(), Binding{Host: "host-a", ContainerID: "s1"}); err != nil {
 		t.Fatal(err)
 	}
 	f.clk.add(20 * time.Minute)

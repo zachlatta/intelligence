@@ -11,14 +11,14 @@ import (
 )
 
 // Zach's pre-approval. A run's input can carry a standing instruction from him not to ask unless
-// truly blocked (Grimm relays one as an input event: “Zach pre-approves landing and deploying this
+// truly blocked (an input event such as: “Zach pre-approves landing and deploying this
 // task as briefed. Ask Zach only if you're absolutely blocked: ...”). A run on 2026-12-03
 // had two such inputs and still asked three times whether to do what it recommended; about 8 h 26
 // min of its 21 h went to waiting for his yes. So an ask on such a run must name what blocks it
 // (--blocked-by), or it is refused and the run carries on with its own recommendation.
 //
 // The pre-approval is read from the run's input events when it asks, not stored as a flag when
-// the input is recorded: inputs arrive by several paths (the run page, the API, Grimm, queued for
+// the input is recorded: inputs arrive by several paths (the run page, the API, MCP, queued for
 // an orchestrator not yet started), the events are already the record, and reading them at ask
 // time covers runs whose input came before this change with no migration or backfill. Only input
 // events count, not the run's first input: a task can quote such wording without granting it (as

@@ -404,12 +404,12 @@ func TestServerConfigReadsTheWorkflowQueueLimits(t *testing.T) {
 func TestServerConfigReadsTheAssemblyAIKey(t *testing.T) {
 	c, err := serverConfig(env(map[string]string{"DATABASE_URL": "postgres://app:p@db/app",
 		"READONLY_DATABASE_URL": "postgres://ro:p@db/app", "ASSEMBLYAI_API_KEY": "k",
-		"DICTATION_KEYTERMS": " Grimm , CustomTerm , , "}))
+		"DICTATION_KEYTERMS": " Paseo , CustomTerm , , "}))
 	if err != nil || c.AssemblyAIKey != "k" {
 		t.Errorf("AssemblyAIKey = %q, %v; want k", c.AssemblyAIKey, err)
 	}
-	if len(c.DictationKeyterms) != 2 || c.DictationKeyterms[0] != "Grimm" || c.DictationKeyterms[1] != "CustomTerm" {
-		t.Errorf("DictationKeyterms = %q, want [Grimm CustomTerm]", c.DictationKeyterms)
+	if len(c.DictationKeyterms) != 2 || c.DictationKeyterms[0] != "Paseo" || c.DictationKeyterms[1] != "CustomTerm" {
+		t.Errorf("DictationKeyterms = %q, want [Paseo CustomTerm]", c.DictationKeyterms)
 	}
 }
 
@@ -887,28 +887,5 @@ func TestServerConfigParsesRuntimeImagePublishers(t *testing.T) {
 	}
 	if !slices.Equal(c.RuntimeImagePublishers, []string{"builder-1", "builder-2"}) {
 		t.Errorf("RuntimeImagePublishers = %v", c.RuntimeImagePublishers)
-	}
-}
-
-// GRIMM_CONTAINER_RUNTIME turns V2 container Grimm sessions on; unset (the default) or off keeps
-// every session on V1 Paseo, and anything else is refused.
-func TestServerConfigReadsTheGrimmContainerRuntimeSwitch(t *testing.T) {
-	base := map[string]string{"DATABASE_URL": "postgres://app:p@db/app", "READONLY_DATABASE_URL": "postgres://ro:p@db/app"}
-	for v, want := range map[string]bool{"": false, "off": false, "on": true} {
-		e := map[string]string{"GRIMM_CONTAINER_RUNTIME": v}
-		for k, x := range base {
-			e[k] = x
-		}
-		c, err := serverConfig(env(e))
-		if err != nil || c.GrimmContainerRuntime != want {
-			t.Errorf("GRIMM_CONTAINER_RUNTIME=%q: %v, %v", v, c.GrimmContainerRuntime, err)
-		}
-	}
-	e := map[string]string{"GRIMM_CONTAINER_RUNTIME": "yes"}
-	for k, x := range base {
-		e[k] = x
-	}
-	if _, err := serverConfig(env(e)); err == nil || !strings.Contains(err.Error(), "GRIMM_CONTAINER_RUNTIME") {
-		t.Errorf("GRIMM_CONTAINER_RUNTIME=yes: %v", err)
 	}
 }

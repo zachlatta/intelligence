@@ -16,7 +16,7 @@ func TestRunCredentialRoutes(t *testing.T) {
 	acct := h.(*testServer).fixture.acct
 	keyA := keyOf(t, h, "host-a")
 	keyB := keyOf(t, h, "host-b")
-	var wf, run, v1, session string
+	var wf, run, v1 string
 	for _, q := range []struct {
 		sql  string
 		dst  *string
@@ -28,7 +28,6 @@ func TestRunCredentialRoutes(t *testing.T) {
 			VALUES ($1, $2, 1, 'host-a', 'Run', 'in', 'running', now(), now(), 'container') RETURNING id::text`, &run, nil},
 		{`INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, created_at, updated_at)
 			VALUES ($1, $2, 1, 'host-a', 'Run', 'in', 'running', now(), now()) RETURNING id::text`, &v1, nil},
-		{`INSERT INTO grimm_sessions (account_id, host, repo, branch, runtime) VALUES ($1, 'host-a', '/srv/repo', 'grimm-1', 'container') RETURNING id::text`, &session, []any{acct.ID}},
 	} {
 		args := q.args
 		if args == nil {
@@ -108,10 +107,6 @@ func TestRunCredentialRoutes(t *testing.T) {
 		t.Fatalf("host gateway token for %q", hg.Host)
 	}
 
-	// A session gets its own.
-	var sc credentialJSON
-	_ = json.Unmarshal(post("/api/v2/grimm/sessions/"+session+"/credentials", `{"container_id":"s1"`+img+`}`, bearer(keyA), http.StatusCreated), &sc)
-
 	post("/api/v2/run-credentials/revoke", `{"container_id":"c1","reason":"idle"}`, bearer(keyA, root), http.StatusBadRequest)
 	post("/api/v2/run-credentials/revoke", `{"container_id":"c1","reason":"container_exit"}`, bearer(keyA, root), http.StatusOK)
 	post("/api/v2/run-credentials/heartbeat", `{"container_id":"c1"}`, bearer(keyA, root), http.StatusUnauthorized)
@@ -122,7 +117,7 @@ func TestRunCredentialRoutes(t *testing.T) {
 	}
 
 	// No token is in any error body, nor anywhere in the database.
-	tokens := []string{root, c.Token, g.Token, hg.Token, sc.Token}
+	tokens := []string{root, c.Token, g.Token, hg.Token}
 	for _, tok := range tokens {
 		if strings.Contains(bodies.String(), tok) || strings.Contains(bodies.String(), tok[4:]) {
 			t.Fatal("an error response echoed a token")

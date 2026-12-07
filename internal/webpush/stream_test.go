@@ -45,13 +45,13 @@ func TestRecordEventAndRLS(t *testing.T) {
 
 	now := time.Date(2026, 11, 29, 18, 0, 0, 0, time.UTC)
 	id, err := webpush.RecordEvent(ctx, d.Owner, a1.ID, webpush.NotificationEvent{
-		Kind:              "grimm_reply",
-		ConversationID:    "grimm-11111111-1111-1111-1111-111111111111",
-		ConversationTitle: "Grimm · intelligence",
-		Title:             "Grimm · intelligence",
-		Body:              "All tests pass.",
-		URL:               "/grimm/11111111-1111-1111-1111-111111111111#item-t1.2",
-		Tag:               "grimm-11111111-1111-1111-1111-111111111111",
+		Kind:              "workflow_ask",
+		ConversationID:    "workflow-11111111-1111-1111-1111-111111111111",
+		ConversationTitle: "Fix the build",
+		Title:             "Fix the build needs you",
+		Body:              "Which branch?",
+		URL:               "/workflow-runs/11111111-1111-1111-1111-111111111111#reply",
+		Tag:               "workflow-11111111-1111-1111-1111-111111111111",
 		CreatedAt:         now,
 	})
 	if err != nil || id <= 0 {
@@ -164,7 +164,7 @@ func TestAndroidStreamClientSuppressesAndroidWebPushOnly(t *testing.T) {
 	streamedMsg := webpush.Message{
 		Title:                       "Hi",
 		Body:                        "Reply",
-		URL:                         "/grimm/1",
+		URL:                         "/workflow-runs/1",
 		Tag:                         "t1",
 		SuppressAndroidBrowserIfSSE: true,
 	}

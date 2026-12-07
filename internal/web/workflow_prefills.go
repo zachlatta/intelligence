@@ -12,25 +12,22 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/zachlatta/intelligence/internal/grimm"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // prefillView is the active prefill a proposal review page or a run's ask shows: a suggestion
-// from Grimm or an MCP client that only the human can apply, send or dismiss.
+// from an MCP client that only the human can apply, send or dismiss.
 type prefillView struct {
-	ID, Summary, Input, Repo, Host, ReplyText, Recommendation, Note, CreatedBy, Source, SessionID string
-	Created                                                                                       time.Time
+	ID, Summary, Input, Repo, Host, ReplyText, Recommendation, Note, CreatedBy, Source string
+	Created                                                                            time.Time
 	// The proposal's current fields, so the edit form starts from them where the prefill is silent.
 	CurSummary, CurInput, CurRepo, CurHost string
 }
 
-// Author is "MCP token <id prefix>" or "Grimm session <id prefix>", as the cards credit it.
+// Author is "MCP token <id prefix>", as the cards credit it.
 func (p prefillView) Author() string {
-	switch {
-	case p.Source == "mcp":
+	if p.Source == "mcp" {
 		return "MCP token " + prefillShortID(strings.TrimPrefix(p.CreatedBy, "mcp:"))
-	case p.SessionID != "":
-		return "Grimm session " + prefillShortID(p.SessionID)
 	}
 	return p.CreatedBy
 }
@@ -76,13 +73,13 @@ func readActivePrefill(ctx context.Context, pool *pgxpool.Pool, kind, id string)
 	}
 	var p prefillView
 	err := pool.QueryRow(ctx, `SELECT pf.id::text, pf.summary, pf.input, pf.repo, pf.host, pf.reply_text, pf.recommendation, pf.note,
-		pf.created_by, pf.source, coalesce(pf.session_id::text, ''), pf.created_at,
+		pf.created_by, pf.source, pf.created_at,
 		coalesce(p.summary, ''), coalesce(p.input, ''), coalesce(p.repo, ''), coalesce(p.host, '')
 		FROM workflow_prefills pf LEFT JOIN workflow_proposals p ON p.id = pf.proposal_id AND pf.target_kind = 'proposal'
 		WHERE pf.active AND pf.target_kind = $1 AND pf.`+column+` = $2::uuid
 		ORDER BY pf.created_at DESC, pf.id DESC LIMIT 1`, kind, id).Scan(
 		&p.ID, &p.Summary, &p.Input, &p.Repo, &p.Host, &p.ReplyText, &p.Recommendation, &p.Note,
-		&p.CreatedBy, &p.Source, &p.SessionID, &p.Created, &p.CurSummary, &p.CurInput, &p.CurRepo, &p.CurHost)
+		&p.CreatedBy, &p.Source, &p.Created, &p.CurSummary, &p.CurInput, &p.CurRepo, &p.CurHost)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -92,9 +89,9 @@ func readActivePrefill(ctx context.Context, pool *pgxpool.Pool, kind, id string)
 	return &p, nil
 }
 
-// prefillError writes a grimm refusal as plain text, as the run and proposal pages show errors.
+// prefillError writes a prefill refusal as plain text, as the run and proposal pages show errors.
 func prefillError(w http.ResponseWriter, err error) {
-	var e *grimm.Error
+	var e *workflow.PrefillError
 	if errors.As(err, &e) {
 		http.Error(w, e.Msg, e.Status)
 		return
@@ -108,14 +105,14 @@ func prefillError(w http.ResponseWriter, err error) {
 // prefill, before approving it. It accepts the proposal's pending prefills; it never approves.
 func (a *app) editProposal(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var req grimm.WorkflowRequestEdit
+		var req workflow.RunProposalEdit
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, (1<<20)+8192))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&req); err != nil {
 			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		if err := a.grimm.EditRunProposal(r.Context(), v.acct.ID, r.PathValue("id"), req); err != nil {
+		if err := a.wf.EditRunProposal(r.Context(), v.acct.ID, r.PathValue("id"), req); err != nil {
 			prefillError(w, err)
 			return
 		}
@@ -124,7 +121,7 @@ func (a *app) editProposal(v viewer) http.HandlerFunc {
 }
 
 // dismissPrefill is POST /api/workflow-prefills/{id}/dismiss {}. Browser-session only (a.write):
-// the human dismisses a pending prefill, Grimm's or an MCP client's, in the account.
+// the human dismisses a pending prefill in the account.
 func (a *app) dismissPrefill(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req struct{}
@@ -134,7 +131,7 @@ func (a *app) dismissPrefill(v viewer) http.HandlerFunc {
 			http.Error(w, "send {}", http.StatusBadRequest)
 			return
 		}
-		if err := a.grimm.DismissAccountPrefill(r.Context(), v.acct.ID, r.PathValue("id")); err != nil {
+		if err := a.wf.DismissAccountPrefill(r.Context(), v.acct.ID, r.PathValue("id")); err != nil {
 			prefillError(w, err)
 			return
 		}

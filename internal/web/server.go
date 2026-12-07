@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -24,7 +23,6 @@ import (
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/gatewaybudget"
 	"github.com/zachlatta/intelligence/internal/gatewayhealth"
-	"github.com/zachlatta/intelligence/internal/grimm"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/hostwatch"
 	"github.com/zachlatta/intelligence/internal/pdwtokens"
@@ -60,13 +58,6 @@ type Config struct {
 	Readonly   *pgxpool.Pool // the same database as the read-only role (db.EnsureReadonlyRole)
 	SQLTimeout time.Duration // per SQL API query; default 5s
 	BinDir     string        // host binaries, intelligence-<os>-<arch>, served for self-update; "" = none
-	// GrimmDefaultHost is the host Grimm's new-session form picks first when it is online
-	// (GRIMM_DEFAULT_HOST); "" picks the first online host.
-	GrimmDefaultHost string
-	// GrimmContainerRuntime lets Grimm sessions run on the V2 container runtime
-	// (GRIMM_CONTAINER_RUNTIME): the pool scheduler places them and launches their containers.
-	// Off, a session asking for it is refused and every session is V1 (Paseo).
-	GrimmContainerRuntime bool
 	// WorkflowContainerRuntime lets workflows with runtime v2 start runs (WORKFLOW_CONTAINER_RUNTIME):
 	// the pool scheduler places each and launches its container, where its agents run.
 	WorkflowContainerRuntime bool
@@ -150,10 +141,7 @@ type app struct {
 	reg              *fleet.Registry // as the owner: for the host streams and for writes
 	changes          *fleet.Changes
 	wf               *workflow.Engine // as the owner: workflows and their runs
-	grimm            *grimm.Service   // as the owner: Grimm sessions
-	grimmWatchMu     sync.Mutex
-	grimmWatching    map[string]int // open worker live logs, by session/worker: the first and last flip its pace
-	mail             *email.Service // reads connected mailboxes; nil when email triggers are off
+	mail             *email.Service   // reads connected mailboxes; nil when email triggers are off
 	broker           *subbroker.Broker
 	pdwTokens        *pdwtokens.Issuer   // nil: hosts get no PDW access
 	runCreds         *runcreds.Store     // V2 run credentials (irt_) and gateway tokens (igt_)
@@ -248,7 +236,6 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	a := &app{cfg: cfg, routes: http.NewServeMux(), store: store, reg: reg, changes: changes, wf: workflow.NewEngine(cfg.DB, cfg.Now)}
 	a.wf.ContainerRuntime = cfg.WorkflowContainerRuntime
 	a.wf.Changes = changes
-	a.grimm = &grimm.Service{DB: cfg.DB, Now: cfg.Now, Workflows: a.wf, ContainerRuntime: cfg.GrimmContainerRuntime}
 	if cfg.VAPID != nil {
 		a.push = &webpush.Store{
 			DB:     cfg.DB,
@@ -256,7 +243,6 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 			Now:    cfg.Now,
 		}
 		a.wf.Push = a.push
-		a.grimm.Push = a.push
 	}
 	a.wf.Notify = cfg.HostAlerts
 	a.wf.NotifyAccount = cfg.PDWAccount
@@ -300,7 +286,6 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		if a.devboxDet.Now == nil {
 			a.devboxDet.Now = cfg.Now
 		}
-		a.grimm.Devbox = a.devboxDet // set only when configured: a nil *Detector is a non-nil interface
 	}
 	if cfg.QueueLimits != nil {
 		a.wf.Limits = *cfg.QueueLimits
@@ -315,12 +300,9 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		go a.runQueueKicks(cfg.Context, a.startQueued)
 		a.wf.Deferred = a.background
 		go a.wf.RunQueue(cfg.Context, cfg.QueueInterval)
-		// V2 container runs and container Grimm sessions: placed on their pool's hosts, and again
-		// when a host is lost. V1 runs, sessions and paseo hosts are the queue's and the supervisor's.
+		// V2 container runs: placed on their pool's hosts, and again when a host is lost. V1 runs
+		// and paseo hosts are the queue's.
 		sched := &scheduler.Scheduler{DB: cfg.DB, Now: cfg.Now}
-		if cfg.GrimmContainerRuntime {
-			sched.LaunchSession = a.grimm.LaunchContainer
-		}
 		if cfg.WorkflowContainerRuntime {
 			sched.Launch = a.wf.LaunchContainer
 		}
@@ -355,7 +337,6 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		if a.devboxDet != nil {
 			go a.devboxDet.Run(cfg.Context)
 		}
-		go a.grimm.Run(cfg.Context, changes)
 		watch := &hostwatch.Watcher{DB: cfg.DB, Notify: cfg.HostAlerts, Push: a.wf.Push, Account: cfg.PDWAccount, Location: cfg.NotifyLocation,
 			Started: cfg.Now(), Now: cfg.Now}
 		go watch.Run(cfg.Context)
@@ -392,7 +373,6 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("POST /api/session", a.signIn)
 	mux.HandleFunc("DELETE /api/session", a.signOut)
 	mux.HandleFunc("PUT /api/account/password", a.write(a.changePassword))
-	mux.HandleFunc("PUT /api/account/grimm-notifications", a.write(a.setGrimmPhoneNotifications))
 	mux.HandleFunc("POST /api/mcp-tokens", a.write(a.createMCPToken))
 	mux.HandleFunc("DELETE /api/mcp-tokens/{id}", a.write(a.revokeMCPToken))
 	mux.HandleFunc("/mcp", a.mcp)
@@ -586,10 +566,12 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		}
 		hosts(w, r)
 	})
-	a.grimmRoutes(mux)
 	a.devboxRoutes(mux)
 	a.runtimeImageRoutes(mux)
-	mux.HandleFunc("GET /{$}", a.page(func(v viewer) http.HandlerFunc { return a.grimmPage(v) }))
+	// The home page is the workflows list.
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/workflows", http.StatusFound)
+	})
 	// every request is timed (http_requests)
 	served := timed(cfg.Timing, time.Now, mux)
 	// every response names the server's version, so a host sees on any call that it should update
@@ -601,6 +583,12 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeJSONStatus(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
 

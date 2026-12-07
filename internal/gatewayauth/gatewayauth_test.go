@@ -31,12 +31,11 @@ func (c *clock) add(d time.Duration) {
 }
 
 type fixture struct {
-	d       dbtest.DB
-	store   *runcreds.Store
-	v       *Verifier
-	clk     *clock
-	run     string
-	session string
+	d     dbtest.DB
+	store *runcreds.Store
+	v     *Verifier
+	clk   *clock
+	run   string
 }
 
 func setup(t *testing.T) fixture {
@@ -64,7 +63,6 @@ func setup(t *testing.T) fixture {
 	exec(`INSERT INTO workflow_versions (workflow_id, version, account_id, definition, created_at) VALUES ($1, 1, 1, '{"steps":[]}'::jsonb, now())`, nil, wf)
 	exec(`INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, created_at, updated_at, runtime)
 		VALUES (1, $1, 1, 'host-a', 'Run', 'in', 'running', now(), now(), 'container') RETURNING id::text`, &f.run, wf)
-	exec(`INSERT INTO grimm_sessions (account_id, host, repo, branch, runtime) VALUES (1, 'host-a', '/srv/repo', 'grimm-1', 'container') RETURNING id::text`, &f.session)
 	return f
 }
 
@@ -220,14 +218,6 @@ func TestRevocationSeenWithinTwoSeconds(t *testing.T) {
 			return gw
 		}, func(t *testing.T) {
 			if _, err := other.Exec(ctx, `UPDATE workflow_runs SET status = 'canceled', finished_at = now() WHERE id = $1`, f.run); err != nil {
-				t.Fatal(err)
-			}
-		}, ErrRevoked},
-		{"session archived", func() string {
-			_, gw := f.gateway(t, runcreds.Owner{SessionID: f.session}, runcreds.GatewaySpec{Providers: []string{"claude"}})
-			return gw
-		}, func(t *testing.T) {
-			if _, err := other.Exec(ctx, `UPDATE grimm_sessions SET status = 'archived', archived_at = now() WHERE id = $1`, f.session); err != nil {
 				t.Fatal(err)
 			}
 		}, ErrRevoked},

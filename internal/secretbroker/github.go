@@ -524,11 +524,11 @@ func (b *Broker) githubAllowed(ctx context.Context, rt root, repo string) error 
 	if err != nil {
 		return err
 	}
-	run, session := rt.Owner.args()
+	run := rt.Owner.args()
 	var requested *string
 	err = b.DB.QueryRow(ctx, `SELECT delivery FROM secret_requests
-		WHERE run_id IS NOT DISTINCT FROM $1::uuid AND grimm_session_id IS NOT DISTINCT FROM $2::uuid AND name = $3`,
-		run, session, repo).Scan(&requested)
+		WHERE run_id = $1::uuid AND name = $2`,
+		run, repo).Scan(&requested)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return &DeniedError{Reason: repo + " is not granted to this run: it was not requested by this run's workflow or repository"}
 	}
@@ -586,7 +586,7 @@ func (b *Broker) sweepGitHub(ctx context.Context, now time.Time) (int, error) {
 		return 0, err
 	}
 	rows, err := b.DB.Query(ctx, `SELECT d.id::text, d.account_id, d.delivery, d.expires_at, d.revoke_result, t.sealed, t.repo, t.profile,
-			rc.id::text, coalesce(rc.run_id::text, ''), coalesce(rc.grimm_session_id::text, ''), rc.host, rc.container_id,
+			rc.id::text, rc.run_id::text, rc.host, rc.container_id,
 			coalesce(rc.revoke_reason, '')
 		FROM derived_credentials d
 		JOIN secret_github_tokens t ON t.derived_credential_id = d.id
@@ -607,7 +607,7 @@ func (b *Broker) sweepGitHub(ctx context.Context, now time.Time) (int, error) {
 	list, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (todo, error) {
 		var d todo
 		return d, row.Scan(&d.id, &d.account, &d.delivery, &d.expires, &d.prev, &d.sealed, &d.repo, &d.profile,
-			&d.root.ID, &d.root.Owner.RunID, &d.root.Owner.SessionID, &d.root.Host, &d.root.ContainerID, &d.reason)
+			&d.root.ID, &d.root.Owner.RunID, &d.root.Host, &d.root.ContainerID, &d.reason)
 	})
 	if err != nil {
 		return 0, err

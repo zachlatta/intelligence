@@ -45,10 +45,6 @@ One binary, fourteen commands:
   writes checkpoints (Run containers (V2), below).
 - `intelligence workflow`: what a workflow run's agents run on their host to move the run
   (Workflows, below). It reaches the server with the host's key.
-- `intelligence grimm ctl|bus`: what a Grimm session's manager and workers run on their host to hire,
-  message, watch and archive workers and to use the session's bus (Grimm, below). It reaches the
-  server with the host's key, as the agent that runs it. `intelligence grimm sql|schema|describe`
-  is its read-only SQL surface (Grimm's read-only SQL, below).
 - `intelligence hosts intermittent <host> on|off`: marks one of the account's hosts as one that
   comes and goes, or not (Hosts that come and go, below). `intelligence hosts archive <host>` and
   `unarchive <host>` put an old host away and bring it back (Archived hosts, below). It reaches the server with the host's
@@ -161,8 +157,7 @@ The hierarchy is hosts > workspaces > agents:
   `idempotency_hash` for API-triggered runs) and
   `workflow_run_events` (what happened in each run, in order, including `api_key_id` when an API key
   acted), `workflow_proposals` (including `secret_slots`: metadata-only optional secret slot
-  declarations on run proposals, never values; exposed by `workflow_proposal_status` and
-  `grimm_workflow_run_status`), `workflow_run_reply_threads` (the email thread a run started from
+  declarations on run proposals, never values; exposed by `workflow_proposal_status`), `workflow_run_reply_threads` (the email thread a run started from
   another run's proposal replies in), `workflow_run_secrets` (temporary secrets for a run, either requested
   on an `ask` with `source = 'ask'` and `ask_event_id` set, or attached at launch with
   `source = 'launch'` and `ask_event_id` NULL: name, purpose, username, status, who stored each and
@@ -202,8 +197,8 @@ The hierarchy is hosts > workspaces > agents:
   push with (`VAPID_PUBLIC_KEY`, below).
 - `notification_events` and `notification_stream_clients`: per-account notification feed streamed
   over Server-Sent Events (`GET /api/notifications/stream`) to native clients such as the minimal
-  Kotlin Android app in `android/`, which shows them as standard Android notifications for Grimm
-  chats and standalone workflow asks and opens the chat in its WebView. An event's `actions` are its
+  Kotlin Android app in `android/`, which shows them as standard Android notifications for workflow
+  asks and opens the run in its WebView. An event's `actions` are its
   buttons (`{action, title, url}`, `url` a same-origin `/api/` route): a run that failed before any
   agent started carries Retry, which the app POSTs, then opens the new run. While an Android
   SSE client is connected with `suppress_phone_web_push = true` and a fresh heartbeat, Android
@@ -212,14 +207,9 @@ The hierarchy is hosts > workspaces > agents:
 - `whats_new` (the release notes, synced from `internal/whatsnew/entries.json` when the server
   starts; the same for every account, as they hold no account's state), `whats_new_seen` (which
   entries the account has seen) and the view `whats_new_unseen` (those it has not): What's New, below.
-- `grimm_sessions`, `grimm_managers`, `grimm_workers`, `grimm_messages` (the thread and the bus,
-  with `reply_to` for bus threads), `grimm_bus_reads` (per-reader bus read cursors),
-  `grimm_directives`, `grimm_directive_deliveries`, `grimm_wakeups`, `grimm_events`,
-  `grimm_workflow_runs`, `grimm_workflow_attachments` and `grimm_workflow_prefills` (Grimm's
-  prefills, and MCP clients' with no session; the view `workflow_prefills` reads both), with the
-  views `grimm_agents`, `grimm_session_status`, `grimm_worker_status`, `grimm_thread`,
-  `grimm_workflow_run_status`, `grimm_session_workflow_items`, `grimm_quota`, `grimm_now_running`
-  and `grimm_session_connection`: Grimm, below.
+- `workflow_prefill_entries` (MCP clients' suggested edits to pending run proposals and drafted
+  replies to waiting asks; the view `workflow_prefills` reads them with whether each is still
+  active): MCP reads and reviewed proposals, below.
 - `broker_provider_logins` (the subscription broker's own logins: provider, login, status, when
   the held access token and the sign-in end, refresh schedule and last error, and the grant only as
   AES-256-GCM ciphertext sealed with `INTELLIGENCE_SECRETS_KEY` and bound to its row),
@@ -233,11 +223,10 @@ The hierarchy is hosts > workspaces > agents:
   as ciphertext sealed with `INTELLIGENCE_SECRETS_KEY`): Subscription broker, below.
 - Run credentials and the agent API gateway (V2; only the run-credential routes below write
   them, and nothing in V1 calls those):
-  `run_credentials` (each run or Grimm session container's root credential: its run or
-  `grimm_session_id` (exactly one), host, container id, generation, scopes, the token's SHA-256
+  `run_credentials` (each run container's root credential: its run, host, container id, generation, scopes, the token's SHA-256
   only, last heartbeat, idle timeout, hard expiry, suspension, and revocation in `revoked_at` with
-  `revoke_reason`; at most one live credential per run or session; revoking one revokes everything
-  derived from it, a run that ends or a session that is archived revokes its own, and every
+  `revoke_reason`; at most one live credential per run; revoking one revokes everything
+  derived from it, a run that ends revokes its own, and every
   revocation, suspension or deletion sends `NOTIFY run_credential_revoked`),
   `derived_credentials` (every credential minted from one, `kind` `gateway`, `pdw_token`,
   `github_installation`, `vault_secret`, `human_secret`, `provider_access`, `pg_role` or
@@ -383,16 +372,16 @@ own, and is the only thing that ever refreshes it (`internal/subbroker`).
 
 ### Run credentials (V2)
 
-A V2 container run or Grimm session gets its own short-lived credentials, like a Tailscale
-ephemeral key (`internal/runcreds`, `internal/gatewayauth`). Nothing in V1 mints them: a run or
-session on the `paseo` runtime is refused, and only the routes below write them.
+A V2 container run gets its own short-lived credentials, like a Tailscale ephemeral key
+(`internal/runcreds`, `internal/gatewayauth`). Nothing in V1 mints them: a run on the `paseo`
+runtime is refused, and only the routes below write them.
 
 - **`irt_`, the root.** Before a container's entrypoint starts, the host agent asks for one with
-  its host key: `POST /api/v2/runs/{id}/credentials` (or `/api/v2/grimm/sessions/{id}/credentials`)
-  `{"container_id","generation"}`. The run or session must be the account's, placed on that host,
+  its host key: `POST /api/v2/runs/{id}/credentials`
+  `{"container_id","generation"}`. The run must be the account's, placed on that host,
   not ended, and on the `container` runtime. The token is `irt_` and 256 random bits (43 URL-safe
-  base64 characters); only its SHA-256 is stored, bound to the account, run or session, host,
-  container and generation. A run or session has one live root: a newer generation revokes the old
+  base64 characters); only its SHA-256 is stored, bound to the account, run, host,
+  container and generation. A run has one live root: a newer generation revokes the old
   (`generation`), the same container and generation renews it (`ttl`), and an older generation or
   another container at the same one is refused (409). After `container_exit`, `manual` or
   `anomaly` only a new generation gets one. It lasts 24 hours at most and ends after 30 minutes
@@ -453,7 +442,7 @@ will. It is kept apart from the server three ways:
   `SECRET_BROKER_DATABASE_URL` set, the server creates or updates that URL's login role as a member
   of it (`db.EnsureSecretBrokerRole`), and the broker connects with the same URL as
   `BROKER_DATABASE_URL`. The role reads the catalog, grants, requests, approvals, run credentials
-  and a few columns of `workflow_runs` and `grimm_sessions`, and writes only `derived_credentials`
+  and a few columns of `workflow_runs`, and writes only `derived_credentials`
   (never a gateway token) and `secret_*` tables, column by column: it can ask for an approval and
   mark one used, never decide one, and it cannot write `secret_grants` or `secret_catalog` at all.
   The broker refuses to start as any other role (`db.CheckSecretBrokerRole`: a superuser, a role
@@ -479,7 +468,7 @@ Policy is `requested ∩ granted`:
   account (`account_default`), optionally pinning a delivery, raising the approval (a grant never
   lowers it), narrowing a minting engine's `access` to `read` and expiring. The most specific live
   grant applies: workflow, then repository, then account.
-- `secret_requests` is what a run or Grimm session asked for, from its workflow, its repository or
+- `secret_requests` is what a run asked for, from its workflow, its repository or
   itself: the server will send them at admission (`POST /v1/evaluate` on the socket) once V2
   admission exists, and each comes back `granted`, `awaiting_approval`, `per_use`, `denied`,
   `ungranted` (an ask for Zach) or `unknown`. A request grants nothing, so a repository file or an injected commit cannot pull a
@@ -538,8 +527,7 @@ PDW's master secret and seals it in the broker: `intelligence secret-broker put-
 - **Minting.** Lazily, on the run's first call: scope `agent`, TTL the run credential's remaining
   life or 8 hours if sooner, idle 30 minutes, named `intelligence-run-<run>-<generation>`, labelled
   `run_id`, `workflow_id` and `host`, asserting `parent_principal: workflow:<id>` (when Zach has not
-  let the issuer assert it, the child is minted without one and its proposals go to review; a Grimm
-  session asserts none). The token lives in the broker's memory only; the child is a
+  let the issuer assert it, the child is minted without one and its proposals go to review). The token lives in the broker's memory only; the child is a
   `derived_credentials` row (`pdw_token`, `upstream_ref` PDW's token id) with a `mint` event.
 - **Agents never see an expiry.** The broker replaces the child ten minutes before its end, or
   once it has gone 25 minutes unused (PDW's idle clock is a minute coarse), and at once when the
@@ -919,11 +907,10 @@ creates and removes them; V1's `--network host` sandboxes are untouched.
 ### Run containers (V2)
 
 `internal/runner` runs a V2 workflow run (`workflow_runs.runtime = 'container'`) in one container
-per run, from the runtime image, on the run's fenced network, and a V2 Grimm session's container
-the same way, keyed by the session's id (Grimm on containers (V2), below). Nothing in V1 starts
+per run, from the runtime image, on the run's fenced network. Nothing in V1 starts
 one: the pool scheduler (below) places container runs on hosts and, with
 `WORKFLOW_CONTAINER_RUNTIME=on`, sends a placed run's `run_container_create` (V2 workflow runs,
-below; a placed container session's is sent with `GRIMM_CONTAINER_RUNTIME=on`), and a host only
+below), and a host only
 runs them with `HOST_RUNNER=on`. A run with no repository yet (its project finder's) gets a
 container with no checkout: its agents work in `/work/home`, and it keeps no checkpoints.
 
@@ -1083,16 +1070,14 @@ began: a stream that takes over a host still online keeps it), `available`, `ava
   seconds) or has stopped measuring itself.
 - `away`: an intermittent host with no live stream (asleep or offline); `offline` for any other.
 
-`host_current`, `grimm_session_status` and `grimm_host_resources` carry the same (`available`,
-`availability`, `intermittent`; `host_available`, `host_availability`, `host_intermittent`), so
-Grimm and workflows read whether a host can take work now through `/api/sql`. The machines page,
-the account page, the task composer and Grimm's new-session host picker show an intermittent host
+`host_current` carries the same (`available`, `availability`, `intermittent`), so workflows read
+whether a host can take work now through `/api/sql`. The machines page, the account page and the
+task composer show an intermittent host
 as available, returning or away, and offer it only while available. Nothing is done by hand when
 it comes back: it is available again once it has been up a minute and reports.
 
 While an intermittent host is not available, no new work goes to it: its queued runs wait, saying
-why (`queue_reason`), and so do immediate-priority runs; **Start now** answers 409; Grimm refuses
-a new session on it; proposal answers prefer any available host. Work already on it is paused, not
+why (`queue_reason`), and so do immediate-priority runs; **Start now** answers 409; proposal answers prefer any available host. Work already on it is paused, not
 failed: running runs keep their status and their page says they carry on when the host is back; a
 start retry waits, unspent, however long the host is away (an ordinary host offline past
 `ReconnectWaitLimit` still fails a run that has started no agent, and past `RetryWaitLimit` one
@@ -1217,14 +1202,13 @@ and archiving an archived host again keeps when it was first archived.
 
 An archived host keeps its key, its row and everything it reported: past runs, transcripts and
 resource history stay readable. `hosts.archived_at` says since when; `host_status` adds `archived`
-and `archived_at`, and its `availability` is `archived` (so `host_current`, Grimm's views and
-`available` say it takes no work). Host monitoring leaves it out of the charts and lists it under
+and `archived_at`, and its `availability` is `archived` (so `host_current` and `available` say it takes no work). Host monitoring leaves it out of the charts and lists it under
 **Archived hosts** at the end of the page, with when it was archived, when it last reported and
 **Unarchive**; the machines page leaves it out and says how many are archived; the account page
-shows it as archived with **Unarchive**; the task composer and Grimm's host picker do not offer it.
+shows it as archived with **Unarchive**; the task composer does not offer it.
 It takes no new work: a run for it waits in the queue saying why (`queue_reason`: "is archived"),
-also at immediate priority, **Start now** answers 409, a start retry does not go to it, `host auto`
-never picks it, and Grimm refuses a new session on it. It raises no silent-host or daemon alert,
+also at immediate priority, **Start now** answers 409, a start retry does not go to it, and `host auto`
+never picks it. It raises no silent-host or daemon alert,
 and an alert left open from before it was archived leaves the red banner (`host_silence_current`).
 
 Archiving is a choice, not something the host reports: an archived host that comes back online
@@ -1532,9 +1516,8 @@ It is refused while the run waits on the human (an ask or sign-off), on a step w
 `requireHumanSignoff`, and on a finished run, and MCP clients may send at most 5 inputs to one
 run per hour (`workflow.MaxMCPInputsPerRun`, all tokens together; human input does not count).
 `workflow_prefill` (`target`, plus optional `summary`, `input`, `repo`, `host`, `recommend` and
-`note`) records a suggestion in `grimm_workflow_prefills` with no Grimm session and `created_by`
-`mcp:<token id>`, using Grimm's prefill rules (`internal/grimm/account_prefill.go`). The
-proposal review page shows the newest active prefill (Grimm's or an MCP client's) with its
+`note`) records a suggestion in `workflow_prefill_entries` with `created_by` `mcp:<token id>`
+(`internal/workflow/prefill.go`). The proposal review page shows the newest active prefill with its
 recommendation, note and author, an edit form filled with the suggested fields, Apply edits
 (`POST /api/workflow-proposals/{id}/edit`, which edits the pending run proposal and never
 approves it) and Dismiss (`POST /api/workflow-prefills/{id}/dismiss`); the run page shows an ask's
@@ -1607,9 +1590,9 @@ against its daemon and reports `running`, then `succeeded` with a result (`{"wor
   `worktreeDiff` is `{"clean","files","truncated","error"}` and each file is `{"path","status"
   (M, A, D, R or ?),"binary","additions","deletions","diff","truncated"}`. It lists up to 200
   files, with up to 32 KiB of diff each and 256 KiB in all; a binary file has no diff. A missing
-  directory or a git failure succeeds with `error` set. Grimm's End session dialog sends it.
+  directory or a git failure succeeds with `error` set.
 - `watch_agent`: `agentId`, `live` (`fast` or `steady`): sets the agent's `intelligence.live`
-  label, how soon the host copies its transcript after the daemon pushes a change (Grimm, below).
+  label, how soon the host copies its transcript after the daemon pushes a change.
 - `rename_agent`: `agentId`, `title`. `cancel_agent` (stops its current turn) and `archive_agent`:
   `agentId`.
 - `send_message`: `agentId`, `text`, and optionally `behavior`, which says what happens to a turn
@@ -1629,10 +1612,6 @@ against its daemon and reports `running`, then `succeeded` with a result (`{"wor
   branches. It refuses a commit that is not on that branch, or whose blob at `path` differs from
   the blob at the branch's tip. The result is `{"content"}`, the blob as UTF-8 text, up to 512 KiB.
   A mapped project with `treeSource` (Workflows, below) sends it before a run starts.
-- `read_file`: `path` (a clean absolute path) and `roots` (1 to 16 clean absolute directories, not
-  `/`). The host resolves symlinks in both and reads the file only if it is a regular file strictly
-  inside one of the roots, up to 2 MiB. The result is `{"content","encoding","mediaType","size"}`:
-  `encoding` is `utf-8` for text and `base64` otherwise. Grimm's file links (below) send it.
 - `create_schedule`: `prompt`, a cadence (`every`, a duration of at least `1m` such as `30m` or
   `1h30m`; or `cron`, five fields, with an optional `timezone`), and `agent`: `provider`, `cwd`, and
   optionally `model`, `thinking`, `mode`, `title`, `isolation` (`worktree`, a new git worktree each
@@ -1810,8 +1789,7 @@ capacity frame arrives. Nothing in V1's queue reads the capacity: it still admit
 ### Pool scheduler (V2)
 
 `internal/scheduler` places V2 container runs (`workflow_runs.runtime = 'container'`: V2 workflow
-runs, below) and container Grimm sessions (Grimm on containers (V2), below) on hosts. V1 (`paseo`) runs,
-sessions and hosts are never its business: the queue above still places them. The server runs a
+runs, below) on hosts. V1 (`paseo`) runs and hosts are never its business: the queue above still places them. The server runs a
 pass every 15 seconds.
 
 A container run waits in its account's pool, not on a host: `scheduler.Enqueue` keeps what it
@@ -1845,78 +1823,6 @@ its run credentials revoked (`host_lost`), a `host_lost` event, and waits in its
 of the others, to go on from its current step on another host: once. That placement is a
 `reschedule` in `workflow_run_host_moves`. A run that loses a second host fails. An intermittent
 host that is away keeps its runs.
-
-### Grimm on containers (V2)
-
-A Grimm session can run on the V2 container runtime (`grimm_sessions.runtime = 'container'`)
-instead of a host's Paseo daemon, only when the server has `GRIMM_CONTAINER_RUNTIME=on`. Off (the
-default), `POST /api/grimm/sessions` with `"runtime": "container"` answers 400 (container runtime
-not enabled yet) and every session is V1 (`paseo`), untouched: the supervisor drives only
-`runtime = 'paseo'` sessions, and sandbox removal and workflow-run links read only those whether it
-is on or off. Container sessions made while it was on are not placed, nor driven, while it is off:
-they wait until it is on again.
-
-- **Create.** `POST /api/grimm/sessions {"runtime": "container", "repo":
-  "https://github.com/<owner>/<repo>", "pool", "host", "base", "title", ...}`. The repository is its
-  https URL (the container clones it), not a host directory; `host` is optional (empty or `auto`:
-  any host of the pool; a host of the account pins it there); `pool` defaults to `default`;
-  `sandbox` is refused (the container is the sandbox). The session starts with no host
-  (`grimm_sessions.host` empty, `pool` set), and `scheduler.EnqueueSession` keeps its request in
-  `grimm_session_placements` (the scheduler's defaults: 1 CPU, 4 GiB, 20 GiB disk). A pool no host
-  of which could ever take it answers 409.
-- **Placement.** The pool scheduler places waiting sessions before the pool's runs (a person waits
-  on each), on the same filters and scores, and records each decision in `scheduler_decisions`
-  with `session_id` (exactly one of `run_id` and `session_id`). A placed session books its request
-  against its host while it is active (and a run slot), counted as starting until its container
-  reports `ready`. A session waiting says why in `grimm_session_placements.queue_reason`.
-- **Launch.** Placing sets `grimm_sessions.host` and the placement's container `generation` (0,
-  then one more each time it is placed again), and `grimm.Service.LaunchContainer` queues a
-  `run_container_create` with `session: true` for that host: the session's id as `runId`, the newest
-  `runtime_images.image_ref`, the session's repository, its branch `grimm/<id8>` and base, the
-  booked CPUs and memory, and the providers its gateway token may call (the manager's, and every
-  unattended provider workers may be hired on that is not disabled). With no published runtime
-  image the launch fails, the placement rolls back and the session waits. A `container_placed`
-  event says where.
-- **The container.** The host runs it as a run container keyed by the session's id (Run
-  containers (V2), above), with these differences: its run credential is the session's (`POST
-  /api/v2/grimm/sessions/{id}/credentials`, `run_credentials.grimm_session_id`), it reports its
-  phases to `POST /api/v2/grimm/sessions/{id}/container` (`grimm_session_containers`,
-  `grimm_session_container_events`; only from the host it is placed on, never an older
-  generation), it keeps no checkpoints (nothing is restored, `run_container_checkpoint` is refused,
-  removal collects nothing), and its agent socket forwards only `/v2/git-credential` and `POST
-  /api/grimm/agent` (the `intelligence grimm` calls of its manager and workers), never a workflow
-  run's routes. The socket adds the host key and names the session in
-  `X-Intelligence-Sandbox-Session`, as a sandbox's socket does (Sandboxed sessions (Docker),
-  below), so the server serves only that session's own agents.
-- **Manager and workers.** The supervisor drives a placed container session as it drives a V1 one
-  (`internal/grimm/container.go`), in the container's own Paseo daemon, which the host reaches over
-  the session's socket (`runner.Manager.Paseo`). Once the host reports the current generation's
-  container ready (its `run_container_create` succeeded), the supervisor makes the session's
-  workspace there, at its checkout (`/work/<repo>`, not a host worktree), and starts the manager in
-  it; human messages wait until then. Every agent command of the session (the manager's and
-  workers' `create_agent`, `send_message`, `cancel_agent`, `archive_agent`, `refresh_agent` and
-  `watch_agent`) carries `runContainer` (the session's id), so the host runs it in that daemon,
-  with no login lease (the container's agents use its gateway's logins). The manager hires workers
-  with `intelligence grimm ctl` through the socket, and they start beside it. The host reads the
-  agents of its session containers' daemons every 2 seconds and after each command it runs there,
-  and reports them with its own (`agents`, each naming its container), and copies their
-  transcripts from the container's daemon, so the supervisor follows their status, turns and
-  replies (the bus, wakeups, results, resume) as for V1. The worktree diff and workspace renames
-  are not offered: the checkout is in the container.
-- **A lost host.** A session whose host is lost (as for runs, above) has its run credentials
-  revoked (`host_lost`), a `lost` decision, and waits again ahead of the others; it is placed again
-  on the next generation however many hosts it loses: a conversation does not fail. Meanwhile its
-  messages wait. Placed again, its old workspace, manager and workers are gone with the old
-  container: they end on record (workers `archived`, reason `gone`), a notice says so, and the next
-  manager starts in the new container with the session's context rebuilt (thread, roster, bus).
-  A container that fails to start sets `workspace_error` and a notice says why.
-- **End.** Ending the session (`POST /api/grimm/sessions/{id}/archive`) queues a
-  `run_container_remove` for its host and archives it, which frees its room and revokes its run
-  credentials; its manager and workers end on record (removing the container stops them).
-
-Not yet: a container session's workers share its one container; its linked workflow runs are not
-followed (`grimm_workflow_runs` reads only V1 sessions); and a container that fails to start is not
-placed again on its own.
 
 ### V2 workflow runs
 
@@ -2188,13 +2094,10 @@ hosts; offline ones are listed but disabled), and `POST /api/workflow-runs` take
 another host records `workflow_runs.host_chosen`, and its Retry stays on that host. A fixed-project
 workflow runs on another host only when that host reports the directory (`host_repositories`). A run
 proposal can choose a host the same way (`"host"` on `POST /api/workflow-proposals`, kept in
-`workflow_proposals.host`; empty is the workflow's); approval starts the run there. Grimm's manager
-uses it with `intelligence grimm ctl workflow request --host H`, which refuses a host that is not
-the account's and, with `--repo`, a repository H has not reported; the Grimm card shows the host.
+`workflow_proposals.host`; empty is the workflow's); approval starts the run there.
 
 **Host auto.** The host can also be `"auto"` (on `POST /api/workflow-runs`, a run proposal's
-`"host"`, MCP `propose_mutation`, `--host auto` on `intelligence grimm ctl workflow request`, or
-**Any host with room** in the New task Host menu). The queue then places the run
+`"host"`, MCP `propose_mutation`, or **Any host with room** in the New task Host menu). The queue then places the run
 (`internal/workflow/placement.go`): on a connected host of the account's (a stream seen in the last
 minute), not draining or away, that reports the run's repository (a fixed project's directory, an
 explicit repo, a mapped route's directory, or a leading `Repo:` line; a matched project with none
@@ -2232,8 +2135,7 @@ load, within its hard guardrails); with no such host, or on a named host, it fai
 reason.
 
 **Moving a queued run.** `POST /api/workflow-runs/{id}/host` with `{"host":"host-b"}` (or
-`"auto"`), from a signed-in browser, or `intelligence grimm ctl workflow move <run> --host
-H|auto` from a Grimm manager that steers the run, changes the host of a run that has not started
+`"auto"`), from a signed-in browser, changes the host of a run that has not started
 (queued, or waiting on dependencies, never launched, with no workspace, no start retry and not
 answered back into the queue) in place: the same run, the same approved proposal
 (`workflow_proposals.started_run_id` is unchanged), its place in the old host's queue released in
@@ -2245,37 +2147,28 @@ one, or for a run still waiting on dependencies what its release will check; 400
 moving to its own host answers 409, unless it was `auto` (then it stays there for good). A run
 that has started answers 409: running runs never move. Moving a run therefore never makes a
 second proposal or run. Every host change is a `moved` event and a row of
-`workflow_run_host_moves` (`from_host`, `to_host`, `kind`: `move` by hand or Grimm, `auto` by the
+`workflow_run_host_moves` (`from_host`, `to_host`, `kind`: `move` by hand, `auto` by the
 queue for a run on host auto, `replace` after a long wait, below, and `reason`);
 `workflow_runs.moved_at`, `host_moves` and `replaced_at` sum them up.
 
 **Explicit repository.** A run or run proposal of a match-project workflow can name its repository:
 `"repo"` (a directory the run's host reports in `host_repositories`) on `POST /api/workflow-runs`
-or `POST /api/workflow-proposals`, or `--repo` on `intelligence grimm ctl workflow request`. The run
+or `POST /api/workflow-proposals`. The run
 then skips the project finder and starts its orchestrator in that repository, whatever the task text
 mentions; the finder runs only when no repo is given. A task whose first line is `Repo: <directory>`
 for a reported directory is treated the same way. The choice is kept in `workflow_proposals.repo` and
 `workflow_runs.requested_repo`, so approval, dependent starts and Retry keep it. An unreported
 directory is refused (400), or fails a dependent run at start; mapped-project workflows refuse a repo.
 
-**Brief length.** `intelligence grimm ctl workflow request` files a brief of any length, but when the
-task input runs over 1,500 characters its output adds a warning: keep the brief to the goal, `Repo:`
-and the human's constraints, and link report files rather than pasting specs.
-
 **Dependencies.** A run or run proposal can wait on other runs or run proposals of the account:
 `"dependsOn"` (UUIDs) and `"dependencyCondition"` (`on_success`, the default, or `on_any_finish`)
-on `POST /api/workflow-runs` or `POST /api/workflow-proposals`, or repeatable `--after <id or
-prefix>` with `--after-condition` on `intelligence grimm ctl workflow request`. Run proposals can
+on `POST /api/workflow-runs` or `POST /api/workflow-proposals`. Run proposals can
 also declare optional launch-secret slot metadata (never values) with `"secretSlots"` on
-`POST /api/workflow-proposals` (and MCP `propose_mutation`) or repeatable `--secret-slot
-"<name>[: <purpose>]"` and `--multiline-secret-slot "<name>[: <purpose>]"` (or JSON
-`{"name","purpose","username","multiline"}`) on `intelligence grimm ctl workflow request` (Temporary
-secrets, below). Chains and fan-in
+`POST /api/workflow-proposals` (and MCP `propose_mutation`) (Temporary secrets, below). Chains and fan-in
 are allowed; a cycle is refused (400). The edges are `workflow_run_dependencies` and
 `workflow_proposal_dependencies`; `workflow_run_dependency_status` and
 `workflow_proposal_dependency_status` read each one's target and its `state` (`waiting`,
-`satisfied`, `blocked` or `overridden`), and `grimm_workflow_run_status` carries `dependencies` and
-`dependents`. An approved dependent run is `waiting_dependency`: it holds no host capacity, and its
+`satisfied`, `blocked` or `overridden`). An approved dependent run is `waiting_dependency`: it holds no host capacity, and its
 host, repository and tree checks wait until it is released. When every dependency is satisfied the
 engine re-checks them and admits the run like any other (queued or starting), with the upstream
 runs' outcomes, branches and referenced commits added to its prompt. A check refused only by a host
@@ -2305,22 +2198,21 @@ pending run proposal as a node, and every dependency edge into one. Two views ho
 `workflow_graph_nodes` (`kind` `run` or `proposal`, `id`, `status`, a display `state` — `running`,
 `starting`, `queued`, `ask`, `signoff`, `secret`, `stalled`, `waiting_dependency`,
 `dependency_blocked` or `proposal` — title, workflow, host, repository, step, step count and title,
-`ask_kind`, queue reason and position, activity, the start of its note and error, and
-`grimm_sessions`, the Grimm sessions linked to it that have not released it) and
+`ask_kind`, queue reason and position, activity, the start of its note and error, and its
+summary) and
 `workflow_graph_edges` (`from_kind`/`from_id` upstream, `to_kind`/`to_id` downstream, `condition`,
 `state`, and the upstream's status, title, workflow and host, since a finished upstream is no longer
 a node; a dependency on a proposal that has started a run points at the run). `workflow_dag.ts`
 reads both through `/api/sql` and lays them out with no library: connected groups first, most
 urgent first, in columns left to right (each node right of everything it waits on, columns
 ordered to cut crossings), then standalone nodes in a grid; a finished upstream is a small settled
-node. Each node shows its state, step N/M and title with a bar of its steps, host and any Grimm
-link; edges show `waiting` (moving dashes), `satisfied`, `blocked` or `overridden`, and
+node. Each node shows its state, step N/M and title with a bar of its steps and host; edges show `waiting` (moving dashes), `satisfied`, `blocked` or `overridden`, and
 `on_any_finish`. Hovering, focusing or clicking a node lights its upstream and downstream path;
 clicking opens its details (why it is queued, its question, what it waits on and holds up, each
-one a link) with its reply, review or run link and its Grimm sessions. Drag pans, ⌘/Ctrl + scroll
+one a link) with its reply, review or run link. Drag pans, ⌘/Ctrl + scroll
 or a pinch zooms, `+`, `-` and `0` (Fit) work from the keyboard, Escape clears; a legend chip
 lights every node in that state. It re-reads every 5 seconds while the tab is visible and keeps its
-pan, zoom and selection. It is on `/workflows` (below) and in Grimm (Grimm, below).
+pan, zoom and selection. It is on `/workflows` (below).
 
 Each save is a new version (`workflow_versions.definition`); a run keeps the version it started
 with. A run:
@@ -2455,7 +2347,7 @@ with. A run:
      (Temporary secrets, below).
 
      **Pre-approved runs ask only when blocked.** When one of the run's `input` events (from the
-     run page, the API or Grimm) carries Zach's pre-approval or a low-interruption instruction
+     run page, the API or MCP) carries Zach's pre-approval or a low-interruption instruction
      (“Zach pre-approves landing and deploying this task as briefed”, “Ask Zach only if you're
      absolutely blocked”, “Don't stop to ask unless…”; `workflow.PreApproves`), an ask must say
      what blocks the run: `--blocked-by destructive|credential|security|money|scope-change|other`,
@@ -2510,18 +2402,8 @@ when the orchestrator asks with `--secret`.
 
 **At launch.** Run proposals may declare optional secret slot metadata (up to 10 slots: `name`,
 `purpose`, `username`, `multiline`; never values) via `secretSlots` on `POST /api/workflow-proposals`
-/ MCP `propose_mutation` or repeatable `--secret-slot` / `--multiline-secret-slot` on
-`intelligence grimm ctl workflow request` (`workflow_proposals.secret_slots`, projected on
-`workflow_proposal_status`, `grimm_workflow_run_status` and `grimm_session_workflow_items`). On
-Grimm, a pending run proposal's card (in the thread and under **Needs you**) shows its declared
-slots inline when it has any: an `N secrets` tag in the card head, an **N secrets requested ·
-Optional** box naming each slot with its purpose and username, and a masked field for each (a
-password input, or a masked text area for a multiline slot, with Show/Hide). **Approve & start**
-(which counts the filled ones, `Approve & start (2 secrets)`) sends the filled values as `secrets`
-on the same approve call; blank slots stay optional. Typed values are held only in field values
-and page memory across live rerenders, never in markup, and are dropped once the proposal is
-approved, denied or decided elsewhere. A proposal without slots keeps its compact card. On the
-proposal review page
+/ MCP `propose_mutation` (`workflow_proposals.secret_slots`, projected on
+`workflow_proposal_status`). On the proposal review page
 (`/workflow-proposals/{id}`), declared slots render as optional masked fields (`autocomplete="new-password"`,
 with Show/Hide) above **Approve run**, alongside **+ Add secret** for ad-hoc launch secrets; both
 manual start forms (`/workflows` New task composer and `/workflows/{id}` Run modal) also offer
@@ -2584,8 +2466,7 @@ For the zrl-bot mailbox it gives the mailbox control tool's exact thread read co
 mailboxes get a SQL command for their received messages in Intelligence. PDW sync status is
 not recorded by Intelligence, so PDW context is suggested only after sync is verified.
 
-The runs list's **What**, the run page's heading, the workflow map's cards and Grimm's workflows
-panel show the run's task summary, one line of at most 280 characters stored in
+The runs list's **What**, the run page's heading, and the workflow map's cards show the run's task summary, one line of at most 280 characters stored in
 `workflow_runs.task_summary` and readable through `/api/sql` with the run's usual account isolation.
 A run can carry it from creation: approving a run proposal copies the proposal's summary (collapsed
 to one line, cut to 280 characters with an ellipsis), a retry keeps the failed run's, and
@@ -3272,438 +3153,6 @@ remain readable in `workflow_runs`, including agent ETAs held through a human wa
 All activity fields are readable through `/api/sql`; status writes use the existing moves API
 (`waitingOn` is the JSON name for `--waiting-on`).
 
-### Grimm
-
-Grimm is the home page (`/`): a multi-agent coding session. One **manager** agent (Claude Opus
-5.5) is the main thread. Zach talks to it; it plans, hires named **workers** on the account's
-plans, routes work and questions to them, reviews what they did and reports back. It is a control
-plane: its instructions send any investigation, research, code reading or multi-step work to
-workers (and real changes to workflows), and keep only trivial lookups (a status, roster or quota
-check, or up to 3–5 fast read-only commands) on the main thread. A plain fix, add or build request
-goes straight to a workflow with a crisp brief (Fast Pass-Through); workers fan out only to swarm,
-investigate or analyze, or when the target is unknown (Deep Research). The workers
-talk to each other and to the manager on the session's **bus**. Every agent is a Paseo agent on
-the session's host, started and steered through the host command queue, so no login or process
-lives on the server, and every bit of a session's state is in the `grimm_*` tables, so a
-redeploy or a restart loses nothing.
-
-- **A session** (`POST /api/grimm/sessions`) is a new git worktree of a repository on a connected
-  host of the account, on its own branch `grimm/<id>`: a session never works on `main` or in a
-  main checkout. With no `repo` it is the host's **desk** checkout (`grimm.DeskRepo`: a
-  directory in `host_repositories` whose base name or project is `desk`, case-insensitively, as
-  answer agents find it), and the new-session form fills desk in for the picked host (each host
-  option's `data-desk`). The form picks `GRIMM_DEFAULT_HOST` when it is online, else the first
-  online host with desk, else the first online host. A desk session is a worktree like any other,
-  because Grimm's agents write files: answer agents may run in desk's checkout itself only because
-  they write nothing there. Its **live-worker cap** is 20 unless set otherwise
-  (1 to 100, `PUT /api/grimm/sessions/{id}` or `/cap N`), shown in the page's header as Workers
-  live/cap. An active session can be **renamed** at any time (`PUT /api/grimm/sessions/{id}`
-  `{"title"}`, 1 to 200 bytes after trimming): the ⋯ menu's Rename session… or the session picker's
-  Rename this session… opens a box under the picker, and the start page's Active sessions list has
-  Rename on each row (Enter saves, Esc cancels). The title is `grimm_sessions.title`, so the header,
-  the picker, the list, the tab title and `/api/sql` all show it. A real change logs a `rename`
-  event and, once the worktree exists, queues `rename_workspace` so the Paseo workspace follows
-  (`Grimm: <title>`, as it was created). A new session starts with the seed directive `grimm.SeedDirective`: never push,
-  deploy, publish, open pull requests or send external messages, with one exception (Zach,
-  2026-11-29): in desk, the manager and its workers land the session's own `work/YYYY-MM-DD-*`
-  notes on desk `main` with desk's `bin/land`, after a secrets check and transient cleanup (desk's
-  `AGENTS.md`), before archiving or ending the session. Other repositories and files are never
-  pushed; production changes go through workflows. Only the human removes the seed directive.
-  When the seed text changes, a migration gives each active session whose seed is still the old,
-  untouched text the new rule as a fresh directive (pushed to running workers with their next
-  message) and removes the old one; removed or human-written rules and archived sessions are left
-  alone. Live managers, whose prompt still has the old rule, receive the new one in their next
-  `[Grimm update]`.
-- **The manager** pre-starts as soon as the worktree is ready, with Grimm's instructions (warm-up
-  or the human's first message if already sent). By default it runs on the best eligible Claude
-  Opus 5.5 (`claude/claude-opus-5-5`) entry of the account's model groups on the host (the
-  balancer, below), in `bypassPermissions`; the new-session form also lets you choose any
-  available non-disabled manager model on the host (such as Antigravity Gemini 4 Neon Medium,
-  Sonnet, Codex, etc., with thinking/effort level where applicable), shown in the session header.
-  A Codex manager can also take a **speed** (Speed in the form, `managerServiceTier` in
-  `POST`/`PUT /api/grimm/sessions`): empty for Paseo's default, `priority` (Fast) or `ultrafast`,
-  as a workflow's Codex orchestrator's `serviceTier`. It is passed to Paseo when the manager agent
-  is made, as the `service_tier` feature value Codex gets on every turn; any other provider, or an
-  unknown tier, is refused, and switching the manager off Codex drops it. Changing a live Codex
-  manager's speed starts a new one with rebuilt context, as changing its model does. The session
-  keeps the request (`grimm_sessions.requested_manager_service_tier`), each manager the speed it
-  started at (`grimm_managers.service_tier`), and `grimm_session_status.manager_service_tier` and
-  the header show it. A worker can be hired at a speed too (`ctl hire --speed priority|ultrafast`,
-  `/spawn --speed`, `serviceTier` in a hire): with no provider named that makes it a Codex hire,
-  and it is kept in `grimm_workers.service_tier`.
-  A message sent while it works joins the running turn (`send_message` steer); Stop cancels the
-  turn; `/new` archives it, and the next message starts a fresh one (the thread keeps its
-  history). Its words, live reasoning and tool calls are its transcript, which `grimm_thread`
-  merges with the thread's own rows (Zach's messages, updates, command output, notices).
-- **Workers** are hired by the manager (`intelligence grimm ctl hire`) or by Zach (`/spawn`,
-  `/fanout N`), each under the session's advisory lock: the cap is checked, the balancer picks the
-  plan, and the `starting` row and its `create_agent` command are written in one transaction. A
-  worker gets a name from a fixed pool (or the one asked for, made unique), the session's
-  directives, its peers' names and its task. The supervisor (one goroutine per server, working from
-  the tables alone) follows each worker's agent in the host's reports: when one finishes a turn
-  its last reply is kept (`last_response`) and the manager is woken with it. A worker idle for 10
-  minutes after its turn ended, with no undelivered news, is archived (`worker_auto_archived`).
-  A worker whose agent is missing from its connected host for 60 seconds (three `startGrace`) is
-  marked archived (`worker_gone`, `gone_at`); the 60 seconds run from the later of its turn's
-  start and when it was last known alive (`seen_at`: its agent started, or it posted on the bus),
-  never from the hire, since an agent can take over a minute to start. A gone worker that posts on
-  the bus is un-archived (`worker_unarchived`, warn); one the manager archived stays archived and
-  is flagged (`archived_worker_posted`, warn). Archiving a worker drops its undelivered news
-  except a `result`, `question` or `blocker`.
-- **Waking the manager**: news (a worker finished or failed, a bus message to `grimm`) is queued in
-  `grimm_wakeups` and sent as one "[Grimm update]" message once the manager is idle and the news
-  has settled for 750 ms (2 seconds for an Antigravity manager, which cannot be steered); the
-  supervisor arms a timer for the rest of the wait rather than waiting for its next pass. Bus
-  `question` and `blocker` posts bypass that debounce and wake the manager (or parent worker)
-  immediately, never folded, with the kind shown in the wakeup and thread update. News about a worker the manager archived since is dropped, except a `result`, `question` or `blocker` (`grimm_wakeups.kind`), which always goes, and a worker that
-  posted its result to `grimm` is not news again when its turn ends. A linked workflow run wakes
-  the manager only for actionable news: a proposal rejected, expired or stale (or approved into a
-  run already waiting or finished), first queueing after start (not an approval straight into the
-  queue), a queue reason that changes category (memory, CPU, load, runs ahead, host away) or has
-  waited `QueueRenotifyAfter` (2 hours), a 3rd or later send-back (counted from
-  `workflow_run_events` with kind `back` for the run), a `waiting` ask (clarification, human
-  sign-off or secret), a stall or a terminal state. Routine news (approve-and-start into a normal
-  start status — `starting`, `running`, `queued`, `finding_project`, `waiting_dependency` — a
-  queue re-check in the same category, a dequeue, `starting` to `running`, the 1st and 2nd
-  send-back, entering a sign-off step while not `waiting`, or an ordinary step advance) still goes
-  to `grimm_events`, and is kept as one undelivered `grimm_wakeups` row per run (`wakes_manager =
-  false`, `fold_key = 'run:<id>'`) that rides along as a one-line "Background status" in the next
-  real update; `pending_updates` counts only wakeups that wake the manager.
-- **Nudges**: so the human need not keep asking "status?", the supervisor wakes whoever watches
-  something that stopped moving, once. A linked run that has not moved (a change of status or
-  step; `grimm_workflow_runs.moved_at`) for `StallAfter` (45 minutes) while queued, waiting on a
-  dependency (`waiting_dependency`, `dependency_blocked`) or on one step (`starting`,
-  `finding_project`, `running`) wakes the manager once (`workflow_no_movement`,
-  `stall_notified_at`, cleared when it moves), with what it waits on and what to do: move it to
-  another host or propose a devbox, look with `workflow peek`, or give the human a new ETA. For a
-  queued run that wakeup is also the queue's latest notice, so the `QueueRenotifyAfter`
-  re-notifications keep their spacing, and a queue wakeup the manager already got stands in for
-  it. A run waiting on the human (`waiting`) or `stalled` gets no such wakeup. A worker on a turn
-  with no transcript entry or bus post for `QuietWorkerAfter` (6 minutes) wakes its parent (the
-  manager for a top-level worker) once per turn (`worker_quiet`, `grimm_workers.quiet_notified_at`).
-  When a linked run of a batch (two or more of the session's runs, the ones still going and those
-  that finished since the earliest of them started) finishes, its wakeup carries one folded line
-  on the whole batch, such as `Batch: 3/5 landed; 1 failed; 1 running (~20m ETA)` (the latest
-  display-safe ETA; `workflow_batch` in `grimm_events`); a routine step in the batch still folds.
-- **Linked runs**: `grimm_workflow_runs` links a session to a workflow run (surrogate `id`, the
-  `proposal_id` of a run the session requested, else null, the `run_id`, a `mode` and a
-  `link_status`), and `grimm_workflow_run_status` reads each link with its run (`run_id` is
-  `coalesce(g.run_id, p.started_run_id)`; a tracked run reads `proposal_status = 'applied'`). A run
-  the session requested is `requested`. The manager follows any other run of the account with
-  `intelligence grimm ctl workflow track <run>` (`watch`, no approval; several sessions may track a
-  run, at most `MaxTrackedRunsPerSession` (10) each, and the thread gets a short notice): `workflow
-  status/events/peek` and `[Grimm update]` wakeups work on it; `untrack <run>` releases it (no more
-  reads or wakeups, and the page drops it). Tracking is the monitoring half of a link; `ctl attach`
-  (below) only puts an item's inline controls in the chat for the human, with no wakeups, reads or
-  input. A tracked run is one of the session's items already, so attaching or prefilling it adds
-  no `grimm_workflow_attachments` row, and an attachment of a run the session tracks is not shown
-  twice (`grimm_session_workflow_items` lists it once, `source = 'tracked'`; untracked, an earlier
-  attachment shows again). `workflow steer <run> --reason R` asks to send it
-  input and cancel it: the link is `steer`/`pending` and the thread gets an inline Approve/Deny
-  card (and a phone push; `ctl attach <run|link>` re-posts it) naming the session that steers it
-  now. Only the signed-in human decides (`POST /api/grimm/sessions/{id}/run-links/{lid}/approve`
-  or `/deny`); approval makes the link the run's one steerer (a partial unique index allows one
-  active `requested` or `steer` link per run) and downgrades the previous steerer, the requesting
-  session included, to `watch`; denial leaves the link `watch`/`denied`, still read-only. Input
-  (rate-limited, refused at a sign-off) and cancel need the active steer; Grimm never approves,
-  denies, answers asks or signs off. A Grimm session's phone gets one push for a linked or
-  steered run's ask (Grimm's own); the board's push leaves that phone out until the link is released.
-- **Grimm's read-only SQL**: `intelligence grimm sql "<query>"` (or `-` for stdin, `--file PATH`;
-  `--limit N`, default 100, at most 10000; `--json` prints `/api/sql`'s `{"columns","rows",
-  "rowCount","truncated"}`), `intelligence grimm schema` and `intelligence grimm describe <table>`
-  are the default way a Grimm agent reads Intelligence: the MCP `query`, `schema_overview` and
-  `describe_table` tools, reached with the host's key through `POST /api/grimm/agent`. The caller
-  must be an agent of an active Grimm session on that host and account (as for every `ctl` and
-  `bus` command); the query runs through the same `runReadonly` as `/api/sql`, in a read-only
-  transaction with the same statement timeout, as the host's account's own read-only role, so it
-  sees only that account's rows and cannot write. Without `--json` it prints tab-separated rows
-  with a header and a row count. Changes stay explicit `ctl` and `bus` commands.
-- **The bus**: `intelligence grimm bus post [--to <name|grimm|all>] [--reply <id>] [--kind chat|handoff|question|blocker|result]`
-  posts as the calling agent (its `PASEO_AGENT_ID`, which must be an agent of an active session of
-  the account on the host whose key made the call). `--reply <id>` links a post to a parent bus
-  message (`grimm_messages.reply_to`; `--to` defaults to the parent's sender) and `bus thread <id>`
-  prints the full thread (root and all descendants, chronological). Each reader (`grimm` or a
-  worker) keeps a read cursor in `grimm_bus_reads`: `bus read [--limit N] [--mine] [--unread]`
-  shows unread messages first and advances the reader's cursor to the highest message shown. The
-  manager's wakeup also lists open bus `question` posts that nobody has replied to yet. `question`
-  and `blocker` wake `grimm` (or a parent worker) immediately without debounce; `handoff` requires
-  `--to <worker>` (refused for `grimm` or `all`) and goes straight into that worker's session;
-  `chat --to all` wakes nobody. A message to a worker goes straight into its session; one to `grimm`
-  wakes the manager. This keeps each agent to its own name and role; it is not a wall between the
-  agents of one host, as each of them can read the host's key and name another agent (the trust
-  `intelligence workflow` gives a run's agents). The host's key is the boundary.
-- **Results**: a worker posts its result once, `bus post --to grimm --kind result --summary "<one
-  line>" --artifact PATH[@commit]...`. The row keeps the full body; `grimm_messages.data` keeps
-  `summary` and `artifacts` (`[{path, commit}]`). The manager's wakeup carries the summary, the
-  artifacts and `bus show <id>`, never a cut body: a post to `grimm` over 1500 characters
-  (`MaxUnsummarizedPost`) with no summary, or a summary over 400 characters (`MaxResultSummary`)
-  or on two lines, is refused with a hint, and a shorter post without a summary arrives whole.
-  `bus show <id>` prints one bus message in full. `ctl result <name>` prints the worker's newest
-  bus result (summary, artifacts, body), noting one from before its current task, and falls back
-  to its final reply (`grimm_workers.last_response`) when it has posted none.
-- **Directives**: standing rules every agent inherits. A new one is pushed at once to each worker on
-  a turn and held for an idle one until its next message, at most once each
-  (`grimm_directive_deliveries`).
-- **The balancer** is Intelligence's: `grimm_quota` is the session host's model group entries
-  (`model_group_candidates`, with its eligibility and headroom score), less 15 points for each of
-  the session's live workers on the same login and window, so hires spread across plans. Grimm's
-  role policy then decides: reviewers, checkers and auditors run on `claude/claude-opus-5-5` only;
-  verifiers prefer Opus 5.5, never run on Gemini and never share a live builder's vendor; builders
-  avoid a live verifier's vendor when they can; gemini and muse are never picked.
-- **Only the manager** may hire, message, stop, archive, peek at or wait on workers, or add and
-  remove directives; a worker may read the directives and read and post on the bus. The seed
-  directive can be removed only by Zach, on the page. The exceptions are a worker tree (below) and
-  reading: any worker may `peek` at and read the `result` of itself, and a review worker (role
-  `reviewer`, `checker`, `auditor` or `verifier`) those of any worker in its own session, so it can
-  read the work it reviews; it still cannot message, stop or archive them. Every lookup is within
-  the caller's session: another session's workers are never found.
-- **Worker trees**: `ctl hire --budget N` (or `budget` on `POST /api/grimm/sessions/{id}/workers`)
-  gives the new worker a hire budget (`grimm_workers.hire_budget` is what is left of it,
-  `hire_budget_granted` what it was given; 0, the default, keeps it flat). Such a worker may hire
-  sub-workers (`parent` = it, `depth` = its depth + 1); each hire costs 1 plus the budget it hands
-  down. A worker may say, peek, result, wait (no names: its live children), stop and archive only
-  its own descendants (`authorize`, a recursive walk of `parent`); directives and workflow
-  requests and changes stay the manager's. Limits: a tree at most `grimm_sessions.max_depth`
-  levels deep (2 by default, at most 3; `maxDepth` on `PUT /api/grimm/sessions/{id}`), 5 live
-  children per worker, 3 hires a minute per worker, and the session cap counts the whole tree,
-  with its last 2 slots kept for the manager. A sub-worker's turn end, and a `result` or
-  `question` it posts to an ancestor, are queued for its parent (`grimm_wakeups.recipient`; `''`
-  is the manager) and sent as one "[Grimm update from your sub-workers]" message once that parent
-  is idle, as for the manager. The manager gets one folded line for each sub-hire, sub-worker
-  question and parent waiting on its children, not a wakeup: a parent that ends its turn while a
-  sub-worker works, or news for it waits, is waiting, however often it does so. Its folded waiting
-  line is dropped once it has real news (its result, or a turn end with nothing left to wait on),
-  and a parent is not reported quiet (`QuietWorkerAfter`) while any working sub-worker below it
-  moves, as it writes nothing while it blocks in `ctl wait`. A parent with a live descendant, or
-  news addressed to it, is never auto-archived. Archiving a worker archives its subtree, deepest
-  first, and sends their undelivered `result`, `question` and `blocker` news to the nearest live
-  ancestor; `ctl stop <name>` stops only that worker, `--tree` its working descendants too. A
-  worker that is gone or failed hands its live children to its nearest live ancestor (the manager
-  if none is), which is told once. The page's Team panel shows the team as a tree, each worker's
-  sub-workers indented under it and collapsible; a parent's card shows its hire budget as used and
-  left and its subtree's live and archived counts, and its toggle a live rollup (working, idle,
-  failed, archived, needing you), so a collapsed tree still says how it is doing. On a phone,
-  whose Fleet tab stands in for the Team panel, each live sub-worker's row follows its parent's,
-  indented by depth, with the same line; the whole tree sits in the group of its most urgent
-  member (one sub-worker that needs you takes it to Needs you), and each row keeps its own status.
-  A failed worker that is not archived counts as live, on the page and in `ctl roster` alike, and
-  a parent's turn that ends in an error always wakes its parent or the manager, even while its
-  sub-workers work. `ctl roster` prints the same tree: a headline rollup of the team, each worker
-  indented under its parent with its budget and subtree counts, then the archived ones with the
-  parent each was under. `ctl peek` with no name prints the latest lines of every live worker the
-  caller manages (the manager's: all; a worker's: its subtree) as a tree, and `ctl peek <name>
-  --tree` one worker and its sub-workers. As for the bus, this keeps agents that follow their
-  prompt in their lane; it is not a security boundary.
-- **Live streaming**: the page's stream (`GET /api/grimm/sessions/{id}/stream`) is server-sent
-  events woken by the change hub (Postgres `NOTIFY`: `grimm:<id>`, the host's reports
-  `agents:<host>`, and each manager's transcript topic), never polled; a transcript update reads
-  only the thread. On the host, every Grimm agent is labelled `intelligence.live`, and the host
-  holds a daemon subscription to those agents' timelines (`agent.timeline.set_subscription`):
-  the daemon pushes each change (`agent_stream`), and the host copies the transcript as each
-  push arrives. A `fast` agent's push that follows on from what the server has is sent as it is
-  (streamed text chunks merged into their entry, tool call updates into their call), without
-  rereading the timeline; a gap or a new epoch falls back to a reread. The manager (`fast`) is
-  otherwise copied at most every 100 ms; workers (`steady`) at most
-  once a second each and 8 a second together, so the host's work is bounded however many
-  workers there are. A worker whose live log is open on a page is `fast` while it is open
-  (`watch_agent`, below). Running agents are still copied every 2 seconds as a fallback. A
-  worker's live log is its own stream (`GET .../workers/{name}/stream`). Each stream starts with
-  a snapshot. The session stream's snapshot is the newest turn-aligned page of the thread (about
-  12 human turns, at most 300 rows, cut at a human message so a turn's "Worked" group and cards
-  never split), whether there are older items, and an opaque `before` cursor. The page reads
-  older pages with `GET /api/grimm/sessions/{id}/thread?before=<cursor>` as it scrolls up, and a
-  link to `#item-<id>` that is not loaded reads `?around=<id>` (the page ending at the item plus
-  the page after it). A reset snapshot while you are scrolled up keeps your place. This scoped
-  read exists alongside `/api/sql` because turn alignment needs a server-side cut; it reads the
-  `grimm_thread` view through the viewer's read-only role. Each event carries an id (the newest
-  thread, bus and activity positions), and a reconnect that sends it back (`Last-Event-ID`, or
-  `?lastEventId=` when the page reconnects after sleep) gets only what came after; growing
-  manager words and reasoning are sent as appended text (`deltas`).
-- **Hosts.** A session's hosts are its manager's, its live workers', its unfinished linked runs'
-  and its pending linked proposals'. The stream sends them as `event: hosts` (also `GET
-  /api/grimm/sessions/{id}/hosts`): each host's newest minute, run and queue counts, the head of
-  its queue's reason, and an admission state (`ok`, `near`, `full` or `unavailable`) against the
-  workflow admission limits. The top bar shows the manager's host as a badge beside the session
-  title, coloured by that state; Fleet (on a phone) and the Team column (wider screens) open with
-  a chip per host. A chip or the badge
-  opens the host's sheet: why its runs queue, CPU, memory and load bars marked at the limits, and,
-  fetched on open and again when the stream changes that host's summary (`GET
-  /api/grimm/sessions/{id}/hosts/{host}`), its queued runs, filesystems, OOM kills and this
-  session's agents there.
-- **Now bar and reconnect banner.** The top of the chat shows, with no manager turn, what the
-  session has under way: each working worker (role and how long its turn has run) and each
-  unfinished linked run (title, step `n/m`, elapsed time, the display-safe ETA of
-  `workflow_run_activity`, and what it waits on: its queue reason or the unfinished runs it depends
-  on), from `grimm_now_running`, with the Needs you count, which opens the tray. A worker opens its
-  Worker Focus, a run its page. One summary line heads it (`2 workers · 3 runs (1 waiting) · next
-  ETA ~20m`); the toggle folds it to that line, which a phone does by default (the choice is kept
-  in the browser), and it hides when nothing runs and nothing needs the human. Above it a banner
-  shows while a message cannot reach Grimm (`grimm_session_connection.state`): the host holds no
-  stream (`host_offline`), its Paseo daemon is down (`paseo_down`), the manager's agent is being
-  resumed (`reconnecting`), the manager failed to start and is being started again, or waits out
-  the backoff before that with a message waiting (`restarting`), or a failed `send_message` waits
-  to be or is being sent again (`retrying`). It says the human's message is queued
-  (`queued_messages`: not sent yet, in a command the host has not run, or in a failed
-  `send_message` that will be sent again) so they do not send it again; the page's own stream
-  dropping shows it too. Both arrive
-  as the stream's `now` event, sent when either view changes.
-- **Workflow map.** **Map** in the top bar (also in ⋯ and the Workflows panel) opens the workflow
-  map (Workflows, above) over the session, with the account's unfinished count on the button
-  (orange when one needs you). It shows **All workflows** or **This session** (the groups holding
-  a run or proposal this session requested, tracks or steers), remembered in the browser; this
-  session's nodes carry a This session tag. A node this session tracks offers **Answer**, **Review**
-  or **Show in this chat**, which closes the map and scrolls to its card (the Needs you tray first)
-  with the reply box focused; another session's node links to that Grimm session. It re-reads
-  every 5 seconds while open, every 30 while closed (for the count), and soon after the stream's
-  `workflow_runs` event. Escape clears a selection, then closes it.
-- **Attachments** use the shared picker and limits (below): images and files go to the manager as
-  references, delivered to its working directory; a message with attachments always goes to the
-  manager, whatever its first word. The thread shows the images, read through `/api/sql`.
-- **File links**: a Markdown `[name](file:///path)` link, a bare `file:///path` (optionally
-  `#L10-L25`), or a relative worktree path (such as `` `work/notes/audit.md` `` or
-  `internal/web/grimm.js`, resolved against `grimm_session_status.worktree`) in the thread, team
-  updates, or worker focus renders as a clickable file pill. Clicking it calls `POST
-  /api/grimm/sessions/{id}/read-file` `{"path"}`, which refuses a path outside the session's
-  worktree, repository or its agents' working directories and queues `read_file` on the session's
-  host (returning 202 `{"commandId","path","name"}`); the page reads the command's result from
-  `commands` through `/api/sql` and shows it in a viewer (rendered or raw Markdown, numbered lines,
-  images, download).
-- **Transcripts** of Grimm sessions' agents are kept after Paseo archives the agents and after the
-  session ends, so the thread and every worker's log stay readable in the UI and through `/api/sql`.
-- **Cross-session workflow actions (`ctl attach`, `ctl workflow prefill`, `ctl needs-you`)**: the
-  Grimm manager can attach (`intelligence grimm ctl attach <id>...`) or prefill
-  (`intelligence grimm ctl workflow prefill <id>`) **any** pending workflow proposal or waiting
-  clarification/sign-off/secret ask belonging to the same account—whether created by this session,
-  another Grimm session, a direct workflow run, email/voice-memo trigger, or external CLI/MCP.
-  `intelligence grimm ctl needs-you` (or `ctl workflow list --all`) lists everything waiting on the
-  human across the account. A batch `ctl attach` attaches the ids that still need the human and
-  lists the rest (already approved, running or finished) as skipped; it answers 409 only when none
-  does. Attached external items are recorded in `grimm_workflow_attachments`,
-  exposed alongside session requests in `grimm_session_workflow_items`, and streamed live so inline
-  buttons and the pinned **Needs you** tray update everywhere as soon as an item is decided in any
-  session, tray, or workflow page. Approve, deny, edit, sign-off, answers, and secrets remain
-  strictly human-only in the browser and account-scoped.
-- **Approve all**: when a Grimm message holds two or more plain pending proposals (requested with
-  `ctl workflow request` or attached with `ctl attach` in the manager's turn, or named by ID), a
-  bar under it lists them with **Approve all (N)** and a
-  **Review in Needs you** link; the cards themselves stay in the tray. A requested proposal joins
-  its turn's reply only while it waits for the human; once decided it shows as its own status card
-  in the turn. The expanded tray shows the
-  same bar for all of its plain pending proposals. One click takes at most 10, the batch route's
-  limit: a bigger group offers **Approve all (10)** for the first 10 shown and notes how many more
-  come after them. The first click asks to confirm inline; the
-  second sends one `POST /api/workflow-proposals/approve-batch`, marks those proposals busy, and
-  then shows what happened (`3 approved`, or `2 approved · 1 failed: <summary>: <reason>`; one that
-  was already approved counts as approved). Sign-offs, asks, secrets, steer requests, devboxes, and
-  proposals with secret slots (`grimm_session_workflow_items.secret_slot_count`), an unapplied
-  Grimm suggestion, or an edit or deny form open stay out and are counted as needing individual
-  review, except that proposals with secret slots are counted on their own (`1 asks for secrets:
-  approve on its own card`), where their fields are. The bar scrolls with the thread; on a phone its button is full width and 44px tall.
-- **Ending a session** (`POST /api/grimm/sessions/{id}/archive` with `{"deleteWorktree": bool}`,
-  or **End session** in the header): opening the confirm dialog inspects the session's worktree
-  (`POST /api/grimm/sessions/{id}/worktree-diff`, which enqueues a `worktree_diff` host command
-  read through `/api/sql`) and asks whether to delete the git worktree (keeping the `grimm/<id>`
-  branch). Clean worktrees default the checkbox to checked; dirty worktrees default it to unchecked
-  and show a browsable unified diff of modified, staged, deleted and untracked files. Confirming
-  stops the manager's turn and every live worker (`cancel_agent`), archives their Paseo agents
-  (`archive_agent`), drops pending wakeups, deletes the worktree (`archive_workspace`) only when
-  `deleteWorktree` is true (default `false`), marks the session archived and moves it out of the
-  active picker into a collapsed **Ended** group (read-only). Pending workflow-request proposals
-  remain open on the Proposals page, and workflow runs already started keep running. After ending,
-  the page opens the next active session or the start-a-session form.
-
-The page's commands, run without a manager turn: `@name <message>`, `/quota`, `/roster`, `/spawn
-[name] [--role R] [--provider P] <task>`, `/fanout N [--review] <task>`, `/remember <rule>`,
-`/forget <n>`, `/directives`, `/bus [N]`, `/stop [name]`, `/archive [name|all]`, `/cap N`, `/new`
-and `/help`. On a phone the header folds the status dot into the session picker (`[Nav]`
-`[● Session ▾]` `[⋯]`), the main view uses three tabs (with **Plans & Quota** and **Standing
-directives** in the `⋯` sheet), consecutive manager reasoning and tool steps fold into a
-collapsible **Worked (N steps)** pill, pending inline actions de-duplicate against the **Needs
-you** tray, the composer uses a single-row `[📎]` `[Message Grimm…]` `[🎤/↑]` bar, worker bus
-updates render as rich Markdown cards (with `system` rows hidden behind a toggle), and Worker
-Focus uses two tabs (**Updates** and **Log**). Each tab keeps its scroll position (Chat pinned to
-its newest message stays pinned).
-
-With `ASSEMBLYAI_API_KEY` set, the composer's mic (or ⌘D/Ctrl+D) dictates into the message box,
-which stays in view, read-only, as the words come in. A large action bar fills the composer's width
-while it listens: **Cancel** (✕, or Esc) on the left drops the dictated words and puts the earlier
-draft back; the elapsed `mm:ss` time and a microphone level meter in the middle (or
-"Connecting…" / "Finishing…"); **Edit** (pencil) and **Send** (↑, or ⌘D/Enter) on the right. Both
-are there even over a draft: the words go in at the cursor, Edit stops and leaves the whole box to
-change, and Send stops and sends it all at once. A spinner shows while the last words arrive. If
-dictation fails, the bar stays open with the reason, **Retry** and **Cancel**, and the box keeps
-what it had. Other pages keep the small dictation row (Cancel, Edit, Send or Done).
-
-- **Needs you** is the tray, expanded, with its count on the tab.
-- **Fleet** lists every run and worker the session tracks, and Grimm itself, grouped by state:
-  needs you, failed or stalled, landing (a running run on its `land` step), running, queued, idle
-  and done today. Each row shows its title, stage `n of m`, host, elapsed time, what it waits on,
-  and a timeline of the update lines and notices about it; a worker's row opens its Worker Focus.
-  The session's host chips (Hosts, above) and a plan headroom strip sit on top.
-- **Chat** shows only the human's and the manager's messages (with the manager's work steps,
-  command output, inline workflow cards and error notices about the human's own message). Update
-  rows and other notices go to Fleet: `grimm_update_subjects` names the worker (`worker`) or run
-  (`run_id`, from the wakeup's `run:<id>` fold key) behind each line of an update row
-  (`item_id`, as in `grimm_thread`), from the wakeups it carried; a line about neither is
-  Grimm's own.
-
-Wider screens keep the three columns (Team, Workflows and Updates on the right, update rows in the
-chat). The page's script is split by surface under `internal/web/ts/grimm/` (thread, header,
-team, fleet, tabs, focus, composer and so on); the roster and Fleet render keyed by worker name
-or run (`keyed.ts`), so a state event that changes one worker or run touches only its node.
-
-#### Sandboxed sessions (Docker)
-
-A Grimm session can run its provider CLI inside an isolated, per-session Docker container on any
-host that has Docker available:
-
-- **Host setup:** build the base image on the host (`docker build -f Dockerfile.sandbox -t
-  intelligence-sandbox:latest .`) and point Paseo's provider override at the wrapper
-  (`intelligence sandbox setup-paseo --provider claude`, which writes
-  `agents.providers.claude.command = ["intelligence", "sandbox", "exec", "--", "claude"]` in
-  `~/.paseo/config.json`). Keep the built-in provider id (`claude`) so unattended modes, usage
-  meters, model groups and Grimm policies keep working unchanged.
-- **Capability reporting:** `intelligence host` probes Docker (`docker info`) and inspects
-  `~/.paseo/config.json` for providers wired to `intelligence sandbox exec`, reporting
-  `container_available`, `container_runtime`, `container_default_image`, `container_providers` and
-  `container_error` on `hosts` (readable via `/api/sql`). `container_available` is true only when
-  Docker is reachable and at least one Paseo provider is configured via `intelligence sandbox
-  setup-paseo`; sandboxed Grimm sessions constrain both the manager and hired workers to
-  `container_providers` so unwrapped providers never silently run unsandboxed on the host. Override
-  the default image with `HOST_SANDBOX_IMAGE`, state directory with `HOST_SANDBOX_STATE_DIR`, or an
-  optional host credential proxy URL with `HOST_SANDBOX_ANTHROPIC_BASE_URL` (otherwise personal
-  host logins under `~/.claude` / `~/.codex` are bind-mounted at runtime—never baked into images).
-- **Lifecycle:** pass `{"sandbox": true, "sandboxImage": "..."}` to `POST /api/grimm/sessions` (or
-  check **Run in Docker sandbox** on the new-session form). Once the session worktree is created,
-  the supervisor enqueues `sandbox_create` before starting the manager; the host starts a hardened
-  container (`--restart unless-stopped --init --network host --cap-drop ALL --security-opt
-  no-new-privileges --pids-limit 512`) with a writable per-session `$HOME` tmpfs, the host
-  `intelligence` binary (`/usr/local/bin/intelligence:ro`) and `~/.config/intelligence:ro` so
-  `intelligence grimm` commands work inside the sandbox, and the worktree (plus its git common dir)
-  bind-mounted at the identical path so diffs, attachments and file links keep working.
-  `intelligence sandbox exec` checks the working directory: sandboxed worktrees restart the
-  container if it was stopped and `docker exec` into it (forwarding `PASEO_AGENT_ID`,
-  `INTELLIGENCE_*` and safe terminal vars), while all other directories `execve` directly into the
-  host binary with zero overhead. Ending the session (`POST /api/grimm/sessions/{id}/archive`)
-  enqueues `sandbox_remove`, stopping and removing the container and its host metadata; the
-  supervisor tracks `container_status` (`pending`, `creating`, `running`, `failed`, `removing`,
-  `removed`, `remove_failed`) in `grimm_sessions` and `grimm_session_status`.
-- **Agent socket (`HOST_SANDBOX_AGENT_SOCK=1`, default off):** new sandboxes never see the host
-  key. The host serves one Unix socket per sandbox, mounted at `/run/intelligence/agent.sock`
-  (`INTELLIGENCE_AGENT_SOCK` in the container), and forwards only `POST /api/grimm/agent` and a
-  run's `moves`, `suggestions`, `answers`, `answer-resolution` and `secrets/fetch` routes, adding
-  the host key host-side and naming the session in `X-Intelligence-Sandbox-Session`; it refuses
-  every other route. The server then serves only that session: its own agents, and runs linked to
-  it in `grimm_workflow_runs` (not released). The CLIs prefer `INTELLIGENCE_AGENT_SOCK` over
-  `host.key`. Such a sandbox mounts neither `~/.config/intelligence` nor the whole lease directory,
-  and runs on a bridge network. Logins are picked per hire, after the sandbox exists, so at the
-  lease directory's path it mounts, read-only, its own login mirror (`sandboxes/<session>` in the
-  lease directory's RAM): each agent's spawn (`intelligence sandbox exec`, on the host) copies its
-  own login, and only it, into the mirror, so no agent sees a login no agent of the session runs
-  on. The host client refreshes the mirrors every 15 seconds (a refreshed token follows, an ended
-  lease is wiped); wiping every lease empties a mirror but keeps its directory, and removing the
-  sandbox wipes it. A restarted host client serves the sockets of existing sandboxes again.
-
 ### Attachments
 
 Workflow task submission (including the Run dialog), workflow run reply and additional-input boxes,
@@ -4156,9 +3605,9 @@ make check-web-dist       # fail if committed internal/web/dist/ differs from a 
 make test-web             # run browser script behaviour tests under Bun + happy-dom
 ```
 
-The migrated browser scripts (`attachments`, `grimm`, `grimm_runs`, `hostalerts`, `localtime`,
-`logins`, `nav`, `pageload`, `pwa`, `submitkeys`, `whatsnew`, `workflow_dag`, plus shared modules
-under `internal/web/ts/grimm/` and `internal/web/ts/workflow_dag/`) live in `internal/web/ts/` and are bundled with Bun
+The migrated browser scripts (`attachments`, `hostalerts`, `localtime`, `logins`, `nav`,
+`pageload`, `pwa`, `submitkeys`, `whatsnew`, `workflow_dag`, plus shared modules under
+`internal/web/ts/lib/` and `internal/web/ts/workflow_dag/`) live in `internal/web/ts/` and are bundled with Bun
 (`scripts/build-web.mjs`, `--target=browser --format=iife`, minification off so source-text tests
 keep passing) into committed `internal/web/dist/*.js` files with the same served names. The
 remaining scripts in `internal/web/*.js` are still plain JavaScript served as written. Committed
@@ -4176,8 +3625,8 @@ TypeScript 7 (`tsc`, the native Go compiler) checks `internal/web/ts/**/*.ts` un
 `moduleDetection: "force"`, no baseline: any error fails `make typecheck`). For the remaining plain
 JS files, `tsconfig.json` covers the page scripts with the DOM library and `tsconfig.sw.json`
 covers the service worker (`sw.js`) with the web worker library. `internal/web/types/globals.d.ts`
-declares the globals the scripts share through `window` (`grimmRuns`, `grimmMd`, `grimmLabels`,
-`dictation`, `modelGroups`, `localTime`, `imageAttachments`).
+declares the globals the scripts share through `window` (`dictation`, `modelGroups`,
+`localTime`, `imageAttachments`).
 
 The errors that remain in the unmigrated `.js` files are listed in `internal/web/typecheck-baseline.json`, keyed by file, code
 and message without line numbers. `make typecheck` (`scripts/typecheck.mjs`) fails on an error
@@ -4193,8 +3642,7 @@ The Go tests that cover the same behaviour call them with `runBunTest`, which sk
 missing except under `CI` or `INTELLIGENCE_REQUIRE_BUN`. The image build runs them in its
 `typecheck` stage, so its Go test stage needs no Bun or Node. No Go test evaluates a browser
 script under Node; `internal/hygiene` fails if one does. (The opt-in Playwright checks, run only
-when `GRIMM_BROWSER_SCRIPT` or `GRIMM_WORKFLOW_BROWSER_SCRIPT` is set, still drive a real browser
-through Node.)
+when a script such as `WORKFLOW_MAP_SCRIPT` is set, still drive a real browser through Node.)
 
 `make typecheck` needs [Bun](https://bun.sh) to install the toolchain (`bun install
 --frozen-lockfile --ignore-scripts` into the git-ignored `node_modules/`); after that Node also
@@ -4302,7 +3750,7 @@ ship no hooks of their own as well:
   reports it with its projects, so `host_repositories.visibility` says which are private.
 - **What they refuse.** `intelligence commit-check` checks the staged lines and the message for the
   account's own data, never a committed list: the ids of its runs and proposals of the last 30 days
-  and its Grimm sessions (any prefix of 8 hex digits or more, dashed or not, in a branch name too),
+  (any prefix of 8 hex digits or more, dashed or not, in a branch name too),
   and the worktree's own run (`intelligence.run` in its config); the names of the private
   repositories its hosts report (owner/name, or the name alone unless the repository as published
   already holds it as a word in a text file: the base for preflight, HEAD for a hook); its hosts'
@@ -4345,26 +3793,10 @@ Every page and read route needs a signed-in account and shows only its own hosts
 browser that is not signed in to `/login`, and an API route answers 401. Only `/healthz`, `/login`,
 the account and enrollment routes, the host binaries and the streams (with a host key) are open.
 
-- `GET /`: Grimm (above): the newest active session, or the form that starts one (`/?new=1`).
-  `GET /grimm/{id}`: a session. The page reads the `grimm_*` views through its stream and makes
-  every change through the routes below.
-- `POST /api/grimm/sessions` `{"host","repo","title","base","maxWorkers"}` (201 `{"id","url"}`);
-  `PUT /api/grimm/sessions/{id}` `{"maxWorkers","title"}`; `POST .../{id}/archive` `{}`.
-- `POST /api/grimm/sessions/{id}/messages` `{"text"}`: to the manager, `@name` or a `/command`
-  (202 `{"messageId"}`); attachments are `[attachment:<id>]` references in the text.
-  `POST .../manager/interrupt` and `.../manager/new` `{}`.
-- `POST /api/grimm/sessions/{id}/workers` `{"role","name","provider","task"}`;
-  `POST .../workers/{name}/message` `{"text"}`, `.../stop` and `.../archive` `{}`;
-  `POST .../archive-workers` `{}`.
-- `POST /api/grimm/sessions/{id}/directives` `{"text"}`; `DELETE .../directives/{seq}`.
-- `POST /api/grimm/sessions/{id}/run-links/{lid}/approve` and `.../deny` `{}`: the human decides a
-  session's request to steer a run (browser session only; 404 for another session's link, 409 once
-  decided).
-- `POST /api/devbox/proposals` `{"sessionId"?}`: quotes a burst devbox now, by hand (Grimm's
-  **Propose devbox**, atop the Team column, or in Fleet on a phone). It makes the detector's checks
-  (a quote within the per-box spend cap, monthly budget headroom, the active-box limit, no other
-  pending proposal) but needs no queue pressure, and it posts the card in that session's thread
-  (else the latest active one) and under Needs you, with no Web Push. 200 `{"proposalId", "provider", "cpus", "ramGiB",
+- `GET /`: redirects to `/workflows`.
+- `POST /api/devbox/proposals` `{"repos"?}`: quotes a burst devbox now, by hand. It makes the
+  detector's checks (a quote within the per-box spend cap, monthly budget headroom, the active-box
+  limit, no other pending proposal) but needs no queue pressure, with no Web Push. 200 `{"proposalId", "provider", "cpus", "ramGiB",
   "hourlyUsd", "estTotalUsd", ...}`; 409 with the check that failed; 503 on a server without
   devboxes.
 - `POST /api/devbox/proposals/{id}/approve` `{"idleTimeoutMin"?, "hardLifetimeMin"?,
@@ -4376,8 +3808,7 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   takes 3 to 7 but has taken over 15, and keeps the rest for the install, unlock and readiness
   checks. An order still undelivered then fails the box; if Robot delivers it later, the orphan
   sweep wipes and cancels it. `devbox_proposal_status` shows
-  how it goes (`devbox_state`, `devbox_error`), and the Grimm stream's `devbox_proposals` event
-  carries it to the card. A Create that fails marks the box `failed` and removes its ephemeral
+  how it goes (`devbox_state`, `devbox_error`). A Create that fails marks the box `failed` and removes its ephemeral
   `hosts` and `host_keys` rows.
 - `POST /api/runtime-images` (the build's manifest.json): host key only, from a permanent host
   named in `RUNTIME_IMAGE_PUBLISHERS` (else 403). Records a pushed runtime image and its catalog in
@@ -4386,14 +3817,6 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   manifest under a published digest.
 - `POST /api/workflow-proposals/approve-batch` `{"ids": [...]}`: **Approve all** for up to 10
   pending proposals (browser session only; per-proposal `results`; see Proposed workflow mutations).
-- `GET /api/grimm/sessions/{id}/stream` and `GET .../workers/{name}/stream`: server-sent events
-  (`state`, `thread`, `bus`, `activity`, `workflow_runs`, `devbox_proposals`, `hosts`,
-  `host_resources`, `now`; `worker`, `entries`), rows of the `grimm_*` views.
-- `GET /api/grimm/sessions/{id}/thread?before=<cursor>&limit=<turns>` or `?around=<item_id>`: one
-  turn-aligned page of `grimm_thread` rows (`limit` 1 to 50 turns, default 12; at most 300 rows),
-  `{"items","more","before"}`, plus `"more_after"` for `around` (404 for an unknown item).
-- `POST /api/grimm/agent` (host key, `X-Paseo-Agent-Id`): an `intelligence grimm` command; `sql`,
-  `schema` and `describe` run one read-only query as the account's read-only role.
 - `GET /api/devboxes`: the account's active burst devboxes and those from the last 24 hours, newest
   first, as JSON: `{"configured", "month_spent_usd", "month_budget_usd", "boxes": [...]}`, each box
   a `devbox_status` row with its `events` (history, oldest first), `runs` (active workflow runs) and
@@ -4541,10 +3964,10 @@ origin (another site's request is refused with 403), and those with a body must 
   "truncated"}`, or 400 with `{"error"}`. At most 10000 rows; 5 seconds per query.
 - `GET /api/host/binary/{os}/{arch}`: the host binary at the server's version.
 - `GET /install-host`: the standalone host installer (`deploy/install-host`) with `HOST_SERVER` defaulted to this server's origin.
-- `GET /dictation.js`: the dictation engine shared by the chat box, the new agent and workspace forms,
-  the new and edit schedule forms, the new task box, the workflow run dialog, the reply to a
-  waiting run and workflow proposal questions. Grimm's chat box opts into its large action bar
-  (`large: true`; Grimm, above); the others use the small row.
+- `GET /dictation.js`: the dictation engine shared by the new agent and workspace forms, the new
+  and edit schedule forms, the new task box, the workflow run dialog, the reply to a waiting run
+  and workflow proposal questions. Each uses the small row; `large: true` gives a composer-wide
+  action bar instead.
 - `POST /api/attachments` with `{"name", "data"}` (base64 file bytes, up to 4 MiB): stores one file
   in `attachments` and answers 201 with `{"id", "reference"}` (see Attachments, above).
 - `GET /attachments.js`: the file and image picker shared by the chat box, the new agent and
@@ -4590,8 +4013,7 @@ origin (another site's request is refused with 403), and those with a body must 
 - `GET /ui.css`: the one stylesheet every page shares, with the top bar (`layout.html`) that links the
   pages.
 - `GET /workflow_dag.js` and `GET /workflow_dag.css`: the workflow map (Workflows, above), loaded by
-  `/workflows` and Grimm. The script sets `window.workflowDag.mount(element, options)` and mounts
-  itself into any `[data-workflow-dag]` element.
+  `/workflows`. The script mounts itself into any `[data-workflow-dag]` element.
 - `GET /workflows`: in this order, a new task (for workflows triggered by a task: pick the
   workflow, which names its host, with the default first and selected), Needs you, the Workflow
   map (with how many are unfinished and how many need you; Hide map folds it away, remembered in
@@ -4693,7 +4115,7 @@ origin (another site's request is refused with 403), and those with a body must 
   project finder (Explicit repository, above).
 - `POST /api/workflow-runs/{id}/start-anyway` with `{}`: a human browser session's override for a
   `dependency_blocked` run: marks its dependencies overridden and releases it (204; refused for any
-  key or Grimm; 409 for a run that is not blocked).
+  key; 409 for a run that is not blocked).
 - `POST /api/workflow-runs/{id}/dependencies` with `{"dependsOn", "dependencyCondition"?}`: adds
   upstream dependencies to a `waiting_dependency` run (204; 400 for a cycle or an unknown id, 409
   for any other status).
@@ -4728,12 +4150,12 @@ origin (another site's request is refused with 403), and those with a body must 
   no-store`) and records the fetch; 404 for a run not of that host and account, 409 when the
   secret is not given yet, wiped, expired or the run has ended, 503 without
   `INTELLIGENCE_SECRETS_KEY`.
-- `POST /api/v2/runs/{id}/credentials` and `POST /api/v2/grimm/sessions/{id}/credentials` with
+- `POST /api/v2/runs/{id}/credentials` with
   `{"container_id", "generation", "image_digest"}` and `Authorization: Bearer <the host key>`: a
   container's `irt_` root (Run credentials, above). 201 `{"credential_id", "token", "generation",
   "hard_expires_at", "idle_timeout_seconds"}` (`Cache-Control: no-store`); 403 when `image_digest`
   is not a published runtime image (`runtime_images.digest`: the container-image allowlist, checked
-  before anything is minted) or for a run or session placed on another host, 404 for none in the account, 409 for one ended, not on the `container`
+  before anything is minted) or for a run placed on another host, 404 for none in the account, 409 for one ended, not on the `container`
   runtime, or held by a newer generation.
 - `POST /api/v2/run-credentials/heartbeat` `{"container_id"}`, `.../revoke` `{"container_id",
   "reason"}` (`container_exit`, `manual` or `anomaly`) and `.../gateway-tokens` `{"container_id",
@@ -5039,11 +4461,6 @@ Server:
   URL) as a member of `intelligence_secret_broker` on every start (Secret broker (V2), above).
 - `PORT`: listen port, default `8080`.
 - `HOST_BINARIES`: where the host binaries are; default `/usr/local/share/intelligence/host`.
-- `GRIMM_DEFAULT_HOST`: optional; the host Grimm's new-session form picks first when it is online
-  (where the manager and its workers run). Unset, the first online host.
-- `GRIMM_CONTAINER_RUNTIME`: optional (V2); `on` lets a Grimm session run on the container runtime
-  (Grimm on containers (V2)); unset or `off`, every session is V1 (Paseo). Anything else stops the
-  server.
 - `WORKFLOW_CONTAINER_RUNTIME`: optional (V2); `on` lets a workflow with `"runtime": "v2"` start
   runs, each in its own run container placed by the pool scheduler (V2 workflow runs); unset or
   `off`, such a run is refused (400) and V1 is untouched. Anything else stops the server.
@@ -5295,10 +4712,9 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   machine per box. Boxes are named `<prefix>-YYYYMMDD-<6 hex>`;
   `DEVBOXES_NAME_PREFIX` sets the prefix (default `devbox`, for example `zrl-devbox`), and in a
   shared account (`DEVBOXES_SHARED_ACCOUNT=1`) the orphan sweep touches only servers named with it.
-  `deploy/devbox/README.md` has the details. To try a box without waiting for queue pressure, use
-  **Propose devbox** at the top of Grimm's Team column (in Fleet on a phone;
-  `POST /api/devbox/proposals`) and approve the card; the box provisions on the server whether or
-  not the page stays open.
+  `deploy/devbox/README.md` has the details. To try a box without waiting for queue pressure,
+  `POST /api/devbox/proposals` and approve the proposal (`POST /api/devbox/proposals/{id}/approve`);
+  the box provisions on the server.
 
 ## License
 

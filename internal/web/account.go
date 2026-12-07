@@ -157,11 +157,6 @@ func accountPage(cfg Config, v viewer) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		var grimmPhoneNotify bool
-		if err := v.pool.QueryRow(r.Context(), `SELECT grimm_phone_notifications FROM accounts`).Scan(&grimmPhoneNotify); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
 		vapidPub := ""
 		if cfg.VAPID != nil {
 			vapidPub = cfg.VAPID.PublicKey
@@ -171,9 +166,8 @@ func accountPage(cfg Config, v viewer) http.HandlerFunc {
 			"Version": cfg.Version, "Username": v.acct.Username, "Hosts": hosts,
 			"MCPTokens": tokens, "MCPTokensSQL": accountMCPTokensSQL,
 			"PushSubs": pushSubs, "PushSubsSQL": accountPushSubsSQL, "VAPIDPublicKey": vapidPub,
-			"StreamClients":           streamClients,
-			"GrimmPhoneNotifications": grimmPhoneNotify,
-			"Now":                     cfg.Now(), "Server": requestOrigin(cfg, r),
+			"StreamClients": streamClients,
+			"Now":           cfg.Now(), "Server": requestOrigin(cfg, r),
 		})
 	}
 }

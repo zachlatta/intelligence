@@ -38,8 +38,8 @@ narrow the query. When truncated, continue with a stable key cursor, not an unbo
 | Expected requests overdue without a checked answer (excludes canceled, not-needed, legacy) | `workflow_runs_unanswered` (includes has_unchecked_sends, steered_to) |
 | Deliverables a run claimed before changing or publishing them | `workflow_run_claims` |
 | Run events, agents, step durations | `workflow_run_events`, `workflow_run_agents`, `workflow_run_step_times` |
-| Who sent a run's input: an MCP token, Grimm or an API key | `workflow_run_events.mcp_token_id`, `grimm_session_id`, `api_key_id` (kind `input`) |
-| Prefilled suggestions and drafted ask replies, and which still wait on the human | `workflow_prefills` (filter `active`; `source` is `mcp` or `grimm`) |
+| Who sent a run's input: an MCP token or an API key | `workflow_run_events.mcp_token_id`, `api_key_id` (kind `input`) |
+| Prefilled suggestions and drafted ask replies, and which still wait on the human | `workflow_prefills` (filter `active`; `source` is `mcp`) |
 | Synced transcript metadata and full entries | `transcripts`, `transcript_entries` |
 | Commands and their results | `commands` |
 | Schedules and their runs | `schedule_status`, `schedule_runs` |
@@ -97,8 +97,7 @@ ask. On a pending run proposal it takes `summary`, `input` (the full brief), `re
 human applies, changes or dismisses them, then approves separately. A definition proposal takes
 only `recommend` and `note`. On a run waiting on an ask, `input` is the drafted reply (it fills
 the reply box), `recommend` is `approve`, `send_back`, `answer` or `deny`, and `note` says why.
-A new MCP prefill replaces the account's earlier pending MCP prefill on the same target; Grimm's
-prefills are kept apart. Nothing is applied, approved, signed off or sent until the human does it.
+A new MCP prefill replaces the account's earlier pending MCP prefill on the same target. Nothing is applied, approved, signed off or sent until the human does it.
 To list the suggestions still waiting on the human, query `workflow_prefills WHERE active`
 (`target_kind`, `proposal_id`, `run_id`, `recommendation`, `note`, `created_by`, `created_at`).
 

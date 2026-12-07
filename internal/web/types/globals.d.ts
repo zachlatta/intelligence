@@ -3,16 +3,8 @@
 // JavaScript. Types stay loose (`any`) until the files that set them move to TypeScript.
 
 interface Window {
-  /** Set by dictation.js; used by grimm.js and the page templates. */
+  /** Set by dictation.js; used by the page templates. */
   dictation?: (options: any) => any;
-  /** Set by grimm.ts: renders Markdown to HTML; grimm_runs.ts reuses it. */
-  grimmMd?: (src: string, names?: string[], worktreeOverride?: string) => string;
-  /** Set by grimm.ts: label and rendering helpers shared with tests and the console. */
-  grimmLabels?: Record<string, any>;
-  /** Set by grimm_runs.ts: run cards and message actions that grimm.ts calls. */
-  grimmRuns?: import("../ts/grimm/types").GrimmRunsAPI;
-  /** Set by workflow_dag.ts: the interactive workflow map /workflows and Grimm mount. */
-  workflowDag?: import("../ts/workflow_dag").WorkflowDagAPI;
   /** Set by model-groups.js. */
   modelGroups?: { groups: () => any; open: (...args: any[]) => any };
   /** Safari before 14.1 names AudioContext this way; dictation.js falls back to it. */

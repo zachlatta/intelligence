@@ -210,18 +210,6 @@ func TestHostPickersExcludeUnreadyAndGoneDevboxes(t *testing.T) {
 	if !slices.Equal(gotTask, want) {
 		t.Errorf("readTaskHosts = %v, want %v", gotTask, want)
 	}
-
-	gHosts, err := grimmHosts(ctx, reader)
-	if err != nil {
-		t.Fatalf("grimmHosts: %v", err)
-	}
-	var gotGrimm []string
-	for _, gh := range gHosts {
-		gotGrimm = append(gotGrimm, gh.Name)
-	}
-	if !slices.Equal(gotGrimm, want) {
-		t.Errorf("grimmHosts = %v, want %v", gotGrimm, want)
-	}
 }
 
 func TestDevboxProposalAcceptsReposOnProposeAndApprove(t *testing.T) {

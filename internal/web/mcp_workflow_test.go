@@ -119,13 +119,13 @@ func TestMCPWorkflowInputSteersARunAsTheToken(t *testing.T) {
 		t.Fatalf("input command = %s %+v", cmd.Kind, args)
 	}
 	succeed(t, host, cmd, `{}`)
-	var mcpID, apiKey, grimmSession string
-	if err := d.Owner.QueryRow(t.Context(), `SELECT coalesce(mcp_token_id::text,''), coalesce(api_key_id::text,''), coalesce(grimm_session_id::text,'')
-		FROM workflow_run_events WHERE run_id=$1 AND kind='input'`, run).Scan(&mcpID, &apiKey, &grimmSession); err != nil {
+	var mcpID, apiKey string
+	if err := d.Owner.QueryRow(t.Context(), `SELECT coalesce(mcp_token_id::text,''), coalesce(api_key_id::text,'')
+		FROM workflow_run_events WHERE run_id=$1 AND kind='input'`, run).Scan(&mcpID, &apiKey); err != nil {
 		t.Fatal(err)
 	}
-	if mcpID != tokenID || apiKey != "" || grimmSession != "" {
-		t.Fatalf("input attribution = mcp %q api %q grimm %q", mcpID, apiKey, grimmSession)
+	if mcpID != tokenID || apiKey != "" {
+		t.Fatalf("input attribution = mcp %q api %q", mcpID, apiKey)
 	}
 	if got := mcpOK(t, h, token, "query", map[string]any{"query": "SELECT mcp_token_id::text FROM workflow_run_events WHERE kind='input'"}); !strings.Contains(got, tokenID) {
 		t.Fatalf("token attribution is not readable with SQL: %s", got)
@@ -221,7 +221,7 @@ func TestMCPWorkflowPrefillOnAPendingRunProposal(t *testing.T) {
 		"recommend": "approve", "note": "Small, safe change",
 	})
 	var statuses []string
-	rows, err := d.Owner.Query(t.Context(), `SELECT status FROM grimm_workflow_prefills WHERE proposal_id=$1 ORDER BY created_at, id`, prop)
+	rows, err := d.Owner.Query(t.Context(), `SELECT status FROM workflow_prefill_entries WHERE proposal_id=$1 ORDER BY created_at, id`, prop)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -236,14 +236,14 @@ func TestMCPWorkflowPrefillOnAPendingRunProposal(t *testing.T) {
 		t.Fatalf("prefill statuses = %v", statuses)
 	}
 	// MCP clients read active prefills with SQL.
-	active := mcpOK(t, h, token, "query", map[string]any{"query": "SELECT id, target_kind, proposal_id, summary, recommendation, note, created_by, session_id FROM workflow_prefills WHERE active"})
+	active := mcpOK(t, h, token, "query", map[string]any{"query": "SELECT id, target_kind, proposal_id, summary, recommendation, note, created_by, source FROM workflow_prefills WHERE active"})
 	for _, want := range []string{prop, "Fix the help page and its links", "approve", "Small, safe change", "mcp:" + tokenID, `"rowCount":1`} {
 		if !strings.Contains(active, want) {
 			t.Fatalf("workflow_prefills lacks %q: %s", want, active)
 		}
 	}
 	var prefillID string
-	if err := d.Owner.QueryRow(t.Context(), `SELECT id::text FROM grimm_workflow_prefills WHERE proposal_id=$1 AND status='pending'`, prop).Scan(&prefillID); err != nil {
+	if err := d.Owner.QueryRow(t.Context(), `SELECT id::text FROM workflow_prefill_entries WHERE proposal_id=$1 AND status='pending'`, prop).Scan(&prefillID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -270,7 +270,7 @@ func TestMCPWorkflowPrefillOnAPendingRunProposal(t *testing.T) {
 	}
 	var summary, pfStatus string
 	if err := d.Owner.QueryRow(t.Context(), `SELECT p.status, p.input, p.summary, pf.status FROM workflow_proposals p
-		JOIN grimm_workflow_prefills pf ON pf.id=$2 WHERE p.id=$1`, prop, prefillID).Scan(&status, &input, &summary, &pfStatus); err != nil {
+		JOIN workflow_prefill_entries pf ON pf.id=$2 WHERE p.id=$1`, prop, prefillID).Scan(&status, &input, &summary, &pfStatus); err != nil {
 		t.Fatal(err)
 	}
 	if status != "pending" || input != "Fix the help page, and check every link." || summary != "Fix the help page and its links" || pfStatus != "accepted" {
@@ -282,7 +282,7 @@ func TestMCPWorkflowPrefillOnAPendingRunProposal(t *testing.T) {
 
 	// Dismiss: browser-only, account-scoped, once.
 	mcpOK(t, h, token, "workflow_prefill", map[string]any{"target": prop, "recommend": "deny", "note": "Changed my mind"})
-	if err := d.Owner.QueryRow(t.Context(), `SELECT id::text FROM grimm_workflow_prefills WHERE proposal_id=$1 AND status='pending'`, prop).Scan(&prefillID); err != nil {
+	if err := d.Owner.QueryRow(t.Context(), `SELECT id::text FROM workflow_prefill_entries WHERE proposal_id=$1 AND status='pending'`, prop).Scan(&prefillID); err != nil {
 		t.Fatal(err)
 	}
 	ts := h.(*testServer)
@@ -350,7 +350,7 @@ func TestMCPWorkflowPrefillDraftsAWaitingAskReply(t *testing.T) {
 	mcpOK(t, h, token, "workflow_prefill", map[string]any{"target": run[:8], "input": "eu-west-1", "recommend": "deny"})
 	mcpOK(t, h, token, "workflow_prefill", map[string]any{"target": run[:8], "input": "us-east-1", "recommend": "answer", "note": "Matches production"})
 	var n int
-	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM grimm_workflow_prefills WHERE run_id=$1 AND status='pending' AND session_id IS NULL`, run).Scan(&n); err != nil || n != 1 {
+	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM workflow_prefill_entries WHERE run_id=$1 AND status='pending'`, run).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("pending ask prefills = %d %v", n, err)
 	}
 

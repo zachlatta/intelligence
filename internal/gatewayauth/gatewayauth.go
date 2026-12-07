@@ -39,8 +39,7 @@ type Grant struct {
 	CredentialID    string // the derived_credentials row
 	RunCredentialID string // "": host-scoped
 	AccountID       int64
-	RunID           string // "" for a session's or a host-scoped token
-	SessionID       string
+	RunID           string // "" for a host-scoped token
 	Host            string
 	Providers       []string
 	Routes          []string
@@ -163,14 +162,14 @@ func (v *Verifier) lookup(ctx context.Context, hash []byte, now time.Time) (Gran
 		revoked, rootDead         bool
 	)
 	err := v.DB.QueryRow(ctx, `SELECT d.id::text, coalesce(d.run_credential_id::text, ''), d.account_id,
-			coalesce(r.run_id::text, ''), coalesce(r.grimm_session_id::text, ''), d.host, d.providers, d.routes,
+			coalesce(r.run_id::text, ''), d.host, d.providers, d.routes,
 			d.budget_usd::float8, coalesce(d.cap_tokens, 0), d.expires_at, d.revoked_at IS NOT NULL,
 			coalesce(r.revoked_at IS NOT NULL OR r.suspended_at IS NOT NULL, false),
 			r.hard_expires_at, coalesce(r.last_used_at, r.created_at) + r.idle_timeout
 		FROM derived_credentials d
 		LEFT JOIN run_credentials r ON r.id = d.run_credential_id
 		WHERE d.token_hash = $1 AND d.kind = 'gateway'`, hash).
-		Scan(&g.CredentialID, &g.RunCredentialID, &g.AccountID, &g.RunID, &g.SessionID, &g.Host, &g.Providers, &g.Routes,
+		Scan(&g.CredentialID, &g.RunCredentialID, &g.AccountID, &g.RunID, &g.Host, &g.Providers, &g.Routes,
 			&g.BudgetUSD, &g.CapTokens, &expires, &revoked, &rootDead, &rootHard, &idleAt)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):

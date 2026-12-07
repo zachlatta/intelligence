@@ -16,8 +16,6 @@ import (
 	"regexp"
 	"strings"
 	"time"
-
-	"github.com/zachlatta/intelligence/internal/sandbox"
 )
 
 // gitCredentialRoute is the agent socket's route for `intelligence git-credential get`
@@ -30,18 +28,6 @@ var runAgentRoute = regexp.MustCompile(`^/api/workflow-runs/([0-9a-f]{8}-[0-9a-f
 
 // maxMoveBody bounds a request to a run route through the socket.
 const maxMoveBody = 8 << 20
-
-// GrimmAgentRoute is the server's route for `intelligence grimm` (grimm.AgentPath): a Grimm
-// session container's agents (its manager and workers) call it through the socket.
-const GrimmAgentRoute = "/api/grimm/agent"
-
-// SessionHeader names the Grimm session a socket's request comes from (sandbox.SessionHeader), so
-// the server serves only that session's own agents with the host key the socket adds.
-const SessionHeader = sandbox.SessionHeader
-
-// maxGrimmBody bounds a request to the Grimm route through the socket (the server takes 1 MiB of
-// text plus its framing).
-const maxGrimmBody = (1 << 20) + (64 << 10)
 
 // Headers the agent socket sets on a move that changes step or records a review, for the server's
 // gate checks (README, V2 workflow runs, Gate attestations). An agent cannot set them: the socket
@@ -148,7 +134,7 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	runID, container, root := p.r.st.RunID, p.r.st.Container, p.r.currentRoot()
 	var target string
 	var body io.Reader
-	var withRoot, stamp, session bool
+	var withRoot, stamp bool
 	switch {
 	case r.URL.Path == gitCredentialRoute:
 		var in struct {
@@ -163,18 +149,6 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		b, _ := json.Marshal(map[string]string{"container_id": container, "host": in.Host, "path": in.Path})
 		target, body, withRoot = "/api/v2/run-credentials/git-credential", bytes.NewReader(b), true
-	case p.r.st.Session && r.URL.Path == GrimmAgentRoute:
-		// The session's manager and workers run `intelligence grimm` (hire, bus, wait, ...).
-		b, err := io.ReadAll(io.LimitReader(r.Body, maxGrimmBody+1))
-		if err != nil || len(b) > maxGrimmBody {
-			sockMessage(w, http.StatusRequestEntityTooLarge, "the request is over 1 MiB")
-			return
-		}
-		target, body, session = GrimmAgentRoute, bytes.NewReader(b), true
-	case p.r.st.Session:
-		// A Grimm session's container is no workflow run: it has no run routes to call.
-		sockMessage(w, http.StatusForbidden, "a Grimm session's agent socket serves only its git-credential and grimm routes")
-		return
 	default:
 		m := runAgentRoute.FindStringSubmatch(r.URL.Path)
 		if m == nil || m[1] != runID {
@@ -210,10 +184,6 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(key))
 	if withRoot {
 		req.Header.Set(runTokenHeader, root)
-	}
-	if session {
-		// The session is the host's word (its container is keyed by it), never the caller's.
-		req.Header.Set(SessionHeader, runID)
 	}
 	if stamp {
 		// What the run's HEAD and agents are, from the host, never from the agent: the server's gate

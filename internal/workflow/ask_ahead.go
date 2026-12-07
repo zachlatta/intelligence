@@ -158,7 +158,6 @@ func (e *Engine) keepAheadAsk(ctx context.Context, tx pgx.Tx, runID, msg string)
 	p := askPush(r.Account, r.ID, label, ahead.Note)
 	p.msg.SuppressAndroidBrowserIfSSE = e.recordRunNotification(ctx, tx, r.Account, r.ID, "workflow_ask", label, p.msg)
 	if e.Push != nil {
-		p.excludeSubs = grimmPhonePushSubs(ctx, tx, r.ID)
 		addPush(ctx, p)
 	}
 	title := ""

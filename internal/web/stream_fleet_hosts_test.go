@@ -34,7 +34,7 @@ func TestHelloNamesTheAccountsHosts(t *testing.T) {
 }
 
 // A host's hello carries what its account's public repositories must not name: the private
-// repositories its hosts report and its recent runs, proposals and sessions. The stream sends them
+// repositories its hosts report and its recent runs and proposals. The stream sends them
 // again when they change (a run made since the hello). An old run, a public repository and another
 // account's are not sent.
 func TestHelloSendsPrivateReposAndRecentIDs(t *testing.T) {
@@ -73,7 +73,7 @@ func TestHelloSendsPrivateReposAndRecentIDs(t *testing.T) {
 	recent, old := newRun("1 day"), newRun("90 days")
 	// an unfinished run is sent whatever its age, queued or stalled as much as running
 	stalled, queued := runWith("stalled", "90 days"), runWith("queued", "90 days")
-	var proposal, session string
+	var proposal string
 	if err := d.Owner.QueryRow(ctx, `INSERT INTO workflow_proposals (account_id, proposer, operation, workflow_id, summary, input, status, host, created_at, expires_at, secret_slots)
 		VALUES ($1, 'host:host-1', 'run', $2, 'next', 'work', 'pending', 'host-1', now(), now() + interval '7 days',
 		'[{"name":"ledger/SLOT_KEY","purpose":"x"}]') RETURNING id::text`,
@@ -89,10 +89,6 @@ func TestHelloSendsPrivateReposAndRecentIDs(t *testing.T) {
 		h.acct.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.Owner.QueryRow(ctx, `INSERT INTO grimm_sessions (account_id, host, repo, title, branch)
-		VALUES ($1, 'host-1', '/w/app', 'S', 'g-s') RETURNING id::text`, h.acct.ID).Scan(&session); err != nil {
-		t.Fatal(err)
-	}
 
 	b := openStream(t, h, "host-1")
 	p := b.hello.Private
@@ -105,7 +101,7 @@ func TestHelloSendsPrivateReposAndRecentIDs(t *testing.T) {
 	has := func(p *hostclient.FleetPrivate, kind, id string) bool {
 		return slices.Contains(p.IDs, hostclient.RecentID{Kind: kind, ID: id})
 	}
-	for _, want := range []hostclient.RecentID{{Kind: "run", ID: recent}, {Kind: "proposal", ID: proposal}, {Kind: "session", ID: session},
+	for _, want := range []hostclient.RecentID{{Kind: "run", ID: recent}, {Kind: "proposal", ID: proposal},
 		{Kind: "run", ID: stalled}, {Kind: "run", ID: queued}} {
 		if !has(p, want.Kind, want.ID) {
 			t.Errorf("hello ids %+v lack %+v", p.IDs, want)

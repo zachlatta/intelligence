@@ -16,7 +16,7 @@
 //   active()  optional: whether keyboard shortcuts should act on this box (e.g. an open dialog)
 //   insertOnly optional: always put the words in at the cursor and never send, even into an empty
 //             box (a form that saves only on its own button, like a schedule's edit form)
-//   large     optional: a composer-wide action bar (Grimm's) instead of the small row: Cancel (X) on
+//   large     optional: a composer-wide action bar instead of the small row: Cancel (X) on
 //             the left, an elapsed mm:ss timer and a microphone level meter in the middle, Edit
 //             (pencil) and Send (arrow) on the right. It always offers Edit and Send, even over a
 //             draft (the words go in at the cursor; Send sends the whole box). A failure keeps the

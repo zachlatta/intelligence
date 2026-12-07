@@ -36,7 +36,7 @@ import (
 var (
 	ErrUnauthorized = errors.New("run or gateway credential not accepted")
 	ErrBadRequest   = errors.New("bad secret request")
-	ErrNotFound     = errors.New("no such run, session or catalog entry for this account")
+	ErrNotFound     = errors.New("no such run or catalog entry for this account")
 	ErrEngine       = errors.New("the catalog entry's engine is not configured in this broker")
 )
 
@@ -75,20 +75,15 @@ func (b *Broker) now() time.Time {
 	return now().UTC().Truncate(time.Microsecond)
 }
 
-// Owner is what a request is for: one workflow run or one Grimm session.
+// Owner is what a request is for: one workflow run.
 type Owner struct {
-	RunID     string `json:"run_id,omitempty"`
-	SessionID string `json:"grimm_session_id,omitempty"`
+	RunID string `json:"run_id,omitempty"`
 }
 
-func (o Owner) ok() bool {
-	return (o.RunID == "") != (o.SessionID == "") && (isUUID(o.RunID) || isUUID(o.SessionID))
-}
+func (o Owner) ok() bool { return isUUID(o.RunID) }
 
-// args are the owner as the run_id and grimm_session_id columns take it: one id, the other NULL.
-func (o Owner) args() (any, any) {
-	return nullable(o.RunID), nullable(o.SessionID)
-}
+// args is the owner as the run_id column takes it.
+func (o Owner) args() any { return o.RunID }
 
 // nullable is s, or NULL when s is empty.
 func nullable(s string) any {
@@ -132,14 +127,8 @@ type principals struct {
 func (b *Broker) principals(ctx context.Context, q querier, account int64, o Owner) (principals, error) {
 	var p principals
 	var repo, repoURL string
-	var err error
-	if o.RunID != "" {
-		err = q.QueryRow(ctx, `SELECT workflow_id::text, repo, coalesce(repo_url, '') FROM workflow_runs WHERE id = $1::uuid AND account_id = $2`,
-			o.RunID, account).Scan(&p.workflowID, &repo, &repoURL)
-	} else {
-		err = q.QueryRow(ctx, `SELECT repo FROM grimm_sessions WHERE id = $1::uuid AND account_id = $2`,
-			o.SessionID, account).Scan(&repo)
-	}
+	err := q.QueryRow(ctx, `SELECT workflow_id::text, repo, coalesce(repo_url, '') FROM workflow_runs WHERE id = $1::uuid AND account_id = $2`,
+		o.RunID, account).Scan(&p.workflowID, &repo, &repoURL)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return p, ErrNotFound
 	}
@@ -239,7 +228,7 @@ type Decision struct {
 
 const maxRequests = 64
 
-// Evaluate records what a run or session requests and says what each comes to: requested ∩
+// Evaluate records what a run requests and says what each comes to: requested ∩
 // granted, and what each granted one waits on. A per_run grant asks for its approval here, once,
 // so it can be shown with the run's own approval. The caller is the server, at admission.
 func (b *Broker) Evaluate(ctx context.Context, account int64, o Owner, reqs []Requested) ([]Decision, error) {
@@ -259,12 +248,12 @@ func (b *Broker) Evaluate(ctx context.Context, account int64, o Owner, reqs []Re
 		if err != nil {
 			return err
 		}
-		run, session := o.args()
+		run := o.args()
 		out = out[:0]
 		for _, req := range reqs {
-			if _, err := tx.Exec(ctx, `INSERT INTO secret_requests (account_id, run_id, grimm_session_id, name, delivery, source, why, access)
-				VALUES ($1, $2, $3, $4, nullif($5, ''), $6, $7, nullif($8, '')) ON CONFLICT DO NOTHING`,
-				account, run, session, req.Name, req.Delivery, req.Source, req.Why, req.Access); err != nil {
+			if _, err := tx.Exec(ctx, `INSERT INTO secret_requests (account_id, run_id, name, delivery, source, why, access)
+				VALUES ($1, $2, $3, nullif($4, ''), $5, $6, nullif($7, '')) ON CONFLICT DO NOTHING`,
+				account, run, req.Name, req.Delivery, req.Source, req.Why, req.Access); err != nil {
 				return err
 			}
 			d := Decision{Name: req.Name}
@@ -285,8 +274,7 @@ func (b *Broker) Evaluate(ctx context.Context, account int64, o Owner, reqs []Re
 			if r.Engine == "pdw" {
 				// What the run asked for when it was first recorded: a repeated request changes nothing.
 				var asked *string
-				if err := tx.QueryRow(ctx, `SELECT access FROM secret_requests WHERE run_id IS NOT DISTINCT FROM $1::uuid
-					AND grimm_session_id IS NOT DISTINCT FROM $2::uuid AND name = $3`, run, session, req.Name).Scan(&asked); err != nil {
+				if err := tx.QueryRow(ctx, `SELECT access FROM secret_requests WHERE run_id = $1::uuid AND name = $2`, run, req.Name).Scan(&asked); err != nil {
 					return err
 				}
 				d.Access = effectiveAccess(r.grant.Access, asked)
@@ -323,15 +311,14 @@ func (b *Broker) inCatalog(ctx context.Context, q querier, account int64, name s
 // runApproval is the run's per_run approval of catalog entry id: asked (pending) when there is
 // none yet. It returns its id and status.
 func (b *Broker) runApproval(ctx context.Context, q querier, account int64, o Owner, catalogID, why, cost string) (string, string, error) {
-	run, session := o.args()
-	if _, err := q.Exec(ctx, `INSERT INTO secret_approvals (account_id, catalog_id, run_id, grimm_session_id, scope, why, cost_estimate)
-		VALUES ($1, $2, $3, $4, 'per_run', $5, $6) ON CONFLICT DO NOTHING`, account, catalogID, run, session, why, cost); err != nil {
+	run := o.args()
+	if _, err := q.Exec(ctx, `INSERT INTO secret_approvals (account_id, catalog_id, run_id, scope, why, cost_estimate)
+		VALUES ($1, $2, $3, 'per_run', $4, $5) ON CONFLICT DO NOTHING`, account, catalogID, run, why, cost); err != nil {
 		return "", "", err
 	}
 	var id, status string
 	err := q.QueryRow(ctx, `SELECT id::text, status FROM secret_approvals
-		WHERE catalog_id = $1 AND run_id IS NOT DISTINCT FROM $2::uuid AND grimm_session_id IS NOT DISTINCT FROM $3::uuid
-		  AND scope = 'per_run'`, catalogID, run, session).Scan(&id, &status)
+		WHERE catalog_id = $1 AND run_id = $2::uuid AND scope = 'per_run'`, catalogID, run).Scan(&id, &status)
 	return id, status, err
 }
 
@@ -355,11 +342,11 @@ func (b *Broker) liveRoot(ctx context.Context, cond string, arg any) (root, erro
 		idleEnd            time.Time
 		revoked, suspended bool
 	)
-	err := b.DB.QueryRow(ctx, `SELECT id::text, account_id, coalesce(run_id::text, ''), coalesce(grimm_session_id::text, ''),
+	err := b.DB.QueryRow(ctx, `SELECT id::text, account_id, run_id::text,
 			host, container_id, generation, hard_expires_at, coalesce(last_used_at, created_at) + idle_timeout,
 			revoked_at IS NOT NULL, suspended_at IS NOT NULL
 		FROM run_credentials WHERE `+cond, arg).
-		Scan(&r.ID, &r.AccountID, &r.Owner.RunID, &r.Owner.SessionID, &r.Host, &r.ContainerID, &r.Generation, &r.HardExpiresAt, &idleEnd, &revoked, &suspended)
+		Scan(&r.ID, &r.AccountID, &r.Owner.RunID, &r.Host, &r.ContainerID, &r.Generation, &r.HardExpiresAt, &idleEnd, &revoked, &suspended)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrUnauthorized
 	}
@@ -501,11 +488,11 @@ func (b *Broker) authorize(ctx context.Context, rt root, name, want string, gate
 	if err != nil {
 		return Lease{}, err
 	}
-	run, session := rt.Owner.args()
+	run := rt.Owner.args()
 	var requested *string
 	err = b.DB.QueryRow(ctx, `SELECT delivery FROM secret_requests
-		WHERE run_id IS NOT DISTINCT FROM $1::uuid AND grimm_session_id IS NOT DISTINCT FROM $2::uuid AND name = $3`,
-		run, session, name).Scan(&requested)
+		WHERE run_id = $1::uuid AND name = $2`,
+		run, name).Scan(&requested)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Lease{}, &DeniedError{Reason: name + " was not requested by this run's workflow or repository"}
 	}
@@ -626,13 +613,13 @@ func (b *Broker) authorize(ctx context.Context, rt root, name, want string, gate
 // useApproval finds the per_use approval a delivery of catalog entry id uses: the one named, or
 // any approved and unused; else it asks for one (pending). It returns the approved approval's id.
 func (b *Broker) useApproval(ctx context.Context, rt root, catalogID, approvalID, name, why, cost string) (string, error) {
-	run, session := rt.Owner.args()
-	owner := `catalog_id = $1 AND run_id IS NOT DISTINCT FROM $2::uuid AND grimm_session_id IS NOT DISTINCT FROM $3::uuid AND scope = 'per_use'`
+	run := rt.Owner.args()
+	owner := `catalog_id = $1 AND run_id = $2::uuid AND scope = 'per_use'`
 	if approvalID != "" {
 		var status string
 		var used bool
-		err := b.DB.QueryRow(ctx, `SELECT status, used_at IS NOT NULL FROM secret_approvals WHERE `+owner+` AND id = $4::uuid`,
-			catalogID, run, session, approvalID).Scan(&status, &used)
+		err := b.DB.QueryRow(ctx, `SELECT status, used_at IS NOT NULL FROM secret_approvals WHERE `+owner+` AND id = $3::uuid`,
+			catalogID, run, approvalID).Scan(&status, &used)
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
 			return "", &DeniedError{Reason: "no such approval of " + name + " for this run"}
@@ -650,7 +637,7 @@ func (b *Broker) useApproval(ctx context.Context, rt root, catalogID, approvalID
 	var id, status string
 	err := b.DB.QueryRow(ctx, `SELECT id::text, status FROM secret_approvals WHERE `+owner+`
 		AND (status = 'pending' OR (status = 'approved' AND used_at IS NULL))
-		ORDER BY status = 'approved' DESC, requested_at LIMIT 1`, catalogID, run, session).Scan(&id, &status)
+		ORDER BY status = 'approved' DESC, requested_at LIMIT 1`, catalogID, run).Scan(&id, &status)
 	switch {
 	case err == nil && status == "approved":
 		return id, nil
@@ -659,12 +646,12 @@ func (b *Broker) useApproval(ctx context.Context, rt root, catalogID, approvalID
 	case !errors.Is(err, pgx.ErrNoRows):
 		return "", err
 	}
-	if _, err := b.DB.Exec(ctx, `INSERT INTO secret_approvals (account_id, catalog_id, run_id, grimm_session_id, scope, why, cost_estimate)
-		VALUES ($1, $2, $3, $4, 'per_use', $5, $6) ON CONFLICT DO NOTHING`, rt.AccountID, catalogID, run, session, why, cost); err != nil {
+	if _, err := b.DB.Exec(ctx, `INSERT INTO secret_approvals (account_id, catalog_id, run_id, scope, why, cost_estimate)
+		VALUES ($1, $2, $3, 'per_use', $4, $5) ON CONFLICT DO NOTHING`, rt.AccountID, catalogID, run, why, cost); err != nil {
 		return "", err
 	}
 	if err := b.DB.QueryRow(ctx, `SELECT id::text FROM secret_approvals WHERE `+owner+` AND status = 'pending'`,
-		catalogID, run, session).Scan(&id); err != nil {
+		catalogID, run).Scan(&id); err != nil {
 		return "", err
 	}
 	return "", &PendingError{ApprovalID: id, Scope: "per_use"}
@@ -709,7 +696,7 @@ func (b *Broker) Sweep(ctx context.Context) (int, error) {
 		return n, err
 	}
 	rows, err := b.DB.Query(ctx, `SELECT d.id::text, d.account_id, d.delivery, rc.id::text,
-			coalesce(rc.run_id::text, ''), coalesce(rc.grimm_session_id::text, ''), rc.host, rc.container_id,
+			rc.run_id::text, rc.host, rc.container_id,
 			coalesce(c.name, ''), coalesce(rc.revoke_reason, '')
 		FROM derived_credentials d
 		JOIN run_credentials rc ON rc.id = d.run_credential_id
@@ -729,7 +716,7 @@ func (b *Broker) Sweep(ctx context.Context) (int, error) {
 	}
 	todo, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (done, error) {
 		var d done
-		return d, row.Scan(&d.id, &d.account, &d.delivery, &d.root.ID, &d.root.Owner.RunID, &d.root.Owner.SessionID,
+		return d, row.Scan(&d.id, &d.account, &d.delivery, &d.root.ID, &d.root.Owner.RunID,
 			&d.root.Host, &d.root.ContainerID, &d.name, &d.reason)
 	})
 	if err != nil {

@@ -48,9 +48,6 @@ type Client struct {
 	ReportEvery time.Duration // periodic full snapshot; default 30s
 	StatusEvery time.Duration // re-read the daemon's status (a change is reported); default 15s
 	LiveEvery   time.Duration // copy running agents' transcripts; default 2s
-	// ContainerAgentsEvery re-reads the agents of the host's Grimm session containers, whose
-	// daemons push nothing to the host (a change is reported); default 2s.
-	ContainerAgentsEvery time.Duration
 	// A live agent's transcript (LiveLabel) is copied on each push of its timeline from the
 	// daemon: a LiveFast one at most every FastGap (default 100ms), others every SteadyGap
 	// (default 1s), at most SteadyBudget (default 8) of those a second together.
@@ -79,9 +76,6 @@ func (b *Client) Run(ctx context.Context) error {
 	}
 	if b.LiveEvery == 0 {
 		b.LiveEvery = 2 * time.Second
-	}
-	if b.ContainerAgentsEvery == 0 {
-		b.ContainerAgentsEvery = 2 * time.Second
 	}
 	if b.FastGap == 0 {
 		b.FastGap = 100 * time.Millisecond
@@ -182,8 +176,6 @@ func (b *Client) Run(ctx context.Context) error {
 func (b *Client) report(ctx context.Context, reported ...*latest) {
 	status := time.NewTicker(b.StatusEvery)
 	defer status.Stop()
-	boxes := time.NewTicker(b.ContainerAgentsEvery)
-	defer boxes.Stop()
 	heartbeat := b.reportTicks
 	if heartbeat == nil {
 		ticker := time.NewTicker(b.ReportEvery)
@@ -228,8 +220,6 @@ func (b *Client) report(ctx context.Context, reported ...*latest) {
 		case <-status.C:
 			b.Watcher.RefreshStatus(ctx) // a change comes back through Changed
 			b.syncSchedules(ctx)
-		case <-boxes.C:
-			b.Watcher.RefreshContainerAgents(ctx) // a change comes back through Changed
 		}
 		snap := b.Watcher.Snapshot()
 		if snap.Error != lastDaemon {

@@ -86,7 +86,7 @@ func TestWorkflowGraphViews(t *testing.T) {
 	var runA string
 	_ = d.Owner.QueryRow(t.Context(), "SELECT started_run_id::text FROM workflow_proposals WHERE id=$1", propA).Scan(&runA)
 
-	const nodesQ = "SELECT id::text AS id, kind, status, state, title, workflow_name, host, step, step_count, step_title, ask_kind, grimm_sessions FROM workflow_graph_nodes ORDER BY created_at, id"
+	const nodesQ = "SELECT id::text AS id, kind, status, state, title, workflow_name, host, step, step_count, step_title, ask_kind FROM workflow_graph_nodes ORDER BY created_at, id"
 	const edgesQ = "SELECT from_kind, from_id::text AS from_id, to_kind, to_id::text AS to_id, condition, state, from_status, from_title FROM workflow_graph_edges ORDER BY to_id, from_id"
 
 	nodes := graphRows(t, h, nodesQ)
@@ -191,28 +191,6 @@ func TestWorkflowGraphViews(t *testing.T) {
 	}
 
 	_, _ = d.Owner.Exec(t.Context(), "UPDATE workflow_runs SET status='waiting', step=1 WHERE id=$1", runB)
-	// A Grimm session linked to the run is on its node; a released link is not.
-	var acct int64
-	_ = d.Owner.QueryRow(t.Context(), "SELECT account_id FROM workflow_runs WHERE id=$1", runB).Scan(&acct)
-	var sess, other string
-	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO grimm_sessions (account_id, host, repo, title, branch) VALUES ($1, 'host-1', '/w/app', 'Graph session', 'g1') RETURNING id::text`, acct).Scan(&sess); err != nil {
-		t.Fatal(err)
-	}
-	_ = d.Owner.QueryRow(t.Context(), `INSERT INTO grimm_sessions (account_id, host, repo, title, branch) VALUES ($1, 'host-1', '/w/app', 'Gone', 'g2') RETURNING id::text`, acct).Scan(&other)
-	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO grimm_workflow_runs (session_id, account_id, run_id, mode, link_status) VALUES ($1, $2, $3, 'watch', 'active'), ($4, $2, $3, 'watch', 'released')`, sess, acct, runB, other); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO grimm_workflow_runs (session_id, account_id, proposal_id, mode) VALUES ($1, $2, $3, 'requested')`, sess, acct, propD); err != nil {
-		t.Fatal(err)
-	}
-	nodes = graphRows(t, h, nodesQ)
-	for _, id := range []string{runB, propD} {
-		links, _ := json.Marshal(graphNodeByID(nodes, id)["grimm_sessions"])
-		if !strings.Contains(string(links), sess) || !strings.Contains(string(links), "Graph session") || strings.Contains(string(links), other) {
-			t.Fatalf("node %s (B %s, D %s) grimm_sessions = %s, want only %s; nodes %+v", id, runB, propD, links, sess, nodes)
-		}
-	}
-
 	// A waiting run on a sign-off step reads as a sign-off (last: changing the version makes proposal D stale).
 	_, _ = d.Owner.Exec(t.Context(), `UPDATE workflow_versions SET definition = jsonb_set(definition, '{steps,1,kind}', '"signoff"')
 		WHERE (workflow_id, version) = (SELECT workflow_id, version FROM workflow_runs WHERE id=$1)`, runB)

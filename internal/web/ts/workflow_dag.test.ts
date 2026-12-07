@@ -6,7 +6,6 @@ import {
   buildGraph,
   components,
   edgePath,
-  filterToSession,
   layers,
   layout,
   nodeSummary,
@@ -43,7 +42,6 @@ function node(id: string, state: string, extra: Row = {}): Row {
     error: "",
     created_at: `2026-11-29T10:0${id.length % 10}:00Z`,
     updated_at: "2026-11-29T10:00:00Z",
-    grimm_sessions: [],
     ...extra,
   };
 }
@@ -151,17 +149,6 @@ describe("workflow_dag model", () => {
     expect(primaryAction(g.nodes.get("run:s")!)).toEqual({ label: "Review & sign off", href: "/workflow-runs/s#reply", primary: true });
     expect(primaryAction(g.nodes.get("proposal:p")!).href).toBe("/workflow-proposals/p");
   });
-
-  test("session filter keeps whole groups that touch the session", () => {
-    const g = buildGraph([
-      node("a", "running", { grimm_sessions: [{ session_id: "S1", title: "Mine", mode: "requested", link_status: "active" }] }),
-      node("b", "waiting_dependency"),
-      node("c", "running"),
-    ], [edge("a", "b")]);
-    const f = filterToSession(g, "S1");
-    expect([...f.nodes.keys()].sort()).toEqual(["run:a", "run:b"]);
-    expect(f.edges.length).toBe(1);
-  });
 });
 
 interface Harness {
@@ -231,7 +218,7 @@ describe("workflow_dag view", () => {
   test("clicking a node highlights its path and opens its details with actions", async () => {
     const h = await harness([
       node("a", "running"), node("b", "waiting_dependency"), node("c", "running"),
-      node("s", "secret", { note: "Need the **token**", grimm_sessions: [{ session_id: "G1", title: "Ship it" }] }),
+      node("s", "secret", { note: "Need the **token**" }),
     ], [edge("a", "b"), edge("a", "s")]);
     try {
       click(h.el.querySelector('.dag-node[data-key="run:b"] .dag-card'));
@@ -252,16 +239,14 @@ describe("workflow_dag view", () => {
       expect(h.ctl.selected()).toBe("run:a");
       expect(detail.querySelector(".dag-d-rel h4")?.textContent).toBe("Holds up 2");
 
-      // a waiting node offers the reply and its Grimm session
+      // a waiting node offers the reply
       click(h.el.querySelector('.dag-node[data-key="run:s"]'));
       const links = [...detail.querySelectorAll("a.btn")].map((a) => [a.textContent, a.getAttribute("href")]);
       expect(links).toEqual([
         ["Provide the secret", "/workflow-runs/s#reply"],
         ["Open run", "/workflow-runs/s"],
-        ["Open in Grimm · Ship it", "/grimm/G1"],
       ]);
       expect(detail.querySelector(".dag-d-note")?.textContent).toBe("Need the **token**");
-      expect(h.el.querySelector('.dag-node[data-key="run:s"] .dag-tag text')?.textContent).toBe("Grimm");
 
       // Escape clears the selection
       h.el.querySelector(".dag-stage")?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
@@ -430,30 +415,21 @@ describe("workflow_dag view", () => {
     } finally { await h.cleanup(); }
   });
 
-  test("the current Grimm session's nodes stand out and the session scope narrows to them", async () => {
-    const mine = [{ session_id: "S1", title: "Mine", mode: "requested", link_status: "active" }];
+  test("a caller's primary action takes the run link's place", async () => {
     const seen: string[] = [];
     const h = await harness([
-      node("a", "running", { grimm_sessions: mine }), node("b", "waiting_dependency"), node("c", "running"),
+      node("a", "running"), node("b", "waiting_dependency"), node("c", "running"),
     ], [edge("a", "b")], {
-      currentSession: "S1",
-      actions: (n) => n.sessions.some((s) => s.session_id === "S1") ? [{ label: "Show in chat", primary: true, run: () => seen.push(n.id) }] : [],
+      actions: (n) => n.id === "a" ? [{ label: "Show in chat", primary: true, run: () => seen.push(n.id) }] : [],
     });
     try {
-      const a = h.el.querySelector('.dag-node[data-key="run:a"]');
-      expect(a?.getAttribute("class")).toContain("is-session");
-      expect(a?.querySelector(".dag-tag-session text")?.textContent).toBe("This session");
-      click(a);
+      click(h.el.querySelector('.dag-node[data-key="run:a"]'));
       const btn = h.el.querySelector(".dag-detail button.btn.primary");
       expect(btn?.textContent).toBe("Show in chat");
       expect(h.el.querySelector(".dag-detail a.btn.primary")).toBe(null); // the run link steps aside
       click(btn);
       expect(seen).toEqual(["a"]);
-      expect(h.el.querySelectorAll(".dag-detail a.btn").length).toBe(1); // Open run; no link to itself
-      h.ctl.setScope("session");
-      expect([...h.el.querySelectorAll(".dag-node")].map((n) => (n as HTMLElement).dataset.key).sort()).toEqual(["run:a", "run:b"]);
-      h.ctl.setScope("all");
-      expect(h.el.querySelectorAll(".dag-node").length).toBe(3);
+      expect(h.el.querySelectorAll(".dag-detail a.btn").length).toBe(1); // Open run
     } finally { await h.cleanup(); }
   });
 

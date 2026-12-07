@@ -161,14 +161,14 @@ describe("dictation.js", () => {
       sockets[1]!.message({ type: "Begin" });
 
       // Live preview + stray period stripping across turn split + normal sentence boundary + empty final.
-      sockets[1]!.message({ type: "Turn", turn_order: 0, transcript: "Grimm, Factory Task, PDW, Outliner, Paseo." });
-      expect(text.value).toBe("Grimm, Factory Task, PDW, Outliner, Paseo.");
+      sockets[1]!.message({ type: "Turn", turn_order: 0, transcript: "Intelligence, Factory Task, PDW, Outliner, Paseo." });
+      expect(text.value).toBe("Intelligence, Factory Task, PDW, Outliner, Paseo.");
       sockets[1]!.message({ type: "Turn", turn_order: 1, transcript: "and Hackatime." });
-      expect(text.value).toBe("Grimm, Factory Task, PDW, Outliner, Paseo and Hackatime.");
+      expect(text.value).toBe("Intelligence, Factory Task, PDW, Outliner, Paseo and Hackatime.");
       sockets[1]!.message({ type: "Turn", turn_order: 2, transcript: "Next sentence." });
-      expect(text.value).toBe("Grimm, Factory Task, PDW, Outliner, Paseo and Hackatime. Next sentence.");
+      expect(text.value).toBe("Intelligence, Factory Task, PDW, Outliner, Paseo and Hackatime. Next sentence.");
       sockets[1]!.message({ type: "Turn", turn_order: 3, transcript: "" });
-      expect(text.value).toBe("Grimm, Factory Task, PDW, Outliner, Paseo and Hackatime. Next sentence.");
+      expect(text.value).toBe("Intelligence, Factory Task, PDW, Outliner, Paseo and Hackatime. Next sentence.");
 
       // Stopping sends ForceEndpoint and Terminate.
       mic.click();
@@ -252,12 +252,9 @@ describe("dictation.js", () => {
     expect(normal.editHidden).toBe(false);
   });
 
-  test("missing mediaDevices warns cleanly and grimm.js parses", async () => {
-    // Verify grimm.js and dictation.js parse cleanly.
+  test("missing mediaDevices warns cleanly and dictation.js parses", async () => {
     const dictationSrc = readFileSync(fileURLToPath(new URL("../dictation.js", import.meta.url)), "utf8");
-    const grimmSrc = readFileSync(fileURLToPath(new URL("../dist/grimm.js", import.meta.url)), "utf8");
     expect(() => new Function(dictationSrc)).not.toThrow();
-    expect(() => new Function(grimmSrc)).not.toThrow();
 
     const dom = installDom({
       html: `<body><div id="row"><textarea id="text"></textarea><button id="mic" type="button">Mic</button></div></body>`,
@@ -293,7 +290,7 @@ describe("dictation.js", () => {
   });
 });
 
-// The large bar (Grimm's): a composer-wide action bar with Cancel, a timer and level meter, and
+// The large bar: a composer-wide action bar with Cancel, a timer and level meter, and
 // Edit and Send, that always offers both, even when the box already held a draft.
 describe("dictation.js large bar", () => {
   interface Sock {

@@ -5,14 +5,14 @@ import (
 	"testing"
 )
 
-// The pre-approvals and standing guidance Grimm relayed to runs on 2026-12-03 (a run asked
+// The pre-approvals and standing guidance relayed to runs on 2026-12-03 (a run asked
 // three times after both) are pre-approvals; text that only mentions approval or asking is not.
 func TestPreApproves(t *testing.T) {
 	t.Parallel()
 	for _, text := range []string{
 		"Update from Zach (2026-12-03).\n\nZach pre-approves landing and deploying this task as briefed. Ask Zach only if you're absolutely blocked: something irreversible.",
 		"- Don't stop to ask unless you truly can't proceed safely: a destructive or irreversible action, a missing credential, or a real security risk.",
-		"Record \"pre-approved by Zach 2026-12-03 via Grimm\" in the report and proceed to landing.",
+		"Record \"pre-approved by Zach 2026-12-03 via MCP\" in the report and proceed to landing.",
 		"I pre-approve the deploy.",
 		"Zach preapproved this; go ahead.",
 		"Do not ask me unless something is destructive.",

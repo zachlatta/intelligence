@@ -12,23 +12,10 @@ import {
   savePushSubscription,
   uploadAttachment,
 } from "./client";
-import {
-  approveWorkflowProposalsBatch,
-  archiveGrimmSession,
-  createGrimmSession,
-  decideGrimmRunLink,
-  decideWorkflowProposal,
-  postGrimmMessage,
-  replyToWorkflowRun,
-  requestGrimmReadFile,
-  sendGrimmPresence,
-  submitWorkflowRunSecrets,
-  updateGrimmSession,
-} from "./grimm";
 
 describe("typed API fetch client", () => {
   test("fetchJSON sends JSON, parses response, and handles 204", async () => {
-    const dom = installDom({ url: "https://example.test/grimm/s1" });
+    const dom = installDom({ url: "https://example.test/workflows" });
     try {
       const calls: Array<{ url: string; init?: RequestInit }> = [];
       (globalThis as Record<string, unknown>).fetch = async (url: string, init?: RequestInit) => {
@@ -59,7 +46,7 @@ describe("typed API fetch client", () => {
   });
 
   test("fetchJSON surfaces structured JSON error and plain text error as APIError", async () => {
-    const dom = installDom({ url: "https://example.test/grimm/s1" });
+    const dom = installDom({ url: "https://example.test/workflows" });
     try {
       (globalThis as Record<string, unknown>).fetch = async (url: string) => {
         if (url === "/json-err") {
@@ -94,7 +81,7 @@ describe("typed API fetch client", () => {
   });
 
   test("fetchJSON redirects to /login on 401 when redirectOnUnauthorized is true", async () => {
-    const dom = installDom({ url: "https://example.test/grimm/abc" });
+    const dom = installDom({ url: "https://example.test/workflow-runs/abc" });
     try {
       (globalThis as Record<string, unknown>).fetch = async () => ({
         ok: false,
@@ -103,8 +90,8 @@ describe("typed API fetch client", () => {
         text: async () => "",
       });
 
-      await expect(fetchJSON("POST", "/api/grimm/sessions", {}, { redirectOnUnauthorized: true })).rejects.toThrow("signed out");
-      expect(location.href).toContain("/login?next=%2Fgrimm%2Fabc");
+      await expect(fetchJSON("POST", "/api/workflow-runs/abc/reply", {}, { redirectOnUnauthorized: true })).rejects.toThrow("signed out");
+      expect(location.href).toContain("/login?next=%2Fworkflow-runs%2Fabc");
     } finally {
       await dom.cleanup();
     }
@@ -140,7 +127,7 @@ describe("typed API fetch client", () => {
     }
   });
 
-  test("core and Grimm typed endpoint helpers build expected paths and payloads", async () => {
+  test("core typed endpoint helpers build expected paths and payloads", async () => {
     const dom = installDom();
     try {
       const seen: Array<{ method: string; url: string; body?: unknown; keepalive?: boolean }> = [];
@@ -154,21 +141,6 @@ describe("typed API fetch client", () => {
         if (url === "/api/push-subscriptions") {
           return { ok: true, status: 201, text: async () => JSON.stringify({ id: "sub-1" }) };
         }
-        if (url === "/api/grimm/sessions") {
-          return { ok: true, status: 201, text: async () => JSON.stringify({ id: "s1", url: "/grimm/s1" }) };
-        }
-        if (url.endsWith("/archive")) {
-          return { ok: true, status: 200, text: async () => JSON.stringify({ status: "archived", nextUrl: "/" }) };
-        }
-        if (url.endsWith("/messages")) {
-          return { ok: true, status: 202, text: async () => JSON.stringify({ messageId: 42 }) };
-        }
-        if (url.endsWith("/read-file")) {
-          return { ok: true, status: 202, text: async () => JSON.stringify({ commandId: "c1", path: "/a/b.go", name: "b.go" }) };
-        }
-        if (url.endsWith("/approve")) {
-          return { ok: true, status: 200, text: async () => JSON.stringify({ decision: "approve" }) };
-        }
         return { ok: true, status: 204, text: async () => "" };
       };
 
@@ -177,67 +149,12 @@ describe("typed API fetch client", () => {
       const sub = await savePushSubscription({ endpoint: "https://push.test", keys: { p256dh: "k", auth: "a" } });
       expect(sub.id).toBe("sub-1");
 
-      const created = await createGrimmSession({
-        host: "h1", repo: "desk", title: "", base: "", maxWorkers: 2,
-        managerProvider: "", managerModel: "", managerThinking: "", sandbox: false, sandboxImage: "",
-      });
-      expect(created.url).toBe("/grimm/s1");
-
-      await updateGrimmSession("s1", { maxWorkers: 4 });
-      const arch = await archiveGrimmSession("s1", { deleteWorktree: true });
-      expect(arch.nextUrl).toBe("/");
-
-      const msg = await postGrimmMessage("s1", { text: "hello" });
-      expect(msg.messageId).toBe(42);
-
-      const rf = await requestGrimmReadFile("s1", "/a/b.go");
-      expect(rf.commandId).toBe("c1");
-
-      await sendGrimmPresence("s1", { subscriptionId: "sub-1", visible: true, focused: true }, true);
-      await decideGrimmRunLink("s1", 9, "approve");
-      const dec = await decideWorkflowProposal("p1", "approve", {});
-      expect(dec.decision).toBe("approve");
-
-      await replyToWorkflowRun("r1", { text: "go", approve: true });
-      await submitWorkflowRunSecrets("r1", { secrets: [{ id: "sec1", value: "v" }], text: "ok", approve: true });
-
       expect(seen.map((s) => `${s.method} ${s.url}`)).toEqual([
         "POST /api/page-loads",
         "POST /api/login-incidents/7/resolve",
         "POST /api/push-subscriptions",
-        "POST /api/grimm/sessions",
-        "PUT /api/grimm/sessions/s1",
-        "POST /api/grimm/sessions/s1/archive",
-        "POST /api/grimm/sessions/s1/messages",
-        "POST /api/grimm/sessions/s1/read-file",
-        "POST /api/grimm/sessions/s1/presence",
-        "POST /api/grimm/sessions/s1/run-links/9/approve",
-        "POST /api/workflow-proposals/p1/approve",
-        "POST /api/workflow-runs/r1/reply",
-        "POST /api/workflow-runs/r1/secrets",
       ]);
       expect(seen[0]?.keepalive).toBe(true);
-      expect(seen[8]?.keepalive).toBe(true);
-    } finally {
-      await dom.cleanup();
-    }
-  });
-
-  test("approveWorkflowProposalsBatch posts the ids and returns each proposal's result", async () => {
-    const dom = installDom();
-    try {
-      const seen: Array<{ method: string; url: string; body?: unknown }> = [];
-      (globalThis as Record<string, unknown>).fetch = async (url: string, init?: RequestInit) => {
-        seen.push({ method: String(init?.method ?? "GET"), url, body: init?.body ? JSON.parse(String(init.body)) : undefined });
-        return {
-          ok: true,
-          status: 200,
-          text: async () => JSON.stringify({ results: [{ id: "p1", status: "approved" }, { id: "p2", status: "conflict", message: "proposal is applied" }] }),
-        };
-      };
-      const res = await approveWorkflowProposalsBatch(["p1", "p2"]);
-      expect(seen).toEqual([{ method: "POST", url: "/api/workflow-proposals/approve-batch", body: { ids: ["p1", "p2"] } }]);
-      expect(res.results.map((r) => r.status)).toEqual(["approved", "conflict"]);
     } finally {
       await dom.cleanup();
     }

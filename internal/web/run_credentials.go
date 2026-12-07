@@ -21,8 +21,7 @@ import (
 const runTokenHeader = "X-Intelligence-Run-Token"
 
 func (a *app) runCredentialRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("POST /api/v2/runs/{id}/credentials", a.hostWrite(a.mintRunCredential(false)))
-	mux.HandleFunc("POST /api/v2/grimm/sessions/{id}/credentials", a.hostWrite(a.mintRunCredential(true)))
+	mux.HandleFunc("POST /api/v2/runs/{id}/credentials", a.hostWrite(a.mintRunCredential))
 	mux.HandleFunc("POST /api/v2/run-credentials/heartbeat", a.hostWrite(a.heartbeatRunCredential))
 	mux.HandleFunc("POST /api/v2/run-credentials/revoke", a.hostWrite(a.revokeRunCredential))
 	mux.HandleFunc("POST /api/v2/run-credentials/gateway-tokens", a.hostWrite(a.mintRunGatewayToken))
@@ -132,44 +131,39 @@ func (s gatewaySpecJSON) spec() runcreds.GatewaySpec {
 		TTL: time.Duration(s.TTLSeconds) * time.Second}
 }
 
-// mintRunCredential is POST /api/v2/runs/{id}/credentials (or a Grimm session's):
+// mintRunCredential is POST /api/v2/runs/{id}/credentials:
 // {"container_id", "generation", "image_digest"} → a new irt_ for the container. image_digest is
 // the allowlist: the container must come from a published runtime image (runtime_images), else
 // 403 before anything is minted.
-func (a *app) mintRunCredential(session bool) func(accounts.Account, string) http.HandlerFunc {
-	return func(acct accounts.Account, host string) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
-			var in struct {
-				ContainerID string `json:"container_id"`
-				Generation  int    `json:"generation"`
-				ImageDigest string `json:"image_digest"`
-			}
-			if !decodeJSON(w, r, &in) {
-				return
-			}
-			ok, err := (&runtimeimage.Store{DB: a.cfg.DB}).Published(r.Context(), in.ImageDigest)
-			if err != nil {
-				runCredentialError(w, err)
-				return
-			}
-			if !ok {
-				workflowMessage(w, http.StatusForbidden, "image_digest is not a published runtime image")
-				return
-			}
-			owner := runcreds.Owner{RunID: r.PathValue("id")}
-			if session {
-				owner = runcreds.Owner{SessionID: r.PathValue("id")}
-			}
-			tok, c, err := a.runCreds.Mint(r.Context(), runcreds.MintRequest{AccountID: acct.ID, Host: host, Owner: owner,
-				ContainerID: in.ContainerID, Generation: in.Generation})
-			if err != nil {
-				runCredentialError(w, err)
-				return
-			}
-			w.Header().Set("Cache-Control", "no-store")
-			writeJSONStatus(w, http.StatusCreated, credentialJSON{CredentialID: c.ID, Token: tok.Reveal(), Generation: c.Generation,
-				HardExpiresAt: c.HardExpiresAt, IdleTimeoutSeconds: int64(c.IdleTimeout / time.Second)})
+func (a *app) mintRunCredential(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			ContainerID string `json:"container_id"`
+			Generation  int    `json:"generation"`
+			ImageDigest string `json:"image_digest"`
 		}
+		if !decodeJSON(w, r, &in) {
+			return
+		}
+		ok, err := (&runtimeimage.Store{DB: a.cfg.DB}).Published(r.Context(), in.ImageDigest)
+		if err != nil {
+			runCredentialError(w, err)
+			return
+		}
+		if !ok {
+			workflowMessage(w, http.StatusForbidden, "image_digest is not a published runtime image")
+			return
+		}
+		owner := runcreds.Owner{RunID: r.PathValue("id")}
+		tok, c, err := a.runCreds.Mint(r.Context(), runcreds.MintRequest{AccountID: acct.ID, Host: host, Owner: owner,
+			ContainerID: in.ContainerID, Generation: in.Generation})
+		if err != nil {
+			runCredentialError(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSONStatus(w, http.StatusCreated, credentialJSON{CredentialID: c.ID, Token: tok.Reveal(), Generation: c.Generation,
+			HardExpiresAt: c.HardExpiresAt, IdleTimeoutSeconds: int64(c.IdleTimeout / time.Second)})
 	}
 }
 

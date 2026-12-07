@@ -30,15 +30,6 @@ func TestListAndDisabledProviders(t *testing.T) {
 	if err := plans.CheckProvider(disabled, "claude"); err != nil {
 		t.Fatalf("CheckProvider(claude) = %v, want nil", err)
 	}
-	grimmDisabled, err := plans.GrimmDisabledProviders(ctx, d.Owner)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{"gemini", "muse", "copilot", "opencode", "pi", "omp"} {
-		if !plans.IsDisabled(grimmDisabled, want) {
-			t.Errorf("GrimmDisabledProviders missing %s: %v", want, grimmDisabled)
-		}
-	}
 
 	now := time.Now().UTC().Truncate(time.Second)
 	for _, q := range []string{

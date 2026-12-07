@@ -1,9 +1,6 @@
 package web
 
 import (
-	"encoding/json"
-	"time"
-
 	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -42,73 +39,6 @@ type savePushSubscriptionRequest struct {
 
 type savePushSubscriptionResponse struct {
 	ID string `json:"id"`
-}
-
-type grimmCreateSessionResponse struct {
-	ID  string `json:"id"`
-	URL string `json:"url"`
-}
-
-type grimmWorktreeDiffResponse struct {
-	CommandID   string `json:"commandId"`
-	NoWorkspace bool   `json:"noWorkspace,omitempty"`
-}
-
-type grimmArchiveSessionRequest struct {
-	DeleteWorktree bool `json:"deleteWorktree"`
-}
-
-type grimmArchiveSessionResponse struct {
-	Status  string `json:"status"`
-	NextURL string `json:"nextUrl"`
-}
-
-type grimmMessageRequest struct {
-	Text           string `json:"text"`
-	DeviceID       string `json:"deviceId,omitempty"`
-	SubscriptionID string `json:"subscriptionId,omitempty"`
-	IsPhone        *bool  `json:"isPhone,omitempty"`
-}
-
-type grimmMessageResponse struct {
-	MessageID int64 `json:"messageId"`
-}
-
-type grimmPresenceRequest struct {
-	SubscriptionID string `json:"subscriptionId"`
-	Visible        bool   `json:"visible"`
-	Focused        bool   `json:"focused"`
-}
-
-type grimmWorkerMessageRequest struct {
-	Text string `json:"text"`
-}
-
-type grimmMessageTextResponse struct {
-	Message string `json:"message"`
-}
-
-type grimmArchiveWorkersResponse struct {
-	Archived []string `json:"archived"`
-}
-
-type grimmDirectiveAddRequest struct {
-	Text string `json:"text"`
-}
-
-type grimmDirectiveAddResponse struct {
-	Seq      int      `json:"seq"`
-	PushedTo []string `json:"pushedTo"`
-}
-
-type grimmReadFileRequest struct {
-	Path string `json:"path"`
-}
-
-type grimmReadFileResponse struct {
-	CommandID string `json:"commandId"`
-	Path      string `json:"path"`
-	Name      string `json:"name"`
 }
 
 type decideProposalRequest struct {
@@ -150,90 +80,12 @@ type submitRunSecretsRequest struct {
 	Approve bool                        `json:"approve,omitempty"`
 }
 
-// SSE payloads for GET /api/grimm/sessions/{id}/stream and
-// GET /api/grimm/sessions/{id}/workers/{name}/stream.
-
-type grimmThreadDelta struct {
-	ItemID string `json:"item_id"`
-	Kind   string `json:"kind"`
-	Offset int    `json:"offset"`
-	Append string `json:"append"`
-}
-
-type grimmStreamStateEvent struct {
-	Session    json.RawMessage   `json:"session" tstype:"GrimmSession"`
-	Workers    []json.RawMessage `json:"workers" tstype:"GrimmWorker[]"`
-	Directives []json.RawMessage `json:"directives" tstype:"GrimmDirective[]"`
-	Quota      []json.RawMessage `json:"quota" tstype:"GrimmQuotaCandidate[]"`
-}
-
-type grimmStreamThreadEvent struct {
-	Items  []json.RawMessage  `json:"items" tstype:"GrimmThreadItem[] | null"`
-	Deltas []grimmThreadDelta `json:"deltas,omitempty"`
-	Reset  bool               `json:"reset"`
-	More   bool               `json:"more"`
-	Before string             `json:"before,omitempty"`
-}
-
-type grimmStreamBusEvent struct {
-	Items []json.RawMessage `json:"items" tstype:"GrimmBusMessage[] | null"`
-}
-
-type grimmStreamActivityEvent struct {
-	Items []json.RawMessage `json:"items" tstype:"unknown[] | null"`
-}
-
-type grimmStreamWorkflowRunsEvent struct {
-	Items []json.RawMessage `json:"items" tstype:"GrimmWorkflowItem[] | null"`
-}
-
-// grimmNowRunningItem is one grimm_now_running row: a working worker or an unfinished linked run.
-type grimmNowRunningItem struct {
-	Kind         string     `json:"kind"` // worker or run
-	ItemKey      string     `json:"item_key"`
-	Title        string     `json:"title"`
-	Role         string     `json:"role"`
-	Status       string     `json:"status"`
-	Host         string     `json:"host"`
-	RunID        string     `json:"run_id"`
-	Since        *time.Time `json:"since" tstype:"string | null"`
-	Step         *int       `json:"step"`
-	StepCount    *int       `json:"step_count"`
-	StepTitle    string     `json:"step_title"`
-	StepSince    *time.Time `json:"step_since" tstype:"string | null"`
-	ETA          *time.Time `json:"eta" tstype:"string | null"`
-	ETAEstimated bool       `json:"eta_estimated"`
-	WaitKind     string     `json:"wait_kind"`
-	WaitReason   string     `json:"wait_reason"`
-}
-
-// grimmSessionConnection is the session's grimm_session_connection row, for the reconnect banner.
-type grimmSessionConnection struct {
-	State            string `json:"state"` // ok, host_offline, paseo_down, reconnecting, restarting or retrying
-	Host             string `json:"host"`
-	HostAvailability string `json:"host_availability"`
-	PaseoError       string `json:"paseo_error"`
-	QueuedMessages   int    `json:"queued_messages"`
-}
-
-type grimmStreamNowEvent struct {
-	Items      []grimmNowRunningItem  `json:"items"`
-	Connection grimmSessionConnection `json:"connection"`
-}
-
-type grimmStreamDevboxProposalsEvent struct {
-	Items []json.RawMessage `json:"items" tstype:"DevboxProposal[] | null"`
-}
-
 type proposeDevboxRequest struct {
-	// SessionID is the Grimm session to post the card in; default: the latest active one.
-	SessionID string            `json:"sessionId,omitempty"`
-	Repos     []devbox.RepoSpec `json:"repos,omitempty"`
+	Repos []devbox.RepoSpec `json:"repos,omitempty"`
 }
 
 type proposeDevboxResponse struct {
 	ProposalID      string            `json:"proposalId"`
-	SessionID       string            `json:"sessionId"`
 	Provider        string            `json:"provider"`
 	CPUs            int               `json:"cpus"`
 	RAMGiB          int               `json:"ramGiB"`
@@ -285,13 +137,4 @@ type verifyDevboxResponse struct {
 	DevboxID string `json:"devboxId"`
 	HostName string `json:"hostName"`
 	State    string `json:"state"`
-}
-
-type grimmStreamHostResourcesEvent struct {
-	Host string `json:"host"`
-}
-
-type grimmWorkerStreamEntriesEvent struct {
-	Items []json.RawMessage `json:"items" tstype:"GrimmLogEntry[]"`
-	Reset bool              `json:"reset"`
 }

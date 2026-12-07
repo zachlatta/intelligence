@@ -105,7 +105,7 @@ class SseParser {
                 if (convId.isEmpty() || url.isEmpty()) return null
                 NotificationEvent(
                     id = obj.optLong("id", 0L),
-                    kind = obj.optString("kind", "grimm_reply").trim(),
+                    kind = obj.optString("kind", "workflow_ask").trim(),
                     conversationId = convId,
                     conversationTitle = obj.optString("conversationTitle", "").trim().ifEmpty { title.ifEmpty { "Intelligence" } },
                     title = title.ifEmpty { "Intelligence" },
