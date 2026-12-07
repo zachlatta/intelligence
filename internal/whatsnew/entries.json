@@ -1,5 +1,13 @@
 [
   {
+    "id": "runs-told-when-a-sibling-lands",
+    "released": "2026-12-07",
+    "title": "Runs hear when another run lands, and stale branches go back before the tests",
+    "summary": "When a run lands on a repository's main, every other live run on that repository is told at once: the landed range, how many files changed and what was renamed or moved, so its builder rebases during the build. The Meets and Fits gates check the branch against main first (intelligence workflow base-check): a conflict, a missed rename or a branch far behind goes back to Do the work before any full test run. The run page shows the message, the base check and the send-back.",
+    "media": "runs-told-when-a-sibling-lands.png",
+    "mediaAlt": "A local run page with throwaway data: step 1, Do the work, shows Another run landed on this repository's main, Done, then Sent back for a rebase; gate 2, Meets the request, is marked sent back, with base_check Stale: 1 commit behind origin/main, which renamed pkg/growth/warehouse.go to pkg/ledger/warehouse.go, and the send-back asking to rebase before a full test run."
+  },
+  {
     "id": "devbox-proposal-approve-on-hosts",
     "released": "2026-12-07",
     "title": "Approve or deny burst devboxes on the Hosts page",
