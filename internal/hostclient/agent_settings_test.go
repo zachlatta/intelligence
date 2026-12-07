@@ -1,13 +1,16 @@
 package hostclient
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // claudeLocalSettings reads the worktree's .claude/settings.local.json.
@@ -122,5 +125,46 @@ func TestCreateWorkflowWorkspaceDeniesWakeupTools(t *testing.T) {
 	}
 	if got := deniedTools(t, claudeLocalSettings(t, created)); !slices.Contains(got, "ScheduleWakeup") {
 		t.Errorf("deny = %v", got)
+	}
+}
+
+// Every Claude agent Intelligence starts for a run gets the wake-up tools disallowed at launch,
+// wherever it runs: a worktree, a run with no repository (its orchestrator starts in ~), a run
+// container's checkout, or a worker started into a workspace. Agents that are not a run's, and other
+// providers, are started as they were.
+func TestRunClaudeAgentsLaunchWithoutWakeupTools(t *testing.T) {
+	t.Parallel()
+	d := daemon(t)
+	w := watcher(t, d)
+	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
+	run := `"labels":{"intelligence.run":"run-1","intelligence.role":"orchestrator"}`
+	for i, c := range []struct{ kind, args string }{
+		{CreateWorkspaceKind, `{"cwd":"/w/home","agent":{"provider":"claude","prompt":"go",` + run + `}}`},      // no repository: ~
+		{CreateWorkspaceKind, `{"cwd":"/w/container","agent":{"provider":"claude","prompt":"go",` + run + `}}`}, // a container's checkout
+		{CreateAgentKind, `{"cwd":"/w/app","provider":"claude","prompt":"go","labels":{"intelligence.run":"run-1","intelligence.role":"worker"}}`},
+		{CreateAgentKind, `{"cwd":"/w/app","provider":"claude","prompt":"go"}`},            // not a run's
+		{CreateAgentKind, `{"cwd":"/w/app","provider":"codex","prompt":"go",` + run + `}`}, // not Claude
+	} {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, err := w.Execute(ctx, Command{ID: fmt.Sprintf("cmd-%d", i), Kind: c.kind, Args: json.RawMessage(c.args)})
+		cancel()
+		if err != nil {
+			t.Fatal(c.args, err)
+		}
+	}
+	reqs := d.Requests("agent.create.request")
+	if len(reqs) != 5 {
+		t.Fatalf("%d agent requests", len(reqs))
+	}
+	for i, req := range reqs {
+		cfg := req["config"].(map[string]any)
+		opts, _ := cfg["providerOptions"].(map[string]any)
+		var tools []string
+		for _, v := range func() []any { l, _ := opts["disallowedTools"].([]any); return l }() {
+			tools = append(tools, v.(string))
+		}
+		if want := i < 3; want != slices.Equal(tools, []string{"Monitor", "ScheduleWakeup", "CronCreate"}) || !want && cfg["providerOptions"] != nil {
+			t.Errorf("request %d: config = %v, want disallowed wake-up tools: %v", i, cfg, want)
+		}
 	}
 }

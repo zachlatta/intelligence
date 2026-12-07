@@ -419,6 +419,12 @@ func TestPermissionAllowsOnlyTheAgentsOwnToolResults(t *testing.T) {
 		{"own file, relative file beside it", bash("cat " + own + " .env"), sid, false},
 		{"own file, jq reading another file", bash("jq --rawfile x /etc/passwd . " + own), sid, false},
 		{"own file, background", bash("cat " + own + " &"), sid, false},
+		// jq's module system loads data and code from any directory a filter names
+		{"own file, jq importing data from another directory", bash("jq 'import \"other\" as $x {search: \"/etc\"}; $x' " + own), sid, false},
+		{"own file, jq including code from another directory", bash("jq 'include \"other\" {search: \"/etc\"}; .' " + own), sid, false},
+		{"own file, jq importing a module", bash("jq 'import \"other\" as o; o::f' " + own), sid, false},
+		{"own file, jq module metadata", bash("jq '\"other\" | modulemeta' " + own), sid, false},
+		{"own file, jq filter after an option", bash("jq -r 'include \"x\"; .' " + own), sid, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

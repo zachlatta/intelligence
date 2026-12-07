@@ -931,6 +931,10 @@ func createAgent(ctx context.Context, c *paseo.Client, creds *devboxsecrets.Dir,
 	}
 	req := paseo.CreateAgent{WorkspaceID: a.WorkspaceID, Cwd: a.Cwd, Provider: a.Provider, Model: a.Model,
 		Thinking: a.Thinking, Mode: a.Mode, ServiceTier: a.ServiceTier, Title: a.Title, Prompt: a.Prompt, Labels: labels, Env: env, IdempotencyKey: key}
+	if a.Provider == "claude" && a.Labels["intelligence.run"] != "" {
+		// a run's agent, in any runtime and directory, never gets a wake-up tool (WakeupRule)
+		req.DisallowedTools = slices.Clone(wakeupTools)
+	}
 	ag, err := c.CreateAgent(ctx, req)
 	if err != nil && strings.Contains(err.Error(), keyConflict) {
 		// A start retry after a lost connection rebuilds its request (an orchestrator's prompt lists

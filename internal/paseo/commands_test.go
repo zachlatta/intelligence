@@ -288,3 +288,27 @@ func TestCheckEnvAllowsTheGatewayRelayPlaceholderOnly(t *testing.T) {
 		}
 	}
 }
+
+// Tools an agent must not have go to Claude as a launch option (providerOptions.disallowedTools),
+// which binds whatever directory the agent starts in; an agent with none sends no options.
+func TestCreateAgentSendsDisallowedToolsAsAProviderOption(t *testing.T) {
+	t.Parallel()
+	f := paseotest.New(t, token)
+	c := dial(t, f)
+	if _, err := c.CreateAgent(ctx5(t), CreateAgent{Cwd: "/w/wks_1", Provider: "claude",
+		DisallowedTools: []string{"Monitor", "ScheduleWakeup", "CronCreate"}, IdempotencyKey: "cmd-6"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.CreateAgent(ctx5(t), CreateAgent{Cwd: "/w/wks_1", Provider: "claude", IdempotencyKey: "cmd-7"}); err != nil {
+		t.Fatal(err)
+	}
+	reqs := f.Requests("agent.create.request")
+	opts, _ := reqs[0]["config"].(map[string]any)["providerOptions"].(map[string]any)
+	tools, _ := opts["disallowedTools"].([]any)
+	if len(tools) != 3 || tools[0] != "Monitor" || tools[1] != "ScheduleWakeup" || tools[2] != "CronCreate" {
+		t.Errorf("providerOptions = %v", opts)
+	}
+	if cfg := reqs[1]["config"].(map[string]any); cfg["providerOptions"] != nil {
+		t.Errorf("config = %v: no options without disallowed tools", cfg)
+	}
+}

@@ -101,6 +101,9 @@ type CreateAgent struct {
 	// launchEnv, in plain text on disk, and replays on every resume: pointers only (a credential
 	// directory, a login's name), never a token. CheckEnv refuses one that looks like a secret.
 	Env map[string]string
+	// DisallowedTools are tools the agent never gets, sent as the provider launch option
+	// providerOptions.disallowedTools (Claude's): they bind wherever the agent runs.
+	DisallowedTools []string
 
 	IdempotencyKey string
 }
@@ -183,6 +186,9 @@ func (c *Client) CreateAgent(ctx context.Context, a CreateAgent) (Agent, error) 
 	if a.ServiceTier != "" {
 		// set at creation, Paseo keeps it in the agent's config and sends it with every turn
 		cfg["featureValues"] = map[string]any{"service_tier": a.ServiceTier}
+	}
+	if len(a.DisallowedTools) > 0 {
+		cfg["providerOptions"] = map[string]any{"disallowedTools": a.DisallowedTools}
 	}
 	labels := a.Labels
 	if labels == nil {

@@ -128,6 +128,21 @@ var (
 	refusedShort = map[string]string{"grep": "frRd", "jq": "fL"}
 )
 
+// jqModuleWords are the jq filter words that load modules or data from a search path, which a
+// filter can point at any directory ({search: "/etc"}).
+var jqModuleWords = []string{"import", "include", "modulemeta"}
+
+// jqLoadsModules reports whether a jq filter may use the module system; any appearance of a
+// module word, even in a string, counts.
+func jqLoadsModules(filter string) bool {
+	for _, word := range jqModuleWords {
+		if strings.Contains(filter, word) {
+			return true
+		}
+	}
+	return false
+}
+
 // toolResultShellReads parses command as a pipeline of shellReaders and returns the files it
 // reads, or false if it does anything else: another command, a list, a redirection, a
 // substitution, an expansion, a glob, an option that names a file, or a file operand after the
@@ -162,6 +177,9 @@ func toolResultShellReads(command string) ([]string, bool) {
 				continue
 			}
 			if program {
+				if name == "jq" && jqLoadsModules(w) {
+					return nil, false
+				}
 				program = false
 				continue
 			}

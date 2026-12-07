@@ -3420,7 +3420,8 @@ Claude Code saves a result too large for the conversation under
 `<config dir>/projects/<project slug>/<session id>/tool-results/` and tells the agent to read it
 there. The host allows a `Read` of an existing file inside that agent's own directory (its `cwd`
 gives the slug, its persistence handle the session; links are resolved first), or a `Bash`
-pipeline of `cat`, `head`, `tail`, `wc`, `grep` and `jq` whose only files are there. It does not
+pipeline of `cat`, `head`, `tail`, `wc`, `grep` and `jq` whose only files are there (a `jq` filter
+that names `import`, `include` or `modulemeta` is refused: modules load from any directory). It does not
 allow another session's or project's output, the files beside `tool-results/`, other commands,
 redirections, substitutions, expansions, globs or options that name other files. These allows are
 not audit rows; the host reads only a prompt's file path and command, in memory.
@@ -3432,14 +3433,20 @@ Generated workflow instructions carry the same guidance, including for saved def
 This does not expand the agent's task or waive approvals.
 
 Claude Code's `Monitor`, `ScheduleWakeup` and `CronCreate` never wake an idle Paseo agent, so a
-worker that ends its turn waiting on one stops. When a host makes a workflow run's worktree, before
-its orchestrator starts, it adds them to `permissions.deny` in the worktree's
-`.claude/settings.local.json`, keeping any settings already there, and lists that file in the
-repository's `info/exclude`. Paseo starts Claude with user, project and local settings, so the
-orchestrator and every sub-agent it starts there with `paseo run` lose those tools, in
-`bypassPermissions` too. Generated workflow instructions say why and to wait in the foreground with
-one bounded loop instead (`hostclient.WakeupRule`). Antigravity runs through a Paseo plugin whose
-launch has no setting for its background tasks, so its agents get only the instruction.
+worker that ends its turn waiting on one stops. Every Claude agent the host starts for a run (a
+command labelled `intelligence.run`: an orchestrator in a worktree, in `~` for a run with no
+repository, or in a run container's checkout, and any agent started into a run's workspace) is
+created with them in Paseo's launch option `providerOptions.disallowedTools`, which binds wherever
+the agent runs. The orchestrator's own sub-agents come from `paseo run`, which has no tool option, so
+when a host makes a workflow run's worktree, before its orchestrator starts, it also adds the three
+tools to `permissions.deny` in the worktree's `.claude/settings.local.json`, keeping any settings
+already there, and lists that file in the repository's `info/exclude`. Paseo starts Claude with
+user, project and local settings, so every sub-agent started in that worktree loses those tools, in
+`bypassPermissions` too. A sub-agent an orchestrator starts in `~` (a run with no repository) has
+only the instruction: a settings file there would change Zach's own sessions. Generated workflow
+instructions say why and to wait in the foreground with one bounded loop instead
+(`hostclient.WakeupRule`). Antigravity runs through a Paseo plugin whose launch has no setting for
+its background tasks, so its agents get only the instruction.
 
 When investigating a stalled workflow, check the host's `client_version` against the deployed
 server before assuming this recovery is active. Check both the orchestrator and its workers
