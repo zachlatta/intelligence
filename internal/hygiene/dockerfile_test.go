@@ -14,15 +14,7 @@ import (
 // dockerStage returns the text of the Dockerfile's stage named name, up to the next FROM.
 func dockerStage(t *testing.T, name string) string {
 	t.Helper()
-	root, err := filepath.Abs("../..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := os.ReadFile(filepath.Join(root, "Dockerfile"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := regexp.MustCompile(`(?ms)^FROM \S+ AS ` + regexp.QuoteMeta(name) + `\n(.*?)(?:^FROM |\z)`).FindStringSubmatch(string(b))
+	m := regexp.MustCompile(`(?ms)^FROM \S+ AS ` + regexp.QuoteMeta(name) + `\n(.*?)(?:^FROM |\z)`).FindStringSubmatch(readDockerfile(t))
 	if m == nil {
 		t.Fatalf("the Dockerfile has no stage named %s", name)
 	}
@@ -161,10 +153,11 @@ func TestDockerTestStageBuildsTheReleaseBinariesBesideTheTests(t *testing.T) {
 	if !regexp.MustCompile(`wait "?\$pid"?`).MatchString(stage) {
 		t.Error("the test stage does not wait for each build by its PID, so a failed one would not fail the build")
 	}
-	if regexp.MustCompile(`(?m)^FROM \S+ AS build$`).MatchString(readDockerfile(t)) {
+	dockerfile := readDockerfile(t)
+	if regexp.MustCompile(`(?m)^FROM \S+ AS build$`).MatchString(dockerfile) {
 		t.Error("the Dockerfile still has a separate build stage")
 	}
-	final := readDockerfile(t)[strings.LastIndex(readDockerfile(t), "\nFROM "):]
+	final := dockerfile[strings.LastIndex(dockerfile, "\nFROM "):]
 	for _, want := range []string{"COPY --from=test /out/host ", "COPY --from=test /out/intelligence "} {
 		if !strings.Contains(final, want) {
 			t.Errorf("the image does not take its binaries from the test stage (%s)", want)
