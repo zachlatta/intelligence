@@ -60,28 +60,30 @@ func activityValues(m Move) (string, *time.Time, error) {
 // repository's samples per step, falling back to the same workflow's other repos.
 // Missing history for any step leaves the ETA unknown rather than inventing time.
 func historyETA(ctx context.Context, tx pgx.Tx, r run, at time.Time) (*time.Time, error) {
+	var ids []string
+	for i := r.Step; i < len(r.Def.Steps); i++ {
+		if r.Def.Steps[i].Kind != KindSignoff {
+			ids = append(ids, r.Def.Steps[i].ID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	medians, err := stepMedians(ctx, tx, r, at, ids)
+	if err != nil {
+		return nil, err
+	}
 	var total float64
 	for i := r.Step; i < len(r.Def.Steps); i++ {
 		step := r.Def.Steps[i]
 		if step.Kind == KindSignoff {
 			continue
 		}
-		var seconds *float64
-		err := tx.QueryRow(ctx, `WITH samples AS (
- SELECT extract(epoch from t.time_spent)::double precision AS seconds, h.repo=$3 AS same_repo
- FROM workflow_run_step_times t JOIN workflow_runs h ON h.id=t.run_id
- WHERE h.workflow_id=$1 AND h.account_id=$5 AND h.id<>$6 AND h.status='succeeded'
- AND h.finished_at >= $4::timestamptz-interval '30 days' AND h.finished_at <= $4
- AND t.step_id=$2 AND NOT t.current
-), chosen AS (SELECT * FROM samples WHERE same_repo OR NOT EXISTS(SELECT 1 FROM samples WHERE same_repo))
- SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY seconds) FROM chosen`, r.WorkflowID, step.ID, r.Repo, at, r.Account, r.ID).Scan(&seconds)
-		if err != nil {
-			return nil, err
-		}
-		if seconds == nil {
+		seconds, ok := medians[step.ID]
+		if !ok {
 			return nil, nil
 		}
-		remaining := *seconds
+		remaining := seconds
 		if i == r.Step {
 			var elapsed float64
 			if err := tx.QueryRow(ctx, `SELECT greatest(extract(epoch from ($3::timestamptz-started_at)),0)::double precision
@@ -101,6 +103,47 @@ func historyETA(ctx context.Context, tx pgx.Tx, r run, at time.Time) (*time.Time
 	}
 	eta := at.Add(time.Duration(total * float64(time.Second)))
 	return &eta, nil
+}
+
+// stepMedians is, for each of ids, the median time a visit to that step took in r's workflow's
+// runs that succeeded in the 30 days before at: only this repository's, when it has any for the
+// step. A step without samples is missing. It is workflow_run_step_times's answer, computed in one
+// query from those runs' own events: that view aggregates every run's visits before it can filter
+// on a step's id (about 0.7 s a step in production).
+func stepMedians(ctx context.Context, tx pgx.Tx, r run, at time.Time, ids []string) (map[string]float64, error) {
+	rows, err := tx.Query(ctx, `WITH h AS MATERIALIZED (
+ SELECT id, repo=$3 AS same_repo, version FROM workflow_runs
+ WHERE workflow_id=$1 AND account_id=$5 AND id<>$6 AND status='succeeded'
+ AND finished_at >= $4::timestamptz-interval '30 days' AND finished_at <= $4
+), step_ids AS MATERIALIZED (
+ SELECT v.version, (s.ord-1)::int AS step, coalesce(s.step->>'id', '') AS step_id
+ FROM workflow_versions v, jsonb_array_elements(v.definition->'steps') WITH ORDINALITY AS s(step, ord)
+ WHERE v.workflow_id=$1 AND v.version IN (SELECT version FROM h) AND coalesce(s.step->>'id', '') = ANY($2)
+), moves AS (
+ SELECT h.id, h.same_repo, h.version, e.at,
+  CASE WHEN e.kind='workspace' THEN 0 WHEN e.kind IN ('next','skip','back') THEN e.to_step END AS entered,
+  lead(e.at) OVER (PARTITION BY e.run_id ORDER BY e.id) AS left_at
+ FROM workflow_run_events e JOIN h ON h.id=e.run_id
+ WHERE e.kind IN ('workspace','next','skip','back','done','fail','cancel')
+), spent AS MATERIALIZED (
+ SELECT same_repo, version, entered AS step, extract(epoch from sum(left_at-at))::double precision AS seconds
+ FROM moves WHERE entered IS NOT NULL
+ GROUP BY id, same_repo, version, entered HAVING bool_and(left_at IS NOT NULL)
+)
+SELECT i.step_id, coalesce(percentile_cont(0.5) WITHIN GROUP (ORDER BY s.seconds) FILTER (WHERE s.same_repo),
+ percentile_cont(0.5) WITHIN GROUP (ORDER BY s.seconds))
+FROM spent s JOIN step_ids i ON i.version=s.version AND i.step=s.step GROUP BY i.step_id`,
+		r.WorkflowID, ids, r.Repo, at, r.Account, r.ID)
+	if err != nil {
+		return nil, err
+	}
+	medians := map[string]float64{}
+	var id string
+	var seconds float64
+	if _, err := pgx.ForEachRow(rows, []any{&id, &seconds}, func() error { medians[id] = seconds; return nil }); err != nil {
+		return nil, err
+	}
+	return medians, nil
 }
 
 // refreshActivity follows lifecycle changes without pretending the orchestrator

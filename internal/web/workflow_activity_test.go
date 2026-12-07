@@ -1,11 +1,15 @@
 package web
 
 import (
+	"context"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -245,6 +249,134 @@ func TestActivityHistoryEstimates(t *testing.T) {
 	_, r := sqlPost(t, h, q("SELECT activity_eta,activity_eta_estimated FROM workflow_runs WHERE id='"+fresh+"'"))
 	if r.Rows[0][0] != nil || r.Rows[0][1] != false {
 		t.Fatal(r)
+	}
+}
+
+// etaQueries counts the statements a pool sends that estimate a run's ETA from its workflow's
+// history, and those that read workflow_run_step_times, which aggregates every run's step visits
+// whatever the query filters on.
+type etaQueries struct{ history, views atomic.Int64 }
+
+func (c *etaQueries) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(d.SQL, "percentile_cont") {
+		c.history.Add(1)
+	}
+	if strings.Contains(d.SQL, "workflow_run_step_times") {
+		c.views.Add(1)
+	}
+	return ctx
+}
+
+func (c *etaQueries) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// A status move answers in one history query, however many steps remain, and never aggregates
+// every run's step visits (workflow_run_step_times), which took about 0.7 s per remaining step in
+// production. Its estimate is still the one those views give.
+func TestActivityHistoryEstimateIsOneQuery(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	cfg, err := pgxpool.ParseConfig(d.OwnerURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := &etaQueries{}
+	cfg.ConnConfig.Tracer = counts
+	cfg.MaxConns = 4
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	h := newServer(t, d, pool, "v", func(c *Config) { c.QueueInterval = time.Hour })
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	def := workflow.Starting
+	wid := createWorkflow(t, h, def)
+	run := startRun(t, h, wid, "Estimate")
+	// history: each run's events as (kind, to_step, minutes after its start); repo; status
+	type history struct {
+		repo, status string
+		events       [][3]any
+	}
+	last := len(def.Steps) - 1
+	walk := func(minutes int) [][3]any {
+		var ev [][3]any
+		ev = append(ev, [3]any{"workspace", nil, 0})
+		for i := 1; i <= last; i++ {
+			ev = append(ev, [3]any{"next", i, i * minutes})
+		}
+		return append(ev, [3]any{"done", nil, (last + 1) * minutes})
+	}
+	backAndForth := append(walk(7)[:3:3], [3]any{"back", 1, 30}, [3]any{"next", 2, 45}, [3]any{"done", nil, 70})
+	unfinished := walk(11)[:4] // its last visit never ended
+	for _, c := range []history{
+		{"/srv/a", "succeeded", walk(10)},
+		{"/srv/a", "succeeded", backAndForth},
+		{"/srv/a", "succeeded", unfinished},
+		{"/srv/b", "succeeded", walk(20)},
+		{"/srv/b", "succeeded", walk(26)},
+		{"/srv/a", "failed", walk(90)},
+	} {
+		id := startRun(t, h, wid, "History")
+		for _, e := range c.events {
+			if _, err := d.Owner.Exec(t.Context(), `INSERT INTO workflow_run_events(run_id,account_id,kind,to_step,at)
+				SELECT id,account_id,$2,$3,now()-interval '3 days'+$4*interval '1 minute' FROM workflow_runs WHERE id=$1`, id, e[0], e[1], e[2]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET status=$2,repo=$3,finished_at=now()-interval '1 day' WHERE id=$1`, id, c.status, c.repo); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// what the step views say: per remaining machine step, the median of this repo's completed
+	// samples, or of all repos' when this repo has none for that step
+	viewETA := func(repo string) float64 {
+		t.Helper()
+		var total float64
+		for i := 0; i < len(def.Steps); i++ {
+			if def.Steps[i].Kind == workflow.KindSignoff {
+				continue
+			}
+			var seconds *float64
+			if err := d.Owner.QueryRow(t.Context(), `WITH samples AS (
+				SELECT extract(epoch from t.time_spent)::double precision AS seconds, h.repo=$3 AS same_repo
+				FROM workflow_run_step_times t JOIN workflow_runs h ON h.id=t.run_id
+				WHERE h.workflow_id=$1 AND h.id<>$4 AND h.status='succeeded' AND t.step_id=$2 AND NOT t.current
+			), chosen AS (SELECT * FROM samples WHERE same_repo OR NOT EXISTS(SELECT 1 FROM samples WHERE same_repo))
+			SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY seconds) FROM chosen`, wid, def.Steps[i].ID, repo, run).Scan(&seconds); err != nil {
+				t.Fatal(err)
+			}
+			if seconds == nil {
+				t.Fatalf("no samples for %s", def.Steps[i].ID)
+			}
+			total += *seconds
+		}
+		return total
+	}
+	for _, repo := range []string{"/srv/a", "/srv/b", "/srv/new"} {
+		if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET repo=$2 WHERE id=$1`, run, repo); err != nil {
+			t.Fatal(err)
+		}
+		history, views := counts.history.Load(), counts.views.Load()
+		if code, msg := move(t, h, key, run, map[string]string{"move": "status", "now": "Building"}); code != 200 {
+			t.Fatalf("%d %s", code, msg)
+		}
+		if n := counts.history.Load() - history; n != 1 {
+			t.Fatalf("repo %s: %d history queries for one status move, want 1", repo, n)
+		}
+		if n := counts.views.Load() - views; n != 0 {
+			t.Fatalf("repo %s: a status move read workflow_run_step_times %d times", repo, n)
+		}
+		var got float64
+		var estimated bool
+		if err := d.Owner.QueryRow(t.Context(), `SELECT extract(epoch from activity_eta-activity_updated_at)::double precision, activity_eta_estimated
+			FROM workflow_runs WHERE id=$1`, run).Scan(&got, &estimated); err != nil {
+			t.Fatal(err)
+		}
+		want := viewETA(repo)
+		if !estimated || got < want-1 || got > want+1 {
+			t.Fatalf("repo %s: ETA %v s (estimated %v), the step views say %v s", repo, got, estimated, want)
+		}
 	}
 }
 
