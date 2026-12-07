@@ -418,11 +418,18 @@ func (e *Engine) SubmitSecretsFromBrowser(ctx context.Context, account int64, ac
 		if err != nil {
 			return err
 		}
-		if r.Status != Waiting {
+		ahead := aheadAsk{}
+		if r.Status == Running {
+			// A running run takes secrets only for its open ask ahead.
+			if ahead, err = openAheadAsk(ctx, tx, r.ID); err != nil {
+				return err
+			}
+		}
+		if r.Status != Waiting && !ahead.Open {
 			return conflict("this run is not waiting for a reply (%s)", r.Status)
 		}
 		onSignoff := r.Step >= 0 && r.Step < len(r.Def.Steps) && r.Def.Steps[r.Step].Kind == KindSignoff
-		if approve && !onSignoff {
+		if approve && (!onSignoff || ahead.Open) {
 			return bad("approve is only valid on a sign-off step")
 		}
 		pending, err := loadPendingSecrets(ctx, tx, runID)

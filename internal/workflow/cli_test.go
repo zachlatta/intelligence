@@ -162,6 +162,7 @@ func TestTheCLISendsEachMoveWithTheBoxsKey(t *testing.T) {
 		{[]string{"ask", "--run", "r1", "--note", note}, Move{Move: "ask", Note: "## A question"}},
 		{[]string{"ask", "--run", "r1", "--note", note, "--blocked-by", "money"}, Move{Move: "ask", Note: "## A question", BlockedBy: "money"}},
 		{[]string{"ask", "--run", "r1", "--blocked-by", "other", "--why", "the vendor is down", "--note", note}, Move{Move: "ask", Note: "## A question", BlockedBy: "other", Why: "the vendor is down"}},
+		{[]string{"ask", "--run", "r1", "--for-step", "land", "--note", note}, Move{Move: "ask", Note: "## A question", ForStep: "land"}},
 		{[]string{"done", "--run", "r1"}, Move{Move: "done"}},
 		{[]string{"fail", "--run", "r1", "--why", "no such repo"}, Move{Move: "fail", Why: "no such repo"}},
 	} {
@@ -191,6 +192,7 @@ func TestTheCLIRefusesWhatItCannotSend(t *testing.T) {
 		{"back", "--run", "r1", "--why", "x"}, // no step
 		{"project", "--run", "r1"},            // no directory
 		{"ask", "--run", "r1"},                // no note
+		{"next", "--run", "r1", "--for-step", "land"},                        // --for-step is ask's
 		{"ask", "--run", "r1", "--note", "-", "--blocked-by", "convenience"}, // no such reason
 		{"ask", "--run", "r1", "--note", "-", "--blocked-by", "other"},       // other without --why
 	} {

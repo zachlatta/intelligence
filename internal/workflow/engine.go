@@ -1365,7 +1365,10 @@ type Move struct {
 	Step      string `json:"step,omitempty"`      // back: the step's id
 	Summary   string `json:"summary,omitempty"`
 	Why       string `json:"why,omitempty"`
-	Note      string `json:"note,omitempty"`    // ask: Markdown, for Zach
+	Note      string `json:"note,omitempty"` // ask: Markdown, for Zach
+	// ask: the id of a later step that needs what is asked (an ask ahead): Zach is asked at once and
+	// the run keeps running; it waits on the ask only if it reaches that step unanswered.
+	ForStep   string `json:"forStep,omitempty"`
 	Token     string `json:"token,omitempty"`   // suggest: a model group's stable token
 	Exclude   string `json:"exclude,omitempty"` // suggest: comma-separated provider/model routes to skip
 	Now       string `json:"now,omitempty"`     // status: one plain sentence on what the run is doing
@@ -1388,7 +1391,7 @@ type Move struct {
 // MoveRun makes m on run, for host (whose key the caller checked): the run must be on host. It
 // returns what the agent should read next.
 func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (string, error) {
-	for _, text := range []string{m.Move, m.Directory, m.Step, m.Summary, m.Why, m.Note, m.Token, m.Exclude,
+	for _, text := range []string{m.Move, m.Directory, m.Step, m.Summary, m.Why, m.Note, m.ForStep, m.Token, m.Exclude,
 		m.Now, m.WaitingOn, m.ETA, m.Deliverable, m.Into, m.BlockedBy, m.Verdict, preflightOutput(m.Preflight)} {
 		if err := agenttext.Validate(text); err != nil {
 			return "", bad("%s", err)
@@ -1439,15 +1442,23 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 		if err != nil {
 			return err
 		}
+		held := false
+		if m.Move != "ask" {
+			if msg, held, err = e.holdAtAheadStep(ctx, tx, runID, msg); err != nil {
+				return err
+			}
+		}
 		if err := e.checkpointContainer(ctx, tx, r, m.Move); err != nil {
 			return err
 		}
 		if err := agenttext.Validate(msg); err != nil {
 			return bad("%s", err)
 		}
-		if m.Move == "ask" {
-			var newStatus, summary string
-			if err := tx.QueryRow(ctx, "SELECT status, task_summary FROM workflow_runs WHERE id = $1", r.ID).Scan(&newStatus, &summary); err == nil && newStatus == Waiting {
+		if m.Move == "ask" || held {
+			var newStatus, summary, note string
+			// An ask ahead leaves the run running with its note set: Zach is told at once all the same.
+			if err := tx.QueryRow(ctx, "SELECT status, task_summary, note FROM workflow_runs WHERE id = $1", r.ID).Scan(&newStatus, &summary, &note); err == nil &&
+				(newStatus == Waiting || (m.ForStep != "" && newStatus == Running && note != "")) {
 				label := runPushLabel(summary, r.Title)
 				p := askPush(r.Account, r.ID, label, m.Note)
 				p.msg.SuppressAndroidBrowserIfSSE = e.recordRunNotification(ctx, tx, r.Account, r.ID, "workflow_ask", label, p.msg)
@@ -1857,6 +1868,9 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 			// The reply never reached this orchestrator: the ask it is repeating is answered.
 			return answeredAskMessage + redelivery(lost), e.carried(ctx, tx, r, lost, "ask", nil)
 		}
+		if m.ForStep != "" {
+			return e.askAhead(ctx, tx, r, m)
+		}
 		if r.Step >= 0 && r.Step < len(r.Def.Steps) && r.Def.Steps[r.Step].Kind != KindSignoff {
 			groupID, token, exclude, blocked, err := blockedModelToken(ctx, tx, r)
 			if err != nil {
@@ -1873,9 +1887,23 @@ func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 		if err != nil {
 			return "", err
 		}
+		ahead, err := openAheadAsk(ctx, tx, r.ID)
+		if err != nil {
+			return "", err
+		}
+		if ahead.Open {
+			// This ask replaces the open ask ahead: it carries its question and its secret fields.
+			note += fmt.Sprintf("\n\n---\n\n**Still open, asked earlier for step %d (%s):**\n\n%s", ahead.Step+1, r.Def.Steps[ahead.Step].Title, ahead.Note)
+		}
 		askEventID, err := e.eventID(ctx, tx, r, "ask", ptr(r.Step), nil, note)
 		if err != nil {
 			return "", err
+		}
+		if ahead.Open {
+			if _, err := tx.Exec(ctx, `UPDATE workflow_run_secrets SET ask_event_id = $2 WHERE run_id = $1 AND ask_event_id = $3 AND status = 'pending'`,
+				r.ID, askEventID, ahead.Event); err != nil {
+				return "", err
+			}
 		}
 		if err := e.insertSecretRequests(ctx, tx, r, askEventID, m.Secrets); err != nil {
 			return "", err
@@ -2110,11 +2138,18 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 	if err != nil {
 		return err
 	}
-	if r.Status != Waiting && r.Status != Stalled && r.Status != ParkedSignoff {
+	ahead := aheadAsk{}
+	if r.Status == Running {
+		// A running run takes a reply only to its open ask ahead.
+		if ahead, err = openAheadAsk(ctx, tx, r.ID); err != nil {
+			return err
+		}
+	}
+	if r.Status != Waiting && r.Status != Stalled && r.Status != ParkedSignoff && !ahead.Open {
 		return conflict("this run is not waiting for a reply (%s)", r.Status)
 	}
 	onSignoff := r.Step >= 0 && r.Step < len(r.Def.Steps) && r.Def.Steps[r.Step].Kind == KindSignoff
-	if approve && !onSignoff {
+	if approve && (!onSignoff || ahead.Open) {
 		return bad("approve is only valid on a sign-off step")
 	}
 	if approve && strings.TrimSpace(text) == "" {
@@ -2170,6 +2205,14 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 	}
 	prompt := fmt.Sprintf("%s\n\n%s%s\n\n"+
 		"Decide what it means for the run, then move it with intelligence workflow (next, back, skip, ask or fail) --run %s.", heading, text, signoffNote, r.ID)
+	if ahead.Open {
+		who := "Zach"
+		if actor.KeyID != "" {
+			who = fmt.Sprintf("API key %q (an automated API caller, not Zach)", actor.KeyName)
+		}
+		aheadHeading, closing := aheadReplyHeading(r, ahead, who)
+		prompt = fmt.Sprintf("%s\n\n%s\n\n%s", aheadHeading, text, closing)
+	}
 	if r.Status == Waiting {
 		if r.ResumePrompt != "" {
 			prompt += "\n\nWhile you were waiting, the following additional message(s) arrived for this run:" + r.ResumePrompt

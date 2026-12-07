@@ -49,6 +49,10 @@ The agents of a workflow run move it with these, on the run's host:
                                        a text area, for a PEM key). When an input pre-approved the run, an ask needs
                                        --blocked-by (a --secret counts as credential), shown to Zach above the note;
                                        without it the ask is refused: decide, record it, and continue
+            [--for-step <later step id>]
+                                       --for-step: ask now for what a later step needs that only Zach can give (a token,
+                                       a login, access, a paid account); the run keeps running and waits on it only if it
+                                       reaches that step unanswered
   done      --run <id> [--summary <text>]  finish the run now
   fail      --run <id> --why <text>
   suggest   --run <id> <group_token> [--exclude <provider/model>]  record a fresh suggestion without moving
@@ -235,6 +239,7 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, error) {
 	fs.StringVar(&m.Into, "into", "", "steer: the live run on the same deliverable")
 	fs.StringVar(&m.Deliverable, "deliverable", "", "steer: what the two runs share")
 	fs.StringVar(&m.BlockedBy, "blocked-by", "", "ask: what truly blocks the run, required when Zach pre-approved it")
+	fs.StringVar(&m.ForStep, "for-step", "", "ask: a later step's id: ask now for what it needs; the run keeps running")
 	fs.BoolVar(&m.Recheck, "recheck", false, "next: run a V2 gate's failed checks again at the same commit")
 	var secretFlags secretFlagSlice
 	fs.Var(secretFlag{&secretFlags, false}, "secret", "ask: request a secret (\"Name: Purpose\" or JSON); repeatable")
@@ -318,6 +323,9 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, error) {
 		if err == nil {
 			m.Secrets, err = validateSecretRequests(m.Move, m.Secrets)
 		}
+	}
+	if err == nil && m.ForStep != "" && m.Move != "ask" {
+		err = errors.New("--for-step goes with ask")
 	}
 	if err == nil && m.Recheck && m.Move != "next" {
 		err = errors.New("--recheck goes with next")

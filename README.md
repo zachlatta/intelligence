@@ -1099,8 +1099,25 @@ that has), and is due afresh when the host returns; the queue starts
 in order once the host is available; and the host raises no silent-host alert.
 
 Orchestrators continue in the same turn after `next`, `skip` and `back`, and wait for workers
-in the foreground. They end the turn after a successful `ask` or when the run is over.
-This lifecycle rule wraps every definition, including saved workflows.
+in the foreground. They end the turn after a successful `ask` (not an ask ahead, below) or when
+the run is over. This lifecycle rule wraps every definition, including saved workflows.
+
+**Ask early for what only Zach can give.** Every step's rules (`EarlyAskRule`, passed to every
+worker) say: when a worker finds that this or a later step needs something only Zach can give (a
+token, a login, access, a paid account), it reports it at once, not in a landing plan, and the
+orchestrator asks him right away with
+`intelligence workflow ask --run <id> --for-step <later step id> --note <file>` (with `--secret`
+when it is a secret), sends the worker back to work and keeps the rest of the work and the gates
+going; it does not wait for the landing step. A run on 2026-12-06 found a missing registry
+login two minutes in and asked at landing, two hours later. An ask ahead is an `ask` event at the
+current step with `to_step` set to the step that needs it. Zach is notified as for any ask, and the
+run page shows the question, its password fields and a reply box, but the run stays `running`
+with the question in `workflow_runs.note`: no agent is parked and every move works. His reply or
+stored secrets reach the orchestrator as a message (`reply` event) whenever he gives them. If the
+run reaches that step with the ask still open, it waits there (`waiting`, agents parked) like any
+ask. One ask ahead is open at a time; a plain `ask` made while one is open carries its question and
+its secret fields. Answers stay Zach's: an ask ahead is for what he must provide, never a decision
+an agent takes for him, and it is refused on a sign-off step.
 
 A server watchdog checks up to 100 running runs each minute, oldest checked first. For an
 unchanged eligible idle snapshot, attempts are due at two and ten minutes and the run becomes

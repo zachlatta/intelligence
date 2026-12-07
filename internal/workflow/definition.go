@@ -512,6 +512,7 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 		"  intelligence workflow back --run %[1]s <step id> --why \"<what is missing>\"    send the work back to an earlier step\n"+
 		"  intelligence workflow skip --run %[1]s --why \"<why>\"    skip a step its instructions let you skip\n"+
 		"  intelligence workflow ask --run %[1]s --note note.md [--secret \"<name>[: <purpose>]\"] [--blocked-by destructive|credential|security|money|scope-change|other [--why \"<one line>\"]]    ask Zach (Markdown); add --secret when you need a password or API key (Zach gets a password field; Intelligence keeps the value encrypted, fetchable only with this run's host key, never in events or transcripts, and tells you how to fetch it with `intelligence secret env` or `intelligence secret get --to-file`, never a command that prints it; repeat --secret for each, or --multiline-secret for a PEM key); then end your turn: his reply comes as your next message\n"+
+		"  intelligence workflow ask --run %[1]s --for-step <later step id> --note note.md [--secret \"<name>[: <purpose>]\"]    ask Zach now for what a later step needs that only Zach can give (a token, a login, access, a paid account); the run keeps running, so keep working in this turn; it waits on the ask only if it reaches that step unanswered\n"+
 		"  intelligence workflow fail --run %[1]s --why \"<why>\"    the run cannot be done\n\n"+
 		"next after the last step finishes the run.\n\n", v.Run)
 	b.WriteString("Workflow instructions take precedence over conflicting shared skill defaults (including start-here, agent-factory and paseo-cli); " +
@@ -538,7 +539,7 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 // StepMessage is step i's title and filled instructions, as the orchestrator gets them.
 func StepMessage(d Definition, i int, v Vars) (string, error) {
 	s := d.Steps[i]
-	text := strings.TrimSpace(v.fill(s.Instructions)) + "\n\n" + NoPullRequestRule + "\n\n" + CredentialHandoffRule + "\n\n" + UnattendedShellRule + "\n\n" + v.fill(SharedDeliverableRule) + "\n\n" + FileDeliveryRule + "\n\n" + DeliverableEmailRule + "\n\n" + v.fill(RunAnswerRule) + "\n\n" + PreApprovalAskRule
+	text := strings.TrimSpace(v.fill(s.Instructions)) + "\n\n" + NoPullRequestRule + "\n\n" + CredentialHandoffRule + "\n\n" + UnattendedShellRule + "\n\n" + v.fill(SharedDeliverableRule) + "\n\n" + FileDeliveryRule + "\n\n" + DeliverableEmailRule + "\n\n" + v.fill(RunAnswerRule) + "\n\n" + PreApprovalAskRule + "\n\n" + v.fill(EarlyAskRule)
 	if v.ReplyThread != nil && i == len(d.Steps)-1 {
 		text += "\n\n" + replyThreadStepRule(v.Run, *v.ReplyThread)
 	}
@@ -603,7 +604,9 @@ var Starting = Definition{
 	Orchestrator: Orchestrator{Provider: "antigravity", Model: "gemini-4-neon-medium", Instructions: OrchestratorInstructions},
 	Steps: []Step{
 		{ID: "build", Kind: KindStep, Title: "Do the work", Instructions: "Have sub-agents do this:\n\n{{input}}\n\n" +
-			"Follow the repository's AGENTS.md, and work test-first if the repository does. Move on when it is committed and the tests pass."},
+			"Follow the repository's AGENTS.md, and work test-first if the repository does. " +
+			"Tell each worker: if it finds that a later step needs something only Zach can give (a token, a login, access, a paid account), report it at once, and you ask Zach for it ahead while the work goes on. " +
+			"Move on when it is committed and the tests pass."},
 		{ID: "meets", Kind: KindGate, Title: "Meets the request", Instructions: "Have a fresh sub-agent that did none of the work check that the change does what Zach asked, " +
 			"including what he left unsaid. It tests it itself: the tests, the dev server, a browser for UI.\n\n" +
 			"If something is missing or broken, send it back to Do the work with what is missing. Otherwise move on."},

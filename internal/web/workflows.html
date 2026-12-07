@@ -456,9 +456,9 @@
 {{if .ArchiveStatus}}<p class="banner{{if and (ne .ArchiveStatus "failed") (ne .ArchiveStatus "expired")}} note{{end}}">Workspace archive: {{.ArchiveStatus}}{{if .ArchiveError}} — {{.ArchiveError}}{{end}}</p>{{end}}
 </div>
 <p class="banner" id="error" role="alert" hidden></p>
-<div id="ask">{{if or (eq .Run.Status "waiting") (eq .Run.Status "parked_signoff")}}
-{{$cur := index .Run.Steps .Run.Step}}{{$human := or $cur.RequireHumanSignoff (eq .Run.Status "parked_signoff")}}
-<section class="card note"><div class="card-head"><h2>The orchestrator is asking you</h2><span class="meta grow">at {{$cur.Title}}</span></div>
+<div id="ask">{{if or (eq .Run.Status "waiting") (eq .Run.Status "parked_signoff") .AskAhead}}
+{{$cur := index .Run.Steps .Run.Step}}{{$human := and (not $.AskAhead) (or $cur.RequireHumanSignoff (eq .Run.Status "parked_signoff"))}}
+<section class="card note"><div class="card-head"><h2>The orchestrator is asking you</h2><span class="meta grow">{{if $.AskAhead}}ahead, for {{$.AskAhead}}: the run keeps going meanwhile, and waits there if it gets there first{{else}}at {{$cur.Title}}{{end}}</span></div>
   <div class="card-body"><div class="md" id="note">{{markdown .Run.Note}}</div>
     {{if $.PendingSecrets}}
     <div class="secret-box" id="secret-box">

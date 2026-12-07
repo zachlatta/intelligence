@@ -1,5 +1,13 @@
 [
   {
+    "id": "workflow-ask-ahead",
+    "released": "2026-12-06",
+    "title": "Runs ask for a missing login or token as soon as they find it",
+    "summary": "When a run finds that a later step needs something only you can give (a token, a login, access, a paid account), it asks you at once with intelligence workflow ask --for-step, not at landing. The run keeps going meanwhile: its page shows the question, any password fields and a reply box while it is still running, and it waits on you only if it reaches that step before you answer.",
+    "media": "workflow-ask-ahead.png",
+    "mediaAlt": "A local run page with throwaway data: the run Publish the widgets runtime image is running, and an orange card reads The orchestrator is asking you, ahead, for Land and deploy: the run keeps going meanwhile, with the question about a missing registry login, a Registry token password field with Store secret & reply, and a reply box. Step 1, Do the work, lists Asked Zach ahead, for step 7."
+  },
+  {
     "id": "v2-deploy-verification",
     "released": "2026-12-05",
     "title": "V2 lands wait for the deploy, and can revert a bad one",

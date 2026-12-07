@@ -1372,8 +1372,17 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		// A running run with a note has an open ask ahead (ask --for-step): the step it is for.
+		askAhead := ""
+		if run.Status == workflow.Running && run.Note != "" {
+			for _, e := range events {
+				if e.Kind == "ask" && e.ToStep != nil && *e.ToStep >= 0 && *e.ToStep < len(run.Steps) {
+					askAhead = run.Steps[*e.ToStep].Title
+				}
+			}
+		}
 		var pendingSecrets []runSecretView
-		if run.Status == workflow.Waiting {
+		if run.Status == workflow.Waiting || askAhead != "" {
 			for _, s := range secrets {
 				if s.Pending {
 					pendingSecrets = append(pendingSecrets, s)
@@ -1388,7 +1397,7 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 		slices.Reverse(emails) // oldest first, as a thread reads
 		renderWorkflows(w, "run", map[string]any{"Version": cfg.Version, "Now": cfg.Now(), "Run": run, "Steps": stepViews(run, events, visits, cfg.Now()),
 			"Agents": agents, "Before": before, "Events": events, "Emails": emails, "VoiceMemos": voiceMemos, "ArchiveStatus": archiveStatus, "ArchiveError": archiveError, "Dictation": dictationPath(cfg),
-			"PendingSecrets": pendingSecrets, "Secrets": secrets, "SecretsConfigured": cfg.SecretBox != nil,
+			"PendingSecrets": pendingSecrets, "Secrets": secrets, "SecretsConfigured": cfg.SecretBox != nil, "AskAhead": askAhead,
 			"Dependencies": dependencies, "Dependents": dependents})
 	}
 }
@@ -1493,6 +1502,10 @@ func (e runEvent) Line() string {
 	case "back":
 		return "Sent back: " + orDash(e.Text)
 	case "ask":
+		if e.ToStep != nil {
+			// An ask ahead (ask --for-step): asked now for a later step's need; the run went on.
+			return fmt.Sprintf("Asked Zach ahead, for step %d", *e.ToStep+1)
+		}
 		return "Asked Zach"
 	case "reply":
 		if e.GrimmSessionID != "" {
