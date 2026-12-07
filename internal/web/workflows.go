@@ -1282,7 +1282,6 @@ func workflowPage(cfg Config, a *app, v viewer) http.HandlerFunc {
 	}
 }
 
-// runPage: GET /workflow-runs/{id}: a run's steps, agents and what happened, and the note it waits on.
 // readRunPageEvents are run runID's events after event afterID (0 for all), oldest first, as its
 // page shows them: a model suggestion reads as its saved choice (its full text stays in SQL), and
 // an input carries how far its delivery got.
@@ -1314,6 +1313,7 @@ func readRunPageEvents(ctx context.Context, p *pgxpool.Pool, runID string, after
 	})
 }
 
+// runPage: GET /workflow-runs/{id}: a run's steps, agents and what happened, and the note it waits on.
 func runPage(cfg Config, v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
