@@ -266,6 +266,9 @@ func (r *rig) sendsTo(agent string) []string {
 func TestAChildsResultAndTurnEndWakeItsParentNotTheManager(t *testing.T) {
 	t.Parallel()
 	r := newRig(t)
+	// k1's result must still be settling when k2's turn ends; on the wall clock a loaded machine
+	// spent the 5 s debounce in between and woke lead with k1's result alone.
+	r.freeze()
 	id := r.ready()
 	r.setAgent("mgr", "idle")
 	r.lead(id, "lead", "w1", 3)
