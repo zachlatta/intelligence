@@ -10,7 +10,8 @@ and answers to a run's asks require a human in an authenticated browser, through
 1. Use `schema_overview` when you do not know the relation.
 2. Call `describe_table` with `{"table":"workflow_runs"}` (an unqualified public name)
    for each relation before writing SQL. Read the exact columns and types; do not guess.
-3. Call `query` with `{"query":"SELECT ... LIMIT 50","limit":50}`.
+3. Call `query` with `{"query":"SELECT ... LIMIT 50","limit":50}`. It also takes the SQL as
+   `sql`, the name other SQL tools use: `{"sql":"SELECT ... LIMIT 50"}`. Pass one, not both.
 
 Queries run as the token account's read-only Postgres role, through the same executor as
 `/api/sql`. Row-level security restricts every read to that account. One statement per

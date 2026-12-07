@@ -137,3 +137,124 @@ func TestMCPGuideExamples(t *testing.T) {
 		}
 	}
 }
+
+// Sibling SQL tools take `sql`, so agents often send it here; the query tool accepts it as an
+// alias for `query`, but never both at once and never neither.
+func TestMCPQueryAcceptsSQLAlias(t *testing.T) {
+	t.Parallel()
+	for args, want := range map[string]string{
+		`{"query":"SELECT 1"}`:                  "",
+		`{"sql":"SELECT 1"}`:                    "",
+		`{"sql":"SELECT 1","limit":5}`:          "",
+		`{"query":"SELECT 1","sql":"SELECT 1"}`: "invalid argument: use either query or sql, not both",
+		`{"query":"SELECT 1","sql":""}`:         "invalid argument: use either query or sql, not both",
+		`{"query":"SELECT 1","sql":"   "}`:      "invalid argument: use either query or sql, not both",
+		`{"query":"","sql":"SELECT 1"}`:         "invalid argument: use either query or sql, not both",
+		`{}`:                                    "required argument: query (or sql)",
+		`{"limit":5}`:                           "required argument: query (or sql)",
+		`{"sql":"   "}`:                         "required argument: query (or sql)",
+		`{"query":"   "}`:                       "required argument: query (or sql)",
+		`{"sql":null}`:                          "null argument: sql",
+		`{"sql":123}`:                           "expected string: sql",
+		`{"SQL":"SELECT 1"}`:                    "unknown argument: SQL",
+		`{"sql":"SELECT 1","statement":"x"}`:    "unknown argument: statement",
+		`{"sql":"SELECT 1","limit":0}`:          "invalid integer: limit",
+		`{"sql":"SELECT 1","limit":10001}`:      "invalid integer: limit",
+	} {
+		query, params, limit, err := mcpQuery("query", json.RawMessage(args))
+		if want != "" {
+			if err == nil || err.Error() != want {
+				t.Errorf("%s: err %v, want %q", args, err, want)
+			}
+			continue
+		}
+		wantLimit := defaultSQLLimit
+		if strings.Contains(args, "limit") {
+			wantLimit = 5
+		}
+		if err != nil || query != "SELECT 1" || params != nil || limit != wantLimit {
+			t.Errorf("%s: %q %v %d %v", args, query, params, limit, err)
+		}
+	}
+	for _, tool := range mcpTools() {
+		if tool.Name != "query" {
+			continue
+		}
+		props := tool.InputSchema["properties"].(map[string]any)
+		for _, k := range []string{"query", "sql", "limit"} {
+			if props[k] == nil {
+				t.Errorf("query schema lacks %s", k)
+			}
+		}
+		if len(props) != 3 || props["sql"].(map[string]any)["type"] != "string" {
+			t.Errorf("query schema properties: %v", props)
+		}
+		if _, ok := tool.InputSchema["required"]; ok {
+			t.Errorf("query schema requires %v; either query or sql suffices", tool.InputSchema["required"])
+		}
+		if !strings.Contains(tool.Description, "sql") {
+			t.Errorf("query description does not mention the sql alias: %s", tool.Description)
+		}
+	}
+	// The other tools keep their required arguments.
+	if _, _, _, err := mcpQuery("describe_table", json.RawMessage(`{}`)); err == nil || err.Error() != "required argument: table" {
+		t.Errorf("describe_table without table: %v", err)
+	}
+	if _, _, _, err := mcpQuery("describe_table", json.RawMessage(`{"sql":"SELECT 1"}`)); err == nil || err.Error() != "unknown argument: sql" {
+		t.Errorf("describe_table with sql: %v", err)
+	}
+}
+
+func TestMCPQuerySQLAliasRunsLikeQuery(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	sendReport(t, h, sampleReport)
+	_, token := mintMCP(t, h)
+	call := func(args string) string {
+		return rpc(t, h, token, `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"query","arguments":`+args+`}}`)
+	}
+	byQuery := call(`{"query":"SELECT name FROM hosts ORDER BY name","limit":10}`)
+	bySQL := call(`{"sql":"SELECT name FROM hosts ORDER BY name","limit":10}`)
+	if strings.Contains(byQuery, `"isError":true`) || !strings.Contains(byQuery, `"structuredContent"`) || strings.Contains(byQuery, `"rowCount":0`) {
+		t.Fatalf("query: %s", byQuery)
+	}
+	if bySQL != byQuery {
+		t.Fatalf("sql alias differs from query:\n%s\n%s", bySQL, byQuery)
+	}
+	if got := call(`{"sql":"DELETE FROM hosts"}`); !strings.Contains(got, `"isError":true`) {
+		t.Errorf("write allowed through sql: %s", got)
+	}
+	for args, want := range map[string]string{
+		`{"query":"SELECT 1","sql":"SELECT 1"}`: "use either query or sql, not both",
+		`{}`:                                    "required argument: query (or sql)",
+		`{"sql":"   "}`:                         "required argument: query (or sql)",
+		`{"sql":"SELECT 1","bogus":1}`:          "unknown argument: bogus",
+	} {
+		got := call(args)
+		if !strings.Contains(got, `"code":-32602`) || !strings.Contains(got, want) {
+			t.Errorf("%s: %s", args, got)
+		}
+	}
+	list := rpc(t, h, token, `{"jsonrpc":"2.0","id":8,"method":"tools/list"}`)
+	var resp struct {
+		Result struct {
+			Tools []mcpTool `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(list), &resp); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, tool := range resp.Result.Tools {
+		if tool.Name == "query" {
+			found = true
+			props := tool.InputSchema["properties"].(map[string]any)
+			if props["sql"] == nil || props["query"] == nil || tool.InputSchema["required"] != nil {
+				t.Errorf("listed query schema: %v", tool.InputSchema)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("tools/list lacks query: %s", list)
+	}
+}
