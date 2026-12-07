@@ -89,6 +89,18 @@ DROP FUNCTION grimm_sessions_revoke_credentials_on_end();
 DELETE FROM notification_events WHERE kind LIKE 'grimm\_%';
 COMMENT ON COLUMN notification_events.kind IS
     'Notification category: workflow_ask, workflow_failed, gateway_budget (test: retired test events)';
+COMMENT ON COLUMN notification_events.conversation_id IS
+    'Stable conversation identifier, e.g. workflow-<run-id>; one Android notification per conversation';
+
+-- Comments that still named Grimm or its sessions.
+COMMENT ON TABLE secret_requests IS
+    'Secrets each workflow run asked for (from its workflow, its repository or the run); a request grants nothing';
+COMMENT ON TABLE workflow_run_host_moves IS
+    'Host changes of workflow runs: move (by hand), auto (placed by the queue for host "auto"), replace (re-placed after waiting too long on a named host), burst (re-homed onto a ready ephemeral burst host) and reschedule (a V2 container run placed again after its host was lost)';
+COMMENT ON COLUMN derived_credentials.cap_tokens IS
+    'Gateway: the most tokens (input + cache write + cache read + output) its scope may use through the gateway: the whole run for a run''s token, the token itself for a host-scoped token. NULL: no cap (tokens minted before caps)';
+COMMENT ON TABLE gateway_budget_events IS
+    'Each time a run (or a host-scoped gateway token) went over its token cap: usage, cap, what the gateway did (waiting_budget or alert) and when the server pushed it';
 
 CREATE VIEW workflow_prefills WITH (security_invoker = true) AS
 SELECT pf.id,
