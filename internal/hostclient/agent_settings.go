@@ -30,8 +30,9 @@ const agentSettingsFile = ".claude/settings.local.json"
 // wakeupTools, so neither the orchestrator nor any sub-agent it starts there (paseo run uses the
 // caller's workspace) can end its turn on a wake-up that never comes. A deny rule binds in
 // bypassPermissions too. Agents the host itself starts for a run also get the tools disallowed at
-// launch (createAgent); this file covers the sub-agents paseo run starts, which take no tool option. Settings already there are kept. Git ignores the file through the
-// repository's info/exclude, so no commit carries it.
+// launch (createAgent); this file covers the sub-agents paseo run starts, which take no tool
+// option. Settings already there are kept. Git ignores the file through the repository's
+// info/exclude, so no commit carries it.
 func installAgentSettings(dir string) error {
 	file := filepath.Join(dir, agentSettingsFile)
 	settings := map[string]any{}

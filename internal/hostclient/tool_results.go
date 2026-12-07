@@ -116,16 +116,24 @@ var countOptions = map[string]map[string]bool{
 }
 
 // refusedOptions read another file, recurse, or take arguments this parser does not follow:
-// grep's pattern files and directory walks, jq's filter, argument and module files. refusedShort
-// are the same as letters in a short cluster (-rn).
+// grep's pattern files and directory walks. refusedShort are the same as letters in a short
+// cluster (-rn). jq has an allowlist instead (jqFlags).
 var (
 	refusedOptions = map[string]map[string]bool{
 		"grep": {"--file": true, "--recursive": true, "--dereference-recursive": true, "--directories": true,
 			"--include": true, "--exclude": true, "--exclude-from": true, "--exclude-dir": true, "--regexp": true},
-		"jq": {"--from-file": true, "--rawfile": true, "--slurpfile": true, "--arg": true, "--argjson": true,
-			"--args": true, "--jsonargs": true, "--indent": true},
 	}
-	refusedShort = map[string]string{"grep": "frRd", "jq": "fL"}
+	refusedShort = map[string]string{"grep": "frRd"}
+)
+
+// jq takes only these flags, all read-only, and short clusters of jqShortFlags (-rc). Every other
+// option is refused, known or not: some load files or run code (--run-tests runs its file as jq
+// programs, -L and --rawfile read other files).
+var (
+	jqFlags = map[string]bool{"-0": true, "--raw-output": true, "--compact-output": true, "--exit-status": true,
+		"--sort-keys": true, "--ascii-output": true, "--monochrome-output": true, "--null-input": true, "--slurp": true,
+		"--raw-input": true, "--tab": true, "--join-output": true, "--raw-output0": true, "--unbuffered": true}
+	jqShortFlags = regexp.MustCompile(`^-[rceSaMnsRj]+$`)
 )
 
 // jqModuleWords are the jq filter words that load modules or data from a search path, which a
@@ -161,6 +169,12 @@ func toolResultShellReads(command string) ([]string, bool) {
 		program := name == "grep" || name == "jq" // the first operand is a pattern or a filter
 		for j := 1; j < len(words); j++ {
 			w := words[j]
+			if name == "jq" && strings.HasPrefix(w, "-") && len(w) > 1 {
+				if !jqFlags[w] && !jqShortFlags.MatchString(w) {
+					return nil, false
+				}
+				continue
+			}
 			if strings.HasPrefix(w, "-") && len(w) > 1 {
 				long, _, _ := strings.Cut(w, "=")
 				short := !strings.HasPrefix(w, "--")

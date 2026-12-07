@@ -3420,8 +3420,9 @@ Claude Code saves a result too large for the conversation under
 `<config dir>/projects/<project slug>/<session id>/tool-results/` and tells the agent to read it
 there. The host allows a `Read` of an existing file inside that agent's own directory (its `cwd`
 gives the slug, its persistence handle the session; links are resolved first), or a `Bash`
-pipeline of `cat`, `head`, `tail`, `wc`, `grep` and `jq` whose only files are there (a `jq` filter
-that names `import`, `include` or `modulemeta` is refused: modules load from any directory). It does not
+pipeline of `cat`, `head`, `tail`, `wc`, `grep` and `jq` whose only files are there (`jq` takes only
+its read-only output and input flags, and a filter that names `import`, `include` or `modulemeta`
+is refused: modules load from any directory). It does not
 allow another session's or project's output, the files beside `tool-results/`, other commands,
 redirections, substitutions, expansions, globs or options that name other files. These allows are
 not audit rows; the host reads only a prompt's file path and command, in memory.
