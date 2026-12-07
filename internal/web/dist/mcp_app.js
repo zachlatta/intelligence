@@ -411,23 +411,25 @@ ORDER BY created_at DESC, id LIMIT 1`;
       return "(too large to diff here: open it in Intelligence)";
     const n = a.length;
     const m = b.length;
-    const lcs = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
+    const lcs = new Int32Array((n + 1) * (m + 1));
+    const at = (i, j) => lcs[i * (m + 1) + j] ?? 0;
+    const line = (xs, k) => xs[k] ?? "";
     for (let i = n - 1;i >= 0; i--) {
       for (let j = m - 1;j >= 0; j--) {
-        lcs[i][j] = a[i] === b[j] ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
+        lcs[i * (m + 1) + j] = line(a, i) === line(b, j) ? at(i + 1, j + 1) + 1 : Math.max(at(i + 1, j), at(i, j + 1));
       }
     }
     const ops = [];
     let i = 0;
     let j = 0;
     while (i < n || j < m) {
-      if (i < n && j < m && a[i] === b[j]) {
-        ops.push([" ", a[i++]]);
+      if (i < n && j < m && line(a, i) === line(b, j)) {
+        ops.push([" ", line(a, i++)]);
         j++;
-      } else if (i < n && (j === m || lcs[i + 1][j] >= lcs[i][j + 1]))
-        ops.push(["-", a[i++]]);
+      } else if (i < n && (j === m || at(i + 1, j) >= at(i, j + 1)))
+        ops.push(["-", line(a, i++)]);
       else
-        ops.push(["+", b[j++]]);
+        ops.push(["+", line(b, j++)]);
     }
     const keep = ops.map((op, k) => ops.slice(Math.max(0, k - 2), k + 3).some(([c]) => c !== " "));
     const out = [];

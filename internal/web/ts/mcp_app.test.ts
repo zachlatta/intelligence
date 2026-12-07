@@ -96,8 +96,8 @@ describe("mcp review app", () => {
   test("initializes with the host, applies its theme and reports its size", async () => {
     const h = start(() => ({}));
     await settle();
-    expect(h.sent[0].method).toBe("ui/initialize");
-    expect(h.sent[0].params?.protocolVersion).toBe("2026-01-26");
+    expect(h.sent[0]?.method).toBe("ui/initialize");
+    expect(h.sent[0]?.params?.protocolVersion).toBe("2026-01-26");
     expect(methods(h)).toContain("ui/notifications/initialized");
     expect(methods(h)).toContain("ui/notifications/size-changed");
     expect(document.documentElement.dataset.theme).toBe("dark");
