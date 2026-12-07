@@ -203,7 +203,7 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
 </div></section>
 <div class="decision-dock" id="decision">{{with .Decision}}<div class="decision-copy"><strong>{{.Title}}</strong><span>{{.Detail}}</span></div>{{end}}
 <div class="decision-controls review-actions">{{if .Pending}}<button class="btn primary" data-action="approve">{{if eq .Operation "run"}}Approve run{{else}}Approve change{{end}}</button><button class="btn" data-action="reject">Reject</button>{{end}}{{if .Reopenable}}<button class="btn" data-action="reopen">Reopen</button>{{end}}{{if .Applied}}<button class="btn" data-action="undo">Undo change</button>{{end}}<a class="btn" href="#discussion">Ask a question</a></div>
-<p id="error" class="decision-error" role="alert"></p></div>
+<p id="error" role="alert"></p></div>
 {{if and .Pending (eq .Operation "run")}}
 <section class="secret-box" id="launch-secrets-box" data-secrets-configured="{{.SecretsConfigured}}">
   <div class="secret-box-head">

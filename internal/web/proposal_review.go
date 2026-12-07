@@ -217,7 +217,7 @@ func (p proposalView) Decision() proposalDecision {
 		if run {
 			return proposalDecision{"Ready to approve", "Starts one run on approval. Nothing runs before then."}
 		}
-		return proposalDecision{"Ready to approve", "Applies this change on approval. Undo restores the prior state."}
+		return proposalDecision{"Ready to approve", "Applies this change on approval. Later workflow edits block it."}
 	case "stale":
 		return proposalDecision{"Out of date", "The workflow changed after this was proposed. Propose again."}
 	case "rejected":
@@ -229,7 +229,7 @@ func (p proposalView) Decision() proposalDecision {
 		if run {
 			return proposalDecision{"Approved", "Its run started. Cancel it from the run page."}
 		}
-		return proposalDecision{"Applied", "Undo restores the prior workflow state."}
+		return proposalDecision{"Applied", "Undo restores the prior workflow state unless the workflow changed since."}
 	case "withdrawn":
 		return proposalDecision{"Withdrawn", "The proposer withdrew it."}
 	case "expired":
@@ -272,9 +272,8 @@ func (c proposalComment) AnswerPending() bool {
 func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposalView, error) {
 	rows, err := v.pool.Query(ctx, `SELECT id::text,coalesce(workflow_id::text,''),summary,operation,proposer,proposed_by,run_id,effective_status,
  withdraw_reason,coalesce(replaces_id::text,''),created_at,expires_at,decided_at,undone_at,before_state,proposed_state,after_state,undo_state,
- (SELECT t.created_at FROM mcp_tokens t WHERE 'mcp:' || t.id::text = proposer) AS token_created_at,input,coalesce(started_run_id::text,''),secret_slots,
- coalesce((SELECT wp.host FROM workflow_proposals wp WHERE wp.id = s.id),''),coalesce((SELECT wp.repo FROM workflow_proposals wp WHERE wp.id = s.id),'')
- FROM workflow_proposal_status s WHERE ($1='' OR id::text=$1) AND ($2='' OR workflow_id::text=$2)
+ (SELECT t.created_at FROM mcp_tokens t WHERE 'mcp:' || t.id::text = proposer) AS token_created_at,input,coalesce(started_run_id::text,''),secret_slots,host,repo
+ FROM workflow_proposal_status WHERE ($1='' OR id::text=$1) AND ($2='' OR workflow_id::text=$2)
  ORDER BY (effective_status='pending') DESC,created_at DESC,id LIMIT 200`, id, wid)
 	if err != nil {
 		return nil, err

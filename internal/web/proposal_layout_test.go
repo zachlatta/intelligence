@@ -26,11 +26,11 @@ func TestProposalDecisionCue(t *testing.T) {
 		title, after string
 	}{
 		{proposalView{Status: "pending", Operation: "run", Pending: true}, "Ready to approve", "Starts one run on approval"},
-		{proposalView{Status: "pending", Operation: "update", Pending: true}, "Ready to approve", "Applies this change on approval"},
+		{proposalView{Status: "pending", Operation: "update", Pending: true}, "Ready to approve", "Later workflow edits block it"},
 		{proposalView{Status: "stale", Operation: "update"}, "Out of date", "The workflow changed"},
 		{proposalView{Status: "rejected", Operation: "run", Reopenable: true}, "Rejected", "Reopen"},
 		{proposalView{Status: "applied", Operation: "run"}, "Approved", "run started"},
-		{proposalView{Status: "applied", Operation: "update", Applied: true}, "Applied", "Undo"},
+		{proposalView{Status: "applied", Operation: "update", Applied: true}, "Applied", "unless the workflow changed since"},
 		{proposalView{Status: "withdrawn", Operation: "run"}, "Withdrawn", "withdrew"},
 		{proposalView{Status: "expired", Operation: "run"}, "Expired", "fresh proposal"},
 		{proposalView{Status: "undone", Operation: "update"}, "Undone", "prior workflow"},
