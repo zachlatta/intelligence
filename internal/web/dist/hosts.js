@@ -68,6 +68,12 @@
   function verifyDevbox(idOrHost) {
     return fetchJSON("POST", `/api/devboxes/${encodeURIComponent(idOrHost)}/verify`, {}, OPTS);
   }
+  function approveDevboxProposal(proposalId, req = {}) {
+    return fetchJSON("POST", `/api/devbox/proposals/${encodeURIComponent(proposalId)}/approve`, req, OPTS);
+  }
+  async function denyDevboxProposal(proposalId) {
+    await fetchJSON("POST", `/api/devbox/proposals/${encodeURIComponent(proposalId)}/deny`, {}, OPTS);
+  }
 
   // internal/web/ts/api/sse.ts
   function openSSEStream(url, opts) {
@@ -369,6 +375,15 @@
     const hostLink = b.active ? `<a class="dbx-name" href="#host-${encodeURIComponent(b.host_name)}">${esc(b.host_name)}</a>` : `<span class="dbx-name">${esc(b.host_name)}</span>`;
     return `<article class="dbx" data-devbox="${esc(b.id)}" data-state="${esc(b.state)}">` + `<div class="dbx-head"><span class="dbx-state" data-state="${esc(b.state)}">${esc(b.state)}</span>${hostLink}` + `<span class="meta">${esc(words(b.provider))}</span>${ageHTML(b)}${reasonHTML(b)}</div>` + stepsHTML("provision", PROVISION, provisionStatus(b), b.events) + teardown + nowHTML(b) + err + readinessHTML(b) + sshHTML(b) + reposHTML(b) + metricsHTML(b) + workHTML(b) + timersHTML(b) + costHTML(b) + historyHTML(b) + `</article>`;
   }
+  function proposalHTML(p) {
+    const expires = t(p.expires_at);
+    const spec = p.spec_json;
+    const size = [spec?.cpus ? `${spec.cpus}c` : "", spec?.ramGiB ? `${spec.ramGiB} GB` : "", `${usd(p.hourly_usd)}/h`].filter(Boolean).join(" · ");
+    const limits = `about ${usd(p.est_total_usd)}, capped at ${usd(p.spend_cap_usd)}; stops after ${p.idle_timeout_min}m idle, ${durationText(p.hard_lifetime_min * 60000)} at most`;
+    const repos = (p.repos ?? []).map((r) => r.directory ? `${r.repo} (${r.directory})` : r.repo);
+    const id = esc(p.id);
+    return `<article class="dbx dbx-proposal" data-proposal="${id}" data-state="proposed">` + `<div class="dbx-head"><span class="dbx-state" data-state="proposed">proposed</span><span class="dbx-name">Burst devbox</span>` + `<span class="meta">${esc(words(p.provider))}</span>` + (expires !== null ? live("dbx-age meta", expires, "until", "expires in {}") : "") + `</div>` + `<p class="dbx-now"><b>${esc(size)}</b> · ${esc(limits)}</p>` + (p.trigger_reason ? `<p class="dbx-reason">${esc(p.trigger_reason)}</p>` : "") + (repos.length ? `<p class="meta">Repositories: ${esc(repos.join(", "))}</p>` : "") + `<div class="dbx-actions"><button type="button" class="btn sm primary dbx-approve" data-proposal-id="${id}">Approve</button>` + `<button type="button" class="btn sm dbx-deny" data-proposal-id="${id}">Deny</button>` + `<span class="dbx-proposal-msg meta" role="status"></span></div>` + `</article>`;
+  }
   function monthHTML(p) {
     if (p.month_budget_usd <= 0)
       return p.month_spent_usd > 0 ? `This month: ${usd(p.month_spent_usd)}` : "";
@@ -379,6 +394,7 @@
     const list = section.querySelector("[data-dbx-list]") ?? section;
     const month = section.querySelector("[data-dbx-month]");
     const repoDrafts = new Map;
+    const decisionMsgs = new Map;
     const captureDrafts = () => {
       for (const form of list.querySelectorAll("form.dbx-add-repo")) {
         const id = form.dataset.devboxId;
@@ -457,7 +473,42 @@
           btn.disabled = false;
       }
     };
+    const decide = async (btn, approve) => {
+      const id = btn.dataset.proposalId ?? "";
+      if (!id)
+        return;
+      const card = btn.closest(".dbx-proposal");
+      const buttons = card ? [...card.querySelectorAll("button.dbx-approve, button.dbx-deny")] : [btn];
+      const say = (msg) => {
+        decisionMsgs.set(id, msg);
+        const out = card?.querySelector(".dbx-proposal-msg");
+        if (out)
+          out.textContent = msg;
+      };
+      for (const b of buttons)
+        b.disabled = true;
+      say(approve ? "Approving…" : "Denying…");
+      try {
+        if (approve) {
+          const r = await approveDevboxProposal(id);
+          say(`Approved: provisioning ${r.hostName}`);
+        } else {
+          await denyDevboxProposal(id);
+          say("Denied");
+        }
+      } catch (err) {
+        say(err instanceof Error ? err.message : String(err));
+      } finally {
+        for (const b of buttons)
+          b.disabled = false;
+      }
+    };
     const onClick = async (ev) => {
+      const decision = ev.target?.closest("button.dbx-approve, button.dbx-deny");
+      if (decision) {
+        await decide(decision, decision.classList.contains("dbx-approve"));
+        return;
+      }
       const btn = ev.target?.closest("button.dbx-verify-btn");
       if (!btn)
         return;
@@ -481,14 +532,21 @@
     const update = (p) => {
       captureDrafts();
       const boxes = Array.isArray(p.boxes) ? p.boxes : [];
-      section.hidden = !p.configured && boxes.length === 0;
+      const proposals = Array.isArray(p.proposals) ? p.proposals : [];
+      section.hidden = !p.configured && boxes.length === 0 && proposals.length === 0;
       if (month) {
         const frac = p.month_budget_usd > 0 ? p.month_spent_usd / p.month_budget_usd : 0;
         month.innerHTML = esc(monthHTML(p)) + (p.month_budget_usd > 0 ? bar(frac, frac >= 0.8 ? "full" : frac >= 0.5 ? "near" : "ok") : "");
       }
       const open = new Set([...list.querySelectorAll("details[data-history]")].filter((d) => d.open).map((d) => d.dataset.history));
       const n = now();
-      list.innerHTML = boxes.length ? boxes.map((b) => boxHTML(b)).join("") : `<p class="dbx-empty">No devboxes in the last 24 hours.</p>`;
+      list.innerHTML = proposals.map((pr) => proposalHTML(pr)).join("") + (boxes.length ? boxes.map((b) => boxHTML(b)).join("") : `<p class="dbx-empty">No devboxes in the last 24 hours.</p>`);
+      for (const pr of proposals) {
+        const msg = decisionMsgs.get(pr.id);
+        const out = list.querySelector(`.dbx-proposal[data-proposal="${CSS.escape(pr.id)}"] .dbx-proposal-msg`);
+        if (msg && out)
+          out.textContent = msg;
+      }
       for (const d of list.querySelectorAll("details[data-history]")) {
         if (open.has(d.dataset.history))
           d.open = true;

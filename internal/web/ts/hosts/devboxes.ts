@@ -4,9 +4,9 @@
 // provisioning step, an hourly accrual, a resource report from a box, or a run starting or ending.
 // Between events a one-second timer only moves the countdowns; nothing here polls.
 
-import { addDevboxRepo, verifyDevbox } from "../api/devboxes";
+import { addDevboxRepo, approveDevboxProposal, denyDevboxProposal, verifyDevbox } from "../api/devboxes";
 import { openSSEStream, type SSEStream } from "../api/sse";
-import type { DevboxesPayload, DevboxesSSEEventMap, DevboxEventView, DevboxView } from "../api/types.gen";
+import type { DevboxesPayload, DevboxesSSEEventMap, DevboxEventView, DevboxProposalView, DevboxView } from "../api/types.gen";
 import { esc, gb } from "../lib/format";
 
 export interface DevboxesOptions {
@@ -280,6 +280,27 @@ export function boxHTML(b: DevboxView): string {
     `</article>`;
 }
 
+/** A pending proposal: what the box would be and cost, why, and Approve and Deny. */
+export function proposalHTML(p: DevboxProposalView): string {
+  const expires = t(p.expires_at);
+  const spec = p.spec_json;
+  const size = [spec?.cpus ? `${spec.cpus}c` : "", spec?.ramGiB ? `${spec.ramGiB} GB` : "", `${usd(p.hourly_usd)}/h`].filter(Boolean).join(" · ");
+  const limits = `about ${usd(p.est_total_usd)}, capped at ${usd(p.spend_cap_usd)}; stops after ${p.idle_timeout_min}m idle, ${durationText(p.hard_lifetime_min * 60000)} at most`;
+  const repos = (p.repos ?? []).map((r) => r.directory ? `${r.repo} (${r.directory})` : r.repo);
+  const id = esc(p.id);
+  return `<article class="dbx dbx-proposal" data-proposal="${id}" data-state="proposed">` +
+    `<div class="dbx-head"><span class="dbx-state" data-state="proposed">proposed</span><span class="dbx-name">Burst devbox</span>` +
+    `<span class="meta">${esc(words(p.provider))}</span>` +
+    (expires !== null ? live("dbx-age meta", expires, "until", "expires in {}") : "") + `</div>` +
+    `<p class="dbx-now"><b>${esc(size)}</b> · ${esc(limits)}</p>` +
+    (p.trigger_reason ? `<p class="dbx-reason">${esc(p.trigger_reason)}</p>` : "") +
+    (repos.length ? `<p class="meta">Repositories: ${esc(repos.join(", "))}</p>` : "") +
+    `<div class="dbx-actions"><button type="button" class="btn sm primary dbx-approve" data-proposal-id="${id}">Approve</button>` +
+    `<button type="button" class="btn sm dbx-deny" data-proposal-id="${id}">Deny</button>` +
+    `<span class="dbx-proposal-msg meta" role="status"></span></div>` +
+    `</article>`;
+}
+
 function monthHTML(p: DevboxesPayload): string {
   if (p.month_budget_usd <= 0) return p.month_spent_usd > 0 ? `This month: ${usd(p.month_spent_usd)}` : "";
   return `This month: ${usd(p.month_spent_usd)} of ${usd(p.month_budget_usd)} budget`;
@@ -291,6 +312,8 @@ export function mountDevboxes(section: HTMLElement, opts: DevboxesOptions = {}):
   const month = section.querySelector<HTMLElement>("[data-dbx-month]");
 
   const repoDrafts = new Map<string, { repo: string; directory: string; msg?: string; err?: boolean }>();
+  // what Approve or Deny last said for each proposal, kept across the stream's re-renders
+  const decisionMsgs = new Map<string, string>();
 
   const captureDrafts = (): void => {
     for (const form of list.querySelectorAll<HTMLFormElement>("form.dbx-add-repo")) {
@@ -362,7 +385,39 @@ export function mountDevboxes(section: HTMLElement, opts: DevboxesOptions = {}):
     }
   };
 
+  const decide = async (btn: HTMLButtonElement, approve: boolean): Promise<void> => {
+    const id = btn.dataset.proposalId ?? "";
+    if (!id) return;
+    const card = btn.closest<HTMLElement>(".dbx-proposal");
+    const buttons = card ? [...card.querySelectorAll<HTMLButtonElement>("button.dbx-approve, button.dbx-deny")] : [btn];
+    const say = (msg: string): void => {
+      decisionMsgs.set(id, msg);
+      const out = card?.querySelector<HTMLElement>(".dbx-proposal-msg");
+      if (out) out.textContent = msg;
+    };
+    for (const b of buttons) b.disabled = true;
+    say(approve ? "Approving…" : "Denying…");
+    try {
+      if (approve) {
+        const r = await approveDevboxProposal(id);
+        say(`Approved: provisioning ${r.hostName}`);
+      } else {
+        await denyDevboxProposal(id);
+        say("Denied");
+      }
+    } catch (err) {
+      say(err instanceof Error ? err.message : String(err));
+    } finally {
+      for (const b of buttons) b.disabled = false;
+    }
+  };
+
   const onClick = async (ev: Event): Promise<void> => {
+    const decision = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>("button.dbx-approve, button.dbx-deny");
+    if (decision) {
+      await decide(decision, decision.classList.contains("dbx-approve"));
+      return;
+    }
     const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>("button.dbx-verify-btn");
     if (!btn) return;
     const id = btn.dataset.devboxId ?? "";
@@ -386,16 +441,22 @@ export function mountDevboxes(section: HTMLElement, opts: DevboxesOptions = {}):
   const update = (p: DevboxesPayload): void => {
     captureDrafts();
     const boxes = Array.isArray(p.boxes) ? p.boxes : [];
-    section.hidden = !p.configured && boxes.length === 0;
+    const proposals = Array.isArray(p.proposals) ? p.proposals : [];
+    section.hidden = !p.configured && boxes.length === 0 && proposals.length === 0;
     if (month) {
       const frac = p.month_budget_usd > 0 ? p.month_spent_usd / p.month_budget_usd : 0;
       month.innerHTML = esc(monthHTML(p)) + (p.month_budget_usd > 0 ? bar(frac, frac >= 0.8 ? "full" : frac >= 0.5 ? "near" : "ok") : "");
     }
     const open = new Set([...list.querySelectorAll<HTMLDetailsElement>("details[data-history]")].filter((d) => d.open).map((d) => d.dataset.history));
     const n = now();
-    list.innerHTML = boxes.length
+    list.innerHTML = proposals.map((pr) => proposalHTML(pr)).join("") + (boxes.length
       ? boxes.map((b) => boxHTML(b)).join("")
-      : `<p class="dbx-empty">No devboxes in the last 24 hours.</p>`;
+      : `<p class="dbx-empty">No devboxes in the last 24 hours.</p>`);
+    for (const pr of proposals) {
+      const msg = decisionMsgs.get(pr.id);
+      const out = list.querySelector<HTMLElement>(`.dbx-proposal[data-proposal="${CSS.escape(pr.id)}"] .dbx-proposal-msg`);
+      if (msg && out) out.textContent = msg;
+    }
     for (const d of list.querySelectorAll<HTMLDetailsElement>("details[data-history]")) {
       if (open.has(d.dataset.history)) d.open = true;
     }

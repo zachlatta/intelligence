@@ -3907,17 +3907,23 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   manifest under a published digest.
 - `POST /api/workflow-proposals/approve-batch` `{"ids": [...]}`: **Approve all** for up to 10
   pending proposals (browser session only; per-proposal `results`; see Proposed workflow mutations).
-- `GET /api/devboxes`: the account's active burst devboxes and those from the last 24 hours, newest
-  first, as JSON: `{"configured", "month_spent_usd", "month_budget_usd", "boxes": [...]}`, each box
+- `GET /api/devboxes`: the account's pending burst devbox proposals, and its active burst devboxes
+  and those from the last 24 hours, newest first, as JSON: `{"configured", "month_spent_usd",
+  "month_budget_usd", "proposals": [...], "boxes": [...]}`, each proposal a pending
+  `devbox_proposal_status` row (size, price, estimate, caps, reason, repositories, expiry), each box
   a `devbox_status` row with its `events` (history, oldest first), `runs` (active workflow runs) and
   `burst_runs` (queued runs burst-moved onto it). `GET /api/devboxes/stream`: the same, as
   server-sent events (`event: devboxes`), sent at once and again whenever it changes: a state
-  change, provisioning step or hourly accrual (the account's devbox topic), a resource report from
+  change, provisioning step or hourly accrual, or a proposal made, decided or expired (the account's
+  devbox topic), a resource report from
   an active box, and a re-read every 15 seconds (with a keepalive) that catches runs starting and
   ending. It sends only when the payload differs from the last.
 - `GET /hosts`: at the top, **Devboxes** (`/hosts#devboxes`), shown when the server provisions
-  devboxes or the account had one in the last 24 hours: each box live from
-  `GET /api/devboxes/stream`, with its state, its provisioning steps (Order, Robot delivery,
+  devboxes or the account had one in the last 24 hours: first each pending proposal, with its
+  size, hourly price, estimated cost, spend cap, idle and lifetime limits, why it was proposed, the
+  repositories it will clone, when it expires, and **Approve** and **Deny** (`POST
+  /api/devbox/proposals/{id}/approve` or `/deny`; the "Approve burst devbox?" push opens it here);
+  then each box live from `GET /api/devboxes/stream`, with its state, its provisioning steps (Order, Robot delivery,
   Rescue, Install, Reboot, Unlock, Connect: each step's detail and time on hover) and teardown steps
   (Draining, Wiping, Deleting, Deleted), its CPU, memory and load (linking to `/resources`), its
   active runs, agents and burst-moved runs, its age, idle and hard-cap countdowns, its spend against
@@ -4799,8 +4805,8 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   `DEVBOXES_NAME_PREFIX` sets the prefix (default `devbox`, for example `zrl-devbox`), and in a
   shared account (`DEVBOXES_SHARED_ACCOUNT=1`) the orphan sweep touches only servers named with it.
   `deploy/devbox/README.md` has the details. To try a box without waiting for queue pressure,
-  `POST /api/devbox/proposals` and approve the proposal (`POST /api/devbox/proposals/{id}/approve`);
-  the box provisions on the server.
+  `POST /api/devbox/proposals` and approve it on `/hosts#devboxes`; the box provisions on the server
+  whether or not the page stays open.
 
 ## License
 

@@ -102,6 +102,10 @@
   .dbx-state[data-state="draining"], .dbx-state[data-state="wiping"], .dbx-state[data-state="deleting"] { background: var(--orange-bg); border-color: var(--orange-line); color: var(--orange); }
   .dbx-state[data-state="draining"]::before, .dbx-state[data-state="wiping"]::before, .dbx-state[data-state="deleting"]::before { animation: pulse 1.6s infinite; }
   .dbx-state[data-state="failed"] { background: var(--red-bg); border-color: var(--red-line); color: var(--red); }
+  .dbx-state[data-state="proposed"] { background: var(--orange-bg); border-color: var(--orange-line); color: var(--orange); }
+  .dbx-proposal { box-shadow: inset 3px 0 0 var(--orange-line); }
+  .dbx-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; }
+  .dbx-proposal-msg { font-size: 12.5px; }
   .dbx-steps { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: .25rem; font-size: 12px; }
   .dbx-steps li { display: inline-flex; align-items: center; gap: .3rem; padding: .12rem .5rem .12rem .4rem; border-radius: 999px;
     border: 1px solid var(--line); color: var(--faint); background: var(--bg); }

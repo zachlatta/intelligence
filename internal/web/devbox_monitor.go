@@ -14,10 +14,10 @@ import (
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
-// The Devboxes section of /hosts: each active burst devbox and each one from the last 24 hours,
-// live. Everything it shows is readable with SQL (devbox_status, devbox_instance_events,
-// workflow_runs, workflow_run_host_moves); these routes gather it for the page and push it as it
-// changes.
+// The Devboxes section of /hosts: each pending burst devbox proposal, to approve or deny, and each
+// active burst devbox and each one from the last 24 hours, live. Everything it shows is readable
+// with SQL (devbox_proposal_status, devbox_status, devbox_instance_events, workflow_runs,
+// workflow_run_host_moves); these routes gather it for the page and push it as it changes.
 
 // devboxesPayload is GET /api/devboxes and the stream's `devboxes` event.
 type devboxesPayload struct {
@@ -25,10 +25,34 @@ type devboxesPayload struct {
 	Configured bool `json:"configured"`
 	// MonthSpentUSD is the account's devbox spend this UTC month; MonthBudgetUSD its ceiling
 	// (0 when the server provisions no devboxes).
-	MonthSpentUSD  float64      `json:"month_spent_usd"`
-	MonthBudgetUSD float64      `json:"month_budget_usd"`
-	Boxes          []devboxView `json:"boxes"`
+	MonthSpentUSD  float64 `json:"month_spent_usd"`
+	MonthBudgetUSD float64 `json:"month_budget_usd"`
+	// Proposals are the account's pending proposals, newest first: only the signed-in human
+	// approves or denies one (POST /api/devbox/proposals/{id}/approve or /deny).
+	Proposals []devboxProposalView `json:"proposals"`
+	Boxes     []devboxView         `json:"boxes"`
 }
+
+// devboxProposalView is one pending devbox_proposal_status row.
+type devboxProposalView struct {
+	ID              string            `json:"id"`
+	Provider        string            `json:"provider"`
+	Spec            devbox.Spec       `json:"spec_json"`
+	HourlyUSD       float64           `json:"hourly_usd"`
+	EstHours        float64           `json:"est_hours"`
+	EstTotalUSD     float64           `json:"est_total_usd"`
+	IdleTimeoutMin  int               `json:"idle_timeout_min"`
+	HardLifetimeMin int               `json:"hard_lifetime_min"`
+	SpendCapUSD     float64           `json:"spend_cap_usd"`
+	TriggerReason   string            `json:"trigger_reason"`
+	Repos           []devbox.RepoSpec `json:"repos"`
+	CreatedAt       string            `json:"created_at"`
+	ExpiresAt       string            `json:"expires_at"`
+}
+
+// devboxProposalsQuery reads the account's pending (and unexpired) proposals, newest first.
+const devboxProposalsQuery = `SELECT coalesce(jsonb_agg(to_jsonb(p) ORDER BY p.created_at DESC), '[]'::jsonb)
+FROM devbox_proposal_status p WHERE p.effective_status = 'pending'`
 
 // devboxView is one devbox_status row with its history and the runs on it.
 type devboxView struct {
@@ -119,8 +143,14 @@ FROM (
 ) x`
 
 func (a *app) devboxesPayload(ctx context.Context, p *pgxpool.Pool) (devboxesPayload, error) {
-	out := devboxesPayload{Configured: a.devboxRec != nil, Boxes: []devboxView{}}
+	out := devboxesPayload{Configured: a.devboxRec != nil, Proposals: []devboxProposalView{}, Boxes: []devboxView{}}
 	var raw []byte
+	if err := p.QueryRow(ctx, devboxProposalsQuery).Scan(&raw); err != nil {
+		return out, err
+	}
+	if err := json.Unmarshal(raw, &out.Proposals); err != nil {
+		return out, err
+	}
 	if err := p.QueryRow(ctx, devboxesQuery).Scan(&raw); err != nil {
 		return out, err
 	}

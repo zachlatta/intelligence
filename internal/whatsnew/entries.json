@@ -1,5 +1,13 @@
 [
   {
+    "id": "devbox-proposal-approve-on-hosts",
+    "released": "2026-12-07",
+    "title": "Approve or deny burst devboxes on the Hosts page",
+    "summary": "A proposed burst devbox now shows at the top of the Devboxes section of Hosts (/hosts#devboxes): its size and hourly price, the estimated cost and spend cap, when it stops, why it was proposed and the repositories it will clone, with Approve and Deny buttons. The push notification that asks you to approve a devbox opens it there. Approving starts the box, which then shows its provisioning steps in the same section.",
+    "media": "devbox-proposal-approve-on-hosts.png",
+    "mediaAlt": "The Devboxes section of the Hosts page with throwaway data: a proposed Burst devbox on a Hetzner auction server, expiring in 29 minutes, 6 cores, 64 GB, $0.18 an hour, about $0.72 and capped at $2.50, stopping after 60 minutes idle and 8 hours at most, with the repository acme/app and Approve and Deny buttons."
+  },
+  {
     "id": "mcp-apps-review-card",
     "released": "2026-12-07",
     "title": "Review cards for proposals and asks in MCP Apps chats",

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { installDom, type DomEnv } from "./testutil/dom.ts";
 import { FakeEventSource } from "./testutil/eventsource.ts";
 import { durationText, mountDevboxes, type DevboxesController } from "./hosts/devboxes.ts";
-import type { DevboxesPayload, DevboxView } from "./api/types.gen.ts";
+import type { DevboxesPayload, DevboxProposalView, DevboxView } from "./api/types.gen.ts";
 
 // hosts/devboxes.ts renders the Devboxes section of /hosts from GET /api/devboxes/stream's
 // `event: devboxes` and keeps its countdowns moving between events.
@@ -43,7 +43,17 @@ function box(over: Partial<DevboxView>): DevboxView {
 }
 
 function payload(boxes: DevboxView[], over: Partial<DevboxesPayload> = {}): DevboxesPayload {
-  return { configured: true, month_spent_usd: 3.2, month_budget_usd: 40, boxes, ...over };
+  return { configured: true, month_spent_usd: 3.2, month_budget_usd: 40, proposals: [], boxes, ...over };
+}
+
+function proposal(over: Partial<DevboxProposalView> = {}): DevboxProposalView {
+  return {
+    id: "22222222-0000-4000-8000-000000000002", provider: "hetzner_auction",
+    spec_json: { provider: "hetzner_auction", productId: "1000006", location: "FSN1", cpus: 8, ramGiB: 64, diskGB: 1024, hourlyUsd: 0.18, monthlyUsd: 120, bootEstMin: 8 },
+    hourly_usd: 0.18, est_hours: 2, est_total_usd: 0.36, idle_timeout_min: 60, hard_lifetime_min: 480, spend_cap_usd: 2.5,
+    trigger_reason: "2 runs queued on host-1 for 6m", repos: [{ repo: "acme/app" }], created_at: iso(-3), expires_at: iso(27),
+    ...over,
+  };
 }
 
 let dom: DomEnv;
@@ -247,6 +257,49 @@ describe("hosts/devboxes.ts", () => {
       section.querySelector<HTMLButtonElement>(".dbx-verify-btn")!.click();
       await new Promise((r) => setTimeout(r, 10));
       expect(calls[1]!.url).toBe("/api/devboxes/11111111-0000-4000-8000-000000000001/verify");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("a pending proposal shows its cost and reason, and Approve and Deny decide it", async () => {
+    const calls: Array<{ url: string; method: string; body: string }> = [];
+    const origFetch = globalThis.fetch;
+    let refuse = false;
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      calls.push({ url: String(url), method: String(init?.method || "GET"), body: String(init?.body || "") });
+      if (refuse) return new Response("devbox proposal has expired", { status: 409 });
+      if (String(url).endsWith("/deny")) return new Response(null, { status: 204 });
+      return new Response(JSON.stringify({ proposalId: "22222222-0000-4000-8000-000000000002", devboxId: "d1", hostName: "devbox-x", state: "provisioning" }), { status: 200 });
+    }) as typeof fetch;
+    try {
+      stream().emit("devboxes", payload([], { proposals: [proposal()] }));
+      expect(section.hidden).toBe(false);
+      const card = section.querySelector<HTMLElement>('.dbx-proposal[data-proposal="22222222-0000-4000-8000-000000000002"]');
+      expect(card).not.toBeNull();
+      expect(text(".dbx-proposal")).toContain("8c · 64 GB · $0.18/h");
+      expect(text(".dbx-proposal")).toContain("2 runs queued on host-1 for 6m");
+      expect(text(".dbx-proposal")).toContain("acme/app");
+      expect(text(".dbx-proposal [data-mode=\"until\"]")).toContain("27m");
+
+      section.querySelector<HTMLButtonElement>(".dbx-approve")!.click();
+      await new Promise((r) => setTimeout(r, 10));
+      expect(calls[0]).toEqual({ url: "/api/devbox/proposals/22222222-0000-4000-8000-000000000002/approve", method: "POST", body: "{}" });
+      expect(text(".dbx-proposal-msg")).toContain("Approved");
+
+      section.querySelector<HTMLButtonElement>(".dbx-deny")!.click();
+      await new Promise((r) => setTimeout(r, 10));
+      expect(calls[1]).toEqual({ url: "/api/devbox/proposals/22222222-0000-4000-8000-000000000002/deny", method: "POST", body: "{}" });
+
+      refuse = true;
+      section.querySelector<HTMLButtonElement>(".dbx-approve")!.click();
+      await new Promise((r) => setTimeout(r, 10));
+      expect(text(".dbx-proposal-msg")).toContain("expired");
+      expect(section.querySelector<HTMLButtonElement>(".dbx-approve")!.disabled).toBe(false);
+
+      // the stream drops a decided proposal
+      stream().emit("devboxes", payload([]));
+      expect(section.querySelector(".dbx-proposal")).toBeNull();
     } finally {
       globalThis.fetch = origFetch;
     }

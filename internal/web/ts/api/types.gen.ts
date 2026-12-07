@@ -187,7 +187,36 @@ export interface DevboxesPayload {
   configured: boolean;
   month_spent_usd: number;
   month_budget_usd: number;
+  proposals: DevboxProposalView[];
   boxes: DevboxView[];
+}
+
+export interface DevboxSpec {
+  provider: string;
+  productId: string;
+  location: string;
+  cpus: number;
+  ramGiB: number;
+  diskGB: number;
+  hourlyUsd: number;
+  monthlyUsd: number;
+  bootEstMin: number;
+}
+
+export interface DevboxProposalView {
+  id: string;
+  provider: string;
+  spec_json: DevboxSpec;
+  hourly_usd: number;
+  est_hours: number;
+  est_total_usd: number;
+  idle_timeout_min: number;
+  hard_lifetime_min: number;
+  spend_cap_usd: number;
+  trigger_reason: string;
+  repos: DevboxRepoSpec[];
+  created_at: string;
+  expires_at: string;
 }
 
 export interface DevboxView {

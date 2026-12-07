@@ -70,6 +70,8 @@ var apiTypeRegistry = []tsNamedType{
 
 	// Devbox monitoring (/hosts#devboxes): GET /api/devboxes and its stream
 	{tsName: "DevboxesPayload", goType: reflect.TypeFor[devboxesPayload]()},
+	{tsName: "DevboxSpec", goType: reflect.TypeFor[devbox.Spec]()},
+	{tsName: "DevboxProposalView", goType: reflect.TypeFor[devboxProposalView]()},
 	{tsName: "DevboxView", goType: reflect.TypeFor[devboxView]()},
 	{tsName: "DevboxEventView", goType: reflect.TypeFor[devboxEventView]()},
 	{tsName: "DevboxRunView", goType: reflect.TypeFor[devboxRunView]()},

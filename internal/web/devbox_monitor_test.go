@@ -277,3 +277,54 @@ func TestHostsPageShowsDevboxesAndEphemeralBadges(t *testing.T) {
 		t.Errorf("ephemeral badges: %d, want 1", strings.Count(other, `class="badge ephemeral"`))
 	}
 }
+
+// A pending burst devbox proposal is in the Devboxes payload (GET /api/devboxes and its stream),
+// with what it would cost and why, so /hosts#devboxes can approve or deny it; a decided one is not.
+func TestDevboxesAPIListsPendingProposals(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	fake := devbox.NewFakeProvider(devbox.ProviderHetznerAuction)
+	rec := &devbox.Reconciler{DB: d.Owner, Providers: map[string]devbox.Provider{fake.Name(): fake}, MonthlyBudgetUSD: 40}
+	det := &devbox.Detector{DB: d.Owner, Reconciler: rec}
+	h := newServer(t, d, d.Owner, "v", func(c *Config) {
+		c.DevboxReconciler = rec
+		c.DevboxDetector = det
+	})
+	propRec := call(t, h, http.MethodPost, "/api/devbox/proposals", `{"repos":[{"repo":"acme/one"}]}`, sameOriginFetch)
+	if propRec.Code != http.StatusOK {
+		t.Fatalf("propose: %d %s", propRec.Code, propRec.Body)
+	}
+	var prop proposeDevboxResponse
+	if err := json.Unmarshal(propRec.Body.Bytes(), &prop); err != nil {
+		t.Fatal(err)
+	}
+	read := func() devboxesPayload {
+		t.Helper()
+		r := call(t, h, http.MethodGet, "/api/devboxes", "", nil)
+		if r.Code != http.StatusOK {
+			t.Fatalf("GET /api/devboxes: %d %s", r.Code, r.Body)
+		}
+		var p devboxesPayload
+		if err := json.Unmarshal(r.Body.Bytes(), &p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	p := read()
+	if len(p.Proposals) != 1 {
+		t.Fatalf("proposals = %+v, want the pending one", p.Proposals)
+	}
+	got := p.Proposals[0]
+	if got.ID != prop.ProposalID || got.Provider != fake.Name() || got.HourlyUSD != fake.DefaultSpec.HourlyUSD ||
+		got.Spec.CPUs != fake.DefaultSpec.CPUs || got.Spec.RAMGiB != fake.DefaultSpec.RAMGiB ||
+		!strings.Contains(got.TriggerReason, "Proposed by") || got.ExpiresAt == "" ||
+		len(got.Repos) != 1 || got.Repos[0].Repo != "acme/one" {
+		t.Fatalf("proposal = %+v", got)
+	}
+	if r := call(t, h, http.MethodPost, "/api/devbox/proposals/"+prop.ProposalID+"/deny", `{}`, sameOriginFetch); r.Code != http.StatusNoContent {
+		t.Fatalf("deny: %d %s", r.Code, r.Body)
+	}
+	if p := read(); len(p.Proposals) != 0 {
+		t.Fatalf("a denied proposal is still listed: %+v", p.Proposals)
+	}
+}
