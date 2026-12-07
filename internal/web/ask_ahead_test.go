@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/workflow"
@@ -160,6 +161,10 @@ func TestAskAheadUnansweredWaitsAtItsStep(t *testing.T) {
 	if n := countRows(t, d, `SELECT count(*) FROM commands WHERE kind = 'park_agents'`); n != 1 {
 		t.Fatalf("park commands = %d, want 1", n)
 	}
+	// Zach was told when it was asked, and is told again now that the run waits on it.
+	if n := countRows(t, d, `SELECT count(*) FROM notification_events WHERE kind = 'workflow_ask' AND conversation_id = $1`, "workflow-"+run); n != 2 {
+		t.Fatalf("ask notifications = %d, want 2", n)
+	}
 	if code, msg := move(t, h, key, run, map[string]string{"move": "next", "summary": "Published"}); code != http.StatusConflict {
 		t.Fatalf("next while waiting = %d %s, want 409", code, msg)
 	}
@@ -215,5 +220,162 @@ func TestAskAheadPlainReplyAndAPlainAskCarryingIt(t *testing.T) {
 	if n := countRows(t, d, `SELECT count(*) FROM workflow_run_secrets WHERE run_id = $1 AND status = 'pending'
 		AND ask_event_id = (SELECT max(id) FROM workflow_run_events WHERE run_id = $1 AND kind = 'ask')`, run); n != 1 {
 		t.Fatalf("pending secrets on the plain ask = %d, want the ask ahead's one", n)
+	}
+}
+
+// M1: Intelligence approves most sign-offs itself, after reading the change, and moves the run on
+// without the orchestrator. The ask ahead stays on show and answerable through that, and the run
+// still stops at the step it is for.
+func TestAskAheadSurvivesAnAutomaticSignoff(t *testing.T) {
+	t.Parallel()
+	g := newV2Rig(t)
+	note := func(run string) string {
+		var n string
+		if err := g.d.Owner.QueryRow(t.Context(), `SELECT note FROM workflow_runs WHERE id = $1`, run).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	// For the step right after the sign-off: the approval moves the run there, and it waits.
+	wf := g.workflow("Ship docs", signoffDefinition(g.repo, "risk", false))
+	run, work := g.startedRun(wf, "Document it")
+	if code, body := g.moveCode(run, `{"move":"ask","forStep":"ship","note":"Shipping needs a registry login."}`); code != http.StatusOK {
+		t.Fatalf("ask ahead = %d %s", code, body)
+	}
+	g.deliver()
+	g.commit(work, "docs/guide.md", "# Guide\n\nRun the tests before you push.\n")
+	g.workMove(run, `{"move":"next","summary":"wrote the guide"}`)
+	g.deliver()
+	if decision, _, _ := g.review(run); decision != "auto" {
+		t.Fatalf("sign-off review %s, want auto", decision)
+	}
+	if status, _, step := g.run(run); status != workflow.Waiting || step != 2 || !strings.Contains(note(run), "registry login") {
+		t.Fatalf("after the automatic sign-off the run is %s at step %d, note %q; want waiting at step 2 with the ask", status, step, note(run))
+	}
+	if msg := g.lastMessage(run); !strings.Contains(msg, "End your turn") || !strings.Contains(msg, "approved automatically") {
+		t.Fatalf("the orchestrator was told %q", msg)
+	}
+
+	// For a step two past the sign-off: the run goes on, with the ask still on its page.
+	d := signoffDefinition(g.repo, "risk", false)
+	d.Steps = append(d.Steps[:2:2], workflow.Step{ID: "public", Kind: workflow.KindStep, Title: "Public repo check", Instructions: "Check it."}, d.Steps[2])
+	run2, work2 := g.startedRun(g.workflow("Ship docs later", d), "Document it again")
+	if code, body := g.moveCode(run2, `{"move":"ask","forStep":"ship","note":"Shipping needs a registry login."}`); code != http.StatusOK {
+		t.Fatalf("ask ahead = %d %s", code, body)
+	}
+	g.deliver()
+	g.commit(work2, "docs/guide.md", "# Guide\n\nRun the tests before you push.\n")
+	g.workMove(run2, `{"move":"next","summary":"wrote the guide"}`)
+	g.deliver()
+	if status, _, step := g.run(run2); status != workflow.Running || step != 2 || !strings.Contains(note(run2), "registry login") {
+		t.Fatalf("after the automatic sign-off the run is %s at step %d, note %q; want running at step 2 with the ask", status, step, note(run2))
+	}
+	if page := call(t, g.h, http.MethodGet, "/workflow-runs/"+run2, "", nil); !strings.Contains(page.Body.String(), "ahead, for Ship it") || !strings.Contains(page.Body.String(), "registry login") {
+		t.Fatalf("the run page lost the ask ahead after the automatic sign-off")
+	}
+	if rec := call(t, g.h, http.MethodPost, "/api/workflow-runs/"+run2+"/reply", `{"text":"Use the org account."}`, sameOriginFetch); rec.Code != http.StatusNoContent {
+		t.Fatalf("reply = %d %s", rec.Code, rec.Body)
+	}
+	if msg := g.lastMessage(run2); !strings.Contains(msg, "Use the org account.") {
+		t.Fatalf("reply not sent: %q", msg)
+	}
+}
+
+// M1: while the run waits on model quota or the gateway, or is stalled, its open ask ahead is still
+// on its page and Zach can still answer it; answering does not end those waits.
+func TestAskAheadIsAnswerableInEveryLiveStatus(t *testing.T) {
+	t.Parallel()
+	h, d := dbServerWithSecrets(t, testSecretBox(t))
+	for _, tc := range []struct {
+		status, after string
+		secret        bool
+	}{
+		{workflow.WaitingQuota, workflow.WaitingQuota, true},
+		{workflow.WaitingGateway, workflow.WaitingGateway, false},
+		{workflow.Stalled, workflow.Running, true},
+		{workflow.Stalled, workflow.Running, false},
+	} {
+		key, run := aheadRun(t, h, d)
+		ask := map[string]any{"move": "ask", "forStep": "publish", "note": "Publishing needs a registry login.",
+			"secrets": []map[string]string{{"name": "Registry token", "purpose": "Push the image"}}}
+		if code, msg := moveAny(t, h, key, run, ask); code != http.StatusOK {
+			t.Fatalf("%s: ask ahead = %d %s", tc.status, code, msg)
+		}
+		// These waits are set by paths that do not keep the note.
+		if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET status = $2, note = '' WHERE id = $1`, run, tc.status); err != nil {
+			t.Fatal(err)
+		}
+		page := call(t, h, http.MethodGet, "/workflow-runs/"+run, "", nil).Body.String()
+		if !strings.Contains(page, "registry login") || !strings.Contains(page, `id="store-secrets"`) || !strings.Contains(page, "ahead, for Publish the image") {
+			t.Fatalf("%s: the run page does not show the open ask ahead", tc.status)
+		}
+		if tc.secret {
+			ids := secretIDs(t, d, run)
+			body, _ := json.Marshal(map[string]any{"secrets": []map[string]string{{"id": ids[0], "value": "registry-value-0123456789"}}})
+			if rec := call(t, h, http.MethodPost, "/api/workflow-runs/"+run+"/secrets", string(body), sameOriginFetch); rec.Code != http.StatusNoContent {
+				t.Fatalf("%s: store secret = %d %s", tc.status, rec.Code, rec.Body)
+			}
+		} else if rec := call(t, h, http.MethodPost, "/api/workflow-runs/"+run+"/reply", `{"text":"Use the org account."}`, sameOriginFetch); rec.Code != http.StatusNoContent {
+			t.Fatalf("%s: reply = %d %s", tc.status, rec.Code, rec.Body)
+		}
+		if r := readRun(t, h, run); r["status"] != tc.after {
+			t.Fatalf("%s: after the answer the run is %v, want %s", tc.status, r["status"], tc.after)
+		}
+		if text := lastSendMessage(t, d); !strings.Contains(text, "ask ahead for step 3") {
+			t.Fatalf("%s: answer message = %s", tc.status, text)
+		}
+		// Answered, it is gone: a second answer is refused unless the run waits on something else.
+		if tc.after == workflow.Running {
+			if rec := call(t, h, http.MethodPost, "/api/workflow-runs/"+run+"/reply", `{"text":"Again"}`, sameOriginFetch); rec.Code != http.StatusConflict {
+				t.Fatalf("%s: second reply = %d, want 409", tc.status, rec.Code)
+			}
+		}
+	}
+}
+
+// M1: a model-availability ask that Intelligence resolves by itself when quota returns is not an
+// answer to the ask ahead: the run resumes with the ask ahead still open and on show.
+func TestAskAheadSurvivesAQuotaResume(t *testing.T) {
+	t.Parallel()
+	h, d, clock, e, b, wfID, token := setupModelQuotaFixture(t)
+	key := keyOf(t, h, "host-1")
+	run := startRun(t, h, wfID, "Publish the image")
+	succeed(t, b, b.command(), `{"workspaceId":"w-run","agentId":"orch-run"}`)
+	if code, msg := move(t, h, key, run, map[string]string{"move": "ask", "forStep": "land", "note": "Landing needs a registry login."}); code != http.StatusOK {
+		t.Fatalf("ask ahead = %d %s", code, msg)
+	}
+	// Then parked on a model-only ask, as TestParkedModelOnlyAskResumesAutomatically does.
+	if _, err := d.Owner.Exec(t.Context(), `DELETE FROM workflow_model_waits WHERE run_id=$1`, run); err != nil {
+		t.Fatal(err)
+	}
+	askNote := "No eligible model in " + token + ". May I launch the checker on claude/claude-opus-5-5 directly?"
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET status='waiting', note=$2, activity_waiting_on='Zach' WHERE id=$1`, run, askNote); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO workflow_run_events(run_id,account_id,at,kind,step,text)
+		SELECT id,account_id,$2,'ask',step,$3 FROM workflow_runs WHERE id=$1`, run, clock.Now(), askNote); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.ReconcileModelWaits(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE usage_readings SET used_pct=10, last_observed=now() WHERE provider='claude' AND account='one'`); err != nil {
+		t.Fatal(err)
+	}
+	clock.Add(2 * time.Minute)
+	if err := e.ReconcileModelWaits(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	succeed(t, b, b.command(), `{}`)
+	r := readRun(t, h, run)
+	if r["status"] != workflow.Running || !strings.Contains(r["note"].(string), "registry login") {
+		t.Fatalf("after the quota resume: %v; want running with the ask ahead's question", r)
+	}
+	if page := call(t, h, http.MethodGet, "/workflow-runs/"+run, "", nil).Body.String(); !strings.Contains(page, "registry login") {
+		t.Fatal("the run page lost the ask ahead after the quota resume")
+	}
+	if rec := call(t, h, http.MethodPost, "/api/workflow-runs/"+run+"/reply", `{"text":"Use the org account."}`, sameOriginFetch); rec.Code != http.StatusNoContent {
+		t.Fatalf("reply = %d %s", rec.Code, rec.Body)
 	}
 }

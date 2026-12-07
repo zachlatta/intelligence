@@ -1442,19 +1442,13 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 		if err != nil {
 			return err
 		}
-		held := false
-		if m.Move != "ask" {
-			if msg, held, err = e.holdAtAheadStep(ctx, tx, runID, msg); err != nil {
-				return err
-			}
-		}
 		if err := e.checkpointContainer(ctx, tx, r, m.Move); err != nil {
 			return err
 		}
 		if err := agenttext.Validate(msg); err != nil {
 			return bad("%s", err)
 		}
-		if m.Move == "ask" || held {
+		if m.Move == "ask" {
 			var newStatus, summary, note string
 			// An ask ahead leaves the run running with its note set: Zach is told at once all the same.
 			if err := tx.QueryRow(ctx, "SELECT status, task_summary, note FROM workflow_runs WHERE id = $1", r.ID).Scan(&newStatus, &summary, &note); err == nil &&
@@ -1489,6 +1483,17 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 }
 
 func (e *Engine) move(ctx context.Context, tx pgx.Tx, r run, m Move) (string, error) {
+	msg, err := e.moveOnce(ctx, tx, r, m)
+	if err != nil || m.Move == "ask" {
+		return msg, err
+	}
+	// Whoever moved the run (its orchestrator, or an automatic sign-off), an open ask ahead stays on
+	// show, and the step it is for does not start without Zach's answer.
+	return e.keepAheadAsk(ctx, tx, r.ID, msg)
+}
+
+// moveOnce is move, before keepAheadAsk.
+func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string, error) {
 	// A label is independent of the run's lifecycle, so historical and in-flight runs
 	// can be backfilled without restarting agents or advancing a step.
 	if m.Move == "summarize" {
@@ -2139,8 +2144,9 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 		return err
 	}
 	ahead := aheadAsk{}
-	if r.Status == Running {
-		// A running run takes a reply only to its open ask ahead.
+	if AheadAnswerable(r.Status) && !approve {
+		// A run that is not waiting on an ask takes a reply to its open ask ahead, whatever else it
+		// waits on (model quota, the gateway) or however long it has been quiet (stalled).
 		if ahead, err = openAheadAsk(ctx, tx, r.ID); err != nil {
 			return err
 		}
@@ -2149,7 +2155,7 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 		return conflict("this run is not waiting for a reply (%s)", r.Status)
 	}
 	onSignoff := r.Step >= 0 && r.Step < len(r.Def.Steps) && r.Def.Steps[r.Step].Kind == KindSignoff
-	if approve && (!onSignoff || ahead.Open) {
+	if approve && !onSignoff {
 		return bad("approve is only valid on a sign-off step")
 	}
 	if approve && strings.TrimSpace(text) == "" {
@@ -2324,10 +2330,14 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 	if err := e.dismissPendingSecrets(ctx, tx, r.ID); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(ctx, "UPDATE workflow_runs SET status = $2, note = '', updated_at = $3 WHERE id = $1", r.ID, Running, e.Now()); err != nil {
+	after := Running
+	if ahead.Open && (r.Status == WaitingQuota || r.Status == WaitingGateway) {
+		after = r.Status // an answer to the ask ahead does not end the wait on a model
+	}
+	if _, err = tx.Exec(ctx, "UPDATE workflow_runs SET status = $2, note = '', updated_at = $3 WHERE id = $1", r.ID, after, e.Now()); err != nil {
 		return err
 	}
-	r.Status = Running
+	r.Status = after
 	return e.refreshActivity(ctx, tx, r)
 }
 

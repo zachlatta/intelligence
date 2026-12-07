@@ -459,7 +459,7 @@
 <div id="ask">{{if or (eq .Run.Status "waiting") (eq .Run.Status "parked_signoff") .AskAhead}}
 {{$cur := index .Run.Steps .Run.Step}}{{$human := and (not $.AskAhead) (or $cur.RequireHumanSignoff (eq .Run.Status "parked_signoff"))}}
 <section class="card note"><div class="card-head"><h2>The orchestrator is asking you</h2><span class="meta grow">{{if $.AskAhead}}ahead, for {{$.AskAhead}}: the run keeps going meanwhile, and waits there if it gets there first{{else}}at {{$cur.Title}}{{end}}</span></div>
-  <div class="card-body"><div class="md" id="note">{{markdown .Run.Note}}</div>
+  <div class="card-body"><div class="md" id="note">{{if $.AskAhead}}{{markdown $.AskAheadNote}}{{else}}{{markdown .Run.Note}}{{end}}</div>
     {{if $.PendingSecrets}}
     <div class="secret-box" id="secret-box">
       <div class="secret-box-head">

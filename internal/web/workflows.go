@@ -1372,12 +1372,16 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		// A running run with a note has an open ask ahead (ask --for-step): the step it is for.
-		askAhead := ""
-		if run.Status == workflow.Running && run.Note != "" {
+		// An open ask ahead (ask --for-step), read from the events as the engine does: the latest
+		// one no reply has followed. A run not waiting on an ask shows it, with the step it is for.
+		askAhead, askAheadNote := "", ""
+		if workflow.AheadAnswerable(run.Status) {
 			for _, e := range events {
-				if e.Kind == "ask" && e.ToStep != nil && *e.ToStep >= 0 && *e.ToStep < len(run.Steps) {
-					askAhead = run.Steps[*e.ToStep].Title
+				switch {
+				case e.Kind == "ask" && e.ToStep != nil && *e.ToStep >= 0 && *e.ToStep < len(run.Steps):
+					askAhead, askAheadNote = run.Steps[*e.ToStep].Title, e.Text
+				case e.Kind == "reply":
+					askAhead, askAheadNote = "", ""
 				}
 			}
 		}
@@ -1397,7 +1401,7 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 		slices.Reverse(emails) // oldest first, as a thread reads
 		renderWorkflows(w, "run", map[string]any{"Version": cfg.Version, "Now": cfg.Now(), "Run": run, "Steps": stepViews(run, events, visits, cfg.Now()),
 			"Agents": agents, "Before": before, "Events": events, "Emails": emails, "VoiceMemos": voiceMemos, "ArchiveStatus": archiveStatus, "ArchiveError": archiveError, "Dictation": dictationPath(cfg),
-			"PendingSecrets": pendingSecrets, "Secrets": secrets, "SecretsConfigured": cfg.SecretBox != nil, "AskAhead": askAhead,
+			"PendingSecrets": pendingSecrets, "Secrets": secrets, "SecretsConfigured": cfg.SecretBox != nil, "AskAhead": askAhead, "AskAheadNote": askAheadNote,
 			"Dependencies": dependencies, "Dependents": dependents})
 	}
 }

@@ -14,9 +14,26 @@ import (
 // keeps running. A run on 2026-12-06 found two minutes in that publishing needed a registry
 // login, kept it for its landing plan, and asked at landing, two hours on; Zach had been in the
 // run's chat when it found it. It is recorded as an `ask` event at the current step with `to_step`
-// set to the step that needs it; workflow_runs.note holds its question while the run is running.
-// It is open until a `reply` event follows it. The run waits on it like any ask only if it reaches
-// that step with it open (holdAtAheadStep). Answering stays Zach's: nothing here answers it.
+// set to the step that needs it. It is open until a `reply` event follows it: a later plain ask
+// carries it, and Intelligence resolving that plain ask by itself (model quota) does not answer it.
+// Whether it is open is read from the events, never from workflow_runs.note, which other paths
+// clear; the note shows its question again after every move and resume (keepAheadAsk). The run
+// waits on it like any ask only if it reaches that step with it open, whoever moved it there.
+// Zach can answer it in every live status but finished ones. Answering stays Zach's.
+
+// aheadAnswerable are the statuses in which an open ask ahead takes Zach's reply and secrets, and
+// shows on the run page, beside waiting (an ask) and parked_signoff, which take them anyway.
+var aheadAnswerable = []string{Running, Stalled, WaitingQuota, WaitingGateway}
+
+// AheadAnswerable says whether a run in status shows and takes an answer to its open ask ahead.
+func AheadAnswerable(status string) bool {
+	for _, s := range aheadAnswerable {
+		if s == status {
+			return true
+		}
+	}
+	return false
+}
 
 // EarlyAskRule is appended to every step (StepMessage), so saved workflows and every worker the
 // orchestrator passes its rules to get it too.
@@ -36,13 +53,13 @@ type aheadAsk struct {
 	Note  string
 }
 
-// openAheadAsk is the run's latest ask, when that ask is an ask ahead no reply has answered.
+// openAheadAsk is the run's latest ask ahead, when no reply has followed it.
 func openAheadAsk(ctx context.Context, tx pgx.Tx, runID string) (aheadAsk, error) {
 	a := aheadAsk{Open: true}
 	err := tx.QueryRow(ctx, `SELECT a.id, a.to_step, a.text FROM workflow_run_events a
-		WHERE a.id = (SELECT max(id) FROM workflow_run_events WHERE run_id = $1 AND kind = 'ask')
-		  AND a.to_step IS NOT NULL
-		  AND NOT EXISTS (SELECT 1 FROM workflow_run_events r WHERE r.run_id = $1 AND r.kind = 'reply' AND r.id > a.id)`, runID).
+		WHERE a.run_id = $1 AND a.kind = 'ask' AND a.to_step IS NOT NULL
+		  AND NOT EXISTS (SELECT 1 FROM workflow_run_events r WHERE r.run_id = $1 AND r.kind = 'reply' AND r.id > a.id)
+		ORDER BY a.id DESC LIMIT 1`, runID).
 		Scan(&a.Event, &a.Step, &a.Note)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return aheadAsk{}, nil
@@ -102,41 +119,57 @@ func (e *Engine) askAhead(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 	return asked, nil
 }
 
-// holdAtAheadStep runs after a move. While an ask ahead is open the run keeps its question on show
-// (a move clears the note), and once the run is at or past the step it is for, the run waits on it
-// like an ordinary ask: that step does not start without Zach's answer.
-func (e *Engine) holdAtAheadStep(ctx context.Context, tx pgx.Tx, runID, msg string) (string, bool, error) {
+// keepAheadAsk runs after anything that moves or resumes the run without answering it: every move
+// (the orchestrator's, and an automatic sign-off's) and a quota resume. While an ask ahead is open
+// the run keeps its question on show (those paths clear the note), and once the run is running at
+// or past the step it is for, it waits on it like an ordinary ask, and Zach is told: that step does
+// not start without his answer. msg is what the mover is told next; it says so when the run waits.
+func (e *Engine) keepAheadAsk(ctx context.Context, tx pgx.Tx, runID, msg string) (string, error) {
 	ahead, err := openAheadAsk(ctx, tx, runID)
 	if err != nil || !ahead.Open {
-		return msg, false, err
+		return msg, err
 	}
 	r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", runID))
 	if err != nil {
-		return msg, false, err
+		return msg, err
 	}
-	if r.Status != Running {
-		return msg, false, nil
-	}
-	if r.Step < ahead.Step {
-		_, err := tx.Exec(ctx, `UPDATE workflow_runs SET note = $2 WHERE id = $1`, r.ID, ahead.Note)
-		return msg, false, err
+	if r.Status != Running || r.Step < ahead.Step {
+		if AheadAnswerable(r.Status) || r.Status == Queued {
+			_, err := tx.Exec(ctx, `UPDATE workflow_runs SET note = $2 WHERE id = $1 AND note <> $2`, r.ID, ahead.Note)
+			return msg, err
+		}
+		return msg, nil // waiting on another ask (which carries it), parked for sign-off, or over
 	}
 	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, note = $3, updated_at = $4 WHERE id = $1`, r.ID, Waiting, ahead.Note, e.Now()); err != nil {
-		return msg, false, err
+		return msg, err
 	}
 	r.Status = Waiting
 	if err := e.refreshActivity(ctx, tx, r); err != nil {
-		return msg, false, err
+		return msg, err
 	}
 	if err := e.parkRun(ctx, tx, r); err != nil {
-		return msg, false, err
+		return msg, err
+	}
+	var summary string
+	if err := tx.QueryRow(ctx, "SELECT task_summary FROM workflow_runs WHERE id = $1", r.ID).Scan(&summary); err != nil {
+		return msg, err
+	}
+	label := runPushLabel(summary, r.Title)
+	p := askPush(r.Account, r.ID, label, ahead.Note)
+	p.msg.SuppressAndroidBrowserIfSSE = e.recordRunNotification(ctx, tx, r.Account, r.ID, "workflow_ask", label, p.msg)
+	if e.Push != nil {
+		p.excludeSubs = grimmPhonePushSubs(ctx, tx, r.ID)
+		addPush(ctx, p)
 	}
 	title := ""
 	if r.Step >= 0 && r.Step < len(r.Def.Steps) {
 		title = r.Def.Steps[r.Step].Title
 	}
 	wait := fmt.Sprintf("Step %d (%s) needs Zach's answer to your ask ahead, and he has not given it yet, so the run now waits on it here. End your turn now: his reply comes as your next message.", r.Step+1, title)
-	return wait + "\n\nWhat the step says, for when he answers:\n\n" + strings.ReplaceAll(msg, sameTurnReminder, "") + "\n\n" + wait, true, nil
+	if strings.TrimSpace(msg) == "" {
+		return wait, nil
+	}
+	return wait + "\n\nWhat comes next, for when he answers:\n\n" + strings.ReplaceAll(msg, sameTurnReminder, "") + "\n\n" + wait, nil
 }
 
 // aheadReplyHeading is how an answer to an open ask ahead reaches the orchestrator, which is still

@@ -419,8 +419,8 @@ func (e *Engine) SubmitSecretsFromBrowser(ctx context.Context, account int64, ac
 			return err
 		}
 		ahead := aheadAsk{}
-		if r.Status == Running {
-			// A running run takes secrets only for its open ask ahead.
+		if AheadAnswerable(r.Status) {
+			// A run not waiting on an ask takes secrets only for its open ask ahead, in any live status.
 			if ahead, err = openAheadAsk(ctx, tx, r.ID); err != nil {
 				return err
 			}

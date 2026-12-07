@@ -1110,14 +1110,19 @@ orchestrator asks him right away with
 when it is a secret), sends the worker back to work and keeps the rest of the work and the gates
 going; it does not wait for the landing step. A run on 2026-12-06 found a missing registry
 login two minutes in and asked at landing, two hours later. An ask ahead is an `ask` event at the
-current step with `to_step` set to the step that needs it. Zach is notified as for any ask, and the
+current step with `to_step` set to the step that needs it; it is open until a `reply` event
+follows it, and that is read from the events, not the note. Zach is notified as for any ask, and the
 run page shows the question, its password fields and a reply box, but the run stays `running`
-with the question in `workflow_runs.note`: no agent is parked and every move works. His reply or
-stored secrets reach the orchestrator as a message (`reply` event) whenever he gives them. If the
-run reaches that step with the ask still open, it waits there (`waiting`, agents parked) like any
-ask. One ask ahead is open at a time; a plain `ask` made while one is open carries its question and
-its secret fields. Answers stay Zach's: an ask ahead is for what he must provide, never a decision
-an agent takes for him, and it is refused on a sign-off step.
+with the question in `workflow_runs.note`: no agent is parked and every move works. Every move
+(the orchestrator's or an automatic sign-off's) and a model-quota resume keep the question in the
+note. His reply or stored secrets reach the orchestrator as a message whenever he gives them, while
+the run is running, stalled or waiting on model quota or the gateway (an answer does not end those
+waits). If the run reaches that step with the ask still open, whoever moved it there, it waits
+there (`waiting`, agents parked) like any ask, and he is notified again. One ask ahead is open at a
+time; a plain `ask` made while one is open carries its question and its secret fields, and
+Intelligence resolving that plain ask by itself (model quota) leaves the ask ahead open. Answers
+stay Zach's: an ask ahead is for what he must provide, never a decision an agent takes for him, and
+it is refused on a sign-off step.
 
 A server watchdog checks up to 100 running runs each minute, oldest checked first. For an
 unchanged eligible idle snapshot, attempts are due at two and ten minutes and the run becomes

@@ -366,7 +366,12 @@ func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 				}
 				r.Status = Queued
 				r.ResumeQueuedAt = &now
-				return e.refreshActivity(ctx, tx, r)
+				if err := e.refreshActivity(ctx, tx, r); err != nil {
+					return err
+				}
+				// Resolving the model ask is not an answer to an open ask ahead: it stays on show.
+				_, err = e.keepAheadAsk(ctx, tx, r.ID, "")
+				return err
 			}
 			if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "model_quota_resume", admitReason); err != nil {
 				return err
@@ -397,7 +402,12 @@ func (e *Engine) resumeParkedModelAsks(ctx context.Context) error {
 				return err
 			}
 			r.Status = Running
-			return e.refreshActivity(ctx, tx, r)
+			if err := e.refreshActivity(ctx, tx, r); err != nil {
+				return err
+			}
+			// Resolving the model ask is not an answer to an open ask ahead: it stays on show.
+			_, err = e.keepAheadAsk(ctx, tx, r.ID, "")
+			return err
 		})
 		if err != nil {
 			failures = append(failures, fmt.Errorf("resume parked ask %s: %w", tgt.id, err))
