@@ -130,7 +130,7 @@ var (
 // option is refused, known or not: some load files or run code (--run-tests runs its file as jq
 // programs, -L and --rawfile read other files).
 var (
-	jqFlags = map[string]bool{"-0": true, "--raw-output": true, "--compact-output": true, "--exit-status": true,
+	jqFlags = map[string]bool{"--raw-output": true, "--compact-output": true, "--exit-status": true,
 		"--sort-keys": true, "--ascii-output": true, "--monochrome-output": true, "--null-input": true, "--slurp": true,
 		"--raw-input": true, "--tab": true, "--join-output": true, "--raw-output0": true, "--unbuffered": true}
 	jqShortFlags = regexp.MustCompile(`^-[rceSaMnsRj]+$`)

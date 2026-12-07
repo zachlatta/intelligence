@@ -430,6 +430,7 @@ func TestPermissionAllowsOnlyTheAgentsOwnToolResults(t *testing.T) {
 		{"own file, jq running it as tests, short", bash("jq --run-tests " + own), sid, false},
 		{"own file, jq unknown flag", bash("jq --some-future-flag . " + own), sid, false},
 		{"own file, jq unknown short flag", bash("jq -Z . " + own), sid, false},
+		{"own file, jq -0 is a filter, not a flag", bash("jq -0 /etc/hostname " + own), sid, false},
 		{"own file, jq flag not on its list", bash("jq --seq . " + own), sid, false},
 		{"own file, jq read-only flags", bash("jq -rc --sort-keys --tab -S . " + own), sid, true},
 		{"own file, jq null input then slurp", bash("jq -n --slurp --raw-output0 . " + own), sid, true},
