@@ -1,5 +1,5 @@
 // Measured by probing GNU coreutils/grep/sed/tar/findutils/diffutils/gzip (Debian) and
-// BusyBox 1.37 (the test stage's postgres:18-alpine); TestBusyBoxRejectsEveryOptionPreflightFlags
+// BusyBox 1.38 (the test stage's postgres:18-alpine); TestBusyBoxRejectsEveryOptionPreflightFlags
 // re-checks every entry wherever the tools are BusyBox. Edit by hand: drop an option BusyBox learns.
 
 package preflight
@@ -15,7 +15,7 @@ var busyboxMissing = map[string]map[string]string{
 	"cmp":       {"--ignore-initial": "", "--print-bytes": "", "-b": "", "-i": "", "-v": ""},
 	"comm":      {"--check-order": "", "--nocheck-order": "", "--output-delimiter": "", "--total": "", "--zero-terminated": "", "-z": ""},
 	"cp":        {"--attributes-only": "", "--backup": "", "--context": "", "--copy-contents": "", "--no-preserve": "", "--one-file-system": "", "--preserve": "", "--sparse": "", "--strip-trailing-slashes": "", "--suffix": "", "-S": "", "-Z": "", "-b": "", "-x": ""},
-	"cut":       {"--bytes": "-b", "--characters": "-c", "--complement": "", "--delimiter": "-d", "--fields": "-f", "--only-delimited": "-s", "--output-delimiter": "", "--zero-terminated": "", "-M": "", "-z": ""},
+	"cut":       {"--bytes": "-b", "--characters": "-c", "--complement": "", "--delimiter": "-d", "--fields": "-f", "--only-delimited": "-s", "--zero-terminated": "", "-M": "", "-z": ""},
 	"date":      {"--debug": "", "--file": "", "--iso-8601": "-I", "--resolution": "", "--rfc-3339": "", "--rfc-email": "-R", "--universal": "", "-f": ""},
 	"df":        {"--all": "-a", "--block-size": "-B", "--exclude-type": "", "--human-readable": "-h", "--inodes": "-i", "--local": "", "--no-sync": "", "--output": "", "--portability": "-P", "--print-type": "-T", "--si": "-H", "--sync": "", "--total": "", "--type": "-t", "-l": "", "-v": "", "-x": ""},
 	"diff":      {"--GTYPE-group-format": "", "--LTYPE-line-format": "", "--color": "", "--ed": "", "--exclude": "", "--exclude-from": "", "--from-file": "", "--horizon-lines": "", "--ifdef": "", "--ignore-file-name-case": "", "--ignore-matching-lines": "", "--ignore-trailing-space": "", "--left-column": "", "--line-format": "", "--no-ignore-file-name-case": "", "--normal": "", "--paginate": "", "--palette": "", "--rcs": "", "--show-function-line": "", "--side-by-side": "", "--speed-large-files": "", "--strip-trailing-cr": "", "--suppress-blank-empty": "", "--suppress-common-lines": "", "--tabsize": "", "--to-file": "", "--unidirectional-new-file": "", "--width": "", "-C": "", "-D": "", "-F": "", "-I": "", "-W": "", "-X": "", "-Z": "", "-c": "", "-e": "", "-l": "", "-n": "", "-v": "", "-x": "", "-y": ""},
@@ -28,7 +28,7 @@ var busyboxMissing = map[string]map[string]string{
 	"id":        {"--context": "", "--group": "-g", "--groups": "-G", "--name": "-n", "--real": "-r", "--user": "-u", "--zero": "", "-Z": "", "-a": "", "-z": ""},
 	"install":   {"--backup": "", "--compare": "", "--context": "", "--no-target-directory": "", "--preserve-context": "", "--strip-program": "", "--suffix": "", "-C": "", "-S": "", "-T": "", "-Z": ""},
 	"ln":        {"--backup": "", "--directory": "", "--force": "-f", "--interactive": "", "--logical": "", "--no-dereference": "-n", "--no-target-directory": "-T", "--physical": "", "--relative": "", "--suffix": "-S", "--symbolic": "-s", "--target-directory": "", "--verbose": "-v", "-F": "", "-L": "", "-P": "", "-d": "", "-i": "", "-r": "", "-t": ""},
-	"ls":        {"--all": "-a", "--almost-all": "-A", "--author": "", "--block-size": "", "--classify": "-F", "--context": "", "--dereference": "-L", "--dereference-command-line": "-H", "--dereference-command-line-symlink-to-dir": "", "--directory": "-d", "--dired": "", "--escape": "", "--file-type": "", "--format": "", "--hide": "", "--hide-control-chars": "", "--human-readable": "-h", "--hyperlink": "", "--ignore": "", "--ignore-backups": "", "--indicator-style": "-p", "--inode": "-i", "--kibibytes": "-k", "--literal": "", "--no-group": "", "--numeric-uid-gid": "-n", "--quote-name": "-Q", "--quoting-style": "", "--recursive": "-R", "--reverse": "-r", "--show-control-chars": "", "--si": "", "--size": "-s", "--sort": "", "--tabsize": "-T", "--time": "", "--time-style": "", "--width": "-w", "--zero": "", "-B": "", "-D": "", "-G": "", "-I": "", "-N": "", "-U": "", "-Z": "", "-b": "", "-f": "", "-m": "", "-o": "", "-q": ""},
+	"ls":        {"--all": "-a", "--almost-all": "-A", "--author": "", "--block-size": "", "--classify": "-F", "--context": "", "--dereference": "-L", "--dereference-command-line": "-H", "--dereference-command-line-symlink-to-dir": "", "--directory": "-d", "--dired": "", "--escape": "", "--file-type": "", "--format": "", "--hide": "", "--hide-control-chars": "", "--human-readable": "-h", "--hyperlink": "", "--ignore": "", "--ignore-backups": "", "--indicator-style": "-p", "--inode": "-i", "--kibibytes": "-k", "--literal": "", "--no-group": "", "--numeric-uid-gid": "-n", "--quote-name": "-Q", "--quoting-style": "", "--recursive": "-R", "--reverse": "-r", "--show-control-chars": "", "--si": "", "--size": "-s", "--sort": "", "--tabsize": "-T", "--time": "", "--time-style": "", "--width": "-w", "--zero": "", "-B": "", "-D": "", "-G": "", "-I": "", "-N": "", "-U": "", "-Z": "", "-b": "", "-f": "", "-m": "", "-o": ""},
 	"md5sum":    {"--binary": "-b", "--check": "-c", "--ignore-missing": "", "--quiet": "", "--status": "", "--strict": "", "--tag": "", "--text": "-t", "--warn": "-w", "--zero": "", "-z": ""},
 	"mkdir":     {"--context": "", "-Z": ""},
 	"mktemp":    {"--suffix": ""},
@@ -87,7 +87,7 @@ var busyboxShort = map[string]string{
 	"id":        "Ggnru",
 	"install":   "Dbcdgmopstv",
 	"ln":        "STbfnsv",
-	"ls":        "1ACFHLQRSTXacdghiklnprstuvwx",
+	"ls":        "1ACFHLQRSTXacdghiklnpqrstuvwx",
 	"md5sum":    "bctw",
 	"mkdir":     "mpv",
 	"mktemp":    "dpqtu",
