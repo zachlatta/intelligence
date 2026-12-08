@@ -47,7 +47,7 @@ func TestMCPOwnerInputGuidance(t *testing.T) {
 }
 
 // The documented owner-input queries run as written and return only what waits on the owner:
-// pending proposals (not expired ones) and waiting runs (not running ones).
+// pending proposals (not expired or stale ones) and waiting runs (not running ones).
 func TestMCPOwnerInputQueries(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
@@ -68,6 +68,7 @@ func TestMCPOwnerInputQueries(t *testing.T) {
 	pending := proposeRun(t, h, key, wfID, "Pending first line\nmore detail")
 	dependent := proposeRun(t, h, key, wfID, "Dependent", pending)
 	expired := proposeRun(t, h, key, wfID, "Expired")
+	stale := proposeRun(t, h, key, wfID, "Stale")
 	waiting := startRun(t, h, wfID, "Waiting run")
 	running := startRun(t, h, wfID, "Running run")
 	for _, s := range []struct {
@@ -77,6 +78,7 @@ func TestMCPOwnerInputQueries(t *testing.T) {
 		{`UPDATE workflow_proposals SET created_at = now() - interval '2 hours' WHERE id = $1`, []any{pending}},
 		{`UPDATE workflow_proposals SET created_at = now() - interval '1 hour' WHERE id = $1`, []any{dependent}},
 		{`UPDATE workflow_proposals SET expires_at = now() - interval '1 minute' WHERE id = $1`, []any{expired}},
+		{`UPDATE workflow_proposals SET before_state = '{}'::jsonb WHERE id = $1`, []any{stale}},
 		{`UPDATE workflow_runs SET status = 'waiting', step = 1, note = 'Approve the deploy?' WHERE id = $1`, []any{waiting}},
 		{`UPDATE workflow_runs SET status = 'running' WHERE id = $1`, []any{running}},
 	} {
