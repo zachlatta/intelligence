@@ -2938,8 +2938,9 @@ before sending it back only to rebase.
   origin/main)`), pass or block on its content only, and skip the full test run and say so, and
   `next` or `skip` into the gate goes on with the same note. Up to date with main rebases, resolves
   and runs the full tests once. If the gate blocks on content anyway, its `back` carries the rebase
-  too (one trip, not two): a `back` from a gate whose latest check since the run entered it was a
-  stale branch reviewed as it is appends the rebase to its why. On 2026-12-07 one repository had 26
+  too (one trip, not two): a `back` to a work step from a gate whose latest check since the run
+  entered it was a stale branch reviewed as it is appends the rebase to its why (a `back` to an
+  earlier gate does not: that gate checks the base itself). On 2026-12-07 one repository had 26
   runs in a day; five stale send-backs cost their builders 18 to 85 minutes each, about 3.8 hours,
   and each run rebased again at Up to date with main, since main had moved on meanwhile.
 - **Still sent back.** A branch that changes a path main renamed or moved (that changes what the

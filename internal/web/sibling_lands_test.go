@@ -339,6 +339,37 @@ func TestABackFromAGateThatReviewedAStaleBranchCarriesTheRebase(t *testing.T) {
 	}
 }
 
+// A back from a gate that reviewed a stale branch as it is to an earlier gate carries no rebase:
+// that gate's checker cannot rebase, and checks the base itself before its own review.
+func TestABackToAnEarlierGateCarriesNoRebase(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	b := openStream(t, h, "host-1")
+	def := workflow.Starting
+	def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	run := startRun(t, h, createWorkflow(t, h, def), "Back to Meets")
+	startedOrchestrator(t, b, "orch-back-gate")
+	step := func() float64 { return readRun(t, h, run)["step"].(float64) }
+
+	fresh := &runner.BaseCheck{Head: landBase, Base: landLanded, BaseRef: "origin/main", Behind: 1}
+	conflicting := &runner.BaseCheck{Head: landBase, Base: landLanded, BaseRef: "origin/main", Behind: 3,
+		Conflicts: []string{"internal/web/app.go"}, Stale: true,
+		Detail: "111111111111 is 3 commits behind origin/main (222222222222): merging it with origin/main conflicts in internal/web/app.go. Rebase it on origin/main now."}
+
+	if code, msg := moveAny(t, h, key, run, map[string]any{"move": "next", "summary": "built", "base": fresh}); code != http.StatusOK || step() != 1 {
+		t.Fatalf("next into Meets: %d %s", code, msg)
+	}
+	if code, msg := moveAny(t, h, key, run, map[string]any{"move": "next", "summary": "meets it", "base": conflicting}); code != http.StatusOK || step() != 2 {
+		t.Fatalf("next into Fits on a conflicting branch: %d %s (step %v)", code, msg, step())
+	}
+	code, msg := moveAny(t, h, key, run, map[string]any{"move": "back", "step": "meets", "why": "Meets missed the export button."})
+	if code != http.StatusOK || step() != 1 || strings.Contains(msg, "Rebase in the same trip") {
+		t.Fatalf("a back from Fits to Meets carried a rebase: %d %s (step %v)", code, msg, step())
+	}
+}
+
 // A workflow with no step that rebases on main keeps sending a stale branch back from its gates.
 func TestAWorkflowWithNoRebaseStepStillSendsAStaleBranchBack(t *testing.T) {
 	t.Parallel()

@@ -1863,8 +1863,9 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		if strings.TrimSpace(m.Why) == "" {
 			return "", bad("say why with --why: the step it goes back to needs to know what is missing.")
 		}
-		if baseCheckGate(r.Def, r.Step) {
-			// The gate reviewed a stale branch as it is and blocks on content: the rebase goes too.
+		if baseCheckGate(r.Def, r.Step) && r.Def.Steps[to].Kind != KindGate {
+			// The gate reviewed a stale branch as it is and blocks on content: the rebase goes too, to
+			// a step that can do it (an earlier gate checks the base itself).
 			detail, stale, err := staleReviewed(ctx, tx, r)
 			if err != nil {
 				return "", err
