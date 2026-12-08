@@ -3719,7 +3719,7 @@ literal that is its path from the test's directory or the repository's top level
 option BusyBox rejects; `make preflight`'s `busybox` check flags the same on the lines a branch adds,
 with the portable form. A line that only ever runs on a GNU host (a remote installer, a VM) ends
 with `# gnu-only: <where it runs>`. The option table (`internal/preflight/busybox_table.go`) lists
-the GNU options BusyBox 1.37 rejects, measured against both; `TestBusyBoxRejectsEveryOptionPreflightFlags`
+the GNU options BusyBox 1.38 rejects, measured against both; `TestBusyBoxRejectsEveryOptionPreflightFlags`
 re-checks it wherever the tools are BusyBox, which includes the test stage.
 
 Tests talk to a fake Paseo daemon (`internal/paseo/paseotest`). Database tests get an isolated

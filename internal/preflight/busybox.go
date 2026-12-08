@@ -390,7 +390,6 @@ var fixes = map[string]string{
 	"timeout --foreground":       "drop --foreground; run the command in the foreground without timeout if it needs the terminal.",
 	"seq -f":                     "format the numbers with printf: `for i in $(seq 1 3); do printf '%02d\\n' \"$i\"; done`.",
 	"cut --complement":           "select the fields you keep (`cut -f2-`) instead.",
-	"cut --output-delimiter":     "replace the delimiter after with tr or sed.",
 	"wc --files0-from":           "pass the names as arguments: `xargs -0 wc < list`.",
 }
 
