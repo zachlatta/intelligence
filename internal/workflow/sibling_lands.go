@@ -13,8 +13,15 @@ package workflow
 //     what was renamed or moved, so its builder rebases during the build;
 //   - the gates before the one that rebases (Meets and Fits in the starting workflow) check the
 //     base first (`intelligence workflow base-check`, and next or skip into them): a
-//     branch that conflicts with main, lacks a rename of paths it changes, or is far behind goes
-//     back to its build step for a rebase at once, before any full test run.
+//     branch that lacks a rename of paths it changes goes back to its build step for a rebase at
+//     once, before any full test run, as does any stale branch in a workflow with no step that
+//     rebases.
+//   - a branch that only conflicts with main or is far behind stays at such a gate when a later step
+//     rebases (rebaseLater). On 2026-12-07 one repository had 26 runs in a day: five stale
+//     send-backs cost their builders 18 to 85 minutes each, and the runs rebased again at Up to
+//     date with main anyway, since main moved on meanwhile. So the gate reviews the run's own change
+//     against its merge base, skips the full test run, and leaves the one rebase to that step; a
+//     back from the gate on content carries the rebase too.
 
 import (
 	"context"
@@ -49,7 +56,11 @@ const maxNoticeRenames = 20
 // workflows get it too.
 const BaseCheckRule = "Stale branches: before any full test run in this gate, the checker runs intelligence workflow base-check --run {{run}} in the run's worktree. " +
 	"It takes seconds: it fetches origin and reads whether the branch conflicts with the base branch, lacks a rename or move of paths it changes, or is far behind. " +
-	"If the branch is stale, Intelligence sends the run back to its build step for a rebase at once; the checker then runs no tests, reports that, and ends its turn. " +
+	"When a later step rebases on main (Up to date with main, or the land step), a branch that only conflicts or is far behind is not sent back: " +
+	"the checker reviews the run's own change against its merge base (git diff $(git merge-base HEAD origin/main)), passes or blocks on its content only, " +
+	"skips the full test run and says so in its report; that later step rebases, resolves and runs the full tests once, and a back from this gate carries the rebase too. " +
+	"A branch that lacks a rename or move of paths it changes, or any stale branch when no later step rebases, goes back to its build step for a rebase at once; " +
+	"the checker then runs no tests, reports that, and ends its turn. " +
 	"next and skip into this gate check the same. Pass this rule to the checker."
 
 // LandReportRule is appended to the land step at runtime, so saved workflows get it too.
@@ -75,6 +86,83 @@ func baseCheckGate(d Definition, i int) bool {
 		}
 	}
 	return true
+}
+
+// rebaseLater says a stale branch (c) at step i of d stays for review rather than going back: i is a
+// gate that checks the base, a later step rebases on main, and main renamed or moved no path the
+// branch changes (that changes what the gate reviews). It returns that later step.
+func rebaseLater(d Definition, i int, c runner.BaseCheck) (int, bool) {
+	if !baseCheckGate(d, i) || len(c.Renamed) > 0 {
+		return -1, false
+	}
+	for j := i + 1; j < len(d.Steps); j++ {
+		if rebaseStep(d.Steps[j]) {
+			return j, true
+		}
+	}
+	return -1, false
+}
+
+// staleReviewedPrefix starts the base_check event of a stale branch a gate reviews as it is; a back
+// from that gate finds it to carry the rebase (staleReviewed).
+const staleReviewedPrefix = "Stale, reviewed as it is: "
+
+// staleReviewedText is the base_check event of a stale branch (c) a gate reviews as it is; at is the
+// step that rebases.
+func staleReviewedText(d Definition, at int, c runner.BaseCheck) string {
+	return staleReviewedPrefix + staleFacts(c) + fmt.Sprintf("%s the gate reviews it against its merge base and skips the full test run; step %d (%s) rebases it once.",
+		staleReviewedThen, at+1, d.Steps[at].Title)
+}
+
+// staleReviewedThen ends the facts in a staleReviewedText.
+const staleReviewedThen = ". Not sent back:"
+
+// staleFacts is how a stale branch stands, without what to do about it.
+func staleFacts(c runner.BaseCheck) string {
+	s := fmt.Sprintf("%s is %d %s behind %s (%s)", shortSha(c.Head), c.Behind, plural(c.Behind, "commit", "commits"), c.BaseRef, shortSha(c.Base))
+	if len(c.Conflicts) > 0 {
+		n := min(len(c.Conflicts), 20)
+		s += "; merging it with " + c.BaseRef + " conflicts in " + strings.Join(c.Conflicts[:n], ", ")
+		if len(c.Conflicts) > n {
+			s += fmt.Sprintf(" and %d more", len(c.Conflicts)-n)
+		}
+	}
+	return s
+}
+
+// reviewAsIs is what a gate that keeps a stale branch (c) for review is told; at is the step that
+// rebases.
+func reviewAsIs(d Definition, at int, c runner.BaseCheck) string {
+	return fmt.Sprintf("Stale, reviewed as it is: %s. This gate does not send it back: step %d (%s) rebases it once, resolves and runs the full tests. "+
+		"The checker reviews the run's own change against its merge base (git diff $(git merge-base HEAD %s)), passes or blocks on its content only, "+
+		"and must skip the full test run and say so in its report. If it blocks, the back carries the rebase too.",
+		staleFacts(c), at+1, d.Steps[at].Title, c.BaseRef)
+}
+
+// staleReviewed is the base check of the stale branch r's gate kept for review since the run last
+// entered it, if its latest check since then is one.
+func staleReviewed(ctx context.Context, tx pgx.Tx, r run) (string, bool, error) {
+	var text string
+	err := tx.QueryRow(ctx, `SELECT text FROM workflow_run_events
+		WHERE run_id = $1 AND kind = 'base_check' AND step = $2
+		AND id > coalesce((SELECT max(id) FROM workflow_run_events WHERE run_id = $1 AND kind IN ('next', 'skip', 'back') AND to_step = $2), 0)
+		ORDER BY id DESC LIMIT 1`, r.ID, r.Step).Scan(&text)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	detail, ok := strings.CutPrefix(text, staleReviewedPrefix)
+	detail, _, _ = strings.Cut(detail, staleReviewedThen)
+	return detail, ok, nil
+}
+
+// withRebase is a back's why from a gate that reviewed a stale branch as it is: the rebase goes in
+// the same trip.
+func withRebase(why, detail string) string {
+	return strings.TrimSpace(why) + "\n\nRebase in the same trip: the gate reviewed this branch as it was, stale (" + strings.TrimSpace(detail) + "). " +
+		"Fetch origin and rebase on its base branch (git fetch origin, then git rebase origin/main), resolve, and run the tests along with the fix, so the run comes back once."
 }
 
 // stepRules are the rules StepMessage appends for what step i of d is.
@@ -286,7 +374,8 @@ func noticeFromReport(r run, l LandReport) landNotice {
 }
 
 // baseCheck records how r's branch stands against its base (the CLI read it in the worktree). At a
-// gate that checks the base, a stale branch goes back to the build step at once.
+// gate that checks the base, a stale branch goes back to the build step at once, unless a later
+// step rebases and the gate can review it as it is (rebaseLater).
 func (e *Engine) baseCheck(ctx context.Context, tx pgx.Tx, r run, m Move) (string, error) {
 	c := m.Base
 	if c == nil {
@@ -294,6 +383,14 @@ func (e *Engine) baseCheck(ctx context.Context, tx pgx.Tx, r run, m Move) (strin
 	}
 	if err := validBaseCheck(*c); err != nil {
 		return "", err
+	}
+	if c.Stale {
+		if at, ok := rebaseLater(r.Def, r.Step, *c); ok {
+			if err := e.event(ctx, tx, r, "base_check", ptr(r.Step), nil, staleReviewedText(r.Def, at, *c)); err != nil {
+				return "", err
+			}
+			return reviewAsIs(r.Def, at, *c), nil
+		}
 	}
 	if err := e.event(ctx, tx, r, "base_check", ptr(r.Step), nil, baseCheckSummary(*c)); err != nil {
 		return "", err

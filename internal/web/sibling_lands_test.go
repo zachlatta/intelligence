@@ -167,3 +167,210 @@ func TestAStaleBranchGoesBackForARebaseBeforeTheGateRunsTests(t *testing.T) {
 		t.Fatalf("a base-check with no result: %d %s", code, msg)
 	}
 }
+
+// The 2026-12-07 case: a busy repository, where a sibling lands a conflicting change between the
+// build and the second gate. Sending the run back to rebase there is thrown away (main moves again
+// before the run reaches Up to date with main), so the gates before the rebase step review the
+// stale branch as it is, against its merge base, and skip the full test run; Up to date with main
+// rebases once. The run never goes back to Do the work.
+func TestAStaleBranchIsReviewedAsItIsAndRebasesOnceAtUpToDateWithMain(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	b := openStream(t, h, "host-1")
+	def := workflow.Starting
+	def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	run := startRun(t, h, createWorkflow(t, h, def), "Busy repository")
+	startedOrchestrator(t, b, "orch-busy")
+	step := func() float64 { return readRun(t, h, run)["step"].(float64) }
+
+	fresh := &runner.BaseCheck{Head: landBase, Base: landLanded, BaseRef: "origin/main", Behind: 1}
+	conflicting := &runner.BaseCheck{Head: landBase, Base: landLanded, BaseRef: "origin/main", Behind: 3,
+		Conflicts: []string{"internal/web/app.go"}, Stale: true,
+		Detail: "111111111111 is 3 commits behind origin/main (222222222222): merging it with origin/main conflicts in internal/web/app.go. Rebase it on origin/main now."}
+
+	if code, msg := moveAny(t, h, key, run, map[string]any{"move": "next", "summary": "built", "base": fresh}); code != http.StatusOK || step() != 1 {
+		t.Fatalf("next into Meets: %d %s", code, msg)
+	}
+	if code, msg := moveAny(t, h, key, run, map[string]any{"move": "next", "summary": "meets it", "base": fresh}); code != http.StatusOK || step() != 2 {
+		t.Fatalf("next into Fits: %d %s", code, msg)
+	}
+
+	// A sibling lands a conflicting change: Fits' checker checks the base and reviews it as it is.
+	code, msg := moveAny(t, h, key, run, map[string]any{"move": "base-check", "base": conflicting})
+	if code != http.StatusOK || step() != 2 {
+		t.Fatalf("a conflicting base-check at Fits: %d %s (step %v)", code, msg, step())
+	}
+	for _, want := range []string{"git diff $(git merge-base HEAD origin/main)", "skip the full test run", "step 4 (Up to date with main)", "internal/web/app.go"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("Fits' base-check lacks %q:\n%s", want, msg)
+		}
+	}
+	if strings.Contains(msg, "Sent back") {
+		t.Errorf("Fits' base-check sent the run back:\n%s", msg)
+	}
+
+	// Fits passes on content; next into Up to date with main, whose work is the rebase, goes on.
+	if code, msg := moveAny(t, h, key, run, map[string]any{"move": "next", "summary": "fits", "base": conflicting}); code != http.StatusOK || step() != 3 {
+		t.Fatalf("next into Up to date with main: %d %s (step %v)", code, msg, step())
+	}
+	if code, msg := moveAny(t, h, key, run, map[string]any{"move": "base-check", "base": conflicting}); code != http.StatusOK || step() != 3 {
+		t.Fatalf("a stale base-check at Up to date with main: %d %s (step %v)", code, msg, step())
+	}
+	var checks, backs int
+	_ = d.Owner.QueryRow(t.Context(), `SELECT count(*) FILTER (WHERE kind = 'base_check' AND step = 2 AND text LIKE 'Stale, reviewed as it is:%skips the full test run; step 4 (Up to date with main) rebases it once.'),
+		count(*) FILTER (WHERE kind = 'back') FROM workflow_run_events WHERE run_id = $1`, run).Scan(&checks, &backs)
+	if checks != 1 || backs != 0 {
+		t.Fatalf("%d stale base_check events at Fits and %d back events, want 1 and 0", checks, backs)
+	}
+}
+
+// next into a gate before the rebase step on a branch that only conflicts or is far behind goes
+// on, records the check, and tells the gate to review it as it is.
+func TestNextIntoAGateOnAStaleBranchGoesOnWhenALaterStepRebases(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	b := openStream(t, h, "host-1")
+	def := workflow.Starting
+	def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	run := startRun(t, h, createWorkflow(t, h, def), "Far behind")
+	startedOrchestrator(t, b, "orch-behind")
+	step := func() float64 { return readRun(t, h, run)["step"].(float64) }
+
+	behind := &runner.BaseCheck{Head: landBase, Base: landLanded, BaseRef: "origin/main", Behind: 41, Stale: true,
+		Detail: "111111111111 is 41 commits behind origin/main (222222222222): more than 30 commits. Rebase it on origin/main now."}
+	code, msg := moveAny(t, h, key, run, map[string]any{"move": "next", "summary": "built", "base": behind})
+	if code != http.StatusOK || step() != 1 || !strings.Contains(msg, "git merge-base HEAD origin/main") || !strings.Contains(msg, "41 commits behind") {
+		t.Fatalf("next into Meets on a far-behind branch: %d %s (step %v)", code, msg, step())
+	}
+	var checks int
+	_ = d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind = 'base_check' AND step = 1 AND text LIKE 'Stale%'`, run).Scan(&checks)
+	if checks != 1 {
+		t.Fatalf("%d base_check events at Meets, want 1", checks)
+	}
+	// From Meets into Fits, the same.
+	if code, msg := moveAny(t, h, key, run, map[string]any{"move": "next", "summary": "meets it", "base": behind}); code != http.StatusOK || step() != 2 {
+		t.Fatalf("next into Fits on a far-behind branch: %d %s (step %v)", code, msg, step())
+	}
+}
+
+// A renamed or moved path the branch changes changes what the gate reviews: that branch still goes
+// back for a rebase, at every gate before the rebase step.
+func TestAStaleBranchThatChangesARenamedPathStillGoesBack(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	b := openStream(t, h, "host-1")
+	def := workflow.Starting
+	def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	run := startRun(t, h, createWorkflow(t, h, def), "Renamed under it")
+	startedOrchestrator(t, b, "orch-renamed")
+	step := func() float64 { return readRun(t, h, run)["step"].(float64) }
+	setStep := func(i int) {
+		if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET step = $2 WHERE id = $1`, run, i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	renamed := &runner.BaseCheck{Head: landBase, Base: landLanded, BaseRef: "origin/main", Behind: 2,
+		Conflicts: []string{"pkg/growth/warehouse.go"}, Renamed: []string{"pkg/growth/warehouse.go → pkg/crm/warehouse.go"}, Stale: true,
+		Detail: "111111111111 is 2 commits behind origin/main (222222222222): origin/main renamed or moved paths it changes: pkg/growth/warehouse.go → pkg/crm/warehouse.go. Rebase it on origin/main now."}
+
+	setStep(2)
+	code, msg := moveAny(t, h, key, run, map[string]any{"move": "base-check", "base": renamed})
+	if code != http.StatusOK || step() != 0 || !strings.Contains(msg, "Sent back to step 1 (Do the work)") || !strings.Contains(msg, "do not run the tests") {
+		t.Fatalf("a renamed base-check at Fits: %d %s (step %v)", code, msg, step())
+	}
+	if code, msg := moveAny(t, h, key, run, map[string]any{"move": "next", "summary": "built", "base": renamed}); code != http.StatusConflict || step() != 0 {
+		t.Fatalf("next into Meets on a renamed branch: %d %s (step %v)", code, msg, step())
+	}
+}
+
+// When a gate that reviewed a stale branch as it is blocks on content anyway, its back carries the
+// rebase too: one trip to the build step, not two. A back after a fresh check carries none.
+func TestABackFromAGateThatReviewedAStaleBranchCarriesTheRebase(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	b := openStream(t, h, "host-1")
+	def := workflow.Starting
+	def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	run := startRun(t, h, createWorkflow(t, h, def), "Blocked on content")
+	startedOrchestrator(t, b, "orch-blocked")
+	step := func() float64 { return readRun(t, h, run)["step"].(float64) }
+
+	fresh := &runner.BaseCheck{Head: landBase, Base: landLanded, BaseRef: "origin/main", Behind: 1}
+	conflicting := &runner.BaseCheck{Head: landBase, Base: landLanded, BaseRef: "origin/main", Behind: 3,
+		Conflicts: []string{"internal/web/app.go"}, Stale: true,
+		Detail: "111111111111 is 3 commits behind origin/main (222222222222): merging it with origin/main conflicts in internal/web/app.go. Rebase it on origin/main now."}
+
+	if code, msg := moveAny(t, h, key, run, map[string]any{"move": "next", "summary": "built", "base": fresh}); code != http.StatusOK || step() != 1 {
+		t.Fatalf("next into Meets: %d %s", code, msg)
+	}
+	if code, msg := moveAny(t, h, key, run, map[string]any{"move": "base-check", "base": conflicting}); code != http.StatusOK || step() != 1 {
+		t.Fatalf("a conflicting base-check at Meets: %d %s", code, msg)
+	}
+	code, msg := moveAny(t, h, key, run, map[string]any{"move": "back", "step": "build", "why": "It misses the export button."})
+	if code != http.StatusOK || step() != 0 {
+		t.Fatalf("back from Meets: %d %s", code, msg)
+	}
+	for _, want := range []string{"It misses the export button.", "git rebase origin/main", "internal/web/app.go"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("the back lacks %q:\n%s", want, msg)
+		}
+	}
+	var text string
+	if err := d.Owner.QueryRow(t.Context(), `SELECT text FROM workflow_run_events WHERE run_id = $1 AND kind = 'back' ORDER BY id DESC LIMIT 1`, run).Scan(&text); err != nil ||
+		!strings.Contains(text, "git rebase origin/main") {
+		t.Fatalf("the back event lacks the rebase: %q (%v)", text, err)
+	}
+
+	// Rebased and fixed: a fresh check at Meets, then a back on content carries no rebase.
+	if code, msg := moveAny(t, h, key, run, map[string]any{"move": "next", "summary": "rebased and fixed", "base": fresh}); code != http.StatusOK || step() != 1 {
+		t.Fatalf("next into Meets again: %d %s", code, msg)
+	}
+	code, msg = moveAny(t, h, key, run, map[string]any{"move": "back", "step": "build", "why": "Still no export button."})
+	if code != http.StatusOK || strings.Contains(msg, "git rebase origin/main") {
+		t.Fatalf("a back after a fresh entry carried a rebase: %d %s", code, msg)
+	}
+}
+
+// A workflow with no step that rebases on main keeps sending a stale branch back from its gates.
+func TestAWorkflowWithNoRebaseStepStillSendsAStaleBranchBack(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	b := openStream(t, h, "host-1")
+	def := workflow.Starting
+	def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	var steps []workflow.Step
+	for _, s := range def.Steps {
+		if s.ID == "build" || s.ID == "meets" || s.ID == "fit" {
+			steps = append(steps, s)
+		}
+	}
+	def.Steps = steps
+	run := startRun(t, h, createWorkflow(t, h, def), "No rebase step")
+	startedOrchestrator(t, b, "orch-norebase")
+	step := func() float64 { return readRun(t, h, run)["step"].(float64) }
+
+	fresh := &runner.BaseCheck{Head: landBase, Base: landLanded, BaseRef: "origin/main", Behind: 1}
+	conflicting := &runner.BaseCheck{Head: landBase, Base: landLanded, BaseRef: "origin/main", Behind: 3,
+		Conflicts: []string{"internal/web/app.go"}, Stale: true,
+		Detail: "111111111111 is 3 commits behind origin/main (222222222222): merging it with origin/main conflicts in internal/web/app.go. Rebase it on origin/main now."}
+	if code, msg := moveAny(t, h, key, run, map[string]any{"move": "next", "summary": "built", "base": conflicting}); code != http.StatusConflict || step() != 0 {
+		t.Fatalf("next into Meets on a stale branch with no rebase step: %d %s (step %v)", code, msg, step())
+	}
+	if code, msg := moveAny(t, h, key, run, map[string]any{"move": "next", "summary": "built", "base": fresh}); code != http.StatusOK || step() != 1 {
+		t.Fatalf("next into Meets: %d %s", code, msg)
+	}
+	if code, msg := moveAny(t, h, key, run, map[string]any{"move": "base-check", "base": conflicting}); code != http.StatusOK || step() != 0 ||
+		!strings.Contains(msg, "Sent back to step 1") {
+		t.Fatalf("a stale base-check with no rebase step: %d %s (step %v)", code, msg, step())
+	}
+}

@@ -2930,10 +2930,23 @@ before sending it back only to rebase.
   workflow base-check --run <id>`, which their checker runs first, and `next` and `skip`, fetch
   origin's default branch in the worktree and read (`runner.CheckBase`) whether the branch conflicts
   with it (`git merge-tree`), lacks a rename or move of a path it changes, or is more than 30 commits
-  behind. A stale branch at such a gate goes back to its build step at once with that text (a
-  `base_check` event, and a message to the orchestrator when its checker found it); `next` or `skip`
-  from a work step into one is refused until it is rebased, and from one such gate into the next
-  sends the run back. Leaving for the gate that rebases does not.
+  behind. Each check is a `base_check` event. Leaving for the gate that rebases moves on whatever
+  the check says.
+- **Rebase once per run.** When a later step rebases (Up to date with main, or the land step), a
+  stale branch that only conflicts or is far behind is not sent back: `base-check` tells the
+  checker to review the run's own change against its merge base (`git diff $(git merge-base HEAD
+  origin/main)`), pass or block on its content only, and skip the full test run and say so, and
+  `next` or `skip` into the gate goes on with the same note. Up to date with main rebases, resolves
+  and runs the full tests once. If the gate blocks on content anyway, its `back` carries the rebase
+  too (one trip, not two): a `back` from a gate whose latest check since the run entered it was a
+  stale branch reviewed as it is appends the rebase to its why. On 2026-12-07 one repository had 26
+  runs in a day; five stale send-backs cost their builders 18 to 85 minutes each, about 3.8 hours,
+  and each run rebased again at Up to date with main, since main had moved on meanwhile.
+- **Still sent back.** A branch that changes a path main renamed or moved (that changes what the
+  gate reviews), and any stale branch in a workflow with no later step that rebases, goes back to its
+  build step at once with the check's text (and a message to the orchestrator when its checker
+  found it); `next` or `skip` from a work step into such a gate is refused until it is rebased, and
+  from one such gate into the next sends the run back.
 
 #### Model groups
 

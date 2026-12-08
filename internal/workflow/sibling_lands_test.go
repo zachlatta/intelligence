@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/zachlatta/intelligence/internal/runner"
 )
 
 func siblingGit(t *testing.T, dir string, args ...string) string {
@@ -124,6 +126,30 @@ func TestStepsSayWhenToCheckTheBaseAndReportALand(t *testing.T) {
 	d := Definition{Steps: []Step{{ID: "b", Kind: KindStep}, {ID: "g1", Kind: KindGate}, {ID: "g2", Kind: KindGate}}}
 	if baseCheckGate(d, 0) || !baseCheckGate(d, 1) || !baseCheckGate(d, 2) || baseCheckGate(d, 3) {
 		t.Error("baseCheckGate without a rebase step")
+	}
+	// It sends every stale branch back there; Meets and Fits leave a branch that is only behind or
+	// conflicts to Up to date with main, but not one that changes a renamed path.
+	behind := runner.BaseCheck{Behind: 40, Stale: true, Detail: "behind"}
+	conflicts := runner.BaseCheck{Behind: 2, Conflicts: []string{"a.go"}, Stale: true, Detail: "conflicts"}
+	renamed := runner.BaseCheck{Behind: 2, Conflicts: []string{"a.go"}, Renamed: []string{"a.go → b.go"}, Stale: true, Detail: "renamed"}
+	for _, c := range []runner.BaseCheck{behind, conflicts, renamed} {
+		if _, ok := rebaseLater(d, 1, c); ok {
+			t.Errorf("no rebase step, yet %s is left for later", c.Detail)
+		}
+	}
+	meets, fit := Starting.Index("meets"), Starting.Index("fit")
+	for _, i := range []int{meets, fit} {
+		for _, c := range []runner.BaseCheck{behind, conflicts} {
+			if at, ok := rebaseLater(Starting, i, c); !ok || Starting.Steps[at].ID != "main" {
+				t.Errorf("step %d: %s not left for Up to date with main (%d %t)", i, c.Detail, at, ok)
+			}
+		}
+		if _, ok := rebaseLater(Starting, i, renamed); ok {
+			t.Errorf("step %d: a renamed path is left for later", i)
+		}
+	}
+	if _, ok := rebaseLater(Starting, Starting.Index("main"), conflicts); ok {
+		t.Error("Up to date with main is not a gate that checks the base")
 	}
 }
 

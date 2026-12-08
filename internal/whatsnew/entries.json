@@ -1,5 +1,13 @@
 [
   {
+    "id": "stale-branches-rebase-once",
+    "released": "2026-12-08",
+    "title": "Gates review a stale branch as it is, and the run rebases once",
+    "summary": "When many runs share a repository, Meets and Fits no longer send a branch back only because main moved under it. If it just conflicts or is far behind, the gate reviews the run's own change against its merge base and skips the full test run; Up to date with main rebases and runs the full tests once. A back on content carries the rebase too. A branch that changes a path main renamed still goes back. The run page shows the base check.",
+    "media": "stale-branches-rebase-once.png",
+    "mediaAlt": "A local run page with throwaway data: Fits the codebase is running, and its Activity shows base_check Stale, reviewed as it is: 4 commits behind origin/main, conflicting in internal/web/reports.go. Not sent back: the gate reviews it against its merge base and skips the full test run; step 4 (Up to date with main) rebases it once."
+  },
+  {
     "id": "run-page-live-chat",
     "released": "2026-12-07",
     "title": "Watch a run live on its page",

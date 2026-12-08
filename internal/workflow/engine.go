@@ -1777,15 +1777,23 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 			}
 		}
 		// A stale branch does not enter a gate that checks the base: from such a gate it goes back for
-		// a rebase, from a work step the move is refused (sibling_lands.go).
+		// a rebase, from a work step the move is refused (sibling_lands.go). When a later step rebases
+		// and main renamed nothing the branch changes, it enters, and the gate reviews it as it is.
+		var reviewStale, reviewedEvent string
 		if m.Move != "done" && r.Step < last && m.Base != nil && m.Base.Stale && baseCheckGate(r.Def, r.Step+1) {
 			if err := validBaseCheck(*m.Base); err != nil {
 				return "", err
 			}
-			if baseCheckGate(r.Def, r.Step) {
+			at, later := rebaseLater(r.Def, r.Step+1, *m.Base)
+			switch {
+			case later:
+				reviewStale = "\n\n" + reviewAsIs(r.Def, at, *m.Base)
+				reviewedEvent = staleReviewedText(r.Def, at, *m.Base)
+			case baseCheckGate(r.Def, r.Step):
 				return e.sendBackStale(ctx, tx, r, *m.Base)
+			default:
+				return "", staleRefusal(r.Def, r.Step+1, *m.Base)
 			}
-			return "", staleRefusal(r.Def, r.Step+1, *m.Base)
 		}
 		if gatesApply(r) {
 			if err := e.requireAttestations(ctx, tx, r, m); err != nil {
@@ -1808,6 +1816,12 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		}
 		if err := e.event(ctx, tx, r, m.Move, ptr(r.Step), ptr(r.Step+1), text); err != nil {
 			return "", err
+		}
+		if reviewStale != "" {
+			// after the move, so a back from the gate finds it (staleReviewed)
+			if err := e.event(ctx, tx, r, "base_check", ptr(r.Step+1), nil, reviewedEvent); err != nil {
+				return "", err
+			}
 		}
 		if _, err := e.resolveModelWait(ctx, tx, r.ID, "moved", nil); err != nil {
 			return "", err
@@ -1840,7 +1854,7 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		if err != nil {
 			return "", err
 		}
-		return done + "\n\n" + step + gateNote + enteringLand(r, r.Step+1) + sameTurnReminder, set(Running, r.Step+1, "")
+		return done + "\n\n" + step + gateNote + reviewStale + enteringLand(r, r.Step+1) + sameTurnReminder, set(Running, r.Step+1, "")
 	case "back":
 		to := r.Def.Index(m.Step)
 		if to < 0 || to >= r.Step {
@@ -1848,6 +1862,16 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		}
 		if strings.TrimSpace(m.Why) == "" {
 			return "", bad("say why with --why: the step it goes back to needs to know what is missing.")
+		}
+		if baseCheckGate(r.Def, r.Step) {
+			// The gate reviewed a stale branch as it is and blocks on content: the rebase goes too.
+			detail, stale, err := staleReviewed(ctx, tx, r)
+			if err != nil {
+				return "", err
+			}
+			if stale {
+				m.Why = withRebase(m.Why, detail)
+			}
 		}
 		if err := e.event(ctx, tx, r, "back", ptr(r.Step), ptr(to), m.Why); err != nil {
 			return "", err
