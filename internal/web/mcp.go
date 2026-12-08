@@ -166,7 +166,7 @@ func (a *app) mcp(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if p.Name == "readme" {
-			mcpResult(w, id, map[string]any{"isError": false, "content": []any{map[string]string{"type": "text", "text": mcpReadme}}})
+			mcpResult(w, id, map[string]any{"isError": false, "content": []any{map[string]string{"type": "text", "text": renderMCPReadme(requestOrigin(a.cfg, r))}}})
 			return
 		}
 		pool, err := a.store.Reader(r.Context(), acct)
@@ -267,7 +267,7 @@ func mcpTools() []mcpTool {
 		return mcpTool{Name: name, Description: desc, InputSchema: schema, Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}}
 	}
 	return append([]mcpTool{
-		tool("readme", "Start here: Intelligence SQL guide, relation map, example queries for runs, events, agents and transcripts, and reviewed workflow proposals. All app state reads use query; proposals require browser approval to apply.", map[string]any{}),
+		tool("readme", "Start here: Intelligence SQL guide, relation map, example queries for runs, events, agents and transcripts, what needs owner input (pending proposals and waiting runs, with links), and reviewed workflow proposals. All app state reads use query; proposals require browser approval to apply.", map[string]any{}),
 		tool("schema_overview", "Find public tables and views with descriptions. Call describe_table for exact columns before writing SQL. Returns columns, rows, rowCount and truncated.", map[string]any{}),
 		tool("describe_table", "Describe exact columns of one public table or view (unqualified name).", map[string]any{"table": str("Public relation name")}, "table"),
 		// No required list: query takes the SQL as either `query` or its alias `sql` (the name sibling

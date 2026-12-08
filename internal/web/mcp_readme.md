@@ -32,6 +32,7 @@ narrow the query. When truncated, continue with a stable key cursor, not an unbo
 | Proposal questions and agent answers | `workflow_proposal_comments` (filter proposal_id, order by id) |
 | Answer dispatch, command, agent, failure and completion | `workflow_proposal_questions`, `workflow_proposal_question_status` |
 | Runs, task input, current step, waiting note, errors | `workflow_runs` |
+| What needs the owner's input: proposals to review, runs waiting on a reply or sign-off | `workflow_proposal_status` (`effective_status = 'pending'`), `workflow_proposal_dependency_status`, `workflow_runs` (`status = 'waiting'`); see What needs owner input |
 | Request time and whether a reply is owed | `workflow_runs.requested_at`, `workflow_runs.answer_expected` |
 | Sent answer messages and review status | `workflow_run_answers` |
 | Steered requests, no-answer-needed reasons, pre-recording (legacy) runs | `workflow_run_answer_resolutions` |
@@ -53,6 +54,7 @@ is a zero-based index into the saved `workflow_versions.definition` JSON's `step
 Join definitions using both `workflow_id` and `version`, not the latest workflow version.
 Postgres booleans are real booleans; JSON columns are `jsonb` (`->>` extracts text).
 
+{{owner_input}}
 ## Propose a workflow change
 
 Call `propose_mutation_help` for the schema and a full workflow example. Read the current

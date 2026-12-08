@@ -15,7 +15,7 @@ func proposalMCPTools() []mcpTool {
 		{"comment_proposal", "Post an answer or comment in a proposal discussion. Include questionId to complete a dispatched answer job idempotently. Read workflow_proposal_comments and workflow_proposal_question_status with query first. Does not approve or change workflows.", map[string]any{"type": "object", "additionalProperties": false, "required": []string{"id", "text"}, "properties": map[string]any{"id": map[string]any{"type": "string"}, "text": map[string]any{"type": "string", "minLength": 1, "maxLength": 20000}, "questionId": map[string]any{"type": "integer", "minimum": 1, "description": "Optional dispatched reviewer question id; links one answer and completes its job"}}}, map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}, nil},
 		{"propose_mutation", "Propose creating, replacing or deleting a workflow, or starting a workflow run after approval. No workflow edits or runs until a browser-session review approves it. Returns id and approvalURL. Call propose_mutation_help first.", schema, map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}, mcpUIToolMeta()},
 		{"withdraw_mutation", "Withdraw this MCP token's pending proposal with a required reason; cannot withdraw another token's or host's proposal.", map[string]any{"type": "object", "additionalProperties": false, "required": []string{"id", "reason"}, "properties": map[string]any{"id": map[string]any{"type": "string"}, "reason": map[string]any{"type": "string", "minLength": 1, "maxLength": 2000}}}, map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}, nil},
-		{"propose_mutation_help", "Workflow mutation schema, full example, review/undo rules and SQL discovery guidance.", map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{}}, map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}, nil},
+		{"propose_mutation_help", "Workflow mutation schema, full example, review/undo rules, SQL discovery guidance and the queries and links for what needs owner input.", map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{}}, map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}, nil},
 	}
 }
 
@@ -71,7 +71,7 @@ func (a *app) mcpProposalCall(w http.ResponseWriter, r *http.Request, id json.Ra
 		if len(rows.Rows) > 0 {
 			example.Host = rows.Rows[0][0].(string)
 		}
-		result = map[string]any{"description": proposalHelp, "schema": proposalSchema, "example": map[string]any{"operation": "create", "summary": "Add a task workflow", "workflow": map[string]any{"name": "Task workflow", "description": "", "definition": example}}}
+		result = map[string]any{"description": proposalHelp, "ownerInput": ownerInputGuide(requestOrigin(a.cfg, r)), "schema": proposalSchema, "example": map[string]any{"operation": "create", "summary": "Add a task workflow", "workflow": map[string]any{"name": "Task workflow", "description": "", "definition": example}}}
 	case "propose_mutation":
 		var req workflow.ProposalRequest
 		if err := parse(&req); err != nil {
