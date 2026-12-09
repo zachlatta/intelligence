@@ -5,7 +5,7 @@
     "title": "Approve or reject proposals inline inside T3 Code",
     "summary": "The inline MCP Apps review card (ui://intelligence/review) now frames Intelligence's own approval panel when PUBLIC_URL is configured. Sign in once inside the embedded panel (stored in a Partitioned, SameSite=None cookie scoped to /embed/) to approve or reject workflow proposals directly inside T3 Code, with an immediate live status update and no MCP token approval path. Hosts without PUBLIC_URL or third-party cookies fall back to Open in Intelligence.",
     "media": "mcp-apps-inline-approval.gif",
-    "mediaAlt": "An MCP Apps chat host with throwaway data showing a run proposal card for Reports app task: first the embedded Intelligence sign-in form, then Approve and Reject buttons signed in as someone, then Approved · run starting with an Open run button after clicking Approve inline."
+    "mediaAlt": "An MCP Apps chat host with throwaway data showing a run proposal card for Reports app task: first the embedded Intelligence sign-in form, then the trusted Intelligence approval panel showing the workflow, summary, task brief and Approve/Reject buttons, then the two-step Confirm approving confirmation naming the proposal, then Approved · run starting with an Open run button."
   },
   {
     "id": "model-group-suggestions-for-any-agent",

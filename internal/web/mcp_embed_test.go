@@ -190,15 +190,58 @@ func TestMCPEmbedApprovalSecurityBoundaryAndFlow(t *testing.T) {
 		t.Errorf("embed cookie accepted on /api/sql: %d %s", r.Code, r.Body)
 	}
 
-	// 7. Signed-in GET /embed/workflow-proposals/{id} renders approve/reject controls with per-proposal CSRF.
+	// 7. Signed-in GET /embed/workflow-proposals/{id} renders the proposal's substance,
+	// two-step approve confirmation naming the proposal, and per-proposal CSRF.
 	page1 := call(t, withEmbedCookie, "GET", "/embed/workflow-proposals/"+propApprove+"?theme=dark", "", nil)
-	if page1.Code != http.StatusOK || !strings.Contains(page1.Body.String(), `data-state="signed-in"`) || !strings.Contains(page1.Body.String(), `data-theme="dark"`) {
-		t.Fatalf("signed-in embed page = %d %s", page1.Code, page1.Body)
+	body1 := page1.Body.String()
+	if page1.Code != http.StatusOK || !strings.Contains(body1, `data-state="signed-in"`) || !strings.Contains(body1, `data-theme="dark"`) {
+		t.Fatalf("signed-in embed page = %d %s", page1.Code, body1)
 	}
-	csrf1 := embedCSRFRe.FindStringSubmatch(page1.Body.String())[1]
-	logoutCSRF := embedLogoutCSRFRe.FindStringSubmatch(page1.Body.String())[1]
+	for _, want := range []string{
+		"Run proposal",
+		"First task",
+		"Ship First task",
+		`data-action="toggle-approve"`,
+		`data-action="confirm-approve"`,
+		"Confirm approving",
+	} {
+		if !strings.Contains(body1, want) {
+			t.Errorf("signed-in run embed page missing %q", want)
+		}
+	}
+	csrf1 := embedCSRFRe.FindStringSubmatch(body1)[1]
+	logoutCSRF := embedLogoutCSRFRe.FindStringSubmatch(body1)[1]
 	if csrf1 == "" || logoutCSRF == "" || csrf1 == logoutCSRF {
 		t.Fatalf("unexpected CSRF tokens: proposal=%q logout=%q", csrf1, logoutCSRF)
+	}
+
+	// An edit proposal renders what changes inside the trusted embed page too.
+	updatedDef := workflow.Starting
+	updatedDef.Host = "host-1"
+	updatedDef.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	updatedDef.Steps = append([]workflow.Step(nil), workflow.Starting.Steps...)
+	updatedDef.Steps[0].Title = "Build and verify"
+	editGot := mcpOK(t, h, mcpToken, "propose_mutation", map[string]any{
+		"operation":   "update",
+		"workflowId":  wf,
+		"baseVersion": 1,
+		"summary":     "Rename first step",
+		"workflow": map[string]any{
+			"name":        "Fixed workflow renamed",
+			"description": "Updated description",
+			"definition":  updatedDef,
+		},
+	})
+	var editProp struct{ ID string }
+	if err := json.Unmarshal([]byte(editGot), &editProp); err != nil || editProp.ID == "" {
+		t.Fatalf("edit propose: %s %v", editGot, err)
+	}
+	editPage := call(t, withEmbedCookie, "GET", "/embed/workflow-proposals/"+editProp.ID, "", nil)
+	editBody := editPage.Body.String()
+	for _, want := range []string{"Workflow change proposal", "Fixed workflow renamed", "Rename first step", "Workflow name", "Description"} {
+		if !strings.Contains(editBody, want) {
+			t.Errorf("signed-in update embed page missing %q", want)
+		}
 	}
 
 	page2 := call(t, withEmbedCookie, "GET", "/embed/workflow-proposals/"+propReject, "", nil)

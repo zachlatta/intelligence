@@ -347,7 +347,7 @@ ORDER BY created_at DESC, id LIMIT 1`;
         return;
       case "intelligence:embed-height":
         if (embedFrame && typeof raw.height === "number" && Number.isFinite(raw.height) && raw.height > 0) {
-          embedFrame.style.height = Math.min(800, Math.max(40, Math.ceil(raw.height))) + "px";
+          embedFrame.style.height = Math.min(1200, Math.max(40, Math.ceil(raw.height))) + "px";
           reportSize();
         }
         return;

@@ -139,6 +139,16 @@ type embedProposalPageData struct {
 	Username          string
 	ProposalID        string
 	Operation         string
+	OperationLabel    string
+	WorkflowName      string
+	Summary           string
+	SummaryBrief      string
+	Host              string
+	Repo              string
+	InputPreview      string
+	InputTruncated    bool
+	ChangeLabels      []string
+	CreateDetails     string
 	Status            string
 	StartedRunID      string
 	Pending           bool
@@ -146,6 +156,51 @@ type embedProposalPageData struct {
 	SecretSlots       []workflow.SecretRequest
 	CSRF              string
 	LogoutCSRF        string
+}
+
+func embedOperationLabel(op string) string {
+	switch op {
+	case "run":
+		return "Run proposal"
+	case "create":
+		return "New workflow proposal"
+	case "update":
+		return "Workflow change proposal"
+	case "delete":
+		return "Workflow deletion proposal"
+	default:
+		return "Proposal"
+	}
+}
+
+func truncateLines(s string, maxLines, maxChars int) (string, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", false
+	}
+	truncated := false
+	lines := strings.Split(s, "\n")
+	if len(lines) > maxLines {
+		lines = lines[:maxLines]
+		truncated = true
+	}
+	out := strings.Join(lines, "\n")
+	if len(out) > maxChars {
+		out = strings.TrimSpace(out[:maxChars])
+		truncated = true
+	}
+	return out, truncated
+}
+
+func summaryBrief(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = strings.TrimSpace(s[:i])
+	}
+	if len(s) > 120 {
+		return strings.TrimSpace(s[:120]) + "…"
+	}
+	return s
 }
 
 func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
@@ -178,10 +233,20 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		data.Username = v.acct.Username
 		data.LogoutCSRF = embedCSRFToken(tok, "session:logout")
-		var slotsJSON []byte
-		qErr := v.pool.QueryRow(r.Context(), `SELECT operation, effective_status, coalesce(started_run_id::text, ''), secret_slots
-			FROM workflow_proposal_status WHERE id = $1`, id).
-			Scan(&data.Operation, &data.Status, &data.StartedRunID, &slotsJSON)
+		var (
+			inputText                           string
+			beforeJSON, proposedJSON, slotsJSON []byte
+		)
+		qErr := v.pool.QueryRow(r.Context(), `SELECT p.operation, p.effective_status, coalesce(p.started_run_id::text, ''),
+				p.summary, p.input, p.host, p.repo,
+				coalesce(p.proposed_state->>'name', p.before_state->>'name', w.name, ''),
+				p.before_state, p.proposed_state, p.secret_slots
+			FROM workflow_proposal_status p
+			LEFT JOIN workflows w ON w.id = p.workflow_id
+			WHERE p.id = $1`, id).
+			Scan(&data.Operation, &data.Status, &data.StartedRunID,
+				&data.Summary, &inputText, &data.Host, &data.Repo,
+				&data.WorkflowName, &beforeJSON, &proposedJSON, &slotsJSON)
 		switch {
 		case errors.Is(qErr, pgx.ErrNoRows):
 			data.State = "not-found"
@@ -190,11 +255,55 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 			return
 		default:
 			data.State = "signed-in"
+			data.OperationLabel = embedOperationLabel(data.Operation)
+			data.SummaryBrief = summaryBrief(data.Summary)
 			data.Pending = data.Status == "pending"
 			data.SecretsConfigured = a.cfg.SecretBox != nil
 			data.CSRF = embedCSRFToken(tok, "proposal:"+id)
 			if len(slotsJSON) > 0 {
 				_ = json.Unmarshal(slotsJSON, &data.SecretSlots)
+			}
+			var beforeState, proposedState *workflow.WorkflowState
+			if len(beforeJSON) > 0 {
+				var s workflow.WorkflowState
+				if json.Unmarshal(beforeJSON, &s) == nil {
+					beforeState = &s
+				}
+			}
+			if len(proposedJSON) > 0 {
+				var s workflow.WorkflowState
+				if json.Unmarshal(proposedJSON, &s) == nil {
+					proposedState = &s
+				}
+			}
+			switch data.Operation {
+			case "run":
+				if data.Host == "" && beforeState != nil {
+					data.Host = beforeState.Definition.Host
+				}
+				data.InputPreview, data.InputTruncated = truncateLines(inputText, 10, 800)
+			case "update":
+				for _, ch := range proposalChanges(beforeState, proposedState) {
+					data.ChangeLabels = append(data.ChangeLabels, ch.Label)
+				}
+			case "create":
+				if proposedState != nil {
+					var parts []string
+					if proposedState.Definition.Host != "" {
+						parts = append(parts, "Host: "+proposedState.Definition.Host)
+					}
+					if proposedState.Definition.Trigger != "" {
+						parts = append(parts, "Trigger: "+proposedState.Definition.Trigger)
+					}
+					if len(proposedState.Definition.Steps) > 0 {
+						titles := make([]string, 0, len(proposedState.Definition.Steps))
+						for _, st := range proposedState.Definition.Steps {
+							titles = append(titles, st.Title)
+						}
+						parts = append(parts, "Steps: "+strings.Join(titles, " → "))
+					}
+					data.CreateDetails = strings.Join(parts, " · ")
+				}
 			}
 		}
 	}

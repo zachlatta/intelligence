@@ -396,7 +396,7 @@ function onEmbedMessage(raw: unknown): void {
       return;
     case "intelligence:embed-height":
       if (embedFrame && typeof raw.height === "number" && Number.isFinite(raw.height) && raw.height > 0) {
-        embedFrame.style.height = Math.min(800, Math.max(40, Math.ceil(raw.height))) + "px";
+        embedFrame.style.height = Math.min(1200, Math.max(40, Math.ceil(raw.height))) + "px";
         reportSize();
       }
       return;

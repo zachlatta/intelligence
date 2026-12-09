@@ -118,11 +118,30 @@
         }
       });
     }
+    const approveBox = document.getElementById("approve-box");
+    const toggleApprove = document.querySelector('[data-action="toggle-approve"]');
+    const cancelApprove = document.querySelector('[data-action="cancel-approve"]');
     const rejectBox = document.getElementById("reject-box");
     const toggleReject = document.querySelector('[data-action="toggle-reject"]');
     const cancelReject = document.querySelector('[data-action="cancel-reject"]');
+    if (toggleApprove && approveBox) {
+      toggleApprove.addEventListener("click", () => {
+        if (rejectBox)
+          rejectBox.classList.remove("open");
+        approveBox.classList.toggle("open");
+        reportHeight();
+      });
+    }
+    if (cancelApprove && approveBox) {
+      cancelApprove.addEventListener("click", () => {
+        approveBox.classList.remove("open");
+        reportHeight();
+      });
+    }
     if (toggleReject && rejectBox) {
       toggleReject.addEventListener("click", () => {
+        if (approveBox)
+          approveBox.classList.remove("open");
         rejectBox.classList.toggle("open");
         reportHeight();
       });
@@ -174,9 +193,9 @@
         setButtonsDisabled(false);
       }
     }
-    const approveBtn = document.querySelector('[data-action="approve"]');
-    if (approveBtn) {
-      approveBtn.addEventListener("click", () => {
+    const confirmApproveBtn = document.querySelector('[data-action="confirm-approve"]');
+    if (confirmApproveBtn) {
+      confirmApproveBtn.addEventListener("click", () => {
         decide("approve");
       });
     }

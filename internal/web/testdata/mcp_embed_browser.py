@@ -158,11 +158,28 @@ with sync_playwright() as p:
     inner.get_by_role("button", name="Sign in").click()
     inner.get_by_role("button", name="Approve").wait_for(timeout=10000)
     outer.get_by_text("Intelligence’s own browser session").wait_for(timeout=5000)
+
+    # Trusted embed page must render the proposal's own substance (workflow, summary, input).
+    inner.get_by_text("Reports app task").first.wait_for(timeout=5000)
+    inner.get_by_text("Ship the release notes for 4.2").first.wait_for(timeout=5000)
+    inner.get_by_text("Write the 4.2 release notes").first.wait_for(timeout=5000)
     page.wait_for_timeout(250)
     page.screenshot(path=os.path.join(out_dir, "embed-ready.png"), full_page=True)
 
-    # Approve directly inside the embedded frame and watch the outer card turn Approved.
+    # First click on Approve opens the confirmation naming the proposal; it must NOT approve yet.
     inner.get_by_role("button", name="Approve").click()
+    inner.get_by_role("button", name="Confirm approve").wait_for(timeout=5000)
+    inner.get_by_text("Confirm approving").wait_for(timeout=5000)
+    page.wait_for_timeout(300)
+    still_pending = mcp("tools/call", {"name": "query", "arguments": {"query": f"SELECT status FROM workflow_proposals WHERE id='{proposal_id}'"}})
+    check(still_pending["structuredContent"]["rows"] == [["pending"]], f"single click approved: {still_pending}")
+    # Verify the embed frame auto-sized to show the taller content + confirm box without clipping.
+    clipped = inner.locator("html").evaluate("el => el.scrollHeight > el.clientHeight + 2")
+    check(not clipped, "embed frame clipped after opening approve confirmation")
+    page.screenshot(path=os.path.join(out_dir, "embed-confirm.png"), full_page=True)
+
+    # Second click (Confirm approve) approves inline and updates the outer card to Approved.
+    inner.get_by_role("button", name="Confirm approve").click()
     outer.get_by_text("Approved").first.wait_for(timeout=10000)
     outer.get_by_role("button", name="Open run").wait_for(timeout=10000)
     page.wait_for_timeout(250)

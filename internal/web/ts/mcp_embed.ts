@@ -136,11 +136,28 @@ function init(): void {
     });
   }
 
+  const approveBox = document.getElementById("approve-box");
+  const toggleApprove = document.querySelector<HTMLButtonElement>('[data-action="toggle-approve"]');
+  const cancelApprove = document.querySelector<HTMLButtonElement>('[data-action="cancel-approve"]');
   const rejectBox = document.getElementById("reject-box");
   const toggleReject = document.querySelector<HTMLButtonElement>('[data-action="toggle-reject"]');
   const cancelReject = document.querySelector<HTMLButtonElement>('[data-action="cancel-reject"]');
+  if (toggleApprove && approveBox) {
+    toggleApprove.addEventListener("click", () => {
+      if (rejectBox) rejectBox.classList.remove("open");
+      approveBox.classList.toggle("open");
+      reportHeight();
+    });
+  }
+  if (cancelApprove && approveBox) {
+    cancelApprove.addEventListener("click", () => {
+      approveBox.classList.remove("open");
+      reportHeight();
+    });
+  }
   if (toggleReject && rejectBox) {
     toggleReject.addEventListener("click", () => {
+      if (approveBox) approveBox.classList.remove("open");
       rejectBox.classList.toggle("open");
       reportHeight();
     });
@@ -192,9 +209,9 @@ function init(): void {
     }
   }
 
-  const approveBtn = document.querySelector<HTMLButtonElement>('[data-action="approve"]');
-  if (approveBtn) {
-    approveBtn.addEventListener("click", () => {
+  const confirmApproveBtn = document.querySelector<HTMLButtonElement>('[data-action="confirm-approve"]');
+  if (confirmApproveBtn) {
+    confirmApproveBtn.addEventListener("click", () => {
       void decide("approve");
     });
   }

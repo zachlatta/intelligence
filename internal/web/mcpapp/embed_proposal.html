@@ -37,6 +37,22 @@ body { font: 13px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans
 .status-bad { margin: 0; font-size: 12px; font-weight: 600; color: var(--i-bad); }
 .error { margin: 0; font-size: 12px; color: var(--i-bad); overflow-wrap: anywhere; }
 .error:empty { display: none; }
+.substance {
+  background: var(--i-surface); border-radius: calc(var(--i-radius) - 1px);
+  padding: 8px 10px; display: flex; flex-direction: column; gap: 5px;
+}
+.substance-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.substance-op { font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--i-muted); }
+.substance-wf { font-size: 13px; font-weight: 600; margin: 0; overflow-wrap: anywhere; }
+.substance-meta { font-size: 11px; color: var(--i-muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin: 0; overflow-wrap: anywhere; }
+.substance-summary { margin: 0; font-size: 12px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.substance-pre {
+  margin: 0; padding: 6px 8px; background: var(--i-input); border: 1px solid var(--i-border);
+  border-radius: calc(var(--i-radius) - 2px); font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere;
+  max-height: 150px; overflow: auto;
+}
+.changes { margin: 0; padding-left: 16px; font-size: 12px; }
 .field { display: flex; flex-direction: column; gap: 3px; flex: 1 1 140px; min-width: 0; }
 .field label { font-size: 11px; font-weight: 600; color: var(--i-muted); }
 input, textarea {
@@ -46,8 +62,12 @@ input, textarea {
 textarea { resize: vertical; min-height: 52px; }
 .slots { display: flex; flex-direction: column; gap: 6px; padding-top: 2px; }
 .slot-purpose { font-size: 11px; color: var(--i-muted); margin: 0; }
-.reject-box { display: none; flex-direction: column; gap: 6px; }
-.reject-box.open { display: flex; }
+.confirm-box {
+  display: none; flex-direction: column; gap: 6px;
+  border-top: 1px solid var(--i-border); padding-top: 8px;
+}
+.confirm-box.open { display: flex; }
+.confirm-note { margin: 0; font-size: 12px; overflow-wrap: anywhere; }
 button {
   font: inherit; font-weight: 600; cursor: pointer; border-radius: var(--i-radius);
   padding: 6px 12px; border: 1px solid var(--i-border); background: transparent; color: var(--i-fg);
@@ -92,6 +112,24 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
     <p class="muted">Signed in as <strong>{{.Username}}</strong> · {{if eq .Operation "run"}}Approving starts one run.{{else}}Approving applies this workflow change.{{end}}</p>
     <button type="button" class="link" data-action="signout">Sign out</button>
   </div>
+  <section class="substance" aria-label="Proposal details">
+    <div class="substance-head">
+      <span class="substance-op">{{.OperationLabel}}</span>
+      {{if .Host}}<span class="substance-meta">{{.Host}}{{if .Repo}} · {{.Repo}}{{end}}</span>{{end}}
+    </div>
+    {{if .WorkflowName}}<p class="substance-wf">{{.WorkflowName}}</p>{{end}}
+    {{if .Summary}}<p class="substance-summary">{{.Summary}}</p>{{end}}
+    {{if .InputPreview}}
+    <pre class="substance-pre">{{.InputPreview}}{{if .InputTruncated}}
+…{{end}}</pre>
+    {{end}}
+    {{if .ChangeLabels}}
+    <ul class="changes">
+      {{range .ChangeLabels}}<li>{{.}}</li>{{end}}
+    </ul>
+    {{end}}
+    {{if .CreateDetails}}<p class="substance-meta">{{.CreateDetails}}</p>{{end}}
+  </section>
   {{if .SecretSlots}}
   <div class="slots">
     {{if not .SecretsConfigured}}
@@ -112,10 +150,17 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
   </div>
   {{end}}
   <div class="actions">
-    <button type="button" class="primary" data-action="approve">Approve</button>
+    <button type="button" class="primary" data-action="toggle-approve">Approve</button>
     <button type="button" class="danger" data-action="toggle-reject">Reject</button>
   </div>
-  <div id="reject-box" class="reject-box">
+  <div id="approve-box" class="confirm-box">
+    <p class="confirm-note">Confirm approving <strong>{{.OperationLabel}}</strong>{{if .WorkflowName}} for <strong>{{.WorkflowName}}</strong>{{end}}{{if .SummaryBrief}}: “{{.SummaryBrief}}”{{end}}</p>
+    <div class="actions">
+      <button type="button" class="primary" data-action="confirm-approve">Confirm approve</button>
+      <button type="button" data-action="cancel-approve">Cancel</button>
+    </div>
+  </div>
+  <div id="reject-box" class="confirm-box">
     <div class="field">
       <label for="reject-reason">Reason (optional)</label>
       <input id="reject-reason" type="text" placeholder="Why are you rejecting this?">
@@ -129,7 +174,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
 {{else}}
   <div class="row">
     <p class="{{if eq .Status "applied"}}status-ok{{else if eq .Status "rejected"}}status-bad{{else}}muted{{end}}">
-      {{if eq .Status "applied"}}{{if .StartedRunID}}Approved · run started{{else}}Approved{{end}}{{else if eq .Status "rejected"}}Rejected{{else if eq .Status "withdrawn"}}Withdrawn{{else if eq .Status "expired"}}Expired{{else if eq .Status "stale"}}Stale: workflow changed{{else if eq .Status "undone"}}Undone{{else}}{{.Status}}{{end}}
+      {{if eq .Status "applied"}}{{if .StartedRunID}}Approved · run started{{else}}Approved{{end}}{{else if eq .Status "rejected"}}Rejected{{else if eq .Status "withdrawn"}}Withdrawn{{else if eq .Status "expired"}}Expired{{else if eq .Status "stale"}}Stale: workflow changed{{else if eq .Status "undone"}}Undone{{else}}{{.Status}}{{end}}{{if .WorkflowName}} — {{.WorkflowName}}{{end}}
     </p>
     <button type="button" class="link" data-action="signout">Sign out</button>
   </div>
