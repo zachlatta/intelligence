@@ -43,6 +43,12 @@ func workflowMCPTools() []mcpTool {
 				"recommend": map[string]any{"type": "string", "enum": []string{"approve", "deny", "send_back", "answer"}, "description": "Pending proposal: approve or deny. Waiting ask: approve, send_back, answer or deny"},
 				"note":      str("Why, for the human", 2000),
 			}}, write, mcpUIToolMeta()},
+		{"suggest_model", "Pick a model from one of this account's model groups for an agent to launch, outside any workflow run (a run's agents use intelligence workflow suggest --run instead). The group is its token (such as frontier_models_model, with or without {{ }}), name or id: read model_groups with query. Returns the provider, model, thinking, login, host and launch flags (--provider ... --mode ...), or eligible=false with why nothing qualifies. Each suggestion is recorded in workflow_model_suggestions and briefly holds back its quota pool, like a run's, so ask once per agent you launch. It never launches an agent or switches a host's login.",
+			map[string]any{"type": "object", "additionalProperties": false, "required": []string{"group"}, "properties": map[string]any{
+				"group":   str("Model group token, name or id", 200),
+				"host":    str("Optional: rank this host's candidates (one of the account's hosts); empty picks the best on any host", 100),
+				"exclude": map[string]any{"type": "array", "maxItems": 50, "items": map[string]any{"type": "string", "maxLength": 200}, "description": "Optional provider/model routes to skip, such as claude/claude-opus-5-5"},
+			}}, write, nil},
 	}
 }
 
@@ -67,6 +73,13 @@ func (a *app) mcpWorkflowCall(w http.ResponseWriter, r *http.Request, id json.Ra
 		var runID string
 		runID, err = a.mcpWorkflowInput(r.Context(), acct, tokenID, req.RunID, req.Text)
 		result = map[string]string{"runId": runID, "status": "sent"}
+	case "suggest_model":
+		var req workflow.ModelRequest
+		if err := decodeMCP(dec, &req); err != nil {
+			mcpError(w, id, -32602, err.Error())
+			return
+		}
+		result, err = a.wf.SuggestGroupModel(r.Context(), acct.ID, "mcp:"+tokenID, req)
 	case "workflow_prefill":
 		var req workflow.PrefillRequest
 		if err := decodeMCP(dec, &req); err != nil {

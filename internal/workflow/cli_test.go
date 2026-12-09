@@ -106,6 +106,39 @@ func TestCLISuggestDoesNotAdvanceRun(t *testing.T) {
 	}
 }
 
+// Without --run, suggest asks a model group for a model outside any run.
+func TestCLISuggestWithoutARun(t *testing.T) {
+	t.Parallel()
+	var got struct {
+		Path, Auth string
+		Body       ModelRequest
+	}
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got.Path, got.Auth = r.URL.Path, r.Header.Get("Authorization")
+		json.NewDecoder(r.Body).Decode(&got.Body)
+		json.NewEncoder(w).Encode(ModelChoice{Eligible: true, Message: "claude/opus on host-1"})
+	}))
+	defer s.Close()
+	code, out, errOut := runCLI(t, boxHome(t, s.URL), "", "suggest", "{{frontier_models_model}}", "--exclude", "codex/sol,claude/haiku", "--host", "host-2")
+	if code != 0 || !strings.Contains(out, "claude/opus on host-1") {
+		t.Fatalf("suggest: %d %s %s", code, out, errOut)
+	}
+	if got.Path != "/api/model-suggestions" || got.Auth == "" || got.Body.Group != "{{frontier_models_model}}" || got.Body.Host != "host-2" ||
+		strings.Join(got.Body.Exclude, " ") != "codex/sol claude/haiku" {
+		t.Fatalf("request: %+v", got)
+	}
+	code, out, errOut = runCLI(t, boxHome(t, s.URL), "", "suggest", "Frontier Models", "--json")
+	var c ModelChoice
+	if code != 0 || json.Unmarshal([]byte(out), &c) != nil || !c.Eligible || got.Body.Group != "Frontier Models" || got.Body.Host != "" {
+		t.Fatalf("json: %d %q %s %+v", code, out, errOut, got)
+	}
+	for _, args := range [][]string{{"suggest"}, {"suggest", "a", "b"}, {"suggest", "--run", "run-1", "x", "--host", "h"}, {"suggest", "--run", "run-1", "x", "--json"}, {"next", "--run", "run-1", "--host", "h"}} {
+		if code, _, _ := runCLI(t, boxHome(t, s.URL), "", args...); code != 2 {
+			t.Errorf("%v: exit %d, want a usage error", args, code)
+		}
+	}
+}
+
 // fakeServer answers moves with what it was sent, and records each request.
 func fakeServer(t *testing.T, code int) (*httptest.Server, *[]*http.Request, *[]Move) {
 	t.Helper()

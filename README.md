@@ -1624,6 +1624,9 @@ reads "Additional input from MCP token", and the orchestrator is told it came fr
 It is refused while the run waits on the human (an ask or sign-off), on a step with
 `requireHumanSignoff`, and on a finished run, and MCP clients may send at most 5 inputs to one
 run per hour (`workflow.MaxMCPInputsPerRun`, all tokens together; human input does not count).
+`suggest_model` (`group`, a model group's token, name or id, plus optional `host` and `exclude`)
+picks a model for an agent to launch outside any run and returns its launch settings (Model groups,
+below); it is recorded with `requested_by` `mcp:<token id>`.
 `workflow_prefill` (`target`, plus optional `summary`, `input`, `repo`, `host`, `recommend` and
 `note`) records a suggestion in `workflow_prefill_entries` with `created_by` `mcp:<token id>`
 (`internal/workflow/prefill.go`). The proposal review page shows the newest active prefill with its
@@ -3008,6 +3011,26 @@ Group writes use `POST /api/model-groups`, `PUT /api/model-groups/{id}` (with `r
 `POST /api/workflow-runs/{id}/suggestions`, JSON `{"token", "exclude": []}`. Read groups, members,
 rankings and history through SQL (`model_groups`, `model_group_members`, `model_group_candidates`,
 `workflow_model_suggestions`). Detailed audit data stays in SQL; the run page shows a short summary.
+
+**Suggestions outside a run.** Any agent can ask a group for a model to launch, without a run:
+
+- CLI, with the host's key: `intelligence workflow suggest frontier_models_model` (no `--run`).
+  The group is its token (with or without `{{ }}`), its name (ignoring case) or its id. It ranks
+  this host's candidates unless `--host <host>` names another of the account's hosts;
+  `--exclude provider/model,...` skips routes and `--json` prints the whole choice.
+- API: `POST /api/model-suggestions`, JSON `{"group", "host"?, "exclude"?: []}`, with a host key
+  (the host defaults to the caller's) or a signed-in browser session (no host: the best candidate on
+  any of the account's hosts). 200 `{"suggestionId", "groupId", "group", "token", "eligible", "host",
+  "provider", "model", "label", "thinking", "login", "launch", "message"}`, where `launch` is the
+  agent's flags (`--provider claude/opus --mode bypassPermissions --thinking medium`). When nothing
+  is eligible the answer is still 200, with `eligible: false` and a `message` naming up to three
+  candidates' reasons; an unknown group or host is 400.
+- MCP: the `suggest_model` tool, with the same `group`, `host` and `exclude` arguments.
+
+Each is recorded in `workflow_model_suggestions` with no `run_id` or `step`, the ranked `host` and
+`requested_by` (`host:<name>`, `session` or `mcp:<token id>`; a run's own are `run`), and holds
+back its quota pool exactly like a run's suggestion, so ask once per agent launched. It writes no
+run event, opens no model-quota wait and never queues a login switch.
 
 When no member of a requested model group is eligible, the run enters a model-quota wait state
 (`workflow_model_waits`, `activity_waiting_on = 'model quota'`) instead of asking the account owner

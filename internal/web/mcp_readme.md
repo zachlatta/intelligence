@@ -3,7 +3,9 @@
 Read app state with `query`. There are no separate list-agents, list-runs, read-run or
 read-transcript tools. MCP credentials can create, withdraw and comment on workflow proposals,
 send rate-limited guidance to a running workflow run (`workflow_input`) and prefill suggestions
-for the human (`workflow_prefill`), but cannot apply changes. Workflow edits, run starts, sign-offs
+for the human (`workflow_prefill`), and pick a model from a model group for an agent to launch
+(`suggest_model`, with the group's token such as `frontier_models_model`, its name or its id; read
+`model_groups` for them), but cannot apply changes. Workflow edits, run starts, sign-offs
 and answers to a run's asks require a human in an authenticated browser, through the existing JSON
 `/api/` routes.
 

@@ -4,7 +4,9 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"strings"
 
+	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -45,6 +47,39 @@ func (a *app) deleteModelGroup(v viewer) http.HandlerFunc {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}
+}
+
+// suggestGroupModel answers POST /api/model-suggestions: a model from a group for an agent outside
+// any run. A host key asks for its own host unless it names another of its account's; a signed-in
+// browser may name a host or leave the choice of host to the ranking.
+func (a *app) suggestGroupModel(w http.ResponseWriter, r *http.Request) {
+	if _, ok := bearerOf(r); !ok {
+		a.write(func(v viewer) http.HandlerFunc {
+			return func(w http.ResponseWriter, r *http.Request) { a.writeGroupSuggestion(w, r, v.acct.ID, "", "session") }
+		})(w, r)
+		return
+	}
+	a.hostWrite(func(acct accounts.Account, host string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			a.writeGroupSuggestion(w, r, acct.ID, host, "host:"+host)
+		}
+	})(w, r)
+}
+
+func (a *app) writeGroupSuggestion(w http.ResponseWriter, r *http.Request, account int64, defaultHost, requestedBy string) {
+	var req workflow.ModelRequest
+	if !decodeWorkflowJSON(w, r, &req) {
+		return
+	}
+	if strings.TrimSpace(req.Host) == "" {
+		req.Host = defaultHost
+	}
+	choice, err := a.wf.SuggestGroupModel(r.Context(), account, requestedBy, req)
+	if err != nil {
+		workflowResult(w, "", err)
+		return
+	}
+	writeJSON(w, choice)
 }
 
 func (a *app) suggestModel(w http.ResponseWriter, r *http.Request) {

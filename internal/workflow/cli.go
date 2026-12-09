@@ -56,6 +56,10 @@ The agents of a workflow run move it with these, on the run's host:
   done      --run <id> [--summary <text>]  finish the run now
   fail      --run <id> --why <text>
   suggest   --run <id> <group_token> [--exclude <provider/model>]  record a fresh suggestion without moving
+  suggest   <group> [--host <host>] [--exclude <provider/model,...>] [--json]
+                                       outside a run: a model from a model group (its token, such as
+                                       frontier_models_model, its name or its id) for an agent to launch, with its
+                                       launch settings; ranks this host's candidates unless --host names another
   claim     --run <id> <link or name>      claim a deliverable before building; refused, naming the run, when a live run holds it
   base-check --run <id>                  before a gate's full test run, in the run's worktree: fetches origin and checks whether
                                        the branch conflicts with its base branch, lacks a rename of paths it changes, or is far
@@ -79,7 +83,10 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 	var body []byte
 	var path string
 	var err error
-	if len(args) > 0 && args[0] == "answer" {
+	rawOut := false
+	if len(args) > 0 && args[0] == "suggest" && !hasRunFlag(args[1:]) {
+		path, body, rawOut, err = parseGroupSuggestCLI(args[1:])
+	} else if len(args) > 0 && args[0] == "answer" {
 		path, body, err = parseAnswerCLI(args[1:])
 	} else if len(args) > 0 && args[0] == "answer-proposal" {
 		path, body, err = parseAnswerProposalCLI(args[1:], stdin)
@@ -150,8 +157,52 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 		fmt.Fprintf(stderr, "%s (%s)\n", out.Message, resp.Status)
 		return 1
 	}
+	if rawOut {
+		fmt.Fprintln(stdout, strings.TrimSpace(string(b)))
+		return 0
+	}
 	fmt.Fprintln(stdout, out.Message)
 	return 0
+}
+
+// hasRunFlag reports whether args name a run with --run (or -run).
+func hasRunFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		name, _, _ := strings.Cut(strings.TrimLeft(a, "-"), "=")
+		if strings.HasPrefix(a, "-") && name == "run" {
+			return true
+		}
+	}
+	return false
+}
+
+// parseGroupSuggestCLI reads `suggest <group> [--host <host>] [--exclude <routes>] [--json]`: a
+// model from a group for an agent outside any run.
+func parseGroupSuggestCLI(args []string) (string, []byte, bool, error) {
+	fs := flag.NewFlagSet("intelligence workflow suggest", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	host := fs.String("host", "", "rank this host's candidates (default: this host)")
+	exclude := fs.String("exclude", "", "comma-separated provider/model routes to skip")
+	asJSON := fs.Bool("json", false, "print the whole choice as JSON")
+	var pos []string
+	for rest := args; ; {
+		if err := fs.Parse(rest); err != nil {
+			return "", nil, false, err
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		pos = append(pos, fs.Arg(0))
+		rest = fs.Args()[1:]
+	}
+	if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" {
+		return "", nil, false, errors.New("suggest needs one model group: its token (frontier_models_model), name or id; add --run <id> inside a run")
+	}
+	body, _ := json.Marshal(ModelRequest{Group: pos[0], Host: *host, Exclude: strings.FieldsFunc(*exclude, func(r rune) bool { return r == ',' })})
+	return "/api/model-suggestions", body, *asJSON, nil
 }
 
 func parseAnswerProposalCLI(args []string, stdin io.Reader) (string, []byte, error) {

@@ -484,6 +484,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("PUT /api/model-groups/{id}", a.write(a.saveModelGroup))
 	mux.HandleFunc("DELETE /api/model-groups/{id}", a.write(a.deleteModelGroup))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/suggestions", a.suggestModel)
+	mux.HandleFunc("POST /api/model-suggestions", a.suggestGroupModel)
 	mux.HandleFunc("GET /model-groups.js", modelGroupsScript)
 	mux.HandleFunc("PUT /api/workflows/{id}", a.write(a.updateWorkflow))
 	mux.HandleFunc("PUT /api/workflows/{id}/default", a.write(a.setDefaultWorkflow))

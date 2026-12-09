@@ -302,36 +302,13 @@ func (e *Engine) suggestModel(ctx context.Context, tx pgx.Tx, r run, step int, t
 	} else if err != nil {
 		return modelSuggestion{}, err
 	}
-	rows, err := tx.Query(ctx, `SELECT to_jsonb(c) || jsonb_build_object(
-        'model_label',coalesce(nullif(p.label,''),c.model), 'login_label',coalesce(nullif(a.label,''),c.login))
-        FROM model_group_candidates c
-        LEFT JOIN provider_models p ON p.host=c.host AND p.provider=c.provider AND p.id=c.model
-        LEFT JOIN usage_accounts a ON a.provider=c.provider AND a.account=c.login
-        WHERE c.account_id=$1 AND c.group_id=$2 AND c.host=$3
-        ORDER BY c.eligible DESC,c.score DESC NULLS LAST,c.position,c.id`, r.Account, group, r.Host)
+	candidates, err := groupCandidates(ctx, tx, r.Account, group, r.Host)
 	if err != nil {
 		return modelSuggestion{}, err
 	}
-	candidates, err := pgx.CollectRows(rows, pgx.RowTo[json.RawMessage])
+	chosen, err := chooseCandidate(candidates, exclude)
 	if err != nil {
 		return modelSuggestion{}, err
-	}
-	var chosen map[string]any
-	for _, raw := range candidates {
-		var c map[string]any
-		if err := json.Unmarshal(raw, &c); err != nil {
-			return modelSuggestion{}, err
-		}
-		skip := false
-		for _, x := range exclude {
-			if c["provider"].(string)+"/"+c["model"].(string) == x {
-				skip = true
-			}
-		}
-		if c["eligible"] == true && !skip {
-			chosen = c
-			break
-		}
 	}
 	switching, err := e.switchLogin(ctx, tx, r, candidates, exclude)
 	if err != nil {
@@ -345,34 +322,16 @@ func (e *Engine) suggestModel(ctx context.Context, tx pgx.Tx, r run, step int, t
 	var provider, login, window any
 	if chosen != nil {
 		p := chosen["provider"].(string)
-		model := chosen["model"].(string)
-		thinking := chosen["thinking"].(string)
-		inline = chosen["model_label"].(string)
-		if thinking != "" {
-			inline += " (" + strings.ToUpper(thinking[:1]) + thinking[1:] + ")"
-		}
-		inline += " via " + p + "/" + model
-		if thinking != "" {
-			inline += " --thinking " + thinking
-		}
-		inline += " on " + chosen["login_label"].(string)
-		msg = fmt.Sprintf("%s/%s", p, model)
-		if thinking != "" {
-			msg += " (" + thinking + ")"
-		}
-		msg += ". Launch settings: --provider " + p + "/" + model + " --mode " + agentMode(p)
-		if thinking != "" {
-			msg += " --thinking " + thinking
-		}
-		msg += ". Ranked by available quota and time to reset; plan " + chosen["login"].(string) + "; meter read " + chosen["last_observed"].(string) + ". Use these settings over generic model lists unless the task explicitly names another model."
+		inline = inlineChoice(chosen)
+		msg = routeChoice(chosen) + ". Launch settings: " + launchSettings(chosen) + ". Ranked by available quota and time to reset; plan " + chosen["login"].(string) + "; meter read " + chosen["last_observed"].(string) + ". Use these settings over generic model lists unless the task explicitly names another model."
 		provider = p
 		login = chosen["login"]
 		window = chosen["long_window"]
 	}
 	snapshot, _ := json.Marshal(map[string]any{"candidates": candidates, "selected": chosen, "excluded": exclude})
 	var id string
-	if err := tx.QueryRow(ctx, `INSERT INTO workflow_model_suggestions(account_id,run_id,step,group_id,token,revision,provider,login,long_window,snapshot,message,exclude)
-   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id::text`, r.Account, r.ID, step, group, token, revision, provider, login, window, snapshot, msg, exclude).Scan(&id); err != nil {
+	if err := tx.QueryRow(ctx, `INSERT INTO workflow_model_suggestions(account_id,run_id,step,group_id,token,revision,provider,login,long_window,snapshot,message,exclude,host)
+   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id::text`, r.Account, r.ID, step, group, token, revision, provider, login, window, snapshot, msg, exclude, r.Host).Scan(&id); err != nil {
 		return modelSuggestion{}, err
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text, suggestion_id)
