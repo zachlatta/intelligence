@@ -304,12 +304,12 @@ func (e *Engine) tellSiblings(ctx context.Context, n landNotice) (int, string, e
 // openAskNotice ends the notice to a run waiting on an open ask at its land step.
 const openAskNotice = "\n\nThis run was waiting on your open ask at its land step, and main moved under it: check whether your open ask is still needed. " +
 	"Intelligence woke you with this notice, and the ask no longer shows to Zach. Fetch and read what landed. " +
-	"If the landed commits resolve it, withdraw or replace the ask and go on: carry on with the land step (rebase on origin/main and land) and say in the run what resolved it. " +
+	"If the landed commits resolve it, go on: carry on with the land step (rebase on origin/main and land) and say in the run what resolved it. " +
 	"If it is still needed, ask again (intelligence workflow ask), replacing it with what is still open after the landing."
 
 // tellOpenAsk tells account's run runID, waiting on an open ask at its land step, of a sibling's
-// land, and wakes it with the notice (resumeWaiting) so it can withdraw or replace the ask rather
-// than wait on Zach for something the land may have resolved. A run that moved meanwhile gets the
+// land, and wakes it with the notice (resumeWaiting) so it can go on or ask again rather than
+// wait on Zach for something the land may have resolved. A run that moved meanwhile gets the
 // notice as any other run does, and so does one whose ask a land cannot resolve: an ask for a
 // secret (waking would dismiss its fields while Zach may be filling them in) or an ask made ahead
 // (--for-step), which stays open to Zach until he answers it. Their notice waits for his reply.
@@ -317,18 +317,7 @@ func (e *Engine) tellOpenAsk(ctx context.Context, tx pgx.Tx, account int64, runI
 	if err := agenttext.Validate(what + "\n" + text); err != nil {
 		return bad("%s", err)
 	}
-	// Take the host's queue lock before the run row, as a reply does.
-	var host string
-	if err := tx.QueryRow(ctx, "SELECT host FROM workflow_runs WHERE id = $1 AND account_id = $2", runID, account).Scan(&host); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotFound
-		}
-		return err
-	}
-	if err := lockQueue(ctx, tx, host); err != nil {
-		return err
-	}
-	r, err := e.lockRun(ctx, tx, account, runID)
+	r, err := e.lockQueueAndRun(ctx, tx, account, runID)
 	if err != nil {
 		return err
 	}

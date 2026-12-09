@@ -409,7 +409,7 @@ func TestAWorkflowWithNoRebaseStepStillSendsAStaleBranchBack(t *testing.T) {
 // The 2026-12-08 case: run A, at its land step, asks Zach whether to fix an unrelated failing
 // image build; run B fixes it and lands. A's ask was resolved by the landing, so A is told at
 // once: its parked orchestrator wakes with the notice, which says to check whether the ask is
-// still needed and, if not, to withdraw or replace it and go on. A run at its land step with no
+// still needed and, if not, to go on, or else to ask again. A run at its land step with no
 // open ask is still not told (it rebases as it lands).
 func TestALandTellsALandStepRunWaitingOnAnOpenAsk(t *testing.T) {
 	t.Parallel()
@@ -463,10 +463,14 @@ func TestALandTellsALandStepRunWaitingOnAnOpenAsk(t *testing.T) {
 		t.Fatalf("the asking run's orchestrator heard %d messages, want one: %q", len(got), got)
 	}
 	for _, want := range []string{"Another run landed on this repository's main", fixer, landBase[:12] + ".." + landLanded[:12],
-		"open ask", "still needed", "withdraw or replace", "go on"} {
+		"open ask", "still needed", "no longer shows to Zach", "go on", "ask again"} {
 		if !strings.Contains(got[0], want) {
 			t.Errorf("the asking run's message lacks %q:\n%s", want, got[0])
 		}
+	}
+	// Woken, the ask is already over: there is nothing to withdraw (withdraw is for proposals).
+	if strings.Contains(got[0], "withdraw") {
+		t.Errorf("the asking run's message says to withdraw an ask that is already over:\n%s", got[0])
 	}
 	if got := texts(orch[landing]); len(got) != 0 {
 		t.Errorf("a land-step run with no open ask was told: %q", got)
@@ -481,7 +485,7 @@ func TestALandTellsALandStepRunWaitingOnAnOpenAsk(t *testing.T) {
 		!strings.Contains(notice, asking) || strings.Contains(notice, landing) {
 		t.Fatalf("the landing run's record of whom it told: %q (%v)", notice, err)
 	}
-	// Woken, the orchestrator can withdraw the ask and go on, or replace it.
+	// Woken, the orchestrator goes on, or asks again.
 	if s := readRun(t, h, asking)["status"]; s != workflow.Running {
 		t.Fatalf("the asking run is %v after the notice, want running", s)
 	}
@@ -506,12 +510,12 @@ func TestALandDoesNotWakeARunWaitingOnASecretOrAnAskAhead(t *testing.T) {
 		}
 	}
 	var runs []string
-	for i, name := range []string{"secret", "ahead", "fixer"} {
+	for _, name := range []string{"secret", "ahead", "plain-ahead", "fixer"} {
 		run := startRun(t, h, wf, "Change: "+name)
-		startedOrchestrator(t, b, []string{"orch-secret", "orch-ahead", "orch-fixer"}[i])
+		startedOrchestrator(t, b, "orch-"+name)
 		runs = append(runs, run)
 	}
-	secret, ahead, fixer := runs[0], runs[1], runs[2]
+	secret, ahead, plainAhead, fixer := runs[0], runs[1], runs[2], runs[3]
 
 	setStep(secret, land)
 	if code, msg := moveAny(t, h, key, secret, map[string]any{"move": "ask", "note": "Publishing needs an npm token.",
@@ -527,18 +531,26 @@ func TestALandDoesNotWakeARunWaitingOnASecretOrAnAskAhead(t *testing.T) {
 	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET step = $2, status = $3 WHERE id = $1`, ahead, land, workflow.Waiting); err != nil {
 		t.Fatal(err)
 	}
+	// The same with no secret: the ask ahead alone keeps it waiting on Zach.
+	setStep(plainAhead, land-1)
+	if code, msg := moveAny(t, h, key, plainAhead, map[string]any{"move": "ask", "forStep": workflow.LandStepID, "note": "Land this before Friday's demo?"}); code != http.StatusOK {
+		t.Fatalf("ask ahead with no secret: %d %s", code, msg)
+	}
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET step = $2, status = $3 WHERE id = $1`, plainAhead, land, workflow.Waiting); err != nil {
+		t.Fatal(err)
+	}
 
 	if code, msg := moveAny(t, h, key, fixer, map[string]any{"move": "landed", "landed": map[string]any{"base": landBase, "landed": landLanded, "files": 1}}); code != http.StatusOK {
 		t.Fatalf("landed: %d %s", code, msg)
 	}
-	for _, run := range []string{secret, ahead} {
+	for run, wantSecrets := range map[string]int{secret: 1, ahead: 1, plainAhead: 0} {
 		if s := readRun(t, h, run)["status"]; s != workflow.Waiting {
 			t.Errorf("run %s is %v after a sibling landed, want still waiting", run, s)
 		}
 		var pending int
 		_ = d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM workflow_run_secrets WHERE run_id = $1 AND status = 'pending'`, run).Scan(&pending)
-		if pending != 1 {
-			t.Errorf("run %s has %d pending secret requests, want 1", run, pending)
+		if pending != wantSecrets {
+			t.Errorf("run %s has %d pending secret requests, want %d", run, pending, wantSecrets)
 		}
 		var resume string
 		_ = d.Owner.QueryRow(t.Context(), `SELECT resume_prompt FROM workflow_runs WHERE id = $1`, run).Scan(&resume)

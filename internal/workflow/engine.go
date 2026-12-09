@@ -2165,18 +2165,7 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 	if approve && (!fromBrowser || actor.KeyID != "") {
 		return forbidden("explicit sign-off approval requires an authenticated human browser session in Intelligence")
 	}
-	// Take the host's queue lock before the run row, in the same order as startNext and StartNow.
-	var host string
-	if err := tx.QueryRow(ctx, "SELECT host FROM workflow_runs WHERE id = $1 AND account_id = $2", runID, account).Scan(&host); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotFound
-		}
-		return err
-	}
-	if err := lockQueue(ctx, tx, host); err != nil {
-		return err
-	}
-	r, err := e.lockRun(ctx, tx, account, runID)
+	r, err := e.lockQueueAndRun(ctx, tx, account, runID)
 	if err != nil {
 		return err
 	}
@@ -2291,6 +2280,23 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 	}
 	r.Status = after
 	return e.refreshActivity(ctx, tx, r)
+}
+
+// lockQueueAndRun locks account's run runID for an input that may resume it (a reply, or a
+// sibling's land notice to a waiting run): it takes the host's queue lock before the run row, in the
+// same order as startNext and StartNow.
+func (e *Engine) lockQueueAndRun(ctx context.Context, tx pgx.Tx, account int64, runID string) (run, error) {
+	var host string
+	if err := tx.QueryRow(ctx, "SELECT host FROM workflow_runs WHERE id = $1 AND account_id = $2", runID, account).Scan(&host); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return run{}, ErrNotFound
+		}
+		return run{}, err
+	}
+	if err := lockQueue(ctx, tx, host); err != nil {
+		return run{}, err
+	}
+	return e.lockRun(ctx, tx, account, runID)
 }
 
 // resumeWaiting wakes r, waiting on its ask, with prompt: it unparks its orchestrator and sends it
