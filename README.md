@@ -3012,12 +3012,14 @@ Group writes use `POST /api/model-groups`, `PUT /api/model-groups/{id}` (with `r
 rankings and history through SQL (`model_groups`, `model_group_members`, `model_group_candidates`,
 `workflow_model_suggestions`). Detailed audit data stays in SQL; the run page shows a short summary.
 
-**Suggestions outside a run.** Any agent can ask a group for a model to launch, without a run:
+**Suggestions outside a run.** Any agent outside a run can ask a group for a model to launch:
 
 - CLI, with the host's key: `intelligence workflow suggest frontier_models_model` (no `--run`).
   The group is its token (with or without `{{ }}`), its name (ignoring case) or its id. It ranks
   this host's candidates unless `--host <host>` names another of the account's hosts;
-  `--exclude provider/model,...` skips routes and `--json` prints the whole choice.
+  `--exclude provider/model,...` skips routes and `--json` prints the whole choice. Inside a V2
+  run's container, whose agent socket forwards only that run's own routes, it is refused with a
+  plain error: agents there ask with `suggest --run <run id> <group_token>`.
 - API: `POST /api/model-suggestions`, JSON `{"group", "host"?, "exclude"?: []}`, with a host key
   (the host defaults to the caller's) or a signed-in browser session (no host: the best candidate on
   any of the account's hosts). 200 `{"suggestionId", "groupId", "group", "token", "eligible", "host",

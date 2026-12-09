@@ -59,7 +59,8 @@ The agents of a workflow run move it with these, on the run's host:
   suggest   <group> [--host <host>] [--exclude <provider/model,...>] [--json]
                                        outside a run: a model from a model group (its token, such as
                                        frontier_models_model, its name or its id) for an agent to launch, with its
-                                       launch settings; ranks this host's candidates unless --host names another
+                                       launch settings; ranks this host's candidates unless --host names another.
+                                       Not inside a V2 run's container: there, use suggest --run <id> <group_token>
   claim     --run <id> <link or name>      claim a deliverable before building; refused, naming the run, when a live run holds it
   base-check --run <id>                  before a gate's full test run, in the run's worktree: fetches origin and checks whether
                                        the branch conflicts with its base branch, lacks a rename of paths it changes, or is far
@@ -86,6 +87,16 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 	rawOut := false
 	if len(args) > 0 && args[0] == "suggest" && !hasRunFlag(args[1:]) {
 		path, body, rawOut, err = parseGroupSuggestCLI(args[1:])
+		if err == nil && agentSock(getenv) != "" {
+			// The run's agent socket serves only that run's own routes (README, Run containers).
+			var req ModelRequest
+			_ = json.Unmarshal(body, &req)
+			token := strings.Trim(req.Group, "{} ")
+			if !groupToken.MatchString("{{" + token + "}}") {
+				token = "<group_token>"
+			}
+			err = fmt.Errorf("inside a run's container, ask with the run's id: intelligence workflow suggest --run <run id> %s", token)
+		}
 	} else if len(args) > 0 && args[0] == "answer" {
 		path, body, err = parseAnswerCLI(args[1:])
 	} else if len(args) > 0 && args[0] == "answer-proposal" {

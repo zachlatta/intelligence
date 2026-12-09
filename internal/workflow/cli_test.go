@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/runner"
 )
 
 func TestProposalAnswerCLIValidation(t *testing.T) {
@@ -136,6 +138,22 @@ func TestCLISuggestWithoutARun(t *testing.T) {
 		if code, _, _ := runCLI(t, boxHome(t, s.URL), "", args...); code != 2 {
 			t.Errorf("%v: exit %d, want a usage error", args, code)
 		}
+	}
+}
+
+// Inside a V2 run container (an agent socket), suggest without --run is refused before any
+// request: the socket serves only the run's own routes, so the agent asks with --run.
+func TestCLISuggestWithoutARunInARunContainer(t *testing.T) {
+	t.Parallel()
+	env := map[string]string{"HOME": t.TempDir(), runner.EnvAgentSock: filepath.Join(t.TempDir(), "agent.sock")}
+	var out, errb bytes.Buffer
+	code := CLI(t.Context(), []string{"suggest", "frontier_models_model"}, func(k string) string { return env[k] }, strings.NewReader(""), &out, &errb, http.DefaultClient)
+	if code != 2 || out.Len() != 0 || !strings.Contains(errb.String(), "inside a run's container") || !strings.Contains(errb.String(), "suggest --run <run id> frontier_models_model") {
+		t.Fatalf("container suggest: %d %q %q", code, out.String(), errb.String())
+	}
+	errb.Reset()
+	if code = CLI(t.Context(), []string{"suggest", "Frontier Models"}, func(k string) string { return env[k] }, strings.NewReader(""), &out, &errb, http.DefaultClient); code != 2 || !strings.Contains(errb.String(), "suggest --run <run id> <group_token>") {
+		t.Fatalf("container suggest by name: %d %q", code, errb.String())
 	}
 }
 

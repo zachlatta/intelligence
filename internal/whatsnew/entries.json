@@ -3,7 +3,7 @@
     "id": "model-group-suggestions-for-any-agent",
     "released": "2026-12-09",
     "title": "Any agent can ask a model group for a model",
-    "summary": "An agent no longer needs a workflow run to get a model from a model group such as Frontier Models. Run intelligence workflow suggest frontier_models_model on a host (the group's token, name or id; --exclude skips a model, --json prints it all), call the MCP tool suggest_model, or POST /api/model-suggestions. It answers with the model, thinking level, login, host and the launch flags to use, ranked by quota like a run's suggestions, and each is recorded in workflow_model_suggestions.",
+    "summary": "An agent no longer needs a workflow run to get a model from a model group such as Frontier Models. Run intelligence workflow suggest frontier_models_model on a host (the group's token, name or id; --exclude skips a model, --json prints it all), call the MCP tool suggest_model, or POST /api/model-suggestions. It answers with the model, thinking level, login, host and the launch flags to use, ranked by quota like a run's suggestions, and each is recorded in workflow_model_suggestions. Agents inside a V2 run's container keep using suggest --run.",
     "media": "model-group-suggestions-for-any-agent.png",
     "mediaAlt": "A terminal against a local instance with throwaway data: intelligence workflow suggest frontier_models_model answers claude/opus (medium) on host-1 with its launch settings; the same request by the name Frontier Models with --exclude codex/sol --json prints the whole choice as JSON; and the MCP tool suggest_model with {{frontier_models_model}} returns codex/sol (high) with --provider codex/sol --mode full-access --thinking high."
   },
