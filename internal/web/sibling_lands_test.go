@@ -486,3 +486,64 @@ func TestALandTellsALandStepRunWaitingOnAnOpenAsk(t *testing.T) {
 		t.Fatalf("the asking run is %v after the notice, want running", s)
 	}
 }
+
+// A land cannot give what only Zach can: a land-step run waiting on an ask for a secret, or on an
+// ask made ahead for the land step (--for-step), is not woken. It stays waiting with its ask and
+// secret fields intact, and the notice waits for his reply with it.
+func TestALandDoesNotWakeARunWaitingOnASecretOrAnAskAhead(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	b := openStream(t, h, "host-1")
+	def := workflow.Starting
+	def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	wf := createWorkflow(t, h, def)
+	land := def.Index(workflow.LandStepID)
+	setStep := func(run string, i int) {
+		if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET step = $2 WHERE id = $1`, run, i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var runs []string
+	for i, name := range []string{"secret", "ahead", "fixer"} {
+		run := startRun(t, h, wf, "Change: "+name)
+		startedOrchestrator(t, b, []string{"orch-secret", "orch-ahead", "orch-fixer"}[i])
+		runs = append(runs, run)
+	}
+	secret, ahead, fixer := runs[0], runs[1], runs[2]
+
+	setStep(secret, land)
+	if code, msg := moveAny(t, h, key, secret, map[string]any{"move": "ask", "note": "Publishing needs an npm token.",
+		"secrets": []map[string]any{{"name": "NPM_TOKEN", "purpose": "publish the package"}}}); code != http.StatusOK {
+		t.Fatalf("ask with a secret: %d %s", code, msg)
+	}
+	// Asked ahead for the land step, then reached it unanswered: the run waits on it there.
+	setStep(ahead, land-1)
+	if code, msg := moveAny(t, h, key, ahead, map[string]any{"move": "ask", "forStep": workflow.LandStepID, "note": "Landing needs a deploy key.",
+		"secrets": []map[string]any{{"name": "DEPLOY_KEY", "purpose": "deploy"}}}); code != http.StatusOK {
+		t.Fatalf("ask ahead: %d %s", code, msg)
+	}
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET step = $2, status = $3 WHERE id = $1`, ahead, land, workflow.Waiting); err != nil {
+		t.Fatal(err)
+	}
+
+	if code, msg := moveAny(t, h, key, fixer, map[string]any{"move": "landed", "landed": map[string]any{"base": landBase, "landed": landLanded, "files": 1}}); code != http.StatusOK {
+		t.Fatalf("landed: %d %s", code, msg)
+	}
+	for _, run := range []string{secret, ahead} {
+		if s := readRun(t, h, run)["status"]; s != workflow.Waiting {
+			t.Errorf("run %s is %v after a sibling landed, want still waiting", run, s)
+		}
+		var pending int
+		_ = d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM workflow_run_secrets WHERE run_id = $1 AND status = 'pending'`, run).Scan(&pending)
+		if pending != 1 {
+			t.Errorf("run %s has %d pending secret requests, want 1", run, pending)
+		}
+		var resume string
+		_ = d.Owner.QueryRow(t.Context(), `SELECT resume_prompt FROM workflow_runs WHERE id = $1`, run).Scan(&resume)
+		if !strings.Contains(resume, "Another run landed on this repository's main") || strings.Contains(resume, "woke you") {
+			t.Errorf("run %s's notice waiting for the reply: %q", run, resume)
+		}
+	}
+}

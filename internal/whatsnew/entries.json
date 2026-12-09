@@ -3,7 +3,7 @@
     "id": "open-ask-told-of-sibling-land",
     "released": "2026-12-09",
     "title": "A run waiting on an ask hears when another run lands",
-    "summary": "A run at its land step that is waiting on your answer is now told when another run lands on the same repository, since that land may have fixed what it asked about. Its orchestrator wakes with the notice (the ask no longer waits on you), checks whether the ask is still needed, and goes on if the landed commits resolve it, or asks again with what is still open. The run page shows the notice under the ask.",
+    "summary": "A run at its land step that is waiting on your answer is now told when another run lands on the same repository, since that land may have fixed what it asked about. Its orchestrator wakes with the notice (the ask no longer waits on you), checks whether the ask is still needed, and goes on if the landed commits resolve it, or asks again with what is still open. An ask for a secret keeps waiting on you. The run page shows the notice under the ask.",
     "media": "open-ask-told-of-sibling-land.png",
     "mediaAlt": "A local run page with throwaway data: Add CSV export to the reports page, running at Land and deploy. Its Activity shows Asking you at Land and deploy, then Another run landed on this repository's main."
   },

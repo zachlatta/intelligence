@@ -275,7 +275,7 @@ func (e *Engine) tellSiblings(ctx context.Context, n landNotice) (int, string, e
 		}
 		err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 			if s.landing {
-				return e.tellOpenAsk(ctx, tx, n.account, s.id, what, text+openAskNotice)
+				return e.tellOpenAsk(ctx, tx, n.account, s.id, what, text)
 			}
 			return e.MessageTx(ctx, tx, n.account, s.id, what, text)
 		})
@@ -310,7 +310,9 @@ const openAskNotice = "\n\nThis run was waiting on your open ask at its land ste
 // tellOpenAsk tells account's run runID, waiting on an open ask at its land step, of a sibling's
 // land, and wakes it with the notice (resumeWaiting) so it can withdraw or replace the ask rather
 // than wait on Zach for something the land may have resolved. A run that moved meanwhile gets the
-// notice as any other run does.
+// notice as any other run does, and so does one whose ask a land cannot resolve: an ask for a
+// secret (waking would dismiss its fields while Zach may be filling them in) or an ask made ahead
+// (--for-step), which stays open to Zach until he answers it. Their notice waits for his reply.
 func (e *Engine) tellOpenAsk(ctx context.Context, tx pgx.Tx, account int64, runID, what, text string) error {
 	if err := agenttext.Validate(what + "\n" + text); err != nil {
 		return bad("%s", err)
@@ -333,6 +335,18 @@ func (e *Engine) tellOpenAsk(ctx context.Context, tx pgx.Tx, account int64, runI
 	if r.Status != Waiting || r.Step < 0 || r.Step >= len(r.Def.Steps) || r.Def.Steps[r.Step].ID != LandStepID {
 		return e.MessageTx(ctx, tx, account, runID, what, text)
 	}
+	ahead, err := openAheadAsk(ctx, tx, r.ID)
+	if err != nil {
+		return err
+	}
+	var secrets bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflow_run_secrets WHERE run_id = $1 AND status = 'pending')`, r.ID).Scan(&secrets); err != nil {
+		return err
+	}
+	if ahead.Open || secrets {
+		return e.MessageTx(ctx, tx, account, runID, what, text)
+	}
+	text += openAskNotice
 	prompt := fmt.Sprintf("%s:\n\n%s\n\nDecide what it means for the run, then move it with intelligence workflow (next, back, skip, ask or fail) --run %s.", what, text, r.ID)
 	return e.resumeWaiting(ctx, tx, r, prompt, "message", what, false)
 }

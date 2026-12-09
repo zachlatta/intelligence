@@ -2928,7 +2928,9 @@ before sending it back only to rebase.
 - **A run waiting on an ask at its land step** is told too: the land may have resolved what it
   asked. Its parked orchestrator wakes with the notice (a `message` event; the run is running
   again and the ask no longer shows to Zach), which says to check whether the ask is still needed
-  and, if the landed commits resolve it, go on, or else ask again with what is still open. On
+  and, if the landed commits resolve it, go on, or else ask again with what is still open. An ask
+  a land cannot resolve is not woken: one with pending secret fields, or one asked ahead
+  (`--for-step`); its notice waits for Zach's reply, as for any waiting run. On
   2026-12-08 a run at its land step asked Zach whether to fix a failing image build; a sibling fixed
   and landed it eight minutes later, and the ask sat 2 h 29 min more until Zach answered.
 - **The gates.** The gates before the one that rebases on main or lands (Meets the request and Fits
