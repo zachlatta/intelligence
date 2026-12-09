@@ -2,7 +2,7 @@
 # stage of its own: BuildKit checksums what a RUN mounts, and only the source changes with every
 # commit. `docker build --target test .` (make test-docker, CI) runs the tests and builds the
 # release binaries beside them.
-FROM golang:1.27-alpine AS go
+FROM golang:1.27-alpine@sha256:cf2fc05a29c7c40e7e14c6528ed5ca016d2b82daa1104c8004d9679589c7ed4d AS go
 
 FROM go AS modules
 WORKDIR /src
@@ -36,7 +36,7 @@ RUN bun scripts/typecheck.mjs && bun scripts/build-web.mjs --check && bun test i
 # built, so the slowest packages come first. The release binaries build beside the tests at the
 # lowest CPU priority, so they take only what the tests leave; each is waited for by its PID, so
 # a failed one fails the build. The toolchain, module cache and source are bind-mounted, not copied.
-FROM postgres:18-alpine AS test
+FROM postgres:18-alpine@sha256:4239b4eefbca93fc6c8acc998198c6fdccfdf74d1c05f4aebf882998bdc01411 AS test
 # git: workflow naming tests check branch names. Browser script behaviour tests run under Bun in the
 # typecheck stage (bun test internal/web/ts); their Go callers skip here, where there is no Bun.
 RUN apk add --no-cache git jemalloc
@@ -73,7 +73,7 @@ RUN --mount=type=bind,from=go,source=/usr/local/go,target=/usr/local/go \
 COPY --from=typecheck /typecheck-passed /typecheck-passed
 
 # alpine, not distroless: Coolify's health check runs through /bin/sh and wget in the container
-FROM alpine:3
+FROM alpine:3@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 # Patch the base's OS packages: alpine images lag Alpine's security fixes (OpenSSL CVE-2026-124709, CVE-2026-107494).
 RUN apk upgrade --no-cache
 RUN adduser -D -H -u 65532 app

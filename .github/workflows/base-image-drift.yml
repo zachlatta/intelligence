@@ -1,0 +1,25 @@
+name: Base image drift
+# The Dockerfile pins its base images by digest, so an upstream change reaches the build only in a
+# commit that bumps one. Weekly (and on demand) this checks the BusyBox option table
+# (internal/preflight/busybox_table.go) against the latest upstream postgres:18-alpine, with the
+# latest golang:1.27-alpine toolchain, and fails loudly when BusyBox there accepts an option the
+# table flags. It gates no push and no deploy: a red run means bump the digests and re-measure the
+# table in one commit (README, "Base images").
+on:
+  schedule:
+    - cron: '17 9 * * 1'
+  workflow_dispatch:
+# The repository is public: workflows get a read-only token and no secrets.
+permissions:
+  contents: read
+jobs:
+  busybox-drift:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: pinned and upstream digests, BusyBox versions
+        run: scripts/base-images
+      - name: the BusyBox option table against the latest upstream postgres:18-alpine
+        run: scripts/base-images drift

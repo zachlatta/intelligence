@@ -1,4 +1,4 @@
-.PHONY: test test-suite test-full test-pkg test-docker lint lint-go fmt-vet preflight hooks run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web gen-web-types
+.PHONY: test test-suite test-full test-pkg test-docker base-images lint lint-go fmt-vet preflight hooks run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web gen-web-types
 
 # Canonical Go test flags shared across test-suite, test-full, test-pkg, and lint so Go's test
 # cache hits consistently across targets and worktrees (-trimpath). go vet runs right before go
@@ -24,7 +24,7 @@ GO_TEST_FLAGS := -race -trimpath -vet=off -ldflags='-s -w' -p $(GO_TEST_P) -para
 # Repo-wide walk checks live behind the lint build tag so editing a single package does not bust
 # unrelated packages in go test ./..., while make lint / make test / CI still run every check
 # (TestMakeLintRunsEveryLintTest fails when a lint-tagged test is missing here).
-LINT_TESTS := ^(TestRepositoryIsClean|TestRepositoryTracksNoAgentOutput|TestOutgoingCommitsAddNoAgentOutput|TestDockerTypecheckStageCopiesEveryTSConfig|TestBrowserTestsDoNotShellOutToNode|TestNoRestatingDocComments|TestNoServerFormattedClockTimes|TestNoTestWritesScratchInsideTheRepository|TestMakeLintRunsEveryLintTest|TestEveryDatabasePackageClonesATemplate|TestEveryDatabasePackageTestRunsInParallel|TestScriptsUnderTestUseNoGNUOnlyOptions|TestCIRunsTheDockerTestStage|TestDockerTestStagePostgresIsTunedLikeMakeTest|TestDockerTestStagePostgresAllocatesWithJemalloc|TestDockerTestStageMountsTheSource|TestDockerTypeCheckRunsBesideTheTests|TestDockerTestStageRunsTheSlowestPackagesFirst|TestDockerTestStageBuildsTheReleaseBinariesBesideTheTests|TestDockerReleaseBuildsLinuxAmd64Once|TestDockerTestsCompileLikeTheReleaseBinaries)$$
+LINT_TESTS := ^(TestRepositoryIsClean|TestRepositoryTracksNoAgentOutput|TestOutgoingCommitsAddNoAgentOutput|TestDockerTypecheckStageCopiesEveryTSConfig|TestBrowserTestsDoNotShellOutToNode|TestNoRestatingDocComments|TestNoServerFormattedClockTimes|TestNoTestWritesScratchInsideTheRepository|TestMakeLintRunsEveryLintTest|TestEveryDatabasePackageClonesATemplate|TestEveryDatabasePackageTestRunsInParallel|TestScriptsUnderTestUseNoGNUOnlyOptions|TestCIRunsTheDockerTestStage|TestDockerTestStagePostgresIsTunedLikeMakeTest|TestDockerTestStagePostgresAllocatesWithJemalloc|TestDockerTestStageMountsTheSource|TestDockerTypeCheckRunsBesideTheTests|TestDockerTestStageRunsTheSlowestPackagesFirst|TestDockerTestStageBuildsTheReleaseBinariesBesideTheTests|TestDockerReleaseBuildsLinuxAmd64Once|TestDockerTestsCompileLikeTheReleaseBinaries|TestDockerfilesPinBaseImagesByDigest|TestUnpinnedBaseImages|TestCIChecksBaseImageDriftWeekly)$$
 # The lint checks read files and run no concurrent code under test, so they skip -race (3-4x faster).
 LINT_FLAGS = $(filter-out -race,$(GO_TEST_FLAGS))
 
@@ -157,3 +157,10 @@ docker:
 # the same docker build; here it takes the host-wide test lease like make test.
 test-docker:
 	scripts/with-test-capacity docker build --target test .
+
+# The Dockerfile's base images are pinned by digest. This prints each one's pinned and current
+# upstream index digest and the BusyBox version in the pinned and upstream postgres test stage
+# image; `scripts/base-images drift` runs the BusyBox option table check in the upstream one.
+# README's "Base images" has the bump procedure.
+base-images:
+	scripts/base-images

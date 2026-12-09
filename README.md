@@ -3701,6 +3701,7 @@ make test-full  # same as make test with -count=1 (uncached full run)
 make lint       # repo-wide walk checks (hygiene, doc comments, clock formatting, dbtest rules), then lint-go
 make lint-go    # the Go strictness wall: golangci-lint (.golangci.yml) and nilaway
 make test-docker # docker build --target test .: the image build's test stage (Alpine, BusyBox tools)
+make base-images # pinned and upstream base image digests, and BusyBox in postgres:18-alpine
 make run        # http://localhost:8080 (needs DATABASE_URL and READONLY_DATABASE_URL)
 ```
 
@@ -3729,6 +3730,22 @@ with the portable form. A line that only ever runs on a GNU host (a remote insta
 with `# gnu-only: <where it runs>`. The option table (`internal/preflight/busybox_table.go`) lists
 the GNU options BusyBox 1.38 rejects, measured against both; `TestBusyBoxRejectsEveryOptionPreflightFlags`
 re-checks it wherever the tools are BusyBox, which includes the test stage.
+
+**Base images.** Every `FROM` in a Dockerfile names its image by tag and index digest
+(`postgres:18-alpine@sha256:…`), and `TestDockerfilesPinBaseImagesByDigest` fails on one that does
+not (a stage name, `scratch`, or a build argument pinned in `deploy/devbox/versions.env` is fine).
+A floating tag let upstream change the build with no commit: on 2026-12-08 `postgres:18-alpine`
+moved to BusyBox 1.38, which accepts `ls -q` and `cut --output-delimiter`, and every deploy failed
+in the test stage until the option table was fixed. To bump, run `make base-images`
+(`scripts/base-images`): it prints each image's pinned and current upstream digest (the
+multi-arch index, so amd64 and arm64 builds both resolve) and the BusyBox version in the pinned and
+upstream `postgres:18-alpine`. Put the new digests in the Dockerfile, run
+`scripts/base-images drift --pinned` and `make test-docker`, and re-measure the BusyBox option table
+in the same commit: drop every option the new BusyBox accepts and update the version its header and
+this section name. A digest bump never lands without that table matching. The weekly
+`Base image drift` workflow (`.github/workflows/base-image-drift.yml`, also run on demand) runs
+`scripts/base-images drift` against the latest upstream images and fails when the table no longer
+holds there; it gates no push and no deploy, so a red run is the signal to bump.
 
 Tests talk to a fake Paseo daemon (`internal/paseo/paseotest`). Database tests get an isolated
 migrated database and read-only role (`internal/dbtest`) on the server in `TEST_DATABASE_URL`,
