@@ -94,7 +94,7 @@ func TestSessions(t *testing.T) {
 
 func TestEmbedSessionsAreScopedApartFromBrowserSessions(t *testing.T) {
 	t.Parallel()
-	s, d := store(t)
+	s, _ := store(t)
 	a, _ := s.Create(ctx, "ann", goodPassword)
 
 	browserTok, _, err := s.StartSession(ctx, a, accounts.SessionMetadata{CreatedFromPath: "/login"})
@@ -133,7 +133,6 @@ func TestEmbedSessionsAreScopedApartFromBrowserSessions(t *testing.T) {
 	if _, err := s.EmbedSession(ctx, embedTok); !errors.Is(err, accounts.ErrNoSession) {
 		t.Errorf("embed session survived password change: %v", err)
 	}
-	_ = d
 }
 
 func TestChangingThePasswordEndsOtherSessions(t *testing.T) {

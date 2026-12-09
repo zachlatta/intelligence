@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/workflow"
@@ -359,5 +360,20 @@ func TestMCPEmbedApprovalBrowser(t *testing.T) {
 	var status string
 	if err := d.Owner.QueryRow(t.Context(), "SELECT status FROM workflow_proposals WHERE id=$1", proposed.ID).Scan(&status); err != nil || status != "applied" {
 		t.Fatalf("proposal status after inline approval = %q %v", status, err)
+	}
+}
+
+func TestEmbedTruncationKeepsUTF8Whole(t *testing.T) {
+	t.Parallel()
+	long := strings.Repeat("é", 200)
+	if got := summaryBrief(long); !utf8.ValidString(got) || got != strings.Repeat("é", 120)+"…" {
+		t.Errorf("summaryBrief cut a rune: %q", got)
+	}
+	got, truncated := truncateLines(strings.Repeat("ü", 900), 10, 800)
+	if !truncated || !utf8.ValidString(got) || got != strings.Repeat("ü", 800) {
+		t.Errorf("truncateLines cut a rune: %d runes, valid %v, truncated %v", utf8.RuneCountInString(got), utf8.ValidString(got), truncated)
+	}
+	if got, truncated := truncateLines("short", 10, 800); got != "short" || truncated {
+		t.Errorf("truncateLines(short) = %q %v", got, truncated)
 	}
 }

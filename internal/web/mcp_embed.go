@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 
@@ -185,11 +186,19 @@ func truncateLines(s string, maxLines, maxChars int) (string, bool) {
 		truncated = true
 	}
 	out := strings.Join(lines, "\n")
-	if len(out) > maxChars {
-		out = strings.TrimSpace(out[:maxChars])
+	if cut, ok := truncateRunes(out, maxChars); ok {
+		out = strings.TrimSpace(cut)
 		truncated = true
 	}
 	return out, truncated
+}
+
+// truncateRunes cuts s to at most n runes, never inside one, and reports whether it cut.
+func truncateRunes(s string, n int) (string, bool) {
+	if utf8.RuneCountInString(s) <= n {
+		return s, false
+	}
+	return string([]rune(s)[:n]), true
 }
 
 func summaryBrief(s string) string {
@@ -197,8 +206,8 @@ func summaryBrief(s string) string {
 	if i := strings.IndexByte(s, '\n'); i >= 0 {
 		s = strings.TrimSpace(s[:i])
 	}
-	if len(s) > 120 {
-		return strings.TrimSpace(s[:120]) + "…"
+	if cut, ok := truncateRunes(s, 120); ok {
+		return strings.TrimSpace(cut) + "…"
 	}
 	return s
 }
