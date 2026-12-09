@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en"{{if .Theme}} data-theme="{{.Theme}}"{{end}}>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Intelligence approval</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --i-bg: transparent; --i-fg: #18181b; --i-surface: #f4f4f5; --i-border: #e4e4e7; --i-muted: #71717a;
+  --i-primary: #18181b; --i-primary-fg: #fafafa; --i-bad: #dc2626; --i-ok: #16a34a; --i-info: #2563eb;
+  --i-input: #ffffff; --i-radius: 6px;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --i-fg: #fafafa; --i-surface: #27272a; --i-border: #3f3f46; --i-muted: #a1a1aa;
+    --i-primary: #fafafa; --i-primary-fg: #18181b; --i-bad: #f87171; --i-ok: #4ade80; --i-info: #60a5fa;
+    --i-input: #18181b;
+  }
+}
+:root[data-theme="dark"] {
+  --i-fg: #fafafa; --i-surface: #27272a; --i-border: #3f3f46; --i-muted: #a1a1aa;
+  --i-primary: #fafafa; --i-primary-fg: #18181b; --i-bad: #f87171; --i-ok: #4ade80; --i-info: #60a5fa;
+  --i-input: #18181b;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; background: var(--i-bg); color: var(--i-fg); }
+body { font: 13px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+.panel {
+  border: 1px solid var(--i-border); border-radius: var(--i-radius);
+  padding: 10px 12px; display: flex; flex-direction: column; gap: 8px;
+}
+.row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.muted { margin: 0; font-size: 12px; color: var(--i-muted); }
+.status-ok { margin: 0; font-size: 12px; font-weight: 600; color: var(--i-ok); }
+.status-bad { margin: 0; font-size: 12px; font-weight: 600; color: var(--i-bad); }
+.error { margin: 0; font-size: 12px; color: var(--i-bad); overflow-wrap: anywhere; }
+.error:empty { display: none; }
+.field { display: flex; flex-direction: column; gap: 3px; flex: 1 1 140px; min-width: 0; }
+.field label { font-size: 11px; font-weight: 600; color: var(--i-muted); }
+input, textarea {
+  font: inherit; color: var(--i-fg); background: var(--i-input);
+  border: 1px solid var(--i-border); border-radius: var(--i-radius); padding: 5px 8px; width: 100%;
+}
+textarea { resize: vertical; min-height: 52px; }
+.slots { display: flex; flex-direction: column; gap: 6px; padding-top: 2px; }
+.slot-purpose { font-size: 11px; color: var(--i-muted); margin: 0; }
+.reject-box { display: none; flex-direction: column; gap: 6px; }
+.reject-box.open { display: flex; }
+button {
+  font: inherit; font-weight: 600; cursor: pointer; border-radius: var(--i-radius);
+  padding: 6px 12px; border: 1px solid var(--i-border); background: transparent; color: var(--i-fg);
+}
+button:disabled { opacity: .5; cursor: default; }
+button.primary { background: var(--i-primary); color: var(--i-primary-fg); border-color: var(--i-primary); }
+button.danger { color: var(--i-bad); border-color: var(--i-bad); }
+button.link { border: 0; padding: 0; background: none; color: var(--i-muted); font-weight: 500; font-size: 12px; }
+button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px solid var(--i-info); outline-offset: 1px; }
+</style>
+</head>
+<body>
+<div id="embed" class="panel"
+  data-state="{{.State}}"
+  data-proposal-id="{{.ProposalID}}"
+  data-csrf="{{.CSRF}}"
+  data-logout-csrf="{{.LogoutCSRF}}"
+  data-status="{{.Status}}"
+  data-operation="{{.Operation}}">
+{{if eq .State "signed-out"}}
+  <p class="muted">Sign in to Intelligence to approve or reject proposals here.</p>
+  <form id="signin-form" class="actions" autocomplete="on">
+    <div class="field">
+      <label for="username">Username</label>
+      <input id="username" name="username" type="text" autocomplete="username" required>
+    </div>
+    <div class="field">
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required>
+    </div>
+    <button type="submit" class="primary" data-action="signin">Sign in</button>
+  </form>
+  <p id="err" class="error" role="alert"></p>
+{{else if eq .State "not-found"}}
+  <div class="row">
+    <p class="muted">Proposal not found in {{.Username}}’s account.</p>
+    <button type="button" class="link" data-action="signout">Sign out</button>
+  </div>
+  <p id="err" class="error" role="alert"></p>
+{{else if .Pending}}
+  <div class="row">
+    <p class="muted">Signed in as <strong>{{.Username}}</strong> · {{if eq .Operation "run"}}Approving starts one run.{{else}}Approving applies this workflow change.{{end}}</p>
+    <button type="button" class="link" data-action="signout">Sign out</button>
+  </div>
+  {{if .SecretSlots}}
+  <div class="slots">
+    {{if not .SecretsConfigured}}
+    <p class="muted">Optional secrets are unavailable (server secrets key not configured).</p>
+    {{else}}
+    {{range .SecretSlots}}
+    <div class="field">
+      <label for="secret-{{.Name}}">Secret: {{.Name}} (optional)</label>
+      {{if .Purpose}}<p class="slot-purpose">{{.Purpose}}</p>{{end}}
+      {{if .Multiline}}
+      <textarea id="secret-{{.Name}}" data-secret-name="{{.Name}}" autocomplete="off"></textarea>
+      {{else}}
+      <input id="secret-{{.Name}}" type="password" data-secret-name="{{.Name}}" autocomplete="off">
+      {{end}}
+    </div>
+    {{end}}
+    {{end}}
+  </div>
+  {{end}}
+  <div class="actions">
+    <button type="button" class="primary" data-action="approve">Approve</button>
+    <button type="button" class="danger" data-action="toggle-reject">Reject</button>
+  </div>
+  <div id="reject-box" class="reject-box">
+    <div class="field">
+      <label for="reject-reason">Reason (optional)</label>
+      <input id="reject-reason" type="text" placeholder="Why are you rejecting this?">
+    </div>
+    <div class="actions">
+      <button type="button" class="danger" data-action="confirm-reject">Confirm reject</button>
+      <button type="button" data-action="cancel-reject">Cancel</button>
+    </div>
+  </div>
+  <p id="err" class="error" role="alert"></p>
+{{else}}
+  <div class="row">
+    <p class="{{if eq .Status "applied"}}status-ok{{else if eq .Status "rejected"}}status-bad{{else}}muted{{end}}">
+      {{if eq .Status "applied"}}{{if .StartedRunID}}Approved · run started{{else}}Approved{{end}}{{else if eq .Status "rejected"}}Rejected{{else if eq .Status "withdrawn"}}Withdrawn{{else if eq .Status "expired"}}Expired{{else if eq .Status "stale"}}Stale: workflow changed{{else if eq .Status "undone"}}Undone{{else}}{{.Status}}{{end}}
+    </p>
+    <button type="button" class="link" data-action="signout">Sign out</button>
+  </div>
+  <p id="err" class="error" role="alert"></p>
+{{end}}
+</div>
+<script src="/embed/embed.js"></script>
+</body>
+</html>

@@ -14,6 +14,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const FINISHED_RUN = new Set(["succeeded", "failed", "canceled"]);
 // Live polling backs off and then stops; Refresh always reads again.
 const POLL_STEPS: Array<[number, number]> = [[2 * 60_000, 3_000], [15 * 60_000, 10_000], [60 * 60_000, 30_000]];
+const EMBED_READY_TIMEOUT_MS = 5_000;
 
 type Json = null | boolean | number | string | Json[] | { [k: string]: Json };
 type Obj = { [k: string]: Json };
@@ -62,7 +63,23 @@ let lastRender = ""; // what the card last drew, so a poll that changed nothing 
 const expanded = new Set<string>(); // long blocks the human opened with Show all
 let footEl: HTMLElement | null = null;
 let chatFor = ""; // the target the chat box was made for; it survives redraws
+let embedFor = ""; // the proposal id the approval frame was mounted for; it survives redraws
+let embedFrame: HTMLIFrameElement | null = null;
+let embedState: "idle" | "loading" | "ready" | "unavailable" = "idle";
+let embedTimer: ReturnType<typeof setTimeout> | undefined;
+let currentTheme = "";
 let initialized = false; // the host answered ui/initialize; nothing but it is sent before
+
+function safeOrigin(raw: string): string {
+  try {
+    const u = new URL(raw);
+    return u.protocol === "https:" || u.protocol === "http:" ? u.origin : "";
+  } catch {
+    return "";
+  }
+}
+
+const EMBED_ORIGIN = safeOrigin(document.getElementById("app")?.dataset.embedOrigin ?? "");
 
 function isObj(v: unknown): v is Obj {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -90,6 +107,17 @@ function notify(method: string, params: Obj): void {
 }
 
 window.addEventListener("message", (ev: MessageEvent) => {
+  if (embedFrame && EMBED_ORIGIN && ev.source === embedFrame.contentWindow) {
+    if (ev.origin === EMBED_ORIGIN) {
+      onEmbedMessage(ev.data);
+      return;
+    }
+    if (ev.origin === "null" && isObj(ev.data) && ev.data.type === "intelligence:embed-unavailable") {
+      onEmbedMessage(ev.data);
+      return;
+    }
+    return;
+  }
   if (ev.source !== host) return;
   const msg: unknown = ev.data;
   if (!isObj(msg) || msg.jsonrpc !== "2.0") return;
@@ -130,8 +158,12 @@ window.addEventListener("message", (ev: MessageEvent) => {
 function applyHostContext(ctx: Obj): void {
   const root = document.documentElement;
   if (ctx.theme === "dark" || ctx.theme === "light") {
+    currentTheme = ctx.theme;
     root.dataset.theme = ctx.theme;
     root.style.colorScheme = ctx.theme;
+    if (embedFrame?.contentWindow && EMBED_ORIGIN) {
+      embedFrame.contentWindow.postMessage({ type: "intelligence:embed-theme", theme: currentTheme }, EMBED_ORIGIN);
+    }
   }
   const styles = isObj(ctx.styles) ? ctx.styles : {};
   const vars = isObj(styles.variables) ? styles.variables : {};
@@ -337,7 +369,74 @@ function schedulePoll(): void {
 function teardown(): void {
   tornDown = true;
   clearTimeout(pollTimer);
+  clearTimeout(embedTimer);
   state.polling = false;
+}
+
+function clearEmbed(slot: Element | null, nextState: "idle" | "loading" | "unavailable"): void {
+  clearTimeout(embedTimer);
+  embedFrame = null;
+  embedState = nextState;
+  if (slot) slot.replaceChildren();
+}
+
+function onEmbedMessage(raw: unknown): void {
+  if (!isObj(raw)) return;
+  const type = typeof raw.type === "string" ? raw.type : "";
+  switch (type) {
+    case "intelligence:embed-ready":
+      clearTimeout(embedTimer);
+      embedState = "ready";
+      if (embedFrame) embedFrame.classList.remove("pending");
+      if (currentTheme && embedFrame?.contentWindow && EMBED_ORIGIN) {
+        embedFrame.contentWindow.postMessage({ type: "intelligence:embed-theme", theme: currentTheme }, EMBED_ORIGIN);
+      }
+      if (footEl) footEl.textContent = footText();
+      reportSize();
+      return;
+    case "intelligence:embed-height":
+      if (embedFrame && typeof raw.height === "number" && Number.isFinite(raw.height) && raw.height > 0) {
+        embedFrame.style.height = Math.min(800, Math.max(40, Math.ceil(raw.height))) + "px";
+        reportSize();
+      }
+      return;
+    case "intelligence:embed-decided":
+      pollStarted = Date.now();
+      void refreshStatus().then(() => schedulePoll());
+      return;
+    case "intelligence:embed-unavailable":
+      clearEmbed(document.querySelector(".embed-slot"), "unavailable");
+      if (footEl) footEl.textContent = footText();
+      reportSize();
+      return;
+  }
+}
+
+function syncEmbed(slot: Element, t: Target | null): void {
+  const wantID = t && t.kind === "proposal" && EMBED_ORIGIN && safeOrigin(t.url) === EMBED_ORIGIN ? t.id : "";
+  if (!wantID) {
+    if (embedFor) {
+      embedFor = "";
+      clearEmbed(slot, "idle");
+    }
+    return;
+  }
+  if (wantID === embedFor) return;
+  embedFor = wantID;
+  clearEmbed(slot, "loading");
+  const frame = document.createElement("iframe");
+  frame.className = "embed-frame pending";
+  frame.title = "Intelligence proposal approval";
+  frame.src = EMBED_ORIGIN + "/embed/workflow-proposals/" + wantID + (currentTheme ? "?theme=" + currentTheme : "");
+  embedFrame = frame;
+  slot.replaceChildren(frame);
+  embedTimer = setTimeout(() => {
+    if (embedState === "loading") {
+      clearEmbed(slot, "unavailable");
+      if (footEl) footEl.textContent = footText();
+      reportSize();
+    }
+  }, EMBED_READY_TIMEOUT_MS);
 }
 
 // statusLabel turns proposal and run statuses into the words and colour the card shows.
@@ -478,9 +577,13 @@ function lineDiff(before: string, after: string): string {
 
 function footText(): string {
   const checked = state.checkedAt ? "Checked " + state.checkedAt.toLocaleTimeString() + (state.polling ? " · updating live" : "") + ". " : "";
-  return checked + (state.target?.kind === "ask"
-    ? "Only you can answer, in Intelligence; this card cannot reply for you."
-    : "Approve or reject in Intelligence; this card cannot approve anything.");
+  if (state.target?.kind === "ask") {
+    return checked + "Only you can answer, in Intelligence; this card cannot reply for you.";
+  }
+  if (embedState === "ready") {
+    return checked + "Inline approvals below run in Intelligence’s own browser session, not this MCP token.";
+  }
+  return checked + "Approve or reject in Intelligence; this card cannot approve anything.";
 }
 
 // render draws the card. The card body is redrawn only when what it shows changed (a poll that
@@ -497,12 +600,14 @@ function render(): void {
   lastRender = sig;
   let shell = app.querySelector("article.card");
   let body = app.querySelector(".card-body");
+  let embedSlot = app.querySelector(".embed-slot");
   let chatSlot = app.querySelector(".chat-slot");
-  if (!shell || !body || !chatSlot) {
+  if (!shell || !body || !embedSlot || !chatSlot) {
     shell = el("article", "card");
     body = el("div", "card-body");
+    embedSlot = el("div", "embed-slot");
     chatSlot = el("div", "chat-slot");
-    shell.append(body, chatSlot);
+    shell.append(body, embedSlot, chatSlot);
     app.replaceChildren(shell);
   }
   const card = el("div", "card-body");
@@ -515,6 +620,7 @@ function render(): void {
     head.append(el("span", "kind", "Intelligence"), pill("Not queued", "bad"));
     card.append(head, el("p", "error", state.toolError));
     body.replaceWith(card);
+    syncEmbed(embedSlot, null);
     chatSlot.replaceChildren();
     chatFor = "";
     footEl = null;
@@ -596,6 +702,7 @@ function render(): void {
   card.append(footEl);
 
   body.replaceWith(card);
+  syncEmbed(embedSlot, t);
   const chatKey = t ? t.kind + ":" + t.id : "";
   if (chatKey !== chatFor) {
     chatFor = chatKey;

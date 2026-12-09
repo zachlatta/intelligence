@@ -1507,10 +1507,12 @@ renders MCP Apps, such as T3 Code, shows a proposal or a run's waiting ask inlin
   `_meta.ui.resourceUri: "ui://intelligence/review"` (visible to the model and the app).
 - `resources/list` and `resources/read` (same bearer token and Origin check as the tools) serve
   that one resource: a self-contained HTML document of a few tens of KB, with `mimeType:
-  "text/html;profile=mcp-app"` and `_meta.ui` asking for no CSP domains, no permissions and a
-  border. `resources/templates/list` is empty; any other URI is error `-32002`. Its source is
-  `internal/web/mcpapp/review.html` plus the bundle of `internal/web/ts/mcp_app.ts`, inlined at
-  startup.
+  "text/html;profile=mcp-app"` and `_meta.ui` asking for no `connectDomains`, `resourceDomains` or
+  `baseUriDomains`, no permissions and a border. When `PUBLIC_URL` is configured, its origin is
+  declared as the sole `frameDomains` entry so the card can frame Intelligence's own same-origin
+  approval panel (`/embed/workflow-proposals/{id}`). `resources/templates/list` is empty; any other
+  URI is error `-32002`. Its source is `internal/web/mcpapp/review.html` plus the bundle of
+  `internal/web/ts/mcp_app.ts`, inlined at startup.
 - The card speaks the app side of the bridge over `postMessage` (JSON-RPC 2.0): `ui/initialize`
   (theme and the host's CSS variables, such as `--background`, `--foreground`, `--card`,
   `--border`, `--primary`, `--destructive` and `--radius`, with light and dark fallbacks),
@@ -1519,21 +1521,31 @@ renders MCP Apps, such as T3 Code, shows a proposal or a run's waiting ask inlin
   run brief or a line diff of a workflow update, the run's question, the prefill's recommendation,
   note and drafted reply, and the current status. It reads only with the read-only `query` tool,
   every few seconds at first and less often for up to an hour (Refresh reads again), so it turns
-  to Approved, Rejected, Running or Answered as soon as the human acts in the browser.
+  to Approved, Rejected, Running or Answered as soon as the human acts.
   `workflow_prefill` results carry `reviewURL`, the page the card opens.
+- **Inline proposal approval.** When `PUBLIC_URL` is configured, the card frames
+  `<PUBLIC_URL>/embed/workflow-proposals/{id}` inside the card. Inside that same-origin Intelligence
+  frame, the human signs in once (`POST /embed/api/session`) with their account username and
+  password, receiving an `HttpOnly`, `Secure`, `SameSite=None`, `Partitioned` cookie
+  (`intelligence_embed_session`, `Path=/embed/`, recorded in `sessions` with `kind = 'embed'`).
+  Approve and reject (`POST /embed/api/workflow-proposals/{id}/approve|reject`) require that embed
+  cookie, `sameOrigin`, `application/json` and a per-session, per-proposal `X-CSRF-Token` derived
+  with HMAC-SHA256 from the raw cookie token (never stored in Postgres, so read-only SQL cannot
+  read or compute it). `Authorization` headers and main `SameSite=Lax` browser cookies are refused
+  on `/embed/*`, and embed cookies are refused on main Intelligence routes. Without `PUBLIC_URL`,
+  third-party/partitioned cookies, `allow-same-origin` on the host sandbox, or a frame that loads,
+  the card hides the frame and falls back to **Open in Intelligence** (`ui/open-link`) and live
+  polling.
 
-Threat model. Approval stays in the signed-in browser; the card adds no write path. An MCP token
-still authorizes no approval, rejection, undo, sign-off or answer, and no tool does those. The
-card's iframe has an opaque origin (`Origin: null`, cross-site), so even a browser that holds an
-Intelligence session cookie gets 403 from the session routes, which require a same-origin
-request. Inline approval was rejected: the only channel from the card is its host, which also
-runs the model and holds the MCP token, so a button there could be pressed by the host or a
-prompt-injected model, and nothing it sends could prove a human did it. The card's Open in
-Intelligence button asks the host to open the review page or the run page (`ui/open-link`), where
-the human approves or answers. Everything the card shows is set as text, never parsed as HTML; it
-interpolates only checked UUIDs into its SQL; it has no network access of its own. Tests:
-`TestMCPApps*`, `TestMCPReviewApp*`, `ts/mcp_app.test.ts`, and `TestMCPAppBrowser` (set
-`MCP_APP_BROWSER_OUT`) in headless Chromium, as a sandboxed iframe under a strict CSP.
+Threat model. Approval stays behind an authenticated human browser session; the MCP token adds no
+write path. An MCP token still authorizes no approval, rejection, undo, sign-off or answer, no MCP
+tool does those, `resources/read` returns no secrets or CSRF tokens, and `/embed/*` refuses any
+`Authorization` header. The inner approval iframe runs on Intelligence's own origin, isolated by
+Same-Origin Policy from both the outer MCP App iframe and the host, and never accepts action
+commands over `postMessage`. Everything the outer card shows is set as text, never parsed as HTML;
+it interpolates only checked UUIDs into its SQL; it has no network access of its own. Tests:
+`TestMCPApps*`, `TestMCPEmbed*`, `TestMCPReviewApp*`, `ts/mcp_app.test.ts`, `TestMCPAppBrowser`
+and `TestMCPEmbedApprovalBrowser` (set `MCP_APP_BROWSER_OUT`) in headless Chromium.
 
 ### Accounts and host keys
 

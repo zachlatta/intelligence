@@ -478,6 +478,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	}
 	mux.HandleFunc("GET /workflow-proposals", a.page(proposalsPage))
 	mux.HandleFunc("GET /workflow-proposals/{id}", a.page(func(v viewer) http.HandlerFunc { return proposalPage(cfg, v) }))
+	a.mcpEmbedRoutes(mux)
 	mux.HandleFunc("GET /workflows/{id}/versions/{version}", a.page(workflowVersionPage))
 	mux.HandleFunc("POST /api/workflows", a.write(a.createWorkflow))
 	mux.HandleFunc("POST /api/model-groups", a.write(a.saveModelGroup))

@@ -37,8 +37,9 @@ afterEach(async () => {
   env = undefined;
 });
 
-function start(answer: (sql: string) => unknown): Host {
-  env = installDom({ html: `<head></head><body><main id="app"></main></body>` });
+function start(answer: (sql: string) => unknown, embedOrigin = ""): Host {
+  const attr = embedOrigin ? ` data-embed-origin="${embedOrigin}"` : "";
+  env = installDom({ html: `<head></head><body><main id="app"${attr}></main></body>` });
   const win = env.window as unknown as Window;
   const h: Host = {
     sent: [],
@@ -233,5 +234,68 @@ describe("mcp review app", () => {
     expect(text()).toContain("Not now");
     expect(text()).toContain(`-         "title": "Build"`);
     expect(text()).toContain(`+         "title": "Build and test"`);
+  });
+
+  test("mounts same-origin approval frame when embed origin is set, refreshes on decision, and falls back when unavailable", async () => {
+    let status = "pending";
+    const h = start((sql) => {
+      if (sql.includes("mcp-app:proposal-")) {
+        return sqlResult({ id: PROPOSAL, operation: "run", effective_status: status, summary: "Ship it", workflow_name: "Deploy" });
+      }
+      return { isError: false, structuredContent: { columns: [], rows: [], rowCount: 0, truncated: false }, content: [] };
+    }, ORIGIN);
+    await settle();
+    h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}` } } });
+    await settle();
+
+    const frame = document.querySelector("iframe.embed-frame") as HTMLIFrameElement | null;
+    expect(frame).not.toBeNull();
+    expect(frame!.src).toBe(`${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?theme=dark`);
+    expect(frame!.classList.contains("pending")).toBe(true);
+
+    // Messages from another origin are ignored.
+    env!.window.dispatchEvent(new MessageEvent("message", {
+      origin: "https://evil.example",
+      source: frame!.contentWindow as unknown as Window,
+      data: { type: "intelligence:embed-ready" },
+    }) as never);
+    expect(frame!.classList.contains("pending")).toBe(true);
+
+    // Ready + height from the configured embed origin reveal and size the frame.
+    env!.window.dispatchEvent(new MessageEvent("message", {
+      origin: ORIGIN,
+      source: frame!.contentWindow as unknown as Window,
+      data: { type: "intelligence:embed-ready" },
+    }) as never);
+    expect(frame!.classList.contains("pending")).toBe(false);
+    expect(text()).toContain("Intelligence’s own browser session");
+
+    env!.window.dispatchEvent(new MessageEvent("message", {
+      origin: ORIGIN,
+      source: frame!.contentWindow as unknown as Window,
+      data: { type: "intelligence:embed-height", height: 142 },
+    }) as never);
+    expect(frame!.style.height).toBe("142px");
+
+    // embed-decided immediately refreshes status via query.
+    const queriesBefore = h.queries.length;
+    status = "applied";
+    env!.window.dispatchEvent(new MessageEvent("message", {
+      origin: ORIGIN,
+      source: frame!.contentWindow as unknown as Window,
+      data: { type: "intelligence:embed-decided", proposalId: PROPOSAL, decision: "approve" },
+    }) as never);
+    await settle();
+    expect(h.queries.length).toBeGreaterThan(queriesBefore);
+    expect(text()).toContain("Approved");
+
+    // embed-unavailable removes the frame and restores read-only fallback copy.
+    env!.window.dispatchEvent(new MessageEvent("message", {
+      origin: ORIGIN,
+      source: frame!.contentWindow as unknown as Window,
+      data: { type: "intelligence:embed-unavailable", reason: "cookies-blocked" },
+    }) as never);
+    expect(document.querySelector("iframe.embed-frame")).toBeNull();
+    expect(text()).toContain("this card cannot approve anything");
   });
 });

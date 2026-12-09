@@ -1,0 +1,309 @@
+package web
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	_ "embed"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"html/template"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/workflow"
+)
+
+// embedSessionCookie is the HttpOnly, Partitioned, SameSite=None cookie for the
+// same-origin approval frame embedded inside an MCP Apps review card (such as T3 Code).
+// Its Path is restricted to /embed/ so browsers never attach it to main Intelligence routes,
+// and its DB session kind ('embed') is refused by main browser routes even if replayed.
+const embedSessionCookie = "intelligence_embed_session"
+
+//go:embed mcpapp/embed_proposal.html
+var embedProposalHTML string
+
+//go:embed dist/mcp_embed.js
+var mcpEmbedJS []byte
+
+var (
+	embedProposalTmpl = template.Must(template.New("embed_proposal.html").Parse(embedProposalHTML))
+	mcpEmbedScript    = asset("mcp_embed.js", "text/javascript; charset=utf-8", mcpEmbedJS)
+)
+
+// embedOrigin returns the normalized browser-facing origin from PUBLIC_URL when configured,
+// or "" when unset or invalid. Without an explicit PUBLIC_URL, the MCP App does not frame
+// Intelligence and falls back to opening the review link in the browser.
+func embedOrigin(cfg Config) string {
+	raw := strings.TrimSpace(cfg.PublicURL)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil {
+		return ""
+	}
+	if u.Scheme != "https" && u.Scheme != "http" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+func embedSessionCookieFor(token string, expires time.Time) *http.Cookie {
+	return &http.Cookie{
+		Name:        embedSessionCookie,
+		Value:       token,
+		Path:        "/embed/",
+		Expires:     expires,
+		MaxAge:      int(time.Until(expires).Seconds()),
+		HttpOnly:    true,
+		Secure:      true,
+		SameSite:    http.SameSiteNoneMode,
+		Partitioned: true,
+	}
+}
+
+func clearEmbedSessionCookie() *http.Cookie {
+	return &http.Cookie{
+		Name:        embedSessionCookie,
+		Path:        "/embed/",
+		MaxAge:      -1,
+		HttpOnly:    true,
+		Secure:      true,
+		SameSite:    http.SameSiteNoneMode,
+		Partitioned: true,
+	}
+}
+
+// embedCSRFToken derives a per-session, per-scope CSRF token from the raw embed session
+// token. Postgres stores only sha256(sessionToken), so a read-only SQL query (including
+// via an MCP token) cannot read or compute this value.
+func embedCSRFToken(sessionToken, scope string) string {
+	mac := hmac.New(sha256.New, []byte(sessionToken))
+	_, _ = mac.Write([]byte("intelligence-embed-csrf:v1:"))
+	_, _ = mac.Write([]byte(scope))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func validEmbedCSRF(sessionToken, scope, got string) bool {
+	if sessionToken == "" || got == "" {
+		return false
+	}
+	return hmac.Equal([]byte(got), []byte(embedCSRFToken(sessionToken, scope)))
+}
+
+func refuseEmbedAuthHeader(w http.ResponseWriter, r *http.Request) bool {
+	if r.Header.Get("Authorization") != "" {
+		http.Error(w, "bearer tokens are not accepted for embedded approval", http.StatusUnauthorized)
+		return false
+	}
+	return true
+}
+
+func (a *app) embedViewerOf(r *http.Request) (viewer, string, error) {
+	c, err := r.Cookie(embedSessionCookie)
+	if err != nil {
+		return viewer{}, "", accounts.ErrNoSession
+	}
+	session, err := a.store.EmbedSession(r.Context(), c.Value)
+	if err != nil {
+		return viewer{}, "", err
+	}
+	p, err := a.store.Reader(r.Context(), session.Account)
+	if err != nil {
+		return viewer{}, "", err
+	}
+	signedInAs(r, session.Account.ID)
+	return viewer{acct: session.Account, pool: p, reg: fleet.New(p)}, c.Value, nil
+}
+
+func (a *app) mcpEmbedRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /embed/embed.js", mcpEmbedScript)
+	mux.HandleFunc("GET /embed/workflow-proposals/{id}", a.embedProposalPage)
+	mux.HandleFunc("POST /embed/api/session", a.embedSignIn)
+	mux.HandleFunc("DELETE /embed/api/session", a.embedSignOut)
+	for _, action := range []string{"approve", "reject"} {
+		mux.HandleFunc("POST /embed/api/workflow-proposals/{id}/"+action, a.embedDecideProposal(action))
+	}
+}
+
+type embedProposalPageData struct {
+	State             string
+	Theme             string
+	Username          string
+	ProposalID        string
+	Operation         string
+	Status            string
+	StartedRunID      string
+	Pending           bool
+	SecretsConfigured bool
+	SecretSlots       []workflow.SecretRequest
+	CSRF              string
+	LogoutCSRF        string
+}
+
+func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'")
+	if !refuseEmbedAuthHeader(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	if !proposalIDRe.MatchString(id) {
+		http.Error(w, "invalid proposal id", http.StatusBadRequest)
+		return
+	}
+	theme := r.URL.Query().Get("theme")
+	if theme != "light" && theme != "dark" {
+		theme = ""
+	}
+	data := embedProposalPageData{
+		State:      "signed-out",
+		Theme:      theme,
+		ProposalID: id,
+	}
+	v, tok, err := a.embedViewerOf(r)
+	if err != nil && !errors.Is(err, accounts.ErrNoSession) {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if err == nil {
+		data.Username = v.acct.Username
+		data.LogoutCSRF = embedCSRFToken(tok, "session:logout")
+		var slotsJSON []byte
+		qErr := v.pool.QueryRow(r.Context(), `SELECT operation, effective_status, coalesce(started_run_id::text, ''), secret_slots
+			FROM workflow_proposal_status WHERE id = $1`, id).
+			Scan(&data.Operation, &data.Status, &data.StartedRunID, &slotsJSON)
+		switch {
+		case errors.Is(qErr, pgx.ErrNoRows):
+			data.State = "not-found"
+		case qErr != nil:
+			http.Error(w, qErr.Error(), http.StatusInternalServerError)
+			return
+		default:
+			data.State = "signed-in"
+			data.Pending = data.Status == "pending"
+			data.SecretsConfigured = a.cfg.SecretBox != nil
+			data.CSRF = embedCSRFToken(tok, "proposal:"+id)
+			if len(slotsJSON) > 0 {
+				_ = json.Unmarshal(slotsJSON, &data.SecretSlots)
+			}
+		}
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = embedProposalTmpl.Execute(w, data)
+}
+
+func (a *app) embedSignIn(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !refuseEmbedAuthHeader(w, r) {
+		return
+	}
+	if !sameOrigin(r) {
+		http.Error(w, "cross-site request refused", http.StatusForbidden)
+		return
+	}
+	if !requireJSON(w, r) {
+		return
+	}
+	var req struct{ Username, Password string }
+	if !decode(w, r, &req) {
+		return
+	}
+	acct, err := a.store.Authenticate(r.Context(), req.Username, req.Password)
+	if err != nil {
+		accountError(w, err)
+		return
+	}
+	tok, expires, err := a.store.StartEmbedSession(r.Context(), acct, accounts.SessionMetadata{
+		UserAgent:       r.UserAgent(),
+		CreatedFromPath: "/embed",
+	})
+	if err != nil {
+		accountError(w, err)
+		return
+	}
+	http.SetCookie(w, embedSessionCookieFor(tok, expires))
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *app) embedSignOut(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !refuseEmbedAuthHeader(w, r) {
+		return
+	}
+	if !sameOrigin(r) {
+		http.Error(w, "cross-site request refused", http.StatusForbidden)
+		return
+	}
+	_, tok, err := a.embedViewerOf(r)
+	if errors.Is(err, accounts.ErrNoSession) {
+		http.Error(w, "not signed in", http.StatusUnauthorized)
+		return
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !validEmbedCSRF(tok, "session:logout", r.Header.Get("X-CSRF-Token")) {
+		http.Error(w, "invalid CSRF token", http.StatusForbidden)
+		return
+	}
+	if err := a.store.EndSession(r.Context(), tok); err != nil {
+		accountError(w, err)
+		return
+	}
+	http.SetCookie(w, clearEmbedSessionCookie())
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *app) embedDecideProposal(action string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if !refuseEmbedAuthHeader(w, r) {
+			return
+		}
+		if !sameOrigin(r) {
+			http.Error(w, "cross-site request refused", http.StatusForbidden)
+			return
+		}
+		v, tok, err := a.embedViewerOf(r)
+		if errors.Is(err, accounts.ErrNoSession) {
+			http.Error(w, "sign in first", http.StatusUnauthorized)
+			return
+		}
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if !requireJSON(w, r) {
+			return
+		}
+		id := r.PathValue("id")
+		if !proposalIDRe.MatchString(id) {
+			http.Error(w, "invalid proposal id", http.StatusBadRequest)
+			return
+		}
+		if !validEmbedCSRF(tok, "proposal:"+id, r.Header.Get("X-CSRF-Token")) {
+			http.Error(w, "invalid CSRF token", http.StatusForbidden)
+			return
+		}
+		var body decideProposalRequest
+		if !decodeJSON(w, r, &body) {
+			return
+		}
+		if err := a.wf.DecideWithSecrets(r.Context(), v.acct.ID, v.acct.Username, id, action, body.Reason, body.Secrets); err != nil {
+			workflowError(w, err)
+			return
+		}
+		writeJSON(w, decideProposalResponse{Decision: action})
+	}
+}

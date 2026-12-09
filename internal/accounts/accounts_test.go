@@ -92,6 +92,50 @@ func TestSessions(t *testing.T) {
 	}
 }
 
+func TestEmbedSessionsAreScopedApartFromBrowserSessions(t *testing.T) {
+	t.Parallel()
+	s, d := store(t)
+	a, _ := s.Create(ctx, "ann", goodPassword)
+
+	browserTok, _, err := s.StartSession(ctx, a, accounts.SessionMetadata{CreatedFromPath: "/login"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	embedTok, exp, err := s.StartEmbedSession(ctx, a, accounts.SessionMetadata{CreatedFromPath: "/embed/workflow-proposals/{id}"})
+	if err != nil || len(embedTok) < 40 || exp.Before(time.Now().Add(29*24*time.Hour)) {
+		t.Fatalf("embed session %q %v %v", embedTok, exp, err)
+	}
+
+	// Each kind validates only with its own lookup.
+	if got, err := s.EmbedSession(ctx, embedTok); err != nil || got.ID != a.ID || got.Username != "ann" {
+		t.Fatalf("EmbedSession(embedTok) = %+v %v", got, err)
+	}
+	if _, err := s.Session(ctx, embedTok); !errors.Is(err, accounts.ErrNoSession) {
+		t.Errorf("Session accepted an embed token: %v", err)
+	}
+	if _, err := s.EmbedSession(ctx, browserTok); !errors.Is(err, accounts.ErrNoSession) {
+		t.Errorf("EmbedSession accepted a browser token: %v", err)
+	}
+
+	// The kind column is readable through the account's read-only role.
+	ro, err := s.Reader(ctx, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var embedCount int
+	if err := ro.QueryRow(ctx, "SELECT count(*) FROM sessions WHERE kind = 'embed'").Scan(&embedCount); err != nil || embedCount != 1 {
+		t.Errorf("ro embed count = %d %v", embedCount, err)
+	}
+	// Password change revokes embed sessions too.
+	if err := s.ChangePassword(ctx, a.ID, goodPassword, "a brand new password"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EmbedSession(ctx, embedTok); !errors.Is(err, accounts.ErrNoSession) {
+		t.Errorf("embed session survived password change: %v", err)
+	}
+	_ = d
+}
+
 func TestChangingThePasswordEndsOtherSessions(t *testing.T) {
 	t.Parallel()
 	s, _ := store(t)

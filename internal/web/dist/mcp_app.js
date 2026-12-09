@@ -4,6 +4,7 @@
   var UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
   var FINISHED_RUN = new Set(["succeeded", "failed", "canceled"]);
   var POLL_STEPS = [[2 * 60000, 3000], [15 * 60000, 1e4], [60 * 60000, 30000]];
+  var EMBED_READY_TIMEOUT_MS = 5000;
   var state = {
     args: {},
     toolError: "",
@@ -26,7 +27,21 @@
   var expanded = new Set;
   var footEl = null;
   var chatFor = "";
+  var embedFor = "";
+  var embedFrame = null;
+  var embedState = "idle";
+  var embedTimer;
+  var currentTheme = "";
   var initialized = false;
+  function safeOrigin(raw) {
+    try {
+      const u = new URL(raw);
+      return u.protocol === "https:" || u.protocol === "http:" ? u.origin : "";
+    } catch {
+      return "";
+    }
+  }
+  var EMBED_ORIGIN = safeOrigin(document.getElementById("app")?.dataset.embedOrigin ?? "");
   function isObj(v) {
     return typeof v === "object" && v !== null && !Array.isArray(v);
   }
@@ -49,6 +64,17 @@
     post({ jsonrpc: "2.0", method, params });
   }
   window.addEventListener("message", (ev) => {
+    if (embedFrame && EMBED_ORIGIN && ev.source === embedFrame.contentWindow) {
+      if (ev.origin === EMBED_ORIGIN) {
+        onEmbedMessage(ev.data);
+        return;
+      }
+      if (ev.origin === "null" && isObj(ev.data) && ev.data.type === "intelligence:embed-unavailable") {
+        onEmbedMessage(ev.data);
+        return;
+      }
+      return;
+    }
     if (ev.source !== host)
       return;
     const msg = ev.data;
@@ -95,8 +121,12 @@
   function applyHostContext(ctx) {
     const root = document.documentElement;
     if (ctx.theme === "dark" || ctx.theme === "light") {
+      currentTheme = ctx.theme;
       root.dataset.theme = ctx.theme;
       root.style.colorScheme = ctx.theme;
+      if (embedFrame?.contentWindow && EMBED_ORIGIN) {
+        embedFrame.contentWindow.postMessage({ type: "intelligence:embed-theme", theme: currentTheme }, EMBED_ORIGIN);
+      }
     }
     const styles = isObj(ctx.styles) ? ctx.styles : {};
     const vars = isObj(styles.variables) ? styles.variables : {};
@@ -288,7 +318,78 @@ ORDER BY created_at DESC, id LIMIT 1`;
   function teardown() {
     tornDown = true;
     clearTimeout(pollTimer);
+    clearTimeout(embedTimer);
     state.polling = false;
+  }
+  function clearEmbed(slot, nextState) {
+    clearTimeout(embedTimer);
+    embedFrame = null;
+    embedState = nextState;
+    if (slot)
+      slot.replaceChildren();
+  }
+  function onEmbedMessage(raw) {
+    if (!isObj(raw))
+      return;
+    const type = typeof raw.type === "string" ? raw.type : "";
+    switch (type) {
+      case "intelligence:embed-ready":
+        clearTimeout(embedTimer);
+        embedState = "ready";
+        if (embedFrame)
+          embedFrame.classList.remove("pending");
+        if (currentTheme && embedFrame?.contentWindow && EMBED_ORIGIN) {
+          embedFrame.contentWindow.postMessage({ type: "intelligence:embed-theme", theme: currentTheme }, EMBED_ORIGIN);
+        }
+        if (footEl)
+          footEl.textContent = footText();
+        reportSize();
+        return;
+      case "intelligence:embed-height":
+        if (embedFrame && typeof raw.height === "number" && Number.isFinite(raw.height) && raw.height > 0) {
+          embedFrame.style.height = Math.min(800, Math.max(40, Math.ceil(raw.height))) + "px";
+          reportSize();
+        }
+        return;
+      case "intelligence:embed-decided":
+        pollStarted = Date.now();
+        refreshStatus().then(() => schedulePoll());
+        return;
+      case "intelligence:embed-unavailable":
+        clearEmbed(document.querySelector(".embed-slot"), "unavailable");
+        if (footEl)
+          footEl.textContent = footText();
+        reportSize();
+        return;
+    }
+  }
+  function syncEmbed(slot, t) {
+    const wantID = t && t.kind === "proposal" && EMBED_ORIGIN && safeOrigin(t.url) === EMBED_ORIGIN ? t.id : "";
+    if (!wantID) {
+      if (embedFor) {
+        embedFor = "";
+        clearEmbed(slot, "idle");
+      }
+      return;
+    }
+    if (wantID === embedFor)
+      return;
+    embedFor = wantID;
+    clearEmbed(slot, "loading");
+    const frame = document.createElement("iframe");
+    frame.className = "embed-frame pending";
+    frame.title = "Intelligence proposal approval";
+    frame.src = EMBED_ORIGIN + "/embed/workflow-proposals/" + wantID + (currentTheme ? "?theme=" + currentTheme : "");
+    embedFrame = frame;
+    slot.replaceChildren(frame);
+    embedTimer = setTimeout(() => {
+      if (embedState === "loading") {
+        clearEmbed(slot, "unavailable");
+        if (footEl)
+          footEl.textContent = footText();
+        reportSize();
+      }
+    }, EMBED_READY_TIMEOUT_MS);
   }
   function statusLabel() {
     const t = state.target;
@@ -448,7 +549,13 @@ ORDER BY created_at DESC, id LIMIT 1`;
   }
   function footText() {
     const checked = state.checkedAt ? "Checked " + state.checkedAt.toLocaleTimeString() + (state.polling ? " · updating live" : "") + ". " : "";
-    return checked + (state.target?.kind === "ask" ? "Only you can answer, in Intelligence; this card cannot reply for you." : "Approve or reject in Intelligence; this card cannot approve anything.");
+    if (state.target?.kind === "ask") {
+      return checked + "Only you can answer, in Intelligence; this card cannot reply for you.";
+    }
+    if (embedState === "ready") {
+      return checked + "Inline approvals below run in Intelligence’s own browser session, not this MCP token.";
+    }
+    return checked + "Approve or reject in Intelligence; this card cannot approve anything.";
   }
   function render() {
     const app = document.getElementById("app");
@@ -462,12 +569,14 @@ ORDER BY created_at DESC, id LIMIT 1`;
     lastRender = sig;
     let shell = app.querySelector("article.card");
     let body = app.querySelector(".card-body");
+    let embedSlot = app.querySelector(".embed-slot");
     let chatSlot = app.querySelector(".chat-slot");
-    if (!shell || !body || !chatSlot) {
+    if (!shell || !body || !embedSlot || !chatSlot) {
       shell = el("article", "card");
       body = el("div", "card-body");
+      embedSlot = el("div", "embed-slot");
       chatSlot = el("div", "chat-slot");
-      shell.append(body, chatSlot);
+      shell.append(body, embedSlot, chatSlot);
       app.replaceChildren(shell);
     }
     const card = el("div", "card-body");
@@ -479,6 +588,7 @@ ORDER BY created_at DESC, id LIMIT 1`;
       head.append(el("span", "kind", "Intelligence"), pill("Not queued", "bad"));
       card.append(head, el("p", "error", state.toolError));
       body.replaceWith(card);
+      syncEmbed(embedSlot, null);
       chatSlot.replaceChildren();
       chatFor = "";
       footEl = null;
@@ -558,6 +668,7 @@ ORDER BY created_at DESC, id LIMIT 1`;
     footEl = el("p", "foot", footText());
     card.append(footEl);
     body.replaceWith(card);
+    syncEmbed(embedSlot, t);
     const chatKey = t ? t.kind + ":" + t.id : "";
     if (chatKey !== chatFor) {
       chatFor = chatKey;

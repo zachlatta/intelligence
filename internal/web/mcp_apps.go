@@ -3,6 +3,7 @@ package web
 import (
 	_ "embed"
 	"encoding/json"
+	"html"
 	"net/http"
 	"strings"
 
@@ -13,11 +14,13 @@ import (
 // one self-contained HTML app, the review card, as a ui:// resource, and propose_mutation and
 // workflow_prefill name it in tools/list so an MCP Apps host renders it beside their results.
 //
-// The app only reads. It gets the tool's input and result from its host, reads live status
-// through the read-only query tool, and opens the proposal's review page or the run page in the
-// human's browser (ui/open-link). Approving, rejecting, undoing, signing off and answering stay in
-// that signed-in browser: an MCP token never authorizes them, and the app's sandboxed iframe has
-// an opaque origin, so the browser routes refuse it even if it held a session cookie.
+// The outer card only reads through the read-only query tool. When PUBLIC_URL is configured, the
+// resource declares PUBLIC_URL's origin as its sole CSP frameDomain so the card can frame
+// Intelligence's own /embed/workflow-proposals/{id} page, where the human signs in once with an
+// HttpOnly, Partitioned, SameSite=None embed cookie (scoped to /embed/) and approves or rejects
+// with a per-session, per-proposal CSRF token. An MCP token never authorizes approval, rejection,
+// undo, sign-off or answers. Without PUBLIC_URL, third-party cookies, or a frame that loads, the
+// card falls back to opening the review page in the browser (ui/open-link) and keeps polling.
 
 const (
 	mcpAppsExtension = "io.modelcontextprotocol/ui"
@@ -51,33 +54,48 @@ func mcpUIToolMeta() map[string]any {
 	return map[string]any{"ui": map[string]any{"resourceUri": mcpReviewAppURI, "visibility": []string{"model", "app"}}}
 }
 
-// mcpUIResourceMeta declares what the app needs from its sandbox: no domains at all (it talks
-// only to its host over postMessage) and no device permissions.
-func mcpUIResourceMeta() map[string]any {
+// mcpReviewAppDoc returns the review card HTML, stamping data-embed-origin on <main id="app">
+// when PUBLIC_URL is configured so the card knows the exact origin it may frame.
+func mcpReviewAppDoc(cfg Config) string {
+	origin := embedOrigin(cfg)
+	if origin == "" {
+		return mcpReviewAppHTML
+	}
+	return strings.Replace(mcpReviewAppHTML, `<main id="app"></main>`, `<main id="app" data-embed-origin="`+html.EscapeString(origin)+`"></main>`, 1)
+}
+
+// mcpUIResourceMeta declares what the app needs from its sandbox: no network or asset domains
+// and no device permissions. When PUBLIC_URL is configured, its origin is the sole frameDomain
+// so the card can frame Intelligence's own same-origin approval panel.
+func mcpUIResourceMeta(cfg Config) map[string]any {
 	none := []string{}
+	frameDomains := none
+	if origin := embedOrigin(cfg); origin != "" {
+		frameDomains = []string{origin}
+	}
 	return map[string]any{"ui": map[string]any{
-		"csp":           map[string][]string{"connectDomains": none, "resourceDomains": none, "frameDomains": none, "baseUriDomains": none},
+		"csp":           map[string][]string{"connectDomains": none, "resourceDomains": none, "frameDomains": frameDomains, "baseUriDomains": none},
 		"permissions":   map[string]any{},
 		"prefersBorder": true,
 	}}
 }
 
-func mcpResources() []map[string]any {
+func mcpResources(cfg Config) []map[string]any {
 	return []map[string]any{{
 		"uri":         mcpReviewAppURI,
 		"name":        "review",
 		"title":       "Intelligence review card",
-		"description": "Inline card for a workflow proposal or a run's waiting ask: details, live status, the prefilled suggestion and an Open in Intelligence button. Read-only; approval and answers stay in the signed-in browser.",
+		"description": "Inline card for a workflow proposal or a run's waiting ask: details, live status, the prefilled suggestion, inline browser-session approval when PUBLIC_URL is configured, and an Open in Intelligence button.",
 		"mimeType":    mcpAppMimeType,
-		"_meta":       mcpUIResourceMeta(),
+		"_meta":       mcpUIResourceMeta(cfg),
 	}}
 }
 
 // mcpResourceCall answers resources/list, resources/templates/list and resources/read.
-func mcpResourceCall(w http.ResponseWriter, id json.RawMessage, method string, params json.RawMessage) {
+func (a *app) mcpResourceCall(w http.ResponseWriter, id json.RawMessage, method string, params json.RawMessage) {
 	switch method {
 	case "resources/list":
-		mcpResult(w, id, map[string]any{"resources": mcpResources()})
+		mcpResult(w, id, map[string]any{"resources": mcpResources(a.cfg)})
 	case "resources/templates/list":
 		mcpResult(w, id, map[string]any{"resourceTemplates": []any{}})
 	case "resources/read":
@@ -93,7 +111,7 @@ func mcpResourceCall(w http.ResponseWriter, id json.RawMessage, method string, p
 			return
 		}
 		mcpResult(w, id, map[string]any{"contents": []any{map[string]any{
-			"uri": mcpReviewAppURI, "mimeType": mcpAppMimeType, "text": mcpReviewAppHTML, "_meta": mcpUIResourceMeta(),
+			"uri": mcpReviewAppURI, "mimeType": mcpAppMimeType, "text": mcpReviewAppDoc(a.cfg), "_meta": mcpUIResourceMeta(a.cfg),
 		}}})
 	}
 }

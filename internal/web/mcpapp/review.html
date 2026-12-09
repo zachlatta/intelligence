@@ -54,6 +54,9 @@ body {
   padding: 12px 14px; display: flex; flex-direction: column; gap: 8px;
 }
 .card-body { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.embed-slot:empty { display: none; }
+.embed-frame { width: 100%; border: 0; display: block; height: 84px; background: transparent; }
+.embed-frame.pending { display: none; }
 .chat-slot:empty { display: none; }
 .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .kind { font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--c-muted); }

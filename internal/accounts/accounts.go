@@ -187,14 +187,29 @@ type SessionMetadata struct {
 	CreatedFromPath string
 }
 
+const (
+	sessionKindBrowser = "browser"
+	sessionKindEmbed   = "embed"
+)
+
 // StartSession signs a browser in as a: the token goes in its cookie.
 func (s *Store) StartSession(ctx context.Context, a Account, meta SessionMetadata) (token string, expires time.Time, err error) {
+	return s.startSession(ctx, a, meta, sessionKindBrowser)
+}
+
+// StartEmbedSession signs a framed MCP App view in as a: its cookie is scoped to /embed/
+// and never accepted by main browser routes.
+func (s *Store) StartEmbedSession(ctx context.Context, a Account, meta SessionMetadata) (token string, expires time.Time, err error) {
+	return s.startSession(ctx, a, meta, sessionKindEmbed)
+}
+
+func (s *Store) startSession(ctx context.Context, a Account, meta SessionMetadata, kind string) (token string, expires time.Time, err error) {
 	token, now := randomToken(), s.Now()
 	expires = now.Add(SessionLife)
 	ua := meta.UserAgent[:min(len(meta.UserAgent), 1024)]
 	ua = strings.ReplaceAll(strings.ToValidUTF8(ua, ""), "\x00", "")
-	_, err = s.p.Exec(ctx, `INSERT INTO sessions (token_hash, account_id, created_at, expires_at, last_seen_at, user_agent, created_from_path)
-		VALUES ($1, $2, $3, $4, $3, $5, $6)`, sha(token), a.ID, now, expires, ua, meta.CreatedFromPath)
+	_, err = s.p.Exec(ctx, `INSERT INTO sessions (token_hash, account_id, created_at, expires_at, last_seen_at, user_agent, created_from_path, kind)
+		VALUES ($1, $2, $3, $4, $3, $5, $6, $7)`, sha(token), a.ID, now, expires, ua, meta.CreatedFromPath, kind)
 	return token, expires, err
 }
 
@@ -205,16 +220,24 @@ type BrowserSession struct {
 }
 
 func (s *Store) Session(ctx context.Context, token string) (BrowserSession, error) {
+	return s.session(ctx, token, sessionKindBrowser)
+}
+
+func (s *Store) EmbedSession(ctx context.Context, token string) (BrowserSession, error) {
+	return s.session(ctx, token, sessionKindEmbed)
+}
+
+func (s *Store) session(ctx context.Context, token, kind string) (BrowserSession, error) {
 	if token == "" {
 		return BrowserSession{}, ErrNoSession
 	}
 	var session BrowserSession
 	// last_seen_at is kept to the minute, so most requests write nothing
 	err := s.p.QueryRow(ctx, `WITH seen AS (
-			UPDATE sessions SET last_seen_at = $2 WHERE token_hash = $1 AND expires_at > $2 AND last_seen_at < $2 - interval '1 minute')
+			UPDATE sessions SET last_seen_at = $2 WHERE token_hash = $1 AND kind = $3 AND expires_at > $2 AND last_seen_at < $2 - interval '1 minute')
 		SELECT a.id, a.username, a.role_name, s.expires_at, s.created_from_path
 		FROM sessions s JOIN accounts a ON a.id = s.account_id
-		WHERE s.token_hash = $1 AND s.expires_at > $2`, sha(token), s.Now()).
+		WHERE s.token_hash = $1 AND s.kind = $3 AND s.expires_at > $2`, sha(token), s.Now(), kind).
 		Scan(&session.ID, &session.Username, &session.Role, &session.ExpiresAt, &session.CreatedFromPath)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return BrowserSession{}, ErrNoSession
