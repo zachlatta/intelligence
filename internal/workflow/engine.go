@@ -2257,92 +2257,7 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 		prompt = fmt.Sprintf("%s\n\n%s\n\n%s", aheadHeading, text, closing)
 	}
 	if r.Status == Waiting {
-		if r.ResumePrompt != "" {
-			prompt += "\n\nWhile you were waiting, the following additional message(s) arrived for this run:" + r.ResumePrompt
-		}
-		var why, admitReason string
-		if r.skipsQueue() {
-			why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.Repo, r.estimate())
-			if why == "" {
-				admitReason = r.skipReason()
-			}
-		} else {
-			why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.Repo, r.estimate(), true)
-		}
-		if err != nil {
-			return err
-		}
-		if why != "" {
-			replyEventID, err := e.eventID(ctx, tx, r, "reply", ptr(r.Step), nil, recorded)
-			if err != nil {
-				return err
-			}
-			if approve {
-				if err := e.event(ctx, tx, r, "signoff_approved", ptr(r.Step), nil, recorded); err != nil {
-					return err
-				}
-			}
-			if err := e.dismissPendingSecrets(ctx, tx, r.ID); err != nil {
-				return err
-			}
-			if err := e.event(ctx, tx, r, "queued", nil, nil, why); err != nil {
-				return err
-			}
-			now := e.Now()
-			if _, err := tx.Exec(ctx, `UPDATE workflow_runs
-				SET status = $2, note = '', queue_reason = $3,
-				    resume_queued_at = $4, resume_prompt = $5, resume_event_id = $6,
-				    updated_at = $4
-				WHERE id = $1`, r.ID, Queued, why, now, prompt, replyEventID); err != nil {
-				return err
-			}
-			r.Status = Queued
-			r.ResumeQueuedAt = &now
-			return e.refreshActivity(ctx, tx, r)
-		}
-		if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "resume", admitReason); err != nil {
-			return err
-		}
-		afterCmd, err := e.cancelOrAwaitPark(ctx, tx, r.ParkCommand)
-		if err != nil {
-			return err
-		}
-		unparkSubs, err := e.parkedSubAgents(ctx, tx, r.ParkCommand, r.Orchestrator)
-		if err != nil {
-			return err
-		}
-		lost, err := undeliveredInputs(ctx, tx, r.ID, e.Now())
-		if err != nil {
-			return err
-		}
-		args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, AfterCommand: afterCmd, UnparkAgents: unparkSubs, Text: withRedelivery(lost, prompt)})
-		c, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.SendMessageKind, args, replyTTL)
-		if err != nil {
-			return err
-		}
-		if err := e.carried(ctx, tx, r, lost, "redelivery", &c.ID); err != nil {
-			return err
-		}
-		if err := e.recordInput(ctx, tx, r, "reply", ptr(r.Step), recorded, c.ID); err != nil {
-			return err
-		}
-		if approve {
-			if err := e.event(ctx, tx, r, "signoff_approved", ptr(r.Step), nil, recorded); err != nil {
-				return err
-			}
-		}
-		if err := e.dismissPendingSecrets(ctx, tx, r.ID); err != nil {
-			return err
-		}
-		now := e.Now()
-		if _, err = tx.Exec(ctx, `UPDATE workflow_runs
-			SET status = $2, note = '', park_command = NULL, resume_prompt = '', dequeued_at = $3,
-			    idle_since = NULL, idle_observation = '', updated_at = $3
-			WHERE id = $1`, r.ID, Running, now); err != nil {
-			return err
-		}
-		r.Status = Running
-		return e.refreshActivity(ctx, tx, r)
+		return e.resumeWaiting(ctx, tx, r, prompt, "reply", recorded, approve)
 	}
 	lost, err := undeliveredInputs(ctx, tx, r.ID, e.Now())
 	if err != nil {
@@ -2375,6 +2290,100 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 		return err
 	}
 	r.Status = after
+	return e.refreshActivity(ctx, tx, r)
+}
+
+// resumeWaiting wakes r, waiting on its ask, with prompt: it unparks its orchestrator and sends it
+// prompt, or queues the run with it when the host has no room. kind is the input's event (a reply,
+// or a message such as a sibling's land notice) and recorded its text; approve records a sign-off.
+// The ask is over: the run is running again, and its pending secret requests are dismissed.
+func (e *Engine) resumeWaiting(ctx context.Context, tx pgx.Tx, r run, prompt, kind, recorded string, approve bool) error {
+	if r.ResumePrompt != "" {
+		prompt += "\n\nWhile you were waiting, the following additional message(s) arrived for this run:" + r.ResumePrompt
+	}
+	var why, admitReason string
+	var err error
+	if r.skipsQueue() {
+		why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.Repo, r.estimate())
+		if why == "" {
+			admitReason = r.skipReason()
+		}
+	} else {
+		why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.Repo, r.estimate(), true)
+	}
+	if err != nil {
+		return err
+	}
+	if why != "" {
+		replyEventID, err := e.eventID(ctx, tx, r, kind, ptr(r.Step), nil, recorded)
+		if err != nil {
+			return err
+		}
+		if approve {
+			if err := e.event(ctx, tx, r, "signoff_approved", ptr(r.Step), nil, recorded); err != nil {
+				return err
+			}
+		}
+		if err := e.dismissPendingSecrets(ctx, tx, r.ID); err != nil {
+			return err
+		}
+		if err := e.event(ctx, tx, r, "queued", nil, nil, why); err != nil {
+			return err
+		}
+		now := e.Now()
+		if _, err := tx.Exec(ctx, `UPDATE workflow_runs
+			SET status = $2, note = '', queue_reason = $3,
+			    resume_queued_at = $4, resume_prompt = $5, resume_event_id = $6,
+			    updated_at = $4
+			WHERE id = $1`, r.ID, Queued, why, now, prompt, replyEventID); err != nil {
+			return err
+		}
+		r.Status = Queued
+		r.ResumeQueuedAt = &now
+		return e.refreshActivity(ctx, tx, r)
+	}
+	if err := e.recordAdmission(ctx, tx, r.ID, r.Host, "resume", admitReason); err != nil {
+		return err
+	}
+	afterCmd, err := e.cancelOrAwaitPark(ctx, tx, r.ParkCommand)
+	if err != nil {
+		return err
+	}
+	unparkSubs, err := e.parkedSubAgents(ctx, tx, r.ParkCommand, r.Orchestrator)
+	if err != nil {
+		return err
+	}
+	lost, err := undeliveredInputs(ctx, tx, r.ID, e.Now())
+	if err != nil {
+		return err
+	}
+	args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, AfterCommand: afterCmd, UnparkAgents: unparkSubs, Text: withRedelivery(lost, prompt)})
+	c, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.SendMessageKind, args, replyTTL)
+	if err != nil {
+		return err
+	}
+	if err := e.carried(ctx, tx, r, lost, "redelivery", &c.ID); err != nil {
+		return err
+	}
+	if err := e.recordInput(ctx, tx, r, kind, ptr(r.Step), recorded, c.ID); err != nil {
+		return err
+	}
+	if approve {
+		if err := e.event(ctx, tx, r, "signoff_approved", ptr(r.Step), nil, recorded); err != nil {
+			return err
+		}
+	}
+	if err := e.dismissPendingSecrets(ctx, tx, r.ID); err != nil {
+		return err
+	}
+	now := e.Now()
+	if _, err = tx.Exec(ctx, `UPDATE workflow_runs
+		SET status = $2, note = '', park_command = NULL, resume_prompt = '', dequeued_at = $3,
+		    idle_since = NULL, idle_observation = '', updated_at = $3
+		WHERE id = $1`, r.ID, Running, now); err != nil {
+		return err
+	}
+	r.Status = Running
 	return e.refreshActivity(ctx, tx, r)
 }
 

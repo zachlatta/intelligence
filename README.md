@@ -2921,10 +2921,16 @@ before sending it back only to rebase.
   run's repository is its origin (an https, ssh or scp-like remote, as the land lease names it), or
   for a checkout with none its host and directory.
 - **The notice.** Each other live run on that repository with an orchestrator, except runs at their
-  land step (they rebase as they land), gets one message: the landed range, how many files changed,
-  and what was renamed or moved. Its orchestrator passes it to an active builder, which rebases now if
-  the change touches its files or renames paths. The landing run records whom it told (a
+  land step not waiting on an ask (they rebase as they land), gets one message: the landed range,
+  how many files changed, and what was renamed or moved. Its orchestrator passes it to an active
+  builder, which rebases now if the change touches its files or renames paths. The landing run records whom it told (a
   `land_notice` event).
+- **A run waiting on an ask at its land step** is told too: the land may have resolved what it
+  asked. Its parked orchestrator wakes with the notice (a `message` event; the run is running
+  again and the ask no longer shows to Zach), which says to check whether the ask is still needed
+  and, if the landed commits resolve it, go on, or else ask again with what is still open. On
+  2026-12-08 a run at its land step asked Zach whether to fix a failing image build; a sibling fixed
+  and landed it eight minutes later, and the ask sat 2 h 29 min more until Zach answered.
 - **The gates.** The gates before the one that rebases on main or lands (Meets the request and Fits
   the codebase in the starting workflow) check the base before any full test run. `intelligence
   workflow base-check --run <id>`, which their checker runs first, and `next` and `skip`, fetch

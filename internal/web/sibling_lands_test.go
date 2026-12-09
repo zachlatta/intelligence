@@ -405,3 +405,84 @@ func TestAWorkflowWithNoRebaseStepStillSendsAStaleBranchBack(t *testing.T) {
 		t.Fatalf("a stale base-check with no rebase step: %d %s (step %v)", code, msg, step())
 	}
 }
+
+// The 2026-12-08 case: run A, at its land step, asks Zach whether to fix an unrelated failing
+// image build; run B fixes it and lands. A's ask was resolved by the landing, so A is told at
+// once: its parked orchestrator wakes with the notice, which says to check whether the ask is
+// still needed and, if not, to withdraw or replace it and go on. A run at its land step with no
+// open ask is still not told (it rebases as it lands).
+func TestALandTellsALandStepRunWaitingOnAnOpenAsk(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	b := openStream(t, h, "host-1")
+	def := workflow.Starting
+	def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	wf := createWorkflow(t, h, def)
+	land := def.Index(workflow.LandStepID)
+	orch := map[string]string{}
+	var runs []string
+	for _, name := range []string{"asking", "landing", "fixer"} {
+		run := startRun(t, h, wf, "Change: "+name)
+		startedOrchestrator(t, b, "orch-"+name)
+		orch[run] = "orch-" + name
+		runs = append(runs, run)
+		if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET step = $2 WHERE id = $1`, run, land); err != nil {
+			t.Fatal(err)
+		}
+	}
+	asking, landing, fixer := runs[0], runs[1], runs[2]
+	if code, msg := moveAny(t, h, key, asking, map[string]any{"move": "ask", "note": "Every image build fails on an unrelated test. Fix it in this run?"}); code != http.StatusOK {
+		t.Fatalf("ask: %d %s", code, msg)
+	}
+	if s := readRun(t, h, asking)["status"]; s != workflow.Waiting {
+		t.Fatalf("the asking run is %v, want waiting", s)
+	}
+
+	code, msg := moveAny(t, h, key, fixer, map[string]any{"move": "landed", "landed": map[string]any{"base": landBase, "landed": landLanded, "files": 1}})
+	if code != http.StatusOK || !strings.Contains(msg, "Told 1 other live run") {
+		t.Fatalf("landed: %d %s", code, msg)
+	}
+	texts := func(agent string) []string {
+		rows, err := d.Owner.Query(t.Context(), `SELECT args->>'text' FROM commands WHERE kind = 'send_message' AND args->>'agentId' = $1 ORDER BY created_at, id`, agent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var s string
+			_ = rows.Scan(&s)
+			out = append(out, s)
+		}
+		return out
+	}
+	got := texts(orch[asking])
+	if len(got) != 1 {
+		t.Fatalf("the asking run's orchestrator heard %d messages, want one: %q", len(got), got)
+	}
+	for _, want := range []string{"Another run landed on this repository's main", fixer, landBase[:12] + ".." + landLanded[:12],
+		"open ask", "still needed", "withdraw or replace", "go on"} {
+		if !strings.Contains(got[0], want) {
+			t.Errorf("the asking run's message lacks %q:\n%s", want, got[0])
+		}
+	}
+	if got := texts(orch[landing]); len(got) != 0 {
+		t.Errorf("a land-step run with no open ask was told: %q", got)
+	}
+	var messages int
+	_ = d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind = 'message'`, asking).Scan(&messages)
+	if messages != 1 {
+		t.Errorf("%d message events on the asking run, want 1", messages)
+	}
+	var notice string
+	if err := d.Owner.QueryRow(t.Context(), `SELECT text FROM workflow_run_events WHERE run_id = $1 AND kind = 'land_notice'`, fixer).Scan(&notice); err != nil ||
+		!strings.Contains(notice, asking) || strings.Contains(notice, landing) {
+		t.Fatalf("the landing run's record of whom it told: %q (%v)", notice, err)
+	}
+	// Woken, the orchestrator can withdraw the ask and go on, or replace it.
+	if s := readRun(t, h, asking)["status"]; s != workflow.Running {
+		t.Fatalf("the asking run is %v after the notice, want running", s)
+	}
+}

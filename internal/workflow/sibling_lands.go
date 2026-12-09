@@ -37,6 +37,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/agenttext"
 	"github.com/zachlatta/intelligence/internal/runner"
 )
 
@@ -231,8 +232,11 @@ const liveNoticeStatuses = "('" + Running + "','" + Waiting + "','" + Stalled + 
 	WaitingBudget + "','" + ParkedSignoff + "')"
 
 // tellSiblings sends n to the orchestrator of each other live run on n's repository, except those
-// at their land step (they rebase as they land), each in a transaction of its own, records on the
-// landing run whom it told, and returns how many it told and on which repository.
+// at their land step (they rebase as they land) that are not waiting on an open ask, each in a
+// transaction of its own, records on the landing run whom it told, and returns how many it told and
+// on which repository. A run waiting on an ask at its land step is told too, and woken to act on it
+// (tellOpenAsk): on 2026-12-08 such a run asked Zach whether to fix a failing image build that a
+// sibling fixed and landed eight minutes later, and its ask sat for 2 h 29 min after that.
 func (e *Engine) tellSiblings(ctx context.Context, n landNotice) (int, string, error) {
 	ctx = withServiceMove(ctx)
 	var origin string
@@ -242,18 +246,22 @@ func (e *Engine) tellSiblings(ctx context.Context, n landNotice) (int, string, e
 	}
 	key, shown := repoIdentity(n.repo, n.host, origin)
 	rows, err := e.p.Query(ctx, `SELECT r.id::text, r.repo, r.host,
-		coalesce((SELECT max(h.origin_url) FROM host_repositories h WHERE h.host = r.host AND h.directory = r.repo), '')
+		coalesce((SELECT max(h.origin_url) FROM host_repositories h WHERE h.host = r.host AND h.directory = r.repo), ''),
+		(v.definition->'steps'->r.step->>'id') IS NOT DISTINCT FROM $3
 		FROM workflow_runs r JOIN workflow_versions v USING (workflow_id, version)
 		WHERE r.account_id = $1 AND r.id::text <> $2 AND r.repo <> '' AND r.orchestrator_id <> '' AND r.status IN `+liveNoticeStatuses+`
-		AND (v.definition->'steps'->r.step->>'id') IS DISTINCT FROM $3
-		ORDER BY r.created_at LIMIT 500`, n.account, n.runID, LandStepID)
+		AND ((v.definition->'steps'->r.step->>'id') IS DISTINCT FROM $3 OR r.status = $4)
+		ORDER BY r.created_at LIMIT 500`, n.account, n.runID, LandStepID, Waiting)
 	if err != nil {
 		return 0, "", err
 	}
-	type sibling struct{ id, repo, host, origin string }
+	type sibling struct {
+		id, repo, host, origin string
+		landing                bool // at its land step, waiting on an open ask
+	}
 	sibs, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (sibling, error) {
 		var s sibling
-		return s, row.Scan(&s.id, &s.repo, &s.host, &s.origin)
+		return s, row.Scan(&s.id, &s.repo, &s.host, &s.origin, &s.landing)
 	})
 	if err != nil {
 		return 0, "", err
@@ -265,7 +273,12 @@ func (e *Engine) tellSiblings(ctx context.Context, n landNotice) (int, string, e
 		if k, _ := repoIdentity(s.repo, s.host, s.origin); k != key {
 			continue
 		}
-		err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error { return e.MessageTx(ctx, tx, n.account, s.id, what, text) })
+		err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+			if s.landing {
+				return e.tellOpenAsk(ctx, tx, n.account, s.id, what, text+openAskNotice)
+			}
+			return e.MessageTx(ctx, tx, n.account, s.id, what, text)
+		})
 		var ref *Refusal
 		switch {
 		case err == nil:
@@ -286,6 +299,42 @@ func (e *Engine) tellSiblings(ctx context.Context, n landNotice) (int, string, e
 		}
 	}
 	return len(told), shown, errors.Join(errs...)
+}
+
+// openAskNotice ends the notice to a run waiting on an open ask at its land step.
+const openAskNotice = "\n\nThis run was waiting on your open ask at its land step, and main moved under it: check whether your open ask is still needed. " +
+	"Intelligence woke you with this notice, and the ask no longer shows to Zach. Fetch and read what landed. " +
+	"If the landed commits resolve it, withdraw or replace the ask and go on: carry on with the land step (rebase on origin/main and land) and say in the run what resolved it. " +
+	"If it is still needed, ask again (intelligence workflow ask), replacing it with what is still open after the landing."
+
+// tellOpenAsk tells account's run runID, waiting on an open ask at its land step, of a sibling's
+// land, and wakes it with the notice (resumeWaiting) so it can withdraw or replace the ask rather
+// than wait on Zach for something the land may have resolved. A run that moved meanwhile gets the
+// notice as any other run does.
+func (e *Engine) tellOpenAsk(ctx context.Context, tx pgx.Tx, account int64, runID, what, text string) error {
+	if err := agenttext.Validate(what + "\n" + text); err != nil {
+		return bad("%s", err)
+	}
+	// Take the host's queue lock before the run row, as a reply does.
+	var host string
+	if err := tx.QueryRow(ctx, "SELECT host FROM workflow_runs WHERE id = $1 AND account_id = $2", runID, account).Scan(&host); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if err := lockQueue(ctx, tx, host); err != nil {
+		return err
+	}
+	r, err := e.lockRun(ctx, tx, account, runID)
+	if err != nil {
+		return err
+	}
+	if r.Status != Waiting || r.Step < 0 || r.Step >= len(r.Def.Steps) || r.Def.Steps[r.Step].ID != LandStepID {
+		return e.MessageTx(ctx, tx, account, runID, what, text)
+	}
+	prompt := fmt.Sprintf("%s:\n\n%s\n\nDecide what it means for the run, then move it with intelligence workflow (next, back, skip, ask or fail) --run %s.", what, text, r.ID)
+	return e.resumeWaiting(ctx, tx, r, prompt, "message", what, false)
 }
 
 func (e *Engine) tellSiblingsBestEffort(ctx context.Context, n landNotice) (int, string) {
