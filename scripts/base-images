@@ -1,0 +1,89 @@
+#!/bin/sh
+# The Dockerfile's base images are pinned by digest (TestDockerfilesPinBaseImagesByDigest), so an
+# upstream image changes the build only in a commit that bumps a digest. README's "Base images"
+# section has the procedure.
+#
+#   scripts/base-images            each pinned image's tag, its pinned and current upstream index
+#                                  digests, and the BusyBox version in the pinned and upstream
+#                                  postgres test stage image (make base-images)
+#   scripts/base-images drift      the BusyBox option table check (TestBusyBoxRejectsEveryOption-
+#                                  PreflightFlags) inside the upstream test stage image, with the
+#                                  upstream Go toolchain; fails when the table no longer holds there
+#   scripts/base-images drift --pinned   the same against the pinned digests
+#
+# It needs Docker with buildx (docker buildx imagetools). Scratch goes in .factory-scratch/.
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+
+# pins prints "<image:tag> <digest>" for every image the Dockerfile pins.
+pins() {
+  sed -n 's/^FROM \([^ @]*\)@\(sha256:[0-9a-f]*\).*/\1 \2/p' Dockerfile
+}
+
+# pinned_ref prints the pinned image:tag@digest whose image:tag starts with $1.
+pinned_ref() {
+  pins | awk -v p="$1" 'index($1, p) == 1 { print $1 "@" $2; exit }'
+}
+
+# upstream prints the index (manifest list) digest the tag $1 points at now.
+upstream() {
+  docker buildx imagetools inspect "$1" | awk '$1 == "Digest:" { print $2; exit }'
+}
+
+busybox_version() {
+  docker run --rm --pull=missing --entrypoint busybox "$1" 2>&1 | awk 'NR == 1 { print $2; exit }'
+}
+
+digests() {
+  pins | while read -r ref digest; do
+    now=$(upstream "$ref")
+    if [ "$now" = "$digest" ]; then state=current; else state=MOVED; fi
+    printf '%-26s %-8s pinned %s\n%-35s upstream %s\n' "$ref" "$state" "$digest" "" "$now"
+  done
+  pg=$(pinned_ref postgres:)
+  [ -n "$pg" ] || { echo "base-images: the Dockerfile pins no postgres image" >&2; exit 2; }
+  tag=${pg%@*}
+  printf '\nBusyBox in %s: pinned %s, upstream %s\n' "$tag" "$(busybox_version "$pg")" \
+    "$(busybox_version "$tag@$(upstream "$tag")")"
+}
+
+drift() {
+  pg=$(pinned_ref postgres:)
+  goimg=$(pinned_ref golang:)
+  [ -n "$pg" ] && [ -n "$goimg" ] || { echo "base-images: the Dockerfile pins no postgres or golang image" >&2; exit 2; }
+  if [ "${1:-}" != --pinned ]; then
+    pg="${pg%@*}@$(upstream "${pg%@*}")"
+    goimg="${goimg%@*}@$(upstream "${goimg%@*}")"
+  fi
+  echo "BusyBox option table against $pg (BusyBox $(busybox_version "$pg")), Go from $goimg"
+  # The Go toolchain, mounted from the golang image into the test stage image as the Dockerfile's
+  # test stage mounts it: a named volume per digest, which Docker fills from the image the first
+  # time it is mounted there. Not a copy in the worktree, where `gofmt -l .` would read it.
+  vol=intelligence-base-images-go-$(printf '%s' "${goimg#*@sha256:}" | cut -c1-12)
+  docker run --rm --pull=missing -v "$vol:/usr/local/go" --entrypoint /usr/local/go/bin/go "$goimg" version
+  mkdir -p .factory-scratch/base-images
+  log=.factory-scratch/base-images/drift.log
+  set +e
+  docker run --rm -v "$PWD:/src:ro" -v "$vol:/usr/local/go:ro" -w /src \
+    -e PATH=/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    -e GOTOOLCHAIN=local -e GOFLAGS=-mod=readonly -e CGO_ENABLED=0 -e GOPATH=/tmp/go -e GOCACHE=/tmp/go-build \
+    --entrypoint go "$pg" test -count=1 -v -run '^TestBusyBoxRejectsEveryOptionPreflightFlags$' ./internal/preflight \
+    > "$log" 2>&1
+  code=$?
+  set -e
+  cat "$log"
+  if [ "$code" -ne 0 ]; then
+    echo "base-images: the BusyBox option table (internal/preflight/busybox_table.go) no longer holds in $pg: re-measure it, and bump the Dockerfile's digests in the same commit" >&2
+    exit 1
+  fi
+  if ! grep -q -- '--- PASS: TestBusyBoxRejectsEveryOptionPreflightFlags' "$log"; then
+    echo "base-images: the BusyBox option table check did not run in $pg (skipped?)" >&2
+    exit 1
+  fi
+}
+
+case "${1:-digests}" in
+  digests) digests ;;
+  drift) shift; drift "$@" ;;
+  *) echo "usage: scripts/base-images [digests | drift [--pinned]]" >&2; exit 2 ;;
+esac

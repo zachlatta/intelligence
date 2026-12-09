@@ -1,6 +1,8 @@
 // Measured by probing GNU coreutils/grep/sed/tar/findutils/diffutils/gzip (Debian) and
-// BusyBox 1.38 (the test stage's postgres:18-alpine); TestBusyBoxRejectsEveryOptionPreflightFlags
-// re-checks every entry wherever the tools are BusyBox. Edit by hand: drop an option BusyBox learns.
+// BusyBox 1.38 (the test stage's postgres:18-alpine, pinned by digest in the Dockerfile: a digest
+// bump re-measures this table in the same commit, see scripts/base-images);
+// TestBusyBoxRejectsEveryOptionPreflightFlags re-checks every entry wherever the tools are BusyBox.
+// Edit by hand: drop an option BusyBox learns.
 
 package preflight
 
