@@ -122,6 +122,15 @@ func TestOrchestratorPromptUsesSingleQuotesAndDollarQuotingRule(t *testing.T) {
 			if strings.Contains(p, `--summary "<one line>"`) {
 				t.Errorf("prompt still uses double quotes for --summary")
 			}
+			stepMsg := mustStepMessage(t, Starting, 0, Vars{Run: "run-1", Input: "a task"})
+			for _, badFlag := range []string{`--summary "`, `--why "`, `--now "`, `--reason "`, `--not-needed "`} {
+				if strings.Contains(p, badFlag) {
+					t.Errorf("OrchestratorPrompt still double-quotes %s", badFlag)
+				}
+				if strings.Contains(stepMsg, badFlag) {
+					t.Errorf("StepMessage still double-quotes %s", badFlag)
+				}
+			}
 			for _, want := range []string{"$", "backticks", "single quotes", "$569"} {
 				if !strings.Contains(p, want) {
 					t.Errorf("prompt missing $ quoting guidance %q", want)

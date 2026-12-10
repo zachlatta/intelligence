@@ -39,7 +39,7 @@ var blockedByMeaning = map[string]string{
 const maxBlockedWhy = 300
 
 // PreApprovalAskRule is appended to every step (StepMessage), so saved workflows get it too.
-const PreApprovalAskRule = "If Zach pre-approved this run or told it not to stop to ask unless truly blocked, ask only with --blocked-by destructive|credential|security|money|scope-change|other (other with --why \"<one line>\" that Zach sees); " +
+const PreApprovalAskRule = "If Zach pre-approved this run or told it not to stop to ask unless truly blocked, ask only with --blocked-by destructive|credential|security|money|scope-change|other (other with --why '<one line>' that Zach sees); " +
 	"otherwise do not ask: take your recommendation, record it in the run summary and the final report as \"decided under Zach's pre-approval\", and continue (Intelligence refuses such an ask without a reason)."
 
 var preApprovalPatterns = []*regexp.Regexp{
@@ -90,7 +90,7 @@ func blockedByLine(by, why string) (string, error) {
 		why = strings.TrimSpace(why)
 		switch {
 		case why == "":
-			return "", bad("--blocked-by other needs --why \"<one line>\": what blocks the run, shown to Zach.")
+			return "", bad("--blocked-by other needs --why '<one line>': what blocks the run, shown to Zach.")
 		case strings.ContainsAny(why, "\r\n") || utf8.RuneCountInString(why) > maxBlockedWhy:
 			return "", bad("--why for --blocked-by other is one line, at most %d characters.", maxBlockedWhy)
 		}
@@ -111,7 +111,7 @@ func reasonList() string {
 func preApprovalRefusal() error {
 	return bad("Not asked: Zach pre-approved this run and asked not to be stopped unless the run is truly blocked. "+
 		"Do not ask: take your recommendation, record it in the run summary and the final report as \"decided under Zach's pre-approval\" (what you decided and why), and continue the step. "+
-		"Ask only if something truly blocks the run, naming it with --blocked-by %s (other with --why \"<one line>\").", strings.Join(BlockedByReasons, "|"))
+		"Ask only if something truly blocks the run, naming it with --blocked-by %s (other with --why '<one line>').", strings.Join(BlockedByReasons, "|"))
 }
 
 // askBlockedBy applies the pre-approval rule to an ask on r and returns the note to show Zach:
