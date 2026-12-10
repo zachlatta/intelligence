@@ -120,6 +120,7 @@ type proposalView struct {
 	BaseVersion, ResultVersion                                                                  int
 	Pending, Applied, Reopenable                                                                bool
 	SecretsConfigured                                                                           bool
+	Embed                                                                                       bool // framed by the workflow map (?embed=1)
 	SecretSlots                                                                                 []workflow.SecretRequest
 	Reopens                                                                                     []proposalReopen
 	Changes                                                                                     []proposalChange
@@ -381,6 +382,7 @@ func proposalPage(cfg Config, v viewer) http.HandlerFunc {
 		}
 		ps[0].Dictation = dictationPath(cfg)
 		ps[0].SecretsConfigured = cfg.SecretBox != nil
+		ps[0].Embed = embedded(w, r)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_ = proposalTmpl.ExecuteTemplate(w, "proposal", ps[0])
 	}

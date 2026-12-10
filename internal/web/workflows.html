@@ -1,12 +1,22 @@
-{{define "wfhead"}}<!doctype html>
+{{define "wfhead"}}{{template "wfhead-start" .}}{{template "css"}}{{template "wfhead-rest"}}</head>
+<body>
+{{template "top" "/workflows"}}
+{{end}}
+
+{{define "wfhead-embedded"}}{{template "wfhead-start" .}}{{template "embeddedcss"}}{{template "wfhead-rest"}}</head>
+<body class="embedded">
+{{end}}
+
+{{define "wfhead-start"}}<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{.}} · Intelligence</title>
 <script src="/attachments.js"></script>
-{{template "css"}}
-<script src="/model-groups.js" defer></script>
+{{end}}
+
+{{define "wfhead-rest"}}<script src="/model-groups.js" defer></script>
 <link rel="stylesheet" href="/workflow_dag.css">
 <script src="/workflow_dag.js" defer></script>
 <style>
@@ -222,9 +232,6 @@
   .prefill-head .btn { margin-left: auto; }
   .prefill-note { margin: .45rem 0 0; font-size: 13px; color: var(--fg-2); white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>
-</head>
-<body>
-{{template "top" "/workflows"}}
 {{end}}
 
 {{define "wffoot"}}<footer title="{{.Version}}">version {{short .Version}}</footer>
@@ -289,7 +296,7 @@
 <section id="workflow-map" aria-label="Workflow map">
 <div class="sec-head"><h2 class="section-title">Workflow map</h2><span class="badge" data-dag-count>…</span><span class="badge orange" data-dag-needs hidden></span>
   <span class="meta">Every unfinished run and pending proposal, and what each waits on. Live.</span><span class="grow"></span><button class="btn sm ghost" type="button" data-dag-toggle aria-controls="workflow-map-graph" aria-expanded="true">Hide map</button></div>
-<div id="workflow-map-graph" data-workflow-dag></div>
+<div id="workflow-map-graph" data-workflow-dag data-dag-stream="/api/workflow-map/stream" data-dag-live-panel></div>
 </section>
 <section id="active-runs" aria-label="In progress">
 <div class="sec-head"><h2 class="section-title">In progress</h2><span class="badge">{{with .Active}}{{len .}}{{else}}0{{end}}</span>
@@ -411,7 +418,7 @@
 <span class="meta">{{if .Run.ActivityStale .Now}}Stale · {{end}}Updated {{with .Run.ActivityUpdatedAt}}{{agoAt $.Now .}}{{end}}</span>
 <span class="meta">{{if .Run.ActivityWaitingOn}}waiting on {{.Run.ActivityWaitingOn}}{{else}}{{if and .Run.ActivityETAEstimated (.Run.ActivityETAAt .Now)}}about {{with .Run.ActivityETAAt .Now}}{{at . "clock"}}{{end}} (estimate){{else}}ETA {{with .Run.ActivityETAAt .Now}}{{at . "minute"}}{{else}}unknown{{end}}{{end}}{{end}}</span>{{end}}
 
-{{define "run"}}{{template "wfhead" .Run.Title}}
+{{define "run"}}{{if .Embed}}{{template "wfhead-embedded" .Run.Title}}{{else}}{{template "wfhead" .Run.Title}}{{end}}
 <link rel="stylesheet" href="/run_page.css">
 <main class="container page run-page" data-run-id="{{.Run.ID}}" data-host="{{.Run.Host}}" data-orchestrator="{{.Run.Orchestrator}}" data-step="{{.Run.Step}}">
 <div class="crumbs"><a href="/workflows">Workflows</a><span class="sep">/</span>{{if .Run.WorkflowDeleted}}<span>{{.Run.Workflow}} (deleted)</span>{{else}}<a href="/workflows/{{.Run.WorkflowID}}">{{.Run.Workflow}}</a>{{end}}<span class="sep">/</span>run</div>

@@ -132,6 +132,30 @@
 .dag-edge-chip.e-blocked { color: var(--red); }
 .dag-d-actions { display: flex; flex-wrap: wrap; gap: .35rem; margin-top: .9rem; padding-top: .7rem; border-top: 1px solid var(--line); }
 
+/* the live panel: a clicked card's own live page (?embed=1), docked to the right of the window */
+.dag-live.is-streaming i { animation-duration: 1.6s; }
+.dag { --dag-lp-w: min(46rem, 50vw); }
+.dag-live-panel { position: fixed; top: 0; right: 0; bottom: 0; z-index: 70; width: var(--dag-lp-w); display: flex; flex-direction: column;
+  background: var(--panel); border-left: 1px solid var(--line-strong); box-shadow: var(--shadow-md), -18px 0 48px rgba(0, 0, 0, .12);
+  animation: dag-in .18s ease-out; }
+.dag-live-panel[hidden] { display: none; }
+.dag-lp-head { flex: none; padding: .7rem 1rem .6rem; border-bottom: 1px solid var(--line); background: var(--bg-subtle); max-height: 38vh; overflow: auto; }
+.dag-lp-bar { display: flex; align-items: center; gap: .5rem; }
+.dag-lp-bar .dag-grow { flex: 1; }
+.dag-lp-title { margin: .45rem 0 .15rem; font-size: 15px; line-height: 1.35; overflow-wrap: anywhere; }
+.dag-lp-rels { display: flex; flex-wrap: wrap; gap: 0 1rem; }
+.dag-lp-rel { flex: 1 1 16rem; min-width: 0; }
+.dag-lp-rel h4 { margin-top: .55rem; }
+.dag-lp-body { flex: 1; min-height: 0; display: flex; }
+.dag-lp-frame { flex: 1; width: 100%; height: 100%; border: 0; background: var(--bg); }
+/* on a wide screen the page makes room for the panel, so the map stays whole beside it */
+@media (min-width: 900px) {
+  html.dag-live-open body { padding-right: min(46rem, 50vw); }
+  html.dag-live-open .dag.dag-expanded { right: calc(min(46rem, 50vw) + .75rem); }
+}
+/* with the panel open, the map's own detail and hint step aside */
+.dag.dag-has-live .dag-detail, .dag.dag-has-live .dag-hint { display: none; }
+
 /* expanded to the viewport (/workflows) */
 .dag.dag-expanded { position: fixed; inset: .75rem; z-index: 60; box-shadow: var(--shadow-md), 0 0 0 100vmax rgba(0, 0, 0, .28); }
 .dag.dag-expanded .dag-stage { height: auto; flex: 1; touch-action: none; }
@@ -142,7 +166,7 @@ html.dag-lock, html.dag-lock body { overflow: hidden; }
 @keyframes dag-in { from { opacity: 0; transform: translateX(8px); } to { opacity: 1; transform: none; } }
 @media (prefers-reduced-motion: reduce) {
   .dag-node, .dag-viewport.dag-anim { transition: none; }
-  .dag-live i, .dag-dot, .dag-steps rect.now, .dag-edge.e-waiting .dag-edge-line, .dag-detail { animation: none !important; }
+  .dag-live i, .dag-dot, .dag-steps rect.now, .dag-edge.e-waiting .dag-edge-line, .dag-detail, .dag-live-panel { animation: none !important; }
 }
 @media (prefers-color-scheme: dark) {
   .dag-card { filter: none; }
@@ -155,5 +179,6 @@ html.dag-lock, html.dag-lock body { overflow: hidden; }
   .dag-chip { flex: none; }
   .dag-detail { top: auto; left: .5rem; right: .5rem; bottom: .5rem; width: auto; max-height: 62%; animation-name: dag-up; }
   .dag-hint { display: none; }
+  .dag-live-panel { width: 100vw; border-left: 0; animation-name: dag-up; }
   @keyframes dag-up { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
 }

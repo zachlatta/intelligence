@@ -71,6 +71,48 @@
     return res.rows || [];
   }
 
+  // internal/web/ts/api/sse.ts
+  function openSSEStream(url, opts) {
+    const es = new EventSource(url);
+    if (opts.onOpen) {
+      es.onopen = () => {
+        opts.onOpen?.();
+      };
+    }
+    if (opts.onError) {
+      es.onerror = (ev) => {
+        opts.onError?.(ev);
+      };
+    }
+    for (const eventName of opts.events) {
+      es.addEventListener(eventName, (ev) => {
+        const me = ev;
+        const lastEventId = me?.lastEventId || "";
+        const handler = opts.on?.[eventName];
+        if (!opts.onEvent && !handler)
+          return;
+        const data = JSON.parse(me.data);
+        if (opts.onEvent) {
+          opts.onEvent({ type: eventName, data, lastEventId });
+        }
+        if (handler) {
+          handler(data, lastEventId);
+        }
+      });
+    }
+    return {
+      get raw() {
+        return es;
+      },
+      get readyState() {
+        return es.readyState;
+      },
+      close() {
+        es.close();
+      }
+    };
+  }
+
   // internal/web/ts/workflow_dag/model.ts
   function rowsOf(res) {
     const cols = (res?.columns || []).map((c) => c.name);
@@ -488,6 +530,27 @@
   }
 
   // internal/web/ts/workflow_dag/view.ts
+  var NEEDS_REPLY = new Set(["ask", "signoff", "secret"]);
+  function targetOf(n) {
+    return { key: n.key, kind: n.kind, id: n.id, hash: n.kind === "run" && NEEDS_REPLY.has(n.state) ? "#ask" : "" };
+  }
+  function targetOfHref(href) {
+    let u;
+    try {
+      u = new URL(href, location.href);
+    } catch {
+      return null;
+    }
+    if (u.origin !== location.origin)
+      return null;
+    const m = /^\/workflow-(runs|proposals)\/([^/]+)\/?$/.exec(u.pathname);
+    if (!m || !m[2])
+      return null;
+    const kind = m[1] === "runs" ? "run" : "proposal";
+    const id = decodeURIComponent(m[2]);
+    return { key: `${kind}:${id}`, kind, id, hash: u.hash };
+  }
+  var pageOf = (t) => `/workflow-${t.kind === "run" ? "runs" : "proposals"}/${encodeURIComponent(t.id)}`;
   var SVGNS = "http://www.w3.org/2000/svg";
   var escMap = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
   var esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => escMap[c] ?? c);
@@ -532,7 +595,13 @@
     let destroyed = false;
     let timer = null;
     let inflight = null;
+    let again = false;
     let lastBounds = "";
+    let streaming = false;
+    let wakeTimer = null;
+    let openT = null;
+    let openNode = null;
+    let frameEl = null;
     container.classList.add("dag");
     container.innerHTML = `
     <div class="dag-toolbar">
@@ -555,8 +624,9 @@
       </svg>
       <div class="dag-empty" hidden></div>
       <aside class="dag-detail" hidden aria-label="Selected workflow"></aside>
-      <p class="dag-hint">Click a node to see what it waits on</p>
-    </div>`;
+      <p class="dag-hint">${opts.livePanel ? "Click a card to open it live" : "Click a node to see what it waits on"}</p>
+    </div>
+    ${opts.livePanel ? `<aside class="dag-live-panel" hidden aria-label="Open workflow run"><div class="dag-lp-head"></div><div class="dag-lp-body"></div></aside>` : ""}`;
     const q = (sel) => container.querySelector(sel);
     const stage = q(".dag-stage");
     const viewport = q(".dag-viewport");
@@ -568,6 +638,9 @@
     const legend = q(".dag-legend");
     const liveText = q(".dag-live-text");
     const live = q(".dag-live");
+    const lp = container.querySelector(".dag-live-panel");
+    const lpHead = lp?.querySelector(".dag-lp-head") ?? null;
+    const lpBody = lp?.querySelector(".dag-lp-body") ?? null;
     const nodeEls = new Map;
     const applyTransform = () => {
       viewport.setAttribute("transform", `translate(${t.x.toFixed(1)},${t.y.toFixed(1)}) scale(${t.k.toFixed(4)})`);
@@ -759,6 +832,7 @@
       if (selectedKey && !g.nodes.has(selectedKey))
         selectedKey = null;
       renderDetail();
+      renderPanel();
       applyHighlight();
       requestAnimationFrame(() => {
         for (const el of nodeEls.values())
@@ -773,7 +847,7 @@
       return `<li><button type="button" class="dag-rel tone-${meta.tone}" data-dag-select="${esc(k)}"><i aria-hidden="true"></i><span class="dag-rel-title">${esc(truncate(nodeSummary(n), 80))}</span><span class="dag-rel-meta">${esc(stateLabel(n))}${edgeState ? ` · <span class="dag-edge-chip e-${esc(edgeState)}">${esc(edgeState)}</span>` : ""}${cond === "on_any_finish" ? " · any finish" : ""}</span></button></li>`;
     };
     const renderDetail = () => {
-      const n = selectedKey ? g.nodes.get(selectedKey) : undefined;
+      const n = selectedKey && !opts.livePanel ? g.nodes.get(selectedKey) : undefined;
       stage.classList.toggle("has-detail", !!n);
       if (!n) {
         detail.hidden = true;
@@ -829,7 +903,10 @@
       }
     };
     const select = (key, center = false) => {
-      selectedKey = key && g.nodes.has(key) ? key : null;
+      const n = key ? g.nodes.get(key) : undefined;
+      if (opts.livePanel && n && !openTarget(targetOf(n)))
+        return;
+      selectedKey = n ? n.key : null;
       renderDetail();
       applyHighlight();
       if (selectedKey && center) {
@@ -846,6 +923,168 @@
         }
       }
     };
+    const unsent = () => {
+      try {
+        const doc = frameEl?.contentDocument;
+        if (!doc)
+          return false;
+        const prefill = doc.getElementById("ask-prefill")?.dataset.prefillText ?? null;
+        return [...doc.querySelectorAll("textarea, input[data-secret-id]")].some((i) => !!i.value.trim() && i.value !== prefill);
+      } catch {
+        return false;
+      }
+    };
+    const mayLeave = () => !unsent() || confirm("Discard what you wrote in the open run?");
+    const openTarget = (tg, force = false) => {
+      if (!lp || !lpBody)
+        return false;
+      if (force || !openT || openT.key !== tg.key) {
+        if (!force && !mayLeave())
+          return false;
+        openT = tg;
+        openNode = g.nodes.get(tg.key) ?? null;
+        frameEl?.remove();
+        const f = document.createElement("iframe");
+        f.className = "dag-lp-frame";
+        f.title = `${tg.kind === "run" ? "Run" : "Proposal"} (live)`;
+        f.setAttribute("src", `${pageOf(tg)}?embed=1${tg.hash}`);
+        f.addEventListener("load", () => onFrameLoad(f));
+        lpBody.append(f);
+        frameEl = f;
+      }
+      lp.hidden = false;
+      container.classList.add("dag-has-live");
+      document.documentElement.classList.add("dag-live-open");
+      renderPanel();
+      requestAnimationFrame(() => revealBesidePanel(tg.key));
+      return true;
+    };
+    const closePanel = () => {
+      if (!openT || !lp)
+        return;
+      if (!mayLeave())
+        return;
+      openT = null;
+      openNode = null;
+      frameEl?.remove();
+      frameEl = null;
+      lp.hidden = true;
+      container.classList.remove("dag-has-live");
+      document.documentElement.classList.remove("dag-live-open");
+      selectedKey = null;
+      renderDetail();
+      applyHighlight();
+      stage.focus();
+    };
+    const openHref = (href) => {
+      const tg = targetOfHref(href);
+      if (!tg)
+        return false;
+      const n = g.nodes.get(tg.key);
+      if (!openTarget(n && !tg.hash ? targetOf(n) : tg))
+        return false;
+      selectedKey = n ? n.key : null;
+      applyHighlight();
+      return true;
+    };
+    const onFrameLoad = (f) => {
+      if (f !== frameEl)
+        return;
+      let u = null;
+      try {
+        u = new URL(f.contentWindow?.location.href || "");
+      } catch {
+        return;
+      }
+      if (!u || u.protocol === "about:")
+        return;
+      if (u.searchParams.get("embed") === "1") {
+        if (!openNode)
+          renderPanel();
+        return;
+      }
+      const tg = targetOfHref(u.href);
+      if (tg) {
+        const n = g.nodes.get(tg.key);
+        openTarget(n ? targetOf(n) : tg, true);
+        selectedKey = n ? n.key : null;
+        applyHighlight();
+      } else {
+        location.href = u.href;
+      }
+    };
+    const revealBesidePanel = (key) => {
+      const p = lay.pos.get(key);
+      if (!p || !lp || lp.hidden)
+        return;
+      const sr = stage.getBoundingClientRect(), pr = lp.getBoundingClientRect();
+      if (!sr.width || !pr.width)
+        return;
+      const room = Math.min(sr.width, pr.left - sr.left);
+      if (room < 220)
+        return;
+      const sx = p.x * t.k + t.x, ex = sx + p.w * t.k;
+      if (sx >= 8 && ex <= room - 8)
+        return;
+      t = { ...t, x: t.x + (room / 2 - (sx + ex) / 2) };
+      userMoved = true;
+      smooth();
+      applyTransform();
+    };
+    const renderPanel = () => {
+      if (!lp || !lpHead || !openT)
+        return;
+      const n = g.nodes.get(openT.key) ?? null;
+      if (n)
+        openNode = n;
+      const frameTitle = (() => {
+        try {
+          return (frameEl?.contentDocument?.title || "").replace(/ · Intelligence$/, "");
+        } catch {
+          return "";
+        }
+      })();
+      const shown = n || openNode;
+      const meta = shown ? STATE_META[shown.state] : null;
+      const badge = n && meta ? `<span class="dag-badge tone-${meta.tone}"><i aria-hidden="true"></i>${esc(stateLabel(n))}</span>` : `<span class="dag-badge tone-muted"><i aria-hidden="true"></i>Off the map</span>`;
+      const title = shown ? shown.title.trim() || shown.summary.trim() || "Untitled" : frameTitle || (openT.kind === "run" ? "Run" : "Proposal");
+      const st = shown ? stepText(shown) : "";
+      const ups = n ? g.edges.filter((e) => e.to === n.key) : [];
+      const downs = n ? g.edges.filter((e) => e.from === n.key) : [];
+      lpHead.innerHTML = `
+      <div class="dag-lp-bar">
+        ${badge}
+        <span class="dag-grow"></span>
+        <a class="btn sm" data-dag-lp-full href="${esc(pageOf(openT))}" target="_top" title="Open its full page">Open full page ↗</a>
+        <button type="button" class="dag-btn dag-lp-close" data-dag-lp-close aria-label="Close the run" title="Close (Esc)">×</button>
+      </div>
+      <h3 class="dag-lp-title">${esc(title)}</h3>
+      ${shown ? `<p class="dag-d-meta">${[shown.workflowName && esc(shown.workflowName), shown.host && `<code>${esc(shown.host)}</code>`, st && esc(st)].filter(Boolean).join(" · ")}</p>` : ""}
+      ${ups.length || downs.length ? `<div class="dag-lp-rels">
+        ${ups.length ? `<div class="dag-lp-rel dag-d-rel"><h4>Waits on ${ups.length}</h4><ul>${ups.map((e) => relItem(e.from, e.state, e.condition)).join("")}</ul></div>` : ""}
+        ${downs.length ? `<div class="dag-lp-rel dag-d-rel"><h4>Holds up ${downs.length}</h4><ul>${downs.map((e) => relItem(e.to, "", e.condition)).join("")}</ul></div>` : ""}
+      </div>` : ""}`;
+      lp.setAttribute("aria-label", `${openT.kind === "run" ? "Run" : "Proposal"}: ${title}`);
+    };
+    const onMessage = (e) => {
+      if (!frameEl || e.origin !== location.origin || e.source !== frameEl.contentWindow)
+        return;
+      const d = e.data;
+      if (!d || typeof d !== "object")
+        return;
+      if (d.type === "intelligence:open" && typeof d.href === "string")
+        openHref(d.href);
+      else if (d.type === "intelligence:close")
+        closePanel();
+    };
+    if (lp)
+      window.addEventListener("message", onMessage);
+    lp?.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closePanel();
+      }
+    });
     const project = () => {
       g = full;
     };
@@ -876,19 +1115,49 @@
           liveText.textContent = `Could not refresh: ${e instanceof Error ? e.message : String(e)}`;
         } finally {
           inflight = null;
+          if (again && !destroyed) {
+            again = false;
+            refresh();
+          }
         }
       })();
       return inflight;
     };
+    const onWake = () => {
+      if (destroyed || wakeTimer)
+        return;
+      wakeTimer = setTimeout(() => {
+        wakeTimer = null;
+        if (document.hidden) {
+          staleWhileHidden = true;
+          return;
+        }
+        if (inflight)
+          again = true;
+        else
+          refresh();
+      }, opts.wakeDelayMs ?? 150);
+    };
+    let staleWhileHidden = false;
+    const onVisible = () => {
+      if (!document.hidden && staleWhileHidden) {
+        staleWhileHidden = false;
+        refresh();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
     const schedule = () => {
       if (destroyed)
         return;
-      const ms = typeof opts.pollMs === "function" ? opts.pollMs() : opts.pollMs ?? 5000;
-      if (!ms)
+      const base = typeof opts.pollMs === "function" ? opts.pollMs() : opts.pollMs ?? 5000;
+      if (!base)
         return;
+      const ms = streaming ? Math.max(base, opts.livePollMs ?? 30000) : base;
       timer = setTimeout(async () => {
         if (!document.hidden)
           await refresh();
+        else
+          staleWhileHidden = true;
         schedule();
       }, ms);
     };
@@ -938,9 +1207,13 @@
         stage.focus();
         return;
       }
+      if (target.closest("[data-dag-lp-close]")) {
+        closePanel();
+        return;
+      }
       const k = keyOfTarget(target);
       if (k && !dragMoved)
-        select(k === selectedKey ? null : k);
+        select(k === selectedKey && !opts.livePanel ? null : k);
     });
     nodesLayer.addEventListener("pointerover", (e) => {
       const k = keyOfTarget(e.target);
@@ -968,7 +1241,14 @@
       const k = keyOfTarget(e.target);
       if (k && (e.key === "Enter" || e.key === " ")) {
         e.preventDefault();
-        select(k === selectedKey ? null : k, true);
+        select(k === selectedKey && !opts.livePanel ? null : k, true);
+        return;
+      }
+      if (e.key === "Escape" && openT) {
+        e.preventDefault();
+        e.stopPropagation();
+        legendFocus = null;
+        closePanel();
         return;
       }
       if (e.key === "Escape" && (selectedKey || legendFocus)) {
@@ -1100,7 +1380,12 @@
         const wasDrag = dragMoved;
         stage.classList.remove("is-panning");
         if (!wasDrag && e.type === "pointerup" && !keyOfTarget(e.target) && !e.target.closest?.(".dag-detail, .dag-empty")) {
-          if (selectedKey || legendFocus) {
+          if (openT) {
+            if (legendFocus) {
+              legendFocus = null;
+              applyHighlight();
+            }
+          } else if (selectedKey || legendFocus) {
             selectedKey = null;
             legendFocus = null;
             renderDetail();
@@ -1149,16 +1434,38 @@
       zoomBy,
       transform: () => ({ ...t }),
       graph: () => g,
+      opened: () => openT?.key ?? null,
+      openHref,
+      close: closePanel,
       destroy() {
         destroyed = true;
         if (timer)
           clearTimeout(timer);
+        if (wakeTimer)
+          clearTimeout(wakeTimer);
+        wakeSource?.close();
+        window.removeEventListener("message", onMessage);
+        document.removeEventListener("visibilitychange", onVisible);
         resizeObs?.disconnect();
-        document.documentElement.classList.remove("dag-lock");
+        document.documentElement.classList.remove("dag-lock", "dag-live-open");
       }
     };
     applyTransform();
     refresh().then(schedule);
+    const wakeSource = opts.wake?.(onWake, (on) => {
+      if (destroyed)
+        return;
+      const was = streaming;
+      streaming = on;
+      live.classList.toggle("is-streaming", on);
+      live.title = on ? "Updates the moment anything changes" : "Reconnecting; checking every few seconds";
+      if (on && !was)
+        onWake();
+      if (!on && was && timer) {
+        clearTimeout(timer);
+        schedule();
+      }
+    }) ?? null;
     return ctl;
   }
   var mounts = 0;
@@ -1181,6 +1488,8 @@
         ctl = mountDag(el, {
           pollMs: Number(el.dataset.dagPoll || 5000),
           expandable: el.dataset.dagExpandable !== "false",
+          livePanel: el.dataset.dagLivePanel !== undefined,
+          wake: el.dataset.dagStream && typeof EventSource !== "undefined" ? mapStream(el.dataset.dagStream) : undefined,
           onUpdate: (u) => {
             if (count)
               count.textContent = String(u.count);
@@ -1217,6 +1526,19 @@
         start();
       }
     }
+  }
+  function mapStream(url) {
+    return (onWake, onLive) => {
+      const s = openSSEStream(url, {
+        events: ["ready", "changed"],
+        on: {
+          ready: () => onLive(true),
+          changed: () => onWake()
+        },
+        onError: () => onLive(false)
+      });
+      return { close: () => s.close() };
+    };
   }
   async function fetchCount(count, needs) {
     try {

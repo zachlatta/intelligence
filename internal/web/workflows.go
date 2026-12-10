@@ -1433,7 +1433,7 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 		renderWorkflows(w, "run", map[string]any{"Version": cfg.Version, "Now": cfg.Now(), "Run": run, "Steps": stepViews(run, events, visits, cfg.Now()),
 			"Agents": agents, "Before": before, "Events": events, "Emails": emails, "VoiceMemos": voiceMemos, "ArchiveStatus": archiveStatus, "ArchiveError": archiveError, "Dictation": dictationPath(cfg),
 			"PendingSecrets": pendingSecrets, "Secrets": secrets, "SecretsConfigured": cfg.SecretBox != nil, "AskAhead": askAhead, "AskAheadNote": askAheadNote,
-			"Dependencies": dependencies, "Dependents": dependents, "AskPrefill": askPrefill})
+			"Dependencies": dependencies, "Dependents": dependents, "AskPrefill": askPrefill, "Embed": embedded(w, r)})
 	}
 }
 

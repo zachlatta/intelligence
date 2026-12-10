@@ -54,10 +54,11 @@ export interface DomEnv {
  * cleanup function that closes the window and restores prior global descriptors.
  */
 export function installDom(options?: { url?: string; html?: string }): DomEnv {
-  // Navigation stays off: a script setting location.href must not make happy-dom fetch a page.
+  // Navigation stays off: a script setting location.href must not make happy-dom fetch a page,
+  // nor an <iframe src> load one.
   const win = new Window({
     url: options?.url ?? "https://intelligence.test/",
-    settings: { navigation: { disableMainFrameNavigation: true } },
+    settings: { navigation: { disableMainFrameNavigation: true }, disableIframePageLoading: true },
   });
   if (options?.html !== undefined) {
     win.document.documentElement.innerHTML = options.html;

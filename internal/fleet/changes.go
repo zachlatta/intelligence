@@ -154,6 +154,11 @@ func WorkflowTopic(id string) string { return "wf:" + id }
 // WorkflowRunTopic: workflow run id changed (event, status, step, activity, or agents).
 func WorkflowRunTopic(id string) string { return "wfrun:" + id }
 
+// WorkflowMapTopic: a run, a proposal or a dependency between them changed, in any account, so
+// the workflow map (workflow_graph_nodes, workflow_graph_edges) may have too. Database triggers
+// announce it (migration 20261210T0250_workflow_map_notify).
+func WorkflowMapTopic() string { return "wfmap" }
+
 // WorkflowKeyTopic: workflow API key id was revoked.
 func WorkflowKeyTopic(id string) string { return "wfkey:" + id }
 

@@ -1,10 +1,13 @@
 // The workflow map: every unfinished run and pending proposal with its dependency edges, as an
 // interactive graph (workflow_dag/view.ts). It mounts itself into any [data-workflow-dag] element,
 // as on /workflows. State is read with read-only SQL
-// (workflow_graph_nodes, workflow_graph_edges); the map changes nothing.
+// (workflow_graph_nodes, workflow_graph_edges); the map changes nothing. data-dag-stream names the
+// stream that wakes it the moment a run, proposal or dependency changes (it polls as a fallback),
+// and data-dag-live-panel opens each clicked card's own live page beside it.
 
 import { querySQLRows } from "./api/client";
-import { mountDag, type DagController } from "./workflow_dag/view";
+import { openSSEStream } from "./api/sse";
+import { mountDag, type DagController, type DagOptions } from "./workflow_dag/view";
 import { STATE_META } from "./workflow_dag/model";
 
 const COLLAPSE_KEY = "workflow-map-collapsed";
@@ -23,6 +26,8 @@ function autoMount(): void {
       ctl = mountDag(el, {
         pollMs: Number(el.dataset.dagPoll || 5000),
         expandable: el.dataset.dagExpandable !== "false",
+        livePanel: el.dataset.dagLivePanel !== undefined,
+        wake: el.dataset.dagStream && typeof EventSource !== "undefined" ? mapStream(el.dataset.dagStream) : undefined,
         onUpdate: (u) => {
           if (count) count.textContent = String(u.count);
           if (needs) {
@@ -52,6 +57,22 @@ function autoMount(): void {
       start();
     }
   }
+}
+
+// mapStream follows the map stream: `ready` once it listens (and again after each reconnect), then
+// `changed` whenever the map may have. Neither carries state; each asks for a fresh SQL read.
+function mapStream(url: string): NonNullable<DagOptions["wake"]> {
+  return (onWake, onLive) => {
+    const s = openSSEStream<{ ready: Record<string, never>; changed: Record<string, never> }>(url, {
+      events: ["ready", "changed"],
+      on: {
+        ready: () => onLive(true),
+        changed: () => onWake(),
+      },
+      onError: () => onLive(false),
+    });
+    return { close: () => s.close() };
+  };
 }
 
 async function fetchCount(count: HTMLElement | null, needs: HTMLElement | null): Promise<void> {

@@ -1,7 +1,9 @@
 // The interactive workflow graph: an SVG of the model's layout with pan, zoom, fit, hover and
 // selection highlighting of upstream and downstream paths, a detail panel with jump actions, and
 // live refresh through /api/sql. mountDag builds it into any element, as workflow_dag.ts does on
-// /workflows.
+// /workflows. With a wake (the map stream) it reads again the moment anything changes; with the
+// live panel, a click on a card opens that run's (or proposal's) own live page beside the map,
+// framed (?embed=1), where you follow its agents and reply, sign off or steer it as on its page.
 
 import { querySQL } from "../api/client";
 import {
@@ -48,6 +50,15 @@ export interface DagOptions {
   actions?: (n: DagNode) => DagAction[];
   onUpdate?: (u: DagUpdate) => void;
   emptyText?: string;
+  /** A click on a card opens its live page in a side panel, in place of the detail panel. */
+  livePanel?: boolean;
+  /** Follow a source of change wakes (the map stream): onWake asks for a fresh read, onLive says
+   * whether the source is connected. While it is, polls slow to livePollMs. */
+  wake?: (onWake: () => void, onLive: (live: boolean) => void) => { close(): void };
+  /** Milliseconds a wake waits to gather the ones after it into one read (default 150). */
+  wakeDelayMs?: number;
+  /** Milliseconds between polls while the wake source is connected (default 30000). */
+  livePollMs?: number;
 }
 
 export interface DagController {
@@ -58,8 +69,41 @@ export interface DagController {
   zoomBy(f: number): void;
   transform(): { k: number; x: number; y: number };
   graph(): DagGraph;
+  /** The node key whose live page is open in the side panel, if any. */
+  opened(): string | null;
+  /** Open a run or proposal page (/workflow-runs/{id}, /workflow-proposals/{id}) in the side panel. */
+  openHref(href: string): boolean;
+  close(): void;
   destroy(): void;
 }
+
+// The live page a node opens: its run or proposal page, at what it asks when it waits on you.
+interface OpenTarget {
+  key: string;
+  kind: "run" | "proposal";
+  id: string;
+  hash: string;
+}
+
+const NEEDS_REPLY = new Set(["ask", "signoff", "secret"]);
+
+function targetOf(n: DagNode): OpenTarget {
+  return { key: n.key, kind: n.kind, id: n.id, hash: n.kind === "run" && NEEDS_REPLY.has(n.state) ? "#ask" : "" };
+}
+
+/** targetOfHref reads a run or proposal page's address on this origin; anything else is null. */
+export function targetOfHref(href: string): OpenTarget | null {
+  let u: URL;
+  try { u = new URL(href, location.href); } catch { return null; }
+  if (u.origin !== location.origin) return null;
+  const m = /^\/workflow-(runs|proposals)\/([^/]+)\/?$/.exec(u.pathname);
+  if (!m || !m[2]) return null;
+  const kind = m[1] === "runs" ? "run" : "proposal";
+  const id = decodeURIComponent(m[2]);
+  return { key: `${kind}:${id}`, kind, id, hash: u.hash };
+}
+
+const pageOf = (t: OpenTarget): string => `/workflow-${t.kind === "run" ? "runs" : "proposals"}/${encodeURIComponent(t.id)}`;
 
 const SVGNS = "http://www.w3.org/2000/svg";
 const escMap: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
@@ -106,7 +150,13 @@ export function mountDag(container: HTMLElement, opts: DagOptions = {}): DagCont
   let destroyed = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let inflight: Promise<void> | null = null;
+  let again = false; // a wake came while a read was in flight: read again after it
   let lastBounds = "";
+  let streaming = false;
+  let wakeTimer: ReturnType<typeof setTimeout> | null = null;
+  let openT: OpenTarget | null = null;
+  let openNode: DagNode | null = null; // the open node as last seen on the map
+  let frameEl: HTMLIFrameElement | null = null;
 
   container.classList.add("dag");
   container.innerHTML = `
@@ -130,8 +180,9 @@ export function mountDag(container: HTMLElement, opts: DagOptions = {}): DagCont
       </svg>
       <div class="dag-empty" hidden></div>
       <aside class="dag-detail" hidden aria-label="Selected workflow"></aside>
-      <p class="dag-hint">Click a node to see what it waits on</p>
-    </div>`;
+      <p class="dag-hint">${opts.livePanel ? "Click a card to open it live" : "Click a node to see what it waits on"}</p>
+    </div>
+    ${opts.livePanel ? `<aside class="dag-live-panel" hidden aria-label="Open workflow run"><div class="dag-lp-head"></div><div class="dag-lp-body"></div></aside>` : ""}`;
   const q = <T extends Element>(sel: string): T => container.querySelector(sel) as T;
   const stage = q<HTMLElement>(".dag-stage");
   const viewport = q<SVGGElement>(".dag-viewport");
@@ -143,6 +194,9 @@ export function mountDag(container: HTMLElement, opts: DagOptions = {}): DagCont
   const legend = q<HTMLElement>(".dag-legend");
   const liveText = q<HTMLElement>(".dag-live-text");
   const live = q<HTMLElement>(".dag-live");
+  const lp = container.querySelector<HTMLElement>(".dag-live-panel");
+  const lpHead = lp?.querySelector<HTMLElement>(".dag-lp-head") ?? null;
+  const lpBody = lp?.querySelector<HTMLElement>(".dag-lp-body") ?? null;
   const nodeEls = new Map<string, SVGGElement>();
 
   // ---------- transform ----------
@@ -328,6 +382,7 @@ export function mountDag(container: HTMLElement, opts: DagOptions = {}): DagCont
     lastBounds = bounds;
     if (selectedKey && !g.nodes.has(selectedKey)) selectedKey = null;
     renderDetail();
+    renderPanel();
     applyHighlight();
     requestAnimationFrame(() => { for (const el of nodeEls.values()) el.classList.remove("dag-enter"); });
   };
@@ -340,7 +395,7 @@ export function mountDag(container: HTMLElement, opts: DagOptions = {}): DagCont
     return `<li><button type="button" class="dag-rel tone-${meta.tone}" data-dag-select="${esc(k)}"><i aria-hidden="true"></i><span class="dag-rel-title">${esc(truncate(nodeSummary(n), 80))}</span><span class="dag-rel-meta">${esc(stateLabel(n))}${edgeState ? ` · <span class="dag-edge-chip e-${esc(edgeState)}">${esc(edgeState)}</span>` : ""}${cond === "on_any_finish" ? " · any finish" : ""}</span></button></li>`;
   };
   const renderDetail = (): void => {
-    const n = selectedKey ? g.nodes.get(selectedKey) : undefined;
+    const n = selectedKey && !opts.livePanel ? g.nodes.get(selectedKey) : undefined;
     stage.classList.toggle("has-detail", !!n);
     if (!n) { detail.hidden = true; detail.innerHTML = ""; return; }
     const meta = STATE_META[n.state];
@@ -384,7 +439,9 @@ export function mountDag(container: HTMLElement, opts: DagOptions = {}): DagCont
   };
 
   const select = (key: string | null, center = false): void => {
-    selectedKey = key && g.nodes.has(key) ? key : null;
+    const n = key ? g.nodes.get(key) : undefined;
+    if (opts.livePanel && n && !openTarget(targetOf(n))) return;
+    selectedKey = n ? n.key : null;
     renderDetail();
     applyHighlight();
     if (selectedKey && center) {
@@ -401,6 +458,146 @@ export function mountDag(container: HTMLElement, opts: DagOptions = {}): DagCont
       }
     }
   };
+
+  // ---------- live panel ----------
+  // What the reader has typed into the open page and not sent: a reply, a note, a secret. A
+  // prefill's drafted reply, untouched, is the page's own.
+  const unsent = (): boolean => {
+    try {
+      const doc = frameEl?.contentDocument;
+      if (!doc) return false;
+      const prefill = doc.getElementById("ask-prefill")?.dataset.prefillText ?? null;
+      return [...doc.querySelectorAll<HTMLTextAreaElement | HTMLInputElement>("textarea, input[data-secret-id]")]
+        .some((i) => !!i.value.trim() && i.value !== prefill);
+    } catch { return false; }
+  };
+  const mayLeave = (): boolean => !unsent() || confirm("Discard what you wrote in the open run?");
+  const openTarget = (tg: OpenTarget, force = false): boolean => {
+    if (!lp || !lpBody) return false;
+    if (force || !openT || openT.key !== tg.key) {
+      if (!force && !mayLeave()) return false;
+      openT = tg;
+      openNode = g.nodes.get(tg.key) ?? null;
+      frameEl?.remove();
+      // A new frame for each page, so the map's history does not fill with the frame's.
+      const f = document.createElement("iframe");
+      f.className = "dag-lp-frame";
+      f.title = `${tg.kind === "run" ? "Run" : "Proposal"} (live)`;
+      f.setAttribute("src", `${pageOf(tg)}?embed=1${tg.hash}`);
+      f.addEventListener("load", () => onFrameLoad(f));
+      lpBody.append(f);
+      frameEl = f;
+    }
+    lp.hidden = false;
+    container.classList.add("dag-has-live");
+    // On a wide screen the page makes room for the panel, so the whole map stays beside it.
+    document.documentElement.classList.add("dag-live-open");
+    renderPanel();
+    requestAnimationFrame(() => revealBesidePanel(tg.key));
+    return true;
+  };
+  const closePanel = (): void => {
+    if (!openT || !lp) return;
+    if (!mayLeave()) return;
+    openT = null;
+    openNode = null;
+    frameEl?.remove();
+    frameEl = null;
+    lp.hidden = true;
+    container.classList.remove("dag-has-live");
+    document.documentElement.classList.remove("dag-live-open");
+    selectedKey = null;
+    renderDetail();
+    applyHighlight();
+    stage.focus();
+  };
+  const openHref = (href: string): boolean => {
+    const tg = targetOfHref(href);
+    if (!tg) return false;
+    const n = g.nodes.get(tg.key);
+    if (!openTarget(n && !tg.hash ? targetOf(n) : tg)) return false;
+    selectedKey = n ? n.key : null;
+    applyHighlight();
+    return true;
+  };
+  // A script in the frame may leave the framed page (a retry goes to its new run): a run or
+  // proposal page is framed again; any other page replaces the map's.
+  const onFrameLoad = (f: HTMLIFrameElement): void => {
+    if (f !== frameEl) return;
+    let u: URL | null = null;
+    try { u = new URL(f.contentWindow?.location.href || ""); } catch { return; }
+    if (!u || u.protocol === "about:") return;
+    if (u.searchParams.get("embed") === "1") {
+      if (!openNode) renderPanel();
+      return;
+    }
+    const tg = targetOfHref(u.href);
+    if (tg) {
+      const n = g.nodes.get(tg.key);
+      openTarget(n ? targetOf(n) : tg, true);
+      selectedKey = n ? n.key : null;
+      applyHighlight();
+    } else {
+      location.href = u.href;
+    }
+  };
+  // The open node, if the map hides it under the panel, slides into the part left of it.
+  const revealBesidePanel = (key: string): void => {
+    const p = lay.pos.get(key);
+    if (!p || !lp || lp.hidden) return;
+    const sr = stage.getBoundingClientRect(), pr = lp.getBoundingClientRect();
+    if (!sr.width || !pr.width) return;
+    const room = Math.min(sr.width, pr.left - sr.left);
+    if (room < 220) return; // the panel covers the map (a phone)
+    const sx = p.x * t.k + t.x, ex = sx + p.w * t.k;
+    if (sx >= 8 && ex <= room - 8) return;
+    t = { ...t, x: t.x + (room / 2 - (sx + ex) / 2) };
+    userMoved = true;
+    smooth();
+    applyTransform();
+  };
+  const renderPanel = (): void => {
+    if (!lp || !lpHead || !openT) return;
+    const n = g.nodes.get(openT.key) ?? null;
+    if (n) openNode = n;
+    const frameTitle = ((): string => {
+      try { return (frameEl?.contentDocument?.title || "").replace(/ · Intelligence$/, ""); } catch { return ""; }
+    })();
+    const shown = n || openNode;
+    const meta = shown ? STATE_META[shown.state] : null;
+    const badge = n && meta
+      ? `<span class="dag-badge tone-${meta.tone}"><i aria-hidden="true"></i>${esc(stateLabel(n))}</span>`
+      : `<span class="dag-badge tone-muted"><i aria-hidden="true"></i>Off the map</span>`;
+    const title = shown ? (shown.title.trim() || shown.summary.trim() || "Untitled") : (frameTitle || (openT.kind === "run" ? "Run" : "Proposal"));
+    const st = shown ? stepText(shown) : "";
+    const ups = n ? g.edges.filter((e) => e.to === n.key) : [];
+    const downs = n ? g.edges.filter((e) => e.from === n.key) : [];
+    lpHead.innerHTML = `
+      <div class="dag-lp-bar">
+        ${badge}
+        <span class="dag-grow"></span>
+        <a class="btn sm" data-dag-lp-full href="${esc(pageOf(openT))}" target="_top" title="Open its full page">Open full page ↗</a>
+        <button type="button" class="dag-btn dag-lp-close" data-dag-lp-close aria-label="Close the run" title="Close (Esc)">×</button>
+      </div>
+      <h3 class="dag-lp-title">${esc(title)}</h3>
+      ${shown ? `<p class="dag-d-meta">${[shown.workflowName && esc(shown.workflowName), shown.host && `<code>${esc(shown.host)}</code>`, st && esc(st)].filter(Boolean).join(" · ")}</p>` : ""}
+      ${ups.length || downs.length ? `<div class="dag-lp-rels">
+        ${ups.length ? `<div class="dag-lp-rel dag-d-rel"><h4>Waits on ${ups.length}</h4><ul>${ups.map((e) => relItem(e.from, e.state, e.condition)).join("")}</ul></div>` : ""}
+        ${downs.length ? `<div class="dag-lp-rel dag-d-rel"><h4>Holds up ${downs.length}</h4><ul>${downs.map((e) => relItem(e.to, "", e.condition)).join("")}</ul></div>` : ""}
+      </div>` : ""}`;
+    lp.setAttribute("aria-label", `${openT.kind === "run" ? "Run" : "Proposal"}: ${title}`);
+  };
+  const onMessage = (e: MessageEvent): void => {
+    if (!frameEl || e.origin !== location.origin || e.source !== frameEl.contentWindow) return;
+    const d = e.data as { type?: unknown; href?: unknown } | null;
+    if (!d || typeof d !== "object") return;
+    if (d.type === "intelligence:open" && typeof d.href === "string") openHref(d.href);
+    else if (d.type === "intelligence:close") closePanel();
+  };
+  if (lp) window.addEventListener("message", onMessage);
+  lp?.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { e.preventDefault(); closePanel(); }
+  });
 
   // ---------- data ----------
   const project = (): void => {
@@ -430,16 +627,36 @@ export function mountDag(container: HTMLElement, opts: DagOptions = {}): DagCont
         liveText.textContent = `Could not refresh: ${e instanceof Error ? e.message : String(e)}`;
       } finally {
         inflight = null;
+        if (again && !destroyed) {
+          again = false;
+          void refresh();
+        }
       }
     })();
     return inflight;
   };
+  const onWake = (): void => {
+    if (destroyed || wakeTimer) return;
+    wakeTimer = setTimeout(() => {
+      wakeTimer = null;
+      if (document.hidden) { staleWhileHidden = true; return; }
+      if (inflight) again = true;
+      else void refresh();
+    }, opts.wakeDelayMs ?? 150);
+  };
+  let staleWhileHidden = false;
+  const onVisible = (): void => {
+    if (!document.hidden && staleWhileHidden) { staleWhileHidden = false; void refresh(); }
+  };
+  document.addEventListener("visibilitychange", onVisible);
   const schedule = (): void => {
     if (destroyed) return;
-    const ms = typeof opts.pollMs === "function" ? opts.pollMs() : opts.pollMs ?? 5000;
-    if (!ms) return;
+    const base = typeof opts.pollMs === "function" ? opts.pollMs() : opts.pollMs ?? 5000;
+    if (!base) return;
+    const ms = streaming ? Math.max(base, opts.livePollMs ?? 30000) : base;
     timer = setTimeout(async () => {
       if (!document.hidden) await refresh();
+      else staleWhileHidden = true;
       schedule();
     }, ms);
   };
@@ -479,8 +696,9 @@ export function mountDag(container: HTMLElement, opts: DagOptions = {}): DagCont
     const rel = target.closest<HTMLElement>("[data-dag-select]");
     if (rel) { select(rel.dataset.dagSelect || null, true); return; }
     if (target.closest("[data-dag-close]")) { select(null); stage.focus(); return; }
+    if (target.closest("[data-dag-lp-close]")) { closePanel(); return; }
     const k = keyOfTarget(target);
-    if (k && !dragMoved) select(k === selectedKey ? null : k);
+    if (k && !dragMoved) select(k === selectedKey && !opts.livePanel ? null : k);
   });
   nodesLayer.addEventListener("pointerover", (e) => {
     const k = keyOfTarget(e.target);
@@ -494,7 +712,14 @@ export function mountDag(container: HTMLElement, opts: DagOptions = {}): DagCont
   nodesLayer.addEventListener("focusout", () => { hoverKey = null; applyHighlight(); });
   stage.addEventListener("keydown", (e) => {
     const k = keyOfTarget(e.target);
-    if (k && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); select(k === selectedKey ? null : k, true); return; }
+    if (k && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); select(k === selectedKey && !opts.livePanel ? null : k, true); return; }
+    if (e.key === "Escape" && openT) {
+      e.preventDefault();
+      e.stopPropagation();
+      legendFocus = null;
+      closePanel();
+      return;
+    }
     if (e.key === "Escape" && (selectedKey || legendFocus)) {
       e.preventDefault();
       e.stopPropagation();
@@ -578,7 +803,9 @@ export function mountDag(container: HTMLElement, opts: DagOptions = {}): DagCont
       const wasDrag = dragMoved;
       stage.classList.remove("is-panning");
       if (!wasDrag && e.type === "pointerup" && !keyOfTarget(e.target) && !(e.target as Element).closest?.(".dag-detail, .dag-empty")) {
-        if (selectedKey || legendFocus) { selectedKey = null; legendFocus = null; renderDetail(); applyHighlight(); }
+        // The open run stays open (and lit) until it is closed on purpose.
+        if (openT) { if (legendFocus) { legendFocus = null; applyHighlight(); } }
+        else if (selectedKey || legendFocus) { selectedKey = null; legendFocus = null; renderDetail(); applyHighlight(); }
       }
       setTimeout(() => { dragMoved = false; }, 0);
     }
@@ -609,15 +836,32 @@ export function mountDag(container: HTMLElement, opts: DagOptions = {}): DagCont
     zoomBy,
     transform: () => ({ ...t }),
     graph: () => g,
+    opened: () => openT?.key ?? null,
+    openHref,
+    close: closePanel,
     destroy() {
       destroyed = true;
       if (timer) clearTimeout(timer);
+      if (wakeTimer) clearTimeout(wakeTimer);
+      wakeSource?.close();
+      window.removeEventListener("message", onMessage);
+      document.removeEventListener("visibilitychange", onVisible);
       resizeObs?.disconnect();
-      document.documentElement.classList.remove("dag-lock");
+      document.documentElement.classList.remove("dag-lock", "dag-live-open");
     },
   };
   applyTransform();
   void refresh().then(schedule);
+  const wakeSource = opts.wake?.(onWake, (on) => {
+    if (destroyed) return;
+    const was = streaming;
+    streaming = on;
+    live.classList.toggle("is-streaming", on);
+    live.title = on ? "Updates the moment anything changes" : "Reconnecting; checking every few seconds";
+    // Back from a drop: changes may have come meanwhile, and polls go back to their own pace.
+    if (on && !was) onWake();
+    if (!on && was && timer) { clearTimeout(timer); schedule(); }
+  }) ?? null;
   return ctl;
 }
 

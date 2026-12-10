@@ -1,5 +1,13 @@
 [
   {
+    "id": "workflow-map-live-run-panel",
+    "released": "2026-12-09",
+    "title": "Open any run live from the workflow map",
+    "summary": "The Workflow map on the Workflows page now updates the moment a run, proposal or dependency changes, instead of every few seconds. Click a card and that run opens live in a panel beside the map: the same page as the run's own, with its agents' activity, steps and history as they happen, and the reply, sign-off, secrets and Additional input boxes. A proposal opens its review there. Your draft, the map's zoom and the open panel stay put while things update. Open full page shows the run on its own; × or Esc closes the panel.",
+    "media": "workflow-map-live-runs.gif",
+    "mediaAlt": "The Workflow map on a local Workflows page with throwaway data. Clicking the Write the onboarding guide card, which needs a reply, opens its run page in a panel on the right at the orchestrator's question. A reply typed there is sent, and the card on the map turns from Needs you to Running by itself. A run canceled elsewhere leaves the map at once. Clicking Cut release 4.2 and then its upstream opens the audit run's sign-off in the panel, and × closes it."
+  },
+  {
     "id": "mcp-apps-inline-proposal-approval",
     "released": "2026-12-09",
     "title": "Approve or reject proposals inline inside T3 Code",

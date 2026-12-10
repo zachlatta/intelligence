@@ -508,6 +508,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("POST /api/workflow-api/runs/{id}/start", a.workflowAPIWrite(a.apiStartQueuedRun))
 	mux.HandleFunc("POST /api/workflow-runs", a.write(a.startRun))
 	mux.HandleFunc("GET /api/workflow-runs/{id}/stream", a.read(a.runPageStream))
+	mux.HandleFunc("GET /api/workflow-map/stream", a.read(a.workflowMapStream))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/reply", a.write(a.replyToRun))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/secrets", a.write(a.submitRunSecrets))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/secrets/fetch", a.fetchRunSecret)

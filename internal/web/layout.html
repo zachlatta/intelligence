@@ -14,6 +14,16 @@
 <script src="/hostalerts.js" defer></script>
 <script src="/localtime.js" defer></script>
 <script src="/pageload.js" defer></script>{{end}}
+{{define "embeddedcss"}}{{/* a page framed by the workflow map's side panel (?embed=1): no top bar, links open around it */}}<base target="_top">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/ui.css">
+<style>
+  body.embedded > main.page { padding-top: 1rem; }
+  body.embedded .crumbs, body.embedded > main > footer, body.embedded footer { display: none; }
+</style>
+<script src="/submitkeys.js" defer></script>
+<script src="/localtime.js" defer></script>
+<script src="/embedded.js" defer></script>{{end}}
 {{define "navswitcher"}}<div class="nav-sw" id="nav-sw">
   <button type="button" class="nav-sw-btn" id="nav-sw-btn" aria-expanded="false" aria-controls="nav-menu" aria-haspopup="true" aria-label="Switch page ({{if eq . "/hosts"}}Hosts{{else if eq . "/workflows"}}Workflows{{else if eq . "/workflow-proposals"}}Proposals{{else if eq . "/schedules"}}Schedules{{else if eq . "/usage"}}Plans{{else if eq . "/credentials"}}Credentials{{else if eq . "/resources"}}Host monitoring{{else if eq . "/whats-new"}}What's New{{else if eq . "/account"}}Account{{else}}Intelligence{{end}})">
     <svg class="brand-mark" viewBox="0 0 20 20" aria-hidden="true"><rect width="20" height="20" rx="5" fill="currentColor"/><path d="M6 13.5 10 6l4 7.5" fill="none" stroke="var(--panel)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>

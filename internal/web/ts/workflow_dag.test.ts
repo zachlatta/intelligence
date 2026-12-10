@@ -509,3 +509,161 @@ describe("workflow_dag view", () => {
     } finally { await h.cleanup(); }
   });
 });
+
+describe("workflow_dag live", () => {
+  const panel = (el: HTMLElement): HTMLElement => el.querySelector(".dag-live-panel") as HTMLElement;
+  const frame = (el: HTMLElement): HTMLIFrameElement | null => el.querySelector(".dag-live-panel iframe.dag-lp-frame");
+
+  test("clicking a card opens its own live page beside the map", async () => {
+    const h = await harness([
+      node("a", "running"), node("b", "waiting_dependency"), node("s", "signoff", { note: "Sign off?" }), node("p", "proposal"),
+    ], [edge("a", "b")], { livePanel: true });
+    try {
+      expect(panel(h.el).hidden).toBe(true);
+      click(h.el.querySelector('.dag-node[data-key="run:b"] .dag-card'));
+      expect(h.ctl.selected()).toBe("run:b");
+      expect(h.ctl.opened()).toBe("run:b");
+      expect(panel(h.el).hidden).toBe(false);
+      expect((h.el.querySelector(".dag-detail") as HTMLElement).hidden).toBe(true); // the panel takes its place
+      expect(document.documentElement.classList.contains("dag-live-open")).toBe(true); // the page makes room
+      expect(frame(h.el)?.getAttribute("src")).toBe("/workflow-runs/b?embed=1");
+      expect(panel(h.el).querySelector(".dag-lp-title")?.textContent).toBe("Task b");
+      expect(panel(h.el).querySelector("[data-dag-lp-full]")?.getAttribute("href")).toBe("/workflow-runs/b");
+      expect(panel(h.el).querySelector(".dag-lp-rel h4")?.textContent).toBe("Waits on 1");
+      // the path stays lit on the map
+      const on = [...h.el.querySelectorAll(".dag-node.on-path")].map((n) => (n as HTMLElement).dataset.key).sort();
+      expect(on).toEqual(["run:a", "run:b"]);
+
+      // a run waiting on you opens at what it asks
+      click(h.el.querySelector('.dag-node[data-key="run:s"]'));
+      expect(frame(h.el)?.getAttribute("src")).toBe("/workflow-runs/s?embed=1#ask"); // the question, then the reply box
+      // a proposal opens its review
+      click(h.el.querySelector('.dag-node[data-key="proposal:p"]'));
+      expect(frame(h.el)?.getAttribute("src")).toBe("/workflow-proposals/p?embed=1");
+      expect(panel(h.el).querySelector("[data-dag-lp-full]")?.getAttribute("href")).toBe("/workflow-proposals/p");
+
+      // an upstream in the panel's header opens in its place
+      click(h.el.querySelector('.dag-node[data-key="run:b"]'));
+      click(panel(h.el).querySelector('[data-dag-select="run:a"]'));
+      expect(h.ctl.opened()).toBe("run:a");
+      expect(frame(h.el)?.getAttribute("src")).toBe("/workflow-runs/a?embed=1");
+
+      // the close button shuts it, and the selection with it
+      click(panel(h.el).querySelector("[data-dag-lp-close]"));
+      expect(panel(h.el).hidden).toBe(true);
+      expect(h.ctl.opened()).toBe(null);
+      expect(h.ctl.selected()).toBe(null);
+      expect(frame(h.el)).toBe(null);
+      expect(document.documentElement.classList.contains("dag-live-open")).toBe(false);
+    } finally { await h.cleanup(); }
+  });
+
+  test("a live refresh keeps the open page as it is, and a finished run stays open", async () => {
+    const h = await harness([node("a", "running"), node("b", "waiting_dependency")], [edge("a", "b")], { livePanel: true });
+    try {
+      click(h.el.querySelector('.dag-node[data-key="run:b"]'));
+      const before = frame(h.el);
+      expect(before).not.toBe(null);
+      h.setData([node("a", "running"), node("b", "ask", { status: "waiting", note: "Which?" })], [edge("a", "b", { state: "satisfied" })]);
+      await h.ctl.refresh();
+      expect(frame(h.el)).toBe(before); // not reloaded: drafts, scroll and the live chat stay
+      expect(panel(h.el).querySelector(".dag-badge")?.textContent).toContain("Needs you");
+
+      // the run finishes and leaves the map: its page stays open
+      h.setData([node("a", "running")], []);
+      await h.ctl.refresh();
+      expect(h.ctl.opened()).toBe("run:b");
+      expect(frame(h.el)).toBe(before);
+      expect(panel(h.el).querySelector(".dag-badge")?.textContent).toBe("Off the map");
+
+      // clicking the map's background keeps it open; Escape closes it
+      const stage = h.el.querySelector(".dag-stage") as HTMLElement;
+      stage.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      expect(h.ctl.opened()).toBe(null);
+    } finally { await h.cleanup(); }
+  });
+
+  test("the open page can ask the map to open another run or to close", async () => {
+    const h = await harness([node("a", "running"), node("b", "waiting_dependency")], [edge("a", "b")], { livePanel: true });
+    try {
+      click(h.el.querySelector('.dag-node[data-key="run:b"]'));
+      const f = frame(h.el) as HTMLIFrameElement;
+      const post = (data: unknown, origin = location.origin, source: unknown = f.contentWindow): void => {
+        window.dispatchEvent(new MessageEvent("message", { data, origin, source: source as Window }));
+      };
+      post({ type: "intelligence:open", href: "/workflow-runs/a" }, "https://evil.test");
+      expect(h.ctl.opened()).toBe("run:b"); // another origin is ignored
+      post({ type: "intelligence:open", href: "/workflow-runs/a" });
+      expect(h.ctl.opened()).toBe("run:a");
+      // a run that is not on the map opens too
+      const f2 = frame(h.el) as HTMLIFrameElement;
+      post({ type: "intelligence:open", href: "/workflow-runs/zzz" }, location.origin, f2.contentWindow);
+      expect(h.ctl.opened()).toBe("run:zzz");
+      expect(frame(h.el)?.getAttribute("src")).toBe("/workflow-runs/zzz?embed=1");
+      post({ type: "intelligence:close" }, location.origin, frame(h.el)?.contentWindow);
+      expect(h.ctl.opened()).toBe(null);
+    } finally { await h.cleanup(); }
+  });
+
+  test("a wake from the map stream refreshes at once, and many wakes refresh once", async () => {
+    let wake: () => void = () => {};
+    let setLive: (on: boolean) => void = () => {};
+    let closed = false;
+    const h = await harness([node("a", "running")], [], {
+      wakeDelayMs: 0,
+      wake: (onWake, onLive) => { wake = onWake; setLive = onLive; return { close: () => { closed = true; } }; },
+    });
+    try {
+      expect(h.queries.length).toBe(2);
+      setLive(true);
+      expect(h.el.querySelector(".dag-live")?.classList.contains("is-streaming")).toBe(true);
+      h.setData([node("a", "running"), node("b", "queued")], []);
+      wake(); wake(); wake();
+      await tick(10);
+      expect(h.queries.length).toBe(4); // one more read of nodes and edges
+      expect(h.el.querySelectorAll(".dag-node").length).toBe(2);
+      setLive(false);
+      expect(h.el.querySelector(".dag-live")?.classList.contains("is-streaming")).toBe(false);
+    } finally { await h.cleanup(); }
+    expect(closed).toBe(true);
+  });
+
+  test("a wake while a read is in flight reads again after it", async () => {
+    let wake: () => void = () => {};
+    let release: () => void = () => {};
+    let hold = false;
+    const dom = installDom({ html: `<body><div id="map"></div></body>` });
+    const el = dom.document.getElementById("map") as unknown as HTMLElement;
+    let reads = 0;
+    let rows: Row[] = [node("a", "running")];
+    const ctl = mountDag(el, {
+      pollMs: 0,
+      wakeDelayMs: 0,
+      wake: (onWake) => { wake = onWake; return { close: () => {} }; },
+      fetchSQL: async (sql) => {
+        if (sql.includes("workflow_graph_nodes")) {
+          reads++;
+          if (hold) await new Promise<void>((r) => { release = r; });
+        }
+        const r = sql.includes("workflow_graph_nodes") ? rows : [];
+        const c = cols(r.length ? r : [edge("x", "y")]);
+        return { columns: c, rows: r.map((x) => c.map((k) => x[k.name])) };
+      },
+    });
+    try {
+      await tick(5);
+      expect(reads).toBe(1);
+      hold = true;
+      wake();
+      await tick(5);
+      expect(reads).toBe(2);
+      rows = [node("a", "running"), node("b", "running")];
+      hold = false;
+      wake(); // arrives mid-read
+      release();
+      await tick(10);
+      expect(reads).toBe(3);
+      expect(el.querySelectorAll(".dag-node").length).toBe(2);
+    } finally { ctl.destroy(); await dom.cleanup(); }
+  });
+});

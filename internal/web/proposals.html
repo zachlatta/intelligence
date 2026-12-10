@@ -1,5 +1,7 @@
-{{define "proposal-head"}}<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{.}} · Intelligence</title>{{template "css"}}
-<style>
+{{define "proposal-head"}}{{template "proposal-head-start" .}}{{template "css"}}{{template "proposal-styles"}}</head><body>{{template "top" "/workflow-proposals"}}{{end}}
+{{define "proposal-head-embedded"}}{{template "proposal-head-start" .}}{{template "embeddedcss"}}{{template "proposal-styles"}}</head><body class="embedded">{{end}}
+{{define "proposal-head-start"}}<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{.}} · Intelligence</title>{{end}}
+{{define "proposal-styles"}}<style>
 /* A proposal reads as a review, not a database record: one hero card, a floating decision dock,
    then white cards for the task or the changed fields and the discussion. */
 .review-card { margin: 1rem 0; padding: 1.1rem 1.25rem; background: var(--panel); border: 1px solid var(--line);
@@ -177,7 +179,7 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
   .proposal-row { grid-template-columns: 1.9rem minmax(0, 1fr); gap: .65rem; padding: .85rem .9rem; }
   .proposal-row .review-hero-icon { width: 1.9rem; height: 1.9rem; font-size: .85rem; }
 }
-</style></head><body>{{template "top" "/workflow-proposals"}}{{end}}
+</style>{{end}}
 
 {{define "workflow-state"}}{{if .}}<h3>{{.Name}} <span class="badge">v{{.Version}}</span></h3><p>{{.Description}}</p>
 {{if .Deleted}}<p>Workflow deleted</p>{{end}}<p class="meta">Host: {{.Definition.Host}} · Trigger: {{.Definition.Trigger}} · Default: {{.IsDefault}}</p>
@@ -186,7 +188,7 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
 {{range .Definition.Steps}}<section class="review-step"><h4>{{.Title}}</h4><p class="meta">{{.Kind}} · {{.ID}}</p><pre class="review-text">{{.Instructions}}</pre></section>{{end}}
 {{else}}<p>No workflow yet.</p>{{end}}{{end}}
 
-{{define "proposal"}}{{template "proposal-head" "Review workflow proposal"}}<main class="container page mid" data-proposal-id="{{.ID}}">
+{{define "proposal"}}{{if .Embed}}{{template "proposal-head-embedded" "Review workflow proposal"}}{{else}}{{template "proposal-head" "Review workflow proposal"}}{{end}}<main class="container page mid" data-proposal-id="{{.ID}}">
 <div class="crumbs"><a href="/workflow-proposals">Proposals</a><span class="sep">/</span>Review</div>
 <section class="review-hero"><span class="review-hero-icon op-{{.Operation}}" aria-hidden="true">{{.OperationIcon}}</span><div class="review-hero-main">
 <div class="review-hero-eyebrow"><span class="pill s-{{.Status}}">{{.Status}}</span><span class="badge">{{.Operation}}</span><span>{{.Target}}{{if .BaseVersion}} · v{{.BaseVersion}}{{else}} · new workflow{{end}}</span></div>

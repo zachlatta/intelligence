@@ -118,11 +118,15 @@ func TestWorkflowMapBrowser(t *testing.T) {
 	runDep(tune, load, "on_success")
 	// Standalone work.
 	run("Fix the flaky login test", workflow.Running, "host-1", 1, 15, "")
-	run("Write the onboarding guide", workflow.Waiting, "host-2", 1, 55, "Should the guide cover self-hosted installs, or only the cloud app?")
+	run("Write the onboarding guide", workflow.Waiting, "host-1", 1, 55, "Should the guide cover self-hosted installs, or only the cloud app?")
 	run("Nightly dependency bump", workflow.Queued, "host-1", 0, 8, "Waiting for 6 GiB of memory on host-1")
 	run("Refactor the search index", workflow.Stalled, "host-2", 2, 200, "")
 	proposal("Tidy the README", 5)
 	if _, err := d.Owner.Exec(ctx, `UPDATE workflow_runs SET current_activity = 'Running the migration against a staging copy', activity_updated_at = now() WHERE id = $1`, migrate); err != nil {
+		t.Fatal(err)
+	}
+	// Runs that wait on a reply have an orchestrator to send it to, so a demo can answer them.
+	if _, err := d.Owner.Exec(ctx, `UPDATE workflow_runs SET orchestrator_id = 'orchestrator-' || left(id::text, 8) WHERE status = $1`, workflow.Waiting); err != nil {
 		t.Fatal(err)
 	}
 	srv := serve(t, h)
