@@ -1309,7 +1309,8 @@ server instance holds it.
 
 Server instances learn of each other's changes through Postgres `NOTIFY` on the `fleet` channel
 (`fleet.Changes`): a queued command, a command's update, a stream taking a host over, a workflow
-change (`wf:<id>`), a workflow run event or newly recorded agent (`wfrun:<id>`), a revoked workflow
+change (`wf:<id>`), a workflow run event or newly recorded agent (`wfrun:<id>`), a change to the
+workflow map's runs, proposals or dependencies (`wfmap`, from database triggers), a revoked workflow
 API key (`wfkey:<id>`) and a transcript update (`transcript:<host>:<agent>`).
 Workflow start retries additionally reconcile finished startup commands every five seconds.
 The stall watchdog checks idle orchestrators each minute through the same command queue.
@@ -2336,8 +2337,17 @@ node. Each node shows its state, step N/M and title with a bar of its steps and 
 clicking opens its details (why it is queued, its question, what it waits on and holds up, each
 one a link) with its reply, review or run link. Drag pans, ⌘/Ctrl + scroll
 or a pinch zooms, `+`, `-` and `0` (Fit) work from the keyboard, Escape clears; a legend chip
-lights every node in that state. It re-reads every 5 seconds while the tab is visible and keeps its
-pan, zoom and selection. It is on `/workflows` (below).
+lights every node in that state. It reads again the moment a run, a proposal or a dependency
+between them changes: triggers on `workflow_runs`, `workflow_proposals`,
+`workflow_run_dependencies` and `workflow_proposal_dependencies` announce `wfmap` on the `fleet`
+channel, and `GET /api/workflow-map/stream` wakes the map, which carries no state, only the cue to
+read the views again. It also polls, every 5 seconds while the stream is down and every 30 while it
+is up, only while the tab is visible, and keeps its pan, zoom and selection. It is on `/workflows`
+(below), where a click on a card opens, in place of the details, the run's (or proposal's) own live
+page in a panel beside the map (`?embed=1`, framed): its activity, reply, sign-off, secrets and
+Additional input work there as on the page. A link in it to another run or proposal opens that one
+in the panel; Open full page, × and Escape do what they say, and an unsent reply asks before it is
+dropped.
 
 Each save is a new version (`workflow_versions.definition`); a run keeps the version it started
 with. A run:
@@ -4260,6 +4270,16 @@ origin (another site's request is refused with 403), and those with a body must 
   pages.
 - `GET /workflow_dag.js` and `GET /workflow_dag.css`: the workflow map (Workflows, above), loaded by
   `/workflows`. The script mounts itself into any `[data-workflow-dag]` element.
+- `GET /embedded.js`: loaded by a run or proposal page asked for with `?embed=1`, as the workflow
+  map's panel frames it. That page has no top bar, opens its links in the window around it
+  (`<base target="_top">`), and may be framed only by Intelligence itself (`Content-Security-Policy:
+  frame-ancestors 'self'`, `X-Frame-Options: SAMEORIGIN`). The script asks the map to open a linked
+  run or proposal in the panel, or (Escape) to close it; opened on its own, the page goes to its
+  full version.
+- `GET /api/workflow-map/stream`: Server-Sent Events that wake the workflow map (401 signed out):
+  `ready` once it listens, then `changed` (at most one per 400 ms) whenever a run, a proposal or a
+  dependency between them changes, in any account. Both carry `{}`: the map reads the graph again
+  through `/api/sql`.
 - `GET /workflows`: in this order, a new task (for workflows triggered by a task: pick the
   workflow, which names its host, with the default first and selected), Needs you, the Workflow
   map (with how many are unfinished and how many need you; Hide map folds it away, remembered in
