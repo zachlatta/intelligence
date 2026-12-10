@@ -8,7 +8,7 @@ import (
 func TestActivityCLIValidation(t *testing.T) {
 	t.Parallel()
 	for _, args := range [][]string{{"status", "--run", "r"}, {"status", "--run", "r", "--now", "two\nlines"}, {"status", "--run", "r", "--now", "Waiting.", "--eta", "tomorrow"}} {
-		if _, _, err := parseCLI(args, strings.NewReader("")); err == nil {
+		if _, _, _, err := parseCLI(args, strings.NewReader("")); err == nil {
 			t.Fatalf("accepted %v", args)
 		}
 	}

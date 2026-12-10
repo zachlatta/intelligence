@@ -288,7 +288,7 @@ func TestRunAnswerCLI(t *testing.T) {
 	t.Parallel()
 	id := "11111111-1111-4111-8111-111111111111"
 	args := []string{"--run", id, "--channel", "email", "--message-id", "sent-demo", "--thread-id", "thread-demo", "--sent-at", "2026-11-11T20:00:00Z", "--checked"}
-	path, body, err := parseAnswerCLI(args)
+	path, body, _, err := parseAnswerCLI(args, nil)
 	if err != nil || path != "/api/workflow-runs/"+id+"/answers" {
 		t.Fatalf("%s %v", path, err)
 	}
@@ -297,7 +297,7 @@ func TestRunAnswerCLI(t *testing.T) {
 		t.Fatalf("%s", body)
 	}
 	for _, args := range [][]string{nil, {"--run", "../x"}, {"--run", id, "--sent-at", "bad"}} {
-		if _, _, err := parseAnswerCLI(args); err == nil {
+		if _, _, _, err := parseAnswerCLI(args, nil); err == nil {
 			t.Fatalf("accepted %v", args)
 		}
 	}
@@ -311,7 +311,7 @@ func TestAnswerCLIRecordsSteeredAndNotNeeded(t *testing.T) {
 	t.Parallel()
 	id := "11111111-1111-4111-8111-111111111111"
 	to := "22222222-2222-4222-8222-222222222222"
-	path, body, err := parseAnswerCLI([]string{"--run", id, "--steered-to", to, "--sent-at", "Thu, 12 Nov 2026 18:24:00 -0500", "--reason", "Folded into the deck run"})
+	path, body, _, err := parseAnswerCLI([]string{"--run", id, "--steered-to", to, "--sent-at", "Thu, 12 Nov 2026 18:24:00 -0500", "--reason", "Folded into the deck run"}, nil)
 	if err != nil || path != "/api/workflow-runs/"+id+"/answer-resolution" {
 		t.Fatalf("steered: %s %v", path, err)
 	}
@@ -319,7 +319,7 @@ func TestAnswerCLIRecordsSteeredAndNotNeeded(t *testing.T) {
 	if json.Unmarshal(body, &r) != nil || r.Kind != "steered" || r.SteeredTo != to || r.Reason != "Folded into the deck run" || r.At.UTC().Format(time.RFC3339) != "2026-11-12T23:24:00Z" {
 		t.Fatalf("steered body: %s", body)
 	}
-	path, body, err = parseAnswerCLI([]string{"--run", id, "--not-needed", "A recorded meeting, not a request"})
+	path, body, _, err = parseAnswerCLI([]string{"--run", id, "--not-needed", "A recorded meeting, not a request"}, nil)
 	if err != nil || path != "/api/workflow-runs/"+id+"/answer-resolution" {
 		t.Fatalf("not needed: %s %v", path, err)
 	}
@@ -336,7 +336,7 @@ func TestAnswerCLIRecordsSteeredAndNotNeeded(t *testing.T) {
 		{"--run", id, "--not-needed", "x", "--checked"},
 		{"--run", id, "--channel", "email", "--message-id", "sent", "--reason", "only with a resolution"},
 	} {
-		if _, _, err := parseAnswerCLI(args); err == nil {
+		if _, _, _, err := parseAnswerCLI(args, nil); err == nil {
 			t.Errorf("accepted %v", args)
 		}
 	}
@@ -354,7 +354,7 @@ func TestRunAnswerCLIAcceptsMailDatesAndOmittedTime(t *testing.T) {
 		if date != "" {
 			args = append(args, "--sent-at", date)
 		}
-		_, body, err := parseAnswerCLI(args)
+		_, body, _, err := parseAnswerCLI(args, nil)
 		if err != nil {
 			t.Errorf("date %q: %v", date, err)
 			continue
@@ -390,11 +390,11 @@ func TestAnswerInstructionsCoverRequestersAndEarlyExits(t *testing.T) {
 func TestCLIReviewAndRecheck(t *testing.T) {
 	t.Parallel()
 	run := "11111111-1111-4111-8111-111111111111"
-	m, got, err := parseCLI([]string{"review", "--run", run, "pass", "--summary", "Meets the request."}, nil)
+	m, got, _, err := parseCLI([]string{"review", "--run", run, "pass", "--summary", "Meets the request."}, nil)
 	if err != nil || got != run || m.Move != "review" || m.Verdict != "pass" || m.Summary != "Meets the request." {
 		t.Fatalf("review: %+v %q %v", m, got, err)
 	}
-	m, _, err = parseCLI([]string{"next", "--run", run, "--recheck"}, nil)
+	m, _, _, err = parseCLI([]string{"next", "--run", run, "--recheck"}, nil)
 	if err != nil || !m.Recheck {
 		t.Fatalf("next --recheck: %+v %v", m, err)
 	}
@@ -404,7 +404,7 @@ func TestCLIReviewAndRecheck(t *testing.T) {
 		{"review", "--run", run, "pass", "fail"},
 		{"skip", "--run", run, "--why", "x", "--recheck"},
 	} {
-		if _, _, err := parseCLI(args, nil); err == nil {
+		if _, _, _, err := parseCLI(args, nil); err == nil {
 			t.Errorf("accepted %v", args)
 		}
 	}
@@ -414,11 +414,11 @@ func TestCLIReviewAndRecheck(t *testing.T) {
 func TestCLILand(t *testing.T) {
 	t.Parallel()
 	run := "11111111-1111-4111-8111-111111111111"
-	m, got, err := parseCLI([]string{"land", "--run", run}, nil)
+	m, got, _, err := parseCLI([]string{"land", "--run", run}, nil)
 	if err != nil || got != run || m.Move != "land" {
 		t.Fatalf("land: %+v %q %v", m, got, err)
 	}
-	if _, _, err := parseCLI([]string{"land", "--run", run, "main"}, nil); err == nil {
+	if _, _, _, err := parseCLI([]string{"land", "--run", run, "main"}, nil); err == nil {
 		t.Error("land took a branch")
 	}
 	if !strings.Contains(CLIUsage, "land      --run <id>") {

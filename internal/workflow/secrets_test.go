@@ -7,7 +7,7 @@ import (
 
 func TestCLIAskSecretFlagParsing(t *testing.T) {
 	t.Parallel()
-	m, run, err := parseCLI([]string{
+	m, run, _, err := parseCLI([]string{
 		"ask", "--run", "run-1", "--note", "-",
 		"--secret", "Stripe API key: Read billing invoices",
 		"--secret", `{"name":"DB password","purpose":"Prod migration","username":"migrator"}`,

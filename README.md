@@ -1461,7 +1461,7 @@ On an enrolled host, the CLI reads the same host configuration as run moves:
 
 ```sh
 intelligence workflow propose proposal.json
-intelligence workflow withdraw <proposal-id> --reason "Replaced by a better plan"
+intelligence workflow withdraw <proposal-id> --reason 'Replaced by a better plan'
 ```
 
 `propose -` reads JSON from standard input. The result includes the approval URL to share.
@@ -2493,7 +2493,7 @@ with. A run:
      (“Zach pre-approves landing and deploying this task as briefed”, “Ask Zach only if you're
      absolutely blocked”, “Don't stop to ask unless…”; `workflow.PreApproves`), an ask must say
      what blocks the run: `--blocked-by destructive|credential|security|money|scope-change|other`,
-     and `other` takes `--why "<one line>"` (at most 300 characters). The reason is the first line
+     and `other` takes `--why '<one line>'` (at most 300 characters). The reason is the first line
      of the question Zach sees (`**Blocked by:** money (spending money)`), in the ask event's text
      and the run's note. A `--secret` ask counts as `credential`. Without a reason the ask is
      refused (400) and the run keeps going: the refusal tells the orchestrator to take its own
@@ -3358,7 +3358,7 @@ already spent on the current visit to the step. Missing history for any remainin
 These estimates exclude human sign-off time and appear as “about HH:MM (estimate)” in the runs
 table and run page. `workflow_runs.activity_eta_estimated` distinguishes them from agent ETAs.
 
-Use `status --now "Waiting for review" --waiting-on "reviewer"` for an external wait.
+Use `status --now 'Waiting for review' --waiting-on reviewer` for an external wait.
 `activity_waiting_on` records who holds it up, and replaces the ETA on both pages. Sign-off
 steps and runs waiting for a reply show “waiting on Zach”. Step changes and replies recompute server estimates; agent-provided ETAs survive transitions.
 The `workflow_run_activity` view is the display projection used by the pages and SQL clients:

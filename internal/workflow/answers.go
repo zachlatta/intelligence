@@ -169,12 +169,8 @@ func recordResolution(ctx context.Context, tx pgx.Tx, r run, a AnswerResolution)
 
 // parseAnswerCLI reads `intelligence workflow answer`: a sent answer (--channel, --message-id, ...),
 // or a resolution: --steered-to <run> [--reason] or --not-needed <reason>.
-func parseAnswerCLI(args []string) (string, []byte, error) {
-	path, body, _, err := parseAnswerCLIWithWarnings(args, nil)
-	return path, body, err
-}
-
-func parseAnswerCLIWithWarnings(args []string, stdin io.Reader) (string, []byte, []string, error) {
+// It also returns warnings to print about free-text flag values that look shell-mangled.
+func parseAnswerCLI(args []string, stdin io.Reader) (string, []byte, []string, error) {
 	fs := flag.NewFlagSet("answer", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	run := fs.String("run", "", "")
@@ -210,35 +206,21 @@ func parseAnswerCLIWithWarnings(args []string, stdin io.Reader) (string, []byte,
 		if set["steered-to"] == set["not-needed"] || set["channel"] || set["message-id"] || set["thread-id"] || set["checked"] || (set["not-needed"] && set["reason"]) {
 			return "", nil, nil, bad("use one of: --steered-to <run> [--reason <text>|@<file>|-] [--sent-at <handover time>], --not-needed <reason>|@<file>|-, or a sent answer's flags")
 		}
-		var stdinUsed bool
-		var warnings []string
-		res := AnswerResolution{Kind: ResolutionSteered, SteeredTo: *steeredTo, At: at}
+		text := textFlags{stdin: stdin}
+		res := AnswerResolution{Kind: ResolutionSteered, SteeredTo: *steeredTo, Reason: *reason, At: at}
+		reasonFlag := "--reason"
 		if set["not-needed"] {
-			raw := *notNeeded
-			val, rerr := readTextFlag("--not-needed", raw, stdin, &stdinUsed)
-			if rerr != nil {
-				return "", nil, nil, rerr
-			}
-			if w := eatenDollarWarning("--not-needed", raw, val); w != "" {
-				warnings = append(warnings, w)
-			}
-			res = AnswerResolution{Kind: ResolutionNotNeeded, Reason: val, At: at}
-		} else if set["reason"] {
-			raw := *reason
-			val, rerr := readTextFlag("--reason", raw, stdin, &stdinUsed)
-			if rerr != nil {
-				return "", nil, nil, rerr
-			}
-			if w := eatenDollarWarning("--reason", raw, val); w != "" {
-				warnings = append(warnings, w)
-			}
-			res.Reason = val
+			res = AnswerResolution{Kind: ResolutionNotNeeded, Reason: *notNeeded, At: at}
+			reasonFlag = "--not-needed"
+		}
+		if err = text.resolve(reasonFlag, &res.Reason); err != nil {
+			return "", nil, nil, err
 		}
 		if err = res.validate(*run); err != nil {
 			return "", nil, nil, err
 		}
 		b, _ := json.Marshal(res)
-		return "/api/workflow-runs/" + *run + "/answer-resolution", b, warnings, nil
+		return "/api/workflow-runs/" + *run + "/answer-resolution", b, text.warnings, nil
 	}
 	if set["reason"] {
 		return "", nil, nil, bad("--reason goes with --steered-to")

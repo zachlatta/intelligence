@@ -102,15 +102,15 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 			err = fmt.Errorf("inside a run's container, ask with the run's id: intelligence workflow suggest --run <run id> %s", token)
 		}
 	} else if len(args) > 0 && args[0] == "answer" {
-		path, body, warnings, err = parseAnswerCLIWithWarnings(args[1:], stdin)
+		path, body, warnings, err = parseAnswerCLI(args[1:], stdin)
 	} else if len(args) > 0 && args[0] == "answer-proposal" {
 		path, body, err = parseAnswerProposalCLI(args[1:], stdin)
 	} else if len(args) > 0 && (args[0] == "propose" || args[0] == "withdraw") {
-		path, body, warnings, err = parseProposalCLIWithWarnings(args, stdin)
+		path, body, warnings, err = parseProposalCLI(args, stdin)
 	} else {
 		var m Move
 		var run string
-		m, run, warnings, err = parseCLIWithWarnings(args, stdin)
+		m, run, warnings, err = parseCLI(args, stdin)
 		if err == nil && (m.Move == "next" || m.Move == "skip") {
 			// PWD: the shell's directory, the orchestrator's worktree
 			m.Preflight = repoPreflight(ctx, getenv("PWD"))
@@ -256,7 +256,7 @@ func parseAnswerProposalCLI(args []string, stdin io.Reader) (string, []byte, err
 	return "/api/workflow-proposals/" + *proposal + "/comments/agent", body, nil
 }
 
-func parseProposalCLIWithWarnings(args []string, stdin io.Reader) (string, []byte, []string, error) {
+func parseProposalCLI(args []string, stdin io.Reader) (string, []byte, []string, error) {
 	if args[0] == "propose" {
 		if len(args) != 2 {
 			return "", nil, nil, errors.New("propose needs <file.json> (or - for standard input)")
@@ -302,22 +302,37 @@ func parseProposalCLIWithWarnings(args []string, stdin io.Reader) (string, []byt
 	if id == "" || strings.ContainsAny(id, "/?#") || strings.TrimSpace(reason) == "" {
 		return "", nil, nil, errors.New("withdraw needs <id> --reason <text>|@<file>|-")
 	}
-	rawReason := reason
-	var stdinUsed bool
-	var err error
-	reason, err = readTextFlag("--reason", rawReason, stdin, &stdinUsed)
-	if err != nil {
+	text := textFlags{stdin: stdin}
+	if err := text.resolve("--reason", &reason); err != nil {
 		return "", nil, nil, err
 	}
-	var warnings []string
-	if w := eatenDollarWarning("--reason", rawReason, reason); w != "" {
-		warnings = append(warnings, w)
-	}
 	b, _ := json.Marshal(map[string]string{"reason": reason})
-	return "/api/workflow-proposals/" + id + "/withdraw", b, warnings, nil
+	return "/api/workflow-proposals/" + id + "/withdraw", b, text.warnings, nil
 }
 
 const maxTextFlagBytes = 1 << 20
+
+// textFlags resolves a command's free-text flags (readTextFlag), allowing standard input for at
+// most one of them, and collects a warning for each literal value that looks shell-mangled.
+type textFlags struct {
+	stdin     io.Reader
+	stdinUsed bool
+	warnings  []string
+}
+
+// resolve replaces *dst, the flag's raw value, with its text.
+func (t *textFlags) resolve(flagName string, dst *string) error {
+	raw := *dst
+	val, err := readTextFlag(flagName, raw, t.stdin, &t.stdinUsed)
+	if err != nil {
+		return err
+	}
+	*dst = val
+	if w := eatenDollarWarning(flagName, raw, val); w != "" {
+		t.warnings = append(t.warnings, w)
+	}
+	return nil
+}
 
 // eatenDollarRe matches tokens like " ,331", "(,003", or leading ",500" left when a shell expands
 // $1, $2, etc. in double quotes (e.g. "$2,331" -> ",331").
@@ -385,12 +400,8 @@ func readTextFlag(flagName, raw string, stdin io.Reader, stdinUsed *bool) (strin
 }
 
 // parseCLI reads a move and its run from args; flags may come before or after the positional argument.
-func parseCLI(args []string, stdin io.Reader) (Move, string, error) {
-	m, run, _, err := parseCLIWithWarnings(args, stdin)
-	return m, run, err
-}
-
-func parseCLIWithWarnings(args []string, stdin io.Reader) (Move, string, []string, error) {
+// It also returns warnings to print about free-text flag values that look shell-mangled.
+func parseCLI(args []string, stdin io.Reader) (Move, string, []string, error) {
 	if len(args) == 0 {
 		return Move{}, "", nil, errors.New("which move?")
 	}
@@ -429,29 +440,12 @@ func parseCLIWithWarnings(args []string, stdin io.Reader) (Move, string, []strin
 	if *run == "" {
 		return m, "", nil, errors.New("--run is required")
 	}
-	var stdinUsed bool
-	var warnings []string
-	resolve := func(flagName string, dst *string) error {
-		raw := *dst
-		val, rerr := readTextFlag(flagName, raw, stdin, &stdinUsed)
-		if rerr != nil {
-			return rerr
-		}
-		*dst = val
-		if w := eatenDollarWarning(flagName, raw, val); w != "" {
-			warnings = append(warnings, w)
-		}
-		return nil
-	}
-	for _, tf := range []struct {
+	text := textFlags{stdin: stdin}
+	for _, f := range []struct {
 		name string
 		dst  *string
-	}{
-		{"--summary", &m.Summary},
-		{"--why", &m.Why},
-		{"--now", &m.Now},
-	} {
-		if err := resolve(tf.name, tf.dst); err != nil {
+	}{{"--summary", &m.Summary}, {"--why", &m.Why}, {"--now", &m.Now}} {
+		if err := text.resolve(f.name, f.dst); err != nil {
 			return m, "", nil, err
 		}
 	}
@@ -491,11 +485,11 @@ func parseCLIWithWarnings(args []string, stdin io.Reader) (Move, string, []strin
 		case "":
 			err = fmt.Errorf("%s needs --note <file> (or - for standard input)", m.Move)
 		case "-":
-			if stdinUsed {
+			if text.stdinUsed {
 				err = errors.New("only one flag can read from standard input (-)")
 				break
 			}
-			stdinUsed = true
+			text.stdinUsed = true
 			b, rerr := io.ReadAll(bufio.NewReader(stdin))
 			m.Note, err = string(b), rerr
 		default:
@@ -543,7 +537,7 @@ func parseCLIWithWarnings(args []string, stdin io.Reader) (Move, string, []strin
 	if err == nil && len(pos) > 0 && m.Move != "project" && m.Move != "back" && m.Move != "suggest" && m.Move != "claim" && m.Move != "review" {
 		err = fmt.Errorf("%s takes no argument %q", m.Move, pos[0])
 	}
-	return m, *run, warnings, err
+	return m, *run, text.warnings, err
 }
 
 // secretFlagSlice keeps --secret and --multiline-secret in the order given: the ask shows them so.
