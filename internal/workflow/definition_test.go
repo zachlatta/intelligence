@@ -105,6 +105,32 @@ func TestOrchestratorSummarizesTheTaskBeforeStartingWork(t *testing.T) {
 	}
 }
 
+func TestOrchestratorPromptUsesSingleQuotesAndDollarQuotingRule(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		taskSummary string
+	}{
+		{"without summary", ""},
+		{"with summary", "Existing summary"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := mustOrchestratorPrompt(t, "Saved workflow", Starting, Vars{Run: "run-1", Input: "a task", TaskSummary: tc.taskSummary})
+			if !strings.Contains(p, "intelligence workflow next --run run-1 --summary '<one line>'") {
+				t.Errorf("prompt does not use single quotes for next --summary:\n%s", p)
+			}
+			if strings.Contains(p, `--summary "<one line>"`) {
+				t.Errorf("prompt still uses double quotes for --summary")
+			}
+			for _, want := range []string{"$", "backticks", "single quotes", "$569"} {
+				if !strings.Contains(p, want) {
+					t.Errorf("prompt missing $ quoting guidance %q", want)
+				}
+			}
+		})
+	}
+}
+
 func TestOrchestratorOmitsSummarizeInstructionWhenSummaryAlreadySet(t *testing.T) {
 	t.Parallel()
 	p := mustOrchestratorPrompt(t, "Saved workflow", Starting, Vars{

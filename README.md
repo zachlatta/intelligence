@@ -2470,10 +2470,17 @@ with. A run:
    Only the **Approve sign-off** button in a signed-in browser records that event. Plain replies
    and rejections still reach the orchestrator; email replies and API-key replies or input on that
    step are refused (403). The orchestrator moves the run with:
-   - `intelligence workflow next --run <id> --summary "..."`: the step is done; prints the next
+   - `intelligence workflow next --run <id> --summary '...'`: the step is done; prints the next
      step's instructions (after the last step, the run is finished).
-   - `back --run <id> <step id> --why "..."`: back to an earlier step, with what is missing.
-   - `skip --run <id> --why "..."`, `done --run <id>` and `fail --run <id> --why "..."`.
+   - `back --run <id> <step id> --why '...'`: back to an earlier step, with what is missing.
+   - `skip --run <id> --why '...'`, `done --run <id> [--summary '...']` and `fail --run <id> --why '...'`.
+   - Every free-text flag (`--summary` on `next`/`done`/`review`/`summarize`, `--why` on
+     `back`/`skip`/`fail`/`ask`, `--now` on `status`, `--reason`/`--not-needed` on `answer`, and
+     `--reason` on `withdraw`) accepts literal text, `@<file>` to read from a file, or `-` for
+     standard input (trailing CR/LF stripped). Text with `$`, backticks or `!` goes in single
+     quotes or through `-` or `@<file>`, because double quotes let the shell eat `$569`; a literal
+     flag value containing a shell-expanded dollar signature such as ` ,331` or `(,003` prints a
+     warning to stderr without refusing the move.
    - `ask --run <id> --note note.md [--secret "<name>[: <purpose>]"]... [--multiline-secret ...]`:
      the run waits, showing Zach the note (Markdown) on its page. His reply (typed or dictated
      there) goes to the orchestrator as a message, which decides what it means and moves on. Each
@@ -2608,7 +2615,7 @@ to one line, cut to 280 characters with an ellipsis), a retry keeps the failed r
 `POST /api/workflow-runs` (the run dialog's optional **Summary** field) and
 `POST /api/workflow-api/runs` take an optional `"summary"`. A run without one gets it from its
 orchestrator, which summarizes the whole request in 3–8 words as its first action and saves it with
-`intelligence workflow summarize --run <id> --summary "..."`; a run that already has a summary
+`intelligence workflow summarize --run <id> --summary '...'` (or `@<file>` / `-`); a run that already has a summary
 keeps it, and its orchestrator prompt omits that instruction. Summarizing uses the existing
 host-authenticated JSON moves API (`{"move":"summarize","summary":"..."}`), without advancing the
 run. It does not rename the workspace or branch. The workflow map wraps a summary over up to three
@@ -2622,7 +2629,7 @@ to its workers.
 
 The **Now** column and the top of each run page show the orchestrator's latest activity,
 when it was reported and its estimated completion time (or “ETA unknown”). Report it with
-`intelligence workflow status --run <id> --now "Running the checks." --eta <RFC3339>`.
+`intelligence workflow status --run <id> --now 'Running the checks.' --eta <RFC3339>` (or `@<file>` / `-`).
 Omit `--eta` to replace a previous ETA with a history estimate when available. Activity must be one visible line of 1–280 characters.
 The host-authenticated moves route accepts `{"move":"status","now":"...","eta":"..."}`;
 it saves `workflow_runs.current_activity`, `activity_updated_at` and `activity_eta`, plus a
@@ -2848,8 +2855,8 @@ A run can also settle its answer without a send of its own, once, in
 `workflow_run_answer_resolutions` (an identical retry is accepted, a different one refused):
 
 ```sh
-intelligence workflow answer --run <UUID> --steered-to <other run UUID> [--reason <text>] [--sent-at <handover time>]
-intelligence workflow answer --run <UUID> --not-needed "<why no answer is due>"
+intelligence workflow answer --run <UUID> --steered-to <other run UUID> [--reason '<text>'|@<file>|-] [--sent-at <handover time>]
+intelligence workflow answer --run <UUID> --not-needed '<why no answer is due>'|@<file>|-
 ```
 
 - **Steered**: the run handed its request to another run of the account (for example, a voice memo

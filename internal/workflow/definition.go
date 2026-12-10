@@ -480,7 +480,7 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 	}
 	const namesRule = "In summaries, run titles and email subjects, keep people's names as Zach said or wrote them; never add a surname or identity unless this run verified it with evidence. Cite the source used to verify an identity in the reply. Generated titles and summaries are not identity evidence. Leave unresolved names as given. If you choose among ambiguous names, say who and why in one reply line, citing the source. Pass this names rule to every worker."
 	if strings.TrimSpace(v.TaskSummary) == "" {
-		fmt.Fprintf(&b, "Before starting work, summarize the whole task above as a concise action summary (3–8 words, up to 280 characters). Describe the requested outcome, not just the prompt's opening words. Preserve important constraints and negations. %s For example: \"Summarize workflow run titles\". Save it with:\n\n  intelligence workflow summarize --run %s --summary \"<short task summary>\"\n\nUse proper shell quoting for your text. This only labels the run and does not advance a step. If saving the summary fails, continue with the workflow; do not block the task on it.\n\n", namesRule, v.Run)
+		fmt.Fprintf(&b, "Before starting work, summarize the whole task above as a concise action summary (3–8 words, up to 280 characters). Describe the requested outcome, not just the prompt's opening words. Preserve important constraints and negations. %s For example: \"Summarize workflow run titles\". Save it with:\n\n  intelligence workflow summarize --run %s --summary '<short task summary>'\n\nText with $, backticks or ! goes in single quotes or through - or @<file>, because double quotes let the shell eat $569. This only labels the run and does not advance a step. If saving the summary fails, continue with the workflow; do not block the task on it.\n\n", namesRule, v.Run)
 	} else {
 		fmt.Fprintf(&b, "%s\n\n", namesRule)
 	}
@@ -490,17 +490,17 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 		fmt.Fprintf(&b, "%d. %s (%s, id %s)\n", i+1, s.Title, s.Kind, s.ID)
 	}
 	fmt.Fprintf(&b, "\nYou get one step at a time. Move the run with these commands:\n\n"+
-		"  intelligence workflow status --run %[1]s --now \"<one plain sentence>\" [--eta <RFC3339>]    save current activity and ETA\n"+
+		"  intelligence workflow status --run %[1]s --now '<one plain sentence>' [--eta <RFC3339>]    save current activity and ETA\n"+
 		"  intelligence workflow answer --run %[1]s --channel email --message-id <sent-id> [--thread-id <thread-id>] [--sent-at <date>] [--checked]    record an answer to the requester\n"+
-		"  intelligence workflow answer --run %[1]s --steered-to <other run id> [--reason \"<text>\"] [--sent-at <handover time>]    another run took this request; its answer counts\n"+
-		"  intelligence workflow answer --run %[1]s --not-needed \"<reason>\"    no answer is due: the input is not a request\n"+
-		"  intelligence workflow next --run %[1]s --summary \"<one line>\"    this step is done; prints the next one\n"+
-		"  intelligence workflow back --run %[1]s <step id> --why \"<what is missing>\"    send the work back to an earlier step\n"+
-		"  intelligence workflow skip --run %[1]s --why \"<why>\"    skip a step its instructions let you skip\n"+
-		"  intelligence workflow ask --run %[1]s --note note.md [--secret \"<name>[: <purpose>]\"] [--blocked-by destructive|credential|security|money|scope-change|other [--why \"<one line>\"]]    ask Zach (Markdown); add --secret when you need a password or API key (Zach gets a password field; Intelligence keeps the value encrypted, fetchable only with this run's host key, never in events or transcripts, and tells you how to fetch it with `intelligence secret env` or `intelligence secret get --to-file`, never a command that prints it; repeat --secret for each, or --multiline-secret for a PEM key); then end your turn: his reply comes as your next message\n"+
-		"  intelligence workflow ask --run %[1]s --for-step <later step id> --note note.md [--secret \"<name>[: <purpose>]\"]    ask Zach now for what a later step needs that only Zach can give (a token, a login, access, a paid account); the run keeps running, so keep working in this turn; it waits on the ask only if it reaches that step unanswered\n"+
-		"  intelligence workflow fail --run %[1]s --why \"<why>\"    the run cannot be done\n\n"+
-		"next after the last step finishes the run.\n\n", v.Run)
+		"  intelligence workflow answer --run %[1]s --steered-to <other run id> [--reason '<text>'] [--sent-at <handover time>]    another run took this request; its answer counts\n"+
+		"  intelligence workflow answer --run %[1]s --not-needed '<reason>'    no answer is due: the input is not a request\n"+
+		"  intelligence workflow next --run %[1]s --summary '<one line>'    this step is done; prints the next one\n"+
+		"  intelligence workflow back --run %[1]s <step id> --why '<what is missing>'    send the work back to an earlier step\n"+
+		"  intelligence workflow skip --run %[1]s --why '<why>'    skip a step its instructions let you skip\n"+
+		"  intelligence workflow ask --run %[1]s --note note.md [--secret '<name>[: <purpose>]'] [--blocked-by destructive|credential|security|money|scope-change|other [--why '<one line>']]    ask Zach (Markdown); add --secret when you need a password or API key (Zach gets a password field; Intelligence keeps the value encrypted, fetchable only with this run's host key, never in events or transcripts, and tells you how to fetch it with `intelligence secret env` or `intelligence secret get --to-file`, never a command that prints it; repeat --secret for each, or --multiline-secret for a PEM key); then end your turn: his reply comes as your next message\n"+
+		"  intelligence workflow ask --run %[1]s --for-step <later step id> --note note.md [--secret '<name>[: <purpose>]']    ask Zach now for what a later step needs that only Zach can give (a token, a login, access, a paid account); the run keeps running, so keep working in this turn; it waits on the ask only if it reaches that step unanswered\n"+
+		"  intelligence workflow fail --run %[1]s --why '<why>'    the run cannot be done\n\n"+
+		"Text with $, backticks or ! goes in single quotes or through - or @<file> (for --summary, --why, --now, --reason and --not-needed), because double quotes let the shell eat $569. next after the last step finishes the run.\n\n", v.Run)
 	b.WriteString("Workflow instructions take precedence over conflicting shared skill defaults (including start-here, agent-factory and paseo-cli); " +
 		"keep system, host, repository and user constraints. Only the orchestrator moves the run. " +
 		"Pass each sub-agent its role, current step, run id, task context and limits, including this workflow contract. " +
@@ -643,7 +643,7 @@ const RunAnswerRule = "Record every answer sent to the requester, including requ
 	"For an earlier delivery, inspect the message and supply its actual send date and identifiers; do not use the current time. For another response channel, use that channel and its message identifier. Do not invent a send or record an unsent draft. If no checked answer was delivered, report that explicitly. " +
 	"Every run that owes an answer ends with exactly one of: a recorded checked answer, a steer, or not-needed. " +
 	"If this run hands its request to another live run instead of answering it, do it with intelligence workflow steer --run {{run}} --into <the other run's id> --note <file>, which sends that run the request and records the steer; nothing more to record. " +
-	"If it was handed over some other way (for example, by messaging a running run's agent directly), record that with intelligence workflow answer --run {{run}} --steered-to <the other run's id> [--reason \"<what was handed over>\"] [--sent-at <when it was handed over>] (find it in workflow_runs: the run whose orchestrator_id is the agent you steered, or that agent's parent); " +
+	"If it was handed over some other way (for example, by messaging a running run's agent directly), record that with intelligence workflow answer --run {{run}} --steered-to <the other run's id> [--reason '<what was handed over>'] [--sent-at <when it was handed over>] (find it in workflow_runs: the run whose orchestrator_id is the agent you steered, or that agent's parent); " +
 	"the other run's checked answer sent after the handover then counts for this one, so tell that run to answer with the request folded in. " +
-	"If no answer is due because the input is not a request (a recorded meeting or conversation, a retracted or duplicate request, a notification), record intelligence workflow answer --run {{run}} --not-needed \"<why no answer is due>\" instead of sending one. " +
+	"If no answer is due because the input is not a request (a recorded meeting or conversation, a retracted or duplicate request, a notification), record intelligence workflow answer --run {{run}} --not-needed '<why no answer is due>' instead of sending one. " +
 	"A request that was acted on still gets an answer; not-needed is not for work done but not reported. Pass this rule to every worker."

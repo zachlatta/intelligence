@@ -170,6 +170,11 @@ func recordResolution(ctx context.Context, tx pgx.Tx, r run, a AnswerResolution)
 // parseAnswerCLI reads `intelligence workflow answer`: a sent answer (--channel, --message-id, ...),
 // or a resolution: --steered-to <run> [--reason] or --not-needed <reason>.
 func parseAnswerCLI(args []string) (string, []byte, error) {
+	path, body, _, err := parseAnswerCLIWithWarnings(args, nil)
+	return path, body, err
+}
+
+func parseAnswerCLIWithWarnings(args []string, stdin io.Reader) (string, []byte, []string, error) {
 	fs := flag.NewFlagSet("answer", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	run := fs.String("run", "", "")
@@ -183,10 +188,10 @@ func parseAnswerCLI(args []string) (string, []byte, error) {
 	notNeeded := fs.String("not-needed", "", "")
 	reason := fs.String("reason", "", "")
 	if err := fs.Parse(args); err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	if !uuidRe.MatchString(*run) || fs.NArg() != 0 {
-		return "", nil, bad("answer needs --run <UUID> and flags only")
+		return "", nil, nil, bad("answer needs --run <UUID> and flags only")
 	}
 	set := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
@@ -198,30 +203,50 @@ func parseAnswerCLI(args []string) (string, []byte, error) {
 			at, err = mail.ParseDate(*sent)
 		}
 		if err != nil {
-			return "", nil, err
+			return "", nil, nil, err
 		}
 	}
 	if set["steered-to"] || set["not-needed"] {
 		if set["steered-to"] == set["not-needed"] || set["channel"] || set["message-id"] || set["thread-id"] || set["checked"] || (set["not-needed"] && set["reason"]) {
-			return "", nil, bad("use one of: --steered-to <run> [--reason <text>] [--sent-at <handover time>], --not-needed <reason>, or a sent answer's flags")
+			return "", nil, nil, bad("use one of: --steered-to <run> [--reason <text>|@<file>|-] [--sent-at <handover time>], --not-needed <reason>|@<file>|-, or a sent answer's flags")
 		}
-		res := AnswerResolution{Kind: ResolutionSteered, SteeredTo: *steeredTo, Reason: *reason, At: at}
+		var stdinUsed bool
+		var warnings []string
+		res := AnswerResolution{Kind: ResolutionSteered, SteeredTo: *steeredTo, At: at}
 		if set["not-needed"] {
-			res = AnswerResolution{Kind: ResolutionNotNeeded, Reason: *notNeeded, At: at}
+			raw := *notNeeded
+			val, rerr := readTextFlag("--not-needed", raw, stdin, &stdinUsed)
+			if rerr != nil {
+				return "", nil, nil, rerr
+			}
+			if w := eatenDollarWarning("--not-needed", raw, val); w != "" {
+				warnings = append(warnings, w)
+			}
+			res = AnswerResolution{Kind: ResolutionNotNeeded, Reason: val, At: at}
+		} else if set["reason"] {
+			raw := *reason
+			val, rerr := readTextFlag("--reason", raw, stdin, &stdinUsed)
+			if rerr != nil {
+				return "", nil, nil, rerr
+			}
+			if w := eatenDollarWarning("--reason", raw, val); w != "" {
+				warnings = append(warnings, w)
+			}
+			res.Reason = val
 		}
 		if err = res.validate(*run); err != nil {
-			return "", nil, err
+			return "", nil, nil, err
 		}
 		b, _ := json.Marshal(res)
-		return "/api/workflow-runs/" + *run + "/answer-resolution", b, nil
+		return "/api/workflow-runs/" + *run + "/answer-resolution", b, warnings, nil
 	}
 	if set["reason"] {
-		return "", nil, bad("--reason goes with --steered-to")
+		return "", nil, nil, bad("--reason goes with --steered-to")
 	}
 	a.SentAt = at
 	if err = a.validate(); err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	b, _ := json.Marshal(a)
-	return "/api/workflow-runs/" + *run + "/answers", b, nil
+	return "/api/workflow-runs/" + *run + "/answers", b, nil, nil
 }

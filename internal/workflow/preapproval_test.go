@@ -82,7 +82,7 @@ func TestStepMessageCarriesPreApprovalAskRule(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(prompt, "[--blocked-by destructive|credential|security|money|scope-change|other [--why \"<one line>\"]]") {
+	if !strings.Contains(prompt, "[--blocked-by destructive|credential|security|money|scope-change|other [--why '<one line>']]") {
 		t.Fatal("orchestrator prompt's ask command lacks --blocked-by")
 	}
 }

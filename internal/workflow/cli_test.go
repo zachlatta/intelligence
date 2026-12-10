@@ -3,6 +3,7 @@ package workflow
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -422,5 +423,160 @@ func TestCLILand(t *testing.T) {
 	}
 	if !strings.Contains(CLIUsage, "land      --run <id>") {
 		t.Error("the usage omits land")
+	}
+}
+
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
+
+func TestCLITextFlagsReadFromStdinAndFile(t *testing.T) {
+	t.Parallel()
+	s, _, moves := fakeServer(t, http.StatusOK)
+	home := boxHome(t, s.URL)
+
+	// Stdin on next --summary preserves dollar amounts verbatim.
+	code, out, errOut := runCLI(t, home, "Booked for $569.00", "next", "--run", "r", "--summary", "-")
+	if code != 0 || out != "moved: next\n" || errOut != "" {
+		t.Fatalf("next --summary -: %d %q %q", code, out, errOut)
+	}
+	if got := (*moves)[len(*moves)-1]; !reflect.DeepEqual(got, Move{Move: "next", Summary: "Booked for $569.00"}) {
+		t.Fatalf("next --summary - move = %+v, want Summary=%q", got, "Booked for $569.00")
+	}
+
+	// Trailing newline from stdin/heredoc is stripped, including for single-line --now.
+	dir := t.TempDir()
+	noteFile := filepath.Join(dir, "note.md")
+	os.WriteFile(noteFile, []byte("Question body"), 0o600)
+	textFile := filepath.Join(dir, "text.txt")
+	os.WriteFile(textFile, []byte("Saved $2,331 vs $1,042\n"), 0o600)
+
+	for _, tc := range []struct {
+		stdin string
+		args  []string
+		want  Move
+	}{
+		{"Booked for $569.00\n", []string{"next", "--run", "r", "--summary", "-"}, Move{Move: "next", Summary: "Booked for $569.00"}},
+		{"", []string{"next", "--run", "r", "--summary", "@" + textFile}, Move{Move: "next", Summary: "Saved $2,331 vs $1,042"}},
+		{"Closed at $568.55\n", []string{"done", "--run", "r", "--summary", "-"}, Move{Move: "done", Summary: "Closed at $568.55"}},
+		{"", []string{"done", "--run", "r", "--summary", "@" + textFile}, Move{Move: "done", Summary: "Saved $2,331 vs $1,042"}},
+		{"Verified $1,003 total\n", []string{"review", "--run", "r", "pass", "--summary", "-"}, Move{Move: "review", Verdict: "pass", Summary: "Verified $1,003 total"}},
+		{"", []string{"review", "--run", "r", "fail", "--summary", "@" + textFile}, Move{Move: "review", Verdict: "fail", Summary: "Saved $2,331 vs $1,042"}},
+		{"Compare $1,003 vs $1,042 quotes\n", []string{"summarize", "--run", "r", "--summary", "-"}, Move{Move: "summarize", Summary: "Compare $1,003 vs $1,042 quotes"}},
+		{"", []string{"summarize", "--run", "r", "--summary", "@" + textFile}, Move{Move: "summarize", Summary: "Saved $2,331 vs $1,042"}},
+		{"Missing $569 receipt\n", []string{"back", "--run", "r", "build", "--why", "-"}, Move{Move: "back", Step: "build", Why: "Missing $569 receipt"}},
+		{"", []string{"back", "--run", "r", "build", "--why", "@" + textFile}, Move{Move: "back", Step: "build", Why: "Saved $2,331 vs $1,042"}},
+		{"Under $500 threshold\n", []string{"skip", "--run", "r", "--why", "-"}, Move{Move: "skip", Why: "Under $500 threshold"}},
+		{"", []string{"skip", "--run", "r", "--why", "@" + textFile}, Move{Move: "skip", Why: "Saved $2,331 vs $1,042"}},
+		{"Charge $2,331 declined\n", []string{"fail", "--run", "r", "--why", "-"}, Move{Move: "fail", Why: "Charge $2,331 declined"}},
+		{"", []string{"fail", "--run", "r", "--why", "@" + textFile}, Move{Move: "fail", Why: "Saved $2,331 vs $1,042"}},
+		{"Needs $569 approval\n", []string{"ask", "--run", "r", "--note", noteFile, "--blocked-by", "other", "--why", "-"}, Move{Move: "ask", Note: "Question body", BlockedBy: "other", Why: "Needs $569 approval"}},
+		{"Checking $2,331 invoice\n", []string{"status", "--run", "r", "--now", "-"}, Move{Move: "status", Now: "Checking $2,331 invoice"}},
+		{"", []string{"status", "--run", "r", "--now", "@" + textFile}, Move{Move: "status", Now: "Saved $2,331 vs $1,042"}},
+	} {
+		code, _, errOut := runCLI(t, home, tc.stdin, tc.args...)
+		if code != 0 || errOut != "" {
+			t.Errorf("%v: exit %d, stderr %q", tc.args, code, errOut)
+			continue
+		}
+		if got := (*moves)[len(*moves)-1]; !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%v: got %+v, want %+v", tc.args, got, tc.want)
+		}
+	}
+
+	// answer --reason and --not-needed accept - and @<file>.
+	id := "11111111-1111-4111-8111-111111111111"
+	to := "22222222-2222-4222-8222-222222222222"
+	var gotBody []byte
+	ansServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var buf bytes.Buffer
+		buf.ReadFrom(r.Body)
+		gotBody = buf.Bytes()
+		json.NewEncoder(w).Encode(map[string]string{"message": "ok"})
+	}))
+	defer ansServer.Close()
+	ansHome := boxHome(t, ansServer.URL)
+
+	for _, tc := range []struct {
+		stdin      string
+		args       []string
+		wantReason string
+	}{
+		{"Handed $569 booking to main run\n", []string{"answer", "--run", id, "--steered-to", to, "--reason", "-"}, "Handed $569 booking to main run"},
+		{"", []string{"answer", "--run", id, "--steered-to", to, "--reason", "@" + textFile}, "Saved $2,331 vs $1,042"},
+		{"Receipt for $568.55, not a request\n", []string{"answer", "--run", id, "--not-needed", "-"}, "Receipt for $568.55, not a request"},
+		{"", []string{"answer", "--run", id, "--not-needed", "@" + textFile}, "Saved $2,331 vs $1,042"},
+		{"Superseded $1,003 quote\n", []string{"withdraw", "demo", "--reason", "-"}, "Superseded $1,003 quote"},
+		{"", []string{"withdraw", "demo", "--reason", "@" + textFile}, "Saved $2,331 vs $1,042"},
+	} {
+		code, _, errOut := runCLI(t, ansHome, tc.stdin, tc.args...)
+		if code != 0 || errOut != "" {
+			t.Errorf("%v: exit %d, stderr %q", tc.args, code, errOut)
+			continue
+		}
+		var body struct{ Reason string }
+		if err := json.Unmarshal(gotBody, &body); err != nil || body.Reason != tc.wantReason {
+			t.Errorf("%v: body=%s, want reason %q", tc.args, gotBody, tc.wantReason)
+		}
+	}
+
+	// Error cases: missing file, bare @, empty stdin, empty file, two flags using stdin, stdin read error.
+	emptyFile := filepath.Join(dir, "empty.txt")
+	os.WriteFile(emptyFile, []byte("   \n"), 0o600)
+	for _, tc := range []struct {
+		stdin string
+		args  []string
+	}{
+		{"", []string{"next", "--run", "r", "--summary", "@" + filepath.Join(dir, "missing.txt")}},
+		{"", []string{"next", "--run", "r", "--summary", "@"}},
+		{"", []string{"next", "--run", "r", "--summary", "-"}},
+		{"   \n", []string{"next", "--run", "r", "--summary", "-"}},
+		{"", []string{"back", "--run", "r", "build", "--why", "@" + emptyFile}},
+		{"both", []string{"ask", "--run", "r", "--note", "-", "--blocked-by", "other", "--why", "-"}},
+		{"", []string{"answer", "--run", id, "--not-needed", "-"}},
+		{"", []string{"answer", "--run", id, "--steered-to", to, "--reason", "@" + filepath.Join(dir, "missing.txt")}},
+		{"", []string{"withdraw", "demo", "--reason", "-"}},
+	} {
+		if code, _, errOut := runCLI(t, home, tc.stdin, tc.args...); code != 2 || errOut == "" {
+			t.Errorf("expected usage error for %v (stdin=%q): exit %d, stderr %q", tc.args, tc.stdin, code, errOut)
+		}
+	}
+
+	// Stdin read error surfaces cleanly.
+	var outb, errb bytes.Buffer
+	env := map[string]string{"HOME": home}
+	code = CLI(t.Context(), []string{"next", "--run", "r", "--summary", "-"}, func(k string) string { return env[k] }, errReader{errors.New("boom")}, &outb, &errb, http.DefaultClient)
+	if code != 2 || !strings.Contains(errb.String(), "boom") {
+		t.Errorf("stdin read error: exit %d, stderr %q", code, errb.String())
+	}
+}
+
+func TestCLIWarnsOnEatenDollarSignatureWithoutRefusing(t *testing.T) {
+	t.Parallel()
+	s, _, moves := fakeServer(t, http.StatusOK)
+	home := boxHome(t, s.URL)
+
+	for _, tc := range []struct {
+		stdin   string
+		args    []string
+		wantWrn bool
+	}{
+		{"", []string{"next", "--run", "r", "--summary", "Booked for ,331"}, true},
+		{"", []string{"done", "--run", "r", "--summary", "Compared (,003 vs ,042)"}, true},
+		{"", []string{"fail", "--run", "r", "--why", ",500 over budget"}, true},
+		{"", []string{"next", "--run", "r", "--summary", "Booked for $2,331.00"}, false},
+		{"", []string{"next", "--run", "r", "--summary", "Updated foo, 123 and bar,456"}, false},
+		{"Literal ,331 from stdin", []string{"next", "--run", "r", "--summary", "-"}, false},
+	} {
+		before := len(*moves)
+		code, _, errOut := runCLI(t, home, tc.stdin, tc.args...)
+		if code != 0 || len(*moves) != before+1 {
+			t.Errorf("%v: move should succeed, got exit %d, stderr %q", tc.args, code, errOut)
+			continue
+		}
+		hasWarn := strings.Contains(errOut, "warning:") && strings.Contains(errOut, "-")
+		if hasWarn != tc.wantWrn {
+			t.Errorf("%v: warning=%v, want %v (stderr=%q)", tc.args, hasWarn, tc.wantWrn, errOut)
+		}
 	}
 }

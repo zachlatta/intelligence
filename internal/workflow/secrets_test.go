@@ -83,7 +83,7 @@ func TestOrchestratorPromptMentionsSecretAskFlag(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(prompt, `--secret "<name>[: <purpose>]"`) || !strings.Contains(prompt, "intelligence secret") || strings.Contains(prompt, "Vaultwarden") {
+	if !strings.Contains(prompt, `--secret '<name>[: <purpose>]'`) || !strings.Contains(prompt, "intelligence secret") || strings.Contains(prompt, "Vaultwarden") {
 		t.Fatalf("orchestrator prompt missing --secret instructions")
 	}
 }

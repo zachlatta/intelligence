@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -25,24 +26,24 @@ const CLIUsage = `usage: intelligence workflow <move> --run <id> [...]
 The agents of a workflow run move it with these, on the run's host:
 
   answer    --run <id> --channel email --message-id <id> [--sent-at <RFC3339 or RFC5322>] [--thread-id <id>] [--checked]
-  answer    --run <id> --steered-to <run id> [--reason <text>] [--sent-at <handover time>]   another run took the request; its answer counts
-  answer    --run <id> --not-needed <reason>   no answer is due (not a request)
+  answer    --run <id> --steered-to <run id> [--reason <text>|@<file>|-] [--sent-at <handover time>]   another run took the request; its answer counts
+  answer    --run <id> --not-needed <reason>|@<file>|-   no answer is due (not a request)
   project   --run <id> <directory>|none   the project finder's answer
-  summarize --run <id> --summary <text>   save a short task summary without moving the run
-  status    --run <id> --now <sentence> [--eta <RFC3339>] [--waiting-on <who>]   report current activity without advancing
-  next      --run <id> [--summary <text>] [--recheck]
+  summarize --run <id> --summary <text>|@<file>|-   save a short task summary without moving the run
+  status    --run <id> --now <sentence>|@<file>|- [--eta <RFC3339>] [--waiting-on <who>]   report current activity without advancing
+  next      --run <id> [--summary <text>|@<file>|-] [--recheck]
                                        this step is done; prints the next step (after the last, finishes the run).
                                        Leaving a V2 run's gate needs its mechanical checks and a review passing at the
                                        current commit; --recheck runs failed checks again at the same commit (a flaky failure)
-  review    --run <id> pass|fail [--summary <text>]
+  review    --run <id> pass|fail [--summary <text>|@<file>|-]
                                        a V2 gate's reviewer records its verdict at the run's current commit; refused for the
                                        orchestrator and any agent that worked on a build step
   land      --run <id>                   a V2 run's land step: the land service lands the run's commit (one run of a
                                        repository at a time: rebase, recheck, public checks, push); it says where it stands
-  back      --run <id> <step id> --why <text>
-  skip      --run <id> --why <text>
+  back      --run <id> <step id> --why <text>|@<file>|-
+  skip      --run <id> --why <text>|@<file>|-
   ask       --run <id> --note <file>|- [--secret "<name>[: <purpose>]"]... [--multiline-secret "<name>[: <purpose>]"]...
-            [--blocked-by destructive|credential|security|money|scope-change|other [--why <one line>]]
+            [--blocked-by destructive|credential|security|money|scope-change|other [--why <one line>|@<file>|-]]
                                        ask Zach (Markdown); each --secret is a password field on the ask: Intelligence keeps
                                        the value encrypted, fetchable with the run's host key (never in events or
                                        transcripts); fetch it with intelligence secret env or get --to-file (multiline:
@@ -53,8 +54,8 @@ The agents of a workflow run move it with these, on the run's host:
                                        --for-step: ask now for what a later step needs that only Zach can give (a token,
                                        a login, access, a paid account); the run keeps running and waits on it only if it
                                        reaches that step unanswered
-  done      --run <id> [--summary <text>]  finish the run now
-  fail      --run <id> --why <text>
+  done      --run <id> [--summary <text>|@<file>|-]  finish the run now
+  fail      --run <id> --why <text>|@<file>|-
   suggest   --run <id> <group_token> [--exclude <provider/model>]  record a fresh suggestion without moving
   suggest   <group> [--host <host>] [--exclude <provider/model,...>] [--json]
                                        outside a run: a model from a model group (its token, such as
@@ -73,16 +74,19 @@ The agents of a workflow run move it with these, on the run's host:
                                        hand this request to the live run on the same deliverable; finishes this run
 
   propose <file.json>|-                propose a workflow change or run; prints its approval URL
-  withdraw <id> --reason <text>        withdraw your pending proposal with a reason
+  withdraw <id> --reason <text>|@<file>|-        withdraw your pending proposal with a reason
   answer-proposal --proposal <id> --question <id> --note <file>|- [--reopen]
                                       post a dispatched question's Markdown answer
 
+Free-text flags (--summary, --why, --now, --reason, --not-needed) take literal text, @<file>, or - for standard input.
+Text with $, backticks or ! goes in single quotes or through - or @<file>, because double quotes let the shell eat $569.
 It reaches the server with this host's key (HOST_SERVER and the key, as the host client has them).`
 
 // CLI runs `intelligence workflow args...` and returns its exit code.
 func CLI(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer, client *http.Client) int {
 	var body []byte
 	var path string
+	var warnings []string
 	var err error
 	rawOut := false
 	if len(args) > 0 && args[0] == "suggest" && !hasRunFlag(args[1:]) {
@@ -98,15 +102,15 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 			err = fmt.Errorf("inside a run's container, ask with the run's id: intelligence workflow suggest --run <run id> %s", token)
 		}
 	} else if len(args) > 0 && args[0] == "answer" {
-		path, body, err = parseAnswerCLI(args[1:])
+		path, body, warnings, err = parseAnswerCLIWithWarnings(args[1:], stdin)
 	} else if len(args) > 0 && args[0] == "answer-proposal" {
 		path, body, err = parseAnswerProposalCLI(args[1:], stdin)
 	} else if len(args) > 0 && (args[0] == "propose" || args[0] == "withdraw") {
-		path, body, err = parseProposalCLI(args, stdin)
+		path, body, warnings, err = parseProposalCLIWithWarnings(args, stdin)
 	} else {
 		var m Move
 		var run string
-		m, run, err = parseCLI(args, stdin)
+		m, run, warnings, err = parseCLIWithWarnings(args, stdin)
 		if err == nil && (m.Move == "next" || m.Move == "skip") {
 			// PWD: the shell's directory, the orchestrator's worktree
 			m.Preflight = repoPreflight(ctx, getenv("PWD"))
@@ -133,6 +137,9 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 	if err != nil {
 		fmt.Fprintf(stderr, "%v\n\n%s\n", err, CLIUsage)
 		return 2
+	}
+	for _, w := range warnings {
+		fmt.Fprintln(stderr, w)
 	}
 	server, key, err := hostConfig(getenv)
 	if err != nil {
@@ -249,10 +256,10 @@ func parseAnswerProposalCLI(args []string, stdin io.Reader) (string, []byte, err
 	return "/api/workflow-proposals/" + *proposal + "/comments/agent", body, nil
 }
 
-func parseProposalCLI(args []string, stdin io.Reader) (string, []byte, error) {
+func parseProposalCLIWithWarnings(args []string, stdin io.Reader) (string, []byte, []string, error) {
 	if args[0] == "propose" {
 		if len(args) != 2 {
-			return "", nil, errors.New("propose needs <file.json> (or - for standard input)")
+			return "", nil, nil, errors.New("propose needs <file.json> (or - for standard input)")
 		}
 		var b []byte
 		var err error
@@ -267,12 +274,12 @@ func parseProposalCLI(args []string, stdin io.Reader) (string, []byte, error) {
 			}
 		}
 		if err != nil {
-			return "", nil, err
+			return "", nil, nil, err
 		}
 		if len(b) > 1<<20 || !json.Valid(b) {
-			return "", nil, errors.New("proposal must be JSON, at most 1 MiB")
+			return "", nil, nil, errors.New("proposal must be JSON, at most 1 MiB")
 		}
-		return "/api/workflow-proposals", b, nil
+		return "/api/workflow-proposals", b, nil, nil
 	}
 	var id, reason string
 	fs := flag.NewFlagSet("withdraw", flag.ContinueOnError)
@@ -281,28 +288,111 @@ func parseProposalCLI(args []string, stdin io.Reader) (string, []byte, error) {
 	rest := args[1:]
 	for {
 		if err := fs.Parse(rest); err != nil {
-			return "", nil, err
+			return "", nil, nil, err
 		}
 		if fs.NArg() == 0 {
 			break
 		}
 		if id != "" {
-			return "", nil, errors.New("withdraw takes one proposal id")
+			return "", nil, nil, errors.New("withdraw takes one proposal id")
 		}
 		id = fs.Arg(0)
 		rest = fs.Args()[1:]
 	}
 	if id == "" || strings.ContainsAny(id, "/?#") || strings.TrimSpace(reason) == "" {
-		return "", nil, errors.New("withdraw needs <id> --reason <text>")
+		return "", nil, nil, errors.New("withdraw needs <id> --reason <text>|@<file>|-")
+	}
+	rawReason := reason
+	var stdinUsed bool
+	var err error
+	reason, err = readTextFlag("--reason", rawReason, stdin, &stdinUsed)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	var warnings []string
+	if w := eatenDollarWarning("--reason", rawReason, reason); w != "" {
+		warnings = append(warnings, w)
 	}
 	b, _ := json.Marshal(map[string]string{"reason": reason})
-	return "/api/workflow-proposals/" + id + "/withdraw", b, nil
+	return "/api/workflow-proposals/" + id + "/withdraw", b, warnings, nil
+}
+
+const maxTextFlagBytes = 1 << 20
+
+// eatenDollarRe matches tokens like " ,331", "(,003", or leading ",500" left when a shell expands
+// $1, $2, etc. in double quotes (e.g. "$2,331" -> ",331").
+var eatenDollarRe = regexp.MustCompile(`(?:^|[\s(\[])(,\d{3}(?:,\d{3})*(?:\.\d+)?)(?:[^\d]|$)`)
+
+func eatenDollarWarning(flagName, raw, resolved string) string {
+	if raw == "" || raw == "-" || strings.HasPrefix(raw, "@") {
+		return ""
+	}
+	if m := eatenDollarRe.FindStringSubmatch(resolved); len(m) > 1 {
+		return fmt.Sprintf("warning: %s contains %q, which looks like a shell-expanded dollar amount; quote with single quotes or pass via %s - or @<file>", flagName, m[1], flagName)
+	}
+	return ""
+}
+
+// readTextFlag resolves a free-text flag value: "-" reads standard input, "@<file>" reads that
+// file, and anything else is used verbatim. Trailing CR/LF from stdin or a file is stripped so
+// heredocs and editor-saved files work cleanly with single-line flags such as --now.
+func readTextFlag(flagName, raw string, stdin io.Reader, stdinUsed *bool) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	var src io.Reader
+	var label string
+	switch {
+	case raw == "-":
+		if stdinUsed != nil {
+			if *stdinUsed {
+				return "", errors.New("only one flag can read from standard input (-)")
+			}
+			*stdinUsed = true
+		}
+		if stdin == nil {
+			return "", fmt.Errorf("%s: standard input is not available", flagName)
+		}
+		src = stdin
+		label = "standard input"
+	case strings.HasPrefix(raw, "@"):
+		path := raw[1:]
+		if path == "" {
+			return "", fmt.Errorf("%s: missing file path after @", flagName)
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return "", fmt.Errorf("%s: %w", flagName, err)
+		}
+		defer f.Close()
+		src = f
+		label = path
+	default:
+		return raw, nil
+	}
+	b, err := io.ReadAll(io.LimitReader(src, maxTextFlagBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", flagName, err)
+	}
+	if len(b) > maxTextFlagBytes {
+		return "", fmt.Errorf("%s: %s exceeds %d bytes", flagName, label, maxTextFlagBytes)
+	}
+	text := strings.TrimRight(string(b), "\r\n")
+	if strings.TrimSpace(text) == "" {
+		return "", fmt.Errorf("%s: %s is empty", flagName, label)
+	}
+	return text, nil
 }
 
 // parseCLI reads a move and its run from args; flags may come before or after the positional argument.
 func parseCLI(args []string, stdin io.Reader) (Move, string, error) {
+	m, run, _, err := parseCLIWithWarnings(args, stdin)
+	return m, run, err
+}
+
+func parseCLIWithWarnings(args []string, stdin io.Reader) (Move, string, []string, error) {
 	if len(args) == 0 {
-		return Move{}, "", errors.New("which move?")
+		return Move{}, "", nil, errors.New("which move?")
 	}
 	m := Move{Move: args[0]}
 	fs := flag.NewFlagSet("intelligence workflow "+args[0], flag.ContinueOnError)
@@ -328,7 +418,7 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, error) {
 	rest := args[1:]
 	for {
 		if err := fs.Parse(rest); err != nil {
-			return m, "", err
+			return m, "", nil, err
 		}
 		if fs.NArg() == 0 {
 			break
@@ -337,7 +427,33 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, error) {
 		rest = fs.Args()[1:]
 	}
 	if *run == "" {
-		return m, "", errors.New("--run is required")
+		return m, "", nil, errors.New("--run is required")
+	}
+	var stdinUsed bool
+	var warnings []string
+	resolve := func(flagName string, dst *string) error {
+		raw := *dst
+		val, rerr := readTextFlag(flagName, raw, stdin, &stdinUsed)
+		if rerr != nil {
+			return rerr
+		}
+		*dst = val
+		if w := eatenDollarWarning(flagName, raw, val); w != "" {
+			warnings = append(warnings, w)
+		}
+		return nil
+	}
+	for _, tf := range []struct {
+		name string
+		dst  *string
+	}{
+		{"--summary", &m.Summary},
+		{"--why", &m.Why},
+		{"--now", &m.Now},
+	} {
+		if err := resolve(tf.name, tf.dst); err != nil {
+			return m, "", nil, err
+		}
 	}
 	one := func(what string) (string, error) {
 		if len(pos) != 1 {
@@ -357,7 +473,7 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, error) {
 		m.Token, err = one("a model group’s token key, without braces")
 	case "summarize":
 		if strings.TrimSpace(m.Summary) == "" {
-			err = errors.New("summarize needs --summary <text>")
+			err = errors.New("summarize needs --summary <text>|@<file>|-")
 		}
 	case "claim":
 		m.Deliverable, err = one("the deliverable: its public link or folder, or a short name for the work item")
@@ -375,6 +491,11 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, error) {
 		case "":
 			err = fmt.Errorf("%s needs --note <file> (or - for standard input)", m.Move)
 		case "-":
+			if stdinUsed {
+				err = errors.New("only one flag can read from standard input (-)")
+				break
+			}
+			stdinUsed = true
 			b, rerr := io.ReadAll(bufio.NewReader(stdin))
 			m.Note, err = string(b), rerr
 		default:
@@ -422,7 +543,7 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, error) {
 	if err == nil && len(pos) > 0 && m.Move != "project" && m.Move != "back" && m.Move != "suggest" && m.Move != "claim" && m.Move != "review" {
 		err = fmt.Errorf("%s takes no argument %q", m.Move, pos[0])
 	}
-	return m, *run, err
+	return m, *run, warnings, err
 }
 
 // secretFlagSlice keeps --secret and --multiline-secret in the order given: the ask shows them so.
