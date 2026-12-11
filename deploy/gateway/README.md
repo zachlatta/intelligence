@@ -158,6 +158,13 @@ Cut over, in this order:
    every start of the host client, since the token is kept only in memory. Its log says
    `gateway mode: relay on …` and `gateway token: minted`. Agents started from now on use the
    gateway; agents already running keep their leased logins and the old proxy.
+   A run's orchestrator starts most of its agents with `paseo run`, which the host client never
+   sees, so make each provider's Paseo command the wrapper (`agents.providers.<name>.command` in
+   the Paseo `config.json`: `["intelligence", "sandbox", "exec", "--", "claude"]`, the same for
+   `codex` and `agy`) and restart the Paseo daemon once no agent is running: the wrapper points
+   every agent in a run's workspace at the relay (the main README's `HOST_GATEWAY_URL`) and leaves
+   every other agent alone. To route Codex's turns through the gateway's `/openai` route as well,
+   add `codex` to `HOST_GATEWAY_PROVIDERS`.
 2. Once the agents started before the cutover have ended, stop leasing the host Claude logins:
    `POST /api/broker/hosts` with the host's other providers only (record the current list first,
    from `broker_lease_hosts`). Its lease files are wiped on its next sync. Codex and agy keep

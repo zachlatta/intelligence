@@ -61,7 +61,8 @@ One binary, with these commands:
   key, so an agent on any enrolled host runs it unattended.
 - `intelligence sandbox exec -- <cli> [args]`: the Paseo provider-command wrapper hosts set up for the
   retired per-session Docker sandboxes still name; it readies the agent's broker login
-  (`INTELLIGENCE_CREDENTIALS_DIR`) and runs the provider CLI on the host. `intelligence sandbox
+  (`INTELLIGENCE_CREDENTIALS_DIR`), in gateway mode points an agent in a workflow run's workspace at
+  the gateway relay (`HOST_GATEWAY_URL`, Configuration), and runs the provider CLI on the host. `intelligence sandbox
   cleanup` removes the sandbox containers (label `intelligence.sandbox`) and state
   (`~/.intelligence/sandboxes`) old sessions left; the host client runs it at every start.
 - `intelligence secret`: what agents on a workflow run's host run to fetch a secret Zach
@@ -366,6 +367,9 @@ own, and is the only thing that ever refreshes it (`internal/subbroker`).
   Claude ones with their slots, so `plan_host_auth` counts a standby one as switchable and model
   groups rank it Needs login switch, unchanged. `switch_login` swaps the active Claude file in RAM
   (no cswap). Quota is per login, so the devbox shares the meters the other hosts read.
+- **Archived hosts.** An archived host takes no new work, so the run loop ends its live leases
+  (`revoke_reason = 'policy'`) and renews none; its `broker_lease_hosts` row stays, so unarchiving
+  it leases it again.
 - **Teardown.** `POST /api/broker/leases/revoke` `{"host","reason":"teardown"}` ends the host's
   leases at once; its next sync gets none and zeroes and unlinks every file, as does
   `intelligence broker wipe` on the devbox. A lease past its end expires (`revoke_reason =
@@ -4901,7 +4905,19 @@ Host (in `~/.config/intelligence/host.env`):
   `ANTHROPIC_AUTH_TOKEN=intelligence-gateway-relay` (a placeholder: the relay replaces it), so no
   agent's env, and nothing on disk, holds the token, and an agent that outlives a token keeps
   working. Claude Code then runs as an API-key user (no claude.ai connectors or org skills) on
-  whichever broker login the gateway picks. The usage meters use the relay as their proxy. A relay that cannot listen stops
+  whichever broker login the gateway picks. The usage meters use the relay as their proxy.
+  The sub-agents a run's orchestrator starts with `paseo run` never pass through the host client,
+  so it also keeps a note for the provider wrapper (`~/.config/intelligence/run-agents.json`,
+  rewritten every 5 seconds, no token in it): the Paseo workspaces that hold a run's agents (those
+  labelled `intelligence.run`, and every agent started from one, by `paseo.parent-agent-id`) and the
+  relay's env. `intelligence sandbox exec` gives an agent whose `PASEO_WORKSPACE_ID` is listed that
+  env, with no other credential variable, and Codex, when `HOST_GATEWAY_PROVIDERS` has `codex`, a
+  `model_provider` on the gateway's `/openai/backend-api/codex` route through the relay (its
+  `env_key` holds the placeholder). Every other agent, Zach's own included, and one bound to a
+  leased login are left as they are; with a note over 2 minutes old or a relay that does not
+  answer, the run's agent starts on the host's own login and the wrapper says why on stderr. It
+  routes only the providers whose Paseo command is the wrapper (`agents.providers.<name>.command`
+  in Paseo's `config.json`: `["intelligence", "sandbox", "exec", "--", "<cli>"]`). A relay that cannot listen stops
   the host client. The relay lives in the host client's process, so whenever that restarts (a
   self-update after each server deploy, unless `HOST_AUTOUPDATE=off`; a crash; a manual restart)
   the agents' streams and tunnels through it are cut and their requests are refused until it is

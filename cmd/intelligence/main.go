@@ -940,6 +940,13 @@ func runHost(ctx context.Context) error {
 		}
 		defer stop()
 	}
+	// the provider wrapper's note (`intelligence sandbox exec`): in gateway mode, every agent in a
+	// workflow run's workspace, the sub-agents an orchestrator starts with `paseo run` included, is
+	// pointed at the relay; off, the note routes nothing
+	if home != "" {
+		notes := runAgentsSync(c, home, b.Watcher.RunWorkspaces)
+		go notes.Run(ctx)
+	}
 	if c.AutoUpdate {
 		if up, err := newUpdater(c, v); err != nil {
 			log.Printf("self-update off: %v", err)
@@ -1025,6 +1032,16 @@ func runHost(ctx context.Context) error {
 	}
 	log.Printf("intelligence host %s streaming as %s to %s (self-update %v)", v, c.Name, c.Server, b.Update != nil)
 	return b.Run(ctx)
+}
+
+// runAgentsSync is the writer of the provider wrapper's note for home's user: the run workspaces,
+// and gateway mode's agent env, relay and providers when new agents are pointed at the relay.
+func runAgentsSync(c hostSettings, home string, workspaces func() []string) *hostclient.RunAgentsSync {
+	s := &hostclient.RunAgentsSync{Path: sandbox.RunAgentsPath(home), Workspaces: workspaces}
+	if c.Gateway != nil && c.Gateway.Agents {
+		s.Env, s.Relay, s.Providers = c.AgentEnv, c.Gateway.Relay, c.Gateway.Spec.Providers
+	}
+	return s
 }
 
 // serveGatewayRelay serves gateway mode's loopback relay (hostclient.GatewayRelay) until ctx

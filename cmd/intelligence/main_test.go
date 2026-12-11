@@ -785,6 +785,38 @@ func TestServerConfigReadsTheGatewayDefaultCap(t *testing.T) {
 	}
 }
 
+// The provider wrapper's note routes a run's agents to the relay only in gateway mode with new
+// agents pointed at it; otherwise (no gateway, or HOST_GATEWAY_AGENTS=off) it lists the run
+// workspaces but routes nothing, so a devbox's HOST_AGENT_PROXY is never mistaken for the relay.
+func TestRunAgentsSyncFollowsGatewayMode(t *testing.T) {
+	h := func() (string, error) { return "h", nil }
+	ws := func() []string { return []string{"wks_run"} }
+	base := map[string]string{"HOST_SERVER": "https://intelligence.example.com", "HOST_AGENT_PROXY": "http://192.0.2.10:3128"}
+	c, err := hostConfig(env(base), h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := runAgentsSync(c, "/home/someone", ws); len(s.Env) != 0 || s.Relay != "" || s.Path != "/home/someone/.config/intelligence/run-agents.json" {
+		t.Fatalf("no gateway: %+v", s)
+	}
+	base["HOST_GATEWAY_URL"] = "https://gw.example.com:8443"
+	base["HOST_GATEWAY_PROVIDERS"] = "claude,codex"
+	if c, err = hostConfig(env(base), h); err != nil {
+		t.Fatal(err)
+	}
+	s := runAgentsSync(c, "/home/someone", ws)
+	if s.Env["ANTHROPIC_BASE_URL"] != "http://127.0.0.1:13128/anthropic" || s.Relay != "127.0.0.1:13128" || strings.Join(s.Providers, ",") != "claude,codex" {
+		t.Fatalf("gateway mode: %+v", s)
+	}
+	base["HOST_GATEWAY_AGENTS"] = "off"
+	if c, err = hostConfig(env(base), h); err != nil {
+		t.Fatal(err)
+	}
+	if s := runAgentsSync(c, "/home/someone", ws); len(s.Env) != 0 || s.Relay != "" {
+		t.Fatalf("agents off: %+v", s)
+	}
+}
+
 // Gateway mode (the V2 canary on a V1 host): HOST_GATEWAY_URL turns on the loopback relay, and
 // every new agent is pointed at it (its proxy, and Claude Code's base URL with a placeholder
 // credential) instead of HOST_AGENT_PROXY; HOST_GATEWAY_AGENTS=off keeps the relay for the agents

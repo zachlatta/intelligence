@@ -1,0 +1,149 @@
+package sandbox
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/zachlatta/intelligence/internal/paseo"
+)
+
+// Routing a workflow run's agents through the gateway on a V1 host (gateway mode, HOST_GATEWAY_URL).
+//
+// The host client gives the agents it starts itself (a run's project and orchestrator agents) the
+// gateway relay's env, but the sub-agents an orchestrator starts with `paseo run` go straight to the
+// Paseo daemon and never pass through it, and they do most of a run's work. Every Paseo agent does
+// pass through this wrapper, though (a provider's command in Paseo's config), with its workspace in
+// PASEO_WORKSPACE_ID. So the host client keeps a note of the workspaces that hold a run's agents and
+// of the relay's env (RunAgents, in RunAgentsPath), and the wrapper points an agent in one of them at
+// the relay (RouteRunAgent). Nothing else changes: agents in any other workspace, such as the ones
+// Zach starts himself, keep the host's own logins.
+
+// RunAgents is the host client's note to the provider wrapper. It holds no secret: the relay
+// adds the host's gateway token, and the env holds only its address and placeholder.
+type RunAgents struct {
+	// UpdatedAt is when the host client last wrote it; past RunAgentsMaxAge it is not followed.
+	UpdatedAt time.Time `json:"updatedAt"`
+	// Workspaces are the Paseo workspaces that hold a workflow run's agents.
+	Workspaces []string `json:"workspaces"`
+	// Env is gateway mode's agent env (hostclient.GatewayAgentEnv); empty when gateway mode, or
+	// pointing new agents at it, is off.
+	Env map[string]string `json:"env,omitempty"`
+	// Relay is the relay's loopback address, host:port.
+	Relay string `json:"relay,omitempty"`
+	// Providers are those the host's gateway token allows on the gateway's routes.
+	Providers []string `json:"providers,omitempty"`
+}
+
+// RunAgentsMaxAge is how old a note may be and still be followed: the host client rewrites it every
+// few seconds, so an older one means it is not running, and neither is the relay.
+const RunAgentsMaxAge = 2 * time.Minute
+
+// RelayTokenEnv holds the relay's placeholder for Codex's gateway provider (its env_key): Codex
+// sends it as its bearer, and the relay replaces it with the host's gateway token.
+const RelayTokenEnv = "INTELLIGENCE_GATEWAY_RELAY_TOKEN"
+
+// RunAgentsPath is where the host client writes the note for home's user.
+func RunAgentsPath(home string) string {
+	return filepath.Join(home, ".config", "intelligence", "run-agents.json")
+}
+
+// WriteRunAgents replaces the note at path at once (0600, its directory made 0700 if missing).
+func WriteRunAgents(path string, ra RunAgents) error {
+	data, err := json.Marshal(ra)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".run-agents-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	_, werr := f.Write(data)
+	cerr := f.Close()
+	if err := errors.Join(werr, cerr, os.Chmod(tmp, 0o600)); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// ReadRunAgents reads the note at path; a missing one is an empty note (route nothing).
+func ReadRunAgents(path string) (RunAgents, error) {
+	var ra RunAgents
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return ra, nil
+	}
+	if err != nil {
+		return ra, err
+	}
+	if err := json.Unmarshal(data, &ra); err != nil {
+		return RunAgents{}, fmt.Errorf("%s: %w", path, err)
+	}
+	return ra, nil
+}
+
+// DialRelay checks that the relay at addr takes connections.
+func DialRelay(addr string) error {
+	c, err := net.DialTimeout("tcp", addr, 500*time.Millisecond)
+	if err != nil {
+		return err
+	}
+	return c.Close()
+}
+
+// RouteRunAgent is env and args for a provider CLI (args[0]) started in a workflow run's workspace
+// in gateway mode: ra's env over env, with no other credential (OverrideEnv) left to override it,
+// and for Codex, when the host token allows codex, the gateway's /openai route as its model
+// provider. Anything else, an agent bound to a leased broker login (INTELLIGENCE_CREDENTIALS_DIR)
+// included, is returned unchanged. When the agent would be routed but the note is stale or the relay
+// does not answer, it is also unchanged, so it runs on the host's own login, and note says why.
+func RouteRunAgent(env, args []string, ra RunAgents, now time.Time, dial func(addr string) error) (outEnv, outArgs []string, note string) {
+	ws := envValue(env, "PASEO_WORKSPACE_ID")
+	if ws == "" || !slices.Contains(ra.Workspaces, ws) || envValue(env, "INTELLIGENCE_CREDENTIALS_DIR") != "" || len(ra.Env) == 0 || len(args) == 0 {
+		return env, args, ""
+	}
+	if now.Sub(ra.UpdatedAt) > RunAgentsMaxAge {
+		return env, args, fmt.Sprintf("the host client's run-agents note is stale (written %s): is `intelligence host` running? Starting on this host's own login",
+			ra.UpdatedAt.Format(time.RFC3339))
+	}
+	if err := dial(ra.Relay); err != nil {
+		return env, args, fmt.Sprintf("the gateway relay on %s does not answer (%v): starting on this host's own login", ra.Relay, err)
+	}
+	add := maps.Clone(ra.Env)
+	outArgs = args
+	if filepath.Base(args[0]) == "codex" && slices.Contains(ra.Providers, "codex") {
+		base := "http://" + ra.Relay + "/openai/backend-api/codex"
+		outArgs = append([]string{args[0],
+			"-c", `model_providers.intelligence={name="Intelligence gateway",base_url="` + base + `",wire_api="responses",env_key="` + RelayTokenEnv + `"}`,
+			"-c", `model_provider="intelligence"`}, args[1:]...)
+		add[RelayTokenEnv] = paseo.GatewayRelayPlaceholder
+	}
+	outEnv = make([]string, 0, len(env)+len(add))
+	for _, kv := range env {
+		k, _, _ := strings.Cut(kv, "=")
+		if _, ok := add[k]; ok || slices.Contains(OverrideEnv, k) {
+			continue
+		}
+		outEnv = append(outEnv, kv)
+	}
+	for _, k := range slices.Sorted(maps.Keys(add)) {
+		outEnv = append(outEnv, k+"="+add[k])
+	}
+	return outEnv, outArgs, ""
+}

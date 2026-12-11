@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"syscall"
+	"time"
 )
 
 // CLI implements `intelligence sandbox <subcommand>`.
@@ -50,12 +51,17 @@ func cliExec(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "usage: intelligence sandbox exec -- <binary> [args...]")
 		return 2
 	}
-	// an agent bound to a broker login: wait out the boot race for its lease, fail loudly if it
-	// never comes, and drop anything that would run it on another credential
-	env, err := PrepareCredentials(os.Environ(), LeaseWait)
+	env, args, notes, err := execPlan(os.Environ(), args, time.Now(), DialRelay, LeaseWait)
+	for _, n := range notes {
+		fmt.Fprintf(stderr, "sandbox exec: %s\n", n)
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "sandbox exec: %v\n", err)
 		return 1
+	}
+	if len(args) == 0 {
+		fmt.Fprintln(stderr, "usage: intelligence sandbox exec -- <binary> [args...]")
+		return 2
 	}
 	path, err := exec.LookPath(args[0])
 	if err != nil {
@@ -65,4 +71,30 @@ func cliExec(args []string, stderr io.Writer) int {
 	err = syscall.Exec(path, args, env)
 	fmt.Fprintf(stderr, "sandbox exec: %s: %v\n", path, err)
 	return 126
+}
+
+// execPlan is the env and args the provider CLI runs with. An agent bound to a broker login waits
+// out the boot race for its lease (failing loudly if it never comes) and loses anything that would
+// run it on another credential (PrepareCredentials); an agent in a workflow run's workspace is
+// pointed at the gateway relay when the host client's note says so (RouteRunAgent). notes are
+// what the wrapper reports on stderr without failing: a note it could not read, or why a run's
+// agent starts on the host's own login.
+func execPlan(env, args []string, now time.Time, dial func(string) error, leaseWait time.Duration) (outEnv, outArgs, notes []string, err error) {
+	env, err = PrepareCredentials(env, leaseWait)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	home := envValue(env, "HOME")
+	if home == "" {
+		return env, args, nil, nil
+	}
+	ra, rerr := ReadRunAgents(RunAgentsPath(home))
+	if rerr != nil {
+		return env, args, []string{fmt.Sprintf("run-agents note: %v; starting on this host's own login", rerr)}, nil
+	}
+	env, args, note := RouteRunAgent(env, args, ra, now, dial)
+	if note != "" {
+		notes = append(notes, note)
+	}
+	return env, args, notes, nil
 }
