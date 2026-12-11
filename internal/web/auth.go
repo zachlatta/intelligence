@@ -120,6 +120,29 @@ func (a *app) read(h func(v viewer) http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// readOrHost is read, also serving a request with a host's key (Authorization: Bearer, as
+// `intelligence sql` sends) as the key's account: it reads through that account's read-only role,
+// exactly as the account's session would. A request with a key never falls back to a session.
+func (a *app) readOrHost(h func(v viewer) http.HandlerFunc) http.HandlerFunc {
+	session := a.read(h)
+	return func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := bearerOf(r); !ok {
+			session(w, r)
+			return
+		}
+		acct, _, ok := a.hostCaller(w, r)
+		if !ok {
+			return
+		}
+		p, err := a.store.Reader(r.Context(), acct)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		h(viewer{acct: acct, pool: p, reg: fleet.New(p)})(w, r)
+	}
+}
+
 // write serves h to a signed-in account's same-origin JSON request (or bodiless one, for a
 // DELETE), and refuses any other. JSON is required because another site cannot send it without
 // the server's leave.

@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/workflow"
@@ -338,6 +339,66 @@ func (a *app) fetchRunSecret(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]string{"id": s.ID, "name": s.Name, "value": s.Value})
+}
+
+// runInput: POST /api/workflow-runs/{id}/input {"text"}. From a signed-in browser (addRunInput),
+// or from an agent with its host's key (`intelligence workflow input`, hostRunInput).
+func (a *app) runInput(w http.ResponseWriter, r *http.Request) {
+	if _, ok := bearerOf(r); ok {
+		a.hostWrite(a.hostRunInput)(w, r)
+		return
+	}
+	a.write(a.addRunInput)(w, r)
+}
+
+// hostRunInput sends a run of the key's account more input as an agent on host (its
+// PASEO_AGENT_ID in workflow.AgentHeader), never as the human: the orchestrator, the run page
+// and workflow_run_events.actor_host say so. {id} is a run id or a prefix of one. It answers
+// {"message", "runId", "status"}.
+func (a *app) hostRunInput(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		var req struct {
+			Text string `json:"text"`
+		}
+		if !decodeWorkflowJSON(w, r, &req) {
+			return
+		}
+		ref := strings.ToLower(strings.TrimSpace(r.PathValue("id")))
+		if !runPrefixRe.MatchString(ref) {
+			workflowMessage(w, http.StatusNotFound, "no such run: want a workflow run id or a prefix of one")
+			return
+		}
+		if len(req.Text) > workflow.MaxAPITextBytes {
+			workflowMessage(w, http.StatusRequestEntityTooLarge, "text exceeds 1 MiB limit")
+			return
+		}
+		id, err := a.resolveRunRef(r.Context(), acct.ID, ref)
+		if errors.Is(err, errNoRunMatch) {
+			workflowMessage(w, http.StatusNotFound, err.Error())
+			return
+		}
+		if err != nil && strings.Contains(err.Error(), "more than one run") {
+			workflowMessage(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err != nil {
+			workflowResult(w, "", err)
+			return
+		}
+		ctx := workflow.WithHostActor(r.Context(), workflow.HostActor{Host: host, AgentID: r.Header.Get(workflow.AgentHeader)})
+		if err := a.wf.AddInput(ctx, acct.ID, id, req.Text); err != nil {
+			workflowResult(w, "", err)
+			return
+		}
+		status := ""
+		_ = a.cfg.DB.QueryRow(r.Context(), "SELECT status FROM workflow_runs WHERE id = $1 AND account_id = $2", id, acct.ID).Scan(&status)
+		msg := "Sent to run " + id + " (" + status + "): its orchestrator reads it as an agent's input on host " + host + ", not the human's."
+		if status != workflow.Running && status != workflow.Stalled {
+			msg = "Queued for run " + id + " (" + status + "): its orchestrator gets it when it starts or resumes, as an agent's input on host " + host + ", not the human's."
+		}
+		writeJSON(w, map[string]string{"message": msg, "runId": id, "status": status})
+	}
 }
 
 func (a *app) addRunInput(v viewer) http.HandlerFunc {
@@ -808,6 +869,8 @@ type runEvent struct {
 	APIKeyID     string
 	APIKeyName   string
 	MCPTokenID   string
+	ActorHost    string // an agent on this host sent it with the host's key
+	ActorAgentID string
 }
 
 // stepView is one step of a run as its page shows it.
@@ -1291,7 +1354,8 @@ func readRunPageEvents(ctx context.Context, p *pgxpool.Pool, runID string, after
                  WHEN i.pending AND i.command_id IS NULL THEN 'queued'
                  WHEN i.pending THEN 'pending'
                  WHEN i.event_id IS NOT NULL THEN 'failed' ELSE '' END, COALESCE(c.error, ''),
-            COALESCE(e.api_key_id::text, ''), COALESCE(ek.name, ''), COALESCE(e.mcp_token_id::text, '')
+            COALESCE(e.api_key_id::text, ''), COALESCE(ek.name, ''), COALESCE(e.mcp_token_id::text, ''),
+            COALESCE(e.actor_host, ''), COALESCE(e.actor_agent_id, '')
             FROM workflow_run_events e
             LEFT JOIN workflow_model_suggestions s ON s.id=e.suggestion_id
             LEFT JOIN workflow_run_inputs i ON i.event_id=e.id AND i.run_id=e.run_id AND e.kind='input'
@@ -1305,7 +1369,7 @@ func readRunPageEvents(ctx context.Context, p *pgxpool.Pool, runID string, after
 		var e runEvent
 		var selected []byte
 		var token *string
-		err := row.Scan(&e.ID, &e.Kind, &e.Step, &e.ToStep, &e.Text, &e.At, &selected, &token, &e.InputStatus, &e.InputError, &e.APIKeyID, &e.APIKeyName, &e.MCPTokenID)
+		err := row.Scan(&e.ID, &e.Kind, &e.Step, &e.ToStep, &e.Text, &e.At, &selected, &token, &e.InputStatus, &e.InputError, &e.APIKeyID, &e.APIKeyName, &e.MCPTokenID, &e.ActorHost, &e.ActorAgentID)
 		if err == nil && e.Kind == "model_suggestion" {
 			e.Text = modelSuggestionLine(selected, token)
 		}

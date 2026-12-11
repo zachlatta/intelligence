@@ -37,7 +37,7 @@ func undeliveredInputs(ctx context.Context, tx pgx.Tx, runID string, now time.Ti
     WHERE d0.command_id=o.command_id AND d0.via='original'
   ) = 1 THEN coalesce(c0.args->>'text', e.text)
   ELSE '' END,
-  e.text, coalesce(k.name, ''), coalesce(e.mcp_token_id::text, '')
+  e.text, coalesce(k.name, ''), coalesce(e.mcp_token_id::text, ''), coalesce(e.actor_host, ''), coalesce(e.actor_agent_id, '')
  FROM workflow_run_input_deliveries o
  JOIN workflow_run_events e ON e.id=o.event_id
  LEFT JOIN commands c0 ON c0.id=o.command_id
@@ -52,14 +52,15 @@ func undeliveredInputs(ctx context.Context, tx pgx.Tx, runID string, now time.Ti
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (input, error) {
 		var in input
-		var cmdText, rawText, apiKeyName, mcpToken string
-		if err := row.Scan(&in.Event, &in.At, &in.Kind, &cmdText, &rawText, &apiKeyName, &mcpToken); err != nil {
+		var cmdText, rawText string
+		var src inputSource
+		if err := row.Scan(&in.Event, &in.At, &in.Kind, &cmdText, &rawText, &src.apiKeyName, &src.mcpTokenID, &src.host, &src.agentID); err != nil {
 			return in, err
 		}
 		if cmdText != "" {
 			in.Text = cmdText
 		} else if in.Kind == "input" {
-			in.Text = formatInputHeading(apiKeyName, mcpToken) + "\n\n" + rawText
+			in.Text = formatInputHeading(src) + "\n\n" + rawText
 		} else {
 			in.Text = rawText
 		}
@@ -67,18 +68,34 @@ func undeliveredInputs(ctx context.Context, tx pgx.Tx, runID string, now time.Ti
 	})
 }
 
-func formatInputHeading(apiKeyName, mcpTokenID string) string {
-	if mcpTokenID != "" {
-		return fmt.Sprintf("Additional input from MCP token %s (an MCP client, not the human directly) for this run:", shortRef(mcpTokenID))
-	}
-	if apiKeyName != "" {
-		return fmt.Sprintf("Additional input from API key %q for this run:", apiKeyName)
+// inputSource is who sent an input other than the human: an API key, an MCP token, or an agent
+// on an enrolled host with the host's key. All empty: the human.
+type inputSource struct {
+	apiKeyName, mcpTokenID, host, agentID string
+}
+
+// inputSourceFrom is the sender ctx carries (WithAPIActor, WithMCPActor, WithHostActor).
+func inputSourceFrom(ctx context.Context) inputSource {
+	h := hostActorFrom(ctx)
+	return inputSource{apiKeyName: apiActorFrom(ctx).KeyName, mcpTokenID: mcpActorFrom(ctx).TokenID, host: h.Host, agentID: h.AgentID}
+}
+
+func formatInputHeading(s inputSource) string {
+	switch {
+	case s.mcpTokenID != "":
+		return fmt.Sprintf("Additional input from MCP token %s (an MCP client, not the human directly) for this run:", shortRef(s.mcpTokenID))
+	case s.host != "" && s.agentID != "":
+		return fmt.Sprintf("Additional input from agent %s on host %q (an agent with the host's key, not the human directly) for this run:", s.agentID, s.host)
+	case s.host != "":
+		return fmt.Sprintf("Additional input from an agent on host %q (an agent with the host's key, not the human directly) for this run:", s.host)
+	case s.apiKeyName != "":
+		return fmt.Sprintf("Additional input from API key %q for this run:", s.apiKeyName)
 	}
 	return "Additional input for this run:"
 }
 
-func formatInputPrompt(apiKeyName, mcpTokenID, text string) string {
-	return formatInputHeading(apiKeyName, mcpTokenID) + "\n\n" + text +
+func formatInputPrompt(s inputSource, text string) string {
+	return formatInputHeading(s) + "\n\n" + text +
 		"\n\nTake this into account as you continue the run. If the run is waiting on an answer, keep waiting for the reply."
 }
 
@@ -90,9 +107,10 @@ func (e *Engine) recordQueuedInput(ctx context.Context, tx pgx.Tx, r run, text s
 	if r.Orchestrator != "" && r.Step >= 0 {
 		step = ptr(r.Step)
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text, api_key_id, mcp_token_id)
-		VALUES ($1, $2, $3, 'input', $4, $5, $6, $7)`,
-		r.ID, r.Account, e.Now(), step, text, nullUUID(actor.KeyID), nullUUID(mcpActorFrom(ctx).TokenID)); err != nil {
+	host := hostActorFrom(ctx)
+	if _, err := tx.Exec(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text, api_key_id, mcp_token_id, actor_host, actor_agent_id)
+		VALUES ($1, $2, $3, 'input', $4, $5, $6, $7, $8, $9)`,
+		r.ID, r.Account, e.Now(), step, text, nullUUID(actor.KeyID), nullUUID(mcpActorFrom(ctx).TokenID), nullText(host.Host), nullText(host.AgentID)); err != nil {
 		return err
 	}
 	_, err := tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(r.ID))
@@ -105,7 +123,8 @@ func (e *Engine) deliverQueuedInputs(ctx context.Context, tx pgx.Tx, r run, afte
 	if r.Orchestrator == "" {
 		return nil
 	}
-	rows, err := tx.Query(ctx, `SELECT e.id, e.at, e.kind, e.text, coalesce(k.name, ''), coalesce(e.mcp_token_id::text, '')
+	rows, err := tx.Query(ctx, `SELECT e.id, e.at, e.kind, e.text, coalesce(k.name, ''), coalesce(e.mcp_token_id::text, ''),
+		coalesce(e.actor_host, ''), coalesce(e.actor_agent_id, '')
 		FROM workflow_run_events e
 		LEFT JOIN workflow_api_keys k ON k.id=e.api_key_id
 		WHERE e.run_id=$1 AND e.kind='input'
@@ -115,13 +134,12 @@ func (e *Engine) deliverQueuedInputs(ctx context.Context, tx pgx.Tx, r run, afte
 		return err
 	}
 	type queuedItem struct {
-		in         input
-		apiKeyName string
-		mcpToken   string
+		in  input
+		src inputSource
 	}
 	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (queuedItem, error) {
 		var q queuedItem
-		err := row.Scan(&q.in.Event, &q.in.At, &q.in.Kind, &q.in.Text, &q.apiKeyName, &q.mcpToken)
+		err := row.Scan(&q.in.Event, &q.in.At, &q.in.Kind, &q.in.Text, &q.src.apiKeyName, &q.src.mcpTokenID, &q.src.host, &q.src.agentID)
 		return q, err
 	})
 	if err != nil || len(items) == 0 {
@@ -129,14 +147,14 @@ func (e *Engine) deliverQueuedInputs(ctx context.Context, tx pgx.Tx, r run, afte
 	}
 	var prompt string
 	if len(items) == 1 {
-		prompt = formatInputPrompt(items[0].apiKeyName, items[0].mcpToken, items[0].in.Text)
+		prompt = formatInputPrompt(items[0].src, items[0].in.Text)
 	} else {
 		var b strings.Builder
 		for i, q := range items {
 			if i > 0 {
 				b.WriteString("\n\n---\n\n")
 			}
-			b.WriteString(formatInputHeading(q.apiKeyName, q.mcpToken))
+			b.WriteString(formatInputHeading(q.src))
 			b.WriteString("\n\n")
 			b.WriteString(q.in.Text)
 		}
@@ -158,8 +176,9 @@ func (e *Engine) deliverQueuedInputs(ctx context.Context, tx pgx.Tx, r run, afte
 func (e *Engine) recordInput(ctx context.Context, tx pgx.Tx, r run, kind string, step *int, eventText, commandID string) error {
 	var event int64
 	actor := apiActorFrom(ctx)
-	if err := tx.QueryRow(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text, api_key_id, mcp_token_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`, r.ID, r.Account, e.Now(), kind, step, eventText, nullUUID(actor.KeyID), nullUUID(mcpActorFrom(ctx).TokenID)).Scan(&event); err != nil {
+	host := hostActorFrom(ctx)
+	if err := tx.QueryRow(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text, api_key_id, mcp_token_id, actor_host, actor_agent_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`, r.ID, r.Account, e.Now(), kind, step, eventText, nullUUID(actor.KeyID), nullUUID(mcpActorFrom(ctx).TokenID), nullText(host.Host), nullText(host.AgentID)).Scan(&event); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(r.ID)); err != nil {

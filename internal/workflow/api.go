@@ -69,6 +69,45 @@ func mcpActorFrom(ctx context.Context) MCPActor {
 	return actor
 }
 
+// HostActor identifies an agent on an enrolled host that sends a run input with the host's key
+// (`intelligence workflow input`).
+type HostActor struct {
+	Host    string
+	AgentID string // PASEO_AGENT_ID, when the CLI had one
+}
+
+type hostActorKey struct{}
+
+// MaxHostInputsPerRun is how many inputs agents may send one run with host keys in
+// HostInputWindow, all hosts together, so a looping agent cannot flood an orchestrator. Human
+// input is not counted.
+const MaxHostInputsPerRun = 10
+
+// HostInputWindow is the trailing window MaxHostInputsPerRun counts over.
+const HostInputWindow = time.Hour
+
+// WithHostActor attaches a host's agent to ctx so workflow_run_events record actor_host and
+// actor_agent_id, and the orchestrator reads the input as that agent's, not the human's.
+func WithHostActor(ctx context.Context, actor HostActor) context.Context {
+	if actor.Host == "" {
+		return ctx
+	}
+	actor.AgentID = strings.TrimSpace(actor.AgentID)
+	return context.WithValue(ctx, hostActorKey{}, actor)
+}
+
+func hostActorFrom(ctx context.Context) HostActor {
+	actor, _ := ctx.Value(hostActorKey{}).(HostActor)
+	return actor
+}
+
+func nullText(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
 type callerAgentKey struct{}
 
 // WithCallerAgentID attaches the caller's PASEO_AGENT_ID to ctx, so a gate review records

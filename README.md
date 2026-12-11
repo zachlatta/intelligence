@@ -44,7 +44,17 @@ One binary, fourteen commands:
   repository, restores its checkpoint, serves its own Paseo daemon to the host on a socket, and
   writes checkpoints (Run containers (V2), below).
 - `intelligence workflow`: what a workflow run's agents run on their host to move the run
-  (Workflows, below). It reaches the server with the host's key.
+  (Workflows, below). It reaches the server with the host's key. `intelligence workflow input
+  --run <id> --text <text>|@<file>|-` sends any live run of the account more input as an agent on
+  this host (Input from agents, below).
+- `intelligence sql [--limit <n>] [--json|--table] <query>|@<file>|-`: one read-only SQL query
+  through `/api/sql` with the host's key, so an agent on any enrolled host monitors runs, reads
+  their events, checks proposals and queries any table unattended. It prints CSV with a header
+  row by default (NULL is an empty field, JSON values are JSON), `--table` aligned columns, `--json`
+  the server's answer. `intelligence schema [<filter>]` lists the public tables and views with
+  their descriptions, `intelligence describe <name>` one relation's columns, and `intelligence
+  readme` prints the SQL guide (the MCP readme, with these commands for its tools). Not inside a V2
+  run's container: its agent socket serves only the run's own moves.
 - `intelligence hosts intermittent <host> on|off`: marks one of the account's hosts as one that
   comes and goes, or not (Hosts that come and go, below). `intelligence hosts archive <host>` and
   `unarchive <host>` put an old host away and bring it back (Archived hosts, below). It reaches the server with the host's
@@ -70,7 +80,8 @@ One binary, fourteen commands:
 
 All app state is in Postgres (`internal/db/migrations/`), in the `public` schema. `POST /api/sql`
 runs a query as the signed-in account's own login role, which can only SELECT, so every piece of
-the account's state can be read and none written.
+the account's state can be read and none written. A host's key reads it the same way, as the key's
+account through that same role (`intelligence sql`, above): a key never widens what is read.
 
 Migrations are `.sql` files in `internal/db/migrations/`, applied once each in a transaction when
 the server starts and recorded by name (without `.sql`) in `schema_migrations`. Name a new one
@@ -2654,6 +2665,19 @@ and never restarts an agent. Summaries must be a single visible line: controls, 
 paragraph separators, and format characters (including invisible and bidirectional controls) are
 rejected. The runs list, run heading and email links all use the same summary fallback.
 
+#### Input from agents
+
+An agent on any enrolled host can send a live run of the account more input with
+`intelligence workflow input --run <id or prefix> --text <text>|@<file>|-` (`POST
+/api/workflow-runs/{id}/input` with the host's key). The orchestrator reads it under "Additional
+input from agent <PASEO_AGENT_ID> on host "<host>" (an agent with the host's key, not the human
+directly)", never as Zach's; the run page says the same, and `workflow_run_events.actor_host` and
+`actor_agent_id` record who sent it, readable with `intelligence sql`. It is refused during a
+human sign-off step (403), while the run waits on Zach's reply, for a finished run (409), and past
+10 such inputs per run per hour across all hosts (409, `workflow.MaxHostInputsPerRun`); Zach's own
+input is never counted. Inside a V2 run's container the command refuses: to tell its own
+orchestrator something, a run's agent uses `status` or `ask`.
+
 #### Backfill task summaries after deployment
 
 Run this once after deploying summary support, and repeat to repair any later missing labels.
@@ -4224,7 +4248,10 @@ origin (another site's request is refused with 403), and those with a body must 
   when it refuses. Nothing is stored.
 - `POST /api/sql` with `{"query": "...", "limit": 1000}`, or `GET /api/sql?q=...&limit=`: one
   read-only query, as the account's own role, so it reads only the account's rows. Returns `{"columns": [{"name", "type"}], "rows": [[...]], "rowCount",
-  "truncated"}`, or 400 with `{"error"}`. At most 10000 rows; 5 seconds per query.
+  "truncated"}`, or 400 with `{"error"}`. At most 10000 rows; 5 seconds per query. It takes a
+  signed-in session or a host's key (`Authorization: Bearer`, as `intelligence sql` sends it),
+  which reads as the key's account through the same role; a request with a key is never read as a
+  session, and a bad key is 401.
 - `GET /api/host/binary/{os}/{arch}`: the host binary at the server's version.
 - `GET /install-host`: the standalone host installer (`deploy/install-host`) with `HOST_SERVER` defaulted to this server's origin.
 - `GET /dictation.js`: the dictation engine shared by the new agent and workspace forms, the new
@@ -4422,7 +4449,11 @@ origin (another site's request is refused with 403), and those with a body must 
   already retried, or whose workflow was deleted). Requires a same-origin browser session.
 - `POST /api/workflow-runs/{id}/input` with `{"text"}`: records a follow-up and queues delivery
   to the orchestrator of a running or stalled run (204; 409 if the run is waiting for a reply or
-  has no active orchestrator). Requires a same-origin browser session.
+  has no active orchestrator), from a same-origin browser session. With a host's key
+  (`intelligence workflow input`) it is an agent's input instead (Input from agents, below):
+  `{id}` may be a prefix of the run's id, `X-Paseo-Agent-Id` names the agent, and it answers 200
+  `{"message", "runId", "status"}`; 403 during a human sign-off, 409 past the per-run limit or for
+  a run waiting on a reply, 404 for another account's run.
 - `POST /api/workflow-runs/{id}/reply` with `{"text", "approve"?}`: answers the note the run waits on (204;
   409 when it waits on none). `"approve": true` is valid only on a sign-off step and also records a
   `signoff_approved` event (empty text becomes “Approved”).

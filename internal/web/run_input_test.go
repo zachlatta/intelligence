@@ -38,8 +38,10 @@ func TestWorkflowRunInputAPI(t *testing.T) {
 	if rec := call(t, h, http.MethodPost, path, body, sameOriginFetch, asBob); rec.Code != http.StatusNotFound {
 		t.Fatalf("another account's input = %d", rec.Code)
 	}
-	if rec := call(t, anon(h), http.MethodPost, path, body, map[string]string{"Authorization": "Bearer " + key}); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("host key input = %d", rec.Code)
+	// A host key's input is an agent's, never the human's (TestHostKeyRunInputIsAnAgentsInput); a
+	// bad key is refused, never read as the session.
+	if rec := call(t, h, http.MethodPost, path, body, map[string]string{"Authorization": "Bearer not-" + key}); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("bad host key input = %d", rec.Code)
 	}
 	if rec := call(t, h, http.MethodPost, path, body, map[string]string{"Sec-Fetch-Site": "cross-site"}); rec.Code != http.StatusForbidden {
 		t.Fatalf("cross-site input = %d", rec.Code)

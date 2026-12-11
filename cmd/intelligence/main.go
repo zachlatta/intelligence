@@ -4,6 +4,9 @@
 //	intelligence host       run on a host: stream its Paseo daemon and its plans' usage to the server, run the server's commands, and stay on its version
 //	intelligence probe      run as root on a Linux host: the eBPF probe that charges each agent's CPU and OOM kills
 //	intelligence workflow   move a workflow run, from its agents on a host (intelligence workflow -h)
+//	intelligence sql        read any Intelligence state with read-only SQL, with this host's key (intelligence sql -h)
+//	intelligence schema     list the tables and views to query; intelligence describe <name>: one's columns
+//	intelligence readme     print the SQL guide: where things live and example queries
 //	intelligence broker     enroll a subscription login for devboxes to lease, or wipe a devbox's leased credentials
 //	intelligence runtime-image build, check and publish the V2 run container image (deploy/runtime)
 //	intelligence vapid-keys generate a VAPID key pair and print VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY and VAPID_SUBJECT
@@ -95,6 +98,11 @@ func main() {
 		os.Exit(runner.Main(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr))
 	case "workflow":
 		os.Exit(workflow.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
+	case "sql", "schema", "describe":
+		os.Exit(workflow.SQLCLI(ctx, cmd, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
+	case "readme":
+		server, _, _ := workflow.HostConfig(os.Getenv) // only for links: the guide reads without a key
+		fmt.Print(web.CLIReadme(server))
 	case "hosts":
 		os.Exit(workflow.HostsCLI(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr, http.DefaultClient))
 	case "devbox-image":
@@ -116,7 +124,7 @@ func main() {
 	case "version":
 		fmt.Println(version(os.Getenv))
 	default:
-		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, secret-broker, git-credential, runner, workflow, hosts, sandbox, secret, broker, commit-check, vapid-keys or version", cmd)
+		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, secret-broker, git-credential, runner, workflow, sql, schema, describe, readme, hosts, sandbox, secret, broker, commit-check, vapid-keys or version", cmd)
 	}
 	if err != nil {
 		log.Fatal(err)

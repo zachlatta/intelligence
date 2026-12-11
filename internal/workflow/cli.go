@@ -73,14 +73,22 @@ The agents of a workflow run move it with these, on the run's host:
   steer     --run <id> --into <run id> --note <file>|- [--deliverable <link or name>]
                                        hand this request to the live run on the same deliverable; finishes this run
 
+  input     --run <id> --text <text>|@<file>|-
+                                       send any live run of this account more input, as an agent on this host: its
+                                       orchestrator reads it (Markdown) as this agent's, never Zach's. --run takes a
+                                       prefix of the id. Refused during a human sign-off, while the run waits on Zach's
+                                       reply, for a finished run, and past 10 agent inputs per run per hour. Read the
+                                       run first with read-only SQL (intelligence sql -h)
+
   propose <file.json>|-                propose a workflow change or run; prints its approval URL
   withdraw <id> --reason <text>|@<file>|-        withdraw your pending proposal with a reason
   answer-proposal --proposal <id> --question <id> --note <file>|- [--reopen]
                                       post a dispatched question's Markdown answer
 
-Free-text flags (--summary, --why, --now, --reason, --not-needed) take literal text, @<file>, or - for standard input.
+Free-text flags (--summary, --why, --now, --reason, --not-needed, --text) take literal text, @<file>, or - for standard input.
 Text with $, backticks or ! goes in single quotes or through - or @<file>, because double quotes let the shell eat $569.
-It reaches the server with this host's key (HOST_SERVER and the key, as the host client has them).`
+It reaches the server with this host's key (HOST_SERVER and the key, as the host client has them).
+To read runs, their events, steps and agents, use read-only SQL: intelligence sql -h.`
 
 // CLI runs `intelligence workflow args...` and returns its exit code.
 func CLI(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer, client *http.Client) int {
@@ -103,6 +111,12 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 		}
 	} else if len(args) > 0 && args[0] == "answer" {
 		path, body, warnings, err = parseAnswerCLI(args[1:], stdin)
+	} else if len(args) > 0 && args[0] == "input" {
+		path, body, warnings, err = parseInputCLI(args[1:], stdin)
+		if err == nil && agentSock(getenv) != "" {
+			fmt.Fprintln(stderr, "intelligence workflow input does not work inside a run's container: its agent socket serves only the run's own moves (to tell your own orchestrator something, use status or ask)")
+			return 1
+		}
 	} else if len(args) > 0 && args[0] == "answer-proposal" {
 		path, body, err = parseAnswerProposalCLI(args[1:], stdin)
 	} else if len(args) > 0 && (args[0] == "propose" || args[0] == "withdraw") {
@@ -222,6 +236,40 @@ func parseGroupSuggestCLI(args []string) (string, []byte, bool, error) {
 	body, _ := json.Marshal(ModelRequest{Group: pos[0], Host: *host, Exclude: strings.FieldsFunc(*exclude, func(r rune) bool { return r == ',' })})
 	return "/api/model-suggestions", body, *asJSON, nil
 }
+
+// parseInputCLI reads `input --run <id> --text <text>|@<file>|-`: more input for a run, from an
+// agent on this host (POST /api/workflow-runs/{id}/input with the host's key). The run's
+// orchestrator reads it as this agent's input, not the human's.
+func parseInputCLI(args []string, stdin io.Reader) (string, []byte, []string, error) {
+	fs := flag.NewFlagSet("intelligence workflow input", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	run := fs.String("run", "", "the run's id, or a prefix of it")
+	text := fs.String("text", "", "the input: text, @<file> or - for standard input")
+	if err := fs.Parse(args); err != nil {
+		return "", nil, nil, err
+	}
+	if fs.NArg() != 0 {
+		return "", nil, nil, fmt.Errorf("input takes no argument %q: the text goes in --text", fs.Arg(0))
+	}
+	if !runPrefixArgRe.MatchString(*run) {
+		return "", nil, nil, errors.New("input needs --run <run id or a prefix of it>")
+	}
+	if *text == "" {
+		return "", nil, nil, errors.New("input needs --text <text>|@<file>|-")
+	}
+	flags := textFlags{stdin: stdin}
+	if err := flags.resolve("--text", text); err != nil {
+		return "", nil, nil, err
+	}
+	if strings.TrimSpace(*text) == "" {
+		return "", nil, nil, errors.New("input needs text")
+	}
+	body, _ := json.Marshal(map[string]string{"text": *text})
+	return "/api/workflow-runs/" + strings.ToLower(*run) + "/input", body, flags.warnings, nil
+}
+
+// runPrefixArgRe is a run id or a prefix of one, as `workflow input --run` takes it.
+var runPrefixArgRe = regexp.MustCompile(`^[0-9A-Za-z-]{1,36}$`)
 
 func parseAnswerProposalCLI(args []string, stdin io.Reader) (string, []byte, error) {
 	fs := flag.NewFlagSet("answer-proposal", flag.ContinueOnError)

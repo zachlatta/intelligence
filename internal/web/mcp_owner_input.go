@@ -49,3 +49,24 @@ func ownerInputGuide(origin string) string {
 func renderMCPReadme(origin string) string {
 	return strings.Replace(mcpReadme, ownerInputPlaceholder, ownerInputGuide(origin), 1)
 }
+
+// cliReadmeHeader maps the readme's MCP tools to the `intelligence` commands that do the same
+// with a host's key.
+const cliReadmeHeader = `On the command line, on any enrolled host (this host's key, unattended):
+
+| MCP tool | Command |
+| --- | --- |
+| query | intelligence sql '<SELECT ...>' (or @<file>, or - for standard input; --table, --json, --limit) |
+| schema_overview | intelligence schema [<name filter>] |
+| describe_table | intelligence describe <table or view> |
+| workflow_input | intelligence workflow input --run <id> --text <text>\|@<file>\|- |
+| suggest_model | intelligence workflow suggest <group> |
+| propose_mutation | intelligence workflow propose <file.json>\|- |
+
+`
+
+// CLIReadme is the SQL guide `intelligence readme` prints: the MCP readme for origin, the
+// server's URL, with the commands for its tools.
+func CLIReadme(origin string) string {
+	return cliReadmeHeader + renderMCPReadme(strings.TrimRight(origin, "/"))
+}

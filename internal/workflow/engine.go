@@ -577,9 +577,10 @@ func (e *Engine) event(ctx context.Context, tx pgx.Tx, r run, kind string, step,
 // eventID is event, returning the new event's id (an ask's secret requests point at it).
 func (e *Engine) eventID(ctx context.Context, tx pgx.Tx, r run, kind string, step, to *int, text string) (int64, error) {
 	actor := apiActorFrom(ctx)
+	host := hostActorFrom(ctx)
 	var id int64
-	if err := tx.QueryRow(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, to_step, text, api_key_id, mcp_token_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`, r.ID, r.Account, e.Now(), kind, step, to, text, nullUUID(actor.KeyID), nullUUID(mcpActorFrom(ctx).TokenID)).Scan(&id); err != nil {
+	if err := tx.QueryRow(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, to_step, text, api_key_id, mcp_token_id, actor_host, actor_agent_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`, r.ID, r.Account, e.Now(), kind, step, to, text, nullUUID(actor.KeyID), nullUUID(mcpActorFrom(ctx).TokenID), nullText(host.Host), nullText(host.AgentID)).Scan(&id); err != nil {
 		return 0, err
 	}
 	if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(r.ID)); err != nil {
@@ -2561,10 +2562,25 @@ func (e *Engine) addInputLocked(ctx context.Context, tx pgx.Tx, account int64, r
 			return conflict("rate limit reached: MCP clients already sent %d inputs to this run in the last %s; wait for the run to progress or ask the human", sent, MCPInputWindow)
 		}
 	}
+	if hostActor := hostActorFrom(ctx); hostActor.Host != "" {
+		if stepRequiresHumanSignoff(r) {
+			return forbidden("an agent's input is refused during human sign-off; the human must respond in Intelligence")
+		}
+		// The run row is locked, so concurrent host inputs count each other.
+		var sent int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM workflow_run_events
+			WHERE run_id = $1 AND kind = 'input' AND actor_host IS NOT NULL AND at > $2`,
+			r.ID, e.Now().Add(-HostInputWindow)).Scan(&sent); err != nil {
+			return err
+		}
+		if sent >= MaxHostInputsPerRun {
+			return conflict("rate limit reached: agents already sent %d inputs to this run with host keys in the last %s; wait for the run to progress or ask the human", sent, HostInputWindow)
+		}
+	}
 	if (r.Status != Running && r.Status != Stalled) || r.Orchestrator == "" {
 		return e.recordQueuedInput(ctx, tx, r, text)
 	}
-	prompt := formatInputPrompt(actor.KeyName, mcpActor.TokenID, text)
+	prompt := formatInputPrompt(inputSourceFrom(ctx), text)
 	return e.sendInput(ctx, tx, r, "input", text, prompt, nil)
 }
 
@@ -2574,6 +2590,8 @@ func (e *Engine) sendInput(ctx context.Context, tx pgx.Tx, r run, kind, eventTex
 	why := "Resumed: new input arrived for the existing orchestrator."
 	if mcp := mcpActorFrom(ctx); mcp.TokenID != "" {
 		why = fmt.Sprintf("Resumed: new input from MCP token %s arrived for the existing orchestrator.", shortRef(mcp.TokenID))
+	} else if host := hostActorFrom(ctx); host.Host != "" {
+		why = fmt.Sprintf("Resumed: new input from an agent on host %q arrived for the existing orchestrator.", host.Host)
 	} else if actor.KeyID != "" {
 		why = fmt.Sprintf("Resumed: new input from API key %q arrived for the existing orchestrator.", actor.KeyName)
 	}
@@ -2639,7 +2657,7 @@ func hasHumanSignoffApproval(ctx context.Context, tx pgx.Tx, runID string, step 
 	}
 	var approved bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflow_run_events
-		WHERE run_id = $1 AND kind = 'signoff_approved' AND step = $2 AND api_key_id IS NULL AND mcp_token_id IS NULL AND id > $3)`,
+		WHERE run_id = $1 AND kind = 'signoff_approved' AND step = $2 AND api_key_id IS NULL AND mcp_token_id IS NULL AND actor_host IS NULL AND id > $3)`,
 		runID, step, askID).Scan(&approved); err != nil {
 		return false, err
 	}

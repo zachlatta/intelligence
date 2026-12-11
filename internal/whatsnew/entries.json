@@ -1,5 +1,13 @@
 [
   {
+    "id": "intelligence-sql-and-workflow-input",
+    "released": "2026-12-11",
+    "title": "Agents read Intelligence with SQL and send runs input from the command line",
+    "summary": "On any enrolled host, intelligence sql runs a read-only query as your account (CSV, --table or --json), intelligence schema and describe show what to query, and intelligence readme prints the SQL guide, all with the host's key, unattended. intelligence workflow input --run <id> --text sends a live run more input. Its orchestrator and the run page say it came from an agent on that host, never from you; it is refused during a human sign-off and limited to 10 per run per hour.",
+    "media": "intelligence-sql-and-workflow-input.png",
+    "mediaAlt": "A terminal against a local instance with throwaway data: intelligence sql --table lists one running run, Write the onboarding guide; intelligence workflow input --run with its id prefix sends Add a section on keyboard shortcuts and answers that the orchestrator reads it as an agent's input on host host-1, not the human's; a second query shows the input event with actor_host host-1 and actor_agent_id helper-agent."
+  },
+  {
     "id": "workflow-map-live-run-panel",
     "released": "2026-12-09",
     "title": "Open any run live from the workflow map",
