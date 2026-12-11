@@ -843,10 +843,17 @@ each CLI behaves behind it.
   "providers":["claude","codex"]}` from a signed-in session). It lasts a year by default and has
   no token cap unless you set one, so T3 Code needs no daily re-mint; revoke it on the same page
   and T3 Code's turns are refused within a second or so. Both instances below and the hub use the
-  same gateway origin:
-  1. Claude instance: `ANTHROPIC_BASE_URL=https://<gateway>:8443/anthropic` and
-     `ANTHROPIC_AUTH_TOKEN=<igt_ token>`.
-  2. Codex instance, in its `config.toml`: a `model_provider` with
+  same gateway origin. T3 Code puts the hub's limits on an instance whose endpoint is the hub's
+  origin, and reads that endpoint from the instance itself: a Claude instance's from
+  `ANTHROPIC_BASE_URL` in its environment (or Claude's `settings.json` env), a Codex instance's from
+  the base URL of the model provider its app-server's `config/read` reports. With
+  `intelligence client` installed on the host (Direct clients through the gateway, below), the
+  token stays in a file and out of T3 Code:
+  1. Claude instance: binary path `claude-via-intelligence` (the shim), and in its environment
+     `ANTHROPIC_BASE_URL=https://<gateway>:8443/anthropic` (not secret; the shim adds the token).
+     Without the shim: that and `ANTHROPIC_AUTH_TOKEN=<igt_ token>` (sensitive).
+  2. Codex instance: binary path `codex-via-intelligence`; its `-c` model provider is what
+     `config/read` reports. Without the shim: in its `config.toml`, a `model_provider` with
      `base_url = "https://<gateway>:8443/openai/backend-api/codex"`, `wire_api = "responses"` and
      `env_key` naming the variable that holds the `igt_` token.
   3. **Settings -> Providers -> Usage providers -> Add hub**: URL `https://<gateway>:8443`, management
@@ -869,18 +876,24 @@ each CLI behaves behind it.
     `-c model_providers.intelligence={…base_url="<gateway>/openai/backend-api/codex",
     wire_api="responses",env_key="INTELLIGENCE_CLIENT_GATEWAY_TOKEN"}` and
     `-c model_provider="intelligence"` ahead of its own arguments, with the token in that variable.
-    Every other credential variable is dropped. It starts the CLI unchanged, on the host's own
-    login, and says why on stderr, when the switch is off, nothing is installed, the setup does not
-    name the provider, the token file is unreadable or loose, the agent is bound to a leased broker
-    login, `ANTHROPIC_BASE_URL` is already set (a run agent on the gateway relay), or the gateway's
-    `/healthz` does not answer 200 within 3 seconds. `INTELLIGENCE_CLIENT_GATEWAY=off` in its env
-    does the same for one shell or process. Other CLIs pass through untouched.
+    Every other credential variable (and, for Codex, `OPENAI_BASE_URL`) is dropped. An
+    `ANTHROPIC_BASE_URL` already set to the gateway's own `/anthropic` route (a T3 Code instance's
+    environment) is routed the same; set to anything else (a run agent on the gateway relay),
+    claude starts unchanged. It starts the CLI on the host's own login, and says why on stderr,
+    when the switch is off, nothing is installed, the setup does not name the provider, the token
+    file is unreadable or loose, the agent is bound to a leased broker login, or the gateway's
+    `/healthz` does not answer 200 within 3 seconds; it then also removes the gateway's own
+    `ANTHROPIC_BASE_URL`, which would send the host's login to the gateway and be refused.
+    `INTELLIGENCE_CLIENT_GATEWAY=off` in its env does the same for one shell or process. Other CLIs
+    pass through untouched. The token is in the CLI's env, so the processes it starts inherit it,
+    as a run agent's do.
   - `intelligence client shim [--dir <dir>]` writes `claude-via-intelligence` and
     `codex-via-intelligence` (default `~/.local/share/intelligence/client-shims/`): two-line `sh`
     scripts that run `intelligence client exec -- <absolute path of the CLI>`, for clients that take
     a binary path but no arguments. In T3 Code, add a Claude instance and a Codex instance whose
-    binary path is the shim, beside the instances on the host's own login, so either is one pick
-    away.
+    binary path is the shim (the Claude one with the gateway's `ANTHROPIC_BASE_URL` in its
+    environment, T3 Code hub above), beside the instances on the host's own login, so either is one
+    pick away. A later `-c model_provider=…` from the caller overrides the shim's for Codex.
   - `intelligence client off` sends every new session back to the host's own login at once (the
     rollback); `on` routes them through the gateway again; `status` shows the switch, the gateway,
     the installed and previous tokens' fingerprints and whether the gateway answers. A session

@@ -61,6 +61,93 @@ func TestRouteClaude(t *testing.T) {
 	}
 }
 
+// A client that sets ANTHROPIC_BASE_URL to the gateway's own /anthropic route itself (T3 Code's
+// instance environment, so T3 Code knows the instance's endpoint and puts the hub's limits on it)
+// is still routed: the wrapper adds the token and drops the other credentials.
+func TestRouteClaudeWithTheGatewaysBaseURLPreset(t *testing.T) {
+	t.Parallel()
+	for _, preset := range []string{"https://gw.example:8443/anthropic", "https://gw.example:8443/anthropic/", " https://GW.example:8443/anthropic "} {
+		env := []string{"HOME=/h", "ANTHROPIC_BASE_URL=" + preset, "ANTHROPIC_API_KEY=sk-x"}
+		out, _, note := Route(env, []string{"claude"}, on, testToken, ok)
+		if note != "" {
+			t.Fatalf("%q: note = %q", preset, note)
+		}
+		if v, _ := envOf(out, "ANTHROPIC_AUTH_TOKEN"); v != testToken {
+			t.Fatalf("%q: token not attached", preset)
+		}
+		if v, _ := envOf(out, "ANTHROPIC_BASE_URL"); v != "https://gw.example:8443/anthropic" {
+			t.Fatalf("%q: ANTHROPIC_BASE_URL = %q", preset, v)
+		}
+		if _, found := envOf(out, "ANTHROPIC_API_KEY"); found {
+			t.Fatalf("%q: ANTHROPIC_API_KEY kept", preset)
+		}
+	}
+}
+
+// When such a client falls back to the host's own login, the gateway's ANTHROPIC_BASE_URL is
+// removed too: left in place, Claude Code would send the host's own login to the gateway and be
+// refused, stranding the session.
+func TestFallbackDropsTheGatewaysBaseURL(t *testing.T) {
+	t.Parallel()
+	preset := []string{"HOME=/h", "ANTHROPIC_BASE_URL=https://gw.example:8443/anthropic"}
+	down := func(string) error { return errors.New("connection refused") }
+	offCfg := on
+	offCfg.Off = true
+	for name, c := range map[string]struct {
+		env   []string
+		cfg   Config
+		tok   string
+		probe func(string) error
+	}{
+		"off":      {preset, offCfg, testToken, ok},
+		"env off":  {append([]string{EnvSwitch + "=off"}, preset...), on, testToken, ok},
+		"no token": {preset, on, "", ok},
+		"down":     {preset, on, testToken, down},
+		"leased":   {append([]string{"INTELLIGENCE_CREDENTIALS_DIR=/run/x"}, preset...), on, testToken, ok},
+	} {
+		out, _, note := Route(c.env, []string{"claude"}, c.cfg, c.tok, c.probe)
+		if _, found := envOf(out, "ANTHROPIC_BASE_URL"); found {
+			t.Errorf("%s: kept the gateway's ANTHROPIC_BASE_URL", name)
+		}
+		if _, found := envOf(out, "ANTHROPIC_AUTH_TOKEN"); found {
+			t.Errorf("%s: attached a token", name)
+		}
+		if !strings.Contains(note, "own login") || !strings.Contains(note, "ANTHROPIC_BASE_URL") {
+			t.Errorf("%s: note = %q", name, note)
+		}
+	}
+	// an igt_ preset beside it (an instance set up without the shim) never goes to Anthropic
+	withTok := append([]string{"ANTHROPIC_AUTH_TOKEN=" + otherToken}, preset...)
+	out, _, _ := Route(withTok, []string{"claude"}, offCfg, testToken, ok)
+	if _, found := envOf(out, "ANTHROPIC_AUTH_TOKEN"); found {
+		t.Error("fallback kept a preset igt_ ANTHROPIC_AUTH_TOKEN")
+	}
+	// any other preset endpoint (a Paseo run agent's relay) is left exactly as it was
+	relay := []string{"HOME=/h", "ANTHROPIC_BASE_URL=http://127.0.0.1:13128/anthropic", "ANTHROPIC_AUTH_TOKEN=intelligence-gateway-relay"}
+	out, _, _ = Route(relay, []string{"claude"}, on, testToken, ok)
+	if !slices.Equal(out, relay) {
+		t.Fatalf("relay env changed: %q", out)
+	}
+}
+
+// Codex takes its endpoint from the model provider the wrapper adds (T3 Code reads it back with
+// config/read), not from the env: a preset OPENAI_BASE_URL or an old token in TokenEnv neither
+// stops the routing nor survives it.
+func TestRouteCodexWithPresetEnv(t *testing.T) {
+	t.Parallel()
+	env := []string{"HOME=/h", "OPENAI_BASE_URL=https://elsewhere.example/v1", TokenEnv + "=" + otherToken}
+	out, args, note := Route(env, []string{"codex", "app-server"}, on, testToken, ok)
+	if note != "" || len(args) != 6 {
+		t.Fatalf("note %q args %q", note, args)
+	}
+	if v, _ := envOf(out, TokenEnv); v != testToken {
+		t.Fatal("old token kept")
+	}
+	if _, found := envOf(out, "OPENAI_BASE_URL"); found {
+		t.Fatal("OPENAI_BASE_URL kept")
+	}
+}
+
 // Codex gets the gateway's /openai route as a custom model provider ahead of its own arguments
 // (so `codex app-server` and `codex exec` both take it), with the token in the env_key variable.
 func TestRouteCodex(t *testing.T) {
@@ -128,9 +215,11 @@ func TestRouteFallsBackToTheLocalLogin(t *testing.T) {
 func TestParseGatewayURL(t *testing.T) {
 	t.Parallel()
 	for in, want := range map[string]string{
-		"https://gw.example:8443":  "https://gw.example:8443",
-		"https://gw.example:8443/": "https://gw.example:8443",
-		" https://gw.example ":     "https://gw.example",
+		"https://gw.example:8443":   "https://gw.example:8443",
+		"https://gw.example:8443/":  "https://gw.example:8443",
+		" https://gw.example ":      "https://gw.example",
+		`"https://gw.example:8443"`: "https://gw.example:8443",
+		`'https://gw.example:8443'`: "https://gw.example:8443",
 	} {
 		if got, err := ParseGatewayURL(in); err != nil || got != want {
 			t.Errorf("ParseGatewayURL(%q) = %q, %v", in, got, err)

@@ -88,8 +88,12 @@ func WriteConfig(path string, c Config) error {
 }
 
 // ParseGatewayURL checks raw is the gateway's https origin, with no credentials, path or query.
+// Surrounding space and one pair of quotes (as an env file may hold it) are ignored.
 func ParseGatewayURL(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
+	if len(raw) >= 2 && (raw[0] == '"' || raw[0] == '\'') && raw[len(raw)-1] == raw[0] {
+		raw = strings.TrimSpace(raw[1 : len(raw)-1])
+	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
 		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
@@ -194,10 +198,15 @@ func envValue(env []string, key string) string {
 // the gateway's /openai route as a custom model provider whose env_key (TokenEnv) holds the token.
 // Every other credential variable (sandbox.OverrideEnv) is dropped so none overrides the token.
 //
-// Anything else is returned unchanged, so the client starts on the host's own login: a CLI Route
-// does not know (no note), and, with a note saying why, the switch off (cfg.Off or EnvSwitch=off),
-// no setup or token, a provider the setup does not allow, an agent bound to a leased broker login
-// or already pointed at a gateway, or a gateway probe does not pass.
+// ANTHROPIC_BASE_URL already set to the gateway's own /anthropic route (T3 Code's instance
+// environment sets it so T3 Code knows the instance's endpoint) is routed like an unset one. Set
+// to anything else (a Paseo run agent's relay, another endpoint), claude is started unchanged.
+//
+// Otherwise the client starts on the host's own login, with a note saying why (no note for a CLI
+// Route does not know): the switch off (cfg.Off or EnvSwitch=off), no setup or token, a provider
+// the setup does not allow, an agent bound to a leased broker login, or a gateway probe that does
+// not pass. Only the gateway's own ANTHROPIC_BASE_URL is then removed, since Claude Code would
+// send the host's own login there and be refused, with an igt_ ANTHROPIC_AUTH_TOKEN beside it.
 func Route(env, args []string, cfg Config, tok string, probe func(gatewayURL string) error) (outEnv, outArgs []string, note string) {
 	if len(args) == 0 {
 		return env, args, ""
@@ -206,23 +215,36 @@ func Route(env, args []string, cfg Config, tok string, probe func(gatewayURL str
 	if !slices.Contains(Providers, name) {
 		return env, args, ""
 	}
-	local := ": starting " + name + " on this host's own login"
+	preset := envValue(env, "ANTHROPIC_BASE_URL")
+	gatewayBase := name == "claude" && preset != "" && cfg.GatewayURL != "" && sameURL(preset, cfg.GatewayURL+"/anthropic")
+	local := func(why string) ([]string, []string, string) {
+		why += ": starting " + name + " on this host's own login"
+		if !gatewayBase {
+			return env, args, why
+		}
+		out := without(env, "ANTHROPIC_BASE_URL")
+		if strings.HasPrefix(envValue(out, "ANTHROPIC_AUTH_TOKEN"), "igt_") {
+			// a gateway token meant for the gateway never goes to Anthropic
+			out = without(out, "ANTHROPIC_AUTH_TOKEN")
+		}
+		return out, args, why + " (the gateway's ANTHROPIC_BASE_URL removed)"
+	}
 	switch {
 	case cfg.Off || strings.EqualFold(envValue(env, EnvSwitch), "off"):
-		return env, args, "the client gateway is off (`intelligence client on` turns it back on)" + local
+		return local("the client gateway is off (`intelligence client on` turns it back on)")
 	case cfg.GatewayURL == "":
-		return env, args, "the client gateway is not set up (`intelligence client install`)" + local
+		return local("the client gateway is not set up (`intelligence client install`)")
 	case tok == "":
-		return env, args, "no client gateway token is installed" + local
+		return local("no client gateway token is installed")
 	case !slices.Contains(cfg.Providers, name):
-		return env, args, "the client gateway setup does not allow " + name + local
+		return local("the client gateway setup does not allow " + name)
 	case envValue(env, "INTELLIGENCE_CREDENTIALS_DIR") != "":
-		return env, args, "this agent is bound to a leased broker login" + local
-	case name == "claude" && envValue(env, "ANTHROPIC_BASE_URL") != "":
+		return local("this agent is bound to a leased broker login")
+	case name == "claude" && preset != "" && !gatewayBase:
 		return env, args, "ANTHROPIC_BASE_URL is already set (a gateway relay or another endpoint): starting claude unchanged"
 	}
 	if err := probe(cfg.GatewayURL); err != nil {
-		return env, args, fmt.Sprintf("the gateway does not answer (%v)%s", err, local)
+		return local(fmt.Sprintf("the gateway does not answer (%v)", err))
 	}
 	add := map[string]string{}
 	outArgs = args
@@ -236,6 +258,8 @@ func Route(env, args []string, cfg Config, tok string, probe func(gatewayURL str
 			"-c", `model_providers.intelligence={name="Intelligence gateway",base_url="` + base + `",wire_api="responses",env_key="` + TokenEnv + `"}`,
 			"-c", `model_provider="intelligence"`}, args[1:]...)
 		add[TokenEnv] = tok
+		// steers only Codex's built-in provider; dropped so nothing suggests another endpoint
+		add["OPENAI_BASE_URL"] = ""
 	}
 	outEnv = make([]string, 0, len(env)+len(add))
 	for _, kv := range env {
@@ -246,9 +270,37 @@ func Route(env, args []string, cfg Config, tok string, probe func(gatewayURL str
 		outEnv = append(outEnv, kv)
 	}
 	for _, k := range slices.Sorted(maps.Keys(add)) {
-		outEnv = append(outEnv, k+"="+add[k])
+		if add[k] != "" {
+			outEnv = append(outEnv, k+"="+add[k])
+		}
 	}
 	return outEnv, outArgs, ""
+}
+
+// without is env less key.
+func without(env []string, key string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		if k, _, _ := strings.Cut(kv, "="); k != key {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+// sameURL says whether a and b name the same URL, ignoring surrounding space, a trailing slash
+// and the case of the scheme and host.
+func sameURL(a, b string) bool {
+	norm := func(s string) string {
+		u, err := url.Parse(strings.TrimSpace(s))
+		if err != nil {
+			return strings.TrimSpace(s)
+		}
+		u.Scheme, u.Host = strings.ToLower(u.Scheme), strings.ToLower(u.Host)
+		u.Path = strings.TrimSuffix(u.Path, "/")
+		return u.String()
+	}
+	return norm(a) == norm(b)
 }
 
 // ProbeTimeout bounds the gateway check before each client start.
