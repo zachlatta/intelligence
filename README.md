@@ -65,6 +65,9 @@ One binary, with these commands:
   the gateway relay (`HOST_GATEWAY_URL`, Configuration), and runs the provider CLI on the host. `intelligence sandbox
   cleanup` removes the sandbox containers (label `intelligence.sandbox`) and state
   (`~/.intelligence/sandboxes`) old sessions left; the host client runs it at every start.
+- `intelligence client install|exec|shim|on|off|status`: points the host's interactive Claude Code
+  and Codex, and T3 Code's instances, at the gateway with a client gateway token, without touching
+  their own logins (Direct clients through the gateway, below). It needs no host key.
 - `intelligence secret`: what agents on a workflow run's host run to fetch a secret Zach
   stored for the run (Temporary secrets, below). It reaches the server with the host's key.
 - `intelligence broker enroll|wipe`: enrolls a dedicated subscription login with the server's
@@ -851,6 +854,44 @@ each CLI behaves behind it.
 
   `TestHubEndToEndAsT3Code` runs T3 Code's exact sequence (auth-files, the usage and credit calls,
   consume and reset-quota) beside Claude and Codex turns on one gateway origin.
+- **Direct clients through the gateway (`intelligence client`, `internal/clientgw`).** The host
+  side of a client gateway token, for Claude Code, Codex and T3 Code run by hand on a host. It
+  never changes a client's own login (`~/.claude`, `~/.codex`, a keychain): it changes only the
+  env and arguments of the process it starts, so the host's own login stays ready as the fallback.
+  - `intelligence client install --token-file <path> --gateway https://<gateway>:<port>
+    [--providers claude,codex]` copies the `igt_` token from a file (never an argument) to
+    `~/.config/intelligence/client-gateway.token` (0600; a token anyone else can read is refused),
+    keeps the one it replaces as `client-gateway.token.prev`, and writes the gateway and providers
+    to `client-gateway.json` (no secret). It prints only the token's fingerprint (the first 12 hex
+    digits of its SHA-256).
+  - `intelligence client exec -- <claude|codex> [args]` runs the CLI in place of itself. Claude Code
+    gets `ANTHROPIC_BASE_URL=<gateway>/anthropic` and `ANTHROPIC_AUTH_TOKEN=<token>`; Codex gets
+    `-c model_providers.intelligence={…base_url="<gateway>/openai/backend-api/codex",
+    wire_api="responses",env_key="INTELLIGENCE_CLIENT_GATEWAY_TOKEN"}` and
+    `-c model_provider="intelligence"` ahead of its own arguments, with the token in that variable.
+    Every other credential variable is dropped. It starts the CLI unchanged, on the host's own
+    login, and says why on stderr, when the switch is off, nothing is installed, the setup does not
+    name the provider, the token file is unreadable or loose, the agent is bound to a leased broker
+    login, `ANTHROPIC_BASE_URL` is already set (a run agent on the gateway relay), or the gateway's
+    `/healthz` does not answer 200 within 3 seconds. `INTELLIGENCE_CLIENT_GATEWAY=off` in its env
+    does the same for one shell or process. Other CLIs pass through untouched.
+  - `intelligence client shim [--dir <dir>]` writes `claude-via-intelligence` and
+    `codex-via-intelligence` (default `~/.local/share/intelligence/client-shims/`): two-line `sh`
+    scripts that run `intelligence client exec -- <absolute path of the CLI>`, for clients that take
+    a binary path but no arguments. In T3 Code, add a Claude instance and a Codex instance whose
+    binary path is the shim, beside the instances on the host's own login, so either is one pick
+    away.
+  - `intelligence client off` sends every new session back to the host's own login at once (the
+    rollback); `on` routes them through the gateway again; `status` shows the switch, the gateway,
+    the installed and previous tokens' fingerprints and whether the gateway answers. A session
+    already running keeps the env it started with: after `off`, start it again to move it.
+  - **Rotation.** Mint a new token for the same host and name on **Account -> Client gateway
+    tokens**, `install` it (new sessions take it at once), restart the sessions that should move,
+    then revoke the old token once `client_gateway_tokens.last_used_at` shows it idle. To go back
+    mid-rotation, `install --token-file ~/.config/intelligence/client-gateway.token.prev`.
+  - **Checking it.** `client_gateway_tokens` shows each token's `last_used_at` and `used_tokens`, and
+    `gateway_requests` rows whose `credential_id` is the token's `id` (and `run_id` NULL) are the
+    clients' turns.
 - **CONNECT egress (proxy port, `:3128`).** General egress for everything that is not a provider
   API (git, npm, Go modules, pip): `HTTPS_PROXY=http://run:<igt_ token>@<gateway>:3128`. Each
   `CONNECT host:port` carries the token in `Proxy-Authorization`: Basic with the token as the

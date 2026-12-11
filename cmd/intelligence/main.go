@@ -37,6 +37,7 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/capacity"
+	"github.com/zachlatta/intelligence/internal/clientgw"
 	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/devboxsecrets"
@@ -112,6 +113,9 @@ func main() {
 		os.Exit(workflow.RuntimeImageCLI(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr, http.DefaultClient))
 	case "sandbox":
 		os.Exit(sandbox.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr))
+	case "client":
+		// an interactive Claude Code or Codex through the gateway with a client gateway token
+		os.Exit(clientgw.CLI(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr, clientgw.Probe))
 	case "secret":
 		os.Exit(workflow.SecretCLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient, workflow.StdoutIsTerminal))
 	case "broker":
@@ -124,7 +128,7 @@ func main() {
 	case "version":
 		fmt.Println(version(os.Getenv))
 	default:
-		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, secret-broker, git-credential, runner, workflow, sql, schema, describe, readme, hosts, sandbox, secret, broker, commit-check, vapid-keys or version", cmd)
+		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, secret-broker, git-credential, runner, workflow, sql, schema, describe, readme, hosts, sandbox, client, secret, broker, commit-check, vapid-keys or version", cmd)
 	}
 	if err != nil {
 		log.Fatal(err)
