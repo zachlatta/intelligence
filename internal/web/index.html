@@ -106,6 +106,13 @@
   .dbx-proposal { box-shadow: inset 3px 0 0 var(--orange-line); }
   .dbx-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; }
   .dbx-proposal-msg { font-size: 12.5px; }
+  .dbx-propose { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; padding: .7rem 1.1rem; border-bottom: 1px solid var(--line); background: var(--bg-subtle); }
+  .dbx-propose[hidden] { display: none; }
+  .dbx-propose input { font: inherit; font-size: 12.5px; padding: .28rem .5rem; border: 1px solid var(--line-strong); border-radius: var(--control-radius); background: var(--bg); color: var(--fg); width: auto; flex: 0 1 13rem; min-width: 0; }
+  .dbx-propose[aria-busy="true"] button[type="submit"] { cursor: progress; }
+  .dbx-propose-msg { flex-basis: 100%; font-size: 12.5px; }
+  .dbx-propose-msg:empty { display: none; }
+  .dbx-propose-msg.is-err { color: var(--red); }
   .dbx-steps { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: .25rem; font-size: 12px; }
   .dbx-steps li { display: inline-flex; align-items: center; gap: .3rem; padding: .12rem .5rem .12rem .4rem; border-radius: 999px;
     border: 1px solid var(--line); color: var(--faint); background: var(--bg); }

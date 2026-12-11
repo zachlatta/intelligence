@@ -305,6 +305,137 @@ describe("hosts/devboxes.ts", () => {
     }
   });
 
+  describe("Propose burst devbox", () => {
+    const PROPOSAL_ID = "33333333-0000-4000-8000-000000000003";
+    const proposed = {
+      proposalId: PROPOSAL_ID, provider: "hetzner_auction", cpus: 8, ramGiB: 64, hourlyUsd: 0.18, estTotalUsd: 0.36,
+      idleTimeoutMin: 60, hardLifetimeMin: 480, spendCapUsd: 2.5, triggerReason: "Proposed by zach", expiresAt: iso(30),
+    };
+    type Call = { url: string; method: string; body: string };
+    let calls: Call[];
+    let origFetch: typeof fetch;
+    let reply: () => Promise<Response>;
+
+    beforeEach(() => {
+      calls = [];
+      origFetch = globalThis.fetch;
+      reply = async () => new Response(JSON.stringify(proposed), { status: 200 });
+      globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+        calls.push({ url: String(url), method: String(init?.method || "GET"), body: String(init?.body || "") });
+        return reply();
+      }) as typeof fetch;
+    });
+    afterEach(() => {
+      globalThis.fetch = origFetch;
+    });
+
+    const form = (): HTMLFormElement => section.querySelector<HTMLFormElement>("form.dbx-propose")!;
+    const submit = (): void => {
+      form().dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    };
+    const settle = (): Promise<void> => new Promise((r) => setTimeout(r, 10));
+
+    test("shows the form only when autoscaling is configured, and it survives the stream's re-renders", () => {
+      stream().emit("devboxes", payload([], { configured: false, proposals: [proposal()] }));
+      expect(form().hidden).toBe(true);
+      stream().emit("devboxes", payload([]));
+      expect(form().hidden).toBe(false);
+      expect(text("form.dbx-propose button[type=\"submit\"]")).toBe("Propose burst devbox");
+      const repo = form().querySelector<HTMLInputElement>('input[name="repo"]')!;
+      expect(repo.required).toBe(false);
+      repo.value = "acme/app";
+      stream().emit("devboxes", payload([box({})]));
+      expect(form().querySelector<HTMLInputElement>('input[name="repo"]')!.value).toBe("acme/app");
+    });
+
+    test("proposes without repos, shows the new card at once, and never approves", async () => {
+      stream().emit("devboxes", payload([]));
+      submit();
+      await settle();
+      expect(calls).toEqual([{ url: "/api/devbox/proposals", method: "POST", body: "{}" }]);
+      expect(text(".dbx-propose-msg")).toContain("Proposed");
+      const card = section.querySelector<HTMLElement>(`.dbx-proposal[data-proposal="${PROPOSAL_ID}"]`);
+      expect(card).not.toBeNull();
+      expect(card!.querySelector(".dbx-approve")).not.toBeNull();
+      expect(card!.querySelector(".dbx-deny")).not.toBeNull();
+      expect(card!.textContent).toContain("8c · 64 GB · $0.18/h");
+      expect(card!.textContent).toContain("Proposed by zach");
+      // only the proposal: nothing approved
+      expect(calls.some((c) => c.url.endsWith("/approve"))).toBe(false);
+
+      // the stream's own copy replaces it without a duplicate
+      stream().emit("devboxes", payload([], { proposals: [proposal({ id: PROPOSAL_ID })] }));
+      expect(section.querySelectorAll(`.dbx-proposal[data-proposal="${PROPOSAL_ID}"]`)).toHaveLength(1);
+    });
+
+    test("proposes with a repo and directory in the add-repo format", async () => {
+      reply = async () => new Response(JSON.stringify({ ...proposed, repos: [{ repo: "acme/app", directory: "/w/app" }] }), { status: 200 });
+      stream().emit("devboxes", payload([]));
+      form().querySelector<HTMLInputElement>('input[name="repo"]')!.value = " acme/app ";
+      form().querySelector<HTMLInputElement>('input[name="directory"]')!.value = "/w/app";
+      submit();
+      await settle();
+      expect(JSON.parse(calls[0]!.body)).toEqual({ repos: [{ repo: "acme/app", directory: "/w/app" }] });
+      expect(text(`.dbx-proposal[data-proposal="${PROPOSAL_ID}"]`)).toContain("acme/app (/w/app)");
+      // a proposal made clears the fields
+      expect(form().querySelector<HTMLInputElement>('input[name="repo"]')!.value).toBe("");
+    });
+
+    test("a directory without a repository is refused before posting", async () => {
+      stream().emit("devboxes", payload([]));
+      form().querySelector<HTMLInputElement>('input[name="directory"]')!.value = "/w/app";
+      submit();
+      await settle();
+      expect(calls).toHaveLength(0);
+      expect(text(".dbx-propose-msg")).toContain("repository");
+    });
+
+    test("disables the button while quoting and ignores a second submit", async () => {
+      let release!: () => void;
+      reply = () => new Promise((r) => { release = () => r(new Response(JSON.stringify(proposed), { status: 200 })); });
+      stream().emit("devboxes", payload([]));
+      submit();
+      await settle();
+      const btn = form().querySelector<HTMLButtonElement>('button[type="submit"]')!;
+      expect(btn.disabled).toBe(true);
+      expect(form().getAttribute("aria-busy")).toBe("true");
+      expect(text(".dbx-propose-msg")).toContain("Quoting");
+      // the stream re-rendering mid-quote does not re-enable it
+      stream().emit("devboxes", payload([]));
+      submit();
+      await settle();
+      expect(calls).toHaveLength(1);
+      release();
+      await settle();
+      expect(btn.disabled).toBe(false);
+      expect(form().getAttribute("aria-busy")).toBeNull();
+    });
+
+    test("a conflict says a proposal or box is already active", async () => {
+      reply = async () => new Response("a devbox proposal is already pending\n", { status: 409 });
+      stream().emit("devboxes", payload([]));
+      form().querySelector<HTMLInputElement>('input[name="repo"]')!.value = "acme/app";
+      submit();
+      await settle();
+      const msg = section.querySelector<HTMLElement>(".dbx-propose-msg")!;
+      expect(msg.classList.contains("is-err")).toBe(true);
+      expect(msg.textContent).toContain("already pending");
+      expect(form().querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(false);
+      // the draft stays for another try
+      expect(form().querySelector<HTMLInputElement>('input[name="repo"]')!.value).toBe("acme/app");
+      expect(section.querySelector(".dbx-proposal")).toBeNull();
+    });
+
+    test("unconfigured autoscaling (503) says so", async () => {
+      reply = async () => new Response("devbox autoscaling is not configured on this server\n", { status: 503 });
+      stream().emit("devboxes", payload([]));
+      submit();
+      await settle();
+      expect(text(".dbx-propose-msg")).toContain("not configured");
+      expect(section.querySelector<HTMLElement>(".dbx-propose-msg")!.classList.contains("is-err")).toBe(true);
+    });
+  });
+
   test("durationText", () => {
     expect(durationText(45000)).toBe("45s");
     expect(durationText(12 * 60000)).toBe("12m");

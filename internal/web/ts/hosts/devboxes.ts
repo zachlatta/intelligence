@@ -4,9 +4,16 @@
 // provisioning step, an hourly accrual, a resource report from a box, or a run starting or ending.
 // Between events a one-second timer only moves the countdowns; nothing here polls.
 
-import { addDevboxRepo, approveDevboxProposal, denyDevboxProposal, verifyDevbox } from "../api/devboxes";
+import { addDevboxRepo, approveDevboxProposal, denyDevboxProposal, proposeDevbox, verifyDevbox } from "../api/devboxes";
 import { openSSEStream, type SSEStream } from "../api/sse";
-import type { DevboxesPayload, DevboxesSSEEventMap, DevboxEventView, DevboxProposalView, DevboxView } from "../api/types.gen";
+import type {
+  DevboxesPayload,
+  DevboxesSSEEventMap,
+  DevboxEventView,
+  DevboxProposalView,
+  DevboxView,
+  ProposeDevboxResponse,
+} from "../api/types.gen";
 import { esc, gb } from "../lib/format";
 
 export interface DevboxesOptions {
@@ -301,6 +308,35 @@ export function proposalHTML(p: DevboxProposalView): string {
     `</article>`;
 }
 
+/** The pending proposal a Propose answer describes, to show before the stream sends its own copy. */
+export function proposalFromResponse(r: ProposeDevboxResponse, createdAt: string): DevboxProposalView {
+  return {
+    id: r.proposalId,
+    provider: r.provider,
+    spec_json: {
+      provider: r.provider, productId: "", location: "", cpus: r.cpus, ramGiB: r.ramGiB, diskGB: 0,
+      hourlyUsd: r.hourlyUsd, monthlyUsd: 0, bootEstMin: 0,
+    },
+    hourly_usd: r.hourlyUsd,
+    est_hours: r.hourlyUsd > 0 ? r.estTotalUsd / r.hourlyUsd : 0,
+    est_total_usd: r.estTotalUsd,
+    idle_timeout_min: r.idleTimeoutMin,
+    hard_lifetime_min: r.hardLifetimeMin,
+    spend_cap_usd: r.spendCapUsd,
+    trigger_reason: r.triggerReason,
+    repos: r.repos ?? [],
+    created_at: createdAt,
+    expires_at: r.expiresAt,
+  };
+}
+
+/** The form that asks for a burst devbox now. It sits outside the list the stream re-renders. */
+const PROPOSE_FORM =
+  `<input type="text" name="repo" placeholder="owner/repo (optional)" aria-label="Repository to clone (optional)" autocomplete="off">` +
+  `<input type="text" name="directory" placeholder="/path (optional)" aria-label="Target directory (optional)" autocomplete="off">` +
+  `<button type="submit" class="btn sm primary">Propose burst devbox</button>` +
+  `<span class="dbx-propose-msg meta" role="status"></span>`;
+
 function monthHTML(p: DevboxesPayload): string {
   if (p.month_budget_usd <= 0) return p.month_spent_usd > 0 ? `This month: ${usd(p.month_spent_usd)}` : "";
   return `This month: ${usd(p.month_spent_usd)} of ${usd(p.month_budget_usd)} budget`;
@@ -310,6 +346,21 @@ export function mountDevboxes(section: HTMLElement, opts: DevboxesOptions = {}):
   const now = opts.now ?? (() => Date.now());
   const list = section.querySelector<HTMLElement>("[data-dbx-list]") ?? section;
   const month = section.querySelector<HTMLElement>("[data-dbx-month]");
+
+  let form = section.querySelector<HTMLFormElement>("form.dbx-propose");
+  if (!form) {
+    form = document.createElement("form");
+    form.className = "dbx-propose";
+    form.setAttribute("aria-label", "Propose a burst devbox");
+    form.innerHTML = PROPOSE_FORM;
+    form.hidden = true;
+    if (list !== section && list.parentNode) list.parentNode.insertBefore(form, list);
+    else section.prepend(form);
+  }
+  const proposeForm = form;
+  let proposing = false;
+  // the last payload the stream sent, to re-render with a new proposal before its next event
+  let last: DevboxesPayload | null = null;
 
   const repoDrafts = new Map<string, { repo: string; directory: string; msg?: string; err?: boolean }>();
   // what Approve or Deny last said for each proposal, kept across the stream's re-renders
@@ -435,14 +486,57 @@ export function mountDevboxes(section: HTMLElement, opts: DevboxesOptions = {}):
     }
   };
 
+  const onPropose = async (ev: Event): Promise<void> => {
+    ev.preventDefault();
+    if (proposing) return;
+    const repoIn = proposeForm.querySelector<HTMLInputElement>('input[name="repo"]');
+    const dirIn = proposeForm.querySelector<HTMLInputElement>('input[name="directory"]');
+    const btn = proposeForm.querySelector<HTMLButtonElement>('button[type="submit"]');
+    const msgEl = proposeForm.querySelector<HTMLElement>(".dbx-propose-msg");
+    const say = (msg: string, err: boolean): void => {
+      if (!msgEl) return;
+      msgEl.textContent = msg;
+      msgEl.classList.toggle("is-err", err);
+    };
+    const repo = (repoIn?.value ?? "").trim();
+    const directory = (dirIn?.value ?? "").trim();
+    if (directory && !repo) {
+      say("Name a repository for that directory, or leave both empty.", true);
+      return;
+    }
+    proposing = true;
+    if (btn) btn.disabled = true;
+    proposeForm.setAttribute("aria-busy", "true");
+    say("Quoting a server… this can take a few seconds.", false);
+    try {
+      const r = await proposeDevbox(repo ? { repos: [directory ? { repo, directory } : { repo }] } : {});
+      if (repoIn) repoIn.value = "";
+      if (dirIn) dirIn.value = "";
+      say(`Proposed ${r.cpus}c · ${r.ramGiB} GB at ${usd(r.hourlyUsd)}/h. Approve it below to provision it.`, false);
+      const base = last ?? { configured: true, month_spent_usd: 0, month_budget_usd: 0, proposals: [], boxes: [] };
+      const proposals = Array.isArray(base.proposals) ? base.proposals : [];
+      if (!proposals.some((pr) => pr.id === r.proposalId)) {
+        render({ ...base, proposals: [proposalFromResponse(r, new Date(now()).toISOString()), ...proposals] });
+      }
+    } catch (err) {
+      say(err instanceof Error ? err.message.trim() : String(err), true);
+    } finally {
+      proposing = false;
+      if (btn) btn.disabled = false;
+      proposeForm.removeAttribute("aria-busy");
+    }
+  };
+
   list.addEventListener("submit", onSubmit);
   list.addEventListener("click", onClick);
+  proposeForm.addEventListener("submit", onPropose);
 
-  const update = (p: DevboxesPayload): void => {
+  const render = (p: DevboxesPayload): void => {
     captureDrafts();
     const boxes = Array.isArray(p.boxes) ? p.boxes : [];
     const proposals = Array.isArray(p.proposals) ? p.proposals : [];
     section.hidden = !p.configured && boxes.length === 0 && proposals.length === 0;
+    proposeForm.hidden = !p.configured;
     if (month) {
       const frac = p.month_budget_usd > 0 ? p.month_spent_usd / p.month_budget_usd : 0;
       month.innerHTML = esc(monthHTML(p)) + (p.month_budget_usd > 0 ? bar(frac, frac >= 0.8 ? "full" : frac >= 0.5 ? "near" : "ok") : "");
@@ -463,6 +557,10 @@ export function mountDevboxes(section: HTMLElement, opts: DevboxesOptions = {}):
     restoreDrafts();
     fillLive(list, n);
   };
+  const update = (p: DevboxesPayload): void => {
+    last = p;
+    render(p);
+  };
   const tick = (): void => fillLive(list, now());
 
   let stream: SSEStream<DevboxesSSEEventMap> | null = openSSEStream<DevboxesSSEEventMap>(opts.url ?? "/api/devboxes/stream", {
@@ -477,6 +575,7 @@ export function mountDevboxes(section: HTMLElement, opts: DevboxesOptions = {}):
       clearInterval(timer);
       list.removeEventListener("submit", onSubmit);
       list.removeEventListener("click", onClick);
+      proposeForm.removeEventListener("submit", onPropose);
       stream?.close();
       stream = null;
     },

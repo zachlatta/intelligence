@@ -1,5 +1,13 @@
 [
   {
+    "id": "devbox-propose-button",
+    "released": "2026-12-11",
+    "title": "Propose a burst devbox from the Hosts page",
+    "summary": "The Devboxes section of Hosts (/hosts#devboxes) has a Propose burst devbox button, with an optional repository and directory to clone. It quotes a server and shows the pending proposal's card with its cost, Approve and Deny at once; nothing is provisioned until you click Approve. If a proposal is already pending, the budget is spent or autoscaling is not configured, it says so beside the button.",
+    "media": "devbox-propose.png",
+    "mediaAlt": "The Devboxes section of a local Hosts page with throwaway data. Below the heading are owner/repo and /path fields and a Propose burst devbox button, with the status Proposed 6c · 64 GB at $0.18/h. Approve it below to provision it. Below, a proposed Burst devbox card (hetzner auction, expires in 29m) shows its cost and caps, Repositories: acme/app, and Approve and Deny buttons."
+  },
+  {
     "id": "email-follow-up-model-override",
     "released": "2026-12-11",
     "title": "Email follow-ups that name a model run on that model",

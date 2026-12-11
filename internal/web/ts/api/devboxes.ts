@@ -6,6 +6,8 @@ import type {
   AddDevboxRepoResponse,
   ApproveDevboxProposalRequest,
   ApproveDevboxProposalResponse,
+  ProposeDevboxRequest,
+  ProposeDevboxResponse,
   VerifyDevboxResponse,
 } from "./types.gen";
 
@@ -27,6 +29,14 @@ export function verifyDevbox(idOrHost: string): Promise<VerifyDevboxResponse> {
     {},
     OPTS,
   );
+}
+
+/**
+ * Quotes a burst devbox now and records it as a pending proposal. Nothing is provisioned until
+ * someone approves the proposal (approveDevboxProposal).
+ */
+export function proposeDevbox(req: ProposeDevboxRequest = {}): Promise<ProposeDevboxResponse> {
+  return fetchJSON<ProposeDevboxResponse, ProposeDevboxRequest>("POST", "/api/devbox/proposals", req, OPTS);
 }
 
 /** Approves a pending burst devbox proposal: the box is recorded and provisions on the server. */
