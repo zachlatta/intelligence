@@ -378,7 +378,7 @@ func (a *app) hostRunInput(acct accounts.Account, host string) http.HandlerFunc 
 			workflowMessage(w, http.StatusNotFound, err.Error())
 			return
 		}
-		if err != nil && strings.Contains(err.Error(), "more than one run") {
+		if errors.Is(err, errAmbiguousRunRef) {
 			workflowMessage(w, http.StatusBadRequest, err.Error())
 			return
 		}

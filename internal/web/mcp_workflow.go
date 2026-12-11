@@ -136,12 +136,15 @@ func (a *app) mcpWorkflowInput(ctx context.Context, acct accounts.Account, token
 	return id, err
 }
 
-// errNoRunMatch is resolveRunRef's error for a reference that names no run of the account.
-var errNoRunMatch = errors.New("no workflow run matching")
+// resolveRunRef's errors: a reference that names no run of the account, or a prefix of several.
+var (
+	errNoRunMatch      = errors.New("no workflow run matching")
+	errAmbiguousRunRef = errors.New("matches more than one run; use a longer prefix")
+)
 
 // resolveRunRef is the id of account's run that ref, a lowercase run id or a prefix of one,
-// names. An exact id wins; a prefix of several runs is refused. A reference to no run wraps
-// errNoRunMatch.
+// names. An exact id wins; a prefix of several runs is refused (wrapping errAmbiguousRunRef). A
+// reference to no run wraps errNoRunMatch.
 func (a *app) resolveRunRef(ctx context.Context, account int64, ref string) (string, error) {
 	rows, err := a.cfg.DB.Query(ctx, `SELECT id::text FROM workflow_runs
 		WHERE account_id = $1 AND id::text LIKE $2 || '%'
@@ -157,7 +160,7 @@ func (a *app) resolveRunRef(ctx context.Context, account int64, ref string) (str
 	case len(ids) == 0:
 		return "", fmt.Errorf("%w %q in this account", errNoRunMatch, ref)
 	case len(ids) > 1 && ids[0] != ref:
-		return "", fmt.Errorf("runId %q matches more than one run; use a longer prefix", ref)
+		return "", fmt.Errorf("runId %q %w", ref, errAmbiguousRunRef)
 	}
 	return ids[0], nil
 }
