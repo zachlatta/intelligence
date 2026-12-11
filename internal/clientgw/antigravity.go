@@ -140,6 +140,11 @@ func routeAgy(env, args []string, cfg Config, tok string) (outEnv, outArgs []str
 	if v, _, _ := flagValue(args, appDataFlags); v != "" {
 		appData = v
 	}
+	if !filepath.IsLocal(appData) || filepath.Base(appData) != appData {
+		// absolute or .. would have agy read the real token file; nested, the placeholder would be
+		// written through the linked parent into the real directory
+		return nil, nil, nil, "agy's app data directory " + appData + " is not one name under its Gemini directory, so the overlay cannot hold its token file"
+	}
 	o = &Overlay{AppData: appData, CA: cfg.GatewayCA, BaseRoots: envValue(env, "SSL_CERT_FILE")}
 	add := map[string]string{}
 	outArgs = args

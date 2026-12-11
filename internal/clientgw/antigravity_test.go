@@ -189,6 +189,12 @@ func TestRouteAgyFallsBack(t *testing.T) {
 		{"other endpoint", []string{"HOME=/h", "CLOUD_CODE_URL=http://127.0.0.1:9/google"}, []string{"agy"}, agyOn, ok, "already set", true},
 		{"endpoint flag", []string{"HOME=/h"}, []string{"agy", "--cloud_code_endpoint", "https://x.example"}, agyOn, ok, "already set", true},
 		{"no HOME", []string{"PATH=/bin"}, []string{"agy"}, agyOn, ok, "HOME", true},
+		// an app data directory outside the overlay's Gemini directory would have agy read the
+		// real token file (absolute, ..) or get the placeholder written through a linked parent
+		// into the real directory (nested)
+		{"absolute app data", []string{"HOME=/h"}, []string{"agy", "--app-data-dir", "/h/.gemini/antigravity-cli"}, agyOn, ok, "app data directory", true},
+		{"parent app data", []string{"HOME=/h"}, []string{"agy", "--app_data_dir=../x"}, agyOn, ok, "app data directory", true},
+		{"nested app data", []string{"HOME=/h"}, []string{"agy", "--app-data-dir", "a/b"}, agyOn, ok, "app data directory", true},
 	}
 	for _, c := range cases {
 		out, args, note, o := RouteWithOverlay(c.env, c.args, c.cfg, testToken, c.probe)
