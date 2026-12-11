@@ -337,3 +337,62 @@ func TestManualFollowUpAPIAndModelPicker(t *testing.T) {
 		t.Fatalf("manual follow-up model_override event = %+v", ev.Rows)
 	}
 }
+
+func TestRetryPreservesModelOverride(t *testing.T) {
+	t.Parallel()
+	h, fake := emailServer(t)
+	sendReport(t, h, multiModelReport())
+	b := openStream(t, h, "host-1")
+	key := keyOf(t, h, "host-1")
+	antigravityEmailWorkflow(t, h)
+	connectGmail(t, h, fake)
+
+	fake.Add(mailMsg("init-1", "thread-1", "christina@example.com", "Question", "Please calculate."))
+	run1 := continuityDecided(t, h, "init-1")["run_id"].(string)
+	succeed(t, b, b.command(), `{"workspaceId":"ws-1","agentId":"ag-antigravity-1"}`)
+	finishEmailRun(t, h, b, key, run1)
+
+	// Follow-up switches to claude/claude-opus-5-5 (medium thinking).
+	fake.Add(mailMsg("follow-1", "thread-1", "christina@example.com", "Re: Question", "Use opus to do it"))
+	run2 := continuityDecided(t, h, "follow-1")["run_id"].(string)
+	cmd2 := b.command()
+	succeed(t, b, cmd2, `{"workspaceId":"ws-2","agentId":"ag-claude-2"}`)
+
+	// Fail run2.
+	if code, msg := move(t, h, key, run2, map[string]string{"move": "fail", "why": "transient failure"}); code != http.StatusOK {
+		t.Fatalf("fail run2: %d %s", code, msg)
+	}
+
+	// Retry run2 and assert the retry keeps claude/claude-opus-5-5 and thinking "medium".
+	rec := call(t, h, http.MethodPost, "/api/workflow-runs/"+run2+"/retry", `{}`, sameOriginFetch)
+	if rec.Code != http.StatusCreated && rec.Code != http.StatusOK {
+		t.Fatalf("POST retry = %d %s", rec.Code, rec.Body)
+	}
+	var retryResp struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &retryResp); err != nil || retryResp.ID == "" {
+		t.Fatalf("retry response = %s", rec.Body)
+	}
+
+	cmd3 := b.command()
+	if cmd3.Kind != hostclient.CreateWorkspaceKind {
+		t.Fatalf("retry command = %s, want create_workspace", cmd3.Kind)
+	}
+	var ws hostclient.CreateWorkspaceArgs
+	if err := json.Unmarshal(cmd3.Args, &ws); err != nil {
+		t.Fatal(err)
+	}
+	if ws.Agent == nil {
+		t.Fatal("retry create_workspace missing agent")
+	}
+	if ws.Agent.Provider != "claude" || ws.Agent.Model != "claude-opus-5-5" || ws.Agent.Thinking != "medium" {
+		t.Fatalf("retry orchestrator = %s/%s (thinking=%q), want claude/claude-opus-5-5 (thinking=\"medium\")",
+			ws.Agent.Provider, ws.Agent.Model, ws.Agent.Thinking)
+	}
+
+	_, cols := sqlPost(t, h, q("SELECT orchestrator_provider, orchestrator_model, orchestrator_thinking FROM workflow_runs WHERE id='"+retryResp.ID+"'"))
+	if len(cols.Rows) != 1 || cols.Rows[0][0] != "claude" || cols.Rows[0][1] != "claude-opus-5-5" || cols.Rows[0][2] != "medium" {
+		t.Fatalf("retry workflow_runs override columns = %+v, want [claude claude-opus-5-5 medium]", cols.Rows)
+	}
+}

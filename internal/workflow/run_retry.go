@@ -121,14 +121,19 @@ func (e *Engine) retryRunLocked(ctx context.Context, tx pgx.Tx, account int64, f
 		}
 	}
 	var failedSummary string
+	var ov OrchestratorOverride
 	if err := tx.QueryRow(ctx, `SELECT coalesce(
 		nullif(r.task_summary, ''),
 		(SELECT p.summary FROM workflow_proposals p WHERE p.started_run_id = r.id ORDER BY p.created_at DESC, p.id DESC LIMIT 1),
 		''
-	) FROM workflow_runs r WHERE r.id = $1`, failed.ID).Scan(&failedSummary); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	), r.orchestrator_provider, r.orchestrator_model, r.orchestrator_thinking
+	FROM workflow_runs r WHERE r.id = $1`, failed.ID).Scan(&failedSummary, &ov.Provider, &ov.Model, &ov.Thinking); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return "", err
 	}
 	retryCtx := withRetryOf(WithInitialSummary(ctx, normalizeProposalSummary(failedSummary)), failed.ID)
+	if !ov.IsZero() {
+		retryCtx = WithOrchestratorOverride(retryCtx, ov)
+	}
 	newID, err := e.startRunWithDepsTx(retryCtx, tx, account, failed.WorkflowID, failed.Input, host, explicitRepo, time.Time{}, nil)
 	if err != nil {
 		return "", err
