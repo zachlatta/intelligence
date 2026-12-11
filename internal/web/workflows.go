@@ -417,6 +417,27 @@ func (a *app) addRunInput(v viewer) http.HandlerFunc {
 	}
 }
 
+// followUpRun: POST /api/workflow-runs/{id}/follow-up {"text", "provider", "model"}.
+func (a *app) followUpRun(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Text     string `json:"text"`
+			Provider string `json:"provider"`
+			Model    string `json:"model"`
+		}
+		if !decodeJSON(w, r, &req) {
+			return
+		}
+		id, err := a.wf.FollowUpRun(r.Context(), v.acct.ID, r.PathValue("id"), req.Text, req.Provider, req.Model)
+		if err != nil {
+			workflowError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		writeJSON(w, map[string]string{"id": id})
+	}
+}
+
 // cancelRun: POST /api/workflow-runs/{id}/cancel {}.
 func (a *app) cancelRun(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -1493,12 +1514,51 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 				return
 			}
 		}
+		var followUpModels []followUpModelOption
+		if (run.Status == workflow.Succeeded || run.Status == workflow.Failed || run.Status == workflow.Canceled) && !run.WorkflowDeleted {
+			if followUpModels, err = readFollowUpModels(ctx, v.pool, run.Host); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
+		modelOverride := ""
+		for _, e := range events {
+			if e.Kind == "model_override" {
+				modelOverride = e.Line()
+			}
+		}
 		slices.Reverse(emails) // oldest first, as a thread reads
 		renderWorkflows(w, "run", map[string]any{"Version": cfg.Version, "Now": cfg.Now(), "Run": run, "Steps": stepViews(run, events, visits, cfg.Now()),
 			"Agents": agents, "Before": before, "Events": events, "Emails": emails, "VoiceMemos": voiceMemos, "ArchiveStatus": archiveStatus, "ArchiveError": archiveError, "Dictation": dictationPath(cfg),
 			"PendingSecrets": pendingSecrets, "Secrets": secrets, "SecretsConfigured": cfg.SecretBox != nil, "AskAhead": askAhead, "AskAheadNote": askAheadNote,
-			"Dependencies": dependencies, "Dependents": dependents, "AskPrefill": askPrefill, "Embed": embedded(w, r)})
+			"Dependencies": dependencies, "Dependents": dependents, "AskPrefill": askPrefill, "FollowUpModels": followUpModels, "ModelOverride": modelOverride, "Embed": embedded(w, r)})
 	}
+}
+
+type followUpModelOption struct {
+	Value string
+	Label string
+}
+
+func readFollowUpModels(ctx context.Context, p *pgxpool.Pool, host string) ([]followUpModelOption, error) {
+	rows, err := p.Query(ctx, `SELECT DISTINCT ON (p.provider, p.id) p.provider, p.id, coalesce(nullif(p.label, ''), p.id)
+		FROM provider_models p
+		WHERE p.host = $1
+		  AND NOT EXISTS (SELECT 1 FROM provider_plan_settings ps WHERE ps.provider = p.provider AND NOT ps.enabled)
+		ORDER BY p.provider, p.id, p.position`, host)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (followUpModelOption, error) {
+		var provider, id, label string
+		if err := row.Scan(&provider, &id, &label); err != nil {
+			return followUpModelOption{}, err
+		}
+		return followUpModelOption{
+			Value: provider + "/" + id,
+			Label: provider + " · " + label + " (" + id + ")",
+		}, nil
+	})
 }
 
 // runSecretView is a run's secret as its page shows it: never its value or ciphertext.
@@ -1638,6 +1698,8 @@ func (e runEvent) Line() string {
 		return "Canceled"
 	case "claim":
 		return "Claimed " + e.Text
+	case "model_override":
+		return "Model override: " + linkRuns(e.Text)
 	case "steer", "steer_unanswered", "email_continuation_requested", "email_continued", "email_cold_start", "retried", "retry_of":
 		return linkRuns(e.Text)
 	case "error", "start_check_retry", "stalled", "continuation", "resume", "interrupted", "login_recovery", "worktree_base_fallback", "secret_stored", "secret_fetched", "secret_deleted", "secret_expired":

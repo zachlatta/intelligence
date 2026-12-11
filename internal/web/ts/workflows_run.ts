@@ -184,6 +184,24 @@ function bind(): void {
     replyAttachments?.setDisabled(true);
     try {
       const text = replyAttachments ? await replyAttachments.prompt(raw) : raw;
+      if (action === "follow-up") {
+        const modelSel = $<HTMLSelectElement>("#follow-up-model");
+        const val = modelSel?.value ?? "";
+        const slash = val.indexOf("/");
+        const body =
+          slash > 0
+            ? { text, provider: val.slice(0, slash), model: val.slice(slash + 1) }
+            : { text };
+        const res = await fetch(`/api/workflow-runs/${run}/follow-up`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        if (!res.ok) throw new Error(await res.text());
+        const data = (await res.json()) as { id: string };
+        location.href = "/workflow-runs/" + data.id;
+        return;
+      }
       const body = approve ? { text, approve: true } : { text };
       await post(`/api/workflow-runs/${run}/${action}`, body);
       reply.value = "";

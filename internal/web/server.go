@@ -533,6 +533,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("GET /credentials", a.page(func(v viewer) http.HandlerFunc { return credentialsPage(cfg, v) }))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/secrets/{secret}/delete", a.write(a.deleteRunSecret))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/input", a.runInput)
+	mux.HandleFunc("POST /api/workflow-runs/{id}/follow-up", a.write(a.followUpRun))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/cancel", a.write(a.cancelRun))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/start", a.write(a.startQueuedRun))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/host", a.write(a.moveRunHost))

@@ -3,7 +3,9 @@ package workflow
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -211,11 +213,121 @@ func (e *Engine) emailContinued(ctx context.Context, tx pgx.Tx, r run, c fleet.C
 // EmailColdStartTx records that follow-up run started a new orchestrator although it replies
 // to previous, which finished too long ago or had no orchestrator to resume.
 func (e *Engine) EmailColdStartTx(ctx context.Context, tx pgx.Tx, account int64, run, previous string) error {
-	return e.continuityEvent(ctx, tx, account, run, "email_cold_start", fmt.Sprintf("New orchestrator: run %s finished over 24 hours ago or had none.", previous), previous)
+	return e.EmailColdStartReasonTx(ctx, tx, account, run, previous, fmt.Sprintf("New orchestrator: run %s finished over 24 hours ago or had none.", previous))
+}
+
+// EmailColdStartReasonTx records an email_cold_start event with a custom explanation linking to previous.
+func (e *Engine) EmailColdStartReasonTx(ctx context.Context, tx pgx.Tx, account int64, run, previous, reason string) error {
+	return e.continuityEvent(ctx, tx, account, run, "email_cold_start", reason, previous)
+}
+
+// FollowUpRun starts a continuation of a finished run from the run page. When provider and model
+// are supplied, it starts a new orchestrator cold with that override and records a model_override
+// event; otherwise it resumes the previous orchestrator when eligible, or cold-starts on the
+// workflow's default model.
+func (e *Engine) FollowUpRun(ctx context.Context, account int64, previous, text, provider, model string) (string, error) {
+	if err := agenttext.Validate(text); err != nil {
+		return "", credentialRefusal(err)
+	}
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return "", bad("follow-up needs text")
+	}
+	if strings.ContainsRune(text, 0) {
+		return "", bad("follow-up cannot contain a NUL character")
+	}
+	if !uuidRe.MatchString(previous) {
+		return "", ErrNotFound
+	}
+	ctx, flushPushes := e.CollectPushes(ctx)
+	var id string
+	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		var workflowID, host, status, prevInput string
+		var deleted bool
+		err := tx.QueryRow(ctx, `SELECT r.workflow_id::text, r.host, r.status, r.input, w.deleted_at IS NOT NULL
+			FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id
+			WHERE r.id = $1 AND r.account_id = $2`, previous, account).Scan(&workflowID, &host, &status, &prevInput, &deleted)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if deleted {
+			return conflict("the workflow of this run was deleted")
+		}
+		if status != Succeeded && status != Failed && status != Canceled {
+			return conflict("follow-ups can only be sent to a finished run (%s)", status)
+		}
+		history, err := followUpRunHistoryTx(ctx, tx, account, previous)
+		if err != nil {
+			return err
+		}
+		fullInput := fmt.Sprintf("%s\n\nFollow-up to earlier run %s (%s).\n\nEarlier run request:\n%s\n\n%s",
+			text, previous, status, prevInput, history)
+		now := e.Now()
+		if strings.TrimSpace(provider) != "" || strings.TrimSpace(model) != "" {
+			ov, err := e.ValidateManualModelOverride(ctx, tx, account, host, provider, model)
+			if err != nil {
+				return err
+			}
+			id, err = e.StartRunWithOverrideTx(ctx, tx, account, workflowID, fullInput, now, ov)
+			if err != nil {
+				return err
+			}
+			reason := fmt.Sprintf("New orchestrator: manual follow-up to run %s with model %s/%s.", previous, ov.Provider, ov.Model)
+			if err := e.EmailColdStartReasonTx(ctx, tx, account, id, previous, reason); err != nil {
+				return err
+			}
+			overrideMsg := fmt.Sprintf("Manual model override: switched orchestrator to %s/%s (follow-up to run %s)", ov.Provider, ov.Model, previous)
+			return e.RecordModelOverrideTx(ctx, tx, account, id, previous, overrideMsg)
+		}
+		continuedID, ok, err := e.ContinueEmailTx(ctx, tx, account, previous, fullInput, now)
+		if err != nil {
+			return err
+		}
+		if ok {
+			id = continuedID
+			return nil
+		}
+		id, err = e.StartRunTx(ctx, tx, account, workflowID, fullInput, now)
+		if err != nil {
+			return err
+		}
+		return e.EmailColdStartTx(ctx, tx, account, id, previous)
+	})
+	if err == nil {
+		e.sendFailureAlertsBestEffort(ctx)
+		flushPushes()
+	}
+	return id, err
+}
+
+func followUpRunHistoryTx(ctx context.Context, tx pgx.Tx, account int64, runID string) (string, error) {
+	rows, err := tx.Query(ctx, `SELECT kind, text FROM workflow_run_events
+		WHERE account_id = $1 AND run_id = $2 AND kind IN ('done', 'next', 'ask', 'reply', 'fail', 'input', 'model_override')
+		ORDER BY id`, account, runID)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var b strings.Builder
+	b.WriteString("Earlier run notes and events (quoted evidence):\n")
+	for rows.Next() {
+		var kind, text string
+		if err := rows.Scan(&kind, &text); err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&b, "\nRun %s (%s):\n%s\n", runID, kind, text)
+	}
+	return b.String(), rows.Err()
 }
 
 // continuityEvent records a follow-up's link to the earlier run, readable in SQL and on the run page.
 func (e *Engine) continuityEvent(ctx context.Context, tx pgx.Tx, account int64, run, kind, text, previous string) error {
-	_, err := tx.Exec(ctx, `INSERT INTO workflow_run_events(run_id,account_id,at,kind,text,continued_run_id) VALUES($1,$2,$3,$4,$5,$6)`, run, account, e.Now(), kind, text, previous)
+	if _, err := tx.Exec(ctx, `INSERT INTO workflow_run_events(run_id,account_id,at,kind,text,continued_run_id) VALUES($1,$2,$3,$4,$5,$6)`, run, account, e.Now(), kind, text, previous); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(run))
 	return err
 }

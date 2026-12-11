@@ -446,6 +446,7 @@
 </nav>
 {{if .Run.CurrentActivity}}<section class="run-activity now" aria-label="Current activity"><span class="now-label">{{if .Run.Live}}Now{{else}}Last{{end}}</span>{{template "activity" .}}</section>{{end}}
 {{if .Run.RetriedTo}}<p class="banner note">Retried as <a href="/workflow-runs/{{.Run.RetriedTo}}">run {{runPrefix .Run.RetriedTo}}</a>.</p>{{end}}
+{{with .ModelOverride}}<div class="banner note" id="model-override-note">{{localMarkdown .}}</div>{{end}}
 {{if eq .Run.Status "waiting_dependency"}}<p class="banner note" id="waiting-dependency-note">Approved and waiting on upstream dependencies. This run does not consume host capacity while waiting and starts automatically once its dependencies are satisfied.{{with .Run.Error}} <span id="start-check-wait">{{localText .}}</span>{{end}}</p>{{end}}
 {{if eq .Run.Status "dependency_blocked"}}<div class="banner" id="dependency-blocked-note" role="alert"><strong>{{or .Run.Error "Blocked on dependency: an upstream dependency failed or was canceled."}}</strong> Choose <b>Start anyway</b> (human-only) to override and start this run, or <b>Cancel run</b>.</div>{{end}}
 {{if eq .Run.Status "queued"}}{{if .Run.ResumeQueued}}<p class="banner note" id="resume-queued-note">{{if eq .Run.Position 1}}Answered — first in queue{{else}}Answered — queued at the front{{end}} ({{.Run.InLine}}): {{localText .Run.QueueReason}}. It resumes ahead of normal queued runs once the host has room; <b>Start now</b> resumes it anyway.</p>{{else}}<p class="banner note">Queued, {{.Run.InLine}}: {{localText .Run.QueueReason}}. It starts by itself once the host has room, immediate-priority runs and answered runs first, then oldest first, though a lighter run that fits may go ahead of a heavier one; <b>Start now</b> starts it anyway.</p>{{end}}{{end}}
@@ -538,6 +539,22 @@
   <div class="card-body">
     <div class="reply-host" data-submit="#send"{{if .Dictation}} data-dictation="{{.Dictation}}"{{end}}><textarea id="additional-input" rows="2" aria-labelledby="additional-input-heading" placeholder="{{if and (eq .Run.Status "running" "stalled") .Run.Orchestrator}}Send a follow-up to the orchestrator.{{else}}Send guidance now; it will be delivered when the orchestrator starts.{{end}}"></textarea>
       <div class="side"><button class="btn primary sm" id="send" data-run-action="input" title="⌘/Ctrl Enter">Send</button>{{if .Dictation}}{{template "dictationbutton"}}{{end}}</div></div>
+    <div id="reply-attachments"></div>
+  </div>
+</section>
+{{else if and (eq .Run.Status "succeeded" "failed" "canceled") (not .Run.WorkflowDeleted)}}
+<section class="card composer-card">
+  <div class="card-head"><h2 id="follow-up-heading">Follow-up</h2><span class="meta grow">continue this run, or start cold on another model</span></div>
+  <div class="card-body">
+    <div class="follow-up-model-row" style="margin-bottom:.5rem;display:flex;align-items:center;gap:.5rem;flex-wrap:wrap">
+      <label for="follow-up-model" class="meta">Model</label>
+      <select id="follow-up-model" aria-label="Follow-up model">
+        <option value="">Default (resume orchestrator)</option>
+        {{range .FollowUpModels}}<option value="{{.Value}}">{{.Label}}</option>{{end}}
+      </select>
+    </div>
+    <div class="reply-host" data-submit="#send"{{if .Dictation}} data-dictation="{{.Dictation}}"{{end}}><textarea id="follow-up-input" rows="2" aria-labelledby="follow-up-heading" placeholder="Send a follow-up to continue this run."></textarea>
+      <div class="side"><button class="btn primary sm" id="send" data-run-action="follow-up" title="⌘/Ctrl Enter">Send</button>{{if .Dictation}}{{template "dictationbutton"}}{{end}}</div></div>
     <div id="reply-attachments"></div>
   </div>
 </section>{{end}}</div>

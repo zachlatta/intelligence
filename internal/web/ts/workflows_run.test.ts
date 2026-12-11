@@ -103,4 +103,58 @@ describe("workflows_run.ts", () => {
       dom = undefined;
     }
   });
+  test("follow-up composer posts chosen provider and model to /follow-up", async () => {
+    origSetInterval = globalThis.setInterval;
+    globalThis.setInterval = (() => 0) as unknown as typeof setInterval;
+
+    dom = installDom({
+      url: "https://intelligence.test/workflow-runs/run-1",
+      html: `<body>
+        <main data-run-id="run-1">
+          <div id="live"></div>
+          <p id="error" hidden></p>
+          <div id="ask">
+            <section class="card composer-card">
+              <div class="card-body">
+                <select id="follow-up-model">
+                  <option value="">Default (resume orchestrator)</option>
+                  <option value="claude/claude-opus-5-5">claude · Opus 5.5 (claude-opus-5-5)</option>
+                </select>
+                <div class="reply-host">
+                  <textarea id="follow-up-input"></textarea>
+                  <div class="side"><button id="send" data-run-action="follow-up">Send</button></div>
+                </div>
+              </div>
+            </section>
+          </div>
+          <div id="steps"></div>
+          <div id="run-secrets"></div>
+        </main>
+      </body>`,
+    });
+
+    const posts: { url: string; body?: string }[] = [];
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      posts.push({ url, body: init?.body ? String(init.body) : undefined });
+      return new Response(JSON.stringify({ id: "run-2" }), { status: 201 });
+    }) as typeof fetch;
+
+    loadTSModule("workflows_run.ts");
+
+    const sel = dom.document.getElementById("follow-up-model") as unknown as HTMLSelectElement;
+    const input = dom.document.getElementById("follow-up-input") as unknown as HTMLTextAreaElement;
+    const send = dom.document.getElementById("send") as unknown as HTMLButtonElement;
+    sel.value = "claude/claude-opus-5-5";
+    input.value = "Try another angle";
+    send.click();
+    await tick();
+    await tick();
+
+    expect(posts).toEqual([
+      {
+        url: "/api/workflow-runs/run-1/follow-up",
+        body: JSON.stringify({ text: "Try another angle", provider: "claude", model: "claude-opus-5-5" }),
+      },
+    ]);
+  });
 });

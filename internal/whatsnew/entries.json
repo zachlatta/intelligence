@@ -1,5 +1,13 @@
 [
   {
+    "id": "email-follow-up-model-override",
+    "released": "2026-12-11",
+    "title": "Email follow-ups that name a model run on that model",
+    "summary": "When an email follow-up names a model in the new message body (such as opus, opus 5.5, sonnet, gpt or gemini, ignoring quoted replies), Intelligence starts the continuation cold on that provider and model with the thread's context instead of resuming the old orchestrator, and records a model_override event on the run page. If the model is unknown, disabled or out of quota, it falls back to resuming and says why. Finished run pages also have a Follow-up box with an optional Model picker (POST /api/workflow-runs/{id}/follow-up) that does the same.",
+    "media": "email-follow-up-model-override.png",
+    "mediaAlt": "A local run page with throwaway data for Quarterly budget breakdown by department (Inbox assistant). A banner and the Activity log show Model override: Matched \"opus\": switched orchestrator to claude/claude-opus-5-5 (follow-up to the earlier run). Below Activity, the Follow-up card shows a Model dropdown set to Default (resume orchestrator), a follow-up text box and a Send button."
+  },
+  {
     "id": "intelligence-sql-and-workflow-input",
     "released": "2026-12-11",
     "title": "Agents read Intelligence with SQL and send runs input from the command line",

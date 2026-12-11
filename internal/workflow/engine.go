@@ -551,22 +551,45 @@ func (r run) vars() Vars {
 const runSelect = `SELECT r.id::text, r.host, r.title, r.task_summary, r.input, r.status, r.repo, r.branch, r.requested_repo, r.account_id, r.step, r.workspace_id,
 	r.project_agent_id, r.orchestrator_id, r.project_command::text, w.name, v.definition, r.start_retry_at, r.start_retries,
 	r.estimated_memory_bytes, r.estimated_memory_source, r.project_selected, r.started_by_hand, r.answer_expected, r.priority, r.workflow_id::text, coalesce(r.continued_run_id::text,''), r.host_chosen,
-	r.park_command::text, r.resume_queued_at, r.resume_prompt, r.resume_event_id, r.host_auto, r.reconnect_wait_due_at, r.runtime
+	r.park_command::text, r.resume_queued_at, r.resume_prompt, r.resume_event_id, r.host_auto, r.reconnect_wait_due_at, r.runtime,
+	r.orchestrator_provider, r.orchestrator_model, r.orchestrator_thinking
 	FROM workflow_runs r JOIN workflow_versions v USING (workflow_id, version) JOIN workflows w ON w.id = r.workflow_id `
 
 func scanRun(row pgx.Row) (run, error) {
 	var r run
 	var def []byte
+	var ovProvider, ovModel, ovThinking string
 	err := row.Scan(&r.ID, &r.Host, &r.Title, &r.TaskSummary, &r.Input, &r.Status, &r.Repo, &r.Branch, &r.RequestedRepo, &r.Account, &r.Step, &r.WorkspaceID,
 		&r.ProjectAgent, &r.Orchestrator, &r.ProjectCommand, &r.Name, &def, &r.StartRetryAt, &r.StartRetries, &r.EstimatedMemory, &r.EstimatedMemorySource, &r.ProjectSelected, &r.StartedByHand, &r.AnswerExpected, &r.Priority, &r.WorkflowID, &r.ContinuedRun, &r.HostChosen,
-		&r.ParkCommand, &r.ResumeQueuedAt, &r.ResumePrompt, &r.ResumeEventID, &r.HostAuto, &r.ReconnectWaitDueAt, &r.Runtime)
+		&r.ParkCommand, &r.ResumeQueuedAt, &r.ResumePrompt, &r.ResumeEventID, &r.HostAuto, &r.ReconnectWaitDueAt, &r.Runtime,
+		&ovProvider, &ovModel, &ovThinking)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrNotFound
 	}
 	if err == nil {
 		err = json.Unmarshal(def, &r.Def)
 	}
+	if err == nil && (ovProvider != "" || ovModel != "") {
+		applyOrchestratorOverride(&r.Def, OrchestratorOverride{Provider: ovProvider, Model: ovModel, Thinking: ovThinking})
+	}
 	return r, err
+}
+
+func applyOrchestratorOverride(d *Definition, ov OrchestratorOverride) {
+	if ov.IsZero() {
+		return
+	}
+	if ov.Provider != "" && ov.Provider != d.Orchestrator.Provider {
+		d.Orchestrator.ServiceTier = ""
+		d.Orchestrator.Thinking = ""
+	}
+	if ov.Provider != "" {
+		d.Orchestrator.Provider = ov.Provider
+	}
+	if ov.Model != "" {
+		d.Orchestrator.Model = ov.Model
+	}
+	d.Orchestrator.Thinking = ov.Thinking
 }
 
 func (e *Engine) event(ctx context.Context, tx pgx.Tx, r run, kind string, step, to *int, text string) error {
@@ -739,6 +762,29 @@ func (e *Engine) StartRunTx(ctx context.Context, tx pgx.Tx, account int64, workf
 	return e.startRunTx(ctx, tx, account, workflowID, input, "", requestedAt)
 }
 
+// StartRunWithOverrideTx starts a run in tx with an explicit orchestrator override persisted on workflow_runs.
+func (e *Engine) StartRunWithOverrideTx(ctx context.Context, tx pgx.Tx, account int64, workflowID, input string, requestedAt time.Time, ov OrchestratorOverride) (string, error) {
+	if !ov.IsZero() {
+		ctx = WithOrchestratorOverride(ctx, ov)
+	}
+	return e.startRunTx(ctx, tx, account, workflowID, input, "", requestedAt)
+}
+
+type orchestratorOverrideKey struct{}
+
+// WithOrchestratorOverride attaches an orchestrator override to ctx for StartRunTx.
+func WithOrchestratorOverride(ctx context.Context, ov OrchestratorOverride) context.Context {
+	if ov.IsZero() {
+		return ctx
+	}
+	return context.WithValue(ctx, orchestratorOverrideKey{}, ov)
+}
+
+func orchestratorOverrideFrom(ctx context.Context) OrchestratorOverride {
+	ov, _ := ctx.Value(orchestratorOverrideKey{}).(OrchestratorOverride)
+	return ov
+}
+
 // startRunTx is StartRunTx on chosen, a host of the account's ("": the workflow's).
 func (e *Engine) startRunTx(ctx context.Context, tx pgx.Tx, account int64, workflowID, input, chosen string, requestedAt time.Time) (string, error) {
 	return e.startRunWithDepsTx(ctx, tx, account, workflowID, input, chosen, "", requestedAt, nil)
@@ -788,6 +834,10 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 			return err
 		}
 		d = d.normalized()
+		ov := orchestratorOverrideFrom(ctx)
+		if !ov.IsZero() {
+			applyOrchestratorOverride(&d, ov)
+		}
 		if err := checkDefinitionRuntime(d.Runtime); err != nil {
 			return bad("%v", err)
 		}
@@ -854,10 +904,10 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 			now := e.Now()
 			if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, task_summary, input, status, queue_reason, created_at, updated_at,
 				repo, requested_repo, project_selected, estimated_memory_bytes, queued_at_creation, requested_at, answer_expected, priority, host_chosen, host_auto,
-				estimated_memory_source, runtime)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '', $9, $9, $10, $11, $12, $13, false, $14, $15, $16, $17, $18, $19, $20) RETURNING id::text`,
+				estimated_memory_source, runtime, orchestrator_provider, orchestrator_model, orchestrator_thinking)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '', $9, $9, $10, $11, $12, $13, false, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23) RETURNING id::text`,
 				account, workflowID, version, host, title, initialSummary, input, WaitingDependency, now, repo, explicitRepo, selected, estimate.Bytes, requestedAt, answerExpected, priority, hostChosen, auto,
-				estimate.Source, runtime).Scan(&id); err != nil {
+				estimate.Source, runtime, ov.Provider, ov.Model, ov.Thinking).Scan(&id); err != nil {
 				return err
 			}
 			if err := insertRunDependenciesTx(ctx, tx, account, id, deps, now); err != nil {
@@ -993,9 +1043,9 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 		}
 		if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, task_summary, input, status, queue_reason, admission_reason, created_at, updated_at,
 			repo, requested_repo, project_selected, estimated_memory_bytes, queued_at_creation, requested_at, answer_expected, priority, host_chosen, host_auto,
-			estimated_memory_source, runtime)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23) RETURNING id::text`, account, workflowID, version, host, title, initialSummary, input,
-			status, why, admitReason, e.Now(), repo, explicitRepo, selected, estimate.Bytes, why != "", requestedAt, answerExpected, priority, hostChosen, auto, estimate.Source, runtime).Scan(&id); err != nil { // now, holding the lock: the queue's order is the order decided
+			estimated_memory_source, runtime, orchestrator_provider, orchestrator_model, orchestrator_thinking)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26) RETURNING id::text`, account, workflowID, version, host, title, initialSummary, input,
+			status, why, admitReason, e.Now(), repo, explicitRepo, selected, estimate.Bytes, why != "", requestedAt, answerExpected, priority, hostChosen, auto, estimate.Source, runtime, ov.Provider, ov.Model, ov.Thinking).Scan(&id); err != nil { // now, holding the lock: the queue's order is the order decided
 			return err
 		}
 		r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", id))

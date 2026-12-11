@@ -525,6 +525,25 @@ func (s *Service) reply(ctx context.Context, tx pgx.Tx, account int64, fromZach 
 		}
 		input += fmt.Sprintf("\n\nIt replies in the thread of an earlier run of this workflow, %s, which is over (%s).\n\n%s\n\n%s", run, status, workflow.EmailReplyRule, history)
 		requested, _ := mail.ParseDate(m.Date)
+		var prevHost string
+		if err := tx.QueryRow(ctx, "SELECT host FROM workflow_runs WHERE id=$1 AND account_id=$2", run, account).Scan(&prevHost); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return d, err
+		}
+		overrideRes, err := s.Engine.ResolveEmailModelOverride(ctx, tx, account, prevHost, wf, m.Text)
+		if err != nil {
+			return d, err
+		}
+		if overrideRes.Found && overrideRes.Applied {
+			cold, err := s.startWithOverride(ctx, tx, account, wf, name, input, "follow_up", m.Date, overrideRes.Override)
+			if err == nil && cold.Run != "" {
+				reason := fmt.Sprintf("New orchestrator: email follow-up to run %s named %q; started cold on %s/%s.", run, overrideRes.Matched, overrideRes.Override.Provider, overrideRes.Override.Model)
+				if err = s.Engine.EmailColdStartReasonTx(ctx, tx, account, cold.Run, run, reason); err == nil {
+					overrideMsg := fmt.Sprintf("Matched %q: switched orchestrator to %s/%s (follow-up to run %s)", overrideRes.Matched, overrideRes.Override.Provider, overrideRes.Override.Model, run)
+					err = s.Engine.RecordModelOverrideTx(ctx, tx, account, cold.Run, run, overrideMsg)
+				}
+			}
+			return cold, err
+		}
 		var continued bool
 		kind, refused, err := s.try(ctx, tx, "follow_up", func(spCtx context.Context, sp pgx.Tx) error {
 			id, ok, err := s.Engine.ContinueEmailTx(spCtx, sp, account, run, input, requested)
@@ -538,12 +557,22 @@ func (s *Service) reply(ctx context.Context, tx pgx.Tx, account int64, fromZach 
 			return d.or(kind, refused, err)
 		}
 		if continued {
+			if overrideRes.Found && d.Run != "" {
+				fallbackMsg := fmt.Sprintf("Matched %q (%s); fell back to resuming orchestrator of run %s", overrideRes.Matched, overrideRes.Reason, run)
+				if err := s.Engine.RecordModelOverrideTx(ctx, tx, account, d.Run, run, fallbackMsg); err != nil {
+					return d, err
+				}
+			}
 			d.Decision = "follow_up"
 			return d, nil
 		}
 		cold, err := s.start(ctx, tx, account, wf, name, input, "follow_up", m.Date)
 		if err == nil && cold.Run != "" {
 			err = s.Engine.EmailColdStartTx(ctx, tx, account, cold.Run, run)
+			if err == nil && overrideRes.Found {
+				fallbackMsg := fmt.Sprintf("Matched %q (%s); fell back to default workflow orchestrator (follow-up to run %s)", overrideRes.Matched, overrideRes.Reason, run)
+				err = s.Engine.RecordModelOverrideTx(ctx, tx, account, cold.Run, run, fallbackMsg)
+			}
 		}
 		return cold, err
 	case workflow.Waiting:
@@ -563,10 +592,14 @@ func (s *Service) reply(ctx context.Context, tx pgx.Tx, account int64, fromZach 
 // start starts a run of workflow wf, recorded as kind; a run the workflow cannot start is
 // recorded as ignored, with why.
 func (s *Service) start(ctx context.Context, tx pgx.Tx, account int64, wf, name, input, kind, date string) (decision, error) {
+	return s.startWithOverride(ctx, tx, account, wf, name, input, kind, date, workflow.OrchestratorOverride{})
+}
+
+func (s *Service) startWithOverride(ctx context.Context, tx pgx.Tx, account int64, wf, name, input, kind, date string, ov workflow.OrchestratorOverride) (decision, error) {
 	d := decision{Workflow: wf}
 	return d.or(s.try(ctx, tx, kind, func(spCtx context.Context, sp pgx.Tx) error {
 		requested, _ := mail.ParseDate(date)
-		id, err := s.Engine.StartRunTx(spCtx, sp, account, wf, input, requested)
+		id, err := s.Engine.StartRunWithOverrideTx(spCtx, sp, account, wf, input, requested, ov)
 		if err != nil {
 			return fmt.Errorf("could not start “%s”: %w", name, err)
 		}
