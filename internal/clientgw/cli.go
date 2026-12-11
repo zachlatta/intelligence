@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,16 +18,19 @@ import (
 
 const usage = `usage: intelligence client <command> [args]
 
-Points this host's interactive Claude Code and Codex (and T3 Code's instances) at the Agent API
-gateway with a client gateway token minted on the account page. Their own logins are never
-changed: off, or with the gateway down, they start on this host's own login.
+Points this host's interactive Claude Code, Codex and Antigravity (agy), and T3 Code's
+instances, at the Agent API gateway with a client gateway token minted on the account page.
+Their own logins are never changed: off, or with the gateway down, they start on this host's own
+login.
 
 commands:
-  install --token-file <path> --gateway https://<gateway>:<port> [--providers claude,codex]
+  install --token-file <path> --gateway https://<gateway>:<port> [--gateway-ca <cert>]
+          [--providers claude,codex,antigravity] [--proxy <host>:<port>]
                        install a client gateway token (0600; a replaced one is kept as .prev)
-  exec -- <claude|codex> [args...]
+                       and, for agy, the gateway CA's certificate
+  exec -- <claude|codex|agy> [args...]
                        run the CLI through the gateway (or on its own login, saying why)
-  shim [--dir <dir>]   write claude-via-intelligence and codex-via-intelligence for T3 Code
+  shim [--dir <dir>]   write claude-, codex- and agy-via-intelligence (and named/agy) for T3 Code
   off                  send every client back to this host's own login (the rollback)
   on                   route clients through the gateway again
   status               the setup, the token's fingerprint and whether the gateway answers`
@@ -66,9 +70,9 @@ func CLI(_ context.Context, args []string, getenv func(string) string, stdout, s
 			return 1
 		}
 		if cfg.Off {
-			fmt.Fprintln(stdout, "client gateway off: new Claude Code and Codex sessions start on this host's own login")
+			fmt.Fprintln(stdout, "client gateway off: new Claude Code, Codex and agy sessions start on this host's own login")
 		} else {
-			fmt.Fprintln(stdout, "client gateway on: new Claude Code and Codex sessions go through the gateway")
+			fmt.Fprintln(stdout, "client gateway on: new Claude Code, Codex and agy sessions go through the gateway")
 		}
 		return 0
 	case "status":
@@ -84,12 +88,14 @@ func cliInstall(args []string, home string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	tokenFile := fs.String("token-file", "", "a file holding the igt_ client gateway token (never pass the token itself)")
 	gateway := fs.String("gateway", "", "the gateway's HTTP port, https://<gateway>:<port>")
-	providers := fs.String("providers", "claude,codex", "the CLIs to route, comma-separated (the token must allow each)")
+	providers := fs.String("providers", strings.Join(Providers, ","), "the providers to route, comma-separated: claude, codex, antigravity (agy) (the token must allow each)")
+	caFile := fs.String("gateway-ca", "", "the gateway CA's certificate (PEM, no key), which agy needs; kept from an earlier install when unset")
+	proxy := fs.String("proxy", "", "the gateway's CONNECT port, <host>:<port> (default the gateway's host, port 3128)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if *tokenFile == "" || *gateway == "" || fs.NArg() != 0 {
-		fmt.Fprintln(stderr, "usage: intelligence client install --token-file <path> --gateway https://<gateway>:<port> [--providers claude,codex]")
+		fmt.Fprintln(stderr, "usage: intelligence client install --token-file <path> --gateway https://<gateway>:<port> [--gateway-ca <cert>] [--providers claude,codex,antigravity] [--proxy <host>:<port>]")
 		return 2
 	}
 	gw, err := ParseGatewayURL(*gateway)
@@ -103,8 +109,11 @@ func cliInstall(args []string, home string, stdout, stderr io.Writer) int {
 		if p == "" {
 			continue
 		}
+		if p == "agy" {
+			p = "antigravity"
+		}
 		if !slices.Contains(Providers, p) {
-			fmt.Fprintf(stderr, "client install: provider %q: want claude or codex\n", p)
+			fmt.Fprintf(stderr, "client install: provider %q: want claude, codex or antigravity\n", p)
 			return 2
 		}
 		if !slices.Contains(ps, p) {
@@ -115,9 +124,34 @@ func cliInstall(args []string, home string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "client install: --providers names none")
 		return 2
 	}
+	if *proxy != "" {
+		if h, port, err := net.SplitHostPort(*proxy); err != nil || h == "" || port == "" {
+			fmt.Fprintf(stderr, "client install: --proxy %q: want <host>:<port>\n", *proxy)
+			return 2
+		}
+	}
+	caSubject := ""
+	if *caFile != "" {
+		// checked before anything is written, so a refused CA leaves the setup as it was
+		data, err := os.ReadFile(*caFile)
+		if err == nil {
+			_, err = checkCA(data)
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "client install: --gateway-ca: %v\n", err)
+			return 2
+		}
+	}
 	if err := InstallToken(*tokenFile, TokenPath(home)); err != nil {
 		fmt.Fprintf(stderr, "client install: %v\n", err)
 		return 1
+	}
+	if *caFile != "" {
+		var err error
+		if caSubject, err = InstallCA(*caFile, CAPath(home)); err != nil {
+			fmt.Fprintf(stderr, "client install: --gateway-ca: %v\n", err)
+			return 1
+		}
 	}
 	cfg, err := ReadConfig(ConfigPath(home))
 	if err != nil {
@@ -125,6 +159,12 @@ func cliInstall(args []string, home string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	cfg.GatewayURL, cfg.Providers, cfg.UpdatedAt = gw, ps, time.Now().UTC()
+	if caSubject != "" {
+		cfg.GatewayCA = CAPath(home)
+	}
+	if *proxy != "" {
+		cfg.Proxy = *proxy
+	}
 	if err := WriteConfig(ConfigPath(home), cfg); err != nil {
 		fmt.Fprintf(stderr, "client install: %v\n", err)
 		return 1
@@ -136,6 +176,11 @@ func cliInstall(args []string, home string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "installed client gateway token %s for %s via %s; the client gateway is %s\n",
 		Fingerprint(tok), strings.Join(ps, ", "), gw, state)
+	if caSubject != "" {
+		fmt.Fprintf(stdout, "installed gateway CA %q for agy\n", caSubject)
+	} else if slices.Contains(ps, "antigravity") && cfg.GatewayCA == "" {
+		fmt.Fprintln(stdout, "agy stays on this host's own login until a gateway CA is installed (--gateway-ca)")
+	}
 	return 0
 }
 
@@ -144,7 +189,7 @@ func cliExec(args []string, home string, stderr io.Writer, probe func(string) er
 		args = args[1:]
 	}
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: intelligence client exec -- <claude|codex> [args...]")
+		fmt.Fprintln(stderr, "usage: intelligence client exec -- <claude|codex|agy> [args...]")
 		return 2
 	}
 	path, err := exec.LookPath(args[0])
@@ -164,7 +209,17 @@ func cliExec(args []string, home string, stderr io.Writer, probe func(string) er
 			fmt.Fprintf(stderr, "client exec: %v\n", err)
 		}
 	}
-	env, args, note := Route(os.Environ(), args, cfg, tok, probe)
+	env, routed, note, o := RouteWithOverlay(os.Environ(), args, cfg, tok, probe)
+	if o != nil {
+		if err := BuildOverlay(o, tok, time.Now()); err != nil {
+			// what the switch off gives: the host's own login, the gateway's endpoint removed
+			off := cfg
+			off.Off = true
+			env, routed, _, _ = RouteWithOverlay(os.Environ(), args, off, tok, probe)
+			note = fmt.Sprintf("agy's overlay: %v: starting %s on this host's own login", err, filepath.Base(args[0]))
+		}
+	}
+	args = routed
 	if note != "" {
 		fmt.Fprintf(stderr, "client exec: %s\n", note)
 	}
@@ -189,7 +244,7 @@ func cliShim(args []string, home string, getenv func(string) string, stdout, std
 		return 1
 	}
 	clis := map[string]string{}
-	for _, name := range Providers {
+	for _, name := range CLIs {
 		p, err := lookPathOutside(name, getenv("PATH"), *dir)
 		if err != nil {
 			fmt.Fprintf(stderr, "client shim: %s not found on PATH; skipped\n", name)
@@ -198,7 +253,7 @@ func cliShim(args []string, home string, getenv func(string) string, stdout, std
 		clis[name] = p
 	}
 	if len(clis) == 0 {
-		fmt.Fprintln(stderr, "client shim: neither claude nor codex is on PATH")
+		fmt.Fprintln(stderr, "client shim: none of claude, codex and agy is on PATH")
 		return 1
 	}
 	paths, err := WriteShims(*dir, self, clis)
@@ -233,7 +288,7 @@ func cliStatus(home string, stdout io.Writer, probe func(string) error) int {
 		return 1
 	}
 	if cfg.GatewayURL == "" {
-		fmt.Fprintln(stdout, "client gateway: not set up (Claude Code and Codex use this host's own login)")
+		fmt.Fprintln(stdout, "client gateway: not set up (Claude Code, Codex and agy use this host's own login)")
 		return 0
 	}
 	state := "on"
@@ -241,6 +296,18 @@ func cliStatus(home string, stdout io.Writer, probe func(string) error) int {
 		state = "off (clients use this host's own login)"
 	}
 	fmt.Fprintf(stdout, "client gateway: %s\ngateway: %s\nproviders: %s\n", state, cfg.GatewayURL, strings.Join(cfg.Providers, ", "))
+	switch data, err := os.ReadFile(cfg.GatewayCA); {
+	case cfg.GatewayCA == "":
+		fmt.Fprintln(stdout, "gateway CA: none (agy uses this host's own login)")
+	case err != nil:
+		fmt.Fprintf(stdout, "gateway CA: %v\n", err)
+	default:
+		if subject, err := checkCA(data); err != nil {
+			fmt.Fprintf(stdout, "gateway CA: %s: %v\n", cfg.GatewayCA, err)
+		} else {
+			fmt.Fprintf(stdout, "gateway CA: %s (%s)\n", cfg.GatewayCA, subject)
+		}
+	}
 	for _, p := range []string{TokenPath(home), TokenPath(home) + ".prev"} {
 		tok, err := ReadToken(p)
 		switch {

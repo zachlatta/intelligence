@@ -193,7 +193,7 @@ func TestRouteFallsBackToTheLocalLogin(t *testing.T) {
 		{"gateway down", base, []string{"claude"}, on, testToken, down, "does not answer"},
 		{"leased login", append([]string{"INTELLIGENCE_CREDENTIALS_DIR=/run/x"}, base...), []string{"claude"}, on, testToken, ok, "broker login"},
 		{"already routed", append([]string{"ANTHROPIC_BASE_URL=http://127.0.0.1:13128/anthropic"}, base...), []string{"claude"}, on, testToken, ok, "already"},
-		{"other cli", base, []string{"agy", "acp"}, on, testToken, ok, ""},
+		{"other cli", base, []string{"opencode", "acp"}, on, testToken, ok, ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -265,7 +265,7 @@ func TestInstallRotateAndSwitch(t *testing.T) {
 		t.Fatalf("ReadToken = %v", err)
 	}
 	cfg, err := ReadConfig(ConfigPath(home))
-	if err != nil || cfg.GatewayURL != "https://gw.example:8443" || !slices.Equal(cfg.Providers, []string{"claude", "codex"}) || cfg.Off {
+	if err != nil || cfg.GatewayURL != "https://gw.example:8443" || !slices.Equal(cfg.Providers, []string{"claude", "codex", "antigravity"}) || cfg.Off {
 		t.Fatalf("config = %+v %v", cfg, err)
 	}
 

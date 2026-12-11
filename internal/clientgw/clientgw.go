@@ -36,15 +36,34 @@ const TokenEnv = "INTELLIGENCE_CLIENT_GATEWAY_TOKEN"
 // says: a per-shell or per-process rollback.
 const EnvSwitch = "INTELLIGENCE_CLIENT_GATEWAY"
 
-// Providers are the CLIs exec routes, by binary name.
-var Providers = []string{"claude", "codex"}
+// Providers are the providers exec routes, as client gateway tokens name them.
+var Providers = []string{"claude", "codex", "antigravity"}
+
+// providerOf is the provider a CLI binary uses, "" for one exec does not route.
+func providerOf(binary string) string {
+	switch binary {
+	case "claude", "codex":
+		return binary
+	case "agy", "antigravity":
+		return "antigravity"
+	}
+	return ""
+}
+
+// CLIs are the binaries `intelligence client shim` writes shims for.
+var CLIs = []string{"claude", "codex", "agy"}
 
 // Config is the host's client gateway setup (ConfigPath). It holds no secret.
 type Config struct {
 	// GatewayURL is the gateway's HTTP port, https://<gateway>:<port>.
 	GatewayURL string `json:"gateway_url"`
-	// Providers are the CLIs to route; the token must allow each.
+	// Providers are the providers to route (claude, codex, antigravity); the token must allow
+	// each.
 	Providers []string `json:"providers"`
+	// GatewayCA is the gateway CA certificate's path (CAPath), which agy needs; "" none.
+	GatewayCA string `json:"gateway_ca,omitempty"`
+	// Proxy is the gateway's CONNECT port, host:port; "" is the gateway's host, port 3128.
+	Proxy string `json:"proxy,omitempty"`
 	// Off sends every client back to the host's own login.
 	Off bool `json:"off"`
 	// UpdatedAt is when install, on or off last wrote it.
@@ -197,41 +216,65 @@ func envValue(env []string, key string) string {
 	return ""
 }
 
-// Route is env and args for the client CLI args[0] pointed at the gateway with tok. Claude Code
-// gets ANTHROPIC_BASE_URL (the gateway's /anthropic route) and ANTHROPIC_AUTH_TOKEN; Codex gets
-// the gateway's /openai route as a custom model provider whose env_key (TokenEnv) holds the token.
-// Every other credential variable (sandbox.OverrideEnv) is dropped so none overrides the token.
+// Route is env and args for the client CLI args[0] pointed at the gateway with tok, as
+// RouteWithOverlay, for a CLI that needs no overlay (claude, codex).
+func Route(env, args []string, cfg Config, tok string, probe func(gatewayURL string) error) (outEnv, outArgs []string, note string) {
+	outEnv, outArgs, note, _ = RouteWithOverlay(env, args, cfg, tok, probe)
+	return outEnv, outArgs, note
+}
+
+// presets are the endpoint variables a client may already carry, by provider, and the gateway
+// route each must name to be the gateway's own.
+var presets = map[string]struct{ key, route string }{
+	"claude":      {"ANTHROPIC_BASE_URL", "/anthropic"},
+	"antigravity": {"CLOUD_CODE_URL", "/google"},
+}
+
+// RouteWithOverlay is env and args for the client CLI args[0] pointed at the gateway with tok,
+// and, for agy, the overlay to build (BuildOverlay) before it starts. Claude Code gets
+// ANTHROPIC_BASE_URL (the gateway's /anthropic route) and ANTHROPIC_AUTH_TOKEN; Codex gets the
+// gateway's /openai route as a custom model provider whose env_key (TokenEnv) holds the token; agy
+// gets CLOUD_CODE_URL (the /google route), the CONNECT proxy and the gateway CA, and an overlay of
+// its directory whose token file is a placeholder holding the token (routeAgy). Every other
+// credential variable (sandbox.OverrideEnv) is dropped so none overrides the token.
 //
-// ANTHROPIC_BASE_URL already set to the gateway's own /anthropic route (T3 Code's instance
-// environment sets it so T3 Code knows the instance's endpoint) is routed like an unset one. Set
-// to anything else (a Paseo run agent's relay, another endpoint), claude is started unchanged.
+// An endpoint variable already set to the gateway's own route (ANTHROPIC_BASE_URL or
+// CLOUD_CODE_URL, as a T3 Code instance's environment may set it) is routed like an unset one. Set
+// to anything else (a Paseo run agent's relay, another endpoint), or agy given
+// --cloud_code_endpoint, the CLI is started unchanged.
 //
 // Otherwise the client starts on the host's own login, with a note saying why (no note for a CLI
 // Route does not know): the switch off (cfg.Off or EnvSwitch=off), no setup or token, a provider
-// the setup does not allow, an agent bound to a leased broker login, or a gateway probe that does
-// not pass. Only the gateway's own ANTHROPIC_BASE_URL is then removed, since Claude Code would
-// send the host's own login there and be refused, with an igt_ ANTHROPIC_AUTH_TOKEN beside it.
-func Route(env, args []string, cfg Config, tok string, probe func(gatewayURL string) error) (outEnv, outArgs []string, note string) {
+// the setup does not allow, an agent bound to a leased broker login, a gateway probe that does
+// not pass, or for agy no gateway CA or no HOME. Only the gateway's own endpoint variable is then
+// removed, since the CLI would send the host's own login there and be refused, with an igt_
+// ANTHROPIC_AUTH_TOKEN beside it.
+func RouteWithOverlay(env, args []string, cfg Config, tok string, probe func(gatewayURL string) error) (outEnv, outArgs []string, note string, o *Overlay) {
 	if len(args) == 0 {
-		return env, args, ""
+		return env, args, "", nil
 	}
 	name := filepath.Base(args[0])
-	if !slices.Contains(Providers, name) {
-		return env, args, ""
+	prov := providerOf(name)
+	if prov == "" {
+		return env, args, "", nil
 	}
-	preset := envValue(env, "ANTHROPIC_BASE_URL")
-	gatewayBase := name == "claude" && preset != "" && cfg.GatewayURL != "" && sameURL(preset, cfg.GatewayURL+"/anthropic")
-	local := func(why string) ([]string, []string, string) {
+	ps, hasPreset := presets[prov]
+	preset := ""
+	if hasPreset {
+		preset = envValue(env, ps.key)
+	}
+	gatewayPreset := preset != "" && cfg.GatewayURL != "" && sameURL(preset, cfg.GatewayURL+ps.route)
+	local := func(why string) ([]string, []string, string, *Overlay) {
 		why += ": starting " + name + " on this host's own login"
-		if !gatewayBase {
-			return env, args, why
+		if !gatewayPreset {
+			return env, args, why, nil
 		}
-		out := without(env, "ANTHROPIC_BASE_URL")
+		out := without(env, ps.key)
 		if strings.HasPrefix(envValue(out, "ANTHROPIC_AUTH_TOKEN"), "igt_") {
 			// a gateway token meant for the gateway never goes to Anthropic
 			out = without(out, "ANTHROPIC_AUTH_TOKEN")
 		}
-		return out, args, why + " (the gateway's ANTHROPIC_BASE_URL removed)"
+		return out, args, why + " (the gateway's " + ps.key + " removed)", nil
 	}
 	switch {
 	case cfg.Off || strings.EqualFold(envValue(env, EnvSwitch), "off"):
@@ -240,27 +283,39 @@ func Route(env, args []string, cfg Config, tok string, probe func(gatewayURL str
 		return local("the client gateway is not set up (`intelligence client install`)")
 	case tok == "":
 		return local("no client gateway token is installed")
-	case !slices.Contains(cfg.Providers, name):
-		return local("the client gateway setup does not allow " + name)
+	case !slices.Contains(cfg.Providers, prov):
+		return local("the client gateway setup does not allow " + prov)
 	case envValue(env, "INTELLIGENCE_CREDENTIALS_DIR") != "":
 		return local("this agent is bound to a leased broker login")
-	case name == "claude" && preset != "" && !gatewayBase:
-		return env, args, "ANTHROPIC_BASE_URL is already set (a gateway relay or another endpoint): starting claude unchanged"
+	case preset != "" && !gatewayPreset:
+		return env, args, ps.key + " is already set (a gateway relay or another endpoint): starting " + name + " unchanged", nil
+	case prov == "antigravity" && hasFlag(args, "--cloud_code_endpoint", "--cloud-code-endpoint"):
+		return env, args, "agy was given --cloud_code_endpoint (its own endpoint) and is already set: starting " + name + " unchanged", nil
 	}
 	if err := probe(cfg.GatewayURL); err != nil {
 		return local(fmt.Sprintf("the gateway does not answer (%v)", err))
 	}
-	if name == "codex" {
+	switch prov {
+	case "codex":
 		// OPENAI_BASE_URL steers only Codex's built-in provider; dropped so nothing suggests
 		// another endpoint
-		env := sandbox.GatewayEnv(without(env, "OPENAI_BASE_URL"), map[string]string{TokenEnv: tok})
-		return env, sandbox.CodexGatewayArgs(args, cfg.GatewayURL+"/openai/backend-api/codex", TokenEnv), ""
+		env := gatewayEnv(without(env, "OPENAI_BASE_URL"), map[string]string{TokenEnv: tok})
+		return env, sandbox.CodexGatewayArgs(args, cfg.GatewayURL+"/openai/backend-api/codex", TokenEnv), "", nil
+	case "antigravity":
+		outEnv, outArgs, o, why := routeAgy(env, args, cfg, tok)
+		if why != "" {
+			return local(why)
+		}
+		return outEnv, outArgs, "", o
 	}
-	return sandbox.GatewayEnv(env, map[string]string{
+	return gatewayEnv(env, map[string]string{
 		"ANTHROPIC_BASE_URL":   cfg.GatewayURL + "/anthropic",
 		"ANTHROPIC_AUTH_TOKEN": tok,
-	}), args, ""
+	}), args, "", nil
 }
+
+// gatewayEnv is env with add laid over it and every other credential variable dropped.
+func gatewayEnv(env []string, add map[string]string) []string { return sandbox.GatewayEnv(env, add) }
 
 // without is env less key.
 func without(env []string, key string) []string {
@@ -331,6 +386,14 @@ func WriteShims(dir, intelligence string, clis map[string]string) ([]string, err
 			return nil, err
 		}
 		paths = append(paths, p)
+		if name == "agy" {
+			// T3 Code takes an Antigravity binary only when it is named agy (or antigravity)
+			named := filepath.Join(dir, "named", "agy")
+			if err := writeFileAtomic(named, []byte(body), 0o755); err != nil {
+				return nil, err
+			}
+			paths = append(paths, named)
+		}
 	}
 	return paths, nil
 }

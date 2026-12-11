@@ -65,8 +65,8 @@ One binary, with these commands:
   the gateway relay (`HOST_GATEWAY_URL`, Configuration), and runs the provider CLI on the host. `intelligence sandbox
   cleanup` removes the sandbox containers (label `intelligence.sandbox`) and state
   (`~/.intelligence/sandboxes`) old sessions left; the host client runs it at every start.
-- `intelligence client install|exec|shim|on|off|status`: points the host's interactive Claude Code
-  and Codex, and T3 Code's instances, at the gateway with a client gateway token, without touching
+- `intelligence client install|exec|shim|on|off|status`: points the host's interactive Claude Code,
+  Codex and Antigravity (`agy`), and T3 Code's instances, at the gateway with a client gateway token, without touching
   their own logins (Direct clients through the gateway, below). It needs no host key.
 - `intelligence secret`: what agents on a workflow run's host run to fetch a secret Zach
   stored for the run (Temporary secrets, below). It reaches the server with the host's key.
@@ -858,56 +858,98 @@ each CLI behaves behind it.
      `env_key` naming the variable that holds the `igt_` token.
   3. **Settings -> Providers -> Usage providers -> Add hub**: URL `https://<gateway>:8443`, management
      key the gateway's `INTELLIGENCE_GATEWAY_HUB_MANAGEMENT_KEY`.
+  4. Antigravity instance (a token that allows `antigravity`, and `intelligence client` with the
+     gateway CA): binary path `named/agy` in the shims' directory, since T3 Code takes an
+     Antigravity binary only when it is called `agy` or `antigravity`; no environment. T3 Code
+     runs it as `agy acp --gemini-dir <its profile> --app-data-dir antigravity-acp` and keeps its
+     own Google sign-in in that profile, so the instance still needs one sign-in in T3 Code (it
+     only satisfies T3 Code; turns use the broker's logins). The hub lists only Claude and Codex
+     logins, so no hub limits show on it; T3 Code's own quota check (`agy usage --json`, run with
+     a private `HOME`) is not routed and shows that sign-in's own quota.
 
   `TestHubEndToEndAsT3Code` runs T3 Code's exact sequence (auth-files, the usage and credit calls,
   consume and reset-quota) beside Claude and Codex turns on one gateway origin.
 - **Direct clients through the gateway (`intelligence client`, `internal/clientgw`).** The host
-  side of a client gateway token, for Claude Code, Codex and T3 Code run by hand on a host. It
-  never changes a client's own login (`~/.claude`, `~/.codex`, a keychain): it changes only the
-  env and arguments of the process it starts, so the host's own login stays ready as the fallback.
+  side of a client gateway token, for Claude Code, Codex, Antigravity (`agy`) and T3 Code run by
+  hand on a host. It never changes a client's own login (`~/.claude`, `~/.codex`, agy's
+  `antigravity-oauth-token`, a keychain): it changes only the env and arguments of the process it
+  starts (and, for agy, a private overlay of agy's directory), so the host's own login stays ready
+  as the fallback.
   - `intelligence client install --token-file <path> --gateway https://<gateway>:<port>
-    [--providers claude,codex]` copies the `igt_` token from a file (never an argument) to
-    `~/.config/intelligence/client-gateway.token` (0600; a token anyone else can read is refused),
-    keeps the one it replaces as `client-gateway.token.prev`, and writes the gateway and providers
-    to `client-gateway.json` (no secret). It prints only the token's fingerprint (the first 12 hex
-    digits of its SHA-256).
-  - `intelligence client exec -- <claude|codex> [args]` runs the CLI in place of itself. Claude Code
-    gets `ANTHROPIC_BASE_URL=<gateway>/anthropic` and `ANTHROPIC_AUTH_TOKEN=<token>`; Codex gets
-    `-c model_providers.intelligence={…base_url="<gateway>/openai/backend-api/codex",
-    wire_api="responses",env_key="INTELLIGENCE_CLIENT_GATEWAY_TOKEN"}` and
-    `-c model_provider="intelligence"` ahead of its own arguments, with the token in that variable.
-    Every other credential variable (and, for Codex, `OPENAI_BASE_URL`) is dropped. An
-    `ANTHROPIC_BASE_URL` already set to the gateway's own `/anthropic` route (a T3 Code instance's
-    environment) is routed the same; set to anything else (a run agent on the gateway relay),
-    claude starts unchanged. It starts the CLI on the host's own login, and says why on stderr,
-    when the switch is off, nothing is installed, the setup does not name the provider, the token
-    file is unreadable or loose, the agent is bound to a leased broker login, or the gateway's
-    `/healthz` does not answer 200 within 3 seconds. If the setup names a gateway, it then also
-    removes an `ANTHROPIC_BASE_URL` set to that gateway's `/anthropic` (and an `igt_`
-    `ANTHROPIC_AUTH_TOKEN` beside it), which would send the host's login to the gateway and be
-    refused. With nothing installed it cannot tell the gateway's URL from another, so it leaves
-    the URL as it is.
-    `INTELLIGENCE_CLIENT_GATEWAY=off` in its env does the same for one shell or process. Other CLIs
-    pass through untouched. The token is in the CLI's env, so the processes it starts inherit it,
-    as a run agent's do.
-  - `intelligence client shim [--dir <dir>]` writes `claude-via-intelligence` and
-    `codex-via-intelligence` (default `~/.local/share/intelligence/client-shims/`): two-line `sh`
-    scripts that run `intelligence client exec -- <absolute path of the CLI>`, for clients that take
-    a binary path but no arguments. In T3 Code, add a Claude instance and a Codex instance whose
-    binary path is the shim (the Claude one with the gateway's `ANTHROPIC_BASE_URL` in its
-    environment, T3 Code hub above), beside the instances on the host's own login, so either is one
-    pick away. A later `-c model_provider=…` from the caller overrides the shim's for Codex.
+    [--gateway-ca <cert>] [--providers claude,codex,antigravity] [--proxy <host>:<port>]` copies
+    the `igt_` token from a file (never an argument) to `~/.config/intelligence/client-gateway.token`
+    (0600; a token anyone else can read is refused), keeps the one it replaces as
+    `client-gateway.token.prev`, and writes the gateway, providers (default all three; `agy` is
+    taken for `antigravity`) and CONNECT port (default the gateway's host, port 3128) to
+    `client-gateway.json` (no secret). `--gateway-ca` copies the gateway CA's certificate (the
+    public `INTELLIGENCE_GATEWAY_CA` certificate, never the file with its key: a PEM with any block
+    but `CERTIFICATE`, or a certificate that is not a CA, is refused) to
+    `client-gateway-ca.crt`; agy is routed only with it. It prints only the token's fingerprint
+    (the first 12 hex digits of its SHA-256) and the CA's subject. The gateway URL may be quoted, as
+    an env file holds it.
+  - `intelligence client exec -- <claude|codex|agy> [args]` runs the CLI in place of itself.
+    - Claude Code gets `ANTHROPIC_BASE_URL=<gateway>/anthropic` and
+      `ANTHROPIC_AUTH_TOKEN=<token>`.
+    - Codex gets `-c model_providers.intelligence={…base_url="<gateway>/openai/backend-api/codex",
+      wire_api="responses",env_key="INTELLIGENCE_CLIENT_GATEWAY_TOKEN"}` and
+      `-c model_provider="intelligence"` ahead of its own arguments, with the token in that
+      variable, and loses `OPENAI_BASE_URL`.
+    - agy (or `antigravity`) gets what a run's agy gets (Antigravity, above):
+      `CLOUD_CODE_URL=<gateway>/google`; `HTTPS_PROXY` (and `https_proxy`) the CONNECT port with
+      the token as the password, `NO_PROXY` the gateway's host and loopback only, so the hosts agy
+      reaches outside the Cloud Code route are intercepted; `AGY_CA_CERT` the gateway CA and
+      `SSL_CERT_FILE` a bundle of the existing `SSL_CERT_FILE` (else the system's) plus that CA;
+      and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` and `AGY_ACP_FORCE_FILE_STORAGE=1`, so it reads its
+      credential from a file, never a keychain. It runs against an overlay in
+      `~/.local/share/intelligence/client-agy/<hash of the source>/`: of the `--gemini-dir` it was
+      given (T3 Code's profile; the flag and `GEMINI_HOME` are pointed at the overlay), else of
+      `GEMINI_HOME`, else of `$HOME` (`HOME` pointed at it). Every entry of the source is
+      symlinked in except the app data directory's `antigravity-oauth-token` (`antigravity-cli`,
+      or `--app-data-dir`), which is a placeholder holding the token (no refresh token, an expiry
+      30 days ahead; the real file's `auth_method` and email kept, never its tokens), rewritten at
+      each start. agy evicts a credential a server rejects: through the overlay, a revoked token
+      removes only the placeholder, and the host's own login is never sent to the gateway. New
+      files agy writes at the top of the overlay stay there.
+    - Every other credential variable is dropped.
+    - An endpoint variable already set to the gateway's own route (`ANTHROPIC_BASE_URL` to its
+      `/anthropic`, `CLOUD_CODE_URL` to its `/google`; a T3 Code instance's environment) is routed
+      the same; set to anything else (a run agent on the gateway relay), or agy given
+      `--cloud_code_endpoint`, the CLI starts unchanged.
+    - It starts the CLI on the host's own login, and says why on stderr, when the switch is off,
+      nothing is installed, the setup does not name the provider, the token file is unreadable or
+      loose, the agent is bound to a leased broker login, the gateway's `/healthz` does not answer
+      200 within 3 seconds, or, for agy, no gateway CA is installed, `HOME` is not absolute or the
+      overlay cannot be made. If the setup names a gateway, it then also removes an
+      `ANTHROPIC_BASE_URL` or `CLOUD_CODE_URL` set to that gateway's route (and an `igt_`
+      `ANTHROPIC_AUTH_TOKEN` beside it), which would send the host's login to the gateway and be
+      refused. With nothing installed it cannot tell the gateway's URL from another, so it leaves
+      the URL as it is.
+    - `INTELLIGENCE_CLIENT_GATEWAY=off` in its env does the same for one shell or process. Other
+      CLIs pass through untouched. The token is in the CLI's env, so the processes it starts
+      inherit it, as a run agent's do.
+  - `intelligence client shim [--dir <dir>]` writes `claude-via-intelligence`,
+    `codex-via-intelligence`, `agy-via-intelligence` and `named/agy` (the agy shim again, under the
+    only name T3 Code takes for Antigravity) in `~/.local/share/intelligence/client-shims/` by
+    default: two-line `sh` scripts that run `intelligence client exec -- <absolute path of the
+    CLI>`, for clients that take a binary path but no arguments. In T3 Code, add Claude, Codex and
+    Antigravity instances whose binary path is the shim (the Claude one with the gateway's
+    `ANTHROPIC_BASE_URL` in its environment, T3 Code hub above), beside the instances on the host's
+    own login, so either is one pick away. A later `-c model_provider=…` from the caller overrides
+    the shim's for Codex.
   - `intelligence client off` sends every new session back to the host's own login at once (the
     rollback); `on` routes them through the gateway again; `status` shows the switch, the gateway,
-    the installed and previous tokens' fingerprints and whether the gateway answers. A session
-    already running keeps the env it started with: after `off`, start it again to move it.
+    the providers, the gateway CA, the installed and previous tokens' fingerprints and whether the
+    gateway answers. A session already running keeps the env it started with: after `off`, start
+    it again to move it.
   - **Rotation.** Mint a new token for the same host and name on **Account -> Client gateway
-    tokens**, `install` it (new sessions take it at once), restart the sessions that should move,
-    then revoke the old token once `client_gateway_tokens.last_used_at` shows it idle. To go back
-    mid-rotation, `install --token-file ~/.config/intelligence/client-gateway.token.prev`.
+    tokens**, `install` it (new sessions take it at once; agy's placeholder is rewritten at each
+    start), restart the sessions that should move, then revoke the old token once
+    `client_gateway_tokens.last_used_at` shows it idle. To go back mid-rotation,
+    `install --token-file ~/.config/intelligence/client-gateway.token.prev`.
   - **Checking it.** `client_gateway_tokens` shows each token's `last_used_at` and `used_tokens`, and
     `gateway_requests` rows whose `credential_id` is the token's `id` (and `run_id` NULL) are the
-    clients' turns.
+    clients' turns, `provider` `claude`, `codex` or `antigravity` (agy's intercepted requests have
+    their path prefixed with the host).
 - **CONNECT egress (proxy port, `:3128`).** General egress for everything that is not a provider
   API (git, npm, Go modules, pip): `HTTPS_PROXY=http://run:<igt_ token>@<gateway>:3128`. Each
   `CONNECT host:port` carries the token in `Proxy-Authorization`: Basic with the token as the
