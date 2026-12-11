@@ -882,8 +882,11 @@ each CLI behaves behind it.
     claude starts unchanged. It starts the CLI on the host's own login, and says why on stderr,
     when the switch is off, nothing is installed, the setup does not name the provider, the token
     file is unreadable or loose, the agent is bound to a leased broker login, or the gateway's
-    `/healthz` does not answer 200 within 3 seconds; it then also removes the gateway's own
-    `ANTHROPIC_BASE_URL`, which would send the host's login to the gateway and be refused.
+    `/healthz` does not answer 200 within 3 seconds. If the setup names a gateway, it then also
+    removes an `ANTHROPIC_BASE_URL` set to that gateway's `/anthropic` (and an `igt_`
+    `ANTHROPIC_AUTH_TOKEN` beside it), which would send the host's login to the gateway and be
+    refused. With nothing installed it cannot tell the gateway's URL from another, so it leaves
+    the URL as it is.
     `INTELLIGENCE_CLIENT_GATEWAY=off` in its env does the same for one shell or process. Other CLIs
     pass through untouched. The token is in the CLI's env, so the processes it starts inherit it,
     as a run agent's do.

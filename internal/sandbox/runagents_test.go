@@ -169,3 +169,21 @@ func TestExecPlanFollowsTheHostClientsNote(t *testing.T) {
 		t.Fatalf("broken note: %v %v %v", gotEnv, notes, err)
 	}
 }
+
+// CodexGatewayArgs puts the gateway's model provider ahead of the CLI's own arguments, and
+// GatewayEnv lays the gateway's env over env with no other credential left to override it: what
+// a run agent and a direct client (internal/clientgw) both start with.
+func TestGatewayArgsAndEnv(t *testing.T) {
+	t.Parallel()
+	args := CodexGatewayArgs([]string{"codex", "exec", "hi"}, "https://gw.example/openai/backend-api/codex", "TOK")
+	want := []string{"codex",
+		"-c", `model_providers.intelligence={name="Intelligence gateway",base_url="https://gw.example/openai/backend-api/codex",wire_api="responses",env_key="TOK"}`,
+		"-c", `model_provider="intelligence"`, "exec", "hi"}
+	if !slices.Equal(args, want) {
+		t.Fatalf("args = %q", args)
+	}
+	env := GatewayEnv([]string{"PATH=/bin", "OPENAI_API_KEY=sk", "TOK=old", "HOME=/h"}, map[string]string{"TOK": "new", "A": "1"})
+	if !slices.Equal(env, []string{"PATH=/bin", "HOME=/h", "A=1", "TOK=new"}) {
+		t.Fatalf("env = %q", env)
+	}
+}

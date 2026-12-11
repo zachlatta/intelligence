@@ -128,22 +128,34 @@ func RouteRunAgent(env, args []string, ra RunAgents, now time.Time, dial func(ad
 	add := maps.Clone(ra.Env)
 	outArgs = args
 	if filepath.Base(args[0]) == "codex" && slices.Contains(ra.Providers, "codex") {
-		base := "http://" + ra.Relay + "/openai/backend-api/codex"
-		outArgs = append([]string{args[0],
-			"-c", `model_providers.intelligence={name="Intelligence gateway",base_url="` + base + `",wire_api="responses",env_key="` + RelayTokenEnv + `"}`,
-			"-c", `model_provider="intelligence"`}, args[1:]...)
+		outArgs = CodexGatewayArgs(args, "http://"+ra.Relay+"/openai/backend-api/codex", RelayTokenEnv)
 		add[RelayTokenEnv] = paseo.GatewayRelayPlaceholder
 	}
-	outEnv = make([]string, 0, len(env)+len(add))
+	return GatewayEnv(env, add), outArgs, ""
+}
+
+// CodexGatewayArgs is Codex's args (args[0] the binary) with the gateway's /openai route at base as
+// its model provider, ahead of its own arguments so every subcommand takes it, and the token in
+// the variable envKey names.
+func CodexGatewayArgs(args []string, base, envKey string) []string {
+	return append([]string{args[0],
+		"-c", `model_providers.intelligence={name="Intelligence gateway",base_url="` + base + `",wire_api="responses",env_key="` + envKey + `"}`,
+		"-c", `model_provider="intelligence"`}, args[1:]...)
+}
+
+// GatewayEnv is env with add laid over it (add's keys sorted, after env's) and every other
+// credential variable (OverrideEnv) dropped, so none overrides the gateway's.
+func GatewayEnv(env []string, add map[string]string) []string {
+	out := make([]string, 0, len(env)+len(add))
 	for _, kv := range env {
 		k, _, _ := strings.Cut(kv, "=")
 		if _, ok := add[k]; ok || slices.Contains(OverrideEnv, k) {
 			continue
 		}
-		outEnv = append(outEnv, kv)
+		out = append(out, kv)
 	}
 	for _, k := range slices.Sorted(maps.Keys(add)) {
-		outEnv = append(outEnv, k+"="+add[k])
+		out = append(out, k+"="+add[k])
 	}
-	return outEnv, outArgs, ""
+	return out
 }

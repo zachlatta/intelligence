@@ -84,7 +84,7 @@ func WriteConfig(path string, c Config) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(path, append(data, '\n'))
+	return writeFileAtomic(path, append(data, '\n'), 0o600)
 }
 
 // ParseGatewayURL checks raw is the gateway's https origin, with no credentials, path or query.
@@ -154,15 +154,16 @@ func InstallToken(src, dst string) error {
 		return fmt.Errorf("%s: %w", src, err)
 	}
 	if old, err := os.ReadFile(dst); err == nil && strings.TrimSpace(string(old)) != tok {
-		if err := writeFileAtomic(dst+".prev", old); err != nil {
+		if err := writeFileAtomic(dst+".prev", old, 0o600); err != nil {
 			return err
 		}
 	}
-	return writeFileAtomic(dst, []byte(tok+"\n"))
+	return writeFileAtomic(dst, []byte(tok+"\n"), 0o600)
 }
 
-// writeFileAtomic replaces path with data (0600), making its directory 0700 if missing.
-func writeFileAtomic(path string, data []byte) error {
+// writeFileAtomic replaces path with data (mode), making its directory 0700 if missing. Nothing
+// replaces path unless all of data was written.
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
@@ -172,8 +173,11 @@ func writeFileAtomic(path string, data []byte) error {
 	}
 	tmp := f.Name()
 	_, werr := f.Write(data)
-	cerr := f.Close()
-	if err := errors.Join(werr, cerr, os.Chmod(tmp, 0o600)); err != nil {
+	if err := errors.Join(werr, f.Close()); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Chmod(tmp, mode); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
@@ -246,35 +250,16 @@ func Route(env, args []string, cfg Config, tok string, probe func(gatewayURL str
 	if err := probe(cfg.GatewayURL); err != nil {
 		return local(fmt.Sprintf("the gateway does not answer (%v)", err))
 	}
-	add := map[string]string{}
-	outArgs = args
-	switch name {
-	case "claude":
-		add["ANTHROPIC_BASE_URL"] = cfg.GatewayURL + "/anthropic"
-		add["ANTHROPIC_AUTH_TOKEN"] = tok
-	case "codex":
-		base := cfg.GatewayURL + "/openai/backend-api/codex"
-		outArgs = append([]string{args[0],
-			"-c", `model_providers.intelligence={name="Intelligence gateway",base_url="` + base + `",wire_api="responses",env_key="` + TokenEnv + `"}`,
-			"-c", `model_provider="intelligence"`}, args[1:]...)
-		add[TokenEnv] = tok
-		// steers only Codex's built-in provider; dropped so nothing suggests another endpoint
-		add["OPENAI_BASE_URL"] = ""
+	if name == "codex" {
+		// OPENAI_BASE_URL steers only Codex's built-in provider; dropped so nothing suggests
+		// another endpoint
+		env := sandbox.GatewayEnv(without(env, "OPENAI_BASE_URL"), map[string]string{TokenEnv: tok})
+		return env, sandbox.CodexGatewayArgs(args, cfg.GatewayURL+"/openai/backend-api/codex", TokenEnv), ""
 	}
-	outEnv = make([]string, 0, len(env)+len(add))
-	for _, kv := range env {
-		k, _, _ := strings.Cut(kv, "=")
-		if _, ok := add[k]; ok || slices.Contains(sandbox.OverrideEnv, k) {
-			continue
-		}
-		outEnv = append(outEnv, kv)
-	}
-	for _, k := range slices.Sorted(maps.Keys(add)) {
-		if add[k] != "" {
-			outEnv = append(outEnv, k+"="+add[k])
-		}
-	}
-	return outEnv, outArgs, ""
+	return sandbox.GatewayEnv(env, map[string]string{
+		"ANTHROPIC_BASE_URL":   cfg.GatewayURL + "/anthropic",
+		"ANTHROPIC_AUTH_TOKEN": tok,
+	}), args, ""
 }
 
 // without is env less key.
@@ -342,15 +327,7 @@ func WriteShims(dir, intelligence string, clis map[string]string) ([]string, err
 			"# Written by `intelligence client shim`: runs " + name + " through Intelligence's gateway with this\n" +
 			"# host's client gateway token. `intelligence client off` sends it back to this host's own login.\n" +
 			"exec " + shellQuote(intelligence) + " client exec -- " + shellQuote(clis[name]) + " \"$@\"\n"
-		f, err := os.CreateTemp(dir, ".shim-*")
-		if err != nil {
-			return nil, err
-		}
-		tmp := f.Name()
-		_, werr := f.WriteString(body)
-		cerr := f.Close()
-		if err := errors.Join(werr, cerr, os.Chmod(tmp, 0o755), os.Rename(tmp, p)); err != nil {
-			_ = os.Remove(tmp)
+		if err := writeFileAtomic(p, []byte(body), 0o755); err != nil {
 			return nil, err
 		}
 		paths = append(paths, p)
