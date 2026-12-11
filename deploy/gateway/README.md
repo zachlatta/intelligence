@@ -160,11 +160,20 @@ Cut over, in this order:
    gateway; agents already running keep their leased logins and the old proxy.
    A run's orchestrator starts most of its agents with `paseo run`, which the host client never
    sees, so make each provider's Paseo command the wrapper (`agents.providers.<name>.command` in
-   the Paseo `config.json`: `["intelligence", "sandbox", "exec", "--", "claude"]`, the same for
-   `codex` and `agy`) and restart the Paseo daemon once no agent is running: the wrapper points
-   every agent in a run's workspace at the relay (the main README's `HOST_GATEWAY_URL`) and leaves
-   every other agent alone. To route Codex's turns through the gateway's `/openai` route as well,
-   add `codex` to `HOST_GATEWAY_PROVIDERS`.
+   the Paseo `config.json`) and restart the Paseo daemon once no agent is running: the wrapper
+   points every agent in a run's workspace at the relay (the main README's `HOST_GATEWAY_URL`) and
+   leaves every other agent alone. To route Codex's turns through the gateway's `/openai` route as
+   well, add `codex` to `HOST_GATEWAY_PROVIDERS`.
+   - Paseo replaces a provider's whole launch command with the override and adds nothing back
+     for an ACP provider, so the override must keep its subcommand: Antigravity is
+     `["/path/to/intelligence", "sandbox", "exec", "--", "agy", "acp"]`. Claude is
+     `[..., "--", "claude"]` and Codex `[..., "--", "codex"]` (Paseo appends `app-server` itself).
+   - Name the `intelligence` binary by its absolute path (`/path/to/intelligence`: where the host
+     installed it): Paseo looks a bare name up on its own `PATH`, which on a macOS launchd daemon
+     may not hold the user's bin directory, and a command it cannot find breaks every agent of
+     that provider, interactive ones included.
+   - After the restart, start one plain interactive Paseo agent of each wrapped provider (outside
+     any run) and check that it starts and answers; restore the backed-up `config.json` if not.
 2. Once the agents started before the cutover have ended, stop leasing the host Claude logins:
    `POST /api/broker/hosts` with the host's other providers only (record the current list first,
    from `broker_lease_hosts`). Its lease files are wiped on its next sync. Codex and agy keep

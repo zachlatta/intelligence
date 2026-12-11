@@ -4917,7 +4917,8 @@ Host (in `~/.config/intelligence/host.env`):
   leased login are left as they are; with a note over 2 minutes old or a relay that does not
   answer, the run's agent starts on the host's own login and the wrapper says why on stderr. It
   routes only the providers whose Paseo command is the wrapper (`agents.providers.<name>.command`
-  in Paseo's `config.json`: `["intelligence", "sandbox", "exec", "--", "<cli>"]`). A relay that cannot listen stops
+  in Paseo's `config.json`: `["/path/to/intelligence", "sandbox", "exec", "--", "<cli>", <its
+  subcommand, if Paseo adds one: "acp" for agy>]`, as `deploy/gateway/README.md` says). A relay that cannot listen stops
   the host client. The relay lives in the host client's process, so whenever that restarts (a
   self-update after each server deploy, unless `HOST_AUTOUPDATE=off`; a crash; a manual restart)
   the agents' streams and tunnels through it are cut and their requests are refused until it is
