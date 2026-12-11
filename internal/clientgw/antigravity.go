@@ -9,6 +9,8 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -131,7 +133,7 @@ func routeAgy(env, args []string, cfg Config, tok string) (outEnv, outArgs []str
 		proxy = gwHost + ":3128"
 	}
 	proxyURL := (&url.URL{Scheme: "http", User: url.UserPassword("run", tok), Host: proxy}).String()
-	noProxy := gwHost + ",localhost,127.0.0.1,::1"
+	noProxy := agyNoProxy(gwHost)
 
 	root := ""
 	appData := agyDefaultAppData
@@ -174,13 +176,40 @@ func routeAgy(env, args []string, cfg Config, tok string) (outEnv, outArgs []str
 		"NO_PROXY": noProxy, "no_proxy": noProxy,
 		"AGY_CA_CERT":   cfg.GatewayCA,
 		"SSL_CERT_FILE": o.Roots,
-		// the file in the overlay, never a keychain or keyring login
+		// the file in the overlay, never a keychain or keyring login (agy 1.5.29's variable; T3
+		// Code sets its own AGY_ACP_FORCE_FILE_STORAGE, which agy does not read, for agy acp)
 		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
-		"AGY_ACP_FORCE_FILE_STORAGE":       "1",
 	} {
 		add[k] = v
 	}
 	return gatewayEnv(env, add), outArgs, o, ""
+}
+
+// privateNoProxy is loopback, the private and CGNAT ranges and .local: addresses the gateway's
+// CONNECT port refuses, so the tools an agy session starts (curl, git, ssh helpers, this CLI) reach
+// other tailnet and LAN hosts directly rather than through a proxy that would answer 403.
+var privateNoProxy = []string{"localhost", "127.0.0.1", "::1",
+	v4Prefix(10, 0, 8), v4Prefix(172, 16, 12), v4Prefix(192, 168, 16), // RFC 1918
+	v4Prefix(100, 64, 10), // CGNAT (RFC 6598): the tailnet's addresses
+	"fc00::/7", "fe80::/10", ".local"}
+
+// v4Prefix is the IPv4 range a.b.0.0/bits, written out (built, so no private address sits in the
+// source).
+func v4Prefix(a, b byte, bits int) string {
+	return netip.PrefixFrom(netip.AddrFrom4([4]byte{a, b, 0, 0}), bits).String()
+}
+
+// agyNoProxy is agy's NO_PROXY: the gateway's host, its domain (the host less its first label,
+// when at least two labels remain, such as the tailnet's), and privateNoProxy. Only the Google
+// hosts agy needs intercepted, and the rest of the internet, go through the CONNECT port.
+func agyNoProxy(gwHost string) string {
+	parts := []string{gwHost}
+	if net.ParseIP(gwHost) == nil {
+		if _, domain, ok := strings.Cut(gwHost, "."); ok && strings.Count(domain, ".") >= 1 {
+			parts = append(parts, "."+domain)
+		}
+	}
+	return strings.Join(append(parts, privateNoProxy...), ",")
 }
 
 // systemRoots are where a host's trust bundle may be, first found wins.

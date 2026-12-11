@@ -12,6 +12,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -61,12 +62,11 @@ func TestRouteAgyInteractive(t *testing.T) {
 		"CLOUD_CODE_URL":                   "https://gw.example:8443/google",
 		"HTTPS_PROXY":                      "http://run:" + testToken + "@gw.example:3128",
 		"https_proxy":                      "http://run:" + testToken + "@gw.example:3128",
-		"NO_PROXY":                         "gw.example,localhost,127.0.0.1,::1",
-		"no_proxy":                         "gw.example,localhost,127.0.0.1,::1",
+		"NO_PROXY":                         "gw.example," + wantPrivateNoProxy,
+		"no_proxy":                         "gw.example," + wantPrivateNoProxy,
 		"AGY_CA_CERT":                      "/cfg/ca.crt",
 		"SSL_CERT_FILE":                    filepath.Join(root, "roots.pem"),
 		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
-		"AGY_ACP_FORCE_FILE_STORAGE":       "1",
 		"HOME":                             filepath.Join(root, "home"),
 		"PATH":                             "/bin",
 	}
@@ -78,9 +78,53 @@ func TestRouteAgyInteractive(t *testing.T) {
 	if _, found := envOf(out, "GEMINI_API_KEY"); found {
 		t.Error("GEMINI_API_KEY kept")
 	}
+	// agy 1.5.29 reads AGY_CLI_FORCE_FILE_TOKEN_STORAGE only; AGY_ACP_FORCE_FILE_STORAGE is T3
+	// Code's own variable, which the wrapper neither adds nor claims
+	if _, found := envOf(out, "AGY_ACP_FORCE_FILE_STORAGE"); found {
+		t.Error("AGY_ACP_FORCE_FILE_STORAGE added")
+	}
 	if o == nil || !o.Home || o.Source != "/users-dir/u" || o.Path != filepath.Join(root, "home") || o.AppData != "antigravity-cli" ||
 		o.Roots != filepath.Join(root, "roots.pem") || o.BaseRoots != "/etc/roots.pem" || o.CA != "/cfg/ca.crt" {
 		t.Fatalf("overlay = %+v", o)
+	}
+}
+
+// wantPrivateNoProxy is what every agy NO_PROXY ends with: loopback, the private and CGNAT ranges and
+// .local, which the gateway's CONNECT port refuses, so tools agy starts reach other tailnet and LAN
+// hosts directly.
+var wantPrivateNoProxy = "localhost,127.0.0.1,::1," + strings.Join([]string{
+	netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, 0, 0}), 8).String(),
+	netip.PrefixFrom(netip.AddrFrom4([4]byte{172, 16, 0, 0}), 12).String(),
+	netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 0, 0}), 16).String(),
+	netip.PrefixFrom(netip.AddrFrom4([4]byte{100, 64, 0, 0}), 10).String(),
+}, ",") + ",fc00::/7,fe80::/10,.local"
+
+// NO_PROXY keeps the gateway's own domain (its host less the first label, when that leaves at
+// least two labels) and the private ranges off the proxy: only the hosts agy needs intercepted go
+// through it.
+func TestAgyNoProxy(t *testing.T) {
+	t.Parallel()
+	for gw, want := range map[string]string{
+		"https://gw.tail0000.example.net:8443": "gw.tail0000.example.net,.tail0000.example.net," + wantPrivateNoProxy,
+		"https://gw.example:8443":              "gw.example," + wantPrivateNoProxy, // no bare top-level suffix
+		"https://gw:8443":                      "gw," + wantPrivateNoProxy,
+		"https://[2001:db8::1]:8443":           "2001:db8::1," + wantPrivateNoProxy, // an address has no domain
+	} {
+		cfg := agyOn
+		cfg.GatewayURL = gw
+		out, _, note, _ := RouteWithOverlay([]string{"HOME=/users-dir/u"}, []string{"agy"}, cfg, testToken, ok)
+		if note != "" {
+			t.Fatalf("%s: note %q", gw, note)
+		}
+		for _, k := range []string{"NO_PROXY", "no_proxy"} {
+			if got, _ := envOf(out, k); got != want {
+				t.Errorf("%s: %s = %q, want %q", gw, k, got, want)
+			}
+		}
+	}
+	// the gateway's own CONNECT port, the one host agy must reach through the proxy, never matches
+	if strings.Contains(agyNoProxy("gw.tail0000.example.net"), "googleapis") {
+		t.Fatal("NO_PROXY exempts a Google host")
 	}
 }
 

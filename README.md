@@ -896,11 +896,17 @@ each CLI behaves behind it.
       variable, and loses `OPENAI_BASE_URL`.
     - agy (or `antigravity`) gets what a run's agy gets (Antigravity, above):
       `CLOUD_CODE_URL=<gateway>/google`; `HTTPS_PROXY` (and `https_proxy`) the CONNECT port with
-      the token as the password, `NO_PROXY` the gateway's host and loopback only, so the hosts agy
-      reaches outside the Cloud Code route are intercepted; `AGY_CA_CERT` the gateway CA and
+      the token as the password, so the hosts agy reaches outside the Cloud Code route are
+      intercepted; `NO_PROXY` (and `no_proxy`) the gateway's host, its domain (the host less its
+      first label, when two or more labels remain: the tailnet's), loopback, the private and CGNAT
+      ranges (RFC 1918's three, the CGNAT range of RFC 6598 that tailnet addresses use, `fc00::/7`
+      and `fe80::/10`) and `.local`, which the CONNECT port refuses, so the tools an agy session starts
+      still reach tailnet and LAN hosts directly; `AGY_CA_CERT` the gateway CA and
       `SSL_CERT_FILE` a bundle of the existing `SSL_CERT_FILE` (else the system's) plus that CA;
-      and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` and `AGY_ACP_FORCE_FILE_STORAGE=1`, so it reads its
-      credential from a file, never a keychain. It runs against an overlay in
+      and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, agy's switch to read its credential from a file,
+      not a keychain. (T3 Code sets `AGY_ACP_FORCE_FILE_STORAGE=1` for `agy acp` on its own; agy
+      1.5.29 has no such variable, so whether `agy acp` reads the file on macOS is checked per
+      host before a T3 Code Antigravity instance is pointed at the gateway.) It runs against an overlay in
       `~/.local/share/intelligence/client-agy/<hash of the source>/`: of the `--gemini-dir` it was
       given (T3 Code's profile; the flag and `GEMINI_HOME` are pointed at the overlay), else of
       `GEMINI_HOME`, else of `$HOME` (`HOME` pointed at it). Every entry of the source is
