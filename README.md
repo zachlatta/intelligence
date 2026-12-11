@@ -4219,7 +4219,11 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   an active box, and a re-read every 15 seconds (with a keepalive) that catches runs starting and
   ending. It sends only when the payload differs from the last.
 - `GET /hosts`: at the top, **Devboxes** (`/hosts#devboxes`), shown when the server provisions
-  devboxes or the account had one in the last 24 hours: first each pending proposal, with its
+  devboxes or the account had one in the last 24 hours: first a **Propose burst devbox** button
+  (shown when the server provisions devboxes), with an optional repository and directory to clone
+  (`POST /api/devbox/proposals`): it shows the new pending proposal at once, or why it could not
+  (a proposal already pending, no budget left, autoscaling not configured), and provisions
+  nothing; then each pending proposal, with its
   size, hourly price, estimated cost, spend cap, idle and lifetime limits, why it was proposed, the
   repositories it will clone, when it expires, and **Approve** and **Deny** (`POST
   /api/devbox/proposals/{id}/approve` or `/deny`; the "Approve burst devbox?" push opens it here);
@@ -5158,7 +5162,8 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   `DEVBOXES_NAME_PREFIX` sets the prefix (default `devbox`, for example `zrl-devbox`), and in a
   shared account (`DEVBOXES_SHARED_ACCOUNT=1`) the orphan sweep touches only servers named with it.
   `deploy/devbox/README.md` has the details. To try a box without waiting for queue pressure,
-  `POST /api/devbox/proposals` and approve it on `/hosts#devboxes`; the box provisions on the server
+  click **Propose burst devbox** on `/hosts#devboxes` (or `POST /api/devbox/proposals`) and approve
+  the proposal there; the box provisions on the server
   whether or not the page stays open.
 
 ## License
