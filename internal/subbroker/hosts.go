@@ -268,8 +268,19 @@ func (b *Broker) RemoveLeaseHost(ctx context.Context, account int64, host string
 
 // renewHostTx leases host its providers' logins if the broker leases to it on its own: a new
 // lease for a login it lacks, and a lease past half its life extended to a full one. A host not
-// in broker_lease_hosts (or whose key is gone) is left as it is.
+// in broker_lease_hosts (or whose key is gone) is left as it is. An archived host (hosts.archived_at)
+// takes no new work, so its live leases end (policy) and none is renewed; its broker_lease_hosts
+// row stays, so unarchiving it leases it again.
 func (b *Broker) renewHostTx(ctx context.Context, tx pgx.Tx, account int64, host string, now time.Time) error {
+	var archived bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM hosts WHERE name = $1 AND archived_at IS NOT NULL)`, host).Scan(&archived); err != nil {
+		return err
+	}
+	if archived {
+		_, err := tx.Exec(ctx, `UPDATE devbox_credential_leases SET revoked_at = $3, revoke_reason = 'policy'
+			WHERE account_id = $1 AND host = $2 AND revoked_at IS NULL`, account, host, now)
+		return err
+	}
 	var providers []string
 	var hours int
 	err := tx.QueryRow(ctx, `SELECT h.providers, h.lease_hours FROM broker_lease_hosts h

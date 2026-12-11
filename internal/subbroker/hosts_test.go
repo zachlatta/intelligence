@@ -196,6 +196,48 @@ func TestLeaseHosts(t *testing.T) {
 	}
 }
 
+// An archived host takes no new work, so the broker stops leasing to it: the run loop ends its
+// live leases (they no longer count against the logins in broker_login_health) and renews none,
+// a sync gets nothing, and unarchiving it leases it again, as its broker_lease_hosts row is kept.
+func TestArchivedLeaseHostLosesItsLeases(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	ctx := t.Context()
+	f.addHost(t, "linux-1")
+	if _, err := f.d.Owner.Exec(ctx, `INSERT INTO hosts (name, last_seen, connected) VALUES ('linux-1', now(), true)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.broker.SetLeaseHost(ctx, f.acct, LeaseHost{Host: "linux-1", Kind: "host"}); err != nil {
+		t.Fatal(err)
+	}
+	if files, err := f.broker.Sync(ctx, f.acct, "linux-1"); err != nil || len(files) != 2 {
+		t.Fatalf("first sync %d %v", len(files), err)
+	}
+	if _, err := f.d.Owner.Exec(ctx, `UPDATE hosts SET archived_at = now() WHERE name = 'linux-1'`); err != nil {
+		t.Fatal(err)
+	}
+	f.clock.add(13 * time.Hour)
+	if _, err := f.broker.RenewHosts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.liveLeases(t, "linux-1"); len(got) != 0 {
+		t.Fatalf("archived host kept its leases: %v", got)
+	}
+	var reason string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT min(revoke_reason) FROM devbox_credential_leases WHERE host = 'linux-1'`).Scan(&reason); err != nil || reason != "policy" {
+		t.Fatalf("revoke reason %q %v", reason, err)
+	}
+	if files, err := f.broker.Sync(ctx, f.acct, "linux-1"); err != nil || len(files) != 0 {
+		t.Fatalf("archived host synced %d %v", len(files), err)
+	}
+	if _, err := f.d.Owner.Exec(ctx, `UPDATE hosts SET archived_at = NULL WHERE name = 'linux-1'`); err != nil {
+		t.Fatal(err)
+	}
+	if files, err := f.broker.Sync(ctx, f.acct, "linux-1"); err != nil || len(files) != 2 {
+		t.Fatalf("unarchived host synced %d %v", len(files), err)
+	}
+}
+
 // A devbox is leased every provider when it turns ready and loses them when its teardown starts,
 // in the reconciler's own transactions.
 func TestDevboxLeaseLifecycle(t *testing.T) {
