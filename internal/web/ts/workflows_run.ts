@@ -306,7 +306,6 @@ function bind(): void {
     };
   });
 
-
   const submitSecrets = async (approve: boolean): Promise<void> => {
     if (sending) return;
     const inputs = secretInputs();
