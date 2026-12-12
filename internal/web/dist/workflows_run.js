@@ -575,7 +575,17 @@
         send.click();
       }
     };
-    const submitReply = async (approve) => {
+    const secretInputs = () => [
+      ...document.querySelectorAll("#ask [data-secret-id]")
+    ];
+    const hideSecretsConfirm = () => {
+      const box = $("#secrets-confirm");
+      if (box)
+        box.hidden = true;
+    };
+    const storeBtn = $("#store-secrets");
+    const storeApproveBtn = $("#store-secrets-approve");
+    const submitReply = async (approve, withoutSecrets = false) => {
       if (sending)
         return;
       const raw = reply.value.trim();
@@ -585,6 +595,9 @@
         return;
       }
       const action = send.dataset.runAction ?? "reply";
+      if (action === "reply" && !withoutSecrets && holdForSecrets(approve))
+        return;
+      hideSecretsConfirm();
       err("");
       const savedNote = $("#input-saved");
       if (savedNote)
@@ -630,6 +643,61 @@
     send.onclick = () => void submitReply(false);
     if (approveBtn)
       approveBtn.onclick = () => void submitReply(true);
+    const holdForSecrets = (approve) => {
+      const inputs = secretInputs().filter((i) => !i.disabled);
+      if (!inputs.length)
+        return false;
+      const storeLabel = storeBtn?.textContent?.trim() || "Store secrets";
+      if (inputs.some((i) => i.value)) {
+        hideSecretsConfirm();
+        err(`Press "${storeLabel}" to store the secret values you entered, or clear them to send a plain reply.`);
+        return true;
+      }
+      err("");
+      const names = inputs.map((i) => i.dataset.secretName || i.labels?.[0]?.textContent?.trim() || "a secret");
+      let box = $("#secrets-confirm");
+      if (!box) {
+        box = document.createElement("div");
+        box.id = "secrets-confirm";
+        box.className = "secrets-confirm";
+        box.setAttribute("role", "alert");
+        const msg = document.createElement("p");
+        msg.className = "secrets-confirm-text";
+        const store = document.createElement("button");
+        store.type = "button";
+        store.id = "secrets-confirm-store";
+        store.className = "btn primary sm";
+        const without = document.createElement("button");
+        without.type = "button";
+        without.id = "secrets-confirm-send";
+        without.className = "btn sm";
+        without.textContent = "Send without them";
+        const actions = document.createElement("div");
+        actions.className = "secrets-confirm-actions";
+        actions.append(store, without);
+        box.append(msg, actions);
+        (reply.closest(".reply-host") ?? reply).before(box);
+      }
+      const msg = box.querySelector(".secrets-confirm-text");
+      if (msg) {
+        msg.textContent = `${inputs.length} requested secret(s) are still empty: ${names.join(", ")}. Send the reply without them?`;
+      }
+      const store = box.querySelector("#secrets-confirm-store");
+      const without = box.querySelector("#secrets-confirm-send");
+      if (store) {
+        store.textContent = inputs.length === 1 ? "Store secret" : "Store secrets";
+        store.onclick = () => {
+          hideSecretsConfirm();
+          inputs[0]?.scrollIntoView?.({ block: "center" });
+          inputs[0]?.focus();
+        };
+      }
+      if (without)
+        without.onclick = () => void submitReply(approve, true);
+      box.hidden = false;
+      store?.focus();
+      return true;
+    };
     document.querySelectorAll("[data-toggle-secret]").forEach((btn) => {
       btn.onclick = () => {
         const inp = document.getElementById(btn.dataset.toggleSecret ?? "");
@@ -647,17 +715,13 @@
         btn.textContent = show ? "Hide" : "Show";
       };
     });
-    const secretInputs = () => [
-      ...document.querySelectorAll("#ask [data-secret-id]")
-    ];
-    const storeBtn = $("#store-secrets");
-    const storeApproveBtn = $("#store-secrets-approve");
     const submitSecrets = async (approve) => {
       if (sending)
         return;
       const inputs = secretInputs();
       if (!inputs.length)
         return;
+      hideSecretsConfirm();
       const secrets = [];
       for (const inp of inputs) {
         if (!inp.value) {

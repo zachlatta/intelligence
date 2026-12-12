@@ -429,7 +429,13 @@ runtime is refused, and only the routes below write them.
   (`{"credential_id", "token", "name", "host", "providers", ...}`), verified only from its host,
   never accepted on the hub's `/v0/management/*`, and ended at once by
   `POST /api/gateway-tokens/{id}/revoke` (the account page's Revoke). The host key's
-  `POST /api/v2/hosts/gateway-tokens` stays capped at 24 hours.
+  `POST /api/v2/hosts/gateway-tokens` stays capped at 24 hours. The form can open preset:
+  `/account?host=<host>&providers=<csv>&name=<name>#gateway-tokens` selects that host (only one of
+  the account's non-archived hosts), checks those providers (only `claude`, `codex` and
+  `antigravity`) and fills in the name (only a valid token name); anything else is ignored and the
+  form keeps its defaults (the first host, Claude and Codex, no name). An orchestrator asking for
+  a client gateway token links it (Temporary secrets, below), so the token is minted for the host
+  that needs it, not the list's first.
 - **Token caps.** Each gateway token carries `cap_tokens`, the most tokens (input, cache write,
   cache read and output) its scope may use through the gateway: the whole run for a run's token
   (every gateway request of the run counts), the token itself for a host-scoped or session token.
@@ -2684,6 +2690,21 @@ retries (`RetryRun`) or `--after` dependent runs.
 **In-run asks.** When the orchestrator asks with `--secret`, the ask shows a password field for each
 (`autocomplete="new-password"`, with Show/Hide), and Zach stores them all with one button, with or
 without a note; a plain reply instead dismisses them.
+
+- A plain reply never drops them unnoticed. On the run page, Send (or Approve sign-off) with every
+  secret field blank shows a confirmation above the reply box first: "2 requested secret(s) are
+  still empty: A, B. Send the reply without them?", with **Store secrets** (back to the first empty
+  field) as the primary action and **Send without them** next to it. With some fields filled in,
+  Send asks to store them or clear them instead. When storage is not configured, the fields are
+  disabled and Send goes straight through.
+- A reply that dismisses pending secret requests (from the page, an email or an API key) tells the
+  orchestrator in the same resume prompt: "Zach replied without providing the requested secret(s)
+  "A", "B"; they were dismissed. Ask again with --secret if you still need them." The run records a
+  `secrets_dismissed` event, "Dismissed 2 requested secret(s) without values: "A", "B"" (names
+  only, never values), shown on the run page and readable through `/api/sql`.
+- For a client gateway token, the orchestrator links its ask's note to the Account page preset for
+  the host that needs it, `/account?host=<host>&providers=<csv>&name=<name>#gateway-tokens` (Run
+  credentials, above), so the token is not minted for the host list's first entry by mistake.
 
 - Storing (`POST /api/workflow-runs/{id}/secrets`) seals every value with AES-256-GCM under
   `INTELLIGENCE_SECRETS_KEY` (a fresh nonce each; the additional data is the secret's id, run and

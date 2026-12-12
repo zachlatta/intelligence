@@ -114,6 +114,10 @@
   .secret-input-row { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
   .secret-input-row input { flex: 1; min-width: 0; font-family: var(--mono); }
   .secret-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-top: .85rem; }
+  .secrets-confirm { margin: .6rem 0; padding: .7rem .9rem; border: 1px solid var(--orange-line); border-radius: var(--radius-lg); background: var(--panel); }
+  .secrets-confirm[hidden] { display: none; }
+  .secrets-confirm p { margin: 0 0 .55rem; }
+  .secrets-confirm-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
   .secret-input-row textarea { flex: 1; min-width: 0; font-family: var(--mono); font-size: 12.5px; }
   .secret-input-row textarea.masked { -webkit-text-security: disc; }
   .secret-list li { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
@@ -507,8 +511,8 @@
         <label for="secret-{{.ID}}">{{.Name}}{{if .Username}} <span class="meta">(username: <span class="mono">{{.Username}}</span>)</span>{{end}}</label>
         {{if .Purpose}}<p class="secret-purpose">{{.Purpose}}</p>{{end}}
         <div class="secret-input-row">
-          {{if .Multiline}}<textarea class="secret-multiline masked" id="secret-{{.ID}}" data-secret-id="{{.ID}}" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" rows="4" placeholder="Paste the value (several lines allowed)"{{if not $.SecretsConfigured}} disabled{{end}}></textarea>
-          {{else}}<input type="password" id="secret-{{.ID}}" data-secret-id="{{.ID}}" autocomplete="new-password" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Enter secret value"{{if not $.SecretsConfigured}} disabled{{end}}>{{end}}
+          {{if .Multiline}}<textarea class="secret-multiline masked" id="secret-{{.ID}}" data-secret-id="{{.ID}}" data-secret-name="{{.Name}}" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" rows="4" placeholder="Paste the value (several lines allowed)"{{if not $.SecretsConfigured}} disabled{{end}}></textarea>
+          {{else}}<input type="password" id="secret-{{.ID}}" data-secret-id="{{.ID}}" data-secret-name="{{.Name}}" autocomplete="new-password" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Enter secret value"{{if not $.SecretsConfigured}} disabled{{end}}>{{end}}
           <button type="button" class="btn sm ghost" data-toggle-secret="secret-{{.ID}}"{{if not $.SecretsConfigured}} disabled{{end}}>Show</button>
         </div>
       </div>

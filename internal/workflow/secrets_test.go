@@ -86,4 +86,7 @@ func TestOrchestratorPromptMentionsSecretAskFlag(t *testing.T) {
 	if !strings.Contains(prompt, `--secret '<name>[: <purpose>]'`) || !strings.Contains(prompt, "intelligence secret") || strings.Contains(prompt, "Vaultwarden") {
 		t.Fatalf("orchestrator prompt missing --secret instructions")
 	}
+	if !strings.Contains(prompt, "/account?host=<host>&providers=<csv>&name=<name>#gateway-tokens") {
+		t.Fatalf("orchestrator prompt does not say how to link a prefilled client gateway token form")
+	}
 }

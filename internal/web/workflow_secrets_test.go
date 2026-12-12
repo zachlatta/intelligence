@@ -579,3 +579,68 @@ func TestWorkflowSecretSubmitApprovesSignoff(t *testing.T) {
 	}
 	assertNoLeak(t, d, runID, map[string]string{"orchestrator message": cmdText}, "tok_NEVER_LEAK_SIGNOFF")
 }
+
+// A plain reply to an ask for secrets dismisses them, and says so: the orchestrator's resume
+// prompt names every dismissed secret and tells it to ask again, and the run records a
+// secrets_dismissed event naming them (never a value).
+func TestWorkflowPlainReplyTellsOrchestratorSecretsWereDismissed(t *testing.T) {
+	t.Parallel()
+	h, d := dbServerWithSecrets(t, testSecretBox(t))
+	hostKey, runID := setupRunningWorkflow(t, h, d)
+	ctx := context.Background()
+	if code, msg := moveAny(t, h, hostKey, runID, map[string]any{"move": "ask", "note": "Mint the two client gateway tokens, then say done.",
+		"secrets": []map[string]string{{"name": "Gateway token alpha"}, {"name": "Gateway token beta"}}}); code != http.StatusOK {
+		t.Fatalf("ask move = %d %q", code, msg)
+	}
+	if rec := call(t, h, http.MethodPost, "/api/workflow-runs/"+runID+"/reply", `{"text":"done, minted both"}`, sameOriginFetch); rec.Code != http.StatusNoContent {
+		t.Fatalf("plain reply = %d %s", rec.Code, rec.Body.String())
+	}
+	if readRun(t, h, runID)["status"] != workflow.Running {
+		t.Fatal("run did not resume after the plain reply")
+	}
+	var cmdText string
+	if err := d.Owner.QueryRow(ctx, `SELECT args->>'text' FROM commands WHERE kind = 'send_message' ORDER BY created_at DESC LIMIT 1`).Scan(&cmdText); err != nil {
+		t.Fatal(err)
+	}
+	want := `Zach replied without providing the requested secret(s) "Gateway token alpha", "Gateway token beta"; they were dismissed. Ask again with --secret if you still need them.`
+	if !strings.Contains(cmdText, "done, minted both") || !strings.Contains(cmdText, want) {
+		t.Errorf("orchestrator message = %q, want it to contain %q", cmdText, want)
+	}
+	var events []string
+	rows, err := d.Owner.Query(ctx, `SELECT text FROM workflow_run_events WHERE run_id = $1 AND kind = 'secrets_dismissed'`, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		events = append(events, s)
+	}
+	if len(events) != 1 || events[0] != `Dismissed 2 requested secret(s) without values: "Gateway token alpha", "Gateway token beta"` {
+		t.Errorf("secrets_dismissed events = %q", events)
+	}
+	var pending int
+	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM workflow_run_secrets WHERE run_id = $1 AND (status <> 'dismissed' OR ciphertext IS NOT NULL)`, runID).Scan(&pending); err != nil || pending != 0 {
+		t.Fatalf("%d secret rows not dismissed (%v)", pending, err)
+	}
+	page := call(t, h, http.MethodGet, "/workflow-runs/"+runID, "", nil).Body.String()
+	if !strings.Contains(page, "Dismissed 2 requested secret(s) without values") {
+		t.Error("run page does not show the secrets_dismissed event")
+	}
+	// A reply with no pending secrets says nothing about them.
+	if code, msg := moveAny(t, h, hostKey, runID, map[string]any{"move": "ask", "note": "Anything else?"}); code != http.StatusOK {
+		t.Fatalf("second ask = %d %q", code, msg)
+	}
+	if rec := call(t, h, http.MethodPost, "/api/workflow-runs/"+runID+"/reply", `{"text":"no"}`, sameOriginFetch); rec.Code != http.StatusNoContent {
+		t.Fatalf("second reply = %d %s", rec.Code, rec.Body.String())
+	}
+	if err := d.Owner.QueryRow(ctx, `SELECT args->>'text' FROM commands WHERE kind = 'send_message' ORDER BY created_at DESC LIMIT 1`).Scan(&cmdText); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(cmdText, "without providing") {
+		t.Errorf("second orchestrator message mentions dismissed secrets: %q", cmdText)
+	}
+}

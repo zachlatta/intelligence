@@ -4,12 +4,15 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/runcreds"
 )
 
 func loginPage(cfg Config) http.HandlerFunc {
@@ -142,6 +145,45 @@ type accountStreamClient struct {
 const accountStreamClientsSQL = `SELECT client_id, device_name, platform, suppress_phone_web_push, connected, last_seen_at
 	FROM notification_stream_clients ORDER BY connected DESC, last_seen_at DESC, client_id`
 
+// gatewayPrefill presets the client gateway token form from the account page's query
+// (?host=<host>&providers=<csv>&name=<name>), so an orchestrator asking for a token can link a form
+// already set for the host it needs. Only one of the account's live hosts, known client providers
+// and a valid token name are taken; anything else is ignored.
+type gatewayPrefill struct {
+	Host      string
+	Name      string
+	providers []string
+}
+
+// Provider reports whether the form checks provider p: the prefilled ones, else Claude and Codex.
+func (g gatewayPrefill) Provider(p string) bool {
+	if len(g.providers) == 0 {
+		return p == "claude" || p == "codex"
+	}
+	return slices.Contains(g.providers, p)
+}
+
+func gatewayPrefillFrom(q url.Values, hosts []accountHost) gatewayPrefill {
+	var g gatewayPrefill
+	if want := q.Get("host"); want != "" {
+		for _, h := range hosts {
+			if h.Host == want && !h.Archived {
+				g.Host = want
+			}
+		}
+	}
+	for _, p := range strings.Split(q.Get("providers"), ",") {
+		p = strings.ToLower(strings.TrimSpace(p))
+		if slices.Contains(runcreds.ClientProviders, p) && !slices.Contains(g.providers, p) {
+			g.providers = append(g.providers, p)
+		}
+	}
+	if name := strings.TrimSpace(q.Get("name")); runcreds.ValidClientName(name) {
+		g.Name = name
+	}
+	return g
+}
+
 // accountPage shows the account's hosts, how to add one, notifications, MCP connections and password form.
 func accountPage(cfg Config, v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -208,8 +250,8 @@ func accountPage(cfg Config, v viewer) http.HandlerFunc {
 			"MCPTokens": tokens, "MCPTokensSQL": accountMCPTokensSQL,
 			"ClientTokens": clientTokens, "ClientTokensSQL": accountClientTokensSQL,
 			"PushSubs": pushSubs, "PushSubsSQL": accountPushSubsSQL, "VAPIDPublicKey": vapidPub,
-			"StreamClients": streamClients,
-			"Now":           cfg.Now(), "Server": requestOrigin(cfg, r),
+			"StreamClients": streamClients, "GatewayPrefill": gatewayPrefillFrom(r.URL.Query(), hosts),
+			"Now": cfg.Now(), "Server": requestOrigin(cfg, r),
 		})
 	}
 }

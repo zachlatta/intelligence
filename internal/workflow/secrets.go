@@ -351,9 +351,50 @@ func (e *Engine) insertSecretRequests(ctx context.Context, tx pgx.Tx, r run, ask
 	return nil
 }
 
-func (e *Engine) dismissPendingSecrets(ctx context.Context, tx pgx.Tx, runID string) error {
-	_, err := tx.Exec(ctx, `UPDATE workflow_run_secrets SET status = 'dismissed' WHERE run_id = $1 AND status = 'pending'`, runID)
-	return err
+// dismissPendingSecrets dismisses r's pending secret requests (a plain reply ended their ask) and,
+// when there were any, records a secrets_dismissed event naming them: names only, never a value.
+func (e *Engine) dismissPendingSecrets(ctx context.Context, tx pgx.Tx, r run) error {
+	names, err := pendingSecretNames(ctx, tx, r.ID)
+	if err != nil || len(names) == 0 {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE workflow_run_secrets SET status = 'dismissed' WHERE run_id = $1 AND status = 'pending'`, r.ID); err != nil {
+		return err
+	}
+	return e.event(ctx, tx, r, "secrets_dismissed", ptr(r.Step), nil,
+		fmt.Sprintf("Dismissed %d requested secret(s) without values: %s", len(names), quotedNames(names)))
+}
+
+// pendingSecretNames is the names of runID's pending secret requests, in the order they were asked,
+// each once.
+func pendingSecretNames(ctx context.Context, tx pgx.Tx, runID string) ([]string, error) {
+	rows, err := tx.Query(ctx, `SELECT name FROM workflow_run_secrets WHERE run_id = $1 AND status = 'pending'
+		ORDER BY ask_event_id NULLS FIRST, position, created_at`, runID)
+	if err != nil {
+		return nil, err
+	}
+	all, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool, len(all))
+	names := make([]string, 0, len(all))
+	for _, n := range all {
+		if !seen[n] {
+			seen[n] = true
+			names = append(names, n)
+		}
+	}
+	return names, nil
+}
+
+// quotedNames lists names quoted, comma-separated: "A", "B".
+func quotedNames(names []string) string {
+	q := make([]string, len(names))
+	for i, n := range names {
+		q[i] = strconv.Quote(n)
+	}
+	return strings.Join(q, ", ")
 }
 
 type pendingSecretRow struct {

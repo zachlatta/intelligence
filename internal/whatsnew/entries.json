@@ -1,5 +1,13 @@
 [
   {
+    "id": "secret-ask-plain-reply-confirm",
+    "released": "2026-12-12",
+    "title": "A plain reply no longer drops requested secrets unnoticed",
+    "summary": "When a run asks for secrets and you press Send with every secret field blank, the run page first asks: \"2 requested secret(s) are still empty: … Send the reply without them?\", with Store secrets as the main button. If you send anyway, the orchestrator is told which secrets were dismissed and to ask again, and the run's Activity shows them (names only). Account -> Client gateway tokens can open preset for a host (/account?host=…&providers=…&name=…), and orchestrators link it.",
+    "media": "secret-ask-plain-reply-confirm.gif",
+    "mediaAlt": "A local run page with throwaway data asking for two client gateway tokens, for host-2 and host-3. With both secret fields blank and the reply done, minted both, pressing Send plain reply shows 2 requested secret(s) are still empty: Gateway token host-2, Gateway token host-3. Send the reply without them?, with a blue Store secrets button and Send without them. After sending, Activity shows Dismissed 2 requested secret(s) without values. Last, the Account page's client gateway token form opens with host-3 selected, Claude and Codex checked and the name Build agents on host-3."
+  },
+  {
     "id": "devbox-propose-button",
     "released": "2026-12-11",
     "title": "Propose a burst devbox from the Hosts page",

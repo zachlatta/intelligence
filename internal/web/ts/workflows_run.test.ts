@@ -157,4 +157,87 @@ describe("workflows_run.ts", () => {
       },
     ]);
   });
+  test("Send with every requested secret blank asks first, and posts only once confirmed", async () => {
+    origSetInterval = globalThis.setInterval;
+    globalThis.setInterval = (() => 0) as unknown as typeof setInterval;
+    const field = (id: string, name: string): string =>
+      `<div class="secret-field"><label for="secret-${id}">${name}</label><div class="secret-input-row"><input type="password" id="secret-${id}" data-secret-id="${id}" data-secret-name="${name}"></div></div>`;
+    dom = installDom({
+      url: "https://intelligence.test/workflow-runs/run-1",
+      html: `<body><main data-run-id="run-1"><div id="live"></div><p id="error" hidden></p>
+        <div id="ask"><section class="card note"><div class="card-body"><div class="md" id="note"><p>Mint the tokens.</p></div>
+          <div class="secret-box" id="secret-box">${field("s1", "Token alpha")}${field("s2", "Token beta")}
+            <div class="secret-actions"><button type="button" class="btn primary sm" id="store-secrets">Store secrets &amp; reply</button></div></div>
+          <div class="reply-host"><textarea id="reply"></textarea><div class="side"><button id="send" data-run-action="reply">Send plain reply</button></div></div>
+        </div></section></div><div id="steps"></div><div id="run-secrets"></div></main></body>`,
+    });
+    const posts: { url: string; body?: string }[] = [];
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        posts.push({ url, body: init?.body ? String(init.body) : undefined });
+        return new Response(null, { status: 204 });
+      }
+      return new Response(`<html><head><title>Run</title></head><body></body></html>`, { status: 200 });
+    }) as typeof fetch;
+    loadTSModule("workflows_run.ts");
+    const doc = dom.document;
+    const reply = doc.getElementById("reply") as unknown as HTMLTextAreaElement;
+    reply.value = "done";
+    (doc.getElementById("send") as unknown as HTMLButtonElement).click();
+    await tick();
+    expect(posts).toEqual([]);
+    const confirmBox = doc.getElementById("secrets-confirm") as unknown as HTMLElement;
+    expect(confirmBox).not.toBeNull();
+    expect(confirmBox.hidden).toBe(false);
+    expect(confirmBox.textContent).toContain("2 requested secret(s) are still empty: Token alpha, Token beta. Send the reply without them?");
+    const store = doc.getElementById("secrets-confirm-store") as unknown as HTMLButtonElement;
+    const sendAnyway = doc.getElementById("secrets-confirm-send") as unknown as HTMLButtonElement;
+    expect(store.classList.contains("primary")).toBe(true);
+    expect(sendAnyway.classList.contains("primary")).toBe(false);
+
+    // "Store secrets" goes back to the first empty field, and sends nothing.
+    store.click();
+    await tick();
+    expect(posts).toEqual([]);
+    expect(confirmBox.hidden).toBe(true);
+    expect(doc.activeElement?.id).toBe("secret-s1");
+
+    // Asked again, "Send without them" sends the plain reply.
+    (doc.getElementById("send") as unknown as HTMLButtonElement).click();
+    await tick();
+    expect(posts).toEqual([]);
+    expect(confirmBox.hidden).toBe(false);
+    sendAnyway.click();
+    await tick();
+    await tick();
+    expect(posts).toEqual([{ url: "/api/workflow-runs/run-1/reply", body: JSON.stringify({ text: "done" }) }]);
+  });
+  test("Send with a requested secret filled in asks to store it or clear it, and posts nothing", async () => {
+    origSetInterval = globalThis.setInterval;
+    globalThis.setInterval = (() => 0) as unknown as typeof setInterval;
+    dom = installDom({
+      url: "https://intelligence.test/workflow-runs/run-1",
+      html: `<body><main data-run-id="run-1"><div id="live"></div><p id="error" hidden></p>
+        <div id="ask"><section class="card note"><div class="card-body">
+          <div class="secret-box" id="secret-box"><input type="password" id="secret-s1" data-secret-id="s1" data-secret-name="Token alpha">
+            <div class="secret-actions"><button type="button" class="btn primary sm" id="store-secrets">Store secret &amp; reply</button></div></div>
+          <div class="reply-host"><textarea id="reply"></textarea><div class="side"><button id="send" data-run-action="reply">Send plain reply</button></div></div>
+        </div></section></div><div id="steps"></div><div id="run-secrets"></div></main></body>`,
+    });
+    const posts: string[] = [];
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      if (init?.method === "POST") posts.push(url);
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+    loadTSModule("workflows_run.ts");
+    const doc = dom.document;
+    (doc.getElementById("secret-s1") as unknown as HTMLInputElement).value = "tok_typed";
+    (doc.getElementById("reply") as unknown as HTMLTextAreaElement).value = "done";
+    (doc.getElementById("send") as unknown as HTMLButtonElement).click();
+    await tick();
+    expect(posts).toEqual([]);
+    const error = doc.getElementById("error") as unknown as HTMLElement;
+    expect(error.hidden).toBe(false);
+    expect(error.textContent).toContain("Store secret");
+  });
 });

@@ -167,7 +167,17 @@ function bind(): void {
     }
   };
 
-  const submitReply = async (approve: boolean): Promise<void> => {
+  const secretInputs = (): (HTMLInputElement | HTMLTextAreaElement)[] => [
+    ...document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("#ask [data-secret-id]"),
+  ];
+  const hideSecretsConfirm = (): void => {
+    const box = $("#secrets-confirm");
+    if (box) box.hidden = true;
+  };
+  const storeBtn = $<HTMLButtonElement>("#store-secrets");
+  const storeApproveBtn = $<HTMLButtonElement>("#store-secrets-approve");
+
+  const submitReply = async (approve: boolean, withoutSecrets = false): Promise<void> => {
     if (sending) return;
     const raw = reply.value.trim();
     const hasFiles = Boolean(replyAttachments?.hasFiles());
@@ -176,6 +186,9 @@ function bind(): void {
       return;
     }
     const action = send.dataset.runAction ?? "reply";
+    // A plain reply dismisses the secrets the ask is waiting for: never drop them unasked.
+    if (action === "reply" && !withoutSecrets && holdForSecrets(approve)) return;
+    hideSecretsConfirm();
     err("");
     const savedNote = $("#input-saved");
     if (savedNote) savedNote.hidden = true;
@@ -219,6 +232,63 @@ function bind(): void {
   send.onclick = () => void submitReply(false);
   if (approveBtn) approveBtn.onclick = () => void submitReply(true);
 
+  // holdForSecrets stops a plain reply while the ask has requested secrets Zach can store: with
+  // some filled in, it says to store them or clear them; with all blank, it asks first, with
+  // storing them as the primary action. It reports whether it stopped the reply.
+  const holdForSecrets = (approve: boolean): boolean => {
+    const inputs = secretInputs().filter((i) => !i.disabled);
+    if (!inputs.length) return false;
+    const storeLabel = storeBtn?.textContent?.trim() || "Store secrets";
+    if (inputs.some((i) => i.value)) {
+      hideSecretsConfirm();
+      err(`Press "${storeLabel}" to store the secret values you entered, or clear them to send a plain reply.`);
+      return true;
+    }
+    err("");
+    const names = inputs.map((i) => i.dataset.secretName || i.labels?.[0]?.textContent?.trim() || "a secret");
+    let box = $("#secrets-confirm");
+    if (!box) {
+      box = document.createElement("div");
+      box.id = "secrets-confirm";
+      box.className = "secrets-confirm";
+      box.setAttribute("role", "alert");
+      const msg = document.createElement("p");
+      msg.className = "secrets-confirm-text";
+      const store = document.createElement("button");
+      store.type = "button";
+      store.id = "secrets-confirm-store";
+      store.className = "btn primary sm";
+      const without = document.createElement("button");
+      without.type = "button";
+      without.id = "secrets-confirm-send";
+      without.className = "btn sm";
+      without.textContent = "Send without them";
+      const actions = document.createElement("div");
+      actions.className = "secrets-confirm-actions";
+      actions.append(store, without);
+      box.append(msg, actions);
+      (reply.closest(".reply-host") ?? reply).before(box);
+    }
+    const msg = box.querySelector(".secrets-confirm-text");
+    if (msg) {
+      msg.textContent = `${inputs.length} requested secret(s) are still empty: ${names.join(", ")}. Send the reply without them?`;
+    }
+    const store = box.querySelector<HTMLButtonElement>("#secrets-confirm-store");
+    const without = box.querySelector<HTMLButtonElement>("#secrets-confirm-send");
+    if (store) {
+      store.textContent = inputs.length === 1 ? "Store secret" : "Store secrets";
+      store.onclick = () => {
+        hideSecretsConfirm();
+        inputs[0]?.scrollIntoView?.({ block: "center" });
+        inputs[0]?.focus();
+      };
+    }
+    if (without) without.onclick = () => void submitReply(approve, true);
+    box.hidden = false;
+    store?.focus();
+    return true;
+  };
+
   document.querySelectorAll<HTMLButtonElement>("[data-toggle-secret]").forEach((btn) => {
     btn.onclick = () => {
       const inp = document.getElementById(btn.dataset.toggleSecret ?? "");
@@ -236,16 +306,12 @@ function bind(): void {
     };
   });
 
-  const secretInputs = (): (HTMLInputElement | HTMLTextAreaElement)[] => [
-    ...document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("#ask [data-secret-id]"),
-  ];
-  const storeBtn = $<HTMLButtonElement>("#store-secrets");
-  const storeApproveBtn = $<HTMLButtonElement>("#store-secrets-approve");
 
   const submitSecrets = async (approve: boolean): Promise<void> => {
     if (sending) return;
     const inputs = secretInputs();
     if (!inputs.length) return;
+    hideSecretsConfirm();
     const secrets: { id: string; value: string }[] = [];
     for (const inp of inputs) {
       if (!inp.value) {

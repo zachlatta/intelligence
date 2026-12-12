@@ -2296,6 +2296,20 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 		aheadHeading, closing := aheadReplyHeading(r, ahead, who)
 		prompt = fmt.Sprintf("%s\n\n%s\n\n%s", aheadHeading, text, closing)
 	}
+	// A plain reply dismisses the secrets still asked for (dismissPendingSecrets, below): say so, so
+	// the orchestrator does not go on as if it had them.
+	pendingNames, err := pendingSecretNames(ctx, tx, r.ID)
+	if err != nil {
+		return err
+	}
+	if len(pendingNames) > 0 {
+		who := "Zach"
+		if actor.KeyID != "" {
+			who = fmt.Sprintf("API key %q", actor.KeyName)
+		}
+		prompt += fmt.Sprintf("\n\n%s replied without providing the requested secret(s) %s; they were dismissed. Ask again with --secret if you still need them.",
+			who, quotedNames(pendingNames))
+	}
 	if r.Status == Waiting {
 		return e.resumeWaiting(ctx, tx, r, prompt, "reply", recorded, approve)
 	}
@@ -2319,7 +2333,7 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 			return err
 		}
 	}
-	if err := e.dismissPendingSecrets(ctx, tx, r.ID); err != nil {
+	if err := e.dismissPendingSecrets(ctx, tx, r); err != nil {
 		return err
 	}
 	after := Running
@@ -2381,7 +2395,7 @@ func (e *Engine) resumeWaiting(ctx context.Context, tx pgx.Tx, r run, prompt, ki
 				return err
 			}
 		}
-		if err := e.dismissPendingSecrets(ctx, tx, r.ID); err != nil {
+		if err := e.dismissPendingSecrets(ctx, tx, r); err != nil {
 			return err
 		}
 		if err := e.event(ctx, tx, r, "queued", nil, nil, why); err != nil {
@@ -2430,7 +2444,7 @@ func (e *Engine) resumeWaiting(ctx context.Context, tx pgx.Tx, r run, prompt, ki
 			return err
 		}
 	}
-	if err := e.dismissPendingSecrets(ctx, tx, r.ID); err != nil {
+	if err := e.dismissPendingSecrets(ctx, tx, r); err != nil {
 		return err
 	}
 	now := e.Now()

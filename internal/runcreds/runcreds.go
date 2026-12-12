@@ -541,6 +541,13 @@ func (s *Store) MintHostGateway(ctx context.Context, accountID int64, host strin
 	return sec, g, nil
 }
 
+// ValidClientName reports whether name, trimmed, can name a client gateway token: one line of at
+// most 100 bytes with no control characters, and nothing agent text refuses.
+func ValidClientName(name string) bool {
+	return name != "" && name == strings.TrimSpace(name) && len(name) <= maxClientNameLen &&
+		!strings.ContainsFunc(name, func(r rune) bool { return r < ' ' || r == 0x7f }) && agenttext.Validate(name) == nil
+}
+
 // MintClientGateway issues a client gateway token: a host-scoped igt_ bound to spec.Host, which
 // must be one of the account's hosts (else ErrNotFound), for model providers only (ClientProviders),
 // named, lasting a year unless asked (at most MaxClientTTL), and with no token cap unless one is
@@ -548,8 +555,7 @@ func (s *Store) MintHostGateway(ctx context.Context, accountID int64, host strin
 // off with no warning. It is revoked like any gateway token (RevokeGateway).
 func (s *Store) MintClientGateway(ctx context.Context, accountID int64, spec ClientGatewaySpec) (Secret, Gateway, error) {
 	name := strings.TrimSpace(spec.Name)
-	if name == "" || len(name) > maxClientNameLen || strings.ContainsFunc(name, func(r rune) bool { return r < ' ' || r == 0x7f }) ||
-		agenttext.Validate(name) != nil || spec.Host == "" {
+	if !ValidClientName(name) || spec.Host == "" {
 		return Secret{}, Gateway{}, ErrBadRequest
 	}
 	gs, err := GatewaySpec{Providers: spec.Providers, BudgetUSD: spec.BudgetUSD, CapTokens: spec.CapTokens, TTL: spec.TTL}.clean()

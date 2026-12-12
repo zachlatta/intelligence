@@ -163,3 +163,55 @@ func TestRemovingAHostEndsItsClientGatewayTokens(t *testing.T) {
 		t.Fatalf("after removing the host: %s, want 0 of 1 live", out)
 	}
 }
+
+// An orchestrator asking for a client gateway token links the account page prefilled:
+// /account?host=<host>&providers=<csv>&name=<name> preselects that host (only one of the account's
+// live hosts), checks those providers (only known ones) and fills in the name. Anything else is
+// ignored, leaving the form as it is with no query.
+func TestAccountPagePrefillsClientGatewayTokenForm(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	keyOf(t, h, "host-a")
+	keyOf(t, h, "host-b")
+	sendReport(t, h, hostReport("host-c", "/w/app"))
+	setArchived(t, h, "host-c", true)
+
+	page := get(t, h, "/account?host=host-b&providers=codex,antigravity&name=T3+Code+on+host-b", nil).Body.String()
+	for _, want := range []string{
+		`<option value="host-a">host-a</option>`,
+		`<option value="host-b" selected>host-b</option>`,
+		`<input type="checkbox" name="providers" value="claude"> Claude`,
+		`<input type="checkbox" name="providers" value="codex" checked> Codex`,
+		`<input type="checkbox" name="providers" value="antigravity" checked> Antigravity`,
+		`id="gateway-token-name" name="name" maxlength="100" placeholder="T3 Code on my laptop" autocomplete="off" required value="T3 Code on host-b"`,
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("prefilled account page lacks %s", want)
+		}
+	}
+
+	// An unknown host, an archived host, unknown providers and an overlong name are ignored.
+	for _, query := range []string{
+		"?host=nope&providers=gemini,muse&name=" + strings.Repeat("x", 101),
+		"?host=host-c",
+		"?host=host-b%0A&providers=",
+	} {
+		page := get(t, h, "/account"+query, nil).Body.String()
+		if strings.Contains(page, " selected>") {
+			t.Errorf("%s: a host is preselected", query)
+		}
+		for _, want := range []string{
+			`<input type="checkbox" name="providers" value="claude" checked> Claude`,
+			`<input type="checkbox" name="providers" value="codex" checked> Codex`,
+			`<input type="checkbox" name="providers" value="antigravity"> Antigravity`,
+			`autocomplete="off" required>`,
+		} {
+			if !strings.Contains(page, want) {
+				t.Errorf("%s: account page lacks the default %s", query, want)
+			}
+		}
+		if strings.Contains(page, "host-c</option>") {
+			t.Errorf("%s: the archived host is offered", query)
+		}
+	}
+}
