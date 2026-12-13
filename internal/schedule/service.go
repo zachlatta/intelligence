@@ -582,9 +582,14 @@ func (s *Service) Update(ctx context.Context, account int64, actor Actor, id str
 		set(&sc.Overlap, p.Overlap)
 		set(&sc.Source, p.Source)
 		if p.Cron != nil || p.Every != nil || p.At != nil {
+			// A new cron keeps the zone the schedule had (a cron one's); only leaving cron clears it.
+			zone := sc.Timezone
 			sc.Cron, sc.Timezone, sc.EverySeconds, sc.RunAt = "", "", nil, nil
 			if p.Cron != nil {
 				sc.Cron = strings.TrimSpace(*p.Cron)
+				if sc.Cron != "" {
+					sc.Timezone = zone
+				}
 			}
 			if p.Every != nil && strings.TrimSpace(*p.Every) != "" {
 				d, err := parseDuration("every", *p.Every, MinEvery, 0)

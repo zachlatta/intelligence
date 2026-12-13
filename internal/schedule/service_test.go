@@ -492,3 +492,35 @@ func TestOrchestratorOverrideAndPlacementReachTheRun(t *testing.T) {
 		t.Fatalf("run host %s orchestrator %s/%s", host, provider, model)
 	}
 }
+
+// TestUpdateKeepsTheTimeZoneUnlessTheCadenceLeavesCron: a new cron keeps the schedule's zone, a
+// zone alone moves a cron schedule, and only every or at clear it.
+func TestUpdateKeepsTheTimeZoneUnlessTheCadenceLeavesCron(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	id := f.create(browser, Spec{Cron: "0 5 * * *", Timezone: "America/New_York"})
+	if err := f.svc.Update(f.ctx, f.account, browser, id, Patch{Cron: ptr("0 6 * * *")}); err != nil {
+		t.Fatal(err)
+	}
+	if s := f.get(id); s.Cron != "0 6 * * *" || s.Timezone != "America/New_York" {
+		t.Fatalf("new cron: cron %q zone %q, want the zone kept", s.Cron, s.Timezone)
+	}
+	if err := f.svc.Update(f.ctx, f.account, browser, id, Patch{Timezone: ptr("Europe/London")}); err != nil {
+		t.Fatal(err)
+	}
+	s := f.get(id)
+	if s.Cron != "0 6 * * *" || s.Timezone != "Europe/London" {
+		t.Fatalf("zone alone: cron %q zone %q", s.Cron, s.Timezone)
+	}
+	if s.NextFireAt == nil || s.NextFireAt.In(mustZone(t, "Europe/London")).Hour() != 6 {
+		t.Fatalf("zone alone: next slot %v, want 06:00 in London", s.NextFireAt)
+	}
+	if err := f.svc.Update(f.ctx, f.account, browser, id, Patch{Every: ptr("2h")}); err != nil {
+		t.Fatal(err)
+	}
+	if s := f.get(id); s.Cron != "" || s.Timezone != "" || s.EverySeconds == nil {
+		t.Fatalf("every: cron %q zone %q every %v, want the zone cleared", s.Cron, s.Timezone, s.EverySeconds)
+	}
+	// A zone on a schedule that is not cron is refused, not ignored.
+	wantStatus(t, f.svc.Update(f.ctx, f.account, browser, id, Patch{Timezone: ptr("Europe/London")}), 400)
+}

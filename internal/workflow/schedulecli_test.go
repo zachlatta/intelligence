@@ -153,3 +153,46 @@ func TestScheduleCLIActionsAndReads(t *testing.T) {
 		}
 	}
 }
+
+// TestScheduleCLIUpdateTakesAZoneAloneAndSaysWhatItDid: --tz alone moves a cron schedule to
+// another zone, and pause and resume say so in plain words.
+func TestScheduleCLIUpdateTakesAZoneAloneAndSaysWhatItDid(t *testing.T) {
+	t.Parallel()
+	keyFile := filepath.Join(t.TempDir(), "host.key")
+	if err := os.WriteFile(keyFile, []byte("test-host-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var bodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		bodies = append(bodies, body)
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+	env := map[string]string{"HOST_SERVER": srv.URL, "HOST_KEY_FILE": keyFile}
+	id := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	run := func(args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		code := ScheduleCLI(context.Background(), args, func(k string) string { return env[k] }, strings.NewReader(""), &out, &errBuf, srv.Client())
+		return code, out.String(), errBuf.String()
+	}
+	code, _, errText := run("update", id, "--tz", "Europe/London")
+	if code != 0 {
+		t.Fatalf("update --tz alone: exit %d: %s", code, errText)
+	}
+	mu.Lock()
+	last := bodies[len(bodies)-1]
+	mu.Unlock()
+	if last["timezone"] != "Europe/London" || len(last) != 1 {
+		t.Errorf("update --tz body %+v: want only the zone", last)
+	}
+	for cmd, want := range map[string]string{"pause": "paused schedule " + id + "\n", "resume": "resumed schedule " + id + "\n"} {
+		if code, out, errText := run(cmd, id); code != 0 || out != want {
+			t.Errorf("%s: exit %d out %q (%s), want %q", cmd, code, out, errText, want)
+		}
+	}
+}

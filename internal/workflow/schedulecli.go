@@ -25,7 +25,8 @@ const ScheduleCLIUsage = `usage: intelligence schedule ls [--json]
                                     [--overlap skip|queue|allow] [--catch-up <duration>]
                                     [--max-runs <n>] [--expires-at <RFC 3339> | --expires-in <duration>]
                                     [--source <text>] [--paused]
-       intelligence schedule update <id> [any create flag]
+       intelligence schedule update <id> [any create flag] (only what it names changes; a new
+                                    --cron keeps the zone, and --tz alone moves a cron schedule)
        intelligence schedule pause|resume|run|delete <id>
 
 A workflow schedule starts a run of a workflow, with the same input each time, on a cadence: a
@@ -121,7 +122,7 @@ func ScheduleCLI(ctx context.Context, args []string, getenv func(string) string,
 		case "delete":
 			fmt.Fprintf(stdout, "deleted schedule %s; its runs stay\n", id)
 		default:
-			fmt.Fprintf(stdout, "%sd schedule %s\n", strings.TrimSuffix(cmd, "e"), id)
+			fmt.Fprintf(stdout, "%s schedule %s\n", map[string]string{"pause": "paused", "resume": "resumed"}[cmd], id)
 		}
 		return 0
 	case "create", "update":
@@ -255,7 +256,8 @@ func scheduleFlags(cmd string, args []string, stdin io.Reader) (map[string]any, 
 		}
 		body["paused"] = true
 	}
-	if set["tz"] && !set["cron"] {
+	// On update, --tz alone moves a cron schedule to another zone (the server refuses it on any other).
+	if set["tz"] && (set["every"] || set["at"] || cmd == "create" && !set["cron"]) {
 		return nil, errors.New("--tz goes with --cron")
 	}
 	cadences := 0

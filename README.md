@@ -1985,7 +1985,7 @@ it, so the agent can stop it when its work is done.
 `"every": "2h"`, or `"at"`; and optionally `"host"`, `"repo"`, `"provider"`, `"model"`,
 `"thinking"`, `"overlap"`, `"catchUp"`, `"maxRuns"`, `"expiresAt"`, `"source"`, `"paused"`) makes
 one: `201 {"id", "status", "nextFireAt"}`. `PUT /api/workflow-schedules/{id}` changes the fields it
-names (`"maxRuns": 0` and `"expiresAt": ""` clear them; a cadence field replaces the cadence),
+names (`"maxRuns": 0` and `"expiresAt": ""` clear them; a cadence field replaces the cadence; a new `"cron"` keeps the schedule's `"timezone"` unless it names one, `"timezone"` alone moves a cron schedule, and `"every"` or `"at"` clears it),
 `DELETE` deletes it (its runs stay), and `POST .../pause`, `.../resume`, `.../approve` (browser
 only) and `.../run` (a run now, outside the cadence: `201 {"runId"}`) act on it. Each takes a
 signed-in browser session or a host's bearer key. `/schedules` lists them above the Paseo daemon
