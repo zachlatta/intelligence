@@ -27,6 +27,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/hostwatch"
 	"github.com/zachlatta/intelligence/internal/pdwtokens"
 	"github.com/zachlatta/intelligence/internal/runcreds"
+	"github.com/zachlatta/intelligence/internal/schedule"
 	"github.com/zachlatta/intelligence/internal/scheduler"
 	"github.com/zachlatta/intelligence/internal/secretbox"
 	"github.com/zachlatta/intelligence/internal/secretbroker"
@@ -49,6 +50,9 @@ type Config struct {
 	// the notifications give times in.
 	HostAlerts     hostwatch.Notifier
 	NotifyLocation *time.Location
+	// WorkflowScheduleInterval is how often due workflow schedules are fired (default
+	// schedule.Interval).
+	WorkflowScheduleInterval time.Duration
 	// VoiceMemoInterval is how often PDW's voice memo feed is read (default voicememo.Interval).
 	VoiceMemoInterval time.Duration
 	// Context is the server's lifetime: its listener for fleet changes stops when it ends. Default: never.
@@ -140,8 +144,9 @@ type app struct {
 	store            *accounts.Store
 	reg              *fleet.Registry // as the owner: for the host streams and for writes
 	changes          *fleet.Changes
-	wf               *workflow.Engine // as the owner: workflows and their runs
-	mail             *email.Service   // reads connected mailboxes; nil when email triggers are off
+	wf               *workflow.Engine  // as the owner: workflows and their runs
+	schedules        *schedule.Service // workflow schedules: fires them and changes them
+	mail             *email.Service    // reads connected mailboxes; nil when email triggers are off
 	broker           *subbroker.Broker
 	pdwTokens        *pdwtokens.Issuer   // nil: hosts get no PDW access
 	runCreds         *runcreds.Store     // V2 run credentials (irt_) and gateway tokens (igt_)
@@ -251,6 +256,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	a.wf.NotifyAccount = cfg.PDWAccount
 	a.wf.SecretBox = cfg.SecretBox
 	a.wf.Logf = cfg.AdmissionLogf
+	a.schedules = &schedule.Service{DB: cfg.DB, Engine: a.wf, Now: cfg.Now, Started: a.kickQueue}
 	a.broker = &subbroker.Broker{DB: cfg.DB, Box: cfg.SecretBox, Endpoints: cfg.BrokerEndpoints, Now: cfg.Now}
 	a.runCreds = &runcreds.Store{DB: cfg.DB, Now: cfg.Now, DefaultCapTokens: cfg.GatewayDefaultCapTokens}
 	a.secretAdmin = &secretbroker.Admin{DB: cfg.DB, Now: cfg.Now}
@@ -310,6 +316,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 			sched.Launch = a.wf.LaunchContainer
 		}
 		go sched.Run(cfg.Context, cfg.SchedulerInterval)
+		go a.schedules.Run(cfg.Context, cfg.WorkflowScheduleInterval) // workflow schedules: fires their due slots
 		go a.wf.RunStartRetries(cfg.Context)
 		go a.wf.RunStallWatchdog(cfg.Context)
 		go a.wf.RunInterruptionRecovery(cfg.Context)
@@ -464,7 +471,10 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("GET /hosts/{host}/agents/{agent}/entries/{seq}", a.page(func(v viewer) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) { transcriptEntry(cfg, v.reg, w, r) }
 	}))
-	mux.HandleFunc("GET /schedules", a.page(func(v viewer) http.HandlerFunc { return schedulesPage(cfg, v.reg) }))
+	mux.HandleFunc("GET /schedules", a.page(func(v viewer) http.HandlerFunc { return schedulesPage(cfg, v) }))
+	mux.HandleFunc("GET /schedules/new", a.page(func(v viewer) http.HandlerFunc { return newWorkflowSchedulePage(cfg, v) }))
+	mux.HandleFunc("GET /schedules/{id}", a.page(func(v viewer) http.HandlerFunc { return workflowSchedulePage(cfg, v) }))
+	a.routeWorkflowSchedules(mux)
 	mux.HandleFunc("GET /hosts/{host}/schedules/new", a.page(func(v viewer) http.HandlerFunc { return newSchedulePage(cfg, v.reg) }))
 	mux.HandleFunc("GET /hosts/{host}/schedules/{id}", a.page(func(v viewer) http.HandlerFunc { return schedulePage(cfg, v.reg) }))
 	// workflows: written through the API, read through the account's role; a host's agents move runs with its key

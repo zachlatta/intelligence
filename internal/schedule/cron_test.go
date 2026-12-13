@@ -132,3 +132,29 @@ func TestParseCronRefusesBadExpressions(t *testing.T) {
 		}
 	}
 }
+
+func TestCadenceText(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2026, 12, 14, 17, 59, 0, 0, time.UTC)
+	for _, tt := range []struct {
+		cron  string
+		every *int
+		at    *time.Time
+		want  string
+	}{
+		{"0 5 * * *", nil, nil, "daily at 05:00"},
+		{"0 10 * * 1-5", nil, nil, "weekdays at 10:00"},
+		{"0 13 * * 0", nil, nil, "Sundays at 13:00"},
+		{"30 * * * *", nil, nil, "hourly at :30"},
+		{"0 6-22/2 * * *", nil, nil, "cron 0 6-22/2 * * *"},
+		{"05 5 * * *", nil, nil, "cron 05 5 * * *"},
+		{"", ptr(7200), nil, "every 2h"},
+		{"", ptr(5400), nil, "every 1h30m"},
+		{"", ptr(60), nil, "every 1m"},
+		{"", nil, &at, "once at 2026-12-14 17:59 UTC"},
+	} {
+		if got := CadenceText(tt.cron, tt.every, tt.at); got != tt.want {
+			t.Errorf("%q %v %v: %q, want %q", tt.cron, tt.every, tt.at, got, tt.want)
+		}
+	}
+}

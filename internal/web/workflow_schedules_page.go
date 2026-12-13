@@ -1,0 +1,166 @@
+package web
+
+import (
+	"context"
+	_ "embed"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/zachlatta/intelligence/internal/schedule"
+)
+
+// The workflow schedule pages read through the account's role (workflow_schedule_status,
+// workflow_schedules, workflow_schedule_firings) and change schedules only through
+// /api/workflow-schedules (workflow_schedules.ts).
+
+//go:embed workflow_schedules.html
+var workflowSchedulesHTML string
+
+// wsRow is one row of workflow_schedule_status.
+type wsRow struct {
+	ID, Name, Status, WorkflowID, WorkflowName, Cron, Timezone, Host, Repo, Overlap string
+	LastOutcome, LastRunID, LastRunStatus, CreatedBy, Source, EndReason             string
+	EverySeconds                                                                    *int
+	RunAt, NextFireAt, LastFiredAt                                                  *time.Time
+	FiredCount                                                                      int
+	Live, Started, Skipped, Missed, Refused                                         int64
+}
+
+// Cadence is when it runs, in words.
+func (r wsRow) Cadence() string { return schedule.CadenceText(r.Cron, r.EverySeconds, r.RunAt) }
+
+func readWorkflowSchedules(ctx context.Context, p *pgxpool.Pool) ([]wsRow, error) {
+	rows, err := p.Query(ctx, `SELECT id::text, name, status, workflow_id::text, workflow_name, cron, timezone, every_seconds, run_at,
+		host, repo, overlap, next_fire_at, last_fired_at, fired_count, coalesce(last_outcome, ''), coalesce(last_run_id::text, ''),
+		coalesce(last_run_status, ''), live_runs, started, skipped, missed, refused, created_by, source, end_reason
+		FROM workflow_schedule_status
+		ORDER BY CASE status WHEN 'pending_approval' THEN 0 WHEN 'active' THEN 1 WHEN 'paused' THEN 2 ELSE 3 END, next_fire_at NULLS LAST, name`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (wsRow, error) {
+		var s wsRow
+		err := r.Scan(&s.ID, &s.Name, &s.Status, &s.WorkflowID, &s.WorkflowName, &s.Cron, &s.Timezone, &s.EverySeconds, &s.RunAt,
+			&s.Host, &s.Repo, &s.Overlap, &s.NextFireAt, &s.LastFiredAt, &s.FiredCount, &s.LastOutcome, &s.LastRunID,
+			&s.LastRunStatus, &s.Live, &s.Started, &s.Skipped, &s.Missed, &s.Refused, &s.CreatedBy, &s.Source, &s.EndReason)
+		return s, err
+	})
+}
+
+// wsFiring is one row of a schedule's firing history.
+type wsFiring struct {
+	Slot, At                                       time.Time
+	Kind, Outcome, Reason, RunID, RunStatus, Actor string
+}
+
+func readFirings(ctx context.Context, p *pgxpool.Pool, id string) ([]wsFiring, error) {
+	rows, err := p.Query(ctx, `SELECT f.slot, f.created_at, f.kind, f.outcome, f.reason, coalesce(f.run_id::text, ''), coalesce(r.status, ''), f.actor
+		FROM workflow_schedule_firings f LEFT JOIN workflow_runs r ON r.id = f.run_id
+		WHERE f.schedule_id = $1 ORDER BY f.created_at DESC, f.id DESC LIMIT 100`, id)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (wsFiring, error) {
+		var f wsFiring
+		err := r.Scan(&f.Slot, &f.At, &f.Kind, &f.Outcome, &f.Reason, &f.RunID, &f.RunStatus, &f.Actor)
+		return f, err
+	})
+}
+
+type namedOption struct{ ID, Name string }
+
+// scheduleChoices are what a schedule form offers: the account's workflows, hosts and
+// repositories.
+func scheduleChoices(ctx context.Context, p *pgxpool.Pool) (workflows []namedOption, hosts, repos []string, err error) {
+	rows, err := p.Query(ctx, "SELECT id::text, name FROM workflows WHERE deleted_at IS NULL ORDER BY lower(name), id")
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if workflows, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (namedOption, error) {
+		var o namedOption
+		return o, r.Scan(&o.ID, &o.Name)
+	}); err != nil {
+		return nil, nil, nil, err
+	}
+	rows, err = p.Query(ctx, "SELECT name FROM host_status WHERE NOT archived ORDER BY name")
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if hosts, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
+		return nil, nil, nil, err
+	}
+	rows, err = p.Query(ctx, "SELECT DISTINCT directory FROM host_repositories ORDER BY directory")
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	repos, err = pgx.CollectRows(rows, pgx.RowTo[string])
+	return workflows, hosts, repos, err
+}
+
+// runScheduleRef is the schedule that started a run, for its page.
+type runScheduleRef struct{ ID, Name, When string }
+
+func readRunSchedule(ctx context.Context, p *pgxpool.Pool, run string) (*runScheduleRef, error) {
+	var ref runScheduleRef
+	var cron string
+	var every *int
+	var at *time.Time
+	err := p.QueryRow(ctx, `SELECT s.id::text, s.name, s.cron, s.every_seconds, s.run_at FROM workflow_runs r
+		JOIN workflow_schedules s ON s.id = r.schedule_id WHERE r.id::text = $1`, run).Scan(&ref.ID, &ref.Name, &cron, &every, &at)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	ref.When = schedule.CadenceText(cron, every, at)
+	return &ref, nil
+}
+
+func workflowSchedulePage(cfg Config, v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s, err := schedule.Load(r.Context(), v.pool, r.PathValue("id"))
+		if errors.Is(err, schedule.ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		firings, err := readFirings(r.Context(), v.pool, s.ID)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		workflows, hosts, repos, err := scheduleChoices(r.Context(), v.pool)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		var workflowName string
+		for _, o := range workflows {
+			if o.ID == s.WorkflowID {
+				workflowName = o.Name
+			}
+		}
+		renderSchedules(w, "wfschedule", map[string]any{"Version": cfg.Version, "Now": cfg.Now(), "S": s, "WorkflowName": workflowName,
+			"Firings": firings, "Workflows": workflows, "Hosts": hosts, "Repos": repos, "Dictation": dictationPath(cfg)})
+	}
+}
+
+func newWorkflowSchedulePage(cfg Config, v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		workflows, hosts, repos, err := scheduleChoices(r.Context(), v.pool)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		renderSchedules(w, "newwfschedule", map[string]any{"Version": cfg.Version, "Now": cfg.Now(), "Workflows": workflows,
+			"Hosts": hosts, "Repos": repos, "Chosen": r.URL.Query().Get("workflow"), "Dictation": dictationPath(cfg)})
+	}
+}

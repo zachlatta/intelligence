@@ -90,9 +90,12 @@
 {{define "schedules"}}{{template "schedhead" "Schedules"}}
 <main class="container page" data-command-sql="{{.CommandSQL}}">
 <div class="page-head"><div><h1>Schedules</h1>
-<p class="sub">Prompts each host's Paseo runs on a cadence, each time in a new agent.</p></div></div>
+<p class="sub">Workflow schedules start workflow runs on a cadence. Below them, the schedules each host's Paseo daemon runs itself.</p></div></div>
 <p id="progress" class="progress"></p>
-{{if not .Count}}<p class="empty-state">No schedules yet.{{if .Hosts}} Make one on a host below.{{end}}</p>{{end}}
+{{template "wssection" .}}
+<div class="host-head" id="paseo-schedules"><h2>Paseo daemon schedules</h2><span class="meta">{{.Count}} schedule{{if ne .Count 1}}s{{end}}</span></div>
+<p class="sub">A prompt a host's Paseo daemon runs on a cadence, each time in a new agent. They live on that host only.</p>
+{{if not .Count}}<p class="empty-state">No schedules on any host's Paseo daemon.</p>{{end}}
 {{range .Hosts}}
 <div class="host-head" id="{{.Host.Report.Name}}">
   <span class="dot {{if .Host.Online}}online{{else}}offline{{end}}" title="{{if .Host.Online}}online{{else}}offline{{end}}"></span>
@@ -125,6 +128,7 @@
 <footer title="{{.Version}}">version {{short .Version}}</footer>
 </main>
 {{template "schedjs"}}
+<script src="/workflow_schedules.js" defer></script>
 </body>
 </html>
 {{end}}

@@ -189,6 +189,9 @@ type Service struct {
 	DB     *pgxpool.Pool
 	Engine *workflow.Engine
 	Now    func() time.Time // default time.Now
+	// Started, when set, is called after a tick's transaction started a run (the server kicks
+	// its run queue, so the run need not wait for the queue's next pass).
+	Started func(context.Context)
 }
 
 func (s *Service) now() time.Time {
@@ -264,6 +267,56 @@ func (s *Service) Get(ctx context.Context, account int64, id string) (Schedule, 
 		return Schedule{}, ErrNotFound
 	}
 	return scanSchedule(s.DB.QueryRow(ctx, "SELECT "+scheduleColumns+" FROM workflow_schedules WHERE id = $1 AND account_id = $2", id, account))
+}
+
+// Load reads schedule id through q, a pool or transaction that reads as an account (its
+// read-only role, whose row-level security keeps other accounts' schedules out).
+func Load(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, id string) (Schedule, error) {
+	if !validID(id) {
+		return Schedule{}, ErrNotFound
+	}
+	return scanSchedule(q.QueryRow(ctx, "SELECT "+scheduleColumns+" FROM workflow_schedules WHERE id = $1", id))
+}
+
+// Cadence says when s runs, in words where it can: "daily at 05:00", "every 2h", "once at …".
+func (s Schedule) Cadence() string {
+	return CadenceText(s.Cron, s.EverySeconds, s.RunAt)
+}
+
+// CadenceText is a cadence in words.
+func CadenceText(cron string, everySeconds *int, at *time.Time) string {
+	switch {
+	case at != nil:
+		return "once at " + at.UTC().Format("2006-01-02 15:04 UTC")
+	case everySeconds != nil:
+		d := (time.Duration(*everySeconds) * time.Second).String()
+		if strings.HasSuffix(d, "m0s") {
+			d = strings.TrimSuffix(d, "0s")
+		}
+		if strings.HasSuffix(d, "h0m") {
+			d = strings.TrimSuffix(d, "0m")
+		}
+		return "every " + d
+	}
+	f := strings.Fields(cron)
+	if len(f) == 5 && f[2] == "*" && f[3] == "*" {
+		days := map[string]string{"*": "daily", "1-5": "weekdays", "0,6": "weekends", "6,0": "weekends", "0": "Sundays", "7": "Sundays",
+			"1": "Mondays", "2": "Tuesdays", "3": "Wednesdays", "4": "Thursdays", "5": "Fridays", "6": "Saturdays"}
+		var h, m int
+		_, errM := fmt.Sscanf(f[0], "%d", &m)
+		_, errH := fmt.Sscanf(f[1], "%d", &h)
+		okM := errM == nil && fmt.Sprint(m) == f[0]
+		okH := errH == nil && fmt.Sprint(h) == f[1]
+		switch {
+		case okM && f[1] == "*" && f[4] == "*":
+			return fmt.Sprintf("hourly at :%02d", m)
+		case okM && okH && days[f[4]] != "":
+			return fmt.Sprintf("%s at %02d:%02d", days[f[4]], h, m)
+		}
+	}
+	return "cron " + cron
 }
 
 func validID(id string) bool {
@@ -881,6 +934,9 @@ func (s *Service) fire(ctx context.Context, id string, now time.Time) error {
 	flush()
 	if started {
 		s.Engine.AfterScheduledStarts(ctx)
+		if s.Started != nil {
+			s.Started(ctx)
+		}
 	}
 	return nil
 }

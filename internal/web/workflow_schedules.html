@@ -1,0 +1,179 @@
+{{define "wsstatus"}}{{if eq . "active"}}<span class="badge green">active</span>{{else if eq . "paused"}}<span class="badge orange">paused</span>{{else if eq . "pending_approval"}}<span class="badge blue">waiting for approval</span>{{else}}<span class="badge">{{.}}</span>{{end}}{{end}}
+
+{{define "wsoutcome"}}{{if eq . "started"}}<span class="badge green">started</span>{{else if eq . "skipped"}}<span class="badge orange">skipped</span>{{else if eq . "missed"}}<span class="badge red">missed</span>{{else if eq . "refused"}}<span class="badge red">refused</span>{{else}}<span class="badge">{{.}}</span>{{end}}{{end}}
+
+{{define "wsplace"}}{{if eq .Host "auto"}}any host with room{{else if .Host}}{{.Host}}{{else}}the workflow's host{{end}}{{if .Repo}} · <span class="mono">{{.Repo}}</span>{{end}}{{end}}
+
+{{define "wsactions"}}{{/* . is a wsRow or a schedule.Schedule */}}
+{{if eq .Status "pending_approval"}}<button class="btn sm primary" data-ws-action="approve" data-schedule="{{.ID}}">Approve</button>{{end}}
+{{if eq .Status "active"}}<button class="btn sm" data-ws-action="pause" data-schedule="{{.ID}}">Pause</button>{{end}}
+{{if eq .Status "paused"}}<button class="btn sm" data-ws-action="resume" data-schedule="{{.ID}}">Resume</button>{{end}}
+{{if ne .Status "pending_approval"}}<button class="btn sm" data-ws-action="run" data-schedule="{{.ID}}">Run now</button>{{end}}
+<button class="btn sm ghost" data-ws-action="delete" data-schedule="{{.ID}}" data-confirm="Delete the schedule {{.Name}}? Its runs stay.">Delete</button>
+{{end}}
+
+{{define "wssection"}}{{/* the workflow schedules on /schedules */}}
+<div class="host-head" id="workflow-schedules">
+  <h2>Workflow schedules</h2><span class="meta">{{len .WorkflowSchedules}} schedule{{if ne (len .WorkflowSchedules) 1}}s{{end}}</span>
+  <span class="grow"></span>
+  <a class="btn sm primary" href="/schedules/new">New schedule</a>
+</div>
+<p class="sub">Each slot starts a run of a workflow, placed and queued like any other run. Intelligence fires them, so they outlive any one host.</p>
+{{if .Pending}}<p class="banner">Waiting for your approval: {{.Pending}} schedule{{if ne .Pending 1}}s{{end}} an agent made or changed. They fire only once you approve them.</p>{{end}}
+{{if .WorkflowSchedules}}
+<div class="table-wrap"><table class="table sched-table">
+  <thead><tr><th>Schedule</th><th>When</th><th>Next</th><th>Last</th><th></th></tr></thead>
+  <tbody>
+  {{range .WorkflowSchedules}}
+  <tr>
+    <td><a class="sched-name" href="/schedules/{{.ID}}">{{.Name}}</a> {{template "wsstatus" .Status}}
+      <div class="meta sched-meta">{{.WorkflowName}} · {{template "wsplace" .}}{{if ne .Overlap "skip"}} · overlap {{.Overlap}}{{end}}</div>
+      {{if eq .Status "ended"}}<div class="meta">{{.EndReason}}</div>{{end}}</td>
+    <td class="when-col" data-label="When">{{.Cadence}}{{if .Timezone}}<div class="meta">{{.Timezone}}</div>{{end}}</td>
+    <td class="when-col" data-label="Next">{{with .NextFireAt}}{{until $.Now .}}<div class="meta">{{at . "weekday"}}</div>{{else}}<span class="meta">—</span>{{end}}</td>
+    <td class="when-col" data-label="Last">{{if .LastOutcome}}{{template "wsoutcome" .LastOutcome}}{{end}}{{if .LastRunID}} <a href="/workflow-runs/{{.LastRunID}}">{{.LastRunStatus}}</a>{{end}}
+      <div class="meta">{{.Started}} run{{if ne .Started 1}}s{{end}}{{if .Skipped}}, {{.Skipped}} skipped{{end}}{{if .Missed}}, {{.Missed}} missed{{end}}{{if .Refused}}, {{.Refused}} refused{{end}}</div></td>
+    <td class="act"><div class="sched-actions">{{template "wsactions" .}}</div></td>
+  </tr>
+  {{end}}
+  </tbody>
+</table></div>
+{{else}}<p class="empty-state">No workflow schedules yet. <a href="/schedules/new">Make one</a>.</p>{{end}}
+{{end}}
+
+{{define "wsform"}}{{/* the fields of a workflow schedule; .S is the schedule being edited, or nil */}}
+  <label for="ws-name">Name</label><input id="ws-name" name="name" maxlength="200" required value="{{with .S}}{{.Name}}{{end}}">
+  <label for="ws-workflow">Workflow</label>
+  <select id="ws-workflow" name="workflowId" required>
+    {{range .Workflows}}<option value="{{.ID}}"{{if $.S}}{{if eq .ID $.S.WorkflowID}} selected{{end}}{{else if eq .ID $.Chosen}} selected{{end}}>{{.Name}}</option>{{end}}
+  </select>
+  <label for="ws-input">Input <span class="meta">(what each run is asked to do)</span></label>
+  <textarea id="ws-input" name="input" required rows="8">{{with .S}}{{.Input}}{{end}}</textarea>
+  <label>Runs</label>
+  <div class="fields">
+    <label class="check"><input type="radio" name="cadence" value="cron"{{if or (not .S) .S.Cron}} checked{{end}}> on a cron schedule</label>
+    <label class="check"><input type="radio" name="cadence" value="every"{{if and .S .S.EverySeconds}} checked{{end}}> every so often</label>
+    <label class="check"><input type="radio" name="cadence" value="at"{{if and .S .S.RunAt}} checked{{end}}> once</label>
+  </div>
+  <div class="fields" data-cadence="cron">
+    <div><label for="ws-cron">Cron <span class="meta">(minute hour day month weekday)</span></label>
+      <input id="ws-cron" name="cron" class="mono" placeholder="0 7 * * *" value="{{with .S}}{{.Cron}}{{end}}"></div>
+    <div><label for="ws-timezone">Time zone</label><input id="ws-timezone" name="timezone" placeholder="America/New_York" value="{{with .S}}{{.Timezone}}{{end}}"></div>
+  </div>
+  <div class="fields" data-cadence="every">
+    <div><label for="ws-every">Every <span class="meta">(at least 1m: 30m, 2h, 1h30m)</span></label>
+      <input id="ws-every" name="every" class="mono" placeholder="1h" value="{{with .S}}{{with .EverySeconds}}{{.}}s{{end}}{{end}}"></div>
+  </div>
+  <div class="fields" data-cadence="at">
+    <div><label for="ws-at">At</label><input id="ws-at" name="at" type="datetime-local" data-utc="{{with .S}}{{with .RunAt}}{{.UTC.Format "2006-01-02T15:04:05Z07:00"}}{{end}}{{end}}"></div>
+  </div>
+  <fieldset><legend>Where each run goes</legend>
+  <div class="fields">
+    <div><label for="ws-host">Host</label>
+      <select id="ws-host" name="host">
+        <option value=""{{if and .S (eq .S.Host "")}} selected{{end}}>the workflow's host</option>
+        <option value="auto"{{if and .S (eq .S.Host "auto")}} selected{{end}}>any host with the repository and room</option>
+        {{range .Hosts}}<option value="{{.}}"{{if $.S}}{{if eq . $.S.Host}} selected{{end}}{{end}}>{{.}}</option>{{end}}
+      </select></div>
+    <div><label for="ws-repo">Repository <span class="meta">(for a workflow that finds its project; empty lets it choose)</span></label>
+      <input id="ws-repo" name="repo" class="mono" list="ws-repos" value="{{with .S}}{{.Repo}}{{end}}">
+      <datalist id="ws-repos">{{range .Repos}}<option value="{{.}}">{{end}}</datalist></div>
+  </div>
+  <div class="fields">
+    <div><label for="ws-provider">Orchestrator provider <span class="meta">(empty: the workflow's)</span></label><input id="ws-provider" name="provider" value="{{with .S}}{{.Provider}}{{end}}"></div>
+    <div><label for="ws-model">Model</label><input id="ws-model" name="model" value="{{with .S}}{{.Model}}{{end}}"></div>
+    <div><label for="ws-thinking">Thinking</label><input id="ws-thinking" name="thinking" value="{{with .S}}{{.Thinking}}{{end}}"></div>
+  </div>
+  </fieldset>
+  <fieldset><legend>Rules</legend>
+  <div class="fields">
+    <div><label for="ws-overlap">If the last run is still going</label>
+      <select id="ws-overlap" name="overlap">
+        <option value="skip"{{if and .S (eq .S.Overlap "skip")}} selected{{end}}>skip this slot</option>
+        <option value="queue"{{if and .S (eq .S.Overlap "queue")}} selected{{end}}>start one that waits for it</option>
+        <option value="allow"{{if and .S (eq .S.Overlap "allow")}} selected{{end}}>start one anyway</option>
+      </select></div>
+    <div><label for="ws-catchup">Run a late slot up to <span class="meta">(after a restart)</span></label>
+      <input id="ws-catchup" name="catchUp" class="mono" placeholder="1h" value="{{with .S}}{{.CatchUpSeconds}}s{{end}}"></div>
+  </div>
+  <div class="fields">
+    <div><label for="ws-maxruns">At most <span class="meta">(runs; empty for no limit)</span></label>
+      <input id="ws-maxruns" name="maxRuns" type="number" min="1" step="1" value="{{with .S}}{{with .MaxRuns}}{{.}}{{end}}{{end}}"></div>
+    <div><label for="ws-expires">Until <span class="meta">(optional)</span></label>
+      <input id="ws-expires" name="expiresAt" type="datetime-local" data-utc="{{with .S}}{{with .ExpiresAt}}{{.UTC.Format "2006-01-02T15:04:05Z07:00"}}{{end}}{{end}}"></div>
+  </div>
+  </fieldset>
+{{end}}
+
+{{define "wfschedule"}}{{template "schedhead" .S.Name}}
+<main class="container page mid" data-page="wfschedule">
+<div class="crumbs"><a href="/schedules">Schedules</a><span class="sep">/</span><a href="/schedules#workflow-schedules">Workflow schedules</a></div>
+<div class="page-head"><div><h1>{{.S.Name}} {{template "wsstatus" .S.Status}}</h1>
+<p class="sub">{{.S.Cadence}}{{if .S.Timezone}} ({{.S.Timezone}}){{end}}{{with .S.NextFireAt}} · next {{until $.Now .}}, {{at . "weekday"}}{{end}}</p></div>
+<div class="actions">{{template "wsactions" .S}}</div></div>
+<p id="progress" class="progress"></p>
+{{if eq .S.Status "pending_approval"}}<p class="banner">An agent ({{.S.UpdatedBy}}) made or changed this schedule. It fires only once you approve it: read its input below first.</p>{{end}}
+<section class="card">
+  <dl class="facts">
+    <dt>Workflow</dt><dd><a href="/workflows/{{.S.WorkflowID}}">{{or .WorkflowName .S.WorkflowID}}</a></dd>
+    <dt>Runs on</dt><dd>{{template "wsplace" .S}}</dd>
+    {{if .S.Provider}}<dt>Orchestrator</dt><dd>{{.S.Provider}} · {{.S.Model}}{{if .S.Thinking}} · {{.S.Thinking}} thinking{{end}}</dd>{{end}}
+    <dt>Cadence</dt><dd>{{if .S.Cron}}<span class="mono">{{.S.Cron}}</span> in {{or .S.Timezone "UTC"}}{{else}}{{.S.Cadence}}{{end}}</dd>
+    <dt>Overlap</dt><dd>{{if eq .S.Overlap "skip"}}a slot is skipped while a run is still going{{else if eq .S.Overlap "queue"}}a slot starts a run that waits for the last one{{else}}a slot starts a run even while one is going{{end}}</dd>
+    <dt>Catch-up</dt><dd>a slot up to {{.S.CatchUpSeconds}}s late still runs</dd>
+    {{with .S.MaxRuns}}<dt>Limit</dt><dd>{{$.S.FiredCount}} of {{.}} runs</dd>{{end}}
+    {{with .S.ExpiresAt}}<dt>Until</dt><dd>{{at . "weekday"}}</dd>{{end}}
+    {{if eq .S.Status "ended"}}<dt>Ended</dt><dd>{{.S.EndReason}}</dd>{{end}}
+    <dt>Made</dt><dd>by {{.S.CreatedBy}} {{ago .Now .S.CreatedAt}}{{if .S.Source}} · from <span class="mono">{{.S.Source}}</span>{{end}}{{with .S.ApprovedAt}} · approved by {{$.S.ApprovedBy}} {{ago $.Now .}}{{end}}</dd>
+    <dt>ID</dt><dd class="mono">{{.S.ID}}</dd>
+  </dl>
+  <p class="prompt-text">{{.S.Input}}</p>
+</section>
+
+<h2 class="section-title">Firings</h2>
+{{if .Firings}}
+<div class="table-wrap"><table class="table">
+  <thead><tr><th>Slot</th><th>What happened</th><th>Run</th></tr></thead>
+  <tbody>
+  {{range .Firings}}
+  <tr>
+    <td>{{at .Slot "weekday"}}<div class="meta">{{if eq .Kind "manual"}}run now by {{.Actor}}{{else}}{{agoAt $.Now .At}}{{end}}</div></td>
+    <td>{{template "wsoutcome" .Outcome}}{{if .Reason}}<div class="meta">{{localText .Reason}}</div>{{end}}</td>
+    <td>{{if .RunID}}<a href="/workflow-runs/{{.RunID}}">{{or .RunStatus "run"}}</a>{{end}}</td>
+  </tr>
+  {{end}}
+  </tbody>
+</table></div>
+{{else}}<p class="empty-state">No slot has come yet.</p>{{end}}
+
+<h2 class="section-title">Edit</h2>
+<form id="ws-edit" class="card form" data-ws-form="update" data-schedule="{{.S.ID}}"{{if .Dictation}} data-dictation="{{.Dictation}}"{{end}}>
+  {{template "wsform" .}}
+  <div class="form-actions"><button class="btn primary" type="submit">Save</button></div>
+</form>
+<footer title="{{.Version}}">version {{short .Version}}</footer>
+</main>
+<script src="/workflow_schedules.js" defer></script>
+</body>
+</html>
+{{end}}
+
+{{define "newwfschedule"}}{{template "schedhead" "New schedule"}}
+<main class="container page narrow" data-page="newwfschedule">
+<div class="crumbs"><a href="/schedules">Schedules</a><span class="sep">/</span><a href="/schedules#workflow-schedules">Workflow schedules</a></div>
+<div class="page-head"><div><h1>New schedule</h1>
+<p class="sub">Each slot starts a run of a workflow with this input, placed and queued like any other run.</p></div></div>
+{{if .Workflows}}
+<form id="ws-new" class="card form" data-ws-form="create"{{if .Dictation}} data-dictation="{{.Dictation}}"{{end}}>
+  {{template "wsform" .}}
+  <label class="check"><input type="checkbox" name="runNow"> run it once now, too</label>
+  <div class="form-actions"><button class="btn primary" type="submit">Make schedule</button><a class="btn" href="/schedules">Cancel</a></div>
+  <p id="progress" class="progress"></p>
+</form>
+{{else}}<p class="empty-state">Make a <a href="/workflows">workflow</a> first: a schedule starts runs of one.</p>{{end}}
+<footer title="{{.Version}}">version {{short .Version}}</footer>
+</main>
+<script src="/workflow_schedules.js" defer></script>
+</body>
+</html>
+{{end}}

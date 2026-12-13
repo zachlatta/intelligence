@@ -44,20 +44,24 @@ var workflowsEditorJS []byte
 //go:embed dist/workflows_run.js
 var workflowsRunJS []byte
 
+//go:embed dist/workflow_schedules.js
+var workflowSchedulesJS []byte
+
 var (
-	proposalsBadgeScript  = asset("proposalsbadge.js", "text/javascript; charset=utf-8", proposalsBadgeJS)
-	archiveScript         = asset("archive.js", "text/javascript; charset=utf-8", archiveJS)
-	emailScript           = asset("email.js", "text/javascript; charset=utf-8", emailJS)
-	hostsScript           = asset("hosts.js", "text/javascript; charset=utf-8", hostsJS)
-	hostResourcesScript   = asset("hostresources.js", "text/javascript; charset=utf-8", hostResourcesJS)
-	accountScript         = asset("account.js", "text/javascript; charset=utf-8", accountJS)
-	proposalsScript       = asset("proposals.js", "text/javascript; charset=utf-8", proposalsJS)
-	schedulesScript       = asset("schedules.js", "text/javascript; charset=utf-8", schedulesJS)
-	spawnScript           = asset("spawn.js", "text/javascript; charset=utf-8", spawnJS)
-	transcriptScript      = asset("transcript.js", "text/javascript; charset=utf-8", transcriptJS)
-	workflowsListScript   = asset("workflows_list.js", "text/javascript; charset=utf-8", workflowsListJS)
-	workflowsEditorScript = asset("workflows_editor.js", "text/javascript; charset=utf-8", workflowsEditorJS)
-	workflowsRunScript    = asset("workflows_run.js", "text/javascript; charset=utf-8", workflowsRunJS)
+	proposalsBadgeScript    = asset("proposalsbadge.js", "text/javascript; charset=utf-8", proposalsBadgeJS)
+	archiveScript           = asset("archive.js", "text/javascript; charset=utf-8", archiveJS)
+	emailScript             = asset("email.js", "text/javascript; charset=utf-8", emailJS)
+	hostsScript             = asset("hosts.js", "text/javascript; charset=utf-8", hostsJS)
+	hostResourcesScript     = asset("hostresources.js", "text/javascript; charset=utf-8", hostResourcesJS)
+	accountScript           = asset("account.js", "text/javascript; charset=utf-8", accountJS)
+	proposalsScript         = asset("proposals.js", "text/javascript; charset=utf-8", proposalsJS)
+	schedulesScript         = asset("schedules.js", "text/javascript; charset=utf-8", schedulesJS)
+	spawnScript             = asset("spawn.js", "text/javascript; charset=utf-8", spawnJS)
+	transcriptScript        = asset("transcript.js", "text/javascript; charset=utf-8", transcriptJS)
+	workflowsListScript     = asset("workflows_list.js", "text/javascript; charset=utf-8", workflowsListJS)
+	workflowsEditorScript   = asset("workflows_editor.js", "text/javascript; charset=utf-8", workflowsEditorJS)
+	workflowsRunScript      = asset("workflows_run.js", "text/javascript; charset=utf-8", workflowsRunJS)
+	workflowSchedulesScript = asset("workflow_schedules.js", "text/javascript; charset=utf-8", workflowSchedulesJS)
 )
 
 func pageScriptRoutes(mux *http.ServeMux) {
@@ -74,4 +78,5 @@ func pageScriptRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /workflows_list.js", workflowsListScript)
 	mux.HandleFunc("GET /workflows_editor.js", workflowsEditorScript)
 	mux.HandleFunc("GET /workflows_run.js", workflowsRunScript)
+	mux.HandleFunc("GET /workflow_schedules.js", workflowSchedulesScript)
 }

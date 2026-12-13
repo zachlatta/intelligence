@@ -31,7 +31,7 @@ var schedulesHTML string
 var schedulesTmpl = template.Must(template.New("schedules").Funcs(localFuncs).Funcs(template.FuncMap{
 	"short": short, "ago": ago, "until": nextIn, "cadence": cadence, "dur": runDuration,
 	"localInput": localInput, "everyText": everyText,
-}).Parse(spawnHTML + layoutHTML + schedulesHTML))
+}).Parse(spawnHTML + layoutHTML + schedulesHTML + workflowSchedulesHTML))
 
 func renderSchedules(w http.ResponseWriter, name string, data map[string]any) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -46,8 +46,22 @@ type hostSchedules struct {
 	Schedules []fleet.ScheduleView
 }
 
-func schedulesPage(cfg Config, reg *fleet.Registry) http.HandlerFunc {
+// schedulesPage is every schedule: the account's workflow schedules, then each host's Paseo
+// daemon schedules.
+func schedulesPage(cfg Config, v viewer) http.HandlerFunc {
+	reg := v.reg
 	return func(w http.ResponseWriter, r *http.Request) {
+		workflowSchedules, err := readWorkflowSchedules(r.Context(), v.pool)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		pending := 0
+		for _, s := range workflowSchedules {
+			if s.Status == "pending_approval" {
+				pending++
+			}
+		}
 		hosts, err := reg.List(r.Context())
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -74,7 +88,7 @@ func schedulesPage(cfg Config, reg *fleet.Registry) http.HandlerFunc {
 			groups = append(groups, g)
 		}
 		renderSchedules(w, "schedules", map[string]any{"Version": cfg.Version, "Now": cfg.Now(), "Hosts": groups,
-			"Count": len(list), "CommandSQL": scheduleCommandSQL})
+			"Count": len(list), "CommandSQL": scheduleCommandSQL, "WorkflowSchedules": workflowSchedules, "Pending": pending})
 	}
 }
 
