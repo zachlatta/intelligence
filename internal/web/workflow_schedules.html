@@ -94,7 +94,7 @@
         <option value="allow"{{if and .S (eq .S.Overlap "allow")}} selected{{end}}>start one anyway</option>
       </select></div>
     <div><label for="ws-catchup">Run a late slot up to <span class="meta">(after a restart)</span></label>
-      <input id="ws-catchup" name="catchUp" class="mono" placeholder="1h" value="{{with .S}}{{.CatchUpSeconds}}s{{end}}"></div>
+      <input id="ws-catchup" name="catchUp" class="mono" placeholder="1h" value="{{with .S}}{{.CatchUpText}}{{end}}"></div>
   </div>
   <div class="fields">
     <div><label for="ws-maxruns">At most <span class="meta">(runs; empty for no limit)</span></label>
@@ -120,7 +120,7 @@
     {{if .S.Provider}}<dt>Orchestrator</dt><dd>{{.S.Provider}} · {{.S.Model}}{{if .S.Thinking}} · {{.S.Thinking}} thinking{{end}}</dd>{{end}}
     <dt>Cadence</dt><dd>{{if .S.Cron}}<span class="mono">{{.S.Cron}}</span> in {{or .S.Timezone "UTC"}}{{else}}{{.S.Cadence}}{{end}}</dd>
     <dt>Overlap</dt><dd>{{if eq .S.Overlap "skip"}}a slot is skipped while a run is still going{{else if eq .S.Overlap "queue"}}a slot starts a run that waits for the last one{{else}}a slot starts a run even while one is going{{end}}</dd>
-    <dt>Catch-up</dt><dd>a slot up to {{.S.CatchUpSeconds}}s late still runs</dd>
+    <dt>Catch-up</dt><dd>a slot up to {{.S.CatchUpText}} late still runs</dd>
     {{with .S.MaxRuns}}<dt>Limit</dt><dd>{{$.S.FiredCount}} of {{.}} runs</dd>{{end}}
     {{with .S.ExpiresAt}}<dt>Until</dt><dd>{{at . "weekday"}}</dd>{{end}}
     {{if eq .S.Status "ended"}}<dt>Ended</dt><dd>{{.S.EndReason}}</dd>{{end}}

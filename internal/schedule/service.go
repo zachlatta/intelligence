@@ -959,6 +959,23 @@ func (s *Service) advance(ctx context.Context, tx pgx.Tx, sc *Schedule, c cadenc
 	return save(ctx, tx, *sc, now)
 }
 
+// CatchUpText is the catch-up window as a duration the form and the API take back: "1h", "90m",
+// "1h30m", "168h".
+func (s Schedule) CatchUpText() string {
+	d := time.Duration(s.CatchUpSeconds) * time.Second
+	switch {
+	case d == 0:
+		return "0s"
+	case d%time.Hour == 0:
+		return fmt.Sprintf("%dh", int(d/time.Hour))
+	case d < time.Hour && d%time.Minute == 0:
+		return fmt.Sprintf("%dm", int(d/time.Minute))
+	case d%time.Minute == 0:
+		return fmt.Sprintf("%dh%dm", int(d/time.Hour), int(d%time.Hour/time.Minute))
+	}
+	return fmt.Sprintf("%ds", s.CatchUpSeconds)
+}
+
 func humanDuration(d time.Duration) string {
 	switch {
 	case d < time.Minute:

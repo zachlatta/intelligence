@@ -1,5 +1,13 @@
 [
   {
+    "id": "workflow-schedules",
+    "released": "2026-12-14",
+    "title": "Schedule workflow runs",
+    "summary": "Schedules now lists workflow schedules: each starts a run of a workflow, with the same input, on a cron cadence in a time zone, every so often or once. Intelligence fires them itself, so a schedule outlives any one host, and each run is queued, placed and alerted like any other. Make one with New schedule, then pause, resume, run now or delete it there, or with intelligence schedule on a host; one a host makes waits for your approval.",
+    "media": "workflow-schedules.gif",
+    "mediaAlt": "A local Schedules page with throwaway data lists three workflow schedules with their cadence in words and next run. New schedule opens a form: the name Release notes draft, the workflow Scheduled task, the input Draft release notes from this week's merged changes, and cron 0 16 * * 5. Saving shows the schedule, active, Fridays at 16:00 America/New_York with its next run, and the list then shows it with Pause, Run now and Delete."
+  },
+  {
     "id": "standing-inputs-for-future-runs",
     "released": "2026-12-14",
     "title": "Standing inputs apply automatically to future runs",

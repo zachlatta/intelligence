@@ -158,3 +158,12 @@ func TestCadenceText(t *testing.T) {
 		}
 	}
 }
+
+func TestCatchUpText(t *testing.T) {
+	t.Parallel()
+	for secs, want := range map[int]string{0: "0s", 3600: "1h", 1800: "30m", 5400: "1h30m", 604800: "168h", 90: "90s"} {
+		if got := (Schedule{CatchUpSeconds: secs}).CatchUpText(); got != want {
+			t.Errorf("CatchUpText(%d) = %q, want %q", secs, got, want)
+		}
+	}
+}
