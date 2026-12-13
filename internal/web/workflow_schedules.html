@@ -65,7 +65,7 @@
       <input id="ws-every" name="every" class="mono" placeholder="1h" value="{{with .S}}{{with .EverySeconds}}{{.}}s{{end}}{{end}}"></div>
   </div>
   <div class="fields" data-cadence="at">
-    <div><label for="ws-at">At</label><input id="ws-at" name="at" type="datetime-local" data-utc="{{with .S}}{{with .RunAt}}{{.UTC.Format "2006-01-02T15:04:05Z07:00"}}{{end}}{{end}}"></div>
+    <div><label for="ws-at">At</label><input id="ws-at" name="at" type="datetime-local" data-utc="{{with .S}}{{with .RunAt}}{{rfc3339 .}}{{end}}{{end}}"></div>
   </div>
   <fieldset><legend>Where each run goes</legend>
   <div class="fields">
@@ -100,7 +100,7 @@
     <div><label for="ws-maxruns">At most <span class="meta">(runs; empty for no limit)</span></label>
       <input id="ws-maxruns" name="maxRuns" type="number" min="1" step="1" value="{{with .S}}{{with .MaxRuns}}{{.}}{{end}}{{end}}"></div>
     <div><label for="ws-expires">Until <span class="meta">(optional)</span></label>
-      <input id="ws-expires" name="expiresAt" type="datetime-local" data-utc="{{with .S}}{{with .ExpiresAt}}{{.UTC.Format "2006-01-02T15:04:05Z07:00"}}{{end}}{{end}}"></div>
+      <input id="ws-expires" name="expiresAt" type="datetime-local" data-utc="{{with .S}}{{with .ExpiresAt}}{{rfc3339 .}}{{end}}{{end}}"></div>
   </div>
   </fieldset>
 {{end}}

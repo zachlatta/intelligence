@@ -20,7 +20,7 @@ import (
 //go:embed workflow_schedules.html
 var workflowSchedulesHTML string
 
-// wsRow is one row of workflow_schedule_status.
+// wsRow carries workflow_schedule_status's counts beside the schedule, so the list needs one query.
 type wsRow struct {
 	ID, Name, Status, WorkflowID, WorkflowName, Cron, Timezone, Host, Repo, Overlap string
 	LastOutcome, LastRunID, LastRunStatus, CreatedBy, Source, EndReason             string

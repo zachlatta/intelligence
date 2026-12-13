@@ -131,7 +131,7 @@ type Patch struct {
 	Source     *string    `json:"source,omitempty"`
 }
 
-// Schedule is one row of workflow_schedules.
+// Schedule is a workflow_schedules row; exactly one of Cron, EverySeconds and RunAt is set.
 type Schedule struct {
 	ID             string     `json:"id"`
 	Account        int64      `json:"-"`
@@ -261,7 +261,7 @@ func (c cadence) first(now time.Time) (time.Time, bool) {
 	return c.next(now)
 }
 
-// Get is the account's schedule id.
+// Get reads as the account (RLS), so another account's schedule is ErrNotFound, never forbidden.
 func (s *Service) Get(ctx context.Context, account int64, id string) (Schedule, error) {
 	if !validID(id) {
 		return Schedule{}, ErrNotFound
@@ -285,11 +285,12 @@ func (s Schedule) Cadence() string {
 	return CadenceText(s.Cron, s.EverySeconds, s.RunAt)
 }
 
-// CadenceText is a cadence in words.
+// CadenceText names common cron shapes in words ("weekdays at 10:00") and falls back to the
+// expression; a one-shot instant is RFC 3339 in UTC, for the page to show in the browser's zone.
 func CadenceText(cron string, everySeconds *int, at *time.Time) string {
 	switch {
 	case at != nil:
-		return "once at " + at.UTC().Format("2006-01-02 15:04 UTC")
+		return "once at " + at.UTC().Format(time.RFC3339)
 	case everySeconds != nil:
 		d := (time.Duration(*everySeconds) * time.Second).String()
 		if strings.HasSuffix(d, "m0s") {

@@ -31,6 +31,7 @@ var schedulesHTML string
 var schedulesTmpl = template.Must(template.New("schedules").Funcs(localFuncs).Funcs(template.FuncMap{
 	"short": short, "ago": ago, "until": nextIn, "cadence": cadence, "dur": runDuration,
 	"localInput": localInput, "everyText": everyText,
+	"rfc3339": func(t time.Time) string { return t.UTC().Format(time.RFC3339) },
 }).Parse(spawnHTML + layoutHTML + schedulesHTML + workflowSchedulesHTML))
 
 func renderSchedules(w http.ResponseWriter, name string, data map[string]any) {

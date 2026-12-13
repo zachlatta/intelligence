@@ -151,7 +151,7 @@ func TestCadenceText(t *testing.T) {
 		{"", ptr(7200), nil, "every 2h"},
 		{"", ptr(5400), nil, "every 1h30m"},
 		{"", ptr(60), nil, "every 1m"},
-		{"", nil, &at, "once at 2026-12-14 17:59 UTC"},
+		{"", nil, &at, "once at 2026-12-14T17:59:00Z"},
 	} {
 		if got := CadenceText(tt.cron, tt.every, tt.at); got != tt.want {
 			t.Errorf("%q %v %v: %q, want %q", tt.cron, tt.every, tt.at, got, tt.want)
