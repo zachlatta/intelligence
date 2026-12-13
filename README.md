@@ -1964,8 +1964,8 @@ name as its title, and its input ends with a line naming the schedule and the co
 it, so the agent can stop it when its work is done.
 
 - **Cadence.** One of a five-field cron expression in an IANA time zone (`timezone`, UTC by
-  default; names, ranges, steps and `@daily`-style macros; in a spring-forward gap a slot runs at
-  the first minute after it, and in a fall-back hour once), `every` (at least a minute, counted from
+  default; names, ranges, steps and `@daily`-style macros; a slot in a spring-forward gap runs an
+  hour later, as 02:30 becomes 03:30, and a slot in a fall-back hour runs once), `every` (at least a minute, counted from
   the schedule's creation), or `at` (once).
 - **Overlap.** When a slot comes while the schedule's last run is still live: `skip` (default) the
   slot, `queue` a run that waits for it (a run dependency), or `allow` a second run.
