@@ -82,7 +82,7 @@ func TestScheduleCLICreateResolvesTheWorkflowAndSendsTheSpec(t *testing.T) {
 	code := ScheduleCLI(context.Background(), []string{"create", "--workflow", "Scheduled task", "--name", "Daily briefing",
 		"--input", "@" + prompt, "--cron", "0 5 * * *", "--tz", "America/New_York", "--repo", "/w/desk", "--host", "auto",
 		"--model", "claude-opus-5-5", "--provider", "claude", "--thinking", "high", "--overlap", "queue", "--catch-up", "2h",
-		"--max-runs", "30", "--expires-at", "2027-01-31T00:00:00Z", "--source", "paseo:host-1:5e3e6f58"},
+		"--max-runs", "30", "--expires-at", "2027-01-31T00:00:00Z", "--source", "paseo:host-1:0000abcd"},
 		getenv, strings.NewReader(""), &out, &errBuf, srv.Client())
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, errBuf.String())
@@ -96,7 +96,7 @@ func TestScheduleCLICreateResolvesTheWorkflowAndSendsTheSpec(t *testing.T) {
 		"workflowId": "11111111-2222-3333-4444-555555555555", "name": "Daily briefing", "input": "Write the daily briefing.",
 		"cron": "0 5 * * *", "timezone": "America/New_York", "repo": "/w/desk", "host": "auto", "provider": "claude",
 		"model": "claude-opus-5-5", "thinking": "high", "overlap": "queue", "catchUp": "2h", "maxRuns": float64(30),
-		"expiresAt": "2027-01-31T00:00:00Z", "source": "paseo:host-1:5e3e6f58",
+		"expiresAt": "2027-01-31T00:00:00Z", "source": "paseo:host-1:0000abcd",
 	} {
 		if b[k] != want {
 			t.Errorf("%s = %#v, want %#v", k, b[k], want)
