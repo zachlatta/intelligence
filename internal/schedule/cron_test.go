@@ -159,6 +159,22 @@ func TestCadenceText(t *testing.T) {
 	}
 }
 
+// TestCronAndEveryText: the words both schedule pages (workflow and Paseo daemon) give a cadence.
+func TestCronAndEveryText(t *testing.T) {
+	t.Parallel()
+	for cron, want := range map[string]string{"0 7 * * *": "daily at 07:00", "30 17 * * 1-5": "weekdays at 17:30",
+		"0 3 * * 1": "Mondays at 03:00", "0 */3 * * *": "cron 0 */3 * * *", "15 * * * *": "hourly at :15"} {
+		if got := CronText(cron); got != want {
+			t.Errorf("CronText(%q) = %q, want %q", cron, got, want)
+		}
+	}
+	for d, want := range map[time.Duration]string{30 * time.Minute: "30m", 2 * time.Hour: "2h", 90 * time.Minute: "1h30m", 45 * time.Second: "45s"} {
+		if got := EveryText(d); got != want {
+			t.Errorf("EveryText(%s) = %q, want %q", d, got, want)
+		}
+	}
+}
+
 func TestCatchUpText(t *testing.T) {
 	t.Parallel()
 	for secs, want := range map[int]string{0: "0s", 3600: "1h", 1800: "30m", 5400: "1h30m", 604800: "168h", 90: "90s"} {

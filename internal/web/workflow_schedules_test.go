@@ -84,6 +84,13 @@ func TestWorkflowScheduleAPI(t *testing.T) {
 	if code != http.StatusOK || len(r.Rows) != 1 || r.Rows[0][0] != id || r.Rows[0][1] != "Nightly check" {
 		t.Fatalf("run: %d %+v", code, r)
 	}
+	// The run's page links the schedule that started it.
+	runPage := get(t, h, "/workflow-runs/"+started.RunID, nil)
+	for _, want := range []string{"Started by a schedule", `href="/schedules/` + id + `"`, "daily at 02:00"} {
+		if !strings.Contains(runPage.Body.String(), want) {
+			t.Errorf("run page misses %q", want)
+		}
+	}
 	// Overlap skip: a second run now while it is live is refused.
 	if rec := call(t, h, http.MethodPost, "/api/workflow-schedules/"+id+"/run", `{}`, sameOriginFetch); rec.Code != http.StatusConflict {
 		t.Fatalf("second run now = %d %s, want 409", rec.Code, rec.Body)

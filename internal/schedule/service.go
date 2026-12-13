@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"time"
 	_ "time/tzdata" // schedules name IANA zones, whatever the image has
@@ -292,32 +293,43 @@ func CadenceText(cron string, everySeconds *int, at *time.Time) string {
 	case at != nil:
 		return "once at " + at.UTC().Format(time.RFC3339)
 	case everySeconds != nil:
-		d := (time.Duration(*everySeconds) * time.Second).String()
-		if strings.HasSuffix(d, "m0s") {
-			d = strings.TrimSuffix(d, "0s")
-		}
-		if strings.HasSuffix(d, "h0m") {
-			d = strings.TrimSuffix(d, "0m")
-		}
-		return "every " + d
+		return "every " + EveryText(time.Duration(*everySeconds)*time.Second)
 	}
+	return CronText(cron)
+}
+
+var cronDays = map[string]string{"*": "daily", "1-5": "weekdays", "0,6": "weekends", "6,0": "weekends", "0": "Sundays", "7": "Sundays",
+	"1": "Mondays", "2": "Tuesdays", "3": "Wednesdays", "4": "Thursdays", "5": "Fridays", "6": "Saturdays"}
+
+// CronText is a cron expression in words where it is a common shape ("weekdays at 10:00",
+// "hourly at :30"), else "cron <expr>". The Paseo daemon schedules' page says theirs the same way.
+func CronText(cron string) string {
 	f := strings.Fields(cron)
 	if len(f) == 5 && f[2] == "*" && f[3] == "*" {
-		days := map[string]string{"*": "daily", "1-5": "weekdays", "0,6": "weekends", "6,0": "weekends", "0": "Sundays", "7": "Sundays",
-			"1": "Mondays", "2": "Tuesdays", "3": "Wednesdays", "4": "Thursdays", "5": "Fridays", "6": "Saturdays"}
-		var h, m int
-		_, errM := fmt.Sscanf(f[0], "%d", &m)
-		_, errH := fmt.Sscanf(f[1], "%d", &h)
-		okM := errM == nil && fmt.Sprint(m) == f[0]
-		okH := errH == nil && fmt.Sprint(h) == f[1]
+		m, errM := strconv.Atoi(f[0])
+		h, errH := strconv.Atoi(f[1])
+		okM := errM == nil && strconv.Itoa(m) == f[0]
+		okH := errH == nil && strconv.Itoa(h) == f[1]
 		switch {
 		case okM && f[1] == "*" && f[4] == "*":
 			return fmt.Sprintf("hourly at :%02d", m)
-		case okM && okH && days[f[4]] != "":
-			return fmt.Sprintf("%s at %02d:%02d", days[f[4]], h, m)
+		case okM && okH && cronDays[f[4]] != "":
+			return fmt.Sprintf("%s at %02d:%02d", cronDays[f[4]], h, m)
 		}
 	}
 	return "cron " + cron
+}
+
+// EveryText is an interval without its trailing zero units: "30m", "2h", "1h30m".
+func EveryText(d time.Duration) string {
+	s := d.String()
+	if strings.HasSuffix(s, "m0s") {
+		s = strings.TrimSuffix(s, "0s")
+	}
+	if strings.HasSuffix(s, "h0m") {
+		s = strings.TrimSuffix(s, "0m")
+	}
+	return s
 }
 
 func validID(id string) bool {

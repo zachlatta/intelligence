@@ -110,7 +110,7 @@ func readRunSchedule(ctx context.Context, p *pgxpool.Pool, run string) (*runSche
 	var every *int
 	var at *time.Time
 	err := p.QueryRow(ctx, `SELECT s.id::text, s.name, s.cron, s.every_seconds, s.run_at FROM workflow_runs r
-		JOIN workflow_schedules s ON s.id = r.schedule_id WHERE r.id::text = $1`, run).Scan(&ref.ID, &ref.Name, &cron, &every, &at)
+		JOIN workflow_schedules s ON s.id = r.schedule_id WHERE r.id = $1`, run).Scan(&ref.ID, &ref.Name, &cron, &every, &at)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

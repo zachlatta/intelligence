@@ -3,17 +3,15 @@ package web
 import (
 	_ "embed"
 	"errors"
-	"fmt"
 	"html/template"
 	"net/http"
 	"slices"
-	"strconv"
-	"strings"
 	"time"
 	_ "time/tzdata" // schedules' times show in their own zones, whatever the image has
 
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/schedule"
 )
 
 // The schedule pages read what the hosts reported (schedules, schedule_runs) and change schedules
@@ -173,10 +171,8 @@ func withCurrent(providers []string, cur string) []string {
 	return providers
 }
 
-var weekdays = map[string]string{"0": "Sundays", "1": "Mondays", "2": "Tuesdays", "3": "Wednesdays", "4": "Thursdays",
-	"5": "Fridays", "6": "Saturdays", "7": "Sundays", "1-5": "weekdays", "0,6": "weekends", "6,0": "weekends"}
-
-// cadence says when a schedule runs, in words where the cron expression is a common one.
+// cadence says when a schedule runs, in words where the cron expression is a common one, as a
+// workflow schedule's does (schedule.CronText).
 func cadence(s hostclient.Schedule) string {
 	if s.Cron == "" {
 		if s.EveryMs <= 0 {
@@ -184,33 +180,10 @@ func cadence(s hostclient.Schedule) string {
 		}
 		return "every " + everyText(s.EveryMs)
 	}
-	f := strings.Fields(s.Cron)
-	if len(f) == 5 && f[2] == "*" && f[3] == "*" {
-		m, errM := strconv.Atoi(f[0])
-		h, errH := strconv.Atoi(f[1])
-		switch {
-		case errM == nil && f[1] == "*" && f[4] == "*":
-			return fmt.Sprintf("hourly at :%02d", m)
-		case errM == nil && errH == nil && f[4] == "*":
-			return fmt.Sprintf("daily at %02d:%02d", h, m)
-		case errM == nil && errH == nil && weekdays[f[4]] != "":
-			return fmt.Sprintf("%s at %02d:%02d", weekdays[f[4]], h, m)
-		}
-	}
-	return "cron " + s.Cron
+	return schedule.CronText(s.Cron)
 }
 
-func everyText(ms int64) string {
-	d := time.Duration(ms) * time.Millisecond
-	s := d.String()
-	if strings.HasSuffix(s, "m0s") {
-		s = strings.TrimSuffix(s, "0s")
-	}
-	if strings.HasSuffix(s, "h0m") {
-		s = strings.TrimSuffix(s, "0m")
-	}
-	return s
-}
+func everyText(ms int64) string { return schedule.EveryText(time.Duration(ms) * time.Millisecond) }
 
 // runDuration is how long a run took, or has taken so far.
 func runDuration(now time.Time, r hostclient.ScheduleRun) string {
