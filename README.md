@@ -2635,6 +2635,22 @@ with. A run:
      on. A run on 2026-12-03 is why: after two such inputs it asked three times whether to do
      what it already recommended, and about 8.5 of its 21 hours went to waiting for his yes.
 
+     **Wait on a claim holder instead of asking.** When another live run of the same account and
+     repository holds a claim (Shared deliverables, such as the repository's deploy claim) and is
+     itself waiting on Zach (`waiting` or `parked_signoff`), an ask whose note or `--why` names
+     that claim (the claimed deliverable string, case-insensitive) or that run (its full id or the
+     id's first 8 characters) is refused (400) and the run keeps going. The refusal names the run
+     and the claim and says to wait on it instead: `status --run <id> --now '...' --waiting-on
+     <its run id>`, then end the turn; when it lands, the land notice (“Another run landed on this
+     repository's main”, Sibling lands and stale branches) resumes the waiting run, and if it ends
+     without landing its claim ends with it. A different question for Zach still goes through,
+     with a `--blocked-by` and a note and `--why` that do not name that claim or run. A sign-off
+     step's ask is never refused this way, and answering the claim holder's own ask changes
+     nothing else. Every step's instructions (`ClaimHolderAskRule`) and the orchestrator's ask
+     command say the same (`workflow.claimHolderWait`). On 2026-12-12, 13 runs on one repository
+     asked Zach in 88 minutes; 11 of those asks were blocked only by the deploy claim of one run
+     that was itself waiting on him, so he saw 13 asks for one decision.
+
 #### Model variants
 
 A workflow can be a **model variant** of another, its source (`workflows.variant_of`): the same

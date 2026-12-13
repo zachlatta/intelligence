@@ -117,6 +117,9 @@ func preApprovalRefusal() error {
 // askBlockedBy applies the pre-approval rule to an ask on r and returns the note to show Zach:
 // m.Note, under a line naming what blocks the run when the ask gives one.
 func askBlockedBy(ctx context.Context, tx pgx.Tx, r run, m Move) (string, error) {
+	if err := claimHolderWait(ctx, tx, r, m); err != nil {
+		return "", err
+	}
 	by := m.BlockedBy
 	if strings.TrimSpace(by) == "" && len(m.Secrets) > 0 {
 		by = "credential" // asking for a secret is asking for a missing credential
