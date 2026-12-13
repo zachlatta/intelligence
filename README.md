@@ -59,6 +59,12 @@ One binary, with these commands:
   comes and goes, or not (Hosts that come and go, below). `intelligence hosts archive <host>` and
   `unarchive <host>` put an old host away and bring it back (Archived hosts, below). It reaches the server with the host's
   key, so an agent on any enrolled host runs it unattended.
+- `intelligence schedule ls|show|create|update|pause|resume|run|delete`: workflow schedules
+  (Workflow schedules, below). `create --workflow <id or name> --name <name> --input <text>|@<file>|-`
+  with `--cron '<expr>' [--tz <zone>]`, `--every <duration>` or `--at <RFC 3339>`, and optionally
+  `--host`, `--repo`, `--provider/--model/--thinking`, `--overlap`, `--catch-up`, `--max-runs`,
+  `--expires-at` or `--expires-in`. It reaches the server with the host's key: what it makes or
+  changes waits for approval in a browser; pause and delete take effect at once.
 - `intelligence sandbox exec -- <cli> [args]`: the Paseo provider-command wrapper hosts set up for the
   retired per-session Docker sandboxes still name; it readies the agent's broker login
   (`INTELLIGENCE_CREDENTIALS_DIR`), in gateway mode points an agent in a workflow run's workspace at
@@ -168,6 +174,12 @@ The hierarchy is hosts > workspaces > agents:
 - `accounts` (username, argon2id password hash, its role), `sessions` (signed-in browsers; a hash
   of each cookie's token), `host_keys` (each host's account and a hash of its key) and
   `host_enrollments` (hosts waiting for their code to be entered). An account reads only its own.
+- `workflow_schedules` (a workflow, its input, where it runs, its cadence, overlap and catch-up
+  policy, limits, status and next slot), `workflow_schedule_firings` (each slot it fired, skipped,
+  missed or was refused, and the run it started; manual runs too) and the view
+  `workflow_schedule_status` (each schedule with its workflow, newest firing, newest run and
+  counts). `workflow_runs.schedule_id` names the schedule that started a run. Workflow schedules,
+  below.
 - `workflows` (`variant_of`: the workflow a model variant follows, Model variants below), `workflow_versions` (every saved definition, including `apiTrigger`), `workflow_api_keys` (scoped API keys
   for API-triggered workflows: name, prefix, SHA-256 hash, creation, last-used and revocation
   times; account-isolated by RLS), `workflow_runs` (including `api_key_id`, `idempotency_key` and
@@ -1938,6 +1950,46 @@ schedules (one older than 0.15) is recorded in `hosts.schedules_error` and the l
 kept. A schedule's agent settings can hold MCP servers (with credentials), a system prompt and
 provider options: those are never read. A run's agent is usually archived when it finishes, and
 with it its transcript, so a run keeps the agent's id and its last message (`output`).
+
+### Workflow schedules
+
+A workflow schedule starts a run of a workflow on a cadence, with the same input each time. The
+server fires it, not a host: every 15 seconds it claims the schedules that are due
+(`FOR UPDATE SKIP LOCKED`, so two servers never fire one slot twice, and a firing's slot is unique
+per schedule) and starts each run as any workflow run starts, through the run queue, placement,
+host capacity and failed run alerts. So a schedule outlives a host, and runs on whichever host the
+workflow (or the schedule's `host`, `auto` for any connected host with the repository) names when
+its slot comes. A run records its schedule in `workflow_runs.schedule_id`, takes the schedule's
+name as its title, and its input ends with a line naming the schedule and the command that ends
+it, so the agent can stop it when its work is done.
+
+- **Cadence.** One of a five-field cron expression in an IANA time zone (`timezone`, UTC by
+  default; names, ranges, steps and `@daily`-style macros; in a spring-forward gap a slot runs at
+  the first minute after it, and in a fall-back hour once), `every` (at least a minute, counted from
+  the schedule's creation), or `at` (once).
+- **Overlap.** When a slot comes while the schedule's last run is still live: `skip` (default) the
+  slot, `queue` a run that waits for it (a run dependency), or `allow` a second run.
+- **Catch-up.** After the server was down, the newest missed slot still runs when it is at most
+  `catchUp` late (1h by default, at most 7 days); older slots are not replayed. A slot later than
+  that is recorded `missed` and the schedule moves to its next slot.
+- **Bounds.** `maxRuns` and `expiresAt` end a schedule (status `ended`, with the reason); an `at`
+  schedule ends after its run. A schedule whose workflow is deleted ends too.
+- **Approval.** A schedule made or changed in a signed-in browser is active at once. One made or
+  changed with a host key (`intelligence schedule`, so an agent can schedule follow-up work) is
+  `pending_approval` and fires nothing until a browser approves it; a host key can pause or delete
+  any schedule of its account, and resume or run one that was approved.
+- **Model.** `provider` and `model` (with `thinking`) override the workflow's orchestrator for the
+  schedule's runs, as Start with another model does.
+
+`POST /api/workflow-schedules` with `{"workflowId", "name", "input", "cron", "timezone"}` (or
+`"every": "2h"`, or `"at"`; and optionally `"host"`, `"repo"`, `"provider"`, `"model"`,
+`"thinking"`, `"overlap"`, `"catchUp"`, `"maxRuns"`, `"expiresAt"`, `"source"`, `"paused"`) makes
+one: `201 {"id", "status", "nextFireAt"}`. `PUT /api/workflow-schedules/{id}` changes the fields it
+names (`"maxRuns": 0` and `"expiresAt": ""` clear them; a cadence field replaces the cadence),
+`DELETE` deletes it (its runs stay), and `POST .../pause`, `.../resume`, `.../approve` (browser
+only) and `.../run` (a run now, outside the cadence: `201 {"runId"}`) act on it. Each takes a
+signed-in browser session or a host's bearer key. `/schedules` lists them above the Paseo daemon
+schedules.
 
 ### Diffs
 
@@ -4344,6 +4396,11 @@ the account and enrollment routes, the host binaries and the streams (with a hos
 - `GET /schedules`: every schedule on each of the account's hosts: what it runs, when (in words for
   common cron expressions), its next run in its own time zone, its newest run and run counts, with
   Pause or Resume, Run now and Delete, and a link to make one on each host.
+- `GET /schedules` also lists the account's workflow schedules first (Workflow schedules, above):
+  each one's workflow, cadence in words, where it runs, next slot, newest firing and run, with
+  Approve, Pause or Resume, Run now and Delete. `GET /schedules/{id}`: one workflow schedule, its
+  firings and runs, and the form that edits it. `GET /schedules/new[?workflow=<id>]`: the form that
+  makes one. A run's page links the schedule that started it.
 - `GET /hosts/{host}/schedules/{id}`: one schedule: its agent, directory, isolation, cadence,
   limits and prompt, every run kept (status, start, duration, error, output, and the transcript
   while its agent is on the host), and the form that edits it (sending only what changed). Its

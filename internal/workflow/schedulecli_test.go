@@ -1,0 +1,155 @@
+package workflow
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+)
+
+type cliCall struct {
+	method, path, auth string
+	body               map[string]any
+}
+
+// scheduleCLIServer answers the schedule CLI's requests: SQL with a workflow named "Scheduled
+// task", and every write with a schedule id.
+func scheduleCLIServer(t *testing.T) (*httptest.Server, func() []cliCall, func(string) string) {
+	t.Helper()
+	keyFile := filepath.Join(t.TempDir(), "host.key")
+	if err := os.WriteFile(keyFile, []byte("test-host-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var calls []cliCall
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		mu.Lock()
+		calls = append(calls, cliCall{r.Method, r.URL.Path, r.Header.Get("Authorization"), body})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/sql":
+			q, _ := body["query"].(string)
+			if strings.Contains(q, "FROM workflows") {
+				_, _ = w.Write([]byte(`{"columns":[{"name":"id","type":"text"}],"rows":[["11111111-2222-3333-4444-555555555555"]],"rowCount":1}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"columns":[{"name":"name","type":"text"},{"name":"status","type":"text"}],"rows":[["Daily briefing","active"]],"rowCount":1}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/workflow-schedules":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","status":"pending_approval","nextFireAt":null}`))
+		case strings.HasSuffix(r.URL.Path, "/run"):
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"runId":"99999999-8888-7777-6666-555555555555"}`))
+		case strings.HasSuffix(r.URL.Path, "/resume"):
+			http.Error(w, "schedule Daily briefing waits for approval in a browser; a host key cannot resume it", http.StatusForbidden)
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	getenv := func(k string) string {
+		switch k {
+		case "HOST_SERVER":
+			return srv.URL
+		case "HOST_KEY_FILE":
+			return keyFile
+		}
+		return ""
+	}
+	return srv, func() []cliCall { mu.Lock(); defer mu.Unlock(); return append([]cliCall(nil), calls...) }, getenv
+}
+
+func TestScheduleCLICreateResolvesTheWorkflowAndSendsTheSpec(t *testing.T) {
+	t.Parallel()
+	srv, calls, getenv := scheduleCLIServer(t)
+	dir := t.TempDir()
+	prompt := filepath.Join(dir, "prompt.md")
+	if err := os.WriteFile(prompt, []byte("Write the daily briefing.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	code := ScheduleCLI(context.Background(), []string{"create", "--workflow", "Scheduled task", "--name", "Daily briefing",
+		"--input", "@" + prompt, "--cron", "0 5 * * *", "--tz", "America/New_York", "--repo", "/w/desk", "--host", "auto",
+		"--model", "claude-opus-5-5", "--provider", "claude", "--thinking", "high", "--overlap", "queue", "--catch-up", "2h",
+		"--max-runs", "30", "--expires-at", "2027-01-31T00:00:00Z", "--source", "paseo:host-1:5e3e6f58"},
+		getenv, strings.NewReader(""), &out, &errBuf, srv.Client())
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errBuf.String())
+	}
+	cs := calls()
+	if len(cs) != 2 || cs[0].path != "/api/sql" || cs[1].method != http.MethodPost || cs[1].path != "/api/workflow-schedules" || cs[1].auth != "Bearer test-host-key" {
+		t.Fatalf("calls %+v", cs)
+	}
+	b := cs[1].body
+	for k, want := range map[string]any{
+		"workflowId": "11111111-2222-3333-4444-555555555555", "name": "Daily briefing", "input": "Write the daily briefing.",
+		"cron": "0 5 * * *", "timezone": "America/New_York", "repo": "/w/desk", "host": "auto", "provider": "claude",
+		"model": "claude-opus-5-5", "thinking": "high", "overlap": "queue", "catchUp": "2h", "maxRuns": float64(30),
+		"expiresAt": "2027-01-31T00:00:00Z", "source": "paseo:host-1:5e3e6f58",
+	} {
+		if b[k] != want {
+			t.Errorf("%s = %#v, want %#v", k, b[k], want)
+		}
+	}
+	if !strings.Contains(out.String(), "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee") || !strings.Contains(out.String(), "approve") {
+		t.Errorf("output %q should name the schedule and say it waits for approval", out.String())
+	}
+}
+
+func TestScheduleCLIActionsAndReads(t *testing.T) {
+	t.Parallel()
+	srv, calls, getenv := scheduleCLIServer(t)
+	id := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	run := func(args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		code := ScheduleCLI(context.Background(), args, getenv, strings.NewReader("from stdin\n"), &out, &errBuf, srv.Client())
+		return code, out.String(), errBuf.String()
+	}
+	for _, tt := range []struct {
+		args         []string
+		method, path string
+	}{
+		{[]string{"pause", id}, http.MethodPost, "/api/workflow-schedules/" + id + "/pause"},
+		{[]string{"delete", id}, http.MethodDelete, "/api/workflow-schedules/" + id},
+		{[]string{"run", id}, http.MethodPost, "/api/workflow-schedules/" + id + "/run"},
+		{[]string{"update", id, "--every", "2h", "--input", "-"}, http.MethodPut, "/api/workflow-schedules/" + id},
+		{[]string{"ls"}, http.MethodPost, "/api/sql"},
+		{[]string{"show", id}, http.MethodPost, "/api/sql"},
+	} {
+		before := len(calls())
+		code, out, errText := run(tt.args...)
+		if code != 0 {
+			t.Errorf("%v: exit %d: %s", tt.args, code, errText)
+			continue
+		}
+		cs := calls()[before:]
+		if len(cs) == 0 || cs[0].method != tt.method || cs[0].path != tt.path {
+			t.Errorf("%v: calls %+v, want %s %s", tt.args, cs, tt.method, tt.path)
+		}
+		if tt.args[0] == "run" && !strings.Contains(out, "99999999-8888-7777-6666-555555555555") {
+			t.Errorf("run: output %q should name the run", out)
+		}
+		if tt.args[0] == "update" && (cs[0].body["every"] != "2h" || cs[0].body["input"] != "from stdin" || len(cs[0].body) != 2) {
+			t.Errorf("update body %+v: want only every and input", cs[0].body)
+		}
+	}
+	if code, _, errText := run("resume", id); code != 1 || !strings.Contains(errText, "approval") {
+		t.Errorf("refused resume: exit %d %q", code, errText)
+	}
+	for _, bad := range [][]string{{}, {"pause"}, {"create", "--name", "x"}, {"nope", id}, {"create", "--workflow", "w", "--name", "n", "--input", "i"}} {
+		if code, _, _ := run(bad...); code != 2 {
+			t.Errorf("%v: exit %d, want 2 (usage)", bad, code)
+		}
+	}
+}

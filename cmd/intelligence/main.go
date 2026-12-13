@@ -105,6 +105,8 @@ func main() {
 	case "readme":
 		server, _, _ := workflow.HostConfig(os.Getenv) // only for links: the guide reads without a key
 		fmt.Print(web.CLIReadme(server))
+	case "schedule", "schedules":
+		os.Exit(workflow.ScheduleCLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
 	case "hosts":
 		os.Exit(workflow.HostsCLI(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr, http.DefaultClient))
 	case "devbox-image":
