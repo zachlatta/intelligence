@@ -801,7 +801,7 @@ func (s *Service) start(ctx context.Context, tx pgx.Tx, sc Schedule, slot, now t
 		if !errors.As(err, &refusal) && !errors.Is(err, workflow.ErrNotFound) {
 			return "", nil, err
 		}
-		refused, err = err, nil
+		refused = err
 		outcome, reason, run = "refused", refusalText(refused), ""
 	} else {
 		commitPushes()
