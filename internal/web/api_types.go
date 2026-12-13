@@ -76,6 +76,29 @@ type replyToRunRequest struct {
 	Approve bool   `json:"approve,omitempty"`
 }
 
+// bulkReplyRequest is POST /api/workflow-runs/replies: up to maxBulkReplies replies, each to a
+// different run, each sent as the run page's reply box sends it.
+type bulkReplyRequest struct {
+	Replies []bulkReplyItem `json:"replies"`
+}
+
+type bulkReplyItem struct {
+	RunID string `json:"runId"`
+	Text  string `json:"text"`
+}
+
+// bulkReplyResult is one run's outcome: "sent", "conflict" (it no longer waits on a reply),
+// "not_found" or "error" (the reply was refused, for example empty text).
+type bulkReplyResult struct {
+	RunID   string `json:"runId"`
+	Status  string `json:"status"`
+	Message string `json:"message,omitempty"`
+}
+
+type bulkReplyResponse struct {
+	Results []bulkReplyResult `json:"results"`
+}
+
 type submitRunSecretsRequest struct {
 	Secrets []workflow.SecretSubmission `json:"secrets"`
 	Text    string                      `json:"text,omitempty"`

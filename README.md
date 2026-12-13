@@ -1772,7 +1772,9 @@ below); it is recorded with `requested_by` `mcp:<token id>`.
 recommendation, note and author, an edit form filled with the suggested fields, Apply edits
 (`POST /api/workflow-proposals/{id}/edit`, which edits the pending run proposal and never
 approves it) and Dismiss (`POST /api/workflow-prefills/{id}/dismiss`); the run page shows an ask's
-prefill above the reply box, which holds the drafted reply. Both routes need the browser session.
+prefill above the reply box, which holds the drafted reply, and when several waiting runs have
+drafted replies, Needs you on `/workflows` offers Review N prefilled replies to send them together
+(`POST /api/workflow-runs/replies`). These routes need the browser session.
 The view `workflow_prefills` lists every prefill with `source` and `active`.
 
 The guide returns Markdown text. The three SQL tools return `columns`, `rows`, `rowCount`, `truncated`, as both JSON text and
@@ -4456,7 +4458,16 @@ origin (another site's request is refused with 403), and those with a body must 
   starting one (`workflow.Starting`) on the account's first host. **Needs you** has a card for
   each run waiting on a reply, oldest first: the workflow and run, the start of its note as plain
   text (280 characters at most), its step and how long since its latest `ask` event, with a link
-  to the reply box (`/workflow-runs/{id}#reply`). **In progress** lists the live runs (finding the
+  to the reply box (`/workflow-runs/{id}#reply`). When two or more of them can take a plain reply
+  (not on a human sign-off step and not asking for secrets), **Reply to several** opens a panel
+  listing those runs, each with a checkbox, its title, its ask's first line and an editable reply;
+  a box for one shared reply fills the checked runs' replies (Use for checked runs). When two or
+  more have an active ask-reply prefill (`workflow_prefill`), **Review N prefilled replies** opens
+  the same panel with the drafted replies filled in and those runs checked. **Send selected** posts
+  the checked replies to `POST /api/workflow-runs/replies`, which sends each as the run page's
+  reply box does, and each run shows Sent or why not; unchecked runs keep waiting with their
+  prefills active. The page stops refreshing Needs you while the panel is open, and works at
+  390 px wide. **In progress** lists the live runs (finding the
   project, starting, running, queued or stalled), newest first and at most 200: each with its
   step (“Step 2 of 7 · Meets the request”, or where it is in the queue), a bar of its steps, host,
   project and activity line, and above them how many runs are at each place (queued, finding the
@@ -4591,6 +4602,15 @@ origin (another site's request is refused with 403), and those with a body must 
 - `POST /api/workflow-runs/{id}/reply` with `{"text", "approve"?}`: answers the note the run waits on (204;
   409 when it waits on none). `"approve": true` is valid only on a sign-off step and also records a
   `signoff_approved` event (empty text becomes “Approved”).
+- `POST /api/workflow-runs/replies` with `{"replies": [{"runId", "text"}]}` (1 to 50 different
+  full run ids): same-origin browser session only, like `/reply`, with no MCP or API-key path.
+  Sends each reply through the same engine call as `/reply` (without `approve`), each in its own
+  transaction, so one refusal does not stop the others, and answers 200 `{"results": [{"runId",
+  "status", "message"?}]}` in request order: `sent` (a `reply` event, as from the run page),
+  `conflict` (it no longer waits on a reply), `not_found`, `needs_individual` (it is on a human
+  sign-off step or `parked_signoff`, or asks for secrets a plain reply would dismiss: answer it on
+  its page) or `error` (for example empty text). 400 for a bad or repeated id. The Needs you bulk
+  reply panel calls it.
 - `POST /api/workflow-runs/{id}/secrets` with `{"secrets": [{"id", "value"}], "text"?, "approve"?}`:
   same-origin browser session only (`Cache-Control: no-store`). Seals every value the ask the run
   waits on requested and resumes the orchestrator with how to fetch them, never the values

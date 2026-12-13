@@ -1280,7 +1280,7 @@ func workflowsPage(cfg Config, v viewer) http.HandlerFunc {
 			}
 		}
 		renderWorkflows(w, "list", map[string]any{"Version": cfg.Version, "Now": cfg.Now(), "Workflows": wfs,
-			"List": list, "Waiting": waitingRuns, "RunTabs": tabs, "RunFilter": selected, "Hosts": hosts, "TaskHosts": taskHosts, "Tasks": tasks, "Starting": workflow.Starting, "Dictation": dictationPath(cfg),
+			"List": list, "Waiting": waitingRuns, "BulkPrefilled": bulkPrefilled(waitingRuns), "BulkReplyable": bulkReplyable(waitingRuns), "RunTabs": tabs, "RunFilter": selected, "Hosts": hosts, "TaskHosts": taskHosts, "Tasks": tasks, "Starting": workflow.Starting, "Dictation": dictationPath(cfg),
 			"QueueHeads": heads, "Active": activeRuns, "StepCounts": stepCounts(activeRuns), "ActiveLimit": activeRunsLimit, "SecretsConfigured": cfg.SecretBox != nil})
 	}
 }

@@ -68,6 +68,24 @@
   .ask-who { font-size: 13px; color: var(--fg-2); overflow-wrap: anywhere; }
   .ask-q { font-size: 14px; line-height: 1.5; color: var(--fg); overflow-wrap: anywhere; }
   .ask-foot { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; justify-content: space-between; margin-top: auto; }
+  .bulk-open { display: flex; flex-wrap: wrap; gap: .5rem; margin: 0 0 .75rem; }
+  .bulk-panel { border: 1px solid var(--line-strong); border-radius: var(--radius-lg); background: var(--panel); box-shadow: var(--shadow); padding: .85rem 1rem; margin: 0 0 1rem; }
+  .bulk-panel[hidden] { display: none; }
+  .bulk-panel h3 { margin: 0 0 .25rem; font-size: 15px; }
+  .bulk-panel textarea { width: 100%; box-sizing: border-box; min-height: 4.5rem; font: inherit; font-size: 14px; }
+  .bulk-shared { display: grid; gap: .4rem; margin: .5rem 0 .75rem; }
+  .bulk-shared .bulk-row, .bulk-actions { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+  .bulk-list { list-style: none; margin: 0; padding: 0; display: grid; gap: .6rem; }
+  .bulk-item { border: 1px solid var(--line); border-radius: var(--radius); padding: .6rem .7rem; display: grid; gap: .35rem; min-width: 0; }
+  .bulk-item.sent { border-color: var(--green-line, var(--line)); opacity: .75; }
+  .bulk-pick { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .5rem; align-items: start; font-size: 14px; overflow-wrap: anywhere; cursor: pointer; }
+  .bulk-pick input { margin: .2rem 0 0; width: 1.1rem; height: 1.1rem; }
+  .bulk-item .ask-line { margin: 0; font-size: 13px; color: var(--fg-2); overflow-wrap: anywhere; }
+  .bulk-result { margin: 0; font-size: 13px; overflow-wrap: anywhere; }
+  .bulk-result:empty { display: none; }
+  .bulk-result.ok { color: var(--green, inherit); }
+  .bulk-result.warn { color: var(--red, inherit); }
+  .bulk-actions { margin-top: .75rem; position: sticky; bottom: 0; background: var(--panel); padding: .5rem 0; }
   .step-counts { display: flex; flex-wrap: wrap; gap: .3rem; margin-left: auto; }
   .step-counts .chip b { margin-left: .35rem; font-weight: 600; color: var(--fg); font-variant-numeric: tabular-nums; }
   .step-counts .chip[data-step-count="Stalled"] { background: var(--red-bg); border-color: var(--red-line); color: var(--red); }
@@ -289,6 +307,22 @@
 {{end}}
 <section id="waiting-runs" aria-label="Needs you"{{if not .Waiting}} hidden{{end}}>
 {{if .Waiting}}<div class="sec-head"><h2 class="section-title">Needs you</h2><span class="badge">{{len .Waiting}}</span><span class="meta">Runs waiting on your reply, oldest first — not holding the queue</span></div>
+{{if and .BulkReplyable (ge .BulkReplyable 2)}}<div class="bulk-open">{{if and .BulkPrefilled (ge .BulkPrefilled 2)}}<button type="button" class="btn sm primary" data-bulk-reply="prefilled" aria-controls="bulk-reply">Review {{.BulkPrefilled}} prefilled replies</button>{{end}}<button type="button" class="btn sm" data-bulk-reply="choose" aria-controls="bulk-reply">Reply to several</button></div>
+<section class="bulk-panel" id="bulk-reply" aria-labelledby="bulk-reply-title" hidden>
+  <h3 id="bulk-reply-title" tabindex="-1">Send several replies</h3>
+  <p class="hint">Check the runs to answer and edit each reply. Send selected sends each one as its own page's reply box does; nothing is sent until you press it. Runs that wait on your sign-off or ask for secrets are answered on their own pages.</p>
+  <div class="bulk-shared"><label for="bulk-shared-text">One reply for every checked run</label><textarea id="bulk-shared-text" rows="2" placeholder="Type a reply, then Use for checked runs"></textarea>
+    <div class="bulk-row"><button type="button" class="btn sm" data-bulk-apply>Use for checked runs</button><button type="button" class="btn sm ghost" data-bulk-all>Check all</button><button type="button" class="btn sm ghost" data-bulk-none>Uncheck all</button></div></div>
+  <ul class="bulk-list">{{range .Waiting}}{{if .Bulk}}
+    <li class="bulk-item" data-bulk-run="{{.ID}}"{{if .Prefill}} data-prefilled{{end}}>
+      <label class="bulk-pick"><input type="checkbox" data-bulk-check{{if .Prefill}} checked{{end}}><span><b>{{.Title}}</b> <span class="meta">· {{.Workflow}} · waiting {{.Waited}}{{if .Prefill}} · prefilled{{end}}</span></span></label>
+      {{with .AskLine}}<p class="ask-line">“{{.}}”</p>{{end}}
+      <textarea data-bulk-text rows="3" aria-label="Reply to {{.Title}}" placeholder="Reply to this run">{{.Prefill}}</textarea>
+      <p class="bulk-result" data-bulk-result role="status"></p>
+    </li>{{end}}{{end}}
+  </ul>
+  <div class="bulk-actions"><button type="button" class="btn primary" data-bulk-send>Send selected</button><button type="button" class="btn ghost" data-bulk-close>Close</button><span class="meta" data-bulk-status role="status"></span></div>
+</section>{{end}}
 <div class="ask-list">{{range .Waiting}}
 <article class="ask-card">
   <p class="ask-who"><b>{{.Workflow}}</b> is asking you: “{{.Title}}”</p>

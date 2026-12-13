@@ -54,6 +54,10 @@ var apiTypeRegistry = []tsNamedType{
 	{tsName: "ApproveProposalsBatchResult", goType: reflect.TypeFor[approveProposalsBatchResult]()},
 	{tsName: "ApproveProposalsBatchResponse", goType: reflect.TypeFor[approveProposalsBatchResponse]()},
 	{tsName: "ReplyToRunRequest", goType: reflect.TypeFor[replyToRunRequest]()},
+	{tsName: "BulkReplyRequest", goType: reflect.TypeFor[bulkReplyRequest]()},
+	{tsName: "BulkReplyItem", goType: reflect.TypeFor[bulkReplyItem]()},
+	{tsName: "BulkReplyResult", goType: reflect.TypeFor[bulkReplyResult]()},
+	{tsName: "BulkReplyResponse", goType: reflect.TypeFor[bulkReplyResponse]()},
 	{tsName: "SubmitRunSecretsRequest", goType: reflect.TypeFor[submitRunSecretsRequest]()},
 
 	// The run page's stream (GET /api/workflow-runs/{id}/stream)

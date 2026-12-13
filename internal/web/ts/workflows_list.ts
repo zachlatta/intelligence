@@ -1,5 +1,7 @@
 // Workflows list page (/workflows): task composer, workflow creation/deletion/default,
-// run resume controls, dictation, and live runs table refresh.
+// run resume controls, dictation, the Needs you bulk reply panel, and live runs table refresh.
+
+import { bulkReplyOpen, wireBulkReply } from "./lib/bulkreply";
 
 interface WorkflowsListData {
   starting: Record<string, unknown>;
@@ -31,6 +33,8 @@ async function api<T = unknown>(method: string, path: string, body?: unknown): P
   if (!res.ok) throw new Error(await res.text());
   return res.status === 204 ? null : ((await res.json()) as T);
 }
+
+wireBulkReply();
 
 // Resume controls
 document.addEventListener("click", async (event) => {
@@ -343,6 +347,7 @@ if (typeof window.dictation === "function" && taskBox?.dataset.dictation && task
 setInterval(async () => {
   const t = document.getElementById("task") as HTMLTextAreaElement | null;
   if (t && (t.value || document.activeElement === t)) return;
+  if (bulkReplyOpen()) return; // the human is reviewing replies in Needs you
   try {
     const res = await fetch(location.href, { cache: "no-store" });
     if (!res.ok) return;

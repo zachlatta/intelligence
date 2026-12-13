@@ -26,6 +26,47 @@ const activeRunsLimit = 200
 type waitingRun struct {
 	runRow
 	Waited, Question string
+	// AskLine is the first line of its ask; Prefill the reply an MCP client drafted for it, if any.
+	AskLine, Prefill string
+	// OwnPage says why it is answered on its own page, not in the bulk reply panel: it waits on
+	// the human's sign-off or asks for secrets. "" when the bulk panel can send its reply.
+	OwnPage string
+}
+
+// Bulk says whether the bulk reply panel lists the run.
+func (w waitingRun) Bulk() bool { return w.OwnPage == "" }
+
+// bulkPrefilled counts the waiting runs the bulk reply panel can send a prefilled reply to. The
+// Needs you list offers "Review N prefilled replies" from two.
+func bulkPrefilled(runs []waitingRun) int {
+	n := 0
+	for _, r := range runs {
+		if r.Bulk() && r.Prefill != "" {
+			n++
+		}
+	}
+	return n
+}
+
+// bulkReplyable counts the waiting runs the bulk reply panel lists.
+func bulkReplyable(runs []waitingRun) int {
+	n := 0
+	for _, r := range runs {
+		if r.Bulk() {
+			n++
+		}
+	}
+	return n
+}
+
+// askFirstLine skips the blank lines an ask's note may start with; the bulk panel shows the rest.
+func askFirstLine(s string) string {
+	for l := range strings.SplitSeq(s, "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			return l
+		}
+	}
+	return ""
 }
 
 // readWaitingRuns reads the runs waiting on a reply, oldest ask first, each with the start of its
@@ -54,13 +95,39 @@ func readWaitingRuns(ctx context.Context, p *pgxpool.Pool, now time.Time) ([]wai
 	if _, err := pgx.ForEachRow(rows, []any{&id, &at}, func() error { asked[id] = at; return nil }); err != nil {
 		return nil, err
 	}
+	prefills := map[string]string{}
+	rows, err = p.Query(ctx, `SELECT DISTINCT ON (run_id) run_id::text, reply_text FROM workflow_prefills
+		WHERE active AND target_kind = 'ask' AND run_id = ANY($1::uuid[]) ORDER BY run_id, created_at DESC, id DESC`, ids)
+	if err != nil {
+		return nil, err
+	}
+	var text string
+	if _, err := pgx.ForEachRow(rows, []any{&id, &text}, func() error { prefills[id] = text; return nil }); err != nil {
+		return nil, err
+	}
+	secrets := map[string]bool{}
+	rows, err = p.Query(ctx, `SELECT DISTINCT run_id::text FROM workflow_run_secrets WHERE status = 'pending' AND run_id = ANY($1::uuid[])`, ids)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := pgx.ForEachRow(rows, []any{&id}, func() error { secrets[id] = true; return nil }); err != nil {
+		return nil, err
+	}
 	out := make([]waitingRun, len(runs))
 	for i, r := range runs {
 		since, ok := asked[r.ID]
 		if !ok {
 			since = r.UpdatedAt
 		}
-		out[i] = waitingRun{runRow: r, Waited: waitedFor(now.Sub(since)), Question: noteExcerpt(r.Note, 280)}
+		w := waitingRun{runRow: r, Waited: waitedFor(now.Sub(since)), Question: noteExcerpt(r.Note, 280),
+			AskLine: noteExcerpt(askFirstLine(r.Note), 200), Prefill: prefills[r.ID]}
+		switch {
+		case r.Status == workflow.ParkedSignoff || r.Step >= 0 && r.Step < len(r.Steps) && r.Steps[r.Step].RequireHumanSignoff:
+			w.OwnPage = "waits on your sign-off"
+		case secrets[r.ID]:
+			w.OwnPage = "asks for secrets"
+		}
+		out[i] = w
 	}
 	return out, nil
 }

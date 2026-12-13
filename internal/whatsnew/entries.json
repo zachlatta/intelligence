@@ -1,5 +1,13 @@
 [
   {
+    "id": "needs-you-bulk-replies",
+    "released": "2026-12-13",
+    "title": "Send several ask replies at once from Needs you",
+    "summary": "When two or more runs in Needs you on the Workflows page have a reply an agent drafted for you, a Review N prefilled replies button opens one panel listing each run with its question's first line and the drafted reply, editable and checked. Send selected sends each checked reply as the run's own reply box would, and shows on each run whether it was sent. Reply to several opens the same panel with nothing checked: check runs, type one reply and press Use for checked runs. Runs waiting on your sign-off or asking for secrets are still answered on their own pages.",
+    "media": "needs-you-bulk-replies.gif",
+    "mediaAlt": "A local Workflows page on a 390 px wide phone with throwaway data. Needs you lists four waiting runs, three asking: Auto-deploy is broken for this repository. Is it OK to deploy by hand? Above them are Review 3 prefilled replies and Reply to several. Tapping Review 3 prefilled replies opens Send several replies, with a shared reply box and each run checked with its drafted reply, OK to deploy by hand. One reply is edited to add Check the health page after, one run is unchecked, and Send selected marks the two checked runs Sent and reads Sent 2."
+  },
+  {
     "id": "secret-ask-plain-reply-confirm",
     "released": "2026-12-12",
     "title": "A plain reply no longer drops requested secrets unnoticed",

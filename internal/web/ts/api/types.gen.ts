@@ -99,6 +99,25 @@ export interface ReplyToRunRequest {
   approve?: boolean;
 }
 
+export interface BulkReplyRequest {
+  replies: BulkReplyItem[];
+}
+
+export interface BulkReplyItem {
+  runId: string;
+  text: string;
+}
+
+export interface BulkReplyResult {
+  runId: string;
+  status: string;
+  message?: string;
+}
+
+export interface BulkReplyResponse {
+  results: BulkReplyResult[];
+}
+
 export interface SubmitRunSecretsRequest {
   secrets: WorkflowSecretSubmission[];
   text?: string;

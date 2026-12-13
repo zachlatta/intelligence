@@ -1,4 +1,152 @@
 (() => {
+  // internal/web/ts/lib/bulkreply.ts
+  var panelOf = (doc) => doc.getElementById("bulk-reply");
+  function bulkReplyOpen(doc = document) {
+    const p = panelOf(doc);
+    return !!p && !p.hidden;
+  }
+  var items = (panel) => [...panel.querySelectorAll("[data-bulk-run]")];
+  var check = (item) => item.querySelector("[data-bulk-check]");
+  var text = (item) => item.querySelector("[data-bulk-text]");
+  var sent = (item) => item.classList.contains("sent");
+  function say(item, msg, tone) {
+    const out = item.querySelector("[data-bulk-result]");
+    if (!out)
+      return;
+    out.textContent = msg;
+    out.className = "bulk-result" + (tone ? " " + tone : "");
+  }
+  function status(panel, msg) {
+    const out = panel.querySelector("[data-bulk-status]");
+    if (out)
+      out.textContent = msg;
+  }
+  function open(panel, mode) {
+    for (const item of items(panel)) {
+      const c = check(item);
+      if (c && !sent(item))
+        c.checked = mode === "prefilled" && item.hasAttribute("data-prefilled");
+    }
+    panel.hidden = false;
+    panel.scrollIntoView?.({ block: "start" });
+    panel.querySelector("h3")?.focus?.();
+  }
+  var resultText = {
+    sent: "Sent ✓",
+    conflict: "Not sent: ",
+    not_found: "Not sent: ",
+    needs_individual: "Not sent: ",
+    error: "Not sent: "
+  };
+  async function send(panel, button) {
+    const picked = items(panel).filter((i) => !sent(i) && check(i)?.checked);
+    if (picked.length === 0) {
+      status(panel, "Check at least one run.");
+      return;
+    }
+    const empty = picked.filter((i) => !(text(i)?.value ?? "").trim());
+    for (const i of picked)
+      say(i, "", "");
+    if (empty.length > 0) {
+      for (const i of empty)
+        say(i, "Type a reply, or uncheck this run.", "warn");
+      status(panel, empty.length === 1 ? "One checked run has no reply." : `${empty.length} checked runs have no reply.`);
+      return;
+    }
+    const replies = picked.map((i) => ({ runId: i.dataset.bulkRun ?? "", text: text(i)?.value ?? "" }));
+    button.disabled = true;
+    panel.setAttribute("aria-busy", "true");
+    status(panel, `Sending ${replies.length}…`);
+    try {
+      const res = await fetch("/api/workflow-runs/replies", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ replies })
+      });
+      if (!res.ok) {
+        status(panel, "Nothing sent: " + (await res.text()).trim());
+        return;
+      }
+      const body = await res.json();
+      let ok = 0;
+      for (const r of body.results) {
+        const item = picked.find((i) => i.dataset.bulkRun === r.runId);
+        if (!item)
+          continue;
+        if (r.status === "sent") {
+          ok++;
+          item.classList.add("sent");
+          const c = check(item);
+          if (c) {
+            c.checked = false;
+            c.disabled = true;
+          }
+          const t = text(item);
+          if (t)
+            t.readOnly = true;
+          say(item, resultText.sent ?? "Sent", "ok");
+        } else {
+          say(item, (resultText[r.status] ?? "Not sent: ") + (r.message || r.status), "warn");
+        }
+      }
+      const failed = body.results.length - ok;
+      status(panel, failed === 0 ? `Sent ${ok}.` : `Sent ${ok}; ${failed} not sent (see each run).`);
+    } catch (e) {
+      status(panel, "Nothing sent: " + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      button.disabled = false;
+      panel.removeAttribute("aria-busy");
+    }
+  }
+  function wireBulkReply(doc = document, reload = () => location.reload()) {
+    doc.addEventListener("click", (event) => {
+      const target = event.target;
+      if (!(target instanceof Element))
+        return;
+      const panel = panelOf(doc);
+      if (!panel)
+        return;
+      const opener = target.closest("[data-bulk-reply]");
+      if (opener) {
+        open(panel, opener.dataset.bulkReply ?? "");
+        return;
+      }
+      if (!panel.contains(target))
+        return;
+      if (target.closest("[data-bulk-all], [data-bulk-none]")) {
+        const on = !!target.closest("[data-bulk-all]");
+        for (const i of items(panel)) {
+          const c = check(i);
+          if (c && !sent(i))
+            c.checked = on;
+        }
+      } else if (target.closest("[data-bulk-apply]")) {
+        const shared = panel.querySelector("#bulk-shared-text")?.value ?? "";
+        if (!shared.trim()) {
+          status(panel, "Type the shared reply first.");
+          return;
+        }
+        let n = 0;
+        for (const i of items(panel)) {
+          const t = text(i);
+          if (t && !sent(i) && check(i)?.checked) {
+            t.value = shared;
+            n++;
+          }
+        }
+        status(panel, n === 0 ? "Check the runs to use it for." : `Used for ${n} checked run${n === 1 ? "" : "s"}.`);
+      } else if (target.closest("[data-bulk-close]")) {
+        panel.hidden = true;
+        if (items(panel).some(sent))
+          reload();
+      } else {
+        const b = target.closest("[data-bulk-send]");
+        if (b && !b.disabled)
+          send(panel, b);
+      }
+    });
+  }
+
   // internal/web/ts/workflows_list.ts
   var dataEl = document.getElementById("workflows-list-data");
   var listData = JSON.parse(dataEl?.textContent || "null") || {
@@ -20,6 +168,7 @@
       throw new Error(await res.text());
     return res.status === 204 ? null : await res.json();
   }
+  wireBulkReply();
   document.addEventListener("click", async (event) => {
     const target = event.target;
     if (!(target instanceof Element))
@@ -316,6 +465,8 @@
   setInterval(async () => {
     const t = document.getElementById("task");
     if (t && (t.value || document.activeElement === t))
+      return;
+    if (bulkReplyOpen())
       return;
     try {
       const res = await fetch(location.href, { cache: "no-store" });
