@@ -1,0 +1,945 @@
+// Package schedule is workflow schedules: a saved workflow, input and placement the server starts
+// as a normal workflow run on a cadence (a cron expression in a time zone, an interval, or once
+// at an instant).
+//
+// A schedule is a trigger, like an email or a voice memo: each slot starts one run through the
+// engine's own start path, so a scheduled run queues, is placed, asks, alerts and lands like any
+// other, and workflow_runs.schedule_id says which schedule started it. The server fires schedules,
+// not a host's daemon, so a schedule outlives any host. Every slot reached is one row of
+// workflow_schedule_firings (unique per schedule and slot), written in the transaction that starts
+// its run while the schedule's row is locked, so no slot starts two runs, however many server
+// instances tick.
+package schedule
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"strings"
+	"time"
+	_ "time/tzdata" // schedules name IANA zones, whatever the image has
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/zachlatta/intelligence/internal/agenttext"
+	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/workflow"
+)
+
+// Statuses.
+const (
+	StatusActive          = "active"
+	StatusPaused          = "paused"
+	StatusPendingApproval = "pending_approval" // made or changed with a host key: fires only once approved in a browser
+	StatusEnded           = "ended"
+)
+
+// Overlap policies: what a slot does while a run of its schedule is unfinished.
+const (
+	OverlapSkip  = "skip"  // record the slot skipped
+	OverlapQueue = "queue" // start a run that waits for the live one to finish
+	OverlapAllow = "allow" // start a run anyway
+)
+
+// Limits and defaults.
+const (
+	Interval       = 15 * time.Second // how often the server looks for due slots
+	DefaultCatchUp = time.Hour        // how late a slot may still fire
+	MaxCatchUp     = 7 * 24 * time.Hour
+	MinEvery       = time.Minute
+	MaxInputBytes  = 1 << 20
+	maxNameRunes   = 200
+	maxSlotWalk    = 10000 // slots counted when coalescing late ones
+	tickBatch      = 100
+)
+
+// Error is a refusal with the HTTP status it answers.
+type Error struct {
+	Status int
+	Msg    string
+}
+
+func (e *Error) Error() string { return e.Msg }
+
+// ErrNotFound: no such schedule in the account.
+var ErrNotFound = &Error{Status: 404, Msg: "no such schedule in this account"}
+
+func bad(format string, a ...any) error { return &Error{Status: 400, Msg: fmt.Sprintf(format, a...)} }
+func forbidden(format string, a ...any) error {
+	return &Error{Status: 403, Msg: fmt.Sprintf(format, a...)}
+}
+func conflict(format string, a ...any) error {
+	return &Error{Status: 409, Msg: fmt.Sprintf(format, a...)}
+}
+
+// Actor is who changes a schedule: a signed-in browser (Zach) or a host's key (an agent).
+type Actor struct {
+	Browser bool
+	Name    string // the account's username, or the host's name
+}
+
+func (a Actor) label() string {
+	if a.Browser {
+		return "browser:" + a.Name
+	}
+	return "host:" + a.Name
+}
+
+// Spec is a new schedule (POST /api/workflow-schedules).
+type Spec struct {
+	WorkflowID string     `json:"workflowId"`
+	Name       string     `json:"name"`
+	Input      string     `json:"input"`
+	Host       string     `json:"host,omitempty"`     // "" (the workflow's), auto, or a host
+	Repo       string     `json:"repo,omitempty"`     // explicit repository for a match-project workflow
+	Provider   string     `json:"provider,omitempty"` // orchestrator override, with Model
+	Model      string     `json:"model,omitempty"`
+	Thinking   string     `json:"thinking,omitempty"`
+	Cron       string     `json:"cron,omitempty"`     // one cadence: cron (with timezone), every or at
+	Timezone   string     `json:"timezone,omitempty"` // IANA zone of cron; default UTC
+	Every      string     `json:"every,omitempty"`    // a Go duration of at least 1m
+	At         *time.Time `json:"at,omitempty"`       // a one-shot instant
+	Overlap    string     `json:"overlap,omitempty"`  // skip (default), queue or allow
+	CatchUp    string     `json:"catchUp,omitempty"`  // how late a slot may fire; default 1h
+	MaxRuns    *int       `json:"maxRuns,omitempty"`
+	ExpiresAt  *time.Time `json:"expiresAt,omitempty"`
+	Source     string     `json:"source,omitempty"` // where it came from, such as paseo:<host>:<id>
+	Paused     bool       `json:"paused,omitempty"` // make it paused
+}
+
+// Patch changes a schedule (PUT /api/workflow-schedules/{id}): each field given replaces the
+// old one. Any of cron, every or at replaces the cadence whole. maxRuns 0 and expiresAt "" clear.
+type Patch struct {
+	WorkflowID *string    `json:"workflowId,omitempty"`
+	Name       *string    `json:"name,omitempty"`
+	Input      *string    `json:"input,omitempty"`
+	Host       *string    `json:"host,omitempty"`
+	Repo       *string    `json:"repo,omitempty"`
+	Provider   *string    `json:"provider,omitempty"`
+	Model      *string    `json:"model,omitempty"`
+	Thinking   *string    `json:"thinking,omitempty"`
+	Cron       *string    `json:"cron,omitempty"`
+	Timezone   *string    `json:"timezone,omitempty"`
+	Every      *string    `json:"every,omitempty"`
+	At         *time.Time `json:"at,omitempty"`
+	Overlap    *string    `json:"overlap,omitempty"`
+	CatchUp    *string    `json:"catchUp,omitempty"`
+	MaxRuns    *int       `json:"maxRuns,omitempty"`
+	ExpiresAt  *string    `json:"expiresAt,omitempty"`
+	Source     *string    `json:"source,omitempty"`
+}
+
+// Schedule is one row of workflow_schedules.
+type Schedule struct {
+	ID             string     `json:"id"`
+	Account        int64      `json:"-"`
+	WorkflowID     string     `json:"workflowId"`
+	Name           string     `json:"name"`
+	Input          string     `json:"input"`
+	Host           string     `json:"host"`
+	Repo           string     `json:"repo"`
+	Provider       string     `json:"provider"`
+	Model          string     `json:"model"`
+	Thinking       string     `json:"thinking"`
+	Cron           string     `json:"cron"`
+	Timezone       string     `json:"timezone"`
+	EverySeconds   *int       `json:"everySeconds"`
+	RunAt          *time.Time `json:"at"`
+	Overlap        string     `json:"overlap"`
+	CatchUpSeconds int        `json:"catchUpSeconds"`
+	MaxRuns        *int       `json:"maxRuns"`
+	ExpiresAt      *time.Time `json:"expiresAt"`
+	Status         string     `json:"status"`
+	NextFireAt     *time.Time `json:"nextFireAt"`
+	FiredCount     int        `json:"firedCount"`
+	LastFiredAt    *time.Time `json:"lastFiredAt"`
+	PausedAt       *time.Time `json:"pausedAt"`
+	EndedAt        *time.Time `json:"endedAt"`
+	EndReason      string     `json:"endReason"`
+	CreatedBy      string     `json:"createdBy"`
+	UpdatedBy      string     `json:"updatedBy"`
+	ApprovedAt     *time.Time `json:"approvedAt"`
+	ApprovedBy     string     `json:"approvedBy"`
+	Source         string     `json:"source"`
+	CreatedAt      time.Time  `json:"createdAt"`
+	UpdatedAt      time.Time  `json:"updatedAt"`
+}
+
+const scheduleColumns = `id::text, account_id, workflow_id::text, name, input, host, repo, orchestrator_provider, orchestrator_model,
+	orchestrator_thinking, cron, timezone, every_seconds, run_at, overlap, catch_up_seconds, max_runs, expires_at, status,
+	next_fire_at, fired_count, last_fired_at, paused_at, ended_at, end_reason, created_by, updated_by, approved_at,
+	approved_by, source, created_at, updated_at`
+
+func scanSchedule(row pgx.Row) (Schedule, error) {
+	var s Schedule
+	err := row.Scan(&s.ID, &s.Account, &s.WorkflowID, &s.Name, &s.Input, &s.Host, &s.Repo, &s.Provider, &s.Model,
+		&s.Thinking, &s.Cron, &s.Timezone, &s.EverySeconds, &s.RunAt, &s.Overlap, &s.CatchUpSeconds, &s.MaxRuns, &s.ExpiresAt,
+		&s.Status, &s.NextFireAt, &s.FiredCount, &s.LastFiredAt, &s.PausedAt, &s.EndedAt, &s.EndReason, &s.CreatedBy,
+		&s.UpdatedBy, &s.ApprovedAt, &s.ApprovedBy, &s.Source, &s.CreatedAt, &s.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return s, ErrNotFound
+	}
+	return s, err
+}
+
+// Service keeps an account's schedules and fires them.
+type Service struct {
+	DB     *pgxpool.Pool
+	Engine *workflow.Engine
+	Now    func() time.Time // default time.Now
+}
+
+func (s *Service) now() time.Time {
+	if s.Now != nil {
+		return s.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+// cadence is when a schedule's slots are.
+type cadence struct {
+	cron   *Cron
+	loc    *time.Location
+	every  time.Duration
+	anchor time.Time // every: slots are anchor + n*every
+	at     *time.Time
+}
+
+func cadenceOf(s Schedule) (cadence, error) {
+	switch {
+	case s.Cron != "":
+		c, err := ParseCron(s.Cron)
+		if err != nil {
+			return cadence{}, err
+		}
+		loc := time.UTC
+		if s.Timezone != "" {
+			if loc, err = time.LoadLocation(s.Timezone); err != nil {
+				return cadence{}, fmt.Errorf("time zone %q: %v", s.Timezone, err)
+			}
+		}
+		return cadence{cron: &c, loc: loc}, nil
+	case s.EverySeconds != nil:
+		return cadence{every: time.Duration(*s.EverySeconds) * time.Second, anchor: s.CreatedAt.Truncate(time.Second)}, nil
+	case s.RunAt != nil:
+		return cadence{at: s.RunAt}, nil
+	}
+	return cadence{}, errors.New("no cadence: give cron, every or at")
+}
+
+// next is the first slot strictly after after, and whether there is one.
+func (c cadence) next(after time.Time) (time.Time, bool) {
+	switch {
+	case c.cron != nil:
+		t, ok := c.cron.Next(after, c.loc)
+		return t.UTC(), ok
+	case c.every > 0:
+		if after.Before(c.anchor) {
+			return c.anchor, true
+		}
+		n := after.Sub(c.anchor)/c.every + 1
+		return c.anchor.Add(n * c.every).UTC(), true
+	case c.at != nil:
+		if c.at.After(after) {
+			return c.at.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}
+
+// first is the slot a schedule made active now fires at next: a one-shot's own instant (even if
+// it just passed: the tick then fires or misses it by its catch-up), else the next after now.
+func (c cadence) first(now time.Time) (time.Time, bool) {
+	if c.at != nil {
+		return c.at.UTC(), true
+	}
+	return c.next(now)
+}
+
+// Get is the account's schedule id.
+func (s *Service) Get(ctx context.Context, account int64, id string) (Schedule, error) {
+	if !validID(id) {
+		return Schedule{}, ErrNotFound
+	}
+	return scanSchedule(s.DB.QueryRow(ctx, "SELECT "+scheduleColumns+" FROM workflow_schedules WHERE id = $1 AND account_id = $2", id, account))
+}
+
+func validID(id string) bool {
+	if len(id) != 36 {
+		return false
+	}
+	for i, r := range id {
+		switch {
+		case i == 8 || i == 13 || i == 18 || i == 23:
+			if r != '-' {
+				return false
+			}
+		case (r < '0' || r > '9') && (r < 'a' || r > 'f'):
+			return false
+		}
+	}
+	return true
+}
+
+func parseDuration(what, text string, min, max time.Duration) (time.Duration, error) {
+	d, err := time.ParseDuration(strings.TrimSpace(text))
+	if err != nil {
+		return 0, bad("%s %q: want a duration such as 30m, 2h or 1h30m", what, text)
+	}
+	if d < min || (max > 0 && d > max) {
+		if max > 0 {
+			return 0, bad("%s %s: want between %s and %s", what, text, min, max)
+		}
+		return 0, bad("%s %s: want at least %s", what, text, min)
+	}
+	return d, nil
+}
+
+// check validates s (its fields already normalized) for account at now.
+func (s *Service) check(ctx context.Context, q pgx.Tx, account int64, sc *Schedule, now time.Time) error {
+	sc.Name = strings.TrimSpace(sc.Name)
+	if sc.Name == "" {
+		return bad("a schedule needs a name")
+	}
+	if len([]rune(sc.Name)) > maxNameRunes {
+		return bad("name: at most %d characters", maxNameRunes)
+	}
+	if strings.TrimSpace(sc.Input) == "" {
+		return bad("a schedule needs input: what each run should do")
+	}
+	if len(sc.Input) > MaxInputBytes {
+		return bad("input: at most %d bytes", MaxInputBytes)
+	}
+	if strings.ContainsRune(sc.Input, 0) || strings.ContainsRune(sc.Repo, 0) {
+		return bad("input and repo cannot contain a NUL character")
+	}
+	if err := agenttext.Validate(sc.Input); err != nil {
+		return bad("input: %v; keep credentials out of a schedule's input", err)
+	}
+	if !validID(sc.WorkflowID) {
+		return bad("workflow %q is not one of this account's workflows", sc.WorkflowID)
+	}
+	var ok bool
+	if err := q.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM workflows WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL)", sc.WorkflowID, account).Scan(&ok); err != nil {
+		return err
+	}
+	if !ok {
+		return bad("workflow %s is not one of this account's workflows", sc.WorkflowID)
+	}
+	sc.Host = strings.TrimSpace(sc.Host)
+	if sc.Host != "" && sc.Host != workflow.HostAuto {
+		if !hostclient.ValidName(sc.Host) {
+			return bad("%q is not a host's name", sc.Host)
+		}
+		if err := q.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM host_keys WHERE host = $1 AND account_id = $2)", sc.Host, account).Scan(&ok); err != nil {
+			return err
+		}
+		if !ok {
+			return bad("host %s is not one of this account's hosts", sc.Host)
+		}
+	}
+	sc.Repo = strings.TrimSpace(sc.Repo)
+	sc.Provider, sc.Model, sc.Thinking = strings.TrimSpace(sc.Provider), strings.TrimSpace(sc.Model), strings.TrimSpace(sc.Thinking)
+	if (sc.Provider == "") != (sc.Model == "") {
+		return bad("an orchestrator override needs both provider and model")
+	}
+	if sc.Thinking != "" && sc.Provider == "" {
+		return bad("thinking needs an orchestrator provider and model")
+	}
+	switch sc.Overlap {
+	case "":
+		sc.Overlap = OverlapSkip
+	case OverlapSkip, OverlapQueue, OverlapAllow:
+	default:
+		return bad("overlap %q: want skip, queue or allow", sc.Overlap)
+	}
+	if sc.CatchUpSeconds < 0 || time.Duration(sc.CatchUpSeconds)*time.Second > MaxCatchUp {
+		return bad("catch-up: want between 0 and %s", MaxCatchUp)
+	}
+	n := 0
+	if sc.Cron != "" {
+		n++
+	}
+	if sc.EverySeconds != nil {
+		n++
+	}
+	if sc.RunAt != nil {
+		n++
+	}
+	if n != 1 {
+		return bad("give exactly one cadence: cron (with timezone), every or at")
+	}
+	if sc.Timezone != "" && sc.Cron == "" {
+		return bad("timezone goes with cron only")
+	}
+	if sc.EverySeconds != nil && time.Duration(*sc.EverySeconds)*time.Second < MinEvery {
+		return bad("every: at least %s", MinEvery)
+	}
+	if _, err := cadenceOf(*sc); err != nil {
+		return bad("%v", err)
+	}
+	if sc.MaxRuns != nil && *sc.MaxRuns < 1 {
+		return bad("maxRuns: at least 1 (leave it out for no limit)")
+	}
+	if sc.ExpiresAt != nil && !sc.ExpiresAt.After(now) {
+		return bad("expiresAt %s has passed", sc.ExpiresAt.UTC().Format(time.RFC3339))
+	}
+	return nil
+}
+
+// activate makes sc active from now: its next slot, or ended when it has none left.
+func activate(sc *Schedule, now time.Time) {
+	sc.Status, sc.PausedAt, sc.EndedAt, sc.EndReason = StatusActive, nil, nil, ""
+	c, err := cadenceOf(*sc)
+	if err != nil {
+		end(sc, now, err.Error())
+		return
+	}
+	next, ok := c.first(now)
+	switch {
+	case !ok:
+		end(sc, now, "no slots left")
+	case sc.MaxRuns != nil && sc.FiredCount >= *sc.MaxRuns:
+		end(sc, now, fmt.Sprintf("ran its %d runs (maxRuns)", *sc.MaxRuns))
+	case sc.ExpiresAt != nil && next.After(*sc.ExpiresAt):
+		end(sc, now, "expired at "+sc.ExpiresAt.UTC().Format(time.RFC3339))
+	default:
+		sc.NextFireAt = &next
+	}
+}
+
+func end(sc *Schedule, now time.Time, reason string) {
+	sc.Status, sc.NextFireAt, sc.EndReason = StatusEnded, nil, reason
+	sc.EndedAt = &now
+}
+
+// Create makes a schedule. A browser's is active (or paused, if asked) at once; a host key's
+// waits for approval in a browser.
+func (s *Service) Create(ctx context.Context, account int64, actor Actor, spec Spec) (string, error) {
+	now := s.now()
+	sc := Schedule{
+		WorkflowID: strings.TrimSpace(spec.WorkflowID), Name: spec.Name, Input: spec.Input, Host: spec.Host, Repo: spec.Repo,
+		Provider: spec.Provider, Model: spec.Model, Thinking: spec.Thinking, Cron: strings.TrimSpace(spec.Cron),
+		Timezone: strings.TrimSpace(spec.Timezone), RunAt: spec.At, Overlap: strings.TrimSpace(spec.Overlap),
+		CatchUpSeconds: int(DefaultCatchUp / time.Second), MaxRuns: spec.MaxRuns, ExpiresAt: spec.ExpiresAt,
+		Source: strings.TrimSpace(spec.Source), CreatedBy: actor.label(), UpdatedBy: actor.label(), CreatedAt: now,
+	}
+	if strings.TrimSpace(spec.Every) != "" {
+		d, err := parseDuration("every", spec.Every, MinEvery, 0)
+		if err != nil {
+			return "", err
+		}
+		secs := int(d / time.Second)
+		sc.EverySeconds = &secs
+	}
+	if strings.TrimSpace(spec.CatchUp) != "" {
+		d, err := parseDuration("catchUp", spec.CatchUp, 0, MaxCatchUp)
+		if err != nil {
+			return "", err
+		}
+		sc.CatchUpSeconds = int(d / time.Second)
+	}
+	if sc.RunAt != nil && sc.RunAt.Before(now.Add(-time.Minute)) {
+		return "", bad("at %s has passed", sc.RunAt.UTC().Format(time.RFC3339))
+	}
+	var id string
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		if err := s.check(ctx, tx, account, &sc, now); err != nil {
+			return err
+		}
+		switch {
+		case !actor.Browser:
+			sc.Status = StatusPendingApproval
+		case spec.Paused:
+			sc.Status, sc.PausedAt = StatusPaused, &now
+			sc.ApprovedAt, sc.ApprovedBy = &now, actor.Name
+		default:
+			activate(&sc, now)
+			sc.ApprovedAt, sc.ApprovedBy = &now, actor.Name
+		}
+		return tx.QueryRow(ctx, `INSERT INTO workflow_schedules (account_id, workflow_id, name, input, host, repo, orchestrator_provider,
+			orchestrator_model, orchestrator_thinking, cron, timezone, every_seconds, run_at, overlap, catch_up_seconds, max_runs, expires_at,
+			status, next_fire_at, paused_at, ended_at, end_reason, created_by, updated_by, approved_at, approved_by, source, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $23, $24, $25, $26, $27, $27)
+			RETURNING id::text`,
+			account, sc.WorkflowID, sc.Name, sc.Input, sc.Host, sc.Repo, sc.Provider, sc.Model, sc.Thinking, sc.Cron, sc.Timezone,
+			sc.EverySeconds, sc.RunAt, sc.Overlap, sc.CatchUpSeconds, sc.MaxRuns, sc.ExpiresAt, sc.Status, sc.NextFireAt, sc.PausedAt,
+			sc.EndedAt, sc.EndReason, sc.CreatedBy, sc.ApprovedAt, sc.ApprovedBy, sc.Source, now).Scan(&id)
+	})
+	return id, err
+}
+
+// locked reads the account's schedule id for update in tx.
+func locked(ctx context.Context, tx pgx.Tx, account int64, id string) (Schedule, error) {
+	if !validID(id) {
+		return Schedule{}, ErrNotFound
+	}
+	return scanSchedule(tx.QueryRow(ctx, "SELECT "+scheduleColumns+" FROM workflow_schedules WHERE id = $1 AND account_id = $2 FOR UPDATE", id, account))
+}
+
+func save(ctx context.Context, tx pgx.Tx, sc Schedule, now time.Time) error {
+	_, err := tx.Exec(ctx, `UPDATE workflow_schedules SET workflow_id = $2, name = $3, input = $4, host = $5, repo = $6,
+		orchestrator_provider = $7, orchestrator_model = $8, orchestrator_thinking = $9, cron = $10, timezone = $11, every_seconds = $12,
+		run_at = $13, overlap = $14, catch_up_seconds = $15, max_runs = $16, expires_at = $17, status = $18, next_fire_at = $19,
+		paused_at = $20, ended_at = $21, end_reason = $22, updated_by = $23, approved_at = $24, approved_by = $25, source = $26,
+		fired_count = $27, last_fired_at = $28, updated_at = $29
+		WHERE id = $1`,
+		sc.ID, sc.WorkflowID, sc.Name, sc.Input, sc.Host, sc.Repo, sc.Provider, sc.Model, sc.Thinking, sc.Cron, sc.Timezone,
+		sc.EverySeconds, sc.RunAt, sc.Overlap, sc.CatchUpSeconds, sc.MaxRuns, sc.ExpiresAt, sc.Status, sc.NextFireAt,
+		sc.PausedAt, sc.EndedAt, sc.EndReason, sc.UpdatedBy, sc.ApprovedAt, sc.ApprovedBy, sc.Source, sc.FiredCount,
+		sc.LastFiredAt, now)
+	return err
+}
+
+// change runs fn on the account's schedule id, locked, and saves what it leaves.
+func (s *Service) change(ctx context.Context, account int64, id string, fn func(tx pgx.Tx, sc *Schedule, now time.Time) error) error {
+	now := s.now()
+	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		sc, err := locked(ctx, tx, account, id)
+		if err != nil {
+			return err
+		}
+		if err := fn(tx, &sc, now); err != nil {
+			return err
+		}
+		return save(ctx, tx, sc, now)
+	})
+}
+
+// Update applies p. A browser's change keeps the schedule's status (an active one's next slot
+// is worked out again); a host key's sends it back for approval.
+func (s *Service) Update(ctx context.Context, account int64, actor Actor, id string, p Patch) error {
+	return s.change(ctx, account, id, func(tx pgx.Tx, sc *Schedule, now time.Time) error {
+		set := func(dst *string, v *string) {
+			if v != nil {
+				*dst = *v
+			}
+		}
+		set(&sc.WorkflowID, p.WorkflowID)
+		set(&sc.Name, p.Name)
+		set(&sc.Input, p.Input)
+		set(&sc.Host, p.Host)
+		set(&sc.Repo, p.Repo)
+		set(&sc.Provider, p.Provider)
+		set(&sc.Model, p.Model)
+		set(&sc.Thinking, p.Thinking)
+		set(&sc.Overlap, p.Overlap)
+		set(&sc.Source, p.Source)
+		if p.Cron != nil || p.Every != nil || p.At != nil {
+			sc.Cron, sc.Timezone, sc.EverySeconds, sc.RunAt = "", "", nil, nil
+			if p.Cron != nil {
+				sc.Cron = strings.TrimSpace(*p.Cron)
+			}
+			if p.Every != nil && strings.TrimSpace(*p.Every) != "" {
+				d, err := parseDuration("every", *p.Every, MinEvery, 0)
+				if err != nil {
+					return err
+				}
+				secs := int(d / time.Second)
+				sc.EverySeconds = &secs
+			}
+			if p.At != nil {
+				if p.At.Before(now.Add(-time.Minute)) {
+					return bad("at %s has passed", p.At.UTC().Format(time.RFC3339))
+				}
+				sc.RunAt = p.At
+			}
+		}
+		if p.Timezone != nil {
+			sc.Timezone = strings.TrimSpace(*p.Timezone)
+		}
+		if p.CatchUp != nil {
+			d, err := parseDuration("catchUp", *p.CatchUp, 0, MaxCatchUp)
+			if err != nil {
+				return err
+			}
+			sc.CatchUpSeconds = int(d / time.Second)
+		}
+		if p.MaxRuns != nil {
+			sc.MaxRuns = p.MaxRuns
+			if *p.MaxRuns == 0 {
+				sc.MaxRuns = nil
+			}
+		}
+		if p.ExpiresAt != nil {
+			sc.ExpiresAt = nil
+			if strings.TrimSpace(*p.ExpiresAt) != "" {
+				t, err := time.Parse(time.RFC3339, strings.TrimSpace(*p.ExpiresAt))
+				if err != nil {
+					return bad("expiresAt %q: want RFC 3339, such as 2027-01-31T00:00:00Z", *p.ExpiresAt)
+				}
+				sc.ExpiresAt = &t
+			}
+		}
+		if err := s.check(ctx, tx, account, sc, now); err != nil {
+			return err
+		}
+		sc.UpdatedBy = actor.label()
+		switch {
+		case !actor.Browser:
+			sc.Status, sc.NextFireAt, sc.ApprovedAt, sc.ApprovedBy = StatusPendingApproval, nil, nil, ""
+			sc.PausedAt, sc.EndedAt, sc.EndReason = nil, nil, ""
+		case sc.Status == StatusActive:
+			activate(sc, now)
+		}
+		return nil
+	})
+}
+
+// Pause stops a schedule firing until it is resumed. Anyone may pause.
+func (s *Service) Pause(ctx context.Context, account int64, actor Actor, id string) error {
+	return s.change(ctx, account, id, func(_ pgx.Tx, sc *Schedule, now time.Time) error {
+		switch sc.Status {
+		case StatusEnded:
+			return conflict("schedule %s has ended (%s)", sc.Name, sc.EndReason)
+		case StatusPaused:
+			return nil
+		}
+		sc.Status, sc.NextFireAt, sc.PausedAt, sc.UpdatedBy = StatusPaused, nil, &now, actor.label()
+		return nil
+	})
+}
+
+// Resume fires a paused (or ended, with room left) schedule again from its next slot. A host
+// key resumes only a schedule approved in a browser; a browser's resume approves it.
+func (s *Service) Resume(ctx context.Context, account int64, actor Actor, id string) error {
+	return s.change(ctx, account, id, func(_ pgx.Tx, sc *Schedule, now time.Time) error {
+		if !actor.Browser && (sc.ApprovedAt == nil || sc.Status == StatusPendingApproval) {
+			return forbidden("schedule %s waits for approval in a browser; a host key cannot resume it", sc.Name)
+		}
+		if sc.Status == StatusActive {
+			return nil
+		}
+		if actor.Browser && sc.ApprovedAt == nil {
+			sc.ApprovedAt, sc.ApprovedBy = &now, actor.Name
+		}
+		activate(sc, now)
+		sc.UpdatedBy = actor.label()
+		if sc.Status == StatusEnded {
+			return conflict("schedule %s cannot resume: %s; change its bounds first", sc.Name, sc.EndReason)
+		}
+		return nil
+	})
+}
+
+// Approve lets a schedule a host key made or changed fire. Only a browser approves.
+func (s *Service) Approve(ctx context.Context, account int64, actor Actor, id string) error {
+	if !actor.Browser {
+		return forbidden("only a signed-in browser approves a schedule")
+	}
+	return s.change(ctx, account, id, func(_ pgx.Tx, sc *Schedule, now time.Time) error {
+		if sc.Status != StatusPendingApproval {
+			if sc.ApprovedAt == nil {
+				sc.ApprovedAt, sc.ApprovedBy = &now, actor.Name
+			}
+			return nil
+		}
+		sc.ApprovedAt, sc.ApprovedBy, sc.UpdatedBy = &now, actor.Name, actor.label()
+		activate(sc, now)
+		if sc.Status == StatusEnded {
+			return conflict("schedule %s has no slots left: %s", sc.Name, sc.EndReason)
+		}
+		return nil
+	})
+}
+
+// Delete removes a schedule and its firings; its runs stay. Anyone may delete.
+func (s *Service) Delete(ctx context.Context, account int64, _ Actor, id string) error {
+	if !validID(id) {
+		return ErrNotFound
+	}
+	tag, err := s.DB.Exec(ctx, "DELETE FROM workflow_schedules WHERE id = $1 AND account_id = $2", id, account)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return err
+}
+
+// RunNow starts a run of the schedule now, outside its cadence (a manual firing that moves no
+// slot and counts toward no maxRuns). Overlap skip refuses (409) while a run of it is unfinished.
+// A host key runs only a schedule approved in a browser.
+func (s *Service) RunNow(ctx context.Context, account int64, actor Actor, id string) (string, error) {
+	now := s.now()
+	var run string
+	var refused error
+	txCtx, flush := s.Engine.CollectPushes(ctx)
+	err := pgx.BeginFunc(txCtx, s.DB, func(tx pgx.Tx) error {
+		sc, err := locked(txCtx, tx, account, id)
+		if err != nil {
+			return err
+		}
+		if !actor.Browser && (sc.ApprovedAt == nil || sc.Status == StatusPendingApproval) {
+			return forbidden("schedule %s waits for approval in a browser; a host key cannot run it", sc.Name)
+		}
+		live, err := liveRuns(txCtx, tx, sc.ID)
+		if err != nil {
+			return err
+		}
+		var deps []string
+		if len(live) > 0 {
+			switch sc.Overlap {
+			case OverlapSkip:
+				return conflict("run %s of schedule %s is still %s (overlap skip): wait for it, or set overlap to queue or allow", live[0].id, sc.Name, live[0].status)
+			case OverlapQueue:
+				deps = []string{live[0].id}
+			}
+		}
+		run, refused, err = s.start(txCtx, tx, sc, now, now, "manual", actor.label(), deps, "Run now by "+actor.label())
+		return err
+	})
+	if err != nil {
+		return "", err
+	}
+	flush()
+	s.Engine.AfterScheduledStarts(ctx)
+	if refused != nil {
+		return "", bad("%v", refused)
+	}
+	return run, nil
+}
+
+type liveRun struct{ id, status string }
+
+func liveRuns(ctx context.Context, tx pgx.Tx, schedule string) ([]liveRun, error) {
+	rows, err := tx.Query(ctx, `SELECT id::text, status FROM workflow_runs WHERE schedule_id = $1
+		AND status NOT IN ('succeeded', 'failed', 'canceled') ORDER BY created_at DESC, id`, schedule)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (liveRun, error) {
+		var l liveRun
+		return l, r.Scan(&l.id, &l.status)
+	})
+}
+
+// runInput is what a scheduled run is told: the schedule's input, then where it came from.
+func runInput(sc Schedule, slot time.Time) string {
+	zone := time.UTC
+	if sc.Timezone != "" {
+		if loc, err := time.LoadLocation(sc.Timezone); err == nil {
+			zone = loc
+		}
+	}
+	return strings.TrimRight(sc.Input, "\n") + fmt.Sprintf("\n\n---\nScheduled run of “%s” (Intelligence schedule %s), slot %s. "+
+		"It runs unattended on a schedule; to end the schedule, run: intelligence schedule delete %s",
+		sc.Name, sc.ID, slot.In(zone).Format(time.RFC3339), sc.ID)
+}
+
+// start starts sc's run in a savepoint of tx and records its firing. A refusal by the engine is
+// recorded as the firing's outcome and returned as refused (err nil); any other error aborts.
+func (s *Service) start(ctx context.Context, tx pgx.Tx, sc Schedule, slot, now time.Time, kind, actor string, deps []string, note string) (run string, refused error, err error) {
+	spCtx, commitPushes := s.Engine.CollectPushes(ctx)
+	err = pgx.BeginFunc(spCtx, tx, func(sp pgx.Tx) error {
+		var startErr error
+		run, startErr = s.Engine.StartScheduledRunTx(spCtx, sp, sc.Account, workflow.ScheduledRun{
+			ScheduleID: sc.ID, WorkflowID: sc.WorkflowID, Title: sc.Name, Input: runInput(sc, slot), Host: sc.Host, Repo: sc.Repo,
+			Override:  workflow.OrchestratorOverride{Provider: sc.Provider, Model: sc.Model, Thinking: sc.Thinking},
+			DependsOn: deps, RequestedAt: slot,
+		})
+		return startErr
+	})
+	outcome, reason := "started", note
+	var runID *string
+	if err != nil {
+		var refusal *workflow.Refusal
+		if !errors.As(err, &refusal) && !errors.Is(err, workflow.ErrNotFound) {
+			return "", nil, err
+		}
+		refused, err = err, nil
+		outcome, reason, run = "refused", refusalText(refused), ""
+	} else {
+		commitPushes()
+		runID = &run
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO workflow_schedule_firings (schedule_id, account_id, slot, kind, outcome, run_id, reason, actor, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`, sc.ID, sc.Account, slot, kind, outcome, runID, reason, actor, now)
+	return run, refused, err
+}
+
+func refusalText(err error) string {
+	if errors.Is(err, workflow.ErrNotFound) {
+		return "its workflow is gone (deleted)"
+	}
+	return err.Error()
+}
+
+// Tick fires every due slot of every account's active schedules, each in its own transaction.
+func (s *Service) Tick(ctx context.Context) error {
+	now := s.now()
+	rows, err := s.DB.Query(ctx, `SELECT id::text FROM workflow_schedules WHERE status = 'active' AND next_fire_at <= $1
+		ORDER BY next_fire_at LIMIT $2`, now, tickBatch)
+	if err != nil {
+		return err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, id := range ids {
+		if err := s.fire(ctx, id, now); err != nil {
+			errs = append(errs, fmt.Errorf("schedule %s: %w", id, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// fire handles schedule id's due slot at now, if another instance has not.
+func (s *Service) fire(ctx context.Context, id string, now time.Time) error {
+	started := false
+	txCtx, flush := s.Engine.CollectPushes(ctx)
+	err := pgx.BeginFunc(txCtx, s.DB, func(tx pgx.Tx) error {
+		sc, err := scanSchedule(tx.QueryRow(txCtx, "SELECT "+scheduleColumns+` FROM workflow_schedules
+			WHERE id = $1 AND status = 'active' AND next_fire_at <= $2 FOR UPDATE SKIP LOCKED`, id, now))
+		if errors.Is(err, ErrNotFound) {
+			return nil // another instance has it, or it changed
+		}
+		if err != nil {
+			return err
+		}
+		c, err := cadenceOf(sc)
+		if err != nil {
+			end(&sc, now, err.Error())
+			return save(txCtx, tx, sc, now)
+		}
+		first := sc.NextFireAt.UTC()
+		if sc.ExpiresAt != nil && first.After(*sc.ExpiresAt) {
+			end(&sc, now, "expired at "+sc.ExpiresAt.UTC().Format(time.RFC3339))
+			return save(txCtx, tx, sc, now)
+		}
+		// Coalesce the slots that came due since: the newest one is the one that fires.
+		slot, count := first, 1
+		for count < maxSlotWalk {
+			n, ok := c.next(slot)
+			if !ok || n.After(now) || (sc.ExpiresAt != nil && n.After(*sc.ExpiresAt)) {
+				break
+			}
+			slot, count = n, count+1
+		}
+		var done bool
+		if err := tx.QueryRow(txCtx, "SELECT EXISTS (SELECT 1 FROM workflow_schedule_firings WHERE schedule_id = $1 AND slot = $2 AND kind = 'scheduled')", sc.ID, slot).Scan(&done); err != nil {
+			return err
+		}
+		catchUp := time.Duration(sc.CatchUpSeconds) * time.Second
+		switch {
+		case done:
+			// Already handled (a slot reached again after a change): only move on.
+		case now.Sub(slot) > catchUp:
+			reason := fmt.Sprintf("%s late, more than its catch-up of %s: not run", humanDuration(now.Sub(slot)), humanDuration(catchUp))
+			if count > 1 {
+				reason = fmt.Sprintf("%d slots from %s to %s were missed; the newest was %s", count, first.Format(time.RFC3339), slot.Format(time.RFC3339), reason)
+			}
+			if _, err := tx.Exec(txCtx, `INSERT INTO workflow_schedule_firings (schedule_id, account_id, slot, kind, outcome, reason, actor, created_at)
+				VALUES ($1, $2, $3, 'scheduled', 'missed', $4, 'scheduler', $5)`, sc.ID, sc.Account, slot, reason, now); err != nil {
+				return err
+			}
+		default:
+			note := ""
+			if count > 1 {
+				note = fmt.Sprintf("%d earlier slots since %s came due while the server was not firing; they ran as this one", count-1, first.Format(time.RFC3339))
+			}
+			live, err := liveRuns(txCtx, tx, sc.ID)
+			if err != nil {
+				return err
+			}
+			var deps []string
+			if len(live) > 0 {
+				switch sc.Overlap {
+				case OverlapSkip:
+					if _, err := tx.Exec(txCtx, `INSERT INTO workflow_schedule_firings (schedule_id, account_id, slot, kind, outcome, run_id, reason, actor, created_at)
+						VALUES ($1, $2, $3, 'scheduled', 'skipped', NULL, $4, 'scheduler', $5)`, sc.ID, sc.Account, slot,
+						fmt.Sprintf("run %s is still %s (overlap skip)", live[0].id, live[0].status), now); err != nil {
+						return err
+					}
+					return s.advance(txCtx, tx, &sc, c, slot, now)
+				case OverlapQueue:
+					deps = []string{live[0].id}
+					note = strings.TrimSpace(note + fmt.Sprintf(" Waits for run %s to finish (overlap queue).", live[0].id))
+				}
+			}
+			run, refused, err := s.start(txCtx, tx, sc, slot, now, "scheduled", "scheduler", deps, note)
+			if err != nil {
+				return err
+			}
+			if refused != nil && errors.Is(refused, workflow.ErrNotFound) {
+				end(&sc, now, "its workflow was deleted")
+				return save(txCtx, tx, sc, now)
+			}
+			if run != "" {
+				started = true
+				sc.FiredCount++
+				sc.LastFiredAt = &now
+			}
+		}
+		return s.advance(txCtx, tx, &sc, c, slot, now)
+	})
+	if err != nil {
+		return err
+	}
+	flush()
+	if started {
+		s.Engine.AfterScheduledStarts(ctx)
+	}
+	return nil
+}
+
+// advance moves sc past slot to its next slot, or ends it, and saves it.
+func (s *Service) advance(ctx context.Context, tx pgx.Tx, sc *Schedule, c cadence, slot, now time.Time) error {
+	next, ok := c.next(slot)
+	switch {
+	case sc.MaxRuns != nil && sc.FiredCount >= *sc.MaxRuns:
+		end(sc, now, fmt.Sprintf("ran its %d runs (maxRuns)", *sc.MaxRuns))
+	case !ok && c.at != nil:
+		end(sc, now, "one-shot slot reached")
+	case !ok:
+		end(sc, now, "no slots left")
+	case sc.ExpiresAt != nil && next.After(*sc.ExpiresAt):
+		end(sc, now, "expired at "+sc.ExpiresAt.UTC().Format(time.RFC3339))
+	default:
+		sc.NextFireAt = &next
+	}
+	return save(ctx, tx, *sc, now)
+}
+
+func humanDuration(d time.Duration) string {
+	switch {
+	case d < time.Minute:
+		return d.Round(time.Second).String()
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d/time.Minute))
+	case d < 48*time.Hour:
+		h, m := int(d/time.Hour), int(d%time.Hour/time.Minute)
+		if m == 0 {
+			return fmt.Sprintf("%dh", h)
+		}
+		return fmt.Sprintf("%dh%dm", h, m)
+	}
+	return fmt.Sprintf("%dd", int(d/(24*time.Hour)))
+}
+
+// Run fires due slots every interval (Interval when zero) until ctx ends.
+func (s *Service) Run(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = Interval
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	var last string
+	for {
+		if err := s.Tick(ctx); err != nil && ctx.Err() == nil {
+			if msg := err.Error(); msg != last {
+				log.Printf("workflow schedules: %v", err)
+				last = msg
+			}
+		} else {
+			last = ""
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
