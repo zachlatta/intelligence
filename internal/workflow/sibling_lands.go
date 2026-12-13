@@ -232,7 +232,8 @@ const liveNoticeStatuses = "('" + Running + "','" + Waiting + "','" + Stalled + 
 	WaitingBudget + "','" + ParkedSignoff + "')"
 
 // tellSiblings sends n to the orchestrator of each other live run on n's repository, except those
-// at their land step (they rebase as they land) that are not waiting on an open ask, each in a
+// at their land step (they rebase as they land) that are not waiting on an open ask or on the
+// landing run (status --waiting-on, as a refused ask about its claim says: claim_wait.go), each in a
 // transaction of its own, records on the landing run whom it told, and returns how many it told and
 // on which repository. A run waiting on an ask at its land step is told too, and woken to act on it
 // (tellOpenAsk): on 2026-12-08 such a run asked Zach whether to fix a failing image build that a
@@ -250,14 +251,14 @@ func (e *Engine) tellSiblings(ctx context.Context, n landNotice) (int, string, e
 		(v.definition->'steps'->r.step->>'id') IS NOT DISTINCT FROM $3
 		FROM workflow_runs r JOIN workflow_versions v USING (workflow_id, version)
 		WHERE r.account_id = $1 AND r.id::text <> $2 AND r.repo <> '' AND r.orchestrator_id <> '' AND r.status IN `+liveNoticeStatuses+`
-		AND ((v.definition->'steps'->r.step->>'id') IS DISTINCT FROM $3 OR r.status = $4)
+		AND ((v.definition->'steps'->r.step->>'id') IS DISTINCT FROM $3 OR r.status = $4 OR lower(btrim(r.activity_waiting_on)) = $2)
 		ORDER BY r.created_at LIMIT 500`, n.account, n.runID, LandStepID, Waiting)
 	if err != nil {
 		return 0, "", err
 	}
 	type sibling struct {
 		id, repo, host, origin string
-		landing                bool // at its land step, waiting on an open ask
+		landing                bool // at its land step, waiting on an open ask or on the landing run
 	}
 	sibs, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (sibling, error) {
 		var s sibling
@@ -274,6 +275,11 @@ func (e *Engine) tellSiblings(ctx context.Context, n landNotice) (int, string, e
 			continue
 		}
 		err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+			// a run waiting on this one (status --waiting-on, as a refused ask about its claim says)
+			// stops waiting with the notice, so the stall watchdog watches it again
+			if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET activity_waiting_on = '' WHERE id::text = $1 AND lower(btrim(activity_waiting_on)) = $2`, s.id, n.runID); err != nil {
+				return err
+			}
 			if s.landing {
 				return e.tellOpenAsk(ctx, tx, n.account, s.id, what, text)
 			}

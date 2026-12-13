@@ -15,8 +15,15 @@ import (
 // Startup retries and admission own their states. Recheck this predicate under
 // the row lock so another reconciler cannot change eligibility between the scan and delivery.
 // The watchdog reads Paseo agents, so it watches only paseo runs.
+// A run waiting (status --waiting-on <run id>) on another live run of its account, such as a
+// claim holder waiting on Zach (claim_wait.go), is left alone until that run is over: the holder's
+// land notice wakes it, and a nudge to continue would contradict its wait.
 const stallEligible = `r.runtime='paseo' AND r.status='running' AND r.pending_command IS NULL
- AND r.start_retry_at IS NULL AND NOT r.start_retry_queued`
+ AND r.start_retry_at IS NULL AND NOT r.start_retry_queued
+ AND NOT EXISTS (SELECT 1 FROM workflow_runs w WHERE w.account_id = r.account_id AND w.id <> r.id
+  AND w.id = CASE WHEN lower(btrim(r.activity_waiting_on)) ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+   THEN btrim(r.activity_waiting_on)::uuid END
+  AND w.status NOT IN ` + overStatuses + `)`
 
 // ReconcileStalls follows RetryStarts: isolate each run and report all failures after
 // processing the batch. Run locks serialize recovery with moves, replies and cancellation.

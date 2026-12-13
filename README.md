@@ -2643,7 +2643,11 @@ with. A run:
      and the claim and says to wait on it instead: `status --run <id> --now '...' --waiting-on
      <its run id>`, then end the turn; when it lands, the land notice (“Another run landed on this
      repository's main”, Sibling lands and stale branches) resumes the waiting run, and if it ends
-     without landing its claim ends with it. A different question for Zach still goes through,
+     without landing its claim ends with it. While a running run's `activity_waiting_on` is the id
+     of another live run of its account, the stall watchdog leaves it alone (no continuation, not
+     marked `stalled`); once that run is over, the watchdog watches it again. The land notice
+     reaches a run at its land step that waits on the landing run (as well as one waiting on an
+     open ask there), and clears that wait. A different question for Zach still goes through,
      with a `--blocked-by` and a note and `--why` that do not name that claim or run. A sign-off
      step's ask is never refused this way, and answering the claim holder's own ask changes
      nothing else. Every step's instructions (`ClaimHolderAskRule`) and the orchestrator's ask
