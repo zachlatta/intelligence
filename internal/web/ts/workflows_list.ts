@@ -352,6 +352,7 @@ setInterval(async () => {
     const res = await fetch(location.href, { cache: "no-store" });
     if (!res.ok) return;
     const page = new DOMParser().parseFromString(await res.text(), "text/html");
+    if (bulkReplyOpen()) return; // opened while the fetch was in flight: keep its edits
     for (const id of ["runs", "waiting-runs", "active-runs"]) {
       const next = page.getElementById(id);
       const cur = document.getElementById(id);

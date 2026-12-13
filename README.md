@@ -4462,7 +4462,7 @@ origin (another site's request is refused with 403), and those with a body must 
   (not on a human sign-off step and not asking for secrets), **Reply to several** opens a panel
   listing those runs, each with a checkbox, its title, its ask's first line and an editable reply;
   a box for one shared reply fills the checked runs' replies (Use for checked runs). When two or
-  more have an active ask-reply prefill (`workflow_prefill`), **Review N prefilled replies** opens
+  more of those have an active ask-reply prefill (`workflow_prefill`), **Review N prefilled replies** opens
   the same panel with the drafted replies filled in and those runs checked. **Send selected** posts
   the checked replies to `POST /api/workflow-runs/replies`, which sends each as the run page's
   reply box does, and each run shows Sent or why not; unchecked runs keep waiting with their

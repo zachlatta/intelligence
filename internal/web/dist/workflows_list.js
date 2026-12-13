@@ -473,6 +473,8 @@
       if (!res.ok)
         return;
       const page = new DOMParser().parseFromString(await res.text(), "text/html");
+      if (bulkReplyOpen())
+        return;
       for (const id of ["runs", "waiting-runs", "active-runs"]) {
         const next = page.getElementById(id);
         const cur = document.getElementById(id);

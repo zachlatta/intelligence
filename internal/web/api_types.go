@@ -88,7 +88,8 @@ type bulkReplyItem struct {
 }
 
 // bulkReplyResult is one run's outcome: "sent", "conflict" (it no longer waits on a reply),
-// "not_found" or "error" (the reply was refused, for example empty text).
+// "not_found", "needs_individual" (sign-off or secrets: answer it on its page) or "error" (the
+// reply was refused, for example empty text).
 type bulkReplyResult struct {
 	RunID   string `json:"runId"`
 	Status  string `json:"status"`
