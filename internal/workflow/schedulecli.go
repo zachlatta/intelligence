@@ -188,10 +188,9 @@ WHERE schedule_id = '$ID' ORDER BY created_at DESC, id DESC LIMIT 30`
 func scheduleFlags(cmd string, args []string, stdin io.Reader) (map[string]any, error) {
 	fs := flag.NewFlagSet("intelligence schedule "+cmd, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	strs := map[string]*string{}
 	for _, name := range []string{"workflow", "name", "input", "cron", "tz", "every", "at", "host", "repo", "provider", "model",
 		"thinking", "overlap", "catch-up", "max-runs", "expires-at", "expires-in", "source"} {
-		strs[name] = fs.String(name, "", "")
+		fs.String(name, "", "")
 	}
 	paused := fs.Bool("paused", false, "")
 	if err := fs.Parse(args); err != nil {
@@ -200,35 +199,36 @@ func scheduleFlags(cmd string, args []string, stdin io.Reader) (map[string]any, 
 	if fs.NArg() > 0 {
 		return nil, fmt.Errorf("unexpected argument %q", fs.Arg(0))
 	}
-	set := map[string]bool{}
+	set, strs := map[string]bool{}, map[string]string{}
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	fs.VisitAll(func(f *flag.Flag) { strs[f.Name] = f.Value.String() })
 	body := map[string]any{}
 	keys := map[string]string{"workflow": "workflowId", "name": "name", "cron": "cron", "tz": "timezone", "every": "every",
 		"host": "host", "repo": "repo", "provider": "provider", "model": "model", "thinking": "thinking", "overlap": "overlap",
 		"catch-up": "catchUp", "source": "source"}
 	for flagName, key := range keys {
 		if set[flagName] {
-			body[key] = strings.TrimSpace(*strs[flagName])
+			body[key] = strings.TrimSpace(strs[flagName])
 		}
 	}
 	if set["input"] {
 		used := false
-		text, err := readTextFlag("--input", *strs["input"], stdin, &used)
+		text, err := readTextFlag("--input", strs["input"], stdin, &used)
 		if err != nil {
 			return nil, err
 		}
 		body["input"] = text
 	}
 	if set["at"] {
-		if _, err := time.Parse(time.RFC3339, *strs["at"]); err != nil {
-			return nil, fmt.Errorf("--at %q: want RFC 3339, such as 2027-01-31T09:00:00-05:00", *strs["at"])
+		if _, err := time.Parse(time.RFC3339, strs["at"]); err != nil {
+			return nil, fmt.Errorf("--at %q: want RFC 3339, such as 2027-01-31T09:00:00-05:00", strs["at"])
 		}
-		body["at"] = *strs["at"]
+		body["at"] = strs["at"]
 	}
 	if set["max-runs"] {
-		n, err := strconv.Atoi(*strs["max-runs"])
+		n, err := strconv.Atoi(strs["max-runs"])
 		if err != nil || n < 0 {
-			return nil, fmt.Errorf("--max-runs %q: want a whole number (0 clears it on update)", *strs["max-runs"])
+			return nil, fmt.Errorf("--max-runs %q: want a whole number (0 clears it on update)", strs["max-runs"])
 		}
 		body["maxRuns"] = n
 	}
@@ -236,16 +236,16 @@ func scheduleFlags(cmd string, args []string, stdin io.Reader) (map[string]any, 
 	case set["expires-at"] && set["expires-in"]:
 		return nil, errors.New("--expires-at and --expires-in: pick one")
 	case set["expires-at"]:
-		if v := *strs["expires-at"]; v != "" {
+		if v := strs["expires-at"]; v != "" {
 			if _, err := time.Parse(time.RFC3339, v); err != nil {
 				return nil, fmt.Errorf("--expires-at %q: want RFC 3339", v)
 			}
 		}
-		body["expiresAt"] = *strs["expires-at"]
+		body["expiresAt"] = strs["expires-at"]
 	case set["expires-in"]:
-		d, err := time.ParseDuration(*strs["expires-in"])
+		d, err := time.ParseDuration(strs["expires-in"])
 		if err != nil || d <= 0 {
-			return nil, fmt.Errorf("--expires-in %q: want a duration such as 72h", *strs["expires-in"])
+			return nil, fmt.Errorf("--expires-in %q: want a duration such as 72h", strs["expires-in"])
 		}
 		body["expiresAt"] = time.Now().Add(d).UTC().Format(time.RFC3339)
 	}
@@ -269,7 +269,7 @@ func scheduleFlags(cmd string, args []string, stdin io.Reader) (map[string]any, 
 	}
 	if cmd == "create" {
 		for _, need := range []string{"workflow", "name", "input"} {
-			if !set[need] || strings.TrimSpace(*strs[need]) == "" {
+			if !set[need] || strings.TrimSpace(strs[need]) == "" {
 				return nil, fmt.Errorf("create needs --%s", need)
 			}
 		}
