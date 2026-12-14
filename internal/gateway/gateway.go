@@ -367,6 +367,9 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		func(c context.Context) { _ = logins.Run(c) },
 		router.Run,
 		recorder.Run,
+		// Each Claude broker login's week, read on a timer: gateway-routed hosts run no cswap, and
+		// an idle login sends no quota headers (ClaudeMeter).
+		(&ClaudeMeter{DB: pool, Box: box, Refresher: router.Refresher}).Run,
 		egress.Run,
 		// The server alerts when this beat goes stale (gatewayhealth.Watcher).
 		func(c context.Context) { gatewayhealth.RunHeartbeat(c, pool, instanceName(), version, nil) },
