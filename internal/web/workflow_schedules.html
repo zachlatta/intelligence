@@ -5,7 +5,7 @@
 {{define "wsplace"}}{{if eq .Host "auto"}}any host with room{{else if .Host}}{{.Host}}{{else}}the workflow's host{{end}}{{if .Repo}} · <span class="mono">{{.Repo}}</span>{{end}}{{end}}
 
 {{define "wsactions"}}{{/* . is a wsRow or a schedule.Schedule */}}
-{{if eq .Status "pending_approval"}}<button class="btn sm primary" data-ws-action="approve" data-schedule="{{.ID}}">Approve</button>{{end}}
+{{if or (eq .Status "pending_approval") (and (eq .Status "paused") (not .ApprovedAt))}}<button class="btn sm primary" data-ws-action="approve" data-schedule="{{.ID}}">Approve</button>{{end}}
 {{if eq .Status "active"}}<button class="btn sm" data-ws-action="pause" data-schedule="{{.ID}}">Pause</button>{{end}}
 {{if eq .Status "paused"}}<button class="btn sm" data-ws-action="resume" data-schedule="{{.ID}}">Resume</button>{{end}}
 {{if ne .Status "pending_approval"}}<button class="btn sm" data-ws-action="run" data-schedule="{{.ID}}">Run now</button>{{end}}

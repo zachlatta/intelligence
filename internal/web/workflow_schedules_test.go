@@ -193,3 +193,38 @@ func TestSchedulePagesListAndEditWorkflowSchedules(t *testing.T) {
 		t.Errorf("the run page should link its schedule")
 	}
 }
+
+// TestAStagedScheduleIsApprovedPausedAndResumedByItsHost: a host stages a paused schedule; the
+// list offers Approve for it and counts it as waiting; approval keeps it paused; the host resumes it.
+func TestAStagedScheduleIsApprovedPausedAndResumedByItsHost(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	sendReport(t, h, wfReport())
+	wf := scheduleWorkflow(t, h)
+	asHost := map[string]string{"Authorization": "Bearer " + keyOf(t, h, "host-1")}
+	code, status, id := createSchedule(t, anon(h), asHost, `{"workflowId":"`+wf+`","name":"Staged watch","input":"Watch.","every":"1h","paused":true}`)
+	if code != http.StatusCreated || status != "paused" {
+		t.Fatalf("staged create = %d %s", code, status)
+	}
+	if rec := call(t, anon(h), http.MethodPost, "/api/workflow-schedules/"+id+"/resume", `{}`, asHost); rec.Code != http.StatusForbidden {
+		t.Fatalf("host resume before approval = %d, want 403", rec.Code)
+	}
+	body := get(t, h, "/schedules", nil).Body.String()
+	for _, want := range []string{`data-ws-action="approve" data-schedule="` + id + `"`, "Waiting for your approval: 1 schedule"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("/schedules misses %q", want)
+		}
+	}
+	if !strings.Contains(get(t, h, "/schedules/"+id, nil).Body.String(), `data-ws-action="approve"`) {
+		t.Error("a staged schedule's page should offer Approve")
+	}
+	if rec := call(t, h, http.MethodPost, "/api/workflow-schedules/"+id+"/approve", `{}`, sameOriginFetch); rec.Code != http.StatusNoContent || scheduleStatus(t, h, id) != "paused" {
+		t.Fatalf("browser approve = %d, status %s: want it kept paused", rec.Code, scheduleStatus(t, h, id))
+	}
+	if strings.Contains(get(t, h, "/schedules", nil).Body.String(), `data-ws-action="approve" data-schedule="`+id+`"`) {
+		t.Error("an approved paused schedule should not offer Approve again")
+	}
+	if rec := call(t, anon(h), http.MethodPost, "/api/workflow-schedules/"+id+"/resume", `{}`, asHost); rec.Code != http.StatusNoContent || scheduleStatus(t, h, id) != "active" {
+		t.Fatalf("host resume after approval = %d, status %s", rec.Code, scheduleStatus(t, h, id))
+	}
+}

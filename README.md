@@ -1977,7 +1977,9 @@ it, so the agent can stop it when its work is done.
 - **Approval.** A schedule made or changed in a signed-in browser is active at once. One made or
   changed with a host key (`intelligence schedule`, so an agent can schedule follow-up work) is
   `pending_approval` and fires nothing until a browser approves it; a host key can pause or delete
-  any schedule of its account, and resume or run one that was approved.
+  any schedule of its account, and resume or run one that was approved. A host key can stage one
+  (`"paused": true`): it is paused and waits for approval, approval keeps it paused, and the host
+  resumes it when it chooses, so a cutover from another scheduler starts it on the minute.
 - **Model.** `provider` and `model` (with `thinking`) override the workflow's orchestrator for the
   schedule's runs, as Start with another model does.
 

@@ -42,7 +42,8 @@ after a restart (default 1h); later ones are recorded missed. --max-runs and --e
 
 Made or changed with this host's key, a schedule waits for approval in a browser (/schedules)
 before it fires. pause and delete always work (a run's stop condition can end its own schedule);
-resume and run only work on a schedule that was approved.
+resume and run only work on a schedule that was approved. create --paused stages one: approval
+keeps it paused, and resume starts it when you choose (a cutover from another scheduler).
 
 ls and show read workflow_schedule_status and workflow_schedule_firings through /api/sql. It
 reaches the server with this host's key (HOST_SERVER and the key, as the host client has them), so

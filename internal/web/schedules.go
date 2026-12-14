@@ -57,7 +57,7 @@ func schedulesPage(cfg Config, v viewer) http.HandlerFunc {
 		}
 		pending := 0
 		for _, s := range workflowSchedules {
-			if s.Status == "pending_approval" {
+			if s.WaitsForApproval() {
 				pending++
 			}
 		}

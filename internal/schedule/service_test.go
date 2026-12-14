@@ -524,3 +524,35 @@ func TestUpdateKeepsTheTimeZoneUnlessTheCadenceLeavesCron(t *testing.T) {
 	// A zone on a schedule that is not cron is refused, not ignored.
 	wantStatus(t, f.svc.Update(f.ctx, f.account, browser, id, Patch{Timezone: ptr("Europe/London")}), 400)
 }
+
+// TestAHostCanStageAPausedScheduleForApproval: a host key makes a schedule paused; it fires
+// nothing and the host cannot resume it until a browser approves it, and approval keeps it paused,
+// so the host can resume it at the moment it chooses (a cutover from another scheduler).
+func TestAHostCanStageAPausedScheduleForApproval(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	id := f.create(agent, Spec{Every: "1h", Paused: true})
+	if s := f.get(id); s.Status != StatusPaused || s.ApprovedAt != nil || s.NextFireAt != nil {
+		t.Fatalf("staged: %+v", s)
+	}
+	wantStatus(t, f.svc.Resume(f.ctx, f.account, agent, id), 403)
+	_, err := f.svc.RunNow(f.ctx, f.account, agent, id)
+	wantStatus(t, err, 403)
+	f.clock.Set(f.clock.Now().Add(3 * time.Hour))
+	f.tick()
+	if f.runs(id) != 0 {
+		t.Fatal("a staged schedule fired")
+	}
+	if err := f.svc.Approve(f.ctx, f.account, browser, id); err != nil {
+		t.Fatal(err)
+	}
+	if s := f.get(id); s.Status != StatusPaused || s.ApprovedAt == nil || s.ApprovedBy != "alice" || s.NextFireAt != nil {
+		t.Fatalf("approved stays paused: %+v", s)
+	}
+	if err := f.svc.Resume(f.ctx, f.account, agent, id); err != nil {
+		t.Fatal(err)
+	}
+	if s := f.get(id); s.Status != StatusActive || s.NextFireAt == nil {
+		t.Fatalf("resumed: %+v", s)
+	}
+}

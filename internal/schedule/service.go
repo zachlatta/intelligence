@@ -516,6 +516,9 @@ func (s *Service) Create(ctx context.Context, account int64, actor Actor, spec S
 			return err
 		}
 		switch {
+		case !actor.Browser && spec.Paused:
+			// Staged: it waits for a browser's approval and stays paused after it, until resumed.
+			sc.Status, sc.PausedAt = StatusPaused, &now
 		case !actor.Browser:
 			sc.Status = StatusPendingApproval
 		case spec.Paused:
@@ -702,8 +705,9 @@ func (s *Service) Approve(ctx context.Context, account int64, actor Actor, id st
 	}
 	return s.change(ctx, account, id, func(_ pgx.Tx, sc *Schedule, now time.Time) error {
 		if sc.Status != StatusPendingApproval {
+			// A paused one (a host made it paused, or paused it while it waited) stays paused.
 			if sc.ApprovedAt == nil {
-				sc.ApprovedAt, sc.ApprovedBy = &now, actor.Name
+				sc.ApprovedAt, sc.ApprovedBy, sc.UpdatedBy = &now, actor.Name, actor.label()
 			}
 			return nil
 		}
