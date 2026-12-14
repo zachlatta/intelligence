@@ -15,7 +15,8 @@ import (
 )
 
 // CLI implements `intelligence sandbox <subcommand>`.
-func CLI(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) int {
+// client is the host's client gateway (ClientRoute), nil for none.
+func CLI(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer, client ClientRoute) int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
 		fmt.Fprintln(stderr, `usage: intelligence sandbox <command> [args]
 
@@ -26,7 +27,7 @@ commands:
 	}
 	switch args[0] {
 	case "exec":
-		return cliExec(args[1:], stderr)
+		return cliExec(args[1:], stderr, client)
 	case "cleanup":
 		n, err := Cleanup(ctx, OSRun, getenv("HOME"))
 		if err != nil {
@@ -42,8 +43,8 @@ commands:
 }
 
 // cliExec runs the provider CLI in place of this process, with its broker login's credentials
-// ready (PrepareCredentials).
-func cliExec(args []string, stderr io.Writer) int {
+// ready (PrepareCredentials), pointed at the gateway when the host routes it (execPlan).
+func cliExec(args []string, stderr io.Writer, client ClientRoute) int {
 	if len(args) > 0 && args[0] == "--" {
 		args = args[1:]
 	}
@@ -51,7 +52,7 @@ func cliExec(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "usage: intelligence sandbox exec -- <binary> [args...]")
 		return 2
 	}
-	env, args, notes, err := execPlan(os.Environ(), args, time.Now(), DialRelay, LeaseWait)
+	env, args, notes, err := execPlan(os.Environ(), args, time.Now(), DialRelay, LeaseWait, client)
 	for _, n := range notes {
 		fmt.Fprintf(stderr, "sandbox exec: %s\n", n)
 	}
@@ -75,26 +76,40 @@ func cliExec(args []string, stderr io.Writer) int {
 
 // execPlan is the env and args the provider CLI runs with. An agent bound to a broker login waits
 // out the boot race for its lease (failing loudly if it never comes) and loses anything that would
-// run it on another credential (PrepareCredentials); an agent in a workflow run's workspace is
-// pointed at the gateway relay when the host client's note says so (RouteRunAgent). notes are
-// what the wrapper reports on stderr without failing: a note it could not read, or why a run's
-// agent starts on the host's own login.
-func execPlan(env, args []string, now time.Time, dial func(string) error, leaseWait time.Duration) (outEnv, outArgs, notes []string, err error) {
+// run it on another credential (PrepareCredentials). An agent in a workflow run's workspace whose
+// provider the host's gateway token allows is pointed at the gateway relay when the host client's
+// note says so (RouteRunAgent). Every other agent (Zach's own, a schedule's, a run's agy, or a
+// run's agent whose relay is gone) goes through the host's client gateway when it is set up
+// (client); one it declines keeps what the relay gave it, or the host's own login. notes are what
+// the wrapper reports on stderr without failing: a note it could not read, or why an agent starts
+// on the host's own login.
+func execPlan(env, args []string, now time.Time, dial func(string) error, leaseWait time.Duration, client ClientRoute) (outEnv, outArgs, notes []string, err error) {
 	env, err = PrepareCredentials(env, leaseWait)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	home := envValue(env, "HOME")
-	if home == "" {
-		return env, args, nil, nil
+	var ra RunAgents
+	if home := envValue(env, "HOME"); home != "" {
+		var rerr error
+		if ra, rerr = ReadRunAgents(RunAgentsPath(home)); rerr != nil {
+			notes = append(notes, fmt.Sprintf("run-agents note: %v; starting on this host's own login", rerr))
+		}
 	}
-	ra, rerr := ReadRunAgents(RunAgentsPath(home))
-	if rerr != nil {
-		return env, args, []string{fmt.Sprintf("run-agents note: %v; starting on this host's own login", rerr)}, nil
+	relayEnv, relayArgs, note, how := routeRunAgent(env, args, ra, now, dial)
+	if how == relayProvider {
+		return relayEnv, relayArgs, notes, nil
 	}
-	env, args, note := RouteRunAgent(env, args, ra, now, dial)
+	if client != nil && len(args) > 0 {
+		cEnv, cArgs, cNote, routed := client(env, args)
+		if routed {
+			return cEnv, cArgs, nil, nil
+		}
+		if cNote != "" {
+			notes = append(notes, cNote)
+		}
+	}
 	if note != "" {
 		notes = append(notes, note)
 	}
-	return env, args, notes, nil
+	return relayEnv, relayArgs, notes, nil
 }

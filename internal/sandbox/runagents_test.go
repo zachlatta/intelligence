@@ -154,7 +154,7 @@ func TestExecPlanFollowsTheHostClientsNote(t *testing.T) {
 		t.Fatal(err)
 	}
 	env := []string{"HOME=" + home, "PASEO_WORKSPACE_ID=wks_run", "CLAUDE_CODE_OAUTH_TOKEN=x"}
-	gotEnv, gotArgs, notes, err := execPlan(env, []string{"claude"}, now, relayUp, 0)
+	gotEnv, gotArgs, notes, err := execPlan(env, []string{"claude"}, now, relayUp, 0, nil)
 	if err != nil || len(notes) != 0 || !slices.Equal(gotArgs, []string{"claude"}) {
 		t.Fatalf("plan %v %v %v", gotArgs, notes, err)
 	}
@@ -164,7 +164,7 @@ func TestExecPlanFollowsTheHostClientsNote(t *testing.T) {
 	if err := os.WriteFile(RunAgentsPath(home), []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	gotEnv, _, notes, err = execPlan(env, []string{"claude"}, now, relayUp, 0)
+	gotEnv, _, notes, err = execPlan(env, []string{"claude"}, now, relayUp, 0, nil)
 	if err != nil || len(notes) != 1 || !slices.Equal(gotEnv, env) {
 		t.Fatalf("broken note: %v %v %v", gotEnv, notes, err)
 	}
@@ -185,5 +185,122 @@ func TestGatewayArgsAndEnv(t *testing.T) {
 	env := GatewayEnv([]string{"PATH=/bin", "OPENAI_API_KEY=sk", "TOK=old", "HOME=/h"}, map[string]string{"TOK": "new", "A": "1"})
 	if !slices.Equal(env, []string{"PATH=/bin", "HOME=/h", "A=1", "TOK=new"}) {
 		t.Fatalf("env = %q", env)
+	}
+}
+
+// clientStub is the host's client gateway as the wrapper sees it (clientgw.AgentRoute): it routes
+// the CLIs in routes, putting the marker in their env, and declines any other with decline as its
+// note. calls records each CLI it was asked about.
+type clientStub struct {
+	routes  []string
+	decline string
+	calls   []string
+}
+
+func (c *clientStub) route(env, args []string) ([]string, []string, string, bool) {
+	name := filepath.Base(args[0])
+	c.calls = append(c.calls, name)
+	if !slices.Contains(c.routes, name) {
+		return env, args, c.decline, false
+	}
+	return append(slices.Clone(env), "CLIENT_GATEWAY="+name), append([]string{args[0], "--via-client"}, args[1:]...), "", true
+}
+
+// Every Paseo agent on a host whose client gateway is set up reaches its provider through the
+// gateway, not just a workflow run's: Zach's own agents and scheduled ones go through the client
+// gateway token, as his interactive CLIs do. A run's agent whose provider the relay routes keeps
+// the relay, and the client gateway is never asked about it.
+func TestExecPlanRoutesEveryPaseoAgentThroughTheGateway(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	now := time.Now()
+	if err := WriteRunAgents(RunAgentsPath(home), routed(now, "claude", "codex")); err != nil {
+		t.Fatal(err)
+	}
+	client := &clientStub{routes: []string{"claude", "codex", "agy"}}
+	mine := []string{"HOME=" + home, "PASEO_WORKSPACE_ID=wks_mine"}
+	for _, cli := range []string{"claude", "codex", "agy"} {
+		gotEnv, gotArgs, notes, err := execPlan(mine, []string{cli, "acp"}, now, relayUp, 0, client.route)
+		if err != nil || len(notes) != 0 {
+			t.Fatalf("%s: %v %v", cli, notes, err)
+		}
+		if !has(gotEnv, "CLIENT_GATEWAY="+cli) || !slices.Equal(gotArgs, []string{cli, "--via-client", "acp"}) {
+			t.Fatalf("%s outside a run not on the client gateway: %v %v", cli, gotEnv, gotArgs)
+		}
+	}
+	client.calls = nil
+	run := []string{"HOME=" + home, "PASEO_WORKSPACE_ID=wks_run"}
+	for _, cli := range []string{"claude", "codex"} {
+		gotEnv, _, notes, err := execPlan(run, []string{cli}, now, relayUp, 0, client.route)
+		if err != nil || len(notes) != 0 || hasKey(gotEnv, "CLIENT_GATEWAY") || !has(gotEnv, "HTTPS_PROXY=http://127.0.0.1:13128") {
+			t.Fatalf("run's %s not on the relay: %v %v %v", cli, gotEnv, notes, err)
+		}
+	}
+	if len(client.calls) != 0 {
+		t.Fatalf("asked the client gateway about a relay-routed agent: %v", client.calls)
+	}
+}
+
+// The relay's host token never allows antigravity (its CONNECT port would intercept TLS every
+// agent on the relay does not trust), so a run's agy goes through the client gateway, which has
+// the gateway CA and agy's overlay; with no client gateway it keeps the relay's tunnel on the
+// host's own login as before, and says why. The same holds for Codex when the host token does
+// not allow codex.
+func TestExecPlanSendsARunsAgyThroughTheClientGateway(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	now := time.Now()
+	if err := WriteRunAgents(RunAgentsPath(home), routed(now, "claude")); err != nil {
+		t.Fatal(err)
+	}
+	run := []string{"HOME=" + home, "PASEO_WORKSPACE_ID=wks_run"}
+	client := &clientStub{routes: []string{"agy", "codex"}}
+	for _, cli := range []string{"agy", "codex"} {
+		gotEnv, _, notes, err := execPlan(run, []string{cli}, now, relayUp, 0, client.route)
+		if err != nil || len(notes) != 0 || !has(gotEnv, "CLIENT_GATEWAY="+cli) || hasKey(gotEnv, "ANTHROPIC_BASE_URL") {
+			t.Fatalf("run's %s not on the client gateway alone: %v %v %v", cli, gotEnv, notes, err)
+		}
+	}
+	none := &clientStub{decline: "the client gateway setup does not allow antigravity: starting agy on this host's own login"}
+	gotEnv, gotArgs, notes, err := execPlan(run, []string{"agy"}, now, relayUp, 0, none.route)
+	if err != nil || !slices.Equal(gotArgs, []string{"agy"}) || !has(gotEnv, "HTTPS_PROXY=http://127.0.0.1:13128") {
+		t.Fatalf("declined agy lost the relay's tunnel: %v %v %v", gotEnv, gotArgs, err)
+	}
+	if len(notes) != 1 || !strings.Contains(notes[0], "does not allow antigravity") {
+		t.Fatalf("notes %q", notes)
+	}
+}
+
+// A run's agent whose relay is down or whose note is stale goes through the client gateway
+// rather than the host's own login, with no note saying it starts on the host's login; with no
+// client gateway it starts on the host's own login as before.
+func TestExecPlanFallsBackToTheClientGatewayWhenTheRelayIsGone(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	now := time.Now()
+	if err := WriteRunAgents(RunAgentsPath(home), routed(now.Add(-RunAgentsMaxAge-time.Minute), "claude")); err != nil {
+		t.Fatal(err)
+	}
+	run := []string{"HOME=" + home, "PASEO_WORKSPACE_ID=wks_run"}
+	gotEnv, _, notes, err := execPlan(run, []string{"claude"}, now, relayUp, 0, (&clientStub{routes: []string{"claude"}}).route)
+	if err != nil || len(notes) != 0 || !has(gotEnv, "CLIENT_GATEWAY=claude") {
+		t.Fatalf("stale note: %v %v %v", gotEnv, notes, err)
+	}
+	gotEnv, _, notes, err = execPlan(run, []string{"claude"}, now, relayUp, 0, nil)
+	if err != nil || len(notes) != 1 || !strings.Contains(notes[0], "stale") || !slices.Equal(gotEnv, run) {
+		t.Fatalf("no client gateway: %v %v %v", gotEnv, notes, err)
+	}
+}
+
+// A CLI neither route knows, and an agent bound to a leased broker login, are left alone by the
+// wrapper (the client gateway declines both on its own, silently).
+func TestExecPlanLeavesUnknownCLIsToTheClientGateway(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	env := []string{"HOME=" + home, "PASEO_WORKSPACE_ID=wks_mine"}
+	client := &clientStub{routes: []string{"claude"}}
+	gotEnv, gotArgs, notes, err := execPlan(env, []string{"muse"}, time.Now(), relayUp, 0, client.route)
+	if err != nil || len(notes) != 0 || !slices.Equal(gotEnv, env) || !slices.Equal(gotArgs, []string{"muse"}) {
+		t.Fatalf("muse changed: %v %v %v %v", gotEnv, gotArgs, notes, err)
 	}
 }

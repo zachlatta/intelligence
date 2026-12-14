@@ -113,7 +113,7 @@ func main() {
 	case "runtime-image":
 		os.Exit(workflow.RuntimeImageCLI(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr, http.DefaultClient))
 	case "sandbox":
-		os.Exit(sandbox.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr))
+		os.Exit(sandbox.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, clientgw.AgentRoute(clientgw.Probe, time.Now)))
 	case "client":
 		// an interactive Claude Code or Codex through the gateway with a client gateway token
 		os.Exit(clientgw.CLI(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr, clientgw.Probe))
@@ -999,6 +999,9 @@ func runHost(ctx context.Context) error {
 	// every 5 minutes: each plan's usage, per login, from each provider's own meter
 	meters := &usage.Reader{Home: home}
 	meters.ProxyEnv = c.MeterEnv // on a devbox the meters reach the providers through the agent proxy too
+	// the providers whose CLIs and Paseo agents run through the client gateway here: the host's own
+	// sign-ins for them are not what its agents use, so they are not read (or alerted on)
+	meters.GatewayProviders = func() []string { return clientgw.RoutedProviders(home) }
 	b.Usage = &hostclient.UsageSync{Read: meters.Read}
 	// on the server's switch_login: the Claude login every Claude agent on this host uses
 	b.SwitchLogin = func(ctx context.Context, provider, login string) (int, error) {

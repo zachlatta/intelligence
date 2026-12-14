@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -65,9 +66,12 @@ type Report struct {
 }
 
 type Source struct {
-	Provider string    `json:"provider"`
-	Missing  bool      `json:"missing,omitempty"` // the host has no such tool or login: nothing to read
-	Error    string    `json:"error,omitempty"`   // the read failed; Accounts is empty
+	Provider string `json:"provider"`
+	Missing  bool   `json:"missing,omitempty"` // the host has no such tool or login: nothing to read
+	// Gateway: the host's agents reach this provider through Intelligence's gateway, so its own
+	// sign-in is not read (Reader.GatewayProviders); Accounts holds only its leased broker logins.
+	Gateway  bool      `json:"gateway,omitempty"`
+	Error    string    `json:"error,omitempty"` // the read failed; Accounts is empty
 	Accounts []Account `json:"accounts,omitempty"`
 }
 
@@ -120,6 +124,11 @@ type Reader struct {
 	// the providers through it as the agents do. The Codex meter's default client proxies by it
 	// (HTTPS_PROXY, HTTP_PROXY, NO_PROXY), and every tool the reader runs gets it in its env.
 	ProxyEnv map[string]string
+	// GatewayProviders are the providers whose agents and CLIs on this host run through
+	// Intelligence's gateway (clientgw.RoutedProviders), asked at each read: their own sign-ins
+	// here are not what the agents use, so they are not read (a Source with Gateway set, holding
+	// only leased logins), and an expired one raises nothing. nil: none.
+	GatewayProviders func() []string
 }
 
 const codexMeter = "https://chatgpt.com/backend-api/wham/usage"
@@ -139,6 +148,14 @@ func (r *Reader) Read(ctx context.Context) Report {
 		timeout = 25 * time.Second
 	}
 	reads := []func(context.Context) Source{r.readClaude, r.readCodex, r.readMuse, r.readAntigravity}
+	if r.GatewayProviders != nil {
+		gw := r.GatewayProviders()
+		for i, p := range []string{Claude, Codex, Muse, Antigravity} {
+			if slices.Contains(gw, p) && p != Muse {
+				reads[i] = func(ctx context.Context) Source { return r.readGateway(ctx, p) }
+			}
+		}
+	}
 	rep.Sources = make([]Source, len(reads))
 	var wg sync.WaitGroup
 	for i, read := range reads {
@@ -168,6 +185,24 @@ func (r *Reader) Read(ctx context.Context) Report {
 		}
 	}
 	return rep
+}
+
+// readGateway is a gateway-routed provider's source: none of the host's own sign-ins, only the
+// broker logins the host holds leases of, read as they would be beside them.
+func (r *Reader) readGateway(ctx context.Context, provider string) Source {
+	s := Source{Provider: provider}
+	switch provider {
+	case Claude:
+		if leased, ok := r.readBrokerClaude(); ok {
+			s.Accounts = leased.Accounts
+		}
+	case Codex:
+		s.Accounts = r.readLeasedCodex(ctx, "")
+	case Antigravity:
+		s.Accounts = r.readLeasedAntigravity(ctx, false)
+	}
+	s.Gateway = true
+	return s
 }
 
 // brokerState is the devbox's leases, if it has any.
@@ -394,14 +429,37 @@ func (r *Reader) readAntigravity(ctx context.Context) Source {
 		o := r.readTool(ctx, Antigravity, parseAntigravity, "agy", agyUsageArgs...)
 		s.Accounts, s.Error = append(s.Accounts, o.Accounts...), o.Error
 	}
-	hasActive := len(s.Accounts) > 0
+	s.Accounts = append(s.Accounts, r.readLeased(ctx, leased, len(s.Accounts) > 0)...)
+	return s
+}
+
+// readLeasedAntigravity meters each leased Antigravity login, by agy run with its HOME; hasActive:
+// another login is already the active one.
+func (r *Reader) readLeasedAntigravity(ctx context.Context, hasActive bool) []Account {
+	st, ok := r.brokerState()
+	if !ok {
+		return nil
+	}
+	var leased []devboxsecrets.LeaseInfo
+	for _, l := range st.Leases {
+		if l.Provider == Antigravity && l.LoginDir != "" {
+			leased = append(leased, l)
+		}
+	}
+	return r.readLeased(ctx, leased, hasActive)
+}
+
+// readLeased meters each of leased (Antigravity logins) under its own name; at most one is active,
+// and none when hasActive.
+func (r *Reader) readLeased(ctx context.Context, leased []devboxsecrets.LeaseInfo, hasActive bool) []Account {
+	var out []Account
 	for _, l := range leased {
 		login := strings.ToLower(l.Login)
 		home := filepath.Join(r.BrokerDir, l.LoginDir, "home")
-		out, err := r.runEnv(ctx, []string{"HOME=" + home}, "agy", agyUsageArgs...)
+		raw, err := r.runEnv(ctx, []string{"HOME=" + home}, "agy", agyUsageArgs...)
 		var accts []Account
 		if err == nil {
-			p := parseAntigravity(out, r.now())
+			p := parseAntigravity(raw, r.now())
 			accts, err = p.Accounts, errorOf(p.Error)
 		}
 		if err != nil || len(accts) == 0 {
@@ -409,17 +467,17 @@ func (r *Reader) readAntigravity(ctx context.Context) Source {
 			if err != nil {
 				msg = "agy: " + err.Error()
 			}
-			s.Accounts = append(s.Accounts, Account{ID: login, Label: login, AuthSource: AuthBroker, ObservedAt: r.now(), Error: msg})
+			out = append(out, Account{ID: login, Label: login, AuthSource: AuthBroker, ObservedAt: r.now(), Error: msg})
 			continue
 		}
 		for _, a := range accts {
 			a.ID, a.Label, a.AuthSource = login, login, AuthBroker
 			a.Active = !hasActive
 			hasActive = true
-			s.Accounts = append(s.Accounts, a)
+			out = append(out, a)
 		}
 	}
-	return s
+	return out
 }
 
 func errorOf(msg string) error {

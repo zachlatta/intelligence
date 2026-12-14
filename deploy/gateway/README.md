@@ -161,9 +161,15 @@ Cut over, in this order:
    A run's orchestrator starts most of its agents with `paseo run`, which the host client never
    sees, so make each provider's Paseo command the wrapper (`agents.providers.<name>.command` in
    the Paseo `config.json`) and restart the Paseo daemon once no agent is running: the wrapper
-   points every agent in a run's workspace at the relay (the main README's `HOST_GATEWAY_URL`) and
-   leaves every other agent alone. To route Codex's turns through the gateway's `/openai` route as
-   well, add `codex` to `HOST_GATEWAY_PROVIDERS`.
+   points every agent in a run's workspace at the relay (the main README's `HOST_GATEWAY_URL`). To
+   route Codex's turns through the gateway's `/openai` route as well, add `codex` to
+   `HOST_GATEWAY_PROVIDERS` (never `antigravity`). Every other Paseo agent (your own, a
+   schedule's, a run's agy) goes through the host's client gateway token when `intelligence client
+   install` (with `--gateway-ca`, for agy) set one up, and the host then stops reading, and
+   alerting on, its own sign-ins for those providers; without one they are left alone. So for a
+   host where everything uses the gateway: the client gateway installed with all three providers
+   and the CA, `HOST_GATEWAY_PROVIDERS=claude,codex`, and all three providers' Paseo commands the
+   wrapper.
    - Paseo replaces a provider's whole launch command with the override and adds nothing back
      for an ACP provider, so the override must keep its subcommand: Antigravity is
      `["/path/to/intelligence", "sandbox", "exec", "--", "agy", "acp"]`. Claude is

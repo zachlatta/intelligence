@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -786,5 +787,90 @@ func TestReadRunsEveryToolWithTheProxyEnv(t *testing.T) {
 	}
 	if !leased {
 		t.Errorf("the leased agy login lost its HOME: %v", ran["agy"])
+	}
+}
+
+// On a host whose agents reach a provider through Intelligence's gateway (its client gateway is
+// set up for it), the host's own sign-in for that provider is not what its agents use: the reader
+// never runs cswap, `claude auth status` or agy for it and never sends ~/.codex's token to the
+// meter, so an expired local sign-in raises nothing. The source says it is on the gateway; a
+// provider not on the gateway (muse here) reads as before.
+func TestReadLeavesGatewayRoutedLoginsAlone(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var ran []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("metered codex with %q", r.Header.Get("Authorization"))
+	}))
+	defer srv.Close()
+	r := &Reader{Home: writeCodexHome(t), CodexURL: srv.URL, Now: func() time.Time { return now },
+		GatewayProviders: func() []string { return []string{Antigravity, Claude, Codex} },
+		Run: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			mu.Lock()
+			ran = append(ran, name)
+			mu.Unlock()
+			if name == "muse" {
+				return nil, errors.New("exit status 1: no_allowance")
+			}
+			return []byte(cswapJSON), nil
+		}}
+	rep := r.Read(t.Context())
+	for _, s := range rep.Sources {
+		onGateway := s.Provider != Muse
+		if s.Gateway != onGateway || (onGateway && (s.Missing || s.Error != "" || len(s.Accounts) != 0)) {
+			t.Errorf("%s: %+v", s.Provider, s)
+		}
+	}
+	if !slices.Equal(ran, []string{"muse"}) {
+		t.Fatalf("ran %v, want only muse", ran)
+	}
+}
+
+// Leased broker logins are the gateway's own logins, not the host's: on a gateway-routed host they
+// are still listed (and metered with their own leased tokens), but the host's own sign-ins beside
+// them are not.
+func TestReadGatewayRoutedKeepsLeasedLogins(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	home := writeCodexHome(t)
+	if _, err := (devboxsecrets.Dir{Path: dir, Home: home}).Apply([]devboxsecrets.Lease{
+		{Provider: "claude", Login: "ada@example.com", Slot: 1, Active: true, File: []byte(`{}`)},
+		{Provider: "codex", Login: "someone@example.com", File: []byte(`{"tokens":{"access_token":"tok2","account_id":"acct-2"}}`)},
+		{Provider: "antigravity", Login: "agy@example.com", File: []byte(`{"access_token":"g"}`)},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	own := filepath.Join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+	_ = os.MkdirAll(filepath.Dir(own), 0o700)
+	_ = os.WriteFile(own, []byte(`{}`), 0o600)
+	usageJSON := []byte(`{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0.5,"reset_time":"2026-11-13T11:00:00Z"}]}]}}}`)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer tok2" {
+			t.Errorf("metered the host's own codex login")
+		}
+		_, _ = w.Write([]byte(strings.Replace(strings.Replace(codexJSON, "Ada@example.com", "someone@example.com", 1), "acct-1", "acct-2", 1)))
+	}))
+	defer srv.Close()
+	r := &Reader{Home: home, BrokerDir: dir, CodexURL: srv.URL, Now: func() time.Time { return now },
+		GatewayProviders: func() []string { return []string{Antigravity, Claude, Codex} },
+		Run: func(_ context.Context, name string, _ ...string) ([]byte, error) {
+			if name != "muse" {
+				t.Errorf("ran the host's own %s", name)
+			}
+			return nil, ErrMissing
+		},
+		RunEnv: func(_ context.Context, _ []string, name string, _ ...string) ([]byte, error) { return usageJSON, nil }}
+	got := map[string]string{}
+	for _, s := range r.Read(t.Context()).Sources {
+		if s.Provider != Muse && !s.Gateway {
+			t.Errorf("%s not marked as on the gateway", s.Provider)
+		}
+		for _, a := range s.Accounts {
+			got[s.Provider+" "+a.ID] = a.AuthSource
+		}
+	}
+	want := map[string]string{"claude ada@example.com": AuthBroker, "codex someone@example.com": AuthBroker, "antigravity agy@example.com": AuthBroker}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("accounts %v, want %v", got, want)
 	}
 }

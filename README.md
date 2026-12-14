@@ -939,6 +939,21 @@ each CLI behaves behind it.
     - `INTELLIGENCE_CLIENT_GATEWAY=off` in its env does the same for one shell or process. Other
       CLIs pass through untouched. The token is in the CLI's env, so the processes it starts
       inherit it, as a run agent's do.
+  - **Paseo agents.** The provider wrapper (`intelligence sandbox exec`, Configuration's
+    `HOST_GATEWAY_URL`) gives every Paseo agent the relay does not take the same route
+    (`clientgw.AgentRoute`): Zach's own agents, a schedule's, a run's agy, and a run's agent whose
+    relay is gone or whose provider the host token does not allow, so on a host with a client
+    gateway set up every Paseo agent of its providers runs on the gateway. A host without one
+    leaves them as they were, silently; a setup that cannot take one (off, a provider it does not
+    allow, a leased login, no gateway CA for agy) says why on stderr and leaves it as it was.
+  - **Meters.** On such a host the usage meters do not read its own sign-ins for the providers it
+    routes (`clientgw.RoutedProviders`: its setup on and naming them, a readable token, and for
+    antigravity a gateway CA; the gateway is not probed): no `cswap`, `claude auth status`, `agy`
+    or `~/.codex` read for them, only the broker logins it leases. The read says so, and the server
+    sets `usage_sources.gateway` on the provider's row (`account` `''`, note saying so), closes the
+    open `login_incidents` on the host's own logins for it (`resolved_by = 'gateway'`), and
+    `login_alerts` shows nothing about them, broken or expiring. `intelligence client off` reads
+    them, and alerts on them, again from the next read (5 minutes).
   - `intelligence client shim [--dir <dir>]` writes `claude-via-intelligence`,
     `codex-via-intelligence`, `agy-via-intelligence` and `named/agy` (the agy shim again, under the
     only name T3 Code takes for Antigravity) in `~/.local/share/intelligence/client-shims/` by
@@ -3812,7 +3827,9 @@ stopped once a working login is active, and asks for the fix.
 - **The broken login.** The interruption's login is the one the host's tool was using then
   (`usage_active`); `login_incidents` keeps one open row per host, provider and login (`''` when
   unknown). It closes by itself when a meter reading of that login taken after it opened works
-  again (`resolved_by = 'reading'`), or when someone marks it fixed. A model group member on a
+  again (`resolved_by = 'reading'`), when the host's agents move to the gateway for its provider
+  (`resolved_by = 'gateway'`, Direct clients through the gateway, Meters), or when someone marks it
+  fixed. A model group member on a
   broken login is not suggested (`model_group_candidates.reason = 'Login broken'`), so new launches
   avoid it.
 - **Recovery.** Every 15 seconds `RecoverInterruptions` looks at each waiting interruption, under its
@@ -5090,9 +5107,12 @@ Host (in `~/.config/intelligence/host.env`):
   relay's env. `intelligence sandbox exec` gives an agent whose `PASEO_WORKSPACE_ID` is listed that
   env, with no other credential variable, and Codex, when `HOST_GATEWAY_PROVIDERS` has `codex`, a
   `model_provider` on the gateway's `/openai/backend-api/codex` route through the relay (its
-  `env_key` holds the placeholder). Every other agent, Zach's own included, and one bound to a
-  leased login are left as they are; with a note over 2 minutes old or a relay that does not
-  answer, the run's agent starts on the host's own login and the wrapper says why on stderr. It
+  `env_key` holds the placeholder). Every other agent (Zach's own and a schedule's), a run's agy, a
+  run's agent whose provider the host token does not allow, and one whose note is over 2 minutes
+  old or whose relay does not answer go through the host's client gateway when it is set up
+  (Direct clients through the gateway, Paseo agents); without one they start as before (the run's
+  agent with the relay's env, on the host's own login) and the wrapper says why on stderr. One
+  bound to a leased login is left as it is. It
   routes only the providers whose Paseo command is the wrapper (`agents.providers.<name>.command`
   in Paseo's `config.json`: `["/path/to/intelligence", "sandbox", "exec", "--", "<cli>", <its
   subcommand, if Paseo adds one: "acp" for agy>]`, as `deploy/gateway/README.md` says). A relay that cannot listen stops
@@ -5105,9 +5125,11 @@ Host (in `~/.config/intelligence/host.env`):
 - `HOST_GATEWAY_RELAY`: the relay's loopback address and port; default `127.0.0.1:13128`. It is kept
   in agents' env, so change it only with no agent started in gateway mode left.
 - `HOST_GATEWAY_PROVIDERS`: the providers the host token allows on the gateway's routes,
-  comma-separated; default `claude`. Leave out `antigravity`: a token that allows it has the
-  CONNECT port intercept TLS for agy's Google hosts, which a host does not trust. The CONNECT port
-  tunnels every provider's traffic whatever this says.
+  comma-separated; default `claude`; a host routing its agents through the gateway sets
+  `claude,codex`. Leave out `antigravity`: a token that allows it has the CONNECT port intercept
+  TLS for Google's hosts, which no agent on the relay trusts. A run's agy goes through the client
+  gateway instead (`intelligence client install --gateway-ca`), which has the gateway CA and agy's
+  overlay. The CONNECT port tunnels every provider's traffic whatever this says.
 - `HOST_GATEWAY_BUDGET_USD`, `HOST_GATEWAY_CAP_TOKENS`: each host token's budget and token cap
   (Run credentials, above); default none and the server's default cap. They bound each minted
   token, not the host: a token is renewed past half its life (12 hours) and, since it is kept only

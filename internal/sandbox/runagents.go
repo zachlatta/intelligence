@@ -23,8 +23,10 @@ import (
 // pass through this wrapper, though (a provider's command in Paseo's config), with its workspace in
 // PASEO_WORKSPACE_ID. So the host client keeps a note of the workspaces that hold a run's agents and
 // of the relay's env (RunAgents, in RunAgentsPath), and the wrapper points an agent in one of them at
-// the relay (RouteRunAgent). Nothing else changes: agents in any other workspace, such as the ones
-// Zach starts himself, keep the host's own logins.
+// the relay (RouteRunAgent) for the providers the host's gateway token allows. Every other Paseo
+// agent, such as the ones Zach or a schedule starts, and a run's agy, go through the host's client
+// gateway token when `intelligence client install` set one up (ClientRoute), as the interactive
+// CLIs do; on a host without one they keep the host's own logins.
 
 // RunAgents is the host client's note to the provider wrapper. It holds no secret: the relay
 // adds the host's gateway token, and the env holds only its address and placeholder.
@@ -114,25 +116,71 @@ func DialRelay(addr string) error {
 // included, is returned unchanged. When the agent would be routed but the note is stale or the relay
 // does not answer, it is also unchanged, so it runs on the host's own login, and note says why.
 func RouteRunAgent(env, args []string, ra RunAgents, now time.Time, dial func(addr string) error) (outEnv, outArgs []string, note string) {
+	outEnv, outArgs, note, _ = routeRunAgent(env, args, ra, now, dial)
+	return outEnv, outArgs, note
+}
+
+// relayRoute is how far the relay takes a run's agent.
+type relayRoute int
+
+const (
+	relayNone     relayRoute = iota // not a run's agent, gateway mode off, or the relay is gone
+	relayTunnel                     // the relay's env, but the CLI stays on the host's own login
+	relayProvider                   // the relay's env and the gateway's route for the CLI's provider
+)
+
+// relayProviderOf is the gateway provider a CLI reaches through the relay's routes, "" for one
+// the relay only tunnels. agy is never one: a host token that allows antigravity has the gateway's
+// CONNECT port intercept TLS for Google's hosts, which no agent on the relay trusts, so a run's agy
+// goes through the client gateway instead (ClientRoute).
+func relayProviderOf(binary string) string {
+	switch binary {
+	case "claude", "codex":
+		return binary
+	}
+	return ""
+}
+
+// relayAllows says whether the note's host token allows provider; a note with no providers is from
+// a host client that only ever allowed claude.
+func relayAllows(ra RunAgents, provider string) bool {
+	if len(ra.Providers) == 0 {
+		return provider == "claude"
+	}
+	return slices.Contains(ra.Providers, provider)
+}
+
+func routeRunAgent(env, args []string, ra RunAgents, now time.Time, dial func(addr string) error) (outEnv, outArgs []string, note string, how relayRoute) {
 	ws := envValue(env, "PASEO_WORKSPACE_ID")
 	if ws == "" || !slices.Contains(ra.Workspaces, ws) || envValue(env, "INTELLIGENCE_CREDENTIALS_DIR") != "" || len(ra.Env) == 0 || len(args) == 0 {
-		return env, args, ""
+		return env, args, "", relayNone
 	}
 	if now.Sub(ra.UpdatedAt) > RunAgentsMaxAge {
 		return env, args, fmt.Sprintf("the host client's run-agents note is stale (written %s): is `intelligence host` running? Starting on this host's own login",
-			ra.UpdatedAt.Format(time.RFC3339))
+			ra.UpdatedAt.Format(time.RFC3339)), relayNone
 	}
 	if err := dial(ra.Relay); err != nil {
-		return env, args, fmt.Sprintf("the gateway relay on %s does not answer (%v): starting on this host's own login", ra.Relay, err)
+		return env, args, fmt.Sprintf("the gateway relay on %s does not answer (%v): starting on this host's own login", ra.Relay, err), relayNone
 	}
 	add := maps.Clone(ra.Env)
 	outArgs = args
-	if filepath.Base(args[0]) == "codex" && slices.Contains(ra.Providers, "codex") {
+	how = relayTunnel
+	switch p := relayProviderOf(filepath.Base(args[0])); {
+	case p == "codex" && relayAllows(ra, p):
 		outArgs = CodexGatewayArgs(args, "http://"+ra.Relay+"/openai/backend-api/codex", RelayTokenEnv)
 		add[RelayTokenEnv] = paseo.GatewayRelayPlaceholder
+		how = relayProvider
+	case p == "claude" && relayAllows(ra, p):
+		how = relayProvider
 	}
-	return GatewayEnv(env, add), outArgs, ""
+	return GatewayEnv(env, add), outArgs, "", how
 }
+
+// ClientRoute points a Paseo agent at the gateway with the host's client gateway token
+// (clientgw.AgentRoute, the same route `intelligence client exec` gives an interactive CLI). routed
+// false leaves env and args as they were, with note saying why when the client gateway is set up
+// but cannot take the agent; a host with no client gateway declines silently.
+type ClientRoute func(env, args []string) (outEnv, outArgs []string, note string, routed bool)
 
 // CodexGatewayArgs is Codex's args (args[0] the binary) with the gateway's /openai route at base as
 // its model provider, ahead of its own arguments so every subcommand takes it, and the token in

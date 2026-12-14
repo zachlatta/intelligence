@@ -23,8 +23,21 @@ func (r *Registry) RecordUsage(ctx context.Context, host string, rep usage.Repor
 			if s.Missing || s.Provider == "" {
 				continue
 			}
-			if err := setSource(ctx, tx, host, s.Provider, "", s.Error, "", nil, "", collected, at, time.Time{}); err != nil {
+			note := ""
+			if s.Gateway {
+				note = GatewayNote
+			}
+			if err := setSource(ctx, tx, host, s.Provider, "", s.Error, note, nil, "", collected, at, time.Time{}); err != nil {
 				return err
+			}
+			if _, err := tx.Exec(ctx, `UPDATE usage_sources SET gateway = $3 WHERE host = $1 AND provider = $2 AND account = ''`,
+				host, s.Provider, s.Gateway); err != nil {
+				return err
+			}
+			if s.Gateway {
+				if err := closeGatewayIncidents(ctx, tx, host, s, collected); err != nil {
+					return err
+				}
 			}
 			if s.Error != "" {
 				continue
@@ -40,6 +53,25 @@ func (r *Registry) RecordUsage(ctx context.Context, host string, rep usage.Repor
 		}
 		return nil
 	})
+}
+
+// GatewayNote is a gateway-routed provider's row note (usage.Source.Gateway).
+const GatewayNote = "on Intelligence's gateway: this host's own sign-in is not read"
+
+// closeGatewayIncidents closes the open incidents on host's own logins for a provider its agents
+// now reach through the gateway (resolved_by 'gateway'): the host no longer reads those sign-ins,
+// so no reading would ever close them, and its agents no longer use them. Incidents on the leased
+// broker logins it still reports are left to their readings.
+func closeGatewayIncidents(ctx context.Context, tx pgx.Tx, host string, s usage.Source, at time.Time) error {
+	leased := []string{}
+	for _, a := range s.Accounts {
+		leased = append(leased, a.ID)
+	}
+	_, err := tx.Exec(ctx, `UPDATE login_incidents SET resolved_at = $4, resolved_by = 'gateway',
+		resolved_note = 'its agents run on Intelligence''s gateway, not this login'
+		WHERE host = $1 AND provider = $2 AND resolved_at IS NULL AND login <> ALL($3::text[]) AND opened_at <= $4`,
+		host, s.Provider, leased, at)
+	return err
 }
 
 func setSource(ctx context.Context, tx pgx.Tx, host, provider, account, errMsg, note string, slot *int, authSource string, observed, at, expires time.Time) error {
