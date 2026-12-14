@@ -98,6 +98,9 @@ func (e *Engine) ContinueEmailTx(ctx context.Context, tx pgx.Tx, account int64, 
 	if err = e.event(ctx, tx, next, "started", nil, nil, input); err != nil {
 		return "", false, err
 	}
+	if err = e.applyStandingInputsTx(ctx, tx, next); err != nil {
+		return "", false, err
+	}
 	if err = e.recordProject(ctx, tx, next, r.Repo); err != nil {
 		return "", false, err
 	}

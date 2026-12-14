@@ -58,6 +58,20 @@
   .composer:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--ring); }
   .composer > label { margin: 1rem 1rem 0; }
   .sec-head { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem .75rem; margin: 1.75rem 0 .75rem; }
+  .standing-box { margin-top: .85rem; padding: .75rem 1rem; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--panel); }
+  .standing-box-head { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; margin-bottom: .5rem; }
+  .standing-box-head h3 { margin: 0; font-size: 13.5px; font-weight: 600; }
+  .standing-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: .6rem; }
+  .standing-item { padding: .6rem .75rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-subtle); }
+  .standing-item.pending { border-color: var(--orange-line); background: var(--orange-bg); }
+  .standing-text { margin: .35rem 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
+  .standing-foot { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .6rem; margin-top: .35rem; }
+  .standing-add { margin-top: .65rem; }
+  .standing-add summary { cursor: pointer; font-size: 12.5px; color: var(--fg-2); font-weight: 500; }
+  .standing-form { display: flex; flex-direction: column; gap: .5rem; margin-top: .5rem; }
+  .standing-form textarea { width: 100%; min-height: 3.5rem; font-size: 13px; }
+  .standing-form-row { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+  .standing-form-row select, .standing-form-row input { height: 1.85rem; font-size: 12.5px; }
   .sec-head .section-title { margin: 0; }
   .sec-head > .meta { font-size: 12.5px; }
   #waiting-runs[hidden] { display: none; }
@@ -305,8 +319,8 @@
   </section>
 {{end}}
 {{end}}
-<section id="waiting-runs" aria-label="Needs you"{{if not .Waiting}} hidden{{end}}>
-{{if .Waiting}}<div class="sec-head"><h2 class="section-title">Needs you</h2><span class="badge">{{len .Waiting}}</span><span class="meta">Runs waiting on your reply, oldest first — not holding the queue</span></div>
+<section id="waiting-runs" aria-label="Needs you"{{if and (not .Waiting) (not .PendingStandingInputs) (not .ActiveStandingInputs)}} hidden{{end}}>
+{{if or .Waiting .PendingStandingInputs .ActiveStandingInputs}}<div class="sec-head"><h2 class="section-title">Needs you</h2><span class="badge">{{if .PendingStandingInputs}}{{if .Waiting}}{{add (len .Waiting) (len .PendingStandingInputs)}}{{else}}{{len .PendingStandingInputs}}{{end}}{{else if .Waiting}}{{len .Waiting}}{{else}}0{{end}}</span><span class="meta">{{if .Waiting}}Runs waiting on your reply, oldest first — not holding the queue{{else if .PendingStandingInputs}}Standing inputs waiting for your approval{{else}}Standing inputs active for new runs{{end}}</span></div>
 {{if and .BulkReplyable (ge .BulkReplyable 2)}}<div class="bulk-open">{{if and .BulkPrefilled (ge .BulkPrefilled 2)}}<button type="button" class="btn sm primary" data-bulk-reply="prefilled" aria-controls="bulk-reply">Review {{.BulkPrefilled}} prefilled replies</button>{{end}}<button type="button" class="btn sm" data-bulk-reply="choose" aria-controls="bulk-reply">Reply to several</button></div>
 <section class="bulk-panel" id="bulk-reply" aria-labelledby="bulk-reply-title" hidden>
   <h3 id="bulk-reply-title" tabindex="-1">Send several replies</h3>
@@ -323,14 +337,31 @@
   </ul>
   <div class="bulk-actions"><button type="button" class="btn primary" data-bulk-send>Send selected</button><button type="button" class="btn ghost" data-bulk-close>Close</button><span class="meta" data-bulk-status role="status"></span></div>
 </section>{{end}}
-<div class="ask-list">{{range .Waiting}}
+{{if .Waiting}}<div class="ask-list">{{range .Waiting}}
 <article class="ask-card">
   <p class="ask-who"><b>{{.Workflow}}</b> is asking you: “{{.Title}}”</p>
   {{with .Question}}<p class="ask-q">{{.}}</p>{{end}}
   <div class="ask-foot"><span class="meta">{{with .StepOf}}{{.}} · {{end}}waiting {{.Waited}}</span><a class="btn sm primary" href="/workflow-runs/{{.ID}}#reply">Read the note and reply →</a></div>
 </article>{{end}}
 </div>{{end}}
+<div class="standing-box" id="standing-inputs">
+  <div class="standing-box-head"><h3>Standing inputs</h3>{{if .ActiveStandingInputs}}<span class="badge">{{len .ActiveStandingInputs}} active</span>{{end}}{{if .PendingStandingInputs}}<span class="badge orange">{{len .PendingStandingInputs}} pending</span>{{end}}<span class="meta">Applied automatically as the first input event on matching new runs until expiry or withdrawal.</span></div>
+  {{if or .PendingStandingInputs .ActiveStandingInputs}}<ul class="standing-list">
+    {{range .PendingStandingInputs}}<li class="standing-item pending">
+      <div><span class="badge orange">Pending approval</span> <span class="badge">{{.ScopeLabel}}</span> <span class="meta">proposed by <span class="mono">{{.CreatedBy}}</span> · expires {{at .ExpiresAt "short"}}</span></div>
+      <div class="standing-text">{{.Text}}</div>
+      <div class="standing-foot"><button type="button" class="btn sm primary" data-approve-standing="{{.ID}}">Approve</button><button type="button" class="btn sm ghost" data-withdraw-standing="{{.ID}}">Withdraw</button></div>
+    </li>{{end}}
+    {{range .ActiveStandingInputs}}<li class="standing-item">
+      <div><span class="badge">Active</span> <span class="badge">{{.ScopeLabel}}</span> <span class="meta">by <span class="mono">{{.CreatedBy}}</span> · expires {{at .ExpiresAt "short"}}</span></div>
+      <div class="standing-text">{{.Text}}</div>
+      <div class="standing-foot"><button type="button" class="btn sm ghost" data-withdraw-standing="{{.ID}}">Withdraw</button></div>
+    </li>{{end}}
+  </ul>{{end}}
+  {{template "standing-input-form" .}}
+</div>{{end}}
 </section>
+{{if and (not .Waiting) (not .PendingStandingInputs) (not .ActiveStandingInputs)}}<div id="standing-inputs-empty">{{template "standing-input-form" .}}</div>{{end}}
 <section id="workflow-map" aria-label="Workflow map">
 <div class="sec-head"><h2 class="section-title">Workflow map</h2><span class="badge" data-dag-count>…</span><span class="badge orange" data-dag-needs hidden></span>
   <span class="meta">Every unfinished run and pending proposal, and what each waits on. Live.</span><span class="grow"></span><button class="btn sm ghost" type="button" data-dag-toggle aria-controls="workflow-map-graph" aria-expanded="true">Hide map</button></div>
@@ -602,6 +633,11 @@
 <section class="card side-card"><div class="card-head"><h2>Request</h2></div><div class="card-body"><div class="request">{{.Run.Input}}</div>
   <p class="meta side-line {{if .Run.MissingAnswer}}missing{{end}}">{{.Run.AnswerTiming}}{{with .Run.UncheckedTiming}} · {{.}}{{end}} · Asked {{at .Run.RequestedAt "minute"}}</p>
   <p class="meta side-line">Estimated run memory: {{memoryGiB .Run.EstimatedMemory}} GiB{{if .Run.Repo}} for <span class="mono">{{.Run.Repo}}</span>{{end}}.</p></div></section>
+{{if .ActiveStandingInputs}}<section class="card side-card" id="run-standing-inputs"><div class="card-head"><h2>Standing inputs</h2><span class="badge">{{len .ActiveStandingInputs}}</span><span class="meta grow">active for this scope</span></div><div class="card-body"><ul class="standing-list">{{range .ActiveStandingInputs}}<li class="standing-item">
+  <div><span class="badge">{{.ScopeLabel}}</span> <span class="meta">expires {{at .ExpiresAt "short"}}</span></div>
+  <div class="standing-text">{{.Text}}</div>
+  <div class="standing-foot"><span class="meta mono">{{short .ID}}</span><button type="button" class="btn sm ghost" data-withdraw-standing="{{.ID}}">Withdraw</button></div>
+</li>{{end}}</ul></div></section>{{end}}
 {{if .Run.Answers}}<section class="card"><div class="card-head"><h2>Answers sent</h2></div><div class="card-body"><ul class="events">{{range .Run.Answers}}<li><b>{{.Channel}}</b> · message <code>{{.MessageID}}</code> · thread <code>{{.ThreadID}}</code> · {{at .SentAt "full"}} · {{if .Checked}}checked{{else}}unchecked{{end}}</li>{{end}}</ul></div></section>{{end}}
 {{if .VoiceMemos}}<section class="card"><div class="card-head"><h2>Voice memo that started this run</h2><span class="grow"></span><a class="btn sm ghost" href="/workflows/voice-memos">All voice memos</a></div><div class="card-body">{{template "voice-memo-rows" .VoiceMemos}}</div></section>{{end}}
 {{if .Emails}}<section class="card"><div class="card-head"><h2>Email thread</h2><span class="meta grow">what each email in it did</span><a class="btn sm ghost" href="/workflows/email">All email</a></div>
@@ -646,9 +682,23 @@
 <script src="/workflows_run.js" defer></script>
 {{template "wffoot" .}}{{end}}
 
+{{define "standing-input-form"}}<details class="standing-add" id="standing-input-details"><summary>+ Add standing input</summary>
+  <form class="standing-form" id="standing-input-form">
+    <textarea id="standing-text" rows="2" placeholder="Standing instruction for future runs (e.g. skip staging checks for docs-only updates)…" required></textarea>
+    <div class="standing-form-row">
+      <label for="standing-expires" class="meta">Expires in</label>
+      <select id="standing-expires"><option value="6h">6 hours</option><option value="24h" selected>24 hours</option><option value="72h">3 days</option><option value="7d">7 days</option></select>
+      <label for="standing-workflow" class="meta">Workflow</label>
+      <select id="standing-workflow"><option value="">All workflows</option>{{range .Workflows}}<option value="{{.ID}}">{{.Name}}</option>{{end}}</select>
+      <input id="standing-repo" type="text" placeholder="Optional repo (/path or name)" aria-label="Optional repository scope">
+      <button type="submit" class="btn sm primary">Save standing input</button>
+    </div>
+  </form>
+</details>{{end}}
+
 {{define "run-event-body" -}}
 {{if eq .Kind "input" -}}
-<div><b>{{if .MCPTokenID}}Additional input from MCP token <span class="mono">{{short .MCPTokenID}}</span>{{else if .ActorHost}}Additional input from agent {{if .ActorAgentID}}<span class="mono">{{.ActorAgentID}}</span> {{end}}on {{.ActorHost}}{{else if .APIKeyName}}Additional input from API key {{.APIKeyName}}{{else}}Additional input{{end}}</b> · <span>
+<div><b>{{if .StandingInputID}}Standing input <span class="mono">{{short .StandingInputID}}</span>{{else if .MCPTokenID}}Additional input from MCP token <span class="mono">{{short .MCPTokenID}}</span>{{else if .ActorHost}}Additional input from agent {{if .ActorAgentID}}<span class="mono">{{.ActorAgentID}}</span> {{end}}on {{.ActorHost}}{{else if .APIKeyName}}Additional input from API key {{.APIKeyName}}{{else}}Additional input{{end}}</b> · <span>
   {{- if eq .InputStatus "delivered"}}Delivered to orchestrator
   {{- else if eq .InputStatus "queued"}}Queued for orchestrator
   {{- else if eq .InputStatus "pending"}}Delivery pending

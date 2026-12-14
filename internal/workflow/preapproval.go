@@ -49,6 +49,8 @@ var preApprovalPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\bpre-?approved\s+by\s+zach\b|\b(zach['’]s|my)\s+pre-?approval\b`),
 	// “Don't stop to ask unless”, “do not ask me except”.
 	regexp.MustCompile(`(?i)\b(don['’]?t|do\s+not|never)\s+(stop\s+to\s+)?ask(\s+(zach|me|him))?\s+(unless|except)\b`),
+	// “Don't ask me for anything you don't strictly need”.
+	regexp.MustCompile(`(?i)\b(don['’]?t|do\s+not|never)\s+ask(\s+(zach|me|him))?\s+for\s+anything\s+you\s+(don['’]?t|do\s+not)\s+(absolutely\s+|strictly\s+|truly\s+)?need\b`),
 	// “Ask Zach only if you're absolutely blocked”.
 	regexp.MustCompile(`(?i)\bask\s+(zach|me|him)\s+only\s+(if|when)\b`),
 }

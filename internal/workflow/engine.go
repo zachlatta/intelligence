@@ -920,6 +920,9 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 			if err := e.event(ctx, tx, r, "started", nil, nil, input); err != nil {
 				return err
 			}
+			if err := e.applyStandingInputsTx(ctx, tx, r); err != nil {
+				return err
+			}
 			if err := e.insertLaunchSecretsTx(ctx, tx, r, launch); err != nil {
 				return err
 			}
@@ -1053,6 +1056,9 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 			return err
 		}
 		if err := e.event(ctx, tx, r, "started", nil, nil, input); err != nil {
+			return err
+		}
+		if err := e.applyStandingInputsTx(ctx, tx, r); err != nil {
 			return err
 		}
 		if err := e.insertLaunchSecretsTx(ctx, tx, r, launch); err != nil {
@@ -1274,10 +1280,16 @@ func (e *Engine) startOrchestrator(ctx context.Context, tx pgx.Tx, r run, repo s
 // The selection event precedes any capacity wait. Legacy queued selections may
 // lack it, so launch also calls this without duplicating a recorded choice.
 func (e *Engine) recordProject(ctx context.Context, tx pgx.Tx, r run, repo string) error {
-	_, err := tx.Exec(ctx, `INSERT INTO workflow_run_events (run_id,account_id,at,kind,text)
+	if _, err := tx.Exec(ctx, `INSERT INTO workflow_run_events (run_id,account_id,at,kind,text)
 		SELECT $1,$2,$3,'project',$4 WHERE NOT EXISTS
-		(SELECT 1 FROM workflow_run_events WHERE run_id=$1 AND kind='project')`, r.ID, r.Account, e.Now(), orNone(repo))
-	return err
+		(SELECT 1 FROM workflow_run_events WHERE run_id=$1 AND kind='project')`, r.ID, r.Account, e.Now(), orNone(repo)); err != nil {
+		return err
+	}
+	if repo != "" {
+		r.Repo = repo
+		return e.applyStandingInputsTx(ctx, tx, r)
+	}
+	return nil
 }
 
 // CommandUpdated follows a host's update to a command a run waits on: the finder or the

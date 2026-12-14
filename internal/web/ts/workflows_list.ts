@@ -36,10 +36,34 @@ async function api<T = unknown>(method: string, path: string, body?: unknown): P
 
 wireBulkReply();
 
-// Resume controls
+// Standing input controls (approve / withdraw / create)
 document.addEventListener("click", async (event) => {
   const target = event.target;
   if (!(target instanceof Element)) return;
+  const approveBtn = target.closest<HTMLButtonElement>("[data-approve-standing]");
+  if (approveBtn && !approveBtn.disabled) {
+    approveBtn.disabled = true;
+    try {
+      await api("POST", "/api/workflow-standing-inputs/" + (approveBtn.dataset.approveStanding ?? "") + "/approve", {});
+      location.reload();
+    } catch (e) {
+      err(e instanceof Error ? e.message : String(e));
+      approveBtn.disabled = false;
+    }
+    return;
+  }
+  const withdrawBtn = target.closest<HTMLButtonElement>("[data-withdraw-standing]");
+  if (withdrawBtn && !withdrawBtn.disabled) {
+    withdrawBtn.disabled = true;
+    try {
+      await api("POST", "/api/workflow-standing-inputs/" + (withdrawBtn.dataset.withdrawStanding ?? "") + "/withdraw", {});
+      location.reload();
+    } catch (e) {
+      err(e instanceof Error ? e.message : String(e));
+      withdrawBtn.disabled = false;
+    }
+    return;
+  }
   const button = target.closest<HTMLButtonElement>("[data-resume-run]");
   if (!button || button.disabled) return;
   button.disabled = true;
@@ -343,16 +367,46 @@ if (typeof window.dictation === "function" && taskBox?.dataset.dictation && task
   });
 }
 
+document.addEventListener("submit", async (event) => {
+  const form = event.target;
+  if (!(form instanceof HTMLFormElement) || form.id !== "standing-input-form") return;
+  event.preventDefault();
+  const textEl = form.querySelector<HTMLTextAreaElement>("#standing-text");
+  const expiresEl = form.querySelector<HTMLSelectElement>("#standing-expires");
+  const wfEl = form.querySelector<HTMLSelectElement>("#standing-workflow");
+  const repoEl = form.querySelector<HTMLInputElement>("#standing-repo");
+  const btn = form.querySelector<HTMLButtonElement>('button[type="submit"]');
+  if (!textEl || !expiresEl || !btn || btn.disabled) return;
+  btn.disabled = true;
+  try {
+    await api("POST", "/api/workflow-standing-inputs", {
+      text: textEl.value,
+      expires: expiresEl.value,
+      workflowId: wfEl?.value ?? "",
+      repo: repoEl?.value ?? "",
+    });
+    location.reload();
+  } catch (e) {
+    err(e instanceof Error ? e.message : String(e));
+    btn.disabled = false;
+  }
+});
+
 // keep the runs current while nobody is typing a task
+function standingFormOpen(): boolean {
+  const d = document.getElementById("standing-input-details") as HTMLDetailsElement | null;
+  return Boolean(d?.open);
+}
+
 setInterval(async () => {
   const t = document.getElementById("task") as HTMLTextAreaElement | null;
   if (t && (t.value || document.activeElement === t)) return;
-  if (bulkReplyOpen()) return; // the human is reviewing replies in Needs you
+  if (bulkReplyOpen() || standingFormOpen()) return; // the human is reviewing replies or editing a standing input
   try {
     const res = await fetch(location.href, { cache: "no-store" });
     if (!res.ok) return;
     const page = new DOMParser().parseFromString(await res.text(), "text/html");
-    if (bulkReplyOpen()) return; // opened while the fetch was in flight: keep its edits
+    if (bulkReplyOpen() || standingFormOpen()) return; // opened while the fetch was in flight: keep its edits
     for (const id of ["runs", "waiting-runs", "active-runs"]) {
       const next = page.getElementById(id);
       const cur = document.getElementById(id);

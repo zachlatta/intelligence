@@ -1,5 +1,13 @@
 [
   {
+    "id": "standing-inputs-for-future-runs",
+    "released": "2026-12-14",
+    "title": "Standing inputs apply automatically to future runs",
+    "summary": "Add an account-level standing input from Needs you on the Workflows page with an expiry and optional workflow or repository scope. Every matching run created while it is active gets it automatically as its first input event, so pre-approvals and guidance reach runs that start later. Host agents can propose one with intelligence workflow input --standing --expires <duration> --text, which stays pending until you approve it in Needs you. Active standing inputs also show on each matching run page with a Withdraw button, and all rows are readable in workflow_standing_inputs.",
+    "media": "standing-inputs.png",
+    "mediaAlt": "The Needs you section of a local Workflows page with throwaway data showing Standing inputs with 1 active and 1 pending badge: a pending proposal from host:host-1:helper-agent scoped to app saying routine test-env resets are approved during the sprint with Approve and Withdraw buttons, an active standing input scoped to Task from Intelligence and app saying proceed without asking unless blocked and skip staging checks for docs-only updates with a Withdraw button, and an Add standing input toggle below."
+  },
+  {
     "id": "low-disk-queue-hold",
     "released": "2026-12-14",
     "title": "Hold new workflow runs when a host is low on disk",

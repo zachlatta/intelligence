@@ -173,7 +173,10 @@ The hierarchy is hosts > workspaces > agents:
   times; account-isolated by RLS), `workflow_runs` (including `api_key_id`, `idempotency_key` and
   `idempotency_hash` for API-triggered runs) and
   `workflow_run_events` (what happened in each run, in order, including `api_key_id` when an API key
-  acted), `workflow_proposals` (including `secret_slots`: metadata-only optional secret slot
+  acted and `standing_input_id` when a standing input produced an `input` event), `workflow_standing_inputs`
+  (account-level standing instructions with an expiry, optional workflow/repository `scope`, `created_by`
+  and `approved`; never deleted when expired or withdrawn, with the view `workflow_standing_input_status`
+  adding `workflow_name`, `effective_status` and `active`), `workflow_proposals` (including `secret_slots`: metadata-only optional secret slot
   declarations on run proposals, never values; exposed by `workflow_proposal_status`), `workflow_run_reply_threads` (the email thread a run started from
   another run's proposal replies in), `workflow_run_secrets` (temporary secrets for a run, either requested
   on an `ask` with `source = 'ask'` and `ask_event_id` set, or attached at launch with
@@ -2662,6 +2665,24 @@ with. A run:
      human sign-off (`requireHumanSignoff`) can always ask, since only his browser approval moves it
      on. A run on 2026-12-03 is why: after two such inputs it asked three times whether to do
      what it already recommended, and about 8.5 of its 21 hours went to waiting for his yes.
+
+     **Standing inputs for future runs.** Account-level standing instructions carry an expiry (up to
+     30 days) and an optional scope (`workflowId` and/or `repo`, matching a directory path, basename
+     or repository URL). Every run created while an approved standing input is active and in scope
+     gets it automatically as its first `input` event before its first step (with
+     `workflow_run_events.standing_input_id` set to its id), so the orchestrator and
+     `workflow.PreApproves` read it exactly as they read a run input. Creating one in the browser
+     (`POST /api/workflow-standing-inputs` from Needs you on `/workflows`) approves it at once; an
+     agent on an enrolled host proposes one with `intelligence workflow input --standing --expires
+     <RFC 3339 or duration> [--workflow <id>] [--repo <dir>] --text <text>|@<file>|-` (host key),
+     which stays unapproved (`approved = false`) until the owner approves it in the browser
+     (`POST /api/workflow-standing-inputs/{id}/approve`). Active and pending standing inputs show in
+     **Needs you** on `/workflows`, and active in-scope ones show on each run's page with a
+     **Withdraw** button (`POST /api/workflow-standing-inputs/{id}/withdraw`). Expired or withdrawn
+     standing inputs stop applying to future runs and are never deleted; all rows are readable
+     through `/api/sql` in `workflow_standing_inputs` (`id`, `text`, `scope`, `created_at`,
+     `expires_at`, `created_by`, `approved`) and `workflow_standing_input_status` (`effective_status`,
+     `active`).
 
      **Wait on a claim holder instead of asking.** When another live run of the same account and
      repository holds a claim (Shared deliverables, such as the repository's deploy claim) and is

@@ -37,7 +37,7 @@ func undeliveredInputs(ctx context.Context, tx pgx.Tx, runID string, now time.Ti
     WHERE d0.command_id=o.command_id AND d0.via='original'
   ) = 1 THEN coalesce(c0.args->>'text', e.text)
   ELSE '' END,
-  e.text, coalesce(k.name, ''), coalesce(e.mcp_token_id::text, ''), coalesce(e.actor_host, ''), coalesce(e.actor_agent_id, '')
+  e.text, coalesce(k.name, ''), coalesce(e.mcp_token_id::text, ''), coalesce(e.actor_host, ''), coalesce(e.actor_agent_id, ''), coalesce(e.standing_input_id::text, '')
  FROM workflow_run_input_deliveries o
  JOIN workflow_run_events e ON e.id=o.event_id
  LEFT JOIN commands c0 ON c0.id=o.command_id
@@ -54,7 +54,7 @@ func undeliveredInputs(ctx context.Context, tx pgx.Tx, runID string, now time.Ti
 		var in input
 		var cmdText, rawText string
 		var src inputSource
-		if err := row.Scan(&in.Event, &in.At, &in.Kind, &cmdText, &rawText, &src.apiKeyName, &src.mcpTokenID, &src.host, &src.agentID); err != nil {
+		if err := row.Scan(&in.Event, &in.At, &in.Kind, &cmdText, &rawText, &src.apiKeyName, &src.mcpTokenID, &src.host, &src.agentID, &src.standingInputID); err != nil {
 			return in, err
 		}
 		if cmdText != "" {
@@ -71,7 +71,7 @@ func undeliveredInputs(ctx context.Context, tx pgx.Tx, runID string, now time.Ti
 // inputSource is who sent an input other than the human: an API key, an MCP token, or an agent
 // on an enrolled host with the host's key. All empty: the human.
 type inputSource struct {
-	apiKeyName, mcpTokenID, host, agentID string
+	apiKeyName, mcpTokenID, host, agentID, standingInputID string
 }
 
 // inputSourceFrom is the sender ctx carries (WithAPIActor, WithMCPActor, WithHostActor).
@@ -82,6 +82,8 @@ func inputSourceFrom(ctx context.Context) inputSource {
 
 func formatInputHeading(s inputSource) string {
 	switch {
+	case s.standingInputID != "":
+		return fmt.Sprintf("Standing input %s for this run:", shortRef(s.standingInputID))
 	case s.mcpTokenID != "":
 		return fmt.Sprintf("Additional input from MCP token %s (an MCP client, not the human directly) for this run:", shortRef(s.mcpTokenID))
 	case s.host != "" && s.agentID != "":
@@ -124,7 +126,7 @@ func (e *Engine) deliverQueuedInputs(ctx context.Context, tx pgx.Tx, r run, afte
 		return nil
 	}
 	rows, err := tx.Query(ctx, `SELECT e.id, e.at, e.kind, e.text, coalesce(k.name, ''), coalesce(e.mcp_token_id::text, ''),
-		coalesce(e.actor_host, ''), coalesce(e.actor_agent_id, '')
+		coalesce(e.actor_host, ''), coalesce(e.actor_agent_id, ''), coalesce(e.standing_input_id::text, '')
 		FROM workflow_run_events e
 		LEFT JOIN workflow_api_keys k ON k.id=e.api_key_id
 		WHERE e.run_id=$1 AND e.kind='input'
@@ -139,7 +141,7 @@ func (e *Engine) deliverQueuedInputs(ctx context.Context, tx pgx.Tx, r run, afte
 	}
 	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (queuedItem, error) {
 		var q queuedItem
-		err := row.Scan(&q.in.Event, &q.in.At, &q.in.Kind, &q.in.Text, &q.src.apiKeyName, &q.src.mcpTokenID, &q.src.host, &q.src.agentID)
+		err := row.Scan(&q.in.Event, &q.in.At, &q.in.Kind, &q.in.Text, &q.src.apiKeyName, &q.src.mcpTokenID, &q.src.host, &q.src.agentID, &q.src.standingInputID)
 		return q, err
 	})
 	if err != nil || len(items) == 0 {

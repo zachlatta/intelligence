@@ -880,18 +880,19 @@ func (r runRow) Live() bool {
 }
 
 type runEvent struct {
-	ID           int64
-	Kind         string
-	Step, ToStep *int
-	Text         string
-	At           time.Time
-	InputStatus  string
-	InputError   string
-	APIKeyID     string
-	APIKeyName   string
-	MCPTokenID   string
-	ActorHost    string // an agent on this host sent it with the host's key
-	ActorAgentID string
+	ID              int64
+	Kind            string
+	Step, ToStep    *int
+	Text            string
+	At              time.Time
+	InputStatus     string
+	InputError      string
+	APIKeyID        string
+	APIKeyName      string
+	MCPTokenID      string
+	ActorHost       string // an agent on this host sent it with the host's key
+	ActorAgentID    string
+	StandingInputID string
 }
 
 // stepView is one step of a run as its page shows it.
@@ -1279,9 +1280,15 @@ func workflowsPage(cfg Config, v viewer) http.HandlerFunc {
 				tasks = append(tasks, wf)
 			}
 		}
+		pendingStanding, activeStanding, err := readStandingInputs(ctx, v.pool)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		renderWorkflows(w, "list", map[string]any{"Version": cfg.Version, "Now": cfg.Now(), "Workflows": wfs,
 			"List": list, "Waiting": waitingRuns, "BulkPrefilled": bulkPrefilled(waitingRuns), "BulkReplyable": bulkReplyable(waitingRuns), "RunTabs": tabs, "RunFilter": selected, "Hosts": hosts, "TaskHosts": taskHosts, "Tasks": tasks, "Starting": workflow.Starting, "Dictation": dictationPath(cfg),
-			"QueueHeads": heads, "Active": activeRuns, "StepCounts": stepCounts(activeRuns), "ActiveLimit": activeRunsLimit, "SecretsConfigured": cfg.SecretBox != nil})
+			"QueueHeads": heads, "Active": activeRuns, "StepCounts": stepCounts(activeRuns), "ActiveLimit": activeRunsLimit, "SecretsConfigured": cfg.SecretBox != nil,
+			"PendingStandingInputs": pendingStanding, "ActiveStandingInputs": activeStanding})
 	}
 }
 
@@ -1376,7 +1383,7 @@ func readRunPageEvents(ctx context.Context, p *pgxpool.Pool, runID string, after
                  WHEN i.pending THEN 'pending'
                  WHEN i.event_id IS NOT NULL THEN 'failed' ELSE '' END, COALESCE(c.error, ''),
             COALESCE(e.api_key_id::text, ''), COALESCE(ek.name, ''), COALESCE(e.mcp_token_id::text, ''),
-            COALESCE(e.actor_host, ''), COALESCE(e.actor_agent_id, '')
+            COALESCE(e.actor_host, ''), COALESCE(e.actor_agent_id, ''), COALESCE(e.standing_input_id::text, '')
             FROM workflow_run_events e
             LEFT JOIN workflow_model_suggestions s ON s.id=e.suggestion_id
             LEFT JOIN workflow_run_inputs i ON i.event_id=e.id AND i.run_id=e.run_id AND e.kind='input'
@@ -1390,7 +1397,7 @@ func readRunPageEvents(ctx context.Context, p *pgxpool.Pool, runID string, after
 		var e runEvent
 		var selected []byte
 		var token *string
-		err := row.Scan(&e.ID, &e.Kind, &e.Step, &e.ToStep, &e.Text, &e.At, &selected, &token, &e.InputStatus, &e.InputError, &e.APIKeyID, &e.APIKeyName, &e.MCPTokenID, &e.ActorHost, &e.ActorAgentID)
+		err := row.Scan(&e.ID, &e.Kind, &e.Step, &e.ToStep, &e.Text, &e.At, &selected, &token, &e.InputStatus, &e.InputError, &e.APIKeyID, &e.APIKeyName, &e.MCPTokenID, &e.ActorHost, &e.ActorAgentID, &e.StandingInputID)
 		if err == nil && e.Kind == "model_suggestion" {
 			e.Text = modelSuggestionLine(selected, token)
 		}
@@ -1527,11 +1534,16 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 				modelOverride = e.Line()
 			}
 		}
+		activeStanding, err := readRunStandingInputs(ctx, v.pool, run.WorkflowID, run.Repo)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		slices.Reverse(emails) // oldest first, as a thread reads
 		renderWorkflows(w, "run", map[string]any{"Version": cfg.Version, "Now": cfg.Now(), "Run": run, "Steps": stepViews(run, events, visits, cfg.Now()),
 			"Agents": agents, "Before": before, "Events": events, "Emails": emails, "VoiceMemos": voiceMemos, "ArchiveStatus": archiveStatus, "ArchiveError": archiveError, "Dictation": dictationPath(cfg),
 			"PendingSecrets": pendingSecrets, "Secrets": secrets, "SecretsConfigured": cfg.SecretBox != nil, "AskAhead": askAhead, "AskAheadNote": askAheadNote,
-			"Dependencies": dependencies, "Dependents": dependents, "AskPrefill": askPrefill, "FollowUpModels": followUpModels, "ModelOverride": modelOverride, "Embed": embedded(w, r)})
+			"Dependencies": dependencies, "Dependents": dependents, "AskPrefill": askPrefill, "FollowUpModels": followUpModels, "ModelOverride": modelOverride, "ActiveStandingInputs": activeStanding, "Embed": embedded(w, r)})
 	}
 }
 

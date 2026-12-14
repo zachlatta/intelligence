@@ -138,6 +138,9 @@ func (e *Engine) startContainerRunTx(ctx context.Context, tx pgx.Tx, account int
 	if err := e.event(ctx, tx, r, "started", nil, nil, input); err != nil {
 		return "", err
 	}
+	if err := e.applyStandingInputsTx(ctx, tx, r); err != nil {
+		return "", err
+	}
 	if err := e.insertLaunchSecretsTx(ctx, tx, r, launch); err != nil {
 		return "", err
 	}

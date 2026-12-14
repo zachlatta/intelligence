@@ -173,6 +173,30 @@
     const target = event.target;
     if (!(target instanceof Element))
       return;
+    const approveBtn = target.closest("[data-approve-standing]");
+    if (approveBtn && !approveBtn.disabled) {
+      approveBtn.disabled = true;
+      try {
+        await api("POST", "/api/workflow-standing-inputs/" + (approveBtn.dataset.approveStanding ?? "") + "/approve", {});
+        location.reload();
+      } catch (e) {
+        err(e instanceof Error ? e.message : String(e));
+        approveBtn.disabled = false;
+      }
+      return;
+    }
+    const withdrawBtn = target.closest("[data-withdraw-standing]");
+    if (withdrawBtn && !withdrawBtn.disabled) {
+      withdrawBtn.disabled = true;
+      try {
+        await api("POST", "/api/workflow-standing-inputs/" + (withdrawBtn.dataset.withdrawStanding ?? "") + "/withdraw", {});
+        location.reload();
+      } catch (e) {
+        err(e instanceof Error ? e.message : String(e));
+        withdrawBtn.disabled = false;
+      }
+      return;
+    }
     const button = target.closest("[data-resume-run]");
     if (!button || button.disabled)
       return;
@@ -462,18 +486,48 @@
       warn: taskWarning
     });
   }
+  document.addEventListener("submit", async (event) => {
+    const form = event.target;
+    if (!(form instanceof HTMLFormElement) || form.id !== "standing-input-form")
+      return;
+    event.preventDefault();
+    const textEl = form.querySelector("#standing-text");
+    const expiresEl = form.querySelector("#standing-expires");
+    const wfEl = form.querySelector("#standing-workflow");
+    const repoEl = form.querySelector("#standing-repo");
+    const btn = form.querySelector('button[type="submit"]');
+    if (!textEl || !expiresEl || !btn || btn.disabled)
+      return;
+    btn.disabled = true;
+    try {
+      await api("POST", "/api/workflow-standing-inputs", {
+        text: textEl.value,
+        expires: expiresEl.value,
+        workflowId: wfEl?.value ?? "",
+        repo: repoEl?.value ?? ""
+      });
+      location.reload();
+    } catch (e) {
+      err(e instanceof Error ? e.message : String(e));
+      btn.disabled = false;
+    }
+  });
+  function standingFormOpen() {
+    const d = document.getElementById("standing-input-details");
+    return Boolean(d?.open);
+  }
   setInterval(async () => {
     const t = document.getElementById("task");
     if (t && (t.value || document.activeElement === t))
       return;
-    if (bulkReplyOpen())
+    if (bulkReplyOpen() || standingFormOpen())
       return;
     try {
       const res = await fetch(location.href, { cache: "no-store" });
       if (!res.ok)
         return;
       const page = new DOMParser().parseFromString(await res.text(), "text/html");
-      if (bulkReplyOpen())
+      if (bulkReplyOpen() || standingFormOpen())
         return;
       for (const id of ["runs", "waiting-runs", "active-runs"]) {
         const next = page.getElementById(id);

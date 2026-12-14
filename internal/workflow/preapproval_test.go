@@ -18,6 +18,7 @@ func TestPreApproves(t *testing.T) {
 		"Do not ask me unless something is destructive.",
 		"ASK ZACH ONLY WHEN you are truly blocked.",
 		"You have Zach's pre-approval for landing.",
+		"Don't ask me for anything you don't strictly need; proceed with routine updates.",
 	} {
 		if !PreApproves(text) {
 			t.Errorf("PreApproves(%q) = false, want true", text)

@@ -79,6 +79,9 @@ The agents of a workflow run move it with these, on the run's host:
                                        prefix of the id. Refused during a human sign-off, while the run waits on Zach's
                                        reply, for a finished run, and past 10 agent inputs per run per hour. Read the
                                        run first with read-only SQL (intelligence sql -h)
+  input     --standing --expires <RFC3339 or duration> [--workflow <id>] [--repo <dir>] --text <text>|@<file>|-
+                                       propose an account-level standing input that applies to matching runs created
+                                       while it is active; takes effect only after the owner approves it in the browser
 
   propose <file.json>|-                propose a workflow change or run; prints its approval URL
   withdraw <id> --reason <text>|@<file>|-        withdraw your pending proposal with a reason
@@ -245,14 +248,15 @@ func parseInputCLI(args []string, stdin io.Reader) (string, []byte, []string, er
 	fs.SetOutput(io.Discard)
 	run := fs.String("run", "", "the run's id, or a prefix of it")
 	text := fs.String("text", "", "the input: text, @<file> or - for standard input")
+	standing := fs.Bool("standing", false, "propose an account-level standing input for future runs")
+	expires := fs.String("expires", "", "when the standing input expires (RFC 3339 or duration such as 24h or 7d)")
+	wf := fs.String("workflow", "", "optional workflow UUID scope for --standing")
+	repo := fs.String("repo", "", "optional repository directory or name scope for --standing")
 	if err := fs.Parse(args); err != nil {
 		return "", nil, nil, err
 	}
 	if fs.NArg() != 0 {
 		return "", nil, nil, fmt.Errorf("input takes no argument %q: the text goes in --text", fs.Arg(0))
-	}
-	if !runPrefixArgRe.MatchString(*run) {
-		return "", nil, nil, errors.New("input needs --run <run id or a prefix of it>")
 	}
 	if *text == "" {
 		return "", nil, nil, errors.New("input needs --text <text>|@<file>|-")
@@ -263,6 +267,30 @@ func parseInputCLI(args []string, stdin io.Reader) (string, []byte, []string, er
 	}
 	if strings.TrimSpace(*text) == "" {
 		return "", nil, nil, errors.New("input needs text")
+	}
+	if *standing {
+		if *run != "" {
+			return "", nil, nil, errors.New("input --standing does not take --run")
+		}
+		if strings.TrimSpace(*expires) == "" {
+			return "", nil, nil, errors.New("input --standing needs --expires <RFC 3339 or duration>")
+		}
+		if *wf != "" && !uuidRe.MatchString(strings.TrimSpace(*wf)) {
+			return "", nil, nil, errors.New("--workflow must be a UUID")
+		}
+		body, _ := json.Marshal(map[string]string{
+			"text":       *text,
+			"expires":    strings.TrimSpace(*expires),
+			"workflowId": strings.TrimSpace(*wf),
+			"repo":       strings.TrimSpace(*repo),
+		})
+		return "/api/workflow-standing-inputs", body, flags.warnings, nil
+	}
+	if *expires != "" || *wf != "" || *repo != "" {
+		return "", nil, nil, errors.New("--expires, --workflow and --repo require --standing")
+	}
+	if !runPrefixArgRe.MatchString(*run) {
+		return "", nil, nil, errors.New("input needs --run <run id or a prefix of it>")
 	}
 	body, _ := json.Marshal(map[string]string{"text": *text})
 	return "/api/workflow-runs/" + strings.ToLower(*run) + "/input", body, flags.warnings, nil

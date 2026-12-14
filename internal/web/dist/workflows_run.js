@@ -524,6 +524,18 @@
         }
       };
     }
+    document.querySelectorAll("[data-withdraw-standing]").forEach((btn) => {
+      btn.onclick = async () => {
+        btn.disabled = true;
+        try {
+          await post(`/api/workflow-standing-inputs/${btn.dataset.withdrawStanding ?? ""}/withdraw`, {});
+          refresh(true);
+        } catch (e) {
+          err(e instanceof Error ? e.message : String(e));
+          btn.disabled = false;
+        }
+      };
+    });
     document.querySelectorAll("[data-delete-secret]").forEach((btn) => {
       btn.onclick = async () => {
         if (!confirm("Delete this secret? Agents on the run's host can no longer fetch it."))
