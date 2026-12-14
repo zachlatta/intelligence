@@ -164,6 +164,48 @@ func TestUsageRecordsWhichLoginEachHostUses(t *testing.T) {
 	}
 }
 
+func TestUsageMultipleActiveAccountsAtNanosecondTime(t *testing.T) {
+	t.Parallel()
+	r := usageRig(t)
+	reset := t1.Add(72 * time.Hour)
+	// First, a leased login is the newest usage_active row for this host and provider.
+	recordUsage(t, r, "host-1", usage.Report{
+		CollectedAt: t1,
+		Sources: []usage.Source{{
+			Provider: usage.Antigravity,
+			Accounts: []usage.Account{{
+				ID: "leased@example.com", Label: "leased@example.com", Active: true, AuthSource: usage.AuthBroker,
+				ObservedAt: t1, Windows: []usage.Window{week(10, reset)},
+			}},
+		}},
+	})
+	// Next, a report with sub-microsecond precision carries two Active accounts for the same provider.
+	at := t1.Add(5*time.Minute + 789*time.Nanosecond)
+	recordUsage(t, r, "host-1", usage.Report{
+		CollectedAt: at,
+		Sources: []usage.Source{{
+			Provider: usage.Antigravity,
+			Accounts: []usage.Account{
+				{
+					ID: "default", Label: "Antigravity", Active: true, AuthSource: usage.AuthAntigravity,
+					ObservedAt: at, Windows: []usage.Window{week(5, reset)},
+				},
+				{
+					ID: "leased@example.com", Label: "leased@example.com", Active: true, AuthSource: usage.AuthBroker,
+					ObservedAt: at, Windows: []usage.Window{week(12, reset)},
+				},
+			},
+		}},
+	})
+	var active string
+	if err := r.p.QueryRow(ctx, `SELECT account FROM usage_active WHERE host = 'host-1' AND provider = 'antigravity' ORDER BY since DESC LIMIT 1`).Scan(&active); err != nil {
+		t.Fatal(err)
+	}
+	if active != "default" {
+		t.Errorf("latest active = %q, want default", active)
+	}
+}
+
 func TestUsageFailuresAreRecordedButNeverRead(t *testing.T) {
 	t.Parallel()
 	r := usageRig(t)

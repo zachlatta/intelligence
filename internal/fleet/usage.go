@@ -107,6 +107,7 @@ func recordAccount(ctx context.Context, tx pgx.Tx, host, provider string, a usag
 
 // recordWindow extends the window's newest run when the value holds, or starts a new one.
 func recordWindow(ctx context.Context, tx pgx.Tx, provider, account string, w usage.Window, obs time.Time) error {
+	obs = obs.UTC().Truncate(time.Microsecond)
 	var used float64
 	var reset *time.Time
 	var first, last time.Time
@@ -140,6 +141,7 @@ func recordWindow(ctx context.Context, tx pgx.Tx, provider, account string, w us
 
 // markActive extends the host's current active-login run, or starts one when the login changed.
 func markActive(ctx context.Context, tx pgx.Tx, host, provider, account string, at time.Time) error {
+	at = at.UTC().Truncate(time.Microsecond)
 	var cur string
 	var since, until time.Time
 	err := tx.QueryRow(ctx, `SELECT account, since, until FROM usage_active WHERE host = $1 AND provider = $2
@@ -155,7 +157,7 @@ func markActive(ctx context.Context, tx pgx.Tx, host, provider, account string, 
 			host, provider, since, at)
 		return err
 	}
-	_, err = tx.Exec(ctx, "INSERT INTO usage_active (host, provider, account, since, until) VALUES ($1, $2, $3, $4, $4)",
+	_, err = tx.Exec(ctx, "INSERT INTO usage_active (host, provider, account, since, until) VALUES ($1, $2, $3, $4, $4) ON CONFLICT (host, provider, since) DO NOTHING",
 		host, provider, account, at)
 	return err
 }

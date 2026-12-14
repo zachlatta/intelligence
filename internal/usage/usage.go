@@ -394,6 +394,7 @@ func (r *Reader) readAntigravity(ctx context.Context) Source {
 		o := r.readTool(ctx, Antigravity, parseAntigravity, "agy", agyUsageArgs...)
 		s.Accounts, s.Error = append(s.Accounts, o.Accounts...), o.Error
 	}
+	hasActive := len(s.Accounts) > 0
 	for _, l := range leased {
 		login := strings.ToLower(l.Login)
 		home := filepath.Join(r.BrokerDir, l.LoginDir, "home")
@@ -413,6 +414,8 @@ func (r *Reader) readAntigravity(ctx context.Context) Source {
 		}
 		for _, a := range accts {
 			a.ID, a.Label, a.AuthSource = login, login, AuthBroker
+			a.Active = !hasActive
+			hasActive = true
 			s.Accounts = append(s.Accounts, a)
 		}
 	}
@@ -589,6 +592,7 @@ func (r *Reader) readLeasedCodex(ctx context.Context, skip string) []Account {
 			continue
 		}
 		if a, err := r.codexMeter(ctx, auth.Tokens.Access, auth.Tokens.Account); err == nil && !strings.EqualFold(a.ID, skip) {
+			a.Active = false
 			out = append(out, a)
 		}
 	}

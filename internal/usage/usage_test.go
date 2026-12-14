@@ -556,6 +556,9 @@ func TestReadCodexMetersEveryLeasedLogin(t *testing.T) {
 	if len(s.Accounts) != 2 || !seen["Bearer tok"] || !seen["Bearer tok2"] {
 		t.Fatalf("accounts %+v, tokens sent %v", s.Accounts, seen)
 	}
+	if !s.Accounts[0].Active || s.Accounts[1].Active {
+		t.Errorf("want only host login active, got %+v", s.Accounts)
+	}
 }
 
 // On a host holding some leases beside its own sign-ins, only the leased logins read as
@@ -648,18 +651,34 @@ func TestReadAntigravityPerLeasedLogin(t *testing.T) {
 	if len(homes) != 2 || !homes[filepath.Join(dir, "agy", "first@example.com", "home")] {
 		t.Fatalf("homes %v", homes)
 	}
-	// a long-lived host's own grant reads as before
+	// a long-lived host's own grant reads as before, and leased logins do not claim active alongside it
 	own := filepath.Join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token")
 	_ = os.MkdirAll(filepath.Dir(own), 0o700)
 	_ = os.WriteFile(own, []byte(`{}`), 0o600)
-	if got := ids(); len(got) != 3 || got["default"] != AuthAntigravity {
-		t.Fatalf("with own: %v", got)
+	withOwn := r.readAntigravity(t.Context()).Accounts
+	if len(withOwn) != 3 || withOwn[0].ID != "default" || withOwn[0].AuthSource != AuthAntigravity {
+		t.Fatalf("with own: %+v", withOwn)
 	}
-	// a devbox's link to its lease is no sign-in of its own
+	for _, a := range withOwn {
+		if want := a.ID == "default"; a.Active != want {
+			t.Errorf("with own: %s active = %v, want %v", a.ID, a.Active, want)
+		}
+	}
+	// a devbox's link to its lease is no sign-in of its own, and at most one leased login is active
 	_ = os.Remove(own)
 	_ = os.Symlink(filepath.Join(dir, devboxsecrets.AntigravityFile), own)
-	if got := ids(); len(got) != 2 {
-		t.Fatalf("devbox link: %v", got)
+	leasedOnly := r.readAntigravity(t.Context()).Accounts
+	if len(leasedOnly) != 2 {
+		t.Fatalf("devbox link: %+v", leasedOnly)
+	}
+	activeCount := 0
+	for _, a := range leasedOnly {
+		if a.Active {
+			activeCount++
+		}
+	}
+	if activeCount != 1 {
+		t.Errorf("devbox link active count = %d, want 1 (%+v)", activeCount, leasedOnly)
 	}
 }
 
