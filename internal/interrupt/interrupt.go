@@ -51,9 +51,11 @@ var patterns = []pattern{
 	{"codex", regexp.MustCompile(`^(stream error: )?unexpected status 401\b`), regexp.MustCompile(`(?i)token is expired|expired`), LoginExpired},
 	{"codex", regexp.MustCompile(`^(stream error: )?unexpected status 401\b`), regexp.MustCompile(`(?i)sign(ing)? in again|log ?in again|authentication token`), AuthRejected},
 	// Antigravity (agy): "[System Error] Antigravity authentication failed. Run `agy` and sign in,
-	// then retry." A running agy cannot renew a leased login's token (the lease has no refresh
-	// token), so the error is often transient: its next turn reads the token the host synced since.
+	// then retry." or "[System Error] agent executor error: ... oauth2: token expired and refresh
+	// token is not set". A running agy cannot renew a leased login's token (the lease has no refresh
+	// token) and holds the expired token in memory until Paseo reloads it to read the fresh lease.
 	{"antigravity", regexp.MustCompile(`^\[System Error\] Antigravity authentication failed\b`), nil, AuthRejected},
+	{"antigravity", regexp.MustCompile(`^\[System Error\] agent executor error:`), regexp.MustCompile(`oauth2: token expired and refresh token is not set`), LoginExpired},
 }
 
 // Classify says whether a transcript entry (its provider, kind and text) is a turn the provider

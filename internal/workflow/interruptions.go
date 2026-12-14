@@ -173,7 +173,18 @@ func (e *Engine) recoverInterruption(ctx context.Context, tx pgx.Tx, x interrupt
 			return nil
 		}
 	}
-	args, _ := json.Marshal(hostclient.AgentArgs{AgentID: target, Text: text, Behavior: hostclient.Queue})
+	var afterCommand *string
+	if x.Provider == antigravity && target == x.Agent {
+		// A running agy process caches an expired leased OAuth token in memory and repeats the
+		// error on the next turn unless Paseo reloads it first to pick up the fresh lease file.
+		rargs, _ := json.Marshal(hostclient.AgentArgs{AgentID: target})
+		rc, err := fleet.EnqueueTx(ctx, tx, x.Host, hostclient.RefreshAgentKind, rargs, 10*time.Minute, now)
+		if err != nil {
+			return err
+		}
+		afterCommand = &rc.ID
+	}
+	args, _ := json.Marshal(hostclient.AgentArgs{AgentID: target, AfterCommand: afterCommand, Text: text, Behavior: hostclient.Queue})
 	c, err := fleet.EnqueueTx(ctx, tx, x.Host, hostclient.SendMessageKind, args, 10*time.Minute, now)
 	if err != nil {
 		return err
@@ -251,12 +262,16 @@ func parentText(x interruption) string {
 	if x.Model != "" {
 		provider += "/" + x.Model
 	}
+	resumeCmd := fmt.Sprintf(`paseo send %s "Your last turn did not run because the login stopped working; it works again. Carry on where you left off. %s"`, x.Agent, noRepeat)
+	if x.Provider == antigravity {
+		resumeCmd = fmt.Sprintf(`paseo agent reload %s && %s`, x.Agent, resumeCmd)
+	}
 	return fmt.Sprintf("Intelligence: your sub-agent %s (%s) stopped at %s: its turn did not run because %s stopped working (%q). "+
 		"A working login is active now. Resume it, so it keeps its context and model: "+
-		"`paseo send %s \"Your last turn did not run because the login stopped working; it works again. Carry on where you left off. %s\"`. "+
+		"`%s`. "+
 		"If it is gone or cannot continue, start a replacement with the same model (`--provider %s`, in the same workspace and mode) and give it the context it needs. "+
 		"Check its earlier outcome first. %s",
-		describe(x), x.Agent, x.At.UTC().Format(time.RFC3339), loginPhrase(x), x.Message, x.Agent, noRepeat, provider, noRepeat)
+		describe(x), x.Agent, x.At.UTC().Format(time.RFC3339), loginPhrase(x), x.Message, resumeCmd, provider, noRepeat)
 }
 
 // RunInterruptionRecovery stops with the server. More than one instance may safely run it.

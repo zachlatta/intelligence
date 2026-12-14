@@ -5,8 +5,12 @@ import (
 	"testing"
 )
 
-// Antigravity's whole message when it cannot renew its token, exactly as agy sent it.
-const antigravityFailed = "[System Error] Antigravity authentication failed. Run `agy` and sign in, then retry."
+// Antigravity's whole messages when it cannot renew its token, exactly as agy sent them.
+const (
+	antigravityFailed        = "[System Error] Antigravity authentication failed. Run `agy` and sign in, then retry."
+	antigravityLeaseExpired  = `[System Error] agent executor error: generating and executing: request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": oauth2: token expired and refresh token is not set`
+	antigravityLeaseWarnLine = "\n⚠ agent executor error: generating and executing: request failed: Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse\": oauth2: token expired and refresh token is not set\n"
+)
 
 func TestClassifyRecognisesProviderLoginFailures(t *testing.T) {
 	t.Parallel()
@@ -26,6 +30,9 @@ func TestClassifyRecognisesProviderLoginFailures(t *testing.T) {
 		// What agy said, 47 times on 2026-12-04 and 05, to agents on a host leased a broker login.
 		{"antigravity", "antigravity", "assistant_message", antigravityFailed, AuthRejected},
 		{"antigravity error", "antigravity", "error", antigravityFailed, AuthRejected},
+		// What agy says when an in-memory leased OAuth access token expires without a refresh token.
+		{"antigravity lease expired", "antigravity", "assistant_message", antigravityLeaseExpired, LoginExpired},
+		{"antigravity lease expired error", "antigravity", "error", antigravityLeaseExpired, LoginExpired},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r, ok := Classify(c.provider, c.kind, c.text)
@@ -56,6 +63,8 @@ func TestClassifyIgnoresAgentsTalkingAboutAuth(t *testing.T) {
 		{"muse", "assistant_message", "Not logged in · Please run /login"},
 		// an orchestrator reporting its workers' failure quotes it, after its own words
 		{"antigravity", "assistant_message", "Caught 5 of 6 runs paused on `" + antigravityFailed + "` and nudged them."},
+		{"antigravity", "assistant_message", antigravityLeaseWarnLine},
+		{"antigravity", "assistant_message", "[System Error] agent executor error: generating and executing: request failed: Bad Gateway"},
 		{"antigravity", "user_message", antigravityFailed},
 		{"antigravity", "tool_call", antigravityFailed},
 		{"claude", "assistant_message", antigravityFailed},

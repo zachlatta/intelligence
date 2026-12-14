@@ -140,3 +140,57 @@ func TestAnUnmeteredAntigravityHostIsResumedOnTheBackoff(t *testing.T) {
 		t.Fatalf("messages: %+v", m)
 	}
 }
+
+// A running agy holds a leased access token in memory and fails with "oauth2: token expired and
+// refresh token is not set" once its hour ends even after the host wrote a fresh lease to disk:
+// sending another turn to the same process repeats the error, so recovery must reload the agent
+// (refresh_agent) before delivering send_message via afterCommand. For a sub-agent, the parent is
+// told to run `paseo agent reload` before `paseo send`.
+func TestAntigravityLeaseExpiryReloadsBeforeResuming(t *testing.T) {
+	t.Parallel()
+	g := newAgyRig(t, true)
+	g.rep.Paseo.Agents = append(g.rep.Paseo.Agents, hostclient.Agent{
+		ID: "sub-1", WorkspaceID: "w-run", ParentID: "orch-1", Title: "Builder", Provider: "antigravity",
+		Model: "gemini-4-neon", Status: "error",
+	})
+	g.report(t)
+
+	const warn = "\n⚠ agent executor error: generating and executing: request failed: Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse\": oauth2: token expired and refresh token is not set\n"
+	const sysErr = `[System Error] agent executor error: generating and executing: request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": oauth2: token expired and refresh token is not set`
+	sendLeaseErr := func(agent string, seq int) {
+		t.Helper()
+		at := g.clock.Now()
+		wItem, _ := json.Marshal(map[string]string{"type": "assistant_message", "text": warn})
+		eItem, _ := json.Marshal(map[string]string{"type": "assistant_message", "text": sysErr})
+		if ack := g.b.call(hostclient.Frame{Type: hostclient.TranscriptFrame, Transcript: &hostclient.TranscriptBatch{Host: "host-1", AgentID: agent,
+			Epoch: "e", Replace: true, Entries: []hostclient.TranscriptEntry{
+				{SeqStart: seq - 1, SeqEnd: seq - 1, Provider: "antigravity", At: at.Add(-time.Second), Item: wItem},
+				{SeqStart: seq, SeqEnd: seq, Provider: "antigravity", At: at, Item: eItem}}}}); ack.Error != "" {
+			t.Fatal(ack.Error)
+		}
+	}
+	sendLeaseErr("orch-1", 20)
+	sendLeaseErr("sub-1", 30)
+	agyUsage(t, g)
+	g.clock.Add(3 * time.Minute)
+	// First recovery resumes the parent orchestrator (waiting sub-agent defers until parent is no longer waiting).
+	g.recover(t)
+	// Second recovery notifies the parent about the interrupted sub-agent.
+	g.recover(t)
+
+	refreshes := g.sql(t, "SELECT id::text, args->>'agentId' FROM commands WHERE kind = 'refresh_agent' ORDER BY created_at")
+	if len(refreshes) != 1 || refreshes[0][1] != "orch-1" {
+		t.Fatalf("refresh_agent commands = %v, want one for orch-1", refreshes)
+	}
+	refreshID := refreshes[0][0].(string)
+	msgs := g.messages(t)
+	if len(msgs) != 2 {
+		t.Fatalf("send_message commands = %+v, want 2 (orch resume + parent sub-agent notice)", msgs)
+	}
+	if msgs[0].AgentID != "orch-1" || msgs[0].AfterCommand == nil || *msgs[0].AfterCommand != refreshID {
+		t.Fatalf("orch resume = %+v, want AfterCommand=%q", msgs[0], refreshID)
+	}
+	if msgs[1].AgentID != "orch-1" || msgs[1].AfterCommand != nil || !strings.Contains(msgs[1].Text, "paseo agent reload sub-1") {
+		t.Fatalf("parent notice = %+v, want reload instruction for sub-1 and no AfterCommand", msgs[1])
+	}
+}
