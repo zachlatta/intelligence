@@ -696,12 +696,15 @@ func (c *capacity) memoryNeeds(k candidate, p projection) string {
 		float64(k.Memory)/(1<<30), project, float64(c.m.MemMin)/(1<<30), (p.starts-p.kStart+p.othersPeak)/(1<<30))
 }
 
-// fitsHard checks only the non-bypassable per-host guardrails (host away, plus per-host
+// fitsHard checks the non-bypassable guardrails (host away, free-disk floor, plus per-host
 // max_concurrent_runs, reserved_memory_bytes, and reserved_cpus overrides) for immediate-priority
-// and started-by-hand runs. Hosts without hard overrides keep their existing bypass behavior.
+// and started-by-hand runs. Hosts without hard overrides keep their existing CPU/memory/load bypass.
 func (c *capacity) fitsHard(k candidate) string {
 	if c.away != "" {
 		return c.away
+	}
+	if reason := diskFreeReason(c.host, c.limits.MinDiskFreeBytes, c.overrides.minDiskFree, c.diskFree); reason != "" {
+		return reason
 	}
 	l, f := c.limits, c.overrides
 	if !f.hasHardGuardrails(l) {

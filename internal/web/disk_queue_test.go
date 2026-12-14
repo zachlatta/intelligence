@@ -13,6 +13,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/resources"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 func sendCapacity(t *testing.T, b *rawHost, rep capacity.Report) {
@@ -173,6 +174,73 @@ func TestWorkflowQueueDiskFloorUsesFreshestRootOrCapacityAndSupportsOverrideAndR
 	}
 	if s := runField(t, h, run1, "status"); s == "queued" {
 		t.Fatalf("run1 should dequeue when minDiskFreeBytes=0 override is set, still queued: %v", runField(t, h, run1, "queue_reason"))
+	}
+}
+
+func TestImmediateAndStartNowHoldWhenHostLowOnDisk(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Minute)}
+	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.Now = clock.Now; c.QueueInterval = time.Hour })
+
+	sendReport(t, h, wfReport())
+	b := openStream(t, h, "host-1")
+
+	immDef := workflow.Starting
+	immDef.Priority = workflow.PriorityImmediate
+	immDef.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	wfImm := createWorkflow(t, h, immDef)
+
+	const g = uint64(1 << 30)
+	hostMinuteWithSize(t, b, clock.Now(), 8, 15, 16*g, 12*g)
+	sendCapacity(t, b, capacity.Report{
+		Arch:           "amd64",
+		CPUs:           8,
+		MemTotal:       16 * g,
+		DiskOf:         "home",
+		DiskTotal:      100 * g,
+		DiskFree:       18 * g / 10,
+		SystemReserved: capacity.DefaultReserved,
+	})
+
+	wantReason := "host-1 is low on disk: 1.8 GiB free (needs 10 GiB)"
+
+	// Immediate-priority run stays queued on low disk even without any per-host override.
+	immID := startRun(t, h, wfImm, "Immediate on low-disk host")
+	if s := runField(t, h, immID, "status"); s != "queued" {
+		t.Fatalf("immediate run status = %v, want queued", s)
+	}
+	if got := runField(t, h, immID, "queue_reason"); got != wantReason {
+		t.Fatalf("immediate run queue_reason = %q, want %q", got, wantReason)
+	}
+
+	// Start now returns 409 Conflict with the disk reason.
+	rec := call(t, h, http.MethodPost, "/api/workflow-runs/"+immID+"/start", `{}`, sameOriginFetch)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), wantReason) {
+		t.Fatalf("StartNow on low-disk host = %d %q, want 409 containing %q", rec.Code, rec.Body.String(), wantReason)
+	}
+
+	// A queued run already marked started_by_hand also stays queued during startNext while disk is low.
+	ownerExec(t, d, "UPDATE workflow_runs SET started_by_hand = true WHERE id = $1", immID)
+	clock.t = clock.t.Add(30 * time.Second)
+	hostMinuteWithSize(t, b, clock.Now(), 8, 15, 16*g, 12*g)
+	if s := runField(t, h, immID, "status"); s != "queued" {
+		t.Fatalf("started_by_hand run should remain queued on low disk, got %v", s)
+	}
+
+	// Once a fresh report is above the floor, the run dequeues.
+	clock.t = clock.t.Add(30 * time.Second)
+	sendCapacity(t, b, capacity.Report{
+		Arch:           "amd64",
+		CPUs:           8,
+		MemTotal:       16 * g,
+		DiskOf:         "home",
+		DiskTotal:      100 * g,
+		DiskFree:       25 * g,
+		SystemReserved: capacity.DefaultReserved,
+	})
+	if s := runField(t, h, immID, "status"); s == "queued" {
+		t.Fatalf("immediate/started_by_hand run should dequeue once disk recovers, still queued: %v", runField(t, h, immID, "queue_reason"))
 	}
 }
 

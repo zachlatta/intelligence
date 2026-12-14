@@ -296,4 +296,19 @@ func TestDiskFreeFloorAndOverride(t *testing.T) {
 	if got := DiskFreeReason("host-1", base, &HostAdmissionOverride{MinDiskFreeBytes: ptrInt64(20 * g)}, &ok); got != "host-1 is low on disk: 10 GiB free (needs 20 GiB, host override)" {
 		t.Fatalf("DiskFreeReason with 20 GiB override = %q", got)
 	}
+
+	// fitsHard enforces the disk floor even without any per-host override.
+	lowCap := capacity{
+		host:      "host-1",
+		limits:    base,
+		overrides: overrideFlags{summary: "none"},
+		diskFree:  &low,
+	}
+	if got := lowCap.fitsHard(candidate{Memory: g}); got != "host-1 is low on disk: 1.8 GiB free (needs 10 GiB)" {
+		t.Fatalf("fitsHard with low disk and no override = %q", got)
+	}
+	lowCap.diskFree = &ok
+	if got := lowCap.fitsHard(candidate{Memory: g}); got != "" {
+		t.Fatalf("fitsHard at disk floor = %q, want empty", got)
+	}
 }
