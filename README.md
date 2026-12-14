@@ -5026,7 +5026,7 @@ Server:
   `WORKFLOW_QUEUE_MEM_PEAKS`: how many memory peaks of the runs going the host keeps room for
   beside a new run's own; default 1. `WORKFLOW_QUEUE_MIN_DISK_FREE`: minimum free disk space on a
   host's freshest root filesystem or capacity `DiskOf` reading before new runs queue (a size such as
-  `10GiB`, `20GB` or `512MiB`; default `10GiB`; `0` or `off` turns it off).
+  `10GiB`, `20GB` or `512MiB`, all binary units so `20GB` is 20 GiB; default `10GiB`; `0` or `off` turns it off).
   `WORKFLOW_QUEUE_REPLACE_AFTER`: how long a run waits queued on
   a named host before the queue re-places it, once, on another eligible host with room (a Go
   duration; default `30m`; `0` or `off` turns it off).

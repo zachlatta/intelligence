@@ -198,8 +198,8 @@ type serverSettings struct {
 	// defaults to workflow.DefaultLimits (85, 80, 95 and 1.5), and 0 or "off" turns it off.
 	// WORKFLOW_QUEUE_MEM_PEAKS (default 1): how many peaks of the runs going the host keeps room
 	// for beside a new run's own. WORKFLOW_QUEUE_MIN_DISK_FREE (default 10GiB; 0 or "off" turns it
-	// off): minimum free disk space required on a host. WORKFLOW_QUEUE_REPLACE_AFTER (default 30m; 0 or "off" turns it
-	// off): how long a run waits queued on a named host before the queue re-places it, once, on
+	// off): minimum free disk space required on a host. WORKFLOW_QUEUE_REPLACE_AFTER (default 30m;
+	// 0 or "off" turns it off): how long a run waits queued on a named host before the queue re-places it, once, on
 	// another eligible host with room.
 	QueueLimits workflow.Limits
 	// VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY and VAPID_SUBJECT enable Web Push notifications for the PWA;

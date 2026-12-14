@@ -873,9 +873,9 @@ func heldFor(ahead int, host string, q run) string {
 		runsWord(ahead), host, q.Title)
 }
 
-// roomImmediate checks only the host's non-bypassable guardrails (away/draining, plus any per-host
-// max_concurrent_runs, reserved_memory_bytes, or reserved_cpus overrides) for immediate-priority
-// and started-by-hand runs, and logs the admission decision.
+// roomImmediate checks only the host's non-bypassable guardrails (away/draining, the free-disk
+// floor, plus any per-host max_concurrent_runs, reserved_memory_bytes, or reserved_cpus overrides)
+// for immediate-priority and started-by-hand runs, and logs the admission decision.
 func (e *Engine) roomImmediate(ctx context.Context, tx pgx.Tx, host, candidateID, repo string, memory memoryEstimate) (string, error) {
 	c, err := e.loadCapacity(ctx, tx, host)
 	if err != nil {
