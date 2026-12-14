@@ -119,4 +119,14 @@ func TestBrokerLogin(t *testing.T) {
 	if got, err := plans.BrokerLogin(ctx, d.Owner, "host-1", "codex"); err != nil || got != "" {
 		t.Fatalf("codex: %q %v", got, err)
 	}
+	// A host whose provider is routed through Intelligence's gateway (usage_sources.gateway) must
+	// not be pinned to a local broker lease directory even while it still holds leases for
+	// metering: binding INTELLIGENCE_CREDENTIALS_DIR bypasses the gateway.
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO usage_sources (host, provider, account, ok, gateway, observed_at, received_at)
+		VALUES ('host-1', 'claude', '', true, true, now(), now())`); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := plans.BrokerLogin(ctx, d.Owner, "host-1", "claude"); err != nil || got != "" {
+		t.Fatalf("gateway-routed host-1: %q %v, want empty so the gateway routes it", got, err)
+	}
 }
