@@ -183,6 +183,42 @@ func TestCodexQuotaWindows(t *testing.T) {
 	}
 }
 
+// On a gateway-routed host no cswap reads Claude's meter any more, so the gateway's quota headers
+// must keep the 7d window fresh, as Codex's do.
+func TestClaudeQuotaWindows(t *testing.T) {
+	t.Parallel()
+	q := map[string]string{}
+	for k, v := range readExchange(t, "anthropic/messages-oauth.exchange.json").ResponseHeaders {
+		q[strings.ToLower(k)] = v
+	}
+	ws := quotaWindows("claude", q)
+	if len(ws) != 1 {
+		t.Fatalf("windows %+v, want the 7d one", ws)
+	}
+	w := ws[0]
+	if w.ID != "7d" || w.Seconds != 604800 || w.UsedPct != 79 || w.ResetsAt == nil ||
+		!w.ResetsAt.Equal(time.Unix(1796382000, 0).UTC()) {
+		t.Errorf("window %+v", w)
+	}
+	// A fraction becomes the percent hosts' meters report, without float noise (0.29*100 is not 29).
+	if ws := quotaWindows("claude", map[string]string{"anthropic-ratelimit-unified-7d-utilization": "0.29"}); len(ws) != 1 ||
+		ws[0].UsedPct != 29 || ws[0].ResetsAt != nil {
+		t.Errorf("0.29 without a reset: %+v", ws)
+	}
+	// Hosts' meters keep no 5h window for Claude: one only the gateway wrote would go stale between
+	// its responses and hold the login back, so it is left out, as is an unreadable fraction.
+	if ws := quotaWindows("claude", map[string]string{"anthropic-ratelimit-unified-5h-utilization": "0.1",
+		"anthropic-ratelimit-unified-5h-reset": "1796382000"}); len(ws) != 0 {
+		t.Errorf("5h window: %+v", ws)
+	}
+	if ws := quotaWindows("claude", map[string]string{"anthropic-ratelimit-unified-7d-utilization": "lots"}); len(ws) != 0 {
+		t.Errorf("unreadable fraction: %+v", ws)
+	}
+	if ws := quotaWindows("codex", q); len(ws) != 0 {
+		t.Errorf("another provider's windows from claude headers: %+v", ws)
+	}
+}
+
 const codexAccountID = "00000000-0000-4000-8000-0000000000e1"
 
 // newOpenAIHarness is a harness whose gateway serves the OpenAI adapter, its token allowing codex,

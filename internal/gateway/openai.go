@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -224,13 +225,45 @@ type quotaWindow struct {
 	ResetsAt *time.Time
 }
 
-// quotaWindows reads provider's quota windows from a record's quota headers. Only Codex's are read
-// for now: x-codex-{primary,secondary}-{used-percent,window-minutes,reset-at}. A window with no
+// quotaWindows reads provider's quota windows from a record's quota headers.
+//
+// Codex: x-codex-{primary,secondary}-{used-percent,window-minutes,reset-at}. A window with no
 // length (Codex sends 0 minutes for an unused secondary) or no readable percent is left out.
+//
+// Claude: anthropic-ratelimit-unified-7d-utilization (a fraction) and -7d-reset (Unix seconds), the
+// week hosts' cswap meters report. A gateway-routed host runs no cswap, so without these the week
+// goes stale while the login has quota. The 5h window is left out: hosts' meters keep none for
+// Claude, and one only the gateway wrote would go stale between responses and hold the login back
+// (model_group_candidates' short-window check); the gateway's routing reads it from the headers.
 func quotaWindows(provider string, quota map[string]string) []quotaWindow {
-	if provider != "codex" || len(quota) == 0 {
+	if len(quota) == 0 {
 		return nil
 	}
+	switch provider {
+	case "codex":
+		return codexQuotaWindows(quota)
+	case "claude":
+		return claudeQuotaWindows(quota)
+	}
+	return nil
+}
+
+func claudeQuotaWindows(quota map[string]string) []quotaWindow {
+	const pre = "anthropic-ratelimit-unified-7d-"
+	u, err := strconv.ParseFloat(strings.TrimSpace(quota[pre+"utilization"]), 64)
+	if err != nil || u < 0 || math.IsInf(u, 0) || math.IsNaN(u) {
+		return nil
+	}
+	// to the hundredth of a percent, so 0.29 reads 29 as hosts' meters do, not 28.999999999999996
+	qw := quotaWindow{ID: "7d", Seconds: 7 * 86400, UsedPct: math.Round(u*10000) / 100}
+	if sec, err := strconv.ParseInt(strings.TrimSpace(quota[pre+"reset"]), 10, 64); err == nil && sec > 0 {
+		t := time.Unix(sec, 0).UTC().Round(time.Minute)
+		qw.ResetsAt = &t
+	}
+	return []quotaWindow{qw}
+}
+
+func codexQuotaWindows(quota map[string]string) []quotaWindow {
 	var out []quotaWindow
 	for _, w := range []string{"primary", "secondary"} {
 		pre := "x-codex-" + w + "-"

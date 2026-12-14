@@ -799,9 +799,13 @@ each CLI behaves behind it.
   `gateway_requests` row (refusals of a verified token too), and the quota headers
   (`anthropic-ratelimit-unified-*`, or Codex's `x-codex-*` but the opaque `x-codex-turn-state`)
   become the login's `gateway_login_state`. Codex's primary and secondary windows
-  (`x-codex-*-used-percent`, `-window-minutes`, `-reset-at`) also become `usage_readings` with
-  `source = 'gateway'`, as runs like hosts' readings, on the plan login hosts name it by (made if
-  no host reads it, and then readable by the account that holds the broker login). Rows are written
+  (`x-codex-*-used-percent`, `-window-minutes`, `-reset-at`) and Claude's week
+  (`anthropic-ratelimit-unified-7d-utilization`, a fraction read as a percent, and `-7d-reset`)
+  also become `usage_readings` with `source = 'gateway'`, as runs like hosts' readings, on the
+  plan login hosts name it by (made if no host reads it, and then readable by the account that
+  holds the broker login). A gateway-routed host runs no `cswap`, so these keep Claude's `7d`
+  meter current. Claude's 5-hour window is not written: hosts keep none for Claude, and one only
+  the gateway wrote would go stale between responses and hold the login back. Rows are written
   in batches every second; while the database is unreachable they wait in a spool file on local
   disk (`-spool-dir`, bounded by `-spool-max-bytes`; past it, new records are dropped and logged)
   and are replayed once it is back, by this process or the next. A row the database refuses on
@@ -953,7 +957,11 @@ each CLI behaves behind it.
     sets `usage_sources.gateway` on the provider's row (`account` `''`, note saying so), closes the
     open `login_incidents` on the host's own logins for it (`resolved_by = 'gateway'`), and
     `login_alerts` shows nothing about them, broken or expiring. `intelligence client off` reads
-    them, and alerts on them, again from the next read (5 minutes).
+    them, and alerts on them, again from the next read (5 minutes). Claude's week then comes from
+    the gateway's quota headers (Accounting, above). The host's own agy sign-in, which usage names
+    `default`, is no longer read either: migration `20261214T1738` moved model group members on
+    Antigravity `default` to the account's broker login where the readings showed one account (the
+    same window, percent and reset within 10 minutes); pick the broker login's email for new ones.
   - `intelligence client shim [--dir <dir>]` writes `claude-via-intelligence`,
     `codex-via-intelligence`, `agy-via-intelligence` and `named/agy` (the agy shim again, under the
     only name T3 Code takes for Antigravity) in `~/.local/share/intelligence/client-shims/` by

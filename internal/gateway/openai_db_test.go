@@ -59,8 +59,14 @@ type reading struct {
 
 func codexReadings(t *testing.T, f dbFixture, login string) []reading {
 	t.Helper()
+	return weekReadings(t, f, "codex", login)
+}
+
+// weekReadings is a login's 7d readings, oldest first.
+func weekReadings(t *testing.T, f dbFixture, provider, login string) []reading {
+	t.Helper()
 	rows, err := f.d.Owner.Query(context.Background(), `SELECT used_pct, coalesce(window_seconds, 0), coalesce(resets_at, 'epoch'), first_observed, last_observed,
-		observations, source FROM usage_readings WHERE provider = 'codex' AND account = $1 AND window_id = '7d' ORDER BY first_observed`, login)
+		observations, source FROM usage_readings WHERE provider = $1 AND account = $2 AND window_id = '7d' ORDER BY first_observed`, provider, login)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,6 +152,54 @@ func TestCodexQuotaBecomesLoginStateAndUsageReadings(t *testing.T) {
 	var others int
 	if err := dbtest.Reader(t, f.d, "someone-elses-host").QueryRow(ctx, `SELECT count(*) FROM usage_readings`).Scan(&others); err != nil || others != 0 {
 		t.Errorf("another account reads %d readings: %v", others, err)
+	}
+}
+
+// A gateway-routed host no longer runs cswap, so Claude's 7d meter goes stale unless the gateway's
+// quota headers keep it: they become readings on the login hosts name, current beside a host's.
+func TestClaudeQuotaKeepsTheWeekMeterCurrent(t *testing.T) {
+	t.Parallel()
+	f := newDBFixture(t)
+	ctx := context.Background()
+	login := f.enrollClaude(t, "a@example.com", "access-a", f.clk.now().Add(time.Hour))
+	store := &DBStore{DB: f.pool(t)}
+	t0 := time.Now().UTC().Truncate(time.Millisecond)
+	// What a host's cswap last read, two hours ago: stale.
+	if _, err := f.d.Owner.Exec(ctx, `INSERT INTO usage_accounts (provider, account, label, plan, first_seen, last_seen)
+		VALUES ('claude', 'a@example.com', 'a@example.com', 'max', $1, $1)`, t0.Add(-2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.d.Owner.Exec(ctx, `INSERT INTO usage_readings (provider, account, window_id, window_seconds, used_pct, resets_at, first_observed, last_observed)
+		VALUES ('claude', 'a@example.com', '7d', 604800, 28, $2, $1, $1)`, t0.Add(-2*time.Hour), time.Unix(1797681600, 0).UTC()); err != nil {
+		t.Fatal(err)
+	}
+	ttfb, dur := 40, 1000
+	rec := func(at time.Time, used string) Record {
+		return Record{AccountID: 1, Host: "host-a", Provider: "claude", LoginID: login.ID, Path: "/v1/messages", Status: 200,
+			StartedAt: at, TTFB: &ttfb, Duration: &dur, Quota: map[string]string{
+				"anthropic-ratelimit-unified-7d-utilization": used, "anthropic-ratelimit-unified-7d-reset": "1797681600",
+				"anthropic-ratelimit-unified-7d-status": "allowed"}}
+	}
+	if dropped, err := store.Write(ctx, []Record{rec(t0, "0.29")}); err != nil || dropped != 0 {
+		t.Fatalf("write: dropped %d, %v", dropped, err)
+	}
+	rs := weekReadings(t, f, "claude", "a@example.com")
+	if len(rs) != 2 || rs[1].used != 29 || rs[1].seconds != 604800 || rs[1].source != "gateway" ||
+		!rs[1].resets.Equal(time.Unix(1797681600, 0).UTC()) || !rs[1].first.Equal(t0.Add(time.Second)) {
+		t.Fatalf("readings %+v", rs)
+	}
+	var stale bool
+	var remaining float64
+	if err := f.d.Owner.QueryRow(ctx, `SELECT stale, remaining_pct FROM usage_current
+		WHERE provider = 'claude' AND account = 'a@example.com' AND window_id = '7d'`).Scan(&stale, &remaining); err != nil {
+		t.Fatal(err)
+	}
+	if stale || remaining != 71 {
+		t.Errorf("current 7d: stale %v, %v%% left; want fresh, 71", stale, remaining)
+	}
+	var plan string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT plan FROM usage_accounts WHERE provider = 'claude' AND account = 'a@example.com'`).Scan(&plan); err != nil || plan != "max" {
+		t.Errorf("the host's plan login became %q: %v", plan, err)
 	}
 }
 
