@@ -1,5 +1,13 @@
 [
   {
+    "id": "host-cpu-steal",
+    "released": "2026-12-14",
+    "title": "Separate executing CPU from hypervisor steal on Linux hosts",
+    "summary": "Linux hosts now report hypervisor CPU steal time from /proc/stat alongside total busy CPU (cpu_steal_avg_pct and cpu_steal_max_pct in host_minutes, plus cpu_exec_avg_pct in host_current and host_days). Host monitoring (/resources) and Hosts (/hosts) break out executing versus stolen CPU in the summary line, host badges, and CPU chart, and CPU-related workflow queue explanations show the split (for example, \"CPU 75% now (43% executing, 32% steal)\") while keeping stolen time out of free capacity.",
+    "media": "host-cpu-steal.png",
+    "mediaAlt": "A local Host monitoring page with throwaway data for vm-worker-1 showing CPU 75% (43% executing, 32% steal) in the card header, a CPU 43% executing · 32% steal badge beside 16 CPUs and load 4.2 · 3.8 · 3.1 (0.26 per CPU), and a CPU chart over the last hour plotting average, peak, executing, and steal series as steal rises from about 4% to 32%."
+  },
+  {
     "id": "workflow-schedules",
     "released": "2026-12-14",
     "title": "Schedule workflow runs",

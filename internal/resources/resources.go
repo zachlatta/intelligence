@@ -17,7 +17,8 @@ import (
 type Sample struct {
 	At            time.Time
 	CPUs          int
-	CPUPct        *float64 // busy since the sample before
+	CPUPct        *float64 // busy since the sample before (executing + hypervisor steal)
+	CPUStealPct   *float64 // time stolen by the hypervisor since the sample before (Linux only)
 	Load          [3]float64
 	MemTotal      uint64
 	MemAvailable  uint64
@@ -48,6 +49,8 @@ type Minute struct {
 	CPUs             int          `json:"cpus"`
 	CPUAvgPct        *float64     `json:"cpuAvgPct,omitempty"`
 	CPUMaxPct        *float64     `json:"cpuMaxPct,omitempty"`
+	CPUStealAvgPct   *float64     `json:"cpuStealAvgPct,omitempty"`
+	CPUStealMaxPct   *float64     `json:"cpuStealMaxPct,omitempty"`
 	Load1            float64      `json:"load1"`
 	Load5            float64      `json:"load5"`
 	Load15           float64      `json:"load15"`
@@ -83,17 +86,14 @@ func aggregate(m time.Time, samples []Sample, before Sample) Minute {
 	if len(samples) == 0 {
 		return out
 	}
-	var cpuSum float64
-	var cpuN int
-	var read, write, iops, busy mean
+	var cpu, cpuSteal, read, write, iops, busy mean
 	out.MemAvailableMin, out.DiskAvailableMin = math.MaxUint64, math.MaxUint64
 	for _, s := range samples {
 		out.CPUs = s.CPUs
-		if s.CPUPct != nil {
-			cpuSum += *s.CPUPct
-			cpuN++
-			out.CPUMaxPct = maxF(out.CPUMaxPct, s.CPUPct)
-		}
+		cpu.add(s.CPUPct)
+		out.CPUMaxPct = maxF(out.CPUMaxPct, s.CPUPct)
+		cpuSteal.add(s.CPUStealPct)
+		out.CPUStealMaxPct = maxF(out.CPUStealMaxPct, s.CPUStealPct)
 		out.Load1, out.Load5, out.Load15 = s.Load[0], s.Load[1], s.Load[2]
 		out.MemTotal, out.SwapTotal, out.DiskTotal = s.MemTotal, s.SwapTotal, s.DiskTotal
 		out.MemAvailableMin = min(out.MemAvailableMin, s.MemAvailable)
@@ -117,11 +117,8 @@ func aggregate(m time.Time, samples []Sample, before Sample) Minute {
 			out.Filesystems = s.Filesystems
 		}
 	}
+	out.CPUAvgPct, out.CPUStealAvgPct = cpu.avg(), cpuSteal.avg()
 	out.DiskReadBps, out.DiskWriteBps, out.DiskIOPS, out.DiskBusyAvgPct = read.avg(), write.avg(), iops.avg(), busy.avg()
-	if cpuN > 0 {
-		avg := cpuSum / float64(cpuN)
-		out.CPUAvgPct = &avg
-	}
 	last := samples[len(samples)-1]
 	out.OOMKills = counterChange(before.OOMKills, samples[0].OOMKills, last.OOMKills)
 	out.PaseoOOMKills = counterChange(before.PaseoOOMKills, samples[0].PaseoOOMKills, last.PaseoOOMKills)
@@ -180,7 +177,10 @@ func maxU(a, b *uint64) *uint64 {
 
 var errFormat = errors.New("unexpected format")
 
-type cpuTicks struct{ total, idle uint64 }
+type cpuTicks struct {
+	total, idle, steal uint64
+	hasSteal           bool
+}
 
 // parseCPU reads the first line of /proc/stat.
 func parseCPU(text string) (cpuTicks, error) {
@@ -197,8 +197,12 @@ func parseCPU(text string) (cpuTicks, error) {
 			return cpuTicks{}, errFormat
 		}
 		c.total += n
-		if i == 4 || i == 5 { // idle, iowait
+		switch i {
+		case 4, 5: // idle, iowait
 			c.idle += n
+		case 8: // steal
+			c.steal = n
+			c.hasSteal = true
 		}
 	}
 	return c, nil
@@ -209,6 +213,22 @@ func cpuPercent(prev, next cpuTicks) *float64 {
 		return nil
 	}
 	p := 100 * float64((next.total-prev.total)-(next.idle-prev.idle)) / float64(next.total-prev.total)
+	return &p
+}
+
+func cpuStealPercent(prev, next cpuTicks) *float64 {
+	if !prev.hasSteal || !next.hasSteal || next.total <= prev.total || next.steal < prev.steal {
+		return nil
+	}
+	dt := next.total - prev.total
+	ds := next.steal - prev.steal
+	if ds > dt {
+		return nil
+	}
+	if next.idle >= prev.idle && next.idle-prev.idle <= dt && ds > dt-(next.idle-prev.idle) {
+		return nil
+	}
+	p := 100 * float64(ds) / float64(dt)
 	return &p
 }
 

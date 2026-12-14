@@ -208,7 +208,7 @@ func lockQueue(ctx context.Context, tx pgx.Tx, host string) error {
 type minute struct {
 	At                           time.Time
 	CPUs                         int
-	CPU                          *float64
+	CPU, CPUSteal                *float64
 	Load1                        float64
 	MemTotal, MemCeiling, MemMin int64
 }
@@ -305,7 +305,7 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host string) (*cap
 		return nil, err
 	}
 	c.diskFree = diskFree
-	err = tx.QueryRow(ctx, `SELECT m.minute, m.cpus, m.cpu_avg_pct, m.load1, m.mem_total, m.mem_available_min,
+	err = tx.QueryRow(ctx, `SELECT m.minute, m.cpus, m.cpu_avg_pct, m.cpu_steal_avg_pct, m.load1, m.mem_total, m.mem_available_min,
 			CASE
 				WHEN coalesce(h.mem_ceiling_bytes, 0) > 0 THEN GREATEST(h.mem_ceiling_bytes, m.mem_total)
 				WHEN $2::boolean THEN GREATEST(coalesce((SELECT max(hm.mem_total) FROM host_minutes hm WHERE hm.host = $1 AND hm.minute >= $3), 0), m.mem_total)
@@ -314,7 +314,7 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host string) (*cap
 		FROM host_minutes m
 		LEFT JOIN hosts h ON h.name = m.host
 		WHERE m.host = $1 ORDER BY m.minute DESC LIMIT 1`,
-		host, l.MemCeilingWindow > 0, now.Add(-l.MemCeilingWindow)).Scan(&c.m.At, &c.m.CPUs, &c.m.CPU, &c.m.Load1, &c.m.MemTotal, &c.m.MemMin, &c.m.MemCeiling)
+		host, l.MemCeilingWindow > 0, now.Add(-l.MemCeilingWindow)).Scan(&c.m.At, &c.m.CPUs, &c.m.CPU, &c.m.CPUSteal, &c.m.Load1, &c.m.MemTotal, &c.m.MemMin, &c.m.MemCeiling)
 	if errors.Is(err, pgx.ErrNoRows) {
 		c.open = true
 		return c.unmeasured(ctx, tx)
@@ -464,16 +464,19 @@ func (c *capacity) fitsDecision(k candidate, alone bool) (blockReason, admitReas
 		}
 		return c.host + " is near capacity: " + strings.Join(why, "; "), ""
 	}
+	cpuBlocked := false
 	if m.CPU != nil {
 		cpu := *m.CPU + p.runs*c.cpuRun
 		if reserved := c.reservedCPUsReason(p); reserved != "" {
 			why = append(why, reserved)
+			cpuBlocked = true
 		} else if l.CPUPct > 0 && cpu >= l.CPUPct {
 			suffix := fmt.Sprintf("queues at %.0f%%", l.CPUPct)
 			if c.overrides.cpuPct {
 				suffix += ", host override"
 			}
-			why = append(why, fmt.Sprintf("CPU %.0f%% now, %s with %s (%s)", *m.CPU, about(cpu), p.with, suffix))
+			why = append(why, fmt.Sprintf("%s, %s with %s (%s)", cpuNow(*m.CPU, m.CPUSteal), about(cpu), p.with, suffix))
+			cpuBlocked = true
 		}
 	}
 	memAdmit := "normal"
@@ -552,6 +555,10 @@ func (c *capacity) fitsDecision(k candidate, alone bool) (blockReason, admitReas
 			suffix := fmt.Sprintf("queues at %.2f", l.LoadPerCPU)
 			if c.overrides.loadPerCPU {
 				suffix += ", host override"
+			}
+			if !cpuBlocked && m.CPU != nil && m.CPUSteal != nil && *m.CPUSteal >= 0.5 {
+				exec := max(0, *m.CPU-*m.CPUSteal)
+				suffix += fmt.Sprintf("; CPU %.0f%%: %.0f%% executing, %.0f%% steal", *m.CPU, exec, *m.CPUSteal)
 			}
 			why = append(why, fmt.Sprintf("load %.2f per CPU now, about %.2f with %s (%s)", per, load, p.with, suffix))
 		}
@@ -655,8 +662,17 @@ func (c *capacity) reservedCPUsReason(p projection) string {
 	if c.overrides.reservedCPUs {
 		reserves = "host override reserves"
 	}
-	return fmt.Sprintf("CPU %.0f%% now, %s with %s (leaves %.1f of %d CPUs free; %s %.1f CPUs)",
-		*m.CPU, about(cpu), p.with, free, m.CPUs, reserves, l.ReservedCPUs)
+	return fmt.Sprintf("%s, %s with %s (leaves %.1f of %d CPUs free; %s %.1f CPUs)",
+		cpuNow(*m.CPU, m.CPUSteal), about(cpu), p.with, free, m.CPUs, reserves, l.ReservedCPUs)
+}
+
+// cpuNow describes the host's current non-idle CPU %, breaking out executing vs hypervisor steal
+// when steal is at least 0.5%.
+func cpuNow(cpu float64, steal *float64) string {
+	if steal == nil || *steal < 0.5 {
+		return fmt.Sprintf("CPU %.0f%% now", cpu)
+	}
+	return fmt.Sprintf("CPU %.0f%% now (%.0f%% executing, %.0f%% steal)", cpu, max(0, cpu-*steal), *steal)
 }
 
 // reservedMemoryReason says why starting k would take free memory below ReservedMemoryBytes, as it

@@ -2,6 +2,7 @@ package web
 
 import (
 	"encoding/json"
+	"html/template"
 	"strconv"
 	"strings"
 	"testing"
@@ -192,10 +193,28 @@ func TestChartColorsAreNotMostlyBlue(t *testing.T) {
 	if blue > 1 {
 		t.Errorf("%d of %d chart colours lean blue; want at most one", blue, len(chartColors))
 	}
-	for _, want := range []string{`<i style="background: ` + chartColors[0] + `"></i>average`, `<i style="background: ` + chartColors[1] + `"></i>peak`,
+	for _, want := range []string{`<i style="background: ` + chartColors[1] + `"></i>peak`,
 		`<i style="background: ` + chartColors[0] + `"></i>used`} {
 		if !strings.Contains(hostResourcesHTML, want) {
 			t.Errorf("host monitoring's legend lacks %s", want)
+		}
+	}
+	legend := cpuChartLegend([]fleet.Series{
+		{Window: "CPU average"},
+		{Window: "CPU peak"},
+		{Window: "CPU executing"},
+		{Window: "CPU steal"},
+	})
+	wantLegend := []chartLegend{
+		{Color: template.CSS(chartColors[0]), Label: "average"},
+		{Color: template.CSS(chartColors[1]), Label: "peak"},
+		{Color: template.CSS(chartColors[2]), Label: "executing"},
+		{Color: template.CSS(chartColors[3]), Label: "steal"},
+	}
+	for i, w := range wantLegend {
+		if i >= len(legend) || legend[i] != w {
+			t.Errorf("cpuChartLegend[%d] = %+v, want %+v", i, legend, wantLegend)
+			break
 		}
 	}
 }

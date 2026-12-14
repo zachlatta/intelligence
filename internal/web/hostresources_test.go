@@ -306,3 +306,85 @@ func TestOrderHostMonitoring(t *testing.T) {
 		})
 	}
 }
+
+func TestHostMonitoringShowsExecutingVsSteal(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, sampleReport)
+	now := time.Now().UTC().Truncate(time.Minute)
+	f := func(v float64) *float64 { return &v }
+	reg := fleet.New(d.Owner)
+	for i := 5; i >= 1; i-- {
+		m := now.Add(-time.Duration(i) * time.Minute)
+		rep := resources.Report{
+			Minutes: []resources.Minute{{
+				Minute:           m,
+				Samples:          12,
+				CPUs:             16,
+				CPUAvgPct:        f(75),
+				CPUMaxPct:        f(90),
+				CPUStealAvgPct:   f(32),
+				CPUStealMaxPct:   f(44),
+				Load1:            4,
+				Load5:            3,
+				Load15:           2,
+				MemTotal:         32 << 30,
+				MemAvailableMin:  16 << 30,
+				DiskTotal:        100 << 30,
+				DiskAvailableMin: 50 << 30,
+			}},
+		}
+		if err := reg.RecordHost(t.Context(), "host-1", rep, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// SQL views expose steal and executing CPU.
+	var curSteal, curStealMax, curExec float64
+	if err := d.Owner.QueryRow(t.Context(),
+		`SELECT cpu_steal_avg_pct, cpu_steal_max_pct, cpu_exec_avg_pct FROM host_current WHERE host = 'host-1'`).
+		Scan(&curSteal, &curStealMax, &curExec); err != nil {
+		t.Fatalf("host_current: %v", err)
+	}
+	if curSteal != 32 || curStealMax != 44 || curExec != 43 {
+		t.Errorf("host_current steal/max/exec = %v/%v/%v, want 32/44/43", curSteal, curStealMax, curExec)
+	}
+	var daySteal, dayStealMax, dayExec float64
+	if err := d.Owner.QueryRow(t.Context(),
+		`SELECT cpu_steal_avg_pct, cpu_steal_max_pct, cpu_exec_avg_pct FROM host_days WHERE host = 'host-1' ORDER BY day DESC LIMIT 1`).
+		Scan(&daySteal, &dayStealMax, &dayExec); err != nil {
+		t.Fatalf("host_days: %v", err)
+	}
+	if daySteal != 32 || dayStealMax != 44 || dayExec != 43 {
+		t.Errorf("host_days steal/max/exec = %v/%v/%v, want 32/44/43", daySteal, dayStealMax, dayExec)
+	}
+
+	// API includes steal and executing fields.
+	api := get(t, h, "/api/hosts/resources", nil).Body.String()
+	for _, want := range []string{`"cpuStealAvgPct":32`, `"cpuStealMaxPct":44`, `"cpuExecAvgPct":43`} {
+		if !strings.Contains(api, want) {
+			t.Errorf("/api/hosts/resources misses %q: %s", want, api)
+		}
+	}
+
+	// /hosts summary line shows executing vs steal.
+	hostsBody := get(t, h, "/hosts", nil).Body.String()
+	if !strings.Contains(hostsBody, "CPU 75% (43% executing, 32% steal)") {
+		t.Errorf("/hosts misses executing/steal summary")
+	}
+
+	// /resources shows summary, badge, and chart series + legend for executing and steal.
+	resBody := get(t, h, "/resources", nil).Body.String()
+	for _, want := range []string{
+		"CPU 75% (43% executing, 32% steal)",
+		"CPU 43% executing · 32% steal",
+		"<title>CPU executing</title>",
+		"<title>CPU steal</title>",
+		">executing</span>",
+		">steal</span>",
+	} {
+		if !strings.Contains(resBody, want) {
+			t.Errorf("/resources misses %q", want)
+		}
+	}
+}

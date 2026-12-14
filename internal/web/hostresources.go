@@ -18,9 +18,10 @@ import (
 var hostResourcesHTML string
 
 var hostFuncs = template.FuncMap{
-	"gb":       gb,
-	"hostLine": hostLine,
-	"dur":      dur,
+	"gb":           gb,
+	"hostLine":     hostLine,
+	"cpuBreakdown": cpuBreakdown,
+	"dur":          dur,
 	"agentMem": func(h *fleet.HostNow, id string) string {
 		if h == nil || h.AgentMem[id] == 0 {
 			return ""
@@ -59,6 +60,14 @@ func perCPU(m *fleet.HostMinute) string {
 	return fmt.Sprintf("%.2f per CPU", m.Load1/float64(m.CPUs))
 }
 
+// cpuBreakdown is a minute's executing vs hypervisor steal CPU, as text ("" without steal data).
+func cpuBreakdown(m *fleet.HostMinute) string {
+	if m == nil || m.CPUAvgPct == nil || m.CPUStealAvgPct == nil {
+		return ""
+	}
+	return fmt.Sprintf("CPU %.0f%% executing · %.0f%% steal", max(0, *m.CPUAvgPct-*m.CPUStealAvgPct), *m.CPUStealAvgPct)
+}
+
 // hostLine is a host's newest minute in a line: CPU, load, memory, disk, pressure.
 func hostLine(h *fleet.HostNow) template.HTML {
 	if h == nil || h.Minute == nil {
@@ -67,7 +76,12 @@ func hostLine(h *fleet.HostNow) template.HTML {
 	m := h.Minute
 	var parts []string
 	if m.CPUAvgPct != nil {
-		parts = append(parts, fmt.Sprintf("CPU %.0f%%", *m.CPUAvgPct))
+		if m.CPUStealAvgPct != nil && *m.CPUStealAvgPct >= 0.5 {
+			parts = append(parts, fmt.Sprintf("CPU %.0f%% (%.0f%% executing, %.0f%% steal)",
+				*m.CPUAvgPct, max(0, *m.CPUAvgPct-*m.CPUStealAvgPct), *m.CPUStealAvgPct))
+		} else {
+			parts = append(parts, fmt.Sprintf("CPU %.0f%%", *m.CPUAvgPct))
+		}
 	}
 	if m.CPUs > 0 {
 		parts = append(parts, fmt.Sprintf("load %.1f", m.Load1))
@@ -91,12 +105,18 @@ func hostLine(h *fleet.HostNow) template.HTML {
 	return s
 }
 
+type chartLegend struct {
+	Color template.CSS
+	Label string
+}
+
 type hostCard struct {
 	Host string
 	// Archivable: the host has a status row to archive (not only resource minutes left behind)
 	Archivable                 bool
 	Now                        *fleet.HostNow
 	CPU, Mem, Load, Busy, Rate template.HTML
+	CPULegend                  []chartLegend
 	Agents                     []fleet.AgentTotal
 	OOMs                       []fleet.OOMKill
 }
@@ -191,14 +211,22 @@ func hostResourcesPage(cfg Config, reg *fleet.Registry) http.HandlerFunc {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
-			var cpuAvg, cpuMax, mem, paseo fleet.Series
-			cpuAvg.Window, cpuMax.Window, mem.Window, paseo.Window = "CPU average", "CPU peak", "memory used", "Paseo's memory"
+			var cpuAvg, cpuMax, cpuExec, cpuSteal, mem, paseo fleet.Series
+			cpuAvg.Window, cpuMax.Window = "CPU average", "CPU peak"
+			cpuExec.Window, cpuSteal.Window = "CPU executing", "CPU steal"
+			mem.Window, paseo.Window = "memory used", "Paseo's memory"
 			for _, m := range hist {
 				if m.CPUAvgPct != nil {
 					cpuAvg.Points = append(cpuAvg.Points, fleet.Point{At: m.Minute, Used: *m.CPUAvgPct})
+					if m.CPUStealAvgPct != nil {
+						cpuExec.Points = append(cpuExec.Points, fleet.Point{At: m.Minute, Used: max(0, *m.CPUAvgPct-*m.CPUStealAvgPct)})
+					}
 				}
 				if m.CPUMaxPct != nil {
 					cpuMax.Points = append(cpuMax.Points, fleet.Point{At: m.Minute, Used: *m.CPUMaxPct})
+				}
+				if m.CPUStealAvgPct != nil {
+					cpuSteal.Points = append(cpuSteal.Points, fleet.Point{At: m.Minute, Used: *m.CPUStealAvgPct})
 				}
 				if m.MemTotal > 0 {
 					mem.Points = append(mem.Points, fleet.Point{At: m.Minute, Used: 100 * float64(m.MemTotal-m.MemAvailableMin) / float64(m.MemTotal)})
@@ -208,7 +236,9 @@ func hostResourcesPage(cfg Config, reg *fleet.Registry) http.HandlerFunc {
 				}
 			}
 			if len(hist) > 0 {
-				c.CPU = usageChart(nonEmpty(cpuAvg, cpuMax), from, now)
+				cpuSeries := nonEmpty(cpuAvg, cpuMax, cpuExec, cpuSteal)
+				c.CPU = usageChart(cpuSeries, from, now)
+				c.CPULegend = cpuChartLegend(cpuSeries)
 				c.Mem = usageChart(nonEmpty(mem, paseo), from, now)
 				c.Load, c.Busy, c.Rate = loadAndDiskCharts(hist, from, now)
 			}
@@ -267,6 +297,27 @@ func loadAndDiskCharts(hist []fleet.HostMinute, from, now time.Time) (load, busy
 		rate = valueChart(s, from, now, rateTop, func(v float64) string { return fmt.Sprintf("%.0f", v) }, fromLabel, labelText("now"))
 	}
 	return load, busy, rate
+}
+
+func cpuChartLegend(series []fleet.Series) []chartLegend {
+	labels := map[string]string{
+		"CPU average":   "average",
+		"CPU peak":      "peak",
+		"CPU executing": "executing",
+		"CPU steal":     "steal",
+	}
+	out := make([]chartLegend, 0, len(series))
+	for i, s := range series {
+		label := labels[s.Window]
+		if label == "" {
+			label = s.Window
+		}
+		out = append(out, chartLegend{
+			Color: template.CSS(chartColors[i%len(chartColors)]),
+			Label: label,
+		})
+	}
+	return out
 }
 
 func nonEmpty(ss ...fleet.Series) []fleet.Series {

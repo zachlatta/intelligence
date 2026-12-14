@@ -12,9 +12,17 @@ func TestParseCPU(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// guest times are already in user and nice; idle is idle + iowait
-	if c != (cpuTicks{total: 981, idle: 820}) {
+	// guest times are already in user and nice; idle is idle + iowait; field 8 is steal
+	if c != (cpuTicks{total: 981, idle: 820, steal: 3, hasSteal: true}) {
 		t.Errorf("cpu = %+v", c)
+	}
+	// kernels without steal (fewer than 8 numeric fields) leave hasSteal false
+	c7, err := parseCPU("cpu  100 5 50 800 20 1 2\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c7 != (cpuTicks{total: 978, idle: 820}) {
+		t.Errorf("cpu7 = %+v", c7)
 	}
 	if _, err := parseCPU("intr 1 2"); err == nil {
 		t.Error("not a cpu line parsed")
@@ -23,11 +31,28 @@ func TestParseCPU(t *testing.T) {
 
 func TestCPUPercent(t *testing.T) {
 	t.Parallel()
-	if p := cpuPercent(cpuTicks{1000, 800}, cpuTicks{1100, 850}); p == nil || *p != 50 {
+	if p := cpuPercent(cpuTicks{total: 1000, idle: 800}, cpuTicks{total: 1100, idle: 850}); p == nil || *p != 50 {
 		t.Errorf("busy = %v", p)
 	}
-	if p := cpuPercent(cpuTicks{1000, 800}, cpuTicks{900, 700}); p != nil {
+	if p := cpuPercent(cpuTicks{total: 1000, idle: 800}, cpuTicks{total: 900, idle: 700}); p != nil {
 		t.Errorf("counters went back: %v", *p)
+	}
+	// 43 executing + 32 stolen + 25 idle = 100 total => 75% busy, 32% stolen
+	prev := cpuTicks{total: 1000, idle: 500, steal: 100, hasSteal: true}
+	next := cpuTicks{total: 1100, idle: 525, steal: 132, hasSteal: true}
+	if p := cpuPercent(prev, next); p == nil || *p != 75 {
+		t.Errorf("busy = %v, want 75", p)
+	}
+	if s := cpuStealPercent(prev, next); s == nil || *s != 32 {
+		t.Errorf("steal = %v, want 32", s)
+	}
+	// missing steal field returns nil
+	if s := cpuStealPercent(cpuTicks{total: 1000, idle: 500}, cpuTicks{total: 1100, idle: 525}); s != nil {
+		t.Errorf("steal without field = %v, want nil", *s)
+	}
+	// steal counter going backwards returns nil
+	if s := cpuStealPercent(prev, cpuTicks{total: 1100, idle: 525, steal: 90, hasSteal: true}); s != nil {
+		t.Errorf("steal went back = %v, want nil", *s)
 	}
 }
 
@@ -83,15 +108,16 @@ func TestMinuteAggregatesSamples(t *testing.T) {
 	f := func(v float64) *float64 { return &v }
 	u := func(v uint64) *uint64 { return &v }
 	samples := []Sample{
-		{At: m0.Add(5 * time.Second), CPUs: 4, CPUPct: f(10), Load: [3]float64{1, 2, 3}, MemTotal: 100, MemAvailable: 60,
+		{At: m0.Add(5 * time.Second), CPUs: 4, CPUPct: f(60), CPUStealPct: f(20), Load: [3]float64{1, 2, 3}, MemTotal: 100, MemAvailable: 60,
 			SwapTotal: 50, SwapUsed: 5, DiskTotal: 1000, DiskAvailable: 400, PSIMemSome: f(0.5), OOMKills: u(7),
 			PaseoMem: u(30), PaseoMemPeak: u(40), PaseoOOMKills: u(1)},
-		{At: m0.Add(10 * time.Second), CPUs: 4, CPUPct: f(30), Load: [3]float64{2, 2, 3}, MemTotal: 100, MemAvailable: 40,
+		{At: m0.Add(10 * time.Second), CPUs: 4, CPUPct: f(90), CPUStealPct: f(44), Load: [3]float64{2, 2, 3}, MemTotal: 100, MemAvailable: 40,
 			SwapTotal: 50, SwapUsed: 9, DiskTotal: 1000, DiskAvailable: 390, PSIMemSome: f(2.5), OOMKills: u(9),
 			PaseoMem: u(35), PaseoMemPeak: u(45), PaseoOOMKills: u(2)},
 	}
 	got := aggregate(m0, samples, Sample{OOMKills: u(6), PaseoOOMKills: u(1)})
-	want := Minute{Minute: m0, Samples: 2, CPUs: 4, CPUAvgPct: f(20), CPUMaxPct: f(30), Load1: 2, Load5: 2, Load15: 3,
+	want := Minute{Minute: m0, Samples: 2, CPUs: 4, CPUAvgPct: f(75), CPUMaxPct: f(90), CPUStealAvgPct: f(32), CPUStealMaxPct: f(44),
+		Load1: 2, Load5: 2, Load15: 3,
 		MemTotal: 100, MemAvailableMin: 40, SwapTotal: 50, SwapUsedMax: 9, DiskTotal: 1000, DiskAvailableMin: 390,
 		PSIMemSome: f(2.5), OOMKills: u(3), PaseoMemMax: u(35), PaseoMemPeak: u(45), PaseoOOMKills: u(1)}
 	if !reflect.DeepEqual(got, want) {

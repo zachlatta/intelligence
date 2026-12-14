@@ -81,9 +81,9 @@ func TestLinuxSample(t *testing.T) {
 	if s.DiskTotal == 0 {
 		t.Errorf("no disk")
 	}
-	write(t, proc, "stat", "cpu  150 0 150 900 0 0 0 0 0 0\n")
-	if s := r.Sample(time.Unix(105, 0)); s.CPUPct == nil || *s.CPUPct != 50 {
-		t.Errorf("second sample CPU = %v", s.CPUPct)
+	write(t, proc, "stat", "cpu  143 0 100 825 0 0 0 32 0 0\n")
+	if s := r.Sample(time.Unix(105, 0)); s.CPUPct == nil || *s.CPUPct != 75 || s.CPUStealPct == nil || *s.CPUStealPct != 32 {
+		t.Errorf("second sample CPU = %v, steal = %v", s.CPUPct, s.CPUStealPct)
 	}
 }
 

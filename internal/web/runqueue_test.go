@@ -554,3 +554,46 @@ func TestAConnectedHostThatSendsNoResourcesStartsRuns(t *testing.T) {
 		t.Fatalf("%d of 5 queued, want none", queued)
 	}
 }
+
+func TestQueueReasonShowsExecutingVsStealOverHostStream(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	clock := &fakeClock{t: time.Now().UTC().Truncate(time.Minute)}
+	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.Now = clock.Now; c.QueueInterval = time.Hour })
+	sendReport(t, h, wfReport())
+	b := openStream(t, h, "host-1")
+	wf := fixedWorkflow(t, h)
+
+	const total = 100 << 30
+	cpu, steal := 75.0, 32.0
+	rep := resources.Report{Minutes: []resources.Minute{{
+		Minute:          clock.Now().Add(-time.Minute),
+		Samples:         12,
+		CPUs:            8,
+		CPUAvgPct:       &cpu,
+		CPUMaxPct:       &cpu,
+		CPUStealAvgPct:  &steal,
+		CPUStealMaxPct:  &steal,
+		Load1:           1,
+		MemTotal:        total,
+		MemAvailableMin: total / 2,
+	}}}
+	if ack := b.call(hostclient.Frame{Type: hostclient.HostFrame, Host: &rep}); ack.Error != "" {
+		t.Fatal(ack.Error)
+	}
+
+	run := startRun(t, h, wf, "Check queue explanation with steal")
+	if status := runField(t, h, run, "status"); status != "queued" {
+		t.Fatalf("status = %v, want queued (stolen CPU must not count as free capacity)", status)
+	}
+	reason, _ := runField(t, h, run, "queue_reason").(string)
+	for _, want := range []string{
+		"CPU 75% now (43% executing, 32% steal)",
+		"about 85% with this one",
+		"(queues at 85%)",
+	} {
+		if !strings.Contains(reason, want) {
+			t.Errorf("queue_reason = %q, want %q", reason, want)
+		}
+	}
+}

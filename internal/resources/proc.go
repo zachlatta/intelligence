@@ -97,6 +97,7 @@ func (r *Reader) sampleLinux(now time.Time) Sample {
 		if c, err := parseCPU(text); err == nil {
 			if r.prev != nil {
 				s.CPUPct = cpuPercent(*r.prev, c)
+				s.CPUStealPct = cpuStealPercent(*r.prev, c)
 			}
 			r.prev = &c
 		}

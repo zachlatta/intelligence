@@ -16,14 +16,15 @@ func (r *Registry) RecordHost(ctx context.Context, host string, rep resources.Re
 		b := &pgx.Batch{}
 		var newest *resources.Minute
 		for i, m := range rep.Minutes {
-			b.Queue(`INSERT INTO host_minutes (host, minute, samples, cpus, cpu_avg_pct, cpu_max_pct, load1, load5, load15,
+			b.Queue(`INSERT INTO host_minutes (host, minute, samples, cpus, cpu_avg_pct, cpu_max_pct, cpu_steal_avg_pct, cpu_steal_max_pct, load1, load5, load15,
 				mem_total, mem_available_min, swap_total, swap_used_max, disk_total, disk_available_min,
 				psi_cpu_some, psi_mem_some, psi_mem_full, psi_io_some, psi_io_full, oom_kills, paseo_mem_max, paseo_mem_peak, paseo_oom_kills,
 				disk_read_bps, disk_write_bps, disk_iops, disk_read_bps_max, disk_write_bps_max, disk_busy_avg_pct, disk_busy_max_pct)
 				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24,
-				$25, $26, $27, $28, $29, $30, $31)
+				$25, $26, $27, $28, $29, $30, $31, $32, $33)
 				ON CONFLICT (host, minute) DO UPDATE SET samples = EXCLUDED.samples, cpus = EXCLUDED.cpus,
-				cpu_avg_pct = EXCLUDED.cpu_avg_pct, cpu_max_pct = EXCLUDED.cpu_max_pct, load1 = EXCLUDED.load1,
+				cpu_avg_pct = EXCLUDED.cpu_avg_pct, cpu_max_pct = EXCLUDED.cpu_max_pct,
+				cpu_steal_avg_pct = EXCLUDED.cpu_steal_avg_pct, cpu_steal_max_pct = EXCLUDED.cpu_steal_max_pct, load1 = EXCLUDED.load1,
 				load5 = EXCLUDED.load5, load15 = EXCLUDED.load15, mem_total = EXCLUDED.mem_total,
 				mem_available_min = EXCLUDED.mem_available_min, swap_total = EXCLUDED.swap_total,
 				swap_used_max = EXCLUDED.swap_used_max, disk_total = EXCLUDED.disk_total,
@@ -34,7 +35,7 @@ func (r *Registry) RecordHost(ctx context.Context, host string, rep resources.Re
 				disk_read_bps = EXCLUDED.disk_read_bps, disk_write_bps = EXCLUDED.disk_write_bps, disk_iops = EXCLUDED.disk_iops,
 				disk_read_bps_max = EXCLUDED.disk_read_bps_max, disk_write_bps_max = EXCLUDED.disk_write_bps_max,
 				disk_busy_avg_pct = EXCLUDED.disk_busy_avg_pct, disk_busy_max_pct = EXCLUDED.disk_busy_max_pct`,
-				host, m.Minute, m.Samples, m.CPUs, m.CPUAvgPct, m.CPUMaxPct, m.Load1, m.Load5, m.Load15,
+				host, m.Minute, m.Samples, m.CPUs, m.CPUAvgPct, m.CPUMaxPct, m.CPUStealAvgPct, m.CPUStealMaxPct, m.Load1, m.Load5, m.Load15,
 				int64(m.MemTotal), int64(m.MemAvailableMin), int64(m.SwapTotal), int64(m.SwapUsedMax), int64(m.DiskTotal),
 				int64(m.DiskAvailableMin), m.PSICPUSome, m.PSIMemSome, m.PSIMemFull, m.PSIIOSome, m.PSIIOFull,
 				i64(m.OOMKills), i64(m.PaseoMemMax), i64(m.PaseoMemPeak), i64(m.PaseoOOMKills),
@@ -111,6 +112,9 @@ type HostMinute struct {
 	CPUs             int       `json:"cpus"`
 	CPUAvgPct        *float64  `json:"cpuAvgPct"`
 	CPUMaxPct        *float64  `json:"cpuMaxPct"`
+	CPUStealAvgPct   *float64  `json:"cpuStealAvgPct"`
+	CPUStealMaxPct   *float64  `json:"cpuStealMaxPct"`
+	CPUExecAvgPct    *float64  `json:"cpuExecAvgPct"`
 	Load1            float64   `json:"load1"`
 	Load5            float64   `json:"load5"`
 	Load15           float64   `json:"load15"`
@@ -135,22 +139,26 @@ type HostMinute struct {
 	DiskBusyMaxPct   *float64  `json:"diskBusyMaxPct"`
 }
 
-const hostMinuteCols = `minute, cpus, cpu_avg_pct, cpu_max_pct, load1, load5, load15, mem_total, mem_available_min, swap_total,
+const hostMinuteCols = `minute, cpus, cpu_avg_pct, cpu_max_pct, cpu_steal_avg_pct, cpu_steal_max_pct, load1, load5, load15, mem_total, mem_available_min, swap_total,
 	swap_used_max, disk_total, disk_available_min, psi_mem_some, psi_mem_full, psi_cpu_some, psi_io_some, oom_kills, paseo_mem_max,
 	disk_read_bps, disk_write_bps, disk_iops, disk_read_bps_max, disk_write_bps_max, disk_busy_avg_pct, disk_busy_max_pct`
 
 // hostMinuteScan is where row.Scan puts hostMinuteCols, and done, which finishes m once scanned.
 func hostMinuteScan(m *HostMinute) (dest []any, done func()) {
 	var load1, load5, load15 float32
-	var reals [13]*float32
-	dest = []any{&m.Minute, &m.CPUs, &reals[0], &reals[1], &load1, &load5, &load15, &m.MemTotal, &m.MemAvailableMin, &m.SwapTotal,
-		&m.SwapUsedMax, &m.DiskTotal, &m.DiskAvailableMin, &reals[2], &reals[3], &reals[4], &reals[5], &m.OOMKills, &m.PaseoMemMax,
-		&reals[6], &reals[7], &reals[8], &reals[9], &reals[10], &reals[11], &reals[12]}
+	var reals [15]*float32
+	dest = []any{&m.Minute, &m.CPUs, &reals[0], &reals[1], &reals[2], &reals[3], &load1, &load5, &load15, &m.MemTotal, &m.MemAvailableMin, &m.SwapTotal,
+		&m.SwapUsedMax, &m.DiskTotal, &m.DiskAvailableMin, &reals[4], &reals[5], &reals[6], &reals[7], &m.OOMKills, &m.PaseoMemMax,
+		&reals[8], &reals[9], &reals[10], &reals[11], &reals[12], &reals[13], &reals[14]}
 	return dest, func() {
 		m.Load1, m.Load5, m.Load15 = float64(load1), float64(load5), float64(load15)
-		for i, p := range []**float64{&m.CPUAvgPct, &m.CPUMaxPct, &m.PSIMemSome, &m.PSIMemFull, &m.PSICPUSome, &m.PSIIOSome,
+		for i, p := range []**float64{&m.CPUAvgPct, &m.CPUMaxPct, &m.CPUStealAvgPct, &m.CPUStealMaxPct, &m.PSIMemSome, &m.PSIMemFull, &m.PSICPUSome, &m.PSIIOSome,
 			&m.DiskReadBps, &m.DiskWriteBps, &m.DiskIOPS, &m.DiskReadBpsMax, &m.DiskWriteBpsMax, &m.DiskBusyAvgPct, &m.DiskBusyMaxPct} {
 			*p = f64(reals[i])
+		}
+		if m.CPUAvgPct != nil && m.CPUStealAvgPct != nil {
+			v := max(0, *m.CPUAvgPct-*m.CPUStealAvgPct)
+			m.CPUExecAvgPct = &v
 		}
 		m.Minute = m.Minute.UTC()
 	}

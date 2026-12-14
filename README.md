@@ -2066,13 +2066,14 @@ its per-host slot, `auth_source` and `login_expires_at`, shown as badges on Plan
 Every host measures itself (`internal/resources`) and sends each finished minute up its stream as a
 `host` frame; minutes the server could not take are kept (up to three hours) and sent with the next.
 
-- The host, every 5 seconds: CPU (busy %, from `/proc/stat`), load, memory and swap
-  (`/proc/meminfo`), the home filesystem's space, pressure (`/proc/pressure`: the share of time
-  tasks waited for CPU, memory or I/O), the kernel's OOM kill count (`/proc/vmstat`) and the Paseo
-  daemon's cgroup (all its agents: memory less page cache, its peak, its OOM kills). A minute keeps
-  the average and peak CPU, the 1, 5 and 15-minute load, the least memory and disk available, the
-  most pressure, and the kills. macOS hosts report CPU, load, memory, swap and disk (`sysctl`,
-  `vm_stat`, `iostat`).
+- The host, every 5 seconds: CPU (busy % and hypervisor steal %, from `/proc/stat`; busy %
+  remains executing + steal so capacity and queue admission never count stolen time as free), load,
+  memory and swap (`/proc/meminfo`), the home filesystem's space, pressure (`/proc/pressure`: the
+  share of time tasks waited for CPU, memory or I/O), the kernel's OOM kill count (`/proc/vmstat`)
+  and the Paseo daemon's cgroup (all its agents: memory less page cache, its peak, its OOM kills). A
+  minute keeps the average and peak CPU and steal (`cpu_steal_avg_pct`, `cpu_steal_max_pct`), the 1,
+  5 and 15-minute load, the least memory and disk available, the most pressure, and the kills. macOS
+  hosts report CPU, load, memory, swap and disk (`sysctl`, `vm_stat`, `iostat`).
 - Disk I/O, every 5 seconds: across the physical disks (`/proc/diskstats`, keeping the devices
   `/sys/block` gives a `device`, so partitions, device mapper, RAID and loop devices are not
   counted twice, and leaving out optical drives), bytes read and written a second, operations a second, and the busiest disk's
@@ -2094,8 +2095,9 @@ Every host measures itself (`internal/resources`) and sends each finished minute
   short-lived commands (`cpu_source` says which).
 
 The server keeps 90 days of minutes (OOM kills are kept). `host_current` is each host's newest
-minute (with `load1_per_cpu`); `host_days` and `agent_days` sum days (`host_days` has the day's
-highest load, fullest home filesystem, busiest disk and bytes read and written).
+minute (with `load1_per_cpu`, `cpu_steal_avg_pct`, `cpu_steal_max_pct`, and `cpu_exec_avg_pct`);
+`host_days` and `agent_days` sum days (`host_days` has the day's executing and stolen CPU, highest
+load, fullest home filesystem, busiest disk and bytes read and written).
 
 ### Host capacity
 
