@@ -5,7 +5,7 @@
 -- usage_sources.gateway. login_alerts then shows nothing about that host's own logins for the
 -- provider: neither a broken one (the server also closes its open incidents, resolved_by
 -- 'gateway') nor one whose sign-in ends soon, which the host last saw before it moved to the
--- gateway. The broker's own logins, which the gateway uses, still alert as before (host 'broker').
+-- gateway. A leased broker login the host still reports (auth_source 'broker') keeps its alerts. The broker's own logins, which the gateway uses, still alert as before (host 'broker').
 ALTER TABLE usage_sources ADD COLUMN gateway boolean NOT NULL DEFAULT false;
 
 ALTER TABLE login_incidents DROP CONSTRAINT login_incidents_resolved_by_check;
@@ -27,7 +27,8 @@ FROM login_incidents i
 LEFT JOIN usage_accounts a ON a.provider = i.provider AND a.account = i.login
 LEFT JOIN usage_sources s ON s.host = i.host AND s.provider = i.provider AND s.account = i.login
 WHERE i.resolved_at IS NULL
-  AND NOT EXISTS (SELECT 1 FROM usage_sources g WHERE g.host = i.host AND g.provider = i.provider AND g.account = '' AND g.gateway)
+  AND (coalesce(s.auth_source, '') = 'broker'
+       OR NOT EXISTS (SELECT 1 FROM usage_sources g WHERE g.host = i.host AND g.provider = i.provider AND g.account = '' AND g.gateway))
 UNION ALL
 SELECT 'expiring', NULL, s.host, s.provider, s.account,
        coalesce(nullif(a.label, ''), s.account),

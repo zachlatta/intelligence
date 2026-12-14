@@ -95,3 +95,33 @@ func TestAGatewayRoutedHostRaisesNoAlertForItsOwnLogins(t *testing.T) {
 		t.Fatalf("off the gateway: %v", got)
 	}
 }
+
+// A leased broker login a gateway host still reports keeps its own incident: the host's own
+// login's incident closes and leaves login_alerts, but a broken lease beside it still shows.
+func TestAGatewayRoutedHostStillAlertsOnABrokenLease(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	r := New(d.Owner)
+	record(t, r, full(), t1)
+	now := time.Now().UTC().Truncate(time.Second)
+	own := grace(false)
+	own.Error, own.AuthSource = "cswap usage status: relogin_required", usage.AuthCswap
+	recordUsage(t, r, "host-1", claudeRead(now, own))
+
+	later := now.Add(5 * time.Minute)
+	lease := usage.Account{ID: "lin@example.com", Label: "lin@example.com", AuthSource: usage.AuthBroker, ObservedAt: later,
+		Error: "cswap usage status: relogin_required"}
+	recordUsage(t, r, "host-1", usage.Report{CollectedAt: later, Sources: []usage.Source{
+		{Provider: usage.Claude, Gateway: true, Accounts: []usage.Account{lease}},
+	}})
+	if got := alertsOn(t, d, "host-1"); !slices.Equal(got, []string{"broken host-1 claude lin@example.com"}) {
+		t.Fatalf("alerts = %v", got)
+	}
+	open := map[string]bool{}
+	for _, i := range incidents(t, r) {
+		open[i.Login] = i.Resolved == nil
+	}
+	if open["grace@example.com"] || !open["lin@example.com"] {
+		t.Fatalf("incidents open = %v", open)
+	}
+}
