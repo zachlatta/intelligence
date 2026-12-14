@@ -199,7 +199,7 @@ func (r *Reader) readGateway(ctx context.Context, provider string) Source {
 	case Codex:
 		s.Accounts = r.readLeasedCodex(ctx, "")
 	case Antigravity:
-		s.Accounts = r.readLeasedAntigravity(ctx, false)
+		s.Accounts = r.readLeasedAntigravity(ctx, r.leasedAntigravity(), false)
 	}
 	s.Gateway = true
 	return s
@@ -412,14 +412,7 @@ var agyUsageArgs = []string{"-p", "/usage", "--output-format", "json"}
 // under its own name, by agy run with that login's HOME (devboxsecrets keeps one per login). A
 // host whose ~/.gemini token is only a link (a devbox's, to its lease) has no sign-in of its own.
 func (r *Reader) readAntigravity(ctx context.Context) Source {
-	var leased []devboxsecrets.LeaseInfo
-	if st, ok := r.brokerState(); ok {
-		for _, l := range st.Leases {
-			if l.Provider == Antigravity && l.LoginDir != "" {
-				leased = append(leased, l)
-			}
-		}
-	}
+	leased := r.leasedAntigravity()
 	if len(leased) == 0 {
 		return r.readTool(ctx, Antigravity, parseAntigravity, "agy", agyUsageArgs...)
 	}
@@ -429,13 +422,12 @@ func (r *Reader) readAntigravity(ctx context.Context) Source {
 		o := r.readTool(ctx, Antigravity, parseAntigravity, "agy", agyUsageArgs...)
 		s.Accounts, s.Error = append(s.Accounts, o.Accounts...), o.Error
 	}
-	s.Accounts = append(s.Accounts, r.readLeased(ctx, leased, len(s.Accounts) > 0)...)
+	s.Accounts = append(s.Accounts, r.readLeasedAntigravity(ctx, leased, len(s.Accounts) > 0)...)
 	return s
 }
 
-// readLeasedAntigravity meters each leased Antigravity login, by agy run with its HOME; hasActive:
-// another login is already the active one.
-func (r *Reader) readLeasedAntigravity(ctx context.Context, hasActive bool) []Account {
+// leasedAntigravity is the devbox's leased Antigravity logins that have a login directory.
+func (r *Reader) leasedAntigravity() []devboxsecrets.LeaseInfo {
 	st, ok := r.brokerState()
 	if !ok {
 		return nil
@@ -446,12 +438,12 @@ func (r *Reader) readLeasedAntigravity(ctx context.Context, hasActive bool) []Ac
 			leased = append(leased, l)
 		}
 	}
-	return r.readLeased(ctx, leased, hasActive)
+	return leased
 }
 
-// readLeased meters each of leased (Antigravity logins) under its own name; at most one is active,
-// and none when hasActive.
-func (r *Reader) readLeased(ctx context.Context, leased []devboxsecrets.LeaseInfo, hasActive bool) []Account {
+// readLeasedAntigravity meters each of leased under its own name, by agy run with that login's
+// HOME; at most one is active, and none when hasActive.
+func (r *Reader) readLeasedAntigravity(ctx context.Context, leased []devboxsecrets.LeaseInfo, hasActive bool) []Account {
 	var out []Account
 	for _, l := range leased {
 		login := strings.ToLower(l.Login)

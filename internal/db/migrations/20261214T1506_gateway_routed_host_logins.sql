@@ -5,7 +5,8 @@
 -- usage_sources.gateway. login_alerts then shows nothing about that host's own logins for the
 -- provider: neither a broken one (the server also closes its open incidents, resolved_by
 -- 'gateway') nor one whose sign-in ends soon, which the host last saw before it moved to the
--- gateway. A leased broker login the host still reports (auth_source 'broker') keeps its alerts. The broker's own logins, which the gateway uses, still alert as before (host 'broker').
+-- gateway. A leased broker login the host still reports (auth_source 'broker') keeps its alerts.
+-- The broker's own logins, which the gateway uses, still alert as before (host 'broker').
 ALTER TABLE usage_sources ADD COLUMN gateway boolean NOT NULL DEFAULT false;
 
 ALTER TABLE login_incidents DROP CONSTRAINT login_incidents_resolved_by_check;
