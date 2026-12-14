@@ -167,6 +167,6 @@ func newWorkflowSchedulePage(cfg Config, v viewer) http.HandlerFunc {
 
 // WaitsForApproval: pending, or staged paused by a host and not yet approved (approval keeps it
 // paused until its host resumes it).
-func (s wsRow) WaitsForApproval() bool {
-	return s.Status == "pending_approval" || s.Status == "paused" && s.ApprovedAt == nil
+func (r wsRow) WaitsForApproval() bool {
+	return r.Status == "pending_approval" || r.Status == "paused" && r.ApprovedAt == nil
 }
