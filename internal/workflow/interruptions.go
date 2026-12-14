@@ -146,14 +146,16 @@ func (e *Engine) recoverInterruption(ctx context.Context, tx pgx.Tx, x interrupt
 	who := describe(x)
 	target, text, outcome := x.Agent, resumeText(x), "Resumed "+who+": asked it to carry on where it stopped, now that a working login is active."
 	if parent != "" {
-		var parentLive, parentWaiting bool
+		var parentLive, parentBusy bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM agents WHERE host = $1 AND id = $2),
-			EXISTS (SELECT 1 FROM agent_interruptions WHERE host = $1 AND agent_id = $2 AND status = 'waiting')`, x.Host, parent).
-			Scan(&parentLive, &parentWaiting); err != nil {
+			EXISTS (SELECT 1 FROM agent_interruptions WHERE host = $1 AND agent_id = $2 AND status = 'waiting')
+			OR EXISTS (SELECT 1 FROM commands WHERE host = $1 AND kind = $3 AND args->>'agentId' = $2
+				AND status IN ('queued', 'sent', 'running') AND expires_at > $4)`, x.Host, parent, hostclient.RefreshAgentKind, now).
+			Scan(&parentLive, &parentBusy); err != nil {
 			return err
 		}
-		if parentWaiting {
-			return nil // the parent first; it hears about this one after
+		if parentBusy {
+			return nil // the parent reloads and resumes first; it hears about this one after
 		}
 		if parentLive {
 			target, text = parent, parentText(x)

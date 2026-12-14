@@ -173,16 +173,21 @@ func TestAntigravityLeaseExpiryReloadsBeforeResuming(t *testing.T) {
 	sendLeaseErr("sub-1", 30)
 	agyUsage(t, g)
 	g.clock.Add(3 * time.Minute)
-	// First recovery resumes the parent orchestrator (waiting sub-agent defers until parent is no longer waiting).
+	// First recovery reloads and resumes orch-1, while sub-1 waits until orch-1's refresh finishes
+	// so the parent notice cannot race ahead of the reload onto the stale agy process.
 	g.recover(t)
-	// Second recovery notifies the parent about the interrupted sub-agent.
-	g.recover(t)
-
 	refreshes := g.sql(t, "SELECT id::text, args->>'agentId' FROM commands WHERE kind = 'refresh_agent' ORDER BY created_at")
 	if len(refreshes) != 1 || refreshes[0][1] != "orch-1" {
 		t.Fatalf("refresh_agent commands = %v, want one for orch-1", refreshes)
 	}
 	refreshID := refreshes[0][0].(string)
+	if msgs := g.messages(t); len(msgs) != 1 || msgs[0].AgentID != "orch-1" || msgs[0].AfterCommand == nil || *msgs[0].AfterCommand != refreshID {
+		t.Fatalf("before refresh finishes, send_message commands = %+v, want only orch-1 resume after %q", msgs, refreshID)
+	}
+	// Complete orch-1's refresh_agent; on the next recovery pass sub-1 notifies the reloaded parent.
+	succeed(t, g.b, g.b.command(), `{"agentId":"orch-1"}`)
+	g.clock.Add(time.Second)
+	g.recover(t)
 	msgs := g.messages(t)
 	if len(msgs) != 2 {
 		t.Fatalf("send_message commands = %+v, want 2 (orch resume + parent sub-agent notice)", msgs)
