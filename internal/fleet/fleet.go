@@ -33,6 +33,8 @@ type Host struct {
 	// pages leave it out of the live fleet; it keeps its key and history (SetArchived).
 	Archived          bool               `json:"archived"`
 	ArchivedAt        *time.Time         `json:"archivedAt,omitempty"`
+	CapacityDiskFree  *int64             `json:"capacityDiskFree,omitempty"`
+	CapacityAt        *time.Time         `json:"capacityAt,omitempty"`
 	AdmissionOverride *AdmissionOverride `json:"admissionOverride,omitempty"`
 	Workspaces        []WorkspaceAgents  `json:"workspaces"`
 }
@@ -272,17 +274,19 @@ func (r *Registry) list(ctx context.Context, history bool, scope listScope) ([]H
 	if history {
 		agentTable, workspaceTable = "recorded_agents", "recorded_workspace_status"
 	}
-	hostWhere, hostArgs := scope.where("host_status.name", "")
-	rows, err := r.p.Query(ctx, `SELECT host_status.name, client_version, collected_at, last_seen, online, connected, paseo_error,
-		status_error, paseo_version, hostname, listen, pid, started_at, providers, providers_at,
-		(SELECT projects FROM hosts WHERE hosts.name = host_status.name),
-		(SELECT start_retry_keys FROM hosts WHERE hosts.name = host_status.name),
-		intermittent, availability, ephemeral, draining, archived, archived_at,
+	hostWhere, hostArgs := scope.where("hs.name", "")
+	rows, err := r.p.Query(ctx, `SELECT hs.name, hs.client_version, hs.collected_at, hs.last_seen, hs.online, hs.connected, hs.paseo_error,
+		hs.status_error, hs.paseo_version, hs.hostname, hs.listen, hs.pid, hs.started_at, hs.providers, hs.providers_at,
+		h.projects, h.start_retry_keys,
+		CASE WHEN coalesce(h.disk_total, 0) > 0 AND h.capacity_at IS NOT NULL THEN h.disk_free END,
+		CASE WHEN coalesce(h.disk_total, 0) > 0 THEN h.capacity_at END,
+		hs.intermittent, hs.availability, hs.ephemeral, hs.draining, hs.archived, hs.archived_at,
 		ao.host IS NOT NULL, ao.max_concurrent_runs, ao.cpu_pct, ao.mem_pct, ao.mem_peak_pct,
-		ao.load_per_cpu, ao.reserved_memory_bytes, ao.reserved_cpus, coalesce(ao.note, ''), ao.updated_at
-		FROM host_status
-		LEFT JOIN host_admission_overrides ao ON ao.host = host_status.name`+hostWhere+`
-		ORDER BY host_status.name`, hostArgs...)
+		ao.load_per_cpu, ao.reserved_memory_bytes, ao.reserved_cpus, ao.min_disk_free_bytes, coalesce(ao.note, ''), ao.updated_at
+		FROM host_status hs
+		JOIN hosts h ON h.name = hs.name
+		LEFT JOIN host_admission_overrides ao ON ao.host = hs.name`+hostWhere+`
+		ORDER BY hs.name`, hostArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -295,9 +299,10 @@ func (r *Registry) list(ctx context.Context, history bool, scope listScope) ([]H
 		p := &b.Report.Paseo
 		if err := row.Scan(&b.Report.Name, &b.Report.Version, &collected, &b.LastSeen, &b.Online, &p.Connected, &p.Error,
 			&p.StatusError, &p.Version, &p.Hostname, &p.Listen, &p.PID, &started, &providers, &providersAt, &projects, &b.Report.StartRetryKeys,
+			&b.CapacityDiskFree, &b.CapacityAt,
 			&b.Intermittent, &b.Availability, &b.Ephemeral, &b.Draining, &b.Archived, &b.ArchivedAt,
 			&hasOverride, &ov.MaxConcurrentRuns, &ov.CPUPct, &ov.MemPct, &ov.MemPeakPct,
-			&ov.LoadPerCPU, &ov.ReservedMemoryBytes, &ov.ReservedCPUs, &ov.Note, &ovUpdated); err != nil {
+			&ov.LoadPerCPU, &ov.ReservedMemoryBytes, &ov.ReservedCPUs, &ov.MinDiskFreeBytes, &ov.Note, &ovUpdated); err != nil {
 			return b, err
 		}
 		if hasOverride {

@@ -208,6 +208,7 @@
     {{else}}<span class="badge {{if .Online}}green{{end}}"><span class="dot {{if .Online}}online{{else}}offline{{end}}"></span>{{if .Online}}online{{else}}offline{{end}}</span>{{end}}
     {{if .Ephemeral}}<a class="badge ephemeral" href="#devboxes" title="An on-demand burst devbox, torn down automatically: see Devboxes">ephemeral</a>{{end}}
     {{if .Draining}}<span class="badge orange draining" title="Draining: it takes no new work while what it runs finishes, ahead of teardown">draining</span>{{end}}
+    {{with index $.LowDisk $host}}<span class="badge orange" title="{{.}}">low on disk</span>{{end}}
     {{with .AdmissionOverride}}<span class="badge orange" title="{{.Summary}}{{if .Note}} — {{.Note}}{{end}}">admission override</span>{{end}}
     <span class="meta grow">{{agents (allAgents .)}}</span>
     <span class="meta when" title="Paseo {{$p.Version}}{{if $p.Listen}} at {{$p.Listen}}{{end}}; client {{.Report.Version}}">reported {{ago $.Now .LastSeen}}</span>
@@ -219,7 +220,7 @@
     <div class="admission-row">
       <span class="admission-text">
         {{with .AdmissionOverride}}<strong>Admission override:</strong> {{.Summary}}{{if .Note}} <span class="note">— {{.Note}}</span>{{end}}
-        {{else}}<span class="meta">Admission limits: global defaults (CPU {{printf "%.0f" $.Limits.CPUPct}}%, mem {{printf "%.0f" $.Limits.MemPct}}%/{{printf "%.0f" $.Limits.MemPeakPct}}%, load {{printf "%.2f" $.Limits.LoadPerCPU}}/CPU)</span>{{end}}
+        {{else}}<span class="meta">Admission limits: global defaults (CPU {{printf "%.0f" $.Limits.CPUPct}}%, mem {{printf "%.0f" $.Limits.MemPct}}%/{{printf "%.0f" $.Limits.MemPeakPct}}%, load {{printf "%.2f" $.Limits.LoadPerCPU}}/CPU{{if gt $.Limits.MinDiskFreeBytes 0}}, min disk {{gibVal $.Limits.MinDiskFreeBytes}} GiB{{end}})</span>{{end}}
       </span>
       <button class="btn ghost sm admission-toggle" type="button" data-admission-toggle="{{$host}}">{{if .AdmissionOverride}}Edit limits{{else}}Override limits{{end}}</button>
     </div>
@@ -232,6 +233,7 @@
         <label>Load / CPU<input type="number" name="loadPerCpu" min="0" step="0.1" placeholder="{{printf "%.2f" $.Limits.LoadPerCPU}}" value="{{with .AdmissionOverride}}{{optFloat .LoadPerCPU}}{{end}}"></label>
         <label>Reserve RAM (GiB)<input type="number" name="reservedMemoryGiB" min="0" step="0.5" placeholder="0" value="{{with .AdmissionOverride}}{{optGiB .ReservedMemoryBytes}}{{end}}"></label>
         <label>Reserve CPUs<input type="number" name="reservedCpus" min="0" step="0.5" placeholder="0" value="{{with .AdmissionOverride}}{{optFloat .ReservedCPUs}}{{end}}"></label>
+        <label>Min free disk (GiB)<input type="number" name="minDiskFreeGiB" min="0" step="0.5" placeholder="{{gibVal $.Limits.MinDiskFreeBytes}}" value="{{with .AdmissionOverride}}{{optGiB .MinDiskFreeBytes}}{{end}}"></label>
       </div>
       <label class="admission-note">Note<input type="text" name="note" maxlength="200" placeholder="e.g. Reserve headroom for computer use" value="{{with .AdmissionOverride}}{{.Note}}{{end}}"></label>
       <div class="admission-actions">
@@ -243,6 +245,7 @@
       <p class="admission-status" role="status"></p>
     </form>
   </div>
+  {{with index $.LowDisk $host}}<p class="banner warn">{{.}}</p>{{end}}
   {{if not $p.Connected}}<p class="banner warn">Paseo not connected{{if $p.Error}}: {{$p.Error}}{{end}}</p>{{end}}
   {{if ne .Report.Version $.Version}}<p class="banner warn" title="{{.Report.Version}}">client {{short .Report.Version}} is not on the server's version</p>{{end}}
   {{range .Workspaces}}{{if .Agents}}

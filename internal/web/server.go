@@ -187,6 +187,9 @@ var indexTmpl = template.Must(template.Must(template.New("index").Funcs(localFun
 		}
 		return strconv.FormatFloat(float64(*v)/(1<<30), 'f', -1, 64)
 	},
+	"gibVal": func(v int64) string {
+		return strings.TrimSuffix(fmt.Sprintf("%.1f", float64(v)/(1<<30)), ".0")
+	},
 }).Funcs(usageFuncs).Funcs(hostFuncs).Parse(indexHTML)).Parse(planHTML + layoutHTML))
 
 // New returns the app's HTTP handler.
@@ -630,6 +633,29 @@ func homePage(cfg Config, v viewer) http.HandlerFunc {
 		if cfg.QueueLimits != nil {
 			limits = *cfg.QueueLimits
 		}
+		lowDisk := map[string]string{}
+		for _, b := range list {
+			host := b.Report.Name
+			var rootAvail *int64
+			var rootAt time.Time
+			if rn := res[host]; rn != nil {
+				for _, f := range rn.Filesystems {
+					if f.Mount == "/" && f.Total > 0 {
+						avail := f.Available
+						rootAvail, rootAt = &avail, f.Minute
+						break
+					}
+				}
+			}
+			var capAt time.Time
+			if b.CapacityAt != nil {
+				capAt = *b.CapacityAt
+			}
+			free := workflow.FreshestDiskFree(rootAvail, rootAt, b.CapacityDiskFree, capAt)
+			if reason := workflow.DiskFreeReason(host, limits, b.AdmissionOverride, free); reason != "" {
+				lowDisk[host] = reason
+			}
+		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_ = indexTmpl.Execute(w, map[string]any{
 			"Version":   cfg.Version,
@@ -639,6 +665,7 @@ func homePage(cfg Config, v viewer) http.HandlerFunc {
 			"Archived":  archived,
 			"Plans":     plans,
 			"Resources": res,
+			"LowDisk":   lowDisk,
 			"Limits":    limits,
 			"Now":       cfg.Now(),
 			"Username":  v.acct.Username,

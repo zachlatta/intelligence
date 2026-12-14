@@ -41,6 +41,9 @@ type Limits struct {
 	// ReservedCPUs is a hard floor of free logical CPUs kept unallocated for non-workflow
 	// workloads (0 = off).
 	ReservedCPUs float64
+	// MinDiskFreeBytes is a floor of free disk space (in bytes) on the host's freshest root
+	// filesystem or capacity DiskOf reading (WORKFLOW_QUEUE_MIN_DISK_FREE; 0 = off).
+	MinDiskFreeBytes int64
 	// Fresh is how old the newest minute may be and still say how busy the host is. With an older
 	// one, runs wait for a fresh one. Once the newest is Unmonitored old, a host that is connected
 	// is treated as one that never sent its resources (its monitoring stopped), whose runs start;
@@ -73,11 +76,12 @@ type overrideFlags struct {
 	loadPerCPU        bool
 	reservedMemory    bool
 	reservedCPUs      bool
+	minDiskFree       bool
 	summary           string
 }
 
 func (f overrideFlags) any() bool {
-	return f.maxConcurrentRuns || f.cpuPct || f.memPct || f.memPeakPct || f.loadPerCPU || f.reservedMemory || f.reservedCPUs
+	return f.maxConcurrentRuns || f.cpuPct || f.memPct || f.memPeakPct || f.loadPerCPU || f.reservedMemory || f.reservedCPUs || f.minDiskFree
 }
 
 // hasHardGuardrails reports whether this host has any non-bypassable headroom or concurrency
@@ -132,16 +136,20 @@ func applyHostOverride(base Limits, ov *HostAdmissionOverride) (Limits, override
 		l.ReservedCPUs = *ov.ReservedCPUs
 		f.reservedCPUs = true
 	}
+	if ov.MinDiskFreeBytes != nil {
+		l.MinDiskFreeBytes = *ov.MinDiskFreeBytes
+		f.minDiskFree = true
+	}
 	return l, f
 }
 
 func loadHostOverride(ctx context.Context, tx pgx.Tx, host string) (*HostAdmissionOverride, error) {
 	var ov HostAdmissionOverride
 	err := tx.QueryRow(ctx, `SELECT max_concurrent_runs, cpu_pct, mem_pct, mem_peak_pct, load_per_cpu,
-		reserved_memory_bytes, reserved_cpus, note
+		reserved_memory_bytes, reserved_cpus, min_disk_free_bytes, note
 		FROM host_admission_overrides WHERE host = $1`, host).Scan(
 		&ov.MaxConcurrentRuns, &ov.CPUPct, &ov.MemPct, &ov.MemPeakPct, &ov.LoadPerCPU,
-		&ov.ReservedMemoryBytes, &ov.ReservedCPUs, &ov.Note)
+		&ov.ReservedMemoryBytes, &ov.ReservedCPUs, &ov.MinDiskFreeBytes, &ov.Note)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -176,6 +184,7 @@ func DefaultLimits() Limits {
 		MemPeakPct:           95,
 		MemPeaks:             1,
 		LoadPerCPU:           1.5,
+		MinDiskFreeBytes:     10 << 30, // 10 GiB
 		Fresh:                3 * time.Minute,
 		Unmonitored:          30 * time.Minute,
 		MemCeilingWindow:     30 * 24 * time.Hour,
@@ -234,6 +243,7 @@ type capacity struct {
 	// away is why the host takes no new work at all, whatever its load or a run's priority: it
 	// comes and goes (intermittent) and is not available now (hostAway).
 	away            string
+	diskFree        *int64
 	m               minute
 	cpuRun, loadRun float64
 	runs            []hostRun
@@ -290,6 +300,11 @@ func (e *Engine) loadCapacity(ctx context.Context, tx pgx.Tx, host string) (*cap
 		c.away = away
 		return c, nil
 	}
+	diskFree, err := loadHostDiskFree(ctx, tx, host)
+	if err != nil {
+		return nil, err
+	}
+	c.diskFree = diskFree
 	err = tx.QueryRow(ctx, `SELECT m.minute, m.cpus, m.cpu_avg_pct, m.load1, m.mem_total, m.mem_available_min,
 			CASE
 				WHEN coalesce(h.mem_ceiling_bytes, 0) > 0 THEN GREATEST(h.mem_ceiling_bytes, m.mem_total)
@@ -433,6 +448,9 @@ func (c *capacity) fitsDecision(k candidate, alone bool) (blockReason, admitReas
 	}
 	if c.hold != "" {
 		return c.hold, ""
+	}
+	if reason := diskFreeReason(c.host, c.limits.MinDiskFreeBytes, c.overrides.minDiskFree, c.diskFree); reason != "" {
+		return reason, ""
 	}
 	l, m := c.limits, c.m
 	p := c.project(k, alone)
@@ -741,6 +759,75 @@ func runsWord(n int) string {
 		return "1 run"
 	}
 	return fmt.Sprintf("%d runs", n)
+}
+
+// FreshestDiskFree picks the fresher free-byte reading between a host's root filesystem and its
+// capacity report. Nil inputs are ignored; on a timestamp tie the smaller value wins.
+func FreshestDiskFree(rootAvail *int64, rootAt time.Time, capFree *int64, capAt time.Time) *int64 {
+	switch {
+	case rootAvail == nil && capFree == nil:
+		return nil
+	case rootAvail == nil:
+		v := *capFree
+		return &v
+	case capFree == nil:
+		v := *rootAvail
+		return &v
+	case rootAt.After(capAt):
+		v := *rootAvail
+		return &v
+	case capAt.After(rootAt):
+		v := *capFree
+		return &v
+	default:
+		v := min(*rootAvail, *capFree)
+		return &v
+	}
+}
+
+func loadHostDiskFree(ctx context.Context, tx pgx.Tx, host string) (*int64, error) {
+	var rootAvail, capFree *int64
+	var rootAt, capAt *time.Time
+	err := tx.QueryRow(ctx, `SELECT
+			(SELECT available FROM host_filesystems WHERE host = $1 AND mount = '/' AND total > 0),
+			(SELECT minute FROM host_filesystems WHERE host = $1 AND mount = '/' AND total > 0),
+			(SELECT CASE WHEN coalesce(disk_total, 0) > 0 AND capacity_at IS NOT NULL THEN disk_free END FROM hosts WHERE name = $1),
+			(SELECT CASE WHEN coalesce(disk_total, 0) > 0 THEN capacity_at END FROM hosts WHERE name = $1)`,
+		host).Scan(&rootAvail, &rootAt, &capFree, &capAt)
+	if err != nil {
+		return nil, err
+	}
+	var rt, ct time.Time
+	if rootAt != nil {
+		rt = *rootAt
+	}
+	if capAt != nil {
+		ct = *capAt
+	}
+	return FreshestDiskFree(rootAvail, rt, capFree, ct), nil
+}
+
+func formatGiB(bytes int64) string {
+	return strings.TrimSuffix(fmt.Sprintf("%.1f", float64(bytes)/(1<<30)), ".0") + " GiB"
+}
+
+func diskFreeReason(host string, minDiskFree int64, overridden bool, free *int64) string {
+	if minDiskFree <= 0 || free == nil || *free >= minDiskFree {
+		return ""
+	}
+	needs := "needs " + formatGiB(minDiskFree)
+	if overridden {
+		needs += ", host override"
+	}
+	return fmt.Sprintf("%s is low on disk: %s free (%s)", host, formatGiB(max(*free, 0)), needs)
+}
+
+// DiskFreeReason returns the plain low-disk queue reason when free is below the effective
+// MinDiskFreeBytes floor for host (after applying any per-host override), or "" when disk is fine,
+// unmeasured (free == nil), or the floor is off (<= 0).
+func DiskFreeReason(host string, base Limits, ov *HostAdmissionOverride, free *int64) string {
+	l, f := applyHostOverride(base, ov)
+	return diskFreeReason(host, l.MinDiskFreeBytes, f.minDiskFree, free)
 }
 
 // queuedRuns are host's queued paseo runs and ready retries (V2 container runs start elsewhere), in

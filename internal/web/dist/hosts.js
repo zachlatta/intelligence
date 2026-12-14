@@ -749,6 +749,7 @@
       return raw === "" ? null : Number(raw);
     };
     const gib = optNum("reservedMemoryGiB");
+    const minDiskGiB = optNum("minDiskFreeGiB");
     const body = {
       maxConcurrentRuns: optNum("maxConcurrentRuns"),
       cpuPct: optNum("cpuPct"),
@@ -757,6 +758,7 @@
       loadPerCpu: optNum("loadPerCpu"),
       reservedMemoryBytes: gib === null ? null : Math.round(gib * 1073741824),
       reservedCpus: optNum("reservedCpus"),
+      minDiskFreeBytes: minDiskGiB === null ? null : Math.round(minDiskGiB * 1073741824),
       note: fieldVal("note")
     };
     if (status) {

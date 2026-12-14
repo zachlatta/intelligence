@@ -21,6 +21,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -196,7 +197,8 @@ type serverSettings struct {
 	// WORKFLOW_QUEUE_LOAD_PER_CPU: when a host is near capacity, so a new workflow run queues; each
 	// defaults to workflow.DefaultLimits (85, 80, 95 and 1.5), and 0 or "off" turns it off.
 	// WORKFLOW_QUEUE_MEM_PEAKS (default 1): how many peaks of the runs going the host keeps room
-	// for beside a new run's own. WORKFLOW_QUEUE_REPLACE_AFTER (default 30m; 0 or "off" turns it
+	// for beside a new run's own. WORKFLOW_QUEUE_MIN_DISK_FREE (default 10GiB; 0 or "off" turns it
+	// off): minimum free disk space required on a host. WORKFLOW_QUEUE_REPLACE_AFTER (default 30m; 0 or "off" turns it
 	// off): how long a run waits queued on a named host before the queue re-places it, once, on
 	// another eligible host with room.
 	QueueLimits workflow.Limits
@@ -553,6 +555,13 @@ func queueLimits(getenv func(string) string) (workflow.Limits, error) {
 		}
 		l.MemPeaks = n
 	}
+	if v := strings.TrimSpace(getenv("WORKFLOW_QUEUE_MIN_DISK_FREE")); v != "" {
+		b, err := parseDiskSize(v)
+		if err != nil {
+			return l, fmt.Errorf("WORKFLOW_QUEUE_MIN_DISK_FREE %q: %w", v, err)
+		}
+		l.MinDiskFreeBytes = b
+	}
 	switch v := strings.TrimSpace(getenv("WORKFLOW_QUEUE_REPLACE_AFTER")); v {
 	case "":
 	case "off", "0":
@@ -565,6 +574,35 @@ func queueLimits(getenv func(string) string) (workflow.Limits, error) {
 		l.ReplaceAfter = d
 	}
 	return l, nil
+}
+
+func parseDiskSize(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	lower := strings.ToLower(s)
+	if lower == "off" || lower == "0" {
+		return 0, nil
+	}
+	units := []struct {
+		suffix string
+		mult   float64
+	}{
+		{"tib", 1 << 40}, {"tb", 1 << 40}, {"t", 1 << 40},
+		{"gib", 1 << 30}, {"gb", 1 << 30}, {"g", 1 << 30},
+		{"mib", 1 << 20}, {"mb", 1 << 20}, {"m", 1 << 20},
+		{"kib", 1 << 10}, {"kb", 1 << 10}, {"k", 1 << 10},
+		{"b", 1},
+	}
+	for _, u := range units {
+		if strings.HasSuffix(lower, u.suffix) {
+			num := strings.TrimSpace(s[:len(s)-len(u.suffix)])
+			n, err := strconv.ParseFloat(num, 64)
+			if err != nil || n < 0 || math.IsNaN(n) || math.IsInf(n, 0) {
+				return 0, errors.New("want a size such as 10GiB, 0 or off")
+			}
+			return int64(math.Round(n * u.mult)), nil
+		}
+	}
+	return 0, errors.New("want a size such as 10GiB, 0 or off")
 }
 
 func serve(ctx context.Context) error {

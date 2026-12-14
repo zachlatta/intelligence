@@ -3294,8 +3294,10 @@ The run queues when
 the projection reaches a limit: `WORKFLOW_QUEUE_CPU_PCT` (default 85%), `WORKFLOW_QUEUE_MEM_PCT`
 (80%: memory used now with the runs still starting), `WORKFLOW_QUEUE_MEM_PEAK_PCT` (95%: the same,
 should the new run's peak meet the `WORKFLOW_QUEUE_MEM_PEAKS` (1) largest peaks still to come of
-the runs going) or
-`WORKFLOW_QUEUE_LOAD_PER_CPU` (1.5). So an idle host starts runs back to back, and a burst
+the runs going), `WORKFLOW_QUEUE_LOAD_PER_CPU` (1.5), or `WORKFLOW_QUEUE_MIN_DISK_FREE` (default
+`10GiB`; `0` or `off` turns it off: the host's freshest root filesystem or capacity `DiskOf` free
+space must stay at or above this floor, otherwise runs queue with `"<host> is low on disk: 1.8 GiB
+free (needs 10 GiB)"` and the Hosts page shows the same warning). So an idle host starts runs back to back, and a burst
 starts as many as fit: at 10% CPU, 7 of 10 runs started at once (about 80%), and the rest queue
 until the host has made them and a newer minute shows their load. The reason says it in plain words: “host-1 is near
 capacity: CPU 70% now, about 90% with 1 run starting and this one (queues at 85%)”, or “over
@@ -3508,7 +3510,9 @@ host keys as a bearer token):
 - **Available fields**: `maxConcurrentRuns` (cap on active workflow runs, enforced even when host
   telemetry is open), `cpuPct`, `memPct`, `memPeakPct`, `loadPerCpu`, `reservedMemoryBytes` (a hard
   free-memory floor that blocks steady, peak, and solo admission whenever projected free RAM would
-  drop below it), `reservedCpus` (minimum free logical CPUs kept for non-workflow work), and `note`.
+  drop below it), `reservedCpus` (minimum free logical CPUs kept for non-workflow work),
+  `minDiskFreeBytes` (minimum free disk space on the host's freshest root or capacity `DiskOf`
+  reading; `0` turns it off), and `note`.
 - **Hard guardrails vs. priority bypass**: on hosts with `maxConcurrentRuns`, `reservedMemoryBytes`,
   or `reservedCpus` overrides configured, those hard guardrails are enforced even for
   immediate-priority and started-by-hand runs (**Start now** answers 409 while they would be
@@ -5020,7 +5024,10 @@ Server:
   `WORKFLOW_QUEUE_LOAD_PER_CPU`: optional; when a host is near capacity, so a new workflow run
   queues (The run queue, above). Defaults 85, 80, 95 and 1.5; `0` or `off` turns one off.
   `WORKFLOW_QUEUE_MEM_PEAKS`: how many memory peaks of the runs going the host keeps room for
-  beside a new run's own; default 1. `WORKFLOW_QUEUE_REPLACE_AFTER`: how long a run waits queued on
+  beside a new run's own; default 1. `WORKFLOW_QUEUE_MIN_DISK_FREE`: minimum free disk space on a
+  host's freshest root filesystem or capacity `DiskOf` reading before new runs queue (a size such as
+  `10GiB`, `20GB` or `512MiB`; default `10GiB`; `0` or `off` turns it off).
+  `WORKFLOW_QUEUE_REPLACE_AFTER`: how long a run waits queued on
   a named host before the queue re-places it, once, on another eligible host with room (a Go
   duration; default `30m`; `0` or `off` turns it off).
 

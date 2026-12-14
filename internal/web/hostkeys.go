@@ -249,6 +249,7 @@ func (a *app) setAdmissionOverride(account int64) http.HandlerFunc {
 			LoadPerCPU          *float64 `json:"loadPerCpu"`
 			ReservedMemoryBytes *int64   `json:"reservedMemoryBytes"`
 			ReservedCPUs        *float64 `json:"reservedCpus"`
+			MinDiskFreeBytes    *int64   `json:"minDiskFreeBytes"`
 			Note                string   `json:"note"`
 		}
 		if !decode(w, r, &req) {
@@ -287,6 +288,10 @@ func (a *app) setAdmissionOverride(account int64) http.HandlerFunc {
 			http.Error(w, "bad request: reservedMemoryBytes must be 0 or greater", http.StatusBadRequest)
 			return
 		}
+		if req.MinDiskFreeBytes != nil && *req.MinDiskFreeBytes < 0 {
+			http.Error(w, "bad request: minDiskFreeBytes must be 0 or greater", http.StatusBadRequest)
+			return
+		}
 		note := strings.TrimSpace(req.Note)
 		if len(note) > 200 {
 			http.Error(w, "bad request: note must be at most 200 bytes", http.StatusBadRequest)
@@ -300,6 +305,7 @@ func (a *app) setAdmissionOverride(account int64) http.HandlerFunc {
 			LoadPerCPU:          req.LoadPerCPU,
 			ReservedMemoryBytes: req.ReservedMemoryBytes,
 			ReservedCPUs:        req.ReservedCPUs,
+			MinDiskFreeBytes:    req.MinDiskFreeBytes,
 			Note:                note,
 		}
 		if err := a.reg.SetAdmissionOverride(r.Context(), host, ov); err != nil {

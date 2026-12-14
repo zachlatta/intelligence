@@ -1,5 +1,13 @@
 [
   {
+    "id": "low-disk-queue-hold",
+    "released": "2026-12-14",
+    "title": "Hold new workflow runs when a host is low on disk",
+    "summary": "The workflow queue now holds new runs when a host's freshest root filesystem or capacity report falls below the free-disk floor (WORKFLOW_QUEUE_MIN_DISK_FREE, default 10 GiB; 0 or off disables it; overridable per host under Hosts -> Override limits). Queued runs show a plain reason such as \"build-box is low on disk: 1.8 GiB free (needs 10 GiB)\" and re-place onto another host with room; the Hosts page shows the same warning badge and banner for that host until space recovers.",
+    "media": "low-disk-queue-hold.png",
+    "mediaAlt": "A local Hosts page with throwaway data showing two machines. build-box has an orange low on disk badge, Admission limits listing min disk 10 GiB, and a warning banner reading build-box is low on disk: 1.8 GiB free (needs 10 GiB). Below it, worker-box is online with 310.0 GB free and no warning."
+  },
+  {
     "id": "needs-you-bulk-replies",
     "released": "2026-12-13",
     "title": "Send several ask replies at once from Needs you",

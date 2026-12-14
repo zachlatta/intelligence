@@ -272,3 +272,28 @@ func TestFitsHardEnforcesGuardrailsOnlyWhenOverridden(t *testing.T) {
 		t.Fatalf("fitsHard should admit when hard guardrails are satisfied, got: %q", got)
 	}
 }
+
+func TestDiskFreeFloorAndOverride(t *testing.T) {
+	t.Parallel()
+	const g = int64(1 << 30)
+	base := DefaultLimits() // 10 GiB default
+
+	low := 18 * g / 10 // 1.8 GiB
+	if got := DiskFreeReason("host-1", base, nil, &low); got != "host-1 is low on disk: 1.8 GiB free (needs 10 GiB)" {
+		t.Fatalf("DiskFreeReason = %q", got)
+	}
+	ok := 10 * g
+	if got := DiskFreeReason("host-1", base, nil, &ok); got != "" {
+		t.Fatalf("DiskFreeReason at floor = %q, want empty", got)
+	}
+	if got := DiskFreeReason("host-1", base, nil, nil); got != "" {
+		t.Fatalf("DiskFreeReason unmeasured = %q, want empty", got)
+	}
+	// Per-host override = 0 turns it off; higher override mentions host override.
+	if got := DiskFreeReason("host-1", base, &HostAdmissionOverride{MinDiskFreeBytes: ptrInt64(0)}, &low); got != "" {
+		t.Fatalf("DiskFreeReason with 0 override = %q, want empty", got)
+	}
+	if got := DiskFreeReason("host-1", base, &HostAdmissionOverride{MinDiskFreeBytes: ptrInt64(20 * g)}, &ok); got != "host-1 is low on disk: 10 GiB free (needs 20 GiB, host override)" {
+		t.Fatalf("DiskFreeReason with 20 GiB override = %q", got)
+	}
+}

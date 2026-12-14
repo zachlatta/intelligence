@@ -18,6 +18,7 @@ type AdmissionOverride struct {
 	LoadPerCPU          *float64  `json:"loadPerCpu,omitempty"`
 	ReservedMemoryBytes *int64    `json:"reservedMemoryBytes,omitempty"`
 	ReservedCPUs        *float64  `json:"reservedCpus,omitempty"`
+	MinDiskFreeBytes    *int64    `json:"minDiskFreeBytes,omitempty"`
 	Note                string    `json:"note,omitempty"`
 	UpdatedAt           time.Time `json:"updatedAt,omitempty"`
 }
@@ -31,6 +32,7 @@ func (o AdmissionOverride) IsEmpty() bool {
 		o.LoadPerCPU == nil &&
 		o.ReservedMemoryBytes == nil &&
 		o.ReservedCPUs == nil &&
+		o.MinDiskFreeBytes == nil &&
 		strings.TrimSpace(o.Note) == ""
 }
 
@@ -78,6 +80,13 @@ func (o AdmissionOverride) Summary() string {
 	if o.ReservedCPUs != nil && *o.ReservedCPUs > 0 {
 		parts = append(parts, fmt.Sprintf("reserve %.1f CPUs", *o.ReservedCPUs))
 	}
+	if o.MinDiskFreeBytes != nil {
+		if *o.MinDiskFreeBytes == 0 {
+			parts = append(parts, "min disk off")
+		} else {
+			parts = append(parts, "min disk "+strings.TrimSuffix(fmt.Sprintf("%.1f", float64(*o.MinDiskFreeBytes)/(1<<30)), ".0")+" GiB")
+		}
+	}
 	return strings.Join(parts, " · ")
 }
 
@@ -105,6 +114,9 @@ func (o AdmissionOverride) LogSummary() string {
 	if o.ReservedCPUs != nil {
 		parts = append(parts, fmt.Sprintf("reserve_cpus=%.1f", *o.ReservedCPUs))
 	}
+	if o.MinDiskFreeBytes != nil {
+		parts = append(parts, fmt.Sprintf("min_disk=%sGiB", strings.TrimSuffix(fmt.Sprintf("%.1f", float64(*o.MinDiskFreeBytes)/(1<<30)), ".0")))
+	}
 	if len(parts) == 0 {
 		return "none"
 	}
@@ -119,8 +131,8 @@ func (r *Registry) SetAdmissionOverride(ctx context.Context, host string, ov Adm
 	}
 	_, err := r.p.Exec(ctx, `INSERT INTO host_admission_overrides (
 			host, max_concurrent_runs, cpu_pct, mem_pct, mem_peak_pct, load_per_cpu,
-			reserved_memory_bytes, reserved_cpus, note, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
+			reserved_memory_bytes, reserved_cpus, min_disk_free_bytes, note, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
 		ON CONFLICT (host) DO UPDATE SET
 			max_concurrent_runs = EXCLUDED.max_concurrent_runs,
 			cpu_pct = EXCLUDED.cpu_pct,
@@ -129,10 +141,11 @@ func (r *Registry) SetAdmissionOverride(ctx context.Context, host string, ov Adm
 			load_per_cpu = EXCLUDED.load_per_cpu,
 			reserved_memory_bytes = EXCLUDED.reserved_memory_bytes,
 			reserved_cpus = EXCLUDED.reserved_cpus,
+			min_disk_free_bytes = EXCLUDED.min_disk_free_bytes,
 			note = EXCLUDED.note,
 			updated_at = now()`,
 		host, ov.MaxConcurrentRuns, ov.CPUPct, ov.MemPct, ov.MemPeakPct, ov.LoadPerCPU,
-		ov.ReservedMemoryBytes, ov.ReservedCPUs, ov.Note)
+		ov.ReservedMemoryBytes, ov.ReservedCPUs, ov.MinDiskFreeBytes, ov.Note)
 	return err
 }
 
