@@ -154,6 +154,11 @@ func (e *Engine) placeReleasedAuto(ctx context.Context, tx pgx.Tx, r run) (run, 
 	}
 	target := ""
 	if len(hosts) > 0 {
+		if hosts, err = e.filterDevboxLifetime(ctx, tx, hosts, r.Account, r.WorkflowID, e.Now()); err != nil {
+			return r, err
+		}
+	}
+	if len(hosts) > 0 {
 		if err := lockQueues(ctx, tx, hosts...); err != nil { // held already (lockReleaseQueues): re-entrant
 			return r, err
 		}
@@ -310,6 +315,11 @@ func (e *Engine) placeNewRun(ctx context.Context, tx pgx.Tx, account int64, d De
 			return "", err
 		}
 	}
+	if len(hosts) > 0 {
+		if hosts, err = e.filterDevboxLifetime(ctx, tx, hosts, account, workflowID, e.Now()); err != nil {
+			return "", err
+		}
+	}
 	if len(hosts) == 0 {
 		if deps {
 			return d.Host, nil // an upstream run may yet set the repository up: placeReleasedAuto places it when released
@@ -422,6 +432,9 @@ func (e *Engine) MoveRunHost(ctx context.Context, account int64, runID, to strin
 		var hosts []string
 		if to == HostAuto {
 			if hosts, err = e.eligibleHosts(ctx, tx, account, repos); err != nil {
+				return err
+			}
+			if hosts, err = e.filterDevboxLifetime(ctx, tx, hosts, account, r.WorkflowID, e.Now()); err != nil {
 				return err
 			}
 		} else {
@@ -557,7 +570,7 @@ func (e *Engine) replaceQueued(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-func readyBurstHosts(ctx context.Context, tx pgx.Tx, account int64, candidates []string) ([]string, error) {
+func (e *Engine) readyBurstHosts(ctx context.Context, tx pgx.Tx, account int64, workflowID string, candidates []string) ([]string, error) {
 	if len(candidates) == 0 {
 		return nil, nil
 	}
@@ -565,11 +578,15 @@ func readyBurstHosts(ctx context.Context, tx pgx.Tx, account int64, candidates [
 		JOIN hosts h ON h.name = d.host_name
 		WHERE d.account_id = $1 AND d.state = 'ready' AND h.ephemeral AND NOT h.draining
 		  AND d.host_name = ANY($2::text[])
-		ORDER BY d.host_name`, account, candidates)
+		ORDER BY d.hard_expires_at DESC, d.created_at DESC, d.host_name`, account, candidates)
 	if err != nil {
 		return nil, err
 	}
-	return pgx.CollectRows(rows, pgx.RowTo[string])
+	ready, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, err
+	}
+	return e.filterDevboxLifetime(ctx, tx, ready, account, workflowID, e.Now())
 }
 
 func (e *Engine) replaceOne(ctx context.Context, tx pgx.Tx, id string) error {
@@ -591,6 +608,9 @@ func (e *Engine) replaceOne(ctx context.Context, tx pgx.Tx, id string) error {
 	others := slices.DeleteFunc(slices.Clone(hosts), func(h string) bool { return h == r.Host })
 	needs := runModelNeeds(r)
 	if others, err = capableHosts(ctx, tx, others, needs); err != nil || len(others) == 0 {
+		return err
+	}
+	if others, err = e.filterDevboxLifetime(ctx, tx, others, r.Account, r.WorkflowID, e.Now()); err != nil || len(others) == 0 {
 		return err
 	}
 	if err := lockQueues(ctx, tx, append([]string{r.Host}, others...)...); err != nil {
@@ -634,9 +654,9 @@ func (e *Engine) replaceOne(ctx context.Context, tx pgx.Tx, id string) error {
 		return e.moveRunHost(ctx, tx, r, h, "auto", fmt.Sprintf("host auto: %s has no room, %s has", r.Host, h))
 	}
 	// Re-home unlaunched queued runs from primary hosts immediately onto any ready burst devbox
-	// that reports the required repository and has room.
+	// that reports the required repository, has room, and has enough remaining lifetime.
 	if !hostEphemeral {
-		burstOthers, err := readyBurstHosts(ctx, tx, r.Account, others)
+		burstOthers, err := e.readyBurstHosts(ctx, tx, r.Account, r.WorkflowID, others)
 		if err != nil {
 			return err
 		}

@@ -75,6 +75,12 @@ type RunCanceler interface {
 	CancelWithReason(ctx context.Context, account int64, runID, reason string) error
 }
 
+// RunEvacuator moves a started V1 workflow run off an expiring devbox back to its workflow's
+// home host, keeping its step and worktree branch (satisfied by *workflow.Engine).
+type RunEvacuator interface {
+	EvacuateFromDevbox(ctx context.Context, account int64, runID, reason string) error
+}
+
 // ProvisionOpts overrides default per-box guardrails when provisioning an instance.
 type ProvisionOpts struct {
 	ProposalID   string
@@ -549,9 +555,11 @@ type pushItem struct {
 }
 
 type runToEnd struct {
-	accountID int64
-	runID     string
-	reason    string
+	accountID  int64
+	runID      string
+	runtime    string
+	reason     string
+	wipeBudget time.Duration
 }
 
 type teardownRow struct {
@@ -607,9 +615,26 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 		return nil
 	}
 
-	// End started runs on cap-terminated devboxes through the workflow engine (after commit).
+	// Evacuate started V1 runs on cap-terminated devboxes back to their home host (falling back
+	// to CancelWithReason only if evacuation fails within the wipe budget).
 	if r.Runs != nil {
+		evac, hasEvac := r.Runs.(RunEvacuator)
 		for _, item := range runsToEnd {
+			if hasEvac && (item.runtime == "" || item.runtime == "paseo") {
+				budget := item.wipeBudget
+				if budget <= 0 {
+					budget = DefaultWipeTimeout
+				}
+				evacCtx, cancel := context.WithTimeout(ctx, budget)
+				eerr := evac.EvacuateFromDevbox(evacCtx, item.accountID, item.runID, item.reason)
+				cancel()
+				if eerr == nil {
+					continue
+				}
+				if ctx.Err() == nil {
+					log.Printf("devbox reconciler evacuate run %s failed (%v); falling back to cancel", item.runID, eerr)
+				}
+			}
 			if cerr := r.Runs.CancelWithReason(ctx, item.accountID, item.runID, item.reason); cerr != nil && ctx.Err() == nil {
 				log.Printf("devbox reconciler cancel run %s: %v", item.runID, cerr)
 			}
@@ -728,7 +753,7 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 				continue
 			}
 			if now.Sub(inst.createdAt) >= ProvisionTimeout(inst.provider) {
-				if _, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "provision_failed", false, now); err != nil {
+				if _, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "provision_failed", false, 0, now); err != nil {
 					return nil, nil, err
 				}
 			}
@@ -738,17 +763,18 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 		// Verifying: readiness gate runs in Phase 1.5; enforce initial provisioning timeout (for boxes
 		// that have never reached ready) plus spend/hard caps so an unready box cannot burn money.
 		if inst.state == "verifying" {
+			budget := r.wipeBudget(r.Providers[inst.provider])
 			if accrued >= inst.spendCapUSD {
-				ended, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "spend_cap", true, now)
+				ended, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "spend_cap", true, budget, now)
 				if err != nil {
 					return nil, nil, err
 				}
 				runsToEnd = append(runsToEnd, ended...)
 				continue
 			}
-			teardownAt := inst.hardExpiresAt.Add(-r.wipeBudget(r.Providers[inst.provider]))
+			teardownAt := inst.hardExpiresAt.Add(-budget)
 			if !now.Before(teardownAt) {
-				ended, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "hard_lifetime", true, now)
+				ended, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "hard_lifetime", true, budget, now)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -756,7 +782,7 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 				continue
 			}
 			if inst.readyAt == nil && now.Sub(inst.createdAt) >= ProvisionTimeout(inst.provider) {
-				if _, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "provision_failed", false, now); err != nil {
+				if _, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "provision_failed", false, 0, now); err != nil {
 					return nil, nil, err
 				}
 			}
@@ -770,8 +796,9 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 		}
 
 		// Unconditional per-box spend cap & hard lifetime cap.
+		budget := r.wipeBudget(r.Providers[inst.provider])
 		if accrued >= inst.spendCapUSD {
-			ended, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "spend_cap", true, now)
+			ended, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "spend_cap", true, budget, now)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -779,9 +806,9 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 			continue
 		}
 		// The hard-cap teardown starts one wipe budget early, so the box is cancelled by the cap.
-		teardownAt := inst.hardExpiresAt.Add(-r.wipeBudget(r.Providers[inst.provider]))
+		teardownAt := inst.hardExpiresAt.Add(-budget)
 		if !now.Before(teardownAt) {
-			ended, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "hard_lifetime", true, now)
+			ended, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "hard_lifetime", true, budget, now)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -838,7 +865,7 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 		}
 
 		if !now.Before(idleSince.Add(idleTimeout)) {
-			if _, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "idle", false, now); err != nil {
+			if _, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "idle", false, 0, now); err != nil {
 				return nil, nil, err
 			}
 		} else if !now.Before(idleSince.Add(idleTimeout-drainLead)) && inst.state != "draining" {
@@ -869,7 +896,7 @@ func hostActivityTx(ctx context.Context, tx pgx.Tx, hostName string) (activeRuns
 	return 0, busyAgents > 0, nil
 }
 
-func startTeardownTx(ctx context.Context, tx pgx.Tx, id, hostName, reason string, endStartedRuns bool, now time.Time) ([]runToEnd, error) {
+func startTeardownTx(ctx context.Context, tx pgx.Tx, id, hostName, reason string, endStartedRuns bool, wipeBudget time.Duration, now time.Time) ([]runToEnd, error) {
 	if _, err := tx.Exec(ctx, `UPDATE hosts SET draining = true WHERE name = $1`, hostName); err != nil {
 		return nil, err
 	}
@@ -879,15 +906,19 @@ func startTeardownTx(ctx context.Context, tx pgx.Tx, id, hostName, reason string
 	}
 	var ended []runToEnd
 	if endStartedRuns {
-		rows, err := tx.Query(ctx, `SELECT id, account_id FROM workflow_runs
-			WHERE host = $1 AND status IN `+startedRunStatuses+` ORDER BY created_at`, hostName)
+		rows, err := tx.Query(ctx, `SELECT id, account_id, runtime FROM workflow_runs
+			WHERE host = $1
+			  AND (status IN `+startedRunStatuses+`
+			       OR (status = 'queued' AND (workspace_id <> '' OR launched_at IS NOT NULL OR resume_queued_at IS NOT NULL)))
+			ORDER BY created_at`, hostName)
 		if err != nil {
 			return nil, err
 		}
 		ended, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (runToEnd, error) {
 			var v runToEnd
 			v.reason = "devbox hit hard lifetime/spend cap"
-			return v, row.Scan(&v.runID, &v.accountID)
+			v.wipeBudget = wipeBudget
+			return v, row.Scan(&v.runID, &v.accountID, &v.runtime)
 		})
 		if err != nil {
 			return nil, err

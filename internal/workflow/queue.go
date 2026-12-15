@@ -66,6 +66,10 @@ type Limits struct {
 	// room (WORKFLOW_QUEUE_REPLACE_AFTER; 0 turns it off). Runs for host "auto" move whenever
 	// another such host has room and theirs has none. Server-wide: a host override does not change it.
 	ReplaceAfter time.Duration
+	// DevboxMinLifetime is the floor for how much remaining lifetime (hard_expires_at minus wipe
+	// budget) an ephemeral devbox must have before a run is placed or started on it (0 uses
+	// DefaultDevboxMinLifetime, 2 h).
+	DevboxMinLifetime time.Duration
 }
 
 type overrideFlags struct {
@@ -1113,6 +1117,18 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 		// waits, saying which provider is missing (host auto: until the queue places it elsewhere).
 		if r.StartRetryAt == nil {
 			reason, err := catalogReason(ctx, tx, host, runModelNeeds(r))
+			if err != nil {
+				return false, err
+			}
+			if reason != "" {
+				reasons[r.ID] = reason
+				continue
+			}
+		}
+		// Never start an unlaunched run on an ephemeral devbox whose remaining lifetime before
+		// teardown is shorter than the workflow's typical run duration.
+		if r.Status == Queued && r.ResumeQueuedAt == nil && r.WorkspaceID == "" && r.StartRetryAt == nil {
+			reason, err := e.devboxLifetimeReason(ctx, tx, host, r.Account, r.WorkflowID, e.Now())
 			if err != nil {
 				return false, err
 			}

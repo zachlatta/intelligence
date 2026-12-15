@@ -1526,6 +1526,17 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 				return
 			}
 		}
+		var devboxTeardownAt *time.Time
+		var devboxTeardownIn string
+		if run.Status == workflow.Waiting || run.Status == workflow.ParkedSignoff || askAhead != "" {
+			if devboxTeardownAt, err = readDevboxTeardown(ctx, v.pool, run.Host); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			if devboxTeardownAt != nil {
+				devboxTeardownIn = formatTeardownIn(devboxTeardownAt.Sub(cfg.Now()))
+			}
+		}
 		var followUpModels []followUpModelOption
 		if (run.Status == workflow.Succeeded || run.Status == workflow.Failed || run.Status == workflow.Canceled) && !run.WorkflowDeleted {
 			if followUpModels, err = readFollowUpModels(ctx, v.pool, run.Host); err != nil {
@@ -1548,6 +1559,7 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 		renderWorkflows(w, "run", map[string]any{"Version": cfg.Version, "Now": cfg.Now(), "Run": run, "Steps": stepViews(run, events, visits, cfg.Now()),
 			"Agents": agents, "Before": before, "Events": events, "Emails": emails, "VoiceMemos": voiceMemos, "StartedBySchedule": startedBy, "ArchiveStatus": archiveStatus, "ArchiveError": archiveError, "Dictation": dictationPath(cfg),
 			"PendingSecrets": pendingSecrets, "Secrets": secrets, "SecretsConfigured": cfg.SecretBox != nil, "AskAhead": askAhead, "AskAheadNote": askAheadNote,
+			"DevboxTeardownAt": devboxTeardownAt, "DevboxTeardownIn": devboxTeardownIn,
 			"Dependencies": dependencies, "Dependents": dependents, "AskPrefill": askPrefill, "FollowUpModels": followUpModels, "ModelOverride": modelOverride, "ActiveStandingInputs": activeStanding, "Embed": embedded(w, r)})
 	}
 }

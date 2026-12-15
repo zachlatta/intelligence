@@ -81,6 +81,7 @@
   .ask-card p { margin: 0; }
   .ask-who { font-size: 13px; color: var(--fg-2); overflow-wrap: anywhere; }
   .ask-q { font-size: 14px; line-height: 1.5; color: var(--fg); overflow-wrap: anywhere; }
+  .ask-deadline { font-size: 12.5px; color: var(--orange); font-weight: 500; }
   .ask-foot { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; justify-content: space-between; margin-top: auto; }
   .bulk-open { display: flex; flex-wrap: wrap; gap: .5rem; margin: 0 0 .75rem; }
   .bulk-panel { border: 1px solid var(--line-strong); border-radius: var(--radius-lg); background: var(--panel); box-shadow: var(--shadow); padding: .85rem 1rem; margin: 0 0 1rem; }
@@ -329,7 +330,7 @@
     <div class="bulk-row"><button type="button" class="btn sm" data-bulk-apply>Use for checked runs</button><button type="button" class="btn sm ghost" data-bulk-all>Check all</button><button type="button" class="btn sm ghost" data-bulk-none>Uncheck all</button></div></div>
   <ul class="bulk-list">{{range .Waiting}}{{if .Bulk}}
     <li class="bulk-item" data-bulk-run="{{.ID}}"{{if .Prefill}} data-prefilled{{end}}>
-      <label class="bulk-pick"><input type="checkbox" data-bulk-check{{if .Prefill}} checked{{end}}><span><b>{{.Title}}</b> <span class="meta">· {{.Workflow}} · waiting {{.Waited}}{{if .Prefill}} · prefilled{{end}}</span></span></label>
+      <label class="bulk-pick"><input type="checkbox" data-bulk-check{{if .Prefill}} checked{{end}}><span><b>{{.Title}}</b> <span class="meta">· {{.Workflow}} · waiting {{.Waited}}{{if .DevboxTeardownAt}} · devbox tears down {{at .DevboxTeardownAt "short"}}{{end}}{{if .Prefill}} · prefilled{{end}}</span></span></label>
       {{with .AskLine}}<p class="ask-line">“{{.}}”</p>{{end}}
       <textarea data-bulk-text rows="3" aria-label="Reply to {{.Title}}" placeholder="Reply to this run">{{.Prefill}}</textarea>
       <p class="bulk-result" data-bulk-result role="status"></p>
@@ -341,6 +342,7 @@
 <article class="ask-card">
   <p class="ask-who"><b>{{.Workflow}}</b> is asking you: “{{.Title}}”</p>
   {{with .Question}}<p class="ask-q">{{.}}</p>{{end}}
+  {{if .DevboxTeardownAt}}<p class="ask-deadline">On devbox <span class="mono">{{.Host}}</span> — tears down {{at .DevboxTeardownAt "short"}}{{with .DevboxTeardownIn}} ({{.}}){{end}}</p>{{end}}
   <div class="ask-foot"><span class="meta">{{with .StepOf}}{{.}} · {{end}}waiting {{.Waited}}</span><a class="btn sm primary" href="/workflow-runs/{{.ID}}#reply">Read the note and reply →</a></div>
 </article>{{end}}
 </div>{{end}}
@@ -560,7 +562,7 @@
 <div id="ask">{{if or (eq .Run.Status "waiting") (eq .Run.Status "parked_signoff") .AskAhead}}
 {{$cur := index .Run.Steps .Run.Step}}{{$human := and (not $.AskAhead) (or $cur.RequireHumanSignoff (eq .Run.Status "parked_signoff"))}}
 <section class="card note ask-card"><div class="card-head"><h2>The orchestrator is asking you</h2><span class="meta grow">{{if $.AskAhead}}ahead, for {{$.AskAhead}}: the run keeps going meanwhile, and waits there if it gets there first{{else}}at {{$cur.Title}}{{end}}</span></div>
-  <div class="card-body"><div class="md" id="note">{{if $.AskAhead}}{{markdown $.AskAheadNote}}{{else}}{{markdown .Run.Note}}{{end}}</div>
+  <div class="card-body">{{if $.DevboxTeardownAt}}<p class="banner note" id="devbox-teardown-deadline">Running on ephemeral devbox <span class="mono">{{.Run.Host}}</span> — tears down {{at $.DevboxTeardownAt "short"}}{{with $.DevboxTeardownIn}} ({{.}}){{end}}. Reply before then, or the run will be moved back to its home host when the box ends.</p>{{end}}<div class="md" id="note">{{if $.AskAhead}}{{markdown $.AskAheadNote}}{{else}}{{markdown .Run.Note}}{{end}}</div>
     {{if $.PendingSecrets}}
     <div class="secret-box" id="secret-box">
       <div class="secret-box-head">

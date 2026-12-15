@@ -370,7 +370,16 @@ server refuses to start with any other value.
   the budget or the hard cap runs out, the tick cancels the job, which records `crypto_erase_only`
   and cancels anyway (Delete also stops the Robot wipe). A hard-cap teardown starts one wipe
   budget before `hard_expires_at`, so the box is cancelled by its cap; the 15-minute
-  warning push counts down to that teardown, not to the cap. A restart loses the jobs;
+  warning push counts down to that teardown, not to the cap. When a hard-lifetime or spend-cap
+  teardown starts on a box with started V1 runs, the reconciler evacuates them instead of canceling
+  outright: it queues a `send_message` asking each run's orchestrator to push its work branch and
+  re-queues the run on its workflow's home host, preserving its step and worktree branch (the home
+  host fetches `origin/<branch>` when creating the worktree) with a `moved` event, falling back to
+  `CancelWithReason` only if evacuation fails within the wipe budget. Queue placement and admission
+  also refuse to re-home, auto-place or start an unlaunched run on any devbox whose remaining
+  lifetime (`hard_expires_at` minus wipe budget) is shorter than the workflow's p75 succeeded run
+  duration (2-hour floor), preferring newer boxes, and waiting asks on an active devbox display the
+  box's teardown time on the run page and in the Needs you tray. A restart loses the jobs;
   the next tick starts them again from the rows.
 - **Delete** posts `cancellation_date=now`, `reserve_location=false`; an unknown or already
   cancelled server counts as deleted. **ListActive** lists servers that are not cancelled; on the

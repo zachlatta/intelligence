@@ -535,6 +535,11 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 		a.Cwd = expandHome(a.Cwd, home)
 		workflowWorktree := a.Worktree && a.Agent != nil &&
 			a.Agent.Labels["intelligence.run"] != "" && a.Agent.Labels["intelligence.role"] == "orchestrator"
+		if workflowWorktree && a.Branch != "" && a.Base == "origin/"+a.Branch {
+			// Evacuated run resuming on its home host: fetch its pushed branch from origin; if it
+			// never reached origin, fall back to origin's default branch.
+			a.Base = refreshWorkflowBranch(ctx, a.Cwd, a.Branch)
+		}
 		workflowBase := workflowWorktree && a.Base == ""
 		if workflowBase {
 			a.Base = refreshWorkflowBase(ctx, a.Cwd)

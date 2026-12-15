@@ -1236,7 +1236,19 @@ func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (j
 	if r.Repo != "" {
 		attempt := worktreeAttemptFromBranch(r.Branch, r.ID)
 		slug := worktreeSlug(r.ID, r.Name, r.Title, attempt)
-		ws = hostclient.CreateWorkspaceArgs{Cwd: r.Repo, Worktree: true, Branch: r.Branch, WorktreeSlug: slug, Title: wsTitle, Agent: agent}
+		base := ""
+		if r.Branch != "" {
+			var rescheduled bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (
+				SELECT 1 FROM workflow_run_host_moves WHERE run_id = $1 AND kind = 'reschedule'
+			)`, r.ID).Scan(&rescheduled); err != nil {
+				return nil, err
+			}
+			if rescheduled {
+				base = "origin/" + r.Branch
+			}
+		}
+		ws = hostclient.CreateWorkspaceArgs{Cwd: r.Repo, Worktree: true, Branch: r.Branch, Base: base, WorktreeSlug: slug, Title: wsTitle, Agent: agent}
 	}
 	return json.Marshal(ws)
 }
@@ -1251,7 +1263,7 @@ func (e *Engine) startOrchestrator(ctx context.Context, tx pgx.Tx, r run, repo s
 		r.Title = taskName(r.Input)
 	}
 	wsTitle, branch := runNames(r.ID, r.Name, r.Title)
-	if repo != "" {
+	if repo != "" && r.Branch == "" {
 		r.Branch = branch
 	}
 	args, err := e.orchestratorStartArgs(ctx, tx, r)

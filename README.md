@@ -5346,10 +5346,20 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   machine per box. Boxes are named `<prefix>-YYYYMMDD-<6 hex>`;
   `DEVBOXES_NAME_PREFIX` sets the prefix (default `devbox`, for example `zrl-devbox`), and in a
   shared account (`DEVBOXES_SHARED_ACCOUNT=1`) the orphan sweep touches only servers named with it.
-  `deploy/devbox/README.md` has the details. To try a box without waiting for queue pressure,
-  click **Propose burst devbox** on `/hosts#devboxes` (or `POST /api/devbox/proposals`) and approve
-  the proposal there; the box provisions on the server
-  whether or not the page stays open.
+  `deploy/devbox/README.md` has the details. Placement never re-homes, auto-places or starts an
+  unlaunched run on a devbox whose remaining lifetime (`hard_expires_at` minus its provider's wipe
+  budget) is shorter than the workflow's typical run duration (the p75 of that workflow's succeeded
+  runs over the last 30 days, with a 2-hour floor), preferring newer boxes with more time left. When
+  a devbox hits its hard-lifetime or spend cap with started V1 runs, the reconciler does not cancel
+  them outright: it asks each run's orchestrator to push its work branch and re-queues the run on
+  its workflow's home host, keeping its step and worktree branch (fetching `origin/<branch>` when
+  the home host creates the worktree) with a `moved` event; it falls back to canceling only if
+  evacuation fails within the wipe budget. While a run on an active devbox is waiting on a human
+  reply, both the ask card on `/workflow-runs/{id}` and the Needs you tray on `/workflows` show the
+  devbox's teardown time so the deadline is visible. To try a box without waiting for queue
+  pressure, click **Propose burst devbox** on `/hosts#devboxes` (or `POST /api/devbox/proposals`)
+  and approve the proposal there; the box provisions on the server whether or not the page stays
+  open.
 
 ## License
 

@@ -118,3 +118,33 @@ func refreshWorkflowBase(ctx context.Context, cwd string) string {
 	}
 	return ""
 }
+
+// refreshWorkflowBranch fetches branch from origin into refs/remotes/origin/<branch> so an
+// evacuated run resuming on its home host starts its worktree from the work branch pushed off the
+// expiring devbox. Returns "origin/<branch>" on success, or "" if the branch is not on origin.
+func refreshWorkflowBranch(ctx context.Context, cwd, branch string) string {
+	branch = strings.TrimSpace(branch)
+	if branch == "" || branch == "HEAD" {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	git := func(args ...string) error {
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Dir = cwd
+		cmd.Env = append(cmd.Environ(), "GIT_TERMINAL_PROMPT=0")
+		cmd.WaitDelay = time.Second
+		_, err := cmd.Output()
+		return err
+	}
+	ref := "refs/heads/" + branch
+	if err := git("check-ref-format", ref); err != nil {
+		return ""
+	}
+	base := "origin/" + branch
+	trackingRef := "refs/remotes/" + base
+	if err := git("fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--refmap=", "origin", "+"+ref+":"+trackingRef); err == nil {
+		return base
+	}
+	return ""
+}

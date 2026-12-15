@@ -338,33 +338,33 @@ func TestHardLifetimeCapUnconditional(t *testing.T) {
 		t.Fatalf("want deleted/hard_lifetime with wipe; got state=%q reason=%q wipe=%q/%v", state, reason, wipeMethod, wipeAt)
 	}
 
-	// Active run was cleanly ended through workflow.Engine (status=canceled, pending_command cleared,
-	// cancel event recorded, cancel_agent command queued).
-	var runStatus, queueReason string
+	// Active V1 run was evacuated back to its home host (seed-host) rather than canceled:
+	// status=queued, pending_command cleared, moved event recorded, cancel_agent queued (no branch).
+	var runHost, runStatus, queueReason string
 	var pendingCmd *string
 	var finishedAt *time.Time
-	if err := f.d.Owner.QueryRow(ctx, `SELECT status, pending_command, queue_reason, finished_at FROM workflow_runs WHERE id = $1`, runID).
-		Scan(&runStatus, &pendingCmd, &queueReason, &finishedAt); err != nil {
+	if err := f.d.Owner.QueryRow(ctx, `SELECT host, status, pending_command, queue_reason, finished_at FROM workflow_runs WHERE id = $1`, runID).
+		Scan(&runHost, &runStatus, &pendingCmd, &queueReason, &finishedAt); err != nil {
 		t.Fatal(err)
 	}
-	if runStatus != "canceled" || pendingCmd != nil || queueReason != "" || finishedAt == nil {
-		t.Fatalf("want active run cleanly canceled via engine; got status=%q pendingCmd=%v queueReason=%q finishedAt=%v",
-			runStatus, pendingCmd, queueReason, finishedAt)
+	if runHost != "seed-host" || runStatus != workflow.Queued || pendingCmd != nil || queueReason != "" || finishedAt != nil {
+		t.Fatalf("want active run evacuated to seed-host as queued; got host=%q status=%q pendingCmd=%v queueReason=%q finishedAt=%v",
+			runHost, runStatus, pendingCmd, queueReason, finishedAt)
 	}
 	var eventKind, eventText string
 	if err := f.d.Owner.QueryRow(ctx, `SELECT kind, text FROM workflow_run_events WHERE run_id = $1 ORDER BY id DESC LIMIT 1`, runID).
 		Scan(&eventKind, &eventText); err != nil {
-		t.Fatalf("expected cancel event on workflow_run_events: %v", err)
+		t.Fatalf("expected moved event on workflow_run_events: %v", err)
 	}
-	if eventKind != "cancel" || !strings.Contains(eventText, "hard lifetime/spend cap") {
-		t.Fatalf("want cancel event with cap reason, got kind=%q text=%q", eventKind, eventText)
+	if eventKind != "moved" || !strings.Contains(eventText, "hard lifetime/spend cap") {
+		t.Fatalf("want moved event with cap reason, got kind=%q text=%q", eventKind, eventText)
 	}
 	var cancelCmds int
 	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM commands WHERE host = $1 AND kind = 'cancel_agent'`, inst.HostName).Scan(&cancelCmds); err != nil {
 		t.Fatal(err)
 	}
 	if cancelCmds != 1 {
-		t.Fatalf("want 1 cancel_agent command queued for orchestrator, got %d", cancelCmds)
+		t.Fatalf("want 1 cancel_agent command queued for orchestrator without branch, got %d", cancelCmds)
 	}
 
 	// A queued run that never started on this host must NOT be wrongly ended.
@@ -425,21 +425,21 @@ func TestPerBoxSpendCap(t *testing.T) {
 		t.Fatalf("accrued = %.2f, want 2.50", accrued)
 	}
 
-	// Started run ended cleanly through workflow.Engine; queued run stayed queued.
-	var runStatus string
+	// Started V1 run evacuated to its home host (seed-host); queued run stayed queued.
+	var runHost, runStatus string
 	var pendingCmd *string
-	if err := f.d.Owner.QueryRow(ctx, `SELECT status, pending_command FROM workflow_runs WHERE id = $1`, runID).Scan(&runStatus, &pendingCmd); err != nil {
+	if err := f.d.Owner.QueryRow(ctx, `SELECT host, status, pending_command FROM workflow_runs WHERE id = $1`, runID).Scan(&runHost, &runStatus, &pendingCmd); err != nil {
 		t.Fatal(err)
 	}
-	if runStatus != "canceled" || pendingCmd != nil {
-		t.Fatalf("want started run canceled with nil pending_command; got status=%q pendingCmd=%v", runStatus, pendingCmd)
+	if runHost != "seed-host" || runStatus != workflow.Queued || pendingCmd != nil {
+		t.Fatalf("want started run evacuated to seed-host as queued with nil pending_command; got host=%q status=%q pendingCmd=%v", runHost, runStatus, pendingCmd)
 	}
 	var events int
-	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind = 'cancel'`, runID).Scan(&events); err != nil {
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind = 'moved'`, runID).Scan(&events); err != nil {
 		t.Fatal(err)
 	}
 	if events != 1 {
-		t.Fatalf("want 1 cancel event for spend-cap run, got %d", events)
+		t.Fatalf("want 1 moved event for spend-cap run, got %d", events)
 	}
 	var queuedStatus string
 	if err := f.d.Owner.QueryRow(ctx, `SELECT status FROM workflow_runs WHERE id = $1`, queuedRunID).Scan(&queuedStatus); err != nil {
@@ -1256,5 +1256,278 @@ func TestDevboxBrokerLeasesFollowTheBox(t *testing.T) {
 	_ = f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM broker_lease_hosts WHERE host = $1`, inst.HostName).Scan(&hosts)
 	if live != 0 || reason != "teardown" || hosts != 0 {
 		t.Fatalf("after teardown: %d live leases (%q), %d lease hosts", live, reason, hosts)
+	}
+}
+
+func TestHardLifetimeEvacuatesStartedRunToHomeHost(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := context.Background()
+	now := t0
+	fp := devbox.NewFakeProvider("hetzner_auction")
+	fp.Now = func() time.Time { return now }
+
+	f.exec(`UPDATE workflow_versions SET definition = '{"trigger":"task","host":"seed-host"}' WHERE workflow_id = $1`, f.workflow)
+
+	rec := &devbox.Reconciler{
+		DB:        f.d.Owner,
+		Providers: map[string]devbox.Provider{"hetzner_auction": fp},
+		Runs:      workflow.NewEngine(f.d.Owner, func() time.Time { return now }),
+		Now:       func() time.Time { return now },
+	}
+
+	spec := devbox.Spec{
+		Provider:   "hetzner_auction",
+		ProductID:  "auc-64",
+		Location:   "fsn1",
+		CPUs:       6,
+		RAMGiB:     64,
+		DiskGB:     1024,
+		HourlyUSD:  0.18,
+		MonthlyUSD: 111.0,
+	}
+	inst, err := rec.Provision(ctx, f.accountID, "devbox-evac-1", spec, devbox.ProvisionOpts{})
+	if err != nil {
+		t.Fatalf("Provision: %v", err)
+	}
+	f.markReady(inst.HostName, now)
+
+	runID := f.insertRun(inst.HostName, "running", now)
+	f.exec(`UPDATE workflow_runs
+		SET step = 2, repo = '/w/app', project_selected = true, branch = 'wf-task-work-branch',
+		    workspace_id = 'ws-devbox-1', orchestrator_id = 'orch-evac-1', launched_at = $2
+		WHERE id = $1`, runID, now)
+
+	// Hard lifetime reached: teardown must evacuate the started V1 run back to its home host, not cancel it.
+	now = t0.Add(8 * time.Hour)
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var host, status, branch, wsID, orchID string
+	var step int
+	var finishedAt *time.Time
+	if err := f.d.Owner.QueryRow(ctx, `SELECT host, status, step, branch, workspace_id, orchestrator_id, finished_at
+		FROM workflow_runs WHERE id = $1`, runID).
+		Scan(&host, &status, &step, &branch, &wsID, &orchID, &finishedAt); err != nil {
+		t.Fatal(err)
+	}
+	if status != workflow.Queued || host != "seed-host" {
+		t.Fatalf("want run re-queued on home host seed-host; got status=%q host=%q", status, host)
+	}
+	if step != 2 || branch != "wf-task-work-branch" {
+		t.Fatalf("want step=2 and branch preserved; got step=%d branch=%q", step, branch)
+	}
+	if wsID != "" || orchID != "" || finishedAt != nil {
+		t.Fatalf("want devbox handles cleared and finished_at nil; got ws=%q orch=%q finished=%v", wsID, orchID, finishedAt)
+	}
+
+	var cancelEvents int
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind = 'cancel'`, runID).Scan(&cancelEvents); err != nil {
+		t.Fatal(err)
+	}
+	if cancelEvents != 0 {
+		t.Fatalf("want 0 cancel events, got %d", cancelEvents)
+	}
+
+	var eventKind, eventText string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT kind, text FROM workflow_run_events WHERE run_id = $1 ORDER BY id DESC LIMIT 1`, runID).
+		Scan(&eventKind, &eventText); err != nil {
+		t.Fatalf("expected moved event on workflow_run_events: %v", err)
+	}
+	if eventKind != "moved" || !strings.Contains(eventText, "hard lifetime/spend cap") {
+		t.Fatalf("want moved event explaining cap teardown, got kind=%q text=%q", eventKind, eventText)
+	}
+
+	var pushCmds int
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM commands WHERE host = $1 AND kind = 'send_message'`, inst.HostName).Scan(&pushCmds); err != nil {
+		t.Fatal(err)
+	}
+	if pushCmds != 1 {
+		t.Fatalf("want 1 send_message command asking orchestrator to push branch, got %d", pushCmds)
+	}
+}
+
+func TestPlacementRefusesShortRemainingLifetimeDevbox(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := context.Background()
+	now := t0
+
+	providersJSON := `[{"name":"claude","models":[{"id":"claude-sonnet-4-6"}]}]`
+	// Make seed-host online with /w/app, but at full memory so queued runs look for a burst devbox.
+	f.exec(`UPDATE hosts SET stream_id = gen_random_uuid(), connected = true, last_seen = $1,
+		projects = '[{"directory":"/w/app","name":"app","kind":"git"}]'::jsonb,
+		providers = $2::jsonb
+		WHERE name = 'seed-host'`, now, providersJSON)
+	f.exec(`INSERT INTO host_minutes (host, minute, samples, cpus, cpu_avg_pct, load1, mem_total, mem_available_min)
+		VALUES ('seed-host', $1, 1, 8, 95, 7.5, 68719476736, 1073741824)`, now.Add(-time.Minute))
+
+	f.exec(`UPDATE workflow_versions SET definition = $2 WHERE workflow_id = $1`, f.workflow,
+		`{"trigger":"task","host":"seed-host","project":{"mode":"fixed","directory":"/w/app"},"orchestrator":{"provider":"claude","model":"claude-sonnet-4-6"},"steps":[{"id":"do","title":"Do","prompt":"go"}]}`)
+
+	// Ready devbox with only 2h until hard_expires_at (1h40m left after 20m Robot wipe budget < 2h floor).
+	f.exec(`INSERT INTO hosts (name, stream_id, connected, last_seen, ephemeral, draining, projects, providers)
+		VALUES ('devbox-old-1', gen_random_uuid(), true, $1, true, false, '[{"directory":"/w/app","name":"app","kind":"git"}]'::jsonb, $2::jsonb)`, now, providersJSON)
+	f.exec(`INSERT INTO host_keys (host, account_id, key_hash, created_at)
+		VALUES ('devbox-old-1', $1, 'hash-old-1', $2)`, f.accountID, now)
+	f.exec(`INSERT INTO host_minutes (host, minute, samples, cpus, cpu_avg_pct, load1, mem_total, mem_available_min)
+		VALUES ('devbox-old-1', $1, 1, 8, 5, 0.2, 68719476736, 60000000000)`, now.Add(-time.Minute))
+	f.exec(`INSERT INTO devbox_instances (account_id, host_name, provider, state, hourly_usd, created_at, ready_at, hard_expires_at)
+		VALUES ($1, 'devbox-old-1', 'hetzner_auction', 'ready', 0.18, $2, $2, $3)`,
+		f.accountID, now.Add(-6*time.Hour), now.Add(2*time.Hour))
+
+	runID := f.insertRun("seed-host", workflow.Queued, now)
+	f.exec(`UPDATE workflow_runs SET repo = '/w/app', project_selected = true WHERE id = $1`, runID)
+
+	eng := workflow.NewEngine(f.d.Owner, func() time.Time { return now })
+	if err := eng.StartQueued(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var host string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT host FROM workflow_runs WHERE id = $1`, runID).Scan(&host); err != nil {
+		t.Fatal(err)
+	}
+	if host != "seed-host" {
+		t.Fatalf("run moved to %q despite insufficient remaining lifetime, want seed-host", host)
+	}
+
+	// Add a newer ready devbox with 8h left (7h40m after wipe budget > 2h floor): run should move there.
+	f.exec(`INSERT INTO hosts (name, stream_id, connected, last_seen, ephemeral, draining, projects, providers)
+		VALUES ('devbox-new-1', gen_random_uuid(), true, $1, true, false, '[{"directory":"/w/app","name":"app","kind":"git"}]'::jsonb, $2::jsonb)`, now, providersJSON)
+	f.exec(`INSERT INTO host_keys (host, account_id, key_hash, created_at)
+		VALUES ('devbox-new-1', $1, 'hash-new-1', $2)`, f.accountID, now)
+	f.exec(`INSERT INTO host_minutes (host, minute, samples, cpus, cpu_avg_pct, load1, mem_total, mem_available_min)
+		VALUES ('devbox-new-1', $1, 1, 8, 5, 0.2, 68719476736, 60000000000)`, now.Add(-time.Minute))
+	f.exec(`INSERT INTO devbox_instances (account_id, host_name, provider, state, hourly_usd, created_at, ready_at, hard_expires_at)
+		VALUES ($1, 'devbox-new-1', 'hetzner_auction', 'ready', 0.18, $2, $2, $3)`,
+		f.accountID, now, now.Add(8*time.Hour))
+
+	if err := eng.StartQueued(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.d.Owner.QueryRow(ctx, `SELECT host FROM workflow_runs WHERE id = $1`, runID).Scan(&host); err != nil {
+		t.Fatal(err)
+	}
+	if host != "devbox-new-1" {
+		t.Fatalf("run host = %q, want devbox-new-1", host)
+	}
+}
+
+func TestHardLifetimeCancelsOnlyWhenEvacuationFails(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := context.Background()
+	now := t0
+	fp := devbox.NewFakeProvider("hetzner_auction")
+	fp.Now = func() time.Time { return now }
+
+	// Archive the only non-ephemeral host so no home host is available for evacuation.
+	f.exec(`UPDATE hosts SET archived_at = $1 WHERE name = 'seed-host'`, now)
+
+	rec := &devbox.Reconciler{
+		DB:        f.d.Owner,
+		Providers: map[string]devbox.Provider{"hetzner_auction": fp},
+		Runs:      workflow.NewEngine(f.d.Owner, func() time.Time { return now }),
+		Now:       func() time.Time { return now },
+	}
+	spec := devbox.Spec{Provider: "hetzner_auction", ProductID: "auc-64", Location: "fsn1", CPUs: 6, RAMGiB: 64, DiskGB: 1024, HourlyUSD: 0.18, MonthlyUSD: 111.0}
+	inst, err := rec.Provision(ctx, f.accountID, "devbox-nohome-1", spec, devbox.ProvisionOpts{})
+	if err != nil {
+		t.Fatalf("Provision: %v", err)
+	}
+	f.markReady(inst.HostName, now)
+	runID := f.insertRun(inst.HostName, "running", now)
+	f.exec(`UPDATE workflow_runs SET orchestrator_id = 'orch-nohome-1' WHERE id = $1`, runID)
+
+	now = t0.Add(8 * time.Hour)
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var status string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT status FROM workflow_runs WHERE id = $1`, runID).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != workflow.Canceled {
+		t.Fatalf("status = %q, want canceled when evacuation fails", status)
+	}
+	var cancelEvents int
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind = 'cancel'`, runID).Scan(&cancelEvents); err != nil {
+		t.Fatal(err)
+	}
+	if cancelEvents != 1 {
+		t.Fatalf("want 1 cancel event on fallback, got %d", cancelEvents)
+	}
+}
+
+func TestPlacementUsesWorkflowP75AndPrefersNewerBox(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := context.Background()
+	now := t0
+
+	providersJSON := `[{"name":"claude","models":[{"id":"claude-sonnet-4-6"}]}]`
+	f.exec(`UPDATE hosts SET stream_id = gen_random_uuid(), connected = true, last_seen = $1,
+		projects = '[{"directory":"/w/app","name":"app","kind":"git"}]'::jsonb,
+		providers = $2::jsonb
+		WHERE name = 'seed-host'`, now, providersJSON)
+	f.exec(`INSERT INTO host_minutes (host, minute, samples, cpus, cpu_avg_pct, load1, mem_total, mem_available_min)
+		VALUES ('seed-host', $1, 1, 8, 95, 7.5, 68719476736, 1073741824)`, now.Add(-time.Minute))
+	f.exec(`UPDATE workflow_versions SET definition = $2 WHERE workflow_id = $1`, f.workflow,
+		`{"trigger":"task","host":"seed-host","project":{"mode":"fixed","directory":"/w/app"},"orchestrator":{"provider":"claude","model":"claude-sonnet-4-6"},"steps":[{"id":"do","title":"Do","prompt":"go"}]}`)
+
+	// Seed 4 succeeded runs with durations 2h, 3h, 4h, 4h -> p75 = 4h (above the 2h floor).
+	for _, dur := range []time.Duration{2 * time.Hour, 3 * time.Hour, 4 * time.Hour, 4 * time.Hour} {
+		end := now.Add(-24 * time.Hour)
+		start := end.Add(-dur)
+		f.exec(`INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, created_at, launched_at, finished_at, updated_at)
+			VALUES ($1, $2, 1, 'seed-host', 'Past', 'done', 'succeeded', $3, $3, $4, $4)`,
+			f.accountID, f.workflow, start, end)
+	}
+
+	addBox := func(name string, hardExpiresAt time.Time) {
+		f.exec(`INSERT INTO hosts (name, stream_id, connected, last_seen, ephemeral, draining, projects, providers)
+			VALUES ($1, gen_random_uuid(), true, $2, true, false, '[{"directory":"/w/app","name":"app","kind":"git"}]'::jsonb, $3::jsonb)`,
+			name, now, providersJSON)
+		f.exec(`INSERT INTO host_keys (host, account_id, key_hash, created_at) VALUES ($1, $2, 'hash-'||$1, $3)`, name, f.accountID, now)
+		f.exec(`INSERT INTO host_minutes (host, minute, samples, cpus, cpu_avg_pct, load1, mem_total, mem_available_min)
+			VALUES ($1, $2, 1, 8, 5, 0.2, 68719476736, 60000000000)`, name, now.Add(-time.Minute))
+		f.exec(`INSERT INTO devbox_instances (account_id, host_name, provider, state, hourly_usd, created_at, ready_at, hard_expires_at)
+			VALUES ($1, $2, 'hetzner_auction', 'ready', 0.18, $3, $3, $4)`, f.accountID, name, now.Add(-2*time.Hour), hardExpiresAt)
+	}
+
+	// Box with 3h30m before hard_expires_at (3h10m before teardown < 4h p75): must be refused.
+	addBox("devbox-a-short", now.Add(3*time.Hour+30*time.Minute))
+
+	runID := f.insertRun("seed-host", workflow.Queued, now)
+	f.exec(`UPDATE workflow_runs SET repo = '/w/app', project_selected = true WHERE id = $1`, runID)
+
+	eng := workflow.NewEngine(f.d.Owner, func() time.Time { return now })
+	if err := eng.StartQueued(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var host string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT host FROM workflow_runs WHERE id = $1`, runID).Scan(&host); err != nil {
+		t.Fatal(err)
+	}
+	if host != "seed-host" {
+		t.Fatalf("run moved to %q with 3h10m left despite 4h workflow p75, want seed-host", host)
+	}
+
+	// Add two boxes that both exceed the 4h p75: devbox-b-older (5h) and devbox-c-newer (8h).
+	// Placement must prefer the newer box (devbox-c-newer) despite alphabetical order.
+	addBox("devbox-b-older", now.Add(5*time.Hour))
+	addBox("devbox-c-newer", now.Add(8*time.Hour))
+
+	if err := eng.StartQueued(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.d.Owner.QueryRow(ctx, `SELECT host FROM workflow_runs WHERE id = $1`, runID).Scan(&host); err != nil {
+		t.Fatal(err)
+	}
+	if host != "devbox-c-newer" {
+		t.Fatalf("run host = %q, want newer box devbox-c-newer", host)
 	}
 }

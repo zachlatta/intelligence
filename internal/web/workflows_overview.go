@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"fmt"
+	"math"
 	"path"
 	"regexp"
 	"strings"
@@ -31,6 +32,10 @@ type waitingRun struct {
 	// OwnPage says why it is answered on its own page, not in the bulk reply panel: it waits on
 	// the human's sign-off or asks for secrets. "" when the bulk panel can send its reply.
 	OwnPage string
+	// DevboxTeardownAt is when the ephemeral devbox hosting this waiting run begins hard-cap
+	// teardown (hard_expires_at minus wipe budget), or nil if the run is not on an active devbox.
+	DevboxTeardownAt *time.Time
+	DevboxTeardownIn string
 }
 
 // Bulk says whether the bulk reply panel lists the run.
@@ -113,6 +118,18 @@ func readWaitingRuns(ctx context.Context, p *pgxpool.Pool, now time.Time) ([]wai
 	if _, err := pgx.ForEachRow(rows, []any{&id}, func() error { secrets[id] = true; return nil }); err != nil {
 		return nil, err
 	}
+	hosts := make([]string, 0, len(runs))
+	seenHosts := map[string]bool{}
+	for _, r := range runs {
+		if r.Host != "" && !seenHosts[r.Host] {
+			seenHosts[r.Host] = true
+			hosts = append(hosts, r.Host)
+		}
+	}
+	teardowns, err := readDevboxTeardowns(ctx, p, hosts)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]waitingRun, len(runs))
 	for i, r := range runs {
 		since, ok := asked[r.ID]
@@ -121,6 +138,11 @@ func readWaitingRuns(ctx context.Context, p *pgxpool.Pool, now time.Time) ([]wai
 		}
 		w := waitingRun{runRow: r, Waited: waitedFor(now.Sub(since)), Question: noteExcerpt(r.Note, 280),
 			AskLine: noteExcerpt(askFirstLine(r.Note), 200), Prefill: prefills[r.ID]}
+		if td, ok := teardowns[r.Host]; ok {
+			t := td
+			w.DevboxTeardownAt = &t
+			w.DevboxTeardownIn = formatTeardownIn(td.Sub(now))
+		}
 		switch {
 		case r.Status == workflow.ParkedSignoff || r.Step >= 0 && r.Step < len(r.Steps) && r.Steps[r.Step].RequireHumanSignoff:
 			w.OwnPage = "waits on your sign-off"
@@ -130,6 +152,61 @@ func readWaitingRuns(ctx context.Context, p *pgxpool.Pool, now time.Time) ([]wai
 		out[i] = w
 	}
 	return out, nil
+}
+
+// readDevboxTeardowns returns each active devbox's teardown start time (hard_expires_at minus its
+// provider's wipe budget) for the given host names, readable via the account's read-only role.
+func readDevboxTeardowns(ctx context.Context, p *pgxpool.Pool, hosts []string) (map[string]time.Time, error) {
+	out := map[string]time.Time{}
+	if len(hosts) == 0 {
+		return out, nil
+	}
+	rows, err := p.Query(ctx, `SELECT host_name, provider, hard_expires_at
+		FROM devbox_instances
+		WHERE host_name = ANY($1::text[]) AND state NOT IN ('deleted', 'failed')`, hosts)
+	if err != nil {
+		return nil, err
+	}
+	var host, provider string
+	var hardExpiresAt time.Time
+	_, err = pgx.ForEachRow(rows, []any{&host, &provider, &hardExpiresAt}, func() error {
+		td := workflow.DevboxTeardownAt(provider, hardExpiresAt)
+		if prev, ok := out[host]; !ok || td.After(prev) {
+			out[host] = td
+		}
+		return nil
+	})
+	return out, err
+}
+
+func readDevboxTeardown(ctx context.Context, p *pgxpool.Pool, host string) (*time.Time, error) {
+	if host == "" {
+		return nil, nil
+	}
+	m, err := readDevboxTeardowns(ctx, p, []string{host})
+	if err != nil {
+		return nil, err
+	}
+	td, ok := m[host]
+	if !ok {
+		return nil, nil
+	}
+	return &td, nil
+}
+
+func formatTeardownIn(rem time.Duration) string {
+	if rem <= 0 {
+		return "imminent"
+	}
+	mins := max(int(math.Ceil(rem.Minutes())), 1)
+	if mins < 60 {
+		return fmt.Sprintf("in %dm", mins)
+	}
+	h, m := mins/60, mins%60
+	if m == 0 {
+		return fmt.Sprintf("in %dh", h)
+	}
+	return fmt.Sprintf("in %dh %dm", h, m)
 }
 
 // readActiveRuns caps In progress at activeRunsLimit runs, newest first, so a backlog cannot make

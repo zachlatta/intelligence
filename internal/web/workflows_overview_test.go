@@ -162,3 +162,64 @@ func TestWaitedFor(t *testing.T) {
 		}
 	}
 }
+
+func TestWaitingRunOnDevboxShowsTeardownDeadline(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	now := time.Date(2026, 12, 14, 20, 34, 0, 0, time.UTC)
+	h := newServer(t, d, d.Owner, "v", func(c *Config) {
+		c.QueueInterval = time.Hour
+		c.Now = func() time.Time { return now }
+	})
+	sendReport(t, h, wfReport())
+	wf := createWorkflow(t, h, workflow.Starting)
+
+	var accountID int64
+	if err := d.Owner.QueryRow(t.Context(), `SELECT account_id FROM host_keys WHERE host = 'host-1'`).Scan(&accountID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Register an active burst devbox with hard_expires_at = now + 2h (20m Robot wipe budget -> tears down in 1h 40m).
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO hosts (name, last_seen, ephemeral) VALUES ('devbox-ask-1', $1, true)`, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO devbox_instances (account_id, host_name, provider, state, hourly_usd, created_at, ready_at, hard_expires_at)
+		VALUES ($1, 'devbox-ask-1', 'hetzner_auction', 'ready', 0.18, $2, $2, $3)`,
+		accountID, now.Add(-6*time.Hour), now.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	runID := startRun(t, h, wf, "Check burst reply deadline")
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET host = 'devbox-ask-1', status = 'waiting', step = 1, note = 'Ready for your call?' WHERE id = $1`, runID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Needs-you tray on /workflows shows the devbox teardown deadline.
+	rec := get(t, h, "/workflows", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /workflows = %d %s", rec.Code, rec.Body)
+	}
+	page := rec.Body.String()
+	_, after, found := strings.Cut(page, `id="waiting-runs"`)
+	if !found {
+		t.Fatal("missing waiting-runs section")
+	}
+	needs, _, _ := strings.Cut(after, "</section>")
+	for _, want := range []string{"devbox-ask-1", "tears down", "in 1h 40m"} {
+		if !strings.Contains(needs, want) {
+			t.Errorf("Needs you tray lacks %q:\n%s", want, needs)
+		}
+	}
+
+	// 2. Run detail page ask card shows the devbox teardown deadline.
+	rec = get(t, h, "/workflow-runs/"+runID, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /workflow-runs/%s = %d %s", runID, rec.Code, rec.Body)
+	}
+	runPage := rec.Body.String()
+	for _, want := range []string{`id="devbox-teardown-deadline"`, "devbox-ask-1", "tears down", "in 1h 40m"} {
+		if !strings.Contains(runPage, want) {
+			t.Errorf("run ask page lacks %q", want)
+		}
+	}
+}
