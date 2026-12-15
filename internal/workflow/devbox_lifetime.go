@@ -38,19 +38,11 @@ func DevboxTeardownAt(provider string, hardExpiresAt time.Time) time.Time {
 	return hardExpiresAt.Add(-DevboxWipeBudget(provider))
 }
 
-func (e *Engine) devboxMinLifetime() time.Duration {
-	if e.Limits.DevboxMinLifetime > 0 {
-		return e.Limits.DevboxMinLifetime
-	}
-	return DefaultDevboxMinLifetime
-}
-
 // workflowTypicalDuration returns the required remaining devbox lifetime for workflowID: the p75
-// duration of that workflow's succeeded runs over the last 30 days, floored at minLife.
-func workflowTypicalDuration(ctx context.Context, tx pgx.Tx, account int64, workflowID string, now time.Time, minLife time.Duration) (time.Duration, error) {
-	if minLife <= 0 {
-		minLife = DefaultDevboxMinLifetime
-	}
+// duration of that workflow's succeeded runs over the last 30 days, floored at
+// DefaultDevboxMinLifetime.
+func workflowTypicalDuration(ctx context.Context, tx pgx.Tx, account int64, workflowID string, now time.Time) (time.Duration, error) {
+	const minLife = DefaultDevboxMinLifetime
 	if workflowID == "" {
 		return minLife, nil
 	}
@@ -108,7 +100,7 @@ func (e *Engine) devboxLifetimeReason(ctx context.Context, tx pgx.Tx, host strin
 	if err != nil {
 		return "", err
 	}
-	required, err := workflowTypicalDuration(ctx, tx, account, workflowID, now, e.devboxMinLifetime())
+	required, err := workflowTypicalDuration(ctx, tx, account, workflowID, now)
 	if err != nil {
 		return "", err
 	}
@@ -152,7 +144,7 @@ func (e *Engine) filterDevboxLifetime(ctx context.Context, tx pgx.Tx, hosts []st
 	if len(boxes) == 0 {
 		return hosts, nil
 	}
-	required, err := workflowTypicalDuration(ctx, tx, account, workflowID, now, e.devboxMinLifetime())
+	required, err := workflowTypicalDuration(ctx, tx, account, workflowID, now)
 	if err != nil {
 		return nil, err
 	}

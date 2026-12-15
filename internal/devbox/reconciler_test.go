@@ -1785,3 +1785,15 @@ func TestPlacementUsesWorkflowP75AndPrefersNewerBox(t *testing.T) {
 		t.Fatalf("run host = %q, want newer box devbox-c-newer", host)
 	}
 }
+
+// The workflow package mirrors the reconciler's wipe budgets (it cannot import devbox) to place
+// runs and show teardown deadlines; they must not drift from the budgets teardown actually uses.
+func TestWorkflowWipeBudgetMirrorsReconciler(t *testing.T) {
+	t.Parallel()
+	if got, want := workflow.DevboxWipeBudget(devbox.ProviderHetznerAuction), (&devbox.RobotProvider{}).WipeBudget(); got != want {
+		t.Errorf("workflow.DevboxWipeBudget(%q) = %v, want the Robot provider's %v", devbox.ProviderHetznerAuction, got, want)
+	}
+	if got, want := workflow.DevboxWipeBudget("hetzner_cloud"), devbox.DefaultWipeTimeout; got != want {
+		t.Errorf("workflow.DevboxWipeBudget(hetzner_cloud) = %v, want devbox.DefaultWipeTimeout %v", got, want)
+	}
+}

@@ -151,7 +151,9 @@ func refreshWorkflowBranch(ctx context.Context, cwd, branch string) string {
 }
 
 // pushWorktreeBranch saves any uncommitted changes in dir and pushes HEAD to refs/heads/<branch>
-// on origin before an expiring devbox is wiped.
+// on origin before an expiring devbox is wiped. The WIP commit runs the worktree's commit hooks
+// (the repository is public, and its private-string check is one): a refusal stops the push, and
+// the run is canceled instead.
 func pushWorktreeBranch(ctx context.Context, dir, branch string) error {
 	branch = strings.TrimSpace(branch)
 	if branch == "" || branch == "HEAD" {
@@ -185,7 +187,7 @@ func pushWorktreeBranch(ctx context.Context, dir, branch string) error {
 		if out, err := git("add", "-A"); err != nil {
 			return fmt.Errorf("git add: %v (%s)", err, strings.TrimSpace(string(out)))
 		}
-		if out, err := git("-c", "user.name=Intelligence", "-c", "user.email=intelligence@local", "commit", "--no-verify", "-m", "wip: save work before devbox teardown"); err != nil {
+		if out, err := git("-c", "user.name=Intelligence", "-c", "user.email=intelligence@local", "commit", "-m", "wip: save work before devbox teardown"); err != nil {
 			return fmt.Errorf("git commit: %v (%s)", err, strings.TrimSpace(string(out)))
 		}
 	}

@@ -106,6 +106,35 @@ func TestDevboxPushBranch(t *testing.T) {
 		}
 	})
 
+	t.Run("failing_commit_hook_blocks_push", func(t *testing.T) {
+		t.Parallel()
+		// The repository is public: the WIP commit must run the worktree's commit hooks (the
+		// private-string check), and a hook refusal must stop the push.
+		originDir, mainDir, wtDir := setupPushRepo(t)
+		hooks := filepath.Join(filepath.Dir(mainDir), "hooks")
+		if err := os.MkdirAll(hooks, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(hooks, "pre-commit"), []byte("#!/bin/sh\necho refused by hook >&2\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("git", "-C", mainDir, "config", "core.hooksPath", hooks).CombinedOutput(); err != nil {
+			t.Fatalf("set hooksPath: %v\n%s", err, out)
+		}
+		if err := os.WriteFile(filepath.Join(wtDir, "work.txt"), []byte("private\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		args, _ := json.Marshal(DevboxPushBranchArgs{RunID: "run-4", WorkspaceID: "ws-wt", Branch: "wf-work-branch"})
+		w := &Watcher{workspaces: map[string]paseo.Workspace{"ws-wt": {ID: "ws-wt", Directory: wtDir}}}
+		_, err := w.Execute(ctx, Command{ID: "c4", Kind: DevboxPushBranchKind, Args: args})
+		if err == nil || !strings.Contains(err.Error(), "refused by hook") {
+			t.Fatalf("err = %v, want the commit hook's refusal", err)
+		}
+		if out, err := exec.Command("git", "-C", originDir, "show-ref", "--verify", "refs/heads/wf-work-branch").CombinedOutput(); err == nil {
+			t.Fatalf("origin unexpectedly has wf-work-branch: %s", out)
+		}
+	})
+
 	t.Run("normal_path_commits_wip_and_pushes_branch", func(t *testing.T) {
 		t.Parallel()
 		originDir, _, wtDir := setupPushRepo(t)
