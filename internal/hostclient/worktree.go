@@ -170,6 +170,13 @@ func pushWorktreeBranch(ctx context.Context, dir, branch string) error {
 	if out, err := git("check-ref-format", ref); err != nil {
 		return fmt.Errorf("invalid branch %q: %v (%s)", branch, err, strings.TrimSpace(string(out)))
 	}
+	headOut, err := git("rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		return fmt.Errorf("git rev-parse HEAD: %v (%s)", err, strings.TrimSpace(string(headOut)))
+	}
+	if cur := strings.TrimSpace(string(headOut)); cur != branch {
+		return fmt.Errorf("worktree %s is on branch %q, want %q", dir, cur, branch)
+	}
 	statusOut, err := git("status", "--porcelain")
 	if err != nil {
 		return fmt.Errorf("git status: %v (%s)", err, strings.TrimSpace(string(statusOut)))

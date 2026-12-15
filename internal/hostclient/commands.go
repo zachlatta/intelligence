@@ -480,17 +480,20 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 		return w.devboxSyncSSH(a)
 	}
 	if a, ok := parsed.(DevboxPushBranchArgs); ok {
-		home, _ := os.UserHomeDir()
-		dir := expandHome(a.Directory, home)
+		var dir string
 		if a.WorkspaceID != "" {
 			w.mu.Lock()
-			if wsDir := w.workspaces[a.WorkspaceID].Directory; wsDir != "" {
-				dir = wsDir
-			}
+			dir = w.workspaces[a.WorkspaceID].Directory
 			w.mu.Unlock()
+			if dir == "" {
+				return CommandResult{}, fmt.Errorf("no workspace %s on this host", a.WorkspaceID)
+			}
+		} else {
+			home, _ := os.UserHomeDir()
+			dir = expandHome(a.Directory, home)
 		}
 		if dir == "" {
-			return CommandResult{}, fmt.Errorf("no workspace %s on this host", a.WorkspaceID)
+			return CommandResult{}, errors.New("devbox_push_branch: empty worktree directory")
 		}
 		return CommandResult{WorkspaceID: a.WorkspaceID}, pushWorktreeBranch(ctx, dir, a.Branch)
 	}
