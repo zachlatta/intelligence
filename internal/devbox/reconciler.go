@@ -19,6 +19,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/subbroker"
 	"github.com/zachlatta/intelligence/internal/webpush"
 )
@@ -557,9 +559,15 @@ type pushItem struct {
 type runToEnd struct {
 	accountID  int64
 	runID      string
-	runtime    string
 	reason     string
+	evacuate   bool
 	wipeBudget time.Duration
+}
+
+type teardownStart struct {
+	id       string
+	hostName string
+	reason   string
 }
 
 type teardownRow struct {
@@ -586,6 +594,7 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 	now := r.now()
 	var pushes []pushItem
 	var runsToEnd []runToEnd
+	var boxesToTeardown []teardownStart
 	var locked bool
 
 	err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
@@ -594,12 +603,14 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 		}
 		var phasePushes []pushItem
 		var phaseRuns []runToEnd
+		var phaseTeardowns []teardownStart
 		var err error
-		if phasePushes, phaseRuns, err = r.reconcileStateTx(ctx, tx, now); err != nil {
+		if phasePushes, phaseRuns, phaseTeardowns, err = r.reconcileStateTx(ctx, tx, now); err != nil {
 			return err
 		}
 		pushes = append(pushes, phasePushes...)
 		runsToEnd = append(runsToEnd, phaseRuns...)
+		boxesToTeardown = append(boxesToTeardown, phaseTeardowns...)
 
 		budgetPushes, err := r.checkMonthlyBudgetAlertsTx(ctx, tx, now)
 		if err != nil {
@@ -615,12 +626,12 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 		return nil
 	}
 
-	// Evacuate started V1 runs on cap-terminated devboxes back to their home host (falling back
-	// to CancelWithReason only if evacuation fails within the wipe budget).
+	// Evacuate started V1 runs whose branch push succeeded (or that have no branch) back to their
+	// home host; cancel runs whose push failed/timed out or when evacuation fails.
 	if r.Runs != nil {
 		evac, hasEvac := r.Runs.(RunEvacuator)
 		for _, item := range runsToEnd {
-			if hasEvac && (item.runtime == "" || item.runtime == "paseo") {
+			if item.evacuate && hasEvac {
 				budget := item.wipeBudget
 				if budget <= 0 {
 					budget = DefaultWipeTimeout
@@ -638,6 +649,25 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 			if cerr := r.Runs.CancelWithReason(ctx, item.accountID, item.runID, item.reason); cerr != nil && ctx.Err() == nil {
 				log.Printf("devbox reconciler cancel run %s: %v", item.runID, cerr)
 			}
+		}
+	}
+
+	// Start teardown (revoke broker leases + enter wiping) for boxes whose runs have finished
+	// evacuating or canceling.
+	if len(boxesToTeardown) > 0 {
+		if err := pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
+			var tdLocked bool
+			if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, LockKey).Scan(&tdLocked); err != nil || !tdLocked {
+				return err
+			}
+			for _, b := range boxesToTeardown {
+				if err := startTeardownTx(ctx, tx, b.id, b.hostName, b.reason, now); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
 		}
 	}
 
@@ -663,14 +693,15 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 	return nil
 }
 
-func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.Time) ([]pushItem, []runToEnd, error) {
+func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.Time) ([]pushItem, []runToEnd, []teardownStart, error) {
 	var pushes []pushItem
 	var runsToEnd []runToEnd
+	var boxesToTeardown []teardownStart
 
 	// Expire stale pending proposals.
 	if _, err := tx.Exec(ctx, `UPDATE devbox_proposals SET status = 'expired'
 		WHERE status = 'pending' AND expires_at <= $1`, now); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	// Load all non-terminal instances.
@@ -681,7 +712,7 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 		WHERE state NOT IN ('deleted', 'failed')
 		ORDER BY created_at`)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	type instRow struct {
 		id                 string
@@ -709,14 +740,14 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 		return v, err
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	for _, inst := range instances {
 		// Accrue hourly cost.
 		accrued := AccruedCost(inst.createdAt, now, inst.hourlyUSD, inst.monthlyUSD)
 		if _, err := tx.Exec(ctx, `UPDATE devbox_instances SET accrued_usd = $2 WHERE id = $1`, inst.id, accrued); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 
 		// Already tearing down: handled by Phase 2.
@@ -733,7 +764,7 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 				SELECT 1 FROM hosts
 				WHERE name = $1 AND stream_id IS NOT NULL AND connected AND last_seen > $2
 			)`, inst.hostName, now.Add(-time.Minute)).Scan(&connected); err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			if connected {
 				nextStep := StepVerify
@@ -743,18 +774,18 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 				if _, err := tx.Exec(ctx, `UPDATE devbox_instances
 					SET state = 'verifying', step = $2, step_at = $3
 					WHERE id = $1`, inst.id, nextStep, now); err != nil {
-					return nil, nil, err
+					return nil, nil, nil, err
 				}
 				// Enable broker credential leasing immediately so the box receives provider tokens
 				// and RAM-backed git credentials before readiness checks run.
 				if err := subbroker.EnableDevboxTx(ctx, tx, inst.accountID, inst.hostName, now); err != nil {
-					return nil, nil, err
+					return nil, nil, nil, err
 				}
 				continue
 			}
 			if now.Sub(inst.createdAt) >= ProvisionTimeout(inst.provider) {
-				if _, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "provision_failed", false, 0, now); err != nil {
-					return nil, nil, err
+				if err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "provision_failed", now); err != nil {
+					return nil, nil, nil, err
 				}
 			}
 			continue
@@ -765,25 +796,31 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 		if inst.state == "verifying" {
 			budget := r.wipeBudget(r.Providers[inst.provider])
 			if accrued >= inst.spendCapUSD {
-				ended, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "spend_cap", true, budget, now)
+				ended, td, err := r.handleCapTeardownTx(ctx, tx, inst.id, inst.hostName, "spend_cap", inst.hardExpiresAt, budget, now)
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, nil, err
 				}
 				runsToEnd = append(runsToEnd, ended...)
+				if td != nil {
+					boxesToTeardown = append(boxesToTeardown, *td)
+				}
 				continue
 			}
 			teardownAt := inst.hardExpiresAt.Add(-budget)
 			if !now.Before(teardownAt) {
-				ended, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "hard_lifetime", true, budget, now)
+				ended, td, err := r.handleCapTeardownTx(ctx, tx, inst.id, inst.hostName, "hard_lifetime", inst.hardExpiresAt, budget, now)
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, nil, err
 				}
 				runsToEnd = append(runsToEnd, ended...)
+				if td != nil {
+					boxesToTeardown = append(boxesToTeardown, *td)
+				}
 				continue
 			}
 			if inst.readyAt == nil && now.Sub(inst.createdAt) >= ProvisionTimeout(inst.provider) {
-				if _, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "provision_failed", false, 0, now); err != nil {
-					return nil, nil, err
+				if err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "provision_failed", now); err != nil {
+					return nil, nil, nil, err
 				}
 			}
 			continue
@@ -792,27 +829,33 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 		// Active check for ready/draining instances.
 		activeRuns, hasActivity, err := hostActivityTx(ctx, tx, inst.hostName)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 
 		// Unconditional per-box spend cap & hard lifetime cap.
 		budget := r.wipeBudget(r.Providers[inst.provider])
 		if accrued >= inst.spendCapUSD {
-			ended, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "spend_cap", true, budget, now)
+			ended, td, err := r.handleCapTeardownTx(ctx, tx, inst.id, inst.hostName, "spend_cap", inst.hardExpiresAt, budget, now)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			runsToEnd = append(runsToEnd, ended...)
+			if td != nil {
+				boxesToTeardown = append(boxesToTeardown, *td)
+			}
 			continue
 		}
 		// The hard-cap teardown starts one wipe budget early, so the box is cancelled by the cap.
 		teardownAt := inst.hardExpiresAt.Add(-budget)
 		if !now.Before(teardownAt) {
-			ended, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "hard_lifetime", true, budget, now)
+			ended, td, err := r.handleCapTeardownTx(ctx, tx, inst.id, inst.hostName, "hard_lifetime", inst.hardExpiresAt, budget, now)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			runsToEnd = append(runsToEnd, ended...)
+			if td != nil {
+				boxesToTeardown = append(boxesToTeardown, *td)
+			}
 			continue
 		}
 
@@ -820,7 +863,7 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 		// one wipe budget earlier) when work is still active.
 		if inst.hardCapWarnedAt == nil && hasActivity && !now.Before(teardownAt.Add(-DefaultHardCapWarnLead)) {
 			if _, err := tx.Exec(ctx, `UPDATE devbox_instances SET hard_cap_warned_at = $2 WHERE id = $1`, inst.id, now); err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			rem := teardownAt.Sub(now)
 			remMin := max(int(math.Ceil(rem.Minutes())), 1)
@@ -838,10 +881,10 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 		// Idle timer enforcement.
 		if hasActivity {
 			if _, err := tx.Exec(ctx, `UPDATE devbox_instances SET last_active_at = $2, idle_since = NULL, state = 'ready' WHERE id = $1`, inst.id, now); err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			if _, err := tx.Exec(ctx, `UPDATE hosts SET draining = false WHERE name = $1`, inst.hostName); err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			continue
 		}
@@ -851,7 +894,7 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 			idleSince = *inst.idleSince
 		} else {
 			if _, err := tx.Exec(ctx, `UPDATE devbox_instances SET idle_since = $2 WHERE id = $1`, inst.id, now); err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 		}
 
@@ -865,19 +908,19 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 		}
 
 		if !now.Before(idleSince.Add(idleTimeout)) {
-			if _, err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "idle", false, 0, now); err != nil {
-				return nil, nil, err
+			if err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "idle", now); err != nil {
+				return nil, nil, nil, err
 			}
 		} else if !now.Before(idleSince.Add(idleTimeout-drainLead)) && inst.state != "draining" {
 			if _, err := tx.Exec(ctx, `UPDATE devbox_instances SET state = 'draining' WHERE id = $1`, inst.id); err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			if _, err := tx.Exec(ctx, `UPDATE hosts SET draining = true WHERE name = $1`, inst.hostName); err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 		}
 	}
-	return pushes, runsToEnd, nil
+	return pushes, runsToEnd, boxesToTeardown, nil
 }
 
 func hostActivityTx(ctx context.Context, tx pgx.Tx, hostName string) (activeRuns int, active bool, err error) {
@@ -896,40 +939,208 @@ func hostActivityTx(ctx context.Context, tx pgx.Tx, hostName string) (activeRuns
 	return 0, busyAgents > 0, nil
 }
 
-func startTeardownTx(ctx context.Context, tx pgx.Tx, id, hostName, reason string, endStartedRuns bool, wipeBudget time.Duration, now time.Time) ([]runToEnd, error) {
+// handleCapTeardownTx handles a hard-lifetime or spend-cap teardown for a devbox. For started V1
+// runs that have a worktree branch, it holds broker lease revocation and disk wiping while a
+// devbox_push_branch command pushes each branch to origin, bounded by the wipe budget. Once every
+// branch push succeeds (or fails/times out), it returns the runs to evacuate or cancel and signals
+// that teardown (lease revocation + wiping) may proceed.
+func (r *Reconciler) handleCapTeardownTx(ctx context.Context, tx pgx.Tx, id, hostName, reason string, hardExpiresAt time.Time, budget time.Duration, now time.Time) ([]runToEnd, *teardownStart, error) {
 	if _, err := tx.Exec(ctx, `UPDATE hosts SET draining = true WHERE name = $1`, hostName); err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	type startedRun struct {
+		id          string
+		accountID   int64
+		runtime     string
+		branch      string
+		workspaceID string
+		repo        string
+	}
+	rows, err := tx.Query(ctx, `SELECT id::text, account_id, runtime, branch, workspace_id, repo FROM workflow_runs
+		WHERE host = $1
+		  AND (status IN `+startedRunStatuses+`
+		       OR (status = 'queued' AND (workspace_id <> '' OR launched_at IS NOT NULL OR resume_queued_at IS NOT NULL)))
+		ORDER BY created_at`, hostName)
+	if err != nil {
+		return nil, nil, err
+	}
+	started, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (startedRun, error) {
+		var v startedRun
+		return v, row.Scan(&v.id, &v.accountID, &v.runtime, &v.branch, &v.workspaceID, &v.repo)
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(started) == 0 {
+		if err := startTeardownTx(ctx, tx, id, hostName, reason, now); err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, nil
+	}
+
+	_, hasEvac := r.Runs.(RunEvacuator)
+	if !hasEvac {
+		ended := make([]runToEnd, 0, len(started))
+		for _, sr := range started {
+			ended = append(ended, runToEnd{
+				accountID:  sr.accountID,
+				runID:      sr.id,
+				reason:     "devbox hit hard lifetime/spend cap",
+				evacuate:   false,
+				wipeBudget: budget,
+			})
+		}
+		return ended, &teardownStart{id: id, hostName: hostName, reason: reason}, nil
+	}
+
+	// Keep the box in 'draining' while branch pushes are in flight; broker leases stay active and
+	// disk wiping does not start until evacuation finishes or the wipe budget runs out.
+	if _, err := tx.Exec(ctx, `UPDATE devbox_instances
+		SET state = 'draining',
+		    delete_reason = CASE WHEN delete_reason = '' THEN $2 ELSE delete_reason END
+		WHERE id = $1 AND state NOT IN ('wiping', 'deleting', 'deleted', 'failed')`, id, reason); err != nil {
+		return nil, nil, err
+	}
+
+	// Bound evacuation by the wipe budget and never past hard_expires_at.
+	evacDeadline := hardExpiresAt
+	if reason == "spend_cap" && budget > 0 {
+		var firstPushAt *time.Time
+		if err := tx.QueryRow(ctx, `SELECT min(created_at) FROM commands
+			WHERE host = $1 AND kind = $2`, hostName, hostclient.DevboxPushBranchKind).Scan(&firstPushAt); err != nil {
+			return nil, nil, err
+		}
+		start := now
+		if firstPushAt != nil {
+			start = *firstPushAt
+		}
+		if d := start.Add(budget); d.Before(evacDeadline) {
+			evacDeadline = d
+		}
+	}
+
+	var ended []runToEnd
+	pendingPushes := 0
+	for _, sr := range started {
+		if sr.runtime != "" && sr.runtime != "paseo" {
+			ended = append(ended, runToEnd{
+				accountID:  sr.accountID,
+				runID:      sr.id,
+				reason:     "devbox hit hard lifetime/spend cap",
+				evacuate:   false,
+				wipeBudget: budget,
+			})
+			continue
+		}
+		// No worktree branch to push: evacuate directly to the home host.
+		if sr.branch == "" || (sr.workspaceID == "" && sr.repo == "") {
+			ended = append(ended, runToEnd{
+				accountID:  sr.accountID,
+				runID:      sr.id,
+				reason:     "devbox hit hard lifetime/spend cap",
+				evacuate:   true,
+				wipeBudget: budget,
+			})
+			continue
+		}
+
+		var cmdID, cmdStatus, cmdErr string
+		err := tx.QueryRow(ctx, `SELECT id::text, status, error FROM commands
+			WHERE host = $1 AND kind = $2 AND args->>'runId' = $3
+			ORDER BY created_at DESC LIMIT 1`,
+			hostName, hostclient.DevboxPushBranchKind, sr.id).Scan(&cmdID, &cmdStatus, &cmdErr)
+		if errors.Is(err, pgx.ErrNoRows) {
+			if !now.Before(evacDeadline) {
+				ended = append(ended, runToEnd{
+					accountID:  sr.accountID,
+					runID:      sr.id,
+					reason:     "devbox hit hard lifetime/spend cap: evacuation timed out within wipe budget",
+					evacuate:   false,
+					wipeBudget: budget,
+				})
+				continue
+			}
+			args, _ := json.Marshal(hostclient.DevboxPushBranchArgs{
+				RunID:       sr.id,
+				WorkspaceID: sr.workspaceID,
+				Directory:   sr.repo,
+				Branch:      sr.branch,
+			})
+			ttl := evacDeadline.Sub(now)
+			if ttl < time.Second {
+				ttl = time.Second
+			}
+			if _, err := fleet.EnqueueTx(ctx, tx, hostName, hostclient.DevboxPushBranchKind, args, ttl, now); err != nil {
+				return nil, nil, err
+			}
+			pendingPushes++
+			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+
+		switch cmdStatus {
+		case hostclient.CommandSucceeded:
+			ended = append(ended, runToEnd{
+				accountID:  sr.accountID,
+				runID:      sr.id,
+				reason:     "devbox hit hard lifetime/spend cap",
+				evacuate:   true,
+				wipeBudget: budget,
+			})
+		case hostclient.CommandFailed, hostclient.CommandExpired:
+			why := "devbox hit hard lifetime/spend cap: branch push failed"
+			if cmdErr != "" {
+				why += " (" + cmdErr + ")"
+			}
+			ended = append(ended, runToEnd{
+				accountID:  sr.accountID,
+				runID:      sr.id,
+				reason:     why,
+				evacuate:   false,
+				wipeBudget: budget,
+			})
+		default:
+			if !now.Before(evacDeadline) {
+				if _, err := tx.Exec(ctx, `UPDATE commands
+					SET status = 'expired', error = 'evacuation timed out within wipe budget', finished_at = $2
+					WHERE id = $1 AND status IN ('queued', 'sent', 'running')`, cmdID, now); err != nil {
+					return nil, nil, err
+				}
+				ended = append(ended, runToEnd{
+					accountID:  sr.accountID,
+					runID:      sr.id,
+					reason:     "devbox hit hard lifetime/spend cap: evacuation timed out within wipe budget",
+					evacuate:   false,
+					wipeBudget: budget,
+				})
+			} else {
+				pendingPushes++
+			}
+		}
+	}
+
+	if pendingPushes > 0 {
+		return ended, nil, nil
+	}
+	return ended, &teardownStart{id: id, hostName: hostName, reason: reason}, nil
+}
+
+func startTeardownTx(ctx context.Context, tx pgx.Tx, id, hostName, reason string, now time.Time) error {
+	if _, err := tx.Exec(ctx, `UPDATE hosts SET draining = true WHERE name = $1`, hostName); err != nil {
+		return err
 	}
 	// its broker leases end as the teardown starts: the box's next sync wipes its RAM credentials
 	if _, err := subbroker.RevokeHostTx(ctx, tx, hostName, "teardown", now); err != nil {
-		return nil, err
-	}
-	var ended []runToEnd
-	if endStartedRuns {
-		rows, err := tx.Query(ctx, `SELECT id, account_id, runtime FROM workflow_runs
-			WHERE host = $1
-			  AND (status IN `+startedRunStatuses+`
-			       OR (status = 'queued' AND (workspace_id <> '' OR launched_at IS NOT NULL OR resume_queued_at IS NOT NULL)))
-			ORDER BY created_at`, hostName)
-		if err != nil {
-			return nil, err
-		}
-		ended, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (runToEnd, error) {
-			var v runToEnd
-			v.reason = "devbox hit hard lifetime/spend cap"
-			v.wipeBudget = wipeBudget
-			return v, row.Scan(&v.runID, &v.accountID, &v.runtime)
-		})
-		if err != nil {
-			return nil, err
-		}
+		return err
 	}
 	_, err := tx.Exec(ctx, `UPDATE devbox_instances
 		SET state = 'wiping',
 		    wiping_started_at = coalesce(wiping_started_at, $3),
 		    delete_reason = CASE WHEN delete_reason = '' THEN $2 ELSE delete_reason END
 		WHERE id = $1`, id, reason, now)
-	return ended, err
+	return err
 }
 
 func (r *Reconciler) checkMonthlyBudgetAlertsTx(ctx context.Context, tx pgx.Tx, now time.Time) ([]pushItem, error) {

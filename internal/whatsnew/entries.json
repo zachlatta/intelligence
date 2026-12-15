@@ -1,5 +1,13 @@
 [
   {
+    "id": "devbox-lifetime-evacuation-deadline",
+    "released": "2026-12-15",
+    "title": "Show devbox teardown deadlines on asks and evacuate runs on cap teardown",
+    "summary": "Waiting runs on an ephemeral burst devbox now show the box's teardown time in Needs you on /workflows and on the run page ask card. Queue placement refuses to re-home or start unlaunched runs on a devbox with less remaining lifetime than the workflow's p75 duration (2-hour floor), preferring newer boxes. When a devbox hits its hard-lifetime or spend cap with started V1 runs, Intelligence pushes each work branch before revoking leases and wiping, then re-queues the run on its home host keeping its step, branch and pending reply, canceling only if evacuation fails within the wipe budget.",
+    "media": "devbox-teardown-deadline.png",
+    "mediaAlt": "The Needs you section of a local Workflows page with throwaway data showing two waiting runs. On the left, Refresh weekly metrics export on a normal host shows no deadline. On the right, Fix invoice cache invalidation on an ephemeral burst devbox highlights in orange: On devbox devbox-20261215-a1b2c3 — tears down Dec 15, 2:40 PM (in 1h 40m), above Step 5 of 7 · Zach's sign-off · waiting 18m and the Read the note and reply button."
+  },
+  {
     "id": "host-cpu-steal",
     "released": "2026-12-14",
     "title": "Separate executing CPU from hypervisor steal on Linux hosts",

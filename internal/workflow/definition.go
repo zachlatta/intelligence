@@ -372,6 +372,8 @@ type Vars struct {
 	Dependencies             string
 	LaunchSecrets            string
 	ReplyThread              *ReplyThread // where the run's last step replies, if it came from a proposal another run answered
+	StartStep                int          // step index to resume at (0 for new runs, preserved step for rescheduled runs)
+	ResumeContext            string       // optional handoff context when resuming a run moved off an expiring devbox
 }
 
 func (v Vars) fill(s string) string {
@@ -466,6 +468,9 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 	}
 	b.WriteString(".\n\nBefore starting workers, find this agent's workspace ID with Paseo's workspace listing. Pass --workspace <id> explicitly to every worker so it uses this workspace's working directory; --cwd alone can inherit the parent's workspace. Verify each worker with paseo inspect before it edits files. Stop a misplaced worker and relaunch it in the correct workspace. Do not create a replacement worktree in another repository or fall back to a main checkout; if the task names a repository that differs from this run's project, ask Zach before proceeding")
 	fmt.Fprintf(&b, ".\n\nWhat started it:\n\n%s\n\n", strings.TrimSpace(v.Input))
+	if strings.TrimSpace(v.ResumeContext) != "" {
+		b.WriteString(strings.TrimSpace(v.ResumeContext) + "\n\n")
+	}
 	if strings.TrimSpace(v.Dependencies) != "" {
 		b.WriteString(strings.TrimSpace(v.Dependencies) + "\n\n")
 	}
@@ -514,7 +519,11 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 		PublicRepoRule + "\n\n")
 	b.WriteString("Lifecycle: after next, skip or back, keep working in the same turn using the returned instructions. Wait for sub-agents in the foreground. End your turn only after a successful ask or after the run is finished, done or failed.\n\n")
 	b.WriteString(ModelQuotaWaitRule + "\n\n")
-	step, err := StepMessage(d, 0, v)
+	startStep := v.StartStep
+	if startStep < 0 || startStep >= len(d.Steps) {
+		startStep = 0
+	}
+	step, err := StepMessage(d, startStep, v)
 	if err != nil {
 		return "", err
 	}

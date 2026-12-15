@@ -372,10 +372,14 @@ server refuses to start with any other value.
   budget before `hard_expires_at`, so the box is cancelled by its cap; the 15-minute
   warning push counts down to that teardown, not to the cap. When a hard-lifetime or spend-cap
   teardown starts on a box with started V1 runs, the reconciler evacuates them instead of canceling
-  outright: it queues a `send_message` asking each run's orchestrator to push its work branch and
-  re-queues the run on its workflow's home host, preserving its step and worktree branch (the home
-  host fetches `origin/<branch>` when creating the worktree) with a `moved` event, falling back to
-  `CancelWithReason` only if evacuation fails within the wipe budget. Queue placement and admission
+  outright: it keeps the box in `draining` (holding broker lease revocation and disk wiping) while a
+  `devbox_push_branch` command commits any uncommitted work and pushes each run's branch to `origin`
+  within the wipe budget. Once the push succeeds, the run is re-queued on its workflow's home host,
+  preserving its step, worktree branch and any pending reply (the home host fetches `origin/<branch>`,
+  recording a `worktree_base_fallback` event if missing, and starts the new orchestrator at the saved
+  step with handoff context) with a `moved` event, and then leases are revoked and wiping proceeds.
+  If a branch push fails, times out within the wipe budget, or no home host is available, the
+  reconciler falls back to `CancelWithReason` before wiping. Queue placement and admission
   also refuse to re-home, auto-place or start an unlaunched run on any devbox whose remaining
   lifetime (`hard_expires_at` minus wipe budget) is shorter than the workflow's p75 succeeded run
   duration (2-hour floor), preferring newer boxes, and waiting asks on an active devbox display the

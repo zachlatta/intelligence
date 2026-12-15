@@ -79,7 +79,18 @@ const (
 	DevboxSyncSSHKind        = "devbox_sync_ssh"
 	DevboxEnsureRepoKind     = "devbox_ensure_repo"
 	DevboxCheckReadinessKind = "devbox_check_readiness"
+	// DevboxPushBranchKind commits any uncommitted work and pushes a run's worktree branch to
+	// origin before an expiring devbox is wiped. Only devbox teardown queues it.
+	DevboxPushBranchKind = "devbox_push_branch"
 )
+
+// DevboxPushBranchArgs identifies a workflow run's worktree and branch to push before teardown.
+type DevboxPushBranchArgs struct {
+	RunID       string `json:"runId,omitempty"`
+	WorkspaceID string `json:"workspaceId,omitempty"`
+	Directory   string `json:"directory,omitempty"`
+	Branch      string `json:"branch"`
+}
 
 // ReadGitFileArgs reads a single UTF-8 file from a verified commit on origin's default branch
 // (whose file blob matches the current origin default tip) in an enrolled Git repository on the
@@ -408,6 +419,21 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 			return nil, err
 		}
 		return a, nil
+	case DevboxPushBranchKind:
+		var a DevboxPushBranchArgs
+		if err := decode(&a); err != nil {
+			return nil, err
+		}
+		a.Branch = strings.TrimSpace(a.Branch)
+		a.WorkspaceID = strings.TrimSpace(a.WorkspaceID)
+		a.Directory = strings.TrimSpace(a.Directory)
+		if a.Branch == "" {
+			return nil, errors.New("devbox_push_branch needs branch")
+		}
+		if a.WorkspaceID == "" && a.Directory == "" {
+			return nil, errors.New("devbox_push_branch needs workspaceId or directory")
+		}
+		return a, nil
 	case RunContainerCreateKind, RunContainerExecKind, RunContainerCheckpointKind, RunContainerRemoveKind, RunContainerGateKind, RunContainerLandKind,
 		RunContainerVerifyKind:
 		return parseRunContainer(kind, decode) // run_containers.go
@@ -452,6 +478,21 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 	}
 	if a, ok := parsed.(DevboxSyncSSHArgs); ok {
 		return w.devboxSyncSSH(a)
+	}
+	if a, ok := parsed.(DevboxPushBranchArgs); ok {
+		home, _ := os.UserHomeDir()
+		dir := expandHome(a.Directory, home)
+		if a.WorkspaceID != "" {
+			w.mu.Lock()
+			if wsDir := w.workspaces[a.WorkspaceID].Directory; wsDir != "" {
+				dir = wsDir
+			}
+			w.mu.Unlock()
+		}
+		if dir == "" {
+			return CommandResult{}, fmt.Errorf("no workspace %s on this host", a.WorkspaceID)
+		}
+		return CommandResult{WorkspaceID: a.WorkspaceID}, pushWorktreeBranch(ctx, dir, a.Branch)
 	}
 	if isRunContainerKind(cmd.Kind) {
 		return executeRunContainer(ctx, w.RunContainers, parsed)
@@ -535,16 +576,20 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 		a.Cwd = expandHome(a.Cwd, home)
 		workflowWorktree := a.Worktree && a.Agent != nil &&
 			a.Agent.Labels["intelligence.run"] != "" && a.Agent.Labels["intelligence.role"] == "orchestrator"
+		resumedBranchFallback := false
 		if workflowWorktree && a.Branch != "" && a.Base == "origin/"+a.Branch {
 			// Evacuated run resuming on its home host: fetch its pushed branch from origin; if it
-			// never reached origin, fall back to origin's default branch.
+			// never reached origin, fall back to origin's default branch and report the fallback.
 			a.Base = refreshWorkflowBranch(ctx, a.Cwd, a.Branch)
+			if a.Base == "" {
+				resumedBranchFallback = true
+			}
 		}
 		workflowBase := workflowWorktree && a.Base == ""
 		if workflowBase {
 			a.Base = refreshWorkflowBase(ctx, a.Cwd)
 		}
-		fallback := workflowBase && a.Base == ""
+		fallback := (workflowBase && a.Base == "") || resumedBranchFallback
 		request := paseo.CreateWorkspace{Cwd: a.Cwd, Worktree: a.Worktree, Branch: a.Branch, Base: a.Base,
 			WorktreeSlug: a.WorktreeSlug, Title: a.Title, IdempotencyKey: key}
 		ws, err := c.CreateWorkspace(ctx, request)

@@ -5351,10 +5351,13 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   budget) is shorter than the workflow's typical run duration (the p75 of that workflow's succeeded
   runs over the last 30 days, with a 2-hour floor), preferring newer boxes with more time left. When
   a devbox hits its hard-lifetime or spend cap with started V1 runs, the reconciler does not cancel
-  them outright: it asks each run's orchestrator to push its work branch and re-queues the run on
-  its workflow's home host, keeping its step and worktree branch (fetching `origin/<branch>` when
-  the home host creates the worktree) with a `moved` event; it falls back to canceling only if
-  evacuation fails within the wipe budget. While a run on an active devbox is waiting on a human
+  them outright: it holds broker lease revocation and disk wiping while a `devbox_push_branch`
+  command commits any uncommitted work and pushes each run's work branch to `origin` within the
+  wipe budget. Once the push succeeds, the run is re-queued on its workflow's home host keeping its
+  step, worktree branch and any pending reply (the home host fetches `origin/<branch>`, recording a
+  `worktree_base_fallback` event if missing, and starts the new orchestrator at the saved step with
+  handoff context) with a `moved` event; if the push fails or times out within the wipe budget, the
+  run is canceled before wiping proceeds. While a run on an active devbox is waiting on a human
   reply, both the ask card on `/workflow-runs/{id}` and the Needs you tray on `/workflows` show the
   devbox's teardown time so the deadline is visible. To try a box without waiting for queue
   pressure, click **Propose burst devbox** on `/hosts#devboxes` (or `POST /api/devbox/proposals`)

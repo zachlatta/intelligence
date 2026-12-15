@@ -65,31 +65,15 @@ func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, r
 		}
 
 		now := e.Now()
-		// Ask the orchestrator on the expiring devbox to push its work branch before the box is wiped.
-		// If there is no work branch (or only a project finder), cancel the old agent cleanly.
-		if r.Orchestrator != "" && r.Branch != "" {
-			msg := fmt.Sprintf(
-				"URGENT: This ephemeral devbox (%s) is tearing down (%s). This run is being moved back to %s at step %d on branch %s.\n\n"+
-					"Immediately commit any uncommitted work and push branch `%s` to origin (`git push -u origin %s`), then stop all work on this host.",
-				r.Host, reason, homeHost, r.Step+1, r.Branch, r.Branch, r.Branch,
-			)
-			args, _ := json.Marshal(hostclient.AgentArgs{
-				AgentID:  r.Orchestrator,
-				Text:     msg,
-				Behavior: hostclient.Queue,
-			})
-			if _, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.SendMessageKind, args, 2*time.Minute, now); err != nil {
-				return err
-			}
-		} else {
-			for _, agent := range []string{r.Orchestrator, r.ProjectAgent} {
-				if agent != "" {
-					args, _ := json.Marshal(hostclient.AgentArgs{AgentID: agent})
-					if _, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.CancelAgentKind, args, commandTTL, now); err != nil {
-						return err
-					}
-					break
+		// Cancel any active agent on the expiring devbox cleanly (branch push has already been
+		// confirmed by the reconciler's devbox_push_branch command before evacuation).
+		for _, agent := range []string{r.Orchestrator, r.ProjectAgent} {
+			if agent != "" {
+				args, _ := json.Marshal(hostclient.AgentArgs{AgentID: agent})
+				if _, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.CancelAgentKind, args, commandTTL, now); err != nil {
+					return err
 				}
+				break
 			}
 		}
 
@@ -120,8 +104,6 @@ func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, r
 			    start_retry_at = NULL,
 			    start_retry_queued = false,
 			    resume_queued_at = NULL,
-			    resume_prompt = '',
-			    resume_event_id = NULL,
 			    reconnect_wait_due_at = NULL,
 			    queue_reason = '',
 			    estimated_memory_bytes = $5,
@@ -213,4 +195,56 @@ func resolveHomeHost(ctx context.Context, tx pgx.Tx, r run) (string, error) {
 		return "", nil
 	}
 	return fallback, err
+}
+
+// loadRescheduledResumeContext builds the handoff section included in OrchestratorPrompt when a
+// rescheduled V1 run restarts on its home host: the move reason, resumed step, worktree branch,
+// and any undelivered human reply or latest reply/ask context.
+func loadRescheduledResumeContext(ctx context.Context, tx pgx.Tx, r run, d Definition) (string, error) {
+	var fromHost, moveReason string
+	err := tx.QueryRow(ctx, `SELECT from_host, reason
+		FROM workflow_run_host_moves
+		WHERE run_id = $1 AND kind = 'reschedule'
+		ORDER BY at DESC, id DESC LIMIT 1`, r.ID).Scan(&fromHost, &moveReason)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return "", err
+	}
+
+	var b strings.Builder
+	b.WriteString("Resumed after host move:")
+	if fromHost != "" {
+		fmt.Fprintf(&b, " this run was moved from %s to %s", fromHost, r.Host)
+	} else {
+		fmt.Fprintf(&b, " this run was moved to %s", r.Host)
+	}
+	if strings.TrimSpace(moveReason) != "" {
+		fmt.Fprintf(&b, " (%s)", strings.TrimSpace(moveReason))
+	}
+	b.WriteString(".\n")
+	if r.Step >= 0 && r.Step < len(d.Steps) {
+		fmt.Fprintf(&b, "- Resuming at step %d of %d: %s (id %s). Do not redo completed earlier steps.\n",
+			r.Step+1, len(d.Steps), d.Steps[r.Step].Title, d.Steps[r.Step].ID)
+	}
+	if r.Branch != "" {
+		fmt.Fprintf(&b, "- Worktree branch: %s. Inspect `git status` and `git log` to see work already committed on this branch.\n", r.Branch)
+	}
+
+	if strings.TrimSpace(r.ResumePrompt) != "" {
+		fmt.Fprintf(&b, "\nUndelivered human reply from before the move:\n\n%s\n", strings.TrimSpace(r.ResumePrompt))
+	} else {
+		// Check whether a reply event arrived after the latest ask event (e.g. human answered
+		// right before teardown), and surface it so the new orchestrator has the answer.
+		var latestReply string
+		var replyAt time.Time
+		err := tx.QueryRow(ctx, `SELECT text, at FROM workflow_run_events
+			WHERE run_id = $1 AND kind = 'reply'
+			ORDER BY id DESC LIMIT 1`, r.ID).Scan(&latestReply, &replyAt)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return "", err
+		}
+		if strings.TrimSpace(latestReply) != "" {
+			fmt.Fprintf(&b, "\nLatest human reply recorded before the move:\n\n%s\n", strings.TrimSpace(latestReply))
+		}
+	}
+	return b.String(), nil
 }

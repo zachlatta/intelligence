@@ -89,7 +89,7 @@ func (r *Registry) Enqueue(ctx context.Context, host, kind string, args json.Raw
 		case hostclient.DevboxHeaderWipeKind:
 			// destroys the box's disk: only the devbox reconciler queues it (EnqueueTx), at teardown
 			return &BadCommandError{errors.New("devbox_header_wipe is queued only by devbox teardown")}
-		case hostclient.DevboxSyncSSHKind, hostclient.DevboxEnsureRepoKind, hostclient.DevboxCheckReadinessKind:
+		case hostclient.DevboxSyncSSHKind, hostclient.DevboxEnsureRepoKind, hostclient.DevboxCheckReadinessKind, hostclient.DevboxPushBranchKind:
 			return &BadCommandError{fmt.Errorf("%s is queued only by devbox management", kind)}
 		}
 		if a, ok := parsed.(hostclient.AgentArgs); ok {

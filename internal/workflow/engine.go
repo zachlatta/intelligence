@@ -1214,6 +1214,22 @@ func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (j
 		}
 		v.Live = &live
 	}
+	var rescheduled bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM workflow_run_host_moves WHERE run_id = $1 AND kind = 'reschedule'
+	)`, r.ID).Scan(&rescheduled); err != nil {
+		return nil, err
+	}
+	if rescheduled {
+		if r.Step >= 0 && r.Step < len(d.Steps) {
+			v.StartStep = r.Step
+		}
+		resumeCtx, err := loadRescheduledResumeContext(ctx, tx, r, d)
+		if err != nil {
+			return nil, err
+		}
+		v.ResumeContext = resumeCtx
+	}
 	prompt, err := OrchestratorPrompt(r.Name, d, v)
 	if err != nil {
 		return nil, credentialRefusal(err)
@@ -1237,16 +1253,8 @@ func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (j
 		attempt := worktreeAttemptFromBranch(r.Branch, r.ID)
 		slug := worktreeSlug(r.ID, r.Name, r.Title, attempt)
 		base := ""
-		if r.Branch != "" {
-			var rescheduled bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (
-				SELECT 1 FROM workflow_run_host_moves WHERE run_id = $1 AND kind = 'reschedule'
-			)`, r.ID).Scan(&rescheduled); err != nil {
-				return nil, err
-			}
-			if rescheduled {
-				base = "origin/" + r.Branch
-			}
+		if rescheduled && r.Branch != "" {
+			base = "origin/" + r.Branch
 		}
 		ws = hostclient.CreateWorkspaceArgs{Cwd: r.Repo, Worktree: true, Branch: r.Branch, Base: base, WorktreeSlug: slug, Title: wsTitle, Agent: agent}
 	}
@@ -1361,12 +1369,24 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 		if c.Kind == hostclient.ContinueEmailKind {
 			return e.emailContinued(ctx, tx, r, c, res)
 		}
+		var rescheduled bool
+		if r.Status == StartingOrchestrator && c.Kind == hostclient.CreateWorkspaceKind {
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (
+				SELECT 1 FROM workflow_run_host_moves WHERE run_id = $1 AND kind = 'reschedule'
+			)`, r.ID).Scan(&rescheduled); err != nil {
+				return err
+			}
+		}
 		if r.Status == StartingOrchestrator && c.Kind == hostclient.CreateWorkspaceKind && res.WorktreeBaseFallback {
+			fallbackMsg := "Could not resolve or fetch origin's default branch. Using Paseo's usual worktree base."
+			if rescheduled && r.Branch != "" {
+				fallbackMsg = fmt.Sprintf("Evacuated branch origin/%s could not be fetched from origin; started worktree from origin's default branch instead.", r.Branch)
+			}
 			// Retry reconciliation may process the same finished command again.
 			_, err := tx.Exec(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, text)
 				SELECT $1, $2, $3, 'worktree_base_fallback', $4 WHERE NOT EXISTS
 				(SELECT 1 FROM workflow_run_events WHERE run_id=$1 AND kind='worktree_base_fallback')`,
-				r.ID, r.Account, at, "Could not resolve or fetch origin's default branch. Using Paseo's usual worktree base.")
+				r.ID, r.Account, at, fallbackMsg)
 			if err != nil {
 				return err
 			}
@@ -1417,12 +1437,17 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 		if err := e.event(ctx, tx, r, "workspace", nil, nil, res.AgentID); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, step = 0, workspace_id = $3, orchestrator_id = $4,
-			pending_command = NULL, error='', start_retry_at=NULL, start_retry_queued=false, updated_at = $5 WHERE id = $1`, r.ID, Running, res.WorkspaceID, res.AgentID, at)
+		nextStep := 0
+		if rescheduled && r.Step >= 0 && r.Step < len(r.Def.Steps) {
+			nextStep = r.Step
+		}
+		_, err = tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, step = $3, workspace_id = $4, orchestrator_id = $5,
+			pending_command = NULL, resume_prompt = '', resume_event_id = NULL, error='', start_retry_at=NULL, start_retry_queued=false, updated_at = $6 WHERE id = $1`,
+			r.ID, Running, nextStep, res.WorkspaceID, res.AgentID, at)
 		if err != nil {
 			return err
 		}
-		r.Status, r.Step, r.WorkspaceID, r.Orchestrator = Running, 0, res.WorkspaceID, res.AgentID
+		r.Status, r.Step, r.WorkspaceID, r.Orchestrator = Running, nextStep, res.WorkspaceID, res.AgentID
 		return e.deliverQueuedInputs(ctx, tx, r, nil)
 	})
 	if err == nil {
