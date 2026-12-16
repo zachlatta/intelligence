@@ -275,8 +275,15 @@ func TestWhatsNewPassesWithEntryTrailerOrInvisibleChange(t *testing.T) {
 	t.Run("entry", func(t *testing.T) {
 		r := newRepo(t)
 		r.write("internal/web/index.html", "<p>home</p>\n<button>New</button>\n")
-		r.write("internal/whatsnew/entries.json", `[{"id":"new-button"},{"id":"first"}]`+"\n")
+		r.write("internal/whatsnew/entries.json", `[{"id":"new-button","media":"new-button.png"},{"id":"first"}]`+"\n")
+		r.write("internal/whatsnew/media/new-button.png", "\x89PNG\r\n\x1a\n")
 		r.commit("add a button")
+		wantOK(t, run(t, r.opts()), CheckWhatsNew)
+	})
+	t.Run("trailer without apostrophe", func(t *testing.T) {
+		r := newRepo(t)
+		r.write("internal/web/index.html", "<p>Home</p>\n")
+		r.commit("web: fix the heading's case\n\nWhats-New: none (a fix)")
 		wantOK(t, run(t, r.opts()), CheckWhatsNew)
 	})
 	t.Run("trailer", func(t *testing.T) {
@@ -292,6 +299,41 @@ func TestWhatsNewPassesWithEntryTrailerOrInvisibleChange(t *testing.T) {
 		r.write("internal/web/ts/nav.test.ts", "export {};\n")
 		r.commit("refactor")
 		wantOK(t, run(t, r.opts()), CheckWhatsNew)
+	})
+}
+
+// A page's images and icons are part of what people see, like its templates and scripts.
+func TestWhatsNewFlagsChangedWebImage(t *testing.T) {
+	r := newRepo(t)
+	r.write("internal/web/icon.svg", "<svg></svg>\n")
+	r.commit("a new icon")
+	wantProblem(t, run(t, r.opts()), CheckWhatsNew, "internal/web/icon.svg", "no new What's New entry")
+}
+
+// A new entry needs its demo in the same change: a missing or oversized one is sent back at review.
+func TestWhatsNewFlagsNewEntryWithoutItsDemo(t *testing.T) {
+	t.Run("no media named", func(t *testing.T) {
+		r := newRepo(t)
+		r.write("internal/web/index.html", "<p>home</p>\n<button>New</button>\n")
+		r.write("internal/whatsnew/entries.json", `[{"id":"new-button"},{"id":"first"}]`+"\n")
+		r.commit("add a button")
+		p := wantProblem(t, run(t, r.opts()), CheckWhatsNew, "new-button", "no demo")
+		if !strings.Contains(p.Fix, "make whatsnew-shot") {
+			t.Errorf("fix %q should name make whatsnew-shot", p.Fix)
+		}
+	})
+	t.Run("media missing", func(t *testing.T) {
+		r := newRepo(t)
+		r.write("internal/whatsnew/entries.json", `[{"id":"new-button","media":"new-button.png"},{"id":"first"}]`+"\n")
+		r.commit("add a button")
+		wantProblem(t, run(t, r.opts()), CheckWhatsNew, "new-button", "not in internal/whatsnew/media")
+	})
+	t.Run("media too large", func(t *testing.T) {
+		r := newRepo(t)
+		r.write("internal/whatsnew/entries.json", `[{"id":"new-button","media":"new-button.png"},{"id":"first"}]`+"\n")
+		r.write("internal/whatsnew/media/new-button.png", strings.Repeat("x", 1536<<10+1))
+		r.commit("add a button")
+		wantProblem(t, run(t, r.opts()), CheckWhatsNew, "new-button", "over 1.5 MiB")
 	})
 }
 

@@ -3779,6 +3779,14 @@ what's new and Dismiss.
   throwaway data: the repository is public, so a demo shows no real hosts, names, paths, addresses
   or credentials (blur a token even when it is throwaway). `internal/whatsnew` tests check every
   entry (ids, dates newest first, a demo present, small enough and used).
+- `make whatsnew-shot PAGE=/path OUT=internal/whatsnew/media/<id>.png` captures a screenshot
+  demo that way (`TestWhatsNewShot` in `internal/web`): the server on its own test database,
+  signed in, with `host-1` reporting, plus the rows in `SEED=<file.sql>`; the page loads in headless
+  Chromium (Playwright through uv) and saves as a PNG, cropped to `SELECTOR` if given, failing over
+  1.5 MiB.
+- `make preflight` fails when the branch changes a page template, style sheet, browser script or
+  image under `internal/web` without a new entry or a `What's-New: none (<why>)` commit trailer,
+  and when a new entry's demo is missing or over 1.5 MiB.
 
 ### Transcripts
 

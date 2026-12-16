@@ -1,4 +1,4 @@
-.PHONY: test test-suite test-full test-pkg test-docker base-images lint lint-go fmt-vet preflight hooks run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web gen-web-types
+.PHONY: test test-suite test-full test-pkg whatsnew-shot test-docker base-images lint lint-go fmt-vet preflight hooks run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web gen-web-types
 
 # Canonical Go test flags shared across test-suite, test-full, test-pkg, and lint so Go's test
 # cache hits consistently across targets and worktrees (-trimpath). go vet runs right before go
@@ -83,6 +83,17 @@ lint-go:
 test-pkg:
 	@test -n "$(PKG)" || { echo "usage: make test-pkg PKG=./internal/whatsnew"; exit 1; }
 	scripts/with-test-postgres env $(GO_TEST_ENV) go test $(GO_TEST_FLAGS) "$(PKG)"
+
+# Capture a What's New demo from a local instance with throwaway data (TestWhatsNewShot): the server
+# on its own test database, signed in, host-1 reporting, plus the rows in SEED (a SQL file), with
+# PAGE loaded in headless Chromium (uv + Playwright, as the browser tests use) and saved as a PNG
+# under 1.5 MiB. SELECTOR crops to one element; WIDTH and HEIGHT size the viewport (1000x760).
+whatsnew-shot:
+	@test -n "$(PAGE)" && test -n "$(OUT)" || { echo "usage: make whatsnew-shot PAGE=/whats-new OUT=internal/whatsnew/media/<id>.png [SELECTOR='#id'] [SEED=rows.sql] [WIDTH=1000] [HEIGHT=760]"; exit 1; }
+	scripts/with-test-postgres env WHATSNEW_SHOT_PAGE='$(PAGE)' WHATSNEW_SHOT_OUT='$(abspath $(OUT))' \
+		WHATSNEW_SHOT_SELECTOR='$(SELECTOR)' WHATSNEW_SHOT_SEED='$(if $(SEED),$(abspath $(SEED)))' \
+		WHATSNEW_SHOT_WIDTH='$(WIDTH)' WHATSNEW_SHOT_HEIGHT='$(HEIGHT)' \
+		go test -count=1 -run '^TestWhatsNewShot$$' -v ./internal/web
 
 # The mechanical checks gates send work back for, in seconds, on the branch's outgoing commits
 # (origin/main..HEAD) and working tree: private strings, a missing What's New entry, migration

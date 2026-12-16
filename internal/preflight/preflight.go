@@ -4,8 +4,9 @@
 //   - private: no private address, home path, credential, listed private string (such as a host's
 //     name) or agent output in any outgoing commit, commit message or uncommitted file. A string
 //     a commit adds is published with the push even if a later commit removes it.
-//   - whats-new: a change to the web interface's pages, styles or scripts adds a What's New entry,
-//     or a commit says it needs none (a What's-New: none trailer).
+//   - whats-new: a change to the web interface's pages, styles, images or scripts adds a What's New
+//     entry, or a commit says it needs none (a What's-New: none trailer); a new entry's demo is in
+//     internal/whatsnew/media and under 1.5 MiB.
 //   - migrations: a new migration is well named and orders after every migration on the base,
 //     which production has applied already; no migration on the base is renamed or deleted.
 //   - bundle: when the browser scripts' sources change, internal/web/dist matches a fresh build.
@@ -556,13 +557,18 @@ func commitMessage(s string) string {
 
 // The What's New check.
 
-const entriesPath = "internal/whatsnew/entries.json"
+const (
+	entriesPath = "internal/whatsnew/entries.json"
+	mediaDir    = "internal/whatsnew/media"
+	maxMedia    = 1536 << 10 // internal/whatsnew's limit on a demo: every one is built into the binary
+)
 
 var noEntryTrailer = regexp.MustCompile(`(?im)^\s*what['’]?s[- ]new:\s*none\b`)
 
 // visible reports whether p is part of what people see in the web interface: a page template,
-// style sheet, browser script or the web app manifest. Tests, fixtures, type declarations and
-// the built bundles (derived from internal/web/ts) are not.
+// style sheet, browser script, image or icon, or the web app manifest. Go handlers are not: most
+// of internal/web's Go is JSON routes, and a page's visible change shows in its template. Tests,
+// fixtures, type declarations and the built bundles (derived from internal/web/ts) are not either.
 func visible(p string) bool {
 	rest, ok := strings.CutPrefix(p, "internal/web/")
 	if !ok {
@@ -577,53 +583,70 @@ func visible(p string) bool {
 		return false
 	}
 	switch path.Ext(p) {
-	case ".html", ".css", ".js", ".ts", ".webmanifest":
+	case ".html", ".css", ".js", ".ts", ".webmanifest", ".png", ".svg", ".ico", ".gif", ".jpg", ".webp":
 		return true
 	}
 	return false
 }
 
+// whatsNewEntry is the part of an entry the check reads.
+type whatsNewEntry struct {
+	ID    string `json:"id"`
+	Media string `json:"media"`
+}
+
+// shotFix says how to make a real demo: reviewers send back mock-ups.
+const shotFix = "capture a real one from a local instance with throwaway data: " +
+	"`make whatsnew-shot PAGE=/the/page OUT=" + mediaDir + "/<id>.png` (AGENTS.md's What's New section), never a mock-up"
+
 func checkWhatsNew(g gitRunner, o Options, mergeBase string, changed []string, messages []message) (Result, error) {
 	res := Result{Check: CheckWhatsNew}
-	var shown []string
-	for _, p := range changed {
-		if visible(p) {
-			shown = append(shown, p)
-		}
-	}
-	if len(shown) == 0 {
-		res.Status, res.Note = Skip, "no page, style or browser script changed"
-		return res, nil
-	}
-	for _, m := range messages {
-		if noEntryTrailer.MatchString(m.body) {
-			res.Status, res.Note = OK, "commit "+m.commit+" says it needs no entry (What's-New: none)"
-			return res, nil
-		}
-	}
 	before := map[string]bool{}
 	if old, err := g.run("show", mergeBase+":"+entriesPath); err == nil {
-		ids, err := entryIDs([]byte(old))
+		entries, err := parseEntries([]byte(old))
 		if err != nil {
 			return res, fmt.Errorf("%s at %s: %w", entriesPath, short(mergeBase), err)
 		}
-		for _, id := range ids {
-			before[id] = true
+		for _, e := range entries {
+			before[e.ID] = true
 		}
 	}
 	now, err := os.ReadFile(filepath.Join(o.Root, filepath.FromSlash(entriesPath)))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return res, err
 	}
-	ids, err := entryIDs(now)
+	entries, err := parseEntries(now)
 	if err != nil {
 		res.Problems = append(res.Problems, Problem{Check: CheckWhatsNew, Where: entriesPath, Reason: "not a JSON list of entries: " + err.Error(),
 			Fix: "fix the JSON; README's What's New section has the format."})
 		return finish(res), nil
 	}
-	for _, id := range ids {
-		if !before[id] {
-			res.Status, res.Note = OK, "adds entry "+id
+	var added []string
+	for _, e := range entries {
+		if before[e.ID] {
+			continue
+		}
+		added = append(added, e.ID)
+		res.Problems = append(res.Problems, demoProblems(o, e)...)
+	}
+
+	var shown []string
+	for _, p := range changed {
+		if visible(p) {
+			shown = append(shown, p)
+		}
+	}
+	if len(added) > 0 {
+		res.Note = "adds entry " + strings.Join(added, ", ")
+		return finish(res), nil
+	}
+	if len(shown) == 0 {
+		res.Status, res.Note = Skip, "no page, style, image or browser script changed"
+		return res, nil
+	}
+	for _, m := range messages {
+		if noEntryTrailer.MatchString(m.body) {
+			res.Status, res.Note = OK, "commit "+m.commit+" says it needs no entry (What's-New: none)"
 			return res, nil
 		}
 	}
@@ -634,26 +657,42 @@ func checkWhatsNew(g gitRunner, o Options, mergeBase string, changed []string, m
 	res.Problems = append(res.Problems, Problem{Check: CheckWhatsNew, Where: where,
 		Reason: "the web interface changed, but there is no new What's New entry",
 		Fix: "if people can see the change (a new page, tab, button or visible behaviour), add an entry at the top of " + entriesPath +
-			" with a demo in internal/whatsnew/media/ (README's What's New section); if it is a fix, refactor or internal change, " +
-			"add a `What's-New: none` line to a commit message saying why."})
+			" with a demo in " + mediaDir + "/ (README's What's New section; " + shotFix + "); if it is a fix, refactor or internal change, " +
+			"add a `What's-New: none (<why>)` line to a commit message."})
 	return finish(res), nil
 }
 
-func entryIDs(b []byte) ([]string, error) {
+// demoProblems checks a new entry's demo is there and small enough, as internal/whatsnew's tests
+// do, so a missing demo is found in seconds rather than by the suite or at review.
+func demoProblems(o Options, e whatsNewEntry) []Problem {
+	where := entriesPath + " (" + e.ID + ")"
+	if strings.TrimSpace(e.Media) == "" {
+		return []Problem{{Check: CheckWhatsNew, Where: where, Reason: "the new entry has no demo (media)",
+			Fix: "add a GIF of the feature in use, or a screenshot of where it shows, to " + mediaDir + "/ and name it in media; " + shotFix + "."}}
+	}
+	p := mediaDir + "/" + e.Media
+	info, err := os.Stat(filepath.Join(o.Root, filepath.FromSlash(p)))
+	switch {
+	case err != nil:
+		return []Problem{{Check: CheckWhatsNew, Where: where, Reason: "its demo " + e.Media + " is not in " + mediaDir,
+			Fix: "add the file (and `git add` it); " + shotFix + "."}}
+	case info.Size() > maxMedia:
+		return []Problem{{Check: CheckWhatsNew, Where: where,
+			Reason: fmt.Sprintf("its demo %s is %d bytes, over 1.5 MiB", e.Media, info.Size()),
+			Fix:    "make it smaller: about 800 pixels wide, fewer frames (3 a second) and colours (64)."}}
+	}
+	return nil
+}
+
+func parseEntries(b []byte) ([]whatsNewEntry, error) {
 	if len(bytes.TrimSpace(b)) == 0 {
 		return nil, nil
 	}
-	var entries []struct {
-		ID string `json:"id"`
-	}
+	var entries []whatsNewEntry
 	if err := json.Unmarshal(b, &entries); err != nil {
 		return nil, err
 	}
-	ids := make([]string, 0, len(entries))
-	for _, e := range entries {
-		ids = append(ids, e.ID)
-	}
-	return ids, nil
+	return entries, nil
 }
 
 // The migrations check.

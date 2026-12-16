@@ -3,6 +3,7 @@ package whatsnew
 import (
 	"context"
 	"io/fs"
+	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -170,4 +171,22 @@ func rows(t *testing.T, p interface {
 		t.Fatal(err)
 	}
 	return b.String()
+}
+
+// Builders write mock-ups when they have no way to capture a real demo: AGENTS.md names the
+// helper next to the rule, and the Makefile has it.
+func TestDemoCaptureHelperIsDocumented(t *testing.T) {
+	t.Parallel()
+	for file, want := range map[string]string{
+		"../../AGENTS.md": "make whatsnew-shot PAGE=",
+		"../../Makefile":  "\nwhatsnew-shot:",
+	} {
+		b, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(b), want) {
+			t.Errorf("%s does not name the demo capture helper (%q)", file, strings.TrimSpace(want))
+		}
+	}
 }

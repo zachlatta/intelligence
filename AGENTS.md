@@ -72,6 +72,17 @@ feature in use, or a screenshot of where it shows if nothing moves, captured fro
 with throwaway data, under 1.5 MiB. Never change a released entry's `id`. README's What's New
 section has the format.
 
+- `make preflight` checks it: when the branch changes a page template, style sheet, browser
+  script or image under `internal/web` and adds no entry, it fails, and a new entry without its
+  demo (or one over 1.5 MiB) fails too. For a fix, refactor or internal change, add a
+  `What's-New: none (<why>)` line to a commit message: that is all it needs.
+- Capture a real screenshot, never a mock-up, with
+  `make whatsnew-shot PAGE=/whats-new OUT=internal/whatsnew/media/<id>.png`. It starts a local
+  instance on a throwaway database (signed in, `host-1` reporting a few agents), loads the page in
+  headless Chromium (uv and Playwright, like the browser tests) and saves a PNG under 1.5 MiB.
+  `SEED=rows.sql` adds throwaway rows first (keep the file in `.factory-scratch/`),
+  `SELECTOR='#id'` crops to one element, and `WIDTH` and `HEIGHT` size the viewport (1000 by 760).
+
 ## Repo hygiene
 
 The repository is public. Never commit secrets, hostnames, tailnet names, IP addresses or
