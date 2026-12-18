@@ -18,12 +18,19 @@ import (
 // A run waiting (status --waiting-on <run id>) on another live run of its account, such as a
 // claim holder waiting on Zach (claim_wait.go), is left alone until that run is over: the holder's
 // land notice wakes it, and a nudge to continue would contradict its wait.
-const stallEligible = `r.runtime='paseo' AND r.status='running' AND r.pending_command IS NULL
- AND r.start_retry_at IS NULL AND NOT r.start_retry_queued
- AND NOT EXISTS (SELECT 1 FROM workflow_runs w WHERE w.account_id = r.account_id AND w.id <> r.id
+// notWaitingOnLiveRun excludes a run waiting (status --waiting-on <run id>) on another live run
+// of its account, such as a claim holder waiting on Zach (claim_wait.go): Intelligence wakes it
+// when that run lands or ends, and a nudge while the holder is live would contradict its wait.
+// Once the waited-on run is over (succeeded, failed or canceled), the predicate is true so any
+// missed wake surfaces as a stall.
+const notWaitingOnLiveRun = `NOT EXISTS (SELECT 1 FROM workflow_runs w WHERE w.account_id = r.account_id AND w.id <> r.id
   AND w.id = CASE WHEN lower(btrim(r.activity_waiting_on)) ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
    THEN btrim(r.activity_waiting_on)::uuid END
   AND w.status NOT IN ` + overStatuses + `)`
+
+const stallEligible = `r.runtime='paseo' AND r.status='running' AND r.pending_command IS NULL
+ AND r.start_retry_at IS NULL AND NOT r.start_retry_queued
+ AND ` + notWaitingOnLiveRun
 
 // ReconcileStalls follows RetryStarts: isolate each run and report all failures after
 // processing the batch. Run locks serialize recovery with moves, replies and cancellation.

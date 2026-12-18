@@ -1,5 +1,13 @@
 [
   {
+    "id": "wake-run-waiting-on-ended-run",
+    "released": "2026-12-18",
+    "title": "Wake runs waiting on another run when that run ends",
+    "summary": "When a workflow run reaches succeeded, failed, or canceled, Intelligence now finds any live run waiting on it (status --waiting-on <run id>), clears its wait, records a notice event in its Activity log, and resumes its idle orchestrator so it can claim and continue even if the waited-on run finished without another landing. The stall watchdog also treats a wait on a finished run as not waiting so any missed wake surfaces as a stall.",
+    "media": "wake-run-waiting-on-ended-run.png",
+    "mediaAlt": "A local run page with throwaway data for Add CSV export to the reports page, running at Land and deploy with NOW reading Rebasing on main and claiming deploy. Its Activity log shows Run started, Orchestrator started, Do the work to Land and deploy, and a notice event reading Run 11111111-1111-4111-8111-111111111111 ended (succeeded)."
+  },
+  {
     "id": "credential-ask-password-field",
     "released": "2026-12-18",
     "title": "Every credential ask gets a password field, and secret-like replies are stored encrypted",

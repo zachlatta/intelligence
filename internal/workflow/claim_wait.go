@@ -12,6 +12,9 @@ package workflow
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"log"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -23,7 +26,7 @@ const claimWaitStatuses = "('" + Waiting + "','" + ParkedSignoff + "')"
 // ClaimHolderAskRule is appended to every step (StepMessage), so saved workflows get it too.
 const ClaimHolderAskRule = "If what blocks this run is a claim (such as a repository's deploy claim) held by another live run that is itself waiting on Zach, do not ask Zach about it: " +
 	"he already has that run's question. Wait on that run (intelligence workflow status --run {{run}} --now '<what you wait for>' --waiting-on <its run id>) and end your turn; " +
-	"when it lands, the land notice resumes this run. Intelligence refuses an ask whose note or --why names that claim or that run."
+	"when it lands or ends, Intelligence's notice resumes this run. Intelligence refuses an ask whose note or --why names that claim or that run."
 
 // claimHolderWait refuses r's ask when its note or --why names a claim held by another live run of
 // r's account and repository that is waiting on Zach, or that run's id (in full or its first 8
@@ -65,7 +68,7 @@ func claimHolderWait(ctx context.Context, tx pgx.Tx, r run, m Move) error {
 		}
 		return bad("Not asked: run %s (%s) holds the claim on %s and is itself waiting on Zach, so this ask would only repeat its question to him. "+
 			"Wait on that run instead: intelligence workflow status --run %s --now 'Waiting on run %s, which holds %s' --waiting-on %s, then end your turn. "+
-			"When it lands, Intelligence's land notice (\"Another run landed on this repository's main\") resumes this run; if it ends without landing, its claim ends with it. "+
+			"When it lands or ends, Intelligence wakes this run with a notice (when it ends, its claim ends with it). "+
 			"If you have a different question for Zach, ask it with --blocked-by %s (other with a --why) and a note and --why that do not name that claim or that run.",
 			c.id, oneLine(c.summary), c.deliverable, r.ID, c.id, c.deliverable, c.id, strings.Join(BlockedByReasons, "|"))
 	}
@@ -91,3 +94,100 @@ func namesWord(text, word string) bool {
 }
 
 func alnum(b byte) bool { return b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b >= 'A' && b <= 'Z' }
+
+func runLabel(r run) string {
+	if s := strings.TrimSpace(r.TaskSummary); s != "" {
+		return s
+	}
+	return r.Title
+}
+
+// wakeWaiters finds live runs of account whose activity_waiting_on names endedRunID, clears that
+// wait on each, and sends each a notice through the same message path as sibling lands so an idle
+// orchestrator resumes. Each waiter runs in its own transaction so row locks cannot deadlock with
+// the ended run or other concurrent moves.
+func (e *Engine) wakeWaiters(ctx context.Context, account int64, endedRunID, title, status string) (int, error) {
+	ctx = withServiceMove(ctx)
+	target := strings.ToLower(strings.TrimSpace(endedRunID))
+	if target == "" {
+		return 0, nil
+	}
+	rows, err := e.p.Query(ctx, `SELECT r.id::text FROM workflow_runs r
+		WHERE r.account_id = $1 AND r.id::text <> $2 AND r.orchestrator_id <> ''
+		AND r.status IN `+liveNoticeStatuses+`
+		AND lower(btrim(r.activity_waiting_on)) = $2
+		ORDER BY r.created_at LIMIT 500`, account, target)
+	if err != nil {
+		return 0, err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return 0, err
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	what, text := runEndedNotice(endedRunID, title, status)
+	var woken []string
+	var errs []error
+	for _, id := range ids {
+		var wokeOne bool
+		err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+			// Clear only if the waiter is still waiting on this run; if it moved on or was already
+			// woken (for example, by a land notice), skip without sending a duplicate notice.
+			tag, err := tx.Exec(ctx, `UPDATE workflow_runs SET activity_waiting_on = ''
+				WHERE id::text = $1 AND account_id = $2 AND lower(btrim(activity_waiting_on)) = $3`, id, account, target)
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() == 0 {
+				return nil
+			}
+			if err := e.MessageTx(ctx, tx, account, id, what, text); err != nil {
+				return err
+			}
+			wokeOne = true
+			return nil
+		})
+		var ref *Refusal
+		switch {
+		case err == nil:
+			if wokeOne {
+				woken = append(woken, id)
+			}
+		case errors.As(err, &ref), errors.Is(err, ErrNotFound):
+			// it ended or moved meanwhile: nothing to tell
+		default:
+			errs = append(errs, err)
+		}
+	}
+	if len(woken) > 0 {
+		note := fmt.Sprintf("Woke %d waiting %s after this run ended (%s): %s.",
+			len(woken), plural(len(woken), "run", "runs"), status, strings.Join(woken, ", "))
+		if err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+			return e.event(ctx, tx, run{ID: endedRunID, Account: account}, "wait_notice", nil, nil, note)
+		}); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return len(woken), errors.Join(errs...)
+}
+
+func (e *Engine) wakeWaitersBestEffort(ctx context.Context, account int64, endedRunID, title, status string) {
+	if _, err := e.wakeWaiters(ctx, account, endedRunID, title, status); err != nil && ctx.Err() == nil {
+		log.Printf("workflow wait notices (run %s): %v", endedRunID, err)
+	}
+}
+
+func runEndedNotice(endedRunID, title, status string) (what, text string) {
+	what = fmt.Sprintf("Run %s ended (%s)", endedRunID, status)
+	label := oneLine(title)
+	if label != "" {
+		text = fmt.Sprintf("Run %s (“%s”), which this run was waiting on, ended with status %s. Any claims it held ended with it. Continue with the current step.",
+			endedRunID, label, status)
+	} else {
+		text = fmt.Sprintf("Run %s, which this run was waiting on, ended with status %s. Any claims it held ended with it. Continue with the current step.",
+			endedRunID, status)
+	}
+	return what, text
+}

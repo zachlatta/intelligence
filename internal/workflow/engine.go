@@ -1349,6 +1349,8 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 		}
 	}
 	ctx, flushPushes := e.CollectPushes(ctx)
+	var endedAccount int64
+	var endedRunID, endedTitle, endedStatus string
 	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		// Queue admission and retry eligibility share this lock. Take it
 		// before the run row, in the same order as startNext.
@@ -1423,6 +1425,7 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 			if err := e.recordFailureAlert(ctx, tx, r, msg); err != nil {
 				return err
 			}
+			endedAccount, endedRunID, endedTitle, endedStatus = r.Account, r.ID, runLabel(r), Failed
 			r.WorkspaceID, r.Orchestrator = res.WorkspaceID, res.AgentID
 			return e.archiveRun(ctx, tx, r)
 		}
@@ -1451,6 +1454,9 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 		return e.deliverQueuedInputs(ctx, tx, r, nil)
 	})
 	if err == nil {
+		if endedStatus != "" {
+			e.wakeWaitersBestEffort(ctx, endedAccount, endedRunID, endedTitle, endedStatus)
+		}
 		e.sendFailureAlertsBestEffort(ctx)
 		e.reconcileDependenciesBestEffort(ctx)
 		flushPushes()
@@ -1512,6 +1518,8 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 	}
 	ctx, flushPushes := e.CollectPushes(ctx)
 	var msg string
+	var endedAccount int64
+	var endedTitle, endedStatus string
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		if err := lockQueue(ctx, tx, host); err != nil {
 			return err
@@ -1554,10 +1562,22 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 				}
 			}
 		}
+		if m.Move == "done" || m.Move == "fail" || m.Move == "steer" || m.Move == "next" || m.Move == "skip" {
+			var newStatus, summary string
+			if err := tx.QueryRow(ctx, "SELECT status, task_summary FROM workflow_runs WHERE id = $1", r.ID).Scan(&newStatus, &summary); err == nil &&
+				(newStatus == Succeeded || newStatus == Failed) {
+				endedAccount, endedStatus = r.Account, newStatus
+				r.TaskSummary = summary
+				endedTitle = runLabel(r)
+			}
+		}
 		return nil
 	})
 	if err != nil {
 		return "", err
+	}
+	if endedStatus == Succeeded || endedStatus == Failed {
+		e.wakeWaitersBestEffort(ctx, endedAccount, runID, endedTitle, endedStatus)
 	}
 	if m.Move == "land" {
 		// The land lease is given in a transaction of its own (land.go): its grant writes rows that
@@ -2805,11 +2825,13 @@ func (e *Engine) CancelWithReason(ctx context.Context, account int64, runID, rea
 			return bad("%s", err)
 		}
 	}
+	var endedTitle string
 	err := e.forAccount(ctx, account, runID, func(tx pgx.Tx, r run) error {
 		switch r.Status {
 		case Succeeded, Failed, Canceled:
 			return conflict("this run is already over (%s)", r.Status)
 		}
+		endedTitle = runLabel(r)
 		for _, agent := range []string{r.Orchestrator, r.ProjectAgent} {
 			if r.Runtime == RuntimeContainer {
 				break // its container goes, with every agent in it (below)
@@ -2850,6 +2872,7 @@ func (e *Engine) CancelWithReason(ctx context.Context, account int64, runID, rea
 		return err
 	})
 	if err == nil {
+		e.wakeWaitersBestEffort(ctx, account, runID, endedTitle, Canceled)
 		e.reconcileDependenciesBestEffort(ctx)
 	}
 	return err

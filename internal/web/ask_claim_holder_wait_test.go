@@ -135,3 +135,119 @@ func TestWatchdogLeavesARunWaitingOnALiveClaimHolder(t *testing.T) {
 		t.Fatal("the watchdog never woke a run whose claim holder is over")
 	}
 }
+
+// When a run ends (succeeded, failed or canceled) without landing, any live run waiting on it
+// (status --waiting-on <run id>) — including one at its land step — has its wait cleared, gets a
+// notice event, and has its orchestrator resumed.
+func TestRunEndWakesRunWaitingOnIt(t *testing.T) {
+	t.Parallel()
+	for _, outcome := range []string{workflow.Succeeded, workflow.Failed, workflow.Canceled} {
+		t.Run(outcome, func(t *testing.T) {
+			t.Parallel()
+			h, d := dbServer(t)
+			sendReport(t, h, wfReport())
+			key := keyOf(t, h, "host-1")
+			b := openStream(t, h, "host-1")
+			def := workflow.Starting
+			def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+			wf := createWorkflow(t, h, def)
+			land := def.Index(workflow.LandStepID)
+			var runs []string
+			for _, name := range []string{"holder", "waiter"} {
+				run := startRun(t, h, wf, "Change: "+name)
+				startedOrchestrator(t, b, "orch-"+name)
+				runs = append(runs, run)
+				if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET step = $2 WHERE id = $1`, run, land); err != nil {
+					t.Fatal(err)
+				}
+			}
+			holder, waiter := runs[0], runs[1]
+			if code, msg := moveAny(t, h, key, holder, map[string]any{"move": "claim", "deliverable": "x-deploy"}); code != http.StatusOK {
+				t.Fatalf("claim: %d %s", code, msg)
+			}
+			if code, msg := moveAny(t, h, key, waiter, map[string]any{"move": "status", "now": "Waiting on the deploy claim", "waitingOn": holder}); code != http.StatusOK {
+				t.Fatalf("status: %d %s", code, msg)
+			}
+
+			switch outcome {
+			case workflow.Succeeded:
+				if code, msg := moveAny(t, h, key, holder, map[string]any{"move": "done", "summary": "Finished without another landing"}); code != http.StatusOK {
+					t.Fatalf("done: %d %s", code, msg)
+				}
+			case workflow.Failed:
+				if code, msg := moveAny(t, h, key, holder, map[string]any{"move": "fail", "why": "Build failed"}); code != http.StatusOK {
+					t.Fatalf("fail: %d %s", code, msg)
+				}
+			case workflow.Canceled:
+				if r := call(t, h, http.MethodPost, "/api/workflow-runs/"+holder+"/cancel", `{}`, sameOriginFetch); r.Code != http.StatusNoContent {
+					t.Fatalf("cancel: %d %s", r.Code, r.Body)
+				}
+			}
+
+			var waitingOn string
+			if err := d.Owner.QueryRow(t.Context(), `SELECT activity_waiting_on FROM workflow_runs WHERE id = $1`, waiter).Scan(&waitingOn); err != nil || waitingOn != "" {
+				t.Fatalf("after holder %s, waiter still waits on %q (err=%v)", outcome, waitingOn, err)
+			}
+			var eventText string
+			if err := d.Owner.QueryRow(t.Context(), `SELECT text FROM workflow_run_events WHERE run_id = $1 AND kind = 'message' ORDER BY id DESC LIMIT 1`, waiter).Scan(&eventText); err != nil {
+				t.Fatalf("waiter has no notice event after holder %s: %v", outcome, err)
+			}
+			if !strings.Contains(eventText, holder) || !strings.Contains(eventText, outcome) {
+				t.Fatalf("notice event = %q, want holder id %s and status %s", eventText, holder, outcome)
+			}
+			var cmdText string
+			if err := d.Owner.QueryRow(t.Context(), `SELECT args->>'text' FROM commands WHERE kind = 'send_message' AND args->>'agentId' = 'orch-waiter' ORDER BY created_at DESC LIMIT 1`).Scan(&cmdText); err != nil {
+				t.Fatalf("waiter's orchestrator was not resumed after holder %s: %v", outcome, err)
+			}
+			if !strings.Contains(cmdText, holder) || !strings.Contains(cmdText, outcome) || !strings.Contains(strings.ToLower(cmdText), "claim") {
+				t.Fatalf("resume command text = %q, want holder id %s, status %s, and claim notice", cmdText, holder, outcome)
+			}
+		})
+	}
+}
+
+// If a wake is missed and a run is still waiting (status --waiting-on) on a finished run, the
+// stall watchdog treats it as not waiting and flags it as stalled once the idle schedule elapses.
+func TestWatchdogFlagsRunWaitingOnFinishedRun(t *testing.T) {
+	t.Parallel()
+	f := newStallFixture(t)
+	b := f.reset(t)
+	d, clock, h := f.d, f.clock, f.h
+	key := keyOf(t, h, "host-1")
+	def := workflow.Starting
+	def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	wf := createWorkflow(t, h, def)
+	holder := startRun(t, h, wf, "hold the deploy claim")
+	succeed(t, b, b.command(), `{"workspaceId":"w-h","agentId":"orch-h"}`)
+	waiter := startRun(t, h, wf, "wait on the finished holder")
+	succeed(t, b, b.command(), `{"workspaceId":"w-w","agentId":"orch-w"}`)
+	if code, msg := move(t, h, key, waiter, map[string]string{"move": "status", "now": "Waiting on the deploy claim", "waitingOn": holder}); code != http.StatusOK {
+		t.Fatalf("status: %d %s", code, msg)
+	}
+	// Simulate a missed wake: holder finished in DB without waking waiter.
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET status = 'succeeded', finished_at = $2 WHERE id = $1`, holder, clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	engine := workflow.NewEngine(d.Owner, clock.Now)
+	rep := wfReport()
+	rep.Paseo.Agents = []hostclient.Agent{
+		{ID: "orch-w", WorkspaceID: "w-w", Status: "idle", RequiresAttention: true, AttentionReason: "finished"},
+	}
+	// Drive through the stall schedule (observe idle -> 2m cont 1 -> 10m cont 2 -> 12m stalled),
+	// completing each continuation command so pending_command/commands don't block the next tick.
+	for range 5 {
+		if ack := b.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
+			t.Fatal(ack.Error)
+		}
+		if err := engine.ReconcileStalls(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.Owner.Exec(t.Context(), `UPDATE commands SET status = 'succeeded', finished_at = $1 WHERE status = 'queued'`, clock.Now()); err != nil {
+			t.Fatal(err)
+		}
+		clock.Add(13 * time.Minute)
+	}
+	if r := readRun(t, h, waiter); r["status"] != workflow.Stalled {
+		t.Fatalf("waiter status = %v, want %s", r["status"], workflow.Stalled)
+	}
+}

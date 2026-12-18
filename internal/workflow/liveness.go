@@ -24,7 +24,8 @@ import (
 
 // containerStallEligible mirrors stallEligible for the container runtime.
 const containerStallEligible = `r.runtime='container' AND r.status='running' AND r.pending_command IS NULL
- AND r.start_retry_at IS NULL AND NOT r.start_retry_queued`
+ AND r.start_retry_at IS NULL AND NOT r.start_retry_queued
+ AND ` + notWaitingOnLiveRun
 
 // ContainerStallAfter is the existing schedule's stall: twelve unchanged idle minutes.
 const ContainerStallAfter = 12 * time.Minute
