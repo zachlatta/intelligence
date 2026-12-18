@@ -355,10 +355,7 @@ func (e *Engine) storePlainReplyAsSecret(ctx context.Context, tx pgx.Tx, r run, 
 
 	fetchLine := secretFetchLine(r.ID, row)
 	msg := fmt.Sprintf("Zach replied with a value that looked like a secret, so Intelligence stored it encrypted as %q instead of recording it in plain text. "+
-		"It is fetchable only with the host key of %s (by any agent of this run there), and wiped at %s or when the run ends, whichever is first.\n\n%s\n\n"+
-		"Fetch a value only into the command or file that needs it, with one of these two commands: `intelligence secret env` sets it in that command's environment, and `intelligence secret get --to-file <path>` writes a 0600 file. "+
-		"Your shell's output is your transcript: never run a command that prints a value. "+
-		"Never print, echo, log, commit or paste a secret value into chat, notes, events, files in a repository or transcripts; pass it on to workers by these commands, not by value. Each fetch is recorded on the run.",
-		row.Name, r.Host, expires.UTC().Format(time.RFC3339), fetchLine)
+		"It is fetchable only with the host key of %s (by any agent of this run there), and wiped at %s or when the run ends, whichever is first.\n\n%s\n\n%s",
+		row.Name, r.Host, expires.UTC().Format(time.RFC3339), fetchLine, secretFetchRules)
 	return msg, nil
 }

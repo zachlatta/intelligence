@@ -312,11 +312,8 @@ func formatLaunchSecretsSection(runID, host string, now time.Time, list []launch
 	var b strings.Builder
 	b.WriteString("Secrets attached at launch:\n\n")
 	if len(availLines) > 0 {
-		fmt.Fprintf(&b, "Zach attached %d encrypted secret(s) for this run in Intelligence. They are fetchable only with the host key of %s (by any agent of this run there), and wiped at their expiry or when the run ends, whichever is first.\n\n%s\n\n"+
-			"Fetch a value only into the command or file that needs it, with one of these two commands: `intelligence secret env` sets it in that command's environment, and `intelligence secret get --to-file <path>` writes a 0600 file. "+
-			"Your shell's output is your transcript: never run a command that prints a value. "+
-			"Never print, echo, log, commit or paste a secret value into chat, notes, events, files in a repository or transcripts; pass it on to workers by these commands, not by value. Each fetch is recorded on the run.",
-			len(availLines), host, strings.Join(availLines, "\n"))
+		fmt.Fprintf(&b, "Zach attached %d encrypted secret(s) for this run in Intelligence. They are fetchable only with the host key of %s (by any agent of this run there), and wiped at their expiry or when the run ends, whichever is first.\n\n%s\n\n%s",
+			len(availLines), host, strings.Join(availLines, "\n"), secretFetchRules)
 	}
 	if len(unavailLines) > 0 {
 		if len(availLines) > 0 {
@@ -516,11 +513,8 @@ func (e *Engine) SubmitSecretsFromBrowser(ctx context.Context, account int64, ac
 			summary += "\n\n" + noteTrimmed
 		}
 		var msg strings.Builder
-		fmt.Fprintf(&msg, "Zach stored %d secret(s) for this run in Intelligence. They are encrypted, fetchable only with the host key of %s (by any agent of this run there), and wiped at %s or when the run ends, whichever is first.\n\n%s\n\n"+
-			"Fetch a value only into the command or file that needs it, with one of these two commands: `intelligence secret env` sets it in that command's environment, and `intelligence secret get --to-file <path>` writes a 0600 file. "+
-			"Your shell's output is your transcript: never run a command that prints a value. "+
-			"Never print, echo, log, commit or paste a secret value into chat, notes, events, files in a repository or transcripts; pass it on to workers by these commands, not by value. Each fetch is recorded on the run.",
-			len(pending), r.Host, expires.UTC().Format(time.RFC3339), strings.Join(lines, "\n"))
+		fmt.Fprintf(&msg, "Zach stored %d secret(s) for this run in Intelligence. They are encrypted, fetchable only with the host key of %s (by any agent of this run there), and wiped at %s or when the run ends, whichever is first.\n\n%s\n\n%s",
+			len(pending), r.Host, expires.UTC().Format(time.RFC3339), strings.Join(lines, "\n"), secretFetchRules)
 		if noteTrimmed != "" {
 			fmt.Fprintf(&msg, "\n\nZach's note:\n\n%s", noteTrimmed)
 		}
@@ -532,6 +526,12 @@ func (e *Engine) SubmitSecretsFromBrowser(ctx context.Context, account int64, ac
 		return e.replyTxRecording(ctx, tx, account, runID, msg.String(), summary, true, approve)
 	})
 }
+
+// secretFetchRules tells the orchestrator how to fetch a stored secret without ever seeing or
+// spreading its value; every message that hands it secrets ends with it.
+const secretFetchRules = "Fetch a value only into the command or file that needs it, with one of these two commands: `intelligence secret env` sets it in that command's environment, and `intelligence secret get --to-file <path>` writes a 0600 file. " +
+	"Your shell's output is your transcript: never run a command that prints a value. " +
+	"Never print, echo, log, commit or paste a secret value into chat, notes, events, files in a repository or transcripts; pass it on to workers by these commands, not by value. Each fetch is recorded on the run."
 
 // secretFetchLine is how the orchestrator fetches one secret, by name, without seeing it.
 func secretFetchLine(runID string, p pendingSecretRow) string {
