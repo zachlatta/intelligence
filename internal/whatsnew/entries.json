@@ -1,5 +1,13 @@
 [
   {
+    "id": "credential-ask-password-field",
+    "released": "2026-12-18",
+    "title": "Every credential ask gets a password field, and secret-like replies are stored encrypted",
+    "summary": "Any workflow ask marked --blocked-by credential (or whose note asks for a password, token, sign-in code, or API key) now automatically shows an optional Credential password field on the run page even when the orchestrator omitted --secret. Leaving it blank stays allowed. As a second safety net, if a plain reply looks like a secret (such as a 1Password share link, a prefixed API/gateway token, or a high-entropy token), Intelligence seals it as the run's Credential secret, records a redacted reply event (\"secret stored as Credential\"), and tells the orchestrator how to fetch it.",
+    "media": "credential-ask-password-field.png",
+    "mediaAlt": "A local workflow run ask card with throwaway data showing Blocked by: credential (a missing credential or secret) above a note asking for a staging sign-in code. Below the note, the Requested secret (Temporary) box automatically displays a Credential password field with helper text Paste any password, code or secret link here, not in the reply, a Show toggle, and a Store secret & reply button above the optional plain reply box."
+  },
+  {
     "id": "devbox-lifetime-evacuation-deadline",
     "released": "2026-12-15",
     "title": "Show devbox teardown deadlines on asks and evacuate runs on cap teardown",

@@ -104,7 +104,11 @@ func (e *Engine) askAhead(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 	if err != nil {
 		return "", err
 	}
-	if err := e.insertSecretRequests(ctx, tx, r, id, m.Secrets); err != nil {
+	secrets := m.Secrets
+	if len(secrets) == 0 && AskNeedsCredentialSlot(m.BlockedBy, m.Note) {
+		secrets = []SecretRequest{defaultCredentialSlot()}
+	}
+	if err := e.insertSecretRequests(ctx, tx, r, id, secrets); err != nil {
 		return "", err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET note = $2, updated_at = $3 WHERE id = $1`, r.ID, note, e.Now()); err != nil {

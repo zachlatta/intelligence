@@ -2044,13 +2044,20 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		if err != nil {
 			return "", err
 		}
+		var carriedSecrets int64
 		if ahead.Open {
-			if _, err := tx.Exec(ctx, `UPDATE workflow_run_secrets SET ask_event_id = $2 WHERE run_id = $1 AND ask_event_id = $3 AND status = 'pending'`,
-				r.ID, askEventID, ahead.Event); err != nil {
+			tag, err := tx.Exec(ctx, `UPDATE workflow_run_secrets SET ask_event_id = $2 WHERE run_id = $1 AND ask_event_id = $3 AND status = 'pending'`,
+				r.ID, askEventID, ahead.Event)
+			if err != nil {
 				return "", err
 			}
+			carriedSecrets = tag.RowsAffected()
 		}
-		if err := e.insertSecretRequests(ctx, tx, r, askEventID, m.Secrets); err != nil {
+		secrets := m.Secrets
+		if len(secrets) == 0 && carriedSecrets == 0 && AskNeedsCredentialSlot(m.BlockedBy, m.Note) {
+			secrets = []SecretRequest{defaultCredentialSlot()}
+		}
+		if err := e.insertSecretRequests(ctx, tx, r, askEventID, secrets); err != nil {
 			return "", err
 		}
 		asked := "Asked Zach. End your turn now: his reply comes as your next message."
@@ -2296,9 +2303,6 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 	if strings.TrimSpace(text) == "" {
 		return bad("a reply needs text")
 	}
-	if recorded == "" {
-		recorded = text
-	}
 	if stepRequiresHumanSignoff(r) {
 		if actor.KeyID != "" {
 			return forbidden("this sign-off step requires an authenticated human browser action in Intelligence; API-key replies are refused")
@@ -2306,6 +2310,17 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 		if !fromBrowser {
 			return forbidden("this sign-off step requires an authenticated human browser action in Intelligence; email replies cannot answer or approve sign-off")
 		}
+	}
+	if recorded == "" && e.SecretBox != nil && LooksLikeSecretReply(text) {
+		secretMsg, err := e.storePlainReplyAsSecret(ctx, tx, r, actor, strings.TrimSpace(text))
+		if err != nil {
+			return err
+		}
+		text = secretMsg
+		recorded = RedactedSecretReplyText
+	}
+	if recorded == "" {
+		recorded = text
 	}
 	heading := "Zach replied to your note:"
 	signoffNote := ""

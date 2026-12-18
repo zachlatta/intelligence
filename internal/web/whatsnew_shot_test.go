@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/zachlatta/intelligence/internal/dbtest"
 	"github.com/zachlatta/intelligence/internal/whatsnew"
 )
 
@@ -43,7 +44,8 @@ func TestWhatsNewShot(t *testing.T) {
 		t.Fatal("uv is needed to run Playwright: https://docs.astral.sh/uv/")
 	}
 
-	h, d := dbServer(t)
+	d := dbtest.New(t)
+	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.SecretBox = testSecretBox(t) })
 	rep := wfReport()
 	rep.Version = "v" // dbServer's, so no stale-client note crowds the demo
 	sendReport(t, h, rep)
@@ -65,7 +67,7 @@ func TestWhatsNewShot(t *testing.T) {
 	}
 
 	srv := serve(t, h)
-	c := h.(*testServer).cookie
+	c := h.cookie
 	script := filepath.Join("testdata", "whatsnew_shot.py")
 	cmd := exec.CommandContext(t.Context(), "uv", "run", "--with", "playwright", "python", script, srv.URL, c.Name, c.Value,
 		page, out, strconv.Itoa(width), strconv.Itoa(height), os.Getenv("WHATSNEW_SHOT_SELECTOR"))

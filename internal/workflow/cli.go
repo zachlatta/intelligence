@@ -47,7 +47,9 @@ The agents of a workflow run move it with these, on the run's host:
                                        ask Zach (Markdown); each --secret is a password field on the ask: Intelligence keeps
                                        the value encrypted, fetchable with the run's host key (never in events or
                                        transcripts); fetch it with intelligence secret env or get --to-file (multiline:
-                                       a text area, for a PEM key). When an input pre-approved the run, an ask needs
+                                       a text area, for a PEM key). A credential ask (--blocked-by credential, or a note
+                                       naming a password, token, code or key) always gets a Credential password field
+                                       even without --secret. When an input pre-approved the run, an ask needs
                                        --blocked-by (a --secret counts as credential), shown to Zach above the note;
                                        without it the ask is refused: decide, record it, and continue
             [--for-step <later step id>]
