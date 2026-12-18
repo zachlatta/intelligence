@@ -180,6 +180,7 @@ func (e *Engine) decideSignoff(ctx context.Context, tx pgx.Tx, r run, id int64, 
 // on: it classifies the change the runner read (none when the command failed, which needs Zach)
 // and tells the run's orchestrator. It says whether the command was a review's.
 func (e *Engine) signoffChangeRead(ctx context.Context, c fleet.Command, res hostclient.CommandResult) (bool, error) {
+	ctx, flushEnded := e.collectEndedRuns(ctx)
 	handled := false
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		if err := lockQueue(ctx, tx, c.Host); err != nil {
@@ -241,6 +242,9 @@ func (e *Engine) signoffChangeRead(ctx context.Context, c fleet.Command, res hos
 		}
 		return e.sendInput(ctx, tx, r, "message", what, msg, nil)
 	})
+	if err == nil {
+		flushEnded()
+	}
 	return handled, err
 }
 

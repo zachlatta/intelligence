@@ -209,6 +209,7 @@ func (e *Engine) emailContinued(ctx context.Context, tx pgx.Tx, r run, c fleet.C
 	if err := e.recordFailureAlert(ctx, tx, r, c.Error); err != nil {
 		return err
 	}
+	noteEndedRun(ctx, r, Failed)
 	r.Status = Failed
 	return e.refreshActivity(ctx, tx, r)
 }

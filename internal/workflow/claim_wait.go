@@ -102,6 +102,52 @@ func runLabel(r run) string {
 	return r.Title
 }
 
+type endedRun struct {
+	account int64
+	id      string
+	title   string
+	status  string
+}
+
+type endedRunCollector struct {
+	items []endedRun
+}
+
+type endedRunCollectorKey struct{}
+
+// collectEndedRuns attaches a transaction-scoped collector to ctx and returns a flush function to
+// call only after the enclosing transaction commits. Any run that reaches succeeded, failed, or
+// canceled inside the transaction records itself via noteEndedRun; flush wakes live runs waiting
+// on each ended run after commit.
+func (e *Engine) collectEndedRuns(ctx context.Context) (context.Context, func()) {
+	c := &endedRunCollector{}
+	childCtx := context.WithValue(ctx, endedRunCollectorKey{}, c)
+	if outer, ok := ctx.Value(endedRunCollectorKey{}).(*endedRunCollector); ok {
+		return childCtx, func() {
+			outer.items = append(outer.items, c.items...)
+		}
+	}
+	return childCtx, func() {
+		for _, item := range c.items {
+			e.wakeWaitersBestEffort(ctx, item.account, item.id, item.title, item.status)
+		}
+	}
+}
+
+func noteEndedRun(ctx context.Context, r run, status string) {
+	if status != Succeeded && status != Failed && status != Canceled {
+		return
+	}
+	if c, ok := ctx.Value(endedRunCollectorKey{}).(*endedRunCollector); ok {
+		c.items = append(c.items, endedRun{
+			account: r.Account,
+			id:      r.ID,
+			title:   runLabel(r),
+			status:  status,
+		})
+	}
+}
+
 // wakeWaiters finds live runs of account whose activity_waiting_on names endedRunID, clears that
 // wait on each, and sends each a notice through the same message path as sibling lands so an idle
 // orchestrator resumes. Each waiter runs in its own transaction so row locks cannot deadlock with

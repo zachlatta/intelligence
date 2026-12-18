@@ -287,6 +287,7 @@ func (e *Engine) containerCommandUpdated(ctx context.Context, tx pgx.Tx, r run, 
 		if err := e.recordFailureAlert(ctx, tx, r, msg); err != nil {
 			return err
 		}
+		noteEndedRun(ctx, r, Failed)
 		return e.archiveRun(ctx, tx, r)
 	}
 	switch c.Kind {

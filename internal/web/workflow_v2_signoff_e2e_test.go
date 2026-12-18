@@ -339,3 +339,47 @@ func TestV2SignoffBrowser(t *testing.T) {
 		t.Fatalf("browser capture failed: %v", err)
 	}
 }
+
+// When an async sign-off review auto-approves the last step and ends the run as succeeded, any
+// live run waiting on it (status --waiting-on <holder>) has its wait cleared, receives the
+// run-ended notice event, and has its orchestrator resumed.
+func TestV2AsyncSignoffAutoApprovalEndingRunWakesWaiter(t *testing.T) {
+	t.Parallel()
+	g := newV2Rig(t)
+	ctx := t.Context()
+	def := signoffDefinition(g.repo, "risk", false)
+	def.Steps = def.Steps[:2] // build -> signoff (last step)
+	wf := g.workflow("Signoff End (V2)", def)
+
+	holder, work := g.startedRun(wf, "docs tweak")
+	waiter, _ := g.startedRun(wf, "wait on holder")
+
+	g.commit(work, "docs.txt", "small doc update\n")
+	g.workMove(holder, `{"move":"next","summary":"updated docs"}`)
+	if code, body := g.moveCode(waiter, `{"move":"status","now":"Waiting on holder sign-off","waitingOn":"`+holder+`"}`); code != http.StatusOK {
+		t.Fatalf("waiter status: %d %s", code, body)
+	}
+
+	// Delivering the checkpoint completes the async review, auto-approves sign-off, and finishes holder.
+	if kinds := g.deliver(); len(kinds) == 0 {
+		t.Fatal("expected checkpoint command for sign-off review")
+	}
+	if st, _, _ := g.run(holder); st != workflow.Succeeded {
+		t.Fatalf("holder status = %s, want %s", st, workflow.Succeeded)
+	}
+	var waitingOn string
+	if err := g.d.Owner.QueryRow(ctx, `SELECT activity_waiting_on FROM workflow_runs WHERE id = $1`, waiter).Scan(&waitingOn); err != nil || waitingOn != "" {
+		t.Fatalf("waiter still waits on %q (err=%v)", waitingOn, err)
+	}
+	var eventText string
+	if err := g.d.Owner.QueryRow(ctx, `SELECT text FROM workflow_run_events WHERE run_id = $1 AND kind = 'message' ORDER BY id DESC LIMIT 1`, waiter).Scan(&eventText); err != nil {
+		t.Fatalf("waiter has no notice event after holder auto-approved last sign-off: %v", err)
+	}
+	if !strings.Contains(eventText, holder) || !strings.Contains(eventText, workflow.Succeeded) {
+		t.Fatalf("waiter notice event = %q, want holder id %s and status %s", eventText, holder, workflow.Succeeded)
+	}
+	told := g.lastMessage(waiter)
+	if !strings.Contains(told, holder) || !strings.Contains(told, workflow.Succeeded) || !strings.Contains(strings.ToLower(told), "claim") {
+		t.Fatalf("waiter resume message = %q, want holder id %s, status %s, and claim notice", told, holder, workflow.Succeeded)
+	}
+}

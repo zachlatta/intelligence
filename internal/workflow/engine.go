@@ -1349,8 +1349,7 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 		}
 	}
 	ctx, flushPushes := e.CollectPushes(ctx)
-	var endedAccount int64
-	var endedRunID, endedTitle, endedStatus string
+	ctx, flushEnded := e.collectEndedRuns(ctx)
 	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		// Queue admission and retry eligibility share this lock. Take it
 		// before the run row, in the same order as startNext.
@@ -1425,7 +1424,7 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 			if err := e.recordFailureAlert(ctx, tx, r, msg); err != nil {
 				return err
 			}
-			endedAccount, endedRunID, endedTitle, endedStatus = r.Account, r.ID, runLabel(r), Failed
+			noteEndedRun(ctx, r, Failed)
 			r.WorkspaceID, r.Orchestrator = res.WorkspaceID, res.AgentID
 			return e.archiveRun(ctx, tx, r)
 		}
@@ -1454,9 +1453,7 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 		return e.deliverQueuedInputs(ctx, tx, r, nil)
 	})
 	if err == nil {
-		if endedStatus != "" {
-			e.wakeWaitersBestEffort(ctx, endedAccount, endedRunID, endedTitle, endedStatus)
-		}
+		flushEnded()
 		e.sendFailureAlertsBestEffort(ctx)
 		e.reconcileDependenciesBestEffort(ctx)
 		flushPushes()
@@ -1517,9 +1514,8 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 		return "", ErrNotFound
 	}
 	ctx, flushPushes := e.CollectPushes(ctx)
+	ctx, flushEnded := e.collectEndedRuns(ctx)
 	var msg string
-	var endedAccount int64
-	var endedTitle, endedStatus string
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		if err := lockQueue(ctx, tx, host); err != nil {
 			return err
@@ -1562,23 +1558,12 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 				}
 			}
 		}
-		if m.Move == "done" || m.Move == "fail" || m.Move == "steer" || m.Move == "next" || m.Move == "skip" {
-			var newStatus, summary string
-			if err := tx.QueryRow(ctx, "SELECT status, task_summary FROM workflow_runs WHERE id = $1", r.ID).Scan(&newStatus, &summary); err == nil &&
-				(newStatus == Succeeded || newStatus == Failed) {
-				endedAccount, endedStatus = r.Account, newStatus
-				r.TaskSummary = summary
-				endedTitle = runLabel(r)
-			}
-		}
 		return nil
 	})
 	if err != nil {
 		return "", err
 	}
-	if endedStatus == Succeeded || endedStatus == Failed {
-		e.wakeWaitersBestEffort(ctx, endedAccount, runID, endedTitle, endedStatus)
-	}
+	flushEnded()
 	if m.Move == "land" {
 		// The land lease is given in a transaction of its own (land.go): its grant writes rows that
 		// reference other runs. The move has committed, and the stall watchdog grants each minute,
@@ -1834,6 +1819,9 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 			return err
 		}
 
+		if status == Succeeded || status == Failed {
+			noteEndedRun(ctx, updated, status)
+		}
 		if status == Failed {
 			if err := e.recordFailureAlert(ctx, tx, r, errText); err != nil {
 				return err

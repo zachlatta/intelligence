@@ -246,3 +246,55 @@ func TestV2DeploySmokeFailureAutoRevertsThroughTheLandService(t *testing.T) {
 		t.Fatalf("%d deploy_failed and fail events, want 2", events)
 	}
 }
+
+// When a run fails because its deploy verification failed and the land service auto-reverted it,
+// any live run waiting on it (status --waiting-on <holder>) has its wait cleared, receives the
+// run-ended notice event, and has its orchestrator resumed.
+func TestV2DeployFailureRevertWakesWaiter(t *testing.T) {
+	t.Parallel()
+	var g *v2Rig
+	var holderID, waiterID string
+	var waited atomic.Bool
+	dep := newFakeDeploy(t, func() string {
+		// Waiter starts waiting on holder after holder's initial land, while verification is in flight.
+		if waiterID != "" && waited.CompareAndSwap(false, true) {
+			if code, body := g.moveCode(waiterID, `{"move":"status","now":"Waiting on deploy verification","waitingOn":"`+holderID+`"}`); code != http.StatusOK {
+				t.Errorf("waiter status: %d %s", code, body)
+			}
+		}
+		return g.remoteGit("rev-parse", "main")
+	})
+	g, runs := landRigWith(t, 2, "deploy_version_url: "+dep.srv.URL+"/healthz\ndeploy_on_failure: auto_revert\n"+
+		"checks:\n  - {name: readme, run: test -f README.md}\n  - {name: smoke, run: 'test ! -f broken.txt || { echo the deploy is broken; exit 1; }', smoke: true}\n")
+	ctx := t.Context()
+	holder, waiter := runs[0], runs[1]
+	holderID, waiterID = holder.id, waiter.id
+	if _, err := g.d.Owner.Exec(ctx, `UPDATE workflow_runs SET step = 1 WHERE id = $1`, waiter.id); err != nil {
+		t.Fatal(err)
+	}
+
+	// Holder lands, verification fails, and auto-revert lands, failing holder through finishRevert.
+	g.landOne(holder, "break it", map[string]string{"broken.txt": "x\n"})
+	g.deliverUntil("the land and its revert landed", func() bool { return g.landStatuses()["landed"] == 2 })
+	if !waited.Load() {
+		t.Fatal("deploy version endpoint was never polled during verification")
+	}
+	if st, _, _ := g.run(holder.id); st != workflow.Failed {
+		t.Fatalf("holder status = %s, want %s", st, workflow.Failed)
+	}
+	var waitingOn string
+	if err := g.d.Owner.QueryRow(ctx, `SELECT activity_waiting_on FROM workflow_runs WHERE id = $1`, waiter.id).Scan(&waitingOn); err != nil || waitingOn != "" {
+		t.Fatalf("waiter still waits on %q (err=%v)", waitingOn, err)
+	}
+	var eventText string
+	if err := g.d.Owner.QueryRow(ctx, `SELECT text FROM workflow_run_events WHERE run_id = $1 AND kind = 'message' ORDER BY id DESC LIMIT 1`, waiter.id).Scan(&eventText); err != nil {
+		t.Fatalf("waiter has no notice event after holder failed verification: %v", err)
+	}
+	if !strings.Contains(eventText, holder.id) || !strings.Contains(eventText, workflow.Failed) {
+		t.Fatalf("waiter notice event = %q, want holder id %s and status %s", eventText, holder.id, workflow.Failed)
+	}
+	told := g.lastMessage(waiter.id)
+	if !strings.Contains(told, holder.id) || !strings.Contains(told, workflow.Failed) || !strings.Contains(strings.ToLower(told), "claim") {
+		t.Fatalf("waiter resume message = %q, want holder id %s, status %s, and claim notice", told, holder.id, workflow.Failed)
+	}
+}

@@ -447,6 +447,7 @@ func (e *Engine) finishLand(ctx context.Context, c fleet.Command, res hostclient
 	var account int64
 	var repo string
 	var notice *landNotice
+	ctx, flushEnded := e.collectEndedRuns(ctx)
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		if err := lockQueue(ctx, tx, c.Host); err != nil {
 			return err
@@ -555,8 +556,12 @@ func (e *Engine) finishLand(ctx context.Context, c fleet.Command, res hostclient
 		}
 		return e.sendBackFromLand(ctx, tx, r, q)
 	})
-	if err != nil || repo == "" {
+	if err != nil {
 		return err
+	}
+	flushEnded()
+	if repo == "" {
+		return nil
 	}
 	if notice != nil {
 		e.tellSiblingsBestEffort(ctx, *notice)
