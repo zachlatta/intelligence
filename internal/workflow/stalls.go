@@ -12,12 +12,6 @@ import (
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
-// Startup retries and admission own their states. Recheck this predicate under
-// the row lock so another reconciler cannot change eligibility between the scan and delivery.
-// The watchdog reads Paseo agents, so it watches only paseo runs.
-// A run waiting (status --waiting-on <run id>) on another live run of its account, such as a
-// claim holder waiting on Zach (claim_wait.go), is left alone until that run is over: the holder's
-// land notice wakes it, and a nudge to continue would contradict its wait.
 // notWaitingOnLiveRun excludes a run waiting (status --waiting-on <run id>) on another live run
 // of its account, such as a claim holder waiting on Zach (claim_wait.go): Intelligence wakes it
 // when that run lands or ends, and a nudge while the holder is live would contradict its wait.
@@ -28,6 +22,10 @@ const notWaitingOnLiveRun = `NOT EXISTS (SELECT 1 FROM workflow_runs w WHERE w.a
    THEN btrim(r.activity_waiting_on)::uuid END
   AND w.status NOT IN ` + overStatuses + `)`
 
+// Startup retries and admission own their states. Recheck this predicate under
+// the row lock so another reconciler cannot change eligibility between the scan and delivery.
+// The watchdog reads Paseo agents, so it watches only paseo runs, and leaves alone a run waiting
+// on another live run (notWaitingOnLiveRun).
 const stallEligible = `r.runtime='paseo' AND r.status='running' AND r.pending_command IS NULL
  AND r.start_retry_at IS NULL AND NOT r.start_retry_queued
  AND ` + notWaitingOnLiveRun
