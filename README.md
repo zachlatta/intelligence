@@ -1702,17 +1702,25 @@ renders MCP Apps, such as T3 Code, shows a proposal or a run's waiting ask inlin
   cookie, `sameOrigin`, `application/json` and a per-session, per-proposal `X-CSRF-Token` derived
   with HMAC-SHA256 from the raw cookie token (never stored in Postgres, so read-only SQL cannot
   read or compute it). `Authorization` headers and main `SameSite=Lax` browser cookies are refused
-  on `/embed/*`, and embed cookies are refused on main Intelligence routes. Without `PUBLIC_URL`,
-  third-party/partitioned cookies, `allow-same-origin` on the host sandbox, or a frame that loads,
-  the card hides the frame and falls back to **Open in Intelligence** (`ui/open-link`) and live
-  polling.
+  on `/embed/*`, and embed cookies are refused on main Intelligence routes. Hosts whose sandbox
+  omits `allow-same-origin` (T3 Code uses `allow-scripts allow-forms`) give the frame an opaque
+  origin, where `fetch()` cannot carry the cookie, so there the panel submits native HTML forms to
+  `POST /embed/form/session`, `/embed/form/signout` and
+  `/embed/form/workflow-proposals/{id}/approve|reject` instead. These are the one exception to
+  "writes are JSON API calls": they take `application/x-www-form-urlencoded`, accept only
+  `Sec-Fetch-Mode: navigate` (iframe or document) from the same origin or `Origin: null` (any named
+  cross-site origin is refused), require the same embed cookie and the same per-proposal or logout
+  CSRF token as a `csrf_token` field, refuse `Authorization` headers, and answer with a `303` back to
+  the panel. Without `PUBLIC_URL`, third-party/partitioned cookies, or a frame that loads, the card
+  hides the frame and falls back to **Open in Intelligence** (`ui/open-link`) and live polling.
 
 Threat model. Approval stays behind an authenticated human browser session; the MCP token adds no
 write path. An MCP token still authorizes no approval, rejection, undo, sign-off or answer, no MCP
 tool does those, `resources/read` returns no secrets or CSRF tokens, and `/embed/*` refuses any
 `Authorization` header. The inner approval iframe runs on Intelligence's own origin, isolated by
-Same-Origin Policy from both the outer MCP App iframe and the host, and never accepts action
-commands over `postMessage`. Everything the outer card shows is set as text, never parsed as HTML;
+Same-Origin Policy from both the outer MCP App iframe and the host (or, under a sandbox without
+`allow-same-origin`, on an opaque origin whose HttpOnly cookie and server-rendered CSRF token no
+other frame can read), and never accepts action commands over `postMessage`. Everything the outer card shows is set as text, never parsed as HTML;
 it interpolates only checked UUIDs into its SQL; it has no network access of its own. Tests:
 `TestMCPApps*`, `TestMCPEmbed*`, `TestMCPReviewApp*`, `ts/mcp_app.test.ts`, `TestMCPAppBrowser`
 and `TestMCPEmbedApprovalBrowser` (set `MCP_APP_BROWSER_OUT`) in headless Chromium.
