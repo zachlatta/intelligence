@@ -112,7 +112,10 @@ window.addEventListener("message", (ev: MessageEvent) => {
       onEmbedMessage(ev.data);
       return;
     }
-    if (ev.origin === "null" && isObj(ev.data) && ev.data.type === "intelligence:embed-unavailable") {
+    // When this outer MCP App frame itself has an opaque origin (sandbox without allow-same-origin),
+    // its child embed iframe inherits the opaque origin ("null"). ev.source already pins the sender
+    // to our own embedFrame.contentWindow, and onEmbedMessage only handles passive UI signals.
+    if (ev.origin === "null" && (window.origin === "null" || (isObj(ev.data) && ev.data.type === "intelligence:embed-unavailable"))) {
       onEmbedMessage(ev.data);
       return;
     }
@@ -162,7 +165,7 @@ function applyHostContext(ctx: Obj): void {
     root.dataset.theme = ctx.theme;
     root.style.colorScheme = ctx.theme;
     if (embedFrame?.contentWindow && EMBED_ORIGIN) {
-      embedFrame.contentWindow.postMessage({ type: "intelligence:embed-theme", theme: currentTheme }, EMBED_ORIGIN);
+      embedFrame.contentWindow.postMessage({ type: "intelligence:embed-theme", theme: currentTheme }, window.origin === "null" ? "*" : EMBED_ORIGIN);
     }
   }
   const styles = isObj(ctx.styles) ? ctx.styles : {};
@@ -389,7 +392,7 @@ function onEmbedMessage(raw: unknown): void {
       embedState = "ready";
       if (embedFrame) embedFrame.classList.remove("pending");
       if (currentTheme && embedFrame?.contentWindow && EMBED_ORIGIN) {
-        embedFrame.contentWindow.postMessage({ type: "intelligence:embed-theme", theme: currentTheme }, EMBED_ORIGIN);
+        embedFrame.contentWindow.postMessage({ type: "intelligence:embed-theme", theme: currentTheme }, window.origin === "null" ? "*" : EMBED_ORIGIN);
       }
       if (footEl) footEl.textContent = footText();
       reportSize();

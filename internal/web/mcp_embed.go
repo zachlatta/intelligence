@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"html/template"
+	"mime"
 	"net/http"
 	"net/url"
 	"strings"
@@ -129,8 +130,69 @@ func (a *app) mcpEmbedRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /embed/workflow-proposals/{id}", a.embedProposalPage)
 	mux.HandleFunc("POST /embed/api/session", a.embedSignIn)
 	mux.HandleFunc("DELETE /embed/api/session", a.embedSignOut)
+	mux.HandleFunc("POST /embed/form/session", a.embedFormSignIn)
+	mux.HandleFunc("POST /embed/form/signout", a.embedFormSignOut)
 	for _, action := range []string{"approve", "reject"} {
 		mux.HandleFunc("POST /embed/api/workflow-proposals/{id}/"+action, a.embedDecideProposal(action))
+		mux.HandleFunc("POST /embed/form/workflow-proposals/{id}/"+action, a.embedFormDecideProposal(action))
+	}
+}
+
+func embedFormOriginAllowed(r *http.Request) bool {
+	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mt != "application/x-www-form-urlencoded" {
+		return false
+	}
+	if mode := r.Header.Get("Sec-Fetch-Mode"); mode != "" && mode != "navigate" {
+		return false
+	}
+	if dest := r.Header.Get("Sec-Fetch-Dest"); dest != "" && dest != "iframe" && dest != "document" {
+		return false
+	}
+	if sameOrigin(r) {
+		return true
+	}
+	// In a nested sandbox without allow-same-origin (e.g. allow-scripts allow-forms),
+	// browsers send Origin: null and Sec-Fetch-Site: cross-site on native form posts.
+	// Named cross-site origins (e.g. https://evil.example) are always refused.
+	return r.Header.Get("Origin") == "null"
+}
+
+func normalizeEmbedTheme(raw string) string {
+	if raw == "light" || raw == "dark" {
+		return raw
+	}
+	return ""
+}
+
+func embedRedirectURL(proposalID, theme string, extra url.Values) string {
+	q := url.Values{}
+	for k, vals := range extra {
+		for _, v := range vals {
+			q.Add(k, v)
+		}
+	}
+	if t := normalizeEmbedTheme(theme); t != "" {
+		q.Set("theme", t)
+	}
+	path := "/embed/workflow-proposals/" + proposalID
+	if enc := q.Encode(); enc != "" {
+		return path + "?" + enc
+	}
+	return path
+}
+
+func embedErrorMessage(code string) string {
+	switch code {
+	case "invalid_credentials":
+		return "Invalid username or password."
+	case "signin_failed":
+		return "Could not sign in. Please try again."
+	case "decide_failed":
+		return "Could not record decision. The proposal may have changed or expired."
+	case "signout_failed":
+		return "Could not sign out. Please try again."
+	default:
+		return ""
 	}
 }
 
@@ -157,6 +219,8 @@ type embedProposalPageData struct {
 	SecretSlots       []workflow.SecretRequest
 	CSRF              string
 	LogoutCSRF        string
+	Decided           string
+	Error             string
 }
 
 func embedOperationLabel(op string) string {
@@ -225,14 +289,12 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid proposal id", http.StatusBadRequest)
 		return
 	}
-	theme := r.URL.Query().Get("theme")
-	if theme != "light" && theme != "dark" {
-		theme = ""
-	}
+	theme := normalizeEmbedTheme(r.URL.Query().Get("theme"))
 	data := embedProposalPageData{
 		State:      "signed-out",
 		Theme:      theme,
 		ProposalID: id,
+		Error:      embedErrorMessage(r.URL.Query().Get("err")),
 	}
 	v, tok, err := a.embedViewerOf(r)
 	if err != nil && !errors.Is(err, accounts.ErrNoSession) {
@@ -267,6 +329,16 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 			data.OperationLabel = embedOperationLabel(data.Operation)
 			data.SummaryBrief = summaryBrief(data.Summary)
 			data.Pending = data.Status == "pending"
+			switch r.URL.Query().Get("decided") {
+			case "approve":
+				if data.Status == "applied" {
+					data.Decided = "approve"
+				}
+			case "reject":
+				if data.Status == "rejected" {
+					data.Decided = "reject"
+				}
+			}
 			data.SecretsConfigured = a.cfg.SecretBox != nil
 			data.CSRF = embedCSRFToken(tok, "proposal:"+id)
 			if len(slotsJSON) > 0 {
@@ -423,5 +495,147 @@ func (a *app) embedDecideProposal(action string) http.HandlerFunc {
 			return
 		}
 		writeJSON(w, decideProposalResponse{Decision: action})
+	}
+}
+
+func parseEmbedForm(w http.ResponseWriter, r *http.Request) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form body", http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+func (a *app) embedFormSignIn(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !refuseEmbedAuthHeader(w, r) {
+		return
+	}
+	if !embedFormOriginAllowed(r) {
+		http.Error(w, "cross-site request refused", http.StatusForbidden)
+		return
+	}
+	if !parseEmbedForm(w, r) {
+		return
+	}
+	proposalID := r.PostForm.Get("proposal_id")
+	if !proposalIDRe.MatchString(proposalID) {
+		http.Error(w, "invalid proposal id", http.StatusBadRequest)
+		return
+	}
+	theme := r.PostForm.Get("theme")
+	acct, err := a.store.Authenticate(r.Context(), r.PostForm.Get("username"), r.PostForm.Get("password"))
+	if err != nil {
+		code := "signin_failed"
+		if errors.Is(err, accounts.ErrBadCredentials) {
+			code = "invalid_credentials"
+		}
+		http.Redirect(w, r, embedRedirectURL(proposalID, theme, url.Values{"err": {code}}), http.StatusSeeOther)
+		return
+	}
+	tok, expires, err := a.store.StartEmbedSession(r.Context(), acct, accounts.SessionMetadata{
+		UserAgent:       r.UserAgent(),
+		CreatedFromPath: "/embed",
+	})
+	if err != nil {
+		http.Redirect(w, r, embedRedirectURL(proposalID, theme, url.Values{"err": {"signin_failed"}}), http.StatusSeeOther)
+		return
+	}
+	http.SetCookie(w, embedSessionCookieFor(tok, expires))
+	http.Redirect(w, r, embedRedirectURL(proposalID, theme, url.Values{"signed_in": {"1"}}), http.StatusSeeOther)
+}
+
+func (a *app) embedFormSignOut(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !refuseEmbedAuthHeader(w, r) {
+		return
+	}
+	if !embedFormOriginAllowed(r) {
+		http.Error(w, "cross-site request refused", http.StatusForbidden)
+		return
+	}
+	if !parseEmbedForm(w, r) {
+		return
+	}
+	proposalID := r.PostForm.Get("proposal_id")
+	if !proposalIDRe.MatchString(proposalID) {
+		http.Error(w, "invalid proposal id", http.StatusBadRequest)
+		return
+	}
+	theme := r.PostForm.Get("theme")
+	_, tok, err := a.embedViewerOf(r)
+	if errors.Is(err, accounts.ErrNoSession) {
+		http.Error(w, "not signed in", http.StatusUnauthorized)
+		return
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !validEmbedCSRF(tok, "session:logout", r.PostForm.Get("csrf_token")) {
+		http.Error(w, "invalid CSRF token", http.StatusForbidden)
+		return
+	}
+	if err := a.store.EndSession(r.Context(), tok); err != nil {
+		http.Redirect(w, r, embedRedirectURL(proposalID, theme, url.Values{"err": {"signout_failed"}}), http.StatusSeeOther)
+		return
+	}
+	http.SetCookie(w, clearEmbedSessionCookie())
+	http.Redirect(w, r, embedRedirectURL(proposalID, theme, nil), http.StatusSeeOther)
+}
+
+func (a *app) embedFormDecideProposal(action string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if !refuseEmbedAuthHeader(w, r) {
+			return
+		}
+		if !embedFormOriginAllowed(r) {
+			http.Error(w, "cross-site request refused", http.StatusForbidden)
+			return
+		}
+		if !parseEmbedForm(w, r) {
+			return
+		}
+		v, tok, err := a.embedViewerOf(r)
+		if errors.Is(err, accounts.ErrNoSession) {
+			http.Error(w, "sign in first", http.StatusUnauthorized)
+			return
+		}
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		id := r.PathValue("id")
+		if !proposalIDRe.MatchString(id) {
+			http.Error(w, "invalid proposal id", http.StatusBadRequest)
+			return
+		}
+		if !validEmbedCSRF(tok, "proposal:"+id, r.PostForm.Get("csrf_token")) {
+			http.Error(w, "invalid CSRF token", http.StatusForbidden)
+			return
+		}
+		theme := r.PostForm.Get("theme")
+		var reason string
+		var secrets []workflow.LaunchSecretSubmission
+		if action == "reject" {
+			reason = strings.TrimSpace(r.PostForm.Get("reason"))
+		} else {
+			for key, vals := range r.PostForm {
+				if !strings.HasPrefix(key, "secret:") || len(vals) == 0 || vals[0] == "" {
+					continue
+				}
+				name := strings.TrimPrefix(key, "secret:")
+				if name != "" {
+					secrets = append(secrets, workflow.LaunchSecretSubmission{Name: name, Value: vals[0]})
+				}
+			}
+		}
+		if err := a.wf.DecideWithSecrets(r.Context(), v.acct.ID, v.acct.Username, id, action, reason, secrets); err != nil {
+			http.Redirect(w, r, embedRedirectURL(id, theme, url.Values{"err": {"decide_failed"}}), http.StatusSeeOther)
+			return
+		}
+		http.Redirect(w, r, embedRedirectURL(id, theme, url.Values{"decided": {action}}), http.StatusSeeOther)
 	}
 }

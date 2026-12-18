@@ -40,19 +40,27 @@
   function init() {
     if (!rootEl)
       return;
-    if (window.origin === "null") {
-      postToParent({ type: "intelligence:embed-unavailable", reason: "opaque-origin" });
-      return;
-    }
+    const opaqueOrigin = window.origin === "null";
+    let submitting = false;
     const state = rootEl.dataset.state ?? "";
     const proposalID = rootEl.dataset.proposalId ?? "";
     const csrf = rootEl.dataset.csrf ?? "";
     const logoutCSRF = rootEl.dataset.logoutCsrf ?? "";
+    const decided = rootEl.dataset.decided ?? "";
     const params = new URLSearchParams(window.location.search);
     if (params.get("signed_in") === "1" && state === "signed-out") {
       setError("Embedded sign-in cookies are blocked here; use Open in Intelligence.");
       postToParent({ type: "intelligence:embed-unavailable", reason: "cookies-blocked" });
       return;
+    }
+    function guardNativeSubmit(ev) {
+      if (submitting) {
+        ev.preventDefault();
+        return false;
+      }
+      submitting = true;
+      setTimeout(() => setButtonsDisabled(true), 0);
+      return true;
     }
     window.addEventListener("message", (ev) => {
       if (ev.source !== window.parent)
@@ -63,6 +71,9 @@
       if (data.theme === "dark" || data.theme === "light") {
         document.documentElement.dataset.theme = data.theme;
         document.documentElement.style.colorScheme = data.theme;
+        document.querySelectorAll('input[name="theme"]').forEach((input) => {
+          input.value = data.theme;
+        });
       }
     });
     if (typeof ResizeObserver !== "undefined") {
@@ -71,6 +82,10 @@
     const signinForm = document.getElementById("signin-form");
     if (signinForm) {
       signinForm.addEventListener("submit", async (ev) => {
+        if (opaqueOrigin) {
+          guardNativeSubmit(ev);
+          return;
+        }
         ev.preventDefault();
         setError("");
         const username = document.getElementById("username")?.value ?? "";
@@ -95,9 +110,14 @@
         }
       });
     }
-    const signoutBtn = document.querySelector('[data-action="signout"]');
-    if (signoutBtn) {
-      signoutBtn.addEventListener("click", async () => {
+    const signoutForm = document.querySelector("form.signout-form");
+    if (signoutForm) {
+      signoutForm.addEventListener("submit", async (ev) => {
+        if (opaqueOrigin) {
+          guardNativeSubmit(ev);
+          return;
+        }
+        ev.preventDefault();
         setError("");
         setButtonsDisabled(true);
         try {
@@ -193,17 +213,28 @@
         setButtonsDisabled(false);
       }
     }
-    const confirmApproveBtn = document.querySelector('[data-action="confirm-approve"]');
-    if (confirmApproveBtn) {
-      confirmApproveBtn.addEventListener("click", () => {
+    if (approveBox) {
+      approveBox.addEventListener("submit", (ev) => {
+        if (opaqueOrigin) {
+          guardNativeSubmit(ev);
+          return;
+        }
+        ev.preventDefault();
         decide("approve");
       });
     }
-    const confirmRejectBtn = document.querySelector('[data-action="confirm-reject"]');
-    if (confirmRejectBtn) {
-      confirmRejectBtn.addEventListener("click", () => {
+    if (rejectBox) {
+      rejectBox.addEventListener("submit", (ev) => {
+        if (opaqueOrigin) {
+          guardNativeSubmit(ev);
+          return;
+        }
+        ev.preventDefault();
         decide("reject");
       });
+    }
+    if (decided === "approve" || decided === "reject") {
+      postToParent({ type: "intelligence:embed-decided", proposalId: proposalID, decision: decided });
     }
     postToParent({ type: "intelligence:embed-ready" });
     reportHeight();

@@ -301,6 +301,186 @@ func TestMCPEmbedApprovalSecurityBoundaryAndFlow(t *testing.T) {
 	}
 }
 
+func TestMCPEmbedFormFlowAndSecurityBoundary(t *testing.T) {
+	t.Parallel()
+	h, d := dbServerWithPublicURL(t, "https://intel.example.test")
+	host := sendReport(t, h, wfReport())
+	wf := fixedWorkflow(t, h)
+	_, mcpToken := mintMCP(t, h)
+
+	propose := func(summary string) string {
+		got := mcpOK(t, h, mcpToken, "propose_mutation", map[string]any{
+			"operation":  "run",
+			"workflowId": wf,
+			"input":      "Ship " + summary,
+			"summary":    summary,
+		})
+		var res struct{ ID string }
+		if err := json.Unmarshal([]byte(got), &res); err != nil || res.ID == "" {
+			t.Fatalf("propose %s: %s %v", summary, got, err)
+		}
+		return res.ID
+	}
+	propApprove := propose("Opaque approve")
+	propReject := propose("Opaque reject")
+
+	opaqueFormHeaders := map[string]string{
+		"Content-Type":   "application/x-www-form-urlencoded",
+		"Origin":         "null",
+		"Sec-Fetch-Site": "cross-site",
+		"Sec-Fetch-Mode": "navigate",
+		"Sec-Fetch-Dest": "iframe",
+	}
+
+	// 1. Bearer tokens are refused on every /embed/form/ route.
+	formCreds := "proposal_id=" + propApprove + "&username=someone&password=" + testPassword
+	for _, tc := range []struct{ path, body string }{
+		{"/embed/form/session", formCreds},
+		{"/embed/form/signout", "proposal_id=" + propApprove},
+		{"/embed/form/workflow-proposals/" + propApprove + "/approve", ""},
+		{"/embed/form/workflow-proposals/" + propApprove + "/reject", ""},
+	} {
+		hdrs := map[string]string{
+			"Authorization":  "Bearer " + mcpToken,
+			"Content-Type":   "application/x-www-form-urlencoded",
+			"Origin":         "null",
+			"Sec-Fetch-Site": "cross-site",
+			"Sec-Fetch-Mode": "navigate",
+			"Sec-Fetch-Dest": "iframe",
+		}
+		if r := call(t, anon(h), "POST", tc.path, tc.body, hdrs); r.Code != http.StatusUnauthorized {
+			t.Errorf("POST %s with bearer = %d %s, want 401", tc.path, r.Code, r.Body)
+		}
+	}
+
+	// 2. Named cross-site origin and non-navigate fetch mode are refused (403).
+	for name, hdrs := range map[string]map[string]string{
+		"evil origin": {
+			"Content-Type":   "application/x-www-form-urlencoded",
+			"Origin":         "https://evil.example",
+			"Sec-Fetch-Site": "cross-site",
+			"Sec-Fetch-Mode": "navigate",
+			"Sec-Fetch-Dest": "iframe",
+		},
+		"cors fetch from null": {
+			"Content-Type":   "application/x-www-form-urlencoded",
+			"Origin":         "null",
+			"Sec-Fetch-Site": "cross-site",
+			"Sec-Fetch-Mode": "cors",
+			"Sec-Fetch-Dest": "empty",
+		},
+		"json content type": {
+			"Content-Type":   "application/json",
+			"Origin":         "null",
+			"Sec-Fetch-Site": "cross-site",
+			"Sec-Fetch-Mode": "navigate",
+			"Sec-Fetch-Dest": "iframe",
+		},
+	} {
+		if r := call(t, anon(h), "POST", "/embed/form/session", formCreds, hdrs); r.Code != http.StatusForbidden {
+			t.Errorf("sign-in (%s) = %d %s, want 403", name, r.Code, r.Body)
+		}
+	}
+
+	// 3. Opaque-origin form sign-in sets the partitioned embed cookie and redirects back with signed_in=1.
+	signInRes := call(t, anon(h), "POST", "/embed/form/session", formCreds+"&theme=dark", opaqueFormHeaders)
+	if signInRes.Code != http.StatusSeeOther {
+		t.Fatalf("opaque form sign-in = %d %s, want 303", signInRes.Code, signInRes.Body)
+	}
+	if loc := signInRes.Header().Get("Location"); loc != "/embed/workflow-proposals/"+propApprove+"?signed_in=1&theme=dark" {
+		t.Errorf("sign-in redirect = %q", loc)
+	}
+	var embedCookie *http.Cookie
+	for _, c := range signInRes.Result().Cookies() {
+		if c.Name == embedSessionCookie {
+			embedCookie = c
+		}
+	}
+	if embedCookie == nil || !embedCookie.HttpOnly || !embedCookie.Secure || embedCookie.SameSite != http.SameSiteNoneMode || !embedCookie.Partitioned || embedCookie.Path != "/embed/" {
+		t.Fatalf("unexpected embed cookie: %+v", embedCookie)
+	}
+	withEmbedCookie := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.AddCookie(embedCookie)
+		anon(h).ServeHTTP(w, r)
+	})
+
+	// 4. Main browser cookie is NOT accepted on /embed/form/ routes.
+	mainCookie := signInAs(t, h)
+	withMainCookie := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.AddCookie(mainCookie)
+		anon(h).ServeHTTP(w, r)
+	})
+	if r := call(t, withMainCookie, "POST", "/embed/form/workflow-proposals/"+propApprove+"/approve", "csrf_token=x", opaqueFormHeaders); r.Code != http.StatusUnauthorized {
+		t.Errorf("main cookie on embed form approve = %d %s, want 401", r.Code, r.Body)
+	}
+
+	// 5. Read per-proposal CSRF tokens from the rendered embed pages.
+	page1 := call(t, withEmbedCookie, "GET", "/embed/workflow-proposals/"+propApprove, "", nil)
+	csrf1 := embedCSRFRe.FindStringSubmatch(page1.Body.String())[1]
+	logoutCSRF := embedLogoutCSRFRe.FindStringSubmatch(page1.Body.String())[1]
+	page2 := call(t, withEmbedCookie, "GET", "/embed/workflow-proposals/"+propReject, "", nil)
+	csrf2 := embedCSRFRe.FindStringSubmatch(page2.Body.String())[1]
+
+	// 6. Missing, wrong, cross-proposal, and logout CSRF tokens are refused (403) on opaque form decide.
+	for name, tok := range map[string]string{
+		"missing":        "",
+		"wrong":          "bad",
+		"other proposal": csrf2,
+		"logout csrf":    logoutCSRF,
+	} {
+		r := call(t, withEmbedCookie, "POST", "/embed/form/workflow-proposals/"+propApprove+"/approve", "csrf_token="+tok, opaqueFormHeaders)
+		if r.Code != http.StatusForbidden {
+			t.Errorf("opaque form approve (%s csrf) = %d %s, want 403", name, r.Code, r.Body)
+		}
+	}
+
+	// 7. Valid opaque-origin form approve with matching CSRF succeeds and redirects with decided=approve.
+	appRes := call(t, withEmbedCookie, "POST", "/embed/form/workflow-proposals/"+propApprove+"/approve", "csrf_token="+csrf1+"&theme=dark", opaqueFormHeaders)
+	if appRes.Code != http.StatusSeeOther {
+		t.Fatalf("opaque form approve = %d %s, want 303", appRes.Code, appRes.Body)
+	}
+	if loc := appRes.Header().Get("Location"); loc != "/embed/workflow-proposals/"+propApprove+"?decided=approve&theme=dark" {
+		t.Errorf("approve redirect = %q", loc)
+	}
+	succeed(t, host, host.command(), `{"workspaceId":"w-opaque","agentId":"orch-opaque"}`)
+	var status string
+	if err := d.Owner.QueryRow(t.Context(), "SELECT status FROM workflow_proposals WHERE id=$1", propApprove).Scan(&status); err != nil || status != "applied" {
+		t.Fatalf("approved proposal status = %q %v", status, err)
+	}
+	// Redirected page reflects data-decided="approve" only once settled.
+	afterApp := call(t, withEmbedCookie, "GET", "/embed/workflow-proposals/"+propApprove+"?decided=approve", "", nil)
+	if !strings.Contains(afterApp.Body.String(), `data-decided="approve"`) {
+		t.Errorf("settled page missing data-decided=approve: %s", afterApp.Body)
+	}
+	// Spoofing ?decided=approve on a still-pending proposal must NOT emit data-decided.
+	spoofPending := call(t, withEmbedCookie, "GET", "/embed/workflow-proposals/"+propReject+"?decided=approve", "", nil)
+	if strings.Contains(spoofPending.Body.String(), `data-decided="approve"`) {
+		t.Errorf("pending proposal emitted spoofed data-decided")
+	}
+
+	// 8. Valid opaque-origin form reject with reason succeeds and redirects with decided=reject.
+	rejRes := call(t, withEmbedCookie, "POST", "/embed/form/workflow-proposals/"+propReject+"/reject", "csrf_token="+csrf2+"&reason=not+ready", opaqueFormHeaders)
+	if rejRes.Code != http.StatusSeeOther {
+		t.Fatalf("opaque form reject = %d %s, want 303", rejRes.Code, rejRes.Body)
+	}
+	if err := d.Owner.QueryRow(t.Context(), "SELECT status FROM workflow_proposals WHERE id=$1", propReject).Scan(&status); err != nil || status != "rejected" {
+		t.Fatalf("rejected proposal status = %q %v", status, err)
+	}
+
+	// 9. Opaque-origin form sign-out requires logout CSRF and revokes the embed session.
+	if r := call(t, withEmbedCookie, "POST", "/embed/form/signout", "proposal_id="+propApprove, opaqueFormHeaders); r.Code != http.StatusForbidden {
+		t.Errorf("form signout without csrf = %d, want 403", r.Code)
+	}
+	outRes := call(t, withEmbedCookie, "POST", "/embed/form/signout", "proposal_id="+propApprove+"&csrf_token="+logoutCSRF, opaqueFormHeaders)
+	if outRes.Code != http.StatusSeeOther {
+		t.Fatalf("form signout = %d %s, want 303", outRes.Code, outRes.Body)
+	}
+	afterOut := call(t, withEmbedCookie, "GET", "/embed/workflow-proposals/"+propApprove, "", nil)
+	if !strings.Contains(afterOut.Body.String(), `data-state="signed-out"`) {
+		t.Errorf("still signed in after opaque form signout")
+	}
+}
+
 // TestMCPEmbedApprovalBrowser runs testdata/mcp_embed_browser.py in headless Chromium:
 // an MCP Apps host (like T3 Code v0.1.14+) renders ui://intelligence/review with frame-src
 // from _meta.ui.csp.frameDomains, signs into the framed Intelligence page, approves a
@@ -333,21 +513,35 @@ func TestMCPEmbedApprovalBrowser(t *testing.T) {
 		t.Fatalf("workflow: %d %s", rec.Code, rec.Body)
 	}
 	_, token := mintMCP(t, h)
-	var proposed struct{ ID string }
-	if err := json.Unmarshal([]byte(mcpOK(t, h, token, "propose_mutation", map[string]any{
-		"operation": "run", "workflowId": wf.ID, "summary": "Ship the release notes for 4.2",
-		"input": "Write the 4.2 release notes from the merged changes since 4.1.\n\nKeep each entry to one line and group them by area.",
-	})), &proposed); err != nil {
-		t.Fatal(err)
+	propose := func(summary, input string) string {
+		var p struct{ ID string }
+		if err := json.Unmarshal([]byte(mcpOK(t, h, token, "propose_mutation", map[string]any{
+			"operation": "run", "workflowId": wf.ID, "summary": summary, "input": input,
+		})), &p); err != nil {
+			t.Fatal(err)
+		}
+		return p.ID
 	}
+	propSameOrigin := propose(
+		"Ship the release notes for 4.2",
+		"Write the 4.2 release notes from the merged changes since 4.1.\n\nKeep each entry to one line and group them by area.",
+	)
+	propNestedApprove := propose(
+		"Nested sandbox inline approve",
+		"Verify opaque-origin nested sandbox approval works without allow-same-origin.",
+	)
+	propDirectReject := propose(
+		"Direct html_render inline reject",
+		"Verify direct /embed/workflow-proposals/{id} panel works in T3 html_render without MCP.",
+	)
 	mcpOK(t, h, token, "workflow_prefill", map[string]any{
-		"target": proposed.ID, "recommend": "approve",
+		"target": propSameOrigin, "recommend": "approve",
 		"note": "Small and self-contained; ready to approve inline.",
 	})
 
 	cmd := exec.CommandContext(t.Context(), "uv", "run", "--with", "playwright", "python",
 		filepath.Join("testdata", "mcp_embed_browser.py"),
-		baseURL, token, proposed.ID, "someone", testPassword, out)
+		baseURL, token, propSameOrigin, propNestedApprove, propDirectReject, "someone", testPassword, out)
 	cmd.Env = os.Environ()
 	b, err := cmd.CombinedOutput()
 	if err != nil {
@@ -357,9 +551,15 @@ func TestMCPEmbedApprovalBrowser(t *testing.T) {
 		}
 		t.Fatalf("MCP embed browser check failed: %v\n%s", err, b)
 	}
-	var status string
-	if err := d.Owner.QueryRow(t.Context(), "SELECT status FROM workflow_proposals WHERE id=$1", proposed.ID).Scan(&status); err != nil || status != "applied" {
-		t.Fatalf("proposal status after inline approval = %q %v", status, err)
+	for _, want := range []struct{ id, status string }{
+		{propSameOrigin, "applied"},
+		{propNestedApprove, "applied"},
+		{propDirectReject, "rejected"},
+	} {
+		var status string
+		if err := d.Owner.QueryRow(t.Context(), "SELECT status FROM workflow_proposals WHERE id=$1", want.id).Scan(&status); err != nil || status != want.status {
+			t.Fatalf("proposal %s status = %q %v, want %q", want.id, status, err, want.status)
+		}
 	}
 }
 

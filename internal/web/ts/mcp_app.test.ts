@@ -298,4 +298,57 @@ describe("mcp review app", () => {
     expect(document.querySelector("iframe.embed-frame")).toBeNull();
     expect(text()).toContain("this card cannot approve anything");
   });
+
+  test("accepts opaque-origin embed messages when the outer MCP App itself has an opaque origin", async () => {
+    let status = "pending";
+    const h = start((sql) => {
+      if (sql.includes("mcp-app:proposal-")) {
+        return sqlResult({ id: PROPOSAL, operation: "run", effective_status: status, summary: "Ship it", workflow_name: "Deploy" });
+      }
+      return { isError: false, structuredContent: { columns: [], rows: [], rowCount: 0, truncated: false }, content: [] };
+    }, ORIGIN);
+    Object.defineProperty(env!.window, "origin", { configurable: true, value: "null" });
+    await settle();
+    h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}` } } });
+    await settle();
+
+    const frame = document.querySelector("iframe.embed-frame") as HTMLIFrameElement | null;
+    expect(frame).not.toBeNull();
+    expect(frame!.classList.contains("pending")).toBe(true);
+
+    // Messages from a named foreign origin are still ignored.
+    env!.window.dispatchEvent(new MessageEvent("message", {
+      origin: "https://evil.example",
+      source: frame!.contentWindow as unknown as Window,
+      data: { type: "intelligence:embed-ready" },
+    }) as never);
+    expect(frame!.classList.contains("pending")).toBe(true);
+
+    // Opaque-origin ready, height, and decided messages from our own embed frame are accepted.
+    env!.window.dispatchEvent(new MessageEvent("message", {
+      origin: "null",
+      source: frame!.contentWindow as unknown as Window,
+      data: { type: "intelligence:embed-ready" },
+    }) as never);
+    expect(frame!.classList.contains("pending")).toBe(false);
+    expect(text()).toContain("Intelligence’s own browser session");
+
+    env!.window.dispatchEvent(new MessageEvent("message", {
+      origin: "null",
+      source: frame!.contentWindow as unknown as Window,
+      data: { type: "intelligence:embed-height", height: 210 },
+    }) as never);
+    expect(frame!.style.height).toBe("210px");
+
+    const queriesBefore = h.queries.length;
+    status = "rejected";
+    env!.window.dispatchEvent(new MessageEvent("message", {
+      origin: "null",
+      source: frame!.contentWindow as unknown as Window,
+      data: { type: "intelligence:embed-decided", proposalId: PROPOSAL, decision: "reject" },
+    }) as never);
+    await settle();
+    expect(h.queries.length).toBeGreaterThan(queriesBefore);
+    expect(text()).toContain("Rejected");
+  });
 });

@@ -25,7 +25,7 @@ except Exception as exc:
     print(f"SKIP: playwright unavailable: {exc}")
     sys.exit(77)
 
-base, token, proposal_id, username, password, out_dir = sys.argv[1:7]
+base, token, proposal_id, nested_proposal_id, direct_reject_id, username, password, out_dir = sys.argv[1:9]
 os.makedirs(out_dir, exist_ok=True)
 
 
@@ -185,15 +185,101 @@ with sync_playwright() as p:
     page.wait_for_timeout(250)
     page.screenshot(path=os.path.join(out_dir, "embed-approved.png"), full_page=True)
 
-    # 2. Fallback check: an opaque-origin outer sandbox (allow-scripts only) falls back cleanly.
+    # 2. Real T3 Code nested sandbox (allow-scripts allow-forms, NO allow-same-origin) via MCP App.
+    # Use a fresh browser context so sign-in, partitioned cookie storage, and two-step approval are all verified from scratch.
+    ctx_nested = browser.new_context(viewport={"width": 760, "height": 900}, device_scale_factor=2)
+    page_nested = ctx_nested.new_page()
+    page_nested.on("pageerror", lambda e: errors.append(str(e)))
+    page_nested.expose_function("hostToolsCall", lambda raw: mcp("tools/call", json.loads(raw)))
+    page_nested.set_content(HOST)
+    nested_tool = {"isError": False, "structuredContent": {"id": nested_proposal_id, "approvalURL": f"{base}/workflow-proposals/{nested_proposal_id}"}}
+    page_nested.evaluate(HOST_JS, ["proposal", doc, THEME, {"operation": "run", "summary": "Nested sandbox inline approve"}, nested_tool, "allow-scripts allow-forms"])
+
+    outer_n = page_nested.frame_locator('iframe[data-name="proposal"]')
+    inner_n = outer_n.frame_locator('iframe.embed-frame')
+    outer_n.get_by_text("Waiting for your review").wait_for(timeout=10000)
+    inner_n.get_by_role("button", name="Sign in").wait_for(timeout=10000)
+    check(inner_n.locator("html").evaluate("() => window.origin") == "null", "nested sandbox inner frame did not have opaque origin")
+
+    # Sign in via native form POST inside the opaque-origin nested sandbox.
+    inner_n.locator("#username").fill(username)
+    inner_n.locator("#password").fill(password)
+    inner_n.get_by_role("button", name="Sign in").click()
+    inner_n.get_by_role("button", name="Approve").wait_for(timeout=10000)
+    outer_n.get_by_text("Intelligence’s own browser session").wait_for(timeout=5000)
+    inner_n.get_by_text("Nested sandbox inline approve").first.wait_for(timeout=5000)
+    page_nested.wait_for_timeout(250)
+    page_nested.screenshot(path=os.path.join(out_dir, "embed-nested-ready.png"), full_page=True)
+
+    # First click opens confirmation without approving.
+    inner_n.get_by_role("button", name="Approve").click()
+    inner_n.get_by_role("button", name="Confirm approve").wait_for(timeout=5000)
+    still_pending_n = mcp("tools/call", {"name": "query", "arguments": {"query": f"SELECT status FROM workflow_proposals WHERE id='{nested_proposal_id}'"}})
+    check(still_pending_n["structuredContent"]["rows"] == [["pending"]], f"single click approved in nested sandbox: {still_pending_n}")
+
+    # Second click approves inline via form POST and updates the outer MCP App card.
+    inner_n.get_by_role("button", name="Confirm approve").click()
+    outer_n.get_by_text("Approved").first.wait_for(timeout=10000)
+    outer_n.get_by_role("button", name="Open run").wait_for(timeout=10000)
+    page_nested.wait_for_timeout(250)
+    page_nested.screenshot(path=os.path.join(out_dir, "embed-nested-approved.png"), full_page=True)
+    ctx_nested.close()
+
+    # 3. Direct /embed/workflow-proposals/{id} panel inside T3 html_render (allow-scripts allow-forms, NO allow-same-origin, NO MCP card).
+    ctx_direct = browser.new_context(viewport={"width": 760, "height": 900}, device_scale_factor=2)
+    page_direct = ctx_direct.new_page()
+    page_direct.on("pageerror", lambda e: errors.append(str(e)))
+    direct_wrapper = f"""<!doctype html><html><body>
+      <div id="events"></div>
+      <iframe id="direct-embed" src="{base}/embed/workflow-proposals/{direct_reject_id}?theme=light" style="width:100%;border:0;height:120px;"></iframe>
+      <script>
+        const events = [];
+        window.addEventListener("message", ev => {{
+          const frame = document.getElementById("direct-embed");
+          if (ev.source !== frame.contentWindow) return;
+          events.push(ev.data);
+          if (ev.data && ev.data.type === "intelligence:embed-height" && typeof ev.data.height === "number") {{
+            frame.style.height = ev.data.height + "px";
+          }}
+          document.getElementById("events").textContent = JSON.stringify(events);
+        }});
+      </script>
+    </body></html>"""
+    page_direct.set_content('<!doctype html><html><body><iframe id="t3-html-render" sandbox="allow-scripts allow-forms" style="width:100%;height:700px;border:0;"></iframe></body></html>')
+    page_direct.evaluate("doc => { document.getElementById('t3-html-render').srcdoc = doc; }", direct_wrapper)
+    t3_outer = page_direct.frame_locator("#t3-html-render")
+    t3_inner = t3_outer.frame_locator("#direct-embed")
+    t3_inner.get_by_role("button", name="Sign in").wait_for(timeout=10000)
+    t3_inner.locator("#username").fill(username)
+    t3_inner.locator("#password").fill(password)
+    t3_inner.get_by_role("button", name="Sign in").click()
+    t3_inner.get_by_role("button", name="Reject").wait_for(timeout=10000)
+    t3_inner.get_by_text("Direct html_render inline reject").first.wait_for(timeout=5000)
+    t3_inner.get_by_role("button", name="Reject").click()
+    t3_inner.locator("#reject-reason").fill("Tested direct html_render reject")
+    t3_inner.get_by_role("button", name="Confirm reject").click()
+    t3_inner.get_by_text("Rejected").first.wait_for(timeout=10000)
+    page_direct.wait_for_timeout(250)
+    raw_events = json.loads(t3_outer.locator("#events").text_content() or "[]")
+    types = [e.get("type") for e in raw_events if isinstance(e, dict)]
+    check("intelligence:embed-ready" in types, f"direct embed missing ready event: {raw_events}")
+    check("intelligence:embed-height" in types, f"direct embed missing height event: {raw_events}")
+    decided_events = [e for e in raw_events if isinstance(e, dict) and e.get("type") == "intelligence:embed-decided"]
+    check(any(e.get("proposalId") == direct_reject_id and e.get("decision") == "reject" for e in decided_events), f"direct embed missing decided event: {raw_events}")
+    page_direct.screenshot(path=os.path.join(out_dir, "embed-direct-rejected.png"), full_page=True)
+    ctx_direct.close()
+
+    # 4. Fallback check: when frame-src blocks the embed frame, the card falls back cleanly.
     page2 = ctx.new_page()
     page2.on("pageerror", lambda e: errors.append(str(e)))
     page2.expose_function("hostToolsCall", lambda raw: mcp("tools/call", json.loads(raw)))
     page2.set_content(HOST)
-    page2.evaluate(HOST_JS, ["proposal", doc, THEME, {"operation": "run", "summary": "Ship the release notes"}, proposal_tool, "allow-scripts"])
+    blocked_doc = app["text"].replace("<head>", '<head><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; frame-src \'none\'">', 1)
+    page2.evaluate(HOST_JS, ["proposal", blocked_doc, THEME, {"operation": "run", "summary": "Ship the release notes"}, proposal_tool, "allow-scripts allow-forms"])
     outer2 = page2.frame_locator('iframe[data-name="proposal"]')
     outer2.get_by_text("this card cannot approve anything").wait_for(timeout=10000)
-    check(outer2.locator("iframe.embed-frame").count() == 0, "opaque-origin fallback did not remove embed frame")
+    page2.wait_for_timeout(5500)
+    check(outer2.locator("iframe.embed-frame").count() == 0, "blocked-frame fallback did not remove embed frame")
 
     check(not errors, f"page errors: {errors}")
     browser.close()

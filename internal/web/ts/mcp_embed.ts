@@ -49,24 +49,34 @@ async function readErrorText(resp: Response): Promise<string> {
 function init(): void {
   if (!rootEl) return;
 
-  // If the host's outer sandbox stripped allow-same-origin, this frame has an opaque
-  // origin ("null") and cannot hold cookies or pass sameOrigin checks. Tell the card
-  // to fall back to the external browser link.
-  if (window.origin === "null") {
-    postToParent({ type: "intelligence:embed-unavailable", reason: "opaque-origin" });
-    return;
-  }
+  // When an outer host sandbox omits allow-same-origin (e.g. T3 Code's allow-scripts allow-forms),
+  // this frame has an opaque origin ("null") so fetch() cannot carry cookies. Native HTML form
+  // POSTs to /embed/form/* still carry the HttpOnly Partitioned embed cookie and the per-proposal
+  // CSRF token rendered into this document.
+  const opaqueOrigin = window.origin === "null";
+  let submitting = false;
 
   const state = rootEl.dataset.state ?? "";
   const proposalID = rootEl.dataset.proposalId ?? "";
   const csrf = rootEl.dataset.csrf ?? "";
   const logoutCSRF = rootEl.dataset.logoutCsrf ?? "";
+  const decided = rootEl.dataset.decided ?? "";
 
   const params = new URLSearchParams(window.location.search);
   if (params.get("signed_in") === "1" && state === "signed-out") {
     setError("Embedded sign-in cookies are blocked here; use Open in Intelligence.");
     postToParent({ type: "intelligence:embed-unavailable", reason: "cookies-blocked" });
     return;
+  }
+
+  function guardNativeSubmit(ev: SubmitEvent): boolean {
+    if (submitting) {
+      ev.preventDefault();
+      return false;
+    }
+    submitting = true;
+    setTimeout(() => setButtonsDisabled(true), 0);
+    return true;
   }
 
   // Accept ONLY validated light/dark theme hints from the outer card; never actions.
@@ -77,6 +87,9 @@ function init(): void {
     if (data.theme === "dark" || data.theme === "light") {
       document.documentElement.dataset.theme = data.theme;
       document.documentElement.style.colorScheme = data.theme;
+      document.querySelectorAll<HTMLInputElement>('input[name="theme"]').forEach((input) => {
+        input.value = data.theme as string;
+      });
     }
   });
 
@@ -87,6 +100,10 @@ function init(): void {
   const signinForm = document.getElementById("signin-form") as HTMLFormElement | null;
   if (signinForm) {
     signinForm.addEventListener("submit", async (ev) => {
+      if (opaqueOrigin) {
+        guardNativeSubmit(ev);
+        return;
+      }
       ev.preventDefault();
       setError("");
       const username = (document.getElementById("username") as HTMLInputElement | null)?.value ?? "";
@@ -112,9 +129,14 @@ function init(): void {
     });
   }
 
-  const signoutBtn = document.querySelector<HTMLButtonElement>('[data-action="signout"]');
-  if (signoutBtn) {
-    signoutBtn.addEventListener("click", async () => {
+  const signoutForm = document.querySelector<HTMLFormElement>("form.signout-form");
+  if (signoutForm) {
+    signoutForm.addEventListener("submit", async (ev) => {
+      if (opaqueOrigin) {
+        guardNativeSubmit(ev);
+        return;
+      }
+      ev.preventDefault();
       setError("");
       setButtonsDisabled(true);
       try {
@@ -136,10 +158,10 @@ function init(): void {
     });
   }
 
-  const approveBox = document.getElementById("approve-box");
+  const approveBox = document.getElementById("approve-box") as HTMLFormElement | null;
   const toggleApprove = document.querySelector<HTMLButtonElement>('[data-action="toggle-approve"]');
   const cancelApprove = document.querySelector<HTMLButtonElement>('[data-action="cancel-approve"]');
-  const rejectBox = document.getElementById("reject-box");
+  const rejectBox = document.getElementById("reject-box") as HTMLFormElement | null;
   const toggleReject = document.querySelector<HTMLButtonElement>('[data-action="toggle-reject"]');
   const cancelReject = document.querySelector<HTMLButtonElement>('[data-action="cancel-reject"]');
   if (toggleApprove && approveBox) {
@@ -209,20 +231,31 @@ function init(): void {
     }
   }
 
-  const confirmApproveBtn = document.querySelector<HTMLButtonElement>('[data-action="confirm-approve"]');
-  if (confirmApproveBtn) {
-    confirmApproveBtn.addEventListener("click", () => {
+  if (approveBox) {
+    approveBox.addEventListener("submit", (ev) => {
+      if (opaqueOrigin) {
+        guardNativeSubmit(ev);
+        return;
+      }
+      ev.preventDefault();
       void decide("approve");
     });
   }
 
-  const confirmRejectBtn = document.querySelector<HTMLButtonElement>('[data-action="confirm-reject"]');
-  if (confirmRejectBtn) {
-    confirmRejectBtn.addEventListener("click", () => {
+  if (rejectBox) {
+    rejectBox.addEventListener("submit", (ev) => {
+      if (opaqueOrigin) {
+        guardNativeSubmit(ev);
+        return;
+      }
+      ev.preventDefault();
       void decide("reject");
     });
   }
 
+  if (decided === "approve" || decided === "reject") {
+    postToParent({ type: "intelligence:embed-decided", proposalId: proposalID, decision: decided });
+  }
   postToParent({ type: "intelligence:embed-ready" });
   reportHeight();
 }

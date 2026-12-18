@@ -69,7 +69,7 @@
         onEmbedMessage(ev.data);
         return;
       }
-      if (ev.origin === "null" && isObj(ev.data) && ev.data.type === "intelligence:embed-unavailable") {
+      if (ev.origin === "null" && (window.origin === "null" || isObj(ev.data) && ev.data.type === "intelligence:embed-unavailable")) {
         onEmbedMessage(ev.data);
         return;
       }
@@ -125,7 +125,7 @@
       root.dataset.theme = ctx.theme;
       root.style.colorScheme = ctx.theme;
       if (embedFrame?.contentWindow && EMBED_ORIGIN) {
-        embedFrame.contentWindow.postMessage({ type: "intelligence:embed-theme", theme: currentTheme }, EMBED_ORIGIN);
+        embedFrame.contentWindow.postMessage({ type: "intelligence:embed-theme", theme: currentTheme }, window.origin === "null" ? "*" : EMBED_ORIGIN);
       }
     }
     const styles = isObj(ctx.styles) ? ctx.styles : {};
@@ -339,7 +339,7 @@ ORDER BY created_at DESC, id LIMIT 1`;
         if (embedFrame)
           embedFrame.classList.remove("pending");
         if (currentTheme && embedFrame?.contentWindow && EMBED_ORIGIN) {
-          embedFrame.contentWindow.postMessage({ type: "intelligence:embed-theme", theme: currentTheme }, EMBED_ORIGIN);
+          embedFrame.contentWindow.postMessage({ type: "intelligence:embed-theme", theme: currentTheme }, window.origin === "null" ? "*" : EMBED_ORIGIN);
         }
         if (footEl)
           footEl.textContent = footText();
