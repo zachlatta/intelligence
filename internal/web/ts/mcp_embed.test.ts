@@ -145,4 +145,24 @@ describe("mcp_embed.ts", () => {
     approveForm.dispatchEvent(second);
     expect(second.defaultPrevented).toBe(true);
   });
+
+  for (const state of ["expired", "invalid"]) {
+    test(`an ${state} link tells the card the embed is unavailable, not ready`, async () => {
+      dom = installDom({
+        url: `https://intel.example.test/embed/workflow-proposals/${PROPOSAL_ID}?token=bad`,
+        html: `<body><div id="embed" class="panel" data-state="${state}" data-proposal-id="${PROPOSAL_ID}" data-token=""><p id="err" class="error"></p></div></body>`,
+      });
+      const posted: unknown[] = [];
+      Object.defineProperty(window, "parent", {
+        configurable: true,
+        value: { postMessage: (msg: unknown) => posted.push(msg) },
+      });
+
+      loadTSModule("mcp_embed.ts");
+      await tick();
+
+      expect(posted).toContainEqual({ type: "intelligence:embed-unavailable", reason: `link-${state}` });
+      expect(posted).not.toContainEqual({ type: "intelligence:embed-ready" });
+    });
+  }
 });

@@ -204,20 +204,14 @@ type SessionMetadata struct {
 	CreatedFromPath string
 }
 
-const (
-	sessionKindBrowser = "browser"
-	sessionKindEmbed   = "embed"
-)
+// sessionKindBrowser is the only session kind Intelligence starts. The sessions.kind column
+// also allows 'embed', from the retired cookie sign-in inside MCP App frames; such rows are never
+// accepted and expire on their own.
+const sessionKindBrowser = "browser"
 
 // StartSession signs a browser in as a: the token goes in its cookie.
 func (s *Store) StartSession(ctx context.Context, a Account, meta SessionMetadata) (token string, expires time.Time, err error) {
 	return s.startSession(ctx, a, meta, sessionKindBrowser)
-}
-
-// StartEmbedSession signs a framed MCP App view in as a: its cookie is scoped to /embed/
-// and never accepted by main browser routes.
-func (s *Store) StartEmbedSession(ctx context.Context, a Account, meta SessionMetadata) (token string, expires time.Time, err error) {
-	return s.startSession(ctx, a, meta, sessionKindEmbed)
 }
 
 func (s *Store) startSession(ctx context.Context, a Account, meta SessionMetadata, kind string) (token string, expires time.Time, err error) {
@@ -238,10 +232,6 @@ type BrowserSession struct {
 
 func (s *Store) Session(ctx context.Context, token string) (BrowserSession, error) {
 	return s.session(ctx, token, sessionKindBrowser)
-}
-
-func (s *Store) EmbedSession(ctx context.Context, token string) (BrowserSession, error) {
-	return s.session(ctx, token, sessionKindEmbed)
 }
 
 func (s *Store) session(ctx context.Context, token, kind string) (BrowserSession, error) {

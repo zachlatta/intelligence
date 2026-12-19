@@ -37,6 +37,11 @@
     const proposalID = rootEl.dataset.proposalId ?? "";
     const token = rootEl.dataset.token ?? "";
     const decided = rootEl.dataset.decided ?? "";
+    const pageState = rootEl.dataset.state ?? "";
+    if (pageState === "expired" || pageState === "invalid") {
+      postToParent({ type: "intelligence:embed-unavailable", reason: "link-" + pageState });
+      return;
+    }
     function guardNativeSubmit(ev) {
       if (submitting) {
         ev.preventDefault();

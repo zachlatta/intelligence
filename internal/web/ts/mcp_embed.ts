@@ -53,6 +53,14 @@ function init(): void {
   const token = rootEl.dataset.token ?? "";
   const decided = rootEl.dataset.decided ?? "";
 
+  // An expired or invalid presigned link cannot approve anything: hand back to the card, which
+  // drops the frame and offers Open in Intelligence instead.
+  const pageState = rootEl.dataset.state ?? "";
+  if (pageState === "expired" || pageState === "invalid") {
+    postToParent({ type: "intelligence:embed-unavailable", reason: "link-" + pageState });
+    return;
+  }
+
   function guardNativeSubmit(ev: SubmitEvent): boolean {
     if (submitting) {
       ev.preventDefault();
