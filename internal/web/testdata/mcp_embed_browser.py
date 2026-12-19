@@ -166,27 +166,17 @@ with sync_playwright() as p:
     page.wait_for_timeout(250)
     page.screenshot(path=os.path.join(out_dir, "embed-ready.png"), full_page=True)
 
-    # First click on Approve opens the confirmation naming the proposal; it must NOT approve yet.
+    # Single click on Approve approves inline immediately (no two-stage confirmation)
+    # and updates the outer card to Approved.
+    check(inner.get_by_role("button", name="Confirm approve").count() == 0, "unexpected two-stage Confirm approve button")
     inner.get_by_role("button", name="Approve").click()
-    inner.get_by_role("button", name="Confirm approve").wait_for(timeout=5000)
-    inner.get_by_text("Confirm approving").wait_for(timeout=5000)
-    page.wait_for_timeout(300)
-    still_pending = mcp("tools/call", {"name": "query", "arguments": {"query": f"SELECT status FROM workflow_proposals WHERE id='{proposal_id}'"}})
-    check(still_pending["structuredContent"]["rows"] == [["pending"]], f"single click approved: {still_pending}")
-    # Verify the embed frame auto-sized to show the taller content + confirm box without clipping.
-    clipped = inner.locator("html").evaluate("el => el.scrollHeight > el.clientHeight + 2")
-    check(not clipped, "embed frame clipped after opening approve confirmation")
-    page.screenshot(path=os.path.join(out_dir, "embed-confirm.png"), full_page=True)
-
-    # Second click (Confirm approve) approves inline and updates the outer card to Approved.
-    inner.get_by_role("button", name="Confirm approve").click()
     outer.get_by_text("Approved").first.wait_for(timeout=10000)
     outer.get_by_role("button", name="Open run").wait_for(timeout=10000)
     page.wait_for_timeout(250)
     page.screenshot(path=os.path.join(out_dir, "embed-approved.png"), full_page=True)
 
     # 2. Real T3 Code nested sandbox (allow-scripts allow-forms, NO allow-same-origin) via MCP App.
-    # Use a fresh browser context so sign-in, partitioned cookie storage, and two-step approval are all verified from scratch.
+    # Use a fresh browser context so sign-in, partitioned cookie storage, and single-click approval are all verified from scratch.
     ctx_nested = browser.new_context(viewport={"width": 760, "height": 900}, device_scale_factor=2)
     page_nested = ctx_nested.new_page()
     page_nested.on("pageerror", lambda e: errors.append(str(e)))
@@ -211,14 +201,9 @@ with sync_playwright() as p:
     page_nested.wait_for_timeout(250)
     page_nested.screenshot(path=os.path.join(out_dir, "embed-nested-ready.png"), full_page=True)
 
-    # First click opens confirmation without approving.
+    # Single click approves inline via form POST and updates the outer MCP App card.
+    check(inner_n.get_by_role("button", name="Confirm approve").count() == 0, "unexpected two-stage Confirm approve button in nested sandbox")
     inner_n.get_by_role("button", name="Approve").click()
-    inner_n.get_by_role("button", name="Confirm approve").wait_for(timeout=5000)
-    still_pending_n = mcp("tools/call", {"name": "query", "arguments": {"query": f"SELECT status FROM workflow_proposals WHERE id='{nested_proposal_id}'"}})
-    check(still_pending_n["structuredContent"]["rows"] == [["pending"]], f"single click approved in nested sandbox: {still_pending_n}")
-
-    # Second click approves inline via form POST and updates the outer MCP App card.
-    inner_n.get_by_role("button", name="Confirm approve").click()
     outer_n.get_by_text("Approved").first.wait_for(timeout=10000)
     outer_n.get_by_role("button", name="Open run").wait_for(timeout=10000)
     page_nested.wait_for_timeout(250)
@@ -255,9 +240,9 @@ with sync_playwright() as p:
     t3_inner.get_by_role("button", name="Sign in").click()
     t3_inner.get_by_role("button", name="Reject").wait_for(timeout=10000)
     t3_inner.get_by_text("Direct html_render inline reject").first.wait_for(timeout=5000)
-    t3_inner.get_by_role("button", name="Reject").click()
+    check(t3_inner.get_by_role("button", name="Confirm reject").count() == 0, "unexpected two-stage Confirm reject button")
     t3_inner.locator("#reject-reason").fill("Tested direct html_render reject")
-    t3_inner.get_by_role("button", name="Confirm reject").click()
+    t3_inner.get_by_role("button", name="Reject").click()
     t3_inner.get_by_text("Rejected").first.wait_for(timeout=10000)
     page_direct.wait_for_timeout(250)
     raw_events = json.loads(t3_outer.locator("#events").text_content() or "[]")

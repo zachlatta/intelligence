@@ -1,0 +1,146 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { installDom, loadTSModule, tick, type DomEnv } from "./testutil/dom.ts";
+
+let dom: DomEnv | undefined;
+
+afterEach(async () => {
+  if (dom) {
+    await dom.cleanup();
+    dom = undefined;
+  }
+});
+
+const PROPOSAL_ID = "11111111-1111-4111-8111-111111111111";
+
+function pendingEmbedHTML(withSecret = false): string {
+  return `<body>
+    <div id="embed" class="panel"
+      data-state="signed-in"
+      data-proposal-id="${PROPOSAL_ID}"
+      data-csrf="csrf-prop-1"
+      data-logout-csrf="csrf-logout-1"
+      data-status="pending"
+      data-operation="run"
+      data-decided="">
+      ${withSecret ? `<input id="secret-API_KEY" type="password" name="secret:API_KEY" form="approve-form" data-secret-name="API_KEY">` : ""}
+      <div class="actions">
+        <form id="approve-form" class="action-form" method="POST" action="/embed/form/workflow-proposals/${PROPOSAL_ID}/approve">
+          <input type="hidden" name="csrf_token" value="csrf-prop-1">
+          <input type="hidden" name="theme" value="">
+          <button type="submit" class="primary" data-action="approve">Approve</button>
+        </form>
+        <form id="reject-form" class="action-form" method="POST" action="/embed/form/workflow-proposals/${PROPOSAL_ID}/reject">
+          <input type="hidden" name="csrf_token" value="csrf-prop-1">
+          <input type="hidden" name="theme" value="">
+          <button type="submit" class="danger" data-action="reject">Reject</button>
+        </form>
+        <input id="reject-reason" name="reason" form="reject-form" type="text" placeholder="Rejection reason (optional)">
+      </div>
+      <p id="err" class="error" role="alert"></p>
+    </div>
+  </body>`;
+}
+
+describe("mcp_embed.ts", () => {
+  test("single-click Approve submits immediately with CSRF and optional secrets", async () => {
+    dom = installDom({
+      url: `https://intel.example.test/embed/workflow-proposals/${PROPOSAL_ID}`,
+      html: pendingEmbedHTML(true),
+    });
+
+    const posted: unknown[] = [];
+    Object.defineProperty(window, "parent", {
+      configurable: true,
+      value: { postMessage: (msg: unknown) => posted.push(msg) },
+    });
+
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      calls.push({ url, init });
+      return new Response(JSON.stringify({ decision: "approve" }), { status: 200 });
+    }) as typeof fetch;
+
+    loadTSModule("mcp_embed.ts");
+
+    (document.getElementById("secret-API_KEY") as unknown as HTMLInputElement).value = "shh-value";
+    const approveForm = document.getElementById("approve-form") as unknown as HTMLFormElement;
+    approveForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await tick();
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe(`/embed/api/workflow-proposals/${PROPOSAL_ID}/approve`);
+    expect(calls[0]!.init?.method).toBe("POST");
+    expect((calls[0]!.init?.headers as Record<string, string>)["X-CSRF-Token"]).toBe("csrf-prop-1");
+    expect(JSON.parse(String(calls[0]!.init?.body))).toEqual({
+      secrets: [{ name: "API_KEY", value: "shh-value" }],
+    });
+    expect(posted).toContainEqual({
+      type: "intelligence:embed-decided",
+      proposalId: PROPOSAL_ID,
+      decision: "approve",
+    });
+  });
+
+  test("single-click Reject submits immediately with optional reason", async () => {
+    dom = installDom({
+      url: `https://intel.example.test/embed/workflow-proposals/${PROPOSAL_ID}`,
+      html: pendingEmbedHTML(),
+    });
+
+    const posted: unknown[] = [];
+    Object.defineProperty(window, "parent", {
+      configurable: true,
+      value: { postMessage: (msg: unknown) => posted.push(msg) },
+    });
+
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      calls.push({ url, init });
+      return new Response(JSON.stringify({ decision: "reject" }), { status: 200 });
+    }) as typeof fetch;
+
+    loadTSModule("mcp_embed.ts");
+
+    (document.getElementById("reject-reason") as unknown as HTMLInputElement).value = "Not needed";
+    const rejectForm = document.getElementById("reject-form") as unknown as HTMLFormElement;
+    rejectForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await tick();
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe(`/embed/api/workflow-proposals/${PROPOSAL_ID}/reject`);
+    expect(calls[0]!.init?.method).toBe("POST");
+    expect((calls[0]!.init?.headers as Record<string, string>)["X-CSRF-Token"]).toBe("csrf-prop-1");
+    expect(JSON.parse(String(calls[0]!.init?.body))).toEqual({ reason: "Not needed" });
+    expect(posted).toContainEqual({
+      type: "intelligence:embed-decided",
+      proposalId: PROPOSAL_ID,
+      decision: "reject",
+    });
+  });
+
+  test("opaque-origin sandbox allows single-click native form submit and blocks duplicate submits", async () => {
+    dom = installDom({
+      url: `https://intel.example.test/embed/workflow-proposals/${PROPOSAL_ID}`,
+      html: pendingEmbedHTML(),
+    });
+    Object.defineProperty(window, "origin", { configurable: true, value: "null" });
+
+    let fetchCalls = 0;
+    globalThis.fetch = (async () => {
+      fetchCalls++;
+      return new Response("{}", { status: 200 });
+    }) as typeof fetch;
+
+    loadTSModule("mcp_embed.ts");
+
+    const approveForm = document.getElementById("approve-form") as unknown as HTMLFormElement;
+    const first = new Event("submit", { bubbles: true, cancelable: true });
+    approveForm.dispatchEvent(first);
+    expect(first.defaultPrevented).toBe(false);
+    expect(fetchCalls).toBe(0);
+
+    const second = new Event("submit", { bubbles: true, cancelable: true });
+    approveForm.dispatchEvent(second);
+    expect(second.defaultPrevented).toBe(true);
+  });
+});

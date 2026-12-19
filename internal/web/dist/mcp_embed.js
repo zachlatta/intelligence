@@ -138,40 +138,8 @@
         }
       });
     }
-    const approveBox = document.getElementById("approve-box");
-    const toggleApprove = document.querySelector('[data-action="toggle-approve"]');
-    const cancelApprove = document.querySelector('[data-action="cancel-approve"]');
-    const rejectBox = document.getElementById("reject-box");
-    const toggleReject = document.querySelector('[data-action="toggle-reject"]');
-    const cancelReject = document.querySelector('[data-action="cancel-reject"]');
-    if (toggleApprove && approveBox) {
-      toggleApprove.addEventListener("click", () => {
-        if (rejectBox)
-          rejectBox.classList.remove("open");
-        approveBox.classList.toggle("open");
-        reportHeight();
-      });
-    }
-    if (cancelApprove && approveBox) {
-      cancelApprove.addEventListener("click", () => {
-        approveBox.classList.remove("open");
-        reportHeight();
-      });
-    }
-    if (toggleReject && rejectBox) {
-      toggleReject.addEventListener("click", () => {
-        if (approveBox)
-          approveBox.classList.remove("open");
-        rejectBox.classList.toggle("open");
-        reportHeight();
-      });
-    }
-    if (cancelReject && rejectBox) {
-      cancelReject.addEventListener("click", () => {
-        rejectBox.classList.remove("open");
-        reportHeight();
-      });
-    }
+    const approveForm = document.getElementById("approve-form");
+    const rejectForm = document.getElementById("reject-form");
     async function decide(action) {
       setError("");
       const payload = {};
@@ -213,8 +181,8 @@
         setButtonsDisabled(false);
       }
     }
-    if (approveBox) {
-      approveBox.addEventListener("submit", (ev) => {
+    if (approveForm) {
+      approveForm.addEventListener("submit", (ev) => {
         if (opaqueOrigin) {
           guardNativeSubmit(ev);
           return;
@@ -223,8 +191,8 @@
         decide("approve");
       });
     }
-    if (rejectBox) {
-      rejectBox.addEventListener("submit", (ev) => {
+    if (rejectForm) {
+      rejectForm.addEventListener("submit", (ev) => {
         if (opaqueOrigin) {
           guardNativeSubmit(ev);
           return;

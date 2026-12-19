@@ -192,7 +192,7 @@ func TestMCPEmbedApprovalSecurityBoundaryAndFlow(t *testing.T) {
 	}
 
 	// 7. Signed-in GET /embed/workflow-proposals/{id} renders the proposal's substance,
-	// two-step approve confirmation naming the proposal, and per-proposal CSRF.
+	// single-click approve and reject forms, and per-proposal CSRF (no two-stage confirmation).
 	page1 := call(t, withEmbedCookie, "GET", "/embed/workflow-proposals/"+propApprove+"?theme=dark", "", nil)
 	body1 := page1.Body.String()
 	if page1.Code != http.StatusOK || !strings.Contains(body1, `data-state="signed-in"`) || !strings.Contains(body1, `data-theme="dark"`) {
@@ -202,12 +202,25 @@ func TestMCPEmbedApprovalSecurityBoundaryAndFlow(t *testing.T) {
 		"Run proposal",
 		"First task",
 		"Ship First task",
-		`data-action="toggle-approve"`,
-		`data-action="confirm-approve"`,
-		"Confirm approving",
+		`id="approve-form"`,
+		`data-action="approve"`,
+		`id="reject-form"`,
+		`data-action="reject"`,
+		`id="reject-reason"`,
 	} {
 		if !strings.Contains(body1, want) {
 			t.Errorf("signed-in run embed page missing %q", want)
+		}
+	}
+	for _, unwanted := range []string{
+		`data-action="toggle-approve"`,
+		`data-action="confirm-approve"`,
+		`data-action="toggle-reject"`,
+		`data-action="confirm-reject"`,
+		"Confirm approving",
+	} {
+		if strings.Contains(body1, unwanted) {
+			t.Errorf("signed-in run embed page still has two-stage element %q", unwanted)
 		}
 	}
 	csrf1 := embedCSRFRe.FindStringSubmatch(body1)[1]
@@ -565,10 +578,6 @@ func TestMCPEmbedApprovalBrowser(t *testing.T) {
 
 func TestEmbedTruncationKeepsUTF8Whole(t *testing.T) {
 	t.Parallel()
-	long := strings.Repeat("é", 200)
-	if got := summaryBrief(long); !utf8.ValidString(got) || got != strings.Repeat("é", 120)+"…" {
-		t.Errorf("summaryBrief cut a rune: %q", got)
-	}
 	got, truncated := truncateLines(strings.Repeat("ü", 900), 10, 800)
 	if !truncated || !utf8.ValidString(got) || got != strings.Repeat("ü", 800) {
 		t.Errorf("truncateLines cut a rune: %d runes, valid %v, truncated %v", utf8.RuneCountInString(got), utf8.ValidString(got), truncated)

@@ -205,7 +205,6 @@ type embedProposalPageData struct {
 	OperationLabel    string
 	WorkflowName      string
 	Summary           string
-	SummaryBrief      string
 	Host              string
 	Repo              string
 	InputPreview      string
@@ -265,17 +264,6 @@ func truncateRunes(s string, n int) (string, bool) {
 	return string([]rune(s)[:n]), true
 }
 
-func summaryBrief(s string) string {
-	s = strings.TrimSpace(s)
-	if i := strings.IndexByte(s, '\n'); i >= 0 {
-		s = strings.TrimSpace(s[:i])
-	}
-	if cut, ok := truncateRunes(s, 120); ok {
-		return strings.TrimSpace(cut) + "…"
-	}
-	return s
-}
-
 func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
@@ -327,7 +315,6 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 		default:
 			data.State = "signed-in"
 			data.OperationLabel = embedOperationLabel(data.Operation)
-			data.SummaryBrief = summaryBrief(data.Summary)
 			data.Pending = data.Status == "pending"
 			switch r.URL.Query().Get("decided") {
 			case "approve":

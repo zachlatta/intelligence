@@ -62,12 +62,8 @@ input, textarea {
 textarea { resize: vertical; min-height: 52px; }
 .slots { display: flex; flex-direction: column; gap: 6px; padding-top: 2px; }
 .slot-purpose { font-size: 11px; color: var(--i-muted); margin: 0; }
-.confirm-box {
-  display: none; flex-direction: column; gap: 6px;
-  border-top: 1px solid var(--i-border); padding-top: 8px;
-}
-.confirm-box.open { display: flex; }
-.confirm-note { margin: 0; font-size: 12px; overflow-wrap: anywhere; }
+.action-form { margin: 0; display: inline; }
+.reject-reason { flex: 1 1 180px; min-width: 140px; }
 button {
   font: inherit; font-weight: 600; cursor: pointer; border-radius: var(--i-radius);
   padding: 6px 12px; border: 1px solid var(--i-border); background: transparent; color: var(--i-fg);
@@ -154,9 +150,9 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
       <label for="secret-{{.Name}}">Secret: {{.Name}} (optional)</label>
       {{if .Purpose}}<p class="slot-purpose">{{.Purpose}}</p>{{end}}
       {{if .Multiline}}
-      <textarea id="secret-{{.Name}}" name="secret:{{.Name}}" form="approve-box" data-secret-name="{{.Name}}" autocomplete="off"></textarea>
+      <textarea id="secret-{{.Name}}" name="secret:{{.Name}}" form="approve-form" data-secret-name="{{.Name}}" autocomplete="off"></textarea>
       {{else}}
-      <input id="secret-{{.Name}}" type="password" name="secret:{{.Name}}" form="approve-box" data-secret-name="{{.Name}}" autocomplete="off">
+      <input id="secret-{{.Name}}" type="password" name="secret:{{.Name}}" form="approve-form" data-secret-name="{{.Name}}" autocomplete="off">
       {{end}}
     </div>
     {{end}}
@@ -164,30 +160,18 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
   </div>
   {{end}}
   <div class="actions">
-    <button type="button" class="primary" data-action="toggle-approve">Approve</button>
-    <button type="button" class="danger" data-action="toggle-reject">Reject</button>
+    <form id="approve-form" class="action-form" method="POST" action="/embed/form/workflow-proposals/{{.ProposalID}}/approve">
+      <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+      <input type="hidden" name="theme" value="{{.Theme}}">
+      <button type="submit" class="primary" data-action="approve">Approve</button>
+    </form>
+    <form id="reject-form" class="action-form" method="POST" action="/embed/form/workflow-proposals/{{.ProposalID}}/reject">
+      <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+      <input type="hidden" name="theme" value="{{.Theme}}">
+      <button type="submit" class="danger" data-action="reject">Reject</button>
+    </form>
+    <input id="reject-reason" class="reject-reason" name="reason" form="reject-form" type="text" placeholder="Rejection reason (optional)" aria-label="Rejection reason (optional)">
   </div>
-  <form id="approve-box" class="confirm-box" method="POST" action="/embed/form/workflow-proposals/{{.ProposalID}}/approve">
-    <input type="hidden" name="csrf_token" value="{{.CSRF}}">
-    <input type="hidden" name="theme" value="{{.Theme}}">
-    <p class="confirm-note">Confirm approving <strong>{{.OperationLabel}}</strong>{{if .WorkflowName}} for <strong>{{.WorkflowName}}</strong>{{end}}{{if .SummaryBrief}}: “{{.SummaryBrief}}”{{end}}</p>
-    <div class="actions">
-      <button type="submit" class="primary" data-action="confirm-approve">Confirm approve</button>
-      <button type="button" data-action="cancel-approve">Cancel</button>
-    </div>
-  </form>
-  <form id="reject-box" class="confirm-box" method="POST" action="/embed/form/workflow-proposals/{{.ProposalID}}/reject">
-    <input type="hidden" name="csrf_token" value="{{.CSRF}}">
-    <input type="hidden" name="theme" value="{{.Theme}}">
-    <div class="field">
-      <label for="reject-reason">Reason (optional)</label>
-      <input id="reject-reason" name="reason" type="text" placeholder="Why are you rejecting this?">
-    </div>
-    <div class="actions">
-      <button type="submit" class="danger" data-action="confirm-reject">Confirm reject</button>
-      <button type="button" data-action="cancel-reject">Cancel</button>
-    </div>
-  </form>
   <p id="err" class="error" role="alert">{{.Error}}</p>
 {{else}}
   <div class="row">

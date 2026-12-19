@@ -218,4 +218,37 @@ describe("proposals.ts", () => {
     await tick();
     expect(posts[1]).toEqual({ url: "/api/workflow-prefills/pf-9/dismiss", body: {} });
   });
+
+  test("single-click Approve and Reject post immediately without confirmation", async () => {
+    origSetTimeout = globalThis.setTimeout;
+    origClearTimeout = globalThis.clearTimeout;
+    origSetInterval = globalThis.setInterval;
+    dom = installDom({
+      url: "https://example.com/workflow-proposals/demo",
+      html: `<body><main data-proposal-id="demo">
+        <div class="decision-dock">
+          <button type="button" data-action="approve">Approve run</button>
+          <button type="button" data-action="reject">Reject</button>
+          <p id="error"></p>
+        </div>
+      </main></body>`,
+    });
+    const posts: { url: string; method?: string; body: unknown }[] = [];
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      posts.push({ url, method: init?.method, body: JSON.parse(String(init?.body ?? "null")) });
+      return new Response("{}", { status: 200 });
+    }) as typeof fetch;
+
+    loadTSModule("proposals.ts");
+    (document.querySelector('[data-action="approve"]') as unknown as HTMLButtonElement).click();
+    await tick();
+    expect(posts).toEqual([{ url: "/api/workflow-proposals/demo/approve", method: "POST", body: {} }]);
+
+    // Re-enable to verify single-click reject too.
+    const rejectBtn = document.querySelector('[data-action="reject"]') as unknown as HTMLButtonElement;
+    rejectBtn.disabled = false;
+    rejectBtn.click();
+    await tick();
+    expect(posts[1]).toEqual({ url: "/api/workflow-proposals/demo/reject", method: "POST", body: {} });
+  });
 });

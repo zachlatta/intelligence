@@ -158,38 +158,8 @@ function init(): void {
     });
   }
 
-  const approveBox = document.getElementById("approve-box") as HTMLFormElement | null;
-  const toggleApprove = document.querySelector<HTMLButtonElement>('[data-action="toggle-approve"]');
-  const cancelApprove = document.querySelector<HTMLButtonElement>('[data-action="cancel-approve"]');
-  const rejectBox = document.getElementById("reject-box") as HTMLFormElement | null;
-  const toggleReject = document.querySelector<HTMLButtonElement>('[data-action="toggle-reject"]');
-  const cancelReject = document.querySelector<HTMLButtonElement>('[data-action="cancel-reject"]');
-  if (toggleApprove && approveBox) {
-    toggleApprove.addEventListener("click", () => {
-      if (rejectBox) rejectBox.classList.remove("open");
-      approveBox.classList.toggle("open");
-      reportHeight();
-    });
-  }
-  if (cancelApprove && approveBox) {
-    cancelApprove.addEventListener("click", () => {
-      approveBox.classList.remove("open");
-      reportHeight();
-    });
-  }
-  if (toggleReject && rejectBox) {
-    toggleReject.addEventListener("click", () => {
-      if (approveBox) approveBox.classList.remove("open");
-      rejectBox.classList.toggle("open");
-      reportHeight();
-    });
-  }
-  if (cancelReject && rejectBox) {
-    cancelReject.addEventListener("click", () => {
-      rejectBox.classList.remove("open");
-      reportHeight();
-    });
-  }
+  const approveForm = document.getElementById("approve-form") as HTMLFormElement | null;
+  const rejectForm = document.getElementById("reject-form") as HTMLFormElement | null;
 
   async function decide(action: "approve" | "reject"): Promise<void> {
     setError("");
@@ -231,8 +201,8 @@ function init(): void {
     }
   }
 
-  if (approveBox) {
-    approveBox.addEventListener("submit", (ev) => {
+  if (approveForm) {
+    approveForm.addEventListener("submit", (ev) => {
       if (opaqueOrigin) {
         guardNativeSubmit(ev);
         return;
@@ -242,8 +212,8 @@ function init(): void {
     });
   }
 
-  if (rejectBox) {
-    rejectBox.addEventListener("submit", (ev) => {
+  if (rejectForm) {
+    rejectForm.addEventListener("submit", (ev) => {
       if (opaqueOrigin) {
         guardNativeSubmit(ev);
         return;
