@@ -11,26 +11,26 @@ afterEach(async () => {
 });
 
 const PROPOSAL_ID = "11111111-1111-4111-8111-111111111111";
+const EMBED_TOKEN = "v1.1.1000.2000.sig-prop-1";
 
 function pendingEmbedHTML(withSecret = false): string {
   return `<body>
     <div id="embed" class="panel"
-      data-state="signed-in"
+      data-state="ready"
       data-proposal-id="${PROPOSAL_ID}"
-      data-csrf="csrf-prop-1"
-      data-logout-csrf="csrf-logout-1"
+      data-token="${EMBED_TOKEN}"
       data-status="pending"
       data-operation="run"
       data-decided="">
       ${withSecret ? `<input id="secret-API_KEY" type="password" name="secret:API_KEY" form="approve-form" data-secret-name="API_KEY">` : ""}
       <div class="actions">
         <form id="approve-form" class="action-form" method="POST" action="/embed/form/workflow-proposals/${PROPOSAL_ID}/approve">
-          <input type="hidden" name="csrf_token" value="csrf-prop-1">
+          <input type="hidden" name="token" value="${EMBED_TOKEN}">
           <input type="hidden" name="theme" value="">
           <button type="submit" class="primary" data-action="approve">Approve</button>
         </form>
         <form id="reject-form" class="action-form" method="POST" action="/embed/form/workflow-proposals/${PROPOSAL_ID}/reject">
-          <input type="hidden" name="csrf_token" value="csrf-prop-1">
+          <input type="hidden" name="token" value="${EMBED_TOKEN}">
           <input type="hidden" name="theme" value="">
           <button type="submit" class="danger" data-action="reject">Reject</button>
         </form>
@@ -42,9 +42,9 @@ function pendingEmbedHTML(withSecret = false): string {
 }
 
 describe("mcp_embed.ts", () => {
-  test("single-click Approve submits immediately with CSRF and optional secrets", async () => {
+  test("single-click Approve submits immediately with presigned token and optional secrets (no cookies)", async () => {
     dom = installDom({
-      url: `https://intel.example.test/embed/workflow-proposals/${PROPOSAL_ID}`,
+      url: `https://intel.example.test/embed/workflow-proposals/${PROPOSAL_ID}?token=${EMBED_TOKEN}`,
       html: pendingEmbedHTML(true),
     });
 
@@ -70,7 +70,8 @@ describe("mcp_embed.ts", () => {
     expect(calls).toHaveLength(1);
     expect(calls[0]!.url).toBe(`/embed/api/workflow-proposals/${PROPOSAL_ID}/approve`);
     expect(calls[0]!.init?.method).toBe("POST");
-    expect((calls[0]!.init?.headers as Record<string, string>)["X-CSRF-Token"]).toBe("csrf-prop-1");
+    expect(calls[0]!.init?.credentials).toBe("omit");
+    expect((calls[0]!.init?.headers as Record<string, string>)["X-Embed-Token"]).toBe(EMBED_TOKEN);
     expect(JSON.parse(String(calls[0]!.init?.body))).toEqual({
       secrets: [{ name: "API_KEY", value: "shh-value" }],
     });
@@ -81,9 +82,9 @@ describe("mcp_embed.ts", () => {
     });
   });
 
-  test("single-click Reject submits immediately with optional reason", async () => {
+  test("single-click Reject submits immediately with optional reason and presigned token", async () => {
     dom = installDom({
-      url: `https://intel.example.test/embed/workflow-proposals/${PROPOSAL_ID}`,
+      url: `https://intel.example.test/embed/workflow-proposals/${PROPOSAL_ID}?token=${EMBED_TOKEN}`,
       html: pendingEmbedHTML(),
     });
 
@@ -109,7 +110,8 @@ describe("mcp_embed.ts", () => {
     expect(calls).toHaveLength(1);
     expect(calls[0]!.url).toBe(`/embed/api/workflow-proposals/${PROPOSAL_ID}/reject`);
     expect(calls[0]!.init?.method).toBe("POST");
-    expect((calls[0]!.init?.headers as Record<string, string>)["X-CSRF-Token"]).toBe("csrf-prop-1");
+    expect(calls[0]!.init?.credentials).toBe("omit");
+    expect((calls[0]!.init?.headers as Record<string, string>)["X-Embed-Token"]).toBe(EMBED_TOKEN);
     expect(JSON.parse(String(calls[0]!.init?.body))).toEqual({ reason: "Not needed" });
     expect(posted).toContainEqual({
       type: "intelligence:embed-decided",
@@ -120,7 +122,7 @@ describe("mcp_embed.ts", () => {
 
   test("opaque-origin sandbox allows single-click native form submit and blocks duplicate submits", async () => {
     dom = installDom({
-      url: `https://intel.example.test/embed/workflow-proposals/${PROPOSAL_ID}`,
+      url: `https://intel.example.test/embed/workflow-proposals/${PROPOSAL_ID}?token=${EMBED_TOKEN}`,
       html: pendingEmbedHTML(),
     });
     Object.defineProperty(window, "origin", { configurable: true, value: "null" });

@@ -92,7 +92,7 @@ func (a *app) mcpWorkflowCall(w http.ResponseWriter, r *http.Request, id json.Ra
 		}
 		var res workflow.PrefillResult
 		res, err = a.wf.PrefillForAccount(r.Context(), acct.ID, "mcp:"+tokenID, req)
-		result = a.withReviewURL(r, res)
+		result = a.withReviewURL(r, acct.ID, res)
 	}
 	if err != nil {
 		var pe *workflow.PrefillError

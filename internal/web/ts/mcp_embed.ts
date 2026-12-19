@@ -1,10 +1,10 @@
 // mcp_embed.ts: runs inside Intelligence's own origin (/embed/workflow-proposals/{id})
 // framed by the ui://intelligence/review MCP App card.
 //
-// Security boundary: this script never accepts approve/reject/sign-in commands over
-// postMessage. Only direct user clicks in this same-origin document call /embed/api/*
-// with the HttpOnly Partitioned embed cookie and the per-proposal CSRF token rendered
-// into this page's HTML.
+// Security boundary: this script never accepts approve/reject commands over postMessage.
+// Only direct user clicks in this document call /embed/api/* (or submit /embed/form/* in
+// opaque-origin sandboxes) using the presigned, proposal-scoped token rendered into this page.
+// No cookies are read or required.
 
 const rootEl = document.getElementById("embed");
 const errEl = document.getElementById("err");
@@ -28,13 +28,6 @@ function reportHeight(): void {
   postToParent({ type: "intelligence:embed-height", height });
 }
 
-function cleanReloadURL(signedInAttempt: boolean): string {
-  const u = new URL(window.location.href);
-  if (signedInAttempt) u.searchParams.set("signed_in", "1");
-  else u.searchParams.delete("signed_in");
-  return u.toString();
-}
-
 function setButtonsDisabled(disabled: boolean): void {
   document.querySelectorAll<HTMLButtonElement>("button").forEach((b) => {
     b.disabled = disabled;
@@ -50,24 +43,15 @@ function init(): void {
   if (!rootEl) return;
 
   // When an outer host sandbox omits allow-same-origin (e.g. T3 Code's allow-scripts allow-forms),
-  // this frame has an opaque origin ("null") so fetch() cannot carry cookies. Native HTML form
-  // POSTs to /embed/form/* still carry the HttpOnly Partitioned embed cookie and the per-proposal
-  // CSRF token rendered into this document.
+  // this frame has an opaque origin ("null"), so fetch() sends Origin: null and is refused by
+  // sameOrigin(). Native HTML form POSTs to /embed/form/* carry the presigned token in the form
+  // body and work without cookies or allow-same-origin.
   const opaqueOrigin = window.origin === "null";
   let submitting = false;
 
-  const state = rootEl.dataset.state ?? "";
   const proposalID = rootEl.dataset.proposalId ?? "";
-  const csrf = rootEl.dataset.csrf ?? "";
-  const logoutCSRF = rootEl.dataset.logoutCsrf ?? "";
+  const token = rootEl.dataset.token ?? "";
   const decided = rootEl.dataset.decided ?? "";
-
-  const params = new URLSearchParams(window.location.search);
-  if (params.get("signed_in") === "1" && state === "signed-out") {
-    setError("Embedded sign-in cookies are blocked here; use Open in Intelligence.");
-    postToParent({ type: "intelligence:embed-unavailable", reason: "cookies-blocked" });
-    return;
-  }
 
   function guardNativeSubmit(ev: SubmitEvent): boolean {
     if (submitting) {
@@ -97,67 +81,6 @@ function init(): void {
     new ResizeObserver(() => reportHeight()).observe(document.documentElement);
   }
 
-  const signinForm = document.getElementById("signin-form") as HTMLFormElement | null;
-  if (signinForm) {
-    signinForm.addEventListener("submit", async (ev) => {
-      if (opaqueOrigin) {
-        guardNativeSubmit(ev);
-        return;
-      }
-      ev.preventDefault();
-      setError("");
-      const username = (document.getElementById("username") as HTMLInputElement | null)?.value ?? "";
-      const password = (document.getElementById("password") as HTMLInputElement | null)?.value ?? "";
-      setButtonsDisabled(true);
-      try {
-        const resp = await fetch("/embed/api/session", {
-          method: "POST",
-          credentials: "same-origin",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ username, password }),
-        });
-        if (!resp.ok) {
-          setError(await readErrorText(resp));
-          setButtonsDisabled(false);
-          return;
-        }
-        window.location.replace(cleanReloadURL(true));
-      } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
-        setButtonsDisabled(false);
-      }
-    });
-  }
-
-  const signoutForm = document.querySelector<HTMLFormElement>("form.signout-form");
-  if (signoutForm) {
-    signoutForm.addEventListener("submit", async (ev) => {
-      if (opaqueOrigin) {
-        guardNativeSubmit(ev);
-        return;
-      }
-      ev.preventDefault();
-      setError("");
-      setButtonsDisabled(true);
-      try {
-        const resp = await fetch("/embed/api/session", {
-          method: "DELETE",
-          credentials: "same-origin",
-          headers: { "X-CSRF-Token": logoutCSRF },
-        });
-        if (!resp.ok) {
-          setError(await readErrorText(resp));
-          setButtonsDisabled(false);
-          return;
-        }
-        window.location.replace(cleanReloadURL(false));
-      } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
-        setButtonsDisabled(false);
-      }
-    });
-  }
-
   const approveForm = document.getElementById("approve-form") as HTMLFormElement | null;
   const rejectForm = document.getElementById("reject-form") as HTMLFormElement | null;
 
@@ -181,10 +104,10 @@ function init(): void {
     try {
       const resp = await fetch(`/embed/api/workflow-proposals/${encodeURIComponent(proposalID)}/${action}`, {
         method: "POST",
-        credentials: "same-origin",
+        credentials: "omit",
         headers: {
           "Content-Type": "application/json",
-          "X-CSRF-Token": csrf,
+          "X-Embed-Token": token,
         },
         body: JSON.stringify(payload),
       });
@@ -194,7 +117,7 @@ function init(): void {
         return;
       }
       postToParent({ type: "intelligence:embed-decided", proposalId: proposalID, decision: action });
-      window.location.replace(cleanReloadURL(false));
+      window.location.replace(window.location.href);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       setButtonsDisabled(false);

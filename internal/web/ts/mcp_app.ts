@@ -26,6 +26,7 @@ interface Target {
   id: string; // proposal or run UUID
   prefillId: string; // the MCP prefill this result made, if any
   url: string; // the browser page where the human acts
+  embedUrl: string; // presigned /embed/workflow-proposals/{id}?token=...
 }
 
 interface State {
@@ -193,11 +194,13 @@ function onToolResult(result: Obj): void {
   const sc = isObj(result.structuredContent) ? result.structuredContent : {};
   const url = safeURL(str(sc.approvalURL) || str(sc.reviewURL));
   if (str(sc.approvalURL) && UUID_RE.test(str(sc.id))) {
-    state.target = { kind: "proposal", id: str(sc.id), prefillId: "", url };
+    const id = str(sc.id);
+    state.target = { kind: "proposal", id, prefillId: "", url, embedUrl: safeEmbedURL(str(sc.embedURL), id) };
   } else if (sc.target === "proposal" && UUID_RE.test(str(sc.proposalId))) {
-    state.target = { kind: "proposal", id: str(sc.proposalId), prefillId: uuidOr(sc.id), url };
+    const id = str(sc.proposalId);
+    state.target = { kind: "proposal", id, prefillId: uuidOr(sc.id), url, embedUrl: safeEmbedURL(str(sc.embedURL), id) };
   } else if (sc.target === "ask" && UUID_RE.test(str(sc.runId))) {
-    state.target = { kind: "ask", id: str(sc.runId), prefillId: uuidOr(sc.id), url };
+    state.target = { kind: "ask", id: str(sc.runId), prefillId: uuidOr(sc.id), url, embedUrl: "" };
   } else {
     state.toolError = "This result has no proposal or run to show.";
   }
@@ -217,6 +220,20 @@ function safeURL(raw: string): string {
   try {
     const u = new URL(raw);
     return u.protocol === "https:" || u.protocol === "http:" ? u.href : "";
+  } catch {
+    return "";
+  }
+}
+
+function safeEmbedURL(raw: string, proposalID: string): string {
+  if (!raw || !EMBED_ORIGIN) return "";
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== "https:" && u.protocol !== "http:") return "";
+    if (u.origin !== EMBED_ORIGIN) return "";
+    if (u.pathname !== "/embed/workflow-proposals/" + proposalID) return "";
+    if (!u.searchParams.get("token")) return "";
+    return u.href;
   } catch {
     return "";
   }
@@ -416,21 +433,23 @@ function onEmbedMessage(raw: unknown): void {
 }
 
 function syncEmbed(slot: Element, t: Target | null): void {
-  const wantID = t && t.kind === "proposal" && EMBED_ORIGIN && safeOrigin(t.url) === EMBED_ORIGIN ? t.id : "";
-  if (!wantID) {
+  const wantURL = t && t.kind === "proposal" && EMBED_ORIGIN && safeOrigin(t.url) === EMBED_ORIGIN ? t.embedUrl : "";
+  if (!wantURL) {
     if (embedFor) {
       embedFor = "";
       clearEmbed(slot, "idle");
     }
     return;
   }
-  if (wantID === embedFor) return;
-  embedFor = wantID;
+  if (wantURL === embedFor) return;
+  embedFor = wantURL;
   clearEmbed(slot, "loading");
+  const u = new URL(wantURL);
+  if (currentTheme) u.searchParams.set("theme", currentTheme);
   const frame = document.createElement("iframe");
   frame.className = "embed-frame pending";
   frame.title = "Intelligence proposal approval";
-  frame.src = EMBED_ORIGIN + "/embed/workflow-proposals/" + wantID + (currentTheme ? "?theme=" + currentTheme : "");
+  frame.src = u.toString();
   embedFrame = frame;
   slot.replaceChildren(frame);
   embedTimer = setTimeout(() => {
@@ -584,7 +603,7 @@ function footText(): string {
     return checked + "Only you can answer, in Intelligence; this card cannot reply for you.";
   }
   if (embedState === "ready") {
-    return checked + "Inline approvals below run in Intelligence’s own browser session, not this MCP token.";
+    return checked + "Inline approvals below use a presigned, proposal-scoped link.";
   }
   return checked + "Approve or reject in Intelligence; this card cannot approve anything.";
 }

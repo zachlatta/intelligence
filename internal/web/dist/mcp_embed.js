@@ -20,14 +20,6 @@
     lastHeight = height;
     postToParent({ type: "intelligence:embed-height", height });
   }
-  function cleanReloadURL(signedInAttempt) {
-    const u = new URL(window.location.href);
-    if (signedInAttempt)
-      u.searchParams.set("signed_in", "1");
-    else
-      u.searchParams.delete("signed_in");
-    return u.toString();
-  }
   function setButtonsDisabled(disabled) {
     document.querySelectorAll("button").forEach((b) => {
       b.disabled = disabled;
@@ -42,17 +34,9 @@
       return;
     const opaqueOrigin = window.origin === "null";
     let submitting = false;
-    const state = rootEl.dataset.state ?? "";
     const proposalID = rootEl.dataset.proposalId ?? "";
-    const csrf = rootEl.dataset.csrf ?? "";
-    const logoutCSRF = rootEl.dataset.logoutCsrf ?? "";
+    const token = rootEl.dataset.token ?? "";
     const decided = rootEl.dataset.decided ?? "";
-    const params = new URLSearchParams(window.location.search);
-    if (params.get("signed_in") === "1" && state === "signed-out") {
-      setError("Embedded sign-in cookies are blocked here; use Open in Intelligence.");
-      postToParent({ type: "intelligence:embed-unavailable", reason: "cookies-blocked" });
-      return;
-    }
     function guardNativeSubmit(ev) {
       if (submitting) {
         ev.preventDefault();
@@ -79,65 +63,6 @@
     if (typeof ResizeObserver !== "undefined") {
       new ResizeObserver(() => reportHeight()).observe(document.documentElement);
     }
-    const signinForm = document.getElementById("signin-form");
-    if (signinForm) {
-      signinForm.addEventListener("submit", async (ev) => {
-        if (opaqueOrigin) {
-          guardNativeSubmit(ev);
-          return;
-        }
-        ev.preventDefault();
-        setError("");
-        const username = document.getElementById("username")?.value ?? "";
-        const password = document.getElementById("password")?.value ?? "";
-        setButtonsDisabled(true);
-        try {
-          const resp = await fetch("/embed/api/session", {
-            method: "POST",
-            credentials: "same-origin",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ username, password })
-          });
-          if (!resp.ok) {
-            setError(await readErrorText(resp));
-            setButtonsDisabled(false);
-            return;
-          }
-          window.location.replace(cleanReloadURL(true));
-        } catch (e) {
-          setError(e instanceof Error ? e.message : String(e));
-          setButtonsDisabled(false);
-        }
-      });
-    }
-    const signoutForm = document.querySelector("form.signout-form");
-    if (signoutForm) {
-      signoutForm.addEventListener("submit", async (ev) => {
-        if (opaqueOrigin) {
-          guardNativeSubmit(ev);
-          return;
-        }
-        ev.preventDefault();
-        setError("");
-        setButtonsDisabled(true);
-        try {
-          const resp = await fetch("/embed/api/session", {
-            method: "DELETE",
-            credentials: "same-origin",
-            headers: { "X-CSRF-Token": logoutCSRF }
-          });
-          if (!resp.ok) {
-            setError(await readErrorText(resp));
-            setButtonsDisabled(false);
-            return;
-          }
-          window.location.replace(cleanReloadURL(false));
-        } catch (e) {
-          setError(e instanceof Error ? e.message : String(e));
-          setButtonsDisabled(false);
-        }
-      });
-    }
     const approveForm = document.getElementById("approve-form");
     const rejectForm = document.getElementById("reject-form");
     async function decide(action) {
@@ -162,10 +87,10 @@
       try {
         const resp = await fetch(`/embed/api/workflow-proposals/${encodeURIComponent(proposalID)}/${action}`, {
           method: "POST",
-          credentials: "same-origin",
+          credentials: "omit",
           headers: {
             "Content-Type": "application/json",
-            "X-CSRF-Token": csrf
+            "X-Embed-Token": token
           },
           body: JSON.stringify(payload)
         });
@@ -175,7 +100,7 @@
           return;
         }
         postToParent({ type: "intelligence:embed-decided", proposalId: proposalID, decision: action });
-        window.location.replace(cleanReloadURL(false));
+        window.location.replace(window.location.href);
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
         setButtonsDisabled(false);

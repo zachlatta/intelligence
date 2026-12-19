@@ -81,7 +81,11 @@ func (a *app) mcpProposalCall(w http.ResponseWriter, r *http.Request, id json.Ra
 		var proposalID string
 		proposalID, err = a.wf.Propose(r.Context(), acct.ID, proposer, req)
 		if err == nil {
-			result = map[string]string{"id": proposalID, "approvalURL": a.proposalURL(r, proposalID)}
+			res := map[string]string{"id": proposalID, "approvalURL": a.proposalURL(r, proposalID)}
+			if embedURL := a.embedProposalURL(acct.ID, proposalID); embedURL != "" {
+				res["embedURL"] = embedURL
+			}
+			result = res
 		}
 	case "withdraw_mutation":
 		var req struct {

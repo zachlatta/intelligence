@@ -236,8 +236,9 @@ describe("mcp review app", () => {
     expect(text()).toContain(`+         "title": "Build and test"`);
   });
 
-  test("mounts same-origin approval frame when embed origin is set, refreshes on decision, and falls back when unavailable", async () => {
+  test("mounts presigned approval frame when embed origin and embedURL are set, refreshes on decision, and falls back when unavailable", async () => {
     let status = "pending";
+    const embedURL = `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?token=v1.1.1000.2000.sig`;
     const h = start((sql) => {
       if (sql.includes("mcp-app:proposal-")) {
         return sqlResult({ id: PROPOSAL, operation: "run", effective_status: status, summary: "Ship it", workflow_name: "Deploy" });
@@ -245,12 +246,12 @@ describe("mcp review app", () => {
       return { isError: false, structuredContent: { columns: [], rows: [], rowCount: 0, truncated: false }, content: [] };
     }, ORIGIN);
     await settle();
-    h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}` } } });
+    h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
     await settle();
 
     const frame = document.querySelector("iframe.embed-frame") as HTMLIFrameElement | null;
     expect(frame).not.toBeNull();
-    expect(frame!.src).toBe(`${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?theme=dark`);
+    expect(frame!.src).toBe(`${embedURL}&theme=dark`);
     expect(frame!.classList.contains("pending")).toBe(true);
 
     // Messages from another origin are ignored.
@@ -268,7 +269,7 @@ describe("mcp review app", () => {
       data: { type: "intelligence:embed-ready" },
     }) as never);
     expect(frame!.classList.contains("pending")).toBe(false);
-    expect(text()).toContain("Intelligence’s own browser session");
+    expect(text()).toContain("presigned, proposal-scoped link");
 
     env!.window.dispatchEvent(new MessageEvent("message", {
       origin: ORIGIN,
@@ -301,6 +302,7 @@ describe("mcp review app", () => {
 
   test("accepts opaque-origin embed messages when the outer MCP App itself has an opaque origin", async () => {
     let status = "pending";
+    const embedURL = `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?token=v1.1.1000.2000.sig`;
     const h = start((sql) => {
       if (sql.includes("mcp-app:proposal-")) {
         return sqlResult({ id: PROPOSAL, operation: "run", effective_status: status, summary: "Ship it", workflow_name: "Deploy" });
@@ -309,7 +311,7 @@ describe("mcp review app", () => {
     }, ORIGIN);
     Object.defineProperty(env!.window, "origin", { configurable: true, value: "null" });
     await settle();
-    h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}` } } });
+    h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
     await settle();
 
     const frame = document.querySelector("iframe.embed-frame") as HTMLIFrameElement | null;
@@ -331,7 +333,7 @@ describe("mcp review app", () => {
       data: { type: "intelligence:embed-ready" },
     }) as never);
     expect(frame!.classList.contains("pending")).toBe(false);
-    expect(text()).toContain("Intelligence’s own browser session");
+    expect(text()).toContain("presigned, proposal-scoped link");
 
     env!.window.dispatchEvent(new MessageEvent("message", {
       origin: "null",
@@ -350,5 +352,28 @@ describe("mcp review app", () => {
     await settle();
     expect(h.queries.length).toBeGreaterThan(queriesBefore);
     expect(text()).toContain("Rejected");
+  });
+
+  test("refuses to mount an embed frame without a valid presigned embedURL matching the proposal and origin", async () => {
+    const h = start((sql) => {
+      if (sql.includes("mcp-app:proposal-")) {
+        return sqlResult({ id: PROPOSAL, operation: "run", effective_status: "pending", summary: "Ship it", workflow_name: "Deploy" });
+      }
+      return { isError: false, structuredContent: { columns: [], rows: [], rowCount: 0, truncated: false }, content: [] };
+    }, ORIGIN);
+    await settle();
+
+    for (const badEmbed of [
+      undefined,
+      `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}`, // missing token
+      `https://evil.example/embed/workflow-proposals/${PROPOSAL}?token=v1.1.1.2.sig`, // foreign origin
+      `${ORIGIN}/embed/workflow-proposals/${RUN}?token=v1.1.1.2.sig`, // wrong proposal path
+    ]) {
+      const sc: Record<string, unknown> = { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}` };
+      if (badEmbed !== undefined) sc.embedURL = badEmbed;
+      h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: sc } });
+      await settle();
+      expect(document.querySelector("iframe.embed-frame")).toBeNull();
+    }
   });
 });

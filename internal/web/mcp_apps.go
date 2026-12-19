@@ -15,12 +15,11 @@ import (
 // workflow_prefill name it in tools/list so an MCP Apps host renders it beside their results.
 //
 // The outer card only reads through the read-only query tool. When PUBLIC_URL is configured, the
-// resource declares PUBLIC_URL's origin as its sole CSP frameDomain so the card can frame
-// Intelligence's own /embed/workflow-proposals/{id} page, where the human signs in once with an
-// HttpOnly, Partitioned, SameSite=None embed cookie (scoped to /embed/) and approves or rejects
-// with a per-session, per-proposal CSRF token. An MCP token never authorizes approval, rejection,
-// undo, sign-off or answers. Without PUBLIC_URL, third-party cookies, or a frame that loads, the
-// card falls back to opening the review page in the browser (ui/open-link) and keeps polling.
+// resource declares PUBLIC_URL's origin as its sole CSP frameDomain, and propose_mutation and
+// workflow_prefill return a presigned, proposal-scoped embedURL so the card can frame
+// Intelligence's /embed/workflow-proposals/{id} panel without cookies or an embedded login.
+// Without PUBLIC_URL or a frame that loads, the card falls back to opening the review page in
+// the browser (ui/open-link) and keeps polling.
 
 const (
 	mcpAppsExtension = "io.modelcontextprotocol/ui"
@@ -85,7 +84,7 @@ func mcpResources(cfg Config) []map[string]any {
 		"uri":         mcpReviewAppURI,
 		"name":        "review",
 		"title":       "Intelligence review card",
-		"description": "Inline card for a workflow proposal or a run's waiting ask: details, live status, the prefilled suggestion, inline browser-session approval when PUBLIC_URL is configured, and an Open in Intelligence button.",
+		"description": "Inline card for a workflow proposal or a run's waiting ask: details, live status, the prefilled suggestion, presigned inline approval when PUBLIC_URL is configured, and an Open in Intelligence button.",
 		"mimeType":    mcpAppMimeType,
 		"_meta":       mcpUIResourceMeta(cfg),
 	}}
@@ -117,17 +116,19 @@ func (a *app) mcpResourceCall(w http.ResponseWriter, id json.RawMessage, method 
 }
 
 // mcpPrefillResult is workflow_prefill's result with the browser page where the human reviews it,
-// which the review app opens.
+// which the review app opens, and a presigned embedURL for proposal prefills when PUBLIC_URL is set.
 type mcpPrefillResult struct {
 	workflow.PrefillResult
 	ReviewURL string `json:"reviewURL"`
+	EmbedURL  string `json:"embedURL,omitempty"`
 }
 
-func (a *app) withReviewURL(r *http.Request, res workflow.PrefillResult) mcpPrefillResult {
+func (a *app) withReviewURL(r *http.Request, accountID int64, res workflow.PrefillResult) mcpPrefillResult {
 	out := mcpPrefillResult{PrefillResult: res}
 	switch {
 	case res.Target == "proposal" && res.ProposalID != "":
 		out.ReviewURL = a.proposalURL(r, res.ProposalID)
+		out.EmbedURL = a.embedProposalURL(accountID, res.ProposalID)
 	case res.RunID != "":
 		out.ReviewURL = requestOrigin(a.cfg, r) + "/workflow-runs/" + res.RunID
 	}

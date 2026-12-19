@@ -71,8 +71,6 @@ button {
 button:disabled { opacity: .5; cursor: default; }
 button.primary { background: var(--i-primary); color: var(--i-primary-fg); border-color: var(--i-primary); }
 button.danger { color: var(--i-bad); border-color: var(--i-bad); }
-button.link { border: 0; padding: 0; background: none; color: var(--i-muted); font-weight: 500; font-size: 12px; }
-.signout-form { margin: 0; display: inline; }
 button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px solid var(--i-info); outline-offset: 1px; }
 </style>
 </head>
@@ -80,47 +78,22 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
 <div id="embed" class="panel"
   data-state="{{.State}}"
   data-proposal-id="{{.ProposalID}}"
-  data-csrf="{{.CSRF}}"
-  data-logout-csrf="{{.LogoutCSRF}}"
+  data-token="{{.Token}}"
   data-status="{{.Status}}"
   data-operation="{{.Operation}}"
   data-decided="{{.Decided}}">
-{{if eq .State "signed-out"}}
-  <p class="muted">Sign in to Intelligence to approve or reject proposals here.</p>
-  <form id="signin-form" class="actions" method="POST" action="/embed/form/session" autocomplete="on">
-    <input type="hidden" name="proposal_id" value="{{.ProposalID}}">
-    <input type="hidden" name="theme" value="{{.Theme}}">
-    <div class="field">
-      <label for="username">Username</label>
-      <input id="username" name="username" type="text" autocomplete="username" required>
-    </div>
-    <div class="field">
-      <label for="password">Password</label>
-      <input id="password" name="password" type="password" autocomplete="current-password" required>
-    </div>
-    <button type="submit" class="primary" data-action="signin">Sign in</button>
-  </form>
+{{if eq .State "expired"}}
+  <p class="muted">This inline approval link has expired. Use Open in Intelligence to review this proposal.</p>
+  <p id="err" class="error" role="alert">{{.Error}}</p>
+{{else if eq .State "invalid"}}
+  <p class="muted">This inline approval link is invalid. Use Open in Intelligence to review this proposal.</p>
   <p id="err" class="error" role="alert">{{.Error}}</p>
 {{else if eq .State "not-found"}}
-  <div class="row">
-    <p class="muted">Proposal not found in {{.Username}}’s account.</p>
-    <form class="signout-form" method="POST" action="/embed/form/signout">
-      <input type="hidden" name="proposal_id" value="{{.ProposalID}}">
-      <input type="hidden" name="theme" value="{{.Theme}}">
-      <input type="hidden" name="csrf_token" value="{{.LogoutCSRF}}">
-      <button type="submit" class="link" data-action="signout">Sign out</button>
-    </form>
-  </div>
+  <p class="muted">Proposal not found in {{.Username}}’s account.</p>
   <p id="err" class="error" role="alert">{{.Error}}</p>
 {{else if .Pending}}
   <div class="row">
-    <p class="muted">Signed in as <strong>{{.Username}}</strong> · {{if eq .Operation "run"}}Approving starts one run.{{else}}Approving applies this workflow change.{{end}}</p>
-    <form class="signout-form" method="POST" action="/embed/form/signout">
-      <input type="hidden" name="proposal_id" value="{{.ProposalID}}">
-      <input type="hidden" name="theme" value="{{.Theme}}">
-      <input type="hidden" name="csrf_token" value="{{.LogoutCSRF}}">
-      <button type="submit" class="link" data-action="signout">Sign out</button>
-    </form>
+    <p class="muted">Approving as <strong>{{.Username}}</strong> · {{if eq .Operation "run"}}Approving starts one run.{{else}}Approving applies this workflow change.{{end}}</p>
   </div>
   <section class="substance" aria-label="Proposal details">
     <div class="substance-head">
@@ -161,12 +134,12 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
   {{end}}
   <div class="actions">
     <form id="approve-form" class="action-form" method="POST" action="/embed/form/workflow-proposals/{{.ProposalID}}/approve">
-      <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+      <input type="hidden" name="token" value="{{.Token}}">
       <input type="hidden" name="theme" value="{{.Theme}}">
       <button type="submit" class="primary" data-action="approve">Approve</button>
     </form>
     <form id="reject-form" class="action-form" method="POST" action="/embed/form/workflow-proposals/{{.ProposalID}}/reject">
-      <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+      <input type="hidden" name="token" value="{{.Token}}">
       <input type="hidden" name="theme" value="{{.Theme}}">
       <button type="submit" class="danger" data-action="reject">Reject</button>
     </form>
@@ -178,12 +151,6 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
     <p class="{{if eq .Status "applied"}}status-ok{{else if eq .Status "rejected"}}status-bad{{else}}muted{{end}}">
       {{if eq .Status "applied"}}{{if .StartedRunID}}Approved · run started{{else}}Approved{{end}}{{else if eq .Status "rejected"}}Rejected{{else if eq .Status "withdrawn"}}Withdrawn{{else if eq .Status "expired"}}Expired{{else if eq .Status "stale"}}Stale: workflow changed{{else if eq .Status "undone"}}Undone{{else}}{{.Status}}{{end}}{{if .WorkflowName}} — {{.WorkflowName}}{{end}}
     </p>
-    <form class="signout-form" method="POST" action="/embed/form/signout">
-      <input type="hidden" name="proposal_id" value="{{.ProposalID}}">
-      <input type="hidden" name="theme" value="{{.Theme}}">
-      <input type="hidden" name="csrf_token" value="{{.LogoutCSRF}}">
-      <button type="submit" class="link" data-action="signout">Sign out</button>
-    </form>
   </div>
   <p id="err" class="error" role="alert">{{.Error}}</p>
 {{end}}

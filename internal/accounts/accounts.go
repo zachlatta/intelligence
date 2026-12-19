@@ -143,6 +143,23 @@ func (s *Store) Authenticate(ctx context.Context, username, password string) (Ac
 	return a, nil
 }
 
+// AccountByID returns the account with id and when its password was last changed, or ErrNoSession.
+func (s *Store) AccountByID(ctx context.Context, id int64) (Account, time.Time, error) {
+	if id <= 0 {
+		return Account{}, time.Time{}, ErrNoSession
+	}
+	var (
+		a         Account
+		changedAt time.Time
+	)
+	err := s.p.QueryRow(ctx, "SELECT id, username, role_name, password_changed_at FROM accounts WHERE id = $1", id).
+		Scan(&a.ID, &a.Username, &a.Role, &changedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Account{}, time.Time{}, ErrNoSession
+	}
+	return a, changedAt, err
+}
+
 // ChangePassword sets account id's password, given its current one, and ends all its sessions.
 func (s *Store) ChangePassword(ctx context.Context, id int64, current, next string) error {
 	var hash string

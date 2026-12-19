@@ -136,6 +136,11 @@ type Config struct {
 	// GitCredentials is the secret broker's client (BROKER_SOCKET), for V2 containers' git
 	// read tokens; nil answers the route 503.
 	GitCredentials GitCredentials
+	// EmbedSigningKey optionally overrides the HMAC-SHA256 key used to sign presigned MCP App
+	// embed tokens; when empty, a domain-separated key is derived from the server's database
+	// read-only password. EmbedTokenTTL sets how long presigned embed links stay valid (default 24h).
+	EmbedSigningKey []byte
+	EmbedTokenTTL   time.Duration
 }
 
 type app struct {
@@ -157,6 +162,7 @@ type app struct {
 	sseKeepalive     time.Duration  // override for tests; default defaultSSEInterval
 	sseTerminalGrace time.Duration  // override for tests; default defaultSSETerminalGrace
 	queueKicks       chan struct{}  // pending background queue pass (kickQueue); nil: passes run inline
+	embedSignKey     []byte         // 32-byte HMAC-SHA256 key for presigned /embed/* tokens
 }
 
 //go:embed index.html
@@ -241,7 +247,8 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	roles := db.NewAccountRoles(cfg.DB, cfg.Readonly)
 	context.AfterFunc(cfg.Context, roles.Close)
 	store := accounts.New(cfg.DB, roles)
-	a := &app{cfg: cfg, routes: http.NewServeMux(), store: store, reg: reg, changes: changes, wf: workflow.NewEngine(cfg.DB, cfg.Now)}
+	store.Now = cfg.Now
+	a := &app{cfg: cfg, routes: http.NewServeMux(), store: store, reg: reg, changes: changes, wf: workflow.NewEngine(cfg.DB, cfg.Now), embedSignKey: deriveEmbedSignKey(cfg)}
 	a.wf.ContainerRuntime = cfg.WorkflowContainerRuntime
 	a.wf.Changes = changes
 	if cfg.VAPID != nil {

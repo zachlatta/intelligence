@@ -1,15 +1,16 @@
-"""Headless Chromium E2E test of inline proposal approval inside an MCP Apps host.
+"""Headless Chromium E2E test of presigned inline proposal approval inside an MCP Apps host.
 
 TestMCPEmbedApprovalBrowser serves Intelligence with PUBLIC_URL set to the test
 server's origin. This script acts as an MCP Apps host (like T3 Code v0.1.14+):
 1. Calls resources/read on ui://intelligence/review and checks _meta.ui.csp.frameDomains.
 2. Renders the outer MCP App iframe with CSP derived from _meta.ui.csp (including frame-src).
-3. Verifies the inner Intelligence-origin iframe loads the inline sign-in form, signs in
-   with username+password (setting the HttpOnly, Partitioned, SameSite=None cookie scoped
-   to /embed/), displays Approve and Reject buttons, and approves the proposal inline.
+3. Verifies the inner Intelligence-origin iframe loads the presigned proposal panel directly
+   with NO login form and NO cookies, displays Approve and Reject buttons, and approves inline.
 4. Verifies the outer MCP App card immediately updates to Approved with an Open run button.
-5. Verifies that an opaque-origin outer sandbox (allow-scripts only, no allow-same-origin)
-   gracefully hides the embed frame and falls back to Open in Intelligence.
+5. Verifies opaque-origin nested sandboxes (allow-scripts allow-forms, no allow-same-origin)
+   and direct html_render frames work without cookies.
+6. Verifies that when frame-src blocks the embed frame, the card falls back cleanly to
+   Open in Intelligence.
 Writes PNG frames to out_dir. Exit 77 skips when Playwright/Chromium is unavailable.
 """
 import glob
@@ -25,7 +26,17 @@ except Exception as exc:
     print(f"SKIP: playwright unavailable: {exc}")
     sys.exit(77)
 
-base, token, proposal_id, nested_proposal_id, direct_reject_id, username, password, out_dir = sys.argv[1:9]
+(
+    base,
+    token,
+    proposal_id,
+    embed_url,
+    nested_proposal_id,
+    nested_embed_url,
+    direct_reject_id,
+    direct_reject_embed_url,
+    out_dir,
+) = sys.argv[1:10]
 os.makedirs(out_dir, exist_ok=True)
 
 
@@ -134,7 +145,7 @@ with sync_playwright() as p:
         print(f"SKIP: chromium unavailable: {exc}")
         sys.exit(77)
 
-    # 1. Interactive inline approval in a host supporting frameDomains + allow-same-origin.
+    # 1. Interactive inline approval in a host supporting frameDomains + allow-same-origin (NO login/cookies).
     ctx = browser.new_context(viewport={"width": 760, "height": 900}, device_scale_factor=2)
     page = ctx.new_page()
     errors = []
@@ -142,22 +153,15 @@ with sync_playwright() as p:
     page.expose_function("hostToolsCall", lambda raw: mcp("tools/call", json.loads(raw)))
     page.set_content(HOST)
 
-    proposal_tool = {"isError": False, "structuredContent": {"id": proposal_id, "approvalURL": f"{base}/workflow-proposals/{proposal_id}"}}
+    proposal_tool = {"isError": False, "structuredContent": {"id": proposal_id, "approvalURL": f"{base}/workflow-proposals/{proposal_id}", "embedURL": embed_url}}
     page.evaluate(HOST_JS, ["proposal", doc, THEME, {"operation": "run", "summary": "Ship the release notes"}, proposal_tool, "allow-scripts allow-same-origin allow-forms"])
 
     outer = page.frame_locator('iframe[data-name="proposal"]')
     inner = outer.frame_locator('iframe.embed-frame')
     outer.get_by_text("Waiting for your review").wait_for(timeout=10000)
-    inner.get_by_role("button", name="Sign in").wait_for(timeout=10000)
-    page.wait_for_timeout(250)
-    page.screenshot(path=os.path.join(out_dir, "embed-signin.png"), full_page=True)
-
-    # Sign in inside the embedded Intelligence frame.
-    inner.locator("#username").fill(username)
-    inner.locator("#password").fill(password)
-    inner.get_by_role("button", name="Sign in").click()
     inner.get_by_role("button", name="Approve").wait_for(timeout=10000)
-    outer.get_by_text("Intelligence’s own browser session").wait_for(timeout=5000)
+    check(inner.get_by_role("button", name="Sign in").count() == 0, "unexpected Sign in button in presigned embed")
+    outer.get_by_text("presigned, proposal-scoped link").wait_for(timeout=5000)
 
     # Trusted embed page must render the proposal's own substance (workflow, summary, input).
     inner.get_by_text("Reports app task").first.wait_for(timeout=5000)
@@ -166,57 +170,49 @@ with sync_playwright() as p:
     page.wait_for_timeout(250)
     page.screenshot(path=os.path.join(out_dir, "embed-ready.png"), full_page=True)
 
-    # Single click on Approve approves inline immediately (no two-stage confirmation)
-    # and updates the outer card to Approved.
-    check(inner.get_by_role("button", name="Confirm approve").count() == 0, "unexpected two-stage Confirm approve button")
+    # Single click on Approve approves inline immediately with no cookies and updates the outer card to Approved.
     inner.get_by_role("button", name="Approve").click()
     outer.get_by_text("Approved").first.wait_for(timeout=10000)
     outer.get_by_role("button", name="Open run").wait_for(timeout=10000)
+    check(len(ctx.cookies()) == 0, f"unexpected cookies set: {ctx.cookies()}")
     page.wait_for_timeout(250)
     page.screenshot(path=os.path.join(out_dir, "embed-approved.png"), full_page=True)
 
     # 2. Real T3 Code nested sandbox (allow-scripts allow-forms, NO allow-same-origin) via MCP App.
-    # Use a fresh browser context so sign-in, partitioned cookie storage, and single-click approval are all verified from scratch.
     ctx_nested = browser.new_context(viewport={"width": 760, "height": 900}, device_scale_factor=2)
     page_nested = ctx_nested.new_page()
     page_nested.on("pageerror", lambda e: errors.append(str(e)))
     page_nested.expose_function("hostToolsCall", lambda raw: mcp("tools/call", json.loads(raw)))
     page_nested.set_content(HOST)
-    nested_tool = {"isError": False, "structuredContent": {"id": nested_proposal_id, "approvalURL": f"{base}/workflow-proposals/{nested_proposal_id}"}}
+    nested_tool = {"isError": False, "structuredContent": {"id": nested_proposal_id, "approvalURL": f"{base}/workflow-proposals/{nested_proposal_id}", "embedURL": nested_embed_url}}
     page_nested.evaluate(HOST_JS, ["proposal", doc, THEME, {"operation": "run", "summary": "Nested sandbox inline approve"}, nested_tool, "allow-scripts allow-forms"])
 
     outer_n = page_nested.frame_locator('iframe[data-name="proposal"]')
     inner_n = outer_n.frame_locator('iframe.embed-frame')
     outer_n.get_by_text("Waiting for your review").wait_for(timeout=10000)
-    inner_n.get_by_role("button", name="Sign in").wait_for(timeout=10000)
-    check(inner_n.locator("html").evaluate("() => window.origin") == "null", "nested sandbox inner frame did not have opaque origin")
-
-    # Sign in via native form POST inside the opaque-origin nested sandbox.
-    inner_n.locator("#username").fill(username)
-    inner_n.locator("#password").fill(password)
-    inner_n.get_by_role("button", name="Sign in").click()
     inner_n.get_by_role("button", name="Approve").wait_for(timeout=10000)
-    outer_n.get_by_text("Intelligence’s own browser session").wait_for(timeout=5000)
+    check(inner_n.locator("html").evaluate("() => window.origin") == "null", "nested sandbox inner frame did not have opaque origin")
+    outer_n.get_by_text("presigned, proposal-scoped link").wait_for(timeout=5000)
     inner_n.get_by_text("Nested sandbox inline approve").first.wait_for(timeout=5000)
     page_nested.wait_for_timeout(250)
     page_nested.screenshot(path=os.path.join(out_dir, "embed-nested-ready.png"), full_page=True)
 
-    # Single click approves inline via form POST and updates the outer MCP App card.
-    check(inner_n.get_by_role("button", name="Confirm approve").count() == 0, "unexpected two-stage Confirm approve button in nested sandbox")
+    # Single click approves inline via native form POST with no cookies and updates the outer MCP App card.
     inner_n.get_by_role("button", name="Approve").click()
     outer_n.get_by_text("Approved").first.wait_for(timeout=10000)
     outer_n.get_by_role("button", name="Open run").wait_for(timeout=10000)
+    check(len(ctx_nested.cookies()) == 0, f"unexpected cookies in nested sandbox: {ctx_nested.cookies()}")
     page_nested.wait_for_timeout(250)
     page_nested.screenshot(path=os.path.join(out_dir, "embed-nested-approved.png"), full_page=True)
     ctx_nested.close()
 
-    # 3. Direct /embed/workflow-proposals/{id} panel inside T3 html_render (allow-scripts allow-forms, NO allow-same-origin, NO MCP card).
+    # 3. Direct presigned /embed/workflow-proposals/{id} panel inside T3 html_render (allow-scripts allow-forms, NO allow-same-origin, NO MCP card).
     ctx_direct = browser.new_context(viewport={"width": 760, "height": 900}, device_scale_factor=2)
     page_direct = ctx_direct.new_page()
     page_direct.on("pageerror", lambda e: errors.append(str(e)))
     direct_wrapper = f"""<!doctype html><html><body>
       <div id="events"></div>
-      <iframe id="direct-embed" src="{base}/embed/workflow-proposals/{direct_reject_id}?theme=light" style="width:100%;border:0;height:120px;"></iframe>
+      <iframe id="direct-embed" src="{direct_reject_embed_url}&theme=light" style="width:100%;border:0;height:120px;"></iframe>
       <script>
         const events = [];
         window.addEventListener("message", ev => {{
@@ -234,16 +230,12 @@ with sync_playwright() as p:
     page_direct.evaluate("doc => { document.getElementById('t3-html-render').srcdoc = doc; }", direct_wrapper)
     t3_outer = page_direct.frame_locator("#t3-html-render")
     t3_inner = t3_outer.frame_locator("#direct-embed")
-    t3_inner.get_by_role("button", name="Sign in").wait_for(timeout=10000)
-    t3_inner.locator("#username").fill(username)
-    t3_inner.locator("#password").fill(password)
-    t3_inner.get_by_role("button", name="Sign in").click()
     t3_inner.get_by_role("button", name="Reject").wait_for(timeout=10000)
     t3_inner.get_by_text("Direct html_render inline reject").first.wait_for(timeout=5000)
-    check(t3_inner.get_by_role("button", name="Confirm reject").count() == 0, "unexpected two-stage Confirm reject button")
     t3_inner.locator("#reject-reason").fill("Tested direct html_render reject")
     t3_inner.get_by_role("button", name="Reject").click()
     t3_inner.get_by_text("Rejected").first.wait_for(timeout=10000)
+    check(len(ctx_direct.cookies()) == 0, f"unexpected cookies in direct embed: {ctx_direct.cookies()}")
     page_direct.wait_for_timeout(250)
     raw_events = json.loads(t3_outer.locator("#events").text_content() or "[]")
     types = [e.get("type") for e in raw_events if isinstance(e, dict)]
