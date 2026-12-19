@@ -2,11 +2,13 @@
 // MCP server serves as ui://intelligence/review. An MCP Apps host (T3 Code, for one) renders it in
 // a sandboxed, opaque-origin iframe beside a propose_mutation or workflow_prefill result.
 //
-// The card only reads. Everything it knows comes from its host over postMessage: the tool's
-// input and result, and live status through the read-only `query` tool (tools/call). It has no
-// network access of its own, and it cannot approve, reject, undo, sign off or answer anything: its
-// main button asks the host to open the proposal's review page or the run page (ui/open-link),
-// where the human acts in a signed-in browser, and the card follows the outcome by polling.
+// The outer card only reads through its host over postMessage: the tool's input and result, and
+// live status through the read-only `query` tool (tools/call). It has no network access of its
+// own. When PUBLIC_URL is configured and the tool result includes a presigned, proposal-scoped
+// embedURL, it frames Intelligence's /embed/workflow-proposals/{id} panel so the human can approve
+// or reject inline without cookies or browser login; otherwise its main button asks the host to
+// open the proposal's review page or the run page (ui/open-link), where the human acts in a
+// signed-in browser, and the card follows the outcome by polling.
 // All text it shows is set with textContent, never parsed as HTML.
 
 const APP_PROTOCOL = "2026-01-26";

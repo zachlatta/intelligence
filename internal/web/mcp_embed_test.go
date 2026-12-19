@@ -197,9 +197,9 @@ func TestMCPEmbedPresignedApprovalFlowAndSecurityBoundary(t *testing.T) {
 	}
 
 	// 2. Missing, malformed, tampered, or cross-proposal token on GET renders invalid state with no data or token.
-	tampered := tokApprove[:len(tokApprove)-1] + "A"
+	tampered := tokApprove[:len(tokApprove)-2] + "A" + tokApprove[len(tokApprove)-1:]
 	if tampered == tokApprove {
-		tampered = tokApprove[:len(tokApprove)-1] + "B"
+		tampered = tokApprove[:len(tokApprove)-2] + "B" + tokApprove[len(tokApprove)-1:]
 	}
 	for name, path := range map[string]string{
 		"missing":        "/embed/workflow-proposals/" + propApprove,
@@ -640,5 +640,41 @@ func TestEmbedTruncationKeepsUTF8Whole(t *testing.T) {
 	}
 	if got, truncated := truncateLines("short", 10, 800); got != "short" || truncated {
 		t.Errorf("truncateLines(short) = %q %v", got, truncated)
+	}
+}
+
+func TestMCPDocsStatePresignedEmbedCapabilityPlainly(t *testing.T) {
+	t.Parallel()
+	for name, text := range map[string]string{
+		"mcpInstructions": mcpInstructions,
+		"proposalHelp":    proposalHelp,
+		"mcpReadme":       mcpReadme,
+	} {
+		for _, want := range []string{"PUBLIC_URL", "embedURL", "24 hours", "whoever holds the MCP token"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s missing %q", name, want)
+			}
+		}
+		for _, stale := range []string{
+			"No change runs until the account owner opens approvalURL and approves.",
+			"There is no agent approval or undo tool.",
+			"The card cannot approve, reject, undo, sign off or answer",
+		} {
+			if strings.Contains(text, stale) {
+				t.Errorf("%s still contains stale claim %q", name, stale)
+			}
+		}
+	}
+	var proposeDesc string
+	for _, tool := range proposalMCPTools() {
+		if tool.Name == "propose_mutation" {
+			proposeDesc = tool.Description
+		}
+	}
+	if !strings.Contains(proposeDesc, "embedURL") || !strings.Contains(proposeDesc, "PUBLIC_URL") {
+		t.Errorf("propose_mutation description does not document presigned embedURL: %q", proposeDesc)
+	}
+	if strings.Contains(proposeDesc, "No workflow edits or runs until a browser-session review approves it") {
+		t.Errorf("propose_mutation description still contains stale claim: %q", proposeDesc)
 	}
 }

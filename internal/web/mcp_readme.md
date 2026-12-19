@@ -124,9 +124,16 @@ this token, polling for a while (and on Refresh). `workflow_prefill` results inc
 card's Open in Intelligence button asks the host to open that page (`ui/open-link`); Send to chat
 posts the human's note into the conversation (`ui/message`).
 
-The card cannot approve, reject, undo, sign off or answer: it calls no such tool (none exists),
-and the browser routes refuse its opaque-origin iframe even with a session cookie. The human acts
-on the page it opens; the card then shows Approved, Rejected, Running or Answered by itself.
+The outer card calls no write tool itself (no approval, undo, sign-off or answer MCP tool exists).
+When `PUBLIC_URL` is configured, `propose_mutation` and proposal-targeted `workflow_prefill` return
+a presigned `embedURL` (scoped to that account and proposal, valid for 24 hours) so the card can
+frame Intelligence's approval panel and let the human approve or reject inline without cookies or
+browser login. Because `embedURL` is returned in the tool result, whoever holds the MCP token
+technically has the capability to approve or reject that proposal via `embedURL`; agents should
+still leave approval and rejection to the human rather than calling `embedURL` themselves. When
+`PUBLIC_URL` is not configured, no `embedURL` is returned and approval requires opening
+`approvalURL` in a signed-in browser; undo, sign-off and answering asks always require a signed-in
+browser.
 
 ## Example queries
 

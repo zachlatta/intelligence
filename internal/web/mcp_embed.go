@@ -121,7 +121,7 @@ func (a *app) verifyEmbedToken(ctx context.Context, proposalID, token string) (v
 	if err != nil || expSec <= 0 {
 		return viewer{}, errEmbedTokenInvalid
 	}
-	gotSig, err := base64.RawURLEncoding.DecodeString(parts[4])
+	gotSig, err := base64.RawURLEncoding.Strict().DecodeString(parts[4])
 	if err != nil || len(gotSig) != sha256.Size {
 		return viewer{}, errEmbedTokenInvalid
 	}

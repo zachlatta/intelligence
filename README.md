@@ -1715,14 +1715,21 @@ renders MCP Apps, such as T3 Code, shows a proposal or a run's waiting ask inlin
   **Open in Intelligence**. Without `PUBLIC_URL`, a valid `embedURL`, or a frame that loads, the
   card hides the frame and falls back to **Open in Intelligence** (`ui/open-link`) and live polling.
 
-Threat model. Presigned embed tokens are strictly scoped to one account and one proposal UUID
-(never a general session, never accepted on `/api/*` or `/api/sql`, and never valid for another
-proposal), expire after 24 hours, and are invalidated on password change; `resources/read` returns
-no secrets or tokens, and `/embed/*` refuses any `Authorization` header. The inner approval iframe
-runs on Intelligence's own origin (or, under a sandbox without `allow-same-origin`, on an opaque
-origin) and never accepts action commands over `postMessage`. Everything the outer card shows is
-set as text, never parsed as HTML; it interpolates only checked UUIDs into its SQL; it has no
-network access of its own. Tests:
+Threat model. When `PUBLIC_URL` is configured, `propose_mutation` and proposal-targeted
+`workflow_prefill` return a presigned `embedURL` in the tool result so inline approval works
+without cookies or a browser session. That means whoever holds the MCP token receives `embedURL`
+and therefore technically has the capability to approve or reject that proposal via `embedURL`
+without a browser login (agents are instructed to leave approval and rejection to the human rather
+than calling `embedURL` themselves). Each presigned embed token is strictly scoped to one account
+and one proposal UUID (never a general session, never accepted on `/api/*` or `/api/sql`, never
+valid for another proposal, and never able to undo, sign off or answer asks), expires after 24
+hours, and is invalidated on password change; `resources/read` returns no secrets or tokens, and
+`/embed/*` refuses any `Authorization` header. When `PUBLIC_URL` is not configured, no `embedURL`
+is minted and approval requires opening `approvalURL` in a signed-in browser. The inner approval
+iframe runs on Intelligence's own origin (or, under a sandbox without `allow-same-origin`, on an
+opaque origin) and never accepts action commands over `postMessage`. Everything the outer card
+shows is set as text, never parsed as HTML; it interpolates only checked UUIDs into its SQL; it has
+no network access of its own. Tests:
 `TestMCPApps*`, `TestMCPEmbed*`, `TestMCPReviewApp*`, `ts/mcp_app.test.ts`, `ts/mcp_embed.test.ts`,
 `TestMCPAppBrowser` and `TestMCPEmbedApprovalBrowser` (set `MCP_APP_BROWSER_OUT`) in headless
 Chromium.
